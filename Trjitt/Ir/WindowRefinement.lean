@@ -45,57 +45,40 @@ section LawfulBEqInstances
 instance instLawfulBEqAluOp : LawfulBEq AluOp where
   eq_of_beq {a b} h := by
     cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
-  rfl {a} := by
-    cases a <;> rfl
+  rfl {a} := by cases a <;> rfl
 
 instance instLawfulBEqMemWidth : LawfulBEq MemWidth where
   eq_of_beq {a b} h := by
     cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
-  rfl {a} := by
-    cases a <;> rfl
+  rfl {a} := by cases a <;> rfl
 
 instance instLawfulBEqJmpCond : LawfulBEq JmpCond where
   eq_of_beq {a b} h := by
     cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
-  rfl {a} := by
-    cases a <;> rfl
+  rfl {a} := by cases a <;> rfl
 
 instance instLawfulBEqEndianKind : LawfulBEq EndianKind where
   eq_of_beq {a b} h := by
     cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
-  rfl {a} := by
-    cases a <;> rfl
+  rfl {a} := by cases a <;> rfl
 
 instance instLawfulBEqMacroKind : LawfulBEq MacroKind where
   eq_of_beq {a b} h := by
     cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
-  rfl {a} := by
-    cases a <;> rfl
-
-private theorem int16_eq_of_beq {a b : Int16} (h : (a == b) = true) : a = b :=
-  beq_iff_eq.mp h
-
-private theorem int32_eq_of_beq {a b : Int32} (h : (a == b) = true) : a = b :=
-  beq_iff_eq.mp h
+  rfl {a} := by cases a <;> rfl
 
 instance instLawfulBEqIrOpView : LawfulBEq IrOpView where
   eq_of_beq {a b} h := by
-    cases a <;> cases b <;>
-      first
-      | exact absurd h (by decide)
-      | (change instBEqIrOpView.beq _ _ = true at h
-         unfold instBEqIrOpView.beq at h
-         simp only [Bool.and_eq_true, beq_iff_eq] at h
-         rcases h with h | _
-         all_goals first
-           | rfl
-           | (try subst_vars; rfl)
-           | (repeat (match goal with | _ => rcases h with ⟨h, _⟩); try subst_vars; rfl))
+    change instBEqIrOpView.beq a b = true at h
+    unfold instBEqIrOpView.beq at h
+    split at h
+    · split at h <;> simp_all
+    · cases h
   rfl {a} := by
     cases a <;>
       (change instBEqIrOpView.beq _ _ = true
        unfold instBEqIrOpView.beq
-       simp)
+       simp [IrOpView.ctorIdx])
 
 end LawfulBEqInstances
 
@@ -342,7 +325,7 @@ theorem regMaskSub_or_right (a b : UInt16) : regMaskSub b (a ||| b) := by
   cases b.toBitVec.getLsbD i <;> simp
 
 theorem regMaskSub_zero_left (b : UInt16) : regMaskSub 0 b := by
-  unfold regMaskSub; decide
+  apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i _; simp
 
 private theorem regBit16_getLsbD {r : Reg} (hr : r.toNat < 11) (i : Nat) (hi : i < 16) :
     (regBit r).toBitVec.getLsbD i = decide (i = r.toNat) := by
@@ -437,8 +420,8 @@ theorem regsAgreeOn_setReg {m : UInt16} {v1 v2 : VmState} (dst : Reg) (val1 val2
       by_cases hd : dst.toNat < 11
       · rw [regBit16_getLsbD hd r.toNat (by omega)]; simp [hneNat]
       · unfold regBit IrOpView.regBit; simp [hd]
-    simp [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not,
-          show r.toNat < 16 by omega, hbit, hdFalse]
+    simp only [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not,
+               show r.toNat < 16 by omega, hbit, hdFalse, decide_true, Bool.true_and, Bool.not_false]
 
 /-- Dead-scratch write on the right (`p1` writes dead temp `dst` outside `m`) preserves `RegsAgreeOn m`! -/
 theorem regsAgreeOn_setReg_right_dead {m : UInt16} {v1 v2 : VmState} (dst : Reg) (val : UInt64)
@@ -542,7 +525,7 @@ theorem StateAgreeOn.getReg_eq {m : UInt16} {s1 s2 : PackedIrState} (h : StateAg
   · unfold VmState.getReg
     by_cases hlt : r.toNat < s2.vm.regs.size
     · exact h.regsHiEq r.toNat (by omega) hlt
-    · rw [getElem!_neg _ _ (by rw [h.regsSizeEq]; omega), getElem!_neg _ _ hlt]
+    · rw [getElem!_neg s1.vm.regs r.toNat (by rw [h.regsSizeEq]; omega), getElem!_neg s2.vm.regs r.toNat hlt]
 
 theorem StateAgreeOn.vm_eq_of_allRegs {s1 s2 : PackedIrState}
     (h : StateAgreeOn allRegsMask s1 s2) : s1.vm = s2.vm := by
@@ -567,7 +550,7 @@ theorem StateAgreeOn.vm_eq_of_allRegs {s1 s2 : PackedIrState}
           rw [hsh]
           by_cases hki : k = i
           · subst hki
-            have ha : ∀ x : Fin 11, (0x07FF : UInt16).toBitVec.getLsbD x.val = true := by decide
+            have ha : ∀ x : Fin 11, (2047#16 : BitVec 16).getLsbD x.val = true := by decide
             simp [ha ⟨k, hi11⟩]
           · simp [hki]
         have hg := h.getReg_eq (UInt8.ofNat i) (fun _ => hbit)
@@ -582,6 +565,14 @@ theorem StateAgreeOn.vm_eq_of_allRegs {s1 s2 : PackedIrState}
   dsimp only at hregs hpc hcu hfr hmem hfv hfl hfk hrd hrp
   subst hregs; subst hpc; subst hcu; subst hfr; subst hmem; subst hfv; subst hfl; subst hfk; subst hrd; subst hrp
   rfl
+
+theorem StateAgreeOn.of_allRegs (m : UInt16) {s1 s2 : PackedIrState}
+    (h : StateAgreeOn allRegsMask s1 s2) : StateAgreeOn m s1 s2 :=
+  { h with regsAgree := fun reg hrg _ =>
+      h.regsAgree reg hrg (by
+        rw [regBit16_ne_zero_iff reg allRegsMask hrg]
+        have ha : ∀ x : Fin 11, (0x07FF : UInt16).toBitVec.getLsbD x.val = true := by decide
+        exact ha ⟨reg.toNat, hrg⟩) }
 
 /-- Outcome-level relational agreement parameterized by a post-state relation `R`. -/
 def StepOutcomeObsRel (R : PackedIrState → PackedIrState → Prop) :
@@ -616,15 +607,16 @@ private theorem regsHiEq_setReg_wr {v1 v2 : VmState} (hsz : v1.regs.size = v2.re
 
 private theorem stateAgreeOn_setReg_step {inM outM : UInt16} {s1 s2 : PackedIrState}
     (h : StateAgreeOn inM s1 s2) (dst : Reg) (val : UInt64) (deltaCu : Int64) (nextPc : Nat)
-    (cold' : Bool)
-    (hout : regMaskSub (outM &&& ~~~regBit dst) inM) :
+    (cold' : Bool) {pc1 : Nat} {mem1 : GuestMem}
+    (hout : regMaskSub (outM &&& ~~~regBit dst) inM)
+    (hmem1 : mem1 = s1.vm.mem := by rfl) :
     StateAgreeOn outM
-      ({ s1 with vm := { s1.vm with cu := s1.vm.cu - deltaCu }, coldMidBlock := cold' }.setReg dst val nextPc)
+      ({ s1 with vm := { s1.vm with pc := pc1, cu := s1.vm.cu - deltaCu, mem := mem1 }, coldMidBlock := cold' }.setReg dst val nextPc)
       ({ s2 with vm := { s2.vm with cu := s2.vm.cu - deltaCu }, coldMidBlock := cold' }.setReg dst val nextPc) where
   pcEq              := rfl
   cuEq              := by simp [PackedIrState.setReg, VmState.setReg, h.cuEq]
   framesEq          := by simp [PackedIrState.setReg, VmState.setReg, h.framesEq]
-  memEq             := by simp [PackedIrState.setReg, VmState.setReg, h.memEq]
+  memEq             := by simp [PackedIrState.setReg, VmState.setReg, hmem1, h.memEq]
   faultVaddrEq      := by simp [PackedIrState.setReg, VmState.setReg, h.faultVaddrEq]
   faultLenEq        := by simp [PackedIrState.setReg, VmState.setReg, h.faultLenEq]
   faultKindEq       := by simp [PackedIrState.setReg, VmState.setReg, h.faultKindEq]
@@ -635,8 +627,12 @@ private theorem stateAgreeOn_setReg_step {inM outM : UInt16} {s1 s2 : PackedIrSt
   coldEq            := rfl
   wf1               := setReg_preserves_regsWf _ _ _ h.wf1
   wf2               := setReg_preserves_regsWf _ _ _ h.wf2
-  valid1            := PackedIrState.valid_setReg
-                         (PackedIrState.valid_of_vm_update h.valid1 rfl (memLayoutEq_refl _)) dst val nextPc
+  valid1            := by
+                         have hv1 : PackedIrStateValid
+                             { s1 with vm := { s1.vm with pc := pc1, cu := s1.vm.cu - deltaCu, mem := mem1 },
+                                       coldMidBlock := cold' } :=
+                           PackedIrState.valid_of_vm_update h.valid1 rfl (by rw [hmem1]; exact memLayoutEq_refl _)
+                         exact PackedIrState.valid_setReg hv1 dst val nextPc
   valid2            := PackedIrState.valid_setReg
                          (PackedIrState.valid_of_vm_update h.valid2 rfl (memLayoutEq_refl _)) dst val nextPc
   regsAgree         := regsAgreeOn_setReg dst val val h.wf1 h.wf2 (fun _ _ => rfl)
@@ -644,10 +640,10 @@ private theorem stateAgreeOn_setReg_step {inM outM : UInt16} {s1 s2 : PackedIrSt
 
 private theorem stateAgreeOn_setReg2_step {inM outM : UInt16} {s1 s2 : PackedIrState}
     (h : StateAgreeOn inM s1 s2) (d1 : Reg) (v1 : UInt64) (d2 : Reg) (v2 : UInt64)
-    (deltaCu : Int64) (nextPc : Nat)
+    (deltaCu : Int64) (nextPc : Nat) {pc1 : Nat}
     (hout : regMaskSub (outM &&& ~~~(regBit d1 ||| regBit d2)) inM) :
     StateAgreeOn outM
-      ({ s1 with vm := { s1.vm with cu := s1.vm.cu - deltaCu } }.setReg2 d1 v1 d2 v2 nextPc)
+      ({ s1 with vm := { s1.vm with pc := pc1, cu := s1.vm.cu - deltaCu } }.setReg2 d1 v1 d2 v2 nextPc)
       ({ s2 with vm := { s2.vm with cu := s2.vm.cu - deltaCu } }.setReg2 d1 v1 d2 v2 nextPc) := by
   have hsub2 : regMaskSub ((outM &&& ~~~regBit d2) &&& ~~~regBit d1) inM := by
     apply regMaskSub_trans _ hout
@@ -656,7 +652,7 @@ private theorem stateAgreeOn_setReg2_step {inM outM : UInt16} {s1 s2 : PackedIrS
                BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_not, hi, decide_true, Bool.true_and]
     cases outM.toBitVec.getLsbD i <;> cases (regBit d1).toBitVec.getLsbD i <;>
       cases (regBit d2).toBitVec.getLsbD i <;> rfl
-  have hstep1 := stateAgreeOn_setReg_step (outM := outM &&& ~~~regBit d2) h d1 v1 deltaCu nextPc s1.coldMidBlock hsub2
+  have hstep1 := stateAgreeOn_setReg_step (outM := outM &&& ~~~regBit d2) (pc1 := pc1) h d1 v1 deltaCu nextPc s1.coldMidBlock hsub2
   refine
     { pcEq              := rfl
       cuEq              := by simp [PackedIrState.setReg2, VmState.setReg, h.cuEq]
@@ -697,12 +693,12 @@ private theorem stepMacroCond_congr_obs {R : PackedIrState → PackedIrState →
       exact ⟨rfl, rfl, rfl, hfr, hmem, fun h => by cases h⟩
     · simp only [hk, ↓reduceIte]
       exact ⟨rfl, ⟨rfl, rfl, rfl, hfr, hmem, fun h => by cases h⟩,
-             fun _ _ _ => ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩⟩
+             fun _ _ _ => ⟨rfl, rfl, rfl, hfr, hmem, fun h => by cases h⟩⟩
   · simp only [hlt, ↓reduceIte]
     by_cases hc : Nat.max 1 cost ≤ 1
     · simp only [hc, ↓reduceIte]; exact hR
     · simp only [hc, ↓reduceIte]
-      exact ⟨rfl, hR, fun _ _ _ => ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩⟩
+      exact ⟨rfl, hR, fun _ _ _ => ⟨rfl, rfl, rfl, hfr, hmem, fun h => by cases h⟩⟩
 
 private theorem maskSub_and_not_zero16 (a : UInt16) : (a &&& ~~~(0 : UInt16)) = a := by
   apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
@@ -727,76 +723,847 @@ private theorem exit_restore_regsAgree {outM : UInt16} {v1 v2 : VmState} (fr : C
         |>.setReg 9 fr.savedR9 |>.setReg 10 fr.savedR10)
       (v2.setReg 6 fr.savedR6 |>.setReg 7 fr.savedR7 |>.setReg 8 fr.savedR8
         |>.setReg 9 fr.savedR9 |>.setReg 10 fr.savedR10) := by
-  intro r hr hbit
-  have h11 : r.toNat = 0 ∨ r.toNat = 1 ∨ r.toNat = 2 ∨ r.toNat = 3 ∨ r.toNat = 4 ∨ r.toNat = 5 ∨
-             r.toNat = 6 ∨ r.toNat = 7 ∨ r.toNat = 8 ∨ r.toNat = 9 ∨ r.toNat = 10 := by omega
-  have hrEq : r = UInt8.ofNat r.toNat := (UInt8.ofNat_toNat).symm
-  have hsz1 : 11 ≤ v1.regs.size := hwf1
-  have hsz2 : 11 ≤ v2.regs.size := hwf2
-  rcases h11 with h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 0 = _
-    repeat rw [vmState_getReg_setReg_ne _ _ 0 _ (by decide)]
-    apply h 0 (by decide)
-    rw [regBit16_ne_zero_iff 0 _ (by decide)]; rw [hrEq, h0] at hbit
-    have hb := (regBit16_ne_zero_iff 0 outM (by decide)).mp hbit
-    simp [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not, calleeSavedMask, hb]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 1 = _
-    repeat rw [vmState_getReg_setReg_ne _ _ 1 _ (by decide)]
-    apply h 1 (by decide)
-    rw [regBit16_ne_zero_iff 1 _ (by decide)]; rw [hrEq, h0] at hbit
-    have hb := (regBit16_ne_zero_iff 1 outM (by decide)).mp hbit
-    simp [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not, calleeSavedMask, hb]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 2 = _
-    repeat rw [vmState_getReg_setReg_ne _ _ 2 _ (by decide)]
-    apply h 2 (by decide)
-    rw [regBit16_ne_zero_iff 2 _ (by decide)]; rw [hrEq, h0] at hbit
-    have hb := (regBit16_ne_zero_iff 2 outM (by decide)).mp hbit
-    simp [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not, calleeSavedMask, hb]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 3 = _
-    repeat rw [vmState_getReg_setReg_ne _ _ 3 _ (by decide)]
-    apply h 3 (by decide)
-    rw [regBit16_ne_zero_iff 3 _ (by decide)]; rw [hrEq, h0] at hbit
-    have hb := (regBit16_ne_zero_iff 3 outM (by decide)).mp hbit
-    simp [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not, calleeSavedMask, hb]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 4 = _
-    repeat rw [vmState_getReg_setReg_ne _ _ 4 _ (by decide)]
-    apply h 4 (by decide)
-    rw [regBit16_ne_zero_iff 4 _ (by decide)]; rw [hrEq, h0] at hbit
-    have hb := (regBit16_ne_zero_iff 4 outM (by decide)).mp hbit
-    simp [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not, calleeSavedMask, hb]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 5 = _
-    repeat rw [vmState_getReg_setReg_ne _ _ 5 _ (by decide)]
-    apply h 5 (by decide)
-    rw [regBit16_ne_zero_iff 5 _ (by decide)]; rw [hrEq, h0] at hbit
-    have hb := (regBit16_ne_zero_iff 5 outM (by decide)).mp hbit
-    simp [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not, calleeSavedMask, hb]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 6 = _
-    rw [vmState_getReg_setReg_ne _ 10 6 _ (by decide), vmState_getReg_setReg_ne _ 9 6 _ (by decide),
-        vmState_getReg_setReg_ne _ 8 6 _ (by decide), vmState_getReg_setReg_ne _ 7 6 _ (by decide),
-        vmState_getReg_setReg_self _ 6 _ (by omega),
-        vmState_getReg_setReg_ne _ 10 6 _ (by decide), vmState_getReg_setReg_ne _ 9 6 _ (by decide),
-        vmState_getReg_setReg_ne _ 8 6 _ (by decide), vmState_getReg_setReg_ne _ 7 6 _ (by decide),
-        vmState_getReg_setReg_self _ 6 _ (by omega)]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 7 = _
-    rw [vmState_getReg_setReg_ne _ 10 7 _ (by decide), vmState_getReg_setReg_ne _ 9 7 _ (by decide),
-        vmState_getReg_setReg_ne _ 8 7 _ (by decide),
-        vmState_getReg_setReg_self _ 7 _ (by simp [VmState.setReg]; omega),
-        vmState_getReg_setReg_ne _ 10 7 _ (by decide), vmState_getReg_setReg_ne _ 9 7 _ (by decide),
-        vmState_getReg_setReg_ne _ 8 7 _ (by decide),
-        vmState_getReg_setReg_self _ 7 _ (by simp [VmState.setReg]; omega)]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 8 = _
-    rw [vmState_getReg_setReg_ne _ 10 8 _ (by decide), vmState_getReg_setReg_ne _ 9 8 _ (by decide),
-        vmState_getReg_setReg_self _ 8 _ (by simp [VmState.setReg]; omega),
-        vmState_getReg_setReg_ne _ 10 8 _ (by decide), vmState_getReg_setReg_ne _ 9 8 _ (by decide),
-        vmState_getReg_setReg_self _ 8 _ (by simp [VmState.setReg]; omega)]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 9 = _
-    rw [vmState_getReg_setReg_ne _ 10 9 _ (by decide),
-        vmState_getReg_setReg_self _ 9 _ (by simp [VmState.setReg]; omega),
-        vmState_getReg_setReg_ne _ 10 9 _ (by decide),
-        vmState_getReg_setReg_self _ 9 _ (by simp [VmState.setReg]; omega)]
-  · rw [hrEq, h0]; change (v1.setReg 6 _ |>.setReg 7 _ |>.setReg 8 _ |>.setReg 9 _ |>.setReg 10 _).getReg 10 = _
-    rw [vmState_getReg_setReg_self _ 10 _ (by simp [VmState.setReg]; omega),
-        vmState_getReg_setReg_self _ 10 _ (by simp [VmState.setReg]; omega)]
+  have hsub : regMaskSub (((((outM &&& ~~~regBit 10) &&& ~~~regBit 9) &&& ~~~regBit 8) &&& ~~~regBit 7) &&& ~~~regBit 6)
+                         (outM &&& ~~~calleeSavedMask) := by
+    apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
+    have hmask : ∀ k : Fin 16,
+        (calleeSavedMask.toBitVec.getLsbD k.val) =
+        ((regBit 6).toBitVec.getLsbD k.val || (regBit 7).toBitVec.getLsbD k.val ||
+         (regBit 8).toBitVec.getLsbD k.val || (regBit 9).toBitVec.getLsbD k.val ||
+         (regBit 10).toBitVec.getLsbD k.val) := by decide
+    simp only [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not,
+               hi, decide_true, Bool.true_and, hmask ⟨i, hi⟩]
+    cases outM.toBitVec.getLsbD i <;>
+    cases (regBit 6).toBitVec.getLsbD i <;>
+    cases (regBit 7).toBitVec.getLsbD i <;>
+    cases (regBit 8).toBitVec.getLsbD i <;>
+    cases (regBit 9).toBitVec.getLsbD i <;>
+    cases (regBit 10).toBitVec.getLsbD i <;> rfl
+  have h6 := regsAgreeOn_setReg 6 fr.savedR6 fr.savedR6 hwf1 hwf2 (fun _ _ => rfl) (regsAgreeOn_mono hsub h)
+  have h7 := regsAgreeOn_setReg 7 fr.savedR7 fr.savedR7
+    (setReg_preserves_regsWf _ _ _ hwf1) (setReg_preserves_regsWf _ _ _ hwf2) (fun _ _ => rfl) h6
+  have h8 := regsAgreeOn_setReg 8 fr.savedR8 fr.savedR8
+    (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hwf1))
+    (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hwf2)) (fun _ _ => rfl) h7
+  have h9 := regsAgreeOn_setReg 9 fr.savedR9 fr.savedR9
+    (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hwf1)))
+    (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hwf2)))
+    (fun _ _ => rfl) h8
+  exact regsAgreeOn_setReg 10 fr.savedR10 fr.savedR10
+    (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hwf1))))
+    (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hwf2))))
+    (fun _ _ => rfl) h9
+
+private theorem stepMacroCond_valid_wr {st nextSt st' : PackedIrState} {cost : Nat}
+    {oocPc : Nat → Nat} (hnext : PackedIrStateValid nextSt) :
+    (stepMacroCond st cost oocPc nextSt = .cont st' → PackedIrStateValid st') ∧
+    (∀ e sv, stepMacroCond st cost oocPc nextSt = .contSpan e st' sv → PackedIrStateValid st') := by
+  unfold stepMacroCond; dsimp only
+  split
+  · split <;> exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+  · split
+    · exact ⟨(fun h => by injection h with h; subst h; exact hnext), (fun _ _ h => by cases h)⟩
+    · exact ⟨(fun h => by cases h), (fun _ _ h => by injection h with _ h _; subst h; exact hnext)⟩
+
+private theorem stepMacroFaultAt_valid_wr {st st' : PackedIrState} {slotIdx : Nat} {code : ExitCode}
+    {faultVm : VmState} {memAt : Nat → GuestMem} :
+    (stepMacroFaultAt st slotIdx code faultVm memAt = .cont st' → PackedIrStateValid st') ∧
+    (∀ e sv, stepMacroFaultAt st slotIdx code faultVm memAt = .contSpan e st' sv → PackedIrStateValid st') := by
+  unfold stepMacroFaultAt; dsimp only
+  split <;> split <;> exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+
+private theorem stepWinStorePairCold_valid_wr (prog : PackedIrProg) {st st' : PackedIrState}
+    (hv : PackedIrStateValid st) (r1 r2 : UInt8) (nextPc : Nat) :
+    (stepWinStorePairCold prog st r1 r2 nextPc = .cont st' → PackedIrStateValid st') ∧
+    (∀ e sv, stepWinStorePairCold prog st r1 r2 nextPc = .contSpan e st' sv → PackedIrStateValid st') := by
+  unfold stepWinStorePairCold
+  cases prog.getSlot (st.vm.pc + 1) with
+  | fastWinStoreReg _ w base _ origOff2 _ =>
+    cases w with
+    | b8 =>
+      dsimp only
+      cases hm1 : st.vm.mem.storeWithCfg prog.cfg .b8 (st.vm.getReg base + sextInt64 (origOff2.toInt - 8)) (st.vm.getReg r1) with
+      | none => exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+      | some mem1 =>
+        dsimp only; split
+        · exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+        · cases hm2 : mem1.storeWithCfg prog.cfg .b8 (st.vm.getReg base + sextInt64 origOff2.toInt) (st.vm.getReg r2) with
+          | none => exact stepMacroFaultAt_valid_wr
+          | some mem2 =>
+            refine ⟨(fun h => by cases h), fun _ _ h => ?_⟩
+            injection h with _ h _; subst h
+            exact PackedIrState.valid_of_vm_update hv rfl
+              (memLayoutEq_trans (memLayoutEq_guestMem_storeWithCfg hm1) (memLayoutEq_guestMem_storeWithCfg hm2))
+    | _ => exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+  | _ => exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+
+private theorem stepMacro3_preserves_valid (prog : PackedIrProg) {st st' : PackedIrState}
+    (hv : PackedIrStateValid st) (kind : MacroKind) (sp ct ca r0 r1 r2 r3 : UInt8) (a0 a1 : UInt32)
+    (hk : kind = .pubkeyEqBranch ∨ kind = .winLoadPair64 ∨ kind = .winStorePair64) :
+    (stepMacroOp prog st kind sp ct ca r0 r1 r2 r3 a0 a1 = .cont st' → PackedIrStateValid st') ∧
+    (∀ e sv, stepMacroOp prog st kind sp ct ca r0 r1 r2 r3 a0 a1 = .contSpan e st' sv → PackedIrStateValid st') := by
+  rcases hk with rfl | rfl | rfl
+  · unfold stepMacroOp; dsimp only
+    cases (if prog.cfg.enableStackFrameGaps = true then none else st.getWin r0) <;>
+    cases (if prog.cfg.enableStackFrameGaps = true then none else st.getWin r1) <;> dsimp only
+    all_goals first
+      | (split
+         · exact stepMacroCond_valid_wr (PackedIrState.valid_clearWins _)
+         · exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩)
+      | (split
+         · split
+           · exact stepMacroCond_valid_wr (PackedIrState.valid_clearWins _)
+           all_goals exact stepMacroFaultAt_valid_wr
+         · exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩)
+  · unfold stepMacroOp; dsimp only
+    split; · exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+    split; · exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+    split; · exact stepMacroFaultAt_valid_wr
+    refine ⟨(fun h => by cases h), fun _ _ h => ?_⟩
+    injection h with _ h _; subst h
+    exact PackedIrState.valid_setReg2
+      (PackedIrState.valid_of_vm_update hv rfl (memLayoutEq_refl st.vm.mem))
+      r1 _ r2 _ (st.vm.pc + if sp == 0 then 1 else sp.toNat)
+  · unfold stepMacroOp; dsimp only
+    cases (if prog.cfg.enableStackFrameGaps = true then none else st.getWin r0) with
+    | none => exact stepWinStorePairCold_valid_wr prog hv r1 r2 _
+    | some lw =>
+      dsimp only; split
+      · split; · exact ⟨(fun h => by cases h), (fun _ _ h => by cases h)⟩
+        refine ⟨(fun h => by cases h), fun _ _ h => ?_⟩
+        injection h with _ h _; subst h
+        have hlay := memLayoutEq_trans
+          (memLayoutEq_writeRegionBytes st.vm.mem lw.region (lw.hostOff + a0.toNat) .b8 (st.vm.getReg r1))
+          (memLayoutEq_writeRegionBytes (writeRegionBytes st.vm.mem lw.region (lw.hostOff + a0.toNat) .b8 (st.vm.getReg r1))
+            lw.region (lw.hostOff + a0.toNat + 8) .b8 (st.vm.getReg r2))
+        exact PackedIrState.valid_of_vm_update hv rfl hlay
+      · exact stepWinStorePairCold_valid_wr prog hv r1 r2 _
+
+private theorem stateAgreeOn_clearWins_pc_frames {outM : UInt16} {v1 v2 : VmState}
+    (pc' : Nat) (frames' : Array CallFrame) (cold' : Bool)
+    (hcu : v1.cu = v2.cu) (hmem : v1.mem = v2.mem)
+    (hfv : v1.faultVaddr = v2.faultVaddr) (hfl : v1.faultLen = v2.faultLen)
+    (hfk : v1.faultKind = v2.faultKind) (hrd : v1.returnData = v2.returnData)
+    (hrp : v1.returnProgramId = v2.returnProgramId)
+    (hsz : v1.regs.size = v2.regs.size)
+    (hhi : ∀ i, 11 ≤ i → i < v2.regs.size → v1.regs[i]! = v2.regs[i]!)
+    (hwf1 : RegsWf v1) (hwf2 : RegsWf v2)
+    (hreg : RegsAgreeOn outM v1 v2) :
+    StateAgreeOn outM
+      (PackedIrState.clearWins { v1 with pc := pc', frames := frames' } cold')
+      (PackedIrState.clearWins { v2 with pc := pc', frames := frames' } cold') where
+  pcEq := rfl; cuEq := hcu; framesEq := rfl; memEq := hmem
+  faultVaddrEq := hfv; faultLenEq := hfl; faultKindEq := hfk
+  returnDataEq := hrd; returnProgramIdEq := hrp
+  regsSizeEq := hsz; regsHiEq := hhi; coldEq := rfl
+  wf1 := hwf1; wf2 := hwf2
+  valid1 := PackedIrState.valid_clearWins _ _; valid2 := PackedIrState.valid_clearWins _ _
+  regsAgree := hreg
+
+private theorem stateAgreeOn_exit_restore {inM outM : UInt16} {s1 s2 : PackedIrState}
+    (hS : StateAgreeOn inM s1 s2) (fr : CallFrame) (cold' : Bool)
+    (hout : regMaskSub (outM &&& ~~~calleeSavedMask) inM) :
+    StateAgreeOn outM
+      (PackedIrState.clearWins
+        ({ ({ s1.vm with cu := s1.vm.cu - 1 }.setReg 6 fr.savedR6
+            |>.setReg 7 fr.savedR7 |>.setReg 8 fr.savedR8 |>.setReg 9 fr.savedR9
+            |>.setReg 10 fr.savedR10) with pc := fr.returnPc, frames := s2.vm.frames.pop }) cold')
+      (PackedIrState.clearWins
+        ({ ({ s2.vm with cu := s2.vm.cu - 1 }.setReg 6 fr.savedR6
+            |>.setReg 7 fr.savedR7 |>.setReg 8 fr.savedR8 |>.setReg 9 fr.savedR9
+            |>.setReg 10 fr.savedR10) with pc := fr.returnPc, frames := s2.vm.frames.pop }) cold') := by
+  have hstep : ∀ {v1 v2 : VmState} (r : Reg) (val : UInt64),
+      v1.regs.size = v2.regs.size →
+      (∀ i, 11 ≤ i → i < v2.regs.size → v1.regs[i]! = v2.regs[i]!) →
+      (v1.setReg r val).regs.size = (v2.setReg r val).regs.size ∧
+      (∀ i, 11 ≤ i → i < (v2.setReg r val).regs.size → (v1.setReg r val).regs[i]! = (v2.setReg r val).regs[i]!) :=
+    fun r val hsz hhi =>
+      ⟨by unfold VmState.setReg; rw [array_set_bang_size, array_set_bang_size]; exact hsz,
+       regsHiEq_setReg_wr hsz hhi r val⟩
+  have h6 := hstep (v1 := { s1.vm with cu := s1.vm.cu - 1 }) (v2 := { s2.vm with cu := s2.vm.cu - 1 }) 6 fr.savedR6 hS.regsSizeEq hS.regsHiEq
+  have h7 := hstep 7 fr.savedR7 h6.1 h6.2
+  have h8 := hstep 8 fr.savedR8 h7.1 h7.2
+  have h9 := hstep 9 fr.savedR9 h8.1 h8.2
+  have h10 := hstep 10 fr.savedR10 h9.1 h9.2
+  exact stateAgreeOn_clearWins_pc_frames fr.returnPc s2.vm.frames.pop cold'
+    (by simp only [VmState.setReg, hS.cuEq])
+    (by simp only [VmState.setReg, hS.memEq])
+    (by simp only [VmState.setReg, hS.faultVaddrEq])
+    (by simp only [VmState.setReg, hS.faultLenEq])
+    (by simp only [VmState.setReg, hS.faultKindEq])
+    (by simp only [VmState.setReg, hS.returnDataEq])
+    (by simp only [VmState.setReg, hS.returnProgramIdEq])
+    h10.1 h10.2
+    (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _
+      (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hS.wf1)))))
+    (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _
+      (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hS.wf2)))))
+    (exit_restore_regsAgree (v1 := { s1.vm with cu := s1.vm.cu - 1 })
+      (v2 := { s2.vm with cu := s2.vm.cu - 1 }) fr hS.wf1 hS.wf2 (regsAgreeOn_mono hout hS.regsAgree))
+
+private theorem stepOpView_congr_macroOp (p' p : PackedIrProg) (sys : SyscallHandler)
+    (hsys : SyscallPcWf sys) (kind : MacroKind) (sp ct ca r0 r1 r2 r3 : UInt8) (a0 a1 : UInt32)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (ht1 : p'.getSlot (s2.vm.pc + 1) = p.getSlot (s2.vm.pc + 1))
+    (ht3 : p'.getSlot (s2.vm.pc + 3) = p.getSlot (s2.vm.pc + 3))
+    (hwinMacro : (kind = .pubkeyEqBranch ∨ kind = .winLoadPair64 ∨ kind = .winStorePair64) →
+      s1.win0 = s2.win0 ∧ s1.win1 = s2.win1)
+    (huse : regMaskSub (useMask (.macroOp kind sp ct ca r0 r1 r2 r3 a0 a1)) inMask)
+    (hout : regMaskSub (outMask &&& ~~~defMask (.macroOp kind sp ct ca r0 r1 r2 r3 a0 a1)) inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext)
+      (stepOpView p sys (.macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) s2 coldNext) := by
+  have hpc : s1.vm.pc = s2.vm.pc := hS.pcEq
+  have hcu : s1.vm.cu = s2.vm.cu := hS.cuEq
+  have hfr : s1.vm.frames = s2.vm.frames := hS.framesEq
+  have hmem : s1.vm.mem = s2.vm.mem := hS.memEq
+  have hce : s1.coldMidBlock = s2.coldMidBlock := hS.coldEq
+  have hget : ∀ r : Reg, regMaskSub (regBit r) (useMask (.macroOp kind sp ct ca r0 r1 r2 r3 a0 a1)) →
+      s1.vm.getReg r = s2.vm.getReg r :=
+    fun r hr => hS.getReg_eq r (fun _ => regMaskSub_trans hr huse)
+  cases kind with
+  | rot64Imm | rot32Imm | zextShift64 | sextShift64 | ubfx64 | leaImm64 =>
+    have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 := hget r1 (by simp [useMask, regMaskSub_refl])
+    simp only [stepOpView, stepMacroOp, stepMacroFixed, hpc, h1]
+    exact stepMacroCond_congr_obs hS.vmObsEq
+      (by rw [hce]; exact stateAgreeOn_setReg_step hS r0 _ (Int64.ofInt (decodeMacroCu ct))
+            (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s2.coldMidBlock
+            (by simpa [defMask, IrOpView.defRegMask, regBit] using hout))
+  | satSub64 | uMin64 | uMax64 | shiftAdd64 =>
+    have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 := hget r1 (by simp only [useMask]; exact regMaskSub_or_left _ _)
+    have h2 : s1.vm.getReg r2 = s2.vm.getReg r2 := hget r2 (by simp only [useMask]; exact regMaskSub_or_right _ _)
+    simp only [stepOpView, stepMacroOp, stepMacroFixed, hpc, h1, h2]
+    exact stepMacroCond_congr_obs hS.vmObsEq
+      (by rw [hce]; exact stateAgreeOn_setReg_step hS r0 _ _ (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s2.coldMidBlock
+            (by simpa [defMask, IrOpView.defRegMask, regBit] using hout))
+  | csel64 =>
+    have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 :=
+      hget r1 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_or_left _ _)))
+    have h2 : s1.vm.getReg r2 = s2.vm.getReg r2 :=
+      hget r2 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_right _ _) (regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_or_left _ _)))
+    have h3 : s1.vm.getReg r3 = s2.vm.getReg r3 :=
+      hget r3 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_right _ _) (regMaskSub_or_left _ _))
+    have hrhs : (if (((a0 >>> 8) &&& 1) == 1) = true then sext32To64 (Int32.ofUInt32 a1) else s1.vm.getReg ((a0 >>> 16) &&& 0xFF).toUInt8) =
+                (if (((a0 >>> 8) &&& 1) == 1) = true then sext32To64 (Int32.ofUInt32 a1) else s2.vm.getReg ((a0 >>> 16) &&& 0xFF).toUInt8) := by
+      split
+      · rfl
+      · rename_i hni
+        exact hget _ (by simp only [useMask, hni]; exact regMaskSub_or_right _ _)
+    simp only [stepOpView, stepMacroOp, hpc, h1, h2, h3, hrhs]
+    exact stepMacroCond_congr_obs hS.vmObsEq
+      (by rw [hce]; exact stateAgreeOn_setReg_step hS r0 _ _ (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s2.coldMidBlock
+            (by simpa [defMask, IrOpView.defRegMask, regBit] using hout))
+  | boolCset64 =>
+    have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 :=
+      hget r1 (by simp only [useMask]; exact regMaskSub_or_left _ _)
+    have hrhs : (if (((a0 >>> 8) &&& 1) == 1) = true then sext32To64 (Int32.ofUInt32 a1) else s1.vm.getReg r2) =
+                (if (((a0 >>> 8) &&& 1) == 1) = true then sext32To64 (Int32.ofUInt32 a1) else s2.vm.getReg r2) := by
+      split
+      · rfl
+      · rename_i hni
+        exact hget r2 (by simp only [useMask, hni]; exact regMaskSub_or_right _ _)
+    simp only [stepOpView, stepMacroOp, hpc, h1, hrhs]
+    exact stepMacroCond_congr_obs hS.vmObsEq
+      (by rw [hce]; exact stateAgreeOn_setReg_step hS r0 _ _ (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s2.coldMidBlock
+            (by simpa [defMask, IrOpView.defRegMask, regBit] using hout))
+  | u128Add | u128Sub =>
+    have h0 : s1.vm.getReg r0 = s2.vm.getReg r0 :=
+      hget r0 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_or_left _ _)))
+    have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 :=
+      hget r1 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_right _ _) (regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_or_left _ _)))
+    have h2 : s1.vm.getReg r2 = s2.vm.getReg r2 :=
+      hget r2 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_right _ _) (regMaskSub_or_left _ _))
+    have h3 : s1.vm.getReg r3 = s2.vm.getReg r3 :=
+      hget r3 (by simp only [useMask]; exact regMaskSub_or_right _ _)
+    simp only [stepOpView, stepMacroOp, hpc, h0, h1, h2, h3, ht1]
+    exact stepMacroCond_congr_obs hS.vmObsEq
+      (stateAgreeOn_setReg2_step hS r0 _ r1 _ _ (s2.vm.pc + if sp == 0 then 1 else sp.toNat)
+        (by simpa [defMask, IrOpView.defRegMask, regBit] using hout))
+  | constUdiv64 =>
+    have h0 : s1.vm.getReg r0 = s2.vm.getReg r0 := hget r0 (by simp [useMask, regMaskSub_refl])
+    simp only [stepOpView, stepMacroOp, stepMacroFixed, hpc, h0]
+    by_cases hz : ((if ((a0 >>> 1) &&& 1) == 1 then a1.toUInt64 else sext32To64 (Int32.ofUInt32 a1)) == 0) = true
+    · simp only [hz, ↓reduceIte, StepOutcomeObsRel]
+      exact ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+    · simp only [hz]
+      exact stepMacroCond_congr_obs hS.vmObsEq
+        (by rw [hce]; exact stateAgreeOn_setReg_step hS r0 _ (Int64.ofInt (decodeMacroCu ct))
+              (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s2.coldMidBlock
+              (by simpa [defMask, IrOpView.defRegMask, regBit] using hout))
+  | constUdiv32 =>
+    have h0 : s1.vm.getReg r0 = s2.vm.getReg r0 := hget r0 (by simp [useMask, regMaskSub_refl])
+    simp only [stepOpView, stepMacroOp, stepMacroFixed, hpc, h0]
+    by_cases hz : (a1 == 0) = true
+    · simp only [hz, ↓reduceIte, StepOutcomeObsRel]
+      exact ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+    · simp only [hz]
+      exact stepMacroCond_congr_obs hS.vmObsEq
+        (by rw [hce]; exact stateAgreeOn_setReg_step hS r0 _ (Int64.ofInt (decodeMacroCu ct))
+              (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s2.coldMidBlock
+              (by simpa [defMask, IrOpView.defRegMask, regBit] using hout))
+  | pubkeyEqBranch =>
+    have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
+    have ⟨hw0, hw1⟩ := hwinMacro (Or.inl rfl)
+    have hstEq : s1 = s2 := by
+      cases s1; cases s2; dsimp only at hvmEq hw0 hw1 hce
+      subst hvmEq; subst hw0; subst hw1; subst hce; rfl
+    subst hstEq
+    have hstepEq : stepOpView p' sys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext =
+                   stepOpView p sys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext := by
+      simp only [stepOpView, stepMacroOp, hhdr.cfg_eq, ht1, ht3]
+    rw [hstepEq]
+    cases hres : stepOpView p sys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext with
+    | halt c v => dsimp only [StepOutcomeObsRel]; exact OutcomeObsEq.refl _
+    | haltSpan e c v sv => exact ⟨rfl, OutcomeObsEq.refl _, fun _ _ _ => OutcomeObsEq.refl _⟩
+    | cont st' =>
+      have hwf' := (stepOpView_preserves_regsWf p sys hsys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1).1 hres
+      have hv' := (stepMacro3_preserves_valid p hS.valid1 .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1 (Or.inl rfl)).1 hres
+      exact { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
+              faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
+              returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
+              regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
+              wf1 := hwf', wf2 := hwf',
+              valid1 := hv', valid2 := hv', regsAgree := regsAgreeOn_refl _ _ }
+    | contSpan e st' sv =>
+      have hwf' := (stepOpView_preserves_regsWf p sys hsys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1).2 e sv hres
+      have hv' := (stepMacro3_preserves_valid p hS.valid1 .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1 (Or.inl rfl)).2 e sv hres
+      exact ⟨rfl, { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
+                    faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
+                    returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
+                    regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
+                    wf1 := hwf', wf2 := hwf',
+                    valid1 := hv', valid2 := hv',
+                    regsAgree := regsAgreeOn_refl _ _ },
+             fun _ _ _ => OutcomeObsEq.refl _⟩
+  | winLoadPair64 =>
+    have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
+    have ⟨hw0, hw1⟩ := hwinMacro (Or.inr (Or.inl rfl))
+    have hstEq : s1 = s2 := by
+      cases s1; cases s2; dsimp only at hvmEq hw0 hw1 hce
+      subst hvmEq; subst hw0; subst hw1; subst hce; rfl
+    subst hstEq
+    have hstepEq : stepOpView p' sys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext =
+                   stepOpView p sys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext := by
+      simp only [stepOpView, stepMacroOp, hhdr.cfg_eq, ht1]
+    rw [hstepEq]
+    cases hres : stepOpView p sys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext with
+    | halt c v => dsimp only [StepOutcomeObsRel]; exact OutcomeObsEq.refl _
+    | haltSpan e c v sv => exact ⟨rfl, OutcomeObsEq.refl _, fun _ _ _ => OutcomeObsEq.refl _⟩
+    | cont st' =>
+      have hwf' := (stepOpView_preserves_regsWf p sys hsys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1).1 hres
+      have hv' := (stepMacro3_preserves_valid p hS.valid1 .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1 (Or.inr (Or.inl rfl))).1 hres
+      exact { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
+              faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
+              returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
+              regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
+              wf1 := hwf', wf2 := hwf',
+              valid1 := hv', valid2 := hv', regsAgree := regsAgreeOn_refl _ _ }
+    | contSpan e st' sv =>
+      have hwf' := (stepOpView_preserves_regsWf p sys hsys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1).2 e sv hres
+      have hv' := (stepMacro3_preserves_valid p hS.valid1 .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1 (Or.inr (Or.inl rfl))).2 e sv hres
+      exact ⟨rfl, { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
+                    faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
+                    returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
+                    regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
+                    wf1 := hwf', wf2 := hwf',
+                    valid1 := hv', valid2 := hv',
+                    regsAgree := regsAgreeOn_refl _ _ },
+             fun _ _ _ => OutcomeObsEq.refl _⟩
+  | winStorePair64 =>
+    have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
+    have ⟨hw0, hw1⟩ := hwinMacro (Or.inr (Or.inr rfl))
+    have hstEq : s1 = s2 := by
+      cases s1; cases s2; dsimp only at hvmEq hw0 hw1 hce
+      subst hvmEq; subst hw0; subst hw1; subst hce; rfl
+    subst hstEq
+    have hstepEq : stepOpView p' sys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext =
+                   stepOpView p sys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext := by
+      simp only [stepOpView, stepMacroOp, stepWinStorePairCold, hhdr.cfg_eq, ht1]
+    rw [hstepEq]
+    cases hres : stepOpView p sys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext with
+    | halt c v => dsimp only [StepOutcomeObsRel]; exact OutcomeObsEq.refl _
+    | haltSpan e c v sv => exact ⟨rfl, OutcomeObsEq.refl _, fun _ _ _ => OutcomeObsEq.refl _⟩
+    | cont st' =>
+      have hwf' := (stepOpView_preserves_regsWf p sys hsys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1).1 hres
+      have hv' := (stepMacro3_preserves_valid p hS.valid1 .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1 (Or.inr (Or.inr rfl))).1 hres
+      exact { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
+              faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
+              returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
+              regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
+              wf1 := hwf', wf2 := hwf',
+              valid1 := hv', valid2 := hv', regsAgree := regsAgreeOn_refl _ _ }
+    | contSpan e st' sv =>
+      have hwf' := (stepOpView_preserves_regsWf p sys hsys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1).2 e sv hres
+      have hv' := (stepMacro3_preserves_valid p hS.valid1 .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1 (Or.inr (Or.inr rfl))).2 e sv hres
+      exact ⟨rfl, { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
+                    faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
+                    returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
+                    regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
+                    wf1 := hwf', wf2 := hwf',
+                    valid1 := hv', valid2 := hv',
+                    regsAgree := regsAgreeOn_refl _ _ },
+             fun _ _ _ => OutcomeObsEq.refl _⟩
+
+private theorem evalAlu64_imm_congr (v : Version) (aop : AluOp) (a1 a2 b : UInt64)
+    (ha : aop ≠ .mov → a1 = a2) :
+    evalAlu64 v aop true a1 b = evalAlu64 v aop true a2 b := by
+  cases aop with | mov => rfl | _ => rw [ha (by decide)]
+
+private theorem evalAlu64_reg_congr (v : Version) (aop : AluOp) (a1 a2 b1 b2 : UInt64)
+    (ha : aop ≠ .mov → a1 = a2) (hb : aop ≠ .neg → b1 = b2) :
+    evalAlu64 v aop false a1 b1 = evalAlu64 v aop false a2 b2 := by
+  cases aop with
+  | mov => simp [evalAlu64, hb (by decide)]
+  | neg => simp [evalAlu64, ha (by decide)]
+  | _ => rw [ha (by decide), hb (by decide)]
+
+private theorem evalAlu32_imm_congr (v : Version) (aop : AluOp) (a1 a2 b : UInt64)
+    (ha : aop ≠ .mov → a1 = a2) :
+    evalAlu32 v aop true a1 b = evalAlu32 v aop true a2 b := by
+  cases aop with | mov => rfl | _ => rw [ha (by decide)]
+
+private theorem evalAlu32_reg_congr (v : Version) (aop : AluOp) (a1 a2 b1 b2 : UInt64)
+    (ha : aop ≠ .mov → a1 = a2) (hb : aop ≠ .neg → b1 = b2) :
+    evalAlu32 v aop false a1 b1 = evalAlu32 v aop false a2 b2 := by
+  cases aop with
+  | mov => simp [evalAlu32, hb (by decide)]
+  | neg => simp [evalAlu32, ha (by decide)]
+  | _ => rw [ha (by decide), hb (by decide)]
+
+private theorem stateAgreeOn_store_step {inM outM : UInt16} {s1 s2 : PackedIrState}
+    (hS : StateAgreeOn inM s1 s2) (mem' : GuestMem) (nextPc : Nat) (cold' : Bool)
+    (hml2 : MemLayoutEq s2.vm.mem mem') (hout : regMaskSub outM inM) :
+    StateAgreeOn outM
+      { s1 with vm := { s1.vm with cu := s1.vm.cu - 1, mem := mem', pc := nextPc }, coldMidBlock := cold' }
+      { s2 with vm := { s2.vm with cu := s2.vm.cu - 1, mem := mem', pc := nextPc }, coldMidBlock := cold' } where
+  pcEq := rfl
+  cuEq := by simp [hS.cuEq]
+  framesEq := hS.framesEq
+  memEq := rfl
+  faultVaddrEq := hS.faultVaddrEq
+  faultLenEq := hS.faultLenEq
+  faultKindEq := hS.faultKindEq
+  returnDataEq := hS.returnDataEq
+  returnProgramIdEq := hS.returnProgramIdEq
+  regsSizeEq := hS.regsSizeEq
+  regsHiEq := hS.regsHiEq
+  coldEq := rfl
+  wf1 := hS.wf1
+  wf2 := hS.wf2
+  valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (by rw [hS.memEq]; exact hml2)
+  valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl hml2
+  regsAgree := regsAgreeOn_mono hout hS.regsAgree
+
+private theorem stateAgreeOn_clearWins_step {inM outM : UInt16} {s1 s2 : PackedIrState}
+    (hS : StateAgreeOn inM s1 s2) (nextPc : Nat) (deltaCu : Int64) (cold' : Bool)
+    (hout : regMaskSub outM inM) :
+    StateAgreeOn outM
+      (PackedIrState.clearWins { s1.vm with cu := s1.vm.cu - deltaCu, pc := nextPc } cold')
+      (PackedIrState.clearWins { s2.vm with cu := s2.vm.cu - deltaCu, pc := nextPc } cold') where
+  pcEq := rfl
+  cuEq := by simp [PackedIrState.clearWins, hS.cuEq]
+  framesEq := hS.framesEq
+  memEq := hS.memEq
+  faultVaddrEq := hS.faultVaddrEq
+  faultLenEq := hS.faultLenEq
+  faultKindEq := hS.faultKindEq
+  returnDataEq := hS.returnDataEq
+  returnProgramIdEq := hS.returnProgramIdEq
+  regsSizeEq := hS.regsSizeEq
+  regsHiEq := hS.regsHiEq
+  coldEq := rfl
+  wf1 := hS.wf1
+  wf2 := hS.wf2
+  valid1 := PackedIrState.valid_clearWins _ _
+  valid2 := PackedIrState.valid_clearWins _ _
+  regsAgree := regsAgreeOn_mono hout hS.regsAgree
+
+private theorem stepOpView_congr_callImm (p' p : PackedIrProg) (sys : SyscallHandler)
+    (tgtU32 : UInt32) (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (hemp : ∀ q, (p'.getSlot q == .empty) = (p.getSlot q == .empty))
+    (huse : regMaskSub calleeSavedMask inMask)
+    (hout : regMaskSub (outMask &&& ~~~regBit 10) inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.callImm tgtU32) s1 coldNext)
+      (stepOpView p sys (.callImm tgtU32) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hgr : ∀ (v : VmState) (r : Reg), ({ v with cu := v.cu - 1 }).getReg r = v.getReg r := fun _ _ => rfl
+  have hpc : s1.vm.pc = s2.vm.pc := hS.pcEq
+  have hcu : s1.vm.cu = s2.vm.cu := hS.cuEq
+  have hfr : s1.vm.frames = s2.vm.frames := hS.framesEq
+  have hmem : s1.vm.mem = s2.vm.mem := hS.memEq
+  have hget : ∀ r : Reg, regMaskSub (regBit r) calleeSavedMask → s1.vm.getReg r = s2.vm.getReg r :=
+    fun r hr => hS.getReg_eq r (fun _ => regMaskSub_trans hr huse)
+  have hr6 : s1.vm.getReg 6 = s2.vm.getReg 6 := hget 6 (by unfold regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
+  have hr7 : s1.vm.getReg 7 = s2.vm.getReg 7 := hget 7 (by unfold regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
+  have hr8 : s1.vm.getReg 8 = s2.vm.getReg 8 := hget 8 (by unfold regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
+  have hr9 : s1.vm.getReg 9 = s2.vm.getReg 9 := hget 9 (by unfold regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
+  have hr10 : s1.vm.getReg 10 = s2.vm.getReg 10 := hget 10 (by unfold regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.numSlots_eq, hhdr.cfg_eq, hhdr.version_eq, hL, hemp, hgr]
+  by_cases h1 : (tgtU32.toNat ≥ p.numSlots || p.getSlot tgtU32.toNat == .empty) = true
+  · simp only [h1, ↓reduceIte]
+    exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+  · simp only [h1]
+    have hszEq : s1.vm.frames.size = s2.vm.frames.size := by rw [hfr]
+    by_cases h2 : s2.vm.frames.size + 1 ≥ p.cfg.maxCallDepth
+    · have h2' : s1.vm.frames.size + 1 ≥ p.cfg.maxCallDepth := by omega
+      simp only [h2, h2', ↓reduceIte]
+      exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+    · have h2' : ¬ s1.vm.frames.size + 1 ≥ p.cfg.maxCallDepth := by omega
+      simp only [h2, h2', ↓reduceIte]
+      exact
+        { pcEq := rfl
+          cuEq := by simp [PackedIrState.clearWins, VmState.setReg, hcu]
+          framesEq := by
+            simp only [PackedIrState.clearWins, VmState.setReg, hfr, hr6, hr7, hr8, hr9, hr10, hpc]
+          memEq := hmem
+          faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq
+          returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq
+          regsSizeEq := by simp [PackedIrState.clearWins, VmState.setReg, hS.regsSizeEq]
+          regsHiEq := by
+            simp only [PackedIrState.clearWins, hr10]
+            exact regsHiEq_setReg_wr hS.regsSizeEq hS.regsHiEq 10 _
+          coldEq := rfl
+          wf1 := setReg_preserves_regsWf _ _ _ hS.wf1
+          wf2 := setReg_preserves_regsWf _ _ _ hS.wf2
+          valid1 := PackedIrState.valid_clearWins _ _
+          valid2 := PackedIrState.valid_clearWins _ _
+          regsAgree := by
+            have hreg := regsAgreeOn_setReg (m := outMask) 10
+              (s1.vm.getReg 10 + callFrameBump p.version p.cfg)
+              (s2.vm.getReg 10 + callFrameBump p.version p.cfg)
+              hS.wf1 hS.wf2 (fun _ _ => by rw [hr10])
+              (regsAgreeOn_mono hout hS.regsAgree)
+            exact fun r hr hb => hreg r hr hb }
+
+private theorem stepOpView_congr_checkedWindow (p' p : PackedIrProg) (sys : SyscallHandler)
+    (ws : UInt8) (wr : Bool) (base : Reg) (minOff : Int32) (span : UInt32)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (hout : regMaskSub outMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.checkedWindow ws wr base minOff span) s1 coldNext)
+      (stepOpView p sys (.checkedWindow ws wr base minOff span) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hpc : s1.vm.pc = s2.vm.pc := hS.pcEq
+  have hcu : s1.vm.cu = s2.vm.cu := hS.cuEq
+  have hfr : s1.vm.frames = s2.vm.frames := hS.framesEq
+  have hmem : s1.vm.mem = s2.vm.mem := hS.memEq
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hpc]
+  let coldCW : Bool := coldNext && !p.isLeader (s2.vm.pc + 1)
+  have hcwValid : ∀ (st : PackedIrState), PackedIrStateValid st →
+      PackedIrStateValid
+        (PackedIrState.setWin
+          { st with
+            vm := { st.vm with cu := st.vm.cu - 1, pc := s2.vm.pc + 1 }
+            coldMidBlock := coldCW }
+          ws
+          (if p.cfg.enableStackFrameGaps then none
+           else checkWindow st.vm.mem base (st.vm.getReg base) minOff.toInt span.toNat wr)) := by
+    intro st hv
+    have hup : PackedIrStateValid
+        { st with vm := { st.vm with cu := st.vm.cu - 1, pc := s2.vm.pc + 1 }, coldMidBlock := coldCW } :=
+      PackedIrState.valid_of_vm_update hv rfl (memLayoutEq_refl _)
+    exact PackedIrState.valid_setWin hup ws
+      (if p.cfg.enableStackFrameGaps then none
+       else checkWindow st.vm.mem base (st.vm.getReg base) minOff.toInt span.toNat wr)
+      (fun lw hlw => by
+        split at hlw; · cases hlw
+        exact checkWindow_valid { st.vm with cu := st.vm.cu - 1, pc := s2.vm.pc + 1 } base minOff.toInt span.toNat wr lw hlw)
+  have hsetVm : ∀ (st : PackedIrState) (w : Option LiveWindow), (st.setWin ws w).vm = st.vm := by
+    intro st w; unfold PackedIrState.setWin; split <;> rfl
+  have hsetCold : ∀ (st : PackedIrState) (w : Option LiveWindow), (st.setWin ws w).coldMidBlock = st.coldMidBlock := by
+    intro st w; unfold PackedIrState.setWin; split <;> rfl
+  exact { pcEq := by simp [hsetVm], cuEq := by simp [hsetVm, hcu], framesEq := by simp [hsetVm, hfr],
+          memEq := by simp [hsetVm, hmem], faultVaddrEq := by simp [hsetVm, hS.faultVaddrEq],
+          faultLenEq := by simp [hsetVm, hS.faultLenEq], faultKindEq := by simp [hsetVm, hS.faultKindEq],
+          returnDataEq := by simp [hsetVm, hS.returnDataEq], returnProgramIdEq := by simp [hsetVm, hS.returnProgramIdEq],
+          regsSizeEq := by simp [hsetVm, hS.regsSizeEq],
+          regsHiEq := (by simp only [hsetVm]; exact hS.regsHiEq),
+          coldEq := by simp [hsetCold],
+          wf1 := (by simp only [hsetVm]; exact hS.wf1),
+          wf2 := (by simp only [hsetVm]; exact hS.wf2),
+          valid1 := hcwValid s1 hS.valid1, valid2 := hcwValid s2 hS.valid2,
+          regsAgree := (by simp only [hsetVm]; exact regsAgreeOn_mono hout hS.regsAgree) }
+
+private theorem stepOpView_congr_fusedCmpBranch (p' p : PackedIrProg) (sys : SyscallHandler)
+    (is32 isImm : Bool) (aop : AluOp) (cond : JmpCond) (dst src : Reg) (brOff : Int16)
+    (aluImm cmpImm : Int32) (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (huse : regMaskSub (useMask (.fusedCmpBranch is32 isImm aop cond dst src brOff aluImm cmpImm)) inMask)
+    (hout : regMaskSub outMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.fusedCmpBranch is32 isImm aop cond dst src brOff aluImm cmpImm) s1 coldNext)
+      (stepOpView p sys (.fusedCmpBranch is32 isImm aop cond dst src brOff aluImm cmpImm) s2 coldNext) := by
+  have hgr : ∀ (v : VmState) (r : Reg), ({ v with cu := v.cu - 1 }).getReg r = v.getReg r := fun _ _ => rfl
+  have hpc : s1.vm.pc = s2.vm.pc := hS.pcEq
+  have hcu : s1.vm.cu = s2.vm.cu := hS.cuEq
+  have hfr : s1.vm.frames = s2.vm.frames := hS.framesEq
+  have hmem : s1.vm.mem = s2.vm.mem := hS.memEq
+  have hget : ∀ r : Reg, regMaskSub (regBit r) (useMask (.fusedCmpBranch is32 isImm aop cond dst src brOff aluImm cmpImm)) →
+      s1.vm.getReg r = s2.vm.getReg r :=
+    fun r hr => hS.getReg_eq r (fun _ => regMaskSub_trans hr huse)
+  have hbEq : (if isImm then sext32To64 aluImm else s1.vm.getReg src) =
+              (if isImm then sext32To64 aluImm else s2.vm.getReg src) := by
+    cases isImm with
+    | true => rfl
+    | false =>
+      have hs : s1.vm.getReg src = s2.vm.getReg src :=
+        hget src (by simp only [useMask, Bool.false_eq_true, ↓reduceIte]; exact regMaskSub_or_right _ _)
+      simp [hs]
+  have haEq : aop ≠ .mov → s1.vm.getReg dst = s2.vm.getReg dst := fun hne =>
+    hget dst (by simp only [useMask, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]; exact regMaskSub_or_left _ _)
+  have hresEq :
+      (if is32 then evalAlu32 p.version aop isImm (s1.vm.getReg dst) (if isImm then sext32To64 aluImm else s1.vm.getReg src)
+       else evalAlu64 p.version aop isImm (s1.vm.getReg dst) (if isImm then sext32To64 aluImm else s1.vm.getReg src)) =
+      (if is32 then evalAlu32 p.version aop isImm (s2.vm.getReg dst) (if isImm then sext32To64 aluImm else s2.vm.getReg src)
+       else evalAlu64 p.version aop isImm (s2.vm.getReg dst) (if isImm then sext32To64 aluImm else s2.vm.getReg src)) := by
+    rw [hbEq]
+    cases is32 <;> cases isImm
+    · exact evalAlu64_reg_congr p.version aop _ _ _ _ haEq (fun _ => rfl)
+    · exact evalAlu64_imm_congr p.version aop _ _ _ haEq
+    · exact evalAlu32_reg_congr p.version aop _ _ _ _ haEq (fun _ => rfl)
+    · exact evalAlu32_imm_congr p.version aop _ _ _ haEq
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hgr]
+  rw [hresEq, hpc]
+  cases (if is32 then evalAlu32 p.version aop isImm (s2.vm.getReg dst) (if isImm then sext32To64 aluImm else s2.vm.getReg src)
+         else evalAlu64 p.version aop isImm (s2.vm.getReg dst) (if isImm then sext32To64 aluImm else s2.vm.getReg src)) with
+  | none =>
+    dsimp only [StepOutcomeObsRel]
+    exact ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+  | some v =>
+    rw [hcu]
+    by_cases hcu1 : s2.vm.cu - 1 ≤ 0
+    · simp only [hcu1, ↓reduceIte]
+      dsimp only [StepOutcomeObsRel]
+      exact ⟨rfl, rfl, rfl, hfr, hmem, fun h => by cases h⟩
+    · simp only [hcu1, ↓reduceIte]
+      dsimp only [StepOutcomeObsRel]
+      refine ⟨rfl, ?_, fun _ _ _ => ⟨rfl, rfl, rfl, hfr, hmem, fun h => by cases h⟩⟩
+      exact { pcEq := rfl, cuEq := rfl, framesEq := hfr, memEq := hmem,
+              faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
+              returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
+              regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
+              wf1 := hS.wf1, wf2 := hS.wf2,
+              valid1 := PackedIrState.valid_clearWins _ _, valid2 := PackedIrState.valid_clearWins _ _,
+              regsAgree := regsAgreeOn_mono hout hS.regsAgree }
+
+private theorem stepOpView_congr_ldx (p' p : PackedIrProg) (sys : SyscallHandler)
+    (w : MemWidth) (dst src : Reg) (off : Int16)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (hs : s1.vm.getReg src = s2.vm.getReg src)
+    (hout : regMaskSub (outMask &&& ~~~regBit dst) inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.ldx w dst src off) s1 coldNext)
+      (stepOpView p sys (.ldx w dst src off) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hgr : ∀ (v : VmState) (r : Reg), ({ v with cu := v.cu - 1 }).getReg r = v.getReg r := fun _ _ => rfl
+  have hpc := hS.pcEq; have hcu := hS.cuEq; have hfr := hS.framesEq; have hmem := hS.memEq
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hgr]
+  rw [hs, hmem]
+  cases s2.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg src + sextInt64 off.toInt) with
+  | none =>
+    dsimp only [StepOutcomeObsRel]
+    exact ⟨rfl, by simp [loadFaultVm, hpc], by simp [loadFaultVm, hcu],
+           by simp [loadFaultVm, hfr], by simp [loadFaultVm], fun h => by cases h⟩
+  | some v =>
+    dsimp only [StepOutcomeObsRel]
+    rw [hpc]
+    exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ hout hmem.symm
+
+private theorem stepOpView_congr_stx (p' p : PackedIrProg) (sys : SyscallHandler)
+    (w : MemWidth) (dst src : Reg) (off : Int16)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (hd : s1.vm.getReg dst = s2.vm.getReg dst)
+    (hs : s1.vm.getReg src = s2.vm.getReg src)
+    (hout : regMaskSub outMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.stx w dst src off) s1 coldNext)
+      (stepOpView p sys (.stx w dst src off) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hgr : ∀ (v : VmState) (r : Reg), ({ v with cu := v.cu - 1 }).getReg r = v.getReg r := fun _ _ => rfl
+  have hpc := hS.pcEq; have hcu := hS.cuEq; have hfr := hS.framesEq; have hmem := hS.memEq
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hgr]
+  rw [hd, hs, hmem, hpc]
+  cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg dst + sextInt64 off.toInt) (s2.vm.getReg src) with
+  | none => exact ⟨rfl, by simp [storeFaultVm], by simp [storeFaultVm, hcu],
+                   by simp [storeFaultVm, hfr], by simp [storeFaultVm], fun h => by cases h⟩
+  | some mem' => exact stateAgreeOn_store_step hS mem' (s2.vm.pc + 1) _ (memLayoutEq_guestMem_storeWithCfg hst) hout
+
+private theorem stepOpView_congr_stImm (p' p : PackedIrProg) (sys : SyscallHandler)
+    (w : MemWidth) (dst : Reg) (off : Int16) (imm : Int32)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (hd : s1.vm.getReg dst = s2.vm.getReg dst)
+    (hout : regMaskSub outMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.stImm w dst off imm) s1 coldNext)
+      (stepOpView p sys (.stImm w dst off imm) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hgr : ∀ (v : VmState) (r : Reg), ({ v with cu := v.cu - 1 }).getReg r = v.getReg r := fun _ _ => rfl
+  have hpc := hS.pcEq; have hcu := hS.cuEq; have hfr := hS.framesEq; have hmem := hS.memEq
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hgr]
+  rw [hd, hmem, hpc]
+  cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg dst + sextInt64 off.toInt) (sext32To64 imm) with
+  | none => exact ⟨rfl, by simp [storeFaultVm], by simp [storeFaultVm, hcu],
+                   by simp [storeFaultVm, hfr], by simp [storeFaultVm], fun h => by cases h⟩
+  | some mem' => exact stateAgreeOn_store_step hS mem' (s2.vm.pc + 1) _ (memLayoutEq_guestMem_storeWithCfg hst) hout
+
+private theorem stepOpView_congr_fastFrameLoad (p' p : PackedIrProg) (sys : SyscallHandler)
+    (w : MemWidth) (dst : Reg) (off : Int16)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (h10 : s1.vm.getReg 10 = s2.vm.getReg 10)
+    (hout : regMaskSub (outMask &&& ~~~regBit dst) inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.fastFrameLoad w dst off) s1 coldNext)
+      (stepOpView p sys (.fastFrameLoad w dst off) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hgr : ∀ (v : VmState) (r : Reg), ({ v with cu := v.cu - 1 }).getReg r = v.getReg r := fun _ _ => rfl
+  have hpc := hS.pcEq; have hcu := hS.cuEq; have hfr := hS.framesEq; have hmem := hS.memEq
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hgr]
+  rw [h10, hmem, hpc]
+  cases s2.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) with
+  | none =>
+    dsimp only [StepOutcomeObsRel]
+    exact ⟨rfl, by simp [loadFaultVm], by simp [loadFaultVm, hcu],
+           by simp [loadFaultVm, hfr], by simp [loadFaultVm], fun h => by cases h⟩
+  | some v =>
+    dsimp only [StepOutcomeObsRel]
+    exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ hout hmem.symm
+
+private theorem stepOpView_congr_fastFrameStoreReg (p' p : PackedIrProg) (sys : SyscallHandler)
+    (w : MemWidth) (src : Reg) (off : Int16)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (h10 : s1.vm.getReg 10 = s2.vm.getReg 10)
+    (hs : s1.vm.getReg src = s2.vm.getReg src)
+    (hout : regMaskSub outMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.fastFrameStoreReg w src off) s1 coldNext)
+      (stepOpView p sys (.fastFrameStoreReg w src off) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hgr : ∀ (v : VmState) (r : Reg), ({ v with cu := v.cu - 1 }).getReg r = v.getReg r := fun _ _ => rfl
+  have hpc := hS.pcEq; have hcu := hS.cuEq; have hfr := hS.framesEq; have hmem := hS.memEq
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hgr]
+  rw [h10, hs, hmem, hpc]
+  cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) (s2.vm.getReg src) with
+  | none => exact ⟨rfl, by simp [storeFaultVm], by simp [storeFaultVm, hcu],
+                   by simp [storeFaultVm, hfr], by simp [storeFaultVm], fun h => by cases h⟩
+  | some mem' => exact stateAgreeOn_store_step hS mem' (s2.vm.pc + 1) _ (memLayoutEq_guestMem_storeWithCfg hst) hout
+
+private theorem stepOpView_congr_fastFrameStoreImm (p' p : PackedIrProg) (sys : SyscallHandler)
+    (w : MemWidth) (off : Int16) (imm : Int32)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (h10 : s1.vm.getReg 10 = s2.vm.getReg 10)
+    (hout : regMaskSub outMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.fastFrameStoreImm w off imm) s1 coldNext)
+      (stepOpView p sys (.fastFrameStoreImm w off imm) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hgr : ∀ (v : VmState) (r : Reg), ({ v with cu := v.cu - 1 }).getReg r = v.getReg r := fun _ _ => rfl
+  have hpc := hS.pcEq; have hcu := hS.cuEq; have hfr := hS.framesEq; have hmem := hS.memEq
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hgr]
+  rw [h10, hmem, hpc]
+  cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) (sext32To64 imm) with
+  | none => exact ⟨rfl, by simp [storeFaultVm], by simp [storeFaultVm, hcu],
+                   by simp [storeFaultVm, hfr], by simp [storeFaultVm], fun h => by cases h⟩
+  | some mem' => exact stateAgreeOn_store_step hS mem' (s2.vm.pc + 1) _ (memLayoutEq_guestMem_storeWithCfg hst) hout
+
+private theorem stepOpView_congr_callSyscall (p' p : PackedIrProg) (sys : SyscallHandler)
+    (hsys : SyscallPcWf sys) (hash : UInt32)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (huse : regMaskSub allRegsMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.callSyscall hash) s1 coldNext)
+      (stepOpView p sys (.callSyscall hash) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
+  simp only [stepOpView, IrOpView.slotSpan, hL, hvmEq]
+  cases hs : sys hash { s2.vm with cu := s2.vm.cu - 1, pc := s2.vm.pc + 1 } with
+  | halt c vm' =>
+    dsimp only [StepOutcomeObsRel]
+    exact OutcomeObsEq.refl _
+  | cont vm' =>
+    dsimp only [StepOutcomeObsRel]
+    have hwf' := (hsys hash { s2.vm with cu := s2.vm.cu - 1, pc := s2.vm.pc + 1 } vm' hS.wf2 hs).1
+    exact stateAgreeOn_of_vm_eq_clearWins _ hwf'
+
+private theorem stepOpView_congr_callReg (p' p : PackedIrProg) (sys : SyscallHandler)
+    (r : Reg) (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (huse : regMaskSub allRegsMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.callReg r) s1 coldNext)
+      (stepOpView p sys (.callReg r) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
+  simp only [stepOpView, IrOpView.slotSpan, hhdr.numSlots_eq, hhdr.cfg_eq, hhdr.version_eq, hL, hvmEq]
+  split; · dsimp only [StepOutcomeObsRel]; exact OutcomeObsEq.refl _
+  split; · dsimp only [StepOutcomeObsRel]; exact OutcomeObsEq.refl _
+  split; · dsimp only [StepOutcomeObsRel]; exact OutcomeObsEq.refl _
+  dsimp only [StepOutcomeObsRel]
+  exact stateAgreeOn_of_vm_eq_clearWins _ (setReg_preserves_regsWf _ _ _ hS.wf2)
+
+private theorem stepOpView_congr_exit (p' p : PackedIrProg) (sys : SyscallHandler)
+    (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (huse : regMaskSub exitUseMask inMask)
+    (hout : regMaskSub (outMask &&& ~~~calleeSavedMask) inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys .exit s1 coldNext)
+      (stepOpView p sys .exit s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hpc := hS.pcEq; have hcu := hS.cuEq; have hfr := hS.framesEq; have hmem := hS.memEq
+  simp only [stepOpView, hL, hfr]
+  by_cases hpos : s2.vm.frames.size > 0
+  · simp only [hpos, ↓reduceIte]
+    exact stateAgreeOn_exit_restore hS s2.vm.frames.back!
+      (coldNext && !p.isLeader s2.vm.frames.back!.returnPc) hout
+  · simp only [hpos, ↓reduceIte]
+    have hr0 : s1.vm.getReg 0 = s2.vm.getReg 0 :=
+      hS.getReg_eq 0 (fun _ => regMaskSub_trans (by unfold regMaskSub regBit IrOpView.regBit exitUseMask; decide) huse)
+    exact ⟨rfl, hpc, by rw [hcu], rfl, hmem, fun _ => hr0⟩
+
+private theorem stepOpView_congr_nop (p' p : PackedIrProg) (sys : SyscallHandler)
+    (cuCost : UInt8) (s1 s2 : PackedIrState) (coldNext : Bool) (inMask outMask : UInt16)
+    (hhdr : ProgHeaderEq p' p)
+    (hout : regMaskSub outMask inMask)
+    (hS : StateAgreeOn inMask s1 s2) :
+    StepOutcomeObsRel (StateAgreeOn outMask)
+      (stepOpView p' sys (.nop cuCost) s1 coldNext)
+      (stepOpView p sys (.nop cuCost) s2 coldNext) := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  have hpc := hS.pcEq; have hcu := hS.cuEq; have hfr := hS.framesEq; have hmem := hS.memEq
+  simp only [stepOpView, stepMacroFixed, IrOpView.slotSpan, hL, hpc]
+  exact stepMacroCond_congr_obs hS.vmObsEq
+    { pcEq := rfl, cuEq := by simp [hcu], framesEq := hfr, memEq := hmem,
+      faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
+      returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
+      regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
+      wf1 := hS.wf1, wf2 := hS.wf2,
+      valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (memLayoutEq_refl _),
+      valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl (memLayoutEq_refl _),
+      regsAgree := regsAgreeOn_mono hout hS.regsAgree }
 
 /-- **Semantic Read-Footprint Agreement (`stepOpView_congr_on_useMask`):**
     If two states `s1`, `s2` agree on `inMask` containing `useMask op ||| (outMask &&& ~~~defMask op)`
@@ -829,668 +1596,182 @@ theorem stepOpView_congr_on_useMask (p' p : PackedIrProg) (sys : SyscallHandler)
   have hmem : s1.vm.mem = s2.vm.mem := hS.memEq
   have hget : ∀ r : Reg, regMaskSub (regBit r) (useMask op) → s1.vm.getReg r = s2.vm.getReg r :=
     fun r hr => hS.getReg_eq r (fun _ => regMaskSub_trans hr huse)
-  have hStoreCont : ∀ (mem' : GuestMem) (hml1 : MemLayoutEq s1.vm.mem mem') (hml2 : MemLayoutEq s2.vm.mem mem')
-      (hsub : regMaskSub outM inMask → False → True), True := fun _ _ _ _ => trivial
   cases op with
   | empty =>
     simp only [stepOpView]
     exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
   | alu64Imm aop dst imm =>
-    have hvalEq : evalAlu64 p.version aop true (s1.vm.getReg dst) (sext32To64 imm) =
-                  evalAlu64 p.version aop true (s2.vm.getReg dst) (sext32To64 imm) := by
-      cases aop with
-      | mov => rfl
-      | _ =>
-        have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp [useMask, regMaskSub_refl])
-        rw [hd]
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hL, hpc, hgr, hvalEq]
+    have hvalEq := evalAlu64_imm_congr p.version aop (s1.vm.getReg dst) (s2.vm.getReg dst) (sext32To64 imm)
+      (fun hne => hget dst (by simp [useMask, beq_false_of_ne hne, regMaskSub_refl]))
+    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hL, hgr]
+    rw [hvalEq, hpc]
     cases evalAlu64 p.version aop true (s2.vm.getReg dst) (sext32To64 imm) with
-    | none => exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
-    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    | none => exact ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask, regBit] using hout)
   | alu64Reg aop dst src =>
-    have hvalEq : evalAlu64 p.version aop false (s1.vm.getReg dst) (s1.vm.getReg src) =
-                  evalAlu64 p.version aop false (s2.vm.getReg dst) (s2.vm.getReg src) := by
-      cases aop with
-      | mov =>
-        have hs : s1.vm.getReg src = s2.vm.getReg src := hget src (by simp [useMask, regMaskSub_refl])
-        simp [evalAlu64, hs]
-      | neg =>
-        have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp [useMask, regMaskSub_refl])
-        simp [evalAlu64, hd]
-      | _ =>
-        have hd : s1.vm.getReg dst = s2.vm.getReg dst :=
-          hget dst (by simp only [useMask]; exact regMaskSub_or_left _ _)
-        have hs : s1.vm.getReg src = s2.vm.getReg src :=
-          hget src (by simp only [useMask]; exact regMaskSub_or_right _ _)
-        rw [hd, hs]
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hL, hpc, hgr, hvalEq]
+    have hvalEq := evalAlu64_reg_congr p.version aop (s1.vm.getReg dst) (s2.vm.getReg dst) (s1.vm.getReg src) (s2.vm.getReg src)
+      (fun hne => hget dst (by
+        simp only [useMask, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
+        split; · exact regMaskSub_refl _
+        · exact regMaskSub_or_left _ _))
+      (fun hne => hget src (by
+        simp only [useMask]
+        split; · exact regMaskSub_refl _
+        · simp only [beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]; exact regMaskSub_or_right _ _))
+    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hL, hgr]
+    rw [hvalEq, hpc]
     cases evalAlu64 p.version aop false (s2.vm.getReg dst) (s2.vm.getReg src) with
-    | none => exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
-    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    | none => exact ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask, regBit] using hout)
   | alu32Imm aop dst imm =>
-    have hvalEq : evalAlu32 p.version aop true (s1.vm.getReg dst) (sext32To64 imm) =
-                  evalAlu32 p.version aop true (s2.vm.getReg dst) (sext32To64 imm) := by
-      cases aop with
-      | mov => rfl
-      | _ =>
-        have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp [useMask, regMaskSub_refl])
-        rw [hd]
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hL, hpc, hgr, hvalEq]
+    have hvalEq := evalAlu32_imm_congr p.version aop (s1.vm.getReg dst) (s2.vm.getReg dst) (sext32To64 imm)
+      (fun hne => hget dst (by simp [useMask, beq_false_of_ne hne, regMaskSub_refl]))
+    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hL, hgr]
+    rw [hvalEq, hpc]
     cases evalAlu32 p.version aop true (s2.vm.getReg dst) (sext32To64 imm) with
-    | none => exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
-    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    | none => exact ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask, regBit] using hout)
   | alu32Reg aop dst src =>
-    have hvalEq : evalAlu32 p.version aop false (s1.vm.getReg dst) (s1.vm.getReg src) =
-                  evalAlu32 p.version aop false (s2.vm.getReg dst) (s2.vm.getReg src) := by
-      cases aop with
-      | mov =>
-        have hs : s1.vm.getReg src = s2.vm.getReg src := hget src (by simp [useMask, regMaskSub_refl])
-        simp [evalAlu32, hs]
-      | neg =>
-        have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp [useMask, regMaskSub_refl])
-        simp [evalAlu32, hd]
-      | _ =>
-        have hd : s1.vm.getReg dst = s2.vm.getReg dst :=
-          hget dst (by simp only [useMask]; exact regMaskSub_or_left _ _)
-        have hs : s1.vm.getReg src = s2.vm.getReg src :=
-          hget src (by simp only [useMask]; exact regMaskSub_or_right _ _)
-        rw [hd, hs]
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hL, hpc, hgr, hvalEq]
+    have hvalEq := evalAlu32_reg_congr p.version aop (s1.vm.getReg dst) (s2.vm.getReg dst) (s1.vm.getReg src) (s2.vm.getReg src)
+      (fun hne => hget dst (by
+        simp only [useMask, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
+        split; · exact regMaskSub_refl _
+        · exact regMaskSub_or_left _ _))
+      (fun hne => hget src (by
+        simp only [useMask]
+        split; · exact regMaskSub_refl _
+        · simp only [beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]; exact regMaskSub_or_right _ _))
+    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hL, hgr]
+    rw [hvalEq, hpc]
     cases evalAlu32 p.version aop false (s2.vm.getReg dst) (s2.vm.getReg src) with
-    | none => exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
-    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    | none => exact ⟨rfl, rfl, by rw [hcu], hfr, hmem, fun h => by cases h⟩
+    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask, regBit] using hout)
   | endian k dst =>
     have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp [useMask, regMaskSub_refl])
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, hd]
-    exact stateAgreeOn_setReg_step hS dst _ 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    simp only [stepOpView, IrOpView.slotSpan, hL, hgr]
+    rw [hd, hpc]
+    exact stateAgreeOn_setReg_step hS dst _ 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask, regBit] using hout)
   | lddw dst imm64 =>
     simp only [stepOpView, IrOpView.slotSpan, hL, hpc]
-    exact stateAgreeOn_setReg_step hS dst imm64 1 (s2.vm.pc + 2) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    exact stateAgreeOn_setReg_step hS dst imm64 1 (s2.vm.pc + 2) _ (by simpa [defMask, IrOpView.defRegMask, regBit] using hout)
   | ldx w dst src off =>
-    have hs : s1.vm.getReg src = s2.vm.getReg src := hget src (by simp [useMask, regMaskSub_refl])
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hpc, hgr, hs]
-    have hldEq : s1.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg src + sextInt64 off.toInt) =
-                 s2.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg src + sextInt64 off.toInt) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.loadWithCfg p.cfg w _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.loadWithCfg p.cfg w _ with | none => _ | some _ => _)
-    rw [hldEq]
-    cases s2.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg src + sextInt64 off.toInt) with
-    | none => exact ⟨rfl, by simp [loadFaultVm, hpc], by simp [loadFaultVm, hcu],
-                     by simp [loadFaultVm, hfr], by simp [loadFaultVm, hmem], fun h => by cases h⟩
-    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    exact stepOpView_congr_ldx p' p sys w dst src off s1 s2 coldNext inMask outMask hhdr
+      (hget src (by simp [useMask, regMaskSub_refl]))
+      (by simpa [defMask, IrOpView.defRegMask, regBit] using hout) hS
   | stx w dst src off =>
-    have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp only [useMask]; exact regMaskSub_or_left _ _)
-    have hs : s1.vm.getReg src = s2.vm.getReg src := hget src (by simp only [useMask]; exact regMaskSub_or_right _ _)
-    have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hpc, hgr, hd, hs]
-    have hstEq : s1.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg dst + sextInt64 off.toInt) (s2.vm.getReg src) =
-                 s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg dst + sextInt64 off.toInt) (s2.vm.getReg src) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-    rw [hstEq]
-    cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg dst + sextInt64 off.toInt) (s2.vm.getReg src) with
-    | none => exact ⟨rfl, by simp [storeFaultVm, hpc], by simp [storeFaultVm, hcu],
-                     by simp [storeFaultVm, hfr], by simp [storeFaultVm, hmem], fun h => by cases h⟩
-    | some mem' =>
-      have hml2 := memLayoutEq_guestMem_storeWithCfg hst
-      exact { pcEq := rfl, cuEq := by simp [hcu], framesEq := hfr, memEq := rfl,
-              faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-              returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-              regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-              wf1 := hS.wf1, wf2 := hS.wf2,
-              valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (by rw [hmem]; exact hml2),
-              valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl hml2,
-              regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_stx p' p sys w dst src off s1 s2 coldNext inMask outMask hhdr
+      (hget dst (by simp only [useMask]; exact regMaskSub_or_left _ _))
+      (hget src (by simp only [useMask]; exact regMaskSub_or_right _ _))
+      (by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout) hS
   | stImm w dst off imm =>
-    have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp [useMask, regMaskSub_refl])
-    have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hpc, hgr, hd]
-    have hstEq : s1.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg dst + sextInt64 off.toInt) (sext32To64 imm) =
-                 s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg dst + sextInt64 off.toInt) (sext32To64 imm) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-    rw [hstEq]
-    cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg dst + sextInt64 off.toInt) (sext32To64 imm) with
-    | none => exact ⟨rfl, by simp [storeFaultVm, hpc], by simp [storeFaultVm, hcu],
-                     by simp [storeFaultVm, hfr], by simp [storeFaultVm, hmem], fun h => by cases h⟩
-    | some mem' =>
-      have hml2 := memLayoutEq_guestMem_storeWithCfg hst
-      exact { pcEq := rfl, cuEq := by simp [hcu], framesEq := hfr, memEq := rfl,
-              faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-              returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-              regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-              wf1 := hS.wf1, wf2 := hS.wf2,
-              valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (by rw [hmem]; exact hml2),
-              valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl hml2,
-              regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_stImm p' p sys w dst off imm s1 s2 coldNext inMask outMask hhdr
+      (hget dst (by simp [useMask, regMaskSub_refl]))
+      (by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout) hS
   | ja off =>
     have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
     simp only [stepOpView, hL, hpc]
-    exact { pcEq := rfl, cuEq := by simp [PackedIrState.clearWins, hcu], framesEq := hfr, memEq := hmem,
-            faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-            returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-            regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-            wf1 := hS.wf1, wf2 := hS.wf2,
-            valid1 := PackedIrState.valid_clearWins _ _, valid2 := PackedIrState.valid_clearWins _ _,
-            regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stateAgreeOn_clearWins_step hS _ 1 _ hout'
   | jcc64Imm cond dst off imm =>
     have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp [useMask, regMaskSub_refl])
     have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, hd]
-    exact { pcEq := rfl, cuEq := by simp [PackedIrState.clearWins, hcu], framesEq := hfr, memEq := hmem,
-            faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-            returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-            regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-            wf1 := hS.wf1, wf2 := hS.wf2,
-            valid1 := PackedIrState.valid_clearWins _ _, valid2 := PackedIrState.valid_clearWins _ _,
-            regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    simp only [stepOpView, IrOpView.slotSpan, hL, hgr]
+    rw [hd, hpc]
+    exact stateAgreeOn_clearWins_step hS _ 1 _ hout'
   | jcc64Reg cond dst src off =>
     have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp only [useMask]; exact regMaskSub_or_left _ _)
     have hs : s1.vm.getReg src = s2.vm.getReg src := hget src (by simp only [useMask]; exact regMaskSub_or_right _ _)
     have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, hd, hs]
-    exact { pcEq := rfl, cuEq := by simp [PackedIrState.clearWins, hcu], framesEq := hfr, memEq := hmem,
-            faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-            returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-            regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-            wf1 := hS.wf1, wf2 := hS.wf2,
-            valid1 := PackedIrState.valid_clearWins _ _, valid2 := PackedIrState.valid_clearWins _ _,
-            regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    simp only [stepOpView, IrOpView.slotSpan, hL, hgr]
+    rw [hd, hs, hpc]
+    exact stateAgreeOn_clearWins_step hS _ 1 _ hout'
   | jcc32Imm cond dst off imm =>
     have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp [useMask, regMaskSub_refl])
     have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, hd]
-    exact { pcEq := rfl, cuEq := by simp [PackedIrState.clearWins, hcu], framesEq := hfr, memEq := hmem,
-            faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-            returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-            regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-            wf1 := hS.wf1, wf2 := hS.wf2,
-            valid1 := PackedIrState.valid_clearWins _ _, valid2 := PackedIrState.valid_clearWins _ _,
-            regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    simp only [stepOpView, IrOpView.slotSpan, hL, hgr]
+    rw [hd, hpc]
+    exact stateAgreeOn_clearWins_step hS _ 1 _ hout'
   | jcc32Reg cond dst src off =>
     have hd : s1.vm.getReg dst = s2.vm.getReg dst := hget dst (by simp only [useMask]; exact regMaskSub_or_left _ _)
     have hs : s1.vm.getReg src = s2.vm.getReg src := hget src (by simp only [useMask]; exact regMaskSub_or_right _ _)
     have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, hd, hs]
-    exact { pcEq := rfl, cuEq := by simp [PackedIrState.clearWins, hcu], framesEq := hfr, memEq := hmem,
-            faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-            returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-            regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-            wf1 := hS.wf1, wf2 := hS.wf2,
-            valid1 := PackedIrState.valid_clearWins _ _, valid2 := PackedIrState.valid_clearWins _ _,
-            regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    simp only [stepOpView, IrOpView.slotSpan, hL, hgr]
+    rw [hd, hs, hpc]
+    exact stateAgreeOn_clearWins_step hS _ 1 _ hout'
   | callImm tgtU32 =>
-    have hr6 : s1.vm.getReg 6 = s2.vm.getReg 6 := hget 6 (by unfold useMask regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
-    have hr7 : s1.vm.getReg 7 = s2.vm.getReg 7 := hget 7 (by unfold useMask regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
-    have hr8 : s1.vm.getReg 8 = s2.vm.getReg 8 := hget 8 (by unfold useMask regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
-    have hr9 : s1.vm.getReg 9 = s2.vm.getReg 9 := hget 9 (by unfold useMask regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
-    have hr10 : s1.vm.getReg 10 = s2.vm.getReg 10 := hget 10 (by unfold useMask regMaskSub regBit IrOpView.regBit calleeSavedMask; decide)
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.numSlots_eq, hhdr.cfg_eq, hhdr.version_eq, hL, hemp]
-    by_cases h1 : (tgtU32.toNat ≥ p.numSlots || p.getSlot tgtU32.toNat == .empty) = true
-    · simp only [h1, ↓reduceIte]
-      exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
-    · simp only [h1]
-      have hszEq : s1.vm.frames.size = s2.vm.frames.size := by rw [hfr]
-      by_cases h2 : s2.vm.frames.size + 1 ≥ p.cfg.maxCallDepth
-      · have h2' : s1.vm.frames.size + 1 ≥ p.cfg.maxCallDepth := by omega
-        simp only [h2, h2', ↓reduceIte]
-        exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
-      · have h2' : ¬ s1.vm.frames.size + 1 ≥ p.cfg.maxCallDepth := by omega
-        simp only [h2, h2', ↓reduceIte]
-        have hfrEq : ({ savedR6 := s1.vm.getReg 6, savedR7 := s1.vm.getReg 7, savedR8 := s1.vm.getReg 8,
-                         savedR9 := s1.vm.getReg 9, savedR10 := s1.vm.getReg 10, returnPc := s1.vm.pc + 1 } : CallFrame) =
-                       { savedR6 := s2.vm.getReg 6, savedR7 := s2.vm.getReg 7, savedR8 := s2.vm.getReg 8,
-                         savedR9 := s2.vm.getReg 9, savedR10 := s2.vm.getReg 10, returnPc := s2.vm.pc + 1 } := by
-          rw [hr6, hr7, hr8, hr9, hr10, hpc]
-        exact
-          { pcEq := rfl
-            cuEq := by simp [PackedIrState.clearWins, VmState.setReg, hcu]
-            framesEq := by show s1.vm.frames.push _ = s2.vm.frames.push _; rw [hfr, hfrEq]
-            memEq := hmem
-            faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq
-            returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq
-            regsSizeEq := by simp [PackedIrState.clearWins, VmState.setReg, hS.regsSizeEq]
-            regsHiEq := by
-              rw [hr10]; exact regsHiEq_setReg_wr hS.regsSizeEq hS.regsHiEq 10 _
-            coldEq := rfl
-            wf1 := setReg_preserves_regsWf _ _ _ hS.wf1
-            wf2 := setReg_preserves_regsWf _ _ _ hS.wf2
-            valid1 := PackedIrState.valid_clearWins _ _
-            valid2 := PackedIrState.valid_clearWins _ _
-            regsAgree := by
-              have hreg := regsAgreeOn_setReg (m := outMask) 10
-                (s1.vm.getReg 10 + callFrameBump p.version p.cfg)
-                (s2.vm.getReg 10 + callFrameBump p.version p.cfg)
-                hS.wf1 hS.wf2 (fun _ _ => by rw [hr10])
-                (regsAgreeOn_mono (by simpa [defMask] using hout) hS.regsAgree)
-              exact fun r hr hb => hreg r hr hb }
+    exact stepOpView_congr_callImm p' p sys tgtU32 s1 s2 coldNext inMask outMask hhdr hemp
+      (by simpa [useMask] using huse) (by simpa [defMask] using hout) hS
   | callSyscall hash =>
-    have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
-    simp only [stepOpView, IrOpView.slotSpan, hL, hvmEq]
-    cases hs : sys hash { s2.vm with cu := s2.vm.cu - 1, pc := s2.vm.pc + 1 } with
-    | halt c vm' => exact OutcomeObsEq.refl _
-    | cont vm' =>
-      have hwf' := (hsys hash _ vm' hS.wf2 hs).1
-      exact stateAgreeOn_of_vm_eq_clearWins _ hwf'
+    exact stepOpView_congr_callSyscall p' p sys hsys hash s1 s2 coldNext inMask outMask hhdr
+      (by simpa [useMask] using huse) hS
   | callReg r =>
-    have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.numSlots_eq, hhdr.cfg_eq, hhdr.version_eq, hL, hvmEq]
-    split; · exact OutcomeObsEq.refl _
-    split; · exact OutcomeObsEq.refl _
-    split; · exact OutcomeObsEq.refl _
-    exact stateAgreeOn_of_vm_eq_clearWins _ (setReg_preserves_regsWf _ _ _ hS.wf2)
+    exact stepOpView_congr_callReg p' p sys r s1 s2 coldNext inMask outMask hhdr
+      (by simpa [useMask] using huse) hS
   | exit =>
-    simp only [stepOpView, hL, hfr]
-    by_cases hpos : s2.vm.frames.size > 0
-    · simp only [hpos, ↓reduceIte]
-      let fr := s2.vm.frames.back!
-      have hwf1' : RegsWf ({ s1.vm with cu := s1.vm.cu - 1 }.setReg 6 fr.savedR6
-          |>.setReg 7 fr.savedR7 |>.setReg 8 fr.savedR8 |>.setReg 9 fr.savedR9 |>.setReg 10 fr.savedR10) :=
-        setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _
-          (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hS.wf1))))
-      have hwf2' : RegsWf ({ s2.vm with cu := s2.vm.cu - 1 }.setReg 6 fr.savedR6
-          |>.setReg 7 fr.savedR7 |>.setReg 8 fr.savedR8 |>.setReg 9 fr.savedR9 |>.setReg 10 fr.savedR10) :=
-        setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _
-          (setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hS.wf2))))
-      exact
-        { pcEq := rfl
-          cuEq := by simp [PackedIrState.clearWins, VmState.setReg, hcu]
-          framesEq := rfl, memEq := hmem
-          faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq
-          returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq
-          regsSizeEq := by simp [PackedIrState.clearWins, VmState.setReg, hS.regsSizeEq]
-          regsHiEq :=
-            regsHiEq_setReg_wr (by simp [VmState.setReg, hS.regsSizeEq])
-              (regsHiEq_setReg_wr (by simp [VmState.setReg, hS.regsSizeEq])
-                (regsHiEq_setReg_wr (by simp [VmState.setReg, hS.regsSizeEq])
-                  (regsHiEq_setReg_wr (by simp [VmState.setReg, hS.regsSizeEq])
-                    (regsHiEq_setReg_wr hS.regsSizeEq hS.regsHiEq 6 fr.savedR6)
-                    7 fr.savedR7) 8 fr.savedR8) 9 fr.savedR9) 10 fr.savedR10
-          coldEq := rfl, wf1 := hwf1', wf2 := hwf2'
-          valid1 := PackedIrState.valid_clearWins _ _
-          valid2 := PackedIrState.valid_clearWins _ _
-          regsAgree := exit_restore_regsAgree fr hS.wf1 hS.wf2
-            (regsAgreeOn_mono (by simpa [defMask] using hout) hS.regsAgree) }
-    · simp only [hpos, ↓reduceIte]
-      have hr0 : s1.vm.getReg 0 = s2.vm.getReg 0 :=
-        hget 0 (by unfold useMask regMaskSub regBit IrOpView.regBit exitUseMask; decide)
-      exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun _ => hr0⟩
+    exact stepOpView_congr_exit p' p sys s1 s2 coldNext inMask outMask hhdr
+      (by simpa [useMask] using huse) (by simpa [defMask] using hout) hS
   | nop cuCost =>
-    have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, stepMacroFixed, IrOpView.slotSpan, hL, hpc]
-    exact stepMacroCond_congr_obs hS.vmObsEq
-      { pcEq := rfl, cuEq := by simp [hcu], framesEq := hfr, memEq := hmem,
-        faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-        returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-        regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-        wf1 := hS.wf1, wf2 := hS.wf2,
-        valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (memLayoutEq_refl _),
-        valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl (memLayoutEq_refl _),
-        regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_nop p' p sys cuCost s1 s2 coldNext inMask outMask hhdr
+      (by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout) hS
   | frameBump delta =>
     have h10 : s1.vm.getReg 10 = s2.vm.getReg 10 := hget 10 (by simp [useMask, regMaskSub_refl])
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, h10]
-    exact stateAgreeOn_setReg_step hS 10 _ 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask, regBit, IrOpView.regBit] using hout)
+    simp only [stepOpView, IrOpView.slotSpan, hL, hgr]
+    rw [h10, hpc]
+    exact stateAgreeOn_setReg_step hS 10 _ 1 (s2.vm.pc + 1) _ hout
   | fastFrameLoad w dst off =>
-    have h10 : s1.vm.getReg 10 = s2.vm.getReg 10 := hget 10 (by simp [useMask, regMaskSub_refl])
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hpc, hgr, h10]
-    have hldEq : s1.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) =
-                 s2.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.loadWithCfg p.cfg w _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.loadWithCfg p.cfg w _ with | none => _ | some _ => _)
-    rw [hldEq]
-    cases s2.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) with
-    | none => exact ⟨rfl, by simp [loadFaultVm, hpc], by simp [loadFaultVm, hcu],
-                     by simp [loadFaultVm, hfr], by simp [loadFaultVm, hmem], fun h => by cases h⟩
-    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    exact stepOpView_congr_fastFrameLoad p' p sys w dst off s1 s2 coldNext inMask outMask hhdr
+      (hget 10 (by simp [useMask, regMaskSub_refl]))
+      (by simpa [defMask, IrOpView.defRegMask, regBit] using hout) hS
   | fastFrameStoreReg w src off =>
-    have h10 : s1.vm.getReg 10 = s2.vm.getReg 10 := hget 10 (by simp only [useMask]; exact regMaskSub_or_left _ _)
-    have hs : s1.vm.getReg src = s2.vm.getReg src := hget src (by simp only [useMask]; exact regMaskSub_or_right _ _)
-    have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hpc, hgr, h10, hs]
-    have hstEq : s1.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) (s2.vm.getReg src) =
-                 s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) (s2.vm.getReg src) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-    rw [hstEq]
-    cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) (s2.vm.getReg src) with
-    | none => exact ⟨rfl, by simp [storeFaultVm, hpc], by simp [storeFaultVm, hcu],
-                     by simp [storeFaultVm, hfr], by simp [storeFaultVm, hmem], fun h => by cases h⟩
-    | some mem' =>
-      have hml2 := memLayoutEq_guestMem_storeWithCfg hst
-      exact { pcEq := rfl, cuEq := by simp [hcu], framesEq := hfr, memEq := rfl,
-              faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-              returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-              regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-              wf1 := hS.wf1, wf2 := hS.wf2,
-              valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (by rw [hmem]; exact hml2),
-              valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl hml2,
-              regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_fastFrameStoreReg p' p sys w src off s1 s2 coldNext inMask outMask hhdr
+      (hget 10 (by simp only [useMask]; exact regMaskSub_or_left _ _))
+      (hget src (by simp only [useMask]; exact regMaskSub_or_right _ _))
+      (by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout) hS
   | fastFrameStoreImm w off imm =>
-    have h10 : s1.vm.getReg 10 = s2.vm.getReg 10 := hget 10 (by simp [useMask, regMaskSub_refl])
-    have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hpc, hgr, h10]
-    have hstEq : s1.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) (sext32To64 imm) =
-                 s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) (sext32To64 imm) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-    rw [hstEq]
-    cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg 10 + sextInt64 off.toInt) (sext32To64 imm) with
-    | none => exact ⟨rfl, by simp [storeFaultVm, hpc], by simp [storeFaultVm, hcu],
-                     by simp [storeFaultVm, hfr], by simp [storeFaultVm, hmem], fun h => by cases h⟩
-    | some mem' =>
-      have hml2 := memLayoutEq_guestMem_storeWithCfg hst
-      exact { pcEq := rfl, cuEq := by simp [hcu], framesEq := hfr, memEq := rfl,
-              faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-              returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-              regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-              wf1 := hS.wf1, wf2 := hS.wf2,
-              valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (by rw [hmem]; exact hml2),
-              valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl hml2,
-              regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_fastFrameStoreImm p' p sys w off imm s1 s2 coldNext inMask outMask hhdr
+      (hget 10 (by simp [useMask, regMaskSub_refl]))
+      (by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout) hS
   | checkedWindow ws wr base minOff span =>
-    have hb : s1.vm.getReg base = s2.vm.getReg base := hget base (by simp [useMask, regMaskSub_refl])
     have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.cfg_eq, hL, hpc]
-    have hcwValid : ∀ (st : PackedIrState), PackedIrStateValid st →
-        PackedIrStateValid (({ st with vm := { st.vm with cu := st.vm.cu - 1, pc := s2.vm.pc + 1 },
-                               coldMidBlock := coldNext && !p.isLeader (s2.vm.pc + 1) }).setWin ws
-          (if p.cfg.enableStackFrameGaps then none
-           else checkWindow st.vm.mem base (st.vm.getReg base) minOff.toInt span.toNat wr)) := by
-      intro st hv
-      have hup := PackedIrState.valid_of_vm_update (cold := coldNext && !p.isLeader (s2.vm.pc + 1)) hv rfl (memLayoutEq_refl _)
-      exact PackedIrState.valid_setWin hup ws _ (fun lw hlw => by
-        split at hlw; · cases hlw
-        exact checkWindow_valid { st.vm with cu := st.vm.cu - 1, pc := s2.vm.pc + 1 } base minOff.toInt span.toNat wr lw hlw)
-    have hsetVm : ∀ (st : PackedIrState) (w : Option LiveWindow), (st.setWin ws w).vm = st.vm := by
-      intro st w; unfold PackedIrState.setWin; split <;> rfl
-    have hsetCold : ∀ (st : PackedIrState) (w : Option LiveWindow), (st.setWin ws w).coldMidBlock = st.coldMidBlock := by
-      intro st w; unfold PackedIrState.setWin; split <;> rfl
-    exact { pcEq := by simp [hsetVm], cuEq := by simp [hsetVm, hcu], framesEq := by simp [hsetVm, hfr],
-            memEq := by simp [hsetVm, hmem], faultVaddrEq := by simp [hsetVm, hS.faultVaddrEq],
-            faultLenEq := by simp [hsetVm, hS.faultLenEq], faultKindEq := by simp [hsetVm, hS.faultKindEq],
-            returnDataEq := by simp [hsetVm, hS.returnDataEq], returnProgramIdEq := by simp [hsetVm, hS.returnProgramIdEq],
-            regsSizeEq := by simp [hsetVm, hS.regsSizeEq], regsHiEq := by simp [hsetVm]; exact hS.regsHiEq,
-            coldEq := by simp [hsetCold], wf1 := by simp [hsetVm]; exact hS.wf1, wf2 := by simp [hsetVm]; exact hS.wf2,
-            valid1 := hcwValid s1 hS.valid1, valid2 := hcwValid s2 hS.valid2,
-            regsAgree := by simp only [hsetVm]; exact regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_checkedWindow p' p sys ws wr base minOff span s1 s2 coldNext inMask outMask hhdr hout' hS
   | fastWinLoad ws w dst base origOff delta =>
     rw [stepOpView_fastWinLoad_eq_ldx p' p sys ws w dst base origOff delta s1 coldNext hhdr.cfg_eq
           (packedIrStateValid_getWin hS.valid1 ws) (fun _ => hL _),
         stepOpView_fastWinLoad_eq_ldx p p sys ws w dst base origOff delta s2 coldNext rfl
           (packedIrStateValid_getWin hS.valid2 ws) (fun _ => rfl)]
-    have hb : s1.vm.getReg base = s2.vm.getReg base := hget base (by simp [useMask, regMaskSub_refl])
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, hb]
-    have hldEq : s1.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) =
-                 s2.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.loadWithCfg p.cfg w _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.loadWithCfg p.cfg w _ with | none => _ | some _ => _)
-    rw [hldEq]
-    cases s2.vm.mem.loadWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) with
-    | none => exact ⟨rfl, by simp [loadFaultVm, hpc], by simp [loadFaultVm, hcu],
-                     by simp [loadFaultVm, hfr], by simp [loadFaultVm, hmem], fun h => by cases h⟩
-    | some v => exact stateAgreeOn_setReg_step hS dst v 1 (s2.vm.pc + 1) _ (by simpa [defMask, IrOpView.defRegMask] using hout)
+    exact stepOpView_congr_ldx p p sys w dst base origOff s1 s2 coldNext inMask outMask (ProgHeaderEq.refl p)
+      (hget base (by simp [useMask, regMaskSub_refl]))
+      (by simpa [defMask, IrOpView.defRegMask, regBit] using hout) hS
   | fastWinStoreReg ws w base src origOff delta =>
     rw [stepOpView_fastWinStoreReg_eq_stx p' p sys ws w base src origOff delta s1 coldNext hhdr.cfg_eq
           (packedIrStateValid_getWin hS.valid1 ws) (fun _ => hL _),
         stepOpView_fastWinStoreReg_eq_stx p p sys ws w base src origOff delta s2 coldNext rfl
           (packedIrStateValid_getWin hS.valid2 ws) (fun _ => rfl)]
-    have hb : s1.vm.getReg base = s2.vm.getReg base := hget base (by simp only [useMask]; exact regMaskSub_or_left _ _)
-    have hs : s1.vm.getReg src = s2.vm.getReg src := hget src (by simp only [useMask]; exact regMaskSub_or_right _ _)
-    have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, hb, hs]
-    have hstEq : s1.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) (s2.vm.getReg src) =
-                 s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) (s2.vm.getReg src) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-    rw [hstEq]
-    cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) (s2.vm.getReg src) with
-    | none => exact ⟨rfl, by simp [storeFaultVm, hpc], by simp [storeFaultVm, hcu],
-                     by simp [storeFaultVm, hfr], by simp [storeFaultVm, hmem], fun h => by cases h⟩
-    | some mem' =>
-      have hml2 := memLayoutEq_guestMem_storeWithCfg hst
-      exact { pcEq := rfl, cuEq := by simp [hcu], framesEq := hfr, memEq := rfl,
-              faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-              returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-              regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-              wf1 := hS.wf1, wf2 := hS.wf2,
-              valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (by rw [hmem]; exact hml2),
-              valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl hml2,
-              regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_stx p p sys w base src origOff s1 s2 coldNext inMask outMask (ProgHeaderEq.refl p)
+      (hget base (by simp only [useMask]; exact regMaskSub_or_left _ _))
+      (hget src (by simp only [useMask]; exact regMaskSub_or_right _ _))
+      (by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout) hS
   | fastWinStoreImm ws w base origOff delta imm =>
     rw [stepOpView_fastWinStoreImm_eq_stImm p' p sys ws w base origOff delta imm s1 coldNext hhdr.cfg_eq
           (packedIrStateValid_getWin hS.valid1 ws) (fun _ => hL _),
         stepOpView_fastWinStoreImm_eq_stImm p p sys ws w base origOff delta imm s2 coldNext rfl
           (packedIrStateValid_getWin hS.valid2 ws) (fun _ => rfl)]
-    have hb : s1.vm.getReg base = s2.vm.getReg base := hget base (by simp [useMask, regMaskSub_refl])
-    have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hL, hpc, hgr, hb]
-    have hstEq : s1.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) (sext32To64 imm) =
-                 s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) (sext32To64 imm) := by rw [hmem]
-    change StepOutcomeObsRel _ (match s1.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-                               (match s2.vm.mem.storeWithCfg p.cfg w _ _ with | none => _ | some _ => _)
-    rw [hstEq]
-    cases hst : s2.vm.mem.storeWithCfg p.cfg w (s2.vm.getReg base + sextInt64 origOff.toInt) (sext32To64 imm) with
-    | none => exact ⟨rfl, by simp [storeFaultVm, hpc], by simp [storeFaultVm, hcu],
-                     by simp [storeFaultVm, hfr], by simp [storeFaultVm, hmem], fun h => by cases h⟩
-    | some mem' =>
-      have hml2 := memLayoutEq_guestMem_storeWithCfg hst
-      exact { pcEq := rfl, cuEq := by simp [hcu], framesEq := hfr, memEq := rfl,
-              faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-              returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-              regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-              wf1 := hS.wf1, wf2 := hS.wf2,
-              valid1 := PackedIrState.valid_of_vm_update hS.valid1 rfl (by rw [hmem]; exact hml2),
-              valid2 := PackedIrState.valid_of_vm_update hS.valid2 rfl hml2,
-              regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_stImm p p sys w base origOff imm s1 s2 coldNext inMask outMask (ProgHeaderEq.refl p)
+      (hget base (by simp [useMask, regMaskSub_refl]))
+      (by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout) hS
   | fusedCmpBranch is32 isImm aop cond dst src brOff aluImm cmpImm =>
-    have hresEq :
-        (if is32 then evalAlu32 p.version aop isImm (s1.vm.getReg dst) (if isImm then sext32To64 aluImm else s1.vm.getReg src)
-         else evalAlu64 p.version aop isImm (s1.vm.getReg dst) (if isImm then sext32To64 aluImm else s1.vm.getReg src)) =
-        (if is32 then evalAlu32 p.version aop isImm (s2.vm.getReg dst) (if isImm then sext32To64 aluImm else s2.vm.getReg src)
-         else evalAlu64 p.version aop isImm (s2.vm.getReg dst) (if isImm then sext32To64 aluImm else s2.vm.getReg src)) := by
-      have hbEq : (if isImm then sext32To64 aluImm else s1.vm.getReg src) =
-                  (if isImm then sext32To64 aluImm else s2.vm.getReg src) := by
-        cases isImm with
-        | true => rfl
-        | false =>
-          have hs : s1.vm.getReg src = s2.vm.getReg src :=
-            hget src (by simp only [useMask, Bool.false_eq_true, ↓reduceIte]; exact regMaskSub_or_right _ _)
-          simp [hs]
-      rw [hbEq]
-      cases aop with
-      | mov => cases is32 <;> rfl
-      | _ =>
-        have hd : s1.vm.getReg dst = s2.vm.getReg dst :=
-          hget dst (by simp only [useMask]; exact regMaskSub_or_left _ _)
-        rw [hd]
     have hout' : regMaskSub outMask inMask := by simpa [defMask, IrOpView.defRegMask, maskSub_and_not_zero16] using hout
-    simp only [stepOpView, IrOpView.slotSpan, hhdr.version_eq, hpc, hgr, hresEq]
-    cases (if is32 then evalAlu32 p.version aop isImm (s2.vm.getReg dst) (if isImm then sext32To64 aluImm else s2.vm.getReg src)
-           else evalAlu64 p.version aop isImm (s2.vm.getReg dst) (if isImm then sext32To64 aluImm else s2.vm.getReg src)) with
-    | none => exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
-    | some v =>
-      rw [hcu]
-      split
-      · exact ⟨rfl, rfl, rfl, hfr, hmem, fun h => by cases h⟩
-      · refine ⟨rfl, ?_, fun _ _ _ => ⟨rfl, rfl, rfl, hfr, hmem, fun h => by cases h⟩⟩
-        exact { pcEq := rfl, cuEq := rfl, framesEq := hfr, memEq := hmem,
-                faultVaddrEq := hS.faultVaddrEq, faultLenEq := hS.faultLenEq, faultKindEq := hS.faultKindEq,
-                returnDataEq := hS.returnDataEq, returnProgramIdEq := hS.returnProgramIdEq,
-                regsSizeEq := hS.regsSizeEq, regsHiEq := hS.regsHiEq, coldEq := rfl,
-                wf1 := hS.wf1, wf2 := hS.wf2,
-                valid1 := PackedIrState.valid_clearWins _ _, valid2 := PackedIrState.valid_clearWins _ _,
-                regsAgree := regsAgreeOn_mono hout' hS.regsAgree }
+    exact stepOpView_congr_fusedCmpBranch p' p sys is32 isImm aop cond dst src brOff aluImm cmpImm
+      s1 s2 coldNext inMask outMask hhdr huse hout' hS
   | macroOp kind sp ct ca r0 r1 r2 r3 a0 a1 =>
     have ⟨ht1, ht3⟩ := htail ⟨kind, sp, ct, ca, r0, r1, r2, r3, a0, a1, rfl⟩
-    cases kind with
-    | rot64Imm | rot32Imm | zextShift64 | sextShift64 | ubfx64 | leaImm64 =>
-      have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 := hget r1 (by simp [useMask, regMaskSub_refl])
-      simp only [stepOpView, stepMacroOp, stepMacroFixed, hpc, h1]
-      exact stepMacroCond_congr_obs hS.vmObsEq
-        (by have hstep := stateAgreeOn_setReg_step hS r0 _ (Int64.ofInt (decodeMacroCu ct))
-              (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s1.coldMidBlock
-              (by simpa [defMask, IrOpView.defRegMask] using hout)
-            simpa [hS.coldEq] using hstep)
-    | satSub64 | uMin64 | uMax64 | shiftAdd64 =>
-      have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 := hget r1 (by simp only [useMask]; exact regMaskSub_or_left _ _)
-      have h2 : s1.vm.getReg r2 = s2.vm.getReg r2 := hget r2 (by simp only [useMask]; exact regMaskSub_or_right _ _)
-      simp only [stepOpView, stepMacroOp, stepMacroFixed, hpc, h1, h2]
-      exact stepMacroCond_congr_obs hS.vmObsEq
-        (by have hstep := stateAgreeOn_setReg_step hS r0 _ _ (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s1.coldMidBlock
-              (by simpa [defMask, IrOpView.defRegMask] using hout)
-            simpa [hS.coldEq] using hstep)
-    | csel64 =>
-      have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 :=
-        hget r1 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_or_left _ _)))
-      have h2 : s1.vm.getReg r2 = s2.vm.getReg r2 :=
-        hget r2 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_right _ _) (regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_or_left _ _)))
-      have h3 : s1.vm.getReg r3 = s2.vm.getReg r3 :=
-        hget r3 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_right _ _) (regMaskSub_or_left _ _))
-      have hrhs : (if (((a0 >>> 8) &&& 1) == 1) = true then sext32To64 (Int32.ofUInt32 a1) else s1.vm.getReg ((a0 >>> 16) &&& 0xFF).toUInt8) =
-                  (if (((a0 >>> 8) &&& 1) == 1) = true then sext32To64 (Int32.ofUInt32 a1) else s2.vm.getReg ((a0 >>> 16) &&& 0xFF).toUInt8) := by
-        split
-        · rfl
-        · rename_i hni
-          exact hget _ (by simp only [useMask, hni, ↓reduceIte]; exact regMaskSub_or_right _ _)
-      simp only [stepOpView, stepMacroOp, hpc, h1, h2, h3, hrhs]
-      exact stepMacroCond_congr_obs hS.vmObsEq
-        (by have hstep := stateAgreeOn_setReg_step hS r0 _ _ (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s1.coldMidBlock
-              (by simpa [defMask, IrOpView.defRegMask] using hout)
-            simpa [hS.coldEq] using hstep)
-    | boolCset64 =>
-      have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 :=
-        hget r1 (by simp only [useMask]; exact regMaskSub_or_left _ _)
-      have hrhs : (if (((a0 >>> 8) &&& 1) == 1) = true then sext32To64 (Int32.ofUInt32 a1) else s1.vm.getReg r2) =
-                  (if (((a0 >>> 8) &&& 1) == 1) = true then sext32To64 (Int32.ofUInt32 a1) else s2.vm.getReg r2) := by
-        split
-        · rfl
-        · rename_i hni
-          exact hget r2 (by simp only [useMask, hni, ↓reduceIte]; exact regMaskSub_or_right _ _)
-      simp only [stepOpView, stepMacroOp, hpc, h1, hrhs]
-      exact stepMacroCond_congr_obs hS.vmObsEq
-        (by have hstep := stateAgreeOn_setReg_step hS r0 _ _ (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s1.coldMidBlock
-              (by simpa [defMask, IrOpView.defRegMask] using hout)
-            simpa [hS.coldEq] using hstep)
-    | u128Add | u128Sub =>
-      have h0 : s1.vm.getReg r0 = s2.vm.getReg r0 :=
-        hget r0 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_or_left _ _)))
-      have h1 : s1.vm.getReg r1 = s2.vm.getReg r1 :=
-        hget r1 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_right _ _) (regMaskSub_trans (regMaskSub_or_left _ _) (regMaskSub_or_left _ _)))
-      have h2 : s1.vm.getReg r2 = s2.vm.getReg r2 :=
-        hget r2 (by simp only [useMask]; exact regMaskSub_trans (regMaskSub_or_right _ _) (regMaskSub_or_left _ _))
-      have h3 : s1.vm.getReg r3 = s2.vm.getReg r3 :=
-        hget r3 (by simp only [useMask]; exact regMaskSub_or_right _ _)
-      simp only [stepOpView, stepMacroOp, hpc, h0, h1, h2, h3, ht1]
-      exact stepMacroCond_congr_obs hS.vmObsEq
-        (stateAgreeOn_setReg2_step hS r0 _ r1 _ _ (s2.vm.pc + if sp == 0 then 1 else sp.toNat)
-          (by simpa [defMask, IrOpView.defRegMask] using hout))
-    | constUdiv64 | constUdiv32 =>
-      have h0 : s1.vm.getReg r0 = s2.vm.getReg r0 := hget r0 (by simp [useMask, regMaskSub_refl])
-      simp only [stepOpView, stepMacroOp, stepMacroFixed, hpc, h0]
-      split
-      · exact ⟨rfl, hpc, by rw [hcu], hfr, hmem, fun h => by cases h⟩
-      · exact stepMacroCond_congr_obs hS.vmObsEq
-          (by have hstep := stateAgreeOn_setReg_step hS r0 _ (Int64.ofInt (decodeMacroCu ct))
-                (s2.vm.pc + if sp == 0 then 1 else sp.toNat) s1.coldMidBlock
-                (by simpa [defMask, IrOpView.defRegMask] using hout)
-              simpa [hS.coldEq] using hstep)
-    | pubkeyEqBranch =>
-      have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
-      have ⟨hw0, hw1⟩ := hwinMacro ⟨sp, ct, ca, r0, r1, r2, r3, a0, a1, Or.inl rfl⟩
-      have hstEq : s1 = s2 := by
-        cases s1; cases s2; dsimp only at hvmEq hw0 hw1; have hce := hS.coldEq; dsimp only at hce
-        subst hvmEq; subst hw0; subst hw1; subst hce; rfl
-      subst hstEq
-      have hstepEq : stepOpView p' sys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext =
-                     stepOpView p sys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext := by
-        simp only [stepOpView, stepMacroOp, hhdr.cfg_eq, ht1, ht3]
-      rw [hstepEq]
-      have hvp := stepOpView_preserves_valid p sys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.valid1
-      have hwf := stepOpView_preserves_regsWf p sys hsys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1
-      cases hres : stepOpView p sys (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext with
-      | halt c v => exact OutcomeObsEq.refl _
-      | haltSpan e c v sv => exact ⟨rfl, OutcomeObsEq.refl _, fun _ _ _ => OutcomeObsEq.refl _⟩
-      | cont st' =>
-        exact { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
-                faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
-                returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
-                regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
-                wf1 := hwf.1 hres, wf2 := hwf.1 hres,
-                valid1 := hvp.1 hres, valid2 := hvp.1 hres, regsAgree := regsAgreeOn_refl _ _ }
-      | contSpan e st' sv =>
-        exact ⟨rfl, { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
-                      faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
-                      returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
-                      regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
-                      wf1 := hwf.2 e sv hres, wf2 := hwf.2 e sv hres,
-                      valid1 := (hvp.2.1 e sv hres).1, valid2 := (hvp.2.1 e sv hres).1,
-                      regsAgree := regsAgreeOn_refl _ _ },
-               fun _ _ _ => OutcomeObsEq.refl _⟩
-    | winLoadPair64 =>
-      have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
-      have ⟨hw0, hw1⟩ := hwinMacro ⟨sp, ct, ca, r0, r1, r2, r3, a0, a1, Or.inr (Or.inl rfl)⟩
-      have hstEq : s1 = s2 := by
-        cases s1; cases s2; dsimp only at hvmEq hw0 hw1; have hce := hS.coldEq; dsimp only at hce
-        subst hvmEq; subst hw0; subst hw1; subst hce; rfl
-      subst hstEq
-      have hstepEq : stepOpView p' sys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext =
-                     stepOpView p sys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext := by
-        simp only [stepOpView, stepMacroOp, hhdr.cfg_eq, ht1]
-      rw [hstepEq]
-      have hvp := stepOpView_preserves_valid p sys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.valid1
-      have hwf := stepOpView_preserves_regsWf p sys hsys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1
-      cases hres : stepOpView p sys (.macroOp .winLoadPair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext with
-      | halt c v => exact OutcomeObsEq.refl _
-      | haltSpan e c v sv => exact ⟨rfl, OutcomeObsEq.refl _, fun _ _ _ => OutcomeObsEq.refl _⟩
-      | cont st' =>
-        exact { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
-                faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
-                returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
-                regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
-                wf1 := hwf.1 hres, wf2 := hwf.1 hres,
-                valid1 := hvp.1 hres, valid2 := hvp.1 hres, regsAgree := regsAgreeOn_refl _ _ }
-      | contSpan e st' sv =>
-        exact ⟨rfl, { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
-                      faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
-                      returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
-                      regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
-                      wf1 := hwf.2 e sv hres, wf2 := hwf.2 e sv hres,
-                      valid1 := (hvp.2.1 e sv hres).1, valid2 := (hvp.2.1 e sv hres).1,
-                      regsAgree := regsAgreeOn_refl _ _ },
-               fun _ _ _ => OutcomeObsEq.refl _⟩
-    | winStorePair64 =>
-      have hvmEq : s1.vm = s2.vm := (hS.mono huse).vm_eq_of_allRegs
-      have ⟨hw0, hw1⟩ := hwinMacro ⟨sp, ct, ca, r0, r1, r2, r3, a0, a1, Or.inr (Or.inr rfl)⟩
-      have hstEq : s1 = s2 := by
-        cases s1; cases s2; dsimp only at hvmEq hw0 hw1; have hce := hS.coldEq; dsimp only at hce
-        subst hvmEq; subst hw0; subst hw1; subst hce; rfl
-      subst hstEq
-      have hstepEq : stepOpView p' sys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext =
-                     stepOpView p sys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext := by
-        simp only [stepOpView, stepMacroOp, stepWinStorePairCold, hhdr.cfg_eq, ht1]
-      rw [hstepEq]
-      have hvp := stepOpView_preserves_valid p sys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.valid1
-      have hwf := stepOpView_preserves_regsWf p sys hsys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) coldNext hS.wf1
-      cases hres : stepOpView p sys (.macroOp .winStorePair64 sp ct ca r0 r1 r2 r3 a0 a1) s1 coldNext with
-      | halt c v => exact OutcomeObsEq.refl _
-      | haltSpan e c v sv => exact ⟨rfl, OutcomeObsEq.refl _, fun _ _ _ => OutcomeObsEq.refl _⟩
-      | cont st' =>
-        exact { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
-                faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
-                returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
-                regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
-                wf1 := hwf.1 hres, wf2 := hwf.1 hres,
-                valid1 := hvp.1 hres, valid2 := hvp.1 hres, regsAgree := regsAgreeOn_refl _ _ }
-      | contSpan e st' sv =>
-        exact ⟨rfl, { pcEq := rfl, cuEq := rfl, framesEq := rfl, memEq := rfl,
-                      faultVaddrEq := rfl, faultLenEq := rfl, faultKindEq := rfl,
-                      returnDataEq := rfl, returnProgramIdEq := rfl, regsSizeEq := rfl,
-                      regsHiEq := fun _ _ _ => rfl, coldEq := rfl,
-                      wf1 := hwf.2 e sv hres, wf2 := hwf.2 e sv hres,
-                      valid1 := (hvp.2.1 e sv hres).1, valid2 := (hvp.2.1 e sv hres).1,
-                      regsAgree := regsAgreeOn_refl _ _ },
-               fun _ _ _ => OutcomeObsEq.refl _⟩
+    exact stepOpView_congr_macroOp p' p sys hsys kind sp ct ca r0 r1 r2 r3 a0 a1 s1 s2 coldNext
+      inMask outMask hhdr ht1 ht3
+      (fun hk => hwinMacro ⟨sp, ct, ca, r0, r1, r2, r3, a0, a1, by
+        rcases hk with rfl | rfl | rfl
+        · exact Or.inl rfl
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inr (Or.inr rfl)⟩)
+      huse hout hS
 
 end UseMaskCongruence
 
@@ -1669,7 +1950,7 @@ theorem stutter_stepMacroCond {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     obtain ⟨sFin, hchain, hR⟩ := hfull hlt
     by_cases hc1 : Nat.max 1 cost ≤ 1
     · simp only [hc1, ↓reduceIte]
-      have hcEq : Nat.max 1 cost = 1 := by have := Nat.le_max_left 1 cost; omega
+      have hcEq : Nat.max 1 cost = 1 := Nat.le_antisymm hc1 (Nat.le_max_left 1 cost)
       rw [hcEq] at hchain
       cases hchain with
       | cons hst1 _ _ _ _ hnil =>
@@ -1753,7 +2034,7 @@ theorem stutter_stepMacroFaultAt {p2 p1 : PackedIrProg} {sys : SyscallHandler}
       | zero =>
         simp only [hkEq, Nat.sub_self, runState_zero_wr]
         exact ⟨rfl, by rw [← hkEq]; exact hpcE.symm, hcuE.symm, hfrEq.trans hfrE.symm,
-               hmemE.symm, fun h => by cases h⟩
+               by rw [← hkEq]; exact hmemE.symm, fun h => by cases h⟩
       | succ m =>
         have hrem : m + 1 + 1 - s1.vm.cu.toInt.toNat = (m + 1 - 1) + 1 := by omega
         rw [hrem, runState_cu_le_zero p1 sys sEnd (by rw [hcuE]; decide)]
@@ -1817,7 +2098,7 @@ theorem stutter_contSpan1 {p2 p1 : PackedIrProg} {sys : SyscallHandler}
   intro n
   cases n with
   | zero =>
-    simp only [Nat.not_succ_le_zero, ↓reduceIte]
+    simp only [show ¬ (1 ≤ 0) by omega, ↓reduceIte]
     rw [runState_succ_cont_wr p1 sys 0 hs1, runState_zero_wr]
     exact ⟨rfl, hmidObs.1, hmidObs.2.1, hmidObs.2.2.1, hmidObs.2.2.2, fun h => by cases h⟩
   | succ m =>
@@ -1884,7 +2165,7 @@ theorem liveQuotientRel_init (liveAt : Nat → UInt16) (st : VmState) (hwf : Reg
   regsAgree := regsAgreeOn_refl _ _
 
 /-- Successor live-after mask required for an untouched op at `pc` under `liveAt`. -/
-def slotOutLiveMask (p : PackedIrProg) (liveAt : Nat → UInt16) (pc : Nat) (op : IrOpView) : UInt16 :=
+def slotOutLiveMask (liveAt : Nat → UInt16) (pc : Nat) (op : IrOpView) : UInt16 :=
   match op with
   | .empty => 0
   | .exit => allRegsMask
@@ -1902,11 +2183,36 @@ def slotOutLiveMask (p : PackedIrProg) (liveAt : Nat → UInt16) (pc : Nat) (op 
   | _ => liveAt (pc + op.slotSpan)
 
 /-- Backward liveness soundness condition for a single untouched slot `pc` in `p1`:
-    `useMask op ⊆ liveAt pc` and `slotOutLiveMask p1 liveAt pc op \ defMask op ⊆ liveAt pc`. -/
+    `useMask op ⊆ liveAt pc` and `slotOutLiveMask liveAt pc op \ defMask op ⊆ liveAt pc`. -/
 def SlotLiveSound (p1 : PackedIrProg) (liveAt : Nat → UInt16) (pc : Nat) : Prop :=
   let op := p1.getSlot pc
   regMaskSub (useMask op) (liveAt pc) ∧
-  regMaskSub (slotOutLiveMask p1 liveAt pc op &&& ~~~defMask op) (liveAt pc)
+  regMaskSub (slotOutLiveMask liveAt pc op &&& ~~~defMask op) (liveAt pc)
+
+private theorem stepMacroCond_next_eq {st nextSt st' : PackedIrState} {cost : Nat} {oocPc : Nat → Nat}
+    (h : stepMacroCond st cost oocPc nextSt = .cont st' ∨
+         ∃ e sv, stepMacroCond st cost oocPc nextSt = .contSpan e st' sv) :
+    st' = nextSt := by
+  unfold stepMacroCond at h; dsimp only at h
+  rcases h with h | ⟨e, sv, h⟩
+  · split at h
+    · split at h <;> cases h
+    · split at h
+      · injection h with h; exact h.symm
+      · cases h
+  · split at h
+    · split at h <;> cases h
+    · split at h
+      · cases h
+      · injection h with _ h _; exact h.symm
+
+private theorem stepMacroFaultAt_not_cont {st st' : PackedIrState} {slotIdx : Nat} {code : ExitCode}
+    {faultVm : VmState} {memAt : Nat → GuestMem}
+    (h : stepMacroFaultAt st slotIdx code faultVm memAt = .cont st' ∨
+         ∃ e sv, stepMacroFaultAt st slotIdx code faultVm memAt = .contSpan e st' sv) :
+    False := by
+  unfold stepMacroFaultAt at h; dsimp only at h
+  rcases h with h | ⟨_, _, h⟩ <;> (split at h <;> split at h <;> cases h)
 
 private theorem liveQuotientRel_of_stepOpView_untouched {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     {liveAt : Nat → UInt16} {s2 s1 : PackedIrState}
@@ -1928,129 +2234,23 @@ private theorem liveQuotientRel_of_stepOpView_untouched {p2 p1 : PackedIrProg} {
       (stepOpView p2 sys (p1.getSlot s1.vm.pc) s2 false)
       (stepOpView p1 sys (p1.getSlot s1.vm.pc) s1 false) := by
   have hcongr := stepOpView_congr_on_useMask p2 p1 sys hsys (p1.getSlot s1.vm.pc) s2 s1 false
-    (liveAt s1.vm.pc) (slotOutLiveMask p1 liveAt s1.vm.pc (p1.getSlot s1.vm.pc))
+    (liveAt s1.vm.pc) (slotOutLiveMask liveAt s1.vm.pc (p1.getSlot s1.vm.pc))
     hhdr hemp htail hwinMacro hlive.1 hlive.2 hR
   have hlift : ∀ {st2' st1' : PackedIrState},
-      StateAgreeOn (slotOutLiveMask p1 liveAt s1.vm.pc (p1.getSlot s1.vm.pc)) st2' st1' →
+      StateAgreeOn (slotOutLiveMask liveAt s1.vm.pc (p1.getSlot s1.vm.pc)) st2' st1' →
       st1'.coldMidBlock = false →
-      regMaskSub (liveAt st1'.vm.pc) (slotOutLiveMask p1 liveAt s1.vm.pc (p1.getSlot s1.vm.pc)) →
+      regMaskSub (liveAt st1'.vm.pc) (slotOutLiveMask liveAt s1.vm.pc (p1.getSlot s1.vm.pc)) →
       LiveQuotientRel liveAt st2' st1' := by
     intro st2' st1' hst hcf hsub
     unfold LiveQuotientRel; simp only [hcf, Bool.false_eq_true, ↓reduceIte]
     exact hst.mono hsub
-  have hcoldNext : ∀ (op : IrOpView) (st' : PackedIrState),
-      stepOpView p1 sys op s1 false = .cont st' →
-      (op = .callReg (match op with | .callReg r => r | _ => 0) → st'.vm = st'.vm) ∧
-      (∀ (r : Reg), op ≠ .callReg r → st'.coldMidBlock = false) := by
-    intro op st' hst
-    refine ⟨fun _ => rfl, fun r hne => ?_⟩
-    cases op with
-    | empty | nop _ | fusedCmpBranch _ _ _ _ _ _ _ _ _ | macroOp _ _ _ _ _ _ _ _ _ _ =>
-      cases op with
-      | empty => simp [stepOpView] at hst
-      | nop _ =>
-        simp only [stepOpView, stepMacroFixed, stepMacroCond] at hst
-        split at hst; · split at hst <;> cases hst
-        split at hst; · injection hst with h; subst h; rfl
-        cases hst
-      | fusedCmpBranch _ _ _ _ _ _ _ _ _ =>
-        simp only [stepOpView] at hst; split at hst; · cases hst
-        split at hst <;> cases hst
-      | macroOp kind _ _ _ _ _ _ _ _ _ =>
-        cases kind with
-        | rot64Imm | rot32Imm | zextShift64 | sextShift64 | ubfx64 | shiftAdd64 | leaImm64
-        | csel64 | boolCset64 | satSub64 | uMin64 | uMax64 | u128Add | u128Sub =>
-          simp only [stepOpView, stepMacroOp, stepMacroFixed, stepMacroCond] at hst
-          split at hst; · split at hst <;> cases hst
-          split at hst; · injection hst with h; subst h; simpa [PackedIrState.setReg, PackedIrState.setReg2] using hcold
-          cases hst
-        | constUdiv64 =>
-          simp only [stepOpView, stepMacroOp, stepMacroFixed, stepMacroCond] at hst
-          split at hst; · cases hst
-          split at hst; · split at hst <;> cases hst
-          split at hst; · injection hst with h; subst h; simpa [PackedIrState.setReg] using hcold
-          cases hst
-        | constUdiv32 =>
-          simp only [stepOpView, stepMacroOp, stepMacroFixed, stepMacroCond] at hst
-          split at hst; · cases hst
-          split at hst; · split at hst <;> cases hst
-          split at hst; · injection hst with h; subst h; simpa [PackedIrState.setReg] using hcold
-          cases hst
-        | pubkeyEqBranch =>
-          simp only [stepOpView, stepMacroOp, stepMacroCond] at hst
-          split at hst
-          · split at hst
-            · split at hst; · split at hst <;> cases hst
-              split at hst; · injection hst with h; subst h; rfl
-              cases hst
-            · cases hst
-          · split at hst
-            · split at hst
-              · split at hst; · split at hst <;> cases hst
-                split at hst; · injection hst with h; subst h; rfl
-                cases hst
-              all_goals (unfold stepMacroFaultAt at hst; split at hst <;> (split at hst <;> cases hst))
-            · cases hst
-        | winLoadPair64 =>
-          simp only [stepOpView, stepMacroOp] at hst
-          split at hst; · cases hst
-          split at hst; · cases hst
-          split at hst
-          · unfold stepMacroFaultAt at hst; split at hst <;> (split at hst <;> cases hst)
-          · cases hst
-        | winStorePair64 =>
-          simp only [stepOpView, stepMacroOp] at hst
-          have hwc : ∀ ra rb npc, stepWinStorePairCold p1 s1 ra rb npc ≠ .cont st' := by
-            intro ra rb npc h; unfold stepWinStorePairCold at h
-            cases p1.getSlot (s1.vm.pc + 1) with
-            | fastWinStoreReg _ w _ _ _ _ =>
-              cases w with
-              | b8 =>
-                dsimp only at h; split at h; · cases h
-                split at h; · cases h
-                split at h
-                · unfold stepMacroFaultAt at h; split at h <;> (split at h <;> cases h)
-                · cases h
-              | _ => cases h
-            | _ => cases h
-          split at hst
-          · split at hst
-            · split at hst <;> cases hst
-            · exact absurd hst (hwc _ _ _)
-          · exact absurd hst (hwc _ _ _)
-    | callReg reg => exact absurd rfl (hne reg)
-    | alu64Imm _ _ _ | alu64Reg _ _ _ | alu32Imm _ _ _ | alu32Reg _ _ _
-    | ldx _ _ _ _ | stx _ _ _ _ | stImm _ _ _ _ | fastFrameLoad _ _ _
-    | fastFrameStoreReg _ _ _ | fastFrameStoreImm _ _ _
-    | fastWinLoad _ _ _ _ _ _ | fastWinStoreReg _ _ _ _ _ _ | fastWinStoreImm _ _ _ _ _ _ =>
-      simp only [stepOpView, Bool.false_and] at hst; split at hst; · cases hst
-      injection hst with h; subst h; rfl
-    | endian _ _ | lddw _ _ | ja _ | jcc64Imm _ _ _ _ | jcc64Reg _ _ _ _
-    | jcc32Imm _ _ _ _ | jcc32Reg _ _ _ _ | frameBump _ | checkedWindow _ _ _ _ _ =>
-      simp only [stepOpView, Bool.false_and] at hst
-      injection hst with h; subst h
-      first | rfl | (unfold PackedIrState.setWin; split <;> rfl)
-    | callImm _ =>
-      simp only [stepOpView, Bool.false_and] at hst
-      split at hst; · cases hst
-      split at hst; · cases hst
-      injection hst with h; subst h; rfl
-    | callSyscall _ =>
-      simp only [stepOpView, Bool.false_and] at hst
-      split at hst; · injection hst with h; subst h; rfl
-      cases hst
-    | exit =>
-      simp only [stepOpView, Bool.false_and] at hst
-      split at hst; · injection hst with h; subst h; rfl
-      cases hst
   -- Dispatch on the step outcome pair; for every `.cont` / `.contSpan` check target PC is in `slotOutLiveMask`.
   have hpcOut : ∀ (op : IrOpView) (st' : PackedIrState),
       (stepOpView p1 sys op s1 false = .cont st' ∨
        ∃ e sv, stepOpView p1 sys op s1 false = .contSpan e st' sv) →
-      (op = .exit → st'.vm.frames.size = st'.vm.frames.size) →
       (∀ r, op ≠ .callReg r) → (∀ h, op ≠ .callSyscall h) → op ≠ .exit →
-      regMaskSub (liveAt st'.vm.pc) (slotOutLiveMask p1 liveAt s1.vm.pc op) ∧ st'.coldMidBlock = false := by
-    intro op st' hstep _ hncr hncs hnex
+      regMaskSub (liveAt st'.vm.pc) (slotOutLiveMask liveAt s1.vm.pc op) ∧ st'.coldMidBlock = false := by
+    intro op st' hstep hncr hncs hnex
     cases op with
     | empty =>
       rcases hstep with h | ⟨_, _, h⟩ <;> simp [stepOpView] at h
@@ -2094,146 +2294,160 @@ private theorem liveQuotientRel_of_stepOpView_untouched {p2 p1 : PackedIrProg} {
       · split at h; · cases h
         split at h <;> cases h
     | nop _ =>
-      rcases hstep with h | ⟨_, _, h⟩ <;> simp only [stepOpView, stepMacroFixed, stepMacroCond, Bool.false_and] at h
-      · split at h; · split at h <;> cases h
-        split at h; · injection h with h; subst h; exact ⟨regMaskSub_refl _, rfl⟩
-        cases h
-      · split at h; · split at h <;> cases h
-        split at h; · cases h
-        injection h with _ h _; subst h; exact ⟨regMaskSub_refl _, rfl⟩
+      simp only [stepOpView, stepMacroFixed, Bool.false_and] at hstep
+      have heq := stepMacroCond_next_eq hstep
+      subst heq; exact ⟨regMaskSub_refl _, rfl⟩
     | fusedCmpBranch _ _ _ _ _ _ brOff _ _ =>
-      rcases hstep with h | ⟨_, _, h⟩ <;> simp only [stepOpView, Bool.false_and] at h
+      rcases hstep with h | ⟨_, _, h⟩ <;> simp only [stepOpView] at h
       · split at h; · cases h
         split at h <;> cases h
       · split at h; · cases h
         split at h; · cases h
         injection h with _ h _; subst h
         dsimp only [slotOutLiveMask, PackedIrState.clearWins, IrOpView.slotSpan]
-        split
+        split <;> split
         · exact ⟨regMaskSub_or_left _ _, rfl⟩
         · exact ⟨regMaskSub_or_right _ _, rfl⟩
-    | macroOp kind sp _ _ _ _ _ _ _ a1 =>
+        · exact ⟨regMaskSub_or_left _ _, rfl⟩
+        · exact ⟨regMaskSub_or_right _ _, rfl⟩
+    | macroOp kind sp ct ca r0 r1 r2 r3 a0 a1 =>
       cases kind with
       | rot64Imm | rot32Imm | zextShift64 | sextShift64 | ubfx64 | shiftAdd64 | leaImm64
       | csel64 | boolCset64 | satSub64 | uMin64 | uMax64 | u128Add | u128Sub =>
-        rcases hstep with h | ⟨_, _, h⟩ <;> simp only [stepOpView, stepMacroOp, stepMacroFixed, stepMacroCond] at h
-        · split at h; · split at h <;> cases h
-          split at h; · injection h with h; subst h; exact ⟨regMaskSub_refl _, hcold⟩
-          cases h
-        · split at h; · split at h <;> cases h
-          split at h; · cases h
-          injection h with _ h _; subst h; exact ⟨regMaskSub_refl _, hcold⟩
-      | constUdiv64 | constUdiv32 =>
-        rcases hstep with h | ⟨_, _, h⟩ <;> simp only [stepOpView, stepMacroOp, stepMacroFixed, stepMacroCond] at h
-        · split at h; · cases h
-          split at h; · split at h <;> cases h
-          split at h; · injection h with h; subst h; exact ⟨regMaskSub_refl _, hcold⟩
-          cases h
-        · split at h; · cases h
-          split at h; · split at h <;> cases h
-          split at h; · cases h
-          injection h with _ h _; subst h; exact ⟨regMaskSub_refl _, hcold⟩
+        simp only [stepOpView, stepMacroOp, stepMacroFixed] at hstep
+        have heq := stepMacroCond_next_eq hstep
+        subst heq; exact ⟨regMaskSub_refl _, by simpa [PackedIrState.setReg, PackedIrState.setReg2] using hcold⟩
+      | constUdiv64 =>
+        simp only [stepOpView, stepMacroOp, stepMacroFixed] at hstep
+        by_cases hz : ((if ((a0 >>> 1) &&& 1) == 1 then a1.toUInt64 else sext32To64 (Int32.ofUInt32 a1)) == 0) = true
+        · simp only [hz, ↓reduceIte] at hstep; rcases hstep with h | ⟨_, _, h⟩ <;> cases h
+        · simp only [hz] at hstep
+          have heq := stepMacroCond_next_eq hstep
+          subst heq; exact ⟨regMaskSub_refl _, by simpa [PackedIrState.setReg] using hcold⟩
+      | constUdiv32 =>
+        simp only [stepOpView, stepMacroOp, stepMacroFixed] at hstep
+        by_cases hz : (a1 == 0) = true
+        · simp only [hz, ↓reduceIte] at hstep; rcases hstep with h | ⟨_, _, h⟩ <;> cases h
+        · simp only [hz] at hstep
+          have heq := stepMacroCond_next_eq hstep
+          subst heq; exact ⟨regMaskSub_refl _, by simpa [PackedIrState.setReg] using hcold⟩
       | pubkeyEqBranch =>
         have hdest : ∀ (taken : Bool),
             regMaskSub (liveAt (if taken then ((s1.vm.pc : Int) + ((if sp == 0 then 1 else sp.toNat : Nat) : Int) + (Int16.ofUInt16 a1.toUInt16).toInt).toNat
                                 else s1.vm.pc + if sp == 0 then 1 else sp.toNat))
-              (slotOutLiveMask p1 liveAt s1.vm.pc (.macroOp .pubkeyEqBranch sp _ _ _ _ _ _ _ a1)) := by
+              (slotOutLiveMask liveAt s1.vm.pc (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1)) := by
           intro taken; cases taken <;> dsimp only [slotOutLiveMask]
           · exact regMaskSub_or_right _ _
           · exact regMaskSub_or_left _ _
-        rcases hstep with h | ⟨_, _, h⟩ <;> simp only [stepOpView, stepMacroOp, stepMacroCond] at h
-        · split at h
-          · split at h
-            · split at h; · split at h <;> cases h
-              split at h; · injection h with h; subst h; exact ⟨hdest _, rfl⟩
-              cases h
-            · cases h
-          · split at h
-            · split at h
-              · split at h; · split at h <;> cases h
-                split at h; · injection h with h; subst h; exact ⟨hdest _, rfl⟩
-                cases h
-              all_goals (unfold stepMacroFaultAt at h; split at h <;> (split at h <;> cases h))
-            · cases h
-        · split at h
-          · split at h
-            · split at h; · split at h <;> cases h
-              split at h; · cases h
-              injection h with _ h _; subst h; exact ⟨hdest _, rfl⟩
-            · cases h
-          · split at h
-            · split at h
-              · split at h; · split at h <;> cases h
-                split at h; · cases h
-                injection h with _ h _; subst h; exact ⟨hdest _, rfl⟩
-              all_goals (unfold stepMacroFaultAt at h; split at h <;> (split at h <;> cases h))
-            · cases h
+        simp only [stepOpView, stepMacroOp] at hstep
+        have hcoldPk : ∀ (out : PackedStepOutcome),
+            (out = .cont st' ∨ ∃ e sv, out = .contSpan e st' sv) →
+            (∀ (c : Nat) (tk : Bool),
+              out = stepMacroCond s1 c (fun k => s1.vm.pc + k)
+                (PackedIrState.clearWins
+                  { s1.vm with
+                    cu := s1.vm.cu - Int64.ofInt c,
+                    pc := if tk then ((s1.vm.pc : Int) + ((if sp == 0 then 1 else sp.toNat : Nat) : Int) + (Int16.ofUInt16 a1.toUInt16).toInt).toNat
+                          else s1.vm.pc + if sp == 0 then 1 else sp.toNat }) →
+              regMaskSub (liveAt st'.vm.pc) (slotOutLiveMask liveAt s1.vm.pc (.macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1)) ∧ st'.coldMidBlock = false) := by
+          intro out ho c tk heqOut
+          rw [heqOut] at ho
+          have hne := stepMacroCond_next_eq ho
+          subst hne; exact ⟨hdest tk, rfl⟩
+        rcases hstep with h | ⟨e, sv, h⟩
+        · cases hA : (if p1.cfg.enableStackFrameGaps = true then none else s1.getWin r0) with
+          | some lwA =>
+            cases hB : (if p1.cfg.enableStackFrameGaps = true then none else s1.getWin r1) with
+            | some lwB =>
+              simp only [hA, hB] at h
+              split at h
+              · exact hcoldPk _ (Or.inl h) _ _ rfl
+              · cases h
+            | none =>
+              simp only [hA, hB] at h
+              split at h
+              · split at h
+                · exact hcoldPk _ (Or.inl h) _ _ rfl
+                all_goals exact False.elim (stepMacroFaultAt_not_cont (Or.inl h))
+              · cases h
+          | none =>
+            cases hB : (if p1.cfg.enableStackFrameGaps = true then none else s1.getWin r1) <;>
+              (simp only [hA, hB] at h
+               split at h
+               · split at h
+                 · exact hcoldPk _ (Or.inl h) _ _ rfl
+                 all_goals exact False.elim (stepMacroFaultAt_not_cont (Or.inl h))
+               · cases h)
+        · cases hA : (if p1.cfg.enableStackFrameGaps = true then none else s1.getWin r0) with
+          | some lwA =>
+            cases hB : (if p1.cfg.enableStackFrameGaps = true then none else s1.getWin r1) with
+            | some lwB =>
+              simp only [hA, hB] at h
+              split at h
+              · exact hcoldPk _ (Or.inr ⟨e, sv, h⟩) _ _ rfl
+              · cases h
+            | none =>
+              simp only [hA, hB] at h
+              split at h
+              · split at h
+                · exact hcoldPk _ (Or.inr ⟨e, sv, h⟩) _ _ rfl
+                all_goals exact False.elim (stepMacroFaultAt_not_cont (Or.inr ⟨e, sv, h⟩))
+              · cases h
+          | none =>
+            cases hB : (if p1.cfg.enableStackFrameGaps = true then none else s1.getWin r1) <;>
+              (simp only [hA, hB] at h
+               split at h
+               · split at h
+                 · exact hcoldPk _ (Or.inr ⟨e, sv, h⟩) _ _ rfl
+                 all_goals exact False.elim (stepMacroFaultAt_not_cont (Or.inr ⟨e, sv, h⟩))
+               · cases h)
       | winLoadPair64 =>
-        rcases hstep with h | ⟨_, _, h⟩ <;> simp only [stepOpView, stepMacroOp] at h
-        · split at h; · cases h
-          split at h; · cases h
-          split at h
-          · unfold stepMacroFaultAt at h; split at h <;> (split at h <;> cases h)
-          · cases h
-        · split at h; · cases h
-          split at h; · cases h
-          split at h
-          · unfold stepMacroFaultAt at h; split at h <;> (split at h <;> cases h)
-          · injection h with _ h _; subst h; exact ⟨regMaskSub_refl _, hcold⟩
+        simp only [stepOpView, stepMacroOp] at hstep
+        split at hstep; · rcases hstep with h | ⟨_, _, h⟩ <;> cases h
+        split at hstep; · rcases hstep with h | ⟨_, _, h⟩ <;> cases h
+        split at hstep; · exact False.elim (stepMacroFaultAt_not_cont hstep)
+        rcases hstep with h | ⟨_, _, h⟩
+        · cases h
+        · injection h with _ h _; subst h; exact ⟨regMaskSub_refl _, hcold⟩
       | winStorePair64 =>
         have hwc : ∀ ra rb npc,
-            (stepWinStorePairCold p1 s1 ra rb npc = .cont st' → False) ∧
-            (∀ e sv, stepWinStorePairCold p1 s1 ra rb npc = .contSpan e st' sv → st'.vm.pc = npc ∧ st'.coldMidBlock = hcold.symm ▸ s1.coldMidBlock) := by
-          intro ra rb npc
-          refine ⟨fun h => ?_, fun e sv h => ?_⟩
-          · unfold stepWinStorePairCold at h
-            cases p1.getSlot (s1.vm.pc + 1) with
-            | fastWinStoreReg _ w _ _ _ _ =>
-              cases w with
-              | b8 =>
-                dsimp only at h; split at h; · cases h
-                split at h; · cases h
-                split at h; · unfold stepMacroFaultAt at h; split at h <;> (split at h <;> cases h)
-                cases h
-              | _ => cases h
-            | _ => cases h
-          · unfold stepWinStorePairCold at h
-            cases p1.getSlot (s1.vm.pc + 1) with
-            | fastWinStoreReg _ w _ _ _ _ =>
-              cases w with
-              | b8 =>
-                dsimp only at h; split at h; · cases h
-                split at h; · cases h
-                split at h; · unfold stepMacroFaultAt at h; split at h <;> (split at h <;> cases h)
-                injection h with _ h _; subst h; exact ⟨rfl, rfl⟩
-              | _ => cases h
-            | _ => cases h
-        rcases hstep with h | ⟨_, _, h⟩ <;> simp only [stepOpView, stepMacroOp] at h
-        · split at h
-          · split at h
-            · split at h <;> cases h
-            · exact False.elim ((hwc _ _ _).1 h)
-          · exact False.elim ((hwc _ _ _).1 h)
-        · split at h
-          · split at h
-            · split at h; · cases h
-              injection h with _ h _; subst h; exact ⟨regMaskSub_refl _, hcold⟩
-            · obtain ⟨hp', hc'⟩ := (hwc _ _ _).2 _ _ h
-              dsimp only [slotOutLiveMask, IrOpView.slotSpan]
-              rw [hp']; exact ⟨regMaskSub_refl _, by rw [hc', hcold]⟩
-          · obtain ⟨hp', hc'⟩ := (hwc _ _ _).2 _ _ h
+            (stepWinStorePairCold p1 s1 ra rb npc = .cont st' ∨
+             ∃ e sv, stepWinStorePairCold p1 s1 ra rb npc = .contSpan e st' sv) →
+            st'.vm.pc = npc ∧ st'.coldMidBlock = false := by
+          intro ra rb npc h
+          unfold stepWinStorePairCold at h
+          cases hslot : p1.getSlot (s1.vm.pc + 1) with
+          | fastWinStoreReg _ w _ _ _ _ =>
+            cases w with
+            | b8 =>
+              simp only [hslot] at h
+              split at h; · rcases h with h | ⟨_, _, h⟩ <;> cases h
+              split at h; · rcases h with h | ⟨_, _, h⟩ <;> cases h
+              split at h; · exact False.elim (stepMacroFaultAt_not_cont h)
+              rcases h with h | ⟨_, _, h⟩
+              · cases h
+              · injection h with _ h _; subst h; exact ⟨rfl, hcold⟩
+            | b1 | b2 | b4 =>
+              simp only [hslot] at h; rcases h with h | ⟨_, _, h⟩ <;> cases h
+          | _ =>
+            simp only [hslot] at h; rcases h with h | ⟨_, _, h⟩ <;> cases h
+        simp only [stepOpView, stepMacroOp] at hstep
+        split at hstep
+        · split at hstep
+          · split at hstep; · rcases hstep with h | ⟨_, _, h⟩ <;> cases h
+            rcases hstep with h | ⟨_, _, h⟩
+            · cases h
+            · injection h with _ h _; subst h; exact ⟨regMaskSub_refl _, hcold⟩
+          · obtain ⟨hp', hc'⟩ := hwc _ _ _ hstep
             dsimp only [slotOutLiveMask, IrOpView.slotSpan]
-            rw [hp']; exact ⟨regMaskSub_refl _, by rw [hc', hcold]⟩
+            rw [hp']; exact ⟨regMaskSub_refl _, hc'⟩
+        · obtain ⟨hp', hc'⟩ := hwc _ _ _ hstep
+          dsimp only [slotOutLiveMask, IrOpView.slotSpan]
+          rw [hp']; exact ⟨regMaskSub_refl _, hc'⟩
   -- Finally transport `StateAgreeOn (slotOutLiveMask ...)` to `LiveQuotientRel liveAt`!
-  have hallSub : ∀ m : UInt16, regMaskSub (m &&& allRegsMask) allRegsMask := by
-    intro m; apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i _
-    simp only [UInt16.toBitVec_and, BitVec.getLsbD_and]
-    cases m.toBitVec.getLsbD i <;> cases allRegsMask.toBitVec.getLsbD i <;> rfl
-  have hliveAll : ∀ pc, (liveAt pc &&& allRegsMask) = liveAt pc → regMaskSub (liveAt pc) allRegsMask := by
-    intro pc h; rw [← h]; exact hallSub _
   cases ho2 : stepOpView p2 sys (p1.getSlot s1.vm.pc) s2 false <;>
   cases ho1 : stepOpView p1 sys (p1.getSlot s1.vm.pc) s1 false <;>
-    rw [ho2, ho1] at hcongr
+    (rw [ho2, ho1] at hcongr; dsimp only [StepOutcomeObsRel] at hcongr ⊢)
   case halt.halt => exact hcongr
   case haltSpan.haltSpan => exact hcongr
   case cont.cont =>
@@ -2243,31 +2457,19 @@ private theorem liveQuotientRel_of_stepOpView_untouched {p2 p1 : PackedIrProg} {
       rw [hr] at hcongr
       unfold LiveQuotientRel; split
       · exact hcongr
-      · exact { hcongr with regsAgree := fun reg hrg _ =>
-          hcongr.regsAgree reg hrg (by
-            rw [regBit16_ne_zero_iff reg allRegsMask hrg]
-            have : ∀ x : Fin 11, (0x07FF : UInt16).toBitVec.getLsbD x.val = true := by decide
-            exact this ⟨reg.toNat, hrg⟩) }
+      · exact hcongr.of_allRegs _
     · by_cases hcs : ∃ h, p1.getSlot s1.vm.pc = .callSyscall h
       · rcases hcs with ⟨h, hh⟩
         rw [hh] at hcongr
         unfold LiveQuotientRel; split
         · exact hcongr
-        · exact { hcongr with regsAgree := fun reg hrg _ =>
-            hcongr.regsAgree reg hrg (by
-              rw [regBit16_ne_zero_iff reg allRegsMask hrg]
-              have : ∀ x : Fin 11, (0x07FF : UInt16).toBitVec.getLsbD x.val = true := by decide
-              exact this ⟨reg.toNat, hrg⟩) }
+        · exact hcongr.of_allRegs _
       · by_cases hex : p1.getSlot s1.vm.pc = .exit
         · rw [hex] at hcongr
           unfold LiveQuotientRel; split
           · exact hcongr
-          · exact { hcongr with regsAgree := fun reg hrg _ =>
-              hcongr.regsAgree reg hrg (by
-                rw [regBit16_ne_zero_iff reg allRegsMask hrg]
-                have : ∀ x : Fin 11, (0x07FF : UInt16).toBitVec.getLsbD x.val = true := by decide
-                exact this ⟨reg.toNat, hrg⟩) }
-        · have ⟨hsub, hcf⟩ := hpcOut (p1.getSlot s1.vm.pc) st1' (Or.inl ho1) (fun _ => rfl)
+          · exact hcongr.of_allRegs _
+        · have ⟨hsub, hcf⟩ := hpcOut (p1.getSlot s1.vm.pc) st1' (Or.inl ho1)
             (fun r hr => hcr ⟨r, hr⟩) (fun h hh => hcs ⟨h, hh⟩) hex
           exact hlift hcongr hcf hsub
   case contSpan.contSpan =>
@@ -2283,7 +2485,7 @@ private theorem liveQuotientRel_of_stepOpView_untouched {p2 p1 : PackedIrProg} {
       · rcases hcs with ⟨h, hh⟩; rw [hh] at ho1; simp [stepOpView] at ho1; split at ho1 <;> cases ho1
       · by_cases hex : p1.getSlot s1.vm.pc = .exit
         · rw [hex] at ho1; simp [stepOpView] at ho1; split at ho1 <;> cases ho1
-        · have ⟨hsub, hcf⟩ := hpcOut (p1.getSlot s1.vm.pc) st1' (Or.inr ⟨e1, sv1, ho1⟩) (fun _ => rfl)
+        · have ⟨hsub, hcf⟩ := hpcOut (p1.getSlot s1.vm.pc) st1' (Or.inr ⟨e1, sv1, ho1⟩)
             (fun r hr => hcr ⟨r, hr⟩) (fun h hh => hcs ⟨h, hh⟩) hex
           exact hlift hst hcf hsub
   all_goals exact False.elim hcongr
@@ -2347,13 +2549,18 @@ theorem runFuel_obsEq_of_windowRefinement {p2 p1 : PackedIrProg} {sys : SyscallH
             unfold LiveQuotientRel at hR; simpa [hcold1] using hR
           exact hAll.vm_eq_of_allRegs
         unfold stepPackedIr
-        simp only [hcu, hcu2, hpc, hpc2, hcold, hcold2, ↓reduceIte,
-                   hhdr.version_eq, hhdr.rawText_eq, hvmEq, hemp]
-        split
-        · exact OutcomeObsEq.refl _
-        · cases decodeAtWithMode p1.version p1.rawText s1.vm.pc p1.version.staticSyscalls with
-          | error _ => exact OutcomeObsEq.refl _
+        simp only [hcu, hcu2, hpc, hpc2, hcold, hcold2, ↓reduceIte]
+        simp only [hhdr.version_eq, hhdr.rawText_eq, hvmEq, hemp]
+        cases he : (p1.getSlot s1.vm.pc == .empty) with
+        | true =>
+          simp only [↓reduceIte]
+          exact OutcomeObsEq.refl _
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          cases hdec : decodeAtWithMode p1.version p1.rawText s1.vm.pc p1.version.staticSyscalls with
+          | error _ => dsimp only; exact OutcomeObsEq.refl _
           | ok insn =>
+            dsimp only
             have hcongr := stepOpView_congr_on_useMask p2 p1 sys hsys (IrOpView.ofInsn insn) s2 s1 true
               allRegsMask allRegsMask hhdr hemp
               (fun ⟨_, _, _, _, _, _, _, _, _, _, h⟩ => by cases insn <;> cases h)
@@ -2362,27 +2569,28 @@ theorem runFuel_obsEq_of_windowRefinement {p2 p1 : PackedIrProg} {sys : SyscallH
               (by
                 unfold regMaskSub; apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
                 simp only [UInt16.toBitVec_and, BitVec.getLsbD_and]
-                have hall : ∀ k : Fin 11, (allRegsMask : UInt16).toBitVec.getLsbD k.val = true := by decide
                 by_cases hi11 : i < 11
-                · simp [hall ⟨i, hi11⟩]
+                · have hall : ∀ k : Fin 11, (2047#16 : BitVec 16).getLsbD k.val = true := by decide
+                  have h1 : (2047#16 : BitVec 16).getLsbD i = true := hall ⟨i, hi11⟩
+                  simp [allRegsMask, h1]
                 · have hu0 : (useMask (IrOpView.ofInsn insn)).toBitVec.getLsbD i = false := by
                     have hrb : ∀ r : Reg, (regBit r).toBitVec.getLsbD i = false := fun r => by
                       by_cases hr : r.toNat < 11
                       · rw [regBit16_getLsbD hr i hi]; simp [show i ≠ r.toNat by omega]
                       · unfold regBit IrOpView.regBit; simp [hr]
-                    have h0 : (0 : UInt16).toBitVec.getLsbD i = false := by simp
-                    have ha0 : (allRegsMask : UInt16).toBitVec.getLsbD i = false := by
-                      have : ∀ x : Fin 16, ¬ x.val < 11 → (0x07FF : UInt16).toBitVec.getLsbD x.val = false := by decide
+                    have ha0 : (2047#16 : BitVec 16).getLsbD i = false := by
+                      have : ∀ x : Fin 16, ¬ x.val < 11 → (2047#16 : BitVec 16).getLsbD x.val = false := by decide
                       exact this ⟨i, hi⟩ hi11
-                    have hcs0 : (calleeSavedMask : UInt16).toBitVec.getLsbD i = false := by
-                      have : ∀ x : Fin 16, ¬ x.val < 11 → (0x07C0 : UInt16).toBitVec.getLsbD x.val = false := by decide
+                    have hcs0 : (1984#16 : BitVec 16).getLsbD i = false := by
+                      have : ∀ x : Fin 16, ¬ x.val < 11 → (1984#16 : BitVec 16).getLsbD x.val = false := by decide
                       exact this ⟨i, hi⟩ hi11
-                    have hex0 : (exitUseMask : UInt16).toBitVec.getLsbD i = false := by
-                      have : ∀ x : Fin 16, ¬ x.val < 11 → (0x0001 : UInt16).toBitVec.getLsbD x.val = false := by decide
+                    have hex0 : (1#16 : BitVec 16).getLsbD i = false := by
+                      have : ∀ x : Fin 16, ¬ x.val < 11 → (1#16 : BitVec 16).getLsbD x.val = false := by decide
                       exact this ⟨i, hi⟩ hi11
                     cases insn <;> dsimp only [IrOpView.ofInsn, useMask]
                     all_goals try (split <;> try split)
-                    all_goals simp [hrb, h0, ha0, hcs0, hex0, UInt16.toBitVec_or, BitVec.getLsbD_or]
+                    all_goals simp [hrb, ha0, hcs0, hex0, allRegsMask, calleeSavedMask, exitUseMask,
+                                    UInt16.toBitVec_or, BitVec.getLsbD_or]
                   simp [hu0])
               (by
                 apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i _
@@ -2391,27 +2599,19 @@ theorem runFuel_obsEq_of_windowRefinement {p2 p1 : PackedIrProg} {sys : SyscallH
               (by unfold LiveQuotientRel at hR; simpa [hcold1] using hR)
             cases ho2 : stepOpView p2 sys (IrOpView.ofInsn insn) s2 true <;>
             cases ho1 : stepOpView p1 sys (IrOpView.ofInsn insn) s1 true <;>
-              rw [ho2, ho1] at hcongr
+              (rw [ho2, ho1] at hcongr; dsimp only [StepOutcomeObsRel] at hcongr ⊢)
             case halt.halt => exact hcongr
             case haltSpan.haltSpan => exact hcongr
             case cont.cont =>
               unfold LiveQuotientRel; split
               · exact hcongr
-              · exact { hcongr with regsAgree := fun reg hrg _ =>
-                  hcongr.regsAgree reg hrg (by
-                    rw [regBit16_ne_zero_iff reg allRegsMask hrg]
-                    have : ∀ x : Fin 11, (0x07FF : UInt16).toBitVec.getLsbD x.val = true := by decide
-                    exact this ⟨reg.toNat, hrg⟩) }
+              · exact hcongr.of_allRegs _
             case contSpan.contSpan =>
               obtain ⟨he, hst, hsv⟩ := hcongr
               refine ⟨he, ?_, hsv⟩
               unfold LiveQuotientRel; split
               · exact hst
-              · exact { hst with regsAgree := fun reg hrg _ =>
-                  hst.regsAgree reg hrg (by
-                    rw [regBit16_ne_zero_iff reg allRegsMask hrg]
-                    have : ∀ x : Fin 11, (0x07FF : UInt16).toBitVec.getLsbD x.val = true := by decide
-                    exact this ⟨reg.toNat, hrg⟩) }
+              · exact hst.of_allRegs _
             all_goals exact False.elim hcongr
       · -- Normal non-cold slot: either rewritten window head (`hwindow`) or untouched slot (`stepOpView_congr_on_useMask`)!
         by_cases hsame : p2.getSlot s1.vm.pc = p1.getSlot s1.vm.pc
@@ -2419,20 +2619,19 @@ theorem runFuel_obsEq_of_windowRefinement {p2 p1 : PackedIrProg} {sys : SyscallH
           have hcold2 : ¬ (s2.coldMidBlock && !p2.isLeader s2.vm.pc) = true := by
             rw [hR.coldEq, hR.pcEq, hhdr.isLeader_eq]; exact hcold
           unfold stepPackedIr
-          simp only [hcu, hcu2, hpc, hpc2, hcold, hcold2, ↓reduceIte, hR.pcEq, hsame]
+          simp only [hcu, hcu2, hpc, hpc2, hcold, hcold2, ↓reduceIte]
+          simp only [hR.pcEq, hsame]
           have hRclear : StateAgreeOn (liveAt s1.vm.pc)
               { s2 with coldMidBlock := false } { s1 with coldMidBlock := false } := by
-            have hreg : RegsAgreeOn (liveAt s1.vm.pc) s2.vm s1.vm := by
+            have hRlive : StateAgreeOn (liveAt s1.vm.pc) s2 s1 := by
               unfold LiveQuotientRel at hR
               by_cases hc : s1.coldMidBlock = true
-              · simp only [hc, ↓reduceIte] at hR
-                exact fun r hr _ => hR.regsAgree r hr (by
-                  rw [regBit16_ne_zero_iff r allRegsMask hr]
-                  have : ∀ x : Fin 11, (0x07FF : UInt16).toBitVec.getLsbD x.val = true := by decide
-                  exact this ⟨r.toNat, hr⟩)
-              · simp only [hc, ↓reduceIte] at hR; exact hR.regsAgree
-            exact { hR with coldEq := rfl, regsAgree := hreg }
-          exact liveQuotientRel_of_stepOpView_untouched hhdr hemp hsys
+              · simp only [hc, ↓reduceIte] at hR; exact hR.of_allRegs _
+              · simp only [hc] at hR; exact hR
+            exact { hRlive with coldEq := rfl }
+          exact liveQuotientRel_of_stepOpView_untouched
+            (s2 := { s2 with coldMidBlock := false }) (s1 := { s1 with coldMidBlock := false })
+            hhdr hemp hsys
             (htailUntouched s1.vm.pc hpcLt hsame)
             (fun hm => hwinMacroUntouched s2 s1 hR hpcLt hsame hm)
             (hliveUntouched s1.vm.pc hpcLt hsame)

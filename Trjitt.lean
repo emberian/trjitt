@@ -6,5 +6,8 @@ import Trjitt.SbpfSem
 import Trjitt.CostedIsa
 import Trjitt.Pass.ParallelMoves
 import Trjitt.Pass.Ir
+import Trjitt.Tactics.PassSim
+import Trjitt.Pass.WindowedRce
+import Trjitt.Pass.DynamicFrame
 import Trjitt.Tactics.Core
 import Trjitt.NativeExec

@@ -237,6 +237,76 @@ def formatBenchTable (archLabel backendName : String) (rows : Array BenchRow) : 
     out := out ++ s!"| `{row.name}` | {verStr} | {row.mode} | {row.cuPerCall} | {row.iters} | {elapsedMs} | **{nsPerCu}** | **{gops}** | {row.codeBytes} | `{passStr}` |\n"
   return out
 
+/-- Conservative static dirty-region bitmask for multi-iteration benchmark harness resets:
+    - bit 0 (`1`): program may write `stack` (`0x2_0000_0000`)
+    - bit 1 (`2`): program may write `heap`  (`0x3_0000_0000`)
+    - bit 2 (`4`): program may write `input` (`0x4_0000_0000`)
+    Returns `0` for programs with zero store/syscall instructions (provably read-only), and
+    falls back conservatively to `7` whenever a store base register is mutated or outside a
+    known disjoint guest region. -/
+def progDirtyRegionMask (prog : VerifiedProgram) (initVm : VmState) : UInt32 := Id.run do
+  let mut hasSyscall : Bool := false
+  let mut hasAnyStore : Bool := false
+  let mut hasBackEdge : Bool := false
+  let mut regMutated : Array Bool := Array.replicate 11 false
+  let mut r10OnlySmallBump : Bool := true
+  for insn? in prog.insns do
+    let some insn := insn? | continue
+    match insn with
+    | .callSyscall _ => hasSyscall := true
+    | .stx _ _ _ _ | .stImm _ _ _ _ => hasAnyStore := true
+    | .ja off | .jcc64Reg _ _ _ off | .jcc64Imm _ _ off _
+    | .jcc32Reg _ _ _ off | .jcc32Imm _ _ off _ =>
+      if off.toInt < 0 then hasBackEdge := true
+    | .alu64Imm op dst imm =>
+      if dst == 10 then
+        if op != .add || imm.toInt < -65536 || imm.toInt > 65536 then
+          r10OnlySmallBump := false
+        regMutated := regMutated.set! 10 true
+      else if dst.toNat < 11 then
+        regMutated := regMutated.set! dst.toNat true
+    | .alu64Reg _ dst _ | .alu32Imm _ dst _ | .alu32Reg _ dst _
+    | .endian _ dst | .ldx _ dst _ _ | .lddw dst _ =>
+      if dst.toNat < 11 then
+        regMutated := regMutated.set! dst.toNat true
+        if dst == 10 then r10OnlySmallBump := false
+    | .callImm _ | .callReg _ =>
+      -- Helper calls may mutate caller-saved registers r0..r5 and bump r10 frames
+      for r in [0:6] do regMutated := regMutated.set! r true
+      regMutated := regMutated.set! 10 true
+      hasBackEdge := true
+    | _ => pure ()
+  if hasSyscall then return 7
+  if !hasAnyStore then return 0
+  let regionBitOfAddr (v : UInt64) : UInt32 :=
+    if v >= 0x200000000 && v < 0x2F0000000 then 1
+    else if v >= 0x300000000 && v < 0x3F0000000 then 2
+    else if v >= 0x400000000 && v < 0x4F0000000 then 4
+    else 7
+  let mut mask : UInt32 := 0
+  for insn? in prog.insns do
+    let some insn := insn? | continue
+    match insn with
+    | .stx _ dst _ off | .stImm _ dst off _ =>
+      if dst.toNat >= 11 then return 7
+      let base := initVm.regs[dst.toNat]!
+      let off64 : UInt64 := Int64.toUInt64 (Int64.ofInt off.toInt)
+      let addr := base + off64
+      if dst == 10 && r10OnlySmallBump && !hasBackEdge && base >= 0x200000000 && base < 0x2E0000000 then
+        mask := mask ||| 1
+      else if !(regMutated[dst.toNat]!) then
+        let b := regionBitOfAddr addr
+        if b == 7 then return 7
+        mask := mask ||| b
+      else
+        return 7
+    | _ => pure ()
+  -- Clear bits for empty buffers so no empty region is flagged
+  if initVm.mem.stack.data.isEmpty then mask := mask &&& (~~~1)
+  if initVm.mem.heap.data.isEmpty then mask := mask &&& (~~~2)
+  if initVm.mem.input.data.isEmpty then mask := mask &&& (~~~4)
+  return mask
+
 /-- Run all 5 workloads on live hardware (both block-coalesced `compileSbpf` and optimizing
 `compileIr (optimizeSbpf prog)`), verifying exact bit-for-bit agreement with `Sbpf.runFuel` first! -/
 def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array BenchRow) := do
@@ -245,6 +315,7 @@ def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array Be
   for bc in cases do
     let optIr := optimizeSbpf bc.prog
     let stats := collectPipelineStats optIr
+    let dirtyMask := progDirtyRegionMask bc.prog bc.initVm
     -- Reference check
     let (expCode, expVm) ← match Sbpf.runFuel bc.prog defaultSyscallHandler bc.fuel bc.initVm with
       | .halt c s => pure (c, s)
@@ -268,18 +339,25 @@ def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array Be
       let check ← execNativeFull code 0 bc.initVm.regs bc.initVm.cu
         bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data 1
       if check.exitCode != 0 || check.cuLeft != expVm.cu || check.regs[0]! != expVm.getReg 0 ||
-         check.input != expVm.mem.input.data || check.stack != expVm.mem.stack.data then
+         check.input != expVm.mem.input.data || check.stack != expVm.mem.stack.data ||
+         check.heap != expVm.mem.heap.data then
         throw <| IO.userError s!"bench {bc.name} [{mode}]: native mismatch (ec={check.exitCode}, cu={check.cuLeft} vs {expVm.cu}, r0={check.regs[0]!} vs {expVm.getReg 0})"
+      if (dirtyMask &&& 1) == 0 && check.stack != bc.initVm.mem.stack.data then
+        throw <| IO.userError s!"bench {bc.name} [{mode}]: dirtyMask invariant violated on stack"
+      if (dirtyMask &&& 2) == 0 && check.heap != bc.initVm.mem.heap.data then
+        throw <| IO.userError s!"bench {bc.name} [{mode}]: dirtyMask invariant violated on heap"
+      if (dirtyMask &&& 4) == 0 && check.input != bc.initVm.mem.input.data then
+        throw <| IO.userError s!"bench {bc.name} [{mode}]: dirtyMask invariant violated on input"
       -- 2. Warmup
       let warmIters := Nat.min 10000 bc.iters
-      let _ ← execNative code 0 bc.initVm.regs bc.initVm.cu
-        bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data warmIters
+      let _ ← execNativeMasked code 0 bc.initVm.regs bc.initVm.cu
+        bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data dirtyMask warmIters
       -- 3. Timed production run (best-of-3 trials of `iters` to reject OS preemption / P-vs-E-core outliers)
       let mut bestNs : UInt64 := 0xFFFFFFFFFFFFFFFF
       let mut finalR0 : UInt64 := 0
       for _ in [0:3] do
-        let res ← execNative code 0 bc.initVm.regs bc.initVm.cu
-          bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data bc.iters
+        let res ← execNativeMasked code 0 bc.initVm.regs bc.initVm.cu
+          bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data dirtyMask bc.iters
         if res.exitCode != 0 || res.cuLeft != expVm.cu || res.regs[0]! != expVm.getReg 0 then
           throw <| IO.userError s!"bench {bc.name} [{mode}]: post-iter drift! (ec={res.exitCode}, cu={res.cuLeft} vs {expVm.cu}, r0={res.regs[0]!} vs {expVm.getReg 0})"
         if res.elapsedNs < bestNs then

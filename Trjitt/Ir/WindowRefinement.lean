@@ -25,7 +25,7 @@ Target-independent proof scaffolding for `PackedIr` optimization & macro-fusion 
    - `StutterTrace` (`k`-step execution trace in `p1` with arbitrary `oocPc` & `memAt`),
      `stutter_stepMacroCond`, `stutter_stepMacroFixed`, `stutter_stepMacroFaultAt`,
      `stutter_contSpan1`, `stutter_halt_after_cont`, `stutter_halt0`.
-   - `LiveQuotientRel` + `runFuel_obsEq_of_windowRefinement` + `mkWindowRefinementPass`:
+   - `LiveQuotientRel` + `runFuel_obsEq_of_windowRefinement`:
      proves ONCE over `packedSemantics.runFuel` that replacing contiguous `k`-slot windows
      `[pc .. pc + span)` with single `macroOp` / `fusedCmpBranch` steps (matching the `k`-step
      window execution modulo dead scratch registers outside `liveAt dest` and preserving exact
@@ -2640,6 +2640,224 @@ theorem runFuel_obsEq_of_windowRefinement {p2 p1 : PackedIrProg} {sys : SyscallH
 
 end StutteringWindowRefinement
 
+/-! ## Part 5: End-to-End `(2, 1)` Dead-Scratch Macro-Fusion Smoke Test -/
+
+section SelfTests
+
+/-- Smoke test exercising `runFuel_obsEq_of_windowRefinement` + `stutter_stepMacroFixed` +
+    `StutterTrace.single`/`trans` + `regsAgreeOn_setReg_right_dead`:
+    fusing a 2-slot sequence `[k: mov64 r2, 7; k+1: add64 r0, r2]` into a single
+    `macroOp .leaImm64 2 2 2 0 0 0 0 7 0` (leaving `k+1` intact as a protected interior slot,
+    with dead scratch register `r2` outside `liveAt (k + 2)`) induces full `OutcomeObsEq`! -/
+theorem test_windowRefinement_stutter2_dead_scratch
+    {p2 p1 : PackedIrProg} {sys : SyscallHandler}
+    (liveAt : Nat → UInt16) (k : Nat)
+    (hhdr : ProgHeaderEq p2 p1)
+    (hsys : SyscallPcWf sys)
+    (hk1 : k + 1 < p1.numSlots)
+    (hp1_0 : p1.getSlot k = .alu64Imm .mov 2 7)
+    (hp1_1 : p1.getSlot (k + 1) = .alu64Reg .add 0 2)
+    (hp2_0 : p2.getSlot k = .macroOp .leaImm64 2 2 2 0 0 0 0 7 0)
+    (hother : ∀ q, q ≠ k → p2.getSlot q = p1.getSlot q)
+    (hliveOther : ∀ pc < p1.numSlots, pc ≠ k → SlotLiveSound p1 liveAt pc)
+    (hr2Dead : (liveAt (k + 2) &&& regBit 2) = 0)
+    (hr0Live : regMaskSub (regBit 0) (liveAt k))
+    (hcarry : regMaskSub (liveAt (k + 2) &&& ~~~regBit 0) (liveAt k))
+    (hnoMacroOther : ∀ pc < p1.numSlots, pc ≠ k →
+      ¬ ∃ kind sp ct ca r0 r1 r2 r3 a0 a1, p1.getSlot pc = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1)
+    (fuel : Nat) (vm : VmState) (hwf : RegsWf vm) :
+    OutcomeObsEq (packedSemantics.runFuel p2 sys fuel vm)
+                 (packedSemantics.runFuel p1 sys fuel vm) := by
+  have hemp : ∀ q, (p2.getSlot q == .empty) = (p1.getSlot q == .empty) := by
+    intro q
+    by_cases hqk : q = k
+    · subst hqk; rw [hp2_0, hp1_0]; rfl
+    · rw [hother q hqk]
+  refine runFuel_obsEq_of_windowRefinement liveAt hhdr hemp hsys
+    (fun pc hlt hsame => hliveOther pc hlt (fun heq => by subst heq; rw [hp2_0, hp1_0] at hsame; cases hsame))
+    (fun pc hlt hsame hmac => False.elim (hnoMacroOther pc hlt (fun heq => by subst heq; rw [hp2_0, hp1_0] at hsame; cases hsame) hmac))
+    (fun s2 s1 _ hlt hsame hm => by
+      rcases hm with ⟨sp, ct, ca, r0, r1, r2, r3, a0, a1, h | h | h⟩ <;>
+        exact False.elim (hnoMacroOther s1.vm.pc hlt
+          (fun heq => by subst heq; rw [hp2_0, hp1_0] at hsame; cases hsame)
+          ⟨_, sp, ct, ca, r0, r1, r2, r3, a0, a1, h⟩))
+    ?_ fuel vm hwf
+  intro s2 s1 hR hcu hpcLt hcold hdiff
+  have hpcK : s1.vm.pc = k := by
+    by_cases hqk : s1.vm.pc = k
+    · exact hqk
+    · exact False.elim (hdiff (hother s1.vm.pc hqk))
+  have hS : StateAgreeOn (liveAt k) s2 s1 := by
+    unfold LiveQuotientRel at hR
+    by_cases hc : s1.coldMidBlock = true
+    · simp only [hc, ↓reduceIte] at hR; exact hR.of_allRegs _
+    · simp only [hc] at hR; rw [hpcK] at hR; exact hR
+  have hcu2 : ¬ s2.vm.cu ≤ 0 := fun h => hcu (hR.cuEq ▸ h)
+  have hpc2Lt : ¬ s2.vm.pc ≥ p2.numSlots := by rw [hR.pcEq, hhdr.numSlots_eq]; omega
+  have hcold2 : ¬ (s2.coldMidBlock && !p2.isLeader s2.vm.pc) = true := by
+    rw [hR.coldEq, hR.pcEq, hhdr.isLeader_eq]; exact hcold
+  have hstep2 : stepPackedIr p2 sys s2 =
+      stepMacroFixed s2 2
+        ({ s2 with vm := { s2.vm with cu := s2.vm.cu - Int64.ofInt 2 }, coldMidBlock := false }.setReg
+          0 (s2.vm.getReg 0 + sext32To64 (Int32.ofUInt32 7)) (k + 2)) := by
+    unfold stepPackedIr
+    simp only [hcu2, hpc2Lt, hcold2, Bool.false_eq_true, ↓reduceIte]
+    rw [hR.pcEq, hpcK, hp2_0]
+    simp only [stepOpView, stepMacroOp, decodeMacroCu, stepMacroFixed, stepMacroCond]
+    rw [hR.pcEq, hpcK]
+    simp only [show ((2 : UInt8) == 0) = false by rfl, Bool.false_eq_true, ↓reduceIte]
+    rfl
+  let s1_mid : PackedIrState :=
+    { s1 with vm := { s1.vm with cu := s1.vm.cu - 1 }, coldMidBlock := false }.setReg 2 (sext32To64 7) (k + 1)
+  have hst1_0 : stepPackedIr p1 sys s1 = .cont s1_mid := by
+    unfold stepPackedIr
+    simp only [hcu, show ¬ s1.vm.pc ≥ p1.numSlots by omega, hcold, ↓reduceIte]
+    rw [hpcK, hp1_0]
+    simp only [stepOpView, evalAlu64, IrOpView.slotSpan, Bool.false_and, hpcK]
+    rfl
+  have hcu_ge1 : 1 ≤ s1.vm.cu.toInt := by
+    have hnot : ¬ s1.vm.cu.toInt ≤ 0 := by simpa [Int64.le_iff_toInt_le] using hcu
+    omega
+  have hcu_sub1_toInt : (s1.vm.cu - 1).toInt = s1.vm.cu.toInt - 1 := by
+    have hlt : s1.vm.cu.toInt < 2 ^ 63 := s1.vm.cu.toBitVec.toInt_lt
+    change (s1.vm.cu.toBitVec - 1#64).toInt = s1.vm.cu.toBitVec.toInt - 1
+    rw [BitVec.toInt_sub]
+    change ((s1.vm.cu.toInt - (1#64 : BitVec 64).toInt).bmod (2 ^ 64)) = s1.vm.cu.toInt - 1
+    have h1 : (1#64 : BitVec 64).toInt = 1 := rfl
+    rw [h1]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  refine stutter_stepMacroFixed hcu hR.vmObsEq hstep2 ?_ ?_
+  · intro hlt
+    have hcu1 : s1.vm.cu.toInt = 1 := by
+      change s1.vm.cu.toInt < (2 : Int) at hlt; omega
+    have hnat1 : s1.vm.cu.toInt.toNat = 1 := by rw [hcu1]; rfl
+    have hcuZero : s1_mid.vm.cu = 0 := by
+      cases hc : s1_mid.vm.cu with
+      | ofUInt64 x =>
+        have hx : (Int64.ofUInt64 x).toInt = (0 : Int64).toInt := by
+          rw [← hc]
+          change (s1.vm.cu - 1).toInt = 0
+          rw [hcu_sub1_toInt, hcu1]; omega
+        exact congrArg Int64.ofUInt64 (UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toInt_eq hx))
+    refine ⟨s1_mid, ?_, by simp [s1_mid, PackedIrState.setReg, VmState.setReg, hpcK, hnat1], hcuZero, rfl, rfl⟩
+    rw [hnat1]
+    exact StutterTrace.single hst1_0
+      (by simp [s1_mid, PackedIrState.setReg, VmState.setReg, hpcK])
+      (by simp [s1_mid, PackedIrState.setReg, VmState.setReg]) rfl rfl
+  · intro hge
+    have hcu_ge2 : 2 ≤ s1.vm.cu.toInt := by
+      change ¬ s1.vm.cu.toInt < (2 : Int) at hge; omega
+    have hcuMidPos : ¬ s1_mid.vm.cu ≤ 0 := by
+      intro hle
+      have h1 : (s1.vm.cu - 1).toInt ≤ 0 := by
+        simpa [s1_mid, PackedIrState.setReg, VmState.setReg, Int64.le_iff_toInt_le] using hle
+      rw [hcu_sub1_toInt] at h1; omega
+    have hget0Mid : s1_mid.vm.getReg 0 = s1.vm.getReg 0 := by
+      unfold VmState.getReg
+      change (s1.vm.regs.set! (2 : Reg).toNat (sext32To64 7))[(0 : Reg).toNat]! = s1.vm.regs[(0 : Reg).toNat]!
+      rw [getElem_bang_set_bang_ne _ _ _ _ (by decide)]
+    have hget2Mid : s1_mid.vm.getReg 2 = sext32To64 7 := by
+      unfold VmState.getReg
+      change (s1.vm.regs.set! (2 : Reg).toNat (sext32To64 7))[(2 : Reg).toNat]! = sext32To64 7
+      have h11 : 11 ≤ s1.vm.regs.size := hS.wf2
+      have h2lt : (2 : Reg).toNat < s1.vm.regs.size := by change 2 < s1.vm.regs.size; omega
+      rw [getElem_bang_set_bang_self _ _ _ h2lt]
+    let s1_fin : PackedIrState :=
+      { s1_mid with vm := { s1_mid.vm with cu := s1_mid.vm.cu - 1 }, coldMidBlock := false }.setReg
+        0 (s1.vm.getReg 0 + sext32To64 7) (k + 2)
+    have hst1_1 : stepPackedIr p1 sys s1_mid = .cont s1_fin := by
+      unfold stepPackedIr
+      have hpcMid : s1_mid.vm.pc = k + 1 := rfl
+      simp only [hcuMidPos, show ¬ s1_mid.vm.pc ≥ p1.numSlots by rw [hpcMid]; omega,
+                 show ¬ (s1_mid.coldMidBlock && !p1.isLeader s1_mid.vm.pc) = true by
+                   change ¬ (false && !p1.isLeader (k + 1)) = true; simp,
+                 ↓reduceIte]
+      rw [hpcMid, hp1_1]
+      simp only [stepOpView, evalAlu64, IrOpView.slotSpan, Bool.false_and]
+      have hg0 : ({ s1_mid.vm with cu := s1_mid.vm.cu - 1 }).getReg 0 = s1.vm.getReg 0 := hget0Mid
+      have hg2 : ({ s1_mid.vm with cu := s1_mid.vm.cu - 1 }).getReg 2 = sext32To64 7 := hget2Mid
+      rw [hg0, hg2]
+      rfl
+    have hcu2Eq : (s1.vm.cu - 1 - 1) = s1.vm.cu - Int64.ofInt 2 := by
+      cases hc : s1.vm.cu with
+      | ofUInt64 x =>
+        apply congrArg Int64.ofUInt64
+        apply UInt64.eq_of_toBitVec_eq
+        change x.toBitVec - 1#64 - 1#64 = x.toBitVec - 2#64
+        rw [BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.add_assoc]
+        rfl
+    have htr0 : StutterTrace p1 sys (fun j => s1.vm.pc + j) (fun _ => s1.vm.mem) s1.vm 0 1 s1 s1_mid :=
+      StutterTrace.single hst1_0
+        (by simp [s1_mid, PackedIrState.setReg, VmState.setReg, hpcK])
+        (by simp [s1_mid, PackedIrState.setReg, VmState.setReg]) rfl rfl
+    have htr1 : StutterTrace p1 sys (fun j => s1.vm.pc + j) (fun _ => s1.vm.mem) s1.vm 1 1 s1_mid s1_fin :=
+      StutterTrace.single hst1_1
+        (by simp [s1_fin, PackedIrState.setReg, VmState.setReg, hpcK])
+        (by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hcu2Eq]) rfl rfl
+    refine ⟨s1_fin, StutterTrace.trans htr0 htr1, ?_⟩
+    have hr0Eq : s2.vm.getReg 0 = s1.vm.getReg 0 := hS.getReg_eq 0 (fun _ => hr0Live)
+    have hvalEq : s2.vm.getReg 0 + sext32To64 (Int32.ofUInt32 7) = s1.vm.getReg 0 + sext32To64 7 := by
+      rw [hr0Eq]; rfl
+    have hmidAgree : RegsAgreeOn (liveAt (k + 2) &&& ~~~regBit 0) s2.vm s1_mid.vm := by
+      have h1 : RegsAgreeOn (liveAt (k + 2) &&& ~~~regBit 0) s2.vm s1.vm :=
+        regsAgreeOn_mono hcarry hS.regsAgree
+      have hdead2 : ((liveAt (k + 2) &&& ~~~regBit 0) &&& regBit 2) = 0 := by
+        apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
+        have hd := congrArg (fun x => x.toBitVec.getLsbD i) hr2Dead
+        simp only [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not,
+                   UInt16.toBitVec_ofNat, BitVec.getLsbD_zero] at hd ⊢
+        rw [Bool.and_right_comm, hd, Bool.false_and]
+      exact regsAgreeOn_setReg_right_dead 2 (sext32To64 7) hdead2 h1
+    have hfinAgree : RegsAgreeOn (liveAt (k + 2))
+        ({ s2 with vm := { s2.vm with cu := s2.vm.cu - Int64.ofInt 2 }, coldMidBlock := false }.setReg
+          0 (s2.vm.getReg 0 + sext32To64 (Int32.ofUInt32 7)) (k + 2)).vm s1_fin.vm := by
+      have h1 := regsAgreeOn_setReg (v1 := { s2.vm with cu := s2.vm.cu - Int64.ofInt 2 })
+        (v2 := { s1_mid.vm with cu := s1_mid.vm.cu - 1 })
+        0 (s2.vm.getReg 0 + sext32To64 (Int32.ofUInt32 7)) (s1.vm.getReg 0 + sext32To64 7)
+        hS.wf1 (setReg_preserves_regsWf _ _ _ hS.wf2)
+        (fun _ _ => hvalEq) hmidAgree
+      exact h1
+    unfold LiveQuotientRel
+    simp only [show s1_fin.coldMidBlock = false by rfl, Bool.false_eq_true, ↓reduceIte]
+    exact {
+      pcEq              := rfl
+      cuEq              := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.cuEq, hcu2Eq]
+      framesEq          := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.framesEq]
+      memEq             := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.memEq]
+      faultVaddrEq      := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.faultVaddrEq]
+      faultLenEq        := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.faultLenEq]
+      faultKindEq       := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.faultKindEq]
+      returnDataEq      := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.returnDataEq]
+      returnProgramIdEq := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.returnProgramIdEq]
+      regsSizeEq        := by simp [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, hS.regsSizeEq]
+      regsHiEq          := by
+        intro i hi hlt
+        have hlt2 : i < s1.vm.regs.size := by
+          simpa [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg, array_set_bang_size] using hlt
+        simp only [s1_fin, s1_mid, PackedIrState.setReg, VmState.setReg]
+        rw [getElem_bang_set_bang_ne _ _ _ _ (show (0 : Reg).toNat ≠ i by change 0 ≠ i; omega),
+            getElem_bang_set_bang_ne _ _ _ _ (show (0 : Reg).toNat ≠ i by change 0 ≠ i; omega),
+            getElem_bang_set_bang_ne _ _ _ _ (show (2 : Reg).toNat ≠ i by change 2 ≠ i; omega)]
+        exact hS.regsHiEq i hi hlt2
+      coldEq            := rfl
+      wf1               := setReg_preserves_regsWf _ _ _ hS.wf1
+      wf2               := setReg_preserves_regsWf _ _ _ (setReg_preserves_regsWf _ _ _ hS.wf2)
+      valid1            := PackedIrState.valid_setReg
+        (PackedIrState.valid_of_vm_update (vm' := { s2.vm with cu := s2.vm.cu - Int64.ofInt 2 }) (cold := false) hS.valid1 rfl (memLayoutEq_refl _))
+        0 (s2.vm.getReg 0 + sext32To64 (Int32.ofUInt32 7)) (k + 2)
+      valid2            := by
+        have hvMid : PackedIrStateValid s1_mid :=
+          PackedIrState.valid_setReg
+            (PackedIrState.valid_of_vm_update (vm' := { s1.vm with cu := s1.vm.cu - 1 }) (cold := false) hS.valid2 rfl (memLayoutEq_refl _))
+            2 (sext32To64 7) (k + 1)
+        exact PackedIrState.valid_setReg
+          (PackedIrState.valid_of_vm_update (vm' := { s1_mid.vm with cu := s1_mid.vm.cu - 1 }) (cold := false) hvMid rfl (memLayoutEq_refl _))
+          0 (s1.vm.getReg 0 + sext32To64 7) (k + 2)
+      regsAgree         := hfinAgree
+    }
+
+end SelfTests
+
 #trjitt_verify_axioms instLawfulBEqAluOp
 #trjitt_verify_axioms instLawfulBEqMemWidth
 #trjitt_verify_axioms instLawfulBEqJmpCond
@@ -2659,11 +2877,26 @@ end StutteringWindowRefinement
 #trjitt_verify_axioms stepOpView_fastWinLoad_eq_ldx
 #trjitt_verify_axioms stepOpView_fastWinStoreReg_eq_stx
 #trjitt_verify_axioms stepOpView_fastWinStoreImm_eq_stImm
+#trjitt_verify_axioms regMaskSub_refl
+#trjitt_verify_axioms regMaskSub_trans
+#trjitt_verify_axioms regMaskSub_or_left
+#trjitt_verify_axioms regMaskSub_or_right
+#trjitt_verify_axioms regMaskSub_zero_left
+#trjitt_verify_axioms regBit16_ne_zero_iff
+#trjitt_verify_axioms regBit16_live_of_sub
+#trjitt_verify_axioms regsAgreeOn_refl
+#trjitt_verify_axioms regsAgreeOn_symm
+#trjitt_verify_axioms regsAgreeOn_trans
 #trjitt_verify_axioms regsAgreeOn_mono
 #trjitt_verify_axioms regsAgreeOn_getReg
 #trjitt_verify_axioms regsAgreeOn_setReg
 #trjitt_verify_axioms regsAgreeOn_setReg_right_dead
 #trjitt_verify_axioms regsAgreeOn_setReg_left_dead
+#trjitt_verify_axioms StateAgreeOn.vmObsEq
+#trjitt_verify_axioms StateAgreeOn.mono
+#trjitt_verify_axioms StateAgreeOn.getReg_eq
+#trjitt_verify_axioms StateAgreeOn.vm_eq_of_allRegs
+#trjitt_verify_axioms StateAgreeOn.of_allRegs
 #trjitt_verify_axioms stepOpView_congr_on_useMask
 #trjitt_verify_axioms StutterTrace.single
 #trjitt_verify_axioms StutterTrace.trans
@@ -2675,6 +2908,8 @@ end StutteringWindowRefinement
 #trjitt_verify_axioms stutter_contSpan1
 #trjitt_verify_axioms stutter_halt_after_cont
 #trjitt_verify_axioms stutter_halt0
+#trjitt_verify_axioms liveQuotientRel_init
 #trjitt_verify_axioms runFuel_obsEq_of_windowRefinement
+#trjitt_verify_axioms test_windowRefinement_stutter2_dead_scratch
 
 end Trjitt.Ir

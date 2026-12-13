@@ -1867,7 +1867,7 @@ structure CompiledArm64 where
   layoutConsistent : Bool := true
   deriving Inhabited
 
-@[inline] private def pushWords {α : Type} (acc : Array α) (xs : List α) : Array α :=
+@[inline] def pushWords {α : Type} (acc : Array α) (xs : List α) : Array α :=
   xs.foldl Array.push acc
 
 /-- Collect `(pc, insn)` list for a `BasicBlock`. -/
@@ -2686,7 +2686,7 @@ def emitIrBasicBlock (ver : Sbpf.Version) (hasCalls : Bool)
 
 /-- Emit a cold entry stub for a shadowed `IrProg` slot (e.g. the 2nd slot of a `fusedCmpBranch`)
     so indirect `callReg` targeting that slot executes exact semantics. -/
-private def emitShadowIrSlot (ver : Sbpf.Version) (hasCalls : Bool) (numSlots spc : Nat)
+def emitShadowIrSlot (ver : Sbpf.Version) (hasCalls : Bool) (numSlots spc : Nat)
     (op : Trjitt.Pass.Ir.IrOp) (stubOff : Nat) (pcMap pcEntryOffs : Array Nat)
     (ep : EpilogueOffs) : List (BitVec 32) :=
   let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
@@ -2701,7 +2701,7 @@ private def emitShadowIrSlot (ver : Sbpf.Version) (hasCalls : Bool) (numSlots sp
     iw ++ [encodeB (BitVec.ofInt 26 (relOf fallOff (stubOff + iw.length)))]
 
 /-- Partition an `IrProg` into contiguous basic blocks `(startPc, ops, fallsOffEnd)`. -/
-private def partitionIrBlocks (prog : Trjitt.Pass.Ir.IrProg) :
+def partitionIrBlocks (prog : Trjitt.Pass.Ir.IrProg) :
     Array (Nat × List (Nat × Trjitt.Pass.Ir.IrOp) × Bool) := Id.run do
   let mut blocks : Array (Nat × List (Nat × Trjitt.Pass.Ir.IrOp) × Bool) := #[]
   let mut cur : Nat := 0
@@ -3300,7 +3300,7 @@ private def isPureCountedLoopBodyAlu (insn : Sbpf.Insn) : Bool :=
   | _ => false
 
 /-- Detected self-contained single-block counted backward loop pattern. -/
-private inductive CountedLoopKind where
+inductive CountedLoopKind where
   | pureAlu (cnt : Sbpf.Reg)
   | seqInputByte (cnt ptr dst : Sbpf.Reg) (loadIdx addIdx : Nat)
 
@@ -3308,7 +3308,7 @@ private inductive CountedLoopKind where
 `r_cnt -= 1; jcc64Imm .ne r_cnt startPc 0` (`0 < totalCost < 4096`, `!fallsOffEnd`),
 supporting both pure-ALU kernels (`cryptoArx64Round`) and sequential read-only byte-scan
 kernels (`fnv1aLoop64B`). -/
-private def detectCountedLoop (ver : Sbpf.Version) (startPc : Nat)
+def detectCountedLoop (ver : Sbpf.Version) (startPc : Nat)
     (insns : List (Nat × Sbpf.Insn)) (totalCost : Nat) (fallsOffEnd : Bool) :
     Option CountedLoopKind := Id.run do
   let insnsArr := insns.toArray
@@ -3457,7 +3457,7 @@ private def irBlockSuccPcs (ops : List (Nat × Trjitt.Pass.Ir.IrOp)) (fallsOffEn
 /-- Backward `BitVec 16` liveness fixpoint over `IrProg` basic blocks (for leaf programs):
 returns `(liveInPerBlk, liveOutPerBlk)`, falling back conservatively to `0x07FF#16` whenever
 `hasCalls = true` or fixpoint does not converge within 16 iterations. -/
-private def computeIrBlockLiveness (prog : Trjitt.Pass.Ir.IrProg)
+def computeIrBlockLiveness (prog : Trjitt.Pass.Ir.IrProg)
     (irBlocks : Array (Nat × List (Nat × Trjitt.Pass.Ir.IrOp) × Bool))
     (hasCalls : Bool) : Array (BitVec 16) × Array (BitVec 16) := Id.run do
   let nb := irBlocks.size
@@ -3506,7 +3506,7 @@ private def computeIrBlockLiveness (prog : Trjitt.Pass.Ir.IrProg)
   return (liveIn, liveOut)
 
 /-- Compute per-op `liveAfter[idx]` within a single IR basic block given its `liveOut` mask. -/
-private def computeBlockLiveAfterIr (hasCalls : Bool) (ops : List (Nat × Trjitt.Pass.Ir.IrOp))
+def computeBlockLiveAfterIr (hasCalls : Bool) (ops : List (Nat × Trjitt.Pass.Ir.IrOp))
     (liveOut : BitVec 16) : Array (BitVec 16) := Id.run do
   let opsArr := ops.toArray
   let n := opsArr.size
@@ -3811,7 +3811,7 @@ private def emitCountedLoopPureBody (ver : Sbpf.Version) (body : List (Nat × Sb
 /-- Emit a hot/cold split basic block for `compileSbpfArm64SplitResult`, also returning exact
     `(pc, wordOff)` entry points for every instruction (fast entry for block leader, exact 1-CU
     slow-path entry for interior PCs). -/
-private def emitBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
+def emitBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
     (insns : List (Nat × Sbpf.Insn)) (blkHotOff blkColdOff : Nat)
     (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat)
     (fallIsNextBlk fallsOffEnd isLastHotBlk : Bool)
@@ -4007,13 +4007,13 @@ def emitBasicBlockSplit (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
 /-! #### Single-Branch Window-Span Versioning + 128-bit `LDP`/`STP` Pair Fusion for `IrProg` -/
 
 /-- A single verified in-window fast memory access (offset relative to active window base). -/
-private inductive FastMemAccess where
+inductive FastMemAccess where
   | load     (w : Sbpf.MemWidth) (dst : Sbpf.Reg) (delta : Nat)
   | storeReg (w : Sbpf.MemWidth) (src : Sbpf.Reg) (delta : Nat)
   | storeImm (w : Sbpf.MemWidth) (imm : Int32)    (delta : Nat)
 
 /-- Raw guest memory op for cold slow-path fallback translation. -/
-private inductive RawMemOp where
+inductive RawMemOp where
   | load     (w : Sbpf.MemWidth) (dst base : Sbpf.Reg) (off : Int16)
   | storeReg (w : Sbpf.MemWidth) (base src : Sbpf.Reg) (off : Int16)
   | storeImm (w : Sbpf.MemWidth) (base : Sbpf.Reg) (off : Int16) (imm : Int32)
@@ -4021,7 +4021,7 @@ private inductive RawMemOp where
 /-- Emit a contiguous run of verified in-window fast loads/stores, automatically fusing
 adjacent 8-byte loads into 128-bit `LDP` (when `dst1 ≠ dst2`) and adjacent 8-byte stores
 into 128-bit `STP` (zero interleaved `CBZ`s!). -/
-private def emitFastRunWords (winReg : BitVec 5) : List FastMemAccess → List (BitVec 32)
+def emitFastRunWords (winReg : BitVec 5) : List FastMemAccess → List (BitVec 32)
   | [] => []
   | .load .b8 dst1 d1 :: .load .b8 dst2 d2 :: rest =>
     if dst1 != dst2 && d1 % 8 == 0 && d2 % 8 == 0 && d2 == d1 + 8 && d1 / 8 < 64 then
@@ -4062,7 +4062,7 @@ private def emitFastRunWords (winReg : BitVec 5) : List FastMemAccess → List (
      else emitMovImm64 xTmp2 (Sbpf.sext32To64 imm) ++ emitHostStore w xTmp2 winReg d) ++
       emitFastRunWords winReg rest
 
-private def emitRawMemSlow (ver : Sbpf.Version) (raw : RawMemOp)
+def emitRawMemSlow (ver : Sbpf.Version) (raw : RawMemOp)
     (curOff accTrapOff : Nat) : List (BitVec 32) :=
   let trapRel : Int := (accTrapOff : Int) - (curOff : Int)
   match raw with
@@ -4076,7 +4076,7 @@ private def emitRawMemSlow (ver : Sbpf.Version) (raw : RawMemOp)
     emitMemTranslateFast ver w true (sbpfGpr base.toNat) off trapRel ++
       emitMovImm64 xTmp2 (Sbpf.sext32To64 imm) ++ emitHostStore w xTmp2 xTmp1 0
 
-private def emitSlowRunWords (ver : Sbpf.Version) (items : List (Nat × FastMemAccess × RawMemOp))
+def emitSlowRunWords (ver : Sbpf.Version) (items : List (Nat × FastMemAccess × RawMemOp))
     (startOff : Nat) (accStubOffs : Array Nat) : List (BitVec 32) := Id.run do
   let mut words : Array (BitVec 32) := Array.emptyWithCapacity (items.length * 4)
   let mut cur := startOff
@@ -4233,7 +4233,7 @@ private def updateIrWinSpanCrossBlk (op : Trjitt.Pass.Ir.IrOp)
 
 /-- Forward CFG dataflow meet propagating live `(xWin, xSWin)` window states across basic blocks
 for leaf `IrProg`s (e.g., preserving `frameBump`'s `xSWin` across guard branches into reload blocks). -/
-private def computeIrEntryWindows (prog : Trjitt.Pass.Ir.IrProg)
+def computeIrEntryWindows (prog : Trjitt.Pass.Ir.IrProg)
     (irBlocks : Array (Nat × List (Nat × Trjitt.Pass.Ir.IrOp) × Bool))
     (hasCalls : Bool) :
     Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)) := Id.run do
@@ -4299,7 +4299,7 @@ private def computeIrEntryWindows (prog : Trjitt.Pass.Ir.IrProg)
     return Array.replicate nb (none, none)
   return inWins
 
-private inductive IrChunk where
+inductive IrChunk where
   | single (idx : Nat) (pc : Nat) (op : Trjitt.Pass.Ir.IrOp)
   | superAlu (words : List (BitVec 32))
   | movUdiv64 (divIdx : Nat) (d s rhs : Sbpf.Reg)
@@ -4312,7 +4312,7 @@ private inductive IrChunk where
 for single-branch window-span versioning and 128-bit `LDP`/`STP` pair fusion, AND fuse
 Kops hardware idioms (`rot64`/`rot32`/`ubfx64`/`shiftAdd64`), 3-operand `MOV+ALU`, and
 `MOV+UDIV` into certified native AArch64 super-instructions. -/
-private def chunkIrOps (ver : Sbpf.Version) (allowDeadTemp : Bool)
+def chunkIrOps (ver : Sbpf.Version) (allowDeadTemp : Bool)
     (ops : List (Nat × Trjitt.Pass.Ir.IrOp))
     (winStates : Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)))
     (liveAfter : Array (BitVec 16)) :
@@ -4503,41 +4503,44 @@ private def chunkIrOps (ver : Sbpf.Version) (allowDeadTemp : Bool)
       i := i + 1
   return out
 
-/-- Emit one hot/cold split `IrProg` basic block, also returning exact `(pc, wordOff)` entry points
-    for every op in the block (leader -> `blkHotOff`, interior -> cold `slowCur`). -/
-private def emitIrBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
-    (ops : List (Nat × Trjitt.Pass.Ir.IrOp)) (blkHotOff blkColdOff : Nat)
-    (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat) (nextStartPc? : Option Nat)
-    (fallIsNextBlk fallsOffEnd isLastHotBlk : Bool)
-    (initWin : Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool) := (none, none))
-    (blkLiveOut : BitVec 16 := 0x07FF#16)
-    (inlineLeafIrExit : Bool := false) :
-    Array (BitVec 32) × Array (BitVec 32) × Array (Nat × Nat) := Id.run do
-  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
-  let opsArr := ops.toArray
+/-! #### Offset-threaded word sequences
+
+The split block emitter concatenates per-item word lists while threading the running word offset
+(each item's PC-relative displacements depend on where it lands). `emitSeq`/`emitSeqPcs`/
+`emitSeq2` are that concatenation; their lengths are sums of the item lengths, which is what lets
+the layout measure a block without emitting it. -/
+
+/-- Append `f a cur` for each `a`, threading the word offset `cur`. -/
+def emitSeq {α : Type} (f : α → Nat → List (BitVec 32)) :
+    List α → Nat → Array (BitVec 32) → Array (BitVec 32) × Nat
+  | [], cur, acc => (acc, cur)
+  | a :: as, cur, acc =>
+    let w := f a cur
+    emitSeq f as (cur + w.length) (pushWords acc w)
+
+/-- `emitSeq`, also recording `(key a, offset of a)` for each item. -/
+def emitSeqPcs {α : Type} (key : α → Nat) (f : α → Nat → List (BitVec 32)) :
+    List α → Nat → Array (BitVec 32) → Array (Nat × Nat) →
+      Array (BitVec 32) × Nat × Array (Nat × Nat)
+  | [], cur, acc, pcs => (acc, cur, pcs)
+  | a :: as, cur, acc, pcs =>
+    let w := f a cur
+    emitSeqPcs key f as (cur + w.length) (pushWords acc w) (pcs.push (key a, cur))
+
+/-- Two interleaved offset-threaded sequences (hot and cold words of each item). -/
+def emitSeq2 {α : Type} (f : α → Nat → Nat → List (BitVec 32) × List (BitVec 32)) :
+    List α → Nat → Nat → Array (BitVec 32) → Array (BitVec 32) →
+      Array (BitVec 32) × Array (BitVec 32) × Nat × Nat
+  | [], h, c, hAcc, cAcc => (hAcc, cAcc, h, c)
+  | a :: as, h, c, hAcc, cAcc =>
+    let (hw, cw) := f a h c
+    emitSeq2 f as (h + hw.length) (c + cw.length) (pushWords hAcc hw) (pushWords cAcc cw)
+
+/-- Live `(xWin, xSWin)` window spans entering each op of a block. -/
+def irBlockWinStates (opsArr : Array (Nat × Trjitt.Pass.Ir.IrOp))
+    (initWin : Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)) :
+    Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)) := Id.run do
   let n := opsArr.size
-  let totalCost := opsArr.foldl (fun acc (_, op) => acc + irOpCuCost op) 0
-
-  -- If the IR block consists solely of `.sbpf` instructions forming a counted backward loop,
-  -- route straight to our counted-loop preheader CU hoister with Kops super-emission!
-  let pureSbpfOpt : Option (List (Nat × Sbpf.Insn)) := Id.run do
-    let mut acc : Array (Nat × Sbpf.Insn) := Array.emptyWithCapacity n
-    for idx in [0:n] do
-      let (pc, op) := opsArr[idx]!
-      match op with
-      | .sbpf insn => acc := acc.push (pc, insn)
-      | _ => return none
-    return some acc.toList
-  match pureSbpfOpt with
-  | some sbpfInsns =>
-    if (detectCountedLoop ver startPc sbpfInsns totalCost fallsOffEnd).isSome then
-      let lo? := if !hasCalls then some blkLiveOut else none
-      let (hw, cw, pcs) := emitBasicBlockSplitWithPcs ver hasCalls startPc sbpfInsns blkHotOff
-        blkColdOff pcMap ep nextBlkOff fallIsNextBlk fallsOffEnd isLastHotBlk lo?
-      return (hw.toArray, cw.toArray, pcs)
-  | none => pure ()
-
-  -- Compute live window state entering each op (propagating cross-block `initWin` to both hot & cold paths)
   let mut winStates : Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)) :=
     Array.emptyWithCapacity n
   let mut aw : Option (Sbpf.Reg × Int × Nat × Bool) := initWin.1
@@ -4548,179 +4551,238 @@ private def emitIrBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) 
     let (aw', asw') := updateIrWinSpan op aw asw
     aw := aw'
     asw := asw'
+  return winStates
 
-  let endsUncond := match opsArr.back? with
-    | some (_, op) => irOpEndsUncond op
-    | none         => false
+/-- Total CU cost of the ops of a block. -/
+def irBlockCost (opsArr : Array (Nat × Trjitt.Pass.Ir.IrOp)) : Nat :=
+  opsArr.foldl (fun acc (_, op) => acc + irOpCuCost op) 0
 
-  let useCoalesced := totalCost > 0 && totalCost < 4096
-  if !useCoalesced then
-    let mut words : Array (BitVec 32) := Array.emptyWithCapacity (n * 6 + 2)
-    let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity n
-    let mut cur := blkHotOff
-    for idx in [0:n] do
+/-- The ops of a block, when the block is a counted backward loop of plain sBPF instructions
+(emitted by the counted-loop preheader hoister instead of the IR block emitter). -/
+def irBlockCountedLoop? (ver : Sbpf.Version) (startPc : Nat) (fallsOffEnd : Bool)
+    (opsArr : Array (Nat × Trjitt.Pass.Ir.IrOp)) : Option (List (Nat × Sbpf.Insn)) :=
+  let pureSbpfOpt : Option (List (Nat × Sbpf.Insn)) := Id.run do
+    let mut acc : Array (Nat × Sbpf.Insn) := Array.emptyWithCapacity opsArr.size
+    for idx in [0:opsArr.size] do
       let (pc, op) := opsArr[idx]!
-      pcs := pcs.push (pc, cur)
-      let (wSpan, swSpan) := winStates[idx]!
-      let wIn := wSpan.map fun (b, m, _, wr) => (b, m, wr)
-      let swIn := swSpan.map fun (m, _, wr) => (m, wr)
-      let iw := emitIrOpAt ver hasCalls pc op cur pcMap ep wIn swIn wSpan swSpan
-      words := pushWords words iw
-      cur := cur + iw.length
-    if fallsOffEnd then
-      words := words.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun cur)))
-    else if !endsUncond && !fallIsNextBlk then
-      words := words.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff cur)))
-    return (words, #[], pcs)
+      match op with
+      | .sbpf insn => acc := acc.push (pc, insn)
+      | _ => return none
+    return some acc.toList
+  match pureSbpfOpt with
+  | some sbpfInsns =>
+    if (detectCountedLoop ver startPc sbpfInsns (irBlockCost opsArr) fallsOffEnd).isSome then
+      some sbpfInsns
+    else none
+  | none => none
 
-  -- Remaining CU after each op `idx`
+/-- CU remaining after each op of a block. -/
+def irBlockRemAfter (opsArr : Array (Nat × Trjitt.Pass.Ir.IrOp)) : Array Nat := Id.run do
+  let n := opsArr.size
   let mut remAfter : Array Nat := Array.replicate n 0
   let mut suffix : Nat := 0
   for rev in [0:n] do
     let idx := n - 1 - rev
     remAfter := remAfter.set! idx suffix
     suffix := suffix + irOpCuCost opsArr[idx]!.2
+  return remAfter
 
-  -- Cold pool region 1: mid-block trap CU-restore stubs
+/-- Words of the mid-block trap CU-restore stubs of one op at word offset `cur`. -/
+def irTrapStubWordsAt (ep : EpilogueOffs) (op : Trjitt.Pass.Ir.IrOp) (rem cur : Nat) :
+    List (BitVec 32) :=
+  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  let divW : List (BitVec 32) :=
+    if irOpCanDivTrap op then
+      if rem > 0 then
+        [encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1,
+         encodeB (BitVec.ofInt 26 (relOf ep.divByZero (cur + 1)))]
+      else [encodeB (BitVec.ofInt 26 (relOf ep.divByZero cur))]
+    else []
+  let accCur := cur + divW.length
+  let accW : List (BitVec 32) :=
+    if rem > 0 && irOpCanAccTrap op then
+      [encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1,
+       encodeB (BitVec.ofInt 26 (relOf ep.accessViolation (accCur + 1)))]
+    else []
+  divW ++ accW
+
+/-- Word offsets of the divide-by-zero and access-violation stubs of each op (the epilogue entry
+itself for ops without a stub). -/
+def irTrapStubOffs (ep : EpilogueOffs) (opsArr : Array (Nat × Trjitt.Pass.Ir.IrOp))
+    (remAfter : Array Nat) (blkColdOff : Nat) : Array Nat × Array Nat := Id.run do
+  let n := opsArr.size
   let mut divStubOffs : Array Nat := Array.replicate n ep.divByZero
   let mut accStubOffs : Array Nat := Array.replicate n ep.accessViolation
   let mut stubCursor := blkColdOff
-  let mut trapStubWords : Array (BitVec 32) := #[]
   for idx in [0:n] do
     let (_, op) := opsArr[idx]!
     let rem := remAfter[idx]!
     if irOpCanDivTrap op then
       divStubOffs := divStubOffs.set! idx stubCursor
-      if rem > 0 then
-        trapStubWords := trapStubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
-        trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero (stubCursor + 1))))
-        stubCursor := stubCursor + 2
-      else
-        trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero stubCursor)))
-        stubCursor := stubCursor + 1
+      stubCursor := stubCursor + (if rem > 0 then 2 else 1)
     if rem > 0 && irOpCanAccTrap op then
       accStubOffs := accStubOffs.set! idx stubCursor
-      trapStubWords := trapStubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
-      trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.accessViolation (stubCursor + 1))))
       stubCursor := stubCursor + 2
+  return (divStubOffs, accStubOffs)
 
-  -- Chunk hot body for single-branch window-span versioning, 128-bit LDP/STP pair fusion,
-  -- Kops hardware-idiom super-emission (`rot64`/`rot32`/`ubfx64`/`shiftAdd64`), and 3-op MOV+ALU
-  let liveAfter := computeBlockLiveAfterIr hasCalls ops blkLiveOut
-  let chunks := chunkIrOps ver (!hasCalls) ops winStates liveAfter
-  let emitChunk (ch : IrChunk) (cHotOff cColdOff : Nat) : List (BitVec 32) × List (BitVec 32) :=
-    match ch with
-    | .superAlu ws => (ws, [])
-    | .movUdiv64 divIdx d s rhs =>
-      ([encodeCbz64 (sbpfGpr rhs.toNat) (BitVec.ofInt 19 (relOf divStubOffs[divIdx]! cHotOff)),
-        encodeUdiv64 (sbpfGpr d.toNat) (sbpfGpr s.toNat) (sbpfGpr rhs.toNat)], [])
-    | .winCheckRun base minOff span wr items =>
-      let fastW := emitFastRunWords xWin (items.map fun (_, fa, _) => fa)
-      let (chkHot0, _) := emitWindowCheckSplit ver xWin (sbpfGpr base.toNat) minOff span wr false cHotOff 0 0
-      let fastStartOff := cHotOff + chkHot0.length
-      let afterRunOff := fastStartOff + fastW.length
-      let (chkHot, chkCold) :=
-        emitWindowCheckSplit ver xWin (sbpfGpr base.toNat) minOff span wr false cHotOff cColdOff fastStartOff
-      let missOff := cColdOff + chkCold.length
-      let slowW := emitSlowRunWords ver items (missOff + 1) accStubOffs
-      let endColdOff := missOff + 1 + slowW.length
-      let coldAll := chkCold ++ [encodeMovz64 xWin 0#16 0#2] ++ slowW ++
-        [encodeB (BitVec.ofInt 26 (relOf afterRunOff endColdOff))]
-      (chkHot ++ fastW, coldAll)
-    | .winFastRun winReg items =>
-      let fastW := emitFastRunWords winReg (items.map fun (_, fa, _) => fa)
-      let afterRunOff := cHotOff + 1 + fastW.length
-      let hotW := encodeCbz64 winReg (BitVec.ofInt 19 (relOf cColdOff cHotOff)) :: fastW
-      let slowW := emitSlowRunWords ver items cColdOff accStubOffs
-      let coldW := slowW ++ [encodeB (BitVec.ofInt 26 (relOf afterRunOff (cColdOff + slowW.length)))]
-      (hotW, coldW)
-    | .single idx pc op =>
-      match op with
-      | .nop _ => ([], [])
-      | .sbpf insn =>
-        let exitFalls := isLastHotBlk && idx + 1 == n && !fallsOffEnd
-        (emitSbpfInsnFastAt ver hasCalls pc insn cHotOff pcMap ep divStubOffs[idx]! accStubOffs[idx]!
-          exitFalls inlineLeafIrExit, [])
-      | .fusedCmpBranch fb _ =>
-        let fallIsNext := idx + 1 == n && nextStartPc? == some (fusedBranchFallPc fb)
-        (emitFusedBranchFast ver fb cHotOff pcMap fallIsNext, [])
-      | .frameBump delta minOff span wr =>
-        let bumpW := emitAluInsn ver (.alu64Imm .add 10 delta) 0
-        if span == 0 || span ≥ 4096 then
-          (bumpW ++ [encodeMovz64 xSWin 0#16 0#2], [])
-        else
-          let chkOff := cHotOff + bumpW.length
-          let (chkHot0, _) := emitWindowCheckSplit ver xSWin (sbpfGpr 10) minOff span wr true chkOff 0 0
-          let afterOff := chkOff + chkHot0.length
-          let (chkHot, chkCold) :=
-            emitWindowCheckSplit ver xSWin (sbpfGpr 10) minOff span wr true chkOff cColdOff afterOff
-          let missOff := cColdOff + chkCold.length
-          let coldW := chkCold ++ [
-            encodeMovz64 xSWin 0#16 0#2,
-            encodeB (BitVec.ofInt 26 (relOf afterOff (missOff + 1)))
-          ]
-          (bumpW ++ chkHot, coldW)
-      | .checkedWindow _ _ _ _ body =>
-        let raw := match body with
-          | .load w dst b off => RawMemOp.load w dst b off
-          | .storeReg w b src off => RawMemOp.storeReg w b src off
-          | .storeImm w b off imm => RawMemOp.storeImm w b off imm
-        (encodeMovz64 xWin 0#16 0#2 :: emitRawMemSlow ver raw (cHotOff + 1) accStubOffs[idx]!, [])
-      | .fastMemLoad w dst base off =>
-        (emitRawMemSlow ver (.load w dst base off) cHotOff accStubOffs[idx]!, [])
-      | .fastMemStoreReg w base src off =>
-        (emitRawMemSlow ver (.storeReg w base src off) cHotOff accStubOffs[idx]!, [])
-      | .fastMemStoreImm w base off imm =>
-        (emitRawMemSlow ver (.storeImm w base off imm) cHotOff accStubOffs[idx]!, [])
-      | .fastStackLoad w dst off =>
-        (emitRawMemSlow ver (.load w dst 10 off) cHotOff accStubOffs[idx]!, [])
-      | .fastStackStoreReg w src off =>
-        (emitRawMemSlow ver (.storeReg w 10 src off) cHotOff accStubOffs[idx]!, [])
-      | .fastStackStoreImm w off imm =>
-        (emitRawMemSlow ver (.storeImm w 10 off imm) cHotOff accStubOffs[idx]!, [])
+/-- Fused chunks of a coalesced block (window-span versioning, `LDP`/`STP` pairs, Kops idioms). -/
+def irBlockChunks (ver : Sbpf.Version) (hasCalls : Bool) (ops : List (Nat × Trjitt.Pass.Ir.IrOp))
+    (winStates : Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)))
+    (blkLiveOut : BitVec 16) : Array IrChunk :=
+  chunkIrOps ver (!hasCalls) ops winStates (computeBlockLiveAfterIr hasCalls ops blkLiveOut)
 
-  -- Emit every chunk once at its exact offsets: a chunk's hot offset depends only on the hot
-  -- lengths of the chunks before it, and its cold offset only on their cold lengths.
-  let mut hotBody : Array (BitVec 32) := Array.emptyWithCapacity (n * 6)
-  let mut coldMemWords : Array (BitVec 32) := #[]
-  let mut hotCur := blkHotOff + 2
-  for ch in chunks do
-    let (hw, cw) := emitChunk ch hotCur stubCursor
-    hotBody := pushWords hotBody hw
-    coldMemWords := pushWords coldMemWords cw
-    hotCur := hotCur + hw.length
-    stubCursor := stubCursor + cw.length
+/-- Hot and cold words of one chunk of a coalesced block. -/
+def emitIrChunk (ver : Sbpf.Version) (hasCalls : Bool) (n : Nat) (pcMap : Array Nat)
+    (ep : EpilogueOffs) (nextStartPc? : Option Nat) (fallsOffEnd isLastHotBlk : Bool)
+    (inlineLeafIrExit : Bool) (divStubOffs accStubOffs : Array Nat)
+    (ch : IrChunk) (cHotOff cColdOff : Nat) : List (BitVec 32) × List (BitVec 32) :=
+  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  match ch with
+  | .superAlu ws => (ws, [])
+  | .movUdiv64 divIdx d s rhs =>
+    ([encodeCbz64 (sbpfGpr rhs.toNat) (BitVec.ofInt 19 (relOf divStubOffs[divIdx]! cHotOff)),
+      encodeUdiv64 (sbpfGpr d.toNat) (sbpfGpr s.toNat) (sbpfGpr rhs.toNat)], [])
+  | .winCheckRun base minOff span wr items =>
+    let fastW := emitFastRunWords xWin (items.map fun (_, fa, _) => fa)
+    let (chkHot0, _) := emitWindowCheckSplit ver xWin (sbpfGpr base.toNat) minOff span wr false cHotOff 0 0
+    let fastStartOff := cHotOff + chkHot0.length
+    let afterRunOff := fastStartOff + fastW.length
+    let (chkHot, chkCold) :=
+      emitWindowCheckSplit ver xWin (sbpfGpr base.toNat) minOff span wr false cHotOff cColdOff fastStartOff
+    let missOff := cColdOff + chkCold.length
+    let slowW := emitSlowRunWords ver items (missOff + 1) accStubOffs
+    let endColdOff := missOff + 1 + slowW.length
+    let coldAll := chkCold ++ [encodeMovz64 xWin 0#16 0#2] ++ slowW ++
+      [encodeB (BitVec.ofInt 26 (relOf afterRunOff endColdOff))]
+    (chkHot ++ fastW, coldAll)
+  | .winFastRun winReg items =>
+    let fastW := emitFastRunWords winReg (items.map fun (_, fa, _) => fa)
+    let afterRunOff := cHotOff + 1 + fastW.length
+    let hotW := encodeCbz64 winReg (BitVec.ofInt 19 (relOf cColdOff cHotOff)) :: fastW
+    let slowW := emitSlowRunWords ver items cColdOff accStubOffs
+    let coldW := slowW ++ [encodeB (BitVec.ofInt 26 (relOf afterRunOff (cColdOff + slowW.length)))]
+    (hotW, coldW)
+  | .single idx pc op =>
+    match op with
+    | .nop _ => ([], [])
+    | .sbpf insn =>
+      let exitFalls := isLastHotBlk && idx + 1 == n && !fallsOffEnd
+      (emitSbpfInsnFastAt ver hasCalls pc insn cHotOff pcMap ep divStubOffs[idx]! accStubOffs[idx]!
+        exitFalls inlineLeafIrExit, [])
+    | .fusedCmpBranch fb _ =>
+      let fallIsNext := idx + 1 == n && nextStartPc? == some (fusedBranchFallPc fb)
+      (emitFusedBranchFast ver fb cHotOff pcMap fallIsNext, [])
+    | .frameBump delta minOff span wr =>
+      let bumpW := emitAluInsn ver (.alu64Imm .add 10 delta) 0
+      if span == 0 || span ≥ 4096 then
+        (bumpW ++ [encodeMovz64 xSWin 0#16 0#2], [])
+      else
+        let chkOff := cHotOff + bumpW.length
+        let (chkHot0, _) := emitWindowCheckSplit ver xSWin (sbpfGpr 10) minOff span wr true chkOff 0 0
+        let afterOff := chkOff + chkHot0.length
+        let (chkHot, chkCold) :=
+          emitWindowCheckSplit ver xSWin (sbpfGpr 10) minOff span wr true chkOff cColdOff afterOff
+        let missOff := cColdOff + chkCold.length
+        let coldW := chkCold ++ [
+          encodeMovz64 xSWin 0#16 0#2,
+          encodeB (BitVec.ofInt 26 (relOf afterOff (missOff + 1)))
+        ]
+        (bumpW ++ chkHot, coldW)
+    | .checkedWindow _ _ _ _ body =>
+      let raw := match body with
+        | .load w dst b off => RawMemOp.load w dst b off
+        | .storeReg w b src off => RawMemOp.storeReg w b src off
+        | .storeImm w b off imm => RawMemOp.storeImm w b off imm
+      (encodeMovz64 xWin 0#16 0#2 :: emitRawMemSlow ver raw (cHotOff + 1) accStubOffs[idx]!, [])
+    | .fastMemLoad w dst base off =>
+      (emitRawMemSlow ver (.load w dst base off) cHotOff accStubOffs[idx]!, [])
+    | .fastMemStoreReg w base src off =>
+      (emitRawMemSlow ver (.storeReg w base src off) cHotOff accStubOffs[idx]!, [])
+    | .fastMemStoreImm w base off imm =>
+      (emitRawMemSlow ver (.storeImm w base off imm) cHotOff accStubOffs[idx]!, [])
+    | .fastStackLoad w dst off =>
+      (emitRawMemSlow ver (.load w dst 10 off) cHotOff accStubOffs[idx]!, [])
+    | .fastStackStoreReg w src off =>
+      (emitRawMemSlow ver (.storeReg w 10 src off) cHotOff accStubOffs[idx]!, [])
+    | .fastStackStoreImm w off imm =>
+      (emitRawMemSlow ver (.storeImm w 10 off imm) cHotOff accStubOffs[idx]!, [])
 
-  -- Cold pool region 3: exact per-op CU exhaustion slow path
-  let slowStartOff := stubCursor
-  let mut slowWords : Array (BitVec 32) := (Array.emptyWithCapacity (n * 6 + 2)).push
-    (encodeAddImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1)
-  let mut slowCur := slowStartOff + 1
-  let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity n
-  for idx in [0:n] do
-    let (pc, op) := opsArr[idx]!
-    pcs := pcs.push (pc, if idx == 0 then blkHotOff else slowCur)
-    let (wSpan, swSpan) := winStates[idx]!
-    let wIn := wSpan.map fun (b, m, _, wr) => (b, m, wr)
-    let swIn := swSpan.map fun (m, _, wr) => (m, wr)
-    let iw := emitIrOpAt ver hasCalls pc op slowCur pcMap ep wIn swIn wSpan swSpan
-    slowWords := pushWords slowWords iw
-    slowCur := slowCur + iw.length
-  if fallsOffEnd then
-    slowWords := slowWords.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun slowCur)))
-  else if !endsUncond then
-    slowWords := slowWords.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff slowCur)))
+/-- Words of op `idx` of a block on its per-op metered path, at word offset `cur`. -/
+def emitIrBlockOpAt (ver : Sbpf.Version) (hasCalls : Bool) (pcMap : Array Nat) (ep : EpilogueOffs)
+    (opsArr : Array (Nat × Trjitt.Pass.Ir.IrOp))
+    (winStates : Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)))
+    (idx cur : Nat) : List (BitVec 32) :=
+  let (pc, op) := opsArr[idx]!
+  let (wSpan, swSpan) := winStates[idx]!
+  let wIn := wSpan.map fun (b, m, _, wr) => (b, m, wr)
+  let swIn := swSpan.map fun (m, _, wr) => (m, wr)
+  emitIrOpAt ver hasCalls pc op cur pcMap ep wIn swIn wSpan swSpan
 
-  -- Hot path: coalesced CU check (its slow-path target is known only now), then the chunk bodies
-  let mut hotOut : Array (BitVec 32) := Array.emptyWithCapacity (hotCur - blkHotOff + 1)
-  hotOut := hotOut.push (encodeSubsImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1)
-  hotOut := hotOut.push (encodeBcond Cond.lt (BitVec.ofInt 19 (relOf slowStartOff (blkHotOff + 1))))
-  hotOut := hotOut ++ hotBody
-  if fallsOffEnd then
-    hotOut := hotOut.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun hotCur)))
-  else if !endsUncond && !fallIsNextBlk then
-    hotOut := hotOut.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff hotCur)))
-  return (hotOut, trapStubWords ++ coldMemWords ++ slowWords, pcs)
+/-- Unconditional tail branch of a block path ending at word offset `cur`. -/
+def irBlockTail (ep : EpilogueOffs) (nextBlkOff : Nat) (fallsOffEnd needsJump : Bool) (cur : Nat) :
+    List (BitVec 32) :=
+  if fallsOffEnd then [encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int)))]
+  else if needsJump then [encodeB (BitVec.ofInt 26 ((nextBlkOff : Int) - (cur : Int)))]
+  else []
+
+/-- Emit one hot/cold split `IrProg` basic block, also returning exact `(pc, wordOff)` entry points
+    for every op in the block (leader -> `blkHotOff`, interior -> cold `slowCur`). -/
+def emitIrBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
+    (ops : List (Nat × Trjitt.Pass.Ir.IrOp)) (blkHotOff blkColdOff : Nat)
+    (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat) (nextStartPc? : Option Nat)
+    (fallIsNextBlk fallsOffEnd isLastHotBlk : Bool)
+    (initWin : Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool) := (none, none))
+    (blkLiveOut : BitVec 16 := 0x07FF#16)
+    (inlineLeafIrExit : Bool := false) :
+    Array (BitVec 32) × Array (BitVec 32) × Array (Nat × Nat) :=
+  let opsArr := ops.toArray
+  let n := opsArr.size
+  let totalCost := irBlockCost opsArr
+  -- A block of plain sBPF instructions forming a counted backward loop goes to the counted-loop
+  -- preheader CU hoister with Kops super-emission
+  match irBlockCountedLoop? ver startPc fallsOffEnd opsArr with
+  | some sbpfInsns =>
+    let lo? := if !hasCalls then some blkLiveOut else none
+    let (hw, cw, pcs) := emitBasicBlockSplitWithPcs ver hasCalls startPc sbpfInsns blkHotOff
+      blkColdOff pcMap ep nextBlkOff fallIsNextBlk fallsOffEnd isLastHotBlk lo?
+    (hw.toArray, cw.toArray, pcs)
+  | none =>
+      let winStates := irBlockWinStates opsArr initWin
+      let endsUncond := match opsArr.back? with
+        | some (_, op) => irOpEndsUncond op
+        | none         => false
+      let opAt := emitIrBlockOpAt ver hasCalls pcMap ep opsArr winStates
+      let pcOf (idx : Nat) : Nat := opsArr[idx]!.1
+      if !(totalCost > 0 && totalCost < 4096) then
+        -- Per-op metering, hot words only
+        let (words, cur, pcs) := emitSeqPcs pcOf opAt (List.range n) blkHotOff
+          (Array.emptyWithCapacity (n * 6 + 2)) (Array.emptyWithCapacity n)
+        (words ++ irBlockTail ep nextBlkOff fallsOffEnd (!endsUncond && !fallIsNextBlk) cur, #[], pcs)
+      else
+        let remAfter := irBlockRemAfter opsArr
+        -- Cold pool region 1: mid-block trap CU-restore stubs
+        let (divStubOffs, accStubOffs) := irTrapStubOffs ep opsArr remAfter blkColdOff
+        let (trapStubWords, trapEnd) :=
+          emitSeq (fun idx cur => irTrapStubWordsAt ep opsArr[idx]!.2 remAfter[idx]! cur) (List.range n)
+            blkColdOff #[]
+        -- Cold pool region 2 and hot body: every chunk once, at its exact offsets
+        let chunks := irBlockChunks ver hasCalls ops winStates blkLiveOut
+        let (hotBody, coldMemWords, hotCur, slowStartOff) :=
+          emitSeq2 (emitIrChunk ver hasCalls n pcMap ep nextStartPc? fallsOffEnd isLastHotBlk
+              inlineLeafIrExit divStubOffs accStubOffs)
+            chunks.toList (blkHotOff + 2) trapEnd (Array.emptyWithCapacity (n * 6)) #[]
+        -- Cold pool region 3: exact per-op CU exhaustion slow path
+        let (slowWords, slowCur, pcs) := emitSeqPcs pcOf opAt (List.range n) (slowStartOff + 1)
+          ((Array.emptyWithCapacity (n * 6 + 2)).push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1))
+          (Array.emptyWithCapacity n)
+        let pcs := if n == 0 then pcs else pcs.set! 0 (opsArr[0]!.1, blkHotOff)
+        let slowAll := slowWords ++ irBlockTail ep nextBlkOff fallsOffEnd (!endsUncond) slowCur
+        -- Hot path: coalesced CU check (its slow-path target is known only now), then the chunk bodies
+        let hotOut : Array (BitVec 32) :=
+          (#[encodeSubsImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1,
+             encodeBcond Cond.lt (BitVec.ofInt 19 ((slowStartOff : Int) - ((blkHotOff + 1 : Nat) : Int)))] ++
+            hotBody) ++ irBlockTail ep nextBlkOff fallsOffEnd (!endsUncond && !fallIsNextBlk) hotCur
+        (hotOut, trapStubWords ++ coldMemWords ++ slowAll, pcs)
 
 /-- Emit one hot/cold split `IrProg` basic block with single-branch window-span versioning,
 128-bit `LDP`/`STP` pair fusion, fallthrough elision, and counted-loop preheader CU hoisting. -/
@@ -4777,8 +4839,12 @@ def irOpPcTargets (pc : Nat) : Trjitt.Pass.Ir.IrOp → List Nat
   | .fusedCmpBranch fb _ => [fusedBranchTargetPc fb, fusedBranchFallPc fb]
   | _ => []
 
+/-- Base offset that tags cold-region entry offsets in the `(pc, entryOff)` pairs of a block
+measured at hot offset `0`. -/
+def layoutColdMark : Nat := 2 ^ 40
+
 /-- Word offsets of one chunked layout. -/
-private structure ChunkLayout where
+structure ChunkLayout where
   hotOffs     : Array Nat
   coldOffs    : Array Nat
   hotEpBases  : Array Nat
@@ -4795,32 +4861,35 @@ private structure ChunkLayout where
 * `emitBlk b hotOff coldOff pcMap ep nextOff chunkEnd` emits block `b` (hot words, cold words,
   `(pc, entryOff)` pairs); `chunkEnd = true` means the block is physically followed by its
   chunk's hot epilogue (no fallthrough into the next block).
+* `measureBlk b chunkEnd` is `(hot length, cold length, (pc, entryOff) pairs)` of block `b`
+  emitted at hot offset `0` and cold offset `layoutColdMark`.
 * `targetsOf b` / `shadowTargets spc` list every PC whose `pcMap` entry the emitted code reads.
-* `needsShadow spc` / `shadowEmit` provide `callx` landing stubs for slots without a block entry.
+* `needsShadow spc` / `shadowEmit` provide `callx` landing stubs for slots without a block entry;
+  `shadowLen spc` is the length of the stub of slot `spc`.
 
 All passes are linear in the number of blocks, slots and emitted words. -/
-private def layoutChunkedSplit (numBlocks numSlots entryPc : Nat) (hasCallReg : Bool)
+def layoutChunkedSplit (numBlocks numSlots entryPc : Nat) (hasCallReg : Bool)
     (startPcOf : Nat → Nat) (targetsOf : Nat → List Nat)
     (emitBlk : Nat → Nat → Nat → Array Nat → EpilogueOffs → Nat → Bool →
       Array (BitVec 32) × Array (BitVec 32) × Array (Nat × Nat))
+    (measureBlk : Nat → Bool → Nat × Nat × Array (Nat × Nat))
     (prologueOf : Nat → List (BitVec 32)) (hotEpWords : List (BitVec 32))
     (needsShadow : Nat → Bool) (shadowTargets : Nat → List Nat)
-    (shadowEmit : Nat → Nat → Array Nat → Array Nat → EpilogueOffs → List (BitVec 32)) :
+    (shadowEmit : Nat → Nat → Array Nat → Array Nat → EpilogueOffs → List (BitVec 32))
+    (shadowLen : Nat → Nat) :
     CompiledArm64 := Id.run do
   let proLen := (prologueOf 0).length
   let hotEpLen := hotEpWords.length
-  let coldMark : Nat := 2 ^ 40
-  let dummyPcMap : Array Nat := Array.replicate (numSlots + 1) 0
-  let dummyEp : EpilogueOffs := default
+  let coldMark : Nat := layoutColdMark
 
   -- Pass 1: measure every block (cold base `coldMark` tags cold-region entry offsets)
   let mut hotLens : Array Nat := Array.emptyWithCapacity numBlocks
   let mut coldLens : Array Nat := Array.emptyWithCapacity numBlocks
   let mut relPcs : Array (Array (Nat × Nat)) := Array.emptyWithCapacity (if hasCallReg then numBlocks else 0)
   for b in [0:numBlocks] do
-    let (hw, cw, pcs) := emitBlk b 0 coldMark dummyPcMap dummyEp 0 (b + 1 == numBlocks)
-    hotLens := hotLens.push hw.size
-    coldLens := coldLens.push cw.size
+    let (hLen, cLen, pcs) := measureBlk b (b + 1 == numBlocks)
+    hotLens := hotLens.push hLen
+    coldLens := coldLens.push cLen
     if hasCallReg then relPcs := relPcs.push pcs
 
   -- Chunk assignment over contiguous block ranges
@@ -4841,9 +4910,9 @@ private def layoutChunkedSplit (numBlocks numSlots entryPc : Nat) (hasCallReg : 
   -- Re-measure chunk-terminal blocks (no fallthrough; followed by their chunk's hot epilogue)
   for k in [1:numChunks] do
     let b := chunkFirst[k]! - 1
-    let (hw, cw, pcs) := emitBlk b 0 coldMark dummyPcMap dummyEp 0 true
-    hotLens := hotLens.set! b hw.size
-    coldLens := coldLens.set! b cw.size
+    let (hLen, cLen, pcs) := measureBlk b true
+    hotLens := hotLens.set! b hLen
+    coldLens := coldLens.set! b cLen
     if hasCallReg then relPcs := relPcs.set! b pcs
 
   -- `callx` shadow stubs for slots lacking a block entry, homed in their enclosing block's chunk
@@ -4853,15 +4922,13 @@ private def layoutChunkedSplit (numBlocks numSlots entryPc : Nat) (hasCallReg : 
     for b in [0:numBlocks] do
       for (ipc, _) in relPcs[b]! do
         if ipc < numSlots then hasEntry := hasEntry.set! ipc true
-    let dummyEntries : Array Nat := Array.replicate numSlots 0
     let mut bi := 0
     for spc in [0:numSlots] do
       while bi + 1 < numBlocks && startPcOf (bi + 1) ≤ spc do
         bi := bi + 1
       if !hasEntry[spc]! && needsShadow spc then
         let k := if numBlocks == 0 then 0 else chunkOf[bi]!
-        let len := (shadowEmit spc 0 dummyPcMap dummyEntries dummyEp).length
-        shadowByChunk := shadowByChunk.modify k (·.push (spc, len))
+        shadowByChunk := shadowByChunk.modify k (·.push (spc, shadowLen spc))
 
   let layout (veneers : Array Nat) : ChunkLayout := Id.run do
     let mut hotOffs : Array Nat := Array.emptyWithCapacity numBlocks
@@ -5052,22 +5119,34 @@ def compileSbpfArm64SplitResult (prog : Sbpf.VerifiedProgram) : CompiledArm64 :=
     let (hw, cw, pcs) := emitBasicBlockSplitWithPcs prog.version hasCalls blk.startPc insns hotOff
       coldOff pcMap ep nextOff fallIsNext fallsOffEnd chunkEnd
     (hw.toArray, cw.toArray, pcs)
+  let dummyPcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
   layoutChunkedSplit prog.blocks.size prog.numSlots prog.entryPc hasCallReg
     (fun b => prog.blocks[b]!.startPc)
     (fun b => blkInsns[b]!.flatMap fun (pc, insn) => sbpfInsnPcTargets pc insn)
     emitBlk
+    (fun b chunkEnd =>
+      let (hw, cw, pcs) := emitBlk b 0 layoutColdMark dummyPcMap default 0 chunkEnd
+      (hw.size, cw.size, pcs))
     (fun entryOff => emitPrologueFastMasked hasCalls usedMask entryOff entryIsFirst)
     (emitEpiloguesHotMasked hasCalls writtenMask)
-    (fun _ => false) (fun _ => []) (fun _ _ _ _ _ => [])
+    (fun _ => false) (fun _ => []) (fun _ _ _ _ _ => []) (fun _ => 0)
 
-/-- **Chunked Hot/Cold Split 2-Pass Optimizing `IrProg` ARMv8-A JIT Compiler (`compileIrArm64SplitResult`):**
-Combines hot/cold code splitting (`layoutChunkedSplit` epilogue + veneer islands), overflow-free
-Region-0 window checks, cross-block live-window propagation, single-branch window-span versioning,
-128-bit `LDP`/`STP` pair fusion, Kops native super-emission (`ORR ... ROR`, `UBFX`, shifted `ADD`,
-3-op `MOV+ALU`), minimal live-in prologue and inline leaf `OutcomeObsEq` epilogue, `CBZ`/`CBNZ`
-fused branches, fallthrough jump elision, and two-version counted-loop preheader CU + sequential
-input load hoisting! -/
-def compileIrArm64SplitResult (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 :=
+/-- Per-program data shared by every block of the chunked split `IrProg` compiler. -/
+structure IrSplitProg where
+  prog          : Trjitt.Pass.Ir.IrProg
+  hasCalls      : Bool
+  hasCallReg    : Bool
+  irBlocks      : Array (Nat × List (Nat × Trjitt.Pass.Ir.IrOp) × Bool)
+  liveOutPerBlk : Array (BitVec 16)
+  entryWins     : Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool))
+  entryLoadMask : BitVec 16
+  irStoreMask   : BitVec 16
+  entryIsFirst  : Bool
+  /-- All-zero `pcMap` and `callx` entry table used when measuring by emission. -/
+  zeroPcMap     : Array Nat
+  zeroEntries   : Array Nat
+
+def irSplitProg (prog : Trjitt.Pass.Ir.IrProg) : IrSplitProg :=
   let hasCalls := prog.ops.any fun o => match o with
     | some (.sbpf (.callImm _)) | some (.sbpf (.callSyscall _)) | some (.sbpf (.callReg _)) => true
     | _ => false
@@ -5083,32 +5162,70 @@ def compileIrArm64SplitResult (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 :=
       if irBlocks[bIdx]!.1 == prog.entryPc then
         return liveInPerBlk[bIdx]!
     return 0x07FF#16
-  let irStoreMask : BitVec 16 := if hasCalls then 0x07FF#16 else 0x0001#16
-  let inlineLeafExit : Bool := !hasCalls
-  let entryIsFirst := irBlocks.size > 0 && irBlocks[0]!.1 == prog.entryPc
-  let emitBlk (b hotOff coldOff : Nat) (pcMap : Array Nat) (ep : EpilogueOffs) (nextOff : Nat)
-      (chunkEnd : Bool) : Array (BitVec 32) × Array (BitVec 32) × Array (Nat × Nat) :=
-    let (startPc, ops, fallsOffEnd) := irBlocks[b]!
-    let nextStartPc? := if !chunkEnd && b + 1 < irBlocks.size then some irBlocks[b + 1]!.1 else none
-    let blkEndPc := match ops.getLast? with
-      | some (lpc, lop) => lpc + irOpSlotAdvance lop
-      | none => startPc
-    let fallIsNext := nextStartPc? == some blkEndPc
-    emitIrBasicBlockSplitWithPcs prog.version hasCalls startPc ops hotOff coldOff pcMap ep nextOff
-      nextStartPc? fallIsNext fallsOffEnd chunkEnd entryWins[b]! liveOutPerBlk[b]! inlineLeafExit
-  layoutChunkedSplit irBlocks.size prog.numSlots prog.entryPc hasCallReg
-    (fun b => irBlocks[b]!.1)
-    (fun b => irBlocks[b]!.2.1.flatMap fun (pc, op) => irOpPcTargets pc op)
-    emitBlk
-    (fun entryOff => emitPrologueFastMasked hasCalls entryLoadMask entryOff entryIsFirst)
-    (emitEpiloguesHotMasked hasCalls irStoreMask)
+  { prog, hasCalls, hasCallReg, irBlocks, liveOutPerBlk, entryWins, entryLoadMask
+    irStoreMask := if hasCalls then 0x07FF#16 else 0x0001#16
+    entryIsFirst := irBlocks.size > 0 && irBlocks[0]!.1 == prog.entryPc
+    zeroPcMap := Array.replicate (prog.numSlots + 1) 0
+    zeroEntries := Array.replicate prog.numSlots 0 }
+
+/-- Block `b` of a split `IrProg` at hot offset `hotOff` and cold offset `coldOff`. -/
+def irSplitEmitBlk (P : IrSplitProg) (b hotOff coldOff : Nat) (pcMap : Array Nat)
+    (ep : EpilogueOffs) (nextOff : Nat) (chunkEnd : Bool) :
+    Array (BitVec 32) × Array (BitVec 32) × Array (Nat × Nat) :=
+  let (startPc, ops, fallsOffEnd) := P.irBlocks[b]!
+  let nextStartPc? := if !chunkEnd && b + 1 < P.irBlocks.size then some P.irBlocks[b + 1]!.1 else none
+  let blkEndPc := match ops.getLast? with
+    | some (lpc, lop) => lpc + irOpSlotAdvance lop
+    | none => startPc
+  let fallIsNext := nextStartPc? == some blkEndPc
+  emitIrBasicBlockSplitWithPcs P.prog.version P.hasCalls startPc ops hotOff coldOff pcMap ep nextOff
+    nextStartPc? fallIsNext fallsOffEnd chunkEnd P.entryWins[b]! P.liveOutPerBlk[b]! (!P.hasCalls)
+
+/-- `callx` landing stub of slot `spc` (slots without a block entry). -/
+def irSplitShadowEmit (P : IrSplitProg) (spc stubOff : Nat) (pcMap pcEntryOffs : Array Nat)
+    (ep : EpilogueOffs) : List (BitVec 32) :=
+  match P.prog.ops[spc]! with
+  | some op => emitShadowIrSlot P.prog.version P.hasCalls P.prog.numSlots spc op stubOff pcMap pcEntryOffs ep
+  | none => []
+
+/-- Block measure by emission: lengths and entry points of block `b` at hot offset `0` and cold
+offset `layoutColdMark`. -/
+def irSplitMeasureByEmit (P : IrSplitProg) (b : Nat) (chunkEnd : Bool) : Nat × Nat × Array (Nat × Nat) :=
+  let (hw, cw, pcs) :=
+    irSplitEmitBlk P b 0 layoutColdMark P.zeroPcMap default 0 chunkEnd
+  (hw.size, cw.size, pcs)
+
+/-- Shadow stub length by emission. -/
+def irSplitShadowLenByEmit (P : IrSplitProg) (spc : Nat) : Nat :=
+  (irSplitShadowEmit P spc 0 P.zeroPcMap P.zeroEntries default).length
+
+/-- The chunked split `IrProg` compiler, parameterized by how blocks and shadow stubs are
+measured before layout. -/
+def compileIrArm64SplitWith
+    (measureBlk : IrSplitProg → Nat → Bool → Nat × Nat × Array (Nat × Nat))
+    (shadowLen : IrSplitProg → Nat → Nat) (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 :=
+  let P := irSplitProg prog
+  layoutChunkedSplit P.irBlocks.size prog.numSlots prog.entryPc P.hasCallReg
+    (fun b => P.irBlocks[b]!.1)
+    (fun b => P.irBlocks[b]!.2.1.flatMap fun (pc, op) => irOpPcTargets pc op)
+    (irSplitEmitBlk P) (measureBlk P)
+    (fun entryOff => emitPrologueFastMasked P.hasCalls P.entryLoadMask entryOff P.entryIsFirst)
+    (emitEpiloguesHotMasked P.hasCalls P.irStoreMask)
     (fun spc => (prog.ops[spc]!).isSome)
     (fun spc => match prog.ops[spc]! with
       | some op => irOpPcTargets spc op
       | none => [])
-    (fun spc stubOff pcMap pcEntryOffs ep => match prog.ops[spc]! with
-      | some op => emitShadowIrSlot prog.version hasCalls prog.numSlots spc op stubOff pcMap pcEntryOffs ep
-      | none => [])
+    (irSplitShadowEmit P) (shadowLen P)
+
+/-- **Chunked Hot/Cold Split 2-Pass Optimizing `IrProg` ARMv8-A JIT Compiler (`compileIrArm64SplitResult`):**
+Combines hot/cold code splitting (`layoutChunkedSplit` epilogue + veneer islands), overflow-free
+Region-0 window checks, cross-block live-window propagation, single-branch window-span versioning,
+128-bit `LDP`/`STP` pair fusion, Kops native super-emission (`ORR ... ROR`, `UBFX`, shifted `ADD`,
+3-op `MOV+ALU`), minimal live-in prologue and inline leaf `OutcomeObsEq` epilogue, `CBZ`/`CBNZ`
+fused branches, fallthrough jump elision, and two-version counted-loop preheader CU + sequential
+input load hoisting! -/
+def compileIrArm64SplitResult (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 :=
+  compileIrArm64SplitWith irSplitMeasureByEmit irSplitShadowLenByEmit prog
 
 /-- Compile a `VerifiedProgram` to native ARMv8-A machine code using chunked hot/cold splitting
 (`imm19`-safe per-chunk epilogue and veneer islands for multi-MiB programs), input-first `LDP`

@@ -839,10 +839,11 @@ private def genMemAndFrame (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase :=
   }
 
 /-- Family 5: CU exhaustion boundaries (0, 1, mid-block, exact-fit, +1), internal `callImm`
-callee-saved restoration & depth-64 overflow, and execution overrun. -/
+& indirect `callReg` (`CALLX 0x8d`) callee-saved restoration, interior-PC & invalid-target traps,
+depth-64 overflow, and execution overrun. -/
 private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
   let mut r := r0
-  let (mode, r1) := r.nextNat 5
+  let (mode, r1) := r.nextNat 8
   r := r1
   let (inputBytes, r2) := randBytes r 64
   let stackBytes := ByteArray.mk (Array.replicate 256 0)
@@ -919,7 +920,7 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
       heap := ByteArray.empty, input := inputBytes, fuel := 250
     }
   | 3 =>
-    -- Recursive depth-64 overflow -> `.callDepthExceeded`
+    -- Recursive depth-64 overflow (`callImm`) -> `.callDepthExceeded`
     let initRegs : Array UInt64 := #[0, 0x400000000, 0, 0, 0, 0, 1, 2, 3, 4, 0x200000100]
     let insns : Array Insn := #[
       .alu64Imm .add 0 1,
@@ -932,7 +933,7 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
       rodata := ByteArray.empty, stack := stackBytes,
       heap := ByteArray.empty, input := ByteArray.empty, fuel := 600
     }
-  | _ =>
+  | 4 =>
     -- Fall-off-end execution overrun -> `.executionOverrun`
     let (v, r3) := randVal64 r
     r := r3
@@ -947,6 +948,152 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
       initRegs, initCu := 100,
       rodata := ByteArray.empty, stack := ByteArray.empty,
       heap := ByteArray.empty, input := ByteArray.empty, fuel := 150
+    }
+  | 5 =>
+    -- Valid randomized `callReg` (`CALLX 0x8d`) indirect dispatch across v0..v3:
+    -- exercises caller-saved & callee-saved target regs, block-leader & interior-PC targets,
+    -- WindowedRce interaction (`xWin` clearing), nested `callReg` -> `callReg`, and exact CU!
+    let (tRegChoice, r3) := r.nextNat 7
+    let (subMode, r4) := r3.nextNat 3
+    let (cuChoice, r5) := r4.nextNat 5
+    r := r5
+    let targetRegs : Array Reg := #[2, 3, 4, 5, 6, 7, 8]
+    let tReg := targetRegs[tRegChoice % targetRegs.size]!
+    let initRegs : Array UInt64 := #[0, 0x400000000, 17, 29, 31, 37, 0x6006, 0x7007, 0x8008, 0x9009, 0x200000100]
+    let budgets : Array Int64 := #[200, 200, 200, 12, 4]
+    let initCu := budgets[cuChoice % budgets.size]!
+    if subMode == 0 then
+      -- Indirect call to block-leader helper (verifies r6..r9 + r10 preservation)
+      -- Caller prefix has 2 (load target) + 6 = 8 slots -> helper starts at PC 8!
+      let helperPc : Nat := 8
+      let helperAddr : UInt64 := 0x100000000 + (helperPc * 8).toUInt64
+      let insns : Array Insn :=
+        emitLoadU64 ver tReg helperAddr ++ #[
+          .callReg tReg,              -- PC 2 -> calls helper at PC 8
+          .alu64Reg .add 0 6,         -- PC 3: fold preserved r6
+          .alu64Reg .xor 0 7,         -- PC 4: fold preserved r7
+          .alu64Reg .add 0 8,         -- PC 5: fold preserved r8
+          .alu64Reg .xor 0 9,         -- PC 6: fold preserved r9
+          .exit,                      -- PC 7: top-level exit
+          -- Helper (PC 8..14): clobber r6..r9, read input, return
+          .alu64Imm .mov 6 0x1234,
+          .alu64Imm .mov 7 0x2345,
+          .alu64Imm .mov 8 0x3456,
+          .alu64Imm .mov 9 0x4567,
+          .ldx .b8 0 1 0,
+          .alu64Imm .add 0 55,
+          .exit
+        ]
+      return {
+        seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+        initRegs, initCu,
+        rodata := ByteArray.empty, stack := stackBytes,
+        heap := ByteArray.empty, input := inputBytes, fuel := 250
+      }
+    else if subMode == 1 then
+      -- Indirect call to an INTERIOR PC inside a multi-instruction block with active `r1` window!
+      -- Caller slots: ldx(1) + ldx(1) + loadU64(2) + callReg(1) + add(1) + xor(1) + exit(1) = 8 slots.
+      -- Helper starts at PC 8; interior target is PC 10 (mid-block after two helper insns!).
+      let interiorPc : Nat := 10
+      let interiorAddr : UInt64 := 0x100000000 + (interiorPc * 8).toUInt64
+      let insns : Array Insn :=
+        #[.ldx .b8 5 1 0, .ldx .b8 9 1 8] ++
+        emitLoadU64 ver tReg interiorAddr ++ #[
+          .callReg tReg,              -- PC 4 -> calls interior PC 10!
+          .alu64Reg .add 0 5,         -- PC 5
+          .alu64Reg .xor 0 9,         -- PC 6: preserved r9!
+          .exit,                      -- PC 7
+          -- Helper block (PC 8..13): PC 8..9 skipped by interior call!
+          .alu64Imm .mov 0 0x7FFF,    -- PC 8 (skipped!)
+          .alu64Imm .mov 6 0x1111,    -- PC 9 (skipped!)
+          .ldx .b8 0 1 16,            -- PC 10 (interior callReg target!)
+          .ldx .b8 6 1 24,            -- PC 11 (clobbers r6!)
+          .alu64Reg .add 0 6,         -- PC 12
+          .exit                       -- PC 13
+        ]
+      return {
+        seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+        initRegs, initCu,
+        rodata := ByteArray.empty, stack := stackBytes,
+        heap := ByteArray.empty, input := inputBytes, fuel := 250
+      }
+    else
+      -- Nested depth-2 `callReg` -> `callReg` indirect dispatch chain!
+      -- Caller: loadU64(2) + callReg(1) + add(1) + xor(1) + exit(1) = 6 slots -> mid at PC 6.
+      -- Mid: mov6(1) + mov7(1) + loadU64(2) + callReg(1) + add(1) + exit(1) = 7 slots -> leaf at PC 13.
+      let midAddr : UInt64 := 0x100000000 + (6 * 8).toUInt64
+      let leafAddr : UInt64 := 0x100000000 + (13 * 8).toUInt64
+      let insns : Array Insn :=
+        emitLoadU64 ver tReg midAddr ++ #[
+          .callReg tReg,              -- PC 2 -> mid (PC 6)
+          .alu64Reg .add 0 6,         -- PC 3: caller's r6 (0x6006)
+          .alu64Reg .xor 0 7,         -- PC 4: caller's r7 (0x7007)
+          .exit,                      -- PC 5
+          -- Mid-helper (PC 6..12)
+          .alu64Imm .mov 6 0x1111,    -- PC 6
+          .alu64Imm .mov 7 0x2222     -- PC 7
+        ] ++ emitLoadU64 ver 4 leafAddr ++ #[
+          .callReg 4,                 -- PC 10 -> leaf (PC 13)
+          .alu64Reg .add 0 6,         -- PC 11: mid's r6 (0x1111)
+          .exit,                      -- PC 12
+          -- Leaf-helper (PC 13..17)
+          .alu64Imm .mov 6 0xAAAA,    -- PC 13
+          .ldx .b8 0 1 8,             -- PC 14
+          .alu64Imm .add 0 99,        -- PC 15
+          .exit                       -- PC 16
+        ]
+      return {
+        seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+        initRegs, initCu,
+        rodata := ByteArray.empty, stack := stackBytes,
+        heap := ByteArray.empty, input := inputBytes, fuel := 250
+      }
+  | 6 =>
+    -- Invalid `callReg` targets -> `.invalidCallTarget` (below base, unaligned, OOB, overflow, LDDW-mid!)
+    let (tRegChoice, r3) := r.nextNat 7
+    let (badKind, r4) := r3.nextNat 5
+    r := r4
+    let targetRegs : Array Reg := #[2, 3, 4, 5, 6, 7, 8]
+    let tReg := targetRegs[tRegChoice % targetRegs.size]!
+    let initRegs : Array UInt64 := #[7, 0x400000000, 0, 0, 0, 0, 1, 2, 3, 4, 0x200000100]
+    -- Program layout: emitLoadU64 (2 slots at PC 0..1; LDDW on v0/v1/v3!), callReg (PC 2), add (PC 3), exit (PC 4) -> 5 slots
+    let badAddr : UInt64 :=
+      match badKind with
+      | 0 => 0x00000000FFFFFFFF          -- < 0x100000000
+      | 1 => 0x100000000 + 4             -- unaligned (+4)
+      | 2 => 0x100000000 + 5 * 8         -- OOB (== numSlots)
+      | 3 => 0xFFFFFFFFFFFFFFF8          -- huge 64-bit OOB (tests 64-bit unsigned cmp!)
+      | _ => if !ver.disableLddw then 0x100000000 + 1 * 8 -- PC 1 = LDDW slot 2!
+             else 0x100000000 + 3        -- unaligned (+3) on v2
+    let insns : Array Insn :=
+      emitLoadU64 ver tReg badAddr ++ #[
+        .callReg tReg,
+        .alu64Imm .add 0 1,
+        .exit
+      ]
+    return {
+      seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+      initRegs, initCu := 100,
+      rodata := ByteArray.empty, stack := stackBytes,
+      heap := ByteArray.empty, input := ByteArray.empty, fuel := 150
+    }
+  | _ =>
+    -- Recursive `callReg` depth-64 overflow -> `.callDepthExceeded`
+    let (tRegChoice, r3) := r.nextNat 4
+    r := r3
+    let tReg : Reg := (tRegChoice + 2).toUInt8
+    let initRegs : Array UInt64 := #[0, 0x400000000, 0, 0, 0, 0, 1, 2, 3, 4, 0x200000100]
+    let insns : Array Insn :=
+      emitLoadU64 ver tReg 0x100000000 ++ #[
+        .alu64Imm .add 0 1,
+        .callReg tReg,
+        .exit
+      ]
+    return {
+      seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+      initRegs, initCu := 500,
+      rodata := ByteArray.empty, stack := stackBytes,
+      heap := ByteArray.empty, input := ByteArray.empty, fuel := 600
     }
 
 /-- Generate deterministic sBPF `v0..v3` test case `seed`. -/

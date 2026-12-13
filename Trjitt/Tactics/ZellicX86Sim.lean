@@ -1035,11 +1035,11 @@ private def peelReqAllLoop : Nat → TacticM Unit
     flag queries without manual `ReqAll.ask` boilerplate!). -/
 def runTrjittX86Req : TacticM Unit := do
   evalTactic (← `(tactic|
-    simp only [
+    simp +decide only [
       ZellicX86.exec, ZellicX86.Sem.add, ZellicX86.Sem.sub, ZellicX86.Sem.and,
       ZellicX86.Sem.or, ZellicX86.Sem.xor, ZellicX86.Sem.cmp, ZellicX86.Sem.test,
       ZellicX86.Sem.neg, ZellicX86.Sem.not, ZellicX86.Sem.mov, ZellicX86.Sem.movsxd,
-      ZellicX86.Sem.movzx, ZellicX86.Sem.movsx, ZellicX86.Sem.movSigned,
+      ZellicX86.Sem.movzx, ZellicX86.Sem.movsx, ZellicX86.movSigned,
       ZellicX86.Sem.imul, ZellicX86.Sem.mul, ZellicX86.Sem.div, ZellicX86.Sem.idiv,
       ZellicX86.Sem.shl, ZellicX86.Sem.shr, ZellicX86.Sem.sar, ZellicX86.Sem.ror,
       ZellicX86.Sem.rol, ZellicX86.Sem.bswap, ZellicX86.Sem.cwd, ZellicX86.Sem.cbw,
@@ -1058,7 +1058,10 @@ def runTrjittX86Req : TacticM Unit := do
       ZellicX86.Req.bind, ZellicX86.Req.request,
       regOf_val, regOf_lt, gprs_get_set_self, gprs_set_set_self,
       addr_add_zero, addr_add_add,
-      trjitt_x86_simp, Bool.false_eq_true, ↓reduceIte]))
+      true_or, or_true, false_or, or_false, true_and, and_true, false_and, and_false,
+      not_true_eq_false, not_false_eq_true,
+      Bool.false_eq_true, Bool.true_eq_false, ↓reduceIte,
+      trjitt_x86_simp]))
   peelReqAllLoop 16
 
 /-- `trjitt_x86_req`: MetaM symbolic peeler for `ReqAll` over `ZellicX86.Prog.run`. -/

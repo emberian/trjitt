@@ -553,6 +553,15 @@ def runBenchMainnet (args : List String) : IO UInt32 := do
         | .error _ => pure ()
         | .ok prog =>
           let optIr := if opts.full then Trjitt.Pass.FullPipeline.optimizeSbpfFull prog else optimizeSbpf prog
+          if opts.full then
+            let base := optimizeSbpf prog
+            let diff := (List.range optIr.ops.size).foldl
+              (fun n i => if optIr.ops[i]! != base.ops[i]! then n + 1 else n) 0
+            let st := Trjitt.Pass.FullPipeline.collectFullPipelineStats (liftSbpf prog)
+            let line := s!"{e.fileName}: optimizeSbpfFull differs from optimizeSbpf in {diff} slots; " ++
+              s!"affine={st.affineRewrites} corpusShift={st.corpusShiftCollapses} spill={repr st.spillStats}"
+            progress s!"[bench-mainnet] {line}"
+            execLines := execLines.push line
           let native? := (hostCompilers arch).map fun (n, cS, cI) => (n, cS prog, cI optIr)
           let (handled, unhandled) := syscallCoverage prog
           let covLine := s!"{e.fileName}: syscalls referenced {handled.length + unhandled.length}, " ++

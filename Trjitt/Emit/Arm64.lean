@@ -2613,7 +2613,15 @@ private def partitionIrBlocks (prog : Trjitt.Pass.Ir.IrProg) :
         | none => cur := cur + 1
         | some op =>
           ops := ops.push (cur, op)
-          let nextPc := cur + irOpSlotAdvance op
+          -- `Peephole.fuseCmpBranch` preserves slot `cur + 1` verbatim so external jumps
+          -- targeting `cur + 1` remain sound; if `cur + 1` is a block leader, emit it as its
+          -- own block instead of skipping over it (which would leave `pcMap[cur + 1] = 0`).
+          let shadowedLeader :=
+            match op with
+            | .fusedCmpBranch _ _ =>
+              cur + 1 < prog.numSlots && prog.isLeader[cur + 1]! && prog.ops[cur + 1]!.isSome
+            | _ => false
+          let nextPc := if shadowedLeader then cur + 1 else cur + irOpSlotAdvance op
           cur := nextPc
           if irOpIsTerminator op then
             stop := true

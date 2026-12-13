@@ -27,6 +27,7 @@ import Trjitt.Emit.SuperInsnArm64
 import Trjitt.Emit.X64Encoder
 import Trjitt.Emit.X64Step
 import Trjitt.Emit.X64
+import Trjitt.Emit.MemAndCallSim
 import Trjitt.NativeExec
 import Trjitt.Cfg.MultiBlock
 import Trjitt.Examples.SolanaVault

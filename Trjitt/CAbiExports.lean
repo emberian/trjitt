@@ -1,4 +1,5 @@
 import Trjitt.AxiomGate
+import Trjitt.ArenaSlabs
 import Trjitt.ElfReloc
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
@@ -8,11 +9,14 @@ import Trjitt.Ir.PackedIr
 import Trjitt.Ir.PackedSem
 import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.Passes
+import Trjitt.Ir.ArenaPasses
+import Trjitt.Ir.FastLiveness
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.Arm64Emit
 import Trjitt.Backend.X64Emit
 import Trjitt.Backend.FastFinalize
+import Trjitt.Backend.ArenaFinalize
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)

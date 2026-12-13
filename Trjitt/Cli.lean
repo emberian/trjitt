@@ -45,21 +45,30 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.Ir.spillForwardPass
 #trjitt_verify_axioms Trjitt.Ir.frameAndWindowRcePass
 #trjitt_verify_axioms Trjitt.Ir.optimizePackedCore
+#trjitt_verify_axioms Trjitt.Ir.FastLiveness.livenessFixpoint_eq_sparseWorklist
+#trjitt_verify_axioms Trjitt.Ir.ArenaPasses.optimizePackedArena
 #trjitt_verify_axioms Trjitt.Backend.buildMachPlan_wf
 #trjitt_verify_axioms Trjitt.Backend.FastFinalize.patchU32LE_eq_fast
 #trjitt_verify_axioms Trjitt.Backend.FastFinalize.applyX64Rel32Fixups_eq_fast
 #trjitt_verify_axioms Trjitt.Backend.FastFinalize.applyArm64Fixups_eq_fast
 #trjitt_verify_axioms Trjitt.Backend.FastFinalize.compileArm64_eq_fast
 #trjitt_verify_axioms Trjitt.Backend.FastFinalize.appendSliceFast_eq_pushSliceLoop
+#trjitt_verify_axioms Trjitt.Backend.ArenaFinalize.IVarX64Emitter.emitJmpToLabel_backEdge_rel8_exact
+#trjitt_verify_axioms Trjitt.Backend.ArenaFinalize.IVarX64Emitter.bindLabelHere_resolves_waiters
 #trjitt_verify_axioms Trjitt.TestIsaSemantics.wrapArm64Body_size
 #trjitt_verify_axioms Trjitt.CAbiExports.verifySbpfCAbi_zero_iff
+#trjitt_verify_axioms Trjitt.CAbiExports.verifyAndCompilePacked_ok_preserves_sbpf
 #trjitt_verify_axioms Trjitt.CAbiExports.compileCodeCAbi_ok_preserves_semantics
 #trjitt_verify_axioms Trjitt.CAbiExports.compileCodeWithConfigCAbi_ok_preserves_semantics
 #trjitt_verify_axioms Trjitt.CAbiExports.compileCodeWithRegistriesCAbi_ok_preserves_semantics
+#trjitt_verify_axioms Trjitt.CAbiExports.compileElfCAbi_ok_preserves_semantics
 #trjitt_verify_axioms Trjitt.EndToEnd.vprog_compile_verifiedTarget_e2e_sound_with_pass
 #trjitt_verify_axioms Trjitt.EndToEnd.sbpf_compile_verifiedTarget_e2e_sound_with_pass
 #trjitt_verify_axioms Trjitt.EndToEnd.lcnf_compile_verifiedTarget_e2e_sound_with_pass
 #trjitt_verify_axioms Trjitt.EndToEnd.cic_fun_compile_verifiedTarget_e2e_sound_with_pass
+#trjitt_verify_axioms Trjitt.EndToEnd.cabi_verifyAndCompilePacked_verifiedTarget_e2e_sound
+#trjitt_verify_axioms Trjitt.EndToEnd.cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
+#trjitt_verify_axioms Trjitt.EndToEnd.cabi_compileElfCAbi_verifiedTarget_e2e_sound
 #trjitt_verify_axioms Trjitt.EndToEnd.wx_and_icache_safety_laws
 #trjitt_verify_axioms Trjitt.EndToEnd.nonvacuity_sbpf_e2e_witness
 #trjitt_verify_axioms Trjitt.EndToEnd.nonvacuity_lcnf_e2e_witness
@@ -304,7 +313,7 @@ private def parseRunElfArgs (args : List String) : Except String RunElfOpts := d
 private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) : IO Unit := do
   let bName := match backend? with | some b => b.name | none => "ir-only"
   IO.println s!"trjitt v0.4.0 — verified Solana sBPF v0..v3 JIT over LNSym ARMv8-A & ZellicX86 (host: {archName arch}, backend: {bName})"
-  IO.println "  [AxiomGate] 51/51 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
+  IO.println "  [AxiomGate] 60/60 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
   let ctxSz ← leanSvmCtxSize
   if ctxSz != 0xCC0 then
     throw <| IO.userError s!"LeanSvmJitContext C sizeof mismatch: got {ctxSz}, expected 0xCC0 (3264)"

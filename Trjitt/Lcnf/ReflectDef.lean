@@ -1914,13 +1914,15 @@ theorem reflectDef_nonVacuous_witness :
     refine ⟨{ mem0 with input := { mem0.input with data := writeBytesLE mem0.input.data 0 .b8 25 } }, ?_, ?_⟩
     · have hoff : mem0.input.offsetOf 0x400000000 8 = some 0 := by decide
       have hst : mem0.stack.offsetOf 0x400000000 8 = none := by decide
-      simp [GuestMem.store, MemWidth.bytes, hst, hoff, mem0, inReg]
+      dsimp only [GuestMem.store]
+      simp [MemWidth.bytes, hst, hoff, mem0, inReg]
     · decide
   have hst2 : ∃ m2, mem0.store .b8 0x400000000 40 = some m2 ∧ m2.load .b8 0x400000000 = some 40 := by
     refine ⟨{ mem0 with input := { mem0.input with data := writeBytesLE mem0.input.data 0 .b8 40 } }, ?_, ?_⟩
     · have hoff : mem0.input.offsetOf 0x400000000 8 = some 0 := by decide
       have hst : mem0.stack.offsetOf 0x400000000 8 = none := by decide
-      simp [GuestMem.store, MemWidth.bytes, hst, hoff, mem0, inReg]
+      dsimp only [GuestMem.store]
+      simp [MemWidth.bytes, hst, hoff, mem0, inReg]
     · decide
   rcases hst1 with ⟨m1, hm1s, hm1l⟩
   rcases hst2 with ⟨m2, hm2s, hm2l⟩

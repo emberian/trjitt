@@ -47,6 +47,10 @@ theorem regOf_val (r : ZellicX86.Reg) : regOf r.val = r := by
 theorem regOf_lt {n : Nat} (hn : n < 16) : (regOf n).val = n := by
   simp [regOf, Nat.mod_eq_of_lt hn]
 
+theorem regOf_0 : regOf 0 = ⟨0, by omega⟩ := rfl
+theorem regOf_1 : regOf 1 = ⟨1, by omega⟩ := rfl
+theorem regOf_2 : regOf 2 = ⟨2, by omega⟩ := rfl
+
 theorem gprs_get_set_self (g : Gprs) (r : ZellicX86.Reg) (v : BitVec 64) :
     (g.set r v).get r = v := by
   rcases r with ⟨r, hr⟩
@@ -468,6 +472,14 @@ inductive ReqAll {α : Type} (P : α → Prop) : Req α → Prop where
   | pure {a : α} : P a → ReqAll P (.pure a)
   | ask {r : Request} {k : r.Answer → Req α} :
       (∀ ans : r.Answer, ReqAll P (k ans)) → ReqAll P (.ask r k)
+
+theorem ReqAll_pure_iff {α : Type} {P : α → Prop} {a : α} :
+    ReqAll P (.pure a) ↔ P a :=
+  ⟨fun h => by cases h with | pure hp => exact hp, fun hp => .pure hp⟩
+
+theorem ReqAll_ask_iff {α : Type} {P : α → Prop} {r : Request} {k : r.Answer → Req α} :
+    ReqAll P (.ask r k) ↔ ∀ ans : r.Answer, ReqAll P (k ans) :=
+  ⟨fun h => by cases h with | ask hk => exact hk, fun hk => .ask hk⟩
 
 theorem ReqAll.runStream {α : Type} {P : α → Prop} {req : Req α}
     (h : ReqAll P req) (o : Oracle) (t : Nat) :
@@ -1052,16 +1064,18 @@ def runTrjittX86Req : TacticM Unit := do
       ZellicX86.Prog.readReg, ZellicX86.Prog.writeReg, ZellicX86.Prog.readFlags,
       ZellicX86.Prog.writeFlags, ZellicX86.Prog.readRip, ZellicX86.Prog.writeRip,
       ZellicX86.Prog.undefined, ZellicX86.Prog.undefinedBit,
-      ZellicX86.Prog.bind, ZellicX86.Prog.run,
+      ZellicX86.Prog.bind, ZellicX86.Prog.run, ZellicX86.Op.Ret,
       ZellicX86.State.modCpu,
       Bind.bind, Pure.pure, Monad.toBind,
       ZellicX86.Req.bind, ZellicX86.Req.request,
-      regOf_val, regOf_lt, gprs_get_set_self, gprs_set_set_self,
+      ReqAll_pure_iff, ReqAll_ask_iff,
+      regOf_val, regOf_lt, regOf_0, regOf_1, regOf_2, gprs_get_set_self, gprs_set_set_self,
       addr_add_zero, addr_add_add,
       true_or, or_true, false_or, or_false, true_and, and_true, false_and, and_false,
       not_true_eq_false, not_false_eq_true,
       Bool.false_eq_true, Bool.true_eq_false, ↓reduceIte,
       trjitt_x86_simp]))
+  try evalTactic (← `(tactic| repeat intro)) catch _ => pure ()
   peelReqAllLoop 16
 
 /-- `trjitt_x86_req`: MetaM symbolic peeler for `ReqAll` over `ZellicX86.Prog.run`. -/

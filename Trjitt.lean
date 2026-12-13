@@ -16,3 +16,5 @@ import Trjitt.NativeExec
 import Trjitt.Cfg.MultiBlock
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd
+import Trjitt.DiffFuzz
+import Trjitt.Bench

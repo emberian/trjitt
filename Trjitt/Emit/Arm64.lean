@@ -2134,7 +2134,7 @@ def emitFusedBranchAt (ver : Sbpf.Version) (fb : Trjitt.Pass.Ir.FusedBranch)
     pre ++ emitCondJump64 cond xTmp2 (sbpfGpr rhs2.toNat) tgt fall (curOff + pre.length)
 
 /-- Check whether a `checkedWindow` body matches `(base, minOff, span, wr)`. -/
-private def winBodyInSpan (body : Trjitt.Pass.Ir.FastMemOp)
+def winBodyInSpan (body : Trjitt.Pass.Ir.FastMemOp)
     (base : Sbpf.Reg) (minOff : Int) (span : Nat) (wr : Bool) : Bool :=
   match body with
   | .load w _ b off =>
@@ -4006,6 +4006,39 @@ def emitBasicBlockSplit (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
 
 /-! #### Single-Branch Window-Span Versioning + 128-bit `LDP`/`STP` Pair Fusion for `IrProg` -/
 
+/-! #### Offset-threaded word sequences
+
+The split block emitter concatenates per-item word lists while threading the running word offset
+(each item's PC-relative displacements depend on where it lands). `emitSeq`/`emitSeqPcs`/
+`emitSeq2` are that concatenation; their lengths are sums of the item lengths, which is what lets
+the layout measure a block without emitting it. -/
+
+/-- Append `f a cur` for each `a`, threading the word offset `cur`. -/
+def emitSeq {α : Type} (f : α → Nat → List (BitVec 32)) :
+    List α → Nat → Array (BitVec 32) → Array (BitVec 32) × Nat
+  | [], cur, acc => (acc, cur)
+  | a :: as, cur, acc =>
+    let w := f a cur
+    emitSeq f as (cur + w.length) (pushWords acc w)
+
+/-- `emitSeq`, also recording `(key a, offset of a)` for each item. -/
+def emitSeqPcs {α : Type} (key : α → Nat) (f : α → Nat → List (BitVec 32)) :
+    List α → Nat → Array (BitVec 32) → Array (Nat × Nat) →
+      Array (BitVec 32) × Nat × Array (Nat × Nat)
+  | [], cur, acc, pcs => (acc, cur, pcs)
+  | a :: as, cur, acc, pcs =>
+    let w := f a cur
+    emitSeqPcs key f as (cur + w.length) (pushWords acc w) (pcs.push (key a, cur))
+
+/-- Two interleaved offset-threaded sequences (hot and cold words of each item). -/
+def emitSeq2 {α : Type} (f : α → Nat → Nat → List (BitVec 32) × List (BitVec 32)) :
+    List α → Nat → Nat → Array (BitVec 32) → Array (BitVec 32) →
+      Array (BitVec 32) × Array (BitVec 32) × Nat × Nat
+  | [], h, c, hAcc, cAcc => (hAcc, cAcc, h, c)
+  | a :: as, h, c, hAcc, cAcc =>
+    let (hw, cw) := f a h c
+    emitSeq2 f as (h + hw.length) (c + cw.length) (pushWords hAcc hw) (pushWords cAcc cw)
+
 /-- A single verified in-window fast memory access (offset relative to active window base). -/
 inductive FastMemAccess where
   | load     (w : Sbpf.MemWidth) (dst : Sbpf.Reg) (delta : Nat)
@@ -4077,14 +4110,10 @@ def emitRawMemSlow (ver : Sbpf.Version) (raw : RawMemOp)
       emitMovImm64 xTmp2 (Sbpf.sext32To64 imm) ++ emitHostStore w xTmp2 xTmp1 0
 
 def emitSlowRunWords (ver : Sbpf.Version) (items : List (Nat × FastMemAccess × RawMemOp))
-    (startOff : Nat) (accStubOffs : Array Nat) : List (BitVec 32) := Id.run do
-  let mut words : Array (BitVec 32) := Array.emptyWithCapacity (items.length * 4)
-  let mut cur := startOff
-  for (idx, _, raw) in items do
-    let w := emitRawMemSlow ver raw cur accStubOffs[idx]!
-    words := pushWords words w
-    cur := cur + w.length
-  return words.toList
+    (startOff : Nat) (accStubOffs : Array Nat) : List (BitVec 32) :=
+  (emitSeq (fun (item : Nat × FastMemAccess × RawMemOp) cur =>
+      emitRawMemSlow ver item.2.2 cur accStubOffs[item.1]!)
+    items startOff (Array.emptyWithCapacity (items.length * 4))).1.toList
 
 private def winBodyKills (body : Trjitt.Pass.Ir.FastMemOp) (reg : Sbpf.Reg) : Bool :=
   match body with
@@ -4502,39 +4531,6 @@ def chunkIrOps (ver : Sbpf.Version) (allowDeadTemp : Bool)
       out := out.push (.single i pc op)
       i := i + 1
   return out
-
-/-! #### Offset-threaded word sequences
-
-The split block emitter concatenates per-item word lists while threading the running word offset
-(each item's PC-relative displacements depend on where it lands). `emitSeq`/`emitSeqPcs`/
-`emitSeq2` are that concatenation; their lengths are sums of the item lengths, which is what lets
-the layout measure a block without emitting it. -/
-
-/-- Append `f a cur` for each `a`, threading the word offset `cur`. -/
-def emitSeq {α : Type} (f : α → Nat → List (BitVec 32)) :
-    List α → Nat → Array (BitVec 32) → Array (BitVec 32) × Nat
-  | [], cur, acc => (acc, cur)
-  | a :: as, cur, acc =>
-    let w := f a cur
-    emitSeq f as (cur + w.length) (pushWords acc w)
-
-/-- `emitSeq`, also recording `(key a, offset of a)` for each item. -/
-def emitSeqPcs {α : Type} (key : α → Nat) (f : α → Nat → List (BitVec 32)) :
-    List α → Nat → Array (BitVec 32) → Array (Nat × Nat) →
-      Array (BitVec 32) × Nat × Array (Nat × Nat)
-  | [], cur, acc, pcs => (acc, cur, pcs)
-  | a :: as, cur, acc, pcs =>
-    let w := f a cur
-    emitSeqPcs key f as (cur + w.length) (pushWords acc w) (pcs.push (key a, cur))
-
-/-- Two interleaved offset-threaded sequences (hot and cold words of each item). -/
-def emitSeq2 {α : Type} (f : α → Nat → Nat → List (BitVec 32) × List (BitVec 32)) :
-    List α → Nat → Nat → Array (BitVec 32) → Array (BitVec 32) →
-      Array (BitVec 32) × Array (BitVec 32) × Nat × Nat
-  | [], h, c, hAcc, cAcc => (hAcc, cAcc, h, c)
-  | a :: as, h, c, hAcc, cAcc =>
-    let (hw, cw) := f a h c
-    emitSeq2 f as (h + hw.length) (c + cw.length) (pushWords hAcc hw) (pushWords cAcc cw)
 
 /-- Live `(xWin, xSWin)` window spans entering each op of a block. -/
 def irBlockWinStates (opsArr : Array (Nat × Trjitt.Pass.Ir.IrOp))

@@ -203,12 +203,19 @@ private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputByte
       throw <| IO.userError s!"{sourceLabel}: native {backend.name} opt-ir-jit mismatch (native exit={resIr.exitCode} cu={resIr.cuLeft} r0={resIr.regs[0]!} vs ref exit={refCode.toUInt32} cu={refVm.cu} r0={refVm.getReg 0})!"
 
     let iters := if benchIters == 0 then 10000 else benchIters
+    -- Reset only regions the program can write (always all of them when it has syscalls), so
+    -- read-only regions add no per-iteration `memcpy` to the timed numerator.
+    let dirtyMask := progDirtyRegionMask prog initVm
+    if ((dirtyMask &&& 1) == 0 && refVm.mem.stack.data != initVm.mem.stack.data) ||
+       ((dirtyMask &&& 2) == 0 && refVm.mem.heap.data != initVm.mem.heap.data) ||
+       ((dirtyMask &&& 4) == 0 && refVm.mem.input.data != initVm.mem.input.data) then
+      throw <| IO.userError s!"{sourceLabel}: dirty-region mask {dirtyMask} misses a region the program wrote"
     let timedSbpf ← execNativeSvm codeSbpf 0 initVm.regs initVm.cu
       initVm.mem.rodata.data roVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data
-      enableSyscalls iters
+      enableSyscalls iters (dirtyMask := dirtyMask)
     let timedIr ← execNativeSvm codeIr 0 initVm.regs initVm.cu
       initVm.mem.rodata.data roVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data
-      enableSyscalls iters
+      enableSyscalls iters (dirtyMask := dirtyMask)
     let totalCu := cuUsed * iters
     let nsPerCuSbpf := formatFixed3 timedSbpf.elapsedNs.toNat totalCu
     let nsPerCuIr := formatFixed3 timedIr.elapsedNs.toNat totalCu

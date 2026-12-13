@@ -14,6 +14,8 @@ open Trjitt.NativeExec
 #trjitt_verify_axioms Trjitt.Pass.Ir.liftSbpf_exact
 #trjitt_verify_axioms Trjitt.Pass.WindowedRce.windowedRce_sound
 #trjitt_verify_axioms Trjitt.Pass.DynamicFrame.dynamicFrame_sound
+#trjitt_verify_axioms Trjitt.Pass.Peephole.peephole_sound
+#trjitt_verify_axioms Trjitt.Pass.Pipeline.optimizeSbpf_sound
 
 /-- Assemble little-endian 32-bit words into a `ByteArray`. -/
 private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do

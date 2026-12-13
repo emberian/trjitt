@@ -9,5 +9,7 @@ import Trjitt.Pass.Ir
 import Trjitt.Tactics.PassSim
 import Trjitt.Pass.WindowedRce
 import Trjitt.Pass.DynamicFrame
+import Trjitt.Pass.Peephole
+import Trjitt.Pass.Pipeline
 import Trjitt.Tactics.Core
 import Trjitt.NativeExec

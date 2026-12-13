@@ -1,4 +1,5 @@
 import Trjitt
+import Trjitt.MainnetBench
 
 open Trjitt.Sbpf
 open Trjitt.SvmSyscalls
@@ -366,6 +367,10 @@ def main (args : List String) : IO Unit := do
           | some p => IO.FS.readBinFile p
           | none   => pure opts.inputHex
         runElfBytes path bytes inp opts.cuLimit opts.iters backend? opts.enableSyscalls
+  | "bench-mainnet" :: rest =>
+    let code ← Trjitt.MainnetBench.runBenchMainnet rest
+    if code != 0 then
+      throw <| IO.userError s!"bench-mainnet: {code} failure class(es); see report above"
   | "--help" :: _ | "-h" :: _ | "help" :: _ =>
     IO.println "trjitt — formally verified Solana sBPF v0..v3 JIT compiler"
     IO.println "Commands:"
@@ -378,5 +383,9 @@ def main (args : List String) : IO Unit := do
     IO.println "    --no-syscalls       Disable built-in Solana syscall trampoline"
     IO.println "    --cu <limit>        Compute-unit budget (default: 200000)"
     IO.println "    --iters <n>         Native timing iterations (default: 10000)"
+    IO.println "  trjitt bench-mainnet <dir> [opts]            Parse, verify, optimize & native-compile every *.so in <dir>"
+    IO.println "    --exec              Also run live differential execution (interp vs native JIT)"
+    IO.println "    --only <file.so>    Restrict to the named file (repeatable)"
+    IO.println "    --md <path>         Also write the markdown report to <path>"
   | cmd :: _ =>
     throw <| IO.userError s!"unknown command `{cmd}` (run with `--help` for usage)"

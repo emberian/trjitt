@@ -986,6 +986,175 @@ theorem x86_callRel32_ret_roundtrip_sound
   rw [hrun2]
   exact ReqAll.pure ⟨_, rfl, h1_na, h1_pkru, rfl, h1_tf, h1_ac, h1_gpr_restore, h1_map, h1_codeAll⟩
 
+/-! ### Concrete `ZellicX86` Non-Vacuity Witness -/
+
+private def witnessX86Features : Features := default
+
+private def witnessX86Profile : Profile :=
+  { vendor := .intel
+    feat := witnessX86Features
+    aux := ⟨0, 0, 0⟩
+    cpus := 1
+    cpuid := fun _ _ _ => ⟨0, 0, 0, 0⟩
+    xcr0 := none
+    mxcsrMask := 0
+    tscAux := fun _ => 0
+    fdpExcptnOnly := false
+    fcsDeprecated := false
+    amdErrPtrs := false
+    linux := { vdsoData := fun _ => false, vdsoText := [], compatBrk := false } }
+
+private def witnessCodeBytes : List Byte :=
+  mov64rm ⟨0, by decide⟩ ⟨12, by decide⟩ 0 ++
+  mov64mr ⟨12, by decide⟩ 0 ⟨0, by decide⟩ ++
+  callRel32 0 ++
+  ret
+
+private def witnessCodeFrame : Frame :=
+  fun o => witnessCodeBytes.getD o.toNat 0
+
+private def witnessX86Mem : Memory :=
+  { map := fun p =>
+      some { prot := ⟨true, true, true⟩, backing := p.toNat, pkey := 0,
+             special := false, origin := none, area := p.toNat,
+             maxProt := ⟨true, true, true⟩, growsDown := false }
+    backings := fun i =>
+      if i = 0x100 then .priv witnessCodeFrame else .priv zeroFrame
+    files := { page := fun _ => zeroFrame, size := fun _ => 0, denyWrite := fun _ => false, regular := fun _ => false }
+    growsDown := []
+    fresh := 0
+    cover := [(0, 2 ^ 52)]
+    covers := fun p _ => by
+      simp only [inRuns, List.any_cons, List.any_nil, Bool.or_false, decide_eq_true_eq]
+      exact ⟨Nat.zero_le _, by simpa using p.isLt⟩ }
+
+private def witnessX86State : State :=
+  { proc :=
+      { mm := { mem := witnessX86Mem, brkMin := 0, brk := 0, startBrk := 0, startData := 0, endData := 0 }
+        files := fun _ => none
+        opens := { pos := fun _ => ⟨0, false, 0⟩, next := 0 }
+        sighand := fun _ => { disp := .default, flags := 0, restorer := 0, mask := 0 }
+        signal := { pending := [], rlimits := fun _ => ⟨0, 0⟩, unkillable := false }
+        fdMax := 64 }
+    cpu :=
+      { gpr := { rax := 0, rcx := 0, rdx := 0, rbx := 0,
+                 rsp := Addr.add witnessArena.spBase witnessArena.spSize,
+                 rbp := 0, rsi := 0, rdi := 0,
+                 r8 := 0, r9 := 0, r10 := 0, r11 := 0,
+                 r12 := witnessArena.stackPtr, r13 := 0, r14 := 0, r15 := 0 }
+        rip := witnessArena.codeBase
+        rflags := { cf := false, pf := false, af := false, zf := false, sf := false,
+                    tf := false, if_ := true, df := false, of := false, iopl := 0,
+                    nt := false, rf := false, vm := false, ac := false, vif := false,
+                    vip := false, id := false }
+        seg := ⟨0, 0, 0, 0, 0, 0, 0, 0⟩
+        x87 := ⟨fun _ => 0, 0, 0, 0, 0, 0, 0⟩
+        vec := ⟨fun _ => 0, fun _ => 0, 0⟩
+        pkru := 0 }
+    thread :=
+      { tid := 1, sigmask := 0, pending := [], altStack := AltStack.disabled,
+        rseq := none, clearChildTid := 0, robustList := 0,
+        cpuidFaults := false, tscFaults := false, shstk := none, uid := 0 } }
+
+/-- **Concrete `ZellicX86` Non-Vacuity Witness (`memAndCallSim_zellicX86_nonVacuous_witness`):**
+Proves that ALL hypotheses of `emitFastWindowedLoad64_zellicX86_sound`,
+`emitFastWindowedStore64_zellicX86_sound`, and `x86_callRel32_ret_roundtrip_sound` are jointly
+satisfiable over unmodified `ZellicX86.State` and `witnessArena`! -/
+theorem memAndCallSim_zellicX86_nonVacuous_witness :
+    ∃ (prof : Profile) (arena : NativeArena) (vm : Sbpf.VmState) (lw : LiveWindow) (s : State) (codeBs : List Byte),
+      NativeArenaDisjoint arena ∧
+      WinValid vm lw ∧
+      X86PrivNoAlias s.proc.mm.mem ∧
+      X86GuestMemMapped arena vm.mem s.proc.mm.mem ∧
+      X86SpanPerm prof.feat s (arena.regionSpan lw.region) .read ∧
+      X86SpanPerm prof.feat s (arena.regionSpan lw.region) .write ∧
+      X86SpanPerm prof.feat s arena.hostSpSpan .write ∧
+      X86SpanPerm prof.feat s arena.hostSpSpan .read ∧
+      s.thread.shstk = none ∧
+      s.cpu.rflags.tf = false ∧
+      s.cpu.rflags.ac = false ∧
+      codeBs.length ≤ arena.codeBytes ∧
+      BytesAt prof.feat s arena.codeBase codeBs := by
+  have hna : X86PrivNoAlias witnessX86Mem := by
+    refine ⟨fun p m hm => ?_, fun p1 p2 m1 m2 h1 h2 heq => ?_⟩
+    · simp only [witnessX86Mem, Option.some.injEq] at hm
+      subst hm
+      dsimp only [witnessX86Mem]
+      split
+      · exact ⟨witnessCodeFrame, rfl⟩
+      · exact ⟨zeroFrame, rfl⟩
+    · simp only [witnessX86Mem, Option.some.injEq] at h1 h2
+      subst h1; subst h2
+      exact BitVec.eq_of_toNat_eq heq
+  have hchk_none : ∀ acc a, witnessX86Mem.check witnessX86Features 0 acc a = none := by
+    intro acc a
+    unfold Memory.check Memory.check.rest Mapping.allows
+    dsimp only [witnessX86Mem, witnessX86Features]
+    by_cases h100 : (pageOf a).toNat = 0x100
+    · simp only [h100, ↓reduceIte, Backing.filePage, Backing.noSource, Backing.unpopulated,
+                 Bool.false_and, Bool.false_or, Bool.true_or, Bool.or_true, Bool.not_true]
+      cases acc <;> rfl
+    · simp only [h100, ↓reduceIte, Backing.filePage, Backing.noSource, Backing.unpopulated,
+                 Bool.false_and, Bool.false_or, Bool.true_or, Bool.or_true, Bool.not_true]
+      cases acc <;> rfl
+  have hperm_span : ∀ (sp : HostSpan) (acc : Access), sp.canonicalLa48 →
+      X86SpanPerm witnessX86Profile.feat witnessX86State sp acc := by
+    intro sp acc hcan i hi
+    exact ⟨HostSpan.canonicalLa48_implies_x86_canonical hcan witnessX86Profile.feat.la57 hi, hchk_none acc _⟩
+  have hzero_sync : ∀ (ptr : BitVec 64) (v : UInt64) (len : Nat) (wr : Bool),
+      ptr.toNat + len < la48UserLimit → ptr.toNat / 4096 ≠ 0x100 → len ≤ 4096 → ptr.toNat % 4096 = 0 →
+      X86RegionBytesSynced ptr ⟨v, ByteArray.mk (Array.replicate len 0), wr⟩ witnessX86Mem := by
+    intro ptr v len wr hcan hne hle hmod i hi
+    have hsz : (ByteArray.mk (Array.replicate len 0)).size = len := by simp [ByteArray.size]
+    rw [hsz] at hi
+    have hbyte0 : ((ByteArray.mk (Array.replicate len 0)).get! i).toBitVec = 0#8 := by
+      simp [ByteArray.get!, Array.getElem!_eq_getD, hi]
+    rw [hbyte0]
+    have hpg : (pageOf (Addr.add ptr i)).toNat = ptr.toNat / 4096 := by
+      unfold la48UserLimit at hcan
+      unfold pageOf Addr.add
+      simp only [BitVec.extractLsb', BitVec.toNat_ofNat, BitVec.toNat_add, Nat.shiftRight_eq_div_pow]
+      omega
+    unfold Memory.readByte
+    dsimp only [witnessX86Mem]
+    rw [hpg]
+    simp [hne, Backing.frame, zeroFrame]
+  have hmap : X86GuestMemMapped witnessArena witnessVm.mem witnessX86State.proc.mm.mem := by
+    have hro := hzero_sync witnessArena.rodataPtr 0x100000000 64 false (by decide) (by decide) (by decide) (by decide)
+    have hst := hzero_sync witnessArena.stackPtr 0x200000000 4096 true (by decide) (by decide) (by decide) (by decide)
+    have hhp := hzero_sync witnessArena.heapPtr 0x300000000 4096 true (by decide) (by decide) (by decide) (by decide)
+    have hin := hzero_sync witnessArena.inputPtr 0x400000000 4096 true (by decide) (by decide) (by decide) (by decide)
+    exact ⟨by simp [witnessVm, witnessArena, ByteArray.size], rfl, hro,
+           by simp [witnessVm, witnessArena, ByteArray.size], rfl, hst,
+           by simp [witnessVm, witnessArena, ByteArray.size], rfl, hhp,
+           by simp [witnessVm, witnessArena, ByteArray.size], rfl, hin⟩
+  have hcodeLen : witnessCodeBytes.length ≤ witnessArena.codeBytes := by decide
+  have hcodeAt : BytesAt witnessX86Profile.feat witnessX86State witnessArena.codeBase witnessCodeBytes := by
+    intro i hi
+    have hlt4096 : i < 4096 := Nat.lt_of_lt_of_le hi hcodeLen
+    have hcan := HostSpan.canonicalLa48_implies_x86_canonical witnessArena_disjoint.code_canonical witnessX86Profile.feat.la57 hlt4096
+    refine ⟨hcan, by change (witnessX86Mem.check witnessX86Features 0 .fetch _).isNone = true; rw [hchk_none]; rfl, ?_⟩
+    have hpg : (pageOf (Addr.add witnessArena.codeBase i)).toNat = 0x100 := by
+      unfold pageOf Addr.add witnessArena
+      simp only [BitVec.extractLsb', BitVec.toNat_ofNat, BitVec.toNat_add, Nat.shiftRight_eq_div_pow]
+      omega
+    have hoff : (pageOffset (Addr.add witnessArena.codeBase i)).toNat = i := by
+      unfold pageOffset Addr.add witnessArena
+      simp only [BitVec.extractLsb', BitVec.toNat_ofNat, BitVec.toNat_add, Nat.shiftRight_eq_div_pow]
+      omega
+    unfold Memory.readByte
+    dsimp only [witnessX86State, witnessX86Mem]
+    rw [hpg]
+    simp only [↓reduceIte, Backing.frame, witnessCodeFrame, hoff, List.getD_eq_getElem?_getD,
+               List.getElem?_eq_getElem hi, Option.getD_some]
+  exact ⟨witnessX86Profile, witnessArena, witnessVm, witnessWin, witnessX86State, witnessCodeBytes,
+         witnessArena_disjoint, witnessWin_valid, hna, hmap,
+         hperm_span _ .read (witnessArena_disjoint.region_canonical .stack),
+         hperm_span _ .write (witnessArena_disjoint.region_canonical .stack),
+         hperm_span _ .write witnessArena_disjoint.hostSp_canonical,
+         hperm_span _ .read witnessArena_disjoint.hostSp_canonical,
+         rfl, rfl, rfl, hcodeLen, hcodeAt⟩
+
 end ZellicX86SimTheorems
 
 end Trjitt.Emit.MemAndCallSim

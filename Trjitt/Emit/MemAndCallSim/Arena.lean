@@ -677,6 +677,87 @@ theorem memRegion_offsetOf_bounds {r : Sbpf.MemRegion} {vaddr len : UInt64} {off
     · cases h
   · cases h
 
+/-! ### Concrete Non-Vacuity Arena, VM & `LiveWindow` Witness (`0 sorry`, `0 bv_decide`) -/
+
+/-- Concrete 7-span canonical LA48 `NativeArena` witnessing `NativeArenaDisjoint` + 64-frame host stack. -/
+def witnessArena : NativeArena :=
+  { codeBase  := 0x00100000#64
+    codeBytes := 4096
+    ctxBase   := 0x00200000#64
+    spBase    := 0x00300000#64
+    spSize    := 4096
+    rodataPtr := 0x00400000#64
+    rodataLen := 64
+    stackPtr  := 0x00500000#64
+    stackLen  := 4096
+    heapPtr   := 0x00600000#64
+    heapLen   := 4096
+    inputPtr  := 0x00700000#64
+    inputLen  := 4096 }
+
+/-- Concrete `Sbpf.VmState` with standard Solana virtual addresses (`0x1_0000_0000`..`0x4_0000_0000`)
+and zero-initialized guest memory matching `witnessArena`. -/
+def witnessVm : Sbpf.VmState :=
+  { pc := 0
+    regs := #[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x200000000]
+    mem :=
+      { rodata := ⟨0x100000000, ByteArray.mk (Array.replicate 64 0), false⟩
+        stack  := ⟨0x200000000, ByteArray.mk (Array.replicate 4096 0), true⟩
+        heap   := ⟨0x300000000, ByteArray.mk (Array.replicate 4096 0), true⟩
+        input  := ⟨0x400000000, ByteArray.mk (Array.replicate 4096 0), true⟩ }
+    frames := #[]
+    cu := 100000 }
+
+/-- Concrete writable stack `LiveWindow` valid over `witnessVm`. -/
+def witnessWin : LiveWindow :=
+  { region := .stack, baseReg := 10, baseVal := 0x200000000, minOff := 0, span := 64, hostOff := 0, writable := true }
+
+theorem witnessArena_disjoint : NativeArenaDisjoint witnessArena := by
+  refine ⟨fun i hi => ?_, fun i j hi hj hne => ?_⟩
+  · match i with
+    | 0 | 1 | 2 | 3 | 4 | 5 | 6 =>
+      simp only [NativeArena.allSpans, witnessArena, NativeArena.codeSpan, NativeArena.ctxSpan,
+                 NativeArena.hostSpSpan, NativeArena.rodataSpan, NativeArena.stackSpan,
+                 NativeArena.heapSpan, NativeArena.inputSpan,
+                 List.getElem_cons_zero, List.getElem_cons_succ, HostSpan.canonicalLa48, la48UserLimit]
+      decide
+    | _ + 7 => simp [NativeArena.allSpans_length] at hi; omega
+  · match i, j with
+    | 0, 0 | 1, 1 | 2, 2 | 3, 3 | 4, 4 | 5, 5 | 6, 6 => exact absurd rfl hne
+    | 0, 1 | 0, 2 | 0, 3 | 0, 4 | 0, 5 | 0, 6
+    | 1, 0 | 1, 2 | 1, 3 | 1, 4 | 1, 5 | 1, 6
+    | 2, 0 | 2, 1 | 2, 3 | 2, 4 | 2, 5 | 2, 6
+    | 3, 0 | 3, 1 | 3, 2 | 3, 4 | 3, 5 | 3, 6
+    | 4, 0 | 4, 1 | 4, 2 | 4, 3 | 4, 5 | 4, 6
+    | 5, 0 | 5, 1 | 5, 2 | 5, 3 | 5, 4 | 5, 6
+    | 6, 0 | 6, 1 | 6, 2 | 6, 3 | 6, 4 | 6, 5 =>
+      simp only [NativeArena.allSpans, witnessArena, NativeArena.codeSpan, NativeArena.ctxSpan,
+                 NativeArena.hostSpSpan, NativeArena.rodataSpan, NativeArena.stackSpan,
+                 NativeArena.heapSpan, NativeArena.inputSpan,
+                 List.getElem_cons_zero, List.getElem_cons_succ, HostSpan.disjoint]
+      decide
+    | _ + 7, _ => simp [NativeArena.allSpans_length] at hi; omega
+    | _, _ + 7 => simp [NativeArena.allSpans_length] at hj; omega
+
+theorem witnessWin_valid : WinValid witnessVm witnessWin := by
+  refine ⟨rfl, by decide, by decide, ?_, fun _ => ⟨rfl, by decide⟩, trivial⟩
+  show (witnessVm.mem.stack).offsetOf (0x200000000 + sextInt64 0) (UInt64.ofNat 64) = some 0
+  unfold MemRegion.offsetOf witnessVm
+  have hsz : (ByteArray.mk (Array.replicate 4096 0)).size = 4096 := by simp [ByteArray.size]
+  simp only [hsz]
+  decide
+
+/-- **Concrete Non-Vacuity Witness (`nativeArenaDisjoint_nonVacuous_witness`):**
+Proves `NativeArenaDisjoint`, `64 * 48 ≤ spSize`, 16-byte aligned `spTop`, and `WinValid` are
+jointly satisfiable by a concrete canonical LA48 arena and sBPF VM state! -/
+theorem nativeArenaDisjoint_nonVacuous_witness :
+    ∃ (arena : NativeArena) (vm : Sbpf.VmState) (lw : LiveWindow),
+      NativeArenaDisjoint arena ∧
+      64 * 48 ≤ arena.spSize ∧
+      (arena.spBase + BitVec.ofNat 64 arena.spSize).toNat % 16 = 0 ∧
+      WinValid vm lw :=
+  ⟨witnessArena, witnessVm, witnessWin, witnessArena_disjoint, by decide, by decide, witnessWin_valid⟩
+
 end DisjointArena
 
 end Trjitt.Emit.MemAndCallSim

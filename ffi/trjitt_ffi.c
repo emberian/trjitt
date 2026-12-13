@@ -127,6 +127,37 @@ typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
 #define TRJITT_SYS_SOL_MEMMOVE           0x434371f8U
 #define TRJITT_SYS_SOL_MEMSET            0x3770fb22U
 #define TRJITT_SYS_SOL_MEMCMP            0x5fdcde31U
+#define TRJITT_SYS_SOL_GET_CLOCK_SYSVAR  0xd56b5fe9U
+#define TRJITT_SYS_SOL_GET_RENT_SYSVAR   0xbf7188f6U
+#define TRJITT_SYS_SOL_GET_SYSVAR        0x13c1b505U
+
+static const uint8_t TRJITT_SYSVAR_RENT_ID[32] = {
+    0x06, 0xa7, 0xd5, 0x17, 0x19, 0x2c, 0x5c, 0x51,
+    0x21, 0x8c, 0xc9, 0x4c, 0x3d, 0x4a, 0xf1, 0x7f,
+    0x58, 0xda, 0xee, 0x08, 0x9b, 0xa1, 0xfd, 0x44,
+    0xe3, 0xdb, 0xd9, 0x8a, 0x00, 0x00, 0x00, 0x00
+};
+
+static const uint8_t TRJITT_SYSVAR_CLOCK_ID[32] = {
+    0x06, 0xa7, 0xd5, 0x17, 0x18, 0xc7, 0x74, 0xc9,
+    0x28, 0x56, 0x63, 0x98, 0x69, 0x1d, 0x5e, 0xb6,
+    0x8b, 0x5e, 0xb8, 0xa3, 0x9b, 0x4b, 0x6d, 0x5c,
+    0x73, 0x55, 0x5b, 0x21, 0x00, 0x00, 0x00, 0x00
+};
+
+static const uint8_t TRJITT_DEFAULT_RENT_IN_MEM[24] = {
+    0x98, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+    0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+static const uint8_t TRJITT_DEFAULT_CLOCK_BYTES[40] = {
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
 
 #define TRJITT_MM_RODATA_DEFAULT 0x100000000ULL
 #define TRJITT_MM_STACK_START    0x200000000ULL
@@ -328,6 +359,79 @@ static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
         out_res[2] = (uint8_t)((diff_le >> 16) & 0xFFU);
         out_res[3] = (uint8_t)((diff_le >> 24) & 0xFFU);
         ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+
+    case TRJITT_SYS_SOL_GET_RENT_SYSVAR: {
+        if (!trjitt_consume_cu(ctx, 124ULL)) return (int64_t)TRJITT_EXIT_OOC;
+        if (r1 >= TRJITT_MM_INPUT_START || (r1 & 7ULL) != 0ULL) {
+            ctx->exit_code = TRJITT_EXIT_SYSCALL_ABORT;
+            return (int64_t)TRJITT_EXIT_SYSCALL_ABORT;
+        }
+        uint8_t *dst = NULL;
+        if (!trjitt_translate_write(ctx, r1, 24ULL, &dst)) {
+            ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+            return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+        }
+        memcpy(dst, TRJITT_DEFAULT_RENT_IN_MEM, 24);
+        ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+
+    case TRJITT_SYS_SOL_GET_CLOCK_SYSVAR: {
+        if (!trjitt_consume_cu(ctx, 140ULL)) return (int64_t)TRJITT_EXIT_OOC;
+        if (r1 >= TRJITT_MM_INPUT_START || (r1 & 7ULL) != 0ULL) {
+            ctx->exit_code = TRJITT_EXIT_SYSCALL_ABORT;
+            return (int64_t)TRJITT_EXIT_SYSCALL_ABORT;
+        }
+        uint8_t *dst = NULL;
+        if (!trjitt_translate_write(ctx, r1, 40ULL, &dst)) {
+            ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+            return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+        }
+        memcpy(dst, TRJITT_DEFAULT_CLOCK_BYTES, 40);
+        ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+
+    case TRJITT_SYS_SOL_GET_SYSVAR: {
+        if (!trjitt_consume_cu(ctx, 100ULL + trjitt_mem_op_cu_cost(r4))) {
+            return (int64_t)TRJITT_EXIT_OOC;
+        }
+        if (r2 >= TRJITT_MM_INPUT_START) {
+            ctx->exit_code = TRJITT_EXIT_SYSCALL_ABORT;
+            return (int64_t)TRJITT_EXIT_SYSCALL_ABORT;
+        }
+        const uint8_t *id_ptr = NULL;
+        if (!trjitt_translate_read(ctx, r1, 32ULL, &id_ptr)) {
+            ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+            return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+        }
+        uint8_t *dst = NULL;
+        if ((r4 > 0 && !trjitt_translate_write(ctx, r2, r4, &dst)) || (r3 + r4 < r3)) {
+            ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+            return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+        }
+        const uint8_t *whole = NULL;
+        uint64_t whole_len = 0;
+        if (memcmp(id_ptr, TRJITT_SYSVAR_RENT_ID, 32) == 0) {
+            whole = TRJITT_DEFAULT_RENT_IN_MEM;
+            whole_len = 17ULL;
+        } else if (memcmp(id_ptr, TRJITT_SYSVAR_CLOCK_ID, 32) == 0) {
+            whole = TRJITT_DEFAULT_CLOCK_BYTES;
+            whole_len = 40ULL;
+        }
+        if (whole_len == 0) {
+            ctx->regs[0] = 2;
+        } else if (r3 + r4 > whole_len) {
+            ctx->regs[0] = 1;
+        } else {
+            if (r4 > 0) memcpy(dst, whole + r3, (size_t)r4);
+            ctx->regs[0] = 0;
+        }
         ctx->exit_code = TRJITT_EXIT_OK;
         return 0;
     }

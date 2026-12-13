@@ -57,6 +57,48 @@ abbrev SYS_SOL_MEMCPY            : UInt32 := 0x717cc4a3 -- murmur3_32("sol_memcp
 abbrev SYS_SOL_MEMMOVE           : UInt32 := 0x434371f8 -- murmur3_32("sol_memmove_")
 abbrev SYS_SOL_MEMSET            : UInt32 := 0x3770fb22 -- murmur3_32("sol_memset_")
 abbrev SYS_SOL_MEMCMP            : UInt32 := 0x5fdcde31 -- murmur3_32("sol_memcmp_")
+abbrev SYS_SOL_GET_CLOCK_SYSVAR  : UInt32 := 0xd56b5fe9 -- murmur3_32("sol_get_clock_sysvar")
+abbrev SYS_SOL_GET_RENT_SYSVAR   : UInt32 := 0xbf7188f6 -- murmur3_32("sol_get_rent_sysvar")
+abbrev SYS_SOL_GET_SYSVAR        : UInt32 := 0x13c1b505 -- murmur3_32("sol_get_sysvar")
+
+/-- Canonical Solana `SysvarRent111111111111111111111111111111111` pubkey bytes. -/
+def SYSVAR_RENT_ID : ByteArray := ByteArray.mk #[
+  0x06, 0xa7, 0xd5, 0x17, 0x19, 0x2c, 0x5c, 0x51,
+  0x21, 0x8c, 0xc9, 0x4c, 0x3d, 0x4a, 0xf1, 0x7f,
+  0x58, 0xda, 0xee, 0x08, 0x9b, 0xa1, 0xfd, 0x44,
+  0xe3, 0xdb, 0xd9, 0x8a, 0x00, 0x00, 0x00, 0x00
+]
+
+/-- Canonical Solana `SysvarC1ock11111111111111111111111111111111` pubkey bytes. -/
+def SYSVAR_CLOCK_ID : ByteArray := ByteArray.mk #[
+  0x06, 0xa7, 0xd5, 0x17, 0x18, 0xc7, 0x74, 0xc9,
+  0x28, 0x56, 0x63, 0x98, 0x69, 0x1d, 0x5e, 0xb6,
+  0x8b, 0x5e, 0xb8, 0xa3, 0x9b, 0x4b, 0x6d, 0x5c,
+  0x73, 0x55, 0x5b, 0x21, 0x00, 0x00, 0x00, 0x00
+]
+
+/-- Canonical Agave `Rent::default()` serialized (17B: `lamports_per_byte_year=3480`, `exemption_threshold=2.0`, `burn_percent=50`). -/
+def defaultRentSerialized : ByteArray := ByteArray.mk #[
+  0x98, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+  0x32
+]
+
+/-- Canonical Agave `Rent::default()` in-memory `#[repr(C)]` layout (24B = 17B + 7 alignment zero bytes). -/
+def defaultRentInMem : ByteArray := ByteArray.mk #[
+  0x98, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+  0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+]
+
+/-- Deterministic default Clock sysvar (40B: `slot=1`, remaining timestamps/epoch=0). -/
+def defaultClockBytes : ByteArray := ByteArray.mk #[
+  0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+]
 
 theorem builtin_hashes_match_murmur3 :
     SYS_ABORT                 = murmur3_32_str "abort" ∧
@@ -209,6 +251,20 @@ def fillGuestSlice (m : GuestMem) (vaddr len : UInt64) (val : UInt8) : Option Gu
           else none
         | none => none
 
+/-- Check whether `[vaddr, vaddr + len)` lies inside a writable guest region (`stack → input → heap`). -/
+def canWriteGuestSlice (m : GuestMem) (vaddr len : UInt64) : Bool :=
+  if len == 0 then true
+  else
+    match m.stack.offsetOf vaddr len with
+    | some _ => m.stack.writable
+    | none =>
+      match m.input.offsetOf vaddr len with
+      | some _ => m.input.writable
+      | none =>
+        match m.heap.offsetOf vaddr len with
+        | some _ => m.heap.writable
+        | none => false
+
 /-- Lexicographic byte comparison returning first signed byte difference `(s1[i] - s2[i]) : Int32`. -/
 def compareBytesDiff (s1 s2 : ByteArray) (n : Nat) : Int32 :=
   let rec go (idx rem : Nat) : Int32 :=
@@ -293,6 +349,63 @@ theorem memLayoutEq_fillGuestSlice {m m' : GuestMem} {vaddr len : UInt64} {val :
 
 /-! ## 3. Pure Verified Solana Built-In Syscall Handler (`solanaBuiltinSyscallHandler`) -/
 
+def lookupSysvarBytes (idBytes : ByteArray) : ByteArray :=
+  if idBytes == SYSVAR_RENT_ID then defaultRentSerialized
+  else if idBytes == SYSVAR_CLOCK_ID then defaultClockBytes
+  else ByteArray.empty
+
+/-- Pure, total Solana sysvar syscall sub-handler (`sol_get_rent_sysvar`, `sol_get_clock_sysvar`,
+`sol_get_sysvar` for Rent/Clock). Matches `ffi/trjitt_ffi.c` bit-for-bit. -/
+def handleSysvarSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
+  let r1 := st.getReg 1
+  let r2 := st.getReg 2
+  let r3 := st.getReg 3
+  let r4 := st.getReg 4
+  if hash == SYS_SOL_GET_RENT_SYSVAR then
+    match consumeCu st 124 with
+    | none => .halt .outOfCompute { st with cu := -1 }
+    | some st1 =>
+      if r1 ≥ 0x400000000 || (r1 &&& 7) != 0 then
+        .halt .syscallAbort st1
+      else
+        match writeGuestSlice st1.mem r1 defaultRentInMem with
+        | none => .halt .accessViolation st1
+        | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
+  else if hash == SYS_SOL_GET_CLOCK_SYSVAR then
+    match consumeCu st 140 with
+    | none => .halt .outOfCompute { st with cu := -1 }
+    | some st1 =>
+      if r1 ≥ 0x400000000 || (r1 &&& 7) != 0 then
+        .halt .syscallAbort st1
+      else
+        match writeGuestSlice st1.mem r1 defaultClockBytes with
+        | none => .halt .accessViolation st1
+        | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
+  else if hash == SYS_SOL_GET_SYSVAR then
+    match consumeCu st (100 + memOpCuCost r4) with
+    | none => .halt .outOfCompute { st with cu := -1 }
+    | some st1 =>
+      if r2 ≥ 0x400000000 then
+        .halt .syscallAbort st1
+      else
+        match readGuestSlice st1.mem r1 32 with
+        | none => .halt .accessViolation st1
+        | some idBytes =>
+          if !canWriteGuestSlice st1.mem r2 r4 || r3 + r4 < r3 then
+            .halt .accessViolation st1
+          else
+            let whole := lookupSysvarBytes idBytes
+            if whole.size == 0 then
+              .cont (st1.setReg 0 2)
+            else if r3 + r4 > whole.size.toUInt64 then
+              .cont (st1.setReg 0 1)
+            else
+              match writeGuestSlice st1.mem r2 (whole.extract r3.toNat (r3 + r4).toNat) with
+              | none => .halt .accessViolation st1
+              | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
+  else
+    .halt .syscallAbort st
+
 /-- Pure, total Solana SVM built-in syscall handler implementing core runtime syscalls with
 exact Agave 4.x CU charging, overflow-safe slice translation, and non-overlapping `sol_memcpy_`
 enforcement. Matches the native C syscall trampoline in `ffi/trjitt_ffi.c` bit-for-bit. -/
@@ -364,7 +477,7 @@ def solanaBuiltinSyscallHandler : SyscallHandler := fun hash st =>
           | none => .halt .accessViolation st1
           | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else
-    .halt .syscallAbort st
+    handleSysvarSyscall hash st
 
 /-! ## 4. Mechanized Soundness Theorems for `solanaBuiltinSyscallHandler` -/
 
@@ -422,6 +535,137 @@ private theorem guestMem_store_preserves_rodata {m m' : GuestMem} {w : MemWidth}
         · injection h with h; subst h; rfl
         · cases h
       | none => simp [h3] at h
+
+private theorem handleSysvarSyscall_wf : SyscallWf handleSysvarSyscall := by
+  intro hash st st' hwf hsys
+  unfold handleSysvarSyscall at hsys
+  dsimp only at hsys
+  split at hsys
+  · cases hc : consumeCu st 124 with
+    | none => simp only [hc] at hsys; cases hsys
+    | some st1 =>
+      simp only [hc] at hsys
+      split at hsys
+      · cases hsys
+      · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultRentInMem with
+        | none => simp only [hw] at hsys; cases hsys
+        | some mem' =>
+          simp only [hw] at hsys; injection hsys with hsys; subst hsys
+          have h1 := (consumeCu_preserves_regs_mem hc).1
+          exact setReg_preserves_regsWf { st1 with mem := mem' } 0 0 (by unfold RegsWf at hwf ⊢; simpa [h1] using hwf)
+  · split at hsys
+    · cases hc : consumeCu st 140 with
+      | none => simp only [hc] at hsys; cases hsys
+      | some st1 =>
+        simp only [hc] at hsys
+        split at hsys
+        · cases hsys
+        · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultClockBytes with
+          | none => simp only [hw] at hsys; cases hsys
+          | some mem' =>
+            simp only [hw] at hsys; injection hsys with hsys; subst hsys
+            have h1 := (consumeCu_preserves_regs_mem hc).1
+            exact setReg_preserves_regsWf { st1 with mem := mem' } 0 0 (by unfold RegsWf at hwf ⊢; simpa [h1] using hwf)
+    · split at hsys
+      · cases hc : consumeCu st (100 + memOpCuCost (st.getReg 4)) with
+        | none => simp only [hc] at hsys; cases hsys
+        | some st1 =>
+          simp only [hc] at hsys
+          split at hsys
+          · cases hsys
+          · cases hr : readGuestSlice st1.mem (st.getReg 1) 32 with
+            | none => simp only [hr] at hsys; cases hsys
+            | some idBytes =>
+              simp only [hr] at hsys
+              split at hsys
+              · cases hsys
+              · split at hsys
+                · injection hsys with hsys; subst hsys
+                  have h1 := (consumeCu_preserves_regs_mem hc).1
+                  exact setReg_preserves_regsWf st1 0 2 (by unfold RegsWf at hwf ⊢; rw [h1]; exact hwf)
+                · split at hsys
+                  · injection hsys with hsys; subst hsys
+                    have h1 := (consumeCu_preserves_regs_mem hc).1
+                    exact setReg_preserves_regsWf st1 0 1 (by unfold RegsWf at hwf ⊢; rw [h1]; exact hwf)
+                  · cases hw : writeGuestSlice st1.mem (st.getReg 2)
+                      ((lookupSysvarBytes idBytes).extract (st.getReg 3).toNat (st.getReg 3 + st.getReg 4).toNat) with
+                    | none => simp only [hw] at hsys; cases hsys
+                    | some mem' =>
+                      simp only [hw] at hsys; injection hsys with hsys; subst hsys
+                      have h1 := (consumeCu_preserves_regs_mem hc).1
+                      exact setReg_preserves_regsWf { st1 with mem := mem' } 0 0 (by unfold RegsWf at hwf ⊢; simpa [h1] using hwf)
+      · cases hsys
+
+private theorem handleSysvarSyscall_invariants (hash : UInt32) (st st' : VmState)
+    (hsys : handleSysvarSyscall hash st = .cont st') :
+    MemLayoutEq st.mem st'.mem ∧
+    st'.mem.rodata = st.mem.rodata ∧
+    0 ≤ st'.cu.toInt ∧
+    st'.cu.toInt ≤ st.cu.toInt := by
+  have hrefl : MemLayoutEq st.mem st.mem := by simp [MemLayoutEq]
+  unfold handleSysvarSyscall at hsys
+  dsimp only at hsys
+  split at hsys
+  · cases hc : consumeCu st 124 with
+    | none => simp only [hc] at hsys; cases hsys
+    | some st1 =>
+      simp only [hc] at hsys
+      split at hsys
+      · cases hsys
+      · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultRentInMem with
+        | none => simp only [hw] at hsys; cases hsys
+        | some mem' =>
+          simp only [hw] at hsys; injection hsys with hsys; subst hsys
+          obtain ⟨_, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
+          obtain ⟨hlay, hro⟩ := memLayoutEq_writeGuestSlice hw
+          rw [hmem] at hlay hro
+          exact ⟨hlay, hro, hge0, hle⟩
+  · split at hsys
+    · cases hc : consumeCu st 140 with
+      | none => simp only [hc] at hsys; cases hsys
+      | some st1 =>
+        simp only [hc] at hsys
+        split at hsys
+        · cases hsys
+        · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultClockBytes with
+          | none => simp only [hw] at hsys; cases hsys
+          | some mem' =>
+            simp only [hw] at hsys; injection hsys with hsys; subst hsys
+            obtain ⟨_, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
+            obtain ⟨hlay, hro⟩ := memLayoutEq_writeGuestSlice hw
+            rw [hmem] at hlay hro
+            exact ⟨hlay, hro, hge0, hle⟩
+    · split at hsys
+      · cases hc : consumeCu st (100 + memOpCuCost (st.getReg 4)) with
+        | none => simp only [hc] at hsys; cases hsys
+        | some st1 =>
+          simp only [hc] at hsys
+          split at hsys
+          · cases hsys
+          · cases hr : readGuestSlice st1.mem (st.getReg 1) 32 with
+            | none => simp only [hr] at hsys; cases hsys
+            | some idBytes =>
+              simp only [hr] at hsys
+              split at hsys
+              · cases hsys
+              · split at hsys
+                · injection hsys with hsys; subst hsys
+                  obtain ⟨_, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
+                  exact ⟨by simpa [VmState.setReg, hmem] using hrefl, by simp [VmState.setReg, hmem], hge0, hle⟩
+                · split at hsys
+                  · injection hsys with hsys; subst hsys
+                    obtain ⟨_, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
+                    exact ⟨by simpa [VmState.setReg, hmem] using hrefl, by simp [VmState.setReg, hmem], hge0, hle⟩
+                  · cases hw : writeGuestSlice st1.mem (st.getReg 2)
+                      ((lookupSysvarBytes idBytes).extract (st.getReg 3).toNat (st.getReg 3 + st.getReg 4).toNat) with
+                    | none => simp only [hw] at hsys; cases hsys
+                    | some mem' =>
+                      simp only [hw] at hsys; injection hsys with hsys; subst hsys
+                      obtain ⟨_, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
+                      obtain ⟨hlay, hro⟩ := memLayoutEq_writeGuestSlice hw
+                      rw [hmem] at hlay hro
+                      exact ⟨hlay, hro, hge0, hle⟩
+      · cases hsys
 
 /-- **Syscall Well-Formedness Theorem (`solanaBuiltinSyscallHandler_wf`):**
 Every continuing invocation of `solanaBuiltinSyscallHandler` preserves the 11-register sBPF
@@ -514,7 +758,7 @@ theorem solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler :
                           simp only [hs] at hsys; injection hsys with hsys; subst hsys
                           have h1 := (consumeCu_preserves_regs_mem hc).1
                           exact setReg_preserves_regsWf { st1 with mem := mem' } 0 0 (by unfold RegsWf at hwf ⊢; simpa [h1] using hwf)
-                · cases hsys
+                · exact handleSysvarSyscall_wf hash st st' hwf hsys
 
 /-- **Crown Universal Optimizer Soundness for Solana-Syscall Programs (`optimizeSbpf_sound_solanaBuiltin`):**
 For ALL sBPF `v0..v3` programs `prog`, ALL fuel `fuel`, and ALL architectural VM states `st`
@@ -632,7 +876,7 @@ theorem solanaBuiltin_invariants (hash : UInt32) (st st' : VmState)
                           have hro := guestMem_store_preserves_rodata hs
                           rw [hmem] at hlay hro
                           exact ⟨hlay, hro, hge0, hle⟩
-                · cases hsys
+                · exact handleSysvarSyscall_invariants hash st st' hsys
 
 /-- **Overlapping `sol_memcpy_` Abort Soundness (`solanaBuiltin_memcpy_overlap_aborts`):**
 Whenever `len > 0`, `|dst - src| < len`, and sufficient CU remain, `sol_memcpy_` halts with

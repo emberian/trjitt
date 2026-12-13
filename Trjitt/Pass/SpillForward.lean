@@ -13,6 +13,7 @@ import Trjitt.AxiomGate
 import Trjitt.Pass.Ir
 import Trjitt.Pass.Peephole
 import Trjitt.Pass.Pipeline
+import Trjitt.Pass.Contract
 import Trjitt.Pass.SuperInsn
 import Trjitt.Tactics.PassSim
 
@@ -22,6 +23,7 @@ open Trjitt.Sbpf
 open Trjitt.Pass.Ir
 open Trjitt.Pass.Peephole
 open Trjitt.Pass.Pipeline
+open Trjitt.Pass.Contract
 open Trjitt.Pass.SuperInsn
 open Trjitt.Tactics.PassSim
 
@@ -1244,19 +1246,6 @@ theorem GuestMem.maskWidth_of_load {m : GuestMem} {w : MemWidth} {vaddr v : UInt
         | none => simp only [h4] at h; cases h
 
 /-! ## Section 2: `O(N)` Certified CFG Reachability & Single-Predecessor EBB Analysis -/
-
-/-- Well-formedness of a syscall handler for control-flow-aware passes:
-    any continuing syscall preserves the 11-register file, `pc`, and call stack `frames`
-    (satisfied by `defaultSyscallHandler` and all real Solana SVM syscalls). -/
-def SyscallPcWf (sys : SyscallHandler) : Prop :=
-  ∀ hash st st', RegsWf st → sys hash st = .cont st' →
-    RegsWf st' ∧ st'.pc = st.pc ∧ st'.frames = st.frames
-
-theorem defaultSyscallHandler_pcWf : SyscallPcWf defaultSyscallHandler :=
-  fun _ _ _ _ h => nomatch h
-
-theorem SyscallPcWf.toSyscallWf {sys : SyscallHandler} (h : SyscallPcWf sys) : SyscallWf sys :=
-  fun hash st st' hwf hs => (h hash st st' hwf hs).1
 
 /-- Check whether `prog` contains any internal `callImm` instruction (`O(N)` scan). -/
 def progHasCallImm (prog : IrProg) : Bool :=
@@ -7951,5 +7940,15 @@ theorem overwrittenSpill_nonvacuity :
 #trjitt_verify_axioms Trjitt.Pass.SpillForward.defiGuardReload_opt_nonvacuity
 #trjitt_verify_axioms Trjitt.Pass.SpillForward.nopCacheRedundantSubword_nonvacuity
 #trjitt_verify_axioms Trjitt.Pass.SpillForward.overwrittenSpill_nonvacuity
+
+/-! ## Verified pass instance -/
+
+/-- Stack-spill forwarding (control-flow sensitive: sound from entry states). -/
+def _root_.Trjitt.Pass.Contract.VerifiedIrPass.spillForward : VerifiedIrPass where
+  name       := "spillForward"
+  run        := Trjitt.Pass.SpillForward.spillForward
+  entryPc_eq := spillForward_entryPc
+  sound      := fun prog _ hsys fuel st hst =>
+    spillForward_sound prog hsys fuel st hst.regsWf hst.pc hst.frames
 
 end Trjitt.Pass.SpillForward

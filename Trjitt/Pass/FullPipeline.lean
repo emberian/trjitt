@@ -2,7 +2,10 @@
   Trjitt.Pass.FullPipeline
   Unified All-Pass Universal (`∀ prog`) sBPF v0..v3 Optimization & Lowering Stack:
 
-    `liftSbpf >>> peephole >>> normalizeAffineMemOrigins >>> corpusSuperoptPass >>> windowedRce >>> dynamicFrame`
+    `liftSbpf >>> peephole >>> normalizeAffineMemOrigins >>> corpusSuperoptPass >>> windowedRce >>> dynamicFrame >>> spillForward`
+
+  The IR stage is the fold (`VerifiedIrPass.seq`) of the list `fullPasses` of
+  `Contract.VerifiedIrPass` instances; its soundness is the fold's `sound` field.
 
   Composed end-to-end with:
   - Terminal Kops hardware superinstruction formation (`superInsnPass`),
@@ -21,6 +24,7 @@ import Trjitt.Pass.CorpusSuperopt
 import Trjitt.Pass.SuperInsn
 import Trjitt.Pass.SpillForward
 import Trjitt.Pass.SpeculativeTrace
+import Trjitt.Pass.Contract
 import Trjitt.SvmSyscalls
 
 namespace Trjitt.Pass.FullPipeline
@@ -39,333 +43,33 @@ open Trjitt.Pass.SuperInsn (SuperProg SuperOp superInsnPass superInsn_sound Supe
 open Trjitt.Pass.SpillForward (spillForward spillForward_sound spillForward_entryPc
   SpillForwardStats collectSpillForwardStats)
 open Trjitt.Pass.SpeculativeTrace
+open Trjitt.Pass.Contract
 open Trjitt.SvmSyscalls
 
-/-! ## Section 1: Unified Syscall Well-Formedness Contract & Pass Bridges -/
+/-! ## Section 1: The Pipeline as a Fold of Verified Passes
 
-set_option maxRecDepth 8192 in
-/-- **Unified Syscall Well-Formedness (`FullSyscallWf`):**
-    Combines architectural register-file preservation (`SyscallWf`) with program-counter and
-    call-stack preservation across every continuing syscall — the exact contract required to
-    compose control-flow-preserving passes (`normalizeAffineMemOrigins`, `corpusSuperoptPass`)
-    with register-preserving passes (`peephole`, `windowedRce`, `dynamicFrame`, `superInsnPass`,
-    `u128CarryPass`, and arbitrary learned pass schedules). -/
-structure FullSyscallWf (sys : SyscallHandler) : Prop where
-  regsWf : SyscallWf sys
-  pc_frames : ∀ (hash : UInt32) (st st' : VmState),
-    RegsWf st → sys hash st = .cont st' → st'.pc = st.pc ∧ st'.frames = st.frames
+Every pass is a `Contract.VerifiedIrPass`; the pipeline is the list `fullPasses` folded by
+`VerifiedIrPass.seq`. Soundness of the composition is the `sound` field of the fold, so adding a
+pass to the list costs no composition proof. -/
 
-/-- Every `FullSyscallWf` handler satisfies the base `SyscallWf` register-file contract. -/
-theorem FullSyscallWf.toSyscallWf {sys : SyscallHandler} (h : FullSyscallWf sys) : SyscallWf sys :=
-  h.regsWf
+/-- The verified IR passes of the full pipeline, in order. -/
+def fullPasses : List VerifiedIrPass :=
+  [.peephole, .normalizeAffineMemOrigins, .corpusSuperopt, .windowedRce, .dynamicFrame, .spillForward]
 
-/-- Bridge from `FullSyscallWf` to `SpaceAge1Pass.SyscallPcWf`. -/
-theorem FullSyscallWf.toSpaceAgePcWf {sys : SyscallHandler} (h : FullSyscallWf sys) :
-    SpaceAge1Pass.SyscallPcWf sys :=
-  fun hash st st' hwf hs => ⟨h.regsWf hash st st' hwf hs, (h.pc_frames hash st st' hwf hs).1,
-    (h.pc_frames hash st st' hwf hs).2⟩
-
-/-- Bridge from `FullSyscallWf` to `CorpusSuperopt.SyscallPcWf`. -/
-theorem FullSyscallWf.toCorpusPcWf {sys : SyscallHandler} (h : FullSyscallWf sys) :
-    CorpusSuperopt.SyscallPcWf sys :=
-  ⟨h.regsWf, h.pc_frames⟩
-
-/-- Bridge from `FullSyscallWf` to `SpillForward.SyscallPcWf`. -/
-theorem FullSyscallWf.toSpillForwardPcWf {sys : SyscallHandler} (h : FullSyscallWf sys) :
-    SpillForward.SyscallPcWf sys :=
-  fun hash st st' hwf hs => ⟨h.regsWf hash st st' hwf hs, (h.pc_frames hash st st' hwf hs).1,
-    (h.pc_frames hash st st' hwf hs).2⟩
-
-/-- Bridge from `SpaceAge1Pass.SyscallPcWf` to `FullSyscallWf`. -/
-theorem FullSyscallWf.ofSpaceAgePcWf {sys : SyscallHandler} (h : SpaceAge1Pass.SyscallPcWf sys) :
-    FullSyscallWf sys :=
-  ⟨h.toSyscallWf, fun hash st st' hwf hs => ⟨(h hash st st' hwf hs).2.1, (h hash st st' hwf hs).2.2⟩⟩
-
-/-- Bridge from `CorpusSuperopt.SyscallPcWf` to `FullSyscallWf`. -/
-theorem FullSyscallWf.ofCorpusPcWf {sys : SyscallHandler} (h : CorpusSuperopt.SyscallPcWf sys) :
-    FullSyscallWf sys :=
-  ⟨h.toSyscallWf, h.pc_frames⟩
-
-/-- `SpaceAge1Pass.SyscallPcWf` and `CorpusSuperopt.SyscallPcWf` are equivalent. -/
-theorem spaceAgePcWf_iff_corpusPcWf (sys : SyscallHandler) :
-    SpaceAge1Pass.SyscallPcWf sys ↔ CorpusSuperopt.SyscallPcWf sys :=
-  ⟨fun h => (FullSyscallWf.ofSpaceAgePcWf h).toCorpusPcWf,
-   fun h => (FullSyscallWf.ofCorpusPcWf h).toSpaceAgePcWf⟩
-
-/-- The empty `defaultSyscallHandler` (which never returns `.cont`) satisfies `FullSyscallWf`. -/
-theorem defaultSyscallHandler_fullWf : FullSyscallWf defaultSyscallHandler :=
-  ⟨defaultSyscallHandler_wf, fun _ _ _ _ h => nomatch h⟩
-
-private theorem consumeCu_pc_frames {st st1 : VmState} {cost : UInt64}
-    (h : consumeCu st cost = some st1) : st1.pc = st.pc ∧ st1.frames = st.frames := by
-  unfold consumeCu at h
-  split at h
-  · cases h
-  · injection h with h; subst h; exact ⟨rfl, rfl⟩
-
-private theorem handleSysvarSyscall_pc_frames (hash : UInt32) (st st' : VmState)
-    (hsys : handleSysvarSyscall hash st = .cont st') :
-    st'.pc = st.pc ∧ st'.frames = st.frames := by
-  unfold handleSysvarSyscall at hsys
-  dsimp only at hsys
-  split at hsys
-  · cases hc : consumeCu st 124 with
-    | none => simp only [hc] at hsys; cases hsys
-    | some st1 =>
-      simp only [hc] at hsys
-      split at hsys
-      · cases hsys
-      · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultRentInMem with
-        | none => simp only [hw] at hsys; cases hsys
-        | some mem' =>
-          simp only [hw] at hsys; injection hsys with hsys; subst hsys
-          exact consumeCu_pc_frames (st1 := st1) hc
-  · split at hsys
-    · cases hc : consumeCu st 140 with
-      | none => simp only [hc] at hsys; cases hsys
-      | some st1 =>
-        simp only [hc] at hsys
-        split at hsys
-        · cases hsys
-        · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultClockBytes with
-          | none => simp only [hw] at hsys; cases hsys
-          | some mem' =>
-            simp only [hw] at hsys; injection hsys with hsys; subst hsys
-            exact consumeCu_pc_frames (st1 := st1) hc
-    · split at hsys
-      · cases hc : consumeCu st (100 + memOpCuCost (st.getReg 4)) with
-        | none => simp only [hc] at hsys; cases hsys
-        | some st1 =>
-          simp only [hc] at hsys
-          split at hsys
-          · cases hsys
-          · cases hr : readGuestSlice st1.mem (st.getReg 1) 32 with
-            | none => simp only [hr] at hsys; cases hsys
-            | some idBytes =>
-              simp only [hr] at hsys
-              split at hsys
-              · cases hsys
-              · split at hsys
-                · injection hsys with hsys; subst hsys
-                  exact consumeCu_pc_frames (st1 := st1) hc
-                · split at hsys
-                  · injection hsys with hsys; subst hsys
-                    exact consumeCu_pc_frames (st1 := st1) hc
-                  · cases hw : writeGuestSlice st1.mem (st.getReg 2)
-                      ((lookupSysvarBytes idBytes).extract (st.getReg 3).toNat (st.getReg 3 + st.getReg 4).toNat) with
-                    | none => simp only [hw] at hsys; cases hsys
-                    | some mem' =>
-                      simp only [hw] at hsys; injection hsys with hsys; subst hsys
-                      exact consumeCu_pc_frames (st1 := st1) hc
-      · cases hsys
-
-/-- **Solana Built-In Syscall Full Well-Formedness (`solanaBuiltinSyscallHandler_fullWf`):**
-    Every continuing invocation of `solanaBuiltinSyscallHandler` preserves the 11-register file,
-    `pc`, and `frames`, unlocking the entire all-pass pipeline for real Solana syscalls! -/
-theorem solanaBuiltinSyscallHandler_fullWf : FullSyscallWf solanaBuiltinSyscallHandler := by
-  refine ⟨solanaBuiltinSyscallHandler_wf, fun hash st st' _hwf hsys => ?_⟩
-  unfold solanaBuiltinSyscallHandler at hsys
-  dsimp only at hsys
-  split at hsys
-  · cases hsys
-  · split at hsys
-    · cases hc : consumeCu st (st.getReg 2) <;> simp [hc] at hsys
-    · split at hsys
-      · cases hc : consumeCu st (if st.getReg 2 ≥ 100 then st.getReg 2 else 100) with
-        | none => simp [hc] at hsys
-        | some st1 =>
-          simp only [hc] at hsys
-          cases hr : readGuestSlice st1.mem (st.getReg 1) (st.getReg 2) with
-          | none => simp [hr] at hsys
-          | some _ =>
-            simp only [hr] at hsys; injection hsys with hsys; subst hsys
-            exact consumeCu_pc_frames (st1 := st1) hc
-      · split at hsys
-        · cases hc : consumeCu st 100 with
-          | none => simp [hc] at hsys
-          | some st1 =>
-            simp only [hc] at hsys; injection hsys with hsys; subst hsys
-            exact consumeCu_pc_frames (st1 := st1) hc
-        · split at hsys
-          · cases hc : consumeCu st (memOpCuCost (st.getReg 3)) with
-            | none => simp [hc] at hsys
-            | some st1 =>
-              simp only [hc] at hsys
-              split at hsys
-              · cases hsys
-              · cases hr : readGuestSlice st1.mem (st.getReg 2) (st.getReg 3) with
-                | none => simp [hr] at hsys
-                | some bytes =>
-                  simp only [hr] at hsys
-                  cases hw : writeGuestSlice st1.mem (st.getReg 1) bytes with
-                  | none => simp [hw] at hsys
-                  | some mem' =>
-                    simp only [hw] at hsys; injection hsys with hsys; subst hsys
-                    exact consumeCu_pc_frames (st1 := st1) hc
-          · split at hsys
-            · cases hc : consumeCu st (memOpCuCost (st.getReg 3)) with
-              | none => simp [hc] at hsys
-              | some st1 =>
-                simp only [hc] at hsys
-                cases hr : readGuestSlice st1.mem (st.getReg 2) (st.getReg 3) with
-                | none => simp [hr] at hsys
-                | some bytes =>
-                  simp only [hr] at hsys
-                  cases hw : writeGuestSlice st1.mem (st.getReg 1) bytes with
-                  | none => simp [hw] at hsys
-                  | some mem' =>
-                    simp only [hw] at hsys; injection hsys with hsys; subst hsys
-                    exact consumeCu_pc_frames (st1 := st1) hc
-            · split at hsys
-              · cases hc : consumeCu st (memOpCuCost (st.getReg 3)) with
-                | none => simp [hc] at hsys
-                | some st1 =>
-                  simp only [hc] at hsys
-                  cases hf : fillGuestSlice st1.mem (st.getReg 1) (st.getReg 3) (st.getReg 2).toUInt8 with
-                  | none => simp [hf] at hsys
-                  | some mem' =>
-                    simp only [hf] at hsys; injection hsys with hsys; subst hsys
-                    exact consumeCu_pc_frames (st1 := st1) hc
-              · split at hsys
-                · cases hc : consumeCu st (memOpCuCost (st.getReg 3)) with
-                  | none => simp [hc] at hsys
-                  | some st1 =>
-                    simp only [hc] at hsys
-                    cases hr1 : readGuestSlice st1.mem (st.getReg 1) (st.getReg 3) with
-                    | none => simp [hr1] at hsys
-                    | some s1 =>
-                      simp only [hr1] at hsys
-                      cases hr2 : readGuestSlice st1.mem (st.getReg 2) (st.getReg 3) with
-                      | none => simp [hr2] at hsys
-                      | some s2 =>
-                        simp only [hr2] at hsys
-                        cases hs : st1.mem.store .b4 (st.getReg 4) (compareBytesDiff s1 s2 (st.getReg 3).toNat).toUInt32.toUInt64 with
-                        | none => simp [hs] at hsys
-                        | some mem' =>
-                          simp only [hs] at hsys; injection hsys with hsys; subst hsys
-                          exact consumeCu_pc_frames (st1 := st1) hc
-                · exact handleSysvarSyscall_pc_frames hash st st' hsys
-
-/-! ## Section 2: Entry-PC Preservation Across Every Pass & Learned Schedules -/
-
-/-- `liftSbpf` preserves the entry PC definitionally. -/
-theorem liftSbpf_entryPc (prog : VerifiedProgram) :
-    (liftSbpf prog).entryPc = prog.entryPc := rfl
-
-/-- `elimIdentities` preserves the entry PC definitionally. -/
-theorem elimIdentities_entryPc (prog : IrProg) :
-    (elimIdentities prog).entryPc = prog.entryPc := rfl
-
-private theorem tryFuseAt_entryPc (prog : IrProg) (idx : Nat) {p' : IrProg}
-    (h : tryFuseAt prog idx = some p') : p'.entryPc = prog.entryPc := by
-  unfold tryFuseAt at h
-  split at h
-  · cases h0 : prog.ops[idx]! with
-    | none => simp [h0] at h
-    | some o0 =>
-      cases h1 : prog.ops[idx + 1]! with
-      | none => simp [h0, h1] at h
-      | some o1 =>
-        simp only [h0, h1] at h
-        cases hf : tryFusePair prog.ops idx o0 o1 with
-        | none => simp [hf] at h
-        | some pr =>
-          simp only [hf, Option.some.injEq] at h
-          subst h; rfl
-  · cases h
-
-private theorem fuseCmpBranchAux_entryPc : ∀ (k : Nat) (prog : IrProg),
-    (fuseCmpBranchAux k prog).entryPc = prog.entryPc
-  | 0, _ => rfl
-  | k + 1, prog => by
-    simp only [fuseCmpBranchAux]
-    rw [fuseCmpBranchAux_entryPc k]
-    cases h : tryFuseAt prog k with
-    | none => rfl
-    | some p' => exact tryFuseAt_entryPc prog k h
-
-/-- `fuseCmpBranch` preserves the entry PC. -/
-theorem fuseCmpBranch_entryPc (prog : IrProg) :
-    (fuseCmpBranch prog).entryPc = prog.entryPc :=
-  fuseCmpBranchAux_entryPc prog.ops.size prog
-
-/-- `peephole` preserves the entry PC. -/
-theorem peephole_entryPc (prog : IrProg) :
-    (peephole prog).entryPc = prog.entryPc := by
-  unfold peephole
-  rw [fuseCmpBranch_entryPc, elimIdentities_entryPc]
-
-/-- `normalizeAffineMemOrigins` preserves the entry PC. -/
-theorem normalizeAffineMemOrigins_entryPc (prog : IrProg) :
-    (normalizeAffineMemOrigins prog).entryPc = prog.entryPc := by
-  unfold normalizeAffineMemOrigins
-  split <;> rfl
-
-/-- `corpusSuperoptPass` preserves the entry PC. -/
-theorem corpusSuperoptPass_entryPc (prog : IrProg) :
-    (corpusSuperoptPass prog).entryPc = prog.entryPc := by
-  unfold corpusSuperoptPass
-  split <;> rfl
-
-/-- `windowedRce` preserves the entry PC definitionally. -/
-theorem windowedRce_entryPc (prog : IrProg) :
-    (windowedRce prog).entryPc = prog.entryPc := rfl
-
-/-- `dynamicFrame` preserves the entry PC. -/
-theorem dynamicFrame_entryPc (prog : IrProg) :
-    (dynamicFrame prog).entryPc = prog.entryPc := by
-  unfold dynamicFrame
-  split <;> rfl
-
-/-- `spillForward` preserves the entry PC (`SpillForward.spillForward_entryPc`). -/
-theorem spillForwardPass_entryPc (prog : IrProg) :
-    (spillForward prog).entryPc = prog.entryPc :=
-  spillForward_entryPc prog
-
-/-- `optimizeIr` (the 3-pass canonical pipeline) preserves the entry PC. -/
-theorem optimizeIr_entryPc (prog : IrProg) :
-    (optimizeIr prog).entryPc = prog.entryPc := by
-  unfold optimizeIr
-  rw [dynamicFrame_entryPc, windowedRce_entryPc, peephole_entryPc]
-
-/-- Every action in the untrusted `PassChoice` schedule algebra preserves `entryPc`. -/
-theorem interpretPassChoice_entryPc (c : PassChoice) (prog : IrProg) :
-    ((interpretPassChoice c).run prog).entryPc = prog.entryPc := by
-  induction c generalizing prog with
-  | id => rfl
-  | elimIdentities => exact elimIdentities_entryPc prog
-  | fuseCmpBranch => exact fuseCmpBranch_entryPc prog
-  | peephole => exact peephole_entryPc prog
-  | windowedRce _ => rfl
-  | dynamicFrame _ =>
-    change (dynamicFrameWithSpan _ prog).entryPc = prog.entryPc
-    unfold dynamicFrameWithSpan; split <;> rfl
-  | canonicalPipeline => exact optimizeIr_entryPc prog
-  | repeatPass count inner ih =>
-    induction count generalizing prog with
-    | zero => rfl
-    | succ k ihc =>
-      simp only [interpretPassChoice, VerifiedIrPass.repeatN, VerifiedIrPass.comp] at ihc ⊢
-      rw [ihc, ih]
-
-/-- **Learned-Schedule Entry-PC Preservation (`runPassSchedule_entryPc`):**
-    ANY untrusted learned pass schedule (the schedule executor referred to as `applySchedule`)
-    preserves `prog.entryPc`, so entry-PC side conditions compose seamlessly across arbitrary
-    pre- or post-schedules! -/
-theorem runPassSchedule_entryPc (schedule : List PassChoice) (prog : IrProg) :
-    (runPassSchedule schedule prog).entryPc = prog.entryPc := by
-  induction schedule generalizing prog with
-  | nil => rfl
-  | cons c cs ih =>
-    simp only [runPassSchedule]
-    rw [ih, interpretPassChoice_entryPc]
-
-/-! ## Section 3: Full Composed Pipeline Definitions & Entry-Pass Algebra -/
+/-- The full IR pipeline as one verified pass. -/
+def fullPipeline : VerifiedIrPass :=
+  VerifiedIrPass.seq fullPasses
 
 /-- **Unified All-Pass IR Optimization Pipeline (`optimizeIrFull`):**
     `peephole >>> normalizeAffineMemOrigins >>> corpusSuperoptPass >>> windowedRce >>> dynamicFrame >>> spillForward`. -/
 def optimizeIrFull (prog : IrProg) : IrProg :=
-  spillForward (dynamicFrame (windowedRce (corpusSuperoptPass (normalizeAffineMemOrigins (peephole prog)))))
+  fullPipeline.run prog
+
+/-- `optimizeIrFull` unfolds to the nested application of its passes. -/
+theorem optimizeIrFull_eq (prog : IrProg) :
+    optimizeIrFull prog =
+      spillForward (dynamicFrame (windowedRce (corpusSuperoptPass (normalizeAffineMemOrigins (peephole prog))))) :=
+  rfl
 
 /-- **End-to-End Verified sBPF All-Pass Optimizer (`optimizeSbpfFull`):**
     `liftSbpf >>> peephole >>> normalizeAffineMemOrigins >>> corpusSuperoptPass >>> windowedRce >>> dynamicFrame >>> spillForward`. -/
@@ -394,86 +98,7 @@ def executeFullSpeculative (policy : LearnedPassPolicy) (oracle : EnvelopeOracle
     (prog : VerifiedProgram) (sys : SyscallHandler) (fuel : Nat) (st : VmState) : StepOutcome :=
   runWithUntrustedOracle oracle (optimizeSbpfFullWithPolicy policy prog) sys fuel st
 
-/-- **Verified Entry-Point Pass Morphism (`VerifiedEntryPass`):**
-    Packages an `IrProg → IrProg` pass whose exact observational soundness holds at program-entry
-    states (`st.pc = prog.entryPc`, `st.frames = #[]`) and which preserves `entryPc`, enabling
-    seamless composition of CFG-sensitive passes that require basic-block leader invariants. -/
-structure VerifiedEntryPass where
-  name       : String
-  run        : IrProg → IrProg
-  entryPc_eq : ∀ (prog : IrProg), (run prog).entryPc = prog.entryPc
-  sound      : ∀ (prog : IrProg) (sys : SyscallHandler), FullSyscallWf sys →
-    ∀ (fuel : Nat) (st : VmState), RegsWf st → st.pc = prog.entryPc → st.frames = #[] →
-      OutcomeObsEq (runIrFuel (run prog) sys fuel st) (runIrFuel prog sys fuel st)
-
-/-- Identity entry-pass morphism. -/
-def VerifiedEntryPass.id : VerifiedEntryPass where
-  name       := "id"
-  run        := fun p => p
-  entryPc_eq := fun _ => rfl
-  sound      := fun _ _ _ _ _ _ _ _ => OutcomeObsEq.refl _
-
-/-- Sequential composition (`p2 ∘ p1`) of entry-pass morphisms. -/
-def VerifiedEntryPass.comp (p2 p1 : VerifiedEntryPass) : VerifiedEntryPass where
-  name       := s!"{p1.name} >>> {p2.name}"
-  run        := fun prog => p2.run (p1.run prog)
-  entryPc_eq := fun prog => (p2.entryPc_eq (p1.run prog)).trans (p1.entryPc_eq prog)
-  sound      := fun prog sys hsys fuel st hwf hentry hframes =>
-    have he1 : st.pc = (p1.run prog).entryPc := by rw [p1.entryPc_eq]; exact hentry
-    (p2.sound (p1.run prog) sys hsys fuel st hwf he1 hframes).trans
-      (p1.sound prog sys hsys fuel st hwf hentry hframes)
-
-/-- `peephole` as a context-free verified IR pass morphism. -/
-def peepholeEntryPass : VerifiedEntryPass where
-  name       := "peephole"
-  run        := peephole
-  entryPc_eq := peephole_entryPc
-  sound      := fun prog _sys hsys fuel st hwf _ _ => peephole_sound prog hsys.toSyscallWf fuel st hwf
-
-/-- `normalizeAffineMemOrigins` as a verified entry-pass morphism. -/
-def normalizeAffineEntryPass : VerifiedEntryPass where
-  name       := "normalizeAffineMemOrigins"
-  run        := normalizeAffineMemOrigins
-  entryPc_eq := normalizeAffineMemOrigins_entryPc
-  sound      := fun prog _sys hsys fuel st hwf hentry hframes =>
-    OutcomeObsEq.of_eq (normalizeAffineMemOrigins_sound prog hsys.toSpaceAgePcWf fuel st hwf hentry hframes)
-
-/-- `corpusSuperoptPass` as a verified entry-pass morphism. -/
-def corpusSuperoptEntryPass : VerifiedEntryPass where
-  name       := "corpusSuperoptPass"
-  run        := corpusSuperoptPass
-  entryPc_eq := corpusSuperoptPass_entryPc
-  sound      := fun prog _sys hsys fuel st hwf hentry hframes =>
-    corpusSuperopt_sound prog hsys.toCorpusPcWf fuel st hwf hentry hframes
-
-/-- `windowedRce` as a context-free verified IR pass morphism. -/
-def windowedRceEntryPass : VerifiedEntryPass where
-  name       := "windowedRce"
-  run        := windowedRce
-  entryPc_eq := windowedRce_entryPc
-  sound      := fun prog _sys _ fuel st _ _ _ => OutcomeObsEq.of_eq (windowedRce_sound prog _sys fuel st)
-
-/-- `dynamicFrame` as a context-free verified IR pass morphism. -/
-def dynamicFrameEntryPass : VerifiedEntryPass where
-  name       := "dynamicFrame"
-  run        := dynamicFrame
-  entryPc_eq := dynamicFrame_entryPc
-  sound      := fun prog _sys _ fuel st _ _ _ => OutcomeObsEq.of_eq (dynamicFrame_sound prog _sys fuel st)
-
-/-- `spillForward` as a verified entry-pass morphism. -/
-def spillForwardEntryPass : VerifiedEntryPass where
-  name       := "spillForward"
-  run        := spillForward
-  entryPc_eq := spillForwardPass_entryPc
-  sound      := fun prog _sys hsys fuel st hwf hentry hframes =>
-    spillForward_sound prog hsys.toSpillForwardPcWf fuel st hwf hentry hframes
-
-/-- The complete 6-pass IR pipeline packaged as a single composable `VerifiedEntryPass`. -/
-def fullEntryPipeline : VerifiedEntryPass :=
-  spillForwardEntryPass.comp (dynamicFrameEntryPass.comp (windowedRceEntryPass.comp
-    (corpusSuperoptEntryPass.comp (normalizeAffineEntryPass.comp peepholeEntryPass))))
-
-/-! ## Section 4: Full-Stack Pass Telemetry (`FullPipelineStats`) -/
+/-! ## Section 2: Full-Stack Pass Telemetry (`FullPipelineStats`) -/
 
 /-- Summary telemetry across EVERY pass in the unified optimization & lowering stack. -/
 structure FullPipelineStats where
@@ -527,82 +152,36 @@ def collectFullPipelineStats (prog : IrProg) : FullPipelineStats :=
     spillStats           := collectSpillForwardStats p5
     superStats           := collectSuperInsnStats (superInsnPass p6) }
 
-/-! ## Section 5: Crown All-Pass Universal Soundness Theorems -/
+/-! ## Section 3: Crown All-Pass Universal Soundness Theorems -/
 
 /-- `optimizeIrFull` preserves the entry PC. -/
 theorem optimizeIrFull_entryPc (prog : IrProg) :
-    (optimizeIrFull prog).entryPc = prog.entryPc := by
-  unfold optimizeIrFull
-  rw [spillForwardPass_entryPc, dynamicFrame_entryPc, windowedRce_entryPc, corpusSuperoptPass_entryPc,
-    normalizeAffineMemOrigins_entryPc, peephole_entryPc]
-
-/-- `fullEntryPipeline` computes exactly `optimizeIrFull`. -/
-theorem fullEntryPipeline_run (prog : IrProg) :
-    fullEntryPipeline.run prog = optimizeIrFull prog := rfl
-
-/-- `fullEntryPipeline` preserves the entry PC. -/
-theorem fullEntryPipeline_entryPc (prog : IrProg) :
-    (fullEntryPipeline.run prog).entryPc = prog.entryPc :=
-  fullEntryPipeline.entryPc_eq prog
+    (optimizeIrFull prog).entryPc = prog.entryPc :=
+  fullPipeline.entryPc_eq prog
 
 /-- **Universal All-Pass IR Pipeline Soundness (`optimizeIrFull_sound`):**
-    For ALL IR programs `prog`, ALL `FullSyscallWf` syscall handlers `sys`, ALL `fuel`, and ALL
-    well-formed initial VM states `st` starting at `prog.entryPc` with an empty call stack,
+    For ALL IR programs `prog`, ALL syscall handlers `sys` satisfying `SyscallPcWf`, ALL `fuel`,
+    and ALL well-formed initial VM states `st` starting at `prog.entryPc` with an empty call stack,
     the 6-pass `optimizeIrFull` pipeline preserves exact observable Solana consensus semantics
     (`OutcomeObsEq`: `ExitCode`, `pc`, exact remaining `cu`, `frames`, `mem`, and `r0` on `.ok`)! -/
-theorem optimizeIrFull_sound (prog : IrProg) {sys : SyscallHandler} (hsys : FullSyscallWf sys)
+theorem optimizeIrFull_sound (prog : IrProg) {sys : SyscallHandler} (hsys : SyscallPcWf sys)
     (fuel : Nat) (st : VmState) (hwf : RegsWf st)
     (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[]) :
-    OutcomeObsEq (runIrFuel (optimizeIrFull prog) sys fuel st) (runIrFuel prog sys fuel st) := by
-  let p1 := peephole prog
-  let p2 := normalizeAffineMemOrigins p1
-  let p3 := corpusSuperoptPass p2
-  let p4 := windowedRce p3
-  let p5 := dynamicFrame p4
-  have he1 : st.pc = p1.entryPc := by rw [peephole_entryPc]; exact hentry
-  have he2 : st.pc = p2.entryPc := by rw [normalizeAffineMemOrigins_entryPc]; exact he1
-  have he3 : st.pc = p3.entryPc := by rw [corpusSuperoptPass_entryPc]; exact he2
-  have he4 : st.pc = p4.entryPc := by rw [windowedRce_entryPc]; exact he3
-  have he5 : st.pc = p5.entryPc := by rw [dynamicFrame_entryPc]; exact he4
-  have h_peep : OutcomeObsEq (runIrFuel p1 sys fuel st) (runIrFuel prog sys fuel st) :=
-    peephole_sound prog hsys.toSyscallWf fuel st hwf
-  have h_aff : runIrFuel p2 sys fuel st = runIrFuel p1 sys fuel st :=
-    normalizeAffineMemOrigins_sound p1 hsys.toSpaceAgePcWf fuel st hwf he1 hframes
-  have h_corp : OutcomeObsEq (runIrFuel p3 sys fuel st) (runIrFuel p2 sys fuel st) :=
-    corpusSuperopt_sound p2 hsys.toCorpusPcWf fuel st hwf he2 hframes
-  have h_rce : runIrFuel p4 sys fuel st = runIrFuel p3 sys fuel st :=
-    windowedRce_sound p3 sys fuel st
-  have h_dyn : runIrFuel p5 sys fuel st = runIrFuel p4 sys fuel st :=
-    dynamicFrame_sound p4 sys fuel st
-  have h_spill : OutcomeObsEq (runIrFuel (spillForward p5) sys fuel st) (runIrFuel p5 sys fuel st) :=
-    spillForward_sound p5 hsys.toSpillForwardPcWf fuel st hwf he5 hframes
-  change OutcomeObsEq (runIrFuel (spillForward p5) sys fuel st) (runIrFuel prog sys fuel st)
-  exact h_spill.trans ((OutcomeObsEq.of_eq h_dyn).trans
-    ((OutcomeObsEq.of_eq h_rce).trans (h_corp.trans ((OutcomeObsEq.of_eq h_aff).trans h_peep))))
-
-/-- **Universal Entry-Pass Soundness (`VerifiedEntryPass.sound` specialization for `fullEntryPipeline`).** -/
-theorem fullEntryPipeline_sound (prog : IrProg) {sys : SyscallHandler} (hsys : FullSyscallWf sys)
-    (fuel : Nat) (st : VmState) (hwf : RegsWf st)
-    (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[]) :
-    OutcomeObsEq (runIrFuel (fullEntryPipeline.run prog) sys fuel st) (runIrFuel prog sys fuel st) :=
-  fullEntryPipeline.sound prog sys hsys fuel st hwf hentry hframes
+    OutcomeObsEq (runIrFuel (optimizeIrFull prog) sys fuel st) (runIrFuel prog sys fuel st) :=
+  fullPipeline.sound_at prog hsys fuel st hwf hentry hframes
 
 /-- **Crown All-Pass End-to-End sBPF Compiler Theorem (`optimizeSbpfFull_sound`):**
-    For ALL sBPF `v0..v3` programs `prog : VerifiedProgram`, ALL `FullSyscallWf` syscall handlers
-    `sys`, ALL `fuel`, and ALL architectural VM states `st` starting at `prog.entryPc` with empty
-    call stack `st.frames = #[]`, executing the fully optimized IR `optimizeSbpfFull prog`
-    (`liftSbpf >>> peephole >>> normalizeAffineMemOrigins >>> corpusSuperoptPass >>> windowedRce >>> dynamicFrame`)
-    produces the exact same `ExitCode`, exact remaining Solana consensus `cu`, `mem`, `frames`,
-    `pc`, and (on `.halt .ok`) return register `r0` as `Sbpf.runFuel prog sys fuel st`! -/
-theorem optimizeSbpfFull_sound (prog : VerifiedProgram) {sys : SyscallHandler} (hsys : FullSyscallWf sys)
+    For ALL sBPF `v0..v3` programs `prog : VerifiedProgram`, ALL syscall handlers `sys`
+    satisfying `SyscallPcWf`, ALL `fuel`, and ALL architectural VM states `st` starting at
+    `prog.entryPc` with empty call stack `st.frames = #[]`, executing the fully optimized IR
+    `optimizeSbpfFull prog` produces the exact same `ExitCode`, exact remaining Solana consensus
+    `cu`, `mem`, `frames`, `pc`, and (on `.halt .ok`) return register `r0` as
+    `Sbpf.runFuel prog sys fuel st`! -/
+theorem optimizeSbpfFull_sound (prog : VerifiedProgram) {sys : SyscallHandler} (hsys : SyscallPcWf sys)
     (fuel : Nat) (st : VmState) (hwf : RegsWf st)
     (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[]) :
-    OutcomeObsEq (runIrFuel (optimizeSbpfFull prog) sys fuel st) (Sbpf.runFuel prog sys fuel st) := by
-  unfold optimizeSbpfFull
-  have h := optimizeIrFull_sound (liftSbpf prog) hsys fuel st hwf
-    (by rw [liftSbpf_entryPc]; exact hentry) hframes
-  rw [liftSbpf_exact] at h
-  exact h
+    OutcomeObsEq (runIrFuel (optimizeSbpfFull prog) sys fuel st) (Sbpf.runFuel prog sys fuel st) :=
+  fullPipeline.sound_liftSbpf prog hsys fuel st hwf hentry hframes
 
 /-- Specialized universal theorem for `defaultSyscallHandler`. -/
 theorem optimizeSbpfFull_sound_default (prog : VerifiedProgram) (fuel : Nat) (st : VmState)
@@ -610,7 +189,7 @@ theorem optimizeSbpfFull_sound_default (prog : VerifiedProgram) (fuel : Nat) (st
     OutcomeObsEq
       (runIrFuel (optimizeSbpfFull prog) defaultSyscallHandler fuel st)
       (Sbpf.runFuel prog defaultSyscallHandler fuel st) :=
-  optimizeSbpfFull_sound prog defaultSyscallHandler_fullWf fuel st hwf hentry hframes
+  optimizeSbpfFull_sound prog defaultSyscallHandler_pcWf fuel st hwf hentry hframes
 
 /-- Specialized universal theorem for `solanaBuiltinSyscallHandler` (real Solana SVM syscalls). -/
 theorem optimizeSbpfFull_sound_solanaBuiltin (prog : VerifiedProgram) (fuel : Nat) (st : VmState)
@@ -618,11 +197,11 @@ theorem optimizeSbpfFull_sound_solanaBuiltin (prog : VerifiedProgram) (fuel : Na
     OutcomeObsEq
       (runIrFuel (optimizeSbpfFull prog) solanaBuiltinSyscallHandler fuel st)
       (Sbpf.runFuel prog solanaBuiltinSyscallHandler fuel st) :=
-  optimizeSbpfFull_sound prog solanaBuiltinSyscallHandler_fullWf fuel st hwf hentry hframes
+  optimizeSbpfFull_sound prog solanaBuiltinSyscallHandler_pcWf fuel st hwf hentry hframes
 
 /-- Explicit Solana consensus halt-preservation corollary for `optimizeSbpfFull`. -/
 theorem optimizeSbpfFull_preserves_halt (prog : VerifiedProgram) {sys : SyscallHandler}
-    (hsys : FullSyscallWf sys) (fuel : Nat) (st : VmState) (hwf : RegsWf st)
+    (hsys : SyscallPcWf sys) (fuel : Nat) (st : VmState) (hwf : RegsWf st)
     (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[])
     {code : ExitCode} {sOrig : VmState}
     (hrun : Sbpf.runFuel prog sys fuel st = .halt code sOrig) :
@@ -644,10 +223,10 @@ theorem optimizeSbpfFull_preserves_halt (prog : VerifiedProgram) {sys : SyscallH
     exact ⟨sOpt, rfl, hpc, hcu, hfr, hmem, hr0⟩
 
 /-- **Crown All-Pass + Superinstruction Universal Soundness (`optimizeSbpfFullSuper_sound`):**
-    For ALL sBPF `v0..v3` programs `prog`, ALL `FullSyscallWf` syscall handlers `sys`, ALL `fuel`,
+    For ALL sBPF `v0..v3` programs `prog`, ALL `SyscallPcWf` syscall handlers `sys`, ALL `fuel`,
     and ALL well-formed entry states `st`, executing `superInsnPass (optimizeSbpfFull prog)`
     produces the exact same observable Solana consensus outcome as `Sbpf.runFuel prog sys fuel st`! -/
-theorem optimizeSbpfFullSuper_sound (prog : VerifiedProgram) {sys : SyscallHandler} (hsys : FullSyscallWf sys)
+theorem optimizeSbpfFullSuper_sound (prog : VerifiedProgram) {sys : SyscallHandler} (hsys : SyscallPcWf sys)
     (fuel : Nat) (st : VmState) (hwf : RegsWf st)
     (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[]) :
     OutcomeObsEq (runSuperFuel (optimizeSbpfFullSuper prog) sys fuel st) (Sbpf.runFuel prog sys fuel st) := by
@@ -657,7 +236,7 @@ theorem optimizeSbpfFullSuper_sound (prog : VerifiedProgram) {sys : SyscallHandl
 
 /-- Explicit Solana consensus halt-preservation corollary for `optimizeSbpfFullSuper`. -/
 theorem optimizeSbpfFullSuper_preserves_halt (prog : VerifiedProgram) {sys : SyscallHandler}
-    (hsys : FullSyscallWf sys) (fuel : Nat) (st : VmState) (hwf : RegsWf st)
+    (hsys : SyscallPcWf sys) (fuel : Nat) (st : VmState) (hwf : RegsWf st)
     (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[])
     {code : ExitCode} {sOrig : VmState}
     (hrun : Sbpf.runFuel prog sys fuel st = .halt code sOrig) :
@@ -681,7 +260,7 @@ theorem optimizeSbpfFullSuper_preserves_halt (prog : VerifiedProgram) {sys : Sys
 /-- **Crown All-Pass + `u128` Carry-Chain Universal Soundness (`optimizeSbpfFullCarry_sound`):**
     Executing `u128CarryPass (optimizeSbpfFull prog)` produces the exact same observable Solana
     consensus outcome as `Sbpf.runFuel prog sys fuel st`! -/
-theorem optimizeSbpfFullCarry_sound (prog : VerifiedProgram) {sys : SyscallHandler} (hsys : FullSyscallWf sys)
+theorem optimizeSbpfFullCarry_sound (prog : VerifiedProgram) {sys : SyscallHandler} (hsys : SyscallPcWf sys)
     (fuel : Nat) (st : VmState) (hwf : RegsWf st)
     (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[]) :
     OutcomeObsEq (runCarryFuel (optimizeSbpfFullCarry prog) sys fuel st) (Sbpf.runFuel prog sys fuel st) := by
@@ -694,7 +273,7 @@ theorem optimizeSbpfFullCarry_sound (prog : VerifiedProgram) {sys : SyscallHandl
     evolutionary, or adversarial!), scheduling passes after `optimizeSbpfFull` preserves exact
     Solana consensus execution semantics against `Sbpf.runFuel`! -/
 theorem optimizeSbpfFullWithPolicy_sound (policy : LearnedPassPolicy) (prog : VerifiedProgram)
-    {sys : SyscallHandler} (hsys : FullSyscallWf sys) (fuel : Nat) (st : VmState) (hwf : RegsWf st)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys) (fuel : Nat) (st : VmState) (hwf : RegsWf st)
     (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[]) :
     OutcomeObsEq (runIrFuel (optimizeSbpfFullWithPolicy policy prog) sys fuel st)
       (Sbpf.runFuel prog sys fuel st) := by
@@ -707,7 +286,7 @@ theorem optimizeSbpfFullWithPolicy_sound (policy : LearnedPassPolicy) (prog : Ve
     ANY untrusted `EnvelopeOracle` preserves 100% exact Solana sBPF `v0..v3` consensus semantics
     against `Sbpf.runFuel` for ALL `prog`, `sys`, `fuel`, and entry states `st`! -/
 theorem executeFullSpeculative_sound (policy : LearnedPassPolicy) (oracle : EnvelopeOracle)
-    (prog : VerifiedProgram) {sys : SyscallHandler} (hsys : FullSyscallWf sys)
+    (prog : VerifiedProgram) {sys : SyscallHandler} (hsys : SyscallPcWf sys)
     (fuel : Nat) (st : VmState) (hwf : RegsWf st)
     (hentry : st.pc = prog.entryPc) (hframes : st.frames = #[]) :
     OutcomeObsEq (executeFullSpeculative policy oracle prog sys fuel st)
@@ -1105,8 +684,8 @@ theorem showcase_stage6 :
 /-- Exact 6-pass composed output of `optimizeSbpfFull solanaShowcaseProg`. -/
 theorem optimizeSbpfFull_solanaShowcase_eq :
     optimizeSbpfFull solanaShowcaseProg = showcaseStageProg showcaseP6Ops := by
-  unfold optimizeSbpfFull optimizeIrFull
-  rw [showcase_stage1, showcase_stage2, showcase_stage3, showcase_stage4, showcase_stage5, showcase_stage6]
+  unfold optimizeSbpfFull
+  rw [optimizeIrFull_eq, showcase_stage1, showcase_stage2, showcase_stage3, showcase_stage4, showcase_stage5, showcase_stage6]
 
 /-- Exact intermediate-stage telemetry for `solanaShowcaseProg`: every single pass fires! -/
 theorem solanaShowcase_exact_stats :
@@ -1198,7 +777,7 @@ theorem optimizeSbpfFull_nonVacuous_all_passes_fire :
     by rw [hstats]; decide, by rw [hstats]; decide, by rw [hstats]; decide,
     by rw [hstats]; decide, by rw [hstats]; decide, by rw [hstats]; decide,
     by rw [hstats]; decide,
-    optimizeSbpfFullSuper_sound solanaShowcaseProg defaultSyscallHandler_fullWf 100 showcaseInitVm
+    optimizeSbpfFullSuper_sound solanaShowcaseProg defaultSyscallHandler_pcWf 100 showcaseInitVm
       (by unfold RegsWf showcaseInitVm Trjitt.Examples.SolanaVault.mkSolanaState; decide) rfl rfl, ?_⟩
   have horigChk :
       (match Trjitt.Sbpf.runFuel solanaShowcaseProg defaultSyscallHandler 100 showcaseInitVm with
@@ -1214,7 +793,7 @@ theorem optimizeSbpfFull_nonVacuous_all_passes_fire :
       simp only [horig, Bool.and_eq_true, beq_iff_eq] at horigChk
       obtain ⟨hr0Orig, hcuOrig⟩ := horigChk
       obtain ⟨sOpt, hopt, _hpc, hcu, hfr, hmem, hr0⟩ :=
-        optimizeSbpfFullSuper_preserves_halt solanaShowcaseProg defaultSyscallHandler_fullWf 100 showcaseInitVm
+        optimizeSbpfFullSuper_preserves_halt solanaShowcaseProg defaultSyscallHandler_pcWf 100 showcaseInitVm
           (by unfold RegsWf showcaseInitVm Trjitt.Examples.SolanaVault.mkSolanaState; decide) rfl rfl horig
       have hoptChk :
           (match runSuperFuel (optimizeSbpfFullSuper solanaShowcaseProg) defaultSyscallHandler 100 showcaseInitVm with
@@ -1266,7 +845,7 @@ theorem optimizeSbpfFullCarry_nonVacuous_u128_fires :
   have hwf : RegsWf ({ regs := #[0, 0, 0xFFFFFFFFFFFFFFFF, 5, 1, 7, 0, 0, 0, 0, 0],
                         pc := 0, cu := 100, frames := #[], mem := default } : VmState) := by
     unfold RegsWf; decide
-  refine ⟨optimizeSbpfFullCarry_sound orcaU128AddProg defaultSyscallHandler_fullWf 10 _ hwf rfl rfl, ?_⟩
+  refine ⟨optimizeSbpfFullCarry_sound orcaU128AddProg defaultSyscallHandler_pcWf 10 _ hwf rfl rfl, ?_⟩
   have horigChk :
       (match Trjitt.Sbpf.runFuel orcaU128AddProg defaultSyscallHandler 10
           { regs := #[0, 0, 0xFFFFFFFFFFFFFFFF, 5, 1, 7, 0, 0, 0, 0, 0], pc := 0, cu := 100, frames := #[], mem := default } with
@@ -1301,37 +880,19 @@ theorem optimizeSbpfFullCarry_nonVacuous_u128_fires :
 
 /-! ## Section 7: Compile-Time 3-Axiom Allowlist Gates (`#trjitt_verify_axioms`) -/
 
-#trjitt_verify_axioms consumeCu_pc_frames
-#trjitt_verify_axioms handleSysvarSyscall_pc_frames
-#trjitt_verify_axioms tryFuseAt_entryPc
-#trjitt_verify_axioms fuseCmpBranchAux_entryPc
 #trjitt_verify_axioms irProg_eq_of_fields
-#trjitt_verify_axioms FullSyscallWf.toSyscallWf
-#trjitt_verify_axioms FullSyscallWf.toSpaceAgePcWf
-#trjitt_verify_axioms FullSyscallWf.toCorpusPcWf
-#trjitt_verify_axioms FullSyscallWf.toSpillForwardPcWf
-#trjitt_verify_axioms FullSyscallWf.ofSpaceAgePcWf
-#trjitt_verify_axioms FullSyscallWf.ofCorpusPcWf
-#trjitt_verify_axioms spaceAgePcWf_iff_corpusPcWf
-#trjitt_verify_axioms defaultSyscallHandler_fullWf
-#trjitt_verify_axioms solanaBuiltinSyscallHandler_fullWf
-#trjitt_verify_axioms liftSbpf_entryPc
-#trjitt_verify_axioms elimIdentities_entryPc
-#trjitt_verify_axioms fuseCmpBranch_entryPc
-#trjitt_verify_axioms peephole_entryPc
-#trjitt_verify_axioms normalizeAffineMemOrigins_entryPc
-#trjitt_verify_axioms corpusSuperoptPass_entryPc
-#trjitt_verify_axioms windowedRce_entryPc
-#trjitt_verify_axioms dynamicFrame_entryPc
-#trjitt_verify_axioms spillForwardPass_entryPc
-#trjitt_verify_axioms optimizeIr_entryPc
-#trjitt_verify_axioms interpretPassChoice_entryPc
-#trjitt_verify_axioms runPassSchedule_entryPc
+#trjitt_verify_axioms VerifiedIrPass.compose
+#trjitt_verify_axioms VerifiedIrPass.seq
+#trjitt_verify_axioms VerifiedIrPass.peephole
+#trjitt_verify_axioms VerifiedIrPass.normalizeAffineMemOrigins
+#trjitt_verify_axioms VerifiedIrPass.corpusSuperopt
+#trjitt_verify_axioms VerifiedIrPass.windowedRce
+#trjitt_verify_axioms VerifiedIrPass.dynamicFrame
+#trjitt_verify_axioms VerifiedIrPass.spillForward
+#trjitt_verify_axioms fullPipeline
+#trjitt_verify_axioms optimizeIrFull_eq
 #trjitt_verify_axioms optimizeIrFull_entryPc
-#trjitt_verify_axioms fullEntryPipeline_run
-#trjitt_verify_axioms fullEntryPipeline_entryPc
 #trjitt_verify_axioms optimizeIrFull_sound
-#trjitt_verify_axioms fullEntryPipeline_sound
 #trjitt_verify_axioms optimizeSbpfFull_sound
 #trjitt_verify_axioms optimizeSbpfFull_sound_default
 #trjitt_verify_axioms optimizeSbpfFull_sound_solanaBuiltin

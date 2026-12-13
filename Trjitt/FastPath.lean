@@ -49,8 +49,9 @@ def fastOptimizeIrFull (prog : IrProg) : IrProg :=
 @[csimp] theorem optimizeIrFull_eq_fast :
     Trjitt.Pass.FullPipeline.optimizeIrFull = fastOptimizeIrFull := by
   funext prog
-  unfold Trjitt.Pass.FullPipeline.optimizeIrFull fastOptimizeIrFull
-  rw [peephole_eq_fast, windowedRce_eq_fast, dynamicFrame_eq_fast]
+  unfold fastOptimizeIrFull
+  rw [Trjitt.Pass.FullPipeline.optimizeIrFull_eq, peephole_eq_fast, windowedRce_eq_fast,
+    dynamicFrame_eq_fast]
 
 def fastOptimizeSbpfFull (prog : VerifiedProgram) : IrProg :=
   fastOptimizeIrFull (Trjitt.Pass.Ir.liftSbpf prog)

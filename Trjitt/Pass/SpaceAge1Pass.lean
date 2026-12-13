@@ -30,6 +30,7 @@ import Trjitt.Pass.Ir
 import Trjitt.Pass.Peephole
 import Trjitt.Pass.WindowedRce
 import Trjitt.Pass.Pipeline
+import Trjitt.Pass.Contract
 import Trjitt.Tactics.PassSim
 import Trjitt.Tactics.LnsymSim
 import Trjitt.Tactics.ZellicX86Sim
@@ -43,6 +44,7 @@ open Trjitt.Pass.Ir
 open Trjitt.Pass.Peephole
 open Trjitt.Pass.WindowedRce
 open Trjitt.Pass.Pipeline
+open Trjitt.Pass.Contract
 open Trjitt.Tactics.PassSim
 
 /-! ## Section 1: 1-Pass Verified Affine Pointer-Origin Normalization (`normalizeAffineMemOrigins`) -/
@@ -351,19 +353,6 @@ def countAffineRewrites (orig norm : IrProg) : Nat :=
   go n 0 0
 
 /-! ### 1.4 Universal (`∀ prog`) Exact Step-for-Step Soundness Proof -/
-
-/-- Well-formedness of a syscall handler for control-flow-preserving passes:
-    any continuing syscall preserves the 11-register file, `pc`, and call stack `frames`
-    (satisfied by `defaultSyscallHandler` and every real Solana SVM syscall). -/
-def SyscallPcWf (sys : SyscallHandler) : Prop :=
-  ∀ hash st st', RegsWf st → sys hash st = .cont st' →
-    RegsWf st' ∧ st'.pc = st.pc ∧ st'.frames = st.frames
-
-theorem defaultSyscallHandler_pcWf : SyscallPcWf defaultSyscallHandler :=
-  fun _ _ _ _ h => nomatch h
-
-theorem SyscallPcWf.toSyscallWf {sys : SyscallHandler} (h : SyscallPcWf sys) : SyscallWf sys :=
-  fun hash st st' hwf hs => (h hash st st' hwf hs).1
 
 /-- Semantic soundness invariant of an 11-entry `OriginTable` against `vm : VmState`:
     every populated entry `tbl[r] = some (root, d)` has `root < 11` and satisfies
@@ -4768,5 +4757,22 @@ end ConcreteWitnesses
 #trjitt_verify_axioms orca_u128Add_recovered
 #trjitt_verify_axioms orca_u128Sub_recovered
 #trjitt_verify_axioms orca_u128Add_concrete_cu_exact
+
+/-! ## Verified pass instance -/
+
+theorem normalizeAffineMemOrigins_entryPc (prog : IrProg) :
+    (normalizeAffineMemOrigins prog).entryPc = prog.entryPc := by
+  unfold normalizeAffineMemOrigins
+  split <;> rfl
+
+/-- Affine memory-origin normalization (control-flow sensitive: sound from entry states). -/
+def _root_.Trjitt.Pass.Contract.VerifiedIrPass.normalizeAffineMemOrigins : VerifiedIrPass where
+  name       := "normalizeAffineMemOrigins"
+  run        := Trjitt.Pass.SpaceAge1Pass.normalizeAffineMemOrigins
+  entryPc_eq := normalizeAffineMemOrigins_entryPc
+  sound      := fun prog _ hsys fuel st hst => OutcomeObsEq.of_eq
+    (normalizeAffineMemOrigins_sound prog hsys fuel st hst.regsWf hst.pc hst.frames)
+
+#trjitt_verify_axioms normalizeAffineMemOrigins_entryPc
 
 end Trjitt.Pass.SpaceAge1Pass

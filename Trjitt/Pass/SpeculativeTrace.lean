@@ -3,7 +3,7 @@
   Zero-TCB AI-Oracle Speculative Trace Specialization & Hallucination-Proof Policy Algebra:
 
   1. **Hallucination-Proof Learned Pass-Schedule Policy Algebra**
-     (`VerifiedIrPass`, `PassChoice`, `LearnedPassPolicy`, `compileWithPolicy`,
+     (`PassChoice` over `Contract.VerifiedIrPass`, `LearnedPassPolicy`, `compileWithPolicy`,
       `learnedPolicy_hallucination_proof`, `AdaptivePassPolicy`, `distilledSolanaPolicy`):
      - Strictly `O(N)` single-pass `Array`-backed parameterized passes (`windowedRceWithSpan`,
        `dynamicFrameWithSpan`, zero quadratic `List ++`) packaged as verified pass morphisms.
@@ -41,6 +41,7 @@ import Trjitt.Pass.Peephole
 import Trjitt.Pass.WindowedRce
 import Trjitt.Pass.DynamicFrame
 import Trjitt.Pass.Pipeline
+import Trjitt.Pass.Contract
 import Trjitt.Tactics.PassSim
 import Trjitt.Examples.SolanaVault
 import Trjitt.Bench
@@ -53,6 +54,7 @@ open Trjitt.Pass.Peephole
 open Trjitt.Pass.WindowedRce
 open Trjitt.Pass.DynamicFrame
 open Trjitt.Pass.Pipeline
+open Trjitt.Pass.Contract
 open Trjitt.Tactics.PassSim
 open Trjitt.Examples.SolanaVault
 open Trjitt.Bench
@@ -1069,85 +1071,30 @@ end LinearParameterizedPasses
 
 section LearnedPolicyAlgebra
 
-/-- **Verified Pass Morphism (`VerifiedIrPass`):**
-    Packages a pure `IrProg → IrProg` compiler pass together with its universal
-    Solana consensus soundness proof across ALL programs, syscall handlers, fuel, and states. -/
-structure VerifiedIrPass where
-  name  : String
-  run   : IrProg → IrProg
-  sound : ∀ (prog : IrProg) (sys : SyscallHandler), SyscallWf sys →
-    ∀ (fuel : Nat) (st : VmState), RegsWf st →
-      OutcomeObsEq (runIrFuel (run prog) sys fuel st) (runIrFuel prog sys fuel st)
+/-! ### 3.1 Span-Parameterized Pass Instances
 
-/-- Identity pass morphism. -/
-def VerifiedIrPass.id : VerifiedIrPass where
-  name  := "id"
-  run   := fun p => p
-  sound := fun _ _ _ _ _ _ => OutcomeObsEq.refl _
+The pass interface (`VerifiedIrPass`, `compose`, `seq`, `cond`, `repeatN`, `LocallySound`) and the
+base instances live in `Trjitt.Pass.Contract`; this section adds the span-parameterized passes. -/
 
-/-- Sequential composition (`p2 ∘ p1`) of verified pass morphisms. -/
-def VerifiedIrPass.comp (p2 p1 : VerifiedIrPass) : VerifiedIrPass where
-  name  := s!"{p1.name} >>> {p2.name}"
-  run   := fun prog => p2.run (p1.run prog)
-  sound := fun prog sys hsys fuel st hwf =>
-    (p2.sound (p1.run prog) sys hsys fuel st hwf).trans (p1.sound prog sys hsys fuel st hwf)
+theorem windowedRceWithSpan_entryPc (maxSpan : Nat) (prog : IrProg) :
+    (windowedRceWithSpan maxSpan prog).entryPc = prog.entryPc := rfl
 
-/-- Conditional (feature-gated) verified pass morphism. -/
-def VerifiedIrPass.cond (pred : IrProg → Bool) (p : VerifiedIrPass) : VerifiedIrPass where
-  name  := s!"cond({p.name})"
-  run   := fun prog => if pred prog then p.run prog else prog
-  sound := fun prog sys hsys fuel st hwf => by
-    by_cases hp : pred prog = true
-    · simp only [hp, ↓reduceIte]; exact p.sound prog sys hsys fuel st hwf
-    · simp only [hp]; exact OutcomeObsEq.refl _
+theorem dynamicFrameWithSpan_entryPc (maxSpan : Nat) (prog : IrProg) :
+    (dynamicFrameWithSpan maxSpan prog).entryPc = prog.entryPc := by
+  unfold dynamicFrameWithSpan
+  split <;> rfl
 
-/-- Fixed-count iterated application of a verified pass morphism. -/
-def VerifiedIrPass.repeatN : Nat → VerifiedIrPass → VerifiedIrPass
-  | 0, _     => VerifiedIrPass.id
-  | k + 1, p => VerifiedIrPass.comp (VerifiedIrPass.repeatN k p) p
+/-- `O(N)` windowed range-check elimination with span bound `maxSpan`. -/
+def _root_.Trjitt.Pass.Contract.VerifiedIrPass.windowedRceWithSpan (maxSpan : Nat := 4096) :
+    VerifiedIrPass :=
+  .ofLocal s!"windowedRce({maxSpan})" (Trjitt.Pass.SpeculativeTrace.windowedRceWithSpan maxSpan)
+    (windowedRceWithSpan_entryPc maxSpan) (LocallySound.of_eq (windowedRceWithSpan_sound maxSpan))
 
-/-- Sequential fold of an arbitrary list of verified pass morphisms. -/
-def VerifiedIrPass.seq : List VerifiedIrPass → VerifiedIrPass
-  | []      => VerifiedIrPass.id
-  | p :: ps => VerifiedIrPass.comp (VerifiedIrPass.seq ps) p
-
-/-! ### 3.1 Catalog of Verified Pass Morphisms -/
-
-/-- Identity ALU64 & Endian elimination (`IrOp.nop 1`). -/
-def elimIdentitiesPass : VerifiedIrPass where
-  name  := "elimIdentities"
-  run   := elimIdentities
-  sound := fun prog sys _ fuel st _ => OutcomeObsEq.of_eq (elimIdentities_exact prog sys fuel st)
-
-/-- Dead-temp compare-and-branch fusion (`IrOp.fusedCmpBranch`). -/
-def fuseCmpBranchPass : VerifiedIrPass where
-  name  := "fuseCmpBranch"
-  run   := fuseCmpBranch
-  sound := fun prog _ hsys fuel st hwf => fuseCmpBranch_sound prog hsys fuel st hwf
-
-/-- Full Peephole pass (`elimIdentities >>> fuseCmpBranch`). -/
-def peepholePass : VerifiedIrPass where
-  name  := "peephole"
-  run   := peephole
-  sound := fun prog _ hsys fuel st hwf => peephole_sound prog hsys fuel st hwf
-
-/-- Strictly `O(N)` parameterized windowed range-check elimination with span bound `maxSpan`. -/
-def windowedRcePass (maxSpan : Nat := 4096) : VerifiedIrPass where
-  name  := s!"windowedRce({maxSpan})"
-  run   := windowedRceWithSpan maxSpan
-  sound := fun prog sys _ fuel st _ => OutcomeObsEq.of_eq (windowedRceWithSpan_sound maxSpan prog sys fuel st)
-
-/-- Strictly `O(N)` parameterized sBPF v1/v2 dynamic `r10` stack-frame hoisting with span bound `maxSpan`. -/
-def dynamicFramePass (maxSpan : Nat := 4096) : VerifiedIrPass where
-  name  := s!"dynamicFrame({maxSpan})"
-  run   := dynamicFrameWithSpan maxSpan
-  sound := fun prog sys _ fuel st _ => OutcomeObsEq.of_eq (dynamicFrameWithSpan_sound maxSpan prog sys fuel st)
-
-/-- Standard canonical optimization pipeline (`peephole >>> windowedRce >>> dynamicFrame`). -/
-def canonicalPipelinePass : VerifiedIrPass where
-  name  := "canonicalPipeline"
-  run   := optimizeIr
-  sound := fun prog _ hsys fuel st hwf => optimizeIr_sound prog hsys fuel st hwf
+/-- `O(N)` sBPF v1/v2 dynamic `r10` stack-frame hoisting with span bound `maxSpan`. -/
+def _root_.Trjitt.Pass.Contract.VerifiedIrPass.dynamicFrameWithSpan (maxSpan : Nat := 4096) :
+    VerifiedIrPass :=
+  .ofLocal s!"dynamicFrame({maxSpan})" (Trjitt.Pass.SpeculativeTrace.dynamicFrameWithSpan maxSpan)
+    (dynamicFrameWithSpan_entryPc maxSpan) (LocallySound.of_eq (dynamicFrameWithSpan_sound maxSpan))
 
 /-! ### 3.2 Untrusted ML / Bandit / Heuristic Policy Algebra -/
 
@@ -1164,16 +1111,28 @@ inductive PassChoice where
   | repeatPass (count : Nat) (inner : PassChoice)
   deriving Repr, BEq, DecidableEq, Inhabited
 
-/-- Interpret any `PassChoice` action into its verified pass morphism. -/
+/-- Interpret any `PassChoice` action into its verified pass. -/
 def interpretPassChoice : PassChoice → VerifiedIrPass
-  | .id                     => VerifiedIrPass.id
-  | .elimIdentities         => elimIdentitiesPass
-  | .fuseCmpBranch          => fuseCmpBranchPass
-  | .peephole               => peepholePass
-  | .windowedRce maxSpan    => windowedRcePass maxSpan
-  | .dynamicFrame maxSpan   => dynamicFramePass maxSpan
-  | .canonicalPipeline      => canonicalPipelinePass
-  | .repeatPass count inner => VerifiedIrPass.repeatN count (interpretPassChoice inner)
+  | .id                     => .id
+  | .elimIdentities         => .elimIdentities
+  | .fuseCmpBranch          => .fuseCmpBranch
+  | .peephole               => .peephole
+  | .windowedRce maxSpan    => .windowedRceWithSpan maxSpan
+  | .dynamicFrame maxSpan   => .dynamicFrameWithSpan maxSpan
+  | .canonicalPipeline      => .optimizeIr
+  | .repeatPass count inner => .repeatN count (interpretPassChoice inner)
+
+/-- Every `PassChoice` action is context-free. -/
+theorem interpretPassChoice_local (c : PassChoice) : LocallySound (interpretPassChoice c).run := by
+  induction c with
+  | id => exact LocallySound.id
+  | elimIdentities => exact VerifiedIrPass.elimIdentities_local
+  | fuseCmpBranch => exact VerifiedIrPass.fuseCmpBranch_local
+  | peephole => exact VerifiedIrPass.peephole_local
+  | windowedRce maxSpan => exact LocallySound.of_eq (windowedRceWithSpan_sound maxSpan)
+  | dynamicFrame maxSpan => exact LocallySound.of_eq (dynamicFrameWithSpan_sound maxSpan)
+  | canonicalPipeline => exact VerifiedIrPass.optimizeIr_local
+  | repeatPass count _ ih => exact LocallySound.repeatN count ih
 
 /-- Completely untrusted external ML / bandit / heuristic pass-schedule policy oracle. -/
 abbrev LearnedPassPolicy := VerifiedProgram → IrProg → List PassChoice
@@ -1182,6 +1141,28 @@ abbrev LearnedPassPolicy := VerifiedProgram → IrProg → List PassChoice
 def runPassSchedule : List PassChoice → IrProg → IrProg
   | [], prog      => prog
   | c :: cs, prog => runPassSchedule cs ((interpretPassChoice c).run prog)
+
+/-- A pass schedule as one verified pass. -/
+def schedulePass (schedule : List PassChoice) : VerifiedIrPass :=
+  VerifiedIrPass.seq (schedule.map interpretPassChoice)
+
+theorem runPassSchedule_eq (schedule : List PassChoice) (prog : IrProg) :
+    runPassSchedule schedule prog = (schedulePass schedule).run prog := by
+  induction schedule generalizing prog with
+  | nil => rfl
+  | cons c cs ih => exact ih _
+
+theorem schedulePass_local (schedule : List PassChoice) :
+    LocallySound (schedulePass schedule).run :=
+  LocallySound.seq fun p hp => by
+    obtain ⟨c, _, rfl⟩ := List.mem_map.1 hp
+    exact interpretPassChoice_local c
+
+/-- Every untrusted pass schedule fixes `entryPc`. -/
+theorem runPassSchedule_entryPc (schedule : List PassChoice) (prog : IrProg) :
+    (runPassSchedule schedule prog).entryPc = prog.entryPc := by
+  rw [runPassSchedule_eq]
+  exact (schedulePass schedule).entryPc_eq prog
 
 /-- Compile a `VerifiedProgram` using an arbitrary untrusted `LearnedPassPolicy`. -/
 def compileWithPolicy (policy : LearnedPassPolicy) (prog : VerifiedProgram) : IrProg :=
@@ -1193,13 +1174,8 @@ theorem runPassSchedule_sound (schedule : List PassChoice) (prog : IrProg)
     {sys : SyscallHandler} (hsys : SyscallWf sys)
     (fuel : Nat) (st : VmState) (hwf : RegsWf st) :
     OutcomeObsEq (runIrFuel (runPassSchedule schedule prog) sys fuel st) (runIrFuel prog sys fuel st) := by
-  induction schedule generalizing prog with
-  | nil => exact OutcomeObsEq.refl _
-  | cons c cs ih =>
-    simp only [runPassSchedule]
-    have h1 := ih ((interpretPassChoice c).run prog)
-    have h2 := (interpretPassChoice c).sound prog sys hsys fuel st hwf
-    exact h1.trans h2
+  rw [runPassSchedule_eq]
+  exact schedulePass_local schedule prog sys hsys fuel st hwf
 
 /-- **Universal IR Policy Soundness (`runLearnedPolicy_sound`):**
     Applying ANY arbitrary policy `policy : LearnedPassPolicy` to ANY `ir : IrProg`
@@ -1258,8 +1234,7 @@ private theorem runAdaptiveLoop_sound (policy : AdaptivePassPolicy) (prog : Veri
     | some c =>
       have h1 := runAdaptiveLoop_sound policy prog hsys fuel st hwf rem (stepIdx + 1)
         ((interpretPassChoice c).run ir)
-      have h2 := (interpretPassChoice c).sound ir sys hsys fuel st hwf
-      exact h1.trans h2
+      exact h1.trans (interpretPassChoice_local c ir sys hsys fuel st hwf)
 
 /-- **Hallucination-Proof Adaptive RL Policy Theorem (`adaptivePolicy_hallucination_proof`).** -/
 theorem adaptivePolicy_hallucination_proof (maxRounds : Nat) (policy : AdaptivePassPolicy)
@@ -3673,6 +3648,18 @@ end ProductionWitnesses
 #trjitt_verify_axioms windowedRceWithSpan_sound
 #trjitt_verify_axioms dynamicFrameWithSpan_sameVmStep
 #trjitt_verify_axioms dynamicFrameWithSpan_sound
+#trjitt_verify_axioms windowedRceWithSpan_entryPc
+#trjitt_verify_axioms dynamicFrameWithSpan_entryPc
+#trjitt_verify_axioms VerifiedIrPass.windowedRceWithSpan
+#trjitt_verify_axioms VerifiedIrPass.dynamicFrameWithSpan
+#trjitt_verify_axioms VerifiedIrPass.cond
+#trjitt_verify_axioms VerifiedIrPass.repeatN
+#trjitt_verify_axioms interpretPassChoice
+#trjitt_verify_axioms schedulePass
+#trjitt_verify_axioms interpretPassChoice_local
+#trjitt_verify_axioms runPassSchedule_eq
+#trjitt_verify_axioms schedulePass_local
+#trjitt_verify_axioms runPassSchedule_entryPc
 #trjitt_verify_axioms runPassSchedule_sound
 #trjitt_verify_axioms runLearnedPolicy_sound
 #trjitt_verify_axioms learnedPolicy_hallucination_proof

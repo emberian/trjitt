@@ -307,7 +307,7 @@ theorem compileCodeCAbi_ok_preserves_semantics
     ∃ ver prog,
       Version.ofFlags sbpfVer = some ver ∧
       verifyProgram ver code startPc.toNat = .ok prog ∧
-      (∀ (sys : SyscallHandler), Trjitt.Pass.FullPipeline.FullSyscallWf sys →
+      (∀ (sys : SyscallHandler), Trjitt.Pass.Contract.SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), RegsWf st → st.pc = prog.entryPc → st.frames = #[] →
           OutcomeObsEq (runIrFuel (Trjitt.Pass.FullPipeline.optimizeSbpfFull prog) sys fuel st)
             (Sbpf.runFuel prog sys fuel st)) := by

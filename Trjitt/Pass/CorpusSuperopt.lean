@@ -41,6 +41,7 @@ import ZellicX86.Spec.Step
 import Trjitt.AxiomGate
 import Trjitt.Pass.Ir
 import Trjitt.Pass.Pipeline
+import Trjitt.Pass.Contract
 import Trjitt.Tactics.PassSim
 import Trjitt.Tactics.LnsymSim
 import Trjitt.Tactics.ZellicX86Sim
@@ -53,6 +54,7 @@ open Trjitt.Sbpf
 open Trjitt.Pass.Ir
 open Trjitt.Pass.Peephole
 open Trjitt.Pass.Pipeline
+open Trjitt.Pass.Contract
 open Trjitt.Tactics.PassSim
 open Trjitt.Tactics.LnsymSim
 open Trjitt.Tactics.ZellicX86Sim
@@ -1849,15 +1851,6 @@ end SignZeroExt
 
 section CorpusIrPass
 
-/-- PC-preserving well-formed syscall handler contract (standard for all Solana SVM syscalls). -/
-structure SyscallPcWf (sys : SyscallHandler) : Prop where
-  toSyscallWf : SyscallWf sys
-  pc_frames : ∀ (hash : UInt32) (vm vm' : VmState),
-    RegsWf vm → sys hash vm = .cont vm' → vm'.pc = vm.pc ∧ vm'.frames = vm.frames
-
-theorem defaultSyscallHandler_pcWf : SyscallPcWf defaultSyscallHandler :=
-  ⟨defaultSyscallHandler_wf, fun _ _ _ _ h => by simp [defaultSyscallHandler] at h⟩
-
 /-- Check whether `prog` contains any indirect register call (`callReg`). -/
 def progHasCallRegAux (ops : Array (Option IrOp)) (i : Nat) : Bool :=
   if h : i < ops.size then
@@ -3020,5 +3013,22 @@ end CorpusIrPass
 #trjitt_verify_axioms x64_movsxd_sign_extend_eq_shl32_arsh32
 #trjitt_verify_axioms corpusSuperopt_sound
 #trjitt_verify_axioms corpusSuperoptPipeline_sound
+
+/-! ## Verified pass instance -/
+
+theorem corpusSuperoptPass_entryPc (prog : IrProg) :
+    (corpusSuperoptPass prog).entryPc = prog.entryPc := by
+  unfold corpusSuperoptPass
+  split <;> rfl
+
+/-- Corpus-mined superoptimization (control-flow sensitive: sound from entry states). -/
+def _root_.Trjitt.Pass.Contract.VerifiedIrPass.corpusSuperopt : VerifiedIrPass where
+  name       := "corpusSuperoptPass"
+  run        := corpusSuperoptPass
+  entryPc_eq := corpusSuperoptPass_entryPc
+  sound      := fun prog _ hsys fuel st hst =>
+    corpusSuperopt_sound prog hsys fuel st hst.regsWf hst.pc hst.frames
+
+#trjitt_verify_axioms corpusSuperoptPass_entryPc
 
 end Trjitt.Pass.CorpusSuperopt

@@ -1,0 +1,300 @@
+import Trjitt.Sbpf
+import Trjitt.SbpfSem
+import Trjitt.Pass.Ir
+import Trjitt.Pass.Pipeline
+import Trjitt.NativeExec
+import Trjitt.Examples.SolanaVault
+import Trjitt.DiffFuzz
+
+/-!
+# Real-Silicon Wall-Clock `ns/CU` Benchmark Suite (`Trjitt.Bench`)
+
+Measures live in-process native hardware throughput (`ns/CU` and `Gops/s`, 1,000,000 iterations
+amortizing W^X `mmap`/`mprotect`/I-cache-flush setup outside the monotonic timing loop) across
+five representative Solana sBPF workloads:
+1. `vaultSolventTransfer` (sBPF v1): SPL vault solvency, rent-reserve & overflow-checked transfer
+2. `fnv1aLoop64B`         (sBPF v0): 64-byte iterative FNV-1a streaming hash loop (`LDDW` + loop)
+3. `ammMulDiv64`          (sBPF v0): guarded constant-product AMM `dy = (y * dx) / (x + dx)` swap
+4. `cryptoArx64Round`     (sBPF v0): 64-round 256-bit ARX (Add-Rotate-XOR) crypto mixing kernel
+5. `defiAccount8Field`    (sBPF v1): 8-field DeFi margin/health-factor struct update with
+                                     `WindowedRce`, `DynamicFrame`, and `Peephole` firing together
+
+Every benchmark is bit-for-bit differential-verified against `Sbpf.runFuel` and `optimizeSbpf`
+(exit code, `r0`, exact CU consumption, and guest memory readback) prior to recording timings.
+-/
+
+namespace Trjitt.Bench
+
+open Trjitt.Sbpf
+open Trjitt.Pass.Ir
+open Trjitt.Pass.Pipeline
+open Trjitt.NativeExec
+open Trjitt.Examples.SolanaVault
+open Trjitt.DiffFuzz
+
+/-! ## 1. Additional Production Benchmark Kernels -/
+
+/-- **Workload 4: 64-Round 256-bit ARX Crypto Mixing Kernel (`cryptoArx64RoundProg`, sBPF v0).**
+Runs `r5` rounds (default 64) of 4-word (256-bit) Add-Rotate-XOR mixing in pinned guest registers
+`r0, r2, r3, r4` (using `r6` for bit-rotations `<<< 13 / >>> 51`, `<<< 17 / >>> 47`, `<<< 32 / >>> 32`),
+consuming `20 * rounds + 7` exact Solana CUs (`1,287` CUs for 64 rounds). -/
+def cryptoArx64RoundProg : VerifiedProgram := Id.run do
+  let insns : Array Insn := #[
+    -- Block 0 (PC 0..3): Seed 256-bit state via LDDW/constants (4 insns, 6 slots)
+    .lddw 0 0x243f6a8885a308d3,      -- PC 0..1: r0 := state[0]
+    .lddw 2 0x13198a2e03707344,      -- PC 2..3: r2 := state[1]
+    .lddw 3 0xa4093822299f31d0,      -- PC 4..5: r3 := state[2]
+    .lddw 4 0x082efa98ec4e6c89,      -- PC 6..7: r4 := state[3]
+    .alu64Reg .xor 0 1,              -- PC 8:    mix caller seed r1 into r0
+    .jcc64Imm .eq 5 20 0,            -- PC 9:    if rounds == 0 goto exit (PC 30)
+    -- Block 1 (PC 10..29): 20-instruction ARX round body with backward loop branch
+    .alu64Reg .add 0 2,              -- PC 10: r0 += r2
+    .alu64Reg .xor 4 0,              -- PC 11: r4 ^= r0
+    .alu64Reg .mov 6 4,              -- PC 12: rotl64(r4, 13)
+    .alu64Imm .lsh 6 13,             -- PC 13
+    .alu64Imm .rsh 4 51,             -- PC 14
+    .alu64Reg .or  4 6,              -- PC 15
+    .alu64Reg .add 3 4,              -- PC 16: r3 += r4
+    .alu64Reg .xor 2 3,              -- PC 17: r2 ^= r3
+    .alu64Reg .mov 6 2,              -- PC 18: rotl64(r2, 17)
+    .alu64Imm .lsh 6 17,             -- PC 19
+    .alu64Imm .rsh 2 47,             -- PC 20
+    .alu64Reg .or  2 6,              -- PC 21
+    .alu64Reg .add 0 2,              -- PC 22: r0 += r2
+    .alu64Reg .xor 4 0,              -- PC 23: r4 ^= r0
+    .alu64Reg .mov 6 4,              -- PC 24: rotl64(r4, 32)
+    .alu64Imm .lsh 6 32,             -- PC 25
+    .alu64Imm .rsh 4 32,             -- PC 26
+    .alu64Reg .or  4 6,              -- PC 27
+    .alu64Imm .sub 5 1,              -- PC 28: rounds -= 1
+    .jcc64Imm .ne  5 (-20) 0,        -- PC 29: if rounds != 0 goto PC 10 (29 + 1 - 20 = 10)
+    -- Block 2 (PC 30..33): Fold 256-bit state into r0 & exit
+    .alu64Reg .xor 0 2,              -- PC 30
+    .alu64Reg .xor 0 3,              -- PC 31
+    .alu64Reg .xor 0 4,              -- PC 32
+    .exit                            -- PC 33
+  ]
+  match assembleInsns .v0 insns with
+  | .ok raw =>
+    match verifyProgram .v0 raw 0 with
+    | .ok p => p
+    | .error _ => default
+  | .error _ => default
+
+/-- **Workload 5: 8-Field DeFi Margin Account-Struct Kernel (`defiAccount8FieldProg`, sBPF v1).**
+Layout at `r1` (`0x4_0000_0000`, 64 bytes = 8 × `u64` fields):
+- `[r1 +  0]`: `collateral`
+- `[r1 +  8]`: `debt`
+- `[r1 + 16]`: `oracle_price`
+- `[r1 + 24]`: `ltv_bps`       (e.g., 8000 = 80%)
+- `[r1 + 32]`: `accrued_fee`
+- `[r1 + 40]`: `delta_borrow`
+- `[r1 + 48]`: `slot_ts`
+- `[r1 + 56]`: `nonce`
+
+Fires ALL 3 universal optimization passes (`Peephole` identity + dead-temp branch fusion,
+`WindowedRce` coalesced 8-field `r1` loads & stores, and `DynamicFrame` sBPF v1 `r10` frame bump
++ stack spills/reloads). -/
+def defiAccount8FieldProg : VerifiedProgram := Id.run do
+  let insns : Array Insn := #[
+    -- Block 0 (PC 0..15): Dynamic stack bump + coalesced 8-field input loads + stack spills + health check
+    .alu64Imm .add 10 (-64),         -- PC 0:  r10 -= 64 (`frameBump`)
+    .ldx .b8 2 1 0,                  -- PC 1:  r2 := collateral (`checkedWindow` #1)
+    .ldx .b8 3 1 8,                  -- PC 2:  r3 := debt (`fastMemLoad`)
+    .ldx .b8 4 1 16,                 -- PC 3:  r4 := oracle_price (`fastMemLoad`)
+    .ldx .b8 5 1 24,                 -- PC 4:  r5 := ltv_bps (`fastMemLoad`)
+    .ldx .b8 6 1 32,                 -- PC 5:  r6 := accrued_fee (`fastMemLoad`)
+    .ldx .b8 7 1 40,                 -- PC 6:  r7 := delta_borrow (`fastMemLoad`)
+    .ldx .b8 8 1 48,                 -- PC 7:  r8 := slot_ts (`fastMemLoad`)
+    .ldx .b8 9 1 56,                 -- PC 8:  r9 := nonce (`fastMemLoad`)
+    .stx .b8 10 6 (-8),              -- PC 9:  spill accrued_fee (`fastStackStoreReg`)
+    .stx .b8 10 8 (-16),             -- PC 10: spill slot_ts (`fastStackStoreReg`)
+    .stx .b8 10 9 (-24),             -- PC 11: spill nonce (`fastStackStoreReg`)
+    .endian .le64 4,                 -- PC 12: identity -> `nop 1`
+    .alu64Reg .add 3 7,              -- PC 13: new_debt = debt + delta_borrow
+    .alu64Reg .mov 0 2,              -- PC 14: r0 := collateral
+    .alu64Reg .mul 0 4,              -- PC 15: r0 := collateral * price
+    .alu64Reg .mul 0 5,              -- PC 16: r0 := collateral * price * ltv_bps
+    .alu64Imm .div 0 10000,          -- PC 17: r0 := max_borrow_value
+    .alu64Reg .mov 6 0,              -- PC 18: dead temp -> `fusedCmpBranch` #1
+    .jcc64Reg .lt 6 3 12,            -- PC 19: if max_borrow < new_debt goto PC 32 (abort!)
+    -- Block 1 (PC 20..31): Compute fee, increment nonce/slot, coalesced 8-field commit stores!
+    .ldx .b8 6 10 (-8),              -- PC 20: reload accrued_fee (`fastStackLoad`)
+    .ldx .b8 8 10 (-16),             -- PC 21: reload slot_ts (`fastStackLoad`)
+    .ldx .b8 9 10 (-24),             -- PC 22: reload nonce (`fastStackLoad`)
+    .alu64Imm .rsh 7 8,              -- PC 23: fee_inc = delta_borrow >> 8
+    .alu64Reg .add 6 7,              -- PC 24: accrued_fee += fee_inc
+    .alu64Imm .add 8 1,              -- PC 25: slot_ts += 1
+    .alu64Imm .add 9 1,              -- PC 26: nonce += 1
+    .stx .b8 1 3 8,                  -- PC 27: [r1 + 8]  := new_debt (`checkedWindow` #2)
+    .stx .b8 1 6 32,                 -- PC 28: [r1 + 32] := accrued_fee (`fastMemStoreReg`)
+    .stx .b8 1 8 48,                 -- PC 29: [r1 + 48] := slot_ts (`fastMemStoreReg`)
+    .stx .b8 1 9 56,                 -- PC 30: [r1 + 56] := nonce (`fastMemStoreReg`)
+    .exit,                           -- PC 31: return max_borrow_value in r0
+    -- Block 2 (PC 32..34): Unhealthy position abort
+    .stImm .b8 1 40 0,               -- PC 32: clear delta_borrow
+    .alu64Imm .mov 0 0,              -- PC 33: r0 := 0 (rejected)
+    .exit                            -- PC 34: exit
+  ]
+  match assembleInsns .v1 insns with
+  | .ok raw =>
+    match verifyProgram .v1 raw 0 with
+    | .ok p => p
+    | .error _ => default
+  | .error _ => default
+
+/-! ## 2. Benchmark Workload Suite & Measurement Harness -/
+
+structure BenchCase where
+  name     : String
+  prog     : VerifiedProgram
+  initVm   : VmState
+  fuel     : Nat
+  iters    : Nat
+
+def defaultBenchCases (iters : Nat := 1000000) : Array BenchCase :=
+  let payload64 : ByteArray := Id.run do
+    let mut b := ByteArray.emptyWithCapacity 64
+    for i in [0:64] do
+      b := b.push ((i * 37 + 0x53) % 256).toUInt8
+    return b
+  let cryptoVm : VmState := {
+    regs   := #[0, 0x0123456789ABCDEF, 0, 0, 0, 64, 0, 0, 0, 0, 0x200000080]
+    pc     := 0
+    cu     := 10000
+    frames := #[]
+    mem    := mkSolanaMem ByteArray.empty 0
+  }
+  let defiInput := packU64Fields [500000, 100000, 100, 8000, 250, 25000, 42000000, 7]
+  let defiVm := mkSolanaState defiInput 10000 0 0
+  #[
+    { name   := "vaultSolventTransfer"
+      prog   := vaultSolventTransferProg
+      initVm := mkSolanaState (packU64Fields [5000, 1200, 1500, 1000, 0]) 10000
+      fuel   := 256
+      iters  := iters },
+    { name   := "fnv1aLoop64B"
+      prog   := fnv1aLoopProg
+      initVm := { mkSolanaState payload64 10000 0 64 with
+                  mem := { (mkSolanaMem payload64 0) with input := { vaddr := 0x400000000, data := payload64, writable := true } } }
+      fuel   := 1024
+      iters  := iters },
+    { name   := "ammMulDiv64"
+      prog   := ammMulDiv64Prog
+      initVm := { mkSolanaState (packU64Fields [1000000, 2000000, 250000, 0]) 10000 with
+                  mem := mkSolanaMem (packU64Fields [1000000, 2000000, 250000, 0]) 0 }
+      fuel   := 256
+      iters  := iters },
+    { name   := "cryptoArx64Round"
+      prog   := cryptoArx64RoundProg
+      initVm := cryptoVm
+      fuel   := 4096
+      iters  := iters },
+    { name   := "defiAccount8Field"
+      prog   := defiAccount8FieldProg
+      initVm := defiVm
+      fuel   := 256
+      iters  := iters }
+  ]
+
+structure BenchRow where
+  name         : String
+  version      : Version
+  mode         : String
+  iters        : Nat
+  cuPerCall    : Nat
+  elapsedNs    : Nat
+  codeBytes    : Nat
+  stats        : PipelineStats
+  r0           : UInt64
+  deriving Repr
+
+/-- Format a fixed-point decimal ratio `num / den` with 3 decimal places without floats. -/
+private def formatFixed3 (num den : Nat) : String :=
+  if den == 0 then "0.000"
+  else
+    let scaled := (num * 1000 + den / 2) / den
+    let whole := scaled / 1000
+    let frac := scaled % 1000
+    let fracStr :=
+      if frac < 10 then s!"00{frac}"
+      else if frac < 100 then s!"0{frac}"
+      else s!"{frac}"
+    s!"{whole}.{fracStr}"
+
+def formatBenchTable (archLabel backendName : String) (rows : Array BenchRow) : String := Id.run do
+  let mut out := s!"### `{archLabel}` (`{backendName}`) Wall-Clock `ns/CU` Benchmark Table\n\n"
+  out := out ++ "| Workload | Ver | Mode | CUs/call | Iters | Elapsed (ms) | **ns/CU** | **Gops/s** | Code (B) | Pass Stats (`nop/fuse/win/fMem/frm/fStk`) |\n"
+  out := out ++ "|---|---:|---|---:|---:|---:|---:|---:|---:|---|\n"
+  for row in rows do
+    let totalCu := row.cuPerCall * row.iters
+    let nsPerCu := formatFixed3 row.elapsedNs totalCu
+    let gops := formatFixed3 totalCu row.elapsedNs
+    let elapsedMs := formatFixed3 row.elapsedNs 1000000
+    let verStr := match row.version with | .v0 => "v0" | .v1 => "v1" | .v2 => "v2" | .v3 => "v3"
+    let st := row.stats
+    let passStr := s!"{st.nopEliminations}/{st.fusedCmpBranches}/{st.checkedWindows}/{st.fastMemOps}/{st.frameBumps}/{st.fastStackOps}"
+    out := out ++ s!"| `{row.name}` | {verStr} | {row.mode} | {row.cuPerCall} | {row.iters} | {elapsedMs} | **{nsPerCu}** | **{gops}** | {row.codeBytes} | `{passStr}` |\n"
+  return out
+
+/-- Run all 5 workloads on live hardware (both block-coalesced `compileSbpf` and optimizing
+`compileIr (optimizeSbpf prog)`), verifying exact bit-for-bit agreement with `Sbpf.runFuel` first! -/
+def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array BenchRow) := do
+  let cases := defaultBenchCases iters
+  let mut rows : Array BenchRow := #[]
+  for bc in cases do
+    let optIr := optimizeSbpf bc.prog
+    let stats := collectPipelineStats optIr
+    -- Reference check
+    let (expCode, expVm) ← match Sbpf.runFuel bc.prog defaultSyscallHandler bc.fuel bc.initVm with
+      | .halt c s => pure (c, s)
+      | .cont _   => throw <| IO.userError s!"bench {bc.name}: reference interpreter did not halt"
+    if expCode != .ok then
+      throw <| IO.userError s!"bench {bc.name}: expected .ok, got {repr expCode}"
+    let cuPerCall := (bc.initVm.cu - expVm.cu).toInt.toNat
+    if cuPerCall == 0 then
+      throw <| IO.userError s!"bench {bc.name}: zero CU consumed"
+
+    -- Verify optimized IR interpreter matches
+    match runIrFuel optIr defaultSyscallHandler bc.fuel bc.initVm with
+    | .halt .ok optVm =>
+      if optVm.cu != expVm.cu || optVm.getReg 0 != expVm.getReg 0 || optVm.mem.input.data != expVm.mem.input.data then
+        throw <| IO.userError s!"bench {bc.name}: optimizeSbpf mismatch"
+    | other =>
+      throw <| IO.userError s!"bench {bc.name}: optimizeSbpf did not halt .ok"
+
+    let runOne (mode : String) (code : ByteArray) : IO BenchRow := do
+      -- 1. Single-iteration exactness + memory readback verification
+      let check ← execNativeFull code 0 bc.initVm.regs bc.initVm.cu
+        bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data 1
+      if check.exitCode != 0 || check.cuLeft != expVm.cu || check.regs[0]! != expVm.getReg 0 ||
+         check.input != expVm.mem.input.data || check.stack != expVm.mem.stack.data then
+        throw <| IO.userError s!"bench {bc.name} [{mode}]: native mismatch (ec={check.exitCode}, cu={check.cuLeft} vs {expVm.cu}, r0={check.regs[0]!} vs {expVm.getReg 0})"
+      -- 2. Warmup
+      let warmIters := Nat.min 10000 bc.iters
+      let _ ← execNative code 0 bc.initVm.regs bc.initVm.cu
+        bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data warmIters
+      -- 3. Timed production run (`iters` iterations, deterministic mutable buffer reset per iter)
+      let res ← execNative code 0 bc.initVm.regs bc.initVm.cu
+        bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data bc.iters
+      if res.exitCode != 0 || res.cuLeft != expVm.cu || res.regs[0]! != expVm.getReg 0 then
+        throw <| IO.userError s!"bench {bc.name} [{mode}]: post-iter drift! (ec={res.exitCode}, cu={res.cuLeft} vs {expVm.cu}, r0={res.regs[0]!} vs {expVm.getReg 0})"
+      return {
+        name := bc.name
+        version := bc.prog.version
+        mode
+        iters := bc.iters
+        cuPerCall
+        elapsedNs := res.elapsedNs.toNat
+        codeBytes := code.size
+        stats
+        r0 := res.regs[0]!
+      }
+
+    let sbpfCode := backend.compileSbpf bc.prog
+    let irCode := backend.compileIr optIr
+    rows := rows.push (← runOne "sbpf-jit" sbpfCode)
+    rows := rows.push (← runOne "opt-ir-jit" irCode)
+  return rows
+
+end Trjitt.Bench

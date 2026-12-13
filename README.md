@@ -28,7 +28,7 @@
   • Certified against `leanprover/LNSym` (`decode_raw_inst`,  • Certified against `ZellicX86.Decode.decode` & `ZellicX86.step`
     unmodified `Arm.run`, + DDI 0487 `UDIV`/`SDIV`/`MSUB`)      across ALL Intel SDM undefined-flag `Req` oracle choices
   • `lnsymCostedIsa`: W^X + ARMv8 non-coherent I-cache        • `#DE`-free guarded `DIV`/`IDIV` & compact `disp0`/`disp8`/`rel8`
-  • Live Apple Silicon `MAP_JIT` execution (`< 0.24 ns/CU`)   • Linux `mmap(RW)` → `mprotect(RX)` + `< 2^47` LA48 guard
+  • Live Apple Silicon `MAP_JIT` execution (`0.11-0.36 ns/CU`) • Linux `mmap(RW)` → `mprotect(RX)` + `< 2^47` LA48 guard
 ```
 
 ---
@@ -81,27 +81,58 @@ Every pass operates over meter-exact `IrProg` (`liftSbpf_exact`), preserving exa
 
 ## Live Differential Fuzzing & Native `MAP_JIT` Performance
 
+All numbers below were measured on an Apple M2 Max (macOS, `arm64-lnsym` backend) on 2026-12-13 from a single build of `lake exe trjitt`.
+
 `Trjitt/DiffFuzz.lean` generates randomized multi-block sBPF `v0..v3` programs (64/32-bit ALU chains, `0` & `INT_MIN / -1` division edges, forward diamonds, counted loops, 4-region `GuestMem` RCE windows, `v2` dynamic `r10` frames, `CallFrame` depth limits, and CU exhaustion) and checks **bit-for-bit equality** across `Sbpf.runFuel`, `optimizeSbpf` (`runIrFuel`), ELF64 `.so` assembly/loading, and live W^X hardware execution:
 
 ```text
 $ lake exe trjitt fuzz 2000
-[DiffFuzz PASS] 2009/2009 programs 100% bit-exact (2047 ms)
+[DiffFuzz PASS] 2009/2009 programs 100% bit-exact (1298 ms)
   Backend          : arm64-lnsym (native Sbpf checks=2009, native OptIr checks=2009, ELF64 round-trips=209)
   sBPF versions    : v0:500, v1:500, v2:500, v3:500
   Fuzz families    : alu_chain:336, div_edge:336, diamonds_jcc:332, counted_loop:332, mem_rce_frame:332, cu_calls_overrun:332
-  ExitCodes hit    : ok:1533, outOfCompute:124, divByZeroOrOverflow:79, accessViolation:149, callDepthExceeded:63, executionOverrun:61
-  Optimizer firing : nops=807, fusedBranches=642, checkedWindows=1176, fastMemOps=3903, frameBumps=170, fastStackOps=1336
+  ExitCodes hit    : ok:1525, outOfCompute:94, divByZeroOrOverflow:79, accessViolation:147, callDepthExceeded:88, invalidCallTarget:39, executionOverrun:37
+  Optimizer firing : nops=807, fusedBranches=642, checkedWindows=1198, fastMemOps=3925, frameBumps=170, fastStackOps=1336
 ```
 
-Sample steady-state Apple Silicon `MAP_JIT` throughput (`lake exe trjitt bench 1000000`, in-process `CLOCK_MONOTONIC` over `1,000,000` calls per workload):
+Steady-state `MAP_JIT` throughput (`lake exe trjitt bench 1000000`, in-process `CLOCK_MONOTONIC` over `1,000,000` calls per workload):
 
-| Workload | Ver | `sbpf-jit` `ns/CU` | **`opt-ir-jit` `ns/CU`** | Peak Throughput | Optimizer Speedup |
-| :--- | :---: | ---: | ---: | ---: | ---: |
-| `cryptoArx64Round` (64-round ARX hash core) | `v0` | `0.192 ns/CU` | **`0.173 ns/CU`** | **`5.77 Gops/s`** | `1.11×` |
-| `fnv1aLoop64B` (64-byte iterative FNV-1a loop) | `v0` | **`0.230 ns/CU`** | `0.260 ns/CU` | **`4.35 Gops/s`** | — |
-| `defiAccount8Field` (8-field DeFi struct window) | `v1` | `0.718 ns/CU` | **`0.394 ns/CU`** | **`2.54 Gops/s`** | **`1.82×` faster** |
-| `ammMulDiv64` (guarded AMM constant-product swap) | `v0` | `0.556 ns/CU` | **`0.431 ns/CU`** | **`2.32 Gops/s`** | **`1.29×` faster** |
-| `vaultSolventTransfer` (SPL solvency + transfer) | `v1` | `0.821 ns/CU` | **`0.532 ns/CU`** | **`1.88 Gops/s`** | **`1.54×` faster** |
+| Workload | Ver | CUs/call | `sbpf-jit` `ns/CU` | **`opt-ir-jit` `ns/CU`** | Peak Throughput | Optimizer Speedup |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `cryptoArx64Round` (64-round ARX hash core) | `v0` | 1290 | `0.161` | **`0.108`** | **`9.25 Gops/s`** | **`1.49×`** |
+| `fnv1aLoop64B` (64-byte iterative FNV-1a loop) | `v0` | 388 | `0.118` | **`0.117`** | **`8.57 Gops/s`** | `1.01×` |
+| `defiAccount8Field` (8-field DeFi struct window) | `v1` | 32 | `0.499` | **`0.219`** | **`4.57 Gops/s`** | **`2.28×`** |
+| `ammMulDiv64` (guarded AMM constant-product swap) | `v0` | 22 | `0.393` | **`0.292`** | **`3.43 Gops/s`** | **`1.35×`** |
+| `vaultSolventTransfer` (SPL solvency + transfer) | `v1` | 22 | `0.558` | **`0.362`** | **`2.76 Gops/s`** | **`1.54×`** |
+
+The same run times the pure-Lean `Trjitt.FastEmit` compiler (unboxed `UInt32`/`ByteArray` emitters proved equal to the reference `List BitVec` emitters via `@[csimp]`) and warm replay out of the persistent `NativeArena` (no per-transaction `mmap`/`mprotect`/`malloc`/`free`):
+
+| Workload | Slots | `optimizeSbpf` | `fastCompileSbpf` | vs `List BitVec` emitter | Cold install + 1st run | Warm `Arena` run | Code |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vaultSolventTransfer` | 26 | 3.7 µs | 12.3 µs | **32.2×** | 17.3 µs | 0.012 µs | 5,388 B |
+| `ammMulDiv64` | 26 | 2.9 µs | 9.9 µs | **27.2×** | 3.5 µs | 0.009 µs | 3,672 B |
+| `defiAccount8Field` | 35 | 4.1 µs | 24.0 µs | **27.0×** | 16.1 µs | 0.011 µs | 8,932 B |
+| `contract10kSlots` | 10,000 | 1.22 ms | 4.37 ms (2.29 Minsn/s) | **31.6×** | 0.86 ms | 1.41 µs | 1.94 MB |
+
+### Deployed Solana mainnet programs
+
+`lake exe trjitt bench-mainnet <dir> --exec` runs the loader, verifier, both optimizer pipelines, and both native code generators over every `.so` in a directory. The corpus is eight programs as deployed on mainnet (1,043,149 sBPF instructions); `scripts/fetch_mainnet_corpus.py` downloads them into `corpus/mainnet/` and checks each against the SHA-256 manifest in `corpus/mainnet.sha256`, so the numbers below refer to exact binaries.
+
+| Program | sBPF | Insns | Verify | `optimizeSbpf` | ARM64 codegen | ARM64 code | x86-64 codegen | x86-64 code |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `jupiter_v6` | v3 | 258,139 | 25.2 ms | 606 ms | 7.74 s | 50.3 MiB | 2.26 s | 20.3 MiB |
+| `meteora_dlmm` | v0 | 238,640 | 19.9 ms | 622 ms | 8.06 s | 49.8 MiB | 2.17 s | 20.3 MiB |
+| `pump_fun` | v0 | 217,728 | 17.7 ms | 231 ms | 7.54 s | 49.6 MiB | 2.08 s | 19.7 MiB |
+| `orca_whirlpool` | v0 | 168,395 | 14.4 ms | 182 ms | 5.61 s | 35.5 MiB | 1.48 s | 14.3 MiB |
+| `raydium_cpmm` | v0 | 80,568 | 6.8 ms | 82 ms | 2.38 s | 16.2 MiB | 0.67 s | 6.6 MiB |
+| `spl_token_2022` | v0 | 64,164 | 6.1 ms | 62 ms | 1.59 s | 10.2 MiB | 0.44 s | 4.5 MiB |
+| `spl_token` | v0 | 12,061 | 1.4 ms | 2.8 ms | 0.31 s | 2.1 MiB | 0.08 s | 0.8 MiB |
+| `lean_proof_market` | v3 | 3,454 | 0.5 ms | 0.6 ms | 0.09 s | 0.6 MiB | 0.02 s | 0.3 MiB |
+| **total** | | **1,043,149** | **92 ms** | **1.79 s** | **33.3 s** | **214 MiB** | **9.2 s** | **87 MiB** |
+
+All eight load, verify, optimize, and compile on both targets. Two gaps are visible in that table and are the current performance work: `bench-mainnet` still drives the reference `List BitVec` ARM64 emitter (0.03 Minsn/s) rather than `FastEmit` (2.3 Minsn/s on `contract10kSlots`), and emitted code averages ~205 B per sBPF instruction on ARM64 and ~85 B on x86-64.
+
+`--exec` runs each program on two synthetic inputs (no accounts, and one account with an 8-byte instruction) through the reference interpreter, the IR interpreter, and both native JIT modes, and requires all four to agree bit-for-bit on exit code, `r0`, CU count, and memory. All 16 runs agree. With synthetic inputs most programs stop early (15–730 CU): `spl_token` `InitializeMint2` runs to completion and its decoded mint state is checked, while the DeFi programs exit through `sol_panic_` or an access violation on input validation. These runs exercise loading, relocation, and the entry paths of real binaries; differential execution of recorded mainnet transactions against Agave is not yet part of the harness.
 
 ---
 
@@ -123,6 +154,10 @@ lake exe trjitt bench 1000000
 
 # Verify, optimize, JIT-compile, and execute an sBPF v0..v3 ELF64 shared object (.so):
 lake exe trjitt run-elf path/to/program.so --input-hex 0011223344556677 --cu 200000
+
+# Fetch the pinned mainnet corpus, then load/verify/optimize/compile all of it with differential execution:
+scripts/fetch_mainnet_corpus.py
+lake exe trjitt bench-mainnet corpus/mainnet --exec --md mainnet-report.md
 ```
 
 ## License

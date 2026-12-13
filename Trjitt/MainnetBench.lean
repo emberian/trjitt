@@ -366,11 +366,17 @@ def haltSite (prog : VerifiedProgram) (code : ExitCode) (vm : VmState) : String 
       if vm.pc ≥ 1 && (insnAt (vm.pc - 1)).isSome then vm.pc - 1
       else if vm.pc ≥ 2 then vm.pc - 2 else vm.pc
     else vm.pc
+  let hex (v : UInt64) : String := s!"0x{String.ofList (Nat.toDigits 16 v.toNat)}"
+  let ea (base : Reg) (off : Int16) (w : MemWidth) : String :=
+    s!" ea={hex (vm.getReg base + off.toInt64.toUInt64)}/{w.bytes}B"
   let what := match insnAt sitePc with
     | some (.callSyscall h) => s!"call {syscallName h}"
+    | some i@(.ldx w _ src off) => (repr i).pretty 120 ++ ea src off w
+    | some i@(.stx w dst _ off) => (repr i).pretty 120 ++ ea dst off w
+    | some i@(.stImm w dst off _) => (repr i).pretty 120 ++ ea dst off w
     | some i => (repr i).pretty 120
     | none => "?"
-  s!" @pc={sitePc} depth={vm.frames.size} [{what}]"
+  s!" @pc={sitePc} depth={vm.frames.size} r10={hex (vm.getReg 10)} [{what}]"
 
 /-- Execute one scenario on the reference interpreter, the optimized-IR interpreter, and (if
 available) the host native JIT for both the direct and optimized-IR backends; returns a report

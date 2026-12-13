@@ -44,6 +44,20 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.Emit.X64.emitGuardedDivX64_zellic_sound
 #trjitt_verify_axioms Trjitt.Emit.X64.compileJccX64_zellic_sound
 #trjitt_verify_axioms Trjitt.Emit.X64.compileAluBlockX64_zellic_sound
+#trjitt_verify_axioms Trjitt.FastEmit.sext32To64_eq_fast
+#trjitt_verify_axioms Trjitt.FastEmit.wordsToBytes_eq_fastWordsToBytes
+#trjitt_verify_axioms Trjitt.FastEmit.fastEmitAluInsn_eq
+#trjitt_verify_axioms Trjitt.FastEmit.fastCompileAluBlock_eq
+#trjitt_verify_axioms Trjitt.FastEmit.fastEmitMemTranslate_eq
+#trjitt_verify_axioms Trjitt.FastEmit.fastEmitWindowCheck_eq
+#trjitt_verify_axioms Trjitt.FastEmit.fastEmitPrologue_eq
+#trjitt_verify_axioms Trjitt.FastEmit.fastEmitEpilogues_eq
+#trjitt_verify_axioms Trjitt.FastEmit.fastEmitSbpfInsnAt_eq
+#trjitt_verify_axioms Trjitt.FastEmit.fastEmitFusedBranchAt_eq
+#trjitt_verify_axioms Trjitt.FastEmit.peephole_eq_fast
+#trjitt_verify_axioms Trjitt.FastEmit.windowedRce_eq_fast
+#trjitt_verify_axioms Trjitt.FastEmit.dynamicFrame_eq_fast
+#trjitt_verify_axioms Trjitt.FastEmit.optimizeSbpf_eq_fast
 
 /-- Assemble little-endian 32-bit words into a `ByteArray`. -/
 private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do
@@ -267,7 +281,7 @@ private def parseRunElfArgs (args : List String) : Except String RunElfOpts := d
 private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) : IO Unit := do
   let bName := match backend? with | some b => b.name | none => "ir-only"
   IO.println s!"trjitt v0.3.0 — verified Solana sBPF v0..v3 JIT over LNSym ARMv8-A & ZellicX86 (host: {archName arch}, backend: {bName})"
-  IO.println "  [AxiomGate] 33/33 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
+  IO.println "  [AxiomGate] 47/47 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
   let ctxSz ← leanSvmCtxSize
   if ctxSz != 0xCC0 then
     throw <| IO.userError s!"LeanSvmJitContext C sizeof mismatch: got {ctxSz}, expected 0xCC0 (3264)"
@@ -317,6 +331,15 @@ private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) 
     if !rejected then
       throw <| IO.userError "FFI failed to reject unaligned AArch64 entryOff"
     IO.println "  [FFI Hardening] LA48 <2^47 guards, 100-iter buffer reset + readback, and AArch64 alignment guard PASS"
+    let arena ← Arena.create (codeCapBytes := 65536) (stackCapBytes := 4096) (heapCapBytes := 4096) (inputCapBytes := 4096)
+    let slot1 ← Arena.installCode arena bytes
+    let ares1 ← Arena.execSlot arena slot1 0 (#[1337] ++ Array.replicate 10 0) 1000
+    let slot2 ← Arena.installCode arena mutCode
+    let ares2 ← Arena.execSlotFull arena slot2 0 (Array.replicate 11 0) 1000 ByteArray.empty ByteArray.empty ByteArray.empty seedInp 100
+    let ast ← Arena.stats arena
+    if ares1.regs[0]! != 1379 || ares2.regs[0]! != 43 || ares2.input.get! 0 != 43 || ast.installCount != 2 || ast.execCount != 101 then
+      throw <| IO.userError s!"NativeArena smoke failed: r0={ares1.regs[0]!}, mutR0={ares2.regs[0]!}, installs={ast.installCount}, execIters={ast.execCount}"
+    IO.println s!"  [NativeArena] persistent W^X slot install+exec PASS (used={ast.codeUsedBytes}B/{ast.codeCapBytes}B, installs={ast.installCount}, execIters={ast.execCount})"
   | .x86_64 =>
     let bytes := ByteArray.mk x64Bytes
     let res ← execNativeFull bytes 0 (#[1337] ++ Array.replicate 10 0) 1000
@@ -330,6 +353,15 @@ private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) 
     if mres.regs[0]! != 43 || mres.input.get! 0 != 43 then
       throw <| IO.userError s!"FFI per-iter mutable reset failed: r0={mres.regs[0]!}, input[0]={mres.input.get! 0}"
     IO.println "  [FFI Hardening] LA48 <2^47 guards and 100-iter buffer reset + readback PASS"
+    let arena ← Arena.create (codeCapBytes := 65536) (stackCapBytes := 4096) (heapCapBytes := 4096) (inputCapBytes := 4096)
+    let slot1 ← Arena.installCode arena bytes
+    let ares1 ← Arena.execSlot arena slot1 0 (#[1337] ++ Array.replicate 10 0) 1000
+    let slot2 ← Arena.installCode arena mutCode
+    let ares2 ← Arena.execSlotFull arena slot2 0 (Array.replicate 11 0) 1000 ByteArray.empty ByteArray.empty ByteArray.empty seedInp 100
+    let ast ← Arena.stats arena
+    if ares1.regs[0]! != 1379 || ares2.regs[0]! != 43 || ares2.input.get! 0 != 43 || ast.installCount != 2 || ast.execCount != 101 then
+      throw <| IO.userError s!"NativeArena smoke failed: r0={ares1.regs[0]!}, mutR0={ares2.regs[0]!}, installs={ast.installCount}, execIters={ast.execCount}"
+    IO.println s!"  [NativeArena] persistent W^X slot install+exec PASS (used={ast.codeUsedBytes}B/{ast.codeCapBytes}B, installs={ast.installCount}, execIters={ast.execCount})"
   | .unknown =>
     pure ()
 
@@ -362,6 +394,8 @@ def main (args : List String) : IO Unit := do
     | some backend =>
       let rows ← runBenchSuite backend iters
       IO.println (formatBenchTable (archName arch) backend.name rows)
+      let (cRows, arenaStats) ← runCompilerArenaBenchSuite backend arch (Nat.min 100000 iters)
+      IO.println (formatCompilerArenaTable (archName arch) cRows arenaStats)
   | "run-elf" :: rest =>
     match parseRunElfArgs rest with
     | .error e => throw <| IO.userError e

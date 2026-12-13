@@ -2,6 +2,8 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.Pass.Ir
 import Trjitt.Pass.Pipeline
+import Trjitt.Emit.Arm64
+import Trjitt.FastEmit
 import Trjitt.NativeExec
 import Trjitt.Examples.SolanaVault
 import Trjitt.DiffFuzz
@@ -387,7 +389,7 @@ def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array Be
     | .halt .ok optVm =>
       if optVm.cu != expVm.cu || optVm.getReg 0 != expVm.getReg 0 || optVm.mem.input.data != expVm.mem.input.data then
         throw <| IO.userError s!"bench {bc.name}: optimizeSbpf mismatch"
-    | other =>
+    | _other =>
       throw <| IO.userError s!"bench {bc.name}: optimizeSbpf did not halt .ok"
 
     let runOne (mode : String) (code : ByteArray) : IO BenchRow := do
@@ -442,5 +444,237 @@ def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array Be
       arenaSlotDisciplineCheck irCode bc.initVm
       disciplineChecked := true
   return rows
+
+/-! ## 3. Lean Compiler (`µs` / `Minsns/s`) & Zero-Alloc Persistent Arena Latency Suite -/
+
+/-- **Workload 6: 10,000-Slot Verified sBPF v1 Contract (`contract10kSlotsProg`).**
+    Composed of 312 × 32-slot basic blocks (9,984 slots) + 16-slot epilogue = 10,000 exact slots.
+    Each block keeps `r10` balanced (`-64` / `+64`) and exercises `Peephole` (identity `.le64` +
+    dead-temp branch fusion), `WindowedRce` (4× coalesced `r1` loads & stores), and `DynamicFrame`
+    (3× stack spills & reloads), directly stress-testing linear `O(N)` compiler scaling. -/
+def contract10kSlotsProg : VerifiedProgram := Id.run do
+  let mut insns : Array Insn := Array.emptyWithCapacity 10000
+  for _ in [0:312] do
+    insns := insns.push (.alu64Imm .add 10 (-64))
+    insns := insns.push (.ldx .b8 2 1 0)
+    insns := insns.push (.ldx .b8 3 1 8)
+    insns := insns.push (.ldx .b8 4 1 16)
+    insns := insns.push (.ldx .b8 5 1 24)
+    insns := insns.push (.stx .b8 10 2 (-8))
+    insns := insns.push (.stx .b8 10 3 (-16))
+    insns := insns.push (.stx .b8 10 4 (-24))
+    insns := insns.push (.endian .le64 5)
+    insns := insns.push (.alu64Reg .add 2 3)
+    insns := insns.push (.alu64Reg .xor 2 4)
+    insns := insns.push (.alu64Imm .add 2 13)
+    insns := insns.push (.alu64Reg .add 0 2)
+    insns := insns.push (.alu64Imm .lsh 5 3)
+    insns := insns.push (.alu64Imm .rsh 5 1)
+    insns := insns.push (.alu64Reg .xor 0 5)
+    insns := insns.push (.ldx .b8 6 10 (-8))
+    insns := insns.push (.ldx .b8 7 10 (-16))
+    insns := insns.push (.ldx .b8 8 10 (-24))
+    insns := insns.push (.alu64Reg .add 6 7)
+    insns := insns.push (.alu64Reg .xor 6 8)
+    insns := insns.push (.alu64Reg .add 0 6)
+    insns := insns.push (.alu64Imm .add 10 64)
+    insns := insns.push (.stx .b8 1 0 32)
+    insns := insns.push (.stx .b8 1 6 40)
+    insns := insns.push (.stx .b8 1 7 48)
+    insns := insns.push (.stx .b8 1 8 56)
+    insns := insns.push (.alu64Reg .mov 9 0)
+    insns := insns.push (.jcc64Imm .eq 9 2 0x7FFFFFFF)
+    insns := insns.push (.alu64Imm .add 0 1)
+    insns := insns.push (.alu64Reg .xor 0 2)
+    insns := insns.push (.alu64Imm .mov 9 0)
+  for _ in [0:15] do
+    insns := insns.push (.alu64Imm .add 0 7)
+  insns := insns.push .exit
+  match assembleInsns .v1 insns with
+  | .ok raw =>
+    match verifyProgram .v1 raw 0 with
+    | .ok p => p
+    | .error _ => default
+  | .error _ => default
+
+structure CompilerArenaBenchRow where
+  name             : String
+  version          : Version
+  slots            : Nat
+  insns            : Nat
+  cuPerCall        : Nat
+  optNs             : Nat
+  fastSbpfCodegenNs : Nat
+  fastIrCodegenNs   : Nat
+  baseIrCodegenNs   : Nat
+  coldArenaNs       : Nat
+  warmArenaNs      : Nat
+  warmIters        : Nat
+  codeBytes        : Nat
+  bitExactInline   : Bool
+  deriving Repr
+
+/-- Best-of-3 pure-Lean timing helper (`ns` per single call).
+    Marked `@[noinline]` and loads `arg` through an `IO.Ref` on every iteration
+    so neither Lean's LCNF optimizer nor Clang `-O3` can hoist or CSE `f arg`. -/
+@[noinline]
+private def timePureNs {α : Type} (reps : Nat) (arg : α) (f : α → Nat) : IO Nat := do
+  let ref ← IO.mkRef arg
+  let mut sink : Nat := 0
+  for _ in [0 : Nat.min 10 reps] do
+    let x ← ref.get
+    sink := sink + f x
+  let mut bestTotal : Nat := 0xFFFFFFFFFFFFFFFF
+  for _ in [0:3] do
+    let t0 ← IO.monoNanosNow
+    for _ in [0:reps] do
+      let x ← ref.get
+      sink := sink + f x
+    let t1 ← IO.monoNanosNow
+    let dt := t1 - t0
+    if dt < bestTotal then
+      bestTotal := dt
+  if sink == 0xDEADBEEFCAFEBABE then
+    IO.println ""
+  return bestTotal / reps
+
+/-- Measure pure-Lean compiler speed (`optimizeSbpf`, `fastCompileSbpfArm64`, `fastCompileIrArm64`)
+    and zero-alloc persistent `NativeArena` cold/warm execution latency across all 5 standard
+    workloads plus the 10,000-slot contract. -/
+def runCompilerArenaBenchSuite (backend : JitBackend) (arch : HostArch)
+    (warmIters : Nat := 100000) : IO (Array CompilerArenaBenchRow × ArenaStats) := do
+  let baseCases := defaultBenchCases warmIters
+  let c10kInput := packU64Fields [500000, 100000, 100, 8000, 250, 25000, 42000000, 7]
+  let c10kMem := mkSolanaMem c10kInput 256
+  let c10kVm : VmState := {
+    regs   := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200000100]
+    pc     := 0
+    cu     := 50000
+    frames := #[]
+    mem    := c10kMem
+  }
+  let c10kCase : BenchCase := {
+    name   := "contract10kSlots"
+    prog   := contract10kSlotsProg
+    initVm := c10kVm
+    fuel   := 20000
+    iters  := Nat.max 1000 (warmIters / 100)
+  }
+  let cases := baseCases.push c10kCase
+  let maxOf (f : BenchCase → Nat) : Nat := cases.foldl (fun m bc => Nat.max m (f bc)) 0
+  let arena ← Arena.create
+    (codeCapBytes  := 4 * 1024 * 1024)
+    (stackCapBytes := Nat.max 4096 (maxOf (·.initVm.mem.stack.data.size)))
+    (heapCapBytes  := Nat.max 4096 (maxOf (·.initVm.mem.heap.data.size)))
+    (inputCapBytes := Nat.max 4096 (maxOf (·.initVm.mem.input.data.size)))
+  let mut rows : Array CompilerArenaBenchRow := #[]
+  for bc in cases do
+    let insnCount := bc.prog.insns.foldl (fun acc o => if o.isSome then acc + 1 else acc) 0
+    let (expCode, expVm) ← match Sbpf.runFuel bc.prog defaultSyscallHandler bc.fuel bc.initVm with
+      | .halt c s => pure (c, s)
+      | .cont _   => throw <| IO.userError s!"compiler-bench {bc.name}: reference did not halt"
+    if expCode != .ok then
+      throw <| IO.userError s!"compiler-bench {bc.name}: expected .ok, got {repr expCode}"
+    let cuPerCall := (bc.initVm.cu - expVm.cu).toInt.toNat
+    let optIr := optimizeSbpf bc.prog
+
+    -- 1. Pure-Lean `optimizeSbpf` latency (`ns` per compile)
+    let optReps := if bc.prog.numSlots ≥ 1000 then 20 else 500
+    let optNs ← timePureNs optReps bc.prog (fun p => (optimizeSbpf p).ops.size)
+
+    -- 2. Pure-Lean single-buffer unboxed codegen latency (`fastCompileSbpfArm64` & `fastCompileIrArm64` on arm64)
+    let cgReps := if bc.prog.numSlots ≥ 1000 then 10 else 200
+    let (fastSbpfNs, fastIrNs, baseIrNs, codeForArena, bitExact) ←
+      match arch with
+      | .arm64 =>
+        let sbpfFast := Trjitt.FastEmit.fastCompileSbpfArm64 bc.prog
+        let irFast   := Trjitt.FastEmit.fastCompileIrArm64 optIr
+        let exactOk  :=
+          (sbpfFast == Trjitt.Emit.Arm64.compileSbpfArm64Inline bc.prog) &&
+          (irFast   == Trjitt.Emit.Arm64.compileIrArm64Inline optIr)
+        if !exactOk then
+          throw <| IO.userError s!"compiler-bench {bc.name}: fastCompile* byte-equality mismatch against Arm64.compile*Inline!"
+        let tSbpf ← timePureNs cgReps bc.prog (fun p => (Trjitt.FastEmit.fastCompileSbpfArm64 p).size)
+        let tIr   ← timePureNs cgReps optIr (fun ir => (Trjitt.FastEmit.fastCompileIrArm64 ir).size)
+        let tBase ← timePureNs cgReps optIr (fun ir => (Trjitt.Emit.Arm64.compileIrArm64Inline ir).size)
+        pure (tSbpf, tIr, tBase, irFast, exactOk)
+      | _ =>
+        let irCode := backend.compileIr optIr
+        let tSbpf ← timePureNs cgReps bc.prog (fun p => (backend.compileSbpf p).size)
+        let tIr   ← timePureNs cgReps optIr (fun ir => (backend.compileIr ir).size)
+        pure (tSbpf, tIr, tIr, irCode, true)
+
+    -- 3. Cold `Arena.installCode + 1st Arena.execSlot` latency (0 mmap, 0 malloc)
+    let mem := bc.initVm.mem
+    let dirtyMask := progDirtyRegionMask bc.prog bc.initVm
+    let tCold0 ← IO.monoNanosNow
+    let slot ← Arena.installCode arena codeForArena
+    let firstRes ← Arena.execSlot arena slot 0 bc.initVm.regs bc.initVm.cu
+      mem.rodata.data mem.stack.data mem.heap.data mem.input.data 1
+    let tCold1 ← IO.monoNanosNow
+    let coldArenaNs := tCold1 - tCold0
+    if firstRes.exitCode != 0 || firstRes.cuLeft != expVm.cu || firstRes.regs[0]! != expVm.getReg 0 then
+      throw <| IO.userError s!"compiler-bench {bc.name}: cold Arena.execSlot mismatch (ec={firstRes.exitCode}, cu={firstRes.cuLeft} vs {expVm.cu}, r0={firstRes.regs[0]!} vs {expVm.getReg 0})"
+
+    -- 3b. Full guest-memory readback check via `Arena.execSlotFull`
+    let fullRes ← Arena.execSlotFull arena slot 0 bc.initVm.regs bc.initVm.cu
+      mem.rodata.data mem.stack.data mem.heap.data mem.input.data 1
+    if fullRes.exitCode != 0 || fullRes.cuLeft != expVm.cu || fullRes.regs[0]! != expVm.getReg 0 ||
+       fullRes.input != expVm.mem.input.data || fullRes.stack != expVm.mem.stack.data ||
+       fullRes.heap != expVm.mem.heap.data then
+      throw <| IO.userError s!"compiler-bench {bc.name}: Arena.execSlotFull memory readback mismatch"
+
+    -- 4. Warm zero-alloc `Arena.execSlotMasked` batch replay (best of 3)
+    let _ ← Arena.execSlotMasked arena slot 0 bc.initVm.regs bc.initVm.cu
+      mem.rodata.data mem.stack.data mem.heap.data mem.input.data dirtyMask (Nat.min 1000 bc.iters)
+    let mut bestWarmNs : UInt64 := 0xFFFFFFFFFFFFFFFF
+    for _ in [0:3] do
+      let wRes ← Arena.execSlotMasked arena slot 0 bc.initVm.regs bc.initVm.cu
+        mem.rodata.data mem.stack.data mem.heap.data mem.input.data dirtyMask bc.iters
+      if wRes.exitCode != 0 || wRes.cuLeft != expVm.cu || wRes.regs[0]! != expVm.getReg 0 then
+        throw <| IO.userError s!"compiler-bench {bc.name}: warm Arena.execSlotMasked drift"
+      if wRes.elapsedNs < bestWarmNs then
+        bestWarmNs := wRes.elapsedNs
+
+    rows := rows.push {
+      name := bc.name
+      version := bc.prog.version
+      slots := bc.prog.numSlots
+      insns := insnCount
+      cuPerCall
+      optNs
+      fastSbpfCodegenNs := fastSbpfNs
+      fastIrCodegenNs := fastIrNs
+      baseIrCodegenNs := baseIrNs
+      coldArenaNs
+      warmArenaNs := bestWarmNs.toNat
+      warmIters := bc.iters
+      codeBytes := codeForArena.size
+      bitExactInline := bitExact
+    }
+  let st ← Arena.stats arena
+  return (rows, st)
+
+def formatCompilerArenaTable (archLabel : String)
+    (rows : Array CompilerArenaBenchRow) (st : ArenaStats) : String := Id.run do
+  let mut out := s!"### `{archLabel}` Pure-Lean Compiler (`Trjitt.FastEmit`) & Zero-Alloc Persistent `NativeArena` Latency Table\n\n"
+  out := out ++ "| Workload | Ver | Slots | `optimizeSbpf` (µs) | `fastCompileSbpf` (µs / Minsns/s) | `fastCompileIr` (µs / Minsns/s) | vs `List BitVec` | Cold `install+1st` (µs) | Warm `Arena` (µs/tx) | Warm `ns/CU` | Code (B) | Bit-Exact |\n"
+  out := out ++ "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+  for r in rows do
+    let verStr := match r.version with | .v0 => "v0" | .v1 => "v1" | .v2 => "v2" | .v3 => "v3"
+    let optUs := formatFixed3 r.optNs 1000
+    let sbpfUs := formatFixed3 r.fastSbpfCodegenNs 1000
+    let sbpfMips := formatFixed3 (r.insns * 1000) r.fastSbpfCodegenNs
+    let irUs := formatFixed3 r.fastIrCodegenNs 1000
+    let irMips := formatFixed3 (r.insns * 1000) r.fastIrCodegenNs
+    let baseUs := formatFixed3 r.baseIrCodegenNs 1000
+    let speedupX := formatFixed3 r.baseIrCodegenNs r.fastIrCodegenNs
+    let coldUs := formatFixed3 r.coldArenaNs 1000
+    let warmUsPerTx := formatFixed3 r.warmArenaNs (r.warmIters * 1000)
+    let warmNsPerCu := formatFixed3 r.warmArenaNs (r.cuPerCall * r.warmIters)
+    let exactStr := if r.bitExactInline then "EXACT" else "DIFF"
+    out := out ++ s!"| `{r.name}` | {verStr} | {r.slots} | **{optUs}** | **{sbpfUs}** ({sbpfMips}) | **{irUs}** ({irMips}) | {baseUs}µs (**{speedupX}x**) | {coldUs} | **{warmUsPerTx}** | **{warmNsPerCu}** | {r.codeBytes} | {exactStr} |\n"
+  out := out ++ s!"\n`NativeArena` telemetry: `codeUsed={st.codeUsedBytes}B / {st.codeCapBytes}B`, `installs={st.installCount}`, `slots={st.slotCount}`, `execIters={st.execCount}`, `gen={st.generation}` (`0` per-tx `mmap`/`mprotect`/`malloc`/`free` on warm replay).\n"
+  return out
 
 end Trjitt.Bench

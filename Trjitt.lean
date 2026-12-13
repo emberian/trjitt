@@ -14,6 +14,10 @@ import Trjitt.Pass.DynamicFrame
 import Trjitt.Pass.Peephole
 import Trjitt.Pass.Pipeline
 import Trjitt.Pass.SuperInsn
+import Trjitt.Pass.SpeculativeTrace
+import Trjitt.Pass.CorpusSuperopt
+import Trjitt.Pass.SpaceAge1Pass
+import Trjitt.Pass.SpillForward
 import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem
 import Trjitt.Lcnf.LinearCheck
@@ -23,6 +27,7 @@ import Trjitt.Lcnf.ReflectDef
 import Trjitt.Tactics.Core
 import Trjitt.Emit.Arm64Encoder
 import Trjitt.Emit.Arm64
+import Trjitt.FastEmit
 import Trjitt.Emit.SuperInsnArm64
 import Trjitt.Emit.X64Encoder
 import Trjitt.Emit.X64Step

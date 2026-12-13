@@ -1,0 +1,14 @@
+trjitt — trustless jit for toly
+Copyright 2026 Ember Arlynx
+
+Licensed under the Apache License, Version 2.0.
+
+Portions of the Solana sBPF v0..v3 ISA (`Trjitt/Sbpf.lean`, `Trjitt/SbpfSem.lean`)
+and x86-64 architectural definitions (`Trjitt/Isa/X64.lean`) are adapted from
+`aeyakovenko/lean-svm-jit` (Copyright Anatoly Yakovenko, Apache License 2.0) to
+preserve 1:1 semantic interoperability with upstream `lean-svm` / `lean-svm-jit`.
+
+The W^X + weak-ICache hardware process model (`Trjitt/CostedIsa.lean`) and
+cycle-breaking parallel move scheduler (`Trjitt/Pass/ParallelMoves.lean`) evolve
+universal-compiler-verification machinery originally developed by Ember Arlynx in
+`emberian/kindliad`.

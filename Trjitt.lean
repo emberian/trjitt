@@ -38,6 +38,10 @@ import Trjitt.Emit.X64
 import Trjitt.Emit.MemAndCallSim
 import Trjitt.NativeExec
 import Trjitt.Cfg.MultiBlock
+import Trjitt.Cfg.SegmentSim
+import Trjitt.Emit.Arm64Stepper
+import Trjitt.Emit.Arm64BranchFrames
+import Trjitt.Emit.X64Stepper
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd
 import Trjitt.DiffFuzz

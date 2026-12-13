@@ -2,3 +2,4 @@
 /build/
 *.DS_Store
 /corpus/mainnet/
+__pycache__

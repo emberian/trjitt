@@ -63,6 +63,30 @@ abbrev coldOpcShmul64     : UInt8 := 0x13
 abbrev coldOpcDiv64Zext   : UInt8 := 0x14  -- `ver.enablePqr` immediate `div`: `rhs = zext32(imm)`
 abbrev coldOpcMod64Zext   : UInt8 := 0x15  -- `ver.enablePqr` immediate `mod`: `rhs = zext32(imm)`
 
+-- Control-flow, call, exit, and empty-slot canonical tags (`0x16 .. 0x1D`) for shared mid-block `callx`
+abbrev coldOpcEmpty       : UInt8 := 0x16  -- `.empty` (LDDW 2nd slot) / unsupported: `invalidCallTarget` + `FAULT_UNSUPPORTED_INSN`
+abbrev coldOpcJa          : UInt8 := 0x17  -- `curPc += 1 + sext16(off)`
+abbrev coldOpcJcc64       : UInt8 := 0x18  -- `isReg` (bit 7): `cond` in `imm` (reg) or `src` nibble (imm)
+abbrev coldOpcJcc32       : UInt8 := 0x19  -- `isReg` (bit 7): `cond` in `imm` (reg) or `src` nibble (imm)
+abbrev coldOpcCallImm     : UInt8 := 0x1A  -- `imm` = `targetPc : u32`
+abbrev coldOpcCallSys     : UInt8 := 0x1B  -- `imm` = `syscallHash : u32`
+abbrev coldOpcCallReg     : UInt8 := 0x1C  -- `dst` = guest register holding target vaddr
+abbrev coldOpcExit        : UInt8 := 0x1D  -- callee return if `call_depth > 0`, else top-level `.ok` at `curPc`
+
+/-- Canonical 4-bit `JmpCond` tag (`0 .. 10`) packed into `ColdOp64` `JCC64`/`JCC32` words. -/
+@[inline] def coldJmpCondCode : JmpCond → UInt8
+  | .eq  => 0
+  | .gt  => 1
+  | .ge  => 2
+  | .set => 3
+  | .ne  => 4
+  | .sgt => 5
+  | .sge => 6
+  | .lt  => 7
+  | .le  => 8
+  | .slt => 9
+  | .sle => 10
+
 -- ALU32 canonical tags (`0x21 .. 0x30`; bit 6 `0x40` = sign-extend 32->64)
 abbrev coldOpcAdd32       : UInt8 := 0x21
 abbrev coldOpcSub32       : UInt8 := 0x22
@@ -256,6 +280,40 @@ def encodeColdInsn (ver : Version) : Insn → Option (UInt64 × Option UInt64)
     some (packColdWord opc dst 0 off imm.toUInt32, none)
   | _ => none
 
+/-- Total encoder for any decoded sBPF `Insn` (straight-line OR control-flow / call / exit) into
+    `1` or `2` canonical 8-byte `ColdOp64` words for shared mid-block `callx` interpretation.
+    Invalid or `.empty`-targeted `callImm` lowers directly to `coldOpcEmpty` so it halts with
+    `invalidCallTarget` + `FAULT_UNSUPPORTED_INSN` before checking call depth. -/
+def encodeColdMidInsn (ver : Version) (numSlots : Nat) (isEmptySlot : Nat → Bool)
+    (insn : Insn) : UInt64 × Option UInt64 :=
+  match encodeColdInsn ver insn with
+  | some pair => pair
+  | none =>
+    match insn with
+    | .ja off =>
+      (packColdWord coldOpcJa 0 0 off 0, none)
+    | .jcc64Imm cond dst off imm =>
+      (packColdWord coldOpcJcc64 dst (coldJmpCondCode cond) off imm.toUInt32, none)
+    | .jcc64Reg cond dst src off =>
+      (packColdWord (coldOpcJcc64 ||| coldFlagReg) dst src off (coldJmpCondCode cond).toUInt32, none)
+    | .jcc32Imm cond dst off imm =>
+      (packColdWord coldOpcJcc32 dst (coldJmpCondCode cond) off imm.toUInt32, none)
+    | .jcc32Reg cond dst src off =>
+      (packColdWord (coldOpcJcc32 ||| coldFlagReg) dst src off (coldJmpCondCode cond).toUInt32, none)
+    | .callImm tgt =>
+      if tgt ≥ numSlots || isEmptySlot tgt then
+        (packColdWord coldOpcEmpty 0 0 0 0, none)
+      else
+        (packColdWord coldOpcCallImm 0 0 0 tgt.toUInt32, none)
+    | .callSyscall hash =>
+      (packColdWord coldOpcCallSys 0 0 0 hash, none)
+    | .callReg reg =>
+      (packColdWord coldOpcCallReg reg 0 0 0, none)
+    | .exit =>
+      (packColdWord coldOpcExit 0 0 0 0, none)
+    | _ =>
+      (packColdWord coldOpcEmpty 0 0 0 0, none)
+
 /-! ## 3. Exact Eligibility Checks & Pool Appenders for OOC Blocks and Deopt Slices -/
 
 /-- Check whether raw slots `[startPc, endPc)` form a linear block of `blockMaxCu` instructions
@@ -353,6 +411,65 @@ def appendColdDeoptPool (pool : ByteArray) (ir : PackedIrProg) (startPc endPc : 
             | none => pushU64LE acc 0
   go pool startPc (endPc - startPc + 1)
 
+/-- Append canonical `ColdOp64` words for ONE mid-block `callx` run `[startPc, nextLeaderPc)` onto
+    `pool`, recording the 8-byte word index `(pool.size / 8)` for every slot in `[startPc, nextLeaderPc)`
+    into `slotWordOffs` (`emptyWordOff` for `.empty` LDDW 2nd slots), followed by a terminating
+    `0` (`coldOpcEnd`) sentinel word. -/
+def appendColdMidBlockPool (pool : ByteArray) (slotWordOffs : Array UInt32)
+    (emptyWordOff : UInt32) (ir : PackedIrProg) (startPc nextLeaderPc : Nat) :
+    ByteArray × Array UInt32 :=
+  let isEmpty (q : Nat) : Bool := q < ir.numSlots && (ir.getSlot q == .empty)
+  let rec go (acc : ByteArray) (offs : Array UInt32) (pc fuel : Nat) : ByteArray × Array UInt32 :=
+    match fuel with
+    | 0 => (pushU64LE acc 0, offs)
+    | fuel' + 1 =>
+      if pc ≥ nextLeaderPc then
+        (pushU64LE acc 0, offs)
+      else if isEmpty pc then
+        let offs' := if pc < offs.size then offs.set! pc emptyWordOff else offs
+        go acc offs' (pc + 1) fuel'
+      else
+        match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
+        | .error _ =>
+          let offs' := if pc < offs.size then offs.set! pc emptyWordOff else offs
+          go (pushU64LE acc (packColdWord coldOpcEmpty 0 0 0 0)) offs' (pc + 1) fuel'
+        | .ok insn =>
+          let wOff : UInt32 := (acc.size / 8).toUInt32
+          let offs' := if pc < offs.size then offs.set! pc wOff else offs
+          let (w0, w1?) := encodeColdMidInsn ir.version ir.numSlots isEmpty insn
+          match w1? with
+          | none =>
+            go (pushU64LE acc w0) offs' (pc + insn.slots) fuel'
+          | some imm64 =>
+            let offs2 := if pc + 1 < offs'.size then offs'.set! (pc + 1) emptyWordOff else offs'
+            go (pushU64LE (pushU64LE acc w0) imm64) offs2 (pc + insn.slots) fuel'
+  go pool slotWordOffs startPc (nextLeaderPc - startPc + 1)
+
+/-- Encode all `.coldMidBlock` runs in `callxTable` into `pool0` and build the dense
+    `slotWordOffs : Array UInt32` table in ONE strictly linear `RC=1` pass (zero `do`-loop
+    `let mut` state-tuple retention, eliminating quadratic array copies on large ELFs!). -/
+def encodeAllColdMidBlocks (pool0 : ByteArray) (ir : PackedIrProg) (callxTable : Array CallxEntryKind) :
+    ByteArray × UInt32 × Array UInt32 :=
+  let emptyOff : UInt32 := (pool0.size / 8).toUInt32
+  let pool1 := pushU64LE pool0 (packColdWord coldOpcEmpty 0 0 0 0)
+  let offs0 := Array.replicate ir.numSlots emptyOff
+  let nTbl := callxTable.size
+  let rec loop (cursor fuel : Nat) (pool : ByteArray) (offs : Array UInt32) :
+      ByteArray × Array UInt32 :=
+    match fuel with
+    | 0 => (pool, offs)
+    | fuel' + 1 =>
+      if cursor ≥ nTbl then (pool, offs)
+      else
+        match callxTable[cursor]! with
+        | .coldMidBlock pc nextLeader =>
+          let (p', o') := appendColdMidBlockPool pool offs emptyOff ir pc.toNat nextLeader.toNat
+          loop (Nat.max (cursor + 1) nextLeader.toNat) fuel' p' o'
+        | _ =>
+          loop (cursor + 1) fuel' pool offs
+  let (poolFin, offsFin) := loop 0 (nTbl + 1) pool1 offs0
+  (poolFin, emptyOff, offsFin)
+
 /-! ## 4. Alignment & Size Invariants (`#trjitt_verify_axioms`-Gated) -/
 
 theorem appendColdOocPool_size_mod8 (pool : ByteArray) (ir : PackedIrProg) (startPc endPc : Nat)
@@ -411,8 +528,41 @@ theorem appendColdDeoptPool_size_mod8 (pool : ByteArray) (ir : PackedIrProg) (st
           · exact ih _ _ (by simp [hacc])
           · simp [hacc]
 
+theorem appendColdMidBlockPool_size_mod8 (pool : ByteArray) (slotWordOffs : Array UInt32)
+    (emptyWordOff : UInt32) (ir : PackedIrProg) (startPc nextLeaderPc : Nat)
+    (h8 : pool.size % 8 = 0) :
+    (appendColdMidBlockPool pool slotWordOffs emptyWordOff ir startPc nextLeaderPc).1.size % 8 = 0 := by
+  unfold appendColdMidBlockPool
+  suffices ∀ (fuel : Nat) (acc : ByteArray) (offs : Array UInt32) (pc : Nat),
+      acc.size % 8 = 0 →
+      (appendColdMidBlockPool.go emptyWordOff ir nextLeaderPc
+        (fun q => q < ir.numSlots && (ir.getSlot q == .empty)) acc offs pc fuel).1.size % 8 = 0 from
+    this (nextLeaderPc - startPc + 1) pool slotWordOffs startPc h8
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro acc offs pc hacc
+    simp [appendColdMidBlockPool.go, hacc]
+  | succ f ih =>
+    intro acc offs pc hacc
+    unfold appendColdMidBlockPool.go
+    split
+    · simp [hacc]
+    · split
+      · exact ih _ _ _ hacc
+      · dsimp only
+        cases decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
+        | error _ => exact ih _ _ _ (by simp [hacc])
+        | ok insn =>
+          dsimp only
+          cases (encodeColdMidInsn ir.version ir.numSlots
+            (fun q => q < ir.numSlots && (ir.getSlot q == .empty)) insn).2 with
+          | none => exact ih _ _ _ (by simp [hacc])
+          | some _ => exact ih _ _ _ (by simp [hacc])
+
 #trjitt_verify_axioms pushU64LE_size
 #trjitt_verify_axioms appendColdOocPool_size_mod8
 #trjitt_verify_axioms appendColdDeoptPool_size_mod8
+#trjitt_verify_axioms appendColdMidBlockPool_size_mod8
 
 end Trjitt.Backend.ColdOp

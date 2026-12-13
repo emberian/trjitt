@@ -215,6 +215,37 @@ def emitArm64ColdDeoptEntry (b : CodeBuf) (deoptStepTableTarget helperColdStepTa
   let b := b.emitArm64Word (encodeMovz64 xTmp3 1#16 0#2)                -- `mode = 1 (DEOPT)`
   emitBToTarget b helperColdStepTarget
 
+/-- Entry stub for `helperColdMid` (entered via `BLR xTmp1` or `BR xTmp1` with
+    `xWin0 = poolByteOff`, `xWin1 = startPc`, `x30 = callerRetIp`).
+    Enters `helperColdStep` in `mode = 2` (`MIDBLOCK`) with `refundRem = 0`. -/
+def emitArm64ColdMidEntry (b : CodeBuf) (helperColdStepTarget : UInt32) : CodeBuf :=
+  let b := b.emitArm64Word (encodeMovReg64 xTmp1 xWin0)                 -- `poolByteOff`
+  let b := b.emitArm64Word (encodeMovReg64 xTmp2 xWin1)                 -- `startPc`
+  let b := b.emitArm64Word (encodeMovz64 xTmp3 2#16 0#2)                -- `mode = 2 (MIDBLOCK)`
+  let b := b.emitArm64Word (encodeMovz64 xWin1 0#16 0#2)                -- `refundRem = 0`
+  emitBToTarget b helperColdStepTarget
+
+@[simp] theorem emitArm64ColdMidEntry_size (b : CodeBuf) (tgt : UInt32) :
+    (emitArm64ColdMidEntry b tgt).bytes.size = b.bytes.size + 4 * 5 := by
+  simp [emitArm64ColdMidEntry]
+
+/-- Configuration enabling shared mid-block `callx` interpretation (`coldOpcEmpty .. coldOpcExit`)
+    inside `emitArm64ColdStepperCore`. -/
+structure Arm64ColdMidConfig where
+  ver             : Version
+  cfg             : AgaveConfig
+  numSlots        : Nat
+  hasSyscalls     : Bool
+  helperResolvePc : UInt32
+  helperCalleeRet : UInt32
+  helperSyscall   : UInt32
+  epOk            : UInt32
+  epCallDepth     : UInt32
+  epInvalidCall   : UInt32
+  epOverrun       : UInt32
+  epSyscallAbort  : UInt32
+  deriving Inhabited
+
 private def emitArm64ColdCase (st : CodeBuf × Array UInt32) (tag : UInt8)
     (body : CodeBuf → CodeBuf) (doneLbl : UInt32) : CodeBuf × Array UInt32 :=
   let (bIn, oIn) := st
@@ -380,27 +411,184 @@ private def emitArm64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
   let st := emitSt st coldOpcSt4 .b4
   emitSt st coldOpcSt8 .b8
 
+/-- Recompute `xFrameTop := stack_ptr + (r10 - 0x200000000)` using ONLY `xTmp2`/`xTmp3`
+    (preserving `xTmp1`, `xWin0`, and `xWin1`). -/
+private def emitArm64RefreshFrameTop (b : CodeBuf) : CodeBuf :=
+  let b := b.emitArm64Word (encodeLdr64 xTmp2 xCtx 15#12)
+  let b := b.emitArm64Word (encodeMovz64 xTmp3 2#16 2#2)
+  let b := b.emitArm64Word (encodeSubReg64 xTmp3 (gprOf 10) xTmp3)
+  b.emitArm64Word (encodeAddReg64 xFrameTop xTmp2 xTmp3)
+
+/-- Push uniform 64-byte callee-pop frame + bump `xCallDepth`/`r10`/`xFrameTop` (after depth check
+    already passed), preserving `xTmp1`, `xWin0`, and `xWin1`. -/
+private def emitArm64MidCallPush (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) : CodeBuf :=
+  let b := b.emitArm64Word (encodeStp64Pre (gprOf 6) (gprOf 7) 31#5 (BitVec.ofInt 7 (-8)))
+  let b := b.emitArm64Word (encodeStp64Signed (gprOf 8) (gprOf 9) 31#5 2#7)
+  let b := b.emitArm64Word (encodeStp64Signed (gprOf 10) xFrameTop 31#5 4#7)
+  let b := b.emitArm64Word (encodeStp64Signed 30#5 31#5 31#5 6#7)
+  let b := b.emitArm64Word (encodeAddImm64 xCallDepth xCallDepth 1#12)
+  let bump :=
+    if ver.manualStackFrameBump then 0
+    else if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize
+    else cfg.stackFrameSize
+  if bump == 0 then b
+  else if bump < 4096 then
+    let imm := BitVec.ofNat 12 bump
+    (b.emitArm64Word (encodeAddImm64 (gprOf 10) (gprOf 10) imm)).emitArm64Word
+      (encodeAddImm64 xFrameTop xFrameTop imm)
+  else if bump % 4096 == 0 && bump / 4096 < 4096 then
+    let imm := BitVec.ofNat 12 (bump / 4096)
+    (b.emitArm64Word (encodeAddImm64 (gprOf 10) (gprOf 10) imm 1#1)).emitArm64Word
+      (encodeAddImm64 xFrameTop xFrameTop imm 1#1)
+  else
+    let b := emitMovImm64ToBuf b xTmp2 (UInt64.ofNat bump)
+    let b := b.emitArm64Word (encodeAddReg64 (gprOf 10) (gprOf 10) xTmp2)
+    b.emitArm64Word (encodeAddReg64 xFrameTop xFrameTop xTmp2)
+
+private def emitArm64ColdJccDispatch (st : CodeBuf × Array UInt32) (is32 : Bool)
+    (lblTaken lblNotTaken : UInt32) : CodeBuf × Array UInt32 :=
+  let (b, o) := st
+  -- `xTmp1 := if isReg (x5 & 0x80) then x9 (immU32) else x7 (src nibble)`
+  let b := b.emitArm64Word (encodeUbfx64 xTmp2 5#5 7 1)
+  let b := b.emitArm64Word (encCmpImm64 xTmp2 0#12)
+  let b := b.emitArm64Word (encodeCsel64 xTmp1 9#5 7#5 Cond.ne)
+  -- `.set` (`3`): `TST x10/w10, x11/w11; B.NE lblTaken`
+  let notSetLbl : UInt32 := o.size.toUInt32
+  let o := o.push 0
+  let b := b.emitArm64Word (encCmpImm64 xTmp1 3#12)
+  let b := emitBcondToTarget b Cond.ne notSetLbl true
+  let b := b.emitArm64Word (if is32 then encodeTstReg32 10#5 11#5 else encodeTstReg64 10#5 11#5)
+  let b := emitBcondToTarget b Cond.ne lblTaken true
+  let b := emitBToTarget b lblNotTaken
+  let o := o.set! notSetLbl.toNat b.bytes.size.toUInt32
+  let conds : List (UInt8 × BitVec 4) := [
+    (0, Cond.eq), (1, Cond.hi), (2, Cond.cs), (4, Cond.ne), (5, Cond.gt),
+    (6, Cond.ge), (7, Cond.cc), (8, Cond.ls), (9, Cond.lt), (10, Cond.le)
+  ]
+  let (bFin, oFin) := conds.foldl (fun (bCur, oCur) (code, armCond) =>
+    let nextLbl : UInt32 := oCur.size.toUInt32
+    let o1 := oCur.push 0
+    let b1 := bCur.emitArm64Word (encCmpImm64 xTmp1 (BitVec.ofNat 12 code.toNat))
+    let b2 := emitBcondToTarget b1 Cond.ne nextLbl true
+    let b3 := b2.emitArm64Word (if is32 then encodeCmpReg32 10#5 11#5 else encodeCmpReg64 10#5 11#5)
+    let b4 := emitBcondToTarget b3 armCond lblTaken true
+    let b5 := emitBToTarget b4 lblNotTaken
+    (b5, o1.set! nextLbl.toNat b5.bytes.size.toUInt32)) (b, o)
+  (emitBToTarget bFin lblNotTaken, oFin)
+
+private def emitArm64ColdMidCases (st : CodeBuf × Array UInt32) (mc : Arm64ColdMidConfig)
+    (lblMidTaken lblMidNotTaken lblMidDoCall lblHotDispatchPc lblMidExitTop lblMidSysAbort
+     lblTrapEmpty lblTrapCallDepth lblTrapInvalidCall : UInt32) : CodeBuf × Array UInt32 :=
+  let maxDepth := if mc.cfg.maxCallDepth == 0 then 0 else mc.cfg.maxCallDepth - 1
+  let emitDepthCheck (b : CodeBuf) : CodeBuf :=
+    let b1 :=
+      if maxDepth < 4096 then
+        b.emitArm64Word (encCmpImm64 xCallDepth (BitVec.ofNat 12 maxDepth))
+      else
+        (emitMovImm64ToBuf b xTmp1 (UInt64.ofNat maxDepth)).emitArm64Word
+          (encodeCmpReg64 xCallDepth xTmp1)
+    emitBcondToTarget b1 Cond.cs lblTrapCallDepth true
+  -- `coldOpcEmpty` (`0x16`)
+  let st := emitArm64ColdCase st coldOpcEmpty (fun b => b) lblTrapEmpty
+  -- `coldOpcJa` (`0x17`)
+  let st := emitArm64ColdCase st coldOpcJa (fun b => b) lblMidTaken
+  -- `coldOpcJcc64` (`0x18`)
+  let (b, o) := st
+  let nextJcc64 : UInt32 := o.size.toUInt32; let o := o.push 0
+  let b := b.emitArm64Word (encCmpImm64 xTmp2 (BitVec.ofNat 12 coldOpcJcc64.toNat))
+  let b := emitBcondToTarget b Cond.ne nextJcc64 true
+  let (b, o) := emitArm64ColdJccDispatch (b, o) false lblMidTaken lblMidNotTaken
+  let o := o.set! nextJcc64.toNat b.bytes.size.toUInt32
+  -- `coldOpcJcc32` (`0x19`)
+  let nextJcc32 : UInt32 := o.size.toUInt32; let o := o.push 0
+  let b := b.emitArm64Word (encCmpImm64 xTmp2 (BitVec.ofNat 12 coldOpcJcc32.toNat))
+  let b := emitBcondToTarget b Cond.ne nextJcc32 true
+  let (b, o) := emitArm64ColdJccDispatch (b, o) true lblMidTaken lblMidNotTaken
+  let o := o.set! nextJcc32.toNat b.bytes.size.toUInt32
+  let st := (b, o)
+  -- `coldOpcCallImm` (`0x1A`): `x9 = tgtPc`
+  let st := emitArm64ColdCase st coldOpcCallImm (fun b =>
+    let b := emitMovImm64ToBuf b xTmp1 (UInt64.ofNat mc.numSlots)
+    let b := b.emitArm64Word (encodeCmpReg64 9#5 xTmp1)
+    let b := emitBcondToTarget b Cond.cs lblTrapEmpty true
+    let b := emitDepthCheck b
+    let b := b.emitArm64Word (encodeAddImm64 xWin0 2#5 1#12)
+    let b := b.emitArm64Word (encodeMovReg64 xWin1 9#5)
+    let b := b.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let b := emitArm64ReloadGuestRegs b
+    emitArm64RefreshFrameTop b) lblMidDoCall
+  -- `coldOpcCallSys` (`0x1B`): `x9 = syscallHash`, `x2 = callPc`
+  let st :=
+    if mc.hasSyscalls then
+      emitArm64ColdCase st coldOpcCallSys (fun b =>
+        let b := b.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+        let b := b.emitArm64Word (encodeStp64Pre 30#5 2#5 31#5 (BitVec.ofInt 7 (-2)))
+        let b := b.emitArm64Word (encodeMovReg64 xTmp1 9#5)
+        let b := emitArm64ReloadGuestRegs b
+        let b := emitBlToTarget b mc.helperSyscall
+        let b := b.emitArm64Word (encodeLdp64Post 30#5 xTmp2 31#5 2#7)
+        let b := emitCbnzToTarget b xTmp1 lblMidSysAbort true
+        b.emitArm64Word (encodeAddImm64 xTmp1 xTmp2 1#12)) lblHotDispatchPc
+    else st
+  -- `coldOpcCallReg` (`0x1C`): check `callDepth` FIRST, then `vaddr >= textVaddr`, truncating `/ 8`!
+  let st := emitArm64ColdCase st coldOpcCallReg (fun b =>
+    let b := emitDepthCheck b
+    let b := emitMovImm64ToBuf b xTmp1 mc.cfg.textVaddr
+    let b := b.emitArm64Word (encodeSubsReg64 xTmp1 10#5 xTmp1)
+    let b := emitBcondToTarget b Cond.cc lblTrapInvalidCall true
+    let b := b.emitArm64Word (encodeLsrImm64 xTmp1 xTmp1 3#6)
+    let b := emitMovImm64ToBuf b xTmp2 (UInt64.ofNat mc.numSlots)
+    let b := b.emitArm64Word (encodeCmpReg64 xTmp1 xTmp2)
+    let b := emitBcondToTarget b Cond.cs lblTrapInvalidCall true
+    let b := b.emitArm64Word (encodeAddImm64 xWin0 2#5 1#12)
+    let b := b.emitArm64Word (encodeMovReg64 xWin1 xTmp1)
+    let b := b.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let b := emitArm64ReloadGuestRegs b
+    emitArm64RefreshFrameTop b) lblMidDoCall
+  -- `coldOpcExit` (`0x1D`): if `xCallDepth == 0`, top-level `.ok`; else `helperCalleeRet`!
+  let (b, o) := st
+  let nextExit : UInt32 := o.size.toUInt32; let o := o.push 0
+  let b := b.emitArm64Word (encCmpImm64 xTmp2 (BitVec.ofNat 12 coldOpcExit.toNat))
+  let b := emitBcondToTarget b Cond.ne nextExit true
+  let b := emitCbzToTarget b xCallDepth lblMidExitTop true
+  let b := b.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+  let b := emitArm64ReloadGuestRegs b
+  let b := emitBToTarget b mc.helperCalleeRet
+  (b, o.set! nextExit.toNat b.bytes.size.toUInt32)
+
 /-- Emit the shared ARMv8-A cold `ColdOp64` bytecode stepper (`helperColdStep`), placed immediately
-    before `.cold_raw_pool` (`ADR` distance `< 1.5 KiB << 1 MiB`), using symbolic `CodeBuf` target IDs
+    before `.cold_raw_pool` (`ADR` distance `< 3 KiB << 1 MiB`), using symbolic `CodeBuf` target IDs
     allocated in `targetOffs` (zero hand-counted branch offsets!). -/
 def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
-    (coldPoolTarget helperLoadSlow helperStoreSlow epOoc epDiv epAv : UInt32) :
+    (coldPoolTarget helperLoadSlow helperStoreSlow epOoc epDiv epAv : UInt32)
+    (midCfg? : Option Arm64ColdMidConfig := none) :
     CodeBuf × Array UInt32 :=
   let allocT (o : Array UInt32) : UInt32 × Array UInt32 := (o.size.toUInt32, o.push 0)
-  let (lblLoop, o)       := allocT targetOffs0
-  let (lblDeoptCheck, o) := allocT o
-  let (lblDecode, o)     := allocT o
-  let (lblRhsImm, o)     := allocT o
-  let (lblDispatch, o)   := allocT o
-  let (lblAlu32Fin, o)   := allocT o
-  let (lblStoreNext1, o) := allocT o
-  let (lblNext1, o)      := allocT o
-  let (lblDeoptDone, o)  := allocT o
-  let (lblHaltOoc, o)    := allocT o
-  let (lblTrapDivZ, o)   := allocT o
-  let (lblTrapDivOvf, o) := allocT o
-  let (lblTrapDivCmn, o) := allocT o
-  let (lblTrapAv, o)     := allocT o
+  let (lblLoop, o)            := allocT targetOffs0
+  let (lblSubCuDecode, o)     := allocT o
+  let (lblDeoptCheck, o)      := allocT o
+  let (lblDecode, o)          := allocT o
+  let (lblRhsImm, o)          := allocT o
+  let (lblDispatch, o)        := allocT o
+  let (lblAlu32Fin, o)        := allocT o
+  let (lblStoreNext1, o)      := allocT o
+  let (lblNext1, o)           := allocT o
+  let (lblDeoptDone, o)       := allocT o
+  let (lblHaltOoc, o)         := allocT o
+  let (lblTrapDivZ, o)        := allocT o
+  let (lblTrapDivOvf, o)      := allocT o
+  let (lblTrapDivCmn, o)      := allocT o
+  let (lblTrapAv, o)          := allocT o
+  let (lblMidJumpPc, o)       := allocT o
+  let (lblMidTaken, o)        := allocT o
+  let (lblMidNotTaken, o)     := allocT o
+  let (lblMidDoCall, o)       := allocT o
+  let (lblHotDispatchPc, o)   := allocT o
+  let (lblMidExitTop, o)      := allocT o
+  let (lblMidSysAbort, o)     := allocT o
+  let (lblTrapEmpty, o)       := allocT o
+  let (lblTrapCallDepth, o)   := allocT o
+  let (lblTrapInvalidCall, o) := allocT o
   -- 1. Spill `r0..r10` into `ctx->regs[0..10]` and save `x30` on host stack.
   let buf := buf0.emitArm64Word (encodeStp64Signed (gprOf 0) (gprOf 1) xCtx 0#7)
   let buf := buf.emitArm64Word (encodeStp64Signed (gprOf 2) (gprOf 3) xCtx 2#7)
@@ -409,7 +597,7 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encodeStp64Signed (gprOf 8) (gprOf 9) xCtx 8#7)
   let buf := buf.emitArm64Word (encodeStr64 (gprOf 10) xCtx 10#12)
   let buf := buf.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))
-  -- 2. Initialize stepper state in `x1..x4` (`x1..x11` are preserved across `helperLoadSlow`/`helperStoreSlow`!).
+  -- 2. Initialize stepper state in `x1..x4` (`x1..x11` are preserved across helpers!).
   let buf := emitFixupWord buf (encAdr 1#5 0#21) coldPoolTarget fixupAdr21
   let buf := buf.emitArm64Word (encodeAddReg64 1#5 1#5 xTmp1)
   let buf := buf.emitArm64Word (encodeMovReg64 2#5 xTmp2)
@@ -418,11 +606,20 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   -- 3. Main loop (`lblLoop`)
   let o := o.set! lblLoop.toNat buf.bytes.size.toUInt32
   let buf := buf.emitArm64Word (encodeLdrb 5#5 1#5 0#12)                     -- `x5 = rawOpc`
-  let buf := emitCbnzToTarget buf 3#5 lblDeoptCheck true                     -- if `mode == 1`, deopt path
-  -- OOC mode (`mode == 0`): check `xCu ≤ 0` FIRST
+  let buf := buf.emitArm64Word (encCmpImm64 3#5 1#12)
+  let buf := emitBcondToTarget buf Cond.eq lblDeoptCheck true                -- `mode == 1 => DEOPT`
+  -- `OOC` (`mode == 0`) or `MIDBLOCK` (`mode == 2`): check `xCu ≤ 0` FIRST!
   let buf := buf.emitArm64Word (encCmpImm64 xCu 0#12)
   let buf := emitBcondToTarget buf Cond.le lblHaltOoc true
-  let buf := emitCbzToTarget buf 5#5 lblHaltOoc true
+  let buf := emitCbnzToTarget buf 5#5 lblSubCuDecode true
+  -- `rawOpc == 0` (`END`) and `xCu > 0`:
+  let buf :=
+    match midCfg? with
+    | none => emitBToTarget buf lblHaltOoc
+    | some _ =>
+      let b1 := emitCbzToTarget buf 3#5 lblHaltOoc true
+      emitBToTarget b1 lblMidJumpPc
+  let o := o.set! lblSubCuDecode.toNat buf.bytes.size.toUInt32
   let buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
   let buf := emitBToTarget buf lblDecode
   -- DEOPT mode (`mode == 1`): stop on `END (0)`, else decrement `refundRem`
@@ -452,8 +649,14 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encodeUbfx64 xTmp2 5#5 0 6)
   let st := emitArm64ColdAlu64Cases (buf, o) lblStoreNext1 lblTrapDivZ lblTrapDivOvf
   let st := emitArm64ColdAlu32Cases st lblAlu32Fin lblTrapDivZ lblTrapDivOvf
-  let (buf, o) := emitArm64ColdMemAndEndianCases st lblLoop lblStoreNext1 lblNext1 lblTrapAv
+  let st := emitArm64ColdMemAndEndianCases st lblLoop lblStoreNext1 lblNext1 lblTrapAv
     helperLoadSlow helperStoreSlow
+  let (buf, o) :=
+    match midCfg? with
+    | none => st
+    | some mc =>
+      emitArm64ColdMidCases st mc lblMidTaken lblMidNotTaken lblMidDoCall lblHotDispatchPc
+        lblMidExitTop lblMidSysAbort lblTrapEmpty lblTrapCallDepth lblTrapInvalidCall
   let buf := emitBToTarget buf lblHaltOoc
   -- 6. Shared ALU32 sign-extend + store-back + `curPc += 1` tail
   let o := o.set! lblAlu32Fin.toNat buf.bytes.size.toUInt32
@@ -470,10 +673,7 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let o := o.set! lblDeoptDone.toNat buf.bytes.size.toUInt32
   let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
   let buf := emitArm64ReloadGuestRegs buf
-  let buf := buf.emitArm64Word (encodeLdr64 xTmp1 xCtx 15#12)
-  let buf := buf.emitArm64Word (encodeMovz64 xTmp2 2#16 2#2)
-  let buf := buf.emitArm64Word (encodeSubReg64 xTmp2 (gprOf 10) xTmp2)
-  let buf := buf.emitArm64Word (encodeAddReg64 xFrameTop xTmp1 xTmp2)
+  let buf := emitArm64RefreshFrameTop buf
   let buf := buf.emitArm64Word (encodeRet 30#5)
   -- 8. OOC halt (`lblHaltOoc`): pop `x30`, `ctx->halt_pc := curPc`, reload `r0..r10`, `B epOoc`
   let o := o.set! lblHaltOoc.toNat buf.bytes.size.toUInt32
@@ -481,7 +681,7 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
   let buf := emitArm64ReloadGuestRegs buf
   let buf := emitBToTarget buf epOoc
-  -- 9. Division trap (`lblTrapDivZ` / `lblTrapDivOvf`): refund `x4` if `mode == 1`, store `halt_pc` & `fault_kind`, `B epDiv`
+  -- 9. Division trap (`lblTrapDivZ` / `lblTrapDivOvf`): refund `x4` ONLY in DEOPT (`mode == 1`)!
   let o := o.set! lblTrapDivZ.toNat buf.bytes.size.toUInt32
   let buf := buf.emitArm64Word (encodeMovz64 xTmp2 (BitVec.ofNat 16 faultKindDivByZero.toNat) 0#2)
   let buf := emitBToTarget buf lblTrapDivCmn
@@ -489,7 +689,8 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encodeMovz64 xTmp2 (BitVec.ofNat 16 faultKindDivOverflow.toNat) 0#2)
   let o := o.set! lblTrapDivCmn.toNat buf.bytes.size.toUInt32
   let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
-  let buf := buf.emitArm64Word (encodeCbz64 3#5 2#19)
+  let buf := buf.emitArm64Word (encCmpImm64 3#5 1#12)
+  let buf := buf.emitArm64Word (encodeBcond Cond.ne 2#19)
   let buf := buf.emitArm64Word (encodeAddReg64 xCu xCu 4#5)
   let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
   let buf := buf.emitArm64Word (encodeStr32 xTmp2 xCtx 65#12)
@@ -498,7 +699,8 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   -- 10. AccessViolation trap (`lblTrapAv`): `xTmp3 = fault_vaddr`, `xTmp2 = fault_kind`, `x9 = fault_len`
   let o := o.set! lblTrapAv.toNat buf.bytes.size.toUInt32
   let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
-  let buf := buf.emitArm64Word (encodeCbz64 3#5 2#19)
+  let buf := buf.emitArm64Word (encCmpImm64 3#5 1#12)
+  let buf := buf.emitArm64Word (encodeBcond Cond.ne 2#19)
   let buf := buf.emitArm64Word (encodeAddReg64 xCu xCu 4#5)
   let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
   let buf := buf.emitArm64Word (encodeStr64 xTmp3 xCtx 31#12)
@@ -506,10 +708,112 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encodeStr32 xTmp2 xCtx 65#12)
   let buf := emitArm64ReloadGuestRegs buf
   let buf := emitBToTarget buf epAv
-  (buf, o)
+  -- 11. Shared MIDBLOCK continuation, call, exit, and trap tails (emitted ONLY when `hasCallReg = true`!)
+  match midCfg? with
+  | none => (buf, o)
+  | some mc =>
+    -- `lblMidTaken`: `x2 := curPc + 1 + sext16(off)`
+    let o := o.set! lblMidTaken.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeAddImm64 2#5 2#5 1#12)
+    let buf := buf.emitArm64Word (encodeAddReg64 2#5 2#5 8#5)
+    let buf := emitBToTarget buf lblMidJumpPc
+    -- `lblMidNotTaken`: `x2 := curPc + 1`
+    let o := o.set! lblMidNotTaken.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeAddImm64 2#5 2#5 1#12)
+    -- `lblMidJumpPc` (regs spilled in `ctx`, `[SP] = callerRetIp`, `x2 = targetPc`):
+    let o := o.set! lblMidJumpPc.toNat buf.bytes.size.toUInt32
+    let (lblMidJumpInB, o) := allocT o
+    let (lblMidJumpHot, o) := allocT o
+    let buf := emitMovImm64ToBuf buf xTmp1 (UInt64.ofNat mc.numSlots)
+    let buf := buf.emitArm64Word (encodeCmpReg64 2#5 xTmp1)
+    let buf := emitBcondToTarget buf Cond.cc lblMidJumpInB true
+    let buf := buf.emitArm64Word (encCmpImm64 xCu 0#12)
+    let buf := emitBcondToTarget buf Cond.le lblHaltOoc true
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+    let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
+    let buf := emitArm64ReloadGuestRegs buf
+    let buf := emitBToTarget buf mc.epOverrun
+    let o := o.set! lblMidJumpInB.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeMovReg64 xTmp1 2#5)
+    let buf := emitBlToTarget buf mc.helperResolvePc
+    let buf := emitCbzToTarget buf xTmp2 lblMidJumpHot true
+    -- Cold-to-cold jump: stay inside `helperColdStep` (`ADR` distance `< 3 KiB << 1 MiB`)!
+    let buf := emitFixupWord buf (encAdr 1#5 0#21) coldPoolTarget fixupAdr21
+    let buf := buf.emitArm64Word (encodeAddReg64 1#5 1#5 xWin0)
+    let buf := emitBToTarget buf lblLoop
+    -- Hot `.directLeader` jump (`xTmp1 = hotBlockAddr`): pop `x30`, reload regs & `xFrameTop`, `BR xTmp1`!
+    let o := o.set! lblMidJumpHot.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let buf := emitArm64ReloadGuestRegs buf
+    let buf := emitArm64RefreshFrameTop buf
+    let buf := buf.emitArm64Word (encodeBr xTmp1)
+    -- `lblMidDoCall` (guest regs live, `x30 = callerRetIp`, `xWin0 = retPc`, `xWin1 = tgtPc`):
+    let o := o.set! lblMidDoCall.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeStp64Pre 30#5 xWin0 31#5 (BitVec.ofInt 7 (-2)))
+    let buf := buf.emitArm64Word (encodeMovReg64 xTmp1 xWin1)
+    let buf := emitBlToTarget buf mc.helperResolvePc
+    let buf := emitArm64MidCallPush buf mc.ver mc.cfg
+    let buf := buf.emitArm64Word (encodeBlr xTmp1)
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 xTmp1 31#5 2#7)
+    -- `lblHotDispatchPc` (guest regs live, `x30 = callerRetIp`, `xTmp1 = targetPc`):
+    let o := o.set! lblHotDispatchPc.toNat buf.bytes.size.toUInt32
+    let (lblHotDispInB, o) := allocT o
+    let (lblHotDispOoc, o) := allocT o
+    let buf := emitMovImm64ToBuf buf xTmp2 (UInt64.ofNat mc.numSlots)
+    let buf := buf.emitArm64Word (encodeCmpReg64 xTmp1 xTmp2)
+    let buf := emitBcondToTarget buf Cond.cc lblHotDispInB true
+    let buf := buf.emitArm64Word (encCmpImm64 xCu 0#12)
+    let buf := emitBcondToTarget buf Cond.le lblHotDispOoc true
+    let buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+    let buf := buf.emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+    let buf := emitBToTarget buf mc.epOverrun
+    let o := o.set! lblHotDispOoc.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+    let buf := emitBToTarget buf epOoc
+    let o := o.set! lblHotDispInB.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeStp64Pre 30#5 xTmp1 31#5 (BitVec.ofInt 7 (-2)))
+    let buf := emitBlToTarget buf mc.helperResolvePc
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let buf := buf.emitArm64Word (encodeBr xTmp1)
+    -- `lblMidExitTop`: depth-0 clean `.ok` exit
+    let o := o.set! lblMidExitTop.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
+    let buf := emitArm64ReloadGuestRegs buf
+    let buf := emitBToTarget buf mc.epOk
+    -- `lblMidSysAbort`: `xTmp2 = callPc`
+    let o := o.set! lblMidSysAbort.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeStr64 xTmp2 xCtx 24#12)
+    let buf := emitBToTarget buf mc.epSyscallAbort
+    -- `lblTrapEmpty`: `.empty` (LDDW 2nd slot) / unsupported (`invalidCallTarget`, `FAULT_UNSUPPORTED_INSN`)
+    let o := o.set! lblTrapEmpty.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
+    let buf := buf.emitArm64Word (encodeMovz64 xTmp2 (BitVec.ofNat 16 faultKindUnsupported.toNat) 0#2)
+    let buf := buf.emitArm64Word (encodeStr32 xTmp2 xCtx 65#12)
+    let buf := emitArm64ReloadGuestRegs buf
+    let buf := emitBToTarget buf mc.epInvalidCall
+    -- `lblTrapCallDepth`: `callDepthExceeded` (`fault_kind = 0`)
+    let o := o.set! lblTrapCallDepth.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
+    let buf := buf.emitArm64Word (encodeStr32 31#5 xCtx 65#12)
+    let buf := emitArm64ReloadGuestRegs buf
+    let buf := emitBToTarget buf mc.epCallDepth
+    -- `lblTrapInvalidCall`: `vaddr < textVaddr` or `tgt ≥ numSlots` (`invalidCallTarget`, `fault_kind = 0`)
+    let o := o.set! lblTrapInvalidCall.toNat buf.bytes.size.toUInt32
+    let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
+    let buf := buf.emitArm64Word (encodeStr32 31#5 xCtx 65#12)
+    let buf := emitArm64ReloadGuestRegs buf
+    let buf := emitBToTarget buf mc.epInvalidCall
+    (buf, o)
 
 #trjitt_verify_axioms emitArm64ResolveWindowExtHelper_size
 #trjitt_verify_axioms emitArm64FaultTableHelper_size
 #trjitt_verify_axioms emitArm64OocPureHelper_size
+#trjitt_verify_axioms emitArm64ColdMidEntry_size
 
 end Trjitt.Backend.Arm64ColdStepper

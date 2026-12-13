@@ -88,6 +88,7 @@ structure FixedTargets where
   coldStepCore        : UInt32 := 0
   coldRawPool         : UInt32 := 0
   refreshWinTables    : UInt32 := 0
+  coldMidShared       : UInt32 := 0
   coldOocBase         : UInt32
   deriving Inhabited
 
@@ -112,7 +113,8 @@ def mkFixedTargets (numSlots : Nat) : FixedTargets where
   coldStepCore        := (numSlots + 16).toUInt32
   coldRawPool         := (numSlots + 17).toUInt32
   refreshWinTables    := (numSlots + 18).toUInt32
-  coldOocBase         := (numSlots + 19).toUInt32
+  coldMidShared       := (numSlots + 19).toUInt32
+  coldOocBase         := (numSlots + 20).toUInt32
 
 /-- Compact 8-byte pure-OOC block entry (`startPc : UInt32`, `blockMaxCu : UInt32`). -/
 structure PureOocEntry where
@@ -464,9 +466,7 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
 
 /-- Compute per-call frame pointer increment (`0` for v1/v2 manual frames, `2*frameSize` if gaps, else `frameSize`). -/
 @[inline] def callFrameStep (ver : Version) (cfg : AgaveConfig) : Int32 :=
-  if ver.manualStackFrameBump then 0
-  else if cfg.enableStackFrameGaps then Int32.ofInt (2 * cfg.stackFrameSize)
-  else Int32.ofInt cfg.stackFrameSize
+  x64CallFrameStep ver cfg
 
 /-- Emit caller-side uniform RSB call frame setup (after depth check has passed with `rax = old_depth`),
     then execute `callOp` (`CALL rel32` or `CALL rax`), and restore caller frame on `RET`.
@@ -762,43 +762,35 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
     let callTgt := resolveJumpTarget targets tgtPc.toNat
     let maxD := if cfg.maxCallDepth > 0 then cfg.maxCallDepth - 1 else 0
     st.withCb fun b =>
-      let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
       let b := emitMov64rm b rax rsp frameOffCallDepth
       let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
       let b := emitJccFixup b .ae depthTgt
+      let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
       let b := emitX64RsbCallSeq ver cfg b false callTgt
       if trapRefund == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt trapRefund)
   | .callReg reg =>
-    -- Agave checks invalid target BEFORE call depth, using `cfg.textVaddr` (NOT hardcoded 0x100000000)!
-    let (st, invTgt) := st.allocFaultStub pcU32 trapRefund .invalidCallTarget
+    -- Agave / `PackedSem` exact consensus order:
+    -- (a) `callDepthExceeded` (`depth + 1 >= maxCallDepth`) BEFORE `vaddr` bounds!
+    -- (b) Truncate unaligned `vaddr >= cfg.textVaddr` via `(vaddr - textVaddr) >>> 3` (no `test 7`!).
+    -- (c) For every `tgt < plan.numSlots` (including `.empty` LDDW 2nd slots), push the uniform
+    --     RSB frame and dispatch via `.pc_table[tgt]` (negative = hot leader, positive = `coldMidShared`).
     let (st, depthTgt) := st.allocFaultStub pcU32 trapRefund .callDepthExceeded
+    let (st, invTgt) := st.allocFaultStub pcU32 trapRefund .invalidCallTarget
     let maxD := if cfg.maxCallDepth > 0 then cfg.maxCallDepth - 1 else 0
     st.withCb fun b =>
-      let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
-      let b := emitLoadGuestReg b rax reg
-      let b := emitImm64Compact b rcx cfg.textVaddr
-      let b := emitAlu64rr b .sub rax rcx
-      let b := emitJccFixup b .b invTgt
-      let b := emitTest32ri32 b rax 7
-      let b := emitJccFixup b .ne invTgt
-      let b := emitShift64imm b .shr rax 3
-      let b := emitImm64Compact b rcx plan.numSlots.toUInt64
-      let b := emitAlu64rr b .cmp rax rcx
-      let b := emitJccFixup b .ae invTgt
-      -- Lookup signed `Int32` offset in `.pc_table[rax]` (`0x80000000` sentinel = invalidTarget!).
-      let b := emitLeaRipFixup b rcx targets.pcTable
-      let b := emitShift64imm b .shl rax 2
-      let b := emitAlu64rr b .add rax rcx
-      let b := emitMov32rm b rax rax 0
-      let b := emitAlu32ri32 b .cmp rax (-2147483648)
-      let b := emitJccFixup b .e invTgt
-      let b := emitMovsxd b rdx rax
-      let b := emitAlu64rr b .add rdx rcx                -- `rdx := target host IP`
-      -- Now check call depth (`rax := depth < maxCallDepth - 1`).
       let b := emitMov64rm b rax rsp frameOffCallDepth
       let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
       let b := emitJccFixup b .ae depthTgt
-      let b := emitX64RsbCallSeq ver cfg b true 0
+      let b := emitLoadGuestReg b rdx reg
+      let b := emitImm64Compact b rcx cfg.textVaddr
+      let b := emitAlu64rr b .sub rdx rcx
+      let b := emitJccFixup b .b invTgt
+      let b := emitShift64imm b .shr rdx 3
+      let b := emitImm64Compact b rcx plan.numSlots.toUInt64
+      let b := emitAlu64rr b .cmp rdx rcx
+      let b := emitJccFixup b .ae invTgt
+      let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
+      let b := emitX64RsbCallPcTableSeq ver cfg b targets.pcTable targets.coldMidShared
       let b := if trapRefund == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt trapRefund)
       reloadWins b true true
   | .callSyscall hash =>
@@ -1087,33 +1079,6 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     let endTgt := resolveJumpTarget st.targets ePc
     st.withCb fun b => emitJmpFixup b endTgt
 
-/-- Emit ONE single `O(B)` linear cold mid-block `callx` fallthrough sequence `[startPc .. nextLeaderPc)`
-    (marking `st.markTargetHere pc.toUInt32` at EVERY valid interior slot along the single shared run,
-    collapsing `O(B^2)` tail duplication to strict `O(N)`!). -/
-def emitX64ColdMidBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (startPc nextLeaderPc : Nat) : EmitState :=
-  let rec go (pc fuel : Nat) (st : EmitState) : EmitState :=
-    match fuel with
-    | 0 => st
-    | fuel' + 1 =>
-      if pc ≥ nextLeaderPc then st
-      else
-        let op := decodeRawSlot ir pc
-        match op with
-        | .empty => go (pc + 1) fuel' st
-        | _ =>
-          let st := st.markTargetHere pc.toUInt32
-          let (st, oocAtPc) := st.allocFaultStub pc.toUInt32 0 .outOfCompute
-          let st := st.withCb fun b =>
-            let b := emitTest64rr b x64Cu x64Cu
-            let b := emitJccFixup b .le oocAtPc
-            emitAlu64ri32 b .sub x64Cu 1
-          let st := emitX64Op ir plan st pc op 0 0 false false true
-          go (pc + opSlotAdvance op) fuel' st
-  let st := go startPc (nextLeaderPc - startPc + 1) st
-  let nextTgt := resolveJumpTarget st.targets nextLeaderPc
-  st.withCb fun b => emitJmpFixup b nextTgt
-
 /-! ## 6. Pass 1: Full-Program `compileX64CodeBuf` -/
 
 /-- Build the complete Zen 5 Pass-1 `CodeBuf` and integer `targetOffs` table for `(ir, plan)`. -/
@@ -1121,7 +1086,7 @@ def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array U
   let numSlots := ir.numSlots
   let targets := mkFixedTargets numSlots
   let numColdOoc := plan.coldOocDescs.size
-  let initTargetsCount := numSlots + 19 + numColdOoc
+  let initTargetsCount := numSlots + 20 + numColdOoc
   -- Map `blockId -> oocTargetId` via dense `Array UInt32` (`0xFFFFFFFF` if none).
   let blockOocMap := Id.run do
     let mut arr := Array.replicate plan.blocks.size (0xFFFFFFFF : UInt32)
@@ -1238,20 +1203,17 @@ def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array U
       let oocTgt := targets.coldOocBase + i.toUInt32
       s := emitX64ColdOocDesc ir plan s d oocTgt
     return s
-  -- 5. Emit cold mid-block `callx` landing pads in ONE linear `O(N)` pass (sharing each block's fallthrough!).
-  let st := Id.run do
-    let mut s := st
+  -- 5. Encode cold mid-block `callx` runs & shared `.empty` descriptor into `.cold_raw_pool`
+  --    (ZERO interior native machine code, ZERO per-slot OOC fault stubs, ZERO interior fixups!).
+  let (st, emptyWordOff, midSlotWordOffs) : EmitState × UInt32 × Array UInt32 :=
     if plan.hasCallReg then
-      let nTbl := plan.callxTable.size
-      let mut cursor : Nat := 0
-      while cursor < nTbl do
-        match plan.callxTable[cursor]! with
-        | .coldMidBlock pc nextLeader =>
-          s := emitX64ColdMidBlock ir plan s pc.toNat nextLeader.toNat
-          cursor := Nat.max (cursor + 1) nextLeader.toNat
-        | _ =>
-          cursor := cursor + 1
-    return s
+      match st with
+      | ⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩ =>
+        let (poolFin, emptyOff, midOffs) := encodeAllColdMidBlocks crp ir plan.callxTable
+        (⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds, dsds, poolFin, hwl, hws⟩,
+         emptyOff, midOffs)
+    else
+      (st, 0, #[])
   -- 6. Emit compact deferred exit stubs & 10-byte fault stubs.
   let st := Id.run do
     let mut s := st
@@ -1318,12 +1280,26 @@ def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array U
       s1.withCb fun b => emitX64ColdDeoptEntry b targets.deoptStepTable targets.coldStepCore
     else st
   let st :=
-    if !st.oocStepDescs.isEmpty || !st.deoptStepDescs.isEmpty then
+    if plan.hasCallReg then
+      let s1 := st.markTargetHere targets.coldMidShared
+      s1.withCb fun b => emitX64ColdMidEntry b targets.coldStepCore
+    else st
+  let st :=
+    if !st.oocStepDescs.isEmpty || !st.deoptStepDescs.isEmpty || plan.hasCallReg then
+      let midCfg? : Option X64ColdMidConfig :=
+        if plan.hasCallReg then
+          some {
+            ver := ir.version, cfg := plan.cfg, numSlots := numSlots,
+            hasSyscalls := plan.hasSyscalls, pcTableTgt := targets.pcTable,
+            coldMidTgt := targets.coldMidShared, coldStepCoreTgt := targets.coldStepCore,
+            syscallTrampTgt := targets.syscallTramp, overrunStubTgt := targets.overrunStub
+          }
+        else none
       let s1 := st.markTargetHere targets.coldStepCore
       match s1 with
       | ⟨cb0, tgts, toffs0, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩ =>
         let (cbStep, offsStep) := emitX64ColdStepperCore cb0 toffs0 targets.coldRawPool
-          targets.translateLoad targets.translateStore targets.epilogueCommon
+          targets.translateLoad targets.translateStore targets.epilogueCommon midCfg?
         ⟨cbStep, tgts, offsStep, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩
     else st
   -- 8. Emit embedded compact read-only data tables (`.fault_table`, `.ooc_pure_table`,
@@ -1359,13 +1335,15 @@ def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array U
         for pc in [:numSlots] do
           let entry := if pc < plan.callxTable.size then plan.callxTable[pc]! else .invalidTarget
           match entry with
-          | .invalidTarget => cb := cb.emitU32LE 0x80000000
           | .directLeader blkId =>
             let leaderPc :=
               if blkId.toNat < plan.blocks.size then plan.blocks[blkId.toNat]!.startPc else pc.toUInt32
             cb := emitPcTableFixup cb leaderPc
+          | .invalidTarget =>
+            cb := cb.emitU32LE (0x40000000 ||| emptyWordOff)
           | .coldMidBlock midPc _ =>
-            cb := emitPcTableFixup cb midPc
+            let wOff := if midPc.toNat < midSlotWordOffs.size then midSlotWordOffs[midPc.toNat]! else emptyWordOff
+            cb := cb.emitU32LE (0x40000000 ||| wOff)
         return cb
     else st
   -- Sync `cb.pcOffs[pc] := targetOffs[pc]` for all `pc < numSlots`.

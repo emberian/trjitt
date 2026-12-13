@@ -15,6 +15,8 @@ import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem
 import Trjitt.Lcnf.LinearCheck
 import Trjitt.Lcnf.LowerToSbpf
+import Trjitt.Lcnf.CicSound
+import Trjitt.Lcnf.ReflectDef
 import Trjitt.Tactics.Core
 import Trjitt.Emit.Arm64Encoder
 import Trjitt.Emit.Arm64

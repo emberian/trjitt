@@ -29,6 +29,7 @@ import Trjitt.Tactics.Core
 import Trjitt.Emit.Arm64Encoder
 import Trjitt.Emit.Arm64
 import Trjitt.FastEmit
+import Trjitt.FastPath
 import Trjitt.Emit.SuperInsnArm64
 import Trjitt.Emit.X64Encoder
 import Trjitt.Emit.X64Step

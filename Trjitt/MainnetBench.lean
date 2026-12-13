@@ -7,6 +7,7 @@ import Trjitt.Pass.SuperInsn
 import Trjitt.Emit.Arm64
 import Trjitt.Emit.X64
 import Trjitt.NativeExec
+import Trjitt.FastPath
 
 /-!
 # Trjitt.MainnetBench
@@ -118,6 +119,8 @@ structure Row where
   armMaxSpan    : Nat := 0
   x64Ns         : Nat := 0
   x64Bytes      : Nat := 0
+  armHash       : UInt64 := 0
+  x64Hash       : UInt64 := 0
   errors        : Array String := #[]
   deriving Inhabited
 
@@ -127,6 +130,17 @@ def trailingZeroBytes (b : ByteArray) : Nat := Id.run do
   while i > 0 && b.get! (i - 1) == 0 do
     i := i - 1
   return b.size - i
+
+/-- FNV-1a 64-bit digest of emitted machine code (exact-output control across builds). -/
+def fnv64 (b : ByteArray) : UInt64 := Id.run do
+  let mut h : UInt64 := 0xcbf29ce484222325
+  for x in b do
+    h := (h ^^^ x.toUInt64) * 0x100000001b3
+  return h
+
+def hex64 (h : UInt64) : String :=
+  let s := String.ofList (Nat.toDigits 16 h.toNat)
+  String.ofList (List.replicate (16 - s.length) '0') ++ s
 
 /-- Log a progress line immediately (stderr, flushed) so stalls are attributable to a stage. -/
 def progress (msg : String) : IO Unit := do
@@ -175,7 +189,7 @@ def benchOne (name : String) (elf : ByteArray) : IO Row := do
   progress s!"[bench-mainnet] {name}: compileIrArm64"
   let (armRes, armNs) ← timed (fun _ => Trjitt.Emit.Arm64.compileIrArm64SplitResult optIr)
     fun r => r.bytes.size + 1
-  row := { row with armNs, armBytes := armRes.bytes.size, armChunks := armRes.numChunks,
+  row := { row with armNs, armBytes := armRes.bytes.size, armHash := fnv64 armRes.bytes, armChunks := armRes.numChunks,
                     armVeneers := armRes.numVeneers, armMaxSpan := armRes.maxCondSpan }
   if armRes.bytes.size == 0 then
     row := { row with errors := row.errors.push "compileIrArm64: empty code" }
@@ -191,7 +205,7 @@ def benchOne (name : String) (elf : ByteArray) : IO Row := do
   row := { row with x64Ns }
   match x64Res with
   | .ok b =>
-    row := { row with x64Bytes := b.size }
+    row := { row with x64Bytes := b.size, x64Hash := fnv64 b }
     if b.size == 0 then row := { row with errors := row.errors.push "compileIrX64: empty code" }
   | .error e =>
     row := { row with errors := row.errors.push s!"compileIrX64: {e}" }
@@ -240,12 +254,12 @@ def passTable (rows : Array Row) : String := Id.run do
 /-- Native codegen table. -/
 def codegenTable (rows : Array Row) : String := Id.run do
   let mut s := tableHeader ["program", "insns", "ARM64 ms", "ARM64 Minsn/s", "ARM64 KiB", "B/insn",
-    "chunks", "veneers", "max imm19 span (words)", "x86-64 ms", "x86-64 Minsn/s", "x86-64 KiB", "B/insn"]
+    "chunks", "veneers", "max imm19 span (words)", "x86-64 ms", "x86-64 Minsn/s", "x86-64 KiB", "B/insn", "ARM64 fnv64", "x86-64 fnv64"]
   for r in rows do
     s := s ++ tableRow [r.name, toString r.insns, msOf r.armNs, minsnsPerSec r.insns r.armNs,
       kbOf r.armBytes, fixed1 r.armBytes r.insns, toString r.armChunks, toString r.armVeneers,
       toString r.armMaxSpan, msOf r.x64Ns, minsnsPerSec r.insns r.x64Ns, kbOf r.x64Bytes,
-      fixed1 r.x64Bytes r.insns]
+      fixed1 r.x64Bytes r.insns, hex64 r.armHash, hex64 r.x64Hash]
   return s
 
 /-- Corpus-wide totals line. -/
@@ -544,5 +558,8 @@ def runBenchMainnet (args : List String) : IO UInt32 := do
   let failed := rows.filter (!·.errors.isEmpty)
   let execFailed := execLines.filter (·.startsWith "FAIL")
   return if failed.isEmpty && execFailed.isEmpty then 0 else 1
+
+#trjitt_assert_fast_path benchOne [Trjitt.Pass.Pipeline.optimizeSbpf, Trjitt.Pass.SuperInsn.optimizeSbpfSuper]
+#trjitt_assert_fast_path runBenchMainnet [Trjitt.Pass.Pipeline.optimizeSbpf]
 
 end Trjitt.MainnetBench

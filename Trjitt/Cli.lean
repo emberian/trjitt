@@ -1,5 +1,6 @@
 import Trjitt
 import Trjitt.MainnetBench
+import Trjitt.FastPath
 
 open Trjitt.Sbpf
 open Trjitt.SvmSyscalls
@@ -430,3 +431,5 @@ def main (args : List String) : IO Unit := do
     IO.println "    --md <path>         Also write the markdown report to <path>"
   | cmd :: _ =>
     throw <| IO.userError s!"unknown command `{cmd}` (run with `--help` for usage)"
+
+#trjitt_assert_fast_path runElfBytes [Trjitt.Pass.Pipeline.optimizeSbpf]

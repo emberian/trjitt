@@ -4,7 +4,15 @@ open Lake DSL
 
 package «trjitt» where
   version := v!"0.1.0"
+  leanOptions := #[
+    ⟨`linter.unusedSimpArgs, false⟩,
+    ⟨`linter.unusedVariables, false⟩
+  ]
 
+lean_lib «Tactics» where
+lean_lib «Specs» where
+lean_lib «Arm» where
+lean_lib «ZellicX86» where
 lean_lib «Trjitt» where
 
 @[default_target]

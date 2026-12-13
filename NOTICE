@@ -3,12 +3,21 @@ Copyright 2026 Ember Arlynx
 
 Licensed under the Apache License, Version 2.0.
 
-Portions of the Solana sBPF v0..v3 ISA (`Trjitt/Sbpf.lean`, `Trjitt/SbpfSem.lean`)
-and x86-64 architectural definitions (`Trjitt/Isa/X64.lean`) are adapted from
-`aeyakovenko/lean-svm-jit` (Copyright Anatoly Yakovenko, Apache License 2.0) to
-preserve 1:1 semantic interoperability with upstream `lean-svm` / `lean-svm-jit`.
+Third-Party & Authoritative Machine Semantics Attributions (Apache-2.0):
 
-The W^X + weak-ICache hardware process model (`Trjitt/CostedIsa.lean`) and
-cycle-breaking parallel move scheduler (`Trjitt/Pass/ParallelMoves.lean`) evolve
-universal-compiler-verification machinery originally developed by Ember Arlynx in
-`emberian/kindliad`.
+1. ARMv8-A (AArch64) Authoritative Machine Semantics (`Arm/`, `Specs/`, `Tactics/`):
+   Vendored verbatim from `leanprover/LNSym` @ `9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e`
+   (Copyright Amazon.com, Inc. or its affiliates; Shilpi Goel, Siddharth Bhat, and contributors;
+   Apache License 2.0). Hardware co-simulated against physical ARMv8 silicon.
+
+2. x86-64 & Linux 6.18 User-Mode Process Semantics (`ZellicX86/Spec/`):
+   Vendored verbatim from `Zellic/x86-formal-verification-research` @ `5f8ed375bc60d7d140415061bad01d491e497f0e`
+   (Copyright Zellic Inc.; dual-licensed Apache License 2.0 / MIT, used here under Apache-2.0).
+
+3. Solana sBPF v0..v3 Source Operational Semantics (`Trjitt/Sbpf.lean`, `Trjitt/SbpfSem.lean`):
+   Adapted from `aeyakovenko/lean-svm-jit` (Copyright Anatoly Yakovenko, Apache License 2.0) for
+   1:1 semantic interoperability with upstream `lean-svm` / `lean-svm-jit`.
+
+4. Process W^X + Weak-ICache Model (`Trjitt/CostedIsa.lean`) & Cycle-Breaking Parallel Move
+   Scheduler (`Trjitt/Pass/ParallelMoves.lean`):
+   Evolved from `emberian/kindliad` (Copyright Ember Arlynx).

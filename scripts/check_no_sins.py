@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""
+Mechanical AST, Representation, Axiom, and Public-Hygiene Gate for `trjitt`.
+
+Fails non-zero if any Lean / C file reintroduces:
+1. Forbidden proof shortcuts: `sorry`, custom `axiom`, `bv_decide`, `native_decide`, `Lean.ofReduceBool`.
+2. Boxed representation / string-assembler sins in `Trjitt/Ir/` or `Trjitt/Backend/`:
+   - `Array (Option `
+   - `ByteArray.mk (Array.replicate` (banned across all `Trjitt/**/*.lean` — use `zeroByteArray`)
+   - `HashMap String`
+   - Hidden runtime translation validators (`ValidBool`, `isReachClosed`, `checkEnvelopeSound`)
+3. Internal infra / hostname / path leaks across tracked repository files.
+"""
+import pathlib
+import re
+import subprocess
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+FORBIDDEN_PROOF_PATTERNS = [
+    (re.compile(r"\bsorry\b"), "forbidden `sorry`"),
+    (re.compile(r"^\s*axiom\s+", re.M), "forbidden custom `axiom`"),
+    (re.compile(r"\bbv_decide\b"), "forbidden `bv_decide`"),
+    (re.compile(r"\bnative_decide\b"), "forbidden `native_decide`"),
+    (re.compile(r"\bofReduceBool\b"), "forbidden `Lean.ofReduceBool`"),
+]
+
+GLOBAL_SINS = [
+    (re.compile(r"ByteArray\.mk\s*\(\s*Array\.replicate\b"), "boxed `ByteArray.mk (Array.replicate ...)` — use `zeroByteArray`"),
+]
+
+REARCH_SINS = [
+    (re.compile(r"Array\s*\(\s*Option\b"), "boxed `Array (Option ...)` in `Ir/` or `Backend/`"),
+    (re.compile(r"HashMap\s+String\b"), "string-keyed `HashMap String` assembler in `Ir/` or `Backend/`"),
+    (re.compile(r"\b(?:webMapValidBool|ValidBool|isReachClosed|checkEnvelopeSound)\b"), "hidden runtime translation validator"),
+]
+
+LEAK_PATTERNS = [
+    re.compile(r"\b(?:tokeman|xbus|persvati|hbox|dregg-forge|antigravity|claude-501)\b", re.I),
+    re.compile(r"/Users/ember\b"),
+]
+
+
+def strip_lean_comments_and_strings(src: str) -> str:
+    """Strip Lean line/block comments and string literals so docstrings saying 'Zero sorry' don't false-positive."""
+    out = []
+    i = 0
+    n = len(src)
+    depth = 0
+    while i < n:
+        if depth == 0 and src.startswith("--", i):
+            nl = src.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+        elif src.startswith("/-", i):
+            depth += 1
+            i += 2
+        elif depth > 0 and src.startswith("-/", i):
+            depth -= 1
+            i += 2
+        elif depth > 0:
+            if src[i] == "\n":
+                out.append("\n")
+            i += 1
+        elif src[i] == '"':
+            i += 1
+            while i < n and src[i] != '"':
+                if src[i] == "\\":
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            i += 1
+        else:
+            out.append(src[i])
+            i += 1
+    return "".join(out)
+
+
+def main() -> int:
+    errors = []
+
+    for p in sorted((REPO / "Trjitt").rglob("*.lean")):
+        rel = p.relative_to(REPO)
+        raw = p.read_text(errors="replace")
+        code = strip_lean_comments_and_strings(raw)
+        loc = len(raw.splitlines())
+
+        for rx, msg in FORBIDDEN_PROOF_PATTERNS:
+            for m in rx.finditer(code):
+                line_no = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{rel}:{line_no}: {msg}")
+
+        for rx, msg in GLOBAL_SINS:
+            for m in rx.finditer(code):
+                line_no = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{rel}:{line_no}: {msg}")
+
+        if rel.parts[:2] in (("Trjitt", "Ir"), ("Trjitt", "Backend")):
+            for rx, msg in REARCH_SINS:
+                for m in rx.finditer(code):
+                    line_no = code.count("\n", 0, m.start()) + 1
+                    errors.append(f"{rel}:{line_no}: {msg}")
+
+    tracked = subprocess.check_output(["git", "-C", str(REPO), "ls-files"], text=True).splitlines()
+    for rel_s in tracked:
+        p = REPO / rel_s
+        if not p.is_file() or p.suffix in (".so", ".dylib", ".bin", ".png", ".jpg"):
+            if p.suffix == ".so":
+                errors.append(f"{rel_s}: binary `.so` must not be tracked in git")
+            continue
+        if rel_s.startswith("scripts/check_no_sins.py"):
+            continue
+        raw = p.read_text(errors="replace")
+        for rx in LEAK_PATTERNS:
+            for m in rx.finditer(raw):
+                line_no = raw.count("\n", 0, m.start()) + 1
+                errors.append(f"{rel_s}:{line_no}: public-hygiene leak `{m.group(0)}`")
+
+    if errors:
+        print(f"check_no_sins FAILED ({len(errors)} violations):", file=sys.stderr)
+        for e in errors[:60]:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+
+    print("check_no_sins OK: 0 sins, 0 proof shortcuts, 0 public-hygiene leaks.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

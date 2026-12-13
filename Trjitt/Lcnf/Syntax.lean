@@ -223,40 +223,6 @@ def removeVars (bound : List Nat) (xs : List Nat) : List Nat :=
   xs.filter (fun id => !(bound.contains id))
 
 mutual
-/-- Collect all free variable IDs appearing in `c` (conservatively including any bound-free
-    occurrences across branches, arms, and join points). Structurally recursive. -/
-def freeVars : LcnfCode → List Nat
-  | .letVal p rhs body =>
-    rhsVars rhs ++ removeVars [p.id] (freeVars body)
-  | .letMemLoad vp tp _ addr _ tokIn body =>
-    argVars addr ++ argVars tokIn ++ removeVars [vp.id, tp.id] (freeVars body)
-  | .letMemStore tp _ addr _ val tokIn body =>
-    argVars addr ++ argVars val ++ argVars tokIn ++ removeVars [tp.id] (freeVars body)
-  | .assertGuard _ l r _ tok body =>
-    argVars l ++ argVars r ++ argVars tok ++ freeVars body
-  | .jpDecl _ params jpBody body =>
-    removeVars (params.map (·.id)) (freeVars jpBody) ++ freeVars body
-  | .jpLoop _ params initArgs loopBody =>
-    argsVars initArgs ++ removeVars (params.map (·.id)) (freeVars loopBody)
-  | .jmp _ args =>
-    argsVars args
-  | .ifCond _ l r t f =>
-    argVars l ++ argVars r ++ freeVars t ++ freeVars f
-  | .casesTag scrut arms defArm =>
-    argVars scrut ++ freeVarsArms arms ++ freeVars defArm
-  | .abortWith _ tok =>
-    argVars tok
-  | .ret rv tok =>
-    argVars rv ++ argVars tok
-termination_by structural c => c
-
-def freeVarsArms : List (UInt64 × LcnfCode) → List Nat
-  | [] => []
-  | (_, arm) :: rest => freeVars arm ++ freeVarsArms rest
-termination_by structural arms => arms
-end
-
-mutual
 /-- Pure syntactic QTT `.zero`-erasure pass on `LcnfCode`:
     - Removes every `.letVal p _ body` with `p.qty == .zero`,
     - Drops all `.zero` parameters from `jpDecl` and `jpLoop`, and
@@ -317,7 +283,7 @@ theorem manyParams_nonZeroParams (ps : List LcnfParam) :
   | nil => rfl
   | cons p ps ih =>
     unfold manyParams nonZeroParams at ih ⊢
-    cases hq : p.qty <;> simp [List.filter_cons, hq, ih]
+    cases hq : p.qty <;> simp [hq, ih]
 
 theorem uniqueOneParamId_nonZeroParams (ps : List LcnfParam) :
     uniqueOneParamId? (nonZeroParams ps) = uniqueOneParamId? ps := by
@@ -327,7 +293,7 @@ theorem uniqueOneParamId_nonZeroParams (ps : List LcnfParam) :
     induction ps with
     | nil => rfl
     | cons p ps ih =>
-      cases hq : p.qty <;> simp [List.filter_cons, hq, ih]
+      cases hq : p.qty <;> simp [hq, ih]
   rw [hfilt]
 
 @[simp] theorem selectManyArgs_nil (ps : List LcnfParam) : selectManyArgs ps [] = [] := by
@@ -345,10 +311,10 @@ theorem selectManyArgs_dropZeroQtyArgs (ps : List LcnfParam) (args : List LcnfAr
     unfold nonZeroParams at ih ⊢
     cases args with
     | nil =>
-      cases hq : p.qty <;> simp [List.filter_cons, dropZeroQtyArgs, selectManyArgs, hq]
+      cases hq : p.qty <;> simp [dropZeroQtyArgs, selectManyArgs, hq]
     | cons a as =>
       cases hq : p.qty <;>
-        simp [List.filter_cons, dropZeroQtyArgs, selectManyArgs, hq, ih]
+        simp [dropZeroQtyArgs, selectManyArgs, hq, ih]
 
 theorem selectOneArg_dropZeroQtyArgs (ps : List LcnfParam) (args : List LcnfArg) :
     selectOneArg? (nonZeroParams ps) (dropZeroQtyArgs (ps.map (·.qty)) args) =
@@ -359,10 +325,10 @@ theorem selectOneArg_dropZeroQtyArgs (ps : List LcnfParam) (args : List LcnfArg)
     unfold nonZeroParams at ih ⊢
     cases args with
     | nil =>
-      cases hq : p.qty <;> simp [List.filter_cons, dropZeroQtyArgs, selectOneArg?, hq]
+      cases hq : p.qty <;> simp [dropZeroQtyArgs, selectOneArg?, hq]
     | cons a as =>
       cases hq : p.qty <;>
-        simp [List.filter_cons, dropZeroQtyArgs, selectOneArg?, hq, ih]
+        simp [dropZeroQtyArgs, selectOneArg?, hq, ih]
 
 theorem dropZeroQtyArgs_length_eq (ps : List LcnfParam) (args : List LcnfArg)
     (hlen : args.length = ps.length) :
@@ -379,6 +345,6 @@ theorem dropZeroQtyArgs_length_eq (ps : List LcnfParam) (args : List LcnfArg)
     | cons a as =>
       simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
       cases hq : p.qty <;>
-        simp [List.filter_cons, dropZeroQtyArgs, hq, ih as hlen]
+        simp [dropZeroQtyArgs, hq, ih as hlen]
 
 end Trjitt.Lcnf

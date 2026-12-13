@@ -23,8 +23,16 @@ lean_exe «trjitt» where
 target trjitt_ffi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_ffi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"
-  let weakArgs := #["-I", (← getLeanIncludeDir).toString, "-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"]
-  buildO oFile srcJob weakArgs #["-fPIC"] "cc" getLeanTrace
+  let hdrJob ← inputTextFile <| pkg.dir / "include" / "lean_svm_jit.h"
+  let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
+  let wxHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_wx_internal.h"
+  let depJob := ((srcJob.zipWith (fun s _ => s) hdrJob).zipWith (fun s _ => s) hostHdrJob).zipWith (fun s _ => s) wxHdrJob
+  let weakArgs := #[
+    "-I", (pkg.dir / "include").toString,
+    "-I", (← getLeanIncludeDir).toString,
+    "-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"
+  ]
+  buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
 
 extern_lib libtrjitt_ffi pkg := do
   let ffiO ← trjitt_ffi.o.fetch
@@ -36,7 +44,8 @@ target lean_svm_jit_cabi.o pkg : FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "lean_svm_jit_cabi.c"
   let hdrJob ← inputTextFile <| pkg.dir / "include" / "lean_svm_jit.h"
   let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
-  let depJob := (srcJob.zipWith (fun s _ => s) hdrJob).zipWith (fun s _ => s) hostHdrJob
+  let wxHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_wx_internal.h"
+  let depJob := ((srcJob.zipWith (fun s _ => s) hdrJob).zipWith (fun s _ => s) hostHdrJob).zipWith (fun s _ => s) wxHdrJob
   let weakArgs := #[
     "-I", (pkg.dir / "include").toString,
     "-I", (← getLeanIncludeDir).toString,

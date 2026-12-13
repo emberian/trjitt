@@ -1,42 +1,51 @@
 /-
   Trjitt.Lcnf.CicSound
-  Stage-0 Mechanized CIC `Sort 0` (`Prop`) Erasure & ANF → `Trjitt.Lcnf` Universal Soundness.
+  Higher-Order Ground/State Functional DSL with Universe-Stratified `Sort 0` (`Prop`) Erasure
+  & CPS/Krivine ANF Lowering to `Trjitt.Lcnf` — Universal Soundness & QTT Preservation.
 
-  Bridges the Stage-0 gap between Lean's Calculus of Constructions (`βζι`-reduction with
-  universe-stratified `Sort 0` `Prop` witnesses and `Sort 1` computational data / linear
-  `GuestMem` state) and `Trjitt.Lcnf` (`LcnfCode` / `LcnfFun`):
+  Note on scope: `CicExpr` is a fuel-bounded, higher-order, simply-typed ground/state
+  functional DSL (NOT full dependent Calculus of Inductive Constructions and NOT connected
+  directly to Lean's kernel `Lean.Expr` — see `Trjitt.Lcnf.ReflectDef` for Lean `Expr`
+  reflection). Higher-order `lam`/`app` redexes are specialized at compile time via
+  CPS/Krivine β-reduction into first-order QTT-linear `Trjitt.Lcnf` (`LcnfCode` / `LcnfFun`).
 
-  1. Core dependent/monadic CIC surface language (`CicDataTy`, `CicSort`, `CicTy`, `CicExpr`):
-     - Universe-stratified binders distinguishing `CicSort.prop` (`Sort 0`, `Prop` proof
-       witnesses & value-dependent preconditions) from `CicSort.data` (`Sort 1`, `UInt64`,
-       `Bool`, linear `GuestMem`, unboxed `UInt64 × UInt64`, tagged `UInt64 ⊕ UInt64`, and
-       monadic `UInt64 × GuestMem` state results).
-     - Nested curried `lam` / `app` β-redexes, `letE`, `letState`, value-dependent
-       `proofWitness`, 64-bit/32-bit ALU & comparison ops, `ite`, tagged sum `casesSum`,
-       linear `memLoad` / `memStore`, `assertGuard`, and `abortWith`.
+  1. Surface DSL (`CicDataTy`, `CicSort`, `CicTy`, `CicExpr`):
+     - Universe-stratified sorts distinguishing `CicSort.prop` (`Sort 0`, `Prop` proof
+       witnesses erased at compile time) from `CicSort.data` (`Sort 1`: `UInt64`, `Bool`,
+       linear `GuestMem`, unboxed `UInt64 × UInt64`, tagged `UInt64 ⊕ UInt64`, and monadic
+       `UInt64 × GuestMem` state results).
+     - Curried `lam` / `app` β-redexes, `letE`, `letState`, `proofWitness`, 64-bit/32-bit
+       ALU & comparison ops, `ite`, tagged sum `casesSum`, linear `memLoad` / `memStore`,
+       `assertGuard`, and `abortWith`.
   2. Declarative dual-context (intuitionistic + linear token) typing `CicHasType` and
-     big-step CIC evaluator `evalCic` (where `Sort 0` proof witnesses genuinely exist at
-     runtime in closures and environments).
+     fuel-indexed big-step evaluator `evalCic` backed by concrete `O(log D)` finite-map
+     environments (`Std.TreeMap` / balanced binary trie, zero heap closure chains), where
+     `Sort 0` proof witnesses genuinely exist at runtime in closures and environments.
   3. Pure, total (`0 MetaM`, `0 partial`, structurally recursive on `CicExpr`) CPS/Krivine
      ANF + QTT Quantity-Assignment & `Prop`-Erasure compiler (`lowerCicToLcnf`, `lowerCicFun`):
      - Assigns `LcnfQty.zero` and `.erasedProof` / `.erased` to every `Sort 0` (`Prop`)
        binder and proof argument (erasing proof subterms in 0 computational instructions).
      - Assigns `LcnfQty.one` to the linear `GuestMem` state token, universally satisfying
        `Trjitt.Lcnf.checkLinearToken` and `Trjitt.Lcnf.checkQttLinearFun`.
+     - Properly unpacks compound pure top-level parameters (`pairU64`, `sumU64`) into fresh
+       `.many` scalar parameters and cleanly rejects unsupported monadic `.stateU64`
+       top-level parameters with a typed `CicFunParamError` (never silently dropping params).
      - Flattens nested expressions into A-Normal Form (`letVal`) and emits `jpDecl` join
        points for `ite` and `casesSum` with zero continuation duplication.
-  4. Landmark `#trjitt_verify_axioms`-gated theorems:
+  4. `#trjitt_verify_axioms`-gated theorems:
      - `lowerCicToLcnf_checkLinearToken` & `lowerCicFun_checkQttLinear`: universal QTT &
-       single-threaded linear state-token preservation for ALL well-typed `CicExpr` programs.
+       single-threaded linear state-token preservation for ALL well-typed `CicExpr` programs
+       and top-level lowered `LcnfFun` functions.
      - `lowerCicToLcnf_sound` & `lowerCicToLcnf_erased_and_imp_sound`: universal semantic
        preservation proving `evalLcnf`, `.zero`-erased `eraseZeroQtyCode`, and imperative
        `evalLcnfImp` all produce the exact same `(UInt64, GuestMem)` outcome (including
-       clean `.ok`, `.abort`, and hardware `.trap`s!) as `evalCic`.
-     - `fordism_data_erasure_unsound`: concrete falsifiability negative tooth proving that
+       clean `.ok`, `.abort`, and hardware `.trap`s) as `evalCic`.
+     - `fordism_data_erasure_unsound`: concrete falsifiability witness proving that
        mistakenly marking a `Sort 1` (`CicSort.data`) binder as `LcnfQty.zero` / erased
-       (either via `.erased` or via canonical-witness collapse) breaks soundness on a
-       well-typed program — certifying that the `Sort 0` vs `Sort 1` QTT boundary is tight.
-     - Concrete non-vacuous Solana vault deposit witness (`cicVaultDeposit_nonVacuous_witness`).
+       breaks soundness on a well-typed program — certifying the `Sort 0` vs `Sort 1`
+       boundary is tight.
+     - Concrete non-vacuous witnesses: `cicVaultDeposit_nonVacuous_witness`,
+       `cicCompoundParams_nonVacuous_witness`, and `cicUnsupportedStateParam_rejected`.
 -/
 
 import Trjitt.Lcnf.LinearCheck
@@ -185,23 +194,46 @@ inductive CicExpr where
 
 /-! ### 2. Declarative Dual-Context Typing (`CicHasType`) -/
 
-/-- Intuitionistic typing context for `Sort 0` (`Prop`) and pure `Sort 1` (`u64`, `bool`,
-    `pairU64`, `sumU64`) variables. Linear `GuestMem` tokens live separately in `liveTok`
-    so they can never be duplicated or reused after consumption. -/
-abbrev CicCtx := Nat → Option CicSort
+/-- Intuitionistic finite-map typing context (`O(log D)` balanced `Std.TreeMap`, zero heap
+    closure chains) for `Sort 0` (`Prop`) and pure `Sort 1` (`u64`, `bool`, `pairU64`, `sumU64`)
+    variables. Linear `GuestMem` tokens live separately in `liveTok` so they can never be
+    duplicated or reused after consumption. -/
+structure CicCtx where
+  map : Std.TreeMap Nat CicSort compare
 
-def CicCtx.empty : CicCtx := fun _ => none
+instance : Inhabited CicCtx := ⟨⟨∅⟩⟩
 
-def CicCtx.set (Γ : CicCtx) (x : Nat) (s : CicSort) : CicCtx :=
-  fun k => if k == x then some s else Γ k
+def CicCtx.empty : CicCtx := ⟨∅⟩
+
+@[inline] def CicCtx.get (Γ : CicCtx) (k : Nat) : Option CicSort :=
+  Γ.map[k]?
+
+instance : CoeFun CicCtx (fun _ => Nat → Option CicSort) := ⟨CicCtx.get⟩
+
+@[inline] def CicCtx.set (Γ : CicCtx) (x : Nat) (s : CicSort) : CicCtx :=
+  ⟨Γ.map.insert x s⟩
+
+@[simp] theorem CicCtx.empty_apply (k : Nat) : CicCtx.empty k = none :=
+  Std.TreeMap.getElem?_emptyc
+
+@[simp] theorem CicCtx.set_apply (Γ : CicCtx) (x k : Nat) (s : CicSort) :
+    (Γ.set x s) k = if k == x then some s else Γ k := by
+  change (Γ.map.insert x s)[k]? = if k == x then some s else Γ.map[k]?
+  rw [Std.TreeMap.getElem?_insert]
+  by_cases h : k = x
+  · subst h
+    have hc : compare k k = Ordering.eq := (nat_compare_eq_iff k k).mpr rfl
+    simp only [hc, ↓reduceIte, beq_self_eq_true]
+  · have hc : compare x k ≠ Ordering.eq := fun heq => h ((nat_compare_eq_iff x k).mp heq).symm
+    simp only [hc, ↓reduceIte, beq_eq_false_iff_ne.mpr h, Bool.false_eq_true]
 
 @[simp] theorem CicCtx.set_self (Γ : CicCtx) (x : Nat) (s : CicSort) :
     (Γ.set x s) x = some s := by
-  simp [CicCtx.set]
+  simp [CicCtx.set_apply]
 
 @[simp] theorem CicCtx.set_ne (Γ : CicCtx) (x k : Nat) (s : CicSort) (h : k ≠ x) :
     (Γ.set x s) k = Γ k := by
-  simp [CicCtx.set, beq_eq_false_iff_ne.mpr h]
+  simp [CicCtx.set_apply, beq_eq_false_iff_ne.mpr h]
 
 /-- Declarative dual-context CIC typing judgment `CicHasType Γ liveTok allowTrap e ty`:
     - `Γ`: intuitionistic context (`Sort 0` `Prop` and pure `Sort 1` data)
@@ -448,7 +480,140 @@ inductive CicProofVal where
   | witness (tag : Nat) (depVals : List UInt64)
   deriving Repr, DecidableEq, Inhabited
 
-/-- Runtime CIC value in `evalCic`. -/
+/-- Concrete invariant-free bijective binary trie mapping `Nat` keys to values in `O(log K)`
+    time with zero heap closure chains and zero well-formedness proof field (so it nests
+    cleanly inside `CicVal.clos` under Lean's kernel positivity checker). -/
+inductive NatTrie (V : Type) where
+  | empty
+  | node (val : Option V) (left right : NatTrie V)
+  deriving Inhabited
+
+def NatTrie.get {V : Type} : NatTrie V → Nat → Option V
+  | .empty, _ => none
+  | .node v l r, k =>
+    if hk : k = 0 then v
+    else if k % 2 == 1 then l.get ((k - 1) / 2)
+    else r.get ((k - 1) / 2)
+termination_by _ k => k
+decreasing_by all_goals omega
+
+def NatTrie.set {V : Type} (t : NatTrie V) (k : Nat) (x : V) : NatTrie V :=
+  match t with
+  | .empty =>
+    if hk : k = 0 then .node (some x) .empty .empty
+    else if k % 2 == 1 then .node none (NatTrie.empty.set ((k - 1) / 2) x) .empty
+    else .node none .empty (NatTrie.empty.set ((k - 1) / 2) x)
+  | .node v l r =>
+    if hk : k = 0 then .node (some x) l r
+    else if k % 2 == 1 then .node v (l.set ((k - 1) / 2) x) r
+    else .node v l (r.set ((k - 1) / 2) x)
+termination_by k
+decreasing_by all_goals omega
+
+instance {V : Type} : CoeFun (NatTrie V) (fun _ => Nat → Option V) := ⟨NatTrie.get⟩
+
+@[simp] theorem NatTrie.get_empty {V : Type} (k : Nat) :
+    (NatTrie.empty : NatTrie V).get k = none := by
+  rw [NatTrie.get]
+
+theorem NatTrie.get_set {V : Type} (x : V) :
+    ∀ (k : Nat) (t : NatTrie V) (q : Nat),
+      (t.set k x).get q = if q == k then some x else t.get q := by
+  intro k
+  induction k using Nat.strongRecOn with
+  | ind k ih =>
+    intro t q
+    cases t with
+    | empty =>
+      rw [NatTrie.set]
+      by_cases hk0 : k = 0
+      · subst hk0
+        simp only [↓reduceDIte]
+        simp only [NatTrie.get_empty]
+        rw [NatTrie.get]
+        by_cases hq0 : q = 0
+        · subst hq0; simp
+        · simp only [hq0, ↓reduceDIte, beq_eq_false_iff_ne.mpr hq0, Bool.false_eq_true, ↓reduceIte]
+          split <;> simp [NatTrie.get_empty]
+      · simp only [hk0, ↓reduceDIte]
+        by_cases hkp : k % 2 = 1
+        · have hkpb : (k % 2 == 1) = true := beq_iff_eq.mpr hkp
+          simp only [hkpb, ↓reduceIte, NatTrie.get_empty]
+          rw [NatTrie.get]
+          by_cases hq0 : q = 0
+          · subst hq0; simp [beq_eq_false_iff_ne.mpr (Ne.symm hk0)]
+          · simp only [hq0, ↓reduceDIte]
+            by_cases hqp : q % 2 = 1
+            · have hqpb : (q % 2 == 1) = true := beq_iff_eq.mpr hqp
+              simp only [hqpb, ↓reduceIte]
+              rw [ih ((k - 1) / 2) (by omega) .empty ((q - 1) / 2), NatTrie.get_empty]
+              have heq : ((q - 1) / 2 == (k - 1) / 2) = (q == k) := by
+                rw [Bool.eq_iff_iff]; simp only [beq_iff_eq]; omega
+              rw [heq]
+            · have hqpb : (q % 2 == 1) = false := beq_eq_false_iff_ne.mpr hqp
+              have hne : q ≠ k := by omega
+              simp [hqpb, beq_eq_false_iff_ne.mpr hne]
+        · have hkpb : (k % 2 == 1) = false := beq_eq_false_iff_ne.mpr hkp
+          simp only [hkpb, Bool.false_eq_true, ↓reduceIte, NatTrie.get_empty]
+          rw [NatTrie.get]
+          by_cases hq0 : q = 0
+          · subst hq0; simp [beq_eq_false_iff_ne.mpr (Ne.symm hk0)]
+          · simp only [hq0, ↓reduceDIte]
+            by_cases hqp : q % 2 = 1
+            · have hqpb : (q % 2 == 1) = true := beq_iff_eq.mpr hqp
+              have hne : q ≠ k := by omega
+              simp [hqpb, beq_eq_false_iff_ne.mpr hne]
+            · have hqpb : (q % 2 == 1) = false := beq_eq_false_iff_ne.mpr hqp
+              simp only [hqpb, Bool.false_eq_true, ↓reduceIte]
+              rw [ih ((k - 1) / 2) (by omega) .empty ((q - 1) / 2), NatTrie.get_empty]
+              have heq : ((q - 1) / 2 == (k - 1) / 2) = (q == k) := by
+                rw [Bool.eq_iff_iff]; simp only [beq_iff_eq]; omega
+              rw [heq]
+    | node v l r =>
+      rw [NatTrie.set]
+      by_cases hk0 : k = 0
+      · subst hk0
+        simp only [↓reduceDIte]
+        rw [NatTrie.get, NatTrie.get]
+        by_cases hq0 : q = 0
+        · subst hq0; simp
+        · simp only [hq0, ↓reduceDIte, beq_eq_false_iff_ne.mpr hq0, Bool.false_eq_true, ↓reduceIte]
+      · simp only [hk0, ↓reduceDIte]
+        by_cases hkp : k % 2 = 1
+        · have hkpb : (k % 2 == 1) = true := beq_iff_eq.mpr hkp
+          simp only [hkpb, ↓reduceIte]
+          rw [NatTrie.get, NatTrie.get]
+          by_cases hq0 : q = 0
+          · subst hq0; simp [beq_eq_false_iff_ne.mpr (Ne.symm hk0)]
+          · simp only [hq0, ↓reduceDIte]
+            by_cases hqp : q % 2 = 1
+            · have hqpb : (q % 2 == 1) = true := beq_iff_eq.mpr hqp
+              simp only [hqpb, ↓reduceIte]
+              rw [ih ((k - 1) / 2) (by omega) l ((q - 1) / 2)]
+              have heq : ((q - 1) / 2 == (k - 1) / 2) = (q == k) := by
+                rw [Bool.eq_iff_iff]; simp only [beq_iff_eq]; omega
+              rw [heq]
+            · have hqpb : (q % 2 == 1) = false := beq_eq_false_iff_ne.mpr hqp
+              have hne : q ≠ k := by omega
+              simp [hqpb, beq_eq_false_iff_ne.mpr hne]
+        · have hkpb : (k % 2 == 1) = false := beq_eq_false_iff_ne.mpr hkp
+          simp only [hkpb, Bool.false_eq_true, ↓reduceIte]
+          rw [NatTrie.get, NatTrie.get]
+          by_cases hq0 : q = 0
+          · subst hq0; simp [beq_eq_false_iff_ne.mpr (Ne.symm hk0)]
+          · simp only [hq0, ↓reduceDIte]
+            by_cases hqp : q % 2 = 1
+            · have hqpb : (q % 2 == 1) = true := beq_iff_eq.mpr hqp
+              have hne : q ≠ k := by omega
+              simp [hqpb, beq_eq_false_iff_ne.mpr hne]
+            · have hqpb : (q % 2 == 1) = false := beq_eq_false_iff_ne.mpr hqp
+              simp only [hqpb, Bool.false_eq_true, ↓reduceIte]
+              rw [ih ((k - 1) / 2) (by omega) r ((q - 1) / 2)]
+              have heq : ((q - 1) / 2 == (k - 1) / 2) = (q == k) := by
+                rw [Bool.eq_iff_iff]; simp only [beq_iff_eq]; omega
+              rw [heq]
+
+/-- Runtime DSL value in `evalCic`. -/
 inductive CicVal where
   | proof (p : CicProofVal)
   | u64   (v : UInt64)
@@ -457,24 +622,31 @@ inductive CicVal where
   | pair  (a b : UInt64)
   | sum   (isRight : Bool) (payload : UInt64)
   | state (v : UInt64) (m : GuestMem)
-  | clos  (cenv : Nat → Option CicVal) (x : Nat) (dom : CicSort) (body : CicExpr)
+  | clos  (cenv : NatTrie CicVal) (x : Nat) (dom : CicSort) (body : CicExpr)
   deriving Inhabited
 
-/-- Runtime CIC environment. -/
-abbrev CicEnv := Nat → Option CicVal
+/-- Runtime finite-map DSL environment (`O(log K)` concrete binary trie, zero heap closure chains). -/
+abbrev CicEnv := NatTrie CicVal
 
-def CicEnv.empty : CicEnv := fun _ => none
+def CicEnv.empty : CicEnv := NatTrie.empty
 
-def CicEnv.set (env : CicEnv) (x : Nat) (v : CicVal) : CicEnv :=
-  fun k => if k == x then some v else env k
+@[inline] def CicEnv.set (env : CicEnv) (x : Nat) (v : CicVal) : CicEnv :=
+  NatTrie.set env x v
+
+@[simp] theorem CicEnv.empty_apply (k : Nat) : CicEnv.empty k = none :=
+  NatTrie.get_empty k
+
+@[simp] theorem CicEnv.set_apply (env : CicEnv) (x k : Nat) (v : CicVal) :
+    (env.set x v) k = if k == x then some v else env k :=
+  NatTrie.get_set v x env k
 
 @[simp] theorem CicEnv.set_self (env : CicEnv) (x : Nat) (v : CicVal) :
     (env.set x v) x = some v := by
-  simp [CicEnv.set]
+  simp [CicEnv.set_apply]
 
 @[simp] theorem CicEnv.set_ne (env : CicEnv) (x k : Nat) (v : CicVal) (h : k ≠ x) :
     (env.set x v) k = env k := by
-  simp [CicEnv.set, beq_eq_false_iff_ne.mpr h]
+  simp [CicEnv.set_apply, beq_eq_false_iff_ne.mpr h]
 
 /-- Evaluation outcome of `evalCic`. -/
 inductive CicOutcome where
@@ -1006,21 +1178,44 @@ def LoweredVal.asStateVal : LoweredVal → LcnfArg
   | .state v => v
   | _        => .erased
 
-/-- Compile-time environment mapping pure CIC variable IDs to lowered ANF representations. -/
-abbrev CicCompileEnv := Nat → Option LoweredVal
+/-- Compile-time finite-map environment (`O(log D)` balanced `Std.TreeMap`, zero heap closure
+    chains) mapping pure DSL variable IDs to lowered ANF representations. -/
+structure CicCompileEnv where
+  map : Std.TreeMap Nat LoweredVal compare
 
-def CicCompileEnv.empty : CicCompileEnv := fun _ => none
+instance : Inhabited CicCompileEnv := ⟨⟨∅⟩⟩
 
-def CicCompileEnv.set (cenv : CicCompileEnv) (x : Nat) (lv : LoweredVal) : CicCompileEnv :=
-  fun k => if k == x then some lv else cenv k
+def CicCompileEnv.empty : CicCompileEnv := ⟨∅⟩
+
+@[inline] def CicCompileEnv.get (cenv : CicCompileEnv) (k : Nat) : Option LoweredVal :=
+  cenv.map[k]?
+
+instance : CoeFun CicCompileEnv (fun _ => Nat → Option LoweredVal) := ⟨CicCompileEnv.get⟩
+
+@[inline] def CicCompileEnv.set (cenv : CicCompileEnv) (x : Nat) (lv : LoweredVal) : CicCompileEnv :=
+  ⟨cenv.map.insert x lv⟩
+
+@[simp] theorem CicCompileEnv.empty_apply (k : Nat) : CicCompileEnv.empty k = none :=
+  Std.TreeMap.getElem?_emptyc
+
+@[simp] theorem CicCompileEnv.set_apply (cenv : CicCompileEnv) (x k : Nat) (lv : LoweredVal) :
+    (cenv.set x lv) k = if k == x then some lv else cenv k := by
+  change (cenv.map.insert x lv)[k]? = if k == x then some lv else cenv.map[k]?
+  rw [Std.TreeMap.getElem?_insert]
+  by_cases h : k = x
+  · subst h
+    have hc : compare k k = Ordering.eq := (nat_compare_eq_iff k k).mpr rfl
+    simp only [hc, ↓reduceIte, beq_self_eq_true]
+  · have hc : compare x k ≠ Ordering.eq := fun heq => h ((nat_compare_eq_iff x k).mp heq).symm
+    simp only [hc, ↓reduceIte, beq_eq_false_iff_ne.mpr h, Bool.false_eq_true]
 
 @[simp] theorem CicCompileEnv.set_self (cenv : CicCompileEnv) (x : Nat) (lv : LoweredVal) :
     (cenv.set x lv) x = some lv := by
-  simp [CicCompileEnv.set]
+  simp [CicCompileEnv.set_apply]
 
 @[simp] theorem CicCompileEnv.set_ne (cenv : CicCompileEnv) (x k : Nat) (lv : LoweredVal)
     (h : k ≠ x) : (cenv.set x lv) k = cenv k := by
-  simp [CicCompileEnv.set, beq_eq_false_iff_ne.mpr h]
+  simp [CicCompileEnv.set_apply, beq_eq_false_iff_ne.mpr h]
 
 /-- Allocate fresh join-point parameters `(params, jpVal, jpTok, nextId')` for a base
     `CicSort`, always carrying exactly one `.one` linear state token parameter `jpTok`
@@ -1230,32 +1425,83 @@ def lowerCicToLcnfWithPolicy (pol : ErasurePolicy)
 def lowerCicToLcnf (cenv : CicCompileEnv) (tokId : Nat) (nextId : Nat) (e : CicExpr) : LcnfCode :=
   lowerCicToLcnfWithPolicy .soundPropOnly cenv tokId nextId e
 
-/-- Build initial LCNF parameter list, compile-time environment, and fresh ID lower bound
-    from a list of CIC function parameters `(id, sort)`. -/
-def buildCicFunParams : List (Nat × CicSort) → List LcnfParam × CicCompileEnv × Nat
-  | [] => ([], CicCompileEnv.empty, 0)
+/-- Typed rejection errors for top-level `lowerCicFun` parameter lowering (replacing silent
+    parameter dropping with explicit `Except` diagnostics). -/
+inductive CicFunParamError where
+  | duplicateParamId     (id : Nat)
+  | unsupportedParamSort (id : Nat) (s : CicSort)
+  | invalidMemTokenCount (count : Nat)
+  | tokIdMismatch        (expected actual : Nat)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- Strict upper bound `1 + max_i id_i` over all parameter IDs so unpacked compound
+    `.pairU64`/`.sumU64` scalar IDs never collide with explicit parameters. -/
+def maxParamIdPlusOne : List (Nat × CicSort) → Nat
+  | [] => 0
+  | (id, _) :: rest => max (id + 1) (maxParamIdPlusOne rest)
+
+/-- Build the intuitionistic `CicCtx` corresponding to a top-level parameter list
+    (binding every pure `Sort 0` / `Sort 1` parameter and omitting linear `.data .mem`). -/
+def buildCicCtx : List (Nat × CicSort) → CicCtx
+  | [] => CicCtx.empty
   | (id, s) :: rest =>
-    let (ps, cenv, maxId) := buildCicFunParams rest
-    let maxId' := max (id + 1) maxId
+    let Γ := buildCicCtx rest
+    if s.isPure then Γ.set id s else Γ
+
+/-- Lower top-level `(id, sort)` parameters into `(lcnfParams, cenv, nextFreshId)`:
+    - `.prop` ↦ `⟨id, .zero⟩` + `.erased`
+    - `.data .mem` ↦ `⟨id, .one⟩` (linear `GuestMem` token)
+    - `.data .u64 | .data .bool` ↦ `⟨id, .many⟩` + `.scalar (.var id)`
+    - `.data .pairU64` ↦ two fresh `.many` params `⟨nid, .many⟩, ⟨nid + 1, .many⟩` + `.pair`
+    - `.data .sumU64` ↦ two fresh `.many` params `⟨nid, .many⟩, ⟨nid + 1, .many⟩` + `.sum`
+    - `.data .stateU64` ↦ explicitly rejected via `.error (.unsupportedParamSort id _)`
+      (never silently dropped!). -/
+def buildCicFunParamsAux (freshId : Nat) :
+    List (Nat × CicSort) → Except CicFunParamError (List LcnfParam × CicCompileEnv × Nat)
+  | [] => .ok ([], CicCompileEnv.empty, freshId)
+  | (id, s) :: rest => do
+    let (ps, cenv, nid) ← buildCicFunParamsAux freshId rest
     match s with
     | .prop =>
-      (⟨id, .zero⟩ :: ps, cenv.set id .erased, maxId')
+      return (⟨id, .zero⟩ :: ps, cenv.set id .erased, nid)
     | .data .mem =>
-      (⟨id, .one⟩ :: ps, cenv, maxId')
+      return (⟨id, .one⟩ :: ps, cenv, nid)
     | .data .u64 | .data .bool =>
-      (⟨id, .many⟩ :: ps, cenv.set id (.scalar (.var id)), maxId')
-    | _ =>
-      (ps, cenv, maxId')
+      return (⟨id, .many⟩ :: ps, cenv.set id (.scalar (.var id)), nid)
+    | .data .pairU64 =>
+      return (⟨nid, .many⟩ :: ⟨nid + 1, .many⟩ :: ps,
+        cenv.set id (.pair (.var nid) (.var (nid + 1))), nid + 2)
+    | .data .sumU64 =>
+      return (⟨nid, .many⟩ :: ⟨nid + 1, .many⟩ :: ps,
+        cenv.set id (.sum (.var nid) (.var (nid + 1))), nid + 2)
+    | .data .stateU64 =>
+      throw (.unsupportedParamSort id (.data .stateU64))
 
-/-- Lower a top-level CIC function `(name, params, tokId, body)` into a quantitative
-    `Trjitt.Lcnf.LcnfFun`. -/
+/-- Validate duplicate parameter IDs and lower all top-level function parameters. -/
+def buildCicFunParams (params : List (Nat × CicSort)) :
+    Except CicFunParamError (List LcnfParam × CicCompileEnv × Nat) := do
+  if !noDupNat (params.map Prod.fst) then
+    throw (.duplicateParamId (params.head?.map Prod.fst |>.getD 0))
+  buildCicFunParamsAux (maxParamIdPlusOne params) params
+
+/-- Lower a top-level DSL function `(name, params, tokId, body)` into a quantitative
+    `Trjitt.Lcnf.LcnfFun`, checking parameter uniqueness, compound parameter support,
+    and exact single-token `tokId` linearity. -/
 def lowerCicFun (name : String) (params : List (Nat × CicSort)) (tokId : Nat)
-    (body : CicExpr) : LcnfFun :=
-  let (lparams, cenv, maxId) := buildCicFunParams params
-  let nextId := max (tokId + 1) maxId
-  { name
-    params := lparams
-    body := lowerCicToLcnf cenv tokId nextId body }
+    (body : CicExpr) : Except CicFunParamError LcnfFun := do
+  let (lparams, cenv, nextId) ← buildCicFunParams params
+  match lparams.filter (fun p => p.qty == .one) with
+  | [p] =>
+    if p.id != tokId then
+      throw (.tokIdMismatch tokId p.id)
+    else
+      let nextId' := max (tokId + 1) nextId
+      return {
+        name
+        params := lparams
+        body := lowerCicToLcnf cenv tokId nextId' body
+      }
+  | ms => throw (.invalidMemTokenCount ms.length)
 
 /-! ### 5. Universal Linear-Token & QTT Preservation (`lowerCicToLcnf_checkLinearToken`) -/
 
@@ -1891,6 +2137,293 @@ theorem lowerCicToLcnf_checkLinearToken
 
 #trjitt_verify_axioms Trjitt.Lcnf.CicSound.lowerCicToLcnf_checkLinearToken
 
+private theorem maxParamIdPlusOne_gt {params : List (Nat × CicSort)} {p : Nat × CicSort}
+    (hp : p ∈ params) : p.1 < maxParamIdPlusOne params := by
+  induction params with
+  | nil => cases hp
+  | cons hd tl ih =>
+    simp only [maxParamIdPlusOne]
+    rcases List.mem_cons.mp hp with rfl | htl
+    · omega
+    · have := ih htl; omega
+
+private theorem not_mem_manyParamIds_of_uniqueOne {ps : List LcnfParam} {tokId : Nat}
+    (hnd : noDupNat (ps.map (·.id)) = true)
+    (hfilt : ps.filter (fun p => p.qty == .one) = [⟨tokId, .one⟩]) :
+    tokId ∉ manyParamIds ps := by
+  intro hmem
+  obtain ⟨q, hqMem, hqQty, hqId⟩ := mem_manyParamIds_iff.mp hmem
+  have h1Mem : ⟨tokId, .one⟩ ∈ ps := by
+    have : ⟨tokId, .one⟩ ∈ ps.filter (fun p => p.qty == .one) := by simp [hfilt]
+    exact (List.mem_filter.mp this).1
+  induction ps with
+  | nil => cases hqMem
+  | cons hd tl ih =>
+    have ⟨hnotIn, hndTl⟩ := not_mem_of_noDupNat_cons hnd
+    rcases List.mem_cons.mp h1Mem with h1hd | h1tl
+    · rcases List.mem_cons.mp hqMem with hqhd | hqtl
+      · subst h1hd; subst hqhd; cases hqQty
+      · subst h1hd
+        have : tokId ∈ tl.map (·.id) := List.mem_map.mpr ⟨q, hqtl, hqId⟩
+        exact hnotIn this
+    · rcases List.mem_cons.mp hqMem with hqhd | hqtl
+      · subst hqhd
+        have : q.id ∈ tl.map (·.id) := List.mem_map.mpr ⟨⟨tokId, .one⟩, h1tl, hqId.symm⟩
+        exact hnotIn this
+      · have hhdNotOne : (hd.qty == .one) = false := by
+          cases hbo : (hd.qty == .one) with
+          | false => rfl
+          | true =>
+            simp only [List.filter, hbo] at hfilt
+            injection hfilt with hhdEq htlNil
+            have h1InTl : ⟨tokId, .one⟩ ∈ tl.filter (fun p => p.qty == .one) :=
+              List.mem_filter.mpr ⟨h1tl, rfl⟩
+            rw [htlNil] at h1InTl; cases h1InTl
+        simp only [List.filter, hhdNotOne] at hfilt
+        exact ih hndTl hfilt (mem_manyParamIds_iff.mpr ⟨q, hqtl, hqQty, hqId⟩) hqtl h1tl
+
+private theorem buildCicFunParamsAux_spec (freshId : Nat) :
+    ∀ (params : List (Nat × CicSort)) (lparams : List LcnfParam) (cenv : CicCompileEnv) (nid : Nat),
+      noDupNat (params.map Prod.fst) = true →
+      (∀ p ∈ params, p.1 < freshId) →
+      buildCicFunParamsAux freshId params = .ok (lparams, cenv, nid) →
+      freshId ≤ nid ∧
+      noDupNat (lparams.map (·.id)) = true ∧
+      (∀ lp ∈ lparams, lp.id < nid ∧ (lp.id ∈ params.map Prod.fst ∨ freshId ≤ lp.id)) ∧
+      (∀ x s, buildCicCtx params x = some s → s.isPure = true →
+        ∃ lv, cenv x = some lv ∧ LoweredValWf (manyParamIds lparams) s lv)
+  | [], lparams, cenv, nid, _, _, h => by
+    simp only [buildCicFunParamsAux, Except.ok.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl, rfl⟩
+    refine ⟨Nat.le_refl _, rfl, (fun _ h => by cases h), (fun x s hctx _ => by
+      simp [buildCicCtx] at hctx)⟩
+  | (id, s) :: rest, lparams, cenv, nid, hnd, hlt, h => by
+    have ⟨hidNotIn, hndRest⟩ := not_mem_of_noDupNat_cons hnd
+    have hidLt : id < freshId := hlt (id, s) (List.mem_cons_self ..)
+    have hltRest : ∀ p ∈ rest, p.1 < freshId := fun p hp => hlt p (List.mem_cons_of_mem _ hp)
+    unfold buildCicFunParamsAux at h
+    cases hrec : buildCicFunParamsAux freshId rest with
+    | error err => simp [hrec, bind, Except.bind] at h
+    | ok triple =>
+      rcases triple with ⟨ps, cenv0, nid0⟩
+      simp only [hrec, bind, Except.bind] at h
+      obtain ⟨hge0, hnd0, hlp0, hctx0⟩ :=
+        buildCicFunParamsAux_spec freshId rest ps cenv0 nid0 hndRest hltRest hrec
+      have hidNotInPs : id ∉ ps.map (·.id) := by
+        intro hm
+        obtain ⟨lp, hlpMem, hlpId⟩ := List.mem_map.mp hm
+        rcases (hlp0 lp hlpMem).2 with hInRest | hGeFresh
+        · rw [hlpId] at hInRest; exact hidNotIn hInRest
+        · omega
+      have hnid0NotInPs : nid0 ∉ ps.map (·.id) := by
+        intro hm
+        obtain ⟨lp, hlpMem, hlpId⟩ := List.mem_map.mp hm
+        have := (hlp0 lp hlpMem).1; omega
+      have hnid1NotInPs : nid0 + 1 ∉ ps.map (·.id) := by
+        intro hm
+        obtain ⟨lp, hlpMem, hlpId⟩ := List.mem_map.mp hm
+        have := (hlp0 lp hlpMem).1; omega
+      cases s with
+      | prop =>
+        simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl⟩
+        refine ⟨hge0, ?_, ?_, ?_⟩
+        · simp [noDupNat, hidNotInPs, hnd0]
+        · intro lp hlp
+          rcases List.mem_cons.mp hlp with rfl | htl
+          · exact ⟨by dsimp only; omega, Or.inl (List.mem_cons_self ..)⟩
+          · obtain ⟨ha, hb⟩ := hlp0 lp htl
+            exact ⟨ha, hb.imp (List.mem_cons_of_mem _) (fun x => x)⟩
+        · intro x s' hctx hpure
+          simp only [buildCicCtx, CicSort.isPure, ↓reduceIte, CicCtx.set_apply] at hctx
+          by_cases hx : x = id
+          · subst hx
+            simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hctx
+            subst hctx
+            exact ⟨.erased, by simp, trivial⟩
+          · simp only [beq_eq_false_iff_ne.mpr hx, Bool.false_eq_true, ↓reduceIte] at hctx
+            obtain ⟨lv, hlv, hwf⟩ := hctx0 x s' hctx hpure
+            exact ⟨lv, by simp [hx, hlv], by simpa [manyParamIds, manyParams] using hwf⟩
+      | data dty =>
+        cases dty with
+        | mem =>
+          simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, rfl, rfl⟩
+          refine ⟨hge0, ?_, ?_, ?_⟩
+          · simp [noDupNat, hidNotInPs, hnd0]
+          · intro lp hlp
+            rcases List.mem_cons.mp hlp with rfl | htl
+            · exact ⟨by dsimp only; omega, Or.inl (List.mem_cons_self ..)⟩
+            · obtain ⟨ha, hb⟩ := hlp0 lp htl
+              exact ⟨ha, hb.imp (List.mem_cons_of_mem _) (fun x => x)⟩
+          · intro x s' hctx hpure
+            simp only [buildCicCtx, CicSort.isPure, CicDataTy.isPure, Bool.false_eq_true,
+              ↓reduceIte] at hctx
+            obtain ⟨lv, hlv, hwf⟩ := hctx0 x s' hctx hpure
+            exact ⟨lv, hlv, by simpa [manyParamIds, manyParams] using hwf⟩
+        | u64 =>
+          simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, rfl, rfl⟩
+          refine ⟨hge0, ?_, ?_, ?_⟩
+          · simp [noDupNat, hidNotInPs, hnd0]
+          · intro lp hlp
+            rcases List.mem_cons.mp hlp with rfl | htl
+            · exact ⟨by dsimp only; omega, Or.inl (List.mem_cons_self ..)⟩
+            · obtain ⟨ha, hb⟩ := hlp0 lp htl
+              exact ⟨ha, hb.imp (List.mem_cons_of_mem _) (fun x => x)⟩
+          · intro x s' hctx hpure
+            simp only [buildCicCtx, CicSort.isPure, CicDataTy.isPure, ↓reduceIte,
+              CicCtx.set_apply] at hctx
+            by_cases hx : x = id
+            · subst hx
+              simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hctx
+              subst hctx
+              exact ⟨.scalar (.var x), by simp,
+                by simp [LoweredValWf, checkManyArg, manyParamIds, manyParams]⟩
+            · simp only [beq_eq_false_iff_ne.mpr hx, Bool.false_eq_true, ↓reduceIte] at hctx
+              obtain ⟨lv, hlv, hwf⟩ := hctx0 x s' hctx hpure
+              exact ⟨lv, by simp [hx, hlv],
+                loweredValWf_mono (fun z hz => by simp [manyParamIds, manyParams] at hz ⊢; exact Or.inr hz) hwf⟩
+        | bool =>
+          simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, rfl, rfl⟩
+          refine ⟨hge0, ?_, ?_, ?_⟩
+          · simp [noDupNat, hidNotInPs, hnd0]
+          · intro lp hlp
+            rcases List.mem_cons.mp hlp with rfl | htl
+            · exact ⟨by dsimp only; omega, Or.inl (List.mem_cons_self ..)⟩
+            · obtain ⟨ha, hb⟩ := hlp0 lp htl
+              exact ⟨ha, hb.imp (List.mem_cons_of_mem _) (fun x => x)⟩
+          · intro x s' hctx hpure
+            simp only [buildCicCtx, CicSort.isPure, CicDataTy.isPure, ↓reduceIte,
+              CicCtx.set_apply] at hctx
+            by_cases hx : x = id
+            · subst hx
+              simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hctx
+              subst hctx
+              exact ⟨.scalar (.var x), by simp,
+                by simp [LoweredValWf, checkManyArg, manyParamIds, manyParams]⟩
+            · simp only [beq_eq_false_iff_ne.mpr hx, Bool.false_eq_true, ↓reduceIte] at hctx
+              obtain ⟨lv, hlv, hwf⟩ := hctx0 x s' hctx hpure
+              exact ⟨lv, by simp [hx, hlv],
+                loweredValWf_mono (fun z hz => by simp [manyParamIds, manyParams] at hz ⊢; exact Or.inr hz) hwf⟩
+        | pairU64 =>
+          simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, rfl, rfl⟩
+          refine ⟨by omega, ?_, ?_, ?_⟩
+          · simp [noDupNat, hnid0NotInPs, hnid1NotInPs, hnd0]
+          · intro lp hlp
+            rcases List.mem_cons.mp hlp with rfl | hlp1
+            · exact ⟨by dsimp only; omega, Or.inr (by dsimp only; omega)⟩
+            · rcases List.mem_cons.mp hlp1 with rfl | htl
+              · exact ⟨by dsimp only; omega, Or.inr (by dsimp only; omega)⟩
+              · obtain ⟨ha, hb⟩ := hlp0 lp htl
+                exact ⟨by omega, hb.imp (List.mem_cons_of_mem _) (fun x => x)⟩
+          · intro x s' hctx hpure
+            simp only [buildCicCtx, CicSort.isPure, CicDataTy.isPure, ↓reduceIte,
+              CicCtx.set_apply] at hctx
+            by_cases hx : x = id
+            · subst hx
+              simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hctx
+              subst hctx
+              exact ⟨.pair (.var nid0) (.var (nid0 + 1)), by simp,
+                by simp [LoweredValWf, checkManyArg, manyParamIds, manyParams]⟩
+            · simp only [beq_eq_false_iff_ne.mpr hx, Bool.false_eq_true, ↓reduceIte] at hctx
+              obtain ⟨lv, hlv, hwf⟩ := hctx0 x s' hctx hpure
+              exact ⟨lv, by simp [hx, hlv],
+                loweredValWf_mono (fun z hz => by simp [manyParamIds, manyParams] at hz ⊢; exact Or.inr (Or.inr hz)) hwf⟩
+        | sumU64 =>
+          simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, rfl, rfl⟩
+          refine ⟨by omega, ?_, ?_, ?_⟩
+          · simp [noDupNat, hnid0NotInPs, hnid1NotInPs, hnd0]
+          · intro lp hlp
+            rcases List.mem_cons.mp hlp with rfl | hlp1
+            · exact ⟨by dsimp only; omega, Or.inr (by dsimp only; omega)⟩
+            · rcases List.mem_cons.mp hlp1 with rfl | htl
+              · exact ⟨by dsimp only; omega, Or.inr (by dsimp only; omega)⟩
+              · obtain ⟨ha, hb⟩ := hlp0 lp htl
+                exact ⟨by omega, hb.imp (List.mem_cons_of_mem _) (fun x => x)⟩
+          · intro x s' hctx hpure
+            simp only [buildCicCtx, CicSort.isPure, CicDataTy.isPure, ↓reduceIte,
+              CicCtx.set_apply] at hctx
+            by_cases hx : x = id
+            · subst hx
+              simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hctx
+              subst hctx
+              exact ⟨.sum (.var nid0) (.var (nid0 + 1)), by simp,
+                by simp [LoweredValWf, checkManyArg, manyParamIds, manyParams]⟩
+            · simp only [beq_eq_false_iff_ne.mpr hx, Bool.false_eq_true, ↓reduceIte] at hctx
+              obtain ⟨lv, hlv, hwf⟩ := hctx0 x s' hctx hpure
+              exact ⟨lv, by simp [hx, hlv],
+                loweredValWf_mono (fun z hz => by simp [manyParamIds, manyParams] at hz ⊢; exact Or.inr (Or.inr hz)) hwf⟩
+        | stateU64 =>
+          change Except.error _ = Except.ok _ at h; cases h
+
+/-- **Universal Top-Level Function QTT + Linearity Theorem (`lowerCicFun_checkQttLinear`):**
+    For ALL well-typed state-returning `CicExpr` bodies `body` over top-level parameters
+    `params` (including `.prop`, `.mem`, `.u64`, `.bool`, `.pairU64`, and `.sumU64`),
+    whenever `lowerCicFun name params tokId body = .ok f`, the resulting `Trjitt.Lcnf.LcnfFun`
+    ALWAYS passes `Trjitt.Lcnf.checkQttLinearFun f = true`! -/
+theorem lowerCicFun_checkQttLinear
+    (name : String) (params : List (Nat × CicSort)) (tokId : Nat) (body : CicExpr)
+    (f : LcnfFun)
+    (hlow : lowerCicFun name params tokId body = .ok f)
+    (hty : CicHasType (buildCicCtx params) (some tokId) true body (.base (.data .stateU64))) :
+    checkQttLinearFun f = true := by
+  unfold lowerCicFun buildCicFunParams at hlow
+  cases hnd : noDupNat (params.map Prod.fst) with
+  | false =>
+    simp only [hnd, Bool.not_false, ↓reduceIte, bind, Except.bind] at hlow
+    change Except.error _ = Except.ok _ at hlow; cases hlow
+  | true =>
+    simp only [hnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at hlow
+    cases hbp : buildCicFunParamsAux (maxParamIdPlusOne params) params with
+    | error err => simp [hbp] at hlow
+    | ok triple =>
+      rcases triple with ⟨lparams, cenv, nextId⟩
+      simp only [hbp] at hlow
+      obtain ⟨_, hndLp, hlpBound, hctxWf⟩ :=
+        buildCicFunParamsAux_spec (maxParamIdPlusOne params) params lparams cenv nextId
+          hnd (fun p hp => maxParamIdPlusOne_gt hp) hbp
+      cases hfilt : lparams.filter (fun p => p.qty == .one) with
+      | nil => simp [hfilt] at hlow
+      | cons p rest =>
+        cases rest with
+        | cons _ _ => simp [hfilt] at hlow
+        | nil =>
+          simp only [hfilt] at hlow
+          by_cases hpid : p.id = tokId
+          · have hneq : (p.id != tokId) = false := by simp [hpid]
+            simp only [hneq, Bool.false_eq_true, ↓reduceIte, pure, Except.pure,
+              Except.ok.injEq] at hlow
+            subst hlow
+            have hpOne : p.qty = .one := by
+              have : p ∈ lparams.filter (fun p => p.qty == .one) := by simp [hfilt]
+              exact beq_iff_eq.mp (List.mem_filter.mp this).2
+            have hpEq : p = ⟨tokId, .one⟩ := by cases p; simp only at hpid hpOne; subst hpid hpOne; rfl
+            rw [hpEq] at hfilt
+            have htokNotMany : tokId ∉ manyParamIds lparams :=
+              not_mem_manyParamIds_of_uniqueOne hndLp hfilt
+            have hce : CompileEnvWf (buildCicCtx params) cenv (manyParamIds lparams) tokId
+                (max (tokId + 1) nextId) := by
+              refine ⟨by omega, htokNotMany, ?_, hctxWf⟩
+              intro id hid
+              obtain ⟨q, hqMem, _, hqId⟩ := mem_manyParamIds_iff.mp hid
+              have := (hlpBound q hqMem).1
+              omega
+            have hckTok := lowerCicToLcnf_checkLinearToken body hty hce
+            unfold checkLinearToken at hckTok
+            have hckCode : checkQttLinearCode (manyParamIds lparams) tokId []
+                (lowerCicToLcnf cenv tokId (max (tokId + 1) nextId) body) = true :=
+              (Bool.and_eq_true _ _ |>.mp hckTok).2
+            unfold checkQttLinearFun uniqueOneParamId?
+            simp [hndLp, hfilt, hckCode]
+          · have hneq : (p.id != tokId) = true := by simp [hpid]
+            simp [hneq] at hlow
+
+#trjitt_verify_axioms Trjitt.Lcnf.CicSound.lowerCicFun_checkQttLinear
+
 /-! ### 6. Universal CIC → LCNF Semantic Soundness (`lowerCicToLcnf_sound`) -/
 
 /-- All `.many` variable IDs referenced inside a `LoweredVal` of sort `s` are strictly `< bound`. -/
@@ -2008,6 +2541,18 @@ def SimEnv (Γ : CicCtx) (liveTok : Option Nat) (env : CicEnv)
     ∃ v lv, env x = some v ∧ cenv x = some lv ∧
       LoweredValBound nextId s lv ∧ ValRel lenv curTok s v lv) ∧
   (∀ tok, liveTok = some tok → env tok = some (.mem curMem))
+
+private theorem simEnv_env_ext {Γ : CicCtx} {liveTok : Option Nat}
+    {env1 env2 : CicEnv} {cenv : CicCompileEnv} {lenv : LcnfEnv}
+    {tokId : Nat} {curMem : GuestMem} {nextId : Nat}
+    (heq : ∀ k, env2 k = env1 k)
+    (h : SimEnv Γ liveTok env1 cenv lenv tokId curMem nextId) :
+    SimEnv Γ liveTok env2 cenv lenv tokId curMem nextId :=
+  ⟨h.1, h.2.1,
+    fun x s hΓ hp => by
+      obtain ⟨v, lv, hv, hlv, hb, hrel⟩ := h.2.2.1 x s hΓ hp
+      exact ⟨v, lv, (heq x).trans hv, hlv, hb, hrel⟩,
+    fun tok ht => (heq tok).trans (h.2.2.2 tok ht)⟩
 
 /-- Correspondence between CIC runtime argument stack `args` and compile-time `argStack`. -/
 inductive ArgStackRel (lenv : LcnfEnv) (curTok nextId : Nat) :
@@ -3814,17 +4359,18 @@ theorem lowerCont_sound :
             have hsim1 : SimEnv (Γ.set xVal (.data .u64)) (some xTok)
                 ((env.set xVal (.u64 v)).set xTok (.mem m))
                 (cenv.set xVal (.scalar aVal)) lenv1 tok1 m nid1 := by
-              have hsw : ((env.set xVal (.u64 v)).set xTok (.mem m)) =
-                  ((env.set xTok (.mem m)).set xVal (.u64 v)) := by
-                funext k
+              have hsw : ∀ k,
+                  ((env.set xVal (.u64 v)).set xTok (.mem m)) k =
+                  ((env.set xTok (.mem m)).set xVal (.u64 v)) k := by
+                intro k
                 by_cases hk1 : k = xTok
                 · subst hk1; simp [CicEnv.set_ne _ _ _ _ (Ne.symm hneVT)]
                 · by_cases hk2 : k = xVal
                   · subst hk2; simp [CicEnv.set_ne _ _ _ _ hneVT]
                   · simp [CicEnv.set_ne _ _ _ _ hk1, CicEnv.set_ne _ _ _ _ hk2]
-              rw [hsw]
-              exact simEnv_setPure (s := .data .u64) (v := .u64 v) (lv := .scalar aVal)
-                hsimM hbR hrelR.1 (fun h => hneVT (Option.some.inj h).symm)
+              exact simEnv_env_ext hsw
+                (simEnv_setPure (s := .data .u64) (v := .u64 v) (lv := .scalar aVal)
+                  hsimM hbR hrelR.1 (fun h => hneVT (Option.some.inj h).symm))
             have hstk1 := argStackRel_pure_frame (t2 := tok1) hle1 hag1 (cicHasType_some_noMemArg hb) hstk
             have hbodyEv : evalCicWithArgs (f + 1) ((env.set xVal (.u64 v)).set xTok (.mem m)) body args = res := by
               unfold evalCicWithArgs
@@ -4215,8 +4761,8 @@ theorem fordismWitnessProg_hasType :
   refine .appPureData rfl .litU64 ?_
   refine .lamPure rfl (by decide) ?_
   refine .lamPure rfl (by decide) ?_
-  refine .lamMem (by simp [CicCtx.set, CicCtx.empty]) ?_
-  refine .ite rfl (.cmpOp (.varPure (by simp [CicCtx.set]) rfl) .litU64) ?_ ?_
+  refine .lamMem (by simp) ?_
+  refine .ite rfl (.cmpOp (.varPure (by simp) rfl) .litU64) ?_ ?_
   · exact .mkState .litU64 .varMem
   · exact .mkState .litU64 .varMem
 
@@ -4254,20 +4800,20 @@ theorem fordism_data_erasure_unsound (mem0 : GuestMem) :
   have hsound : evalLcnf 32 lenv0 [] soundCode = .ok 200 mem0 := by
     simp [soundCode, lowerCicToLcnf, lowerCicToLcnfWithPolicy, lowerCont, fordismWitnessProg,
       allocJpParams, packJpArgs, LoweredVal.asScalar, LoweredVal.asStateVal,
-      CicCompileEnv.set, evalLcnf, evalArgU64, evalArgMem, evalArg, evalPrimOp, evalJcc64,
-      findJpWithTail, bindJpParams, lenv0, LcnfEnv.set, CicCmpOp.toPrimOp]
+      evalLcnf, evalArgU64, evalArgMem, evalArg, evalPrimOp, evalJcc64,
+      findJpWithTail, bindJpParams, lenv0, CicCmpOp.toPrimOp]
   have hckSound : checkLinearToken 0 soundCode [] = true := by decide
   have hckBug : checkLinearToken 0 buggyErasedCode [] = false := by decide
   have hbug1 : evalLcnf 32 lenv0 [] buggyErasedCode = .typeError := by
     simp [buggyErasedCode, lowerCicToLcnfWithPolicy, lowerCont, fordismWitnessProg,
       allocJpParams, packJpArgs, LoweredVal.asScalar, LoweredVal.asStateVal,
-      CicCompileEnv.set, evalLcnf, evalArgU64, evalArgMem, evalArg, evalPrimOp, evalJcc64,
-      findJpWithTail, bindJpParams, lenv0, LcnfEnv.set, CicCmpOp.toPrimOp]
+      evalLcnf, evalArgU64, evalArgMem, evalArg, evalPrimOp, evalJcc64,
+      findJpWithTail, bindJpParams, lenv0, CicCmpOp.toPrimOp]
   have hbug2 : evalLcnf 32 lenv0 [] buggyCollapsedCode = .ok 100 mem0 := by
     simp [buggyCollapsedCode, lowerCicToLcnfWithPolicy, lowerCont, fordismWitnessProg,
       allocJpParams, packJpArgs, LoweredVal.asScalar, LoweredVal.asStateVal,
-      CicCompileEnv.set, evalLcnf, evalArgU64, evalArgMem, evalArg, evalPrimOp, evalJcc64,
-      findJpWithTail, bindJpParams, lenv0, LcnfEnv.set, CicCmpOp.toPrimOp]
+      evalLcnf, evalArgU64, evalArgMem, evalArg, evalPrimOp, evalJcc64,
+      findJpWithTail, bindJpParams, lenv0, CicCmpOp.toPrimOp]
   refine ⟨fordismWitnessProg_hasType, hcic, hckSound, hsound, hckBug, hbug1, hbug2, ?_, ?_⟩
   · rw [hbug1, hcic]; simp [cicOutcomeToLcnf]
   · rw [hbug2, hcic]; simp [cicOutcomeToLcnf]
@@ -4316,49 +4862,56 @@ theorem cicVaultDepositExpr_hasType :
   · simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
     rcases hd with rfl | rfl | rfl <;> exact ⟨.data .u64, by decide, rfl⟩
   refine .appMem .varMem ?_
-  refine .appProp (.varPure (by simp [CicCtx.set]) rfl) ?_
-  refine .appPureData rfl (.varPure (by simp [cicVaultDepositCtx, CicCtx.set]) rfl) ?_
+  refine .appProp (.varPure (by simp) rfl) ?_
+  refine .appPureData rfl (.varPure (by simp [cicVaultDepositCtx]) rfl) ?_
   refine .lamPure rfl (by decide) ?_
   refine .lamPure rfl (by decide) ?_
-  refine .lamMem (by simp [cicVaultDepositCtx, CicCtx.set, CicCtx.empty]) ?_
-  refine .letState (by decide) (by simp [cicVaultDepositCtx, CicCtx.set, CicCtx.empty])
-    (.memLoad (.varPure (by simp [cicVaultDepositCtx, CicCtx.set]) rfl) .varMem) ?_
+  refine .lamMem (by simp [cicVaultDepositCtx]) ?_
+  refine .letState (by decide) (by simp [cicVaultDepositCtx])
+    (.memLoad (.varPure (by simp [cicVaultDepositCtx]) rfl) .varMem) ?_
   refine .letPureData rfl (by decide)
     (.primOp (Or.inl rfl)
-      (.varPure (by simp [CicCtx.set]) rfl)
-      (.varPure (by simp [CicCtx.set]) rfl)) ?_
-  refine .assertGuard (by simp [cicVaultDepositCtx, CicCtx.set, CicCtx.empty])
-    (.varPure (by simp [CicCtx.set]) rfl)
-    (.varPure (by simp [CicCtx.set]) rfl)
+      (.varPure (by simp) rfl)
+      (.varPure (by simp) rfl)) ?_
+  refine .assertGuard (by simp [cicVaultDepositCtx])
+    (.varPure (by simp) rfl)
+    (.varPure (by simp) rfl)
     .varMem ?_
-  refine .letMem (by simp [cicVaultDepositCtx, CicCtx.set, CicCtx.empty])
+  refine .letMem (by simp [cicVaultDepositCtx])
     (.memStore
-      (.varPure (by simp [cicVaultDepositCtx, CicCtx.set]) rfl)
-      (.varPure (by simp [CicCtx.set]) rfl)
+      (.varPure (by simp [cicVaultDepositCtx]) rfl)
+      (.varPure (by simp) rfl)
       .varMem) ?_
   refine .casesSum rfl (by decide) (by decide)
     (.ite rfl
       (.cmpOp
-        (.varPure (by simp [CicCtx.set]) rfl)
-        (.varPure (by simp [cicVaultDepositCtx, CicCtx.set]) rfl))
-      (.inl (.varPure (by simp [CicCtx.set]) rfl))
+        (.varPure (by simp) rfl)
+        (.varPure (by simp [cicVaultDepositCtx]) rfl))
+      (.inl (.varPure (by simp) rfl))
       (.inr .litU64))
-    (.mkState (.varPure (by simp [CicCtx.set]) rfl) .varMem)
+    (.mkState (.varPure (by simp) rfl) .varMem)
     (.abortWith .varMem)
 
-/-- Top-level lowered `LcnfFun` for `cicVaultDepositExpr`. -/
-def cicVaultDepositFun : LcnfFun :=
+/-- Top-level lowered `Except` result for `cicVaultDepositExpr`. -/
+def cicVaultDepositFunRes : Except CicFunParamError LcnfFun :=
   lowerCicFun "cic_vault_deposit"
     [(0, .data .u64), (1, .data .u64), (2, .data .u64), (3, .prop), (4, .data .mem)]
     4 cicVaultDepositExpr
 
-/-- Concrete non-vacuity witness: `cicVaultDepositExpr` is well-typed, compiles to a
-    QTT/linear-verified `LcnfFun` (`checkQttLinearFun = true`), and executing it on a
-    real 4-region Solana `GuestMem` (initial balance `1000`, deposit `250`, cap `500`)
+/-- Unwrapped top-level lowered `LcnfFun` for `cicVaultDepositExpr`. -/
+def cicVaultDepositFun : LcnfFun :=
+  match cicVaultDepositFunRes with
+  | .ok f => f
+  | .error _ => { name := "unreachable", params := [], body := .abortWith 0 .erased }
+
+/-- Concrete non-vacuity witness: `cicVaultDepositExpr` is well-typed, compiles via
+    `lowerCicFun` to a QTT/linear-verified `LcnfFun` (`checkQttLinearFun = true`), and executing
+    it on a real 4-region Solana `GuestMem` (initial balance `1000`, deposit `250`, cap `500`)
     yields `.ok 1250 mem1` identically across `evalCic`, `evalLcnf`, `.zero`-erased
     `eraseZeroQtyFun`, and in-place `evalLcnfImp`! -/
 theorem cicVaultDeposit_nonVacuous_witness :
     CicHasType cicVaultDepositCtx (some 4) true cicVaultDepositExpr (.base (.data .stateU64)) ∧
+    cicVaultDepositFunRes = .ok cicVaultDepositFun ∧
     checkQttLinearFun cicVaultDepositFun = true ∧
     ∃ (mem0 mem1 : GuestMem),
       let env0 : CicEnv :=
@@ -4369,6 +4922,7 @@ theorem cicVaultDeposit_nonVacuous_witness :
       evalLcnfFun 64 (eraseZeroQtyFun cicVaultDepositFun) [0x400000000, 250, 500] mem0 = .ok 1250 mem1 ∧
       evalLcnfImpFun 64 cicVaultDepositFun [0x400000000, 250, 500] mem0 = .ok 1250 mem1 ∧
       mem1.load .b8 0x400000000 = some 1250 := by
+  have hresOk : cicVaultDepositFunRes = .ok cicVaultDepositFun := rfl
   have hckFun : checkQttLinearFun cicVaultDepositFun = true := by decide
   let initBytes : ByteArray :=
     ByteArray.mk #[0xE8, 0x03, 0, 0, 0, 0, 0, 0] -- 1000 = 0x03E8 LE
@@ -4380,38 +4934,119 @@ theorem cicVaultDeposit_nonVacuous_witness :
   let env0 : CicEnv :=
     ((((CicEnv.empty.set 0 (.u64 0x400000000)).set 1 (.u64 250)).set 2 (.u64 500)).set 3
       (.proof (.witness 0 [250, 500]))).set 4 (.mem mem0)
-  have hst : (mem0.store .b8 0x400000000 1250).isSome = true := by decide +kernel
-  cases hm1 : mem0.store .b8 0x400000000 1250 with
-  | none => simp [hm1] at hst
-  | some mem1 =>
-    have hload1 : mem1.load .b8 0x400000000 = some 1250 := by
-      have hdec : (match mem0.store .b8 0x400000000 1250 with
-        | some m => m.load .b8 0x400000000 == some 1250
-        | none => false) = true := by decide +kernel
-      simpa [hm1] using hdec
-    have haddr : (0x400000000 + Int64.toUInt64 0 : UInt64) = 0x400000000 := by
-      decide
-    have hcic : evalCic 64 env0 cicVaultDepositExpr = .ok (.state 1250 mem1) := by
-      have hld0 : mem0.load .b8 0x400000000 = some 1000 := by decide +kernel
-      simp [evalCic, cicVaultDepositExpr, env0, CicEnv.set, effMemAddr, haddr, hld0, hm1,
-        evalPrimOp, evalJcc64, CicCmpOp.toJmpCond]
-    have himp : evalLcnfImpFun 64 cicVaultDepositFun [0x400000000, 250, 500] mem0 = .ok 1250 mem1 := by
-      have hld0 : mem0.load .b8 0x400000000 = some 1000 := by decide +kernel
-      simp [evalLcnfImpFun, initImpFunEnv, initImpFunEnvAux, cicVaultDepositFun, lowerCicFun,
-        buildCicFunParams, lowerCicToLcnf, lowerCicToLcnfWithPolicy, lowerCont,
-        cicVaultDepositExpr, allocJpParams, packJpArgs, LoweredVal.asScalar, LoweredVal.asSum,
-        LoweredVal.asStateVal, CicCompileEnv.set, evalLcnfImp, evalImpArg, ImpEnv.set,
-        effMemAddr, haddr, hld0, hm1, evalPrimOp, evalJcc64, CicCmpOp.toJmpCond, CicCmpOp.toPrimOp,
-        findImpJpWithTail, bindImpJpParams]
-    have hlcnf : evalLcnfFun 64 cicVaultDepositFun [0x400000000, 250, 500] mem0 = .ok 1250 mem1 := by
-      rw [checkLinearToken_fun_sound_default cicVaultDepositFun hckFun 64 [0x400000000, 250, 500] mem0]
-      exact himp
-    have herased : evalLcnfFun 64 (eraseZeroQtyFun cicVaultDepositFun) [0x400000000, 250, 500] mem0 = .ok 1250 mem1 := by
-      exact lcnf_zero_erasure_fun_sound cicVaultDepositFun hckFun 64 [0x400000000, 250, 500] mem0
-        (fun _ => some .erased) (.ok 1250 mem1) hlcnf (by intro h; cases h)
-    exact ⟨cicVaultDepositExpr_hasType, hckFun, mem0, mem1, hcic, hlcnf, herased, himp, hload1⟩
+  let mem1 : GuestMem := (mem0.store .b8 0x400000000 1250).getD mem0
+  have hload1 : mem1.load .b8 0x400000000 = some 1250 := by decide +kernel
+  have hstEq : mem0.store .b8 0x400000000 1250 = some mem1 := by
+    have hst : (mem0.store .b8 0x400000000 1250).isSome = true := by decide +kernel
+    cases hm : mem0.store .b8 0x400000000 1250 with
+    | none => simp [hm] at hst
+    | some m => simp [mem1, hm]
+  have hld0 : mem0.load .b8 0x400000000 = some 1000 := by decide +kernel
+  have haddr : (0x400000000 + Int64.toUInt64 0 : UInt64) = 0x400000000 := by decide
+  have hcic : evalCic 64 env0 cicVaultDepositExpr = .ok (.state 1250 mem1) := by
+    simp [evalCic, cicVaultDepositExpr, env0, effMemAddr, haddr, hld0, hstEq,
+      evalPrimOp, evalJcc64, CicCmpOp.toJmpCond]
+  have hfnEq : cicVaultDepositFun =
+      { name := "cic_vault_deposit",
+        params := [⟨0, .many⟩, ⟨1, .many⟩, ⟨2, .many⟩, ⟨3, .zero⟩, ⟨4, .one⟩],
+        body := lowerCicToLcnf
+          ((((CicCompileEnv.empty.set 3 .erased).set 2 (.scalar (.var 2))).set 1 (.scalar (.var 1))).set 0 (.scalar (.var 0)))
+          4 5 cicVaultDepositExpr } := rfl
+  have himp : evalLcnfImpFun 64 cicVaultDepositFun [0x400000000, 250, 500] mem0 = .ok 1250 mem1 := by
+    rw [hfnEq]
+    simp [evalLcnfImpFun, initImpFunEnv, initImpFunEnvAux, lowerCicToLcnf, lowerCicToLcnfWithPolicy,
+      lowerCont, cicVaultDepositExpr, allocJpParams, packJpArgs, LoweredVal.asScalar, LoweredVal.asSum,
+      LoweredVal.asStateVal, evalLcnfImp, evalImpArg, effMemAddr, haddr, hld0, hstEq,
+      evalPrimOp, evalJcc64, CicCmpOp.toJmpCond, CicCmpOp.toPrimOp, findImpJpWithTail, bindImpJpParams]
+  have hlcnf : evalLcnfFun 64 cicVaultDepositFun [0x400000000, 250, 500] mem0 = .ok 1250 mem1 := by
+    rw [checkLinearToken_fun_sound_default cicVaultDepositFun hckFun 64 [0x400000000, 250, 500] mem0]
+    exact himp
+  have herased : evalLcnfFun 64 (eraseZeroQtyFun cicVaultDepositFun) [0x400000000, 250, 500] mem0 = .ok 1250 mem1 := by
+    exact lcnf_zero_erasure_fun_sound cicVaultDepositFun hckFun 64 [0x400000000, 250, 500] mem0
+      (fun _ => some .erased) (.ok 1250 mem1) hlcnf (by intro h; cases h)
+  exact ⟨cicVaultDepositExpr_hasType, hresOk, hckFun, mem0, mem1, hcic, hlcnf, herased, himp, hload1⟩
 
 #trjitt_verify_axioms Trjitt.Lcnf.CicSound.cicVaultDeposit_nonVacuous_witness
+
+/-! ### 10. Non-Vacuity Witnesses for Compound Top-Level Params & Typed Error Rejection -/
+
+/-- Compound-parameter DSL contract taking top-level `.pairU64` (`id 0`), `.sumU64` (`id 1`),
+    `.prop` (`id 2`), and linear `.mem` (`id 3`). Computes `fst p + snd p + payload` when `s = inl`
+    or `fst p + payload` when `s = inr`. Exercises `buildCicFunParams` unpacking compound
+    parameters into distinct fresh `.many` LCNF parameters without silent drops! -/
+def cicCompoundParamsExpr : CicExpr :=
+  .casesSum (.data .stateU64) (.var 1)
+    10 (.mkState (.primOp .add64 (.primOp .add64 (.fst (.var 0)) (.snd (.var 0))) (.var 10)) (.var 3))
+    11 (.mkState (.primOp .add64 (.fst (.var 0)) (.var 11)) (.var 3))
+
+def cicCompoundParamsList : List (Nat × CicSort) :=
+  [(0, .data .pairU64), (1, .data .sumU64), (2, .prop), (3, .data .mem)]
+
+def cicCompoundParamsFunRes : Except CicFunParamError LcnfFun :=
+  lowerCicFun "cic_compound_params" cicCompoundParamsList 3 cicCompoundParamsExpr
+
+def cicCompoundParamsFun : LcnfFun :=
+  match cicCompoundParamsFunRes with
+  | .ok f => f
+  | .error _ => { name := "unreachable", params := [], body := .abortWith 0 .erased }
+
+/-- Concrete non-vacuity witness: top-level `.pairU64` and `.sumU64` parameters typecheck,
+    lower cleanly via `lowerCicFun`, pass `checkQttLinearFun` (both via `lowerCicFun_checkQttLinear`
+    and concretely), and evaluate identically across `evalCic` and `evalLcnfFun` on BOTH `inl`
+    and `inr` inputs! -/
+theorem cicCompoundParams_nonVacuous_witness (mem0 : GuestMem) :
+    CicHasType (buildCicCtx cicCompoundParamsList) (some 3) true
+      cicCompoundParamsExpr (.base (.data .stateU64)) ∧
+    cicCompoundParamsFunRes = .ok cicCompoundParamsFun ∧
+    checkQttLinearFun cicCompoundParamsFun = true ∧
+    -- `pair (10, 20)` + `inl 5` → `10 + 20 + 5 = 35`
+    evalCic 32 ((((CicEnv.empty.set 0 (.pair 10 20)).set 1 (.sum false 5)).set 2 (.proof (.witness 0 []))).set 3 (.mem mem0))
+      cicCompoundParamsExpr = .ok (.state 35 mem0) ∧
+    evalLcnfFun 32 cicCompoundParamsFun [10, 20, 0, 5] mem0 = .ok 35 mem0 ∧
+    -- `pair (10, 20)` + `inr 7` → `10 + 7 = 17`
+    evalCic 32 ((((CicEnv.empty.set 0 (.pair 10 20)).set 1 (.sum true 7)).set 2 (.proof (.witness 0 []))).set 3 (.mem mem0))
+      cicCompoundParamsExpr = .ok (.state 17 mem0) ∧
+    evalLcnfFun 32 cicCompoundParamsFun [10, 20, 1, 7] mem0 = .ok 17 mem0 := by
+  have hty : CicHasType (buildCicCtx cicCompoundParamsList) (some 3) true
+      cicCompoundParamsExpr (.base (.data .stateU64)) := by
+    refine .casesSum rfl (by decide) (by decide)
+      (.varPure rfl rfl)
+      (.mkState
+        (.primOp (Or.inl rfl)
+          (.primOp (Or.inl rfl)
+            (.fst (.varPure rfl rfl))
+            (.snd (.varPure rfl rfl)))
+          (.varPure (by simp) rfl))
+        .varMem)
+      (.mkState
+        (.primOp (Or.inl rfl)
+          (.fst (.varPure rfl rfl))
+          (.varPure (by simp) rfl))
+        .varMem)
+  have hresOk : cicCompoundParamsFunRes = .ok cicCompoundParamsFun := rfl
+  have hck : checkQttLinearFun cicCompoundParamsFun = true :=
+    lowerCicFun_checkQttLinear _ _ _ _ cicCompoundParamsFun hresOk hty
+  have hcicL :
+      evalCic 32 ((((CicEnv.empty.set 0 (.pair 10 20)).set 1 (.sum false 5)).set 2 (.proof (.witness 0 []))).set 3 (.mem mem0))
+        cicCompoundParamsExpr = .ok (.state 35 mem0) := by
+    simp [evalCic, cicCompoundParamsExpr, evalPrimOp]
+  have hcicR :
+      evalCic 32 ((((CicEnv.empty.set 0 (.pair 10 20)).set 1 (.sum true 7)).set 2 (.proof (.witness 0 []))).set 3 (.mem mem0))
+        cicCompoundParamsExpr = .ok (.state 17 mem0) := by
+    simp [evalCic, cicCompoundParamsExpr, evalPrimOp]
+  exact ⟨hty, hresOk, hck, hcicL, rfl, hcicR, rfl⟩
+
+/-- Explicit typed rejection witness: unsupported `.stateU64` top-level parameters and duplicate
+    parameter IDs are cleanly rejected by `lowerCicFun` rather than silently dropped! -/
+theorem cicUnsupportedStateParam_rejected :
+    lowerCicFun "bad_state_param" [(0, .data .stateU64), (1, .data .mem)] 1 (.mkState (.litU64 0) (.var 1)) =
+      .error (.unsupportedParamSort 0 (.data .stateU64)) ∧
+    lowerCicFun "dup_param_id" [(0, .data .u64), (0, .data .mem)] 0 (.mkState (.var 0) (.var 0)) =
+      .error (.duplicateParamId 0) :=
+  ⟨rfl, rfl⟩
+
+#trjitt_verify_axioms Trjitt.Lcnf.CicSound.cicCompoundParams_nonVacuous_witness
+#trjitt_verify_axioms Trjitt.Lcnf.CicSound.cicUnsupportedStateParam_rejected
 
 end Trjitt.Lcnf.CicSound
 

@@ -216,7 +216,13 @@ static void test_abi_version_parse_and_verify(void) {
     int64_t bad_pc_rc = lean_svm_jit_compile_block((const uint8_t *)simple, sizeof(simple),
                                                    99ULL, 3U, code_buf, sizeof(code_buf));
     CHECK(bad_pc_rc == -1, "compile_block OOB start_pc must return -1");
-    printf("[cabi 4/10] lean_svm_jit_compile_block (%lld native bytes) PASS\n", (long long)nbytes);
+    int64_t r10_rc = lean_svm_jit_compile_block((const uint8_t *)bad_r10, sizeof(bad_r10),
+                                                0ULL, 3U, code_buf, sizeof(code_buf));
+    CHECK(r10_rc == -4, "compile_block must propagate real verifier error (-4 writeToR10)");
+    int64_t jmp_rc = lean_svm_jit_compile_block((const uint8_t *)bad_jmp, sizeof(bad_jmp),
+                                                0ULL, 3U, code_buf, sizeof(code_buf));
+    CHECK(jmp_rc == -6, "compile_block must propagate real verifier error (-6 jumpOutOfBounds)");
+    printf("[cabi 4/10] lean_svm_jit_compile_block (%lld native bytes, exact error codes) PASS\n", (long long)nbytes);
 }
 
 static void test_exec_native_callreg_and_syscalls(void) {
@@ -382,17 +388,69 @@ static void test_run_elf_and_litesvm(void) {
     int64_t rc = lean_svm_jit_run_elf(ro_elf, (uint64_t)ro_elf_len, LEAN_SVM_MODE_EAGER, &ctx);
     CHECK(rc == LEAN_SVM_EXIT_OK, "run_elf v3 rodata read ok");
     CHECK(ctx.regs[0] == 0xCAFEBABE12345678ULL, "run_elf v3 rodata exact value");
+
+    /* 6b. Pre-compiled program handle API: zero-hash, lock-free O(1) execution */
+    LeanSvmCompiledProgram *cprog = NULL;
+    CHECK(lean_svm_jit_compile_program(ro_elf, (uint64_t)ro_elf_len, &cprog) == 0 && cprog != NULL,
+          "compile_program v3 ELF ok");
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cu_remaining = 1000ULL;
+    rc = lean_svm_jit_exec_program(cprog, &ctx);
+    CHECK(rc == LEAN_SVM_EXIT_OK, "exec_program v3 rodata read ok");
+    CHECK(ctx.regs[0] == 0xCAFEBABE12345678ULL, "exec_program v3 rodata exact value");
+    lean_svm_jit_free_program(cprog);
+    lean_svm_jit_free_program(NULL);
     free(ro_elf);
-    printf("[cabi 6/10] lean_svm_jit_run_elf PASS\n");
+    printf("[cabi 6/10] lean_svm_jit_run_elf + compiled program handle PASS\n");
 
     /* 7..10. litesvm_new / litesvm_context / litesvm_execute_elf / litesvm_free */
     LiteSvmInstance *vm = litesvm_new();
     CHECK(vm != NULL, "litesvm_new non-NULL");
     LeanSvmJitContext *vm_ctx = litesvm_context(vm);
     CHECK(vm_ctx == (LeanSvmJitContext *)vm, "litesvm_context identity == vm");
-    CHECK(vm_ctx->stack_len == 0x10000ULL && vm_ctx->heap_len == 0x8000ULL && vm_ctx->input_len == 0x10000ULL,
-          "litesvm default guest regions");
+    CHECK(vm_ctx->stack_len == 0x40000ULL && vm_ctx->heap_len == 0x8000ULL && vm_ctx->input_len == 0x10000ULL,
+          "litesvm default 64-frame guest regions");
     printf("[cabi 7-8/10] litesvm_new + litesvm_context PASS\n");
+
+    /* 7b. Verify 64-frame stack capacity: call depth 32 (> 16!) touching [r10 - 8] */
+    SbpfWord depth32_ok[12] = {
+        sbpf(0xB7, 1, 0, 0, 32),   /* 0: r1 = 32 */
+        sbpf(0x85, 0, 1, 0, 1),    /* 1: call pc=3 */
+        sbpf(0x95, 0, 0, 0, 0),    /* 2: exit */
+        sbpf(0x25, 1, 0, 2, 0),    /* 3: jgt r1, 0, +2 -> pc=6 */
+        sbpf(0xB7, 0, 0, 0, 0),    /* 4: mov r0, 0 */
+        sbpf(0x95, 0, 0, 0, 0),    /* 5: exit */
+        sbpf(0x7B, 10, 1, -8, 0),  /* 6: *(u64*)(r10 - 8) = r1 */
+        sbpf(0x17, 1, 0, 0, 1),    /* 7: r1 -= 1 */
+        sbpf(0x85, 0, 1, 0, -6),   /* 8: call pc=3 */
+        sbpf(0x79, 2, 10, -8, 0),  /* 9: r2 = *(u64*)(r10 - 8) */
+        sbpf(0x0F, 0, 2, 0, 0),    /* 10: r0 += r2 */
+        sbpf(0x95, 0, 0, 0, 0)     /* 11: return */
+    };
+    size_t d32_len = 0;
+    uint8_t *d32_elf = build_sbpf_elf(3U, (const uint8_t *)depth32_ok, sizeof(depth32_ok),
+                                      NULL, 0, 0ULL, &d32_len);
+    uint64_t d32_r0 = 0;
+    rc = litesvm_execute_elf(vm, d32_elf, (uint64_t)d32_len, 200000ULL, &d32_r0);
+    CHECK(rc == LEAN_SVM_EXIT_OK && d32_r0 == 528ULL, "litesvm depth-32 stack frames sum(1..32)=528");
+    free(d32_elf);
+
+    /* 7c. Verify v1 dynamic stack frame > 4096B (`add64 r10, -8192`) does not underflow */
+    SbpfWord v1_bigframe[6] = {
+        sbpf(0x07, 10, 0, 0, -8192), /* r10 -= 8192 (64-byte aligned, > 4 KiB frame!) */
+        sbpf(0xB7, 1, 0, 0, 777),    /* r1 = 777 */
+        sbpf(0x7B, 10, 1, 0, 0),     /* *(u64*)(r10 + 0) = 777 */
+        sbpf(0x79, 0, 10, 0, 0),     /* r0 = *(u64*)(r10 + 0) */
+        sbpf(0x07, 10, 0, 0, 8192),  /* r10 += 8192 */
+        sbpf(0x95, 0, 0, 0, 0)       /* exit */
+    };
+    size_t v1_len = 0;
+    uint8_t *v1_elf = build_sbpf_elf(1U, (const uint8_t *)v1_bigframe, sizeof(v1_bigframe),
+                                     NULL, 0, 0ULL, &v1_len);
+    uint64_t v1_r0 = 0;
+    rc = litesvm_execute_elf(vm, v1_elf, (uint64_t)v1_len, 200000ULL, &v1_r0);
+    CHECK(rc == LEAN_SVM_EXIT_OK && v1_r0 == 777ULL, "litesvm v1 8 KiB dynamic stack frame ok");
+    free(v1_elf);
 
     /* Recursive factorial(10) = 3,628,800 via internal CALL */
     SbpfWord fact_code[11] = {

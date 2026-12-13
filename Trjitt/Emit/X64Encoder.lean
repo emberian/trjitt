@@ -156,6 +156,21 @@ def encodeMemRM (regField : Nat) (base : X64Reg) (disp : Int32) : List Byte :=
   else
     modrmByte 2 regField base.val :: sib ++ le32i disp
 
+/-- Build a SIB byte (`scaleLog2 ∈ 0..3`, `idx ∈ 0..7`, `base ∈ 0..7`). -/
+@[inline] def sibByte (scaleLog2 : Fin 4) (idx base : X64Reg) : Byte :=
+  BitVec.ofNat 8 (scaleLog2.val * 64 + (idx.val % 8) * 8 + base.val % 8)
+
+/-- Compact SIB memory operand `[base + idx * (1 << scaleLog2) + disp]` (`idx ≠ rsp`).
+    Emits `mod=0` (`disp0`) unless `disp ≠ 0` or `base ∈ {rbp, r13}` (`base % 8 == 5`). -/
+def encodeSibRM (regField : Nat) (base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32) : List Byte :=
+  let sib := sibByte scaleLog2 idx base
+  if disp == 0 && base.val % 8 != 5 then
+    [modrmByte 0 regField 4, sib]
+  else if fitsInt8 disp then
+    [modrmByte 1 regField 4, sib, BitVec.ofNat 8 disp.toUInt32.toNat]
+  else
+    [modrmByte 2 regField 4, sib] ++ le32i disp
+
 /-- Convert a list of `Byte` (`BitVec 8`) to a `ByteArray`. -/
 def bytesToByteArray (bs : List Byte) : ByteArray :=
   bs.foldl (fun acc b => acc.push b.toNat.toUInt8) (ByteArray.emptyWithCapacity bs.length)
@@ -185,6 +200,38 @@ def mov32ri (dst : X64Reg) (imm : UInt32) : List Byte :=
 /-- `MOVSXD r64, r32` (`REX.W 63 /r`, sign-extending low 32 bits to 64 bits). -/
 def movsxd (dst src : X64Reg) : List Byte :=
   [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x63#8, modrmByte 3 dst.val src.val]
+
+/-- `MOVZX r64, r8` (`REX.W 0F B6 /r`, zero-extending low 8 bits of `src` to 64 bits). -/
+def movzx8_64 (dst src : X64Reg) : List Byte :=
+  [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x0F#8, 0xB6#8, modrmByte 3 dst.val src.val]
+
+/-- `MOVZX r64, r16` (`REX.W 0F B7 /r`, zero-extending low 16 bits of `src` to 64 bits). -/
+def movzx16_64 (dst src : X64Reg) : List Byte :=
+  [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x0F#8, 0xB7#8, modrmByte 3 dst.val src.val]
+
+/-- `MOVSX r64, r8` (`REX.W 0F BE /r`, sign-extending low 8 bits of `src` to 64 bits). -/
+def movsx8_64 (dst src : X64Reg) : List Byte :=
+  [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x0F#8, 0xBE#8, modrmByte 3 dst.val src.val]
+
+/-- `MOVSX r64, r16` (`REX.W 0F BF /r`, sign-extending low 16 bits of `src` to 64 bits). -/
+def movsx16_64 (dst src : X64Reg) : List Byte :=
+  [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x0F#8, 0xBF#8, modrmByte 3 dst.val src.val]
+
+/-- `SETcc r8` (`[REX] 0F 90+cc /0`, always emitting REX for regs `≥ 4` so `spl/bpl/sil/dil` never alias `ah..bh`). -/
+def setcc8r (cc : X64Cond) (dst : X64Reg) : List Byte :=
+  if dst.val ≥ 4 then
+    [rexByte false false false (dst.val ≥ 8), 0x0F#8, BitVec.ofNat 8 (0x90 + cc.code), modrmByte 3 0 dst.val]
+  else
+    [0x0F#8, BitVec.ofNat 8 (0x90 + cc.code), modrmByte 3 0 dst.val]
+
+/-- `MOV r64, [base + idx * (1 << scaleLog2) + disp]` (`REX.W 8B /r` with SIB, `idx ≠ rsp`). -/
+def mov64rmSib (dst base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32 := 0) : List Byte :=
+  [rexByte true (dst.val ≥ 8) (idx.val ≥ 8) (base.val ≥ 8), 0x8B#8] ++
+    encodeSibRM dst.val base idx scaleLog2 disp
+
+/-- `XOR r64, [base + disp]` (`REX.W 33 /r`, compact `disp0`/`disp8`/`disp32`). -/
+def xor64rm (dst base : X64Reg) (disp : Int32) : List Byte :=
+  [rexByte true (dst.val ≥ 8) false (base.val ≥ 8), 0x33#8] ++ encodeMemRM dst.val base disp
 
 /-- `MOV r64, [base + disp]` (`REX.W 8B /r`, compact `disp0`/`disp8`/`disp32`). -/
 def mov64rm (dst base : X64Reg) (disp : Int32) : List Byte :=
@@ -278,9 +325,32 @@ def imul64rr (dst src : X64Reg) : List Byte :=
 def imul32rr (dst src : X64Reg) : List Byte :=
   rexOpt (dst.val ≥ 8) false (src.val ≥ 8) ++ [0x0F#8, 0xAF#8, modrmByte 3 dst.val src.val]
 
-/-- `IMUL r64, r64, imm32` (`REX.W 69 /r id`). -/
+/-- `ADC r64, sign-ext imm8` (`REX.W 83 /2 ib`: `dst := dst + sext(imm8) + CF`). -/
+def adc64ri8 (dst : X64Reg) (imm : Int8) : List Byte :=
+  [rexByte true false false (dst.val ≥ 8), 0x83#8, modrmByte 3 2 dst.val,
+   BitVec.ofNat 8 imm.toUInt8.toNat]
+
+/-- `SBB r64, sign-ext imm8` (`REX.W 83 /3 ib`: `dst := dst - sext(imm8) - CF`). -/
+def sbb64ri8 (dst : X64Reg) (imm : Int8) : List Byte :=
+  [rexByte true false false (dst.val ≥ 8), 0x83#8, modrmByte 3 3 dst.val,
+   BitVec.ofNat 8 imm.toUInt8.toNat]
+
+/-- `IMUL r64, r64, imm32` (compact `REX.W 6B /r ib` when `-128 ≤ imm ≤ 127`, else `REX.W 69 /r id`). -/
 def imul64rri32 (dst src : X64Reg) (imm : Int32) : List Byte :=
-  [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x69#8, modrmByte 3 dst.val src.val] ++ le32i imm
+  if fitsInt8 imm then
+    [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x6B#8, modrmByte 3 dst.val src.val,
+     BitVec.ofNat 8 imm.toUInt32.toNat]
+  else
+    [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x69#8, modrmByte 3 dst.val src.val] ++ le32i imm
+
+/-- `IMUL r32, r32, imm32` (compact `[REX] 6B /r ib` when `-128 ≤ imm ≤ 127`, else `[REX] 69 /r id`). -/
+def imul32rri32 (dst src : X64Reg) (imm : Int32) : List Byte :=
+  if fitsInt8 imm then
+    rexOpt (dst.val ≥ 8) false (src.val ≥ 8) ++
+      [0x6B#8, modrmByte 3 dst.val src.val, BitVec.ofNat 8 imm.toUInt32.toNat]
+  else
+    rexOpt (dst.val ≥ 8) false (src.val ≥ 8) ++
+      [0x69#8, modrmByte 3 dst.val src.val] ++ le32i imm
 
 /-- `MUL r64` (`REX.W F7 /4`: unsigned `rdx:rax := rax * src`). -/
 def mul64 (src : X64Reg) : List Byte :=
@@ -328,6 +398,14 @@ def shift64imm (op : X64ShiftOp) (dst : X64Reg) (imm : UInt8) : List Byte :=
 def shift32imm (op : X64ShiftOp) (dst : X64Reg) (imm : UInt8) : List Byte :=
   rexOpt false false (dst.val ≥ 8) ++ [0xC1#8, modrmByte 3 op.grp2Ext dst.val, BitVec.ofNat 8 imm.toNat]
 
+/-- `ROR r64, imm8` (`REX.W C1 /1 ib`). -/
+def ror64ri8 (dst : X64Reg) (imm : UInt8) : List Byte :=
+  [rexByte true false false (dst.val ≥ 8), 0xC1#8, modrmByte 3 1 dst.val, BitVec.ofNat 8 imm.toNat]
+
+/-- `ROR r32, imm8` (`[REX] C1 /1 ib`). -/
+def ror32ri8 (dst : X64Reg) (imm : UInt8) : List Byte :=
+  rexOpt false false (dst.val ≥ 8) ++ [0xC1#8, modrmByte 3 1 dst.val, BitVec.ofNat 8 imm.toNat]
+
 /-- `ROR r16, imm8` (`66 REX C1 /1 ib` — byte-swaps low 16 bits when `imm = 8`). -/
 def ror16imm (dst : X64Reg) (imm : UInt8) : List Byte :=
   [0x66#8, rexByte false false false (dst.val ≥ 8), 0xC1#8, modrmByte 3 1 dst.val, BitVec.ofNat 8 imm.toNat]
@@ -343,6 +421,15 @@ def bswap32 (dst : X64Reg) : List Byte :=
 /-- `LEA r64, [rip + disp32]` (`REX.W 8D /r` with `mod=0, rm=5`). -/
 def leaRipRel (dst : X64Reg) (disp : Int32) : List Byte :=
   [rexByte true (dst.val ≥ 8) false false, 0x8D#8, modrmByte 0 dst.val 5] ++ le32i disp
+
+/-- 3-operand `LEA r64, [base + disp]` (`REX.W 8D /r`, compact `disp0`/`disp8`/`disp32`). -/
+def lea64Disp (dst base : X64Reg) (disp : Int32) : List Byte :=
+  [rexByte true (dst.val ≥ 8) false (base.val ≥ 8), 0x8D#8] ++ encodeMemRM dst.val base disp
+
+/-- 3-operand `LEA r64, [base + idx * (1 << scaleLog2) + disp]` (`REX.W 8D /r` with SIB, `idx ≠ rsp`). -/
+def lea64Sib (dst base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32 := 0) : List Byte :=
+  [rexByte true (dst.val ≥ 8) (idx.val ≥ 8) (base.val ≥ 8), 0x8D#8] ++
+    encodeSibRM dst.val base idx scaleLog2 disp
 
 /-- `JMP rel8` (`EB cb`). -/
 def jmpRel8 (off : Int8) : List Byte :=
@@ -375,6 +462,10 @@ def pop64 (r : X64Reg) : List Byte :=
 /-- `CALL rel32` (`E8 cd`). -/
 def callRel32 (off : Int32) : List Byte :=
   [0xE8#8] ++ le32i off
+
+/-- `CALL r64` (`[REX] FF /2`). -/
+def callReg (tgt : X64Reg) : List Byte :=
+  rexOpt false false (tgt.val ≥ 8) ++ [0xFF#8, modrmByte 3 2 tgt.val]
 
 /-- `RET` (`C3`). -/
 def ret : List Byte := [0xC3#8]
@@ -1436,6 +1527,874 @@ theorem decode_mov64mr (feat : Features) (fetch : Nat → Option Byte) (base : X
   trjitt_x86_decode
   simp [hreg, hmlen, reg_recombine_prop, D_pure]
 
+/-- Universal decode certification for `MOV r32, [base + disp]` (`disp0`/`disp8`/`disp32`). -/
+theorem decode_mov32rm (feat : Features) (fetch : Nat → Option Byte) (dst base : X64Reg) (disp : Int32)
+    (hf : FetchMatches fetch (mov32rm dst base disp)) :
+    Decode.decode feat fetch =
+      .ok ⟨.mov, 32,
+           [.reg ⟨32, dst.val, false⟩,
+            .mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 32⟩],
+           (mov32rm dst base disp).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeMemRM_len_le dst.val base disp
+  unfold mov32rm rexOpt at hf ⊢
+  by_cases hr : (decide (dst.val ≥ 8) || false || decide (base.val ≥ 8)) = true
+  · simp only [hr, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hmlen : (rexByte false (dst.val ≥ 8) false (base.val ≥ 8) :: 0x8B#8 :: encodeMemRM dst.val base disp).length =
+        2 + (encodeMemRM dst.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+    have hrm_f : ∀ i (hi : i < (encodeMemRM dst.val base disp).length),
+        fetch (2 + i) = some (encodeMemRM dst.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 2) (by omega); simpa [Nat.add_comm] using h2
+    have hb2 := hrm_f 0 (by omega)
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch { rex := (rexByte false (dst.val ≥ 8) false (base.val ≥ 8)).toNat }
+      2 dst.val base disp rfl rfl (by simp [pfx_x_rexByte]) (by simp [pfx_b_rexByte]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [hreg, reg_recombine_prop]; omega
+  · simp only [Bool.or_false, Bool.or_eq_true, decide_eq_true_eq, not_or] at hr
+    have hfalse : (decide (dst.val ≥ 8) || false || decide (base.val ≥ 8)) = false := by simp [hr.1, hr.2]
+    simp only [hfalse, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append] at hf ⊢
+    have hmlen : (0x8B#8 :: encodeMemRM dst.val base disp).length =
+        1 + (encodeMemRM dst.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega)
+    simp only [List.getElem_cons_zero] at hb0
+    have hrm_f : ∀ i (hi : i < (encodeMemRM dst.val base disp).length),
+        fetch (1 + i) = some (encodeMemRM dst.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 1) (by omega); simpa [Nat.add_comm] using h2
+    have hb1 := hrm_f 0 (by omega)
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch {} 1 dst.val base disp rfl rfl (by simp [Pfx.x])
+      (by simp [Pfx.b, hr.2]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [hreg, reg_mod8_of_lt8 hr.1]; omega
+
+/-- Universal decode certification for `MOVZX r32, byte [base + disp]`. -/
+theorem decode_movzx8rm (feat : Features) (fetch : Nat → Option Byte) (dst base : X64Reg) (disp : Int32)
+    (hf : FetchMatches fetch (movzx8rm dst base disp)) :
+    Decode.decode feat fetch =
+      .ok ⟨.movzx, 32,
+           [.reg ⟨32, dst.val, false⟩,
+            .mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 8⟩],
+           (movzx8rm dst base disp).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeMemRM_len_le dst.val base disp
+  unfold movzx8rm rexOpt at hf ⊢
+  by_cases hr : (decide (dst.val ≥ 8) || false || decide (base.val ≥ 8)) = true
+  · simp only [hr, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hmlen : (rexByte false (dst.val ≥ 8) false (base.val ≥ 8) :: 0x0F#8 :: 0xB6#8 :: encodeMemRM dst.val base disp).length =
+        3 + (encodeMemRM dst.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega); have hb2 := hf 2 (by omega)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+    have hrm_f : ∀ i (hi : i < (encodeMemRM dst.val base disp).length),
+        fetch (3 + i) = some (encodeMemRM dst.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 3) (by omega); simpa [Nat.add_comm] using h2
+    have hb3 := hrm_f 0 (by omega)
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch { rex := (rexByte false (dst.val ≥ 8) false (base.val ≥ 8)).toNat }
+      3 dst.val base disp rfl rfl (by simp [pfx_x_rexByte]) (by simp [pfx_b_rexByte]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [hreg, reg_recombine_prop]; omega
+  · simp only [Bool.or_false, Bool.or_eq_true, decide_eq_true_eq, not_or] at hr
+    have hfalse : (decide (dst.val ≥ 8) || false || decide (base.val ≥ 8)) = false := by simp [hr.1, hr.2]
+    simp only [hfalse, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append] at hf ⊢
+    have hmlen : (0x0F#8 :: 0xB6#8 :: encodeMemRM dst.val base disp).length =
+        2 + (encodeMemRM dst.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+    have hrm_f : ∀ i (hi : i < (encodeMemRM dst.val base disp).length),
+        fetch (2 + i) = some (encodeMemRM dst.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 2) (by omega); simpa [Nat.add_comm] using h2
+    have hb2 := hrm_f 0 (by omega)
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch {} 2 dst.val base disp rfl rfl (by simp [Pfx.x])
+      (by simp [Pfx.b, hr.2]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [hreg, reg_mod8_of_lt8 hr.1]; omega
+
+/-- Universal decode certification for `MOVZX r32, word [base + disp]`. -/
+theorem decode_movzx16rm (feat : Features) (fetch : Nat → Option Byte) (dst base : X64Reg) (disp : Int32)
+    (hf : FetchMatches fetch (movzx16rm dst base disp)) :
+    Decode.decode feat fetch =
+      .ok ⟨.movzx, 32,
+           [.reg ⟨32, dst.val, false⟩,
+            .mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 16⟩],
+           (movzx16rm dst base disp).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeMemRM_len_le dst.val base disp
+  unfold movzx16rm rexOpt at hf ⊢
+  by_cases hr : (decide (dst.val ≥ 8) || false || decide (base.val ≥ 8)) = true
+  · simp only [hr, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hmlen : (rexByte false (dst.val ≥ 8) false (base.val ≥ 8) :: 0x0F#8 :: 0xB7#8 :: encodeMemRM dst.val base disp).length =
+        3 + (encodeMemRM dst.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega); have hb2 := hf 2 (by omega)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+    have hrm_f : ∀ i (hi : i < (encodeMemRM dst.val base disp).length),
+        fetch (3 + i) = some (encodeMemRM dst.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 3) (by omega); simpa [Nat.add_comm] using h2
+    have hb3 := hrm_f 0 (by omega)
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch { rex := (rexByte false (dst.val ≥ 8) false (base.val ≥ 8)).toNat }
+      3 dst.val base disp rfl rfl (by simp [pfx_x_rexByte]) (by simp [pfx_b_rexByte]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [hreg, reg_recombine_prop]; omega
+  · simp only [Bool.or_false, Bool.or_eq_true, decide_eq_true_eq, not_or] at hr
+    have hfalse : (decide (dst.val ≥ 8) || false || decide (base.val ≥ 8)) = false := by simp [hr.1, hr.2]
+    simp only [hfalse, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append] at hf ⊢
+    have hmlen : (0x0F#8 :: 0xB7#8 :: encodeMemRM dst.val base disp).length =
+        2 + (encodeMemRM dst.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+    have hrm_f : ∀ i (hi : i < (encodeMemRM dst.val base disp).length),
+        fetch (2 + i) = some (encodeMemRM dst.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 2) (by omega); simpa [Nat.add_comm] using h2
+    have hb2 := hrm_f 0 (by omega)
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch {} 2 dst.val base disp rfl rfl (by simp [Pfx.x])
+      (by simp [Pfx.b, hr.2]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [hreg, reg_mod8_of_lt8 hr.1]; omega
+
+/-- Universal decode certification for `MOV [base + disp], r32`. -/
+theorem decode_mov32mr (feat : Features) (fetch : Nat → Option Byte) (base : X64Reg) (disp : Int32) (src : X64Reg)
+    (hf : FetchMatches fetch (mov32mr base disp src)) :
+    Decode.decode feat fetch =
+      .ok ⟨.mov, 32,
+           [.mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 32⟩,
+            .reg ⟨32, src.val, false⟩],
+           (mov32mr base disp src).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeMemRM_len_le src.val base disp
+  unfold mov32mr rexOpt at hf ⊢
+  by_cases hr : (decide (src.val ≥ 8) || false || decide (base.val ≥ 8)) = true
+  · simp only [hr, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hmlen : (rexByte false (src.val ≥ 8) false (base.val ≥ 8) :: 0x89#8 :: encodeMemRM src.val base disp).length =
+        2 + (encodeMemRM src.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+    have hrm_f : ∀ i (hi : i < (encodeMemRM src.val base disp).length),
+        fetch (2 + i) = some (encodeMemRM src.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 2) (by omega); simpa [Nat.add_comm] using h2
+    have hb2 := hrm_f 0 (by omega)
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch { rex := (rexByte false (src.val ≥ 8) false (base.val ≥ 8)).toNat }
+      2 src.val base disp rfl rfl (by simp [pfx_x_rexByte]) (by simp [pfx_b_rexByte]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [D_pure, hreg, hmlen, reg_recombine_prop]; omega
+  · simp only [Bool.or_false, Bool.or_eq_true, decide_eq_true_eq, not_or] at hr
+    have hfalse : (decide (src.val ≥ 8) || false || decide (base.val ≥ 8)) = false := by simp [hr.1, hr.2]
+    simp only [hfalse, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append] at hf ⊢
+    have hmlen : (0x89#8 :: encodeMemRM src.val base disp).length =
+        1 + (encodeMemRM src.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega)
+    simp only [List.getElem_cons_zero] at hb0
+    have hrm_f : ∀ i (hi : i < (encodeMemRM src.val base disp).length),
+        fetch (1 + i) = some (encodeMemRM src.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 1) (by omega); simpa [Nat.add_comm] using h2
+    have hb1 := hrm_f 0 (by omega)
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch {} 1 src.val base disp rfl rfl (by simp [Pfx.x])
+      (by simp [Pfx.b, hr.2]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [D_pure, hreg, hmlen, reg_mod8_of_lt8 hr.1]; omega
+
+/-- Universal decode certification for `MOV byte [base + disp], r8` (`REX 88 /r`). -/
+theorem decode_mov8mr (feat : Features) (fetch : Nat → Option Byte) (base : X64Reg) (disp : Int32) (src : X64Reg)
+    (hf : FetchMatches fetch (mov8mr base disp src)) :
+    Decode.decode feat fetch =
+      .ok ⟨.mov, 8,
+           [.mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 8⟩,
+            .reg ⟨8, src.val, false⟩],
+           (mov8mr base disp src).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeMemRM_len_le src.val base disp
+  have hmlen : (mov8mr base disp src).length = 2 + (encodeMemRM src.val base disp).length := by
+    simp [mov8mr]; omega
+  have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+  simp only [mov8mr, List.cons_append, List.nil_append, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+  have hrm_f : ∀ i (hi : i < (encodeMemRM src.val base disp).length),
+      fetch (2 + i) = some (encodeMemRM src.val base disp)[i] := by
+    intro i hi; have h2 := hf (i + 2) (by omega); simpa [mov8mr, Nat.add_comm] using h2
+  have hb2 := hrm_f 0 (by omega)
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch { rex := (rexByte false (src.val ≥ 8) false (base.val ≥ 8)).toNat }
+    2 src.val base disp rfl rfl (by simp [pfx_x_rexByte]) (by simp [pfx_b_rexByte]) (by omega) hrm_f
+  have hrex_ne : (rexByte false (src.val ≥ 8) false (base.val ≥ 8)).toNat ≠ 0 := by
+    have := (rexByte_bounds false (src.val ≥ 8) false (base.val ≥ 8)).1; omega
+  trjitt_x86_decode
+  simp [hreg, hmlen, hrex_ne, reg_recombine_prop]
+  rfl
+
+/-- Universal decode certification for `XOR r64, [base + disp]` (`REX.W 33 /r`). -/
+theorem decode_xor64rm (feat : Features) (fetch : Nat → Option Byte) (dst base : X64Reg) (disp : Int32)
+    (hf : FetchMatches fetch (xor64rm dst base disp)) :
+    Decode.decode feat fetch =
+      .ok ⟨.xor, 64,
+           [.reg ⟨64, dst.val, false⟩,
+            .mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 64⟩],
+           (xor64rm dst base disp).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeMemRM_len_le dst.val base disp
+  have hmlen : (xor64rm dst base disp).length = 2 + (encodeMemRM dst.val base disp).length := by
+    simp [xor64rm]; omega
+  have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+  simp only [xor64rm, List.cons_append, List.nil_append, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+  have hrm_f : ∀ i (hi : i < (encodeMemRM dst.val base disp).length),
+      fetch (2 + i) = some (encodeMemRM dst.val base disp)[i] := by
+    intro i hi; have h2 := hf (i + 2) (by omega); simpa [xor64rm, Nat.add_comm] using h2
+  have hb2 := hrm_f 0 (by omega)
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch { rex := (rexByte true (dst.val ≥ 8) false (base.val ≥ 8)).toNat }
+    2 dst.val base disp rfl rfl (by simp [pfx_x_rexByte]) (by simp [pfx_b_rexByte]) (by omega) hrm_f
+  trjitt_x86_decode
+  simp [hreg, hmlen, reg_recombine_prop]
+
+/-- Universal decode certification for `MOVZX r64, r8` (`REX.W 0F B6 /r`). -/
+theorem decode_movzx8_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
+    (hf : FetchMatches fetch (movzx8_64 dst src)) :
+    Decode.decode feat fetch =
+      .ok ⟨.movzx, 64, [.reg ⟨64, dst.val, false⟩, .reg ⟨8, src.val, false⟩], 4, none, false, none, false, 0⟩ := by
+  have hb0 := hf 0 (by simp [movzx8_64]); have hb1 := hf 1 (by simp [movzx8_64])
+  have hb2 := hf 2 (by simp [movzx8_64]); have hb3 := hf 3 (by simp [movzx8_64])
+  simp only [movzx8_64, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have hrex_ne : (rexByte true (dst.val ≥ 8) false (src.val ≥ 8)).toNat ≠ 0 := by
+    have := (rexByte_bounds true (dst.val ≥ 8) false (src.val ≥ 8)).1; omega
+  trjitt_x86_decode
+  simp [hrex_ne]
+
+/-- Universal decode certification for `MOVZX r64, r16` (`REX.W 0F B7 /r`). -/
+theorem decode_movzx16_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
+    (hf : FetchMatches fetch (movzx16_64 dst src)) :
+    Decode.decode feat fetch =
+      .ok ⟨.movzx, 64, [.reg ⟨64, dst.val, false⟩, .reg ⟨16, src.val, false⟩], 4, none, false, none, false, 0⟩ := by
+  have hb0 := hf 0 (by simp [movzx16_64]); have hb1 := hf 1 (by simp [movzx16_64])
+  have hb2 := hf 2 (by simp [movzx16_64]); have hb3 := hf 3 (by simp [movzx16_64])
+  simp only [movzx16_64, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  trjitt_x86_decode
+
+/-- Universal decode certification for `MOVSX r64, r8` (`REX.W 0F BE /r`). -/
+theorem decode_movsx8_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
+    (hf : FetchMatches fetch (movsx8_64 dst src)) :
+    Decode.decode feat fetch =
+      .ok ⟨.movsx, 64, [.reg ⟨64, dst.val, false⟩, .reg ⟨8, src.val, false⟩], 4, none, false, none, false, 0⟩ := by
+  have hb0 := hf 0 (by simp [movsx8_64]); have hb1 := hf 1 (by simp [movsx8_64])
+  have hb2 := hf 2 (by simp [movsx8_64]); have hb3 := hf 3 (by simp [movsx8_64])
+  simp only [movsx8_64, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have hrex_ne : (rexByte true (dst.val ≥ 8) false (src.val ≥ 8)).toNat ≠ 0 := by
+    have := (rexByte_bounds true (dst.val ≥ 8) false (src.val ≥ 8)).1; omega
+  trjitt_x86_decode
+  simp [hrex_ne]
+
+/-- Universal decode certification for `MOVSX r64, r16` (`REX.W 0F BF /r`). -/
+theorem decode_movsx16_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
+    (hf : FetchMatches fetch (movsx16_64 dst src)) :
+    Decode.decode feat fetch =
+      .ok ⟨.movsx, 64, [.reg ⟨64, dst.val, false⟩, .reg ⟨16, src.val, false⟩], 4, none, false, none, false, 0⟩ := by
+  have hb0 := hf 0 (by simp [movsx16_64]); have hb1 := hf 1 (by simp [movsx16_64])
+  have hb2 := hf 2 (by simp [movsx16_64]); have hb3 := hf 3 (by simp [movsx16_64])
+  simp only [movsx16_64, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  trjitt_x86_decode
+
+/-- Universal decode certification for `SETcc r8` (`[REX] 0F 90+cc /0`). -/
+theorem decode_setcc8r (feat : Features) (fetch : Nat → Option Byte) (cc : X64Cond) (dst : X64Reg)
+    (hf : FetchMatches fetch (setcc8r cc dst)) :
+    Decode.decode feat fetch =
+      .ok ⟨.setcc cc.code, 8, [.reg ⟨8, dst.val, false⟩], (setcc8r cc dst).length, none, false, none, false, 0⟩ := by
+  unfold setcc8r at hf ⊢
+  by_cases h4 : dst.val ≥ 4
+  · simp only [h4, ↓reduceIte] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp)
+    have hb2 := hf 2 (by simp); have hb3 := hf 3 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    have hrex_ne : (rexByte false false false (dst.val ≥ 8)).toNat ≠ 0 := by
+      have := (rexByte_bounds false false false (dst.val ≥ 8)).1; omega
+    cases cc <;> (
+      simp only [X64Cond.code] at hb2 ⊢
+      trjitt_x86_decode
+      simp [hrex_ne]
+      rfl)
+  · simp only [h4, ↓reduceIte] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    have hmod : dst.val % 8 = dst.val := Nat.mod_eq_of_lt (by omega)
+    cases cc <;> (
+      simp only [X64Cond.code] at hb1 ⊢
+      trjitt_x86_decode
+      simp [hmod, h4]
+      rfl)
+
+/-- Universal decode certification for `ADC r64, sign-ext imm8` (`REX.W 83 /2 ib`). -/
+theorem decode_adc64ri8 (feat : Features) (fetch : Nat → Option Byte) (dst : X64Reg) (imm : Int8)
+    (hf : FetchMatches fetch (adc64ri8 dst imm)) :
+    Decode.decode feat fetch =
+      .ok ⟨.adc, 64, [.reg ⟨64, dst.val, false⟩, .imm 64 (Decode.sext 8 64 imm.toUInt8.toNat)],
+           4, none, false, none, false, 0⟩ := by
+  have hb0 := hf 0 (by simp [adc64ri8]); have hb1 := hf 1 (by simp [adc64ri8])
+  have hb2 := hf 2 (by simp [adc64ri8]); have hb3 := hf 3 (by simp [adc64ri8])
+  simp only [adc64ri8, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have himm : (BitVec.ofNat 8 imm.toUInt8.toNat).toNat = imm.toUInt8.toNat := by
+    simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt imm.toUInt8.toBitVec.isLt]; rfl
+  trjitt_x86_decode
+  simp [himm]
+
+/-- Universal decode certification for `SBB r64, sign-ext imm8` (`REX.W 83 /3 ib`). -/
+theorem decode_sbb64ri8 (feat : Features) (fetch : Nat → Option Byte) (dst : X64Reg) (imm : Int8)
+    (hf : FetchMatches fetch (sbb64ri8 dst imm)) :
+    Decode.decode feat fetch =
+      .ok ⟨.sbb, 64, [.reg ⟨64, dst.val, false⟩, .imm 64 (Decode.sext 8 64 imm.toUInt8.toNat)],
+           4, none, false, none, false, 0⟩ := by
+  have hb0 := hf 0 (by simp [sbb64ri8]); have hb1 := hf 1 (by simp [sbb64ri8])
+  have hb2 := hf 2 (by simp [sbb64ri8]); have hb3 := hf 3 (by simp [sbb64ri8])
+  simp only [sbb64ri8, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have himm : (BitVec.ofNat 8 imm.toUInt8.toNat).toNat = imm.toUInt8.toNat := by
+    simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt imm.toUInt8.toBitVec.isLt]; rfl
+  trjitt_x86_decode
+  simp [himm]
+
+/-- Universal decode certification for compact `IMUL r64, r64, imm32` (`0x6B` imm8 or `0x69` imm32). -/
+theorem decode_imul64rri32 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg) (imm : Int32)
+    (hf : FetchMatches fetch (imul64rri32 dst src imm)) :
+    Decode.decode feat fetch =
+      .ok ⟨.imul, 64,
+           [.reg ⟨64, dst.val, false⟩, .reg ⟨64, src.val, false⟩,
+            .imm 64 (Decode.sext 32 64 imm.toUInt32.toNat)],
+           (imul64rri32 dst src imm).length, none, false, none, false, 0⟩ := by
+  unfold imul64rri32 at hf ⊢
+  cases h8 : fitsInt8 imm with
+  | true =>
+    simp only [h8, ↓reduceIte] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp)
+    have hb2 := hf 2 (by simp); have hb3 := hf 3 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+    have hsext := fitsInt8_sext_eq imm h8
+    simp only [BitVec.toNat_ofNat] at hsext
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    trjitt_x86_decode
+    simp [hsext]
+  | false =>
+    simp only [h8, Bool.false_eq_true, ↓reduceIte, le32i, le32, List.cons_append, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp)
+    have hb3 := hf 3 (by simp); have hb4 := hf 4 (by simp); have hb5 := hf 5 (by simp); have hb6 := hf 6 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3 hb4 hb5 hb6
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    have hle := readLE4_u32 fetch 3 (by omega) imm.toUInt32 hb3 hb4 hb5 hb6
+    trjitt_x86_decode
+
+/-- Universal decode certification for compact `IMUL r32, r32, imm32` (`0x6B` imm8 or `0x69` imm32). -/
+theorem decode_imul32rri32 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg) (imm : Int32)
+    (hf : FetchMatches fetch (imul32rri32 dst src imm)) :
+    Decode.decode feat fetch =
+      .ok ⟨.imul, 32,
+           [.reg ⟨32, dst.val, false⟩, .reg ⟨32, src.val, false⟩,
+            .imm 32 imm.toUInt32.toNat],
+           (imul32rri32 dst src imm).length, none, false, none, false, 0⟩ := by
+  unfold imul32rri32 rexOpt at hf ⊢
+  cases h8 : fitsInt8 imm with
+  | true =>
+    have hsext := fitsInt8_sext32_eq imm h8
+    simp only [BitVec.toNat_ofNat] at hsext
+    by_cases hr : (decide (dst.val ≥ 8) || false || decide (src.val ≥ 8)) = true
+    · simp only [h8, hr, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+      have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp)
+      have hb2 := hf 2 (by simp); have hb3 := hf 3 (by simp)
+      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+      have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+      trjitt_x86_decode
+      simp [hsext]
+    · simp only [Bool.or_false, Bool.or_eq_true, decide_eq_true_eq, not_or] at hr
+      have hfalse : (decide (dst.val ≥ 8) || false || decide (src.val ≥ 8)) = false := by simp [hr.1, hr.2]
+      simp only [h8, hfalse, Bool.false_eq_true, ↓reduceIte, List.nil_append] at hf ⊢
+      have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp)
+      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+      have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+      trjitt_x86_decode
+      simp [reg_mod8_of_lt8 hr.1, reg_mod8_of_lt8 hr.2, hsext]
+  | false =>
+    by_cases hr : (decide (dst.val ≥ 8) || false || decide (src.val ≥ 8)) = true
+    · simp only [h8, hr, Bool.false_eq_true, ↓reduceIte, le32i, le32, List.cons_append, List.nil_append] at hf ⊢
+      have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp)
+      have hb3 := hf 3 (by simp); have hb4 := hf 4 (by simp); have hb5 := hf 5 (by simp); have hb6 := hf 6 (by simp)
+      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3 hb4 hb5 hb6
+      have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+      have hle := readLE4_u32 fetch 3 (by omega) imm.toUInt32 hb3 hb4 hb5 hb6
+      trjitt_x86_decode
+    · simp only [Bool.or_false, Bool.or_eq_true, decide_eq_true_eq, not_or] at hr
+      have hfalse : (decide (dst.val ≥ 8) || false || decide (src.val ≥ 8)) = false := by simp [hr.1, hr.2]
+      simp only [h8, hfalse, Bool.false_eq_true, ↓reduceIte, le32i, le32, List.cons_append, List.nil_append] at hf ⊢
+      have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp)
+      have hb2 := hf 2 (by simp); have hb3 := hf 3 (by simp); have hb4 := hf 4 (by simp); have hb5 := hf 5 (by simp)
+      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3 hb4 hb5
+      have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+      have hle := readLE4_u32 fetch 2 (by omega) imm.toUInt32 hb2 hb3 hb4 hb5
+      trjitt_x86_decode
+      simp [reg_mod8_of_lt8 hr.1, reg_mod8_of_lt8 hr.2]
+
+/-- Universal decode certification for `ROR r64, imm8` (`REX.W C1 /1 ib`). -/
+theorem decode_ror64ri8 (feat : Features) (fetch : Nat → Option Byte) (dst : X64Reg) (imm : UInt8)
+    (hf : FetchMatches fetch (ror64ri8 dst imm)) :
+    Decode.decode feat fetch =
+      .ok ⟨.ror, 64, [.reg ⟨64, dst.val, false⟩, .imm 8 imm.toNat], 4, none, false, none, false, 0⟩ := by
+  have hb0 := hf 0 (by simp [ror64ri8]); have hb1 := hf 1 (by simp [ror64ri8])
+  have hb2 := hf 2 (by simp [ror64ri8]); have hb3 := hf 3 (by simp [ror64ri8])
+  simp only [ror64ri8, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have himm : (BitVec.ofNat 8 imm.toNat).toNat = imm.toNat := by
+    simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt imm.toBitVec.isLt]
+  trjitt_x86_decode
+  simp [himm]
+
+/-- Universal decode certification for `ROR r32, imm8` (`[REX] C1 /1 ib`). -/
+theorem decode_ror32ri8 (feat : Features) (fetch : Nat → Option Byte) (dst : X64Reg) (imm : UInt8)
+    (hf : FetchMatches fetch (ror32ri8 dst imm)) :
+    Decode.decode feat fetch =
+      .ok ⟨.ror, 32, [.reg ⟨32, dst.val, false⟩, .imm 8 imm.toNat],
+           (ror32ri8 dst imm).length, none, false, none, false, 0⟩ := by
+  have himm : (BitVec.ofNat 8 imm.toNat).toNat = imm.toNat := by
+    simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt imm.toBitVec.isLt]
+  unfold ror32ri8 rexOpt at hf ⊢
+  by_cases hr : dst.val ≥ 8
+  · simp only [hr, decide_true, Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp); have hb3 := hf 3 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    trjitt_x86_decode
+    simp [show dst.val % 8 + 8 = dst.val by have := dst.isLt; omega, himm]
+  · simp only [hr, decide_false, Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    trjitt_x86_decode
+    simp [reg_mod8_of_lt8 hr, himm]
+
+theorem sibByte_toNat (scaleLog2 : Fin 4) (idx base : X64Reg) :
+    (sibByte scaleLog2 idx base).toNat = scaleLog2.val * 64 + (idx.val % 8) * 8 + base.val % 8 := by
+  simp only [sibByte, BitVec.toNat_ofNat]
+  have hs := scaleLog2.isLt
+  have h1 : idx.val % 8 < 8 := Nat.mod_lt _ (by omega)
+  have h2 : base.val % 8 < 8 := Nat.mod_lt _ (by omega)
+  exact Nat.mod_eq_of_lt (by omega)
+
+theorem encodeSibRM_len_le (regField : Nat) (base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32) :
+    2 ≤ (encodeSibRM regField base idx scaleLog2 disp).length ∧
+    (encodeSibRM regField base idx scaleLog2 disp).length ≤ 6 := by
+  unfold encodeSibRM le32i le32
+  split <;> (try split) <;> simp
+
+/-- Universal certification of `encodeSibRM` (`[base + idx*(1<<scaleLog2) + disp]`, `idx ≠ rsp`)
+    against `ZellicX86.Decode.decodeRM`. -/
+theorem decodeRM_encodeSibRM (fetch : Nat → Option Byte) (p : Pfx) (pos regField : Nat)
+    (base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32)
+    (hidx_ne : idx ≠ rsp)
+    (hp_seg : p.seg = none) (hp_asz : p.asz = false)
+    (hp_x : p.x = if idx.val ≥ 8 then 8 else 0)
+    (hp_b : p.b = if base.val ≥ 8 then 8 else 0)
+    (hpos : pos + (encodeSibRM regField base idx scaleLog2 disp).length ≤ 15)
+    (hf : ∀ i (hi : i < (encodeSibRM regField base idx scaleLog2 disp).length),
+      fetch (pos + i) = some (encodeSibRM regField base idx scaleLog2 disp)[i]) :
+    let m := ((encodeSibRM regField base idx scaleLog2 disp)[0]'(by
+      have := (encodeSibRM_len_le regField base idx scaleLog2 disp).1; omega)).toNat
+    Decode.decodeRM p 1 m false fetch (pos + 1) =
+      .ok (.mem ⟨none, some base.val, some idx.val, 2 ^ scaleLog2.val,
+                 Decode.sext 32 64 disp.toUInt32.toNat, false, false, 0⟩,
+           pos + (encodeSibRM regField base idx scaleLog2 disp).length) ∧
+    (m / 8) % 8 = regField % 8 := by
+  have hbase_rec : base.val % 8 + p.b = base.val := by
+    rw [hp_b]; have := base.isLt; by_cases h : base.val ≥ 8 <;> simp [h] <;> omega
+  have hidx_rec : idx.val % 8 + p.x = idx.val := by
+    rw [hp_x]; have := idx.isLt; by_cases h : idx.val ≥ 8 <;> simp [h] <;> omega
+  have hidx_ne4 : idx.val ≠ 4 := fun h => hidx_ne (Fin.ext h)
+  have hsib_div : (sibByte scaleLog2 idx base).toNat / 64 = scaleLog2.val := by
+    rw [sibByte_toNat]; have := Nat.mod_lt idx.val (by omega : 0 < 8)
+    have := Nat.mod_lt base.val (by omega : 0 < 8); omega
+  have hsib_idx : ((sibByte scaleLog2 idx base).toNat / 8) % 8 = idx.val % 8 := by
+    rw [sibByte_toNat]; have := Nat.mod_lt idx.val (by omega : 0 < 8)
+    have := Nat.mod_lt base.val (by omega : 0 < 8); omega
+  have hsib_base : (sibByte scaleLog2 idx base).toNat % 8 = base.val % 8 := by
+    rw [sibByte_toNat]; have := Nat.mod_lt idx.val (by omega : 0 < 8)
+    have := Nat.mod_lt base.val (by omega : 0 < 8); omega
+  unfold encodeSibRM at hpos hf ⊢
+  by_cases h0 : (disp == 0 && base.val % 8 != 5) = true
+  · have hdisp0 : disp = 0 := by simp [Bool.and_eq_true, beq_iff_eq] at h0; exact h0.1
+    have hne5 : base.val % 8 ≠ 5 := by simp [Bool.and_eq_true, bne_iff_ne] at h0; exact h0.2
+    have hsext0 : Decode.sext 32 64 disp.toUInt32.toNat = 0 := by subst hdisp0; decide
+    simp only [h0, ↓reduceIte] at hpos hf ⊢
+    have hb1 := hf 1 (by simp)
+    simp only [List.getElem_cons_succ, List.getElem_cons_zero] at hb1
+    have hm_div : (modrmByte 0 regField 4).toNat / 64 = 0 := modrm_div64 0 regField 4 (by omega)
+    have hm_rm  : (modrmByte 0 regField 4).toNat % 8 = 4 := by rw [modrm_rm 0 regField 4 (by omega)]
+    have hm_reg : ((modrmByte 0 regField 4).toNat / 8) % 8 = regField % 8 := modrm_reg 0 regField 4 (by omega)
+    refine ⟨?_, hm_reg⟩
+    dsimp only [Decode.decodeRM]
+    simp +decide only [List.getElem_cons_zero, hm_div, hm_rm, ↓reduceIte, D_bind_eval, D_pure, D_bind_pure,
+               Decode.next, show pos + 1 < 15 by simp at hpos; omega, hb1,
+               hsib_div, hsib_idx, hsib_base, hidx_rec, hidx_ne4, hne5, hbase_rec,
+               hp_seg, hp_asz, hsext0, false_and, List.length_cons, List.length_nil]
+  · simp only [h0, Bool.false_eq_true, ↓reduceIte] at hpos hf ⊢
+    by_cases h8 : fitsInt8 disp = true
+    · have hsext8 := fitsInt8_sext_eq disp h8
+      have hmod64 : Decode.sext 8 64 (BitVec.ofNat 8 disp.toUInt32.toNat).toNat * 1 % 2 ^ 64 =
+          Decode.sext 32 64 disp.toUInt32.toNat := by
+        rw [Nat.mul_one, hsext8]
+        have hlt32 : disp.toUInt32.toNat < 2 ^ 32 := disp.toUInt32.toBitVec.isLt
+        unfold Decode.sext; split <;> exact Nat.mod_eq_of_lt (by omega)
+      simp only [h8, ↓reduceIte] at hpos hf ⊢
+      have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp)
+      simp only [List.getElem_cons_succ, List.getElem_cons_zero] at hb1 hb2
+      have hm_div : (modrmByte 1 regField 4).toNat / 64 = 1 := modrm_div64 1 regField 4 (by omega)
+      have hm_rm  : (modrmByte 1 regField 4).toNat % 8 = 4 := by rw [modrm_rm 1 regField 4 (by omega)]
+      have hm_reg : ((modrmByte 1 regField 4).toNat / 8) % 8 = regField % 8 := modrm_reg 1 regField 4 (by omega)
+      refine ⟨?_, hm_reg⟩
+      dsimp only [Decode.decodeRM]
+      simp +decide only [List.getElem_cons_zero, hm_div, hm_rm, ↓reduceIte, D_bind_eval, D_pure, D_bind_pure,
+                 Decode.next, show pos + 1 < 15 by simp at hpos; omega,
+                 show pos + 1 + 1 < 15 by simp at hpos; omega,
+                 hb1, show pos + 1 + 1 = pos + 2 by omega, hb2,
+                 hsib_div, hsib_idx, hsib_base, hidx_rec, hidx_ne4, hbase_rec,
+                 hp_seg, hp_asz, hmod64, and_false, List.length_cons, List.length_nil]
+    · simp only [h8, Bool.false_eq_true, ↓reduceIte, le32i, le32, List.cons_append, List.nil_append] at hpos hf ⊢
+      have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp); have hb3 := hf 3 (by simp)
+      have hb4 := hf 4 (by simp); have hb5 := hf 5 (by simp)
+      simp only [List.getElem_cons_succ, List.getElem_cons_zero] at hb1 hb2 hb3 hb4 hb5
+      have hle := readLE4_u32 fetch (pos + 2) (by simp at hpos; omega) disp.toUInt32 hb2
+        (by simpa [Nat.add_assoc] using hb3) (by simpa [Nat.add_assoc] using hb4) (by simpa [Nat.add_assoc] using hb5)
+      have hm_div : (modrmByte 2 regField 4).toNat / 64 = 2 := modrm_div64 2 regField 4 (by omega)
+      have hm_rm  : (modrmByte 2 regField 4).toNat % 8 = 4 := by rw [modrm_rm 2 regField 4 (by omega)]
+      have hm_reg : ((modrmByte 2 regField 4).toNat / 8) % 8 = regField % 8 := modrm_reg 2 regField 4 (by omega)
+      refine ⟨?_, hm_reg⟩
+      dsimp only [Decode.decodeRM]
+      simp +decide only [List.getElem_cons_zero, hm_div, hm_rm, ↓reduceIte, D_bind_eval, D_pure, D_bind_pure,
+                 Decode.next, show pos + 1 < 15 by simp at hpos; omega, hb1,
+                 show pos + 1 + 1 = pos + 2 by omega, hle,
+                 hsib_div, hsib_idx, hsib_base, hidx_rec, hidx_ne4, hbase_rec,
+                 hp_seg, hp_asz, and_false, true_or, List.length_cons, List.length_nil]
+
+/-- Universal decode certification for 3-operand `LEA r64, [base + disp]`. -/
+theorem decode_lea64Disp (feat : Features) (fetch : Nat → Option Byte) (dst base : X64Reg) (disp : Int32)
+    (hf : FetchMatches fetch (lea64Disp dst base disp)) :
+    Decode.decode feat fetch =
+      .ok ⟨.lea, 64,
+           [.reg ⟨64, dst.val, false⟩,
+            .mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 0⟩],
+           (lea64Disp dst base disp).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeMemRM_len_le dst.val base disp
+  have hmlen : (lea64Disp dst base disp).length = 2 + (encodeMemRM dst.val base disp).length := by
+    simp [lea64Disp]; omega
+  have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+  simp only [lea64Disp, List.cons_append, List.nil_append, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+  have hrm_f : ∀ i (hi : i < (encodeMemRM dst.val base disp).length),
+      fetch (2 + i) = some (encodeMemRM dst.val base disp)[i] := by
+    intro i hi; have h2 := hf (i + 2) (by omega); simpa [lea64Disp, Nat.add_comm] using h2
+  have hb2 := hrm_f 0 (by omega)
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch { rex := (rexByte true (dst.val ≥ 8) false (base.val ≥ 8)).toNat }
+    2 dst.val base disp rfl rfl (by simp [pfx_x_rexByte]) (by simp [pfx_b_rexByte]) (by omega) hrm_f
+  trjitt_x86_decode
+  simp [hreg, hmlen, reg_recombine_prop, D_pure]
+
+/-- Universal decode certification for 3-operand `LEA r64, [base + idx * (1 << scaleLog2) + disp]`. -/
+theorem decode_lea64Sib (feat : Features) (fetch : Nat → Option Byte)
+    (dst base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32) (hidx_ne : idx ≠ rsp)
+    (hf : FetchMatches fetch (lea64Sib dst base idx scaleLog2 disp)) :
+    Decode.decode feat fetch =
+      .ok ⟨.lea, 64,
+           [.reg ⟨64, dst.val, false⟩,
+            .mem ⟨none, some base.val, some idx.val, 2 ^ scaleLog2.val,
+                  Decode.sext 32 64 disp.toUInt32.toNat, false, false, 0⟩],
+           (lea64Sib dst base idx scaleLog2 disp).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeSibRM_len_le dst.val base idx scaleLog2 disp
+  have hmlen : (lea64Sib dst base idx scaleLog2 disp).length =
+      2 + (encodeSibRM dst.val base idx scaleLog2 disp).length := by
+    simp [lea64Sib]; omega
+  have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+  simp only [lea64Sib, List.cons_append, List.nil_append, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+  have hrm_f : ∀ i (hi : i < (encodeSibRM dst.val base idx scaleLog2 disp).length),
+      fetch (2 + i) = some (encodeSibRM dst.val base idx scaleLog2 disp)[i] := by
+    intro i hi; have h2 := hf (i + 2) (by omega); simpa [lea64Sib, Nat.add_comm] using h2
+  have hb2 := hrm_f 0 (by omega)
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have ⟨hrm, hreg⟩ := decodeRM_encodeSibRM fetch
+    { rex := (rexByte true (dst.val ≥ 8) (idx.val ≥ 8) (base.val ≥ 8)).toNat }
+    2 dst.val base idx scaleLog2 disp hidx_ne rfl rfl (by simp [pfx_x_rexByte])
+    (by simp [pfx_b_rexByte]) (by omega) hrm_f
+  trjitt_x86_decode
+  simp [hreg, hmlen, reg_recombine_prop, D_pure]
+
+/-- Universal decode certification for indexed `MOV r64, [base + idx * (1 << scaleLog2) + disp]`. -/
+theorem decode_mov64rmSib (feat : Features) (fetch : Nat → Option Byte)
+    (dst base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32) (hidx_ne : idx ≠ rsp)
+    (hf : FetchMatches fetch (mov64rmSib dst base idx scaleLog2 disp)) :
+    Decode.decode feat fetch =
+      .ok ⟨.mov, 64,
+           [.reg ⟨64, dst.val, false⟩,
+            .mem ⟨none, some base.val, some idx.val, 2 ^ scaleLog2.val,
+                  Decode.sext 32 64 disp.toUInt32.toNat, false, false, 64⟩],
+           (mov64rmSib dst base idx scaleLog2 disp).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeSibRM_len_le dst.val base idx scaleLog2 disp
+  have hmlen : (mov64rmSib dst base idx scaleLog2 disp).length =
+      2 + (encodeSibRM dst.val base idx scaleLog2 disp).length := by
+    simp [mov64rmSib]; omega
+  have hb0 := hf 0 (by omega); have hb1 := hf 1 (by omega)
+  simp only [mov64rmSib, List.cons_append, List.nil_append, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+  have hrm_f : ∀ i (hi : i < (encodeSibRM dst.val base idx scaleLog2 disp).length),
+      fetch (2 + i) = some (encodeSibRM dst.val base idx scaleLog2 disp)[i] := by
+    intro i hi; have h2 := hf (i + 2) (by omega); simpa [mov64rmSib, Nat.add_comm] using h2
+  have hb2 := hrm_f 0 (by omega)
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have ⟨hrm, hreg⟩ := decodeRM_encodeSibRM fetch
+    { rex := (rexByte true (dst.val ≥ 8) (idx.val ≥ 8) (base.val ≥ 8)).toNat }
+    2 dst.val base idx scaleLog2 disp hidx_ne rfl rfl (by simp [pfx_x_rexByte])
+    (by simp [pfx_b_rexByte]) (by omega) hrm_f
+  trjitt_x86_decode
+  simp [hreg, hmlen, reg_recombine_prop, D_pure]
+
+/-- Universal decode certification for `CALL r64` (`[REX] FF /2`). -/
+theorem decode_callReg (feat : Features) (fetch : Nat → Option Byte) (tgt : X64Reg)
+    (hf : FetchMatches fetch (callReg tgt)) :
+    Decode.decode feat fetch =
+      .ok ⟨.call, 64, [.reg ⟨64, tgt.val, false⟩], (callReg tgt).length, none, false, none, false, 0⟩ := by
+  unfold callReg rexOpt at hf ⊢
+  by_cases hr : tgt.val ≥ 8
+  · simp only [hr, decide_true, Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    trjitt_x86_decode
+    simp [show tgt.val % 8 + 8 = tgt.val by have := tgt.isLt; omega]
+  · simp only [hr, decide_false, Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    trjitt_x86_decode
+    simp [reg_mod8_of_lt8 hr]
+
+/-- Universal decode certification for `JMP r64` (`[REX] FF /4`). -/
+theorem decode_jmpReg (feat : Features) (fetch : Nat → Option Byte) (tgt : X64Reg)
+    (hf : FetchMatches fetch (jmpReg tgt)) :
+    Decode.decode feat fetch =
+      .ok ⟨.jmp, 64, [.reg ⟨64, tgt.val, false⟩], (jmpReg tgt).length, none, false, none, false, 0⟩ := by
+  unfold jmpReg rexOpt at hf ⊢
+  by_cases hr : tgt.val ≥ 8
+  · simp only [hr, decide_true, Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp); have hb2 := hf 2 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+    trjitt_x86_decode
+    simp [show tgt.val % 8 + 8 = tgt.val by have := tgt.isLt; omega]
+  · simp only [hr, decide_false, Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    trjitt_x86_decode
+    simp [reg_mod8_of_lt8 hr]
+
+/-- Universal decode certification for `PUSH r64` (`[REX.B] 50+rd`). -/
+theorem decode_push64 (feat : Features) (fetch : Nat → Option Byte) (r : X64Reg)
+    (hf : FetchMatches fetch (push64 r)) :
+    Decode.decode feat fetch =
+      .ok ⟨.push, 64, [.reg ⟨64, r.val, false⟩], (push64 r).length, none, false, none, false, 0⟩ := by
+  have hopcNat : (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat = 0x50 + r.val % 8 := by
+    simp [BitVec.toNat_ofNat]; have := Nat.mod_lt r.val (by omega : 0 < 8); omega
+  have hopcNe : (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0x66 ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0x67 ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0xF0 ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0xF2 ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0xF3 ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0x26 ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0x2E ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0x36 ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0x3E ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0x64 ∧
+                (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ≠ 0x65 ∧
+                ¬ (0x40 ≤ (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat ∧ (BitVec.ofNat 8 (0x50 + r.val % 8)).toNat < 0x50) := by
+    rw [hopcNat]; have := Nat.mod_lt r.val (by omega : 0 < 8); omega
+  have h1b : oneByte (0x50 + r.val % 8) = op .push [.Z .v] { d64 := true } := by
+    have hlt : r.val % 8 < 8 := Nat.mod_lt r.val (by omega)
+    match h : r.val % 8 with
+    | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+    | n + 8 => omega
+  have hmod : (0x50 + r.val % 8) % 8 = r.val % 8 := by
+    have := Nat.mod_lt r.val (by omega : 0 < 8); omega
+  have hne : 0x50 + r.val % 8 ≠ 0x0F ∧ 0x50 + r.val % 8 ≠ 0xC4 ∧
+             0x50 + r.val % 8 ≠ 0xC5 ∧ 0x50 + r.val % 8 ≠ 0x62 ∧
+             0x50 + r.val % 8 ≠ 0xD5 ∧ ¬ (0xD8 ≤ 0x50 + r.val % 8 ∧ 0x50 + r.val % 8 ≤ 0xDF) := by
+    have := Nat.mod_lt r.val (by omega : 0 < 8); omega
+  unfold push64 rexOpt at hf ⊢
+  by_cases hr : r.val ≥ 8
+  · simp only [hr, decide_true, Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) hopcNe
+    rw [hopcNat] at hp
+    rw [decode_oneByte feat fetch _ _ _ hp ⟨hne.1, hne.2.1, hne.2.2.1, hne.2.2.2.1, hne.2.2.2.2.1⟩]
+    trjitt_x86_decode
+    simp [hmod, hne.2.2.2.2.2, show r.val % 8 + 8 = r.val by have := r.isLt; omega]
+  · simp only [hr, decide_false, Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp)
+    simp only [List.getElem_cons_zero] at hb0
+    have hp := prefixes_no_rex_opc fetch _ hb0 hopcNe
+    rw [hopcNat] at hp
+    rw [decode_oneByte feat fetch _ _ _ hp ⟨hne.1, hne.2.1, hne.2.2.1, hne.2.2.2.1, hne.2.2.2.2.1⟩]
+    trjitt_x86_decode
+    simp only [hmod, hne.2.2.2.2.2, ↓reduceIte]
+    simp [reg_mod8_of_lt8 hr]
+
+/-- Universal decode certification for `POP r64` (`[REX.B] 58+rd`). -/
+theorem decode_pop64 (feat : Features) (fetch : Nat → Option Byte) (r : X64Reg)
+    (hf : FetchMatches fetch (pop64 r)) :
+    Decode.decode feat fetch =
+      .ok ⟨.pop, 64, [.reg ⟨64, r.val, false⟩], (pop64 r).length, none, false, none, false, 0⟩ := by
+  have hopcNat : (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat = 0x58 + r.val % 8 := by
+    simp [BitVec.toNat_ofNat]; have := Nat.mod_lt r.val (by omega : 0 < 8); omega
+  have hopcNe : (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0x66 ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0x67 ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0xF0 ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0xF2 ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0xF3 ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0x26 ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0x2E ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0x36 ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0x3E ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0x64 ∧
+                (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ≠ 0x65 ∧
+                ¬ (0x40 ≤ (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat ∧ (BitVec.ofNat 8 (0x58 + r.val % 8)).toNat < 0x50) := by
+    rw [hopcNat]; have := Nat.mod_lt r.val (by omega : 0 < 8); omega
+  have h1b : oneByte (0x58 + r.val % 8) = op .pop [.Z .v] { d64 := true } := by
+    have hlt : r.val % 8 < 8 := Nat.mod_lt r.val (by omega)
+    match h : r.val % 8 with
+    | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+    | n + 8 => omega
+  have hmod : (0x58 + r.val % 8) % 8 = r.val % 8 := by
+    have := Nat.mod_lt r.val (by omega : 0 < 8); omega
+  have hne : 0x58 + r.val % 8 ≠ 0x0F ∧ 0x58 + r.val % 8 ≠ 0xC4 ∧
+             0x58 + r.val % 8 ≠ 0xC5 ∧ 0x58 + r.val % 8 ≠ 0x62 ∧
+             0x58 + r.val % 8 ≠ 0xD5 ∧ ¬ (0xD8 ≤ 0x58 + r.val % 8 ∧ 0x58 + r.val % 8 ≤ 0xDF) := by
+    have := Nat.mod_lt r.val (by omega : 0 < 8); omega
+  unfold pop64 rexOpt at hf ⊢
+  by_cases hr : r.val ≥ 8
+  · simp only [hr, decide_true, Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp); have hb1 := hf 1 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+    have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) hopcNe
+    rw [hopcNat] at hp
+    rw [decode_oneByte feat fetch _ _ _ hp ⟨hne.1, hne.2.1, hne.2.2.1, hne.2.2.2.1, hne.2.2.2.2.1⟩]
+    trjitt_x86_decode
+    simp [hmod, hne.2.2.2.2.2, show r.val % 8 + 8 = r.val by have := r.isLt; omega]
+  · simp only [hr, decide_false, Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append] at hf ⊢
+    have hb0 := hf 0 (by simp)
+    simp only [List.getElem_cons_zero] at hb0
+    have hp := prefixes_no_rex_opc fetch _ hb0 hopcNe
+    rw [hopcNat] at hp
+    rw [decode_oneByte feat fetch _ _ _ hp ⟨hne.1, hne.2.1, hne.2.2.1, hne.2.2.2.1, hne.2.2.2.2.1⟩]
+    trjitt_x86_decode
+    simp only [hmod, hne.2.2.2.2.2, ↓reduceIte]
+    simp [reg_mod8_of_lt8 hr]
+
 end DecoderLemmas
+
+/-! ## 5. Zero-Allocation Direct `ByteArray` Push Primitives (Bit-Identical to `List Byte` Specs) -/
+
+section DirectByteArrayPush
+
+@[inline] def byteToU8 (b : Byte) : UInt8 := UInt8.ofBitVec b
+
+@[simp] theorem byteToU8_toBitVec (b : Byte) : (byteToU8 b).toBitVec = b := rfl
+
+@[inline] def pushByteList (buf : ByteArray) : List Byte → ByteArray
+  | [] => buf
+  | b :: bs => pushByteList (buf.push (byteToU8 b)) bs
+
+theorem pushByteList_append (buf : ByteArray) (xs ys : List Byte) :
+    pushByteList buf (xs ++ ys) = pushByteList (pushByteList buf xs) ys := by
+  induction xs generalizing buf with
+  | nil => rfl
+  | cons x xs ih => exact ih (buf.push (byteToU8 x))
+
+@[inline] def pushRexU8 (w r x b : Bool) : UInt8 :=
+  (0x40 + (if w then 8 else 0) + (if r then 4 else 0) + (if x then 2 else 0) + (if b then 1 else 0)).toUInt8
+
+@[inline] def pushRexOpt (buf : ByteArray) (r x b : Bool) : ByteArray :=
+  if r || x || b then buf.push (byteToU8 (rexByte false r x b)) else buf
+
+@[inline] def pushLe32 (buf : ByteArray) (v : UInt32) : ByteArray :=
+  buf.push (byteToU8 (BitVec.ofNat 8 v.toNat))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 8)))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 16)))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 24)))
+
+@[inline] def pushLe32i (buf : ByteArray) (v : Int32) : ByteArray :=
+  pushLe32 buf v.toUInt32
+
+@[inline] def pushLe64 (buf : ByteArray) (v : UInt64) : ByteArray :=
+  buf.push (byteToU8 (BitVec.ofNat 8 v.toNat))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 8)))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 16)))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 24)))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 32)))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 40)))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 48)))
+    |>.push (byteToU8 (BitVec.ofNat 8 (v.toNat >>> 56)))
+
+@[inline] def pushMemRM (buf : ByteArray) (regField : Nat) (base : X64Reg) (disp : Int32) : ByteArray :=
+  let needSib := base.val % 8 == 4
+  if disp == 0 && base.val % 8 != 5 then
+    let b1 := buf.push (byteToU8 (modrmByte 0 regField base.val))
+    if needSib then b1.push 0x24 else b1
+  else if fitsInt8 disp then
+    let b1 := buf.push (byteToU8 (modrmByte 1 regField base.val))
+    let b2 := if needSib then b1.push 0x24 else b1
+    b2.push (byteToU8 (BitVec.ofNat 8 disp.toUInt32.toNat))
+  else
+    let b1 := buf.push (byteToU8 (modrmByte 2 regField base.val))
+    let b2 := if needSib then b1.push 0x24 else b1
+    pushLe32i b2 disp
+
+@[inline] def pushSibRM (buf : ByteArray) (regField : Nat) (base idx : X64Reg)
+    (scaleLog2 : Fin 4) (disp : Int32) : ByteArray :=
+  let sib := byteToU8 (sibByte scaleLog2 idx base)
+  if disp == 0 && base.val % 8 != 5 then
+    (buf.push (byteToU8 (modrmByte 0 regField 4))).push sib
+  else if fitsInt8 disp then
+    ((buf.push (byteToU8 (modrmByte 1 regField 4))).push sib).push (byteToU8 (BitVec.ofNat 8 disp.toUInt32.toNat))
+  else
+    pushLe32i ((buf.push (byteToU8 (modrmByte 2 regField 4))).push sib) disp
+
+theorem pushRexOpt_eq (buf : ByteArray) (r x b : Bool) :
+    pushRexOpt buf r x b = pushByteList buf (rexOpt r x b) := by
+  unfold pushRexOpt rexOpt; split <;> rfl
+
+theorem pushLe32_eq (buf : ByteArray) (v : UInt32) :
+    pushLe32 buf v = pushByteList buf (le32 v) := rfl
+
+theorem pushLe32i_eq (buf : ByteArray) (v : Int32) :
+    pushLe32i buf v = pushByteList buf (le32i v) := rfl
+
+theorem pushLe64_eq (buf : ByteArray) (v : UInt64) :
+    pushLe64 buf v = pushByteList buf (le64 v) := rfl
+
+theorem pushMemRM_eq (buf : ByteArray) (regField : Nat) (base : X64Reg) (disp : Int32) :
+    pushMemRM buf regField base disp = pushByteList buf (encodeMemRM regField base disp) := by
+  unfold pushMemRM encodeMemRM
+  by_cases h0 : (disp == 0 && base.val % 8 != 5) = true
+  · by_cases hs : (base.val % 8 == 4) = true <;> simp [h0, hs, pushByteList, byteToU8]
+  · by_cases h8 : fitsInt8 disp = true
+    · by_cases hs : (base.val % 8 == 4) = true <;> simp [h0, h8, hs, pushByteList, byteToU8]
+    · by_cases hs : (base.val % 8 == 4) = true <;>
+        simp [h0, h8, hs, pushLe32i_eq, pushByteList_append, pushByteList, byteToU8]
+
+theorem pushSibRM_eq (buf : ByteArray) (regField : Nat) (base idx : X64Reg)
+    (scaleLog2 : Fin 4) (disp : Int32) :
+    pushSibRM buf regField base idx scaleLog2 disp =
+      pushByteList buf (encodeSibRM regField base idx scaleLog2 disp) := by
+  unfold pushSibRM encodeSibRM
+  by_cases h0 : (disp == 0 && base.val % 8 != 5) = true
+  · simp [h0, pushByteList]
+  · by_cases h8 : fitsInt8 disp = true
+    · simp [h0, h8, pushByteList]
+    · simp [h0, h8, pushLe32i_eq, pushByteList_append, pushByteList]
+
+end DirectByteArrayPush
 
 end Trjitt.Emit.X64Encoder

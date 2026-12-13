@@ -41,7 +41,7 @@ open Trjitt.Pass.Pipeline
 /-- Build a 4-region Solana `GuestMem` with specified writable `input` buffer and `stackSize`-byte stack. -/
 def mkSolanaMem (inputData : ByteArray) (stackSize : Nat := 128) : GuestMem where
   rodata := { vaddr := 0x100000000, data := ByteArray.empty, writable := false }
-  stack  := { vaddr := 0x200000000, data := ByteArray.mk (Array.replicate stackSize 0), writable := true }
+  stack  := { vaddr := 0x200000000, data := Trjitt.Sbpf.zeroByteArray stackSize, writable := true }
   heap   := { vaddr := 0x300000000, data := ByteArray.empty, writable := true }
   input  := { vaddr := 0x400000000, data := inputData, writable := true }
 

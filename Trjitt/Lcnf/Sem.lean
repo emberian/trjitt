@@ -13,6 +13,7 @@
   - Fuel monotonicity (`evalLcnf_fuel_mono`)
 -/
 
+import Std.Data.TreeMap.Lemmas
 import Trjitt.Lcnf.Syntax
 import Trjitt.SbpfSem
 import Trjitt.AxiomGate
@@ -31,21 +32,57 @@ inductive LcnfVal where
   | erased
   deriving Inhabited
 
-/-- Functional variable environment mapping variable IDs to runtime values. -/
-abbrev LcnfEnv := Nat → Option LcnfVal
+/-- Shared `Nat` comparison bridge for `Std.TreeMap Nat _ compare` finite-map environments. -/
+theorem nat_compare_eq_iff (a b : Nat) :
+    compare a b = Ordering.eq ↔ a = b := by
+  simp only [Ord.compare, compareOfLessAndEq]
+  split
+  · rename_i hlt
+    exact ⟨fun h => Ordering.noConfusion h, fun heq => absurd heq (Nat.ne_of_lt hlt)⟩
+  · split
+    · rename_i _ heq
+      exact ⟨fun _ => heq, fun _ => rfl⟩
+    · rename_i _ hne
+      exact ⟨fun h => Ordering.noConfusion h, fun heq => absurd heq hne⟩
 
-def LcnfEnv.empty : LcnfEnv := fun _ => none
+/-- Finite-map variable environment (`O(log D)` balanced `Std.TreeMap`, zero heap closure chains)
+    mapping variable IDs to runtime values. -/
+structure LcnfEnv where
+  map : Std.TreeMap Nat LcnfVal compare
 
-def LcnfEnv.set (env : LcnfEnv) (id : Nat) (v : LcnfVal) : LcnfEnv :=
-  fun k => if k == id then some v else env k
+instance : Inhabited LcnfEnv := ⟨⟨∅⟩⟩
+
+def LcnfEnv.empty : LcnfEnv := ⟨∅⟩
+
+@[inline] def LcnfEnv.get (env : LcnfEnv) (k : Nat) : Option LcnfVal :=
+  env.map[k]?
+
+instance : CoeFun LcnfEnv (fun _ => Nat → Option LcnfVal) := ⟨LcnfEnv.get⟩
+
+@[inline] def LcnfEnv.set (env : LcnfEnv) (id : Nat) (v : LcnfVal) : LcnfEnv :=
+  ⟨env.map.insert id v⟩
+
+@[simp] theorem LcnfEnv.empty_apply (k : Nat) : LcnfEnv.empty k = none :=
+  Std.TreeMap.getElem?_emptyc
+
+@[simp] theorem LcnfEnv.set_apply (env : LcnfEnv) (id k : Nat) (v : LcnfVal) :
+    (env.set id v) k = if k == id then some v else env k := by
+  change (env.map.insert id v)[k]? = if k == id then some v else env.map[k]?
+  rw [Std.TreeMap.getElem?_insert]
+  by_cases h : k = id
+  · subst h
+    have hc : compare k k = Ordering.eq := (nat_compare_eq_iff k k).mpr rfl
+    simp only [hc, ↓reduceIte, beq_self_eq_true]
+  · have hc : compare id k ≠ Ordering.eq := fun heq => h ((nat_compare_eq_iff id k).mp heq).symm
+    simp only [hc, ↓reduceIte, beq_eq_false_iff_ne.mpr h, Bool.false_eq_true]
 
 @[simp] theorem LcnfEnv.set_self (env : LcnfEnv) (id : Nat) (v : LcnfVal) :
     (env.set id v) id = some v := by
-  simp [LcnfEnv.set]
+  simp [LcnfEnv.set_apply]
 
 @[simp] theorem LcnfEnv.set_ne (env : LcnfEnv) (id k : Nat) (v : LcnfVal) (h : k ≠ id) :
     (env.set id v) k = env k := by
-  simp [LcnfEnv.set, beq_eq_false_iff_ne.mpr h]
+  simp [LcnfEnv.set_apply, beq_eq_false_iff_ne.mpr h]
 
 /-- Lexical join-point closure (for both non-recursive `jpDecl` and tail-join `jpLoop`). -/
 structure LcnfJpEntry where

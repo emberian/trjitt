@@ -6,7 +6,7 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.SvmSyscalls
 import Trjitt.CostedIsa
-import Trjitt.Pass.ParallelMoves
+import Trjitt.Lcnf.ParallelMoves
 import Trjitt.Pass.Ir
 import Trjitt.Tactics.PassSim
 import Trjitt.Pass.WindowedRce

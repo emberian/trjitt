@@ -1,5 +1,5 @@
 import Trjitt.AxiomGate
-import Trjitt.Emit.X64
+import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Emit.MemAndCallSim.X64
 
 /-!
@@ -17,7 +17,7 @@ open Trjitt.Sbpf
 open Trjitt.Tactics.ZellicX86Sim
 open Trjitt.Emit.X64Encoder
 open Trjitt.Emit.X64Step
-open Trjitt.Emit.X64
+open Trjitt.Backend.X64IsaLemmas
 
 /-- Encode a signed `rel32` displacement from the end of an instruction (`fromEnd`) to a target
     byte offset (`targetOff`). -/
@@ -94,10 +94,10 @@ theorem rflags_cond_eq_evalJcc64 (c : JmpCond) (hns : c ≠ .set) (a b : UInt64)
   | ge => rw [jmpCondToX64, X64Cond.code, rflags_cond_ae_sub, evalJcc64]; rfl
   | le => rw [jmpCondToX64, X64Cond.code, rflags_cond_be_sub, evalJcc64]; rfl
   | gt => rw [jmpCondToX64, X64Cond.code, rflags_cond_a_sub, evalJcc64]; rfl
-  | slt => rw [jmpCondToX64, X64Cond.code, rflags_cond_l_sub (by omega), evalJcc64, hsa, hsb]
-  | sge => rw [jmpCondToX64, X64Cond.code, rflags_cond_ge_sub (by omega), evalJcc64, hsa, hsb]
-  | sle => rw [jmpCondToX64, X64Cond.code, rflags_cond_le_sub (by omega), evalJcc64, hsa, hsb]
-  | sgt => rw [jmpCondToX64, X64Cond.code, rflags_cond_g_sub (by omega), evalJcc64, hsa, hsb]
+  | slt => rw [jmpCondToX64, X64Cond.code, rflags_cond_l_sub (by omega), evalJcc64_slt_toInt, hsa, hsb]
+  | sge => rw [jmpCondToX64, X64Cond.code, rflags_cond_ge_sub (by omega), evalJcc64_sge_toInt, hsa, hsb]
+  | sle => rw [jmpCondToX64, X64Cond.code, rflags_cond_le_sub (by omega), evalJcc64_sle_toInt, hsa, hsb]
+  | sgt => rw [jmpCondToX64, X64Cond.code, rflags_cond_g_sub (by omega), evalJcc64_sgt_toInt, hsa, hsb]
 
 /-- `UInt32` inequality coincides with `BitVec 32` inequality under `toBitVec`. -/
 theorem uint32_bne_toBitVec (a b : UInt32) : (a.toBitVec != b.toBitVec) = (a != b) := by
@@ -134,10 +134,10 @@ theorem rflags_cond_eq_evalJcc32 (c : JmpCond) (hns : c ≠ .set) (a b : UInt64)
   | ge => rw [jmpCondToX64, X64Cond.code, rflags_cond_ae_sub, evalJcc32]; rfl
   | le => rw [jmpCondToX64, X64Cond.code, rflags_cond_be_sub, evalJcc32]; rfl
   | gt => rw [jmpCondToX64, X64Cond.code, rflags_cond_a_sub, evalJcc32]; rfl
-  | slt => rw [jmpCondToX64, X64Cond.code, rflags_cond_l_sub (by omega), evalJcc32, hsa, hsb]
-  | sge => rw [jmpCondToX64, X64Cond.code, rflags_cond_ge_sub (by omega), evalJcc32, hsa, hsb]
-  | sle => rw [jmpCondToX64, X64Cond.code, rflags_cond_le_sub (by omega), evalJcc32, hsa, hsb]
-  | sgt => rw [jmpCondToX64, X64Cond.code, rflags_cond_g_sub (by omega), evalJcc32, hsa, hsb]
+  | slt => rw [jmpCondToX64, X64Cond.code, rflags_cond_l_sub (by omega), evalJcc32_slt_toInt, hsa, hsb]
+  | sge => rw [jmpCondToX64, X64Cond.code, rflags_cond_ge_sub (by omega), evalJcc32_sge_toInt, hsa, hsb]
+  | sle => rw [jmpCondToX64, X64Cond.code, rflags_cond_le_sub (by omega), evalJcc32_sle_toInt, hsa, hsb]
+  | sgt => rw [jmpCondToX64, X64Cond.code, rflags_cond_g_sub (by omega), evalJcc32_sgt_toInt, hsa, hsb]
 
 
 #trjitt_verify_axioms rel32_target_exact

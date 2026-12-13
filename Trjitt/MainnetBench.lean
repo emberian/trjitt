@@ -282,7 +282,12 @@ def totalsLine (rows : Array Row) : String :=
 /-! ## 4. Live Differential Execution Smoke Test -/
 
 /-- Raw 32-byte public key filled with a single byte. -/
-def keyOf (b : UInt8) : ByteArray := ByteArray.mk (Array.replicate 32 b)
+def keyOf (b : UInt8) : ByteArray :=
+  Id.run do
+    let mut out := ByteArray.emptyWithCapacity 32
+    for _ in [0:32] do
+      out := out.push b
+    return out
 
 /-- Base58-decoded `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` (SPL Token program id). -/
 def splTokenProgramId : ByteArray := ByteArray.mk #[
@@ -301,7 +306,7 @@ empty-instruction-data call (`InvalidInstruction` path). -/
 def splTokenScenarios : Array ExecScenario :=
   let mint : SolanaAccountInput := {
     key := keyOf 0x11, owner := splTokenProgramId, lamports := 1000000000,
-    data := ByteArray.mk (Array.replicate 82 0), isSigner := false, isWritable := true }
+    data := Trjitt.Sbpf.zeroByteArray 82, isSigner := false, isWritable := true }
   let ixInit : ByteArray :=
     (ByteArray.mk #[20, 6]) ++ keyOf 0x22 ++ ByteArray.mk #[0]
   let (inInit, _) := serializeSolanaInput splTokenProgramId #[mint] ixInit
@@ -327,13 +332,13 @@ def splTokenScenarios : Array ExecScenario :=
   -- | is_native COption<u64>(12) | delegated_amount u64 | close_authority COption(36).
   let u64le (v : UInt64) : ByteArray := ByteArray.mk ((List.range 8).toArray.map fun i => (v >>> (8 * i).toUInt64).toUInt8)
   let tokenAcct (mint owner : ByteArray) (amount : UInt64) : ByteArray :=
-    mint ++ owner ++ u64le amount ++ ByteArray.mk (Array.replicate 36 0) ++ ByteArray.mk #[1] ++
-      ByteArray.mk (Array.replicate (12 + 8 + 36) 0)
+    mint ++ owner ++ u64le amount ++ Trjitt.Sbpf.zeroByteArray 36 ++ ByteArray.mk #[1] ++
+      Trjitt.Sbpf.zeroByteArray (12 + 8 + 36)
   let mintData (auth : ByteArray) (supply : UInt64) : ByteArray :=
-    ByteArray.mk #[1, 0, 0, 0] ++ auth ++ u64le supply ++ ByteArray.mk #[6, 1] ++ ByteArray.mk (Array.replicate 36 0)
+    ByteArray.mk #[1, 0, 0, 0] ++ auth ++ u64le supply ++ ByteArray.mk #[6, 1] ++ Trjitt.Sbpf.zeroByteArray 36
   let mintKey := keyOf 0x11
   let authKey := keyOf 0x22
-  let systemId := ByteArray.mk (Array.replicate 32 0)
+  let systemId := Trjitt.Sbpf.zeroByteArray 32
   let mintAcct : SolanaAccountInput := {
     key := mintKey, owner := splTokenProgramId, lamports := 1461600, data := mintData authKey 1000000 }
   let src : SolanaAccountInput := {
@@ -356,7 +361,7 @@ def splTokenScenarios : Array ExecScenario :=
 def genericScenarios (programId : ByteArray) : Array ExecScenario :=
   let acc : SolanaAccountInput := {
     key := keyOf 0x33, owner := programId, lamports := 5000000,
-    data := ByteArray.mk (Array.replicate 64 0), isSigner := true, isWritable := true }
+    data := Trjitt.Sbpf.zeroByteArray 64, isSigner := true, isWritable := true }
   let (in0, _) := serializeSolanaInput programId #[] ByteArray.empty
   let (in1, _) := serializeSolanaInput programId #[acc] (ByteArray.mk #[0, 1, 2, 3, 4, 5, 6, 7])
   #[{ label := "no-accounts", input := in0 },
@@ -444,8 +449,8 @@ def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (
     frames := #[]
     mem    := {
       rodata := { vaddr := roVaddr, data := loaded.rodata, writable := false }
-      stack  := { vaddr := 0x200000000, data := ByteArray.mk (Array.replicate stackSize 0), writable := true }
-      heap   := { vaddr := 0x300000000, data := ByteArray.mk (Array.replicate heapSize 0), writable := true }
+      stack  := { vaddr := 0x200000000, data := Trjitt.Sbpf.zeroByteArray stackSize, writable := true }
+      heap   := { vaddr := 0x300000000, data := Trjitt.Sbpf.zeroByteArray heapSize, writable := true }
       input  := { vaddr := 0x400000000, data := sc.input, writable := true }
     }
   }

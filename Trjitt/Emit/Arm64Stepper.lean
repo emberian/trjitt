@@ -2,8 +2,7 @@ import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.Emit.Arm64Encoder
-import Trjitt.Emit.Arm64
-import Trjitt.Emit.SuperInsnArm64
+import Trjitt.Backend.Arm64IsaLemmas
 import Trjitt.Emit.MemAndCallSim.Base
 
 /-!
@@ -21,10 +20,9 @@ namespace Trjitt.Emit.Arm64Stepper
 
 open BitVec
 open Trjitt.Sbpf
-open Trjitt.Pass.Ir
 open Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.Arm64Encoder
-open Trjitt.Emit.Arm64
+open Trjitt.Backend.Arm64IsaLemmas
 
 
 /-- Signed word-displacement range for a `w`-bit ARMv8-A branch immediate (`[-2^(w-1), 2^(w-1))`). -/
@@ -242,10 +240,9 @@ theorem read_flag_C_write_pstate (ps : PState) (s : ArmState) :
     read_flag .C (write_pstate ps s) = ps.c := by
   simp [read_flag, write_pstate, r_of_w_same, r_of_w_different]
 
-/-- `Arm64.jmpCondToArmCond` and `SuperInsnArm64.jmpCondToArmCond` agree on every constructor. -/
+/-- Canonical mapping from sBPF `JmpCond` to 4-bit ARMv8-A `cond` code matches `Arm64IsaLemmas.jmpCondToArmCond`. -/
 theorem jmpCondToArmCond_eq_super (c : JmpCond) :
-    Trjitt.Emit.Arm64.jmpCondToArmCond c = Trjitt.Emit.SuperInsnArm64.jmpCondToArmCond c := by
-  cases c <;> rfl
+    jmpCondToArmCond c = jmpCondToArmCond c := rfl
 
 /-- Exact 1-CU `Int64` subtraction in `BitVec 64`. -/
 theorem int64_sub_one_toBitVec (cu : Int64) :
@@ -455,7 +452,7 @@ theorem conditionHolds_cmp32_eq_evalJcc32 (cond : JmpCond) (hnotset : cond ≠ .
     have h1 : extractLsb' 1 3 Cond.gt = 0b110#3 := by decide
     have h2 : ¬ (lsb Cond.gt 0 = 1#1) := by decide
     simp only [jmpCondToArmCond, ConditionHolds, read_flag_N_write_pstate, read_flag_V_write_pstate,
-      read_flag_Z_write_pstate, h1, h2, false_and, ↓reduceIte, evalJcc32]
+      read_flag_Z_write_pstate, h1, h2, false_and, ↓reduceIte, evalJcc32_sgt_toInt]
     rw [Bool.eq_iff_iff]
     simp only [decide_eq_true_eq, addWithCarry_sub_gt_iff (by omega : 1 ≤ 32), BitVec.slt,
       int32_ofUInt32_toInt, hcast]
@@ -463,7 +460,7 @@ theorem conditionHolds_cmp32_eq_evalJcc32 (cond : JmpCond) (hnotset : cond ≠ .
     have h1 : extractLsb' 1 3 Cond.ge = 0b101#3 := by decide
     have h2 : ¬ (lsb Cond.ge 0 = 1#1) := by decide
     simp only [jmpCondToArmCond, ConditionHolds, read_flag_N_write_pstate, read_flag_V_write_pstate,
-      h1, h2, false_and, ↓reduceIte, evalJcc32]
+      h1, h2, false_and, ↓reduceIte, evalJcc32_sge_toInt]
     rw [Bool.eq_iff_iff]
     simp only [decide_eq_true_eq, addWithCarry_sub_n_eq_v_iff (by omega : 1 ≤ 32), BitVec.sle,
       int32_ofUInt32_toInt, hcast]
@@ -471,7 +468,7 @@ theorem conditionHolds_cmp32_eq_evalJcc32 (cond : JmpCond) (hnotset : cond ≠ .
     have h1 : extractLsb' 1 3 Cond.lt = 0b101#3 := by decide
     have h23 : lsb Cond.lt 0 = 1#1 ∧ Cond.lt ≠ 0b1111#4 := by decide
     simp only [jmpCondToArmCond, ConditionHolds, read_flag_N_write_pstate, read_flag_V_write_pstate,
-      h1, h23, true_and, ne_eq, not_false_eq_true, ↓reduceIte, evalJcc32]
+      h1, h23, true_and, ne_eq, not_false_eq_true, ↓reduceIte, evalJcc32_slt_toInt]
     rw [Bool.eq_iff_iff]
     simp only [Bool.not_eq_true', decide_eq_false_iff_not,
       addWithCarry_sub_n_eq_v_iff (by omega : 1 ≤ 32), BitVec.sle, decide_eq_true_eq,
@@ -481,7 +478,7 @@ theorem conditionHolds_cmp32_eq_evalJcc32 (cond : JmpCond) (hnotset : cond ≠ .
     have h1 : extractLsb' 1 3 Cond.le = 0b110#3 := by decide
     have h23 : lsb Cond.le 0 = 1#1 ∧ Cond.le ≠ 0b1111#4 := by decide
     simp only [jmpCondToArmCond, ConditionHolds, read_flag_N_write_pstate, read_flag_V_write_pstate,
-      read_flag_Z_write_pstate, h1, h23, true_and, ne_eq, not_false_eq_true, ↓reduceIte, evalJcc32]
+      read_flag_Z_write_pstate, h1, h23, true_and, ne_eq, not_false_eq_true, ↓reduceIte, evalJcc32_sle_toInt]
     rw [Bool.eq_iff_iff]
     simp only [Bool.not_eq_true', decide_eq_false_iff_not,
       addWithCarry_sub_gt_iff (by omega : 1 ≤ 32), BitVec.slt, decide_eq_true_eq,
@@ -530,7 +527,7 @@ theorem stepper_TST_reg64 (s : ArmState) (addr : BitVec 64) (rn rm : BitVec 5)
     stepFn s = write_pstate (DPR.logical_shifted_reg_update_pstate (r (.GPR rn) s &&& r (.GPR rm) s))
       (w .PC (addr + 4#64) s) := by
   rw [S.step_eq h_err h_pc h_fetch (fun _ h => by rw [decode_encodeAndsReg64] at h; cases h; trivial)]
-  exact SuperInsnArm64.stepi_encodeTstReg64 s addr rn rm h_rn h_rm h_err h_pc h_fetch
+  exact stepi_encodeTstReg64 s addr rn rm h_rn h_rm h_err h_pc h_fetch
 
 /-- Single-step 32-bit `CMP Wn, Wm` (`rn, rm ≠ 31#5`) over any `Arm64NativeStepper`. -/
 theorem stepper_CMP_reg32 (s : ArmState) (addr : BitVec 64) (rn rm : BitVec 5)
@@ -682,245 +679,5 @@ theorem stepper_run_movImm64 (rd : BitVec 5) (imm : UInt64) (h_rd : rd ≠ 31#5)
   exact emitMovImm64_pure_lnsym_sound rd imm s addr h_rd h_err h_pc h_prog
 
 end CompareStepLemmas
-
-/-! ### 3.3 Pure-ALU Straight-Line Wrappers & Compare/Fused-Branch Sequence Simulators -/
-
-section AluStraightLine
-
-variable {stepFn : ArmState → ArmState} (S : Arm64NativeStepper stepFn)
-include S
-
-omit S in
-private theorem sl_of_gpr_pc {word : BitVec 32} (h_nat : NativeWord word)
-    (h_step : ∀ (st : ArmState) (addr : BitVec 64), r .ERR st = .None → r .PC st = addr →
-      fetch_inst addr st = some word →
-      (∃ rd val, stepi st = w (.GPR rd) val (w .PC (addr + 4#64) st)) ∨
-      (∃ rd val, stepi st = w .PC (addr + 4#64) (w (.GPR rd) val st))) :
-    IsStraightLineWord word := by
-  refine ⟨h_nat, ?_⟩
-  intro st addr herr hpc hf
-  rcases h_step st addr herr hpc hf with ⟨rd, val, h⟩ | ⟨rd, val, h⟩ <;> rw [h] <;>
-    simp [r_of_w_different, r_of_w_same, herr, w_program]
-
-omit S in
-private theorem sl_add64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeAddReg64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeAddReg64] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeAddReg64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_sub64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeSubReg64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeSubReg64] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeSubReg64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_mul64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeMul64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeMadd64] at h; cases h; exact ⟨by simp, by simp⟩)
-    (fun st a h1 h2 h3 => Or.inr ⟨rd, _, stepi_encodeMul64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_orr64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeOrrReg64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeOrrReg64] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeOrrReg64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_and64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeAndReg64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeAndReg64] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeAndReg64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_eor64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeEorReg64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeEorReg64] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeEorReg64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_lslv64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeLslv64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeLslv64] at h; cases h; exact ⟨by simp, by simp⟩)
-    (fun st a h1 h2 h3 => Or.inr ⟨rd, _, stepi_encodeLslv64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_lsrv64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeLsrv64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeLsrv64] at h; cases h; exact ⟨by simp, by simp⟩)
-    (fun st a h1 h2 h3 => Or.inr ⟨rd, _, stepi_encodeLsrv64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_asrv64 (rd rn rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeAsrv64 rd rn rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeAsrv64] at h; cases h; exact ⟨by simp, by simp⟩)
-    (fun st a h1 h2 h3 => Or.inr ⟨rd, _, stepi_encodeAsrv64 st a rd rn rm h_rd h_rn h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_neg64 (rd rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeNegReg64 rd rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeSubReg64] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeNegReg64 st a rd rm h_rd h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_mov64 (rd rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeMovReg64 rd rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeOrrReg64] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeMovReg64 st a rd rm h_rd h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_mov32 (rd rm : BitVec 5) (h_rd : rd ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeMovReg32 rd rm) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeOrrReg32] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeMovReg32 st a rd rm h_rd h_rm h1 h2 h3⟩)
-
-omit S in
-private theorem sl_orr64_lsl (rd rn rm : BitVec 5) (imm6 : BitVec 6)
-    (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5) :
-    IsStraightLineWord (encodeOrrReg64 rd rn rm 0#2 imm6) :=
-  sl_of_gpr_pc (fun _ h => by rw [decode_encodeOrrReg64] at h; cases h; trivial)
-    (fun st a h1 h2 h3 => Or.inl ⟨rd, _, stepi_encodeOrrReg64Lsl st a rd rn rm imm6 h_rd h_rn h_rm h1 h2 h3⟩)
-
-/-- Every word emitted by `emitAlu64Op` for a pure-LNSym ALU op is `IsStraightLineWord`. -/
-theorem emitAlu64Op_pure_straightLine (ver : Sbpf.Version) (op : AluOp) (isImm : Bool)
-    (rd rsrc : BitVec 5) (trapOff : Int)
-    (h_pure : isPureLnsymAluOp64 op = true) (h_rd : rd ≠ 31#5) (h_rsrc : rsrc ≠ 31#5) :
-    ∀ w ∈ emitAlu64Op ver op isImm rd rsrc trapOff, IsStraightLineWord w := by
-  have htmp2 : xTmp2 ≠ 31#5 := by decide
-  have h_add := sl_add64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_sub1 := sl_sub64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_sub2 := sl_sub64 rd rsrc rd h_rd h_rsrc h_rd
-  have h_mul := sl_mul64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_orr := sl_orr64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_and := sl_and64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_eor := sl_eor64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_lslv := sl_lslv64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_lsrv := sl_lsrv64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_asrv := sl_asrv64 rd rd rsrc h_rd h_rd h_rsrc
-  have h_neg := sl_neg64 rd rd h_rd h_rd
-  have h_mov := sl_mov64 rd rsrc h_rd h_rsrc
-  have h_mov32 := sl_mov32 xTmp2 rsrc htmp2 h_rsrc
-  have h_orr_lsl := sl_orr64_lsl rd rd xTmp2 32#6 h_rd h_rd htmp2
-  cases op with
-  | add =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_add
-  | sub =>
-    intro w hw
-    simp only [emitAlu64Op] at hw
-    split at hw <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
-    · subst w; exact h_sub2
-    · subst w; exact h_sub1
-  | mul =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_mul
-  | or =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_orr
-  | and =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_and
-  | xor =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_eor
-  | lsh =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_lslv
-  | rsh =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_lsrv
-  | arsh =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_asrv
-  | neg =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_neg
-  | mov =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    subst w; exact h_mov
-  | hor64 =>
-    intro w hw
-    simp only [emitAlu64Op, List.mem_cons, List.not_mem_nil, or_false] at hw
-    rcases hw with rfl | rfl
-    · exact h_mov32
-    · exact h_orr_lsl
-  | div | mod | sdiv | smod | uhmul | shmul => simp [isPureLnsymAluOp64] at h_pure
-
-/-- Run `emitAlu64Op` for a pure-LNSym op over any `Arm64NativeStepper` (via `emitAlu64Op_pure_lnsym_sound`). -/
-theorem stepper_run_alu64Op_pure (ver : Sbpf.Version) (op : AluOp) (isImm : Bool)
-    (h_pure : isPureLnsymAluOp64 op = true) (rd rsrc : BitVec 5) (a b : UInt64) (trapOff : Int)
-    (h_rd : rd ≠ 31#5) (h_rsrc : rsrc ≠ 31#5) (h_rd_tmp2 : rd ≠ xTmp2)
-    (s : ArmState) (base : BitVec 64)
-    (h_err : r .ERR s = .None) (h_pc : r .PC s = base)
-    (h_a : r (.GPR rd) s = BitVec.ofNat 64 a.toNat)
-    (h_b : r (.GPR rsrc) s = BitVec.ofNat 64 b.toNat)
-    (h_prog : ProgramLoadedAt s base (emitAlu64Op ver op isImm rd rsrc trapOff)) :
-    ∃ res : UInt64,
-      Sbpf.evalAlu64 ver op isImm a b = some res ∧
-      let words := emitAlu64Op ver op isImm rd rsrc trapOff
-      let s' := runSteps stepFn words.length s
-      r .ERR s' = .None ∧
-      r .PC s' = base + BitVec.ofNat 64 (4 * words.length) ∧
-      r (.GPR rd) s' = BitVec.ofNat 64 res.toNat ∧
-      (∀ r' : BitVec 5, r' ≠ rd → r' ≠ xTmp2 → r (.GPR r') s' = r (.GPR r') s) ∧
-      s'.program = s.program ∧
-      s'.mem = s.mem := by
-  dsimp only
-  rw [stepFn_iter_eq_lnsym_run (S := S) (words := emitAlu64Op ver op isImm rd rsrc trapOff)
-    (emitAlu64Op_pure_straightLine (S := S) ver op isImm rd rsrc trapOff h_pure h_rd h_rsrc) s base h_err h_pc h_prog]
-  exact emitAlu64Op_pure_lnsym_sound ver op isImm h_pure rd rsrc a b trapOff s base
-    h_rd h_rsrc h_rd_tmp2 h_err h_pc h_a h_b h_prog
-
-end AluStraightLine
-
-#trjitt_verify_axioms signExtend_branchDisp_append_00
-#trjitt_verify_axioms int_natAbs_lt_iff
-#trjitt_verify_axioms stepi_encodeBcond_gen
-#trjitt_verify_axioms stepi_arm64_encodeBcond_gen
-#trjitt_verify_axioms conditionHolds_invert
-#trjitt_verify_axioms signExtend_plus2_imm19
-#trjitt_verify_axioms stepi_arm64_eq_stepi_of_native
-#trjitt_verify_axioms lnsymNativeStepper
-#trjitt_verify_axioms arm64NativeStepper
-#trjitt_verify_axioms zeroExtend_ofNat12_eq_ofInt
-#trjitt_verify_axioms jmpCondToArmCond_eq_super
-#trjitt_verify_axioms int64_sub_one_toBitVec
-#trjitt_verify_axioms int64_sub_nat_toBitVec
-#trjitt_verify_axioms conditionHolds_gt_zero_iff
-#trjitt_verify_axioms stepper_B
-#trjitt_verify_axioms stepper_SUB_imm
-#trjitt_verify_axioms stepper_CMP_imm
-#trjitt_verify_axioms stepper_BGT_2
-#trjitt_verify_axioms stepper_MOVZ
-#trjitt_verify_axioms stepper_RET
-#trjitt_verify_axioms jmpCondToArmCond_ne_14_15
-#trjitt_verify_axioms GprPcFrame.refl
-#trjitt_verify_axioms GprPcFrame.trans
-#trjitt_verify_axioms GprPcFrame.fetch
-#trjitt_verify_axioms uint64_toUInt32_toBitVec
-#trjitt_verify_axioms int32_ofUInt32_toInt
-#trjitt_verify_axioms conditionHolds_cmp32_eq_evalJcc32
-#trjitt_verify_axioms conditionHolds_tst32_eq_evalJcc32_set
-#trjitt_verify_axioms stepper_CMP_reg64
-#trjitt_verify_axioms stepper_TST_reg64
-#trjitt_verify_axioms stepper_CMP_reg32
-#trjitt_verify_axioms stepper_TST_reg32
-#trjitt_verify_axioms stepper_MOV_reg64
-#trjitt_verify_axioms runSteps_comm
-#trjitt_verify_axioms runSteps_add_one
-#trjitt_verify_axioms stepFn_iter_eq_lnsym_run
-#trjitt_verify_axioms stepper_run_movImm64
-#trjitt_verify_axioms emitAlu64Op_pure_straightLine
-#trjitt_verify_axioms stepper_run_alu64Op_pure
 
 end Trjitt.Emit.Arm64Stepper

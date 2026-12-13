@@ -1,0 +1,590 @@
+import Trjitt.AxiomGate
+import Trjitt.FastByteSlab
+import Trjitt.Sbpf
+
+/-!
+# Verified `v0..v2` Dual-Registry `CALL_IMM` Resolver (`Trjitt.LegacyRegistry`)
+
+Replaces unverified host-side `.text` bytecode mutation (`translate_text` in `solana-sbpf`)
+with a kernel-verified, zero-allocation Lean resolver for sBPF `v0..v2` `CALL_IMM` (`0x85`)
+instructions:
+
+1. **Flat Unboxed `UInt32` LE Registry Tables (Zero Heap Allocation):**
+   - `syscallKeys : ByteArray` — `4 * numSyscalls` bytes of registered loader syscall `u32` keys.
+   - `funcKeysAndPcs : ByteArray` — `8 * numFuncs` bytes of `(key : u32, targetPc : u32)` LE pairs
+     from the executable's function registry.
+   - Detects sorted tables in one linear pass and switches automatically to `O(log N)` binary
+     search via 1-instruction `FastByteSlab.baReadU32LE` (with exact linear fallback if unsorted).
+2. **Exact Agave `v0..v2` Precedence & `LDDW` 2nd-Slot Safety:**
+   - sBPF `v3` (`ver.staticSyscalls = true`): `O(1)` identity (`resolveLegacyCalls_staticSyscalls_id`).
+   - sBPF `v0..v2`: walks `pc = 0 .. text.size / 8`, advancing by `pc + 2` on `0x18` (`LDDW`)
+     whenever `!ver.disableLddw` so 64-bit immediate upper words are NEVER inspected or mutated.
+   - On `0x85` (`CALL_IMM`):
+     1. `syscallKeys` first -> `src := 0` (`regs &&& 0x0F`), preserving `imm = key`.
+     2. Else `funcKeysAndPcs` -> `src := 1` (`(regs &&& 0x0F) ||| 0x10`) and LE `imm := targetPc - pc - 1`
+        when fitting `Int32`.
+     3. Else (unresolved) -> `src := 0`, preserving `imm = key` so runtime syscall dispatch reports
+        `UnsupportedInstruction`.
+3. **Kernel-Verified Theorems (`#trjitt_verify_axioms`-gated):**
+   - `resolveLegacyCalls_staticSyscalls_id` (`ver == .v3 → out = text`)
+   - `resolveLegacyCalls_size` (`out.size = text.size`)
+   - `resolveLegacyCalls_lddw_slot2_invariant` (all 8 bytes of every `LDDW` 2nd slot are untouched)
+   - `resolveLegacyCallsGo_preserves_opcodes` (no opcode byte at `8 * s` is ever modified)
+   - `resolveLegacyCallsGo_syscall_precedence` & `resolveLegacyCallsGo_internal_call`
+   - `bsearchSyscallKeys_sound` & `bsearchFuncTarget_sound`
+
+Strictly `[propext, Classical.choice, Quot.sound]`; ZERO `sorry`, ZERO `bv_decide`,
+ZERO `native_decide`.
+-/
+
+namespace Trjitt.LegacyRegistry
+
+open Trjitt.Sbpf
+open Trjitt.FastByteSlab
+
+/-! ## 1. Unboxed Flat `UInt32` LE Table Lookups (`O(log N)` Sorted / `O(N)` Unsorted) -/
+
+/-- Check in one linear pass whether `syscallKeys` (`4`-byte LE `UInt32` entries) is non-decreasing. -/
+def isSortedSyscallKeys (keys : ByteArray) : Bool :=
+  let n := keys.size / 4
+  if n ≤ 1 then true
+  else
+    let rec go : Nat → Nat → UInt32 → Bool
+      | 0, _, _ => true
+      | rem + 1, i, prev =>
+        let cur := baReadU32LE keys (4 * i)
+        if cur < prev then false
+        else go rem (i + 1) cur
+    go (n - 1) 1 (baReadU32LE keys 0)
+
+/-- Check in one linear pass whether `funcKeysAndPcs` (`8`-byte `(key, targetPc)` LE pairs)
+    is sorted in non-decreasing order of `key`. -/
+def isSortedFuncPairs (pairs : ByteArray) : Bool :=
+  let n := pairs.size / 8
+  if n ≤ 1 then true
+  else
+    let rec go : Nat → Nat → UInt32 → Bool
+      | 0, _, _ => true
+      | rem + 1, i, prev =>
+        let cur := baReadU32LE pairs (8 * i)
+        if cur < prev then false
+        else go rem (i + 1) cur
+    go (n - 1) 1 (baReadU32LE pairs 0)
+
+/-- Structurally-recursive binary search over sorted flat `UInt32` LE `syscallKeys`. -/
+def bsearchSyscallKeysGo (keys : ByteArray) (key : UInt32) : Nat → Nat → Nat → Bool
+  | 0, _, _ => false
+  | fuel + 1, lo, hi =>
+    if lo ≥ hi then false
+    else
+      let mid := lo + (hi - lo) / 2
+      let k := baReadU32LE keys (4 * mid)
+      if k == key then true
+      else if k < key then bsearchSyscallKeysGo keys key fuel (mid + 1) hi
+      else bsearchSyscallKeysGo keys key fuel lo mid
+
+@[inline] def bsearchSyscallKeys (keys : ByteArray) (key : UInt32) : Bool :=
+  let n := keys.size / 4
+  bsearchSyscallKeysGo keys key n 0 n
+
+/-- Linear scan fallback over unsorted flat `UInt32` LE `syscallKeys`. -/
+def linearSyscallKeysGo (keys : ByteArray) (key : UInt32) : Nat → Nat → Bool
+  | 0, _ => false
+  | rem + 1, i =>
+    if baReadU32LE keys (4 * i) == key then true
+    else linearSyscallKeysGo keys key rem (i + 1)
+
+@[inline] def hasSyscallKey (keys : ByteArray) (sorted : Bool) (key : UInt32) : Bool :=
+  if sorted then bsearchSyscallKeys keys key
+  else linearSyscallKeysGo keys key (keys.size / 4) 0
+
+/-- Structurally-recursive binary search over sorted flat `(key : u32, targetPc : u32)` LE pairs. -/
+def bsearchFuncTargetGo (pairs : ByteArray) (key : UInt32) : Nat → Nat → Nat → Option UInt32
+  | 0, _, _ => none
+  | fuel + 1, lo, hi =>
+    if lo ≥ hi then none
+    else
+      let mid := lo + (hi - lo) / 2
+      let k := baReadU32LE pairs (8 * mid)
+      if k == key then some (baReadU32LE pairs (8 * mid + 4))
+      else if k < key then bsearchFuncTargetGo pairs key fuel (mid + 1) hi
+      else bsearchFuncTargetGo pairs key fuel lo mid
+
+@[inline] def bsearchFuncTarget (pairs : ByteArray) (key : UInt32) : Option UInt32 :=
+  let n := pairs.size / 8
+  bsearchFuncTargetGo pairs key n 0 n
+
+/-- Linear scan fallback over unsorted flat `(key : u32, targetPc : u32)` LE pairs. -/
+def linearFuncTargetGo (pairs : ByteArray) (key : UInt32) : Nat → Nat → Option UInt32
+  | 0, _ => none
+  | rem + 1, i =>
+    if baReadU32LE pairs (8 * i) == key then some (baReadU32LE pairs (8 * i + 4))
+    else linearFuncTargetGo pairs key rem (i + 1)
+
+@[inline] def lookupFuncTarget (pairs : ByteArray) (sorted : Bool) (key : UInt32) : Option UInt32 :=
+  if sorted then bsearchFuncTarget pairs key
+  else linearFuncTargetGo pairs key (pairs.size / 8) 0
+
+/-- Soundness of binary search on `syscallKeys`: any `true` result witnesses an exact in-bounds entry. -/
+theorem bsearchSyscallKeysGo_sound (keys : ByteArray) (key : UInt32) :
+    ∀ fuel lo hi, hi ≤ keys.size / 4 →
+      bsearchSyscallKeysGo keys key fuel lo hi = true →
+      ∃ i, i < keys.size / 4 ∧ baReadU32LE keys (4 * i) = key
+  | 0, _, _, _, h => by cases h
+  | fuel + 1, lo, hi, hhi, h => by
+    unfold bsearchSyscallKeysGo at h
+    by_cases hge : lo ≥ hi
+    · simp only [hge, ↓reduceIte] at h; cases h
+    · simp only [hge, ↓reduceIte] at h
+      let mid := lo + (hi - lo) / 2
+      have hmidLt : mid < keys.size / 4 := by omega
+      by_cases heq : (baReadU32LE keys (4 * mid) == key) = true
+      · exact ⟨mid, hmidLt, beq_iff_eq.mp heq⟩
+      · change (if (baReadU32LE keys (4 * mid) == key) = true then true
+                else if baReadU32LE keys (4 * mid) < key then
+                  bsearchSyscallKeysGo keys key fuel (mid + 1) hi
+                else bsearchSyscallKeysGo keys key fuel lo mid) = true at h
+        simp only [heq, Bool.false_eq_true, ↓reduceIte] at h
+        split at h
+        · exact bsearchSyscallKeysGo_sound keys key fuel (mid + 1) hi hhi h
+        · exact bsearchSyscallKeysGo_sound keys key fuel lo mid (by omega) h
+
+theorem bsearchSyscallKeys_sound (keys : ByteArray) (key : UInt32)
+    (h : bsearchSyscallKeys keys key = true) :
+    ∃ i, i < keys.size / 4 ∧ baReadU32LE keys (4 * i) = key :=
+  bsearchSyscallKeysGo_sound keys key (keys.size / 4) 0 (keys.size / 4) (Nat.le_refl _) h
+
+/-- Soundness of binary search on `funcKeysAndPcs`: any `some tgt` witnesses an exact in-bounds pair. -/
+theorem bsearchFuncTargetGo_sound (pairs : ByteArray) (key tgt : UInt32) :
+    ∀ fuel lo hi, hi ≤ pairs.size / 8 →
+      bsearchFuncTargetGo pairs key fuel lo hi = some tgt →
+      ∃ i, i < pairs.size / 8 ∧
+        baReadU32LE pairs (8 * i) = key ∧ baReadU32LE pairs (8 * i + 4) = tgt
+  | 0, _, _, _, h => by cases h
+  | fuel + 1, lo, hi, hhi, h => by
+    unfold bsearchFuncTargetGo at h
+    by_cases hge : lo ≥ hi
+    · simp only [hge, ↓reduceIte] at h; cases h
+    · simp only [hge, ↓reduceIte] at h
+      let mid := lo + (hi - lo) / 2
+      have hmidLt : mid < pairs.size / 8 := by omega
+      change (if (baReadU32LE pairs (8 * mid) == key) = true then
+                some (baReadU32LE pairs (8 * mid + 4))
+              else if baReadU32LE pairs (8 * mid) < key then
+                bsearchFuncTargetGo pairs key fuel (mid + 1) hi
+              else bsearchFuncTargetGo pairs key fuel lo mid) = some tgt at h
+      by_cases heq : (baReadU32LE pairs (8 * mid) == key) = true
+      · simp only [heq, ↓reduceIte] at h
+        injection h with ht
+        exact ⟨mid, hmidLt, beq_iff_eq.mp heq, ht⟩
+      · simp only [heq, Bool.false_eq_true, ↓reduceIte] at h
+        split at h
+        · exact bsearchFuncTargetGo_sound pairs key tgt fuel (mid + 1) hi hhi h
+        · exact bsearchFuncTargetGo_sound pairs key tgt fuel lo mid (by omega) h
+
+theorem bsearchFuncTarget_sound (pairs : ByteArray) (key tgt : UInt32)
+    (h : bsearchFuncTarget pairs key = some tgt) :
+    ∃ i, i < pairs.size / 8 ∧
+      baReadU32LE pairs (8 * i) = key ∧ baReadU32LE pairs (8 * i + 4) = tgt :=
+  bsearchFuncTargetGo_sound pairs key tgt (pairs.size / 8) 0 (pairs.size / 8) (Nat.le_refl _) h
+
+/-! ## 2. Verified `v0..v2` `CALL_IMM` Dual-Registry Resolution Kernel -/
+
+/-- Compute signed 32-bit PC-relative call immediate `targetPc - pc - 1` when it fits `Int32`. -/
+@[inline] def computeCallRelImm (pc targetPc : Nat) : Option UInt32 :=
+  let rel : Int := (targetPc : Int) - (pc : Int) - 1
+  if -2147483648 ≤ rel && rel ≤ 2147483647 then
+    some (Int32.ofInt rel).toUInt32
+  else
+    none
+
+/-- Patch a single `0x85` (`CALL_IMM`) instruction slot at byte offset `off = pc * 8` according to
+    Agave's exact `v0..v2` precedence:
+    1. `syscallKeys` first -> `src := 0` (`regs &&& 0x0F`), keeping `imm = key`.
+    2. Else `funcKeysAndPcs` -> `src := 1` (`(regs &&& 0x0F) ||| 0x10`) and `imm := targetPc - pc - 1`
+       when fitting `Int32`.
+    3. Else -> `src := 0` (`regs &&& 0x0F`), preserving `imm = key` (runtime `UnsupportedInstruction`). -/
+@[inline] def patchLegacyCallSlot (syscallKeys : ByteArray) (sysSorted : Bool)
+    (funcKeysAndPcs : ByteArray) (funcSorted : Bool) (pc : Nat) (buf : ByteArray) : ByteArray :=
+  let off := pc * 8
+  let regs := buf.get! (off + 1)
+  let key := baReadU32LE buf (off + 4)
+  if hasSyscallKey syscallKeys sysSorted key then
+    let cleared := regs &&& 0x0F
+    if cleared == regs then buf else buf.set! (off + 1) cleared
+  else
+    match lookupFuncTarget funcKeysAndPcs funcSorted key with
+    | some targetPc =>
+      match computeCallRelImm pc targetPc.toNat with
+      | some rel =>
+        let b1 := buf.set! (off + 1) ((regs &&& 0x0F) ||| 0x10)
+        baWriteU32LE b1 (off + 4) rel
+      | none =>
+        let cleared := regs &&& 0x0F
+        if cleared == regs then buf else buf.set! (off + 1) cleared
+    | none =>
+      let cleared := regs &&& 0x0F
+      if cleared == regs then buf else buf.set! (off + 1) cleared
+
+/-- Structurally-recursive `LDDW`-safe loop over `pc = 0 .. slots - 1` resolving `v0..v2` `CALL_IMM`. -/
+def resolveLegacyCallsGo (disableLddw : Bool) (syscallKeys : ByteArray) (sysSorted : Bool)
+    (funcKeysAndPcs : ByteArray) (funcSorted : Bool) (slots : Nat) :
+    Nat → Nat → ByteArray → ByteArray
+  | 0, _, buf => buf
+  | rem + 1, pc, buf =>
+    if pc ≥ slots then
+      buf
+    else
+      let off := pc * 8
+      if off + 8 ≤ buf.size then
+        let opc := buf.get! off
+        if opc == 0x18 && !disableLddw then
+          -- 16-byte LDDW: advance by `pc + 2` without touching slot `pc + 1`!
+          match rem with
+          | 0 => buf
+          | rem' + 1 =>
+            resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+              slots rem' (pc + 2) buf
+        else if opc == 0x85 then
+          let buf' := patchLegacyCallSlot syscallKeys sysSorted funcKeysAndPcs funcSorted pc buf
+          resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+            slots rem (pc + 1) buf'
+        else
+          resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+            slots rem (pc + 1) buf
+      else
+        resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+          slots rem (pc + 1) buf
+
+/-- **Verified `v0..v2` Dual-Registry `CALL_IMM` Resolver (`resolveLegacyCalls`):**
+    - On sBPF `v3` (`ver.staticSyscalls = true`): returns `text` identically in `O(1)` (`0` copies).
+    - On sBPF `v0..v2`: walks `pc = 0 .. text.size / 8`, skipping `LDDW` (`0x18`) 2nd slots when
+      `!ver.disableLddw`, resolving every `0x85` (`CALL_IMM`) with Agave's exact precedence. -/
+def resolveLegacyCalls (ver : Version) (syscallKeys : ByteArray) (funcKeysAndPcs : ByteArray)
+    (text : ByteArray) : ByteArray :=
+  if ver.staticSyscalls then
+    text
+  else
+    let slots := text.size / 8
+    let sysSorted := isSortedSyscallKeys syscallKeys
+    let funcSorted := isSortedFuncPairs funcKeysAndPcs
+    resolveLegacyCallsGo ver.disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+      slots slots 0 text
+
+/-! ## 3. Kernel-Verified Invariance & Precedence Proofs -/
+
+private theorem ba_get!_set!_self_lr (b : ByteArray) (i : Nat) (v : UInt8) (hi : i < b.size) :
+    (b.set! i v).get! i = v := by
+  change (b.data.setIfInBounds i v)[i]! = v
+  simp [Array.setIfInBounds, hi]
+
+private theorem ba_get!_set!_ne_lr (b : ByteArray) (i j : Nat) (v : UInt8) (hne : i ≠ j) :
+    (b.set! i v).get! j = b.get! j := by
+  change (b.data.setIfInBounds i v)[j]! = b.data[j]!
+  by_cases hi : i < b.size
+  · by_cases hj : j < b.size
+    · simp [Array.setIfInBounds, hi, hj, hne]
+    · have hsz : (b.data.setIfInBounds i v).size = b.data.size := Array.size_setIfInBounds
+      have hj' : ¬ j < (b.data.setIfInBounds i v).size := by rw [hsz]; exact hj
+      rw [getElem!_neg _ j hj', getElem!_neg _ j hj]
+  · simp [Array.setIfInBounds, hi]
+
+theorem patchLegacyCallSlot_size (syscallKeys : ByteArray) (sysSorted : Bool)
+    (funcKeysAndPcs : ByteArray) (funcSorted : Bool) (pc : Nat) (buf : ByteArray) :
+    (patchLegacyCallSlot syscallKeys sysSorted funcKeysAndPcs funcSorted pc buf).size = buf.size := by
+  unfold patchLegacyCallSlot
+  dsimp only
+  split
+  · split <;> simp [ByteArray.size_set!]
+  · split
+    · split
+      · simp [baWriteU32LE_size, ByteArray.size_set!]
+      · split <;> simp [ByteArray.size_set!]
+    · split <;> simp [ByteArray.size_set!]
+
+theorem patchLegacyCallSlot_get!_out (syscallKeys : ByteArray) (sysSorted : Bool)
+    (funcKeysAndPcs : ByteArray) (funcSorted : Bool) (pc j : Nat) (buf : ByteArray)
+    (hout : j ≠ pc * 8 + 1 ∧ (j < pc * 8 + 4 ∨ pc * 8 + 8 ≤ j)) :
+    (patchLegacyCallSlot syscallKeys sysSorted funcKeysAndPcs funcSorted pc buf).get! j =
+      buf.get! j := by
+  unfold patchLegacyCallSlot
+  dsimp only
+  split
+  · split
+    · rfl
+    · exact ba_get!_set!_ne_lr _ _ _ _ hout.1.symm
+  · split
+    · split
+      · rw [baWriteU32LE_get!_out _ (pc * 8 + 4) j _ hout.2,
+            ba_get!_set!_ne_lr _ _ _ _ hout.1.symm]
+      · split
+        · rfl
+        · exact ba_get!_set!_ne_lr _ _ _ _ hout.1.symm
+    · split
+      · rfl
+      · exact ba_get!_set!_ne_lr _ _ _ _ hout.1.symm
+
+/-- Universal buffer-size preservation for `resolveLegacyCallsGo`. -/
+theorem resolveLegacyCallsGo_size (disableLddw : Bool) (syscallKeys : ByteArray) (sysSorted : Bool)
+    (funcKeysAndPcs : ByteArray) (funcSorted : Bool) (slots : Nat) :
+    ∀ rem pc buf,
+      (resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots rem pc buf).size = buf.size := by
+  intro rem
+  induction rem using Nat.strongRecOn with
+  | ind rem ih =>
+    intro pc buf
+    cases rem with
+    | zero => rfl
+    | succ r =>
+      unfold resolveLegacyCallsGo
+      dsimp only
+      split
+      · rfl
+      · split
+        · split
+          · cases r with
+            | zero => rfl
+            | succ r' => exact ih r' (by omega) (pc + 2) buf
+          · split
+            · rw [ih r (by omega) (pc + 1), patchLegacyCallSlot_size]
+            · exact ih r (by omega) (pc + 1) buf
+        · exact ih r (by omega) (pc + 1) buf
+
+/-- **Universal `.text` Buffer-Size Preservation (`resolveLegacyCalls_size`):**
+    Resolving `v0..v2` calls NEVER changes `.text` byte length or 8-byte alignment. -/
+theorem resolveLegacyCalls_size (ver : Version) (syscallKeys funcKeysAndPcs text : ByteArray) :
+    (resolveLegacyCalls ver syscallKeys funcKeysAndPcs text).size = text.size := by
+  unfold resolveLegacyCalls
+  split
+  · rfl
+  · exact resolveLegacyCallsGo_size _ _ _ _ _ _ _ _ _
+
+/-- **sBPF `v3` Static-Syscalls Identity Theorem (`resolveLegacyCalls_staticSyscalls_id`):**
+    Whenever `ver == .v3`, `resolveLegacyCalls` returns `text` identically without touching a byte! -/
+theorem resolveLegacyCalls_staticSyscalls_id (ver : Version)
+    (syscallKeys funcKeysAndPcs text : ByteArray) (hv3 : ver == .v3) :
+    resolveLegacyCalls ver syscallKeys funcKeysAndPcs text = text := by
+  cases ver with
+  | v3 => rfl
+  | v0 | v1 | v2 => exact Bool.noConfusion hv3
+
+/-- `resolveLegacyCallsGo` NEVER mutates any byte strictly before `pc * 8`. -/
+theorem resolveLegacyCallsGo_preserves_before (disableLddw : Bool) (syscallKeys : ByteArray)
+    (sysSorted : Bool) (funcKeysAndPcs : ByteArray) (funcSorted : Bool) (slots : Nat) :
+    ∀ rem pc buf j, j < pc * 8 →
+      (resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots rem pc buf).get! j = buf.get! j := by
+  intro rem
+  induction rem using Nat.strongRecOn with
+  | ind rem ih =>
+    intro pc buf j hj
+    cases rem with
+    | zero => rfl
+    | succ r =>
+      unfold resolveLegacyCallsGo
+      dsimp only
+      split
+      · rfl
+      · split
+        · split
+          · cases r with
+            | zero => rfl
+            | succ r' => exact ih r' (by omega) (pc + 2) buf j (by omega)
+          · split
+            · rw [ih r (by omega) (pc + 1) _ j (by omega),
+                  patchLegacyCallSlot_get!_out _ _ _ _ pc j buf ⟨by omega, Or.inl (by omega)⟩]
+            · exact ih r (by omega) (pc + 1) buf j (by omega)
+        · exact ih r (by omega) (pc + 1) buf j (by omega)
+
+/-- **`LDDW` 2nd-Slot Byte-Invariance Theorem (`resolveLegacyCalls_lddw_slot2_invariant`):**
+    Whenever `!ver.disableLddw` (sBPF `v0`/`v1`), `pc < slots`, `pc * 8 + 8 ≤ buf.size`, and
+    slot `pc` is `LDDW` (`buf.get! (pc * 8) == 0x18`), `resolveLegacyCallsGo` skips directly
+    to `pc + 2` and leaves EVERY single byte `j` of slot `pc + 1` (`(pc + 1) * 8 ≤ j < (pc + 2) * 8`)
+    — even if slot `pc + 1` starts with `0x85` — 100% bit-for-bit unchanged! -/
+theorem resolveLegacyCalls_lddw_slot2_invariant (ver : Version)
+    (syscallKeys : ByteArray) (sysSorted : Bool)
+    (funcKeysAndPcs : ByteArray) (funcSorted : Bool)
+    (slots rem' pc : Nat) (buf : ByteArray)
+    (hlddwEnabled : ver.disableLddw = false)
+    (hpc : pc < slots)
+    (hbounds : pc * 8 + 8 ≤ buf.size)
+    (hisLddw : buf.get! (pc * 8) == 0x18) :
+    resolveLegacyCallsGo ver.disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+      slots (rem' + 2) pc buf =
+      resolveLegacyCallsGo ver.disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots rem' (pc + 2) buf ∧
+    ∀ j, (pc + 1) * 8 ≤ j → j < (pc + 2) * 8 →
+      (resolveLegacyCallsGo ver.disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots (rem' + 2) pc buf).get! j = buf.get! j := by
+  have hnge : ¬ (pc ≥ slots) := by omega
+  have hcond : (buf.get! (pc * 8) == 0x18 && !ver.disableLddw) = true := by
+    simp [hisLddw, hlddwEnabled]
+  have hstep :
+      resolveLegacyCallsGo ver.disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots (rem' + 2) pc buf =
+      resolveLegacyCallsGo ver.disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots rem' (pc + 2) buf := by
+    rw [resolveLegacyCallsGo]
+    simp only [hnge, hbounds, hcond, ↓reduceIte]
+  refine ⟨hstep, fun j _ hjhi => ?_⟩
+  rw [hstep]
+  exact resolveLegacyCallsGo_preserves_before ver.disableLddw syscallKeys sysSorted
+    funcKeysAndPcs funcSorted slots rem' (pc + 2) buf j hjhi
+
+/-- `resolveLegacyCallsGo` NEVER modifies any instruction opcode byte (`j = s * 8`). -/
+theorem resolveLegacyCallsGo_preserves_opcodes (disableLddw : Bool) (syscallKeys : ByteArray)
+    (sysSorted : Bool) (funcKeysAndPcs : ByteArray) (funcSorted : Bool) (slots : Nat) :
+    ∀ rem pc buf s,
+      (resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots rem pc buf).get! (s * 8) = buf.get! (s * 8) := by
+  intro rem
+  induction rem using Nat.strongRecOn with
+  | ind rem ih =>
+    intro pc buf s
+    cases rem with
+    | zero => rfl
+    | succ r =>
+      unfold resolveLegacyCallsGo
+      dsimp only
+      split
+      · rfl
+      · split
+        · split
+          · cases r with
+            | zero => rfl
+            | succ r' => exact ih r' (by omega) (pc + 2) buf s
+          · split
+            · rw [ih r (by omega) (pc + 1) _ s,
+                  patchLegacyCallSlot_get!_out _ _ _ _ pc (s * 8) buf
+                    ⟨by omega, by by_cases h : s ≤ pc <;> omega⟩]
+            · exact ih r (by omega) (pc + 1) buf s
+        · exact ih r (by omega) (pc + 1) buf s
+
+/-- **Agave Syscall-First Precedence Theorem (`resolveLegacyCallsGo_syscall_precedence`):**
+    If slot `pc` is `CALL_IMM` (`0x85`) and its key is registered in `syscallKeys`, then
+    regardless of `funcKeysAndPcs`, `resolveLegacyCallsGo` forces `src := 0` (`regs &&& 0x0F`)
+    and preserves its 32-bit LE `imm` syscall hash verbatim. -/
+theorem resolveLegacyCallsGo_syscall_precedence (disableLddw : Bool) (syscallKeys : ByteArray)
+    (sysSorted : Bool) (funcKeysAndPcs : ByteArray) (funcSorted : Bool)
+    (slots rem pc : Nat) (buf : ByteArray)
+    (hpc : pc < slots) (hbounds : pc * 8 + 8 ≤ buf.size)
+    (hopc : buf.get! (pc * 8) = 0x85)
+    (hsys : hasSyscallKey syscallKeys sysSorted (baReadU32LE buf (pc * 8 + 4)) = true) :
+    let out := resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+      slots (rem + 1) pc buf
+    out.get! (pc * 8 + 1) = (buf.get! (pc * 8 + 1) &&& 0x0F) ∧
+    baReadU32LE out (pc * 8 + 4) = baReadU32LE buf (pc * 8 + 4) := by
+  intro out
+  have hnge : ¬ (pc ≥ slots) := by omega
+  have hnotLddw : (buf.get! (pc * 8) == 0x18 && !disableLddw) = false := by
+    rw [hopc]; cases disableLddw <;> rfl
+  have hisCall : (buf.get! (pc * 8) == 0x85) = true := by rw [hopc]; decide
+  have houtEq : out =
+      resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots rem (pc + 1)
+        (patchLegacyCallSlot syscallKeys sysSorted funcKeysAndPcs funcSorted pc buf) := by
+    dsimp only [out]
+    conv => lhs; unfold resolveLegacyCallsGo
+    simp only [hnge, hbounds, hnotLddw, hisCall, Bool.false_eq_true, ↓reduceIte]
+  have hpatch : patchLegacyCallSlot syscallKeys sysSorted funcKeysAndPcs funcSorted pc buf =
+      if (buf.get! (pc * 8 + 1) &&& 0x0F) == buf.get! (pc * 8 + 1) then buf
+      else buf.set! (pc * 8 + 1) (buf.get! (pc * 8 + 1) &&& 0x0F) := by
+    unfold patchLegacyCallSlot
+    simp only [hsys, ↓reduceIte]
+  have hszOut : out.size = buf.size :=
+    resolveLegacyCallsGo_size _ _ _ _ _ _ _ _ _
+  have hszPatch : (patchLegacyCallSlot syscallKeys sysSorted funcKeysAndPcs funcSorted pc buf).size = buf.size :=
+    patchLegacyCallSlot_size _ _ _ _ _ _
+  constructor
+  · rw [houtEq, resolveLegacyCallsGo_preserves_before _ _ _ _ _ _ rem (pc + 1) _ (pc * 8 + 1) (by omega),
+        hpatch]
+    split
+    · rename_i heq; exact (beq_iff_eq.mp heq).symm
+    · exact ba_get!_set!_self_lr buf (pc * 8 + 1) _ (by omega)
+  · unfold baReadU32LE
+    have h4 : pc * 8 + 4 + 4 ≤ buf.size := by omega
+    rw [hszOut]
+    simp only [h4, ↓reduceIte]
+    have hgetImm : ∀ k, k < 4 → out.get! (pc * 8 + 4 + k) = buf.get! (pc * 8 + 4 + k) := by
+      intro k hk
+      rw [houtEq, resolveLegacyCallsGo_preserves_before _ _ _ _ _ _ rem (pc + 1) _ (pc * 8 + 4 + k) (by omega),
+          hpatch]
+      split
+      · rfl
+      · exact ba_get!_set!_ne_lr buf (pc * 8 + 1) (pc * 8 + 4 + k) _ (by omega)
+    have g0 := hgetImm 0 (by omega); simp only [Nat.add_zero] at g0
+    have g1 := hgetImm 1 (by omega)
+    have g2 := hgetImm 2 (by omega)
+    have g3 := hgetImm 3 (by omega)
+    rw [g0, g1, g2, g3]
+
+/-- **Internal Function-Registry Resolution Theorem (`resolveLegacyCallsGo_internal_call`):**
+    If slot `pc` is `CALL_IMM` (`0x85`), its key is NOT in `syscallKeys`, and `funcKeysAndPcs`
+    maps `key ↦ targetPc` with `computeCallRelImm pc targetPc = some rel`, then
+    `resolveLegacyCallsGo` sets `src := 1` (`(regs &&& 0x0F) ||| 0x10`) and writes `imm := rel`. -/
+theorem resolveLegacyCallsGo_internal_call (disableLddw : Bool) (syscallKeys : ByteArray)
+    (sysSorted : Bool) (funcKeysAndPcs : ByteArray) (funcSorted : Bool)
+    (slots rem pc : Nat) (buf : ByteArray) (targetPc rel : UInt32)
+    (hpc : pc < slots) (hbounds : pc * 8 + 8 ≤ buf.size)
+    (hopc : buf.get! (pc * 8) = 0x85)
+    (hnosys : hasSyscallKey syscallKeys sysSorted (baReadU32LE buf (pc * 8 + 4)) = false)
+    (hfunc : lookupFuncTarget funcKeysAndPcs funcSorted (baReadU32LE buf (pc * 8 + 4)) = some targetPc)
+    (hrel : computeCallRelImm pc targetPc.toNat = some rel) :
+    let out := resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+      slots (rem + 1) pc buf
+    out.get! (pc * 8 + 1) = ((buf.get! (pc * 8 + 1) &&& 0x0F) ||| 0x10) ∧
+    baReadU32LE out (pc * 8 + 4) = rel := by
+  intro out
+  have hnge : ¬ (pc ≥ slots) := by omega
+  have hnotLddw : (buf.get! (pc * 8) == 0x18 && !disableLddw) = false := by
+    rw [hopc]; cases disableLddw <;> rfl
+  have hisCall : (buf.get! (pc * 8) == 0x85) = true := by rw [hopc]; decide
+  have houtEq : out =
+      resolveLegacyCallsGo disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
+        slots rem (pc + 1)
+        (patchLegacyCallSlot syscallKeys sysSorted funcKeysAndPcs funcSorted pc buf) := by
+    dsimp only [out]
+    conv => lhs; unfold resolveLegacyCallsGo
+    simp only [hnge, hbounds, hnotLddw, hisCall, Bool.false_eq_true, ↓reduceIte]
+  let b1 := buf.set! (pc * 8 + 1) ((buf.get! (pc * 8 + 1) &&& 0x0F) ||| 0x10)
+  have hpatch : patchLegacyCallSlot syscallKeys sysSorted funcKeysAndPcs funcSorted pc buf =
+      baWriteU32LE b1 (pc * 8 + 4) rel := by
+    unfold patchLegacyCallSlot
+    simp only [hnosys, Bool.false_eq_true, ↓reduceIte, hfunc, hrel, b1]
+  have hb1Sz : b1.size = buf.size := ByteArray.size_set! _ _ _
+  have hszOut : out.size = buf.size := resolveLegacyCallsGo_size _ _ _ _ _ _ _ _ _
+  constructor
+  · rw [houtEq, resolveLegacyCallsGo_preserves_before _ _ _ _ _ _ rem (pc + 1) _ (pc * 8 + 1) (by omega),
+        hpatch, baWriteU32LE_get!_out b1 (pc * 8 + 4) (pc * 8 + 1) rel (Or.inl (by omega))]
+    exact ba_get!_set!_self_lr buf (pc * 8 + 1) _ (by omega)
+  · have hreadEq : baReadU32LE out (pc * 8 + 4) =
+        baReadU32LE (baWriteU32LE b1 (pc * 8 + 4) rel) (pc * 8 + 4) := by
+      unfold baReadU32LE
+      have h4 : pc * 8 + 4 + 4 ≤ buf.size := by omega
+      rw [hszOut, baWriteU32LE_size, hb1Sz]
+      simp only [h4, ↓reduceIte]
+      have hget : ∀ k, k < 4 →
+          out.get! (pc * 8 + 4 + k) = (baWriteU32LE b1 (pc * 8 + 4) rel).get! (pc * 8 + 4 + k) := by
+        intro k hk
+        rw [houtEq, resolveLegacyCallsGo_preserves_before _ _ _ _ _ _ rem (pc + 1) _ (pc * 8 + 4 + k) (by omega),
+            hpatch]
+      have g0 := hget 0 (by omega); simp only [Nat.add_zero] at g0
+      have g1 := hget 1 (by omega)
+      have g2 := hget 2 (by omega)
+      have g3 := hget 3 (by omega)
+      rw [g0, g1, g2, g3]
+    rw [hreadEq]
+    exact baReadU32LE_write_self b1 (pc * 8 + 4) rel (by omega)
+
+#trjitt_verify_axioms bsearchSyscallKeys_sound
+#trjitt_verify_axioms bsearchFuncTarget_sound
+#trjitt_verify_axioms resolveLegacyCalls_size
+#trjitt_verify_axioms resolveLegacyCalls_staticSyscalls_id
+#trjitt_verify_axioms resolveLegacyCalls_lddw_slot2_invariant
+#trjitt_verify_axioms resolveLegacyCallsGo_preserves_before
+#trjitt_verify_axioms resolveLegacyCallsGo_preserves_opcodes
+#trjitt_verify_axioms resolveLegacyCallsGo_syscall_precedence
+#trjitt_verify_axioms resolveLegacyCallsGo_internal_call
+
+end Trjitt.LegacyRegistry

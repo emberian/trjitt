@@ -846,7 +846,7 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
   let (mode, r1) := r.nextNat 8
   r := r1
   let (inputBytes, r2) := randBytes r 64
-  let stackBytes := ByteArray.mk (Array.replicate 256 0)
+  let stackBytes := Trjitt.Sbpf.zeroByteArray 256
   r := r2
 
   match mode with

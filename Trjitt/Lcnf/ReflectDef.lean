@@ -52,11 +52,29 @@ def memOptionToLcnfOutcome : Option (UInt64 × GuestMem) → LcnfOutcome
   | some (v, m) => .ok v m
   | none        => .trap .accessViolation
 
-/-- Project an `LcnfOutcome` back to `Option (UInt64 × GuestMem)` (used when a stateful
-    `Option (UInt64 × GuestMem)` function mixes memory traps and explicit `none` aborts). -/
-def lcnfOutcomeToOptionState : LcnfOutcome → Option (UInt64 × GuestMem)
-  | .ok v m => some (v, m)
-  | _       => none
+/-- Exact non-collapsing outcome relation for stateful `Option (UInt64 × GuestMem)` contracts
+    that mix `GuestMem` traps (`.trap .accessViolation`) and explicit `none` aborts (`.abort errCode _`):
+    - `some (v, m)` requires exact `.ok v m`,
+    - `none` requires either `.abort errCode _` or `.trap .accessViolation`,
+    - NEVER collapses `.typeError`, `.outOfFuel`, or unrelated `.trap` codes into `none`! -/
+def LcnfMatchesOptionState (errCode : UInt64) : LcnfOutcome → Option (UInt64 × GuestMem) → Prop
+  | .ok v m,                some (v', m') => v = v' ∧ m = m'
+  | .abort code _,          none          => code = errCode
+  | .trap .accessViolation, none          => True
+  | _,                      _             => False
+
+theorem lcnfMatchesOptionState_ne_outOfFuel {errCode : UInt64} {o : LcnfOutcome}
+    {opt : Option (UInt64 × GuestMem)} (h : LcnfMatchesOptionState errCode o opt) :
+    o ≠ .outOfFuel := by
+  cases o <;> cases opt <;> simp [LcnfMatchesOptionState] at h ⊢
+
+theorem lcnfMatchesOptionState_rejects_typeError (errCode : UInt64) (opt : Option (UInt64 × GuestMem)) :
+    ¬ LcnfMatchesOptionState errCode .typeError opt := by
+  cases opt <;> simp [LcnfMatchesOptionState]
+
+theorem lcnfMatchesOptionState_rejects_divTrap (errCode : UInt64) (opt : Option (UInt64 × GuestMem)) :
+    ¬ LcnfMatchesOptionState errCode (.trap .divByZeroOrOverflow) opt := by
+  cases opt <;> simp [LcnfMatchesOptionState]
 
 theorem optionU64ToLcnfOutcome_ne_outOfFuel (errCode : UInt64) (mem : GuestMem) (o : Option UInt64) :
     optionU64ToLcnfOutcome errCode mem o ≠ .outOfFuel := by
@@ -71,29 +89,107 @@ theorem effMemAddr_zero (base : UInt64) : effMemAddr base 0 = base := by
   rw [effMemAddr, h0]
   simp
 
+theorem effMemAddr_ofNat (base : UInt64) (n : Nat) (hn : (n < 32768 : Bool) = true) :
+    effMemAddr base (OfNat.ofNat n) = base + OfNat.ofNat n := by
+  have hn' : n < 32768 := of_decide_eq_true hn
+  rw [effMemAddr]
+  congr 1
+  have htoInt : (OfNat.ofNat n : Int16).toInt = (n : Int) := by
+    rw [Int16.toInt_ofNat]
+    have hsz : (Int16.size : Nat) = 65536 := rfl
+    rw [hsz, Int.bmod_def]
+    omega
+  rw [htoInt]
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_toNat_eq
+  simp [Int64.ofInt]
+
+theorem effMemAddr_neg_ofNat (base : UInt64) (n : Nat) (hn : (n ≤ 32768 : Bool) = true) :
+    effMemAddr base (-(OfNat.ofNat n)) = base - OfNat.ofNat n := by
+  have hn' : n ≤ 32768 := of_decide_eq_true hn
+  rw [effMemAddr]
+  apply UInt64.eq_of_toBitVec_eq
+  rw [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.sub_eq_add_neg]
+  congr 1
+  apply BitVec.eq_of_toNat_eq
+  have htoInt : (-(OfNat.ofNat n : Int16)).toInt = -(n : Int) := by
+    by_cases h0 : n = 0
+    · subst h0; decide
+    · by_cases hmax : n = 32768
+      · subst hmax; decide
+      · rw [Int16.toInt_neg, Int16.toInt_ofNat]
+        have hsz : (Int16.size : Nat) = 65536 := rfl
+        rw [hsz, Int.bmod_def, Int.bmod_def]
+        omega
+  rw [htoInt]
+  by_cases h0 : n = 0
+  · subst h0; decide
+  · have hmod : ((-(n : Int)) % (18446744073709551616 : Int)).toNat = 18446744073709551616 - n := by
+      have hrew : (-(n : Int)) = -1 * (18446744073709551616 : Int) + (18446744073709551616 - n : Int) := by omega
+      rw [hrew, Int.mul_add_emod_self_right, Int.emod_eq_of_lt (by omega) (by omega)]
+      omega
+    have hlhs : (Int64.ofInt (-(n : Int))).toUInt64.toBitVec.toNat =
+        ((-(n : Int)) % (18446744073709551616 : Int)).toNat := by
+      simp [Int64.ofInt]
+    have hrhs : (-(OfNat.ofNat n : UInt64).toBitVec).toNat = (18446744073709551616 - n) % 18446744073709551616 := by
+      rw [BitVec.toNat_neg]
+      have : (OfNat.ofNat n : UInt64).toBitVec.toNat = n := by
+        change n % 18446744073709551616 = n; omega
+      rw [this]
+    rw [hlhs, hrhs, hmod]
+    omega
+
+/-- Proof-producing simproc reducing `effMemAddr base off` for any concrete signed 16-bit
+    literal `off ∈ [-32768, 32767]` into `base` (`0`), `base + k` (`1 ≤ k ≤ 32767`), or
+    `base - k` (`1 ≤ k ≤ 32768`) using kernel-verified bridge theorems. -/
+simproc_decl reduceEffMemAddr (effMemAddr _ _) := fun e => do
+  let args := e.getAppArgs
+  if args.size != 2 then return .continue
+  let base := args[0]!
+  let offE := args[1]!.consumeMData
+  let ofn := offE.getAppFn
+  let oargs := offE.getAppArgs
+  if ofn.isConstOf ``OfNat.ofNat && oargs.size == 3 then
+    if let some n := oargs[1]!.rawNatLit? then
+      if n == 0 then
+        return .visit { expr := base, proof? := some (mkApp (mkConst ``effMemAddr_zero) base) }
+      else if n < 32768 then
+        let nE := mkRawNatLit n
+        let rhs ← mkAppM ``HAdd.hAdd #[base, ← mkAppOptM ``OfNat.ofNat #[mkConst ``UInt64, nE, none]]
+        let pf := mkApp3 (mkConst ``effMemAddr_ofNat) base nE
+          (mkApp2 (mkConst ``Eq.refl [Level.one]) (mkConst ``Bool) (mkConst ``Bool.true))
+        return .visit { expr := rhs, proof? := some pf }
+  else if ofn.isConstOf ``Neg.neg && oargs.size == 3 then
+    let inner := oargs[2]!.consumeMData
+    if inner.getAppFn.isConstOf ``OfNat.ofNat && inner.getAppArgs.size == 3 then
+      if let some n := inner.getAppArgs[1]!.rawNatLit? then
+        if n ≤ 32768 then
+          let nE := mkRawNatLit n
+          let rhs ← mkAppM ``HSub.hSub #[base, ← mkAppOptM ``OfNat.ofNat #[mkConst ``UInt64, nE, none]]
+          let pf := mkApp3 (mkConst ``effMemAddr_neg_ofNat) base nE
+            (mkApp2 (mkConst ``Eq.refl [Level.one]) (mkConst ``Bool) (mkConst ``Bool.true))
+          return .visit { expr := rhs, proof? := some pf }
+  return .continue
+
 theorem uint64_shl_mask63 (a b : UInt64) : a <<< (b &&& 63) = a <<< b := by
   apply UInt64.eq_of_toBitVec_eq
   apply BitVec.eq_of_toNat_eq
-  have h63 : (63 : UInt64).toBitVec.toNat = 63 := by decide
-  have h64 : (64 : UInt64).toBitVec.toNat = 64 := by decide
   have hmod : (b.toNat &&& 63) % 64 = b.toNat % 64 := by
     have hpow : (63 : Nat) = 2 ^ 6 - 1 := by decide
     rw [hpow, Nat.and_two_pow_sub_one_eq_mod]
     simp
   simp [UInt64.toBitVec_shiftLeft, UInt64.toBitVec_and, BitVec.toNat_umod,
-    BitVec.toNat_shiftLeft, BitVec.toNat_and, h63, h64, hmod]
+    BitVec.toNat_shiftLeft, BitVec.toNat_and, hmod]
 
 theorem uint64_shr_mask63 (a b : UInt64) : a >>> (b &&& 63) = a >>> b := by
   apply UInt64.eq_of_toBitVec_eq
   apply BitVec.eq_of_toNat_eq
-  have h63 : (63 : UInt64).toBitVec.toNat = 63 := by decide
-  have h64 : (64 : UInt64).toBitVec.toNat = 64 := by decide
   have hmod : (b.toNat &&& 63) % 64 = b.toNat % 64 := by
     have hpow : (63 : Nat) = 2 ^ 6 - 1 := by decide
     rw [hpow, Nat.and_two_pow_sub_one_eq_mod]
     simp
   simp [UInt64.toBitVec_shiftRight, UInt64.toBitVec_and, BitVec.toNat_umod,
-    BitVec.toNat_ushiftRight, BitVec.toNat_and, h63, h64, hmod]
+    BitVec.toNat_ushiftRight, BitVec.toNat_and, hmod]
 
 theorem if_evalJcc64_eq {α : Type _} (a b : UInt64) (t f : α) :
     (if evalJcc64 .eq a b = true then t else f) = (if a = b then t else f) := by
@@ -118,6 +214,24 @@ theorem if_evalJcc64_gt {α : Type _} (a b : UInt64) (t f : α) :
 theorem if_evalJcc64_ge {α : Type _} (a b : UInt64) (t f : α) :
     (if evalJcc64 .ge a b = true then t else f) = (if a ≥ b then t else f) := by
   simp [evalJcc64]
+
+theorem if_evalJcc64_set {α : Type _} (a b : UInt64) (t f : α) :
+    (if evalJcc64 .set a b = true then t else f) = (if (a &&& b) ≠ 0 then t else f) := by
+  simp [evalJcc64]
+
+theorem evalPrimOp_set_bool01 (a b : UInt64) :
+    evalPrimOp .cmpNe (a &&& b) 0 = some (if evalJcc64 .set a b = true then 1 else 0) := by
+  simp [evalPrimOp, evalJcc64]
+
+theorem if_xor1_bool01 {α : Type _} (b : Bool) (t f : α) :
+    (if (((if b = true then (1 : UInt64) else 0) ^^^ 1) ≠ 0) then t else f) =
+      (if b = true then f else t) := by
+  cases b <;> simp
+
+theorem if_xor1_prop01 {α : Type _} (p : Prop) [Decidable p] (t f : α) :
+    (if (((if p then (1 : UInt64) else 0) ^^^ 1) ≠ 0) then t else f) =
+      (if p then f else t) := by
+  by_cases hp : p <;> simp [hp]
 
 theorem evalJcc64_ne_bool01 (b : Bool) :
     evalJcc64 .ne (if b = true then (1 : UInt64) else 0) 0 = b := by
@@ -170,9 +284,13 @@ theorem evalLcnfFun_ne_outOfFuel_of_eq {fuel : Nat} {f : LcnfFun}
     evalLcnfFun fuel f argVals mem0 ≠ .outOfFuel := by
   rw [h]; exact hne
 
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.effMemAddr_ofNat
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.effMemAddr_neg_ofNat
 #trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.uint64_shl_mask63
 #trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.uint64_shr_mask63
 #trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.evalLcnfFun_fuel_mono
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.lcnfMatchesOptionState_ne_outOfFuel
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.evalPrimOp_set_bool01
 
 /-! ### 2. `LcnfCode` Fuel Bound & AST-to-Syntax Quoter -/
 
@@ -399,7 +517,7 @@ private inductive RetKind where
 private inductive ReflectedBinding where
   | scalar     (arg : LcnfArg)
   | boolScalar (arg : LcnfArg)
-  | memTok     (tokId : Nat)
+  | memVar     (gen : Nat)
   | erased
   deriving Repr
 
@@ -523,6 +641,59 @@ private def matchU64BinOp? (e : Expr) : MetaM (Option (LcnfPrimOp × Expr × Exp
   | ``UInt64.shiftRight       => check2 .shr64
   | _                         => return none
 
+/-- Extract a concrete signed `Int16` literal (`OfNat.ofNat`, `Int16.ofNat`, `Neg.neg`,
+    `Int16.neg`, or `Int16.ofInt` of `Int.ofNat`/`Int.negSucc`). -/
+private partial def extractInt16Lit? (e : Expr) : Option Int16 :=
+  let e := e.consumeMData
+  let fn := e.getAppFn
+  let args := e.getAppArgs
+  match fn.constName? with
+  | some ``OfNat.ofNat =>
+    if args.size == 3 then args[1]!.rawNatLit?.map Int16.ofNat else none
+  | some ``Int16.ofNat =>
+    if args.size == 1 then args[0]!.rawNatLit?.map Int16.ofNat else none
+  | some ``Neg.neg =>
+    if args.size == 3 then (extractInt16Lit? args[2]!).map (- ·) else none
+  | some ``Int16.neg =>
+    if args.size == 1 then (extractInt16Lit? args[0]!).map (- ·) else none
+  | some ``Int16.ofInt =>
+    if args.size == 1 then
+      let inner := args[0]!.consumeMData
+      let ifn := inner.getAppFn
+      let iargs := inner.getAppArgs
+      if ifn.isConstOf ``Int.ofNat && iargs.size == 1 then
+        iargs[0]!.rawNatLit?.map Int16.ofNat
+      else if ifn.isConstOf ``Int.negSucc && iargs.size == 1 then
+        iargs[0]!.rawNatLit?.map (fun n => -(Int16.ofNat (n + 1)))
+      else none
+    else none
+  | _ => none
+
+/-- Split a memory address expression into `(baseExpr, off : Int16)` so sBPF load/store
+    instructions use native signed 16-bit displacement offsets (`[-32768, 32767]`):
+    - `effMemAddr base offLit` ↦ `(base, offLit)`
+    - `base + k` for `1 ≤ k ≤ 32767` ↦ `(base, Int16.ofNat k)`
+    - `base - k` for `1 ≤ k ≤ 32768` ↦ `(base, -(Int16.ofNat k))`
+    - any other address expression ↦ `(addrExpr, 0)`. -/
+private def splitMemAddrOffset (addrExpr : Expr) : MetaM (Expr × Int16) := do
+  let e := addrExpr.consumeMData
+  let fn := e.getAppFn
+  let args := e.getAppArgs
+  if fn.isConstOf ``Trjitt.Lcnf.effMemAddr && args.size == 2 then
+    if let some off := extractInt16Lit? args[1]! then
+      return (args[0]!, off)
+  if let some (op, lhs, rhs) ← matchU64BinOp? e then
+    if let some k := extractU64Lit? rhs then
+      match op with
+      | .add64 =>
+        if 0 < k.toNat && k.toNat < 32768 then
+          return (lhs, Int16.ofNat k.toNat)
+      | .sub64 =>
+        if 0 < k.toNat && k.toNat ≤ 32768 then
+          return (lhs, -(Int16.ofNat k.toNat))
+      | _ => pure ()
+  return (addrExpr, 0)
+
 /-- Recognize 64-bit comparison combinators (`Prop`-valued or `Bool`-valued). -/
 private def matchU64Cmp? (e : Expr) : MetaM (Option (JmpCond × Expr × Expr)) := do
   let e := e.consumeMData
@@ -533,11 +704,18 @@ private def matchU64Cmp? (e : Expr) : MetaM (Option (JmpCond × Expr × Expr)) :
     if (← isUInt64Type (← inferType a)) && (← isUInt64Type (← inferType b)) then
       return some (cond, a, b)
     else return none
+  let checkNe (a b : Expr) : MetaM (Option (JmpCond × Expr × Expr)) := do
+    if (← isUInt64Type (← inferType a)) && (← isUInt64Type (← inferType b)) then
+      if extractU64Lit? b == some 0 then
+        if let some (.and64, x, y) ← matchU64BinOp? a then
+          return some (.set, x, y)
+      return some (.ne, a, b)
+    else return none
   match name with
   | ``Eq =>
     if args.size == 3 then checkU64 .eq args[1]! args[2]! else return none
   | ``Ne =>
-    if args.size == 3 then checkU64 .ne args[1]! args[2]! else return none
+    if args.size == 3 then checkNe args[1]! args[2]! else return none
   | ``LT.lt =>
     if args.size == 4 then checkU64 .lt args[2]! args[3]! else return none
   | ``LE.le =>
@@ -549,25 +727,44 @@ private def matchU64Cmp? (e : Expr) : MetaM (Option (JmpCond × Expr × Expr)) :
   | ``BEq.beq =>
     if args.size == 4 then checkU64 .eq args[2]! args[3]! else return none
   | ``bne =>
-    if args.size == 4 then checkU64 .ne args[2]! args[3]! else return none
+    if args.size == 4 then checkNe args[2]! args[3]! else return none
   | ``UInt64.decLt =>
     if args.size == 2 then checkU64 .lt args[0]! args[1]! else return none
   | ``UInt64.decLe =>
     if args.size == 2 then checkU64 .le args[0]! args[1]! else return none
   | _ => return none
 
-private def jmpCondToPrimOp : JmpCond → LcnfPrimOp
-  | .eq  => .cmpEq
-  | .ne  => .cmpNe
-  | .lt  => .cmpUlt
-  | .le  => .cmpUle
-  | .gt  => .cmpUgt
-  | .ge  => .cmpUge
-  | .slt => .cmpLt
-  | .sle => .cmpLe
-  | .sgt => .cmpGt
-  | .sge => .cmpGe
-  | .set => .and64
+/-- Map comparison `JmpCond` to its `{0, 1}`-producing `LcnfPrimOp`; returns `none` for `.set`
+    because `.set` (`(a &&& b) != 0`) requires an explicit `and64` followed by `cmpNe 0`,
+    NEVER raw `.and64` (which can yield arbitrary nonzero bitmasks instead of `{0, 1}`). -/
+private def jmpCondToPrimOp? : JmpCond → Option LcnfPrimOp
+  | .eq  => some .cmpEq
+  | .ne  => some .cmpNe
+  | .lt  => some .cmpUlt
+  | .le  => some .cmpUle
+  | .gt  => some .cmpUgt
+  | .ge  => some .cmpUge
+  | .slt => some .cmpLt
+  | .sle => some .cmpLe
+  | .sgt => some .cmpGt
+  | .sge => some .cmpGe
+  | .set => none
+
+/-- Lower any `JmpCond` into a canonical `{0, 1}` scalar `UInt64` in ANF. -/
+private def emitJmpCondAsBoolScalar (jcc : JmpCond) (aL aR : LcnfArg) (tok : Nat)
+    (cont : LcnfArg → Nat → ReflectM LcnfCode) : ReflectM LcnfCode := do
+  match jmpCondToPrimOp? jcc with
+  | some op =>
+    let resId ← freshVar
+    let rest ← cont (.var resId) tok
+    return .letVal ⟨resId, .many⟩ (.primOp op aL aR) rest
+  | none =>
+    -- `.set`: test `(aL &&& aR) != 0`, producing canonical `{0, 1}`
+    let maskId ← freshVar
+    let resId ← freshVar
+    let rest ← cont (.var resId) tok
+    return .letVal ⟨maskId, .many⟩ (.primOp .and64 aL aR)
+      (.letVal ⟨resId, .many⟩ (.primOp .cmpNe (.var maskId) (.litU64 0)) rest)
 
 /-- Unfold generated `match_N` matcher applications into their underlying `Option.casesOn`
     / `Bool.casesOn` without unfolding arithmetic or `GuestMem` operations. -/
@@ -579,21 +776,21 @@ private def unfoldMatcherIfNeeded (e : Expr) : MetaM Expr := do
     return e'.headBeta.consumeMData
   return e
 
-/-- Verify that `memExpr` refers to the currently active linear `GuestMem` token `curTok`. -/
-private def expectLiveMemTok (env : FVarMap) (curTok : Nat) (memExpr : Expr) : ReflectM Unit := do
+/-- Verify that `memExpr` refers to the currently active linear `GuestMem` generation `liveGen`. -/
+private def expectLiveMemTok (env : FVarMap) (liveGen : Nat) (memExpr : Expr) : ReflectM Unit := do
   let memExpr := memExpr.consumeMData
   match memExpr with
   | .fvar fid =>
     match env.get? fid with
-    | some (.memTok tid) =>
-      if tid == curTok then return ()
-      else throwError m!"#trjitt_reflect_def: stale linear `GuestMem` variable `{memExpr}` (expected live token #{curTok}, got #{tid})"
+    | some (.memVar g) =>
+      if g == liveGen then return ()
+      else throwError m!"#trjitt_reflect_def: stale linear `GuestMem` variable `{memExpr}` (expected live generation #{liveGen}, got #{g})"
     | _ => throwError m!"#trjitt_reflect_def: `{memExpr}` is not a bound linear `GuestMem` token"
   | _ => throwError m!"#trjitt_reflect_def: expected linear `GuestMem` variable, got `{memExpr}`"
 
 mutual
-/-- Reflect a pure `UInt64` value expression in CPS/ANF style, threading `curTok`. -/
-private partial def reflectU64 (e : Expr) (env : FVarMap) (curTok : Nat)
+/-- Reflect a pure `UInt64` value expression in CPS/ANF style, threading `(liveGen, curTok)`. -/
+private partial def reflectU64 (e : Expr) (env : FVarMap) (liveGen curTok : Nat)
     (cont : LcnfArg → Nat → ReflectM LcnfCode) : ReflectM LcnfCode := do
   let e ← unfoldMatcherIfNeeded e
   if let some v := extractU64Lit? e then
@@ -604,15 +801,15 @@ private partial def reflectU64 (e : Expr) (env : FVarMap) (curTok : Nat)
     | some (.scalar arg) => cont arg curTok
     | _ => throwError m!"#trjitt_reflect_def: unsupported or non-scalar `UInt64` variable `{e}`"
   | .letE name ty val body _ =>
-    reflectLet name ty val body env curTok (fun env' tok' body' =>
-      reflectU64 body' env' tok' cont)
+    reflectLet name ty val body env liveGen curTok (fun env' gen' tok' body' =>
+      reflectU64 body' env' gen' tok' cont)
   | .app (.lam name ty body _) val =>
-    reflectLet name ty val body env curTok (fun env' tok' body' =>
-      reflectU64 body' env' tok' cont)
+    reflectLet name ty val body env liveGen curTok (fun env' gen' tok' body' =>
+      reflectU64 body' env' gen' tok' cont)
   | _ =>
     if let some (op, lhs, rhs) ← matchU64BinOp? e then
-      reflectU64 lhs env curTok fun aL tok1 =>
-        reflectU64 rhs env tok1 fun aR tok2 => do
+      reflectU64 lhs env liveGen curTok fun aL tok1 =>
+        reflectU64 rhs env liveGen tok1 fun aR tok2 => do
           let resId ← freshVar
           let rest ← cont (.var resId) tok2
           return .letVal ⟨resId, .many⟩ (.primOp op aL aR) rest
@@ -622,27 +819,27 @@ private partial def reflectU64 (e : Expr) (env : FVarMap) (curTok : Nat)
       match fn.constName? with
       | some ``ite =>
         if args.size == 5 then
-          reflectU64Branch args[1]! args[3]! args[4]! env curTok cont
+          reflectU64Branch args[1]! args[3]! args[4]! env liveGen curTok cont
         else throwError m!"#trjitt_reflect_def: unexpected `ite` arity in `{e}`"
       | some ``dite =>
         if args.size == 5 then
-          reflectU64DiteBranch args[1]! args[3]! args[4]! env curTok cont
+          reflectU64DiteBranch args[1]! args[3]! args[4]! env liveGen curTok cont
         else throwError m!"#trjitt_reflect_def: unexpected `dite` arity in `{e}`"
       | some ``cond =>
         if args.size == 4 then
-          reflectU64BoolBranch args[1]! args[2]! args[3]! env curTok cont
+          reflectU64BoolBranch args[1]! args[2]! args[3]! env liveGen curTok cont
         else throwError m!"#trjitt_reflect_def: unexpected `cond` arity in `{e}`"
       | some ``Bool.casesOn =>
         if args.size == 4 then
           -- `Bool.casesOn motive scrut falseCase trueCase`
-          reflectU64BoolBranch args[1]! args[3]! args[2]! env curTok cont
+          reflectU64BoolBranch args[1]! args[3]! args[2]! env liveGen curTok cont
         else throwError m!"#trjitt_reflect_def: unexpected `Bool.casesOn` arity in `{e}`"
       | _ =>
         throwError m!"#trjitt_reflect_def: unsupported `UInt64` expression `{e}`"
 
 /-- Non-tail `ite` producing a `UInt64` via a fresh lexical `jpDecl` join point
     (avoiding exponential continuation duplication and preserving QTT linearity). -/
-private partial def reflectU64Branch (propCond thenE elseE : Expr) (env : FVarMap) (curTok : Nat)
+private partial def reflectU64Branch (propCond thenE elseE : Expr) (env : FVarMap) (liveGen curTok : Nat)
     (cont : LcnfArg → Nat → ReflectM LcnfCode) : ReflectM LcnfCode := do
   let jpId ← freshJp
   let resId ← freshVar
@@ -650,12 +847,12 @@ private partial def reflectU64Branch (propCond thenE elseE : Expr) (env : FVarMa
   let jpBody ← cont (.var resId) tokJp
   let jmpCont : LcnfArg → Nat → ReflectM LcnfCode := fun v t =>
     return .jmp jpId [v, .var t]
-  let body ← reflectPropBranch propCond env curTok
-    (fun tokT => reflectU64 thenE env tokT jmpCont)
-    (fun tokF => reflectU64 elseE env tokF jmpCont)
+  let body ← reflectPropBranch propCond env liveGen curTok
+    (fun tokT => reflectU64 thenE env liveGen tokT jmpCont)
+    (fun tokF => reflectU64 elseE env liveGen tokF jmpCont)
   return .jpDecl jpId [⟨resId, .many⟩, ⟨tokJp, .one⟩] jpBody body
 
-private partial def reflectU64DiteBranch (propCond thenLam elseLam : Expr) (env : FVarMap) (curTok : Nat)
+private partial def reflectU64DiteBranch (propCond thenLam elseLam : Expr) (env : FVarMap) (liveGen curTok : Nat)
     (cont : LcnfArg → Nat → ReflectM LcnfCode) : ReflectM LcnfCode := do
   let jpId ← freshJp
   let resId ← freshVar
@@ -663,14 +860,14 @@ private partial def reflectU64DiteBranch (propCond thenLam elseLam : Expr) (env 
   let jpBody ← cont (.var resId) tokJp
   let jmpCont : LcnfArg → Nat → ReflectM LcnfCode := fun v t =>
     return .jmp jpId [v, .var t]
-  let body ← reflectPropBranch propCond env curTok
+  let body ← reflectPropBranch propCond env liveGen curTok
     (fun tokT => reflectErasedProofLam thenLam env tokT fun envT tokT' eT =>
-      reflectU64 eT envT tokT' jmpCont)
+      reflectU64 eT envT liveGen tokT' jmpCont)
     (fun tokF => reflectErasedProofLam elseLam env tokF fun envF tokF' eF =>
-      reflectU64 eF envF tokF' jmpCont)
+      reflectU64 eF envF liveGen tokF' jmpCont)
   return .jpDecl jpId [⟨resId, .many⟩, ⟨tokJp, .one⟩] jpBody body
 
-private partial def reflectU64BoolBranch (boolCond thenE elseE : Expr) (env : FVarMap) (curTok : Nat)
+private partial def reflectU64BoolBranch (boolCond thenE elseE : Expr) (env : FVarMap) (liveGen curTok : Nat)
     (cont : LcnfArg → Nat → ReflectM LcnfCode) : ReflectM LcnfCode := do
   let jpId ← freshJp
   let resId ← freshVar
@@ -678,9 +875,9 @@ private partial def reflectU64BoolBranch (boolCond thenE elseE : Expr) (env : FV
   let jpBody ← cont (.var resId) tokJp
   let jmpCont : LcnfArg → Nat → ReflectM LcnfCode := fun v t =>
     return .jmp jpId [v, .var t]
-  let body ← reflectBoolBranch boolCond env curTok
-    (fun tokT => reflectU64 thenE env tokT jmpCont)
-    (fun tokF => reflectU64 elseE env tokF jmpCont)
+  let body ← reflectBoolBranch boolCond env liveGen curTok
+    (fun tokT => reflectU64 thenE env liveGen tokT jmpCont)
+    (fun tokF => reflectU64 elseE env liveGen tokF jmpCont)
   return .jpDecl jpId [⟨resId, .many⟩, ⟨tokJp, .one⟩] jpBody body
 
 /-- Peel a `Prop`-typed lambda `(h : P) => body` (e.g. from `dite`), emitting a `.zero`
@@ -698,7 +895,7 @@ private partial def reflectErasedProofLam (lamE : Expr) (env : FVarMap) (curTok 
   | _ => k env curTok lamE
 
 /-- Reflect a `Bool`-typed expression to a `{0, 1}` scalar `UInt64` in ANF. -/
-private partial def reflectBoolAsScalar (e : Expr) (env : FVarMap) (curTok : Nat)
+private partial def reflectBoolAsScalar (e : Expr) (env : FVarMap) (liveGen curTok : Nat)
     (cont : LcnfArg → Nat → ReflectM LcnfCode) : ReflectM LcnfCode := do
   let e ← unfoldMatcherIfNeeded e
   match e with
@@ -707,22 +904,20 @@ private partial def reflectBoolAsScalar (e : Expr) (env : FVarMap) (curTok : Nat
     | some (.boolScalar arg) => cont arg curTok
     | _ => throwError m!"#trjitt_reflect_def: unsupported `Bool` variable `{e}`"
   | .letE name ty val body _ =>
-    reflectLet name ty val body env curTok (fun env' tok' body' =>
-      reflectBoolAsScalar body' env' tok' cont)
+    reflectLet name ty val body env liveGen curTok (fun env' gen' tok' body' =>
+      reflectBoolAsScalar body' env' gen' tok' cont)
   | .app (.lam name ty body _) val =>
-    reflectLet name ty val body env curTok (fun env' tok' body' =>
-      reflectBoolAsScalar body' env' tok' cont)
+    reflectLet name ty val body env liveGen curTok (fun env' gen' tok' body' =>
+      reflectBoolAsScalar body' env' gen' tok' cont)
   | _ =>
     if e.isConstOf ``Bool.true then
       return ← cont (.litU64 1) curTok
     if e.isConstOf ``Bool.false then
       return ← cont (.litU64 0) curTok
     if let some (jcc, lhs, rhs) ← matchU64Cmp? e then
-      reflectU64 lhs env curTok fun aL tok1 =>
-        reflectU64 rhs env tok1 fun aR tok2 => do
-          let resId ← freshVar
-          let rest ← cont (.var resId) tok2
-          return .letVal ⟨resId, .many⟩ (.primOp (jmpCondToPrimOp jcc) aL aR) rest
+      reflectU64 lhs env liveGen curTok fun aL tok1 =>
+        reflectU64 rhs env liveGen tok1 fun aR tok2 =>
+          emitJmpCondAsBoolScalar jcc aL aR tok2 cont
     else
       let fn := e.getAppFn
       let args := e.getAppArgs
@@ -730,33 +925,31 @@ private partial def reflectBoolAsScalar (e : Expr) (env : FVarMap) (curTok : Nat
       | some ``decide =>
         if args.size == 2 then
           if let some (jcc, lhs, rhs) ← matchU64Cmp? args[0]! then
-            reflectU64 lhs env curTok fun aL tok1 =>
-              reflectU64 rhs env tok1 fun aR tok2 => do
-                let resId ← freshVar
-                let rest ← cont (.var resId) tok2
-                return .letVal ⟨resId, .many⟩ (.primOp (jmpCondToPrimOp jcc) aL aR) rest
+            reflectU64 lhs env liveGen curTok fun aL tok1 =>
+              reflectU64 rhs env liveGen tok1 fun aR tok2 =>
+                emitJmpCondAsBoolScalar jcc aL aR tok2 cont
           else
             throwError m!"#trjitt_reflect_def: unsupported `decide` predicate `{args[0]!}`"
         else throwError m!"#trjitt_reflect_def: unexpected `decide` arity in `{e}`"
       | some ``Bool.not =>
         if args.size == 1 then
-          reflectBoolAsScalar args[0]! env curTok fun aB tok1 => do
+          reflectBoolAsScalar args[0]! env liveGen curTok fun aB tok1 => do
             let resId ← freshVar
             let rest ← cont (.var resId) tok1
             return .letVal ⟨resId, .many⟩ (.primOp .xor64 aB (.litU64 1)) rest
         else throwError m!"#trjitt_reflect_def: unexpected `Bool.not` arity in `{e}`"
       | some ``Bool.and =>
         if args.size == 2 then
-          reflectBoolAsScalar args[0]! env curTok fun aL tok1 =>
-            reflectBoolAsScalar args[1]! env tok1 fun aR tok2 => do
+          reflectBoolAsScalar args[0]! env liveGen curTok fun aL tok1 =>
+            reflectBoolAsScalar args[1]! env liveGen tok1 fun aR tok2 => do
               let resId ← freshVar
               let rest ← cont (.var resId) tok2
               return .letVal ⟨resId, .many⟩ (.primOp .and64 aL aR) rest
         else throwError m!"#trjitt_reflect_def: unexpected `Bool.and` arity in `{e}`"
       | some ``Bool.or =>
         if args.size == 2 then
-          reflectBoolAsScalar args[0]! env curTok fun aL tok1 =>
-            reflectBoolAsScalar args[1]! env tok1 fun aR tok2 => do
+          reflectBoolAsScalar args[0]! env liveGen curTok fun aL tok1 =>
+            reflectBoolAsScalar args[1]! env liveGen tok1 fun aR tok2 => do
               let resId ← freshVar
               let rest ← cont (.var resId) tok2
               return .letVal ⟨resId, .many⟩ (.primOp .or64 aL aR) rest
@@ -765,7 +958,7 @@ private partial def reflectBoolAsScalar (e : Expr) (env : FVarMap) (curTok : Nat
         throwError m!"#trjitt_reflect_def: unsupported `Bool` expression `{e}`"
 
 /-- Branch directly on a `Bool`-valued condition into `thenK` / `elseK`. -/
-private partial def reflectBoolBranch (bExpr : Expr) (env : FVarMap) (curTok : Nat)
+private partial def reflectBoolBranch (bExpr : Expr) (env : FVarMap) (liveGen curTok : Nat)
     (thenK elseK : Nat → ReflectM LcnfCode) : ReflectM LcnfCode := do
   let bExpr ← unfoldMatcherIfNeeded bExpr
   if bExpr.isConstOf ``Bool.true then
@@ -773,8 +966,8 @@ private partial def reflectBoolBranch (bExpr : Expr) (env : FVarMap) (curTok : N
   if bExpr.isConstOf ``Bool.false then
     return ← elseK curTok
   if let some (jcc, lhs, rhs) ← matchU64Cmp? bExpr then
-    reflectU64 lhs env curTok fun aL tok1 =>
-      reflectU64 rhs env tok1 fun aR tok2 => do
+    reflectU64 lhs env liveGen curTok fun aL tok1 =>
+      reflectU64 rhs env liveGen tok1 fun aR tok2 => do
         let tCode ← thenK tok2
         let fCode ← elseK tok2
         return .ifCond jcc aL aR tCode fCode
@@ -784,38 +977,38 @@ private partial def reflectBoolBranch (bExpr : Expr) (env : FVarMap) (curTok : N
     match fn.constName? with
     | some ``decide =>
       if args.size == 2 then
-        reflectPropBranch args[0]! env curTok thenK elseK
+        reflectPropBranch args[0]! env liveGen curTok thenK elseK
       else throwError m!"#trjitt_reflect_def: unexpected `decide` arity in `{bExpr}`"
     | some ``Bool.not =>
       if args.size == 1 then
-        reflectBoolBranch args[0]! env curTok elseK thenK
+        reflectBoolBranch args[0]! env liveGen curTok elseK thenK
       else throwError m!"#trjitt_reflect_def: unexpected `Bool.not` arity in `{bExpr}`"
     | some ``Bool.and =>
       if args.size == 2 then
-        reflectBoolBranch args[0]! env curTok
-          (fun tok1 => reflectBoolBranch args[1]! env tok1 thenK elseK)
+        reflectBoolBranch args[0]! env liveGen curTok
+          (fun tok1 => reflectBoolBranch args[1]! env liveGen tok1 thenK elseK)
           elseK
       else throwError m!"#trjitt_reflect_def: unexpected `Bool.and` arity in `{bExpr}`"
     | some ``Bool.or =>
       if args.size == 2 then
-        reflectBoolBranch args[0]! env curTok
+        reflectBoolBranch args[0]! env liveGen curTok
           thenK
-          (fun tok1 => reflectBoolBranch args[1]! env tok1 thenK elseK)
+          (fun tok1 => reflectBoolBranch args[1]! env liveGen tok1 thenK elseK)
       else throwError m!"#trjitt_reflect_def: unexpected `Bool.or` arity in `{bExpr}`"
     | _ =>
-      reflectBoolAsScalar bExpr env curTok fun aB tok1 => do
+      reflectBoolAsScalar bExpr env liveGen curTok fun aB tok1 => do
         let tCode ← thenK tok1
         let fCode ← elseK tok1
         return .ifCond .ne aB (.litU64 0) tCode fCode
 
 /-- Branch directly on a `Prop`-valued condition (`=`, `≠`, `<`, `≤`, `>`, `≥`, `¬`, `∧`, `∨`,
     or `b = true` for `b : Bool`) into `thenK` / `elseK`. -/
-private partial def reflectPropBranch (pExpr : Expr) (env : FVarMap) (curTok : Nat)
+private partial def reflectPropBranch (pExpr : Expr) (env : FVarMap) (liveGen curTok : Nat)
     (thenK elseK : Nat → ReflectM LcnfCode) : ReflectM LcnfCode := do
   let pExpr := pExpr.consumeMData
   if let some (jcc, lhs, rhs) ← matchU64Cmp? pExpr then
-    reflectU64 lhs env curTok fun aL tok1 =>
-      reflectU64 rhs env tok1 fun aR tok2 => do
+    reflectU64 lhs env liveGen curTok fun aL tok1 =>
+      reflectU64 rhs env liveGen tok1 fun aR tok2 => do
         let tCode ← thenK tok2
         let fCode ← elseK tok2
         return .ifCond jcc aL aR tCode fCode
@@ -825,30 +1018,30 @@ private partial def reflectPropBranch (pExpr : Expr) (env : FVarMap) (curTok : N
     match fn.constName? with
     | some ``Not =>
       if args.size == 1 then
-        reflectPropBranch args[0]! env curTok elseK thenK
+        reflectPropBranch args[0]! env liveGen curTok elseK thenK
       else throwError m!"#trjitt_reflect_def: unexpected `Not` arity in `{pExpr}`"
     | some ``And =>
       if args.size == 2 then
-        reflectPropBranch args[0]! env curTok
-          (fun tok1 => reflectPropBranch args[1]! env tok1 thenK elseK)
+        reflectPropBranch args[0]! env liveGen curTok
+          (fun tok1 => reflectPropBranch args[1]! env liveGen tok1 thenK elseK)
           elseK
       else throwError m!"#trjitt_reflect_def: unexpected `And` arity in `{pExpr}`"
     | some ``Or =>
       if args.size == 2 then
-        reflectPropBranch args[0]! env curTok
+        reflectPropBranch args[0]! env liveGen curTok
           thenK
-          (fun tok1 => reflectPropBranch args[1]! env tok1 thenK elseK)
+          (fun tok1 => reflectPropBranch args[1]! env liveGen tok1 thenK elseK)
       else throwError m!"#trjitt_reflect_def: unexpected `Or` arity in `{pExpr}`"
     | some ``Eq =>
       if args.size == 3 && (← isBoolType args[0]!) then
         if args[2]!.consumeMData.isConstOf ``Bool.true then
-          reflectBoolBranch args[1]! env curTok thenK elseK
+          reflectBoolBranch args[1]! env liveGen curTok thenK elseK
         else if args[2]!.consumeMData.isConstOf ``Bool.false then
-          reflectBoolBranch args[1]! env curTok elseK thenK
+          reflectBoolBranch args[1]! env liveGen curTok elseK thenK
         else if args[1]!.consumeMData.isConstOf ``Bool.true then
-          reflectBoolBranch args[2]! env curTok thenK elseK
+          reflectBoolBranch args[2]! env liveGen curTok thenK elseK
         else if args[1]!.consumeMData.isConstOf ``Bool.false then
-          reflectBoolBranch args[2]! env curTok elseK thenK
+          reflectBoolBranch args[2]! env liveGen curTok elseK thenK
         else
           throwError m!"#trjitt_reflect_def: unsupported `Bool` equality condition `{pExpr}`"
       else
@@ -857,41 +1050,45 @@ private partial def reflectPropBranch (pExpr : Expr) (env : FVarMap) (curTok : N
       throwError m!"#trjitt_reflect_def: unsupported `Prop` condition `{pExpr}`"
 
 /-- Reflect a `let name : ty := val; body` binding (handling `Prop` erasure, `UInt64`,
-    and `Bool` bindings). -/
-private partial def reflectLet (name : Name) (ty val body : Expr) (env : FVarMap) (curTok : Nat)
-    (k : FVarMap → Nat → Expr → ReflectM LcnfCode) : ReflectM LcnfCode := do
+    `Bool`, and live `GuestMem` alias bindings without mutating outer `fvarMap` entries). -/
+private partial def reflectLet (name : Name) (ty val body : Expr) (env : FVarMap) (liveGen curTok : Nat)
+    (k : FVarMap → Nat → Nat → Expr → ReflectM LcnfCode) : ReflectM LcnfCode := do
   if ← Meta.isProp ty then
     withLocalDeclD name ty fun fvar => do
       let pid ← freshVar
       let env' := env.insert fvar.fvarId! .erased
-      let rest ← k env' curTok (body.instantiate1 fvar)
+      let rest ← k env' liveGen curTok (body.instantiate1 fvar)
       return .letVal ⟨pid, .zero⟩ .erasedProof rest
   else if ← isUInt64Type ty then
-    reflectU64 val env curTok fun aVal tok1 =>
+    reflectU64 val env liveGen curTok fun aVal tok1 =>
       withLocalDeclD name ty fun fvar => do
         let pid ← freshVar
         let env' := env.insert fvar.fvarId! (.scalar (.var pid))
-        let rest ← k env' tok1 (body.instantiate1 fvar)
+        let rest ← k env' liveGen tok1 (body.instantiate1 fvar)
         return .letVal ⟨pid, .many⟩ (.arg aVal) rest
   else if ← isBoolType ty then
-    reflectBoolAsScalar val env curTok fun aVal tok1 =>
+    reflectBoolAsScalar val env liveGen curTok fun aVal tok1 =>
       withLocalDeclD name ty fun fvar => do
         let pid ← freshVar
         let env' := env.insert fvar.fvarId! (.boolScalar (.var pid))
-        let rest ← k env' tok1 (body.instantiate1 fvar)
+        let rest ← k env' liveGen tok1 (body.instantiate1 fvar)
         return .letVal ⟨pid, .many⟩ (.arg aVal) rest
   else if ← isGuestMemType ty then
-    expectLiveMemTok env curTok val
+    expectLiveMemTok env liveGen val
     withLocalDeclD name ty fun fvar => do
-      let env' := env.insert fvar.fvarId! (.memTok curTok)
-      k env' curTok (body.instantiate1 fvar)
+      let env' := env.insert fvar.fvarId! (.memVar liveGen)
+      k env' liveGen curTok (body.instantiate1 fvar)
   else
     throwError m!"#trjitt_reflect_def: unsupported `let` binding `{name} : {ty}`"
 
 /-- Reflect a `GuestMem.load` or `GuestMem.store` continuation (shared by `Option.casesOn`
-    and `Option.bind` / `Bind.bind`). -/
+    and `Option.bind` / `Bind.bind`). Outer `fvarMap` bindings are preserved immutably:
+    - `GuestMem.load` advances only the LCNF linear token `tok1 → tokOut` at the same `liveGen`
+      without rewriting any existing `FVarId` in `env`.
+    - `GuestMem.store` advances `liveGen → liveGen + 1` and binds ONLY the fresh post-store `FVarId`,
+      permanently invalidating every pre-store `GuestMem` variable. -/
 private partial def reflectMemOpBind (retKind : RetKind) (scrut : Expr) (noneArm? : Option Expr)
-    (someLam : Expr) (env : FVarMap) (curTok : Nat) : ReflectM LcnfCode := do
+    (someLam : Expr) (env : FVarMap) (liveGen curTok : Nat) : ReflectM LcnfCode := do
   let scrut := scrut.consumeMData
   let sfn := scrut.getAppFn
   let sargs := scrut.getAppArgs
@@ -912,22 +1109,20 @@ private partial def reflectMemOpBind (retKind : RetKind) (scrut : Expr) (noneArm
     let memExpr := sargs[0]!
     let w ← extractMemWidth sargs[1]!
     let addrExpr := sargs[2]!
-    expectLiveMemTok env curTok memExpr
-    reflectU64 addrExpr env curTok fun addrArg tok1 => do
+    expectLiveMemTok env liveGen memExpr
+    let (baseExpr, memOff) ← splitMemAddrOffset addrExpr
+    reflectU64 baseExpr env liveGen curTok fun addrArg tok1 => do
       let valId ← freshVar
       let tokOut ← freshVar
-      -- Update the memory variable mapping to the fresh linear token `tokOut`
-      let envWithTok :=
-        match memExpr.consumeMData with
-        | .fvar mf => env.insert mf (.memTok tokOut)
-        | _        => env
       let someLam := someLam.consumeMData
       match someLam with
       | .lam vName vDom vBody vBi =>
         withLocalDecl vName vBi vDom fun vfvar => do
-          let env' := envWithTok.insert vfvar.fvarId! (.scalar (.var valId))
-          let bodyCode ← reflectTail retKind (vBody.instantiate1 vfvar) env' tokOut
-          return .letMemLoad ⟨valId, .many⟩ ⟨tokOut, .one⟩ w addrArg 0 (.var tok1) bodyCode
+          -- Preserve outer `env` bindings immutably (never overwrite `memExpr`'s FVarId);
+          -- only bind the fresh scalar `vfvar` and advance LCNF token `tok1 → tokOut` at `liveGen`.
+          let env' := env.insert vfvar.fvarId! (.scalar (.var valId))
+          let bodyCode ← reflectTail retKind (vBody.instantiate1 vfvar) env' liveGen tokOut
+          return .letMemLoad ⟨valId, .many⟩ ⟨tokOut, .one⟩ w addrArg memOff (.var tok1) bodyCode
       | _ =>
         throwError m!"#trjitt_reflect_def: expected lambda after `GuestMem.load`, got `{someLam}`"
   else if sfn.isConstOf ``Trjitt.Sbpf.GuestMem.store && sargs.size == 4 then
@@ -935,18 +1130,20 @@ private partial def reflectMemOpBind (retKind : RetKind) (scrut : Expr) (noneArm
     let w ← extractMemWidth sargs[1]!
     let addrExpr := sargs[2]!
     let valExpr := sargs[3]!
-    expectLiveMemTok env curTok memExpr
-    reflectU64 addrExpr env curTok fun addrArg tok1 =>
-      reflectU64 valExpr env tok1 fun valArg tok2 => do
+    expectLiveMemTok env liveGen memExpr
+    let (baseExpr, memOff) ← splitMemAddrOffset addrExpr
+    reflectU64 baseExpr env liveGen curTok fun addrArg tok1 =>
+      reflectU64 valExpr env liveGen tok1 fun valArg tok2 => do
         let tokOut ← freshVar
+        let nextGen := liveGen + 1
         let someLam := someLam.consumeMData
         match someLam with
         | .lam mName mDom mBody mBi =>
           withLocalDecl mName mBi mDom fun mfvar => do
-            -- Old memory fvar keeps stale `tok2` (cannot be reused!); new fvar owns `tokOut`.
-            let env' := env.insert mfvar.fvarId! (.memTok tokOut)
-            let bodyCode ← reflectTail retKind (mBody.instantiate1 mfvar) env' tokOut
-            return .letMemStore ⟨tokOut, .one⟩ w addrArg 0 valArg (.var tok2) bodyCode
+            -- Old memory fvar stays at stale `liveGen` (cannot be reused!); new fvar owns `nextGen`.
+            let env' := env.insert mfvar.fvarId! (.memVar nextGen)
+            let bodyCode ← reflectTail retKind (mBody.instantiate1 mfvar) env' nextGen tokOut
+            return .letMemStore ⟨tokOut, .one⟩ w addrArg memOff valArg (.var tok2) bodyCode
         | _ =>
           throwError m!"#trjitt_reflect_def: expected lambda after `GuestMem.store`, got `{someLam}`"
   else
@@ -954,73 +1151,73 @@ private partial def reflectMemOpBind (retKind : RetKind) (scrut : Expr) (noneArm
 
 /-- Reflect a tail-position function body producing `retKind`. -/
 private partial def reflectTail (retKind : RetKind) (e : Expr) (env : FVarMap)
-    (curTok : Nat) : ReflectM LcnfCode := do
+    (liveGen curTok : Nat) : ReflectM LcnfCode := do
   let e ← unfoldMatcherIfNeeded e
   match e with
   | .letE name ty val body _ =>
-    reflectLet name ty val body env curTok (fun env' tok' body' =>
-      reflectTail retKind body' env' tok')
+    reflectLet name ty val body env liveGen curTok (fun env' gen' tok' body' =>
+      reflectTail retKind body' env' gen' tok')
   | .app (.lam name ty body _) val =>
-    reflectLet name ty val body env curTok (fun env' tok' body' =>
-      reflectTail retKind body' env' tok')
+    reflectLet name ty val body env liveGen curTok (fun env' gen' tok' body' =>
+      reflectTail retKind body' env' gen' tok')
   | _ =>
     let fn := e.getAppFn
     let args := e.getAppArgs
     match fn.constName? with
     | some ``ite =>
       if args.size == 5 then
-        reflectPropBranch args[1]! env curTok
-          (fun tokT => reflectTail retKind args[3]! env tokT)
-          (fun tokF => reflectTail retKind args[4]! env tokF)
+        reflectPropBranch args[1]! env liveGen curTok
+          (fun tokT => reflectTail retKind args[3]! env liveGen tokT)
+          (fun tokF => reflectTail retKind args[4]! env liveGen tokF)
       else throwError m!"#trjitt_reflect_def: unexpected `ite` arity in `{e}`"
     | some ``dite =>
       if args.size == 5 then
-        reflectPropBranch args[1]! env curTok
+        reflectPropBranch args[1]! env liveGen curTok
           (fun tokT => reflectErasedProofLam args[3]! env tokT fun envT tokT' eT =>
-            reflectTail retKind eT envT tokT')
+            reflectTail retKind eT envT liveGen tokT')
           (fun tokF => reflectErasedProofLam args[4]! env tokF fun envF tokF' eF =>
-            reflectTail retKind eF envF tokF')
+            reflectTail retKind eF envF liveGen tokF')
       else throwError m!"#trjitt_reflect_def: unexpected `dite` arity in `{e}`"
     | some ``cond =>
       if args.size == 4 then
-        reflectBoolBranch args[1]! env curTok
-          (fun tokT => reflectTail retKind args[2]! env tokT)
-          (fun tokF => reflectTail retKind args[3]! env tokF)
+        reflectBoolBranch args[1]! env liveGen curTok
+          (fun tokT => reflectTail retKind args[2]! env liveGen tokT)
+          (fun tokF => reflectTail retKind args[3]! env liveGen tokF)
       else throwError m!"#trjitt_reflect_def: unexpected `cond` arity in `{e}`"
     | some ``Bool.casesOn =>
       if args.size == 4 then
-        reflectBoolBranch args[1]! env curTok
-          (fun tokT => reflectTail retKind args[3]! env tokT)
-          (fun tokF => reflectTail retKind args[2]! env tokF)
+        reflectBoolBranch args[1]! env liveGen curTok
+          (fun tokT => reflectTail retKind args[3]! env liveGen tokT)
+          (fun tokF => reflectTail retKind args[2]! env liveGen tokF)
       else throwError m!"#trjitt_reflect_def: unexpected `Bool.casesOn` arity in `{e}`"
     | some ``Option.casesOn =>
       -- `Option.casesOn α motive scrut noneArm someLam`
       if args.size == 5 then
-        reflectMemOpBind retKind args[2]! (some args[3]!) args[4]! env curTok
+        reflectMemOpBind retKind args[2]! (some args[3]!) args[4]! env liveGen curTok
       else throwError m!"#trjitt_reflect_def: unexpected `Option.casesOn` arity in `{e}`"
     | some ``Bind.bind =>
       -- `Bind.bind m inst α β scrut someLam`
       if args.size == 6 then
-        reflectMemOpBind retKind args[4]! none args[5]! env curTok
+        reflectMemOpBind retKind args[4]! none args[5]! env liveGen curTok
       else throwError m!"#trjitt_reflect_def: unexpected `Bind.bind` arity in `{e}`"
     | some ``Option.bind =>
       -- `Option.bind α β scrut someLam`
       if args.size == 4 then
-        reflectMemOpBind retKind args[2]! none args[3]! env curTok
+        reflectMemOpBind retKind args[2]! none args[3]! env liveGen curTok
       else throwError m!"#trjitt_reflect_def: unexpected `Option.bind` arity in `{e}`"
     | _ =>
       match retKind with
       | .u64 =>
-        reflectU64 e env curTok fun rv tok => return .ret rv (.var tok)
+        reflectU64 e env liveGen curTok fun rv tok => return .ret rv (.var tok)
       | .optionU64 =>
         match fn.constName? with
         | some ``Option.some =>
           if args.size == 2 then
-            reflectU64 args[1]! env curTok fun rv tok => return .ret rv (.var tok)
+            reflectU64 args[1]! env liveGen curTok fun rv tok => return .ret rv (.var tok)
           else throwError m!"#trjitt_reflect_def: unexpected `Option.some` arity in `{e}`"
         | some ``Pure.pure =>
           if args.size == 4 then
-            reflectU64 args[3]! env curTok fun rv tok => return .ret rv (.var tok)
+            reflectU64 args[3]! env liveGen curTok fun rv tok => return .ret rv (.var tok)
           else throwError m!"#trjitt_reflect_def: unexpected `Pure.pure` arity in `{e}`"
         | some ``Option.none =>
           let st ← get
@@ -1035,8 +1232,8 @@ private partial def reflectTail (retKind : RetKind) (e : Expr) (env : FVarMap)
             if pairE.getAppFn.isConstOf ``Prod.mk && pairE.getAppArgs.size == 4 then
               let valE := pairE.getAppArgs[2]!
               let memE := pairE.getAppArgs[3]!
-              expectLiveMemTok env curTok memE
-              reflectU64 valE env curTok fun rv tok => return .ret rv (.var tok)
+              expectLiveMemTok env liveGen memE
+              reflectU64 valE env liveGen curTok fun rv tok => return .ret rv (.var tok)
             else throwError m!"#trjitt_reflect_def: expected `some (val, mem)`, got `{e}`"
           else throwError m!"#trjitt_reflect_def: unexpected `Option.some` arity in `{e}`"
         | some ``Pure.pure =>
@@ -1045,8 +1242,8 @@ private partial def reflectTail (retKind : RetKind) (e : Expr) (env : FVarMap)
             if pairE.getAppFn.isConstOf ``Prod.mk && pairE.getAppArgs.size == 4 then
               let valE := pairE.getAppArgs[2]!
               let memE := pairE.getAppArgs[3]!
-              expectLiveMemTok env curTok memE
-              reflectU64 valE env curTok fun rv tok => return .ret rv (.var tok)
+              expectLiveMemTok env liveGen memE
+              reflectU64 valE env liveGen curTok fun rv tok => return .ret rv (.var tok)
             else throwError m!"#trjitt_reflect_def: expected `pure (val, mem)`, got `{e}`"
           else throwError m!"#trjitt_reflect_def: unexpected `Pure.pure` arity in `{e}`"
         | some ``Option.none =>
@@ -1059,16 +1256,27 @@ private partial def reflectTail (retKind : RetKind) (e : Expr) (env : FVarMap)
         match fn.constName? with
         | some ``Trjitt.Lcnf.LcnfOutcome.ok =>
           if args.size == 2 then
-            expectLiveMemTok env curTok args[1]!
-            reflectU64 args[0]! env curTok fun rv tok => return .ret rv (.var tok)
+            expectLiveMemTok env liveGen args[1]!
+            reflectU64 args[0]! env liveGen curTok fun rv tok => return .ret rv (.var tok)
           else throwError m!"#trjitt_reflect_def: unexpected `LcnfOutcome.ok` arity in `{e}`"
         | some ``Trjitt.Lcnf.LcnfOutcome.abort =>
           if args.size == 2 then
             let some errCode := extractU64Lit? args[0]!
               | throwError m!"#trjitt_reflect_def: `LcnfOutcome.abort` error code must be a `UInt64` literal, got `{args[0]!}`"
-            expectLiveMemTok env curTok args[1]!
+            expectLiveMemTok env liveGen args[1]!
             return .abortWith errCode (.var curTok)
           else throwError m!"#trjitt_reflect_def: unexpected `LcnfOutcome.abort` arity in `{e}`"
+        | some ``Trjitt.Lcnf.LcnfOutcome.trap =>
+          if args.size == 1 then
+            let codeE := args[0]!.consumeMData
+            if codeE.isConstOf ``Trjitt.Sbpf.ExitCode.divByZeroOrOverflow then
+              -- Emit an explicit trapping checked division by zero while consuming linear `curTok` cleanly.
+              let tmpId ← freshVar
+              return .letVal ⟨tmpId, .many⟩ (.primOp .udiv64Checked (.litU64 0) (.litU64 0))
+                (.ret (.var tmpId) (.var curTok))
+            else
+              throwError m!"#trjitt_reflect_def: explicit `LcnfOutcome.trap` only supports `.divByZeroOrOverflow` in tail position (memory `.trap .accessViolation` must arise from `GuestMem.load`/`store`), got `{e}`"
+          else throwError m!"#trjitt_reflect_def: unexpected `LcnfOutcome.trap` arity in `{e}`"
         | _ =>
           throwError m!"#trjitt_reflect_def: unsupported `LcnfOutcome` tail expression `{e}`"
 end
@@ -1091,32 +1299,32 @@ private structure ReflectResult where
   minFuel         : Nat
 
 private def collectParams (fnName : Name) (xs : Array Expr) :
-    ReflectM (List LcnfParam × List ReflectedParamInfo × FVarMap × Option Nat) := do
-  let mut lcnfParams : List LcnfParam := []
-  let mut origParams : List ReflectedParamInfo := []
+    ReflectM (Array LcnfParam × List ReflectedParamInfo × FVarMap × Option Nat) := do
+  let mut lcnfParams : Array LcnfParam := #[]
+  let mut origParams : Array ReflectedParamInfo := #[]
   let mut fvarMap : FVarMap := {}
   let mut memTokOpt : Option Nat := none
   for x in xs do
     let decl ← x.fvarId!.getDecl
     let pid ← freshVar
     if ← Meta.isProp decl.type then
-      lcnfParams := lcnfParams ++ [LcnfParam.mk pid .zero]
-      origParams := origParams ++ [ReflectedParamInfo.mk decl.userName .zero pid decl.type]
+      lcnfParams := lcnfParams.push (LcnfParam.mk pid .zero)
+      origParams := origParams.push (ReflectedParamInfo.mk decl.userName .zero pid decl.type)
       fvarMap := fvarMap.insert x.fvarId! .erased
     else if ← isUInt64Type decl.type then
-      lcnfParams := lcnfParams ++ [LcnfParam.mk pid .many]
-      origParams := origParams ++ [ReflectedParamInfo.mk decl.userName .many pid decl.type]
+      lcnfParams := lcnfParams.push (LcnfParam.mk pid .many)
+      origParams := origParams.push (ReflectedParamInfo.mk decl.userName .many pid decl.type)
       fvarMap := fvarMap.insert x.fvarId! (.scalar (.var pid))
     else if ← isGuestMemType decl.type then
       if memTokOpt.isSome then
         throwError m!"#trjitt_reflect_def: `{fnName}` has multiple `GuestMem` parameters; expected at most one linear token"
-      lcnfParams := lcnfParams ++ [LcnfParam.mk pid .one]
-      origParams := origParams ++ [ReflectedParamInfo.mk decl.userName .one pid decl.type]
-      fvarMap := fvarMap.insert x.fvarId! (.memTok pid)
+      lcnfParams := lcnfParams.push (LcnfParam.mk pid .one)
+      origParams := origParams.push (ReflectedParamInfo.mk decl.userName .one pid decl.type)
+      fvarMap := fvarMap.insert x.fvarId! (.memVar 0)
       memTokOpt := some pid
     else
       throwError m!"#trjitt_reflect_def: unsupported parameter `{decl.userName} : {decl.type}` in `{fnName}` (expected `UInt64`, `GuestMem`, or `Prop`)"
-  return (lcnfParams, origParams, fvarMap, memTokOpt)
+  return (lcnfParams, origParams.toList, fvarMap, memTokOpt)
 
 private def reflectDefinition (fnName : Name) (targetStr : String) : MetaM ReflectResult := do
   let env ← getEnv
@@ -1135,12 +1343,12 @@ private def reflectDefinition (fnName : Name) (targetStr : String) : MetaM Refle
     let ((finalParams, curTok, hasMemParam), st2) ←
       (do
         match memTokOpt with
-        | some tid => return (lcnfParams, tid, true)
+        | some tid => return (lcnfParams.toList, tid, true)
         | none =>
           let tid ← freshVar
-          return (lcnfParams ++ [LcnfParam.mk tid .one], tid, false) : ReflectM (List LcnfParam × Nat × Bool)
+          return ((lcnfParams.push (LcnfParam.mk tid .one)).toList, tid, false) : ReflectM (List LcnfParam × Nat × Bool)
       ).run st1
-    let (bodyCode, st3) ← (reflectTail retKind body fvarMap curTok).run st2
+    let (bodyCode, st3) ← (reflectTail retKind body fvarMap 0 curTok).run st2
     let lcnfFun : LcnfFun := { name := targetStr, params := finalParams, body := bodyCode }
     let minFuel := codeFuelBound bodyCode + 4
     return {
@@ -1155,15 +1363,18 @@ macro_rules
   | `(tactic| trjitt_reflect_split_close) =>
     `(tactic| (
       first
+      | done
       | rfl
+      | trivial
+      | exact ⟨rfl, rfl⟩
+      | (simp only [Trjitt.Lcnf.ReflectDef.LcnfMatchesOptionState]; first | rfl | trivial | exact ⟨rfl, rfl⟩)
       | (split <;> (try simp only [*,
           Trjitt.Lcnf.evalLcnf, Trjitt.Lcnf.evalArgU64, Trjitt.Lcnf.evalArgMem,
-          Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set,
+          Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set_apply, Trjitt.Lcnf.LcnfEnv.empty_apply,
           Trjitt.Lcnf.findJpWithTail, Trjitt.Lcnf.bindJpParams,
           Trjitt.Lcnf.ReflectDef.optionU64ToLcnfOutcome,
           Trjitt.Lcnf.ReflectDef.memOptionToLcnfOutcome,
-          Trjitt.Lcnf.ReflectDef.lcnfOutcomeToOptionState,
-          Trjitt.Lcnf.ReflectDef.effMemAddr_zero,
+          Trjitt.Lcnf.ReflectDef.effMemAddr_zero, Trjitt.Lcnf.ReflectDef.reduceEffMemAddr,
           Trjitt.Lcnf.ReflectDef.uint64_shl_mask63,
           Trjitt.Lcnf.ReflectDef.uint64_shr_mask63,
           Trjitt.Lcnf.ReflectDef.if_evalJcc64_eq,
@@ -1172,8 +1383,11 @@ macro_rules
           Trjitt.Lcnf.ReflectDef.if_evalJcc64_le,
           Trjitt.Lcnf.ReflectDef.if_evalJcc64_gt,
           Trjitt.Lcnf.ReflectDef.if_evalJcc64_ge,
+          Trjitt.Lcnf.ReflectDef.if_evalJcc64_set,
           Trjitt.Lcnf.ReflectDef.evalJcc64_ne_bool01,
           Trjitt.Lcnf.ReflectDef.evalJcc64_eq_bool01,
+          Trjitt.Lcnf.ReflectDef.if_xor1_bool01,
+          Trjitt.Lcnf.ReflectDef.if_xor1_prop01,
           Trjitt.Lcnf.ReflectDef.if_bool_not,
           Trjitt.Lcnf.ReflectDef.if_beq_u64_true,
           Trjitt.Lcnf.ReflectDef.if_bne_u64_true,
@@ -1181,8 +1395,11 @@ macro_rules
           Trjitt.Lcnf.ReflectDef.if_not_prop_eq,
           Trjitt.Lcnf.ReflectDef.lcnfQty_bne_self,
           Option.bind_eq_bind, Option.bind, Pure.pure, Bind.bind,
-          Bool.or_false, Bool.false_or, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, Nat.reduceBEq]) <;>
-          trjitt_reflect_split_close)
+          decide_eq_true, decide_eq_false, Bool.or_false, Bool.false_or,
+          Bool.or_true, Bool.true_or, Bool.and_false, Bool.false_and,
+          Bool.and_true, Bool.true_and, beq_self_eq_true, Bool.false_eq_true,
+          ↓reduceIte, Nat.reduceBEq]) <;>
+          all_goals trjitt_reflect_split_close)
     ))
 
 syntax "trjitt_reflect_ne_oof_close" : tactic
@@ -1190,14 +1407,15 @@ macro_rules
   | `(tactic| trjitt_reflect_ne_oof_close) =>
     `(tactic| (
       first
+      | done
       | (intro h; cases h)
       | (split <;> (try simp only [*,
           Trjitt.Lcnf.evalLcnf, Trjitt.Lcnf.evalArgU64, Trjitt.Lcnf.evalArgMem,
-          Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set,
+          Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set_apply, Trjitt.Lcnf.LcnfEnv.empty_apply,
           Trjitt.Lcnf.findJpWithTail, Trjitt.Lcnf.bindJpParams,
-          Trjitt.Lcnf.ReflectDef.effMemAddr_zero, Trjitt.Lcnf.ReflectDef.lcnfQty_bne_self,
+          Trjitt.Lcnf.ReflectDef.effMemAddr_zero, Trjitt.Lcnf.ReflectDef.reduceEffMemAddr, Trjitt.Lcnf.ReflectDef.lcnfQty_bne_self,
           Bool.or_false, Bool.false_or, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, Nat.reduceBEq]) <;>
-          trjitt_reflect_ne_oof_close)
+          all_goals trjitt_reflect_ne_oof_close)
     ))
 
 /-- Kernel-checked bridge tactic closing `evalLcnfFun <minFuel> <target> [args...] mem = ...`
@@ -1210,12 +1428,11 @@ macro "trjitt_reflect_close_bridge " targetId:ident fnId:ident : tactic =>
         Trjitt.Lcnf.evalLcnfFun, Trjitt.Lcnf.evalLcnfFunWithGhost,
         Trjitt.Lcnf.initFunEnv, Trjitt.Lcnf.initFunEnvWithGhost, Trjitt.Lcnf.initFunEnvAux,
         Trjitt.Lcnf.evalLcnf, Trjitt.Lcnf.evalArgU64, Trjitt.Lcnf.evalArgMem,
-        Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set,
+        Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set_apply, Trjitt.Lcnf.LcnfEnv.empty_apply,
         Trjitt.Lcnf.findJpWithTail, Trjitt.Lcnf.bindJpParams,
         Trjitt.Lcnf.ReflectDef.optionU64ToLcnfOutcome,
         Trjitt.Lcnf.ReflectDef.memOptionToLcnfOutcome,
-        Trjitt.Lcnf.ReflectDef.lcnfOutcomeToOptionState,
-        Trjitt.Lcnf.ReflectDef.effMemAddr_zero,
+        Trjitt.Lcnf.ReflectDef.effMemAddr_zero, Trjitt.Lcnf.ReflectDef.reduceEffMemAddr,
         Trjitt.Lcnf.ReflectDef.uint64_shl_mask63,
         Trjitt.Lcnf.ReflectDef.uint64_shr_mask63,
         Trjitt.Lcnf.ReflectDef.if_evalJcc64_eq,
@@ -1224,8 +1441,11 @@ macro "trjitt_reflect_close_bridge " targetId:ident fnId:ident : tactic =>
         Trjitt.Lcnf.ReflectDef.if_evalJcc64_le,
         Trjitt.Lcnf.ReflectDef.if_evalJcc64_gt,
         Trjitt.Lcnf.ReflectDef.if_evalJcc64_ge,
+        Trjitt.Lcnf.ReflectDef.if_evalJcc64_set,
         Trjitt.Lcnf.ReflectDef.evalJcc64_ne_bool01,
         Trjitt.Lcnf.ReflectDef.evalJcc64_eq_bool01,
+        Trjitt.Lcnf.ReflectDef.if_xor1_bool01,
+        Trjitt.Lcnf.ReflectDef.if_xor1_prop01,
         Trjitt.Lcnf.ReflectDef.if_bool_not,
         Trjitt.Lcnf.ReflectDef.if_beq_u64_true,
         Trjitt.Lcnf.ReflectDef.if_bne_u64_true,
@@ -1233,8 +1453,11 @@ macro "trjitt_reflect_close_bridge " targetId:ident fnId:ident : tactic =>
         Trjitt.Lcnf.ReflectDef.if_not_prop_eq,
         Trjitt.Lcnf.ReflectDef.lcnfQty_bne_self,
         Option.bind_eq_bind, Option.bind, Pure.pure, Bind.bind,
-        Bool.or_false, Bool.false_or, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, Nat.reduceBEq]
-      trjitt_reflect_split_close
+        decide_eq_true, decide_eq_false, Bool.or_false, Bool.false_or,
+        Bool.or_true, Bool.true_or, Bool.and_false, Bool.false_and,
+        Bool.and_true, Bool.true_and, beq_self_eq_true, Bool.false_eq_true,
+        ↓reduceIte, Nat.reduceBEq]
+      all_goals trjitt_reflect_split_close
     ))
 
 private def buildPiType (params : List (Ident × Term)) (body : Term) : CommandElabM Term := do
@@ -1269,7 +1492,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
         let tyTerm ← PrettyPrinter.delab decl.type
         out := out.push (pinfo.userName, pinfo.qty, tyTerm)
       return out
-  let mut piParams : List (Ident × Term) := []
+  let mut piParams : Array (Ident × Term) := #[]
   let mut allIntroIds : Array Ident := #[]
   let mut fnArgs : Array Term := #[]
   let mut manyArgs : Array Term := #[]
@@ -1282,7 +1505,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
       else
         uName
     let pid := mkIdent cleanName
-    piParams := piParams ++ [(pid, tyTerm)]
+    piParams := piParams.push (pid, tyTerm)
     allIntroIds := allIntroIds.push pid
     fnArgs := fnArgs.push pid
     if qty == .many then
@@ -1296,7 +1519,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
     | none =>
       let mid := mkIdent `mem
       let memTy ← `(Trjitt.Sbpf.GuestMem)
-      piParams := piParams ++ [(mid, memTy)]
+      piParams := piParams.push (mid, memTy)
       allIntroIds := allIntroIds.push mid
       pure mid
   let fuelId := mkIdent `fuel
@@ -1304,7 +1527,8 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
   let minFuelTerm := natToTerm res.minFuel
   let natTy ← `(Nat)
   let hFuelTy ← `($minFuelTerm ≤ $fuelId)
-  piParams := piParams ++ [(fuelId, natTy), (hFuelId, hFuelTy)]
+  piParams := piParams.push (fuelId, natTy) |>.push (hFuelId, hFuelTy)
+  let piParamsList := piParams.toList
   allIntroIds := allIntroIds.push fuelId |>.push hFuelId
   let allCallTerms : Array Term := allIntroIds.map fun id => id
   let manyListTerm ← listToTerm manyArgs.toList
@@ -1316,7 +1540,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
   | .u64 =>
     let eqBody ← `(Trjitt.Lcnf.evalLcnfFun $fuelId $targetIdent $manyListTerm $memId =
       Trjitt.Lcnf.LcnfOutcome.ok $fnCallTerm $memId)
-    let eqType ← buildPiType piParams eqBody
+    let eqType ← buildPiType piParamsList eqBody
     let eqCmd ← `(command|
       theorem $eqId : $eqType := by
         intro $allIntroIds*
@@ -1328,7 +1552,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
         Trjitt.Lcnf.LcnfOutcome.ok $fnCallTerm $memId ∧
       Trjitt.Lcnf.evalLcnfImpFun $fuelId $targetIdent $manyListTerm $memId =
         Trjitt.Lcnf.LcnfOutcome.ok $fnCallTerm $memId)
-    let impType ← buildPiType piParams impBody
+    let impType ← buildPiType piParamsList impBody
     let impCmd ← `(command|
       theorem $impId : $impType := by
         intro $allIntroIds*
@@ -1343,7 +1567,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
     let errTerm ← u64ToTerm res.abortErrCode
     let eqBody ← `(Trjitt.Lcnf.evalLcnfFun $fuelId $targetIdent $manyListTerm $memId =
       Trjitt.Lcnf.ReflectDef.optionU64ToLcnfOutcome $errTerm $memId $fnCallTerm)
-    let eqType ← buildPiType piParams eqBody
+    let eqType ← buildPiType piParamsList eqBody
     let eqCmd ← `(command|
       theorem $eqId : $eqType := by
         intro $allIntroIds*
@@ -1356,7 +1580,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
         Trjitt.Lcnf.ReflectDef.optionU64ToLcnfOutcome $errTerm $memId $fnCallTerm ∧
       Trjitt.Lcnf.evalLcnfImpFun $fuelId $targetIdent $manyListTerm $memId =
         Trjitt.Lcnf.ReflectDef.optionU64ToLcnfOutcome $errTerm $memId $fnCallTerm)
-    let impType ← buildPiType piParams impBody
+    let impType ← buildPiType piParamsList impBody
     let impCmd ← `(command|
       theorem $impId : $impType := by
         intro $allIntroIds*
@@ -1371,7 +1595,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
     if !res.hasExplicitNone then
       let eqBody ← `(Trjitt.Lcnf.evalLcnfFun $fuelId $targetIdent $manyListTerm $memId =
         Trjitt.Lcnf.ReflectDef.memOptionToLcnfOutcome $fnCallTerm)
-      let eqType ← buildPiType piParams eqBody
+      let eqType ← buildPiType piParamsList eqBody
       let eqCmd ← `(command|
         theorem $eqId : $eqType := by
           intro $allIntroIds*
@@ -1384,7 +1608,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
           Trjitt.Lcnf.ReflectDef.memOptionToLcnfOutcome $fnCallTerm ∧
         Trjitt.Lcnf.evalLcnfImpFun $fuelId $targetIdent $manyListTerm $memId =
           Trjitt.Lcnf.ReflectDef.memOptionToLcnfOutcome $fnCallTerm)
-      let impType ← buildPiType piParams impBody
+      let impType ← buildPiType piParamsList impBody
       let impCmd ← `(command|
         theorem $impId : $impType := by
           intro $allIntroIds*
@@ -1396,62 +1620,33 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
             exact hbase)
       elabCommand impCmd
     else
-      let eqBody ← `(Trjitt.Lcnf.ReflectDef.lcnfOutcomeToOptionState
-        (Trjitt.Lcnf.evalLcnfFun $fuelId $targetIdent $manyListTerm $memId) = $fnCallTerm)
-      let eqType ← buildPiType piParams eqBody
+      let errTerm ← u64ToTerm res.abortErrCode
+      let eqBody ← `(Trjitt.Lcnf.ReflectDef.LcnfMatchesOptionState $errTerm
+        (Trjitt.Lcnf.evalLcnfFun $fuelId $targetIdent $manyListTerm $memId) $fnCallTerm)
+      let eqType ← buildPiType piParamsList eqBody
       let eqCmd ← `(command|
         theorem $eqId : $eqType := by
           intro $allIntroIds*
-          have hne : Trjitt.Lcnf.evalLcnfFun $minFuelTerm $targetIdent $manyListTerm $memId ≠ .outOfFuel := by
-            unfold $targetIdent
-            simp only [
-              Trjitt.Lcnf.evalLcnfFun, Trjitt.Lcnf.evalLcnfFunWithGhost,
-              Trjitt.Lcnf.initFunEnv, Trjitt.Lcnf.initFunEnvWithGhost, Trjitt.Lcnf.initFunEnvAux,
-              Trjitt.Lcnf.evalLcnf, Trjitt.Lcnf.evalArgU64, Trjitt.Lcnf.evalArgMem,
-              Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set,
-              Trjitt.Lcnf.findJpWithTail, Trjitt.Lcnf.bindJpParams,
-              Trjitt.Lcnf.ReflectDef.effMemAddr_zero, Trjitt.Lcnf.ReflectDef.lcnfQty_bne_self,
-              Bool.or_false, Bool.false_or, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, Nat.reduceBEq]
-            repeat (first | (intro h; cases h) | (split <;> simp only [*,
-              Trjitt.Lcnf.evalLcnf, Trjitt.Lcnf.evalArgU64, Trjitt.Lcnf.evalArgMem,
-              Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set,
-              Trjitt.Lcnf.findJpWithTail, Trjitt.Lcnf.bindJpParams,
-              Trjitt.Lcnf.ReflectDef.effMemAddr_zero, Trjitt.Lcnf.ReflectDef.lcnfQty_bne_self,
-              Bool.or_false, Bool.false_or, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, Nat.reduceBEq]))
+          have hbase : Trjitt.Lcnf.ReflectDef.LcnfMatchesOptionState $errTerm
+              (Trjitt.Lcnf.evalLcnfFun $minFuelTerm $targetIdent $manyListTerm $memId) $fnCallTerm := by
+            trjitt_reflect_close_bridge $targetIdent $fnGlobalId
+          have hne := Trjitt.Lcnf.ReflectDef.lcnfMatchesOptionState_ne_outOfFuel hbase
           rw [Trjitt.Lcnf.ReflectDef.evalLcnfFun_fuel_mono rfl hne $hFuelId]
-          trjitt_reflect_close_bridge $targetIdent $fnGlobalId)
+          exact hbase)
       elabCommand eqCmd
       let impBody ← `(
-        Trjitt.Lcnf.ReflectDef.lcnfOutcomeToOptionState
-          (Trjitt.Lcnf.evalLcnfFun $fuelId (Trjitt.Lcnf.eraseZeroQtyFun $targetIdent) $manyListTerm $memId) =
+        Trjitt.Lcnf.ReflectDef.LcnfMatchesOptionState $errTerm
+          (Trjitt.Lcnf.evalLcnfFun $fuelId (Trjitt.Lcnf.eraseZeroQtyFun $targetIdent) $manyListTerm $memId)
           $fnCallTerm ∧
-        Trjitt.Lcnf.ReflectDef.lcnfOutcomeToOptionState
-          (Trjitt.Lcnf.evalLcnfImpFun $fuelId $targetIdent $manyListTerm $memId) =
+        Trjitt.Lcnf.ReflectDef.LcnfMatchesOptionState $errTerm
+          (Trjitt.Lcnf.evalLcnfImpFun $fuelId $targetIdent $manyListTerm $memId)
           $fnCallTerm)
-      let impType ← buildPiType piParams impBody
+      let impType ← buildPiType piParamsList impBody
       let impCmd ← `(command|
         theorem $impId : $impType := by
           intro $allIntroIds*
           have hbase := $eqCallTerm
-          have hne : Trjitt.Lcnf.evalLcnfFun $fuelId $targetIdent $manyListTerm $memId ≠ .outOfFuel := by
-            have hne0 : Trjitt.Lcnf.evalLcnfFun $minFuelTerm $targetIdent $manyListTerm $memId ≠ .outOfFuel := by
-              unfold $targetIdent
-              simp only [
-                Trjitt.Lcnf.evalLcnfFun, Trjitt.Lcnf.evalLcnfFunWithGhost,
-                Trjitt.Lcnf.initFunEnv, Trjitt.Lcnf.initFunEnvWithGhost, Trjitt.Lcnf.initFunEnvAux,
-                Trjitt.Lcnf.evalLcnf, Trjitt.Lcnf.evalArgU64, Trjitt.Lcnf.evalArgMem,
-                Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set,
-                Trjitt.Lcnf.findJpWithTail, Trjitt.Lcnf.bindJpParams,
-                Trjitt.Lcnf.ReflectDef.effMemAddr_zero, Trjitt.Lcnf.ReflectDef.lcnfQty_bne_self,
-                Bool.or_false, Bool.false_or, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, Nat.reduceBEq]
-              repeat (first | (intro h; cases h) | (split <;> simp only [*,
-                Trjitt.Lcnf.evalLcnf, Trjitt.Lcnf.evalArgU64, Trjitt.Lcnf.evalArgMem,
-                Trjitt.Lcnf.evalArg, Trjitt.Lcnf.evalPrimOp, Trjitt.Lcnf.LcnfEnv.set,
-                Trjitt.Lcnf.findJpWithTail, Trjitt.Lcnf.bindJpParams,
-                Trjitt.Lcnf.ReflectDef.effMemAddr_zero, Trjitt.Lcnf.ReflectDef.lcnfQty_bne_self,
-                Bool.or_false, Bool.false_or, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, Nat.reduceBEq]))
-            rw [Trjitt.Lcnf.ReflectDef.evalLcnfFun_fuel_mono rfl hne0 $hFuelId]
-            exact hne0
+          have hne := Trjitt.Lcnf.ReflectDef.lcnfMatchesOptionState_ne_outOfFuel hbase
           constructor
           · rw [Trjitt.Lcnf.lcnf_zero_erasure_fun_sound $targetIdent $qttId $fuelId $manyListTerm $memId
               (fun _ => some .erased) _ rfl hne]
@@ -1461,7 +1656,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
       elabCommand impCmd
   | .lcnfOutcome =>
     let eqBody ← `(Trjitt.Lcnf.evalLcnfFun $fuelId $targetIdent $manyListTerm $memId = $fnCallTerm)
-    let eqType ← buildPiType piParams eqBody
+    let eqType ← buildPiType piParamsList eqBody
     let eqCmd ← `(command|
       theorem $eqId : $eqType := by
         intro $allIntroIds*
@@ -1477,7 +1672,7 @@ elab "#trjitt_reflect_def " fnIdent:ident " as " targetIdent:ident : command => 
         $fnCallTerm ∧
       Trjitt.Lcnf.evalLcnfImpFun $fuelId $targetIdent $manyListTerm $memId =
         $fnCallTerm)
-    let impType ← buildPiType piParams impBody
+    let impType ← buildPiType piParamsList impBody
     let impCmd ← `(command|
       theorem $impId : $impType := by
         intro $allIntroIds*
@@ -1575,13 +1770,120 @@ def checkedVaultMemDeposit (addr amt cap : UInt64) (_hCap : amt ≤ cap) (mem : 
 #trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.checkedVaultMemDepositLcnf_eq_lean_def
 #trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.checkedVaultMemDepositLcnf_erased_and_imp_eq_lean_def
 
+/-- **Live Demo 5 (Stateful `Option (UInt64 × GuestMem)` with Explicit `none` Guard,
+    Immutable `fvarMap` on `GuestMem.load`, and Non-Collapsing `LcnfMatchesOptionState`):**
+    Exercises `LcnfMatchesOptionState` (preserving `.trap .accessViolation` vs `.abort 1` vs
+    `.typeError` / `.outOfFuel` without collapsing traps to `none`). -/
+def guardedOptMemDeposit (addr amt cap : UInt64) (_hCap : amt ≤ cap) (mem : GuestMem) :
+    Option (UInt64 × GuestMem) := do
+  let cur ← mem.load .b8 addr
+  let next := cur + amt
+  if next < cur || cap < next then
+    none
+  else
+    let mem' ← mem.store .b8 addr next
+    pure (next, mem')
+
+#trjitt_reflect_def guardedOptMemDeposit as guardedOptMemDepositLcnf
+
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.guardedOptMemDepositLcnf_qtt_linear
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.guardedOptMemDepositLcnf_eq_lean_def
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.guardedOptMemDepositLcnf_erased_and_imp_eq_lean_def
+
+/-- **Live Demo 6 (Explicit `.trap .divByZeroOrOverflow` in `LcnfOutcome`):**
+    Verifies `.trap` tail reflection preserves exact `.trap .divByZeroOrOverflow` without
+    collapsing to `none` or `.abort`. -/
+def checkedNonZeroDivTrap (x : UInt64) (mem : GuestMem) : LcnfOutcome :=
+  if x == 0 then .trap .divByZeroOrOverflow
+  else .ok (x + 1) mem
+
+#trjitt_reflect_def checkedNonZeroDivTrap as checkedNonZeroDivTrapLcnf
+
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.checkedNonZeroDivTrapLcnf_qtt_linear
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.checkedNonZeroDivTrapLcnf_eq_lean_def
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.checkedNonZeroDivTrapLcnf_erased_and_imp_eq_lean_def
+
+/-- **Live Demo 7 (Bitwise `.set` Mask Test Reflected as Canonical `{0, 1}` Bool Scalar):**
+    Verifies `(x &&& mask) != 0` lowers via `and64` + `cmpNe 0` (NOT raw `and64`) so
+    negation (`!hit` → `xor 1`) stays exact even when `x &&& mask > 1` (e.g. `4`). -/
+def bitmaskFlagContract (x mask : UInt64) : UInt64 :=
+  let hit := (x &&& mask) != 0
+  cond (!hit) (x + 1) (x + 2)
+
+#trjitt_reflect_def bitmaskFlagContract as bitmaskFlagContractLcnf
+
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.bitmaskFlagContractLcnf_qtt_linear
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.bitmaskFlagContractLcnf_eq_lean_def
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.bitmaskFlagContractLcnf_erased_and_imp_eq_lean_def
+
+/-- **Live Demo 8 (Non-Zero Signed 16-Bit Memory Offsets in `GuestMem.load`/`GuestMem.store`):**
+    Exercises positive (`addr + 8`) and negative (`addr - 8`) signed `Int16` displacements
+    reflected directly into `.letMemLoad` / `.letMemStore` offset fields (never hardcoded to `0`!),
+    with kernel-verified bridge equivalence via `reduceEffMemAddr`. -/
+def offsetVaultTransfer (addr amt : UInt64) (_hPos : 0 < amt) (mem : GuestMem) :
+    LcnfOutcome :=
+  match mem.load .b8 (addr - 8) with
+  | none => .trap .accessViolation
+  | some srcBal =>
+    if srcBal < amt then
+      .abort 10 mem
+    else
+      match mem.load .b8 (addr + 8) with
+      | none => .trap .accessViolation
+      | some dstBal =>
+        match mem.store .b8 (addr - 8) (srcBal - amt) with
+        | none => .trap .accessViolation
+        | some mem1 =>
+          match mem1.store .b8 (addr + 8) (dstBal + amt) with
+          | none => .trap .accessViolation
+          | some mem2 => .ok (dstBal + amt) mem2
+
+#trjitt_reflect_def offsetVaultTransfer as offsetVaultTransferLcnf
+
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.offsetVaultTransferLcnf_qtt_linear
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.offsetVaultTransferLcnf_eq_lean_def
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.offsetVaultTransferLcnf_erased_and_imp_eq_lean_def
+
+mutual
+/-- Collect all `Int16` memory displacement offsets emitted by `.letMemLoad` / `.letMemStore`
+    nodes in an `LcnfCode` AST in a single `O(N)` `Array.push` pass. -/
+private def collectMemOffsetsAux (acc : Array Int16) : LcnfCode → Array Int16
+  | .letVal _ _ body => collectMemOffsetsAux acc body
+  | .letMemLoad _ _ _ _ off _ body => collectMemOffsetsAux (acc.push off) body
+  | .letMemStore _ _ _ off _ _ body => collectMemOffsetsAux (acc.push off) body
+  | .assertGuard _ _ _ _ _ body => collectMemOffsetsAux acc body
+  | .jpDecl _ _ jpBody body =>
+    let acc1 := collectMemOffsetsAux acc jpBody
+    collectMemOffsetsAux acc1 body
+  | .jpLoop _ _ _ loopBody => collectMemOffsetsAux acc loopBody
+  | .ifCond _ _ _ t f =>
+    let acc1 := collectMemOffsetsAux acc t
+    collectMemOffsetsAux acc1 f
+  | .casesTag _ arms defArm =>
+    let acc1 := collectMemOffsetsArmsAux acc arms
+    collectMemOffsetsAux acc1 defArm
+  | .jmp _ _ | .abortWith _ _ | .ret _ _ => acc
+
+private def collectMemOffsetsArmsAux (acc : Array Int16) : List (UInt64 × LcnfCode) → Array Int16
+  | [] => acc
+  | (_, c) :: rest => collectMemOffsetsArmsAux (collectMemOffsetsAux acc c) rest
+end
+
+/-- Witness confirming `offsetVaultTransferLcnf` emits genuine non-zero signed 16-bit offsets
+    (`[-8, 8, -8, 8]`) inside its reflected `.letMemLoad` / `.letMemStore` AST! -/
+theorem offsetVaultTransferLcnf_uses_nonzero_int16_offsets :
+    (collectMemOffsetsAux #[] offsetVaultTransferLcnf.body).toList = [-8, 8, -8, 8] := by
+  decide
+
+#trjitt_verify_axioms Trjitt.Lcnf.ReflectDef.offsetVaultTransferLcnf_uses_nonzero_int16_offsets
+
 /-! ### 6. Concrete Non-Vacuity Witness -/
 
 /-- Non-vacuity witness confirming all 4 reflected contracts evaluate cleanly on concrete
     inputs, match their original Lean 4 definitions, and satisfy `checkQttLinearFun = true`. -/
 theorem reflectDef_nonVacuous_witness :
     let emptyReg : MemRegion := { vaddr := 0, data := ByteArray.empty, writable := false }
-    let inReg : MemRegion := { vaddr := 0x400000000, data := ByteArray.mk (Array.replicate 16 0), writable := true }
+    let inReg : MemRegion := { vaddr := 0x400000000, data := Trjitt.Sbpf.zeroByteArray 16, writable := true }
     let mem0 : GuestMem := { rodata := emptyReg, stack := emptyReg, heap := emptyReg, input := inReg }
     let hCap : (40 : UInt64) ≤ 100 := by decide
     let hNz : (7 : UInt64) ≠ 0 := by decide
@@ -1625,10 +1927,8 @@ theorem reflectDef_nonVacuous_witness :
   have hmem1 : vaultMemDeposit 0x400000000 25 hPos mem0 = some (25, m1) := by
     simp [vaultMemDeposit, hld0, hm1s]
   have hmem2 : checkedVaultMemDeposit 0x400000000 40 100 hCap mem0 = .ok 40 m2 := by
-    have hlt1 : ¬((0 : UInt64) + 40 < 0) := by decide
-    have hlt2 : ¬((100 : UInt64) < (0 : UInt64) + 40) := by decide
     have hadd : (0 : UInt64) + 40 = 40 := by decide
-    simp [checkedVaultMemDeposit, hld0, hlt1, hlt2, hadd, hm2s]
+    simp [checkedVaultMemDeposit, hld0, hadd, hm2s]
   refine ⟨?_, ?_, ?_, ?_, h4, ⟨m1, ?_, hm1l⟩, ⟨m2, ?_, hm2l⟩, hdep1, by simp [hmem1]⟩
   · simpa [hdep1, optionU64ToLcnfOutcome] using h1
   · simpa [hdep2, optionU64ToLcnfOutcome] using h2

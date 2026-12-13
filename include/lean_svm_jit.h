@@ -72,6 +72,9 @@ typedef struct LeanSvmElfInfo {
 /* Opaque `mmap`-backed LiteSVM runtime handle */
 typedef struct LiteSvmInstance LiteSvmInstance;
 
+/* Opaque pre-compiled sBPF program handle for zero-hash, lock-free O(1) warm execution */
+typedef struct LeanSvmCompiledProgram LeanSvmCompiledProgram;
+
 /* Core JIT & Verifier C ABI */
 uint64_t lean_svm_jit_abi_version(void);
 int64_t  lean_svm_jit_parse_elf(const uint8_t *elf, uint64_t elf_len, LeanSvmElfInfo *out_info);
@@ -84,6 +87,13 @@ int64_t  lean_svm_jit_exec_native(const uint8_t *code, uint64_t code_len,
                                   LeanSvmJitContext *ctx);
 int64_t  lean_svm_jit_run_elf(const uint8_t *elf, uint64_t elf_len,
                               uint32_t mode, LeanSvmJitContext *ctx);
+
+/* Pre-compiled program handle C ABI (compile once, execute O(1) with zero hashing/locking) */
+int64_t  lean_svm_jit_compile_program(const uint8_t *elf, uint64_t elf_len,
+                                      LeanSvmCompiledProgram **out_prog);
+int64_t  lean_svm_jit_exec_program(const LeanSvmCompiledProgram *prog,
+                                   LeanSvmJitContext *ctx);
+void     lean_svm_jit_free_program(LeanSvmCompiledProgram *prog);
 
 /* Drop-in LiteSVM C ABI */
 LiteSvmInstance   *litesvm_new(void);

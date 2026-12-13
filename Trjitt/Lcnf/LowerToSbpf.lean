@@ -7,37 +7,35 @@
   1. Register allocation & liveness-driven register reuse in `r0..r6` (`r7..r9` cycle-breaking
      temps & ALU/branch scratch, `r10` untouched sBPF frame pointer).
   2. Cycle-breaking parallel register moves at `.jmp` and `.jpLoop` entry powered directly by
-     `Trjitt.Pass.ParallelMoves.emitParallelMoves` + `execMoves_spec_nonFixed` (handling
+     `Trjitt.Lcnf.ParallelMoves.emitParallelMoves` + `execMoves_spec_nonFixed` (handling
      arbitrary register cycles, non-contiguous destination sets around lexically captured outer
      variables, duplicate register arguments, and 64-bit literal arguments after `.zero`/`.one`
      parameter erasure).
   3. Zero-cost QTT erasure: `.zero` proof/type/ghost binders/params/args and `.one` linear
      `GuestMem` tokens emit 0 sBPF instructions and occupy 0 registers
      (`compileLcnfToSbpf_zero_erasure`).
-  4. Universal all-programs compiler theorems:
+  4. Direct immediate ALU64 (`alu64Imm`), direct-`dst` endianness, and immediate `casesTag`
+     (`jcc64Imm`) codegen avoiding unnecessary `r8`/`r9` scratch dances, plus canonical
+     8-byte raw-bytecode serialization (`encodeProgramText`) with verified decode round-trip.
+  5. Universal all-programs compiler theorems:
      - `compileLcnfToSbpf_sound_outcome` (unified `.ok` / `.abort` / `.trap`)
      - `compileLcnfToSbpf_sound` (headline clean-return `r0 = retVal ∧ mem = mem'`)
      - `compileLcnfToSbpf_abort_sound` (`SvmStep` early abort `r0 = errCode ∧ mem = mem'`)
      - `compileLcnfToSbpf_trap_sound` (`.divByZeroOrOverflow` / `.accessViolation`)
-     - `compileAndOptimizeLcnf_sound` & `compileAndOptimizeLcnf_abort_sound`:
-       direct composition with `Trjitt.Pass.Pipeline.optimizeSbpf_sound`
-       (`Peephole >>> WindowedRce >>> DynamicFrame`).
-  5. Concrete non-vacuous Solana contracts:
+     - `encodeProgramText_size`, `readRawWord_encodeProgramText`, `decodeAt_encodeProgramText_v3`.
+  6. Concrete non-vacuous Solana contracts:
      - `solanaVaultFun` (SolanaVault deposit/withdraw with `.zero` solvency proof parameter,
        `.one` linear `GuestMem` token, `casesTag` dispatch, `assertGuard`, and mixed-qty `jpDecl`)
      - `countdownLoopFun` (bounded tail-join `jpLoop` with 2-cycle parallel register swap).
 -/
 
 import Trjitt.Lcnf.LinearCheck
-import Trjitt.Pass.ParallelMoves
-import Trjitt.Pass.Pipeline
+import Trjitt.Lcnf.ParallelMoves
 
 namespace Trjitt.Lcnf
 
 open Trjitt.Sbpf
-open Trjitt.Pass.ParallelMoves
-open Trjitt.Pass.Ir
-open Trjitt.Pass.Pipeline
+open Trjitt.Lcnf.ParallelMoves
 
 /-! ### 1. Compile Errors, Register Maps & Join-Point Descriptors -/
 
@@ -293,7 +291,7 @@ def emitPostFix : List (Reg × PostFixOp) → List Insn
   | (dst, .loadImm v)    :: rest => emitLoadU64 dst v ++ emitPostFix rest
 
 /-- Emit verified cycle-breaking parallel register assignments `manyArgs ↦ dstRegs`
-    using `Trjitt.Pass.ParallelMoves.emitParallelMoves 0 7` (temp slots `r7..r9`, never `r10`). -/
+    using `Trjitt.Lcnf.ParallelMoves.emitParallelMoves 0 7` (temp slots `r7..r9`, never `r10`). -/
 def emitArgParallelMoves (regMap : RegMap) (dstRegs : List Reg) (manyArgs : List LcnfArg) :
     Except CompileError (List Insn) := do
   if dstRegs.length != manyArgs.length then throw .arityMismatch
@@ -302,37 +300,96 @@ def emitArgParallelMoves (regMap : RegMap) (dstRegs : List Reg) (manyArgs : List
   let (pmOps, _) := emitParallelMoves 0 7 fullSrc
   return pmOps.toList.map moveOpToSbpf ++ emitPostFix pf
 
-/-- Emit a `.many`-quantity `LcnfLetRhs` into destination register `dst < 7` using scratch `r8, r9`. -/
+/-- Check whether `primOp op lhs (.litU64 rv)` lowers directly to a 1-slot sBPF v3
+    `alu64Imm` instruction (`add`/`sub`/`mul`/`and`/`or`/`xor`/`lsh`/`rsh`/`arsh`),
+    avoiding `r8`/`r9` scratch materialization and trailing register copies.
+    Division/modulo ops stay on the register path so runtime divide-by-zero traps cleanly
+    without tripping static `divByZeroImm`, and shifts require `rv < 64` for static
+    `shiftOverflowImm` validity. -/
+def alu64Imm? (op : LcnfPrimOp) (rv : UInt64) : Option (AluOp × Int32) :=
+  let imm32 := Int32.ofUInt32 rv.toUInt32
+  if sext32To64 imm32 == rv then
+    match op with
+    | .add64  => some (.add, imm32)
+    | .sub64  => some (.sub, imm32)
+    | .mul64  => some (.mul, imm32)
+    | .and64  => some (.and, imm32)
+    | .or64   => some (.or, imm32)
+    | .xor64  => some (.xor, imm32)
+    | .shl64  => if rv < 64 then some (.lsh, imm32) else none
+    | .shr64  => if rv < 64 then some (.rsh, imm32) else none
+    | .arsh64 => if rv < 64 then some (.arsh, imm32) else none
+    | _       => none
+  else
+    none
+
+/-- Fallback register-operand emitter for binary primitive operations using scratch `r8, r9`. -/
+def emitPrimOpReg (regMap : RegMap) (dst : Reg) (op : LcnfPrimOp) (lhs rhs : LcnfArg) :
+    Except CompileError (List Insn) := do
+  let lInsns ← emitLoadArg 8 regMap lhs
+  let rInsns ← emitLoadArg 9 regMap rhs
+  match primOpToAlu64? op with
+  | some aop =>
+    return lInsns ++ rInsns ++ [.alu64Reg aop 8 9, .alu64Reg .mov dst 8]
+  | none =>
+    match primOpToAlu32? op with
+    | some aop =>
+      return lInsns ++ rInsns ++ [.alu32Reg aop 8 9, .alu64Reg .mov dst 8]
+    | none =>
+      match primOpToCmp? op with
+      | some cond =>
+        return lInsns ++ rInsns ++
+          [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0]
+      | none => throw .illTyped
+
+/-- Emit a `.many`-quantity `LcnfLetRhs` into destination register `dst < 7`.
+    Emits direct `alu64Imm` when `rhs` is a signed `Int32`-fitting immediate for supported
+    64-bit ALU ops, and direct in-place `.endian k dst`, avoiding `r8`/`r9` scratch dances. -/
 def emitManyRhs (regMap : RegMap) (dst : Reg) : LcnfLetRhs → Except CompileError (List Insn)
   | .arg a => emitLoadArg dst regMap a
-  | .primOp op lhs rhs => do
-    let lInsns ← emitLoadArg 8 regMap lhs
-    let rInsns ← emitLoadArg 9 regMap rhs
-    match primOpToAlu64? op with
-    | some aop =>
-      return lInsns ++ rInsns ++ [.alu64Reg aop 8 9, .alu64Reg .mov dst 8]
-    | none =>
-      match primOpToAlu32? op with
-      | some aop =>
-        return lInsns ++ rInsns ++ [.alu32Reg aop 8 9, .alu64Reg .mov dst 8]
-      | none =>
-        match primOpToCmp? op with
-        | some cond =>
-          return lInsns ++ rInsns ++
-            [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0]
-        | none => throw .illTyped
+  | .primOp op lhs rhs =>
+    match rhs with
+    | .litU64 rv =>
+      match alu64Imm? op rv with
+      | some (aop, imm32) => do
+        let lInsns ← emitLoadArg dst regMap lhs
+        return lInsns ++ [.alu64Imm aop dst imm32]
+      | none => emitPrimOpReg regMap dst op lhs rhs
+    | _ => emitPrimOpReg regMap dst op lhs rhs
   | .endian k a => do
-    let aInsns ← emitLoadArg 8 regMap a
-    return aInsns ++ [.endian k 8, .alu64Reg .mov dst 8]
+    let aInsns ← emitLoadArg dst regMap a
+    return aInsns ++ [.endian k dst]
   | .erasedProof => throw .illTyped
 
 /-! ### 4. Erasure-Invariant `.many` Liveness & Single-Pass `compileCode` -/
+
+/-- Number of 8-byte slots occupied by one `casesTag` arm header (`1` for signed `Int32`
+    immediate `jcc64Imm`, `3` for 64-bit `lddw r9, tag` + `jcc64Reg`). -/
+def casesArmHeaderSlots (tagVal : UInt64) : Nat :=
+  let imm32 := Int32.ofUInt32 tagVal.toUInt32
+  if sext32To64 imm32 == tagVal then 1 else 3
+
+/-- Emit a `casesTag` arm equality branch `if r8 == tagVal goto +off`:
+    1-slot `jcc64Imm .eq 8 off imm32` when `tagVal` fits signed `Int32`,
+    otherwise `lddw r9, tagVal` + `jcc64Reg .eq 8 9 off`. -/
+def emitCasesArmBranch (tagVal : UInt64) (off : Int16) : List Insn :=
+  let imm32 := Int32.ofUInt32 tagVal.toUInt32
+  if sext32To64 imm32 == tagVal then
+    [.jcc64Imm .eq 8 off imm32]
+  else
+    [.lddw 9 tagVal, .jcc64Reg .eq 8 9 off]
+
+theorem slotsLen_emitCasesArmBranch (tagVal : UInt64) (off : Int16) :
+    slotsLen (emitCasesArmBranch tagVal off) = casesArmHeaderSlots tagVal := by
+  unfold emitCasesArmBranch casesArmHeaderSlots
+  dsimp only
+  split <;> rfl
 
 /-- Number of instruction slots occupied by the tag-dispatch headers of `casesTag` arms
     before reaching `defaultArm`. Depends only on arm tags, enabling 100% structural recursion. -/
 def casesHeaderSlots : List (UInt64 × LcnfCode) → Nat
   | [] => 0
-  | (tagVal, _) :: rest => slotsLen (emitLoadU64 9 tagVal) + 1 + casesHeaderSlots rest
+  | (tagVal, _) :: rest => casesArmHeaderSlots tagVal + casesHeaderSlots rest
 
 mutual
 /-- Collect live `.many` variable IDs referenced in `c` (ignoring `.zero` and `.one` positions
@@ -512,13 +569,12 @@ def compileCasesArms (regMap : RegMap) (jpMap : JpMap) (pc : Nat) (defInsns : Li
     List (UInt64 × LcnfCode) → Except CompileError (List Insn)
   | [] => pure defInsns
   | (tagVal, armCode) :: rest => do
-    let loadTag := emitLoadU64 9 tagVal
-    let pcAfterJcc := pc + slotsLen loadTag + 1
+    let pcAfterJcc := pc + casesArmHeaderSlots tagVal
     let restInsns ← compileCasesArms regMap jpMap pcAfterJcc defInsns rest
     let off ← checkedInt16Off (slotsLen restInsns : Int)
     let pcArm := pcAfterJcc + slotsLen restInsns
     let armInsns ← compileCode regMap jpMap pcArm armCode
-    return loadTag ++ [.jcc64Reg .eq 8 9 off] ++ restInsns ++ armInsns
+    return emitCasesArmBranch tagVal off ++ restInsns ++ armInsns
 termination_by structural arms => arms
 end
 
@@ -619,14 +675,18 @@ private theorem vmState_getReg_setReg_self (vm : VmState) (r : Reg) (v : UInt64)
 /-- Code placement invariant: `code` is flattened verbatim into `prog.insns` starting at `pc0`. -/
 def CodeAt (prog : VerifiedProgram) (pc0 : Nat) (code : List Insn) : Prop :=
   prog.version = .v3 ∧
+  prog.cfg.enableStackFrameGaps = false ∧
   prog.numSlots = prog.insns.size ∧
   pc0 + slotsLen code ≤ prog.numSlots ∧
   ∀ i (hi : i < slotsLen code),
     prog.insns[pc0 + i]! = (flattenInsns code)[i]!
 
+private theorem CodeAt.noGaps {prog : VerifiedProgram} {pc0 : Nat} {code : List Insn}
+    (h : CodeAt prog pc0 code) : prog.cfg.enableStackFrameGaps = false := h.2.1
+
 private theorem CodeAt.of_build (code : List Insn) :
     CodeAt (buildVerifiedProgram code) 0 code := by
-  refine ⟨rfl, rfl, by simp [buildVerifiedProgram, flattenInsns_size], ?_⟩
+  refine ⟨rfl, rfl, rfl, by simp [buildVerifiedProgram, flattenInsns_size], ?_⟩
   intro i _
   simp [buildVerifiedProgram]
 
@@ -647,9 +707,9 @@ private theorem array_getElem_bang_append_right {α : Type} [Inhabited α]
 private theorem CodeAt.split_append {prog : VerifiedProgram} {pc0 : Nat} {a b : List Insn}
     (h : CodeAt prog pc0 (a ++ b)) :
     CodeAt prog pc0 a ∧ CodeAt prog (pc0 + slotsLen a) b := by
-  obtain ⟨hv, hnum, hle, hget⟩ := h
+  obtain ⟨hv, hgap, hnum, hle, hget⟩ := h
   rw [slotsLen_append] at hle
-  refine ⟨⟨hv, hnum, by omega, ?_⟩, ⟨hv, hnum, by omega, ?_⟩⟩
+  refine ⟨⟨hv, hgap, hnum, by omega, ?_⟩, ⟨hv, hgap, hnum, by omega, ?_⟩⟩
   · intro i hi
     have h1 := hget i (by rw [slotsLen_append]; omega)
     rw [flattenInsns_append, array_getElem_bang_append_left _ _ (by rw [flattenInsns_size]; exact hi)] at h1
@@ -671,7 +731,7 @@ private theorem CodeAt.head {prog : VerifiedProgram} {pc0 : Nat} {i : Insn} {res
     prog.insns[pc0]! = some i ∧
     CodeAt prog (pc0 + i.slots) rest := by
   have hsp := CodeAt.split_append (a := [i]) (b := rest) (by simpa using h)
-  obtain ⟨hv, hnum, hle, hget⟩ := hsp.1
+  obtain ⟨hv, _, hnum, hle, hget⟩ := hsp.1
   have hpos : 0 < i.slots := by cases i <;> simp [Insn.slots]
   have h0 := hget 0 (by simp [hpos])
   have hflat : (flattenInsns [i])[0]! = some i := by
@@ -765,20 +825,22 @@ private theorem stepInsn_at {prog : VerifiedProgram} {st : VmState} {insn : Insn
       let nextPc := st.pc + insn.slots
       match insn with
       | .alu64Imm op dst imm =>
-        match evalAlu64 prog.version op true (st1.getReg dst) (sext32To64 imm) with
-        | none => .halt .divByZeroOrOverflow st1
+        let b := sext32To64 imm
+        match evalAlu64 prog.version op true (st1.getReg dst) b with
+        | none => .halt .divByZeroOrOverflow { st1 with faultKind := divFaultKind64 op (st1.getReg dst) b }
         | some v => .cont { st1.setReg dst v with pc := nextPc }
       | .alu64Reg op dst src =>
         match evalAlu64 prog.version op false (st1.getReg dst) (st1.getReg src) with
-        | none => .halt .divByZeroOrOverflow st1
+        | none => .halt .divByZeroOrOverflow { st1 with faultKind := divFaultKind64 op (st1.getReg dst) (st1.getReg src) }
         | some v => .cont { st1.setReg dst v with pc := nextPc }
       | .alu32Imm op dst imm =>
-        match evalAlu32 prog.version op true (st1.getReg dst) (sext32To64 imm) with
-        | none => .halt .divByZeroOrOverflow st1
+        let b := sext32To64 imm
+        match evalAlu32 prog.version op true (st1.getReg dst) b with
+        | none => .halt .divByZeroOrOverflow { st1 with faultKind := divFaultKind32 op (st1.getReg dst) b }
         | some v => .cont { st1.setReg dst v with pc := nextPc }
       | .alu32Reg op dst src =>
         match evalAlu32 prog.version op false (st1.getReg dst) (st1.getReg src) with
-        | none => .halt .divByZeroOrOverflow st1
+        | none => .halt .divByZeroOrOverflow { st1 with faultKind := divFaultKind32 op (st1.getReg dst) (st1.getReg src) }
         | some v => .cont { st1.setReg dst v with pc := nextPc }
       | .endian k dst =>
         .cont { st1.setReg dst (evalEndian k (st1.getReg dst)) with pc := nextPc }
@@ -786,18 +848,27 @@ private theorem stepInsn_at {prog : VerifiedProgram} {st : VmState} {insn : Insn
         .cont { st1.setReg dst imm with pc := nextPc }
       | .ldx w dst src off =>
         let addr := st1.getReg src + Int64.toUInt64 (Int64.ofInt off.toInt)
-        match st1.mem.load w addr with
-        | none => .halt .accessViolation st1
+        match st1.mem.loadWithCfg prog.cfg w addr with
+        | none =>
+          let fk := if st1.mem.stack.isStackGapFault prog.cfg addr w.bytes
+                    then FAULT_STACK_GAP_AV else FAULT_LOAD_AV
+          .halt .accessViolation { st1 with faultVaddr := addr, faultLen := w.bytes.toUInt32, faultKind := fk }
         | some v => .cont { st1.setReg dst v with pc := nextPc }
       | .stx w dst src off =>
         let addr := st1.getReg dst + Int64.toUInt64 (Int64.ofInt off.toInt)
-        match st1.mem.store w addr (st1.getReg src) with
-        | none => .halt .accessViolation st1
+        match st1.mem.storeWithCfg prog.cfg w addr (st1.getReg src) with
+        | none =>
+          let fk := if st1.mem.stack.isStackGapFault prog.cfg addr w.bytes
+                    then FAULT_STACK_GAP_AV else FAULT_STORE_AV
+          .halt .accessViolation { st1 with faultVaddr := addr, faultLen := w.bytes.toUInt32, faultKind := fk }
         | some mem' => .cont { st1 with mem := mem', pc := nextPc }
       | .stImm w dst off imm =>
         let addr := st1.getReg dst + Int64.toUInt64 (Int64.ofInt off.toInt)
-        match st1.mem.store w addr (sext32To64 imm) with
-        | none => .halt .accessViolation st1
+        match st1.mem.storeWithCfg prog.cfg w addr (sext32To64 imm) with
+        | none =>
+          let fk := if st1.mem.stack.isStackGapFault prog.cfg addr w.bytes
+                    then FAULT_STACK_GAP_AV else FAULT_STORE_AV
+          .halt .accessViolation { st1 with faultVaddr := addr, faultLen := w.bytes.toUInt32, faultKind := fk }
         | some mem' => .cont { st1 with mem := mem', pc := nextPc }
       | .ja off =>
         .cont { st1 with pc := jumpTargetPc st1.pc off }
@@ -814,36 +885,32 @@ private theorem stepInsn_at {prog : VerifiedProgram} {st : VmState} {insn : Insn
         let taken := evalJcc32 cond (st1.getReg dst) (st1.getReg src)
         .cont { st1 with pc := if taken then jumpTargetPc st1.pc off else nextPc }
       | .callImm tgt =>
-        if st1.frames.size + 1 ≥ 64 then .halt .callDepthExceeded st1
+        if tgt ≥ prog.numSlots || prog.insns[tgt]!.isNone then
+          .halt .invalidCallTarget { st1 with faultKind := FAULT_UNSUPPORTED_INSN }
+        else if st1.frames.size + 1 ≥ prog.cfg.maxCallDepth then .halt .callDepthExceeded st1
         else
           let frame : CallFrame := {
             savedR6 := st1.getReg 6, savedR7 := st1.getReg 7, savedR8 := st1.getReg 8,
             savedR9 := st1.getReg 9, savedR10 := st1.getReg 10, returnPc := nextPc }
-          let bump : UInt64 :=
-            if prog.version.manualStackFrameBump then 0
-            else if prog.version.stackFrameGaps then 8192 else 4096
+          let bump := callFrameBump prog.version prog.cfg
           .cont { st1.setReg 10 (st1.getReg 10 + bump) with frames := st1.frames.push frame, pc := tgt }
       | .callSyscall hash =>
         match defaultSyscallHandler hash { st1 with pc := nextPc } with
         | .cont st' => .cont st'
         | .halt c st' => .halt c { st' with pc := st1.pc }
       | .callReg r =>
-        let vaddr := st1.getReg r
-        if vaddr < 0x100000000 then .halt .invalidCallTarget st1
+        if st1.frames.size + 1 ≥ prog.cfg.maxCallDepth then .halt .callDepthExceeded st1
         else
-          let off := vaddr - 0x100000000
-          if off.toNat % 8 != 0 then .halt .invalidCallTarget st1
+          let vaddr := st1.getReg r
+          if vaddr < prog.cfg.textVaddr then .halt .invalidCallTarget st1
           else
-            let tgt := off.toNat / 8
-            if tgt ≥ prog.numSlots || prog.insns[tgt]!.isNone then .halt .invalidCallTarget st1
-            else if st1.frames.size + 1 ≥ 64 then .halt .callDepthExceeded st1
+            let tgt := (vaddr - prog.cfg.textVaddr).toNat / 8
+            if tgt ≥ prog.numSlots then .halt .invalidCallTarget st1
             else
               let frame : CallFrame := {
                 savedR6 := st1.getReg 6, savedR7 := st1.getReg 7, savedR8 := st1.getReg 8,
                 savedR9 := st1.getReg 9, savedR10 := st1.getReg 10, returnPc := nextPc }
-              let bump : UInt64 :=
-                if prog.version.manualStackFrameBump then 0
-                else if prog.version.stackFrameGaps then 8192 else 4096
+              let bump := callFrameBump prog.version prog.cfg
               .cont { st1.setReg 10 (st1.getReg 10 + bump) with frames := st1.frames.push frame, pc := tgt }
       | .exit =>
         if st1.frames.size > 0 then
@@ -1057,7 +1124,7 @@ private theorem allocFreeRegs_spec :
           subst hxEqR
           exact (hall x hx).2 (List.mem_cons_self ..)
 
-/-! ### 7. Bridge from `Trjitt.Pass.ParallelMoves` to `Sbpf.runFuel` -/
+/-! ### 7. Bridge from `Trjitt.Lcnf.ParallelMoves` to `Sbpf.runFuel` -/
 
 /-- Projection of registers `r0..r9` of `VmState` into `ParallelMoves.SlotEnv`. -/
 def vmToSlotEnv (vm : VmState) : SlotEnv :=
@@ -1781,7 +1848,7 @@ private theorem exec_emitPostFix {prog : VerifiedProgram} :
         · exact hld2 d u hmem'
 
 /-- **Master Parallel Argument Assignment Soundness (`exec_emitArgParallelMoves`):**
-    Powered directly by `Trjitt.Pass.ParallelMoves.execMoves_spec_nonFixed`!
+    Powered directly by `Trjitt.Lcnf.ParallelMoves.execMoves_spec_nonFixed`!
     For ANY `regMap`, ANY pairwise-distinct destination registers `dstRegs ⊆ {0..6}`,
     and ANY `manyArgs` (arbitrary cycles, duplicates, 64-bit literals):
     1. Every `(dst_i, arg_i)` pair ends with `st'.getReg dst_i = evalImpArg impEnv arg_i`,
@@ -2247,97 +2314,41 @@ private theorem find_jpCompileRel {prog : VerifiedProgram}
       exact ⟨ij', ti, sg', ts, jt, ji, by simp [findImpJpWithTail, hmIj, hfi],
         by simp [List.find?, hmSg, hfs], rest⟩
 
-/-- Soundness of `emitManyRhs` for both normal values and `.divByZeroOrOverflow` traps! -/
-private theorem exec_emitManyRhs {prog : VerifiedProgram}
-    {impEnv : ImpEnv} {regMap : RegMap} {dst : Reg} {rhs : LcnfLetRhs} {insns : List Insn}
+private theorem alu64Imm_sound {op : LcnfPrimOp} {rv : UInt64} {aop : AluOp} {imm32 : Int32}
+    (h : alu64Imm? op rv = some (aop, imm32)) (lv : UInt64) :
+    evalAlu64 .v3 aop true lv (sext32To64 imm32) = evalPrimOp op lv rv ∧
+    (evalPrimOp op lv rv).isSome = true := by
+  unfold alu64Imm? at h
+  dsimp only at h
+  split at h
+  · rename_i hsext
+    have hsext' : sext32To64 (Int32.ofUInt32 rv.toUInt32) = rv := beq_iff_eq.mp hsext
+    cases op <;> simp only [] at h <;> try cases h
+    all_goals (try split at h <;> try cases h)
+    all_goals simp [evalAlu64, evalPrimOp, hsext', Version.swapSubImm]
+  · cases h
+
+/-- Soundness of the register-operand `emitPrimOpReg` fallback path. -/
+private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
+    {impEnv : ImpEnv} {regMap : RegMap} {dst : Reg} {op : LcnfPrimOp} {lhs rhsArg : LcnfArg}
+    {insns : List Insn}
     (hwf : RegMapWf regMap)
     (hdst : dst.toNat < 7)
-    (hemit : emitManyRhs regMap dst rhs = .ok insns) :
-    match rhs with
-    | .arg a =>
-      ∀ v, evalImpArg impEnv a = some v →
+    (hemit : emitPrimOpReg regMap dst op lhs rhsArg = .ok insns) :
+    ∀ lv rv, evalImpArg impEnv lhs = some lv → evalImpArg impEnv rhsArg = some rv →
+      match evalPrimOp op lv rv with
+      | none =>
+        ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+          ReachesHalt prog k st .divByZeroOrOverflow (fun _ => True)
+      | some res =>
         ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
           ExecSteps prog k st (fun st' =>
             st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
-            st'.getReg dst = v ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
-    | .primOp op lhs rhsArg =>
-      ∀ lv rv, evalImpArg impEnv lhs = some lv → evalImpArg impEnv rhsArg = some rv →
-        match evalPrimOp op lv rv with
-        | none =>
-          ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
-            ReachesHalt prog k st .divByZeroOrOverflow (fun _ => True)
-        | some res =>
-          ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
-            ExecSteps prog k st (fun st' =>
-              st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
-              st'.getReg dst = res ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
-    | .endian k a =>
-      ∀ v, evalImpArg impEnv a = some v →
-        ∃ steps, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
-          ExecSteps prog steps st (fun st' =>
-            st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
-            st'.getReg dst = evalEndian k v ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
-    | .erasedProof => False := by
-  cases rhs with
-  | erasedProof => simp [emitManyRhs] at hemit
-  | arg a =>
-    intro v hv
-    refine ⟨insns.length, fun st hsz hagree hcode => ?_⟩
-    exact ExecSteps.weaken (exec_emitLoadArg hagree hv hemit hcode (by omega)) fun st' hP =>
-      ⟨hP.1, hP.2.1, hP.2.2.1, fun r _ hr => hP.2.2.2 r hr⟩
-  | endian k a =>
-    intro v hv
-    simp only [emitManyRhs, bind, Except.bind] at hemit
-    cases ha : emitLoadArg 8 regMap a with
-    | error _ => simp [ha] at hemit
-    | ok aInsns =>
-      simp only [ha, pure, Except.pure, Except.ok.injEq] at hemit
-      subst hemit
-      refine ⟨aInsns.length + 1 + 1, fun st hsz hagree hcode => ?_⟩
-      obtain ⟨hca, hctail⟩ := CodeAt.split_append hcode
-      have h1 := exec_emitLoadArg hagree hv ha hca (by simp; omega)
-      have hstep12 : ExecSteps prog (aInsns.length + 1) st (fun st2 =>
-          st2.pc = st.pc + slotsLen aInsns + 1 ∧ st2.mem = st.mem ∧
-          st2.getReg 8 = evalEndian k v ∧ ∀ r, r.toNat < 7 → st2.getReg r = st.getReg r) := by
-        refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
-        obtain ⟨hpc1, hmem1, hr8_1, hoth1⟩ := hP1
-        have hct1 : CodeAt prog st1.pc [.endian k 8, .alu64Reg .mov dst 8] := by
-          rw [hpc1]; exact hctail
-        obtain ⟨_, hpcE, hinsnE, _⟩ := CodeAt.head hct1
-        refine ExecSteps.step1 hpcE hinsnE
-          (st' := { (({ st1 with cu := st1.cu - 1 } : VmState).setReg 8 (evalEndian k v)) with pc := st1.pc + 1 }) ?_
-        intro hcu
-        have hs := stepInsn_at hcu hpcE hinsnE
-        change stepInsn prog defaultSyscallHandler st1 =
-          .cont { (({ st1 with cu := st1.cu - 1 } : VmState).setReg 8 (evalEndian k (st1.getReg 8))) with pc := st1.pc + 1 } at hs
-        rw [hr8_1] at hs
-        refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-        exact ⟨by dsimp only; omega, hmem1, vmState_getReg_setReg_self _ 8 _ (by simp; omega),
-          fun r hr7 => (vmState_getReg_setReg_ne _ 8 r _ (fun h => by subst h; simp at * <;> omega)).trans
-            (hoth1 r (fun h => by subst h; simp at * <;> omega))⟩
-      refine ExecSteps.trans hstep12 fun st2 hP2 hsz2 _ => ?_
-      obtain ⟨hpc2, hmem2, hr8_2, hoth2⟩ := hP2
-      have hct2 : CodeAt prog st2.pc [.alu64Reg .mov dst 8] := by
-        have hhd := (CodeAt.head hctail).2.2.2
-        simpa [hpc2, Insn.slots, Nat.add_assoc] using hhd
-      obtain ⟨_, hpcM, hinsnM⟩ := CodeAt.singleton hct2
-      refine ExecSteps.step1 hpcM hinsnM
-        (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg dst (evalEndian k v)) with pc := st2.pc + 1 }) ?_
-      intro hcu
-      have hs := stepInsn_at hcu hpcM hinsnM
-      simp only [evalAlu64] at hs
-      change stepInsn prog defaultSyscallHandler st2 =
-        .cont { (({ st2 with cu := st2.cu - 1 } : VmState).setReg dst (st2.getReg 8)) with pc := st2.pc + 1 } at hs
-      rw [hr8_2] at hs
-      refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-      refine ⟨by simp [slotsLen_append, Insn.slots]; omega, hmem2,
-        vmState_getReg_setReg_self _ dst _ (by simp; omega), fun r hr7 hrNe => ?_⟩
-      exact (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth2 r hr7)
-  | primOp op lhs rhsArg =>
-    intro lv rv hlv hrv
-    simp only [emitManyRhs, bind, Except.bind] at hemit
-    cases hl : emitLoadArg 8 regMap lhs with
-    | error _ => simp [hl] at hemit
+            st'.getReg dst = res ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r) := by
+  intro lv rv hlv hrv
+  simp only [emitPrimOpReg, bind, Except.bind] at hemit
+  cases hl : emitLoadArg 8 regMap lhs with
+  | error _ => simp [hl] at hemit
     | ok lInsns =>
       simp only [hl] at hemit
       cases hr : emitLoadArg 9 regMap rhsArg with
@@ -2389,7 +2400,7 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
             have hs := stepInsn_at hcu hpcA hinsnA
             change stepInsn prog defaultSyscallHandler st2 =
               match evalAlu64 prog.version aop false (st2.getReg 8) (st2.getReg 9) with
-              | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1 }
+              | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1, faultKind := divFaultKind64 aop (st2.getReg 8) (st2.getReg 9) }
               | some v => .cont { ({ st2 with cu := st2.cu - 1 }).setReg 8 v with pc := st2.pc + 1 } at hs
             rw [hr8, hr9, hev] at hs
             exact ⟨_, hs, trivial⟩
@@ -2411,7 +2422,7 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
               have hs := stepInsn_at hcu hpcA hinsnA
               change stepInsn prog defaultSyscallHandler st2 =
                 match evalAlu64 prog.version aop false (st2.getReg 8) (st2.getReg 9) with
-                | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1 }
+                | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1, faultKind := divFaultKind64 aop (st2.getReg 8) (st2.getReg 9) }
                 | some v => .cont { ({ st2 with cu := st2.cu - 1 }).setReg 8 v with pc := st2.pc + 1 } at hs
               rw [hr8, hr9, hev] at hs; dsimp only at hs
               refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
@@ -2456,7 +2467,7 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
               have hs := stepInsn_at hcu hpcA hinsnA
               change stepInsn prog defaultSyscallHandler st2 =
                 match evalAlu32 prog.version aop false (st2.getReg 8) (st2.getReg 9) with
-                | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1 }
+                | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1, faultKind := divFaultKind32 aop (st2.getReg 8) (st2.getReg 9) }
                 | some v => .cont { ({ st2 with cu := st2.cu - 1 }).setReg 8 v with pc := st2.pc + 1 } at hs
               rw [hver, hr8, hr9, hev] at hs
               exact ⟨_, hs, trivial⟩
@@ -2478,7 +2489,7 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
                 have hs := stepInsn_at hcu hpcA hinsnA
                 change stepInsn prog defaultSyscallHandler st2 =
                   match evalAlu32 prog.version aop false (st2.getReg 8) (st2.getReg 9) with
-                  | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1 }
+                  | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1, faultKind := divFaultKind32 aop (st2.getReg 8) (st2.getReg 9) }
                   | some v => .cont { ({ st2 with cu := st2.cu - 1 }).setReg 8 v with pc := st2.pc + 1 } at hs
                 rw [hver, hr8, hr9, hev] at hs; dsimp only at hs
                 refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
@@ -2612,6 +2623,198 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
                 exact ⟨by dsimp only; simp [slotsLen_append, Insn.slots]; omega, hmem4,
                   vmState_getReg_setReg_self _ dst 0 (by simp; omega),
                   fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth4 r hr7 hrNe)⟩
+
+/-- Soundness of `emitManyRhs` for both normal values (including direct `alu64Imm` and
+    direct-`dst` `.endian`) and `.divByZeroOrOverflow` traps! -/
+private theorem exec_emitManyRhs {prog : VerifiedProgram}
+    {impEnv : ImpEnv} {regMap : RegMap} {dst : Reg} {rhs : LcnfLetRhs} {insns : List Insn}
+    (hwf : RegMapWf regMap)
+    (hdst : dst.toNat < 7)
+    (hemit : emitManyRhs regMap dst rhs = .ok insns) :
+    match rhs with
+    | .arg a =>
+      ∀ v, evalImpArg impEnv a = some v →
+        ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+          ExecSteps prog k st (fun st' =>
+            st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
+            st'.getReg dst = v ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
+    | .primOp op lhs rhsArg =>
+      ∀ lv rv, evalImpArg impEnv lhs = some lv → evalImpArg impEnv rhsArg = some rv →
+        match evalPrimOp op lv rv with
+        | none =>
+          ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+            ReachesHalt prog k st .divByZeroOrOverflow (fun _ => True)
+        | some res =>
+          ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+            ExecSteps prog k st (fun st' =>
+              st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
+              st'.getReg dst = res ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
+    | .endian k a =>
+      ∀ v, evalImpArg impEnv a = some v →
+        ∃ steps, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+          ExecSteps prog steps st (fun st' =>
+            st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
+            st'.getReg dst = evalEndian k v ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
+    | .erasedProof => False := by
+  cases rhs with
+  | erasedProof => simp [emitManyRhs] at hemit
+  | arg a =>
+    intro v hv
+    refine ⟨insns.length, fun st hsz hagree hcode => ?_⟩
+    exact ExecSteps.weaken (exec_emitLoadArg hagree hv hemit hcode (by omega)) fun st' hP =>
+      ⟨hP.1, hP.2.1, hP.2.2.1, fun r _ hr => hP.2.2.2 r hr⟩
+  | endian k a =>
+    intro v hv
+    simp only [emitManyRhs, bind, Except.bind] at hemit
+    cases ha : emitLoadArg dst regMap a with
+    | error _ => simp [ha] at hemit
+    | ok aInsns =>
+      simp only [ha, pure, Except.pure, Except.ok.injEq] at hemit
+      subst hemit
+      refine ⟨aInsns.length + 1, fun st hsz hagree hcode => ?_⟩
+      obtain ⟨hca, hctail⟩ := CodeAt.split_append hcode
+      have h1 := exec_emitLoadArg hagree hv ha hca (by omega)
+      refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
+      obtain ⟨hpc1, hmem1, hdst1, hoth1⟩ := hP1
+      have hct1 : CodeAt prog st1.pc [.endian k dst] := by
+        rw [hpc1]; exact hctail
+      obtain ⟨_, hpcE, hinsnE⟩ := CodeAt.singleton hct1
+      refine ExecSteps.step1 hpcE hinsnE
+        (st' := { (({ st1 with cu := st1.cu - 1 } : VmState).setReg dst (evalEndian k v)) with pc := st1.pc + 1 }) ?_
+      intro hcu
+      have hs := stepInsn_at hcu hpcE hinsnE
+      change stepInsn prog defaultSyscallHandler st1 =
+        .cont { (({ st1 with cu := st1.cu - 1 } : VmState).setReg dst (evalEndian k (st1.getReg dst))) with pc := st1.pc + 1 } at hs
+      rw [hdst1] at hs
+      refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
+      refine ⟨by simp [slotsLen_append, Insn.slots]; omega, hmem1,
+        vmState_getReg_setReg_self _ dst _ (by simp; omega), fun r _ hrNe => ?_⟩
+      exact (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth1 r hrNe)
+  | primOp op lhs rhsArg =>
+    intro lv rv hlv hrv
+    cases rhsArg with
+    | var rid =>
+      exact exec_emitPrimOpReg hwf hdst hemit lv rv hlv hrv
+    | erased =>
+      exact exec_emitPrimOpReg hwf hdst hemit lv rv hlv hrv
+    | litU64 litRv =>
+      have hrvEq : litRv = rv := by
+        simp [evalImpArg] at hrv; exact hrv
+      subst hrvEq
+      simp only [emitManyRhs] at hemit
+      cases himm : alu64Imm? op litRv with
+      | none =>
+        simp only [himm] at hemit
+        exact exec_emitPrimOpReg hwf hdst hemit lv litRv hlv hrv
+      | some pair =>
+        rcases pair with ⟨aop, imm32⟩
+        simp only [himm, bind, Except.bind] at hemit
+        cases hl : emitLoadArg dst regMap lhs with
+        | error _ => simp [hl] at hemit
+        | ok lInsns =>
+          simp only [hl, pure, Except.pure, Except.ok.injEq] at hemit
+          subst hemit
+          obtain ⟨hAluEq, hIsSome⟩ := alu64Imm_sound himm lv
+          cases hev : evalPrimOp op lv litRv with
+          | none => simp [hev] at hIsSome
+          | some res =>
+            refine ⟨lInsns.length + 1, fun st hsz hagree hcode => ?_⟩
+            obtain ⟨hcl, hctail⟩ := CodeAt.split_append hcode
+            have h1 := exec_emitLoadArg hagree hlv hl hcl (by omega)
+            refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
+            obtain ⟨hpc1, hmem1, hdst1, hoth1⟩ := hP1
+            have hct1 : CodeAt prog st1.pc [.alu64Imm aop dst imm32] := by
+              rw [hpc1]; exact hctail
+            obtain ⟨hver, hpcA, hinsnA⟩ := CodeAt.singleton hct1
+            refine ExecSteps.step1 hpcA hinsnA
+              (st' := { (({ st1 with cu := st1.cu - 1 } : VmState).setReg dst res) with pc := st1.pc + 1 }) ?_
+            intro hcu
+            have hs := stepInsn_at hcu hpcA hinsnA
+            change stepInsn prog defaultSyscallHandler st1 =
+              match evalAlu64 prog.version aop true (st1.getReg dst) (sext32To64 imm32) with
+              | none => .halt .divByZeroOrOverflow { st1 with cu := st1.cu - 1, faultKind := divFaultKind64 aop (st1.getReg dst) (sext32To64 imm32) }
+              | some v => .cont { ({ st1 with cu := st1.cu - 1 }).setReg dst v with pc := st1.pc + 1 } at hs
+            rw [hver, hdst1, hAluEq, hev] at hs; dsimp only at hs
+            refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
+            refine ⟨by simp [slotsLen_append, Insn.slots]; omega, hmem1,
+              vmState_getReg_setReg_self _ dst _ (by simp; omega), fun r _ hrNe => ?_⟩
+            exact (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth1 r hrNe)
+
+/-- Soundness of `emitCasesArmBranch` for both 1-slot `jcc64Imm` (`Int32`-fitting tags)
+    and 3-slot `lddw r9, tag; jcc64Reg` (64-bit tags). -/
+private theorem exec_emitCasesArmBranch {prog : VerifiedProgram}
+    {pcA skip : Nat} {armTag tagVal : UInt64} {off : Int16}
+    (hoff : checkedInt16Off (skip : Int) = .ok off)
+    (hcode : CodeAt prog pcA (emitCasesArmBranch armTag off)) :
+    ∃ k : Nat, ∀ st1,
+      st1.pc = pcA → 11 ≤ st1.regs.size → st1.getReg 8 = tagVal →
+      ExecSteps prog k st1 (fun st3 =>
+        st3.pc = (if tagVal == armTag then pcA + casesArmHeaderSlots armTag + skip
+                  else pcA + casesArmHeaderSlots armTag) ∧
+        st3.mem = st1.mem ∧
+        st3.getReg 8 = tagVal ∧
+        ∀ r, r.toNat < 7 → st3.getReg r = st1.getReg r) := by
+  unfold emitCasesArmBranch at hcode
+  unfold casesArmHeaderSlots
+  let imm32 := Int32.ofUInt32 armTag.toUInt32
+  by_cases hfit : (sext32To64 imm32 == armTag) = true
+  · have hsext : sext32To64 imm32 = armTag := beq_iff_eq.mp hfit
+    simp only [imm32, hfit, ↓reduceIte] at hcode ⊢
+    refine ⟨1, fun st1 hpc1 hsz1 hr8 => ?_⟩
+    obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton (hpc1 ▸ hcode)
+    have hTarget :
+        (if evalJcc64 .eq (st1.getReg 8) (sext32To64 imm32) then jumpTargetPc st1.pc off else st1.pc + 1) =
+        (if tagVal == armTag then pcA + 1 + skip else pcA + 1) := by
+      rw [hr8, hsext, jumpTargetPc_fwd_of_checked hoff, hpc1]
+      simp [evalJcc64]
+    refine ExecSteps.step1 hpcJ hinsnJ
+      (st' := { st1 with cu := st1.cu - 1, pc := if tagVal == armTag then pcA + 1 + skip else pcA + 1 }) ?_
+    intro hcu
+    have hs := stepInsn_at hcu hpcJ hinsnJ
+    change stepInsn prog defaultSyscallHandler st1 =
+      .cont { st1 with
+        cu := st1.cu - 1,
+        pc := if evalJcc64 .eq (st1.getReg 8) (sext32To64 imm32) then jumpTargetPc st1.pc off else st1.pc + 1 } at hs
+    rw [hTarget] at hs
+    exact ⟨hs, rfl, rfl, rfl, rfl, rfl, hr8, fun _ _ => rfl⟩
+  · have hfitF : (sext32To64 imm32 == armTag) = false := Bool.eq_false_iff.mpr hfit
+    simp only [imm32, hfitF, Bool.false_eq_true, ↓reduceIte] at hcode ⊢
+    refine ⟨1 + 1, fun st1 hpc1 hsz1 hr8 => ?_⟩
+    obtain ⟨_, hpcL, hinsnL, htail⟩ := CodeAt.head (hpc1 ▸ hcode)
+    have hstep1 : ExecSteps prog 1 st1 (fun st2 =>
+        st2.pc = pcA + 2 ∧ st2.mem = st1.mem ∧ st2.getReg 9 = armTag ∧
+        st2.getReg 8 = tagVal ∧ ∀ r, r.toNat < 7 → st2.getReg r = st1.getReg r) := by
+      refine ExecSteps.step1 hpcL hinsnL
+        (st' := { (({ st1 with cu := st1.cu - 1 } : VmState).setReg 9 armTag) with pc := st1.pc + 2 }) ?_
+      intro hcu
+      have hs := stepInsn_at hcu hpcL hinsnL
+      refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, by dsimp only; omega, rfl,
+        vmState_getReg_setReg_self _ 9 _ (by simp; omega),
+        (vmState_getReg_setReg_ne _ 9 8 _ (by decide)).trans hr8,
+        fun r hr7 => vmState_getReg_setReg_ne _ 9 r _ (fun h => by subst h; simp at hr7)⟩
+    refine ExecSteps.trans hstep1 fun st2 hP2 hsz2 _ => ?_
+    obtain ⟨hpc2, hmem2, hr9, hr8_2, hoth2⟩ := hP2
+    have hcj2 : CodeAt prog st2.pc [.jcc64Reg .eq 8 9 off] := by
+      simpa [hpc2, hpc1, Insn.slots] using htail
+    obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton hcj2
+    have hTarget :
+        (if evalJcc64 .eq (st2.getReg 8) (st2.getReg 9) then jumpTargetPc st2.pc off else st2.pc + 1) =
+        (if tagVal == armTag then pcA + 3 + skip else pcA + 3) := by
+      rw [hr8_2, hr9, jumpTargetPc_fwd_of_checked hoff, hpc2]
+      simp only [evalJcc64]
+      by_cases hcmp : (tagVal == armTag) = true
+      · simp only [hcmp, ↓reduceIte]
+      · simp only [hcmp, ↓reduceIte]
+    refine ExecSteps.step1 hpcJ hinsnJ
+      (st' := { st2 with cu := st2.cu - 1, pc := if tagVal == armTag then pcA + 3 + skip else pcA + 3 }) ?_
+    intro hcu
+    have hs := stepInsn_at hcu hpcJ hinsnJ
+    change stepInsn prog defaultSyscallHandler st2 =
+      .cont { st2 with
+        cu := st2.cu - 1,
+        pc := if evalJcc64 .eq (st2.getReg 8) (st2.getReg 9) then jumpTargetPc st2.pc off else st2.pc + 1 } at hs
+    rw [hTarget] at hs
+    exact ⟨hs, rfl, rfl, rfl, rfl, hmem2, hr8_2, hoth2⟩
 
 /-- Helper executing `emitLoadU64 0 code ++ [.exit]` to `.halt .ok` with `r0 = code`. -/
 private theorem exec_abortSeq {prog : VerifiedProgram} {errCode : UInt64} {mem : GuestMem} {pc : Nat}
@@ -2884,9 +3087,11 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   simp only [evalImpArg] at ha; rw [hv', Option.some.injEq] at ha; subst ha
                   refine ReachesHalt.step1 fun hcu => ?_
                   have hs := stepInsn_at hcu hpcL hinsnL
+                  have hgap := CodeAt.noGaps hcodeLd
+                  simp only [GuestMem.loadWithCfg, hgap, Bool.not_false, ↓reduceIte] at hs
                   change stepInsn prog defaultSyscallHandler st =
                     match st.mem.load w (effMemAddr (st.getReg rAddr) off) with
-                    | none => .halt .accessViolation { st with cu := st.cu - 1 }
+                    | none => .halt .accessViolation { st with cu := st.cu - 1, faultVaddr := effMemAddr (st.getReg rAddr) off, faultLen := w.bytes.toUInt32, faultKind := if st.mem.stack.isStackGapFault prog.cfg (effMemAddr (st.getReg rAddr) off) w.bytes then FAULT_STACK_GAP_AV else FAULT_LOAD_AV }
                     | some v => .cont { ({ st with cu := st.cu - 1 }).setReg dst v with pc := st.pc + 1 } at hs
                   rw [hmem, hregA, hld] at hs
                   exact ⟨_, hs, rfl⟩
@@ -2907,9 +3112,11 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                       (st' := { (({ st with cu := st.cu - 1 } : VmState).setReg dst val) with pc := st.pc + 1 }) ?_
                     intro hcu
                     have hs := stepInsn_at hcu hpcL hinsnL
+                    have hgap := CodeAt.noGaps hcodeLd
+                    simp only [GuestMem.loadWithCfg, hgap, Bool.not_false, ↓reduceIte] at hs
                     change stepInsn prog defaultSyscallHandler st =
                       match st.mem.load w (effMemAddr (st.getReg rAddr) off) with
-                      | none => .halt .accessViolation { st with cu := st.cu - 1 }
+                      | none => .halt .accessViolation { st with cu := st.cu - 1, faultVaddr := effMemAddr (st.getReg rAddr) off, faultLen := w.bytes.toUInt32, faultKind := if st.mem.stack.isStackGapFault prog.cfg (effMemAddr (st.getReg rAddr) off) w.bytes then FAULT_STACK_GAP_AV else FAULT_LOAD_AV }
                       | some v => .cont { ({ st with cu := st.cu - 1 }).setReg dst v with pc := st.pc + 1 } at hs
                     have hld' : st.mem.load w (effMemAddr (st.getReg rAddr) off) = some val := by
                       rw [hmem, hregA]; exact hld
@@ -2943,9 +3150,11 @@ theorem compileCode_sound (prog : VerifiedProgram) :
               obtain ⟨_, hpcL, hinsnL⟩ := CodeAt.singleton hcl1
               refine ReachesHalt.step1 fun hcu => ?_
               have hs := stepInsn_at hcu hpcL hinsnL
+              have hgap := CodeAt.noGaps hcl1
+              simp only [GuestMem.loadWithCfg, hgap, Bool.not_false, ↓reduceIte] at hs
               change stepInsn prog defaultSyscallHandler st1 =
                 match st1.mem.load w (effMemAddr (st1.getReg 8) off) with
-                | none => .halt .accessViolation { st1 with cu := st1.cu - 1 }
+                | none => .halt .accessViolation { st1 with cu := st1.cu - 1, faultVaddr := effMemAddr (st1.getReg 8) off, faultLen := w.bytes.toUInt32, faultKind := if st1.mem.stack.isStackGapFault prog.cfg (effMemAddr (st1.getReg 8) off) w.bytes then FAULT_STACK_GAP_AV else FAULT_LOAD_AV }
                 | some v => .cont { ({ st1 with cu := st1.cu - 1 }).setReg dst v with pc := st1.pc + 1 } at hs
               rw [hmem1, hmem, hr8, hld] at hs
               exact ⟨_, hs, rfl⟩
@@ -2969,9 +3178,11 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     (st' := { (({ st1 with cu := st1.cu - 1 } : VmState).setReg dst val) with pc := st1.pc + 1 }) ?_
                   intro hcu
                   have hs := stepInsn_at hcu hpcL hinsnL
+                  have hgap := CodeAt.noGaps hcl1
+                  simp only [GuestMem.loadWithCfg, hgap, Bool.not_false, ↓reduceIte] at hs
                   change stepInsn prog defaultSyscallHandler st1 =
                     match st1.mem.load w (effMemAddr (st1.getReg 8) off) with
-                    | none => .halt .accessViolation { st1 with cu := st1.cu - 1 }
+                    | none => .halt .accessViolation { st1 with cu := st1.cu - 1, faultVaddr := effMemAddr (st1.getReg 8) off, faultLen := w.bytes.toUInt32, faultKind := if st1.mem.stack.isStackGapFault prog.cfg (effMemAddr (st1.getReg 8) off) w.bytes then FAULT_STACK_GAP_AV else FAULT_LOAD_AV }
                     | some v => .cont { ({ st1 with cu := st1.cu - 1 }).setReg dst v with pc := st1.pc + 1 } at hs
                   have hld' : st1.mem.load w (effMemAddr (st1.getReg 8) off) = some val := by
                     rw [hmem1, hmem, hr8]; exact hld
@@ -3111,9 +3322,11 @@ theorem compileCode_sound (prog : VerifiedProgram) :
           obtain ⟨_, hpcS, hinsnS⟩ := CodeAt.singleton hcs2
           refine ReachesHalt.step1 fun hcu => ?_
           have hs := stepInsn_at hcu hpcS hinsnS
+          have hgap := CodeAt.noGaps hcs2
+          simp only [GuestMem.storeWithCfg, hgap, Bool.not_false, ↓reduceIte] at hs
           change stepInsn prog defaultSyscallHandler st2 =
             match st2.mem.store w (effMemAddr (st2.getReg rAddr) off) (st2.getReg rVal) with
-            | none => .halt .accessViolation { st2 with cu := st2.cu - 1 }
+            | none => .halt .accessViolation { st2 with cu := st2.cu - 1, faultVaddr := effMemAddr (st2.getReg rAddr) off, faultLen := w.bytes.toUInt32, faultKind := if st2.mem.stack.isStackGapFault prog.cfg (effMemAddr (st2.getReg rAddr) off) w.bytes then FAULT_STACK_GAP_AV else FAULT_STORE_AV }
             | some mem' => .cont { st2 with cu := st2.cu - 1, mem := mem', pc := st2.pc + 1 } at hs
           rw [hmem2, hmem, hrA, hrV, hst] at hs
           exact ⟨_, hs, rfl⟩
@@ -3136,9 +3349,11 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                 (st' := { st2 with cu := st2.cu - 1, mem := mem', pc := st2.pc + 1 }) ?_
               intro hcu
               have hs := stepInsn_at hcu hpcS hinsnS
+              have hgap := CodeAt.noGaps hcs2
+              simp only [GuestMem.storeWithCfg, hgap, Bool.not_false, ↓reduceIte] at hs
               change stepInsn prog defaultSyscallHandler st2 =
                 match st2.mem.store w (effMemAddr (st2.getReg rAddr) off) (st2.getReg rVal) with
-                | none => .halt .accessViolation { st2 with cu := st2.cu - 1 }
+                | none => .halt .accessViolation { st2 with cu := st2.cu - 1, faultVaddr := effMemAddr (st2.getReg rAddr) off, faultLen := w.bytes.toUInt32, faultKind := if st2.mem.stack.isStackGapFault prog.cfg (effMemAddr (st2.getReg rAddr) off) w.bytes then FAULT_STACK_GAP_AV else FAULT_STORE_AV }
                 | some m' => .cont { st2 with cu := st2.cu - 1, mem := m', pc := st2.pc + 1 } at hs
               have hst' : st2.mem.store w (effMemAddr (st2.getReg rAddr) off) (st2.getReg rVal) = some mem' := by
                 rw [hmem2, hmem, hrA, hrV]; exact hst
@@ -3721,105 +3936,67 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   obtain ⟨armTag, armCode⟩ := arm
                   simp only [checkQttLinearArms, Bool.and_eq_true] at hcka
                   simp only [compileCasesArms, bind, Except.bind] at hac
-                  let loadTag := emitLoadU64 9 armTag
-                  let pcAfterJcc := pcA + slotsLen loadTag + 1
+                  let pcAfterJcc := pcA + casesArmHeaderSlots armTag
                   cases hrestC : compileCasesArms regMap jpMap pcAfterJcc defInsns rest with
-                  | error _ => simp only [loadTag, pcAfterJcc, hrestC] at hac; cases hac
+                  | error _ => simp only [pcAfterJcc, hrestC] at hac; cases hac
                   | ok restInsns =>
-                    simp only [loadTag, pcAfterJcc, hrestC] at hac
+                    simp only [pcAfterJcc, hrestC] at hac
                     cases hoff : checkedInt16Off (slotsLen restInsns : Int) with
                     | error _ => simp only [hoff] at hac; cases hac
                     | ok off =>
                       simp only [hoff] at hac
                       let pcArm := pcAfterJcc + slotsLen restInsns
                       cases harmC : compileCode regMap jpMap pcArm armCode with
-                      | error _ => simp only [loadTag, pcAfterJcc, pcArm, harmC] at hac; cases hac
+                      | error _ => simp only [pcAfterJcc, pcArm, harmC] at hac; cases hac
                       | ok armInsns =>
-                        simp only [loadTag, pcAfterJcc, pcArm, harmC, pure, Except.pure, Except.ok.injEq] at hac
+                        simp only [pcAfterJcc, pcArm, harmC, pure, Except.pure, Except.ok.injEq] at hac
                         subst hac
                         obtain ⟨hca1, hcodeArm⟩ := CodeAt.split_append hca
-                        obtain ⟨hca2, hcodeRest⟩ := CodeAt.split_append hca1
-                        obtain ⟨hcodeTag, hcodeJcc⟩ := CodeAt.split_append hca2
+                        obtain ⟨hcodeBranch, hcodeRest⟩ := CodeAt.split_append hca1
+                        obtain ⟨kBr, hBr⟩ := exec_emitCasesArmBranch (tagVal := tagVal) hoff hcodeBranch
                         simp only [List.find?] at heva
                         cases hmatch : (armTag == tagVal) with
                         | true =>
                           simp only [hmatch] at heva
-                          have htagEq : tagVal = armTag := (beq_iff_eq.mp hmatch).symm
+                          have htagEq : (tagVal == armTag) = true :=
+                            beq_iff_eq.mpr (beq_iff_eq.mp hmatch).symm
                           have hcaArm' : CodeAt prog pcArm armInsns := by
-                            simpa [pcArm, pcAfterJcc, loadTag, slotsLen_append, Insn.slots, Nat.add_assoc] using hcodeArm
+                            simpa [pcArm, pcAfterJcc, slotsLen_append, slotsLen_emitCasesArmBranch,
+                              Nat.add_assoc] using hcodeArm
                           obtain ⟨kArm, hArm⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
                             pcArm armCode armInsns res hcka.1 hwf hjpRel harmC hcaArm' heva hno hnt
-                          refine ⟨1 + 1 + kArm, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
-                          have hstepTag := exec_emitLoadU64 (hpc1 ▸ hcodeTag) (by simp; omega)
-                          have hstepAll : ExecSteps prog (1 + 1) st1 (fun st3 =>
-                              st3.pc = pcArm ∧ st3.mem = st1.mem ∧ ∀ r, r ≠ 9 → st3.getReg r = st1.getReg r) :=
-                            ExecSteps.trans hstepTag fun st2 hP2 _ _ => by
-                              obtain ⟨hpc2, hmem2, hr9, hoth2⟩ := hP2
-                              have hcj2 : CodeAt prog st2.pc [.jcc64Reg .eq 8 9 off] := by
-                                rw [hpc2, hpc1]; exact hcodeJcc
-                              obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton hcj2
-                              refine ExecSteps.step1 hpcJ hinsnJ
-                                (st' := { st2 with cu := st2.cu - 1, pc := pcArm }) ?_
-                              intro hcu
-                              have hs := stepInsn_at hcu hpcJ hinsnJ
-                              change stepInsn prog defaultSyscallHandler st2 =
-                                .cont { st2 with cu := st2.cu - 1, pc := if evalJcc64 .eq (st2.getReg 8) (st2.getReg 9) then jumpTargetPc st2.pc off else st2.pc + 1 } at hs
-                              have hr8_2 : st2.getReg 8 = tagVal := (hoth2 8 (by decide)).trans hr8
-                              rw [hr8_2, hr9, htagEq, jumpTargetPc_fwd_of_checked hoff] at hs
-                              simp only [evalJcc64, beq_self_eq_true, ↓reduceIte] at hs
-                              have hpcEq : st2.pc + 1 + slotsLen restInsns = pcArm := by
-                                dsimp only [pcArm, pcAfterJcc, loadTag]; omega
-                              rw [hpcEq] at hs
-                              exact ⟨hs, rfl, rfl, rfl, rfl, hmem2, hoth2⟩
-                          refine ExecSteps.then_halt hstepAll fun st3 hP3 hsz3 hfr3 => ?_
-                          obtain ⟨hpc3, hmem3, hoth3⟩ := hP3
+                          refine ⟨kBr + kArm, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
+                          refine ExecSteps.then_halt (hBr st1 hpc1 hsz1 hr8) fun st3 hP3 hsz3 hfr3 => ?_
+                          obtain ⟨hpc3, hmem3, _, hoth3⟩ := hP3
+                          simp only [htagEq, ↓reduceIte] at hpc3
                           exact hArm st3 hpc3 (hfr3.trans hfr1) (by omega) (hmem3.trans hmem1)
                             (regsAgree_frame hagree1 fun r hr => by
                               rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
-                              have := hwf p hp; exact hoth3 p.2 (fun h => by rw [h] at this; simp at this))
+                              exact hoth3 p.2 (hwf p hp))
                             (jpCapturedAgree_frame hcap1 fun r hr =>
-                              hoth3 r (fun h => by have := jpMapProtectedRegs_lt7 hjpRel r hr; rw [h] at this; simp at this))
+                              hoth3 r (jpMapProtectedRegs_lt7 hjpRel r hr))
                         | false =>
                           simp only [hmatch] at heva
-                          have htagNe : tagVal ≠ armTag := fun heq => by
-                            subst heq; simp at hmatch
+                          have htagNe : (tagVal == armTag) = false := by
+                            rw [Bool.eq_false_iff]; intro heq
+                            have h1 : armTag = tagVal := (beq_iff_eq.mp heq).symm
+                            simp [h1] at hmatch
                           have hcaRest' : CodeAt prog pcAfterJcc restInsns := by
-                            simpa [pcAfterJcc, loadTag, slotsLen_append, Insn.slots, Nat.add_assoc] using hcodeRest
+                            simpa [pcAfterJcc, slotsLen_emitCasesArmBranch] using hcodeRest
                           have hpcDefRest : pcAfterJcc + casesHeaderSlots rest = pc0 + casesHeaderSlots arms := by
                             simp only [casesHeaderSlots] at hpcDef
-                            dsimp only [pcAfterJcc, loadTag]; omega
+                            dsimp only [pcAfterJcc]; omega
                           obtain ⟨kRest, hRest⟩ := ihr pcAfterJcc restInsns hpcDefRest hcka.2 hrestC hcaRest' heva
-                          refine ⟨1 + 1 + kRest, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
-                          have hstepTag := exec_emitLoadU64 (hpc1 ▸ hcodeTag) (by simp; omega)
-                          have hstepAll : ExecSteps prog (1 + 1) st1 (fun st3 =>
-                              st3.pc = pcAfterJcc ∧ st3.mem = st1.mem ∧ st3.getReg 8 = tagVal ∧
-                              ∀ r, r ≠ 9 → st3.getReg r = st1.getReg r) :=
-                            ExecSteps.trans hstepTag fun st2 hP2 _ _ => by
-                              obtain ⟨hpc2, hmem2, hr9, hoth2⟩ := hP2
-                              have hcj2 : CodeAt prog st2.pc [.jcc64Reg .eq 8 9 off] := by
-                                rw [hpc2, hpc1]; exact hcodeJcc
-                              obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton hcj2
-                              refine ExecSteps.step1 hpcJ hinsnJ
-                                (st' := { st2 with cu := st2.cu - 1, pc := pcAfterJcc }) ?_
-                              intro hcu
-                              have hs := stepInsn_at hcu hpcJ hinsnJ
-                              change stepInsn prog defaultSyscallHandler st2 =
-                                .cont { st2 with cu := st2.cu - 1, pc := if evalJcc64 .eq (st2.getReg 8) (st2.getReg 9) then jumpTargetPc st2.pc off else st2.pc + 1 } at hs
-                              have hr8_2 : st2.getReg 8 = tagVal := (hoth2 8 (by decide)).trans hr8
-                              rw [hr8_2, hr9] at hs
-                              simp only [evalJcc64, beq_eq_false_iff_ne.mpr htagNe, Bool.false_eq_true, ↓reduceIte] at hs
-                              have hpcEq : st2.pc + 1 = pcAfterJcc := by
-                                dsimp only [pcAfterJcc, loadTag]; omega
-                              rw [hpcEq] at hs
-                              exact ⟨hs, rfl, rfl, rfl, rfl, hmem2, hr8_2, hoth2⟩
-                          refine ExecSteps.then_halt hstepAll fun st3 hP3 hsz3 hfr3 => ?_
+                          refine ⟨kBr + kRest, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
+                          refine ExecSteps.then_halt (hBr st1 hpc1 hsz1 hr8) fun st3 hP3 hsz3 hfr3 => ?_
                           obtain ⟨hpc3, hmem3, hr8_3, hoth3⟩ := hP3
+                          simp only [htagNe, Bool.false_eq_true, ↓reduceIte] at hpc3
                           exact hRest st3 hpc3 (hfr3.trans hfr1) (by omega) (hmem3.trans hmem1) hr8_3
                             (regsAgree_frame hagree1 fun r hr => by
                               rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
-                              have := hwf p hp; exact hoth3 p.2 (fun h => by rw [h] at this; simp at this))
+                              exact hoth3 p.2 (hwf p hp))
                             (jpCapturedAgree_frame hcap1 fun r hr =>
-                              hoth3 r (fun h => by have := jpMapProtectedRegs_lt7 hjpRel r hr; rw [h] at this; simp at this))
+                              hoth3 r (jpMapProtectedRegs_lt7 hjpRel r hr))
               obtain ⟨kArms, hArms⟩ := harmsExec arms pc0 armsInsns rfl hckArms haC hcodeArms hev
               refine ⟨sInsns.length + kArms, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
               have hstepS := exec_emitLoadArg hagree htag hs (hpc ▸ hcodeS) (by simp; omega)
@@ -4118,67 +4295,6 @@ theorem compileLcnfToSbpf_trap_sound
   exact ⟨st', hhalt⟩
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileLcnfToSbpf_trap_sound
-
-/-- **End-to-End Universal LCNF → sBPF → Optimized IR Theorem (`compileAndOptimizeLcnf_sound`):**
-    Directly chains `compileLcnfToSbpf_sound` with `Trjitt.Pass.Pipeline.optimizeSbpf_preserves_halt`
-    (`liftSbpf >>> peephole >>> windowedRce >>> dynamicFrame`), certifying in one universal
-    theorem that Quantitative SolanaM LCNF compiled to sBPF and optimized with ALL 3 passes
-    ENABLED preserves exact `r0 = retVal` and `GuestMem = mem'`! -/
-theorem compileAndOptimizeLcnf_sound
-    (prog : LcnfFun) (sbpfProg : VerifiedProgram)
-    (hcomp : compileLcnfToSbpf prog = .ok sbpfProg)
-    (fuel : Nat) (argVals : List UInt64) (mem0 : GuestMem)
-    (retVal : UInt64) (mem' : GuestMem)
-    (heval : evalLcnfFun fuel prog argVals mem0 = .ok retVal mem') :
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (st0 : VmState),
-      steps ≤ sbpfFuel →
-      (steps : Int) ≤ st0.cu.toInt →
-      st0.pc = sbpfProg.entryPc →
-      st0.frames = #[] →
-      11 ≤ st0.regs.size →
-      st0.mem = mem0 →
-      (∀ i (hi : i < argVals.length), st0.getReg (UInt8.ofNat (1 + i)) = argVals[i]) →
-      ∃ stOpt : VmState,
-        runIrFuel (optimizeSbpf sbpfProg) defaultSyscallHandler sbpfFuel st0 = .halt .ok stOpt ∧
-        stOpt.getReg 0 = retVal ∧
-        stOpt.mem = mem' := by
-  obtain ⟨steps, hRun⟩ := compileLcnfToSbpf_sound prog sbpfProg hcomp fuel argVals mem0 retVal mem' heval
-  refine ⟨steps, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
-  obtain ⟨stOrig, hhalt, hr0, hm'⟩ := hRun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs
-  obtain ⟨stOpt, hopt, _, _, _, hmemOpt, hr0Opt⟩ :=
-    optimizeSbpf_preserves_halt sbpfProg Trjitt.Pass.Peephole.defaultSyscallHandler_wf sbpfFuel st0 hsz hhalt
-  exact ⟨stOpt, hopt, (hr0Opt rfl).trans hr0, hmemOpt.trans hm'⟩
-
-#trjitt_verify_axioms Trjitt.Lcnf.compileAndOptimizeLcnf_sound
-
-/-- **End-to-End Optimized Early-Abort Theorem (`compileAndOptimizeLcnf_abort_sound`):**
-    Chains `compileLcnfToSbpf_abort_sound` with `optimizeSbpf_preserves_halt`. -/
-theorem compileAndOptimizeLcnf_abort_sound
-    (prog : LcnfFun) (sbpfProg : VerifiedProgram)
-    (hcomp : compileLcnfToSbpf prog = .ok sbpfProg)
-    (fuel : Nat) (argVals : List UInt64) (mem0 : GuestMem)
-    (errCode : UInt64) (mem' : GuestMem)
-    (heval : evalLcnfFun fuel prog argVals mem0 = .abort errCode mem') :
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (st0 : VmState),
-      steps ≤ sbpfFuel →
-      (steps : Int) ≤ st0.cu.toInt →
-      st0.pc = sbpfProg.entryPc →
-      st0.frames = #[] →
-      11 ≤ st0.regs.size →
-      st0.mem = mem0 →
-      (∀ i (hi : i < argVals.length), st0.getReg (UInt8.ofNat (1 + i)) = argVals[i]) →
-      ∃ stOpt : VmState,
-        runIrFuel (optimizeSbpf sbpfProg) defaultSyscallHandler sbpfFuel st0 = .halt .ok stOpt ∧
-        stOpt.getReg 0 = errCode ∧
-        stOpt.mem = mem' := by
-  obtain ⟨steps, hRun⟩ := compileLcnfToSbpf_abort_sound prog sbpfProg hcomp fuel argVals mem0 errCode mem' heval
-  refine ⟨steps, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
-  obtain ⟨stOrig, hhalt, hr0, hm'⟩ := hRun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs
-  obtain ⟨stOpt, hopt, _, _, _, hmemOpt, hr0Opt⟩ :=
-    optimizeSbpf_preserves_halt sbpfProg Trjitt.Pass.Peephole.defaultSyscallHandler_wf sbpfFuel st0 hsz hhalt
-  exact ⟨stOpt, hopt, (hr0Opt rfl).trans hr0, hmemOpt.trans hm'⟩
-
-#trjitt_verify_axioms Trjitt.Lcnf.compileAndOptimizeLcnf_abort_sound
 
 /-! ### 10. Zero-Cost QTT Erasure Bytecode Identity (`compileLcnfToSbpf_zero_erasure`) -/
 
@@ -4824,6 +4940,589 @@ theorem compileLcnfToSbpf_zero_erasure (f : LcnfFun) (hck : checkQttLinearFun f 
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileLcnfToSbpf_zero_erasure
 
+/-! ### 10.5. Verified Raw-Bytecode Serializer (`encodeProgramText`) -/
+
+/-- Append one canonical 8-byte little-endian sBPF instruction word to `buf` in-place. -/
+@[inline] def pushRawWord (buf : ByteArray) (w : RawWord) : ByteArray :=
+  let regs : UInt8 := (w.dst &&& (0x0F : UInt8)) ||| ((w.src &&& (0x0F : UInt8)) <<< 4)
+  let o16  : UInt16 := w.off.toUInt16
+  let b0 := buf.push w.opc
+  let b1 := b0.push regs
+  let b2 := b1.push o16.toUInt8
+  let b3 := b2.push (o16 >>> 8).toUInt8
+  let b4 := b3.push w.imm.toUInt8
+  let b5 := b4.push (w.imm >>> 8).toUInt8
+  let b6 := b5.push (w.imm >>> 16).toUInt8
+  b6.push (w.imm >>> 24).toUInt8
+
+/-- Encode one decoded `Sbpf.Insn` into its canonical 8-byte `RawWord` (plus optional 2nd
+    slot for 16-byte `lddw`), matching `Sbpf.decodeAt` across sBPF `v0..v3`. -/
+def encodeInsnRaw (ver : Version) (pc : Nat) (insn : Insn) : RawWord × Option RawWord :=
+  match insn with
+  | .lddw dst imm64 =>
+    ({ opc := 0x18, dst, src := 0, off := 0, imm := imm64.toUInt32 },
+     some { opc := 0x00, dst := 0, src := 0, off := 0, imm := (imm64 >>> 32).toUInt32 })
+  | .ldx w dst src off =>
+    let opc : UInt8 := if ver.moveMemClasses then
+      match w with | .b1 => 0x2c | .b2 => 0x3c | .b4 => 0x8c | .b8 => 0x9c
+    else
+      match w with | .b1 => 0x71 | .b2 => 0x69 | .b4 => 0x61 | .b8 => 0x79
+    ({ opc, dst, src, off, imm := 0 }, none)
+  | .stx w dst src off =>
+    let opc : UInt8 := if ver.moveMemClasses then
+      match w with | .b1 => 0x2f | .b2 => 0x3f | .b4 => 0x8f | .b8 => 0x9f
+    else
+      match w with | .b1 => 0x73 | .b2 => 0x6b | .b4 => 0x63 | .b8 => 0x7b
+    ({ opc, dst, src, off, imm := 0 }, none)
+  | .stImm w dst off imm =>
+    let opc : UInt8 := if ver.moveMemClasses then
+      match w with | .b1 => 0x27 | .b2 => 0x37 | .b4 => 0x87 | .b8 => 0x97
+    else
+      match w with | .b1 => 0x72 | .b2 => 0x6a | .b4 => 0x62 | .b8 => 0x7a
+    ({ opc, dst, src := 0, off, imm := imm.toUInt32 }, none)
+  | .alu64Imm op dst imm =>
+    let opc : UInt8 := match op with
+      | .add => 0x07 | .sub => 0x17 | .or => 0x47 | .and => 0x57 | .lsh => 0x67 | .rsh => 0x77
+      | .neg => 0x87 | .xor => 0xa7 | .mov => 0xb7 | .arsh => 0xc7 | .hor64 => 0xf7
+      | .mul => if ver.enablePqr then 0x96 else 0x27
+      | .div => if ver.enablePqr then 0x56 else 0x37
+      | .mod => if ver.enablePqr then 0x76 else 0x97
+      | .uhmul => 0x36 | .shmul => 0xb6 | .sdiv => 0xd6 | .smod => 0xf6
+    ({ opc, dst, src := 0, off := 0, imm := imm.toUInt32 }, none)
+  | .alu64Reg op dst src =>
+    let opc : UInt8 := match op with
+      | .add => 0x0f | .sub => 0x1f | .or => 0x4f | .and => 0x5f | .lsh => 0x6f | .rsh => 0x7f
+      | .neg => 0x8f | .xor => 0xaf | .mov => 0xbf | .arsh => 0xcf | .hor64 => 0xff
+      | .mul => if ver.enablePqr then 0x9e else 0x2f
+      | .div => if ver.enablePqr then 0x5e else 0x3f
+      | .mod => if ver.enablePqr then 0x7e else 0x9f
+      | .uhmul => 0x3e | .shmul => 0xbe | .sdiv => 0xde | .smod => 0xfe
+    ({ opc, dst, src, off := 0, imm := 0 }, none)
+  | .alu32Imm op dst imm =>
+    let opc : UInt8 := match op with
+      | .add => 0x04 | .sub => 0x14 | .or => 0x44 | .and => 0x54 | .lsh => 0x64 | .rsh => 0x74
+      | .neg => 0x84 | .xor => 0xa4 | .mov => 0xb4 | .arsh => 0xc4
+      | .mul => if ver.enablePqr then 0x86 else 0x24
+      | .div => if ver.enablePqr then 0x46 else 0x34
+      | .mod => if ver.enablePqr then 0x66 else 0x94
+      | .sdiv => 0xc6 | .smod => 0xe6 | _ => 0x04
+    ({ opc, dst, src := 0, off := 0, imm := imm.toUInt32 }, none)
+  | .alu32Reg op dst src =>
+    let opc : UInt8 := match op with
+      | .add => 0x0c | .sub => 0x1c | .or => 0x4c | .and => 0x5c | .lsh => 0x6c | .rsh => 0x7c
+      | .neg => 0x8c | .xor => 0xac | .mov => 0xbc | .arsh => 0xcc
+      | .mul => if ver.enablePqr then 0x8e else 0x2c
+      | .div => if ver.enablePqr then 0x4e else 0x3c
+      | .mod => if ver.enablePqr then 0x6e else 0x9c
+      | .sdiv => 0xce | .smod => 0xee | _ => 0x0c
+    ({ opc, dst, src, off := 0, imm := 0 }, none)
+  | .endian kind dst =>
+    let (opc, imm) : UInt8 × UInt32 := match kind with
+      | .le16 => (0xd4, 16) | .le32 => (0xd4, 32) | .le64 => (0xd4, 64)
+      | .be16 => (0xdc, 16) | .be32 => (0xdc, 32) | .be64 => (0xdc, 64)
+    ({ opc, dst, src := 0, off := 0, imm }, none)
+  | .ja off => ({ opc := 0x05, dst := 0, src := 0, off, imm := 0 }, none)
+  | .jcc64Imm c dst off imm =>
+    let opc : UInt8 := match c with
+      | .eq => 0x15 | .gt => 0x25 | .ge => 0x35 | .set => 0x45 | .ne => 0x55
+      | .sgt => 0x65 | .sge => 0x75 | .lt => 0xa5 | .le => 0xb5 | .slt => 0xc5 | .sle => 0xd5
+    ({ opc, dst, src := 0, off, imm := imm.toUInt32 }, none)
+  | .jcc64Reg c dst src off =>
+    let opc : UInt8 := match c with
+      | .eq => 0x1d | .gt => 0x2d | .ge => 0x3d | .set => 0x4d | .ne => 0x5d
+      | .sgt => 0x6d | .sge => 0x7d | .lt => 0xad | .le => 0xbd | .slt => 0xcd | .sle => 0xdd
+    ({ opc, dst, src, off, imm := 0 }, none)
+  | .jcc32Imm c dst off imm =>
+    let opc : UInt8 := match c with
+      | .eq => 0x16 | .gt => 0x26 | .ge => 0x36 | .set => 0x46 | .ne => 0x56
+      | .sgt => 0x66 | .sge => 0x76 | .lt => 0xa6 | .le => 0xb6 | .slt => 0xc6 | .sle => 0xd6
+    ({ opc, dst, src := 0, off, imm := imm.toUInt32 }, none)
+  | .jcc32Reg c dst src off =>
+    let opc : UInt8 := match c with
+      | .eq => 0x1e | .gt => 0x2e | .ge => 0x3e | .set => 0x4e | .ne => 0x5e
+      | .sgt => 0x6e | .sge => 0x7e | .lt => 0xae | .le => 0xbe | .slt => 0xce | .sle => 0xde
+    ({ opc, dst, src, off, imm := 0 }, none)
+  | .callImm tgt =>
+    let rel : Int32 := Int32.ofInt ((tgt : Int) - (pc : Int) - 1)
+    ({ opc := 0x85, dst := 0, src := 1, off := 0, imm := rel.toUInt32 }, none)
+  | .callSyscall hash =>
+    ({ opc := 0x85, dst := 0, src := 0, off := 0, imm := hash }, none)
+  | .callReg r =>
+    if ver.callxUsesDst then ({ opc := 0x8d, dst := r, src := 0, off := 0, imm := 0 }, none)
+    else if ver.callxUsesSrc then ({ opc := 0x8d, dst := 0, src := r, off := 0, imm := 0 }, none)
+    else ({ opc := 0x8d, dst := 0, src := 0, off := 0, imm := r.toUInt32 }, none)
+  | .exit => ({ opc := 0x95, dst := 0, src := 0, off := 0, imm := 0 }, none)
+
+/-- Canonical 8-byte raw word residing at slot `pc` of `prog` (automatically emitting the
+    high-32-bit `0x00` second slot immediately following any `lddw` at `pc - 1`). -/
+def slotRawWord (prog : VerifiedProgram) (pc : Nat) : RawWord :=
+  match prog.insns[pc]? with
+  | some (some insn) => (encodeInsnRaw prog.version pc insn).1
+  | _ =>
+    if pc > 0 then
+      match prog.insns[pc - 1]? with
+      | some (some (.lddw _ imm64)) =>
+        { opc := 0x00, dst := 0, src := 0, off := 0, imm := (imm64 >>> 32).toUInt32 }
+      | _ => { opc := 0, dst := 0, src := 0, off := 0, imm := 0 }
+    else { opc := 0, dst := 0, src := 0, off := 0, imm := 0 }
+
+/-- Tail-recursive single-buffer serializer loop (`O(N)` time, RC=1 in-place `.push`). -/
+def encodeProgramTextLoop (prog : VerifiedProgram) : Nat → Nat → ByteArray → ByteArray
+  | 0, _, buf => buf
+  | rem + 1, pc, buf =>
+    encodeProgramTextLoop prog rem (pc + 1) (pushRawWord buf (slotRawWord prog pc))
+
+/-- **Verified Raw-Bytecode Serializer (`encodeProgramText`):**
+    Serializes any `VerifiedProgram` directly to a canonical 8-byte-per-slot little-endian
+    sBPF `.text` `ByteArray` in a single pre-sized `O(N)` pass. -/
+def encodeProgramText (prog : VerifiedProgram) : ByteArray :=
+  encodeProgramTextLoop prog prog.insns.size 0 (ByteArray.emptyWithCapacity (prog.insns.size * 8))
+
+private theorem pushRawWord_size (buf : ByteArray) (w : RawWord) :
+    (pushRawWord buf w).size = buf.size + 8 := by
+  simp [pushRawWord, ByteArray.size_push]
+
+private theorem encodeProgramTextLoop_size (prog : VerifiedProgram) :
+    ∀ rem pc buf, (encodeProgramTextLoop prog rem pc buf).size = buf.size + rem * 8
+  | 0, _, buf => by simp [encodeProgramTextLoop]
+  | rem + 1, pc, buf => by
+    unfold encodeProgramTextLoop
+    rw [encodeProgramTextLoop_size, pushRawWord_size]
+    omega
+
+theorem encodeProgramText_size (prog : VerifiedProgram) :
+    (encodeProgramText prog).size = prog.insns.size * 8 := by
+  unfold encodeProgramText
+  rw [encodeProgramTextLoop_size]
+  exact Nat.zero_add _
+
+private theorem byteArray_get!_push_lt (b : ByteArray) (x : UInt8) {i : Nat} (hi : i < b.size) :
+    (b.push x).get! i = b.get! i := by
+  have hi' : i < b.data.size := hi
+  simp only [ByteArray.get!, ByteArray.push]
+  rw [getElem!_pos _ i (by simp; omega), getElem!_pos _ i hi', Array.getElem_push_lt hi']
+
+private theorem byteArray_get!_push_eq (b : ByteArray) (x : UInt8) :
+    (b.push x).get! b.size = x := by
+  simp only [ByteArray.get!, ByteArray.push, ByteArray.size]
+  rw [getElem!_pos _ b.data.size (by simp), Array.getElem_push_eq]
+
+private theorem pushRawWord_get!_lt (buf : ByteArray) (w : RawWord) {i : Nat} (hi : i < buf.size) :
+    (pushRawWord buf w).get! i = buf.get! i := by
+  unfold pushRawWord
+  dsimp only
+  repeat (rw [byteArray_get!_push_lt _ _ (by simp [ByteArray.size_push]; omega)])
+  exact byteArray_get!_push_lt buf w.opc hi
+
+private theorem encodeProgramTextLoop_get!_lt (prog : VerifiedProgram) :
+    ∀ rem pc buf {i : Nat}, i < buf.size →
+      (encodeProgramTextLoop prog rem pc buf).get! i = buf.get! i
+  | 0, _, _, _, _ => rfl
+  | rem + 1, pc, buf, i, hi => by
+    unfold encodeProgramTextLoop
+    rw [encodeProgramTextLoop_get!_lt prog rem (pc + 1) _ (by rw [pushRawWord_size]; omega),
+        pushRawWord_get!_lt _ _ hi]
+
+private theorem int16_ofUInt16_toUInt16 (x : Int16) : Int16.ofUInt16 x.toUInt16 = x := rfl
+private theorem int32_ofUInt32_toUInt32 (x : Int32) : Int32.ofUInt32 x.toUInt32 = x := rfl
+
+private theorem regs_pack_unpack_dst {dst src : UInt8} (hd : dst < 16) :
+    (((dst &&& (0x0F : UInt8)) ||| ((src &&& (0x0F : UInt8)) <<< 4)) &&& (0x0F : UInt8)) = dst := by
+  apply UInt8.eq_of_toBitVec_eq
+  ext i hi
+  simp only [UInt8.toBitVec_and, UInt8.toBitVec_or, UInt8.toBitVec_shiftLeft,
+    BitVec.getElem_and, BitVec.getElem_or, BitVec.shiftLeft_eq', BitVec.getElem_shiftLeft]
+  have h4 : (UInt8.toBitVec 4 % 8).toNat = 4 := rfl
+  simp only [h4]
+  have hlt : dst.toNat < 16 := hd
+  by_cases hi4 : i < 4
+  · match i, hi4 with | 0, _ | 1, _ | 2, _ | 3, _ => simp
+  · have hpow : 16 ≤ 2 ^ i := by
+      have : 2 ^ 4 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
+      omega
+    have hfalse : dst.toBitVec[i] = false := by
+      rw [BitVec.getElem_eq_testBit_toNat]
+      change Nat.testBit dst.toNat i = false
+      simp [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt (by omega : dst.toNat < 2 ^ i)]
+    have h15 : (UInt8.toBitVec 15)[i] = false := by
+      match i, hi, hi4 with
+      | 4, _, _ => simp | 5, _, _ => simp | 6, _, _ => simp | 7, _, _ => simp
+    rw [h15, hfalse]; simp
+
+private theorem regs_pack_unpack_src {dst src : UInt8} (hs : src < 16) :
+    ((((dst &&& (0x0F : UInt8)) ||| ((src &&& (0x0F : UInt8)) <<< 4)) >>> 4) &&& (0x0F : UInt8)) = src := by
+  apply UInt8.eq_of_toBitVec_eq
+  ext i hi
+  simp only [UInt8.toBitVec_and, UInt8.toBitVec_or, UInt8.toBitVec_shiftLeft,
+    UInt8.toBitVec_shiftRight, BitVec.getElem_and,
+    BitVec.shiftLeft_eq', BitVec.ushiftRight_eq', BitVec.getElem_ushiftRight,
+    BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft]
+  have h4 : (UInt8.toBitVec 4 % 8).toNat = 4 := rfl
+  simp only [h4]
+  have hlt : src.toNat < 16 := hs
+  by_cases hi4 : i < 4
+  · match i, hi4 with | 0, _ | 1, _ | 2, _ | 3, _ => simp [BitVec.getLsbD_eq_getElem]
+  · have hpow : 16 ≤ 2 ^ i := by
+      have : 2 ^ 4 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
+      omega
+    have hfalse : src.toBitVec[i] = false := by
+      rw [BitVec.getElem_eq_testBit_toNat]
+      change Nat.testBit src.toNat i = false
+      simp [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt (by omega : src.toNat < 2 ^ i)]
+    have h15 : (UInt8.toBitVec 15)[i] = false := by
+      match i, hi, hi4 with
+      | 4, _, _ => simp | 5, _, _ => simp | 6, _, _ => simp | 7, _, _ => simp
+    rw [h15, hfalse]; simp
+
+private theorem u16_le_roundtrip (x : UInt16) :
+    (x.toUInt8.toUInt16 ||| ((x >>> 8).toUInt8.toUInt16 <<< 8)) = x := by
+  apply UInt16.eq_of_toBitVec_eq
+  ext i hi
+  simp only [UInt16.toBitVec_or, UInt16.toBitVec_shiftLeft, UInt16.toBitVec_toUInt8,
+    UInt8.toBitVec_toUInt16, UInt16.toBitVec_shiftRight,
+    BitVec.getElem_or, BitVec.shiftLeft_eq', BitVec.ushiftRight_eq',
+    BitVec.getElem_shiftLeft, BitVec.getElem_setWidth, BitVec.getLsbD_setWidth,
+    BitVec.getLsbD_ushiftRight]
+  have h8 : (UInt16.toBitVec 8 % 16).toNat = 8 := rfl
+  rw [h8]
+  by_cases h1 : i < 8
+  · simp [h1, BitVec.getLsbD_eq_getElem hi]
+  · simp [h1, show i - 8 < 8 by omega, show 8 + (i - 8) = i by omega, BitVec.getLsbD_eq_getElem hi]
+
+private theorem u32_le_roundtrip (x : UInt32) :
+    (x.toUInt8.toUInt32 |||
+      ((x >>> 8).toUInt8.toUInt32 <<< 8) |||
+      ((x >>> 16).toUInt8.toUInt32 <<< 16) |||
+      ((x >>> 24).toUInt8.toUInt32 <<< 24)) = x := by
+  apply UInt32.eq_of_toBitVec_eq
+  ext i hi
+  simp only [UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, UInt32.toBitVec_toUInt8,
+    UInt8.toBitVec_toUInt32, UInt32.toBitVec_shiftRight,
+    BitVec.getElem_or, BitVec.shiftLeft_eq', BitVec.ushiftRight_eq',
+    BitVec.getElem_shiftLeft, BitVec.getElem_setWidth, BitVec.getLsbD_setWidth,
+    BitVec.getLsbD_ushiftRight]
+  have h8  : (UInt32.toBitVec 8 % 32).toNat  = 8  := rfl
+  have h16 : (UInt32.toBitVec 16 % 32).toNat = 16 := rfl
+  have h24 : (UInt32.toBitVec 24 % 32).toNat = 24 := rfl
+  rw [h8, h16, h24]
+  by_cases h1 : i < 8
+  · simp [h1, show i < 16 by omega, show i < 24 by omega, BitVec.getLsbD_eq_getElem hi]
+  · by_cases h2 : i < 16
+    · simp [h1, h2, show i < 24 by omega, show i - 8 < 8 by omega,
+        show 8 + (i - 8) = i by omega, BitVec.getLsbD_eq_getElem hi]
+    · by_cases h3 : i < 24
+      · simp [h1, h2, h3, show ¬(i - 8 < 8) by omega, show i - 16 < 8 by omega,
+          show 16 + (i - 16) = i by omega, BitVec.getLsbD_eq_getElem hi]
+      · simp [h1, h2, h3, show ¬(i - 8 < 8) by omega, show ¬(i - 16 < 8) by omega,
+          show i - 24 < 8 by omega, show 24 + (i - 24) = i by omega, BitVec.getLsbD_eq_getElem hi]
+
+private theorem u64_lo_hi_roundtrip (x : UInt64) :
+    (x.toUInt32.toUInt64 ||| ((x >>> 32).toUInt32.toUInt64 <<< 32)) = x := by
+  apply UInt64.eq_of_toBitVec_eq
+  ext i hi
+  simp only [UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_toUInt32,
+    UInt32.toBitVec_toUInt64, UInt64.toBitVec_shiftRight,
+    BitVec.getElem_or, BitVec.shiftLeft_eq', BitVec.ushiftRight_eq',
+    BitVec.getElem_shiftLeft, BitVec.getElem_setWidth, BitVec.getLsbD_setWidth,
+    BitVec.getLsbD_ushiftRight]
+  have h32 : (UInt64.toBitVec 32 % 64).toNat = 32 := rfl
+  rw [h32]
+  by_cases h1 : i < 32
+  · simp [h1, BitVec.getLsbD_eq_getElem hi]
+  · simp [h1, show i - 32 < 32 by omega, show 32 + (i - 32) = i by omega, BitVec.getLsbD_eq_getElem hi]
+
+private theorem readRawWord_pushRawWord_at (buf : ByteArray) (w : RawWord) {pc : Nat}
+    (hsz : buf.size = pc * 8) (hd : w.dst < 16) (hs : w.src < 16) :
+    readRawWord (pushRawWord buf w) pc = some w := by
+  have hbytes :
+      (pushRawWord buf w).get! (pc * 8) = w.opc ∧
+      (pushRawWord buf w).get! (pc * 8 + 1) = ((w.dst &&& (0x0F : UInt8)) ||| ((w.src &&& (0x0F : UInt8)) <<< 4)) ∧
+      (pushRawWord buf w).get! (pc * 8 + 2) = w.off.toUInt16.toUInt8 ∧
+      (pushRawWord buf w).get! (pc * 8 + 3) = (w.off.toUInt16 >>> 8).toUInt8 ∧
+      (pushRawWord buf w).get! (pc * 8 + 4) = w.imm.toUInt8 ∧
+      (pushRawWord buf w).get! (pc * 8 + 5) = (w.imm >>> 8).toUInt8 ∧
+      (pushRawWord buf w).get! (pc * 8 + 6) = (w.imm >>> 16).toUInt8 ∧
+      (pushRawWord buf w).get! (pc * 8 + 7) = (w.imm >>> 24).toUInt8 := by
+    unfold pushRawWord
+    dsimp only
+    let regs : UInt8 := (w.dst &&& (0x0F : UInt8)) ||| ((w.src &&& (0x0F : UInt8)) <<< 4)
+    let o16  : UInt16 := w.off.toUInt16
+    let b0 := buf.push w.opc
+    let b1 := b0.push regs
+    let b2 := b1.push o16.toUInt8
+    let b3 := b2.push (o16 >>> 8).toUInt8
+    let b4 := b3.push w.imm.toUInt8
+    let b5 := b4.push (w.imm >>> 8).toUInt8
+    let b6 := b5.push (w.imm >>> 16).toUInt8
+    have hb0s : b0.size = pc * 8 + 1 := by simp [b0, ByteArray.size_push, hsz]
+    have hb1s : b1.size = pc * 8 + 2 := by simp [b1, ByteArray.size_push, hb0s]
+    have hb2s : b2.size = pc * 8 + 3 := by simp [b2, ByteArray.size_push, hb1s]
+    have hb3s : b3.size = pc * 8 + 4 := by simp [b3, ByteArray.size_push, hb2s]
+    have hb4s : b4.size = pc * 8 + 5 := by simp [b4, ByteArray.size_push, hb3s]
+    have hb5s : b5.size = pc * 8 + 6 := by simp [b5, ByteArray.size_push, hb4s]
+    have hb6s : b6.size = pc * 8 + 7 := by simp [b6, ByteArray.size_push, hb5s]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · change (b6.push (w.imm >>> 24).toUInt8).get! (pc * 8) = w.opc
+      rw [byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), ← hsz, byteArray_get!_push_eq]
+    · change (b6.push (w.imm >>> 24).toUInt8).get! (pc * 8 + 1) = regs
+      rw [byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          ← hb0s, byteArray_get!_push_eq]
+    · change (b6.push (w.imm >>> 24).toUInt8).get! (pc * 8 + 2) = o16.toUInt8
+      rw [byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), ← hb1s, byteArray_get!_push_eq]
+    · change (b6.push (w.imm >>> 24).toUInt8).get! (pc * 8 + 3) = (o16 >>> 8).toUInt8
+      rw [byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          ← hb2s, byteArray_get!_push_eq]
+    · change (b6.push (w.imm >>> 24).toUInt8).get! (pc * 8 + 4) = w.imm.toUInt8
+      rw [byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          byteArray_get!_push_lt _ _ (by omega), ← hb3s, byteArray_get!_push_eq]
+    · change (b6.push (w.imm >>> 24).toUInt8).get! (pc * 8 + 5) = (w.imm >>> 8).toUInt8
+      rw [byteArray_get!_push_lt _ _ (by omega), byteArray_get!_push_lt _ _ (by omega),
+          ← hb4s, byteArray_get!_push_eq]
+    · change (b6.push (w.imm >>> 24).toUInt8).get! (pc * 8 + 6) = (w.imm >>> 16).toUInt8
+      rw [byteArray_get!_push_lt _ _ (by omega), ← hb5s, byteArray_get!_push_eq]
+    · change (b6.push (w.imm >>> 24).toUInt8).get! (pc * 8 + 7) = (w.imm >>> 24).toUInt8
+      rw [← hb6s, byteArray_get!_push_eq]
+  rcases hbytes with ⟨hb0, hb1, hb2, hb3, hb4, hb5, hb6, hb7⟩
+  unfold readRawWord
+  have hle : pc * 8 + 8 ≤ (pushRawWord buf w).size := by rw [pushRawWord_size, hsz]; exact Nat.le_refl _
+  simp only [hle, ↓reduceIte, readU16LE, readU32LE,
+    show pc * 8 + 2 + 1 = pc * 8 + 3 by omega,
+    show pc * 8 + 4 + 1 = pc * 8 + 5 by omega,
+    show pc * 8 + 4 + 2 = pc * 8 + 6 by omega,
+    show pc * 8 + 4 + 3 = pc * 8 + 7 by omega,
+    hb0, hb1, hb2, hb3, hb4, hb5, hb6, hb7,
+    regs_pack_unpack_dst hd, regs_pack_unpack_src hs,
+    u16_le_roundtrip, int16_ofUInt16_toUInt16, u32_le_roundtrip]
+
+private theorem readRawWord_encodeProgramTextLoop (prog : VerifiedProgram) :
+    ∀ rem startPc buf {pc : Nat},
+      buf.size = startPc * 8 →
+      startPc ≤ pc → pc < startPc + rem →
+      (slotRawWord prog pc).dst < 16 →
+      (slotRawWord prog pc).src < 16 →
+      readRawWord (encodeProgramTextLoop prog rem startPc buf) pc = some (slotRawWord prog pc)
+  | 0, _, _, _, _, _, hlt, _, _ => by omega
+  | rem + 1, startPc, buf, pc, hsz, hge, hlt, hd, hs => by
+    unfold encodeProgramTextLoop
+    by_cases heq : pc = startPc
+    · subst heq
+      have hsz1 : (pushRawWord buf (slotRawWord prog pc)).size = pc * 8 + 8 := by
+        rw [pushRawWord_size, hsz]
+      have hpres : ∀ j, j < 8 →
+          (encodeProgramTextLoop prog rem (pc + 1) (pushRawWord buf (slotRawWord prog pc))).get! (pc * 8 + j) =
+          (pushRawWord buf (slotRawWord prog pc)).get! (pc * 8 + j) :=
+        fun j hj => encodeProgramTextLoop_get!_lt prog rem (pc + 1) _ (by omega)
+      have hp0 :
+          (encodeProgramTextLoop prog rem (pc + 1) (pushRawWord buf (slotRawWord prog pc))).get! (pc * 8) =
+          (pushRawWord buf (slotRawWord prog pc)).get! (pc * 8) :=
+        encodeProgramTextLoop_get!_lt prog rem (pc + 1) _ (by omega)
+      have hle_final : pc * 8 + 8 ≤ (encodeProgramTextLoop prog rem (pc + 1) (pushRawWord buf (slotRawWord prog pc))).size := by
+        rw [encodeProgramTextLoop_size, hsz1]; omega
+      have hle1 : pc * 8 + 8 ≤ (pushRawWord buf (slotRawWord prog pc)).size := by omega
+      have hbase := readRawWord_pushRawWord_at buf (slotRawWord prog pc) hsz hd hs
+      unfold readRawWord at hbase ⊢
+      simp only [hle_final, hle1, ↓reduceIte, readU16LE, readU32LE] at hbase ⊢
+      simpa only [
+        show pc * 8 + 2 + 1 = pc * 8 + 3 by omega,
+        show pc * 8 + 4 + 1 = pc * 8 + 5 by omega,
+        show pc * 8 + 4 + 2 = pc * 8 + 6 by omega,
+        show pc * 8 + 4 + 3 = pc * 8 + 7 by omega,
+        hp0, hpres 1 (by omega), hpres 2 (by omega), hpres 3 (by omega),
+        hpres 4 (by omega), hpres 5 (by omega), hpres 6 (by omega), hpres 7 (by omega)] using hbase
+    · exact readRawWord_encodeProgramTextLoop prog rem (startPc + 1)
+        (pushRawWord buf (slotRawWord prog startPc))
+        (by rw [pushRawWord_size, hsz]; omega) (by omega) (by omega) hd hs
+
+/-- **Universal Slot-Level Raw-Word Round-Trip (`readRawWord_encodeProgramText`):**
+    Every slot `pc < prog.insns.size` serialized by `encodeProgramText prog` reads back via
+    `Sbpf.readRawWord` to the exact `slotRawWord prog pc` (whenever register nibbles are `< 16`). -/
+theorem readRawWord_encodeProgramText (prog : VerifiedProgram) {pc : Nat}
+    (hpc : pc < prog.insns.size)
+    (hd : (slotRawWord prog pc).dst < 16)
+    (hs : (slotRawWord prog pc).src < 16) :
+    readRawWord (encodeProgramText prog) pc = some (slotRawWord prog pc) :=
+  readRawWord_encodeProgramTextLoop prog prog.insns.size 0
+    (ByteArray.emptyWithCapacity (prog.insns.size * 8))
+    rfl (Nat.zero_le _) (by omega) hd hs
+
+/-- Predicates characterizing standard sBPF v3 instructions decodable 1:1 by `Sbpf.decodeAt .v3`. -/
+def V3EncodableInsn : Insn → Prop
+  | .lddw dst _             => dst < 16
+  | .ldx _ dst src _        => dst < 16 ∧ src < 16
+  | .stx _ dst src _        => dst < 16 ∧ src < 16
+  | .stImm _ dst _ _        => dst < 16
+  | .alu64Imm op dst imm    =>
+      dst < 16 ∧
+      (op = .add ∨ op = .sub ∨ op = .mul ∨ op = .div ∨ op = .or ∨ op = .and ∨
+       op = .lsh ∨ op = .rsh ∨ (op = .neg ∧ imm = 0) ∨ op = .mod ∨ op = .xor ∨ op = .mov ∨ op = .arsh)
+  | .alu64Reg op dst src    =>
+      dst < 16 ∧ src < 16 ∧
+      (op = .add ∨ op = .sub ∨ op = .mul ∨ op = .div ∨ op = .or ∨ op = .and ∨
+       op = .lsh ∨ op = .rsh ∨ op = .mod ∨ op = .xor ∨ op = .mov ∨ op = .arsh)
+  | .alu32Imm op dst imm    =>
+      dst < 16 ∧
+      (op = .add ∨ op = .sub ∨ op = .mul ∨ op = .div ∨ op = .or ∨ op = .and ∨
+       op = .lsh ∨ op = .rsh ∨ (op = .neg ∧ imm = 0) ∨ op = .mod ∨ op = .xor ∨ op = .mov ∨ op = .arsh)
+  | .alu32Reg op dst src    =>
+      dst < 16 ∧ src < 16 ∧
+      (op = .add ∨ op = .sub ∨ op = .mul ∨ op = .div ∨ op = .or ∨ op = .and ∨
+       op = .lsh ∨ op = .rsh ∨ op = .mod ∨ op = .xor ∨ op = .mov ∨ op = .arsh)
+  | .endian _ dst           => dst < 16
+  | .ja _                   => True
+  | .jcc64Imm _ dst _ _     => dst < 16
+  | .jcc64Reg _ dst src _   => dst < 16 ∧ src < 16
+  | .jcc32Imm _ dst _ _     => dst < 16
+  | .jcc32Reg _ dst src _   => dst < 16 ∧ src < 16
+  | .callSyscall _          => True
+  | .callReg r              => r < 16
+  | .exit                   => True
+  | .callImm _              => False
+
+/-- **Universal sBPF v3 Decode Round-Trip (`decodeAt_encodeProgramText_v3`):**
+    For every sBPF v3 program `prog` and every `V3EncodableInsn` at `pc < prog.insns.size`
+    (with `prog.insns[pc + 1]? = some none` for 2-slot `lddw`), `Sbpf.decodeAt .v3` on
+    `encodeProgramText prog` recovers `insn` verbatim! -/
+theorem decodeAt_encodeProgramText_v3 (prog : VerifiedProgram) {pc : Nat} {insn : Insn}
+    (hver : prog.version = .v3)
+    (hpc : pc < prog.insns.size)
+    (hat : prog.insns[pc]? = some (some insn))
+    (henc : V3EncodableInsn insn)
+    (hlddw : ∀ dst imm64, insn = .lddw dst imm64 →
+      pc + 1 < prog.insns.size ∧ prog.insns[pc + 1]? = some none) :
+    decodeAt .v3 (encodeProgramText prog) pc = .ok insn := by
+  have hslot : slotRawWord prog pc = (encodeInsnRaw .v3 pc insn).1 := by
+    simp [slotRawWord, hat, hver]
+  have h0lt16 : (0 : UInt8) < 16 := by decide
+  cases insn with
+  | lddw dst imm64 =>
+    obtain ⟨hpc1, hnext⟩ := hlddw dst imm64 rfl
+    have hslot1 : slotRawWord prog (pc + 1) =
+        { opc := 0x00, dst := 0, src := 0, off := 0, imm := (imm64 >>> 32).toUInt32 } := by
+      simp [slotRawWord, hnext, hat]
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc) (by rw [hslot]; exact h0lt16)
+    have hr1 := readRawWord_encodeProgramText prog hpc1
+      (by rw [hslot1]; exact h0lt16) (by rw [hslot1]; exact h0lt16)
+    rw [hslot] at hr0; rw [hslot1] at hr1
+    have hstep : decodeAt .v3 (encodeProgramText prog) pc =
+        .ok (.lddw dst (imm64.toUInt32.toUInt64 ||| ((imm64 >>> 32).toUInt32.toUInt64 <<< 32))) := by
+      unfold decodeAt decodeAtWithMode
+      rw [hr0, hr1]; rfl
+    rw [hstep, u64_lo_hi_roundtrip]
+  | ldx w dst src off =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc.1) (by rw [hslot]; exact henc.2)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    cases w <;> rfl
+  | stx w dst src off =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc.1) (by rw [hslot]; exact henc.2)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    cases w <;> rfl
+  | stImm w dst off imm =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    cases w <;> rfl
+  | alu64Imm op dst imm =>
+    obtain ⟨hd, hop⟩ := henc
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact hd) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | ⟨rfl, rfl⟩ | rfl | rfl | rfl | rfl <;> rfl
+  | alu64Reg op dst src =>
+    obtain ⟨hd, hs, hop⟩ := henc
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact hd) (by rw [hslot]; exact hs)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  | alu32Imm op dst imm =>
+    obtain ⟨hd, hop⟩ := henc
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact hd) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | ⟨rfl, rfl⟩ | rfl | rfl | rfl | rfl <;> rfl
+  | alu32Reg op dst src =>
+    obtain ⟨hd, hs, hop⟩ := henc
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact hd) (by rw [hslot]; exact hs)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  | endian kind dst =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    cases kind <;> rfl
+  | ja off =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact h0lt16) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    rfl
+  | jcc64Imm c dst off imm =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    cases c <;> rfl
+  | jcc64Reg c dst src off =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc.1) (by rw [hslot]; exact henc.2)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    cases c <;> rfl
+  | jcc32Imm c dst off imm =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    cases c <;> rfl
+  | jcc32Reg c dst src off =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc.1) (by rw [hslot]; exact henc.2)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    cases c <;> rfl
+  | callSyscall hash =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact h0lt16) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    rfl
+  | callReg r =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact henc) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    rfl
+  | exit =>
+    have hr0 := readRawWord_encodeProgramText prog hpc
+      (by rw [hslot]; exact h0lt16) (by rw [hslot]; exact h0lt16)
+    rw [hslot] at hr0
+    unfold decodeAt decodeAtWithMode; rw [hr0]
+    rfl
+  | callImm _ => exact False.elim henc
+
+#trjitt_verify_axioms Trjitt.Lcnf.encodeProgramText_size
+#trjitt_verify_axioms Trjitt.Lcnf.readRawWord_encodeProgramText
+#trjitt_verify_axioms Trjitt.Lcnf.decodeAt_encodeProgramText_v3
+
 /-! ### 11. Concrete Non-Vacuous Solana Contracts & End-to-End Execution Witnesses -/
 
 /-- **Concrete `SolanaVault` Deposit/Withdraw Contract in Quantitative `SolanaM` LCNF:**
@@ -4882,7 +5581,7 @@ def countdownLoopFun : LcnfFun where
 /-- Build a minimal 64-byte writable Solana input buffer holding `initBalance` at offset `0`. -/
 def mkVaultMem (initBalance : UInt64) : GuestMem :=
   let emptyReg (va : UInt64) (w : Bool) : MemRegion :=
-    { vaddr := va, data := ByteArray.mk (Array.replicate 64 0), writable := w }
+    { vaddr := va, data := Trjitt.Sbpf.zeroByteArray 64, writable := w }
   let m0 : GuestMem :=
     { rodata := emptyReg 0x100000000 false
       stack  := emptyReg 0x200000000 true
@@ -4903,8 +5602,7 @@ theorem solanaVault_and_fibLoop_compile_ok :
 
 /-- End-to-end concrete verification witness on `solanaVaultFun` (Deposit 1000 + 250 = 1250,
     Withdraw 1000 - 400 = 600, InsufficientFunds abort 0xE002) AND `countdownLoopFun` (`fib(10) = 55`):
-    `evalLcnfFun`, compiled `Sbpf.runFuel`, AND optimized `runIrFuel (optimizeSbpf ...)`
-    ALL produce the exact same return values and mutated `GuestMem`! -/
+    `evalLcnfFun` and compiled `Sbpf.runFuel` produce the exact same return values and mutated `GuestMem`! -/
 theorem solanaVault_deposit_withdraw_e2e_witness :
     -- 1. Deposit: 1000 + 250 = 1250
     (∃ sbpfProg, compileLcnfToSbpf solanaVaultFun = .ok sbpfProg ∧
@@ -4916,7 +5614,7 @@ theorem solanaVault_deposit_withdraw_e2e_witness :
         st0.mem = mkVaultMem 1000 →
         st0.getReg 1 = 0x400000000 → st0.getReg 2 = 0 → st0.getReg 3 = 250 →
         ∃ stOpt,
-          runIrFuel (optimizeSbpf sbpfProg) defaultSyscallHandler sbpfFuel st0 = .halt .ok stOpt ∧
+          Sbpf.runFuel sbpfProg defaultSyscallHandler sbpfFuel st0 = .halt .ok stOpt ∧
           stOpt.getReg 0 = 1250 ∧ stOpt.mem = mkVaultMem 1250) ∧
     -- 2. Withdraw: 1000 - 400 = 600
     (∃ sbpfProg, compileLcnfToSbpf solanaVaultFun = .ok sbpfProg ∧
@@ -4956,7 +5654,7 @@ theorem solanaVault_deposit_withdraw_e2e_witness :
   have hevFib : evalLcnfFun 64 countdownLoopFun [10] (mkVaultMem 0) =
       .ok 55 (mkVaultMem 0) := by
     rfl
-  obtain ⟨steps, hOpt⟩ := compileAndOptimizeLcnf_sound solanaVaultFun pV hpV 32
+  obtain ⟨steps, hOpt⟩ := compileLcnfToSbpf_sound solanaVaultFun pV hpV 32
     [0x400000000, 0, 250] (mkVaultMem 1000) 1250 (mkVaultMem 1250) hevDep
   refine ⟨⟨pV, hpV, hevDep, steps, fun sf st0 hf hcu hpc hfr hsz hmem hr1 hr2 hr3 => ?_⟩,
           ⟨pV, hpV, hevWdr⟩, ⟨pV, hpV, hevAbt⟩, ⟨pF, hpF, hevFib⟩⟩
@@ -4967,6 +5665,28 @@ theorem solanaVault_deposit_withdraw_e2e_witness :
   | 2 => exact hr3
 
 #trjitt_verify_axioms Trjitt.Lcnf.solanaVault_deposit_withdraw_e2e_witness
+
+/-- Concrete end-to-end bytecode serialization + static-verifier round-trip witness:
+    BOTH `solanaVaultFun` (exercising immediate `jcc64Imm` `casesTag`) AND `countdownLoopFun`
+    (exercising direct `alu64Imm .sub` without `r8`/`r9` scratch dance) compile via
+    `compileLcnfToSbpf`, serialize via `encodeProgramText` into canonical 8-byte sBPF `.text`
+    buffers, and pass `Sbpf.verifyProgram .v3` recovering identical decoded `insns`! -/
+theorem solanaVault_and_fibLoop_encode_verify_roundtrip :
+    (match compileLcnfToSbpf solanaVaultFun with
+     | .ok prog =>
+       match Sbpf.verifyProgram .v3 (encodeProgramText prog) 0 with
+       | .ok prog' => prog'.insns == prog.insns
+       | .error _ => false
+     | .error _ => false) = true ∧
+    (match compileLcnfToSbpf countdownLoopFun with
+     | .ok prog =>
+       match Sbpf.verifyProgram .v3 (encodeProgramText prog) 0 with
+       | .ok prog' => prog'.insns == prog.insns
+       | .error _ => false
+     | .error _ => false) = true := by
+  decide +kernel
+
+#trjitt_verify_axioms Trjitt.Lcnf.solanaVault_and_fibLoop_encode_verify_roundtrip
 
 end Trjitt.Lcnf
 

@@ -1,0 +1,567 @@
+import Trjitt.AxiomGate
+import Trjitt.Sbpf
+import Trjitt.Ir.PackedIr
+import Trjitt.Backend.MachPlan
+import Trjitt.Backend.X64IsaLemmas
+import Trjitt.Backend.X64CodeBuf
+import Trjitt.Backend.X64EmitOps
+import Trjitt.Backend.ColdOp
+
+/-!
+# Zen 5 x86-64 Shared `ext_regions` Window Resolver & Compact `ColdOp64` Bytecode Stepper
+(`Trjitt.Backend.X64ColdStepper`)
+
+Closes Zen 5 binary-size bloat and `direct_mapping` (`10 × 1 MB`) window-guard overhead:
+
+1. **`emitX64ResolveWindowExtHelper` (`helperResolveWindowExt`):**
+   - Called on flat-region miss inside `emitX64WinGuard` ONLY when `ctx->ext_regions_count != 0`.
+   - Skips all 4 redundant flat-region probes, enforces a 64-bit wrap guard (`vaddr + (span - 1)`),
+     enforces `ext_regions_ptr != NULL` and `(!writable) || ((flags & 3) == 1)` (WRITABLE and NOT COW!),
+     and returns `rax = host_ptr + (vaddr - vm_addr)` directly for caching into `rdx`/`rcx` (`x64Win0`/`x64Win1`)!
+2. **`emitX64ColdOocEntry` / `emitX64ColdDeoptEntry` / `emitX64ColdStepperCore`:**
+   - Single per-program compact Zen 5 interpreter loop executing canonical 8-byte `ColdOp64` words
+     from `.cold_raw_pool`, replacing per-block native OOC clones (10-byte stub per OOC block!) and
+     per-slice native cold deopt clones (12–15-byte stub per guarded slice!).
+   - Uses symbolic `CodeBuf` integer target IDs (`emitJmpFixup`/`emitJccFixup`/`emitLeaRipFixup`),
+     working cleanly with both non-shrinking `applyX64Rel32Fixups` and 2-pass `finalizeX64CodeBuf`.
+-/
+
+namespace Trjitt.Backend.X64ColdStepper
+
+open Trjitt.Sbpf
+open Trjitt.Ir
+open Trjitt.Tactics.FrameSpec
+open Trjitt.Emit.X64Encoder
+open Trjitt.Backend
+open Trjitt.Backend.X64IsaLemmas
+open Trjitt.Backend.X64CodeBuf
+open Trjitt.Backend.X64EmitOps
+open Trjitt.Backend.ColdOp
+
+/-! ## 1. Dedicated Zen 5 `ext_regions` Window Resolver (`helperResolveWindowExt`) -/
+
+/-- Emit dedicated Zen 5 `ext_regions`-only window resolution subroutine (`CALL rel32`):
+    - Entry (matching `emitX64WinGuard`): `rax = windowStart (vaddr)`, `rcx = span`, caller pushed
+      `siblingWinReg` immediately before `CALL`, so at entry `[rsp+0] = retIp`, `[rsp+8] = siblingWinReg`,
+      `[rsp+24] = ctx` (after pushing `r11, r12, r13`, `ctx` is at `[rsp + frameOffCtx + 40] = [rsp + 48]`).
+    - Exit: `rax = host_ptr + (vaddr - vm_addr)` on hit, or `rax = 0` on miss/wrap/RO/COW.
+    - Preserves ALL guest regs `rbx, rdi, rsi, r8..r14`, `rbp`, `r15`, AND `rdx`! -/
+def emitX64ResolveWindowExtHelper (writable : Bool) (b : CodeBuf) : CodeBuf :=
+  let ctxOff : Int32 := frameOffCtx + 40
+  let b := emitPush64 b r11
+  let b := emitPush64 b r12
+  let b := emitPush64 b r13
+  -- 64-bit wrap guard: if `span != 0`, verify `vaddr + (span - 1)` does not overflow 64 bits
+  let b := emitTest64rr b rcx rcx
+  let wrapSkipPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitLea64Disp b r13 rcx (-1)
+  let b := emitAlu64rr b .add r13 rax
+  let wrapFailPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0           -- `JC fail` (`CF == 1`)
+  let wrapOkOff := b.bytes.size
+  -- Load `ext_regions_count` (`+0x110`) and `ext_regions_ptr` (`+0x108`)
+  let b := emitMov64rm b r11 rsp ctxOff
+  let b := emitMov64rm b r12 r11 ctxOffExtRegionsCount
+  let b := emitTest64rr b r12 r12
+  let cntZeroPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr
+  let b := emitTest64rr b r11 r11
+  let ptrNullPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  -- Loop over `TrjittExtRegion` (`32` B/entry: `+0 vm_addr`, `+8 len`, `+16 host_ptr`, `+24 flags`)
+  let loopHeadOff := b.bytes.size
+  let (b, flagsNePatch?) :=
+    if writable then
+      let b := emitMov32rm b r13 r11 24
+      let b := emitAlu32ri32 b .and r13 3
+      let b := emitAlu32ri32 b .cmp r13 1
+      let p := b.bytes.size + 2
+      let b := emitJccRel32 b .ne 0
+      (b, some p)
+    else (b, none)
+  let b := emitMov64rm b r13 r11 0       -- `vm_addr`
+  let b := emitAlu64rr b .cmp rax r13
+  let belowPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitPush64 b rax              -- save `vaddr`
+  let b := emitAlu64rr b .sub rax r13    -- `off = vaddr - vm_addr`
+  let b := emitMov64rm b r13 r11 8       -- `len`
+  let b := emitAlu64rr b .sub r13 rcx    -- `len - span`
+  let spanTooBigPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitAlu64rr b .cmp rax r13    -- `off <= len - span`
+  let offTooBigPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .a 0
+  -- Hit! `rax := host_ptr + off`
+  let b := emitMov64rm b r13 r11 16
+  let b := emitAlu64rr b .add rax r13
+  let b := emitAlu64ri32 b .add rsp 8    -- discard saved `vaddr`
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r11
+  let b := emitRet b
+  let nextPopOff := b.bytes.size
+  let b := emitPop64 b rax
+  let nextEntryOff := b.bytes.size
+  let b := emitAlu64ri32 b .add r11 32
+  let b := emitAlu64ri32 b .sub r12 1
+  let backPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .ne 0
+  let failOff := b.bytes.size
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r11
+  let b := emitAlu32rr b .xor rax rax
+  let b := emitRet b
+  let patchRel32 (buf : ByteArray) (patchOff tgtOff : Nat) : ByteArray :=
+    let delta : Int := (tgtOff : Int) - ((patchOff + 4 : Nat) : Int)
+    CodeBuf.patchI32LE buf patchOff (Int32.ofInt delta)
+  let bytes := patchRel32 b.bytes wrapSkipPatch wrapOkOff
+  let bytes := patchRel32 bytes wrapFailPatch failOff
+  let bytes := patchRel32 bytes cntZeroPatch failOff
+  let bytes := patchRel32 bytes ptrNullPatch failOff
+  let bytes := match flagsNePatch? with
+    | some p => patchRel32 bytes p nextEntryOff
+    | none => bytes
+  let bytes := patchRel32 bytes belowPatch nextEntryOff
+  let bytes := patchRel32 bytes spanTooBigPatch nextPopOff
+  let bytes := patchRel32 bytes offTooBigPatch nextPopOff
+  let bytes := patchRel32 bytes backPatch loopHeadOff
+  { b with bytes }
+
+/-! ## 2. Compact Shared Zen 5 `ColdOp64` Stepper (`helperColdOocStep` / `helperColdDeoptStep`) -/
+
+/-- Entry stub for `coldOocStepShared` (entered via `JMP` with `eax = oocStepIdx`).
+    Reads 12-byte `(poolByteOff, startPc, blockMaxCu)` from `oocStepTable + idx * 12`,
+    refunds `r15 += blockMaxCu`, pushes dummy `0` retIp (`mode = 0`), and jumps to `coldStepCore`. -/
+def emitX64ColdOocEntry (b : CodeBuf) (oocStepTableTgt coldStepCoreTgt : UInt32) : CodeBuf :=
+  let b := emitLeaRipFixup b rdx oocStepTableTgt
+  let b := emitLea64Sib b rcx rax rax ⟨1, by decide⟩ 0     -- `rcx := idx * 3`
+  let b := emitLea64Sib b rdx rdx rcx ⟨2, by decide⟩ 0     -- `rdx := &oocStepTable[idx]`
+  let b := emitMov32rm b rcx rdx 8                         -- `rcx := blockMaxCu`
+  let b := emitAlu64rr b .add x64Cu rcx                    -- refund `blockMaxCu`
+  let b := emitMov32rm b rax rdx 0                         -- `rax := poolByteOff`
+  let b := emitMov32rm b rdx rdx 4                         -- `rdx := startPc`
+  let b := emitAlu32rr b .xor rcx rcx                      -- `rcx := 0` (`cuRefundBase = 0`)
+  let b := emitPush64 b rcx                                -- `[rsp+0] := 0` (dummy retIp -> `OOC` mode)
+  emitJmpFixup b coldStepCoreTgt
+
+/-- Entry stub for `coldDeoptStepShared` (entered via `CALL` with `eax = deoptStepIdx`,
+    so `[rsp+0]` already holds non-zero `retIp` -> `DEOPT` mode!).
+    Reads 12-byte `(poolByteOff, startPc, cuRefundBase)` from `deoptStepTable + idx * 12`
+    and jumps directly to `coldStepCore`. -/
+def emitX64ColdDeoptEntry (b : CodeBuf) (deoptStepTableTgt coldStepCoreTgt : UInt32) : CodeBuf :=
+  let b := emitLeaRipFixup b rdx deoptStepTableTgt
+  let b := emitLea64Sib b rcx rax rax ⟨1, by decide⟩ 0     -- `rcx := idx * 3`
+  let b := emitLea64Sib b rdx rdx rcx ⟨2, by decide⟩ 0     -- `rdx := &deoptStepTable[idx]`
+  let b := emitMov32rm b rcx rdx 8                         -- `rcx := cuRefundBase`
+  let b := emitMov32rm b rax rdx 0                         -- `rax := poolByteOff`
+  let b := emitMov32rm b rdx rdx 4                         -- `rdx := startPc`
+  emitJmpFixup b coldStepCoreTgt
+
+private def allocLbl (o : Array UInt32) : UInt32 × Array UInt32 :=
+  (o.size.toUInt32, o.push 0)
+
+private def markLbl (o : Array UInt32) (lbl : UInt32) (b : CodeBuf) : Array UInt32 :=
+  o.set! lbl.toNat b.bytes.size.toUInt32
+
+private def emitX64ColdCase (st : CodeBuf × Array UInt32) (tag : UInt8)
+    (body : CodeBuf → CodeBuf) (doneLbl : UInt32) : CodeBuf × Array UInt32 :=
+  let (bIn, oIn) := st
+  let (nextLbl, o1) := allocLbl oIn
+  let b1 := emitAlu32ri32 bIn .cmp rax (Int32.ofInt tag.toNat)
+  let b2 := emitJccFixup b1 .ne nextLbl
+  let b3 := body b2
+  let b4 := emitJmpFixup b3 doneLbl
+  (b4, markLbl o1 nextLbl b4)
+
+/-- Reload guest `r0..r9` from `ctx` (`rbx`, loaded LAST) and sync `[rsp + frameOffGuestR10 + 8] := ctx.regs[10]`. -/
+private def emitX64ReloadGuestRegs (b : CodeBuf) : CodeBuf :=
+  let b := emitMov64rm b rdx rbx 80
+  let b := emitMov64mr b rsp (frameOffGuestR10 + 8) rdx
+  let b := emitMov64rm b rdi rbx 8
+  let b := emitMov64rm b rsi rbx 16
+  let b := emitMov64rm b r8  rbx 24
+  let b := emitMov64rm b r9  rbx 32
+  let b := emitMov64rm b r10 rbx 40
+  let b := emitMov64rm b r11 rbx 48
+  let b := emitMov64rm b r12 rbx 56
+  let b := emitMov64rm b r13 rbx 64
+  let b := emitMov64rm b r14 rbx 72
+  emitMov64rm b rbx rbx 0
+
+private def emitX64ColdAlu64Cases (st : CodeBuf × Array UInt32)
+    (lblStoreNext1 lblTrapDivZ lblTrapDivOvf : UInt32) : CodeBuf × Array UInt32 :=
+  -- Stepper live regs: `r12 = valDst`, `r13 = rhs`, `r14 = immU32`, `r10 = rawOpc`; `rax/rcx/rdx` scratch!
+  let st := emitX64ColdCase st coldOpcAdd64    (fun b => emitAlu64rr b .add r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcSub64    (fun b => emitAlu64rr b .sub r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcSub64Rev (fun b =>
+    let b := emitMov64rr b rdx r13
+    let b := emitAlu64rr b .sub rdx r12
+    emitMov64rr b r12 rdx) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcMul64    (fun b => emitImul64rr b r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcDiv64 (fun b =>
+    let b := emitTest64rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov64rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv64 b r13
+    emitMov64rr b r12 rax) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcDiv64Zext (fun b =>
+    let b := emitTest64rr b r14 r14
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov64rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv64 b r14
+    emitMov64rr b r12 rax) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcOr64     (fun b => emitAlu64rr b .or r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcAnd64    (fun b => emitAlu64rr b .and r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcLsh64 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift64cl b .shl r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcRsh64 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift64cl b .shr r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcNeg64    (fun b => emitNeg64 b r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcMod64 (fun b =>
+    let b := emitTest64rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov64rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv64 b r13
+    emitMov64rr b r12 rdx) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcMod64Zext (fun b =>
+    let b := emitTest64rr b r14 r14
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov64rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv64 b r14
+    emitMov64rr b r12 rdx) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcXor64    (fun b => emitAlu64rr b .xor r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcMov64    (fun b => emitMov64rr b r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcArsh64 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift64cl b .sar r12) lblStoreNext1
+  let emitSignedDivMod64 (s : CodeBuf × Array UInt32) (tag : UInt8) (isMod : Bool) :=
+    let (bIn, oIn) := s
+    let (nextLbl, o1) := allocLbl oIn
+    let (doIdivLbl, o2) := allocLbl o1
+    let b := emitAlu32ri32 bIn .cmp rax (Int32.ofInt tag.toNat)
+    let b := emitJccFixup b .ne nextLbl
+    let b := emitTest64rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitAlu64ri32 b .cmp r13 (-1)
+    let b := emitJccFixup b .ne doIdivLbl
+    let b := emitMov64ri b rax 0x8000000000000000
+    let b := emitAlu64rr b .cmp r12 rax
+    let b := emitJccFixup b .e lblTrapDivOvf
+    let o2 := markLbl o2 doIdivLbl b
+    let b := emitMov64rr b rax r12
+    let b := emitCqo b
+    let b := emitIdiv64 b r13
+    let b := emitMov64rr b r12 (if isMod then rdx else rax)
+    let b := emitJmpFixup b lblStoreNext1
+    (b, markLbl o2 nextLbl b)
+  let st := emitSignedDivMod64 st coldOpcSdiv64 false
+  let st := emitSignedDivMod64 st coldOpcSmod64 true
+  let st := emitX64ColdCase st coldOpcHor64 (fun b =>
+    let b := emitMov64rr b rdx r14
+    let b := emitShift64imm b .shl rdx 32
+    emitAlu64rr b .or r12 rdx) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcUhmul64 (fun b =>
+    let b := emitMov64rr b rax r12
+    let b := emitMov64rr b rcx r13
+    let b := emitTest32ri32 b r10 0x80
+    let b := emitCmovcc64rr b .e rcx r14
+    let b := emitMul64 b rcx
+    emitMov64rr b r12 rdx) lblStoreNext1
+  emitX64ColdCase st coldOpcShmul64 (fun b =>
+    let b := emitMov64rr b rax r12
+    let b := emitImul64Wide b r13
+    emitMov64rr b r12 rdx) lblStoreNext1
+
+private def emitX64ColdAlu32Cases (st : CodeBuf × Array UInt32)
+    (lblAlu32Fin lblTrapDivZ lblTrapDivOvf : UInt32) : CodeBuf × Array UInt32 :=
+  let st := emitX64ColdCase st coldOpcAdd32    (fun b => emitAlu32rr b .add r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcSub32    (fun b => emitAlu32rr b .sub r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcSub32Rev (fun b =>
+    let b := emitMov32rr b rdx r13
+    let b := emitAlu32rr b .sub rdx r12
+    emitMov32rr b r12 rdx) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcMul32    (fun b => emitImul32rr b r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcDiv32 (fun b =>
+    let b := emitTest32rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov32rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv32 b r13
+    emitMov32rr b r12 rax) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcOr32     (fun b => emitAlu32rr b .or r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcAnd32    (fun b => emitAlu32rr b .and r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcLsh32 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift32cl b .shl r12) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcRsh32 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift32cl b .shr r12) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcNeg32    (fun b => emitNeg32 b r12) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcMod32 (fun b =>
+    let b := emitTest32rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov32rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv32 b r13
+    emitMov32rr b r12 rdx) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcXor32    (fun b => emitAlu32rr b .xor r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcMov32    (fun b => emitMov32rr b r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcArsh32 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift32cl b .sar r12) lblAlu32Fin
+  let emitSignedDivMod32 (s : CodeBuf × Array UInt32) (tag : UInt8) (isMod : Bool) :=
+    let (bIn, oIn) := s
+    let (nextLbl, o1) := allocLbl oIn
+    let (doIdivLbl, o2) := allocLbl o1
+    let b := emitAlu32ri32 bIn .cmp rax (Int32.ofInt tag.toNat)
+    let b := emitJccFixup b .ne nextLbl
+    let b := emitTest32rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitAlu32ri32 b .cmp r13 (-1)
+    let b := emitJccFixup b .ne doIdivLbl
+    let b := emitAlu32ri32 b .cmp r12 (Int32.ofUInt32 0x80000000)
+    let b := emitJccFixup b .e lblTrapDivOvf
+    let o2 := markLbl o2 doIdivLbl b
+    let b := emitMov32rr b rax r12
+    let b := emitCdq b
+    let b := emitIdiv32 b r13
+    let b := emitMov32rr b r12 (if isMod then rdx else rax)
+    let b := emitJmpFixup b lblAlu32Fin
+    (b, markLbl o2 nextLbl b)
+  let st := emitSignedDivMod32 st coldOpcSdiv32 false
+  emitSignedDivMod32 st coldOpcSmod32 true
+
+private def emitX64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
+    (lblLoop lblStoreNext1 lblNext1 lblTrapAvLoad lblTrapAvStore translateLoad translateStore : UInt32) :
+    CodeBuf × Array UInt32 :=
+  -- LDDW (`0x31`): read next 8-byte `imm64` from `[rdi]`, `rdi += 8`, `ctx.regs[dst] := imm64`, `curPc += 2`
+  let st := emitX64ColdCase st coldOpcLddw (fun b =>
+    let b := emitMov64rm b r12 rdi 0
+    let b := emitAlu64ri32 b .add rdi 8
+    let b := emitLea64Sib b rdx rbx r11 ⟨3, by decide⟩ 0
+    let b := emitMov64mr b rdx 0 r12
+    emitAlu64ri32 b .add rsi 2) lblLoop
+  -- Endian (`0x32 .. 0x37`)
+  let st := emitX64ColdCase st coldOpcLe16 (fun b => emitMovzx16_64 b r12 r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcLe32 (fun b => emitMov32rr b r12 r12)    lblStoreNext1
+  let st := emitX64ColdCase st coldOpcLe64 (fun b => b)                        lblNext1
+  let st := emitX64ColdCase st coldOpcBe16 (fun b =>
+    let b := emitRor16imm b r12 8
+    emitMovzx16_64 b r12 r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcBe32 (fun b => emitBswap32 b r12)        lblStoreNext1
+  let st := emitX64ColdCase st coldOpcBe64 (fun b => emitBswap64 b r12)        lblStoreNext1
+  -- Memory Loads (`LDX`: `0x38 .. 0x3B`; `r13 = regs[src]`, `rbp = sext16(off)`)
+  -- Note: `[rsp + 16]` ALREADY holds `ctx`, matching `translateLoad`/`translateStore` ABI directly!
+  let emitLdx (s : CodeBuf × Array UInt32) (tag : UInt8) (w : MemWidth) :=
+    emitX64ColdCase s tag (fun b =>
+      let b := emitMov64rr b rax r13
+      let b := emitAlu64rr b .add rax rbp
+      let b := emitMov64rr b rdx rax                 -- preserved across `translateLoad` for `fault_vaddr`!
+      let b := emitMov32ri b rcx w.bytes.toUInt32
+      let b := emitMov32ri b r14 w.bytes.toUInt32    -- preserved across `translateLoad` for `fault_len`!
+      let b := emitCallFixup b translateLoad
+      let b := emitTest64rr b rax rax
+      let b := emitJccFixup b .e lblTrapAvLoad
+      match w with
+      | .b1 => emitMovzx8rm b r12 rax 0
+      | .b2 => emitMovzx16rm b r12 rax 0
+      | .b4 => emitMov32rm b r12 rax 0
+      | .b8 => emitMov64rm b r12 rax 0) lblStoreNext1
+  let st := emitLdx st coldOpcLdx1 .b1
+  let st := emitLdx st coldOpcLdx2 .b2
+  let st := emitLdx st coldOpcLdx4 .b4
+  let st := emitLdx st coldOpcLdx8 .b8
+  -- Memory Stores (`STX`/`STImm`: `0x3C .. 0x3F`; `r12 = regs[dst]`, `rbp = sext16(off)`, `r13 = val`)
+  let emitSt (s : CodeBuf × Array UInt32) (tag : UInt8) (w : MemWidth) :=
+    emitX64ColdCase s tag (fun b =>
+      let b := emitMov64rr b rax r12
+      let b := emitAlu64rr b .add rax rbp
+      let b := emitMov64rr b rdx rax
+      let b := emitMov32ri b rcx w.bytes.toUInt32
+      let b := emitMov32ri b r14 w.bytes.toUInt32
+      let b := emitCallFixup b translateStore
+      let b := emitTest64rr b rax rax
+      let b := emitJccFixup b .e lblTrapAvStore
+      match w with
+      | .b1 => emitMov8mr b rax 0 r13
+      | .b2 => emitMov16mr b rax 0 r13
+      | .b4 => emitMov32mr b rax 0 r13
+      | .b8 => emitMov64mr b rax 0 r13) lblNext1
+  let st := emitSt st coldOpcSt1 .b1
+  let st := emitSt st coldOpcSt2 .b2
+  let st := emitSt st coldOpcSt4 .b4
+  emitSt st coldOpcSt8 .b8
+
+/-- Emit the shared Zen 5 `ColdOp64` bytecode stepper (`coldStepCore`):
+    - Entry: `rax = poolByteOff`, `rdx = startPc`, `rcx = cuRefundBase`, `[rsp+0] = 0` (`OOC`) or
+      non-zero `retIp` (`DEOPT`), `[rsp+16] = ctx`, `[rsp+40] = guest_r10`, guest `r0..r9` live.
+    - All internal branches use symbolic `CodeBuf` target IDs allocated in `targetOffs`. -/
+def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
+    (coldPoolTgt translateLoad translateStore epilogueCommon : UInt32) :
+    CodeBuf × Array UInt32 :=
+  let (lblLoop, o)       := allocLbl targetOffs0
+  let (lblDeoptCheck, o) := allocLbl o
+  let (lblDecode, o)     := allocLbl o
+  let (lblRhsImm, o)     := allocLbl o
+  let (lblDispatch, o)   := allocLbl o
+  let (lblAlu32Fin, o)   := allocLbl o
+  let (lblStoreNext1, o) := allocLbl o
+  let (lblNext1, o)      := allocLbl o
+  let (lblDeoptDone, o)  := allocLbl o
+  let (lblHaltOoc, o)    := allocLbl o
+  let (lblTrapDivZ, o)   := allocLbl o
+  let (lblTrapDivOvf, o) := allocLbl o
+  let (lblTrapDivCmn, o) := allocLbl o
+  let (lblTrapAvLoad, o) := allocLbl o
+  let (lblTrapAvStore, o):= allocLbl o
+  let (lblTrapAv, o)     := allocLbl o
+  -- 1. Spill guest `r0..r9` + `guest_r10` into `ctx->regs[0..10]` without losing `rax/rdx/rcx`!
+  let buf := emitPush64 buf0 rax                                -- `[rsp+24] = ctx`, `[rsp+48] = guest_r10`
+  let buf := emitMov64rm buf rax rsp (frameOffCtx + 16)
+  let buf := emitMov64mr buf rax 0  rbx
+  let buf := emitMov64mr buf rax 8  rdi
+  let buf := emitMov64mr buf rax 16 rsi
+  let buf := emitMov64mr buf rax 24 r8
+  let buf := emitMov64mr buf rax 32 r9
+  let buf := emitMov64mr buf rax 40 r10
+  let buf := emitMov64mr buf rax 48 r11
+  let buf := emitMov64mr buf rax 56 r12
+  let buf := emitMov64mr buf rax 64 r13
+  let buf := emitMov64mr buf rax 72 r14
+  let buf := emitMov64rm buf r8 rsp (frameOffGuestR10 + 16)
+  let buf := emitMov64mr buf rax 80 r8
+  -- 2. Initialize stepper state in callee/translate-preserved registers (`rbx, rdi, rsi, r8, r9`):
+  --    `rbx = ctx`, `rdi = &coldRawPool + poolByteOff`, `rsi = curPc`, `r8 = mode (0/retIp)`, `r9 = refundRem`
+  let buf := emitMov64rr buf rbx rax
+  let buf := emitPop64 buf rdi                                  -- `rdi := poolByteOff`; `[rsp+0] = retIp/0`, `[rsp+16] = ctx`
+  let buf := emitLeaRipFixup buf rax coldPoolTgt
+  let buf := emitAlu64rr buf .add rdi rax
+  let buf := emitMov64rr buf rsi rdx
+  let buf := emitMov64rr buf r9 rcx
+  let buf := emitMov64rm buf r8 rsp 0
+  -- 3. Main loop (`lblLoop`)
+  let o := markLbl o lblLoop buf
+  let buf := emitMovzx8rm buf r10 rdi 0                         -- `r10 = rawOpc`
+  let buf := emitTest64rr buf r8 r8
+  let buf := emitJccFixup buf .ne lblDeoptCheck
+  -- OOC mode (`r8 == 0`): check `r15 ≤ 0` FIRST (catches OOC at final instruction before `END`!)
+  let buf := emitTest64rr buf x64Cu x64Cu
+  let buf := emitJccFixup buf .le lblHaltOoc
+  let buf := emitTest32rr buf r10 r10
+  let buf := emitJccFixup buf .e lblHaltOoc
+  let buf := emitAlu64ri32 buf .sub x64Cu 1
+  let buf := emitJmpFixup buf lblDecode
+  -- DEOPT mode (`r8 != 0`): stop on `END (0)`, else decrement `refundRem` (`r9`)
+  let o := markLbl o lblDeoptCheck buf
+  let buf := emitTest32rr buf r10 r10
+  let buf := emitJccFixup buf .e lblDeoptDone
+  let buf := emitAlu64ri32 buf .sub r9 1
+  -- 4. Decode 8-byte `ColdOp64` header at `[rdi]`
+  --    `r11 = dst`, `rbp = sext16(off)`, `r14 = immU32`, `r12 = regs[dst]`, `r13 = rhs`
+  let o := markLbl o lblDecode buf
+  let buf := emitMovzx8rm buf r11 rdi 1
+  let buf := emitMov32rr buf rcx r11
+  let buf := emitAlu32ri32 buf .and r11 0x0F                    -- `r11 = dst`
+  let buf := emitShift32imm buf .shr rcx 4                      -- `rcx = src`
+  let buf := emitMovzx16rm buf rax rdi 2
+  let buf := emitMovsx16_64 buf rbp rax                         -- `rbp = sext16(off)`
+  let buf := emitMov32rm buf r14 rdi 4                          -- `r14 = immU32` (zero-extended)
+  let buf := emitAlu64ri32 buf .add rdi 8                       -- `curPtr += 8`
+  let buf := emitLea64Sib buf rdx rbx r11 ⟨3, by decide⟩ 0
+  let buf := emitMov64rm buf r12 rdx 0                          -- `r12 = regs[dst]`
+  let buf := emitTest32ri32 buf r10 0x80                        -- `isReg` (bit 7)
+  let buf := emitJccFixup buf .e lblRhsImm
+  let buf := emitLea64Sib buf rdx rbx rcx ⟨3, by decide⟩ 0
+  let buf := emitMov64rm buf r13 rdx 0                          -- `r13 = regs[src]`
+  let buf := emitJmpFixup buf lblDispatch
+  let o := markLbl o lblRhsImm buf
+  let buf := emitMovsxd buf r13 r14                             -- `r13 = sext32(imm)`
+  -- 5. Dispatch on canonical 6-bit tag `eax = r10 & 0x3F`
+  let o := markLbl o lblDispatch buf
+  let buf := emitMov32rr buf rax r10
+  let buf := emitAlu32ri32 buf .and rax 0x3F
+  let st := emitX64ColdAlu64Cases (buf, o) lblStoreNext1 lblTrapDivZ lblTrapDivOvf
+  let st := emitX64ColdAlu32Cases st lblAlu32Fin lblTrapDivZ lblTrapDivOvf
+  let (buf, o) := emitX64ColdMemAndEndianCases st lblLoop lblStoreNext1 lblNext1
+    lblTrapAvLoad lblTrapAvStore translateLoad translateStore
+  let buf := emitJmpFixup buf lblHaltOoc
+  -- 6. Shared ALU32 optional `MOVSXD`, store-back `ctx->regs[dst]`, and `curPc += 1`
+  let o := markLbl o lblAlu32Fin buf
+  let buf := emitTest32ri32 buf r10 0x40                        -- `coldFlagSext` (bit 6)
+  let buf := emitJccFixup buf .e lblStoreNext1
+  let buf := emitMovsxd buf r12 r12
+  let o := markLbl o lblStoreNext1 buf
+  let buf := emitLea64Sib buf rdx rbx r11 ⟨3, by decide⟩ 0
+  let buf := emitMov64mr buf rdx 0 r12
+  let o := markLbl o lblNext1 buf
+  let buf := emitAlu64ri32 buf .add rsi 1
+  let buf := emitJmpFixup buf lblLoop
+  -- 7. Clean DEOPT return (`lblDeoptDone`): reload `r0..r9`, sync `guest_r10`, refresh `rbp`, `RET`!
+  let o := markLbl o lblDeoptDone buf
+  let buf := emitMov64rm buf rdx rbx 80
+  let buf := emitMov64mr buf rsp (frameOffGuestR10 + 8) rdx
+  let buf := emitMov32rr buf rbp rdx
+  let buf := emitMov64rm buf rcx rbx ctxOffStackPtr
+  let buf := emitAlu64rr buf .add rbp rcx                       -- `rbp = stack_ptr + r10.toUInt32`
+  let buf := emitX64ReloadGuestRegs buf
+  let buf := emitRet buf
+  -- 8. OOC halt (`lblHaltOoc`): `rcx = curPc`, `eax = outOfCompute (1)`, reload regs, drop `[rsp+0]`, `JMP epilogueCommon`
+  let o := markLbl o lblHaltOoc buf
+  let buf := emitMov64rr buf rcx rsi
+  let buf := emitMov32ri buf rax ExitCode.outOfCompute.toUInt32
+  let buf := emitX64ReloadGuestRegs buf
+  let buf := emitAlu64ri32 buf .add rsp 8
+  let buf := emitJmpFixup buf epilogueCommon
+  -- 9. Division trap (`lblTrapDivZ` / `lblTrapDivOvf`)
+  let o := markLbl o lblTrapDivZ buf
+  let buf := emitMov32ri buf rax faultKindDivZero.toUInt32
+  let buf := emitJmpFixup buf lblTrapDivCmn
+  let o := markLbl o lblTrapDivOvf buf
+  let buf := emitMov32ri buf rax faultKindDivOverflow.toUInt32
+  let o := markLbl o lblTrapDivCmn buf
+  let buf := emitMov32mr buf rbx ctxOffFaultKind rax
+  let buf := emitMov32mi buf rbx ctxOffFaultLen 0
+  let buf := emitTest64rr buf r8 r8
+  let (lblDivNoRef, o) := allocLbl o
+  let buf := emitJccFixup buf .e lblDivNoRef
+  let buf := emitAlu64rr buf .add x64Cu r9
+  let o := markLbl o lblDivNoRef buf
+  let buf := emitMov64rr buf rcx rsi
+  let buf := emitMov32ri buf rax ExitCode.divByZeroOrOverflow.toUInt32
+  let buf := emitX64ReloadGuestRegs buf
+  let buf := emitAlu64ri32 buf .add rsp 8
+  let buf := emitJmpFixup buf epilogueCommon
+  -- 10. AccessViolation trap (`lblTrapAvLoad` / `lblTrapAvStore` -> `lblTrapAv`):
+  --     `rdx = fault_vaddr`, `r14d = fault_len`, `eax = fault_kind`
+  let o := markLbl o lblTrapAvLoad buf
+  let buf := emitMov32ri buf rax faultKindLoadAv.toUInt32
+  let buf := emitJmpFixup buf lblTrapAv
+  let o := markLbl o lblTrapAvStore buf
+  let buf := emitMov32ri buf rax faultKindStoreAv.toUInt32
+  let o := markLbl o lblTrapAv buf
+  let buf := emitMov64mr buf rbx ctxOffFaultVaddr rdx
+  let buf := emitMov32mr buf rbx ctxOffFaultLen r14
+  let buf := emitMov32mr buf rbx ctxOffFaultKind rax
+  let buf := emitTest64rr buf r8 r8
+  let (lblAvNoRef, o) := allocLbl o
+  let buf := emitJccFixup buf .e lblAvNoRef
+  let buf := emitAlu64rr buf .add x64Cu r9
+  let o := markLbl o lblAvNoRef buf
+  let buf := emitMov64rr buf rcx rsi
+  let buf := emitMov32ri buf rax ExitCode.accessViolation.toUInt32
+  let buf := emitX64ReloadGuestRegs buf
+  let buf := emitAlu64ri32 buf .add rsp 8
+  let buf := emitJmpFixup buf epilogueCommon
+  (buf, o)
+
+end Trjitt.Backend.X64ColdStepper

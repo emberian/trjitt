@@ -29,7 +29,7 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_invariants
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_memcpy_overlap_aborts
 #trjitt_verify_axioms Trjitt.SvmSyscalls.svm_ctx_abi_layout_verified
-#trjitt_verify_axioms Trjitt.Pass.ParallelMoves.execMoves_spec
+#trjitt_verify_axioms Trjitt.Lcnf.ParallelMoves.execMoves_spec
 #trjitt_verify_axioms Trjitt.Pass.Ir.liftSbpf_exact
 #trjitt_verify_axioms Trjitt.Pass.WindowedRce.windowedRce_sound
 #trjitt_verify_axioms Trjitt.Pass.DynamicFrame.dynamicFrame_sound
@@ -160,8 +160,8 @@ private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputByte
     frames := #[]
     mem    := {
       rodata := { vaddr := roVaddr, data := loaded.rodata, writable := false }
-      stack  := { vaddr := 0x200000000, data := ByteArray.mk (Array.replicate stackSize 0), writable := true }
-      heap   := { vaddr := 0x300000000, data := ByteArray.mk (Array.replicate heapSize 0), writable := true }
+      stack  := { vaddr := 0x200000000, data := Trjitt.Sbpf.zeroByteArray stackSize, writable := true }
+      heap   := { vaddr := 0x300000000, data := Trjitt.Sbpf.zeroByteArray heapSize, writable := true }
       input  := { vaddr := 0x400000000, data := inputBytes, writable := true }
     }
   }

@@ -205,8 +205,13 @@ inductive VerifyError where
   deriving Repr, BEq, DecidableEq
 
 /-- Decode a single sBPF instruction at `pc` (consuming 1 or 2 raw 8-byte slots),
-    enforcing all Agave 4.x / `solana-sbpf` 0.26.0 version gating rules. -/
-def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError Insn := do
+    enforcing all Agave 4.x / `solana-sbpf` 0.26.0 version gating rules.
+    When `permissiveV3Call = true` (used by `verifyProgramWithConfig`), sBPF v3 `CALL_IMM`
+    (`0x85`) with `src > 1` (checked `≤ 10` by `checkRegistersRaw`) or out-of-bounds `src = 1`
+    target is decoded as `.callImm numInsns` so runtime `stepInsn` halts with
+    `UnsupportedInstruction` (matching `solana-sbpf` verifier vs runtime semantics). -/
+def decodeAtWithMode (ver : Version) (text : ByteArray) (pc : Nat)
+    (permissiveV3Call : Bool := false) : Except VerifyError Insn := do
   let some w := readRawWord text pc | throw (.invalidOpcode pc 0)
   let opc  := w.opc
   let immS : Int32 := Int32.ofUInt32 w.imm
@@ -415,10 +420,14 @@ def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError 
     if ver.staticSyscalls then
       if w.src == 1 then
         let tgt : Int := (pc : Int) + 1 + immS.toInt
-        if tgt < 0 || tgt ≥ numInsns then throw (.callOutOfBounds pc tgt)
+        if tgt < 0 || tgt ≥ numInsns then
+          if permissiveV3Call then return .callImm numInsns
+          else throw (.callOutOfBounds pc tgt)
         return .callImm tgt.toNat
       else if w.src == 0 then
         return .callSyscall w.imm
+      else if permissiveV3Call then
+        return .callImm numInsns
       else
         throw (.invalidOpcode pc opc)
     else
@@ -441,6 +450,10 @@ def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError 
   | 0x9d => if ver.staticSyscalls then return .exit else throw (.invalidOpcode pc opc)
   | _ => throw (.invalidOpcode pc opc)
 
+/-- Strict instruction decoder (`permissiveV3Call = false`). -/
+def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError Insn :=
+  decodeAtWithMode ver text pc false
+
 /-- SIMD-0377 audit theorem: raw opcode `0x9d` (`RETURN`) is accepted ONLY in sBPF v3
     (`ver.staticSyscalls = true`) and rejected with `.invalidOpcode` across v0, v1, and v2. -/
 theorem decodeAt_0x9d_v3_only :
@@ -454,7 +467,8 @@ theorem decodeAt_0x9d_v3_only :
 /-! ### Static Verifier & Basic Block Partitioner -/
 
 /-- Check register validity and `r10` immutability for a decoded instruction. -/
-def checkInsnStatic (ver : Version) (pc numInsns : Nat) (insn : Insn) : Except VerifyError Unit := do
+def checkInsnStaticWithMode (ver : Version) (pc numInsns : Nat) (insn : Insn)
+    (permissiveV3Call : Bool := false) : Except VerifyError Unit := do
   let checkSrc (r : Reg) : Except VerifyError Unit :=
     if r > 10 then throw (.invalidRegister pc r) else pure ()
   let checkDstWrite (r : Reg) : Except VerifyError Unit :=
@@ -509,11 +523,14 @@ def checkInsnStatic (ver : Version) (pc numInsns : Nat) (insn : Insn) : Except V
   | .jcc32Reg _ dst src off =>
     checkSrc dst; checkSrc src; checkJmpOff off
   | .callImm tgt =>
-    if tgt ≥ numInsns then throw (.callOutOfBounds pc tgt)
+    if !permissiveV3Call && tgt ≥ numInsns then throw (.callOutOfBounds pc tgt)
   | .callSyscall _ => pure ()
   | .callReg r =>
     if r ≥ 10 then throw (.invalidRegister pc r)
   | .exit => pure ()
+
+def checkInsnStatic (ver : Version) (pc numInsns : Nat) (insn : Insn) : Except VerifyError Unit :=
+  checkInsnStaticWithMode ver pc numInsns insn false
 
 /-- Agave `solana-sbpf` `check_registers`, applied to the raw first slot of EVERY instruction
 (including jumps, calls and `exit`): `src ≤ 10`; `dst ≤ 9`, or `dst = 10` only as the base of a
@@ -536,6 +553,24 @@ structure BasicBlock where
   insnCount : Nat   -- exact number of sBPF instructions (1 CU each, including LDDW = 1)
   deriving Repr, BEq, DecidableEq, Inhabited
 
+/-- Identifier for the 4 canonical Solana VM memory regions in priority order. -/
+inductive MemRegionId where
+  | stack | input | heap | rodata
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- Configurable Agave / `solana-sbpf` VM parameters (`Config`). -/
+structure AgaveConfig where
+  textVaddr            : UInt64 := 0x100000000
+  maxCallDepth         : Nat    := 64
+  stackFrameSize       : Nat    := 4096
+  enableStackFrameGaps : Bool   := false
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- Standard default `AgaveConfig` for a given sBPF version (`0x1_0000_0000` for v0..v2,
+    `0` for v3; 64 call depth; 4096-byte contiguous frames). -/
+def AgaveConfig.forVersion (ver : Version) : AgaveConfig :=
+  { textVaddr := if ver.lowerRodataVaddr then 0 else 0x100000000 }
+
 /-- Fully verified sBPF program ready for Eager or On-the-Fly JIT compilation. -/
 structure VerifiedProgram where
   version    : Version
@@ -549,96 +584,197 @@ structure VerifiedProgram where
   blocks     : Array BasicBlock
   /-- Map from `pc` to `blockIndex` (`none` if `pc` is not a block leader). -/
   pcToBlock  : Array (Option Nat)
+  /-- Configurable Agave / `solana-sbpf` VM parameters (defaults to `{}` for full compatibility). -/
+  cfg        : AgaveConfig := {}
   deriving Repr, Inhabited
 
 /-- Compute jump target PC (when verified in bounds). -/
 def jumpTargetPc (pc : Nat) (off : Int16) : Nat :=
   ((pc : Int) + 1 + off.toInt).toNat
 
-/-- Verify raw `.text` bytes and partition into basic blocks. -/
+theorem Insn.slots_pos (i : Insn) : 1 ≤ i.slots := by
+  cases i <;> simp [Insn.slots]
+
+/-- Pass 1 of `verifyProgramWithConfig`: total tail-recursive decode & static-check loop. -/
+def verifyDecodeLoopWithMode (ver : Version) (text : ByteArray) (numSlots : Nat)
+    (pc : Nat) (insns : Array (Option Insn)) (permissiveV3Call : Bool := false) :
+    Except VerifyError (Array (Option Insn)) :=
+  if h : pc < numSlots then
+    match decodeAtWithMode ver text pc permissiveV3Call with
+    | .error e => .error e
+    | .ok insn =>
+      match readRawWord text pc with
+      | none => .error (.invalidOpcode pc 0)
+      | some w =>
+        match checkRegistersRaw ver pc w insn with
+        | .error e => .error e
+        | .ok () =>
+          match checkInsnStaticWithMode ver pc numSlots insn permissiveV3Call with
+          | .error e => .error e
+          | .ok () =>
+            have : numSlots - (pc + insn.slots) < numSlots - pc := by
+              have := insn.slots_pos; omega
+            verifyDecodeLoopWithMode ver text numSlots (pc + insn.slots)
+              (insns.set! pc (some insn)) permissiveV3Call
+  else
+    .ok insns
+termination_by numSlots - pc
+
+/-- Pass 1 of `verifyProgram`: total tail-recursive instruction decode and static-check loop. -/
+def verifyDecodeLoop (ver : Version) (text : ByteArray) (numSlots : Nat)
+    (pc : Nat) (insns : Array (Option Insn)) : Except VerifyError (Array (Option Insn)) :=
+  verifyDecodeLoopWithMode ver text numSlots pc insns false
+
+/-- Single-slot step of Pass 2 (`verifyMarkLeadersLoopWithMode`): validate target & mark leaders. -/
+def verifyMarkLeadersStepWithMode (numSlots : Nat) (insns : Array (Option Insn)) (i : Nat)
+    (isLeader : Array Bool) (permissiveV3Call : Bool := false) :
+    Except VerifyError (Array Bool) :=
+  match insns[i]! with
+  | none => .ok isLeader
+  | some insn =>
+    let checkTgt (tgt : Nat) : Except VerifyError Unit :=
+      if tgt ≥ numSlots then .error (.jumpOutOfBounds i tgt)
+      else if insns[tgt]!.isNone then .error (.jumpIntoLddwMiddle i tgt)
+      else .ok ()
+    match insn with
+    | .ja off
+    | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off
+    | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
+      let tgt := jumpTargetPc i off
+      match checkTgt tgt with
+      | .error e => .error e
+      | .ok () =>
+        let l1 := isLeader.set! tgt true
+        .ok (if i + 1 < numSlots then l1.set! (i + 1) true else l1)
+    | .callImm tgt =>
+      if permissiveV3Call && (tgt ≥ numSlots || insns[tgt]!.isNone) then
+        -- v3 unresolved / OOB / LDDW-mid `callImm` halts `UnsupportedInstruction` at runtime
+        .ok (if i + 1 < numSlots then isLeader.set! (i + 1) true else isLeader)
+      else
+        match checkTgt tgt with
+        | .error e => .error e
+        | .ok () =>
+          let l1 := isLeader.set! tgt true
+          .ok (if i + 1 < numSlots then l1.set! (i + 1) true else l1)
+    | .callSyscall _ | .callReg _ | .exit =>
+      .ok (if i + 1 < numSlots then isLeader.set! (i + 1) true else isLeader)
+    | _ => .ok isLeader
+
+def verifyMarkLeadersStep (numSlots : Nat) (insns : Array (Option Insn)) (i : Nat)
+    (isLeader : Array Bool) : Except VerifyError (Array Bool) :=
+  verifyMarkLeadersStepWithMode numSlots insns i isLeader false
+
+/-- Pass 2 of `verifyProgramWithConfig`: structurally-recursive target validation & leader marking. -/
+def verifyMarkLeadersLoopWithMode (numSlots : Nat) (insns : Array (Option Insn))
+    (permissiveV3Call : Bool := false) :
+    Nat → Nat → Array Bool → Except VerifyError (Array Bool)
+  | 0, _, isLeader => .ok isLeader
+  | rem + 1, i, isLeader =>
+    match verifyMarkLeadersStepWithMode numSlots insns i isLeader permissiveV3Call with
+    | .error e => .error e
+    | .ok l' => verifyMarkLeadersLoopWithMode numSlots insns permissiveV3Call rem (i + 1) l'
+
+/-- Pass 2 of `verifyProgram`: total structurally-recursive target validation and leader marking. -/
+def verifyMarkLeadersLoop (numSlots : Nat) (insns : Array (Option Insn)) :
+    Nat → Nat → Array Bool → Except VerifyError (Array Bool) :=
+  verifyMarkLeadersLoopWithMode numSlots insns false
+
+/-- Inner scan of Pass 3: advance `cur` through one contiguous basic block. -/
+def verifyScanBlockLoop (numSlots : Nat) (insns : Array (Option Insn)) (isLeader : Array Bool)
+    (cur count : Nat) : Nat × Nat :=
+  if h : cur < numSlots then
+    match insns[cur]! with
+    | none =>
+      verifyScanBlockLoop numSlots insns isLeader (cur + 1) count
+    | some insn =>
+      let count' := count + 1
+      let nextPc := cur + insn.slots
+      if insn.isBlockTerminator then
+        (nextPc, count')
+      else if nextPc < numSlots && isLeader[nextPc]! then
+        (nextPc, count')
+      else
+        have : numSlots - nextPc < numSlots - cur := by have := insn.slots_pos; omega
+        verifyScanBlockLoop numSlots insns isLeader nextPc count'
+  else
+    (cur, count)
+termination_by numSlots - cur
+
+/-- Outer loop of Pass 3: build contiguous `BasicBlock` array and `pcToBlock` map. -/
+def verifyBuildBlocksLoop (numSlots : Nat) (insns : Array (Option Insn)) (isLeader : Array Bool)
+    (cur : Nat) (blocks : Array BasicBlock) (pcToBlock : Array (Option Nat)) :
+    Array BasicBlock × Array (Option Nat) :=
+  if _h : cur < numSlots then
+    match insns[cur]! with
+    | none =>
+      verifyBuildBlocksLoop numSlots insns isLeader (cur + 1) blocks pcToBlock
+    | some _ =>
+      let startPc := cur
+      let (endPc, count) := verifyScanBlockLoop numSlots insns isLeader cur 0
+      let blkIdx := blocks.size
+      let pcToBlock' := pcToBlock.set! startPc (some blkIdx)
+      let blocks' := blocks.push { startPc, endPc, insnCount := count }
+      if _hgt : cur < endPc then
+        verifyBuildBlocksLoop numSlots insns isLeader endPc blocks' pcToBlock'
+      else
+        (blocks', pcToBlock')
+  else
+    (blocks, pcToBlock)
+termination_by numSlots - cur
+
+/-- Verify raw `.text` bytes with explicit `AgaveConfig` matching `solana-sbpf`'s verifier vs
+    runtime boundary:
+    - Accepts `entryPc` pointing into an `lddw` 2nd slot (halting `UnsupportedInstruction` at
+      runtime, matching `test_entrypoint_in_lddw`).
+    - In sBPF v3 (`ver.staticSyscalls = true`), accepts `CALL_IMM` (`0x85`) with `src ∈ 2..10`
+      or out-of-bounds `src = 1` target (halting `UnsupportedInstruction` at runtime before the
+      call-depth check, matching `test_err_call_imm_unknown_src` & `test_err_call_imm_outside_text`). -/
+def verifyProgramWithConfig (ver : Version) (text : ByteArray) (entryPc : Nat := 0)
+    (cfg : AgaveConfig := AgaveConfig.forVersion ver) :
+    Except VerifyError VerifiedProgram := do
+  if text.size == 0 then throw .emptyProgram
+  if text.size % 8 != 0 then throw .unalignedText
+  let numSlots := text.size / 8
+  if entryPc ≥ numSlots then throw (.callOutOfBounds 0 entryPc)
+  let permissive := ver.staticSyscalls
+  let insns ← verifyDecodeLoopWithMode ver text numSlots 0 (Array.replicate numSlots none) permissive
+  let isLeader0 := ((Array.replicate numSlots false).set! 0 true).set! entryPc true
+  let isLeader ← verifyMarkLeadersLoopWithMode numSlots insns permissive numSlots 0 isLeader0
+  let (blocks, pcToBlock) :=
+    verifyBuildBlocksLoop numSlots insns isLeader 0 #[] (Array.replicate numSlots none)
+  return { version := ver, entryPc, numSlots, insns, isLeader, blocks, pcToBlock, cfg }
+
+/-- Verify raw `.text` bytes (strict mode) and partition into basic blocks. -/
 def verifyProgram (ver : Version) (text : ByteArray) (entryPc : Nat := 0) :
     Except VerifyError VerifiedProgram := do
   if text.size == 0 then throw .emptyProgram
   if text.size % 8 != 0 then throw .unalignedText
   let numSlots := text.size / 8
   if entryPc ≥ numSlots then throw (.callOutOfBounds 0 entryPc)
-  let mut insns : Array (Option Insn) := Array.replicate numSlots none
-  let mut pc : Nat := 0
-  while pc < numSlots do
-    let insn ← decodeAt ver text pc
-    let some w := readRawWord text pc | throw (.invalidOpcode pc 0)
-    checkRegistersRaw ver pc w insn
-    checkInsnStatic ver pc numSlots insn
-    insns := insns.set! pc (some insn)
-    pc := pc + insn.slots
-  -- Second pass: ensure no branch/call/entry lands on LDDW slot 2, and mark basic-block leaders.
+  let insns ← verifyDecodeLoop ver text numSlots 0 (Array.replicate numSlots none)
   if insns[entryPc]!.isNone then throw (.jumpIntoLddwMiddle 0 entryPc)
-  let mut isLeader : Array Bool := Array.replicate numSlots false
-  isLeader := isLeader.set! 0 true
-  isLeader := isLeader.set! entryPc true
-  for i in [0:numSlots] do
-    match insns[i]! with
-    | none => pure ()
-    | some insn =>
-      let checkTgt (tgt : Nat) : Except VerifyError Unit :=
-        if tgt ≥ numSlots then throw (.jumpOutOfBounds i tgt)
-        else if insns[tgt]!.isNone then throw (.jumpIntoLddwMiddle i tgt)
-        else pure ()
-      match insn with
-      | .ja off =>
-        let tgt := jumpTargetPc i off
-        checkTgt tgt
-        isLeader := isLeader.set! tgt true
-        if i + 1 < numSlots then isLeader := isLeader.set! (i + 1) true
-      | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off
-      | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
-        let tgt := jumpTargetPc i off
-        checkTgt tgt
-        isLeader := isLeader.set! tgt true
-        if i + 1 < numSlots then isLeader := isLeader.set! (i + 1) true
-      | .callImm tgt =>
-        checkTgt tgt
-        isLeader := isLeader.set! tgt true
-        if i + 1 < numSlots then isLeader := isLeader.set! (i + 1) true
-      | .callSyscall _ | .callReg _ | .exit =>
-        if i + 1 < numSlots then isLeader := isLeader.set! (i + 1) true
-      | _ => pure ()
-  -- Third pass: build contiguous BasicBlocks.
-  let mut blocks : Array BasicBlock := #[]
-  let mut pcToBlock : Array (Option Nat) := Array.replicate numSlots none
-  let mut cur : Nat := 0
-  while cur < numSlots do
-    match insns[cur]! with
-    | none => cur := cur + 1
-    | some _ =>
-      let startPc := cur
-      let mut count : Nat := 0
-      let mut stop := false
-      while cur < numSlots && !stop do
-        match insns[cur]! with
-        | none => cur := cur + 1
-        | some insn =>
-          count := count + 1
-          let nextPc := cur + insn.slots
-          cur := nextPc
-          if insn.isBlockTerminator then
-            stop := true
-          else if cur < numSlots && isLeader[cur]! then
-            stop := true
-      let blkIdx := blocks.size
-      pcToBlock := pcToBlock.set! startPc (some blkIdx)
-      blocks := blocks.push { startPc, endPc := cur, insnCount := count }
-  return { version := ver, entryPc, numSlots, insns, isLeader, blocks, pcToBlock }
+  let isLeader0 := ((Array.replicate numSlots false).set! 0 true).set! entryPc true
+  let isLeader ← verifyMarkLeadersLoop numSlots insns numSlots 0 isLeader0
+  let (blocks, pcToBlock) :=
+    verifyBuildBlocksLoop numSlots insns isLeader 0 #[] (Array.replicate numSlots none)
+  return {
+    version := ver, entryPc, numSlots, insns, isLeader, blocks, pcToBlock,
+    cfg := AgaveConfig.forVersion ver
+  }
 
 /-! ### Minimal Strict ELF64 `.so` Loader (sBPF v0..v3) -/
 
 structure LoadedElf where
-  version     : Version
-  rodata      : ByteArray
-  rodataVaddr : UInt64
-  text        : ByteArray
-  textVaddr   : UInt64
-  entryPc     : Nat
+  version        : Version
+  rodata         : ByteArray
+  rodataVaddr    : UInt64
+  text           : ByteArray
+  textVaddr      : UInt64
+  entryPc        : Nat
+  textFileOff    : Nat := 0
+  rodataFileOff  : Nat := 0
+  rodataFileOff? : Option Nat := none
+  relocCount     : Nat := 0
   deriving Inhabited
 
 /-- Parse an sBPF ELF64 little-endian shared object (`.so`) supporting V0..V3,
@@ -657,6 +793,16 @@ def parseElf (elf : ByteArray) : Except VerifyError LoadedElf := do
       text := rel.text
       textVaddr := rel.textVaddr
       entryPc := rel.entryPc
+      textFileOff := rel.textFileOff
+      rodataFileOff := rel.rodataFileOff
+      rodataFileOff? := rel.rodataFileOff?
+      relocCount := rel.relocCount
     }
+
+
+/-! ### Unboxed Zero-Filled `ByteArray` Primitive (`zeroByteArray`) -/
+
+abbrev zeroByteArray := Trjitt.ElfReloc.zeroByteArray
+@[simp] theorem zeroByteArray_size (n : Nat) : (zeroByteArray n).size = n := Trjitt.ElfReloc.zeroByteArray_size n
 
 end Trjitt.Sbpf

@@ -18,7 +18,6 @@ namespace Trjitt.Emit.MemAndCallSim
 
 open BitVec
 open Trjitt.Sbpf
-open Trjitt.Pass.Ir
 open Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.Arm64Encoder hiding stepi_encodeLdr64 stepi_encodeStr64 stepi_encodeLdp64Signed stepi_encodeStp64Signed
 
@@ -1024,9 +1023,10 @@ is strictly rejected (`GuestMem.store = none`) and never mutates guest or host m
 theorem rodata_store_rejected (m : Sbpf.GuestMem) (w : MemWidth) (vaddr val : UInt64)
     (hNotStack : m.stack.offsetOf vaddr w.bytes = none)
     (hNotInput : m.input.offsetOf vaddr w.bytes = none)
-    (hNotHeap  : m.heap.offsetOf  vaddr w.bytes = none) :
+    (hNotHeap  : m.heap.offsetOf  vaddr w.bytes = none)
+    (hNoExt    : m.extRegions = #[] := by rfl) :
     m.store w vaddr val = none := by
-  simp [GuestMem.store, hNotStack, hNotInput, hNotHeap]
+  simp [GuestMem.store, hNotStack, hNotInput, hNotHeap, hNoExt]
 
 
 /-- **Universal 4-Region `GuestMem.load` ↔ `LNSym` `read_mem_bytes` Theorem:**
@@ -1037,7 +1037,8 @@ theorem guestMem_load_read_mem_bytes_sound
     (arena : NativeArena) (m : Sbpf.GuestMem) (s : ArmState)
     (w : MemWidth) (vaddr v : UInt64)
     (hmap : GuestMemMapped arena m s)
-    (hload : m.load w vaddr = some v) :
+    (hload : m.load w vaddr = some v)
+    (hNoExt : m.extRegions = #[] := by rfl) :
     ∃ (rid : MemRegionId) (off : Nat),
       (getRegion m rid).offsetOf vaddr w.bytes = some off ∧
       off + w.bytes.toNat ≤ (getRegion m rid).data.size ∧
@@ -1089,7 +1090,7 @@ theorem guestMem_load_read_mem_bytes_sound
           have hv : v = readRegionBytes m.rodata w off := by cases w <;> (injection hload with h; exact h.symm)
           subst hv
           exact ⟨.rodata, off, hro, hb, hread_sync .rodata off hb⟩
-        | none => simp [hro] at hload
+        | none => simp [hro, hNoExt] at hload
 
 /-- **Universal 4-Region `GuestMem.store` ↔ `LNSym` `write_mem_bytes` Theorem:**
 For ALL `m : GuestMem`, `w : MemWidth`, and `vaddr val : UInt64`, whenever `m.store w vaddr val = some m'`,
@@ -1103,7 +1104,8 @@ theorem guestMem_store_write_mem_bytes_sound
     (hmap : GuestMemMapped arena m s)
     (hctx : CtxMetadataLoaded arena s)
     (hprog : ProgramLoadedAt s arena.codeBase words)
-    (hstore : m.store w vaddr val = some m') :
+    (hstore : m.store w vaddr val = some m')
+    (hNoExt : m.extRegions = #[] := by rfl) :
     ∃ (rid : MemRegionId) (off : Nat),
       rid ≠ .rodata ∧
       (getRegion m rid).offsetOf vaddr w.bytes = some off ∧
@@ -1148,7 +1150,7 @@ theorem guestMem_store_write_mem_bytes_sound
           refine ⟨.heap, off, by decide, hhp, hb, ?_⟩
           exact writeRegionBytes_lnsym_preserves_arena arena m s words .heap (by decide) off w val hdisj hmap hctx hprog hb
         · cases hstore
-      | none => simp [hhp] at hstore
+      | none => simp [hhp, hNoExt] at hstore
 
 end DisjointArenaLnsym
 

@@ -1,7 +1,6 @@
 import ZellicX86.Spec.Word
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
-import Trjitt.Pass.Ir
 
 /-!
 # Pure-Kernel Little-Endian Roundtrip & Disjoint Canonical LA48 Arena (`Trjitt.Emit.MemAndCallSim.Arena`)
@@ -17,7 +16,6 @@ namespace Trjitt.Emit.MemAndCallSim
 
 open BitVec
 open Trjitt.Sbpf
-open Trjitt.Pass.Ir
 
 /-! ## 1. Pure-Kernel Symbolic 8-Lane Little-Endian Roundtrip & `ByteArray` Lemmas (`0 bv_decide`) -/
 
@@ -716,10 +714,10 @@ def witnessVm : Sbpf.VmState :=
   { pc := 0
     regs := #[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x200000000]
     mem :=
-      { rodata := ⟨0x100000000, ByteArray.mk (Array.replicate 64 0), false⟩
-        stack  := ⟨0x200000000, ByteArray.mk (Array.replicate 4096 0), true⟩
-        heap   := ⟨0x300000000, ByteArray.mk (Array.replicate 4096 0), true⟩
-        input  := ⟨0x400000000, ByteArray.mk (Array.replicate 4096 0), true⟩ }
+      { rodata := ⟨0x100000000, zeroByteArray 64, false⟩
+        stack  := ⟨0x200000000, zeroByteArray 4096, true⟩
+        heap   := ⟨0x300000000, zeroByteArray 4096, true⟩
+        input  := ⟨0x400000000, zeroByteArray 4096, true⟩ }
     frames := #[]
     cu := 100000 }
 
@@ -758,7 +756,7 @@ theorem witnessWin_valid : WinValid witnessVm witnessWin := by
   refine ⟨rfl, by decide, by decide, ?_, fun _ => ⟨rfl, by decide⟩, trivial⟩
   show (witnessVm.mem.stack).offsetOf (0x200000000 + sextInt64 0) (UInt64.ofNat 64) = some 0
   unfold MemRegion.offsetOf witnessVm
-  have hsz : (ByteArray.mk (Array.replicate 4096 0)).size = 4096 := by simp [ByteArray.size]
+  have hsz : (zeroByteArray 4096).size = 4096 := zeroByteArray_size 4096
   simp only [hsz]
   decide
 

@@ -1141,21 +1141,44 @@ theorem lcnf_zero_erasure_fun_sound
 
 /-! ### 4. Imperative Single-Threaded Semantics (`evalLcnfImp`) & Universal `checkLinearToken_sound` -/
 
-/-- Imperative scalar-only variable environment (ONLY `.many` `UInt64` scalars — 0 tokens, 0 ghost vars!). -/
-abbrev ImpEnv := Nat → Option UInt64
+/-- Imperative scalar-only finite-map variable environment (`O(log D)` balanced `Std.TreeMap`,
+    zero heap closure chains; ONLY `.many` `UInt64` scalars — 0 tokens, 0 ghost vars!). -/
+structure ImpEnv where
+  map : Std.TreeMap Nat UInt64 compare
 
-def ImpEnv.empty : ImpEnv := fun _ => none
+instance : Inhabited ImpEnv := ⟨⟨∅⟩⟩
 
-def ImpEnv.set (env : ImpEnv) (id : Nat) (v : UInt64) : ImpEnv :=
-  fun k => if k == id then some v else env k
+def ImpEnv.empty : ImpEnv := ⟨∅⟩
+
+@[inline] def ImpEnv.get (env : ImpEnv) (k : Nat) : Option UInt64 :=
+  env.map[k]?
+
+instance : CoeFun ImpEnv (fun _ => Nat → Option UInt64) := ⟨ImpEnv.get⟩
+
+@[inline] def ImpEnv.set (env : ImpEnv) (id : Nat) (v : UInt64) : ImpEnv :=
+  ⟨env.map.insert id v⟩
+
+@[simp] theorem ImpEnv.empty_apply (k : Nat) : ImpEnv.empty k = none :=
+  Std.TreeMap.getElem?_emptyc
+
+@[simp] theorem ImpEnv.set_apply (env : ImpEnv) (id k : Nat) (v : UInt64) :
+    (env.set id v) k = if k == id then some v else env k := by
+  change (env.map.insert id v)[k]? = if k == id then some v else env.map[k]?
+  rw [Std.TreeMap.getElem?_insert]
+  by_cases h : k = id
+  · subst h
+    have hc : compare k k = Ordering.eq := (nat_compare_eq_iff k k).mpr rfl
+    simp only [hc, ↓reduceIte, beq_self_eq_true]
+  · have hc : compare id k ≠ Ordering.eq := fun heq => h ((nat_compare_eq_iff id k).mp heq).symm
+    simp only [hc, ↓reduceIte, beq_eq_false_iff_ne.mpr h, Bool.false_eq_true]
 
 @[simp] theorem ImpEnv.set_self (env : ImpEnv) (id : Nat) (v : UInt64) :
     (env.set id v) id = some v := by
-  simp [ImpEnv.set]
+  simp [ImpEnv.set_apply]
 
 @[simp] theorem ImpEnv.set_ne (env : ImpEnv) (id k : Nat) (v : UInt64) (h : k ≠ id) :
     (env.set id v) k = env k := by
-  simp [ImpEnv.set, beq_eq_false_iff_ne.mpr h]
+  simp [ImpEnv.set_apply, beq_eq_false_iff_ne.mpr h]
 
 /-- Evaluate a computational `.many` argument in `ImpEnv`. -/
 def evalImpArg (env : ImpEnv) : LcnfArg → Option UInt64

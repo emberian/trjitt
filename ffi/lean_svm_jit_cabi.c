@@ -4,21 +4,12 @@
  * backed by verified Lean 4 `Trjitt.CAbiExports` (`@[export trjitt_cabi_*]`)
  * and a persistent, thread-safe, zero-alloc W^X native code arena cache.
  */
-#include "lean_svm_jit.h"
-#include "trjitt_host.h"
+#include "../include/lean_svm_jit.h"
+#include "../include/trjitt_host.h"
+#include "../include/trjitt_wx_internal.h"
 
-#include <lean/lean.h>
 #include <pthread.h>
-#include <stddef.h>
-#include <stdint.h>
 #include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <unistd.h>
-
-#if defined(__APPLE__)
-#include <libkern/OSCacheControl.h>
-#endif
 
 /* ============================================================================
  * Compile-time ABI layout assertions (must match `lean_svm_jit.h` & `trjitt_ffi.c`)
@@ -57,11 +48,29 @@ _Static_assert(sizeof(LeanSvmElfInfo) == 0x40, "sizeof(LeanSvmElfInfo) == 0x40")
 typedef trjitt_host_syscall_cb_t trjitt_syscall_cb_t;
 typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
 
-_Static_assert(sizeof(TrjittNativeCtx) == 0xF8, "sizeof(TrjittNativeCtx) == 0xF8");
-_Static_assert(offsetof(TrjittNativeCtx, stack_wptr) == 0xC8, "TrjittNativeCtx.stack_wptr");
-_Static_assert(offsetof(TrjittNativeCtx, halt_pc) == 0xC0, "TrjittNativeCtx.halt_pc");
+_Static_assert(sizeof(TrjittNativeCtx) == 0x118, "sizeof(TrjittNativeCtx) == 0x118");
 _Static_assert(offsetof(TrjittNativeCtx, rodata_vaddr) == 0xA8, "TrjittNativeCtx.rodata_vaddr");
 _Static_assert(offsetof(TrjittNativeCtx, syscall_trampoline) == 0xB0, "TrjittNativeCtx.syscall_trampoline");
+_Static_assert(offsetof(TrjittNativeCtx, halt_pc) == 0xC0, "TrjittNativeCtx.halt_pc");
+_Static_assert(offsetof(TrjittNativeCtx, stack_wptr) == 0xC8, "TrjittNativeCtx.stack_wptr");
+_Static_assert(offsetof(TrjittNativeCtx, fault_vaddr) == 0xF8, "TrjittNativeCtx.fault_vaddr");
+_Static_assert(offsetof(TrjittNativeCtx, fault_len) == 0x100, "TrjittNativeCtx.fault_len");
+_Static_assert(offsetof(TrjittNativeCtx, fault_kind) == 0x104, "TrjittNativeCtx.fault_kind");
+_Static_assert(offsetof(TrjittNativeCtx, ext_regions_ptr) == 0x108, "TrjittNativeCtx.ext_regions_ptr");
+_Static_assert(offsetof(TrjittNativeCtx, ext_regions_count) == 0x110, "TrjittNativeCtx.ext_regions_count");
+
+_Static_assert(offsetof(TrjittExtRegion, vm_addr) == 0x00, "TrjittExtRegion.vm_addr");
+_Static_assert(offsetof(TrjittExtRegion, len) == 0x08, "TrjittExtRegion.len");
+_Static_assert(offsetof(TrjittExtRegion, host_ptr) == 0x10, "TrjittExtRegion.host_ptr");
+_Static_assert(offsetof(TrjittExtRegion, flags) == 0x18, "TrjittExtRegion.flags");
+_Static_assert(offsetof(TrjittExtRegion, region_index) == 0x1C, "TrjittExtRegion.region_index");
+_Static_assert(sizeof(TrjittExtRegion) == 0x20, "sizeof(TrjittExtRegion) == 0x20");
+
+_Static_assert(offsetof(TrjittHostConfig, text_vaddr) == 0x00, "TrjittHostConfig.text_vaddr");
+_Static_assert(offsetof(TrjittHostConfig, max_call_depth) == 0x08, "TrjittHostConfig.max_call_depth");
+_Static_assert(offsetof(TrjittHostConfig, stack_frame_size) == 0x0C, "TrjittHostConfig.stack_frame_size");
+_Static_assert(offsetof(TrjittHostConfig, enable_stack_frame_gaps) == 0x10, "TrjittHostConfig.enable_stack_frame_gaps");
+_Static_assert(sizeof(TrjittHostConfig) == 0x20, "sizeof(TrjittHostConfig) == 0x20");
 
 /* Shared C-ABI context bridge helpers exported by `ffi/trjitt_ffi.c`. */
 extern void trjitt_from_lean_svm_ctx(
@@ -84,34 +93,31 @@ extern uint64_t trjitt_cabi_verify_sbpf(lean_obj_arg code, uint32_t sbpf_ver);
 extern lean_obj_res trjitt_cabi_compile_code(
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch
 );
+extern lean_obj_res trjitt_cabi_compile_code_with_config(
+    lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch,
+    uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
+    uint8_t enable_stack_frame_gaps
+);
+extern lean_obj_res trjitt_cabi_compile_code_with_registries(
+    lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch,
+    uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
+    uint8_t enable_stack_frame_gaps,
+    lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs
+);
 extern lean_obj_res trjitt_cabi_compile_elf(lean_obj_arg elf, uint32_t arch);
-
-#define TRJITT_CABI_LA48_LIMIT (1ULL << 47)
+extern lean_obj_res trjitt_cabi_sem_prepare(
+    lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver,
+    uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
+    uint8_t enable_stack_frame_gaps,
+    lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs
+);
+extern lean_obj_res trjitt_cabi_sem_exec(lean_obj_arg prog, uint64_t ctx_ptr);
 
 #if defined(__GNUC__) || defined(__clang__)
 #define TRJITT_CABI_API __attribute__((visibility("default")))
 #else
 #define TRJITT_CABI_API LEAN_EXPORT
 #endif
-
-static inline uint32_t cabi_host_arch(void) {
-#if defined(__aarch64__) || defined(_M_ARM64)
-    return 1U;
-#elif defined(__x86_64__) || defined(_M_X64)
-    return 2U;
-#else
-    return 0U;
-#endif
-}
-
-static inline int cabi_ptr_below_la48(const void *ptr, size_t len) {
-    if (len == 0) return 1;
-    if (ptr == NULL) return 0;
-    uint64_t start = (uint64_t)(uintptr_t)ptr;
-    if (start >= TRJITT_CABI_LA48_LIMIT) return 0;
-    if ((uint64_t)len >= (TRJITT_CABI_LA48_LIMIT - start)) return 0;
-    return 1;
-}
 
 /* ============================================================================
  * Thread-safe one-time Lean 4 runtime initialization
@@ -138,16 +144,8 @@ static int cabi_ensure_lean(void) {
     return g_cabi_lean_ok;
 }
 
-static lean_object *cabi_mk_byte_array(const uint8_t *buf, size_t len) {
-    lean_object *ba = lean_alloc_sarray(1, len, len);
-    if (len > 0 && buf != NULL) {
-        memcpy(lean_sarray_cptr(ba), buf, len);
-    }
-    return ba;
-}
-
 /* ============================================================================
- * Fast 128-bit content hash (64-bit word folding; >15 GB/s on ARM64/x86-64)
+ * Fast 128-bit content hash (32-byte unrolled folding + fast zero-block skip)
  * ============================================================================ */
 
 static inline uint64_t cabi_mix64(uint64_t z) {
@@ -162,6 +160,43 @@ static void cabi_hash128(const uint8_t *data, size_t len, uint64_t *out_h1, uint
     uint64_t h1 = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len;
     uint64_t h2 = 0x517cc1b727220a95ULL ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL);
     size_t i = 0;
+    /* 32-byte blocks: skip per-word multiply pipeline on all-zero runs (e.g., Solana
+     * ProgramData trailing zero padding) while mixing position + run count so every byte
+     * position remains faithfully distinguished. */
+    while (i + 32 <= len) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, data + i,      8);
+        memcpy(&w1, data + i + 8,  8);
+        memcpy(&w2, data + i + 16, 8);
+        memcpy(&w3, data + i + 24, 8);
+        if ((w0 | w1 | w2 | w3) == 0ULL) {
+            size_t run_start = i;
+            i += 32;
+            while (i + 32 <= len) {
+                memcpy(&w0, data + i,      8);
+                memcpy(&w1, data + i + 8,  8);
+                memcpy(&w2, data + i + 16, 8);
+                memcpy(&w3, data + i + 24, 8);
+                if ((w0 | w1 | w2 | w3) != 0ULL) break;
+                i += 32;
+            }
+            uint64_t ztag = ((uint64_t)(i - run_start) << 1) ^ ((uint64_t)run_start * 0x9e3779b97f4a7c15ULL) ^ 1ULL;
+            h1 = (h1 ^ ztag) * 0x9e3779b185ebca87ULL;
+            h1 = (h1 << 31) | (h1 >> 33);
+            h2 = (h2 + ztag) * 0xc2b2ae3d27d4eb4fULL;
+            h2 = (h2 << 27) | (h2 >> 37);
+            continue;
+        }
+        uint64_t ws[4] = { w0, w1, w2, w3 };
+        for (size_t k = 0; k < 4; k++) {
+            uint64_t w = ws[k];
+            h1 = (h1 ^ w) * 0x9e3779b185ebca87ULL;
+            h1 = (h1 << 31) | (h1 >> 33);
+            h2 = (h2 + w) * 0xc2b2ae3d27d4eb4fULL;
+            h2 = (h2 << 27) | (h2 >> 37);
+        }
+        i += 32;
+    }
     for (; i + 8 <= len; i += 8) {
         uint64_t w = 0;
         memcpy(&w, data + i, sizeof(w));
@@ -181,134 +216,134 @@ static void cabi_hash128(const uint8_t *data, size_t len, uint64_t *out_h1, uint
 }
 
 /* ============================================================================
- * Persistent Zero-Alloc W^X Native Code Arena & Compiled Program Cache
+ * Per-Program W^X Dedicated Page Mappings & RWLock-Backed Refcounted Cache
+ *
+ * Every compiled program gets its own page-aligned W^X `mmap` that transitions
+ * RW -> RX ONCE before its pointer is published. Live executable pages are
+ * NEVER re-`mprotect`ed back to RW, completely eliminating the Linux
+ * multi-threaded W^X `SIGSEGV` race.
+ *
+ * Concurrency:
+ * - Warm cache lookups acquire `pthread_rwlock_rdlock(&g_cabi_rwlock)` ->
+ *   ZERO mutex serialization across concurrent validator threads!
+ * - Object refcounts use lock-free atomics (`__atomic_fetch_add` /
+ *   `__atomic_sub_fetch`), so releasing a retained object after execution
+ *   takes ZERO locks as well.
+ * - Cold inserts, cache rollovers, and teardown acquire `wrlock`.
  * ============================================================================ */
 
-#define CABI_ARENA_CODE_CAP  (16U * 1024U * 1024U)
 #define CABI_CACHE_SLOTS     256U
 #define CABI_CACHE_MASK      (CABI_CACHE_SLOTS - 1U)
 #define CABI_CACHE_MAX_LOAD  192U
 
-typedef struct {
-    int         occupied;
-    uint64_t    h1;
-    uint64_t    h2;
-    uint64_t    code_len;
-    uint64_t    entry_pc;
-    uint32_t    sbpf_ver;
+typedef struct CabiCodeObj {
     trjitt_fn_t fn;
+    void       *map_base;
+    size_t      map_len;
+    uint8_t    *rodata_buf;
+    uint64_t    rodata_len;
+    uint32_t    refcnt; /* manipulated exclusively via __atomic_* */
+} CabiCodeObj;
+
+typedef struct {
+    int          occupied;
+    uint64_t     h1;
+    uint64_t     h2;
+    uint64_t     code_len;
+    uint64_t     entry_pc;
+    uint32_t     sbpf_ver;
+    CabiCodeObj *obj;
 } CabiCodeCacheEntry;
 
 typedef struct {
-    int         occupied;
-    uint64_t    h1;
-    uint64_t    h2;
-    uint64_t    elf_len;
-    uint32_t    sbpf_ver;
-    uint64_t    entry_pc;
-    uint64_t    rodata_vaddr;
-    uint8_t    *rodata_buf;
-    uint64_t    rodata_len;
-    trjitt_fn_t fn;
+    int          occupied;
+    uint64_t     h1;
+    uint64_t     h2;
+    uint64_t     elf_len;
+    uint32_t     sbpf_ver;
+    uint64_t     entry_pc;
+    uint64_t     rodata_vaddr;
+    CabiCodeObj *obj;
 } CabiElfCacheEntry;
 
-static pthread_mutex_t g_cabi_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t *g_arena_base = NULL;
-static size_t   g_arena_cap  = 0;
-static size_t   g_arena_used = 0;
-static size_t   g_page_sz    = 4096U;
-
+static pthread_rwlock_t   g_cabi_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 static CabiCodeCacheEntry g_code_cache[CABI_CACHE_SLOTS];
 static uint32_t           g_code_cache_count = 0;
 
 static CabiElfCacheEntry  g_elf_cache[CABI_CACHE_SLOTS];
 static uint32_t           g_elf_cache_count = 0;
 
-#if defined(__linux__) && defined(__aarch64__)
-static void cabi_arm64_linux_sync_icache(void *start, size_t len) {
-    if (len == 0) return;
-    uint64_t ctr_el0 = 0;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr_el0));
-    uintptr_t dline = (uintptr_t)4U << ((ctr_el0 >> 16) & 0xFU);
-    uintptr_t iline = (uintptr_t)4U << (ctr_el0 & 0xFU);
-    if (dline == 0) dline = 64;
-    if (iline == 0) iline = 64;
-    uintptr_t beg = (uintptr_t)start;
-    uintptr_t end = beg + len;
-    for (uintptr_t addr = beg & ~(dline - 1); addr < end; addr += dline) {
-        __asm__ volatile("dc cvau, %0" :: "r"(addr) : "memory");
-    }
-    __asm__ volatile("dsb ish" ::: "memory");
-    for (uintptr_t addr = beg & ~(iline - 1); addr < end; addr += iline) {
-        __asm__ volatile("ic ivau, %0" :: "r"(addr) : "memory");
-    }
-    __asm__ volatile("dsb ish" ::: "memory");
-    __asm__ volatile("isb" ::: "memory");
-}
-#endif
-
-/* Allocate a fresh LA48-verified W^X arena chunk (caller holds `g_cabi_mu`). */
-static int cabi_alloc_arena_locked(size_t min_cap) {
-    long ps = sysconf(_SC_PAGESIZE);
-    g_page_sz = (ps > 0) ? (size_t)ps : 4096U;
-    size_t req = (min_cap > CABI_ARENA_CODE_CAP) ? min_cap : CABI_ARENA_CODE_CAP;
-    size_t cap = ((req + g_page_sz - 1U) / g_page_sz) * g_page_sz;
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
-    void *mem = mmap(NULL, cap, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-#else
-    void *mem = mmap(NULL, cap, PROT_READ | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-#endif
-    if (mem == MAP_FAILED) return 0;
-    if (!cabi_ptr_below_la48(mem, cap)) {
-        munmap(mem, cap);
-        return 0;
-    }
-    g_arena_base = (uint8_t *)mem;
-    g_arena_cap  = cap;
-    g_arena_used = 0;
-    return 1;
+static void cabi_code_obj_destroy(CabiCodeObj *obj) {
+    if (obj == NULL) return;
+    trjitt_wx_unmap(obj->map_base, obj->map_len);
+    free(obj->rodata_buf);
+    free(obj);
 }
 
-/* Install compiled native machine code into persistent W^X arena (caller holds `g_cabi_mu`).
- * Returns executable function pointer; previously installed pointers remain permanently valid
- * so concurrent threads and re-entrant CPI syscalls never race or deadlock. */
-static trjitt_fn_t cabi_arena_install_locked(const uint8_t *bytes, size_t len) {
-    if (len == 0) return NULL;
-    size_t aligned = (len + 15U) & ~(size_t)15U;
-    if (g_arena_base == NULL || aligned > g_arena_cap - g_arena_used) {
-        if (!cabi_alloc_arena_locked(aligned)) return NULL;
-    }
-    uint8_t *dst = g_arena_base + g_arena_used;
-
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
-    pthread_jit_write_protect_np(0);
-    memcpy(dst, bytes, len);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(dst, len);
-#else
-    uintptr_t p_mask = ~(uintptr_t)(g_page_sz - 1U);
-    uintptr_t p_beg = ((uintptr_t)dst) & p_mask;
-    uintptr_t p_end = (((uintptr_t)dst + len) + g_page_sz - 1U) & p_mask;
-    size_t p_len = (size_t)(p_end - p_beg);
-    if (mprotect((void *)p_beg, p_len, PROT_READ | PROT_WRITE) != 0) {
+static CabiCodeObj *cabi_code_obj_create(
+    const uint8_t *bytes, size_t len, uint8_t *rodata_buf, uint64_t rodata_len
+) {
+    void *mem = NULL;
+    size_t map_len = 0;
+    if (trjitt_wx_map_code(bytes, len, &mem, &map_len, NULL) != TRJITT_WX_OK) {
         return NULL;
     }
-    memcpy(dst, bytes, len);
-    if (mprotect((void *)p_beg, p_len, PROT_READ | PROT_EXEC) != 0) {
+    CabiCodeObj *obj = (CabiCodeObj *)malloc(sizeof(*obj));
+    if (obj == NULL) {
+        trjitt_wx_unmap(mem, map_len);
         return NULL;
     }
-#if defined(__linux__) && defined(__aarch64__)
-    cabi_arm64_linux_sync_icache(dst, len);
-#else
-    __builtin___clear_cache((char *)dst, (char *)dst + len);
-#endif
-#endif
-
-    g_arena_used += aligned;
-    return (trjitt_fn_t)dst;
+    obj->fn         = (trjitt_fn_t)mem;
+    obj->map_base   = mem;
+    obj->map_len    = map_len;
+    obj->rodata_buf = rodata_buf;
+    obj->rodata_len = rodata_len;
+    __atomic_store_n(&obj->refcnt, 1U, __ATOMIC_RELAXED);
+    return obj;
 }
+
+static inline void cabi_code_obj_retain(CabiCodeObj *obj) {
+    __atomic_fetch_add(&obj->refcnt, 1U, __ATOMIC_RELAXED);
+}
+
+static inline void cabi_code_obj_release(CabiCodeObj *obj) {
+    if (obj == NULL) return;
+    if (__atomic_sub_fetch(&obj->refcnt, 1U, __ATOMIC_ACQ_REL) == 0U) {
+        cabi_code_obj_destroy(obj);
+    }
+}
+
+static void cabi_code_cache_clear_wrlocked(void) {
+    for (uint32_t i = 0; i < CABI_CACHE_SLOTS; i++) {
+        if (g_code_cache[i].occupied) {
+            cabi_code_obj_release(g_code_cache[i].obj);
+            g_code_cache[i].occupied = 0;
+            g_code_cache[i].obj = NULL;
+        }
+    }
+    g_code_cache_count = 0;
+}
+
+static void cabi_elf_cache_clear_wrlocked(void) {
+    for (uint32_t i = 0; i < CABI_CACHE_SLOTS; i++) {
+        if (g_elf_cache[i].occupied) {
+            cabi_code_obj_release(g_elf_cache[i].obj);
+            g_elf_cache[i].occupied = 0;
+            g_elf_cache[i].obj = NULL;
+        }
+    }
+    g_elf_cache_count = 0;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+static void cabi_caches_teardown(void) {
+    pthread_rwlock_wrlock(&g_cabi_rwlock);
+    cabi_code_cache_clear_wrlocked();
+    cabi_elf_cache_clear_wrlocked();
+    pthread_rwlock_unlock(&g_cabi_rwlock);
+}
+#endif
 
 static const CabiCodeCacheEntry *cabi_code_cache_find_locked(
     uint64_t h1, uint64_t h2, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver
@@ -325,12 +360,12 @@ static const CabiCodeCacheEntry *cabi_code_cache_find_locked(
     return NULL;
 }
 
-static void cabi_code_cache_insert_locked(
-    uint64_t h1, uint64_t h2, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver, trjitt_fn_t fn
+static void cabi_code_cache_insert_wrlocked(
+    uint64_t h1, uint64_t h2, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver,
+    CabiCodeObj *obj
 ) {
     if (g_code_cache_count >= CABI_CACHE_MAX_LOAD) {
-        memset(g_code_cache, 0, sizeof(g_code_cache));
-        g_code_cache_count = 0;
+        cabi_code_cache_clear_wrlocked();
     }
     uint32_t idx = (uint32_t)(h1 ^ entry_pc ^ sbpf_ver) & CABI_CACHE_MASK;
     for (uint32_t probe = 0; probe < CABI_CACHE_SLOTS; probe++) {
@@ -342,7 +377,8 @@ static void cabi_code_cache_insert_locked(
             e->code_len = code_len;
             e->entry_pc = entry_pc;
             e->sbpf_ver = sbpf_ver;
-            e->fn       = fn;
+            e->obj      = obj;
+            cabi_code_obj_retain(obj);
             g_code_cache_count++;
             return;
         }
@@ -363,15 +399,13 @@ static const CabiElfCacheEntry *cabi_elf_cache_find_locked(
     return NULL;
 }
 
-static void cabi_elf_cache_insert_locked(
+static void cabi_elf_cache_insert_wrlocked(
     uint64_t h1, uint64_t h2, uint64_t elf_len,
     uint32_t sbpf_ver, uint64_t entry_pc, uint64_t rodata_vaddr,
-    uint8_t *rodata_buf, uint64_t rodata_len, trjitt_fn_t fn
+    CabiCodeObj *obj
 ) {
     if (g_elf_cache_count >= CABI_CACHE_MAX_LOAD) {
-        /* Retain allocated rodata slabs alive so concurrent executions never dangle. */
-        memset(g_elf_cache, 0, sizeof(g_elf_cache));
-        g_elf_cache_count = 0;
+        cabi_elf_cache_clear_wrlocked();
     }
     uint32_t idx = (uint32_t)h1 & CABI_CACHE_MASK;
     for (uint32_t probe = 0; probe < CABI_CACHE_SLOTS; probe++) {
@@ -384,9 +418,8 @@ static void cabi_elf_cache_insert_locked(
             e->sbpf_ver     = sbpf_ver;
             e->entry_pc     = entry_pc;
             e->rodata_vaddr = rodata_vaddr;
-            e->rodata_buf   = rodata_buf;
-            e->rodata_len   = rodata_len;
-            e->fn           = fn;
+            e->obj          = obj;
+            cabi_code_obj_retain(obj);
             g_elf_cache_count++;
             return;
         }
@@ -401,17 +434,80 @@ static int64_t cabi_exec_fn(
 ) {
     TrjittNativeCtx nctx;
     trjitt_from_lean_svm_ctx(&nctx, ctx, rodata_vaddr);
-    if (!cabi_ptr_below_la48(&nctx, sizeof(nctx)) ||
-        !cabi_ptr_below_la48(nctx.rodata_ptr, (size_t)nctx.rodata_len) ||
-        !cabi_ptr_below_la48(nctx.stack_ptr,  (size_t)nctx.stack_len) ||
-        !cabi_ptr_below_la48(nctx.heap_ptr,   (size_t)nctx.heap_len) ||
-        !cabi_ptr_below_la48(nctx.input_ptr,  (size_t)nctx.input_len)) {
+    if (!trjitt_wx_ptr_below_la48(&nctx, sizeof(nctx)) ||
+        !trjitt_wx_ptr_below_la48(nctx.rodata_ptr, (size_t)nctx.rodata_len) ||
+        !trjitt_wx_ptr_below_la48(nctx.stack_ptr,  (size_t)nctx.stack_len) ||
+        !trjitt_wx_ptr_below_la48(nctx.heap_ptr,   (size_t)nctx.heap_len) ||
+        !trjitt_wx_ptr_below_la48(nctx.input_ptr,  (size_t)nctx.input_len)) {
         ctx->exit_code = LEAN_SVM_EXIT_MEM_VIOLATION;
         return -10;
     }
     fn(&nctx);
     trjitt_to_lean_svm_ctx(ctx, &nctx);
     return (int64_t)ctx->exit_code;
+}
+
+/* Shared cold ELF compilation helper used by both `lean_svm_jit_run_elf` and
+ * `lean_svm_jit_compile_program`. Returns 0 and a refcnt==1 `CabiCodeObj` on success. */
+static int64_t cabi_compile_elf_to_obj(
+    const uint8_t *elf,
+    uint64_t elf_len,
+    uint32_t arch,
+    CabiCodeObj **out_obj,
+    uint32_t *out_ver,
+    uint64_t *out_entry_pc,
+    uint64_t *out_rodata_vaddr
+) {
+    if (!cabi_ensure_lean()) return -10;
+
+    lean_object *elf_ba = trjitt_mk_lean_byte_array(elf, (size_t)elf_len);
+    lean_object *res = trjitt_cabi_compile_elf(elf_ba, arch); /* consumes elf_ba */
+
+    lean_object *meta_arr = lean_ctor_get(res, 0);
+    if (lean_array_size(meta_arr) < 4U) {
+        lean_dec_ref(res);
+        return -3;
+    }
+    int64_t status = (int64_t)lean_unbox_uint64(lean_array_get_core(meta_arr, 0));
+    if (status != 0) {
+        lean_dec_ref(res);
+        return status;
+    }
+    uint32_t sbpf_ver     = (uint32_t)lean_unbox_uint64(lean_array_get_core(meta_arr, 1));
+    uint64_t entry_pc     = lean_unbox_uint64(lean_array_get_core(meta_arr, 2));
+    uint64_t rodata_vaddr = lean_unbox_uint64(lean_array_get_core(meta_arr, 3));
+
+    lean_object *inner     = lean_ctor_get(res, 1);
+    lean_object *rodata_ba = lean_ctor_get(inner, 0);
+    lean_object *native_ba = lean_ctor_get(inner, 1);
+
+    size_t ro_len = lean_sarray_size(rodata_ba);
+    uint8_t *ro_copy = NULL;
+    if (ro_len > 0) {
+        ro_copy = (uint8_t *)malloc(ro_len);
+        if (ro_copy == NULL || !trjitt_wx_ptr_below_la48(ro_copy, ro_len)) {
+            free(ro_copy);
+            lean_dec_ref(res);
+            return -10;
+        }
+        memcpy(ro_copy, lean_sarray_cptr(rodata_ba), ro_len);
+    }
+
+    const uint8_t *n_ptr = lean_sarray_cptr(native_ba);
+    size_t n_len = lean_sarray_size(native_ba);
+
+    CabiCodeObj *fresh = cabi_code_obj_create(n_ptr, n_len, ro_copy, (uint64_t)ro_len);
+    lean_dec_ref(res);
+    if (fresh == NULL) {
+        free(ro_copy);
+        return -10;
+    }
+
+    *out_obj          = fresh;
+    *out_ver          = sbpf_ver;
+    *out_entry_pc     = entry_pc;
+    *out_rodata_vaddr = rodata_vaddr;
+    return 0;
 }
 
 /* ============================================================================
@@ -438,7 +534,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_parse_elf(
     }
     if (!cabi_ensure_lean()) return -10;
 
-    lean_object *elf_ba = cabi_mk_byte_array(elf, (size_t)elf_len);
+    lean_object *elf_ba = trjitt_mk_lean_byte_array(elf, (size_t)elf_len);
     lean_object *arr = trjitt_cabi_parse_elf(elf_ba); /* consumes elf_ba */
 
     if (lean_array_size(arr) < 9U) {
@@ -470,7 +566,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_verify_sbpf(
     }
     if (!cabi_ensure_lean()) return -10;
 
-    lean_object *code_ba = cabi_mk_byte_array(code, (size_t)code_len);
+    lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
     uint64_t rc_bits = trjitt_cabi_verify_sbpf(code_ba, sbpf_ver); /* consumes code_ba */
     return (int64_t)rc_bits;
 }
@@ -484,26 +580,27 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_block(
     uint64_t out_cap
 ) {
     if (code == NULL || out_buf == NULL || code_len == 0ULL ||
-        (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
+        (code_len & 7ULL) != 0ULL || sbpf_ver > 3U || start_pc >= (code_len / 8ULL)) {
         return -1;
     }
-    uint32_t arch = cabi_host_arch();
-    if (arch == 0U) return -1;
+    uint32_t arch = trjitt_wx_host_arch();
+    if (arch == TRJITT_ARCH_UNKNOWN) return -1;
     if (!cabi_ensure_lean()) return -10;
 
-    lean_object *code_ba = cabi_mk_byte_array(code, (size_t)code_len);
+    lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
     lean_object *pair = trjitt_cabi_compile_code(code_ba, start_pc, sbpf_ver, arch); /* consumes code_ba */
 
+    /* Propagate exact negative verifier / compilation status codes (-2..-8) faithfully. */
     int64_t status = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
     if (status != 0) {
         lean_dec_ref(pair);
-        return -1;
+        return status;
     }
     lean_object *native_ba = lean_ctor_get(pair, 1);
     size_t n_len = lean_sarray_size(native_ba);
     if (n_len == 0) {
         lean_dec_ref(pair);
-        return -1;
+        return -8;
     }
     if ((uint64_t)n_len > out_cap) {
         lean_dec_ref(pair);
@@ -526,8 +623,8 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
         (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
         return -1;
     }
-    uint32_t arch = cabi_host_arch();
-    if (arch == 0U) return -10;
+    uint32_t arch = trjitt_wx_host_arch();
+    if (arch == TRJITT_ARCH_UNKNOWN) return -10;
 
     uint64_t entry_pc = ctx->next_pc;
     uint64_t rodata_vaddr = (sbpf_ver == 3U) ? 0ULL : LEAN_SVM_MM_RODATA_START;
@@ -535,19 +632,25 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
     uint64_t h1 = 0, h2 = 0;
     cabi_hash128(code, (size_t)code_len, &h1, &h2);
 
-    /* Fast path: persistent zero-alloc W^X native arena hit (ZERO Lean FFI, ZERO mmap). */
-    pthread_mutex_lock(&g_cabi_mu);
+    /* Fast path: concurrent read-locked cache lookup (ZERO mutex serialization across threads!). */
+    pthread_rwlock_rdlock(&g_cabi_rwlock);
     const CabiCodeCacheEntry *hit = cabi_code_cache_find_locked(h1, h2, code_len, entry_pc, sbpf_ver);
-    trjitt_fn_t fn = hit ? hit->fn : NULL;
-    pthread_mutex_unlock(&g_cabi_mu);
-    if (fn != NULL) {
-        return cabi_exec_fn(fn, rodata_vaddr, ctx);
+    CabiCodeObj *obj = NULL;
+    if (hit != NULL) {
+        obj = hit->obj;
+        cabi_code_obj_retain(obj);
+    }
+    pthread_rwlock_unlock(&g_cabi_rwlock);
+    if (obj != NULL) {
+        int64_t rc = cabi_exec_fn(obj->fn, rodata_vaddr, ctx);
+        cabi_code_obj_release(obj);
+        return rc;
     }
 
-    /* Cold path: verify + optimize + compile in Lean, install into persistent W^X arena. */
+    /* Cold path: verify + optimize + compile in Lean, map dedicated W^X pages, insert in cache. */
     if (!cabi_ensure_lean()) return -10;
 
-    lean_object *code_ba = cabi_mk_byte_array(code, (size_t)code_len);
+    lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
     lean_object *pair = trjitt_cabi_compile_code(code_ba, entry_pc, sbpf_ver, arch); /* consumes code_ba */
 
     int64_t status = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
@@ -559,21 +662,26 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
     const uint8_t *n_ptr = lean_sarray_cptr(native_ba);
     size_t n_len = lean_sarray_size(native_ba);
 
-    pthread_mutex_lock(&g_cabi_mu);
+    CabiCodeObj *fresh = cabi_code_obj_create(n_ptr, n_len, NULL, 0ULL);
+    lean_dec_ref(pair);
+    if (fresh == NULL) return -10;
+
+    pthread_rwlock_wrlock(&g_cabi_rwlock);
     const CabiCodeCacheEntry *existing = cabi_code_cache_find_locked(h1, h2, code_len, entry_pc, sbpf_ver);
     if (existing != NULL) {
-        fn = existing->fn;
+        obj = existing->obj;
+        cabi_code_obj_retain(obj);
+        pthread_rwlock_unlock(&g_cabi_rwlock);
+        cabi_code_obj_destroy(fresh);
     } else {
-        fn = cabi_arena_install_locked(n_ptr, n_len);
-        if (fn != NULL) {
-            cabi_code_cache_insert_locked(h1, h2, code_len, entry_pc, sbpf_ver, fn);
-        }
+        obj = fresh; /* caller retains fresh's initial refcnt == 1 */
+        cabi_code_cache_insert_wrlocked(h1, h2, code_len, entry_pc, sbpf_ver, obj);
+        pthread_rwlock_unlock(&g_cabi_rwlock);
     }
-    pthread_mutex_unlock(&g_cabi_mu);
-    lean_dec_ref(pair);
 
-    if (fn == NULL) return -10;
-    return cabi_exec_fn(fn, rodata_vaddr, ctx);
+    int64_t rc = cabi_exec_fn(obj->fn, rodata_vaddr, ctx);
+    cabi_code_obj_release(obj);
+    return rc;
 }
 
 TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
@@ -586,119 +694,154 @@ TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
     if (elf == NULL || ctx == NULL || elf_len < 64ULL) {
         return -1;
     }
-    uint32_t arch = cabi_host_arch();
-    if (arch == 0U) return -10;
+    uint32_t arch = trjitt_wx_host_arch();
+    if (arch == TRJITT_ARCH_UNKNOWN) return -10;
 
     uint64_t h1 = 0, h2 = 0;
     cabi_hash128(elf, (size_t)elf_len, &h1, &h2);
 
-    /* Fast path: persistent ELF cache hit -> sub-microsecond native arena execution! */
-    pthread_mutex_lock(&g_cabi_mu);
+    /* Fast path: concurrent read-locked cache lookup -> sub-microsecond native execution! */
+    pthread_rwlock_rdlock(&g_cabi_rwlock);
     const CabiElfCacheEntry *hit = cabi_elf_cache_find_locked(h1, h2, elf_len);
-    trjitt_fn_t fn = NULL;
-    uint8_t *ro_buf = NULL;
-    uint64_t ro_len_cached = 0;
+    CabiCodeObj *obj = NULL;
     uint64_t entry_pc_cached = 0;
     uint64_t ro_vaddr_cached = 0;
     if (hit != NULL) {
-        fn              = hit->fn;
-        ro_buf          = hit->rodata_buf;
-        ro_len_cached   = hit->rodata_len;
+        obj             = hit->obj;
         entry_pc_cached = hit->entry_pc;
         ro_vaddr_cached = hit->rodata_vaddr;
+        cabi_code_obj_retain(obj);
     }
-    pthread_mutex_unlock(&g_cabi_mu);
-    if (fn != NULL) {
-        ctx->rodata_ptr = (uint64_t)(uintptr_t)ro_buf;
-        ctx->rodata_len = ro_len_cached;
+    pthread_rwlock_unlock(&g_cabi_rwlock);
+    if (obj != NULL) {
+        ctx->rodata_ptr = (uint64_t)(uintptr_t)obj->rodata_buf;
+        ctx->rodata_len = obj->rodata_len;
         ctx->next_pc    = entry_pc_cached;
-        return cabi_exec_fn(fn, ro_vaddr_cached, ctx);
+        int64_t rc = cabi_exec_fn(obj->fn, ro_vaddr_cached, ctx);
+        cabi_code_obj_release(obj);
+        return rc;
     }
 
     /* Cold path: parse + relocate + verify + optimize + compile via Lean `Trjitt.CAbiExports`. */
-    if (!cabi_ensure_lean()) return -10;
+    CabiCodeObj *fresh = NULL;
+    uint32_t sbpf_ver = 0;
+    uint64_t entry_pc = 0;
+    uint64_t rodata_vaddr = 0;
+    int64_t status = cabi_compile_elf_to_obj(
+        elf, elf_len, arch, &fresh, &sbpf_ver, &entry_pc, &rodata_vaddr
+    );
+    if (status != 0) return status;
 
-    lean_object *elf_ba = cabi_mk_byte_array(elf, (size_t)elf_len);
-    lean_object *res = trjitt_cabi_compile_elf(elf_ba, arch); /* consumes elf_ba */
-
-    lean_object *meta_arr = lean_ctor_get(res, 0);
-    if (lean_array_size(meta_arr) < 4U) {
-        lean_dec_ref(res);
-        return -3;
-    }
-    int64_t status = (int64_t)lean_unbox_uint64(lean_array_get_core(meta_arr, 0));
-    if (status != 0) {
-        lean_dec_ref(res);
-        return status;
-    }
-    uint32_t sbpf_ver     = (uint32_t)lean_unbox_uint64(lean_array_get_core(meta_arr, 1));
-    uint64_t entry_pc     = lean_unbox_uint64(lean_array_get_core(meta_arr, 2));
-    uint64_t rodata_vaddr = lean_unbox_uint64(lean_array_get_core(meta_arr, 3));
-
-    lean_object *inner     = lean_ctor_get(res, 1);
-    lean_object *rodata_ba = lean_ctor_get(inner, 0);
-    lean_object *native_ba = lean_ctor_get(inner, 1);
-
-    size_t ro_len = lean_sarray_size(rodata_ba);
-    uint8_t *ro_copy = NULL;
-    if (ro_len > 0) {
-        ro_copy = (uint8_t *)malloc(ro_len);
-        if (ro_copy == NULL || !cabi_ptr_below_la48(ro_copy, ro_len)) {
-            free(ro_copy);
-            lean_dec_ref(res);
-            return -10;
-        }
-        memcpy(ro_copy, lean_sarray_cptr(rodata_ba), ro_len);
-    }
-
-    const uint8_t *n_ptr = lean_sarray_cptr(native_ba);
-    size_t n_len = lean_sarray_size(native_ba);
-
-    pthread_mutex_lock(&g_cabi_mu);
+    pthread_rwlock_wrlock(&g_cabi_rwlock);
     const CabiElfCacheEntry *existing = cabi_elf_cache_find_locked(h1, h2, elf_len);
     if (existing != NULL) {
-        free(ro_copy);
-        fn              = existing->fn;
-        ro_buf          = existing->rodata_buf;
-        ro_len_cached   = existing->rodata_len;
+        obj             = existing->obj;
         entry_pc_cached = existing->entry_pc;
         ro_vaddr_cached = existing->rodata_vaddr;
+        cabi_code_obj_retain(obj);
+        pthread_rwlock_unlock(&g_cabi_rwlock);
+        cabi_code_obj_destroy(fresh);
     } else {
-        fn = cabi_arena_install_locked(n_ptr, n_len);
-        if (fn != NULL) {
-            cabi_elf_cache_insert_locked(
-                h1, h2, elf_len, sbpf_ver, entry_pc, rodata_vaddr,
-                ro_copy, (uint64_t)ro_len, fn
-            );
-            ro_buf          = ro_copy;
-            ro_len_cached   = (uint64_t)ro_len;
-            entry_pc_cached = entry_pc;
-            ro_vaddr_cached = rodata_vaddr;
-        } else {
-            free(ro_copy);
-        }
+        obj             = fresh; /* caller retains fresh's initial refcnt == 1 */
+        entry_pc_cached = entry_pc;
+        ro_vaddr_cached = rodata_vaddr;
+        cabi_elf_cache_insert_wrlocked(
+            h1, h2, elf_len, sbpf_ver, entry_pc, rodata_vaddr, obj
+        );
+        pthread_rwlock_unlock(&g_cabi_rwlock);
     }
-    pthread_mutex_unlock(&g_cabi_mu);
-    lean_dec_ref(res);
 
-    if (fn == NULL) return -10;
-    ctx->rodata_ptr = (uint64_t)(uintptr_t)ro_buf;
-    ctx->rodata_len = ro_len_cached;
+    ctx->rodata_ptr = (uint64_t)(uintptr_t)obj->rodata_buf;
+    ctx->rodata_len = obj->rodata_len;
     ctx->next_pc    = entry_pc_cached;
-    return cabi_exec_fn(fn, ro_vaddr_cached, ctx);
+    int64_t rc = cabi_exec_fn(obj->fn, ro_vaddr_cached, ctx);
+    cabi_code_obj_release(obj);
+    return rc;
+}
+
+/* ============================================================================
+ * Compiled-Program Handle C ABI: zero-hash, lock-free O(1) warm execution
+ * ============================================================================ */
+
+struct LeanSvmCompiledProgram {
+    CabiCodeObj *obj;
+    uint32_t     sbpf_ver;
+    uint64_t     entry_pc;
+    uint64_t     rodata_vaddr;
+};
+
+TRJITT_CABI_API int64_t lean_svm_jit_compile_program(
+    const uint8_t *elf,
+    uint64_t elf_len,
+    LeanSvmCompiledProgram **out_prog
+) {
+    if (out_prog != NULL) *out_prog = NULL;
+    if (elf == NULL || out_prog == NULL || elf_len < 64ULL) {
+        return -1;
+    }
+    uint32_t arch = trjitt_wx_host_arch();
+    if (arch == TRJITT_ARCH_UNKNOWN) return -10;
+
+    CabiCodeObj *obj = NULL;
+    uint32_t sbpf_ver = 0;
+    uint64_t entry_pc = 0;
+    uint64_t rodata_vaddr = 0;
+    int64_t status = cabi_compile_elf_to_obj(
+        elf, elf_len, arch, &obj, &sbpf_ver, &entry_pc, &rodata_vaddr
+    );
+    if (status != 0) return status;
+
+    LeanSvmCompiledProgram *prog = (LeanSvmCompiledProgram *)malloc(sizeof(*prog));
+    if (prog == NULL) {
+        cabi_code_obj_release(obj);
+        return -10;
+    }
+    prog->obj          = obj;
+    prog->sbpf_ver     = sbpf_ver;
+    prog->entry_pc     = entry_pc;
+    prog->rodata_vaddr = rodata_vaddr;
+    *out_prog = prog;
+    return 0;
+}
+
+TRJITT_CABI_API int64_t lean_svm_jit_exec_program(
+    const LeanSvmCompiledProgram *prog,
+    LeanSvmJitContext *ctx
+) {
+    if (prog == NULL || prog->obj == NULL || ctx == NULL) {
+        return -1;
+    }
+    ctx->rodata_ptr = (uint64_t)(uintptr_t)prog->obj->rodata_buf;
+    ctx->rodata_len = prog->obj->rodata_len;
+    ctx->next_pc    = prog->entry_pc;
+    return cabi_exec_fn(prog->obj->fn, prog->rodata_vaddr, ctx);
+}
+
+TRJITT_CABI_API void lean_svm_jit_free_program(LeanSvmCompiledProgram *prog) {
+    if (prog == NULL) return;
+    cabi_code_obj_release(prog->obj);
+    free(prog);
 }
 
 /* ============================================================================
  * Exports 7..10: Drop-in `mmap`-backed LiteSVM Runtime C ABI
+ *
+ * Full 64-frame Agave stack backing (`256 KiB` for v1..v3; `512 KiB` when v0
+ * 4 KiB frame guard gaps apply) and version-aware `r10` initialization so:
+ * - Call depths 1..64 never fault on stack overflow;
+ * - v1..v2 (`manualStackFrameBump`) start `r10` at top-of-stack (`+ stack_len`)
+ *   so dynamic `add64 r10, -frameSize` (> 4096 B frames included) never underflows!
  * ============================================================================ */
 
-#define LITESVM_STACK_OFF  0x01000ULL
-#define LITESVM_STACK_LEN  0x10000ULL
-#define LITESVM_HEAP_OFF   0x11000ULL
-#define LITESVM_HEAP_LEN   0x08000ULL
-#define LITESVM_INPUT_OFF  0x19000ULL
-#define LITESVM_INPUT_LEN  0x10000ULL
-#define LITESVM_MMAP_SIZE  0x29000ULL
+#define LITESVM_STACK_OFF      0x01000ULL
+#define LITESVM_STACK_LEN_64   0x40000ULL /* 256 KiB = 64 * 4 KiB frames (v1..v3) */
+#define LITESVM_STACK_LEN_V0   0x80000ULL /* 512 KiB = 64 * 8 KiB gapped frames (v0) */
+#define LITESVM_STACK_CAP      LITESVM_STACK_LEN_V0
+#define LITESVM_HEAP_OFF       (LITESVM_STACK_OFF + LITESVM_STACK_CAP) /* 0x81000 */
+#define LITESVM_HEAP_LEN       0x08000ULL /* 32 KiB */
+#define LITESVM_INPUT_OFF      (LITESVM_HEAP_OFF + LITESVM_HEAP_LEN)   /* 0x89000 */
+#define LITESVM_INPUT_LEN      0x10000ULL /* 64 KiB */
+#define LITESVM_MMAP_SIZE      (LITESVM_INPUT_OFF + LITESVM_INPUT_LEN) /* 0x99000 */
 
 struct LiteSvmInstance {
     LeanSvmJitContext ctx; /* offset 0: `litesvm_context(vm) == (LeanSvmJitContext *)vm` */
@@ -711,7 +854,7 @@ TRJITT_CABI_API LiteSvmInstance *litesvm_new(void) {
     void *mem = mmap(NULL, (size_t)LITESVM_MMAP_SIZE, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) return NULL;
-    if (!cabi_ptr_below_la48(mem, (size_t)LITESVM_MMAP_SIZE)) {
+    if (!trjitt_wx_ptr_below_la48(mem, (size_t)LITESVM_MMAP_SIZE)) {
         munmap(mem, (size_t)LITESVM_MMAP_SIZE);
         return NULL;
     }
@@ -719,7 +862,7 @@ TRJITT_CABI_API LiteSvmInstance *litesvm_new(void) {
     LiteSvmInstance *vm = (LiteSvmInstance *)mem;
     memset(&vm->ctx, 0, sizeof(vm->ctx));
     vm->ctx.stack_ptr    = (uint64_t)(uintptr_t)(base + LITESVM_STACK_OFF);
-    vm->ctx.stack_len    = LITESVM_STACK_LEN;
+    vm->ctx.stack_len    = LITESVM_STACK_LEN_64;
     vm->ctx.heap_ptr     = (uint64_t)(uintptr_t)(base + LITESVM_HEAP_OFF);
     vm->ctx.heap_len     = LITESVM_HEAP_LEN;
     vm->ctx.input_ptr    = (uint64_t)(uintptr_t)(base + LITESVM_INPUT_OFF);
@@ -748,7 +891,29 @@ TRJITT_CABI_API int64_t litesvm_execute_elf(
 ) {
     if (vm == NULL || elf == NULL) return -1;
 
+    /* Inspect ELF64 `e_flags` (offset 48) for version-accurate stack sizing and `r10`. */
+    uint32_t sbpf_ver = 3U;
+    if (elf_len >= 64ULL) {
+        uint32_t ef = 0;
+        memcpy(&ef, elf + 48, sizeof(ef));
+        if (ef <= 3U) sbpf_ver = ef;
+    }
+
     LeanSvmJitContext *ctx = &vm->ctx;
+    uint64_t default_stack_ptr = (uint64_t)(uintptr_t)((uint8_t *)vm + LITESVM_STACK_OFF);
+    if (ctx->stack_ptr == default_stack_ptr) {
+        ctx->stack_len = (sbpf_ver == 0U) ? LITESVM_STACK_LEN_V0 : LITESVM_STACK_LEN_64;
+    }
+
+    uint64_t init_r10;
+    if (sbpf_ver == 1U || sbpf_ver == 2U) {
+        /* sBPF v1..v2 use `manualStackFrameBump` (downward `add64 r10, -frameSize`). */
+        init_r10 = LEAN_SVM_MM_STACK_START + ctx->stack_len;
+    } else {
+        /* sBPF v0 & v3 use fixed 4 KiB frames starting at `MM_STACK_START + 4096`. */
+        init_r10 = LEAN_SVM_MM_STACK_START + 4096ULL;
+    }
+
     ctx->regs[0]      = 0ULL;
     ctx->regs[1]      = LEAN_SVM_MM_INPUT_START;
     ctx->regs[2]      = 0ULL;
@@ -759,14 +924,14 @@ TRJITT_CABI_API int64_t litesvm_execute_elf(
     ctx->regs[7]      = 0ULL;
     ctx->regs[8]      = 0ULL;
     ctx->regs[9]      = 0ULL;
-    ctx->regs[10]     = LEAN_SVM_MM_STACK_START + 4096ULL;
+    ctx->regs[10]     = init_r10;
     ctx->cu_remaining = cu_limit;
     ctx->exit_code    = 0U;
     ctx->syscall_id   = 0U;
     ctx->next_pc      = 0ULL;
     ctx->call_depth   = 0ULL;
 
-    int64_t rc = lean_svm_jit_run_elf(elf, elf_len, LEAN_SVM_MODE_ON_THE_FLY, ctx);
+    int64_t rc = lean_svm_jit_run_elf(elf, elf_len, LEAN_SVM_MODE_EAGER, ctx);
     if (out_r0 != NULL) {
         *out_r0 = ctx->regs[0];
     }
@@ -779,64 +944,67 @@ TRJITT_CABI_API int64_t litesvm_execute_elf(
  * ============================================================================ */
 
 struct TrjittHostProgram {
-    trjitt_fn_t fn;
-    void       *map_base;
-    size_t      map_len;
-    uint64_t    code_len;
+    trjitt_fn_t  fn;
+    void        *map_base;
+    size_t       map_len;
+    uint64_t     code_len;
+    lean_object *sem_prog;
+    uint8_t      is_semantics;
 };
 
 TRJITT_CABI_API uint64_t trjitt_host_ctx_size(void) {
     return (uint64_t)sizeof(TrjittNativeCtx);
 }
 
-/* Map `len` bytes of native code into a fresh LA48 W^X mapping; NULL on failure. */
-static void *cabi_host_map_code(const uint8_t *bytes, size_t len, size_t *out_map_len) {
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t page = (ps > 0) ? (size_t)ps : 4096U;
-    size_t map_len = ((len + page - 1U) / page) * page;
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
-    void *mem = mmap(NULL, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) return NULL;
-    if (!cabi_ptr_below_la48(mem, map_len)) { munmap(mem, map_len); return NULL; }
-    pthread_jit_write_protect_np(0);
-    memcpy(mem, bytes, len);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(mem, len);
+static lean_obj_res cabi_mk_u32_le_byte_array(const uint32_t *vals, uint64_t count) {
+    if (count == 0ULL) {
+        return lean_alloc_sarray(1, 0, 0);
+    }
+    size_t nbytes = (size_t)count * 4U;
+    lean_object *ba = lean_alloc_sarray(1, nbytes, nbytes);
+    uint8_t *dst = lean_sarray_cptr(ba);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    for (uint64_t i = 0ULL; i < count; i++) {
+        uint32_t v = vals[i];
+        dst[i * 4ULL + 0ULL] = (uint8_t)(v & 0xFFU);
+        dst[i * 4ULL + 1ULL] = (uint8_t)((v >> 8) & 0xFFU);
+        dst[i * 4ULL + 2ULL] = (uint8_t)((v >> 16) & 0xFFU);
+        dst[i * 4ULL + 3ULL] = (uint8_t)((v >> 24) & 0xFFU);
+    }
 #else
-    void *mem = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) return NULL;
-    if (!cabi_ptr_below_la48(mem, map_len)) { munmap(mem, map_len); return NULL; }
-    memcpy(mem, bytes, len);
-    if (mprotect(mem, map_len, PROT_READ | PROT_EXEC) != 0) { munmap(mem, map_len); return NULL; }
-#if defined(__linux__) && defined(__aarch64__)
-    cabi_arm64_linux_sync_icache(mem, len);
-#else
-    __builtin___clear_cache((char *)mem, (char *)mem + len);
+    memcpy(dst, vals, nbytes);
 #endif
-#endif
-    *out_map_len = map_len;
-    return mem;
+    return ba;
 }
 
-TRJITT_CABI_API int64_t trjitt_host_compile(
-    const uint8_t *code,
-    uint64_t code_len,
-    uint64_t entry_pc,
-    uint32_t sbpf_ver,
-    TrjittHostProgram **out
-) {
-    if (out != NULL) *out = NULL;
-    if (code == NULL || out == NULL || code_len == 0ULL ||
-        (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
-        return -1;
+static int64_t cabi_finish_sem_prepare(lean_object *pair, TrjittHostProgram **out) {
+    int64_t status = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
+    if (status != 0) {
+        lean_dec_ref(pair);
+        return status;
     }
-    uint32_t arch = cabi_host_arch();
-    if (arch == 0U) return -1;
-    if (!cabi_ensure_lean()) return -10;
+    lean_object *vprog = lean_ctor_get(pair, 1);
+    lean_inc_ref(vprog);
+    lean_dec_ref(pair);
+    /* `TrjittHostProgram` may be shared concurrently across threads (`Send + Sync`). */
+    lean_mark_mt(vprog);
 
-    lean_object *code_ba = cabi_mk_byte_array(code, (size_t)code_len);
-    lean_object *pair = trjitt_cabi_compile_code(code_ba, entry_pc, sbpf_ver, arch); /* consumes code_ba */
+    TrjittHostProgram *prog = (TrjittHostProgram *)malloc(sizeof(*prog));
+    if (prog == NULL) {
+        lean_dec_ref(vprog);
+        return -10;
+    }
+    prog->fn           = NULL;
+    prog->map_base     = NULL;
+    prog->map_len      = 0U;
+    prog->code_len     = 0ULL;
+    prog->sem_prog     = vprog;
+    prog->is_semantics = 1U;
+    *out = prog;
+    return 0;
+}
+
+static int64_t cabi_finish_host_compile(lean_object *pair, TrjittHostProgram **out) {
     int64_t status = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
     if (status != 0) {
         lean_dec_ref(pair);
@@ -848,44 +1016,209 @@ TRJITT_CABI_API int64_t trjitt_host_compile(
         lean_dec_ref(pair);
         return -8;
     }
+    void *mem = NULL;
     size_t map_len = 0;
-    void *mem = cabi_host_map_code(lean_sarray_cptr(native_ba), n_len, &map_len);
+    int map_rc = trjitt_wx_map_code(lean_sarray_cptr(native_ba), n_len, &mem, &map_len, NULL);
     lean_dec_ref(pair);
-    if (mem == NULL) return -10;
+    if (map_rc != TRJITT_WX_OK) return -10;
 
     TrjittHostProgram *prog = (TrjittHostProgram *)malloc(sizeof(*prog));
     if (prog == NULL) {
-        munmap(mem, map_len);
+        trjitt_wx_unmap(mem, map_len);
         return -10;
     }
-    prog->fn = (trjitt_fn_t)mem;
-    prog->map_base = mem;
-    prog->map_len = map_len;
-    prog->code_len = (uint64_t)n_len;
+    prog->fn           = (trjitt_fn_t)mem;
+    prog->map_base     = mem;
+    prog->map_len      = map_len;
+    prog->code_len     = (uint64_t)n_len;
+    prog->sem_prog     = NULL;
+    prog->is_semantics = 0U;
     *out = prog;
     return 0;
+}
+
+TRJITT_CABI_API int64_t trjitt_host_compile_with_config(
+    const uint8_t *code,
+    uint64_t code_len,
+    uint64_t entry_pc,
+    uint32_t sbpf_ver,
+    const TrjittHostConfig *cfg,
+    TrjittHostProgram **out
+) {
+    if (cfg != NULL && (cfg->flags & TRJITT_HOST_FLAG_EXEC_SEMANTICS) != 0U) {
+        return trjitt_host_compile_with_registries(
+            code, code_len, entry_pc, sbpf_ver, cfg, NULL, 0ULL, NULL, 0ULL, out
+        );
+    }
+    if (out != NULL) *out = NULL;
+    if (code == NULL || out == NULL || code_len == 0ULL ||
+        (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
+        return -1;
+    }
+    uint32_t arch = trjitt_wx_host_arch();
+    if (arch == TRJITT_ARCH_UNKNOWN) return -1;
+    if (!cabi_ensure_lean()) return -10;
+
+    lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
+    lean_object *pair = NULL;
+    if (cfg != NULL) {
+        uint64_t text_vaddr = cfg->text_vaddr;
+        uint32_t max_call_depth = cfg->max_call_depth;
+        uint32_t stack_frame_size = cfg->stack_frame_size ? cfg->stack_frame_size : 4096U;
+        uint8_t  enable_gaps = cfg->enable_stack_frame_gaps ? 1U : 0U;
+        pair = trjitt_cabi_compile_code_with_config(
+            code_ba, entry_pc, sbpf_ver, arch,
+            text_vaddr, max_call_depth, stack_frame_size, enable_gaps
+        ); /* consumes code_ba */
+    } else {
+        pair = trjitt_cabi_compile_code(code_ba, entry_pc, sbpf_ver, arch); /* consumes code_ba */
+    }
+    return cabi_finish_host_compile(pair, out);
+}
+
+TRJITT_CABI_API int64_t trjitt_host_compile_with_registries(
+    const uint8_t *code,
+    uint64_t code_len,
+    uint64_t entry_pc,
+    uint32_t sbpf_ver,
+    const TrjittHostConfig *cfg,
+    const uint32_t *syscall_keys,
+    uint64_t syscall_keys_count,
+    const uint32_t *func_keys_and_pcs,
+    uint64_t func_pairs_count,
+    TrjittHostProgram **out
+) {
+    if (out != NULL) *out = NULL;
+    if (code == NULL || out == NULL || code_len == 0ULL ||
+        (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
+        return -1;
+    }
+    if (syscall_keys_count > 0ULL &&
+        (syscall_keys == NULL || syscall_keys_count > (uint64_t)(SIZE_MAX / 4U))) {
+        return -1;
+    }
+    if (func_pairs_count > 0ULL &&
+        (func_keys_and_pcs == NULL || func_pairs_count > (uint64_t)(SIZE_MAX / 8U))) {
+        return -1;
+    }
+    int is_sem = (cfg != NULL && (cfg->flags & TRJITT_HOST_FLAG_EXEC_SEMANTICS) != 0U);
+    uint32_t arch = trjitt_wx_host_arch();
+    if (!is_sem && arch == TRJITT_ARCH_UNKNOWN) return -1;
+    if (!cabi_ensure_lean()) return -10;
+
+    uint64_t text_vaddr = (cfg != NULL) ? cfg->text_vaddr
+                                        : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
+    uint32_t max_call_depth = (cfg != NULL) ? cfg->max_call_depth : 64U;
+    uint32_t stack_frame_size = (cfg != NULL && cfg->stack_frame_size != 0U)
+                                    ? cfg->stack_frame_size : 4096U;
+    uint8_t  enable_gaps = (cfg != NULL && cfg->enable_stack_frame_gaps != 0U) ? 1U : 0U;
+
+    lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
+    lean_object *sys_ba  = cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count);
+    lean_object *func_ba = cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL);
+    if (is_sem) {
+        lean_object *pair = trjitt_cabi_sem_prepare(
+            code_ba, entry_pc, sbpf_ver,
+            text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
+            sys_ba, func_ba
+        ); /* consumes code_ba, sys_ba, func_ba */
+        return cabi_finish_sem_prepare(pair, out);
+    }
+    lean_object *pair = trjitt_cabi_compile_code_with_registries(
+        code_ba, entry_pc, sbpf_ver, arch,
+        text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
+        sys_ba, func_ba
+    ); /* consumes code_ba, sys_ba, func_ba */
+    return cabi_finish_host_compile(pair, out);
+}
+
+TRJITT_CABI_API int64_t trjitt_host_compile(
+    const uint8_t *code,
+    uint64_t code_len,
+    uint64_t entry_pc,
+    uint32_t sbpf_ver,
+    TrjittHostProgram **out
+) {
+    return trjitt_host_compile_with_config(code, code_len, entry_pc, sbpf_ver, NULL, out);
 }
 
 TRJITT_CABI_API uint64_t trjitt_host_code_len(const TrjittHostProgram *prog) {
     return prog ? prog->code_len : 0ULL;
 }
 
-TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
-    if (prog == NULL || ctx == NULL) return -1;
-    if (!cabi_ptr_below_la48(ctx, sizeof(*ctx)) ||
-        !cabi_ptr_below_la48(ctx->rodata_ptr, (size_t)ctx->rodata_len) ||
-        !cabi_ptr_below_la48(ctx->stack_ptr,  (size_t)ctx->stack_len) ||
-        !cabi_ptr_below_la48(ctx->heap_ptr,   (size_t)ctx->heap_len) ||
-        !cabi_ptr_below_la48(ctx->input_ptr,  (size_t)ctx->input_len)) {
+TRJITT_CABI_API const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog) {
+    return prog ? (const uint8_t *)prog->map_base : NULL;
+}
+
+TRJITT_CABI_API int64_t trjitt_host_exec_semantics(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
+    if (prog == NULL || ctx == NULL || !prog->is_semantics || prog->sem_prog == NULL) {
+        return -1;
+    }
+    if (ctx->ext_regions_count > 0ULL &&
+        (ctx->ext_regions_ptr == NULL ||
+         ctx->ext_regions_count > (uint64_t)(SIZE_MAX / sizeof(TrjittExtRegion)))) {
         return -10;
     }
-    ctx->exit_code = 0U;
+    ctx->exit_code   = 0U;
+    ctx->fault_vaddr = 0ULL;
+    ctx->fault_len   = 0U;
+    ctx->fault_kind  = TRJITT_FAULT_NONE;
+    lean_inc_ref(prog->sem_prog);
+    lean_object *io_res = trjitt_cabi_sem_exec(prog->sem_prog, (uint64_t)(uintptr_t)ctx);
+    if (!lean_io_result_is_ok(io_res)) {
+        lean_dec_ref(io_res);
+        return -10;
+    }
+    uint64_t ec = lean_unbox_uint64(lean_io_result_get_value(io_res));
+    lean_dec_ref(io_res);
+    return (int64_t)ec;
+}
+
+TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
+    if (prog == NULL || ctx == NULL) return -1;
+    if (prog->is_semantics) {
+        return trjitt_host_exec_semantics(prog, ctx);
+    }
+    if (!trjitt_wx_ptr_below_la48(ctx, sizeof(*ctx)) ||
+        !trjitt_wx_ptr_below_la48(ctx->rodata_ptr, (size_t)ctx->rodata_len) ||
+        !trjitt_wx_ptr_below_la48(ctx->stack_ptr,  (size_t)ctx->stack_len) ||
+        !trjitt_wx_ptr_below_la48(ctx->heap_ptr,   (size_t)ctx->heap_len) ||
+        !trjitt_wx_ptr_below_la48(ctx->input_ptr,  (size_t)ctx->input_len)) {
+        return -10;
+    }
+    if (ctx->ext_regions_count > 0ULL) {
+        if (ctx->ext_regions_ptr == NULL ||
+            ctx->ext_regions_count > (uint64_t)(SIZE_MAX / sizeof(TrjittExtRegion))) {
+            return -10;
+        }
+        size_t table_bytes = (size_t)ctx->ext_regions_count * sizeof(TrjittExtRegion);
+        if (!trjitt_wx_ptr_below_la48(ctx->ext_regions_ptr, table_bytes)) {
+            return -10;
+        }
+        for (uint64_t i = 0; i < ctx->ext_regions_count; i++) {
+            const TrjittExtRegion *r = &ctx->ext_regions_ptr[i];
+            if (!trjitt_wx_ptr_below_la48(r->host_ptr, (size_t)r->len)) {
+                return -10;
+            }
+        }
+    }
+    ctx->exit_code   = 0U;
+    ctx->fault_vaddr = 0ULL;
+    ctx->fault_len   = 0U;
+    ctx->fault_kind  = TRJITT_FAULT_NONE;
     prog->fn(ctx);
     return (int64_t)ctx->exit_code;
 }
 
 TRJITT_CABI_API void trjitt_host_free(TrjittHostProgram *prog) {
     if (prog == NULL) return;
-    munmap(prog->map_base, prog->map_len);
+    if (prog->is_semantics) {
+        if (prog->sem_prog != NULL) {
+            lean_dec_ref(prog->sem_prog);
+        }
+        free(prog);
+        return;
+    }
+    trjitt_wx_unmap(prog->map_base, prog->map_len);
     free(prog);
 }

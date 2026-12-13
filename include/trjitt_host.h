@@ -31,10 +31,55 @@ extern "C" {
 #define TRJITT_HOST_EXIT_OVERRUN         6U
 #define TRJITT_HOST_EXIT_SYSCALL_ABORT   7U
 
+/* Fine-grained fault classification written to `TrjittNativeCtx.fault_kind` on halt
+ * (zeroed before every execution; matches `Trjitt.Sbpf.VmState.faultKind`). */
+#define TRJITT_FAULT_NONE                0U
+#define TRJITT_FAULT_LOAD_AV             1U
+#define TRJITT_FAULT_STORE_AV            2U
+#define TRJITT_FAULT_STACK_GAP_AV        3U
+#define TRJITT_FAULT_DIV_BY_ZERO         4U
+#define TRJITT_FAULT_DIV_OVERFLOW        5U
+#define TRJITT_FAULT_UNSUPPORTED_INSN    6U
+
+/* Bit flags for `TrjittExtRegion.flags`. */
+#define TRJITT_EXT_REGION_WRITABLE       (1U << 0)
+#define TRJITT_EXT_REGION_COW            (1U << 1)
+
+/* Optional multi-region descriptor (`0x20` = 32 bytes) for hosts with non-contiguous
+ * subregions (`direct_mapping` / copy-on-write account regions). */
+typedef struct TrjittExtRegion {
+    uint64_t vm_addr;        /* 0x00: guest virtual base address */
+    uint64_t len;            /* 0x08: byte length of this subregion */
+    uint8_t *host_ptr;       /* 0x10: host backing pointer (LA48-checked) */
+    uint32_t flags;          /* 0x18: TRJITT_EXT_REGION_* bitmask */
+    uint32_t region_index;   /* 0x1C: host memory-region index for COW callbacks */
+} TrjittExtRegion;
+
+/* Bit flags for `TrjittHostConfig.flags`. */
+#define TRJITT_HOST_FLAG_EXEC_SEMANTICS  (1U << 0)
+
+/* Compilation / runtime configuration mirroring `Trjitt.Sbpf.AgaveConfig` (`0x20` = 32 bytes).
+ * When passed as `cfg != NULL` to `trjitt_host_compile_with_config`, `text_vaddr`,
+ * `max_call_depth` (including 0!), and `enable_stack_frame_gaps` are honored verbatim, while
+ * `stack_frame_size == 0` selects the default 4096 bytes. Passing `cfg == NULL` selects
+ * standard version defaults (`0x100000000` v0..v2 / `0` v3, depth 64, 4096 B frames, no gaps).
+ * Setting `TRJITT_HOST_FLAG_EXEC_SEMANTICS` in `flags` skips native codegen and prepares the
+ * verified program for direct execution via formal Lean `Trjitt.Sbpf.runFuel`. */
+typedef struct TrjittHostConfig {
+    uint64_t text_vaddr;               /* 0x00: guest virtual base of `.text` (may be 0 for v3) */
+    uint32_t max_call_depth;           /* 0x08: max call frames (0 is valid: immediately exceeds) */
+    uint32_t stack_frame_size;         /* 0x0C: 0 => 4096 */
+    uint32_t enable_stack_frame_gaps;  /* 0x10: non-zero => v0 4 KiB frame guard gaps */
+    uint32_t flags;                    /* 0x14: TRJITT_HOST_FLAG_* bitmask (0 for native JIT) */
+    uint64_t reserved;                 /* 0x18: reserved (must be 0) */
+} TrjittHostConfig;
+
 typedef struct TrjittNativeCtx TrjittNativeCtx;
 typedef int64_t (*trjitt_host_syscall_cb_t)(TrjittNativeCtx *);
 
-/* `0xF8` = 248 bytes; byte-identical to `struct TrjittNativeCtx` in `ffi/trjitt_ffi.c`.
+/* `0x118` = 280 bytes; canonical single-source layout shared by `ffi/trjitt_ffi.c`,
+ * `ffi/lean_svm_jit_cabi.c`, `Trjitt/SvmSyscalls.lean`, and host embeddings.
+ * Offsets `0x00..0xF0` are ABI-frozen across revisions.
  * A syscall callback reads `syscall_id`, `regs`, `cu`; it may rewrite `regs` and `cu`;
  * it stops execution by writing a non-zero `exit_code` (native code then exits with it). */
 struct TrjittNativeCtx {
@@ -63,30 +108,72 @@ struct TrjittNativeCtx {
     uint64_t heap_wlen;                         /* 0xE0 */
     uint8_t *input_wptr;                        /* 0xE8 */
     uint64_t input_wlen;                        /* 0xF0 */
+    /* Extended fault details written on fault (zeroed on entry): */
+    uint64_t fault_vaddr;                       /* 0xF8 */
+    uint32_t fault_len;                         /* 0x100 */
+    uint32_t fault_kind;                        /* 0x104 (`TRJITT_FAULT_*`) */
+    /* Optional multi-region `direct_mapping` / COW table (NULL / 0 when unused): */
+    const TrjittExtRegion *ext_regions_ptr;     /* 0x108 */
+    uint64_t ext_regions_count;                 /* 0x110 */
 };
 
 /* Opaque compiled program. */
 typedef struct TrjittHostProgram TrjittHostProgram;
 
-/* Returns `sizeof(TrjittNativeCtx)` (`0xF8`) for host-side layout checks. */
+/* Returns `sizeof(TrjittNativeCtx)` (`0x118`) for host-side layout checks. */
 uint64_t trjitt_host_ctx_size(void);
 
 /* Verify + optimize + compile `code` (`code_len` bytes, multiple of 8) entered at `entry_pc`
- * for sBPF version `sbpf_ver` (0..3) to host-native code.
+ * for sBPF version `sbpf_ver` (0..3) to host-native code using standard defaults.
  * Returns 0 and stores the program in `*out`, or a negative status:
  *   -1 bad arguments / unsupported host, -2..-7 verifier rejection (`lean_svm_jit_verify_sbpf`
  *   codes), -8 empty native output, -10 runtime / mapping failure. */
 int64_t trjitt_host_compile(const uint8_t *code, uint64_t code_len, uint64_t entry_pc,
                             uint32_t sbpf_ver, TrjittHostProgram **out);
 
+/* Verify + optimize + compile `code` with explicit `TrjittHostConfig` parameters
+ * (`cfg == NULL` selects standard defaults). */
+int64_t trjitt_host_compile_with_config(const uint8_t *code, uint64_t code_len,
+                                        uint64_t entry_pc, uint32_t sbpf_ver,
+                                        const TrjittHostConfig *cfg,
+                                        TrjittHostProgram **out);
+
+/* Verify + optimize + compile raw un-mutated `code` with explicit `TrjittHostConfig`
+ * parameters and flat v0..v2 dual-registry tables resolved inside verified Lean
+ * (`Trjitt.LegacyRegistry.resolveLegacyCalls`):
+ *   - `syscall_keys`: `syscall_keys_count` x `uint32_t` registered loader syscall keys
+ *     (may be NULL when `syscall_keys_count == 0`);
+ *   - `func_keys_and_pcs`: `func_pairs_count` x (`uint32_t` key, `uint32_t` target_pc) pairs
+ *     from the executable's function registry (may be NULL when `func_pairs_count == 0`).
+ * For sBPF v3 (`sbpf_ver == 3`), the registry tables are ignored and `code` is untouched.
+ * `cfg == NULL` selects standard defaults. */
+int64_t trjitt_host_compile_with_registries(const uint8_t *code, uint64_t code_len,
+                                            uint64_t entry_pc, uint32_t sbpf_ver,
+                                            const TrjittHostConfig *cfg,
+                                            const uint32_t *syscall_keys,
+                                            uint64_t syscall_keys_count,
+                                            const uint32_t *func_keys_and_pcs,
+                                            uint64_t func_pairs_count,
+                                            TrjittHostProgram **out);
+
 /* Native code size in bytes. */
 uint64_t trjitt_host_code_len(const TrjittHostProgram *prog);
 
-/* Run `prog` on `ctx` until the native code returns. Returns `ctx->exit_code`, or -10 when a
- * region or the context lies outside the canonical 47-bit user range the code is proved for. */
+/* Read-only pointer to the mapped native machine code bytes (`trjitt_host_code_len(prog)` bytes),
+ * valid until `trjitt_host_free(prog)` is called. Returns NULL when `prog == NULL`. */
+const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog);
+
+/* Run `prog` on `ctx` until execution halts (native machine code, or formal Lean `Sbpf.runFuel`
+ * when compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`). Returns `ctx->exit_code`, or -10 when a
+ * region or the context lies outside the canonical 47-bit user range the native code is proved for. */
 int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx);
 
-/* Release the program's code mapping. */
+/* Explicitly execute `prog` (compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`) directly through
+ * formal Lean `Trjitt.Sbpf.runFuel`. Returns `ctx->exit_code`, or -1 if `prog` is not in
+ * semantics mode. */
+int64_t trjitt_host_exec_semantics(const TrjittHostProgram *prog, TrjittNativeCtx *ctx);
+
+/* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);
 
 #ifdef __cplusplus

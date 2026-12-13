@@ -216,7 +216,8 @@ def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError 
   | 0x18 =>
     if ver.disableLddw then throw (.invalidOpcode pc opc)
     let some w2 := readRawWord text (pc + 1) | throw (.truncatedLddw pc)
-    if w2.opc != 0x00 || w2.dst != 0 || w2.src != 0 || w2.off != 0 then
+    -- Agave `check_load_dw`: the 2nd slot only needs opcode `0x00` (its dst/src/off are ignored).
+    if w2.opc != 0x00 then
       throw (.invalidLddwSecondSlot pc)
     let full : UInt64 := w.imm.toUInt64 ||| (w2.imm.toUInt64 <<< 32)
     return .lddw w.dst full
@@ -429,10 +430,12 @@ def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError 
       else
         return .callSyscall w.imm
   | 0x8d =>
+    -- Agave `check_callx_register`: the FULL register index (`imm` for v0/v1) must lie in `0..9`;
+    -- out-of-range `imm` maps to `0xFF` so `checkInsnStatic` rejects it (never truncated).
     let r : Reg :=
       if ver.callxUsesDst then w.dst
       else if ver.callxUsesSrc then w.src
-      else (w.imm &&& 0xFF).toUInt8
+      else if w.imm < 16 then w.imm.toUInt8 else 0xFF
     return .callReg r
   | 0x95 => return .exit
   | 0x9d => if ver.staticSyscalls then return .exit else throw (.invalidOpcode pc opc)
@@ -512,6 +515,20 @@ def checkInsnStatic (ver : Version) (pc numInsns : Nat) (insn : Insn) : Except V
     if r ≥ 10 then throw (.invalidRegister pc r)
   | .exit => pure ()
 
+/-- Agave `solana-sbpf` `check_registers`, applied to the raw first slot of EVERY instruction
+(including jumps, calls and `exit`): `src ≤ 10`; `dst ≤ 9`, or `dst = 10` only as the base of a
+`ST`/`STX` store or as the `add64 r10, imm` dynamic stack-frame bump (`v1`/`v2`). -/
+def checkRegistersRaw (ver : Version) (pc : Nat) (w : RawWord) (insn : Insn) :
+    Except VerifyError Unit := do
+  if w.src > 10 then throw (.invalidRegister pc w.src)
+  let isStore : Bool := match insn with
+    | .stx _ _ _ _ | .stImm _ _ _ _ => true
+    | _ => false
+  if w.dst ≤ 9 || (w.dst == 10 && isStore) then pure ()
+  else if w.dst == 10 then
+    if ver.manualStackFrameBump && w.opc == 0x07 then pure () else throw (.writeToR10 pc)
+  else throw (.invalidRegister pc w.dst)
+
 /-- A decoded basic block starting at sBPF PC `startPc` with `insnCount` instructions (CU cost). -/
 structure BasicBlock where
   startPc   : Nat
@@ -549,6 +566,8 @@ def verifyProgram (ver : Version) (text : ByteArray) (entryPc : Nat := 0) :
   let mut pc : Nat := 0
   while pc < numSlots do
     let insn ← decodeAt ver text pc
+    let some w := readRawWord text pc | throw (.invalidOpcode pc 0)
+    checkRegistersRaw ver pc w insn
     checkInsnStatic ver pc numSlots insn
     insns := insns.set! pc (some insn)
     pc := pc + insn.slots

@@ -542,9 +542,10 @@ private def parsePtDynamic (elf : ByteArray) (ePhoff ePhentsize ePhnum : Nat) : 
     return tbl
 
 /-- Tag legacy v0..v2 non-relocated internal PC-relative calls (`opc = 0x85, src = 0, imm ≠ -1`)
-with `src = 1` so `Sbpf.decodeAt` decodes them cleanly as `.callImm`. -/
+with `src = 1` so `Sbpf.decodeAt` decodes them cleanly as `.callImm`. `isRel32Slot[pc]` marks the
+slots patched by an `R_BPF_64_32` relocation (O(1) per-slot lookup, linear overall). -/
 private def tagLegacyInternalCalls (buf : ByteArray) (textRoOff textSize : Nat)
-    (rel32TextOffs : Array Nat) : Except String ByteArray := do
+    (isRel32Slot : Array Bool) : Except String ByteArray := do
   let numSlots := textSize / 8
   let mut out := buf
   let mut pc := 0
@@ -557,7 +558,7 @@ private def tagLegacyInternalCalls (buf : ByteArray) (textRoOff textSize : Nat)
       let src := (regs >>> 4) &&& 0x0F
       if opc == 0x85 && src == 0 then
         let imm := readU32LE out (pos + 4)
-        if imm != 0xFFFFFFFF && !rel32TextOffs.contains relOff then
+        if imm != 0xFFFFFFFF && !isRel32Slot.getD pc false then
           let immS : Int32 := Int32.ofUInt32 imm
           let tgt : Int := (pc : Int) + 1 + immS.toInt
           if tgt < 0 || tgt ≥ numSlots then
@@ -710,7 +711,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
         rodata := copyBytesInto rodata dst elf sh.shOffset sh.shSize
 
     -- Collect `.text` offsets targeted by `R_BPF_64_32` so legacy PC-relative call tagging skips them
-    let mut rel32TextOffs : Array Nat := #[]
+    let mut isRel32Slot : Array Bool := Array.replicate (textSh.shSize / 8) false
     match relSlice? with
     | some (rOffBase, rSize) =>
       let nRel := rSize / 16
@@ -720,10 +721,11 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
         if (rInfo &&& 0xFFFFFFFF).toUInt32 == R_BPF_64_32 then
           let rOff := (readU64LE elf p).toNat
           if rOff ≥ textOff && rOff < textEnd then
-            rel32TextOffs := rel32TextOffs.push (rOff - textOff)
+            if (rOff - textOff) % 8 == 0 then
+              isRel32Slot := isRel32Slot.set! ((rOff - textOff) / 8) true
     | none => pure ()
 
-    rodata ← tagLegacyInternalCalls rodata textRoOff textSh.shSize rel32TextOffs
+    rodata ← tagLegacyInternalCalls rodata textRoOff textSh.shSize isRel32Slot
 
     -- Map an ELF file offset (or section-relative vaddr) to its byte offset inside `rodata`
     let mapFileOffToRo (rOffset len : Nat) : Option Nat := Id.run do

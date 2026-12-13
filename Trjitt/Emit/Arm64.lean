@@ -2830,11 +2830,32 @@ def compileIrArm64Inline (prog : Trjitt.Pass.Ir.IrProg) : ByteArray :=
 
 /-! ### 5.1 Hot/Cold Split Codegen, Single-Branch Window-Span Versioning & Counted-Loop Preheader CU Hoisting -/
 
-/-- Fast input-first 4-region `GuestMem` translation into `xTmp1`:
-- Checks `input` (`0x4...`) FIRST for non-`r10` base registers (and `stack` FIRST for `r10`),
-- Uses `baseReg` directly + 128-bit `LDP` for `(ptr, len)` when `off == 0`,
-- Collapses `.b1` bounds check to `CMP + B.HS`,
-- Preserves exact `ctx->rodata_vaddr` (`+168`) for v0..v2 `.rodata`. -/
+/-- Fast `GuestMem` translation of `baseReg + off` into `xTmp1` by region index.
+
+Solana places `stack`, `heap` and `input` at `k <<< 32` for `k = 2, 3, 4`, each inside its own
+4 GiB window, and the native context stores their `(ptr, len)` pairs contiguously at `+120`,
+`+136`, `+152`. So `k = vaddr >>> 32` selects the only region that can contain `vaddr`:
+
+```
+LSR  xTmp3, addr, #32          ; k
+SUB  xTmp3, xTmp3, #2          ; k - 2
+CMP  xTmp3, #2
+B.HI notIndexed                ; k ∉ {2, 3, 4}
+ADD  xTmp3, xCtx, xTmp3, LSL #4
+LDP  xTmp2, xTmp3, [xTmp3, #120]   ; ptr, len
+AND  xTmp1, addr, #0xffffffff  ; offset inside the region
+SUBS xTmp3, xTmp3, #w          ; len - w   (B.LO: len < w)
+B.LO trap
+CMP  xTmp1, xTmp3              ; off ≤ len - w
+B.HI trap
+ADD  xTmp1, xTmp2, xTmp1
+```
+
+A hit costs these 12 words with no taken branch, whichever region it is. Writes trap on
+`notIndexed` (`rodata` is read-only). Reads skip a trailing `.rodata` check
+(`ctx->rodata_vaddr` at `+168` for v0..v2, vaddr `0` for v3) placed after a `B` over it.
+Trap displacements are chunk-local `imm19`s, like every other in-chunk conditional branch of
+the split layout (`layoutChunkedSplit`, `maxCondSpan`). -/
 def emitMemTranslateFast (ver : Sbpf.Version) (w : Sbpf.MemWidth) (isWrite : Bool)
     (baseReg : BitVec 5) (off : Int16) (trapOff : Int) : List (BitVec 32) :=
   let offIsZero := off.toInt == 0
@@ -2847,79 +2868,40 @@ def emitMemTranslateFast (ver : Sbpf.Version) (w : Sbpf.MemWidth) (isWrite : Boo
     else
       emitMovImm64 xTmp1 (sextInt64 off.toInt) ++ [encodeAddReg64 xTmp1 baseReg xTmp1]
   let addrReg := if offIsZero then baseReg else xTmp1
-  let regions : List (BitVec 16 × BitVec 12 × BitVec 12 × BitVec 7) :=
-    let rw :=
-      if baseReg == sbpfGpr 10 then
-        [(2#16, 15#12, 16#12, 15#7), (4#16, 19#12, 20#12, 19#7), (3#16, 17#12, 18#12, 17#7)]
-      else
-        [(4#16, 19#12, 20#12, 19#7), (2#16, 15#12, 16#12, 15#7), (3#16, 17#12, 18#12, 17#7)]
-    if isWrite then rw
-    else rw ++ [(if ver.lowerRodataVaddr then 0#16 else 1#16, 13#12, 14#12, 13#7)]
-  let isByte := w == .b1
+  let a := addrWords.length
   let wBytes : BitVec 12 := BitVec.ofNat 12 w.bytes.toNat
-  let regLen : Nat :=
-    if offIsZero then (if isByte then 8 else 10)
-    else (if isByte then 9 else 11)
-  let numReg := regions.length
-  let totalRegWords := numReg * regLen + 1
-  let rec emitRegs (idx : Nat) : List (BitVec 16 × BitVec 12 × BitVec 12 × BitVec 7) → List (BitVec 32)
-    | [] => []
-    | (hi16, ptrOff, lenOff, ptr7) :: rest =>
-      let vaddrW :=
-        if ptrOff == 13#12 && !ver.lowerRodataVaddr then encodeLdr64 xTmp3 xCtx 21#12
-        else encodeMovz64 xTmp3 hi16 2#2
-      let doneRel : Int := (totalRegWords : Int) - ((idx * regLen + (regLen - 1) : Nat) : Int)
-      let blk : List (BitVec 32) :=
-        if offIsZero then
-          if isByte then [
-            vaddrW,
-            encodeSubsReg64 xTmp2 addrReg xTmp3,
-            encodeBcond Cond.lo (BitVec.ofInt 19 6),
-            encodeLdp64Signed xTmp1 xTmp3 xCtx ptr7,
-            encodeCmpReg64 xTmp2 xTmp3,
-            encodeBcond Cond.hs (BitVec.ofInt 19 3),
-            encodeAddReg64 xTmp1 xTmp1 xTmp2,
-            encodeB (BitVec.ofInt 26 doneRel)
-          ] else [
-            vaddrW,
-            encodeSubsReg64 xTmp2 addrReg xTmp3,
-            encodeBcond Cond.lo (BitVec.ofInt 19 8),
-            encodeLdp64Signed xTmp1 xTmp3 xCtx ptr7,
-            encodeSubsImm64 xTmp3 xTmp3 wBytes 0#1,
-            encodeBcond Cond.lo (BitVec.ofInt 19 5),
-            encodeCmpReg64 xTmp2 xTmp3,
-            encodeBcond Cond.hi (BitVec.ofInt 19 3),
-            encodeAddReg64 xTmp1 xTmp1 xTmp2,
-            encodeB (BitVec.ofInt 26 doneRel)
-          ]
-        else
-          if isByte then [
-            vaddrW,
-            encodeSubsReg64 xTmp2 xTmp1 xTmp3,
-            encodeBcond Cond.lo (BitVec.ofInt 19 7),
-            encodeLdr64 xTmp3 xCtx lenOff,
-            encodeCmpReg64 xTmp2 xTmp3,
-            encodeBcond Cond.hs (BitVec.ofInt 19 4),
-            encodeLdr64 xTmp1 xCtx ptrOff,
-            encodeAddReg64 xTmp1 xTmp1 xTmp2,
-            encodeB (BitVec.ofInt 26 doneRel)
-          ] else [
-            vaddrW,
-            encodeSubsReg64 xTmp2 xTmp1 xTmp3,
-            encodeBcond Cond.lo (BitVec.ofInt 19 9),
-            encodeLdr64 xTmp3 xCtx lenOff,
-            encodeSubsImm64 xTmp3 xTmp3 wBytes 0#1,
-            encodeBcond Cond.lo (BitVec.ofInt 19 6),
-            encodeCmpReg64 xTmp2 xTmp3,
-            encodeBcond Cond.hi (BitVec.ofInt 19 4),
-            encodeLdr64 xTmp1 xCtx ptrOff,
-            encodeAddReg64 xTmp1 xTmp1 xTmp2,
-            encodeB (BitVec.ofInt 26 doneRel)
-          ]
-      blk ++ emitRegs (idx + 1) rest
-  let missWordOff : Int := (addrWords.length + numReg * regLen : Nat)
-  let missTrap := encodeB (BitVec.ofInt 26 (trapOff - missWordOff))
-  addrWords ++ emitRegs 0 regions ++ [missTrap]
+  let toTrap (pos : Nat) : BitVec 19 := BitVec.ofInt 19 (trapOff - (pos : Int))
+  -- Word `a + 3` branches to the `.rodata` check at `a + 13` (reads) or to the trap (writes).
+  let notIndexed : BitVec 19 := if isWrite then toTrap (a + 3) else BitVec.ofInt 19 10
+  let indexed : List (BitVec 32) := [
+    encodeLsrImm64 xTmp3 addrReg 32#6,
+    encodeSubImm64 xTmp3 xTmp3 2#12 0#1,
+    encodeCmpImm64 xTmp3 2#12,
+    encodeBcond Cond.hi notIndexed,
+    encodeAddReg64 xTmp3 xCtx xTmp3 0#2 4#6,
+    encodeLdp64Signed xTmp2 xTmp3 xTmp3 15#7,
+    encodeAndLowBits64 xTmp1 addrReg 32,
+    encodeSubsImm64 xTmp3 xTmp3 wBytes 0#1,
+    encodeBcond Cond.lo (toTrap (a + 8)),
+    encodeCmpReg64 xTmp1 xTmp3,
+    encodeBcond Cond.hi (toTrap (a + 10)),
+    encodeAddReg64 xTmp1 xTmp2 xTmp1
+  ]
+  if isWrite then addrWords ++ indexed
+  else
+    -- `.rodata`: words `a + 13 .. a + 21`, falling through to the caller on a hit.
+    let rodata : List (BitVec 32) := [
+      (if ver.lowerRodataVaddr then encodeMovz64 xTmp3 0#16 0#2 else encodeLdr64 xTmp3 xCtx 21#12),
+      encodeSubsReg64 xTmp2 addrReg xTmp3,
+      encodeBcond Cond.lo (toTrap (a + 15)),
+      encodeLdp64Signed xTmp1 xTmp3 xCtx 13#7,
+      encodeSubsImm64 xTmp3 xTmp3 wBytes 0#1,
+      encodeBcond Cond.lo (toTrap (a + 18)),
+      encodeCmpReg64 xTmp2 xTmp3,
+      encodeBcond Cond.hi (toTrap (a + 20)),
+      encodeAddReg64 xTmp1 xTmp1 xTmp2
+    ]
+    addrWords ++ indexed ++ [encodeB (BitVec.ofInt 26 10)] ++ rodata
 
 /-- Hot/cold split window check:
 - Hot path checks Region 0 (`input` for non-`r10`, `stack` for `r10`) inline with 128-bit `LDP`

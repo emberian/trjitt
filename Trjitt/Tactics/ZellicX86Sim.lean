@@ -327,7 +327,6 @@ theorem rflags_cond_l_sub {w : Nat} (hw : 0 < w) (x y : BitVec w) (f : Rflags) :
   simp only [Rflags.cond, Rflags.arith, overflowSub]
   have hpow : 2 ^ w = 2 * 2 ^ (w - 1) := by
     conv => lhs; rw [show w = (w - 1) + 1 by omega, Nat.pow_succ, Nat.mul_comm]
-  have hpowI : ((2 ^ w : Nat) : Int) = (2 : Int) ^ w := by simp
   have hxlt := x.isLt
   have hylt := y.isLt
   have hsubNat : (x - y).toNat = (x.toNat + (2 ^ w - y.toNat)) % 2 ^ w := by
@@ -653,6 +652,94 @@ theorem D_bind_next {α : Type} (f : Nat → D α) (fetch : Nat → Option Byte)
     (Decode.next >>= f) fetch pos = f b.toNat fetch (pos + 1) := by
   simp only [Bind.bind, Decode.next, hpos, ↓reduceIte, hb]
 
+/-- Evaluate `pure a : D α` at `(fetch, pos)`. -/
+theorem D_pure {α : Type} (a : α) (fetch : Nat → Option Byte) (pos : Nat) :
+    (pure a : D α) fetch pos = .ok (a, pos) := rfl
+
+/-- Evaluate `(pure a >>= f : D β)` at `(fetch, pos)`. -/
+theorem D_bind_pure {α β : Type} (a : α) (f : α → D β) (fetch : Nat → Option Byte) (pos : Nat) :
+    ((pure a : D α) >>= f) fetch pos = f a fetch pos := rfl
+
+/-- Evaluate `(x >>= f : D β)` at `(fetch, pos)`. -/
+theorem D_bind_eval {α β : Type} (x : D α) (f : α → D β) (fetch : Nat → Option Byte) (pos : Nat) :
+    (x >>= f) fetch pos =
+      match x fetch pos with
+      | .ok (a, j) => f a fetch j
+      | .error e => .error e := rfl
+
+/-- Evaluate `Decode.pos` at `(fetch, pos)`. -/
+theorem D_pos (fetch : Nat → Option Byte) (pos : Nat) :
+    Decode.pos fetch pos = .ok (pos, pos) := rfl
+
+theorem pfx_w_zero (osz : Bool) : Pfx.w { osz := osz, rex := 0 } = false := by simp [Pfx.w]
+theorem pfx_r_zero (osz : Bool) : Pfx.r { osz := osz, rex := 0 } = 0 := by simp [Pfx.r]
+theorem pfx_x_zero (osz : Bool) : Pfx.x { osz := osz, rex := 0 } = 0 := by simp [Pfx.x]
+theorem pfx_b_zero (osz : Bool) : Pfx.b { osz := osz, rex := 0 } = 0 := by simp [Pfx.b]
+theorem pfx_w_default : Pfx.w ({} : Pfx) = false := by simp [Pfx.w]
+theorem pfx_r_default : Pfx.r ({} : Pfx) = 0 := by simp [Pfx.r]
+theorem pfx_x_default : Pfx.x ({} : Pfx) = 0 := by simp [Pfx.x]
+theorem pfx_b_default : Pfx.b ({} : Pfx) = 0 := by simp [Pfx.b]
+
+/-- Fast one-byte opcode bridge: bypasses VEX/EVEX/0F/APX dispatch directly to `Decode.finish`. -/
+theorem decode_oneByte (feat : Features) (fetch : Nat → Option Byte) (p : Pfx) (opc pos : Nat)
+    (hp : Decode.prefixes 16 {} fetch 0 = .ok ((p, opc), pos))
+    (hne : opc ≠ 0x0F ∧ opc ≠ 0xC4 ∧ opc ≠ 0xC5 ∧ opc ≠ 0x62 ∧ opc ≠ 0xD5) :
+    Decode.decode feat fetch =
+      match Decode.finish feat p false 0 opc (Decode.oneByte opc) fetch pos with
+      | .ok (i, _) => .ok i
+      | .error .ud => .ud
+      | .error .gp => .gp
+      | .error (.pf o) => .pf o
+      | .error (.nm map o) => .nm map o := by
+  simp only [Decode.decode, Decode.decodeInst, D_bind_eval, hp,
+             hne.1, hne.2.1, hne.2.2.1, hne.2.2.2.1, hne.2.2.2.2,
+             false_or, false_and, ↓reduceIte]
+  rfl
+
+/-- Fast two-byte (`0x0F`) opcode bridge: bypasses `0x38`/`0x3A`/VEX/EVEX dispatch directly to `Decode.finish`. -/
+theorem decode_twoByte (feat : Features) (fetch : Nat → Option Byte) (p : Pfx) (pos : Nat)
+    (b2 : Byte)
+    (hp : Decode.prefixes 16 {} fetch 0 = .ok ((p, 0x0F), pos))
+    (hpos : pos < 15) (hb2 : fetch pos = some b2)
+    (hne : b2.toNat ≠ 0x38 ∧ b2.toNat ≠ 0x3A) :
+    Decode.decode feat fetch =
+      match Decode.finish feat p false 0x0F b2.toNat (Decode.twoByte b2.toNat) fetch (pos + 1) with
+      | .ok (i, _) => .ok i
+      | .error .ud => .ud
+      | .error .gp => .gp
+      | .error (.pf o) => .pf o
+      | .error (.nm map o) => .nm map o := by
+  simp only [Decode.decode, Decode.decodeInst, D_bind_eval, hp, ↓reduceIte,
+             Decode.next, hpos, hb2, hne.1, hne.2]
+  rfl
+
+/-- Fast one-byte opcode bridge for a concrete `Byte` literal. -/
+theorem decode_oneByte_byte (feat : Features) (fetch : Nat → Option Byte) (p : Pfx) (opc : Byte) (pos : Nat)
+    (hp : Decode.prefixes 16 {} fetch 0 = .ok ((p, opc.toNat), pos))
+    (hne : opc.toNat ≠ 0x0F ∧ opc.toNat ≠ 0xC4 ∧ opc.toNat ≠ 0xC5 ∧ opc.toNat ≠ 0x62 ∧ opc.toNat ≠ 0xD5) :
+    Decode.decode feat fetch =
+      match Decode.finish feat p false 0 opc.toNat (Decode.oneByte opc.toNat) fetch pos with
+      | .ok (i, _) => .ok i
+      | .error .ud => .ud
+      | .error .gp => .gp
+      | .error (.pf o) => .pf o
+      | .error (.nm map o) => .nm map o :=
+  decode_oneByte feat fetch p opc.toNat pos hp hne
+
+/-- Fast two-byte (`0x0F`) opcode bridge for concrete `Byte` literals. -/
+theorem decode_twoByte_byte (feat : Features) (fetch : Nat → Option Byte) (p : Pfx) (pos : Nat) (b2 : Byte)
+    (hp : Decode.prefixes 16 {} fetch 0 = .ok ((p, (0x0F#8 : Byte).toNat), pos))
+    (hpos : pos < 15) (hb2 : fetch pos = some b2)
+    (hne : b2.toNat ≠ 0x38 ∧ b2.toNat ≠ 0x3A) :
+    Decode.decode feat fetch =
+      match Decode.finish feat p false 0x0F b2.toNat (Decode.twoByte b2.toNat) fetch (pos + 1) with
+      | .ok (i, _) => .ok i
+      | .error .ud => .ud
+      | .error .gp => .gp
+      | .error (.pf o) => .pf o
+      | .error (.nm map o) => .nm map o :=
+  decode_twoByte feat fetch p pos b2 hp hpos hb2 hne
+
 /-- Single-step helper for `Decode.prefixes` on a REX byte (`0x40 ≤ b < 0x50`). -/
 private theorem prefixes_step_rex (fuel : Nat) (p : Pfx) (fetch : Nat → Option Byte)
     (pos : Nat) (hpos : pos < 15) (b : Byte)
@@ -902,17 +989,6 @@ section MetaMTactics
 
 open Lean Elab Tactic Meta
 
-private partial def listLiteralLen? (e : Expr) : MetaM (Option Nat) := do
-  let e ← whnfR e
-  if e.isAppOfArity ``List.nil 1 then
-    return some 0
-  else if e.isAppOfArity ``List.cons 3 then
-    match ← listLiteralLen? e.getAppArgs[2]! with
-    | some n => return some (n + 1)
-    | none => return none
-  else
-    return none
-
 private def peelReqAllLoop : Nat → TacticM Unit
   | 0 => return
   | fuel + 1 => do
@@ -979,57 +1055,151 @@ def runTrjittX86Req : TacticM Unit := do
 /-- `trjitt_x86_req`: MetaM symbolic peeler for `ReqAll` over `ZellicX86.Prog.run`. -/
 elab "trjitt_x86_req" : tactic => runTrjittX86Req
 
-/-- Run `trjitt_x86_decode`: MetaM symbolic decoder for `ZellicX86.Decode.decode feat fetch = .ok ...`.
-    Inspects the local context for `FetchMatches fetch bs`, materializes pointwise fetch equations
-    for every byte of `bs`, and unfolds `ZellicX86.Decode` tables and REX/ModRM combinators. -/
+private partial def findOpcodeApp? (e : Expr) : Option Expr :=
+  if e.isAppOfArity ``ZellicX86.Decode.oneByte 1 || e.isAppOfArity ``ZellicX86.Decode.twoByte 1 then
+    some e
+  else match e with
+  | .app f a => findOpcodeApp? f <|> findOpcodeApp? a
+  | .lam _ _ b _ => findOpcodeApp? b
+  | .letE _ _ v b _ => findOpcodeApp? v <|> findOpcodeApp? b
+  | .mdata _ b => findOpcodeApp? b
+  | _ => none
+
+/-- Run `trjitt_x86_decode`: 3-phase MetaM symbolic decoder for `ZellicX86.Decode.decode`.
+    Phase 1: Bypasses `Decode.decodeInst` completely via `decode_oneByte_byte` / `decode_twoByte_byte`
+    (inspecting `opc` via `isDefEq` against `0x0F` so VEX/EVEX/APX are never unfolded).
+    Phase 2: Rewrites local `oneByte`/`twoByte` lemmas if present, else reduces concrete
+    `oneByte k` / `twoByte k` in O(1) via `whnf` + `Eq.refl` (NEVER expanding the 256-arm `eq_def`!).
+    Phase 3: Discharges `Decode.finish`, `select`, `decodeRM`, `operands`, `finishForm` via
+    `@[trjitt_x86_decode_simp]` + local `fetch`/`readLE`/`decodeRM` equations. -/
 def runTrjittX86Decode : TacticM Unit := do
   let mvarId ← getMainGoal
-  let curMVar ← mvarId.withContext do
+  let (prefInfo, fetchIdents, mapIdents, auxIdents, hasRmHyp, hasDecode) ← mvarId.withContext do
+    let gTy ← instantiateMVars (← mvarId.getType)
+    let hasDec := (gTy.find? (·.isConstOf ``ZellicX86.Decode.decode)).isSome
     let lctx ← getLCtx
-    let mut cur := mvarId
-    let mut idx : Nat := 0
+    let mut prefs : Array (Ident × Bool) := #[]
+    let mut fetches : Array Ident := #[]
+    let mut maps : Array Ident := #[]
+    let mut aux : Array Ident := #[]
+    let mut hasRm := false
     for ldecl in lctx do
       if ldecl.isImplementationDetail then continue
       let ty ← instantiateMVars ldecl.type
-      if ty.isAppOfArity ``FetchMatches 2 then
-        let bsExpr := ty.getAppArgs[1]!
-        if let some n ← listLiteralLen? bsExpr then
-          for k in [0:n] do
-            let kExpr := mkNatLit k
-            let ltTy ← mkAppM ``LT.lt #[kExpr, ← mkAppM ``List.length #[bsExpr]]
-            let ltPf ← mkDecideProof ltTy
-            let pf ← mkAppM ``FetchMatches.get #[ldecl.toExpr, kExpr, ltPf]
-            let pfTy ← inferType pf
-            let nm := Name.mkSimple s!"_x86_b{idx}_{k}"
-            let (_, nextMVar) ← cur.withContext do
-              let m1 ← cur.assert nm pfTy pf
-              m1.intro1P
-            cur := nextMVar
-          idx := idx + 1
-    pure cur
-  replaceMainGoal [curMVar]
-  evalTactic (← `(tactic|
-    simp only [
-      ZellicX86.Decode.decode, ZellicX86.Decode.decodeInst,
-      ZellicX86.Decode.finish, ZellicX86.Decode.finishForm,
-      ZellicX86.Decode.select, ZellicX86.Decode.decodeRM,
-      ZellicX86.Decode.operands, ZellicX86.Decode.operand,
-      ZellicX86.Decode.allValid, ZellicX86.Decode.opSize,
-      ZellicX86.Decode.reportedSize, ZellicX86.Decode.Sz.bits,
-      ZellicX86.Decode.gpr, ZellicX86.Decode.pos,
-      ZellicX86.Decode.Pfx.w, ZellicX86.Decode.Pfx.r,
-      ZellicX86.Decode.Pfx.x, ZellicX86.Decode.Pfx.b,
-      ZellicX86.Decode.OS.usesModRM, ZellicX86.Decode.OS.usesVvvv,
-      ZellicX86.Decode.OS.usesVsib,
-      ZellicX86.Decode.oneByte, ZellicX86.Decode.twoByte,
-      ZellicX86.Decode.grp1, ZellicX86.Decode.grp2, ZellicX86.Decode.grp3,
-      ZellicX86.Decode.op, ZellicX86.Decode.next,
-      Bind.bind, Pure.pure, Monad.toBind,
-      List.getElem_cons_zero, List.getElem_cons_succ,
-      List.any_cons, List.any_nil, Bool.or_false, Bool.false_or,
-      Bool.and_true, Bool.true_and, Bool.and_false, Bool.false_and,
-      Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte,
-      decode_sext32_32, trjitt_x86_decode_simp]))
+      if let some (_, lhs, rhs) := ty.eq? then
+        if lhs.isAppOf ``ZellicX86.Decode.prefixes then
+          -- rhs is `Except.ok ((p, opc), pos)`
+          let mut is0F := false
+          if rhs.isAppOfArity ``Except.ok 3 then
+            let pair1 := rhs.getAppArgs[2]!
+            if pair1.isAppOfArity ``Prod.mk 4 then
+              let pair2 := pair1.getAppArgs[2]!
+              if pair2.isAppOfArity ``Prod.mk 4 then
+                let opcExpr := pair2.getAppArgs[3]!
+                is0F ← isDefEq opcExpr (mkNatLit 0x0F)
+          prefs := prefs.push (mkIdent ldecl.userName, is0F)
+        else if lhs.isAppOf ``ZellicX86.Decode.oneByte || lhs.isAppOf ``ZellicX86.Decode.twoByte then
+          maps := maps.push (mkIdent ldecl.userName)
+        else if lhs.isAppOf ``ZellicX86.Decode.decodeRM then
+          aux := aux.push (mkIdent ldecl.userName)
+          hasRm := true
+        else if lhs.isAppOf ``ZellicX86.Decode.readLE then
+          aux := aux.push (mkIdent ldecl.userName)
+        else if rhs.isAppOf ``Option.some then
+          fetches := fetches.push (mkIdent ldecl.userName)
+    pure (prefs, fetches, maps, aux, hasRm, hasDec)
+  -- Phase 1: bypass `Decode.decodeInst` completely via `decode_oneByte_byte` / `decode_twoByte_byte`!
+  if hasDecode then
+    for (hp, is0F) in prefInfo do
+      if is0F then
+        for hb in fetchIdents do
+          try
+            evalTactic (← `(tactic| rw [decode_twoByte_byte _ _ _ _ _ $hp (by omega) $hb (by decide)]))
+            break
+          catch _ => pure ()
+      else
+        try
+          evalTactic (← `(tactic| rw [decode_oneByte_byte _ _ _ _ _ $hp (by decide)]))
+        catch _ => pure ()
+  -- Phase 2: resolve opcode table lookup (`oneByte` / `twoByte`) in O(1) via `whnf` + `rfl`
+  if !mapIdents.isEmpty then
+    try evalTactic (← `(tactic| simp only [$[$mapIdents:ident],*])) catch _ => pure ()
+  else
+    let g ← getMainGoal
+    let g' ← g.withContext do
+      let gTy ← instantiateMVars (← g.getType)
+      match findOpcodeApp? gTy with
+      | some app =>
+        let rhs ← whnf app
+        if rhs != app then
+          let eqTy ← mkEq app rhs
+          let pf ← mkEqRefl app
+          let m1 ← g.assert `_x86_opc_map eqTy pf
+          let (fvar, m2) ← m1.intro1P
+          pure (some (fvar, m2))
+        else
+          pure none
+      | none => pure none
+    if let some (fvar, m2) := g' then
+      replaceMainGoal [m2]
+      let nm ← m2.withContext do pure (mkIdent (← fvar.getUserName))
+      evalTactic (← `(tactic| rw [$nm:ident]))
+  -- Phase 3: finish operand decoding & instruction assembly
+  if hasRmHyp then
+    evalTactic (← `(tactic|
+      simp +decide only [
+        D_bind_eval, D_pure, D_bind_pure, D_pos,
+        ZellicX86.Decode.finish, ZellicX86.Decode.finishForm,
+        ZellicX86.Decode.select,
+        ZellicX86.Decode.operands, ZellicX86.Decode.operand,
+        ZellicX86.Decode.allValid, ZellicX86.Decode.opSize,
+        ZellicX86.Decode.reportedSize, ZellicX86.Decode.Sz.bits,
+        ZellicX86.Decode.gpr, ZellicX86.Decode.pos,
+        ZellicX86.Decode.Pfx.vvvv,
+        ZellicX86.Decode.OS.usesModRM, ZellicX86.Decode.OS.usesVvvv,
+        ZellicX86.Decode.OS.usesVsib,
+        ZellicX86.Decode.grp1, ZellicX86.Decode.grp2, ZellicX86.Decode.grp3,
+        ZellicX86.Decode.op, ZellicX86.Decode.next,
+        pfx_w_zero, pfx_r_zero, pfx_x_zero, pfx_b_zero,
+        pfx_w_default, pfx_r_default, pfx_x_default, pfx_b_default,
+        BitVec.toNat_ofNat,
+        List.getElem_cons_zero, List.getElem_cons_succ,
+        List.any_cons, List.any_nil, List.length_cons, List.length_nil,
+        Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or,
+        Bool.and_true, Bool.true_and, Bool.and_false, Bool.false_and,
+        Bool.not_true, Bool.not_false, Bool.false_eq_true, Bool.true_eq_false,
+        not_true_eq_false, not_false_eq_true,
+        false_or, or_false, false_and, and_false, true_and, and_true, ↓reduceIte,
+        decode_sext32_32, trjitt_x86_decode_simp,
+        $[$fetchIdents:ident],*, $[$auxIdents:ident],*]))
+  else
+    evalTactic (← `(tactic|
+      simp +decide only [
+        D_bind_eval, D_pure, D_bind_pure, D_pos,
+        ZellicX86.Decode.finish, ZellicX86.Decode.finishForm,
+        ZellicX86.Decode.select, ZellicX86.Decode.decodeRM,
+        ZellicX86.Decode.operands, ZellicX86.Decode.operand,
+        ZellicX86.Decode.allValid, ZellicX86.Decode.opSize,
+        ZellicX86.Decode.reportedSize, ZellicX86.Decode.Sz.bits,
+        ZellicX86.Decode.gpr, ZellicX86.Decode.pos,
+        ZellicX86.Decode.Pfx.vvvv,
+        ZellicX86.Decode.OS.usesModRM, ZellicX86.Decode.OS.usesVvvv,
+        ZellicX86.Decode.OS.usesVsib,
+        ZellicX86.Decode.grp1, ZellicX86.Decode.grp2, ZellicX86.Decode.grp3,
+        ZellicX86.Decode.op, ZellicX86.Decode.next,
+        pfx_w_zero, pfx_r_zero, pfx_x_zero, pfx_b_zero,
+        pfx_w_default, pfx_r_default, pfx_x_default, pfx_b_default,
+        BitVec.toNat_ofNat,
+        List.getElem_cons_zero, List.getElem_cons_succ,
+        List.any_cons, List.any_nil, List.length_cons, List.length_nil,
+        Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or,
+        Bool.and_true, Bool.true_and, Bool.and_false, Bool.false_and,
+        Bool.not_true, Bool.not_false, Bool.false_eq_true, Bool.true_eq_false,
+        not_true_eq_false, not_false_eq_true,
+        false_or, or_false, false_and, and_false, true_and, and_true, ↓reduceIte,
+        decode_sext32_32, trjitt_x86_decode_simp,
+        $[$fetchIdents:ident],*, $[$auxIdents:ident],*]))
+  try evalTactic (← `(tactic| rfl)) catch _ => pure ()
 
 /-- `trjitt_x86_decode`: MetaM symbolic decoder tactic for `ZellicX86.Decode.decode`. -/
 elab "trjitt_x86_decode" : tactic => runTrjittX86Decode

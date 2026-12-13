@@ -41,16 +41,23 @@ open Trjitt.Backend.ColdOp
 /-! ## 1. Dedicated Zen 5 `ext_regions` Window Resolver (`helperResolveWindowExt`) -/
 
 /-- Emit dedicated Zen 5 `ext_regions`-only window resolution subroutine (`CALL rel32`):
-    - Entry (matching `emitX64WinGuard`): `rax = windowStart (vaddr)`, `rcx = span`, caller pushed
-      `siblingWinReg` immediately before `CALL`, so at entry `[rsp+0] = retIp`, `[rsp+8] = siblingWinReg`,
-      `[rsp+24] = ctx` (after pushing `r11, r12, r13`, `ctx` is at `[rsp + frameOffCtx + 40] = [rsp + 48]`).
+    - Entry (matching `WinExtMissTask` / `emitX64WinGuard`): `rax = windowStart (vaddr)`,
+      `rcx = span`, caller pushed `siblingWinReg` immediately before `CALL`, so at entry
+      `[rsp+0] = retIp`, `[rsp+8] = siblingWinReg`, `[rsp+24] = ctx`
+      (after pushing `r10, r11, r12, r13, r14`, `ctx` is at `[rsp + frameOffCtx + 56] = [rsp + 64]`).
+    - Uses branchless `CMOV` `O(log R)` binary search over sorted `ext_regions` (`32` B/entry).
+    - When `writable = true`, requires `(flags & 3) == 1` (`EXT_REGION_WRITABLE && !EXT_REGION_COW`),
+      returning `0` on pending-COW regions so execution cleanly deopts to `translateStore` at the
+      exact faulting store PC with exact `cu`.
     - Exit: `rax = host_ptr + (vaddr - vm_addr)` on hit, or `rax = 0` on miss/wrap/RO/COW.
     - Preserves ALL guest regs `rbx, rdi, rsi, r8..r14`, `rbp`, `r15`, AND `rdx`! -/
 def emitX64ResolveWindowExtHelper (writable : Bool) (b : CodeBuf) : CodeBuf :=
-  let ctxOff : Int32 := frameOffCtx + 40
+  let ctxOff : Int32 := frameOffCtx + 56
+  let b := emitPush64 b r10
   let b := emitPush64 b r11
   let b := emitPush64 b r12
   let b := emitPush64 b r13
+  let b := emitPush64 b r14
   -- 64-bit wrap guard: if `span != 0`, verify `vaddr + (span - 1)` does not overflow 64 bits
   let b := emitTest64rr b rcx rcx
   let wrapSkipPatch := b.bytes.size + 2
@@ -62,16 +69,56 @@ def emitX64ResolveWindowExtHelper (writable : Bool) (b : CodeBuf) : CodeBuf :=
   let wrapOkOff := b.bytes.size
   -- Load `ext_regions_count` (`+0x110`) and `ext_regions_ptr` (`+0x108`)
   let b := emitMov64rm b r11 rsp ctxOff
-  let b := emitMov64rm b r12 r11 ctxOffExtRegionsCount
+  let b := emitMov64rm b r12 r11 ctxOffExtRegionsCount       -- `r12 := hi = count`
   let b := emitTest64rr b r12 r12
   let cntZeroPatch := b.bytes.size + 2
   let b := emitJccRel32 b .e 0
-  let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr
+  let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr         -- `r11 := ptr`
   let b := emitTest64rr b r11 r11
   let ptrNullPatch := b.bytes.size + 2
   let b := emitJccRel32 b .e 0
-  -- Loop over `TrjittExtRegion` (`32` B/entry: `+0 vm_addr`, `+8 len`, `+16 host_ptr`, `+24 flags`)
+  -- Branchless `CMOV` `O(log R)` binary search over sorted `TrjittExtRegion` (`32` B/entry)
+  let b := emitAlu32rr b .xor r13 r13                        -- `r13 := lo = 0`
   let loopHeadOff := b.bytes.size
+  let b := emitAlu64rr b .cmp r13 r12                        -- `lo >= hi`?
+  let bsDonePatch := b.bytes.size + 2
+  let b := emitJccRel32 b .ae 0
+  let b := emitMov64rr b r14 r12
+  let b := emitAlu64rr b .sub r14 r13
+  let b := emitShift64imm b .shr r14 1
+  let b := emitAlu64rr b .add r14 r13                        -- `r14 := mid = lo + ((hi - lo) >>> 1)`
+  let b := emitMov64rr b r10 r14
+  let b := emitShift64imm b .shl r10 5                       -- `mid * 32`
+  let b := emitAlu64rr b .add r10 r11                        -- `&ext_regions[mid]`
+  let b := emitMov64rm b r10 r10 0                           -- `entry[mid].vm_addr`
+  let b := emitAlu64rr b .cmp rax r10                        -- `vaddr` vs `vm_addr`
+  let b := emitCmovcc64rr b .b r12 r14                       -- `vaddr < vm_addr => hi := mid`
+  let b := emitLea64Disp b r14 r14 1                         -- `r14 := mid + 1` (preserves RFLAGS!)
+  let b := emitCmovcc64rr b .ae r13 r14                      -- `vaddr >= vm_addr => lo := mid + 1`
+  let backPatch := b.bytes.size + 1
+  let b := emitJmpRel32 b 0
+  let bsDoneOff := b.bytes.size
+  -- Candidate is `idx = lo - 1` iff `lo > 0`
+  let b := emitTest64rr b r13 r13
+  let loZeroPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitAlu64ri32 b .sub r13 1
+  let b := emitShift64imm b .shl r13 5
+  let b := emitAlu64rr b .add r11 r13                        -- `r11 := &ext_regions[lo - 1]`
+  -- Bounds check (`off = vaddr - vm_addr`, `off + span <= len`)
+  let b := emitMov64rr b r12 rax
+  let b := emitMov64rm b r13 r11 0                           -- `vm_addr`
+  let b := emitAlu64rr b .sub r12 r13                        -- `r12 := off`
+  let belowPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitMov64rm b r13 r11 8                           -- `len`
+  let b := emitAlu64rr b .sub r13 rcx                        -- `len - span`
+  let spanTooBigPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitAlu64rr b .cmp r12 r13                        -- `off <= len - span`
+  let offTooBigPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .a 0
+  -- Require WRITABLE and NOT COW (`(flags & 3) == 1`) when `writable = true`
   let (b, flagsNePatch?) :=
     if writable then
       let b := emitMov32rm b r13 r11 24
@@ -81,55 +128,40 @@ def emitX64ResolveWindowExtHelper (writable : Bool) (b : CodeBuf) : CodeBuf :=
       let b := emitJccRel32 b .ne 0
       (b, some p)
     else (b, none)
-  let b := emitMov64rm b r13 r11 0       -- `vm_addr`
-  let b := emitAlu64rr b .cmp rax r13
-  let belowPatch := b.bytes.size + 2
-  let b := emitJccRel32 b .b 0
-  let b := emitPush64 b rax              -- save `vaddr`
-  let b := emitAlu64rr b .sub rax r13    -- `off = vaddr - vm_addr`
-  let b := emitMov64rm b r13 r11 8       -- `len`
-  let b := emitAlu64rr b .sub r13 rcx    -- `len - span`
-  let spanTooBigPatch := b.bytes.size + 2
-  let b := emitJccRel32 b .b 0
-  let b := emitAlu64rr b .cmp rax r13    -- `off <= len - span`
-  let offTooBigPatch := b.bytes.size + 2
-  let b := emitJccRel32 b .a 0
   -- Hit! `rax := host_ptr + off`
-  let b := emitMov64rm b r13 r11 16
-  let b := emitAlu64rr b .add rax r13
-  let b := emitAlu64ri32 b .add rsp 8    -- discard saved `vaddr`
+  let b := emitMov64rm b rax r11 16
+  let b := emitAlu64rr b .add rax r12
+  let b := emitPop64 b r14
   let b := emitPop64 b r13
   let b := emitPop64 b r12
   let b := emitPop64 b r11
+  let b := emitPop64 b r10
   let b := emitRet b
-  let nextPopOff := b.bytes.size
-  let b := emitPop64 b rax
-  let nextEntryOff := b.bytes.size
-  let b := emitAlu64ri32 b .add r11 32
-  let b := emitAlu64ri32 b .sub r12 1
-  let backPatch := b.bytes.size + 2
-  let b := emitJccRel32 b .ne 0
   let failOff := b.bytes.size
+  let b := emitPop64 b r14
   let b := emitPop64 b r13
   let b := emitPop64 b r12
   let b := emitPop64 b r11
+  let b := emitPop64 b r10
   let b := emitAlu32rr b .xor rax rax
   let b := emitRet b
   let patchRel32 (buf : ByteArray) (patchOff tgtOff : Nat) : ByteArray :=
     let delta : Int := (tgtOff : Int) - ((patchOff + 4 : Nat) : Int)
     CodeBuf.patchI32LE buf patchOff (Int32.ofInt delta)
-  let bytes := patchRel32 b.bytes wrapSkipPatch wrapOkOff
-  let bytes := patchRel32 bytes wrapFailPatch failOff
-  let bytes := patchRel32 bytes cntZeroPatch failOff
-  let bytes := patchRel32 bytes ptrNullPatch failOff
-  let bytes := match flagsNePatch? with
-    | some p => patchRel32 bytes p nextEntryOff
+  b.withBytes fun bytes0 =>
+    let bytes := patchRel32 bytes0 wrapSkipPatch wrapOkOff
+    let bytes := patchRel32 bytes wrapFailPatch failOff
+    let bytes := patchRel32 bytes cntZeroPatch failOff
+    let bytes := patchRel32 bytes ptrNullPatch failOff
+    let bytes := patchRel32 bytes bsDonePatch bsDoneOff
+    let bytes := patchRel32 bytes backPatch loopHeadOff
+    let bytes := patchRel32 bytes loZeroPatch failOff
+    let bytes := patchRel32 bytes belowPatch failOff
+    let bytes := patchRel32 bytes spanTooBigPatch failOff
+    let bytes := patchRel32 bytes offTooBigPatch failOff
+    match flagsNePatch? with
+    | some p => patchRel32 bytes p failOff
     | none => bytes
-  let bytes := patchRel32 bytes belowPatch nextEntryOff
-  let bytes := patchRel32 bytes spanTooBigPatch nextPopOff
-  let bytes := patchRel32 bytes offTooBigPatch nextPopOff
-  let bytes := patchRel32 bytes backPatch loopHeadOff
-  { b with bytes }
 
 /-! ## 2. Compact Shared Zen 5 `ColdOp64` Stepper (`helperColdOocStep` / `helperColdDeoptStep`) -/
 
@@ -177,10 +209,15 @@ private def emitX64ColdCase (st : CodeBuf × Array UInt32) (tag : UInt8)
   let b4 := emitJmpFixup b3 doneLbl
   (b4, markLbl o1 nextLbl b4)
 
-/-- Reload guest `r0..r9` from `ctx` (`rbx`, loaded LAST) and sync `[rsp + frameOffGuestR10 + 8] := ctx.regs[10]`. -/
+/-- Reload guest `r0..r9` from `ctx` (`rbx`, loaded LAST) and sync `[rsp + frameOffGuestR10 + 8] := ctx.regs[10]`.
+    Preserves `rax` (`exitCode`) and `rcx` (`haltPc`) for trap paths jumping to `epilogueCommon`. -/
 private def emitX64ReloadGuestRegs (b : CodeBuf) : CodeBuf :=
   let b := emitMov64rm b rdx rbx 80
   let b := emitMov64mr b rsp (frameOffGuestR10 + 8) rdx
+  let b := emitMov64ri b r12 0x200000000
+  let b := emitAlu64rr b .sub rdx r12
+  let b := emitMov64rm b rbp rbx ctxOffStackPtr
+  let b := emitAlu64rr b .add rbp rdx
   let b := emitMov64rm b rdi rbx 8
   let b := emitMov64rm b rsi rbx 16
   let b := emitMov64rm b r8  rbx 24

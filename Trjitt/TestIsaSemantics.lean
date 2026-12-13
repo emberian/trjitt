@@ -1587,11 +1587,12 @@ private def x64EdgeCases : Array X64Case := Id.run do
       mov64rm r8 rsi 3 ++        -- unaligned reload
       lea64Sib r9 rsi rcx ⟨2, by omega⟩ 7 ++  -- r9 = rsi + rcx*4 + 7 = rsi + 23
       mov32mr r9 0 rdx ++        -- store u32 at [rsi + 23]
+      alu64rr .sub r9 rsi ++     -- normalize r9 to base-independent offset 23
       mov32rm r10 rsi 23 ++      -- reload at [rsi + 23]
       mov64rmSib r11 rsi rcx ⟨3, by omega⟩ 0  -- [rsi + rcx*8] = [rsi + 32]
     initRegs := padRegs11 #[0x11223344_55667788, 4, 0xCAFEBABE, poison, poison, poison, poison]
     initMem := writeU64LEArr (mkPatternMem 0x5555) 32 0x13579BDF_2468ACE0
-    expect := [(3, 0x11223344_55667788), (5, 0xCAFEBABE), (6, 0x13579BDF_2468ACE0)]
+    expect := [(3, 0x11223344_55667788), (4, 23), (5, 0xCAFEBABE), (6, 0x13579BDF_2468ACE0)]
   }
   cs := cs.push {
     name := "x64_push_pop_and_nested_call_ret"

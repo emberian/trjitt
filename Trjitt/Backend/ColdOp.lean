@@ -28,7 +28,7 @@ open Trjitt.Backend
 
 /-! ## 1. Canonical `ColdOp64` Opcode Byte & Flag Bits -/
 
-/-- Opcode bit 7 (`0x80`): register RHS (`ALU*Reg`, `STX`) vs immediate RHS (`ALU*Imm`, `STImm`). -/
+/-- Opcode bit 7 (`0x80`): register RHS (`ALU*Reg`, `LDX`, `STX`) vs immediate RHS (`ALU*Imm`, `STImm`). -/
 abbrev coldFlagReg  : UInt8 := 0x80
 
 /-- Opcode bit 6 (`0x40`): sign-extend 32-bit `ALU32` result to 64 bits (`SXTW`/`MOVSXD`). -/
@@ -243,7 +243,7 @@ def encodeColdInsn (ver : Version) : Insn → Option (UInt64 × Option UInt64)
     let opc : UInt8 :=
       match w with
       | .b1 => coldOpcLdx1 | .b2 => coldOpcLdx2 | .b4 => coldOpcLdx4 | .b8 => coldOpcLdx8
-    some (packColdWord opc dst src off 0, none)
+    some (packColdWord (opc ||| coldFlagReg) dst src off 0, none)
   | .stx w dst src off =>
     let opc : UInt8 :=
       match w with

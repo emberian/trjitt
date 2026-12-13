@@ -100,9 +100,14 @@ def empty (numTargets : Nat) (initCap : Nat := 1024) : IVarX64Emitter where
     rw [fillU32Loop_size, zeroByteArray_size]
     rfl
 
+/-- Linear-ownership `ByteArray` updater on `IVarX64Emitter` (guarantees `RC = 1` in-place mutation). -/
+@[inline] abbrev withBytes (em : IVarX64Emitter) (f : ByteArray → ByteArray) : IVarX64Emitter :=
+  match em with
+  | ⟨bytes, labels, waiters, hWait⟩ => ⟨f bytes, labels, waiters, hWait⟩
+
 /-- Append raw pre-encoded bytes onto `em.bytes` without modifying labels or waiter chains. -/
 @[inline] def emitBytes (em : IVarX64Emitter) (bs : List UInt8) : IVarX64Emitter :=
-  { em with bytes := CodeBuf.pushBytes em.bytes bs }
+  em.withBytes fun bytes => CodeBuf.pushBytes bytes bs
 
 /-- Append a 32-bit little-endian displacement `disp` directly onto `em.bytes`. -/
 @[inline] private def pushU32LE (b : ByteArray) (w : UInt32) : ByteArray :=
@@ -116,12 +121,12 @@ def empty (numTargets : Nat) (initCap : Nat := 1024) : IVarX64Emitter where
 def emitJmpToLabel (em : IVarX64Emitter) (tgt : Nat) : IVarX64Emitter :=
   match em.labels.tryBackEdgeRel8 tgt em.bytes.size with
   | some disp8 =>
-    { em with bytes := (em.bytes.push 0xEB).push disp8 }
+    em.withBytes fun bytes => (bytes.push 0xEB).push disp8
   | none =>
     match em.labels.get? tgt with
     | some tgtOff =>
       let disp := Int32.ofInt ((tgtOff.toNat : Int) - ((em.bytes.size + 5 : Nat) : Int))
-      { em with bytes := pushU32LE (em.bytes.push 0xE9) disp.toUInt32 }
+      em.withBytes fun bytes => pushU32LE (bytes.push 0xE9) disp.toUInt32
     | none =>
       let patchPos := (em.bytes.size + 1).toUInt32
       let b1 := pushU32LE (em.bytes.push 0xE9) ivarBottom
@@ -146,13 +151,13 @@ def emitJccToLabel (em : IVarX64Emitter) (cc : X64Cond) (tgt : Nat) : IVarX64Emi
   match em.labels.tryBackEdgeRel8 tgt em.bytes.size with
   | some disp8 =>
     let opc8 := byteToU8 (BitVec.ofNat 8 (0x70 + cc.code))
-    { em with bytes := (em.bytes.push opc8).push disp8 }
+    em.withBytes fun bytes => (bytes.push opc8).push disp8
   | none =>
     match em.labels.get? tgt with
     | some tgtOff =>
       let opc32 := byteToU8 (BitVec.ofNat 8 (0x80 + cc.code))
       let disp := Int32.ofInt ((tgtOff.toNat : Int) - ((em.bytes.size + 6 : Nat) : Int))
-      { em with bytes := pushU32LE ((em.bytes.push 0x0F).push opc32) disp.toUInt32 }
+      em.withBytes fun bytes => pushU32LE ((bytes.push 0x0F).push opc32) disp.toUInt32
     | none =>
       let opc32 := byteToU8 (BitVec.ofNat 8 (0x80 + cc.code))
       let patchPos := (em.bytes.size + 2).toUInt32

@@ -11,6 +11,9 @@ import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.Passes
 import Trjitt.Ir.ArenaPasses
 import Trjitt.Ir.FastLiveness
+import Trjitt.Ir.FastFrontend
+import Trjitt.Ir.DomWindowHoist
+import Trjitt.Ir.DeadStoreAndCopyDce
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.Arm64Emit
@@ -105,11 +108,13 @@ def elfErrorMsgToCode (msg : String) : Int64 :=
 /-! ## 2. Single-Source `verifyProgramWithConfig` → `PackedIr` → `MachPlan` → Native Target Dispatch -/
 
 /-- Active verified `PackedIr` optimization pipeline compiled into all C-ABI exports. -/
-abbrev cabiOptPass : VerifiedPackedPass packedSemantics.runFuel := optimizePackedCore
+abbrev cabiOptPass : VerifiedPackedPass packedSemantics.runFuel :=
+  VerifiedPackedPass.compose optimizePackedArenaHoisted Trjitt.Ir.DeadStoreAndCopyDce.copyPropAndDcePass
 
 theorem cabiOptPass_numSlots_eq (p : PackedIrProg) :
-    (cabiOptPass.run p).numSlots = p.numSlots :=
-  optimizePackedCore_numSlots_eq p
+    (cabiOptPass.run p).numSlots = p.numSlots := by
+  dsimp only [cabiOptPass, VerifiedPackedPass.compose]
+  rw [Trjitt.Ir.DeadStoreAndCopyDce.copyPropAndDcePass_numSlots_eq, optimizePackedArenaHoisted_numSlots_eq]
 
 /-- Compile an optimized `PackedIrProg` + `MachPlan` to host native machine code
     (`1` = ARMv8-A via `Arm64Emit.compileArm64`, `2` = x86-64 via `X64Emit.compileX64`). -/
@@ -122,10 +127,9 @@ def compilePackedForArch (arch : UInt32) (ir : PackedIrProg) (plan : MachPlan) :
     `cabiOptPass` → `buildMachPlan` → native codegen pipeline. -/
 def verifyAndCompilePacked (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
     (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
-  let prog ← verifyProgramWithConfig ver code entryPc cfg
-  let ir0 := liftVerifiedProgramWithRaw prog code
+  let ir0 ← Trjitt.Ir.FastFrontend.verifyAndLiftPacked ver cfg code entryPc
   let irOpt := cabiOptPass.run ir0
-  let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+  let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
   return compilePackedForArch arch irOpt plan
 
 /-! ## 3. `@[export trjitt_cabi_*]` Lean 4 FFI Entrypoints -/
@@ -359,9 +363,9 @@ theorem compileCodeWithRegistriesCAbi_v3_eq
     Whenever `verifyAndCompilePacked ver cfg code entryPc arch = .ok bytes`, there exists
     `prog` accepted by `verifyProgramWithConfig ver code entryPc cfg` such that `ir0 :=
     liftVerifiedProgramWithRaw prog code`, `irOpt := cabiOptPass.run ir0`, `plan :=
-    buildMachPlan irOpt (buildCfgSummary irOpt)` satisfy `PackedIrWf`, `MachPlanWf`, exact
-    output `bytes = compilePackedForArch arch irOpt plan`, AND 100% observable consensus
-    equivalence (`OutcomeObsEq`) directly against **`Sbpf.runFuel prog`**! -/
+    buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)` satisfy `PackedIrWf`,
+    `MachPlanWf`, exact output `bytes = compilePackedForArch arch irOpt plan`, AND 100% observable
+    consensus equivalence (`OutcomeObsEq`) directly against **`Sbpf.runFuel prog`**! -/
 theorem verifyAndCompilePacked_ok_preserves_sbpf
     (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32)
     (bytes : ByteArray)
@@ -371,7 +375,7 @@ theorem verifyAndCompilePacked_ok_preserves_sbpf
       verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
       let ir0 := liftVerifiedProgramWithRaw prog code
       let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
       bytes = compilePackedForArch arch irOpt plan ∧
@@ -379,13 +383,13 @@ theorem verifyAndCompilePacked_ok_preserves_sbpf
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
             (Sbpf.runFuel prog sys fuel st)) := by
-  unfold verifyAndCompilePacked at hOk
+  unfold verifyAndCompilePacked Trjitt.Ir.FastFrontend.verifyAndLiftPacked at hOk
   cases hp : verifyProgramWithConfig ver code entryPc cfg with
   | error e =>
-    simp only [hp, bind, Except.bind] at hOk
+    simp only [hp, Functor.map, Except.map, bind, Except.bind] at hOk
     cases hOk
   | ok prog =>
-    simp only [hp, bind, Except.bind, pure, Except.pure] at hOk
+    simp only [hp, Functor.map, Except.map, bind, Except.bind, pure, Except.pure] at hOk
     injection hOk with hbytes
     let ir0 := liftVerifiedProgramWithRaw prog code
     let irOpt := cabiOptPass.run ir0
@@ -397,7 +401,8 @@ theorem verifyAndCompilePacked_ok_preserves_sbpf
       change prog.numSlots < 2 ^ 32
       rw [verifyProgramWithConfig_numSlots_eq ver code entryPc cfg prog hp]
       omega
-    refine ⟨prog, rfl, hwfOpt, buildMachPlan_wf irOpt (buildCfgSummary irOpt) hwfOpt hnumOpt,
+    refine ⟨prog, rfl, hwfOpt,
+      buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt,
       hbytes.symm, ?_⟩
     intro sys hsys fuel st hentry
     have hopt := cabiOptPass.sound ir0 sys hsys fuel st hentry
@@ -415,7 +420,7 @@ theorem compileCodeCAbi_ok_preserves_semantics
       verifyProgramWithConfig ver code startPc.toNat (AgaveConfig.forVersion ver) = .ok prog ∧
       let ir0 := liftVerifiedProgramWithRaw prog code
       let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
       (compileCodeCAbi code startPc sbpfVer arch).2 =
@@ -463,7 +468,7 @@ theorem compileCodeWithConfigCAbi_ok_preserves_semantics
       verifyProgramWithConfig ver code startPc.toNat cfg = .ok prog ∧
       let ir0 := liftVerifiedProgramWithRaw prog code
       let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
       (compileCodeWithConfigCAbi code startPc sbpfVer arch
@@ -516,7 +521,7 @@ theorem compileCodeWithRegistriesCAbi_ok_preserves_semantics
       verifyProgramWithConfig ver resolved startPc.toNat cfg = .ok prog ∧
       let ir0 := liftVerifiedProgramWithRaw prog resolved
       let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
       (compileCodeWithRegistriesCAbi code startPc sbpfVer arch
@@ -558,7 +563,7 @@ theorem compileElfCAbi_ok_preserves_semantics
       verifyProgramWithConfig ver rel.text rel.entryPc cfg = .ok prog ∧
       let ir0 := liftVerifiedProgramWithRaw prog rel.text
       let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
       (compileElfCAbi elf arch).2.1 = compilePackedForArch arch irOpt plan ∧

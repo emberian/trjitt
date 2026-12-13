@@ -87,25 +87,35 @@ def wordsToLEBytes : List (BitVec 32) → List UInt8
   | [] => []
   | w :: ws => u32LEBytes (UInt32.ofBitVec w) ++ wordsToLEBytes ws
 
+/-- FBIP `RC=1` in-place `bytes` transformer (`rfl`-identical to `{ b with bytes := f b.bytes }`,
+    but destructures `b` before calling `f` so `ByteArray.push` / `ByteArray.set!` mutates
+    `bytes` at `RC == 1` instead of triggering `lean_copy_sarray`). -/
+@[inline] abbrev withBytes (b : CodeBuf) (f : ByteArray → ByteArray) : CodeBuf :=
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ => ⟨f bytes, pcOffs, fixups⟩
+
 /-- Append a single byte (`UInt8`) onto `b.bytes`. -/
 @[inline] def emitU8 (b : CodeBuf) (v : UInt8) : CodeBuf :=
-  { b with bytes := b.bytes.push v }
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ => ⟨bytes.push v, pcOffs, fixups⟩
 
 /-- Append a 16-bit little-endian integer onto `b.bytes`. -/
 @[inline] def emitU16LE (b : CodeBuf) (v : UInt16) : CodeBuf :=
-  { b with
-    bytes := b.bytes
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ =>
+    ⟨bytes
       |>.push v.toUInt8
-      |>.push (v >>> 8).toUInt8 }
+      |>.push (v >>> 8).toUInt8, pcOffs, fixups⟩
 
 /-- Append a 32-bit little-endian integer onto `b.bytes`. -/
 @[inline] def emitU32LE (b : CodeBuf) (v : UInt32) : CodeBuf :=
-  { b with
-    bytes := b.bytes
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ =>
+    ⟨bytes
       |>.push v.toUInt8
       |>.push (v >>> 8).toUInt8
       |>.push (v >>> 16).toUInt8
-      |>.push (v >>> 24).toUInt8 }
+      |>.push (v >>> 24).toUInt8, pcOffs, fixups⟩
 
 /-- Append a signed 32-bit little-endian integer onto `b.bytes`. -/
 @[inline] def emitI32LE (b : CodeBuf) (v : Int32) : CodeBuf :=
@@ -122,11 +132,13 @@ def wordsToLEBytes : List (BitVec 32) → List UInt8
 
 /-- Append a list of raw bytes onto `b.bytes`. -/
 @[inline] def emitBytes (b : CodeBuf) (bs : List UInt8) : CodeBuf :=
-  { b with bytes := pushBytes b.bytes bs }
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ => ⟨pushBytes bytes bs, pcOffs, fixups⟩
 
 /-- Append a flat `ByteArray` chunk onto `b.bytes`. -/
 @[inline] def emitByteArray (b : CodeBuf) (ba : ByteArray) : CodeBuf :=
-  { b with bytes := b.bytes ++ ba }
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ => ⟨bytes ++ ba, pcOffs, fixups⟩
 
 /-- Append a sequence of 32-bit ARMv8-A words in little-endian order. -/
 def emitArm64Words (b : CodeBuf) : List (BitVec 32) → CodeBuf
@@ -135,17 +147,18 @@ def emitArm64Words (b : CodeBuf) : List (BitVec 32) → CodeBuf
 
 /-- Record the current byte offset `b.bytes.size` for guest PC `pc` without mutating `b.bytes`. -/
 @[inline] def markPc (b : CodeBuf) (pc : Nat) : CodeBuf :=
-  let off := b.bytes.size.toUInt32
-  if pc < b.pcOffs.size then
-    { b with pcOffs := b.pcOffs.set! pc off }
-  else
-    { b with pcOffs := b.pcOffs.push off }
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ =>
+    let off := bytes.size.toUInt32
+    ⟨bytes, if pc < pcOffs.size then pcOffs.set! pc off else pcOffs.push off, fixups⟩
 
 /-- Record a 4-byte `rel32` fixup at the current byte offset and reserve 4 zero bytes. -/
 @[inline] def emitRel32Fixup (b : CodeBuf) (targetId : UInt32) (kind : UInt8 := 0) : CodeBuf :=
-  let patchOff := b.bytes.size.toUInt32
-  let b1 := { b with fixups := b.fixups.push (patchOff, targetId, kind) }
-  b1.emitU32LE 0
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ =>
+    let patchOff := bytes.size.toUInt32
+    let b1 : CodeBuf := ⟨bytes, pcOffs, fixups.push (patchOff, targetId, kind)⟩
+    b1.emitU32LE 0
 
 /-- Patch a 4-byte little-endian `UInt32` in place at byte offset `patchPos` of `buf`. -/
 @[inline] def patchU32LE (buf : ByteArray) (patchPos : Nat) (w : UInt32) : ByteArray :=
@@ -251,8 +264,8 @@ theorem isPrefix_emitBytes (b : CodeBuf) (bs : List UInt8) :
     IsPrefix b.bytes (b.emitBytes bs).bytes :=
   isPrefix_pushBytes b.bytes bs
 
-theorem isPrefix_markPc (b : CodeBuf) (pc : Nat) : IsPrefix b.bytes (b.markPc pc).bytes := by
-  unfold markPc; split <;> exact IsPrefix.refl b.bytes
+theorem isPrefix_markPc (b : CodeBuf) (pc : Nat) : IsPrefix b.bytes (b.markPc pc).bytes :=
+  IsPrefix.refl b.bytes
 
 theorem isPrefix_emitRel32Fixup (b : CodeBuf) (targetId : UInt32) (kind : UInt8 := 0) :
     IsPrefix b.bytes (b.emitRel32Fixup targetId kind).bytes :=

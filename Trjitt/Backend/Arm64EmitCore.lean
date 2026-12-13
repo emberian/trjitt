@@ -1324,6 +1324,146 @@ def emitWindowGuardWithExtToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig
   · cases ver.lowerRodataVaddr <;> simp [measureBcondWords] <;> omega
   · simp [measureBcondWords]; omega
 
+/-! ### 7B. Single-Source 5-Entry Indexed Region Table `WinGuard` (`13` Words = `52 B` Hot Path!) -/
+
+/-- Size in bytes of one 5-entry `(adj_base, eff_len)` region table (`5 × 16 B = 80 B`). -/
+abbrev arm64RegionTableBytes : Nat := 80
+
+/-- Total 16-byte-aligned stack reservation for both `roTbl` and `wrTbl` (`2 × 80 B = 160 B`). -/
+abbrev arm64RegionTablesTotalBytes : Nat := 160
+
+/-- Offset of `roTbl` (`[x29 + 0 .. 80)`) and `wrTbl` (`[x29 + 80 .. 160)`) anchored at `x29` (FP). -/
+abbrev arm64RoWinTblOff : Nat := 0
+abbrev arm64WrWinTblOff : Nat := 80
+
+/-- Emit ARMv8-A code populating one 16-byte table slot `[tblBase + tblOff + tag * 16]`
+    from `(ptrCtxOff, lenCtxOff)` in `xCtx` (`x0`), clamping `eff_len := 0` when `len > 2^32`
+    (or when `checkRoVaddr = true` and `ctx.rodata_vaddr ≠ tag * 2^32`).
+    Defaults `tblBase := 29#5` (`x29` permanent entry frame pointer, valid at ALL call depths
+    and inside `helperSyscall`!). Clobbers only `xTmp1`, `xTmp2`, `xTmp3`, `xWin0`, and NZCV. -/
+def emitArm64InitRegionSlot (b : CodeBuf) (tblOff : Nat) (tag : Nat)
+    (ctxPairImm7 : BitVec 7) (checkRoVaddr : Bool := false) (tblBase : BitVec 5 := 29#5) : CodeBuf :=
+  -- `LDP xTmp1, xTmp2, [xCtx, #ctxPairImm7 * 8]` -> `xTmp1 = host_ptr`, `xTmp2 = len`
+  let b1 := b.emitArm64Word (encodeLdp64Signed xTmp1 xTmp2 xCtx ctxPairImm7)
+  -- `MOVZ xTmp3, #1, LSL #32` (`0x1_0000_0000`)
+  let b2 := b1.emitArm64Word (encodeMovz64 xTmp3 1#16 2#2)
+  -- `CMP xTmp2, xTmp3; CSEL xTmp2, xTmp2, XZR, LS` (`eff_len := if len ≤ 2^32 then len else 0`)
+  let b3 := b2.emitArm64Word (encodeCmpReg64 xTmp2 xTmp3)
+  let b4 := b3.emitArm64Word (encodeCsel64 xTmp2 xTmp2 31#5 Cond.ls)
+  let b5 :=
+    if checkRoVaddr then
+      -- `LDR xTmp3, [xCtx, #0xA8]` (`ctxOffRodataVaddr = 21 * 8`); verify `== tag << 32`
+      let c1 := b4.emitArm64Word (encodeLdr64 xTmp3 xCtx 21#12)
+      let c2 := c1.emitArm64Word (encodeMovz64 xWin0 (BitVec.ofNat 16 tag) 2#2)
+      let c3 := c2.emitArm64Word (encodeCmpReg64 xTmp3 xWin0)
+      c3.emitArm64Word (encodeCsel64 xTmp2 xTmp2 31#5 Cond.eq)
+    else b4
+  -- `adj_base := host_ptr - (tag << 32)` (no-op when `tag == 0`)
+  let b6 :=
+    if tag == 0 then b5
+    else
+      let d1 := b5.emitArm64Word (encodeMovz64 xTmp3 (BitVec.ofNat 16 tag) 2#2)
+      d1.emitArm64Word (encodeSubReg64 xTmp1 xTmp1 xTmp3)
+  -- `STP xTmp1, xTmp2, [tblBase, #(tblOff + tag * 16)]`
+  let imm7 := BitVec.ofInt 7 (Int.ofNat ((tblOff + tag * 16) / 8))
+  b6.emitArm64Word (encodeStp64Signed xTmp1 xTmp2 tblBase imm7)
+
+/-- Emit ARMv8-A initializer populating BOTH 5-entry tables `roTbl` (`[tblBase + roTblOff]`)
+    and `wrTbl` (`[tblBase + wrTblOff]`) once in prologue and on syscall return
+    (requires `roTblOff, wrTblOff` 16-byte aligned with `roTblOff + 80 ≤ 512`, `wrTblOff + 80 ≤ 512`). -/
+def emitArm64InitRegionTables (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
+    (roTblOff wrTblOff : Nat) (tblBase : BitVec 5 := 29#5) : CodeBuf :=
+  let zeroSlot (bIn : CodeBuf) (off : Nat) : CodeBuf :=
+    bIn.emitArm64Word (encodeStp64Signed 31#5 31#5 tblBase (BitVec.ofInt 7 (Int.ofNat (off / 8))))
+  -- `roTbl`: tag 0/1 = rodata (inactive slot zeroed), tag 2 = stack (zeroed if gaps), tag 3 = heap, tag 4 = input
+  let b :=
+    if ver.lowerRodataVaddr then
+      let b := emitArm64InitRegionSlot b roTblOff 0 13#7 false tblBase  -- rodata (+0x68/+0x70) at tag 0
+      zeroSlot b (roTblOff + 16)                                        -- tag 1 unused in v3
+    else
+      let b := zeroSlot b roTblOff                                      -- tag 0 unused in v0..v2
+      emitArm64InitRegionSlot b roTblOff 1 13#7 true tblBase            -- rodata (+0x68/+0x70) at tag 1
+  let b :=
+    if cfg.enableStackFrameGaps then zeroSlot b (roTblOff + 32)
+    else emitArm64InitRegionSlot b roTblOff 2 15#7 false tblBase        -- stack (+0x78/+0x80) at tag 2
+  let b := emitArm64InitRegionSlot b roTblOff 3 17#7 false tblBase      -- heap  (+0x88/+0x90) at tag 3
+  let b := emitArm64InitRegionSlot b roTblOff 4 19#7 false tblBase      -- input (+0x98/+0xA0) at tag 4
+  -- `wrTbl`: tags 0, 1 always zeroed (rodata RO), tag 2 = stack_w (zeroed if gaps), tag 3 = heap_w, tag 4 = input_w
+  let b := zeroSlot b wrTblOff
+  let b := zeroSlot b (wrTblOff + 16)
+  let b :=
+    if cfg.enableStackFrameGaps then zeroSlot b (wrTblOff + 32)
+    else emitArm64InitRegionSlot b wrTblOff 2 25#7 false tblBase        -- stack wptr/wlen (+0xC8/+0xD0)
+  let b := emitArm64InitRegionSlot b wrTblOff 3 27#7 false tblBase      -- heap  wptr/wlen (+0xD8/+0xE0)
+  emitArm64InitRegionSlot b wrTblOff 4 29#7 false tblBase               -- input wptr/wlen (+0xE8/+0xF0)
+
+/-- Exact closed-form word count for subtracting `span` from `xTmp3` and setting NZCV flags. -/
+@[inline] def measureArm64SubSpanWords (span : UInt32) : Nat :=
+  let n := span.toNat
+  if n < 4096 then 1
+  else if n % 4096 == 0 && n / 4096 < 4096 then 1
+  else measureMovImm64Words span.toUInt64 + 1
+
+/-- Emit `SUBS xTmp3, xTmp3, #span` (1 word for `span < 4096` OR 4 KiB-aligned `span < 16 MiB`;
+    general fallback materializes `span` into `xTmp2` and executes `SUBS xTmp3, xTmp3, xTmp2`). -/
+def emitArm64SubSpanFlagsToBuf (b : CodeBuf) (span : UInt32) : CodeBuf :=
+  let n := span.toNat
+  if n < 4096 then
+    b.emitArm64Word (encodeSubsImm64 xTmp3 xTmp3 (BitVec.ofNat 12 n) 0#1)
+  else if n % 4096 == 0 && n / 4096 < 4096 then
+    b.emitArm64Word (encodeSubsImm64 xTmp3 xTmp3 (BitVec.ofNat 12 (n / 4096)) 1#1)
+  else
+    let b1 := emitMovImm64ToBuf b xTmp2 span.toUInt64
+    b1.emitArm64Word (encodeSubsReg64 xTmp3 xTmp3 xTmp2)
+
+@[simp] theorem emitArm64SubSpanFlagsToBuf_size (b : CodeBuf) (span : UInt32) :
+    (emitArm64SubSpanFlagsToBuf b span).bytes.size =
+      b.bytes.size + 4 * measureArm64SubSpanWords span := by
+  unfold emitArm64SubSpanFlagsToBuf measureArm64SubSpanWords
+  dsimp only
+  split
+  · simp
+  · split
+    · simp
+    · simp; omega
+
+/-- Exact closed-form word count of `emitArm64IndexedWinGuard`:
+    `13` words (`52 B`, `12` words after computing `winStart`) for standard `|minOff| < 4096`,
+    `span < 4096` (or `span == 4096`), `near = true` — down from `59` words (`236 B`)! -/
+@[inline] def measureArm64IndexedWinGuardWords (g : WindowGuardPlan) (near : Bool := true) : Nat :=
+  measureAddImm64DeltaWords (winRegOf g.winSlot) (gprOf g.baseReg) g.minOff +
+    8 + measureArm64SubSpanWords g.span + 3 * measureBcondWords near
+
+/-- **Prologue-Initialized 5-Entry Indexed Region Table `WinGuard` on ARMv8-A:**
+    Zero 4-region branch waterfall! Uses `x29` (`tblBase = 29#5`, valid across all call depths)
+    and ONLY clobbers `wReg`, `xTmp1`, `xTmp2`, `xTmp3`, and NZCV (preserving all 11 guest GPRs,
+    sibling window reg, `xCtx`, `xCu`, `xFrameTop`, `x29`, `sp`, and all memory untouched!).
+    Certified directly by `Trjitt.Backend.IndexedWinGuard.emitArm64IndexedWinGuard_spec`! -/
+def emitArm64IndexedWinGuard (b : CodeBuf) (g : WindowGuardPlan) (tblOff : Nat)
+    (missTarget : UInt32) (near : Bool := true) (tblBase : BitVec 5 := 29#5) : CodeBuf :=
+  let wReg := winRegOf g.winSlot
+  let b1  := emitAddImm64DeltaToBuf b wReg (gprOf g.baseReg) g.minOff
+  let b2  := b1.emitArm64Word (encodeLsrImm64 xTmp1 wReg 32#6)
+  let b3  := b2.emitArm64Word (encodeCmpImm64 xTmp1 4#12)
+  let b4  := emitBcondToTarget b3 Cond.hi missTarget near
+  let b5  := b4.emitArm64Word (encodeAddImm64 xTmp2 tblBase (BitVec.ofNat 12 tblOff))
+  let b6  := b5.emitArm64Word (encodeAddReg64 xTmp2 xTmp2 xTmp1 0#2 4#6)
+  let b7  := b6.emitArm64Word (encodeLdp64Signed xTmp1 xTmp3 xTmp2 0#7)
+  let b8  := emitArm64SubSpanFlagsToBuf b7 g.span
+  let b9  := emitBcondToTarget b8 Cond.cc missTarget near
+  let b10 := b9.emitArm64Word (encodeMovReg32 xTmp2 wReg)
+  let b11 := b10.emitArm64Word (encodeCmpReg64 xTmp2 xTmp3)
+  let b12 := emitBcondToTarget b11 Cond.hi missTarget near
+  b12.emitArm64Word (encodeAddReg64 wReg wReg xTmp1)
+
+@[simp] theorem emitArm64IndexedWinGuard_size (b : CodeBuf) (g : WindowGuardPlan) (tblOff : Nat)
+    (missTarget : UInt32) (near : Bool) (tblBase : BitVec 5 := 29#5) :
+    (emitArm64IndexedWinGuard b g tblOff missTarget near tblBase).bytes.size =
+      b.bytes.size + 4 * measureArm64IndexedWinGuardWords g near := by
+  unfold emitArm64IndexedWinGuard measureArm64IndexedWinGuardWords
+  simp [measureBcondWords]
+  omega
+
 /-! ## 8. Native ARMv8-A Lowering of ALL 19 `MacroKind`s + Closed-Form Measures -/
 
 /-- Exact closed-form word count for `emitCmp64FlagsToBuf` (`CMP`/`TST` setting ARMv8-A NZCV). -/
@@ -1744,6 +1884,8 @@ def emitMacroToBuf (b : CodeBuf) (kind : MacroKind) (cuTaken cuAlt : UInt8)
 #trjitt_verify_axioms emitFastWinStoreImmToBuf_size
 #trjitt_verify_axioms emitWindowGuardToBuf_size
 #trjitt_verify_axioms emitWindowGuardWithExtToBuf_size
+#trjitt_verify_axioms emitArm64SubSpanFlagsToBuf_size
+#trjitt_verify_axioms emitArm64IndexedWinGuard_size
 #trjitt_verify_axioms emitMacroToBuf_size
 
 end Trjitt.Backend.Arm64Emit

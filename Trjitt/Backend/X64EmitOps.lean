@@ -87,7 +87,11 @@ abbrev faultKindDivZero        : UInt8 := 4
 abbrev faultKindDivOverflow    : UInt8 := 5
 abbrev faultKindUnsupported    : UInt8 := 6
 
-/-- Uniform per-frame host stack offsets (identical at every call depth `0..maxCallDepth`). -/
+/-- Uniform per-frame host stack offsets (identical at every call depth `0..maxCallDepth`).
+    The depth-0 entry frame additionally reserves `160 B` (`[rsp+56..216)`) for the two 5-entry
+    `(adj_base, eff_len)` indexed region tables `roTbl` (`80 B`) and `wrTbl` (`80 B`); callees at
+    depth `> 0` keep the compact `48 B` header and address `[entry_rsp + 56/136]` via
+    `[rsp + frameOffEntryRsp]`. (`6` callee pushes + return IP + `216` = `272 ≡ 0 mod 16`!) -/
 abbrev frameOffRetAddr   : Int32 := 0
 abbrev frameOffCtx       : Int32 := 8
 abbrev frameOffWin0Spill : Int32 := 16
@@ -95,7 +99,9 @@ abbrev frameOffWin1Spill : Int32 := 24
 abbrev frameOffGuestR10  : Int32 := 32
 abbrev frameOffCallDepth : Int32 := 40
 abbrev frameOffEntryRsp  : Int32 := 48
-abbrev entryFrameBytes   : Int32 := 56
+abbrev frameOffRoWinTbl  : Int32 := 56
+abbrev frameOffWrWinTbl  : Int32 := 136
+abbrev entryFrameBytes   : Int32 := 216
 abbrev calleeHeaderBytes : Int32 := 48
 
 /-- Invert an x86-64 condition code (exact bit-0 flip). -/
@@ -373,7 +379,17 @@ def emitX64Alu64ImmPure (ver : Version) (b : CodeBuf) (op : AluOp) (dst : X64Reg
     Granlund-Montgomery strength reduction and cold fault jumps). -/
 def emitX64Alu64Imm (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32)
     (divZeroTgt divOvfTgt : UInt32) : CodeBuf × Bool × Bool :=
-  if dst.toNat ≥ 10 then (b, false, false)
+  if dst.toNat ≥ 10 then
+    if dst.toNat == 10 && ver.manualStackFrameBump && op == .add then
+      let b :=
+        if imm == 0 then b
+        else
+          let b := emitAlu64ri32 b .add x64FrameTop imm
+          let b := emitMov64rm b rax rsp frameOffGuestR10
+          let b := emitAlu64ri32 b .add rax imm
+          emitMov64mr b rsp frameOffGuestR10 rax
+      (b, false, false)
+    else (b, false, false)
   else
     let hDst := hostRegOf dst
     match op with
@@ -1037,48 +1053,56 @@ def emitX64MacroStraightLine (b : CodeBuf) (kind : MacroKind) (cuTaken cuAlt : U
     to `translateTgt` (`translateLoad`/`translateStore`) and caches the matched host pointer in
     `wReg` so the slice body executes 1-instruction `[rdx/rcx + delta]` loads/stores at full speed!
     Preserves the sibling window register untouched (`g0` never touches `rcx`, `g1` never touches `rdx`)! -/
+@[inline] private def emitWinStartHelper (b : CodeBuf) (wReg : X64Reg) (baseReg : Reg) (minOff : Int32) : CodeBuf :=
+  if baseReg.toNat < 10 then
+    if minOff == 0 then emitMov64rr b wReg (hostRegOf baseReg)
+    else emitLea64Disp b wReg (hostRegOf baseReg) minOff
+  else
+    let b := emitMov64rm b wReg rsp frameOffGuestR10
+    if minOff == 0 then b else emitLea64Disp b wReg wReg minOff
+
+@[inline] private def emitFixedRegionCheckHelper (b : CodeBuf) (wReg : X64Reg) (span : UInt32) (spanI32 : Int32)
+    (needSpill : Bool) (spillOff ptrOff lenOff : Int32) : CodeBuf × Nat × Nat :=
+  let b := emitMov64rm b rax rsp frameOffCtx
+  let b := emitMov64rm b rax rax lenOff
+  let b :=
+    if span < 0x80000000 then emitAlu64ri32 b .sub rax spanI32
+    else
+      let b := emitPush64 b r11
+      let b := emitMov32ri b r11 span
+      let b := emitAlu64rr b .sub rax r11
+      emitPop64 b r11
+  let jbPatchOff := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitMov32rr b wReg wReg
+  let b := emitAlu64rr b .cmp wReg rax
+  let jaPatchOff := b.bytes.size + 2
+  let b := emitJccRel32 b .a 0
+  let b := emitMov64rm b rax rsp frameOffCtx
+  let b := emitMov64rm b rax rax ptrOff
+  let b := emitAlu64rr b .add wReg rax
+  let b := if needSpill then emitMov64mr b rsp spillOff wReg else b
+  (b, jbPatchOff, jaPatchOff)
+
+@[inline] private def patchRel8At (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
+  let delta : Int := (tgtOff : Int) - ((jmpOff + 2 : Nat) : Int)
+  buf.set! (jmpOff + 1) (Int8.ofInt delta).toUInt8
+
+@[inline] private def patchRel32At (buf : ByteArray) (patchOff tgtOff : Nat) : ByteArray :=
+  let delta : Int := (tgtOff : Int) - ((patchOff + 4 : Nat) : Int)
+  CodeBuf.patchI32LE buf patchOff (Int32.ofInt delta)
+
 def emitX64WinGuard (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (g : WindowGuardPlan)
     (translateTgt deoptTgt : UInt32) (needSpill : Bool) : CodeBuf :=
   let wReg := winHostReg g.winSlot
   let siblingWinReg := if g.winSlot == 0 then x64Win1 else x64Win0
   let spillOff : Int32 := if g.winSlot == 0 then frameOffWin0Spill else frameOffWin1Spill
   let spanI32 : Int32 := Int32.ofUInt32 g.span
-  let emitWinStart (b : CodeBuf) : CodeBuf :=
-    if g.baseReg.toNat < 10 then
-      if g.minOff == 0 then emitMov64rr b wReg (hostRegOf g.baseReg)
-      else emitLea64Disp b wReg (hostRegOf g.baseReg) g.minOff
-    else
-      let b := emitMov64rm b wReg rsp frameOffGuestR10
-      if g.minOff == 0 then b else emitLea64Disp b wReg wReg g.minOff
   -- 1. Compute `winStart := baseVal + sext32(g.minOff)` into `wReg`.
-  let b := emitWinStart b
+  let b := emitWinStartHelper b wReg g.baseReg g.minOff
   -- 2. Extract region tag `rax := winStart >>> 32`.
   let b := emitMov64rr b rax wReg
   let b := emitShift64imm b .shr rax 32
-  -- Helper emitting the region-hit fast path (`len - span` checked BEFORE truncating `wReg` so
-  -- `len == 0` direct-mapping misses jump straight to `tryExt` with `wReg` intact!).
-  -- Returns `(b', jbExtPatchOff, jaRecompPatchOff)` (each is the 4-byte `rel32` imm offset).
-  let emitFixedRegionCheck (b : CodeBuf) (ptrOff lenOff : Int32) : CodeBuf × Nat × Nat :=
-    let b := emitMov64rm b rax rsp frameOffCtx
-    let b := emitMov64rm b rax rax lenOff
-    let b :=
-      if g.span < 0x80000000 then emitAlu64ri32 b .sub rax spanI32
-      else
-        let b := emitPush64 b r11
-        let b := emitMov32ri b r11 g.span
-        let b := emitAlu64rr b .sub rax r11
-        emitPop64 b r11
-    let jbPatchOff := b.bytes.size + 2
-    let b := emitJccRel32 b .b 0
-    let b := emitMov32rr b wReg wReg
-    let b := emitAlu64rr b .cmp wReg rax
-    let jaPatchOff := b.bytes.size + 2
-    let b := emitJccRel32 b .a 0
-    let b := emitMov64rm b rax rsp frameOffCtx
-    let b := emitMov64rm b rax rax ptrOff
-    let b := emitAlu64rr b .add wReg rax
-    let b := if needSpill then emitMov64mr b rsp spillOff wReg else b
-    (b, jbPatchOff, jaPatchOff)
   -- 3. Dispatch on region tag (`4 = input`, `3 = heap`, `2 = stack`, `0/1 = rodata` if `!writable`).
   let inpPtr := if g.writable then ctxOffInputWptr else ctxOffInputPtr
   let inpLen := if g.writable then ctxOffInputWlen else ctxOffInputLen
@@ -1091,7 +1115,7 @@ def emitX64WinGuard (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (g : Windo
   let b := emitAlu64ri32 b .cmp rax 4
   let skipInpOff := b.bytes.size
   let b := emitJccRel8 b .ne 0
-  let (b, inpJbOff, inpJaOff) := emitFixedRegionCheck b inpPtr inpLen
+  let (b, inpJbOff, inpJaOff) := emitFixedRegionCheckHelper b wReg g.span spanI32 needSpill spillOff inpPtr inpLen
   let doneInpOff := b.bytes.size
   let b := emitJmpRel8 b 0
   let afterInpOff := b.bytes.size
@@ -1099,7 +1123,7 @@ def emitX64WinGuard (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (g : Windo
   let b := emitAlu64ri32 b .cmp rax 3
   let skipHpOff := b.bytes.size
   let b := emitJccRel8 b .ne 0
-  let (b, hpJbOff, hpJaOff) := emitFixedRegionCheck b hpPtr hpLen
+  let (b, hpJbOff, hpJaOff) := emitFixedRegionCheckHelper b wReg g.span spanI32 needSpill spillOff hpPtr hpLen
   let doneHpOff := b.bytes.size
   let b := emitJmpRel8 b 0
   let afterHpOff := b.bytes.size
@@ -1110,7 +1134,7 @@ def emitX64WinGuard (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (g : Windo
   let (b, stMissOffs?) :=
     if cfg.enableStackFrameGaps then (emitJmpFixup b deoptTgt, none)
     else
-      let (b', jb, ja) := emitFixedRegionCheck b stPtr stLen
+      let (b', jb, ja) := emitFixedRegionCheckHelper b wReg g.span spanI32 needSpill spillOff stPtr stLen
       (b', some (jb, ja))
   let doneStOff := b.bytes.size
   let b := emitJmpRel8 b 0
@@ -1126,7 +1150,7 @@ def emitX64WinGuard (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (g : Windo
       let jneExtPatch := b.bytes.size + 2
       let b := emitJccRel32 b .ne 0
       if ver.lowerRodataVaddr then
-        let (b, jb, ja) := emitFixedRegionCheck b ctxOffRodataPtr ctxOffRodataLen
+        let (b, jb, ja) := emitFixedRegionCheckHelper b wReg g.span spanI32 needSpill spillOff ctxOffRodataPtr ctxOffRodataLen
         let doneRo := b.bytes.size
         let b := emitJmpRel8 b 0
         (b, [jneExtPatch, jb], [ja], some doneRo)
@@ -1160,7 +1184,7 @@ def emitX64WinGuard (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (g : Windo
   -- 4. Multi-region `ext_regions` fallback (zero call overhead when `ext_regions_count == 0`):
   --    On `direct_mapping`, caches the matched subregion host pointer into `wReg` once per slice!
   let tryExtRecompOff := b.bytes.size
-  let b := emitWinStart b
+  let b := emitWinStartHelper b wReg g.baseReg g.minOff
   let tryExtOff := b.bytes.size
   let b := emitMov64rm b rax rsp frameOffCtx
   let b := emitMov64rm b rax rax ctxOffExtRegionsCount
@@ -1176,45 +1200,224 @@ def emitX64WinGuard (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (g : Windo
   let b := emitMov64rr b wReg rax
   let b := if needSpill then emitMov64mr b rsp spillOff wReg else b
   let endOff := b.bytes.size
-  let patchRel8 (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
-    let delta : Int := (tgtOff : Int) - ((jmpOff + 2 : Nat) : Int)
-    buf.set! (jmpOff + 1) (Int8.ofInt delta).toUInt8
-  let patchRel32 (buf : ByteArray) (patchOff tgtOff : Nat) : ByteArray :=
-    let delta : Int := (tgtOff : Int) - ((patchOff + 4 : Nat) : Int)
-    CodeBuf.patchI32LE buf patchOff (Int32.ofInt delta)
-  let bytes := patchRel8 b.bytes skipInpOff afterInpOff
-  let bytes := patchRel8 bytes skipHpOff afterHpOff
-  let bytes := patchRel8 bytes skipStOff afterStOff
-  -- Chain `doneInp -> doneHp -> doneSt -> (doneRo ->) endOff` (`≤ 80 B` per hop!).
-  let bytes := patchRel8 bytes doneInpOff doneHpOff
-  let bytes := patchRel8 bytes doneHpOff doneStOff
-  let bytes := match doneRoOff? with
-    | some doneRo =>
-      let bytes := patchRel8 bytes doneStOff doneRo
-      patchRel8 bytes doneRo endOff
-    | none => patchRel8 bytes doneStOff endOff
-  -- Patch all local `rel32` branches into `tryExtOff` and `tryExtRecompOff`.
-  let bytes := patchRel32 bytes inpJbOff tryExtOff
-  let bytes := patchRel32 bytes inpJaOff tryExtRecompOff
-  let bytes := patchRel32 bytes hpJbOff tryExtOff
-  let bytes := patchRel32 bytes hpJaOff tryExtRecompOff
-  let bytes := match stMissOffs? with
-    | some (jb, ja) => patchRel32 (patchRel32 bytes jb tryExtOff) ja tryExtRecompOff
-    | none => bytes
-  let bytes := roExtPatches.foldl (fun acc po => patchRel32 acc po tryExtOff) bytes
-  let bytes := roRecompPatches.foldl (fun acc po => patchRel32 acc po tryExtRecompOff) bytes
-  { b with bytes }
+  b.withBytes fun bytes0 =>
+    let bytes := patchRel8At bytes0 skipInpOff afterInpOff
+    let bytes := patchRel8At bytes skipHpOff afterHpOff
+    let bytes := patchRel8At bytes skipStOff afterStOff
+    -- Chain `doneInp -> doneHp -> doneSt -> (doneRo ->) endOff` (`≤ 80 B` per hop!).
+    let bytes := patchRel8At bytes doneInpOff doneHpOff
+    let bytes := patchRel8At bytes doneHpOff doneStOff
+    let bytes := match doneRoOff? with
+      | some doneRo =>
+        let bytes := patchRel8At bytes doneStOff doneRo
+        patchRel8At bytes doneRo endOff
+      | none => patchRel8At bytes doneStOff endOff
+    -- Patch all local `rel32` branches into `tryExtOff` and `tryExtRecompOff`.
+    let bytes := patchRel32At bytes inpJbOff tryExtOff
+    let bytes := patchRel32At bytes inpJaOff tryExtRecompOff
+    let bytes := patchRel32At bytes hpJbOff tryExtOff
+    let bytes := patchRel32At bytes hpJaOff tryExtRecompOff
+    let bytes := match stMissOffs? with
+      | some (jb, ja) => patchRel32At (patchRel32At bytes jb tryExtOff) ja tryExtRecompOff
+      | none => bytes
+    let bytes := roExtPatches.foldl (fun acc po => patchRel32At acc po tryExtOff) bytes
+    roRecompPatches.foldl (fun acc po => patchRel32At acc po tryExtRecompOff) bytes
+
+/-! ## 6B. Single-Source 5-Entry Indexed Region Table `WinGuard` (`~49 B` Hot Path!) -/
+
+/-- Canonical tag index for `.rodata`: `0` on sBPF v3 (`ver.lowerRodataVaddr = true`,
+    `rodata.vaddr = 0x0`), `1` on sBPF v0..v2 (`ver.lowerRodataVaddr = false`,
+    `rodata.vaddr = 0x1_0000_0000`). -/
+@[inline] def rodataTagOf (ver : Version) : Nat :=
+  if ver.lowerRodataVaddr then 0 else 1
+
+/-- Canonical 4 GiB-aligned base virtual address `tag * 2^32` for region tag `tag ∈ {0..4}`. -/
+@[inline] def canonicalTagVaddr (tag : Nat) : UInt64 :=
+  UInt64.ofNat (tag * 0x100000000)
+
+/-- `ADD r64, [base + disp]` (`REX.W 03 /r`, compact `disp0`/`disp8`/`disp32`). -/
+def add64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
+  [rexByte true (dst.val ≥ 8) false (base.val ≥ 8), 0x03#8] ++ encodeMemRM dst.val base disp
+
+/-- `ADD r64, [base + idx * (1 << scaleLog2) + disp]` (`REX.W 03 /r` with SIB, `idx ≠ rsp`). -/
+def add64rmSib (dst base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32 := 0) : List ZellicX86.Byte :=
+  [rexByte true (dst.val ≥ 8) (idx.val ≥ 8) (base.val ≥ 8), 0x03#8] ++
+    encodeSibRM dst.val base idx scaleLog2 disp
+
+@[inline] def emitAdd64rm (b : CodeBuf) (dst base : X64Reg) (disp : Int32) : CodeBuf :=
+  b.withBytes fun bytes =>
+    let b0 := (bytes.push (byteToU8 (rexByte true (dst.val ≥ 8) false (base.val ≥ 8)))).push 0x03
+    pushMemRM b0 dst.val base disp
+
+@[inline] def emitAdd64rmSib (b : CodeBuf) (dst base idx : X64Reg) (scaleLog2 : Fin 4)
+    (disp : Int32 := 0) : CodeBuf :=
+  b.withBytes fun bytes =>
+    let b0 := (bytes.push (byteToU8 (rexByte true (dst.val ≥ 8) (idx.val ≥ 8) (base.val ≥ 8)))).push 0x03
+    pushSibRM b0 dst.val base idx scaleLog2 disp
+
+/-- Size in bytes of one 5-entry `(adj_base, eff_len)` region table (`5 × 16 B = 80 B`). -/
+abbrev x64RegionTableBytes : Nat := 80
+
+/-- Total 16-byte-aligned stack reservation for both `roTbl` and `wrTbl` (`2 × 80 B = 160 B`). -/
+abbrev x64RegionTablesTotalBytes : Nat := 160
+
+/-- Emit Zen 5 code populating one 16-byte slot `[tblBase + tblOff + tag * 16]`
+    (`adj_base = host_ptr - (tag <<< 32)`, `eff_len = if len ≤ 2^32 then len else 0`)
+    from `ctx` in `ctxBase` (neither `ctxBase` nor `tblBase` may be `rax`/`rcx`/`rdx`).
+    Clobbers only `rax`, `rcx`, `rdx`, and `RFLAGS`. -/
+def emitX64InitRegionSlot (b : CodeBuf) (tblOff : Int32) (tag : Nat)
+    (ctxBase : X64Reg) (ptrCtxOff lenCtxOff : Int32)
+    (checkRoVaddr : Bool := false) (tblBase : X64Reg := rsp) : CodeBuf :=
+  let slotOff : Int32 := tblOff + Int32.ofInt (tag * 16)
+  let b := emitMov64rm b rax ctxBase ptrCtxOff
+  let b := emitMov64rm b rdx ctxBase lenCtxOff
+  -- `rcx := 0x1_0000_0000`; if `rdx > rcx`, clamp `eff_len := 0`
+  let b := emitMov64ri b rcx 0x100000000
+  let b := emitAlu64rr b .cmp rdx rcx
+  let b := emitAlu32rr b .xor rcx rcx
+  let b := emitCmovcc64rr b .a rdx rcx
+  -- Optional `.rodata` canonical vaddr guard (`ctx.rodata_vaddr == tag * 2^32`):
+  -- `movabs rcx, (tag <<< 32); xor rcx, [ctxBase + ctxOffRodataVaddr]; mov ecx, 0; cmovne rdx, rcx`
+  let b :=
+    if checkRoVaddr then
+      let b :=
+        if tag == 0 then
+          let b := emitMov64rm b rcx ctxBase ctxOffRodataVaddr
+          emitTest64rr b rcx rcx
+        else
+          let b := emitMov64ri b rcx (canonicalTagVaddr tag)
+          emitXor64rm b rcx ctxBase ctxOffRodataVaddr
+      let b := emitMov32ri b rcx 0
+      emitCmovcc64rr b .ne rdx rcx
+    else b
+  -- `rax := host_ptr - (tag <<< 32)` (no-op when `tag == 0`)
+  let b :=
+    if tag == 0 then b
+    else
+      let b := emitMov64ri b rcx (canonicalTagVaddr tag)
+      emitAlu64rr b .sub rax rcx
+  let b := emitMov64mr b tblBase slotOff rax
+  emitMov64mr b tblBase (slotOff + 8) rdx
+
+/-- Emit Zen 5 code zeroing and populating BOTH 5-entry `(adj_base, eff_len)` tables
+    `roTbl` (`[tblBase + roTblOff .. +80)`) and `wrTbl` (`[tblBase + wrTblOff .. +80)`).
+    Uses `rodataTagOf ver` (`0` on `v3`, `1` on `v0/v1/v2`), skips `rodata_vaddr` check on `v3`
+    (matching `trjitt_host.h` & ARM64), and leaves `wrTbl[roTag].eff_len = 0` (and `stack.eff_len = 0`
+    when `cfg.enableStackFrameGaps = true`). Clobbers only `rax`, `rcx`, `rdx`, and `RFLAGS`. -/
+def emitX64InitRegionTables (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
+    (ctxBase : X64Reg) (roTblOff wrTblOff : Int32) (tblBase : X64Reg := rsp) : CodeBuf :=
+  -- Zero all 10 `(adj_base, eff_len)` entries (`20 × 8 B = 160 B`)
+  let b := emitAlu32rr b .xor rax rax
+  let b := [0, 1, 2, 3, 4].foldl (fun acc tag =>
+    let offRo : Int32 := roTblOff + Int32.ofInt (tag * 16)
+    let offWr : Int32 := wrTblOff + Int32.ofInt (tag * 16)
+    let acc := emitMov64mr acc tblBase offRo rax
+    let acc := emitMov64mr acc tblBase (offRo + 8) rax
+    let acc := emitMov64mr acc tblBase offWr rax
+    emitMov64mr acc tblBase (offWr + 8) rax) b
+  -- Populate `roTbl`: `rodata` at `rodataTagOf ver`, `stack` (if flat) at 2, `heap` at 3, `input` at 4
+  let roTag := rodataTagOf ver
+  let b := emitX64InitRegionSlot b roTblOff roTag ctxBase ctxOffRodataPtr ctxOffRodataLen
+    (checkRoVaddr := !ver.lowerRodataVaddr) (tblBase := tblBase)
+  let b := if cfg.enableStackFrameGaps then b
+           else emitX64InitRegionSlot b roTblOff 2 ctxBase ctxOffStackPtr ctxOffStackLen (tblBase := tblBase)
+  let b := emitX64InitRegionSlot b roTblOff 3 ctxBase ctxOffHeapPtr ctxOffHeapLen (tblBase := tblBase)
+  let b := emitX64InitRegionSlot b roTblOff 4 ctxBase ctxOffInputPtr ctxOffInputLen (tblBase := tblBase)
+  -- Populate `wrTbl`: `stack` (if flat) at 2, `heap` at 3, `input` at 4 (`.rodata` stays `eff_len = 0`)
+  let b := if cfg.enableStackFrameGaps then b
+           else emitX64InitRegionSlot b wrTblOff 2 ctxBase ctxOffStackWptr ctxOffStackWlen (tblBase := tblBase)
+  let b := emitX64InitRegionSlot b wrTblOff 3 ctxBase ctxOffHeapWptr ctxOffHeapWlen (tblBase := tblBase)
+  emitX64InitRegionSlot b wrTblOff 4 ctxBase ctxOffInputWptr ctxOffInputWlen (tblBase := tblBase)
+
+/-- Decompose any `span : UInt32` into 1–3 non-negative `Int32` immediate chunks whose sum equals
+    `span.toNat` (`1` chunk for all `span < 2^31`, `2–3` chunks for `2^31 ≤ span < 2^32`). -/
+def x64SpanSubChunks (span : UInt32) : List Int32 :=
+  if span < 0x80000000 then [Int32.ofUInt32 span]
+  else
+    let rem := span - 0x80000000
+    if rem == 0 then [0x40000000, 0x40000000]
+    else [0x40000000, 0x40000000, Int32.ofUInt32 rem]
+
+/-- Emit Zen 5 `winStart := baseVal + sext32(minOff)` into `wReg` (`3–7 B`). -/
+def emitX64WinStart (b : CodeBuf) (wReg : X64Reg) (baseReg : Sbpf.Reg) (minOff : Int32) : CodeBuf :=
+  if baseReg.toNat < 10 then
+    if minOff == 0 then emitMov64rr b wReg (hostRegOf baseReg)
+    else emitLea64Disp b wReg (hostRegOf baseReg) minOff
+  else
+    let b1 := emitMov64rm b wReg rsp frameOffGuestR10
+    if minOff == 0 then b1 else emitLea64Disp b1 wReg wReg minOff
+
+/-- Emit `sub rax, c; jb missTarget` for each non-negative `Int32` chunk in `chunks`. -/
+def emitX64SubSpanChunks (b : CodeBuf) (chunks : List Int32) (missTarget : UInt32) : CodeBuf :=
+  match chunks with
+  | [] => b
+  | c :: cs =>
+    let b1 := emitAlu64ri32 b .sub rax c
+    let b2 := emitJccFixup b1 .b missTarget
+    emitX64SubSpanChunks b2 cs missTarget
+
+/-- **Production Single-Source Zen 5 x86-64 Indexed `WinGuard` (`~49 B` hot path, down from `295 B`!):**
+    Uses ONLY `rax` + `wReg` (`rdx` or `rcx`) so sibling window and all 10 guest GPRs are
+    100% untouched! On MISS, branches to `missTarget` with `wReg = winStart` already computed.
+    Supports both leaf mode (`[rsp + rax + tblOff]`) and internal-call mode (`entry_rsp = [rsp + 48]`),
+    arbitrary `span : UInt32`, and optional `[rsp + spillOff]` spill.
+    Certified directly by `Trjitt.Backend.IndexedWinGuard.emitX64IndexedWinGuard_spec`! -/
+def emitX64IndexedWinGuard (b : CodeBuf) (g : WindowGuardPlan) (tblAdjOff : Int32)
+    (missTarget : UInt32) (hasInternalCalls needSpill : Bool) : CodeBuf :=
+  let wReg := winHostReg g.winSlot
+  let spillOff : Int32 := if g.winSlot == 0 then frameOffWin0Spill else frameOffWin1Spill
+  let tblLenOff : Int32 := tblAdjOff + 8
+  -- 1. `wReg := baseVal + sext32(minOff)`
+  let b1 := emitX64WinStart b wReg g.baseReg g.minOff
+  -- 2. `mov rax, wReg; shr rax, 32; cmp eax, 4; ja missTarget`
+  let b2 := emitMov64rr b1 rax wReg
+  let b3 := emitShift64imm b2 .shr rax 32
+  let b4 := emitAlu32ri32 b3 .cmp rax 4
+  let b5 := emitJccFixup b4 .a missTarget
+  -- 3. `shl eax, 4; mov rax, [tblBase + rax + tblLenOff]`
+  let b6 := emitShift32imm b5 .shl rax 4
+  let b7 :=
+    if hasInternalCalls then
+      let b6a := emitAdd64rm b6 rax rsp frameOffEntryRsp
+      emitMov64rm b6a rax rax tblLenOff
+    else
+      emitMov64rmSib b6 rax rsp rax ⟨0, by decide⟩ tblLenOff
+  -- 4. `sub rax, span; jb missTarget` (1 pair for all `span < 2^31`, 2–3 pairs for `span ≥ 2^31`)
+  let b8 := emitX64SubSpanChunks b7 (x64SpanSubChunks g.span) missTarget
+  -- 5. `cmp wReg_32, eax; ja missTarget` (`2 B` compare! `off32 ≤ eff_len - span`, `wReg` intact!)
+  let b9 := emitAlu32rr b8 .cmp wReg rax
+  let b10 := emitJccFixup b9 .a missTarget
+  -- 6. `mov rax, wReg; shr rax, 32; shl eax, 4; add wReg, [tblBase + rax + tblAdjOff]` (+ optional spill)
+  let b11 := emitMov64rr b10 rax wReg
+  let b12 := emitShift64imm b11 .shr rax 32
+  let b13 := emitShift32imm b12 .shl rax 4
+  let b14 :=
+    if hasInternalCalls then
+      let b13a := emitAdd64rm b13 rax rsp frameOffEntryRsp
+      emitAdd64rm b13a wReg rax tblAdjOff
+    else
+      emitAdd64rmSib b13 wReg rsp rax ⟨0, by decide⟩ tblAdjOff
+  if needSpill then emitMov64mr b14 rsp spillOff wReg else b14
 
 /-! ## 7. Shared Out-Of-Line Slow-Path Memory Translation Helpers (Zero Inline Bloat!) -/
 
 /-- Emit the shared out-of-line memory translation subroutine (called via `CALL rel32`).
     - Entry: `rax = vaddr`, `rcx = widthBytes` (or window `span`); caller pushed 1 saved qword
-      immediately before `CALL`, so at entry `[rsp + 0]` is return IP and `[rsp + 24]` is `ctx`
+      immediately before `CALL`, so at entry `rsp ≡ 0 mod 16`, `[rsp + 0]` is return IP,
+      `[rsp + 24]` is `ctx`, and `[rsp + 64]` is `entry_rsp`
       (after `PUSH r11`, `ctx` sits at `[rsp + frameOffCtx + 24] = [rsp + 32]`).
+    - Extended regions (`ext_regions`, sorted ascending by `vm_addr`, 32 B/entry) use a branchless
+      `CMOV` `O(log R)` binary search!
+    - When `writable = true` and the matched `ext_region` has `(flags & 3) == 2` (`EXT_REGION_COW`),
+      invokes `ctx.syscall_trampoline(ctx)` with `fault_kind = FAULT_STORE_AV (2)`,
+      `fault_vaddr = vaddr`, `fault_len = width`, refreshes `[entry_rsp + frameOffRoWinTbl/WrWinTbl]`
+      via `refreshWinTablesTgt?`, and retries translation from the upgraded regions!
     - Exit: `rax = hostPtr` on success, or `rax = 0` on access violation.
-    - Preserves ALL guest regs `rbx, rdi, rsi, r8..r14`, `rbp`, `r15`, AND `rdx`!
-      Clobbers only `rax`, `rcx`, and `RFLAGS`. -/
-def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool) (b : CodeBuf) : CodeBuf :=
+    - Preserves ALL guest regs `rbx, rdi, rsi, r8..r14`, `rbp`, `r15` (synced with `ctx.cu` across COW),
+      AND `rdx`! Clobbers only `rax`, `rcx`, and `RFLAGS`. -/
+def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool) (b : CodeBuf)
+    (refreshWinTablesTgt? : Option UInt32 := none) : CodeBuf :=
+  let retryTopOff := b.bytes.size
   let helperCtxOff : Int32 := frameOffCtx + 24
   let b := emitPush64 b r11
   -- 64-bit wrap guard: if `width != 0` and `vaddr + (width - 1)` overflows 64 bits -> AV (`rax = 0`)!
@@ -1232,8 +1435,9 @@ def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool)
   let b :=
     let d1 : Int := (wrapDoneOff : Int) - ((wrapSkipOff + 2 : Nat) : Int)
     let d2 : Int := (wrapDoneOff : Int) - ((wrapOkOff + 2 : Nat) : Int)
-    let bs := b.bytes.set! (wrapSkipOff + 1) (Int8.ofInt d1).toUInt8
-    { b with bytes := bs.set! (wrapOkOff + 1) (Int8.ofInt d2).toUInt8 }
+    b.withBytes fun bytes0 =>
+      let bs := bytes0.set! (wrapSkipOff + 1) (Int8.ofInt d1).toUInt8
+      bs.set! (wrapOkOff + 1) (Int8.ofInt d2).toUInt8
   let b := emitMov64rm b r11 rsp helperCtxOff
   let emitRegionTry (b : CodeBuf) (tag : Int32) (ptrOff lenOff : Int32) (checkStackGap : Bool) : CodeBuf :=
     let b := emitPush64 b rax
@@ -1277,13 +1481,13 @@ def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool)
     let patchRel8 (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
       let delta : Int := (tgtOff : Int) - ((jmpOff + 2 : Nat) : Int)
       buf.set! (jmpOff + 1) (Int8.ofInt delta).toUInt8
-    let bytes := patchRel8 b.bytes skipOff afterOff
-    let bytes := patchRel8 bytes miss1Off missLandOff
-    let bytes := patchRel8 bytes miss2Off missLandOff
-    let bytes := match gapMissOff? with
+    b.withBytes fun bytes0 =>
+      let bytes := patchRel8 bytes0 skipOff afterOff
+      let bytes := patchRel8 bytes miss1Off missLandOff
+      let bytes := patchRel8 bytes miss2Off missLandOff
+      match gapMissOff? with
       | some goff => patchRel8 bytes goff missLandOff
       | none => bytes
-    { b with bytes }
   let inpPtr := if writable then ctxOffInputWptr else ctxOffInputPtr
   let inpLen := if writable then ctxOffInputWlen else ctxOffInputLen
   let hpPtr  := if writable then ctxOffHeapWptr  else ctxOffHeapPtr
@@ -1325,83 +1529,194 @@ def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool)
       let patchRel8 (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
         let delta : Int := (tgtOff : Int) - ((jmpOff + 2 : Nat) : Int)
         buf.set! (jmpOff + 1) (Int8.ofInt delta).toUInt8
-      let bytes := patchRel8 b.bytes miss1Off missLandOff
-      let bytes := patchRel8 bytes miss2Off missLandOff
-      let bytes := patchRel8 bytes miss3Off missLandOff
-      { b with bytes }
-  -- Extended regions loop (`ctx.ext_regions_ptr` at `+0x108`, `ctx.ext_regions_count` at `+0x110`, 32 B/entry):
-  -- Entry layout: `+0 vm_addr: u64`, `+8 len: u64`, `+16 host_ptr: u64`, `+24 flags: u32` (bit 0 = writable).
+      b.withBytes fun bytes0 =>
+        let bytes := patchRel8 bytes0 miss1Off missLandOff
+        let bytes := patchRel8 bytes miss2Off missLandOff
+        patchRel8 bytes miss3Off missLandOff
+  -- Extended regions branchless `O(log R)` binary search (`ctx.ext_regions_ptr` at `+0x108`,
+  -- `ctx.ext_regions_count` at `+0x110`, sorted ascending by `vm_addr`, 32 B/entry):
+  -- Entry layout: `+0 vm_addr: u64`, `+8 len: u64`, `+16 host_ptr: u64`,
+  --               `+24 flags: u32` (bit 0 = `EXT_REGION_WRITABLE`, bit 1 = `EXT_REGION_COW`).
+  -- Push 4 more regs (`r10, r12, r13, r14`; 5 pushes total = `40 B` -> `rsp ≡ 8 mod 16`):
+  --   `ctx` is at `[rsp + frameOffCtx + 56]`, `entry_rsp` is at `[rsp + frameOffEntryRsp + 56]`.
+  let extCtxOff : Int32 := helperCtxOff + 32
+  let extEntryRspOff : Int32 := frameOffEntryRsp + 56
+  let b := emitPush64 b r10
   let b := emitPush64 b r12
   let b := emitPush64 b r13
-  -- Stack now has `[r13, r12, r11, retAddr, ...]`: `ctx` is at `helperCtxOff + 16`.
-  let b := emitMov64rm b r11 rsp (helperCtxOff + 16)
-  let b := emitMov64rm b r12 r11 ctxOffExtRegionsCount
+  let b := emitPush64 b r14
+  let b := emitMov64rm b r11 rsp extCtxOff
+  let b := emitMov64rm b r12 r11 ctxOffExtRegionsCount       -- `r12 := hi = count`
   let b := emitTest64rr b r12 r12
-  let skipExtOff := b.bytes.size
-  let b := emitJccRel8 b .e 0
-  let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr
+  let skipExtPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr         -- `r11 := ptr`
   let b := emitTest64rr b r11 r11
-  let nullExtOff := b.bytes.size
-  let b := emitJccRel8 b .e 0
-  let loopHeadOff := b.bytes.size
-  -- Check writable AND NOT COW (`(flags & 3) == 1`) if `writable = true`.
-  let (b, nextWOff?) :=
+  let nullExtPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitAlu32rr b .xor r13 r13                        -- `r13 := lo = 0`
+  let bsLoopOff := b.bytes.size
+  let b := emitAlu64rr b .cmp r13 r12                        -- `lo >= hi`?
+  let bsDonePatch := b.bytes.size + 2
+  let b := emitJccRel32 b .ae 0
+  let b := emitMov64rr b r14 r12
+  let b := emitAlu64rr b .sub r14 r13
+  let b := emitShift64imm b .shr r14 1
+  let b := emitAlu64rr b .add r14 r13                        -- `r14 := mid = lo + ((hi - lo) >>> 1)`
+  let b := emitMov64rr b r10 r14
+  let b := emitShift64imm b .shl r10 5                       -- `mid * 32`
+  let b := emitAlu64rr b .add r10 r11                        -- `&ext_regions[mid]`
+  let b := emitMov64rm b r10 r10 0                           -- `entry[mid].vm_addr`
+  let b := emitAlu64rr b .cmp rax r10                        -- `vaddr` vs `vm_addr`
+  let b := emitCmovcc64rr b .b r12 r14                       -- `vaddr < vm_addr => hi := mid`
+  let b := emitLea64Disp b r14 r14 1                         -- `r14 := mid + 1` (preserves RFLAGS!)
+  let b := emitCmovcc64rr b .ae r13 r14                      -- `vaddr >= vm_addr => lo := mid + 1`
+  let bsBackPatch := b.bytes.size + 1
+  let b := emitJmpRel32 b 0
+  let bsDoneOff := b.bytes.size
+  -- Unique candidate is `idx = lo - 1` iff `lo > 0`.
+  let b := emitTest64rr b r13 r13
+  let loZeroPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitAlu64ri32 b .sub r13 1
+  let b := emitShift64imm b .shl r13 5
+  let b := emitAlu64rr b .add r11 r13                        -- `r11 := &ext_regions[lo - 1]`
+  -- Bounds check keeping `rax = vaddr` intact (in case of COW callback):
+  let b := emitMov64rr b r12 rax
+  let b := emitMov64rm b r13 r11 0                           -- `vm_addr`
+  let b := emitAlu64rr b .sub r12 r13                        -- `r12 := off = vaddr - vm_addr`
+  let belowPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitMov64rm b r13 r11 8                           -- `len`
+  let b := emitAlu64rr b .sub r13 rcx                        -- `len - width`
+  let lenLtPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitAlu64rr b .cmp r12 r13                        -- `off <= len - width`
+  let offGtPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .a 0
+  -- Permission check when `writable = true`:
+  --   `(flags & 3) == 1` => writable hit; `(flags & 3) == 2` => pending COW redirect; else AV!
+  let (b, wrPatches?) :=
     if writable then
       let b := emitMov32rm b r13 r11 24
       let b := emitAlu32ri32 b .and r13 3
       let b := emitAlu32ri32 b .cmp r13 1
-      let off := b.bytes.size
-      let b := emitJccRel8 b .ne 0
-      (b, some off)
+      let hitP := b.bytes.size + 2
+      let b := emitJccRel32 b .e 0
+      let b := emitAlu32ri32 b .cmp r13 2
+      let cowP := b.bytes.size + 2
+      let b := emitJccRel32 b .e 0
+      let failP := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      (b, some (hitP, cowP, failP))
     else (b, none)
-  let b := emitMov64rm b r13 r11 0         -- `r13 := vm_addr`
-  let b := emitAlu64rr b .cmp rax r13
-  let next1Off := b.bytes.size
-  let b := emitJccRel8 b .b 0
-  let b := emitPush64 b rax
-  let b := emitAlu64rr b .sub rax r13      -- `rax := off`
-  let b := emitMov64rm b r13 r11 8         -- `r13 := len`
-  let b := emitAlu64rr b .sub r13 rcx      -- `r13 := len - width`
-  let next2Off := b.bytes.size
-  let b := emitJccRel8 b .b 0
-  let b := emitAlu64rr b .cmp rax r13
-  let next3Off := b.bytes.size
-  let b := emitJccRel8 b .a 0
   -- Extended region hit! `rax := host_ptr + off`.
-  let b := emitMov64rm b r13 r11 16
-  let b := emitAlu64rr b .add rax r13
-  let b := emitAlu64ri32 b .add rsp 8
+  let hitOff := b.bytes.size
+  let b := emitMov64rm b rax r11 16
+  let b := emitAlu64rr b .add rax r12
+  let b := emitPop64 b r14
   let b := emitPop64 b r13
   let b := emitPop64 b r12
+  let b := emitPop64 b r10
   let b := emitPop64 b r11
   let b := emitRet b
-  let nextPopOff := b.bytes.size
-  let b := emitPop64 b rax
-  let nextEntryOff := b.bytes.size
-  let b := emitAlu64ri32 b .add r11 32
-  let b := emitAlu64ri32 b .sub r12 1
-  let backOff := b.bytes.size
-  let b := emitJccRel8 b .ne 0
-  let failOff := b.bytes.size
   -- Miss: return `rax = 0` (`fault_vaddr` is preserved by caller before call).
+  let failOff := b.bytes.size
+  let b := emitPop64 b r14
   let b := emitPop64 b r13
   let b := emitPop64 b r12
+  let b := emitPop64 b r10
   let b := emitPop64 b r11
   let b := emitAlu32rr b .xor rax rax
   let b := emitRet b
-  let patchRel8 (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
-    let delta : Int := (tgtOff : Int) - ((jmpOff + 2 : Nat) : Int)
-    buf.set! (jmpOff + 1) (Int8.ofInt delta).toUInt8
-  let bytes := patchRel8 b.bytes skipExtOff failOff
-  let bytes := patchRel8 bytes nullExtOff failOff
-  let bytes := match nextWOff? with
-    | some off => patchRel8 bytes off nextEntryOff
-    | none => bytes
-  let bytes := patchRel8 bytes next1Off nextEntryOff
-  let bytes := patchRel8 bytes next2Off nextPopOff
-  let bytes := patchRel8 bytes next3Off nextPopOff
-  let bytes := patchRel8 bytes backOff loopHeadOff
-  { b with bytes }
+  -- Cold Copy-on-Write (`EXT_REGION_COW`) redirect path (only emitted for `writable = true`):
+  -- Invokes `ctx.syscall_trampoline(ctx)` with `fault_kind = FAULT_STORE_AV (2)`,
+  -- `fault_vaddr = vaddr`, `fault_len = width`, refreshes the indexed region tables, and retries!
+  let (b, cowInfo?) :=
+    if writable then
+      let cowOff := b.bytes.size
+      let b := emitMov64rm b r13 rsp extCtxOff               -- `r13 := ctx` (SysV callee-saved!)
+      let b := emitMov64rm b r14 r13 ctxOffSyscallTramp      -- `r14 := syscall_trampoline`
+      let b := emitTest64rr b r14 r14
+      let cowNullPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .e 0
+      -- Push remaining 7 SysV caller-saved regs (`56 B`; `40 + 56 = 96 B` => `rsp ≡ 0 mod 16`!).
+      let b := emitPush64 b rax                              -- `vaddr`
+      let b := emitPush64 b rcx                              -- `width`
+      let b := emitPush64 b rdx
+      let b := emitPush64 b rsi
+      let b := emitPush64 b rdi
+      let b := emitPush64 b r8
+      let b := emitPush64 b r9
+      -- Set up `TrjittNativeCtx` COW protocol (`solana-sbpf/src/trjitt_jit.rs`):
+      let b := emitMov64rr b rdi r13                         -- `rdi := ctx` (SysV arg 0)
+      let b := emitMov64mr b rdi ctxOffCu x64Cu              -- `ctx.cu := r15`
+      let b := emitMov64mr b rdi ctxOffFaultVaddr rax        -- `ctx.fault_vaddr := vaddr`
+      let b := emitMov32mr b rdi ctxOffFaultLen rcx          -- `ctx.fault_len := width`
+      let b := emitMov32mi b rdi ctxOffFaultKind faultKindStoreAv.toUInt32
+      let b := emitMov32mi b rdi ctxOffExitCode 0
+      let b := emitCallReg b r14                             -- `ctx.syscall_trampoline(ctx)`
+      -- Reload `r15 := ctx.cu` and check `ctx.exit_code == 0`:
+      let b := emitMov64rm b x64Cu r13 ctxOffCu
+      let b := emitMov32rm b rax r13 ctxOffExitCode
+      let b := emitTest32rr b rax rax
+      let cowErrPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .ne 0
+      -- Refresh `[entry_rsp + frameOffRoWinTbl/WrWinTbl]` so subsequent `IndexedWinGuard`s see upgraded regions!
+      let b :=
+        match refreshWinTablesTgt? with
+        | some refTgt =>
+          let b := emitMov64rr b rdi r13
+          let b := emitMov64rm b rsi rsp (extEntryRspOff + 56)
+          emitCallFixup b refTgt
+        | none => b
+      -- Restore all 7 inner + 5 outer saved regs and retry from `retryTopOff`!
+      let b := emitPop64 b r9
+      let b := emitPop64 b r8
+      let b := emitPop64 b rdi
+      let b := emitPop64 b rsi
+      let b := emitPop64 b rdx
+      let b := emitPop64 b rcx
+      let b := emitPop64 b rax
+      let b := emitPop64 b r14
+      let b := emitPop64 b r13
+      let b := emitPop64 b r12
+      let b := emitPop64 b r10
+      let b := emitPop64 b r11
+      let cowRetryPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      let cowFailPopOff := b.bytes.size
+      let b := emitPop64 b r9
+      let b := emitPop64 b r8
+      let b := emitPop64 b rdi
+      let b := emitPop64 b rsi
+      let b := emitPop64 b rdx
+      let b := emitPop64 b rcx
+      let b := emitPop64 b rax
+      let cowFailJmpPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      (b, some (cowOff, cowNullPatch, cowErrPatch, cowRetryPatch, cowFailPopOff, cowFailJmpPatch))
+    else (b, none)
+  b.withBytes fun bytes0 =>
+    let bytes := patchRel32At bytes0 skipExtPatch failOff
+    let bytes := patchRel32At bytes nullExtPatch failOff
+    let bytes := patchRel32At bytes bsDonePatch bsDoneOff
+    let bytes := patchRel32At bytes bsBackPatch bsLoopOff
+    let bytes := patchRel32At bytes loZeroPatch failOff
+    let bytes := patchRel32At bytes belowPatch failOff
+    let bytes := patchRel32At bytes lenLtPatch failOff
+    let bytes := patchRel32At bytes offGtPatch failOff
+    let bytes := match wrPatches?, cowInfo? with
+      | some (hitP, cowP, failP), some (cowOff, cowNullP, cowErrP, cowRetryP, cowFailPopOff, cowFailJmpP) =>
+        let bytes := patchRel32At bytes hitP hitOff
+        let bytes := patchRel32At bytes cowP cowOff
+        let bytes := patchRel32At bytes failP failOff
+        let bytes := patchRel32At bytes cowNullP failOff
+        let bytes := patchRel32At bytes cowErrP cowFailPopOff
+        let bytes := patchRel32At bytes cowRetryP retryTopOff
+        patchRel32At bytes cowFailJmpP failOff
+      | _, _ => bytes
+    bytes
 
 /-- Emit compact slow-path load (`ldx w dst src off`): `~22 B`, calls shared `translateLoadTgt`.
     Writes `fault_vaddr` on miss before jumping to `faultAvTgt`. -/
@@ -1430,7 +1745,8 @@ def emitX64SlowLoad (b : CodeBuf) (w : MemWidth) (dst src : Reg) (off : Int16)
   let b := emitAlu64ri32 b .add rsp 8    -- drop saved `vaddr`
   let b := if dst.toNat < 10 then emitMemLoadWidth b w (hostRegOf dst) rax 0 else b
   let delta : Int := (okLandOff : Int) - ((okOff + 2 : Nat) : Int)
-  { b with bytes := b.bytes.set! (okOff + 1) (Int8.ofInt delta).toUInt8 }
+  let ⟨bytes0, pcOffs0, fixups0⟩ := b
+  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixups := fixups0 }
 
 /-- Emit compact slow-path store (`stx w dst src off` or `stImm w dst off imm`), calling `translateStoreTgt`. -/
 def emitX64SlowStoreReg (b : CodeBuf) (w : MemWidth) (dst src : Reg) (off : Int16)
@@ -1461,7 +1777,8 @@ def emitX64SlowStoreReg (b : CodeBuf) (w : MemWidth) (dst src : Reg) (off : Int1
       let b := emitMov64rm b rcx rsp frameOffGuestR10
       emitMemStoreWidth b w rax 0 rcx
   let delta : Int := (okLandOff : Int) - ((okOff + 2 : Nat) : Int)
-  { b with bytes := b.bytes.set! (okOff + 1) (Int8.ofInt delta).toUInt8 }
+  let ⟨bytes0, pcOffs0, fixups0⟩ := b
+  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixups := fixups0 }
 
 def emitX64SlowStoreImm (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) (imm : Int32)
     (translateStoreTgt faultAvTgt : UInt32) : CodeBuf :=
@@ -1492,7 +1809,8 @@ def emitX64SlowStoreImm (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) (
       let b := emitSext32Compact b rcx imm
       emitMemStoreWidth b w rax 0 rcx
   let delta : Int := (okLandOff : Int) - ((okOff + 2 : Nat) : Int)
-  { b with bytes := b.bytes.set! (okOff + 1) (Int8.ofInt delta).toUInt8 }
+  let ⟨bytes0, pcOffs0, fixups0⟩ := b
+  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixups := fixups0 }
 
 #trjitt_verify_axioms invertCond_invert
 

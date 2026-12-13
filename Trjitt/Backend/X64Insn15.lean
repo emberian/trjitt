@@ -130,7 +130,7 @@ end X64Insn15
 /-- Zero-allocation direct `CodeBuf` emission of an unboxed `X64Insn15` (`0` `List` cons cells!). -/
 @[inline] def _root_.Trjitt.Tactics.FrameSpec.CodeBuf.emitX64Insn15
     (b : CodeBuf) (i : X64Insn15) : CodeBuf :=
-  { b with bytes := X64Insn15.emitGo i b.bytes 0 (min i.len.toNat 15) }
+  b.withBytes fun bytes => X64Insn15.emitGo i bytes 0 (min i.len.toNat 15)
 
 /-! ## 2. Pure-Kernel Bit-Lane & `CodeBuf.emitX64Insn15` Soundness Lemmas -/
 

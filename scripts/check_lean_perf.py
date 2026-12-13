@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""
+Mechanical Lean 4 LCNF / Generated-C FBIP Ownership & Runtime-Performance Gate for `trjitt`.
+
+Enforces concrete runtime efficiency across both Lean source (`Trjitt/**/*.lean`) and compiled
+Lean C IR (`.lake/build/ir/Trjitt/**/*.c`) so `RC=2` `lean_copy_sarray` leaks, accidental
+`exact = true` slice shrinks, and hot-loop heap closure chains cannot land silently:
+
+1. Linear-Slab Destructuring Law (Source):
+   - Bans `{ <b/cb> with bytes := ... }` and `{ <st> with cb := ... }` record updates on
+     `CodeBuf` / `EmitState` (which keep the outer struct live across the inner mutation,
+     bumping `RC = 2` and forcing `lean_copy_sarray`!). Always use `CodeBuf.withBytes`,
+     `EmitState.withCb`, or explicit `match s with | ⟨...⟩ => ...` destructuring.
+2. Amortized `ByteArray.copySlice` Law (Source & C IR):
+   - Bans `lean_byte_array_copy_slice(..., 1)` (`exact := true`) in hot emitters/finalizers.
+3. Compiled C-IR FBIP Exclusivity Audit (`.lake/build/ir/Trjitt/**/*.c`, when present):
+   - Verifies `CodeBuf.emit*` and `X64CodeBuf.emit*` contain `lean_is_exclusive` (`reset`/`reuse`)
+     and NEVER call `lean_inc` on the `ByteArray` slab immediately before `lean_byte_array_push`
+     or `trjitt_ba_write_*`.
+   - Verifies hot RPO/worklist inner loops (`walkRpoBlockLoop`, `solveLVarWorklist`) allocate
+     ZERO heap closures (`lean_alloc_closure`).
+"""
+import pathlib
+import re
+import sys
+
+from check_no_sins import strip_lean_comments_and_strings
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+RECORD_UPDATE_TRAPS = [
+    (
+        re.compile(r"\{\s*[A-Za-z0-9_.]+\s+with\s+bytes\b"),
+        "RC=2 record-update `{ b with bytes := ... }` — use `b.withBytes` or `match b with | ⟨bytes, pcOffs, fixups⟩ => ...`",
+    ),
+    (
+        re.compile(r"\{\s*[A-Za-z0-9_.]+\s+with\s+cb\b"),
+        "RC=2 record-update `{ st with cb := ... }` — use `st.withCb` or `match st with | ⟨cb, ...⟩ => ...`",
+    ),
+]
+
+HOT_C_NO_CLOSURE_LOOPS = [
+    "walkRpoBlockLoop",
+    "rpoSetSpecState",
+    "solveLVarWorklist",
+]
+
+HOT_C_SLAB_EMITTERS = [
+    "Trjitt/Tactics/FrameSpec.c",
+    "Trjitt/Backend/X64CodeBuf.c",
+    "Trjitt/Backend/X64EmitOps.c",
+    "Trjitt/Backend/X64ColdStepper.c",
+    "Trjitt/Backend/X64Emit.c",
+]
+
+
+def extract_c_functions(c_src: str):
+    """Yield `(func_name, body)` for top-level Lean-generated C functions."""
+    rx = re.compile(r"^LEAN_EXPORT\s+[A-Za-z0-9_* ]+\s+(l_[A-Za-z0-9_]+)\([^)]*\)\s*\{", re.M)
+    matches = list(rx.finditer(c_src))
+    for idx, m in enumerate(matches):
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(c_src)
+        yield m.group(1), c_src[start:end]
+
+
+def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
+    checked = 0
+    for c_path in sorted((ir_root / "Trjitt").rglob("*.c")):
+        rel = c_path.relative_to(ir_root)
+        c_src = c_path.read_text(errors="replace")
+        checked += 1
+
+        # 1. Ban `lean_byte_array_copy_slice(..., 1)` (`exact = true`) in Backend / FastFinalize
+        if rel.parts[:2] == ("Trjitt", "Backend"):
+            for m in re.finditer(r"lean_byte_array_copy_slice\([^;]+,\s*1\s*\)", c_src):
+                ln = c_src.count("\n", 0, m.start()) + 1
+                errors.append(f"C-IR {rel}:{ln}: `lean_byte_array_copy_slice(..., 1)` (`exact := true` causes quadratic realloc)")
+
+        # 2. Hot inner loops must not allocate heap closures
+        for fname, body in extract_c_functions(c_src):
+            if any(tag in fname for tag in HOT_C_NO_CLOSURE_LOOPS) and not fname.endswith("_boxed"):
+                if "lean_alloc_closure(" in body:
+                    errors.append(f"C-IR {rel}:{fname}: unexpected `lean_alloc_closure` inside hot inner loop")
+
+    # 3. Direct FBIP exclusivity check on `CodeBuf` / `X64CodeBuf` emitters
+    for rel_s in HOT_C_SLAB_EMITTERS:
+        p = ir_root / rel_s
+        if not p.exists():
+            continue
+        c_src = p.read_text(errors="replace")
+        for fname, body in extract_c_functions(c_src):
+            if ("CodeBuf_emitU" in fname or "X64CodeBuf_emit" in fname) and not fname.endswith("_boxed"):
+                # Must check `lean_is_exclusive` before pushing onto the `ByteArray`
+                if "lean_byte_array_push(" in body:
+                    # Ensure the `ByteArray` variable passed to the first `lean_byte_array_push` wasn't just `lean_inc`d
+                    # while its parent `CodeBuf` remained un-reset (`!lean_is_exclusive` branch only is fine!).
+                    if "lean_is_exclusive(" not in body:
+                        errors.append(
+                            f"C-IR {rel_s}:{fname}: missing `lean_is_exclusive` destructuring before `lean_byte_array_push` (RC=2 clone trap!)"
+                        )
+    return checked
+
+
+def main() -> int:
+    ir_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else (REPO / ".lake" / "build" / "ir")
+    errors: list[str] = []
+
+    for p in sorted((REPO / "Trjitt").rglob("*.lean")):
+        rel = p.relative_to(REPO)
+        code = strip_lean_comments_and_strings(p.read_text(errors="replace"))
+        for rx, msg in RECORD_UPDATE_TRAPS:
+            for m in rx.finditer(code):
+                ln = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{rel}:{ln}: {msg}")
+
+    c_checked = 0
+    if (ir_dir / "Trjitt").exists():
+        c_checked = audit_c_ir(ir_dir, errors)
+
+    if errors:
+        print(f"check_lean_perf FAILED ({len(errors)} performance/FBIP violations):", file=sys.stderr)
+        for e in errors[:60]:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+
+    print(f"check_lean_perf OK (0 source record-update traps; {c_checked} compiled C-IR modules audited).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

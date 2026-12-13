@@ -34,7 +34,7 @@ extern "C" {
 typedef struct TrjittNativeCtx TrjittNativeCtx;
 typedef int64_t (*trjitt_host_syscall_cb_t)(TrjittNativeCtx *);
 
-/* `0xC0` = 192 bytes; byte-identical to `struct TrjittNativeCtx` in `ffi/trjitt_ffi.c`.
+/* `0xF8` = 248 bytes; byte-identical to `struct TrjittNativeCtx` in `ffi/trjitt_ffi.c`.
  * A syscall callback reads `syscall_id`, `regs`, `cu`; it may rewrite `regs` and `cu`;
  * it stops execution by writing a non-zero `exit_code` (native code then exits with it). */
 struct TrjittNativeCtx {
@@ -53,12 +53,22 @@ struct TrjittNativeCtx {
     uint64_t rodata_vaddr;                      /* 0xA8 (ignored by v3 code: rodata at 0) */
     trjitt_host_syscall_cb_t syscall_trampoline;/* 0xB0 (NULL: every syscall aborts) */
     void    *user_data;                         /* 0xB8 */
+    uint64_t halt_pc;                           /* 0xC0 written on every halt: sBPF pc of the
+                                                        instruction that halted (exit included) */
+    /* Store views: pointer and length the store path uses. `*_wptr` is the region pointer;
+       `*_wlen` is the region length if the region is writable and 0 if it is read-only. */
+    uint8_t *stack_wptr;                        /* 0xC8 */
+    uint64_t stack_wlen;                        /* 0xD0 */
+    uint8_t *heap_wptr;                         /* 0xD8 */
+    uint64_t heap_wlen;                         /* 0xE0 */
+    uint8_t *input_wptr;                        /* 0xE8 */
+    uint64_t input_wlen;                        /* 0xF0 */
 };
 
 /* Opaque compiled program. */
 typedef struct TrjittHostProgram TrjittHostProgram;
 
-/* Returns `sizeof(TrjittNativeCtx)` (`0xC0`) for host-side layout checks. */
+/* Returns `sizeof(TrjittNativeCtx)` (`0xF8`) for host-side layout checks. */
 uint64_t trjitt_host_ctx_size(void);
 
 /* Verify + optimize + compile `code` (`code_len` bytes, multiple of 8) entered at `entry_pc`

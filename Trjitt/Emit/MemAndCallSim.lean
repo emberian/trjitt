@@ -123,13 +123,13 @@ theorem memAndCallSim_lnsym_nonVacuous_witness :
   have hcanCtx : witnessArena.ctxSpan.canonicalLa48 := witnessArena_disjoint.ctx_canonical
   -- Step-by-step preservation of all 8 `ctxBase + 104..160` metadata fields
   have hdisj8 : ∀ (st : ArmState) (o1 o2 : Nat) (v : BitVec 64),
-      o1 + 8 ≤ 168 → o2 + 8 ≤ 168 → (o1 + 8 ≤ o2 ∨ o2 + 8 ≤ o1) →
+      o1 + 8 ≤ 248 → o2 + 8 ≤ 248 → (o1 + 8 ≤ o2 ∨ o2 + 8 ≤ o1) →
       read_mem_bytes 8 (witnessArena.ctxBase + BitVec.ofNat 64 o2)
         (write_mem_bytes 8 (witnessArena.ctxBase + BitVec.ofNat 64 o1) v st) =
       read_mem_bytes 8 (witnessArena.ctxBase + BitVec.ofNat 64 o2) st :=
     fun st o1 o2 v h1 h2 hd => read_mem_bytes_of_write_mem_bytes_disjoint_offsets st witnessArena.ctxSpan o1 8 o2 8 v hcanCtx
       (by dsimp only [NativeArena.ctxSpan]; exact h1) (by dsimp only [NativeArena.ctxSpan]; exact h2) hd
-  have hnw8 : ∀ o : Nat, o + 8 ≤ 168 → (witnessArena.ctxBase + BitVec.ofNat 64 o).toNat + 8 ≤ 2 ^ 64 := by
+  have hnw8 : ∀ o : Nat, o + 8 ≤ 248 → (witnessArena.ctxBase + BitVec.ofNat 64 o).toNat + 8 ≤ 2 ^ 64 := by
     intro o ho
     have hcan := hcanCtx
     unfold HostSpan.canonicalLa48 la48UserLimit at hcan
@@ -184,7 +184,7 @@ theorem memAndCallSim_lnsym_nonVacuous_witness :
   have hmem_zero_reg : ∀ rid : MemRegionId, ∀ i, i < witnessArena.regionLen rid →
       witnessArmStateMem.mem (witnessArena.regionPtr rid + BitVec.ofNat 64 i) = 0#8 := by
     intro rid i hi
-    have hpres := fun (st : ArmState) (o : Nat) (v : BitVec 64) (ho : o + 8 ≤ 168) =>
+    have hpres := fun (st : ArmState) (o : Nat) (v : BitVec 64) (ho : o + 8 ≤ 248) =>
       write_mem_bytes_preserves_disjoint_span st witnessArena.ctxSpan (witnessArena.regionSpan rid) o 8 v
         hcanCtx (witnessArena_disjoint.region_canonical rid) (witnessArena_disjoint.ctx_disjoint_region rid) ho i hi
     dsimp only [NativeArena.regionSpan, NativeArena.ctxSpan] at hpres

@@ -1904,7 +1904,7 @@ def stepCarry (prog : CarryProg) (sys : SyscallHandler) (st : IrState) : CarrySt
   if st.vm.cu ≤ 0 then
     .halt .outOfCompute st.vm
   else if st.vm.pc ≥ prog.numSlots then
-    .halt .executionOverrun st.vm
+    .halt .executionOverrun { st.vm with cu := st.vm.cu - 1 }
   else
     match prog.ops[st.vm.pc]! with
     | none => .halt .invalidCallTarget st.vm

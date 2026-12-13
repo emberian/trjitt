@@ -3448,6 +3448,21 @@ private def assembleChunks (chunks : Array X64Chunk) : Except String ByteArray :
     cur := endOff
   return out
 
+/-- `TrjittNativeCtx.halt_pc` (`[rdi + 0xC0]`). -/
+private def haltPcOff : Int32 := 192
+
+/-- `MOV qword [rdi + 0xC0], pc` (`REX.W C7 /0 id`): record the sBPF pc of the halting
+    instruction. Every halt writes it before reaching `.epilogue_store` (`compileIrX64` rejects
+    programs with `numSlots ≥ 2^31`, so the sign-extended imm32 is the pc itself). -/
+private def emitStoreHaltPc (pc : Nat) : List Byte :=
+  [rexByte true false false false, 0xC7#8] ++ encodeMemRM 0 rdi haltPcOff ++ le32i (Int32.ofNat pc)
+
+/-- The labels a chunk sequence branches to (used to emit only referenced fault trampolines). -/
+private def chunkTargets (cs : Array X64Chunk) : List String :=
+  cs.toList.filterMap fun c => match c with
+    | .jmp32 t | .jcc32 _ t | .guardedDiv64 _ _ _ t | .guardedDiv32 _ _ _ t => some t
+    | _ => none
+
 /-- Emit SysV x86-64 prologue matching `ffi/trjitt_ffi.c` (`rdi = TrjittNativeCtx *ctx`):
     saves callee-saved GPRs, optionally initializes `[rsp+0/8/16]` (`call_depth=0`, `win=0`, `swin=0`),
     loads pinned `r0..r9` and `r15 = cu`, and enters `entryLabel` (falling straight through when adjacent). -/
@@ -3468,7 +3483,8 @@ private def emitPrologue (entryLabel : String) (fallthroughEntry : Bool := false
 
 /-- Emit shared SysV x86-64 epilogues (all 8 `Sbpf.ExitCode`s + O(1) call-stack unwind).
     Places `.halt_ok` immediately before `.epilogue_store` so normal exit falls straight through. -/
-private def emitEpilogues (hasCalls : Bool := true) (allocHeader : Bool := true) : Array X64Chunk :=
+private def emitEpilogues (numSlots : Nat) (hasCalls : Bool := true) (allocHeader : Bool := true) :
+    Array X64Chunk :=
   let haltStub (nm : String) (code : ExitCode) : Array X64Chunk :=
     #[.label nm, .raw (mov32ri rax code.toUInt32), .jmp32 ".epilogue_store"]
   let unwind : List Byte :=
@@ -3495,10 +3511,12 @@ private def emitEpilogues (hasCalls : Bool := true) (allocHeader : Bool := true)
   haltStub ".halt_invalid_call" .invalidCallTarget ++
   haltStub ".halt_overrun"      .executionOverrun ++
   haltStub ".halt_syscall"      .syscallAbort ++
-  -- Falling off `.text` checks `cu ≤ 0` FIRST (exact match with `Sbpf.stepInsn`!).
+  -- Falling off `.text` (every target is `< numSlots`, so the halting pc is `numSlots`) checks
+  -- `cu ≤ 0` first and then charges one CU, as `Sbpf.stepInsn` does.
   #[.label ".halt_overrun_check",
-    .raw (test64rr r15 r15),
+    .raw (emitStoreHaltPc numSlots ++ test64rr r15 r15),
     .jcc32 .le ".halt_ooc",
+    .raw (alu64ri32 .sub r15 1),
     .jmp32 ".halt_overrun",
     -- Hot normal exit falls directly into `.epilogue_store` with zero jump:
     .label ".halt_ok",
@@ -3540,13 +3558,15 @@ private def emitTranslateHelpers (ver : Version) : Array X64Chunk :=
   emitRegionCheck 0x300000000 136 144 ".tr_r_rodata" ++
   emitRegionCheckWith loadRoBase 104 112 ".tr_r_miss" ++
   #[.raw (alu32rr .xor rcx rcx ++ X64Encoder.pop64 rax ++ ret)] ++
-  -- `.translate_w`: stack -> input -> heap -> 0 (rodata is read-only!)
+  -- `.translate_w`: stack -> input -> heap -> 0 (rodata is read-only!) through the store views
+  -- (`*_wptr`, `*_wlen` at `[rdi + 200..240]`; `wlen` is `0` for a read-only region).
   #[.label ".translate_w", .raw (X64Encoder.push64 rax)] ++
-  emitRegionCheck 0x200000000 120 128 ".tr_w_input" ++
-  emitRegionCheck 0x400000000 152 160 ".tr_w_heap" ++
-  emitRegionCheck 0x300000000 136 144 ".tr_w_miss" ++
+  emitRegionCheck 0x200000000 200 208 ".tr_w_input" ++
+  emitRegionCheck 0x400000000 232 240 ".tr_w_heap" ++
+  emitRegionCheck 0x300000000 216 224 ".tr_w_miss" ++
   #[.raw (alu32rr .xor rcx rcx ++ X64Encoder.pop64 rax ++ ret)] ++
-  -- `.check_stack_win`: checks `[rax, rax + rdx)` inside `stack` only (noWrap64 + stack bounds).
+  -- `.check_stack_win` / `.check_stack_win_w`: checks `[rax, rax + rdx)` inside `stack` only
+  -- (noWrap64 + stack bounds; the writable variant against `stack_wlen`).
   -- Returns `rcx = stack_ptr + off` on hit, `0` on miss.
   #[.label ".check_stack_win",
     .raw (mov64rr rcx rax ++ alu64rr .add rcx rdx),
@@ -3555,7 +3575,13 @@ private def emitTranslateHelpers (ver : Version) : Array X64Chunk :=
   emitRegionCheck 0x200000000 120 128 ".csw_pop_miss" ++
   #[.raw (alu32rr .xor rcx rcx ++ X64Encoder.pop64 rax ++ ret),
     .label ".csw_miss",
-    .raw (alu32rr .xor rcx rcx ++ ret)]
+    .raw (alu32rr .xor rcx rcx ++ ret)] ++
+  #[.label ".check_stack_win_w",
+    .raw (mov64rr rcx rax ++ alu64rr .add rcx rdx),
+    .jcc32 .b ".csw_miss",
+    .raw (X64Encoder.push64 rax)] ++
+  emitRegionCheck 0x200000000 200 208 ".csww_pop_miss" ++
+  #[.raw (alu32rr .xor rcx rcx ++ X64Encoder.pop64 rax ++ ret)]
 
 /-- Load guest register `r` (`0..10`) into scratch register `tmp`. -/
 private def emitLoadGuest (tmp : X64Reg) (r : Sbpf.Reg) : List Byte :=
@@ -3797,7 +3823,7 @@ private def emitSbpfInsn (ver : Version) (numSlots : Nat) (pc : Nat) (uid : Stri
       mov64mr rdi 0  r8  ++ mov64mr rdi 8  r9  ++ mov64mr rdi 16 r10 ++ mov64mr rdi 24 r11 ++
       mov64mr rdi 32 r12 ++ mov64mr rdi 40 r13 ++ mov64mr rdi 48 r14 ++ mov64mr rdi 56 rbx ++
       mov64mr rdi 64 rbp ++ mov64mr rdi 72 rsi ++ mov64mr rdi 88 r15 ++
-      mov32mi rdi 96 0 ++ mov32mi rdi 100 hash
+      mov32mi rdi 96 0 ++ mov32mi rdi 100 hash ++ emitStoreHaltPc pc
     let callC : List Byte :=
       -- Save `ctx` (`rdi`) and `rsp` in SysV callee-saved `rbx`/`rbp`, enforce 16-byte stack alignment,
       -- invoke `int64_t (*trampoline)(TrjittNativeCtx *ctx)` (`call rax` = `FF D0`), then restore.
@@ -3846,27 +3872,34 @@ private def emitSbpfInsn (ver : Version) (numSlots : Nat) (pc : Nat) (uid : Stri
       .jmp32 (if nextPc < numSlots then pcLabel nextPc else ".halt_overrun_check")]
   | .exit =>
     if !hasCalls then
-      #[.jmp32 ".halt_ok"]
+      #[.raw (emitStoreHaltPc pc), .jmp32 ".halt_ok"]
     else
-      #[.raw (mov64rm rax rsp 0 ++ test64rr rax rax),
+      #[.raw (emitStoreHaltPc pc ++ mov64rm rax rsp 0 ++ test64rr rax rax),
         .jcc32 .e ".halt_ok",
         .raw (alu64ri32 .add rsp 24 ++ X64Encoder.pop64 rax ++
               X64Encoder.pop64 rcx ++ mov64mr rdi 80 rcx ++
               X64Encoder.pop64 rsi ++ X64Encoder.pop64 rbp ++ X64Encoder.pop64 rbx ++ X64Encoder.pop64 r14 ++
               jmpReg rax)]
 
-/-- Emit a fault-refund trampoline (adds `refund` back to `r15` on fast path before halting). -/
-private def emitFaultTrampoline (lbl : String) (refund : Nat) (haltLbl : String) : Array X64Chunk :=
-  if refund == 0 then
-    #[.label lbl, .jmp32 haltLbl]
-  else
-    #[.label lbl, .raw (alu64ri32 .add r15 (Int32.ofInt refund)), .jmp32 haltLbl]
+/-- Emit a per-op fault trampoline: records the halting `pc` and adds `refund` back to `r15`
+    (the CUs the fast path deducted for the rest of the block) before halting. -/
+private def emitFaultTrampoline (lbl : String) (pc refund : Nat) (haltLbl : String) : Array X64Chunk :=
+  let refundBs := if refund == 0 then [] else alu64ri32 .add r15 (Int32.ofInt refund)
+  #[.label lbl, .raw (emitStoreHaltPc pc ++ refundBs), .jmp32 haltLbl]
+
+/-- Fast-path fault trampolines for the per-op labels `cs` actually branches to. -/
+private def emitOpTrampolines (cs : Array X64Chunk) (pc refund : Nat)
+    (lbls : List (String × String)) : Array X64Chunk :=
+  let tgts := chunkTargets cs
+  lbls.foldl (fun acc (lbl, haltLbl) =>
+    if tgts.contains lbl then acc ++ emitFaultTrampoline lbl pc refund haltLbl else acc) #[]
 
 /-- Compile a `Trjitt.Sbpf.VerifiedProgram` directly to native SysV Linux x86-64 machine code
     (`void (*)(TrjittNativeCtx *ctx)`, `rdi = ctx`) with per-block CU metering, exact early-fault
     CU refund, cold slow-path OOC fallback, `#DE`-free guarded division, 4-region memory bounds
     checking, and depth-64 internal calls. -/
 def compileSbpfX64 (prog : VerifiedProgram) : Except String ByteArray := do
+  if prog.numSlots ≥ 2147483648 then throw "x86-64: numSlots ≥ 2^31 (halt pc must fit an imm32)"
   let pcLbl (pc : Nat) : String := s!".pc_{pc}"
   let slowPcLbl (pc : Nat) : String := s!".slow_pc_{pc}"
   let hasCalls : Bool := prog.insns.any fun o => match o with
@@ -3903,35 +3936,23 @@ def compileSbpfX64 (prog : VerifiedProgram) : Except String ByteArray := do
       chunks := chunks.push (.jcc32 .l slowBlkLbl)
       chunks := chunks.push (.raw (alu64ri32 .sub r15 (Int32.ofInt K)))
     else
-      chunks := chunks.push (.raw (test64rr r15 r15))
+      chunks := chunks.push (.raw (emitStoreHaltPc blk.startPc ++ test64rr r15 r15))
       chunks := chunks.push (.jcc32 .le ".halt_ooc")
     for j in [0:K] do
       let (ipc, insn) := bInsns[j]!
       let refund := K - (j + 1)
-      let mkTramp (tag haltLbl : String) : String :=
-        if refund == 0 then haltLbl else s!".rf_{bIdx}_{j}_{tag}"
-      let fDiv     := mkTramp "div"   ".halt_div"
-      let fAcc     := mkTramp "acc"   ".halt_access"
-      let fDepth   := mkTramp "depth" ".halt_call_depth"
-      let fInvCall := mkTramp "inv"   ".halt_invalid_call"
-      let fSys     := mkTramp "sys"   ".halt_syscall"
-      if refund > 0 then
-        match insn with
-        | .alu64Reg op _ _ | .alu64Imm op _ _ | .alu32Reg op _ _ | .alu32Imm op _ _ =>
-          if isDivOp op || op == .uhmul || op == .shmul || op == .hor64 then
-            coldChunks := coldChunks ++ emitFaultTrampoline fDiv refund ".halt_div"
-        | .ldx _ _ _ _ | .stx _ _ _ _ | .stImm _ _ _ _ =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fAcc refund ".halt_access"
-        | .callImm _ =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
-        | .callReg _ =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fInvCall refund ".halt_invalid_call"
-          coldChunks := coldChunks ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
-        | .callSyscall _ =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fSys refund ".halt_syscall"
-        | _ => pure ()
-      chunks := chunks ++ emitSbpfInsn prog.version prog.numSlots ipc s!"f_{bIdx}_{j}" insn
+      let mkTramp (tag : String) : String := s!".rf_{bIdx}_{j}_{tag}"
+      let fDiv     := mkTramp "div"
+      let fAcc     := mkTramp "acc"
+      let fDepth   := mkTramp "depth"
+      let fInvCall := mkTramp "inv"
+      let fSys     := mkTramp "sys"
+      let cs := emitSbpfInsn prog.version prog.numSlots ipc s!"f_{bIdx}_{j}" insn
         pcLbl fDiv fAcc fDepth fInvCall fSys hasCalls
+      chunks := chunks ++ cs
+      coldChunks := coldChunks ++ emitOpTrampolines cs ipc refund
+          [(fDiv, ".halt_div"), (fAcc, ".halt_access"), (fDepth, ".halt_call_depth"),
+           (fInvCall, ".halt_invalid_call"), (fSys, ".halt_syscall")]
     -- Fallthrough after block (elide jump when next hot block starts at `blk.endPc`):
     let needsFallthrough := match bInsns.back? with
       | some (_, .ja _) | some (_, .exit) | some (_, .callImm _) | some (_, .callReg _) | some (_, .callSyscall _) => false
@@ -3947,14 +3968,16 @@ def compileSbpfX64 (prog : VerifiedProgram) : Except String ByteArray := do
     for j in [0:K] do
       let (ipc, insn) := bInsns[j]!
       coldChunks := coldChunks.push (.label (slowPcLbl ipc))
-      coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+      -- Slow path: record the pc up front, so its faults branch to the shared halts directly.
+      coldChunks := coldChunks.push (.raw (emitStoreHaltPc ipc ++ test64rr r15 r15))
       coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
       coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1))
       coldChunks := coldChunks ++ emitSbpfInsn prog.version prog.numSlots ipc s!"s_{bIdx}_{j}" insn
         pcLbl ".halt_div" ".halt_access" ".halt_call_depth" ".halt_invalid_call" ".halt_syscall" hasCalls
     if needsFallthrough then
       coldChunks := coldChunks.push (.jmp32 (if blk.endPc < prog.numSlots then pcLbl blk.endPc else ".halt_overrun_check"))
-  chunks := chunks ++ emitEpilogues hasCalls hasCalls ++ coldChunks ++ emitTranslateHelpers prog.version
+  chunks := chunks ++ emitEpilogues prog.numSlots hasCalls hasCalls ++ coldChunks ++
+    emitTranslateHelpers prog.version
   chunks := chunks.push (.label ".pc_table")
   chunks := chunks.push (.pcTable pcTableLabels)
   assembleChunks chunks
@@ -4228,7 +4251,7 @@ private def emitIrOp (ver : Version) (numSlots : Nat) (pc : Nat) (uid : String) 
       if canFit then
         let addMin := if minOff == 0 then [] else alu64ri32 .add rax (Int32.ofInt minOff)
         #[.raw (bumpBs ++ addMin ++ mov32ri rdx span.toUInt32),
-          .call32 ".check_stack_win",
+          .call32 (if writable then ".check_stack_win_w" else ".check_stack_win"),
           .raw (mov64mr rsp 16 rcx)]
       else
         #[.raw (bumpBs ++ alu32rr .xor rcx rcx ++ mov64mr rsp 16 rcx)]
@@ -4252,6 +4275,7 @@ private def emitIrOp (ver : Version) (numSlots : Nat) (pc : Nat) (uid : String) 
     exploiting `WindowedRce` (`rcx` / `[rsp + 8]` cached host pointer), `DynamicFrame` (`rcx` / `[rsp + 16]`
     cached stack pointer), `Peephole` (`nop` elimination & fused compare-and-branch), and cold-code splitting! -/
 def compileIrX64 (prog : IrProg) : Except String ByteArray := do
+  if prog.numSlots ≥ 2147483648 then throw "x86-64: numSlots ≥ 2^31 (halt pc must fit an imm32)"
   let pcLbl (pc : Nat) : String := s!".pc_{pc}"
   let slowPcLbl (pc : Nat) : String := s!".slow_pc_{pc}"
   -- Partition `prog.ops` into contiguous IR basic blocks respecting `isLeader` and `fusedCmpBranch` 2-slot jumps.
@@ -4315,7 +4339,7 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
       chunks := chunks.push (.jcc32 .l slowBlkLbl)
       chunks := chunks.push (.raw (alu64ri32 .sub r15 (Int32.ofInt K)))
     else
-      chunks := chunks.push (.raw (test64rr r15 r15))
+      chunks := chunks.push (.raw (emitStoreHaltPc startPc ++ test64rr r15 r15))
       chunks := chunks.push (.jcc32 .le ".halt_ooc")
     let mut win? : Option ActiveWin := none
     let mut swin? : Option ActiveStackWin := none
@@ -4327,39 +4351,19 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
       let faultCu := match op with | .fusedCmpBranch _ _ => cumCu + 1 | _ => cumCu + op.cuCost
       let refund := K - faultCu
       cumCu := cumCu + op.cuCost
-      let mkTramp (tag haltLbl : String) : String :=
-        if refund == 0 then haltLbl else s!".rf_{bIdx}_{j}_{tag}"
-      let fDiv     := mkTramp "div"   ".halt_div"
-      let fAcc     := mkTramp "acc"   ".halt_access"
-      let fDepth   := mkTramp "depth" ".halt_call_depth"
-      let fInvCall := mkTramp "inv"   ".halt_invalid_call"
-      let fSys     := mkTramp "sys"   ".halt_syscall"
-      if refund > 0 then
-        match op with
-        | .sbpf (.alu64Reg aop _ _) | .sbpf (.alu64Imm aop _ _)
-        | .sbpf (.alu32Reg aop _ _) | .sbpf (.alu32Imm aop _ _) =>
-          if isDivOp aop || aop == .uhmul || aop == .shmul || aop == .hor64 then
-            coldChunks := coldChunks ++ emitFaultTrampoline fDiv refund ".halt_div"
-        | .sbpf (.ldx _ _ _ _) | .sbpf (.stx _ _ _ _) | .sbpf (.stImm _ _ _ _)
-        | .checkedWindow _ _ _ _ _ | .fastMemLoad _ _ _ _ | .fastMemStoreReg _ _ _ _
-        | .fastMemStoreImm _ _ _ _ | .fastStackLoad _ _ _ | .fastStackStoreReg _ _ _
-        | .fastStackStoreImm _ _ _ =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fAcc refund ".halt_access"
-        | .sbpf (.callImm _) =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
-        | .sbpf (.callReg _) =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fInvCall refund ".halt_invalid_call"
-          coldChunks := coldChunks ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
-        | .sbpf (.callSyscall _) =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fSys refund ".halt_syscall"
-        | .fusedCmpBranch _ _ =>
-          coldChunks := coldChunks ++ emitFaultTrampoline fDiv refund ".halt_div"
-        | _ => pure ()
+      let mkTramp (tag : String) : String := s!".rf_{bIdx}_{j}_{tag}"
+      let fDiv     := mkTramp "div"
+      let fAcc     := mkTramp "acc"
+      let fDepth   := mkTramp "depth"
+      let fInvCall := mkTramp "inv"
+      let fSys     := mkTramp "sys"
       let isLast := j + 1 == bOps.size
       let (cs, coldOp, w1, sw1, rc1) := emitIrOp prog.version prog.numSlots ipc s!"f_{bIdx}_{j}" op win? swin? rcxC
         pcLbl fDiv fAcc fDepth fInvCall fSys hasCalls (if isLast then nextStartPc? else none)
       chunks := chunks ++ cs
-      coldChunks := coldChunks ++ coldOp
+      coldChunks := coldChunks ++ coldOp ++ emitOpTrampolines (cs ++ coldOp) ipc refund
+          [(fDiv, ".halt_div"), (fAcc, ".halt_access"), (fDepth, ".halt_call_depth"),
+           (fInvCall, ".halt_invalid_call"), (fSys, ".halt_syscall")]
       win? := w1
       swin? := sw1
       rcxC := rc1
@@ -4381,21 +4385,23 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
       coldChunks := coldChunks.push (.label (slowPcLbl ipc))
       match op with
       | .nop cost =>
-        coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+        coldChunks := coldChunks.push (.raw (emitStoreHaltPc ipc ++ test64rr r15 r15))
         coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
         coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 (Int32.ofInt cost)))
       | .fusedCmpBranch fb _ =>
         -- Exact match with `Ir.stepIr`: deduct 1 CU, check `cu ≤ 0`, deduct 2nd CU, branch!
-        coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+        -- The second check halts at the branch's pc (`ipc + 1`); a fault halts at `ipc`.
+        coldChunks := coldChunks.push (.raw (emitStoreHaltPc ipc ++ test64rr r15 r15))
         coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
-        coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1))
-        coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+        coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1 ++ emitStoreHaltPc (ipc + 1) ++
+          test64rr r15 r15))
         coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
-        coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1))
+        coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1 ++ emitStoreHaltPc ipc))
         coldChunks := coldChunks ++ emitFusedBranch prog.version prog.numSlots fb pcLbl ".halt_div" none
         sWin? := none; sSwin? := none
       | _ =>
-        coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+        -- Slow path: record the pc up front, so its faults branch to the shared halts directly.
+        coldChunks := coldChunks.push (.raw (emitStoreHaltPc ipc ++ test64rr r15 r15))
         coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
         coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1))
         -- Always reload `[rsp+8/16]` on slow path (`RcxCache.none`) since interior PCs can be call targets.
@@ -4407,7 +4413,8 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
     if needsFallthrough then
       coldChunks := coldChunks.push (.jmp32 (if endPc < prog.numSlots then pcLbl endPc else ".halt_overrun_check"))
     coldChunks := coldChunks ++ sExtraCold
-  chunks := chunks ++ emitEpilogues hasCalls allocHeader ++ coldChunks ++ emitTranslateHelpers prog.version
+  chunks := chunks ++ emitEpilogues prog.numSlots hasCalls allocHeader ++ coldChunks ++
+    emitTranslateHelpers prog.version
   chunks := chunks.push (.label ".pc_table")
   chunks := chunks.push (.pcTable pcTableLabels)
   assembleChunks chunks

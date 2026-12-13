@@ -523,12 +523,12 @@ theorem HostSpan.canonicalLa48_implies_x86_canonical {sp : HostSpan}
 
 /-- Complete 7-span native JIT arena layout:
 1. W^X executable JIT code buffer `[codeBase, codeBase + codeBytes)`
-2. `TrjittNativeCtx` ABI struct `[ctxBase, ctxBase + 168)`
+2. `TrjittNativeCtx` ABI struct `[ctxBase, ctxBase + 248)`
 3. Host call-frame stack `[spBase, spBase + spSize)` (with `spTop = spBase + spSize`)
 4. Guest `rodata` `[rodataPtr, rodataPtr + rodataLen)` (read-only)
-5. Guest `stack` `[stackPtr, stackPtr + stackLen)` (read-write)
-6. Guest `heap` `[heapPtr, heapPtr + heapLen)` (read-write)
-7. Guest `input` `[inputPtr, inputPtr + inputLen)` (read-write). -/
+5. Guest `stack` `[stackPtr, stackPtr + stackLen)` (writable iff `stackWritable`)
+6. Guest `heap` `[heapPtr, heapPtr + heapLen)` (writable iff `heapWritable`)
+7. Guest `input` `[inputPtr, inputPtr + inputLen)` (writable iff `inputWritable`). -/
 structure NativeArena where
   codeBase  : BitVec 64
   codeBytes : Nat
@@ -543,10 +543,13 @@ structure NativeArena where
   heapLen   : Nat
   inputPtr  : BitVec 64
   inputLen  : Nat
+  stackWritable : Bool := true
+  heapWritable  : Bool := true
+  inputWritable : Bool := true
   deriving DecidableEq, Repr, Inhabited
 
 def NativeArena.codeSpan (a : NativeArena) : HostSpan := ⟨a.codeBase, a.codeBytes⟩
-def NativeArena.ctxSpan (a : NativeArena) : HostSpan := ⟨a.ctxBase, 168⟩
+def NativeArena.ctxSpan (a : NativeArena) : HostSpan := ⟨a.ctxBase, 248⟩
 def NativeArena.hostSpSpan (a : NativeArena) : HostSpan := ⟨a.spBase, a.spSize⟩
 def NativeArena.rodataSpan (a : NativeArena) : HostSpan := ⟨a.rodataPtr, a.rodataLen⟩
 def NativeArena.stackSpan (a : NativeArena) : HostSpan := ⟨a.stackPtr, a.stackLen⟩
@@ -565,6 +568,18 @@ def NativeArena.regionLen (a : NativeArena) : MemRegionId → Nat
   | .heap   => a.heapLen
   | .rodata => a.rodataLen
 
+/-- Whether guest region `rid` accepts stores (`rodata` never does). -/
+def NativeArena.regionWritable (a : NativeArena) : MemRegionId → Bool
+  | .stack  => a.stackWritable
+  | .input  => a.inputWritable
+  | .heap   => a.heapWritable
+  | .rodata => false
+
+/-- The length native stores are checked against (`TrjittNativeCtx.{stack,heap,input}_wlen`):
+the region length when it is writable, `0` (every store misses) when it is not. -/
+def NativeArena.regionWriteLen (a : NativeArena) (rid : MemRegionId) : Nat :=
+  if a.regionWritable rid then a.regionLen rid else 0
+
 def NativeArena.regionSpan (a : NativeArena) (rid : MemRegionId) : HostSpan :=
   ⟨a.regionPtr rid, a.regionLen rid⟩
 
@@ -573,10 +588,10 @@ def NativeArena.allSpans (a : NativeArena) : List HostSpan :=
   [a.codeSpan, a.ctxSpan, a.hostSpSpan, a.rodataSpan, a.stackSpan, a.heapSpan, a.inputSpan]
 
 @[simp] theorem NativeArena.allSpans_length (a : NativeArena) : a.allSpans.length = 7 := rfl
-@[simp] theorem NativeArena.ctxSpan_len (a : NativeArena) : a.ctxSpan.len = 168 := rfl
+@[simp] theorem NativeArena.ctxSpan_len (a : NativeArena) : a.ctxSpan.len = 248 := rfl
 
 /-- **Canonical LA48 Disjoint Arena Invariant (`NativeArenaDisjoint`):**
-Every one of the 7 spans (`code`, `ctx[168]`, `hostStack`, `rodata`, `stack`, `heap`, `input`)
+Every one of the 7 spans (`code`, `ctx[248]`, `hostStack`, `rodata`, `stack`, `heap`, `input`)
 lies strictly below `2^47` (LA48 canonical user space) AND every pair of distinct spans is
 strictly disjoint! -/
 def NativeArenaDisjoint (a : NativeArena) : Prop :=

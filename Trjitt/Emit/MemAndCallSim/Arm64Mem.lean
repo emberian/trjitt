@@ -466,6 +466,14 @@ theorem ScratchFramePreserved.preserves_ctx {arena : NativeArena} {s s' : ArmSta
          (hrm _).trans h1, (hrm _).trans h2, (hrm _).trans h3, (hrm _).trans h4,
          (hrm _).trans h5, (hrm _).trans h6, (hrm _).trans h7, (hrm _).trans h8⟩
 
+theorem ScratchFramePreserved.preserves_wlens {arena : NativeArena} {s s' : ArmState}
+    (hf : ScratchFramePreserved s s') (hw : CtxWriteLensLoaded arena s) : CtxWriteLensLoaded arena s' := by
+  have hrm : ∀ a, read_mem_bytes 8 a s' = read_mem_bytes 8 a s := fun a => by
+    rw [Memory.State.read_mem_bytes_eq_mem_read_bytes, Memory.State.read_mem_bytes_eq_mem_read_bytes, hf.2.1]
+  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hw
+  exact ⟨(hrm _).trans h1, (hrm _).trans h2, (hrm _).trans h3, (hrm _).trans h4,
+    (hrm _).trans h5, (hrm _).trans h6⟩
+
 theorem ScratchFramePreserved.preserves_prog {s s' : ArmState} {base : BitVec 64} {words : List (BitVec 32)}
     (hf : ScratchFramePreserved s s') (hprog : ProgramLoadedAt s base words) :
     ProgramLoadedAt s' base words :=
@@ -914,13 +922,15 @@ theorem regionCheck_lnsym_sound
 
 /-- Full 4-region Solana sBPF runtime virtual-to-host address translation sequence:
 checks `stack` → `input` → `heap` (and `rodata` iff `isWrite = false`), ending with `B trapRel26`.
+Loads go through the regions (`*_ptr`, `*_len`), stores through the store views (`*_wptr`,
+`*_wlen`; `wlen` is `0` for a read-only region).
 Length = `34` words (`136` bytes) for writes (`isWrite = true`), `45` words (`180` bytes) for reads (`isWrite = false`). -/
 def emitMemTranslateWords (isWrite : Bool) (mw : MemWidth) (trapRel26 : BitVec 26) : List (BitVec 32) :=
   let nb := BitVec.ofNat 12 mw.bytes.toNat
   if isWrite then
-    emitRegionCheckWords 2#16 15#12 16#12 nb (BitVec.ofInt 26 24) ++
-    emitRegionCheckWords 4#16 19#12 20#12 nb (BitVec.ofInt 26 13) ++
-    emitRegionCheckWords 3#16 17#12 18#12 nb (BitVec.ofInt 26 2) ++
+    emitRegionCheckWords 2#16 25#12 26#12 nb (BitVec.ofInt 26 24) ++
+    emitRegionCheckWords 4#16 29#12 30#12 nb (BitVec.ofInt 26 13) ++
+    emitRegionCheckWords 3#16 27#12 28#12 nb (BitVec.ofInt 26 2) ++
     [encodeB trapRel26]
   else
     emitRegionCheckWords 2#16 15#12 16#12 nb (BitVec.ofInt 26 35) ++
@@ -1152,20 +1162,321 @@ theorem emitMemTranslate_read_lnsym_sound
           · rw [lnsym_run_add, lnsym_run_add, lnsym_run_add, lnsym_run_add]
             change r .PC (stepi s4) = _; rw [hs_tr, r_of_w_same]
 
+/-! ### Store path: per-region write lengths
+
+The store path checks the candidate regions against `TrjittNativeCtx.{stack,input,heap}_wlen`
+(`CtxWriteLensLoaded`), which is `0` for a read-only region, so a read-only region is absent from
+the store path. `writeView` is a region as the store path sees it and `nativeStoreTarget` the
+region and offset the store path resolves an access to. `guestMem_store_eq_nativeStoreTarget`
+proves that this is `GuestMem.store` for solana-sbpf's region layout (one 4 GiB slot per region,
+`StandardGuestSizes`): a store into a read-only region misses every other region too. -/
+
+/-- A guest region as the store path sees it: without bytes when it is not writable. -/
+def writeView (r : Sbpf.MemRegion) (wr : Bool) : Sbpf.MemRegion :=
+  if wr then r else { r with data := ByteArray.empty }
+
+theorem writeView_vaddr (r : Sbpf.MemRegion) (wr : Bool) : (writeView r wr).vaddr = r.vaddr := by
+  cases wr <;> rfl
+
+theorem writeView_size (r : Sbpf.MemRegion) (wr : Bool) :
+    (writeView r wr).data.size = if wr then r.data.size else 0 := by
+  cases wr <;> simp [writeView]
+
+theorem writeView_size_eq_regionWriteLen (arena : NativeArena) (rid : MemRegionId) (r : Sbpf.MemRegion)
+    (hS : r.data.size = arena.regionLen rid) :
+    (writeView r (arena.regionWritable rid)).data.size = arena.regionWriteLen rid := by
+  unfold NativeArena.regionWriteLen; rw [writeView_size, hS]
+
+theorem writeView_size_lt {r : Sbpf.MemRegion} (wr : Bool) (h : r.data.size < la48UserLimit) :
+    (writeView r wr).data.size < la48UserLimit := by
+  rw [writeView_size]; split <;> omega
+
+/-- solana-sbpf maps every region in its own 4 GiB slot (`vaddr >> 32` selects it), so a region's
+size fits its slot. -/
+def StandardGuestSizes (m : Sbpf.GuestMem) : Prop :=
+  m.stack.data.size ≤ 0x100000000 ∧ m.heap.data.size ≤ 0x100000000 ∧ m.input.data.size ≤ 0x100000000
+
+theorem memRegion_offsetOf_some_iff (r : Sbpf.MemRegion) (vaddr len : UInt64) (off : Nat) :
+    r.offsetOf vaddr len = some off ↔
+      r.vaddr.toNat ≤ vaddr.toNat ∧ off = vaddr.toNat - r.vaddr.toNat ∧
+      off + len.toNat ≤ r.data.size := by
+  unfold MemRegion.offsetOf
+  by_cases hge : vaddr ≥ r.vaddr
+  · have hle : r.vaddr.toNat ≤ vaddr.toNat := UInt64.le_iff_toNat_le.mp hge
+    have hsub : (vaddr - r.vaddr).toNat = vaddr.toNat - r.vaddr.toNat :=
+      UInt64.toNat_sub_of_le _ _ hge
+    simp only [hge, ↓reduceIte, hsub]
+    by_cases hfit : vaddr.toNat - r.vaddr.toNat + len.toNat ≤ r.data.size
+    · simp only [hfit, ↓reduceIte, Option.some.injEq]
+      constructor
+      · intro h; exact ⟨hle, h.symm, h ▸ hfit⟩
+      · intro ⟨_, h, _⟩; exact h.symm
+    · simp only [hfit, ↓reduceIte, reduceCtorEq, false_iff]
+      intro ⟨_, h, h2⟩; subst h; exact hfit h2
+  · have hlt : ¬ r.vaddr.toNat ≤ vaddr.toNat := fun h => hge (UInt64.le_iff_toNat_le.mpr h)
+    simp only [hge, ↓reduceIte, reduceCtorEq, false_iff]
+    intro ⟨h, _⟩; exact hlt h
+
+theorem memRegion_offsetOf_none_of_lt (r : Sbpf.MemRegion) (vaddr len : UInt64)
+    (h : vaddr.toNat < r.vaddr.toNat) : r.offsetOf vaddr len = none := by
+  cases hs : r.offsetOf vaddr len with
+  | none => rfl
+  | some off => have := (memRegion_offsetOf_some_iff r vaddr len off).mp hs; omega
+
+theorem memRegion_offsetOf_none_of_size_le (r : Sbpf.MemRegion) (vaddr len : UInt64)
+    (hlen : 0 < len.toNat) (h : r.vaddr.toNat + r.data.size ≤ vaddr.toNat) :
+    r.offsetOf vaddr len = none := by
+  cases hs : r.offsetOf vaddr len with
+  | none => rfl
+  | some off => have := (memRegion_offsetOf_some_iff r vaddr len off).mp hs; omega
+
+theorem writeView_offsetOf (r : Sbpf.MemRegion) (wr : Bool) (vaddr len : UInt64)
+    (hlen : 0 < len.toNat) :
+    (writeView r wr).offsetOf vaddr len = if wr then r.offsetOf vaddr len else none := by
+  cases wr with
+  | true => rfl
+  | false =>
+    cases hs : (writeView r false).offsetOf vaddr len with
+    | none => rfl
+    | some off =>
+      have := (memRegion_offsetOf_some_iff _ vaddr len off).mp hs
+      simp [writeView] at this; omega
+
+/-- The region and offset the native store path resolves `[vaddr, vaddr + len)` to. -/
+def nativeStoreTarget (arena : NativeArena) (m : Sbpf.GuestMem) (vaddr len : UInt64) :
+    Option (MemRegionId × Nat) :=
+  match (writeView m.stack arena.stackWritable).offsetOf vaddr len with
+  | some off => some (.stack, off)
+  | none =>
+    match (writeView m.input arena.inputWritable).offsetOf vaddr len with
+    | some off => some (.input, off)
+    | none =>
+      match (writeView m.heap arena.heapWritable).offsetOf vaddr len with
+      | some off => some (.heap, off)
+      | none => none
+
+theorem nativeStoreTarget_spec {arena : NativeArena} {m : Sbpf.GuestMem} {vaddr len : UInt64}
+    {rid : MemRegionId} {off : Nat} (hlen : 0 < len.toNat)
+    (h : nativeStoreTarget arena m vaddr len = some (rid, off)) :
+    rid ≠ .rodata ∧ (getRegion m rid).offsetOf vaddr len = some off := by
+  unfold nativeStoreTarget at h
+  simp only [writeView_offsetOf _ _ _ _ hlen] at h
+  split at h
+  · rename_i o ho; injection h with h; injection h with h1 h2; subst h1; subst h2
+    split at ho
+    · exact ⟨by decide, ho⟩
+    · cases ho
+  · split at h
+    · rename_i o ho; injection h with h; injection h with h1 h2; subst h1; subst h2
+      split at ho
+      · exact ⟨by decide, ho⟩
+      · cases ho
+    · split at h
+      · rename_i o ho; injection h with h; injection h with h1 h2; subst h1; subst h2
+        split at ho
+        · exact ⟨by decide, ho⟩
+        · cases ho
+      · cases h
+
+/-- `GuestMem.store` resolves exactly as the store path does: for solana-sbpf's region layout, a
+store into a read-only region hits no other region, so dropping the read-only regions (their write
+length is `0`) and falling through yields the same access violation. -/
+theorem guestMem_store_eq_nativeStoreTarget (arena : NativeArena) (m : Sbpf.GuestMem)
+    (mw : MemWidth) (vaddr val : UInt64)
+    (hvaddr : StandardGuestVaddrs m) (hsizes : StandardGuestSizes m)
+    (hstW : m.stack.writable = arena.stackWritable) (hhpW : m.heap.writable = arena.heapWritable)
+    (hinW : m.input.writable = arena.inputWritable) :
+    m.store mw vaddr val =
+      match nativeStoreTarget arena m vaddr mw.bytes with
+      | some (rid, off) => some (writeRegionBytes m rid off mw val)
+      | none => none := by
+  obtain ⟨_, hstV, hhpV, hinV⟩ := hvaddr
+  obtain ⟨hstZ, hhpZ, hinZ⟩ := hsizes
+  have hlen : 0 < mw.bytes.toNat := by cases mw <;> decide
+  have hst8 : m.stack.vaddr.toNat = 0x200000000 := by rw [hstV]; rfl
+  have hhp8 : m.heap.vaddr.toNat = 0x300000000 := by rw [hhpV]; rfl
+  have hin8 : m.input.vaddr.toNat = 0x400000000 := by rw [hinV]; rfl
+  unfold GuestMem.store nativeStoreTarget
+  simp only [writeView_offsetOf _ _ _ _ hlen, ← hstW, ← hhpW, ← hinW]
+  cases hst : m.stack.offsetOf vaddr mw.bytes with
+  | some off =>
+    have hb := (memRegion_offsetOf_some_iff _ _ _ _).mp hst
+    have hin_none : m.input.offsetOf vaddr mw.bytes = none :=
+      memRegion_offsetOf_none_of_lt _ _ _ (by omega)
+    have hhp_none : m.heap.offsetOf vaddr mw.bytes = none :=
+      memRegion_offsetOf_none_of_lt _ _ _ (by omega)
+    cases hsw : m.stack.writable <;> simp [hsw, hin_none, hhp_none, writeRegionBytes]
+  | none =>
+    cases hin : m.input.offsetOf vaddr mw.bytes with
+    | some off =>
+      have hb := (memRegion_offsetOf_some_iff _ _ _ _).mp hin
+      have hhp_none : m.heap.offsetOf vaddr mw.bytes = none :=
+        memRegion_offsetOf_none_of_size_le _ _ _ hlen (by omega)
+      cases hsw : m.stack.writable <;> cases hiw : m.input.writable <;>
+        simp [hsw, hiw, hhp_none, writeRegionBytes]
+    | none =>
+      cases hsw : m.stack.writable <;> cases hiw : m.input.writable <;> cases hhw : m.heap.writable <;>
+        cases hhp : m.heap.offsetOf vaddr mw.bytes <;> simp [hsw, hiw, hhw, hhp, writeRegionBytes]
+
+private theorem ctx_off_25 : (BitVec.zeroExtend 64 25#12) <<< 3 = 200#64 := by decide
+private theorem ctx_off_26 : (BitVec.zeroExtend 64 26#12) <<< 3 = 208#64 := by decide
+private theorem ctx_off_27 : (BitVec.zeroExtend 64 27#12) <<< 3 = 216#64 := by decide
+private theorem ctx_off_28 : (BitVec.zeroExtend 64 28#12) <<< 3 = 224#64 := by decide
+private theorem ctx_off_29 : (BitVec.zeroExtend 64 29#12) <<< 3 = 232#64 := by decide
+private theorem ctx_off_30 : (BitVec.zeroExtend 64 30#12) <<< 3 = 240#64 := by decide
+
+/-- **Store-path translation over `LNSym` (`emitMemTranslate_write_native`):** for ALL `m`,
+`mw`, `vaddr`, the 34-word store translation reaches `base + 136#64` with
+`xTmp1 = arena.regionPtr rid + off` when `nativeStoreTarget` resolves the access to `(rid, off)`,
+and branches to `trapAddr` when it resolves it to nothing. -/
+theorem emitMemTranslate_write_native
+    (arena : NativeArena) (m : Sbpf.GuestMem) (s : ArmState) (base : BitVec 64)
+    (mw : MemWidth) (trapRel26 : BitVec 26) (vaddr : UInt64)
+    (hdisj : NativeArenaDisjoint arena)
+    (hvaddr : StandardGuestVaddrs m)
+    (hmap : GuestMemMapped arena m s)
+    (hctx : CtxMetadataLoaded arena s)
+    (hwlen : CtxWriteLensLoaded arena s)
+    (herr : r .ERR s = .None)
+    (hpc : r .PC s = base)
+    (hxTmp1 : r (.GPR xTmp1) s = vaddr.toBitVec)
+    (hprog : ProgramLoadedAt s base (emitMemTranslateWords true mw trapRel26)) :
+    let trapAddr := (base + 132#64) + BitVec.signExtend 64 (trapRel26 ++ 0b00#2)
+    match nativeStoreTarget arena m vaddr mw.bytes with
+    | some (rid, off) =>
+      ∃ k : Nat,
+        let s' := run k s
+        ScratchFramePreserved s s' ∧
+        r (.GPR xTmp1) s' = arena.regionPtr rid + BitVec.ofNat 64 off ∧
+        r .PC s' = base + 136#64
+    | none =>
+      ∃ k : Nat,
+        let s' := run k s
+        ScratchFramePreserved s s' ∧
+        r .PC s' = trapAddr := by
+  intro trapAddr
+  obtain ⟨_, hstV, hhpV, hinV⟩ := hvaddr
+  obtain ⟨_, _, _, hstS, _, _, hhpS, _, _, hinS, _, _⟩ := hmap
+  obtain ⟨hctx0, hroP, hroL, hstP, hstL, hhpP, hhpL, hinP, hinL⟩ := hctx
+  have hst_lt : m.stack.data.size < la48UserLimit := by
+    have hc := hdisj.region_canonical .stack; dsimp only [NativeArena.regionSpan, NativeArena.regionLen, HostSpan.canonicalLa48] at hc; omega
+  have hhp_lt : m.heap.data.size < la48UserLimit := by
+    have hc := hdisj.region_canonical .heap; dsimp only [NativeArena.regionSpan, NativeArena.regionLen, HostSpan.canonicalLa48] at hc; omega
+  have hin_lt : m.input.data.size < la48UserLimit := by
+    have hc := hdisj.region_canonical .input; dsimp only [NativeArena.regionSpan, NativeArena.regionLen, HostSpan.canonicalLa48] at hc; omega
+  have hwst : (writeView m.stack arena.stackWritable).data.size = arena.regionWriteLen .stack :=
+    writeView_size_eq_regionWriteLen arena .stack m.stack hstS
+  have hwhp : (writeView m.heap arena.heapWritable).data.size = arena.regionWriteLen .heap :=
+    writeView_size_eq_regionWriteLen arena .heap m.heap hhpS
+  have hwin : (writeView m.input arena.inputWritable).data.size = arena.regionWriteLen .input :=
+    writeView_size_eq_regionWriteLen arena .input m.input hinS
+  unfold emitMemTranslateWords at hprog
+  simp only [↓reduceIte] at hprog
+  have hp_st : ProgramLoadedAt s base (emitRegionCheckWords 2#16 25#12 26#12 (BitVec.ofNat 12 mw.bytes.toNat) (BitVec.ofInt 26 24)) :=
+    hprog.append_left.append_left.append_left
+  have hp_in : ProgramLoadedAt s (base + 44#64) (emitRegionCheckWords 4#16 29#12 30#12 (BitVec.ofNat 12 mw.bytes.toNat) (BitVec.ofInt 26 13)) := by
+    simpa [List.length_append] using hprog.append_left.append_left.append_right
+  have hp_hp : ProgramLoadedAt s (base + 88#64) (emitRegionCheckWords 3#16 27#12 28#12 (BitVec.ofNat 12 mw.bytes.toNat) (BitVec.ofInt 26 2)) := by
+    simpa [List.length_append] using hprog.append_left.append_right
+  have hp_tr : fetch_inst (base + 132#64) s = some (encodeB trapRel26) := by
+    have h := hprog.append_right
+    simp only [List.length_append, emitRegionCheckWords_length] at h
+    simpa using h.fetch_zero
+  -- Check 1: stack (against `stack_wlen`)
+  obtain ⟨hwSP, hwSL, hwHP, hwHL, hwIP, hwIL⟩ := hwlen
+  have hchk_st := regionCheck_lnsym_sound s base (writeView m.stack arena.stackWritable) 2#16 25#12 26#12
+    arena.stackPtr mw (BitVec.ofInt 26 24) vaddr
+    (by rw [writeView_vaddr, hstV]; exact partInstall_hi32_2) (writeView_size_lt _ hst_lt) herr hpc hxTmp1
+    (by rw [hctx0, ctx_off_25]; exact hwSP) (by rw [hctx0, ctx_off_26, hwst]; exact hwSL) hp_st
+  unfold nativeStoreTarget
+  cases hst_off : (writeView m.stack arena.stackWritable).offsetOf vaddr mw.bytes with
+  | some off =>
+    simp only [hst_off] at hchk_st ⊢
+    obtain ⟨hfr, hxt, hpc'⟩ := hchk_st
+    have hpc_done : r .PC (run 11 s) = base + 136#64 := by
+      rw [hpc', show BitVec.signExtend 64 (BitVec.ofInt 26 24 ++ 0b00#2) = 96#64 by decide, bv64_add_assoc_const]; rfl
+    exact ⟨11, hfr, hxt, hpc_done⟩
+  | none =>
+    simp only [hst_off] at hchk_st ⊢
+    obtain ⟨k1, _, hfr1, hxt1, hpc1⟩ := hchk_st
+    let s1 := run k1 s
+    have h1_ctx := hfr1.preserves_ctx ⟨hctx0, hroP, hroL, hstP, hstL, hhpP, hhpL, hinP, hinL⟩
+    have h1_wl := hfr1.preserves_wlens ⟨hwSP, hwSL, hwHP, hwHL, hwIP, hwIL⟩
+    -- Check 2: input (against `input_wlen`)
+    have hchk_in := regionCheck_lnsym_sound s1 (base + 44#64) (writeView m.input arena.inputWritable) 4#16 29#12 30#12
+      arena.inputPtr mw (BitVec.ofInt 26 13) vaddr
+      (by rw [writeView_vaddr, hinV]; exact partInstall_hi32_4) (writeView_size_lt _ hin_lt) hfr1.1 hpc1 hxt1
+      (by rw [h1_ctx.1, ctx_off_29]; exact h1_wl.2.2.2.2.1)
+      (by rw [h1_ctx.1, ctx_off_30, hwin]; exact h1_wl.2.2.2.2.2)
+      (hfr1.preserves_prog hp_in)
+    cases hin_off : (writeView m.input arena.inputWritable).offsetOf vaddr mw.bytes with
+    | some off =>
+      simp only [hin_off] at hchk_in ⊢
+      obtain ⟨hfr2, hxt2, hpc2⟩ := hchk_in
+      have hpc_done : r .PC (run (k1 + 11) s) = base + 136#64 := by
+        rw [lnsym_run_add, hpc2, show BitVec.signExtend 64 (BitVec.ofInt 26 13 ++ 0b00#2) = 52#64 by decide,
+            bv64_add_assoc_const, bv64_add_assoc_const]; rfl
+      exact ⟨k1 + 11, by rw [lnsym_run_add]; exact hfr1.trans hfr2, by rw [lnsym_run_add]; exact hxt2, hpc_done⟩
+    | none =>
+      simp only [hin_off] at hchk_in ⊢
+      obtain ⟨k2, _, hfr2, hxt2, hpc2⟩ := hchk_in
+      let s2 := run k2 s1
+      have hfr12 : ScratchFramePreserved s s2 := hfr1.trans hfr2
+      have h2_ctx := hfr12.preserves_ctx ⟨hctx0, hroP, hroL, hstP, hstL, hhpP, hhpL, hinP, hinL⟩
+      have h2_wl := hfr12.preserves_wlens ⟨hwSP, hwSL, hwHP, hwHL, hwIP, hwIL⟩
+      have hpc2' : r .PC s2 = base + 88#64 := by rw [hpc2, bv64_add_assoc_const]; rfl
+      -- Check 3: heap (against `heap_wlen`)
+      have hchk_hp := regionCheck_lnsym_sound s2 (base + 88#64) (writeView m.heap arena.heapWritable) 3#16 27#12 28#12
+        arena.heapPtr mw (BitVec.ofInt 26 2) vaddr
+        (by rw [writeView_vaddr, hhpV]; exact partInstall_hi32_3) (writeView_size_lt _ hhp_lt) hfr12.1 hpc2' hxt2
+        (by rw [h2_ctx.1, ctx_off_27]; exact h2_wl.2.2.1)
+        (by rw [h2_ctx.1, ctx_off_28, hwhp]; exact h2_wl.2.2.2.1)
+        (hfr12.preserves_prog hp_hp)
+      cases hhp_off : (writeView m.heap arena.heapWritable).offsetOf vaddr mw.bytes with
+      | some off =>
+        simp only [hhp_off] at hchk_hp ⊢
+        obtain ⟨hfr3, hxt3, hpc3⟩ := hchk_hp
+        have hpc_done : r .PC (run (k1 + k2 + 11) s) = base + 136#64 := by
+          rw [lnsym_run_add, lnsym_run_add, hpc3, show BitVec.signExtend 64 (BitVec.ofInt 26 2 ++ 0b00#2) = 8#64 by decide,
+              bv64_add_assoc_const, bv64_add_assoc_const]; rfl
+        exact ⟨k1 + k2 + 11, by rw [lnsym_run_add, lnsym_run_add]; exact hfr12.trans hfr3,
+               by rw [lnsym_run_add, lnsym_run_add]; exact hxt3, hpc_done⟩
+      | none =>
+        simp only [hhp_off] at hchk_hp ⊢
+        obtain ⟨k3, _, hfr3, _, hpc3⟩ := hchk_hp
+        let s3 := run k3 s2
+        have hfr123 : ScratchFramePreserved s s3 := hfr12.trans hfr3
+        have hpc3' : r .PC s3 = base + 132#64 := by rw [hpc3, bv64_add_assoc_const]; rfl
+        have hf_tr3 : fetch_inst (base + 132#64) s3 = some (encodeB trapRel26) := by
+          rw [fetch_inst_from_program, hfr123.2.2.1, ← fetch_inst_from_program]; exact hp_tr
+        have hs_tr : stepi s3 = w .PC trapAddr s3 :=
+          stepi_encodeB s3 (base + 132#64) trapRel26 hfr123.1 hpc3' hf_tr3
+        refine ⟨k1 + k2 + k3 + 1, ?_, ?_⟩
+        · rw [lnsym_run_add, lnsym_run_add, lnsym_run_add]
+          exact hfr123.trans ⟨by change r .ERR (stepi s3) = _; rw [hs_tr, r_of_w_different (by decide)]; exact hfr123.1,
+                              by change (stepi s3).mem = _; rw [hs_tr, ArmState.mem_w_eq_mem],
+                              by change (stepi s3).program = _; rw [hs_tr, w_program],
+                              fun fld hpc' _ _ _ _ _ _ _ => by change r fld (stepi s3) = _; rw [hs_tr, r_of_w_different hpc']⟩
+        · rw [lnsym_run_add, lnsym_run_add, lnsym_run_add]
+          change r .PC (stepi s3) = _; rw [hs_tr, r_of_w_same]
+
 /-- **Universal 4-Region Write Translation Theorem (`emitMemTranslate_write_lnsym_sound`):**
-For ALL `m : GuestMem` (with standard Solana virtual bases and writable `stack`/`heap`/`input`,
-read-only `rodata`), `mw : MemWidth`, and `vaddr val : UInt64`:
+For ALL `m : GuestMem` (standard Solana virtual bases, one 4 GiB slot per region, `stack`/`heap`/
+`input` writable as `arena` says, `rodata` read-only), `mw : MemWidth`, and `vaddr val : UInt64`:
 - If `m.store mw vaddr val = some m'`: unmodified `LNSym` `run k s` reaches `base + 136#64` with
   `xTmp1 = arena.regionPtr rid + off` (`rid ≠ .rodata`), and `m' = writeRegionBytes m rid off mw val`!
-- If `m.store mw vaddr val = none` (INCLUDING any address in `rodata`!): unmodified `LNSym` `run k s`
-  branches directly to `trapAddr` (`.accessViolation`) without mutating a single byte of memory! -/
+- If `m.store mw vaddr val = none` (any address in `rodata` or in a read-only region included):
+  unmodified `LNSym` `run k s` branches directly to `trapAddr` (`.accessViolation`) without mutating
+  a single byte of memory! -/
 theorem emitMemTranslate_write_lnsym_sound
     (arena : NativeArena) (m : Sbpf.GuestMem) (s : ArmState) (base : BitVec 64)
     (mw : MemWidth) (trapRel26 : BitVec 26) (vaddr val : UInt64)
     (hdisj : NativeArenaDisjoint arena)
     (hvaddr : StandardGuestVaddrs m)
+    (hsizes : StandardGuestSizes m)
     (hmap : GuestMemMapped arena m s)
     (hctx : CtxMetadataLoaded arena s)
+    (hwlen : CtxWriteLensLoaded arena s)
     (herr : r .ERR s = .None)
     (hpc : r .PC s = base)
     (hxTmp1 : r (.GPR xTmp1) s = vaddr.toBitVec)
@@ -1188,103 +1499,19 @@ theorem emitMemTranslate_write_lnsym_sound
         ScratchFramePreserved s s' ∧
         r .PC s' = trapAddr := by
   intro trapAddr
-  obtain ⟨_, hstV, hhpV, hinV⟩ := hvaddr
-  obtain ⟨_, _, _, hstS, hstW, _, hhpS, hhpW, _, hinS, hinW, _⟩ := hmap
-  obtain ⟨hctx0, hroP, hroL, hstP, hstL, hhpP, hhpL, hinP, hinL⟩ := hctx
-  have hst_lt : m.stack.data.size < la48UserLimit := by
-    have hc := hdisj.region_canonical .stack; dsimp only [NativeArena.regionSpan, NativeArena.regionLen, HostSpan.canonicalLa48] at hc; omega
-  have hhp_lt : m.heap.data.size < la48UserLimit := by
-    have hc := hdisj.region_canonical .heap; dsimp only [NativeArena.regionSpan, NativeArena.regionLen, HostSpan.canonicalLa48] at hc; omega
-  have hin_lt : m.input.data.size < la48UserLimit := by
-    have hc := hdisj.region_canonical .input; dsimp only [NativeArena.regionSpan, NativeArena.regionLen, HostSpan.canonicalLa48] at hc; omega
-  unfold emitMemTranslateWords at hprog
-  simp only [↓reduceIte] at hprog
-  have hp_st : ProgramLoadedAt s base (emitRegionCheckWords 2#16 15#12 16#12 (BitVec.ofNat 12 mw.bytes.toNat) (BitVec.ofInt 26 24)) :=
-    hprog.append_left.append_left.append_left
-  have hp_in : ProgramLoadedAt s (base + 44#64) (emitRegionCheckWords 4#16 19#12 20#12 (BitVec.ofNat 12 mw.bytes.toNat) (BitVec.ofInt 26 13)) := by
-    simpa [List.length_append] using hprog.append_left.append_left.append_right
-  have hp_hp : ProgramLoadedAt s (base + 88#64) (emitRegionCheckWords 3#16 17#12 18#12 (BitVec.ofNat 12 mw.bytes.toNat) (BitVec.ofInt 26 2)) := by
-    simpa [List.length_append] using hprog.append_left.append_right
-  have hp_tr : fetch_inst (base + 132#64) s = some (encodeB trapRel26) := by
-    have h := hprog.append_right
-    simp only [List.length_append, emitRegionCheckWords_length] at h
-    simpa using h.fetch_zero
-  -- Check 1: stack
-  have hchk_st := regionCheck_lnsym_sound s base m.stack 2#16 15#12 16#12 arena.stackPtr mw (BitVec.ofInt 26 24) vaddr
-    (by rw [hstV]; exact partInstall_hi32_2) hst_lt herr hpc hxTmp1
-    (by rw [hctx0, ctx_off_15]; exact hstP) (by rw [hctx0, ctx_off_16, hstS]; exact hstL) hp_st
-  unfold GuestMem.store; dsimp only
-  cases hst_off : m.stack.offsetOf vaddr mw.bytes with
-  | some off =>
-    simp only [hst_off, hstW, ↓reduceIte] at hchk_st ⊢
-    obtain ⟨hfr, hxt, hpc'⟩ := hchk_st
-    have hb := memRegion_offsetOf_bounds hst_off
-    have hpc_done : r .PC (run 11 s) = base + 136#64 := by
-      rw [hpc', show BitVec.signExtend 64 (BitVec.ofInt 26 24 ++ 0b00#2) = 96#64 by decide, bv64_add_assoc_const]; rfl
-    exact ⟨11, .stack, off, by decide, hfr, hst_off, hb, by simp [writeRegionBytes, hstW], hxt, hpc_done⟩
-  | none =>
-    simp only [hst_off] at hchk_st ⊢
-    obtain ⟨k1, _, hfr1, hxt1, hpc1⟩ := hchk_st
-    let s1 := run k1 s
-    have h1_ctx := hfr1.preserves_ctx ⟨hctx0, hroP, hroL, hstP, hstL, hhpP, hhpL, hinP, hinL⟩
-    -- Check 2: input
-    have hchk_in := regionCheck_lnsym_sound s1 (base + 44#64) m.input 4#16 19#12 20#12 arena.inputPtr mw (BitVec.ofInt 26 13) vaddr
-      (by rw [hinV]; exact partInstall_hi32_4) hin_lt hfr1.1 hpc1 hxt1
-      (by rw [h1_ctx.1, ctx_off_19]; exact h1_ctx.2.2.2.2.2.2.2.1)
-      (by rw [h1_ctx.1, ctx_off_20, hinS]; exact h1_ctx.2.2.2.2.2.2.2.2)
-      (hfr1.preserves_prog hp_in)
-    cases hin_off : m.input.offsetOf vaddr mw.bytes with
-    | some off =>
-      simp only [hin_off, hinW, ↓reduceIte] at hchk_in ⊢
-      obtain ⟨hfr2, hxt2, hpc2⟩ := hchk_in
-      have hb := memRegion_offsetOf_bounds hin_off
-      have hpc_done : r .PC (run (k1 + 11) s) = base + 136#64 := by
-        rw [lnsym_run_add, hpc2, show BitVec.signExtend 64 (BitVec.ofInt 26 13 ++ 0b00#2) = 52#64 by decide,
-            bv64_add_assoc_const, bv64_add_assoc_const]; rfl
-      refine ⟨k1 + 11, .input, off, by decide, by rw [lnsym_run_add]; exact hfr1.trans hfr2,
-              hin_off, hb, by simp [writeRegionBytes, hinW], by rw [lnsym_run_add]; exact hxt2, hpc_done⟩
-    | none =>
-      simp only [hin_off] at hchk_in ⊢
-      obtain ⟨k2, _, hfr2, hxt2, hpc2⟩ := hchk_in
-      let s2 := run k2 s1
-      have hfr12 : ScratchFramePreserved s s2 := hfr1.trans hfr2
-      have h2_ctx := hfr12.preserves_ctx ⟨hctx0, hroP, hroL, hstP, hstL, hhpP, hhpL, hinP, hinL⟩
-      have hpc2' : r .PC s2 = base + 88#64 := by rw [hpc2, bv64_add_assoc_const]; rfl
-      -- Check 3: heap
-      have hchk_hp := regionCheck_lnsym_sound s2 (base + 88#64) m.heap 3#16 17#12 18#12 arena.heapPtr mw (BitVec.ofInt 26 2) vaddr
-        (by rw [hhpV]; exact partInstall_hi32_3) hhp_lt hfr12.1 hpc2' hxt2
-        (by rw [h2_ctx.1, ctx_off_17]; exact h2_ctx.2.2.2.2.2.1)
-        (by rw [h2_ctx.1, ctx_off_18, hhpS]; exact h2_ctx.2.2.2.2.2.2.1)
-        (hfr12.preserves_prog hp_hp)
-      cases hhp_off : m.heap.offsetOf vaddr mw.bytes with
-      | some off =>
-        simp only [hhp_off, hhpW, ↓reduceIte] at hchk_hp ⊢
-        obtain ⟨hfr3, hxt3, hpc3⟩ := hchk_hp
-        have hb := memRegion_offsetOf_bounds hhp_off
-        have hpc_done : r .PC (run (k1 + k2 + 11) s) = base + 136#64 := by
-          rw [lnsym_run_add, lnsym_run_add, hpc3, show BitVec.signExtend 64 (BitVec.ofInt 26 2 ++ 0b00#2) = 8#64 by decide,
-              bv64_add_assoc_const, bv64_add_assoc_const]; rfl
-        refine ⟨k1 + k2 + 11, .heap, off, by decide,
-                by rw [lnsym_run_add, lnsym_run_add]; exact hfr12.trans hfr3,
-                hhp_off, hb, by simp [writeRegionBytes, hhpW], by rw [lnsym_run_add, lnsym_run_add]; exact hxt3, hpc_done⟩
-      | none =>
-        simp only [hhp_off] at hchk_hp ⊢
-        obtain ⟨k3, _, hfr3, _, hpc3⟩ := hchk_hp
-        let s3 := run k3 s2
-        have hfr123 : ScratchFramePreserved s s3 := hfr12.trans hfr3
-        have hpc3' : r .PC s3 = base + 132#64 := by rw [hpc3, bv64_add_assoc_const]; rfl
-        have hf_tr3 : fetch_inst (base + 132#64) s3 = some (encodeB trapRel26) := by
-          rw [fetch_inst_from_program, hfr123.2.2.1, ← fetch_inst_from_program]; exact hp_tr
-        have hs_tr : stepi s3 = w .PC trapAddr s3 :=
-          stepi_encodeB s3 (base + 132#64) trapRel26 hfr123.1 hpc3' hf_tr3
-        refine ⟨k1 + k2 + k3 + 1, ?_, ?_⟩
-        · rw [lnsym_run_add, lnsym_run_add, lnsym_run_add]
-          exact hfr123.trans ⟨by change r .ERR (stepi s3) = _; rw [hs_tr, r_of_w_different (by decide)]; exact hfr123.1,
-                              by change (stepi s3).mem = _; rw [hs_tr, ArmState.mem_w_eq_mem],
-                              by change (stepi s3).program = _; rw [hs_tr, w_program],
-                              fun fld hpc' _ _ _ _ _ _ _ => by change r fld (stepi s3) = _; rw [hs_tr, r_of_w_different hpc']⟩
-        · rw [lnsym_run_add, lnsym_run_add, lnsym_run_add]
-          change r .PC (stepi s3) = _; rw [hs_tr, r_of_w_same]
+  have hlen : 0 < mw.bytes.toNat := by cases mw <;> decide
+  have hnat := emitMemTranslate_write_native arena m s base mw trapRel26 vaddr hdisj hvaddr hmap hctx
+    hwlen herr hpc hxTmp1 hprog
+  obtain ⟨_, _, _, _, hstW, _, _, hhpW, _, _, hinW, _⟩ := hmap
+  rw [guestMem_store_eq_nativeStoreTarget arena m mw vaddr val hvaddr hsizes hstW hhpW hinW]
+  cases ht : nativeStoreTarget arena m vaddr mw.bytes with
+  | none => simp only [ht] at hnat ⊢; exact hnat
+  | some p =>
+    obtain ⟨rid, off⟩ := p
+    simp only [ht] at hnat ⊢
+    obtain ⟨k, hfr, hxt, hpc'⟩ := hnat
+    obtain ⟨hnotRo, hoff⟩ := nativeStoreTarget_spec hlen ht
+    exact ⟨k, rid, off, hnotRo, hfr, hoff, memRegion_offsetOf_bounds hoff, rfl, hxt, hpc'⟩
 
 /-- Complete 4-region `LDX` sequence (46 words): 4-region translation + `[xTmp1, #0]` native load. -/
 def emitLdx4RegionWords (mw : MemWidth) (dst : Sbpf.Reg) (trapRel26 : BitVec 26) : List (BitVec 32) :=
@@ -1409,9 +1636,11 @@ theorem emitStx_4region_lnsym_sound
     (hsrc : src.toNat < 11)
     (hdisj : NativeArenaDisjoint arena)
     (hvaddr : StandardGuestVaddrs vm.mem)
+    (hsizes : StandardGuestSizes vm.mem)
     (hreg : Arm64RegRel vm s)
     (hmap : GuestMemMapped arena vm.mem s)
     (hctx : CtxMetadataLoaded arena s)
+    (hwlen : CtxWriteLensLoaded arena s)
     (hprogAll : ProgramLoadedAt s arena.codeBase words)
     (hpc : r .PC s = base)
     (hxTmp1 : r (.GPR xTmp1) s = vaddr.toBitVec)
@@ -1442,7 +1671,7 @@ theorem emitStx_4region_lnsym_sound
   intro trapAddr
   let val := vm.getReg src
   have htr := emitMemTranslate_write_lnsym_sound arena vm.mem s base mw trapRel26 vaddr val
-    hdisj hvaddr hmap hctx hreg.1 hpc hxTmp1 hprog.append_left
+    hdisj hvaddr hsizes hmap hctx hwlen hreg.1 hpc hxTmp1 hprog.append_left
   have hfetch_st : fetch_inst (base + 136#64) s = some (emitFastWindowedStoreWord mw (sbpfGpr src.toNat) xTmp1 0) := by
     have hr := hprog.append_right
     simp only [emitMemTranslateWords_len_true] at hr

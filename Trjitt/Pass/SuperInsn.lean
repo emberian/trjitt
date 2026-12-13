@@ -779,7 +779,8 @@ theorem stepIr_liveEq_preserve (prog : IrProg) (lb : Array RegMask) (sys : Sysca
     by_cases hpc_ge : st1.vm.pc ≥ prog.numSlots
     · have hpc2 : st2.vm.pc ≥ prog.numSlots := by rw [← hpc_eq]; exact hpc_ge
       simp only [stepIr, hcu, hcu2, hpc_ge, hpc2, ↓reduceIte]
-      exact OutcomeObsEq.of_halt_ne_ok (by decide) heq
+      exact OutcomeObsEq.of_halt_ne_ok (by decide)
+        ⟨heq.1, by simp [hcu_eq], heq.2.2.1, heq.2.2.2.1, heq.2.2.2.2.1, heq.2.2.2.2.2⟩
     · have hpc2 : ¬ (st2.vm.pc ≥ prog.numSlots) := by rw [← hpc_eq]; exact hpc_ge
       by_cases hpc_ops : st1.vm.pc < prog.ops.size
       · have hlb_pc : liveBeforeAt lb st1.vm.pc = lb[st1.vm.pc]! := by
@@ -2386,7 +2387,7 @@ def stepSuper (prog : SuperProg) (sys : SyscallHandler) (st : IrState) : SuperSt
   if st.vm.cu ≤ 0 then
     .halt .outOfCompute st.vm
   else if st.vm.pc ≥ prog.numSlots then
-    .halt .executionOverrun st.vm
+    .halt .executionOverrun { st.vm with cu := st.vm.cu - 1 }
   else
     match prog.ops[st.vm.pc]! with
     | none => .halt .invalidCallTarget st.vm

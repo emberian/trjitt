@@ -134,6 +134,9 @@ structure NativeRunResult where
 structure NativeFullRunResult where
   exitCode  : UInt32
   regs      : Array UInt64
+  /-- `TrjittNativeCtx.halt_pc`: the sBPF pc of the halting instruction (`UInt64` all-ones when
+      the native code did not write it). -/
+  haltPc    : UInt64
   cuLeft    : Int64
   elapsedNs : UInt64
   stack     : ByteArray
@@ -198,7 +201,8 @@ def execNativeFull
       rodata stack heap input (← checkedIters "execNativeFull" iters)
   pure {
     exitCode := ec
-    regs := rs
+    regs := rs.extract 0 11
+    haltPc := rs.getD 11 0xFFFFFFFFFFFFFFFF
     cuLeft := Int64.ofUInt64 cuBits
     elapsedNs := ns
     stack := stOut
@@ -253,7 +257,8 @@ def execNativeSvmFull
       (← checkedIters "execNativeSvmFull" iters)
   pure {
     exitCode := ec
-    regs := rs
+    regs := rs.extract 0 11
+    haltPc := rs.getD 11 0xFFFFFFFFFFFFFFFF
     cuLeft := Int64.ofUInt64 cuBits
     elapsedNs := ns
     stack := stOut
@@ -486,7 +491,8 @@ def execSlotFull
       initRegs initCu.toUInt64 rodata stack heap input (← checkedIters "Arena.execSlotFull" iters)
   pure {
     exitCode := ec
-    regs := rs
+    regs := rs.extract 0 11
+    haltPc := rs.getD 11 0xFFFFFFFFFFFFFFFF
     cuLeft := Int64.ofUInt64 cuBits
     elapsedNs := ns
     stack := stOut
@@ -542,7 +548,8 @@ def execSlotSvmFull
       (← checkedIters "Arena.execSlotSvmFull" iters)
   pure {
     exitCode := ec
-    regs := rs
+    regs := rs.extract 0 11
+    haltPc := rs.getD 11 0xFFFFFFFFFFFFFFFF
     cuLeft := Int64.ofUInt64 cuBits
     elapsedNs := ns
     stack := stOut

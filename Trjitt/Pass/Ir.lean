@@ -932,7 +932,7 @@ def stepSbpfIr (prog : IrProg) (sys : SyscallHandler) (insn : Insn) (st : IrStat
   | .callSyscall hash =>
     match sys hash { vm with pc := nextPc } with
     | .cont vm' => .cont (IrState.clearWins vm')
-    | .halt c vm' => .halt c vm'
+    | .halt c vm' => .halt c { vm' with pc := vm.pc }
   | .callReg r =>
     let vaddr := vm.getReg r
     if vaddr < 0x100000000 then .halt .invalidCallTarget vm
@@ -978,7 +978,7 @@ def stepIr (prog : IrProg) (sys : SyscallHandler) (st : IrState) : IrStepOutcome
   if st.vm.cu ≤ 0 then
     .halt .outOfCompute st.vm
   else if st.vm.pc ≥ prog.numSlots then
-    .halt .executionOverrun st.vm
+    .halt .executionOverrun { st.vm with cu := st.vm.cu - 1 }
   else
     match prog.ops[st.vm.pc]! with
     | none => .halt .invalidCallTarget st.vm

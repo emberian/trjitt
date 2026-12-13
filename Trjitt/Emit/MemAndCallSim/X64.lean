@@ -442,13 +442,13 @@ section ZellicX86SimTheorems
 def X86RegionBytesSynced (hostPtr : Addr) (r : Sbpf.MemRegion) (mem : Memory) : Prop :=
   ∀ i, i < r.data.size → mem.readByte (Addr.add hostPtr i) = (r.data.get! i).toBitVec
 
-/-- All 4 Solana VM guest regions (`rodata` RO, `stack`/`heap`/`input` RW) are mapped in `ZellicX86.Memory`
-at the host pointers and lengths declared by `arena`. -/
+/-- All 4 Solana VM guest regions are mapped in `ZellicX86.Memory` at the host pointers and lengths
+declared by `arena`, with `rodata` read-only and `stack`/`heap`/`input` writable exactly as `arena` says. -/
 def X86GuestMemMapped (arena : NativeArena) (m : Sbpf.GuestMem) (mem : Memory) : Prop :=
   m.rodata.data.size = arena.rodataLen ∧ m.rodata.writable = false ∧ X86RegionBytesSynced arena.rodataPtr m.rodata mem ∧
-  m.stack.data.size  = arena.stackLen  ∧ m.stack.writable  = true  ∧ X86RegionBytesSynced arena.stackPtr  m.stack  mem ∧
-  m.heap.data.size   = arena.heapLen   ∧ m.heap.writable   = true  ∧ X86RegionBytesSynced arena.heapPtr   m.heap   mem ∧
-  m.input.data.size  = arena.inputLen  ∧ m.input.writable  = true  ∧ X86RegionBytesSynced arena.inputPtr  m.input  mem
+  m.stack.data.size  = arena.stackLen  ∧ m.stack.writable  = arena.stackWritable ∧ X86RegionBytesSynced arena.stackPtr  m.stack  mem ∧
+  m.heap.data.size   = arena.heapLen   ∧ m.heap.writable   = arena.heapWritable  ∧ X86RegionBytesSynced arena.heapPtr   m.heap   mem ∧
+  m.input.data.size  = arena.inputLen  ∧ m.input.writable  = arena.inputWritable ∧ X86RegionBytesSynced arena.inputPtr  m.input  mem
 
 theorem X86GuestMemMapped.region_synced {arena : NativeArena} {m : Sbpf.GuestMem} {mem : Memory}
     (hm : X86GuestMemMapped arena m mem) (rid : MemRegionId) :

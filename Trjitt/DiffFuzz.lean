@@ -1160,6 +1160,8 @@ private def checkNativeEq (label : String) (checkAllRegs : Bool)
     throw s!"{label}: exitCode mismatch (expected={expectedCode.toUInt32} [{repr expectedCode}], native={nat.exitCode})"
   if nat.cuLeft != expectedVm.cu then
     throw s!"{label}: cu mismatch (expected={expectedVm.cu}, native={nat.cuLeft})"
+  if nat.haltPc != expectedVm.pc.toUInt64 then
+    throw s!"{label}: halt pc mismatch (expected={expectedVm.pc}, native={nat.haltPc})"
   if checkAllRegs then
     for i in [0:11] do
       let exp := expectedVm.getReg i.toUInt8
@@ -1181,8 +1183,8 @@ private def checkNativeEq (label : String) (checkAllRegs : Bool)
 
 /-- Verify a single `VerifiedProgram` + initial `VmState` 3-ways:
 1. `Sbpf.runFuel` vs `runIrFuel (optimizeSbpf prog)`
-2. `Sbpf.runFuel` vs live native `backend.compileSbpf prog` (all 11 regs + CU + exitCode + memory)
-3. `runIrFuel (optimizeSbpf prog)` vs live native `backend.compileIr (optimizeSbpf prog)` (`r0` + CU + exitCode + memory) -/
+2. `Sbpf.runFuel` vs live native `backend.compileSbpf prog` (all 11 regs + CU + exitCode + halt pc + memory)
+3. `runIrFuel (optimizeSbpf prog)` vs live native `backend.compileIr (optimizeSbpf prog)` (`r0` + CU + exitCode + halt pc + memory) -/
 def verifySingleProgram (label : String) (prog : VerifiedProgram) (initVm : VmState)
     (fuel : Nat) (backend? : Option JitBackend) :
     IO (ExitCode × PipelineStats × Nat × Nat) := do

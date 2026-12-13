@@ -757,13 +757,13 @@ theorem read_mem_bytes_of_write_mem_bytes_disjoint_span
 def RegionBytesSynced (ptr : BitVec 64) (r : Sbpf.MemRegion) (s : ArmState) : Prop :=
   ∀ (i : Nat), i < r.data.size → s.mem (ptr + BitVec.ofNat 64 i) = (r.data.get! i).toBitVec
 
-/-- All 4 Solana VM guest regions (`rodata` RO, `stack`/`heap`/`input` RW) are mapped in `ArmState`
-at the host pointers and lengths declared by `arena`. -/
+/-- All 4 Solana VM guest regions are mapped in `ArmState` at the host pointers and lengths declared
+by `arena`, with `rodata` read-only and `stack`/`heap`/`input` writable exactly as `arena` says. -/
 def GuestMemMapped (arena : NativeArena) (m : Sbpf.GuestMem) (s : ArmState) : Prop :=
   m.rodata.data.size = arena.rodataLen ∧ m.rodata.writable = false ∧ RegionBytesSynced arena.rodataPtr m.rodata s ∧
-  m.stack.data.size  = arena.stackLen  ∧ m.stack.writable  = true  ∧ RegionBytesSynced arena.stackPtr  m.stack  s ∧
-  m.heap.data.size   = arena.heapLen   ∧ m.heap.writable   = true  ∧ RegionBytesSynced arena.heapPtr   m.heap   s ∧
-  m.input.data.size  = arena.inputLen  ∧ m.input.writable  = true  ∧ RegionBytesSynced arena.inputPtr  m.input  s
+  m.stack.data.size  = arena.stackLen  ∧ m.stack.writable  = arena.stackWritable ∧ RegionBytesSynced arena.stackPtr  m.stack  s ∧
+  m.heap.data.size   = arena.heapLen   ∧ m.heap.writable   = arena.heapWritable  ∧ RegionBytesSynced arena.heapPtr   m.heap   s ∧
+  m.input.data.size  = arena.inputLen  ∧ m.input.writable  = arena.inputWritable ∧ RegionBytesSynced arena.inputPtr  m.input  s
 
 theorem GuestMemMapped.region_synced {arena : NativeArena} {m : Sbpf.GuestMem} {s : ArmState}
     (hm : GuestMemMapped arena m s) (rid : MemRegionId) :
@@ -815,6 +815,39 @@ theorem CtxMetadataLoaded.of_write_disjoint_span {arena : NativeArena} {s : ArmS
   · exact (read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 144 8 val hcanT hcanCtx hdisj hin (by simp)).trans h6
   · exact (read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 152 8 val hcanT hcanCtx hdisj hin (by simp)).trans h7
   · exact (read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 160 8 val hcanT hcanCtx hdisj hin (by simp)).trans h8
+
+/-- `TrjittNativeCtx` store views `(stack|heap|input)_wptr, _wlen` (`+200 .. +240`) loaded in
+`ArmState`: each pointer is the region pointer and each length the region length when the region is
+writable and `0` when it is not (`NativeArena.regionWriteLen`), so the store path's bounds check
+misses read-only regions. -/
+def CtxWriteLensLoaded (arena : NativeArena) (s : ArmState) : Prop :=
+  read_mem_bytes 8 (arena.ctxBase + 200#64) s = arena.stackPtr ∧
+  read_mem_bytes 8 (arena.ctxBase + 208#64) s = BitVec.ofNat 64 (arena.regionWriteLen .stack) ∧
+  read_mem_bytes 8 (arena.ctxBase + 216#64) s = arena.heapPtr ∧
+  read_mem_bytes 8 (arena.ctxBase + 224#64) s = BitVec.ofNat 64 (arena.regionWriteLen .heap) ∧
+  read_mem_bytes 8 (arena.ctxBase + 232#64) s = arena.inputPtr ∧
+  read_mem_bytes 8 (arena.ctxBase + 240#64) s = BitVec.ofNat 64 (arena.regionWriteLen .input)
+
+theorem CtxWriteLensLoaded.of_w {arena : NativeArena} {s : ArmState}
+    (hc : CtxWriteLensLoaded arena s) {fld : StateField} {v : state_value fld} :
+    CtxWriteLensLoaded arena (w fld v s) := by
+  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hc
+  exact ⟨(read_mem_bytes_of_w).trans h1, (read_mem_bytes_of_w).trans h2,
+   (read_mem_bytes_of_w).trans h3, (read_mem_bytes_of_w).trans h4,
+   (read_mem_bytes_of_w).trans h5, (read_mem_bytes_of_w).trans h6⟩
+
+theorem CtxWriteLensLoaded.of_write_disjoint_span {arena : NativeArena} {s : ArmState}
+    (hc : CtxWriteLensLoaded arena s) (targetSpan : HostSpan) (off n : Nat) (val : BitVec (n * 8))
+    (hcanT : targetSpan.canonicalLa48) (hcanCtx : arena.ctxSpan.canonicalLa48)
+    (hdisj : targetSpan.disjoint arena.ctxSpan) (hin : off + n ≤ targetSpan.len) :
+    CtxWriteLensLoaded arena (write_mem_bytes n (targetSpan.base + BitVec.ofNat 64 off) val s) := by
+  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hc
+  exact ⟨(read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 200 8 val hcanT hcanCtx hdisj hin (by simp)).trans h1,
+   (read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 208 8 val hcanT hcanCtx hdisj hin (by simp)).trans h2,
+   (read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 216 8 val hcanT hcanCtx hdisj hin (by simp)).trans h3,
+   (read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 224 8 val hcanT hcanCtx hdisj hin (by simp)).trans h4,
+   (read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 232 8 val hcanT hcanCtx hdisj hin (by simp)).trans h5,
+   (read_mem_bytes_of_write_mem_bytes_disjoint_span s targetSpan arena.ctxSpan off n 240 8 val hcanT hcanCtx hdisj hin (by simp)).trans h6⟩
 
 theorem GuestMemMapped.of_w {arena : NativeArena} {m : Sbpf.GuestMem} {s : ArmState}
     (hm : GuestMemMapped arena m s) (fld : StateField) (v : state_value fld) :

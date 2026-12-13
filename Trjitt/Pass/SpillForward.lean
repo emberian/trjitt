@@ -2584,7 +2584,7 @@ private theorem stepIr_webEq_preserve (prog1 prog2 : IrProg) (lb : Array RegMask
     by_cases hpc_ge : st2.vm.pc ≥ prog2.numSlots
     · have hpc1 : st1.vm.pc ≥ prog1.numSlots := by rw [hpc_eq, hslots]; exact hpc_ge
       simp only [stepIr, hcu, hcu1, hpc_ge, hpc1, ↓reduceIte]
-      exact ⟨rfl, hpc_eq, hcu_eq, hfr_eq, hmem_eq, fun h => absurd h (by decide)⟩
+      exact ⟨rfl, hpc_eq, by simp [hcu_eq], hfr_eq, hmem_eq, fun h => absurd h (by decide)⟩
     · have hpc1 : ¬ (st1.vm.pc ≥ prog1.numSlots) := by rw [hpc_eq, hslots]; exact hpc_ge
       have hmaskUse : ∀ u d a, lb[st2.vm.pc]! = (u ||| (a &&& ~~~d)) &&& allSbpfRegsMask → MaskSub u lb[st2.vm.pc]! :=
         fun _ _ _ h => by rw [h]; exact (MaskSub.or_left _ _).trans (MaskSub.and_allSbpf _)
@@ -3609,7 +3609,8 @@ private theorem stepIr_liveEq_preserve_leaf (prog : IrProg) (lb : Array RegMask)
     by_cases hpc_ge : st1.vm.pc ≥ prog.numSlots
     · have hpc2 : st2.vm.pc ≥ prog.numSlots := by rw [← hpc_eq]; exact hpc_ge
       simp only [stepIr, hcu, hcu2, hpc_ge, hpc2, ↓reduceIte]
-      exact OutcomeObsEq.of_halt_ne_ok (by decide) heq
+      exact OutcomeObsEq.of_halt_ne_ok (by decide)
+        ⟨heq.1, by simp [heq.2.1], heq.2.2.1, heq.2.2.2.1, heq.2.2.2.2.1, heq.2.2.2.2.2⟩
     · have hpc2 : ¬ (st2.vm.pc ≥ prog.numSlots) := by rw [← hpc_eq]; exact hpc_ge
       by_cases hpc_ops : st1.vm.pc < prog.ops.size
       · have hlb_pc : liveBeforeAt lb st1.vm.pc = lb[st1.vm.pc]! := by simp [liveBeforeAt, hsz_lb, hpc_ops]
@@ -4844,7 +4845,8 @@ theorem cacheSpillsInNops_sound (prog : IrProg) (sys : SyscallHandler)
           · have hpc1 : st1.vm.pc ≥ prog'.numSlots := by rw [hslots']; exact hpc_ge
             have hpc2 : st2.vm.pc ≥ prog.numSlots := by rw [← hpc_eq]; exact hpc_ge
             simp only [stepIr, hcu, hcu2, hpc1, hpc2, ↓reduceIte]
-            exact OutcomeObsEq.of_halt_ne_ok (by decide) heq
+            exact OutcomeObsEq.of_halt_ne_ok (by decide)
+              ⟨heq.1, by simp [heq.2.1], heq.2.2.1, heq.2.2.2.1, heq.2.2.2.2.1, heq.2.2.2.2.2⟩
           · have hpc1 : ¬ (st1.vm.pc ≥ prog'.numSlots) := by rw [hslots']; exact hpc_ge
             have hpc2 : ¬ (st2.vm.pc ≥ prog.numSlots) := by rw [← hpc_eq]; exact hpc_ge
             have hop1' : prog'.ops[st1.vm.pc]! = some (.sbpf (.alu64Reg .mov rFree rSrc)) := hop1
@@ -5779,7 +5781,7 @@ private theorem forwardStackLoadOp_step_eq (prog1 prog2 : IrProg) (sys : Syscall
   · by_cases hpc : st2.vm.pc ≥ prog2.numSlots
     · have hpc1 : st1.vm.pc ≥ prog1.numSlots := by rw [hvm, hslots]; exact hpc
       have hcu1 : ¬ (st1.vm.cu ≤ 0) := by rw [hvm]; exact hcu
-      simp only [stepIr, hcu, hcu1, hpc, hpc1, ↓reduceIte]; exact ⟨trivial, hvm⟩
+      simp only [stepIr, hcu, hcu1, hpc, hpc1, ↓reduceIte]; exact ⟨trivial, by rw [hvm]⟩
     · have hcu1 : ¬ (st1.vm.cu ≤ 0) := by rw [hvm]; exact hcu
       have hpc1 : ¬ (st1.vm.pc ≥ prog1.numSlots) := by rw [hvm, hslots]; exact hpc
       have horig2 := horig st2 hv2 rfl hcu hpc
@@ -5983,7 +5985,7 @@ private theorem elimRedundantStore_step_eq (prog1 prog2 : IrProg) (sys : Syscall
     · by_cases hpc : st2.vm.pc ≥ prog2.numSlots
       · have hpc1 : st1.vm.pc ≥ prog1.numSlots := by rw [hvm, hslots]; exact hpc
         have hcu1 : ¬ (st1.vm.cu ≤ 0) := by rw [hvm]; exact hcu
-        simp only [stepIr, hcu, hcu1, hpc, hpc1, ↓reduceIte]; exact ⟨trivial, hvm⟩
+        simp only [stepIr, hcu, hcu1, hpc, hpc1, ↓reduceIte]; exact ⟨trivial, by rw [hvm]⟩
       · have hcu1 : ¬ (st1.vm.cu ≤ 0) := by rw [hvm]; exact hcu
         have hpc1 : ¬ (st1.vm.pc ≥ prog1.numSlots) := by rw [hvm, hslots]; exact hpc
         have horig2 := horig st2 hv2 rfl hcu hpc

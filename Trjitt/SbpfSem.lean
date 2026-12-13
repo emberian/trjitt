@@ -352,12 +352,14 @@ abbrev SyscallHandler := UInt32 → VmState → StepOutcome
 /-- Default no-op syscall handler (aborts unknown syscalls). -/
 def defaultSyscallHandler : SyscallHandler := fun _ st => .halt .syscallAbort st
 
-/-- Execute one sBPF instruction at `st.pc` (deducting 1 CU). -/
+/-- Execute one sBPF instruction at `st.pc` (deducting 1 CU). As in solana-sbpf's interpreter, a
+halt reports the pc of the instruction that halted (a failing syscall included), and running past
+the last slot charges one CU before `executionOverrun`. -/
 def stepInsn (prog : VerifiedProgram) (sys : SyscallHandler) (st : VmState) : StepOutcome :=
   if st.cu ≤ 0 then
     .halt .outOfCompute st
   else if st.pc ≥ prog.numSlots then
-    .halt .executionOverrun st
+    .halt .executionOverrun { st with cu := st.cu - 1 }
   else
     match prog.insns[st.pc]! with
     | none => .halt .invalidCallTarget st
@@ -438,7 +440,7 @@ def stepInsn (prog : VerifiedProgram) (sys : SyscallHandler) (st : VmState) : St
       | .callSyscall hash =>
         match sys hash { st with pc := nextPc } with
         | .cont st' => .cont st'
-        | .halt c st' => .halt c st'
+        | .halt c st' => .halt c { st' with pc := st.pc }
       | .callReg r =>
         let vaddr := st.getReg r
         if vaddr < 0x100000000 then .halt .invalidCallTarget st

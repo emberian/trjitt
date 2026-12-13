@@ -57,7 +57,9 @@ _Static_assert(sizeof(LeanSvmElfInfo) == 0x40, "sizeof(LeanSvmElfInfo) == 0x40")
 typedef trjitt_host_syscall_cb_t trjitt_syscall_cb_t;
 typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
 
-_Static_assert(sizeof(TrjittNativeCtx) == 0xC0, "sizeof(TrjittNativeCtx) == 0xC0");
+_Static_assert(sizeof(TrjittNativeCtx) == 0xF8, "sizeof(TrjittNativeCtx) == 0xF8");
+_Static_assert(offsetof(TrjittNativeCtx, stack_wptr) == 0xC8, "TrjittNativeCtx.stack_wptr");
+_Static_assert(offsetof(TrjittNativeCtx, halt_pc) == 0xC0, "TrjittNativeCtx.halt_pc");
 _Static_assert(offsetof(TrjittNativeCtx, rodata_vaddr) == 0xA8, "TrjittNativeCtx.rodata_vaddr");
 _Static_assert(offsetof(TrjittNativeCtx, syscall_trampoline) == 0xB0, "TrjittNativeCtx.syscall_trampoline");
 

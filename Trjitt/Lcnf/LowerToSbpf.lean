@@ -826,7 +826,7 @@ private theorem stepInsn_at {prog : VerifiedProgram} {st : VmState} {insn : Insn
       | .callSyscall hash =>
         match defaultSyscallHandler hash { st1 with pc := nextPc } with
         | .cont st' => .cont st'
-        | .halt c st' => .halt c st'
+        | .halt c st' => .halt c { st' with pc := st1.pc }
       | .callReg r =>
         let vaddr := st1.getReg r
         if vaddr < 0x100000000 then .halt .invalidCallTarget st1

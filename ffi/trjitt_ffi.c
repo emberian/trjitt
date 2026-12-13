@@ -55,6 +55,14 @@
  *   +168  (0xA8) : uint64_t rodata_vaddr (0x100000000 + offset for v0..v2; 0 for v3)
  *   +176  (0xB0) : int64_t (*syscall_trampoline)(struct TrjittNativeCtx *)
  *   +184  (0xB8) : void    *user_data    (optional host callback / LeanSvmJitContext*)
+ *   +192  (0xC0) : uint64_t halt_pc      (written by the native code on every halt: the sBPF pc
+ *                                          of the instruction that halted, as solana-sbpf reports)
+ *   +200  (0xC8) : uint8_t *stack_wptr   \  store view of `stack`: `stack_ptr`, and `stack_len` if
+ *   +208  (0xD0) : uint64_t stack_wlen   /  the region is writable, 0 if read-only
+ *   +216  (0xD8) : uint8_t *heap_wptr    \  store view of `heap`
+ *   +224  (0xE0) : uint64_t heap_wlen    /
+ *   +232  (0xE8) : uint8_t *input_wptr   \  store view of `input`
+ *   +240  (0xF0) : uint64_t input_wlen   /
  */
 typedef struct TrjittNativeCtx TrjittNativeCtx;
 typedef int64_t (*trjitt_syscall_cb_t)(TrjittNativeCtx *);
@@ -75,6 +83,13 @@ struct TrjittNativeCtx {
     uint64_t rodata_vaddr;
     trjitt_syscall_cb_t syscall_trampoline;
     void    *user_data;
+    uint64_t halt_pc;
+    uint8_t *stack_wptr;
+    uint64_t stack_wlen;
+    uint8_t *heap_wptr;
+    uint64_t heap_wlen;
+    uint8_t *input_wptr;
+    uint64_t input_wlen;
 };
 
 _Static_assert(offsetof(TrjittNativeCtx, regs) == 0x00, "TrjittNativeCtx.regs offset");
@@ -86,7 +101,11 @@ _Static_assert(offsetof(TrjittNativeCtx, input_len) == 0xA0, "TrjittNativeCtx.in
 _Static_assert(offsetof(TrjittNativeCtx, rodata_vaddr) == 0xA8, "TrjittNativeCtx.rodata_vaddr offset");
 _Static_assert(offsetof(TrjittNativeCtx, syscall_trampoline) == 0xB0, "TrjittNativeCtx.syscall_trampoline offset");
 _Static_assert(offsetof(TrjittNativeCtx, user_data) == 0xB8, "TrjittNativeCtx.user_data offset");
-_Static_assert(sizeof(TrjittNativeCtx) == 0xC0, "TrjittNativeCtx size == 192");
+_Static_assert(offsetof(TrjittNativeCtx, halt_pc) == 0xC0, "TrjittNativeCtx.halt_pc offset");
+_Static_assert(offsetof(TrjittNativeCtx, stack_wptr) == 0xC8, "TrjittNativeCtx.stack_wptr offset");
+_Static_assert(offsetof(TrjittNativeCtx, heap_wptr) == 0xD8, "TrjittNativeCtx.heap_wptr offset");
+_Static_assert(offsetof(TrjittNativeCtx, input_wlen) == 0xF0, "TrjittNativeCtx.input_wlen offset");
+_Static_assert(sizeof(TrjittNativeCtx) == 0xF8, "TrjittNativeCtx size == 248");
 
 /*
  * ABI-locked `LeanSvmJitContext` (`0xCC0` = 3264 bytes) matching `lean_svm_jit.h` byte-for-byte.
@@ -471,7 +490,7 @@ static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
 }
 
 /*
- * Explicit `LeanSvmJitContext` (0xCC0) <-> `TrjittNativeCtx` (0xC0) conversion for the
+ * Explicit `LeanSvmJitContext` (0xCC0) <-> `TrjittNativeCtx` (0xF8) conversion for the
  * `lean_svm_jit.h` drop-in shim (`ffi/lean_svm_jit_cabi.c`) and external syscall callbacks.
  *
  * Round-trip contract (`from` then native run then `to` on the SAME `LeanSvmJitContext`):
@@ -530,6 +549,13 @@ void trjitt_from_lean_svm_ctx(
     dst->heap_len   = src->heap_len;
     dst->input_ptr  = (uint8_t *)(uintptr_t)src->input_ptr;
     dst->input_len  = src->input_len;
+    /* `lean_svm_jit.h` regions are all writable except rodata. */
+    dst->stack_wptr = dst->stack_ptr;
+    dst->stack_wlen = dst->stack_len;
+    dst->heap_wptr  = dst->heap_ptr;
+    dst->heap_wlen  = dst->heap_len;
+    dst->input_wptr = dst->input_ptr;
+    dst->input_wlen = dst->input_len;
     dst->rodata_vaddr = rodata_vaddr;
     dst->user_data = src;
     dst->syscall_trampoline = src->syscall_trampoline
@@ -797,6 +823,12 @@ static lean_obj_res trjitt_exec_core(
     ctx.heap_len   = (uint64_t)hp_len;
     ctx.input_ptr  = in_buf;
     ctx.input_len  = (uint64_t)in_len;
+    ctx.stack_wptr = ctx.stack_ptr;
+    ctx.stack_wlen = ctx.stack_len;
+    ctx.heap_wptr  = ctx.heap_ptr;
+    ctx.heap_wlen  = ctx.heap_len;
+    ctx.input_wptr = ctx.input_ptr;
+    ctx.input_wlen = ctx.input_len;
     ctx.rodata_vaddr = rodata_vaddr;
     ctx.syscall_trampoline = enable_syscalls ? trjitt_solana_builtin_trampoline : NULL;
     ctx.user_data  = NULL;
@@ -824,6 +856,7 @@ static lean_obj_res trjitt_exec_core(
         ctx.cu = (int64_t)init_cu_bits;
         ctx.exit_code = 0;
         ctx.syscall_id = 0;
+        ctx.halt_pc = UINT64_MAX;
         fn(&ctx);
     }
     uint64_t elapsed = monotonic_ns() - t0;
@@ -842,9 +875,13 @@ static lean_obj_res trjitt_exec_core(
     free(hp_buf);
     free(in_buf);
 
-    lean_object *out_regs = lean_mk_empty_array_with_capacity(lean_box(11));
+    lean_object *out_regs = lean_mk_empty_array_with_capacity(lean_box(12));
     for (size_t i = 0; i < 11; i++) {
         out_regs = lean_array_push(out_regs, lean_box_uint64(ctx.regs[i]));
+    }
+    /* Full results carry `halt_pc` as a 12th element (solana-sbpf's `registers[11]`). */
+    if (return_mem) {
+        out_regs = lean_array_push(out_regs, lean_box_uint64(ctx.halt_pc));
     }
 
     if (!return_mem) {
@@ -1414,6 +1451,12 @@ static lean_obj_res trjitt_arena_exec_locked(
     ctx.heap_len   = (uint64_t)hp_len;
     ctx.input_ptr  = in_buf;
     ctx.input_len  = (uint64_t)in_len;
+    ctx.stack_wptr = ctx.stack_ptr;
+    ctx.stack_wlen = ctx.stack_len;
+    ctx.heap_wptr  = ctx.heap_ptr;
+    ctx.heap_wlen  = ctx.heap_len;
+    ctx.input_wptr = ctx.input_ptr;
+    ctx.input_wlen = ctx.input_len;
     ctx.rodata_vaddr = rodata_vaddr;
     ctx.syscall_trampoline = enable_syscalls ? trjitt_solana_builtin_trampoline : NULL;
     ctx.user_data  = NULL;
@@ -1441,6 +1484,7 @@ static lean_obj_res trjitt_arena_exec_locked(
         ctx.cu = (int64_t)init_cu_bits;
         ctx.exit_code = 0;
         ctx.syscall_id = 0;
+        ctx.halt_pc = UINT64_MAX;
         fn(&ctx);
     }
     uint64_t elapsed = monotonic_ns() - t0;
@@ -1455,9 +1499,13 @@ static lean_obj_res trjitt_arena_exec_locked(
         out_input = mk_byte_array_copy(in_buf, in_len);
     }
 
-    lean_object *out_regs = lean_mk_empty_array_with_capacity(lean_box(11));
+    lean_object *out_regs = lean_mk_empty_array_with_capacity(lean_box(12));
     for (size_t i = 0; i < 11; i++) {
         out_regs = lean_array_push(out_regs, lean_box_uint64(ctx.regs[i]));
+    }
+    /* Full results carry `halt_pc` as a 12th element (solana-sbpf's `registers[11]`). */
+    if (return_mem) {
+        out_regs = lean_array_push(out_regs, lean_box_uint64(ctx.halt_pc));
     }
 
     if (!return_mem) {

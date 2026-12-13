@@ -250,7 +250,7 @@ private theorem read_mem_bytes_of_write_hostSp_disjoint
 private theorem read_mem_bytes_of_write_ctx_disjoint
     (arena : NativeArena) (s : ArmState) (off1 n1 off2 n2 : Nat) (val : BitVec (n1 * 8))
     (hcan : arena.ctxSpan.canonicalLa48)
-    (h1 : off1 + n1 ≤ 168) (h2 : off2 + n2 ≤ 168)
+    (h1 : off1 + n1 ≤ 248) (h2 : off2 + n2 ≤ 248)
     (hdisj : off1 + n1 ≤ off2 ∨ off2 + n2 ≤ off1) :
     read_mem_bytes n2 (arena.ctxBase + BitVec.ofNat 64 off2)
       (write_mem_bytes n1 (arena.ctxBase + BitVec.ofNat 64 off1) val s) =

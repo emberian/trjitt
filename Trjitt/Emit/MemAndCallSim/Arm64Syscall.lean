@@ -93,21 +93,21 @@ private theorem write_ctx_regs_preserves_arena
     ProgramLoadedAt s' arena.codeBase words := by
   intro s'
   have hcanCtx := hdisj.ctx_canonical
-  have hin168 : off + 16 ≤ 168 := by omega
+  have hinCtx : off + 16 ≤ 248 := by omega
   obtain ⟨hroS, hroW, hroB, hstS, hstW, hstB, hhpS, hhpW, hhpB, hinS, hinW, hinB⟩ := hmap
   have hmap' : GuestMemMapped arena vm.mem s' :=
     ⟨hroS, hroW, fun i hi => (write_mem_bytes_preserves_disjoint_span s arena.ctxSpan (arena.regionSpan .rodata) off 16 val
-        hcanCtx (hdisj.region_canonical .rodata) (hdisj.ctx_disjoint_region .rodata) hin168 i (by simp [NativeArena.regionSpan, NativeArena.regionLen]; omega)).trans (hroB i hi),
+        hcanCtx (hdisj.region_canonical .rodata) (hdisj.ctx_disjoint_region .rodata) hinCtx i (by simp [NativeArena.regionSpan, NativeArena.regionLen]; omega)).trans (hroB i hi),
      hstS, hstW, fun i hi => (write_mem_bytes_preserves_disjoint_span s arena.ctxSpan (arena.regionSpan .stack) off 16 val
-        hcanCtx (hdisj.region_canonical .stack) (hdisj.ctx_disjoint_region .stack) hin168 i (by simp [NativeArena.regionSpan, NativeArena.regionLen]; omega)).trans (hstB i hi),
+        hcanCtx (hdisj.region_canonical .stack) (hdisj.ctx_disjoint_region .stack) hinCtx i (by simp [NativeArena.regionSpan, NativeArena.regionLen]; omega)).trans (hstB i hi),
      hhpS, hhpW, fun i hi => (write_mem_bytes_preserves_disjoint_span s arena.ctxSpan (arena.regionSpan .heap) off 16 val
-        hcanCtx (hdisj.region_canonical .heap) (hdisj.ctx_disjoint_region .heap) hin168 i (by simp [NativeArena.regionSpan, NativeArena.regionLen]; omega)).trans (hhpB i hi),
+        hcanCtx (hdisj.region_canonical .heap) (hdisj.ctx_disjoint_region .heap) hinCtx i (by simp [NativeArena.regionSpan, NativeArena.regionLen]; omega)).trans (hhpB i hi),
      hinS, hinW, fun i hi => (write_mem_bytes_preserves_disjoint_span s arena.ctxSpan (arena.regionSpan .input) off 16 val
-        hcanCtx (hdisj.region_canonical .input) (hdisj.ctx_disjoint_region .input) hin168 i (by simp [NativeArena.regionSpan, NativeArena.regionLen]; omega)).trans (hinB i hi)⟩
+        hcanCtx (hdisj.region_canonical .input) (hdisj.ctx_disjoint_region .input) hinCtx i (by simp [NativeArena.regionSpan, NativeArena.regionLen]; omega)).trans (hinB i hi)⟩
   obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8⟩ := hctx
-  have hmeta : ∀ rOff, 104 ≤ rOff → rOff + 8 ≤ 168 →
+  have hmeta : ∀ rOff, 104 ≤ rOff → rOff + 8 ≤ 248 →
       read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 rOff) s' = read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 rOff) s :=
-    fun rOff hge hle => read_mem_bytes_of_write_mem_bytes_disjoint_offsets s arena.ctxSpan off 16 rOff 8 val hcanCtx hin168 hle (Or.inl (by omega))
+    fun rOff hge hle => read_mem_bytes_of_write_mem_bytes_disjoint_offsets s arena.ctxSpan off 16 rOff 8 val hcanCtx hinCtx hle (Or.inl (by omega))
   have hctx' : CtxMetadataLoaded arena s' :=
     ⟨by rw [r_of_write_mem_bytes]; exact h0,
      (hmeta 104 (by omega) (by omega)).trans h1, (hmeta 112 (by omega) (by omega)).trans h2,
@@ -115,7 +115,7 @@ private theorem write_ctx_regs_preserves_arena
      (hmeta 136 (by omega) (by omega)).trans h5, (hmeta 144 (by omega) (by omega)).trans h6,
      (hmeta 152 (by omega) (by omega)).trans h7, (hmeta 160 (by omega) (by omega)).trans h8⟩
   have hcs' : CallStackSynced arena pcToAddr rootLr vm.frames s' :=
-    hcs.of_write_disjoint_span arena.ctxSpan off 16 val hcanCtx hdisj.hostSp_canonical hdisj.ctx_disjoint_hostSp hin168
+    hcs.of_write_disjoint_span arena.ctxSpan off 16 val hcanCtx hdisj.hostSp_canonical hdisj.ctx_disjoint_hostSp hinCtx
   exact ⟨hmap', hctx', hcs', programLoadedAt_write_mem_bytes hprog⟩
 
 /-- **Syscall Spill Prologue Theorem (`emitSyscallSpill_lnsym_sound`):**
@@ -136,7 +136,7 @@ theorem emitSyscallSpill_lnsym_sound
   intro s'
   obtain ⟨hreg, hcu, hmap, hctx, hcs, hprogAll⟩ := hsim
   have hcanCtx := hdisj.ctx_canonical
-  have hcanCtxNat : arena.ctxBase.toNat + 168 < la48UserLimit := hcanCtx
+  have hcanCtxNat : arena.ctxBase.toNat + 248 < la48UserLimit := hcanCtx
   have hctx0 := hctx.1
   -- Reusable step lemma for one `STP rt1, rt2, [xCtx, #(k*16)]`
   have stepStp : ∀ (st : ArmState) (pcAddr : BitVec 64) (rt1 rt2 : BitVec 5) (imm7 : BitVec 7) (off : Nat),

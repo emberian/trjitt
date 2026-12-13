@@ -3791,8 +3791,29 @@ private def emitSbpfInsn (ver : Version) (numSlots : Nat) (pc : Nat) (uid : Stri
       .jmp32 (if tgt < numSlots then pcLabel tgt else ".halt_overrun_check"),
       .label retLbl,
       .jmp32 (if nextPc < numSlots then pcLabel nextPc else ".halt_overrun_check")]
-  | .callSyscall _ =>
-    #[.jmp32 faultSyscall]
+  | .callSyscall hash =>
+    let nextPc := pc + 1
+    let flushCtx : List Byte :=
+      mov64mr rdi 0  r8  ++ mov64mr rdi 8  r9  ++ mov64mr rdi 16 r10 ++ mov64mr rdi 24 r11 ++
+      mov64mr rdi 32 r12 ++ mov64mr rdi 40 r13 ++ mov64mr rdi 48 r14 ++ mov64mr rdi 56 rbx ++
+      mov64mr rdi 64 rbp ++ mov64mr rdi 72 rsi ++ mov64mr rdi 88 r15 ++
+      mov32mi rdi 96 0 ++ mov32mi rdi 100 hash
+    let callC : List Byte :=
+      -- Save `ctx` (`rdi`) and `rsp` in SysV callee-saved `rbx`/`rbp`, enforce 16-byte stack alignment,
+      -- invoke `int64_t (*trampoline)(TrjittNativeCtx *ctx)` (`call rax` = `FF D0`), then restore.
+      mov64rr rbx rdi ++ mov64rr rbp rsp ++ alu64ri32 .and rsp (-16) ++
+      [0xFF#8, 0xD0#8] ++
+      mov64rr rsp rbp ++ mov64rr rdi rbx
+    let reloadCtx : List Byte :=
+      mov64rm r8  rdi 0  ++ mov64rm r9  rdi 8  ++ mov64rm r10 rdi 16 ++ mov64rm r11 rdi 24 ++
+      mov64rm r12 rdi 32 ++ mov64rm r13 rdi 40 ++ mov64rm r14 rdi 48 ++ mov64rm rbx rdi 56 ++
+      mov64rm rbp rdi 64 ++ mov64rm rsi rdi 72 ++ mov64rm r15 rdi 88 ++
+      mov32rm rax rdi 96 ++ test32rr rax rax
+    #[.raw (mov64rm rax rdi 176 ++ test64rr rax rax),
+      .jcc32 .e faultSyscall,
+      .raw (flushCtx ++ callC ++ reloadCtx),
+      .jcc32 .ne ".epilogue_store",
+      .jmp32 (if nextPc < numSlots then pcLabel nextPc else ".halt_overrun_check")]
   | .callReg r =>
     let retLbl := s!".ret_{uid}"
     let bump : Int32 :=

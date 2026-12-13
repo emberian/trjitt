@@ -1,3 +1,5 @@
+import Trjitt.ElfReloc
+
 /-
   Trjitt.Sbpf
   Complete Solana sBPF v0..v3 Instruction Set Architecture, strict ELF64 `.so` loader,
@@ -432,8 +434,19 @@ def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError 
       else if ver.callxUsesSrc then w.src
       else (w.imm &&& 0xFF).toUInt8
     return .callReg r
-  | 0x95 | 0x9d => return .exit
+  | 0x95 => return .exit
+  | 0x9d => if ver.staticSyscalls then return .exit else throw (.invalidOpcode pc opc)
   | _ => throw (.invalidOpcode pc opc)
+
+/-- SIMD-0377 audit theorem: raw opcode `0x9d` (`RETURN`) is accepted ONLY in sBPF v3
+    (`ver.staticSyscalls = true`) and rejected with `.invalidOpcode` across v0, v1, and v2. -/
+theorem decodeAt_0x9d_v3_only :
+    let raw9d : ByteArray := ByteArray.mk #[0x9d, 0, 0, 0, 0, 0, 0, 0]
+    decodeAt .v0 raw9d 0 = .error (.invalidOpcode 0 0x9d) ∧
+    decodeAt .v1 raw9d 0 = .error (.invalidOpcode 0 0x9d) ∧
+    decodeAt .v2 raw9d 0 = .error (.invalidOpcode 0 0x9d) ∧
+    decodeAt .v3 raw9d 0 = .ok .exit :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 /-! ### Static Verifier & Basic Block Partitioner -/
 
@@ -609,63 +622,22 @@ structure LoadedElf where
   entryPc     : Nat
   deriving Inhabited
 
-/-- Parse an sBPF ELF64 little-endian shared object (`.so`) supporting V0..V3. -/
+/-- Parse an sBPF ELF64 little-endian shared object (`.so`) supporting V0..V3,
+    including full `.rel.dyn` / `.dynsym` / `.dynstr` / `PT_DYNAMIC` relocation support via
+    `Trjitt.ElfReloc.loadRelocatedElf`. -/
 def parseElf (elf : ByteArray) : Except VerifyError LoadedElf := do
-  if elf.size < 64 then throw (.invalidElf "ELF header < 64 bytes")
-  -- Magic `\x7fELF`, ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1)
-  if elf.get! 0 != 0x7f || elf.get! 1 != 0x45 || elf.get! 2 != 0x4c || elf.get! 3 != 0x46 then
-    throw (.invalidElf "bad ELF magic")
-  if elf.get! 4 != 2 || elf.get! 5 != 1 then
-    throw (.invalidElf "expected ELF64 little-endian")
-  let eMachine := readU16LE elf 18
-  if eMachine != 247 && eMachine != 263 then -- EM_BPF (247) or EM_SBPF (263)
-    throw (.invalidElf s!"unsupported e_machine {eMachine}")
-  let eEntry := readU64LE elf 24
-  let ePhoff := (readU64LE elf 32).toNat
-  let eFlags := readU32LE elf 48
-  let ePhentsize := (readU16LE elf 54).toNat
-  let ePhnum := (readU16LE elf 56).toNat
-  let some ver := Version.ofFlags eFlags | throw (.invalidElf s!"unsupported sBPF e_flags {eFlags}")
-  if ePhentsize < 56 || ePhoff + ePhnum * ePhentsize > elf.size then
-    throw (.invalidElf "invalid program header table")
-  let mut text : ByteArray := ByteArray.empty
-  let mut textVaddr : UInt64 := 0x100000000
-  let mut rodata : ByteArray := ByteArray.empty
-  let mut rodataVaddr : UInt64 := if ver.lowerRodataVaddr then 0 else 0x100000000
-  let mut foundText := false
-  for i in [0:ePhnum] do
-    let off := ePhoff + i * ePhentsize
-    let pType := readU32LE elf off
-    let pFlags := readU32LE elf (off + 4)
-    let pOffset := (readU64LE elf (off + 8)).toNat
-    let pVaddr := readU64LE elf (off + 16)
-    let pFilesz := (readU64LE elf (off + 32)).toNat
-    if pType == 1 then -- PT_LOAD
-      if pOffset + pFilesz > elf.size then
-        throw (.invalidElf "PT_LOAD out of bounds")
-      let slice := elf.extract pOffset (pOffset + pFilesz)
-      if (pFlags &&& 1) != 0 then -- PF_X (executable text)
-        text := slice
-        textVaddr := if pVaddr < 0x100000000 then pVaddr + 0x100000000 else pVaddr
-        foundText := true
-      else if (pFlags &&& 4) != 0 then -- PF_R (rodata)
-        rodata := slice
-        rodataVaddr := pVaddr
-  if !foundText then
-    throw (.invalidElf "no executable PT_LOAD segment")
-  let entryOff : UInt64 :=
-    if eEntry ≥ textVaddr then eEntry - textVaddr
-    else if eEntry + 0x100000000 ≥ textVaddr then (eEntry + 0x100000000) - textVaddr
-    else 0
-  if entryOff.toNat % 8 != 0 || entryOff.toNat ≥ text.size then
-    throw (.invalidElf "entry point out of .text bounds")
-  return {
-    version := ver
-    rodata
-    rodataVaddr
-    text
-    textVaddr
-    entryPc := entryOff.toNat / 8
-  }
+  match Trjitt.ElfReloc.loadRelocatedElf elf with
+  | .error msg => throw (.invalidElf msg)
+  | .ok rel =>
+    let some ver := Version.ofFlags rel.eFlags
+      | throw (.invalidElf s!"unsupported sBPF e_flags {rel.eFlags}")
+    return {
+      version := ver
+      rodata := rel.rodata
+      rodataVaddr := rel.rodataVaddr
+      text := rel.text
+      textVaddr := rel.textVaddr
+      entryPc := rel.entryPc
+    }
 
 end Trjitt.Sbpf

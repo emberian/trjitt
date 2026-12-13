@@ -35,7 +35,8 @@ target lean_svm_jit_cabi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "lean_svm_jit_cabi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "lean_svm_jit_cabi.c"
   let hdrJob ← inputTextFile <| pkg.dir / "include" / "lean_svm_jit.h"
-  let depJob := srcJob.zipWith (fun s _ => s) hdrJob
+  let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
+  let depJob := (srcJob.zipWith (fun s _ => s) hdrJob).zipWith (fun s _ => s) hostHdrJob
   let weakArgs := #[
     "-I", (pkg.dir / "include").toString,
     "-I", (← getLeanIncludeDir).toString,

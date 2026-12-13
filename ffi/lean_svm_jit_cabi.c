@@ -5,6 +5,7 @@
  * and a persistent, thread-safe, zero-alloc W^X native code arena cache.
  */
 #include "lean_svm_jit.h"
+#include "trjitt_host.h"
 
 #include <lean/lean.h>
 #include <pthread.h>
@@ -51,28 +52,10 @@ _Static_assert(offsetof(LeanSvmElfInfo, text_vaddr) == 0x30, "LeanSvmElfInfo.tex
 _Static_assert(offsetof(LeanSvmElfInfo, rodata_vaddr) == 0x38, "LeanSvmElfInfo.rodata_vaddr");
 _Static_assert(sizeof(LeanSvmElfInfo) == 0x40, "sizeof(LeanSvmElfInfo) == 0x40");
 
-/* Matches `struct TrjittNativeCtx` in `ffi/trjitt_ffi.c` byte-for-byte. */
-typedef struct TrjittNativeCtx TrjittNativeCtx;
-typedef int64_t (*trjitt_syscall_cb_t)(TrjittNativeCtx *);
+/* `struct TrjittNativeCtx` (declared in `include/trjitt_host.h`) matches `ffi/trjitt_ffi.c`
+ * byte-for-byte. */
+typedef trjitt_host_syscall_cb_t trjitt_syscall_cb_t;
 typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
-
-struct TrjittNativeCtx {
-    uint64_t regs[11];
-    int64_t  cu;
-    uint32_t exit_code;
-    uint32_t syscall_id;
-    uint8_t *rodata_ptr;
-    uint64_t rodata_len;
-    uint8_t *stack_ptr;
-    uint64_t stack_len;
-    uint8_t *heap_ptr;
-    uint64_t heap_len;
-    uint8_t *input_ptr;
-    uint64_t input_len;
-    uint64_t rodata_vaddr;
-    trjitt_syscall_cb_t syscall_trampoline;
-    void    *user_data;
-};
 
 _Static_assert(sizeof(TrjittNativeCtx) == 0xC0, "sizeof(TrjittNativeCtx) == 0xC0");
 _Static_assert(offsetof(TrjittNativeCtx, rodata_vaddr) == 0xA8, "TrjittNativeCtx.rodata_vaddr");
@@ -786,4 +769,121 @@ TRJITT_CABI_API int64_t litesvm_execute_elf(
         *out_r0 = ctx->regs[0];
     }
     return rc;
+}
+
+/* ============================================================================
+ * Host-embedding C ABI (`include/trjitt_host.h`): compile once, execute many times
+ * against a host-owned `TrjittNativeCtx`. Each program owns one W^X mapping.
+ * ============================================================================ */
+
+struct TrjittHostProgram {
+    trjitt_fn_t fn;
+    void       *map_base;
+    size_t      map_len;
+    uint64_t    code_len;
+};
+
+TRJITT_CABI_API uint64_t trjitt_host_ctx_size(void) {
+    return (uint64_t)sizeof(TrjittNativeCtx);
+}
+
+/* Map `len` bytes of native code into a fresh LA48 W^X mapping; NULL on failure. */
+static void *cabi_host_map_code(const uint8_t *bytes, size_t len, size_t *out_map_len) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page = (ps > 0) ? (size_t)ps : 4096U;
+    size_t map_len = ((len + page - 1U) / page) * page;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    void *mem = mmap(NULL, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) return NULL;
+    if (!cabi_ptr_below_la48(mem, map_len)) { munmap(mem, map_len); return NULL; }
+    pthread_jit_write_protect_np(0);
+    memcpy(mem, bytes, len);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(mem, len);
+#else
+    void *mem = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return NULL;
+    if (!cabi_ptr_below_la48(mem, map_len)) { munmap(mem, map_len); return NULL; }
+    memcpy(mem, bytes, len);
+    if (mprotect(mem, map_len, PROT_READ | PROT_EXEC) != 0) { munmap(mem, map_len); return NULL; }
+#if defined(__linux__) && defined(__aarch64__)
+    cabi_arm64_linux_sync_icache(mem, len);
+#else
+    __builtin___clear_cache((char *)mem, (char *)mem + len);
+#endif
+#endif
+    *out_map_len = map_len;
+    return mem;
+}
+
+TRJITT_CABI_API int64_t trjitt_host_compile(
+    const uint8_t *code,
+    uint64_t code_len,
+    uint64_t entry_pc,
+    uint32_t sbpf_ver,
+    TrjittHostProgram **out
+) {
+    if (out != NULL) *out = NULL;
+    if (code == NULL || out == NULL || code_len == 0ULL ||
+        (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
+        return -1;
+    }
+    uint32_t arch = cabi_host_arch();
+    if (arch == 0U) return -1;
+    if (!cabi_ensure_lean()) return -10;
+
+    lean_object *code_ba = cabi_mk_byte_array(code, (size_t)code_len);
+    lean_object *pair = trjitt_cabi_compile_code(code_ba, entry_pc, sbpf_ver, arch); /* consumes code_ba */
+    int64_t status = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
+    if (status != 0) {
+        lean_dec_ref(pair);
+        return status;
+    }
+    lean_object *native_ba = lean_ctor_get(pair, 1);
+    size_t n_len = lean_sarray_size(native_ba);
+    if (n_len == 0) {
+        lean_dec_ref(pair);
+        return -8;
+    }
+    size_t map_len = 0;
+    void *mem = cabi_host_map_code(lean_sarray_cptr(native_ba), n_len, &map_len);
+    lean_dec_ref(pair);
+    if (mem == NULL) return -10;
+
+    TrjittHostProgram *prog = (TrjittHostProgram *)malloc(sizeof(*prog));
+    if (prog == NULL) {
+        munmap(mem, map_len);
+        return -10;
+    }
+    prog->fn = (trjitt_fn_t)mem;
+    prog->map_base = mem;
+    prog->map_len = map_len;
+    prog->code_len = (uint64_t)n_len;
+    *out = prog;
+    return 0;
+}
+
+TRJITT_CABI_API uint64_t trjitt_host_code_len(const TrjittHostProgram *prog) {
+    return prog ? prog->code_len : 0ULL;
+}
+
+TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
+    if (prog == NULL || ctx == NULL) return -1;
+    if (!cabi_ptr_below_la48(ctx, sizeof(*ctx)) ||
+        !cabi_ptr_below_la48(ctx->rodata_ptr, (size_t)ctx->rodata_len) ||
+        !cabi_ptr_below_la48(ctx->stack_ptr,  (size_t)ctx->stack_len) ||
+        !cabi_ptr_below_la48(ctx->heap_ptr,   (size_t)ctx->heap_len) ||
+        !cabi_ptr_below_la48(ctx->input_ptr,  (size_t)ctx->input_len)) {
+        return -10;
+    }
+    ctx->exit_code = 0U;
+    prog->fn(ctx);
+    return (int64_t)ctx->exit_code;
+}
+
+TRJITT_CABI_API void trjitt_host_free(TrjittHostProgram *prog) {
+    if (prog == NULL) return;
+    munmap(prog->map_base, prog->map_len);
+    free(prog);
 }

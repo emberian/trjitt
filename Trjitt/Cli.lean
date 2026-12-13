@@ -1,11 +1,12 @@
 import Trjitt
 import Trjitt.MainnetBench
-import Trjitt.FastPath
+import Trjitt.TestIsaSemantics
+import Trjitt.Backend.FastFinalize
 
 open Trjitt.Sbpf
 open Trjitt.SvmSyscalls
-open Trjitt.Pass.Ir
-open Trjitt.Pass.Pipeline
+open Trjitt.Ir
+open Trjitt.Backend
 open Trjitt.NativeExec
 open Trjitt.Examples.SolanaVault
 open Trjitt.DiffFuzz
@@ -25,40 +26,48 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.ElfReloc.murmur3_32_known_vectors
 #trjitt_verify_axioms Trjitt.Sbpf.decodeAt_0x9d_v3_only
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_wf
-#trjitt_verify_axioms Trjitt.SvmSyscalls.optimizeSbpf_sound_solanaBuiltin
+#trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_pcWf
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_invariants
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_memcpy_overlap_aborts
 #trjitt_verify_axioms Trjitt.SvmSyscalls.svm_ctx_abi_layout_verified
+#trjitt_verify_axioms Trjitt.DiscreteExtRegions.direct_mapping_multi_region_witness
+#trjitt_verify_axioms Trjitt.LegacyRegistry.resolveLegacyCalls_staticSyscalls_id
+#trjitt_verify_axioms Trjitt.LegacyRegistry.resolveLegacyCalls_size
+#trjitt_verify_axioms Trjitt.ExecSemHost.prepareSemProgCAbi_ok_iff
+#trjitt_verify_axioms Trjitt.ExecSemHost.runFuel_chunk_continue
 #trjitt_verify_axioms Trjitt.Lcnf.ParallelMoves.execMoves_spec
-#trjitt_verify_axioms Trjitt.Pass.Ir.liftSbpf_exact
-#trjitt_verify_axioms Trjitt.Pass.WindowedRce.windowedRce_sound
-#trjitt_verify_axioms Trjitt.Pass.DynamicFrame.dynamicFrame_sound
-#trjitt_verify_axioms Trjitt.Pass.Peephole.peephole_sound
-#trjitt_verify_axioms Trjitt.Pass.Pipeline.optimizeSbpf_sound
-#trjitt_verify_axioms Trjitt.EndToEnd.sbpf_optimize_to_lnsym_e2e_sound
-#trjitt_verify_axioms Trjitt.EndToEnd.sbpf_optimize_to_zellicX86_e2e_sound
-#trjitt_verify_axioms Trjitt.Emit.Arm64.compileNonDivAluBlock_pure_lnsym_sound
-#trjitt_verify_axioms Trjitt.Emit.Arm64.compileAluBlock_arm64_sound
-#trjitt_verify_axioms Trjitt.Emit.X64.emitAluX64_zellic_sound
-#trjitt_verify_axioms Trjitt.Emit.X64.emitGuardedDiv64Core_zellic_sound
-#trjitt_verify_axioms Trjitt.Emit.X64.emitGuardedDiv32Core_zellic_sound
-#trjitt_verify_axioms Trjitt.Emit.X64.emitGuardedDivX64_zellic_sound
-#trjitt_verify_axioms Trjitt.Emit.X64.compileJccX64_zellic_sound
-#trjitt_verify_axioms Trjitt.Emit.X64.compileAluBlockX64_zellic_sound
-#trjitt_verify_axioms Trjitt.FastEmit.sext32To64_eq_fast
-#trjitt_verify_axioms Trjitt.FastEmit.wordsToBytes_eq_fastWordsToBytes
-#trjitt_verify_axioms Trjitt.FastEmit.fastEmitAluInsn_eq
-#trjitt_verify_axioms Trjitt.FastEmit.fastCompileAluBlock_eq
-#trjitt_verify_axioms Trjitt.FastEmit.fastEmitMemTranslate_eq
-#trjitt_verify_axioms Trjitt.FastEmit.fastEmitWindowCheck_eq
-#trjitt_verify_axioms Trjitt.FastEmit.fastEmitPrologue_eq
-#trjitt_verify_axioms Trjitt.FastEmit.fastEmitEpilogues_eq
-#trjitt_verify_axioms Trjitt.FastEmit.fastEmitSbpfInsnAt_eq
-#trjitt_verify_axioms Trjitt.FastEmit.fastEmitFusedBranchAt_eq
-#trjitt_verify_axioms Trjitt.FastEmit.peephole_eq_fast
-#trjitt_verify_axioms Trjitt.FastEmit.windowedRce_eq_fast
-#trjitt_verify_axioms Trjitt.FastEmit.dynamicFrame_eq_fast
-#trjitt_verify_axioms Trjitt.FastEmit.optimizeSbpf_eq_fast
+#trjitt_verify_axioms Trjitt.Ir.IrOpView.decodeSlot_encodeSlot
+#trjitt_verify_axioms Trjitt.Ir.verifyRawToPacked_wf
+#trjitt_verify_axioms Trjitt.Ir.runPackedIrFuel_lift_eq_sbpf
+#trjitt_verify_axioms Trjitt.Ir.verifyProgram_liftWithRaw_eq_sbpf
+#trjitt_verify_axioms Trjitt.Ir.runFuel_obsEq_of_windowRefinement
+#trjitt_verify_axioms Trjitt.Ir.affineOriginsPass
+#trjitt_verify_axioms Trjitt.Ir.spillForwardPass
+#trjitt_verify_axioms Trjitt.Ir.frameAndWindowRcePass
+#trjitt_verify_axioms Trjitt.Ir.optimizePackedCore
+#trjitt_verify_axioms Trjitt.Backend.buildMachPlan_wf
+#trjitt_verify_axioms Trjitt.Backend.FastFinalize.patchU32LE_eq_fast
+#trjitt_verify_axioms Trjitt.Backend.FastFinalize.applyX64Rel32Fixups_eq_fast
+#trjitt_verify_axioms Trjitt.Backend.FastFinalize.applyArm64Fixups_eq_fast
+#trjitt_verify_axioms Trjitt.Backend.FastFinalize.compileArm64_eq_fast
+#trjitt_verify_axioms Trjitt.Backend.FastFinalize.appendSliceFast_eq_pushSliceLoop
+#trjitt_verify_axioms Trjitt.TestIsaSemantics.wrapArm64Body_size
+#trjitt_verify_axioms Trjitt.CAbiExports.verifySbpfCAbi_zero_iff
+#trjitt_verify_axioms Trjitt.CAbiExports.compileCodeCAbi_ok_preserves_semantics
+#trjitt_verify_axioms Trjitt.CAbiExports.compileCodeWithConfigCAbi_ok_preserves_semantics
+#trjitt_verify_axioms Trjitt.CAbiExports.compileCodeWithRegistriesCAbi_ok_preserves_semantics
+#trjitt_verify_axioms Trjitt.EndToEnd.vprog_compile_verifiedTarget_e2e_sound_with_pass
+#trjitt_verify_axioms Trjitt.EndToEnd.sbpf_compile_verifiedTarget_e2e_sound_with_pass
+#trjitt_verify_axioms Trjitt.EndToEnd.lcnf_compile_verifiedTarget_e2e_sound_with_pass
+#trjitt_verify_axioms Trjitt.EndToEnd.cic_fun_compile_verifiedTarget_e2e_sound_with_pass
+#trjitt_verify_axioms Trjitt.EndToEnd.wx_and_icache_safety_laws
+#trjitt_verify_axioms Trjitt.EndToEnd.nonvacuity_sbpf_e2e_witness
+#trjitt_verify_axioms Trjitt.EndToEnd.nonvacuity_lcnf_e2e_witness
+#trjitt_verify_axioms Trjitt.EndToEnd.nonvacuity_cic_vault_e2e_witness
+
+/-- Active verified `PackedIr` optimization pass wired into the CLI. -/
+private abbrev cliOptPass : VerifiedPackedPass packedSemantics.runFuel :=
+  optimizePackedCore
 
 /-- Assemble little-endian 32-bit words into a `ByteArray`. -/
 private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do
@@ -72,17 +81,17 @@ private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do
 
 /-- Native SysV x86-64 JIT backend verified over `ZellicX86`. -/
 private def x64Backend : JitBackend := {
-  name        := "x86_64-zellic"
-  compileSbpf := Trjitt.Emit.X64.compileSbpfX64Bytes
-  compileIr   := Trjitt.Emit.X64.compileIrX64Bytes
+  name       := "x86_64-zellic"
+  compileRaw := fun ir plan => (Trjitt.Backend.X64Emit.compileX64 ir plan).code
+  compileOpt := fun ir plan => (Trjitt.Backend.X64Emit.compileX64 ir plan).code
 }
 
 /-- Select the compiled native JIT backend for the current host architecture. -/
 private def nativeBackendForHost : HostArch → Option JitBackend
   | .arm64 => some {
-      name        := "arm64-lnsym"
-      compileSbpf := Trjitt.Emit.Arm64.compileSbpfArm64
-      compileIr   := Trjitt.Emit.Arm64.compileIrArm64
+      name       := "arm64-lnsym"
+      compileRaw := fun ir plan => (Trjitt.Backend.Arm64Emit.compileArm64 ir plan).code
+      compileOpt := fun ir plan => (Trjitt.Backend.Arm64Emit.compileArm64 ir plan).code
     }
   | .x86_64 => some x64Backend
   | _ => none
@@ -126,7 +135,8 @@ private def formatFixed3 (num den : Nat) : String :=
 
 private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputBytes : ByteArray)
     (cuLimit : Int64) (benchIters : Nat) (backend? : Option JitBackend)
-    (enableSyscalls : Bool := true) (heapSize : Nat := 32768) : IO Unit := do
+    (enableSyscalls : Bool := true) (heapSize : Nat := 32768)
+    (outputFile? : Option String := none) : IO Unit := do
   let tParse0 ← IO.monoNanosNow
   let loaded ← match parseElf elfBytes with
     | .ok l => pure l
@@ -135,8 +145,9 @@ private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputByte
     | .ok p => pure p
     | .error e => throw <| IO.userError s!"verifyProgram failed for {sourceLabel}: {repr e}"
   let tParse1 ← IO.monoNanosNow
-  let optIr := optimizeSbpf prog
-  let stats := collectPipelineStats optIr
+  let ir0 := liftVerifiedProgramWithRaw prog loaded.text
+  let optIr := cliOptPass.run ir0
+  let stats := collectPackedIrStats optIr
   let tOpt1 ← IO.monoNanosNow
 
   let hasInternalCalls := prog.insns.any fun o => match o with
@@ -171,20 +182,20 @@ private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputByte
   let (refCode, refVm) ← match Trjitt.Sbpf.runFuel prog sysHandler fuel initVm with
     | .halt c s => pure (c, s)
     | .cont _   => throw <| IO.userError s!"{sourceLabel}: reference interpreter did not halt"
-  let (optCode, optVm) ← match runIrFuel optIr sysHandler fuel initVm with
+  let (optCode, optVm) ← match packedSemantics.runFuel optIr sysHandler fuel initVm with
     | .halt c s => pure (c, s)
-    | .cont _   => throw <| IO.userError s!"{sourceLabel}: optimized IR interpreter did not halt"
+    | .cont _   => throw <| IO.userError s!"{sourceLabel}: optimized PackedIr interpreter did not halt"
   if optCode != refCode || optVm.cu != refVm.cu || (refCode == .ok && optVm.getReg 0 != refVm.getReg 0) ||
      optVm.mem.input.data != refVm.mem.input.data || optVm.mem.stack.data != refVm.mem.stack.data ||
      optVm.mem.heap.data != refVm.mem.heap.data then
-    throw <| IO.userError s!"{sourceLabel}: optimizeSbpf diverged from Sbpf.runFuel!"
+    throw <| IO.userError s!"{sourceLabel}: {cliOptPass.name} diverged from Sbpf.runFuel!"
 
   let cuUsed := (cuLimit - refVm.cu).toInt.toNat
   let verStr := match loaded.version with | .v0 => "v0" | .v1 => "v1" | .v2 => "v2" | .v3 => "v3"
   let parseUs := (tParse1 - tParse0) / 1000
   let optUs := (tOpt1 - tParse1) / 1000
   IO.println s!"[run-elf] {sourceLabel} (sBPF {verStr}, .text={loaded.text.size}B, .rodata={loaded.rodata.size}B @ 0x{String.ofList (Nat.toDigits 16 roVaddr.toNat)}, entryPc={prog.entryPc}, blocks={prog.blocks.size})"
-  IO.println s!"  compile   : parse+verify={parseUs}us, optimize={optUs}us | nops={stats.nopEliminations}, fused={stats.fusedCmpBranches}, windows={stats.checkedWindows}, fastMem={stats.fastMemOps}, frameBumps={stats.frameBumps}, fastStack={stats.fastStackOps}"
+  IO.println s!"  compile   : parse+verify={parseUs}us, optimize={optUs}us | {stats.formatCompact}"
   IO.println s!"  ref-eval  : exitCode={repr refCode} ({refCode.toUInt32}), r0={refVm.getReg 0} (0x{String.ofList (Nat.toDigits 16 (refVm.getReg 0).toNat)}), cuUsed={cuUsed}, cuLeft={refVm.cu}"
 
   match backend? with
@@ -192,9 +203,11 @@ private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputByte
     IO.println "  native    : (no native backend wired for this host architecture)"
   | some backend =>
     let tJit0 ← IO.monoNanosNow
-    let codeSbpf := backend.compileSbpf prog
+    let plan0 := buildMachPlan ir0 (buildCfgSummary ir0)
+    let codeSbpf := backend.compileRaw ir0 plan0
     let tJit1 ← IO.monoNanosNow
-    let codeIr := backend.compileIr optIr
+    let planOpt := buildMachPlan optIr (buildCfgSummary optIr)
+    let codeIr := backend.compileOpt optIr planOpt
     let tJit2 ← IO.monoNanosNow
     let sbpfJitUs := (tJit1 - tJit0) / 1000
     let irJitUs := (tJit2 - tJit1) / 1000
@@ -236,18 +249,25 @@ private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputByte
     let nsPerCuIr := formatFixed3 timedIr.elapsedNs.toNat totalCu
     IO.println s!"  native    : {backend.name} sbpf-jit ({codeSbpf.size}B, {sbpfJitUs}us) = {nsPerCuSbpf} ns/CU | opt-ir-jit ({codeIr.size}B, {irJitUs}us) = {nsPerCuIr} ns/CU ({iters} iters, bit-exact vs ref PASS)"
 
-private def runElfSelfTest (backend? : Option JitBackend) : IO Unit := do
+  -- Write verified post-execution serialized `input` buffer when `--output-file <path>` is requested.
+  match outputFile? with
+  | some outPath => IO.FS.writeBinFile outPath refVm.mem.input.data
+  | none => pure ()
+
+private def runElfSelfTest (backend? : Option JitBackend)
+    (outputFile? : Option String := none) : IO Unit := do
   let raw ← match assembleVerified vaultSolventTransferProg with
     | .ok b => pure b
     | .error e => throw <| IO.userError s!"in-memory ELF self-test assembly failed: {e}"
   let elf := buildElf64 vaultSolventTransferProg.version raw ByteArray.empty vaultSolventTransferProg.entryPc
   let input := packU64Fields [5000, 1200, 1500, 1000, 0]
-  runElfBytes "<in-memory:vaultSolventTransfer.so>" elf input 10000 10000 backend? true 0
+  runElfBytes "<in-memory:vaultSolventTransfer.so>" elf input 10000 10000 backend? true 0 outputFile?
 
 private structure RunElfOpts where
   file?          : Option String := none
   inputHex       : ByteArray     := ByteArray.empty
   inputFile?     : Option String := none
+  outputFile?    : Option String := none
   cuLimit        : Int64         := 200000
   iters          : Nat           := 10000
   enableSyscalls : Bool          := true
@@ -263,6 +283,8 @@ private def parseRunElfArgs (args : List String) : Except String RunElfOpts := d
       go tl { o with inputHex := b, inputFile? := none }
     | "--input-file" :: path :: tl =>
       go tl { o with inputFile? := some path }
+    | "--output-file" :: path :: tl =>
+      go tl { o with outputFile? := some path }
     | "--cu" :: v :: tl =>
       match v.toInt? with
       | some n => go tl { o with cuLimit := Int64.ofInt n }
@@ -281,8 +303,8 @@ private def parseRunElfArgs (args : List String) : Except String RunElfOpts := d
 
 private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) : IO Unit := do
   let bName := match backend? with | some b => b.name | none => "ir-only"
-  IO.println s!"trjitt v0.3.0 — verified Solana sBPF v0..v3 JIT over LNSym ARMv8-A & ZellicX86 (host: {archName arch}, backend: {bName})"
-  IO.println "  [AxiomGate] 47/47 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
+  IO.println s!"trjitt v0.4.0 — verified Solana sBPF v0..v3 JIT over LNSym ARMv8-A & ZellicX86 (host: {archName arch}, backend: {bName})"
+  IO.println "  [AxiomGate] 51/51 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
   let ctxSz ← leanSvmCtxSize
   if ctxSz != 0xCC0 then
     throw <| IO.userError s!"LeanSvmJitContext C sizeof mismatch: got {ctxSz}, expected 0xCC0 (3264)"
@@ -368,9 +390,9 @@ private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) 
 
   -- 4. End-to-end in-memory ELF64 `.so` self-test & quick differential fuzz self-test:
   runElfSelfTest backend?
-  let fuzzRes ← runDiffFuzz 60 backend?
+  let fuzzRes ← runDiffFuzzWith cliOptPass 60 backend?
   IO.println (formatSummary fuzzRes bName)
-  IO.println "Usage: lake exe trjitt [fuzz [count] | bench [iters] | run-elf <file.so|--selftest> [--input-hex <hex>] [--cu <limit>] [--iters <n>]]"
+  IO.println "Usage: lake exe trjitt [fuzz [count] | bench [iters] | test-semantics | run-elf <file.so|--selftest> [--input-hex <hex>] [--input-file <path>] [--output-file <path>] [--cu <limit>] [--iters <n>]]"
 
 def main (args : List String) : IO Unit := do
   let arch ← hostArch
@@ -383,7 +405,7 @@ def main (args : List String) : IO Unit := do
     let count := match rest with
       | n :: _ => n.toNat?.getD 2000
       | []     => 2000
-    let summary ← runDiffFuzz count backend?
+    let summary ← runDiffFuzzWith cliOptPass count backend?
     IO.println (formatSummary summary bName)
   | "bench" :: rest =>
     let iters := match rest with
@@ -393,44 +415,49 @@ def main (args : List String) : IO Unit := do
     | none =>
       throw <| IO.userError s!"bench requires a native JIT backend for host architecture `{archName arch}`"
     | some backend =>
-      let rows ← runBenchSuite backend iters
+      let rows ← runBenchSuiteWith cliOptPass backend iters
       IO.println (formatBenchTable (archName arch) backend.name rows)
-      let (cRows, arenaStats) ← runCompilerArenaBenchSuite backend arch (Nat.min 100000 iters)
+      let (cRows, arenaStats) ← runCompilerArenaBenchSuiteWith cliOptPass backend arch (Nat.min 100000 iters)
       IO.println (formatCompilerArenaTable (archName arch) cRows arenaStats)
   | "run-elf" :: rest =>
     match parseRunElfArgs rest with
     | .error e => throw <| IO.userError e
     | .ok opts =>
       match opts.file? with
-      | none => runElfSelfTest backend?
+      | none => runElfSelfTest backend? opts.outputFile?
       | some path =>
         let bytes ← IO.FS.readBinFile path
         let inp ← match opts.inputFile? with
           | some p => IO.FS.readBinFile p
           | none   => pure opts.inputHex
         runElfBytes path bytes inp opts.cuLimit opts.iters backend? opts.enableSyscalls
+          (outputFile? := opts.outputFile?)
   | "bench-mainnet" :: rest =>
-    let code ← Trjitt.MainnetBench.runBenchMainnet rest
+    let code ← Trjitt.MainnetBench.runBenchMainnetWith optimizePackedCore cliOptPass rest
     if code != 0 then
       throw <| IO.userError s!"bench-mainnet: {code} failure class(es); see report above"
+  | "test-semantics" :: _ =>
+    let ok ← Trjitt.TestIsaSemantics.runIsaSemanticsSuite
+    if !ok then
+      throw <| IO.userError "test-semantics: host ISA formal semantics co-simulation suite failed"
   | "--help" :: _ | "-h" :: _ | "help" :: _ =>
     IO.println "trjitt — formally verified Solana sBPF v0..v3 JIT compiler"
     IO.println "Commands:"
     IO.println "  trjitt                                       Run axiom gate summary, W^X smoke, ELF64 self-test & quick fuzz"
     IO.println "  trjitt fuzz [count]                          Run differential fuzzer (default: 2000 programs across v0..v3)"
     IO.println "  trjitt bench [iters]                         Run real-silicon ns/CU benchmark suite (default: 1,000,000 iters)"
+    IO.println "  trjitt test-semantics                        Verify LNSym ARMv8-A & ZellicX86 ISA semantics vs live silicon"
     IO.println "  trjitt run-elf <file.so|--selftest> [opts]   Load, verify, optimize & execute an sBPF ELF64 .so"
-    IO.println "    --input-hex <hex>   Initial input region bytes at 0x4_0000_0000"
-    IO.println "    --input-file <path> Binary input region file at 0x4_0000_0000"
-    IO.println "    --no-syscalls       Disable built-in Solana syscall trampoline"
-    IO.println "    --cu <limit>        Compute-unit budget (default: 200000)"
-    IO.println "    --iters <n>         Native timing iterations (default: 10000)"
+    IO.println "    --input-hex <hex>    Initial input region bytes at 0x4_0000_0000"
+    IO.println "    --input-file <path>  Binary input region file at 0x4_0000_0000"
+    IO.println "    --output-file <path> Write verified post-execution input region bytes to <path>"
+    IO.println "    --no-syscalls        Disable built-in Solana syscall trampoline"
+    IO.println "    --cu <limit>         Compute-unit budget (default: 200000)"
+    IO.println "    --iters <n>          Native timing iterations (default: 10000)"
     IO.println "  trjitt bench-mainnet <dir> [opts]            Parse, verify, optimize & native-compile every *.so in <dir>"
-    IO.println "    --exec              Also run live differential execution (interp vs native JIT)"
-    IO.println "    --full              Execute the optimizeSbpfFull IR (all verified passes) in --exec"
-    IO.println "    --only <file.so>    Restrict to the named file (repeatable)"
-    IO.println "    --md <path>         Also write the markdown report to <path>"
+    IO.println "    --exec               Also run live differential execution (interp vs native JIT)"
+    IO.println "    --full               Execute the full PackedIr optimizer (core + macros) in --exec"
+    IO.println "    --only <file.so>     Restrict to the named file (repeatable)"
+    IO.println "    --md <path>          Also write the markdown report to <path>"
   | cmd :: _ =>
     throw <| IO.userError s!"unknown command `{cmd}` (run with `--help` for usage)"
-
-#trjitt_assert_fast_path runElfBytes [Trjitt.Pass.Pipeline.optimizeSbpf]

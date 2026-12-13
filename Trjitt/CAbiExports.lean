@@ -2,26 +2,42 @@ import Trjitt.AxiomGate
 import Trjitt.ElfReloc
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
-import Trjitt.Pass.Ir
-import Trjitt.Pass.Pipeline
-import Trjitt.Emit.Arm64
-import Trjitt.Emit.X64
-import Trjitt.FastPath
+import Trjitt.LegacyRegistry
+import Trjitt.ExecSemHost
+import Trjitt.Ir.PackedIr
+import Trjitt.Ir.PackedSem
+import Trjitt.Ir.CfgSummary
+import Trjitt.Ir.Passes
+import Trjitt.Backend.MachPlan
+import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.Arm64Emit
+import Trjitt.Backend.X64Emit
+import Trjitt.Backend.FastFinalize
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)
 
-Exports verified `Trjitt` compiler entrypoints (`@[export trjitt_cabi_*]`) consumed by
-`ffi/lean_svm_jit_cabi.c` to implement the exact 10-function `include/lean_svm_jit.h`
-drop-in C ABI shared library:
+Exports all verified `Trjitt` compiler entrypoints (`@[export trjitt_cabi_*]`) consumed by
+`ffi/lean_svm_jit_cabi.c` to implement every `include/lean_svm_jit.h` and `include/trjitt_host.h`
+entrypoint behind `libleansvm_jit.{dylib,so}`:
 
 - `trjitt_cabi_abi_version`: ABI version & feature bitmask (`0x0001_0000_0000_000F`).
-- `trjitt_cabi_parse_elf`: strict sBPF `v0..v3` ELF64 `.so` parsing & relocation validation
-  backed by `Trjitt.Sbpf.parseElf` (`Trjitt.ElfReloc.loadRelocatedElf`).
+- `trjitt_cabi_parse_elf`: single-pass strict sBPF `v0..v3` ELF64 `.so` parsing & relocation
+  validation backed by `Trjitt.Sbpf.parseElf` (`Trjitt.ElfReloc.loadRelocatedElf`).
 - `trjitt_cabi_verify_sbpf`: static sBPF `v0..v3` verifier backed by `Trjitt.Sbpf.verifyProgram`.
-- `trjitt_cabi_compile_code`: verify + universally verified `Trjitt.Pass.FullPipeline.optimizeSbpfFull`
-  + host native codegen (`Emit.Arm64.compileIrArm64` / `Emit.X64.compileIrX64Bytes`).
+- `trjitt_cabi_compile_code`: single-source `verifyProgramWithConfig` → `liftVerifiedProgramWithRaw` →
+  verified `PackedIr` optimizer → `buildMachPlan` → `Arm64Emit.compileArm64` / `X64Emit.compileX64`.
+- `trjitt_cabi_compile_code_with_config`: explicit `AgaveConfig` (`textVaddr`, `maxCallDepth`,
+  `stackFrameSize`, `enableStackFrameGaps`) compilation matching `include/trjitt_host.h`.
+- `trjitt_cabi_compile_code_with_registries`: raw un-mutated `.text` + verified `v0..v2`
+  dual-registry resolution via `Trjitt.LegacyRegistry.resolveLegacyCalls` (`O(1)` identity on v3).
 - `trjitt_cabi_compile_elf`: full ELF parse + relocation + verify + optimize + native codegen.
+- Plus `Trjitt.ExecSemHost` (`trjitt_cabi_sem_prepare` & `trjitt_cabi_sem_exec`) for
+  `TRJITT_HOST_FLAG_EXEC_SEMANTICS` / `SBPF_JIT_BACKEND=trjitt-sem`.
+
+Single-source frontend invariant: `verifyAndCompilePacked` routes directly through the proved
+`verifyProgramWithConfig` + `liftVerifiedProgramWithRaw` path (`verifyProgramWithConfig_liftWithRaw_eq_sbpf`),
+eliminating any unproved verifier twin between C-ABI compilation and `Sbpf.runFuel` consensus semantics.
 
 Strictly `[propext, Classical.choice, Quot.sound]`; ZERO `sorry`, ZERO `bv_decide`,
 ZERO `native_decide`.
@@ -30,11 +46,10 @@ ZERO `native_decide`.
 namespace Trjitt.CAbiExports
 
 open Trjitt.Sbpf
-open Trjitt.Pass.Ir
-open Trjitt.Pass.Peephole
-open Trjitt.Pass.Pipeline
+open Trjitt.Ir
+open Trjitt.Backend
 
-/-! ## 1. ABI Constants & Canonical Error Code Mapping -/
+/-! ## 1. ABI Constants, Error Mapping & `AgaveConfig` Builder -/
 
 /-- Exact ABI version & feature bitmask:
     `v1.0 | EAGER(1) | ON_THE_FLY(2) | WX_STRICT(4) | SBPF_V0_V3(8)`. -/
@@ -47,7 +62,7 @@ def versionToUInt64 : Version → UInt64
   | .v2 => 2
   | .v3 => 3
 
-/-- Map `VerifyError` to stable negative C ABI error codes (`-1..-7`). -/
+/-- Map `VerifyError` to stable negative C ABI error codes (`-1..-6`). -/
 def verifyErrorToCode : VerifyError → Int64
   | .emptyProgram             => -1
   | .unalignedText            => -1
@@ -73,187 +88,169 @@ def elfErrorMsgToCode (msg : String) : Int64 :=
           msg.startsWith "unsupported e_machine" || msg.startsWith "unsupported sBPF e_flags" then -2
   else -3
 
-/-! ## 2. File-Offset Extraction Helper for `LeanSvmElfInfo` -/
+/-- Build an `AgaveConfig` from raw C-ABI parameters, matching `include/trjitt_host.h` and
+    `Trjitt.ExecSemHost`: `textVaddr`, `maxCallDepth` (including `0`), and `enableStackFrameGaps`
+    are honored verbatim, while `stackFrameSize == 0` selects the default `4096` bytes. -/
+@[inline] def mkAgaveConfig (textVaddr : UInt64)
+    (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) : AgaveConfig :=
+  { textVaddr            := textVaddr
+    maxCallDepth         := maxCallDepth.toNat
+    stackFrameSize       := if stackFrameSize == 0 then 4096 else stackFrameSize.toNat
+    enableStackFrameGaps := enableStackFrameGaps != 0 }
 
-private def readCStr (buf : ByteArray) (off : Nat) : ByteArray := Id.run do
-  if off ≥ buf.size then return ByteArray.empty
-  let mut i := off
-  while i < buf.size && buf.get! i != 0 do
-    i := i + 1
-  return buf.extract off i
+/-! ## 2. Single-Source `verifyProgramWithConfig` → `PackedIr` → `MachPlan` → Native Target Dispatch -/
 
-/-- Extract raw ELF64 file offsets `(textOff, rodataOff)` matching a validated `LoadedElf`. -/
-def extractElfFileOffs (elf : ByteArray) : UInt64 × UInt64 := Id.run do
-  if elf.size < 64 then return (0, 0)
-  let ePhoff := (readU64LE elf 32).toNat
-  let eShoff := (readU64LE elf 40).toNat
-  let eFlags := readU32LE elf 48
-  let ePhentsize := (readU16LE elf 54).toNat
-  let ePhnum := (readU16LE elf 56).toNat
-  let eShentsize := (readU16LE elf 58).toNat
-  let eShnum := (readU16LE elf 60).toNat
-  let eShstrndx := (readU16LE elf 62).toNat
+/-- Active verified `PackedIr` optimization pipeline compiled into all C-ABI exports. -/
+abbrev cabiOptPass : VerifiedPackedPass packedSemantics.runFuel := optimizePackedCore
 
-  let isStrictV3 := eFlags == 3
-  -- Section-based v0..v2 ELF: recover `.text` and lowest read-only section file offsets.
-  if !isStrictV3 && eShnum > 0 && eShoff > 0 &&
-     eShentsize ≥ 64 && eShoff + eShnum * eShentsize ≤ elf.size && eShstrndx < eShnum then
-    let shstrHdrOff := eShoff + eShstrndx * eShentsize
-    let shstrType := readU32LE elf (shstrHdrOff + 4)
-    let shstrOff := (readU64LE elf (shstrHdrOff + 24)).toNat
-    let shstrSize := (readU64LE elf (shstrHdrOff + 32)).toNat
-    if shstrType != 8 && shstrOff + shstrSize ≤ elf.size then
-      let shstrBytes := elf.extract shstrOff (shstrOff + shstrSize)
-      let mut textOff : UInt64 := 0
-      let mut roOff : UInt64 := 0
-      let mut hasRo := false
-      let mut lowestRoAddr : UInt64 := 0xFFFFFFFFFFFFFFFF
-      for i in [0:eShnum] do
-        let off := eShoff + i * eShentsize
-        let shName := (readU32LE elf off).toNat
-        let shAddr := readU64LE elf (off + 16)
-        let shOffset := readU64LE elf (off + 24)
-        let name := readCStr shstrBytes shName
-        if name == ".text".toUTF8 then
-          textOff := shOffset
-          if !hasRo || shAddr < lowestRoAddr then
-            lowestRoAddr := shAddr
-            roOff := shOffset
-            hasRo := true
-        else if name == ".rodata".toUTF8 || name == ".data.rel.ro".toUTF8 || name == ".eh_frame".toUTF8 then
-          if !hasRo || shAddr < lowestRoAddr then
-            lowestRoAddr := shAddr
-            roOff := shOffset
-            hasRo := true
-      return (textOff, roOff)
+theorem cabiOptPass_numSlots_eq (p : PackedIrProg) :
+    (cabiOptPass.run p).numSlots = p.numSlots :=
+  optimizePackedCore_numSlots_eq p
 
-  -- PT_LOAD ELF (strict sBPF v3 or section-less ELF):
-  let mut textOff : UInt64 := 0
-  let mut roOff : UInt64 := 0
-  if ePhentsize ≥ 56 && ePhoff + ePhnum * ePhentsize ≤ elf.size then
-    for i in [0:ePhnum] do
-      let off := ePhoff + i * ePhentsize
-      let pType := readU32LE elf off
-      let pFlags := readU32LE elf (off + 4)
-      let pOffset := readU64LE elf (off + 8)
-      if pType == 1 then
-        if (pFlags &&& 1) != 0 then
-          textOff := pOffset
-        else if (pFlags &&& 4) != 0 then
-          roOff := pOffset
-  return (textOff, roOff)
-
-/-! ## 3. Native Target Dispatch (`arch = 1` ARM64, `arch = 2` x86-64) -/
-
-/-- Compile an optimized `IrProg` to host native machine code (`1` = ARM64, `2` = x86-64). -/
-def compileIrForArch (arch : UInt32) (optIr : IrProg) : ByteArray :=
-  if arch == 1 then Trjitt.Emit.Arm64.compileIrArm64 optIr
-  else if arch == 2 then Trjitt.Emit.X64.compileIrX64Bytes optIr
+/-- Compile an optimized `PackedIrProg` + `MachPlan` to host native machine code
+    (`1` = ARMv8-A via `Arm64Emit.compileArm64`, `2` = x86-64 via `X64Emit.compileX64`). -/
+def compilePackedForArch (arch : UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
+  if arch == 1 then (Arm64Emit.compileArm64 ir plan).code
+  else if arch == 2 then (X64Emit.compileX64 ir plan).code
   else ByteArray.empty
 
-/-- Verified verify -> optimize -> native-emit pipeline shared by C ABI entrypoints. -/
-def verifyAndCompileIr (ver : Version) (code : ByteArray) (entryPc : Nat) (arch : UInt32) :
-    Except VerifyError ByteArray := do
-  let prog ← verifyProgram ver code entryPc
-  let optIr := Trjitt.Pass.FullPipeline.optimizeSbpfFull prog
-  return compileIrForArch arch optIr
+/-- Shared single-source `verifyProgramWithConfig` → `liftVerifiedProgramWithRaw` →
+    `cabiOptPass` → `buildMachPlan` → native codegen pipeline. -/
+def verifyAndCompilePacked (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
+    (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
+  let prog ← verifyProgramWithConfig ver code entryPc cfg
+  let ir0 := liftVerifiedProgramWithRaw prog code
+  let irOpt := cabiOptPass.run ir0
+  let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+  return compilePackedForArch arch irOpt plan
 
-/-! ## 4. `@[export trjitt_cabi_*]` Lean 4 FFI Entrypoints -/
+/-! ## 3. `@[export trjitt_cabi_*]` Lean 4 FFI Entrypoints -/
 
-/-- Export 1: ABI version constant (`0x0001_0000_0000_000F`). -/
+/-- `lean_svm_jit_abi_version()` backing export. -/
 @[export trjitt_cabi_abi_version]
 def abiVersion (_unused : UInt32) : UInt64 :=
   cabiAbiVersionConst
 
-/-- Export 2: Parse & validate an sBPF `v0..v3` ELF64 `.so` image.
-    Returns a 9-element `Array UInt64`:
-    `#[status, sbpf_version, text_off, text_len, rodata_off, rodata_len, entry_pc, text_vaddr, rodata_vaddr]`. -/
+/-- `lean_svm_jit_parse_elf()` backing export.
+    Returns `#[status_u64, version, entry_pc, text_vaddr, text_off, text_len,
+               rodata_vaddr, rodata_off, rodata_len]`. -/
 @[export trjitt_cabi_parse_elf]
 def parseElfCAbi (elf : ByteArray) : Array UInt64 :=
-  if elf.size < 64 then
-    #[Int64.toUInt64 (-1), 0, 0, 0, 0, 0, 0, 0, 0]
-  else
-    let eType := readU16LE elf 16
-    if eType != 3 then
-      #[Int64.toUInt64 (-2), 0, 0, 0, 0, 0, 0, 0, 0]
-    else
-      match parseElf elf with
-      | .error (.invalidElf msg) =>
-        #[Int64.toUInt64 (elfErrorMsgToCode msg), 0, 0, 0, 0, 0, 0, 0, 0]
-      | .error e =>
-        #[Int64.toUInt64 (verifyErrorToCode e), 0, 0, 0, 0, 0, 0, 0, 0]
-      | .ok loaded =>
-        if loaded.text.size == 0 || loaded.text.size % 8 != 0 then
-          #[Int64.toUInt64 (-3), 0, 0, 0, 0, 0, 0, 0, 0]
-        else
-          let (textOff, roOff) := extractElfFileOffs elf
-          #[0,
-            versionToUInt64 loaded.version,
-            textOff,
-            loaded.text.size.toUInt64,
-            roOff,
-            loaded.rodata.size.toUInt64,
-            loaded.entryPc.toUInt64,
-            loaded.textVaddr,
-            loaded.rodataVaddr]
+  match Trjitt.ElfReloc.loadRelocatedElf elf with
+  | .error msg =>
+    #[(elfErrorMsgToCode msg).toUInt64, 0, 0, 0, 0, 0, 0, 0, 0]
+  | .ok rel =>
+    match Version.ofFlags rel.eFlags with
+    | none =>
+      #[((-2 : Int64)).toUInt64, 0, 0, 0, 0, 0, 0, 0, 0]
+    | some ver =>
+      match verifyProgram ver rel.text rel.entryPc with
+      | .error _ =>
+        #[((-3 : Int64)).toUInt64, 0, 0, 0, 0, 0, 0, 0, 0]
+      | .ok _ =>
+        #[0,
+          versionToUInt64 ver,
+          rel.entryPc.toUInt64,
+          rel.textVaddr,
+          rel.textFileOff.toUInt64,
+          rel.text.size.toUInt64,
+          rel.rodataVaddr,
+          rel.rodataFileOff.toUInt64,
+          rel.rodata.size.toUInt64]
 
-/-- Export 3: Static sBPF `v0..v3` bytecode verifier (`0` on success, negative on rejection). -/
+/-- `lean_svm_jit_verify_sbpf()` backing export.
+    Returns `0` on success, or negative `VerifyError` code cast to `UInt64`. -/
 @[export trjitt_cabi_verify_sbpf]
 def verifySbpfCAbi (code : ByteArray) (sbpfVer : UInt32) : UInt64 :=
   match Version.ofFlags sbpfVer with
-  | none => Int64.toUInt64 (-1)
+  | none => ((-2 : Int64)).toUInt64
   | some ver =>
     match verifyProgram ver code 0 with
-    | .ok _    => 0
-    | .error e => Int64.toUInt64 (verifyErrorToCode e)
+    | .ok _ => 0
+    | .error e => (verifyErrorToCode e).toUInt64
 
-/-- Export 4: Verify, optimize (`optimizeSbpfFull`), and compile raw sBPF `.text` starting at `startPc`
-    for host architecture `arch` (`1` = ARM64, `2` = x86-64).
-    Returns `(statusBits, compiledNativeBytes)`. -/
+/-- `lean_svm_jit_compile_code()` backing export.
+    `arch = 1` → ARMv8-A (`Arm64Emit.compileArm64`), `arch = 2` → SysV x86-64 (`X64Emit.compileX64`).
+    Returns `(status_u64, machine_code_bytes)`. -/
 @[export trjitt_cabi_compile_code]
 def compileCodeCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32) :
     UInt64 × ByteArray :=
   match Version.ofFlags sbpfVer with
-  | none => (Int64.toUInt64 (-1), ByteArray.empty)
+  | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
   | some ver =>
-    match verifyAndCompileIr ver code startPc.toNat arch with
-    | .error e => (Int64.toUInt64 (verifyErrorToCode e), ByteArray.empty)
+    match verifyAndCompilePacked ver (AgaveConfig.forVersion ver) code startPc.toNat arch with
+    | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
     | .ok bytes =>
-      if bytes.isEmpty then (Int64.toUInt64 (-8), ByteArray.empty)
+      if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, bytes)
 
-/-- Export 5: Parse + dynamically relocate + verify + optimize + compile an sBPF `v0..v3` ELF64 `.so`.
-    Returns `(#[status, sbpf_ver, entry_pc, rodata_vaddr], (relocated_rodata, compiled_native_bytes))`. -/
+/-- Host-configurable compilation export (`include/trjitt_host.h` `trjitt_host_compile_sbpf`):
+    passes explicit `AgaveConfig` (`textVaddr`, `maxCallDepth`, `stackFrameSize`,
+    `enableStackFrameGaps`) into `verifyAndCompilePacked`. -/
+@[export trjitt_cabi_compile_code_with_config]
+def compileCodeWithConfigCAbi
+    (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
+    UInt64 × ByteArray :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
+  | some ver =>
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    match verifyAndCompilePacked ver cfg code startPc.toNat arch with
+    | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
+    | .ok bytes =>
+      if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      else (0, bytes)
+
+/-- Host-configurable dual-registry compilation export (`trjitt_host_compile_sbpf_with_registries`):
+    accepts raw, un-mutated `.text` bytes plus sorted little-endian `syscallKeys` (`4B` entries)
+    and `funcKeysAndPcs` (`8B` `(hash, target_pc)` pairs), resolves legacy `v0..v2` `0x85` calls
+    in verified Lean (`Trjitt.LegacyRegistry.resolveLegacyCalls`, `O(1)` identity on `v3`),
+    then runs `compileCodeWithConfigCAbi`. -/
+@[export trjitt_cabi_compile_code_with_registries]
+def compileCodeWithRegistriesCAbi
+    (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs : ByteArray) :
+    UInt64 × ByteArray :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
+  | some ver =>
+    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+    compileCodeWithConfigCAbi resolved startPc sbpfVer arch
+      textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+
+/-- `lean_svm_jit_compile_elf()` backing export.
+    Parses + relocates ELF64 `.so`, verifies `.text` under `verifyProgramWithConfig`, optimizes
+    via `cabiOptPass`, builds `MachPlan`, and emits native ARM64 (`arch=1`) or x86-64 (`arch=2`)
+    code alongside relocated `.rodata` and metadata (`#[status, version, entry_pc, rodata_vaddr]`). -/
 @[export trjitt_cabi_compile_elf]
 def compileElfCAbi (elf : ByteArray) (arch : UInt32) :
     Array UInt64 × (ByteArray × ByteArray) :=
-  if elf.size < 64 then
-    (#[Int64.toUInt64 (-1), 0, 0, 0], (ByteArray.empty, ByteArray.empty))
-  else
-    let eType := readU16LE elf 16
-    if eType != 3 then
-      (#[Int64.toUInt64 (-2), 0, 0, 0], (ByteArray.empty, ByteArray.empty))
-    else
-      match parseElf elf with
-      | .error (.invalidElf msg) =>
-        (#[Int64.toUInt64 (elfErrorMsgToCode msg), 0, 0, 0], (ByteArray.empty, ByteArray.empty))
+  match Trjitt.ElfReloc.loadRelocatedElf elf with
+  | .error msg =>
+    (#[(elfErrorMsgToCode msg).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
+  | .ok rel =>
+    match Version.ofFlags rel.eFlags with
+    | none =>
+      (#[((-2 : Int64)).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
+    | some ver =>
+      let cfg : AgaveConfig := {
+        textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr
+      }
+      match verifyAndCompilePacked ver cfg rel.text rel.entryPc arch with
       | .error e =>
-        (#[Int64.toUInt64 (verifyErrorToCode e), 0, 0, 0], (ByteArray.empty, ByteArray.empty))
-      | .ok loaded =>
-        match verifyAndCompileIr loaded.version loaded.text loaded.entryPc arch with
-        | .error e =>
-          (#[Int64.toUInt64 (verifyErrorToCode e), 0, 0, 0], (ByteArray.empty, ByteArray.empty))
-        | .ok bytes =>
-          if bytes.isEmpty then
-            (#[Int64.toUInt64 (-8), 0, 0, 0], (ByteArray.empty, ByteArray.empty))
-          else
-            let roVaddr := if loaded.version.lowerRodataVaddr then 0 else loaded.rodataVaddr
-            (#[0, versionToUInt64 loaded.version, loaded.entryPc.toUInt64, roVaddr],
-             (loaded.rodata, bytes))
+        (#[(verifyErrorToCode e).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
+      | .ok bytes =>
+        if bytes.isEmpty then
+          (#[((-7 : Int64)).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
+        else
+          let roVaddr := if ver.lowerRodataVaddr then 0 else rel.rodataVaddr
+          (#[0, versionToUInt64 ver, rel.entryPc.toUInt64, roVaddr], (bytes, rel.rodata))
 
-/-! ## 5. Kernel-Verified C ABI Soundness & Contract Theorems -/
+/-! ## 4. Kernel-Verified C ABI Soundness & Contract Theorems -/
 
-/-- The exported ABI version constant matches `lean_svm_jit.h` (`0x0001_0000_0000_000F`). -/
+/-- The exported ABI version constant matches `include/lean_svm_jit.h` (`0x0001_0000_0000_000F`). -/
 theorem abiVersion_exact (u : UInt32) :
     abiVersion u = 0x000100000000000F := rfl
 
@@ -267,8 +264,50 @@ theorem verifyErrorToCode_lt_zero (e : VerifyError) :
     verifyErrorToCode e < 0 := by
   cases e <;> simp only [verifyErrorToCode] <;> decide
 
-/-- `verifySbpfCAbi` returns `0` if and only if `sbpfVer` is a valid sBPF version (`0..3`)
-    and `Trjitt.Sbpf.verifyProgram` accepts `code` at entry PC `0`. -/
+/-- Exact `numSlots` equality for `verifyProgramWithConfig`. -/
+theorem verifyProgramWithConfig_numSlots_eq (ver : Version) (text : ByteArray) (entryPc : Nat)
+    (cfg : AgaveConfig) (prog : VerifiedProgram)
+    (h : verifyProgramWithConfig ver text entryPc cfg = .ok prog) :
+    prog.numSlots = text.size / 8 := by
+  dsimp only [verifyProgramWithConfig, bind, Except.bind, pure, Except.pure,
+    throw, throwThe, MonadExceptOf.throw] at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  cases hdec : verifyDecodeLoopWithMode ver text (text.size / 8) 0
+      (Array.replicate (text.size / 8) none) ver.staticSyscalls with
+  | error e => rw [hdec] at h; cases h
+  | ok insns =>
+    rw [hdec] at h; dsimp only at h
+    cases hmk : verifyMarkLeadersLoopWithMode (text.size / 8) insns ver.staticSyscalls (text.size / 8) 0
+        (((Array.replicate (text.size / 8) false).set! 0 true).set! entryPc true) with
+    | error e => rw [hmk] at h; cases h
+    | ok leaders =>
+      rw [hmk] at h; injection h with hp; subst hp; rfl
+
+/-- Exact `entryPc` equality for `verifyProgramWithConfig`. -/
+theorem verifyProgramWithConfig_entryPc_eq (ver : Version) (text : ByteArray) (entryPc : Nat)
+    (cfg : AgaveConfig) (prog : VerifiedProgram)
+    (h : verifyProgramWithConfig ver text entryPc cfg = .ok prog) :
+    prog.entryPc = entryPc := by
+  dsimp only [verifyProgramWithConfig, bind, Except.bind, pure, Except.pure,
+    throw, throwThe, MonadExceptOf.throw] at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  cases hdec : verifyDecodeLoopWithMode ver text (text.size / 8) 0
+      (Array.replicate (text.size / 8) none) ver.staticSyscalls with
+  | error e => rw [hdec] at h; cases h
+  | ok insns =>
+    rw [hdec] at h; dsimp only at h
+    cases hmk : verifyMarkLeadersLoopWithMode (text.size / 8) insns ver.staticSyscalls (text.size / 8) 0
+        (((Array.replicate (text.size / 8) false).set! 0 true).set! entryPc true) with
+    | error e => rw [hmk] at h; cases h
+    | ok leaders =>
+      rw [hmk] at h; injection h with hp; subst hp; rfl
+
+/-- `verifySbpfCAbi` returns `0` iff `sbpfVer` is a valid sBPF version (`0..3`) and
+    `Trjitt.Sbpf.verifyProgram` accepts `code` at entry PC `0`. -/
 theorem verifySbpfCAbi_zero_iff (code : ByteArray) (sbpfVer : UInt32) :
     verifySbpfCAbi code sbpfVer = 0 ↔
       ∃ ver prog, Version.ofFlags sbpfVer = some ver ∧ verifyProgram ver code 0 = .ok prog := by
@@ -296,42 +335,282 @@ theorem verifySbpfCAbi_zero_iff (code : ByteArray) (sbpfVer : UInt32) :
       · intro _; exact ⟨ver, prog, rfl, hp⟩
       · intro _; trivial
 
-/-- **C ABI Optimization Soundness Bridge:**
-    Whenever `compileCodeCAbi` succeeds on `(code, startPc, sbpfVer, arch)`, the underlying
-    verified program `prog` exists and the optimized IR compiled to native code preserves
-    100% exact observable Solana sBPF `v0..v3` consensus semantics (`OutcomeObsEq`) for ALL
-    well-formed syscall handlers, fuel bounds, and VM states! -/
+/-- On sBPF `v3` (`sbpfVer = 3`), `compileCodeWithRegistriesCAbi` is bit-for-bit identical to
+    `compileCodeWithConfigCAbi` (zero bytecode scanning or mutation; `resolveLegacyCalls_staticSyscalls_id`). -/
+theorem compileCodeWithRegistriesCAbi_v3_eq
+    (code : ByteArray) (startPc : UInt64) (arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs : ByteArray) :
+    compileCodeWithRegistriesCAbi code startPc 3 arch
+      textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs =
+    compileCodeWithConfigCAbi code startPc 3 arch
+      textVaddr maxCallDepth stackFrameSize enableStackFrameGaps := by
+  unfold compileCodeWithRegistriesCAbi
+  have hv : Version.ofFlags 3 = some .v3 := rfl
+  rw [hv]
+  dsimp only
+  rw [Trjitt.LegacyRegistry.resolveLegacyCalls_staticSyscalls_id .v3 syscallKeys funcKeysAndPcs code rfl]
+
+/-- **Single-Source Frontend-to-Codegen Decomposition (`verifyAndCompilePacked`):**
+    Whenever `verifyAndCompilePacked ver cfg code entryPc arch = .ok bytes`, there exists
+    `prog` accepted by `verifyProgramWithConfig ver code entryPc cfg` such that `ir0 :=
+    liftVerifiedProgramWithRaw prog code`, `irOpt := cabiOptPass.run ir0`, `plan :=
+    buildMachPlan irOpt (buildCfgSummary irOpt)` satisfy `PackedIrWf`, `MachPlanWf`, exact
+    output `bytes = compilePackedForArch arch irOpt plan`, AND 100% observable consensus
+    equivalence (`OutcomeObsEq`) directly against **`Sbpf.runFuel prog`**! -/
+theorem verifyAndCompilePacked_ok_preserves_sbpf
+    (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32)
+    (bytes : ByteArray)
+    (hslots : code.size / 8 + 1 < 2 ^ 32)
+    (hOk : verifyAndCompilePacked ver cfg code entryPc arch = .ok bytes) :
+    ∃ prog,
+      verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
+      let ir0 := liftVerifiedProgramWithRaw prog code
+      let irOpt := cabiOptPass.run ir0
+      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      PackedIrWf irOpt ∧
+      MachPlanWf irOpt plan ∧
+      bytes = compilePackedForArch arch irOpt plan ∧
+      (∀ (sys : SyscallHandler), SyscallPcWf sys →
+        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
+          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
+            (Sbpf.runFuel prog sys fuel st)) := by
+  unfold verifyAndCompilePacked at hOk
+  cases hp : verifyProgramWithConfig ver code entryPc cfg with
+  | error e =>
+    simp only [hp, bind, Except.bind] at hOk
+    cases hOk
+  | ok prog =>
+    simp only [hp, bind, Except.bind, pure, Except.pure] at hOk
+    injection hOk with hbytes
+    let ir0 := liftVerifiedProgramWithRaw prog code
+    let irOpt := cabiOptPass.run ir0
+    have hwf0 : PackedIrWf ir0 := verifyProgramWithConfig_liftWithRaw_wf ver code entryPc cfg prog hp
+    have hwfOpt : PackedIrWf irOpt := cabiOptPass.wf ir0 hwf0
+    have hnumOpt : irOpt.numSlots < 2 ^ 32 := by
+      change (cabiOptPass.run ir0).numSlots < 2 ^ 32
+      rw [cabiOptPass_numSlots_eq ir0]
+      change prog.numSlots < 2 ^ 32
+      rw [verifyProgramWithConfig_numSlots_eq ver code entryPc cfg prog hp]
+      omega
+    refine ⟨prog, rfl, hwfOpt, buildMachPlan_wf irOpt (buildCfgSummary irOpt) hwfOpt hnumOpt,
+      hbytes.symm, ?_⟩
+    intro sys hsys fuel st hentry
+    have hopt := cabiOptPass.sound ir0 sys hsys fuel st hentry
+    have hlift := verifyProgramWithConfig_liftWithRaw_eq_sbpf ver code entryPc cfg prog hp hslots sys fuel st
+    rw [hlift] at hopt
+    exact hopt
+
+/-- **C ABI Compilation & Consensus Semantics Bridge (`compileCodeCAbi` → `Sbpf.runFuel`):** -/
 theorem compileCodeCAbi_ok_preserves_semantics
     (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
+    (hslots : code.size / 8 + 1 < 2 ^ 32)
     (hOk : (compileCodeCAbi code startPc sbpfVer arch).1 = 0) :
     ∃ ver prog,
       Version.ofFlags sbpfVer = some ver ∧
-      verifyProgram ver code startPc.toNat = .ok prog ∧
-      (∀ (sys : SyscallHandler), Trjitt.Pass.Contract.SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), RegsWf st → st.pc = prog.entryPc → st.frames = #[] →
-          OutcomeObsEq (runIrFuel (Trjitt.Pass.FullPipeline.optimizeSbpfFull prog) sys fuel st)
+      verifyProgramWithConfig ver code startPc.toNat (AgaveConfig.forVersion ver) = .ok prog ∧
+      let ir0 := liftVerifiedProgramWithRaw prog code
+      let irOpt := cabiOptPass.run ir0
+      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      PackedIrWf irOpt ∧
+      MachPlanWf irOpt plan ∧
+      (compileCodeCAbi code startPc sbpfVer arch).2 =
+        compilePackedForArch arch irOpt plan ∧
+      (∀ (sys : SyscallHandler), SyscallPcWf sys →
+        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
+          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
             (Sbpf.runFuel prog sys fuel st)) := by
-  unfold compileCodeCAbi verifyAndCompileIr at hOk
+  unfold compileCodeCAbi at hOk ⊢
   cases hv : Version.ofFlags sbpfVer with
   | none =>
     simp [hv] at hOk
     exact absurd hOk (by decide)
   | some ver =>
-    simp only [hv] at hOk
-    cases hp : verifyProgram ver code startPc.toNat with
+    simp only [hv] at hOk ⊢
+    cases hc : verifyAndCompilePacked ver (AgaveConfig.forVersion ver) code startPc.toNat arch with
     | error e =>
-      simp only [hp, bind, Except.bind] at hOk
+      simp only [hc] at hOk
       exact absurd hOk (verifyErrorToCode_ne_zero e)
-    | ok prog =>
-      exact ⟨ver, prog, rfl, hp, fun sys hsys fuel st hwf hentry hframes =>
-        Trjitt.Pass.FullPipeline.optimizeSbpfFull_sound prog hsys fuel st hwf hentry hframes⟩
+    | ok bytes =>
+      simp only [hc] at hOk ⊢
+      have hne : bytes.isEmpty = false := by
+        cases hem : bytes.isEmpty with
+        | false => rfl
+        | true =>
+          simp only [hem, ↓reduceIte] at hOk
+          exact absurd hOk (by decide)
+      obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
+        verifyAndCompilePacked_ok_preserves_sbpf ver (AgaveConfig.forVersion ver) code startPc.toNat
+          arch bytes hslots hc
+      refine ⟨ver, prog, rfl, hp, hwfOpt, hplanWf, ?_, hsound⟩
+      simp only [hne, Bool.false_eq_true, ↓reduceIte]
+      exact hbytes
+
+/-- **Host-Config C ABI Compilation & Consensus Semantics Bridge (`compileCodeWithConfigCAbi` → `Sbpf.runFuel`):** -/
+theorem compileCodeWithConfigCAbi_ok_preserves_semantics
+    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (hslots : code.size / 8 + 1 < 2 ^ 32)
+    (hOk : (compileCodeWithConfigCAbi code startPc sbpfVer arch
+              textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).1 = 0) :
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    ∃ ver prog,
+      Version.ofFlags sbpfVer = some ver ∧
+      verifyProgramWithConfig ver code startPc.toNat cfg = .ok prog ∧
+      let ir0 := liftVerifiedProgramWithRaw prog code
+      let irOpt := cabiOptPass.run ir0
+      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      PackedIrWf irOpt ∧
+      MachPlanWf irOpt plan ∧
+      (compileCodeWithConfigCAbi code startPc sbpfVer arch
+        textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).2 =
+        compilePackedForArch arch irOpt plan ∧
+      (∀ (sys : SyscallHandler), SyscallPcWf sys →
+        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
+          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
+            (Sbpf.runFuel prog sys fuel st)) := by
+  intro cfg
+  unfold compileCodeWithConfigCAbi at hOk ⊢
+  cases hv : Version.ofFlags sbpfVer with
+  | none =>
+    simp [hv] at hOk
+    exact absurd hOk (by decide)
+  | some ver =>
+    simp only [hv] at hOk ⊢
+    cases hc : verifyAndCompilePacked ver
+        (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
+        code startPc.toNat arch with
+    | error e =>
+      simp only [hc] at hOk
+      exact absurd hOk (verifyErrorToCode_ne_zero e)
+    | ok bytes =>
+      simp only [hc] at hOk ⊢
+      have hne : bytes.isEmpty = false := by
+        cases hem : bytes.isEmpty with
+        | false => rfl
+        | true =>
+          simp only [hem, ↓reduceIte] at hOk
+          exact absurd hOk (by decide)
+      obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
+        verifyAndCompilePacked_ok_preserves_sbpf ver cfg code startPc.toNat arch bytes hslots hc
+      refine ⟨ver, prog, rfl, hp, hwfOpt, hplanWf, ?_, hsound⟩
+      simp only [hne, Bool.false_eq_true, ↓reduceIte]
+      exact hbytes
+
+/-- **Dual-Registry C ABI Compilation & Consensus Semantics Bridge (`compileCodeWithRegistriesCAbi` → `Sbpf.runFuel`):** -/
+theorem compileCodeWithRegistriesCAbi_ok_preserves_semantics
+    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs : ByteArray)
+    (hslots : code.size / 8 + 1 < 2 ^ 32)
+    (hOk : (compileCodeWithRegistriesCAbi code startPc sbpfVer arch
+              textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).1 = 0) :
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    ∃ ver prog,
+      Version.ofFlags sbpfVer = some ver ∧
+      let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+      verifyProgramWithConfig ver resolved startPc.toNat cfg = .ok prog ∧
+      let ir0 := liftVerifiedProgramWithRaw prog resolved
+      let irOpt := cabiOptPass.run ir0
+      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      PackedIrWf irOpt ∧
+      MachPlanWf irOpt plan ∧
+      (compileCodeWithRegistriesCAbi code startPc sbpfVer arch
+        textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).2 =
+        compilePackedForArch arch irOpt plan ∧
+      (∀ (sys : SyscallHandler), SyscallPcWf sys →
+        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
+          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
+            (Sbpf.runFuel prog sys fuel st)) := by
+  intro cfg
+  unfold compileCodeWithRegistriesCAbi at hOk ⊢
+  cases hv : Version.ofFlags sbpfVer with
+  | none =>
+    simp [hv] at hOk
+    exact absurd hOk (by decide)
+  | some ver =>
+    simp only [hv] at hOk ⊢
+    have hsz : (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code).size / 8 + 1 < 2 ^ 32 := by
+      rw [Trjitt.LegacyRegistry.resolveLegacyCalls_size]
+      exact hslots
+    obtain ⟨ver', prog, hv', hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
+      compileCodeWithConfigCAbi_ok_preserves_semantics
+        (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code)
+        startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps hsz hOk
+    rw [hv] at hv'
+    injection hv' with hveq
+    subst hveq
+    exact ⟨ver, prog, rfl, hp, hwfOpt, hplanWf, hbytes, hsound⟩
+
+/-- **ELF64 `.so` C ABI Compilation & Consensus Semantics Bridge (`compileElfCAbi` → `Sbpf.runFuel`):** -/
+theorem compileElfCAbi_ok_preserves_semantics
+    (elf : ByteArray) (arch : UInt32)
+    (hslots : ∀ rel, Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel → rel.text.size / 8 + 1 < 2 ^ 32)
+    (hOk : (compileElfCAbi elf arch).1[0]! = 0) :
+    ∃ rel ver prog,
+      Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel ∧
+      Version.ofFlags rel.eFlags = some ver ∧
+      let cfg : AgaveConfig := { textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr }
+      verifyProgramWithConfig ver rel.text rel.entryPc cfg = .ok prog ∧
+      let ir0 := liftVerifiedProgramWithRaw prog rel.text
+      let irOpt := cabiOptPass.run ir0
+      let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+      PackedIrWf irOpt ∧
+      MachPlanWf irOpt plan ∧
+      (compileElfCAbi elf arch).2.1 = compilePackedForArch arch irOpt plan ∧
+      (∀ (sys : SyscallHandler), SyscallPcWf sys →
+        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
+          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
+            (Sbpf.runFuel prog sys fuel st)) := by
+  unfold compileElfCAbi at hOk ⊢
+  cases hrel : Trjitt.ElfReloc.loadRelocatedElf elf with
+  | error msg =>
+    simp only [hrel] at hOk
+    have hne : (elfErrorMsgToCode msg).toUInt64 ≠ 0 := by
+      unfold elfErrorMsgToCode
+      split <;> first | decide | (split <;> first | decide | (split <;> decide))
+    exact absurd hOk hne
+  | ok rel =>
+    simp only [hrel] at hOk ⊢
+    cases hv : Version.ofFlags rel.eFlags with
+    | none =>
+      simp only [hv] at hOk
+      exact absurd hOk (by decide)
+    | some ver =>
+      simp only [hv] at hOk ⊢
+      cases hc : verifyAndCompilePacked ver
+          { textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr }
+          rel.text rel.entryPc arch with
+      | error e =>
+        simp only [hc] at hOk
+        exact absurd hOk (verifyErrorToCode_ne_zero e)
+      | ok bytes =>
+        simp only [hc] at hOk ⊢
+        have hne : bytes.isEmpty = false := by
+          cases hem : bytes.isEmpty with
+          | false => rfl
+          | true =>
+            simp only [hem, ↓reduceIte] at hOk
+            exact absurd hOk (by decide)
+        obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
+          verifyAndCompilePacked_ok_preserves_sbpf ver
+            { textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr }
+            rel.text rel.entryPc arch bytes (hslots rel hrel) hc
+        refine ⟨rel, ver, prog, rfl, hv, hp, hwfOpt, hplanWf, ?_, hsound⟩
+        simp only [hne, Bool.false_eq_true, ↓reduceIte]
+        exact hbytes
 
 #trjitt_verify_axioms abiVersion_exact
 #trjitt_verify_axioms verifyErrorToCode_ne_zero
 #trjitt_verify_axioms verifyErrorToCode_lt_zero
+#trjitt_verify_axioms verifyProgramWithConfig_numSlots_eq
+#trjitt_verify_axioms verifyProgramWithConfig_entryPc_eq
 #trjitt_verify_axioms verifySbpfCAbi_zero_iff
+#trjitt_verify_axioms compileCodeWithRegistriesCAbi_v3_eq
+#trjitt_verify_axioms verifyAndCompilePacked_ok_preserves_sbpf
 #trjitt_verify_axioms compileCodeCAbi_ok_preserves_semantics
-
-#trjitt_assert_fast_path verifyAndCompileIr [Trjitt.Pass.FullPipeline.optimizeSbpfFull]
+#trjitt_verify_axioms compileCodeWithConfigCAbi_ok_preserves_semantics
+#trjitt_verify_axioms compileCodeWithRegistriesCAbi_ok_preserves_semantics
+#trjitt_verify_axioms compileElfCAbi_ok_preserves_semantics
 
 end Trjitt.CAbiExports

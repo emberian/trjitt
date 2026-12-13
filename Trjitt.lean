@@ -13,3 +13,6 @@ import Trjitt.Pass.Peephole
 import Trjitt.Pass.Pipeline
 import Trjitt.Tactics.Core
 import Trjitt.NativeExec
+import Trjitt.Cfg.MultiBlock
+import Trjitt.Examples.SolanaVault
+import Trjitt.EndToEnd

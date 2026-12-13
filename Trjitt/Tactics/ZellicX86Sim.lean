@@ -671,6 +671,15 @@ theorem D_bind_eval {α β : Type} (x : D α) (f : α → D β) (fetch : Nat →
 theorem D_pos (fetch : Nat → Option Byte) (pos : Nat) :
     Decode.pos fetch pos = .ok (pos, pos) := rfl
 
+/-- Evaluate 1-byte `Decode.readLE 1` directly through `Decode.next`. -/
+theorem readLE_1 (fetch : Nat → Option Byte) (pos : Nat) :
+    Decode.readLE 1 fetch pos =
+      match Decode.next fetch pos with
+      | .ok (a, j) => .ok (a, j)
+      | .error e => .error e := by
+  simp only [Decode.readLE, D_bind_eval, D_pure, Nat.mul_zero, Nat.add_zero]
+  cases Decode.next fetch pos <;> rfl
+
 theorem pfx_w_zero (osz : Bool) : Pfx.w { osz := osz, rex := 0 } = false := by simp [Pfx.w]
 theorem pfx_r_zero (osz : Bool) : Pfx.r { osz := osz, rex := 0 } = 0 := by simp [Pfx.r]
 theorem pfx_x_zero (osz : Bool) : Pfx.x { osz := osz, rex := 0 } = 0 := by simp [Pfx.x]
@@ -1148,7 +1157,8 @@ def runTrjittX86Decode : TacticM Unit := do
   if hasRmHyp then
     evalTactic (← `(tactic|
       simp +decide only [
-        D_bind_eval, D_pure, D_bind_pure, D_pos,
+        D_bind_eval, D_pure, D_bind_pure, D_pos, readLE_1,
+        Option.getD_some, Option.getD_none,
         ZellicX86.Decode.finish, ZellicX86.Decode.finishForm,
         ZellicX86.Decode.select,
         ZellicX86.Decode.operands, ZellicX86.Decode.operand,
@@ -1162,7 +1172,7 @@ def runTrjittX86Decode : TacticM Unit := do
         ZellicX86.Decode.op, ZellicX86.Decode.next,
         pfx_w_zero, pfx_r_zero, pfx_x_zero, pfx_b_zero,
         pfx_w_default, pfx_r_default, pfx_x_default, pfx_b_default,
-        BitVec.toNat_ofNat,
+        BitVec.toNat_ofNat, Nat.reduceAdd, Nat.reduceMod, Nat.reduceDiv, Nat.reduceMul, Nat.reduceSub,
         List.getElem_cons_zero, List.getElem_cons_succ,
         List.any_cons, List.any_nil, List.length_cons, List.length_nil,
         Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or,
@@ -1175,7 +1185,8 @@ def runTrjittX86Decode : TacticM Unit := do
   else
     evalTactic (← `(tactic|
       simp +decide only [
-        D_bind_eval, D_pure, D_bind_pure, D_pos,
+        D_bind_eval, D_pure, D_bind_pure, D_pos, readLE_1,
+        Option.getD_some, Option.getD_none,
         ZellicX86.Decode.finish, ZellicX86.Decode.finishForm,
         ZellicX86.Decode.select, ZellicX86.Decode.decodeRM,
         ZellicX86.Decode.operands, ZellicX86.Decode.operand,
@@ -1189,7 +1200,7 @@ def runTrjittX86Decode : TacticM Unit := do
         ZellicX86.Decode.op, ZellicX86.Decode.next,
         pfx_w_zero, pfx_r_zero, pfx_x_zero, pfx_b_zero,
         pfx_w_default, pfx_r_default, pfx_x_default, pfx_b_default,
-        BitVec.toNat_ofNat,
+        BitVec.toNat_ofNat, Nat.reduceAdd, Nat.reduceMod, Nat.reduceDiv, Nat.reduceMul, Nat.reduceSub,
         List.getElem_cons_zero, List.getElem_cons_succ,
         List.any_cons, List.any_nil, List.length_cons, List.length_nil,
         Bool.or_false, Bool.false_or, Bool.or_true, Bool.true_or,

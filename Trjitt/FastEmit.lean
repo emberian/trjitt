@@ -1834,6 +1834,12 @@ private theorem bv_u12_18 : BitVec.ofNat 12 (18 : UInt32).toNat = 18#12 := rfl
 private theorem bv_u12_19 : BitVec.ofNat 12 (19 : UInt32).toNat = 19#12 := rfl
 private theorem bv_u12_20 : BitVec.ofNat 12 (20 : UInt32).toNat = 20#12 := rfl
 private theorem bv_u12_21 : BitVec.ofNat 12 (21 : UInt32).toNat = 21#12 := rfl
+private theorem bv_u12_25 : BitVec.ofNat 12 (25 : UInt32).toNat = 25#12 := rfl
+private theorem bv_u12_26 : BitVec.ofNat 12 (26 : UInt32).toNat = 26#12 := rfl
+private theorem bv_u12_27 : BitVec.ofNat 12 (27 : UInt32).toNat = 27#12 := rfl
+private theorem bv_u12_28 : BitVec.ofNat 12 (28 : UInt32).toNat = 28#12 := rfl
+private theorem bv_u12_29 : BitVec.ofNat 12 (29 : UInt32).toNat = 29#12 := rfl
+private theorem bv_u12_30 : BitVec.ofNat 12 (30 : UInt32).toNat = 30#12 := rfl
 private theorem bv_u16_0 : BitVec.ofNat 16 (0 : UInt32).toNat = 0#16 := rfl
 private theorem bv_u16_2 : BitVec.ofNat 16 (2 : UInt32).toNat = 2#16 := rfl
 private theorem bv_u16_3 : BitVec.ofNat 16 (3 : UInt32).toNat = 3#16 := rfl
@@ -3157,10 +3163,10 @@ def fastEmitMemTranslate (buf : ByteArray) (ver : Sbpf.Version)
   let buf := fastEmitAddrOffsetI16 buf baseReg off
   let wBytes : UInt32 := w.bytes.toUInt32
   if isWrite then
-    -- 3 regions: stack (hi=2, 15, 16), input (hi=4, 19, 20), heap (hi=3, 17, 18); totalRegWords = 34
-    let buf := fastEmitMemRegCheck buf (fastMovz64 uTmp3 2 2) 15 16 wBytes 24
-    let buf := fastEmitMemRegCheck buf (fastMovz64 uTmp3 4 2) 19 20 wBytes 13
-    let buf := fastEmitMemRegCheck buf (fastMovz64 uTmp3 3 2) 17 18 wBytes 2
+    -- 3 store-view regions: stack (hi=2, 25, 26), input (hi=4, 29, 30), heap (hi=3, 27, 28); totalRegWords = 34
+    let buf := fastEmitMemRegCheck buf (fastMovz64 uTmp3 2 2) 25 26 wBytes 24
+    let buf := fastEmitMemRegCheck buf (fastMovz64 uTmp3 4 2) 29 30 wBytes 13
+    let buf := fastEmitMemRegCheck buf (fastMovz64 uTmp3 3 2) 27 28 wBytes 2
     pushWordLE buf (fastB (trapOff - (addrLen + 33).toUInt32))
   else
     -- 4 regions: stack, input, heap, rodata; totalRegWords = 45
@@ -3300,17 +3306,17 @@ theorem fastEmitMemTranslate_eq (buf : ByteArray) (ver : Sbpf.Version)
   cases isWrite with
   | true =>
     simp only [↓reduceIte, emitMemTranslate.emitRegs, List.length_cons, List.length_nil,
-      show (15#12 == 13#12) = false from rfl, show (19#12 == 13#12) = false from rfl,
-      show (17#12 == 13#12) = false from rfl, Bool.false_and, Bool.false_eq_true,
+      show (25#12 == 13#12) = false from rfl, show (29#12 == 13#12) = false from rfl,
+      show (27#12 == 13#12) = false from rfl, Bool.false_and, Bool.false_eq_true,
       appendWordsLE_append, appendWordsLE_nil]
     rw [ha.1, ha.2]
-    rw [hchk _ _ (encodeMovz64 xTmp3 2#16 2#2) 15 16 24 (((0 + 1 + 1 + 1) * 11 + 1 : Nat) - ((0 * 11 + 10 : Nat) : Int))
+    rw [hchk _ _ (encodeMovz64 xTmp3 2#16 2#2) 25 26 24 (((0 + 1 + 1 + 1) * 11 + 1 : Nat) - ((0 * 11 + 10 : Nat) : Int))
           (by rw [fastMovz64_toBitVec, bv_uTmp3, bv_u16_2, bv_u2_2]) (by decide),
-        hchk _ _ (encodeMovz64 xTmp3 4#16 2#2) 19 20 13 (((0 + 1 + 1 + 1) * 11 + 1 : Nat) - (((0 + 1) * 11 + 10 : Nat) : Int))
+        hchk _ _ (encodeMovz64 xTmp3 4#16 2#2) 29 30 13 (((0 + 1 + 1 + 1) * 11 + 1 : Nat) - (((0 + 1) * 11 + 10 : Nat) : Int))
           (by rw [fastMovz64_toBitVec, bv_uTmp3, bv_u16_4, bv_u2_2]) (by decide),
-        hchk _ _ (encodeMovz64 xTmp3 3#16 2#2) 17 18 2 (((0 + 1 + 1 + 1) * 11 + 1 : Nat) - (((0 + 1 + 1) * 11 + 10 : Nat) : Int))
+        hchk _ _ (encodeMovz64 xTmp3 3#16 2#2) 27 28 2 (((0 + 1 + 1 + 1) * 11 + 1 : Nat) - (((0 + 1 + 1) * 11 + 10 : Nat) : Int))
           (by rw [fastMovz64_toBitVec, bv_uTmp3, bv_u16_3, bv_u2_2]) (by decide),
-        bv_u12_15, bv_u12_16, bv_u12_19, bv_u12_20, bv_u12_17, bv_u12_18]
+        bv_u12_25, bv_u12_26, bv_u12_29, bv_u12_30, bv_u12_27, bv_u12_28]
     exact pushWordLE_eq_appendWordsLE_singleton _ _ _ (by
       rw [i32_sub_nat_toUInt32, fastB_toBitVec, bv_ofNat_i32_toUInt32_eq_ofInt (by decide : 26 ≤ 32)])
   | false =>
@@ -3522,12 +3528,12 @@ def fastEmitWindowCheck (buf : ByteArray) (_ver : Sbpf.Version)
                    |>.pushWordLE (fastAddsImm64 uTmp2 uTmp1 spanU 0)
     if stackOnly then
       let buf := pushWordLE buf (fastBcond FastCond.cs 12)
-      fastEmitWinRegCheck buf dstWin (fastMovz64 uTmp3 2 2) 15 16 spanU 1
+      fastEmitWinRegCheck buf dstWin (fastMovz64 uTmp3 2 2) 25 26 spanU 1
     else
       let buf := pushWordLE buf (fastBcond FastCond.cs 34)
-      let buf := fastEmitWinRegCheck buf dstWin (fastMovz64 uTmp3 2 2) 15 16 spanU 23
-      let buf := fastEmitWinRegCheck buf dstWin (fastMovz64 uTmp3 4 2) 19 20 spanU 12
-      fastEmitWinRegCheck buf dstWin (fastMovz64 uTmp3 3 2) 17 18 spanU 1
+      let buf := fastEmitWinRegCheck buf dstWin (fastMovz64 uTmp3 2 2) 25 26 spanU 23
+      let buf := fastEmitWinRegCheck buf dstWin (fastMovz64 uTmp3 4 2) 29 30 spanU 12
+      fastEmitWinRegCheck buf dstWin (fastMovz64 uTmp3 3 2) 27 28 spanU 1
   else
     pushWordLE buf (fastMovz64 dstWin 0 0)
 
@@ -3622,25 +3628,25 @@ theorem fastEmitWindowCheck_eq (buf : ByteArray) (ver : Sbpf.Version)
     cases stackOnly with
     | true =>
       simp only [↓reduceIte, emitWindowCheck.emitRegs, List.length_cons, List.length_nil,
-        show (15#12 == 13#12) = false from rfl, Bool.false_and, Bool.false_eq_true,
+        show (25#12 == 13#12) = false from rfl, Bool.false_and, Bool.false_eq_true,
         appendWordsLE_append, appendWordsLE_nil]
       rw [hs.1, hhdr _ 12 (((0 + 1) * 11 : Nat) + 1) (by decide),
-          hchk _ _ (encodeMovz64 xTmp3 2#16 2#2) 15 16 1 (((0 + 1) * 11 : Nat) - ((0 * 11 + 10 : Nat) : Int))
+          hchk _ _ (encodeMovz64 xTmp3 2#16 2#2) 25 26 1 (((0 + 1) * 11 : Nat) - ((0 * 11 + 10 : Nat) : Int))
             (by rw [fastMovz64_toBitVec, bv_uTmp3, bv_u16_2, bv_u2_2]) (by decide),
-          bv_u12_15, bv_u12_16]
+          bv_u12_25, bv_u12_26]
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte, emitWindowCheck.emitRegs, List.length_cons, List.length_nil,
-        show (15#12 == 13#12) = false from rfl, show (19#12 == 13#12) = false from rfl,
-        show (17#12 == 13#12) = false from rfl, Bool.false_and,
+        show (25#12 == 13#12) = false from rfl, show (29#12 == 13#12) = false from rfl,
+        show (27#12 == 13#12) = false from rfl, Bool.false_and,
         appendWordsLE_append, appendWordsLE_nil]
       rw [hs.1, hhdr _ 34 (((0 + 1 + 1 + 1) * 11 : Nat) + 1) (by decide),
-          hchk _ _ (encodeMovz64 xTmp3 2#16 2#2) 15 16 23 (((0 + 1 + 1 + 1) * 11 : Nat) - ((0 * 11 + 10 : Nat) : Int))
+          hchk _ _ (encodeMovz64 xTmp3 2#16 2#2) 25 26 23 (((0 + 1 + 1 + 1) * 11 : Nat) - ((0 * 11 + 10 : Nat) : Int))
             (by rw [fastMovz64_toBitVec, bv_uTmp3, bv_u16_2, bv_u2_2]) (by decide),
-          hchk _ _ (encodeMovz64 xTmp3 4#16 2#2) 19 20 12 (((0 + 1 + 1 + 1) * 11 : Nat) - (((0 + 1) * 11 + 10 : Nat) : Int))
+          hchk _ _ (encodeMovz64 xTmp3 4#16 2#2) 29 30 12 (((0 + 1 + 1 + 1) * 11 : Nat) - (((0 + 1) * 11 + 10 : Nat) : Int))
             (by rw [fastMovz64_toBitVec, bv_uTmp3, bv_u16_4, bv_u2_2]) (by decide),
-          hchk _ _ (encodeMovz64 xTmp3 3#16 2#2) 17 18 1 (((0 + 1 + 1 + 1) * 11 : Nat) - (((0 + 1 + 1) * 11 + 10 : Nat) : Int))
+          hchk _ _ (encodeMovz64 xTmp3 3#16 2#2) 27 28 1 (((0 + 1 + 1 + 1) * 11 : Nat) - (((0 + 1 + 1) * 11 + 10 : Nat) : Int))
             (by rw [fastMovz64_toBitVec, bv_uTmp3, bv_u16_3, bv_u2_2]) (by decide),
-          bv_u12_15, bv_u12_16, bv_u12_19, bv_u12_20, bv_u12_17, bv_u12_18]
+          bv_u12_25, bv_u12_26, bv_u12_29, bv_u12_30, bv_u12_27, bv_u12_28]
   · simp only [hsp, ↓reduceIte]
     exact pushWordLE_eq_appendWordsLE_singleton _ _ _ (by rw [fastMovz64_toBitVec, bv_u16_0, bv_u2_0])
 
@@ -3732,6 +3738,21 @@ theorem fastEmitEpilogues_eq (buf : ByteArray) (hasCalls : Bool) :
 
 /-! ### 4.4 Full sBPF Instruction & Fused-Branch Streaming + Pass-1 Lengths -/
 
+@[inline] def fastEmitHaltPcWords (buf : ByteArray) (pc : Nat) : ByteArray :=
+  let lo16 : UInt32 := (pc % 65536).toUInt32
+  let hi16 : UInt32 := ((pc / 65536) % 65536).toUInt32
+  buf |>.pushWordLE (fastMovz64 uTmp2 lo16 0)
+      |>.pushWordLE (fastMovk64 uTmp2 hi16 1)
+      |>.pushWordLE (fastStr64 uTmp2 uCtx 24)
+
+private theorem fastEmitHaltPcWords_eq (buf : ByteArray) (pc : Nat) :
+    fastEmitHaltPcWords buf pc = appendWordsLE buf (emitHaltPcWords pc) := by
+  unfold fastEmitHaltPcWords emitHaltPcWords; dsimp only [ByteArray.pushWordLE]
+  simp only [appendWordsLE_cons, appendWordsLE_nil]
+  apply pushWordLE_congr _ (by rw [fastStr64_toBitVec]; rfl)
+  apply pushWordLE_congr _ (by rw [fastMovk64_toBitVec, bv_ofNat_u32_ofNat_eq (by decide)]; rfl)
+  exact pushWordLE_congr rfl (by rw [fastMovz64_toBitVec, bv_ofNat_u32_ofNat_eq (by decide)]; rfl)
+
 @[inline] def lenSbpfInsnAt (ver : Sbpf.Version) (hasCalls : Bool) (insn : Sbpf.Insn) : Nat :=
   match insn with
   | .alu64Imm _ _ _ | .alu64Reg _ _ _ | .alu32Imm _ _ _ | .alu32Reg _ _ _
@@ -3750,10 +3771,10 @@ theorem fastEmitEpilogues_eq (buf : ByteArray) (hasCalls : Bool) :
     if imm == 0 && (cond == .eq || cond == .ne) then 1
     else lenMovImm64 (fastSext32To64 imm) + 2
   | .jcc32Reg _ _ _ _ => 2
-  | .callImm _ => (if ver.manualStackFrameBump then 7 else 8) + 1 + 4
-  | .callSyscall _ => 25
-  | .callReg _ => if ver.manualStackFrameBump then 37 else 38
-  | .exit => if !hasCalls then 1 else 3
+  | .callImm _ => (if ver.manualStackFrameBump then 10 else 11) + 1 + 4
+  | .callSyscall _ => 28
+  | .callReg _ => if ver.manualStackFrameBump then 40 else 41
+  | .exit => if !hasCalls then 4 else 6
 
 def fastEmitSbpfInsnAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
     (pc : Nat) (insn : Sbpf.Insn) (curOff : Nat) (pcMap : Array Nat) (ep : EpilogueOffs)
@@ -3825,16 +3846,18 @@ def fastEmitSbpfInsnAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
     let tgtOff := pcMap[tgtPc]!
     let buf := buf
       |>.pushWordLE (fastCmpImm64 uCallDepth 63)
-      |>.pushWordLE (fastBcond FastCond.lo 2)
-      |>.pushWordLE (fastB (relU ep.callDepthExceeded (curOff + 2)))
+      |>.pushWordLE (fastBcond FastCond.lo 5)
+    let buf := fastEmitHaltPcWords buf pc
+    let buf := buf
+      |>.pushWordLE (fastB (relU ep.callDepthExceeded (curOff + 5)))
       |>.pushWordLE (fastStp64Pre 7 8 31 (0 - 6))
       |>.pushWordLE (fastStp64Signed 9 10 31 2)
       |>.pushWordLE (fastStp64Signed 11 30 31 4)
       |>.pushWordLE (fastAddImm64 uCallDepth uCallDepth 1 0)
     let (buf, preLen) :=
-      if ver.manualStackFrameBump then (buf, 7)
-      else if ver.stackFrameGaps then (pushWordLE buf (fastAddImm64 11 11 2 1), 8)
-      else (pushWordLE buf (fastAddImm64 11 11 1 1), 8)
+      if ver.manualStackFrameBump then (buf, 10)
+      else if ver.stackFrameGaps then (pushWordLE buf (fastAddImm64 11 11 2 1), 11)
+      else (pushWordLE buf (fastAddImm64 11 11 1 1), 11)
     buf |>.pushWordLE (fastBl (relU tgtOff (curOff + preLen)))
         |>.pushWordLE (fastSubImm64 uCallDepth uCallDepth 1 0)
         |>.pushWordLE (fastLdp64Signed 11 30 31 4)
@@ -3843,10 +3866,11 @@ def fastEmitSbpfInsnAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
   | .callSyscall hash =>
     let lo16 : UInt32 := hash &&& 0xFFFF
     let hi16 : UInt32 := hash >>> 16
+    let buf := fastEmitHaltPcWords buf pc
     buf
       |>.pushWordLE (fastLdr64 uTmp2 uCtx 22)
       |>.pushWordLE (fastCbnz64 uTmp2 2)
-      |>.pushWordLE (fastB (relU ep.syscallAbort (curOff + 2)))
+      |>.pushWordLE (fastB (relU ep.syscallAbort (curOff + 5)))
       |>.pushWordLE (fastStp64Signed 1 2 uCtx 0)
       |>.pushWordLE (fastStp64Signed 3 4 uCtx 2)
       |>.pushWordLE (fastStp64Signed 5 6 uCtx 4)
@@ -3868,15 +3892,17 @@ def fastEmitSbpfInsnAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
       |>.pushWordLE (fastLdp64Signed 11 uCu uCtx 10)
       |>.pushWordLE (fastLdr32 uTmp1 uCtx 24)
       |>.pushWordLE (fastCbz32 uTmp1 2)
-      |>.pushWordLE (fastB (relU ep.storeBack (curOff + 24)))
+      |>.pushWordLE (fastB (relU ep.storeBack (curOff + 27)))
   | .callReg r =>
-    appendWordsLE buf (emitCallRegAt ver r curOff ep)
+    appendWordsLE buf (emitCallRegAt ver pc r curOff ep)
   | .exit =>
     if !hasCalls then
-      pushWordLE buf (fastB (relU ep.ok curOff))
+      let buf := fastEmitHaltPcWords buf pc
+      pushWordLE buf (fastB (relU ep.ok (curOff + 3)))
     else
-      buf |>.pushWordLE (fastCbnz64 uCallDepth 2)
-          |>.pushWordLE (fastB (relU ep.ok (curOff + 1)))
+      let buf := pushWordLE buf (fastCbnz64 uCallDepth 5)
+      let buf := fastEmitHaltPcWords buf pc
+      buf |>.pushWordLE (fastB (relU ep.ok (curOff + 4)))
           |>.pushWordLE (fastRet 30)
 
 private theorem rel_nat_sub_eq_i32 (tgt cur : Nat) :
@@ -3957,32 +3983,42 @@ private theorem fastEmitSbpfInsnAt_callImm (buf : ByteArray) (ver : Sbpf.Version
     fastEmitSbpfInsnAt buf ver hasCalls pc (.callImm tgtPc) curOff pcMap ep divTrapOff accTrapOff =
       appendWordsLE buf
         (emitSbpfInsnAt ver hasCalls pc (.callImm tgtPc) curOff remInBlk pcMap ep divTrapOff accTrapOff) := by
+  have hpre0 :
+      pushWordLE (pushWordLE buf (fastCmpImm64 uCallDepth 63)) (fastBcond FastCond.lo 5) =
+      appendWordsLE buf [
+        encodeCmpImm64 xCallDepth 63#12,
+        encodeBcond Cond.lo (BitVec.ofInt 19 5)
+      ] := by
+    simp only [appendWordsLE_cons, appendWordsLE_nil]
+    apply pushWordLE_congr _ (by decide)
+    exact pushWordLE_congr rfl (by decide)
   have hpre :
-      pushWordLE (pushWordLE (pushWordLE (pushWordLE (pushWordLE (pushWordLE (pushWordLE buf
-        (fastCmpImm64 uCallDepth 63))
-        (fastBcond FastCond.lo 2))
-        (fastB (ep.callDepthExceeded.toUInt32 - (curOff + 2).toUInt32)))
+      pushWordLE (pushWordLE (pushWordLE (pushWordLE (pushWordLE
+        (fastEmitHaltPcWords (pushWordLE (pushWordLE buf
+          (fastCmpImm64 uCallDepth 63))
+          (fastBcond FastCond.lo 5)) pc)
+        (fastB (ep.callDepthExceeded.toUInt32 - (curOff + 5).toUInt32)))
         (fastStp64Pre 7 8 31 (0 - 6)))
         (fastStp64Signed 9 10 31 2))
         (fastStp64Signed 11 30 31 4))
         (fastAddImm64 uCallDepth uCallDepth 1 0) =
-      appendWordsLE buf [
+      appendWordsLE buf ([
         encodeCmpImm64 xCallDepth 63#12,
-        encodeBcond Cond.lo (BitVec.ofInt 19 2),
-        encodeB (BitVec.ofInt 26 ((ep.callDepthExceeded : Int) - ((curOff + 2 : Nat) : Int))),
+        encodeBcond Cond.lo (BitVec.ofInt 19 5)
+      ] ++ emitHaltPcWords pc ++ [
+        encodeB (BitVec.ofInt 26 ((ep.callDepthExceeded : Int) - ((curOff + 5 : Nat) : Int))),
         encodeStp64Pre (sbpfGpr 6) (sbpfGpr 7) 31#5 (BitVec.ofInt 7 (-6)),
         encodeStp64Signed (sbpfGpr 8) (sbpfGpr 9) 31#5 2#7,
         encodeStp64Signed (sbpfGpr 10) 30#5 31#5 4#7,
         encodeAddImm64 xCallDepth xCallDepth 1#12 0#1
-      ] := by
-    simp only [appendWordsLE_cons, appendWordsLE_nil]
+      ]) := by
+    rw [fastEmitHaltPcWords_eq, hpre0, ← appendWordsLE_append]
+    simp only [appendWordsLE_append, appendWordsLE_cons, appendWordsLE_nil]
     apply pushWordLE_congr _ (by decide)
     apply pushWordLE_congr _ (by decide)
     apply pushWordLE_congr _ (by decide)
     apply pushWordLE_congr _ (by decide)
-    apply pushWordLE_congr _ (by rw [fastB_toBitVec, bv_ofNat_u32_sub_eq_ofInt (by decide : 26 ≤ 32)])
-    apply pushWordLE_congr _ (by decide)
-    exact pushWordLE_congr rfl (by decide)
+    exact pushWordLE_congr rfl (by rw [fastB_toBitVec, bv_ofNat_u32_sub_eq_ofInt (by decide : 26 ≤ 32)])
   have hpost : ∀ b (k : Nat),
       pushWordLE (pushWordLE (pushWordLE (pushWordLE (pushWordLE b
         (fastBl (pcMap[tgtPc]!.toUInt32 - (curOff + k).toUInt32)))
@@ -4010,18 +4046,22 @@ private theorem fastEmitSbpfInsnAt_callImm (buf : ByteArray) (ver : Sbpf.Version
   have hmid2 : ∀ b, pushWordLE b (fastAddImm64 11 11 2 1) =
       appendWordsLE b [encodeAddImm64 (sbpfGpr 10) (sbpfGpr 10) 2#12 1#1] := fun b =>
     pushWordLE_eq_appendWordsLE_singleton b _ _ (by decide)
+  have hpcLen : (emitHaltPcWords pc).length = 3 := rfl
   unfold fastEmitSbpfInsnAt emitSbpfInsnAt; dsimp only [ByteArray.pushWordLE]
   cases ver.manualStackFrameBump
   · cases ver.stackFrameGaps
     · simp only [Bool.false_eq_true, ↓reduceIte, appendWordsLE_append]
-      rw [hpre, hmid1, hpost _ 8]
-      simp only [← appendWordsLE_append, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
+      rw [hpre, hmid1, hpost _ 11]
+      simp only [← appendWordsLE_append, List.append_assoc, List.length_append, hpcLen,
+        List.length_cons, List.length_nil, Nat.reduceAdd, List.cons_append, List.nil_append]
     · simp only [Bool.false_eq_true, ↓reduceIte, appendWordsLE_append]
-      rw [hpre, hmid2, hpost _ 8]
-      simp only [← appendWordsLE_append, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
+      rw [hpre, hmid2, hpost _ 11]
+      simp only [← appendWordsLE_append, List.append_assoc, List.length_append, hpcLen,
+        List.length_cons, List.length_nil, Nat.reduceAdd, List.cons_append, List.nil_append]
   · simp only [↓reduceIte, List.append_nil, appendWordsLE_append]
-    rw [hpre, hpost _ 7]
-    simp only [← appendWordsLE_append, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
+    rw [hpre, hpost _ 10]
+    simp only [← appendWordsLE_append, List.append_assoc, List.length_append, hpcLen,
+      List.length_cons, List.length_nil, Nat.reduceAdd, List.cons_append, List.nil_append]
 
 private theorem fastEmitSbpfInsnAt_callSyscall (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
     (pc : Nat) (hash : UInt32) (curOff remInBlk : Nat) (pcMap : Array Nat) (ep : EpilogueOffs)
@@ -4030,6 +4070,7 @@ private theorem fastEmitSbpfInsnAt_callSyscall (buf : ByteArray) (ver : Sbpf.Ver
       appendWordsLE buf
         (emitSbpfInsnAt ver hasCalls pc (.callSyscall hash) curOff remInBlk pcMap ep divTrapOff accTrapOff) := by
   unfold fastEmitSbpfInsnAt emitSbpfInsnAt; dsimp only [ByteArray.pushWordLE]
+  rw [fastEmitHaltPcWords_eq, appendWordsLE_append]
   simp only [appendWordsLE_cons, appendWordsLE_nil]
   have hlo : BitVec.ofNat 16 (hash &&& 0xFFFF).toNat = BitVec.ofNat 16 (hash.toNat % 65536) := by
     apply BitVec.eq_of_toNat_eq
@@ -4179,14 +4220,17 @@ theorem fastEmitSbpfInsnAt_eq (buf : ByteArray) (ver : Sbpf.Version) (hasCalls :
   | exit =>
     cases hasCalls
     · unfold fastEmitSbpfInsnAt emitSbpfInsnAt; dsimp only
-      simp only [Bool.not_false, ↓reduceIte]
+      simp only [Bool.not_false, ↓reduceIte, appendWordsLE_append]
+      rw [fastEmitHaltPcWords_eq]
       exact pushWordLE_eq_appendWordsLE_singleton _ _ _
         (by rw [fastB_toBitVec, bv_ofNat_u32_sub_eq_ofInt (by decide : 26 ≤ 32)])
-    · unfold fastEmitSbpfInsnAt emitSbpfInsnAt; dsimp only
-      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, appendWordsLE_cons, appendWordsLE_nil]
+    · unfold fastEmitSbpfInsnAt emitSbpfInsnAt; dsimp only [ByteArray.pushWordLE]
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, appendWordsLE_append,
+        appendWordsLE_cons, appendWordsLE_nil]
+      rw [fastEmitHaltPcWords_eq]
       apply pushWordLE_congr _ (by rw [fastRet_toBitVec]; rfl)
       apply pushWordLE_congr _ (by rw [fastB_toBitVec, bv_ofNat_u32_sub_eq_ofInt (by decide : 26 ≤ 32)])
-      exact pushWordLE_congr rfl (by rw [fastCbnz64_toBitVec]; rfl)
+      exact congrArg (appendWordsLE · _) (pushWordLE_congr rfl (by rw [fastCbnz64_toBitVec]; rfl))
 
 /-! ### 4.5 Fused Branch & Optimized IR Op Streaming + Pass-1 Lengths -/
 
@@ -4379,6 +4423,9 @@ theorem fastEmitFusedBranchAt_eq (buf : ByteArray) (ver : Sbpf.Version)
 @[inline] def lenCuCheck (cost : Nat) : Nat :=
   if cost == 0 then 0 else if cost == 1 then 4 else 8
 
+@[inline] def lenIrCuCheck (cost : Nat) : Nat :=
+  if cost == 0 then 3 else if cost == 1 then 7 else 14
+
 @[inline] def fastEmitCuCheck (buf : ByteArray) (cost curOff oocOff : Nat) : ByteArray :=
   let relU (tgt fromOff : Nat) : UInt32 := tgt.toUInt32 - fromOff.toUInt32
   if cost == 0 then buf
@@ -4397,14 +4444,36 @@ theorem fastEmitFusedBranchAt_eq (buf : ByteArray) (ver : Sbpf.Version)
         |>.pushWordLE (fastB (relU oocOff (curOff + 6)))
         |>.pushWordLE (fastSubImm64 uCu uCu cost.toUInt32 0)
 
+@[inline] def fastEmitIrCuCheck (buf : ByteArray) (pc cost curOff oocOff : Nat) : ByteArray :=
+  let relU (tgt fromOff : Nat) : UInt32 := tgt.toUInt32 - fromOff.toUInt32
+  let buf := fastEmitHaltPcWords buf pc
+  let c0 := curOff + 3
+  if cost == 0 then buf
+  else if cost == 1 then
+    buf |>.pushWordLE (fastCmpImm64 uCu 0)
+        |>.pushWordLE (fastBcond FastCond.gt 2)
+        |>.pushWordLE (fastB (relU oocOff (c0 + 2)))
+        |>.pushWordLE (fastSubImm64 uCu uCu 1 0)
+  else
+    let buf := buf
+      |>.pushWordLE (fastCmpImm64 uCu 0)
+      |>.pushWordLE (fastBcond FastCond.gt 2)
+      |>.pushWordLE (fastB (relU oocOff (c0 + 2)))
+      |>.pushWordLE (fastCmpImm64 uCu cost.toUInt32)
+      |>.pushWordLE (fastBcond FastCond.ge 6)
+      |>.pushWordLE (fastMovz64 uCu 0 0)
+    let buf := fastEmitHaltPcWords buf (pc + 1)
+    buf |>.pushWordLE (fastB (relU oocOff (c0 + 9)))
+        |>.pushWordLE (fastSubImm64 uCu uCu cost.toUInt32 0)
+
 @[inline] def lenIrOpAt (ver : Sbpf.Version) (hasCalls : Bool) (op : IrOp)
     (activeWin : Option (Reg × Int × Bool)) (activeSWin : Option (Int × Bool)) : Nat :=
   let fastWrap (ok : Bool) (fLen sLen : Nat) : Nat :=
     if ok then 1 + fLen + 1 + sLen else sLen
   match op with
-  | .sbpf insn => 4 + lenSbpfInsnAt ver hasCalls insn
-  | .nop cost => lenCuCheck cost
-  | .fusedCmpBranch fb cost => lenCuCheck cost + lenFusedBranchAt ver fb
+  | .sbpf insn => 7 + lenSbpfInsnAt ver hasCalls insn
+  | .nop cost => lenIrCuCheck cost
+  | .fusedCmpBranch fb cost => lenIrCuCheck cost + lenFusedBranchAt ver fb
   | .checkedWindow base minOff span writable body =>
     let chkLen := lenWindowCheck minOff span writable false
     let bodyLen := match body with
@@ -4421,41 +4490,41 @@ theorem fastEmitFusedBranchAt_eq (buf : ByteArray) (ver : Sbpf.Version)
         let delta := (off.toInt - minOff).toNat
         let mLen := lenMovImm64 (fastSext32To64 imm)
         fastWrap ok (mLen + lenHostStore w delta) (lenMemTranslate true off + mLen + lenHostStore w 0)
-    4 + chkLen + bodyLen
+    7 + chkLen + bodyLen
   | .fastMemLoad w _ base off =>
     let (ok, delta) := match activeWin with
       | some (b, minOff, _) => (b == base && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
-    4 + fastWrap ok (lenHostLoad w delta) (lenMemTranslate false off + lenHostLoad w 0)
+    7 + fastWrap ok (lenHostLoad w delta) (lenMemTranslate false off + lenHostLoad w 0)
   | .fastMemStoreReg w base _ off =>
     let (ok, delta) := match activeWin with
       | some (b, minOff, wr) => (b == base && wr && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
-    4 + fastWrap ok (lenHostStore w delta) (lenMemTranslate true off + lenHostStore w 0)
+    7 + fastWrap ok (lenHostStore w delta) (lenMemTranslate true off + lenHostStore w 0)
   | .fastMemStoreImm w base off imm =>
     let (ok, delta) := match activeWin with
       | some (b, minOff, wr) => (b == base && wr && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
     let mLen := lenMovImm64 (fastSext32To64 imm)
-    4 + fastWrap ok (mLen + lenHostStore w delta) (lenMemTranslate true off + mLen + lenHostStore w 0)
+    7 + fastWrap ok (mLen + lenHostStore w delta) (lenMemTranslate true off + mLen + lenHostStore w 0)
   | .frameBump delta minOff span writable =>
-    4 + lenAluInsn ver (.alu64Imm .add 10 delta) + lenWindowCheck minOff span writable true
+    7 + lenAluInsn ver (.alu64Imm .add 10 delta) + lenWindowCheck minOff span writable true
   | .fastStackLoad w _ off =>
     let (ok, delta) := match activeSWin with
       | some (minOff, _) => (decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
-    4 + fastWrap ok (lenHostLoad w delta) (lenMemTranslate false off + lenHostLoad w 0)
+    7 + fastWrap ok (lenHostLoad w delta) (lenMemTranslate false off + lenHostLoad w 0)
   | .fastStackStoreReg w _ off =>
     let (ok, delta) := match activeSWin with
       | some (minOff, wr) => (wr && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
-    4 + fastWrap ok (lenHostStore w delta) (lenMemTranslate true off + lenHostStore w 0)
+    7 + fastWrap ok (lenHostStore w delta) (lenMemTranslate true off + lenHostStore w 0)
   | .fastStackStoreImm w off imm =>
     let (ok, delta) := match activeSWin with
       | some (minOff, wr) => (wr && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
     let mLen := lenMovImm64 (fastSext32To64 imm)
-    4 + fastWrap ok (mLen + lenHostStore w delta) (lenMemTranslate true off + mLen + lenHostStore w 0)
+    7 + fastWrap ok (mLen + lenHostStore w delta) (lenMemTranslate true off + mLen + lenHostStore w 0)
 
 def fastEmitIrOpAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
     (pc : Nat) (op : IrOp) (curOff : Nat) (pcMap : Array Nat) (ep : EpilogueOffs)
@@ -4463,19 +4532,19 @@ def fastEmitIrOpAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
   let relU (tgt fromOff : Nat) : UInt32 := tgt.toUInt32 - fromOff.toUInt32
   match op with
   | .sbpf insn =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
-    fastEmitSbpfInsnAt buf ver hasCalls pc insn (curOff + 4) pcMap ep ep.divByZero ep.accessViolation
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
+    fastEmitSbpfInsnAt buf ver hasCalls pc insn (curOff + 7) pcMap ep ep.divByZero ep.accessViolation
   | .nop cost =>
-    fastEmitCuCheck buf cost curOff ep.outOfCompute
+    fastEmitIrCuCheck buf pc cost curOff ep.outOfCompute
   | .fusedCmpBranch fb cost =>
-    let cuLen := lenCuCheck cost
-    let buf := fastEmitCuCheck buf cost curOff ep.outOfCompute
+    let cuLen := lenIrCuCheck cost
+    let buf := fastEmitIrCuCheck buf pc cost curOff ep.outOfCompute
     fastEmitFusedBranchAt buf ver fb (curOff + cuLen) pcMap
   | .checkedWindow base minOff span writable body =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
     let chkLen := lenWindowCheck minOff span writable false
     let buf := fastEmitWindowCheck buf ver uWin (fastSbpfGpr base) minOff span writable false
-    let off1 := curOff + 4 + chkLen
+    let off1 := curOff + 7 + chkLen
     match body with
     | .load w dst b off =>
       let ok := b == base && decide (minOff ≤ off.toInt)
@@ -4525,8 +4594,8 @@ def fastEmitIrOpAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
         let buf := fastEmitMovImm64 buf uTmp2 immU
         fastEmitHostStore buf w uTmp2 uTmp1 0
   | .fastMemLoad w dst base off =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
-    let off1 := curOff + 4
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
+    let off1 := curOff + 7
     let (ok, delta) := match activeWin with
       | some (b, minOff, _) => (b == base && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
@@ -4542,8 +4611,8 @@ def fastEmitIrOpAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
       let buf := fastEmitMemTranslate buf ver w false (fastSbpfGpr base) off (relU ep.accessViolation off1)
       fastEmitHostLoad buf w (fastSbpfGpr dst) uTmp1 0
   | .fastMemStoreReg w base src off =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
-    let off1 := curOff + 4
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
+    let off1 := curOff + 7
     let (ok, delta) := match activeWin with
       | some (b, minOff, wr) => (b == base && wr && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
@@ -4559,8 +4628,8 @@ def fastEmitIrOpAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
       let buf := fastEmitMemTranslate buf ver w true (fastSbpfGpr base) off (relU ep.accessViolation off1)
       fastEmitHostStore buf w (fastSbpfGpr src) uTmp1 0
   | .fastMemStoreImm w base off imm =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
-    let off1 := curOff + 4
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
+    let off1 := curOff + 7
     let (ok, delta) := match activeWin with
       | some (b, minOff, wr) => (b == base && wr && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
@@ -4581,12 +4650,12 @@ def fastEmitIrOpAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
       let buf := fastEmitMovImm64 buf uTmp2 immU
       fastEmitHostStore buf w uTmp2 uTmp1 0
   | .frameBump delta minOff span writable =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
     let buf := fastEmitAluInsn buf ver (.alu64Imm .add 10 delta) 0
     fastEmitWindowCheck buf ver uSWin (fastSbpfGpr 10) minOff span writable true
   | .fastStackLoad w dst off =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
-    let off1 := curOff + 4
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
+    let off1 := curOff + 7
     let (ok, delta) := match activeSWin with
       | some (minOff, _) => (decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
@@ -4602,8 +4671,8 @@ def fastEmitIrOpAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
       let buf := fastEmitMemTranslate buf ver w false (fastSbpfGpr 10) off (relU ep.accessViolation off1)
       fastEmitHostLoad buf w (fastSbpfGpr dst) uTmp1 0
   | .fastStackStoreReg w src off =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
-    let off1 := curOff + 4
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
+    let off1 := curOff + 7
     let (ok, delta) := match activeSWin with
       | some (minOff, wr) => (wr && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)
@@ -4619,8 +4688,8 @@ def fastEmitIrOpAt (buf : ByteArray) (ver : Sbpf.Version) (hasCalls : Bool)
       let buf := fastEmitMemTranslate buf ver w true (fastSbpfGpr 10) off (relU ep.accessViolation off1)
       fastEmitHostStore buf w (fastSbpfGpr src) uTmp1 0
   | .fastStackStoreImm w off imm =>
-    let buf := fastEmitCuCheck buf 1 curOff ep.outOfCompute
-    let off1 := curOff + 4
+    let buf := fastEmitIrCuCheck buf pc 1 curOff ep.outOfCompute
+    let off1 := curOff + 7
     let (ok, delta) := match activeSWin with
       | some (minOff, wr) => (wr && decide (minOff ≤ off.toInt), (off.toInt - minOff).toNat)
       | none => (false, 0)

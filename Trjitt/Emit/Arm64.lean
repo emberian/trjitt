@@ -1400,11 +1400,15 @@ def emitMemTranslate (ver : Sbpf.Version) (w : Sbpf.MemWidth) (isWrite : Bool)
       [encodeSubImm64 xTmp1 baseReg (BitVec.ofNat 12 (-off.toInt).toNat) 0#1]
     else
       emitMovImm64 xTmp1 (sextInt64 off.toInt) ++ [encodeAddReg64 xTmp1 baseReg xTmp1]
-  -- Regions in exact `GuestMem` priority order: (regionHi32, ptrImm12, lenImm12)
+  -- Regions in exact `GuestMem` priority order: (regionHi32, ptrImm12, lenImm12).
+  -- Stores use the store views (`*_wptr`/`*_wlen` at +200..+240 = imm12 25..30), where `wlen = 0`
+  -- for read-only regions.
   let regions : List (BitVec 16 × BitVec 12 × BitVec 12) :=
-    let rw := [(2#16, 15#12, 16#12), (4#16, 19#12, 20#12), (3#16, 17#12, 18#12)]
-    if isWrite then rw
-    else rw ++ [(if ver.lowerRodataVaddr then 0#16 else 1#16, 13#12, 14#12)]
+    if isWrite then
+      [(2#16, 25#12, 26#12), (4#16, 29#12, 30#12), (3#16, 27#12, 28#12)]
+    else
+      [(2#16, 15#12, 16#12), (4#16, 19#12, 20#12), (3#16, 17#12, 18#12),
+       (if ver.lowerRodataVaddr then 0#16 else 1#16, 13#12, 14#12)]
   let wBytes : BitVec 12 := BitVec.ofNat 12 w.bytes.toNat
   -- Each region block is exactly 11 words; followed by 1 word `B trap`.
   let numReg := regions.length
@@ -1479,12 +1483,13 @@ def emitWindowCheck (ver : Sbpf.Version) (dstWin baseReg : BitVec 5)
     else
       emitMovImm64 xTmp1 (sextInt64 minOff) ++ [encodeAddReg64 xTmp1 baseReg xTmp1]
   let spanWords : List (BitVec 32) := emitMovImm64 xTmp3 (UInt64.ofNat span)
-  -- Cache ONLY writable regions (`stack`/`input`/`heap`) in `dstWin` so `dstWin ≠ 0` universally
-  -- guarantees writability across subsumed windows (`.rodata` loads/RO-write traps use `slowW`).
+  -- Cache ONLY writable regions (`stack`/`input`/`heap` store views at +200..+240 = imm12 25..30)
+  -- in `dstWin` so `dstWin ≠ 0` universally guarantees writability across subsumed windows
+  -- (`.rodata` and read-only guest regions fall back to `slowW`).
   let _ := (ver, writable)
   let regions : List (BitVec 16 × BitVec 12 × BitVec 12) :=
-    if stackOnly then [(2#16, 15#12, 16#12)]
-    else [(2#16, 15#12, 16#12), (4#16, 19#12, 20#12), (3#16, 17#12, 18#12)]
+    if stackOnly then [(2#16, 25#12, 26#12)]
+    else [(2#16, 25#12, 26#12), (4#16, 29#12, 30#12), (3#16, 27#12, 28#12)]
   -- Layout after startWords + spanWords:
   --   0: MOVZ dstWin, #0
   --   1: ADDS xTmp2, xTmp1, xTmp3   (check noWrap64: C=1 => wraps!)
@@ -1549,25 +1554,37 @@ structure EpilogueOffs where
   numSlots          : Nat := 0
   deriving Repr, Inhabited
 
+/-- Record the halting sBPF `pc` into `ctx->halt_pc` (`[xCtx, #0xC0]`, `imm12 = 24`) using `xTmp2`.
+    Fixed 3 words (`MOVZ`/`MOVK`/`STR`) for all `pc < 2^32`, strictly offset-independent across
+    layout passes and flag-preserving. -/
+def emitHaltPcWords (pc : Nat) : List (BitVec 32) :=
+  let lo16 : BitVec 16 := BitVec.ofNat 16 (pc % 65536)
+  let hi16 : BitVec 16 := BitVec.ofNat 16 ((pc / 65536) % 65536)
+  [encodeMovz64 xTmp2 lo16 0#2,
+   encodeMovk64 xTmp2 hi16 1#2,
+   encodeStr64 xTmp2 xCtx 24#12]
+
 /-- Emit O(1) `pcTable`-backed indirect `BLR` dispatch for `.callReg r` (`CALLX`, `0x8d`).
     Preserves exact Solana sBPF `v0..v3` semantics (`Trjitt.Sbpf.stepInsn`):
-    1. Reject `vaddr < 0x100000000` -> `invalidCallTarget`
-    2. Reject `(vaddr - 0x100000000) % 8 != 0` -> `invalidCallTarget`
-    3. Reject `tgt = off / 8 >= numSlots` -> `invalidCallTarget`
-    4. O(1) `ADR + ADD LSL #2 + LDR` lookup in embedded `pcTable`: reject `0` (LDDW-mid) -> `invalidCallTarget`
-    5. Reject `callDepth >= 63` -> `callDepthExceeded`
-    6. Push `(r6..r10, x30)`, bump `callDepth` & `r10`, clear `xWin`/`xSWin`, `BLR`, pop frame on return!
+    1. Record `halt_pc = pc` in `[xCtx, #0xC0]` for all error exits below
+    2. Reject `vaddr < 0x100000000` -> `invalidCallTarget`
+    3. Reject `(vaddr - 0x100000000) % 8 != 0` -> `invalidCallTarget`
+    4. Reject `tgt = off / 8 >= numSlots` -> `invalidCallTarget`
+    5. O(1) `ADR + ADD LSL #2 + LDR` lookup in embedded `pcTable`: reject `0` (LDDW-mid) -> `invalidCallTarget`
+    6. Reject `callDepth >= 63` -> `callDepthExceeded`
+    7. Push `(r6..r10, x30)`, bump `callDepth` & `r10`, clear `xWin`/`xSWin`, `BLR`, pop frame on return!
     The table address is formed position-independently as `ADR #0 + (MOVZ/MOVK byte delta)` so the
     trailing `pcTable` stays reachable from any call site of a multi-MiB program (plain `ADR` only
-    reaches ±1 MiB). Fixed length (37 words for v1/v2; 38 words for v0/v3), strictly invariant
+    reaches ±1 MiB). Fixed length (40 words for v1/v2; 41 words for v0/v3), strictly invariant
     across Pass 1 & Pass 2. -/
-def emitCallRegAt (ver : Sbpf.Version) (r : Sbpf.Reg) (curOff : Nat)
+def emitCallRegAt (ver : Sbpf.Version) (pc : Nat) (r : Sbpf.Reg) (curOff : Nat)
     (ep : EpilogueOffs) : List (BitVec 32) :=
+  let base := curOff + 3
   let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
   let regGpr := sbpfGpr r.toNat
   let nLo : BitVec 16 := BitVec.ofNat 16 (ep.numSlots % 65536)
   let nHi : BitVec 16 := BitVec.ofNat 16 ((ep.numSlots / 65536) % 65536)
-  let adrOff := curOff + 13
+  let adrOff := base + 13
   let tblByteDelta : Nat := (ep.pcTable - adrOff) * 4
   let dLo : BitVec 16 := BitVec.ofNat 16 (tblByteDelta % 65536)
   let dHi : BitVec 16 := BitVec.ofNat 16 ((tblByteDelta / 65536) % 65536)
@@ -1575,22 +1592,23 @@ def emitCallRegAt (ver : Sbpf.Version) (r : Sbpf.Reg) (curOff : Nat)
     if ver.manualStackFrameBump then []
     else if ver.stackFrameGaps then [encodeAddImm64 (sbpfGpr 10) (sbpfGpr 10) 2#12 1#1] -- +8192
     else [encodeAddImm64 (sbpfGpr 10) (sbpfGpr 10) 1#12 1#1] -- +4096
+  emitHaltPcWords pc ++
   [ -- [0..3] Check vaddr >= 0x100000000
     encodeMovz64 xTmp2 1#16 2#2,
     encodeSubsReg64 xTmp1 regGpr xTmp2,
     encodeBcond Cond.hs (BitVec.ofInt 19 2),
-    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (curOff + 3))),
+    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (base + 3))),
     -- [4..6] Check 8-byte alignment: (off & 7) == 0
     encodeAndLowBits64 xTmp2 xTmp1 3,
     encodeCbz64 xTmp2 (BitVec.ofInt 19 2),
-    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (curOff + 6))),
+    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (base + 6))),
     -- [7..12] tgt = off >>> 3; check tgt < ep.numSlots
     encodeLsrImm64 xTmp1 xTmp1 3#6,
     encodeMovz64 xTmp2 nLo 0#2,
     encodeMovk64 xTmp2 nHi 1#2,
     encodeCmpReg64 xTmp1 xTmp2,
     encodeBcond Cond.lo (BitVec.ofInt 19 2),
-    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (curOff + 12))),
+    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (base + 12))),
     -- [13..16] Position-independent pcTable address: ADR #0 + MOVZ/MOVK byte delta + ADD
     encodeAdr xTmp2 0#21,
     encodeMovz64 xTmp3 dLo 0#2,
@@ -1600,13 +1618,13 @@ def emitCallRegAt (ver : Sbpf.Version) (r : Sbpf.Reg) (curOff : Nat)
     encodeAddReg64 xTmp3 xTmp2 xTmp1 0#2 2#6,
     encodeLdr32 xTmp1 xTmp3 0#12,
     encodeCbnz32 xTmp1 (BitVec.ofInt 19 2),
-    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (curOff + 20))),
+    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (base + 20))),
     encodeSxtw xTmp1 xTmp1,
     encodeAddReg64 xTmp1 xTmp2 xTmp1,
     -- [23..25] Check call depth < 63 (frames.size + 1 < 64)
     encodeCmpImm64 xCallDepth 63#12,
     encodeBcond Cond.lo (BitVec.ofInt 19 2),
-    encodeB (BitVec.ofInt 26 (relOf ep.callDepthExceeded (curOff + 25))),
+    encodeB (BitVec.ofInt 26 (relOf ep.callDepthExceeded (base + 25))),
     -- [26..29] Push callee-saved frame (r6..r10, x30) + bump callDepth
     encodeStp64Pre (sbpfGpr 6) (sbpfGpr 7) 31#5 (BitVec.ofInt 7 (-6)),
     encodeStp64Signed (sbpfGpr 8) (sbpfGpr 9) 31#5 2#7,
@@ -1714,8 +1732,9 @@ def emitSbpfInsnAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (insn : Sbp
       else [encodeAddImm64 (sbpfGpr 10) (sbpfGpr 10) 1#12 1#1] -- +4096
     let pre := [
       encodeCmpImm64 xCallDepth 63#12,
-      encodeBcond Cond.lo (BitVec.ofInt 19 2),
-      encodeB (BitVec.ofInt 26 (relOf ep.callDepthExceeded (curOff + 2))),
+      encodeBcond Cond.lo (BitVec.ofInt 19 5)
+    ] ++ emitHaltPcWords pc ++ [
+      encodeB (BitVec.ofInt 26 (relOf ep.callDepthExceeded (curOff + 5))),
       encodeStp64Pre (sbpfGpr 6) (sbpfGpr 7) 31#5 (BitVec.ofInt 7 (-6)),
       encodeStp64Signed (sbpfGpr 8) (sbpfGpr 9) 31#5 2#7,
       encodeStp64Signed (sbpfGpr 10) 30#5 31#5 4#7,
@@ -1729,13 +1748,14 @@ def emitSbpfInsnAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (insn : Sbp
     ]
     pre ++ [encodeBl (BitVec.ofInt 26 (relOf tgtOff (curOff + pre.length)))] ++ post
   | .callSyscall sysHash =>
-    -- AAPCS64 C syscall trampoline (+176 ctx->syscall_trampoline, +100 ctx->syscall_id).
-    -- Fixed 25-word sequence (Pass 1 == Pass 2 length invariant; ±128 MiB epilogue branches).
+    -- AAPCS64 C syscall trampoline (+176 ctx->syscall_trampoline, +100 ctx->syscall_id, +192 ctx->halt_pc).
+    -- Fixed 28-word sequence (Pass 1 == Pass 2 length invariant; ±128 MiB epilogue branches).
     let lo16 : BitVec 16 := BitVec.ofNat 16 (sysHash.toNat % 65536)
     let hi16 : BitVec 16 := BitVec.ofNat 16 (sysHash.toNat / 65536)
+    emitHaltPcWords pc ++
     [ encodeLdr64 xTmp2 xCtx 22#12,
       encodeCbnz64 xTmp2 (BitVec.ofInt 19 2),
-      encodeB (BitVec.ofInt 26 (relOf ep.syscallAbort (curOff + 2))),
+      encodeB (BitVec.ofInt 26 (relOf ep.syscallAbort (curOff + 5))),
       encodeStp64Signed (sbpfGpr 0) (sbpfGpr 1) xCtx 0#7,
       encodeStp64Signed (sbpfGpr 2) (sbpfGpr 3) xCtx 2#7,
       encodeStp64Signed (sbpfGpr 4) (sbpfGpr 5) xCtx 4#7,
@@ -1757,15 +1777,16 @@ def emitSbpfInsnAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (insn : Sbp
       encodeLdp64Signed (sbpfGpr 10) xCu xCtx 10#7,
       encodeLdr32 xTmp1 xCtx 24#12,
       encodeCbz32 xTmp1 (BitVec.ofInt 19 2),
-      encodeB (BitVec.ofInt 26 (relOf ep.storeBack (curOff + 24))) ]
+      encodeB (BitVec.ofInt 26 (relOf ep.storeBack (curOff + 27))) ]
   | .callReg r =>
-    emitCallRegAt ver r curOff ep
+    emitCallRegAt ver pc r curOff ep
   | .exit =>
     if !hasCalls then
-      [encodeB (BitVec.ofInt 26 (relOf ep.ok curOff))]
+      emitHaltPcWords pc ++ [encodeB (BitVec.ofInt 26 (relOf ep.ok (curOff + 3)))]
     else
-      [encodeCbnz64 xCallDepth (BitVec.ofInt 19 2),
-       encodeB (BitVec.ofInt 26 (relOf ep.ok (curOff + 1))),
+      [encodeCbnz64 xCallDepth (BitVec.ofInt 19 5)] ++
+      emitHaltPcWords pc ++
+      [encodeB (BitVec.ofInt 26 (relOf ep.ok (curOff + 4))),
        encodeRet 30#5]
 
 /-- Check whether an sBPF instruction can trap mid-block with `.divByZeroOrOverflow` or `.accessViolation`. -/
@@ -2154,21 +2175,27 @@ def emitIrOpAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (op : Trjitt.Pa
     (activeSWinSpan : Option (Int × Nat × Bool) := none) : List (BitVec 32) :=
   let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
   let emitCu (cost : Nat) (off0 : Nat) : List (BitVec 32) :=
-    if cost == 0 then []
+    let pcW := emitHaltPcWords pc
+    let c0 := off0 + 3
+    if cost == 0 then pcW
     else if cost == 1 then
+      pcW ++
       [encodeCmpImm64 xCu 0#12,
        encodeBcond Cond.gt (BitVec.ofInt 19 2),
-       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (off0 + 2))),
+       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (c0 + 2))),
        encodeSubImm64 xCu xCu 1#12 0#1]
     else
-      -- Exact 2-CU check for fusedCmpBranch (matching `stepIr`: if cu ≤ 0 halt; if cu == 1 halt with cu=0!)
+      -- Exact 2-CU check for fusedCmpBranch (matching `stepIr`: if cu ≤ 0 halt at `pc`;
+      -- if cu < cost halt at `pc + 1` with cu = 0!).
+      pcW ++
       [encodeCmpImm64 xCu 0#12,
        encodeBcond Cond.gt (BitVec.ofInt 19 2),
-       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (off0 + 2))),
+       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (c0 + 2))),
        encodeCmpImm64 xCu (BitVec.ofNat 12 cost),
-       encodeBcond Cond.ge (BitVec.ofInt 19 3),
-       encodeMovz64 xCu 0#16 0#2,
-       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (off0 + 6))),
+       encodeBcond Cond.ge (BitVec.ofInt 19 6),
+       encodeMovz64 xCu 0#16 0#2] ++
+      emitHaltPcWords (pc + 1) ++
+      [encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (c0 + 9))),
        encodeSubImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1]
   let emitFastBody (winReg : BitVec 5) (isOk : Bool) (delta : Nat)
       (fastWords slowWords : List (BitVec 32)) : List (BitVec 32) :=
@@ -2879,7 +2906,7 @@ def emitMemTranslateFast (ver : Sbpf.Version) (w : Sbpf.MemWidth) (isWrite : Boo
     encodeCmpImm64 xTmp3 2#12,
     encodeBcond Cond.hi notIndexed,
     encodeAddReg64 xTmp3 xCtx xTmp3 0#2 4#6,
-    encodeLdp64Signed xTmp2 xTmp3 xTmp3 15#7,
+    encodeLdp64Signed xTmp2 xTmp3 xTmp3 (if isWrite then 25#7 else 15#7),
     encodeAndLowBits64 xTmp1 addrReg 32,
     encodeSubsImm64 xTmp3 xTmp3 wBytes 0#1,
     encodeBcond Cond.lo (toTrap (a + 8)),
@@ -2922,15 +2949,16 @@ def emitWindowCheckSplit (ver : Sbpf.Version) (dstWin baseReg : BitVec 5)
     else
       emitMovImm64 xTmp1 (sextInt64 minOff) ++ [encodeAddReg64 xTmp1 baseReg xTmp1]
   let addrReg := if minIsZero then baseReg else xTmp1
-  -- Cache ONLY writable regions (`input`/`stack`/`heap`) in `dstWin` so `dstWin ≠ 0` universally
-  -- proves writability across subsumed cross-block windows (`.rodata` uses `slowW` cleanly).
+  -- Cache ONLY writable regions (`input`/`stack`/`heap` store views at +200..+240 = imm7 25/27/29)
+  -- in `dstWin` so `dstWin ≠ 0` universally proves writability across subsumed cross-block windows
+  -- (`.rodata` and read-only guest regions fall back to `slowW` cleanly).
   let _ := (ver, writable)
   let regions : List (BitVec 16 × BitVec 12 × BitVec 7) :=
-    if stackOnly then [(2#16, 15#12, 15#7)]
+    if stackOnly then [(2#16, 25#12, 25#7)]
     else if baseReg == sbpfGpr 10 then
-      [(2#16, 15#12, 15#7), (4#16, 19#12, 19#7), (3#16, 17#12, 17#7)]
+      [(2#16, 25#12, 25#7), (4#16, 29#12, 29#7), (3#16, 27#12, 27#7)]
     else
-      [(4#16, 19#12, 19#7), (2#16, 15#12, 15#7), (3#16, 17#12, 17#7)]
+      [(4#16, 29#12, 29#7), (2#16, 25#12, 25#7), (3#16, 27#12, 27#7)]
   let isOne := span == 1
   let spanImm12 : BitVec 12 := BitVec.ofNat 12 span
   match regions with
@@ -3081,21 +3109,32 @@ def emitEpiloguesHotMasked (hasCalls : Bool) (storeMask : BitVec 16) : List (Bit
 def emitEpiloguesHot (hasCalls : Bool) : List (BitVec 32) :=
   emitEpiloguesHotMasked hasCalls 0x07FF#16
 
-/-- Cold trap-exit stubs (`ExitCode` 1..7), each 2 words branching back to `storeBackOff`. -/
-def emitEpiloguesCold (coldEpBase storeBackOff : Nat) : List (BitVec 32) :=
+/-- Fixed word length of `emitEpiloguesCold` (`7 * 2 + 7 = 21` words). -/
+def emitEpiloguesColdLen : Nat := 21
+
+/-- Cold trap-exit stubs (`ExitCode` 1..7) plus the `executionOverrun` check tail.
+    Running past `.text` (`ep.executionOverrun` at `+10`) writes `halt_pc = numSlots`,
+    halts `.outOfCompute` if `xCu ≤ 0`, and otherwise charges `1 CU` (`xCu := xCu - 1`) before
+    halting `.executionOverrun` — matching `Sbpf.stepInsn` / `Ir.stepIr`. -/
+def emitEpiloguesCold (coldEpBase storeBackOff numSlots : Nat) : List (BitVec 32) :=
   let relOf (k : Nat) : BitVec 26 := BitVec.ofInt 26 ((storeBackOff : Int) - ((coldEpBase + 2 * k + 1 : Nat) : Int))
-  [ encodeMovz64 xTmp1 1#16 0#2, encodeB (relOf 0), -- +0: outOfCompute
-    encodeMovz64 xTmp1 2#16 0#2, encodeB (relOf 1), -- +2: divByZero
-    encodeMovz64 xTmp1 3#16 0#2, encodeB (relOf 2), -- +4: accessViolation
-    encodeMovz64 xTmp1 4#16 0#2, encodeB (relOf 3), -- +6: callDepthExceeded
-    encodeMovz64 xTmp1 5#16 0#2, encodeB (relOf 4), -- +8: invalidCallTarget
-    encodeMovz64 xTmp1 6#16 0#2, encodeB (relOf 5), -- +10: executionOverrun
-    encodeMovz64 xTmp1 7#16 0#2, encodeB (relOf 6)  -- +12: syscallAbort
+  [ encodeMovz64 xTmp1 1#16 0#2, encodeB (relOf 0),       -- +0: outOfCompute
+    encodeMovz64 xTmp1 2#16 0#2, encodeB (relOf 1),       -- +2: divByZero
+    encodeMovz64 xTmp1 3#16 0#2, encodeB (relOf 2),       -- +4: accessViolation
+    encodeMovz64 xTmp1 4#16 0#2, encodeB (relOf 3),       -- +6: callDepthExceeded
+    encodeMovz64 xTmp1 5#16 0#2, encodeB (relOf 4),       -- +8: invalidCallTarget
+    encodeMovz64 xTmp1 6#16 0#2, encodeB (BitVec.ofInt 26 3), -- +10: executionOverrun -> +14
+    encodeMovz64 xTmp1 7#16 0#2, encodeB (relOf 6)        -- +12: syscallAbort
+  ] ++ emitHaltPcWords numSlots ++ [                      -- +14..+16: ctx->halt_pc := numSlots
+    encodeCmpImm64 xCu 0#12,                              -- +17: if xCu ≤ 0 -> outOfCompute (+0)
+    encodeBcond Cond.le (BitVec.ofInt 19 (-18)),          -- +18: 18 - 18 = 0
+    encodeSubImm64 xCu xCu 1#12 0#1,                      -- +19: charge 1 CU for overrun
+    encodeB (BitVec.ofInt 26 ((storeBackOff : Int) - ((coldEpBase + 20 : Nat) : Int))) -- +20
   ]
 
 /-- Fast sBPF instruction emitter (uses `emitMemTranslateFast`, elides final `.exit` jump
-when falling straight through into `ep.ok`, and optionally inlines the 5-instruction
-`OutcomeObsEq` leaf exit epilogue directly at `.exit` to eliminate taken return branches). -/
+when falling straight through into `ep.ok`, and optionally inlines the `OutcomeObsEq` leaf
+exit epilogue directly at `.exit` to eliminate taken return branches). -/
 def emitSbpfInsnFastAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (insn : Sbpf.Insn)
     (curOff : Nat) (pcMap : Array Nat) (ep : EpilogueOffs)
     (divTrapOff accTrapOff : Nat) (exitFallsToOk : Bool := false)
@@ -3113,8 +3152,9 @@ def emitSbpfInsnFastAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (insn :
       (if imm == 0 then emitHostStore w 31#5 xTmp1 0
        else emitMovImm64 xTmp2 (Sbpf.sext32To64 imm) ++ emitHostStore w xTmp2 xTmp1 0)
   | .exit =>
-    if !hasCalls && exitFallsToOk then []
+    if !hasCalls && exitFallsToOk then emitHaltPcWords pc
     else if !hasCalls && inlineLeafIrExit then
+      emitHaltPcWords pc ++
       [encodeMovz64 xTmp1 0#16 0#2,
        encodeStr64 (sbpfGpr 0) xCtx 0#12,
        encodeStr64 xCu xCtx 11#12,
@@ -3817,6 +3857,9 @@ def emitBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc :
       for idx in [0:cost] do
         let (pc, insn) := insnsArr[idx]!
         pcs := pcs.push (pc, cur)
+        let pcW := emitHaltPcWords pc
+        words := pushWords words pcW
+        cur := cur + pcW.length
         words := words.push (encodeCmpImm64 xCu 0#12)
         words := words.push (encodeBcond Cond.gt (BitVec.ofInt 19 2))
         words := words.push (encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (cur + 2))))
@@ -3832,38 +3875,46 @@ def emitBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc :
         words := words.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff cur)))
       return (words.toList, [], pcs)
 
-    -- Cold pool region 1: mid-block trap CU-restore stubs
+    -- Cold pool region 1: per-op trap stubs (optional CU refund + `halt_pc` + branch to epilogue)
     let mut divStubOffs : Array Nat := Array.replicate cost ep.divByZero
     let mut accStubOffs : Array Nat := Array.replicate cost ep.accessViolation
     let mut stubCursor := mColdOff
     let mut stubWords : Array (BitVec 32) := #[]
     for idx in [0:cost] do
-      let (_, insn) := insnsArr[idx]!
+      let (pc, insn) := insnsArr[idx]!
       let rem := cost - 1 - idx
+      let pcW := emitHaltPcWords pc
       if insnCanDivTrap insn then
         divStubOffs := divStubOffs.set! idx stubCursor
         if rem > 0 then
           stubWords := stubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
-          stubWords := stubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero (stubCursor + 1))))
-          stubCursor := stubCursor + 2
-        else
-          stubWords := stubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero stubCursor)))
           stubCursor := stubCursor + 1
-      if rem > 0 && insnCanAccTrap insn then
+        stubWords := pushWords stubWords pcW
+        stubCursor := stubCursor + pcW.length
+        stubWords := stubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero stubCursor)))
+        stubCursor := stubCursor + 1
+      if insnCanAccTrap insn then
         accStubOffs := accStubOffs.set! idx stubCursor
-        stubWords := stubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
-        stubWords := stubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.accessViolation (stubCursor + 1))))
-        stubCursor := stubCursor + 2
+        if rem > 0 then
+          stubWords := stubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+          stubCursor := stubCursor + 1
+        stubWords := pushWords stubWords pcW
+        stubCursor := stubCursor + pcW.length
+        stubWords := stubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.accessViolation stubCursor)))
+        stubCursor := stubCursor + 1
 
     -- Cold pool region 2: exact 1-CU slow-path fallback
     let slowStartOff := stubCursor
-    let mut slowWords : Array (BitVec 32) := (Array.emptyWithCapacity (cost * 6 + 2)).push
+    let mut slowWords : Array (BitVec 32) := (Array.emptyWithCapacity (cost * 9 + 2)).push
       (encodeAddImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1)
     let mut slowCur := slowStartOff + 1
     let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity cost
     for idx in [0:cost] do
       let (pc, insn) := insnsArr[idx]!
       pcs := pcs.push (pc, if idx == 0 then mHotOff else slowCur)
+      let pcW := emitHaltPcWords pc
+      slowWords := pushWords slowWords pcW
+      slowCur := slowCur + pcW.length
       slowWords := slowWords.push (encodeCmpImm64 xCu 0#12)
       slowWords := slowWords.push (encodeBcond Cond.gt (BitVec.ofInt 19 2))
       slowWords := slowWords.push (encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (slowCur + 2))))
@@ -4565,23 +4616,19 @@ def irBlockRemAfter (opsArr : Array (Nat × Trjitt.Pass.Ir.IrOp)) : Array Nat :=
     suffix := suffix + irOpCuCost opsArr[idx]!.2
   return remAfter
 
-/-- Words of the mid-block trap CU-restore stubs of one op at word offset `cur`. -/
-def irTrapStubWordsAt (ep : EpilogueOffs) (op : Trjitt.Pass.Ir.IrOp) (rem cur : Nat) :
+/-- Words of the mid-block trap stubs (optional CU refund + `halt_pc` + branch to epilogue)
+    of one op `(pc, op)` at word offset `cur`. Emitted for every op that can div-trap or
+    access-trap (including `rem = 0`) so `ctx->halt_pc` records `pc`. -/
+def irTrapStubWordsAt (ep : EpilogueOffs) (pc : Nat) (op : Trjitt.Pass.Ir.IrOp) (rem cur : Nat) :
     List (BitVec 32) :=
   let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
-  let divW : List (BitVec 32) :=
-    if irOpCanDivTrap op then
-      if rem > 0 then
-        [encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1,
-         encodeB (BitVec.ofInt 26 (relOf ep.divByZero (cur + 1)))]
-      else [encodeB (BitVec.ofInt 26 (relOf ep.divByZero cur))]
-    else []
+  let mkStub (epTgt c : Nat) : List (BitVec 32) :=
+    let refundW := if rem > 0 then [encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1] else []
+    let pre := refundW ++ emitHaltPcWords pc
+    pre ++ [encodeB (BitVec.ofInt 26 (relOf epTgt (c + pre.length)))]
+  let divW : List (BitVec 32) := if irOpCanDivTrap op then mkStub ep.divByZero cur else []
   let accCur := cur + divW.length
-  let accW : List (BitVec 32) :=
-    if rem > 0 && irOpCanAccTrap op then
-      [encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1,
-       encodeB (BitVec.ofInt 26 (relOf ep.accessViolation (accCur + 1)))]
-    else []
+  let accW : List (BitVec 32) := if irOpCanAccTrap op then mkStub ep.accessViolation accCur else []
   divW ++ accW
 
 /-- Word offsets of the divide-by-zero and access-violation stubs of each op (the epilogue entry
@@ -4595,12 +4642,13 @@ def irTrapStubOffs (ep : EpilogueOffs) (opsArr : Array (Nat × Trjitt.Pass.Ir.Ir
   for idx in [0:n] do
     let (_, op) := opsArr[idx]!
     let rem := remAfter[idx]!
+    let stubLen := if rem > 0 then 5 else 4
     if irOpCanDivTrap op then
       divStubOffs := divStubOffs.set! idx stubCursor
-      stubCursor := stubCursor + (if rem > 0 then 2 else 1)
-    if rem > 0 && irOpCanAccTrap op then
+      stubCursor := stubCursor + stubLen
+    if irOpCanAccTrap op then
       accStubOffs := accStubOffs.set! idx stubCursor
-      stubCursor := stubCursor + 2
+      stubCursor := stubCursor + stubLen
   return (divStubOffs, accStubOffs)
 
 /-- Fused chunks of a coalesced block (window-span versioning, `LDP`/`STP` pairs, Kops idioms). -/
@@ -4738,10 +4786,10 @@ def emitIrBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc
         (words ++ irBlockTail ep nextBlkOff fallsOffEnd (!endsUncond && !fallIsNextBlk) cur, #[], pcs)
       else
         let remAfter := irBlockRemAfter opsArr
-        -- Cold pool region 1: mid-block trap CU-restore stubs
+        -- Cold pool region 1: mid-block trap stubs (CU refund + `halt_pc` + epilogue branch)
         let (divStubOffs, accStubOffs) := irTrapStubOffs ep opsArr remAfter blkColdOff
         let (trapStubWords, trapEnd) :=
-          emitSeq (fun idx cur => irTrapStubWordsAt ep opsArr[idx]!.2 remAfter[idx]! cur) (List.range n)
+          emitSeq (fun idx cur => irTrapStubWordsAt ep opsArr[idx]!.1 opsArr[idx]!.2 remAfter[idx]! cur) (List.range n)
             blkColdOff #[]
         -- Cold pool region 2 and hot body: every chunk once, at its exact offsets
         let chunks := irBlockChunks ver hasCalls ops winStates blkLiveOut
@@ -4923,7 +4971,7 @@ def layoutChunkedSplit (numBlocks numSlots entryPc : Nat) (hasCallReg : Bool)
         hotOffs := hotOffs.push cur
         cur := cur + hotLens[b]!
       hotEpBases := hotEpBases.push cur
-      cur := cur + hotEpLen + 14
+      cur := cur + hotEpLen + emitEpiloguesColdLen
       veneerBases := veneerBases.push cur
       cur := cur + veneers[k]!
       for b in [chunkFirst[k]!:chunkEndBlk k] do
@@ -5045,7 +5093,7 @@ def layoutChunkedSplit (numBlocks numSlots entryPc : Nat) (hasCallReg : Bool)
       coldWords := coldWords ++ cw
     consistent := consistent && words.size == hb
     words := pushWords words hotEpWords
-    words := pushWords words (emitEpiloguesCold cb ep.storeBack)
+    words := pushWords words (emitEpiloguesCold cb ep.storeBack numSlots)
     for i in [0:fk.size] do
       words := words.push (encodeB (BitVec.ofInt 26 ((pcMapTrue[fk[i]!]! : Int) - ((vb + i : Nat) : Int))))
     words := words ++ coldWords

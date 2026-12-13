@@ -321,6 +321,57 @@ def genericScenarios (programId : ByteArray) : Array ExecScenario :=
   #[{ label := "no-accounts", input := in0 },
     { label := "1-account+8B-ix", input := in1 }]
 
+/-- Agave runtime syscall names (resolved to their Murmur3-32 hashes at runtime), used to name
+the syscall sites referenced by a program and the syscall at which a run halted. -/
+def agaveSyscallNames : List String := [
+  "abort", "sol_panic_", "sol_log_", "sol_log_64_", "sol_log_compute_units_", "sol_log_pubkey",
+  "sol_log_data", "sol_create_program_address", "sol_try_find_program_address", "sol_sha256",
+  "sol_keccak256", "sol_blake3", "sol_secp256k1_recover", "sol_poseidon", "sol_curve_validate_point",
+  "sol_curve_group_op", "sol_curve_multiscalar_mul", "sol_alt_bn128_group_op",
+  "sol_alt_bn128_compression", "sol_big_mod_exp", "sol_get_clock_sysvar",
+  "sol_get_epoch_schedule_sysvar", "sol_get_fees_sysvar", "sol_get_rent_sysvar",
+  "sol_get_last_restart_slot", "sol_get_epoch_rewards_sysvar", "sol_get_sysvar",
+  "sol_get_epoch_stake", "sol_memcpy_", "sol_memmove_", "sol_memset_", "sol_memcmp_",
+  "sol_get_processed_sibling_instruction", "sol_get_stack_height", "sol_set_return_data",
+  "sol_get_return_data", "sol_invoke_signed_c", "sol_invoke_signed_rust", "sol_alloc_free_",
+  "sol_remaining_compute_units"]
+
+/-- Name of a syscall hash (`0x…` if it is not a known Agave syscall). -/
+def syscallName (hash : UInt32) : String :=
+  match agaveSyscallNames.find? (fun n => Trjitt.ElfReloc.murmur3_32_str n == hash) with
+  | some n => n
+  | none => s!"0x{String.ofList (Nat.toDigits 16 hash.toNat)}"
+
+/-- Syscall hashes the trjitt reference handler implements (`solanaBuiltinSyscallHandler`). -/
+def handledSyscalls : List UInt32 :=
+  [SYS_ABORT, SYS_SOL_PANIC, SYS_SOL_LOG, SYS_SOL_LOG_64, SYS_SOL_LOG_COMPUTE_UNITS, SYS_SOL_MEMCPY,
+   SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR,
+   SYS_SOL_GET_SYSVAR]
+
+/-- Distinct syscall hashes referenced by `callSyscall` sites, partitioned into
+`(handled, unhandled)` by the reference syscall handler. -/
+def syscallCoverage (prog : VerifiedProgram) : List UInt32 × List UInt32 := Id.run do
+  let mut seen : Array UInt32 := #[]
+  for o in prog.insns do
+    if let some (.callSyscall h) := o then
+      if !seen.contains h then seen := seen.push h
+  return seen.toList.partition (handledSyscalls.contains ·)
+
+/-- Localize a non-`ok` halt: the faulting instruction (for syscall halts the reference
+interpreter has already advanced `pc` past the `call`, so step back one instruction). -/
+def haltSite (prog : VerifiedProgram) (code : ExitCode) (vm : VmState) : String :=
+  let insnAt (p : Nat) : Option Insn := (prog.insns[p]?).bind id
+  let sitePc :=
+    if code == .syscallAbort then
+      if vm.pc ≥ 1 && (insnAt (vm.pc - 1)).isSome then vm.pc - 1
+      else if vm.pc ≥ 2 then vm.pc - 2 else vm.pc
+    else vm.pc
+  let what := match insnAt sitePc with
+    | some (.callSyscall h) => s!"call {syscallName h}"
+    | some i => (repr i).pretty 120
+    | none => "?"
+  s!" @pc={sitePc} depth={vm.frames.size} [{what}]"
+
 /-- Execute one scenario on the reference interpreter, the optimized-IR interpreter, and (if
 available) the host native JIT for both the direct and optimized-IR backends; returns a report
 line, throwing on any divergence. -/
@@ -371,7 +422,8 @@ def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (
       match chk refVm.mem.input.data with
       | .ok note => pure s!"; {note}"
       | .error e => throw <| IO.userError s!"{name}/{sc.label}: semantic check failed: {e}"
-  let refLine := s!"exit={repr refCode}, r0=0x{String.ofList (Nat.toDigits 16 (refVm.getReg 0).toNat)}, CU used={cuUsed}, ref-interp {fixed3 refNs 1000} us{semNote}"
+  let site := if refCode == .ok then "" else haltSite prog refCode refVm
+  let refLine := s!"exit={repr refCode}{site}, r0=0x{String.ofList (Nat.toDigits 16 (refVm.getReg 0).toNat)}, CU used={cuUsed}, ref-interp {fixed3 refNs 1000} us{semNote}"
   match nativeCode? with
   | none => return s!"{name}/{sc.label}: {refLine}; IR interp bit-exact (no native backend on this host)"
   | some (bName, codeSbpf, codeIr) =>
@@ -452,6 +504,12 @@ def runBenchMainnet (args : List String) : IO UInt32 := do
         | .ok prog =>
           let optIr := optimizeSbpf prog
           let native? := (hostCompilers arch).map fun (n, cS, cI) => (n, cS prog, cI optIr)
+          let (handled, unhandled) := syscallCoverage prog
+          let covLine := s!"{e.fileName}: syscalls referenced {handled.length + unhandled.length}, " ++
+            s!"handled by reference model {handled.length}; unhandled: " ++
+            (if unhandled.isEmpty then "none" else ", ".intercalate (unhandled.map syscallName))
+          progress s!"[bench-mainnet] {covLine}"
+          execLines := execLines.push covLine
           let scenarios :=
             if e.fileName == "spl_token.so" then splTokenScenarios
             else genericScenarios (keyOf 0x44)

@@ -277,8 +277,10 @@ def splTokenProgramId : ByteArray := ByteArray.mk #[
 
 /-- A serialized Solana input scenario. -/
 structure ExecScenario where
-  label : String
-  input : ByteArray
+  label  : String
+  input  : ByteArray
+  /-- Optional semantic check on the final input region (e.g. decoded account state). -/
+  check? : Option (ByteArray → Except String String) := none
 
 /-- SPL Token `InitializeMint2` (tag 20) on a fresh rent-exempt 82-byte mint account, plus an
 empty-instruction-data call (`InvalidInstruction` path). -/
@@ -290,7 +292,23 @@ def splTokenScenarios : Array ExecScenario :=
     (ByteArray.mk #[20, 6]) ++ keyOf 0x22 ++ ByteArray.mk #[0]
   let (inInit, _) := serializeSolanaInput splTokenProgramId #[mint] ixInit
   let (inEmpty, _) := serializeSolanaInput splTokenProgramId #[mint] ByteArray.empty
-  #[{ label := "InitializeMint2", input := inInit },
+  -- Serialized account data starts after: count(8) + flags(4) + pad(4) + key(32) + owner(32)
+  -- + lamports(8) + data_len(8) = 96. SPL `Mint` = COption<Pubkey>(36) | supply u64 | decimals u8
+  -- | is_initialized bool | COption<Pubkey> freeze_authority(36).
+  let checkMint (buf : ByteArray) : Except String String := do
+    let d := buf.extract 96 (96 + 82)
+    if d.size != 82 then throw "mint data truncated"
+    let tag := d.get! 0
+    let authOk := (List.range 32).all fun i => d.get! (4 + i) == 0x22
+    let supply := readU64LE d 36
+    let decimals := d.get! 44
+    let init := d.get! 45
+    let freezeTag := d.get! 46
+    if tag == 1 && authOk && supply == 0 && decimals == 6 && init == 1 && freezeTag == 0 then
+      pure "mint state decoded: authority=Some(0x22..22), supply=0, decimals=6, is_initialized=1, freeze=None"
+    else
+      throw s!"unexpected mint state tag={tag} authOk={authOk} supply={supply} decimals={decimals} init={init} freeze={freezeTag}"
+  #[{ label := "InitializeMint2", input := inInit, check? := some checkMint },
     { label := "empty-ix", input := inEmpty }]
 
 /-- Generic scenarios for programs without a known instruction encoding. -/
@@ -347,7 +365,13 @@ def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (
      optVm.mem.heap.data != refVm.mem.heap.data then
     throw <| IO.userError s!"{name}/{sc.label}: optimizeSbpf IR diverged from Sbpf.runFuel"
   let cuUsed := (cuLimit - refVm.cu).toInt.toNat
-  let refLine := s!"exit={repr refCode}, r0=0x{String.ofList (Nat.toDigits 16 (refVm.getReg 0).toNat)}, CU used={cuUsed}, ref-interp {fixed3 refNs 1000} us"
+  let semNote ← match sc.check? with
+    | none => pure ""
+    | some chk =>
+      match chk refVm.mem.input.data with
+      | .ok note => pure s!"; {note}"
+      | .error e => throw <| IO.userError s!"{name}/{sc.label}: semantic check failed: {e}"
+  let refLine := s!"exit={repr refCode}, r0=0x{String.ofList (Nat.toDigits 16 (refVm.getReg 0).toNat)}, CU used={cuUsed}, ref-interp {fixed3 refNs 1000} us{semNote}"
   match nativeCode? with
   | none => return s!"{name}/{sc.label}: {refLine}; IR interp bit-exact (no native backend on this host)"
   | some (bName, codeSbpf, codeIr) =>

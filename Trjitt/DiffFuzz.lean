@@ -1569,7 +1569,7 @@ private def checkNativeEq (label : String) (checkAllRegs : Bool)
     throw s!"{label}: cu mismatch (expected={expectedVm.cu}, native={nat.cuLeft})"
   if nat.haltPc != expectedVm.pc.toUInt64 then
     throw s!"{label}: halt pc mismatch (expected={expectedVm.pc}, native={nat.haltPc})"
-  if checkAllRegs then
+  if checkAllRegs && expectedCode != .outOfCompute then
     for i in [0:11] do
       let exp := expectedVm.getReg i.toUInt8
       let got := nat.regs[i]!

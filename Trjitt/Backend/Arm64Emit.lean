@@ -90,6 +90,7 @@ structure EmitEnv where
   helperWinExtStore : UInt32 := 0
   useWinExt         : Bool := false
   useIndexedWin     : Bool := false
+  isInvalidCallImm  : UInt32 → Bool := fun _ => false
 
 /-- Compute guest jump target PC `((pc : Int) + 1 + off.toInt).toNat`. -/
 @[inline] def jumpPcOf (pc : Nat) (off : Int16) : Nat :=
@@ -301,7 +302,7 @@ def emitCalleeRetHelperToBuf (b : CodeBuf) : CodeBuf :=
 /-- Exact closed-form word count for `emitOpToBuf` covering ALL 30 `IrOpView` constructors. -/
 def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
   match op with
-  | .empty => 0
+  | .empty => 1
   | .nop _ => 0
   | .alu64Imm aop _ imm => measureAlu64ImmWords env.ver aop imm
   | .alu64Reg aop dst src => measureAlu64RegWords aop dst src
@@ -325,8 +326,9 @@ def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
   | .jcc32Reg cond _ _ off =>
     let near := env.isNearBlock (env.pcToBlockId (jumpPcOf pc off))
     measureCmp32FlagsWords cond false 0 + measureBcondWords near
-  | .callImm _ =>
-    measureCallPushWords env.ver env.cfg + 2  -- `BL target` + `LDP x30, xzr, [SP], #16`
+  | .callImm targetPc =>
+    if env.isInvalidCallImm targetPc then 1
+    else measureCallPushWords env.ver env.cfg + 2  -- `BL target` + `LDP x30, xzr, [SP], #16`
   | .callSyscall shash =>
     -- `STP x30, xzr, [SP, #-16]!` + `movImm xTmp1, shash` + `BL helperSyscall` + `LDP x30, xzr` + `CBNZ`
     measureMovImm64Words shash.toUInt64 + 4
@@ -369,7 +371,7 @@ def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
 /-- Single-source ARMv8-A emitter for one `IrOpView` directly into `CodeBuf`. -/
 def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeBuf :=
   match op with
-  | .empty => b
+  | .empty => emitBToTarget b (env.invalidCallOf pc)
   | .nop _ => b
   | .alu64Imm aop dst imm =>
     emitAlu64ImmToBuf b env.ver aop dst imm (env.divZeroStubOf pc) (env.divOvfStubOf pc)
@@ -406,9 +408,12 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
     let (b1, armCond) := emitCmp32FlagsToBuf b cond (gprOf dst) false (gprOf src) 0
     emitBcondToTarget b1 armCond tgt near
   | .callImm targetPc =>
-    let b1 := emitCallPushToBuf b env.ver env.cfg (env.callDepthStubOf pc)
-    let b2 := emitBlToTarget b1 (env.pcToBlockId targetPc.toNat)
-    b2.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    if env.isInvalidCallImm targetPc then
+      emitBToTarget b (env.invalidCallOf pc)
+    else
+      let b1 := emitCallPushToBuf b env.ver env.cfg (env.callDepthStubOf pc)
+      let b2 := emitBlToTarget b1 (env.pcToBlockId targetPc.toNat)
+      b2.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
   | .callSyscall shash =>
     let b1 := b.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))
     let b2 := emitMovImm64ToBuf b1 xTmp1 shash.toUInt64
@@ -488,7 +493,8 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
   · simp; omega
   · simp; omega
   · simp; omega
-  · simp; omega
+  · rename_i targetPc
+    cases env.isInvalidCallImm targetPc <;> simp <;> omega
   · simp [measureBcondWords]; omega
   · by_cases hmd : (if env.cfg.maxCallDepth == 0 then 0 else env.cfg.maxCallDepth - 1) < 4096
     · simp only [hmd, ↓reduceIte]; simp [measureBcondWords]; omega
@@ -1054,8 +1060,8 @@ def emitFaultStubToBuf (b : CodeBuf) (env : EmitEnv)
   | .executionOverrun => emitBToTarget b2 env.epOverrun
   | .ok => emitBToTarget b2 env.epOk
 
-/-- Check whether raw slots `[startPc, endPc)` are pure single-slot non-trapping ops (so `ColdOocBlockDesc`
-    computes `halt_pc = startPc + max(0, xCu)` in 8 words with ZERO duplicated instructions!). -/
+/-- Check whether optimized `ir.slots` in `[startPc, endPc)` are pure single-slot 1-CU non-trapping ops
+    (so `ColdOocBlockDesc` computes `halt_pc = startPc + max(0, xCu)` in 8 words with ZERO duplicated instructions!). -/
 def isPureSingleSlotBlock (ir : PackedIrProg) (startPc endPc : Nat) : Bool :=
   let rec go (pc : Nat) (fuel : Nat) : Bool :=
     match fuel with
@@ -1063,24 +1069,101 @@ def isPureSingleSlotBlock (ir : PackedIrProg) (startPc endPc : Nat) : Bool :=
     | fuel' + 1 =>
       if pc ≥ endPc then true
       else
-        match decodeAt ir.version ir.rawText pc with
-        | .error _ => false
-        | .ok insn =>
-          let isLast := pc + 1 == endPc
-          match insn with
-          | .alu64Imm op _ _ | .alu64Reg op _ _ | .alu32Imm op _ _ | .alu32Reg op _ _ =>
-            match op with
-            | .div | .mod | .sdiv | .smod => false
-            | _ => go (pc + 1) fuel'
-          | .endian _ _ => go (pc + 1) fuel'
-          | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _
-          | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ | .exit =>
-            isLast
-          | _ => false
+        let isLast := pc + 1 == endPc
+        match ir.getSlot pc with
+        | .nop c => c ≤ 1 && go (pc + 1) fuel'
+        | .checkedWindow .. | .frameBump .. | .endian _ _ | .fastFrameLoad .. => go (pc + 1) fuel'
+        | .alu64Imm op _ _ | .alu64Reg op _ _ | .alu32Imm op _ _ | .alu32Reg op _ _ =>
+          match op with
+          | .div | .mod | .sdiv | .smod => false
+          | _ => go (pc + 1) fuel'
+        | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _
+        | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ | .exit =>
+          isLast
+        | _ => false
   go startPc (endPc - startPc)
 
+/-- Emit one cold slow-path `IrOpView` without touching uninitialized `xWin0`/`xWin1` (full `Int32` offsets). -/
+private def emitColdSlowOpToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeBuf :=
+  let emitAvTrap (bIn : CodeBuf) (haltPc : Nat) (fk faultLen : UInt32) : CodeBuf :=
+    let b1 := (emitMovImm64ToBuf bIn xTmp1 (UInt64.ofNat haltPc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+    let b2 := b1.emitArm64Word (encodeStr64 xTmp3 xCtx 31#12)
+    let b3 := (b2.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 faultLen.toNat) 0#2))
+                |>.emitArm64Word (encodeStr32 xTmp1 xCtx 64#12)
+    let b4 := (b3.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 fk.toNat) 0#2))
+                |>.emitArm64Word (encodeStr32 xTmp1 xCtx 65#12)
+    emitBToTarget b4 env.epAv
+  let emitSlowLoad32 (bIn : CodeBuf) (haltPc : Nat) (w : MemWidth) (dst base : Reg) (off32 : Int32) : CodeBuf :=
+    let trapW := measureMovImm64Words (UInt64.ofNat haltPc) + 7
+    let b1 := emitAddImm64DeltaToBuf bIn xTmp1 (gprOf base) off32
+    let b2 := b1.emitArm64Word (encodeMovz64 xTmp2 (BitVec.ofNat 16 w.bytes.toNat) 0#2)
+    let b3 := b2.emitArm64Word (encodeStp64Pre 30#5 xTmp1 31#5 (BitVec.ofInt 7 (-2)))
+    let b4 := emitBlToTarget b3 env.helperLoadSlow
+    let b5 := b4.emitArm64Word (encodeLdp64Post 30#5 xTmp3 31#5 2#7)
+    let b6 := b5.emitArm64Word (encodeCbnz64 xTmp1 (BitVec.ofInt 19 (Int.ofNat (trapW + 1))))
+    let b7 := emitAvTrap b6 haltPc faultKindLoadAv w.bytes.toUInt32
+    b7.emitArm64Word (encodeLoadWidth w (gprOf dst) xTmp1 0#12)
+  let emitSlowStoreReg32 (bIn : CodeBuf) (haltPc : Nat) (w : MemWidth) (base src : Reg) (off32 : Int32) : CodeBuf :=
+    let trapW := measureMovImm64Words (UInt64.ofNat haltPc) + 7
+    let b1 := emitAddImm64DeltaToBuf bIn xTmp1 (gprOf base) off32
+    let b2 := b1.emitArm64Word (encodeMovz64 xTmp2 (BitVec.ofNat 16 w.bytes.toNat) 0#2)
+    let b3 := b2.emitArm64Word (encodeStp64Pre 30#5 xTmp1 31#5 (BitVec.ofInt 7 (-2)))
+    let b4 := emitBlToTarget b3 env.helperStoreSlow
+    let b5 := b4.emitArm64Word (encodeLdp64Post 30#5 xTmp3 31#5 2#7)
+    let b6 := b5.emitArm64Word (encodeCbnz64 xTmp1 (BitVec.ofInt 19 (Int.ofNat (trapW + 1))))
+    let b7 := emitAvTrap b6 haltPc faultKindStoreAv w.bytes.toUInt32
+    b7.emitArm64Word (encodeStoreWidth w (gprOf src) xTmp1 0#12)
+  let emitSlowStoreImm32 (bIn : CodeBuf) (haltPc : Nat) (w : MemWidth) (base : Reg) (off32 imm : Int32) : CodeBuf :=
+    let trapW := measureMovImm64Words (UInt64.ofNat haltPc) + 7
+    let b1 := emitAddImm64DeltaToBuf bIn xTmp1 (gprOf base) off32
+    let b2 := b1.emitArm64Word (encodeMovz64 xTmp2 (BitVec.ofNat 16 w.bytes.toNat) 0#2)
+    let b3 := b2.emitArm64Word (encodeStp64Pre 30#5 xTmp1 31#5 (BitVec.ofInt 7 (-2)))
+    let b4 := emitBlToTarget b3 env.helperStoreSlow
+    let b5 := b4.emitArm64Word (encodeLdp64Post 30#5 xTmp3 31#5 2#7)
+    let b6 := b5.emitArm64Word (encodeCbnz64 xTmp1 (BitVec.ofInt 19 (Int.ofNat (trapW + 1))))
+    let b7 := emitAvTrap b6 haltPc faultKindStoreAv w.bytes.toUInt32
+    if imm == 0 then b7.emitArm64Word (encodeStoreWidth w 31#5 xTmp1 0#12)
+    else
+      let b8 := emitMovImm64ToBuf b7 xTmp2 (sext32To64 imm)
+      b8.emitArm64Word (encodeStoreWidth w xTmp2 xTmp1 0#12)
+  match op with
+  | .empty =>
+    let b1 := (emitMovImm64ToBuf b xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+    let b2 := (b1.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 faultKindUnsupported.toNat) 0#2))
+                |>.emitArm64Word (encodeStr32 xTmp1 xCtx 65#12)
+    emitBToTarget b2 env.epInvalidCall
+  | .callImm targetPc =>
+    if targetPc.toNat ≥ ir.numSlots || ir.getSlot targetPc.toNat == .empty then
+      let b1 := (emitMovImm64ToBuf b xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+      let b2 := (b1.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 faultKindUnsupported.toNat) 0#2))
+                  |>.emitArm64Word (encodeStr32 xTmp1 xCtx 65#12)
+      emitBToTarget b2 env.epInvalidCall
+    else emitOpToBuf b env pc op
+  | .fastWinLoad _ w dst base origOff _ => emitSlowLoad32 b pc w dst base (Int32.ofInt origOff.toInt)
+  | .fastWinStoreReg _ w base src origOff _ => emitSlowStoreReg32 b pc w base src (Int32.ofInt origOff.toInt)
+  | .fastWinStoreImm _ w base origOff _ imm => emitSlowStoreImm32 b pc w base (Int32.ofInt origOff.toInt) imm
+  | .fastFrameLoad w dst off => emitSlowLoad32 b pc w dst 10 (Int32.ofInt off.toInt)
+  | .fastFrameStoreReg w src off => emitSlowStoreReg32 b pc w 10 src (Int32.ofInt off.toInt)
+  | .fastFrameStoreImm w off imm => emitSlowStoreImm32 b pc w 10 (Int32.ofInt off.toInt) imm
+  | .ldx w dst src off => emitSlowLoad32 b pc w dst src (Int32.ofInt off.toInt)
+  | .stx w dst src off => emitSlowStoreReg32 b pc w dst src (Int32.ofInt off.toInt)
+  | .stImm w dst off imm => emitSlowStoreImm32 b pc w dst (Int32.ofInt off.toInt) imm
+  | .macroOp .winLoadPair64 2 _ _ _ r1 r2 _ _ _ =>
+    match ir.getSlot (pc + 1) with
+    | .fastWinLoad _ .b8 _ base origOff2 _ =>
+      let b1 := emitSlowLoad32 b pc .b8 r1 base (Int32.ofInt (origOff2.toInt - 8))
+      emitSlowLoad32 b1 (pc + 1) .b8 r2 base (Int32.ofInt origOff2.toInt)
+    | _ => emitAvTrap b pc faultKindLoadAv 8
+  | .macroOp .winStorePair64 2 _ _ _ r1 r2 _ _ _ =>
+    match ir.getSlot (pc + 1) with
+    | .fastWinStoreReg _ .b8 base _ origOff2 _ =>
+      let b1 := emitSlowStoreReg32 b pc .b8 base r1 (Int32.ofInt (origOff2.toInt - 8))
+      emitSlowStoreReg32 b1 (pc + 1) .b8 base r2 (Int32.ofInt origOff2.toInt)
+    | _ => emitAvTrap b pc faultKindStoreAv 8
+  | _ => emitOpToBuf b env pc op
+
 /-- Emit compact cold out-of-compute handler for `ColdOocBlockDesc` (ZERO basic-block duplication for
-    `blockMaxCu ≤ 1` and all pure blocks; exact raw-slot replay only for side-effecting multi-op blocks). -/
+    `blockMaxCu ≤ 1` and all pure blocks; exact `ir.getSlot` replay only for side-effecting multi-op blocks). -/
 def emitColdOocBlockToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
     (desc : ColdOocBlockDesc) : CodeBuf :=
   let startPc := desc.startPc.toNat
@@ -1108,7 +1191,7 @@ def emitColdOocBlockToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
     let b6 := b5.emitArm64Word (encodeCsel64 xCu 31#5 xCu Cond.gt)
     emitBToTarget b6 env.epOoc
   else
-    -- Side-effecting multi-op block: replay raw sBPF slots `[startPc, endPc)` checking `xCu ≤ 0` before each!
+    -- Side-effecting multi-op block: replay `ir.getSlot pc` across `[startPc, endPc)` checking `xCu ≤ 0` before each!
     let rec replay (bCur : CodeBuf) (pc : Nat) (fuel : Nat) : CodeBuf :=
       match fuel with
       | 0 => emitBToTarget bCur env.epOoc
@@ -1118,24 +1201,27 @@ def emitColdOocBlockToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
           let b2 := b1.emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
           emitBToTarget b2 env.epOoc
         else
-          -- Check `xCu ≤ 0` -> OOC at `pc`!
           let haltW := measureMovImm64Words (UInt64.ofNat pc) + 2
           let b1 := bCur.emitArm64Word (encodeCmpImm64 xCu 0#12)
           let b2 := b1.emitArm64Word (encodeBcond Cond.gt (BitVec.ofInt 19 (Int.ofNat (haltW + 1))))
           let b3 := (emitMovImm64ToBuf b2 xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
           let b4 := emitBToTarget b3 env.epOoc
           let b5 := b4.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
-          match decodeAt ir.version ir.rawText pc with
-          | .error _ =>
-            let bf := (emitMovImm64ToBuf b5 xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
-            emitBToTarget bf env.epInvalidCall
-          | .ok insn =>
-            let op := IrOpView.ofInsn insn
-            let b6 := emitOpToBuf b5 env pc op
-            replay b6 (pc + insn.slots) fuel'
+          let op := ir.getSlot pc
+          if op == .empty then
+            emitColdSlowOpToBuf b5 ir env pc .empty
+          else if op.maxCu ≤ 1 then
+            let b6 := emitColdSlowOpToBuf b5 ir env pc op
+            replay b6 (pc + opSlotStride op) fuel'
+          else
+            match decodeAt ir.version ir.rawText pc with
+            | .error _ => emitColdSlowOpToBuf b5 ir env pc .empty
+            | .ok insn =>
+              let b6 := emitColdSlowOpToBuf b5 ir env pc (IrOpView.ofInsn insn)
+              replay b6 (pc + insn.slots) fuel'
     replay b0 startPc (endPc - startPc + 1)
 
-/-- Emit cold deopt slice when a `WindowGuardPlan` misses (executes original raw slots `[startPc, endPc)`
+/-- Emit cold deopt slice when a `WindowGuardPlan` misses (executes optimized `ir.getSlot pc` across `[startPc, endPc)`
     via slow-path memory helpers, then jumps to the next slice / fallthrough!). -/
 def emitColdDeoptSliceToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
     (sl : MachSlice) (resumeTarget : UInt32) : CodeBuf :=
@@ -1146,13 +1232,9 @@ def emitColdDeoptSliceToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
       if pc ≥ sl.endPc.toNat then
         emitBToTarget bCur resumeTarget
       else
-        match decodeAt ir.version ir.rawText pc with
-        | .error _ =>
-          let bf := (emitMovImm64ToBuf bCur xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
-          emitBToTarget bf env.epInvalidCall
-        | .ok insn =>
-          let b1 := emitOpToBuf bCur env pc (IrOpView.ofInsn insn)
-          go b1 (pc + insn.slots) fuel'
+        let op := ir.getSlot pc
+        let b1 := emitColdSlowOpToBuf bCur ir env pc op
+        go b1 (pc + opSlotStride op) fuel'
   go b sl.startPc.toNat (sl.endPc.toNat - sl.startPc.toNat + 1)
 
 /-! ## 5. Single-Pass `applyArm64Fixups` & `<= 640 KiB` Island Compilation Driver -/
@@ -1384,6 +1466,7 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
     syscallAbortOf := fun _ => epSyscallAbortId, coldDeoptOf := fun _ => epOverrunId
     helperWinExtLoad := helperWinExtLoadId, helperWinExtStore := helperWinExtStoreId
     useWinExt := true, useIndexedWin := true
+    isInvalidCallImm := fun tgt => tgt.toNat ≥ nSlots || ir.getSlot tgt.toNat == .empty
   }
   let (islands, blkToIsland) := partitionIslands ir plan baseEnv
   -- Index `coldOocDescs` by `blockId` for O(1) lookup
@@ -1549,11 +1632,17 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
                 islandFaultStubs := islandFaultStubs.push
                   { targetId := t, haltPc := curPc, cuRefund, exitCode := .accessViolation,
                     faultKind := faultKindStoreAv, faultLen := w.bytes.toUInt32 }
-              | .callImm _ =>
-                let (t, to') := allocTarget targetOffs; targetOffs := to'; cdTgt := t
-                islandFaultStubs := islandFaultStubs.push
-                  { targetId := t, haltPc := curPc, cuRefund, exitCode := .callDepthExceeded,
-                    faultKind := 0, faultLen := 0 }
+              | .callImm targetPc =>
+                if baseEnv.isInvalidCallImm targetPc then
+                  let (t, to') := allocTarget targetOffs; targetOffs := to'; icTgt := t
+                  islandFaultStubs := islandFaultStubs.push
+                    { targetId := t, haltPc := curPc, cuRefund, exitCode := .invalidCallTarget,
+                      faultKind := faultKindUnsupported, faultLen := 0 }
+                else
+                  let (t, to') := allocTarget targetOffs; targetOffs := to'; cdTgt := t
+                  islandFaultStubs := islandFaultStubs.push
+                    { targetId := t, haltPc := curPc, cuRefund, exitCode := .callDepthExceeded,
+                      faultKind := 0, faultLen := 0 }
               | .callReg _ =>
                 let (t1, to1') := allocTarget targetOffs; targetOffs := to1'; cdTgt := t1
                 let (t2, to2') := allocTarget targetOffs; targetOffs := to2'; icTgt := t2
@@ -1568,6 +1657,11 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
                 islandFaultStubs := islandFaultStubs.push
                   { targetId := t, haltPc := curPc, cuRefund, exitCode := .syscallAbort,
                     faultKind := 0, faultLen := 0 }
+              | .empty =>
+                let (t, to') := allocTarget targetOffs; targetOffs := to'; icTgt := t
+                islandFaultStubs := islandFaultStubs.push
+                  { targetId := t, haltPc := curPc, cuRefund, exitCode := .invalidCallTarget,
+                    faultKind := faultKindUnsupported, faultLen := 0 }
               | _ => pure ()
               let opEnv : EmitEnv := {
                 baseEnv with
@@ -1684,6 +1778,10 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
     targetOffs := targetOffs.set! epInvalidCallId.toNat buf.bytes.size.toUInt32
     buf := emitEpEntry buf .invalidCallTarget
     targetOffs := targetOffs.set! epOverrunId.toNat buf.bytes.size.toUInt32
+    buf := (emitMovImm64ToBuf buf xTmp1 (UInt64.ofNat nSlots)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+    buf := buf.emitArm64Word (encodeCmpImm64 xCu 0#12)
+    buf := emitBcondToTarget buf Cond.le epOocId true
+    buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
     buf := emitEpEntry buf .executionOverrun
     -- `epSyscallAbort`: `ctx->exit_code` already set by syscall callback -> jump straight to `epCommon`
     targetOffs := targetOffs.set! epSyscallAbortId.toNat buf.bytes.size.toUInt32

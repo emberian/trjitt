@@ -206,7 +206,7 @@ static void test_abi_version_parse_and_verify(void) {
     printf("[cabi 3/10] lean_svm_jit_verify_sbpf PASS\n");
 
     /* 4. lean_svm_jit_compile_block */
-    uint8_t code_buf[4096];
+    uint8_t code_buf[16384];
     int64_t nbytes = lean_svm_jit_compile_block((const uint8_t *)simple, sizeof(simple),
                                                 0ULL, 3U, code_buf, sizeof(code_buf));
     CHECK(nbytes > 0 && nbytes <= (int64_t)sizeof(code_buf), "compile_block emitted valid bytes");

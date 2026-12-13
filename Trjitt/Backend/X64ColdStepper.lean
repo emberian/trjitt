@@ -473,6 +473,8 @@ private def emitX64ColdAlu32Cases (st : CodeBuf × Array UInt32)
 private def emitX64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
     (lblLoop lblStoreNext1 lblNext1 lblTrapAvLoad lblTrapAvStore translateLoad translateStore : UInt32) :
     CodeBuf × Array UInt32 :=
+  -- Architectural 1-CU no-op (`0x1E`: `.nop 1` / `.checkedWindow`, `curPc += 1`)
+  let st := emitX64ColdCase st coldOpcNop (fun b => b) lblNext1
   -- LDDW (`0x31`): read next 8-byte `imm64` from `[rdi]`, `rdi += 8`, `ctx.regs[dst] := imm64`, `curPc += 2`
   let st := emitX64ColdCase st coldOpcLddw (fun b =>
     let b := emitMov64rm b r12 rdi 0
@@ -518,7 +520,23 @@ private def emitX64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
       let b := emitMov64rr b rdx rax
       let b := emitMov32ri b rcx w.bytes.toUInt32
       let b := emitMov32ri b r14 w.bytes.toUInt32
+      -- In `DEOPT` mode (`r8 > 1`), temporarily restore `r9` (`refundRem`) onto `r15` so
+      -- `EXT_REGION_COW` `syscall_trampoline` inside `translateStore` observes exact guest `ctx.cu`.
+      let b := emitAlu64ri32 b .cmp r8 1
+      let jbePreOff := b.bytes.size
+      let b := emitJccRel8 b .be 0
+      let b := emitAlu64rr b .add x64Cu r9
+      let afterPreOff := b.bytes.size
+      let preDelta : Int := (afterPreOff : Int) - ((jbePreOff + 2 : Nat) : Int)
+      let b := b.withBytes fun bytes => bytes.set! (jbePreOff + 1) (Int8.ofInt preDelta).toUInt8
       let b := emitCallFixup b translateStore
+      let b := emitAlu64ri32 b .cmp r8 1
+      let jbePostOff := b.bytes.size
+      let b := emitJccRel8 b .be 0
+      let b := emitAlu64rr b .sub x64Cu r9
+      let afterPostOff := b.bytes.size
+      let postDelta : Int := (afterPostOff : Int) - ((jbePostOff + 2 : Nat) : Int)
+      let b := b.withBytes fun bytes => bytes.set! (jbePostOff + 1) (Int8.ofInt postDelta).toUInt8
       let b := emitTest64rr b rax rax
       let b := emitJccFixup b .e lblTrapAvStore
       match w with

@@ -72,6 +72,7 @@ abbrev coldOpcCallImm     : UInt8 := 0x1A  -- `imm` = `targetPc : u32`
 abbrev coldOpcCallSys     : UInt8 := 0x1B  -- `imm` = `syscallHash : u32`
 abbrev coldOpcCallReg     : UInt8 := 0x1C  -- `dst` = guest register holding target vaddr
 abbrev coldOpcExit        : UInt8 := 0x1D  -- callee return if `call_depth > 0`, else top-level `.ok` at `curPc`
+abbrev coldOpcNop         : UInt8 := 0x1E  -- 1-CU architectural no-op (`.nop 1` / `.checkedWindow`), `curPc += 1`
 
 /-- Canonical 4-bit `JmpCond` tag (`0 .. 10`) packed into `ColdOp64` `JCC64`/`JCC32` words. -/
 @[inline] def coldJmpCondCode : JmpCond → UInt8
@@ -316,11 +317,82 @@ def encodeColdMidInsn (ver : Version) (numSlots : Nat) (isEmptySlot : Nat → Bo
 
 /-! ## 3. Exact Eligibility Checks & Pool Appenders for OOC Blocks and Deopt Slices -/
 
-/-- Check whether raw slots `[startPc, endPc)` form a linear block of `blockMaxCu` instructions
-    where every instruction strictly before the final instruction is straight-line (`encodeColdInsn`
-    succeeds). Whenever `old_cu < blockMaxCu`, the final instruction ALWAYS sees `cu ≤ 0` and
-    halts with `outOfCompute`, so the shared cold bytecode stepper is 100% exact with ZERO native
-    block duplication! -/
+/-- Encode one straight-line optimized `IrOpView` at `ir.getSlot pc` into `(slotStride, coldWords?)`
+    for `coldOoc` (`allowPair := false`, strictly 1-CU ops) and `coldDeopt` (`allowPair := true`,
+    un-windowing `.fastWin*`, `.fastFrame*`, `.frameBump`, `.checkedWindow`, `.nop 1`, and 2-slot
+    `.winLoadPair64`/`.winStorePair64` directly over `ir.slots` — never reading dead `ir.rawText`!). -/
+def decodeColdIrSlot (ir : PackedIrProg) (pc : Nat) (allowPair : Bool) :
+    Except Unit (Nat × Option (UInt64 × Option UInt64)) :=
+  if pc ≥ ir.numSlots then .error ()
+  else
+    let op := ir.getSlot pc
+    let stride := op.slotStride
+    match op with
+    | .empty => .error ()
+    | .alu64Imm aop dst imm => .ok (stride, encodeColdInsn ir.version (.alu64Imm aop dst imm))
+    | .alu64Reg aop dst src => .ok (stride, encodeColdInsn ir.version (.alu64Reg aop dst src))
+    | .alu32Imm aop dst imm => .ok (stride, encodeColdInsn ir.version (.alu32Imm aop dst imm))
+    | .alu32Reg aop dst src => .ok (stride, encodeColdInsn ir.version (.alu32Reg aop dst src))
+    | .lddw dst imm64 => .ok (stride, encodeColdInsn ir.version (.lddw dst imm64))
+    | .endian k dst => .ok (stride, encodeColdInsn ir.version (.endian k dst))
+    | .ldx w dst src off => .ok (stride, encodeColdInsn ir.version (.ldx w dst src off))
+    | .stx w dst src off => .ok (stride, encodeColdInsn ir.version (.stx w dst src off))
+    | .stImm w dst off imm => .ok (stride, encodeColdInsn ir.version (.stImm w dst off imm))
+    | .nop c =>
+      .ok (stride, if c ≤ 1 then some (packColdWord coldOpcNop 0 0 0 0, none) else none)
+    | .checkedWindow .. =>
+      .ok (stride, some (packColdWord coldOpcNop 0 0 0 0, none))
+    | .frameBump delta =>
+      .ok (stride, some (packColdWord coldOpcAdd64 10 0 0 delta.toUInt32, none))
+    | .fastFrameLoad w dst off =>
+      .ok (stride, encodeColdInsn ir.version (.ldx w dst 10 off))
+    | .fastFrameStoreReg w src off =>
+      .ok (stride, encodeColdInsn ir.version (.stx w 10 src off))
+    | .fastFrameStoreImm w off imm =>
+      .ok (stride, encodeColdInsn ir.version (.stImm w 10 off imm))
+    | .fastWinLoad _ w dst base origOff _ =>
+      let o16 := Int16.ofInt origOff.toInt
+      .ok (stride, if o16.toInt == origOff.toInt then encodeColdInsn ir.version (.ldx w dst base o16) else none)
+    | .fastWinStoreReg _ w base src origOff _ =>
+      let o16 := Int16.ofInt origOff.toInt
+      .ok (stride, if o16.toInt == origOff.toInt then encodeColdInsn ir.version (.stx w base src o16) else none)
+    | .fastWinStoreImm _ w base origOff _ imm =>
+      let o16 := Int16.ofInt origOff.toInt
+      .ok (stride, if o16.toInt == origOff.toInt then encodeColdInsn ir.version (.stImm w base o16 imm) else none)
+    | .macroOp .winLoadPair64 2 _ _ _ r1 r2 _ _ _ =>
+      if !allowPair then .ok (stride, none)
+      else
+        match ir.getSlot (pc + 1) with
+        | .fastWinLoad _ .b8 _ base origOff2 _ =>
+          let o1 := origOff2.toInt - 8
+          let o2 := origOff2.toInt
+          let s1 := Int16.ofInt o1
+          let s2 := Int16.ofInt o2
+          if s1.toInt == o1 && s2.toInt == o2 then
+            .ok (stride, some (packColdWord (coldOpcLdx8 ||| coldFlagReg) r1 base s1 0,
+                               some (packColdWord (coldOpcLdx8 ||| coldFlagReg) r2 base s2 0)))
+          else .ok (stride, none)
+        | _ => .ok (stride, none)
+    | .macroOp .winStorePair64 2 _ _ _ r1 r2 _ _ _ =>
+      if !allowPair then .ok (stride, none)
+      else
+        match ir.getSlot (pc + 1) with
+        | .fastWinStoreReg _ .b8 base _ origOff2 _ =>
+          let o1 := origOff2.toInt - 8
+          let o2 := origOff2.toInt
+          let s1 := Int16.ofInt o1
+          let s2 := Int16.ofInt o2
+          if s1.toInt == o1 && s2.toInt == o2 then
+            .ok (stride, some (packColdWord (coldOpcSt8 ||| coldFlagReg) base r1 s1 0,
+                               some (packColdWord (coldOpcSt8 ||| coldFlagReg) base r2 s2 0)))
+          else .ok (stride, none)
+        | _ => .ok (stride, none)
+    | _ => .ok (stride, none)
+
+/-- Check whether `ir.slots` in `[startPc, endPc)` form a linear block of `blockMaxCu` 1-CU ops
+    where every op strictly before the final op is straight-line (`decodeColdIrSlot` succeeds).
+    Whenever `old_cu < blockMaxCu`, the final op ALWAYS sees `cu ≤ 0` and halts with `outOfCompute`,
+    so the shared cold bytecode stepper is 100% exact with ZERO native block duplication! -/
 def canUseColdLinearOoc (ir : PackedIrProg) (startPc endPc blockMaxCu : Nat) : Bool :=
   if blockMaxCu ≤ 1 || startPc ≥ endPc then false
   else
@@ -330,21 +402,21 @@ def canUseColdLinearOoc (ir : PackedIrProg) (startPc endPc blockMaxCu : Nat) : B
       | fuel' + 1 =>
         if pc ≥ endPc then pc == endPc && cnt == blockMaxCu
         else
-          match decodeAt ir.version ir.rawText pc with
+          match decodeColdIrSlot ir pc false with
           | .error _ => false
-          | .ok insn =>
-            let nextPc := pc + insn.slots
+          | .ok p =>
+            let nextPc := pc + p.1
             if nextPc > endPc then false
             else if nextPc == endPc then
-              -- Final instruction of block: never reached with `cu > 0` in OOC mode!
-              cnt + 1 == blockMaxCu
+              -- Final 1-CU op of block: never reached with `cu > 0` in OOC mode!
+              (ir.getSlot pc).maxCu == 1 && cnt + 1 == blockMaxCu
             else
-              match encodeColdInsn ir.version insn with
+              match p.2 with
               | some _ => go nextPc (cnt + 1) fuel'
               | none => false
     go startPc 0 (endPc - startPc + 1)
 
-/-- Append canonical `ColdOp64` words for all instructions strictly before the final instruction
+/-- Append canonical `ColdOp64` words for all ops in `ir.slots` strictly before the final op
     of `[startPc, endPc)`, followed by a terminating `0` (`END`) word. -/
 def appendColdOocPool (pool : ByteArray) (ir : PackedIrProg) (startPc endPc : Nat) : ByteArray :=
   let rec go (acc : ByteArray) (pc fuel : Nat) : ByteArray :=
@@ -353,23 +425,23 @@ def appendColdOocPool (pool : ByteArray) (ir : PackedIrProg) (startPc endPc : Na
     | fuel' + 1 =>
       if pc ≥ endPc then pushU64LE acc 0
       else
-        match decodeAt ir.version ir.rawText pc with
+        match decodeColdIrSlot ir pc false with
         | .error _ => pushU64LE acc 0
-        | .ok insn =>
-          let nextPc := pc + insn.slots
+        | .ok p =>
+          let nextPc := pc + p.1
           if nextPc ≥ endPc then
-            -- Do not emit final instruction (guaranteed OOC before execution).
+            -- Do not emit final op (guaranteed OOC before execution).
             pushU64LE acc 0
           else
-            match encodeColdInsn ir.version insn with
+            match p.2 with
             | some (w0, none) => go (pushU64LE acc w0) nextPc fuel'
             | some (w0, some imm64) => go (pushU64LE (pushU64LE acc w0) imm64) nextPc fuel'
             | none => pushU64LE acc 0
   go pool startPc (endPc - startPc + 1)
 
-/-- Check whether every raw instruction in `[startPc, endPc)` is straight-line (`encodeColdInsn`
-    succeeds) AND the slice contains no multi-CU branch macro whose raw instruction count could
-    differ from `sliceCu`, so the shared cold bytecode stepper executes the deopt slice identically. -/
+/-- Check whether every optimized op in `ir.slots` across `[startPc, endPc)` is straight-line
+    (`decodeColdIrSlot ir pc true` succeeds), so the shared cold bytecode stepper executes the
+    deopt slice identically to `PackedSem.stepPackedIr`. -/
 def canUseColdLinearDeopt (ir : PackedIrProg) (startPc endPc : Nat) : Bool :=
   if startPc ≥ endPc then false
   else
@@ -379,19 +451,19 @@ def canUseColdLinearDeopt (ir : PackedIrProg) (startPc endPc : Nat) : Bool :=
       | fuel' + 1 =>
         if pc ≥ endPc then pc == endPc
         else
-          match decodeAt ir.version ir.rawText pc with
+          match decodeColdIrSlot ir pc true with
           | .error _ => false
-          | .ok insn =>
-            let nextPc := pc + insn.slots
+          | .ok p =>
+            let nextPc := pc + p.1
             if nextPc > endPc then false
             else
-              match encodeColdInsn ir.version insn with
+              match p.2 with
               | some _ => go nextPc fuel'
               | none => false
     go startPc (endPc - startPc + 1)
 
-/-- Append canonical `ColdOp64` words for ALL raw instructions in `[startPc, endPc)`, followed
-    by a terminating `0` (`END`) word. -/
+/-- Append canonical `ColdOp64` words for ALL optimized ops in `ir.slots` across `[startPc, endPc)`,
+    followed by a terminating `0` (`END`) word. -/
 def appendColdDeoptPool (pool : ByteArray) (ir : PackedIrProg) (startPc endPc : Nat) : ByteArray :=
   let rec go (acc : ByteArray) (pc fuel : Nat) : ByteArray :=
     match fuel with
@@ -399,13 +471,13 @@ def appendColdDeoptPool (pool : ByteArray) (ir : PackedIrProg) (startPc endPc : 
     | fuel' + 1 =>
       if pc ≥ endPc then pushU64LE acc 0
       else
-        match decodeAt ir.version ir.rawText pc with
+        match decodeColdIrSlot ir pc true with
         | .error _ => pushU64LE acc 0
-        | .ok insn =>
-          let nextPc := pc + insn.slots
+        | .ok p =>
+          let nextPc := pc + p.1
           if nextPc > endPc then pushU64LE acc 0
           else
-            match encodeColdInsn ir.version insn with
+            match p.2 with
             | some (w0, none) => go (pushU64LE acc w0) nextPc fuel'
             | some (w0, some imm64) => go (pushU64LE (pushU64LE acc w0) imm64) nextPc fuel'
             | none => pushU64LE acc 0

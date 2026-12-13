@@ -140,8 +140,8 @@ def abiVersion (_unused : UInt32) : UInt64 :=
   cabiAbiVersionConst
 
 /-- `lean_svm_jit_parse_elf()` backing export.
-    Returns `#[status_u64, version, entry_pc, text_vaddr, text_off, text_len,
-               rodata_vaddr, rodata_off, rodata_len]`. -/
+    Returns `#[status_u64, version, text_off, text_len, rodata_off, rodata_len,
+               entry_pc, text_vaddr, rodata_vaddr]` matching `ffi/lean_svm_jit_cabi.c`. -/
 @[export trjitt_cabi_parse_elf]
 def parseElfCAbi (elf : ByteArray) : Array UInt64 :=
   match Trjitt.ElfReloc.loadRelocatedElf elf with
@@ -158,13 +158,13 @@ def parseElfCAbi (elf : ByteArray) : Array UInt64 :=
       | .ok _ =>
         #[0,
           versionToUInt64 ver,
-          rel.entryPc.toUInt64,
-          rel.textVaddr,
           rel.textFileOff.toUInt64,
           rel.text.size.toUInt64,
-          rel.rodataVaddr,
           rel.rodataFileOff.toUInt64,
-          rel.rodata.size.toUInt64]
+          rel.rodata.size.toUInt64,
+          rel.entryPc.toUInt64,
+          rel.textVaddr,
+          rel.rodataVaddr]
 
 /-- `lean_svm_jit_verify_sbpf()` backing export.
     Returns `0` on success, or negative `VerifyError` code cast to `UInt64`. -/

@@ -194,8 +194,8 @@ private def collectSliceOps (ir : PackedIrProg) :
       (pcs, cuBef, opCus, cuAcc)
 
 /-- Record compact `FaultDesc` entries for any trapping op at `pc` inside a block. -/
-private def appendOpFaultDescs (faults : Array FaultDesc) (pc blockMaxCu cuUsed : Nat)
-    (op : IrOpView) : Array FaultDesc :=
+private def appendOpFaultDescs (ir : PackedIrProg) (faults : Array FaultDesc)
+    (pc blockMaxCu cuUsed : Nat) (op : IrOpView) : Array FaultDesc :=
   let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
   let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
   let hpc := pc.toUInt32
@@ -220,11 +220,17 @@ private def appendOpFaultDescs (faults : Array FaultDesc) (pc blockMaxCu cuUsed 
       exitCode := ExitCode.accessViolation.toUInt32.toUInt8,
       auxInfo := w.bytes.toUInt8 ||| 0x80
     }
-  | .callImm _ =>
-    faults.push {
-      haltPc := hpc, cuRefund,
-      exitCode := ExitCode.callDepthExceeded.toUInt32.toUInt8, auxInfo := 0
-    }
+  | .callImm tgtPc =>
+    if tgtPc.toNat ≥ ir.numSlots || ir.getSlot tgtPc.toNat == .empty then
+      faults.push {
+        haltPc := hpc, cuRefund,
+        exitCode := ExitCode.invalidCallTarget.toUInt32.toUInt8, auxInfo := 0
+      }
+    else
+      faults.push {
+        haltPc := hpc, cuRefund,
+        exitCode := ExitCode.callDepthExceeded.toUInt32.toUInt8, auxInfo := 0
+      }
   | .callReg _ =>
     let f1 := faults.push {
       haltPc := hpc, cuRefund,
@@ -238,6 +244,11 @@ private def appendOpFaultDescs (faults : Array FaultDesc) (pc blockMaxCu cuUsed 
     faults.push {
       haltPc := hpc, cuRefund,
       exitCode := ExitCode.syscallAbort.toUInt32.toUInt8, auxInfo := 0
+    }
+  | .empty =>
+    faults.push {
+      haltPc := hpc, cuRefund,
+      exitCode := ExitCode.invalidCallTarget.toUInt32.toUInt8, auxInfo := 0
     }
   | _ => faults
 
@@ -280,7 +291,7 @@ private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
     for i in [0 : nOps] do
       let pc := pcs[i]!.toNat
       let cuUsed := cuBef[i]!.toNat + opCus[i]!.toNat
-      flts := appendOpFaultDescs flts pc blockMaxCu cuUsed (ir.getSlot pc)
+      flts := appendOpFaultDescs ir flts pc blockMaxCu cuUsed (ir.getSlot pc)
     let mut sls : Array MachSlice := #[]
     let mut deoptId := nextDeopt
     let mut i : Nat := 0

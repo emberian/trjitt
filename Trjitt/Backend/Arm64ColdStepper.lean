@@ -367,6 +367,8 @@ private def emitArm64ColdAlu32Cases (st : CodeBuf × Array UInt32)
 private def emitArm64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
     (lblLoop lblStoreNext1 lblNext1 lblTrapAv helperLoadSlow helperStoreSlow : UInt32) :
     CodeBuf × Array UInt32 :=
+  -- Architectural 1-CU no-op (`0x1E`: `.nop 1` / `.checkedWindow`, `curPc += 1`)
+  let st := emitArm64ColdCase st coldOpcNop (fun b => b) lblNext1
   -- LDDW (`0x31`, reads next 8-byte `imm64` from `[x1]`, advances `x1 += 8`, `curPc += 2`)
   let st := emitArm64ColdCase st coldOpcLddw (fun b =>
     let b := b.emitArm64Word (encodeLdr64 10#5 1#5 0#12)
@@ -730,8 +732,6 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := buf.emitArm64Word (encCmpImm64 xCu 0#12)
     let buf := emitBcondToTarget buf Cond.le lblHaltOoc true
     let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
-    let buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
-    let buf := buf.emitArm64Word (encodeStr64 2#5 xCtx 24#12)
     let buf := emitArm64ReloadGuestRegs buf
     let buf := emitBToTarget buf mc.epOverrun
     let o := o.set! lblMidJumpInB.toNat buf.bytes.size.toUInt32

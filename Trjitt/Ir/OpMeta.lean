@@ -49,9 +49,9 @@ theorem slotStride_pos (op : IrOpView) : 0 < op.slotStride := by
   cases op <;> simp [slotStride]
   split <;> omega
 
-/-- Maximum compute-unit cost charged by a single `IrOpView` (matches `blockMaxCu` pre-charge). -/
+/-- Maximum compute-unit cost charged by a single executed `IrOpView` (`1` for `.empty`
+    matching `PackedSem.stepOpView`, `1..16` for `.nop`/`.fusedCmpBranch`/`.macroOp`). -/
 @[inline] def maxCu : IrOpView → Nat
-  | .empty                            => 0
   | .nop c                            => if c == 0 then 1 else c.toNat
   | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => 2
   | .macroOp _ _ cuT cuA _ _ _ _ _ _  => max (decodeMacroCu cuT) (decodeMacroCu cuA)

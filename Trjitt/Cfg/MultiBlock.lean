@@ -497,6 +497,165 @@ theorem stepIr_cont_pc_lt {prog : IrProg} {sys : SyscallHandler} {st st' : IrSta
     · simp [hcu, hpc] at h
     · omega
 
+/-- When the CU meter is exhausted, `stepIr` halts with `.outOfCompute` and the unchanged state. -/
+theorem stepIr_halt_ooc_of_cu_le (prog : IrProg) (sys : SyscallHandler) (st : IrState)
+    (h : st.vm.cu ≤ 0) : stepIr prog sys st = .halt .outOfCompute st.vm := by
+  unfold stepIr; simp [h]
+
+theorem stepFastMemOp_ne_contFused2 (body : FastMemOp) (st : IrState) (nextPc : Nat) (st' : IrState) :
+    stepFastMemOp body st nextPc ≠ .contFused2 st' := by
+  unfold stepFastMemOp
+  cases body <;> simp only <;> split <;> simp
+
+theorem stepSbpfIr_ne_contFused2 (prog : IrProg) (sys : SyscallHandler) (insn : Insn) (st st' : IrState) :
+    stepSbpfIr prog sys insn st ≠ .contFused2 st' := by
+  unfold stepSbpfIr
+  cases insn <;> simp only <;> (repeat' split) <;> simp
+
+/-- A fused 2-CU branch only continues when the meter is still positive after its first CU. -/
+theorem stepIr_contFused2_cu_pos {prog : IrProg} {sys : SyscallHandler} {st st' : IrState}
+    (h : stepIr prog sys st = .contFused2 st') : ¬ st.vm.cu - 1 ≤ 0 := by
+  unfold stepIr at h
+  split at h
+  · simp at h
+  split at h
+  · simp at h
+  split at h
+  · simp at h
+  rename_i op _
+  cases op with
+  | sbpf insn => exact absurd h (stepSbpfIr_ne_contFused2 _ _ _ _ _)
+  | fusedCmpBranch fb c =>
+    simp only at h
+    split at h
+    · simp at h
+    split at h
+    · simp at h
+    · assumption
+  | checkedWindow => exact absurd h (stepFastMemOp_ne_contFused2 _ _ _ _)
+  | fastMemLoad => exact absurd h (stepFastMemOp_ne_contFused2 _ _ _ _)
+  | fastMemStoreReg => exact absurd h (stepFastMemOp_ne_contFused2 _ _ _ _)
+  | fastMemStoreImm => exact absurd h (stepFastMemOp_ne_contFused2 _ _ _ _)
+  | _ => simp only at h; (repeat' split at h) <;> simp at h
+
+/-- **Stuttering `IrProg` simulation specification (`IrSimSpec`).**
+
+The host position is part of `simRel` rather than a function of the guest pc, and a continuing
+IR step may be matched by zero host steps. This is what a block-granular emitter needs: the
+shipped emitters charge a whole block's CU with one instruction, fuse several IR ops into one
+host instruction, and give one guest pc several host addresses (hot path, cold slow path,
+`callx` landing). A relation that keeps the host at the start of the current emission unit while
+the IR walks through it, and lets the host run the whole unit on the unit's last IR step,
+satisfies these obligations. Halting still requires at least one host step (the epilogue). -/
+structure IrSimSpec {MState : Type} (M : HostMachine MState)
+    (prog : IrProg) (sys : SyscallHandler) where
+  simRel  : IrState → MState → Prop
+  haltRel : ExitCode → VmState → MState → Prop
+  local_cont :
+    ∀ (st : IrState) (ms : MState) (st' : IrState),
+      st.vm.pc < prog.numSlots →
+      IrStateValid st →
+      simRel st ms →
+      stepIr prog sys st = .cont st' →
+      ∃ (k : Nat) (ms' : MState), StepN M k ms ms' ∧ simRel st' ms'
+  local_contFused2 :
+    ∀ (st : IrState) (ms : MState) (st' : IrState),
+      st.vm.pc < prog.numSlots →
+      IrStateValid st →
+      simRel st ms →
+      stepIr prog sys st = .contFused2 st' →
+      ∃ (k : Nat) (ms' : MState), StepN M k ms ms' ∧ simRel st' ms'
+  local_halt :
+    ∀ (st : IrState) (ms : MState) (code : ExitCode) (vm' : VmState),
+      IrStateValid st →
+      simRel st ms →
+      stepIr prog sys st = .halt code vm' →
+      ∃ (k : Nat) (ms' : MState), 1 ≤ k ∧ StepN M k ms ms' ∧ haltRel code vm' ms'
+
+/-- **Whole-run dichotomy for `IrSimSpec`.** Every IR run either ends in a halt the host matches
+(any exit code, including a CU-meter `.outOfCompute`), or the interpreter's *fuel* ran out while
+the CU meter was still positive, in which case the host is in sync at the cut-off state.
+The second case is exactly fuel truncation: a run that exhausts the CU meter is in the first. -/
+theorem IrSimSpec.dichotomy {MState : Type} {M : HostMachine MState}
+    {prog : IrProg} {sys : SyscallHandler} (spec : IrSimSpec M prog sys) :
+    ∀ (fuel : Nat) (st : IrState) (ms : MState),
+      IrStateValid st →
+      spec.simRel st ms →
+      ∃ (code : ExitCode) (vmFinal : VmState),
+        runIrState prog sys fuel st = .halt code vmFinal ∧
+        ((∃ (k : Nat) (ms' : MState),
+            1 ≤ k ∧ StepN M k ms ms' ∧ spec.haltRel code vmFinal ms') ∨
+         (code = .outOfCompute ∧ ¬ vmFinal.cu ≤ 0 ∧
+          ∃ (k : Nat) (ms' : MState) (stMid : IrState),
+            StepN M k ms ms' ∧ IrStateValid stMid ∧ spec.simRel stMid ms' ∧
+            (vmFinal = stMid.vm ∨
+             vmFinal = { stMid.vm with cu := stMid.vm.cu - 1, pc := stMid.vm.pc + 1 }))) := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | _ fuel ih =>
+  intro st ms hval hsim
+  cases fuel with
+  | zero =>
+    by_cases hcu : st.vm.cu ≤ 0
+    · obtain ⟨k, ms', hk, hsteps, hhalt⟩ :=
+        spec.local_halt st ms .outOfCompute st.vm hval hsim (stepIr_halt_ooc_of_cu_le prog sys st hcu)
+      exact ⟨.outOfCompute, st.vm, rfl, Or.inl ⟨k, ms', hk, hsteps, hhalt⟩⟩
+    · exact ⟨.outOfCompute, st.vm, rfl,
+        Or.inr ⟨rfl, hcu, 0, ms, st, .zero ms, hval, hsim, Or.inl rfl⟩⟩
+  | succ n =>
+    cases hstep : stepIr prog sys st with
+    | halt code vm' =>
+      obtain ⟨k, ms', hk, hsteps, hhalt⟩ := spec.local_halt st ms code vm' hval hsim hstep
+      exact ⟨code, vm', by simp [runIrState, hstep], Or.inl ⟨k, ms', hk, hsteps, hhalt⟩⟩
+    | cont st₁ =>
+      have hlt := stepIr_cont_pc_lt (Or.inl hstep)
+      have hval₁ := (stepIr_preserves_valid prog sys hval).1 hstep
+      obtain ⟨k₁, ms₁, hsteps₁, hsim₁⟩ := spec.local_cont st ms st₁ hlt hval hsim hstep
+      obtain ⟨code, vmFinal, hrun, hdisj⟩ := ih n (Nat.lt_succ_self n) st₁ ms₁ hval₁ hsim₁
+      refine ⟨code, vmFinal, by simp [runIrState, hstep, hrun], ?_⟩
+      rcases hdisj with ⟨k₂, ms₂, hk₂, hsteps₂, hhalt₂⟩ | ⟨hcode, hcu, k₂, ms₂, stMid, hsteps₂, hval₂, hsim₂, hvmEq⟩
+      · exact Or.inl ⟨k₁ + k₂, ms₂, by omega, hsteps₁.trans hsteps₂, hhalt₂⟩
+      · exact Or.inr ⟨hcode, hcu, k₁ + k₂, ms₂, stMid, hsteps₁.trans hsteps₂, hval₂, hsim₂, hvmEq⟩
+    | contFused2 st₁ =>
+      cases n with
+      | zero =>
+        exact ⟨.outOfCompute, { st.vm with cu := st.vm.cu - 1, pc := st.vm.pc + 1 },
+          by simp [runIrState, hstep],
+          Or.inr ⟨rfl, stepIr_contFused2_cu_pos hstep, 0, ms, st, .zero ms, hval, hsim, Or.inr rfl⟩⟩
+      | succ m =>
+        have hlt := stepIr_cont_pc_lt (Or.inr hstep)
+        have hval₁ := (stepIr_preserves_valid prog sys hval).2 hstep
+        obtain ⟨k₁, ms₁, hsteps₁, hsim₁⟩ := spec.local_contFused2 st ms st₁ hlt hval hsim hstep
+        obtain ⟨code, vmFinal, hrun, hdisj⟩ := ih m (by omega) st₁ ms₁ hval₁ hsim₁
+        refine ⟨code, vmFinal, by simp [runIrState, hstep, hrun], ?_⟩
+        rcases hdisj with ⟨k₂, ms₂, hk₂, hsteps₂, hhalt₂⟩ | ⟨hcode, hcu, k₂, ms₂, stMid, hsteps₂, hval₂, hsim₂, hvmEq⟩
+        · exact Or.inl ⟨k₁ + k₂, ms₂, by omega, hsteps₁.trans hsteps₂, hhalt₂⟩
+        · exact Or.inr ⟨hcode, hcu, k₁ + k₂, ms₂, stMid, hsteps₁.trans hsteps₂, hval₂, hsim₂, hvmEq⟩
+
+/-- **Whole-run soundness for `IrSimSpec`, `.outOfCompute` included.** Whenever the IR run halts
+with `code` and the halt is not a fuel truncation (`code ≠ .outOfCompute`, or the CU meter is
+exhausted: `vmFinal.cu ≤ 0`), the host reaches `haltRel code vmFinal` in `k ≥ 1` steps. A CU-meter
+`.outOfCompute` is matched like any other halt. -/
+theorem IrSimSpec.sound {MState : Type} {M : HostMachine MState}
+    {prog : IrProg} {sys : SyscallHandler} (spec : IrSimSpec M prog sys)
+    (fuel : Nat) (vm : VmState) (ms : MState)
+    {code : ExitCode} {vmFinal : VmState}
+    (hsim : spec.simRel { vm := vm } ms)
+    (hrun : runIrFuel prog sys fuel vm = .halt code vmFinal)
+    (hgenuine : code ≠ .outOfCompute ∨ vmFinal.cu ≤ 0) :
+    ∃ (k : Nat) (ms' : MState), 1 ≤ k ∧ StepN M k ms ms' ∧ spec.haltRel code vmFinal ms' := by
+  obtain ⟨c', vm', hrun', hdisj⟩ := spec.dichotomy fuel { vm := vm } ms (irStateValid_init vm) hsim
+  unfold runIrFuel at hrun
+  rw [hrun] at hrun'
+  injection hrun' with hc hvm
+  subst hc; subst hvm
+  rcases hdisj with hdone | ⟨hcode, hcu, _⟩
+  · exact hdone
+  · rcases hgenuine with h | h
+    · exact absurd hcode h
+    · exact absurd h hcu
+
+
 /-- **Optimized `IrProg` Factored `pcMap` Simulation Specification (`IrPcMapSimSpec`):**
 Directly targets the output of `Trjitt.Pass.Pipeline.optimizeSbpf` (`peephole >>> windowedRce >>> dynamicFrame`),
 supporting ALL `IrStepOutcome` transitions including 2-CU `fusedCmpBranch` (`.contFused2`),
@@ -537,6 +696,21 @@ structure IrPcMapSimSpec {MState : Type} (M : HostMachine MState)
       ∃ (k : Nat) (ms' : MState),
         1 ≤ k ∧ StepN M k ms ms' ∧ haltRel code vm' ms'
 
+/-- Every factored `pcMap` spec is a stuttering spec whose relation pins the host pc. -/
+def IrPcMapSimSpec.toIrSimSpec {MState : Type} {M : HostMachine MState}
+    {prog : IrProg} {sys : SyscallHandler} (spec : IrPcMapSimSpec M prog sys) :
+    IrSimSpec M prog sys where
+  simRel st ms := M.hostPc ms = spec.pcMap st.vm.pc ∧ spec.simRel st ms
+  haltRel := spec.haltRel
+  local_cont st ms st' hlt hval hsim hstep := by
+    obtain ⟨k, ms', _, hsteps, hpc', hsim'⟩ := spec.local_cont st ms st' hlt hsim.1 hval hsim.2 hstep
+    exact ⟨k, ms', hsteps, hpc', hsim'⟩
+  local_contFused2 st ms st' hlt hval hsim hstep := by
+    obtain ⟨k, ms', _, hsteps, hpc', hsim'⟩ :=
+      spec.local_contFused2 st ms st' hlt hsim.1 hval hsim.2 hstep
+    exact ⟨k, ms', hsteps, hpc', hsim'⟩
+  local_halt st ms code vm' hval hsim hstep := spec.local_halt st ms code vm' hsim.1 hval hsim.2 hstep
+
 /-- Universal `IrProg` whole-CFG forward simulation dichotomy (strong induction on `fuel` to
 handle both 1-fuel `.cont` and 2-fuel `.contFused2` transitions cleanly). -/
 theorem liftIrLocalStepToWholeCfg_dichotomy {MState : Type} {M : HostMachine MState}
@@ -557,61 +731,17 @@ theorem liftIrLocalStepToWholeCfg_dichotomy {MState : Type} {M : HostMachine MSt
             IrStateValid stMid ∧
             spec.simRel stMid ms' ∧
             (vmFinal = stMid.vm ∨ vmFinal = { stMid.vm with cu := stMid.vm.cu - 1, pc := stMid.vm.pc + 1 }))) := by
-  intro fuel
-  refine Nat.strongRecOn (motive := fun fuel =>
-    ∀ (st : IrState) (ms : MState),
-      M.hostPc ms = spec.pcMap st.vm.pc →
-      IrStateValid st →
-      spec.simRel st ms →
-      ∃ (code : ExitCode) (vmFinal : VmState),
-        runIrState prog sys fuel st = .halt code vmFinal ∧
-        ((∃ (k : Nat) (ms' : MState),
-            1 ≤ k ∧ StepN M k ms ms' ∧ spec.haltRel code vmFinal ms') ∨
-         (code = .outOfCompute ∧
-          ∃ (k : Nat) (ms' : MState) (stMid : IrState),
-            StepN M k ms ms' ∧
-            M.hostPc ms' = spec.pcMap stMid.vm.pc ∧
-            IrStateValid stMid ∧
-            spec.simRel stMid ms' ∧
-            (vmFinal = stMid.vm ∨ vmFinal = { stMid.vm with cu := stMid.vm.cu - 1, pc := stMid.vm.pc + 1 })))) fuel ?_
-  intro fuel ih st ms hpc hval hsim
-  cases fuel with
-  | zero =>
-    exact ⟨.outOfCompute, st.vm, rfl, Or.inr ⟨rfl, 0, ms, st, .zero ms, hpc, hval, hsim, Or.inl rfl⟩⟩
-  | succ n =>
-    cases hstep : stepIr prog sys st with
-    | halt code vm' =>
-      obtain ⟨k, ms', hk, hsteps, hhalt⟩ := spec.local_halt st ms code vm' hpc hval hsim hstep
-      exact ⟨code, vm', by simp [runIrState, hstep], Or.inl ⟨k, ms', hk, hsteps, hhalt⟩⟩
-    | cont st₁ =>
-      have hlt := stepIr_cont_pc_lt (Or.inl hstep)
-      have hval₁ := (stepIr_preserves_valid prog sys hval).1 hstep
-      obtain ⟨k₁, ms₁, hk₁, hsteps₁, hpc₁, hsim₁⟩ := spec.local_cont st ms st₁ hlt hpc hval hsim hstep
-      obtain ⟨code, vmFinal, hrun, hdisj⟩ := ih n (Nat.lt_succ_self n) st₁ ms₁ hpc₁ hval₁ hsim₁
-      refine ⟨code, vmFinal, by simp [runIrState, hstep, hrun], ?_⟩
-      rcases hdisj with ⟨k₂, ms₂, hk₂, hsteps₂, hhalt₂⟩ | ⟨hcode, k₂, ms₂, stMid, hsteps₂, hpc₂, hval₂, hsim₂, hvmEq⟩
-      · exact Or.inl ⟨k₁ + k₂, ms₂, by omega, hsteps₁.trans hsteps₂, hhalt₂⟩
-      · exact Or.inr ⟨hcode, k₁ + k₂, ms₂, stMid, hsteps₁.trans hsteps₂, hpc₂, hval₂, hsim₂, hvmEq⟩
-    | contFused2 st₁ =>
-      cases n with
-      | zero =>
-        exact ⟨.outOfCompute, { st.vm with cu := st.vm.cu - 1, pc := st.vm.pc + 1 },
-          by simp [runIrState, hstep],
-          Or.inr ⟨rfl, 0, ms, st, .zero ms, hpc, hval, hsim, Or.inr rfl⟩⟩
-      | succ m =>
-        have hlt := stepIr_cont_pc_lt (Or.inr hstep)
-        have hval₁ := (stepIr_preserves_valid prog sys hval).2 hstep
-        obtain ⟨k₁, ms₁, hk₁, hsteps₁, hpc₁, hsim₁⟩ := spec.local_contFused2 st ms st₁ hlt hpc hval hsim hstep
-        obtain ⟨code, vmFinal, hrun, hdisj⟩ := ih m (by omega) st₁ ms₁ hpc₁ hval₁ hsim₁
-        refine ⟨code, vmFinal, by simp [runIrState, hstep, hrun], ?_⟩
-        rcases hdisj with ⟨k₂, ms₂, hk₂, hsteps₂, hhalt₂⟩ | ⟨hcode, k₂, ms₂, stMid, hsteps₂, hpc₂, hval₂, hsim₂, hvmEq⟩
-        · exact Or.inl ⟨k₁ + k₂, ms₂, by omega, hsteps₁.trans hsteps₂, hhalt₂⟩
-        · exact Or.inr ⟨hcode, k₁ + k₂, ms₂, stMid, hsteps₁.trans hsteps₂, hpc₂, hval₂, hsim₂, hvmEq⟩
+  intro fuel st ms hpc hval hsim
+  obtain ⟨code, vmFinal, hrun, hdisj⟩ := spec.toIrSimSpec.dichotomy fuel st ms hval ⟨hpc, hsim⟩
+  refine ⟨code, vmFinal, hrun, ?_⟩
+  rcases hdisj with h | ⟨hcode, _, k, ms', stMid, hsteps, hval', ⟨hpc', hsim'⟩, hvm⟩
+  · exact Or.inl h
+  · exact Or.inr ⟨hcode, k, ms', stMid, hsteps, hpc', hval', hsim', hvm⟩
 
 /-- **Universal Optimized `IrProg` Whole-CFG Simulation Theorem (`liftIrLocalStepToWholeCfg_sound`):**
 For ALL `fuel : Nat` and ALL `vm : VmState`, whenever `runIrFuel prog sys fuel vm = .halt code vmFinal`
-with a genuine non-fuel-cutoff halt (`code ≠ .outOfCompute`), the host machine executes `k ≥ 1`
-steps to `ms'` satisfying `spec.haltRel code vmFinal ms'`. -/
+and the halt is not a fuel truncation (`code ≠ .outOfCompute` or the CU meter is exhausted), the host
+machine executes `k ≥ 1` steps to `ms'` satisfying `spec.haltRel code vmFinal ms'`. -/
 theorem liftIrLocalStepToWholeCfg_sound {MState : Type} {M : HostMachine MState}
     {prog : IrProg} {sys : SyscallHandler}
     (spec : IrPcMapSimSpec M prog sys)
@@ -620,23 +750,15 @@ theorem liftIrLocalStepToWholeCfg_sound {MState : Type} {M : HostMachine MState}
     (hpc : M.hostPc ms = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } ms)
     (hrun : runIrFuel prog sys fuel vm = .halt code vmFinal)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmFinal.cu ≤ 0) :
     ∃ (k : Nat) (ms' : MState),
-      1 ≤ k ∧ StepN M k ms ms' ∧ spec.haltRel code vmFinal ms' := by
-  obtain ⟨c', vm', hrun', hdisj⟩ :=
-    liftIrLocalStepToWholeCfg_dichotomy spec fuel { vm := vm } ms hpc (irStateValid_init vm) hsim
-  unfold runIrFuel at hrun
-  rw [hrun] at hrun'
-  injection hrun' with hc hvm
-  subst hc; subst hvm
-  rcases hdisj with hdone | ⟨hcode, _⟩
-  · exact hdone
-  · exact absurd hcode hnotOoc
+      1 ≤ k ∧ StepN M k ms ms' ∧ spec.haltRel code vmFinal ms' :=
+  spec.toIrSimSpec.sound fuel vm ms ⟨hpc, hsim⟩ hrun hgenuine
 
 /-- **Composed Optimizer + Whole-CFG Backend Theorem (`optimizeSbpf_compose_irWholeCfg_sound`):**
 Composes `Trjitt.Pass.Pipeline.optimizeSbpf_sound` (`peephole >>> windowedRce >>> dynamicFrame`)
 directly with `liftIrLocalStepToWholeCfg_sound`: if the original unoptimized sBPF program
-`prog : VerifiedProgram` halts with `(code, vmOrig)` (`code ≠ .outOfCompute`), then ANY backend
+`prog : VerifiedProgram` halts with `(code, vmOrig)` (not a fuel truncation), then ANY backend
 simulating `optimizeSbpf prog` reaches `ms'` in `k ≥ 1` host steps matching an IR final state
 `vmOpt` with the EXACT same `code`, `pc`, `cu`, `frames`, `mem`, and (on `.ok`) return value `r0`! -/
 theorem optimizeSbpf_compose_irWholeCfg_sound {MState : Type} {M : HostMachine MState}
@@ -647,7 +769,7 @@ theorem optimizeSbpf_compose_irWholeCfg_sound {MState : Type} {M : HostMachine M
     (hpc : M.hostPc ms = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } ms)
     (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmOrig)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmOrig.cu ≤ 0) :
     ∃ (vmOpt : VmState) (k : Nat) (ms' : MState),
       1 ≤ k ∧
       StepN M k ms ms' ∧
@@ -660,7 +782,7 @@ theorem optimizeSbpf_compose_irWholeCfg_sound {MState : Type} {M : HostMachine M
   obtain ⟨vmOpt, hrunOpt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩ :=
     optimizeSbpf_preserves_halt prog hsys fuel vm hwf hrun
   obtain ⟨k, ms', hk, hsteps, hhalt⟩ :=
-    liftIrLocalStepToWholeCfg_sound spec fuel vm ms hpc hsim hrunOpt hnotOoc
+    liftIrLocalStepToWholeCfg_sound spec fuel vm ms hpc hsim hrunOpt (hcuEq ▸ hgenuine)
   exact ⟨vmOpt, k, ms', hk, hsteps, hhalt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩
 
 /-! ## 3. Authoritative Host Machine Instantiations -/
@@ -716,10 +838,10 @@ theorem lnsym_irWholeCfg_sound {prog : IrProg} {sys : SyscallHandler}
     (hpc : r .PC s = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } s)
     (hrun : runIrFuel prog sys fuel vm = .halt code vmFinal)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmFinal.cu ≤ 0) :
     ∃ k : Nat, 1 ≤ k ∧ spec.haltRel code vmFinal (run k s) := by
   obtain ⟨k, s', hk, hsteps, hhalt⟩ :=
-    liftIrLocalStepToWholeCfg_sound spec fuel vm s hpc hsim hrun hnotOoc
+    liftIrLocalStepToWholeCfg_sound spec fuel vm s hpc hsim hrun hgenuine
   rw [stepN_lnsym_iff] at hsteps
   subst hsteps
   exact ⟨k, hk, hhalt⟩
@@ -791,10 +913,10 @@ theorem arm64_irWholeCfg_sound {prog : IrProg} {sys : SyscallHandler}
     (hpc : r .PC s = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } s)
     (hrun : runIrFuel prog sys fuel vm = .halt code vmFinal)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmFinal.cu ≤ 0) :
     ∃ k : Nat, 1 ≤ k ∧ spec.haltRel code vmFinal (run_arm64 k s) := by
   obtain ⟨k, s', hk, hsteps, hhalt⟩ :=
-    liftIrLocalStepToWholeCfg_sound spec fuel vm s hpc hsim hrun hnotOoc
+    liftIrLocalStepToWholeCfg_sound spec fuel vm s hpc hsim hrun hgenuine
   rw [stepN_arm64_iff] at hsteps
   subst hsteps
   exact ⟨k, hk, hhalt⟩
@@ -1299,11 +1421,11 @@ theorem zellicX86_irWholeCfg_sound {prof : ZellicX86.Profile}
     (hpc : s.cpu.rip = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } s)
     (hrun : runIrFuel prog sys fuel vm = .halt code vmFinal)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmFinal.cu ≤ 0) :
     ExecReachPlus prof s (spec.haltRel code vmFinal) := by
   intro o ho t
   obtain ⟨k, ⟨s', t'⟩, hk, hsteps, hhalt⟩ :=
-    liftIrLocalStepToWholeCfg_sound (spec.toHostSpec o ho) fuel vm (s, t) hpc hsim hrun hnotOoc
+    liftIrLocalStepToWholeCfg_sound (spec.toHostSpec o ho) fuel vm (s, t) hpc hsim hrun hgenuine
   exact ⟨k, s', t', hk, (stepN_zellicX86_iff prof o k s s' t t').mp hsteps, hhalt⟩
 
 /-! ## 4. Concrete Multi-Block Forward-Branch & Backward-Loop ARMv8-A Proof Over Unmodified `LNSym`
@@ -2046,6 +2168,9 @@ end ConcreteArm64Loop
 #trjitt_verify_axioms liftLocalStepToWholeCfg_sound
 #trjitt_verify_axioms liftBlockStepToWholeCfg_dichotomy
 #trjitt_verify_axioms liftBlockStepToWholeCfg_sound
+#trjitt_verify_axioms stepIr_contFused2_cu_pos
+#trjitt_verify_axioms IrSimSpec.dichotomy
+#trjitt_verify_axioms IrSimSpec.sound
 #trjitt_verify_axioms liftIrLocalStepToWholeCfg_dichotomy
 #trjitt_verify_axioms liftIrLocalStepToWholeCfg_sound
 #trjitt_verify_axioms optimizeSbpf_compose_irWholeCfg_sound

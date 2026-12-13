@@ -157,7 +157,7 @@ For ALL sBPF `v0..v3` programs `prog : VerifiedProgram` (arbitrary multi-block C
 backward loops, early aborts), ALL well-formed syscall handlers `sys`, ANY factored `pcMap`
 simulation spec over `optimizeSbpf prog` on unmodified `LNSym`, ALL `fuel`, ALL `RegsWf vm`, and
 ALL `ArmState s`:
-if the original unoptimized sBPF program halts with `(code, vmOrig)` (`code ≠ .outOfCompute`),
+if the original unoptimized sBPF program halts with `(code, vmOrig)` (any code; `.outOfCompute` when the CU meter is exhausted),
 then running **unmodified `LNSym` `Arm.run k s`** (`k ≥ 1`) reaches `spec.haltRel code vmOpt (run k s)`
 where `vmOpt` matches `vmOrig` bit-for-bit on `pc`, exact remaining Solana consensus `cu`, `frames`,
 guest `mem`, and return register `r0` (on `.ok`)! -/
@@ -169,7 +169,7 @@ theorem sbpf_optimize_to_lnsym_e2e_sound
     (hpc : r .PC s = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } s)
     (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmOrig)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmOrig.cu ≤ 0) :
     ∃ (vmOpt : VmState) (k : Nat),
       1 ≤ k ∧
       spec.haltRel code vmOpt (run k s) ∧
@@ -181,7 +181,7 @@ theorem sbpf_optimize_to_lnsym_e2e_sound
   obtain ⟨vmOpt, hrunOpt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩ :=
     optimizeSbpf_preserves_halt prog hsys fuel vm hwf hrun
   obtain ⟨k, hk, hhalt⟩ :=
-    lnsym_irWholeCfg_sound spec fuel vm s hpc hsim hrunOpt hnotOoc
+    lnsym_irWholeCfg_sound spec fuel vm s hpc hsim hrunOpt (hcuEq ▸ hgenuine)
   exact ⟨vmOpt, k, hk, hhalt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩
 
 /-- **Headline ARMv8-A Extended `Arm64Encoder.run_arm64` End-to-End Theorem (`sbpf_optimize_to_arm64_e2e_sound`):**
@@ -196,7 +196,7 @@ theorem sbpf_optimize_to_arm64_e2e_sound
     (hpc : r .PC s = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } s)
     (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmOrig)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmOrig.cu ≤ 0) :
     ∃ (vmOpt : VmState) (k : Nat),
       1 ≤ k ∧
       spec.haltRel code vmOpt (run_arm64 k s) ∧
@@ -208,14 +208,14 @@ theorem sbpf_optimize_to_arm64_e2e_sound
   obtain ⟨vmOpt, hrunOpt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩ :=
     optimizeSbpf_preserves_halt prog hsys fuel vm hwf hrun
   obtain ⟨k, hk, hhalt⟩ :=
-    arm64_irWholeCfg_sound spec fuel vm s hpc hsim hrunOpt hnotOoc
+    arm64_irWholeCfg_sound spec fuel vm s hpc hsim hrunOpt (hcuEq ▸ hgenuine)
   exact ⟨vmOpt, k, hk, hhalt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩
 
 /-- **Headline Linux/x86-64 `ZellicX86` End-to-End Theorem (`sbpf_optimize_to_zellicX86_e2e_sound`):**
 For ALL `ZellicX86.Profile`s (Intel & AMD), ALL sBPF `v0..v3` programs `prog : VerifiedProgram`,
 ALL well-formed syscall handlers `sys`, ANY factored `pcMap` simulation spec over `optimizeSbpf prog`
 on `ZellicX86`, ALL `fuel`, ALL `RegsWf vm`, and ALL `ZellicX86.State s`:
-if original unoptimized `Sbpf.runFuel prog sys fuel vm = .halt code vmOrig` (`code ≠ .outOfCompute`),
+if original unoptimized `Sbpf.runFuel prog sys fuel vm = .halt code vmOrig` (not a fuel truncation),
 then `ExecReachPlus prof s (spec.haltRel code vmOpt)` holds universally across **ALL quiet
 environment oracles `o` and ALL undefined-flag `Req` choices**, with `vmOpt` matching `vmOrig`
 bit-for-bit on `pc`, exact remaining `cu`, `frames`, guest `mem`, and return register `r0`! -/
@@ -228,7 +228,7 @@ theorem sbpf_optimize_to_zellicX86_e2e_sound
     (hpc : s.cpu.rip = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } s)
     (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmOrig)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmOrig.cu ≤ 0) :
     ∃ (vmOpt : VmState),
       ExecReachPlus prof s (spec.haltRel code vmOpt) ∧
       vmOpt.pc = vmOrig.pc ∧
@@ -238,7 +238,7 @@ theorem sbpf_optimize_to_zellicX86_e2e_sound
       (code = .ok → vmOpt.getReg 0 = vmOrig.getReg 0) := by
   obtain ⟨vmOpt, hrunOpt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩ :=
     optimizeSbpf_preserves_halt prog hsys fuel vm hwf hrun
-  have hreach := zellicX86_irWholeCfg_sound spec fuel vm s hpc hsim hrunOpt hnotOoc
+  have hreach := zellicX86_irWholeCfg_sound spec fuel vm s hpc hsim hrunOpt (hcuEq ▸ hgenuine)
   exact ⟨vmOpt, hreach, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩
 
 /-! ## 4. W^X + Instruction-Cache Coherent Arena Publication (`CostedIsa` + `lnsymCostedIsa`) -/
@@ -362,7 +362,7 @@ theorem publishAndFlush?_exists_of_writable {Regs : Type}
 
 /-- **Crown 4-Layer Theorem (`sbpf_optimize_publish_and_exec_lnsymCostedIsa_sound`):**
 Composes:
-1. Original sBPF `Sbpf.runFuel prog sys fuel vm = .halt code vmOrig` (`code ≠ .outOfCompute`),
+1. Original sBPF `Sbpf.runFuel prog sys fuel vm = .halt code vmOrig` (not a fuel truncation),
 2. Universal 3-pass `optimizeSbpf` (`peephole >>> windowedRce >>> dynamicFrame`),
 3. W^X + I-cache coherent JIT code publication `publishAndFlush? s0 base bs = some sPub`
    (yielding `bytesAt sPub.mem base bs`, `rangeExecutable sPub.pages base bs.size`,
@@ -382,7 +382,7 @@ theorem sbpf_optimize_publish_and_exec_lnsymCostedIsa_sound
     (hpc : BitVec.ofNat 64 sPub.pc = spec.pcMap vm.pc)
     (hsim : spec.simRel { vm := vm } sPub)
     (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmOrig)
-    (hnotOoc : code ≠ .outOfCompute) :
+    (hgenuine : code ≠ .outOfCompute ∨ vmOrig.cu ≤ 0) :
     bytesAt sPub.mem base bs ∧
     rangeExecutable sPub.pages base bs.size ∧
     rangeClean sPub.icacheClean base bs.size ∧
@@ -400,7 +400,7 @@ theorem sbpf_optimize_publish_and_exec_lnsymCostedIsa_sound
       (code = .ok → vmOpt.getReg 0 = vmOrig.getReg 0) := by
   obtain ⟨hbytes, hexec, hclean, hpubFrame⟩ := publishAndFlush?_enables_fetch hpub
   obtain ⟨vmOpt, k, sFinal, hk, hsteps, hhalt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩ :=
-    optimizeSbpf_compose_irWholeCfg_sound prog hsys spec fuel vm hwf sPub hpc hsim hrun hnotOoc
+    optimizeSbpf_compose_irWholeCfg_sound prog hsys spec fuel vm hwf sPub hpc hsim hrun hgenuine
   obtain ⟨hafter, hpages, hexecFrame⟩ := stepN_costedIsa_after (lnsymCostedIsa lat) hsteps
   exact ⟨hbytes, hexec, hclean, hpubFrame,
     vmOpt, k, sFinal, hk, hafter, hpages, hexecFrame, hhalt, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩
@@ -464,7 +464,7 @@ theorem lcnf_to_sbpf_optimize_to_lnsym_sound
     exact (hQtt.2 hne).trans hImp
   obtain ⟨vmOrig, hrun, hr0Orig, hmemOrig⟩ := hLower hImp
   obtain ⟨vmOpt, k, hk, hhalt, _, _, _, hmemEq, hr0Eq⟩ :=
-    sbpf_optimize_to_lnsym_e2e_sound prog hsys spec sbpfFuel vm0 hwf s hpc hsim hrun (by decide)
+    sbpf_optimize_to_lnsym_e2e_sound prog hsys spec sbpfFuel vm0 hwf s hpc hsim hrun (Or.inl (by decide))
   exact ⟨hErased, vmOpt, k, hk, hhalt, (hr0Eq rfl).trans hr0Orig, hmemEq.trans hmemOrig⟩
 
 /-- **5-Stage End-to-End Combinator Targeting `ZellicX86` Linux/x86-64 (`lcnf_to_sbpf_optimize_to_zellicX86_sound`):**
@@ -501,7 +501,7 @@ theorem lcnf_to_sbpf_optimize_to_zellicX86_sound
     exact (hQtt.2 hne).trans hImp
   obtain ⟨vmOrig, hrun, hr0Orig, hmemOrig⟩ := hLower hImp
   obtain ⟨vmOpt, hreach, _, _, _, hmemEq, hr0Eq⟩ :=
-    sbpf_optimize_to_zellicX86_e2e_sound prof prog hsys spec sbpfFuel vm0 hwf s hpc hsim hrun (by decide)
+    sbpf_optimize_to_zellicX86_e2e_sound prof prog hsys spec sbpfFuel vm0 hwf s hpc hsim hrun (Or.inl (by decide))
   exact ⟨hErased, vmOpt, hreach, (hr0Eq rfl).trans hr0Orig, hmemEq.trans hmemOrig⟩
 
 /-! ## 6. Concrete End-to-End Non-Vacuity Witnesses (Real Solana Workloads + W^X Arena) -/

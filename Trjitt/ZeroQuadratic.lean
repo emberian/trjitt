@@ -47,7 +47,11 @@ replacements:
      single RC=1 `Array Insn` emitter with `O(1)` in-place branch-offset patching and 7-bit
      `UInt8` protected-register bitmask!
 
-4. **IR Optimization & Superinstruction Pipeline (`Trjitt.Pass.{WindowedRce,DynamicFrame,SuperInsn}`):**
+4. **IR Optimization & Superinstruction Pipeline (`Trjitt.Pass.{Peephole,WindowedRce,DynamicFrame,SuperInsn}`):**
+   - `fuseCmpBranchOpsLinear` / `peepholeLinear` (`@[csimp]` for `Peephole.fuseCmpBranchAux`):
+     eliminates the subtle RC=2 `Array.set!` full-array clone in `Peephole.tryFuseAt` (`O(N^2)`
+     when `prog` is held alive by `| none => prog`) via RC=1 in-place `ops` threading + zero-alloc
+     `regDeadAtLinear`.
    - `scanWindowRunLinear` (`@[csimp]` for `WindowedRce.scanWindowRun`): eliminates `O(K^2)`
      `sites ++ [(pc, fop)]` list append via `O(1)` reverse accumulator + single `List.reverse`.
    - `scanStackRunLinear` (`@[csimp]` for `DynamicFrame.scanStackRun`): eliminates `O(K^2)`
@@ -56,8 +60,8 @@ replacements:
    - `computeLivenessLinear` (`@[csimp]` for `computeLiveness`): independent `lb`/`la` arrays
      (zero RC=2 copy) + zero-alloc `computeAfterMaskLinear`.
    - `superInsnPassLinear` & `optimizeSbpfSuperLinear` (`@[csimp]` for `superInsnPass` /
-     `optimizeSbpfSuper`): routes `optimizeSbpfSuper` through `scanWindowRunLinear`,
-     `scanStackRunLinear`, and zero-alloc `superInsnPassLinear` (`O(N)` end-to-end).
+     `optimizeSbpfSuper`): routes `optimizeSbpfSuper` through RC=1 `peepholeLinear`,
+     `windowedRceLinear`, `dynamicFrameLinear`, and zero-alloc `superInsnPassLinear` (`O(N)` end-to-end).
 
 5. **ARMv8-A & x86-64 Block Emitters (`Trjitt.Emit.Arm64`, `Trjitt.Emit.X64`):**
    - `compileAluBlockWordsLinear` (`@[csimp]` for `Arm64.compileAluBlockWords`): `O(N)` time, `O(1)` stack.
@@ -3052,7 +3056,8 @@ def windowedRceAuxLinear (isLeader : Array Bool) : Nat → Nat → Array (Option
       | none => windowedRceAuxLinear isLeader fuel (pc + 1) ops
 
 def windowedRceLinear (prog : IrProg) : IrProg :=
-  { prog with ops := windowedRceAuxLinear prog.isLeader prog.ops.size 0 prog.ops }
+  let ⟨ver, entryPc, numSlots, ops, isLeader⟩ := prog
+  ⟨ver, entryPc, numSlots, windowedRceAuxLinear isLeader ops.size 0 ops, isLeader⟩
 
 private theorem windowedRceAuxLinear_eq (isLeader : Array Bool) :
     ∀ (fuel pc : Nat) (ops : Array (Option IrOp)),
@@ -3081,7 +3086,9 @@ private theorem windowedRceAuxLinear_eq (isLeader : Array Bool) :
 
 private theorem windowedRceLinear_eq (prog : IrProg) :
     windowedRceLinear prog = windowedRce prog := by
+  cases prog
   unfold windowedRceLinear windowedRce
+  dsimp only
   rw [windowedRceAuxLinear_eq]
 
 def dynamicFrameAuxLinear (isLeader : Array Bool) : Nat → Nat → Array (Option IrOp) → Array (Option IrOp)
@@ -3107,7 +3114,8 @@ def dynamicFrameAuxLinear (isLeader : Array Bool) : Nat → Nat → Array (Optio
 
 def dynamicFrameLinear (prog : IrProg) : IrProg :=
   if prog.version.manualStackFrameBump then
-    { prog with ops := dynamicFrameAuxLinear prog.isLeader prog.ops.size 0 prog.ops }
+    let ⟨ver, entryPc, numSlots, ops, isLeader⟩ := prog
+    ⟨ver, entryPc, numSlots, dynamicFrameAuxLinear isLeader ops.size 0 ops, isLeader⟩
   else
     prog
 
@@ -3142,19 +3150,230 @@ private theorem dynamicFrameAuxLinear_eq (isLeader : Array Bool) :
 
 private theorem dynamicFrameLinear_eq (prog : IrProg) :
     dynamicFrameLinear prog = dynamicFrame prog := by
+  cases prog
   unfold dynamicFrameLinear dynamicFrame
+  dsimp only
   split
   · rw [dynamicFrameAuxLinear_eq]
   · rfl
 
-/-- End-to-end `O(N)` 3-pass IR pipeline (`peephole >>> windowedRceLinear >>> dynamicFrameLinear`). -/
+@[inline] def checkInsnSuccDead (f : Nat → Bool) (insn : Insn) (pc : Nat) : Bool :=
+  match insn with
+  | .lddw _ _ => f (pc + 2)
+  | .ja off   => f (jumpTargetPc pc off)
+  | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off
+  | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
+    f (jumpTargetPc pc off) && f (pc + 1)
+  | .callImm _ | .callSyscall _ | .callReg _ | .exit => false
+  | _ => f (pc + 1)
+
+@[inline] def checkFusedSuccDead (f : Nat → Bool) (fb : FusedBranch) : Bool :=
+  match fb with
+  | .movJcc64Imm _ _ tgt ft _ | .movJcc64Reg _ _ _ tgt ft
+  | .movJcc32Imm _ _ tgt ft _ | .movJcc32Reg _ _ _ tgt ft
+  | .aluImmJcc64Imm _ _ _ _ tgt ft _ | .aluRegJcc64Imm _ _ _ _ tgt ft _
+  | .aluImmJcc64Reg _ _ _ _ _ tgt ft | .aluRegJcc64Reg _ _ _ _ _ tgt ft =>
+    f tgt && f ft
+
+/-- Non-recursive zero-alloc successor-liveness helper (flat 1-level matches, instant elaboration). -/
+@[inline] def checkSuccDead (f : Nat → Bool) (op : IrOp) (pc : Nat) : Bool :=
+  match op with
+  | .sbpf insn           => checkInsnSuccDead f insn pc
+  | .fusedCmpBranch fb _ => checkFusedSuccDead f fb
+  | _                    => f (pc + 1)
+
+private theorem checkInsnSuccDead_eq (f : Nat → Bool) (insn : Insn) (pc : Nat) :
+    checkInsnSuccDead f insn pc =
+      match insnSuccPcs insn pc with
+      | none => false
+      | some succs => succs.all f := by
+  cases insn <;>
+    first
+    | rfl
+    | exact (Bool.and_true _).symm
+    | exact congrArg (_ && ·) (Bool.and_true _).symm
+
+private theorem checkFusedSuccDead_eq (f : Nat → Bool) (fb : FusedBranch) :
+    checkFusedSuccDead f fb = (fusedBranchSuccs fb).all f := by
+  cases fb <;>
+    simp only [checkFusedSuccDead, fusedBranchSuccs, List.all_cons, List.all_nil, Bool.and_true]
+
+private theorem checkSuccDead_eq (f : Nat → Bool) (op : IrOp) (pc : Nat) :
+    checkSuccDead f op pc =
+      match opSuccPcs op pc with
+      | none => false
+      | some succs => succs.all f := by
+  cases op with
+  | sbpf insn => exact checkInsnSuccDead_eq f insn pc
+  | fusedCmpBranch fb _ => exact checkFusedSuccDead_eq f fb
+  | _ => simp only [checkSuccDead, opSuccPcs, List.all_cons, List.all_nil, Bool.and_true]
+
+/-- Zero-alloc bounded-depth dead-register analyzer (eliminates per-step `List Nat` allocation). -/
+def regDeadAtLinear (ops : Array (Option IrOp)) (d : Reg) : Nat → Nat → Bool
+  | 0, _ => false
+  | depth + 1, pc =>
+    match ops[pc]! with
+    | none => false
+    | some op =>
+      if opReadsReg op d then false
+      else if opKillsReg op d then true
+      else checkSuccDead (regDeadAtLinear ops d depth) op pc
+
+private theorem regDeadAtLinear_eq (ops : Array (Option IrOp)) (d : Reg) :
+    ∀ (depth pc : Nat), regDeadAtLinear ops d depth pc = regDeadAt ops d depth pc
+  | 0, _ => rfl
+  | depth + 1, pc => by
+    unfold regDeadAtLinear regDeadAt
+    cases ops[pc]! with
+    | none => rfl
+    | some op =>
+      dsimp only
+      split
+      · rfl
+      · split
+        · rfl
+        · rw [checkSuccDead_eq]
+          have hfn : regDeadAtLinear ops d depth = regDeadAt ops d depth := by
+            funext pc'; exact regDeadAtLinear_eq ops d depth pc'
+          rw [hfn]; rfl
+
+/-- Zero-alloc instruction-pair fusion helper using `regDeadAtLinear`. -/
+def tryFuseSbpfPairLinear (ops : Array (Option IrOp)) (idx : Nat) (insn0 insn1 : Insn) :
+    Option (Reg × FusedBranch) :=
+  let deadBoth (d : Reg) (off : Int16) : Bool :=
+    let tgt := jumpTargetPc (idx + 1) off
+    d < 11 && regDeadAtLinear ops d deadCheckDepth tgt && regDeadAtLinear ops d deadCheckDepth (idx + 2)
+  match insn0 with
+  | .alu64Reg aop dst src =>
+    if aop == .mov then
+      match insn1 with
+      | .jcc64Imm cond jdst off imm =>
+        if jdst == dst && src != dst && deadBoth dst off then
+          some (dst, .movJcc64Imm cond src (jumpTargetPc (idx + 1) off) (idx + 2) imm)
+        else none
+      | .jcc64Reg cond jdst rhs off =>
+        if jdst == dst && src != dst && rhs != dst && deadBoth dst off then
+          some (dst, .movJcc64Reg cond src rhs (jumpTargetPc (idx + 1) off) (idx + 2))
+        else none
+      | .jcc32Imm cond jdst off imm =>
+        if jdst == dst && src != dst && deadBoth dst off then
+          some (dst, .movJcc32Imm cond src (jumpTargetPc (idx + 1) off) (idx + 2) imm)
+        else none
+      | .jcc32Reg cond jdst rhs off =>
+        if jdst == dst && src != dst && rhs != dst && deadBoth dst off then
+          some (dst, .movJcc32Reg cond src rhs (jumpTargetPc (idx + 1) off) (idx + 2))
+        else none
+      | _ => none
+    else
+      match insn1 with
+      | .jcc64Imm cond jdst off cmpImm =>
+        if isTotalAlu64 aop && jdst == dst && deadBoth dst off then
+          some (dst, .aluRegJcc64Imm aop dst src cond (jumpTargetPc (idx + 1) off) (idx + 2) cmpImm)
+        else none
+      | .jcc64Reg cond jdst rhs off =>
+        if isTotalAlu64 aop && jdst == dst && rhs != dst && deadBoth dst off then
+          some (dst, .aluRegJcc64Reg aop dst src cond rhs (jumpTargetPc (idx + 1) off) (idx + 2))
+        else none
+      | _ => none
+  | .alu64Imm aop dst aluImm =>
+    match insn1 with
+    | .jcc64Imm cond jdst off cmpImm =>
+      if isTotalAlu64 aop && jdst == dst && deadBoth dst off then
+        some (dst, .aluImmJcc64Imm aop dst aluImm cond (jumpTargetPc (idx + 1) off) (idx + 2) cmpImm)
+      else none
+    | .jcc64Reg cond jdst rhs off =>
+      if isTotalAlu64 aop && jdst == dst && rhs != dst && deadBoth dst off then
+        some (dst, .aluImmJcc64Reg aop dst aluImm cond rhs (jumpTargetPc (idx + 1) off) (idx + 2))
+      else none
+    | _ => none
+  | _ => none
+
+private theorem tryFuseSbpfPairLinear_eq (ops : Array (Option IrOp)) (idx : Nat) (insn0 insn1 : Insn) :
+    tryFuseSbpfPairLinear ops idx insn0 insn1 = tryFuseSbpfPair ops idx insn0 insn1 := by
+  have hr : regDeadAtLinear = regDeadAt := by
+    funext ops' d depth pc; exact regDeadAtLinear_eq ops' d depth pc
+  unfold tryFuseSbpfPairLinear tryFuseSbpfPair
+  rw [hr]; rfl
+
+def tryFusePairLinear (ops : Array (Option IrOp)) (idx : Nat) (op0 op1 : IrOp) :
+    Option (Reg × FusedBranch) :=
+  match op0, op1 with
+  | .sbpf insn0, .sbpf insn1 => tryFuseSbpfPairLinear ops idx insn0 insn1
+  | _, _ => none
+
+private theorem tryFusePairLinear_eq (ops : Array (Option IrOp)) (idx : Nat) (op0 op1 : IrOp) :
+    tryFusePairLinear ops idx op0 op1 = tryFusePair ops idx op0 op1 := by
+  cases op0 <;> cases op1 <;> simp [tryFusePairLinear, tryFusePair, tryFuseSbpfPairLinear_eq]
+
+/-- RC=1 in-place backward `CmpBranch` fusion loop (`O(N)`! Eliminates the RC=2 `Array.set!`
+    full-array copy caused by `Peephole.tryFuseAt` returning `Option IrProg` while `fuseCmpBranchAux`
+    retains `prog` in `| none => prog`!). -/
+def fuseCmpBranchOpsLinear (numSlots : Nat) : Nat → Array (Option IrOp) → Array (Option IrOp)
+  | 0, ops => ops
+  | k + 1, ops =>
+    let ops1 :=
+      if k + 1 < numSlots && k + 1 < ops.size then
+        match ops[k]!, ops[k + 1]! with
+        | some op0, some op1 =>
+          match tryFusePairLinear ops k op0 op1 with
+          | some (_, fb) => ops.set! k (some (.fusedCmpBranch fb 2))
+          | none => ops
+        | _, _ => ops
+      else ops
+    fuseCmpBranchOpsLinear numSlots k ops1
+
+def fuseCmpBranchAuxLinear (k : Nat) (prog : IrProg) : IrProg :=
+  let ⟨ver, entryPc, numSlots, ops, isLeader⟩ := prog
+  ⟨ver, entryPc, numSlots, fuseCmpBranchOpsLinear numSlots k ops, isLeader⟩
+
+private theorem fuseCmpBranchAuxLinear_eq :
+    ∀ (k : Nat) (prog : IrProg),
+      fuseCmpBranchAuxLinear k prog = fuseCmpBranchAux k prog
+  | 0, ⟨_, _, _, _, _⟩ => rfl
+  | k + 1, ⟨ver, entryPc, numSlots, ops, isLeader⟩ => by
+    unfold fuseCmpBranchAuxLinear fuseCmpBranchAux fuseCmpBranchOpsLinear tryFuseAt
+    dsimp only
+    split
+    · cases h0 : ops[k]! with
+      | none => exact fuseCmpBranchAuxLinear_eq k ⟨ver, entryPc, numSlots, ops, isLeader⟩
+      | some op0 =>
+        cases h1 : ops[k + 1]! with
+        | none => exact fuseCmpBranchAuxLinear_eq k ⟨ver, entryPc, numSlots, ops, isLeader⟩
+        | some op1 =>
+          dsimp only
+          rw [tryFusePairLinear_eq]
+          cases tryFusePair ops k op0 op1 with
+          | none => exact fuseCmpBranchAuxLinear_eq k ⟨ver, entryPc, numSlots, ops, isLeader⟩
+          | some pair =>
+            exact fuseCmpBranchAuxLinear_eq k
+              ⟨ver, entryPc, numSlots, ops.set! k (some (.fusedCmpBranch pair.2 2)), isLeader⟩
+    · exact fuseCmpBranchAuxLinear_eq k ⟨ver, entryPc, numSlots, ops, isLeader⟩
+
+@[csimp] theorem fuseCmpBranchAux_eq_linear :
+    @Trjitt.Pass.Peephole.fuseCmpBranchAux = @fuseCmpBranchAuxLinear := by
+  funext k prog
+  exact (fuseCmpBranchAuxLinear_eq k prog).symm
+
+def peepholeLinear (prog : IrProg) : IrProg :=
+  let ⟨ver, entryPc, numSlots, ops, isLeader⟩ := elimIdentities prog
+  ⟨ver, entryPc, numSlots, fuseCmpBranchOpsLinear numSlots ops.size ops, isLeader⟩
+
+private theorem peepholeLinear_eq (prog : IrProg) :
+    peepholeLinear prog = peephole prog := by
+  unfold peepholeLinear peephole fuseCmpBranch
+  cases he : elimIdentities prog with
+  | mk ver entryPc numSlots ops isLeader =>
+    exact fuseCmpBranchAuxLinear_eq ops.size ⟨ver, entryPc, numSlots, ops, isLeader⟩
+
+/-- End-to-end `O(N)` 3-pass IR pipeline (`peepholeLinear >>> windowedRceLinear >>> dynamicFrameLinear`),
+    with RC=1 destructuring at every pass boundary so `ops` is mutated in-place with zero full-array clones! -/
 def optimizeSbpfLinear (prog : VerifiedProgram) : IrProg :=
-  dynamicFrameLinear (windowedRceLinear (peephole (liftSbpf prog)))
+  dynamicFrameLinear (windowedRceLinear (peepholeLinear (liftSbpf prog)))
 
 theorem optimizeSbpfLinear_eq (prog : VerifiedProgram) :
     optimizeSbpfLinear prog = optimizeSbpf prog := by
   unfold optimizeSbpfLinear optimizeSbpf optimizeIr
-  rw [windowedRceLinear_eq, dynamicFrameLinear_eq]
+  rw [peepholeLinear_eq, windowedRceLinear_eq, dynamicFrameLinear_eq]
 
 /-- End-to-end `O(N)` 4-pass pipeline (`optimizeSbpfLinear >>> superInsnPassLinear`),
     routing `optimizeSbpfSuper` through `O(N)` `scanWindowRunLinear`, `scanStackRunLinear`,
@@ -3473,6 +3692,7 @@ end ScalingBench
 #trjitt_verify_axioms liveManyVarsArms_eq_linear
 #trjitt_verify_axioms compileCode_eq_linear
 #trjitt_verify_axioms compileLcnfToSbpf_eq_linear
+#trjitt_verify_axioms fuseCmpBranchAux_eq_linear
 #trjitt_verify_axioms scanWindowRun_eq_linear
 #trjitt_verify_axioms scanStackRun_eq_linear
 #trjitt_verify_axioms computeAfterMask_eq_linear

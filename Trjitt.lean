@@ -35,3 +35,4 @@ import Trjitt.EndToEnd
 import Trjitt.DiffFuzz
 import Trjitt.Bench
 import Trjitt.CAbiExports
+import Trjitt.ZeroQuadratic

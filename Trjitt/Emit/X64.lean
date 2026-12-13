@@ -4277,7 +4277,12 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
           | .fastStackLoad _ _ _ | .fastStackStoreReg _ _ _ | .fastStackStoreImm _ _ _ => usesWin := true
           | _ => pure ()
           ops := ops.push (cur, op)
-          let nextCur := cur + irOpSlots op
+          let shadowedLeader :=
+            match op with
+            | .fusedCmpBranch _ _ =>
+              cur + 1 < prog.numSlots && prog.isLeader[cur + 1]! && prog.ops[cur + 1]!.isSome
+            | _ => false
+          let nextCur := if shadowedLeader then cur + 1 else cur + irOpSlots op
           cur := nextCur
           if irOpIsTerminator op then
             stop := true

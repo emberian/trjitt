@@ -338,6 +338,12 @@ def arenaSlotDisciplineCheck (code : ByteArray) (initVm : VmState) : IO Unit := 
   let slot ← Arena.installCode arena code
   let r1 ← runSlot slot
   if r1.exitCode != 0 then throw <| IO.userError s!"NativeArena slot discipline: fresh slot exit {r1.exitCode}"
+  -- The C side rounds the code capacity up to the host page size, so fill it exactly: every
+  -- install that fits must succeed, and the first one that does not must fail (never wrap).
+  let cap := (← Arena.stats arena).codeCapBytes.toNat
+  let alignedLen := (code.size + 15) / 16 * 16
+  for _ in [1 : cap / alignedLen] do
+    let _ ← Arena.installCode arena code
   expectReject "install into a full arena (must not wrap)" (do let _ ← Arena.installCode arena code)
   let r2 ← runSlot slot
   if r2.exitCode != r1.exitCode || r2.regs != r1.regs || r2.cuLeft != r1.cuLeft then

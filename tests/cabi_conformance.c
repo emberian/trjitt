@@ -1,0 +1,563 @@
+/*
+ * cabi_conformance.c
+ * End-to-end conformance and warm-arena latency test covering all 10
+ * `include/lean_svm_jit.h` C ABI entrypoints (both linked and via `dlopen`).
+ */
+#include "lean_svm_jit.h"
+
+#include <dlfcn.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* Verify exact ABI struct sizes and offsets at compile time */
+_Static_assert(sizeof(LeanSvmJitContext) == 0xCC0, "LeanSvmJitContext must be 0xCC0 bytes");
+_Static_assert(sizeof(LeanSvmElfInfo) == 0x40, "LeanSvmElfInfo must be 0x40 bytes");
+_Static_assert(offsetof(LeanSvmJitContext, cu_remaining) == 0x58, "cu_remaining offset");
+_Static_assert(offsetof(LeanSvmJitContext, exit_code) == 0x60, "exit_code offset");
+_Static_assert(offsetof(LeanSvmJitContext, syscall_id) == 0x64, "syscall_id offset");
+_Static_assert(offsetof(LeanSvmJitContext, next_pc) == 0x68, "next_pc offset");
+_Static_assert(offsetof(LeanSvmJitContext, rodata_ptr) == 0x78, "rodata_ptr offset");
+_Static_assert(offsetof(LeanSvmJitContext, syscall_trampoline) == 0xB8, "syscall_trampoline offset");
+_Static_assert(offsetof(LeanSvmJitContext, call_frames) == 0xC0, "call_frames offset");
+
+#define CHECK(cond, msg)                                                              \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));         \
+            exit(1);                                                                  \
+        }                                                                             \
+    } while (0)
+
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void write_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void write_u64_le(uint8_t *p, uint64_t v) {
+    write_u32_le(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    write_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+typedef struct {
+    uint8_t b[8];
+} SbpfWord;
+
+static SbpfWord sbpf(uint8_t opc, uint8_t dst, uint8_t src, int16_t off, int32_t imm) {
+    SbpfWord w;
+    w.b[0] = opc;
+    w.b[1] = (uint8_t)((dst & 0x0FU) | ((src & 0x0FU) << 4));
+    write_u16_le(w.b + 2, (uint16_t)off);
+    write_u32_le(w.b + 4, (uint32_t)imm);
+    return w;
+}
+
+static uint8_t *build_sbpf_elf(
+    uint32_t sbpf_ver,
+    const uint8_t *code,
+    size_t code_len,
+    const uint8_t *rodata,
+    size_t rodata_len,
+    uint64_t entry_pc,
+    size_t *out_len
+) {
+    int has_ro = (rodata != NULL && rodata_len > 0);
+    uint16_t phnum = has_ro ? 2U : 1U;
+    size_t hdr_len = 64U + (size_t)phnum * 56U;
+    size_t ro_padded = (rodata_len + 7U) & ~(size_t)7U;
+    size_t total = hdr_len + (has_ro ? ro_padded : 0U) + code_len;
+
+    uint8_t *elf = (uint8_t *)calloc(1, total);
+    CHECK(elf != NULL, "calloc ELF buffer");
+
+    elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 2; /* ELFCLASS64 */
+    elf[5] = 1; /* ELFDATA2LSB */
+    elf[6] = 1; /* EV_CURRENT */
+    write_u16_le(elf + 16, 3U); /* ET_DYN */
+    write_u16_le(elf + 18, (sbpf_ver == 0U) ? 247U : 263U); /* EM_BPF / EM_SBPF */
+    write_u32_le(elf + 20, 1U);
+    write_u64_le(elf + 24, 0x100000000ULL + entry_pc * 8ULL);
+    write_u64_le(elf + 32, 64ULL); /* e_phoff */
+    write_u32_le(elf + 48, sbpf_ver); /* e_flags */
+    write_u16_le(elf + 52, 64U);
+    write_u16_le(elf + 54, 56U);
+    write_u16_le(elf + 56, phnum);
+
+    size_t cur = hdr_len;
+    size_t ph_idx = 0;
+    if (has_ro) {
+        size_t ro_off = cur;
+        memcpy(elf + ro_off, rodata, rodata_len);
+        cur += ro_padded;
+        size_t po = 64U + ph_idx * 56U;
+        uint64_t ro_vaddr = (sbpf_ver == 3U) ? 0ULL : 0x100000000ULL;
+        write_u32_le(elf + po + 0, 1U); /* PT_LOAD */
+        write_u32_le(elf + po + 4, 4U); /* PF_R */
+        write_u64_le(elf + po + 8, (uint64_t)ro_off);
+        write_u64_le(elf + po + 16, ro_vaddr);
+        write_u64_le(elf + po + 32, (uint64_t)ro_padded);
+        write_u64_le(elf + po + 40, (uint64_t)ro_padded);
+        write_u64_le(elf + po + 48, 8ULL);
+        ph_idx++;
+    }
+
+    size_t text_off = cur;
+    memcpy(elf + text_off, code, code_len);
+    size_t po = 64U + ph_idx * 56U;
+    write_u32_le(elf + po + 0, 1U); /* PT_LOAD */
+    write_u32_le(elf + po + 4, 5U); /* PF_R | PF_X */
+    write_u64_le(elf + po + 8, (uint64_t)text_off);
+    write_u64_le(elf + po + 16, 0x100000000ULL);
+    write_u64_le(elf + po + 32, (uint64_t)code_len);
+    write_u64_le(elf + po + 40, (uint64_t)code_len);
+    write_u64_le(elf + po + 48, 8ULL);
+
+    *out_len = total;
+    return elf;
+}
+
+/* Custom user syscall callback verifying `ctx->syscall_trampoline` override */
+static uint32_t g_custom_syscall_seen_id = 0;
+static int64_t custom_syscall_cb(LeanSvmJitContext *ctx) {
+    g_custom_syscall_seen_id = ctx->syscall_id;
+    if (ctx->syscall_id == 0x12345678U) {
+        if (ctx->cu_remaining < 50ULL) {
+            ctx->exit_code = LEAN_SVM_EXIT_OOC;
+            return LEAN_SVM_EXIT_OOC;
+        }
+        ctx->cu_remaining -= 50ULL;
+        ctx->regs[0] = ctx->regs[1] * 3ULL + ctx->regs[2] + 7ULL;
+        ctx->exit_code = LEAN_SVM_EXIT_OK;
+        return 0;
+    }
+    ctx->exit_code = LEAN_SVM_EXIT_SYSCALL;
+    return LEAN_SVM_EXIT_SYSCALL;
+}
+
+static void test_abi_version_parse_and_verify(void) {
+    /* 1. lean_svm_jit_abi_version */
+    uint64_t ver = lean_svm_jit_abi_version();
+    CHECK(ver == 0x000100000000000FULL, "ABI version must be 0x000100000000000F");
+    printf("[cabi 1/10] lean_svm_jit_abi_version = 0x%016" PRIx64 " PASS\n", ver);
+
+    /* 2. lean_svm_jit_parse_elf */
+    SbpfWord simple[2] = {
+        sbpf(0xB7, 0, 0, 0, 42),
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    const uint8_t ro_bytes[8] = {'T', 'R', 'J', 'I', 'T', 'T', '!', '!'};
+    size_t elf_len = 0;
+    uint8_t *elf = build_sbpf_elf(3U, (const uint8_t *)simple, sizeof(simple),
+                                  ro_bytes, sizeof(ro_bytes), 0ULL, &elf_len);
+    LeanSvmElfInfo info;
+    int64_t prc = lean_svm_jit_parse_elf(elf, (uint64_t)elf_len, &info);
+    CHECK(prc == 0, "parse_elf valid v3 ELF failed");
+    CHECK(info.sbpf_version == 3ULL, "info.sbpf_version == 3");
+    CHECK(info.text_len == sizeof(simple), "info.text_len");
+    CHECK(info.rodata_len == 8ULL, "info.rodata_len");
+    CHECK(info.entry_pc == 0ULL, "info.entry_pc");
+    CHECK(info.text_vaddr == 0x100000000ULL, "info.text_vaddr");
+    CHECK(info.rodata_vaddr == 0ULL, "info.rodata_vaddr");
+    CHECK(lean_svm_jit_parse_elf(elf, 16ULL, &info) == -1, "parse_elf short buffer must return -1");
+    elf[0] = 0x00;
+    CHECK(lean_svm_jit_parse_elf(elf, (uint64_t)elf_len, &info) < 0, "parse_elf bad magic must fail");
+    free(elf);
+    printf("[cabi 2/10] lean_svm_jit_parse_elf PASS\n");
+
+    /* 3. lean_svm_jit_verify_sbpf */
+    CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)simple, sizeof(simple), 3U) == 0,
+          "verify_sbpf valid v3");
+    CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)simple, sizeof(simple), 0U) == 0,
+          "verify_sbpf valid v0");
+
+    SbpfWord bad_r10[2] = {
+        sbpf(0xB7, 10, 0, 0, 1),
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)bad_r10, sizeof(bad_r10), 3U) < 0,
+          "verify_sbpf must reject r10 write");
+
+    SbpfWord bad_jmp[1] = { sbpf(0x05, 0, 0, 50, 0) };
+    CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)bad_jmp, sizeof(bad_jmp), 3U) < 0,
+          "verify_sbpf must reject OOB jump");
+
+    SbpfWord ret9d[1] = { sbpf(0x9D, 0, 0, 0, 0) };
+    CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)ret9d, sizeof(ret9d), 3U) == 0,
+          "verify_sbpf v3 accepts 0x9d RETURN");
+    CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)ret9d, sizeof(ret9d), 2U) < 0,
+          "verify_sbpf v2 rejects 0x9d RETURN");
+    printf("[cabi 3/10] lean_svm_jit_verify_sbpf PASS\n");
+
+    /* 4. lean_svm_jit_compile_block */
+    uint8_t code_buf[4096];
+    int64_t nbytes = lean_svm_jit_compile_block((const uint8_t *)simple, sizeof(simple),
+                                                0ULL, 3U, code_buf, sizeof(code_buf));
+    CHECK(nbytes > 0 && nbytes <= (int64_t)sizeof(code_buf), "compile_block emitted valid bytes");
+    int64_t small_rc = lean_svm_jit_compile_block((const uint8_t *)simple, sizeof(simple),
+                                                  0ULL, 3U, code_buf, 4ULL);
+    CHECK(small_rc == -2, "compile_block undersized buffer must return -2");
+    int64_t bad_pc_rc = lean_svm_jit_compile_block((const uint8_t *)simple, sizeof(simple),
+                                                   99ULL, 3U, code_buf, sizeof(code_buf));
+    CHECK(bad_pc_rc == -1, "compile_block OOB start_pc must return -1");
+    printf("[cabi 4/10] lean_svm_jit_compile_block (%lld native bytes) PASS\n", (long long)nbytes);
+}
+
+static void test_exec_native_callreg_and_syscalls(void) {
+    /* 5a. Sum 1..100 = 5050 via `lean_svm_jit_exec_native` */
+    SbpfWord sum100[6] = {
+        sbpf(0xB7, 0, 0, 0, 0),    /* r0 = 0 */
+        sbpf(0xB7, 1, 0, 0, 100),  /* r1 = 100 */
+        sbpf(0x0F, 0, 1, 0, 0),    /* loop: r0 += r1 */
+        sbpf(0x17, 1, 0, 0, 1),    /* r1 -= 1 */
+        sbpf(0x55, 1, 0, -3, 0),   /* jne r1, 0, loop */
+        sbpf(0x95, 0, 0, 0, 0)     /* exit */
+    };
+    LeanSvmJitContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cu_remaining = 10000ULL;
+    int64_t rc = lean_svm_jit_exec_native((const uint8_t *)sum100, sizeof(sum100),
+                                          3U, LEAN_SVM_MODE_EAGER, &ctx);
+    CHECK(rc == LEAN_SVM_EXIT_OK, "sum100 exit ok");
+    CHECK(ctx.regs[0] == 5050ULL, "sum100 r0 == 5050");
+    /* 2 setup + 100*3 loop + 1 exit = 303 CU */
+    CHECK(ctx.cu_remaining == 10000ULL - 303ULL, "sum100 exact CU");
+
+    /* 5b. Indirect `callReg` (`CALLX`, 0x8d) valid dispatch + interior-PC target + callee-saved r6..r9!
+     * Layout (v3, callx uses dst):
+     *   0..1: lddw r2, 0x100000058 (pc=11 = helper entry)
+     *   2:    mov64 r6, 0x1234     (callee-saved sentinel)
+     *   3:    mov64 r1, 10         (arg)
+     *   4:    callx r2             (pc=11 -> returns 25)
+     *   5:    add64 r6, r0         (r6 = 0x1234 + 25 = 0x124D, verifying r6 survived clobber!)
+     *   6:    mov64 r1, 100        (arg)
+     *   7:    add64 r2, 8          (r2 = 0x100000060 -> interior pc=12!)
+     *   8:    callx r2             (pc=12 -> returns 115)
+     *   9:    add64 r0, r6         (115 + 0x124D = 0x12C0 = 4800)
+     *   10:   exit
+     *   11:   mov64 r6, 0x7777     (helper entry: clobbers r6!)
+     *   12:   mov64 r0, r1         (interior pc=12: r0 = r1)
+     *   13:   add64 r0, 15         (r0 += 15)
+     *   14:   exit                 (returns to caller!)
+     */
+    SbpfWord callx_v3[15] = {
+        sbpf(0x18, 2, 0, 0, 11 * 8),       /* 0..1: r2 = 0x1_0000_0058 (pc=11) */
+        sbpf(0x00, 0, 0, 0, 1),
+        sbpf(0xB7, 6, 0, 0, 0x1234),       /* 2: r6 = 0x1234 */
+        sbpf(0xB7, 1, 0, 0, 10),           /* 3: r1 = 10 */
+        sbpf(0x8D, 2, 0, 0, 0),            /* 4: callx r2 (pc=11) -> r0 = 25 */
+        sbpf(0x0F, 6, 0, 0, 0),            /* 5: r6 = 0x1234 + 25 = 0x124D */
+        sbpf(0xB7, 1, 0, 0, 100),          /* 6: r1 = 100 */
+        sbpf(0x07, 2, 0, 0, 8),            /* 7: r2 = 0x1_0000_0060 (interior pc=12!) */
+        sbpf(0x8D, 2, 0, 0, 0),            /* 8: callx r2 (pc=12) -> r0 = 115 */
+        sbpf(0x0F, 0, 6, 0, 0),            /* 9: r0 = 115 + 0x124D = 0x12C0 = 4800 */
+        sbpf(0x95, 0, 0, 0, 0),            /* 10: exit */
+        sbpf(0xB7, 6, 0, 0, 0x7777),       /* 11: helper entry (clobbers r6!) */
+        sbpf(0xBF, 0, 1, 0, 0),            /* 12: interior pc=12: r0 = r1 */
+        sbpf(0x07, 0, 0, 0, 15),           /* 13: r0 += 15 */
+        sbpf(0x95, 0, 0, 0, 0)             /* 14: return */
+    };
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cu_remaining = 5000ULL;
+    ctx.regs[10] = LEAN_SVM_MM_STACK_START + 4096ULL;
+    rc = lean_svm_jit_exec_native((const uint8_t *)callx_v3, sizeof(callx_v3),
+                                  3U, LEAN_SVM_MODE_ON_THE_FLY, &ctx);
+    CHECK(rc == LEAN_SVM_EXIT_OK, "callx_v3 valid + interior PC exit ok");
+    CHECK(ctx.regs[0] == (0x1234ULL + 25ULL + 115ULL), "callx_v3 r0 == 4800");
+    CHECK(ctx.regs[10] == LEAN_SVM_MM_STACK_START + 4096ULL, "callx_v3 r10 restored");
+
+    /* 5b-v0: Indirect `callReg` in sBPF v0 (`imm` encodes reg, stack frame gap +8192 restored) */
+    SbpfWord callx_v0[7] = {
+        sbpf(0x18, 3, 0, 0, 5 * 8),        /* 0..1: r3 = 0x1_0000_0028 (pc=5) */
+        sbpf(0x00, 0, 0, 0, 1),
+        sbpf(0xB7, 1, 0, 0, 21),           /* 2: r1 = 21 */
+        sbpf(0x8D, 0, 0, 0, 3),            /* 3: v0 callx imm=3 -> pc=5 */
+        sbpf(0x95, 0, 0, 0, 0),            /* 4: exit */
+        sbpf(0x0F, 0, 1, 0, 0),            /* 5: r0 += r1 */
+        sbpf(0x95, 0, 0, 0, 0)             /* 6: return */
+    };
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cu_remaining = 1000ULL;
+    ctx.regs[0] = 21ULL;
+    ctx.regs[10] = LEAN_SVM_MM_STACK_START + 4096ULL;
+    rc = lean_svm_jit_exec_native((const uint8_t *)callx_v0, sizeof(callx_v0),
+                                  0U, LEAN_SVM_MODE_EAGER, &ctx);
+    CHECK(rc == LEAN_SVM_EXIT_OK, "callx_v0 exit ok");
+    CHECK(ctx.regs[0] == 42ULL, "callx_v0 r0 == 42");
+    CHECK(ctx.regs[10] == LEAN_SVM_MM_STACK_START + 4096ULL, "callx_v0 r10 restored");
+
+    /* 5c. Invalid `callReg` targets: unaligned & LDDW-mid slot must trap cleanly! */
+    SbpfWord callx_lddw_mid[4] = {
+        sbpf(0x18, 2, 0, 0, 1 * 8),        /* 0..1: r2 = 0x1_0000_0008 (pc=1 = LDDW slot 2!) */
+        sbpf(0x00, 0, 0, 0, 1),
+        sbpf(0x8D, 2, 0, 0, 0),            /* 2: callx r2 -> invalidCallTarget! */
+        sbpf(0x95, 0, 0, 0, 0)             /* 3: exit */
+    };
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cu_remaining = 1000ULL;
+    rc = lean_svm_jit_exec_native((const uint8_t *)callx_lddw_mid, sizeof(callx_lddw_mid),
+                                  3U, LEAN_SVM_MODE_EAGER, &ctx);
+    CHECK(rc == LEAN_SVM_EXIT_INVALID_OP, "callx to LDDW slot 2 must trap INVALID_OP");
+
+    /* 5d. Built-in Solana syscalls (`sol_memset_` + `sol_memcpy_`) with trampoline == 0 */
+    uint8_t heap_buf[64];
+    memset(heap_buf, 0, sizeof(heap_buf));
+    SbpfWord sys_builtin[10] = {
+        /* sol_memset_(dst=heap+0, val=0xAB, len=8) -> hash 0x3770fb22 */
+        sbpf(0x18, 1, 0, 0, 0),
+        sbpf(0x00, 0, 0, 0, 3),            /* r1 = 0x3_0000_0000 */
+        sbpf(0xB7, 2, 0, 0, 0xAB),         /* r2 = 0xAB */
+        sbpf(0xB7, 3, 0, 0, 8),            /* r3 = 8 */
+        sbpf(0x85, 0, 0, 0, (int32_t)0x3770fb22U), /* call sol_memset_ */
+        /* sol_memcpy_(dst=heap+16, src=heap+0, len=8) -> hash 0x717cc4a3 */
+        sbpf(0x07, 1, 0, 0, 16),           /* r1 = heap+16 */
+        sbpf(0x18, 2, 0, 0, 0),
+        sbpf(0x00, 0, 0, 0, 3),            /* r2 = heap+0 */
+        sbpf(0x85, 0, 0, 0, (int32_t)0x717cc4a3U), /* call sol_memcpy_ */
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cu_remaining = 5000ULL;
+    ctx.heap_ptr = (uint64_t)(uintptr_t)heap_buf;
+    ctx.heap_len = sizeof(heap_buf);
+    rc = lean_svm_jit_exec_native((const uint8_t *)sys_builtin, sizeof(sys_builtin),
+                                  3U, LEAN_SVM_MODE_EAGER, &ctx);
+    CHECK(rc == LEAN_SVM_EXIT_OK, "built-in sol_memset_ + sol_memcpy_ exit ok");
+    for (int i = 0; i < 8; i++) {
+        CHECK(heap_buf[i] == 0xABU && heap_buf[16 + i] == 0xABU, "sol_memset/memcpy bytes");
+    }
+
+    /* 5e. Custom host `ctx->syscall_trampoline` override */
+    SbpfWord sys_custom[4] = {
+        sbpf(0xB7, 1, 0, 0, 14),
+        sbpf(0xB7, 2, 0, 0, 5),
+        sbpf(0x85, 0, 0, 0, (int32_t)0x12345678U),
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cu_remaining = 1000ULL;
+    ctx.syscall_trampoline = (uint64_t)(uintptr_t)custom_syscall_cb;
+    g_custom_syscall_seen_id = 0;
+    rc = lean_svm_jit_exec_native((const uint8_t *)sys_custom, sizeof(sys_custom),
+                                  3U, LEAN_SVM_MODE_EAGER, &ctx);
+    CHECK(rc == LEAN_SVM_EXIT_OK, "custom syscall_trampoline exit ok");
+    CHECK(g_custom_syscall_seen_id == 0x12345678U, "custom syscall_id propagated");
+    CHECK(ctx.regs[0] == (14ULL * 3ULL + 5ULL + 7ULL), "custom syscall r0 == 54");
+    CHECK(ctx.cu_remaining == 1000ULL - 4ULL - 50ULL, "custom syscall exact CU");
+
+    printf("[cabi 5/10] lean_svm_jit_exec_native (sum100 + callReg + built-in & custom syscalls) PASS\n");
+}
+
+static void test_run_elf_and_litesvm(void) {
+    /* 6. lean_svm_jit_run_elf with .rodata read (v3 rodata @ 0x0) */
+    uint8_t ro_data[8];
+    write_u64_le(ro_data, 0xCAFEBABE12345678ULL);
+    SbpfWord read_ro[3] = {
+        sbpf(0xB7, 2, 0, 0, 0),            /* r2 = 0 (v3 rodata start) */
+        sbpf(0x79, 0, 2, 0, 0),            /* r0 = *(u64*)[r2+0] */
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    size_t ro_elf_len = 0;
+    uint8_t *ro_elf = build_sbpf_elf(3U, (const uint8_t *)read_ro, sizeof(read_ro),
+                                     ro_data, sizeof(ro_data), 0ULL, &ro_elf_len);
+    LeanSvmJitContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cu_remaining = 1000ULL;
+    int64_t rc = lean_svm_jit_run_elf(ro_elf, (uint64_t)ro_elf_len, LEAN_SVM_MODE_EAGER, &ctx);
+    CHECK(rc == LEAN_SVM_EXIT_OK, "run_elf v3 rodata read ok");
+    CHECK(ctx.regs[0] == 0xCAFEBABE12345678ULL, "run_elf v3 rodata exact value");
+    free(ro_elf);
+    printf("[cabi 6/10] lean_svm_jit_run_elf PASS\n");
+
+    /* 7..10. litesvm_new / litesvm_context / litesvm_execute_elf / litesvm_free */
+    LiteSvmInstance *vm = litesvm_new();
+    CHECK(vm != NULL, "litesvm_new non-NULL");
+    LeanSvmJitContext *vm_ctx = litesvm_context(vm);
+    CHECK(vm_ctx == (LeanSvmJitContext *)vm, "litesvm_context identity == vm");
+    CHECK(vm_ctx->stack_len == 0x10000ULL && vm_ctx->heap_len == 0x8000ULL && vm_ctx->input_len == 0x10000ULL,
+          "litesvm default guest regions");
+    printf("[cabi 7-8/10] litesvm_new + litesvm_context PASS\n");
+
+    /* Recursive factorial(10) = 3,628,800 via internal CALL */
+    SbpfWord fact_code[11] = {
+        sbpf(0xB7, 1, 0, 0, 10),
+        sbpf(0x85, 0, 1, 0, 1),   /* call pc=3 */
+        sbpf(0x95, 0, 0, 0, 0),   /* exit */
+        sbpf(0x25, 1, 0, 2, 1),   /* jgt r1, 1, +2 -> pc=6 */
+        sbpf(0xB7, 0, 0, 0, 1),   /* mov r0, 1 */
+        sbpf(0x95, 0, 0, 0, 0),   /* exit */
+        sbpf(0xBF, 6, 1, 0, 0),   /* mov r6, r1 */
+        sbpf(0x17, 1, 0, 0, 1),   /* sub r1, 1 */
+        sbpf(0x85, 0, 1, 0, -6),  /* call pc=3 */
+        sbpf(0x2F, 0, 6, 0, 0),   /* mul r0, r6 */
+        sbpf(0x95, 0, 0, 0, 0)    /* exit */
+    };
+    size_t fact_len = 0;
+    uint8_t *fact_elf = build_sbpf_elf(3U, (const uint8_t *)fact_code, sizeof(fact_code),
+                                       NULL, 0, 0ULL, &fact_len);
+    uint64_t r0 = 0;
+    rc = litesvm_execute_elf(vm, fact_elf, (uint64_t)fact_len, 200000ULL, &r0);
+    CHECK(rc == LEAN_SVM_EXIT_OK, "litesvm factorial(10) exit ok");
+    CHECK(r0 == 3628800ULL, "litesvm factorial(10) == 3628800");
+
+    /* Adversarial trap matrix through litesvm_execute_elf (0 hardware signals!) */
+    const uint8_t dummy_ro[8] = {'R', 'O', 'D', 'A', 'T', 'A', '!', '!'};
+
+    /* Trap 1: div64 by zero (v3) */
+    SbpfWord t_div0[4] = {
+        sbpf(0xB7, 0, 0, 0, 42),
+        sbpf(0xB7, 1, 0, 0, 0),
+        sbpf(0x3F, 0, 1, 0, 0),
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    /* Trap 2: sdiv64 INT64_MIN / -1 (v2 PQR: mov32+hor64 + 0xde) */
+    SbpfWord t_sdiv_ovf[5] = {
+        sbpf(0xB4, 0, 0, 0, 0),
+        sbpf(0xF7, 0, 0, 0, (int32_t)0x80000000U), /* hor64 r0, 0x80000000 -> INT64_MIN */
+        sbpf(0xB7, 1, 0, 0, -1),
+        sbpf(0xDE, 0, 1, 0, 0),                    /* v2 PQR sdiv64 r0, r1 */
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    /* Trap 3: OOB read at 0x500000000 */
+    SbpfWord t_oob[4] = {
+        sbpf(0x18, 1, 0, 0, 0),
+        sbpf(0x00, 0, 0, 0, 5),
+        sbpf(0x79, 0, 1, 0, 0),
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    /* Trap 4: rodata write blocked (v3 rodata @ 0) */
+    SbpfWord t_ro_wr[3] = {
+        sbpf(0xB7, 1, 0, 0, 0),
+        sbpf(0x7A, 1, 0, 0, 99),
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    /* Trap 5: infinite loop OOC */
+    SbpfWord t_ooc[1] = { sbpf(0x05, 0, 0, -1, 0) };
+    /* Trap 6: infinite recursion CALL_DEPTH */
+    SbpfWord t_depth[2] = { sbpf(0x85, 0, 1, 0, -1), sbpf(0x95, 0, 0, 0, 0) };
+
+    struct {
+        const char *name;
+        uint32_t ver;
+        const SbpfWord *code;
+        size_t bytes;
+        int64_t expected;
+    } traps[6] = {
+        {"div64_by_zero",        3U, t_div0,     sizeof(t_div0),     LEAN_SVM_EXIT_DIV_ZERO},
+        {"sdiv64_int64min_neg1", 2U, t_sdiv_ovf, sizeof(t_sdiv_ovf), LEAN_SVM_EXIT_DIV_ZERO},
+        {"oob_read",             3U, t_oob,      sizeof(t_oob),      LEAN_SVM_EXIT_MEM_VIOLATION},
+        {"rodata_write_blocked", 3U, t_ro_wr,    sizeof(t_ro_wr),    LEAN_SVM_EXIT_MEM_VIOLATION},
+        {"infinite_loop_ooc",    3U, t_ooc,      sizeof(t_ooc),      LEAN_SVM_EXIT_OOC},
+        {"infinite_call_depth",  3U, t_depth,    sizeof(t_depth),    LEAN_SVM_EXIT_CALL_DEPTH}
+    };
+    for (int i = 0; i < 6; i++) {
+        size_t tlen = 0;
+        uint8_t *telf = build_sbpf_elf(traps[i].ver, (const uint8_t *)traps[i].code, traps[i].bytes,
+                                       dummy_ro, sizeof(dummy_ro), 0ULL, &tlen);
+        int64_t trc = litesvm_execute_elf(vm, telf, (uint64_t)tlen, 500ULL, &r0);
+        if (trc != traps[i].expected) {
+            fprintf(stderr, "[FAIL] trap %s: got %lld, expected %lld\n",
+                    traps[i].name, (long long)trc, (long long)traps[i].expected);
+            exit(1);
+        }
+        free(telf);
+    }
+
+    /* Warm persistent W^X arena benchmark: 20,000 repeated `litesvm_execute_elf` calls */
+    const int N_ITERS = 20000;
+    uint64_t t0 = monotonic_ns();
+    for (int i = 0; i < N_ITERS; i++) {
+        rc = litesvm_execute_elf(vm, fact_elf, (uint64_t)fact_len, 200000ULL, &r0);
+        CHECK(rc == 0 && r0 == 3628800ULL, "warm loop factorial(10)");
+    }
+    uint64_t dt_ns = monotonic_ns() - t0;
+    double ns_per_call = (double)dt_ns / (double)N_ITERS;
+    printf("[cabi 9/10] litesvm_execute_elf (factorial(10)=3628800, 6/6 traps, warm %.1f ns/call over %d calls) PASS\n",
+           ns_per_call, N_ITERS);
+    CHECK(ns_per_call < 1000.0, "warm litesvm_execute_elf must run at sub-microsecond (< 1000 ns) speed!");
+
+    free(fact_elf);
+    CHECK(litesvm_free(vm) == 0, "litesvm_free(vm) == 0");
+    CHECK(litesvm_free(NULL) == 0, "litesvm_free(NULL) == 0");
+    printf("[cabi 10/10] litesvm_free PASS\n");
+}
+
+static void test_dlopen_shared_lib(const char *so_path) {
+    void *h = dlopen(so_path, RTLD_NOW);
+    if (!h) {
+        fprintf(stderr, "[FAIL] dlopen(%s) failed: %s\n", so_path, dlerror());
+        exit(1);
+    }
+    const char *syms[10] = {
+        "lean_svm_jit_abi_version",
+        "lean_svm_jit_parse_elf",
+        "lean_svm_jit_verify_sbpf",
+        "lean_svm_jit_compile_block",
+        "lean_svm_jit_exec_native",
+        "lean_svm_jit_run_elf",
+        "litesvm_new",
+        "litesvm_free",
+        "litesvm_context",
+        "litesvm_execute_elf"
+    };
+    for (int i = 0; i < 10; i++) {
+        void *p = dlsym(h, syms[i]);
+        if (!p) {
+            fprintf(stderr, "[FAIL] dlsym(%s) missing in %s: %s\n", syms[i], so_path, dlerror());
+            exit(1);
+        }
+    }
+    uint64_t (*fn_ver)(void) = (uint64_t (*)(void))dlsym(h, "lean_svm_jit_abi_version");
+    CHECK(fn_ver() == 0x000100000000000FULL, "dlopen abi_version match");
+    printf("[dlopen] Verified all 10 exported symbols via dlopen(%s) PASS\n", so_path);
+    dlclose(h);
+}
+
+int main(int argc, char **argv) {
+    test_abi_version_parse_and_verify();
+    test_exec_native_callreg_and_syscalls();
+    test_run_elf_and_litesvm();
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--dlopen") == 0 && i + 1 < argc) {
+            test_dlopen_shared_lib(argv[++i]);
+        } else if (strcmp(argv[i], "--elf") == 0 && i + 1 < argc) {
+            const char *path = argv[++i];
+            FILE *f = fopen(path, "rb");
+            CHECK(f != NULL, "open external ELF file");
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            CHECK(sz > 64, "external ELF size > 64");
+            uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+            CHECK(buf != NULL, "malloc external ELF");
+            CHECK(fread(buf, 1, (size_t)sz, f) == (size_t)sz, "read external ELF");
+            fclose(f);
+            LeanSvmElfInfo info;
+            int64_t rc = lean_svm_jit_parse_elf(buf, (uint64_t)sz, &info);
+            CHECK(rc == 0, "parse_elf external .so");
+            printf("[ext-elf] %s: v%" PRIu64 ", .text=%" PRIu64 "B, .rodata=%" PRIu64 "B, entry_pc=%" PRIu64 " PASS\n",
+                   path, info.sbpf_version, info.text_len, info.rodata_len, info.entry_pc);
+            free(buf);
+        }
+    }
+
+    printf("\n[ALL PASS] 10/10 include/lean_svm_jit.h C ABI conformance tests PASSED!\n");
+    return 0;
+}

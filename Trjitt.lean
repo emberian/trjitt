@@ -1,8 +1,10 @@
 import Arm.Exec
 import ZellicX86.Spec.Step
 import Trjitt.AxiomGate
+import Trjitt.ElfReloc
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
+import Trjitt.SvmSyscalls
 import Trjitt.CostedIsa
 import Trjitt.Pass.ParallelMoves
 import Trjitt.Pass.Ir
@@ -11,6 +13,7 @@ import Trjitt.Pass.WindowedRce
 import Trjitt.Pass.DynamicFrame
 import Trjitt.Pass.Peephole
 import Trjitt.Pass.Pipeline
+import Trjitt.Pass.SuperInsn
 import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem
 import Trjitt.Lcnf.LinearCheck
@@ -20,9 +23,14 @@ import Trjitt.Lcnf.ReflectDef
 import Trjitt.Tactics.Core
 import Trjitt.Emit.Arm64Encoder
 import Trjitt.Emit.Arm64
+import Trjitt.Emit.SuperInsnArm64
+import Trjitt.Emit.X64Encoder
+import Trjitt.Emit.X64Step
+import Trjitt.Emit.X64
 import Trjitt.NativeExec
 import Trjitt.Cfg.MultiBlock
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd
 import Trjitt.DiffFuzz
 import Trjitt.Bench
+import Trjitt.CAbiExports

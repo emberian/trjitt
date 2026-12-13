@@ -1,6 +1,7 @@
 import Trjitt
 
 open Trjitt.Sbpf
+open Trjitt.SvmSyscalls
 open Trjitt.Pass.Ir
 open Trjitt.Pass.Pipeline
 open Trjitt.NativeExec
@@ -16,6 +17,16 @@ open Trjitt.Bench
 #trjitt_verify_axioms ZellicX86.step
 #trjitt_verify_axioms Trjitt.Machine.PagePerm.not_write_and_exec
 #trjitt_verify_axioms Trjitt.Machine.CostedIsa.writeThenExecWithoutFlush_traps
+#trjitt_verify_axioms Trjitt.ElfReloc.packLddw64_unpack_roundtrip
+#trjitt_verify_axioms Trjitt.ElfReloc.writeLddw64_decode_roundtrip
+#trjitt_verify_axioms Trjitt.ElfReloc.applyReloc_preserves_text_size
+#trjitt_verify_axioms Trjitt.ElfReloc.murmur3_32_known_vectors
+#trjitt_verify_axioms Trjitt.Sbpf.decodeAt_0x9d_v3_only
+#trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_wf
+#trjitt_verify_axioms Trjitt.SvmSyscalls.optimizeSbpf_sound_solanaBuiltin
+#trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_invariants
+#trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_memcpy_overlap_aborts
+#trjitt_verify_axioms Trjitt.SvmSyscalls.svm_ctx_abi_layout_verified
 #trjitt_verify_axioms Trjitt.Pass.ParallelMoves.execMoves_spec
 #trjitt_verify_axioms Trjitt.Pass.Ir.liftSbpf_exact
 #trjitt_verify_axioms Trjitt.Pass.WindowedRce.windowedRce_sound
@@ -26,6 +37,12 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.EndToEnd.sbpf_optimize_to_zellicX86_e2e_sound
 #trjitt_verify_axioms Trjitt.Emit.Arm64.compileNonDivAluBlock_pure_lnsym_sound
 #trjitt_verify_axioms Trjitt.Emit.Arm64.compileAluBlock_arm64_sound
+#trjitt_verify_axioms Trjitt.Emit.X64.emitAluX64_zellic_sound
+#trjitt_verify_axioms Trjitt.Emit.X64.emitGuardedDiv64Core_zellic_sound
+#trjitt_verify_axioms Trjitt.Emit.X64.emitGuardedDiv32Core_zellic_sound
+#trjitt_verify_axioms Trjitt.Emit.X64.emitGuardedDivX64_zellic_sound
+#trjitt_verify_axioms Trjitt.Emit.X64.compileJccX64_zellic_sound
+#trjitt_verify_axioms Trjitt.Emit.X64.compileAluBlockX64_zellic_sound
 
 /-- Assemble little-endian 32-bit words into a `ByteArray`. -/
 private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do
@@ -37,6 +54,13 @@ private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do
     out := out.push ((w >>> 24) &&& 0xFF).toUInt8
   return out
 
+/-- Native SysV x86-64 JIT backend verified over `ZellicX86`. -/
+private def x64Backend : JitBackend := {
+  name        := "x86_64-zellic"
+  compileSbpf := Trjitt.Emit.X64.compileSbpfX64Bytes
+  compileIr   := Trjitt.Emit.X64.compileIrX64Bytes
+}
+
 /-- Select the compiled native JIT backend for the current host architecture. -/
 private def nativeBackendForHost : HostArch → Option JitBackend
   | .arm64 => some {
@@ -44,6 +68,7 @@ private def nativeBackendForHost : HostArch → Option JitBackend
       compileSbpf := Trjitt.Emit.Arm64.compileSbpfArm64
       compileIr   := Trjitt.Emit.Arm64.compileIrArm64
     }
+  | .x86_64 => some x64Backend
   | _ => none
 
 private def archName : HostArch → String
@@ -84,19 +109,32 @@ private def formatFixed3 (num den : Nat) : String :=
     s!"{whole}.{fracStr}"
 
 private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputBytes : ByteArray)
-    (cuLimit : Int64) (benchIters : Nat) (backend? : Option JitBackend) : IO Unit := do
+    (cuLimit : Int64) (benchIters : Nat) (backend? : Option JitBackend)
+    (enableSyscalls : Bool := true) (heapSize : Nat := 32768) : IO Unit := do
+  let tParse0 ← IO.monoNanosNow
   let loaded ← match parseElf elfBytes with
     | .ok l => pure l
     | .error e => throw <| IO.userError s!"parseElf failed for {sourceLabel}: {repr e}"
   let prog ← match verifyProgram loaded.version loaded.text loaded.entryPc with
     | .ok p => pure p
     | .error e => throw <| IO.userError s!"verifyProgram failed for {sourceLabel}: {repr e}"
+  let tParse1 ← IO.monoNanosNow
   let optIr := optimizeSbpf prog
   let stats := collectPipelineStats optIr
+  let tOpt1 ← IO.monoNanosNow
 
-  let stackSize : Nat := 4096
+  let hasInternalCalls := prog.insns.any fun o => match o with
+    | some (.callImm _) | some (.callReg _) => true
+    | _ => false
+  let stackSize : Nat :=
+    if !hasInternalCalls then 4096
+    else if loaded.version.stackFrameGaps then 131072
+    else 65536
+  let initR10 : UInt64 :=
+    if loaded.version.manualStackFrameBump then 0x200000000 + stackSize.toUInt64
+    else 0x200000000 + 4096
   let initRegs : Array UInt64 := #[
-    0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200000000 + stackSize.toUInt64
+    0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, initR10
   ]
   let roVaddr := if loaded.version.lowerRodataVaddr then 0 else loaded.rodataVaddr
   let initVm : VmState := {
@@ -107,56 +145,73 @@ private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputByte
     mem    := {
       rodata := { vaddr := roVaddr, data := loaded.rodata, writable := false }
       stack  := { vaddr := 0x200000000, data := ByteArray.mk (Array.replicate stackSize 0), writable := true }
-      heap   := { vaddr := 0x300000000, data := ByteArray.empty, writable := true }
+      heap   := { vaddr := 0x300000000, data := ByteArray.mk (Array.replicate heapSize 0), writable := true }
       input  := { vaddr := 0x400000000, data := inputBytes, writable := true }
     }
   }
+  let sysHandler : SyscallHandler :=
+    if enableSyscalls then solanaBuiltinSyscallHandler else defaultSyscallHandler
   let fuel : Nat := cuLimit.toInt.toNat + 16
-  let (refCode, refVm) ← match Trjitt.Sbpf.runFuel prog defaultSyscallHandler fuel initVm with
+  let (refCode, refVm) ← match Trjitt.Sbpf.runFuel prog sysHandler fuel initVm with
     | .halt c s => pure (c, s)
     | .cont _   => throw <| IO.userError s!"{sourceLabel}: reference interpreter did not halt"
-  let (optCode, optVm) ← match runIrFuel optIr defaultSyscallHandler fuel initVm with
+  let (optCode, optVm) ← match runIrFuel optIr sysHandler fuel initVm with
     | .halt c s => pure (c, s)
     | .cont _   => throw <| IO.userError s!"{sourceLabel}: optimized IR interpreter did not halt"
   if optCode != refCode || optVm.cu != refVm.cu || (refCode == .ok && optVm.getReg 0 != refVm.getReg 0) ||
-     optVm.mem.input.data != refVm.mem.input.data || optVm.mem.stack.data != refVm.mem.stack.data then
+     optVm.mem.input.data != refVm.mem.input.data || optVm.mem.stack.data != refVm.mem.stack.data ||
+     optVm.mem.heap.data != refVm.mem.heap.data then
     throw <| IO.userError s!"{sourceLabel}: optimizeSbpf diverged from Sbpf.runFuel!"
 
   let cuUsed := (cuLimit - refVm.cu).toInt.toNat
   let verStr := match loaded.version with | .v0 => "v0" | .v1 => "v1" | .v2 => "v2" | .v3 => "v3"
-  IO.println s!"[run-elf] {sourceLabel} (sBPF {verStr}, .text={loaded.text.size}B, .rodata={loaded.rodata.size}B, blocks={prog.blocks.size})"
-  IO.println s!"  optimizer : nops={stats.nopEliminations}, fused={stats.fusedCmpBranches}, windows={stats.checkedWindows}, fastMem={stats.fastMemOps}, frameBumps={stats.frameBumps}, fastStack={stats.fastStackOps}"
+  let parseUs := (tParse1 - tParse0) / 1000
+  let optUs := (tOpt1 - tParse1) / 1000
+  IO.println s!"[run-elf] {sourceLabel} (sBPF {verStr}, .text={loaded.text.size}B, .rodata={loaded.rodata.size}B @ 0x{String.ofList (Nat.toDigits 16 roVaddr.toNat)}, entryPc={prog.entryPc}, blocks={prog.blocks.size})"
+  IO.println s!"  compile   : parse+verify={parseUs}us, optimize={optUs}us | nops={stats.nopEliminations}, fused={stats.fusedCmpBranches}, windows={stats.checkedWindows}, fastMem={stats.fastMemOps}, frameBumps={stats.frameBumps}, fastStack={stats.fastStackOps}"
   IO.println s!"  ref-eval  : exitCode={repr refCode} ({refCode.toUInt32}), r0={refVm.getReg 0} (0x{String.ofList (Nat.toDigits 16 (refVm.getReg 0).toNat)}), cuUsed={cuUsed}, cuLeft={refVm.cu}"
 
   match backend? with
   | none =>
     IO.println "  native    : (no native backend wired for this host architecture)"
   | some backend =>
+    let tJit0 ← IO.monoNanosNow
     let codeSbpf := backend.compileSbpf prog
-    let resSbpf ← execNativeFull codeSbpf 0 initVm.regs initVm.cu
-      initVm.mem.rodata.data initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data 1
+    let tJit1 ← IO.monoNanosNow
+    let codeIr := backend.compileIr optIr
+    let tJit2 ← IO.monoNanosNow
+    let sbpfJitUs := (tJit1 - tJit0) / 1000
+    let irJitUs := (tJit2 - tJit1) / 1000
+
+    let resSbpf ← execNativeSvmFull codeSbpf 0 initVm.regs initVm.cu
+      initVm.mem.rodata.data roVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data
+      enableSyscalls 1
     if resSbpf.exitCode != refCode.toUInt32 || resSbpf.cuLeft != refVm.cu ||
        (refCode == .ok && resSbpf.regs[0]! != refVm.getReg 0) ||
-       resSbpf.input != refVm.mem.input.data || resSbpf.stack != refVm.mem.stack.data then
-      throw <| IO.userError s!"{sourceLabel}: native {backend.name} sbpf-jit mismatch!"
+       resSbpf.input != refVm.mem.input.data || resSbpf.stack != refVm.mem.stack.data ||
+       resSbpf.heap != refVm.mem.heap.data then
+      throw <| IO.userError s!"{sourceLabel}: native {backend.name} sbpf-jit mismatch (native exit={resSbpf.exitCode} cu={resSbpf.cuLeft} r0={resSbpf.regs[0]!} vs ref exit={refCode.toUInt32} cu={refVm.cu} r0={refVm.getReg 0})!"
 
-    let codeIr := backend.compileIr optIr
-    let resIr ← execNativeFull codeIr 0 initVm.regs initVm.cu
-      initVm.mem.rodata.data initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data 1
+    let resIr ← execNativeSvmFull codeIr 0 initVm.regs initVm.cu
+      initVm.mem.rodata.data roVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data
+      enableSyscalls 1
     if resIr.exitCode != refCode.toUInt32 || resIr.cuLeft != refVm.cu ||
        (refCode == .ok && resIr.regs[0]! != refVm.getReg 0) ||
-       resIr.input != refVm.mem.input.data || resIr.stack != refVm.mem.stack.data then
-      throw <| IO.userError s!"{sourceLabel}: native {backend.name} opt-ir-jit mismatch!"
+       resIr.input != refVm.mem.input.data || resIr.stack != refVm.mem.stack.data ||
+       resIr.heap != refVm.mem.heap.data then
+      throw <| IO.userError s!"{sourceLabel}: native {backend.name} opt-ir-jit mismatch (native exit={resIr.exitCode} cu={resIr.cuLeft} r0={resIr.regs[0]!} vs ref exit={refCode.toUInt32} cu={refVm.cu} r0={refVm.getReg 0})!"
 
     let iters := if benchIters == 0 then 10000 else benchIters
-    let timedSbpf ← execNative codeSbpf 0 initVm.regs initVm.cu
-      initVm.mem.rodata.data initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data iters
-    let timedIr ← execNative codeIr 0 initVm.regs initVm.cu
-      initVm.mem.rodata.data initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data iters
+    let timedSbpf ← execNativeSvm codeSbpf 0 initVm.regs initVm.cu
+      initVm.mem.rodata.data roVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data
+      enableSyscalls iters
+    let timedIr ← execNativeSvm codeIr 0 initVm.regs initVm.cu
+      initVm.mem.rodata.data roVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data
+      enableSyscalls iters
     let totalCu := cuUsed * iters
     let nsPerCuSbpf := formatFixed3 timedSbpf.elapsedNs.toNat totalCu
     let nsPerCuIr := formatFixed3 timedIr.elapsedNs.toNat totalCu
-    IO.println s!"  native    : {backend.name} sbpf-jit ({codeSbpf.size}B) = {nsPerCuSbpf} ns/CU | opt-ir-jit ({codeIr.size}B) = {nsPerCuIr} ns/CU ({iters} iters, bit-exact vs ref PASS)"
+    IO.println s!"  native    : {backend.name} sbpf-jit ({codeSbpf.size}B, {sbpfJitUs}us) = {nsPerCuSbpf} ns/CU | opt-ir-jit ({codeIr.size}B, {irJitUs}us) = {nsPerCuIr} ns/CU ({iters} iters, bit-exact vs ref PASS)"
 
 private def runElfSelfTest (backend? : Option JitBackend) : IO Unit := do
   let raw ← match assembleVerified vaultSolventTransferProg with
@@ -164,37 +219,51 @@ private def runElfSelfTest (backend? : Option JitBackend) : IO Unit := do
     | .error e => throw <| IO.userError s!"in-memory ELF self-test assembly failed: {e}"
   let elf := buildElf64 vaultSolventTransferProg.version raw ByteArray.empty vaultSolventTransferProg.entryPc
   let input := packU64Fields [5000, 1200, 1500, 1000, 0]
-  runElfBytes "<in-memory:vaultSolventTransfer.so>" elf input 10000 10000 backend?
+  runElfBytes "<in-memory:vaultSolventTransfer.so>" elf input 10000 10000 backend? true 0
 
-private def parseRunElfArgs (args : List String) : Except String (Option String × ByteArray × Int64 × Nat) := do
-  let rec go (rest : List String) (file? : Option String) (inp : ByteArray) (cu : Int64) (iters : Nat) :
-      Except String (Option String × ByteArray × Int64 × Nat) := do
+private structure RunElfOpts where
+  file?          : Option String := none
+  inputHex       : ByteArray     := ByteArray.empty
+  inputFile?     : Option String := none
+  cuLimit        : Int64         := 200000
+  iters          : Nat           := 10000
+  enableSyscalls : Bool          := true
+
+private def parseRunElfArgs (args : List String) : Except String RunElfOpts := do
+  let rec go (rest : List String) (o : RunElfOpts) : Except String RunElfOpts := do
     match rest with
-    | [] => pure (file?, inp, cu, iters)
-    | "--selftest" :: tl => go tl none inp cu iters
+    | [] => pure o
+    | "--selftest" :: tl => go tl { o with file? := none }
+    | "--no-syscalls" :: tl => go tl { o with enableSyscalls := false }
     | "--input-hex" :: hex :: tl =>
       let b ← parseHexBytes hex
-      go tl file? b cu iters
+      go tl { o with inputHex := b, inputFile? := none }
+    | "--input-file" :: path :: tl =>
+      go tl { o with inputFile? := some path }
     | "--cu" :: v :: tl =>
       match v.toInt? with
-      | some n => go tl file? inp (Int64.ofInt n) iters
+      | some n => go tl { o with cuLimit := Int64.ofInt n }
       | none => throw s!"invalid --cu value: {v}"
     | "--iters" :: v :: tl =>
       match v.toNat? with
-      | some n => go tl file? inp cu n
+      | some n => go tl { o with iters := n }
       | none => throw s!"invalid --iters value: {v}"
     | flag :: tl =>
       if flag.startsWith "--" then throw s!"unknown run-elf option: {flag}"
       else
-        match file? with
-        | none => go tl (some flag) inp cu iters
+        match o.file? with
+        | none => go tl { o with file? := some flag }
         | some _ => throw s!"unexpected extra argument: {flag}"
-  go args none ByteArray.empty 200000 10000
+  go args {}
 
 private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) : IO Unit := do
   let bName := match backend? with | some b => b.name | none => "ir-only"
   IO.println s!"trjitt v0.3.0 — verified Solana sBPF v0..v3 JIT over LNSym ARMv8-A & ZellicX86 (host: {archName arch}, backend: {bName})"
-  IO.println "  [AxiomGate] 17/17 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
+  IO.println "  [AxiomGate] 33/33 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
+  let ctxSz ← leanSvmCtxSize
+  if ctxSz != 0xCC0 then
+    throw <| IO.userError s!"LeanSvmJitContext C sizeof mismatch: got {ctxSz}, expected 0xCC0 (3264)"
+  IO.println s!"  [SVM C-ABI] LeanSvmJitContext sizeof == 0xCC0 ({ctxSz}B) verified against Trjitt.SvmSyscalls layout proofs"
 
   -- 1. Decode 4 raw ARMv8-A words through `leanprover/LNSym` (`decode_raw_inst`):
   let armWords : Array UInt32 := #[0xf9400009, 0x9100a929, 0xf9000009, 0xd65f03c0]
@@ -288,11 +357,15 @@ def main (args : List String) : IO Unit := do
   | "run-elf" :: rest =>
     match parseRunElfArgs rest with
     | .error e => throw <| IO.userError e
-    | .ok (none, _, _, _) =>
-      runElfSelfTest backend?
-    | .ok (some path, inp, cu, iters) =>
-      let bytes ← IO.FS.readBinFile path
-      runElfBytes path bytes inp cu iters backend?
+    | .ok opts =>
+      match opts.file? with
+      | none => runElfSelfTest backend?
+      | some path =>
+        let bytes ← IO.FS.readBinFile path
+        let inp ← match opts.inputFile? with
+          | some p => IO.FS.readBinFile p
+          | none   => pure opts.inputHex
+        runElfBytes path bytes inp opts.cuLimit opts.iters backend? opts.enableSyscalls
   | "--help" :: _ | "-h" :: _ | "help" :: _ =>
     IO.println "trjitt — formally verified Solana sBPF v0..v3 JIT compiler"
     IO.println "Commands:"
@@ -301,6 +374,8 @@ def main (args : List String) : IO Unit := do
     IO.println "  trjitt bench [iters]                         Run real-silicon ns/CU benchmark suite (default: 1,000,000 iters)"
     IO.println "  trjitt run-elf <file.so|--selftest> [opts]   Load, verify, optimize & execute an sBPF ELF64 .so"
     IO.println "    --input-hex <hex>   Initial input region bytes at 0x4_0000_0000"
+    IO.println "    --input-file <path> Binary input region file at 0x4_0000_0000"
+    IO.println "    --no-syscalls       Disable built-in Solana syscall trampoline"
     IO.println "    --cu <limit>        Compute-unit budget (default: 200000)"
     IO.println "    --iters <n>         Native timing iterations (default: 10000)"
   | cmd :: _ =>

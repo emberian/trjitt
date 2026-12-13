@@ -6,6 +6,7 @@ import Trjitt.Pass.Ir
 import Trjitt.Pass.Pipeline
 import Trjitt.Tactics.LnsymSim
 import Trjitt.Emit.Arm64Encoder
+import Trjitt.Emit.ConstDiv
 import Trjitt.NativeExec
 
 /-!
@@ -48,6 +49,7 @@ open Trjitt.Sbpf
 open Trjitt.Pass.Ir
 open Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.Arm64Encoder
+open Trjitt.Emit.ConstDiv
 
 /-! ## 1. Host ARMv8-A Register Assignment & Forward-Simulation Relation -/
 
@@ -279,6 +281,46 @@ theorem stepi_encodeAddImm64 (s : ArmState) (addr : BitVec 64)
     (w .PC (addr + 4#64) s) = _
   rw [fst_AddWithCarry_eq_add]
 
+/-- `ADR Xd, #imm21` (`op=0`, `PC_rel_addressing`: `Xd := PC + signExtend 64 imm21`). -/
+def encodeAdr (rd : BitVec 5) (imm21 : BitVec 21) : BitVec 32 :=
+  let immlo : BitVec 2 := BitVec.extractLsb' 0 2 imm21
+  let immhi : BitVec 19 := BitVec.extractLsb' 2 19 imm21
+  0x10000000#32 ||| (immlo.setWidth 32 <<< 29) ||| (immhi.setWidth 32 <<< 5) ||| rd.setWidth 32
+
+theorem decode_encodeAdr (rd : BitVec 5) (imm21 : BitVec 21) :
+    decode_raw_inst (encodeAdr rd imm21) =
+      some (.DPI (.PC_rel_addressing {
+        op := 0#1,
+        immlo := BitVec.extractLsb' 0 2 imm21,
+        immhi := BitVec.extractLsb' 2 19 imm21,
+        Rd := rd
+      })) := by
+  unfold encodeAdr
+  trjitt_lnsym_decode
+
+private theorem adr_immhi_append_immlo (imm21 : BitVec 21) :
+    BitVec.extractLsb' 2 19 imm21 ++ BitVec.extractLsb' 0 2 imm21 = imm21 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_append]
+  by_cases h2 : i < 2
+  · simp [h2, hi]
+  · have hsub : i - 2 < 19 := by omega
+    have hadd : 2 + (i - 2) = i := by omega
+    simp [h2, hsub, hadd, hi]
+
+theorem stepi_encodeAdr (s : ArmState) (addr : BitVec 64)
+    (rd : BitVec 5) (imm21 : BitVec 21)
+    (h_rd : rd ≠ 31#5) (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
+    (h_fetch : fetch_inst addr s = some (encodeAdr rd imm21)) :
+    stepi s =
+      w .PC (addr + 4#64) (w (.GPR rd) (addr + BitVec.signExtend 64 imm21) s) := by
+  rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s addr _ _ h_err h_pc h_fetch (decode_encodeAdr rd imm21)]
+  dsimp only [exec_inst, DPI.exec_pc_rel_addressing]
+  simp only [↓reduceIte, adr_immhi_append_immlo, read_pc, write_pc, h_pc,
+             write_gpr_zr, write_gpr, BitVec.setWidth_eq]
+  simp [h_rd]
+
 theorem stepi_encodeSubImm64 (s : ArmState) (addr : BitVec 64)
     (rd rn : BitVec 5) (imm12 : BitVec 12)
     (h_rd : rd ≠ 31#5) (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
@@ -291,6 +333,60 @@ theorem stepi_encodeSubImm64 (s : ArmState) (addr : BitVec 64)
              read_gpr_ite64 rn s, zeroExtend_ite64_not_imm12 imm12,
              read_pc, write_pc, h_pc, write_gpr_zr_ite64 rd _ _ h_rd]
   change w (.GPR rd) (AddWithCarry (r (.GPR rn) s) (~~~(BitVec.zeroExtend 64 imm12)) 1#1).fst
+    (w .PC (addr + 4#64) s) = _
+  rw [fst_AddWithCarry_eq_sub_neg, BitVec.not_not]
+
+private theorem zeroExtend_ite64_imm12_sh1 (imm12 : BitVec 12) :
+    BitVec.zeroExtend (if (1#1 : BitVec 1) = 1#1 then 64 else 32) ((0#52 ++ imm12) <<< 12) =
+      BitVec.zeroExtend 64 imm12 <<< 12 := by
+  show BitVec.zeroExtend 64 ((0#52 ++ imm12) <<< 12) = BitVec.zeroExtend 64 imm12 <<< 12
+  rw [BitVec.zeroExtend_eq_setWidth, BitVec.setWidth_eq]
+  congr 1
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_append,
+             BitVec.toNat_ofNat, Nat.zero_mod, Nat.zero_shiftLeft, Nat.zero_or]
+  have hlt : imm12.toNat < 2 ^ 12 := imm12.isLt
+  rw [Nat.mod_eq_of_lt (by omega)]
+
+private theorem zeroExtend_ite64_not_imm12_sh1 (imm12 : BitVec 12) :
+    BitVec.zeroExtend (if (1#1 : BitVec 1) = 1#1 then 64 else 32) (~~~((0#52 ++ imm12) <<< 12)) =
+      ~~~(BitVec.zeroExtend 64 imm12 <<< 12) := by
+  show BitVec.zeroExtend 64 (~~~((0#52 ++ imm12) <<< 12)) = ~~~(BitVec.zeroExtend 64 imm12 <<< 12)
+  rw [BitVec.zeroExtend_eq_setWidth, BitVec.setWidth_eq]
+  congr 1; congr 1
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_append,
+             BitVec.toNat_ofNat, Nat.zero_mod, Nat.zero_shiftLeft, Nat.zero_or]
+  have hlt : imm12.toNat < 2 ^ 12 := imm12.isLt
+  rw [Nat.mod_eq_of_lt (by omega)]
+
+theorem stepi_encodeAddImm64_sh1 (s : ArmState) (addr : BitVec 64)
+    (rd rn : BitVec 5) (imm12 : BitVec 12)
+    (h_rd : rd ≠ 31#5) (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
+    (h_fetch : fetch_inst addr s = some (encodeAddImm64 rd rn imm12 1#1)) :
+    stepi s =
+      w (.GPR rd) (r (.GPR rn) s + (BitVec.zeroExtend 64 imm12 <<< 12)) (w .PC (addr + 4#64) s) := by
+  rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s addr _ _ h_err h_pc h_fetch (decode_encodeAddImm64 rd rn imm12 1#1)]
+  dsimp only [exec_inst, DPI.exec_add_sub_imm]
+  simp only [bv_one_ne_zero1', bv_zero_ne_one1', h_rd, false_and, ↓reduceIte,
+             read_gpr_ite64 rn s, zeroExtend_ite64_imm12_sh1 imm12,
+             read_pc, write_pc, h_pc, write_gpr_zr_ite64 rd _ _ h_rd]
+  change w (.GPR rd) (AddWithCarry (r (.GPR rn) s) (BitVec.zeroExtend 64 imm12 <<< 12) 0#1).fst
+    (w .PC (addr + 4#64) s) = _
+  rw [fst_AddWithCarry_eq_add]
+
+theorem stepi_encodeSubImm64_sh1 (s : ArmState) (addr : BitVec 64)
+    (rd rn : BitVec 5) (imm12 : BitVec 12)
+    (h_rd : rd ≠ 31#5) (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
+    (h_fetch : fetch_inst addr s = some (encodeSubImm64 rd rn imm12 1#1)) :
+    stepi s =
+      w (.GPR rd) (r (.GPR rn) s - (BitVec.zeroExtend 64 imm12 <<< 12)) (w .PC (addr + 4#64) s) := by
+  rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s addr _ _ h_err h_pc h_fetch (decode_encodeSubImm64 rd rn imm12 1#1)]
+  dsimp only [exec_inst, DPI.exec_add_sub_imm]
+  simp only [bv_one_ne_zero1', bv_zero_ne_one1', h_rd, false_and, ↓reduceIte,
+             read_gpr_ite64 rn s, zeroExtend_ite64_not_imm12_sh1 imm12,
+             read_pc, write_pc, h_pc, write_gpr_zr_ite64 rd _ _ h_rd]
+  change w (.GPR rd) (AddWithCarry (r (.GPR rn) s) (~~~(BitVec.zeroExtend 64 imm12 <<< 12)) 1#1).fst
     (w .PC (addr + 4#64) s) = _
   rw [fst_AddWithCarry_eq_sub_neg, BitVec.not_not]
 
@@ -1156,7 +1252,11 @@ def emitEndian (k : Sbpf.EndianKind) (rd : BitVec 5) : List (BitVec 32) :=
   | .be64 => [encodeRev64 rd rd]
 
 /-- Single-source certified emitter for all ALU64, ALU32, LDDW, and Endian sBPF instructions.
-Includes 1-instruction `ADD`/`SUB #imm12` fast paths for small non-negative immediates! -/
+Includes:
+- 1-instruction `ADD`/`SUB #imm12` (positive, negative, and `LSL #12` shifted) fast paths,
+- 1-instruction `UBFM`/`SBFM` immediate shifts (`LSL`/`LSR`/`ASR #imm`) for 64-bit & 32-bit,
+- Verified Granlund-Montgomery constant unsigned division & modulo (`UMULH`+shift/`MSUB`,
+  zero `UDIV` stall and zero runtime `CBZ`) via `Trjitt.Emit.ConstDiv`! -/
 def emitAluInsn (ver : Sbpf.Version) (insn : Sbpf.Insn) (trapOff : Int) : List (BitVec 32) :=
   match insn with
   | .alu64Imm op dst imm =>
@@ -1166,17 +1266,56 @@ def emitAluInsn (ver : Sbpf.Version) (insn : Sbpf.Insn) (trapOff : Int) : List (
     | .mov => emitMovImm64 rd b
     | .neg => [encodeNegReg64 rd rd]
     | .add =>
-      if 0 ≤ imm.toInt ∧ imm.toInt < 4096 then
+      if imm.toInt = 0 then
+        []
+      else if 0 < imm.toInt ∧ imm.toInt < 4096 then
         [encodeAddImm64 rd rd (BitVec.ofNat 12 imm.toInt.toNat) 0#1]
+      else if -4096 < imm.toInt ∧ imm.toInt < 0 then
+        [encodeSubImm64 rd rd (BitVec.ofNat 12 (-imm.toInt).toNat) 0#1]
+      else if 0 < imm.toInt ∧ imm.toInt < 4096 * 4096 ∧ imm.toInt % 4096 = 0 then
+        [encodeAddImm64 rd rd (BitVec.ofNat 12 (imm.toInt.toNat / 4096)) 1#1]
+      else if -4096 * 4096 < imm.toInt ∧ imm.toInt < 0 ∧ (-imm.toInt) % 4096 = 0 then
+        [encodeSubImm64 rd rd (BitVec.ofNat 12 ((-imm.toInt).toNat / 4096)) 1#1]
       else
         let iw := emitMovImm64 xTmp1 b
         iw ++ [encodeAddReg64 rd rd xTmp1]
     | .sub =>
-      if !ver.swapSubImm ∧ 0 ≤ imm.toInt ∧ imm.toInt < 4096 then
+      if !ver.swapSubImm ∧ imm.toInt = 0 then
+        []
+      else if !ver.swapSubImm ∧ 0 < imm.toInt ∧ imm.toInt < 4096 then
         [encodeSubImm64 rd rd (BitVec.ofNat 12 imm.toInt.toNat) 0#1]
+      else if !ver.swapSubImm ∧ -4096 < imm.toInt ∧ imm.toInt < 0 then
+        [encodeAddImm64 rd rd (BitVec.ofNat 12 (-imm.toInt).toNat) 0#1]
+      else if !ver.swapSubImm ∧ 0 < imm.toInt ∧ imm.toInt < 4096 * 4096 ∧ imm.toInt % 4096 = 0 then
+        [encodeSubImm64 rd rd (BitVec.ofNat 12 (imm.toInt.toNat / 4096)) 1#1]
+      else if !ver.swapSubImm ∧ -4096 * 4096 < imm.toInt ∧ imm.toInt < 0 ∧ (-imm.toInt) % 4096 = 0 then
+        [encodeAddImm64 rd rd (BitVec.ofNat 12 ((-imm.toInt).toNat / 4096)) 1#1]
       else
         let iw := emitMovImm64 xTmp1 b
         iw ++ emitAlu64Op ver .sub true rd xTmp1 (trapOff - iw.length)
+    | .lsh =>
+      let sh := (b &&& 63).toNat
+      if sh = 0 then [] else [encodeLslImm64 rd rd sh]
+    | .rsh =>
+      let sh := (b &&& 63).toNat
+      if sh = 0 then [] else [encodeLsrImm64 rd rd (BitVec.ofNat 6 sh)]
+    | .arsh =>
+      let sh := (b &&& 63).toNat
+      if sh = 0 then [] else [encodeAsrImm64 rd rd (BitVec.ofNat 6 sh)]
+    | .div =>
+      let d := if ver.enablePqr then Sbpf.zext32 b else b
+      match chooseUdiv64Magic d with
+      | some plan => emitConstUdiv64 rd xTmp1 xTmp2 plan
+      | none =>
+        let iw := emitMovImm64 xTmp1 b
+        iw ++ emitAlu64Op ver .div true rd xTmp1 (trapOff - iw.length)
+    | .mod =>
+      let d := if ver.enablePqr then Sbpf.zext32 b else b
+      match chooseUdiv64Magic d with
+      | some plan => emitConstUmod64 rd xTmp1 xTmp2 xTmp3 d plan
+      | none =>
+        let iw := emitMovImm64 xTmp1 b
+        iw ++ emitAlu64Op ver .mod true rd xTmp1 (trapOff - iw.length)
     | _ =>
       let iw := emitMovImm64 xTmp1 b
       iw ++ emitAlu64Op ver op true rd xTmp1 (trapOff - iw.length)
@@ -1188,6 +1327,27 @@ def emitAluInsn (ver : Sbpf.Version) (insn : Sbpf.Insn) (trapOff : Int) : List (
     match op with
     | .neg => [encodeNegReg32 rd rd]
     | .mov => emitMovImm64 rd b.toUInt32.toUInt64
+    | .lsh =>
+      let sh := (b.toUInt32 &&& 31).toNat
+      if sh = 0 then [encodeMovReg32 rd rd] else [encodeLslImm32 rd rd sh]
+    | .rsh =>
+      let sh := (b.toUInt32 &&& 31).toNat
+      [encodeLsrImm32 rd rd (BitVec.ofNat 5 sh)]
+    | .arsh =>
+      let sh := (b.toUInt32 &&& 31).toNat
+      [encodeAsrImm32 rd rd (BitVec.ofNat 5 sh)]
+    | .div =>
+      match chooseUdiv32Magic b.toUInt32 with
+      | some plan => emitConstUdiv32 rd xTmp1 xTmp2 plan
+      | none =>
+        let iw := emitMovImm64 xTmp1 b
+        iw ++ emitAlu32Op ver .div true rd xTmp1 (trapOff - iw.length)
+    | .mod =>
+      match chooseUdiv32Magic b.toUInt32 with
+      | some plan => emitConstUmod32 rd xTmp1 xTmp2 xTmp3 b.toUInt32 plan
+      | none =>
+        let iw := emitMovImm64 xTmp1 b
+        iw ++ emitAlu32Op ver .mod true rd xTmp1 (trapOff - iw.length)
     | _ =>
       let iw := emitMovImm64 xTmp1 b
       iw ++ emitAlu32Op ver op true rd xTmp1 (trapOff - iw.length)
@@ -1254,7 +1414,10 @@ def emitMemTranslate (ver : Sbpf.Version) (w : Sbpf.MemWidth) (isWrite : Bool)
     | (hi16, ptrOff, lenOff) :: rest =>
       let doneRel : Int := (totalRegWords : Int) - ((idx * 11 + 10 : Nat) : Int)
       let blk : List (BitVec 32) := [
-        encodeMovz64 xTmp3 hi16 2#2,                 -- 0: xTmp3 = hi16 << 32
+        (if ptrOff == 13#12 && !ver.lowerRodataVaddr then
+           encodeLdr64 xTmp3 xCtx 21#12              -- 0: xTmp3 = ctx->rodata_vaddr (+168)
+         else
+           encodeMovz64 xTmp3 hi16 2#2),             -- 0: xTmp3 = hi16 << 32
         encodeSubsReg64 xTmp2 xTmp1 xTmp3,           -- 1: xTmp2 = vaddr - r.vaddr
         encodeBcond Cond.lo (BitVec.ofInt 19 9),     -- 2: if vaddr < r.vaddr -> next (word 11)
         encodeLdr64 xTmp3 xCtx lenOff,               -- 3: xTmp3 = r.len
@@ -1345,7 +1508,10 @@ def emitWindowCheck (ver : Sbpf.Version) (dstWin baseReg : BitVec 5)
       -- Use clean `spanImm` / `emitMovImm64` inline when span < 4096 (always true for Int16 windows):
       let spanImm12 : BitVec 12 := BitVec.ofNat 12 span
       let blk' : List (BitVec 32) := [
-        encodeMovz64 xTmp3 hi16 2#2,
+        (if ptrOff == 13#12 && !ver.lowerRodataVaddr then
+           encodeLdr64 xTmp3 xCtx 21#12
+         else
+           encodeMovz64 xTmp3 hi16 2#2),
         encodeSubsReg64 xTmp2 xTmp1 xTmp3,            -- xTmp2 = winStart - r.vaddr
         encodeBcond Cond.lo (BitVec.ofInt 19 9),      -- miss -> next
         encodeLdr64 xTmp3 xCtx lenOff,                -- xTmp3 = r.len
@@ -1379,7 +1545,88 @@ structure EpilogueOffs where
   executionOverrun  : Nat
   syscallAbort      : Nat
   storeBack         : Nat
+  pcTable           : Nat := 0
+  numSlots          : Nat := 0
   deriving Repr, Inhabited
+
+/-- Emit O(1) `pcTable`-backed indirect `BLR` dispatch for `.callReg r` (`CALLX`, `0x8d`).
+    Preserves exact Solana sBPF `v0..v3` semantics (`Trjitt.Sbpf.stepInsn`):
+    1. Reject `vaddr < 0x100000000` -> `invalidCallTarget`
+    2. Reject `(vaddr - 0x100000000) % 8 != 0` -> `invalidCallTarget`
+    3. Reject `tgt = off / 8 >= numSlots` -> `invalidCallTarget`
+    4. O(1) `ADR + ADD LSL #2 + LDR` lookup in embedded `pcTable`: reject `0` (LDDW-mid) -> `invalidCallTarget`
+    5. Reject `callDepth >= 63` -> `callDepthExceeded`
+    6. Push `(r6..r10, x30)`, bump `callDepth` & `r10`, clear `xWin`/`xSWin`, `BLR`, pop frame on return!
+    Fixed length (34 words for v1/v2; 35 words for v0/v3), strictly invariant across Pass 1 & Pass 2. -/
+def emitCallRegAt (ver : Sbpf.Version) (r : Sbpf.Reg) (curOff : Nat)
+    (ep : EpilogueOffs) : List (BitVec 32) :=
+  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  let regGpr := sbpfGpr r.toNat
+  let nLo : BitVec 16 := BitVec.ofNat 16 (ep.numSlots % 65536)
+  let nHi : BitVec 16 := BitVec.ofNat 16 ((ep.numSlots / 65536) % 65536)
+  let adrOff := curOff + 13
+  let tblByteDelta : Int := ((ep.pcTable : Int) - (adrOff : Int)) * 4
+  let bumpWords : List (BitVec 32) :=
+    if ver.manualStackFrameBump then []
+    else if ver.stackFrameGaps then [encodeAddImm64 (sbpfGpr 10) (sbpfGpr 10) 2#12 1#1] -- +8192
+    else [encodeAddImm64 (sbpfGpr 10) (sbpfGpr 10) 1#12 1#1] -- +4096
+  [ -- [0..3] Check vaddr >= 0x100000000
+    encodeMovz64 xTmp2 1#16 2#2,
+    encodeSubsReg64 xTmp1 regGpr xTmp2,
+    encodeBcond Cond.hs (BitVec.ofInt 19 2),
+    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (curOff + 3))),
+    -- [4..6] Check 8-byte alignment: (off & 7) == 0
+    encodeAndLowBits64 xTmp2 xTmp1 3,
+    encodeCbz64 xTmp2 (BitVec.ofInt 19 2),
+    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (curOff + 6))),
+    -- [7..12] tgt = off >>> 3; check tgt < ep.numSlots
+    encodeLsrImm64 xTmp1 xTmp1 3#6,
+    encodeMovz64 xTmp2 nLo 0#2,
+    encodeMovk64 xTmp2 nHi 1#2,
+    encodeCmpReg64 xTmp1 xTmp2,
+    encodeBcond Cond.lo (BitVec.ofInt 19 2),
+    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (curOff + 12))),
+    -- [13..19] O(1) pcTable lookup via ADR + shifted ADD + LDR + CBNZ + SXTW + ADD
+    encodeAdr xTmp2 (BitVec.ofInt 21 tblByteDelta),
+    encodeAddReg64 xTmp3 xTmp2 xTmp1 0#2 2#6,
+    encodeLdr32 xTmp1 xTmp3 0#12,
+    encodeCbnz32 xTmp1 (BitVec.ofInt 19 2),
+    encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget (curOff + 17))),
+    encodeSxtw xTmp1 xTmp1,
+    encodeAddReg64 xTmp1 xTmp2 xTmp1,
+    -- [20..22] Check call depth < 63 (frames.size + 1 < 64)
+    encodeCmpImm64 xCallDepth 63#12,
+    encodeBcond Cond.lo (BitVec.ofInt 19 2),
+    encodeB (BitVec.ofInt 26 (relOf ep.callDepthExceeded (curOff + 22))),
+    -- [23..26] Push callee-saved frame (r6..r10, x30) + bump callDepth
+    encodeStp64Pre (sbpfGpr 6) (sbpfGpr 7) 31#5 (BitVec.ofInt 7 (-6)),
+    encodeStp64Signed (sbpfGpr 8) (sbpfGpr 9) 31#5 2#7,
+    encodeStp64Signed (sbpfGpr 10) 30#5 31#5 4#7,
+    encodeAddImm64 xCallDepth xCallDepth 1#12 0#1
+  ] ++ bumpWords ++ [
+    -- Clear cached window registers (`IrState.clearWins`) before indirect call
+    encodeMovz64 xWin 0#16 0#2,
+    encodeMovz64 xSWin 0#16 0#2,
+    -- Indirect BLR dispatch
+    encodeBlr xTmp1,
+    -- Pop callee-saved frame on return
+    encodeSubImm64 xCallDepth xCallDepth 1#12 0#1,
+    encodeLdp64Signed (sbpfGpr 10) 30#5 31#5 4#7,
+    encodeLdp64Signed (sbpfGpr 8) (sbpfGpr 9) 31#5 2#7,
+    encodeLdp64Post (sbpfGpr 6) (sbpfGpr 7) 31#5 6#7
+  ]
+
+/-- Encode the embedded `pcTable` at word offset `pcTableOff`: `0#32` for invalid / LDDW-mid slots,
+    or signed 32-bit byte delta `(entryWordOff - pcTableOff) * 4` for every valid sBPF PC. -/
+private def buildPcTableWords (pcEntryOffs : Array Nat) (pcTableOff : Nat) : Array (BitVec 32) := Id.run do
+  let mut tbl : Array (BitVec 32) := Array.emptyWithCapacity pcEntryOffs.size
+  for i in [0:pcEntryOffs.size] do
+    let entryOff := pcEntryOffs[i]!
+    let w : BitVec 32 :=
+      if entryOff == 0 then 0#32
+      else BitVec.ofInt 32 (((entryOff : Int) - (pcTableOff : Int)) * 4)
+    tbl := tbl.push w
+  return tbl
 
 /-- Emit a single sBPF instruction at word offset `curOff` using exact `pcMap` and `ep`.
 `remInBlk` is the number of instructions remaining in the current basic block AFTER this
@@ -1458,7 +1705,8 @@ def emitSbpfInsnAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (insn : Sbp
       else [encodeAddImm64 (sbpfGpr 10) (sbpfGpr 10) 1#12 1#1] -- +4096
     let pre := [
       encodeCmpImm64 xCallDepth 63#12,
-      encodeBcond Cond.hs (BitVec.ofInt 19 (relOf ep.callDepthExceeded (curOff + 1))),
+      encodeBcond Cond.lo (BitVec.ofInt 19 2),
+      encodeB (BitVec.ofInt 26 (relOf ep.callDepthExceeded (curOff + 2))),
       encodeStp64Pre (sbpfGpr 6) (sbpfGpr 7) 31#5 (BitVec.ofInt 7 (-6)),
       encodeStp64Signed (sbpfGpr 8) (sbpfGpr 9) 31#5 2#7,
       encodeStp64Signed (sbpfGpr 10) 30#5 31#5 4#7,
@@ -1471,20 +1719,54 @@ def emitSbpfInsnAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (insn : Sbp
       encodeLdp64Post (sbpfGpr 6) (sbpfGpr 7) 31#5 6#7
     ]
     pre ++ [encodeBl (BitVec.ofInt 26 (relOf tgtOff (curOff + pre.length)))] ++ post
-  | .callSyscall _ =>
-    [encodeB (BitVec.ofInt 26 (relOf ep.syscallAbort curOff))]
-  | .callReg _ =>
-    [encodeB (BitVec.ofInt 26 (relOf ep.invalidCallTarget curOff))]
+  | .callSyscall sysHash =>
+    -- AAPCS64 C syscall trampoline (+176 ctx->syscall_trampoline, +100 ctx->syscall_id).
+    -- Fixed 25-word sequence (Pass 1 == Pass 2 length invariant; ±128 MiB epilogue branches).
+    let lo16 : BitVec 16 := BitVec.ofNat 16 (sysHash.toNat % 65536)
+    let hi16 : BitVec 16 := BitVec.ofNat 16 (sysHash.toNat / 65536)
+    [ encodeLdr64 xTmp2 xCtx 22#12,
+      encodeCbnz64 xTmp2 (BitVec.ofInt 19 2),
+      encodeB (BitVec.ofInt 26 (relOf ep.syscallAbort (curOff + 2))),
+      encodeStp64Signed (sbpfGpr 0) (sbpfGpr 1) xCtx 0#7,
+      encodeStp64Signed (sbpfGpr 2) (sbpfGpr 3) xCtx 2#7,
+      encodeStp64Signed (sbpfGpr 4) (sbpfGpr 5) xCtx 4#7,
+      encodeStp64Signed (sbpfGpr 6) (sbpfGpr 7) xCtx 6#7,
+      encodeStp64Signed (sbpfGpr 8) (sbpfGpr 9) xCtx 8#7,
+      encodeStp64Signed (sbpfGpr 10) xCu xCtx 10#7,
+      encodeStr32 31#5 xCtx 24#12,
+      encodeMovz64 xTmp1 lo16 0#2,
+      encodeMovk64 xTmp1 hi16 1#2,
+      encodeStr32 xTmp1 xCtx 25#12,
+      encodeStp64Pre xCtx 30#5 31#5 (BitVec.ofInt 7 (-2)),
+      encodeBlr xTmp2,
+      encodeLdp64Post xCtx 30#5 31#5 2#7,
+      encodeLdp64Signed (sbpfGpr 0) (sbpfGpr 1) xCtx 0#7,
+      encodeLdp64Signed (sbpfGpr 2) (sbpfGpr 3) xCtx 2#7,
+      encodeLdp64Signed (sbpfGpr 4) (sbpfGpr 5) xCtx 4#7,
+      encodeLdp64Signed (sbpfGpr 6) (sbpfGpr 7) xCtx 6#7,
+      encodeLdp64Signed (sbpfGpr 8) (sbpfGpr 9) xCtx 8#7,
+      encodeLdp64Signed (sbpfGpr 10) xCu xCtx 10#7,
+      encodeLdr32 xTmp1 xCtx 24#12,
+      encodeCbz32 xTmp1 (BitVec.ofInt 19 2),
+      encodeB (BitVec.ofInt 26 (relOf ep.storeBack (curOff + 24))) ]
+  | .callReg r =>
+    emitCallRegAt ver r curOff ep
   | .exit =>
     if !hasCalls then
       [encodeB (BitVec.ofInt 26 (relOf ep.ok curOff))]
     else
-      [encodeCbz64 xCallDepth (BitVec.ofInt 19 (relOf ep.ok curOff)),
+      [encodeCbnz64 xCallDepth (BitVec.ofInt 19 2),
+       encodeB (BitVec.ofInt 26 (relOf ep.ok (curOff + 1))),
        encodeRet 30#5]
 
 /-- Check whether an sBPF instruction can trap mid-block with `.divByZeroOrOverflow` or `.accessViolation`. -/
 def insnCanDivTrap : Sbpf.Insn → Bool
-  | .alu64Imm op _ _ | .alu64Reg op _ _ | .alu32Imm op _ _ | .alu32Reg op _ _ =>
+  | .alu64Imm op _ imm | .alu32Imm op _ imm =>
+    match op with
+    | .div | .mod => imm == 0
+    | .sdiv | .smod => true
+    | _ => false
+  | .alu64Reg op _ _ | .alu32Reg op _ _ =>
     match op with
     | .div | .mod | .sdiv | .smod => true
     | _ => false
@@ -1496,7 +1778,12 @@ def insnCanAccTrap : Sbpf.Insn → Bool
 
 def programHasCalls (prog : Sbpf.VerifiedProgram) : Bool :=
   prog.insns.any fun o => match o with
-    | some (.callImm _) => true
+    | some (.callImm _) | some (.callSyscall _) | some (.callReg _) => true
+    | _ => false
+
+def programHasCallReg (prog : Sbpf.VerifiedProgram) : Bool :=
+  prog.insns.any fun o => match o with
+    | some (.callReg _) => true
     | _ => false
 
 /-- Emit prologue loading pinned `r0..r10` and `cu` from `TrjittNativeCtx *ctx` (`x0`). -/
@@ -1563,140 +1850,151 @@ structure CompiledArm64 where
   numBlocks   : Nat
   deriving Inhabited
 
+@[inline] private def pushWords {α : Type} (acc : Array α) (xs : List α) : Array α :=
+  xs.foldl Array.push acc
+
 /-- Collect `(pc, insn)` list for a `BasicBlock`. -/
 def blockInsns (prog : Sbpf.VerifiedProgram) (blk : Sbpf.BasicBlock) : List (Nat × Sbpf.Insn) := Id.run do
-  let mut out : List (Nat × Sbpf.Insn) := []
+  let mut out : Array (Nat × Sbpf.Insn) := Array.emptyWithCapacity blk.insnCount
   let mut cur := blk.startPc
   while cur < blk.endPc do
     match prog.insns[cur]! with
     | none => cur := cur + 1
     | some insn =>
-      out := out ++ [(cur, insn)]
+      out := out.push (cur, insn)
       cur := cur + insn.slots
-  return out
+  return out.toList
 
 /-- Emit one basic block with per-block CU coalescing (`SUBS xCu, xCu, #cost; B.LT slowCu`)
-plus exact cold slow-path fallback and mid-block trap CU restoration stubs.
-Word length is strictly invariant across Pass 1 (measure) and Pass 2 (emit)! -/
-def emitBasicBlock (ver : Sbpf.Version) (hasCalls : Bool) (insns : List (Nat × Sbpf.Insn))
+plus exact cold slow-path fallback and mid-block trap CU restoration stubs, also returning
+`(pc, wordOff)` entry points for every instruction (fast entry for leader, exact 1-CU slow
+entry for interior PCs). Word length is strictly invariant across Pass 1 and Pass 2! -/
+private def emitBasicBlockWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (insns : List (Nat × Sbpf.Insn))
     (blkStartOff : Nat) (pcMap : Array Nat) (ep : EpilogueOffs)
-    (nextBlkOff : Nat) (fallsOffEnd : Bool) : List (BitVec 32) := Id.run do
-  let cost := insns.length
+    (nextBlkOff : Nat) (fallsOffEnd : Bool) : List (BitVec 32) × Array (Nat × Nat) := Id.run do
+  let insnsArr := insns.toArray
+  let cost := insnsArr.size
   let dummyPcMap := pcMap
-  -- First compute exact fast-body length & collect mid-block trap stubs
-  -- Fast-path header (2 words if cost < 4096):
-  --   0: SUBS xCu, xCu, #cost
-  --   1: B.LT slowPath
   let useCoalesced := cost > 0 && cost < 4096
   if !useCoalesced then
     -- Fallback 1-CU-per-insn emission
-    let mut words : List (BitVec 32) := []
+    let mut words : Array (BitVec 32) := Array.emptyWithCapacity (cost * 6 + 2)
+    let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity cost
     let mut cur := blkStartOff
-    for (pc, insn) in insns do
-      let cuCheck := [
-        encodeCmpImm64 xCu 0#12,
-        encodeBcond Cond.le (BitVec.ofInt 19 ((ep.outOfCompute : Int) - ((cur + 1 : Nat) : Int))),
-        encodeSubImm64 xCu xCu 1#12 0#1
-      ]
-      words := words ++ cuCheck
-      cur := cur + 3
+    for idx in [0:cost] do
+      let (pc, insn) := insnsArr[idx]!
+      pcs := pcs.push (pc, cur)
+      words := words.push (encodeCmpImm64 xCu 0#12)
+      words := words.push (encodeBcond Cond.gt (BitVec.ofInt 19 2))
+      words := words.push (encodeB (BitVec.ofInt 26 ((ep.outOfCompute : Int) - ((cur + 2 : Nat) : Int))))
+      words := words.push (encodeSubImm64 xCu xCu 1#12 0#1)
+      cur := cur + 4
       let iw := emitSbpfInsnAt ver hasCalls pc insn cur 0 dummyPcMap ep ep.divByZero ep.accessViolation
-      words := words ++ iw
+      words := pushWords words iw
       cur := cur + iw.length
     if fallsOffEnd then
-      words := words ++ [encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int)))]
-    return words
+      words := words.push (encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int))))
+    return (words.toList, pcs)
 
   -- Measure fast-path body word offsets to place mid-block CU-restore stubs cleanly after body
   let hdrLen := 2
   let mut bodyLens : Array Nat := Array.emptyWithCapacity cost
   for idx in [0:cost] do
-    let (pc, insn) := insns[idx]!
+    let (pc, insn) := insnsArr[idx]!
     let w := emitSbpfInsnAt ver hasCalls pc insn 0 (cost - 1 - idx) dummyPcMap ep 0 0
     bodyLens := bodyLens.push w.length
   let fastBodyLen := bodyLens.foldl (· + ·) 0
   let fallWordLen := if fallsOffEnd then 1 else 0
   -- If there are traps or slow path, emit `B nextBlkOff` ONLY if block doesn't end in unconditional transfer
-  let endsUncond := match insns.getLast? with
-    | some (_, .ja _) | some (_, .exit) | some (_, .callSyscall _) | some (_, .callReg _) => true
+  let endsUncond := match insnsArr.back? with
+    | some (_, .ja _) | some (_, .exit) => true
     | _ => false
   let skipColdLen := if endsUncond || fallsOffEnd then 0 else 1
 
-  -- Count cold trap-restore stubs (2 words each: `ADD xCu, xCu, #rem; B ep.trap`)
+  -- Count cold trap-restore stubs (2 words when rem > 0; 1-word ±128 MiB trampoline for rem == 0 div)
   let mut divStubOffs : Array Nat := Array.replicate cost ep.divByZero
   let mut accStubOffs : Array Nat := Array.replicate cost ep.accessViolation
   let mut stubCursor := blkStartOff + hdrLen + fastBodyLen + fallWordLen + skipColdLen
-  let mut stubWords : List (BitVec 32) := []
+  let mut stubWords : Array (BitVec 32) := #[]
   for idx in [0:cost] do
-    let (_, insn) := insns[idx]!
+    let (_, insn) := insnsArr[idx]!
     let rem := cost - 1 - idx
-    if rem > 0 && insnCanDivTrap insn then
+    if insnCanDivTrap insn then
       divStubOffs := divStubOffs.set! idx stubCursor
-      stubWords := stubWords ++ [
-        encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1,
-        encodeB (BitVec.ofInt 26 ((ep.divByZero : Int) - ((stubCursor + 1 : Nat) : Int)))
-      ]
-      stubCursor := stubCursor + 2
+      if rem > 0 then
+        stubWords := stubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+        stubWords := stubWords.push (encodeB (BitVec.ofInt 26 ((ep.divByZero : Int) - ((stubCursor + 1 : Nat) : Int))))
+        stubCursor := stubCursor + 2
+      else
+        stubWords := stubWords.push (encodeB (BitVec.ofInt 26 ((ep.divByZero : Int) - (stubCursor : Int))))
+        stubCursor := stubCursor + 1
     if rem > 0 && insnCanAccTrap insn then
       accStubOffs := accStubOffs.set! idx stubCursor
-      stubWords := stubWords ++ [
-        encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1,
-        encodeB (BitVec.ofInt 26 ((ep.accessViolation : Int) - ((stubCursor + 1 : Nat) : Int)))
-      ]
+      stubWords := stubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+      stubWords := stubWords.push (encodeB (BitVec.ofInt 26 ((ep.accessViolation : Int) - ((stubCursor + 1 : Nat) : Int))))
       stubCursor := stubCursor + 2
 
   -- Slow-path CU fallback starts at `stubCursor`:
   --   0: ADD xCu, xCu, #cost  (restores exact pre-block CU)
   --   1..: execute each insn with exact 1-CU check
   let slowStartOff := stubCursor
-  let mut slowWords : List (BitVec 32) := [encodeAddImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1]
+  let mut slowWords : Array (BitVec 32) := (Array.emptyWithCapacity (cost * 6 + 2)).push
+    (encodeAddImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1)
   let mut slowCur := slowStartOff + 1
-  for (pc, insn) in insns do
-    let cuCheck := [
-      encodeCmpImm64 xCu 0#12,
-      encodeBcond Cond.le (BitVec.ofInt 19 ((ep.outOfCompute : Int) - ((slowCur + 1 : Nat) : Int))),
-      encodeSubImm64 xCu xCu 1#12 0#1
-    ]
-    slowWords := slowWords ++ cuCheck
-    slowCur := slowCur + 3
+  let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity cost
+  for idx in [0:cost] do
+    let (pc, insn) := insnsArr[idx]!
+    pcs := pcs.push (pc, if idx == 0 then blkStartOff else slowCur)
+    slowWords := slowWords.push (encodeCmpImm64 xCu 0#12)
+    slowWords := slowWords.push (encodeBcond Cond.gt (BitVec.ofInt 19 2))
+    slowWords := slowWords.push (encodeB (BitVec.ofInt 26 ((ep.outOfCompute : Int) - ((slowCur + 2 : Nat) : Int))))
+    slowWords := slowWords.push (encodeSubImm64 xCu xCu 1#12 0#1)
+    slowCur := slowCur + 4
     let iw := emitSbpfInsnAt ver hasCalls pc insn slowCur 0 dummyPcMap ep ep.divByZero ep.accessViolation
-    slowWords := slowWords ++ iw
+    slowWords := pushWords slowWords iw
     slowCur := slowCur + iw.length
   if fallsOffEnd then
-    slowWords := slowWords ++ [encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (slowCur : Int)))]
+    slowWords := slowWords.push (encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (slowCur : Int))))
 
   -- Now emit fast-path header + body + fallthrough/skip + stubs + slowWords!
-  let hdr := [
-    encodeSubsImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1,
-    encodeBcond Cond.lt (BitVec.ofInt 19 ((slowStartOff : Int) - ((blkStartOff + 1 : Nat) : Int)))
-  ]
-  let mut fastBody : List (BitVec 32) := []
+  let mut out : Array (BitVec 32) := Array.emptyWithCapacity (hdrLen + fastBodyLen + 1 + stubWords.size + slowWords.size)
+  out := out.push (encodeSubsImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1)
+  out := out.push (encodeBcond Cond.lt (BitVec.ofInt 19 ((slowStartOff : Int) - ((blkStartOff + 1 : Nat) : Int))))
   let mut cur := blkStartOff + hdrLen
   for idx in [0:cost] do
-    let (pc, insn) := insns[idx]!
+    let (pc, insn) := insnsArr[idx]!
     let iw := emitSbpfInsnAt ver hasCalls pc insn cur (cost - 1 - idx) dummyPcMap ep
       divStubOffs[idx]! accStubOffs[idx]!
-    fastBody := fastBody ++ iw
+    out := pushWords out iw
     cur := cur + iw.length
-  let tailJump : List (BitVec 32) :=
-    if fallsOffEnd then
-      [encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int)))]
-    else if skipColdLen == 1 then
-      [encodeB (BitVec.ofInt 26 ((nextBlkOff : Int) - (cur : Int)))]
-    else []
-  return hdr ++ fastBody ++ tailJump ++ stubWords ++ slowWords
+  if fallsOffEnd then
+    out := out.push (encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int))))
+  else if skipColdLen == 1 then
+    out := out.push (encodeB (BitVec.ofInt 26 ((nextBlkOff : Int) - (cur : Int))))
+  out := out ++ stubWords ++ slowWords
+  return (out.toList, pcs)
+
+/-- Emit one basic block with per-block CU coalescing (`SUBS xCu, xCu, #cost; B.LT slowCu`)
+plus exact cold slow-path fallback and mid-block trap CU restoration stubs.
+Word length is strictly invariant across Pass 1 (measure) and Pass 2 (emit)! -/
+def emitBasicBlock (ver : Sbpf.Version) (hasCalls : Bool) (insns : List (Nat × Sbpf.Insn))
+    (blkStartOff : Nat) (pcMap : Array Nat) (ep : EpilogueOffs)
+    (nextBlkOff : Nat) (fallsOffEnd : Bool) : List (BitVec 32) :=
+  (emitBasicBlockWithPcs ver hasCalls insns blkStartOff pcMap ep nextBlkOff fallsOffEnd).1
 
 /-- **Full 2-Pass Register-Pinned sBPF `v0..v3` ARMv8-A JIT Compiler (`compileSbpfArm64Result`):**
 Pure total 2-pass compiler producing exact `ByteArray` machine code ready for Apple Silicon
 `MAP_JIT` execution via `Trjitt.NativeExec.execNative`. -/
 def compileSbpfArm64Result (prog : Sbpf.VerifiedProgram) : CompiledArm64 := Id.run do
   let hasCalls := programHasCalls prog
+  let hasCallReg := programHasCallReg prog
   let proLen := (emitPrologue hasCalls 0 false).length
   let dummyPcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
   let dummyEp : EpilogueOffs := default
 
   -- Pass 1: Measure exact word offset of every basic block & sBPF PC!
   let mut pcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
+  let mut pcEntryOffs : Array Nat := Array.replicate prog.numSlots 0
   let mut blkOffs : Array Nat := Array.emptyWithCapacity prog.blocks.size
   let mut cursor : Nat := proLen
   for bIdx in [0:prog.blocks.size] do
@@ -1706,12 +2004,17 @@ def compileSbpfArm64Result (prog : Sbpf.VerifiedProgram) : CompiledArm64 := Id.r
     let insns := blockInsns prog blk
     let fallsOffEnd := blk.endPc ≥ prog.numSlots &&
       match insns.getLast? with
-      | some (_, .ja _) | some (_, .exit) | some (_, .callSyscall _) | some (_, .callReg _) => false
+      | some (_, .ja _) | some (_, .exit) => false
       | _ => true
-    let w := emitBasicBlock prog.version hasCalls insns cursor dummyPcMap dummyEp 0 fallsOffEnd
+    let (w, pcs) := emitBasicBlockWithPcs prog.version hasCalls insns cursor dummyPcMap dummyEp 0 fallsOffEnd
+    if hasCallReg then
+      for (ipc, off) in pcs do
+        if ipc < prog.numSlots then pcEntryOffs := pcEntryOffs.set! ipc off
     cursor := cursor + w.length
 
   let epBase := cursor
+  let epWords := emitEpilogues hasCalls
+  let pcTableOff := epBase + epWords.length
   let ep : EpilogueOffs := {
     ok                := epBase + 0
     outOfCompute      := epBase + 2
@@ -1722,6 +2025,8 @@ def compileSbpfArm64Result (prog : Sbpf.VerifiedProgram) : CompiledArm64 := Id.r
     executionOverrun  := epBase + 12
     syscallAbort      := epBase + 14
     storeBack         := epBase + 15
+    pcTable           := pcTableOff
+    numSlots          := prog.numSlots
   }
 
   -- Pass 2: Emit exact words using finalized `pcMap` and `ep`!
@@ -1734,11 +2039,13 @@ def compileSbpfArm64Result (prog : Sbpf.VerifiedProgram) : CompiledArm64 := Id.r
     let insns := blockInsns prog blk
     let fallsOffEnd := blk.endPc ≥ prog.numSlots &&
       match insns.getLast? with
-      | some (_, .ja _) | some (_, .exit) | some (_, .callSyscall _) | some (_, .callReg _) => false
+      | some (_, .ja _) | some (_, .exit) => false
       | _ => true
     let w := emitBasicBlock prog.version hasCalls insns curOff pcMap ep nextOff fallsOffEnd
     allWords := allWords ++ w.toArray
-  allWords := allWords ++ (emitEpilogues hasCalls).toArray
+  allWords := allWords ++ epWords.toArray
+  if hasCallReg then
+    allWords := allWords ++ buildPcTableWords pcEntryOffs pcTableOff
 
   return {
     words     := allWords
@@ -1748,8 +2055,8 @@ def compileSbpfArm64Result (prog : Sbpf.VerifiedProgram) : CompiledArm64 := Id.r
     numBlocks := prog.blocks.size
   }
 
-/-- Compile a `VerifiedProgram` directly to a native ARMv8-A `ByteArray`. -/
-def compileSbpfArm64 (prog : Sbpf.VerifiedProgram) : ByteArray :=
+/-- Legacy inline-pool `ByteArray` wrapper (used as fallback if code exceeds ±1 MiB `imm19` reach). -/
+def compileSbpfArm64Inline (prog : Sbpf.VerifiedProgram) : ByteArray :=
   (compileSbpfArm64Result prog).bytes
 
 /-- Emit a single `FusedBranch` (peephole-fused dead-temp compare-and-branch) directly to ARMv8-A. -/
@@ -1820,16 +2127,18 @@ def emitIrOpAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (op : Trjitt.Pa
     if cost == 0 then []
     else if cost == 1 then
       [encodeCmpImm64 xCu 0#12,
-       encodeBcond Cond.le (BitVec.ofInt 19 (relOf ep.outOfCompute (off0 + 1))),
+       encodeBcond Cond.gt (BitVec.ofInt 19 2),
+       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (off0 + 2))),
        encodeSubImm64 xCu xCu 1#12 0#1]
     else
       -- Exact 2-CU check for fusedCmpBranch (matching `stepIr`: if cu ≤ 0 halt; if cu == 1 halt with cu=0!)
       [encodeCmpImm64 xCu 0#12,
-       encodeBcond Cond.le (BitVec.ofInt 19 (relOf ep.outOfCompute (off0 + 1))),
+       encodeBcond Cond.gt (BitVec.ofInt 19 2),
+       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (off0 + 2))),
        encodeCmpImm64 xCu (BitVec.ofNat 12 cost),
        encodeBcond Cond.ge (BitVec.ofInt 19 3),
        encodeMovz64 xCu 0#16 0#2,
-       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (off0 + 5))),
+       encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (off0 + 6))),
        encodeSubImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1]
   let emitFastBody (winReg : BitVec 5) (isOk : Bool) (delta : Nat)
       (fastWords slowWords : List (BitVec 32)) : List (BitVec 32) :=
@@ -1974,8 +2283,6 @@ def irOpEndsUncond : Trjitt.Pass.Ir.IrOp → Bool
   | .fusedCmpBranch _ _        => true
   | .sbpf (.ja _)              => true
   | .sbpf .exit                => true
-  | .sbpf (.callSyscall _)     => true
-  | .sbpf (.callReg _)         => true
   | _                          => false
 
 def irOpCanDivTrap : Trjitt.Pass.Ir.IrOp → Bool
@@ -2132,23 +2439,23 @@ def emitIrOpHotAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (op : Trjitt
       emitMemTranslate ver w true (sbpfGpr 10) off (relOf accTrapOff sOff) ++
       emitMovImm64 xTmp2 (Sbpf.sext32To64 imm) ++ emitHostStore w xTmp2 xTmp1 0
 
-/-- Emit one `IrProg` basic block with per-block coalesced CU metering (`SUBS xCu, xCu, #cost;
-B.LT slowPath`), straight-line hot `WindowedRce`/`DynamicFrame` fast paths, out-of-line cold
-window-miss stubs, mid-block trap CU-restore stubs, and exact cold 1-CU slow-path fallback.
-Word length is strictly invariant across Pass 1 (measure) and Pass 2 (emit). -/
-def emitIrBasicBlock (ver : Sbpf.Version) (hasCalls : Bool)
+/-- Emit one `IrProg` basic block with per-block coalesced CU metering, also returning
+`(pc, wordOff)` entry points for every op in the block (leader -> fast entry, interior -> slow entry). -/
+private def emitIrBasicBlockWithPcs (ver : Sbpf.Version) (hasCalls : Bool)
     (ops : List (Nat × Trjitt.Pass.Ir.IrOp)) (blkStartOff : Nat)
     (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat) (fallsOffEnd : Bool) :
-    List (BitVec 32) := Id.run do
-  let n := ops.length
-  let totalCost := ops.foldl (fun acc (_, op) => acc + irOpCuCost op) 0
+    List (BitVec 32) × Array (Nat × Nat) := Id.run do
+  let opsArr := ops.toArray
+  let n := opsArr.size
+  let totalCost := opsArr.foldl (fun acc (_, op) => acc + irOpCuCost op) 0
 
   -- Compute live window state entering each op inside this basic block
   let mut winStates : Array (Option (Sbpf.Reg × Int × Bool) × Option (Int × Bool)) :=
     Array.emptyWithCapacity n
   let mut aw : Option (Sbpf.Reg × Int × Bool) := none
   let mut asw : Option (Int × Bool) := none
-  for (_, op) in ops do
+  for idx in [0:n] do
+    let (_, op) := opsArr[idx]!
     winStates := winStates.push (aw, asw)
     let (aw', asw') := updateIrWin op aw asw
     aw := aw'
@@ -2156,17 +2463,19 @@ def emitIrBasicBlock (ver : Sbpf.Version) (hasCalls : Bool)
 
   let useCoalesced := totalCost > 0 && totalCost < 4096
   if !useCoalesced then
-    let mut words : List (BitVec 32) := []
+    let mut words : Array (BitVec 32) := Array.emptyWithCapacity (n * 6 + 2)
+    let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity n
     let mut cur := blkStartOff
     for idx in [0:n] do
-      let (pc, op) := ops[idx]!
+      let (pc, op) := opsArr[idx]!
+      pcs := pcs.push (pc, cur)
       let (wIn, swIn) := winStates[idx]!
       let iw := emitIrOpAt ver hasCalls pc op cur pcMap ep wIn swIn
-      words := words ++ iw
+      words := pushWords words iw
       cur := cur + iw.length
     if fallsOffEnd then
-      words := words ++ [encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int)))]
-    return words
+      words := words.push (encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int))))
+    return (words.toList, pcs)
 
   -- Compute remaining CU after each op `idx` (sum of costs of ops `idx+1 .. n-1`)
   let mut remAfter : Array Nat := Array.replicate n 0
@@ -2174,21 +2483,21 @@ def emitIrBasicBlock (ver : Sbpf.Version) (hasCalls : Bool)
   for rev in [0:n] do
     let idx := n - 1 - rev
     remAfter := remAfter.set! idx suffix
-    suffix := suffix + irOpCuCost ops[idx]!.2
+    suffix := suffix + irOpCuCost opsArr[idx]!.2
 
   -- Measure hot body lengths and cold window-miss stub lengths
   let hdrLen := 2
   let mut hotLens : Array Nat := Array.emptyWithCapacity n
   let mut coldMemLens : Array Nat := Array.emptyWithCapacity n
   for idx in [0:n] do
-    let (pc, op) := ops[idx]!
+    let (pc, op) := opsArr[idx]!
     let (wIn, swIn) := winStates[idx]!
     let (hw, cw) := emitIrOpHotAt ver hasCalls pc op 0 0 pcMap ep 0 0 wIn swIn
     hotLens := hotLens.push hw.length
     coldMemLens := coldMemLens.push cw.length
   let fastBodyLen := hotLens.foldl (· + ·) 0
   let fallWordLen := if fallsOffEnd then 1 else 0
-  let endsUncond := match ops.getLast? with
+  let endsUncond := match opsArr.back? with
     | some (_, op) => irOpEndsUncond op
     | none         => false
   let skipColdLen := if endsUncond || fallsOffEnd then 0 else 1
@@ -2197,23 +2506,23 @@ def emitIrBasicBlock (ver : Sbpf.Version) (hasCalls : Bool)
   let mut divStubOffs : Array Nat := Array.replicate n ep.divByZero
   let mut accStubOffs : Array Nat := Array.replicate n ep.accessViolation
   let mut stubCursor := blkStartOff + hdrLen + fastBodyLen + fallWordLen + skipColdLen
-  let mut trapStubWords : List (BitVec 32) := []
+  let mut trapStubWords : Array (BitVec 32) := #[]
   for idx in [0:n] do
-    let (_, op) := ops[idx]!
+    let (_, op) := opsArr[idx]!
     let rem := remAfter[idx]!
-    if rem > 0 && irOpCanDivTrap op then
+    if irOpCanDivTrap op then
       divStubOffs := divStubOffs.set! idx stubCursor
-      trapStubWords := trapStubWords ++ [
-        encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1,
-        encodeB (BitVec.ofInt 26 ((ep.divByZero : Int) - ((stubCursor + 1 : Nat) : Int)))
-      ]
-      stubCursor := stubCursor + 2
+      if rem > 0 then
+        trapStubWords := trapStubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+        trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 ((ep.divByZero : Int) - ((stubCursor + 1 : Nat) : Int))))
+        stubCursor := stubCursor + 2
+      else
+        trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 ((ep.divByZero : Int) - (stubCursor : Int))))
+        stubCursor := stubCursor + 1
     if rem > 0 && irOpCanAccTrap op then
       accStubOffs := accStubOffs.set! idx stubCursor
-      trapStubWords := trapStubWords ++ [
-        encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1,
-        encodeB (BitVec.ofInt 26 ((ep.accessViolation : Int) - ((stubCursor + 1 : Nat) : Int)))
-      ]
+      trapStubWords := trapStubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+      trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 ((ep.accessViolation : Int) - ((stubCursor + 1 : Nat) : Int))))
       stubCursor := stubCursor + 2
 
   -- Cold pool region 2: out-of-line window-miss memory-translation stubs
@@ -2226,40 +2535,66 @@ def emitIrBasicBlock (ver : Sbpf.Version) (hasCalls : Bool)
 
   -- Cold pool region 3: exact per-op CU exhaustion slow path (reuses `emitIrOpAt`)
   let slowStartOff := stubCursor
-  let mut slowWords : List (BitVec 32) := [encodeAddImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1]
+  let mut slowWords : Array (BitVec 32) := (Array.emptyWithCapacity (n * 6 + 2)).push
+    (encodeAddImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1)
   let mut slowCur := slowStartOff + 1
+  let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity n
   for idx in [0:n] do
-    let (pc, op) := ops[idx]!
+    let (pc, op) := opsArr[idx]!
+    pcs := pcs.push (pc, if idx == 0 then blkStartOff else slowCur)
     let (wIn, swIn) := winStates[idx]!
     let iw := emitIrOpAt ver hasCalls pc op slowCur pcMap ep wIn swIn
-    slowWords := slowWords ++ iw
+    slowWords := pushWords slowWords iw
     slowCur := slowCur + iw.length
   if fallsOffEnd then
-    slowWords := slowWords ++ [encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (slowCur : Int)))]
+    slowWords := slowWords.push (encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (slowCur : Int))))
 
   -- Final emit: hot header + straight-line hot body + tail jump + cold pools
-  let hdr := [
-    encodeSubsImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1,
-    encodeBcond Cond.lt (BitVec.ofInt 19 ((slowStartOff : Int) - ((blkStartOff + 1 : Nat) : Int)))
-  ]
-  let mut fastBody : List (BitVec 32) := []
-  let mut coldMemWords : List (BitVec 32) := []
+  let mut out : Array (BitVec 32) := Array.emptyWithCapacity (hdrLen + fastBodyLen + 1 + trapStubWords.size + slowWords.size)
+  out := out.push (encodeSubsImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1)
+  out := out.push (encodeBcond Cond.lt (BitVec.ofInt 19 ((slowStartOff : Int) - ((blkStartOff + 1 : Nat) : Int))))
+  let mut coldMemWords : Array (BitVec 32) := #[]
   let mut cur := blkStartOff + hdrLen
   for idx in [0:n] do
-    let (pc, op) := ops[idx]!
+    let (pc, op) := opsArr[idx]!
     let (wIn, swIn) := winStates[idx]!
     let (hw, cw) := emitIrOpHotAt ver hasCalls pc op cur coldMemOffs[idx]! pcMap ep
       divStubOffs[idx]! accStubOffs[idx]! wIn swIn
-    fastBody := fastBody ++ hw
-    coldMemWords := coldMemWords ++ cw
+    out := pushWords out hw
+    coldMemWords := pushWords coldMemWords cw
     cur := cur + hw.length
-  let tailJump : List (BitVec 32) :=
-    if fallsOffEnd then
-      [encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int)))]
-    else if skipColdLen == 1 then
-      [encodeB (BitVec.ofInt 26 ((nextBlkOff : Int) - (cur : Int)))]
-    else []
-  return hdr ++ fastBody ++ tailJump ++ trapStubWords ++ coldMemWords ++ slowWords
+  if fallsOffEnd then
+    out := out.push (encodeB (BitVec.ofInt 26 ((ep.executionOverrun : Int) - (cur : Int))))
+  else if skipColdLen == 1 then
+    out := out.push (encodeB (BitVec.ofInt 26 ((nextBlkOff : Int) - (cur : Int))))
+  out := out ++ trapStubWords ++ coldMemWords ++ slowWords
+  return (out.toList, pcs)
+
+/-- Emit one `IrProg` basic block with per-block coalesced CU metering (`SUBS xCu, xCu, #cost;
+B.LT slowPath`), straight-line hot `WindowedRce`/`DynamicFrame` fast paths, out-of-line cold
+window-miss stubs, mid-block trap CU-restore stubs, and exact cold 1-CU slow-path fallback.
+Word length is strictly invariant across Pass 1 (measure) and Pass 2 (emit). -/
+def emitIrBasicBlock (ver : Sbpf.Version) (hasCalls : Bool)
+    (ops : List (Nat × Trjitt.Pass.Ir.IrOp)) (blkStartOff : Nat)
+    (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat) (fallsOffEnd : Bool) :
+    List (BitVec 32) :=
+  (emitIrBasicBlockWithPcs ver hasCalls ops blkStartOff pcMap ep nextBlkOff fallsOffEnd).1
+
+/-- Emit a cold entry stub for a shadowed `IrProg` slot (e.g. the 2nd slot of a `fusedCmpBranch`)
+    so indirect `callReg` targeting that slot executes exact semantics. -/
+private def emitShadowIrSlot (ver : Sbpf.Version) (hasCalls : Bool) (numSlots spc : Nat)
+    (op : Trjitt.Pass.Ir.IrOp) (stubOff : Nat) (pcMap pcEntryOffs : Array Nat)
+    (ep : EpilogueOffs) : List (BitVec 32) :=
+  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  let iw := emitIrOpAt ver hasCalls spc op stubOff pcMap ep none none
+  if irOpEndsUncond op then iw
+  else
+    let fallPc := spc + irOpSlotAdvance op
+    let fallOff :=
+      if fallPc < numSlots then
+        if pcMap[fallPc]! != 0 then pcMap[fallPc]! else pcEntryOffs[fallPc]!
+      else ep.executionOverrun
+    iw ++ [encodeB (BitVec.ofInt 26 (relOf fallOff (stubOff + iw.length)))]
 
 /-- Partition an `IrProg` into contiguous basic blocks `(startPc, ops, fallsOffEnd)`. -/
 private def partitionIrBlocks (prog : Trjitt.Pass.Ir.IrProg) :
@@ -2271,13 +2606,13 @@ private def partitionIrBlocks (prog : Trjitt.Pass.Ir.IrProg) :
     | none => cur := cur + 1
     | some _ =>
       let startPc := cur
-      let mut ops : List (Nat × Trjitt.Pass.Ir.IrOp) := []
+      let mut ops : Array (Nat × Trjitt.Pass.Ir.IrOp) := #[]
       let mut stop := false
       while cur < prog.numSlots && !stop do
         match prog.ops[cur]! with
         | none => cur := cur + 1
         | some op =>
-          ops := ops ++ [(cur, op)]
+          ops := ops.push (cur, op)
           let nextPc := cur + irOpSlotAdvance op
           cur := nextPc
           if irOpIsTerminator op then
@@ -2285,10 +2620,10 @@ private def partitionIrBlocks (prog : Trjitt.Pass.Ir.IrProg) :
           else if cur < prog.numSlots && prog.isLeader[cur]! then
             stop := true
       let fallsOffEnd := cur ≥ prog.numSlots &&
-        match ops.getLast? with
+        match ops.back? with
         | some (_, op) => !irOpEndsUncond op
         | none         => true
-      blocks := blocks.push (startPc, ops, fallsOffEnd)
+      blocks := blocks.push (startPc, ops.toList, fallsOffEnd)
   return blocks
 
 /-- **Full 2-Pass Optimizing `Trjitt.Pass.Ir.IrProg` ARMv8-A JIT Compiler (`compileIrArm64Result`):**
@@ -2297,7 +2632,10 @@ coalesced CU metering, zero-cost `.nop` elision, straight-line `WindowedRce`/`Dy
 fast paths, and out-of-line cold slow-path fallback pools! -/
 def compileIrArm64Result (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 := Id.run do
   let hasCalls := prog.ops.any fun o => match o with
-    | some (.sbpf (.callImm _)) => true
+    | some (.sbpf (.callImm _)) | some (.sbpf (.callSyscall _)) | some (.sbpf (.callReg _)) => true
+    | _ => false
+  let hasCallReg := prog.ops.any fun o => match o with
+    | some (.sbpf (.callReg _)) => true
     | _ => false
   let proLen := (emitPrologue hasCalls 0 true).length
   let dummyPcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
@@ -2306,16 +2644,35 @@ def compileIrArm64Result (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 := Id.ru
 
   -- Pass 1: Measure exact word offsets for every IR basic block
   let mut pcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
+  let mut pcEntryOffs : Array Nat := Array.replicate prog.numSlots 0
   let mut blkOffs : Array Nat := Array.emptyWithCapacity irBlocks.size
   let mut cursor : Nat := proLen
   for bIdx in [0:irBlocks.size] do
     let (startPc, ops, fallsOffEnd) := irBlocks[bIdx]!
     blkOffs := blkOffs.push cursor
     pcMap := pcMap.set! startPc cursor
-    let w := emitIrBasicBlock prog.version hasCalls ops cursor dummyPcMap dummyEp 0 fallsOffEnd
+    let (w, pcs) := emitIrBasicBlockWithPcs prog.version hasCalls ops cursor dummyPcMap dummyEp 0 fallsOffEnd
+    if hasCallReg then
+      for (ipc, off) in pcs do
+        if ipc < prog.numSlots then pcEntryOffs := pcEntryOffs.set! ipc off
     cursor := cursor + w.length
 
   let epBase := cursor
+  let epWords := emitEpilogues hasCalls
+  let mut tailCursor := epBase + epWords.length
+  let mut shadowStubs : Array (Nat × Trjitt.Pass.Ir.IrOp × Nat) := #[]
+  if hasCallReg then
+    for spc in [0:prog.numSlots] do
+      if pcEntryOffs[spc]! == 0 then
+        match prog.ops[spc]! with
+        | some op =>
+          shadowStubs := shadowStubs.push (spc, op, tailCursor)
+          pcEntryOffs := pcEntryOffs.set! spc tailCursor
+          let sw := emitShadowIrSlot prog.version hasCalls prog.numSlots spc op tailCursor dummyPcMap pcEntryOffs dummyEp
+          tailCursor := tailCursor + sw.length
+        | none => pure ()
+
+  let pcTableOff := tailCursor
   let ep : EpilogueOffs := {
     ok                := epBase + 0
     outOfCompute      := epBase + 2
@@ -2326,6 +2683,8 @@ def compileIrArm64Result (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 := Id.ru
     executionOverrun  := epBase + 12
     syscallAbort      := epBase + 14
     storeBack         := epBase + 15
+    pcTable           := pcTableOff
+    numSlots          := prog.numSlots
   }
   pcMap := pcMap.set! prog.numSlots ep.executionOverrun
 
@@ -2338,7 +2697,12 @@ def compileIrArm64Result (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 := Id.ru
     let nextOff := if bIdx + 1 < blkOffs.size then blkOffs[bIdx + 1]! else ep.executionOverrun
     let w := emitIrBasicBlock prog.version hasCalls ops curOff pcMap ep nextOff fallsOffEnd
     allWords := allWords ++ w.toArray
-  allWords := allWords ++ (emitEpilogues hasCalls).toArray
+  allWords := allWords ++ epWords.toArray
+  if hasCallReg then
+    for (spc, op, sOff) in shadowStubs do
+      let sw := emitShadowIrSlot prog.version hasCalls prog.numSlots spc op sOff pcMap pcEntryOffs ep
+      allWords := allWords ++ sw.toArray
+    allWords := allWords ++ buildPcTableWords pcEntryOffs pcTableOff
 
   return {
     words     := allWords
@@ -2348,8 +2712,1980 @@ def compileIrArm64Result (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 := Id.ru
     numBlocks := irBlocks.size
   }
 
-def compileIrArm64 (prog : Trjitt.Pass.Ir.IrProg) : ByteArray :=
+/-- Legacy inline-pool `IrProg` `ByteArray` wrapper. -/
+def compileIrArm64Inline (prog : Trjitt.Pass.Ir.IrProg) : ByteArray :=
   (compileIrArm64Result prog).bytes
+
+/-! ### 5.1 Hot/Cold Split Codegen, Single-Branch Window-Span Versioning & Counted-Loop Preheader CU Hoisting -/
+
+/-- Fast input-first 4-region `GuestMem` translation into `xTmp1`:
+- Checks `input` (`0x4...`) FIRST for non-`r10` base registers (and `stack` FIRST for `r10`),
+- Uses `baseReg` directly + 128-bit `LDP` for `(ptr, len)` when `off == 0`,
+- Collapses `.b1` bounds check to `CMP + B.HS`,
+- Preserves exact `ctx->rodata_vaddr` (`+168`) for v0..v2 `.rodata`. -/
+def emitMemTranslateFast (ver : Sbpf.Version) (w : Sbpf.MemWidth) (isWrite : Bool)
+    (baseReg : BitVec 5) (off : Int16) (trapOff : Int) : List (BitVec 32) :=
+  let offIsZero := off.toInt == 0
+  let addrWords : List (BitVec 32) :=
+    if offIsZero then []
+    else if 0 < off.toInt && off.toInt < 4096 then
+      [encodeAddImm64 xTmp1 baseReg (BitVec.ofNat 12 off.toInt.toNat) 0#1]
+    else if -4096 < off.toInt && off.toInt < 0 then
+      [encodeSubImm64 xTmp1 baseReg (BitVec.ofNat 12 (-off.toInt).toNat) 0#1]
+    else
+      emitMovImm64 xTmp1 (sextInt64 off.toInt) ++ [encodeAddReg64 xTmp1 baseReg xTmp1]
+  let addrReg := if offIsZero then baseReg else xTmp1
+  let regions : List (BitVec 16 × BitVec 12 × BitVec 12 × BitVec 7) :=
+    let rw :=
+      if baseReg == sbpfGpr 10 then
+        [(2#16, 15#12, 16#12, 15#7), (4#16, 19#12, 20#12, 19#7), (3#16, 17#12, 18#12, 17#7)]
+      else
+        [(4#16, 19#12, 20#12, 19#7), (2#16, 15#12, 16#12, 15#7), (3#16, 17#12, 18#12, 17#7)]
+    if isWrite then rw
+    else rw ++ [(if ver.lowerRodataVaddr then 0#16 else 1#16, 13#12, 14#12, 13#7)]
+  let isByte := w == .b1
+  let wBytes : BitVec 12 := BitVec.ofNat 12 w.bytes.toNat
+  let regLen : Nat :=
+    if offIsZero then (if isByte then 8 else 10)
+    else (if isByte then 9 else 11)
+  let numReg := regions.length
+  let totalRegWords := numReg * regLen + 1
+  let rec emitRegs (idx : Nat) : List (BitVec 16 × BitVec 12 × BitVec 12 × BitVec 7) → List (BitVec 32)
+    | [] => []
+    | (hi16, ptrOff, lenOff, ptr7) :: rest =>
+      let vaddrW :=
+        if ptrOff == 13#12 && !ver.lowerRodataVaddr then encodeLdr64 xTmp3 xCtx 21#12
+        else encodeMovz64 xTmp3 hi16 2#2
+      let doneRel : Int := (totalRegWords : Int) - ((idx * regLen + (regLen - 1) : Nat) : Int)
+      let blk : List (BitVec 32) :=
+        if offIsZero then
+          if isByte then [
+            vaddrW,
+            encodeSubsReg64 xTmp2 addrReg xTmp3,
+            encodeBcond Cond.lo (BitVec.ofInt 19 6),
+            encodeLdp64Signed xTmp1 xTmp3 xCtx ptr7,
+            encodeCmpReg64 xTmp2 xTmp3,
+            encodeBcond Cond.hs (BitVec.ofInt 19 3),
+            encodeAddReg64 xTmp1 xTmp1 xTmp2,
+            encodeB (BitVec.ofInt 26 doneRel)
+          ] else [
+            vaddrW,
+            encodeSubsReg64 xTmp2 addrReg xTmp3,
+            encodeBcond Cond.lo (BitVec.ofInt 19 8),
+            encodeLdp64Signed xTmp1 xTmp3 xCtx ptr7,
+            encodeSubsImm64 xTmp3 xTmp3 wBytes 0#1,
+            encodeBcond Cond.lo (BitVec.ofInt 19 5),
+            encodeCmpReg64 xTmp2 xTmp3,
+            encodeBcond Cond.hi (BitVec.ofInt 19 3),
+            encodeAddReg64 xTmp1 xTmp1 xTmp2,
+            encodeB (BitVec.ofInt 26 doneRel)
+          ]
+        else
+          if isByte then [
+            vaddrW,
+            encodeSubsReg64 xTmp2 xTmp1 xTmp3,
+            encodeBcond Cond.lo (BitVec.ofInt 19 7),
+            encodeLdr64 xTmp3 xCtx lenOff,
+            encodeCmpReg64 xTmp2 xTmp3,
+            encodeBcond Cond.hs (BitVec.ofInt 19 4),
+            encodeLdr64 xTmp1 xCtx ptrOff,
+            encodeAddReg64 xTmp1 xTmp1 xTmp2,
+            encodeB (BitVec.ofInt 26 doneRel)
+          ] else [
+            vaddrW,
+            encodeSubsReg64 xTmp2 xTmp1 xTmp3,
+            encodeBcond Cond.lo (BitVec.ofInt 19 9),
+            encodeLdr64 xTmp3 xCtx lenOff,
+            encodeSubsImm64 xTmp3 xTmp3 wBytes 0#1,
+            encodeBcond Cond.lo (BitVec.ofInt 19 6),
+            encodeCmpReg64 xTmp2 xTmp3,
+            encodeBcond Cond.hi (BitVec.ofInt 19 4),
+            encodeLdr64 xTmp1 xCtx ptrOff,
+            encodeAddReg64 xTmp1 xTmp1 xTmp2,
+            encodeB (BitVec.ofInt 26 doneRel)
+          ]
+      blk ++ emitRegs (idx + 1) rest
+  let missWordOff : Int := (addrWords.length + numReg * regLen : Nat)
+  let missTrap := encodeB (BitVec.ofInt 26 (trapOff - missWordOff))
+  addrWords ++ emitRegs 0 regions ++ [missTrap]
+
+/-- Hot/cold split window check:
+- Hot path checks Region 0 (`input` for non-`r10`, `stack` for `r10`) inline with 128-bit `LDP`
+  and ZERO taken branches on hit, falling straight through with valid `dstWin`.
+- Cold fallback (at `coldFallbackOff`) checks Regions `1..N`, branching back to `fastResumeOff`
+  on hit, or falling straight through to caller's cold miss stub on full miss. -/
+def emitWindowCheckSplit (ver : Sbpf.Version) (dstWin baseReg : BitVec 5)
+    (minOff : Int) (span : Nat) (writable stackOnly : Bool)
+    (curOff coldFallbackOff fastResumeOff : Nat) : List (BitVec 32) × List (BitVec 32) :=
+  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  let minIsZero := minOff == 0
+  let startWords : List (BitVec 32) :=
+    if minIsZero then []
+    else if 0 < minOff && minOff < 4096 then
+      [encodeAddImm64 xTmp1 baseReg (BitVec.ofNat 12 minOff.toNat) 0#1]
+    else if -4096 < minOff && minOff < 0 then
+      [encodeSubImm64 xTmp1 baseReg (BitVec.ofNat 12 (-minOff).toNat) 0#1]
+    else
+      emitMovImm64 xTmp1 (sextInt64 minOff) ++ [encodeAddReg64 xTmp1 baseReg xTmp1]
+  let addrReg := if minIsZero then baseReg else xTmp1
+  let regions : List (BitVec 16 × BitVec 12 × BitVec 7) :=
+    if stackOnly then [(2#16, 15#12, 15#7)]
+    else
+      let rw :=
+        if baseReg == sbpfGpr 10 then
+          [(2#16, 15#12, 15#7), (4#16, 19#12, 19#7), (3#16, 17#12, 17#7)]
+        else
+          [(4#16, 19#12, 19#7), (2#16, 15#12, 15#7), (3#16, 17#12, 17#7)]
+      if writable then rw
+      else rw ++ [(if ver.lowerRodataVaddr then 0#16 else 1#16, 13#12, 13#7)]
+  let isOne := span == 1
+  let spanImm12 : BitVec 12 := BitVec.ofNat 12 span
+  match regions with
+  | [] => ([encodeMovz64 dstWin 0#16 0#2], [])
+  | (hi0, ptrOff0, ptr7_0) :: restRegions =>
+    let r0Off := curOff + startWords.length
+    let vaddr0 :=
+      if ptrOff0 == 13#12 && !ver.lowerRodataVaddr then encodeLdr64 xTmp3 xCtx 21#12
+      else encodeMovz64 xTmp3 hi0 2#2
+    let useFastAddCheck := !isOne && hi0 != 0#16 && 0 < span && span < 4096 && (minIsZero || stackOnly)
+    let hotR0 : List (BitVec 32) :=
+      if isOne then [
+        vaddr0,
+        encodeSubsReg64 xTmp2 addrReg xTmp3,
+        encodeBcond Cond.lo (BitVec.ofInt 19 (relOf coldFallbackOff (r0Off + 2))),
+        encodeLdp64Signed dstWin xTmp3 xCtx ptr7_0,
+        encodeCmpReg64 xTmp2 xTmp3,
+        encodeBcond Cond.hs (BitVec.ofInt 19 (relOf coldFallbackOff (r0Off + 5))),
+        encodeAddReg64 dstWin dstWin xTmp2
+      ] else if useFastAddCheck then [
+        vaddr0,
+        encodeSubsReg64 xTmp2 addrReg xTmp3,
+        encodeBcond Cond.lo (BitVec.ofInt 19 (relOf coldFallbackOff (r0Off + 2))),
+        encodeLdp64Signed dstWin xTmp3 xCtx ptr7_0,
+        encodeAddImm64 xTmp1 xTmp2 spanImm12 0#1,
+        encodeCmpReg64 xTmp1 xTmp3,
+        encodeBcond Cond.hi (BitVec.ofInt 19 (relOf coldFallbackOff (r0Off + 6))),
+        encodeAddReg64 dstWin dstWin xTmp2
+      ] else [
+        vaddr0,
+        encodeSubsReg64 xTmp2 addrReg xTmp3,
+        encodeBcond Cond.lo (BitVec.ofInt 19 (relOf coldFallbackOff (r0Off + 2))),
+        encodeLdp64Signed dstWin xTmp3 xCtx ptr7_0,
+        encodeSubsImm64 xTmp3 xTmp3 spanImm12 0#1,
+        encodeBcond Cond.lo (BitVec.ofInt 19 (relOf coldFallbackOff (r0Off + 5))),
+        encodeCmpReg64 xTmp2 xTmp3,
+        encodeBcond Cond.hi (BitVec.ofInt 19 (relOf coldFallbackOff (r0Off + 7))),
+        encodeAddReg64 dstWin dstWin xTmp2
+      ]
+    let rec emitColdRest (cCur : Nat) : List (BitVec 16 × BitVec 12 × BitVec 7) → List (BitVec 32)
+      | [] => []
+      | (hiK, ptrOffK, ptr7K) :: more =>
+        let vaddrK :=
+          if ptrOffK == 13#12 && !ver.lowerRodataVaddr then encodeLdr64 xTmp3 xCtx 21#12
+          else encodeMovz64 xTmp3 hiK 2#2
+        let blk :=
+          if isOne then [
+            vaddrK,
+            encodeSubsReg64 xTmp2 addrReg xTmp3,
+            encodeBcond Cond.lo (BitVec.ofInt 19 6),
+            encodeLdp64Signed dstWin xTmp3 xCtx ptr7K,
+            encodeCmpReg64 xTmp2 xTmp3,
+            encodeBcond Cond.hs (BitVec.ofInt 19 3),
+            encodeAddReg64 dstWin dstWin xTmp2,
+            encodeB (BitVec.ofInt 26 (relOf fastResumeOff (cCur + 7)))
+          ] else [
+            vaddrK,
+            encodeSubsReg64 xTmp2 addrReg xTmp3,
+            encodeBcond Cond.lo (BitVec.ofInt 19 8),
+            encodeLdp64Signed dstWin xTmp3 xCtx ptr7K,
+            encodeSubsImm64 xTmp3 xTmp3 spanImm12 0#1,
+            encodeBcond Cond.lo (BitVec.ofInt 19 5),
+            encodeCmpReg64 xTmp2 xTmp3,
+            encodeBcond Cond.hi (BitVec.ofInt 19 3),
+            encodeAddReg64 dstWin dstWin xTmp2,
+            encodeB (BitVec.ofInt 26 (relOf fastResumeOff (cCur + 9)))
+          ]
+        blk ++ emitColdRest (cCur + blk.length) more
+    (startWords ++ hotR0, emitColdRest coldFallbackOff restRegions)
+
+/-- Load `xCu` plus only the guest registers `r0..r10` whose bit is set in `loadMask`,
+pairing adjacent live registers into 128-bit `LDP` instructions. -/
+private def emitLoadMaskedRegs (loadMask : BitVec 16) : List (BitVec 32) := Id.run do
+  let bit (i : Nat) : Bool := ((loadMask >>> i) &&& 1#16) != 0#16
+  let mut ws : List (BitVec 32) := []
+  for p in [0:5] do
+    let i0 := 2 * p
+    let i1 := 2 * p + 1
+    match bit i0, bit i1 with
+    | true, true   => ws := ws ++ [encodeLdp64Signed (sbpfGpr i0) (sbpfGpr i1) xCtx (BitVec.ofNat 7 i0)]
+    | true, false  => ws := ws ++ [encodeLdr64 (sbpfGpr i0) xCtx (BitVec.ofNat 12 i0)]
+    | false, true  => ws := ws ++ [encodeLdr64 (sbpfGpr i1) xCtx (BitVec.ofNat 12 i1)]
+    | false, false => pure ()
+  if bit 10 then
+    ws := ws ++ [encodeLdp64Signed (sbpfGpr 10) xCu xCtx 10#7]
+  else
+    ws := ws ++ [encodeLdr64 xCu xCtx 11#12]
+  return ws
+
+/-- Store `xCu`, `exit_code` (`wTmp1`), plus only the guest registers `r0..r10` whose bit is set
+in `storeMask`, pairing adjacent written registers into 128-bit `STP` instructions. -/
+private def emitStoreMaskedRegs (storeMask : BitVec 16) : List (BitVec 32) := Id.run do
+  let bit (i : Nat) : Bool := ((storeMask >>> i) &&& 1#16) != 0#16
+  let mut ws : List (BitVec 32) := []
+  for p in [0:5] do
+    let i0 := 2 * p
+    let i1 := 2 * p + 1
+    match bit i0, bit i1 with
+    | true, true   => ws := ws ++ [encodeStp64Signed (sbpfGpr i0) (sbpfGpr i1) xCtx (BitVec.ofNat 7 i0)]
+    | true, false  => ws := ws ++ [encodeStr64 (sbpfGpr i0) xCtx (BitVec.ofNat 12 i0)]
+    | false, true  => ws := ws ++ [encodeStr64 (sbpfGpr i1) xCtx (BitVec.ofNat 12 i1)]
+    | false, false => pure ()
+  if bit 10 then
+    ws := ws ++ [encodeStp64Signed (sbpfGpr 10) xCu xCtx 10#7]
+  else
+    ws := ws ++ [encodeStr64 xCu xCtx 11#12]
+  ws := ws ++ [encodeStr32 xTmp1 xCtx 24#12]
+  return ws
+
+/-- Optimized masked prologue: loads only live-in / used guest registers (using 128-bit `LDP`
+for adjacent pairs) + `xCu`, with 0-branch fallthrough into Block 0 when `entryIsFirst = true`. -/
+def emitPrologueFastMasked (hasCalls : Bool) (loadMask : BitVec 16)
+    (entryOff : Nat) (entryIsFirst : Bool) : List (BitVec 32) :=
+  let saveRegs :=
+    if hasCalls then
+      [encodeStp64Pre 29#5 30#5 31#5 (BitVec.ofInt 7 (-2)),
+       encodeStp64Pre xCallDepth 20#5 31#5 (BitVec.ofInt 7 (-2)),
+       encodeMovz64 xCallDepth 0#16 0#2]
+    else []
+  let loadCtx := emitLoadMaskedRegs (if hasCalls then 0x07FF#16 else loadMask)
+  let pre := saveRegs ++ loadCtx
+  if entryIsFirst then pre
+  else pre ++ [encodeB (BitVec.ofInt 26 ((entryOff : Int) - (pre.length : Int)))]
+
+/-- Optimized prologue: 6×128-bit `LDP`, no dead `xWin`/`xSWin` zeroing, and 0-branch
+fallthrough into Block 0 whenever `entryIsFirst = true`. -/
+def emitPrologueFast (hasCalls : Bool) (entryOff : Nat) (entryIsFirst : Bool) : List (BitVec 32) :=
+  emitPrologueFastMasked hasCalls 0x07FF#16 entryOff entryIsFirst
+
+/-- Hot masked normal-exit epilogue: `ok` (`MOVZ xTmp1, #0`) falls straight through into
+minimal `STP`/`STR` store-back + `STR wTmp1` + `RET` with zero branches. -/
+def emitEpiloguesHotMasked (hasCalls : Bool) (storeMask : BitVec 16) : List (BitVec 32) :=
+  let storeCtx := encodeMovz64 xTmp1 0#16 0#2 ::
+    emitStoreMaskedRegs (if hasCalls then 0x07FF#16 else storeMask)
+  let unwindAndRestore :=
+    if hasCalls then
+      [encodeCbz64 xCallDepth (BitVec.ofInt 19 4),
+       encodeAddImm64 31#5 31#5 48#12 0#1,
+       encodeSubImm64 xCallDepth xCallDepth 1#12 0#1,
+       encodeB (BitVec.ofInt 26 (-3)),
+       encodeLdp64Post xCallDepth 20#5 31#5 2#7,
+       encodeLdp64Post 29#5 30#5 31#5 2#7]
+    else []
+  storeCtx ++ unwindAndRestore ++ [encodeRet 30#5]
+
+/-- Hot normal-exit epilogue: `ok` (`MOVZ xTmp1, #0`) falls straight through into
+6×128-bit `STP` + `STR wTmp1` + `RET` with zero branches! -/
+def emitEpiloguesHot (hasCalls : Bool) : List (BitVec 32) :=
+  emitEpiloguesHotMasked hasCalls 0x07FF#16
+
+/-- Cold trap-exit stubs (`ExitCode` 1..7), each 2 words branching back to `storeBackOff`. -/
+def emitEpiloguesCold (coldEpBase storeBackOff : Nat) : List (BitVec 32) :=
+  let relOf (k : Nat) : BitVec 26 := BitVec.ofInt 26 ((storeBackOff : Int) - ((coldEpBase + 2 * k + 1 : Nat) : Int))
+  [ encodeMovz64 xTmp1 1#16 0#2, encodeB (relOf 0), -- +0: outOfCompute
+    encodeMovz64 xTmp1 2#16 0#2, encodeB (relOf 1), -- +2: divByZero
+    encodeMovz64 xTmp1 3#16 0#2, encodeB (relOf 2), -- +4: accessViolation
+    encodeMovz64 xTmp1 4#16 0#2, encodeB (relOf 3), -- +6: callDepthExceeded
+    encodeMovz64 xTmp1 5#16 0#2, encodeB (relOf 4), -- +8: invalidCallTarget
+    encodeMovz64 xTmp1 6#16 0#2, encodeB (relOf 5), -- +10: executionOverrun
+    encodeMovz64 xTmp1 7#16 0#2, encodeB (relOf 6)  -- +12: syscallAbort
+  ]
+
+/-- Fast sBPF instruction emitter (uses `emitMemTranslateFast`, elides final `.exit` jump
+when falling straight through into `ep.ok`, and optionally inlines the 5-instruction
+`OutcomeObsEq` leaf exit epilogue directly at `.exit` to eliminate taken return branches). -/
+def emitSbpfInsnFastAt (ver : Sbpf.Version) (hasCalls : Bool) (pc : Nat) (insn : Sbpf.Insn)
+    (curOff : Nat) (pcMap : Array Nat) (ep : EpilogueOffs)
+    (divTrapOff accTrapOff : Nat) (exitFallsToOk : Bool := false)
+    (inlineLeafIrExit : Bool := false) : List (BitVec 32) :=
+  let relOf (tgt : Nat) (fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  match insn with
+  | .ldx w dst src off =>
+    emitMemTranslateFast ver w false (sbpfGpr src.toNat) off (relOf accTrapOff curOff) ++
+      emitHostLoad w (sbpfGpr dst.toNat) xTmp1 0
+  | .stx w dst src off =>
+    emitMemTranslateFast ver w true (sbpfGpr dst.toNat) off (relOf accTrapOff curOff) ++
+      emitHostStore w (sbpfGpr src.toNat) xTmp1 0
+  | .stImm w dst off imm =>
+    emitMemTranslateFast ver w true (sbpfGpr dst.toNat) off (relOf accTrapOff curOff) ++
+      (if imm == 0 then emitHostStore w 31#5 xTmp1 0
+       else emitMovImm64 xTmp2 (Sbpf.sext32To64 imm) ++ emitHostStore w xTmp2 xTmp1 0)
+  | .exit =>
+    if !hasCalls && exitFallsToOk then []
+    else if !hasCalls && inlineLeafIrExit then
+      [encodeMovz64 xTmp1 0#16 0#2,
+       encodeStr64 (sbpfGpr 0) xCtx 0#12,
+       encodeStr64 xCu xCtx 11#12,
+       encodeStr32 xTmp1 xCtx 24#12,
+       encodeRet 30#5]
+    else emitSbpfInsnAt ver hasCalls pc .exit curOff 0 pcMap ep divTrapOff accTrapOff
+  | _ =>
+    emitSbpfInsnAt ver hasCalls pc insn curOff 0 pcMap ep divTrapOff accTrapOff
+
+/-- Extract the fallthrough PC of a `FusedBranch`. -/
+def fusedBranchFallPc : Trjitt.Pass.Ir.FusedBranch → Nat
+  | .movJcc64Imm _ _ _ fall _           => fall
+  | .movJcc64Reg _ _ _ _ fall           => fall
+  | .movJcc32Imm _ _ _ fall _           => fall
+  | .movJcc32Reg _ _ _ _ fall           => fall
+  | .aluImmJcc64Imm _ _ _ _ _ fall _    => fall
+  | .aluRegJcc64Imm _ _ _ _ _ fall _    => fall
+  | .aluImmJcc64Reg _ _ _ _ _ _ fall    => fall
+  | .aluRegJcc64Reg _ _ _ _ _ _ fall    => fall
+
+/-- Extract the taken branch target PC of a `FusedBranch`. -/
+def fusedBranchTargetPc : Trjitt.Pass.Ir.FusedBranch → Nat
+  | .movJcc64Imm _ _ tgt _ _            => tgt
+  | .movJcc64Reg _ _ _ tgt _            => tgt
+  | .movJcc32Imm _ _ tgt _ _            => tgt
+  | .movJcc32Reg _ _ _ tgt _            => tgt
+  | .aluImmJcc64Imm _ _ _ _ tgt _ _     => tgt
+  | .aluRegJcc64Imm _ _ _ _ tgt _ _     => tgt
+  | .aluImmJcc64Reg _ _ _ _ _ tgt _     => tgt
+  | .aluRegJcc64Reg _ _ _ _ _ tgt _     => tgt
+
+/-- Fast `FusedBranch` emitter:
+- Uses 1-instruction `CBZ`/`CBNZ` when `imm == 0` and `cond ∈ {.eq, .ne}`,
+- Uses `CMP #imm12; B.cond` for `0 ≤ imm < 4096`,
+- Uses direct 3-operand ALU (`ADD/SUB/MUL/ORR/AND/EOR xTmp2, rl, rr`) avoiding `MOV xTmp2, rl`,
+- Omits fallthrough `B fallOff` whenever `fallIsNext = true` (0 fallthrough jump overhead!). -/
+def emitFusedBranchFast (ver : Sbpf.Version) (fb : Trjitt.Pass.Ir.FusedBranch)
+    (curOff : Nat) (pcMap : Array Nat) (fallIsNext : Bool) : List (BitVec 32) :=
+  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  let emitFall (fallPc fromOff : Nat) : List (BitVec 32) :=
+    if fallIsNext then []
+    else [encodeB (BitVec.ofInt 26 (relOf pcMap[fallPc]! fromOff))]
+  let emitImmCmp64 (cond : Sbpf.JmpCond) (lhs : BitVec 5) (tgtPc fallPc : Nat) (imm : Int32) (off0 : Nat) :
+      List (BitVec 32) :=
+    let tgtOff := pcMap[tgtPc]!
+    if imm == 0 && cond == .eq then
+      encodeCbz64 lhs (BitVec.ofInt 19 (relOf tgtOff off0)) :: emitFall fallPc (off0 + 1)
+    else if imm == 0 && cond == .ne then
+      encodeCbnz64 lhs (BitVec.ofInt 19 (relOf tgtOff off0)) :: emitFall fallPc (off0 + 1)
+    else if cond != .set && 0 ≤ imm.toInt && imm.toInt < 4096 then
+      [encodeCmpImm64 lhs (BitVec.ofNat 12 imm.toInt.toNat),
+       encodeBcond (jmpCondToArmCond cond) (BitVec.ofInt 19 (relOf tgtOff (off0 + 1)))] ++
+        emitFall fallPc (off0 + 2)
+    else
+      let iw := emitMovImm64 xTmp1 (Sbpf.sext32To64 imm)
+      let cmpW := if cond == .set then encodeTstReg64 lhs xTmp1 else encodeCmpReg64 lhs xTmp1
+      let brOff := off0 + iw.length + 1
+      iw ++ [cmpW, encodeBcond (jmpCondToArmCond cond) (BitVec.ofInt 19 (relOf tgtOff brOff))] ++
+        emitFall fallPc (brOff + 1)
+  let emitRegCmp64 (cond : Sbpf.JmpCond) (lhs rhs : BitVec 5) (tgtPc fallPc : Nat) (off0 : Nat) :
+      List (BitVec 32) :=
+    let cmpW := if cond == .set then encodeTstReg64 lhs rhs else encodeCmpReg64 lhs rhs
+    let tgtOff := pcMap[tgtPc]!
+    [cmpW, encodeBcond (jmpCondToArmCond cond) (BitVec.ofInt 19 (relOf tgtOff (off0 + 1)))] ++
+      emitFall fallPc (off0 + 2)
+  let emitImmCmp32 (cond : Sbpf.JmpCond) (lhs : BitVec 5) (tgtPc fallPc : Nat) (imm : Int32) (off0 : Nat) :
+      List (BitVec 32) :=
+    let tgtOff := pcMap[tgtPc]!
+    if imm == 0 && cond == .eq then
+      encodeCbz32 lhs (BitVec.ofInt 19 (relOf tgtOff off0)) :: emitFall fallPc (off0 + 1)
+    else if imm == 0 && cond == .ne then
+      encodeCbnz32 lhs (BitVec.ofInt 19 (relOf tgtOff off0)) :: emitFall fallPc (off0 + 1)
+    else
+      let iw := emitMovImm64 xTmp1 (Sbpf.sext32To64 imm)
+      let cmpW := if cond == .set then encodeTstReg32 lhs xTmp1 else encodeCmpReg32 lhs xTmp1
+      let brOff := off0 + iw.length + 1
+      iw ++ [cmpW, encodeBcond (jmpCondToArmCond cond) (BitVec.ofInt 19 (relOf tgtOff brOff))] ++
+        emitFall fallPc (brOff + 1)
+  let emitRegCmp32 (cond : Sbpf.JmpCond) (lhs rhs : BitVec 5) (tgtPc fallPc : Nat) (off0 : Nat) :
+      List (BitVec 32) :=
+    let cmpW := if cond == .set then encodeTstReg32 lhs rhs else encodeCmpReg32 lhs rhs
+    let tgtOff := pcMap[tgtPc]!
+    [cmpW, encodeBcond (jmpCondToArmCond cond) (BitVec.ofInt 19 (relOf tgtOff (off0 + 1)))] ++
+      emitFall fallPc (off0 + 2)
+  let emitAluIntoTmp2Reg (op : Sbpf.AluOp) (rl rr : BitVec 5) : List (BitVec 32) :=
+    match op with
+    | .add => [encodeAddReg64 xTmp2 rl rr]
+    | .sub => [encodeSubReg64 xTmp2 rl rr]
+    | .mul => [encodeMul64 xTmp2 rl rr]
+    | .or  => [encodeOrrReg64 xTmp2 rl rr]
+    | .and => [encodeAndReg64 xTmp2 rl rr]
+    | .xor => [encodeEorReg64 xTmp2 rl rr]
+    | _    => encodeMovReg64 xTmp2 rl :: emitAlu64Op ver op false xTmp2 rr 0
+  let emitAluIntoTmp2Imm (op : Sbpf.AluOp) (rl : BitVec 5) (aluImm : Int32) : List (BitVec 32) :=
+    match op with
+    | .add =>
+      if 0 ≤ aluImm.toInt && aluImm.toInt < 4096 then
+        [encodeAddImm64 xTmp2 rl (BitVec.ofNat 12 aluImm.toInt.toNat) 0#1]
+      else if -4096 < aluImm.toInt && aluImm.toInt < 0 then
+        [encodeSubImm64 xTmp2 rl (BitVec.ofNat 12 (-aluImm.toInt).toNat) 0#1]
+      else
+        emitMovImm64 xTmp1 (Sbpf.sext32To64 aluImm) ++ [encodeAddReg64 xTmp2 rl xTmp1]
+    | .sub =>
+      if !ver.swapSubImm && 0 ≤ aluImm.toInt && aluImm.toInt < 4096 then
+        [encodeSubImm64 xTmp2 rl (BitVec.ofNat 12 aluImm.toInt.toNat) 0#1]
+      else if !ver.swapSubImm && -4096 < aluImm.toInt && aluImm.toInt < 0 then
+        [encodeAddImm64 xTmp2 rl (BitVec.ofNat 12 (-aluImm.toInt).toNat) 0#1]
+      else
+        encodeMovReg64 xTmp2 rl :: emitMovImm64 xTmp1 (Sbpf.sext32To64 aluImm) ++
+          emitAlu64Op ver .sub true xTmp2 xTmp1 0
+    | _ =>
+      encodeMovReg64 xTmp2 rl :: emitMovImm64 xTmp1 (Sbpf.sext32To64 aluImm) ++
+        emitAlu64Op ver op true xTmp2 xTmp1 0
+  match fb with
+  | .movJcc64Imm cond src tgt fall imm =>
+    emitImmCmp64 cond (sbpfGpr src.toNat) tgt fall imm curOff
+  | .movJcc64Reg cond lhs rhs tgt fall =>
+    emitRegCmp64 cond (sbpfGpr lhs.toNat) (sbpfGpr rhs.toNat) tgt fall curOff
+  | .movJcc32Imm cond src tgt fall imm =>
+    emitImmCmp32 cond (sbpfGpr src.toNat) tgt fall imm curOff
+  | .movJcc32Reg cond lhs rhs tgt fall =>
+    emitRegCmp32 cond (sbpfGpr lhs.toNat) (sbpfGpr rhs.toNat) tgt fall curOff
+  | .aluImmJcc64Imm op lhs aluImm cond tgt fall cmpImm =>
+    let pre := emitAluIntoTmp2Imm op (sbpfGpr lhs.toNat) aluImm
+    pre ++ emitImmCmp64 cond xTmp2 tgt fall cmpImm (curOff + pre.length)
+  | .aluRegJcc64Imm op lhs rhs cond tgt fall cmpImm =>
+    let pre := emitAluIntoTmp2Reg op (sbpfGpr lhs.toNat) (sbpfGpr rhs.toNat)
+    pre ++ emitImmCmp64 cond xTmp2 tgt fall cmpImm (curOff + pre.length)
+  | .aluImmJcc64Reg op lhs aluImm cond rhs tgt fall =>
+    let pre := emitAluIntoTmp2Imm op (sbpfGpr lhs.toNat) aluImm
+    pre ++ emitRegCmp64 cond xTmp2 (sbpfGpr rhs.toNat) tgt fall (curOff + pre.length)
+  | .aluRegJcc64Reg op lhs rhs1 cond rhs2 tgt fall =>
+    let pre := emitAluIntoTmp2Reg op (sbpfGpr lhs.toNat) (sbpfGpr rhs1.toNat)
+    pre ++ emitRegCmp64 cond xTmp2 (sbpfGpr rhs2.toNat) tgt fall (curOff + pre.length)
+
+/-! #### Counted-Loop Preheader CU Hoisting Detector & Emitter -/
+
+private def insnWritesReg (insn : Sbpf.Insn) (r : Sbpf.Reg) : Bool :=
+  match insn with
+  | .alu64Imm _ dst _ | .alu64Reg _ dst _ | .alu32Imm _ dst _ | .alu32Reg _ dst _
+  | .lddw dst _ | .endian _ dst | .ldx _ dst _ _ => dst == r
+  | .stx _ _ _ _ | .stImm _ _ _ _ => false
+  | _ => true
+
+private def insnUsesReg (insn : Sbpf.Insn) (r : Sbpf.Reg) : Bool :=
+  match insn with
+  | .alu64Imm _ dst _ | .alu32Imm _ dst _ | .lddw dst _ | .endian _ dst => dst == r
+  | .alu64Reg _ dst src | .alu32Reg _ dst src => dst == r || src == r
+  | .ldx _ dst src _ | .stx _ dst src _ => dst == r || src == r
+  | .stImm _ dst _ _ => dst == r
+  | _ => true
+
+private def isPureCountedLoopBodyAlu (insn : Sbpf.Insn) : Bool :=
+  match insn with
+  | .alu64Imm op _ _ | .alu64Reg op _ _ =>
+    match op with
+    | .div | .mod | .sdiv | .smod => !insnCanDivTrap insn
+    | _ => true
+  | .alu32Imm op _ _ | .alu32Reg op _ _ =>
+    match op with
+    | .div | .mod | .sdiv | .smod => !insnCanDivTrap insn
+    | .uhmul | .shmul | .hor64 => false
+    | _ => true
+  | .lddw _ _ | .endian _ _ => true
+  | _ => false
+
+/-- Detected self-contained single-block counted backward loop pattern. -/
+private inductive CountedLoopKind where
+  | pureAlu (cnt : Sbpf.Reg)
+  | seqInputByte (cnt ptr dst : Sbpf.Reg) (loadIdx addIdx : Nat)
+
+/-- Detect self-contained single-block counted backward loops ending in
+`r_cnt -= 1; jcc64Imm .ne r_cnt startPc 0` (`0 < totalCost < 4096`, `!fallsOffEnd`),
+supporting both pure-ALU kernels (`cryptoArx64Round`) and sequential read-only byte-scan
+kernels (`fnv1aLoop64B`). -/
+private def detectCountedLoop (ver : Sbpf.Version) (startPc : Nat)
+    (insns : List (Nat × Sbpf.Insn)) (totalCost : Nat) (fallsOffEnd : Bool) :
+    Option CountedLoopKind := Id.run do
+  let insnsArr := insns.toArray
+  let n := insnsArr.size
+  if fallsOffEnd || totalCost == 0 || totalCost ≥ 4096 || n < 3 then
+    return none
+  let (_, decInsn) := insnsArr[n - 2]!
+  let (brPc, brInsn) := insnsArr[n - 1]!
+  let cntOpt : Option Sbpf.Reg := match brInsn with
+    | .jcc64Imm .ne c off 0 =>
+      if c.toNat ≥ 10 || Sbpf.jumpTargetPc brPc off != startPc then none
+      else some c
+    | _ => none
+  let some cnt := cntOpt | return none
+  let decOk : Bool := match decInsn with
+    | .alu64Imm .sub d 1 => !ver.swapSubImm && d == cnt
+    | .alu64Imm .add d (-1) => d == cnt
+    | _ => false
+  if !decOk then return none
+  let bodyLen := n - 2
+  let mut loadInfo : Option (Nat × Sbpf.Reg × Sbpf.Reg) := none
+  for idx in [0:bodyLen] do
+    let (_, insn) := insnsArr[idx]!
+    if insnWritesReg insn cnt then return none
+    match insn with
+    | .ldx .b1 dst ptr 0 =>
+      if loadInfo.isSome then return none
+      if ptr.toNat ≥ 10 || ptr == cnt || dst == ptr || dst == cnt then return none
+      loadInfo := some (idx, ptr, dst)
+    | _ =>
+      if !isPureCountedLoopBodyAlu insn then return none
+  match loadInfo with
+  | none => return some (.pureAlu cnt)
+  | some (loadIdx, ptr, dst) =>
+    let mut addIdxOpt : Option Nat := none
+    for idx in [0:bodyLen] do
+      if idx != loadIdx then
+        let (_, insn) := insnsArr[idx]!
+        if insnUsesReg insn ptr then
+          match insn with
+          | .alu64Imm .add p 1 =>
+            if p == ptr && idx > loadIdx && addIdxOpt.isNone then
+              addIdxOpt := some idx
+            else
+              return none
+          | _ => return none
+    match addIdxOpt with
+    | some addIdx => return some (.seqInputByte cnt ptr dst loadIdx addIdx)
+    | none => return none
+
+/-- Detect positive 32-bit immediate masks of the form `2^w - 1` (`1 ≤ w ≤ 31`) for
+1-instruction `AND Xd, Xn, #(2^w - 1)` and `UBFX Xd, Xn, #lsb, #w` super-emission. -/
+private def lowBitMaskWidth (imm : Int32) : Option Nat :=
+  let vInt := imm.toInt
+  if vInt ≤ 0 then none
+  else
+    let v := vInt.toNat
+    if (v &&& (v + 1)) != 0 then none
+    else Id.run do
+      let mut w : Nat := 0
+      let mut x : Nat := v
+      while x > 0 && w < 32 do
+        w := w + 1
+        x := x >>> 1
+      if 1 ≤ w && w ≤ 31 && ((1 <<< w) - 1) == v then
+        return some w
+      else
+        return none
+
+/-- Single-bit mask in a 16-bit sBPF register bitset (`r0..r10` occupy bits `0..10`). -/
+@[inline] private def sbpfRegBit (r : Sbpf.Reg) : BitVec 16 :=
+  if r.toNat < 11 then 1#16 <<< r.toNat else 0#16
+
+/-- Exact `(reads, writes)` 16-bit register masks for one `Sbpf.Insn`. -/
+private def sbpfInsnReadWriteMasks (hasCalls : Bool) (insn : Sbpf.Insn) : BitVec 16 × BitVec 16 :=
+  match insn with
+  | .alu64Imm op dst _ | .alu32Imm op dst _ =>
+    if op == .mov then (0#16, sbpfRegBit dst) else (sbpfRegBit dst, sbpfRegBit dst)
+  | .alu64Reg op dst src | .alu32Reg op dst src =>
+    if op == .mov then (sbpfRegBit src, sbpfRegBit dst) else (sbpfRegBit dst ||| sbpfRegBit src, sbpfRegBit dst)
+  | .lddw dst _ => (0#16, sbpfRegBit dst)
+  | .endian _ dst => (sbpfRegBit dst, sbpfRegBit dst)
+  | .ldx _ dst src _ => (sbpfRegBit src, sbpfRegBit dst)
+  | .stx _ dst src _ => (sbpfRegBit dst ||| sbpfRegBit src, 0#16)
+  | .stImm _ dst _ _ => (sbpfRegBit dst, 0#16)
+  | .ja _ => (0#16, 0#16)
+  | .jcc64Imm _ dst _ _ | .jcc32Imm _ dst _ _ => (sbpfRegBit dst, 0#16)
+  | .jcc64Reg _ dst src _ | .jcc32Reg _ dst src _ => (sbpfRegBit dst ||| sbpfRegBit src, 0#16)
+  | .exit => (if hasCalls then 0x07FF#16 else 0x0001#16, 0#16)
+  | .callImm _ | .callReg _ | .callSyscall _ => (0x07FF#16, 0x07FF#16)
+
+/-- Exact `(reads, writes)` 16-bit register masks for one `IrOp`. -/
+private def irOpReadWriteMasks (hasCalls : Bool) (op : Trjitt.Pass.Ir.IrOp) : BitVec 16 × BitVec 16 :=
+  match op with
+  | .nop _ => (0#16, 0#16)
+  | .sbpf insn => sbpfInsnReadWriteMasks hasCalls insn
+  | .fusedCmpBranch fb _ =>
+    match fb with
+    | .movJcc64Imm _ src _ _ _ | .movJcc32Imm _ src _ _ _ => (sbpfRegBit src, 0#16)
+    | .movJcc64Reg _ lhs rhs _ _ | .movJcc32Reg _ lhs rhs _ _ => (sbpfRegBit lhs ||| sbpfRegBit rhs, 0#16)
+    | .aluImmJcc64Imm _ lhs _ _ _ _ _ => (sbpfRegBit lhs, 0#16)
+    | .aluRegJcc64Imm _ lhs rhs _ _ _ _ => (sbpfRegBit lhs ||| sbpfRegBit rhs, 0#16)
+    | .aluImmJcc64Reg _ lhs _ _ rhs _ _ => (sbpfRegBit lhs ||| sbpfRegBit rhs, 0#16)
+    | .aluRegJcc64Reg _ lhs rhs1 _ rhs2 _ _ => (sbpfRegBit lhs ||| sbpfRegBit rhs1 ||| sbpfRegBit rhs2, 0#16)
+  | .checkedWindow base _ _ _ body =>
+    match body with
+    | .load _ dst b _ => (sbpfRegBit base ||| sbpfRegBit b, sbpfRegBit dst)
+    | .storeReg _ b src _ => (sbpfRegBit base ||| sbpfRegBit b ||| sbpfRegBit src, 0#16)
+    | .storeImm _ b _ _ => (sbpfRegBit base ||| sbpfRegBit b, 0#16)
+  | .fastMemLoad _ dst base _ => (sbpfRegBit base, sbpfRegBit dst)
+  | .fastMemStoreReg _ base src _ => (sbpfRegBit base ||| sbpfRegBit src, 0#16)
+  | .fastMemStoreImm _ base _ _ => (sbpfRegBit base, 0#16)
+  | .frameBump _ _ _ _ => (sbpfRegBit 10, sbpfRegBit 10)
+  | .fastStackLoad _ dst _ => (sbpfRegBit 10, sbpfRegBit dst)
+  | .fastStackStoreReg _ src _ => (sbpfRegBit 10 ||| sbpfRegBit src, 0#16)
+  | .fastStackStoreImm _ _ _ => (sbpfRegBit 10, 0#16)
+
+/-- Compute `(usedMask, writtenMask)` across all instructions of a `VerifiedProgram`
+for minimal prologue/epilogue traffic preserving all 11 guest registers `r0..r10`. -/
+private def computeSbpfRegMasks (prog : Sbpf.VerifiedProgram) (hasCalls : Bool) : BitVec 16 × BitVec 16 := Id.run do
+  if hasCalls then return (0x07FF#16, 0x07FF#16)
+  let mut used : BitVec 16 := 0#16
+  let mut written : BitVec 16 := 0#16
+  for insn? in prog.insns do
+    if let some insn := insn? then
+      let (rd, wr) := sbpfInsnReadWriteMasks false insn
+      used := used ||| rd ||| wr
+      written := written ||| wr
+  return (used &&& 0x07FF#16, written &&& 0x07FF#16)
+
+/-- Extract successor block start PCs for an `IrProg` basic block. -/
+private def irBlockSuccPcs (ops : List (Nat × Trjitt.Pass.Ir.IrOp)) (fallsOffEnd : Bool) : List Nat :=
+  match ops.getLast? with
+  | none => []
+  | some (lpc, lop) =>
+    match lop with
+    | .sbpf (.ja off) => [Sbpf.jumpTargetPc lpc off]
+    | .sbpf (.jcc64Imm _ _ off _) | .sbpf (.jcc64Reg _ _ _ off)
+    | .sbpf (.jcc32Imm _ _ off _) | .sbpf (.jcc32Reg _ _ _ off) =>
+      [Sbpf.jumpTargetPc lpc off, lpc + 1]
+    | .fusedCmpBranch fb _ =>
+      [fusedBranchTargetPc fb, fusedBranchFallPc fb]
+    | .sbpf .exit => []
+    | _ => if fallsOffEnd then [] else [lpc + irOpSlotAdvance lop]
+
+/-- Backward `BitVec 16` liveness fixpoint over `IrProg` basic blocks (for leaf programs):
+returns `(liveInPerBlk, liveOutPerBlk)`, falling back conservatively to `0x07FF#16` whenever
+`hasCalls = true` or fixpoint does not converge within 16 iterations. -/
+private def computeIrBlockLiveness (prog : Trjitt.Pass.Ir.IrProg)
+    (irBlocks : Array (Nat × List (Nat × Trjitt.Pass.Ir.IrOp) × Bool))
+    (hasCalls : Bool) : Array (BitVec 16) × Array (BitVec 16) := Id.run do
+  let nb := irBlocks.size
+  if hasCalls || nb == 0 then
+    return (Array.replicate nb 0x07FF#16, Array.replicate nb 0x07FF#16)
+  let mut pcToBlk : Array (Option Nat) := Array.replicate (prog.numSlots + 1) none
+  for bIdx in [0:nb] do
+    let spc := irBlocks[bIdx]!.1
+    if spc < pcToBlk.size then pcToBlk := pcToBlk.set! spc (some bIdx)
+  let mut blkUse : Array (BitVec 16) := Array.replicate nb 0#16
+  let mut blkDef : Array (BitVec 16) := Array.replicate nb 0#16
+  let mut blkSuccs : Array (List Nat) := Array.replicate nb []
+  for bIdx in [0:nb] do
+    let (_, ops, fallsOffEnd) := irBlocks[bIdx]!
+    let mut useM : BitVec 16 := 0#16
+    let mut defM : BitVec 16 := 0#16
+    for (_, op) in ops do
+      let (rd, wr) := irOpReadWriteMasks false op
+      useM := useM ||| (rd &&& (~~~defM))
+      defM := defM ||| wr
+    blkUse := blkUse.set! bIdx (useM &&& 0x07FF#16)
+    blkDef := blkDef.set! bIdx (defM &&& 0x07FF#16)
+    let succIdxs := (irBlockSuccPcs ops fallsOffEnd).filterMap fun tgt =>
+      if tgt < pcToBlk.size then pcToBlk[tgt]! else none
+    blkSuccs := blkSuccs.set! bIdx succIdxs
+  let mut liveIn : Array (BitVec 16) := Array.replicate nb 0#16
+  let mut liveOut : Array (BitVec 16) := Array.replicate nb 0#16
+  let mut converged := false
+  for _ in [0:16] do
+    let mut changed := false
+    for rev in [0:nb] do
+      let bIdx := nb - 1 - rev
+      let mut outM : BitVec 16 := 0#16
+      for sIdx in blkSuccs[bIdx]! do
+        outM := outM ||| liveIn[sIdx]!
+      let inM : BitVec 16 := (blkUse[bIdx]! ||| (outM &&& (~~~blkDef[bIdx]!))) &&& 0x07FF#16
+      if outM != liveOut[bIdx]! || inM != liveIn[bIdx]! then
+        liveOut := liveOut.set! bIdx outM
+        liveIn := liveIn.set! bIdx inM
+        changed := true
+    if !changed then
+      converged := true
+      break
+  if !converged then
+    return (Array.replicate nb 0x07FF#16, Array.replicate nb 0x07FF#16)
+  return (liveIn, liveOut)
+
+/-- Compute per-op `liveAfter[idx]` within a single IR basic block given its `liveOut` mask. -/
+private def computeBlockLiveAfterIr (hasCalls : Bool) (ops : List (Nat × Trjitt.Pass.Ir.IrOp))
+    (liveOut : BitVec 16) : Array (BitVec 16) := Id.run do
+  let opsArr := ops.toArray
+  let n := opsArr.size
+  if hasCalls then return Array.replicate n 0x07FF#16
+  let mut out : Array (BitVec 16) := Array.replicate n 0x07FF#16
+  let mut cur : BitVec 16 := liveOut &&& 0x07FF#16
+  for rev in [0:n] do
+    let idx := n - 1 - rev
+    out := out.set! idx cur
+    let (rd, wr) := irOpReadWriteMasks false opsArr[idx]!.2
+    cur := (rd ||| (cur &&& (~~~wr))) &&& 0x07FF#16
+  return out
+
+/-- Compute per-op `liveAfter[idx]` within a pure-ALU counted-loop body given `loopLiveOut`. -/
+private def computeBlockLiveAfterSbpf (insns : Array Sbpf.Insn) (liveOut : BitVec 16) : Array (BitVec 16) := Id.run do
+  let n := insns.size
+  let mut out : Array (BitVec 16) := Array.replicate n 0x07FF#16
+  let mut cur : BitVec 16 := liveOut &&& 0x07FF#16
+  for rev in [0:n] do
+    let idx := n - 1 - rev
+    out := out.set! idx cur
+    let (rd, wr) := sbpfInsnReadWriteMasks false insns[idx]!
+    cur := (rd ||| (cur &&& (~~~wr))) &&& 0x07FF#16
+  return out
+
+/-- Match certified native ARMv8-A hardware idioms at index `i` of a straight-line sBPF ALU slice:
+1. 4-op `rot64` -> 1-instruction `ORR Xd, XZR, Xd, ROR #sh` (dead temp verified via `BitVec 16`),
+2. 4-op `rot32` -> 1-instruction `ORR Wd, WZR, Wd, ROR #sh` (dead temp verified via `BitVec 16`),
+3. 2/3-op `ubfx64` -> 1-instruction `UBFX Xd, Xn, #lsb, #width` (exact on all 11 regs),
+4. 2/3-op `shiftAdd64` -> 1-instruction shifted `ADD Xd, Xd, Xm, LSL #sh` (dead temp),
+5. 2-op 3-operand `MOV + ALU64` -> 1-instruction 3-operand `ADD`/`SUB`/`MUL`/`ORR`/`AND`/`EOR`/`LSL`/`LSR`/`ASR` (exact on all 11 regs),
+6. 1-op low-bit mask `AND Xd, #(2^w - 1)` -> 1-instruction `AND` immediate (exact on all 11 regs). -/
+private def trySuperAluAt (ver : Sbpf.Version) (insns : Array Sbpf.Insn) (i : Nat)
+    (allowDeadTemp : Bool) (liveAfter : Array (BitVec 16)) : Option (Nat × List (BitVec 32)) :=
+  let isDeadAt (idx : Nat) (r : Sbpf.Reg) : Bool :=
+    allowDeadTemp && r.toNat < 10 && idx < liveAfter.size &&
+      ((liveAfter[idx]! >>> r.toNat) &&& 1#16) == 0#16
+  -- 1. 4-op rot64 / rot32
+  let rotOpt : Option (Nat × List (BitVec 32)) :=
+    if !allowDeadTemp || i + 3 ≥ insns.size then none
+    else
+      match insns[i]!, insns[i + 1]!, insns[i + 2]!, insns[i + 3]! with
+      | .alu64Reg .mov t d, op1, op2, .alu64Reg comb d3 t3 =>
+        if t != d && t.toNat < 10 && d.toNat < 10 && d3 == d && t3 == t &&
+           (comb == .or || comb == .xor) && isDeadAt (i + 3) t then
+          let rd := sbpfGpr d.toNat
+          match op1, op2 with
+          | .alu64Imm .lsh r1 imm1, .alu64Imm .rsh r2 imm2 =>
+            let k1 := (Sbpf.sext32To64 imm1 &&& 63).toNat
+            let k2 := (Sbpf.sext32To64 imm2 &&& 63).toNat
+            if r1 == t && r2 == d && 1 ≤ k1 && k1 < 64 && k1 + k2 == 64 then
+              some (4, [encodeRorImm64 rd rd (BitVec.ofNat 6 k2)])
+            else if r1 == d && r2 == t && 1 ≤ k2 && k2 < 64 && k1 + k2 == 64 then
+              some (4, [encodeRorImm64 rd rd (BitVec.ofNat 6 k2)])
+            else none
+          | .alu64Imm .rsh r1 imm1, .alu64Imm .lsh r2 imm2 =>
+            let k1 := (Sbpf.sext32To64 imm1 &&& 63).toNat
+            let k2 := (Sbpf.sext32To64 imm2 &&& 63).toNat
+            if r1 == d && r2 == t && 1 ≤ k2 && k2 < 64 && k1 + k2 == 64 then
+              some (4, [encodeRorImm64 rd rd (BitVec.ofNat 6 k1)])
+            else if r1 == t && r2 == d && 1 ≤ k1 && k1 < 64 && k1 + k2 == 64 then
+              some (4, [encodeRorImm64 rd rd (BitVec.ofNat 6 k1)])
+            else none
+          | _, _ => none
+        else none
+      | .alu64Reg .mov t d, op1, op2, .alu32Reg comb d3 t3
+      | .alu32Reg .mov t d, op1, op2, .alu32Reg comb d3 t3 =>
+        if t != d && t.toNat < 10 && d.toNat < 10 && d3 == d && t3 == t &&
+           (comb == .or || comb == .xor) && isDeadAt (i + 3) t then
+          let rd := sbpfGpr d.toNat
+          match op1, op2 with
+          | .alu32Imm .lsh r1 imm1, .alu32Imm .rsh r2 imm2 =>
+            let k1 := ((Sbpf.sext32To64 imm1).toUInt32 &&& 31).toNat
+            let k2 := ((Sbpf.sext32To64 imm2).toUInt32 &&& 31).toNat
+            if r1 == t && r2 == d && 1 ≤ k1 && k1 < 32 && k1 + k2 == 32 then
+              some (4, [encodeRorImm32 rd rd (BitVec.ofNat 5 k2)])
+            else if r1 == d && r2 == t && 1 ≤ k2 && k2 < 32 && k1 + k2 == 32 then
+              some (4, [encodeRorImm32 rd rd (BitVec.ofNat 5 k2)])
+            else none
+          | .alu32Imm .rsh r1 imm1, .alu32Imm .lsh r2 imm2 =>
+            let k1 := ((Sbpf.sext32To64 imm1).toUInt32 &&& 31).toNat
+            let k2 := ((Sbpf.sext32To64 imm2).toUInt32 &&& 31).toNat
+            if r1 == d && r2 == t && 1 ≤ k2 && k2 < 32 && k1 + k2 == 32 then
+              some (4, [encodeRorImm32 rd rd (BitVec.ofNat 5 k1)])
+            else if r1 == t && r2 == d && 1 ≤ k1 && k1 < 32 && k1 + k2 == 32 then
+              some (4, [encodeRorImm32 rd rd (BitVec.ofNat 5 k1)])
+            else none
+          | _, _ => none
+        else none
+      | _, _, _, _ => none
+  if rotOpt.isSome then rotOpt
+  else
+  -- 2. 3-op ubfx64 & shiftAdd64
+  let triOpt : Option (Nat × List (BitVec 32)) :=
+    if i + 2 ≥ insns.size then none
+    else
+      match insns[i]!, insns[i + 1]!, insns[i + 2]! with
+      | .alu64Reg .mov d s, .alu64Imm .rsh d1 immLsb, .alu64Imm .and d2 immMask =>
+        if d1 == d && d2 == d && d.toNat < 10 && s.toNat < 11 then
+          let lsb := (Sbpf.sext32To64 immLsb &&& 63).toNat
+          match lowBitMaskWidth immMask with
+          | some w =>
+            if 1 ≤ lsb && 1 ≤ w && lsb + w ≤ 64 then
+              some (3, [encodeUbfx64 (sbpfGpr d.toNat) (sbpfGpr s.toNat) lsb w])
+            else none
+          | none => none
+        else none
+      | .alu64Reg .mov t idx, .alu64Imm .lsh t1 immSh, .alu64Reg .add d t2 =>
+        if t1 == t && t2 == t && t != d && t != idx && d.toNat < 10 && idx.toNat < 11 &&
+           isDeadAt (i + 2) t then
+          let sh := (Sbpf.sext32To64 immSh &&& 63).toNat
+          if 1 ≤ sh && sh < 64 then
+            some (3, [encodeAddReg64 (sbpfGpr d.toNat) (sbpfGpr d.toNat) (sbpfGpr idx.toNat) 0#2 (BitVec.ofNat 6 sh)])
+          else none
+        else none
+      | _, _, _ => none
+  if triOpt.isSome then triOpt
+  else
+  -- 3. 2-op ubfx64, shiftAdd64, and 3-operand MOV + ALU64
+  let pairOpt : Option (Nat × List (BitVec 32)) :=
+    if i + 1 ≥ insns.size then none
+    else
+      match insns[i]!, insns[i + 1]! with
+      | .alu64Imm .rsh d immLsb, .alu64Imm .and d1 immMask =>
+        if d1 == d && d.toNat < 10 then
+          let lsb := (Sbpf.sext32To64 immLsb &&& 63).toNat
+          match lowBitMaskWidth immMask with
+          | some w =>
+            if 1 ≤ lsb && 1 ≤ w && lsb + w ≤ 64 then
+              some (2, [encodeUbfx64 (sbpfGpr d.toNat) (sbpfGpr d.toNat) lsb w])
+            else none
+          | none => none
+        else none
+      | .alu64Imm .lsh idx immSh, .alu64Reg .add d idx1 =>
+        if idx1 == idx && d != idx && d.toNat < 10 && isDeadAt (i + 1) idx then
+          let sh := (Sbpf.sext32To64 immSh &&& 63).toNat
+          if 1 ≤ sh && sh < 64 then
+            some (2, [encodeAddReg64 (sbpfGpr d.toNat) (sbpfGpr d.toNat) (sbpfGpr idx.toNat) 0#2 (BitVec.ofNat 6 sh)])
+          else none
+        else none
+      | .alu64Reg .mov d s, .alu64Reg op d1 rhs =>
+        if d1 == d && d.toNat < 10 && s.toNat < 11 && rhs.toNat < 11 then
+          let rd := sbpfGpr d.toNat
+          let rs := sbpfGpr s.toNat
+          let rr := if rhs == d then rs else sbpfGpr rhs.toNat
+          match op with
+          | .add  => some (2, [encodeAddReg64 rd rs rr])
+          | .sub  => some (2, [encodeSubReg64 rd rs rr])
+          | .mul  => some (2, [encodeMul64 rd rs rr])
+          | .or   => some (2, [encodeOrrReg64 rd rs rr])
+          | .and  => some (2, [encodeAndReg64 rd rs rr])
+          | .xor  => some (2, [encodeEorReg64 rd rs rr])
+          | .lsh  => some (2, [encodeLslv64 rd rs rr])
+          | .rsh  => some (2, [encodeLsrv64 rd rs rr])
+          | .arsh => some (2, [encodeAsrv64 rd rs rr])
+          | _     => none
+        else none
+      | .alu64Reg .mov d s, .alu64Imm op d1 imm =>
+        if d1 == d && d.toNat < 10 && s.toNat < 11 then
+          let rd := sbpfGpr d.toNat
+          let rs := sbpfGpr s.toNat
+          let b := Sbpf.sext32To64 imm
+          match op with
+          | .add =>
+            if imm.toInt == 0 then some (2, [encodeMovReg64 rd rs])
+            else if 0 < imm.toInt && imm.toInt < 4096 then
+              some (2, [encodeAddImm64 rd rs (BitVec.ofNat 12 imm.toInt.toNat) 0#1])
+            else if -4096 < imm.toInt && imm.toInt < 0 then
+              some (2, [encodeSubImm64 rd rs (BitVec.ofNat 12 (-imm.toInt).toNat) 0#1])
+            else none
+          | .sub =>
+            if !ver.swapSubImm && imm.toInt == 0 then some (2, [encodeMovReg64 rd rs])
+            else if !ver.swapSubImm && 0 < imm.toInt && imm.toInt < 4096 then
+              some (2, [encodeSubImm64 rd rs (BitVec.ofNat 12 imm.toInt.toNat) 0#1])
+            else if !ver.swapSubImm && -4096 < imm.toInt && imm.toInt < 0 then
+              some (2, [encodeAddImm64 rd rs (BitVec.ofNat 12 (-imm.toInt).toNat) 0#1])
+            else none
+          | .lsh =>
+            let sh := (b &&& 63).toNat
+            if sh == 0 then some (2, [encodeMovReg64 rd rs]) else some (2, [encodeLslImm64 rd rs sh])
+          | .rsh =>
+            let sh := (b &&& 63).toNat
+            if sh == 0 then some (2, [encodeMovReg64 rd rs]) else some (2, [encodeLsrImm64 rd rs (BitVec.ofNat 6 sh)])
+          | .arsh =>
+            let sh := (b &&& 63).toNat
+            if sh == 0 then some (2, [encodeMovReg64 rd rs]) else some (2, [encodeAsrImm64 rd rs (BitVec.ofNat 6 sh)])
+          | .and =>
+            match lowBitMaskWidth imm with
+            | some w => some (2, [encodeAndLowBits64 rd rs w])
+            | none => none
+          | _ => none
+        else none
+      | _, _ => none
+  if pairOpt.isSome then pairOpt
+  else
+  -- 4. 1-op low-bit mask `AND Xd, #(2^w - 1)`
+  if i < insns.size then
+    match insns[i]! with
+    | .alu64Imm .and d imm =>
+      if d.toNat < 10 then
+        match lowBitMaskWidth imm with
+        | some w => some (1, [encodeAndLowBits64 (sbpfGpr d.toNat) (sbpfGpr d.toNat) w])
+        | none => none
+      else none
+    | _ => none
+  else none
+
+/-- Emit a pure-ALU counted-loop body with Kops super-emission (`rot64`/`rot32`/`ubfx64`/
+`shiftAdd64`/3-op `MOV+ALU`/`AND low-bits`) when `loopLiveOut?` is provided. -/
+private def emitCountedLoopPureBody (ver : Sbpf.Version) (body : List (Nat × Sbpf.Insn))
+    (loopLiveOut? : Option (BitVec 16)) : List (BitVec 32) := Id.run do
+  let insns : Array Sbpf.Insn := (body.map Prod.snd).toArray
+  let allowDead := loopLiveOut?.isSome
+  let liveAfter := match loopLiveOut? with
+    | some lo => computeBlockLiveAfterSbpf insns lo
+    | none    => Array.replicate insns.size 0x07FF#16
+  let mut out : Array (BitVec 32) := Array.emptyWithCapacity (insns.size * 2)
+  let mut i : Nat := 0
+  while i < insns.size do
+    match trySuperAluAt ver insns i allowDead liveAfter with
+    | some (consumed, ws) =>
+      out := pushWords out ws
+      i := i + consumed
+    | none =>
+      out := pushWords out (emitAluInsn ver insns[i]! 0)
+      i := i + 1
+  return out.toList
+
+/-- Emit a hot/cold split basic block for `compileSbpfArm64SplitResult`, also returning exact
+    `(pc, wordOff)` entry points for every instruction (fast entry for block leader, exact 1-CU
+    slow-path entry for interior PCs). -/
+private def emitBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
+    (insns : List (Nat × Sbpf.Insn)) (blkHotOff blkColdOff : Nat)
+    (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat)
+    (fallIsNextBlk fallsOffEnd isLastHotBlk : Bool)
+    (loopLiveOut? : Option (BitVec 16) := none) :
+    List (BitVec 32) × List (BitVec 32) × Array (Nat × Nat) := Id.run do
+  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  let insnsArr := insns.toArray
+  let cost := insnsArr.size
+  let endsUncond := match insnsArr.back? with
+    | some (_, .ja _) | some (_, .exit) => true
+    | _ => false
+
+  -- Emit full metered block helper (used either as main block or as cold slow-path for counted loops)
+  let emitMeteredBlock (mHotOff mColdOff : Nat) (mFallIsNext mLastHot : Bool) :
+      List (BitVec 32) × List (BitVec 32) × Array (Nat × Nat) := Id.run do
+    let useCoalesced := cost > 0 && cost < 4096
+    if !useCoalesced then
+      let mut words : Array (BitVec 32) := Array.emptyWithCapacity (cost * 6 + 2)
+      let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity cost
+      let mut cur := mHotOff
+      for idx in [0:cost] do
+        let (pc, insn) := insnsArr[idx]!
+        pcs := pcs.push (pc, cur)
+        words := words.push (encodeCmpImm64 xCu 0#12)
+        words := words.push (encodeBcond Cond.gt (BitVec.ofInt 19 2))
+        words := words.push (encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (cur + 2))))
+        words := words.push (encodeSubImm64 xCu xCu 1#12 0#1)
+        cur := cur + 4
+        let exitFalls := mLastHot && idx + 1 == cost && !fallsOffEnd
+        let iw := emitSbpfInsnFastAt ver hasCalls pc insn cur pcMap ep ep.divByZero ep.accessViolation exitFalls
+        words := pushWords words iw
+        cur := cur + iw.length
+      if fallsOffEnd then
+        words := words.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun cur)))
+      else if !endsUncond && !mFallIsNext then
+        words := words.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff cur)))
+      return (words.toList, [], pcs)
+
+    -- Cold pool region 1: mid-block trap CU-restore stubs
+    let mut divStubOffs : Array Nat := Array.replicate cost ep.divByZero
+    let mut accStubOffs : Array Nat := Array.replicate cost ep.accessViolation
+    let mut stubCursor := mColdOff
+    let mut stubWords : Array (BitVec 32) := #[]
+    for idx in [0:cost] do
+      let (_, insn) := insnsArr[idx]!
+      let rem := cost - 1 - idx
+      if insnCanDivTrap insn then
+        divStubOffs := divStubOffs.set! idx stubCursor
+        if rem > 0 then
+          stubWords := stubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+          stubWords := stubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero (stubCursor + 1))))
+          stubCursor := stubCursor + 2
+        else
+          stubWords := stubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero stubCursor)))
+          stubCursor := stubCursor + 1
+      if rem > 0 && insnCanAccTrap insn then
+        accStubOffs := accStubOffs.set! idx stubCursor
+        stubWords := stubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+        stubWords := stubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.accessViolation (stubCursor + 1))))
+        stubCursor := stubCursor + 2
+
+    -- Cold pool region 2: exact 1-CU slow-path fallback
+    let slowStartOff := stubCursor
+    let mut slowWords : Array (BitVec 32) := (Array.emptyWithCapacity (cost * 6 + 2)).push
+      (encodeAddImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1)
+    let mut slowCur := slowStartOff + 1
+    let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity cost
+    for idx in [0:cost] do
+      let (pc, insn) := insnsArr[idx]!
+      pcs := pcs.push (pc, if idx == 0 then mHotOff else slowCur)
+      slowWords := slowWords.push (encodeCmpImm64 xCu 0#12)
+      slowWords := slowWords.push (encodeBcond Cond.gt (BitVec.ofInt 19 2))
+      slowWords := slowWords.push (encodeB (BitVec.ofInt 26 (relOf ep.outOfCompute (slowCur + 2))))
+      slowWords := slowWords.push (encodeSubImm64 xCu xCu 1#12 0#1)
+      slowCur := slowCur + 4
+      let iw := emitSbpfInsnFastAt ver hasCalls pc insn slowCur pcMap ep ep.divByZero ep.accessViolation false
+      slowWords := pushWords slowWords iw
+      slowCur := slowCur + iw.length
+    if fallsOffEnd then
+      slowWords := slowWords.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun slowCur)))
+    else if !endsUncond then
+      slowWords := slowWords.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff slowCur)))
+
+    -- Hot path: 2-word coalesced CU check + body + optional tail jump
+    let mut hotOut : Array (BitVec 32) := Array.emptyWithCapacity (cost * 2 + 4)
+    hotOut := hotOut.push (encodeSubsImm64 xCu xCu (BitVec.ofNat 12 cost) 0#1)
+    hotOut := hotOut.push (encodeBcond Cond.lt (BitVec.ofInt 19 (relOf slowStartOff (mHotOff + 1))))
+    let mut cur := mHotOff + 2
+    for idx in [0:cost] do
+      let (pc, insn) := insnsArr[idx]!
+      let exitFalls := mLastHot && idx + 1 == cost && !fallsOffEnd
+      let iw := emitSbpfInsnFastAt ver hasCalls pc insn cur pcMap ep
+        divStubOffs[idx]! accStubOffs[idx]! exitFalls
+      hotOut := pushWords hotOut iw
+      cur := cur + iw.length
+    if fallsOffEnd then
+      hotOut := hotOut.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun cur)))
+    else if !endsUncond && !mFallIsNext then
+      hotOut := hotOut.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff cur)))
+    return (hotOut.toList, (stubWords ++ slowWords).toList, pcs)
+
+  -- Check for self-contained counted backward loop -> two-version preheader CU hoisting!
+  match detectCountedLoop ver startPc insns cost fallsOffEnd with
+  | none =>
+    return emitMeteredBlock blkHotOff blkColdOff fallIsNextBlk isLastHotBlk
+  | some kind =>
+    let slowMeteredOff := blkColdOff
+    -- Measure cold metered hot-part length to place its trap/slowCu sub-pool right after it
+    let (mHot0, _, _) := emitMeteredBlock slowMeteredOff 0 false false
+    let (mHot, mCold, mPcs) := emitMeteredBlock slowMeteredOff (slowMeteredOff + mHot0.length) false false
+    let loopPcs := if mPcs.size > 0 then mPcs.set! 0 (mPcs[0]!.1, blkHotOff) else mPcs
+    let body := insns.take (cost - 2)
+    match kind with
+    | .pureAlu cnt =>
+      let xCnt := sbpfGpr cnt.toNat
+      let preheader : List (BitVec 32) := [
+        encodeCbz64 xCnt (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 0))),
+        encodeCmpImm64 xCnt 4095#12,
+        encodeBcond Cond.hi (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 2))),
+        encodeMovz64 xTmp1 (BitVec.ofNat 16 cost) 0#2,
+        encodeMul64 xTmp1 xCnt xTmp1,
+        encodeSubsReg64 xTmp2 xCu xTmp1,
+        encodeBcond Cond.lt (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 6))),
+        encodeMovReg64 xCu xTmp2
+      ]
+      let fastLoopHead := blkHotOff + preheader.length
+      let bodyLiveOut? := loopLiveOut?.map (fun lo => lo ||| sbpfRegBit cnt)
+      let fastBody := emitCountedLoopPureBody ver body bodyLiveOut?
+      let latchOff := fastLoopHead + fastBody.length
+      let latch := [
+        encodeSubsImm64 xCnt xCnt 1#12 0#1,
+        encodeBcond Cond.ne (BitVec.ofInt 19 (relOf fastLoopHead (latchOff + 1)))
+      ]
+      let tail :=
+        if fallIsNextBlk then []
+        else [encodeB (BitVec.ofInt 26 (relOf nextBlkOff (latchOff + 2)))]
+      return (preheader ++ fastBody ++ latch ++ tail, mHot ++ mCold, loopPcs)
+    | .seqInputByte cnt ptr dst loadIdx addIdx =>
+      let xCnt := sbpfGpr cnt.toNat
+      let xPtr := sbpfGpr ptr.toNat
+      let xDst := sbpfGpr dst.toNat
+      let preheader : List (BitVec 32) := [
+        encodeCbz64 xCnt (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 0))),
+        encodeCmpImm64 xCnt 4095#12,
+        encodeBcond Cond.hi (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 2))),
+        encodeMovz64 xTmp1 (BitVec.ofNat 16 cost) 0#2,
+        encodeMul64 xTmp1 xCnt xTmp1,
+        encodeSubsReg64 xTmp2 xCu xTmp1,
+        encodeBcond Cond.lt (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 6))),
+        encodeMovz64 xTmp3 4#16 2#2,
+        encodeSubsReg64 xTmp1 xPtr xTmp3,
+        encodeBcond Cond.lo (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 9))),
+        encodeLdp64Signed xWin xTmp3 xCtx 19#7,
+        encodeSubsReg64 xTmp3 xTmp3 xCnt,
+        encodeBcond Cond.lo (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 12))),
+        encodeCmpReg64 xTmp1 xTmp3,
+        encodeBcond Cond.hi (BitVec.ofInt 19 (relOf slowMeteredOff (blkHotOff + 14))),
+        encodeMovReg64 xCu xTmp2,
+        encodeAddReg64 xWin xWin xTmp1,
+        encodeAddReg64 xPtr xPtr xCnt
+      ]
+      let fastLoopHead := blkHotOff + preheader.length
+      let bodyLen := cost - 2
+      let mut fastBody : Array (BitVec 32) := Array.emptyWithCapacity (bodyLen * 2)
+      for idx in [0:bodyLen] do
+        if idx == loadIdx then
+          fastBody := fastBody.push (encodeLdrb xDst xWin 0#12)
+          fastBody := fastBody.push (encodeAddImm64 xWin xWin 1#12 0#1)
+        else if idx == addIdx then
+          pure ()
+        else
+          fastBody := pushWords fastBody (emitAluInsn ver insnsArr[idx]!.2 0)
+      let latchOff := fastLoopHead + fastBody.size
+      let latch := [
+        encodeSubsImm64 xCnt xCnt 1#12 0#1,
+        encodeBcond Cond.ne (BitVec.ofInt 19 (relOf fastLoopHead (latchOff + 1)))
+      ]
+      let tail :=
+        if fallIsNextBlk then []
+        else [encodeB (BitVec.ofInt 26 (relOf nextBlkOff (latchOff + 2)))]
+      return (preheader ++ fastBody.toList ++ latch ++ tail, mHot ++ mCold, loopPcs)
+
+/-- Emit a hot/cold split basic block for `compileSbpfArm64Result` (including counted-loop
+preheader CU hoisting & sequential `.b1` input load hoisting when applicable). -/
+def emitBasicBlockSplit (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
+    (insns : List (Nat × Sbpf.Insn)) (blkHotOff blkColdOff : Nat)
+    (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat)
+    (fallIsNextBlk fallsOffEnd isLastHotBlk : Bool) : List (BitVec 32) × List (BitVec 32) :=
+  let (hw, cw, _) := emitBasicBlockSplitWithPcs ver hasCalls startPc insns blkHotOff blkColdOff
+    pcMap ep nextBlkOff fallIsNextBlk fallsOffEnd isLastHotBlk
+  (hw, cw)
+
+/-! #### Single-Branch Window-Span Versioning + 128-bit `LDP`/`STP` Pair Fusion for `IrProg` -/
+
+/-- A single verified in-window fast memory access (offset relative to active window base). -/
+private inductive FastMemAccess where
+  | load     (w : Sbpf.MemWidth) (dst : Sbpf.Reg) (delta : Nat)
+  | storeReg (w : Sbpf.MemWidth) (src : Sbpf.Reg) (delta : Nat)
+  | storeImm (w : Sbpf.MemWidth) (imm : Int32)    (delta : Nat)
+
+/-- Raw guest memory op for cold slow-path fallback translation. -/
+private inductive RawMemOp where
+  | load     (w : Sbpf.MemWidth) (dst base : Sbpf.Reg) (off : Int16)
+  | storeReg (w : Sbpf.MemWidth) (base src : Sbpf.Reg) (off : Int16)
+  | storeImm (w : Sbpf.MemWidth) (base : Sbpf.Reg) (off : Int16) (imm : Int32)
+
+/-- Emit a contiguous run of verified in-window fast loads/stores, automatically fusing
+adjacent 8-byte loads into 128-bit `LDP` (when `dst1 ≠ dst2`) and adjacent 8-byte stores
+into 128-bit `STP` (zero interleaved `CBZ`s!). -/
+private def emitFastRunWords (winReg : BitVec 5) : List FastMemAccess → List (BitVec 32)
+  | [] => []
+  | .load .b8 dst1 d1 :: .load .b8 dst2 d2 :: rest =>
+    if dst1 != dst2 && d1 % 8 == 0 && d2 % 8 == 0 && d2 == d1 + 8 && d1 / 8 < 64 then
+      encodeLdp64Signed (sbpfGpr dst1.toNat) (sbpfGpr dst2.toNat) winReg (BitVec.ofInt 7 (d1 / 8)) ::
+        emitFastRunWords winReg rest
+    else if dst1 != dst2 && d1 % 8 == 0 && d2 % 8 == 0 && d1 == d2 + 8 && d2 / 8 < 64 then
+      encodeLdp64Signed (sbpfGpr dst2.toNat) (sbpfGpr dst1.toNat) winReg (BitVec.ofInt 7 (d2 / 8)) ::
+        emitFastRunWords winReg rest
+    else
+      emitHostLoad .b8 (sbpfGpr dst1.toNat) winReg d1 ++
+        emitFastRunWords winReg (.load .b8 dst2 d2 :: rest)
+  | .storeReg .b8 src1 d1 :: .storeReg .b8 src2 d2 :: rest =>
+    if d1 % 8 == 0 && d2 % 8 == 0 && d2 == d1 + 8 && d1 / 8 < 64 then
+      encodeStp64Signed (sbpfGpr src1.toNat) (sbpfGpr src2.toNat) winReg (BitVec.ofInt 7 (d1 / 8)) ::
+        emitFastRunWords winReg rest
+    else if d1 % 8 == 0 && d2 % 8 == 0 && d1 == d2 + 8 && d2 / 8 < 64 then
+      encodeStp64Signed (sbpfGpr src2.toNat) (sbpfGpr src1.toNat) winReg (BitVec.ofInt 7 (d2 / 8)) ::
+        emitFastRunWords winReg rest
+    else
+      emitHostStore .b8 (sbpfGpr src1.toNat) winReg d1 ++
+        emitFastRunWords winReg (.storeReg .b8 src2 d2 :: rest)
+  | .load w dst d :: rest =>
+    emitHostLoad w (sbpfGpr dst.toNat) winReg d ++ emitFastRunWords winReg rest
+  | .storeReg w src d :: rest =>
+    emitHostStore w (sbpfGpr src.toNat) winReg d ++ emitFastRunWords winReg rest
+  | .storeImm .b8 0 d1 :: .storeImm .b8 0 d2 :: rest =>
+    if d1 % 8 == 0 && d2 % 8 == 0 && d2 == d1 + 8 && d1 / 8 < 64 then
+      encodeStp64Signed 31#5 31#5 winReg (BitVec.ofInt 7 (d1 / 8)) ::
+        emitFastRunWords winReg rest
+    else if d1 % 8 == 0 && d2 % 8 == 0 && d1 == d2 + 8 && d2 / 8 < 64 then
+      encodeStp64Signed 31#5 31#5 winReg (BitVec.ofInt 7 (d2 / 8)) ::
+        emitFastRunWords winReg rest
+    else
+      emitHostStore .b8 31#5 winReg d1 ++
+        emitFastRunWords winReg (.storeImm .b8 0 d2 :: rest)
+  | .storeImm w imm d :: rest =>
+    (if imm == 0 then emitHostStore w 31#5 winReg d
+     else emitMovImm64 xTmp2 (Sbpf.sext32To64 imm) ++ emitHostStore w xTmp2 winReg d) ++
+      emitFastRunWords winReg rest
+
+private def emitRawMemSlow (ver : Sbpf.Version) (raw : RawMemOp)
+    (curOff accTrapOff : Nat) : List (BitVec 32) :=
+  let trapRel : Int := (accTrapOff : Int) - (curOff : Int)
+  match raw with
+  | .load w dst base off =>
+    emitMemTranslateFast ver w false (sbpfGpr base.toNat) off trapRel ++
+      emitHostLoad w (sbpfGpr dst.toNat) xTmp1 0
+  | .storeReg w base src off =>
+    emitMemTranslateFast ver w true (sbpfGpr base.toNat) off trapRel ++
+      emitHostStore w (sbpfGpr src.toNat) xTmp1 0
+  | .storeImm w base off imm =>
+    emitMemTranslateFast ver w true (sbpfGpr base.toNat) off trapRel ++
+      emitMovImm64 xTmp2 (Sbpf.sext32To64 imm) ++ emitHostStore w xTmp2 xTmp1 0
+
+private def emitSlowRunWords (ver : Sbpf.Version) (items : List (Nat × FastMemAccess × RawMemOp))
+    (startOff : Nat) (accStubOffs : Array Nat) : List (BitVec 32) := Id.run do
+  let mut words : Array (BitVec 32) := Array.emptyWithCapacity (items.length * 4)
+  let mut cur := startOff
+  for (idx, _, raw) in items do
+    let w := emitRawMemSlow ver raw cur accStubOffs[idx]!
+    words := pushWords words w
+    cur := cur + w.length
+  return words.toList
+
+/-- Track live window metadata including exact `span` for single-branch window-span versioning. -/
+private def updateIrWinSpan (op : Trjitt.Pass.Ir.IrOp)
+    (aw : Option (Sbpf.Reg × Int × Nat × Bool)) (asw : Option (Int × Nat × Bool)) :
+    Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool) :=
+  match op with
+  | .checkedWindow base minOff span wr body =>
+    let aw' :=
+      if span == 0 || span ≥ 4096 then none
+      else match body with
+        | .load _ dst _ _ => if dst == base then none else some (base, minOff, span, wr)
+        | _ => some (base, minOff, span, wr)
+    (aw', asw)
+  | .frameBump _ minOff span wr =>
+    let asw' := if span == 0 || span ≥ 4096 then none else some (minOff, span, wr)
+    (aw, asw')
+  | .fastMemLoad _ dst _ _ =>
+    let aw' := match aw with
+      | some (b, _, _, _) => if dst == b then none else aw
+      | none => none
+    (aw', asw)
+  | .fastStackLoad _ dst _ =>
+    let aw' := match aw with
+      | some (b, _, _, _) => if dst == b then none else aw
+      | none => none
+    (aw', asw)
+  | .nop _ | .fastMemStoreReg _ _ _ _ | .fastMemStoreImm _ _ _ _
+  | .fastStackStoreReg _ _ _ | .fastStackStoreImm _ _ _ => (aw, asw)
+  | .sbpf (.alu64Imm _ dst _) | .sbpf (.alu64Reg _ dst _)
+  | .sbpf (.alu32Imm _ dst _) | .sbpf (.alu32Reg _ dst _)
+  | .sbpf (.endian _ dst) | .sbpf (.lddw dst _) | .sbpf (.ldx _ dst _ _) =>
+    let aw' := match aw with
+      | some (b, _, _, _) => if dst == b then none else aw
+      | none => none
+    let asw' := if dst == 10 then none else asw
+    (aw', asw')
+  | .sbpf (.stx _ _ _ _) | .sbpf (.stImm _ _ _ _) => (aw, asw)
+  | _ => (none, none)
+
+private def matchFastMemInWin (op : Trjitt.Pass.Ir.IrOp)
+    (base : Sbpf.Reg) (minOff : Int) (span : Nat) (wr : Bool) :
+    Option (FastMemAccess × RawMemOp × Bool) :=
+  match op with
+  | .fastMemLoad w dst b off =>
+    let delta := (off.toInt - minOff).toNat
+    if b == base && minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+      some (.load w dst delta, .load w dst b off, dst == base)
+    else none
+  | .fastMemStoreReg w b src off =>
+    let delta := (off.toInt - minOff).toNat
+    if b == base && wr && minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+      some (.storeReg w src delta, .storeReg w b src off, false)
+    else none
+  | .fastMemStoreImm w b off imm =>
+    let delta := (off.toInt - minOff).toNat
+    if b == base && wr && minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+      some (.storeImm w imm delta, .storeImm w b off imm, false)
+    else none
+  | _ => none
+
+private def matchFastStackInWin (op : Trjitt.Pass.Ir.IrOp)
+    (minOff : Int) (span : Nat) (wr : Bool) :
+    Option (FastMemAccess × RawMemOp × Bool) :=
+  match op with
+  | .fastStackLoad w dst off =>
+    let delta := (off.toInt - minOff).toNat
+    if minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+      some (.load w dst delta, .load w dst 10 off, dst == 10)
+    else none
+  | .fastStackStoreReg w src off =>
+    let delta := (off.toInt - minOff).toNat
+    if wr && minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+      some (.storeReg w src delta, .storeReg w 10 src off, false)
+    else none
+  | .fastStackStoreImm w off imm =>
+    let delta := (off.toInt - minOff).toNat
+    if wr && minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+      some (.storeImm w imm delta, .storeImm w 10 off imm, false)
+    else none
+  | _ => none
+
+/-- Track live window metadata across CFG block boundaries (branches preserve `xWin`/`xSWin`). -/
+private def updateIrWinSpanCrossBlk (op : Trjitt.Pass.Ir.IrOp)
+    (aw : Option (Sbpf.Reg × Int × Nat × Bool)) (asw : Option (Int × Nat × Bool)) :
+    Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool) :=
+  match op with
+  | .fusedCmpBranch _ _ | .sbpf (.ja _)
+  | .sbpf (.jcc64Imm _ _ _ _) | .sbpf (.jcc64Reg _ _ _ _)
+  | .sbpf (.jcc32Imm _ _ _ _) | .sbpf (.jcc32Reg _ _ _ _) => (aw, asw)
+  | _ => updateIrWinSpan op aw asw
+
+/-- Forward CFG dataflow meet propagating live `(xWin, xSWin)` window states across basic blocks
+for leaf `IrProg`s (e.g., preserving `frameBump`'s `xSWin` across guard branches into reload blocks). -/
+private def computeIrEntryWindows (prog : Trjitt.Pass.Ir.IrProg)
+    (irBlocks : Array (Nat × List (Nat × Trjitt.Pass.Ir.IrOp) × Bool))
+    (hasCalls : Bool) :
+    Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)) := Id.run do
+  let nb := irBlocks.size
+  if hasCalls || nb == 0 then
+    return Array.replicate nb (none, none)
+  let mut pcToBlk : Array (Option Nat) := Array.replicate (prog.numSlots + 1) none
+  for bIdx in [0:nb] do
+    let spc := irBlocks[bIdx]!.1
+    if spc < pcToBlk.size then pcToBlk := pcToBlk.set! spc (some bIdx)
+  let entryBlkIdx? : Option Nat :=
+    if prog.entryPc < pcToBlk.size then pcToBlk[prog.entryPc]! else none
+  let some entryIdx := entryBlkIdx? | return Array.replicate nb (none, none)
+  let mut blkSuccs : Array (List Nat) := Array.replicate nb []
+  let mut blkIsCountedLoop : Array Bool := Array.replicate nb false
+  for bIdx in [0:nb] do
+    let (startPc, ops, fallsOffEnd) := irBlocks[bIdx]!
+    let succIdxs := (irBlockSuccPcs ops fallsOffEnd).filterMap fun tgt =>
+      if tgt < pcToBlk.size then pcToBlk[tgt]! else none
+    blkSuccs := blkSuccs.set! bIdx succIdxs
+    let totalCost := ops.foldl (fun acc (_, op) => acc + irOpCuCost op) 0
+    let pureSbpf : Option (List (Nat × Sbpf.Insn)) := Id.run do
+      let mut acc : Array (Nat × Sbpf.Insn) := #[]
+      for (pc, op) in ops do
+        match op with
+        | .sbpf insn => acc := acc.push (pc, insn)
+        | _ => return none
+      return some acc.toList
+    if let some sbpfInsns := pureSbpf then
+      if (detectCountedLoop prog.version startPc sbpfInsns totalCost fallsOffEnd).isSome then
+        blkIsCountedLoop := blkIsCountedLoop.set! bIdx true
+  let mut visited : Array Bool := Array.replicate nb false
+  let mut inWins : Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)) :=
+    Array.replicate nb (none, none)
+  visited := visited.set! entryIdx true
+  let mut converged := false
+  for _ in [0:16] do
+    let mut changed := false
+    for bIdx in [0:nb] do
+      if visited[bIdx]! then
+        let outState : Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool) :=
+          if blkIsCountedLoop[bIdx]! then (none, none)
+          else
+            let (_, ops, _) := irBlocks[bIdx]!
+            ops.foldl (fun (aw, asw) (_, op) => updateIrWinSpanCrossBlk op aw asw) inWins[bIdx]!
+        for sIdx in blkSuccs[bIdx]! do
+          if sIdx != entryIdx then
+            if !visited[sIdx]! then
+              visited := visited.set! sIdx true
+              inWins := inWins.set! sIdx outState
+              changed := true
+            else
+              let (curW, curSW) := inWins[sIdx]!
+              let newW := if curW == outState.1 then curW else none
+              let newSW := if curSW == outState.2 then curSW else none
+              if newW != curW || newSW != curSW then
+                inWins := inWins.set! sIdx (newW, newSW)
+                changed := true
+    if !changed then
+      converged := true
+      break
+  if !converged then
+    return Array.replicate nb (none, none)
+  return inWins
+
+private inductive IrChunk where
+  | single (idx : Nat) (pc : Nat) (op : Trjitt.Pass.Ir.IrOp)
+  | superAlu (words : List (BitVec 32))
+  | movUdiv64 (divIdx : Nat) (d s rhs : Sbpf.Reg)
+  | winCheckRun (base : Sbpf.Reg) (minOff : Int) (span : Nat) (writable : Bool)
+      (items : List (Nat × FastMemAccess × RawMemOp))
+  | winFastRun (winReg : BitVec 5) (items : List (Nat × FastMemAccess × RawMemOp))
+  deriving Inhabited
+
+/-- Group maximal contiguous runs of `checkedWindow + fastMem*` and `fastStack*` ops
+for single-branch window-span versioning and 128-bit `LDP`/`STP` pair fusion, AND fuse
+Kops hardware idioms (`rot64`/`rot32`/`ubfx64`/`shiftAdd64`), 3-operand `MOV+ALU`, and
+`MOV+UDIV` into certified native AArch64 super-instructions. -/
+private def chunkIrOps (ver : Sbpf.Version) (allowDeadTemp : Bool)
+    (ops : List (Nat × Trjitt.Pass.Ir.IrOp))
+    (winStates : Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)))
+    (liveAfter : Array (BitVec 16)) :
+    Array IrChunk := Id.run do
+  let opsArr := ops.toArray
+  let n := opsArr.size
+  let mut out : Array IrChunk := #[]
+  let mut i : Nat := 0
+  while i < n do
+    let (pc, op) := opsArr[i]!
+    let (wIn, swIn) := winStates[i]!
+    match op with
+    | .sbpf _ =>
+      -- Collect contiguous `.sbpf` run starting at `i` to match multi-op Kops/3-op ALU idioms
+      let mut j := i
+      let mut sbpfRun : Array Sbpf.Insn := #[]
+      while j < n && j < i + 4 do
+        match opsArr[j]!.2 with
+        | .sbpf insn =>
+          sbpfRun := sbpfRun.push insn
+          j := j + 1
+        | _ => break
+      let runLiveAfter : Array (BitVec 16) :=
+        Array.ofFn (n := sbpfRun.size) fun k => liveAfter[i + k.val]!
+      match trySuperAluAt ver sbpfRun 0 allowDeadTemp runLiveAfter with
+      | some (consumed, ws) =>
+        out := out.push (.superAlu ws)
+        i := i + consumed
+      | none =>
+        -- Check 2-op `MOV d, s; DIV d, rhs` -> `CBZ rhs, trap; UDIV d, s, rhs` (`OutcomeObsEq`)
+        let fusedDiv :=
+          if allowDeadTemp && sbpfRun.size ≥ 2 then
+            match sbpfRun[0]!, sbpfRun[1]! with
+            | .alu64Reg .mov d s, .alu64Reg .div d1 rhs =>
+              if d1 == d && d.toNat < 10 && s.toNat < 11 && rhs.toNat < 11 && rhs != d then
+                some (d, s, rhs)
+              else none
+            | _, _ => none
+          else none
+        match fusedDiv with
+        | some (d, s, rhs) =>
+          out := out.push (.movUdiv64 (i + 1) d s rhs)
+          i := i + 2
+        | none =>
+          out := out.push (.single i pc op)
+          i := i + 1
+    | .checkedWindow base minOff span wr body =>
+      let firstOpt : Option (FastMemAccess × RawMemOp × Bool) :=
+        if span == 0 || span ≥ 4096 then none
+        else match body with
+          | .load w dst b off =>
+            let delta := (off.toInt - minOff).toNat
+            if b == base && minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+              some (.load w dst delta, .load w dst b off, dst == base)
+            else none
+          | .storeReg w b src off =>
+            let delta := (off.toInt - minOff).toNat
+            if b == base && wr && minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+              some (.storeReg w src delta, .storeReg w b src off, false)
+            else none
+          | .storeImm w b off imm =>
+            let delta := (off.toInt - minOff).toNat
+            if b == base && wr && minOff ≤ off.toInt && delta + w.bytes.toNat ≤ span then
+              some (.storeImm w imm delta, .storeImm w b off imm, false)
+            else none
+      match firstOpt with
+      | none =>
+        out := out.push (.single i pc op)
+        i := i + 1
+      | some (fa0, raw0, killsBase0) =>
+        let mut items : Array (Nat × FastMemAccess × RawMemOp) := #[(i, fa0, raw0)]
+        let mut j := i + 1
+        let mut killed := killsBase0
+        while j < n && !killed do
+          match matchFastMemInWin opsArr[j]!.2 base minOff span wr with
+          | some (fa, raw, killsBase) =>
+            items := items.push (j, fa, raw)
+            killed := killsBase
+            j := j + 1
+          | none => break
+        out := out.push (.winCheckRun base minOff span wr items.toList)
+        i := j
+    | .fastMemLoad _ _ _ _ | .fastMemStoreReg _ _ _ _ | .fastMemStoreImm _ _ _ _ =>
+      match wIn with
+      | some (base, minOff, span, wr) =>
+        match matchFastMemInWin op base minOff span wr with
+        | none =>
+          out := out.push (.single i pc op)
+          i := i + 1
+        | some (fa0, raw0, killsBase0) =>
+          let mut items : Array (Nat × FastMemAccess × RawMemOp) := #[(i, fa0, raw0)]
+          let mut j := i + 1
+          let mut killed := killsBase0
+          while j < n && !killed do
+            match matchFastMemInWin opsArr[j]!.2 base minOff span wr with
+            | some (fa, raw, killsBase) =>
+              items := items.push (j, fa, raw)
+              killed := killsBase
+              j := j + 1
+            | none => break
+          out := out.push (.winFastRun xWin items.toList)
+          i := j
+      | none =>
+        out := out.push (.single i pc op)
+        i := i + 1
+    | .fastStackLoad _ _ _ | .fastStackStoreReg _ _ _ | .fastStackStoreImm _ _ _ =>
+      match swIn with
+      | some (minOff, span, wr) =>
+        match matchFastStackInWin op minOff span wr with
+        | none =>
+          out := out.push (.single i pc op)
+          i := i + 1
+        | some (fa0, raw0, killsR10_0) =>
+          let mut items : Array (Nat × FastMemAccess × RawMemOp) := #[(i, fa0, raw0)]
+          let mut j := i + 1
+          let mut killed := killsR10_0
+          while j < n && !killed do
+            match matchFastStackInWin opsArr[j]!.2 minOff span wr with
+            | some (fa, raw, killsR10) =>
+              items := items.push (j, fa, raw)
+              killed := killsR10
+              j := j + 1
+            | none => break
+          out := out.push (.winFastRun xSWin items.toList)
+          i := j
+      | none =>
+        out := out.push (.single i pc op)
+        i := i + 1
+    | _ =>
+      out := out.push (.single i pc op)
+      i := i + 1
+  return out
+
+/-- Emit one hot/cold split `IrProg` basic block, also returning exact `(pc, wordOff)` entry points
+    for every op in the block (leader -> `blkHotOff`, interior -> cold `slowCur`). -/
+private def emitIrBasicBlockSplitWithPcs (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
+    (ops : List (Nat × Trjitt.Pass.Ir.IrOp)) (blkHotOff blkColdOff : Nat)
+    (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat) (nextStartPc? : Option Nat)
+    (fallIsNextBlk fallsOffEnd isLastHotBlk : Bool)
+    (initWin : Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool) := (none, none))
+    (blkLiveOut : BitVec 16 := 0x07FF#16)
+    (inlineLeafIrExit : Bool := false) :
+    List (BitVec 32) × List (BitVec 32) × Array (Nat × Nat) := Id.run do
+  let relOf (tgt fromOff : Nat) : Int := (tgt : Int) - (fromOff : Int)
+  let opsArr := ops.toArray
+  let n := opsArr.size
+  let totalCost := opsArr.foldl (fun acc (_, op) => acc + irOpCuCost op) 0
+
+  -- If the IR block consists solely of `.sbpf` instructions forming a counted backward loop,
+  -- route straight to our counted-loop preheader CU hoister with Kops super-emission!
+  let pureSbpfOpt : Option (List (Nat × Sbpf.Insn)) := Id.run do
+    let mut acc : Array (Nat × Sbpf.Insn) := Array.emptyWithCapacity n
+    for idx in [0:n] do
+      let (pc, op) := opsArr[idx]!
+      match op with
+      | .sbpf insn => acc := acc.push (pc, insn)
+      | _ => return none
+    return some acc.toList
+  match pureSbpfOpt with
+  | some sbpfInsns =>
+    if (detectCountedLoop ver startPc sbpfInsns totalCost fallsOffEnd).isSome then
+      let lo? := if !hasCalls then some blkLiveOut else none
+      return emitBasicBlockSplitWithPcs ver hasCalls startPc sbpfInsns blkHotOff blkColdOff
+        pcMap ep nextBlkOff fallIsNextBlk fallsOffEnd isLastHotBlk lo?
+  | none => pure ()
+
+  -- Compute live window state entering each op (propagating cross-block `initWin` to both hot & cold paths)
+  let mut winStatesOld : Array (Option (Sbpf.Reg × Int × Bool) × Option (Int × Bool)) :=
+    Array.emptyWithCapacity n
+  let mut winStates : Array (Option (Sbpf.Reg × Int × Nat × Bool) × Option (Int × Nat × Bool)) :=
+    Array.emptyWithCapacity n
+  let mut awOld : Option (Sbpf.Reg × Int × Bool) := initWin.1.map fun (b, m, _, wr) => (b, m, wr)
+  let mut aswOld : Option (Int × Bool) := initWin.2.map fun (m, _, wr) => (m, wr)
+  let mut aw : Option (Sbpf.Reg × Int × Nat × Bool) := initWin.1
+  let mut asw : Option (Int × Nat × Bool) := initWin.2
+  for idx in [0:n] do
+    let (_, op) := opsArr[idx]!
+    winStatesOld := winStatesOld.push (awOld, aswOld)
+    winStates := winStates.push (aw, asw)
+    let (awO', aswO') := updateIrWin op awOld aswOld
+    awOld := awO'
+    aswOld := aswO'
+    let (aw', asw') := updateIrWinSpan op aw asw
+    aw := aw'
+    asw := asw'
+
+  let endsUncond := match opsArr.back? with
+    | some (_, op) => irOpEndsUncond op
+    | none         => false
+
+  let useCoalesced := totalCost > 0 && totalCost < 4096
+  if !useCoalesced then
+    let mut words : Array (BitVec 32) := Array.emptyWithCapacity (n * 6 + 2)
+    let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity n
+    let mut cur := blkHotOff
+    for idx in [0:n] do
+      let (pc, op) := opsArr[idx]!
+      pcs := pcs.push (pc, cur)
+      let (wIn, swIn) := winStatesOld[idx]!
+      let iw := emitIrOpAt ver hasCalls pc op cur pcMap ep wIn swIn
+      words := pushWords words iw
+      cur := cur + iw.length
+    if fallsOffEnd then
+      words := words.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun cur)))
+    else if !endsUncond && !fallIsNextBlk then
+      words := words.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff cur)))
+    return (words.toList, [], pcs)
+
+  -- Remaining CU after each op `idx`
+  let mut remAfter : Array Nat := Array.replicate n 0
+  let mut suffix : Nat := 0
+  for rev in [0:n] do
+    let idx := n - 1 - rev
+    remAfter := remAfter.set! idx suffix
+    suffix := suffix + irOpCuCost opsArr[idx]!.2
+
+  -- Cold pool region 1: mid-block trap CU-restore stubs
+  let mut divStubOffs : Array Nat := Array.replicate n ep.divByZero
+  let mut accStubOffs : Array Nat := Array.replicate n ep.accessViolation
+  let mut stubCursor := blkColdOff
+  let mut trapStubWords : Array (BitVec 32) := #[]
+  for idx in [0:n] do
+    let (_, op) := opsArr[idx]!
+    let rem := remAfter[idx]!
+    if irOpCanDivTrap op then
+      divStubOffs := divStubOffs.set! idx stubCursor
+      if rem > 0 then
+        trapStubWords := trapStubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+        trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero (stubCursor + 1))))
+        stubCursor := stubCursor + 2
+      else
+        trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.divByZero stubCursor)))
+        stubCursor := stubCursor + 1
+    if rem > 0 && irOpCanAccTrap op then
+      accStubOffs := accStubOffs.set! idx stubCursor
+      trapStubWords := trapStubWords.push (encodeAddImm64 xCu xCu (BitVec.ofNat 12 rem) 0#1)
+      trapStubWords := trapStubWords.push (encodeB (BitVec.ofInt 26 (relOf ep.accessViolation (stubCursor + 1))))
+      stubCursor := stubCursor + 2
+
+  -- Chunk hot body for single-branch window-span versioning, 128-bit LDP/STP pair fusion,
+  -- Kops hardware-idiom super-emission (`rot64`/`rot32`/`ubfx64`/`shiftAdd64`), and 3-op MOV+ALU
+  let liveAfter := computeBlockLiveAfterIr hasCalls ops blkLiveOut
+  let chunks := chunkIrOps ver (!hasCalls) ops winStates liveAfter
+  let emitChunk (ch : IrChunk) (cHotOff cColdOff : Nat) : List (BitVec 32) × List (BitVec 32) :=
+    match ch with
+    | .superAlu ws => (ws, [])
+    | .movUdiv64 divIdx d s rhs =>
+      ([encodeCbz64 (sbpfGpr rhs.toNat) (BitVec.ofInt 19 (relOf divStubOffs[divIdx]! cHotOff)),
+        encodeUdiv64 (sbpfGpr d.toNat) (sbpfGpr s.toNat) (sbpfGpr rhs.toNat)], [])
+    | .winCheckRun base minOff span wr items =>
+      let fastW := emitFastRunWords xWin (items.map fun (_, fa, _) => fa)
+      let (chkHot0, _) := emitWindowCheckSplit ver xWin (sbpfGpr base.toNat) minOff span wr false cHotOff 0 0
+      let fastStartOff := cHotOff + chkHot0.length
+      let afterRunOff := fastStartOff + fastW.length
+      let (chkHot, chkCold) :=
+        emitWindowCheckSplit ver xWin (sbpfGpr base.toNat) minOff span wr false cHotOff cColdOff fastStartOff
+      let missOff := cColdOff + chkCold.length
+      let slowW := emitSlowRunWords ver items (missOff + 1) accStubOffs
+      let endColdOff := missOff + 1 + slowW.length
+      let coldAll := chkCold ++ [encodeMovz64 xWin 0#16 0#2] ++ slowW ++
+        [encodeB (BitVec.ofInt 26 (relOf afterRunOff endColdOff))]
+      (chkHot ++ fastW, coldAll)
+    | .winFastRun winReg items =>
+      let fastW := emitFastRunWords winReg (items.map fun (_, fa, _) => fa)
+      let afterRunOff := cHotOff + 1 + fastW.length
+      let hotW := encodeCbz64 winReg (BitVec.ofInt 19 (relOf cColdOff cHotOff)) :: fastW
+      let slowW := emitSlowRunWords ver items cColdOff accStubOffs
+      let coldW := slowW ++ [encodeB (BitVec.ofInt 26 (relOf afterRunOff (cColdOff + slowW.length)))]
+      (hotW, coldW)
+    | .single idx pc op =>
+      match op with
+      | .nop _ => ([], [])
+      | .sbpf insn =>
+        let exitFalls := isLastHotBlk && idx + 1 == n && !fallsOffEnd
+        (emitSbpfInsnFastAt ver hasCalls pc insn cHotOff pcMap ep divStubOffs[idx]! accStubOffs[idx]!
+          exitFalls inlineLeafIrExit, [])
+      | .fusedCmpBranch fb _ =>
+        let fallIsNext := idx + 1 == n && nextStartPc? == some (fusedBranchFallPc fb)
+        (emitFusedBranchFast ver fb cHotOff pcMap fallIsNext, [])
+      | .frameBump delta minOff span wr =>
+        let bumpW := emitAluInsn ver (.alu64Imm .add 10 delta) 0
+        if span == 0 || span ≥ 4096 then
+          (bumpW ++ [encodeMovz64 xSWin 0#16 0#2], [])
+        else
+          let chkOff := cHotOff + bumpW.length
+          let (chkHot0, _) := emitWindowCheckSplit ver xSWin (sbpfGpr 10) minOff span wr true chkOff 0 0
+          let afterOff := chkOff + chkHot0.length
+          let (chkHot, chkCold) :=
+            emitWindowCheckSplit ver xSWin (sbpfGpr 10) minOff span wr true chkOff cColdOff afterOff
+          let missOff := cColdOff + chkCold.length
+          let coldW := chkCold ++ [
+            encodeMovz64 xSWin 0#16 0#2,
+            encodeB (BitVec.ofInt 26 (relOf afterOff (missOff + 1)))
+          ]
+          (bumpW ++ chkHot, coldW)
+      | .checkedWindow _ _ _ _ body =>
+        let raw := match body with
+          | .load w dst b off => RawMemOp.load w dst b off
+          | .storeReg w b src off => RawMemOp.storeReg w b src off
+          | .storeImm w b off imm => RawMemOp.storeImm w b off imm
+        (encodeMovz64 xWin 0#16 0#2 :: emitRawMemSlow ver raw (cHotOff + 1) accStubOffs[idx]!, [])
+      | .fastMemLoad w dst base off =>
+        (emitRawMemSlow ver (.load w dst base off) cHotOff accStubOffs[idx]!, [])
+      | .fastMemStoreReg w base src off =>
+        (emitRawMemSlow ver (.storeReg w base src off) cHotOff accStubOffs[idx]!, [])
+      | .fastMemStoreImm w base off imm =>
+        (emitRawMemSlow ver (.storeImm w base off imm) cHotOff accStubOffs[idx]!, [])
+      | .fastStackLoad w dst off =>
+        (emitRawMemSlow ver (.load w dst 10 off) cHotOff accStubOffs[idx]!, [])
+      | .fastStackStoreReg w src off =>
+        (emitRawMemSlow ver (.storeReg w 10 src off) cHotOff accStubOffs[idx]!, [])
+      | .fastStackStoreImm w off imm =>
+        (emitRawMemSlow ver (.storeImm w 10 off imm) cHotOff accStubOffs[idx]!, [])
+
+  -- Pass A: measure chunk hot & cold lengths to compute exact offsets
+  let mut chunkHotOffs : Array Nat := Array.emptyWithCapacity chunks.size
+  let mut chunkColdOffs : Array Nat := Array.emptyWithCapacity chunks.size
+  let mut hotCur := blkHotOff + 2
+  for ch in chunks do
+    let (hw0, cw0) := emitChunk ch hotCur stubCursor
+    chunkHotOffs := chunkHotOffs.push hotCur
+    chunkColdOffs := chunkColdOffs.push stubCursor
+    hotCur := hotCur + hw0.length
+    stubCursor := stubCursor + cw0.length
+
+  -- Cold pool region 3: exact per-op CU exhaustion slow path
+  let slowStartOff := stubCursor
+  let mut slowWords : Array (BitVec 32) := (Array.emptyWithCapacity (n * 6 + 2)).push
+    (encodeAddImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1)
+  let mut slowCur := slowStartOff + 1
+  let mut pcs : Array (Nat × Nat) := Array.emptyWithCapacity n
+  for idx in [0:n] do
+    let (pc, op) := opsArr[idx]!
+    pcs := pcs.push (pc, if idx == 0 then blkHotOff else slowCur)
+    let (wIn, swIn) := winStatesOld[idx]!
+    let iw := emitIrOpAt ver hasCalls pc op slowCur pcMap ep wIn swIn
+    slowWords := pushWords slowWords iw
+    slowCur := slowCur + iw.length
+  if fallsOffEnd then
+    slowWords := slowWords.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun slowCur)))
+  else if !endsUncond then
+    slowWords := slowWords.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff slowCur)))
+
+  -- Pass B: emit final hot & cold words with finalized offsets
+  let mut hotOut : Array (BitVec 32) := Array.emptyWithCapacity (hotCur - blkHotOff + 1)
+  hotOut := hotOut.push (encodeSubsImm64 xCu xCu (BitVec.ofNat 12 totalCost) 0#1)
+  hotOut := hotOut.push (encodeBcond Cond.lt (BitVec.ofInt 19 (relOf slowStartOff (blkHotOff + 1))))
+  let mut coldMemWords : Array (BitVec 32) := #[]
+  for ci in [0:chunks.size] do
+    let (hw, cw) := emitChunk chunks[ci]! chunkHotOffs[ci]! chunkColdOffs[ci]!
+    hotOut := pushWords hotOut hw
+    coldMemWords := pushWords coldMemWords cw
+  if fallsOffEnd then
+    hotOut := hotOut.push (encodeB (BitVec.ofInt 26 (relOf ep.executionOverrun hotCur)))
+  else if !endsUncond && !fallIsNextBlk then
+    hotOut := hotOut.push (encodeB (BitVec.ofInt 26 (relOf nextBlkOff hotCur)))
+  return (hotOut.toList, (trapStubWords ++ coldMemWords ++ slowWords).toList, pcs)
+
+/-- Emit one hot/cold split `IrProg` basic block with single-branch window-span versioning,
+128-bit `LDP`/`STP` pair fusion, fallthrough elision, and counted-loop preheader CU hoisting. -/
+def emitIrBasicBlockSplit (ver : Sbpf.Version) (hasCalls : Bool) (startPc : Nat)
+    (ops : List (Nat × Trjitt.Pass.Ir.IrOp)) (blkHotOff blkColdOff : Nat)
+    (pcMap : Array Nat) (ep : EpilogueOffs) (nextBlkOff : Nat) (nextStartPc? : Option Nat)
+    (fallIsNextBlk fallsOffEnd isLastHotBlk : Bool) : List (BitVec 32) × List (BitVec 32) :=
+  let (hw, cw, _) := emitIrBasicBlockSplitWithPcs ver hasCalls startPc ops blkHotOff blkColdOff
+    pcMap ep nextBlkOff nextStartPc? fallIsNextBlk fallsOffEnd isLastHotBlk
+  (hw, cw)
+
+/-- **Hot/Cold Split 2-Pass sBPF `v0..v3` ARMv8-A JIT Compiler (`compileSbpfArm64SplitResult`):**
+Places all hot blocks contiguously followed by hot `ok`+`storeBack`+`RET`, then cold trap
+epilogues and cold block pools, with minimal touched-register prologue/epilogue, counted-loop
+preheader CU hoisting, and fallthrough elision. -/
+def compileSbpfArm64SplitResult (prog : Sbpf.VerifiedProgram) : CompiledArm64 := Id.run do
+  let hasCalls := programHasCalls prog
+  let hasCallReg := programHasCallReg prog
+  let (usedMask, writtenMask) := computeSbpfRegMasks prog hasCalls
+  let entryIsFirst := prog.blocks.size > 0 && prog.blocks[0]!.startPc == prog.entryPc
+  let proLen := (emitPrologueFastMasked hasCalls usedMask 0 entryIsFirst).length
+  let dummyPcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
+  let dummyEp : EpilogueOffs := default
+
+  -- Pass 1: Measure exact hot and cold word lengths for every basic block
+  let mut pcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
+  let mut blkHotOffs : Array Nat := Array.emptyWithCapacity prog.blocks.size
+  let mut blkColdLens : Array Nat := Array.emptyWithCapacity prog.blocks.size
+  let mut hotCursor : Nat := proLen
+  for bIdx in [0:prog.blocks.size] do
+    let blk := prog.blocks[bIdx]!
+    blkHotOffs := blkHotOffs.push hotCursor
+    pcMap := pcMap.set! blk.startPc hotCursor
+    let insns := blockInsns prog blk
+    let fallsOffEnd := blk.endPc ≥ prog.numSlots &&
+      match insns.getLast? with
+      | some (_, .ja _) | some (_, .exit) => false
+      | _ => true
+    let fallIsNext := bIdx + 1 < prog.blocks.size && blk.endPc == prog.blocks[bIdx + 1]!.startPc
+    let isLastHot := bIdx + 1 == prog.blocks.size
+    let (hw, cw) := emitBasicBlockSplit prog.version hasCalls blk.startPc insns
+      hotCursor 0 dummyPcMap dummyEp 0 fallIsNext fallsOffEnd isLastHot
+    hotCursor := hotCursor + hw.length
+    blkColdLens := blkColdLens.push cw.length
+
+  let hotEpBase := hotCursor
+  let hotEpWords := emitEpiloguesHotMasked hasCalls writtenMask
+  let coldEpBase := hotEpBase + hotEpWords.length
+  let mut blkColdOffs : Array Nat := Array.emptyWithCapacity prog.blocks.size
+  let mut coldCursor := coldEpBase + 14
+  for bIdx in [0:prog.blocks.size] do
+    blkColdOffs := blkColdOffs.push coldCursor
+    coldCursor := coldCursor + blkColdLens[bIdx]!
+
+  let pcTableOff := coldCursor
+  let ep : EpilogueOffs := {
+    ok                := hotEpBase
+    storeBack         := hotEpBase + 1
+    outOfCompute      := coldEpBase + 0
+    divByZero         := coldEpBase + 2
+    accessViolation   := coldEpBase + 4
+    callDepthExceeded := coldEpBase + 6
+    invalidCallTarget := coldEpBase + 8
+    executionOverrun  := coldEpBase + 10
+    syscallAbort      := coldEpBase + 12
+    pcTable           := pcTableOff
+    numSlots          := prog.numSlots
+  }
+  pcMap := pcMap.set! prog.numSlots ep.executionOverrun
+
+  -- Pass 2: Emit hot prologue + all hot blocks + hot ok-epilogue + cold trap epilogues + all cold pools + pcTable
+  let entryOff := pcMap[prog.entryPc]!
+  let mut hotWords : Array (BitVec 32) := (emitPrologueFastMasked hasCalls usedMask entryOff entryIsFirst).toArray
+  let mut coldWords : Array (BitVec 32) := (emitEpiloguesCold coldEpBase ep.storeBack).toArray
+  let mut pcEntryOffs : Array Nat := Array.replicate prog.numSlots 0
+  for bIdx in [0:prog.blocks.size] do
+    let blk := prog.blocks[bIdx]!
+    let insns := blockInsns prog blk
+    let fallsOffEnd := blk.endPc ≥ prog.numSlots &&
+      match insns.getLast? with
+      | some (_, .ja _) | some (_, .exit) => false
+      | _ => true
+    let fallIsNext := bIdx + 1 < prog.blocks.size && blk.endPc == prog.blocks[bIdx + 1]!.startPc
+    let isLastHot := bIdx + 1 == prog.blocks.size
+    let nextOff := if bIdx + 1 < blkHotOffs.size then blkHotOffs[bIdx + 1]! else ep.executionOverrun
+    let (hw, cw, pcs) := emitBasicBlockSplitWithPcs prog.version hasCalls blk.startPc insns
+      blkHotOffs[bIdx]! blkColdOffs[bIdx]! pcMap ep nextOff fallIsNext fallsOffEnd isLastHot
+    if hasCallReg then
+      for (ipc, off) in pcs do
+        if ipc < prog.numSlots then pcEntryOffs := pcEntryOffs.set! ipc off
+    hotWords := hotWords ++ hw.toArray
+    coldWords := coldWords ++ cw.toArray
+
+  let mut allWords := hotWords ++ hotEpWords.toArray ++ coldWords
+  if hasCallReg then
+    allWords := allWords ++ buildPcTableWords pcEntryOffs pcTableOff
+  return {
+    words     := allWords
+    bytes     := wordsToBytes allWords
+    pcMap     := pcMap
+    epilogues := ep
+    numBlocks := prog.blocks.size
+  }
+
+/-- **Hot/Cold Split 2-Pass Optimizing `IrProg` ARMv8-A JIT Compiler (`compileIrArm64SplitResult`):**
+Combines hot/cold code splitting, overflow-free Region-0 window checks, cross-block live-window
+propagation, single-branch window-span versioning, 128-bit `LDP`/`STP` pair fusion, Kops native
+super-emission (`ORR ... ROR`, `UBFX`, shifted `ADD`, 3-op `MOV+ALU`), minimal live-in prologue
+and inline leaf `OutcomeObsEq` epilogue, `CBZ`/`CBNZ` fused branches, fallthrough jump elision,
+and two-version counted-loop preheader CU + sequential input load hoisting! -/
+def compileIrArm64SplitResult (prog : Trjitt.Pass.Ir.IrProg) : CompiledArm64 := Id.run do
+  let hasCalls := prog.ops.any fun o => match o with
+    | some (.sbpf (.callImm _)) | some (.sbpf (.callSyscall _)) | some (.sbpf (.callReg _)) => true
+    | _ => false
+  let hasCallReg := prog.ops.any fun o => match o with
+    | some (.sbpf (.callReg _)) => true
+    | _ => false
+  let irBlocks := partitionIrBlocks prog
+  let (liveInPerBlk, liveOutPerBlk) := computeIrBlockLiveness prog irBlocks hasCalls
+  let entryWins := computeIrEntryWindows prog irBlocks hasCalls
+  let entryLoadMask : BitVec 16 := Id.run do
+    if hasCalls then return 0x07FF#16
+    for bIdx in [0:irBlocks.size] do
+      if irBlocks[bIdx]!.1 == prog.entryPc then
+        return liveInPerBlk[bIdx]!
+    return 0x07FF#16
+  let irStoreMask : BitVec 16 := if hasCalls then 0x07FF#16 else 0x0001#16
+  let inlineLeafExit : Bool := !hasCalls
+  let entryIsFirst := irBlocks.size > 0 && irBlocks[0]!.1 == prog.entryPc
+  let proLen := (emitPrologueFastMasked hasCalls entryLoadMask 0 entryIsFirst).length
+  let dummyPcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
+  let dummyEp : EpilogueOffs := default
+
+  -- Pass 1: Measure exact hot and cold word lengths for every IR basic block
+  let mut pcMap : Array Nat := Array.replicate (prog.numSlots + 1) 0
+  let mut blkHotOffs : Array Nat := Array.emptyWithCapacity irBlocks.size
+  let mut blkColdLens : Array Nat := Array.emptyWithCapacity irBlocks.size
+  let mut hotCursor : Nat := proLen
+  for bIdx in [0:irBlocks.size] do
+    let (startPc, ops, fallsOffEnd) := irBlocks[bIdx]!
+    blkHotOffs := blkHotOffs.push hotCursor
+    pcMap := pcMap.set! startPc hotCursor
+    let nextStartPc? := if bIdx + 1 < irBlocks.size then some irBlocks[bIdx + 1]!.1 else none
+    let blkEndPc := match ops.getLast? with
+      | some (lpc, lop) => lpc + irOpSlotAdvance lop
+      | none => startPc
+    let fallIsNext := nextStartPc? == some blkEndPc
+    let isLastHot := bIdx + 1 == irBlocks.size
+    let (hw, cw, _) := emitIrBasicBlockSplitWithPcs prog.version hasCalls startPc ops
+      hotCursor 0 dummyPcMap dummyEp 0 nextStartPc? fallIsNext fallsOffEnd isLastHot
+      entryWins[bIdx]! liveOutPerBlk[bIdx]! inlineLeafExit
+    hotCursor := hotCursor + hw.length
+    blkColdLens := blkColdLens.push cw.length
+
+  let hotEpBase := hotCursor
+  let hotEpWords := emitEpiloguesHotMasked hasCalls irStoreMask
+  let coldEpBase := hotEpBase + hotEpWords.length
+  let mut blkColdOffs : Array Nat := Array.emptyWithCapacity irBlocks.size
+  let mut coldCursor := coldEpBase + 14
+  for bIdx in [0:irBlocks.size] do
+    blkColdOffs := blkColdOffs.push coldCursor
+    coldCursor := coldCursor + blkColdLens[bIdx]!
+
+  -- For programs using `callReg`, resolve exact interior slow-path PC offsets and any shadowed
+  -- `fusedCmpBranch` 2nd-slot cold stubs so `pcTableOff` is finalized before Pass 2!
+  let mut pcEntryOffs : Array Nat := Array.replicate prog.numSlots 0
+  let mut shadowStubs : Array (Nat × Trjitt.Pass.Ir.IrOp × Nat) := #[]
+  if hasCallReg then
+    for bIdx in [0:irBlocks.size] do
+      let (startPc, ops, fallsOffEnd) := irBlocks[bIdx]!
+      let nextStartPc? := if bIdx + 1 < irBlocks.size then some irBlocks[bIdx + 1]!.1 else none
+      let blkEndPc := match ops.getLast? with
+        | some (lpc, lop) => lpc + irOpSlotAdvance lop
+        | none => startPc
+      let fallIsNext := nextStartPc? == some blkEndPc
+      let isLastHot := bIdx + 1 == irBlocks.size
+      let (_, _, pcs) := emitIrBasicBlockSplitWithPcs prog.version hasCalls startPc ops
+        blkHotOffs[bIdx]! blkColdOffs[bIdx]! dummyPcMap dummyEp 0 nextStartPc? fallIsNext fallsOffEnd isLastHot
+        entryWins[bIdx]! liveOutPerBlk[bIdx]! inlineLeafExit
+      for (ipc, off) in pcs do
+        if ipc < prog.numSlots then pcEntryOffs := pcEntryOffs.set! ipc off
+    for spc in [0:prog.numSlots] do
+      if pcEntryOffs[spc]! == 0 then
+        match prog.ops[spc]! with
+        | some op =>
+          shadowStubs := shadowStubs.push (spc, op, coldCursor)
+          pcEntryOffs := pcEntryOffs.set! spc coldCursor
+          let sw := emitShadowIrSlot prog.version hasCalls prog.numSlots spc op coldCursor dummyPcMap pcEntryOffs dummyEp
+          coldCursor := coldCursor + sw.length
+        | none => pure ()
+
+  let pcTableOff := coldCursor
+  let ep : EpilogueOffs := {
+    ok                := hotEpBase
+    storeBack         := hotEpBase + 1
+    outOfCompute      := coldEpBase + 0
+    divByZero         := coldEpBase + 2
+    accessViolation   := coldEpBase + 4
+    callDepthExceeded := coldEpBase + 6
+    invalidCallTarget := coldEpBase + 8
+    executionOverrun  := coldEpBase + 10
+    syscallAbort      := coldEpBase + 12
+    pcTable           := pcTableOff
+    numSlots          := prog.numSlots
+  }
+  pcMap := pcMap.set! prog.numSlots ep.executionOverrun
+
+  -- Pass 2: Emit hot prologue + all hot blocks + hot ok-epilogue + cold trap epilogues + all cold pools + pcTable
+  let entryOff := pcMap[prog.entryPc]!
+  let mut hotWords : Array (BitVec 32) := (emitPrologueFastMasked hasCalls entryLoadMask entryOff entryIsFirst).toArray
+  let mut coldWords : Array (BitVec 32) := (emitEpiloguesCold coldEpBase ep.storeBack).toArray
+  for bIdx in [0:irBlocks.size] do
+    let (startPc, ops, fallsOffEnd) := irBlocks[bIdx]!
+    let nextStartPc? := if bIdx + 1 < irBlocks.size then some irBlocks[bIdx + 1]!.1 else none
+    let blkEndPc := match ops.getLast? with
+      | some (lpc, lop) => lpc + irOpSlotAdvance lop
+      | none => startPc
+    let fallIsNext := nextStartPc? == some blkEndPc
+    let isLastHot := bIdx + 1 == irBlocks.size
+    let nextOff := if bIdx + 1 < blkHotOffs.size then blkHotOffs[bIdx + 1]! else ep.executionOverrun
+    let (hw, cw, _) := emitIrBasicBlockSplitWithPcs prog.version hasCalls startPc ops
+      blkHotOffs[bIdx]! blkColdOffs[bIdx]! pcMap ep nextOff nextStartPc? fallIsNext fallsOffEnd isLastHot
+      entryWins[bIdx]! liveOutPerBlk[bIdx]! inlineLeafExit
+    hotWords := hotWords ++ hw.toArray
+    coldWords := coldWords ++ cw.toArray
+
+  if hasCallReg then
+    for (spc, op, sOff) in shadowStubs do
+      let sw := emitShadowIrSlot prog.version hasCalls prog.numSlots spc op sOff pcMap pcEntryOffs ep
+      coldWords := coldWords ++ sw.toArray
+
+  let mut allWords := hotWords ++ hotEpWords.toArray ++ coldWords
+  if hasCallReg then
+    allWords := allWords ++ buildPcTableWords pcEntryOffs pcTableOff
+  return {
+    words     := allWords
+    bytes     := wordsToBytes allWords
+    pcMap     := pcMap
+    epilogues := ep
+    numBlocks := irBlocks.size
+  }
+
+/-- Compile a `VerifiedProgram` to native ARMv8-A machine code using hot/cold splitting,
+input-first `LDP` translation, fallthrough jump elision, and counted-loop preheader CU hoisting
+(falling back cleanly to inline cold pools only if total code exceeds ±1 MiB `imm19` reach). -/
+def compileSbpfArm64 (prog : Sbpf.VerifiedProgram) : ByteArray :=
+  let res := compileSbpfArm64SplitResult prog
+  if res.words.size < 250000 then res.bytes else compileSbpfArm64Inline prog
+
+/-- Compile an optimized `IrProg` to native ARMv8-A machine code using hot/cold splitting,
+single-branch window-span versioning, 128-bit `LDP`/`STP` pair fusion, `CBZ`/`CBNZ` fused branches,
+fallthrough elision, and counted-loop preheader CU + sequential input load hoisting. -/
+def compileIrArm64 (prog : Trjitt.Pass.Ir.IrProg) : ByteArray :=
+  let res := compileIrArm64SplitResult prog
+  if res.words.size < 250000 then res.bytes else compileIrArm64Inline prog
 
 end FullJitCompiler
 
@@ -2715,6 +5051,94 @@ private theorem bv64_of_imm12 (imm : Int32) (hlo : 0 ≤ imm.toInt) (hhi : imm.t
   change imm.toInt.toNat = (BitVec.ofInt 64 imm.toInt).toNat
   rw [BitVec.toNat_ofInt]
   omega
+
+private theorem sext32To64_of_zero (imm : Int32) (h0 : imm.toInt = 0) :
+    Sbpf.sext32To64 imm = 0 := by
+  unfold Sbpf.sext32To64; rw [h0]; rfl
+
+private theorem bv64_of_neg_imm12 (imm : Int32) (hlo : -4096 < imm.toInt) (hhi : imm.toInt < 0) :
+    -BitVec.zeroExtend 64 (BitVec.ofNat 12 (-imm.toInt).toNat) =
+      BitVec.ofNat 64 (Sbpf.sext32To64 imm).toNat := by
+  rw [bv64_of_eq_toBitVec]
+  unfold Sbpf.sext32To64
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_neg, BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+  rw [Nat.mod_eq_of_lt (show (-imm.toInt).toNat < 2 ^ 12 by omega),
+      Nat.mod_eq_of_lt (show (-imm.toInt).toNat < 2 ^ 64 by omega)]
+  change (2 ^ 64 - (-imm.toInt).toNat) % 2 ^ 64 = (BitVec.ofInt 64 imm.toInt).toNat
+  rw [BitVec.toNat_ofInt]
+  omega
+
+private theorem bv64_of_imm12_sh1 (imm : Int32)
+    (hlo : 0 < imm.toInt) (hhi : imm.toInt < 4096 * 4096) (hdiv : imm.toInt % 4096 = 0) :
+    (BitVec.zeroExtend 64 (BitVec.ofNat 12 (imm.toInt.toNat / 4096)) <<< 12) =
+      BitVec.ofNat 64 (Sbpf.sext32To64 imm).toNat := by
+  rw [bv64_of_eq_toBitVec]
+  unfold Sbpf.sext32To64
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_shiftLeft, BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth,
+             BitVec.toNat_ofNat, Nat.shiftLeft_eq]
+  have hmul : imm.toInt.toNat / 4096 * 2 ^ 12 = imm.toInt.toNat := by omega
+  rw [Nat.mod_eq_of_lt (show imm.toInt.toNat / 4096 < 2 ^ 12 by omega),
+      Nat.mod_eq_of_lt (show imm.toInt.toNat / 4096 < 2 ^ 64 by omega),
+      hmul, Nat.mod_eq_of_lt (show imm.toInt.toNat < 2 ^ 64 by omega)]
+  change imm.toInt.toNat = (BitVec.ofInt 64 imm.toInt).toNat
+  rw [BitVec.toNat_ofInt]
+  omega
+
+private theorem bv64_of_neg_imm12_sh1 (imm : Int32)
+    (hlo : -4096 * 4096 < imm.toInt) (hhi : imm.toInt < 0) (hdiv : (-imm.toInt) % 4096 = 0) :
+    -(BitVec.zeroExtend 64 (BitVec.ofNat 12 ((-imm.toInt).toNat / 4096)) <<< 12) =
+      BitVec.ofNat 64 (Sbpf.sext32To64 imm).toNat := by
+  rw [bv64_of_eq_toBitVec]
+  unfold Sbpf.sext32To64
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_neg, BitVec.toNat_shiftLeft, BitVec.zeroExtend_eq_setWidth,
+             BitVec.toNat_setWidth, BitVec.toNat_ofNat, Nat.shiftLeft_eq]
+  have hmul : (-imm.toInt).toNat / 4096 * 2 ^ 12 = (-imm.toInt).toNat := by omega
+  rw [Nat.mod_eq_of_lt (show (-imm.toInt).toNat / 4096 < 2 ^ 12 by omega),
+      Nat.mod_eq_of_lt (show (-imm.toInt).toNat / 4096 < 2 ^ 64 by omega),
+      hmul, Nat.mod_eq_of_lt (show (-imm.toInt).toNat < 2 ^ 64 by omega)]
+  change (2 ^ 64 - (-imm.toInt).toNat) % 2 ^ 64 = (BitVec.ofInt 64 imm.toInt).toNat
+  rw [BitVec.toNat_ofInt]
+  omega
+
+private theorem bv64_and63_toNat (b : UInt64) : (b &&& 63).toNat = b.toNat % 64 := by
+  rw [UInt64.toNat_and]
+  change b.toNat &&& 63 = b.toNat % 64
+  rw [show (63 : Nat) = 2 ^ 6 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+private theorem bv32_and31_toNat (b : UInt32) : (b &&& 31).toNat = b.toNat % 32 := by
+  rw [UInt32.toNat_and]
+  change b.toNat &&& 31 = b.toNat % 32
+  rw [show (31 : Nat) = 2 ^ 5 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+private theorem uint64_shift_zero_lsh (a b : UInt64) (h : (b &&& 63).toNat = 0) :
+    a <<< (b &&& 63) = a := by
+  have hb0 : b &&& 63 = 0 := UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h)
+  rw [hb0]; apply UInt64.eq_of_toBitVec_eq; simp
+
+private theorem uint64_shift_zero_rsh (a b : UInt64) (h : (b &&& 63).toNat = 0) :
+    a >>> (b &&& 63) = a := by
+  have hb0 : b &&& 63 = 0 := UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h)
+  rw [hb0]; apply UInt64.eq_of_toBitVec_eq; simp
+
+private theorem uint64_shift_zero_arsh (a b : UInt64) (h : (b &&& 63).toNat = 0) :
+    Sbpf.arsh64 a b = a := by
+  have hmod : (BitVec.ofNat 64 b.toNat).toNat % 64 = 0 := by
+    have hb : b.toNat < 2 ^ 64 := b.toBitVec.isLt
+    simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+    rw [← bv64_and63_toNat b]; exact h
+  have hv := bv64_of_arsh64 a b
+  rw [hmod, BitVec.sshiftRight_zero] at hv
+  apply UInt64.eq_of_toBitVec_eq
+  rw [← bv64_of_eq_toBitVec, ← bv64_of_eq_toBitVec]
+  exact hv.symm
+
+private theorem uint32_shift_zero_lsh (a b : UInt32) (h : (b &&& 31).toNat = 0) :
+    a <<< (b &&& 31) = a := by
+  have hb0 : b &&& 31 = 0 := UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h)
+  rw [hb0]; apply UInt32.eq_of_toBitVec_eq; simp
 
 /-- Clean single-step bit indexing for `rev_elems`. -/
 private theorem rev_elems_step_getLsbD {n esize : Nat} (x : BitVec n)
@@ -3816,56 +6240,217 @@ theorem emitNonDivAluInsn_pure_lnsym_sound
     | add =>
       unfold emitAluInsn at h_prog ⊢
       dsimp only at h_prog ⊢
-      by_cases h12 : 0 ≤ imm.toInt ∧ imm.toInt < 4096
-      · simp only [h12, _root_.and_self, ↓reduceIte] at h_prog ⊢
-        have hs := pure_step_gpr_pc h_rel.1
-          (stepi_encodeAddImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
-            (BitVec.ofNat 12 imm.toInt.toNat) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
-        rw [hread, bv64_of_imm12 imm h12.1 h12.2, bv64_of_add] at hs
-        refine ⟨vm.setReg dst (vm.getReg dst + Sbpf.sext32To64 imm), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
-        exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
-          (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
-      · simp only [h12, ↓reduceIte] at h_prog ⊢
-        let iw := emitMovImm64 xTmp1 (Sbpf.sext32To64 imm)
-        have hm := emitMovImm64_pure_lnsym_sound xTmp1 (Sbpf.sext32To64 imm) s base
-          htmp1_ne31 h_rel.1 h_pc h_prog.append_left
-        let s1 := _root_.run iw.length s
-        have hs := pure_step_gpr_pc hm.1
-          (stepi_encodeAddReg64 s1 (base + BitVec.ofNat 64 (4 * iw.length))
-            (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) xTmp1 hrd_ne31 hrd_ne31 htmp1_ne31
-            hm.1 hm.2.1 (h_prog.append_right.of_program_eq hm.2.2.2.2.1).fetch_zero)
-        have hrun : _root_.run (iw ++ [encodeAddReg64 (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) xTmp1]).length s =
-            _root_.run 1 s1 := by rw [List.length_append, run_plus]; rfl
-        rw [hrun]
-        refine ⟨vm.setReg dst (vm.getReg dst + Sbpf.sext32To64 imm), rfl, ?_, ?_,
-                hs.2.2.2.2.1.trans hm.2.2.2.2.1, hs.2.2.2.2.2.trans hm.2.2.2.2.2⟩
-        · refine arm64RegRel_setReg h_rel hdst _ hs.1 ?_ ?_
-          · rw [hs.2.2.1, hm.2.2.2.1 _ hrd_ne_tmp1, hread, hm.2.2.1, bv64_of_add]
-          · intro reg hne
-            rw [hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne), hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
-        · rw [hs.2.1, show (4#64 : BitVec 64) = BitVec.ofNat 64 (4 * 1) from rfl, bv_addr_add_mul4, List.length_append]; rfl
+      by_cases h0 : imm.toInt = 0
+      · rw [if_pos h0] at h_prog ⊢
+        refine ⟨vm.setReg dst (vm.getReg dst + Sbpf.sext32To64 imm), rfl, ?_, ?_, rfl, rfl⟩
+        · rw [sext32To64_of_zero imm h0, UInt64.add_zero]
+          simpa [List.length_nil, run_opener_zero] using
+            arm64RegRel_setReg h_rel hdst (vm.getReg dst) h_rel.1 hread (fun _ _ => rfl)
+        · simpa [List.length_nil, Nat.mul_zero, run_opener_zero, show BitVec.ofNat 64 0 = 0#64 from rfl] using h_pc
+      · rw [if_neg h0] at h_prog ⊢
+        by_cases h12 : 0 < imm.toInt ∧ imm.toInt < 4096
+        · rw [if_pos h12] at h_prog ⊢
+          have hs := pure_step_gpr_pc h_rel.1
+            (stepi_encodeAddImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+              (BitVec.ofNat 12 imm.toInt.toNat) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+          rw [hread, bv64_of_imm12 imm (by omega) h12.2, bv64_of_add] at hs
+          refine ⟨vm.setReg dst (vm.getReg dst + Sbpf.sext32To64 imm), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+          exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+            (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+        · rw [if_neg h12] at h_prog ⊢
+          by_cases hn12 : -4096 < imm.toInt ∧ imm.toInt < 0
+          · rw [if_pos hn12] at h_prog ⊢
+            have hs := pure_step_gpr_pc h_rel.1
+              (stepi_encodeSubImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+                (BitVec.ofNat 12 (-imm.toInt).toNat) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+            rw [hread, BitVec.sub_eq_add_neg, bv64_of_neg_imm12 imm hn12.1 hn12.2, bv64_of_add] at hs
+            refine ⟨vm.setReg dst (vm.getReg dst + Sbpf.sext32To64 imm), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+            exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+              (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+          · rw [if_neg hn12] at h_prog ⊢
+            by_cases hs12 : 0 < imm.toInt ∧ imm.toInt < 4096 * 4096 ∧ imm.toInt % 4096 = 0
+            · rw [if_pos hs12] at h_prog ⊢
+              have hs := pure_step_gpr_pc h_rel.1
+                (stepi_encodeAddImm64_sh1 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+                  (BitVec.ofNat 12 (imm.toInt.toNat / 4096)) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+              rw [hread, bv64_of_imm12_sh1 imm hs12.1 hs12.2.1 hs12.2.2, bv64_of_add] at hs
+              refine ⟨vm.setReg dst (vm.getReg dst + Sbpf.sext32To64 imm), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+              exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+                (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+            · rw [if_neg hs12] at h_prog ⊢
+              by_cases hns12 : -4096 * 4096 < imm.toInt ∧ imm.toInt < 0 ∧ (-imm.toInt) % 4096 = 0
+              · rw [if_pos hns12] at h_prog ⊢
+                have hs := pure_step_gpr_pc h_rel.1
+                  (stepi_encodeSubImm64_sh1 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+                    (BitVec.ofNat 12 ((-imm.toInt).toNat / 4096)) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+                rw [hread, BitVec.sub_eq_add_neg, bv64_of_neg_imm12_sh1 imm hns12.1 hns12.2.1 hns12.2.2, bv64_of_add] at hs
+                refine ⟨vm.setReg dst (vm.getReg dst + Sbpf.sext32To64 imm), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+                exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+                  (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+              · rw [if_neg hns12] at h_prog ⊢
+                let iw := emitMovImm64 xTmp1 (Sbpf.sext32To64 imm)
+                have hm := emitMovImm64_pure_lnsym_sound xTmp1 (Sbpf.sext32To64 imm) s base
+                  htmp1_ne31 h_rel.1 h_pc h_prog.append_left
+                let s1 := _root_.run iw.length s
+                have hs := pure_step_gpr_pc hm.1
+                  (stepi_encodeAddReg64 s1 (base + BitVec.ofNat 64 (4 * iw.length))
+                    (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) xTmp1 hrd_ne31 hrd_ne31 htmp1_ne31
+                    hm.1 hm.2.1 (h_prog.append_right.of_program_eq hm.2.2.2.2.1).fetch_zero)
+                have hrun : _root_.run (iw ++ [encodeAddReg64 (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) xTmp1]).length s =
+                    _root_.run 1 s1 := by rw [List.length_append, run_plus]; rfl
+                rw [hrun]
+                refine ⟨vm.setReg dst (vm.getReg dst + Sbpf.sext32To64 imm), rfl, ?_, ?_,
+                        hs.2.2.2.2.1.trans hm.2.2.2.2.1, hs.2.2.2.2.2.trans hm.2.2.2.2.2⟩
+                · refine arm64RegRel_setReg h_rel hdst _ hs.1 ?_ ?_
+                  · rw [hs.2.2.1, hm.2.2.2.1 _ hrd_ne_tmp1, hread, hm.2.2.1, bv64_of_add]
+                  · intro reg hne
+                    rw [hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne), hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
+                · rw [hs.2.1, show (4#64 : BitVec 64) = BitVec.ofNat 64 (4 * 1) from rfl, bv_addr_add_mul4, List.length_append]; rfl
     | sub =>
-      by_cases h12 : !ver.swapSubImm ∧ 0 ≤ imm.toInt ∧ imm.toInt < 4096
+      by_cases h0 : !ver.swapSubImm ∧ imm.toInt = 0
       · unfold emitAluInsn at h_prog ⊢
         dsimp only at h_prog ⊢
-        simp only [h12, ↓reduceIte] at h_prog ⊢
+        rw [if_pos h0] at h_prog ⊢
         have hnsw : ver.swapSubImm = false := by cases h : ver.swapSubImm <;> simp_all
-        have hs := pure_step_gpr_pc h_rel.1
-          (stepi_encodeSubImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
-            (BitVec.ofNat 12 imm.toInt.toNat) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
-        rw [hread, bv64_of_imm12 imm h12.2.1 h12.2.2, bv64_of_sub] at hs
-        refine ⟨vm.setReg dst (vm.getReg dst - Sbpf.sext32To64 imm), ?_, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+        refine ⟨vm.setReg dst (vm.getReg dst - Sbpf.sext32To64 imm), ?_, ?_, ?_, rfl, rfl⟩
         · simp [stepAluInsn, Sbpf.evalAlu64, hnsw]
-        · exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
-            (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
-      · exact h_generic .sub rfl (by unfold emitAluInsn; simp only [h12, ↓reduceIte]) h_prog
+        · rw [sext32To64_of_zero imm h0.2, UInt64.sub_zero]
+          simpa [List.length_nil, run_opener_zero] using
+            arm64RegRel_setReg h_rel hdst (vm.getReg dst) h_rel.1 hread (fun _ _ => rfl)
+        · simpa [List.length_nil, Nat.mul_zero, run_opener_zero, show BitVec.ofNat 64 0 = 0#64 from rfl] using h_pc
+      · by_cases h12 : !ver.swapSubImm ∧ 0 < imm.toInt ∧ imm.toInt < 4096
+        · unfold emitAluInsn at h_prog ⊢
+          dsimp only at h_prog ⊢
+          rw [if_neg h0, if_pos h12] at h_prog ⊢
+          have hnsw : ver.swapSubImm = false := by cases h : ver.swapSubImm <;> simp_all
+          have hs := pure_step_gpr_pc h_rel.1
+            (stepi_encodeSubImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+              (BitVec.ofNat 12 imm.toInt.toNat) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+          rw [hread, bv64_of_imm12 imm (by omega) h12.2.2, bv64_of_sub] at hs
+          refine ⟨vm.setReg dst (vm.getReg dst - Sbpf.sext32To64 imm), ?_, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+          · simp [stepAluInsn, Sbpf.evalAlu64, hnsw]
+          · exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+              (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+        · by_cases hn12 : !ver.swapSubImm ∧ -4096 < imm.toInt ∧ imm.toInt < 0
+          · unfold emitAluInsn at h_prog ⊢
+            dsimp only at h_prog ⊢
+            rw [if_neg h0, if_neg h12, if_pos hn12] at h_prog ⊢
+            have hnsw : ver.swapSubImm = false := by cases h : ver.swapSubImm <;> simp_all
+            have hs := pure_step_gpr_pc h_rel.1
+              (stepi_encodeAddImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+                (BitVec.ofNat 12 (-imm.toInt).toNat) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+            rw [hread] at hs
+            have hsub_eq : BitVec.ofNat 64 (vm.getReg dst).toNat + BitVec.zeroExtend 64 (BitVec.ofNat 12 (-imm.toInt).toNat) =
+                BitVec.ofNat 64 (vm.getReg dst - Sbpf.sext32To64 imm).toNat := by
+              rw [← bv64_of_sub, ← bv64_of_neg_imm12 imm hn12.2.1 hn12.2.2, BitVec.sub_neg]
+            rw [hsub_eq] at hs
+            refine ⟨vm.setReg dst (vm.getReg dst - Sbpf.sext32To64 imm), ?_, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+            · simp [stepAluInsn, Sbpf.evalAlu64, hnsw]
+            · exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+                (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+          · by_cases hs12 : !ver.swapSubImm ∧ 0 < imm.toInt ∧ imm.toInt < 4096 * 4096 ∧ imm.toInt % 4096 = 0
+            · unfold emitAluInsn at h_prog ⊢
+              dsimp only at h_prog ⊢
+              rw [if_neg h0, if_neg h12, if_neg hn12, if_pos hs12] at h_prog ⊢
+              have hnsw : ver.swapSubImm = false := by cases h : ver.swapSubImm <;> simp_all
+              have hs := pure_step_gpr_pc h_rel.1
+                (stepi_encodeSubImm64_sh1 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+                  (BitVec.ofNat 12 (imm.toInt.toNat / 4096)) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+              rw [hread, bv64_of_imm12_sh1 imm hs12.2.1 hs12.2.2.1 hs12.2.2.2, bv64_of_sub] at hs
+              refine ⟨vm.setReg dst (vm.getReg dst - Sbpf.sext32To64 imm), ?_, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+              · simp [stepAluInsn, Sbpf.evalAlu64, hnsw]
+              · exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+                  (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+            · by_cases hns12 : !ver.swapSubImm ∧ -4096 * 4096 < imm.toInt ∧ imm.toInt < 0 ∧ (-imm.toInt) % 4096 = 0
+              · unfold emitAluInsn at h_prog ⊢
+                dsimp only at h_prog ⊢
+                rw [if_neg h0, if_neg h12, if_neg hn12, if_neg hs12, if_pos hns12] at h_prog ⊢
+                have hnsw : ver.swapSubImm = false := by cases h : ver.swapSubImm <;> simp_all
+                have hs := pure_step_gpr_pc h_rel.1
+                  (stepi_encodeAddImm64_sh1 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+                    (BitVec.ofNat 12 ((-imm.toInt).toNat / 4096)) hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+                have hsub_eq : BitVec.ofNat 64 (vm.getReg dst).toNat + (BitVec.zeroExtend 64 (BitVec.ofNat 12 ((-imm.toInt).toNat / 4096)) <<< 12) =
+                    BitVec.ofNat 64 (vm.getReg dst - Sbpf.sext32To64 imm).toNat := by
+                  rw [← bv64_of_sub, ← bv64_of_neg_imm12_sh1 imm hns12.2.1 hns12.2.2.1 hns12.2.2.2, BitVec.sub_neg]
+                rw [hread, hsub_eq] at hs
+                refine ⟨vm.setReg dst (vm.getReg dst - Sbpf.sext32To64 imm), ?_, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+                · simp [stepAluInsn, Sbpf.evalAlu64, hnsw]
+                · exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+                    (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+              · exact h_generic .sub rfl (by unfold emitAluInsn; dsimp only; rw [if_neg h0, if_neg h12, if_neg hn12, if_neg hs12, if_neg hns12]) h_prog
     | mul => exact h_generic .mul rfl rfl h_prog
     | or => exact h_generic .or rfl rfl h_prog
     | and => exact h_generic .and rfl rfl h_prog
-    | lsh => exact h_generic .lsh rfl rfl h_prog
-    | rsh => exact h_generic .rsh rfl rfl h_prog
+    | lsh =>
+      unfold emitAluInsn at h_prog ⊢
+      dsimp only at h_prog ⊢
+      let b := Sbpf.sext32To64 imm
+      by_cases hsh0 : (b &&& 63).toNat = 0
+      · simp only [b, hsh0, ↓reduceIte] at h_prog ⊢
+        refine ⟨vm.setReg dst (vm.getReg dst <<< (b &&& 63)), rfl, ?_, ?_, rfl, rfl⟩
+        · rw [uint64_shift_zero_lsh _ b hsh0]
+          simpa [List.length_nil, run_opener_zero] using
+            arm64RegRel_setReg h_rel hdst (vm.getReg dst) h_rel.1 hread (fun _ _ => rfl)
+        · simpa [List.length_nil, Nat.mul_zero, run_opener_zero, show BitVec.ofNat 64 0 = 0#64 from rfl] using h_pc
+      · simp only [b, hsh0, ↓reduceIte] at h_prog ⊢
+        have hlt64 : (b &&& 63).toNat < 64 := by rw [bv64_and63_toNat]; exact Nat.mod_lt _ (by decide)
+        have hs := pure_step_pc_gpr h_rel.1
+          (stepi_encodeLslImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) (b &&& 63).toNat
+            (by omega) hlt64 hrd_ne31 hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+        have hmod : (b &&& 63).toNat = (BitVec.ofNat 64 b.toNat).toNat % 64 := by
+          have hb : b.toNat < 2 ^ 64 := b.toBitVec.isLt
+          rw [bv64_and63_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+        rw [hread, hmod, bv64_of_lsh] at hs
+        refine ⟨vm.setReg dst (vm.getReg dst <<< (b &&& 63)), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+        exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+          (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+    | rsh =>
+      unfold emitAluInsn at h_prog ⊢
+      dsimp only at h_prog ⊢
+      let b := Sbpf.sext32To64 imm
+      by_cases hsh0 : (b &&& 63).toNat = 0
+      · simp only [b, hsh0, ↓reduceIte] at h_prog ⊢
+        refine ⟨vm.setReg dst (vm.getReg dst >>> (b &&& 63)), rfl, ?_, ?_, rfl, rfl⟩
+        · rw [uint64_shift_zero_rsh _ b hsh0]
+          simpa [List.length_nil, run_opener_zero] using
+            arm64RegRel_setReg h_rel hdst (vm.getReg dst) h_rel.1 hread (fun _ _ => rfl)
+        · simpa [List.length_nil, Nat.mul_zero, run_opener_zero, show BitVec.ofNat 64 0 = 0#64 from rfl] using h_pc
+      · simp only [b, hsh0, ↓reduceIte] at h_prog ⊢
+        have hlt64 : (b &&& 63).toNat < 64 := by rw [bv64_and63_toNat]; exact Nat.mod_lt _ (by decide)
+        have hs := pure_step_pc_gpr h_rel.1
+          (stepi_encodeLsrImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) (BitVec.ofNat 6 (b &&& 63).toNat)
+            hrd_ne31 hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+        have hmod : (BitVec.ofNat 6 (b &&& 63).toNat).toNat = (BitVec.ofNat 64 b.toNat).toNat % 64 := by
+          have hb : b.toNat < 2 ^ 64 := b.toBitVec.isLt
+          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt64, bv64_and63_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+        rw [hread, hmod, bv64_of_rsh] at hs
+        refine ⟨vm.setReg dst (vm.getReg dst >>> (b &&& 63)), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+        exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+          (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
     | xor => exact h_generic .xor rfl rfl h_prog
-    | arsh => exact h_generic .arsh rfl rfl h_prog
+    | arsh =>
+      unfold emitAluInsn at h_prog ⊢
+      dsimp only at h_prog ⊢
+      let b := Sbpf.sext32To64 imm
+      by_cases hsh0 : (b &&& 63).toNat = 0
+      · simp only [b, hsh0, ↓reduceIte] at h_prog ⊢
+        refine ⟨vm.setReg dst (Sbpf.arsh64 (vm.getReg dst) b), rfl, ?_, ?_, rfl, rfl⟩
+        · rw [uint64_shift_zero_arsh _ b hsh0]
+          simpa [List.length_nil, run_opener_zero] using
+            arm64RegRel_setReg h_rel hdst (vm.getReg dst) h_rel.1 hread (fun _ _ => rfl)
+        · simpa [List.length_nil, Nat.mul_zero, run_opener_zero, show BitVec.ofNat 64 0 = 0#64 from rfl] using h_pc
+      · simp only [b, hsh0, ↓reduceIte] at h_prog ⊢
+        have hlt64 : (b &&& 63).toNat < 64 := by rw [bv64_and63_toNat]; exact Nat.mod_lt _ (by decide)
+        have hs := pure_step_pc_gpr h_rel.1
+          (stepi_encodeAsrImm64 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) (BitVec.ofNat 6 (b &&& 63).toNat)
+            hrd_ne31 hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+        have hmod : (BitVec.ofNat 6 (b &&& 63).toNat).toNat = (BitVec.ofNat 64 b.toNat).toNat % 64 := by
+          have hb : b.toNat < 2 ^ 64 := b.toBitVec.isLt
+          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt64, bv64_and63_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+        rw [hread, hmod, bv64_of_arsh64] at hs
+        refine ⟨vm.setReg dst (Sbpf.arsh64 (vm.getReg dst) b), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+        exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+          (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
     | hor64 => exact h_generic .hor64 rfl rfl h_prog
     | div | mod | sdiv | smod | uhmul | shmul =>
       simp [IsPureLnsymAluInsn, isPureLnsymAluOp64] at h_pure
@@ -3943,10 +6528,64 @@ theorem emitNonDivAluInsn_pure_lnsym_sound
     | mul => exact h_generic32 .mul rfl rfl h_prog
     | or => exact h_generic32 .or rfl rfl h_prog
     | and => exact h_generic32 .and rfl rfl h_prog
-    | lsh => exact h_generic32 .lsh rfl rfl h_prog
-    | rsh => exact h_generic32 .rsh rfl rfl h_prog
+    | lsh =>
+      unfold emitAluInsn at h_prog ⊢
+      dsimp only at h_prog ⊢
+      let b := Sbpf.sext32To64 imm
+      by_cases hsh0 : (b.toUInt32 &&& 31).toNat = 0
+      · simp only [b, hsh0, ↓reduceIte] at h_prog ⊢
+        have hs := pure_step_gpr_pc h_rel.1
+          (stepi_encodeMovReg32 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat)
+            hrd_ne31 hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+        rw [hread, bv32_of_toUInt32, bv64_of_uint32_toUInt64] at hs
+        refine ⟨vm.setReg dst (((vm.getReg dst).toUInt32 <<< (b.toUInt32 &&& 31)).toUInt64), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+        rw [uint32_shift_zero_lsh _ b.toUInt32 hsh0]
+        exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+          (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+      · simp only [b, hsh0, ↓reduceIte] at h_prog ⊢
+        have hlt32 : (b.toUInt32 &&& 31).toNat < 32 := by rw [bv32_and31_toNat]; exact Nat.mod_lt _ (by decide)
+        have hs := pure_step_pc_gpr h_rel.1
+          (stepi_encodeLslImm32 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) (b.toUInt32 &&& 31).toNat
+            (by omega) hlt32 hrd_ne31 hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+        have hmod : (b.toUInt32 &&& 31).toNat = (BitVec.ofNat 32 b.toUInt32.toNat).toNat % 32 := by
+          have hb : b.toUInt32.toNat < 2 ^ 32 := b.toUInt32.toBitVec.isLt
+          rw [bv32_and31_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+        rw [hread, bv32_of_toUInt32, hmod, bv32_of_lsh, bv64_of_uint32_toUInt64] at hs
+        refine ⟨vm.setReg dst (((vm.getReg dst).toUInt32 <<< (b.toUInt32 &&& 31)).toUInt64), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+        exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+          (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
+    | rsh =>
+      unfold emitAluInsn at h_prog ⊢
+      dsimp only at h_prog ⊢
+      let b := Sbpf.sext32To64 imm
+      have hlt32 : (b.toUInt32 &&& 31).toNat < 32 := by rw [bv32_and31_toNat]; exact Nat.mod_lt _ (by decide)
+      have hs := pure_step_pc_gpr h_rel.1
+        (stepi_encodeLsrImm32 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) (BitVec.ofNat 5 (b.toUInt32 &&& 31).toNat)
+          hrd_ne31 hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+      have hmod : (BitVec.ofNat 5 (b.toUInt32 &&& 31).toNat).toNat = (BitVec.ofNat 32 b.toUInt32.toNat).toNat % 32 := by
+        have hb : b.toUInt32.toNat < 2 ^ 32 := b.toUInt32.toBitVec.isLt
+        rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt32, bv32_and31_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+      rw [hread, bv32_of_toUInt32, hmod, bv32_of_rsh, bv64_of_uint32_toUInt64] at hs
+      refine ⟨vm.setReg dst (((vm.getReg dst).toUInt32 >>> (b.toUInt32 &&& 31)).toUInt64), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+      exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+        (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
     | xor => exact h_generic32 .xor rfl rfl h_prog
-    | arsh => exact h_generic32 .arsh rfl rfl h_prog
+    | arsh =>
+      unfold emitAluInsn at h_prog ⊢
+      dsimp only at h_prog ⊢
+      let b := Sbpf.sext32To64 imm
+      have hlt32 : (b.toUInt32 &&& 31).toNat < 32 := by rw [bv32_and31_toNat]; exact Nat.mod_lt _ (by decide)
+      have hs := pure_step_pc_gpr h_rel.1
+        (stepi_encodeAsrImm32 s base (sbpfGpr dst.toNat) (sbpfGpr dst.toNat) (BitVec.ofNat 5 (b.toUInt32 &&& 31).toNat)
+          hrd_ne31 hrd_ne31 h_rel.1 h_pc h_prog.fetch_zero)
+      have hmod : (BitVec.ofNat 5 (b.toUInt32 &&& 31).toNat).toNat =
+          (BitVec.setWidth 32 (BitVec.ofNat 64 b.toNat)).toNat % 32 := by
+        have hb : b.toUInt32.toNat < 2 ^ 32 := b.toUInt32.toBitVec.isLt
+        rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt32, bv32_and31_toNat, bv32_of_toUInt32, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+      rw [hread, hmod, bv64_of_arsh32] at hs
+      refine ⟨vm.setReg dst (Sbpf.arsh32 (vm.getReg dst) b), rfl, ?_, hs.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2⟩
+      exact arm64RegRel_setReg h_rel hdst _ hs.1 hs.2.2.1
+        (fun reg hne => hs.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne))
     | div | mod | sdiv | smod | uhmul | shmul | hor64 =>
       simp [IsPureLnsymAluInsn, isPureLnsymAluOp32] at h_pure
   | alu32Reg op dst src =>
@@ -4181,6 +6820,22 @@ private theorem native_word_sxtw (rd rn : BitVec 5) :
 private theorem native_word_uxth64 (rd rn : BitVec 5) :
     IsLnsymNativeWord (encodeUxth64 rd rn) :=
   ⟨_, decode_encodeUbfm64 rd rn 0#6 15#6, trivial⟩
+
+private theorem native_word_ubfm64 (rd rn : BitVec 5) (immr imms : BitVec 6) :
+    IsLnsymNativeWord (encodeUbfm64 rd rn immr imms) :=
+  ⟨_, decode_encodeUbfm64 rd rn immr imms, trivial⟩
+
+private theorem native_word_sbfm64 (rd rn : BitVec 5) (immr imms : BitVec 6) :
+    IsLnsymNativeWord (encodeSbfm64 rd rn immr imms) :=
+  ⟨_, decode_encodeSbfm64 rd rn immr imms, trivial⟩
+
+private theorem native_word_ubfm32 (rd rn : BitVec 5) (immr imms : BitVec 5) :
+    IsLnsymNativeWord (encodeUbfm32 rd rn immr imms) :=
+  ⟨_, decode_encodeUbfm32 rd rn immr imms, trivial⟩
+
+private theorem native_word_sbfm32 (rd rn : BitVec 5) (immr imms : BitVec 5) :
+    IsLnsymNativeWord (encodeSbfm32 rd rn immr imms) :=
+  ⟨_, decode_encodeSbfm32 rd rn immr imms, trivial⟩
 
 private theorem native_word_rev16 (rd rn : BitVec 5) :
     IsLnsymNativeWord (encodeRev16_32 rd rn) :=
@@ -5128,20 +7783,50 @@ private theorem emitAluInsn_pure_words_native (ver : Sbpf.Version) (insn : Sbpf.
     | mov => exact hmov _ _ _ hw
     | neg => simp at hw; subst hw; exact native_word_subReg64 _ _ _
     | add =>
-      dsimp only at hw; split at hw
-      · simp at hw; subst hw; exact native_word_addImm64 _ _ _ _
-      · simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hw
-        rcases hw with h1 | rfl
-        · exact hmov _ _ _ h1
-        · exact native_word_addReg64 _ _ _
+      dsimp only at hw
+      split at hw
+      · simp at hw
+      · split at hw
+        · simp at hw; subst hw; exact native_word_addImm64 _ _ _ _
+        · split at hw
+          · simp at hw; subst hw; exact native_word_subImm64 _ _ _ _
+          · split at hw
+            · simp at hw; subst hw; exact native_word_addImm64 _ _ _ _
+            · split at hw
+              · simp at hw; subst hw; exact native_word_subImm64 _ _ _ _
+              · simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hw
+                rcases hw with h1 | rfl
+                · exact hmov _ _ _ h1
+                · exact native_word_addReg64 _ _ _
     | sub =>
+      dsimp only at hw
+      split at hw
+      · simp at hw
+      · split at hw
+        · simp at hw; subst hw; exact native_word_subImm64 _ _ _ _
+        · split at hw
+          · simp at hw; subst hw; exact native_word_addImm64 _ _ _ _
+          · split at hw
+            · simp at hw; subst hw; exact native_word_subImm64 _ _ _ _
+            · split at hw
+              · simp at hw; subst hw; exact native_word_addImm64 _ _ _ _
+              · simp only [List.mem_append] at hw
+                rcases hw with h1 | h2
+                · exact hmov _ _ _ h1
+                · exact halu64 .sub true _ _ _ rfl _ h2
+    | lsh =>
       dsimp only at hw; split at hw
-      · simp at hw; subst hw; exact native_word_subImm64 _ _ _ _
-      · simp only [List.mem_append] at hw
-        rcases hw with h1 | h2
-        · exact hmov _ _ _ h1
-        · exact halu64 .sub true _ _ _ rfl _ h2
-    | mul | or | and | lsh | rsh | xor | arsh | hor64 =>
+      · simp at hw
+      · simp at hw; subst hw; exact native_word_ubfm64 _ _ _ _
+    | rsh =>
+      dsimp only at hw; split at hw
+      · simp at hw
+      · simp at hw; subst hw; exact native_word_ubfm64 _ _ _ _
+    | arsh =>
+      dsimp only at hw; split at hw
+      · simp at hw
+      · simp at hw; subst hw; exact native_word_sbfm64 _ _ _ _
+    | mul | or | and | xor | hor64 =>
       dsimp only at hw; simp only [List.mem_append] at hw
       rcases hw with h1 | h2
       · exact hmov _ _ _ h1
@@ -5153,7 +7838,15 @@ private theorem emitAluInsn_pure_words_native (ver : Sbpf.Version) (insn : Sbpf.
     cases op with
     | neg => simp at hw; subst hw; exact native_word_subReg32 _ _ _
     | mov => exact hmov _ _ _ hw
-    | add | sub | mul | or | and | lsh | rsh | xor | arsh =>
+    | lsh =>
+      dsimp only at hw; split at hw
+      · simp at hw; subst hw; exact native_word_orrReg32 _ _ _
+      · simp at hw; subst hw; exact native_word_ubfm32 _ _ _ _
+    | rsh =>
+      simp at hw; subst hw; exact native_word_ubfm32 _ _ _ _
+    | arsh =>
+      simp at hw; subst hw; exact native_word_sbfm32 _ _ _ _
+    | add | sub | mul | or | and | xor =>
       dsimp only at hw; simp only [List.mem_append] at hw
       rcases hw with h1 | h2
       · exact hmov _ _ _ h1
@@ -5379,25 +8072,53 @@ private theorem emitNonDivAluInsn_arm64_sound
     | neg => exact h1 _ s base h_rel.1 h_pc h_prog (native_word_subReg64 _ _ _)
     | add =>
       dsimp only at h_prog ⊢
-      by_cases h12 : 0 ≤ imm.toInt ∧ imm.toInt < 4096
-      · simp only [h12, _root_.and_self, ↓reduceIte] at h_prog ⊢
-        exact h1 _ s base h_rel.1 h_pc h_prog (native_word_addImm64 _ _ _ _)
-      · simp only [h12, ↓reduceIte] at h_prog ⊢
-        have em := hmov_eq xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
-        have hm := emitMovImm64_pure_lnsym_sound xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
-        have e2 := h1 _ (_root_.run _ s) _ hm.1 hm.2.1 (h_prog.append_right.of_program_eq hm.2.2.2.2.1) (native_word_addReg64 _ _ _)
-        rw [List.length_append, List.length_singleton, run_arm64_plus, run_plus, em, e2]
+      revert h_prog
+      split
+      · intro _; rfl
+      · split
+        · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_addImm64 _ _ _ _)
+        · split
+          · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_subImm64 _ _ _ _)
+          · split
+            · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_addImm64 _ _ _ _)
+            · split
+              · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_subImm64 _ _ _ _)
+              · intro h_prog
+                have em := hmov_eq xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
+                have hm := emitMovImm64_pure_lnsym_sound xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
+                have e2 := h1 _ (_root_.run _ s) _ hm.1 hm.2.1 (h_prog.append_right.of_program_eq hm.2.2.2.2.1) (native_word_addReg64 _ _ _)
+                rw [List.length_append, List.length_singleton, run_arm64_plus, run_plus, em, e2]
     | sub =>
       dsimp only at h_prog ⊢
-      by_cases h12 : !ver.swapSubImm ∧ 0 ≤ imm.toInt ∧ imm.toInt < 4096
-      · simp only [h12, ↓reduceIte] at h_prog ⊢
-        exact h1 _ s base h_rel.1 h_pc h_prog (native_word_subImm64 _ _ _ _)
-      · simp only [h12, ↓reduceIte] at h_prog ⊢
-        have em := hmov_eq xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
-        have hm := emitMovImm64_pure_lnsym_sound xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
-        have e2 := halu64_eq .sub true _ xTmp1 _ (_root_.run _ s) _ rfl hrd htmp1 hm.1 hm.2.1 (h_prog.append_right.of_program_eq hm.2.2.2.2.1)
-        rw [List.length_append, run_arm64_plus, run_plus, em, e2]
-    | mul | or | and | lsh | rsh | xor | arsh | hor64 =>
+      revert h_prog
+      split
+      · intro _; rfl
+      · split
+        · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_subImm64 _ _ _ _)
+        · split
+          · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_addImm64 _ _ _ _)
+          · split
+            · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_subImm64 _ _ _ _)
+            · split
+              · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_addImm64 _ _ _ _)
+              · intro h_prog
+                have em := hmov_eq xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
+                have hm := emitMovImm64_pure_lnsym_sound xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
+                have e2 := halu64_eq .sub true _ xTmp1 _ (_root_.run _ s) _ rfl hrd htmp1 hm.1 hm.2.1 (h_prog.append_right.of_program_eq hm.2.2.2.2.1)
+                rw [List.length_append, run_arm64_plus, run_plus, em, e2]
+    | lsh =>
+      dsimp only at h_prog ⊢; revert h_prog; split
+      · intro _; rfl
+      · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_ubfm64 _ _ _ _)
+    | rsh =>
+      dsimp only at h_prog ⊢; revert h_prog; split
+      · intro _; rfl
+      · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_ubfm64 _ _ _ _)
+    | arsh =>
+      dsimp only at h_prog ⊢; revert h_prog; split
+      · intro _; rfl
+      · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_sbfm64 _ _ _ _)
+    | mul | or | and | xor | hor64 =>
       dsimp only at h_prog ⊢
       have em := hmov_eq xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
       have hm := emitMovImm64_pure_lnsym_sound xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
@@ -5413,7 +8134,17 @@ private theorem emitNonDivAluInsn_arm64_sound
     cases op with
     | neg => exact h1 _ s base h_rel.1 h_pc h_prog (native_word_subReg32 _ _ _)
     | mov => exact hmov_eq _ _ s base hrd h_rel.1 h_pc h_prog
-    | add | sub | mul | or | and | lsh | rsh | xor | arsh =>
+    | lsh =>
+      dsimp only at h_prog ⊢; revert h_prog; split
+      · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_orrReg32 _ _ _)
+      · intro h_prog; exact h1 _ s base h_rel.1 h_pc h_prog (native_word_ubfm32 _ _ _ _)
+    | rsh =>
+      dsimp only at h_prog ⊢
+      exact h1 _ s base h_rel.1 h_pc h_prog (native_word_ubfm32 _ _ _ _)
+    | arsh =>
+      dsimp only at h_prog ⊢
+      exact h1 _ s base h_rel.1 h_pc h_prog (native_word_sbfm32 _ _ _ _)
+    | add | sub | mul | or | and | xor =>
       dsimp only at h_prog ⊢
       have em := hmov_eq xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
       have hm := emitMovImm64_pure_lnsym_sound xTmp1 (Sbpf.sext32To64 imm) s base htmp1 h_rel.1 h_pc h_prog.append_left
@@ -5522,125 +8253,161 @@ theorem emitAluInsn_arm64_sound
               Arm64RegRel vmTrap s' ∧ r .PC s' = base + BitVec.ofInt 64 (4 * trapOff) ∧
               s'.program = s.program ∧ s'.mem = s.mem := by
         intro isMod op0 hpr
-        have hpr_app : ProgramLoadedAt s base (iw ++ emitAlu64Op ver op0 true rd xTmp1 (trapOff - iw.length)) := by
-          cases isMod <;> exact hpr
-        have hm := emitMovImm64_arm64_sound xTmp1 b s base htmp1_ne31 h_rel.1 h_pc hpr_app.append_left
-        let s1 := run_arm64 iw.length s
-        let b1 := base + BitVec.ofNat 64 (4 * iw.length)
-        have hp1 := hpr_app.append_right.of_program_eq hm.2.2.2.2.1
-        cases hpqr : ver.enablePqr with
-        | false =>
-          have hdiv_prog : ProgramLoadedAt s1 b1 (emitGuardedDiv64 isMod false rd xTmp1 (trapOff - iw.length)) := by
-            cases isMod <;> simpa [emitAlu64Op, op0, hpqr] using hp1
-          have hgd := emitGuardedDiv64_arm64_sound isMod false rd xTmp1 (vm.getReg dst) b
-            (trapOff - iw.length) s1 b1 hrd31 htmp1_ne31 hrd2 hrd3 htmp1_ne2 htmp1_ne3
-            (h_tr iw.length (by omega))
-            (by rw [show trapOff - iw.length - 5 = trapOff - (iw.length + 5 : Nat) by omega]; exact h_tr (iw.length + 5) (by omega))
-            hm.1 hm.2.1 ((hm.2.2.2.1 rd hrd1).trans hread) hm.2.2.1 hdiv_prog
-          by_cases hb0 : b = 0
-          · have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm = .trapDiv vm := by
-              cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu64, op0, hpqr, b, hb0]
-            have hnone : (if !false then if b == 0 then none else some (if !isMod then vm.getReg dst / b else vm.getReg dst % b)
-                          else if !isMod then Sbpf.sdiv64Checked (vm.getReg dst) b else Sbpf.smod64Checked (vm.getReg dst) b) = none := by
-              simp [hb0]
-            dsimp only at hgd ⊢
-            rw [hnone] at hgd
-            obtain ⟨kd, hkd⟩ := hgd
-            rw [hst]
-            refine ⟨iw.length + kd, ?_⟩
-            rw [run_arm64_plus]
-            refine ⟨arm64RegRel_frame_scratch h_rel hkd.1 (fun reg => ?_), ?_,
-                    hkd.2.2.2.1.trans hm.2.2.2.2.1, hkd.2.2.2.2.trans hm.2.2.2.2.2⟩
-            · rw [hkd.2.2.1 _ (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
-                  hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
-            · rw [hkd.2.1]; exact bv64_addr_sub_mul4_add base iw.length trapOff
-          · let res := if !isMod then vm.getReg dst / b else vm.getReg dst % b
-            have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm = .ok (vm.setReg dst res) := by
-              cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu64, op0, hpqr, b, hb0, res]
-            have hsome : (if !false then if b == 0 then none else some (if !isMod then vm.getReg dst / b else vm.getReg dst % b)
-                          else if !isMod then Sbpf.sdiv64Checked (vm.getReg dst) b else Sbpf.smod64Checked (vm.getReg dst) b) = some res := by
-              simp [hb0, res]
-            dsimp only at hgd ⊢
-            rw [hsome] at hgd
-            obtain ⟨kd, hkd⟩ := hgd
-            rw [hst]
-            refine ⟨iw.length + kd, ?_⟩
-            rw [run_arm64_plus]
-            refine ⟨arm64RegRel_setReg h_rel hdst res hkd.1 hkd.2.2.1 (fun reg hne => ?_), ?_,
-                    hkd.2.2.2.2.1.trans hm.2.2.2.2.1, hkd.2.2.2.2.2.trans hm.2.2.2.2.2⟩
-            · rw [hkd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
-                  hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
-            · have hlen : (emitAluInsn ver (.alu64Imm op0 dst imm) trapOff).length =
-                  iw.length + (emitGuardedDiv64 isMod false rd xTmp1 (trapOff - iw.length)).length := by
-                cases isMod <;> simp [emitAluInsn, emitAlu64Op, op0, hpqr, iw, rd, b]
-              rw [hkd.2.1, bv_addr_add_mul4, hlen]
-        | true =>
-          let d := Sbpf.zext32 b
-          have hp1' : ProgramLoadedAt s1 b1
-              (encodeMovReg32 xTmp1 xTmp1 :: emitGuardedDiv64 isMod false rd xTmp1 (trapOff - iw.length - 1)) := by
-            cases isMod <;> simpa [emitAlu64Op, op0, hpqr] using hp1
-          have hzstep := stepi_arm64_one_native hm.1 hm.2.1 hp1'.fetch_zero (native_word_orrReg32 _ _ _)
-          have hzsem := pure_step_gpr_pc hm.1
-            (stepi_encodeMovReg32 s1 b1 xTmp1 xTmp1 htmp1_ne31 htmp1_ne31 hm.1 hm.2.1 hp1'.fetch_zero)
-          let s2 := run_arm64 1 s1
-          have hs2_eq : s2 = _root_.run 1 s1 := hzstep
-          have hs2_err : r .ERR s2 = .None := by rw [hs2_eq]; exact hzsem.1
-          have hs2_pc : r .PC s2 = b1 + 4#64 := by rw [hs2_eq]; exact hzsem.2.1
-          have hs2_d : r (.GPR xTmp1) s2 = BitVec.ofNat 64 d.toNat := by
-            rw [hs2_eq, hzsem.2.2.1, hm.2.2.1, bv64_of_zext32]
-          have hs2_oth : ∀ r', r' ≠ xTmp1 → r (.GPR r') s2 = r (.GPR r') s := fun r' hne => by
-            rw [hs2_eq, hzsem.2.2.2.1 r' hne, hm.2.2.2.1 r' hne]
-          have hs2_prog : s2.program = s.program := by rw [hs2_eq]; exact hzsem.2.2.2.2.1.trans hm.2.2.2.2.1
-          have hs2_mem : s2.mem = s.mem := by rw [hs2_eq]; exact hzsem.2.2.2.2.2.trans hm.2.2.2.2.2
-          have hgd := emitGuardedDiv64_arm64_sound isMod false rd xTmp1 (vm.getReg dst) d
-            (trapOff - iw.length - 1) s2 (b1 + 4#64) hrd31 htmp1_ne31 hrd2 hrd3 htmp1_ne2 htmp1_ne3
-            (by rw [show trapOff - iw.length - 1 = trapOff - (iw.length + 1 : Nat) by omega]; exact h_tr (iw.length + 1) (by omega))
-            (by rw [show trapOff - iw.length - 1 - 5 = trapOff - (iw.length + 6 : Nat) by omega]; exact h_tr (iw.length + 6) (by omega))
-            hs2_err hs2_pc ((hs2_oth rd hrd1).trans hread) hs2_d (hp1'.tail.of_program_eq (by rw [hs2_eq]; exact hzsem.2.2.2.2.1))
-          by_cases hd0 : d = 0
-          · have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm = .trapDiv vm := by
-              cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu64, op0, hpqr, b, d, hd0]
-            have hnone : (if !false then if d == 0 then none else some (if !isMod then vm.getReg dst / d else vm.getReg dst % d)
-                          else if !isMod then Sbpf.sdiv64Checked (vm.getReg dst) d else Sbpf.smod64Checked (vm.getReg dst) d) = none := by
-              simp [hd0]
-            dsimp only at hgd ⊢
-            rw [hnone] at hgd
-            obtain ⟨kd, hkd⟩ := hgd
-            rw [hst]
-            refine ⟨iw.length + 1 + kd, ?_⟩
-            rw [run_arm64_plus, run_arm64_plus]
-            refine ⟨arm64RegRel_frame_scratch h_rel hkd.1 (fun reg => ?_), ?_,
-                    hkd.2.2.2.1.trans hs2_prog, hkd.2.2.2.2.trans hs2_mem⟩
-            · rw [hkd.2.2.1 _ (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
-                  hs2_oth _ (sbpfGpr_ne_xTmp1 reg.isLt)]
-            · rw [hkd.2.1, show b1 + 4#64 = base + BitVec.ofNat 64 (4 * (iw.length + 1)) from by
-                    rw [show b1 = base + BitVec.ofNat 64 (4 * iw.length) from rfl,
-                        show (4#64 : BitVec 64) = BitVec.ofNat 64 (4 * 1) from rfl, bv_addr_add_mul4],
-                  show trapOff - iw.length - 1 = trapOff - (iw.length + 1 : Nat) by omega]
-              exact bv64_addr_sub_mul4_add base (iw.length + 1) trapOff
-          · let res := if !isMod then vm.getReg dst / d else vm.getReg dst % d
-            have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm = .ok (vm.setReg dst res) := by
-              cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu64, op0, hpqr, b, d, hd0, res]
-            have hsome : (if !false then if d == 0 then none else some (if !isMod then vm.getReg dst / d else vm.getReg dst % d)
-                          else if !isMod then Sbpf.sdiv64Checked (vm.getReg dst) d else Sbpf.smod64Checked (vm.getReg dst) d) = some res := by
-              simp [hd0, res]
-            dsimp only at hgd ⊢
-            rw [hsome] at hgd
-            obtain ⟨kd, hkd⟩ := hgd
-            rw [hst]
-            refine ⟨iw.length + 1 + kd, ?_⟩
-            rw [run_arm64_plus, run_arm64_plus]
-            refine ⟨arm64RegRel_setReg h_rel hdst res hkd.1 hkd.2.2.1 (fun reg hne => ?_), ?_,
-                    hkd.2.2.2.2.1.trans hs2_prog, hkd.2.2.2.2.2.trans hs2_mem⟩
-            · rw [hkd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
-                  hs2_oth _ (sbpfGpr_ne_xTmp1 reg.isLt)]
-            · have hlen : (emitAluInsn ver (.alu64Imm op0 dst imm) trapOff).length =
-                  iw.length + 1 + (emitGuardedDiv64 isMod false rd xTmp1 (trapOff - iw.length - 1)).length := by
-                cases isMod <;> simp [emitAluInsn, emitAlu64Op, op0, hpqr, iw, rd, b] <;> omega
-              rw [hkd.2.1, show b1 + 4#64 = base + BitVec.ofNat 64 (4 * (iw.length + 1)) from by
-                    rw [show b1 = base + BitVec.ofNat 64 (4 * iw.length) from rfl,
-                        show (4#64 : BitVec 64) = BitVec.ofNat 64 (4 * 1) from rfl, bv_addr_add_mul4],
-                  bv_addr_add_mul4, hlen]
+        let d := if ver.enablePqr then Sbpf.zext32 b else b
+        have htmp2_ne31 : xTmp2 ≠ 31#5 := by decide
+        have htmp3_ne31 : xTmp3 ≠ 31#5 := by decide
+        have htmp2_ne3 : xTmp2 ≠ xTmp3 := by decide
+        cases hplan : chooseUdiv64Magic d with
+        | some plan =>
+          have hvalid : Udiv64MagicValid d plan := chooseUdiv64Magic_valid d plan hplan
+          have hdne : d ≠ 0 := udiv64MagicValid_d_ne_zero d plan hvalid
+          have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm =
+              .ok (vm.setReg dst (if !isMod then vm.getReg dst / d else vm.getReg dst % d)) := by
+            cases isMod <;> cases hpqr : ver.enablePqr <;>
+              simp [stepAluInsn, Sbpf.evalAlu64, op0, b, d, hpqr] at hdne ⊢ <;> simp [hdne]
+          cases isMod with
+          | false =>
+            have hem : emitAluInsn ver (.alu64Imm op0 dst imm) trapOff = emitConstUdiv64 rd xTmp1 xTmp2 plan := by
+              simp [emitAluInsn, op0, b, d, rd, hplan]
+            have hcd := emitConstUdiv64_arm64_sound rd xTmp1 xTmp2 (vm.getReg dst) d plan hvalid
+              hrd31 htmp1_ne31 htmp2_ne31 hrd1 hrd2 htmp1_ne2 s base h_rel.1 h_pc hread (hem ▸ hpr)
+            dsimp only; rw [hst, hem]
+            refine ⟨(emitConstUdiv64 rd xTmp1 xTmp2 plan).length, ?_, hcd.2.1, hcd.2.2.2.2.1, hcd.2.2.2.2.2⟩
+            exact arm64RegRel_setReg h_rel hdst _ hcd.1 hcd.2.2.1 fun reg hne =>
+              hcd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp1 reg.isLt) (sbpfGpr_ne_xTmp2 reg.isLt)
+          | true =>
+            have hem : emitAluInsn ver (.alu64Imm op0 dst imm) trapOff = emitConstUmod64 rd xTmp1 xTmp2 xTmp3 d plan := by
+              simp [emitAluInsn, op0, b, d, rd, hplan]
+            have hcd := emitConstUmod64_arm64_sound rd xTmp1 xTmp2 xTmp3 (vm.getReg dst) d plan hvalid
+              hrd31 htmp1_ne31 htmp2_ne31 htmp3_ne31 hrd1 hrd2 hrd3 htmp1_ne2 htmp1_ne3 htmp2_ne3
+              s base h_rel.1 h_pc hread (hem ▸ hpr)
+            dsimp only; rw [hst, hem]
+            refine ⟨(emitConstUmod64 rd xTmp1 xTmp2 xTmp3 d plan).length, ?_, hcd.2.1, hcd.2.2.2.2.1, hcd.2.2.2.2.2⟩
+            exact arm64RegRel_setReg h_rel hdst _ hcd.1 hcd.2.2.1 fun reg hne =>
+              hcd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp1 reg.isLt)
+                (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt)
+        | none =>
+          have hpr_app : ProgramLoadedAt s base (iw ++ emitAlu64Op ver op0 true rd xTmp1 (trapOff - iw.length)) := by
+            cases isMod <;> simpa [emitAluInsn, op0, b, d, rd, iw, hplan] using hpr
+          have hm := emitMovImm64_arm64_sound xTmp1 b s base htmp1_ne31 h_rel.1 h_pc hpr_app.append_left
+          let s1 := run_arm64 iw.length s
+          let b1 := base + BitVec.ofNat 64 (4 * iw.length)
+          have hp1 := hpr_app.append_right.of_program_eq hm.2.2.2.2.1
+          cases hpqr : ver.enablePqr with
+          | false =>
+            have hdiv_prog : ProgramLoadedAt s1 b1 (emitGuardedDiv64 isMod false rd xTmp1 (trapOff - iw.length)) := by
+              cases isMod <;> simpa [emitAlu64Op, op0, hpqr] using hp1
+            have hgd := emitGuardedDiv64_arm64_sound isMod false rd xTmp1 (vm.getReg dst) b
+              (trapOff - iw.length) s1 b1 hrd31 htmp1_ne31 hrd2 hrd3 htmp1_ne2 htmp1_ne3
+              (h_tr iw.length (by omega))
+              (by rw [show trapOff - iw.length - 5 = trapOff - (iw.length + 5 : Nat) by omega]; exact h_tr (iw.length + 5) (by omega))
+              hm.1 hm.2.1 ((hm.2.2.2.1 rd hrd1).trans hread) hm.2.2.1 hdiv_prog
+            by_cases hb0 : b = 0
+            · have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm = .trapDiv vm := by
+                cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu64, op0, hpqr, b, hb0]
+              have hnone : (if !false then if b == 0 then none else some (if !isMod then vm.getReg dst / b else vm.getReg dst % b)
+                            else if !isMod then Sbpf.sdiv64Checked (vm.getReg dst) b else Sbpf.smod64Checked (vm.getReg dst) b) = none := by
+                simp [hb0]
+              dsimp only at hgd ⊢
+              rw [hnone] at hgd
+              obtain ⟨kd, hkd⟩ := hgd
+              rw [hst]
+              refine ⟨iw.length + kd, ?_⟩
+              rw [run_arm64_plus]
+              refine ⟨arm64RegRel_frame_scratch h_rel hkd.1 (fun reg => ?_), ?_,
+                      hkd.2.2.2.1.trans hm.2.2.2.2.1, hkd.2.2.2.2.trans hm.2.2.2.2.2⟩
+              · rw [hkd.2.2.1 _ (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
+                    hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
+              · rw [hkd.2.1]; exact bv64_addr_sub_mul4_add base iw.length trapOff
+            · let res := if !isMod then vm.getReg dst / b else vm.getReg dst % b
+              have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm = .ok (vm.setReg dst res) := by
+                cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu64, op0, hpqr, b, hb0, res]
+              have hsome : (if !false then if b == 0 then none else some (if !isMod then vm.getReg dst / b else vm.getReg dst % b)
+                            else if !isMod then Sbpf.sdiv64Checked (vm.getReg dst) b else Sbpf.smod64Checked (vm.getReg dst) b) = some res := by
+                simp [hb0, res]
+              dsimp only at hgd ⊢
+              rw [hsome] at hgd
+              obtain ⟨kd, hkd⟩ := hgd
+              rw [hst]
+              refine ⟨iw.length + kd, ?_⟩
+              rw [run_arm64_plus]
+              refine ⟨arm64RegRel_setReg h_rel hdst res hkd.1 hkd.2.2.1 (fun reg hne => ?_), ?_,
+                      hkd.2.2.2.2.1.trans hm.2.2.2.2.1, hkd.2.2.2.2.2.trans hm.2.2.2.2.2⟩
+              · rw [hkd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
+                    hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
+              · have hlen : (emitAluInsn ver (.alu64Imm op0 dst imm) trapOff).length =
+                    iw.length + (emitGuardedDiv64 isMod false rd xTmp1 (trapOff - iw.length)).length := by
+                  have hplan' : chooseUdiv64Magic (if ver.enablePqr then Sbpf.zext32 (Sbpf.sext32To64 imm) else Sbpf.sext32To64 imm) = none := hplan
+                  cases isMod <;> (dsimp only [op0, emitAluInsn]; rw [hplan']; simp [emitAlu64Op, hpqr, iw, rd, b])
+                rw [hkd.2.1, bv_addr_add_mul4, hlen]
+          | true =>
+            have hd_eq : d = Sbpf.zext32 b := by simp [d, hpqr]
+            have hp1' : ProgramLoadedAt s1 b1
+                (encodeMovReg32 xTmp1 xTmp1 :: emitGuardedDiv64 isMod false rd xTmp1 (trapOff - iw.length - 1)) := by
+              cases isMod <;> simpa [emitAlu64Op, op0, hpqr] using hp1
+            have hzstep := stepi_arm64_one_native hm.1 hm.2.1 hp1'.fetch_zero (native_word_orrReg32 _ _ _)
+            have hzsem := pure_step_gpr_pc hm.1
+              (stepi_encodeMovReg32 s1 b1 xTmp1 xTmp1 htmp1_ne31 htmp1_ne31 hm.1 hm.2.1 hp1'.fetch_zero)
+            let s2 := run_arm64 1 s1
+            have hs2_eq : s2 = _root_.run 1 s1 := hzstep
+            have hs2_err : r .ERR s2 = .None := by rw [hs2_eq]; exact hzsem.1
+            have hs2_pc : r .PC s2 = b1 + 4#64 := by rw [hs2_eq]; exact hzsem.2.1
+            have hs2_d : r (.GPR xTmp1) s2 = BitVec.ofNat 64 d.toNat := by
+              rw [hs2_eq, hzsem.2.2.1, hm.2.2.1, bv64_of_zext32, ← hd_eq]
+            have hs2_oth : ∀ r', r' ≠ xTmp1 → r (.GPR r') s2 = r (.GPR r') s := fun r' hne => by
+              rw [hs2_eq, hzsem.2.2.2.1 r' hne, hm.2.2.2.1 r' hne]
+            have hs2_prog : s2.program = s.program := by rw [hs2_eq]; exact hzsem.2.2.2.2.1.trans hm.2.2.2.2.1
+            have hs2_mem : s2.mem = s.mem := by rw [hs2_eq]; exact hzsem.2.2.2.2.2.trans hm.2.2.2.2.2
+            have hgd := emitGuardedDiv64_arm64_sound isMod false rd xTmp1 (vm.getReg dst) d
+              (trapOff - iw.length - 1) s2 (b1 + 4#64) hrd31 htmp1_ne31 hrd2 hrd3 htmp1_ne2 htmp1_ne3
+              (by rw [show trapOff - iw.length - 1 = trapOff - (iw.length + 1 : Nat) by omega]; exact h_tr (iw.length + 1) (by omega))
+              (by rw [show trapOff - iw.length - 1 - 5 = trapOff - (iw.length + 6 : Nat) by omega]; exact h_tr (iw.length + 6) (by omega))
+              hs2_err hs2_pc ((hs2_oth rd hrd1).trans hread) hs2_d (hp1'.tail.of_program_eq (by rw [hs2_eq]; exact hzsem.2.2.2.2.1))
+            by_cases hd0 : d = 0
+            · have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm = .trapDiv vm := by
+                cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu64, op0, hpqr, b, ← hd_eq, hd0]
+              have hnone : (if !false then if d == 0 then none else some (if !isMod then vm.getReg dst / d else vm.getReg dst % d)
+                            else if !isMod then Sbpf.sdiv64Checked (vm.getReg dst) d else Sbpf.smod64Checked (vm.getReg dst) d) = none := by
+                simp [hd0]
+              dsimp only at hgd ⊢
+              rw [hnone] at hgd
+              obtain ⟨kd, hkd⟩ := hgd
+              rw [hst]
+              refine ⟨iw.length + 1 + kd, ?_⟩
+              rw [run_arm64_plus, run_arm64_plus]
+              refine ⟨arm64RegRel_frame_scratch h_rel hkd.1 (fun reg => ?_), ?_,
+                      hkd.2.2.2.1.trans hs2_prog, hkd.2.2.2.2.trans hs2_mem⟩
+              · rw [hkd.2.2.1 _ (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
+                    hs2_oth _ (sbpfGpr_ne_xTmp1 reg.isLt)]
+              · rw [hkd.2.1, show b1 + 4#64 = base + BitVec.ofNat 64 (4 * (iw.length + 1)) from by
+                      rw [show b1 = base + BitVec.ofNat 64 (4 * iw.length) from rfl,
+                          show (4#64 : BitVec 64) = BitVec.ofNat 64 (4 * 1) from rfl, bv_addr_add_mul4],
+                    show trapOff - iw.length - 1 = trapOff - (iw.length + 1 : Nat) by omega]
+                exact bv64_addr_sub_mul4_add base (iw.length + 1) trapOff
+            · let res := if !isMod then vm.getReg dst / d else vm.getReg dst % d
+              have hst : stepAluInsn ver (.alu64Imm op0 dst imm) vm = .ok (vm.setReg dst res) := by
+                cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu64, op0, hpqr, b, ← hd_eq, hd0, res]
+              have hsome : (if !false then if d == 0 then none else some (if !isMod then vm.getReg dst / d else vm.getReg dst % d)
+                            else if !isMod then Sbpf.sdiv64Checked (vm.getReg dst) d else Sbpf.smod64Checked (vm.getReg dst) d) = some res := by
+                simp [hd0, res]
+              dsimp only at hgd ⊢
+              rw [hsome] at hgd
+              obtain ⟨kd, hkd⟩ := hgd
+              rw [hst]
+              refine ⟨iw.length + 1 + kd, ?_⟩
+              rw [run_arm64_plus, run_arm64_plus]
+              refine ⟨arm64RegRel_setReg h_rel hdst res hkd.1 hkd.2.2.1 (fun reg hne => ?_), ?_,
+                      hkd.2.2.2.2.1.trans hs2_prog, hkd.2.2.2.2.2.trans hs2_mem⟩
+              · rw [hkd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
+                    hs2_oth _ (sbpfGpr_ne_xTmp1 reg.isLt)]
+              · have hlen : (emitAluInsn ver (.alu64Imm op0 dst imm) trapOff).length =
+                    iw.length + 1 + (emitGuardedDiv64 isMod false rd xTmp1 (trapOff - iw.length - 1)).length := by
+                  have hplan' : chooseUdiv64Magic (if ver.enablePqr then Sbpf.zext32 (Sbpf.sext32To64 imm) else Sbpf.sext32To64 imm) = none := hplan
+                  cases isMod <;> (dsimp only [op0, emitAluInsn]; rw [hplan']; simp [emitAlu64Op, hpqr, iw, rd, b]; omega)
+                rw [hkd.2.1, show b1 + 4#64 = base + BitVec.ofNat 64 (4 * (iw.length + 1)) from by
+                      rw [show b1 = base + BitVec.ofNat 64 (4 * iw.length) from rfl,
+                          show (4#64 : BitVec 64) = BitVec.ofNat 64 (4 * 1) from rfl, bv_addr_add_mul4],
+                    bv_addr_add_mul4, hlen]
       have h_sdiv64_imm : ∀ (isMod : Bool),
           let op0 : Sbpf.AluOp := if isMod then .smod else .sdiv
           ProgramLoadedAt s base (emitAluInsn ver (.alu64Imm op0 dst imm) trapOff) →
@@ -5778,51 +8545,101 @@ theorem emitAluInsn_arm64_sound
               Arm64RegRel vmTrap s' ∧ r .PC s' = base + BitVec.ofInt 64 (4 * trapOff) ∧
               s'.program = s.program ∧ s'.mem = s.mem := by
         intro isMod isSigned op0 hpr
-        have hpr_app : ProgramLoadedAt s base (iw ++ emitGuardedDiv32 isMod isSigned rd xTmp1 (trapOff - iw.length)) := by
-          cases isSigned <;> cases isMod <;> exact hpr
-        have hm := emitMovImm64_arm64_sound xTmp1 b s base htmp1_ne31 h_rel.1 h_pc hpr_app.append_left
-        let s1 := run_arm64 iw.length s
-        let b1 := base + BitVec.ofNat 64 (4 * iw.length)
-        have hgd := emitGuardedDiv32_arm64_sound isMod isSigned rd xTmp1 (vm.getReg dst) b
-          (trapOff - iw.length) s1 b1 hrd31 htmp1_ne31 hrd2 hrd3 htmp1_ne2 htmp1_ne3
-          (h_tr iw.length (by omega))
-          (by rw [show trapOff - iw.length - 5 = trapOff - (iw.length + 5 : Nat) by omega]; exact h_tr (iw.length + 5) (by omega))
-          hm.1 hm.2.1 ((hm.2.2.2.1 rd hrd1).trans hread) hm.2.2.1
-          (hpr_app.append_right.of_program_eq hm.2.2.2.2.1)
-        dsimp only at hgd ⊢
-        cases hres : (if !isSigned then
-                        if b.toUInt32 == 0 then none else some (if !isMod then ((vm.getReg dst).toUInt32 / b.toUInt32).toUInt64 else ((vm.getReg dst).toUInt32 % b.toUInt32).toUInt64)
-                      else if !isMod then (Sbpf.sdiv32Checked (vm.getReg dst).toUInt32 b.toUInt32).map UInt32.toUInt64
-                           else (Sbpf.smod32Checked (vm.getReg dst).toUInt32 b.toUInt32).map UInt32.toUInt64) with
-        | none =>
-          rw [hres] at hgd; obtain ⟨kd, hkd⟩ := hgd
-          have hst : stepAluInsn ver (.alu32Imm op0 dst imm) vm = .trapDiv vm := by
-            cases isSigned <;> cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu32, op0, b] at hres ⊢ <;> simp [hres]
-          rw [hst]
-          refine ⟨iw.length + kd, ?_⟩
-          rw [run_arm64_plus]
-          refine ⟨arm64RegRel_frame_scratch h_rel hkd.1 (fun reg => ?_), ?_,
-                  hkd.2.2.2.1.trans hm.2.2.2.2.1, hkd.2.2.2.2.trans hm.2.2.2.2.2⟩
-          · rw [hkd.2.2.1 _ (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
-                hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
-          · rw [hkd.2.1]; exact bv64_addr_sub_mul4_add base iw.length trapOff
-        | some res =>
-          rw [hres] at hgd; obtain ⟨kd, hkd⟩ := hgd
-          have hst : stepAluInsn ver (.alu32Imm op0 dst imm) vm = .ok (vm.setReg dst res) := by
-            cases isSigned <;> cases isMod <;>
-              simp only [stepAluInsn, Sbpf.evalAlu32, op0, b, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hres ⊢ <;>
-              rw [hres]
-          rw [hst]
-          refine ⟨iw.length + kd, ?_⟩
-          rw [run_arm64_plus]
-          refine ⟨arm64RegRel_setReg h_rel hdst res hkd.1 hkd.2.2.1 (fun reg hne => ?_), ?_,
-                  hkd.2.2.2.2.1.trans hm.2.2.2.2.1, hkd.2.2.2.2.2.trans hm.2.2.2.2.2⟩
-          · rw [hkd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
-                hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
-          · have hlen : (emitAluInsn ver (.alu32Imm op0 dst imm) trapOff).length =
-                iw.length + (emitGuardedDiv32 isMod isSigned rd xTmp1 (trapOff - iw.length)).length := by
-              cases isSigned <;> cases isMod <;> simp [emitAluInsn, emitAlu32Op, op0, iw, rd, b]
-            rw [hkd.2.1, bv_addr_add_mul4, hlen]
+        have h_fallback :
+            ProgramLoadedAt s base (iw ++ emitGuardedDiv32 isMod isSigned rd xTmp1 (trapOff - iw.length)) →
+            (emitAluInsn ver (.alu32Imm op0 dst imm) trapOff).length =
+              iw.length + (emitGuardedDiv32 isMod isSigned rd xTmp1 (trapOff - iw.length)).length →
+            let words := emitAluInsn ver (.alu32Imm op0 dst imm) trapOff
+            match stepAluInsn ver (.alu32Imm op0 dst imm) vm with
+            | .ok vm' =>
+              ∃ steps : Nat, let s' := run_arm64 steps s
+                Arm64RegRel vm' s' ∧ r .PC s' = base + BitVec.ofNat 64 (4 * words.length) ∧
+                s'.program = s.program ∧ s'.mem = s.mem
+            | .trapDiv vmTrap =>
+              ∃ steps : Nat, let s' := run_arm64 steps s
+                Arm64RegRel vmTrap s' ∧ r .PC s' = base + BitVec.ofInt 64 (4 * trapOff) ∧
+                s'.program = s.program ∧ s'.mem = s.mem := by
+          intro hpr_app hlen
+          have hm := emitMovImm64_arm64_sound xTmp1 b s base htmp1_ne31 h_rel.1 h_pc hpr_app.append_left
+          let s1 := run_arm64 iw.length s
+          let b1 := base + BitVec.ofNat 64 (4 * iw.length)
+          have hgd := emitGuardedDiv32_arm64_sound isMod isSigned rd xTmp1 (vm.getReg dst) b
+            (trapOff - iw.length) s1 b1 hrd31 htmp1_ne31 hrd2 hrd3 htmp1_ne2 htmp1_ne3
+            (h_tr iw.length (by omega))
+            (by rw [show trapOff - iw.length - 5 = trapOff - (iw.length + 5 : Nat) by omega]; exact h_tr (iw.length + 5) (by omega))
+            hm.1 hm.2.1 ((hm.2.2.2.1 rd hrd1).trans hread) hm.2.2.1
+            (hpr_app.append_right.of_program_eq hm.2.2.2.2.1)
+          dsimp only at hgd ⊢
+          cases hres : (if !isSigned then
+                          if b.toUInt32 == 0 then none else some (if !isMod then ((vm.getReg dst).toUInt32 / b.toUInt32).toUInt64 else ((vm.getReg dst).toUInt32 % b.toUInt32).toUInt64)
+                        else if !isMod then (Sbpf.sdiv32Checked (vm.getReg dst).toUInt32 b.toUInt32).map UInt32.toUInt64
+                             else (Sbpf.smod32Checked (vm.getReg dst).toUInt32 b.toUInt32).map UInt32.toUInt64) with
+          | none =>
+            rw [hres] at hgd; obtain ⟨kd, hkd⟩ := hgd
+            have hst : stepAluInsn ver (.alu32Imm op0 dst imm) vm = .trapDiv vm := by
+              cases isSigned <;> cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu32, op0, b] at hres ⊢ <;> simp [hres]
+            rw [hst]
+            refine ⟨iw.length + kd, ?_⟩
+            rw [run_arm64_plus]
+            refine ⟨arm64RegRel_frame_scratch h_rel hkd.1 (fun reg => ?_), ?_,
+                    hkd.2.2.2.1.trans hm.2.2.2.2.1, hkd.2.2.2.2.trans hm.2.2.2.2.2⟩
+            · rw [hkd.2.2.1 _ (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
+                  hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
+            · rw [hkd.2.1]; exact bv64_addr_sub_mul4_add base iw.length trapOff
+          | some res =>
+            rw [hres] at hgd; obtain ⟨kd, hkd⟩ := hgd
+            have hst : stepAluInsn ver (.alu32Imm op0 dst imm) vm = .ok (vm.setReg dst res) := by
+              cases isSigned <;> cases isMod <;>
+                simp only [stepAluInsn, Sbpf.evalAlu32, op0, b, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hres ⊢ <;>
+                rw [hres]
+            rw [hst]
+            refine ⟨iw.length + kd, ?_⟩
+            rw [run_arm64_plus]
+            refine ⟨arm64RegRel_setReg h_rel hdst res hkd.1 hkd.2.2.1 (fun reg hne => ?_), ?_,
+                    hkd.2.2.2.2.1.trans hm.2.2.2.2.1, hkd.2.2.2.2.2.trans hm.2.2.2.2.2⟩
+            · rw [hkd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt),
+                  hm.2.2.2.1 _ (sbpfGpr_ne_xTmp1 reg.isLt)]
+            · rw [hkd.2.1, bv_addr_add_mul4, hlen]
+        cases isSigned with
+        | true =>
+          exact h_fallback (by cases isMod <;> exact hpr) (by cases isMod <;> simp [emitAluInsn, emitAlu32Op, op0, iw, rd, b])
+        | false =>
+          have htmp2_ne31 : xTmp2 ≠ 31#5 := by decide
+          have htmp3_ne31 : xTmp3 ≠ 31#5 := by decide
+          have htmp2_ne3 : xTmp2 ≠ xTmp3 := by decide
+          cases hplan : chooseUdiv32Magic b.toUInt32 with
+          | none =>
+            exact h_fallback
+              (by cases isMod <;> simpa [emitAluInsn, emitAlu32Op, op0, iw, rd, b, hplan] using hpr)
+              (by cases isMod <;> simp [emitAluInsn, emitAlu32Op, op0, iw, rd, b, hplan])
+          | some plan =>
+            have hvalid : Udiv32MagicValid b.toUInt32 plan := chooseUdiv32Magic_valid b.toUInt32 plan hplan
+            have hdne : b.toUInt32 ≠ 0 := udiv32MagicValid_d_ne_zero b.toUInt32 plan hvalid
+            have hst : stepAluInsn ver (.alu32Imm op0 dst imm) vm =
+                .ok (vm.setReg dst (if !isMod then ((vm.getReg dst).toUInt32 / b.toUInt32).toUInt64
+                                    else ((vm.getReg dst).toUInt32 % b.toUInt32).toUInt64)) := by
+              cases isMod <;> simp [stepAluInsn, Sbpf.evalAlu32, op0, b, hdne]
+            cases isMod with
+            | false =>
+              have hem : emitAluInsn ver (.alu32Imm op0 dst imm) trapOff = emitConstUdiv32 rd xTmp1 xTmp2 plan := by
+                simp [emitAluInsn, op0, b, rd, hplan]
+              have hcd := emitConstUdiv32_arm64_sound rd xTmp1 xTmp2 (vm.getReg dst) b.toUInt32 plan hvalid
+                hrd31 htmp1_ne31 htmp2_ne31 hrd1 hrd2 htmp1_ne2 s base h_rel.1 h_pc hread (hem ▸ hpr)
+              dsimp only; rw [hst, hem]
+              refine ⟨(emitConstUdiv32 rd xTmp1 xTmp2 plan).length, ?_, hcd.2.1, hcd.2.2.2.2.1, hcd.2.2.2.2.2⟩
+              exact arm64RegRel_setReg h_rel hdst _ hcd.1 hcd.2.2.1 fun reg hne =>
+                hcd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp1 reg.isLt) (sbpfGpr_ne_xTmp2 reg.isLt)
+            | true =>
+              have hem : emitAluInsn ver (.alu32Imm op0 dst imm) trapOff = emitConstUmod32 rd xTmp1 xTmp2 xTmp3 b.toUInt32 plan := by
+                simp [emitAluInsn, op0, b, rd, hplan]
+              have hcd := emitConstUmod32_arm64_sound rd xTmp1 xTmp2 xTmp3 (vm.getReg dst) b.toUInt32 plan hvalid
+                hrd31 htmp1_ne31 htmp2_ne31 htmp3_ne31 hrd1 hrd2 hrd3 htmp1_ne2 htmp1_ne3 htmp2_ne3
+                s base h_rel.1 h_pc hread (hem ▸ hpr)
+              dsimp only; rw [hst, hem]
+              refine ⟨(emitConstUmod32 rd xTmp1 xTmp2 xTmp3 b.toUInt32 plan).length, ?_, hcd.2.1, hcd.2.2.2.2.1, hcd.2.2.2.2.2⟩
+              exact arm64RegRel_setReg h_rel hdst _ hcd.1 hcd.2.2.1 fun reg hne =>
+                hcd.2.2.2.1 _ (sbpfGpr_ne_of_ne reg.isLt hdst hne) (sbpfGpr_ne_xTmp1 reg.isLt)
+                  (sbpfGpr_ne_xTmp2 reg.isLt) (sbpfGpr_ne_xTmp3 reg.isLt)
       cases op with
       | div  => exact h_div32_imm false false h_prog
       | mod  => exact h_div32_imm true false h_prog
@@ -6034,6 +8851,148 @@ theorem arm64_alu_nonvacuity_witness :
   · simp [s0, r_of_w_same]
   · exact programLoadedAt_w (programLoadedAt_set_program ArmState.default base words (by decide))
 
+/-! ### 6.6 Universal (`∀`) Native Super-Emission & Overflow-Free Window Check Proofs Over `LNSym` -/
+
+/-- **Universal Overflow-Free Region-0 Window Check Equivalence (`window_add_span_iff`):**
+Whenever `vaddr ≥ 0x1_0000_0000` (`input`/`stack`/`heap` or non-zero `.rodata`), `span < 4096`,
+and `addr ≥ vaddr`, `(addr - vaddr) + span` NEVER wraps 64-bit unsigned arithmetic, so the single
+1-branch check `(addr - vaddr) + span ≤ len` is mathematically equivalent to the 2-branch check
+`span ≤ len ∧ addr - vaddr ≤ len - span` for ALL 64-bit addresses and lengths! -/
+theorem window_add_span_iff (addr vaddr len : BitVec 64) (span : Nat)
+    (hvaddr : 0x100000000 ≤ vaddr.toNat) (hspan : span < 4096)
+    (hge : vaddr.toNat ≤ addr.toNat) :
+    ((addr - vaddr) + BitVec.ofNat 64 span).toNat ≤ len.toNat ↔
+      span ≤ len.toNat ∧ (addr - vaddr).toNat ≤ (len - BitVec.ofNat 64 span).toNat := by
+  have ha : addr.toNat < 2 ^ 64 := addr.isLt
+  have hl : len.toNat < 2 ^ 64 := len.isLt
+  have hsub_addr : (addr - vaddr).toNat = addr.toNat - vaddr.toNat := by
+    rw [BitVec.toNat_sub]; omega
+  have hadd : ((addr - vaddr) + BitVec.ofNat 64 span).toNat = (addr.toNat - vaddr.toNat) + span := by
+    rw [BitVec.toNat_add, hsub_addr, BitVec.toNat_ofNat]
+    have hsmod : span % 2 ^ 64 = span := Nat.mod_eq_of_lt (by omega)
+    rw [hsmod]
+    exact Nat.mod_eq_of_lt (by omega)
+  rw [hadd, hsub_addr]
+  constructor
+  · intro hle
+    have hsp : span ≤ len.toNat := by omega
+    have hsub_len : (len - BitVec.ofNat 64 span).toNat = len.toNat - span := by
+      rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
+      have hsmod : span % 2 ^ 64 = span := Nat.mod_eq_of_lt (by omega)
+      rw [hsmod]; omega
+    rw [hsub_len]
+    exact ⟨hsp, by omega⟩
+  · rintro ⟨hsp, hle⟩
+    have hsub_len : (len - BitVec.ofNat 64 span).toNat = len.toNat - span := by
+      rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
+      have hsmod : span % 2 ^ 64 = span := Nat.mod_eq_of_lt (by omega)
+      rw [hsmod]; omega
+    rw [hsub_len] at hle
+    omega
+
+/-- Bit-level equivalence: for all `x : BitVec 64` and `1 ≤ k < 64`,
+`BitVec.rotateRight x (64 - k)` equals BOTH `(x <<< k) ||| (x >>> (64 - k))`
+AND `(x <<< k) ^^^ (x >>> (64 - k))`. -/
+theorem bv64_rotateRight_eq_shift_or_and_xor (x : BitVec 64) (k : Nat) (hk1 : 1 ≤ k) (hk2 : k < 64) :
+    BitVec.rotateRight x (64 - k) = ((x <<< k) ||| (x >>> (64 - k))) ∧
+    BitVec.rotateRight x (64 - k) = ((x <<< k) ^^^ (x >>> (64 - k))) := by
+  have hkmod : (64 - k) % 64 = 64 - k := Nat.mod_eq_of_lt (by omega)
+  have hsub : 64 - (64 - k) = k := by omega
+  have hbit : ∀ i : Nat, i < 64 →
+      (BitVec.rotateRight x (64 - k)).getLsbD i =
+        ((x <<< k).getLsbD i || (x >>> (64 - k)).getLsbD i) ∧
+      (BitVec.rotateRight x (64 - k)).getLsbD i =
+        ((x <<< k).getLsbD i ^^ (x >>> (64 - k)).getLsbD i) := by
+    intro i hi
+    simp only [BitVec.getLsbD_rotateRight, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight,
+               hi, decide_true, Bool.true_and, hkmod, hsub]
+    by_cases hlt : i < k
+    · simp [hlt]
+    · have hhi : x.getLsbD ((64 - k) + i) = false := Trjitt.Tactics.bv_getLsbD_of_ge x (by omega)
+      simp [hlt, hhi]
+  constructor
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [BitVec.getLsbD_or]; exact (hbit i hi).1
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [BitVec.getLsbD_xor]; exact (hbit i hi).2
+
+/-- **Universal 64-Bit Native Rotate (`stepi_superRot64_arm64_sound`):**
+Single-instruction `ORR Xd, XZR, Xd, ROR #(64 - k)` over unmodified `LNSym.stepi` computes
+exact 4-instruction sBPF `(x <<< k) ||| (x >>> (64 - k))` and `(x <<< k) ^^^ (x >>> (64 - k))`
+for ALL states, ALL registers (`≠ 31`), and ALL `1 ≤ k < 64`! -/
+theorem stepi_superRot64_arm64_sound (s : ArmState) (addr : BitVec 64)
+    (rd rm : BitVec 5) (k : Nat) (hk1 : 1 ≤ k) (hk2 : k < 64)
+    (h_rd : rd ≠ 31#5) (h_rm : rm ≠ 31#5)
+    (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
+    (h_fetch : fetch_inst addr s = some (encodeRorImm64 rd rm (BitVec.ofNat 6 (64 - k)))) :
+    stepi s = w (.GPR rd) ((r (.GPR rm) s <<< k) ||| (r (.GPR rm) s >>> (64 - k)))
+      (w .PC (addr + 4#64) s) ∧
+    stepi s = w (.GPR rd) ((r (.GPR rm) s <<< k) ^^^ (r (.GPR rm) s >>> (64 - k)))
+      (w .PC (addr + 4#64) s) := by
+  have hst := stepi_encodeRorImm64 s addr rd rm (BitVec.ofNat 6 (64 - k)) h_rd h_rm h_err h_pc h_fetch
+  have hk : (BitVec.ofNat 6 (64 - k)).toNat = 64 - k := by simp; omega
+  have hrot := bv64_rotateRight_eq_shift_or_and_xor (r (.GPR rm) s) k hk1 hk2
+  rw [hk] at hst
+  exact ⟨by rw [hst, hrot.1], by rw [hst, hrot.2]⟩
+
+/-- Bit-level equivalence for 32-bit rotate (`1 ≤ k < 32`). -/
+theorem bv32_rotateRight_eq_shift_or_and_xor (x : BitVec 32) (k : Nat) (hk1 : 1 ≤ k) (hk2 : k < 32) :
+    BitVec.rotateRight x (32 - k) = ((x <<< k) ||| (x >>> (32 - k))) ∧
+    BitVec.rotateRight x (32 - k) = ((x <<< k) ^^^ (x >>> (32 - k))) := by
+  have hkmod : (32 - k) % 32 = 32 - k := Nat.mod_eq_of_lt (by omega)
+  have hsub : 32 - (32 - k) = k := by omega
+  have hbit : ∀ i : Nat, i < 32 →
+      (BitVec.rotateRight x (32 - k)).getLsbD i =
+        ((x <<< k).getLsbD i || (x >>> (32 - k)).getLsbD i) ∧
+      (BitVec.rotateRight x (32 - k)).getLsbD i =
+        ((x <<< k).getLsbD i ^^ (x >>> (32 - k)).getLsbD i) := by
+    intro i hi
+    simp only [BitVec.getLsbD_rotateRight, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight,
+               hi, decide_true, Bool.true_and, hkmod, hsub]
+    by_cases hlt : i < k
+    · simp [hlt]
+    · have hhi : x.getLsbD ((32 - k) + i) = false := Trjitt.Tactics.bv_getLsbD_of_ge x (by omega)
+      simp [hlt, hhi]
+  constructor
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [BitVec.getLsbD_or]; exact (hbit i hi).1
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [BitVec.getLsbD_xor]; exact (hbit i hi).2
+
+/-- **Universal 32-Bit Native Rotate (`stepi_superRot32_arm64_sound`):**
+Single-instruction `ORR Wd, WZR, Wd, ROR #(32 - k)` over unmodified `LNSym.stepi` computes
+exact zero-extended 32-bit rotate for ALL states, registers (`≠ 31`), and `1 ≤ k < 32`. -/
+theorem stepi_superRot32_arm64_sound (s : ArmState) (addr : BitVec 64)
+    (rd rm : BitVec 5) (k : Nat) (hk1 : 1 ≤ k) (hk2 : k < 32)
+    (h_rd : rd ≠ 31#5) (h_rm : rm ≠ 31#5)
+    (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
+    (h_fetch : fetch_inst addr s = some (encodeRorImm32 rd rm (BitVec.ofNat 5 (32 - k)))) :
+    let x32 := BitVec.setWidth 32 (r (.GPR rm) s)
+    stepi s = w (.GPR rd) (BitVec.setWidth 64 ((x32 <<< k) ||| (x32 >>> (32 - k))))
+      (w .PC (addr + 4#64) s) ∧
+    stepi s = w (.GPR rd) (BitVec.setWidth 64 ((x32 <<< k) ^^^ (x32 >>> (32 - k))))
+      (w .PC (addr + 4#64) s) := by
+  have hst := stepi_encodeRorImm32 s addr rd rm (BitVec.ofNat 5 (32 - k)) h_rd h_rm h_err h_pc h_fetch
+  have hk : (BitVec.ofNat 5 (32 - k)).toNat = 32 - k := by simp; omega
+  have hrot := bv32_rotateRight_eq_shift_or_and_xor (BitVec.setWidth 32 (r (.GPR rm) s)) k hk1 hk2
+  rw [hk] at hst
+  exact ⟨by rw [hst, hrot.1], by rw [hst, hrot.2]⟩
+
+/-- **Universal 3-Operand Fused `MOV + ADD`/`MUL` & Shifted-`ADD` Soundness Over `LNSym`:**
+1-instruction 3-operand AArch64 `ADD Xd, Xn, Xm`, `MUL Xd, Xn, Xm`, and shifted
+`ADD Xd, Xn, Xm, LSL #sh` directly simulate 2- and 3-instruction sBPF sequences over unmodified
+`LNSym.stepi`. -/
+theorem stepi_superShiftAdd64_arm64_sound (s : ArmState) (addr : BitVec 64)
+    (rd rn rm : BitVec 5) (sh : Nat) (hsh : sh < 64)
+    (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rm : rm ≠ 31#5)
+    (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
+    (h_fetch : fetch_inst addr s = some (encodeAddReg64 rd rn rm 0#2 (BitVec.ofNat 6 sh))) :
+    stepi s =
+      w (.GPR rd) (r (.GPR rn) s + (r (.GPR rm) s <<< sh)) (w .PC (addr + 4#64) s) := by
+  have hst := stepi_encodeAddReg64Lsl s addr rd rn rm (BitVec.ofNat 6 sh) h_rd h_rn h_rm h_err h_pc h_fetch
+  have hsh' : (BitVec.ofNat 6 sh).toNat = sh := by simp; omega
+  rwa [hsh'] at hst
+
 end ForwardSimulation
 
 /-! ## 7. Compile-Time 3-Axiom Allowlist Gates -/
@@ -6053,8 +9012,18 @@ end ForwardSimulation
 #trjitt_verify_axioms arm64_alu_nonvacuity_witness
 #trjitt_verify_axioms stepi_encodeAddImm64
 #trjitt_verify_axioms stepi_encodeSubImm64
+#trjitt_verify_axioms stepi_encodeAddImm64_sh1
+#trjitt_verify_axioms stepi_encodeSubImm64_sh1
 #trjitt_verify_axioms stepi_encodeSxtw
 #trjitt_verify_axioms stepi_encodeUxth64
 #trjitt_verify_axioms stepi_encodeRev64
+#trjitt_verify_axioms decode_encodeAdr
+#trjitt_verify_axioms stepi_encodeAdr
+#trjitt_verify_axioms window_add_span_iff
+#trjitt_verify_axioms bv64_rotateRight_eq_shift_or_and_xor
+#trjitt_verify_axioms stepi_superRot64_arm64_sound
+#trjitt_verify_axioms bv32_rotateRight_eq_shift_or_and_xor
+#trjitt_verify_axioms stepi_superRot32_arm64_sound
+#trjitt_verify_axioms stepi_superShiftAdd64_arm64_sound
 
 end Trjitt.Emit.Arm64

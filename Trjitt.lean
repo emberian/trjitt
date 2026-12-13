@@ -14,6 +14,7 @@ import Trjitt.Pass.DynamicFrame
 import Trjitt.Pass.Peephole
 import Trjitt.Pass.Pipeline
 import Trjitt.Pass.Contract
+import Trjitt.Pass.IrWf
 import Trjitt.Pass.SuperInsn
 import Trjitt.Pass.SpeculativeTrace
 import Trjitt.Pass.CorpusSuperopt

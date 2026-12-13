@@ -3449,35 +3449,45 @@ private def assembleChunks (chunks : Array X64Chunk) : Except String ByteArray :
   return out
 
 /-- Emit SysV x86-64 prologue matching `ffi/trjitt_ffi.c` (`rdi = TrjittNativeCtx *ctx`):
-    saves callee-saved GPRs, initializes `[rsp+0/8/16]` (`call_depth=0`, `win=0`, `swin=0`),
-    loads pinned `r0..r9` and `r15 = cu`, and jumps to `entryLabel`. -/
-private def emitPrologue (entryLabel : String) : Array X64Chunk :=
+    saves callee-saved GPRs, optionally initializes `[rsp+0/8/16]` (`call_depth=0`, `win=0`, `swin=0`),
+    loads pinned `r0..r9` and `r15 = cu`, and enters `entryLabel` (falling straight through when adjacent). -/
+private def emitPrologue (entryLabel : String) (fallthroughEntry : Bool := false)
+    (allocHeader : Bool := true) : Array X64Chunk :=
+  let hdr : List Byte :=
+    if allocHeader then
+      alu32rr .xor rax rax ++ X64Encoder.push64 rax ++ X64Encoder.push64 rax ++ X64Encoder.push64 rax
+    else []
   let init : List Byte :=
     X64Encoder.push64 rbx ++ X64Encoder.push64 rbp ++ X64Encoder.push64 r12 ++ X64Encoder.push64 r13 ++ X64Encoder.push64 r14 ++ X64Encoder.push64 r15 ++
-    alu32rr .xor rax rax ++ X64Encoder.push64 rax ++ X64Encoder.push64 rax ++ X64Encoder.push64 rax ++
+    hdr ++
     -- Load sBPF r0..r9 from `[rdi + 0..72]` and `cu` from `[rdi + 88]` (`r10` stays at `[rdi + 80]`).
     mov64rm r8  rdi 0  ++ mov64rm r9  rdi 8  ++ mov64rm r10 rdi 16 ++ mov64rm r11 rdi 24 ++
     mov64rm r12 rdi 32 ++ mov64rm r13 rdi 40 ++ mov64rm r14 rdi 48 ++ mov64rm rbx rdi 56 ++
     mov64rm rbp rdi 64 ++ mov64rm rsi rdi 72 ++ mov64rm r15 rdi 88
-  #[.raw init, .jmp32 entryLabel]
+  if fallthroughEntry then #[.raw init] else #[.raw init, .jmp32 entryLabel]
 
-/-- Emit shared SysV x86-64 epilogues (all 8 `Sbpf.ExitCode`s + O(1) call-stack unwind). -/
-private def emitEpilogues : Array X64Chunk :=
+/-- Emit shared SysV x86-64 epilogues (all 8 `Sbpf.ExitCode`s + O(1) call-stack unwind).
+    Places `.halt_ok` immediately before `.epilogue_store` so normal exit falls straight through. -/
+private def emitEpilogues (hasCalls : Bool := true) (allocHeader : Bool := true) : Array X64Chunk :=
   let haltStub (nm : String) (code : ExitCode) : Array X64Chunk :=
     #[.label nm, .raw (mov32ri rax code.toUInt32), .jmp32 ".epilogue_store"]
+  let unwind : List Byte :=
+    if hasCalls then
+      mov64rm rcx rsp 0 ++
+      imul64rri32 rcx rcx 72 ++
+      alu64rr .add rsp rcx ++
+      alu64ri32 .add rsp 24
+    else if allocHeader then
+      alu64ri32 .add rsp 24
+    else []
   let storeAndRet : List Byte :=
-    -- Unwind any active internal call frames (72 bytes each) + initial 24-byte header:
-    mov64rm rcx rsp 0 ++
-    imul64rri32 rcx rcx 72 ++
-    alu64rr .add rsp rcx ++
-    alu64ri32 .add rsp 24 ++
+    unwind ++
     -- Store pinned `r0..r9`, `cu`, and `exit_code` back into `TrjittNativeCtx`:
     mov64mr rdi 0  r8  ++ mov64mr rdi 8  r9  ++ mov64mr rdi 16 r10 ++ mov64mr rdi 24 r11 ++
     mov64mr rdi 32 r12 ++ mov64mr rdi 40 r13 ++ mov64mr rdi 48 r14 ++ mov64mr rdi 56 rbx ++
     mov64mr rdi 64 rbp ++ mov64mr rdi 72 rsi ++ mov64mr rdi 88 r15 ++ mov32mr rdi 96 rax ++
     -- Restore SysV callee-saved GPRs and return to C harness:
     X64Encoder.pop64 r15 ++ X64Encoder.pop64 r14 ++ X64Encoder.pop64 r13 ++ X64Encoder.pop64 r12 ++ X64Encoder.pop64 rbp ++ X64Encoder.pop64 rbx ++ ret
-  haltStub ".halt_ok"           .ok ++
   haltStub ".halt_ooc"          .outOfCompute ++
   haltStub ".halt_div"          .divByZeroOrOverflow ++
   haltStub ".halt_access"       .accessViolation ++
@@ -3490,6 +3500,9 @@ private def emitEpilogues : Array X64Chunk :=
     .raw (test64rr r15 r15),
     .jcc32 .le ".halt_ooc",
     .jmp32 ".halt_overrun",
+    -- Hot normal exit falls directly into `.epilogue_store` with zero jump:
+    .label ".halt_ok",
+    .raw (alu32rr .xor rax rax),
     .label ".epilogue_store",
     .raw storeAndRet]
 
@@ -3497,10 +3510,8 @@ private def emitEpilogues : Array X64Chunk :=
     On entry: `[rsp + 0] = guest_vaddr`, `rdx = len`.
     On hit: `rcx = region_ptr + (guest_vaddr - baseVaddr)`, pops saved `rax`, returns.
     On miss: jumps to `nextLbl` with `[rsp + 0]` and `rdx` preserved. -/
-private def emitRegionCheck (baseVaddr : UInt64) (ptrOff lenOff : Int32) (nextLbl : String) :
+private def emitRegionCheckWith (loadBase : List Byte) (ptrOff lenOff : Int32) (nextLbl : String) :
     Array X64Chunk :=
-  let loadBase : List Byte :=
-    if baseVaddr == 0 then alu32rr .xor rcx rcx else mov64ri rcx baseVaddr
   #[.raw (loadBase ++ mov64rm rax rsp 0 ++ alu64rr .sub rax rcx),
     .jcc32 .b nextLbl,
     .raw (mov64rr rcx rax ++ alu64rr .add rcx rdx),
@@ -3510,16 +3521,24 @@ private def emitRegionCheck (baseVaddr : UInt64) (ptrOff lenOff : Int32) (nextLb
     .raw (alu64rr .sub rcx rdx ++ mov64rm rax rdi ptrOff ++ alu64rr .add rcx rax ++ X64Encoder.pop64 rax ++ ret),
     .label nextLbl]
 
+private def emitRegionCheck (baseVaddr : UInt64) (ptrOff lenOff : Int32) (nextLbl : String) :
+    Array X64Chunk :=
+  let loadBase : List Byte :=
+    if baseVaddr == 0 then alu32rr .xor rcx rcx else mov64ri rcx baseVaddr
+  emitRegionCheckWith loadBase ptrOff lenOff nextLbl
+
 /-- Emit shared 4-region memory translation helpers `.translate_r` and `.translate_w`
-    matching `Sbpf.GuestMem.load` / `GuestMem.store` priority (`stack → input → heap → rodata`). -/
+    matching `Sbpf.GuestMem.load` / `GuestMem.store` priority (`stack → input → heap → rodata`).
+    Reads `ctx->rodata_vaddr` (`[rdi + 168]`) for sBPF `v0..v2` (and `0` for `v3`). -/
 private def emitTranslateHelpers (ver : Version) : Array X64Chunk :=
-  let roVaddr : UInt64 := if ver.lowerRodataVaddr then 0 else 0x100000000
+  let loadRoBase : List Byte :=
+    if ver.lowerRodataVaddr then alu32rr .xor rcx rcx else mov64rm rcx rdi 168
   -- `.translate_r`: stack -> input -> heap -> rodata -> 0
   #[.label ".translate_r", .raw (X64Encoder.push64 rax)] ++
   emitRegionCheck 0x200000000 120 128 ".tr_r_input" ++
   emitRegionCheck 0x400000000 152 160 ".tr_r_heap" ++
   emitRegionCheck 0x300000000 136 144 ".tr_r_rodata" ++
-  emitRegionCheck roVaddr     104 112 ".tr_r_miss" ++
+  emitRegionCheckWith loadRoBase 104 112 ".tr_r_miss" ++
   #[.raw (alu32rr .xor rcx rcx ++ X64Encoder.pop64 rax ++ ret)] ++
   -- `.translate_w`: stack -> input -> heap -> 0 (rodata is read-only!)
   #[.label ".translate_w", .raw (X64Encoder.push64 rax)] ++
@@ -3625,7 +3644,8 @@ private def emitSlowStoreImm (w : MemWidth) (dst : Sbpf.Reg) (off : Int16) (imm 
     calling the exact certified single-source emitters whenever `dst < 10, src < 10`). -/
 private def emitSbpfInsn (ver : Version) (numSlots : Nat) (pc : Nat) (uid : String)
     (insn : Insn) (pcLabel : Nat → String)
-    (faultDiv faultAccess faultDepth faultInvCall faultSyscall : String) : Array X64Chunk :=
+    (faultDiv faultAccess faultDepth faultInvCall faultSyscall : String)
+    (hasCalls : Bool := true) : Array X64Chunk :=
   match insn with
   | .alu64Reg op dst src =>
     if isDivOp op then
@@ -3804,12 +3824,15 @@ private def emitSbpfInsn (ver : Version) (numSlots : Nat) (pc : Nat) (uid : Stri
       .label retLbl,
       .jmp32 (if nextPc < numSlots then pcLabel nextPc else ".halt_overrun_check")]
   | .exit =>
-    #[.raw (mov64rm rax rsp 0 ++ test64rr rax rax),
-      .jcc32 .e ".halt_ok",
-      .raw (alu64ri32 .add rsp 24 ++ X64Encoder.pop64 rax ++
-            X64Encoder.pop64 rcx ++ mov64mr rdi 80 rcx ++
-            X64Encoder.pop64 rsi ++ X64Encoder.pop64 rbp ++ X64Encoder.pop64 rbx ++ X64Encoder.pop64 r14 ++
-            jmpReg rax)]
+    if !hasCalls then
+      #[.jmp32 ".halt_ok"]
+    else
+      #[.raw (mov64rm rax rsp 0 ++ test64rr rax rax),
+        .jcc32 .e ".halt_ok",
+        .raw (alu64ri32 .add rsp 24 ++ X64Encoder.pop64 rax ++
+              X64Encoder.pop64 rcx ++ mov64mr rdi 80 rcx ++
+              X64Encoder.pop64 rsi ++ X64Encoder.pop64 rbp ++ X64Encoder.pop64 rbx ++ X64Encoder.pop64 r14 ++
+              jmpReg rax)]
 
 /-- Emit a fault-refund trampoline (adds `refund` back to `r15` on fast path before halting). -/
 private def emitFaultTrampoline (lbl : String) (refund : Nat) (haltLbl : String) : Array X64Chunk :=
@@ -3825,7 +3848,15 @@ private def emitFaultTrampoline (lbl : String) (refund : Nat) (haltLbl : String)
 def compileSbpfX64 (prog : VerifiedProgram) : Except String ByteArray := do
   let pcLbl (pc : Nat) : String := s!".pc_{pc}"
   let slowPcLbl (pc : Nat) : String := s!".slow_pc_{pc}"
-  let mut chunks : Array X64Chunk := emitPrologue (pcLbl prog.entryPc)
+  let hasCalls : Bool := prog.insns.any fun o => match o with
+    | some (.callImm _) | some (.callReg _) => true
+    | _ => false
+  let firstIsEntry : Bool :=
+    match prog.blocks[0]? with
+    | some b0 => b0.startPc == prog.entryPc
+    | none    => false
+  let mut chunks : Array X64Chunk := emitPrologue (pcLbl prog.entryPc) firstIsEntry hasCalls
+  let mut coldChunks : Array X64Chunk := #[]
   let mut pcTableLabels : Array (Option String) := Array.replicate prog.numSlots none
   for bIdx in [0:prog.blocks.size] do
     let blk := prog.blocks[bIdx]!
@@ -3853,7 +3884,6 @@ def compileSbpfX64 (prog : VerifiedProgram) : Except String ByteArray := do
     else
       chunks := chunks.push (.raw (test64rr r15 r15))
       chunks := chunks.push (.jcc32 .le ".halt_ooc")
-    let mut trampolines : Array X64Chunk := #[]
     for j in [0:K] do
       let (ipc, insn) := bInsns[j]!
       let refund := K - (j + 1)
@@ -3868,39 +3898,42 @@ def compileSbpfX64 (prog : VerifiedProgram) : Except String ByteArray := do
         match insn with
         | .alu64Reg op _ _ | .alu64Imm op _ _ | .alu32Reg op _ _ | .alu32Imm op _ _ =>
           if isDivOp op || op == .uhmul || op == .shmul || op == .hor64 then
-            trampolines := trampolines ++ emitFaultTrampoline fDiv refund ".halt_div"
+            coldChunks := coldChunks ++ emitFaultTrampoline fDiv refund ".halt_div"
         | .ldx _ _ _ _ | .stx _ _ _ _ | .stImm _ _ _ _ =>
-          trampolines := trampolines ++ emitFaultTrampoline fAcc refund ".halt_access"
+          coldChunks := coldChunks ++ emitFaultTrampoline fAcc refund ".halt_access"
         | .callImm _ =>
-          trampolines := trampolines ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
+          coldChunks := coldChunks ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
         | .callReg _ =>
-          trampolines := trampolines ++ emitFaultTrampoline fInvCall refund ".halt_invalid_call"
-          trampolines := trampolines ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
+          coldChunks := coldChunks ++ emitFaultTrampoline fInvCall refund ".halt_invalid_call"
+          coldChunks := coldChunks ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
         | .callSyscall _ =>
-          trampolines := trampolines ++ emitFaultTrampoline fSys refund ".halt_syscall"
+          coldChunks := coldChunks ++ emitFaultTrampoline fSys refund ".halt_syscall"
         | _ => pure ()
       chunks := chunks ++ emitSbpfInsn prog.version prog.numSlots ipc s!"f_{bIdx}_{j}" insn
-        pcLbl fDiv fAcc fDepth fInvCall fSys
-    -- Fallthrough after block (if not unconditional jump/exit/call):
+        pcLbl fDiv fAcc fDepth fInvCall fSys hasCalls
+    -- Fallthrough after block (elide jump when next hot block starts at `blk.endPc`):
     let needsFallthrough := match bInsns.back? with
       | some (_, .ja _) | some (_, .exit) | some (_, .callImm _) | some (_, .callReg _) | some (_, .callSyscall _) => false
       | _ => true
-    if needsFallthrough then
+    let nextStartsAtEnd : Bool :=
+      match prog.blocks[bIdx + 1]? with
+      | some nb => blk.endPc < prog.numSlots && nb.startPc == blk.endPc
+      | none    => false
+    if needsFallthrough && !nextStartsAtEnd then
       chunks := chunks.push (.jmp32 (if blk.endPc < prog.numSlots then pcLbl blk.endPc else ".halt_overrun_check"))
-    chunks := chunks ++ trampolines
     -- Cold slow path (per-instruction `cu ≤ 0` check + `cu -= 1` for bit-exact mid-block OOC!):
-    chunks := chunks.push (.label slowBlkLbl)
+    coldChunks := coldChunks.push (.label slowBlkLbl)
     for j in [0:K] do
       let (ipc, insn) := bInsns[j]!
-      chunks := chunks.push (.label (slowPcLbl ipc))
-      chunks := chunks.push (.raw (test64rr r15 r15))
-      chunks := chunks.push (.jcc32 .le ".halt_ooc")
-      chunks := chunks.push (.raw (alu64ri32 .sub r15 1))
-      chunks := chunks ++ emitSbpfInsn prog.version prog.numSlots ipc s!"s_{bIdx}_{j}" insn
-        pcLbl ".halt_div" ".halt_access" ".halt_call_depth" ".halt_invalid_call" ".halt_syscall"
+      coldChunks := coldChunks.push (.label (slowPcLbl ipc))
+      coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+      coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
+      coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1))
+      coldChunks := coldChunks ++ emitSbpfInsn prog.version prog.numSlots ipc s!"s_{bIdx}_{j}" insn
+        pcLbl ".halt_div" ".halt_access" ".halt_call_depth" ".halt_invalid_call" ".halt_syscall" hasCalls
     if needsFallthrough then
-      chunks := chunks.push (.jmp32 (if blk.endPc < prog.numSlots then pcLbl blk.endPc else ".halt_overrun_check"))
-  chunks := chunks ++ emitTranslateHelpers prog.version ++ emitEpilogues
+      coldChunks := coldChunks.push (.jmp32 (if blk.endPc < prog.numSlots then pcLbl blk.endPc else ".halt_overrun_check"))
+  chunks := chunks ++ emitEpilogues hasCalls hasCalls ++ coldChunks ++ emitTranslateHelpers prog.version
   chunks := chunks.push (.label ".pc_table")
   chunks := chunks.push (.pcTable pcTableLabels)
   assembleChunks chunks
@@ -3937,16 +3970,19 @@ private def irOpWrittenReg : IrOp → Option Sbpf.Reg
   | .frameBump _ _ _ _        => some 10
   | _                         => none
 
-/-- Emit a `Peephole.FusedBranch` directly on x86-64 without materializing the dead temp! -/
+/-- Emit a `Peephole.FusedBranch` directly on x86-64 without materializing the dead temp!
+    Elides the trailing fallthrough jump when `ft` is the immediately adjacent next block. -/
 private def emitFusedBranch (ver : Version) (numSlots : Nat) (fb : FusedBranch)
-    (pcLabel : Nat → String) (faultDiv : String) : Array X64Chunk :=
+    (pcLabel : Nat → String) (faultDiv : String) (nextStartPc? : Option Nat := none) : Array X64Chunk :=
   let lblOf (pc : Nat) := if pc < numSlots then pcLabel pc else ".halt_overrun_check"
+  let tailOf (ft : Nat) : Array X64Chunk :=
+    if ft < numSlots && nextStartPc? == some ft then #[] else #[.jmp32 (lblOf ft)]
   let emitCmpJump64Reg (cond : JmpCond) (aReg bReg : X64Reg) (tgt ft : Nat) : Array X64Chunk :=
     let cmpBs := match cond with | .set => test64rr aReg bReg | _ => alu64rr .cmp aReg bReg
-    #[.raw cmpBs, .jcc32 (jmpCondToX64 cond) (lblOf tgt), .jmp32 (lblOf ft)]
+    #[.raw cmpBs, .jcc32 (jmpCondToX64 cond) (lblOf tgt)] ++ tailOf ft
   let emitCmpJump64Imm (cond : JmpCond) (aReg : X64Reg) (imm : Int32) (tgt ft : Nat) : Array X64Chunk :=
     let cmpBs := match cond with | .set => test64ri32 aReg imm | _ => alu64ri32 .cmp aReg imm
-    #[.raw cmpBs, .jcc32 (jmpCondToX64 cond) (lblOf tgt), .jmp32 (lblOf ft)]
+    #[.raw cmpBs, .jcc32 (jmpCondToX64 cond) (lblOf tgt)] ++ tailOf ft
   match fb with
   | .movJcc64Imm cond src tgt ft imm =>
     let (prep, r) := if src < 10 then ([], hostRegOf src) else (mov64rm rax rdi 80, rax)
@@ -3961,7 +3997,7 @@ private def emitFusedBranch (ver : Version) (numSlots : Nat) (fb : FusedBranch)
   | .movJcc32Imm cond src tgt ft imm =>
     let (prep, r) := if src < 10 then ([], hostRegOf src) else (mov64rm rax rdi 80, rax)
     let cmpBs := match cond with | .set => test32ri32 r imm.toUInt32 | _ => alu32ri32 .cmp r imm
-    #[.raw (prep ++ cmpBs), .jcc32 (jmpCondToX64 cond) (lblOf tgt), .jmp32 (lblOf ft)]
+    #[.raw (prep ++ cmpBs), .jcc32 (jmpCondToX64 cond) (lblOf tgt)] ++ tailOf ft
   | .movJcc32Reg cond lhs rhs tgt ft =>
     let (prep, lR, rR) :=
       if lhs < 10 && rhs < 10 then ([], hostRegOf lhs, hostRegOf rhs)
@@ -3969,13 +4005,10 @@ private def emitFusedBranch (ver : Version) (numSlots : Nat) (fb : FusedBranch)
       else if rhs < 10 then (mov64rm rax rdi 80, rax, hostRegOf rhs)
       else (mov64rm rax rdi 80, rax, rax)
     let cmpBs := match cond with | .set => test32rr lR rR | _ => alu32rr .cmp lR rR
-    #[.raw (prep ++ cmpBs), .jcc32 (jmpCondToX64 cond) (lblOf tgt), .jmp32 (lblOf ft)]
+    #[.raw (prep ++ cmpBs), .jcc32 (jmpCondToX64 cond) (lblOf tgt)] ++ tailOf ft
   | .aluImmJcc64Imm op lhs aluImm cond tgt ft cmpImm =>
     if isDivOp op then #[.jmp32 faultDiv]
     else
-      -- Compute `evalAlu64 ver op true lhs (sext aluImm)` in `rdx` (Wait: `emitAlu64ImmX64` uses `rax`/`rcx` for mul/uhmul/shmul/hor64,
-      -- so compute into `rdx` for mul/hor64, or save `rax`? Notice `emitAlu64ImmX64` only touches `rax`/`rcx` and writes `d`,
-      -- EXCEPT `uhmul`/`shmul` write `rdx` too! For `rdx` as target, `uhmul`/`shmul` leaves result in `rdx` AND `mul`/`hor64` leaves result in `rdx`!).
       let bs := emitLoadGuest rdx lhs ++ emitAlu64ImmX64 ver op rdx aluImm
       #[.raw bs] ++ emitCmpJump64Imm cond rdx cmpImm tgt ft
   | .aluRegJcc64Imm op lhs rhs cond tgt ft cmpImm =>
@@ -4023,24 +4056,54 @@ private structure ActiveStackWin where
   span     : Nat
   writable : Bool
 
-/-- Emit a single `IrOp` on x86-64 using cached `[rsp + 8]` (`LiveWindow`) and `[rsp + 16]`
-    (`LiveStackWindow`) single-instruction fast paths with exact slow-path fallback! -/
+/-- Tracks whether scratch `rcx` already holds `[rsp+8]` (`.win`) or `[rsp+16]` (`.swin`)
+    to eliminate store-to-load forwarding stalls and redundant stack reloads across hot ops. -/
+private inductive RcxCache where
+  | none
+  | win
+  | swin
+  deriving BEq
+
+/-- Conservative check that `emitSbpfInsn` does not clobber `rcx`. -/
+private def insnPreservesRcx : Insn → Bool
+  | .alu64Reg op dst src =>
+    dst < 10 && src < 10 && !isDivOp op && op != .lsh && op != .rsh && op != .arsh
+  | .alu64Imm op dst _ =>
+    dst < 10 && !isDivOp op && op != .uhmul && op != .shmul
+  | .alu32Reg op dst src =>
+    dst < 10 && src < 10 && !isDivOp op && op != .lsh && op != .rsh && op != .arsh &&
+    op != .uhmul && op != .shmul && op != .hor64
+  | .alu32Imm op dst _ =>
+    dst < 10 && !isDivOp op && op != .uhmul && op != .shmul && op != .hor64
+  | .endian _ dst | .lddw dst _ => dst < 10
+  | _ => false
+
+/-- Emit a single `IrOp` on x86-64 using cached `rcx` / `[rsp + 8]` (`LiveWindow`) and
+    `[rsp + 16]` (`LiveStackWindow`) single-instruction fast paths with out-of-line cold slow-path stubs!
+    Returns `(hotChunks, coldChunks, win', swin', rcxCache')`. -/
 private def emitIrOp (ver : Version) (numSlots : Nat) (pc : Nat) (uid : String) (op : IrOp)
-    (win? : Option ActiveWin) (swin? : Option ActiveStackWin)
+    (win? : Option ActiveWin) (swin? : Option ActiveStackWin) (rcxC : RcxCache)
     (pcLabel : Nat → String)
-    (faultDiv faultAccess faultDepth faultInvCall faultSyscall : String) :
-    Array X64Chunk × Option ActiveWin × Option ActiveStackWin :=
-  let updateWins (w0 : Option ActiveWin) (sw0 : Option ActiveStackWin) :
-      Option ActiveWin × Option ActiveStackWin :=
+    (faultDiv faultAccess faultDepth faultInvCall faultSyscall : String)
+    (hasCalls : Bool := true) (nextStartPc? : Option Nat := none) :
+    Array X64Chunk × Array X64Chunk × Option ActiveWin × Option ActiveStackWin × RcxCache :=
+  let updateWins (w0 : Option ActiveWin) (sw0 : Option ActiveStackWin) (rc0 : RcxCache) :
+      Option ActiveWin × Option ActiveStackWin × RcxCache :=
     match irOpWrittenReg op with
-    | none => (w0, sw0)
+    | none => (w0, sw0, rc0)
     | some d =>
-      let w1 := match w0 with | some aw => if aw.baseReg == d then none else some aw | none => none
+      let killW := match w0 with | some aw => aw.baseReg == d | none => false
+      let w1 := if killW then none else w0
       let sw1 := if d == 10 then none else sw0
-      (w1, sw1)
+      let rc1 :=
+        if killW && rc0 == .win then .none
+        else if d == 10 && rc0 == .swin then .none
+        else rc0
+      (w1, sw1, rc1)
   let emitFastMem (w : MemWidth) (base : Sbpf.Reg) (off : Int16) (isStore : Bool)
-      (aw? : Option ActiveWin)
-      (directEmit : Int32 → List Byte) (slowEmit : Array X64Chunk) : Array X64Chunk :=
+      (aw? : Option ActiveWin) (rcIn : RcxCache)
+      (directEmit : Int32 → List Byte) (slowEmit : Array X64Chunk) :
+      Array X64Chunk × Array X64Chunk × RcxCache :=
     match aw? with
     | some aw =>
       let delta : Int := off.toInt - aw.minOff
@@ -4049,17 +4112,23 @@ private def emitIrOp (ver : Version) (numSlots : Nat) (pc : Nat) (uid : String) 
          -2147483648 ≤ delta && delta ≤ 2147483647 then
         let slowLbl := s!".fm_slow_{uid}"
         let doneLbl := s!".fm_done_{uid}"
-        #[.raw (mov64rm rcx rsp 8 ++ test64rr rcx rcx),
-          .jcc32 .e slowLbl,
-          .raw (directEmit (Int32.ofInt delta)),
-          .jmp32 doneLbl,
-          .label slowLbl] ++ slowEmit ++ #[.label doneLbl]
+        let loadRcx := if rcIn == .win then [] else mov64rm rcx rsp 8
+        let hot : Array X64Chunk :=
+          #[.raw (loadRcx ++ test64rr rcx rcx),
+            .jcc32 .e slowLbl,
+            .raw (directEmit (Int32.ofInt delta)),
+            .label doneLbl]
+        -- On slow path, `[rsp+8] == 0`; clear `rcx = 0` before returning so `rcx == [rsp+8]` on both paths!
+        let cold : Array X64Chunk :=
+          #[.label slowLbl] ++ slowEmit ++ #[.raw (alu32rr .xor rcx rcx), .jmp32 doneLbl]
+        (hot, cold, .win)
       else
-        slowEmit
-    | none => slowEmit
+        (slowEmit, #[], .none)
+    | none => (slowEmit, #[], .none)
   let emitFastStack (w : MemWidth) (off : Int16) (isStore : Bool)
-      (sw? : Option ActiveStackWin)
-      (directEmit : Int32 → List Byte) (slowEmit : Array X64Chunk) : Array X64Chunk :=
+      (sw? : Option ActiveStackWin) (rcIn : RcxCache)
+      (directEmit : Int32 → List Byte) (slowEmit : Array X64Chunk) :
+      Array X64Chunk × Array X64Chunk × RcxCache :=
     match sw? with
     | some sw =>
       let delta : Int := off.toInt - sw.minOff
@@ -4068,62 +4137,68 @@ private def emitIrOp (ver : Version) (numSlots : Nat) (pc : Nat) (uid : String) 
          -2147483648 ≤ delta && delta ≤ 2147483647 then
         let slowLbl := s!".fs_slow_{uid}"
         let doneLbl := s!".fs_done_{uid}"
-        #[.raw (mov64rm rcx rsp 16 ++ test64rr rcx rcx),
-          .jcc32 .e slowLbl,
-          .raw (directEmit (Int32.ofInt delta)),
-          .jmp32 doneLbl,
-          .label slowLbl] ++ slowEmit ++ #[.label doneLbl]
+        let loadRcx := if rcIn == .swin then [] else mov64rm rcx rsp 16
+        let hot : Array X64Chunk :=
+          #[.raw (loadRcx ++ test64rr rcx rcx),
+            .jcc32 .e slowLbl,
+            .raw (directEmit (Int32.ofInt delta)),
+            .label doneLbl]
+        let cold : Array X64Chunk :=
+          #[.label slowLbl] ++ slowEmit ++ #[.raw (alu32rr .xor rcx rcx), .jmp32 doneLbl]
+        (hot, cold, .swin)
       else
-        slowEmit
-    | none => slowEmit
+        (slowEmit, #[], .none)
+    | none => (slowEmit, #[], .none)
   match op with
   | .sbpf insn =>
-    let cs := emitSbpfInsn ver numSlots pc uid insn pcLabel faultDiv faultAccess faultDepth faultInvCall faultSyscall
-    let (w1, sw1) := if insn.isBlockTerminator then (none, none) else updateWins win? swin?
-    (cs, w1, sw1)
+    let cs := emitSbpfInsn ver numSlots pc uid insn pcLabel faultDiv faultAccess faultDepth faultInvCall faultSyscall hasCalls
+    let rcNext := if insnPreservesRcx insn then rcxC else .none
+    let (w1, sw1, rc1) := if insn.isBlockTerminator then (none, none, .none) else updateWins win? swin? rcNext
+    (cs, #[], w1, sw1, rc1)
   | .nop _ =>
     -- Zero machine bytes emitted (CU cost is already folded into per-block metering)!
-    (#[], win?, swin?)
+    (#[], #[], win?, swin?, rcxC)
   | .fusedCmpBranch fb _ =>
-    (emitFusedBranch ver numSlots fb pcLabel faultDiv, none, none)
+    (emitFusedBranch ver numSlots fb pcLabel faultDiv nextStartPc?, #[], none, none, .none)
   | .checkedWindow base minOff span writable body =>
     let missLbl := s!".cw_miss_{uid}"
     let storeLbl := s!".cw_store_{uid}"
     let canFit := -2147483648 ≤ minOff && minOff ≤ 2147483647 && span < 2147483648
-    let setup : Array X64Chunk :=
+    let (setupHot, setupCold) : Array X64Chunk × Array X64Chunk :=
       if canFit then
         let addMin := if minOff == 0 then [] else alu64ri32 .add rax (Int32.ofInt minOff)
-        #[.raw (emitLoadGuest rax base ++ addMin ++ mov32ri rdx span.toUInt32 ++
-                mov64rr rcx rax ++ alu64rr .add rcx rdx),
-          .jcc32 .b missLbl,
-          .call32 (if writable then ".translate_w" else ".translate_r"),
-          .jmp32 storeLbl,
-          .label missLbl,
-          .raw (alu32rr .xor rcx rcx),
-          .label storeLbl,
-          .raw (mov64mr rsp 8 rcx)]
+        (#[.raw (emitLoadGuest rax base ++ addMin ++ mov32ri rdx span.toUInt32 ++
+                 mov64rr rcx rax ++ alu64rr .add rcx rdx),
+           .jcc32 .b missLbl,
+           .call32 (if writable then ".translate_w" else ".translate_r"),
+           .label storeLbl,
+           .raw (mov64mr rsp 8 rcx)],
+         #[.label missLbl,
+           .raw (alu32rr .xor rcx rcx),
+           .jmp32 storeLbl])
       else
-        #[.raw (alu32rr .xor rcx rcx ++ mov64mr rsp 8 rcx)]
+        (#[.raw (alu32rr .xor rcx rcx ++ mov64mr rsp 8 rcx)], #[])
     let aw? := if canFit then some { baseReg := base, minOff, span, writable } else none
-    let bodyCs := match body with
+    let rcAfterSetup := if canFit then RcxCache.win else RcxCache.none
+    let (bodyHot, bodyCold, rcAfterBody) := match body with
       | .load w dst b off =>
-        emitFastMem w b off false aw? (emitDirectLoad w dst rcx) (emitSlowLoad w dst b off faultAccess)
+        emitFastMem w b off false aw? rcAfterSetup (emitDirectLoad w dst rcx) (emitSlowLoad w dst b off faultAccess)
       | .storeReg w b src off =>
-        emitFastMem w b off true aw? (fun d => emitDirectStoreReg w rcx d src) (emitSlowStoreReg w b src off faultAccess)
+        emitFastMem w b off true aw? rcAfterSetup (fun d => emitDirectStoreReg w rcx d src) (emitSlowStoreReg w b src off faultAccess)
       | .storeImm w b off imm =>
-        emitFastMem w b off true aw? (fun d => emitDirectStoreImm w rcx d imm) (emitSlowStoreImm w b off imm faultAccess)
-    let (w1, sw1) := updateWins aw? swin?
-    (setup ++ bodyCs, w1, sw1)
+        emitFastMem w b off true aw? rcAfterSetup (fun d => emitDirectStoreImm w rcx d imm) (emitSlowStoreImm w b off imm faultAccess)
+    let (w1, sw1, rc1) := updateWins aw? swin? rcAfterBody
+    (setupHot ++ bodyHot, setupCold ++ bodyCold, w1, sw1, rc1)
   | .fastMemLoad w dst base off =>
-    let cs := emitFastMem w base off false win? (emitDirectLoad w dst rcx) (emitSlowLoad w dst base off faultAccess)
-    let (w1, sw1) := updateWins win? swin?
-    (cs, w1, sw1)
+    let (hot, cold, rcB) := emitFastMem w base off false win? rcxC (emitDirectLoad w dst rcx) (emitSlowLoad w dst base off faultAccess)
+    let (w1, sw1, rc1) := updateWins win? swin? rcB
+    (hot, cold, w1, sw1, rc1)
   | .fastMemStoreReg w base src off =>
-    let cs := emitFastMem w base off true win? (fun d => emitDirectStoreReg w rcx d src) (emitSlowStoreReg w base src off faultAccess)
-    (cs, win?, swin?)
+    let (hot, cold, rcB) := emitFastMem w base off true win? rcxC (fun d => emitDirectStoreReg w rcx d src) (emitSlowStoreReg w base src off faultAccess)
+    (hot, cold, win?, swin?, rcB)
   | .fastMemStoreImm w base off imm =>
-    let cs := emitFastMem w base off true win? (fun d => emitDirectStoreImm w rcx d imm) (emitSlowStoreImm w base off imm faultAccess)
-    (cs, win?, swin?)
+    let (hot, cold, rcB) := emitFastMem w base off true win? rcxC (fun d => emitDirectStoreImm w rcx d imm) (emitSlowStoreImm w base off imm faultAccess)
+    (hot, cold, win?, swin?, rcB)
   | .frameBump delta minOff span writable =>
     let canFit := -2147483648 ≤ minOff && minOff ≤ 2147483647 && span < 2147483648
     let bumpBs : List Byte :=
@@ -4138,27 +4213,30 @@ private def emitIrOp (ver : Version) (numSlots : Nat) (pc : Nat) (uid : String) 
         #[.raw (bumpBs ++ alu32rr .xor rcx rcx ++ mov64mr rsp 16 rcx)]
     let w1 := match win? with | some aw => if aw.baseReg == 10 then none else some aw | none => none
     let sw1 := if canFit then some { minOff, span, writable } else none
-    (setup, w1, sw1)
+    let rc1 := if canFit then RcxCache.swin else RcxCache.none
+    (setup, #[], w1, sw1, rc1)
   | .fastStackLoad w dst off =>
-    let cs := emitFastStack w off false swin? (emitDirectLoad w dst rcx) (emitSlowLoad w dst 10 off faultAccess)
-    let (w1, sw1) := updateWins win? swin?
-    (cs, w1, sw1)
+    let (hot, cold, rcB) := emitFastStack w off false swin? rcxC (emitDirectLoad w dst rcx) (emitSlowLoad w dst 10 off faultAccess)
+    let (w1, sw1, rc1) := updateWins win? swin? rcB
+    (hot, cold, w1, sw1, rc1)
   | .fastStackStoreReg w src off =>
-    let cs := emitFastStack w off true swin? (fun d => emitDirectStoreReg w rcx d src) (emitSlowStoreReg w 10 src off faultAccess)
-    (cs, win?, swin?)
+    let (hot, cold, rcB) := emitFastStack w off true swin? rcxC (fun d => emitDirectStoreReg w rcx d src) (emitSlowStoreReg w 10 src off faultAccess)
+    (hot, cold, win?, swin?, rcB)
   | .fastStackStoreImm w off imm =>
-    let cs := emitFastStack w off true swin? (fun d => emitDirectStoreImm w rcx d imm) (emitSlowStoreImm w 10 off imm faultAccess)
-    (cs, win?, swin?)
+    let (hot, cold, rcB) := emitFastStack w off true swin? rcxC (fun d => emitDirectStoreImm w rcx d imm) (emitSlowStoreImm w 10 off imm faultAccess)
+    (hot, cold, win?, swin?, rcB)
 
 /-- Compile a universally verified meter-exact `Trjitt.Pass.Ir.IrProg` (output of `optimizeSbpf`)
     to native SysV Linux x86-64 machine code (`void (*)(TrjittNativeCtx *ctx)`, `rdi = ctx`),
-    exploiting `WindowedRce` (`[rsp + 8]` cached host pointer), `DynamicFrame` (`[rsp + 16]` cached
-    stack pointer), and `Peephole` (`nop` elimination & fused compare-and-branch)! -/
+    exploiting `WindowedRce` (`rcx` / `[rsp + 8]` cached host pointer), `DynamicFrame` (`rcx` / `[rsp + 16]`
+    cached stack pointer), `Peephole` (`nop` elimination & fused compare-and-branch), and cold-code splitting! -/
 def compileIrX64 (prog : IrProg) : Except String ByteArray := do
   let pcLbl (pc : Nat) : String := s!".pc_{pc}"
   let slowPcLbl (pc : Nat) : String := s!".slow_pc_{pc}"
   -- Partition `prog.ops` into contiguous IR basic blocks respecting `isLeader` and `fusedCmpBranch` 2-slot jumps.
   let mut irBlocks : Array (Nat × Nat × Array (Nat × IrOp)) := #[]
+  let mut hasCalls : Bool := false
+  let mut usesWin : Bool := false
   let mut cur : Nat := 0
   while cur < prog.numSlots do
     match prog.ops[cur]! with
@@ -4171,6 +4249,12 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
         match prog.ops[cur]! with
         | none => cur := cur + 1
         | some op =>
+          match op with
+          | .sbpf (.callImm _) | .sbpf (.callReg _) => hasCalls := true
+          | .checkedWindow _ _ _ _ _ | .frameBump _ _ _ _
+          | .fastMemLoad _ _ _ _ | .fastMemStoreReg _ _ _ _ | .fastMemStoreImm _ _ _ _
+          | .fastStackLoad _ _ _ | .fastStackStoreReg _ _ _ | .fastStackStoreImm _ _ _ => usesWin := true
+          | _ => pure ()
           ops := ops.push (cur, op)
           let nextCur := cur + irOpSlots op
           cur := nextCur
@@ -4179,10 +4263,20 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
           else if cur < prog.numSlots && prog.isLeader[cur]! then
             stop := true
       irBlocks := irBlocks.push (startPc, cur, ops)
-  let mut chunks : Array X64Chunk := emitPrologue (pcLbl prog.entryPc)
+  let allocHeader : Bool := hasCalls || usesWin
+  let firstIsEntry : Bool :=
+    match irBlocks[0]? with
+    | some (s0, _, _) => s0 == prog.entryPc
+    | none            => false
+  let mut chunks : Array X64Chunk := emitPrologue (pcLbl prog.entryPc) firstIsEntry allocHeader
+  let mut coldChunks : Array X64Chunk := #[]
   let mut pcTableLabels : Array (Option String) := Array.replicate prog.numSlots none
   for bIdx in [0:irBlocks.size] do
     let (startPc, endPc, bOps) := irBlocks[bIdx]!
+    let nextStartPc? : Option Nat :=
+      match irBlocks[bIdx + 1]? with
+      | some (ns, _, _) => some ns
+      | none            => none
     let K : Nat := bOps.foldl (fun acc (_, op) => acc + op.cuCost) 0
     let slowBlkLbl := s!".slow_blk_{bIdx}"
     for j in [0:bOps.size] do
@@ -4199,8 +4293,8 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
       chunks := chunks.push (.jcc32 .le ".halt_ooc")
     let mut win? : Option ActiveWin := none
     let mut swin? : Option ActiveStackWin := none
+    let mut rcxC : RcxCache := .none
     let mut cumCu : Nat := 0
-    let mut trampolines : Array X64Chunk := #[]
     for j in [0:bOps.size] do
       let (ipc, op) := bOps[j]!
       -- On `fusedCmpBranch`, if it ever faulted on step 1, 1 CU was consumed; for all other ops, `op.cuCost` CUs.
@@ -4219,68 +4313,75 @@ def compileIrX64 (prog : IrProg) : Except String ByteArray := do
         | .sbpf (.alu64Reg aop _ _) | .sbpf (.alu64Imm aop _ _)
         | .sbpf (.alu32Reg aop _ _) | .sbpf (.alu32Imm aop _ _) =>
           if isDivOp aop || aop == .uhmul || aop == .shmul || aop == .hor64 then
-            trampolines := trampolines ++ emitFaultTrampoline fDiv refund ".halt_div"
+            coldChunks := coldChunks ++ emitFaultTrampoline fDiv refund ".halt_div"
         | .sbpf (.ldx _ _ _ _) | .sbpf (.stx _ _ _ _) | .sbpf (.stImm _ _ _ _)
         | .checkedWindow _ _ _ _ _ | .fastMemLoad _ _ _ _ | .fastMemStoreReg _ _ _ _
         | .fastMemStoreImm _ _ _ _ | .fastStackLoad _ _ _ | .fastStackStoreReg _ _ _
         | .fastStackStoreImm _ _ _ =>
-          trampolines := trampolines ++ emitFaultTrampoline fAcc refund ".halt_access"
+          coldChunks := coldChunks ++ emitFaultTrampoline fAcc refund ".halt_access"
         | .sbpf (.callImm _) =>
-          trampolines := trampolines ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
+          coldChunks := coldChunks ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
         | .sbpf (.callReg _) =>
-          trampolines := trampolines ++ emitFaultTrampoline fInvCall refund ".halt_invalid_call"
-          trampolines := trampolines ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
+          coldChunks := coldChunks ++ emitFaultTrampoline fInvCall refund ".halt_invalid_call"
+          coldChunks := coldChunks ++ emitFaultTrampoline fDepth refund ".halt_call_depth"
         | .sbpf (.callSyscall _) =>
-          trampolines := trampolines ++ emitFaultTrampoline fSys refund ".halt_syscall"
+          coldChunks := coldChunks ++ emitFaultTrampoline fSys refund ".halt_syscall"
         | .fusedCmpBranch _ _ =>
-          trampolines := trampolines ++ emitFaultTrampoline fDiv refund ".halt_div"
+          coldChunks := coldChunks ++ emitFaultTrampoline fDiv refund ".halt_div"
         | _ => pure ()
-      let (cs, w1, sw1) := emitIrOp prog.version prog.numSlots ipc s!"f_{bIdx}_{j}" op win? swin?
-        pcLbl fDiv fAcc fDepth fInvCall fSys
+      let isLast := j + 1 == bOps.size
+      let (cs, coldOp, w1, sw1, rc1) := emitIrOp prog.version prog.numSlots ipc s!"f_{bIdx}_{j}" op win? swin? rcxC
+        pcLbl fDiv fAcc fDepth fInvCall fSys hasCalls (if isLast then nextStartPc? else none)
       chunks := chunks ++ cs
+      coldChunks := coldChunks ++ coldOp
       win? := w1
       swin? := sw1
+      rcxC := rc1
     let needsFallthrough := match bOps.back? with
       | some (_, .sbpf (.ja _)) | some (_, .sbpf .exit) | some (_, .sbpf (.callImm _))
       | some (_, .sbpf (.callReg _)) | some (_, .sbpf (.callSyscall _))
       | some (_, .fusedCmpBranch _ _) => false
       | _ => true
-    if needsFallthrough then
+    let nextStartsAtEnd : Bool := endPc < prog.numSlots && nextStartPc? == some endPc
+    if needsFallthrough && !nextStartsAtEnd then
       chunks := chunks.push (.jmp32 (if endPc < prog.numSlots then pcLbl endPc else ".halt_overrun_check"))
-    chunks := chunks ++ trampolines
     -- Cold slow path (exact per-op CU checks matching `Ir.stepIr`, including 2-step `fusedCmpBranch` OOC!).
-    chunks := chunks.push (.label slowBlkLbl)
+    coldChunks := coldChunks.push (.label slowBlkLbl)
     let mut sWin? : Option ActiveWin := none
     let mut sSwin? : Option ActiveStackWin := none
+    let mut sExtraCold : Array X64Chunk := #[]
     for j in [0:bOps.size] do
       let (ipc, op) := bOps[j]!
-      chunks := chunks.push (.label (slowPcLbl ipc))
+      coldChunks := coldChunks.push (.label (slowPcLbl ipc))
       match op with
       | .nop cost =>
-        chunks := chunks.push (.raw (test64rr r15 r15))
-        chunks := chunks.push (.jcc32 .le ".halt_ooc")
-        chunks := chunks.push (.raw (alu64ri32 .sub r15 (Int32.ofInt cost)))
+        coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+        coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
+        coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 (Int32.ofInt cost)))
       | .fusedCmpBranch fb _ =>
         -- Exact match with `Ir.stepIr`: deduct 1 CU, check `cu ≤ 0`, deduct 2nd CU, branch!
-        chunks := chunks.push (.raw (test64rr r15 r15))
-        chunks := chunks.push (.jcc32 .le ".halt_ooc")
-        chunks := chunks.push (.raw (alu64ri32 .sub r15 1))
-        chunks := chunks.push (.raw (test64rr r15 r15))
-        chunks := chunks.push (.jcc32 .le ".halt_ooc")
-        chunks := chunks.push (.raw (alu64ri32 .sub r15 1))
-        chunks := chunks ++ emitFusedBranch prog.version prog.numSlots fb pcLbl ".halt_div"
+        coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+        coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
+        coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1))
+        coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+        coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
+        coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1))
+        coldChunks := coldChunks ++ emitFusedBranch prog.version prog.numSlots fb pcLbl ".halt_div" none
         sWin? := none; sSwin? := none
       | _ =>
-        chunks := chunks.push (.raw (test64rr r15 r15))
-        chunks := chunks.push (.jcc32 .le ".halt_ooc")
-        chunks := chunks.push (.raw (alu64ri32 .sub r15 1))
-        let (cs, w1, sw1) := emitIrOp prog.version prog.numSlots ipc s!"s_{bIdx}_{j}" op sWin? sSwin?
-          pcLbl ".halt_div" ".halt_access" ".halt_call_depth" ".halt_invalid_call" ".halt_syscall"
-        chunks := chunks ++ cs
+        coldChunks := coldChunks.push (.raw (test64rr r15 r15))
+        coldChunks := coldChunks.push (.jcc32 .le ".halt_ooc")
+        coldChunks := coldChunks.push (.raw (alu64ri32 .sub r15 1))
+        -- Always reload `[rsp+8/16]` on slow path (`RcxCache.none`) since interior PCs can be call targets.
+        let (cs, c2, w1, sw1, _) := emitIrOp prog.version prog.numSlots ipc s!"s_{bIdx}_{j}" op sWin? sSwin? .none
+          pcLbl ".halt_div" ".halt_access" ".halt_call_depth" ".halt_invalid_call" ".halt_syscall" hasCalls none
+        coldChunks := coldChunks ++ cs
+        sExtraCold := sExtraCold ++ c2
         sWin? := w1; sSwin? := sw1
     if needsFallthrough then
-      chunks := chunks.push (.jmp32 (if endPc < prog.numSlots then pcLbl endPc else ".halt_overrun_check"))
-  chunks := chunks ++ emitTranslateHelpers prog.version ++ emitEpilogues
+      coldChunks := coldChunks.push (.jmp32 (if endPc < prog.numSlots then pcLbl endPc else ".halt_overrun_check"))
+    coldChunks := coldChunks ++ sExtraCold
+  chunks := chunks ++ emitEpilogues hasCalls allocHeader ++ coldChunks ++ emitTranslateHelpers prog.version
   chunks := chunks.push (.label ".pc_table")
   chunks := chunks.push (.pcTable pcTableLabels)
   assembleChunks chunks

@@ -322,8 +322,35 @@ def splTokenScenarios : Array ExecScenario :=
       pure "mint state decoded: authority=Some(0x22..22), supply=0, decimals=6, is_initialized=1, freeze=None"
     else
       throw s!"unexpected mint state tag={tag} authOk={authOk} supply={supply} decimals={decimals} init={init} freeze={freezeTag}"
+  -- Full-path Transfer (tag 3) and MintTo (tag 7) over initialized 165-byte token accounts.
+  -- `Account` = mint(32) | owner(32) | amount u64 @64 | delegate COption(36) | state u8 @108
+  -- | is_native COption<u64>(12) | delegated_amount u64 | close_authority COption(36).
+  let u64le (v : UInt64) : ByteArray := ByteArray.mk ((List.range 8).toArray.map fun i => (v >>> (8 * i).toUInt64).toUInt8)
+  let tokenAcct (mint owner : ByteArray) (amount : UInt64) : ByteArray :=
+    mint ++ owner ++ u64le amount ++ ByteArray.mk (Array.replicate 36 0) ++ ByteArray.mk #[1] ++
+      ByteArray.mk (Array.replicate (12 + 8 + 36) 0)
+  let mintData (auth : ByteArray) (supply : UInt64) : ByteArray :=
+    ByteArray.mk #[1, 0, 0, 0] ++ auth ++ u64le supply ++ ByteArray.mk #[6, 1] ++ ByteArray.mk (Array.replicate 36 0)
+  let mintKey := keyOf 0x11
+  let authKey := keyOf 0x22
+  let systemId := ByteArray.mk (Array.replicate 32 0)
+  let mintAcct : SolanaAccountInput := {
+    key := mintKey, owner := splTokenProgramId, lamports := 1461600, data := mintData authKey 1000000 }
+  let src : SolanaAccountInput := {
+    key := keyOf 0x55, owner := splTokenProgramId, lamports := 2039280, data := tokenAcct mintKey authKey 1000000 }
+  let dst : SolanaAccountInput := {
+    key := keyOf 0x66, owner := splTokenProgramId, lamports := 2039280, data := tokenAcct mintKey (keyOf 0x77) 5 }
+  let auth : SolanaAccountInput := {
+    key := authKey, owner := systemId, lamports := 1000000000, data := ByteArray.empty,
+    isSigner := true, isWritable := false }
+  let (inXfer, _) := serializeSolanaInput splTokenProgramId #[src, dst, auth]
+    (ByteArray.mk #[3] ++ u64le 250000)
+  let (inMintTo, _) := serializeSolanaInput splTokenProgramId #[mintAcct, dst, auth]
+    (ByteArray.mk #[7] ++ u64le 4242)
   #[{ label := "InitializeMint2", input := inInit, check? := some checkMint },
-    { label := "empty-ix", input := inEmpty }]
+    { label := "empty-ix", input := inEmpty },
+    { label := "Transfer", input := inXfer },
+    { label := "MintTo", input := inMintTo }]
 
 /-- Generic scenarios for programs without a known instruction encoding. -/
 def genericScenarios (programId : ByteArray) : Array ExecScenario :=
@@ -471,6 +498,8 @@ structure Opts where
   exec     : Bool := false
   only     : Array String := #[]
   mdPath?  : Option String := none
+  /-- Execute the `optimizeSbpfFull` IR (all verified passes) instead of `optimizeSbpf`. -/
+  full     : Bool := false
 
 def parseOpts (args : List String) : Except String Opts := do
   let rec go (rest : List String) (dir? : Option String) (o : Opts) : Except String Opts := do
@@ -480,6 +509,7 @@ def parseOpts (args : List String) : Except String Opts := do
       | some d => pure { o with dir := d }
       | none => throw "bench-mainnet: missing <dir> argument"
     | "--exec" :: tl => go tl dir? { o with exec := true }
+    | "--full" :: tl => go tl dir? { o with full := true }
     | "--only" :: n :: tl => go tl dir? { o with only := o.only.push n }
     | "--md" :: p :: tl => go tl dir? { o with mdPath? := some p }
     | a :: tl =>
@@ -522,7 +552,7 @@ def runBenchMainnet (args : List String) : IO UInt32 := do
         match verifyProgram loaded.version loaded.text loaded.entryPc with
         | .error _ => pure ()
         | .ok prog =>
-          let optIr := optimizeSbpf prog
+          let optIr := if opts.full then Trjitt.Pass.FullPipeline.optimizeSbpfFull prog else optimizeSbpf prog
           let native? := (hostCompilers arch).map fun (n, cS, cI) => (n, cS prog, cI optIr)
           let (handled, unhandled) := syscallCoverage prog
           let covLine := s!"{e.fileName}: syscalls referenced {handled.length + unhandled.length}, " ++
@@ -560,6 +590,6 @@ def runBenchMainnet (args : List String) : IO UInt32 := do
   return if failed.isEmpty && execFailed.isEmpty then 0 else 1
 
 #trjitt_assert_fast_path benchOne [Trjitt.Pass.Pipeline.optimizeSbpf, Trjitt.Pass.SuperInsn.optimizeSbpfSuper]
-#trjitt_assert_fast_path runBenchMainnet [Trjitt.Pass.Pipeline.optimizeSbpf]
+#trjitt_assert_fast_path runBenchMainnet [Trjitt.Pass.Pipeline.optimizeSbpf, Trjitt.Pass.FullPipeline.optimizeSbpfFull]
 
 end Trjitt.MainnetBench

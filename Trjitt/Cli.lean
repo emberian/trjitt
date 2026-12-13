@@ -427,6 +427,7 @@ def main (args : List String) : IO Unit := do
     IO.println "    --iters <n>         Native timing iterations (default: 10000)"
     IO.println "  trjitt bench-mainnet <dir> [opts]            Parse, verify, optimize & native-compile every *.so in <dir>"
     IO.println "    --exec              Also run live differential execution (interp vs native JIT)"
+    IO.println "    --full              Execute the optimizeSbpfFull IR (all verified passes) in --exec"
     IO.println "    --only <file.so>    Restrict to the named file (repeatable)"
     IO.println "    --md <path>         Also write the markdown report to <path>"
   | cmd :: _ =>

@@ -6,6 +6,7 @@ import Trjitt.Pass.Ir
 import Trjitt.Pass.Pipeline
 import Trjitt.Emit.Arm64
 import Trjitt.Emit.X64
+import Trjitt.FastPath
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)
@@ -18,7 +19,7 @@ drop-in C ABI shared library:
 - `trjitt_cabi_parse_elf`: strict sBPF `v0..v3` ELF64 `.so` parsing & relocation validation
   backed by `Trjitt.Sbpf.parseElf` (`Trjitt.ElfReloc.loadRelocatedElf`).
 - `trjitt_cabi_verify_sbpf`: static sBPF `v0..v3` verifier backed by `Trjitt.Sbpf.verifyProgram`.
-- `trjitt_cabi_compile_code`: verify + universally verified `Trjitt.Pass.Pipeline.optimizeSbpf`
+- `trjitt_cabi_compile_code`: verify + universally verified `Trjitt.Pass.FullPipeline.optimizeSbpfFull`
   + host native codegen (`Emit.Arm64.compileIrArm64` / `Emit.X64.compileIrX64Bytes`).
 - `trjitt_cabi_compile_elf`: full ELF parse + relocation + verify + optimize + native codegen.
 
@@ -154,7 +155,7 @@ def compileIrForArch (arch : UInt32) (optIr : IrProg) : ByteArray :=
 def verifyAndCompileIr (ver : Version) (code : ByteArray) (entryPc : Nat) (arch : UInt32) :
     Except VerifyError ByteArray := do
   let prog ← verifyProgram ver code entryPc
-  let optIr := optimizeSbpf prog
+  let optIr := Trjitt.Pass.FullPipeline.optimizeSbpfFull prog
   return compileIrForArch arch optIr
 
 /-! ## 4. `@[export trjitt_cabi_*]` Lean 4 FFI Entrypoints -/
@@ -206,7 +207,7 @@ def verifySbpfCAbi (code : ByteArray) (sbpfVer : UInt32) : UInt64 :=
     | .ok _    => 0
     | .error e => Int64.toUInt64 (verifyErrorToCode e)
 
-/-- Export 4: Verify, optimize (`optimizeSbpf`), and compile raw sBPF `.text` starting at `startPc`
+/-- Export 4: Verify, optimize (`optimizeSbpfFull`), and compile raw sBPF `.text` starting at `startPc`
     for host architecture `arch` (`1` = ARM64, `2` = x86-64).
     Returns `(statusBits, compiledNativeBytes)`. -/
 @[export trjitt_cabi_compile_code]
@@ -306,9 +307,10 @@ theorem compileCodeCAbi_ok_preserves_semantics
     ∃ ver prog,
       Version.ofFlags sbpfVer = some ver ∧
       verifyProgram ver code startPc.toNat = .ok prog ∧
-      (∀ (sys : SyscallHandler), SyscallWf sys →
-        ∀ (fuel : Nat) (st : VmState), RegsWf st →
-          OutcomeObsEq (runIrFuel (optimizeSbpf prog) sys fuel st) (Sbpf.runFuel prog sys fuel st)) := by
+      (∀ (sys : SyscallHandler), Trjitt.Pass.FullPipeline.FullSyscallWf sys →
+        ∀ (fuel : Nat) (st : VmState), RegsWf st → st.pc = prog.entryPc → st.frames = #[] →
+          OutcomeObsEq (runIrFuel (Trjitt.Pass.FullPipeline.optimizeSbpfFull prog) sys fuel st)
+            (Sbpf.runFuel prog sys fuel st)) := by
   unfold compileCodeCAbi verifyAndCompileIr at hOk
   cases hv : Version.ofFlags sbpfVer with
   | none =>
@@ -321,12 +323,15 @@ theorem compileCodeCAbi_ok_preserves_semantics
       simp only [hp, bind, Except.bind] at hOk
       exact absurd hOk (verifyErrorToCode_ne_zero e)
     | ok prog =>
-      exact ⟨ver, prog, rfl, hp, fun sys hsys fuel st hwf => optimizeSbpf_sound prog hsys fuel st hwf⟩
+      exact ⟨ver, prog, rfl, hp, fun sys hsys fuel st hwf hentry hframes =>
+        Trjitt.Pass.FullPipeline.optimizeSbpfFull_sound prog hsys fuel st hwf hentry hframes⟩
 
 #trjitt_verify_axioms abiVersion_exact
 #trjitt_verify_axioms verifyErrorToCode_ne_zero
 #trjitt_verify_axioms verifyErrorToCode_lt_zero
 #trjitt_verify_axioms verifySbpfCAbi_zero_iff
 #trjitt_verify_axioms compileCodeCAbi_ok_preserves_semantics
+
+#trjitt_assert_fast_path verifyAndCompileIr [Trjitt.Pass.FullPipeline.optimizeSbpfFull]
 
 end Trjitt.CAbiExports

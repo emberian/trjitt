@@ -167,12 +167,17 @@ private theorem markMacroTailsLoop_spec (p : PackedIrProg) :
         dsimp only; split <;> split <;> simp [BitSet.size_set, hsz]
       | _ => exact hsz
 
-private theorem buildMacroProtected_spec (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots)
-    (hm : ∃ kind sp ct ca r0 r1 r2 r3 a0 a1, p.getSlot q = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) :
-    (q + 1 < p.numSlots → (buildMacroProtected p).test (q + 1) = true) ∧
-    (q + 3 < p.numSlots → (buildMacroProtected p).test (q + 3) = true) :=
-  markMacroTailsLoop_spec p p.numSlots 0 (BitSet.empty p.numSlots) q (Nat.zero_le _) (by omega)
-    (BitSet.size_empty p.numSlots) hm
+private def MacroProtectedSpec (p : PackedIrProg) (mprot : BitSet) : Prop :=
+  ∀ q < p.numSlots,
+    (∃ kind sp ct ca r0 r1 r2 r3 a0 a1, p.getSlot q = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) →
+    (q + 1 < p.numSlots → mprot.test (q + 1) = true) ∧
+    (q + 3 < p.numSlots → mprot.test (q + 3) = true)
+
+private theorem buildMacroProtected_spec (p : PackedIrProg) :
+    MacroProtectedSpec p (buildMacroProtected p) :=
+  fun q hq hm =>
+    markMacroTailsLoop_spec p p.numSlots 0 (BitSet.empty p.numSlots) q (Nat.zero_le _) (by omega)
+      (BitSet.size_empty p.numSlots) hm
 
 /-- Every non-call / non-exit step of `stepOpView` reaches a `HasFlowEdge` successor PC. -/
 private theorem stepOpView_hasFlowEdge (p : PackedIrProg) (sys : SyscallHandler)
@@ -414,39 +419,73 @@ private structure RpoAccInv (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : C
       (stepOpView p sys (p.getSlot q) st false = .cont st' → spec.holds p blkOut[b]! st'.vm) ∧
       (∀ e sv, stepOpView p sys (p.getSlot q) st false = .contSpan e st' sv → spec.holds p blkOut[b]! st'.vm)
 
+/-- Zero-runtime-cost erased ghost wrapper: its single computational field has type `α → Prop`,
+    which Lean 4's LCNF compiler erases completely (`0` runtime fields, `0` heap closures,
+    `0` reference-count increments on captured states, preserving `RC=1` in-place `ByteArray` mutation). -/
+private def Ghost (α : Type u) : Type u := { P : α → Prop // ∃ x : α, P = (· = x) }
+
+@[inline] private def Ghost.mk {α : Type u} (x : α) : Ghost α := ⟨(· = x), x, rfl⟩
+
+private noncomputable def Ghost.val {α : Type u} (g : Ghost α) : α := Classical.choose g.2
+
+private theorem Ghost.val_mk {α : Type u} (x : α) : (Ghost.mk x).val = x := by
+  have h := Classical.choose_spec (Ghost.mk x).2
+  have hx : (x = x) = (x = Classical.choose (Ghost.mk x).2) := congrFun h x
+  exact (hx.mp rfl).symm
+
+@[inline] private def Ghost.map {α : Type u} {β : Type v} (f : α → β) (g : Ghost α) : Ghost β :=
+  ⟨fun y => ∃ x, g.1 x ∧ y = f x, by
+    obtain ⟨x, hx⟩ := g.2
+    refine ⟨f x, funext fun y => propext ⟨?_, ?_⟩⟩
+    · rintro ⟨x', hx', rfl⟩; rw [hx] at hx'; subst hx'; rfl
+    · rintro rfl; exact ⟨x, hx.symm ▸ rfl, rfl⟩⟩
+
+private theorem Ghost.val_map {α : Type u} {β : Type v} (f : α → β) (g : Ghost α) :
+    (g.map f).val = f g.val := by
+  have h1 := Classical.choose_spec g.2
+  have h2 := Classical.choose_spec (g.map f).2
+  have hfg : (g.map f).1 (f g.val) := ⟨g.val, h1.symm ▸ rfl, rfl⟩
+  have hfg' : (g.map f).1 (f g.val) = (f g.val = (g.map f).val) := congrFun h2 (f g.val)
+  exact (hfg'.mp hfg).symm
+
 /-- Zero-overhead erased-`Prop` accumulator for `mkRpoDataflowPass` (runtime size = `(prog, blkOut, blkExitPc)`). -/
 private structure RpoAcc (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : CfgSummary)
     (flow : ExactFlow) (mprot : BitSet) where
   prog      : PackedIrProg
   blkOut    : Array spec.State
   blkExitPc : Array UInt32
-  specState : Nat → spec.State
-  inv       : RpoAccInv spec p cfg flow mprot prog blkOut blkExitPc specState
+  specState : Ghost (Nat → spec.State)
+  inv       : RpoAccInv spec p cfg flow mprot prog blkOut blkExitPc specState.val
 
-/-- Strengthen `specState` at a single slot `pc` (provided `specState pc = spec.empty` and
-    every incoming edge `q → pc` proves `spec.holds p newS st'.vm`), preserving `RpoAccInv`! -/
+/-- Strengthen `specState` at a single slot `pc` (provided `specState.val pc = spec.empty` and
+    every incoming edge `q → pc` proves `spec.holds p newS st'.vm`), preserving `RpoAccInv`!
+    Compiles to a zero-op identity (`ret acc`) because `Ghost` is completely erased. -/
 private def rpoSetSpecState {spec : RpoDataflowSpec} {p : PackedIrProg} {cfg : CfgSummary}
     {flow : ExactFlow} {mprot : BitSet}
     (acc : RpoAcc spec p cfg flow mprot) (pc : Nat) (newS : spec.State)
-    (hcurEmpty : acc.specState pc = spec.empty)
+    (hcurEmpty : acc.specState.val pc = spec.empty)
     (hnotBarr : flow.inDegOf pc ≥ 3 → newS = spec.empty)
     (hnotCallReg : flow.hasCallReg = true → p.isLeader pc = true → newS = spec.empty)
     (hinEdges : ∀ q < p.numSlots, HasFlowEdge p q pc →
-      ∀ sys st st', RegsWf st.vm → spec.holds p (acc.specState q) st.vm → st.vm.pc = q →
+      ∀ sys st st', RegsWf st.vm → spec.holds p (acc.specState.val q) st.vm → st.vm.pc = q →
         (stepOpView p sys (p.getSlot q) st false = .cont st' → st'.vm.pc = pc → spec.holds p newS st'.vm) ∧
         (∀ e sv, stepOpView p sys (p.getSlot q) st false = .contSpan e st' sv → st'.vm.pc = pc → spec.holds p newS st'.vm))
     (hnotSelf : ∀ q < p.numSlots, HasFlowEdge p q pc → q ≠ pc)
     (hnotUnwritten : acc.prog.getSlot pc = p.getSlot pc) :
     RpoAcc spec p cfg flow mprot :=
-  let specState' : Nat → spec.State := fun x => if x == pc then newS else acc.specState x
-  have hweaken : ∀ x vm, spec.holds p (specState' x) vm → spec.holds p (acc.specState x) vm := by
+  let specStateG : Ghost (Nat → spec.State) :=
+    acc.specState.map (fun st x => if x == pc then newS else st x)
+  have hval : ∀ x, specStateG.val x = if x == pc then newS else acc.specState.val x := fun x => by
+    dsimp only [specStateG]; rw [Ghost.val_map]
+  have hweaken : ∀ x vm, spec.holds p (specStateG.val x) vm → spec.holds p (acc.specState.val x) vm := by
     intro x vm hx
-    dsimp only [specState'] at hx
+    rw [hval x] at hx
     split at hx
     · rename_i heq; have hxpc := beq_iff_eq.mp heq; subst hxpc
       rw [hcurEmpty]; exact spec.holds_empty p vm
     · exact hx
-  { prog := acc.prog, blkOut := acc.blkOut, blkExitPc := acc.blkExitPc, specState := specState'
+  { acc with
+    specState := specStateG
     inv := {
       hdr := acc.inv.hdr
       emptyEq := acc.inv.emptyEq
@@ -455,13 +494,14 @@ private def rpoSetSpecState {spec : RpoDataflowSpec} {p : PackedIrProg} {cfg : C
         by_cases he : q = pc
         · subst he; exact Or.inl hnotUnwritten
         · have hne : (q == pc) = false := beq_false_of_ne he
-          simpa only [specState', hne, Bool.false_eq_true, ↓reduceIte] using acc.inv.slotRewritten q hq
+          rw [hval q]
+          simpa only [hne, Bool.false_eq_true, ↓reduceIte] using acc.inv.slotRewritten q hq
       barrierEmpty := fun q hq hb => by
-        dsimp only [specState']; split
+        rw [hval q]; split
         · rename_i heq; have := beq_iff_eq.mp heq; subst this; exact hnotBarr hb
         · exact acc.inv.barrierEmpty q hq hb
       callRegEmpty := fun hcr q hq hl => by
-        dsimp only [specState']; split
+        rw [hval q]; split
         · rename_i heq; have := beq_iff_eq.mp heq; subst this; exact hnotCallReg hcr hl
         · exact acc.inv.callRegEmpty hcr q hq hl
       edgePres := fun q hq tgt ht hedge sys st st' hwf hs hpc => by
@@ -469,18 +509,28 @@ private def rpoSetSpecState {spec : RpoDataflowSpec} {p : PackedIrProg} {cfg : C
         by_cases het : tgt = pc
         · subst het
           have hqne := hnotSelf q hq hedge
-          have hqeq : specState' q = acc.specState q := by
-            dsimp only [specState']; rw [beq_false_of_ne hqne]; rfl
-          simp only [specState', beq_self_eq_true, ↓reduceIte]
+          have hqeq : specStateG.val q = acc.specState.val q := by
+            rw [hval q, beq_false_of_ne hqne]; rfl
+          rw [hval tgt]
+          simp only [beq_self_eq_true, ↓reduceIte]
           exact hinEdges q hq hedge sys st st' hwf (hqeq ▸ hs) hpc
         · have hne : (tgt == pc) = false := beq_false_of_ne het
-          simp only [specState', hne, Bool.false_eq_true, ↓reduceIte]
+          rw [hval tgt]
+          simp only [hne, Bool.false_eq_true, ↓reduceIte]
           exact acc.inv.edgePres q hq tgt ht hedge sys st st' hwf hs0 hpc
       exitSound := fun b hb hne => by
         obtain ⟨hbOut, hqLt, hstep⟩ := acc.inv.exitSound b hb hne
         refine ⟨hbOut, hqLt, fun sys st st' hwf hs hpc hni hns hnr hnx => ?_⟩
         exact hstep sys st st' hwf (hweaken _ st.vm hs) hpc hni hns hnr hnx
     } }
+
+private theorem rpoSetSpecState_specState_val {spec : RpoDataflowSpec} {p : PackedIrProg}
+    {cfg : CfgSummary} {flow : ExactFlow} {mprot : BitSet}
+    (acc : RpoAcc spec p cfg flow mprot) (pc : Nat) (newS : spec.State)
+    (h1 h2 h3 h4 h5 h6) (x : Nat) :
+    (rpoSetSpecState acc pc newS h1 h2 h3 h4 h5 h6).specState.val x =
+      if x == pc then newS else acc.specState.val x := by
+  unfold rpoSetSpecState; dsimp only; rw [Ghost.val_map]
 
 private theorem irOpView_beq_refl (op : IrOpView) : (op == op) = true := by
   have hAlu : ∀ x : AluOp, (x == x) = true := fun x => by cases x <;> rfl
@@ -509,11 +559,11 @@ private theorem slotSpan_pos (op : IrOpView) : 0 < op.slotSpan := by
       omega
   | _ => simp [IrOpView.slotSpan]
 
-/-- Rewrite a single unprotected slot `pc` using `spec.rewriteOp p (acc.specState pc) (p.getSlot pc)`. -/
+/-- Rewrite a single unprotected slot `pc` using `spec.rewriteOp p (acc.specState.val pc) (p.getSlot pc)`. -/
 private def rpoRewriteSlot {spec : RpoDataflowSpec} {p : PackedIrProg} {cfg : CfgSummary}
     {flow : ExactFlow} {mprot : BitSet}
     (acc : RpoAcc spec p cfg flow mprot) (pc : Nat) (hlt : 16 * pc + 16 ≤ p.slots.size)
-    (hunprot : mprot.test pc = false) (curS : spec.State) (hseq : acc.specState pc = curS) :
+    (hunprot : mprot.test pc = false) (curS : spec.State) (hseq : acc.specState.val pc = curS) :
     RpoAcc spec p cfg flow mprot :=
   let oldOp := p.getSlot pc
   let newOp := spec.rewriteOp p curS oldOp
@@ -555,7 +605,7 @@ private def rpoRecordExit {spec : RpoDataflowSpec} {p : PackedIrProg} {cfg : Cfg
     (acc : RpoAcc spec p cfg flow mprot) (b exitPc : Nat) (outS : spec.State)
     (hbOut : b < acc.blkOut.size) (hbExit : b < acc.blkExitPc.size)
     (hexitLt : exitPc < p.numSlots) (hexitU32 : exitPc.toUInt32.toNat = exitPc)
-    (hspec : ∀ sys st st', RegsWf st.vm → spec.holds p (acc.specState exitPc) st.vm → st.vm.pc = exitPc →
+    (hspec : ∀ sys st st', RegsWf st.vm → spec.holds p (acc.specState.val exitPc) st.vm → st.vm.pc = exitPc →
       (∀ tgt, p.getSlot exitPc ≠ .callImm tgt) →
       (∀ h, p.getSlot exitPc ≠ .callSyscall h) →
       (∀ r, p.getSlot exitPc ≠ .callReg r) →
@@ -628,21 +678,24 @@ private theorem isSeqTransferOp_spec (p : PackedIrProg) (pc : Nat)
             fun h => (by cases h), by simp [IrOpView.slotSpan]⟩
 
 /-- Sequential interior propagation step extracted so `walkRpoBlockLoop` and `walkRpoBlockLoop_spec`
-    share the exact same `rpoSetSpecState` term without metavariable synthesis ambiguity. -/
+    share the exact same `rpoSetSpecState` term without metavariable synthesis ambiguity.
+    Compiles to a zero-op identity (`ret acc1`) with zero duplicate `transferOp` evaluation. -/
 private def rpoStepSeqAcc {spec : RpoDataflowSpec} {p : PackedIrProg} {cfg : CfgSummary}
     {flow : ExactFlow} {mprot : BitSet}
     (hflow : ExactFlowSound p cfg flow) (acc1 : RpoAcc spec p cfg flow mprot)
-    (cur : Nat) (hcurN : cur < p.numSlots) (curS : spec.State) (hcurEq : acc1.specState cur = curS)
+    (cur : Nat) (hcurN : cur < p.numSlots) (curS nextS : spec.State)
+    (hcurEq : acc1.specState.val cur = curS)
+    (hnextEq : nextS = spec.transferOp p curS (p.getSlot cur))
     (hnextN : cur + (p.getSlot cur).slotSpan < p.numSlots)
     (hseqCond : isSeqTransferOp (p.getSlot cur) = true ∧
       flow.inDegOf (cur + (p.getSlot cur).slotSpan) = 1 ∧
       p.isLeader (cur + (p.getSlot cur).slotSpan) = false)
-    (hnextClean : acc1.specState (cur + (p.getSlot cur).slotSpan) = spec.empty ∧
+    (hnextClean : acc1.specState.val (cur + (p.getSlot cur).slotSpan) = spec.empty ∧
       acc1.prog.getSlot (cur + (p.getSlot cur).slotSpan) = p.getSlot (cur + (p.getSlot cur).slotSpan)) :
     RpoAcc spec p cfg flow mprot :=
   let nextPc := cur + (p.getSlot cur).slotSpan
   have hseqSpec := isSeqTransferOp_spec p cur hseqCond.1
-  rpoSetSpecState acc1 nextPc (spec.transferOp p curS (p.getSlot cur)) hnextClean.1
+  rpoSetSpecState acc1 nextPc nextS hnextClean.1
     (fun hb => by rw [hseqCond.2.1] at hb; exact absurd hb (by decide))
     (fun _ hl => by rw [hseqCond.2.2] at hl; cases hl)
     (fun q hq hedge sys st st' hwf hs hpc => by
@@ -653,6 +706,7 @@ private def rpoStepSeqAcc {spec : RpoDataflowSpec} {p : PackedIrProg} {cfg : Cfg
         (by rw [hpc]; exact hseqSpec.2.1) (by rw [hpc]; exact hseqSpec.2.2.1)
         (by rw [hpc]; exact hseqSpec.2.2.2.1) (by rw [hpc]; exact hseqSpec.2.2.2.2.1)
       rw [hpc] at htr
+      rw [hnextEq]
       exact ⟨fun h _ => htr.1 h, fun e sv h _ => htr.2 e sv h⟩)
     (fun q hq hedge => by
       have hqeq : q = cur := hflow.edgeUnique q hq cur hcurN nextPc hnextN hedge hseqSpec.1 hseqCond.2.1
@@ -666,8 +720,8 @@ private def walkRpoBlockLoop (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : 
     (flow : ExactFlow) (hflow : ExactFlowSound p cfg flow) (mprot : BitSet)
     (hszSlots : p.slots.size = 16 * p.numSlots) (endPc : Nat) (hend : endPc ≤ p.numSlots) :
     ∀ (_fuel cur : Nat) (acc : RpoAcc spec p cfg flow mprot) (curS : spec.State),
-      (cur < endPc → acc.specState cur = curS) →
-      (∀ x, cur < x → x < endPc → acc.specState x = spec.empty ∧ acc.prog.getSlot x = p.getSlot x) →
+      (cur < endPc → acc.specState.val cur = curS) →
+      (∀ x, cur < x → x < endPc → acc.specState.val x = spec.empty ∧ acc.prog.getSlot x = p.getSlot x) →
       RpoAcc spec p cfg flow mprot × Nat × spec.State × Bool
   | 0, cur, acc, curS, _, _ => (acc, cur, curS, false)
   | fuel + 1, cur, acc, curS, hcurS, htailClean =>
@@ -682,7 +736,7 @@ private def walkRpoBlockLoop (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : 
         dsimp only [acc1]; split
         · unfold rpoRewriteSlot; dsimp only; split <;> rfl
         · rfl
-      have htail1 : ∀ x, cur < x → x < endPc → acc1.specState x = spec.empty ∧ acc1.prog.getSlot x = p.getSlot x := by
+      have htail1 : ∀ x, cur < x → x < endPc → acc1.specState.val x = spec.empty ∧ acc1.prog.getSlot x = p.getSlot x := by
         intro x hgt hxe
         refine ⟨by rw [hspec1]; exact (htailClean x hgt hxe).1, ?_⟩
         dsimp only [acc1]; split
@@ -703,14 +757,18 @@ private def walkRpoBlockLoop (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : 
           have hcurLtNext : cur < nextPc := by dsimp only [nextPc, stride]; have := slotSpan_pos op; omega
           have hnextClean := htail1 nextPc hcurLtNext hnextLt
           have hnextN : nextPc < p.numSlots := Nat.lt_of_lt_of_le hnextLt hend
-          let acc2 := rpoStepSeqAcc hflow acc1 cur hcurN curS (by rw [hspec1]; exact hcurS hlt)
-            hnextN hseqCond hnextClean
+          let acc2 := rpoStepSeqAcc hflow acc1 cur hcurN curS nextS (by rw [hspec1]; exact hcurS hlt)
+            rfl hnextN hseqCond hnextClean
           walkRpoBlockLoop spec p cfg flow hflow mprot hszSlots endPc hend fuel nextPc acc2 nextS
-            (fun _ => by dsimp only [acc2, rpoStepSeqAcc, rpoSetSpecState, nextPc, stride, op, nextS]; simp)
+            (fun _ => by
+              dsimp only [acc2, rpoStepSeqAcc]
+              rw [rpoSetSpecState_specState_val]
+              simp [nextPc, stride, op])
             (fun x hgx hxe => by
               have hne : (x == cur + (p.getSlot cur).slotSpan) = false := beq_false_of_ne (by dsimp only [nextPc, stride, op] at hgx; omega)
               refine ⟨?_, (htail1 x (by omega) hxe).2⟩
-              dsimp only [acc2, rpoStepSeqAcc, rpoSetSpecState]
+              dsimp only [acc2, rpoStepSeqAcc]
+              rw [rpoSetSpecState_specState_val]
               simp only [hne, Bool.false_eq_true, ↓reduceIte]
               exact (htail1 x (by omega) hxe).1)
         else
@@ -731,13 +789,13 @@ private theorem walkRpoBlockLoop_spec (spec : RpoDataflowSpec) (p : PackedIrProg
     (flow : ExactFlow) (hflow : ExactFlowSound p cfg flow) (mprot : BitSet)
     (hszSlots : p.slots.size = 16 * p.numSlots) (endPc : Nat) (hend : endPc ≤ p.numSlots) :
     ∀ (fuel cur : Nat) (acc : RpoAcc spec p cfg flow mprot) (curS : spec.State)
-      (hcurS : cur < endPc → acc.specState cur = curS)
-      (htailClean : ∀ x, cur < x → x < endPc → acc.specState x = spec.empty ∧ acc.prog.getSlot x = p.getSlot x),
+      (hcurS : cur < endPc → acc.specState.val cur = curS)
+      (htailClean : ∀ x, cur < x → x < endPc → acc.specState.val x = spec.empty ∧ acc.prog.getSlot x = p.getSlot x),
       let r := walkRpoBlockLoop spec p cfg flow hflow mprot hszSlots endPc hend fuel cur acc curS hcurS htailClean
-      (∀ x, (x < cur ∨ endPc ≤ x) → r.1.specState x = acc.specState x ∧ r.1.prog.getSlot x = acc.prog.getSlot x) ∧
+      (∀ x, (x < cur ∨ endPc ≤ x) → r.1.specState.val x = acc.specState.val x ∧ r.1.prog.getSlot x = acc.prog.getSlot x) ∧
       (r.2.2.2 = true →
         r.2.1 < p.numSlots ∧
-        ∀ sys st st', RegsWf st.vm → spec.holds p (r.1.specState r.2.1) st.vm → st.vm.pc = r.2.1 →
+        ∀ sys st st', RegsWf st.vm → spec.holds p (r.1.specState.val r.2.1) st.vm → st.vm.pc = r.2.1 →
           (∀ tgt, p.getSlot r.2.1 ≠ .callImm tgt) →
           (∀ h, p.getSlot r.2.1 ≠ .callSyscall h) →
           (∀ r', p.getSlot r.2.1 ≠ .callReg r') →
@@ -781,19 +839,21 @@ private theorem walkRpoBlockLoop_spec (spec : RpoDataflowSpec) (p : PackedIrProg
           split
           · rename_i hseqCond
             have hcurLtNext : cur < cur + (p.getSlot cur).slotSpan := by have := slotSpan_pos (p.getSlot cur); omega
-            have hnextClean : acc1.specState (cur + (p.getSlot cur).slotSpan) = spec.empty ∧
+            have hnextClean : acc1.specState.val (cur + (p.getSlot cur).slotSpan) = spec.empty ∧
                 acc1.prog.getSlot (cur + (p.getSlot cur).slotSpan) = p.getSlot (cur + (p.getSlot cur).slotSpan) :=
               ⟨by rw [hspec1]; exact (htailClean _ hcurLtNext hnextLt).1,
                by rw [hget1 _ (by omega)]; exact (htailClean _ hcurLtNext hnextLt).2⟩
             let acc2 := rpoStepSeqAcc hflow acc1 cur (Nat.lt_of_lt_of_le hlt hend) curS
-              (by rw [hspec1]; exact hcurS hlt) (Nat.lt_of_lt_of_le hnextLt hend) hseqCond hnextClean
+              (spec.transferOp p curS (p.getSlot cur))
+              (by rw [hspec1]; exact hcurS hlt) rfl (Nat.lt_of_lt_of_le hnextLt hend) hseqCond hnextClean
             have ih := walkRpoBlockLoop_spec spec p cfg flow hflow mprot hszSlots endPc hend fuel
               (cur + (p.getSlot cur).slotSpan) acc2 (spec.transferOp p curS (p.getSlot cur))
-              (fun _ => by dsimp only [acc2, rpoStepSeqAcc, rpoSetSpecState]; simp)
+              (fun _ => by dsimp only [acc2, rpoStepSeqAcc]; rw [rpoSetSpecState_specState_val]; simp)
               (fun x hgx hxe => by
                 have hne : (x == cur + (p.getSlot cur).slotSpan) = false := beq_false_of_ne (by omega)
                 refine ⟨?_, by dsimp only [acc2, rpoStepSeqAcc, rpoSetSpecState]; rw [hget1 x (by omega)]; exact (htailClean x (by omega) hxe).2⟩
-                dsimp only [acc2, rpoStepSeqAcc, rpoSetSpecState]
+                dsimp only [acc2, rpoStepSeqAcc]
+                rw [rpoSetSpecState_specState_val]
                 simp only [hne, Bool.false_eq_true, ↓reduceIte, hspec1]
                 exact (htailClean x (by omega) hxe).1)
             refine ⟨fun x hx => ?_, ih.2.1, ih.2.2.1.trans hblk1.1, ih.2.2.2.trans hblk1.2⟩
@@ -801,7 +861,8 @@ private theorem walkRpoBlockLoop_spec (spec : RpoDataflowSpec) (p : PackedIrProg
             have h1 := ih.1 x hx2
             have hneN : (x == cur + (p.getSlot cur).slotSpan) = false := beq_false_of_ne (by omega)
             refine ⟨?_, ?_⟩
-            · rw [h1.1]; dsimp only [acc2, rpoStepSeqAcc, rpoSetSpecState]
+            · rw [h1.1]; dsimp only [acc2, rpoStepSeqAcc]
+              rw [rpoSetSpecState_specState_val]
               simp only [hneN, Bool.false_eq_true, ↓reduceIte, hspec1]
             · rw [h1.2]; dsimp only [acc2, rpoStepSeqAcc, rpoSetSpecState]; exact hget1 x (by omega)
           · have hcurLtNext : cur < cur + (p.getSlot cur).slotSpan := by
@@ -839,7 +900,7 @@ private def rpoBlocksLoop (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : Cfg
       vis.bytes.size = (cfg.numBlocks + 7) / 8 →
       (∀ b < cfg.numBlocks, vis.test b = false →
         ∀ x, cfg.blockStart[b]!.toNat ≤ x → x < cfg.blockEnd[b]!.toNat →
-          acc.specState x = spec.empty ∧ acc.prog.getSlot x = p.getSlot x) →
+          acc.specState.val x = spec.empty ∧ acc.prog.getSlot x = p.getSlot x) →
       RpoAcc spec p cfg flow mprot
   | 0, _, acc, _, _, _, _, _ => acc
   | rem + 1, rpoIdx, acc, vis, hbOutSz, hbExitSz, hvisSz, hunvis =>
@@ -854,8 +915,8 @@ private def rpoBlocksLoop (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : Cfg
         -- Compute block-entry abstract state `inS` via `ExactFlow` (`inDeg == 1` or `inDeg == 2` diamond meet)
         let accEntry :
             { t : RpoAcc spec p cfg flow mprot × spec.State //
-              t.1.specState startPc = t.2 ∧
-              (∀ x, x ≠ startPc → t.1.specState x = acc.specState x) ∧
+              t.1.specState.val startPc = t.2 ∧
+              (∀ x, x ≠ startPc → t.1.specState.val x = acc.specState.val x) ∧
               t.1.prog = acc.prog ∧ t.1.blkOut = acc.blkOut ∧ t.1.blkExitPc = acc.blkExitPc } :=
           if hcross : flow.hasCallReg = false ∧ b < 2 ^ 32 ∧ cfg.blockOfPc startPc = b.toUInt32 ∧ b.toUInt32 ≠ noBlockId then
             have hbu : b.toUInt32.toNat = b := by
@@ -890,8 +951,8 @@ private def rpoBlocksLoop (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : Cfg
                       hcross.2.2.1 hcross.2.2.2 (by rw [hbu]; exact hb) (by rw [hbu, hblkWf.1]; exact hb) (by rw [hbu])
                     rw [hbu] at hqeq; omega)
                   (hcleanBlk startPc (Nat.le_refl _) hbw.1).2
-                ⟨(acc', s0), by dsimp only [acc', rpoSetSpecState]; simp,
-                  fun x hne => by dsimp only [acc', rpoSetSpecState]; rw [beq_false_of_ne hne]; rfl, rfl, rfl, rfl⟩
+                ⟨(acc', s0), by dsimp only [acc']; rw [rpoSetSpecState_specState_val]; simp,
+                  fun x hne => by dsimp only [acc']; rw [rpoSetSpecState_specState_val, beq_false_of_ne hne]; rfl, rfl, rfl, rfl⟩
               else
                 ⟨(acc, spec.empty), (hcleanBlk startPc (Nat.le_refl _) hbw.1).1, fun _ _ => rfl, rfl, rfl, rfl⟩
             else if hd2 : flow.inDegOf startPc = 2 then
@@ -935,8 +996,8 @@ private def rpoBlocksLoop (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : Cfg
                       hcross.2.2.1 hcross.2.2.2 (by rw [hbu]; exact hb) (by rw [hbu, hblkWf.1]; exact hb) (by rw [hbu])
                     rw [hbu] at hqor; rcases hqor with hq0 | hq1 <;> omega)
                   (hcleanBlk startPc (Nat.le_refl _) hbw.1).2
-                ⟨(acc', sMeet), by dsimp only [acc', rpoSetSpecState]; simp,
-                  fun x hne => by dsimp only [acc', rpoSetSpecState]; rw [beq_false_of_ne hne]; rfl, rfl, rfl, rfl⟩
+                ⟨(acc', sMeet), by dsimp only [acc']; rw [rpoSetSpecState_specState_val]; simp,
+                  fun x hne => by dsimp only [acc']; rw [rpoSetSpecState_specState_val, beq_false_of_ne hne]; rfl, rfl, rfl, rfl⟩
               else
                 ⟨(acc, spec.empty), (hcleanBlk startPc (Nat.le_refl _) hbw.1).1, fun _ _ => rfl, rfl, rfl, rfl⟩
             else
@@ -989,7 +1050,7 @@ private def rpoBlocksLoop (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : Cfg
             have hdisj' := hdisj b b' hb hb' (Ne.symm hneb)
             have hxout : x < startPc ∨ endPc ≤ x := by omega
             have hax := hWspec.1 x hxout
-            have hrecEq : accFinal.specState x = walkRes.1.specState x ∧ accFinal.prog.getSlot x = walkRes.1.prog.getSlot x := by
+            have hrecEq : accFinal.specState.val x = walkRes.1.specState.val x ∧ accFinal.prog.getSlot x = walkRes.1.prog.getSlot x := by
               dsimp only [accFinal]; split <;> exact ⟨rfl, rfl⟩
             rw [hrecEq.1, hrecEq.2]
             dsimp only [walkRes]
@@ -1206,42 +1267,215 @@ private theorem stepOpView_nonCall_preserves_frames_and_cold (p : PackedIrProg) 
         · exact ⟨(hcw _ _ _ _ 0 fun _ => st.vm).1, fun e sv => (hcw _ _ _ _ e sv).2⟩
       · exact ⟨(hcw _ _ _ _ 0 fun _ => st.vm).1, fun e sv => (hcw _ _ _ _ e sv).2⟩
 
-/-- Run a verified `RpoDataflowSpec` pass over `p`, returning the final `RpoAcc` (erased `Prop` certificate). -/
-private def runRpoAcc (spec : RpoDataflowSpec) (p : PackedIrProg)
-    (hsz : p.slots.size = 16 * p.numSlots) (hsmall : p.numSlots < 2 ^ 32) :
-    let cfg := buildCfgSummary p
-    let flow := buildExactFlow p cfg
-    let mprot := buildMacroProtected p
+/-- Scan one basic block `[cur, endPc)` for outgoing CFG edges `(succ0, succ1, calleeBlk)` only,
+    skipping all `opUseDefMasks`, `genMask`/`killMask`, `predCount`/`singlePred`, and liveness work. -/
+private def scanOneBlockSuccOnly (p : PackedIrProg) (p2b : ByteArray) :
+    Nat → Nat → Nat → UInt32 × UInt32 × UInt32
+  | 0, _, endPc =>
+    let off := 4 * endPc
+    (if off + 4 ≤ p2b.size then readU32LE p2b off else noBlockId, noBlockId, noBlockId)
+  | fuel + 1, cur, endPc =>
+    if cur < endPc then
+      let op := p.getSlot cur
+      let stride := cfgOpStride op
+      let nextPc := cur + stride
+      let lookup (pc : Nat) : UInt32 :=
+        let off := 4 * pc
+        if off + 4 ≤ p2b.size then readU32LE p2b off else noBlockId
+      match op with
+      | .ja off => (lookup (jumpTargetPc cur off), noBlockId, noBlockId)
+      | .jcc64Imm _ _ off _ | .jcc32Imm _ _ off _
+      | .jcc64Reg _ _ _ off | .jcc32Reg _ _ _ off =>
+        let s0 := lookup (jumpTargetPc cur off)
+        let ft := lookup nextPc
+        (s0, if ft == s0 then noBlockId else ft, noBlockId)
+      | .fusedCmpBranch _ _ _ _ _ _ brOff _ _ =>
+        let s0 := lookup (jumpTargetPc (cur + 1) brOff)
+        let ft := lookup nextPc
+        (s0, if ft == s0 then noBlockId else ft, noBlockId)
+      | .macroOp .pubkeyEqBranch _ _ _ _ _ _ _ _ arg1 =>
+        let off := Int16.ofUInt16 arg1.toUInt16
+        let tgt := ((cur : Int) + (stride : Int) + off.toInt).toNat
+        let s0 := lookup tgt
+        let ft := lookup nextPc
+        (s0, if ft == s0 then noBlockId else ft, noBlockId)
+      | .callImm tgt => (lookup nextPc, noBlockId, lookup tgt.toNat)
+      | .callSyscall _ | .callReg _ => (lookup nextPc, noBlockId, noBlockId)
+      | .exit => (noBlockId, noBlockId, noBlockId)
+      | _ => scanOneBlockSuccOnly p p2b fuel nextPc endPc
+    else
+      let off := 4 * endPc
+      (if off + 4 ≤ p2b.size then readU32LE p2b off else noBlockId, noBlockId, noBlockId)
+
+/-- Iterative explicit-stack RPO over `0 .. numBlocks - 1` for `buildFastCfgNoLiveness`. -/
+private def computeRpoOrderFast (numBlocks : Nat) (entryBlk : UInt32)
+    (succ0 succ1 calleeBlk : Array UInt32) : Array UInt32 :=
+  if numBlocks == 0 then #[]
+  else
+    Id.run do
+      let mut vis := BitSet.empty numBlocks
+      let mut post : Array UInt32 := Array.mkEmpty numBlocks
+      let mut stack : Array UInt32 := Array.mkEmpty (min numBlocks 64 + 16)
+      let runRoot (root : Nat) (visIn : BitSet) (postIn stackIn : Array UInt32) :
+          BitSet × Array UInt32 × Array UInt32 := Id.run do
+        if root ≥ numBlocks || visIn.test root then
+          return (visIn, postIn, stackIn)
+        let mut v := visIn.set root
+        let mut po := postIn
+        let mut st := stackIn.push (root.toUInt32 <<< 1)
+        let mut fuel := 2 * numBlocks + 4
+        while !st.isEmpty && fuel > 0 do
+          fuel := fuel - 1
+          let top := st.back!
+          st := st.pop
+          let bid := (top >>> 1).toNat
+          if (top &&& 1) == 1 then
+            po := po.push bid.toUInt32
+          else
+            st := st.push (top ||| 1)
+            let cb := if bid < calleeBlk.size then calleeBlk[bid]! else noBlockId
+            if cb != noBlockId && cb.toNat < numBlocks && !v.test cb.toNat then
+              v := v.set cb.toNat
+              st := st.push (cb <<< 1)
+            let s1 := if bid < succ1.size then succ1[bid]! else noBlockId
+            if s1 != noBlockId && s1.toNat < numBlocks && !v.test s1.toNat then
+              v := v.set s1.toNat
+              st := st.push (s1 <<< 1)
+            let s0 := if bid < succ0.size then succ0[bid]! else noBlockId
+            if s0 != noBlockId && s0.toNat < numBlocks && !v.test s0.toNat then
+              v := v.set s0.toNat
+              st := st.push (s0 <<< 1)
+        return (v, po, st)
+      if entryBlk != noBlockId && entryBlk.toNat < numBlocks then
+        let (v', po', st') := runRoot entryBlk.toNat vis post stack
+        vis := v'; post := po'; stack := st'
+      for b in [0 : numBlocks] do
+        if !vis.test b then
+          let (v', po', st') := runRoot b vis post stack
+          vis := v'; post := po'; stack := st'
+      return post.reverse
+
+/-- Build lightweight `CfgSummary` (block bounds + `pcToBlock` + `rpoOrder` ONLY, skipping all
+    `opUseDefMasks`, `genMask`/`killMask`, `predCount`/`singlePred`, and iterative liveness).
+    Shares `partitionBlocksLoop` definitionally with `buildCfgSummary`, so `blocks_wf` and
+    `blocks_disjoint` transfer by `rfl`! -/
+private def buildFastCfgNoLiveness (p : PackedIrProg) : CfgSummary :=
+  let n := p.numSlots
+  let (starts, ends, p2b) := partitionBlocksLoop p n 0 #[] #[] (zeroByteArray (4 * n))
+  let numBlocks := starts.size
+  let entryBlk : UInt32 :=
+    let off := 4 * p.entryPc
+    if off + 4 ≤ p2b.size then readU32LE p2b off else noBlockId
+  let (succ0, succ1, calleeBlk) := Id.run do
+    let mut s0Arr := Array.replicate numBlocks noBlockId
+    let mut s1Arr := Array.replicate numBlocks noBlockId
+    let mut cbArr := Array.replicate numBlocks noBlockId
+    for b in [0 : numBlocks] do
+      let sp := starts[b]!.toNat
+      let ep := ends[b]!.toNat
+      let (s0, s1, cb) := scanOneBlockSuccOnly p p2b (ep - sp) sp ep
+      s0Arr := s0Arr.set! b s0
+      s1Arr := s1Arr.set! b s1
+      cbArr := cbArr.set! b cb
+    return (s0Arr, s1Arr, cbArr)
+  let rpoOrder := computeRpoOrderFast numBlocks entryBlk succ0 succ1 calleeBlk
+  { numBlocks        := numBlocks
+    blockStart       := starts
+    blockEnd         := ends
+    pcToBlock        := p2b
+    rpoOrder         := rpoOrder
+    predCount        := ByteArray.empty
+    singlePred       := ByteArray.empty
+    liveIn           := ByteArray.empty
+    liveOut          := ByteArray.empty
+    hasInternalCalls := false
+    hasSyscalls      := false
+    hasCallReg       := false }
+
+/-- Partition leader basic-block bounds only (used by standalone `frameAndWindowRcePass` with zero
+    edge scan, zero RPO DFS, and zero liveness fixpoint). -/
+private def buildBlockBoundsOnly (p : PackedIrProg) : CfgSummary :=
+  let n := p.numSlots
+  let (starts, ends, p2b) := partitionBlocksLoop p n 0 #[] #[] (zeroByteArray (4 * n))
+  { numBlocks        := starts.size
+    blockStart       := starts
+    blockEnd         := ends
+    pcToBlock        := p2b
+    rpoOrder         := #[]
+    predCount        := ByteArray.empty
+    singlePred       := ByteArray.empty
+    liveIn           := ByteArray.empty
+    liveOut          := ByteArray.empty
+    hasInternalCalls := false
+    hasSyscalls      := false
+    hasCallReg       := false }
+
+private theorem buildFastCfgNoLiveness_blocks_wf (p : PackedIrProg) (hsmall : p.numSlots < 2 ^ 32) :
+    let cfg := buildFastCfgNoLiveness p
+    cfg.blockStart.size = cfg.numBlocks ∧
+    cfg.blockEnd.size = cfg.numBlocks ∧
+    cfg.pcToBlock.size = 4 * p.numSlots ∧
+    ∀ i, i < cfg.numBlocks →
+      cfg.blockStart[i]!.toNat < cfg.blockEnd[i]!.toNat ∧
+      cfg.blockEnd[i]!.toNat ≤ p.numSlots ∧
+      p.isLeader cfg.blockStart[i]!.toNat = true :=
+  buildCfgSummary_blocks_wf p hsmall
+
+private theorem buildFastCfgNoLiveness_blocks_disjoint (p : PackedIrProg) (hsmall : p.numSlots < 2 ^ 32) :
+    let cfg := buildFastCfgNoLiveness p
+    ∀ b1 b2, b1 < cfg.numBlocks → b2 < cfg.numBlocks → b1 ≠ b2 →
+      cfg.blockEnd[b1]!.toNat ≤ cfg.blockStart[b2]!.toNat ∨
+      cfg.blockEnd[b2]!.toNat ≤ cfg.blockStart[b1]!.toNat :=
+  buildCfgSummary_blocks_disjoint p hsmall
+
+/-- Run a verified `RpoDataflowSpec` pass over `p` reusing pre-computed `(cfg, flow, mprot)`. -/
+private def runRpoAccWith (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : CfgSummary)
+    (flow : ExactFlow) (hflow : ExactFlowSound p cfg flow) (mprot : BitSet)
+    (hsz : p.slots.size = 16 * p.numSlots) (hsmall : p.numSlots < 2 ^ 32)
+    (hblkWf : cfg.blockStart.size = cfg.numBlocks ∧ cfg.blockEnd.size = cfg.numBlocks ∧
+      ∀ b < cfg.numBlocks, cfg.blockStart[b]!.toNat < cfg.blockEnd[b]!.toNat ∧
+        cfg.blockEnd[b]!.toNat ≤ p.numSlots ∧ p.isLeader cfg.blockStart[b]!.toNat = true)
+    (hdisj : ∀ b1 b2, b1 < cfg.numBlocks → b2 < cfg.numBlocks → b1 ≠ b2 →
+      cfg.blockEnd[b1]!.toNat ≤ cfg.blockStart[b2]!.toNat ∨ cfg.blockEnd[b2]!.toNat ≤ cfg.blockStart[b1]!.toNat) :
     RpoAcc spec p cfg flow mprot :=
-  let cfg := buildCfgSummary p
-  let flow := buildExactFlow p cfg
-  let hflow := buildExactFlow_sound p cfg
-  let mprot := buildMacroProtected p
-  let hbw := buildCfgSummary_blocks_wf p hsmall
-  let hdisj := buildCfgSummary_blocks_disjoint p hsmall
   let initAcc : RpoAcc spec p cfg flow mprot := {
     prog := p
     blkOut := Array.replicate cfg.numBlocks spec.empty
     blkExitPc := Array.replicate cfg.numBlocks noBlockId
-    specState := fun _ => spec.empty
+    specState := Ghost.mk (fun _ => spec.empty)
     inv := {
       hdr := ProgHeaderEq.refl p
       emptyEq := fun _ => rfl
       macroTails := fun _ _ => rfl
       slotRewritten := fun _ _ => Or.inl rfl
-      barrierEmpty := fun _ _ _ => rfl
-      callRegEmpty := fun _ _ _ _ => rfl
-      edgePres := fun _ _ _ _ _ _ _ _ _ _ _ => ⟨fun _ _ => spec.holds_empty _ _, fun _ _ _ _ => spec.holds_empty _ _⟩
+      barrierEmpty := fun _ _ _ => by rw [Ghost.val_mk]
+      callRegEmpty := fun _ _ _ _ => by rw [Ghost.val_mk]
+      edgePres := fun _ _ _ _ _ _ _ _ _ _ _ => by
+        rw [Ghost.val_mk]; exact ⟨fun _ _ => spec.holds_empty _ _, fun _ _ _ _ => spec.holds_empty _ _⟩
       exitSound := fun b hb hne => by
         rw [getElem!_pos _ b hb, Array.getElem_replicate] at hne
         exact absurd rfl hne
     }
   }
-  rpoBlocksLoop spec p cfg flow hflow mprot hsz hsmall
-    ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
+  rpoBlocksLoop spec p cfg flow hflow mprot hsz hsmall hblkWf hdisj
     cfg.rpoOrder.size 0 initAcc (BitSet.empty cfg.numBlocks)
     (Array.size_replicate) (Array.size_replicate) (zeroByteArray_size _)
-    (fun _ _ _ _ _ _ => ⟨rfl, rfl⟩)
+    (fun _ _ _ _ _ _ => ⟨by rw [Ghost.val_mk], rfl⟩)
+
+/-- Run a verified `RpoDataflowSpec` pass over `p`, returning the final `RpoAcc` (erased `Prop` certificate). -/
+private def runRpoAcc (spec : RpoDataflowSpec) (p : PackedIrProg)
+    (hsz : p.slots.size = 16 * p.numSlots) (hsmall : p.numSlots < 2 ^ 32) :
+    let cfg := buildFastCfgNoLiveness p
+    let flow := buildExactFlow p cfg
+    let mprot := buildMacroProtected p
+    RpoAcc spec p cfg flow mprot :=
+  let cfg := buildFastCfgNoLiveness p
+  let flow := buildExactFlow p cfg
+  let hflow := buildExactFlow_sound p cfg
+  let mprot := buildMacroProtected p
+  let hbw := buildFastCfgNoLiveness_blocks_wf p hsmall
+  let hdisj := buildFastCfgNoLiveness_blocks_disjoint p hsmall
+  runRpoAccWith spec p cfg flow hflow mprot hsz hsmall ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
 
 /-- Execute a `RpoDataflowSpec` pass on `p : PackedIrProg`. -/
 def runRpoDataflowPass (spec : RpoDataflowSpec) (p : PackedIrProg) : PackedIrProg :=
@@ -1256,34 +1490,25 @@ private theorem runRpoDataflowPass_hdr (spec : RpoDataflowSpec) (p : PackedIrPro
   · exact (runRpoAcc spec p _ _).inv.hdr
   · exact ProgHeaderEq.refl p
 
-/-- **Universal Soundness Compiler for `RpoDataflowSpec` (`mkRpoDataflowPass`):**
-    Produces a zero-validator `VerifiedPackedPass packedSemantics.runFuel` active across every
-    `PackedIrProg` (including `hasCallReg = true` via cold mid-block `rawText` soundness). -/
-def mkRpoDataflowPass (spec : RpoDataflowSpec) : VerifiedPackedPass packedSemantics.runFuel where
-  name       := spec.name
-  run        := runRpoDataflowPass spec
-  entryPc_eq := fun p => (runRpoDataflowPass_hdr spec p).entryPc_eq
-  wf         := fun p hwf => (runRpoDataflowPass_hdr spec p).wf hwf
-  sound      := fun p sys hsys fuel vm hentry => by
-    unfold runRpoDataflowPass
-    split
-    · rename_i hcond
-      let cfg := buildCfgSummary p
-      let flow := buildExactFlow p cfg
-      have hflow := buildExactFlow_sound p cfg
-      let mprot := buildMacroProtected p
-      have hmprot := buildMacroProtected_spec p
-      let acc := runRpoAcc spec p hcond.1 hcond.2
+/-- Universal soundness of any `RpoAcc` certificate with respect to `(cfg, flow, mprot)`. -/
+private theorem rpoAcc_sound (spec : RpoDataflowSpec) (p : PackedIrProg) (cfg : CfgSummary)
+    (flow : ExactFlow) (hflow : ExactFlowSound p cfg flow) (mprot : BitSet)
+    (hmprot : MacroProtectedSpec p mprot) (hsz : p.slots.size = 16 * p.numSlots)
+    (acc : RpoAcc spec p cfg flow mprot)
+    (sys : SyscallHandler) (hsys : SyscallPcWf sys) (fuel : Nat) (vm : VmState)
+    (hentry : EntryState p vm) :
+    OutcomeObsEq (packedSemantics.runFuel acc.prog sys fuel vm)
+                 (packedSemantics.runFuel p sys fuel vm) := by
       let p' := acc.prog
       have hinv := acc.inv
       let R : PackedIrState → PackedIrState → Prop := fun st1 st2 =>
         st1 = st2 ∧
         RegsWf st2.vm ∧
         (st2.coldMidBlock = false → st2.vm.pc < p.numSlots →
-          spec.holds p (acc.specState st2.vm.pc) st2.vm) ∧
+          spec.holds p (acc.specState.val st2.vm.pc) st2.vm) ∧
         (st2.coldMidBlock = true → flow.hasCallReg = true) ∧
         (∀ i, i < st2.vm.frames.size → st2.vm.frames[i]!.returnPc < p.numSlots →
-          acc.specState st2.vm.frames[i]!.returnPc = spec.empty)
+          acc.specState.val st2.vm.frames[i]!.returnPc = spec.empty)
       apply runFuel_obsEq_of_stepRel R (fun _ _ h => congrArg PackedIrState.vm h.1)
       · intro st st2 ⟨hstEq, hregs, hholds, hcrImp, hframes⟩
         subst hstEq
@@ -1357,7 +1582,7 @@ def mkRpoDataflowPass (spec : RpoDataflowSpec) : VerifiedPackedPass packedSemant
             · -- Normal fast-path execution (`coldMidBlock := false`)
               rename_i hnotCold
               let st0 : PackedIrState := { st with coldMidBlock := false }
-              have hholds0 : spec.holds p (acc.specState st.vm.pc) st.vm := by
+              have hholds0 : spec.holds p (acc.specState.val st.vm.pc) st.vm := by
                 cases hc : st.coldMidBlock with
                 | false => exact hholds hc hpcLt
                 | true =>
@@ -1376,7 +1601,7 @@ def mkRpoDataflowPass (spec : RpoDataflowSpec) : VerifiedPackedPass packedSemant
                   · exact hinv.macroTails q (hq hltq)
                   · unfold PackedIrProg.getSlot PackedIrProg.getSlotRaw
                     rw [hinv.hdr.slotsSz_eq]
-                    have hge : ¬ (16 * q + 16 ≤ p.slots.size) := by rw [hcond.1]; omega
+                    have hge : ¬ (16 * q + 16 ≤ p.slots.size) := by rw [hsz]; omega
                     simp [hge]
                 exact ⟨hslot _ hmp.1, hslot _ hmp.2⟩
               have hstepEq : stepOpView p' sys (p'.getSlot st.vm.pc) st0 false =
@@ -1386,7 +1611,7 @@ def mkRpoDataflowPass (spec : RpoDataflowSpec) : VerifiedPackedPass packedSemant
                   exact stepOpView_congr_prog p' p sys (p.getSlot st.vm.pc) st0 false
                     hinv.hdr hinv.emptyEq hmacroProt
                 · rw [hrew]
-                  exact spec.rewrite_step p' p sys (acc.specState st.vm.pc) st0
+                  exact spec.rewrite_step p' p sys (acc.specState.val st.vm.pc) st0
                     hinv.hdr hinv.emptyEq hmacroProt hregs hholds0
               rw [hstepEq]
               have hregStep := fun st' => stepOpView_preserves_regsWf p sys hsys (p.getSlot st.vm.pc) (st := st0) (st' := st') false hregs
@@ -1548,22 +1773,114 @@ def mkRpoDataflowPass (spec : RpoDataflowSpec) : VerifiedPackedPass packedSemant
           rw [hinv.barrierEmpty p.entryPc hlt (hflow.entryBarr hlt)]
           exact spec.holds_empty p vm
         · rw [hentry.frames] at hi; simp at hi
+
+/-- **Universal Soundness Compiler for `RpoDataflowSpec` (`mkRpoDataflowPass`):**
+    Produces a zero-validator `VerifiedPackedPass packedSemantics.runFuel` active across every
+    `PackedIrProg` (including `hasCallReg = true` via cold mid-block `rawText` soundness). -/
+def mkRpoDataflowPass (spec : RpoDataflowSpec) : VerifiedPackedPass packedSemantics.runFuel where
+  name       := spec.name
+  run        := runRpoDataflowPass spec
+  entryPc_eq := fun p => (runRpoDataflowPass_hdr spec p).entryPc_eq
+  wf         := fun p hwf => (runRpoDataflowPass_hdr spec p).wf hwf
+  sound      := fun p sys hsys fuel vm hentry => by
+    unfold runRpoDataflowPass
+    split
+    · rename_i hcond
+      exact rpoAcc_sound spec p (buildFastCfgNoLiveness p) (buildExactFlow p (buildFastCfgNoLiveness p))
+        (buildExactFlow_sound p (buildFastCfgNoLiveness p)) (buildMacroProtected p)
+        (buildMacroProtected_spec p) hcond.1 (runRpoAcc spec p hcond.1 hcond.2) sys hsys fuel vm hentry
     · exact OutcomeObsEq.refl _
 
 theorem mkRpoDataflowPass_numSlots_eq (spec : RpoDataflowSpec) (p : PackedIrProg) :
     ((mkRpoDataflowPass spec).run p).numSlots = p.numSlots :=
   (runRpoDataflowPass_hdr spec p).numSlots_eq
 
-/-! ## 3. Pass 1: `affineOriginsPass` (88-Byte Unboxed `OriginTable`, Cross-Block RPO + Diamond Meet) -/
+/-! ## 3. Pass 1: `affineOriginsPass` (92-Byte Unboxed `OriginTable` with O(1) Active-Mask Clear, Cross-Block RPO + Diamond Meet) -/
 
-/-- Unboxed 88-byte (`11 × UInt64`) affine origin table in a flat `ByteArray`.
-    Word `r ∈ [0, 10]` stores `0` for none, or `delta.toUInt32.toUInt64 ||| ((root + 1).toUInt64 <<< 32)`. -/
+@[inline] private def maskBit32 (i : Nat) : UInt32 :=
+  (1 : UInt32) <<< i.toUInt32
+
+private theorem maskBit32_getLsbD (i k : Nat) (hi : i < 32) (hk : k < 32) :
+    (maskBit32 i).toBitVec.getLsbD k = decide (k = i) := by
+  unfold maskBit32
+  rw [UInt32.toBitVec_shiftLeft]
+  have hi32 : (i.toUInt32.toBitVec % 32#32).toNat = i := by
+    rw [BitVec.toNat_umod]
+    change (i % 2 ^ 32) % 32 = i
+    have : i % 2 ^ 32 = i := Nat.mod_eq_of_lt (by omega)
+    rw [this]; exact Nat.mod_eq_of_lt hi
+  change ((1 : UInt32).toBitVec <<< (i.toUInt32.toBitVec % 32#32).toNat).getLsbD k = decide (k = i)
+  rw [hi32, BitVec.getLsbD_shiftLeft]
+  by_cases hlt : k < i
+  · simp [hk, hlt, show k ≠ i by omega]
+  · by_cases heq : k = i
+    · subst heq; simp [hk]
+    · simp [hk, hlt, heq]; omega
+
+private theorem maskBit32_and_bne_zero_iff (m : UInt32) (i : Nat) (hi : i < 32) :
+    ((m &&& maskBit32 i) != 0) = m.toBitVec.getLsbD i := by
+  cases hb : m.toBitVec.getLsbD i with
+  | false =>
+    have h0 : m &&& maskBit32 i = 0 := by
+      apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro k hk
+      rw [UInt32.toBitVec_and, BitVec.getLsbD_and, maskBit32_getLsbD i k hi hk]
+      by_cases he : k = i
+      · subst he; simp [hb]
+      · simp [he]
+    rw [h0]; rfl
+  | true =>
+    have hne : m &&& maskBit32 i ≠ 0 := fun h0 => by
+      have hg := congrArg (fun x : UInt32 => x.toBitVec.getLsbD i) h0
+      rw [UInt32.toBitVec_and, BitVec.getLsbD_and, maskBit32_getLsbD i i hi hi, hb] at hg
+      simp at hg
+    simp [bne_iff_ne, hne]
+
+private theorem maskBit32_set_self (m : UInt32) (i : Nat) (hi : i < 32) :
+    (((m ||| maskBit32 i) &&& maskBit32 i) != 0) = true := by
+  rw [maskBit32_and_bne_zero_iff _ i hi, UInt32.toBitVec_or, BitVec.getLsbD_or,
+      maskBit32_getLsbD i i hi hi]
+  simp
+
+private theorem maskBit32_clear_self (m : UInt32) (i : Nat) (hi : i < 32) :
+    (((m &&& ~~~maskBit32 i) &&& maskBit32 i) != 0) = false := by
+  have hnot : (~~~maskBit32 i).toBitVec = ~~~(maskBit32 i).toBitVec := rfl
+  rw [maskBit32_and_bne_zero_iff _ i hi, UInt32.toBitVec_and, BitVec.getLsbD_and,
+      hnot, BitVec.getLsbD_not, maskBit32_getLsbD i i hi hi]
+  simp
+
+private theorem maskBit32_set_ne (m : UInt32) (i j : Nat) (hi : i < 32) (hj : j < 32) (hne : i ≠ j) :
+    (((m ||| maskBit32 i) &&& maskBit32 j) != 0) = ((m &&& maskBit32 j) != 0) := by
+  rw [maskBit32_and_bne_zero_iff _ j hj, maskBit32_and_bne_zero_iff _ j hj,
+      UInt32.toBitVec_or, BitVec.getLsbD_or, maskBit32_getLsbD i j hi hj]
+  simp [Ne.symm hne]
+
+private theorem maskBit32_clear_ne (m : UInt32) (i j : Nat) (hi : i < 32) (hj : j < 32) (hne : i ≠ j) :
+    (((m &&& ~~~maskBit32 i) &&& maskBit32 j) != 0) = ((m &&& maskBit32 j) != 0) := by
+  have hnot : (~~~maskBit32 i).toBitVec = ~~~(maskBit32 i).toBitVec := rfl
+  rw [maskBit32_and_bne_zero_iff _ j hj, maskBit32_and_bne_zero_iff _ j hj,
+      UInt32.toBitVec_and, BitVec.getLsbD_and, hnot, BitVec.getLsbD_not,
+      maskBit32_getLsbD i j hi hj]
+  simp [Ne.symm hne, hj]
+
+private theorem readU32LE_writeU64LE_disjoint (buf : ByteArray) (off8 off4 : Nat) (v : UInt64)
+    (hdisj : off8 + 8 ≤ off4 ∨ off4 + 4 ≤ off8) :
+    readU32LE (writeU64LE buf off8 v) off4 = readU32LE buf off4 := by
+  unfold writeU64LE readU32LE
+  have h8 : MemWidth.b8.bytes.toNat = 8 := rfl
+  repeat rw [writeBytesLE_get!_out buf off8 _ .b8 v (by omega)]
+
+/-- Unboxed 92-byte (`11 × UInt64` + 4B `UInt32` active bitmask at byte 88) affine origin table.
+    Word `r ∈ [0, 10]` stores `0` for none (or mask bit `r = 0`), or
+    `delta.toUInt32.toUInt64 ||| ((root + 1).toUInt64 <<< 32)`. Clearing & empty-skip are O(1)! -/
 abbrev OriginTable := ByteArray
 
-private def emptyOriginTable : OriginTable := zeroByteArray 88
+private def emptyOriginTable : OriginTable := zeroByteArray 92
 
 @[inline] private def originWord (t : OriginTable) (r : Nat) : UInt64 :=
-  if r < 11 && 8 * r + 8 ≤ t.size then readU64LE t (8 * r) else 0
+  if r < 11 && (92 ≤ t.size && ((readU32LE t 88 &&& maskBit32 r) != 0)) then readU64LE t (8 * r) else 0
+
+@[inline] private def originClear (t : OriginTable) : OriginTable :=
+  if 92 ≤ t.size then (if readU32LE t 88 == 0 then t else writeU32LE t 88 0) else emptyOriginTable
 
 @[inline] private def originValid (w : UInt64) : Bool :=
   let tag := (w >>> 32).toUInt8
@@ -1579,43 +1896,124 @@ private def emptyOriginTable : OriginTable := zeroByteArray 88
   delta.toUInt32.toUInt64 ||| ((root + 1).toUInt64 <<< 32)
 
 @[inline] private def originSet (t : OriginTable) (r : Nat) (w : UInt64) : OriginTable :=
-  if r < 11 && 8 * r + 8 ≤ t.size then writeU64LE t (8 * r) w else t
+  if r < 11 && 92 ≤ t.size then
+    let m := readU32LE t 88
+    if w == 0 then
+      if (m &&& maskBit32 r) == 0 then t
+      else writeU32LE t 88 (m &&& ~~~maskBit32 r)
+    else
+      writeU32LE (writeU64LE t (8 * r) w) 88 (m ||| maskBit32 r)
+  else t
 
 private theorem originSet_size (t : OriginTable) (r : Nat) (w : UInt64) :
     (originSet t r w).size = t.size := by
   unfold originSet; split
-  · exact writeU64LE_size _ _ _
+  · dsimp only; split
+    · split
+      · rfl
+      · exact writeU32LE_size _ _ _
+    · rw [writeU32LE_size, writeU64LE_size]
   · rfl
+
+private theorem originClear_size (t : OriginTable) : 92 ≤ (originClear t).size := by
+  unfold originClear; split
+  · split
+    · assumption
+    · rw [writeU32LE_size]; assumption
+  · unfold emptyOriginTable; rw [zeroByteArray_size]; omega
 
 private theorem originWord_empty (r : Nat) : originWord emptyOriginTable r = 0 := by
   unfold originWord emptyOriginTable
-  split
-  · exact readU64LE_zeroByteArray 88 (8 * r)
-  · rfl
+  rw [readU32LE_zeroByteArray 92 88]
+  have hz : ((0 : UInt32) &&& maskBit32 r) = 0 := by apply UInt32.eq_of_toBitVec_eq; simp
+  simp [hz]
+
+private theorem originWord_mask_zero (t : OriginTable) (hm : readU32LE t 88 = 0) (r : Nat) :
+    originWord t r = 0 := by
+  unfold originWord; rw [hm]
+  have hz : ((0 : UInt32) &&& maskBit32 r) = 0 := by apply UInt32.eq_of_toBitVec_eq; simp
+  simp [hz]
+
+private theorem originWord_clear (t : OriginTable) (r : Nat) :
+    originWord (originClear t) r = 0 := by
+  unfold originClear; split
+  · rename_i hsz
+    split
+    · rename_i hz; exact originWord_mask_zero t (beq_iff_eq.mp hz) r
+    · exact originWord_mask_zero _ (readU32LE_writeU32LE_self t 88 0 (by omega)) r
+  · exact originWord_empty r
 
 private theorem originValid_zero : originValid 0 = false := by decide
 
 private theorem originWord_set_self (t : OriginTable) (r : Nat) (w : UInt64)
-    (hr : r < 11) (hsz : 88 ≤ t.size) :
+    (hr : r < 11) (hsz : 92 ≤ t.size) :
     originWord (originSet t r w) r = w := by
-  have hcond : (r < 11 && 8 * r + 8 ≤ t.size) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨hr, by omega⟩
-  have hcond' : (r < 11 && 8 * r + 8 ≤ (writeU64LE t (8 * r) w).size) = true := by
-    rw [writeU64LE_size]; exact hcond
-  unfold originWord originSet
-  simp only [hcond, ↓reduceIte, hcond']
-  exact readU64LE_writeU64LE_self t (8 * r) w (by omega)
+  have hcond : (r < 11 && 92 ≤ t.size) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨hr, hsz⟩
+  unfold originSet; simp only [hcond, ↓reduceIte]
+  by_cases hw0 : (w == 0) = true
+  · have hwEq : w = 0 := beq_iff_eq.mp hw0
+    subst hwEq
+    simp only [hw0, ↓reduceIte]
+    by_cases hm0 : ((readU32LE t 88 &&& maskBit32 r) == 0) = true
+    · simp only [hm0, ↓reduceIte]
+      unfold originWord
+      have hbf : ((readU32LE t 88 &&& maskBit32 r) != 0) = false := by simp [bne, hm0]
+      simp [hbf]
+    · simp only [hm0, Bool.false_eq_true, ↓reduceIte]
+      unfold originWord
+      rw [readU32LE_writeU32LE_self t 88 _ (by omega), maskBit32_clear_self _ r (by omega)]
+      simp
+  · simp only [hw0, Bool.false_eq_true, ↓reduceIte]
+    unfold originWord
+    have hsz1 : 92 ≤ (writeU32LE (writeU64LE t (8 * r) w) 88 (readU32LE t 88 ||| maskBit32 r)).size := by
+      rw [writeU32LE_size, writeU64LE_size]; exact hsz
+    have hm1 : readU32LE (writeU32LE (writeU64LE t (8 * r) w) 88 (readU32LE t 88 ||| maskBit32 r)) 88 =
+        readU32LE t 88 ||| maskBit32 r :=
+      readU32LE_writeU32LE_self _ 88 _ (by rw [writeU64LE_size]; omega)
+    rw [hm1, maskBit32_set_self _ r (by omega)]
+    simp only [hr, hsz1, decide_true, Bool.and_self, ↓reduceIte]
+    unfold writeU32LE
+    rw [readU64LE_writeBytesLE_disjoint _ 88 (8 * r) .b4 _ (by have : MemWidth.b4.bytes.toNat = 4 := rfl; omega)]
+    exact readU64LE_writeU64LE_self t (8 * r) w (by omega)
 
 private theorem originWord_set_ne (t : OriginTable) (r1 r2 : Nat) (w : UInt64) (hne : r1 ≠ r2) :
     originWord (originSet t r1 w) r2 = originWord t r2 := by
-  unfold originSet originWord
-  split
-  · rw [writeU64LE_size]
-    split
-    · exact readU64LE_writeBytesLE_disjoint t (8 * r1) (8 * r2) .b8 w (by
-        have h8 : MemWidth.b8.bytes.toNat = 8 := rfl; omega)
-    · rfl
-  · rfl
+  unfold originSet
+  by_cases hcond : (r1 < 11 && 92 ≤ t.size) = true
+  · simp only [hcond, ↓reduceIte]
+    have hc := (Bool.and_eq_true _ _).mp hcond
+    have hr1 : r1 < 11 := decide_eq_true_eq.mp hc.1
+    have hsz : 92 ≤ t.size := decide_eq_true_eq.mp hc.2
+    by_cases hw0 : (w == 0) = true
+    · simp only [hw0, ↓reduceIte]
+      by_cases hm0 : ((readU32LE t 88 &&& maskBit32 r1) == 0) = true
+      · simp only [hm0, ↓reduceIte]
+      · simp only [hm0, Bool.false_eq_true, ↓reduceIte]
+        unfold originWord
+        by_cases hr2 : r2 < 11
+        · rw [writeU32LE_size, readU32LE_writeU32LE_self t 88 _ (by omega),
+              maskBit32_clear_ne _ r1 r2 (by omega) (by omega) hne]
+          simp only [hr2, hsz, decide_true, Bool.true_and]
+          split
+          · unfold writeU32LE
+            exact readU64LE_writeBytesLE_disjoint t 88 (8 * r2) .b4 _ (by have : MemWidth.b4.bytes.toNat = 4 := rfl; omega)
+          · rfl
+        · simp [hr2]
+    · simp only [hw0, Bool.false_eq_true, ↓reduceIte]
+      unfold originWord
+      by_cases hr2 : r2 < 11
+      · rw [writeU32LE_size, writeU64LE_size,
+            readU32LE_writeU32LE_self _ 88 _ (by rw [writeU64LE_size]; omega),
+            maskBit32_set_ne _ r1 r2 (by omega) (by omega) hne]
+        simp only [hr2, hsz, decide_true, Bool.true_and]
+        split
+        · unfold writeU32LE
+          rw [readU64LE_writeBytesLE_disjoint _ 88 (8 * r2) .b4 _ (by have : MemWidth.b4.bytes.toNat = 4 := rfl; omega)]
+          exact readU64LE_writeBytesLE_disjoint t (8 * r1) (8 * r2) .b8 w (by have : MemWidth.b8.bytes.toNat = 8 := rfl; omega)
+        · rfl
+      · simp [hr2]
+  · simp only [hcond, Bool.false_eq_true, ↓reduceIte]
 
 private theorem uint8_ofNat_toNat (x : UInt8) : x.toNat.toUInt8 = x := by
   apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
@@ -1712,7 +2110,7 @@ private def originKillLoop (dst : Reg) : Nat → OriginTable → OriginTable
     originKillLoop dst k t'
 
 @[inline] private def originKillReg (t : OriginTable) (dst : Reg) : OriginTable :=
-  originKillLoop dst 11 t
+  if 92 ≤ t.size && readU32LE t 88 == 0 then t else originKillLoop dst 11 t
 
 private theorem originKillLoop_size (dst : Reg) :
     ∀ k t, (originKillLoop dst k t).size = t.size
@@ -1725,7 +2123,7 @@ private theorem originKillLoop_size (dst : Reg) :
     · rfl
 
 private theorem originKillLoop_word (dst : Reg) :
-    ∀ k t r, r < 11 → 88 ≤ t.size →
+    ∀ k t r, r < 11 → 92 ≤ t.size →
       let w' := originWord (originKillLoop dst k t) r
       if r < k then
         if r = dst.toNat ∨ (originValid (originWord t r) = true ∧ originRoot (originWord t r) = dst)
@@ -1737,7 +2135,7 @@ private theorem originKillLoop_word (dst : Reg) :
     dsimp only
     let cond := (k == dst.toNat || (originValid (originWord t k) && originRoot (originWord t k) == dst))
     let t1 := if cond then originSet t k 0 else t
-    have hsz1 : 88 ≤ t1.size := by
+    have hsz1 : 92 ≤ t1.size := by
       dsimp only [t1]; split
       · rw [originSet_size]; exact hsz
       · exact hsz
@@ -1786,10 +2184,13 @@ private def originMeetLoop (t1 t2 : OriginTable) : Nat → OriginTable → Origi
     originMeetLoop t1 t2 k acc'
 
 private def originMeet (t1 t2 : OriginTable) : OriginTable :=
-  originMeetLoop t1 t2 11 emptyOriginTable
+  if 92 ≤ t1.size && 92 ≤ t2.size && (readU32LE t1 88 &&& readU32LE t2 88) == 0 then
+    emptyOriginTable
+  else
+    originMeetLoop t1 t2 11 emptyOriginTable
 
 private theorem originMeetLoop_word (t1 t2 : OriginTable) :
-    ∀ k acc r, r < 11 → 88 ≤ acc.size →
+    ∀ k acc r, r < 11 → 92 ≤ acc.size →
       (r < k → originWord (originMeetLoop t1 t2 k acc) r =
         if originWord t1 r = originWord t2 r then originWord t1 r else originWord acc r) ∧
       (k ≤ r → originWord (originMeetLoop t1 t2 k acc) r = originWord acc r)
@@ -1797,7 +2198,7 @@ private theorem originMeetLoop_word (t1 t2 : OriginTable) :
   | k + 1, acc, r, hr, hsz => by
     unfold originMeetLoop; dsimp only
     let acc1 := if originWord t1 k == originWord t2 k then originSet acc k (originWord t1 k) else acc
-    have hsz1 : 88 ≤ acc1.size := by
+    have hsz1 : 92 ≤ acc1.size := by
       dsimp only [acc1]; split
       · rw [originSet_size]; exact hsz
       · exact hsz
@@ -1825,7 +2226,7 @@ private theorem originMeetLoop_word (t1 t2 : OriginTable) :
 
 /-- Exact semantic meaning of `OriginTable` on `VmState`. -/
 private def originHolds (_ : PackedIrProg) (t : OriginTable) (vm : VmState) : Prop :=
-  88 ≤ t.size ∧
+  92 ≤ t.size ∧
   ∀ r : Nat, r < 11 →
     let w := originWord t r
     originValid w = true →
@@ -1836,25 +2237,34 @@ private theorem originHolds_empty (p : PackedIrProg) (vm : VmState) :
   ⟨by unfold emptyOriginTable; rw [zeroByteArray_size]; omega,
    fun r _ hv => by rw [originWord_empty r, originValid_zero] at hv; cases hv⟩
 
+private theorem originHolds_clear (p : PackedIrProg) (t : OriginTable) (vm : VmState) :
+    originHolds p (originClear t) vm :=
+  ⟨originClear_size t, fun r _ hv => by rw [originWord_clear t r, originValid_zero] at hv; cases hv⟩
+
 private theorem originHolds_setReg_kill (p : PackedIrProg) (t : OriginTable) (vm : VmState)
     (dst : Reg) (v : UInt64) (_hwf : RegsWf vm) (h : originHolds p t vm) :
     originHolds p (originKillReg t dst) (vm.setReg dst v) := by
-  refine ⟨by unfold originKillReg; rw [originKillLoop_size]; exact h.1, fun r hr hv => ?_⟩
-  have hk := originKillLoop_word dst 11 t r hr h.1
-  simp only [hr, ↓reduceIte] at hk
-  by_cases hkill : r = dst.toNat ∨ (originValid (originWord t r) = true ∧ originRoot (originWord t r) = dst)
-  · simp only [hkill, ↓reduceIte] at hk
-    unfold originKillReg at hv; rw [hk, originValid_zero] at hv; cases hv
-  · simp only [hkill, ↓reduceIte] at hk
-    unfold originKillReg at hv ⊢
-    rw [hk] at hv ⊢
-    have hneR : r.toUInt8 ≠ dst := fun heq => hkill (Or.inl (by
-      have h1 : r.toUInt8.toNat = r := by simp [Nat.toUInt8, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show r < 256 by omega)]
-      rw [← h1, heq]))
-    have hneRoot : originRoot (originWord t r) ≠ dst := fun heq => hkill (Or.inr ⟨hv, heq⟩)
-    rw [vmState_getReg_setReg_ne vm dst r.toUInt8 v hneR,
-        vmState_getReg_setReg_ne vm dst (originRoot (originWord t r)) v hneRoot]
-    exact h.2 r hr hv
+  unfold originKillReg
+  by_cases hm0 : (92 ≤ t.size && readU32LE t 88 == 0) = true
+  · simp only [hm0, ↓reduceIte]
+    have hz : readU32LE t 88 = 0 := beq_iff_eq.mp ((Bool.and_eq_true _ _).mp hm0).2
+    exact ⟨h.1, fun r _ hv => by rw [originWord_mask_zero t hz r, originValid_zero] at hv; cases hv⟩
+  · simp only [hm0, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨by rw [originKillLoop_size]; exact h.1, fun r hr hv => ?_⟩
+    have hk := originKillLoop_word dst 11 t r hr h.1
+    simp only [hr, ↓reduceIte] at hk
+    by_cases hkill : r = dst.toNat ∨ (originValid (originWord t r) = true ∧ originRoot (originWord t r) = dst)
+    · simp only [hkill, ↓reduceIte] at hk
+      rw [hk, originValid_zero] at hv; cases hv
+    · simp only [hkill, ↓reduceIte] at hk
+      rw [hk] at hv ⊢
+      have hneR : r.toUInt8 ≠ dst := fun heq => hkill (Or.inl (by
+        have h1 : r.toUInt8.toNat = r := by simp [Nat.toUInt8, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show r < 256 by omega)]
+        rw [← h1, heq]))
+      have hneRoot : originRoot (originWord t r) ≠ dst := fun heq => hkill (Or.inr ⟨hv, heq⟩)
+      rw [vmState_getReg_setReg_ne vm dst r.toUInt8 v hneR,
+          vmState_getReg_setReg_ne vm dst (originRoot (originWord t r)) v hneRoot]
+      exact h.2 r hr hv
 
 private theorem originHolds_sameRegs (p : PackedIrProg) (t : OriginTable) (vm1 vm2 : VmState)
     (hregs : vm2.regs = vm1.regs) (h : originHolds p t vm1) :
@@ -1909,7 +2319,7 @@ private def originTransferOp (p : PackedIrProg) (t : OriginTable) (op : IrOpView
   | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _
   | .nop _ | .checkedWindow _ _ _ _ _ | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => t
   | .callImm _ | .callSyscall _ | .callReg _ | .exit | .empty | .macroOp _ _ _ _ _ _ _ _ _ _ =>
-    emptyOriginTable
+    originClear t
 
 /-- Single-slot affine base-register rewriter using `BitVecBridges.affine_mem_vaddr_eq`. -/
 private def originRewriteOp (_ : PackedIrProg) (t : OriginTable) (op : IrOpView) : IrOpView :=
@@ -2068,7 +2478,7 @@ private theorem originTransferOp_sound (p : PackedIrProg) (sys : SyscallHandler)
         ({ (st.vm.setReg dst val) with pc := st.vm.pc + 1, cu := st.vm.cu - 1 }) := by
     intro dst val newW hdstLt hnew
     have hkill := originHolds_setReg_kill p t st.vm dst val hwf hholds
-    have hkillSz : 88 ≤ (originKillReg t dst).size := hkill.1
+    have hkillSz : 92 ≤ (originKillReg t dst).size := hkill.1
     refine ⟨by rw [originSet_size]; exact hkillSz, fun r hr hv => ?_⟩
     by_cases heq : r = dst.toNat
     · subst heq
@@ -2083,7 +2493,7 @@ private theorem originTransferOp_sound (p : PackedIrProg) (sys : SyscallHandler)
   | callReg r => exact absurd hop (hnr r)
   | exit => exact absurd hop hnx
   | macroOp _ _ _ _ _ _ _ _ _ _ =>
-    exact ⟨fun _ => originHolds_empty p _, fun _ _ _ => originHolds_empty p _⟩
+    exact ⟨fun _ => originHolds_clear p t _, fun _ _ _ => originHolds_clear p t _⟩
   | alu64Reg aop dst src =>
     cases aop with
     | mov =>
@@ -2294,46 +2704,48 @@ private def affineOriginsSpec : RpoDataflowSpec where
   holds_empty    := originHolds_empty
   meet           := originMeet
   meet_left      := fun p t1 t2 vm h1 => by
-    refine ⟨by unfold originMeet; exact (by
-      have hsz : ∀ k acc, 88 ≤ acc.size → 88 ≤ (originMeetLoop t1 t2 k acc).size := fun k => by
-        induction k with
-        | zero => intro _ h; exact h
-        | succ k ih =>
-          intro acc h; unfold originMeetLoop; apply ih; split
-          · rw [originSet_size]; exact h
-          · exact h
-      exact hsz 11 emptyOriginTable (by unfold emptyOriginTable; rw [zeroByteArray_size]; omega)),
-      fun r hr hv => ?_⟩
-    have hm := (originMeetLoop_word t1 t2 11 emptyOriginTable r hr
-      (by unfold emptyOriginTable; rw [zeroByteArray_size]; omega)).1 hr
-    unfold originMeet at hv ⊢
-    rw [hm] at hv ⊢
-    by_cases hweq : originWord t1 r = originWord t2 r
-    · simp only [hweq, ↓reduceIte] at hv ⊢
-      rw [← hweq] at hv ⊢
-      exact h1.2 r hr hv
-    · simp only [hweq, ↓reduceIte] at hv
-      rw [originWord_empty r, originValid_zero] at hv; cases hv
+    unfold originMeet; split
+    · exact originHolds_empty p vm
+    · refine ⟨by
+        have hsz : ∀ k acc, 92 ≤ acc.size → 92 ≤ (originMeetLoop t1 t2 k acc).size := fun k => by
+          induction k with
+          | zero => intro _ h; exact h
+          | succ k ih =>
+            intro acc h; unfold originMeetLoop; apply ih; split
+            · rw [originSet_size]; exact h
+            · exact h
+        exact hsz 11 emptyOriginTable (by unfold emptyOriginTable; rw [zeroByteArray_size]; omega),
+        fun r hr hv => ?_⟩
+      have hm := (originMeetLoop_word t1 t2 11 emptyOriginTable r hr
+        (by unfold emptyOriginTable; rw [zeroByteArray_size]; omega)).1 hr
+      rw [hm] at hv ⊢
+      by_cases hweq : originWord t1 r = originWord t2 r
+      · simp only [hweq, ↓reduceIte] at hv ⊢
+        rw [← hweq] at hv ⊢
+        exact h1.2 r hr hv
+      · simp only [hweq, ↓reduceIte] at hv
+        rw [originWord_empty r, originValid_zero] at hv; cases hv
   meet_right     := fun p t1 t2 vm h2 => by
-    refine ⟨by unfold originMeet; exact (by
-      have hsz : ∀ k acc, 88 ≤ acc.size → 88 ≤ (originMeetLoop t1 t2 k acc).size := fun k => by
-        induction k with
-        | zero => intro _ h; exact h
-        | succ k ih =>
-          intro acc h; unfold originMeetLoop; apply ih; split
-          · rw [originSet_size]; exact h
-          · exact h
-      exact hsz 11 emptyOriginTable (by unfold emptyOriginTable; rw [zeroByteArray_size]; omega)),
-      fun r hr hv => ?_⟩
-    have hm := (originMeetLoop_word t1 t2 11 emptyOriginTable r hr
-      (by unfold emptyOriginTable; rw [zeroByteArray_size]; omega)).1 hr
-    unfold originMeet at hv ⊢
-    rw [hm] at hv ⊢
-    by_cases hweq : originWord t1 r = originWord t2 r
-    · simp only [hweq, ↓reduceIte] at hv ⊢
-      exact h2.2 r hr hv
-    · simp only [hweq, ↓reduceIte] at hv
-      rw [originWord_empty r, originValid_zero] at hv; cases hv
+    unfold originMeet; split
+    · exact originHolds_empty p vm
+    · refine ⟨by
+        have hsz : ∀ k acc, 92 ≤ acc.size → 92 ≤ (originMeetLoop t1 t2 k acc).size := fun k => by
+          induction k with
+          | zero => intro _ h; exact h
+          | succ k ih =>
+            intro acc h; unfold originMeetLoop; apply ih; split
+            · rw [originSet_size]; exact h
+            · exact h
+        exact hsz 11 emptyOriginTable (by unfold emptyOriginTable; rw [zeroByteArray_size]; omega),
+        fun r hr hv => ?_⟩
+      have hm := (originMeetLoop_word t1 t2 11 emptyOriginTable r hr
+        (by unfold emptyOriginTable; rw [zeroByteArray_size]; omega)).1 hr
+      rw [hm] at hv ⊢
+      by_cases hweq : originWord t1 r = originWord t2 r
+      · simp only [hweq, ↓reduceIte] at hv ⊢
+        exact h2.2 r hr hv
+      · simp only [hweq, ↓reduceIte] at hv
+        rw [originWord_empty r, originValid_zero] at hv; cases hv
   rewriteOp      := originRewriteOp
   rewrite_wf     := originRewriteOp_wf
   rewrite_emp    := originRewriteOp_emp
@@ -2350,16 +2762,20 @@ theorem affineOriginsPass_numSlots_eq (p : PackedIrProg) :
     (affineOriginsPass.run p).numSlots = p.numSlots :=
   mkRpoDataflowPass_numSlots_eq affineOriginsSpec p
 
-/-! ## 4. Pass 2: `spillForwardPass` (64-Byte Unboxed 16-Entry `SlotCache`, Stack-Disjoint RPO + Diamond Meet) -/
+/-! ## 4. Pass 2: `spillForwardPass` (68-Byte Unboxed 16-Entry `SlotCache` with O(1) Active-Mask Clear, Stack-Disjoint RPO + Diamond Meet) -/
 
-/-- Unboxed 64-byte (`16 × UInt32`) `r10` stack-spill cache stored only per block exit.
-    Word `i ∈ [0, 15]` stores `0` for empty, or `off.toUInt16.toUInt32 ||| ((reg.toUInt32 + 1) <<< 16)`. -/
+/-- Unboxed 68-byte (`16 × UInt32` + 4B `UInt32` active bitmask at byte 64) `r10` stack-spill cache
+    stored only per block exit. Word `i ∈ [0, 15]` stores `0` for empty (or mask bit `i = 0`), or
+    `off.toUInt16.toUInt32 ||| ((reg.toUInt32 + 1) <<< 16)`. Clearing & empty-skip are O(1) with zero allocs! -/
 abbrev SlotCache := ByteArray
 
-private def emptySlotCache : SlotCache := zeroByteArray 64
+private def emptySlotCache : SlotCache := zeroByteArray 68
 
 @[inline] private def slotCacheWord (c : SlotCache) (i : Nat) : UInt32 :=
-  if i < 16 && 4 * i + 4 ≤ c.size then readU32LE c (4 * i) else 0
+  if i < 16 && (68 ≤ c.size && ((readU32LE c 64 &&& maskBit32 i) != 0)) then readU32LE c (4 * i) else 0
+
+@[inline] private def slotCacheClear (c : SlotCache) : SlotCache :=
+  if 68 ≤ c.size then (if readU32LE c 64 == 0 then c else writeU32LE c 64 0) else emptySlotCache
 
 @[inline] private def slotCacheValid (w : UInt32) : Bool :=
   let tag := w >>> 16
@@ -2378,41 +2794,121 @@ private def emptySlotCache : SlotCache := zeroByteArray 64
   (off.toUInt16.toNat / 8) % 16
 
 @[inline] private def slotCacheSet (c : SlotCache) (i : Nat) (w : UInt32) : SlotCache :=
-  if i < 16 && 4 * i + 4 ≤ c.size then writeU32LE c (4 * i) w else c
+  if i < 16 && 68 ≤ c.size then
+    let m := readU32LE c 64
+    if w == 0 then
+      if (m &&& maskBit32 i) == 0 then c
+      else writeU32LE c 64 (m &&& ~~~maskBit32 i)
+    else
+      writeU32LE (writeU32LE c (4 * i) w) 64 (m ||| maskBit32 i)
+  else c
 
 private theorem slotCacheSet_size (c : SlotCache) (i : Nat) (w : UInt32) :
     (slotCacheSet c i w).size = c.size := by
   unfold slotCacheSet; split
-  · exact writeU32LE_size _ _ _
+  · dsimp only; split
+    · split
+      · rfl
+      · exact writeU32LE_size _ _ _
+    · rw [writeU32LE_size, writeU32LE_size]
   · rfl
 
+private theorem slotCacheClear_size (c : SlotCache) : 68 ≤ (slotCacheClear c).size := by
+  unfold slotCacheClear; split
+  · split
+    · assumption
+    · rw [writeU32LE_size]; assumption
+  · unfold emptySlotCache; rw [zeroByteArray_size]; omega
+
 private theorem slotCacheWord_empty (i : Nat) : slotCacheWord emptySlotCache i = 0 := by
-  unfold slotCacheWord emptySlotCache; split
-  · exact readU32LE_zeroByteArray 64 (4 * i)
-  · rfl
+  unfold slotCacheWord emptySlotCache
+  rw [readU32LE_zeroByteArray 68 64]
+  have hz : ((0 : UInt32) &&& maskBit32 i) = 0 := by apply UInt32.eq_of_toBitVec_eq; simp
+  simp [hz]
+
+private theorem slotCacheWord_mask_zero (c : SlotCache) (hm : readU32LE c 64 = 0) (i : Nat) :
+    slotCacheWord c i = 0 := by
+  unfold slotCacheWord; rw [hm]
+  have hz : ((0 : UInt32) &&& maskBit32 i) = 0 := by apply UInt32.eq_of_toBitVec_eq; simp
+  simp [hz]
+
+private theorem slotCacheWord_clear (c : SlotCache) (i : Nat) :
+    slotCacheWord (slotCacheClear c) i = 0 := by
+  unfold slotCacheClear; split
+  · rename_i hsz
+    split
+    · rename_i hz; exact slotCacheWord_mask_zero c (beq_iff_eq.mp hz) i
+    · exact slotCacheWord_mask_zero _ (readU32LE_writeU32LE_self c 64 0 (by omega)) i
+  · exact slotCacheWord_empty i
 
 private theorem slotCacheValid_zero : slotCacheValid 0 = false := by decide
 
 private theorem slotCacheWord_set_self (c : SlotCache) (i : Nat) (w : UInt32)
-    (hi : i < 16) (hsz : 64 ≤ c.size) :
+    (hi : i < 16) (hsz : 68 ≤ c.size) :
     slotCacheWord (slotCacheSet c i w) i = w := by
-  have hcond : (i < 16 && 4 * i + 4 ≤ c.size) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨hi, by omega⟩
-  have hcond' : (i < 16 && 4 * i + 4 ≤ (writeU32LE c (4 * i) w).size) = true := by
-    rw [writeU32LE_size]; exact hcond
-  unfold slotCacheWord slotCacheSet
-  simp only [hcond, ↓reduceIte, hcond']
-  exact readU32LE_writeU32LE_self c (4 * i) w (by omega)
+  have hcond : (i < 16 && 68 ≤ c.size) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨hi, hsz⟩
+  unfold slotCacheSet; simp only [hcond, ↓reduceIte]
+  by_cases hw0 : (w == 0) = true
+  · have hwEq : w = 0 := beq_iff_eq.mp hw0
+    subst hwEq
+    simp only [hw0, ↓reduceIte]
+    by_cases hm0 : ((readU32LE c 64 &&& maskBit32 i) == 0) = true
+    · simp only [hm0, ↓reduceIte]
+      unfold slotCacheWord
+      have hbf : ((readU32LE c 64 &&& maskBit32 i) != 0) = false := by simp [bne, hm0]
+      simp [hbf]
+    · simp only [hm0, Bool.false_eq_true, ↓reduceIte]
+      unfold slotCacheWord
+      rw [readU32LE_writeU32LE_self c 64 _ (by omega), maskBit32_clear_self _ i (by omega)]
+      simp
+  · simp only [hw0, Bool.false_eq_true, ↓reduceIte]
+    unfold slotCacheWord
+    have hsz1 : 68 ≤ (writeU32LE (writeU32LE c (4 * i) w) 64 (readU32LE c 64 ||| maskBit32 i)).size := by
+      rw [writeU32LE_size, writeU32LE_size]; exact hsz
+    have hm1 : readU32LE (writeU32LE (writeU32LE c (4 * i) w) 64 (readU32LE c 64 ||| maskBit32 i)) 64 =
+        readU32LE c 64 ||| maskBit32 i :=
+      readU32LE_writeU32LE_self _ 64 _ (by rw [writeU32LE_size]; omega)
+    rw [hm1, maskBit32_set_self _ i (by omega)]
+    simp only [hi, hsz1, decide_true, Bool.and_self, ↓reduceIte]
+    rw [readU32LE_writeU32LE_disjoint _ 64 (4 * i) _ (by omega)]
+    exact readU32LE_writeU32LE_self c (4 * i) w (by omega)
 
 private theorem slotCacheWord_set_ne (c : SlotCache) (i1 i2 : Nat) (w : UInt32) (hne : i1 ≠ i2) :
     slotCacheWord (slotCacheSet c i1 w) i2 = slotCacheWord c i2 := by
-  unfold slotCacheSet slotCacheWord
-  split
-  · rw [writeU32LE_size]
-    split
-    · exact readU32LE_writeU32LE_disjoint c (4 * i1) (4 * i2) w (by omega)
-    · rfl
-  · rfl
+  unfold slotCacheSet
+  by_cases hcond : (i1 < 16 && 68 ≤ c.size) = true
+  · simp only [hcond, ↓reduceIte]
+    have hc := (Bool.and_eq_true _ _).mp hcond
+    have hi1 : i1 < 16 := decide_eq_true_eq.mp hc.1
+    have hsz : 68 ≤ c.size := decide_eq_true_eq.mp hc.2
+    by_cases hw0 : (w == 0) = true
+    · simp only [hw0, ↓reduceIte]
+      by_cases hm0 : ((readU32LE c 64 &&& maskBit32 i1) == 0) = true
+      · simp only [hm0, ↓reduceIte]
+      · simp only [hm0, Bool.false_eq_true, ↓reduceIte]
+        unfold slotCacheWord
+        by_cases hi2 : i2 < 16
+        · rw [writeU32LE_size, readU32LE_writeU32LE_self c 64 _ (by omega),
+              maskBit32_clear_ne _ i1 i2 (by omega) (by omega) hne]
+          simp only [hi2, hsz, decide_true, Bool.true_and]
+          split
+          · exact readU32LE_writeU32LE_disjoint c 64 (4 * i2) _ (by omega)
+          · rfl
+        · simp [hi2]
+    · simp only [hw0, Bool.false_eq_true, ↓reduceIte]
+      unfold slotCacheWord
+      by_cases hi2 : i2 < 16
+      · rw [writeU32LE_size, writeU32LE_size,
+            readU32LE_writeU32LE_self _ 64 _ (by rw [writeU32LE_size]; omega),
+            maskBit32_set_ne _ i1 i2 (by omega) (by omega) hne]
+        simp only [hi2, hsz, decide_true, Bool.true_and]
+        split
+        · rw [readU32LE_writeU32LE_disjoint _ 64 (4 * i2) _ (by omega)]
+          exact readU32LE_writeU32LE_disjoint c (4 * i1) (4 * i2) w (by omega)
+        · rfl
+      · simp [hi2]
+  · simp only [hcond, Bool.false_eq_true, ↓reduceIte]
 
 private theorem slotCachePack_unpack (off : Int16) (reg : Reg) (hreg : reg.toNat < 11) :
     slotCacheValid (slotCachePack off reg) = true ∧
@@ -2492,7 +2988,9 @@ private def slotCacheKillRegLoop (dst : Reg) : Nat → SlotCache → SlotCache
     slotCacheKillRegLoop dst k c'
 
 @[inline] private def slotCacheKillReg (c : SlotCache) (dst : Reg) : SlotCache :=
-  if dst == 10 then emptySlotCache else slotCacheKillRegLoop dst 16 c
+  if dst == 10 then slotCacheClear c
+  else if 68 ≤ c.size && readU32LE c 64 == 0 then c
+  else slotCacheKillRegLoop dst 16 c
 
 private theorem slotCacheKillRegLoop_size (dst : Reg) :
     ∀ k c, (slotCacheKillRegLoop dst k c).size = c.size
@@ -2504,7 +3002,7 @@ private theorem slotCacheKillRegLoop_size (dst : Reg) :
     · rfl
 
 private theorem slotCacheKillRegLoop_word (dst : Reg) :
-    ∀ k c i, i < 16 → 64 ≤ c.size →
+    ∀ k c i, i < 16 → 68 ≤ c.size →
       let w' := slotCacheWord (slotCacheKillRegLoop dst k c) i
       if i < k then
         if slotCacheValid (slotCacheWord c i) = true ∧ slotCacheReg (slotCacheWord c i) = dst
@@ -2515,7 +3013,7 @@ private theorem slotCacheKillRegLoop_word (dst : Reg) :
     unfold slotCacheKillRegLoop; dsimp only
     let cond := slotCacheValid (slotCacheWord c k) && slotCacheReg (slotCacheWord c k) == dst
     let c1 := if cond then slotCacheSet c k 0 else c
-    have hsz1 : 64 ≤ c1.size := by
+    have hsz1 : 68 ≤ c1.size := by
       dsimp only [c1]; split
       · rw [slotCacheSet_size]; exact hsz
       · exact hsz
@@ -2561,7 +3059,8 @@ private def slotCacheKillOverlapLoop (storeOff : Int16) (storeBytes : Int) : Nat
     slotCacheKillOverlapLoop storeOff storeBytes k c'
 
 @[inline] private def slotCacheKillOverlap (c : SlotCache) (storeOff : Int16) (w : MemWidth) : SlotCache :=
-  slotCacheKillOverlapLoop storeOff (w.bytes.toNat : Int) 16 c
+  if 68 ≤ c.size && readU32LE c 64 == 0 then c
+  else slotCacheKillOverlapLoop storeOff (w.bytes.toNat : Int) 16 c
 
 private theorem slotCacheKillOverlapLoop_size (storeOff : Int16) (storeBytes : Int) :
     ∀ k c, (slotCacheKillOverlapLoop storeOff storeBytes k c).size = c.size
@@ -2576,7 +3075,7 @@ private theorem slotCacheKillOverlapLoop_size (storeOff : Int16) (storeBytes : I
     · rfl
 
 private theorem slotCacheKillOverlapLoop_word (storeOff : Int16) (storeBytes : Int) :
-    ∀ k c i, i < 16 → 64 ≤ c.size →
+    ∀ k c i, i < 16 → 68 ≤ c.size →
       let w' := slotCacheWord (slotCacheKillOverlapLoop storeOff storeBytes k c) i
       if i < k then
         if slotCacheValid (slotCacheWord c i) = true ∧
@@ -2590,7 +3089,7 @@ private theorem slotCacheKillOverlapLoop_word (storeOff : Int16) (storeBytes : I
     let wk := slotCacheWord c k
     let disjK := ((slotCacheOff wk).toInt + 8 ≤ storeOff.toInt || storeOff.toInt + storeBytes ≤ (slotCacheOff wk).toInt)
     let c1 := if slotCacheValid wk then (if disjK then c else slotCacheSet c k 0) else c
-    have hsz1 : 64 ≤ c1.size := by
+    have hsz1 : 68 ≤ c1.size := by
       dsimp only [c1]; split
       · split
         · exact hsz
@@ -2641,10 +3140,13 @@ private def slotCacheMeetLoop (c1 c2 : SlotCache) : Nat → SlotCache → SlotCa
     slotCacheMeetLoop c1 c2 k acc'
 
 private def slotCacheMeet (c1 c2 : SlotCache) : SlotCache :=
-  slotCacheMeetLoop c1 c2 16 emptySlotCache
+  if 68 ≤ c1.size && 68 ≤ c2.size && (readU32LE c1 64 &&& readU32LE c2 64) == 0 then
+    emptySlotCache
+  else
+    slotCacheMeetLoop c1 c2 16 emptySlotCache
 
 private theorem slotCacheMeetLoop_word (c1 c2 : SlotCache) :
-    ∀ k acc i, i < 16 → 64 ≤ acc.size →
+    ∀ k acc i, i < 16 → 68 ≤ acc.size →
       (i < k → slotCacheWord (slotCacheMeetLoop c1 c2 k acc) i =
         if slotCacheWord c1 i = slotCacheWord c2 i then slotCacheWord c1 i else slotCacheWord acc i) ∧
       (k ≤ i → slotCacheWord (slotCacheMeetLoop c1 c2 k acc) i = slotCacheWord acc i)
@@ -2652,7 +3154,7 @@ private theorem slotCacheMeetLoop_word (c1 c2 : SlotCache) :
   | k + 1, acc, i, hi, hsz => by
     unfold slotCacheMeetLoop; dsimp only
     let acc1 := if slotCacheWord c1 k == slotCacheWord c2 k then slotCacheSet acc k (slotCacheWord c1 k) else acc
-    have hsz1 : 64 ≤ acc1.size := by
+    have hsz1 : 68 ≤ acc1.size := by
       dsimp only [acc1]; split
       · rw [slotCacheSet_size]; exact hsz
       · exact hsz
@@ -2680,7 +3182,7 @@ private theorem slotCacheMeetLoop_word (c1 c2 : SlotCache) :
 
 /-- Exact semantic invariant of `SlotCache` on `(p, vm)`. -/
 private def spillHolds (p : PackedIrProg) (c : SlotCache) (vm : VmState) : Prop :=
-  64 ≤ c.size ∧
+  68 ≤ c.size ∧
   ∀ i : Nat, i < 16 →
     let w := slotCacheWord c i
     slotCacheValid w = true →
@@ -2691,6 +3193,10 @@ private theorem spillHolds_empty (p : PackedIrProg) (vm : VmState) :
     spillHolds p emptySlotCache vm :=
   ⟨by unfold emptySlotCache; rw [zeroByteArray_size]; omega,
    fun i _ hv => by rw [slotCacheWord_empty i, slotCacheValid_zero] at hv; cases hv⟩
+
+private theorem spillHolds_clear (p : PackedIrProg) (c : SlotCache) (vm : VmState) :
+    spillHolds p (slotCacheClear c) vm :=
+  ⟨slotCacheClear_size c, fun i _ hv => by rw [slotCacheWord_clear c i, slotCacheValid_zero] at hv; cases hv⟩
 
 private theorem spillHolds_sameMemRegs (p : PackedIrProg) (c : SlotCache) (vm1 vm2 : VmState)
     (hm : vm2.mem = vm1.mem) (hr : vm2.regs = vm1.regs) (h : spillHolds p c vm1) :
@@ -2704,20 +3210,25 @@ private theorem spillHolds_setReg_kill (p : PackedIrProg) (c : SlotCache) (vm : 
     spillHolds p (slotCacheKillReg c dst) (vm.setReg dst v) := by
   unfold slotCacheKillReg
   by_cases h10 : (dst == 10) = true
-  · simp only [h10, ↓reduceIte]; exact spillHolds_empty p _
+  · simp only [h10, ↓reduceIte]; exact spillHolds_clear p c _
   · simp only [h10, Bool.false_eq_true, ↓reduceIte]
-    have hne10 : dst ≠ 10 := fun h => h10 (beq_iff_eq.mpr h)
-    refine ⟨by rw [slotCacheKillRegLoop_size]; exact h.1, fun i hi hv => ?_⟩
-    have hk := slotCacheKillRegLoop_word dst 16 c i hi h.1
-    simp only [hi, ↓reduceIte] at hk
-    by_cases hkill : slotCacheValid (slotCacheWord c i) = true ∧ slotCacheReg (slotCacheWord c i) = dst
-    · simp only [hkill] at hk
-      rw [hk, slotCacheValid_zero] at hv; cases hv
-    · simp only [hkill, ↓reduceIte] at hk
-      rw [hk] at hv ⊢
-      have hneReg : slotCacheReg (slotCacheWord c i) ≠ dst := fun heq => hkill ⟨hv, heq⟩
-      rw [vmState_getReg_setReg_ne vm dst 10 v hne10.symm, vmState_getReg_setReg_ne vm dst _ v hneReg]
-      exact h.2 i hi hv
+    by_cases hm0 : (68 ≤ c.size && readU32LE c 64 == 0) = true
+    · simp only [hm0, ↓reduceIte]
+      have hz : readU32LE c 64 = 0 := beq_iff_eq.mp ((Bool.and_eq_true _ _).mp hm0).2
+      exact ⟨h.1, fun i _ hv => by rw [slotCacheWord_mask_zero c hz i, slotCacheValid_zero] at hv; cases hv⟩
+    · simp only [hm0, Bool.false_eq_true, ↓reduceIte]
+      have hne10 : dst ≠ 10 := fun h => h10 (beq_iff_eq.mpr h)
+      refine ⟨by rw [slotCacheKillRegLoop_size]; exact h.1, fun i hi hv => ?_⟩
+      have hk := slotCacheKillRegLoop_word dst 16 c i hi h.1
+      simp only [hi, ↓reduceIte] at hk
+      by_cases hkill : slotCacheValid (slotCacheWord c i) = true ∧ slotCacheReg (slotCacheWord c i) = dst
+      · simp only [hkill] at hk
+        rw [hk, slotCacheValid_zero] at hv; cases hv
+      · simp only [hkill, ↓reduceIte] at hk
+        rw [hk] at hv ⊢
+        have hneReg : slotCacheReg (slotCacheWord c i) ≠ dst := fun heq => hkill ⟨hv, heq⟩
+        rw [vmState_getReg_setReg_ne vm dst 10 v hne10.symm, vmState_getReg_setReg_ne vm dst _ v hneReg]
+        exact h.2 i hi hv
 
 private theorem spillHolds_r10_store_disjoint (p : PackedIrProg) (c : SlotCache) (vm : VmState)
     (mem' : GuestMem) (w : MemWidth) (off : Int16) (val : UInt64)
@@ -2725,23 +3236,28 @@ private theorem spillHolds_r10_store_disjoint (p : PackedIrProg) (c : SlotCache)
     (h : spillHolds p c vm) :
     spillHolds p (slotCacheKillOverlap c off w) { vm with mem := mem' } := by
   unfold slotCacheKillOverlap
-  refine ⟨by rw [slotCacheKillOverlapLoop_size]; exact h.1, fun i hi hv => ?_⟩
-  have hk := slotCacheKillOverlapLoop_word off (w.bytes.toNat : Int) 16 c i hi h.1
-  simp only [hi, ↓reduceIte] at hk
-  by_cases hov : slotCacheValid (slotCacheWord c i) = true ∧
-      ¬ ((slotCacheOff (slotCacheWord c i)).toInt + 8 ≤ off.toInt ∨
-         off.toInt + (w.bytes.toNat : Int) ≤ (slotCacheOff (slotCacheWord c i)).toInt)
-  · simp only [hov] at hk
-    rw [hk, slotCacheValid_zero] at hv; cases hv
-  · simp only [hov, ↓reduceIte] at hk
-    rw [hk] at hv ⊢
-    have hdisj : (slotCacheOff (slotCacheWord c i)).toInt + 8 ≤ off.toInt ∨
-        off.toInt + (w.bytes.toNat : Int) ≤ (slotCacheOff (slotCacheWord c i)).toInt :=
-      Classical.byContradiction fun hnd => hov ⟨hv, hnd⟩
-    exact guestMem_loadWithCfg_storeWithCfg_b8_disjoint_r10 p.cfg vm.mem mem' (vm.getReg 10)
-      (slotCacheOff (slotCacheWord c i)) off w val _ (h.2 i hi hv) hstore hdisj
+  by_cases hm0 : (68 ≤ c.size && readU32LE c 64 == 0) = true
+  · simp only [hm0, ↓reduceIte]
+    have hz : readU32LE c 64 = 0 := beq_iff_eq.mp ((Bool.and_eq_true _ _).mp hm0).2
+    exact ⟨h.1, fun i _ hv => by rw [slotCacheWord_mask_zero c hz i, slotCacheValid_zero] at hv; cases hv⟩
+  · simp only [hm0, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨by rw [slotCacheKillOverlapLoop_size]; exact h.1, fun i hi hv => ?_⟩
+    have hk := slotCacheKillOverlapLoop_word off (w.bytes.toNat : Int) 16 c i hi h.1
+    simp only [hi, ↓reduceIte] at hk
+    by_cases hov : slotCacheValid (slotCacheWord c i) = true ∧
+        ¬ ((slotCacheOff (slotCacheWord c i)).toInt + 8 ≤ off.toInt ∨
+           off.toInt + (w.bytes.toNat : Int) ≤ (slotCacheOff (slotCacheWord c i)).toInt)
+    · simp only [hov] at hk
+      rw [hk, slotCacheValid_zero] at hv; cases hv
+    · simp only [hov, ↓reduceIte] at hk
+      rw [hk] at hv ⊢
+      have hdisj : (slotCacheOff (slotCacheWord c i)).toInt + 8 ≤ off.toInt ∨
+          off.toInt + (w.bytes.toNat : Int) ≤ (slotCacheOff (slotCacheWord c i)).toInt :=
+        Classical.byContradiction fun hnd => hov ⟨hv, hnd⟩
+      exact guestMem_loadWithCfg_storeWithCfg_b8_disjoint_r10 p.cfg vm.mem mem' (vm.getReg 10)
+        (slotCacheOff (slotCacheWord c i)) off w val _ (h.2 i hi hv) hstore hdisj
 
-/-- Forward abstract transfer for `spillForwardPass`. -/
+/-- Forward abstract transfer for `spillForwardPass` (O(1) zero-alloc clear on non-`r10` stores!). -/
 private def spillTransferOp (_ : PackedIrProg) (c : SlotCache) (op : IrOpView) : SlotCache :=
   match op with
   | .fastFrameStoreReg .b8 src off =>
@@ -2756,9 +3272,9 @@ private def spillTransferOp (_ : PackedIrProg) (c : SlotCache) (op : IrOpView) :
         let c1 := slotCacheKillOverlap c off .b8
         if src.toNat < 11 then slotCacheSet c1 (slotCacheIdx off) (slotCachePack off src) else c1
       | _ => slotCacheKillOverlap c off w
-    else emptySlotCache
+    else slotCacheClear c
   | .stImm w dst off _ =>
-    if dst == 10 then slotCacheKillOverlap c off w else emptySlotCache
+    if dst == 10 then slotCacheKillOverlap c off w else slotCacheClear c
   | .fastFrameLoad .b8 dst off =>
     let c1 := slotCacheKillReg c dst
     if dst != 10 && dst.toNat < 11 then slotCacheSet c1 (slotCacheIdx off) (slotCachePack off dst) else c1
@@ -2771,10 +3287,10 @@ private def spillTransferOp (_ : PackedIrProg) (c : SlotCache) (op : IrOpView) :
   | .alu64Imm _ dst _ | .alu64Reg _ dst _ | .alu32Imm _ dst _ | .alu32Reg _ dst _
   | .endian _ dst | .lddw dst _ =>
     slotCacheKillReg c dst
-  | .frameBump _ => emptySlotCache
+  | .frameBump _ => slotCacheClear c
   | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _
   | .nop _ | .checkedWindow _ _ _ _ _ | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => c
-  | _ => emptySlotCache
+  | _ => slotCacheClear c
 
 /-- Single-slot stack spill reload forwarder (`[r10 + off]` `.b8` → `mov64 dst, cachedReg`). -/
 private def spillRewriteOp (_ : PackedIrProg) (c : SlotCache) (op : IrOpView) : IrOpView :=
@@ -2939,7 +3455,7 @@ private theorem spillTransferOp_sound (p : PackedIrProg) (sys : SyscallHandler)
   | callReg r => exact absurd hop (hnr r)
   | exit => exact absurd hop hnx
   | frameBump _ | macroOp _ _ _ _ _ _ _ _ _ _ | fastWinStoreReg _ _ _ _ _ _ | fastWinStoreImm _ _ _ _ _ _ =>
-    exact ⟨fun _ => spillHolds_empty p _, fun _ _ _ => spillHolds_empty p _⟩
+    exact ⟨fun _ => spillHolds_clear p c _, fun _ _ _ => spillHolds_clear p c _⟩
   | fastFrameStoreReg w src off =>
     cases w with
     | b8 =>
@@ -2993,7 +3509,7 @@ private theorem spillTransferOp_sound (p : PackedIrProg) (sys : SyscallHandler)
           exact spillHolds_sameMemRegs p _ _ _ rfl rfl
             (spillHolds_r10_store_disjoint p c st.vm mem' _ off _ hst hholds)
     · simp only [h10, Bool.false_eq_true, ↓reduceIte]
-      exact ⟨fun _ => spillHolds_empty p _, fun _ _ _ => spillHolds_empty p _⟩
+      exact ⟨fun _ => spillHolds_clear p c _, fun _ _ _ => spillHolds_clear p c _⟩
   | stImm w dst off imm =>
     dsimp only [spillTransferOp]
     by_cases h10 : (dst == 10) = true
@@ -3009,7 +3525,7 @@ private theorem spillTransferOp_sound (p : PackedIrProg) (sys : SyscallHandler)
         exact spillHolds_sameMemRegs p _ _ _ rfl rfl
           (spillHolds_r10_store_disjoint p c st.vm mem' w off _ hst hholds)
     · simp only [h10, Bool.false_eq_true, ↓reduceIte]
-      exact ⟨fun _ => spillHolds_empty p _, fun _ _ _ => spillHolds_empty p _⟩
+      exact ⟨fun _ => spillHolds_clear p c _, fun _ _ _ => spillHolds_clear p c _⟩
   | fastFrameLoad w dst off =>
     cases w with
     | b8 =>
@@ -3091,46 +3607,48 @@ private def spillForwardSpec : RpoDataflowSpec where
   holds_empty    := spillHolds_empty
   meet           := slotCacheMeet
   meet_left      := fun p c1 c2 vm h1 => by
-    refine ⟨by unfold slotCacheMeet; exact (by
-      have hsz : ∀ k acc, 64 ≤ acc.size → 64 ≤ (slotCacheMeetLoop c1 c2 k acc).size := fun k => by
-        induction k with
-        | zero => intro _ h; exact h
-        | succ k ih =>
-          intro acc h; unfold slotCacheMeetLoop; apply ih; split
-          · rw [slotCacheSet_size]; exact h
-          · exact h
-      exact hsz 16 emptySlotCache (by unfold emptySlotCache; rw [zeroByteArray_size]; omega)),
-      fun i hi hv => ?_⟩
-    have hm := (slotCacheMeetLoop_word c1 c2 16 emptySlotCache i hi
-      (by unfold emptySlotCache; rw [zeroByteArray_size]; omega)).1 hi
-    unfold slotCacheMeet at hv ⊢
-    rw [hm] at hv ⊢
-    by_cases hweq : slotCacheWord c1 i = slotCacheWord c2 i
-    · simp only [hweq, ↓reduceIte] at hv ⊢
-      rw [← hweq] at hv ⊢
-      exact h1.2 i hi hv
-    · simp only [hweq, ↓reduceIte] at hv
-      rw [slotCacheWord_empty i, slotCacheValid_zero] at hv; cases hv
+    unfold slotCacheMeet; split
+    · exact spillHolds_empty p vm
+    · refine ⟨by
+        have hsz : ∀ k acc, 68 ≤ acc.size → 68 ≤ (slotCacheMeetLoop c1 c2 k acc).size := fun k => by
+          induction k with
+          | zero => intro _ h; exact h
+          | succ k ih =>
+            intro acc h; unfold slotCacheMeetLoop; apply ih; split
+            · rw [slotCacheSet_size]; exact h
+            · exact h
+        exact hsz 16 emptySlotCache (by unfold emptySlotCache; rw [zeroByteArray_size]; omega),
+        fun i hi hv => ?_⟩
+      have hm := (slotCacheMeetLoop_word c1 c2 16 emptySlotCache i hi
+        (by unfold emptySlotCache; rw [zeroByteArray_size]; omega)).1 hi
+      rw [hm] at hv ⊢
+      by_cases hweq : slotCacheWord c1 i = slotCacheWord c2 i
+      · simp only [hweq, ↓reduceIte] at hv ⊢
+        rw [← hweq] at hv ⊢
+        exact h1.2 i hi hv
+      · simp only [hweq, ↓reduceIte] at hv
+        rw [slotCacheWord_empty i, slotCacheValid_zero] at hv; cases hv
   meet_right     := fun p c1 c2 vm h2 => by
-    refine ⟨by unfold slotCacheMeet; exact (by
-      have hsz : ∀ k acc, 64 ≤ acc.size → 64 ≤ (slotCacheMeetLoop c1 c2 k acc).size := fun k => by
-        induction k with
-        | zero => intro _ h; exact h
-        | succ k ih =>
-          intro acc h; unfold slotCacheMeetLoop; apply ih; split
-          · rw [slotCacheSet_size]; exact h
-          · exact h
-      exact hsz 16 emptySlotCache (by unfold emptySlotCache; rw [zeroByteArray_size]; omega)),
-      fun i hi hv => ?_⟩
-    have hm := (slotCacheMeetLoop_word c1 c2 16 emptySlotCache i hi
-      (by unfold emptySlotCache; rw [zeroByteArray_size]; omega)).1 hi
-    unfold slotCacheMeet at hv ⊢
-    rw [hm] at hv ⊢
-    by_cases hweq : slotCacheWord c1 i = slotCacheWord c2 i
-    · simp only [hweq, ↓reduceIte] at hv ⊢
-      exact h2.2 i hi hv
-    · simp only [hweq, ↓reduceIte] at hv
-      rw [slotCacheWord_empty i, slotCacheValid_zero] at hv; cases hv
+    unfold slotCacheMeet; split
+    · exact spillHolds_empty p vm
+    · refine ⟨by
+        have hsz : ∀ k acc, 68 ≤ acc.size → 68 ≤ (slotCacheMeetLoop c1 c2 k acc).size := fun k => by
+          induction k with
+          | zero => intro _ h; exact h
+          | succ k ih =>
+            intro acc h; unfold slotCacheMeetLoop; apply ih; split
+            · rw [slotCacheSet_size]; exact h
+            · exact h
+        exact hsz 16 emptySlotCache (by unfold emptySlotCache; rw [zeroByteArray_size]; omega),
+        fun i hi hv => ?_⟩
+      have hm := (slotCacheMeetLoop_word c1 c2 16 emptySlotCache i hi
+        (by unfold emptySlotCache; rw [zeroByteArray_size]; omega)).1 hi
+      rw [hm] at hv ⊢
+      by_cases hweq : slotCacheWord c1 i = slotCacheWord c2 i
+      · simp only [hweq, ↓reduceIte] at hv ⊢
+        exact h2.2 i hi hv
+      · simp only [hweq, ↓reduceIte] at hv
+        rw [slotCacheWord_empty i, slotCacheValid_zero] at hv; cases hv
   rewriteOp      := spillRewriteOp
   rewrite_wf     := spillRewriteOp_wf
   rewrite_emp    := spillRewriteOp_emp
@@ -3294,7 +3812,8 @@ private def scanBlockWinRuns (p : PackedIrProg) (startPc endPc : Nat) :
     let stride := cfgOpStride op
     cur := cur + stride
     rem := rem - 1
-  -- Strict `O(runs.size)` greedy 2-slot (`win0`, `win1`) interval assignment favoring highest `count ≥ 2`
+  -- Strict `O(runs.size)` greedy 2-slot (`win0`, `win1`) interval assignment promoting all `count ≥ 1`
+  -- runs (with multi-access `count ≥ 2` runs evicting `count == 1` runs on contention)
   -- (`0` = none, `1` = `win0`, `2` = `win1`, initialized via `zeroByteArray`)
   let mut runWin := zeroByteArray runs.size
   let mut w0End : UInt32 := 0
@@ -3305,7 +3824,7 @@ private def scanBlockWinRuns (p : PackedIrProg) (startPc endPc : Nat) :
   let mut w1Rid : UInt32 := noRunId
   for rid in [0 : runs.size] do
     let r := runs[rid]!
-    if r.count ≥ 2 then
+    if r.count ≥ 1 then
       if w0Rid == noRunId || w0End < r.firstPc then
         runWin := runWin.set! rid 1
         w0End := r.lastPc; w0Cnt := r.count; w0Rid := rid.toUInt32
@@ -3432,10 +3951,8 @@ private def frameWinBlocksLoop (p : PackedIrProg) (cfg : CfgSummary) (mprot : Bi
       frameWinBlocksLoop p cfg mprot hsz rem (b + 1) acc'
     else acc
 
-private def runFrameWinAcc (p : PackedIrProg) (hsz : p.slots.size = 16 * p.numSlots) :
-    FrameWinAcc p (buildMacroProtected p) :=
-  let cfg := buildCfgSummary p
-  let mprot := buildMacroProtected p
+private def runFrameWinAccWith (p : PackedIrProg) (cfg : CfgSummary) (mprot : BitSet)
+    (hsz : p.slots.size = 16 * p.numSlots) : FrameWinAcc p mprot :=
   let initAcc : FrameWinAcc p mprot := {
     prog := p
     hdr := ProgHeaderEq.refl p
@@ -3444,6 +3961,10 @@ private def runFrameWinAcc (p : PackedIrProg) (hsz : p.slots.size = 16 * p.numSl
     slotRel := fun _ _ => Or.inl rfl
   }
   frameWinBlocksLoop p cfg mprot hsz cfg.numBlocks 0 initAcc
+
+private def runFrameWinAcc (p : PackedIrProg) (hsz : p.slots.size = 16 * p.numSlots) :
+    FrameWinAcc p (buildMacroProtected p) :=
+  runFrameWinAccWith p (buildBlockBoundsOnly p) (buildMacroProtected p) hsz
 
 /-- Run `frameAndWindowRcePass` on `p : PackedIrProg`. -/
 def runFrameAndWindowRcePass (p : PackedIrProg) : PackedIrProg :=
@@ -3517,21 +4038,12 @@ private theorem stepOpView_frameWinRel (p' p : PackedIrProg) (sys : SyscallHandl
         unfold GuestMem.storeWithCfg; simp [hgap, hgr]
       rw [hst]
 
-/-- **Pass 3 (`frameAndWindowRcePass`):** Universal zero-validator `r10` frame lowering +
-    strict `O(N)` per-block dual-window (`win0`, `win1`) coalescing pass. -/
-def frameAndWindowRcePass : VerifiedPackedPass packedSemantics.runFuel where
-  name       := "frameAndWindowRce"
-  run        := runFrameAndWindowRcePass
-  entryPc_eq := fun p => (runFrameAndWindowRcePass_hdr p).entryPc_eq
-  wf         := fun p hwf => (runFrameAndWindowRcePass_hdr p).wf hwf
-  sound      := fun p sys hsys fuel vm _ => by
-    unfold runFrameAndWindowRcePass
-    split
-    · rename_i hsz
-      let mprot := buildMacroProtected p
-      let acc := runFrameWinAcc p hsz
+private theorem frameWinAcc_sound (p : PackedIrProg) (mprot : BitSet)
+    (hmprot : MacroProtectedSpec p mprot) (hsz : p.slots.size = 16 * p.numSlots)
+    (acc : FrameWinAcc p mprot) (sys : SyscallHandler) (fuel : Nat) (vm : VmState) :
+    OutcomeObsEq (packedSemantics.runFuel acc.prog sys fuel vm)
+                 (packedSemantics.runFuel p sys fuel vm) := by
       let p' := acc.prog
-      have hmprot := buildMacroProtected_spec p
       let R : PackedIrState → PackedIrState → Prop := fun st1 st2 =>
         st1 = st2 ∧ PackedIrStateValid st2
       apply runFuel_obsEq_of_stepRel R (fun _ _ h => congrArg PackedIrState.vm h.1)
@@ -3575,22 +4087,291 @@ def frameAndWindowRcePass : VerifiedPackedPass packedSemantics.runFuel where
         | contSpan e st' sv =>
           exact ⟨rfl, ⟨rfl, ((stepPackedIr_preserves_valid p sys (st := st) (st' := st') hval).2.1 e sv hres).1⟩, fun _ => rfl⟩
       · exact ⟨rfl, ⟨fun _ h => (by cases h), fun _ h => (by cases h)⟩⟩
+
+/-- **Pass 3 (`frameAndWindowRcePass`):** Universal zero-validator `r10` frame lowering +
+    strict `O(N)` per-block dual-window (`win0`, `win1`) coalescing pass. -/
+def frameAndWindowRcePass : VerifiedPackedPass packedSemantics.runFuel where
+  name       := "frameAndWindowRce"
+  run        := runFrameAndWindowRcePass
+  entryPc_eq := fun p => (runFrameAndWindowRcePass_hdr p).entryPc_eq
+  wf         := fun p hwf => (runFrameAndWindowRcePass_hdr p).wf hwf
+  sound      := fun p sys _ fuel vm _ => by
+    unfold runFrameAndWindowRcePass
+    split
+    · rename_i hsz
+      exact frameWinAcc_sound p (buildMacroProtected p) (buildMacroProtected_spec p) hsz
+        (runFrameWinAcc p hsz) sys fuel vm
     · exact OutcomeObsEq.refl _
 
 theorem frameAndWindowRcePass_numSlots_eq (p : PackedIrProg) :
     (frameAndWindowRcePass.run p).numSlots = p.numSlots :=
   (runFrameAndWindowRcePass_hdr p).numSlots_eq
 
-/-! ## 6. Core Pipeline Composition & Axiom Verification Gates -/
+/-! ## 6. Fused Core Pipeline Composition (1× Shared CFG / `ExactFlow` / `MacroProtected`) & Axiom Gates -/
 
-/-- Composed universal zero-validator IR optimization pipeline (`affineOrigins >>> spillForward >>> frameAndWindowRce`). -/
-def optimizePackedCore : VerifiedPackedPass packedSemantics.runFuel :=
-  VerifiedPackedPass.seq [affineOriginsPass, spillForwardPass, frameAndWindowRcePass]
+private theorem originRewriteOp_preserves_nonMem (p : PackedIrProg) (t : OriginTable) (op : IrOpView) :
+    (∀ tgt, originRewriteOp p t op = .callImm tgt → op = .callImm tgt) ∧
+    (∀ h, originRewriteOp p t op = .callSyscall h → op = .callSyscall h) ∧
+    (∀ r, originRewriteOp p t op = .callReg r → op = .callReg r) ∧
+    (∀ kind sp ct ca r0 r1 r2 r3 a0 a1,
+      originRewriteOp p t op = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1 →
+      op = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) := by
+  cases op <;> simp only [originRewriteOp]
+  all_goals try exact ⟨fun _ h => h, fun _ h => h, fun _ h => h, fun _ _ _ _ _ _ _ _ _ _ h => h⟩
+  all_goals (
+    refine ⟨fun _ h => ?_, fun _ h => ?_, fun _ h => ?_, fun _ _ _ _ _ _ _ _ _ _ h => ?_⟩ <;>
+    (repeat split at h) <;> cases h)
+
+private theorem originRewriteOp_hasFlowEdge (p p1 : PackedIrProg) (q tgt : Nat)
+    (t : OriginTable) (hslot : p1.getSlot q = p.getSlot q ∨ p1.getSlot q = originRewriteOp p t (p.getSlot q))
+    (hedge : HasFlowEdge p1 q tgt) : HasFlowEdge p q tgt := by
+  rcases hslot with heq | hrew
+  · unfold HasFlowEdge at hedge ⊢; rwa [heq] at hedge
+  · unfold HasFlowEdge at hedge ⊢
+    rw [hrew] at hedge
+    cases hop : p.getSlot q with
+    | ldx w dst src off =>
+      rw [hop] at hedge; dsimp only [originRewriteOp] at hedge
+      by_cases hv : originValid (originWord t src.toNat) = true
+      · simp only [hv, ↓reduceIte] at hedge
+        by_cases hr : (-32768 ≤ (originDelta (originWord t src.toNat)).toInt + off.toInt &&
+            (originDelta (originWord t src.toNat)).toInt + off.toInt ≤ 32767) = true
+        · simp only [hr, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+        · simp only [hr, Bool.false_eq_true, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+      · simp only [hv, Bool.false_eq_true, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+    | stx w dst src off =>
+      rw [hop] at hedge; dsimp only [originRewriteOp] at hedge
+      by_cases hv : originValid (originWord t dst.toNat) = true
+      · simp only [hv, ↓reduceIte] at hedge
+        by_cases hr : (-32768 ≤ (originDelta (originWord t dst.toNat)).toInt + off.toInt &&
+            (originDelta (originWord t dst.toNat)).toInt + off.toInt ≤ 32767) = true
+        · simp only [hr, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+        · simp only [hr, Bool.false_eq_true, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+      · simp only [hv, Bool.false_eq_true, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+    | stImm w dst off imm =>
+      rw [hop] at hedge; dsimp only [originRewriteOp] at hedge
+      by_cases hv : originValid (originWord t dst.toNat) = true
+      · simp only [hv, ↓reduceIte] at hedge
+        by_cases hr : (-32768 ≤ (originDelta (originWord t dst.toNat)).toInt + off.toInt &&
+            (originDelta (originWord t dst.toNat)).toInt + off.toInt ≤ 32767) = true
+        · simp only [hr, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+        · simp only [hr, Bool.false_eq_true, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+      · simp only [hv, Bool.false_eq_true, ↓reduceIte, IrOpView.slotSpan] at hedge ⊢; exact hedge
+    | _ =>
+      rw [hop] at hedge; exact hedge
+
+private theorem exactFlowSound_of_affineRewrite (p p1 : PackedIrProg) (cfg : CfgSummary) (flow : ExactFlow)
+    (hhdr : ProgHeaderEq p1 p) (st : Nat → OriginTable)
+    (hrew : ∀ q < p.numSlots, p1.getSlot q = p.getSlot q ∨ p1.getSlot q = originRewriteOp p (st q) (p.getSlot q))
+    (hflow : ExactFlowSound p cfg flow) : ExactFlowSound p1 cfg flow :=
+  have hcallImm : ∀ q < p.numSlots, ∀ tgt, p1.getSlot q = .callImm tgt → p.getSlot q = .callImm tgt := fun q hq tgt h => by
+    rcases hrew q hq with heq | hr
+    · exact heq.symm.trans h
+    · exact (originRewriteOp_preserves_nonMem p (st q) (p.getSlot q)).1 tgt (hr.symm.trans h)
+  have hcallSys : ∀ q < p.numSlots, ∀ h, p1.getSlot q = .callSyscall h → p.getSlot q = .callSyscall h := fun q hq h he => by
+    rcases hrew q hq with heq | hr
+    · exact heq.symm.trans he
+    · exact (originRewriteOp_preserves_nonMem p (st q) (p.getSlot q)).2.1 h (hr.symm.trans he)
+  have hcallReg : ∀ q < p.numSlots, ∀ r, p1.getSlot q = .callReg r → p.getSlot q = .callReg r := fun q hq r he => by
+    rcases hrew q hq with heq | hr
+    · exact heq.symm.trans he
+    · exact (originRewriteOp_preserves_nonMem p (st q) (p.getSlot q)).2.2.1 r (hr.symm.trans he)
+  have hedge : ∀ q < p.numSlots, ∀ tgt, HasFlowEdge p1 q tgt → HasFlowEdge p q tgt := fun q hq tgt he =>
+    originRewriteOp_hasFlowEdge p p1 q tgt (st q) (hrew q hq) he
+  { inDegSz     := by rw [hhdr.numSlots_eq]; exact hflow.inDegSz
+    p0Sz        := hflow.p0Sz
+    p1Sz        := hflow.p1Sz
+    entryBarr   := fun h => by rw [hhdr.entryPc_eq, hhdr.numSlots_eq] at h; rw [hhdr.entryPc_eq]; exact hflow.entryBarr h
+    noCallReg   := fun hcr q hq r hop =>
+      hflow.noCallReg hcr q (hhdr.numSlots_eq ▸ hq) r (hcallReg q (hhdr.numSlots_eq ▸ hq) r hop)
+    callImmBarr := fun q hq tgt hop => by
+      have hq0 : q < p.numSlots := hhdr.numSlots_eq ▸ hq
+      have hci := hflow.callImmBarr q hq0 tgt (hcallImm q hq0 tgt hop)
+      rw [hhdr.numSlots_eq]; exact hci
+    callSysBarr := fun q hq h hop => by
+      have hq0 : q < p.numSlots := hhdr.numSlots_eq ▸ hq
+      have hcs := hflow.callSysBarr q hq0 h (hcallSys q hq0 h hop)
+      rw [hhdr.numSlots_eq]; exact hcs
+    callRegBarr := fun q hq r hop => by
+      have hq0 : q < p.numSlots := hhdr.numSlots_eq ▸ hq
+      have hcr := hflow.callRegBarr q hq0 r (hcallReg q hq0 r hop)
+      rw [hhdr.numSlots_eq]; exact hcr
+    rawCallBarr := fun q hq hraw h1 => by
+      have hq0 : q < p.numSlots := hhdr.numSlots_eq ▸ hq
+      have hraw0 : rawTextIsCallOpcode p q = true := by
+        unfold rawTextIsCallOpcode at hraw ⊢; rwa [hhdr.rawText_eq] at hraw
+      exact hflow.rawCallBarr q hq0 hraw0 (hhdr.numSlots_eq ▸ h1)
+    edgePos     := fun q hq tgt ht he =>
+      hflow.edgePos q (hhdr.numSlots_eq ▸ hq) tgt (hhdr.numSlots_eq ▸ ht) (hedge q (hhdr.numSlots_eq ▸ hq) tgt he)
+    edgeUnique  := fun q1 h1 q2 h2 tgt ht e1 e2 hd =>
+      hflow.edgeUnique q1 (hhdr.numSlots_eq ▸ h1) q2 (hhdr.numSlots_eq ▸ h2) tgt (hhdr.numSlots_eq ▸ ht)
+        (hedge q1 (hhdr.numSlots_eq ▸ h1) tgt e1) (hedge q2 (hhdr.numSlots_eq ▸ h2) tgt e2) hd
+    edgeBlk1    := fun hsm q hq tgt ht he hd =>
+      hflow.edgeBlk1 (hhdr.numSlots_eq ▸ hsm) q (hhdr.numSlots_eq ▸ hq) tgt (hhdr.numSlots_eq ▸ ht)
+        (hedge q (hhdr.numSlots_eq ▸ hq) tgt he) hd
+    edgeBlk2    := fun hsm q hq tgt ht he hd =>
+      hflow.edgeBlk2 (hhdr.numSlots_eq ▸ hsm) q (hhdr.numSlots_eq ▸ hq) tgt (hhdr.numSlots_eq ▸ ht)
+        (hedge q (hhdr.numSlots_eq ▸ hq) tgt he) hd }
+
+private theorem macroProtected_of_affineRewrite (p p1 : PackedIrProg) (mprot : BitSet)
+    (hhdr : ProgHeaderEq p1 p) (st : Nat → OriginTable)
+    (hrew : ∀ q < p.numSlots, p1.getSlot q = p.getSlot q ∨ p1.getSlot q = originRewriteOp p (st q) (p.getSlot q))
+    (hmprot : MacroProtectedSpec p mprot) : MacroProtectedSpec p1 mprot := fun q hq hm => by
+  have hq0 : q < p.numSlots := hhdr.numSlots_eq ▸ hq
+  rcases hm with ⟨kind, sp, ct, ca, r0, r1, r2, r3, a0, a1, hop⟩
+  have hop0 : p.getSlot q = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1 := by
+    rcases hrew q hq0 with heq | hr
+    · exact heq.symm.trans hop
+    · exact (originRewriteOp_preserves_nonMem p (st q) (p.getSlot q)).2.2.2 _ _ _ _ _ _ _ _ _ _ (hr.symm.trans hop)
+  have hmp := hmprot q hq0 ⟨kind, sp, ct, ca, r0, r1, r2, r3, a0, a1, hop0⟩
+  rw [hhdr.numSlots_eq]; exact hmp
+
+private theorem macroProtected_of_spillRewrite (p1 p2 : PackedIrProg) (mprot : BitSet)
+    (hhdr : ProgHeaderEq p2 p1) (st : Nat → SlotCache)
+    (hrew : ∀ q < p1.numSlots, p2.getSlot q = p1.getSlot q ∨ p2.getSlot q = spillRewriteOp p1 (st q) (p1.getSlot q))
+    (hmprot : MacroProtectedSpec p1 mprot) : MacroProtectedSpec p2 mprot := fun q hq hm => by
+  have hq0 : q < p1.numSlots := hhdr.numSlots_eq ▸ hq
+  rcases hm with ⟨kind, sp, ct, ca, r0, r1, r2, r3, a0, a1, hop⟩
+  have hop0 : p1.getSlot q = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1 := by
+    rcases hrew q hq0 with heq | hr
+    · exact heq.symm.trans hop
+    · have hsr := hr.symm.trans hop
+      cases hp1 : p1.getSlot q with
+      | ldx w dst src off =>
+        rw [hp1] at hsr; dsimp only [spillRewriteOp] at hsr
+        repeat split at hsr
+        all_goals cases hsr
+      | fastFrameLoad w dst off =>
+        rw [hp1] at hsr; cases w with
+        | b8 => dsimp only [spillRewriteOp] at hsr; split at hsr <;> cases hsr
+        | _ => dsimp only [spillRewriteOp] at hsr; cases hsr
+      | _ => rw [hp1] at hsr; dsimp only [spillRewriteOp] at hsr; exact hsr
+  have hmp := hmprot q hq0 ⟨kind, sp, ct, ca, r0, r1, r2, r3, a0, a1, hop0⟩
+  rw [hhdr.numSlots_eq]; exact hmp
+
+/-- Execute the fused 3-pass core pipeline (`affineOrigins >>> spillForward >>> frameAndWindowRce`)
+    computing `(cfg, flow, mprot)` ONCE (zero liveness fixpoint, zero redundant whole-program rebuilds). -/
+private def runOptimizePackedCore (p : PackedIrProg) : PackedIrProg :=
+  if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32 then
+    let cfg := buildFastCfgNoLiveness p
+    let flow := buildExactFlow p cfg
+    let mprot := buildMacroProtected p
+    have hbw := buildFastCfgNoLiveness_blocks_wf p h.2
+    have hdisj := buildFastCfgNoLiveness_blocks_disjoint p h.2
+    have hflow := buildExactFlow_sound p cfg
+    let acc1 := runRpoAccWith affineOriginsSpec p cfg flow hflow mprot h.1 h.2
+      ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
+    let p1 := acc1.prog
+    have hhdr1 := acc1.inv.hdr
+    have hsz1 : p1.slots.size = 16 * p1.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+    have hsmall1 : p1.numSlots < 2 ^ 32 := by rw [hhdr1.numSlots_eq]; exact h.2
+    have hbw1 : cfg.blockStart.size = cfg.numBlocks ∧ cfg.blockEnd.size = cfg.numBlocks ∧
+        ∀ b < cfg.numBlocks, cfg.blockStart[b]!.toNat < cfg.blockEnd[b]!.toNat ∧
+          cfg.blockEnd[b]!.toNat ≤ p1.numSlots ∧ p1.isLeader cfg.blockStart[b]!.toNat = true :=
+      ⟨hbw.1, hbw.2.1, fun b hb => by
+        obtain ⟨h1, h2, h3⟩ := hbw.2.2.2 b hb
+        exact ⟨h1, by rw [hhdr1.numSlots_eq]; exact h2, by rw [hhdr1.isLeader_eq]; exact h3⟩⟩
+    have hflow1 : ExactFlowSound p1 cfg flow :=
+      exactFlowSound_of_affineRewrite p p1 cfg flow hhdr1 acc1.specState.val acc1.inv.slotRewritten hflow
+    let acc2 := runRpoAccWith spillForwardSpec p1 cfg flow hflow1 mprot hsz1 hsmall1 hbw1 hdisj
+    let p2 := acc2.prog
+    have hhdr2 := acc2.inv.hdr
+    have hsz2 : p2.slots.size = 16 * p2.numSlots := by rw [hhdr2.slotsSz_eq, hhdr2.numSlots_eq]; exact hsz1
+    (runFrameWinAccWith p2 cfg mprot hsz2).prog
+  else
+    runFrameAndWindowRcePass p
+
+private theorem runOptimizePackedCore_hdr (p : PackedIrProg) :
+    ProgHeaderEq (runOptimizePackedCore p) p := by
+  unfold runOptimizePackedCore
+  split
+  · rename_i h
+    dsimp only
+    let cfg := buildFastCfgNoLiveness p
+    let flow := buildExactFlow p cfg
+    let mprot := buildMacroProtected p
+    have hbw := buildFastCfgNoLiveness_blocks_wf p h.2
+    have hdisj := buildFastCfgNoLiveness_blocks_disjoint p h.2
+    have hflow := buildExactFlow_sound p cfg
+    let acc1 := runRpoAccWith affineOriginsSpec p cfg flow hflow mprot h.1 h.2
+      ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
+    have hhdr1 := acc1.inv.hdr
+    have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+    have hsmall1 : acc1.prog.numSlots < 2 ^ 32 := by rw [hhdr1.numSlots_eq]; exact h.2
+    have hbw1 : cfg.blockStart.size = cfg.numBlocks ∧ cfg.blockEnd.size = cfg.numBlocks ∧
+        ∀ b < cfg.numBlocks, cfg.blockStart[b]!.toNat < cfg.blockEnd[b]!.toNat ∧
+          cfg.blockEnd[b]!.toNat ≤ acc1.prog.numSlots ∧ acc1.prog.isLeader cfg.blockStart[b]!.toNat = true :=
+      ⟨hbw.1, hbw.2.1, fun b hb => by
+        obtain ⟨h1, h2, h3⟩ := hbw.2.2.2 b hb
+        exact ⟨h1, by rw [hhdr1.numSlots_eq]; exact h2, by rw [hhdr1.isLeader_eq]; exact h3⟩⟩
+    have hflow1 : ExactFlowSound acc1.prog cfg flow :=
+      exactFlowSound_of_affineRewrite p acc1.prog cfg flow hhdr1 acc1.specState.val acc1.inv.slotRewritten hflow
+    let acc2 := runRpoAccWith spillForwardSpec acc1.prog cfg flow hflow1 mprot hsz1 hsmall1 hbw1 hdisj
+    have hhdr2 := acc2.inv.hdr
+    have hsz2 : acc2.prog.slots.size = 16 * acc2.prog.numSlots := by rw [hhdr2.slotsSz_eq, hhdr2.numSlots_eq]; exact hsz1
+    let acc3 := runFrameWinAccWith acc2.prog cfg mprot hsz2
+    have hhdr3 := acc3.hdr
+    exact {
+      version_eq  := hhdr3.version_eq.trans (hhdr2.version_eq.trans hhdr1.version_eq)
+      cfg_eq      := hhdr3.cfg_eq.trans (hhdr2.cfg_eq.trans hhdr1.cfg_eq)
+      entryPc_eq  := hhdr3.entryPc_eq.trans (hhdr2.entryPc_eq.trans hhdr1.entryPc_eq)
+      numSlots_eq := hhdr3.numSlots_eq.trans (hhdr2.numSlots_eq.trans hhdr1.numSlots_eq)
+      leaders_eq  := hhdr3.leaders_eq.trans (hhdr2.leaders_eq.trans hhdr1.leaders_eq)
+      rawText_eq  := hhdr3.rawText_eq.trans (hhdr2.rawText_eq.trans hhdr1.rawText_eq)
+      slotsSz_eq  := hhdr3.slotsSz_eq.trans (hhdr2.slotsSz_eq.trans hhdr1.slotsSz_eq)
+    }
+  · exact runFrameAndWindowRcePass_hdr p
+
+/-- Composed universal zero-validator IR optimization pipeline (`affineOrigins >>> spillForward >>> frameAndWindowRce`),
+    fused to compute `(cfg, flow, mprot)` once with zero redundant liveness or CFG rebuilds. -/
+def optimizePackedCore : VerifiedPackedPass packedSemantics.runFuel where
+  name       := "optimizePackedCore"
+  run        := runOptimizePackedCore
+  entryPc_eq := fun p => (runOptimizePackedCore_hdr p).entryPc_eq
+  wf         := fun p hwf => (runOptimizePackedCore_hdr p).wf hwf
+  sound      := fun p sys hsys fuel vm hentry => by
+    unfold runOptimizePackedCore
+    split
+    · rename_i h
+      dsimp only
+      let cfg := buildFastCfgNoLiveness p
+      let flow := buildExactFlow p cfg
+      let mprot := buildMacroProtected p
+      have hbw := buildFastCfgNoLiveness_blocks_wf p h.2
+      have hdisj := buildFastCfgNoLiveness_blocks_disjoint p h.2
+      have hflow := buildExactFlow_sound p cfg
+      have hmprot := buildMacroProtected_spec p
+      let acc1 := runRpoAccWith affineOriginsSpec p cfg flow hflow mprot h.1 h.2
+        ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
+      have hhdr1 := acc1.inv.hdr
+      have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+      have hsmall1 : acc1.prog.numSlots < 2 ^ 32 := by rw [hhdr1.numSlots_eq]; exact h.2
+      have hbw1 : cfg.blockStart.size = cfg.numBlocks ∧ cfg.blockEnd.size = cfg.numBlocks ∧
+          ∀ b < cfg.numBlocks, cfg.blockStart[b]!.toNat < cfg.blockEnd[b]!.toNat ∧
+            cfg.blockEnd[b]!.toNat ≤ acc1.prog.numSlots ∧ acc1.prog.isLeader cfg.blockStart[b]!.toNat = true :=
+        ⟨hbw.1, hbw.2.1, fun b hb => by
+          obtain ⟨h1, h2, h3⟩ := hbw.2.2.2 b hb
+          exact ⟨h1, by rw [hhdr1.numSlots_eq]; exact h2, by rw [hhdr1.isLeader_eq]; exact h3⟩⟩
+      have hflow1 : ExactFlowSound acc1.prog cfg flow :=
+        exactFlowSound_of_affineRewrite p acc1.prog cfg flow hhdr1 acc1.specState.val acc1.inv.slotRewritten hflow
+      have hmprot1 : MacroProtectedSpec acc1.prog mprot :=
+        macroProtected_of_affineRewrite p acc1.prog mprot hhdr1 acc1.specState.val acc1.inv.slotRewritten hmprot
+      let acc2 := runRpoAccWith spillForwardSpec acc1.prog cfg flow hflow1 mprot hsz1 hsmall1 hbw1 hdisj
+      have hhdr2 := acc2.inv.hdr
+      have hsz2 : acc2.prog.slots.size = 16 * acc2.prog.numSlots := by rw [hhdr2.slotsSz_eq, hhdr2.numSlots_eq]; exact hsz1
+      have hmprot2 : MacroProtectedSpec acc2.prog mprot :=
+        macroProtected_of_spillRewrite acc1.prog acc2.prog mprot hhdr2 acc2.specState.val acc2.inv.slotRewritten hmprot1
+      let acc3 := runFrameWinAccWith acc2.prog cfg mprot hsz2
+      have h1 := rpoAcc_sound affineOriginsSpec p cfg flow hflow mprot hmprot h.1 acc1 sys hsys fuel vm hentry
+      have h2 := rpoAcc_sound spillForwardSpec acc1.prog cfg flow hflow1 mprot hmprot1 hsz1 acc2 sys hsys fuel vm
+        (EntryState.transport hhdr1.entryPc_eq hentry)
+      have h3 := frameWinAcc_sound acc2.prog mprot hmprot2 hsz2 acc3 sys fuel vm
+      exact h3.trans (h2.trans h1)
+    · exact frameAndWindowRcePass.sound p sys hsys fuel vm hentry
 
 theorem optimizePackedCore_numSlots_eq (p : PackedIrProg) :
-    (optimizePackedCore.run p).numSlots = p.numSlots := by
-  simp only [optimizePackedCore, VerifiedPackedPass.seq, VerifiedPackedPass.compose, VerifiedPackedPass.id,
-    frameAndWindowRcePass_numSlots_eq, spillForwardPass_numSlots_eq, affineOriginsPass_numSlots_eq]
+    (optimizePackedCore.run p).numSlots = p.numSlots :=
+  (runOptimizePackedCore_hdr p).numSlots_eq
 
 #trjitt_verify_axioms mkRpoDataflowPass
 #trjitt_verify_axioms mkRpoDataflowPass_numSlots_eq

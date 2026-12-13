@@ -24,6 +24,8 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.Pass.Pipeline.optimizeSbpf_sound
 #trjitt_verify_axioms Trjitt.EndToEnd.sbpf_optimize_to_lnsym_e2e_sound
 #trjitt_verify_axioms Trjitt.EndToEnd.sbpf_optimize_to_zellicX86_e2e_sound
+#trjitt_verify_axioms Trjitt.Emit.Arm64.compileNonDivAluBlock_pure_lnsym_sound
+#trjitt_verify_axioms Trjitt.Emit.Arm64.compileAluBlock_arm64_sound
 
 /-- Assemble little-endian 32-bit words into a `ByteArray`. -/
 private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do
@@ -37,6 +39,11 @@ private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do
 
 /-- Select the compiled native JIT backend for the current host architecture. -/
 private def nativeBackendForHost : HostArch → Option JitBackend
+  | .arm64 => some {
+      name        := "arm64-lnsym"
+      compileSbpf := Trjitt.Emit.Arm64.compileSbpfArm64
+      compileIr   := Trjitt.Emit.Arm64.compileIrArm64
+    }
   | _ => none
 
 private def archName : HostArch → String
@@ -187,7 +194,7 @@ private def parseRunElfArgs (args : List String) : Except String (Option String 
 private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) : IO Unit := do
   let bName := match backend? with | some b => b.name | none => "ir-only"
   IO.println s!"trjitt v0.3.0 — verified Solana sBPF v0..v3 JIT over LNSym ARMv8-A & ZellicX86 (host: {archName arch}, backend: {bName})"
-  IO.println "  [AxiomGate] 15/15 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
+  IO.println "  [AxiomGate] 17/17 compile-time #trjitt_verify_axioms gates verified ⊆ [propext, Classical.choice, Quot.sound]"
 
   -- 1. Decode 4 raw ARMv8-A words through `leanprover/LNSym` (`decode_raw_inst`):
   let armWords : Array UInt32 := #[0xf9400009, 0x9100a929, 0xf9000009, 0xd65f03c0]
@@ -212,7 +219,7 @@ private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) 
   | _ =>
     throw <| IO.userError "ZellicX86.Decode.decode rejected valid x86-64 entry bytes"
 
-  -- 3. Execute raw W^X + LA48-guarded machine bytes natively:
+  -- 3. Execute raw W^X + LA48-guarded machine bytes natively + test deterministic per-iter buffer reset:
   match arch with
   | .arm64 =>
     let bytes := wordsToBytes armWords
@@ -220,12 +227,32 @@ private def runSmokeAndDefault (arch : HostArch) (backend? : Option JitBackend) 
     IO.println s!"  [Native ARM64 W^X + LA48] r0={res.regs[0]!} (expected 1379), elapsed={res.elapsedNs}ns"
     if res.regs[0]! != 1379 then
       throw <| IO.userError s!"native arm64 mismatch: {res.regs[0]!}"
+    -- Stateful 100-iter buffer reset & readback verification (42 + 1 = 43, never 42 + 100 = 142)
+    let mutCode := wordsToBytes #[0xf9404c09, 0xf940012a, 0x9100054a, 0xf900012a, 0xf900000a, 0xd65f03c0]
+    let seedInp := ByteArray.mk #[42, 0, 0, 0, 0, 0, 0, 0]
+    let mres ← execNativeFull mutCode 0 (Array.replicate 11 0) 1000 ByteArray.empty ByteArray.empty ByteArray.empty seedInp 100
+    if mres.regs[0]! != 43 || mres.input.get! 0 != 43 then
+      throw <| IO.userError s!"FFI per-iter mutable reset failed: r0={mres.regs[0]!}, input[0]={mres.input.get! 0}"
+    let rejected ← try
+      let _ ← execNative mutCode 2 (Array.replicate 11 0) 1000
+      pure false
+    catch _ => pure true
+    if !rejected then
+      throw <| IO.userError "FFI failed to reject unaligned AArch64 entryOff"
+    IO.println "  [FFI Hardening] LA48 <2^47 guards, 100-iter buffer reset + readback, and AArch64 alignment guard PASS"
   | .x86_64 =>
     let bytes := ByteArray.mk x64Bytes
     let res ← execNativeFull bytes 0 (#[1337] ++ Array.replicate 10 0) 1000
     IO.println s!"  [Native x86-64 W^X + LA48] r0={res.regs[0]!} (expected 1379), elapsed={res.elapsedNs}ns"
     if res.regs[0]! != 1379 then
       throw <| IO.userError s!"native x86-64 mismatch: {res.regs[0]!}"
+    let mutCode := ByteArray.mk #[0x48, 0x8b, 0xb7, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x06,
+                                  0x48, 0x83, 0xc0, 0x01, 0x48, 0x89, 0x06, 0x48, 0x89, 0x07, 0xc3]
+    let seedInp := ByteArray.mk #[42, 0, 0, 0, 0, 0, 0, 0]
+    let mres ← execNativeFull mutCode 0 (Array.replicate 11 0) 1000 ByteArray.empty ByteArray.empty ByteArray.empty seedInp 100
+    if mres.regs[0]! != 43 || mres.input.get! 0 != 43 then
+      throw <| IO.userError s!"FFI per-iter mutable reset failed: r0={mres.regs[0]!}, input[0]={mres.input.get! 0}"
+    IO.println "  [FFI Hardening] LA48 <2^47 guards and 100-iter buffer reset + readback PASS"
   | .unknown =>
     pure ()
 

@@ -11,7 +11,13 @@ import Trjitt.Pass.WindowedRce
 import Trjitt.Pass.DynamicFrame
 import Trjitt.Pass.Peephole
 import Trjitt.Pass.Pipeline
+import Trjitt.Lcnf.Syntax
+import Trjitt.Lcnf.Sem
+import Trjitt.Lcnf.LinearCheck
+import Trjitt.Lcnf.LowerToSbpf
 import Trjitt.Tactics.Core
+import Trjitt.Emit.Arm64Encoder
+import Trjitt.Emit.Arm64
 import Trjitt.NativeExec
 import Trjitt.Cfg.MultiBlock
 import Trjitt.Examples.SolanaVault

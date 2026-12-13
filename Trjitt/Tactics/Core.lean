@@ -418,8 +418,25 @@ section BitfieldTactic
 
 /-- Helper: extract a concrete `Nat` literal from an `Expr` (handling `OfNat.ofNat`, `Nat.lit`, etc.). -/
 private def getNatLit? (e : Expr) : MetaM (Option Nat) := do
-  let e ← whnf e
-  return e.nat?
+  if let some n ← getNatValue? e then
+    return some n
+  if let some n ← (evalNat e).run then
+    return some n
+  let e' ← whnf e
+  if let some n ← getNatValue? e' then
+    return some n
+  return none
+
+/-- Helper: extract a concrete `UInt32` value `< 2^32` from a closed `UInt32` literal expression. -/
+private def getU32NatLit? (e : Expr) : MetaM (Option Nat) := do
+  if e.isAppOfArity ``OfNat.ofNat 3 then
+    if let some n ← getNatLit? e.getAppArgs[1]! then
+      return some (n % 2 ^ 32)
+  if e.isAppOfArity ``UInt32.ofNat 1 then
+    if let some n ← getNatLit? e.getAppArgs[0]! then
+      return some (n % 2 ^ 32)
+  let bNat ← mkAppM ``UInt32.toNat #[e]
+  getNatLit? bNat
 
 /-- Check whether an expression is `BitVec.setWidth 32 v` or `BitVec.zeroExtend 32 v`,
 returning `(kExpr, vExpr)` where `v : BitVec k`. -/
@@ -430,15 +447,30 @@ private def matchExtend32? (e : Expr) : Option (Expr × Expr) :=
   else
     none
 
+theorem bv_zeroExtend_eq_setWidth {k : Nat} (n : Nat) (v : BitVec k) :
+    v.zeroExtend n = v.setWidth n := rfl
+
+/-- Build a pure-kernel proof of a closed decidable proposition using `of_decide_eq_true`
+under full definitional reduction (zero `native_decide`). -/
+private def mkKernelDecideTrue (prop : Expr) : MetaM (Option Expr) := do
+  let some decInst ← synthInstance? (← mkAppM ``Decidable #[prop]) | return none
+  withTransparency .all do
+    let dec ← mkAppOptM ``Decidable.decide #[prop, decInst]
+    if ← isDefEq dec (mkConst ``Bool.true) then
+      let pf ← mkAppOptM ``of_decide_eq_true #[prop, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+      return some pf
+    return none
+
 /-- Custom `simproc` for `((v.setWidth 32) <<< s).extractLsb' lo len`:
-automatically discharges disjoint slices to `0#len` and exact slices to `v` via pure kernel terms. -/
+automatically discharges disjoint slices to `0#len`, exact slices to `v`, and constant slices
+to `0#len` via pure kernel terms. -/
 simproc_decl trjittExtractShiftSimproc (BitVec.extractLsb' _ _ _) := fun e => do
   let args := e.getAppArgs
   if args.size != 4 then return .continue
   let wExpr := args[0]!
-  let xExpr := args[1]!
-  let loExpr := args[2]!
-  let lenExpr := args[3]!
+  let loExpr := args[1]!
+  let lenExpr := args[2]!
+  let xExpr := args[3]!
   if (← getNatLit? wExpr) != some 32 then return .continue
   let some lo ← getNatLit? loExpr | return .continue
   let some len ← getNatLit? lenExpr | return .continue
@@ -447,8 +479,8 @@ simproc_decl trjittExtractShiftSimproc (BitVec.extractLsb' _ _ _) := fun e => do
     let xArgs := xExpr.getAppArgs
     let pf ← mkAppM ``bv_extractLsb'_or #[xArgs[4]!, xArgs[5]!, loExpr, lenExpr]
     let rhs ← mkAppM ``HOr.hOr #[
-      ← mkAppM ``BitVec.extractLsb' #[xArgs[4]!, loExpr, lenExpr],
-      ← mkAppM ``BitVec.extractLsb' #[xArgs[5]!, loExpr, lenExpr]]
+      ← mkAppM ``BitVec.extractLsb' #[loExpr, lenExpr, xArgs[4]!],
+      ← mkAppM ``BitVec.extractLsb' #[loExpr, lenExpr, xArgs[5]!]]
     return .visit { expr := rhs, proof? := some pf }
   -- Case 2: `((v.setWidth 32) <<< s).extractLsb' lo len`
   if xExpr.isAppOfArity ``HShiftLeft.hShiftLeft 6 then
@@ -461,16 +493,14 @@ simproc_decl trjittExtractShiftSimproc (BitVec.extractLsb' _ _ _) := fun e => do
           let disjProp ← mkAppM ``Or #[
             ← mkAppM ``LE.le #[← mkAppM ``HAdd.hAdd #[loExpr, lenExpr], shiftExpr],
             ← mkAppM ``LE.le #[← mkAppM ``HAdd.hAdd #[shiftExpr, kExpr], loExpr]]
-          let some decInst ← synthInstance? (← mkAppM ``Decidable #[disjProp]) | return .continue
-          let disjPf ← mkAppOptM ``of_decide_eq_true #[disjProp, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+          let some disjPf ← mkKernelDecideTrue disjProp | return .continue
           let pf ← mkAppOptM ``bv_extractLsb'_setWidth_shiftLeft_disjoint
             #[kExpr, vExpr, shiftExpr, loExpr, lenExpr, disjPf]
           let zeroRhs ← mkAppM ``BitVec.ofNat #[lenExpr, mkNatLit 0]
           return .done { expr := zeroRhs, proof? := some pf }
         else if lo == s && len == k && s + k ≤ 32 then
           let bndProp ← mkAppM ``LE.le #[← mkAppM ``HAdd.hAdd #[shiftExpr, kExpr], mkNatLit 32]
-          let some decInst ← synthInstance? (← mkAppM ``Decidable #[bndProp]) | return .continue
-          let bndPf ← mkAppOptM ``of_decide_eq_true #[bndProp, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+          let some bndPf ← mkKernelDecideTrue bndProp | return .continue
           let pf ← mkAppOptM ``bv_extractLsb'_setWidth_shiftLeft_exact
             #[kExpr, vExpr, shiftExpr, bndPf]
           return .done { expr := vExpr, proof? := some pf }
@@ -479,18 +509,22 @@ simproc_decl trjittExtractShiftSimproc (BitVec.extractLsb' _ _ _) := fun e => do
     if let some k ← getNatLit? kExpr then
       if k ≤ lo then
         let leProp ← mkAppM ``LE.le #[kExpr, loExpr]
-        let some decInst ← synthInstance? (← mkAppM ``Decidable #[leProp]) | return .continue
-        let lePf ← mkAppOptM ``of_decide_eq_true #[leProp, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+        let some lePf ← mkKernelDecideTrue leProp | return .continue
         let pf ← mkAppOptM ``bv_extractLsb'_setWidth_disjoint
           #[kExpr, vExpr, loExpr, lenExpr, lePf]
         let zeroRhs ← mkAppM ``BitVec.ofNat #[lenExpr, mkNatLit 0]
         return .done { expr := zeroRhs, proof? := some pf }
       else if lo == 0 && len == k && k ≤ 32 then
         let bndProp ← mkAppM ``LE.le #[kExpr, mkNatLit 32]
-        let some decInst ← synthInstance? (← mkAppM ``Decidable #[bndProp]) | return .continue
-        let bndPf ← mkAppOptM ``of_decide_eq_true #[bndProp, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+        let some bndPf ← mkKernelDecideTrue bndProp | return .continue
         let pf ← mkAppOptM ``bv_extractLsb'_setWidth_exact #[kExpr, vExpr, bndPf]
         return .done { expr := vExpr, proof? := some pf }
+  -- Case 4: Closed constant slice equal to `0#len`
+  if !xExpr.hasFVar && !xExpr.hasMVar then
+    let zeroRhs ← mkAppM ``BitVec.ofNat #[lenExpr, mkNatLit 0]
+    if ← withTransparency .all (isDefEq e zeroRhs) then
+      let pf ← withTransparency .all (mkEqRefl zeroRhs)
+      return .done { expr := zeroRhs, proof? := some pf }
   return .continue
 
 /-- Custom `simproc` for `((v.setWidth 32) <<< s) &&& mask`:
@@ -516,21 +550,23 @@ simproc_decl trjittAndMaskSimproc ((_ : BitVec 32) &&& (_ : BitVec 32)) := fun e
     let shiftExpr := sArgs[5]!
     if let some (kExpr, vExpr) := matchExtend32? inner then
       if let (some _, some _) := (← getNatLit? kExpr, ← getNatLit? shiftExpr) then
-        let ext ← mkAppM ``BitVec.extractLsb' #[mExpr, shiftExpr, kExpr]
+        let ext ← mkAppM ``BitVec.extractLsb' #[shiftExpr, kExpr, mExpr]
         let zeroK ← mkAppM ``BitVec.ofNat #[kExpr, mkNatLit 0]
-        if ← isDefEq ext zeroK then
-          let pf ← mkAppOptM ``bv_and_setWidth_shiftLeft_eq_zero
-            #[kExpr, vExpr, shiftExpr, mExpr, ← mkEqRefl zeroK]
+        if ← withTransparency .all (isDefEq ext zeroK) then
+          let pf ← withTransparency .all do
+            mkAppOptM ``bv_and_setWidth_shiftLeft_eq_zero
+              #[kExpr, vExpr, shiftExpr, mExpr, ← mkEqRefl zeroK]
           let zero32 ← mkAppM ``BitVec.ofNat #[mkNatLit 32, mkNatLit 0]
           return .done { expr := zero32, proof? := some pf }
   -- Unshifted field `(v.setWidth 32) &&& m`
   if let some (kExpr, vExpr) := matchExtend32? xExpr then
     if let some _ ← getNatLit? kExpr then
-      let ext ← mkAppM ``BitVec.extractLsb' #[mExpr, mkNatLit 0, kExpr]
+      let ext ← mkAppM ``BitVec.extractLsb' #[mkNatLit 0, kExpr, mExpr]
       let zeroK ← mkAppM ``BitVec.ofNat #[kExpr, mkNatLit 0]
-      if ← isDefEq ext zeroK then
-        let pf ← mkAppOptM ``bv_and_setWidth_eq_zero
-          #[kExpr, vExpr, mExpr, ← mkEqRefl zeroK]
+      if ← withTransparency .all (isDefEq ext zeroK) then
+        let pf ← withTransparency .all do
+          mkAppOptM ``bv_and_setWidth_eq_zero
+            #[kExpr, vExpr, mExpr, ← mkEqRefl zeroK]
         let zero32 ← mkAppM ``BitVec.ofNat #[mkNatLit 32, mkNatLit 0]
         return .done { expr := zero32, proof? := some pf }
   return .continue
@@ -560,8 +596,7 @@ simproc_decl trjittUshrSimproc ((_ : BitVec 32) >>> (_ : Nat)) := fun e => do
       if let (some k, some s) := (← getNatLit? kExpr, ← getNatLit? shiftExpr) then
         if s + k ≤ r then
           let leProp ← mkAppM ``LE.le #[← mkAppM ``HAdd.hAdd #[shiftExpr, kExpr], rExpr]
-          let some decInst ← synthInstance? (← mkAppM ``Decidable #[leProp]) | return .continue
-          let lePf ← mkAppOptM ``of_decide_eq_true #[leProp, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+          let some lePf ← mkKernelDecideTrue leProp | return .continue
           let pf ← mkAppOptM ``bv_ushiftRight_setWidth_shiftLeft_eq_zero
             #[kExpr, vExpr, shiftExpr, rExpr, lePf]
           let zero32 ← mkAppM ``BitVec.ofNat #[mkNatLit 32, mkNatLit 0]
@@ -571,8 +606,7 @@ simproc_decl trjittUshrSimproc ((_ : BitVec 32) >>> (_ : Nat)) := fun e => do
     if let some k ← getNatLit? kExpr then
       if k ≤ r then
         let leProp ← mkAppM ``LE.le #[kExpr, rExpr]
-        let some decInst ← synthInstance? (← mkAppM ``Decidable #[leProp]) | return .continue
-        let lePf ← mkAppOptM ``of_decide_eq_true #[leProp, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+        let some lePf ← mkKernelDecideTrue leProp | return .continue
         let pf ← mkAppOptM ``bv_ushiftRight_setWidth_eq_zero #[kExpr, vExpr, rExpr, lePf]
         let zero32 ← mkAppM ``BitVec.ofNat #[mkNatLit 32, mkNatLit 0]
         return .done { expr := zero32, proof? := some pf }
@@ -588,12 +622,11 @@ simproc_decl trjittU32ShlSimproc (UInt32.toBitVec ((_ : UInt32) <<< (_ : UInt32)
   let aExpr := sArgs[4]!
   let bExpr := sArgs[5]!
   if bExpr.hasFVar || bExpr.hasMVar then return .continue
-  let bNat ← mkAppM ``UInt32.toNat #[bExpr]
-  let some k ← getNatLit? bNat | return .continue
+  let some k ← getU32NatLit? bExpr | return .continue
   if k < 32 then
+    let bNat ← mkAppM ``UInt32.toNat #[bExpr]
     let ltProp ← mkAppM ``LT.lt #[bNat, mkNatLit 32]
-    let some decInst ← synthInstance? (← mkAppM ``Decidable #[ltProp]) | return .continue
-    let ltPf ← mkAppOptM ``of_decide_eq_true #[ltProp, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+    let some ltPf ← mkKernelDecideTrue ltProp | return .continue
     let pf ← mkAppM ``u32_toBitVec_shiftLeft_lt #[aExpr, bExpr, ltPf]
     let rhs ← mkAppM ``HShiftLeft.hShiftLeft #[← mkAppM ``UInt32.toBitVec #[aExpr], mkNatLit k]
     return .visit { expr := rhs, proof? := some pf }
@@ -609,12 +642,11 @@ simproc_decl trjittU32ShrSimproc (UInt32.toBitVec ((_ : UInt32) >>> (_ : UInt32)
   let aExpr := sArgs[4]!
   let bExpr := sArgs[5]!
   if bExpr.hasFVar || bExpr.hasMVar then return .continue
-  let bNat ← mkAppM ``UInt32.toNat #[bExpr]
-  let some k ← getNatLit? bNat | return .continue
+  let some k ← getU32NatLit? bExpr | return .continue
   if k < 32 then
+    let bNat ← mkAppM ``UInt32.toNat #[bExpr]
     let ltProp ← mkAppM ``LT.lt #[bNat, mkNatLit 32]
-    let some decInst ← synthInstance? (← mkAppM ``Decidable #[ltProp]) | return .continue
-    let ltPf ← mkAppOptM ``of_decide_eq_true #[ltProp, decInst, ← mkEqRefl (mkConst ``Bool.true)]
+    let some ltPf ← mkKernelDecideTrue ltProp | return .continue
     let pf ← mkAppM ``u32_toBitVec_shiftRight_lt #[aExpr, bExpr, ltPf]
     let rhs ← mkAppM ``HShiftRight.hShiftRight #[← mkAppM ``UInt32.toBitVec #[aExpr], mkNatLit k]
     return .visit { expr := rhs, proof? := some pf }
@@ -628,9 +660,11 @@ elab "trjitt_bitfield" : tactic => do
   evalTactic (← `(tactic|
     simp only [
       trjitt_bitfield_simp,
+      bv_zeroExtend_eq_setWidth,
       UInt32.toBitVec_or, UInt32.toBitVec_and, UInt32.toBitVec_ofBitVec,
       u16_toUInt32_toBitVec, u8_toUInt32_toBitVec,
       trjittU32ShlSimproc, trjittU32ShrSimproc,
+      bv_extractLsb'_or, bv_or_and, bv_or_ushiftRight,
       trjittExtractShiftSimproc, trjittAndMaskSimproc, trjittUshrSimproc,
       BitVec.zero_or, BitVec.or_zero, BitVec.zero_and, BitVec.and_zero,
       UInt16.ofBitVec_toBitVec, UInt32.ofBitVec_toBitVec,

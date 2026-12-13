@@ -18,6 +18,7 @@ import Trjitt.Pass.SpeculativeTrace
 import Trjitt.Pass.CorpusSuperopt
 import Trjitt.Pass.SpaceAge1Pass
 import Trjitt.Pass.SpillForward
+import Trjitt.Pass.FullPipeline
 import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem
 import Trjitt.Lcnf.LinearCheck

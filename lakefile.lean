@@ -60,8 +60,16 @@ target libleansvm_jit pkg : Dynlib := do
         "-Wl,-install_name,@rpath/" ++ libName]
     else
       #["-Wl,-rpath," ++ leanLibDir.toString]
+  -- Lake links `-lLake_shared` inside `--as-needed`. On Linux that library defines none of the
+  -- symbols this one imports (they live in `libleanshared.so`, which it only depends on), so the
+  -- linker drops it and the result has no DT_NEEDED on the Lean runtime: `dlopen` then fails with
+  -- undefined `l_Lean_*` symbols. Name `libleanshared` directly, outside `--as-needed`. These are
+  -- traced (unlike the machine-specific rpath), so changing them relinks.
+  let runtimeArgs :=
+    if System.Platform.isOSX || System.Platform.isWindows then #[]
+    else #["-Wl,--no-as-needed", "-lleanshared"]
   transJob.bindM fun trans => do
     let localMods := trans.filter (fun m => m.pkg.keyName == pkg.keyName) |>.push mod
     let oJobs ← localMods.mapM (fun m => m.oExport.fetch)
     buildLeanSharedLib "leansvm_jit" (pkg.sharedLibDir / libName)
-      (oJobs.push ffiO |>.push cabiO) #[] rpathArgs #[] (linkDeps := true)
+      (oJobs.push ffiO |>.push cabiO) #[] rpathArgs runtimeArgs (linkDeps := true)

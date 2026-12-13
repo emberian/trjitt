@@ -2165,21 +2165,51 @@ def scanMacroAt (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         matchCsel64 p1 fl exitMask live flow pc
     | _ => none
 
-/-- Builder wiring `ExactFlow` (computed over `buildCfgSummary p1` only when `!fl.hasCallReg`) into `scanMacroAt`. -/
+/-- Minimal `CfgSummary` containing `(numBlocks, blockStart, blockEnd, pcToBlock)` for `buildExactFlow`
+    (skips successor scanning, RPO DFS, and full-sweep liveness while staying 100% kernel-`decide` reducible). -/
+def buildFlowBlocksOnlyCfg (p : PackedIrProg) : CfgSummary :=
+  let n := p.numSlots
+  let (starts, ends, p2b) := partitionBlocksLoop p n 0 #[] #[] (zeroByteArray (4 * n))
+  { numBlocks := starts.size, blockStart := starts, blockEnd := ends, pcToBlock := p2b,
+    rpoOrder := #[], predCount := ByteArray.empty, singlePred := ByteArray.empty,
+    liveIn := ByteArray.empty, liveOut := ByteArray.empty,
+    hasInternalCalls := false, hasSyscalls := false, hasCallReg := false }
+
+/-- Builder wiring `ExactFlow` (computed over `buildFlowBlocksOnlyCfg p1` only when `!fl.hasCallReg`) into `scanMacroAt`. -/
 def mkMacroScanner (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16) (live : ByteArray) :
     CertifiedScanner p1 fl exitMask live :=
-  let flow : ExactFlow := if fl.hasCallReg then default else buildExactFlow p1 (buildCfgSummary p1)
+  let flow : ExactFlow := if fl.hasCallReg then default else buildExactFlow p1 (buildFlowBlocksOnlyCfg p1)
   scanMacroAt p1 fl exitMask live flow
+
+/-- Arity-1 concrete-return runner hoisting `buildExactFlow` ONCE per program `p`
+    (prevents Lean 4 LCNF arity-7 closure merging from sinking `buildExactFlow` inside the per-slot `pc` loop!). -/
+def runMacroAndBranchFusion (p : PackedIrProg) : PackedIrProg :=
+  let fl := scanProgFlags p
+  let flow : ExactFlow :=
+    if fl.hasMacroOp || fl.hasCallReg || p.slots.size != 16 * p.numSlots then default
+    else buildExactFlow p (buildFlowBlocksOnlyCfg p)
+  applyCertifiedScanner (fun p1 fl1 exitMask live => scanMacroAt p1 fl1 exitMask live flow) p
 
 /-- **Verified Single-Pass Macro & Branch Fusion Pass (`macroAndBranchFusionPass`):**
     Fuses all 19 `MacroKind`s + `.fusedCmpBranch` in one greedy left-to-right pass over
     `FastLiveness`-accelerated backward liveness and `O(1)` dominating window specs. -/
-def macroAndBranchFusionPass : VerifiedPackedPass packedSemantics.runFuel :=
-  mkVerifiedMacroPass "macroAndBranchFusion" mkMacroScanner
+def macroAndBranchFusionPass : VerifiedPackedPass packedSemantics.runFuel where
+  name       := "macroAndBranchFusion"
+  run        := runMacroAndBranchFusion
+  entryPc_eq := fun p => by
+    unfold runMacroAndBranchFusion
+    exact (applyCertifiedScanner_sound _ p).1
+  wf         := fun p => by
+    unfold runMacroAndBranchFusion
+    exact (applyCertifiedScanner_sound _ p).2.2.1
+  sound      := fun p => by
+    unfold runMacroAndBranchFusion
+    exact (applyCertifiedScanner_sound _ p).2.2.2
 
 theorem macroAndBranchFusionPass_numSlots_eq (p : PackedIrProg) :
-    (macroAndBranchFusionPass.run p).numSlots = p.numSlots :=
-  mkVerifiedMacroPass_numSlots_eq "macroAndBranchFusion" mkMacroScanner p
+    (macroAndBranchFusionPass.run p).numSlots = p.numSlots := by
+  dsimp only [macroAndBranchFusionPass, runMacroAndBranchFusion]
+  exact (applyCertifiedScanner_sound _ p).2.1
 
 /-- **Full Composed Verified Optimization Pipeline (`optimizePackedFull`):**
     `optimizePackedCore >>> macroAndBranchFusionPass`. -/
@@ -2249,7 +2279,7 @@ theorem nonvac_fusedCmpBranch :
     (macroAndBranchFusionPass.run
       (mkTestProg [.alu64Imm .and 1 7, .jcc64Imm .eq 1 1 0, .alu64Imm .mov 0 1, .exit] [0, 2, 3])).getSlot 0 =
     .fusedCmpBranch false true .and .eq 1 0 1 7 0 := by
-  dsimp only [macroAndBranchFusionPass, mkVerifiedMacroPass, applyCertifiedScanner, computeVerifiedLiveness]
+  dsimp only [macroAndBranchFusionPass, runMacroAndBranchFusion, applyCertifiedScanner, computeVerifiedLiveness]
   rw [livenessFixpoint]; dsimp only
   rw [dite_eq_left_of_eq_true (eq_true (by decide))]; rw [livenessFixpoint]; dsimp only
   rw [dite_eq_right_of_eq_false (eq_false (by decide))]

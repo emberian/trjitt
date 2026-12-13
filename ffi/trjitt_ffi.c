@@ -80,11 +80,11 @@ static int ptr_range_strictly_below_la48(const void *ptr, size_t len) {
     return 1;
 }
 
-static lean_obj_res mk_la48_error(const char *label, const void *ptr, size_t len) {
+static lean_obj_res mk_la48_error(const char *label, uint64_t addr, size_t len) {
     char msg[256];
     snprintf(msg, sizeof(msg),
              "trjitt_exec_native: %s buffer [0x%llx, +0x%zx) violates canonical LA48 (< 2^47) user-VA guard",
-             label, (unsigned long long)(uintptr_t)ptr, len);
+             label, (unsigned long long)addr, len);
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 
@@ -168,8 +168,9 @@ static lean_obj_res trjitt_exec_core(
             lean_mk_string("trjitt_exec_native: Apple Silicon MAP_JIT mmap failed")));
     }
     if (!ptr_range_strictly_below_la48(mem, map_len)) {
+        uint64_t bad = (uint64_t)(uintptr_t)mem;
         munmap(mem, map_len);
-        return mk_la48_error("code", mem, map_len);
+        return mk_la48_error("code", bad, map_len);
     }
     pthread_jit_write_protect_np(0);
     memcpy(mem, lean_sarray_cptr(code_ba), code_len);
@@ -183,8 +184,9 @@ static lean_obj_res trjitt_exec_core(
             lean_mk_string("trjitt_exec_native: RW mmap failed")));
     }
     if (!ptr_range_strictly_below_la48(mem, map_len)) {
+        uint64_t bad = (uint64_t)(uintptr_t)mem;
         munmap(mem, map_len);
-        return mk_la48_error("code", mem, map_len);
+        return mk_la48_error("code", bad, map_len);
     }
     memcpy(mem, lean_sarray_cptr(code_ba), code_len);
     if (mprotect(mem, map_len, PROT_READ | PROT_EXEC) != 0) {
@@ -226,39 +228,44 @@ static lean_obj_res trjitt_exec_core(
     memset(&ctx, 0, sizeof(ctx));
 
     if (!ptr_range_strictly_below_la48(&ctx, sizeof(ctx))) {
+        uint64_t bad = (uint64_t)(uintptr_t)&ctx;
         munmap(mem, map_len);
         free(st_buf);
         free(hp_buf);
         free(in_buf);
-        return mk_la48_error("ctx", &ctx, sizeof(ctx));
+        return mk_la48_error("ctx", bad, sizeof(ctx));
     }
     if (!ptr_range_strictly_below_la48(ro_src, ro_len)) {
+        uint64_t bad = (uint64_t)(uintptr_t)ro_src;
         munmap(mem, map_len);
         free(st_buf);
         free(hp_buf);
         free(in_buf);
-        return mk_la48_error("rodata", ro_src, ro_len);
+        return mk_la48_error("rodata", bad, ro_len);
     }
     if (!ptr_range_strictly_below_la48(st_buf, st_len)) {
+        uint64_t bad = (uint64_t)(uintptr_t)st_buf;
         munmap(mem, map_len);
         free(st_buf);
         free(hp_buf);
         free(in_buf);
-        return mk_la48_error("stack", st_buf, st_len);
+        return mk_la48_error("stack", bad, st_len);
     }
     if (!ptr_range_strictly_below_la48(hp_buf, hp_len)) {
+        uint64_t bad = (uint64_t)(uintptr_t)hp_buf;
         munmap(mem, map_len);
         free(st_buf);
         free(hp_buf);
         free(in_buf);
-        return mk_la48_error("heap", hp_buf, hp_len);
+        return mk_la48_error("heap", bad, hp_len);
     }
     if (!ptr_range_strictly_below_la48(in_buf, in_len)) {
+        uint64_t bad = (uint64_t)(uintptr_t)in_buf;
         munmap(mem, map_len);
         free(st_buf);
         free(hp_buf);
         free(in_buf);
-        return mk_la48_error("input", in_buf, in_len);
+        return mk_la48_error("input", bad, in_len);
     }
 
     uint64_t seed_regs[11];

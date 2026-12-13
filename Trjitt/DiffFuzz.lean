@@ -882,28 +882,35 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
       heap := ByteArray.empty, input := inputBytes, fuel := 200
     }
   | 2 =>
-    -- Internal helper call (`callImm`) verifying callee-saved `r6..r9` + `r10` restoration
+    -- Nested depth-2 internal helper calls (`callImm`) verifying callee-saved `r6..r9` + `r10` + nested LR restoration!
     let (k1, r3) := randVal64 r
     let (k2, r4) := randVal64 r3
     r := r4
     let initRegs : Array UInt64 := #[0, 0x400000000, k1, k2, 0, 0, 0x6666, 0x7777, 0x8888, 0x9999, 0x200000100]
     let insns : Array Insn := #[
-      -- Caller (PC 0..6): call helper twice, verify r6..r9 + r10 untouched!
+      -- Caller (PC 0..6): call mid-helper twice, verify r6..r9 + r10 untouched!
       .alu64Imm .mov 2 10,
-      .callImm 7,               -- PC 1 -> calls PC 7
-      .alu64Reg .add 2 0,       -- PC 2: r2 += helper(10)
-      .callImm 7,               -- PC 3 -> calls PC 7 again
+      .callImm 7,               -- PC 1 -> calls mid-helper (PC 7)
+      .alu64Reg .add 2 0,       -- PC 2: r2 += mid(10)
+      .callImm 7,               -- PC 3 -> calls mid-helper again
       .alu64Reg .add 0 6,       -- PC 4: add preserved r6
       .alu64Reg .xor 0 7,       -- PC 5: xor preserved r7
       .exit,                    -- PC 6: top-level exit
-      -- Callee (PC 7..13): clobber r6..r9, read input, return r0
+      -- Mid-helper (PC 7..14): clobber r6..r9, call leaf-helper (PC 15), fold preserved r6, return
       .alu64Imm .mov 6 0x1111,
       .alu64Imm .mov 7 0x2222,
       .alu64Imm .mov 8 0x3333,
       .alu64Imm .mov 9 0x4444,
+      .callImm 15,              -- PC 11 -> nested depth-2 call to leaf!
+      .alu64Reg .add 0 6,       -- PC 12: verifies mid's r6 (0x1111) survived leaf clobber!
+      .alu64Reg .add 0 2,       -- PC 13
+      .exit,                    -- PC 14: returns to caller!
+      -- Leaf-helper (PC 15..19): clobber r6..r9 again, read input, return r0
+      .alu64Imm .mov 6 0xAAAA,
+      .alu64Imm .mov 7 0xBBBB,
       .ldx .b8 0 1 0,
-      .alu64Reg .add 0 2,
-      .exit                     -- returns to caller!
+      .alu64Imm .add 0 77,
+      .exit                     -- PC 19: returns to mid-helper!
     ]
     return {
       seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,

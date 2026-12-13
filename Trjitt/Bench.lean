@@ -274,21 +274,27 @@ def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array Be
       let warmIters := Nat.min 10000 bc.iters
       let _ ← execNative code 0 bc.initVm.regs bc.initVm.cu
         bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data warmIters
-      -- 3. Timed production run (`iters` iterations, deterministic mutable buffer reset per iter)
-      let res ← execNative code 0 bc.initVm.regs bc.initVm.cu
-        bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data bc.iters
-      if res.exitCode != 0 || res.cuLeft != expVm.cu || res.regs[0]! != expVm.getReg 0 then
-        throw <| IO.userError s!"bench {bc.name} [{mode}]: post-iter drift! (ec={res.exitCode}, cu={res.cuLeft} vs {expVm.cu}, r0={res.regs[0]!} vs {expVm.getReg 0})"
+      -- 3. Timed production run (best-of-3 trials of `iters` to reject OS preemption / P-vs-E-core outliers)
+      let mut bestNs : UInt64 := 0xFFFFFFFFFFFFFFFF
+      let mut finalR0 : UInt64 := 0
+      for _ in [0:3] do
+        let res ← execNative code 0 bc.initVm.regs bc.initVm.cu
+          bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data bc.iters
+        if res.exitCode != 0 || res.cuLeft != expVm.cu || res.regs[0]! != expVm.getReg 0 then
+          throw <| IO.userError s!"bench {bc.name} [{mode}]: post-iter drift! (ec={res.exitCode}, cu={res.cuLeft} vs {expVm.cu}, r0={res.regs[0]!} vs {expVm.getReg 0})"
+        if res.elapsedNs < bestNs then
+          bestNs := res.elapsedNs
+        finalR0 := res.regs[0]!
       return {
         name := bc.name
         version := bc.prog.version
         mode
         iters := bc.iters
         cuPerCall
-        elapsedNs := res.elapsedNs.toNat
+        elapsedNs := bestNs.toNat
         codeBytes := code.size
         stats
-        r0 := res.regs[0]!
+        r0 := finalR0
       }
 
     let sbpfCode := backend.compileSbpf bc.prog

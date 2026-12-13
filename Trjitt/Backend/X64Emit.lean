@@ -1241,6 +1241,21 @@ def remapShrunkOffset (checkpoints : Array (UInt32 × UInt32)) (oldOff : Nat) : 
     if idx == 0 then oldOff
     else oldOff - checkpoints[idx - 1]!.2.toNat
 
+/-- Total bulk-`memcpy` byte-slice copier appending `src[cursor .. limit)` onto `out`
+    (`exact := false` reuses pre-allocated capacity with zero intermediate reallocations, and
+    unlike `while`, this definition is 100% kernel-transparent for `finalizeX64CodeBuf` proofs). -/
+@[inline] def appendByteSlice (out src : ByteArray) (cursor limit : Nat) : ByteArray :=
+  if cursor < limit then
+    if limit ≤ src.size then
+      src.copySlice cursor out out.size (limit - cursor) false
+    else
+      let rec go (rem idx : Nat) (acc : ByteArray) : ByteArray :=
+        match rem with
+        | 0 => acc
+        | rem' + 1 => go rem' (idx + 1) (acc.push (src.get! idx))
+      go (limit - cursor) cursor out
+  else out
+
 /-- **2-Pass O(N) Monotonic `rel8`/`rel32` Branch Relaxation (`finalizeX64CodeBuf`):**
     1. Identifies every relaxable `JMP rel32` (`kind = 2`, saves 3 B) and `Jcc rel32` (`kind = 3`,
        saves 4 B) whose Pass-1 offset fits in signed `[-128, 127]`.
@@ -1293,27 +1308,21 @@ def finalizeX64CodeBuf (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTarget
           if kind == fixupKindJmpRelax then
             -- Replace `[patchOff - 1 .. patchOff + 4)` (`0xE9 disp32`, 5 B) with `0xEB rel8` (2 B).
             let opcOff := patchOff - 1
-            while cursor < opcOff do
-              out := out.push (cb.bytes.get! cursor)
-              cursor := cursor + 1
+            out := appendByteSlice out cb.bytes cursor opcOff
             let rel8Off : Int := tgtNew - ((out.size + 2 : Nat) : Int)
             out := (out.push 0xEB).push (Int8.ofInt rel8Off).toUInt8
             cursor := patchOff + 4
           else
             -- Replace `[patchOff - 2 .. patchOff + 4)` (`0x0F (0x80+cc) disp32`, 6 B) with `(0x70+cc) rel8` (2 B).
             let opcOff := patchOff - 2
-            while cursor < opcOff do
-              out := out.push (cb.bytes.get! cursor)
-              cursor := cursor + 1
+            out := appendByteSlice out cb.bytes cursor opcOff
             let ccByte := cb.bytes.get! (patchOff - 1) - 0x10
             let rel8Off : Int := tgtNew - ((out.size + 2 : Nat) : Int)
             out := (out.push ccByte).push (Int8.ofInt rel8Off).toUInt8
             cursor := patchOff + 4
         else
           -- Non-shrunk 4-byte fixup: copy verbatim up to `patchOff`, then emit patched `Int32` LE!
-          while cursor < patchOff do
-            out := out.push (cb.bytes.get! cursor)
-            cursor := cursor + 1
+          out := appendByteSlice out cb.bytes cursor patchOff
           let disp : Int32 :=
             if kind == fixupKindPcTableEntry then
               Int32.ofInt (tgtNew - newPcTableOff)
@@ -1326,9 +1335,7 @@ def finalizeX64CodeBuf (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTarget
             |>.push (u >>> 16).toUInt8
             |>.push (u >>> 24).toUInt8
           cursor := patchOff + 4
-      while cursor < cb.bytes.size do
-        out := out.push (cb.bytes.get! cursor)
-        cursor := cursor + 1
+      out := appendByteSlice out cb.bytes cursor cb.bytes.size
       return out
     (finalBytes, newPcOffs)
 

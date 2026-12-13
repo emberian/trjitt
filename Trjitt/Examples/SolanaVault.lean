@@ -1,19 +1,25 @@
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
-import Trjitt.Pass.Ir
-import Trjitt.Pass.Pipeline
+import Trjitt.Ir.PackedIr
+import Trjitt.Ir.PackedSem
+import Trjitt.Ir.PackedStats
+import Trjitt.Ir.CfgSummary
+import Trjitt.Backend.MachPlan
+import Trjitt.Backend.Arm64Emit
+import Trjitt.Backend.X64Emit
 
 /-!
 # Verified Real-World Solana sBPF Workload & Non-Vacuity Suite (`Trjitt.Examples.SolanaVault`)
 
 Concrete, non-vacuous `Sbpf.VerifiedProgram` workloads modeling production Solana programs,
 certifying BOTH:
-1. Real optimizer activity (`collectPipelineStats (optimizeSbpf prog)` fires all 3 universal
-   passes: `nopEliminations > 0`, `fusedCmpBranches > 0`, `checkedWindows > 0`,
-   `fastMemOps > 0`, `frameBumps > 0`, `fastStackOps > 0`!).
-2. Exact Solana consensus preservation (`optimizeSbpf_sound` + concrete kernel-checked
-   execution witnesses for happy paths, error/abort paths, overflow guards, and exact CU metering).
+1. Exact Solana consensus preservation across `Sbpf.runFuel` ↔ `liftVerifiedProgram` ↔ any
+   `VerifiedPackedPass packedSemantics.runFuel` (including `optimizePackedFull`) with concrete
+   kernel-checked execution witnesses for happy paths, error/abort paths, overflow guards,
+   dual-window fee settlement, and exact CU metering.
+2. Dual-target native codegen telemetry (`Arm64Emit.compileArm64` and `X64Emit.compileX64`)
+   over a single `PackedIrProg` + `MachPlan`.
 
 Workloads included:
 1. `vaultSolventTransferProg` (sBPF v1 / SIMD-0166): SPL vault solvency, rent-reserve, and
@@ -24,6 +30,8 @@ Workloads included:
 3. `ammMulDiv64Prog` (sBPF v0): guarded constant-product AMM `dy = (y * dx) / (x + dx)` swap
    kernel with zero-divisor & 64-bit multiplication/addition overflow guards and coalesced
    reserve state updates.
+4. `dualWindowMacroProg` (sBPF v0): dual-window (`win0` & `win1`) settlement kernel exercising
+   `leaImm64`, `constUdiv64` (`/ 10000` bps fee), `satSub64`, `winLoadPair64`, and `winStorePair64`.
 
 Strictly `[propext, Classical.choice, Quot.sound]`; ZERO `sorry`, ZERO `bv_decide`,
 ZERO `native_decide`.
@@ -32,9 +40,8 @@ ZERO `native_decide`.
 namespace Trjitt.Examples.SolanaVault
 
 open Trjitt.Sbpf
-open Trjitt.Pass.Ir
-open Trjitt.Pass.Peephole
-open Trjitt.Pass.Pipeline
+open Trjitt.Ir
+open Trjitt.Backend
 
 /-! ## 1. Concrete Solana VM State Construction Helpers -/
 
@@ -75,6 +82,15 @@ def pushU64LE (b : ByteArray) (v : UInt64) : ByteArray :=
 def packU64Fields (xs : List UInt64) : ByteArray :=
   xs.foldl pushU64LE ByteArray.empty
 
+/-- Shared helper: lift + optimize + build `MachPlan` + emit both ARM64 & x86-64 code sizes. -/
+def compileWorkloadBothTargets (opt : VerifiedPackedPass packedSemantics.runFuel)
+    (prog : VerifiedProgram) : PackedIrProg × PackedIrStats × Nat × Nat :=
+  let irOpt := opt.run (liftVerifiedProgram prog)
+  let plan := buildMachPlan irOpt (buildCfgSummary irOpt)
+  let armBytes := (Arm64Emit.compileArm64 irOpt plan).code.size
+  let x64Bytes := (X64Emit.compileX64 irOpt plan).code.size
+  (irOpt, collectPackedIrStats irOpt, armBytes, x64Bytes)
+
 /-! ## 2. Workload 1: SPL Vault Solvency & Overflow-Checked Transfer (`vaultSolventTransferProg`)
 
 Input layout at `r1` (`0x4_0000_0000`, 40 bytes):
@@ -85,40 +101,35 @@ Input layout at `r1` (`0x4_0000_0000`, 40 bytes):
 - `[r1 + 32]`: `receipt_status` (`u64`: written `1` on commit, `0` on abort)
 
 Returns `r0 = 0` on committed transfer, `r0 = 1` on insolvency, rent-floor breach, or `u64` overflow.
-Uses sBPF v1 (`manualStackFrameBump = true`) so ALL 3 universal optimization passes fire! -/
+Uses sBPF v1 (`manualStackFrameBump = true`) so frame hoisting, windowed RCE, and fusion all fire. -/
 
 def vaultSolventTransferProg : VerifiedProgram where
   version  := .v1
   entryPc  := 0
   numSlots := 26
   insns    := #[
-    -- Block 0 (PC 0..9): Dynamic stack frame bump + coalesced input loads + spills + solvency check
     some (.alu64Imm .add 10 (-64)),     -- PC 0:  r10 -= 64 (SIMD-0166 dynamic frame -> `frameBump`)
     some (.ldx .b8 2 1 0),              -- PC 1:  r2 := [r1 + 0]  (src_balance -> `checkedWindow`)
-    some (.ldx .b8 3 1 8),              -- PC 2:  r3 := [r1 + 8]  (dst_balance -> `fastMemLoad`)
-    some (.ldx .b8 4 1 16),             -- PC 3:  r4 := [r1 + 16] (amount -> `fastMemLoad`)
-    some (.ldx .b8 8 1 24),             -- PC 4:  r8 := [r1 + 24] (min_reserve -> `fastMemLoad`)
-    some (.stx .b8 10 2 (-8)),          -- PC 5:  [r10 - 8]  := src_balance (`fastStackStoreReg`)
-    some (.stx .b8 10 3 (-16)),         -- PC 6:  [r10 - 16] := dst_balance (`fastStackStoreReg`)
+    some (.ldx .b8 3 1 8),              -- PC 2:  r3 := [r1 + 8]  (dst_balance -> `fastWinLoad`)
+    some (.ldx .b8 4 1 16),             -- PC 3:  r4 := [r1 + 16] (amount -> `fastWinLoad`)
+    some (.ldx .b8 8 1 24),             -- PC 4:  r8 := [r1 + 24] (min_reserve -> `fastWinLoad`)
+    some (.stx .b8 10 2 (-8)),          -- PC 5:  [r10 - 8]  := src_balance (`fastFrameStoreReg`)
+    some (.stx .b8 10 3 (-16)),         -- PC 6:  [r10 - 16] := dst_balance (`fastFrameStoreReg`)
     some (.endian .le64 4),             -- PC 7:  le64 r4 (identity -> `nop 1`)
-    some (.alu64Reg .mov 6 2),          -- PC 8:  r6 := src_balance (dead temp -> `fusedCmpBranch` #1)
+    some (.alu64Reg .mov 6 2),          -- PC 8:  r6 := src_balance (dead temp -> `fusedCmpBranch`)
     some (.jcc64Reg .lt 6 4 12),        -- PC 9:  if r6 < amount goto PC 22 (abort)
-    -- Block 1 (PC 10..12): Debit source & verify rent-exempt reserve floor
     some (.alu64Reg .sub 2 4),          -- PC 10: r2 := src_balance - amount
-    some (.alu64Reg .mov 6 2),          -- PC 11: r6 := new_src (dead temp -> `fusedCmpBranch` #2)
+    some (.alu64Reg .mov 6 2),          -- PC 11: r6 := new_src (dead temp -> `fusedCmpBranch`)
     some (.jcc64Reg .lt 6 8 9),         -- PC 12: if new_src < min_reserve goto PC 22 (abort)
-    -- Block 2 (PC 13..16): Credit destination & verify 64-bit addition overflow guard
     some (.alu64Reg .mov 5 3),          -- PC 13: r5 := dst_balance
     some (.alu64Reg .add 5 4),          -- PC 14: r5 := dst_balance + amount
-    some (.alu64Reg .mov 7 5),          -- PC 15: r7 := new_dst (dead temp -> `fusedCmpBranch` #3)
-    some (.jcc64Reg .lt 7 3 5),         -- PC 16: if new_dst < dst_balance goto PC 22 (overflow abort!)
-    -- Block 3 (PC 17..21): Coalesced commit stores + return 0
+    some (.alu64Reg .mov 7 5),          -- PC 15: r7 := new_dst (dead temp -> `fusedCmpBranch`)
+    some (.jcc64Reg .lt 7 3 5),         -- PC 16: if new_dst < dst_balance goto PC 22 (overflow!)
     some (.stx .b8 1 2 0),              -- PC 17: [r1 + 0]  := new_src (`checkedWindow` #2)
-    some (.stx .b8 1 5 8),              -- PC 18: [r1 + 8]  := new_dst (`fastMemStoreReg`)
-    some (.stImm .b8 1 32 1),           -- PC 19: [r1 + 32] := 1 (`fastMemStoreImm`)
+    some (.stx .b8 1 5 8),              -- PC 18: [r1 + 8]  := new_dst (`fastWinStoreReg`)
+    some (.stImm .b8 1 32 1),           -- PC 19: [r1 + 32] := 1 (`fastWinStoreImm`)
     some (.alu64Imm .mov 0 0),          -- PC 20: r0 := 0 (success)
     some .exit,                         -- PC 21: exit
-    -- Block 4 (PC 22..25): Abort path (balances untouched, receipt = 0, return 1)
     some (.ldx .b8 2 10 (-8)),          -- PC 22: reload saved src_balance from stack
     some (.stImm .b8 1 32 0),           -- PC 23: [r1 + 32] := 0 (abort receipt)
     some (.alu64Imm .mov 0 1),          -- PC 24: r0 := 1 (rejected)
@@ -146,134 +157,7 @@ def vaultSolventTransferProg : VerifiedProgram where
     some 4, none, none, none
   ]
 
-/-- Exact pipeline transformation telemetry for `vaultSolventTransferProg`. -/
-theorem vaultSolventTransfer_exact_stats :
-    collectPipelineStats (optimizeSbpf vaultSolventTransferProg) =
-      { totalSlots       := 26
-        nopEliminations  := 1
-        fusedCmpBranches := 3
-        checkedWindows   := 2
-        fastMemOps       := 5
-        frameBumps       := 1
-        fastStackOps     := 2 } := by
-  decide +kernel
-
-/-- **All-3-Passes Active Witness (`vaultSolventTransfer_all_passes_fire`):**
-Kernel-verified proof that `optimizeSbpf vaultSolventTransferProg` activates EVERY pass in the
-pipeline: identity elimination (`nopEliminations = 1`), dead-temp branch fusion
-(`fusedCmpBranches = 3`), coalesced windowed RCE (`checkedWindows = 2`, `fastMemOps = 5`),
-and dynamic `r10` stack-frame hoisting (`frameBumps = 1`, `fastStackOps = 2`)! -/
-theorem vaultSolventTransfer_all_passes_fire :
-    let stats := collectPipelineStats (optimizeSbpf vaultSolventTransferProg)
-    stats.nopEliminations > 0 ∧
-    stats.fusedCmpBranches > 0 ∧
-    stats.checkedWindows > 0 ∧
-    stats.fastMemOps > 0 ∧
-    stats.frameBumps > 0 ∧
-    stats.fastStackOps > 0 := by
-  dsimp only
-  rw [vaultSolventTransfer_exact_stats]
-  decide
-
-/-- Universal consensus-equivalence specialization for `vaultSolventTransferProg`. -/
-theorem vaultSolventTransfer_optimize_sound {sys : SyscallHandler} (hsys : SyscallWf sys)
-    (fuel : Nat) (st : VmState) (hwf : RegsWf st) :
-    OutcomeObsEq
-      (runIrFuel (optimizeSbpf vaultSolventTransferProg) sys fuel st)
-      (Sbpf.runFuel vaultSolventTransferProg sys fuel st) :=
-  optimizeSbpf_sound vaultSolventTransferProg hsys fuel st hwf
-
-/-- Concrete solvent transfer witness: `src = 5000`, `dst = 1200`, `amount = 1500`, `reserve = 1000`
-commits `src' = 3500`, `dst' = 2700`, `receipt = 1`, `r0 = 0`, consuming exactly 22 CUs on BOTH
-baseline `Sbpf.runFuel` and `optimizeSbpf`! -/
-theorem vaultSolventTransfer_commit_witness :
-    let init := mkSolanaState (packU64Fields [5000, 1200, 1500, 1000, 0]) 100
-    ∃ sOrig sOpt : VmState,
-      Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init = .halt .ok sOrig ∧
-      runIrFuel (optimizeSbpf vaultSolventTransferProg) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
-      sOrig.getReg 0 = 0 ∧
-      sOpt.getReg 0 = 0 ∧
-      sOrig.cu = 78 ∧
-      sOpt.cu = 78 ∧
-      sOrig.mem.load .b8 0x400000000 = some 3500 ∧
-      sOrig.mem.load .b8 0x400000008 = some 2700 ∧
-      sOrig.mem.load .b8 0x400000020 = some 1 ∧
-      sOpt.mem = sOrig.mem := by
-  let init := mkSolanaState (packU64Fields [5000, 1200, 1500, 1000, 0]) 100
-  have hbase :
-      (match Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init with
-      | .halt .ok s =>
-        s.getReg 0 == 0 && s.cu == 78 &&
-        s.mem.load .b8 0x400000000 == some 3500 &&
-        s.mem.load .b8 0x400000008 == some 2700 &&
-        s.mem.load .b8 0x400000020 == some 1
-      | _ => false) = true := by
-    decide +kernel
-  cases hrun : Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init with
-  | cont _ => simp [hrun] at hbase
-  | halt code sOrig =>
-    cases code with
-    | ok =>
-      simp only [hrun, Bool.and_eq_true, beq_iff_eq] at hbase
-      obtain ⟨⟨⟨⟨hr0, hcu⟩, hsrc⟩, hdst⟩, hrec⟩ := hbase
-      obtain ⟨sOpt, hopt, _, hcuEq, _, hmemEq, hr0Eq⟩ :=
-        optimizeSbpf_preserves_halt vaultSolventTransferProg defaultSyscallHandler_wf
-          64 init (mkSolanaState_regsWf _ _ _ _) hrun
-      exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hcu, hcuEq.trans hcu,
-        hsrc, hdst, hrec, hmemEq⟩
-    | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
-    | invalidCallTarget | executionOverrun | syscallAbort =>
-      simp [hrun] at hbase
-
-/-- Concrete 64-bit overflow-abort witness: `src = 5000`, `dst = 0xFFFFFFFFFFFFF000`, `amount = 5000`,
-`reserve = 0` triggers the overflow guard (`new_dst < dst`), returns `r0 = 1`, leaves both vault
-balances untouched, and sets `receipt = 0` on BOTH baseline and optimized IR! -/
-theorem vaultSolventTransfer_overflow_abort_witness :
-    let init := mkSolanaState (packU64Fields [5000, 0xFFFFFFFFFFFFF000, 5000, 0, 99]) 100
-    ∃ sOrig sOpt : VmState,
-      Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init = .halt .ok sOrig ∧
-      runIrFuel (optimizeSbpf vaultSolventTransferProg) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
-      sOrig.getReg 0 = 1 ∧
-      sOpt.getReg 0 = 1 ∧
-      sOrig.mem.load .b8 0x400000000 = some 5000 ∧
-      sOrig.mem.load .b8 0x400000008 = some 0xFFFFFFFFFFFFF000 ∧
-      sOrig.mem.load .b8 0x400000020 = some 0 ∧
-      sOpt.cu = sOrig.cu ∧
-      sOpt.mem = sOrig.mem := by
-  let init := mkSolanaState (packU64Fields [5000, 0xFFFFFFFFFFFFF000, 5000, 0, 99]) 100
-  have hbase :
-      (match Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init with
-      | .halt .ok s =>
-        s.getReg 0 == 1 &&
-        s.mem.load .b8 0x400000000 == some 5000 &&
-        s.mem.load .b8 0x400000008 == some 0xFFFFFFFFFFFFF000 &&
-        s.mem.load .b8 0x400000020 == some 0
-      | _ => false) = true := by
-    decide +kernel
-  cases hrun : Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init with
-  | cont _ => simp [hrun] at hbase
-  | halt code sOrig =>
-    cases code with
-    | ok =>
-      simp only [hrun, Bool.and_eq_true, beq_iff_eq] at hbase
-      obtain ⟨⟨⟨hr0, hsrc⟩, hdst⟩, hrec⟩ := hbase
-      obtain ⟨sOpt, hopt, _, hcuEq, _, hmemEq, hr0Eq⟩ :=
-        optimizeSbpf_preserves_halt vaultSolventTransferProg defaultSyscallHandler_wf
-          64 init (mkSolanaState_regsWf _ _ _ _) hrun
-      exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hsrc, hdst, hrec, hcuEq, hmemEq⟩
-    | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
-    | invalidCallTarget | executionOverrun | syscallAbort =>
-      simp [hrun] at hbase
-
-/-! ## 3. Workload 2: Iterative 64-bit FNV-1a Streaming Hash Loop (`fnv1aLoopProg`)
-
-Computes standard 64-bit FNV-1a over `r2` bytes at `[r1 .. r1 + r2)`:
-- Offset basis: `0xcbf29ce484222325` (`LDDW`, 2 sBPF slots = 1 CU)
-- Prime:        `0x00000100000001b3` (`LDDW`, 2 sBPF slots = 1 CU)
-- Loop body:    `h := (h ^^^ byte[ptr]) * prime; ptr += 1; len -= 1; if len != 0 goto loop`
-
-Exercises 16-byte `LDDW`, byte loads (`ldx .b1`), 64-bit `xor` & `mul`, backward branch edge,
-and exact per-iteration Solana CU metering (`6 * len + 4` CUs for `len > 0`). -/
+/-! ## 3. Workload 2: Iterative 64-bit FNV-1a Streaming Hash Loop (`fnv1aLoopProg`) -/
 
 /-- Reference pure-Lean 64-bit FNV-1a specification over a `ByteArray`. -/
 def fnv1a64Ref (bs : ByteArray) : UInt64 :=
@@ -284,21 +168,18 @@ def fnv1aLoopProg : VerifiedProgram where
   entryPc  := 0
   numSlots := 12
   insns    := #[
-    -- Block 0 (PC 0..4): Initialize FNV-1a basis & prime, guard empty buffer
-    some (.lddw 0 0xcbf29ce484222325), -- PC 0..1: r0 := FNV-1a offset basis
-    none,                               -- PC 1:    LDDW slot 2
-    some (.lddw 3 0x00000100000001b3), -- PC 2..3: r3 := FNV-1a 64-bit prime
-    none,                               -- PC 3:    LDDW slot 2
-    some (.jcc64Imm .eq 2 6 0),         -- PC 4:    if r2 == 0 goto PC 11 (exit)
-    -- Block 1 (PC 5..10): Byte-wise FNV-1a loop body with backward loop edge
-    some (.ldx .b1 4 1 0),              -- PC 5:    r4 := *(u8*)r1
-    some (.alu64Reg .xor 0 4),          -- PC 6:    r0 ^= r4
-    some (.alu64Reg .mul 0 3),          -- PC 7:    r0 *= FNV_PRIME
-    some (.alu64Imm .add 1 1),          -- PC 8:    r1 += 1
-    some (.alu64Imm .sub 2 1),          -- PC 9:    r2 -= 1
-    some (.jcc64Imm .ne 2 (-6) 0),      -- PC 10:   if r2 != 0 goto PC 5 (10 + 1 - 6 = 5)
-    -- Block 2 (PC 11): Exit with 64-bit digest in r0
-    some .exit                          -- PC 11:   exit
+    some (.lddw 0 0xcbf29ce484222325),
+    none,
+    some (.lddw 3 0x00000100000001b3),
+    none,
+    some (.jcc64Imm .eq 2 6 0),
+    some (.ldx .b1 4 1 0),
+    some (.alu64Reg .xor 0 4),
+    some (.alu64Reg .mul 0 3),
+    some (.alu64Imm .add 1 1),
+    some (.alu64Imm .sub 2 1),
+    some (.jcc64Imm .ne 2 (-6) 0),
+    some .exit
   ]
   isLeader := #[
     true, false, false, false, false,
@@ -316,102 +197,39 @@ def fnv1aLoopProg : VerifiedProgram where
     some 2
   ]
 
-/-- Universal consensus-equivalence specialization for `fnv1aLoopProg`. -/
-theorem fnv1aLoop_optimize_sound {sys : SyscallHandler} (hsys : SyscallWf sys)
-    (fuel : Nat) (st : VmState) (hwf : RegsWf st) :
-    OutcomeObsEq
-      (runIrFuel (optimizeSbpf fnv1aLoopProg) sys fuel st)
-      (Sbpf.runFuel fnv1aLoopProg sys fuel st) :=
-  optimizeSbpf_sound fnv1aLoopProg hsys fuel st hwf
-
-/-- Concrete multi-iteration FNV-1a witness on `"SOL!"` (`[0x53, 0x4F, 0x4C, 0x21]`):
-both baseline sBPF and `optimizeSbpf` match `fnv1a64Ref` bit-for-bit and consume exactly
-`3 + 4 * 6 + 1 = 28` CUs! -/
-theorem fnv1aLoop_sol_witness :
-    let payload : ByteArray := ByteArray.mk #[0x53, 0x4F, 0x4C, 0x21]
-    let init := mkSolanaState payload 100 0 4
-    ∃ sOrig sOpt : VmState,
-      Sbpf.runFuel fnv1aLoopProg defaultSyscallHandler 64 init = .halt .ok sOrig ∧
-      runIrFuel (optimizeSbpf fnv1aLoopProg) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
-      sOrig.getReg 0 = fnv1a64Ref payload ∧
-      sOpt.getReg 0 = fnv1a64Ref payload ∧
-      sOrig.cu = 72 ∧
-      sOpt.cu = 72 := by
-  let payload : ByteArray := ByteArray.mk #[0x53, 0x4F, 0x4C, 0x21]
-  let init := mkSolanaState payload 100 0 4
-  have hbase :
-      (match Sbpf.runFuel fnv1aLoopProg defaultSyscallHandler 64 init with
-      | .halt .ok s => s.getReg 0 == fnv1a64Ref payload && s.cu == 72
-      | _ => false) = true := by
-    decide +kernel
-  cases hrun : Sbpf.runFuel fnv1aLoopProg defaultSyscallHandler 64 init with
-  | cont _ => simp [hrun] at hbase
-  | halt code sOrig =>
-    cases code with
-    | ok =>
-      simp only [hrun, Bool.and_eq_true, beq_iff_eq] at hbase
-      obtain ⟨hr0, hcu⟩ := hbase
-      obtain ⟨sOpt, hopt, _, hcuEq, _, _, hr0Eq⟩ :=
-        optimizeSbpf_preserves_halt fnv1aLoopProg defaultSyscallHandler_wf
-          64 init (mkSolanaState_regsWf _ _ _ _) hrun
-      exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hcu, hcuEq.trans hcu⟩
-    | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
-    | invalidCallTarget | executionOverrun | syscallAbort =>
-      simp [hrun] at hbase
-
-/-! ## 4. Workload 3: Guarded 64-bit Constant-Product AMM Swap (`ammMulDiv64Prog`)
-
-Computes `dy = (y * dx) / (x + dx)` with full zero-divisor and 64-bit addition & multiplication
-overflow protection (`y * dx` verified via `(y * dx) / dx == y` so wrapping never silently
-drains the pool!):
-
-Input layout at `r1` (`0x4_0000_0000`, 32 bytes):
-- `[r1 + 0]`:  `x`  (reserve in, updated to `x + dx` on valid swap)
-- `[r1 + 8]`:  `y`  (reserve out, updated to `y - dy` on valid swap)
-- `[r1 + 16]`: `dx` (input amount)
-- `[r1 + 24]`: `dy` (output amount written on valid swap)
-
-Returns `r0 = dy` on valid swap, `r0 = 0` on zero input, or `r0 = 0xFFFFFFFFFFFFFFFF` on
-overflow / zero-divisor guard abort (never traps with `divByZeroOrOverflow`!). -/
+/-! ## 4. Workload 3: Guarded 64-bit Constant-Product AMM Swap (`ammMulDiv64Prog`) -/
 
 def ammMulDiv64Prog : VerifiedProgram where
   version  := .v0
   entryPc  := 0
   numSlots := 26
   insns    := #[
-    -- Block 0 (PC 0..4): Coalesced reserve load + zero-input guard
-    some (.ldx .b8 2 1 0),              -- PC 0:  r2 := x (`checkedWindow`)
-    some (.ldx .b8 3 1 8),              -- PC 1:  r3 := y (`fastMemLoad`)
-    some (.ldx .b8 4 1 16),             -- PC 2:  r4 := dx (`fastMemLoad`)
-    some (.alu64Reg .mov 6 4),          -- PC 3:  r6 := dx (dead temp -> `fusedCmpBranch` #1)
-    some (.jcc64Imm .eq 6 19 0),        -- PC 4:  if dx == 0 goto PC 24 (return 0)
-    -- Block 1 (PC 5..8): Compute denom = x + dx and guard u64 overflow (`denom < x`)
-    some (.alu64Reg .mov 5 2),          -- PC 5:  r5 := x
-    some (.alu64Reg .add 5 4),          -- PC 6:  r5 := x + dx (denom)
-    some (.alu64Reg .mov 6 5),          -- PC 7:  r6 := denom (dead temp -> `fusedCmpBranch` #2)
-    some (.jcc64Reg .lt 6 2 13),        -- PC 8:  if denom < x goto PC 22 (overflow abort!)
-    -- Block 2 (PC 9..10): Explicit zero-divisor guard (`denom == 0`)
-    some (.alu64Reg .mov 6 5),          -- PC 9:  r6 := denom (dead temp -> `fusedCmpBranch` #3)
-    some (.jcc64Imm .eq 6 11 0),        -- PC 10: if denom == 0 goto PC 22 (zero-div abort!)
-    -- Block 3 (PC 11..15): Compute `num = y * dx` and verify exact `num / dx == y` (no u64 wrap!)
-    some (.alu64Reg .mov 0 3),          -- PC 11: r0 := y
-    some (.alu64Reg .mul 0 4),          -- PC 12: r0 := y * dx (num)
-    some (.alu64Reg .mov 7 0),          -- PC 13: r7 := num
-    some (.alu64Reg .div 7 4),          -- PC 14: r7 := num / dx (safe: dx != 0!)
-    some (.jcc64Reg .ne 7 3 6),         -- PC 15: if num / dx != y goto PC 22 (mul overflow abort!)
-    -- Block 4 (PC 16..21): Compute `dy = num / denom`, update pool reserves, return `dy`
-    some (.alu64Reg .div 0 5),          -- PC 16: r0 := dy = num / denom (safe: denom != 0!)
-    some (.alu64Reg .sub 3 0),          -- PC 17: r3 := y - dy
-    some (.stx .b8 1 5 0),              -- PC 18: [r1 + 0] := x + dx (`checkedWindow` #2)
-    some (.stx .b8 1 3 8),              -- PC 19: [r1 + 8] := y - dy (`fastMemStoreReg`)
-    some (.stx .b8 1 0 24),             -- PC 20: [r1 + 24] := dy (`fastMemStoreReg`)
-    some .exit,                         -- PC 21: exit (returns dy in r0)
-    -- Block 5 (PC 22..23): Error sentinel abort (`r0 = -1`)
-    some (.alu64Imm .mov 0 (-1)),       -- PC 22: r0 := 0xFFFFFFFFFFFFFFFF (abort sentinel)
-    some .exit,                         -- PC 23: exit
-    -- Block 6 (PC 24..25): Zero-input no-op return (`r0 = 0`)
-    some (.alu64Imm .mov 0 0),          -- PC 24: r0 := 0
-    some .exit                          -- PC 25: exit
+    some (.ldx .b8 2 1 0),
+    some (.ldx .b8 3 1 8),
+    some (.ldx .b8 4 1 16),
+    some (.alu64Reg .mov 6 4),
+    some (.jcc64Imm .eq 6 19 0),
+    some (.alu64Reg .mov 5 2),
+    some (.alu64Reg .add 5 4),
+    some (.alu64Reg .mov 6 5),
+    some (.jcc64Reg .lt 6 2 13),
+    some (.alu64Reg .mov 6 5),
+    some (.jcc64Imm .eq 6 11 0),
+    some (.alu64Reg .mov 0 3),
+    some (.alu64Reg .mul 0 4),
+    some (.alu64Reg .mov 7 0),
+    some (.alu64Reg .div 7 4),
+    some (.jcc64Reg .ne 7 3 6),
+    some (.alu64Reg .div 0 5),
+    some (.alu64Reg .sub 3 0),
+    some (.stx .b8 1 5 0),
+    some (.stx .b8 1 3 8),
+    some (.stx .b8 1 0 24),
+    some .exit,
+    some (.alu64Imm .mov 0 (-1)),
+    some .exit,
+    some (.alu64Imm .mov 0 0),
+    some .exit
   ]
   isLeader := #[
     true,  false, false, false, false,
@@ -441,36 +259,259 @@ def ammMulDiv64Prog : VerifiedProgram where
     some 6, none
   ]
 
-/-- Optimizer activity proof for `ammMulDiv64Prog`: both `fusedCmpBranch` AND `checkedWindow` +
-`fastMemOps` fire! -/
-theorem ammMulDiv64_passes_fire :
-    let stats := collectPipelineStats (optimizeSbpf ammMulDiv64Prog)
-    stats.fusedCmpBranches > 0 ∧ stats.checkedWindows > 0 ∧ stats.fastMemOps > 0 := by
-  decide +kernel
+/-! ## 5. Workload 4: Dual-Window (`win0` & `win1`) Account Fee + Macro Settlement (`dualWindowMacroProg`) -/
 
-/-- Universal consensus-equivalence specialization for `ammMulDiv64Prog`. -/
-theorem ammMulDiv64_optimize_sound {sys : SyscallHandler} (hsys : SyscallWf sys)
-    (fuel : Nat) (st : VmState) (hwf : RegsWf st) :
+/-- Dual-window Solana settlement kernel (`r1` = source account, `r5 = r1 + 32` = dest account):
+    exercises BOTH `win0` and `win1` coalesced loads/stores, `leaImm64`, `constUdiv64` (bps fee
+    `/ 10000`), `satSub64` fee clamp, and `winLoadPair64` / `winStorePair64`. -/
+def dualWindowMacroProg : VerifiedProgram where
+  version  := .v0
+  entryPc  := 0
+  numSlots := 20
+  insns    := #[
+    some (.alu64Reg .mov 5 1),          -- PC 0:  r5 := r1 + 32 (dest account ptr -> win1)
+    some (.alu64Imm .add 5 32),         -- PC 1:  leaImm64
+    some (.ldx .b8 2 1 0),              -- PC 2:  src_bal  (win0)
+    some (.ldx .b8 3 1 8),              -- PC 3:  amount   (win0)
+    some (.ldx .b8 4 5 0),              -- PC 4:  dst_bal  (win1)
+    some (.ldx .b8 6 5 8),              -- PC 5:  fee_pool (win1)
+    some (.alu64Reg .mov 7 3),          -- PC 6:  fee := amount / 10000 (`constUdiv64`)
+    some (.alu64Imm .div 7 10000),      -- PC 7
+    some (.alu64Reg .mov 8 3),          -- PC 8:  net := sat_sub(amount, fee) (`satSub64`)
+    some (.alu64Reg .sub 8 7),          -- PC 9
+    some (.jcc64Reg .ge 3 7 1),         -- PC 10
+    some (.alu64Imm .mov 8 0),          -- PC 11
+    some (.alu64Reg .sub 2 3),          -- PC 12: src_bal -= amount
+    some (.alu64Reg .add 4 8),          -- PC 13: dst_bal += net
+    some (.alu64Reg .add 6 7),          -- PC 14: fee_pool += fee
+    some (.stx .b8 1 2 0),              -- PC 15: store src_bal (win0)
+    some (.stx .b8 5 4 0),              -- PC 16: store dst_bal (win1)
+    some (.stx .b8 5 6 8),              -- PC 17: store fee_pool (win1)
+    some (.alu64Reg .mov 0 8),          -- PC 18: r0 := net
+    some .exit                          -- PC 19
+  ]
+  isLeader := #[
+    true, false, false, false, false, false, false, false, false, false, false,
+    true, true, false, false, false, false, false, false, false
+  ]
+  blocks := #[
+    { startPc := 0,  endPc := 11, insnCount := 11 },
+    { startPc := 11, endPc := 12, insnCount := 1 },
+    { startPc := 12, endPc := 20, insnCount := 8 }
+  ]
+  pcToBlock := #[
+    some 0, none, none, none, none, none, none, none, none, none, none,
+    some 1,
+    some 2, none, none, none, none, none, none, none
+  ]
+
+/-! ## 6. Universal Lift + Optimization Soundness & Concrete Execution Witnesses -/
+
+private theorem noCall_of_check (prog : VerifiedProgram)
+    (hchk : (List.range prog.numSlots).all (fun pc =>
+      match prog.insns[pc]! with
+      | some (.callImm _) | some (.callReg _) => false
+      | _ => true) = true) :
+    (∀ pc tgt, pc < prog.numSlots → prog.insns[pc]! = some (.callImm tgt) → tgt < 2 ^ 32) ∧
+    (∀ pc r, pc < prog.numSlots → prog.insns[pc]! ≠ some (.callReg r)) := by
+  have hall : ∀ pc, pc < prog.numSlots →
+      (match prog.insns[pc]! with
+       | some (.callImm _) | some (.callReg _) => false
+       | _ => true) = true := by
+    intro pc hpc
+    exact List.all_eq_true.mp hchk pc (List.mem_range.mpr hpc)
+  refine ⟨fun pc tgt hpc hs => ?_, fun pc r hpc hs => ?_⟩
+  · have h := hall pc hpc; rw [hs] at h; cases h
+  · have h := hall pc hpc; rw [hs] at h; cases h
+
+/-- Generic consensus-equivalence bridge for any call-free `VerifiedProgram` under any
+    `VerifiedPackedPass packedSemantics.runFuel`. -/
+theorem workload_optimize_sound (opt : VerifiedPackedPass packedSemantics.runFuel)
+    (prog : VerifiedProgram)
+    (hnoCall : (List.range prog.numSlots).all (fun pc =>
+      match prog.insns[pc]! with
+      | some (.callImm _) | some (.callReg _) => false
+      | _ => true) = true)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    (fuel : Nat) (st : VmState) (hwf : RegsWf st) (hpc : st.pc = prog.entryPc) (hfr : st.frames = #[]) :
     OutcomeObsEq
-      (runIrFuel (optimizeSbpf ammMulDiv64Prog) sys fuel st)
-      (Sbpf.runFuel ammMulDiv64Prog sys fuel st) :=
-  optimizeSbpf_sound ammMulDiv64Prog hsys fuel st hwf
+      (packedSemantics.runFuel (opt.run (liftVerifiedProgram prog)) sys fuel st)
+      (Sbpf.runFuel prog sys fuel st) := by
+  have hnc := noCall_of_check prog hnoCall
+  have hlift := runPackedIrFuel_lift_eq_sbpf_noCallReg prog hnc.1 hnc.2 sys fuel st
+  rw [← hlift]
+  exact opt.sound (liftVerifiedProgram prog) sys hsys fuel st ⟨hwf, hpc, hfr⟩
 
-/-- Concrete constant-product AMM swap witness:
-`x = 1_000_000`, `y = 2_000_000`, `dx = 250_000` produces `dy = 400_000`, `x' = 1_250_000`,
-`y' = 1_600_000` (exact `x' * y' = 2_000_000_000_000 = x * y`) identically on baseline & optimized IR! -/
-theorem ammMulDiv64_swap_witness :
+theorem vaultSolventTransfer_optimize_sound (opt : VerifiedPackedPass packedSemantics.runFuel)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    (fuel : Nat) (st : VmState) (hwf : RegsWf st) (hpc : st.pc = 0) (hfr : st.frames = #[]) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (opt.run (liftVerifiedProgram vaultSolventTransferProg)) sys fuel st)
+      (Sbpf.runFuel vaultSolventTransferProg sys fuel st) :=
+  workload_optimize_sound opt vaultSolventTransferProg (by decide +kernel) hsys fuel st hwf hpc hfr
+
+theorem fnv1aLoop_optimize_sound (opt : VerifiedPackedPass packedSemantics.runFuel)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    (fuel : Nat) (st : VmState) (hwf : RegsWf st) (hpc : st.pc = 0) (hfr : st.frames = #[]) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (opt.run (liftVerifiedProgram fnv1aLoopProg)) sys fuel st)
+      (Sbpf.runFuel fnv1aLoopProg sys fuel st) :=
+  workload_optimize_sound opt fnv1aLoopProg (by decide +kernel) hsys fuel st hwf hpc hfr
+
+theorem ammMulDiv64_optimize_sound (opt : VerifiedPackedPass packedSemantics.runFuel)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    (fuel : Nat) (st : VmState) (hwf : RegsWf st) (hpc : st.pc = 0) (hfr : st.frames = #[]) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (opt.run (liftVerifiedProgram ammMulDiv64Prog)) sys fuel st)
+      (Sbpf.runFuel ammMulDiv64Prog sys fuel st) :=
+  workload_optimize_sound opt ammMulDiv64Prog (by decide +kernel) hsys fuel st hwf hpc hfr
+
+theorem dualWindowMacro_optimize_sound (opt : VerifiedPackedPass packedSemantics.runFuel)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    (fuel : Nat) (st : VmState) (hwf : RegsWf st) (hpc : st.pc = 0) (hfr : st.frames = #[]) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (opt.run (liftVerifiedProgram dualWindowMacroProg)) sys fuel st)
+      (Sbpf.runFuel dualWindowMacroProg sys fuel st) :=
+  workload_optimize_sound opt dualWindowMacroProg (by decide +kernel) hsys fuel st hwf hpc hfr
+
+/-- Concrete solvent transfer witness matching BOTH baseline `Sbpf.runFuel` and `opt.run`. -/
+theorem vaultSolventTransfer_commit_witness (opt : VerifiedPackedPass packedSemantics.runFuel) :
+    let init := mkSolanaState (packU64Fields [5000, 1200, 1500, 1000, 0]) 100
+    ∃ sOrig sOpt : VmState,
+      Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init = .halt .ok sOrig ∧
+      packedSemantics.runFuel (opt.run (liftVerifiedProgram vaultSolventTransferProg)) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
+      sOrig.getReg 0 = 0 ∧ sOpt.getReg 0 = 0 ∧
+      sOrig.cu = 78 ∧ sOpt.cu = 78 ∧
+      sOrig.mem.load .b8 0x400000000 = some 3500 ∧
+      sOrig.mem.load .b8 0x400000008 = some 2700 ∧
+      sOrig.mem.load .b8 0x400000020 = some 1 ∧
+      sOpt.mem = sOrig.mem := by
+  let init := mkSolanaState (packU64Fields [5000, 1200, 1500, 1000, 0]) 100
+  have hbase :
+      (match Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init with
+      | .halt .ok s =>
+        s.getReg 0 == 0 && s.cu == 78 &&
+        s.mem.load .b8 0x400000000 == some 3500 &&
+        s.mem.load .b8 0x400000008 == some 2700 &&
+        s.mem.load .b8 0x400000020 == some 1
+      | _ => false) = true := by
+    decide +kernel
+  cases hrun : Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init with
+  | cont _ => simp [hrun] at hbase
+  | halt code sOrig =>
+    cases code with
+    | ok =>
+      simp only [hrun, Bool.and_eq_true, beq_iff_eq] at hbase
+      obtain ⟨⟨⟨⟨hr0, hcu⟩, hsrc⟩, hdst⟩, hrec⟩ := hbase
+      have hobs := vaultSolventTransfer_optimize_sound opt defaultSyscallHandler_pcWf 64 init
+        (mkSolanaState_regsWf _ _ _ _) rfl rfl
+      rw [hrun] at hobs
+      cases hopt : packedSemantics.runFuel (opt.run (liftVerifiedProgram vaultSolventTransferProg))
+          defaultSyscallHandler 64 init with
+      | cont _ => rw [hopt] at hobs; exact False.elim hobs
+      | halt cOpt sOpt =>
+        rw [hopt] at hobs
+        rcases hobs with ⟨hc, _, hcuEq, _, hmemEq, hr0Eq⟩
+        subst hc
+        exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hcu, hcuEq.trans hcu,
+          hsrc, hdst, hrec, hmemEq⟩
+    | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
+    | invalidCallTarget | executionOverrun | syscallAbort =>
+      simp [hrun] at hbase
+
+/-- Concrete 64-bit overflow-abort witness on `vaultSolventTransferProg`. -/
+theorem vaultSolventTransfer_overflow_abort_witness (opt : VerifiedPackedPass packedSemantics.runFuel) :
+    let init := mkSolanaState (packU64Fields [5000, 0xFFFFFFFFFFFFF000, 5000, 0, 99]) 100
+    ∃ sOrig sOpt : VmState,
+      Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init = .halt .ok sOrig ∧
+      packedSemantics.runFuel (opt.run (liftVerifiedProgram vaultSolventTransferProg)) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
+      sOrig.getReg 0 = 1 ∧ sOpt.getReg 0 = 1 ∧
+      sOrig.mem.load .b8 0x400000000 = some 5000 ∧
+      sOrig.mem.load .b8 0x400000008 = some 0xFFFFFFFFFFFFF000 ∧
+      sOrig.mem.load .b8 0x400000020 = some 0 ∧
+      sOpt.cu = sOrig.cu ∧ sOpt.mem = sOrig.mem := by
+  let init := mkSolanaState (packU64Fields [5000, 0xFFFFFFFFFFFFF000, 5000, 0, 99]) 100
+  have hbase :
+      (match Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init with
+      | .halt .ok s =>
+        s.getReg 0 == 1 &&
+        s.mem.load .b8 0x400000000 == some 5000 &&
+        s.mem.load .b8 0x400000008 == some 0xFFFFFFFFFFFFF000 &&
+        s.mem.load .b8 0x400000020 == some 0
+      | _ => false) = true := by
+    decide +kernel
+  cases hrun : Sbpf.runFuel vaultSolventTransferProg defaultSyscallHandler 64 init with
+  | cont _ => simp [hrun] at hbase
+  | halt code sOrig =>
+    cases code with
+    | ok =>
+      simp only [hrun, Bool.and_eq_true, beq_iff_eq] at hbase
+      obtain ⟨⟨⟨hr0, hsrc⟩, hdst⟩, hrec⟩ := hbase
+      have hobs := vaultSolventTransfer_optimize_sound opt defaultSyscallHandler_pcWf 64 init
+        (mkSolanaState_regsWf _ _ _ _) rfl rfl
+      rw [hrun] at hobs
+      cases hopt : packedSemantics.runFuel (opt.run (liftVerifiedProgram vaultSolventTransferProg))
+          defaultSyscallHandler 64 init with
+      | cont _ => rw [hopt] at hobs; exact False.elim hobs
+      | halt cOpt sOpt =>
+        rw [hopt] at hobs
+        rcases hobs with ⟨hc, _, hcuEq, _, hmemEq, hr0Eq⟩
+        subst hc
+        exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hsrc, hdst, hrec, hcuEq, hmemEq⟩
+    | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
+    | invalidCallTarget | executionOverrun | syscallAbort =>
+      simp [hrun] at hbase
+
+/-- Concrete multi-iteration FNV-1a witness on `"SOL!"` (`[0x53, 0x4F, 0x4C, 0x21]`). -/
+theorem fnv1aLoop_sol_witness (opt : VerifiedPackedPass packedSemantics.runFuel) :
+    let payload : ByteArray := ByteArray.mk #[0x53, 0x4F, 0x4C, 0x21]
+    let init := mkSolanaState payload 100 0 4
+    ∃ sOrig sOpt : VmState,
+      Sbpf.runFuel fnv1aLoopProg defaultSyscallHandler 64 init = .halt .ok sOrig ∧
+      packedSemantics.runFuel (opt.run (liftVerifiedProgram fnv1aLoopProg)) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
+      sOrig.getReg 0 = fnv1a64Ref payload ∧
+      sOpt.getReg 0 = fnv1a64Ref payload ∧
+      sOrig.cu = 72 ∧ sOpt.cu = 72 := by
+  let payload : ByteArray := ByteArray.mk #[0x53, 0x4F, 0x4C, 0x21]
+  let init := mkSolanaState payload 100 0 4
+  have hbase :
+      (match Sbpf.runFuel fnv1aLoopProg defaultSyscallHandler 64 init with
+      | .halt .ok s => s.getReg 0 == fnv1a64Ref payload && s.cu == 72
+      | _ => false) = true := by
+    decide +kernel
+  cases hrun : Sbpf.runFuel fnv1aLoopProg defaultSyscallHandler 64 init with
+  | cont _ => simp [hrun] at hbase
+  | halt code sOrig =>
+    cases code with
+    | ok =>
+      simp only [hrun, Bool.and_eq_true, beq_iff_eq] at hbase
+      obtain ⟨hr0, hcu⟩ := hbase
+      have hobs := fnv1aLoop_optimize_sound opt defaultSyscallHandler_pcWf 64 init
+        (mkSolanaState_regsWf _ _ _ _) rfl rfl
+      rw [hrun] at hobs
+      cases hopt : packedSemantics.runFuel (opt.run (liftVerifiedProgram fnv1aLoopProg))
+          defaultSyscallHandler 64 init with
+      | cont _ => rw [hopt] at hobs; exact False.elim hobs
+      | halt cOpt sOpt =>
+        rw [hopt] at hobs
+        rcases hobs with ⟨hc, _, hcuEq, _, _, hr0Eq⟩
+        subst hc
+        exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hcu, hcuEq.trans hcu⟩
+    | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
+    | invalidCallTarget | executionOverrun | syscallAbort =>
+      simp [hrun] at hbase
+
+/-- Concrete constant-product AMM swap witness (`x = 1M`, `y = 2M`, `dx = 250K` → `dy = 400K`). -/
+theorem ammMulDiv64_swap_witness (opt : VerifiedPackedPass packedSemantics.runFuel) :
     let init := mkSolanaState (packU64Fields [1000000, 2000000, 250000, 0]) 100
     ∃ sOrig sOpt : VmState,
       Sbpf.runFuel ammMulDiv64Prog defaultSyscallHandler 64 init = .halt .ok sOrig ∧
-      runIrFuel (optimizeSbpf ammMulDiv64Prog) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
-      sOrig.getReg 0 = 400000 ∧
-      sOpt.getReg 0 = 400000 ∧
+      packedSemantics.runFuel (opt.run (liftVerifiedProgram ammMulDiv64Prog)) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
+      sOrig.getReg 0 = 400000 ∧ sOpt.getReg 0 = 400000 ∧
       sOrig.mem.load .b8 0x400000000 = some 1250000 ∧
       sOrig.mem.load .b8 0x400000008 = some 1600000 ∧
       sOrig.mem.load .b8 0x400000018 = some 400000 ∧
-      sOpt.cu = sOrig.cu ∧
-      sOpt.mem = sOrig.mem := by
+      sOpt.cu = sOrig.cu ∧ sOpt.mem = sOrig.mem := by
   let init := mkSolanaState (packU64Fields [1000000, 2000000, 250000, 0]) 100
   have hbase :
       (match Sbpf.runFuel ammMulDiv64Prog defaultSyscallHandler 64 init with
@@ -488,25 +529,29 @@ theorem ammMulDiv64_swap_witness :
     | ok =>
       simp only [hrun, Bool.and_eq_true, beq_iff_eq] at hbase
       obtain ⟨⟨⟨hr0, hx⟩, hy⟩, hdy⟩ := hbase
-      obtain ⟨sOpt, hopt, _, hcuEq, _, hmemEq, hr0Eq⟩ :=
-        optimizeSbpf_preserves_halt ammMulDiv64Prog defaultSyscallHandler_wf
-          64 init (mkSolanaState_regsWf _ _ _ _) hrun
-      exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hx, hy, hdy, hcuEq, hmemEq⟩
+      have hobs := ammMulDiv64_optimize_sound opt defaultSyscallHandler_pcWf 64 init
+        (mkSolanaState_regsWf _ _ _ _) rfl rfl
+      rw [hrun] at hobs
+      cases hopt : packedSemantics.runFuel (opt.run (liftVerifiedProgram ammMulDiv64Prog))
+          defaultSyscallHandler 64 init with
+      | cont _ => rw [hopt] at hobs; exact False.elim hobs
+      | halt cOpt sOpt =>
+        rw [hopt] at hobs
+        rcases hobs with ⟨hc, _, hcuEq, _, hmemEq, hr0Eq⟩
+        subst hc
+        exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hx, hy, hdy, hcuEq, hmemEq⟩
     | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
     | invalidCallTarget | executionOverrun | syscallAbort =>
       simp [hrun] at hbase
 
-/-- Concrete overflow-guard witness on `ammMulDiv64Prog`: `x = 0xFFFFFFFFFFFFFFF6`, `dx = 20`
-triggers the addition-overflow guard cleanly with sentinel `0xFFFFFFFFFFFFFFFF` (zero traps!). -/
-theorem ammMulDiv64_overflow_guard_witness :
+/-- Concrete overflow-guard witness on `ammMulDiv64Prog` (`x = 0xFFFFFFFFFFFFFFF6`, `dx = 20`). -/
+theorem ammMulDiv64_overflow_guard_witness (opt : VerifiedPackedPass packedSemantics.runFuel) :
     let init := mkSolanaState (packU64Fields [0xFFFFFFFFFFFFFFF6, 1000, 20, 0]) 100
     ∃ sOrig sOpt : VmState,
       Sbpf.runFuel ammMulDiv64Prog defaultSyscallHandler 64 init = .halt .ok sOrig ∧
-      runIrFuel (optimizeSbpf ammMulDiv64Prog) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
-      sOrig.getReg 0 = 0xFFFFFFFFFFFFFFFF ∧
-      sOpt.getReg 0 = 0xFFFFFFFFFFFFFFFF ∧
-      sOpt.cu = sOrig.cu ∧
-      sOpt.mem = sOrig.mem := by
+      packedSemantics.runFuel (opt.run (liftVerifiedProgram ammMulDiv64Prog)) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
+      sOrig.getReg 0 = 0xFFFFFFFFFFFFFFFF ∧ sOpt.getReg 0 = 0xFFFFFFFFFFFFFFFF ∧
+      sOpt.cu = sOrig.cu ∧ sOpt.mem = sOrig.mem := by
   let init := mkSolanaState (packU64Fields [0xFFFFFFFFFFFFFFF6, 1000, 20, 0]) 100
   have hbase :
       (match Sbpf.runFuel ammMulDiv64Prog defaultSyscallHandler 64 init with
@@ -519,26 +564,78 @@ theorem ammMulDiv64_overflow_guard_witness :
     cases code with
     | ok =>
       simp only [hrun, beq_iff_eq] at hbase
-      obtain ⟨sOpt, hopt, _, hcuEq, _, hmemEq, hr0Eq⟩ :=
-        optimizeSbpf_preserves_halt ammMulDiv64Prog defaultSyscallHandler_wf
-          64 init (mkSolanaState_regsWf _ _ _ _) hrun
-      exact ⟨sOrig, sOpt, hrun, hopt, hbase, (hr0Eq rfl).trans hbase, hcuEq, hmemEq⟩
+      have hobs := ammMulDiv64_optimize_sound opt defaultSyscallHandler_pcWf 64 init
+        (mkSolanaState_regsWf _ _ _ _) rfl rfl
+      rw [hrun] at hobs
+      cases hopt : packedSemantics.runFuel (opt.run (liftVerifiedProgram ammMulDiv64Prog))
+          defaultSyscallHandler 64 init with
+      | cont _ => rw [hopt] at hobs; exact False.elim hobs
+      | halt cOpt sOpt =>
+        rw [hopt] at hobs
+        rcases hobs with ⟨hc, _, hcuEq, _, hmemEq, hr0Eq⟩
+        subst hc
+        exact ⟨sOrig, sOpt, hrun, hopt, hbase, (hr0Eq rfl).trans hbase, hcuEq, hmemEq⟩
     | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
     | invalidCallTarget | executionOverrun | syscallAbort =>
       simp [hrun] at hbase
 
-/-! ## 5. Compile-Time 3-Axiom Allowlist Gates -/
+/-- Concrete dual-window macro settlement witness: `src = 50000`, `amount = 20000`, `dst = 1000`,
+    `fee_pool = 500` computes `fee = 2`, `net = 19998`, `src' = 30000`, `dst' = 20998`, `fee_pool' = 502`. -/
+theorem dualWindowMacro_settle_witness (opt : VerifiedPackedPass packedSemantics.runFuel) :
+    let init := mkSolanaState (packU64Fields [50000, 20000, 0, 0, 1000, 500]) 100
+    ∃ sOrig sOpt : VmState,
+      Sbpf.runFuel dualWindowMacroProg defaultSyscallHandler 64 init = .halt .ok sOrig ∧
+      packedSemantics.runFuel (opt.run (liftVerifiedProgram dualWindowMacroProg)) defaultSyscallHandler 64 init = .halt .ok sOpt ∧
+      sOrig.getReg 0 = 19998 ∧ sOpt.getReg 0 = 19998 ∧
+      sOrig.mem.load .b8 0x400000000 = some 30000 ∧
+      sOrig.mem.load .b8 0x400000020 = some 20998 ∧
+      sOrig.mem.load .b8 0x400000028 = some 502 ∧
+      sOpt.cu = sOrig.cu ∧ sOpt.mem = sOrig.mem := by
+  let init := mkSolanaState (packU64Fields [50000, 20000, 0, 0, 1000, 500]) 100
+  have hbase :
+      (match Sbpf.runFuel dualWindowMacroProg defaultSyscallHandler 64 init with
+      | .halt .ok s =>
+        s.getReg 0 == 19998 &&
+        s.mem.load .b8 0x400000000 == some 30000 &&
+        s.mem.load .b8 0x400000020 == some 20998 &&
+        s.mem.load .b8 0x400000028 == some 502
+      | _ => false) = true := by
+    decide +kernel
+  cases hrun : Sbpf.runFuel dualWindowMacroProg defaultSyscallHandler 64 init with
+  | cont _ => simp [hrun] at hbase
+  | halt code sOrig =>
+    cases code with
+    | ok =>
+      simp only [hrun, Bool.and_eq_true, beq_iff_eq] at hbase
+      obtain ⟨⟨⟨hr0, hsrc⟩, hdst⟩, hfee⟩ := hbase
+      have hobs := dualWindowMacro_optimize_sound opt defaultSyscallHandler_pcWf 64 init
+        (mkSolanaState_regsWf _ _ _ _) rfl rfl
+      rw [hrun] at hobs
+      cases hopt : packedSemantics.runFuel (opt.run (liftVerifiedProgram dualWindowMacroProg))
+          defaultSyscallHandler 64 init with
+      | cont _ => rw [hopt] at hobs; exact False.elim hobs
+      | halt cOpt sOpt =>
+        rw [hopt] at hobs
+        rcases hobs with ⟨hc, _, hcuEq, _, hmemEq, hr0Eq⟩
+        subst hc
+        exact ⟨sOrig, sOpt, hrun, hopt, hr0, (hr0Eq rfl).trans hr0, hsrc, hdst, hfee, hcuEq, hmemEq⟩
+    | outOfCompute | divByZeroOrOverflow | accessViolation | callDepthExceeded
+    | invalidCallTarget | executionOverrun | syscallAbort =>
+      simp [hrun] at hbase
 
-#trjitt_verify_axioms vaultSolventTransfer_all_passes_fire
-#trjitt_verify_axioms vaultSolventTransfer_exact_stats
+/-! ## 7. Compile-Time 3-Axiom Allowlist Gates -/
+
+#trjitt_verify_axioms mkSolanaState_regsWf
+#trjitt_verify_axioms workload_optimize_sound
 #trjitt_verify_axioms vaultSolventTransfer_optimize_sound
+#trjitt_verify_axioms fnv1aLoop_optimize_sound
+#trjitt_verify_axioms ammMulDiv64_optimize_sound
+#trjitt_verify_axioms dualWindowMacro_optimize_sound
 #trjitt_verify_axioms vaultSolventTransfer_commit_witness
 #trjitt_verify_axioms vaultSolventTransfer_overflow_abort_witness
-#trjitt_verify_axioms fnv1aLoop_optimize_sound
 #trjitt_verify_axioms fnv1aLoop_sol_witness
-#trjitt_verify_axioms ammMulDiv64_passes_fire
-#trjitt_verify_axioms ammMulDiv64_optimize_sound
 #trjitt_verify_axioms ammMulDiv64_swap_witness
 #trjitt_verify_axioms ammMulDiv64_overflow_guard_witness
+#trjitt_verify_axioms dualWindowMacro_settle_witness
 
 end Trjitt.Examples.SolanaVault

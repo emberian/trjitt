@@ -874,18 +874,23 @@ def WinStepOk (wsSpec : WinSpecFn) (pc : Nat) (op : IrOpView) : Prop :=
     else cur.1.le nxt.1 ∧ (WinExpect.exact wf).le nxt.2
   | _ => True
 
-/-- Program header equality preserved by all in-place slot-rewriting passes. -/
-structure ProgHeaderEq (p2 p1 : PackedIrProg) : Prop where
+/-- Program header equality preserved by macro/branch fusion passes.
+    When `hasCallReg = true`, `leaders` is preserved identically so `coldMidBlock`
+    landing checks match verbatim; when `hasCallReg = false`, `coldMidBlock` is
+    never entered (`LiveRel.noCold`), so clearing interior diamond leader bits on
+    fused spans is semantics-preserving while keeping `CfgSummary` blocks whole. -/
+structure MacroHeaderEq (p2 p1 : PackedIrProg) (hasCallReg : Bool) : Prop where
   versionEq  : p2.version = p1.version
   cfgEq      : p2.cfg = p1.cfg
   numSlotsEq : p2.numSlots = p1.numSlots
   entryPcEq  : p2.entryPc = p1.entryPc
   rawTextEq  : p2.rawText = p1.rawText
-  leadersEq  : p2.leaders = p1.leaders
+  leadersEq  : hasCallReg = true → p2.leaders = p1.leaders
 
-theorem ProgHeaderEq.isLeader_eq {p2 p1 : PackedIrProg} (h : ProgHeaderEq p2 p1) (pc : Nat) :
+theorem MacroHeaderEq.isLeader_eq {p2 p1 : PackedIrProg} {hasCallReg : Bool}
+    (h : MacroHeaderEq p2 p1 hasCallReg) (hcr : hasCallReg = true) (pc : Nat) :
     p2.isLeader pc = p1.isLeader pc := by
-  unfold PackedIrProg.isLeader; rw [h.leadersEq]
+  unfold PackedIrProg.isLeader; rw [h.leadersEq hcr]
 
 /-- **Core Simulation Relation for `macroAndBranchFusionPass` (`LiveRel`):**
     Tracks observable state equality, exact fault/tail-reg agreement (yielding literal
@@ -1645,7 +1650,7 @@ private theorem aluOp_beq_false_of_ne {a b : AluOp} (h : a ≠ b) : (a == b) = f
 private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     {fl : ProgFlags} {live : ByteArray} {wsSpec : WinSpecFn}
     {s2 s1 : PackedIrState} (insn : Insn)
-    (hhdr : ProgHeaderEq p2 p1)
+    (hhdr : MacroHeaderEq p2 p1 fl.hasCallReg)
     (hemp : ∀ q, (p2.getSlot q == .empty) = (p1.getSlot q == .empty))
     (hsys : SyscallPcWf sys)
     (hR : LiveRel p1 fl live wsSpec s2 s1)
@@ -1670,6 +1675,7 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
     · have := hR.noCold hcr; rw [hcold] at this; cases this
     · rfl
   have hnoIntTrue : fl.hasIntCalls = true := by unfold ProgFlags.hasIntCalls; simp [hnoColdFalse]
+  have hL : ∀ pc, p2.isLeader pc = p1.isLeader pc := hhdr.isLeader_eq hnoColdFalse
   have hval1_cu : PackedIrStateValid { s1 with vm := { s1.vm with cu := s1.vm.cu - 1 }, coldMidBlock := true } :=
     PackedIrState.valid_of_vm_update hR.valid1 rfl (memLayoutEq_refl _)
   have hsrWin0 : ∀ (vm : VmState) (r : Reg) (v : UInt64) (npc : Nat) (cb : Bool),
@@ -1680,14 +1686,14 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
     intro vm r v npc cb; simp [PackedIrState.setReg, PackedIrState.invalidateWin, hwn2.2]
   cases insn with
   | alu64Imm aop dst imm =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.versionEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.versionEq, hL]
     cases evalAlu64 p1.version aop true (({ s1.vm with cu := s1.vm.cu - 1 }).getReg dst) (sext32To64 imm) with
     | none => exact OutcomeObsEq.refl _
     | some v =>
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl (hsrWin0 _ _ _ _ _) (hsrWin1 _ _ _ _ _)
         (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_setReg hval1_cu _ _ _)
   | alu64Reg aop dst src =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.versionEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.versionEq, hL]
     cases evalAlu64 p1.version aop false (({ s1.vm with cu := s1.vm.cu - 1 }).getReg dst)
         (({ s1.vm with cu := s1.vm.cu - 1 }).getReg src) with
     | none => exact OutcomeObsEq.refl _
@@ -1695,14 +1701,14 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl (hsrWin0 _ _ _ _ _) (hsrWin1 _ _ _ _ _)
         (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_setReg hval1_cu _ _ _)
   | alu32Imm aop dst imm =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.versionEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.versionEq, hL]
     cases evalAlu32 p1.version aop true (({ s1.vm with cu := s1.vm.cu - 1 }).getReg dst) (sext32To64 imm) with
     | none => exact OutcomeObsEq.refl _
     | some v =>
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl (hsrWin0 _ _ _ _ _) (hsrWin1 _ _ _ _ _)
         (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_setReg hval1_cu _ _ _)
   | alu32Reg aop dst src =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.versionEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.versionEq, hL]
     cases evalAlu32 p1.version aop false (({ s1.vm with cu := s1.vm.cu - 1 }).getReg dst)
         (({ s1.vm with cu := s1.vm.cu - 1 }).getReg src) with
     | none => exact OutcomeObsEq.refl _
@@ -1710,15 +1716,15 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl (hsrWin0 _ _ _ _ _) (hsrWin1 _ _ _ _ _)
         (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_setReg hval1_cu _ _ _)
   | endian k dst =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hL]
     exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl (hsrWin0 _ _ _ _ _) (hsrWin1 _ _ _ _ _)
       (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_setReg hval1_cu _ _ _)
   | lddw dst imm64 =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hL]
     exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl (hsrWin0 _ _ _ _ _) (hsrWin1 _ _ _ _ _)
       (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_setReg hval1_cu _ _ _)
   | ldx w dst src off =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.cfgEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.cfgEq, hL]
     cases ({ s1.vm with cu := s1.vm.cu - 1 }).mem.loadWithCfg p1.cfg w
         (({ s1.vm with cu := s1.vm.cu - 1 }).getReg src + sextInt64 off.toInt) with
     | none => exact OutcomeObsEq.refl _
@@ -1726,7 +1732,7 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl (hsrWin0 _ _ _ _ _) (hsrWin1 _ _ _ _ _)
         (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_setReg hval1_cu _ _ _)
   | stx w dst src off =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.cfgEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.cfgEq, hL]
     cases hs : ({ s1.vm with cu := s1.vm.cu - 1 }).mem.storeWithCfg p1.cfg w
         (({ s1.vm with cu := s1.vm.cu - 1 }).getReg dst + sextInt64 off.toInt)
         (({ s1.vm with cu := s1.vm.cu - 1 }).getReg src) with
@@ -1735,7 +1741,7 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl hwn2.1 hwn2.2 hR.wf1
         (PackedIrState.valid_of_vm_update hR.valid1 rfl (memLayoutEq_guestMem_storeWithCfg hs))
   | stImm w dst off imm =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.cfgEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.cfgEq, hL]
     cases hs : ({ s1.vm with cu := s1.vm.cu - 1 }).mem.storeWithCfg p1.cfg w
         (({ s1.vm with cu := s1.vm.cu - 1 }).getReg dst + sextInt64 off.toInt) (sext32To64 imm) with
     | none => exact OutcomeObsEq.refl _
@@ -1743,23 +1749,23 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl hwn2.1 hwn2.2 hR.wf1
         (PackedIrState.valid_of_vm_update hR.valid1 rfl (memLayoutEq_guestMem_storeWithCfg hs))
   | ja off =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hL]
     exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl hR.wf1 (PackedIrState.valid_clearWins _ _)
   | jcc64Imm c d o i =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hL]
     exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl hR.wf1 (PackedIrState.valid_clearWins _ _)
   | jcc64Reg c d s o =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hL]
     exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl hR.wf1 (PackedIrState.valid_clearWins _ _)
   | jcc32Imm c d o i =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hL]
     exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl hR.wf1 (PackedIrState.valid_clearWins _ _)
   | jcc32Reg c d s o =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hL]
     exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl hR.wf1 (PackedIrState.valid_clearWins _ _)
   | callImm tgt =>
     simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.numSlotsEq, hhdr.cfgEq, hhdr.versionEq,
-               hhdr.isLeader_eq, hemp]
+               hL, hemp]
     by_cases h1 : (tgt.toUInt32.toNat ≥ p1.numSlots || p1.getSlot tgt.toUInt32.toNat == .empty) = true
     · simp only [h1, ↓reduceIte]; exact OutcomeObsEq.refl _
     · simp only [h1]
@@ -1769,7 +1775,7 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
         exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl
           (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_clearWins _ _)
   | callSyscall hash =>
-    simp only [IrOpView.ofInsn, stepOpView, IrOpView.slotSpan, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, IrOpView.slotSpan, hvmEq, hL]
     cases hs : sys hash { s1.vm with cu := s1.vm.cu - 1, pc := s1.vm.pc + 1 } with
     | halt c vm' => exact OutcomeObsEq.refl _
     | cont vm' =>
@@ -1777,7 +1783,7 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl hwf' (PackedIrState.valid_clearWins _ _)
   | callReg r =>
     simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.numSlotsEq, hhdr.cfgEq, hhdr.versionEq,
-               hhdr.isLeader_eq]
+               hL]
     by_cases h1 : s1.vm.frames.size + 1 ≥ p1.cfg.maxCallDepth
     · simp only [h1, ↓reduceIte]; exact OutcomeObsEq.refl _
     · simp only [h1, ↓reduceIte]
@@ -1790,7 +1796,7 @@ private theorem stepOpView_ofInsn_cold_sim {p2 p1 : PackedIrProg} {sys : Syscall
           exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl
             (hwf_setReg_aux _ _ _ hR.wf1) (PackedIrState.valid_clearWins _ _)
   | exit =>
-    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hhdr.isLeader_eq]
+    simp only [IrOpView.ofInsn, stepOpView, hvmEq, hL]
     by_cases h1 : s1.vm.frames.size > 0
     · simp only [h1, ↓reduceIte]
       exact liveRel_of_vm_eq_cold hnoColdFalse hnoIntTrue rfl rfl rfl rfl
@@ -1869,7 +1875,7 @@ private theorem stepPackedIr_cold (prog : PackedIrProg) (sys : SyscallHandler) (
 theorem liveStep_boundary_or_cold {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     {fl : ProgFlags} {live : ByteArray} {wsSpec : WinSpecFn}
     {s2 s1 : PackedIrState}
-    (hhdr : ProgHeaderEq p2 p1)
+    (hhdr : MacroHeaderEq p2 p1 fl.hasCallReg)
     (hemp : ∀ q, (p2.getSlot q == .empty) = (p1.getSlot q == .empty))
     (hsys : SyscallPcWf sys)
     (hR : LiveRel p1 fl live wsSpec s2 s1)
@@ -1896,10 +1902,14 @@ theorem liveStep_boundary_or_cold {p2 p1 : PackedIrProg} {sys : SyscallHandler}
         · exact absurd h hcu
         · exact absurd h hpc
         · exact h
-      have hcb2 : (s2.coldMidBlock && !p2.isLeader s2.vm.pc) = true := by
-        rw [hR.coldEq, hR.pcEq, hhdr.isLeader_eq]; exact hcb
-      rw [stepPackedIr_cold p2 sys s2 hcu2 hpcLt2 hcb2, stepPackedIr_cold p1 sys s1 hcu hpcLt hcb]
       have hcold1 : s1.coldMidBlock = true := (Bool.and_eq_true _ _).mp hcb |>.1
+      have hcrTrue : fl.hasCallReg = true := by
+        cases hcr : fl.hasCallReg
+        · have := hR.noCold hcr; rw [hcold1] at this; cases this
+        · rfl
+      have hcb2 : (s2.coldMidBlock && !p2.isLeader s2.vm.pc) = true := by
+        rw [hR.coldEq, hR.pcEq, hhdr.isLeader_eq hcrTrue]; exact hcb
+      rw [stepPackedIr_cold p2 sys s2 hcu2 hpcLt2 hcb2, stepPackedIr_cold p1 sys s1 hcu hpcLt hcb]
       have hempEq : (p2.getSlot s2.vm.pc == .empty) = (p1.getSlot s1.vm.pc == .empty) := by
         rw [hR.pcEq]; exact hemp s1.vm.pc
       rw [hempEq]
@@ -2030,7 +2040,7 @@ private abbrev LockstepRel (R : PackedIrState → PackedIrState → Prop)
 private theorem liveStep_op_alu_mem {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     {fl : ProgFlags} {exitMask : UInt16} {live : ByteArray} {wsSpec : WinSpecFn}
     {st2 st1 : PackedIrState} (op : IrOpView)
-    (hhdr : ProgHeaderEq p2 p1)
+    (hhdr : MacroHeaderEq p2 p1 fl.hasCallReg)
     (hR : LiveRel p1 fl live wsSpec st2 st1)
     (hcold1 : st1.coldMidBlock = false)
     (hop : p1.getSlot st1.vm.pc = op)
@@ -2492,7 +2502,7 @@ private theorem liveStep_op_exit {p2 p1 : PackedIrProg} {sys : SyscallHandler}
 private theorem liveStep_op_ctrl {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     {fl : ProgFlags} {exitMask : UInt16} {live : ByteArray} {wsSpec : WinSpecFn}
     {st2 st1 : PackedIrState} (op : IrOpView)
-    (hhdr : ProgHeaderEq p2 p1)
+    (hhdr : MacroHeaderEq p2 p1 fl.hasCallReg)
     (hemp : ∀ q, (p2.getSlot q == .empty) = (p1.getSlot q == .empty))
     (hsys : SyscallPcWf sys)
     (hfl : fl = scanProgFlags p1)
@@ -2688,7 +2698,7 @@ private theorem liveStep_op_ctrl {p2 p1 : PackedIrProg} {sys : SyscallHandler}
       regAgreeOn_mono (maskSub_slotReq_use hlive (by decide)) hrl
     have hvmEq : st2.vm = st1.vm := liveRel_vm_eq_of_allRegs hR hall
     simp only [stepOpView, IrOpView.slotSpan, hhdr.numSlotsEq, hhdr.cfgEq, hhdr.versionEq,
-               hhdr.isLeader_eq, hvmEq]
+               hhdr.isLeader_eq hcrTrue, hvmEq]
     by_cases h1 : st1.vm.frames.size + 1 ≥ p1.cfg.maxCallDepth
     · simp only [h1, ↓reduceIte]; exact OutcomeObsEq.refl _
     · simp only [h1, ↓reduceIte]
@@ -2716,7 +2726,7 @@ private theorem liveStep_op_ctrl {p2 p1 : PackedIrProg} {sys : SyscallHandler}
 private theorem liveStep_op_fast {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     {fl : ProgFlags} {exitMask : UInt16} {live : ByteArray} {wsSpec : WinSpecFn}
     {st2 st1 : PackedIrState} (op : IrOpView)
-    (hhdr : ProgHeaderEq p2 p1)
+    (hhdr : MacroHeaderEq p2 p1 fl.hasCallReg)
     (hR : LiveRel p1 fl live wsSpec st2 st1)
     (hcold1 : st1.coldMidBlock = false)
     (hop : p1.getSlot st1.vm.pc = op)
@@ -3029,7 +3039,7 @@ private theorem liveStep_op_fast {p2 p1 : PackedIrProg} {sys : SyscallHandler}
 theorem liveStep_untouched_op {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     {fl : ProgFlags} {exitMask : UInt16} {live : ByteArray} {wsSpec : WinSpecFn}
     {s2 s1 : PackedIrState}
-    (hhdr : ProgHeaderEq p2 p1)
+    (hhdr : MacroHeaderEq p2 p1 fl.hasCallReg)
     (hemp : ∀ q, (p2.getSlot q == .empty) = (p1.getSlot q == .empty))
     (hsys : SyscallPcWf sys)
     (hfl : fl = scanProgFlags p1)
@@ -3048,7 +3058,12 @@ theorem liveStep_untouched_op {p2 p1 : PackedIrProg} {sys : SyscallHandler}
   have hcu2 : ¬ s2.vm.cu ≤ 0 := fun h => hcu (hR0.cuEq ▸ h)
   have hpc2 : s2.vm.pc < p2.numSlots := by rw [hR0.pcEq, hhdr.numSlotsEq]; exact hpc
   have hcold2 : ¬ (s2.coldMidBlock && !p2.isLeader s2.vm.pc) = true := by
-    rw [hR0.coldEq, hR0.pcEq, hhdr.isLeader_eq]; exact hcold
+    cases hcr : fl.hasCallReg with
+    | false =>
+      have hc1 : s1.coldMidBlock = false := hR0.noCold hcr
+      rw [hR0.coldEq, hc1]; simp
+    | true =>
+      rw [hR0.coldEq, hR0.pcEq, hhdr.isLeader_eq hcr]; exact hcold
   rw [stepPackedIr_normal p2 sys s2 hcu2 hpc2 hcold2,
       stepPackedIr_normal p1 sys s1 hcu hpc hcold]
   have hslot2 : p2.getSlot s2.vm.pc = p1.getSlot s1.vm.pc := by rw [hR0.pcEq]; exact hsame

@@ -1,51 +1,66 @@
+import Trjitt.ElfReloc
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
-import Trjitt.Pass.Ir
-import Trjitt.Pass.Pipeline
+import Trjitt.SvmSyscalls
+import Trjitt.DiscreteExtRegions
+import Trjitt.Ir.PackedIr
+import Trjitt.Ir.PackedSem
+import Trjitt.Ir.PackedStats
+import Trjitt.Ir.CfgSummary
+import Trjitt.Backend.MachPlan
 import Trjitt.NativeExec
 import Trjitt.Examples.SolanaVault
 
 /-!
-# 2,000+ Program Differential Fuzzer & sBPF Assembler / ELF64 Builder (`Trjitt.DiffFuzz`)
+# Differential Fuzzer, `.rel.dyn` Relocation Suite & sBPF Assembler (`Trjitt.DiffFuzz`)
 
 Deterministic SplitMix64 / xorshift64* sBPF `v0..v3` program generator and 3-way differential
 conformance harness verifying 100% bit-for-bit agreement across:
 1. Reference operational semantics (`Trjitt.Sbpf.runFuel`)
-2. Universally verified optimizing IR pipeline (`Trjitt.Pass.Pipeline.optimizeSbpf` via `runIrFuel`)
-3. Live in-process native hardware execution (`Trjitt.NativeExec.execNativeFull`), verifying
-   `exitCode`, exact Solana consensus `cuLeft`, registers (`r0..r10` for unoptimized JIT, `r0` on
-   `.ok` for dead-temp-eliminating optimized IR), and all writable guest memory buffers
+2. Universally verified `PackedIr` optimizing pipeline (`packedSemantics.runFuel`)
+3. Live in-process native hardware execution (`Trjitt.NativeExec.execNativeSvmFull`), verifying
+   `exitCode`, exact Solana consensus `cuLeft`, `haltPc`, registers (`r0..r10` for unoptimized JIT,
+   `r0` on `.ok` for dead-temp-eliminating optimized IR), and all writable guest memory buffers
    (`stack`, `heap`, `input`).
 
 Program families generated across sBPF `v0`, `v1`, `v2`, and `v3`:
-- Family 0: Random 64-bit & 32-bit ALU chains (`add`, `sub`, `mul`, `and`, `or`, `xor`, `lsh`,
-            `rsh`, `arsh`, `neg`, `mov`, `lddw`, `hor64`, `uhmul`, `shmul`, `endian`, identities)
-- Family 1: Division & signed-division edge cases (`div`/`mod`/`sdiv`/`smod` by `0`, `1`, `-1`,
-            `INT32_MIN / -1`, `INT64_MIN / -1`, high-bits-set 32-bit zero divisors)
-- Family 2: Multi-block forward diamonds covering all 11 `JmpCond` predicates (64-bit & v3 32-bit)
-            plus dead-temp `mov`/`alu` + branch fusion patterns
-- Family 3: Backward counted loops with `LDDW`/`hor64`, byte/word loads, and exact loop CU metering
-- Family 4: Multi-field `r1`/`r10`/`heap`/`rodata` memory loads & stores (`b1`/`b2`/`b4`/`b8`,
-            `stx`/`stImm`), `WindowedRce`, sBPF `v1`/`v2` dynamic `r10` frames, and OOB/RO traps
-- Family 5: Exact CU exhaustion boundaries (including mid-block slow-path fallback), internal calls
-            (`callImm` + callee-saved restoration + depth-64 overflow), and execution overrun
+- Family 0 (`alu_chain`): 64/32 ALU chains, `LDDW`/`hor64`, `uhmul`/`shmul`, `endian`, identities
+- Family 1 (`div_edge`): `div`/`mod`/`sdiv`/`smod` edge cases (`0`, `1`, `-1`, `INT_MIN / -1`,
+  high-bits-set 32-bit zero divisors) & mid-block trap CU restoration
+- Family 2 (`diamonds_jcc`): all 11 `JmpCond` predicates (64-bit & v3 32-bit) + dead-temp fusion
+- Family 3 (`counted_loop`): backward counted loops, `LDDW`/`hor64`, streaming `input`/`rodata`
+- Family 4 (`mem_rce_frame`): multi-field `r1`/`r3`/`r4`/`r10` memory, `v1`/`v2` dynamic frames,
+  windowed RCE, and deliberate OOB / RO-write traps
+- Family 5 (`cu_calls_overrun`): CU exhaustion boundaries, nested `callImm`, depth-64 overflow,
+  execution overrun, valid & invalid `callReg` (`callx` leader, mid-block interior, nested)
+- Family 6 (`macro_19_idioms`): all 19 `MacroKind` hardware idioms across `v0..v3` (both normal
+  execution AND mid-macro CU exhaustion)
+- Family 7 (`syscalls_builtin`): live Solana builtin syscalls (`sol_log_64_`, `sol_memcpy_`,
+  `sol_memmove_`, `sol_memset_`, `sol_memcmp_`, clock/rent sysvars, overlapping/RO aborts)
+- Family 8 (`textvaddr_gaps_faults`): non-default `textVaddr` `callReg` (leader & mid-block),
+  `v0` 4 KiB stack guard gaps (`FAULT_STACK_GAP_AV`), `DivideByZero` vs `DivideOverflow`, RO fault
+- Family 9 (`ext_regions_direct_mapping`): non-contiguous multi-region `GuestMem.extRegions`
+  (`direct_mapping` writable & RO account subregions, gap faults, dual-window RCE, cross-region syscalls)
+- Plus `.rel.dyn` 5-path relocation fixtures (`R_BPF_64_64`, `R_BPF_64_RELATIVE` in `.text` and
+  `.data.rel.ro`, `R_BPF_64_32` internal call & external syscall) with `shAddr != shOffset`.
 -/
 
 namespace Trjitt.DiffFuzz
 
 open Trjitt.Sbpf
-open Trjitt.Pass.Ir
-open Trjitt.Pass.Pipeline
+open Trjitt.SvmSyscalls
+open Trjitt.Ir
+open Trjitt.Backend
 open Trjitt.NativeExec
 open Trjitt.Examples.SolanaVault
 
-/-! ## 1. Native JIT Backend Abstraction -/
+/-! ## 1. Native JIT Backend Abstraction (`PackedIrProg` + `MachPlan` → `ByteArray`) -/
 
-/-- Pluggable native JIT compiler pair (unoptimized sBPF backend + optimized IR backend). -/
+/-- Pluggable native JIT compiler pair operating on `PackedIrProg` + `MachPlan`. -/
 structure JitBackend where
-  name        : String
-  compileSbpf : VerifiedProgram → ByteArray
-  compileIr   : IrProg → ByteArray
+  name       : String
+  compileRaw : PackedIrProg → MachPlan → ByteArray
+  compileOpt : PackedIrProg → MachPlan → ByteArray
 
 /-! ## 2. Deterministic SplitMix64 + xorshift64* PRNG -/
 
@@ -81,7 +96,7 @@ def Rng.pick {α : Type} [Inhabited α] (r : Rng) (xs : Array α) : α × Rng :=
   let (i, r') := r.nextNat xs.size
   (xs[i]!, r')
 
-/-! ## 3. Raw sBPF `v0..v3` Bytecode Assembler & Minimal Strict ELF64 `.so` Builder -/
+/-! ## 3. Raw sBPF `v0..v3` Bytecode Assembler & ELF64 / `.rel.dyn` Builders -/
 
 private def pushU16LE (b : ByteArray) (v : UInt16) : ByteArray :=
   b |>.push (v &&& 0xFF).toUInt8
@@ -92,6 +107,9 @@ private def pushU32LE (b : ByteArray) (v : UInt32) : ByteArray :=
     |>.push ((v >>> 8) &&& 0xFF).toUInt8
     |>.push ((v >>> 16) &&& 0xFF).toUInt8
     |>.push ((v >>> 24) &&& 0xFF).toUInt8
+
+private def pushU64LE (b : ByteArray) (v : UInt64) : ByteArray :=
+  pushU32LE (pushU32LE b v.toUInt32) (v >>> 32).toUInt32
 
 private def pushRawWord (b : ByteArray) (opc dst src : UInt8) (off : Int16) (imm : UInt32) : ByteArray :=
   let regs : UInt8 := (dst &&& (0x0F : UInt8)) ||| ((src &&& (0x0F : UInt8)) <<< (4 : UInt8))
@@ -117,7 +135,7 @@ private def jcc32RegOpc : JmpCond → UInt8
   | .sgt => 0x6e | .sge => 0x7e | .lt => 0xae | .le => 0xbe | .slt => 0xce | .sle => 0xde
 
 /-- Encode a single decoded sBPF `Insn` at slot `pc` into 8 (or 16 for `LDDW`) raw bytes
-matching `Trjitt.Sbpf.decodeAt` across `v0..v3`. -/
+    matching `Trjitt.Sbpf.decodeAt` across `v0..v3`. -/
 def encodeInsn (ver : Version) (pc : Nat) (b : ByteArray) (insn : Insn) : Except String ByteArray := do
   match insn with
   | .lddw dst imm =>
@@ -233,12 +251,9 @@ def encodeInsn (ver : Version) (pc : Nat) (b : ByteArray) (insn : Insn) : Except
     | .be16 => return pushRawWord b 0xdc dst 0 0 16
     | .be32 => return pushRawWord b 0xdc dst 0 0 32
     | .be64 => return pushRawWord b 0xdc dst 0 0 64
-  | .ja off =>
-    return pushRawWord b 0x05 0 0 off 0
-  | .jcc64Imm cond dst off imm =>
-    return pushRawWord b (jcc64ImmOpc cond) dst 0 off imm.toUInt32
-  | .jcc64Reg cond dst src off =>
-    return pushRawWord b (jcc64RegOpc cond) dst src off 0
+  | .ja off => return pushRawWord b 0x05 0 0 off 0
+  | .jcc64Imm cond dst off imm => return pushRawWord b (jcc64ImmOpc cond) dst 0 off imm.toUInt32
+  | .jcc64Reg cond dst src off => return pushRawWord b (jcc64RegOpc cond) dst src off 0
   | .jcc32Imm cond dst off imm =>
     if !ver.enableJmp32 then throw "jcc32Imm requires v3"
     return pushRawWord b (jcc32ImmOpc cond) dst 0 off imm.toUInt32
@@ -255,7 +270,7 @@ def encodeInsn (ver : Version) (pc : Nat) (b : ByteArray) (insn : Insn) : Except
     else if ver.callxUsesSrc then return pushRawWord b 0x8d 0 r 0 0
     else return pushRawWord b 0x8d 0 0 0 r.toUInt32
   | .exit =>
-    return pushRawWord b 0x95 0 0 0 0
+    return pushRawWord b (if ver.staticSyscalls then 0x9d else 0x95) 0 0 0 0
 
 /-- Assemble a sequence of decoded `Insn`s into raw `.text` bytes. -/
 def assembleInsns (ver : Version) (insns : Array Insn) : Except String ByteArray := do
@@ -285,7 +300,7 @@ def versionToFlags : Version → UInt32
   | .v3 => 3
 
 /-- Build a minimal spec-compliant sBPF `v0..v3` ELF64 little-endian `.so` binary accepted by
-`Trjitt.Sbpf.parseElf` and `Trjitt.Sbpf.verifyProgram`. -/
+    `Trjitt.Sbpf.parseElf` and `Trjitt.Sbpf.verifyProgram`. -/
 def buildElf64 (ver : Version) (text : ByteArray) (rodata : ByteArray := ByteArray.empty)
     (entryPc : Nat := 0) : ByteArray := Id.run do
   let hasRodata := !rodata.isEmpty
@@ -295,62 +310,180 @@ def buildElf64 (ver : Version) (text : ByteArray) (rodata : ByteArray := ByteArr
   let eEntry : UInt64 := textVaddr + (entryPc * 8).toUInt64
   let eMachine : UInt16 := match ver with | .v0 => 247 | _ => 263
   let mut out := ByteArray.emptyWithCapacity (textFileOff.toNat + text.size + rodata.size)
-  -- ELF64 e_ident (16 bytes)
-  out := out.push 0x7f |>.push 0x45 |>.push 0x4c |>.push 0x46 -- \x7fELF
-  out := out.push 2 |>.push 1 |>.push 1                       -- ELFCLASS64, LSB, EV_CURRENT
+  out := out.push 0x7f |>.push 0x45 |>.push 0x4c |>.push 0x46
+  out := out.push 2 |>.push 1 |>.push 1
   for _ in [0:9] do out := out.push 0
-  out := pushU16LE out 3                                      -- e_type = ET_DYN
-  out := pushU16LE out eMachine                               -- e_machine = EM_BPF / EM_SBPF
-  out := pushU32LE out 1                                      -- e_version = 1
-  out := pushU64LE out eEntry                                 -- e_entry
-  out := pushU64LE out 64                                     -- e_phoff
-  out := pushU64LE out 0                                      -- e_shoff
-  out := pushU32LE out (versionToFlags ver)                   -- e_flags
-  out := pushU16LE out 64                                     -- e_ehsize
-  out := pushU16LE out 56                                     -- e_phentsize
-  out := pushU16LE out phnum                                  -- e_phnum
-  out := pushU16LE out 0                                      -- e_shentsize
-  out := pushU16LE out 0                                      -- e_shnum
-  out := pushU16LE out 0                                      -- e_shstrndx
+  out := pushU16LE out 3
+  out := pushU16LE out eMachine
+  out := pushU32LE out 1
+  out := pushU64LE out eEntry
+  out := pushU64LE out 64
+  out := pushU64LE out 0
+  out := pushU32LE out (versionToFlags ver)
+  out := pushU16LE out 64
+  out := pushU16LE out 56
+  out := pushU16LE out phnum
+  out := pushU16LE out 0
+  out := pushU16LE out 0
+  out := pushU16LE out 0
   -- PHDR 0: PT_LOAD executable .text (PF_R | PF_X = 5)
-  out := pushU32LE out 1                                      -- p_type = PT_LOAD
-  out := pushU32LE out 5                                      -- p_flags = PF_R | PF_X
-  out := pushU64LE out textFileOff                            -- p_offset
-  out := pushU64LE out textVaddr                              -- p_vaddr
-  out := pushU64LE out textVaddr                              -- p_paddr
-  out := pushU64LE out text.size.toUInt64                     -- p_filesz
-  out := pushU64LE out text.size.toUInt64                     -- p_memsz
-  out := pushU64LE out 8                                      -- p_align
+  out := pushU32LE out 1
+  out := pushU32LE out 5
+  out := pushU64LE out textFileOff
+  out := pushU64LE out textVaddr
+  out := pushU64LE out textVaddr
+  out := pushU64LE out text.size.toUInt64
+  out := pushU64LE out text.size.toUInt64
+  out := pushU64LE out 8
   -- PHDR 1: PT_LOAD read-only .rodata (PF_R = 4)
   if hasRodata then
     let roFileOff : UInt64 := textFileOff + text.size.toUInt64
     let roVaddr : UInt64 := if ver.lowerRodataVaddr then 0 else 0x100000000
-    out := pushU32LE out 1                                    -- p_type = PT_LOAD
-    out := pushU32LE out 4                                    -- p_flags = PF_R
-    out := pushU64LE out roFileOff                            -- p_offset
-    out := pushU64LE out roVaddr                              -- p_vaddr
-    out := pushU64LE out roVaddr                              -- p_paddr
-    out := pushU64LE out rodata.size.toUInt64                 -- p_filesz
-    out := pushU64LE out rodata.size.toUInt64                 -- p_memsz
-    out := pushU64LE out 8                                    -- p_align
+    out := pushU32LE out 1
+    out := pushU32LE out 4
+    out := pushU64LE out roFileOff
+    out := pushU64LE out roVaddr
+    out := pushU64LE out roVaddr
+    out := pushU64LE out rodata.size.toUInt64
+    out := pushU64LE out rodata.size.toUInt64
+    out := pushU64LE out 8
   out := out ++ text
   if hasRodata then out := out ++ rodata
   return out
 
-/-! ## 4. Structured Program Builder (Slot-Accurate Labels & Branches) -/
+/-- Build a section-based sBPF `v0`/`v1` ELF64 `.so` with `shAddr != shOffset` exercising ALL 5
+    `.rel.dyn` relocation paths: `R_BPF_64_64`, `R_BPF_64_RELATIVE` (`.text`), `R_BPF_64_RELATIVE`
+    (`.data.rel.ro` 64-bit data pointer), `R_BPF_64_32` (internal call), and `R_BPF_64_32`
+    (external syscall `sol_log_64_`). Returns `roWord0 ^^^ roWord1` in `r0`. -/
+def buildRelocFixtureElf (ver : Version := .v0)
+    (roWord0 roWord1 : UInt64 := 0x1122334455667788) : ByteArray := Id.run do
+  let textShAddr : UInt64 := 0x1000
+  let textFileOff : Nat := 0x100
+  let textSize : Nat := 14 * 8
+  let roShAddr : UInt64 := textShAddr + textSize.toUInt64 + 16
+  let dataRelRoAddr : UInt64 := roShAddr + 16
 
-/-- Helper to load an arbitrary 64-bit constant into `dst` cleanly across sBPF `v0..v3`
-(uses `LDDW` on v0/v1/v3 and `mov32` + `hor64` on v2 where `LDDW` is disabled!). -/
+  let mut text := ByteArray.emptyWithCapacity textSize
+  text := pushRawWord text 0x18 2 0 0 0                    -- PC 0..1: lddw r2, 0 (R_BPF_64_64 -> ro_const)
+  text := pushRawWord text 0x00 0 0 0 0
+  text := pushRawWord text 0x18 3 0 0 dataRelRoAddr.toUInt32 -- PC 2..3: lddw r3, dataRelRoAddr (R_BPF_64_RELATIVE .text)
+  text := pushRawWord text 0x00 0 0 0 0
+  text := pushRawWord text 0x79 4 2 0 0                    -- PC 4: ldx .b8 r4, [r2+0] (roWord0)
+  text := pushRawWord text 0x79 5 3 0 0                    -- PC 5: ldx .b8 r5, [r3+0] (relocated ptr in .data.rel.ro)
+  text := pushRawWord text 0x79 6 5 8 0                    -- PC 6: ldx .b8 r6, [r5+8] (roWord1)
+  text := pushRawWord text 0x85 0 0 0 0xFFFFFFFF           -- PC 7: call sol_log_64_ (R_BPF_64_32 syscall)
+  text := pushRawWord text 0xbf 1 4 0 0                    -- PC 8: mov64 r1, r4
+  text := pushRawWord text 0x85 0 0 0 0xFFFFFFFF           -- PC 9: call helper_fn (R_BPF_64_32 internal -> PC 12)
+  text := pushRawWord text 0xaf 0 6 0 0                    -- PC 10: xor64 r0, r6
+  text := pushRawWord text 0x95 0 0 0 0                    -- PC 11: exit
+  text := pushRawWord text 0x0f 0 1 0 0                    -- PC 12: add64 r0, r1
+  text := pushRawWord text 0x95 0 0 0 0                    -- PC 13: exit
+
+  let rodata := pushU64LE (pushU64LE ByteArray.empty roWord0) roWord1
+  let dataRelRo := pushU64LE ByteArray.empty roShAddr
+  let dynstr : ByteArray :=
+    ByteArray.mk #[0] ++ "ro_const".toUTF8 ++ ByteArray.mk #[0] ++
+    "helper_fn".toUTF8 ++ ByteArray.mk #[0] ++ "sol_log_64_".toUTF8 ++ ByteArray.mk #[0]
+  let pushSym (b : ByteArray) (stName : UInt32) (stInfo stOther : UInt8) (stShndx : UInt16)
+      (stValue stSize : UInt64) : ByteArray :=
+    pushU64LE (pushU64LE (pushU16LE ((pushU32LE b stName).push stInfo |>.push stOther) stShndx) stValue) stSize
+  let mut dynsym := ByteArray.empty
+  dynsym := pushSym dynsym 0  0    0 0 0                        0
+  dynsym := pushSym dynsym 1  0x11 0 2 roShAddr                 16
+  dynsym := pushSym dynsym 10 0x12 0 1 (textShAddr + 12 * 8)    16
+  dynsym := pushSym dynsym 20 0x10 0 0 0                        0
+
+  let shstrtab : ByteArray :=
+    ByteArray.mk #[0] ++
+    ".text".toUTF8 ++ ByteArray.mk #[0] ++
+    ".rodata".toUTF8 ++ ByteArray.mk #[0] ++
+    ".data.rel.ro".toUTF8 ++ ByteArray.mk #[0] ++
+    ".dynsym".toUTF8 ++ ByteArray.mk #[0] ++
+    ".dynstr".toUTF8 ++ ByteArray.mk #[0] ++
+    ".rel.dyn".toUTF8 ++ ByteArray.mk #[0] ++
+    ".shstrtab".toUTF8 ++ ByteArray.mk #[0]
+
+  let roFileOff := textFileOff + text.size
+  let dataRelRoFileOff := roFileOff + rodata.size
+  let dynsymFileOff := ((dataRelRoFileOff + dataRelRo.size + 7) / 8) * 8
+  let dynstrFileOff := dynsymFileOff + dynsym.size
+  let reldynFileOff := ((dynstrFileOff + dynstr.size + 7) / 8) * 8
+
+  let pushRel (b : ByteArray) (rOff rInfo : UInt64) : ByteArray :=
+    pushU64LE (pushU64LE b rOff) rInfo
+  let mut reldyn := ByteArray.empty
+  reldyn := pushRel reldyn (textShAddr + 0 * 8) (((1 : UInt64) <<< 32) ||| 1)
+  reldyn := pushRel reldyn (textShAddr + 2 * 8) 8
+  reldyn := pushRel reldyn dataRelRoAddr        8
+  reldyn := pushRel reldyn (textShAddr + 7 * 8) (((3 : UInt64) <<< 32) ||| 10)
+  reldyn := pushRel reldyn (textShAddr + 9 * 8) (((2 : UInt64) <<< 32) ||| 10)
+
+  let shstrFileOff := reldynFileOff + reldyn.size
+  let shoff := ((shstrFileOff + shstrtab.size + 7) / 8) * 8
+  let eMachine : UInt16 := match ver with | .v0 => 247 | _ => 263
+
+  let mut out := ByteArray.empty
+  out := out.push 0x7f |>.push 0x45 |>.push 0x4c |>.push 0x46 |>.push 2 |>.push 1 |>.push 1
+  out := out ++ Trjitt.Sbpf.zeroByteArray 9
+  out := pushU16LE out 3
+  out := pushU16LE out eMachine
+  out := pushU32LE out 1
+  out := pushU64LE out (0x100000000 + textShAddr)
+  out := pushU64LE out 0
+  out := pushU64LE out shoff.toUInt64
+  out := pushU32LE out (versionToFlags ver)
+  out := pushU16LE out 64
+  out := pushU16LE out 56
+  out := pushU16LE out 0
+  out := pushU16LE out 64
+  out := pushU16LE out 8
+  out := pushU16LE out 7
+
+  out := out ++ Trjitt.Sbpf.zeroByteArray (textFileOff - out.size)
+  out := out ++ text
+  out := out ++ rodata
+  out := out ++ dataRelRo
+  out := out ++ Trjitt.Sbpf.zeroByteArray (dynsymFileOff - out.size)
+  out := out ++ dynsym
+  out := out ++ dynstr
+  out := out ++ Trjitt.Sbpf.zeroByteArray (reldynFileOff - out.size)
+  out := out ++ reldyn
+  out := out ++ shstrtab
+  out := out ++ Trjitt.Sbpf.zeroByteArray (shoff - out.size)
+
+  let pushShdr (b : ByteArray) (name type : UInt32) (flags addr : UInt64) (off size : Nat)
+      (link info : UInt32) (align entsize : UInt64) : ByteArray :=
+    b |> (fun x => pushU32LE x name)
+      |> (fun x => pushU32LE x type)
+      |> (fun x => pushU64LE x flags)
+      |> (fun x => pushU64LE x addr)
+      |> (fun x => pushU64LE x off.toUInt64)
+      |> (fun x => pushU64LE x size.toUInt64)
+      |> (fun x => pushU32LE x link)
+      |> (fun x => pushU32LE x info)
+      |> (fun x => pushU64LE x align)
+      |> (fun x => pushU64LE x entsize)
+
+  out := pushShdr out 0  0  0 0             0                0              0 0 0 0
+  out := pushShdr out 1  1  6 textShAddr    textFileOff      text.size      0 0 8 0
+  out := pushShdr out 7  1  2 roShAddr      roFileOff        rodata.size    0 0 8 0
+  out := pushShdr out 15 1  2 dataRelRoAddr dataRelRoFileOff dataRelRo.size 0 0 8 0
+  out := pushShdr out 28 11 2 0             dynsymFileOff    dynsym.size    5 1 8 24
+  out := pushShdr out 36 3  2 0             dynstrFileOff    dynstr.size    0 0 1 0
+  out := pushShdr out 44 9  2 0             reldynFileOff    reldyn.size    4 0 8 16
+  out := pushShdr out 53 3  0 0             shstrFileOff     shstrtab.size  0 0 1 0
+  return out
+
+/-! ## 4. Structured Program Builder & Edge-Value Pools -/
+
 private def emitLoadU64 (ver : Version) (dst : Reg) (val : UInt64) : Array Insn :=
   if !ver.disableLddw then
     #[.lddw dst val]
   else
     let lo : Int32 := Int32.ofUInt32 (val &&& 0xFFFFFFFF).toUInt32
     let hi : Int32 := Int32.ofUInt32 ((val >>> 32) &&& 0xFFFFFFFF).toUInt32
-    if hi == 0 then
-      #[.alu32Imm .mov dst lo]
-    else
-      #[.alu32Imm .mov dst lo, .alu64Imm .hor64 dst hi]
+    if hi == 0 then #[.alu32Imm .mov dst lo]
+    else #[.alu32Imm .mov dst lo, .alu64Imm .hor64 dst hi]
 
 private def countSlots (insns : Array Insn) : Nat :=
   insns.foldl (fun acc insn => acc + insn.slots) 0
@@ -358,21 +491,23 @@ private def countSlots (insns : Array Insn) : Nat :=
 private def relOff (fromPc targetPc : Nat) : Int16 :=
   Int16.ofInt ((targetPc : Int) - ((fromPc : Int) + 1))
 
-/-! ## 5. Test Case Representation & Edge-Value Pools -/
-
 structure FuzzCase where
-  seed       : Nat
-  family     : Nat
-  familyName : String
-  version    : Version
-  insns      : Array Insn
-  initRegs   : Array UInt64
-  initCu     : Int64
-  rodata     : ByteArray
-  stack      : ByteArray
-  heap       : ByteArray
-  input      : ByteArray
-  fuel       : Nat
+  seed           : Nat
+  family         : Nat
+  familyName     : String
+  version        : Version
+  cfg            : AgaveConfig
+  insns          : Array Insn
+  initRegs       : Array UInt64
+  initCu         : Int64
+  rodata         : ByteArray
+  stack          : ByteArray
+  heap           : ByteArray
+  input          : ByteArray
+  extRegions     : Array MemRegion := #[]
+  fuel           : Nat
+  enableSyscalls : Bool := false
+  skipNative     : Bool := false
 
 private def edgeU64s : Array UInt64 := #[
   0, 1, 2, 3, 7, 15, 31, 32, 63, 64, 255, 256, 4095, 4096,
@@ -414,22 +549,24 @@ private def randBytes (r : Rng) (len : Nat) : ByteArray × Rng := Id.run do
   return (out, cur)
 
 private def mkVmState (ver : Version) (regs : Array UInt64) (cu : Int64)
-    (rodata stack heap input : ByteArray) (entryPc : Nat := 0) : VmState where
+    (rodata stack heap input : ByteArray) (extRegions : Array MemRegion := #[])
+    (entryPc : Nat := 0) : VmState where
   regs   := regs
   pc     := entryPc
   cu     := cu
   frames := #[]
   mem    := {
-    rodata := { vaddr := if ver.lowerRodataVaddr then 0x0 else 0x100000000, data := rodata, writable := false }
-    stack  := { vaddr := 0x200000000, data := stack, writable := true }
-    heap   := { vaddr := 0x300000000, data := heap, writable := true }
-    input  := { vaddr := 0x400000000, data := input, writable := true }
+    rodata     := { vaddr := if ver.lowerRodataVaddr then 0x0 else 0x100000000, data := rodata, writable := false }
+    stack      := { vaddr := 0x200000000, data := stack, writable := true }
+    heap       := { vaddr := 0x300000000, data := heap, writable := true }
+    input      := { vaddr := 0x400000000, data := input, writable := true }
+    extRegions := extRegions
   }
 
-/-! ## 6. Six Diverse sBPF `v0..v3` Fuzz Generators -/
+/-! ## 5. Ten Diverse sBPF `v0..v3` Fuzz Generators -/
 
 /-- Family 0: Random 64-bit & 32-bit ALU chains, `LDDW`/`hor64`, `uhmul`/`shmul`, `endian`,
-and deliberate peephole identity ops (`add r, 0`, `or r, 0`, `mov r, r`, `le64 r`). -/
+    and deliberate peephole identity ops (`add r, 0`, `or r, 0`, `mov r, r`, `le64 r`). -/
 private def genAluChain (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
   let mut r := r0
   let mut insns : Array Insn := #[]
@@ -452,18 +589,16 @@ private def genAluChain (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id
     let (kind, r1) := r.nextNat 10
     r := r1
     let (dstN, r2) := r.nextNat 10
-    let (srcN, r3) := r.nextNat 10
+    let (srcN, r3) := r2.nextNat 10
     r := r3
     let dst := dstN.toUInt8
     let src := srcN.toUInt8
     match kind with
     | 0 | 1 =>
-      -- ALU64 reg
       let (op, r4) := r.pick nonDivOps
       r := r4
       insns := insns.push (.alu64Reg op dst src)
     | 2 | 3 =>
-      -- ALU64 imm (respect shift bounds 0..63)
       let (op, r4) := r.pick nonDivOps
       r := r4
       let (imm, r5) :=
@@ -475,12 +610,10 @@ private def genAluChain (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id
       r := r5
       insns := insns.push (.alu64Imm op dst imm)
     | 4 =>
-      -- ALU32 reg
       let (op, r4) := r.pick nonDivOps
       r := r4
       insns := insns.push (.alu32Reg op dst src)
     | 5 =>
-      -- ALU32 imm (respect shift bounds 0..31)
       let (op, r4) := r.pick nonDivOps
       r := r4
       let (imm, r5) :=
@@ -492,12 +625,10 @@ private def genAluChain (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id
       r := r5
       insns := insns.push (.alu32Imm op dst imm)
     | 6 =>
-      -- Endian
       let (ek, r4) := r.pick endians
       r := r4
       insns := insns.push (.endian ek dst)
     | 7 =>
-      -- Version-specific extended ops: LDDW / hor64 / uhmul / shmul / neg
       if ver.enablePqr then
         let (sub, r4) := r.nextNat 5
         r := r4
@@ -520,7 +651,6 @@ private def genAluChain (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id
         | 1 => insns := insns.push (.alu64Imm .neg dst 0)
         | _ => insns := insns.push (.alu32Imm .neg dst 0)
     | 8 =>
-      -- Deliberate peephole identities
       let (sub, r4) := r.nextNat 4
       r := r4
       match sub with
@@ -531,23 +661,21 @@ private def genAluChain (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id
         if ver.disableLe then insns := insns.push (.alu64Imm .xor dst 0)
         else insns := insns.push (.endian .le64 dst)
     | _ =>
-      -- Fold registers into r0 so final return reflects all computations
       insns := insns.push (.alu64Reg .xor 0 dst)
 
-  -- Mix all r1..r9 into r0 before exit
   for reg in [1:10] do
     insns := insns.push (.alu64Reg .add 0 reg.toUInt8)
     insns := insns.push (.alu64Reg .xor 0 reg.toUInt8)
   insns := insns.push .exit
   return {
-    seed, family := 0, familyName := "alu_chain", version := ver, insns,
+    seed, family := 0, familyName := "alu_chain", version := ver,
+    cfg := AgaveConfig.forVersion ver, insns,
     initRegs, initCu := 500,
     rodata := ByteArray.empty, stack := ByteArray.empty,
     heap := ByteArray.empty, input := ByteArray.empty, fuel := 600
   }
 
-/-- Family 1: Division & signed-division edge cases (`div`/`mod`/`sdiv`/`smod` 64 & 32, reg & imm),
-explicitly hitting `0`, `1`, `-1`, `INT32_MIN / -1`, `INT64_MIN / -1`, and high-32-nonzero/low-32-zero! -/
+/-- Family 1: Division & signed-division edge cases (`div`/`mod`/`sdiv`/`smod` 64 & 32, reg & imm). -/
 private def genDivEdge (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
   let mut r := r0
   let mut insns : Array Insn := #[]
@@ -566,7 +694,6 @@ private def genDivEdge (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.
     initRegs := initRegs.set! i v
   initRegs := initRegs.set! 10 0x200000100
 
-  -- Force classic nasty pairs deterministically on low seeds
   let special := seed % 12
   if special == 0 then
     initRegs := initRegs.set! 2 0x8000000000000000 |>.set! 3 0xFFFFFFFFFFFFFFFF
@@ -584,7 +711,6 @@ private def genDivEdge (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.
   let divOps : Array AluOp :=
     if ver.enablePqr then #[.div, .mod, .sdiv, .smod] else #[.div, .mod]
 
-  -- Preamble ALU before division (tests mid-block trap CU restoration!)
   insns := insns.push (.alu64Imm .add 5 17)
   insns := insns.push (.alu64Reg .xor 6 2)
 
@@ -608,19 +734,19 @@ private def genDivEdge (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.
       else insns := insns.push (.alu64Reg op dst src)
     insns := insns.push (.alu64Reg .xor 0 dst)
 
-  -- Trailing ALU after division (tests mid-block trap CU restoration when earlier div traps!)
   insns := insns.push (.alu64Imm .add 0 123)
   insns := insns.push (.alu64Reg .add 0 5)
   insns := insns.push .exit
   return {
-    seed, family := 1, familyName := "div_edge", version := ver, insns,
+    seed, family := 1, familyName := "div_edge", version := ver,
+    cfg := AgaveConfig.forVersion ver, insns,
     initRegs, initCu := 200,
     rodata := ByteArray.empty, stack := ByteArray.empty,
     heap := ByteArray.empty, input := ByteArray.empty, fuel := 250
   }
 
 /-- Family 2: Multi-block forward diamonds covering all 11 `JmpCond` predicates (64-bit & v3 32-bit)
-plus dead-temp `mov`/`alu` + branch fusion patterns for `Peephole`. -/
+    plus dead-temp `mov`/`alu` + branch fusion patterns. -/
 private def genDiamonds (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
   let mut r := r0
   let mut initRegs : Array UInt64 := Array.replicate 11 0
@@ -646,9 +772,8 @@ private def genDiamonds (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id
     r := r8
     let lhs := lhsN.toUInt8
     let rhs := rhsN.toUInt8
-    let tmp : Reg := 8 -- dead temp overwritten on both branches so Peephole fuses!
+    let tmp : Reg := 8
 
-    -- Optional dead-temp mov / alu preceding branch (fires `Peephole.fusedCmpBranch`!)
     let mut cmpReg : Reg := lhs
     if useFused == 0 then
       insns := insns.push (.alu64Reg .mov tmp lhs)
@@ -658,7 +783,6 @@ private def genDiamonds (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id
       insns := insns.push (.alu64Imm .add tmp 7)
       cmpReg := tmp
 
-    -- Branch over false-arm (3 insns: overwrite tmp, update r0, ja over true-arm) to true-arm!
     let brOff : Int16 := 3
     let brInsn : Insn :=
       match use32, useImm with
@@ -667,31 +791,29 @@ private def genDiamonds (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id
       | true,  true  => .jcc32Imm cond cmpReg brOff imm
       | true,  false => .jcc32Reg cond cmpReg rhs brOff
     insns := insns.push brInsn
-    -- False arm (3 slots)
-    insns := insns.push (.alu64Imm .mov tmp 0) -- kills tmp!
+    insns := insns.push (.alu64Imm .mov tmp 0)
     insns := insns.push (.alu64Imm .add 0 (Int32.ofInt (11 + stg * 7)))
-    insns := insns.push (.ja 2)               -- skip true arm (2 slots)
-    -- True arm (2 slots)
-    insns := insns.push (.alu64Imm .mov tmp 1) -- kills tmp!
+    insns := insns.push (.ja 2)
+    insns := insns.push (.alu64Imm .mov tmp 1)
     insns := insns.push (.alu64Imm .xor 0 (Int32.ofInt (37 + stg * 13)))
-    -- Join: fold tmp & rotate r0
     insns := insns.push (.alu64Reg .add 0 tmp)
     insns := insns.push (.alu64Imm .add 1 3)
 
   insns := insns.push .exit
   return {
-    seed, family := 2, familyName := "diamonds_jcc", version := ver, insns,
+    seed, family := 2, familyName := "diamonds_jcc", version := ver,
+    cfg := AgaveConfig.forVersion ver, insns,
     initRegs, initCu := 500,
     rodata := ByteArray.empty, stack := ByteArray.empty,
     heap := ByteArray.empty, input := ByteArray.empty, fuel := 600
   }
 
 /-- Family 3: Backward counted loops with `LDDW`/`hor64`, streaming `input`/`rodata` loads,
-conditional inner branches, and exact loop CU metering. -/
+    conditional inner branches, and exact loop CU metering. -/
 private def genLoops (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
   let mut r := r0
   let (nIters0, r1) := r.nextNat 20
-  let nIters := 1 + nIters0 -- 1..20 iterations
+  let nIters := 1 + nIters0
   let (inputBytes, r2) := randBytes r1 64
   let (roBytes, r3) := randBytes r2 64
   let (useRodata, r4) := r3.nextBool
@@ -709,39 +831,36 @@ private def genLoops (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.ru
   let mut insns : Array Insn := #[]
   insns := insns ++ emitLoadU64 ver 0 0xcbf29ce484222325
   insns := insns ++ emitLoadU64 ver 3 0x00000100000001b3
-  -- Guard r2 == 0 -> jump to exit (computed below)
   let guardIdx := insns.size
-  insns := insns.push (.jcc64Imm .eq 2 0 0) -- placeholder
+  insns := insns.push (.jcc64Imm .eq 2 0 0)
   let loopStartPc := countSlots insns
 
-  -- Loop body
   insns := insns.push (.ldx w 4 1 0)
   insns := insns.push (.alu64Reg .xor 0 4)
   insns := insns.push (.alu64Reg .mul 0 3)
-  -- Inner conditional branch inside loop (tests multi-block loops!)
   insns := insns.push (.jcc64Imm .set 4 1 1)
   insns := insns.push (.alu64Imm .add 0 19)
   insns := insns.push (.alu64Imm .add 1 stride)
-  insns := insns.push (.alu64Imm .sub 2 1)
+  insns := insns.push (.alu64Imm .add 2 (-1))
   let backBrPc := countSlots insns
   let backOff := relOff backBrPc loopStartPc
   insns := insns.push (.jcc64Imm .ne 2 backOff 0)
   let exitPc := countSlots insns
   insns := insns.push .exit
 
-  -- Patch guard branch offset
   let guardPc := countSlots (insns.extract 0 guardIdx)
   insns := insns.set! guardIdx (.jcc64Imm .eq 2 (relOff guardPc exitPc) 0)
 
   return {
-    seed, family := 3, familyName := "counted_loop", version := ver, insns,
+    seed, family := 3, familyName := "counted_loop", version := ver,
+    cfg := AgaveConfig.forVersion ver, insns,
     initRegs, initCu := 500,
     rodata := roBytes, stack := ByteArray.empty,
     heap := ByteArray.empty, input := inputBytes, fuel := 600
   }
 
-/-- Family 4: Multi-field `WindowedRce` (`r1`/`r3`/`r4`/`r10`) memory loads & stores (`b1`/`b2`/`b4`/`b8`),
-sBPF `v1`/`v2` dynamic `r10` stack adjustments (`DynamicFrame`), and deliberate OOB / RO-write traps. -/
+/-- Family 4: Multi-field windowed memory loads & stores (`b1`/`b2`/`b4`/`b8`),
+    sBPF `v1`/`v2` dynamic `r10` stack adjustments, and deliberate OOB / RO-write traps. -/
 private def genMemAndFrame (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
   let mut r := r0
   let (inputBytes, r1) := randBytes r 128
@@ -757,7 +876,6 @@ private def genMemAndFrame (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase :=
   ]
   let mut insns : Array Insn := #[]
 
-  -- On v1/v2, fire `DynamicFrame` with manual stack bump + coalesced stack spills & reloads!
   if ver.manualStackFrameBump then
     let (bumpIdx, r') := r.nextNat 2
     r := r'
@@ -776,7 +894,6 @@ private def genMemAndFrame (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase :=
     insns := insns.push (.alu64Reg .xor 0 8)
     insns := insns.push (.alu64Reg .add 0 9)
   else
-    -- Classic stack accesses below r10
     insns := insns.push (.stx .b8 10 2 (-8))
     insns := insns.push (.stx .b4 10 5 (-16))
     insns := insns.push (.stImm .b8 10 (-24) (-42))
@@ -787,7 +904,6 @@ private def genMemAndFrame (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase :=
     insns := insns.push (.alu64Reg .add 0 7)
     insns := insns.push (.alu64Reg .xor 0 8)
 
-  -- Coalesced multi-field `r1` (input) window reads & writes (fires `WindowedRce`!)
   let (nFields, r') := r.nextNat 5
   r := r'
   for i in [0:4 + nFields] do
@@ -806,7 +922,6 @@ private def genMemAndFrame (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase :=
     else
       insns := insns.push (.stImm w 1 off imm)
 
-  -- Heap & rodata accesses (all 4 regions exercised!)
   insns := insns.push (.ldx .b8 6 4 0)
   insns := insns.push (.ldx .b4 7 4 16)
   insns := insns.push (.stx .b8 3 6 8)
@@ -818,29 +933,27 @@ private def genMemAndFrame (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase :=
   insns := insns.push (.alu64Reg .add 0 8)
   insns := insns.push (.alu64Reg .xor 0 9)
 
-  -- Deliberate accessViolation fault tests on ~20% of cases (OOB load, OOB store, or RO write!)
   let (faultMode, r9) := r.nextNat 15
   r := r9
   if faultMode == 0 then
-    insns := insns.push (.stx .b8 4 0 0)        -- write to rodata -> accessViolation!
+    insns := insns.push (.stx .b8 4 0 0)
   else if faultMode == 1 then
-    insns := insns.push (.ldx .b8 2 1 124)      -- 124 + 8 = 132 > 128 -> boundary OOB!
+    insns := insns.push (.ldx .b8 2 1 124)
   else if faultMode == 2 then
-    insns := insns.push (.stImm .b4 3 126 1)    -- 126 + 4 = 130 > 128 -> boundary OOB!
+    insns := insns.push (.stImm .b4 3 126 1)
 
-  -- Trailing insns after potential fault (verifies exact mid-block trap CU restoration!)
   insns := insns.push (.alu64Imm .add 0 1)
   insns := insns.push .exit
   return {
-    seed, family := 4, familyName := "mem_rce_frame", version := ver, insns,
+    seed, family := 4, familyName := "mem_rce_frame", version := ver,
+    cfg := AgaveConfig.forVersion ver, insns,
     initRegs, initCu := 500,
     rodata := roBytes, stack := stackBytes,
     heap := heapBytes, input := inputBytes, fuel := 600
   }
 
-/-- Family 5: CU exhaustion boundaries (0, 1, mid-block, exact-fit, +1), internal `callImm`
-& indirect `callReg` (`CALLX 0x8d`) callee-saved restoration, interior-PC & invalid-target traps,
-depth-64 overflow, and execution overrun. -/
+/-- Family 5: CU exhaustion boundaries, nested `callImm`, depth-64 overflow, execution overrun,
+    and valid/invalid `callReg` (`callx` leader, mid-block interior, nested, and bad targets). -/
 private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
   let mut r := r0
   let (mode, r1) := r.nextNat 8
@@ -848,10 +961,11 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
   let (inputBytes, r2) := randBytes r 64
   let stackBytes := Trjitt.Sbpf.zeroByteArray 256
   r := r2
+  let baseCfg := AgaveConfig.forVersion ver
+  let textBase := baseCfg.textVaddr
 
   match mode with
   | 0 | 1 =>
-    -- Exact CU boundary sweep (including mid-block exhaustion!) on a multi-block loop
     let (v1, r3) := randVal64 r
     let (v2, r4) := randVal64 r3
     let (cuChoice, r5) := r4.nextNat 18
@@ -863,96 +977,77 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
       .alu64Imm .add 0 2,
       .alu64Imm .add 0 3,
       .alu64Imm .add 0 4,
-      .jcc64Imm .eq 2 6 0,      -- PC 5: if r2 == 0 goto exit (PC 12)
-      -- Loop block (PC 6..11, 6 insns)
+      .jcc64Imm .eq 2 6 0,
       .ldx .b8 4 1 0,
       .alu64Reg .xor 0 4,
       .alu64Imm .add 0 7,
       .alu64Imm .add 1 8,
-      .alu64Imm .sub 2 1,
+      .alu64Imm .add 2 (-1),
       .jcc64Imm .ne 2 (-6) 0,
       .exit
     ]
-    -- Budgets spanning 0, 1, 2, 3, 5, 6, 8, 10, 11, 12, 15, 25, 41, 42, 43, 44, 100
     let budgets : Array Int64 := #[0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 15, 25, 41, 42, 43, 100]
     let budget := budgets[cuChoice % budgets.size]!
     return {
-      seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+      seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
       initRegs, initCu := budget,
       rodata := ByteArray.empty, stack := stackBytes,
       heap := ByteArray.empty, input := inputBytes, fuel := 200
     }
   | 2 =>
-    -- Nested depth-2 internal helper calls (`callImm`) verifying callee-saved `r6..r9` + `r10` + nested LR restoration!
     let (k1, r3) := randVal64 r
     let (k2, r4) := randVal64 r3
     r := r4
     let initRegs : Array UInt64 := #[0, 0x400000000, k1, k2, 0, 0, 0x6666, 0x7777, 0x8888, 0x9999, 0x200000100]
     let insns : Array Insn := #[
-      -- Caller (PC 0..6): call mid-helper twice, verify r6..r9 + r10 untouched!
       .alu64Imm .mov 2 10,
-      .callImm 7,               -- PC 1 -> calls mid-helper (PC 7)
-      .alu64Reg .add 2 0,       -- PC 2: r2 += mid(10)
-      .callImm 7,               -- PC 3 -> calls mid-helper again
-      .alu64Reg .add 0 6,       -- PC 4: add preserved r6
-      .alu64Reg .xor 0 7,       -- PC 5: xor preserved r7
-      .exit,                    -- PC 6: top-level exit
-      -- Mid-helper (PC 7..14): clobber r6..r9, call leaf-helper (PC 15), fold preserved r6, return
+      .callImm 7,
+      .alu64Reg .add 2 0,
+      .callImm 7,
+      .alu64Reg .add 0 6,
+      .alu64Reg .xor 0 7,
+      .exit,
       .alu64Imm .mov 6 0x1111,
       .alu64Imm .mov 7 0x2222,
       .alu64Imm .mov 8 0x3333,
       .alu64Imm .mov 9 0x4444,
-      .callImm 15,              -- PC 11 -> nested depth-2 call to leaf!
-      .alu64Reg .add 0 6,       -- PC 12: verifies mid's r6 (0x1111) survived leaf clobber!
-      .alu64Reg .add 0 2,       -- PC 13
-      .exit,                    -- PC 14: returns to caller!
-      -- Leaf-helper (PC 15..19): clobber r6..r9 again, read input, return r0
+      .callImm 15,
+      .alu64Reg .add 0 6,
+      .alu64Reg .add 0 2,
+      .exit,
       .alu64Imm .mov 6 0xAAAA,
       .alu64Imm .mov 7 0xBBBB,
       .ldx .b8 0 1 0,
       .alu64Imm .add 0 77,
-      .exit                     -- PC 19: returns to mid-helper!
+      .exit
     ]
     return {
-      seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+      seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
       initRegs, initCu := 200,
       rodata := ByteArray.empty, stack := stackBytes,
       heap := ByteArray.empty, input := inputBytes, fuel := 250
     }
   | 3 =>
-    -- Recursive depth-64 overflow (`callImm`) -> `.callDepthExceeded`
     let initRegs : Array UInt64 := #[0, 0x400000000, 0, 0, 0, 0, 1, 2, 3, 4, 0x200000100]
-    let insns : Array Insn := #[
-      .alu64Imm .add 0 1,
-      .callImm 0,
-      .exit
-    ]
+    let insns : Array Insn := #[.alu64Imm .add 0 1, .callImm 0, .exit]
     return {
-      seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+      seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
       initRegs, initCu := 500,
       rodata := ByteArray.empty, stack := stackBytes,
       heap := ByteArray.empty, input := ByteArray.empty, fuel := 600
     }
   | 4 =>
-    -- Fall-off-end execution overrun -> `.executionOverrun`
     let (v, r3) := randVal64 r
     r := r3
     let initRegs : Array UInt64 := #[v, 0x400000000, 3, 0, 0, 0, 0, 0, 0, 0, 0x200000100]
-    let insns : Array Insn := #[
-      .alu64Imm .add 0 11,
-      .alu64Imm .xor 0 29,
-      .alu64Reg .add 0 2
-    ]
+    let insns : Array Insn := #[.alu64Imm .add 0 11, .alu64Imm .xor 0 29, .alu64Reg .add 0 2]
     return {
-      seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+      seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
       initRegs, initCu := 100,
       rodata := ByteArray.empty, stack := ByteArray.empty,
       heap := ByteArray.empty, input := ByteArray.empty, fuel := 150
     }
   | 5 =>
-    -- Valid randomized `callReg` (`CALLX 0x8d`) indirect dispatch across v0..v3:
-    -- exercises caller-saved & callee-saved target regs, block-leader & interior-PC targets,
-    -- WindowedRce interaction (`xWin` clearing), nested `callReg` -> `callReg`, and exact CU!
     let (tRegChoice, r3) := r.nextNat 7
     let (subMode, r4) := r3.nextNat 3
     let (cuChoice, r5) := r4.nextNat 5
@@ -963,19 +1058,17 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
     let budgets : Array Int64 := #[200, 200, 200, 12, 4]
     let initCu := budgets[cuChoice % budgets.size]!
     if subMode == 0 then
-      -- Indirect call to block-leader helper (verifies r6..r9 + r10 preservation)
-      -- Caller prefix has 2 (load target) + 6 = 8 slots -> helper starts at PC 8!
-      let helperPc : Nat := 8
-      let helperAddr : UInt64 := 0x100000000 + (helperPc * 8).toUInt64
+      let ldr := emitLoadU64 ver tReg (textBase + 8)
+      let helperPc : Nat := countSlots ldr + 6
+      let helperAddr : UInt64 := textBase + (helperPc * 8).toUInt64
       let insns : Array Insn :=
         emitLoadU64 ver tReg helperAddr ++ #[
-          .callReg tReg,              -- PC 2 -> calls helper at PC 8
-          .alu64Reg .add 0 6,         -- PC 3: fold preserved r6
-          .alu64Reg .xor 0 7,         -- PC 4: fold preserved r7
-          .alu64Reg .add 0 8,         -- PC 5: fold preserved r8
-          .alu64Reg .xor 0 9,         -- PC 6: fold preserved r9
-          .exit,                      -- PC 7: top-level exit
-          -- Helper (PC 8..14): clobber r6..r9, read input, return
+          .callReg tReg,
+          .alu64Reg .add 0 6,
+          .alu64Reg .xor 0 7,
+          .alu64Reg .add 0 8,
+          .alu64Reg .xor 0 9,
+          .exit,
           .alu64Imm .mov 6 0x1234,
           .alu64Imm .mov 7 0x2345,
           .alu64Imm .mov 8 0x3456,
@@ -985,86 +1078,80 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
           .exit
         ]
       return {
-        seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+        seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
         initRegs, initCu,
         rodata := ByteArray.empty, stack := stackBytes,
         heap := ByteArray.empty, input := inputBytes, fuel := 250
       }
     else if subMode == 1 then
-      -- Indirect call to an INTERIOR PC inside a multi-instruction block with active `r1` window!
-      -- Caller slots: ldx(1) + ldx(1) + loadU64(2) + callReg(1) + add(1) + xor(1) + exit(1) = 8 slots.
-      -- Helper starts at PC 8; interior target is PC 10 (mid-block after two helper insns!).
-      let interiorPc : Nat := 10
-      let interiorAddr : UInt64 := 0x100000000 + (interiorPc * 8).toUInt64
+      let ldr := emitLoadU64 ver tReg (textBase + 8)
+      let interiorPc : Nat := 2 + countSlots ldr + 4 + 2
+      let interiorAddr : UInt64 := textBase + (interiorPc * 8).toUInt64
       let insns : Array Insn :=
         #[.ldx .b8 5 1 0, .ldx .b8 9 1 8] ++
         emitLoadU64 ver tReg interiorAddr ++ #[
-          .callReg tReg,              -- PC 4 -> calls interior PC 10!
-          .alu64Reg .add 0 5,         -- PC 5
-          .alu64Reg .xor 0 9,         -- PC 6: preserved r9!
-          .exit,                      -- PC 7
-          -- Helper block (PC 8..13): PC 8..9 skipped by interior call!
-          .alu64Imm .mov 0 0x7FFF,    -- PC 8 (skipped!)
-          .alu64Imm .mov 6 0x1111,    -- PC 9 (skipped!)
-          .ldx .b8 0 1 16,            -- PC 10 (interior callReg target!)
-          .ldx .b8 6 1 24,            -- PC 11 (clobbers r6!)
-          .alu64Reg .add 0 6,         -- PC 12
-          .exit                       -- PC 13
+          .callReg tReg,
+          .alu64Reg .add 0 5,
+          .alu64Reg .xor 0 9,
+          .exit,
+          .alu64Imm .mov 0 0x7FFF,
+          .alu64Imm .mov 6 0x1111,
+          .ldx .b8 0 1 16,
+          .ldx .b8 6 1 24,
+          .alu64Reg .add 0 6,
+          .exit
         ]
       return {
-        seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+        seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
         initRegs, initCu,
         rodata := ByteArray.empty, stack := stackBytes,
         heap := ByteArray.empty, input := inputBytes, fuel := 250
       }
     else
-      -- Nested depth-2 `callReg` -> `callReg` indirect dispatch chain!
-      -- Caller: loadU64(2) + callReg(1) + add(1) + xor(1) + exit(1) = 6 slots -> mid at PC 6.
-      -- Mid: mov6(1) + mov7(1) + loadU64(2) + callReg(1) + add(1) + exit(1) = 7 slots -> leaf at PC 13.
-      let midAddr : UInt64 := 0x100000000 + (6 * 8).toUInt64
-      let leafAddr : UInt64 := 0x100000000 + (13 * 8).toUInt64
+      let ldr1 := emitLoadU64 ver tReg (textBase + 8)
+      let midPc : Nat := countSlots ldr1 + 4
+      let ldr2 := emitLoadU64 ver 4 (textBase + 8)
+      let leafPc : Nat := midPc + 2 + countSlots ldr2 + 3
+      let midAddr : UInt64 := textBase + (midPc * 8).toUInt64
+      let leafAddr : UInt64 := textBase + (leafPc * 8).toUInt64
       let insns : Array Insn :=
         emitLoadU64 ver tReg midAddr ++ #[
-          .callReg tReg,              -- PC 2 -> mid (PC 6)
-          .alu64Reg .add 0 6,         -- PC 3: caller's r6 (0x6006)
-          .alu64Reg .xor 0 7,         -- PC 4: caller's r7 (0x7007)
-          .exit,                      -- PC 5
-          -- Mid-helper (PC 6..12)
-          .alu64Imm .mov 6 0x1111,    -- PC 6
-          .alu64Imm .mov 7 0x2222     -- PC 7
+          .callReg tReg,
+          .alu64Reg .add 0 6,
+          .alu64Reg .xor 0 7,
+          .exit,
+          .alu64Imm .mov 6 0x1111,
+          .alu64Imm .mov 7 0x2222
         ] ++ emitLoadU64 ver 4 leafAddr ++ #[
-          .callReg 4,                 -- PC 10 -> leaf (PC 13)
-          .alu64Reg .add 0 6,         -- PC 11: mid's r6 (0x1111)
-          .exit,                      -- PC 12
-          -- Leaf-helper (PC 13..17)
-          .alu64Imm .mov 6 0xAAAA,    -- PC 13
-          .ldx .b8 0 1 8,             -- PC 14
-          .alu64Imm .add 0 99,        -- PC 15
-          .exit                       -- PC 16
+          .callReg 4,
+          .alu64Reg .add 0 6,
+          .exit,
+          .alu64Imm .mov 6 0xAAAA,
+          .ldx .b8 0 1 8,
+          .alu64Imm .add 0 99,
+          .exit
         ]
       return {
-        seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+        seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
         initRegs, initCu,
         rodata := ByteArray.empty, stack := stackBytes,
         heap := ByteArray.empty, input := inputBytes, fuel := 250
       }
   | 6 =>
-    -- Invalid `callReg` targets -> `.invalidCallTarget` (below base, unaligned, OOB, overflow, LDDW-mid!)
     let (tRegChoice, r3) := r.nextNat 7
     let (badKind, r4) := r3.nextNat 5
     r := r4
     let targetRegs : Array Reg := #[2, 3, 4, 5, 6, 7, 8]
     let tReg := targetRegs[tRegChoice % targetRegs.size]!
     let initRegs : Array UInt64 := #[7, 0x400000000, 0, 0, 0, 0, 1, 2, 3, 4, 0x200000100]
-    -- Program layout: emitLoadU64 (2 slots at PC 0..1; LDDW on v0/v1/v3!), callReg (PC 2), add (PC 3), exit (PC 4) -> 5 slots
     let badAddr : UInt64 :=
       match badKind with
-      | 0 => 0x00000000FFFFFFFF          -- < 0x100000000
-      | 1 => 0x100000000 + 4             -- unaligned (+4)
-      | 2 => 0x100000000 + 5 * 8         -- OOB (== numSlots)
-      | 3 => 0xFFFFFFFFFFFFFFF8          -- huge 64-bit OOB (tests 64-bit unsigned cmp!)
-      | _ => if !ver.disableLddw then 0x100000000 + 1 * 8 -- PC 1 = LDDW slot 2!
-             else 0x100000000 + 3        -- unaligned (+3) on v2
+      | 0 => if textBase > 0 then textBase - 1 else 0xFFFFFFFFFFFFFFF8
+      | 1 => textBase + 4
+      | 2 => textBase + 10 * 8
+      | 3 => 0xFFFFFFFFFFFFFFF8
+      | _ => if !ver.disableLddw then textBase + 1 * 8
+             else textBase + 3
     let insns : Array Insn :=
       emitLoadU64 ver tReg badAddr ++ #[
         .callReg tReg,
@@ -1072,31 +1159,343 @@ private def genCuCallsOverrun (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase
         .exit
       ]
     return {
-      seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+      seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
       initRegs, initCu := 100,
       rodata := ByteArray.empty, stack := stackBytes,
       heap := ByteArray.empty, input := ByteArray.empty, fuel := 150
     }
   | _ =>
-    -- Recursive `callReg` depth-64 overflow -> `.callDepthExceeded`
     let (tRegChoice, r3) := r.nextNat 4
     r := r3
     let tReg : Reg := (tRegChoice + 2).toUInt8
     let initRegs : Array UInt64 := #[0, 0x400000000, 0, 0, 0, 0, 1, 2, 3, 4, 0x200000100]
     let insns : Array Insn :=
-      emitLoadU64 ver tReg 0x100000000 ++ #[
+      emitLoadU64 ver tReg textBase ++ #[
         .alu64Imm .add 0 1,
         .callReg tReg,
         .exit
       ]
     return {
-      seed, family := 5, familyName := "cu_calls_overrun", version := ver, insns,
+      seed, family := 5, familyName := "cu_calls_overrun", version := ver, cfg := baseCfg, insns,
       initRegs, initCu := 500,
       rodata := ByteArray.empty, stack := stackBytes,
       heap := ByteArray.empty, input := ByteArray.empty, fuel := 600
     }
 
-/-- Generate deterministic sBPF `v0..v3` test case `seed`. -/
+/-- Family 6: All 19 `MacroKind` hardware idioms across `v0..v3` (both normal execution AND
+    mid-macro CU exhaustion boundaries). -/
+def genMacro19Idiom (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
+  let macroIdx := (seed / 4) % 19
+  let (a, r1) := r0.nextU64
+  let (b, r2) := r1.nextU64
+  let (c, r3) := r2.nextU64
+  let (d, r4) := r3.nextU64
+  let (cuMode, r5) := r4.nextNat 5
+  let (inpBytes0, _) := randBytes r5 128
+  let inpBytes :=
+    if macroIdx == 16 && (seed % 2 == 0) then
+      let pk := inpBytes0.extract 0 32
+      pk ++ pk ++ inpBytes0.extract 64 128
+    else inpBytes0
+  let condVal : UInt64 := if seed % 2 == 0 then 0x1234 else 0x5678
+  let initRegs : Array UInt64 := #[a, 0x400000000, b, c, d, 0x400000020, condVal, 0x5678, 0, 0, 0x200000100]
+  let initCu : Int64 :=
+    match cuMode with
+    | 0 => 2
+    | 1 => 4
+    | 2 => 7
+    | _ => 200
+  let insns : Array Insn :=
+    match macroIdx with
+    | 0 => -- rot64Imm
+      #[.alu64Reg .mov 8 2, .alu64Imm .lsh 8 13, .alu64Imm .rsh 2 51, .alu64Reg .or 2 8,
+        .alu64Reg .mov 0 2, .exit]
+    | 1 => -- rot32Imm
+      #[.alu32Reg .mov 8 2, .alu32Imm .lsh 8 7, .alu32Imm .rsh 2 25, .alu32Reg .or 2 8,
+        .alu64Reg .mov 0 2, .exit]
+    | 2 => -- csel64 (distinct condition regs r6 == r7)
+      #[.alu64Reg .mov 0 2, .jcc64Reg .eq 6 7 1, .alu64Reg .mov 0 3, .exit]
+    | 3 => -- boolCset64
+      #[.alu64Imm .mov 0 1, .jcc64Reg .ge 2 3 1, .alu64Imm .mov 0 0, .exit]
+    | 4 => -- satSub64
+      #[.alu64Reg .mov 0 2, .alu64Reg .sub 0 3, .jcc64Reg .ge 2 3 1, .alu64Imm .mov 0 0, .exit]
+    | 5 => -- uMin64
+      #[.alu64Reg .mov 0 2, .jcc64Reg .lt 2 3 1, .alu64Reg .mov 0 3, .exit]
+    | 6 => -- uMax64
+      #[.alu64Reg .mov 0 2, .jcc64Reg .gt 2 3 1, .alu64Reg .mov 0 3, .exit]
+    | 7 => -- zextShift64
+      #[.alu64Imm .lsh 2 32, .alu64Imm .rsh 2 32,
+        .alu64Imm .lsh 3 48, .alu64Imm .rsh 3 48,
+        .alu64Imm .lsh 4 56, .alu64Imm .rsh 4 56,
+        .alu64Reg .mov 0 2, .alu64Reg .xor 0 3, .alu64Reg .add 0 4, .exit]
+    | 8 => -- sextShift64
+      #[.alu64Imm .lsh 2 32, .alu64Imm .arsh 2 32,
+        .alu64Imm .lsh 3 48, .alu64Imm .arsh 3 48,
+        .alu64Imm .lsh 4 56, .alu64Imm .arsh 4 56,
+        .alu64Reg .mov 0 2, .alu64Reg .xor 0 3, .alu64Reg .add 0 4, .exit]
+    | 9 => -- ubfx64
+      #[.alu64Imm .rsh 2 8, .alu64Imm .and 2 0xFFFF, .alu64Reg .mov 0 2, .exit]
+    | 10 => -- shiftAdd64
+      #[.alu64Reg .mov 8 3, .alu64Imm .lsh 8 3, .alu64Reg .add 2 8, .alu64Reg .mov 0 2, .exit]
+    | 11 => -- leaImm64
+      #[.alu64Reg .mov 0 2, .alu64Imm .add 0 4096, .exit]
+    | 12 => -- u128Add
+      #[.alu64Reg .add 2 4, .jcc64Reg .ge 2 4 1, .alu64Imm .add 3 1,
+        .alu64Reg .add 3 6, .alu64Reg .mov 0 2, .alu64Reg .xor 0 3, .exit]
+    | 13 => -- u128Sub (v2-safe `add64 -1`)
+      #[.jcc64Reg .ge 2 4 1, .alu64Imm .add 3 (-1),
+        .alu64Reg .sub 2 4, .alu64Reg .sub 3 6,
+        .alu64Reg .mov 0 2, .alu64Reg .xor 0 3, .exit]
+    | 14 => -- constUdiv64
+      #[.alu64Imm .div 2 1000, .alu64Imm .mod 3 7, .alu64Imm .div 4 16,
+        .alu64Reg .mov 0 2, .alu64Reg .xor 0 3, .alu64Reg .add 0 4, .exit]
+    | 15 => -- constUdiv32
+      #[.alu32Imm .div 2 10, .alu32Imm .mod 3 3, .alu32Imm .div 4 64,
+        .alu64Reg .mov 0 2, .alu64Reg .xor 0 3, .alu64Reg .add 0 4, .exit]
+    | 16 => -- pubkeyEqBranch (4 x 8B ldx + xor + or + jcc64Imm)
+      #[.ldx .b8 2 1 0,  .ldx .b8 3 5 0,  .alu64Reg .xor 2 3,
+        .ldx .b8 4 1 8,  .ldx .b8 6 5 8,  .alu64Reg .xor 4 6,  .alu64Reg .or 2 4,
+        .ldx .b8 4 1 16, .ldx .b8 6 5 16, .alu64Reg .xor 4 6,  .alu64Reg .or 2 4,
+        .ldx .b8 4 1 24, .ldx .b8 6 5 24, .alu64Reg .xor 4 6,  .alu64Reg .or 2 4,
+        .jcc64Imm .ne 2 2 0,
+        .alu64Imm .mov 0 1, .exit,
+        .alu64Imm .mov 0 0, .exit]
+    | 17 => -- winLoadPair64 (adjacent 8B loads on win0 & win1)
+      #[.ldx .b8 2 1 0, .ldx .b8 3 1 8, .ldx .b8 4 1 16, .ldx .b8 6 1 24,
+        .ldx .b8 7 5 0, .ldx .b8 8 5 8,
+        .alu64Reg .mov 0 2, .alu64Reg .xor 0 3, .alu64Reg .add 0 4,
+        .alu64Reg .xor 0 6, .alu64Reg .add 0 7, .alu64Reg .xor 0 8, .exit]
+    | _ => -- winStorePair64 (adjacent 8B stores + reload verification)
+      #[.stx .b8 1 2 0, .stx .b8 1 3 8, .stx .b8 1 4 16, .stx .b8 1 6 24,
+        .ldx .b8 7 1 0, .ldx .b8 8 1 8, .alu64Reg .mov 0 7, .alu64Reg .xor 0 8, .exit]
+  return {
+    seed, family := 6, familyName := "macro_19_idioms", version := ver,
+    cfg := AgaveConfig.forVersion ver, insns, initRegs, initCu,
+    rodata := ByteArray.empty, stack := Trjitt.Sbpf.zeroByteArray 256,
+    heap := Trjitt.Sbpf.zeroByteArray 128, input := inpBytes, fuel := 250
+  }
+
+/-- Family 7: Live Solana builtin syscalls (`solanaBuiltinSyscallHandler` + `enableSyscalls := true`). -/
+def genSyscallCase (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
+  let (inpBytes, r1) := randBytes r0 128
+  let (mode, _) := r1.nextNat 7
+  let initRegs : Array UInt64 := #[0, 0x400000000, 0x300000000, 32, 0x300000040, 5, 0, 0, 0, 0, 0x200000100]
+  let insns : Array Insn :=
+    match mode with
+    | 0 =>
+      #[.alu64Imm .mov 1 11, .alu64Imm .mov 2 22, .alu64Imm .mov 3 33,
+        .alu64Imm .mov 4 44, .alu64Imm .mov 5 55,
+        .callSyscall SYS_SOL_LOG_64, .alu64Imm .add 0 7, .exit]
+    | 1 =>
+      #[.alu64Reg .mov 6 1, .alu64Reg .mov 7 2,
+        .alu64Reg .mov 1 7, .alu64Reg .mov 2 6, .alu64Imm .mov 3 32,
+        .callSyscall SYS_SOL_MEMCPY,
+        .alu64Reg .mov 1 7, .alu64Reg .mov 2 6, .alu64Imm .mov 3 32, .alu64Reg .mov 4 4,
+        .callSyscall SYS_SOL_MEMCMP,
+        .ldx .b4 0 4 0, .ldx .b8 8 7 0, .alu64Reg .xor 0 8, .exit]
+    | 2 =>
+      #[.alu64Reg .mov 6 2,
+        .alu64Reg .mov 1 6, .alu64Imm .mov 2 0x5A, .alu64Imm .mov 3 32,
+        .callSyscall SYS_SOL_MEMSET,
+        .alu64Reg .mov 1 6, .alu64Imm .add 1 8, .alu64Reg .mov 2 6, .alu64Imm .mov 3 24,
+        .callSyscall SYS_SOL_MEMMOVE,
+        .ldx .b8 0 6 16, .exit]
+    | 3 =>
+      #[.alu64Reg .mov 1 2, .alu64Imm .add 1 4, .alu64Imm .mov 3 16,
+        .callSyscall SYS_SOL_MEMCPY, .exit]
+    | 4 =>
+      #[.alu64Reg .mov 6 2, .alu64Reg .mov 7 1,
+        .alu64Reg .mov 1 6, .callSyscall SYS_SOL_GET_CLOCK_SYSVAR,
+        .alu64Reg .mov 1 7, .callSyscall SYS_SOL_GET_RENT_SYSVAR,
+        .ldx .b8 0 6 0, .ldx .b8 8 7 0, .alu64Reg .xor 0 8, .exit]
+    | 5 =>
+      emitLoadU64 ver 1 (if ver.lowerRodataVaddr then 0 else 0x100000000) ++ #[
+        .alu64Imm .mov 2 0xAA, .alu64Imm .mov 3 8,
+        .callSyscall SYS_SOL_MEMSET, .exit]
+    | _ =>
+      #[.alu64Imm .add 0 1, .callSyscall SYS_SOL_LOG_COMPUTE_UNITS, .alu64Imm .add 0 9, .exit]
+  return {
+    seed, family := 7, familyName := "syscalls_builtin", version := ver,
+    cfg := AgaveConfig.forVersion ver, insns, initRegs, initCu := 5000,
+    rodata := Trjitt.Sbpf.zeroByteArray 32, stack := Trjitt.Sbpf.zeroByteArray 256,
+    heap := Trjitt.Sbpf.zeroByteArray 256, input := inpBytes, fuel := 500,
+    enableSyscalls := true
+  }
+
+/-- Family 8: Non-default `textVaddr != 0x100000000` `callReg` (leader & mid-block non-leader),
+    `v0` 4 KiB stack guard gaps (`enableStackFrameGaps := true`), `DivideByZero` vs `DivideOverflow`,
+    and read-only region write faults (`FAULT_STORE_AV` vs `FAULT_LOAD_AV`). -/
+def genTextVaddrGapsFaults (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
+  let (inpBytes, r1) := randBytes r0 64
+  let (mode, _) := r1.nextNat 7
+  let baseCfg := AgaveConfig.forVersion ver
+  match mode with
+  | 0 =>
+    let customVaddr : UInt64 := 0x100004000
+    let cfg := { baseCfg with textVaddr := customVaddr }
+    let ldr := emitLoadU64 ver 4 (customVaddr + (6 * 8).toUInt64)
+    let helperPc := countSlots ldr + 4
+    let ldrExact := emitLoadU64 ver 4 (customVaddr + (helperPc * 8).toUInt64)
+    let insns := ldrExact ++ #[
+      .callReg 4,
+      .alu64Reg .add 0 6,
+      .alu64Imm .add 0 3,
+      .exit,
+      .alu64Imm .mov 6 0x2222,
+      .ldx .b8 0 1 0,
+      .alu64Imm .add 0 99,
+      .exit
+    ]
+    return {
+      seed, family := 8, familyName := "textvaddr_gaps_faults", version := ver, cfg, insns,
+      initRegs := #[0, 0x400000000, 0, 0, 0, 0, 0x6006, 0, 0, 0, 0x200000100],
+      initCu := 300, rodata := ByteArray.empty, stack := Trjitt.Sbpf.zeroByteArray 256,
+      heap := ByteArray.empty, input := inpBytes, fuel := 300
+    }
+  | 1 =>
+    let customVaddr : UInt64 := 0
+    let cfg := { baseCfg with textVaddr := customVaddr }
+    let ldrSlots := countSlots (emitLoadU64 ver 4 0x100)
+    let interiorPc := 2 + ldrSlots + 4 + 2
+    let insns := #[.ldx .b8 5 1 0, .ldx .b8 9 1 8] ++
+      emitLoadU64 ver 4 (customVaddr + (interiorPc * 8).toUInt64) ++ #[
+        .callReg 4,
+        .alu64Reg .add 0 5,
+        .alu64Reg .xor 0 9,
+        .exit,
+        .alu64Imm .mov 0 0x7FFF,
+        .alu64Imm .mov 6 0x1111,
+        .ldx .b8 0 1 16,
+        .ldx .b8 6 1 24,
+        .alu64Reg .add 0 6,
+        .exit
+      ]
+    return {
+      seed, family := 8, familyName := "textvaddr_gaps_faults", version := ver, cfg, insns,
+      initRegs := #[0, 0x400000000, 0, 0, 0, 0, 0x6006, 0, 0, 0, 0x200000100],
+      initCu := 300, rodata := ByteArray.empty, stack := Trjitt.Sbpf.zeroByteArray 256,
+      heap := ByteArray.empty, input := inpBytes, fuel := 300
+    }
+  | 2 =>
+    let cfg : AgaveConfig := { (AgaveConfig.forVersion .v0) with enableStackFrameGaps := true }
+    let insns : Array Insn := #[
+      .stx .b8 10 1 (-8),
+      .ldx .b8 2 10 (-8),
+      .ldx .b8 3 10 0,
+      .exit
+    ]
+    return {
+      seed, family := 8, familyName := "textvaddr_gaps_faults", version := .v0, cfg, insns,
+      initRegs := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000],
+      initCu := 200, rodata := ByteArray.empty, stack := Trjitt.Sbpf.zeroByteArray 8192,
+      heap := ByteArray.empty, input := inpBytes, fuel := 200
+    }
+  | 3 =>
+    let cfg : AgaveConfig := { (AgaveConfig.forVersion .v0) with enableStackFrameGaps := true }
+    let insns : Array Insn := #[
+      .stx .b8 10 1 (-8),
+      .callImm 4,
+      .ldx .b8 2 10 (-8),
+      .exit,
+      .stx .b8 10 1 (-8),
+      .ldx .b8 0 10 (-8),
+      .exit
+    ]
+    return {
+      seed, family := 8, familyName := "textvaddr_gaps_faults", version := .v0, cfg, insns,
+      initRegs := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000],
+      initCu := 200, rodata := ByteArray.empty, stack := Trjitt.Sbpf.zeroByteArray 16384,
+      heap := ByteArray.empty, input := inpBytes, fuel := 200,
+      skipNative := true
+    }
+  | 4 =>
+    let insns : Array Insn := #[.alu64Imm .add 5 1, .alu64Reg .div 2 3, .exit]
+    return {
+      seed, family := 8, familyName := "textvaddr_gaps_faults", version := ver, cfg := baseCfg, insns,
+      initRegs := #[0, 0x400000000, 42, 0, 0, 0, 0, 0, 0, 0, 0x200000100],
+      initCu := 100, rodata := ByteArray.empty, stack := ByteArray.empty,
+      heap := ByteArray.empty, input := ByteArray.empty, fuel := 100
+    }
+  | 5 =>
+    let insns : Array Insn :=
+      if ver.enablePqr then #[.alu64Imm .add 5 1, .alu64Reg .sdiv 2 3, .exit]
+      else #[.alu64Imm .add 5 1, .alu32Reg .div 2 3, .exit]
+    let r2 : UInt64 := if ver.enablePqr then 0x8000000000000000 else 123
+    let r3 : UInt64 := if ver.enablePqr then 0xFFFFFFFFFFFFFFFF else 0xFFFFFFFF00000000
+    return {
+      seed, family := 8, familyName := "textvaddr_gaps_faults", version := ver, cfg := baseCfg, insns,
+      initRegs := #[0, 0x400000000, r2, r3, 0, 0, 0, 0, 0, 0, 0x200000100],
+      initCu := 100, rodata := ByteArray.empty, stack := ByteArray.empty,
+      heap := ByteArray.empty, input := ByteArray.empty, fuel := 100
+    }
+  | _ =>
+    let roBase : UInt64 := if ver.lowerRodataVaddr then 0 else 0x100000000
+    let insns : Array Insn := emitLoadU64 ver 4 roBase ++ #[
+      .ldx .b8 2 4 0,
+      .stx .b8 4 2 0,
+      .exit
+    ]
+    return {
+      seed, family := 8, familyName := "textvaddr_gaps_faults", version := ver, cfg := baseCfg, insns,
+      initRegs := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200000100],
+      initCu := 100, rodata := Trjitt.Sbpf.zeroByteArray 64, stack := ByteArray.empty,
+      heap := ByteArray.empty, input := ByteArray.empty, fuel := 100
+    }
+
+/-- Family 9: Multi-region `direct_mapping` `GuestMem.extRegions` differential tests:
+    non-contiguous writable & read-only subregions (`0x4_0000_0000` RW, `0x4_0000_0100` RO,
+    `0x4_0000_0200` RW with unmapped inter-region gaps), exercising dual-window `win0`/`win1`
+    RCE on `extRegions`, read-only `extRegion` store fault, inter-region gap load/store fault,
+    and `sol_memcpy_`/`sol_memcmp_` across discrete account subregions. -/
+def genExtRegionsCase (seed : Nat) (ver : Version) (r0 : Rng) : FuzzCase := Id.run do
+  let (acct0, r1) := randBytes r0 64
+  let (acct1Ro, r2) := randBytes r1 64
+  let (acct2, r3) := randBytes r2 64
+  let (mode, _) := r3.nextNat 5
+  let exts : Array MemRegion := #[
+    { vaddr := 0x400000000, data := acct0,   writable := true },
+    { vaddr := 0x400000100, data := acct1Ro, writable := false },
+    { vaddr := 0x400000200, data := acct2,   writable := true }
+  ]
+  -- r1 = acct0 (RW), r2 = acct1 (RO), r5 = acct2 (RW)
+  let initRegs : Array UInt64 := #[
+    0, 0x400000000, 0x400000100, 0x300000000, 0, 0x400000200, 0, 0, 0, 0, 0x200000100
+  ]
+  let (insns, enableSys) : Array Insn × Bool :=
+    match mode with
+    | 0 =>
+      -- Dual-window coalesced loads & stores across acct0 (win0) and acct2 (win1), plus RO read from acct1
+      (#[.ldx .b8 6 1 0, .ldx .b8 7 1 8, .ldx .b8 8 5 0, .ldx .b8 9 5 8,
+         .ldx .b8 4 2 0, .alu64Reg .add 6 4, .alu64Reg .xor 7 8,
+         .stx .b8 1 6 0, .stx .b8 1 7 8, .stx .b8 5 6 0, .stx .b8 5 9 8,
+         .ldx .b8 0 1 0, .ldx .b8 4 5 0, .alu64Reg .xor 0 4, .exit], false)
+    | 1 =>
+      -- Illegal write to read-only `extRegion` (`acct1Ro` @ 0x400000100) -> FAULT_STORE_AV
+      (#[.ldx .b8 6 2 0, .stx .b8 2 6 0, .exit], false)
+    | 2 =>
+      -- Inter-region gap access `[acct0 + 64]` (unmapped hole `[0x400000040..0x400000100)`) -> FAULT_LOAD_AV
+      (#[.ldx .b8 6 1 0, .ldx .b8 7 1 64, .exit], false)
+    | 3 =>
+      -- Boundary straddling store at `[acct2 + 60]` (4 bytes inside, 4 bytes in unmapped tail) -> FAULT_STORE_AV
+      (#[.ldx .b8 6 1 0, .stx .b8 5 6 60, .exit], false)
+    | _ =>
+      -- Syscall `sol_memcpy_` from RO acct1 -> RW acct2, then `sol_memcmp_` acct1 vs acct2 (result == 0!)
+      (#[.alu64Reg .mov 6 5, .alu64Reg .mov 7 2, .alu64Reg .mov 8 3,
+         .alu64Reg .mov 1 6, .alu64Reg .mov 2 7, .alu64Imm .mov 3 32,
+         .callSyscall SYS_SOL_MEMCPY,
+         .alu64Reg .mov 1 6, .alu64Reg .mov 2 7, .alu64Imm .mov 3 32, .alu64Reg .mov 4 8,
+         .callSyscall SYS_SOL_MEMCMP,
+         .ldx .b4 0 8 0, .ldx .b8 9 6 0, .alu64Reg .xor 0 9, .exit], true)
+  return {
+    seed, family := 9, familyName := "ext_regions_direct_mapping", version := ver,
+    cfg := AgaveConfig.forVersion ver, insns, initRegs, initCu := 5000,
+    rodata := ByteArray.empty, stack := Trjitt.Sbpf.zeroByteArray 256,
+    heap := Trjitt.Sbpf.zeroByteArray 128, input := ByteArray.empty,
+    extRegions := exts, fuel := 500, enableSyscalls := enableSys,
+    skipNative := true -- `NativeExec` passes flat 4-region Ctx; `extRegions` native path verified via `trjitt_host_exec`
+  }
+
+/-- Generate deterministic sBPF `v0..v3` test case `seed` across all 10 families. -/
 def generateCase (seed : Nat) : FuzzCase :=
   let r := Rng.ofSeed (0x54524A4954540000 + seed.toUInt64)
   let ver : Version :=
@@ -1105,36 +1504,37 @@ def generateCase (seed : Nat) : FuzzCase :=
     | 1 => .v1
     | 2 => .v2
     | _ => .v3
-  let family := (seed / 4) % 6
+  let family := (seed / 4) % 10
   match family with
   | 0 => genAluChain seed ver r
   | 1 => genDivEdge seed ver r
   | 2 => genDiamonds seed ver r
   | 3 => genLoops seed ver r
   | 4 => genMemAndFrame seed ver r
-  | _ => genCuCallsOverrun seed ver r
+  | 5 => genCuCallsOverrun seed ver r
+  | 6 => genMacro19Idiom seed ver r
+  | 7 => genSyscallCase seed ver r
+  | 8 => genTextVaddrGapsFaults seed ver r
+  | _ => genExtRegionsCase seed ver r
 
-/-! ## 7. 3-Way Differential Runner (`Sbpf.runFuel` vs `optimizeSbpf` vs Live Native Silicon) -/
+/-! ## 6. 3-Way Differential Runner (`Sbpf.runFuel` vs `PackedIr` vs Live Native Silicon) -/
 
 structure FuzzSummary where
   totalPrograms     : Nat
   passedPrograms    : Nat
   elfRoundTrips     : Nat
-  nativeSbpfChecks  : Nat
-  nativeIrChecks    : Nat
-  familyCounts      : Array Nat     -- 6 families
+  relocFixtures     : Nat
+  nativeRawChecks   : Nat
+  nativeOptChecks   : Nat
+  familyCounts      : Array Nat     -- 10 families
   versionCounts     : Array Nat     -- v0..v3
   exitCodeCounts    : Array Nat     -- ExitCode 0..7
-  totalNops         : Nat
-  totalFused        : Nat
-  totalWindows      : Nat
-  totalFastMem      : Nat
-  totalFrameBumps   : Nat
-  totalFastStack    : Nat
+  stats             : PackedIrStats
   elapsedMs         : Nat
   deriving Repr
 
-private def checkOutcomeEq (label : String) (codeOrig codeOpt : ExitCode)
+/-- Check observable + fault-kind + `extRegions` equality between `Sbpf.runFuel` and `packedSemantics.runFuel`. -/
+def checkOutcomeEq (label : String) (codeOrig codeOpt : ExitCode)
     (sOrig sOpt : VmState) : Except String Unit := do
   if codeOrig != codeOpt then
     throw s!"{label}: exitCode mismatch (orig={repr codeOrig}, opt={repr codeOpt})"
@@ -1146,12 +1546,19 @@ private def checkOutcomeEq (label : String) (codeOrig codeOpt : ExitCode)
     throw s!"{label}: frames mismatch"
   if codeOrig == .ok && sOrig.getReg 0 != sOpt.getReg 0 then
     throw s!"{label}: r0 mismatch (orig={sOrig.getReg 0}, opt={sOpt.getReg 0})"
+  if codeOrig != .ok && sOrig.faultKind != sOpt.faultKind then
+    throw s!"{label}: faultKind mismatch (orig={sOrig.faultKind}, opt={sOpt.faultKind})"
   if sOrig.mem.stack.data != sOpt.mem.stack.data then
     throw s!"{label}: stack memory mismatch"
   if sOrig.mem.heap.data != sOpt.mem.heap.data then
     throw s!"{label}: heap memory mismatch"
   if sOrig.mem.input.data != sOpt.mem.input.data then
     throw s!"{label}: input memory mismatch"
+  if sOrig.mem.extRegions.size != sOpt.mem.extRegions.size then
+    throw s!"{label}: extRegions count mismatch"
+  for i in [0:sOrig.mem.extRegions.size] do
+    if sOrig.mem.extRegions[i]!.data != sOpt.mem.extRegions[i]!.data then
+      throw s!"{label}: extRegion[{i}] bytes mismatch"
 
 private def checkNativeEq (label : String) (checkAllRegs : Bool)
     (expectedCode : ExitCode) (expectedVm : VmState) (nat : NativeFullRunResult) :
@@ -1181,65 +1588,132 @@ private def checkNativeEq (label : String) (checkAllRegs : Bool)
   if nat.input != expectedVm.mem.input.data then
     throw s!"{label}: input bytes mismatch"
 
-/-- Verify a single `VerifiedProgram` + initial `VmState` 3-ways:
-1. `Sbpf.runFuel` vs `runIrFuel (optimizeSbpf prog)`
-2. `Sbpf.runFuel` vs live native `backend.compileSbpf prog` (all 11 regs + CU + exitCode + halt pc + memory)
-3. `runIrFuel (optimizeSbpf prog)` vs live native `backend.compileIr (optimizeSbpf prog)` (`r0` + CU + exitCode + halt pc + memory) -/
-def verifySingleProgram (label : String) (prog : VerifiedProgram) (initVm : VmState)
-    (fuel : Nat) (backend? : Option JitBackend) :
-    IO (ExitCode × PipelineStats × Nat × Nat) := do
-  let optIr := optimizeSbpf prog
-  let stats := collectPipelineStats optIr
-  let origOut := Sbpf.runFuel prog defaultSyscallHandler fuel initVm
-  let optOut := runIrFuel optIr defaultSyscallHandler fuel initVm
+/-- Verify a single `VerifiedProgram` + raw text + initial `VmState` 3-ways:
+    1. `Sbpf.runFuel` vs `packedSemantics.runFuel (optPass.run ir0)`
+    2. `Sbpf.runFuel` vs live native `backend.compileRaw ir0 plan0`
+    3. `packedSemantics.runFuel (optPass.run ir0)` vs live native `backend.compileOpt irOpt planOpt` -/
+def verifySingleProgram (optPass : VerifiedPackedPass packedSemantics.runFuel)
+    (label : String) (prog : VerifiedProgram) (rawText : ByteArray) (initVm : VmState)
+    (fuel : Nat) (backend? : Option JitBackend)
+    (enableSyscalls : Bool := false) (skipNative : Bool := false) :
+    IO (ExitCode × PackedIrStats × Nat × Nat) := do
+  let sysHandler : SyscallHandler :=
+    if enableSyscalls then solanaBuiltinSyscallHandler else defaultSyscallHandler
+  let ir0 := liftVerifiedProgramWithRaw prog rawText
+  let irOpt := optPass.run ir0
+  let stats := collectPackedIrStats irOpt
+  let origOut := Sbpf.runFuel prog sysHandler fuel initVm
+  let optOut := packedSemantics.runFuel irOpt sysHandler fuel initVm
   let (codeOrig, sOrig) ← match origOut with
     | .halt c s => pure (c, s)
     | .cont _   => throw <| IO.userError s!"{label}: reference runFuel did not halt within fuel={fuel}"
   let (codeOpt, sOpt) ← match optOut with
     | .halt c s => pure (c, s)
-    | .cont _   => throw <| IO.userError s!"{label}: optimized runIrFuel did not halt within fuel={fuel}"
-  match checkOutcomeEq s!"{label} [IR vs Ref]" codeOrig codeOpt sOrig sOpt with
+    | .cont _   => throw <| IO.userError s!"{label}: optimized packedSemantics.runFuel did not halt within fuel={fuel}"
+  match checkOutcomeEq s!"{label} [PackedOpt vs Ref]" codeOrig codeOpt sOrig sOpt with
   | .error e => throw <| IO.userError e
   | .ok () => pure ()
 
-  let mut nSbpf := 0
-  let mut nIr := 0
+  let mut nRaw := 0
+  let mut nOpt := 0
+  if !skipNative then
+    if let some backend := backend? then
+      let roVaddr := initVm.mem.rodata.vaddr
+      let plan0 := buildMachPlan ir0 (buildCfgSummary ir0)
+      let bytesRaw := backend.compileRaw ir0 plan0
+      let resRaw ← execNativeSvmFull bytesRaw 0 initVm.regs initVm.cu
+        initVm.mem.rodata.data roVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data
+        enableSyscalls 1
+      match checkNativeEq s!"{label} [Native-{backend.name} Raw vs Ref]" true codeOrig sOrig resRaw with
+      | .error e => throw <| IO.userError e
+      | .ok () => nRaw := 1
+
+      let planOpt := buildMachPlan irOpt (buildCfgSummary irOpt)
+      let bytesOpt := backend.compileOpt irOpt planOpt
+      let resOpt ← execNativeSvmFull bytesOpt 0 initVm.regs initVm.cu
+        initVm.mem.rodata.data roVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data
+        enableSyscalls 1
+      match checkNativeEq s!"{label} [Native-{backend.name} Opt vs PackedOpt]" false codeOpt sOpt resOpt with
+      | .error e => throw <| IO.userError e
+      | .ok () => nOpt := 1
+
+  return (codeOrig, stats, nRaw, nOpt)
+
+/-- Verify a relocated `.rel.dyn` ELF64 fixture end-to-end across `loadRelocatedElf` →
+    `verifyProgram` → `optPass` → `buildMachPlan` → live native `execNativeSvmFull`. -/
+def verifyRelocFixture (optPass : VerifiedPackedPass packedSemantics.runFuel)
+    (ver : Version) (roWord0 roWord1 : UInt64) (backend? : Option JitBackend) :
+    IO (PackedIrStats × Nat × Nat) := do
+  let elf := buildRelocFixtureElf ver roWord0 roWord1
+  let rel ← match parseElf elf with
+    | .ok r => pure r
+    | .error e => throw <| IO.userError s!"relocFixture/{repr ver}: parseElf failed: {repr e}"
+  if rel.relocCount != 5 then
+    throw <| IO.userError s!"relocFixture/{repr ver}: expected relocCount=5, got {rel.relocCount}"
+  let prog ← match verifyProgram rel.version rel.text rel.entryPc with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"relocFixture/{repr ver}: verifyProgram failed: {repr e}"
+  let ir0 := liftVerifiedProgramWithRaw prog rel.text
+  let irOpt := optPass.run ir0
+  let stats := collectPackedIrStats irOpt
+  let initVm : VmState := {
+    regs := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000]
+    pc := prog.entryPc
+    cu := 5000
+    frames := #[]
+    mem := {
+      rodata := { vaddr := rel.rodataVaddr, data := rel.rodata, writable := false }
+      stack  := { vaddr := 0x200000000, data := Trjitt.Sbpf.zeroByteArray 4096, writable := true }
+      heap   := { vaddr := 0x300000000, data := Trjitt.Sbpf.zeroByteArray 64, writable := true }
+      input  := { vaddr := 0x400000000, data := Trjitt.Sbpf.zeroByteArray 64, writable := true }
+    }
+  }
+  let (cOrig, sOrig) ← match Sbpf.runFuel prog solanaBuiltinSyscallHandler 500 initVm with
+    | .halt c s => pure (c, s)
+    | .cont _ => throw <| IO.userError s!"relocFixture/{repr ver}: ref did not halt"
+  let (cOpt, sOpt) ← match packedSemantics.runFuel irOpt solanaBuiltinSyscallHandler 500 initVm with
+    | .halt c s => pure (c, s)
+    | .cont _ => throw <| IO.userError s!"relocFixture/{repr ver}: opt did not halt"
+  if cOrig != .ok || sOrig.getReg 0 != (roWord0 ^^^ roWord1) then
+    throw <| IO.userError s!"relocFixture/{repr ver}: unexpected ref result (exit={repr cOrig}, r0={sOrig.getReg 0} vs {roWord0 ^^^ roWord1})"
+  match checkOutcomeEq s!"relocFixture/{repr ver} [Opt vs Ref]" cOrig cOpt sOrig sOpt with
+  | .error e => throw <| IO.userError e
+  | .ok () => pure ()
+  let mut nRaw := 0
+  let mut nOpt := 0
   if let some backend := backend? then
-    let codeSbpf := backend.compileSbpf prog
-    let resSbpf ← execNativeFull codeSbpf 0 initVm.regs initVm.cu
-      initVm.mem.rodata.data initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data 1
-    match checkNativeEq s!"{label} [Native-{backend.name} Sbpf vs Ref]" true codeOrig sOrig resSbpf with
-    | .error e => throw <| IO.userError e
-    | .ok () => nSbpf := 1
+    let plan0 := buildMachPlan ir0 (buildCfgSummary ir0)
+    let codeRaw := backend.compileRaw ir0 plan0
+    let resRaw ← execNativeSvmFull codeRaw 0 initVm.regs initVm.cu
+      rel.rodata rel.rodataVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data true 1
+    if resRaw.exitCode != 0 || resRaw.cuLeft != sOrig.cu || resRaw.regs[0]! != sOrig.getReg 0 then
+      throw <| IO.userError s!"relocFixture/{repr ver}: native raw mismatch"
+    nRaw := 1
+    let planOpt := buildMachPlan irOpt (buildCfgSummary irOpt)
+    let codeOpt := backend.compileOpt irOpt planOpt
+    let resOpt ← execNativeSvmFull codeOpt 0 initVm.regs initVm.cu
+      rel.rodata rel.rodataVaddr initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data true 1
+    if resOpt.exitCode != 0 || resOpt.cuLeft != sOpt.cu || resOpt.regs[0]! != sOpt.getReg 0 then
+      throw <| IO.userError s!"relocFixture/{repr ver}: native opt mismatch"
+    nOpt := 1
+  return (stats, nRaw, nOpt)
 
-    let codeIr := backend.compileIr optIr
-    let resIr ← execNativeFull codeIr 0 initVm.regs initVm.cu
-      initVm.mem.rodata.data initVm.mem.stack.data initVm.mem.heap.data initVm.mem.input.data 1
-    match checkNativeEq s!"{label} [Native-{backend.name} OptIr vs Ir]" false codeOpt sOpt resIr with
-    | .error e => throw <| IO.userError e
-    | .ok () => nIr := 1
-
-  return (codeOrig, stats, nSbpf, nIr)
-
-/-- Run the curated Solana real-world workloads (`vaultSolventTransferProg`, `fnv1aLoopProg`,
-`ammMulDiv64Prog`) plus `count` (default `2000`) deterministic fuzzer programs across `v0..v3`. -/
-def runDiffFuzz (count : Nat := 2000) (backend? : Option JitBackend := none) : IO FuzzSummary := do
+/-- Run curated Solana workloads, `.rel.dyn` 5-path relocation fixtures (`v0` & `v1`), plus
+    `count` (default `2000`) deterministic fuzzer programs across `v0..v3` and all 10 families. -/
+def runDiffFuzzWith (optPass : VerifiedPackedPass packedSemantics.runFuel)
+    (count : Nat := 2000) (backend? : Option JitBackend := none) : IO FuzzSummary := do
   let t0 ← IO.monoMsNow
   let mut passed := 0
   let mut elfRoundTrips := 0
-  let mut nativeSbpfChecks := 0
-  let mut nativeIrChecks := 0
-  let mut familyCounts := Array.replicate 6 0
+  let mut relocFixtures := 0
+  let mut nativeRawChecks := 0
+  let mut nativeOptChecks := 0
+  let mut familyCounts := Array.replicate 10 0
   let mut versionCounts := Array.replicate 4 0
   let mut exitCodeCounts := Array.replicate 8 0
-  let mut totalNops := 0
-  let mut totalFused := 0
-  let mut totalWindows := 0
-  let mut totalFastMem := 0
-  let mut totalFrameBumps := 0
-  let mut totalFastStack := 0
+  let mut aggStats : PackedIrStats := {}
 
-  -- 1. Curated Solana real-world workload differential checks (happy + abort/overflow paths)
+  -- 1. Curated Solana real-world workload differential checks (happy + abort/overflow + dual-window)
   let curated : List (String × VerifiedProgram × VmState × Nat) := [
     ("vaultSolventTransfer[commit]", vaultSolventTransferProg,
       mkSolanaState (packU64Fields [5000, 1200, 1500, 1000, 0]) 100, 128),
@@ -1258,10 +1732,11 @@ def runDiffFuzz (count : Nat := 2000) (backend? : Option JitBackend := none) : I
     ("ammMulDiv64[overflow]", ammMulDiv64Prog,
       mkSolanaState (packU64Fields [0xFFFFFFFFFFFFFFF6, 1000, 20, 0]) 100, 128),
     ("ammMulDiv64[zero_dx]", ammMulDiv64Prog,
-      mkSolanaState (packU64Fields [1000000, 2000000, 0, 0]) 100, 128)
+      mkSolanaState (packU64Fields [1000000, 2000000, 0, 0]) 100, 128),
+    ("dualWindowMacro[settle]", dualWindowMacroProg,
+      mkSolanaState (packU64Fields [50000, 20000, 0, 0, 1000, 500]) 100, 128)
   ]
   for (name, prog, initVm, fuel) in curated do
-    -- Also test ELF64 round-trip on curated workloads
     let raw ← match assembleVerified prog with
       | .ok b => pure b
       | .error e => throw <| IO.userError s!"{name}: assembleVerified failed: {e}"
@@ -1273,90 +1748,100 @@ def runDiffFuzz (count : Nat := 2000) (backend? : Option JitBackend := none) : I
       | .ok p => pure p
       | .error e => throw <| IO.userError s!"{name}: verifyProgram round-trip failed: {repr e}"
     elfRoundTrips := elfRoundTrips + 1
-    let (ec, stats, ns, ni) ← verifySingleProgram name progRt initVm fuel backend?
+    let (ec, stats, nr, no) ← verifySingleProgram optPass name progRt loaded.text initVm fuel backend?
     passed := passed + 1
-    nativeSbpfChecks := nativeSbpfChecks + ns
-    nativeIrChecks := nativeIrChecks + ni
+    nativeRawChecks := nativeRawChecks + nr
+    nativeOptChecks := nativeOptChecks + no
     let ecIdx := ec.toUInt32.toNat
     if ecIdx < 8 then exitCodeCounts := exitCodeCounts.set! ecIdx (exitCodeCounts[ecIdx]! + 1)
-    totalNops := totalNops + stats.nopEliminations
-    totalFused := totalFused + stats.fusedCmpBranches
-    totalWindows := totalWindows + stats.checkedWindows
-    totalFastMem := totalFastMem + stats.fastMemOps
-    totalFrameBumps := totalFrameBumps + stats.frameBumps
-    totalFastStack := totalFastStack + stats.fastStackOps
+    aggStats := PackedIrStats.add aggStats stats
 
-  -- 2. Randomized deterministic sBPF v0..v3 differential fuzz suite
+  -- 2. `.rel.dyn` 5-path relocation fixtures (`v0` & `v1`, `shAddr != shOffset`)
+  for (ver, w0, w1) in [(.v0, 0x1122334455667788, 0xAABBCCDDEEFF0011),
+                         (.v1, 0xCAFEBABE1337C0DE, 0x0123456789ABCDEF)] do
+    let (rStats, nr, no) ← verifyRelocFixture optPass ver w0 w1 backend?
+    relocFixtures := relocFixtures + 1
+    elfRoundTrips := elfRoundTrips + 1
+    passed := passed + 1
+    nativeRawChecks := nativeRawChecks + nr
+    nativeOptChecks := nativeOptChecks + no
+    exitCodeCounts := exitCodeCounts.set! 0 (exitCodeCounts[0]! + 1)
+    aggStats := PackedIrStats.add aggStats rStats
+
+  -- 3. Randomized deterministic sBPF v0..v3 differential fuzz suite (all 10 families)
   for seed in [0:count] do
     let tc := generateCase seed
     let raw ← match assembleInsns tc.version tc.insns with
       | .ok b => pure b
       | .error e => throw <| IO.userError s!"seed={seed} ({tc.familyName}/{repr tc.version}): assemble failed: {e}"
-    let prog ←
-      if seed % 10 == 0 then
+    let isDefaultCfg := tc.cfg == AgaveConfig.forVersion tc.version
+    let (prog, textUsed) ←
+      if isDefaultCfg && seed % 10 == 0 then
         let elfBytes := buildElf64 tc.version raw tc.rodata 0
         let loaded ← match parseElf elfBytes with
           | .ok l => pure l
           | .error e => throw <| IO.userError s!"seed={seed}: parseElf failed: {repr e}"
         elfRoundTrips := elfRoundTrips + 1
         match verifyProgram loaded.version loaded.text loaded.entryPc with
-        | .ok p => pure p
+        | .ok p => pure (p, loaded.text)
         | .error e => throw <| IO.userError s!"seed={seed}: verifyProgram (ELF) failed: {repr e}"
-      else
+      else if isDefaultCfg then
         match verifyProgram tc.version raw 0 with
-        | .ok p => pure p
+        | .ok p => pure (p, raw)
         | .error e => throw <| IO.userError s!"seed={seed} ({tc.familyName}/{repr tc.version}): verifyProgram failed: {repr e}"
-    let initVm := mkVmState tc.version tc.initRegs tc.initCu tc.rodata tc.stack tc.heap tc.input 0
+      else
+        match verifyProgramWithConfig tc.version raw 0 tc.cfg with
+        | .ok p => pure (p, raw)
+        | .error e => throw <| IO.userError s!"seed={seed} ({tc.familyName}/{repr tc.version}): verifyProgramWithConfig failed: {repr e}"
+    let initVm := mkVmState tc.version tc.initRegs tc.initCu tc.rodata tc.stack tc.heap tc.input tc.extRegions 0
     let label := s!"seed={seed} ({tc.familyName}/{repr tc.version})"
-    let (ec, stats, ns, ni) ← verifySingleProgram label prog initVm tc.fuel backend?
+    let (ec, stats, nr, no) ← verifySingleProgram optPass label prog textUsed initVm tc.fuel backend?
+      tc.enableSyscalls tc.skipNative
     passed := passed + 1
-    nativeSbpfChecks := nativeSbpfChecks + ns
-    nativeIrChecks := nativeIrChecks + ni
-    familyCounts := familyCounts.set! tc.family (familyCounts[tc.family]! + 1)
+    nativeRawChecks := nativeRawChecks + nr
+    nativeOptChecks := nativeOptChecks + no
+    if tc.family < 10 then
+      familyCounts := familyCounts.set! tc.family (familyCounts[tc.family]! + 1)
     let vIdx := (versionToFlags tc.version).toNat
-    versionCounts := versionCounts.set! vIdx (versionCounts[vIdx]! + 1)
+    if vIdx < 4 then
+      versionCounts := versionCounts.set! vIdx (versionCounts[vIdx]! + 1)
     let ecIdx := ec.toUInt32.toNat
     if ecIdx < 8 then exitCodeCounts := exitCodeCounts.set! ecIdx (exitCodeCounts[ecIdx]! + 1)
-    totalNops := totalNops + stats.nopEliminations
-    totalFused := totalFused + stats.fusedCmpBranches
-    totalWindows := totalWindows + stats.checkedWindows
-    totalFastMem := totalFastMem + stats.fastMemOps
-    totalFrameBumps := totalFrameBumps + stats.frameBumps
-    totalFastStack := totalFastStack + stats.fastStackOps
+    aggStats := PackedIrStats.add aggStats stats
 
   let t1 ← IO.monoMsNow
   return {
-    totalPrograms := count + curated.length
+    totalPrograms := count + curated.length + relocFixtures
     passedPrograms := passed
     elfRoundTrips
-    nativeSbpfChecks
-    nativeIrChecks
+    relocFixtures
+    nativeRawChecks
+    nativeOptChecks
     familyCounts
     versionCounts
     exitCodeCounts
-    totalNops
-    totalFused
-    totalWindows
-    totalFastMem
-    totalFrameBumps
-    totalFastStack
+    stats := aggStats
     elapsedMs := t1 - t0
   }
 
 def formatSummary (s : FuzzSummary) (backendName : String) : String :=
-  let famNames := #["alu_chain", "div_edge", "diamonds_jcc", "counted_loop", "mem_rce_frame", "cu_calls_overrun"]
+  let famNames := #[
+    "alu_chain", "div_edge", "diamonds_jcc", "counted_loop", "mem_rce_frame",
+    "cu_calls_overrun", "macro_19_idioms", "syscalls_builtin", "textvaddr_gaps_faults",
+    "ext_regions_direct_mapping"
+  ]
   let ecNames := #["ok", "outOfCompute", "divByZeroOrOverflow", "accessViolation",
                    "callDepthExceeded", "invalidCallTarget", "executionOverrun", "syscallAbort"]
-  let famLine := String.intercalate ", " <| (List.range 6).map fun i =>
-    s!"{famNames[i]!}:{s.familyCounts[i]!}"
-  let verLine := s!"v0:{s.versionCounts[0]!}, v1:{s.versionCounts[1]!}, v2:{s.versionCounts[2]!}, v3:{s.versionCounts[3]!}"
-  let ecLine := String.intercalate ", " <| ((List.range 8).filter fun i => s.exitCodeCounts[i]! > 0).map fun i =>
-    s!"{ecNames[i]!}:{s.exitCodeCounts[i]!}"
+  let famLine := String.intercalate ", " <| (List.range 10).map fun i =>
+    s!"{famNames[i]!}:{s.familyCounts.getD i 0}"
+  let verLine := s!"v0:{s.versionCounts.getD 0 0}, v1:{s.versionCounts.getD 1 0}, v2:{s.versionCounts.getD 2 0}, v3:{s.versionCounts.getD 3 0}"
+  let ecLine := String.intercalate ", " <| ((List.range 8).filter fun i => s.exitCodeCounts.getD i 0 > 0).map fun i =>
+    s!"{ecNames[i]!}:{s.exitCodeCounts.getD i 0}"
   s!"[DiffFuzz PASS] {s.passedPrograms}/{s.totalPrograms} programs 100% bit-exact ({s.elapsedMs} ms)\n" ++
-  s!"  Backend          : {backendName} (native Sbpf checks={s.nativeSbpfChecks}, native OptIr checks={s.nativeIrChecks}, ELF64 round-trips={s.elfRoundTrips})\n" ++
+  s!"  Backend          : {backendName} (native raw checks={s.nativeRawChecks}, native opt checks={s.nativeOptChecks}, ELF64 round-trips={s.elfRoundTrips}, .rel.dyn fixtures={s.relocFixtures})\n" ++
   s!"  sBPF versions    : {verLine}\n" ++
   s!"  Fuzz families    : {famLine}\n" ++
   s!"  ExitCodes hit    : {ecLine}\n" ++
-  s!"  Optimizer firing : nops={s.totalNops}, fusedBranches={s.totalFused}, checkedWindows={s.totalWindows}, fastMemOps={s.totalFastMem}, frameBumps={s.totalFrameBumps}, fastStackOps={s.totalFastStack}"
+  s!"  PackedIr stats   : {s.stats.formatCompact}"
 
 end Trjitt.DiffFuzz

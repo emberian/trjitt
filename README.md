@@ -95,13 +95,13 @@ $ lake exe trjitt fuzz 2000
 
 Sample steady-state Apple Silicon `MAP_JIT` throughput (`lake exe trjitt bench 1000000`, in-process `CLOCK_MONOTONIC` over `1,000,000` calls per workload):
 
-| Workload | Ver | Best Native `ns/CU` | Throughput (`Gops/s`) | Optimized Code Size Reduction |
-| :--- | :---: | ---: | ---: | ---: |
-| `fnv1aLoop64B` (64-byte iterative FNV-1a loop) | `v0` | **`0.238 ns/CU`** | **`4.21 Gops/s`** | `-36.3%` (`772 B → 492 B`) |
-| `cryptoArx64Round` (64-round ARX hash core) | `v0` | **`0.325 ns/CU`** | **`3.08 Gops/s`** | `-24.7%` (`908 B → 684 B`) |
-| `vaultSolventTransfer` (SPL solvency + transfer) | `v1` | **`0.683 ns/CU`** | **`1.46 Gops/s`** | `-33.3%` (`4,384 B → 2,924 B`) |
-| `ammMulDiv64` (guarded AMM constant-product swap) | `v0` | **`0.727 ns/CU`** | **`1.38 Gops/s`** | `-27.2%` (`2,804 B → 2,040 B`) |
-| `defiAccount8Field` (8-field DeFi struct window) | `v1` | **`0.731 ns/CU`** | **`1.37 Gops/s`** | `-36.2%` (`7,372 B → 4,700 B`) |
+| Workload | Ver | `sbpf-jit` `ns/CU` | **`opt-ir-jit` `ns/CU`** | Peak Throughput | Optimizer Speedup |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| `cryptoArx64Round` (64-round ARX hash core) | `v0` | `0.192 ns/CU` | **`0.173 ns/CU`** | **`5.77 Gops/s`** | `1.11×` |
+| `fnv1aLoop64B` (64-byte iterative FNV-1a loop) | `v0` | **`0.230 ns/CU`** | `0.260 ns/CU` | **`4.35 Gops/s`** | — |
+| `defiAccount8Field` (8-field DeFi struct window) | `v1` | `0.718 ns/CU` | **`0.394 ns/CU`** | **`2.54 Gops/s`** | **`1.82×` faster** |
+| `ammMulDiv64` (guarded AMM constant-product swap) | `v0` | `0.556 ns/CU` | **`0.431 ns/CU`** | **`2.32 Gops/s`** | **`1.29×` faster** |
+| `vaultSolventTransfer` (SPL solvency + transfer) | `v1` | `0.821 ns/CU` | **`0.532 ns/CU`** | **`1.88 Gops/s`** | **`1.54×` faster** |
 
 ---
 

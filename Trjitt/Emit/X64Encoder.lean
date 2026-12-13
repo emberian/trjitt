@@ -1,5 +1,6 @@
 import ZellicX86.Spec.Step
 import Trjitt.Tactics.ZellicX86Sim
+import Trjitt.FastBitVec
 
 /-!
 # Certified Compact x86-64 Byte Encoder (`Trjitt.Emit.X64Encoder`)

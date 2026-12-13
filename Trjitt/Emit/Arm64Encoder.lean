@@ -1,5 +1,6 @@
 import Arm.Exec
 import Trjitt.AxiomGate
+import Trjitt.FastBitVec
 import Trjitt.CostedIsa
 import Trjitt.Tactics.LnsymSim
 

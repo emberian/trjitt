@@ -14,6 +14,7 @@ import Trjitt.Ir.FastLiveness
 import Trjitt.Ir.FastFrontend
 import Trjitt.Ir.DomWindowHoist
 import Trjitt.Ir.DeadStoreAndCopyDce
+import Trjitt.Ir.FusedPipeline
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.Arm64Emit
@@ -109,12 +110,11 @@ def elfErrorMsgToCode (msg : String) : Int64 :=
 
 /-- Active verified `PackedIr` optimization pipeline compiled into all C-ABI exports. -/
 abbrev cabiOptPass : VerifiedPackedPass packedSemantics.runFuel :=
-  VerifiedPackedPass.compose optimizePackedArenaHoisted Trjitt.Ir.DeadStoreAndCopyDce.copyPropAndDcePass
+  Trjitt.Ir.FusedPipeline.optimizePackedFusedFull
 
 theorem cabiOptPass_numSlots_eq (p : PackedIrProg) :
-    (cabiOptPass.run p).numSlots = p.numSlots := by
-  dsimp only [cabiOptPass, VerifiedPackedPass.compose]
-  rw [Trjitt.Ir.DeadStoreAndCopyDce.copyPropAndDcePass_numSlots_eq, optimizePackedArenaHoisted_numSlots_eq]
+    (cabiOptPass.run p).numSlots = p.numSlots :=
+  Trjitt.Ir.FusedPipeline.optimizePackedFusedFull_numSlots_eq p
 
 /-- Compile an optimized `PackedIrProg` + `MachPlan` to host native machine code
     (`1` = ARMv8-A via `Arm64Emit.compileArm64`, `2` = x86-64 via `X64Emit.compileX64`). -/

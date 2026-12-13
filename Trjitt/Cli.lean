@@ -76,7 +76,7 @@ open Trjitt.Bench
 
 /-- Active verified `PackedIr` optimization pass wired into the CLI. -/
 private abbrev cliOptPass : VerifiedPackedPass packedSemantics.runFuel :=
-  optimizePackedCore
+  Trjitt.Ir.FusedPipeline.optimizePackedFusedFull
 
 /-- Assemble little-endian 32-bit words into a `ByteArray`. -/
 private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do

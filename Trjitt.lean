@@ -18,6 +18,9 @@ import Trjitt.Tactics.FrameSpec
 import Trjitt.Tactics.LnsymSim
 import Trjitt.Tactics.StepWp
 import Trjitt.Tactics.ZellicX86Sim
+import Trjitt.Tactics.ProofAuto
+import Trjitt.Tactics.AutoCong
+import Trjitt.Tactics.Waterfall
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.OpMeta
 import Trjitt.Ir.PackedCodec
@@ -30,6 +33,12 @@ import Trjitt.Ir.Passes
 import Trjitt.Ir.ArenaPasses
 import Trjitt.Ir.MacroLiveness
 import Trjitt.Ir.FastLiveness
+import Trjitt.Ir.FastFrontend
+import Trjitt.Ir.DomWindowHoist
+import Trjitt.Ir.DeadStoreAndCopyDce
+import Trjitt.Ir.SymbolicMacroRule
+import Trjitt.Ir.MacroRules
+import Trjitt.Ir.FusedPipeline
 import Trjitt.Lcnf.ParallelMoves
 import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem
@@ -53,6 +62,9 @@ import Trjitt.Backend.ColdOp
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.TargetCfgSim
+import Trjitt.Backend.CodeSep
+import Trjitt.Backend.BackwardBuf
+import Trjitt.Backend.IndexedWinGuard
 import Trjitt.Backend.Arm64EmitCore
 import Trjitt.Backend.Arm64ExtStepper
 import Trjitt.Backend.Arm64ColdStepper

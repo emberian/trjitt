@@ -89,13 +89,14 @@ theorem slotStride_pos (op : IrOpView) : 0 < op.slotStride := by
     | _ => regBit r0
   | _ => 0
 
-/-- Whether an `IrOpView` clobbers x86-64 `rdx` (`winSlot = 0`: `mul`/`div`/`mod`/`sdiv`/`smod`/
-    `uhmul`/`shmul`, or Granlund-Montgomery `constUdiv64`/`constUdiv32`). -/
+/-- Whether an `IrOpView` clobbers x86-64 `rdx` (`winSlot = 0`: `div`/`mod`/`sdiv`/`smod`/
+    `uhmul`/`shmul`, or Granlund-Montgomery `constUdiv64`/`constUdiv32`; 2-operand `IMUL`
+    preserves `rdx` per `x64EmitAlu_mul_preserves_rdx`). -/
 @[inline] def clobbersX64Rdx : IrOpView → Bool
   | .alu64Imm aop _ _ | .alu64Reg aop _ _ | .alu32Imm aop _ _ | .alu32Reg aop _ _
   | .fusedCmpBranch _ _ aop _ _ _ _ _ _ =>
     match aop with
-    | .mul | .div | .mod | .sdiv | .smod | .uhmul | .shmul => true
+    | .div | .mod | .sdiv | .smod | .uhmul | .shmul => true
     | _ => false
   | .macroOp kind _ _ _ _ _ _ _ _ _ =>
     match kind with

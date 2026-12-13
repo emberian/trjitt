@@ -50,25 +50,30 @@ namespace BitSet
     false
 
 @[inline] def set (bs : BitSet) (idx : Nat) : BitSet :=
-  let byteIdx := idx / 8
-  let bitIdx  := (idx % 8).toUInt8
-  if byteIdx < bs.bytes.size then
-    let cur := bs.bytes.get! byteIdx
-    { bs with bytes := bs.bytes.set! byteIdx (cur ||| ((1 : UInt8) <<< bitIdx)) }
-  else
-    bs
+  match bs with
+  | ⟨numBits, bytes⟩ =>
+    let byteIdx := idx / 8
+    let bitIdx  := (idx % 8).toUInt8
+    if byteIdx < bytes.size then
+      let cur := bytes.get! byteIdx
+      ⟨numBits, bytes.set! byteIdx (cur ||| ((1 : UInt8) <<< bitIdx))⟩
+    else
+      ⟨numBits, bytes⟩
 
 @[inline] def clear (bs : BitSet) (idx : Nat) : BitSet :=
-  let byteIdx := idx / 8
-  let bitIdx  := (idx % 8).toUInt8
-  if byteIdx < bs.bytes.size then
-    let cur := bs.bytes.get! byteIdx
-    { bs with bytes := bs.bytes.set! byteIdx (cur &&& ~~~((1 : UInt8) <<< bitIdx)) }
-  else
-    bs
+  match bs with
+  | ⟨numBits, bytes⟩ =>
+    let byteIdx := idx / 8
+    let bitIdx  := (idx % 8).toUInt8
+    if byteIdx < bytes.size then
+      let cur := bytes.get! byteIdx
+      ⟨numBits, bytes.set! byteIdx (cur &&& ~~~((1 : UInt8) <<< bitIdx))⟩
+    else
+      ⟨numBits, bytes⟩
 
 @[simp] theorem size_set (bs : BitSet) (idx : Nat) :
     (bs.set idx).bytes.size = bs.bytes.size := by
+  cases bs
   dsimp only [set]
   split <;> simp [ByteArray.size_set!]
 

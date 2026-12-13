@@ -1201,24 +1201,134 @@ def emitColdOocBlockToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
           let b2 := b1.emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
           emitBToTarget b2 env.epOoc
         else
-          let haltW := measureMovImm64Words (UInt64.ofNat pc) + 2
-          let b1 := bCur.emitArm64Word (encodeCmpImm64 xCu 0#12)
-          let b2 := b1.emitArm64Word (encodeBcond Cond.gt (BitVec.ofInt 19 (Int.ofNat (haltW + 1))))
-          let b3 := (emitMovImm64ToBuf b2 xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
-          let b4 := emitBToTarget b3 env.epOoc
-          let b5 := b4.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+          let emitOocCheckAt (bIn : CodeBuf) (hpc : Nat) : CodeBuf :=
+            let haltW := measureMovImm64Words (UInt64.ofNat hpc) + 2
+            let b1 := bIn.emitArm64Word (encodeCmpImm64 xCu 0#12)
+            let b2 := b1.emitArm64Word (encodeBcond Cond.gt (BitVec.ofInt 19 (Int.ofNat (haltW + 1))))
+            let b3 := (emitMovImm64ToBuf b2 xTmp1 (UInt64.ofNat hpc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+            emitBToTarget b3 env.epOoc
+          let emitOocEqK (bIn : CodeBuf) (k hpc : Nat) : CodeBuf :=
+            let haltW := 1 + measureMovImm64Words (UInt64.ofNat hpc) + 2
+            let b1 := bIn.emitArm64Word (encodeCmpImm64 xCu (BitVec.ofNat 12 k))
+            let b2 := b1.emitArm64Word (encodeBcond Cond.ne (BitVec.ofInt 19 (Int.ofNat (haltW + 1))))
+            let b3 := b2.emitArm64Word (encodeMovz64 xCu 0#16 0#2)
+            let b4 := (emitMovImm64ToBuf b3 xTmp1 (UInt64.ofNat hpc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+            emitBToTarget b4 env.epOoc
           let op := ir.getSlot pc
           if op == .empty then
-            emitColdSlowOpToBuf b5 ir env pc .empty
+            let b1 := emitOocCheckAt bCur pc
+            let b2 := b1.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+            emitColdSlowOpToBuf b2 ir env pc .empty
           else if op.maxCu ≤ 1 then
-            let b6 := emitColdSlowOpToBuf b5 ir env pc op
-            replay b6 (pc + opSlotStride op) fuel'
+            let b1 := emitOocCheckAt bCur pc
+            let b2 := b1.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+            let b3 := emitColdSlowOpToBuf b2 ir env pc op
+            replay b3 (pc + opSlotStride op) fuel'
           else
-            match decodeAt ir.version ir.rawText pc with
-            | .error _ => emitColdSlowOpToBuf b5 ir env pc .empty
-            | .ok insn =>
-              let b6 := emitColdSlowOpToBuf b5 ir env pc (IrOpView.ofInsn insn)
-              replay b6 (pc + insn.slots) fuel'
+            match op with
+            | .fusedCmpBranch is32 isImm aluOp cond dst src brOff aluImm cmpImm =>
+              let aluView : IrOpView :=
+                if is32 then (if isImm then .alu32Imm aluOp dst aluImm else .alu32Reg aluOp dst src)
+                else (if isImm then .alu64Imm aluOp dst aluImm else .alu64Reg aluOp dst src)
+              let jccView : IrOpView :=
+                if is32 then .jcc32Imm cond dst brOff cmpImm else .jcc64Imm cond dst brOff cmpImm
+              let b1 := (emitOocCheckAt bCur pc).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+              let b2 := emitColdSlowOpToBuf b1 ir env pc aluView
+              let b3 := (emitOocCheckAt b2 (pc + 1)).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+              let b4 := emitColdSlowOpToBuf b3 ir env (pc + 1) jccView
+              replay b4 (pc + 2) fuel'
+            | .macroOp .winLoadPair64 2 _ _ _ r1 r2 _ _ _ =>
+              match ir.getSlot (pc + 1) with
+              | .fastWinLoad ws .b8 _ base origOff2 _ =>
+                let o1 := Int16.ofInt (origOff2.toInt - 8)
+                let b1 := (emitOocCheckAt bCur pc).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+                let b2 := emitColdSlowOpToBuf b1 ir env pc (.fastWinLoad ws .b8 r1 base o1 0)
+                let b3 := (emitOocCheckAt b2 (pc + 1)).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+                let b4 := emitColdSlowOpToBuf b3 ir env (pc + 1) (.fastWinLoad ws .b8 r2 base origOff2 0)
+                replay b4 (pc + 2) fuel'
+              | _ => bCur
+            | .macroOp .winStorePair64 2 _ _ _ r1 r2 _ _ _ =>
+              match ir.getSlot (pc + 1) with
+              | .fastWinStoreReg ws .b8 base _ origOff2 _ =>
+                let o1 := Int16.ofInt (origOff2.toInt - 8)
+                let b1 := (emitOocCheckAt bCur pc).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+                let b2 := emitColdSlowOpToBuf b1 ir env pc (.fastWinStoreReg ws .b8 base r1 o1 0)
+                let b3 := (emitOocCheckAt b2 (pc + 1)).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+                let b4 := emitColdSlowOpToBuf b3 ir env (pc + 1) (.fastWinStoreReg ws .b8 base r2 origOff2 0)
+                replay b4 (pc + 2) fuel'
+              | _ => bCur
+            | .macroOp kind spanSlots cuTaken cuAlt r0 r1 r2 _ arg0 arg1 =>
+              let span := if spanSlots.toNat == 0 then 1 else spanSlots.toNat
+              let ct := IrOpView.decodeMacroCu cuTaken
+              let ca := IrOpView.decodeMacroCu cuAlt
+              let mcu := max ct ca
+              let emitChecksRange (bIn : CodeBuf) (cost : Nat) (oocPcOf : Nat → Nat) : CodeBuf :=
+                Id.run do
+                  let mut bm := bIn
+                  for k in [1 : cost] do
+                    bm := emitOocEqK bm k (oocPcOf k)
+                  return bm
+              let b1 := emitOocCheckAt bCur pc
+              let isForm1 : Bool :=
+                match ir.getSlot (pc + 1) with
+                | .jcc64Reg _ _ _ _ => true
+                | _ => false
+              let emitSplit (bIn : CodeBuf) (armCond : BitVec 4)
+                  (oocTaken oocAlt : Nat → Nat) : CodeBuf :=
+                -- Measure `taken` & `alt` OOC check sequences via scratch `CodeBuf`s (tiny, ≤ 5 words each!)
+                let emptyB : CodeBuf := { bytes := ByteArray.empty, pcOffs := #[], fixups := #[] }
+                let altSeq := emitChecksRange emptyB ca oocAlt
+                let takSeq := emitChecksRange emptyB ct oocTaken
+                let altW := altSeq.bytes.size / 4
+                let takW := takSeq.bytes.size / 4
+                let bA := bIn.emitArm64Word (encodeBcond armCond (BitVec.ofInt 19 (Int.ofNat (altW + 2))))
+                let bB := emitChecksRange bA ca oocAlt
+                let bC := bB.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (takW + 1))))
+                emitChecksRange bC ct oocTaken
+              let b2 :=
+                match kind with
+                | .csel64 =>
+                  let cond := jmpCondOfU8 arg0.toUInt8
+                  let isImmCmp := ((arg0 >>> 8) &&& 1) == 1
+                  let cmpRhsReg := (arg0 >>> 16).toUInt8
+                  let cmpImm := Int32.ofUInt32 arg1
+                  let (bCmp, armCond) :=
+                    if isImmCmp then emitCmp64FlagsToBuf b1 cond (gprOf r1) true 31#5 cmpImm
+                    else emitCmp64FlagsToBuf b1 cond (gprOf r1) false (gprOf cmpRhsReg) 0
+                  emitSplit bCmp armCond (fun k => if span == 4 then pc + 3 else pc + k) (fun k => pc + k)
+                | .boolCset64 =>
+                  let cond := jmpCondOfU8 arg0.toUInt8
+                  let isImmCmp := ((arg0 >>> 8) &&& 1) == 1
+                  let cmpImm := Int32.ofUInt32 arg1
+                  let (bCmp, armCond) :=
+                    if isImmCmp then emitCmp64FlagsToBuf b1 cond (gprOf r1) true 31#5 cmpImm
+                    else emitCmp64FlagsToBuf b1 cond (gprOf r1) false (gprOf r2) 0
+                  emitSplit bCmp armCond (fun k => if span == 4 then pc + 3 else pc + k) (fun k => pc + k)
+                | .satSub64 =>
+                  let (bCmp, armCond) := emitCmp64FlagsToBuf b1 .ge (gprOf r1) false (gprOf r2) 0
+                  emitSplit bCmp armCond (fun k => if span == 4 && ct == 2 then pc + 3 else pc + k) (fun k => pc + k)
+                | .uMin64 =>
+                  let (bCmp, armCond) := emitCmp64FlagsToBuf b1 .lt (gprOf r1) false (gprOf r2) 0
+                  emitSplit bCmp armCond (fun k => if span == 4 then pc + 3 else pc + k) (fun k => pc + k)
+                | .uMax64 =>
+                  let (bCmp, armCond) := emitCmp64FlagsToBuf b1 .gt (gprOf r1) false (gprOf r2) 0
+                  emitSplit bCmp armCond (fun k => if span == 4 then pc + 3 else pc + k) (fun k => pc + k)
+                | .u128Add =>
+                  let bS := b1.emitArm64Word (encodeAddReg64 xTmp1 (gprOf r0) (gprOf r2))
+                  let bC := bS.emitArm64Word (encodeCmpReg64 xTmp1 (gprOf r2))
+                  emitSplit bC Cond.cs (fun k => if isForm1 && k == 2 then pc + 3 else pc + k) (fun k => pc + k)
+                | .u128Sub =>
+                  let bC := b1.emitArm64Word (encodeCmpReg64 (gprOf r0) (gprOf r2))
+                  let oocNb (k : Nat) : Nat :=
+                    if isForm1 == true then (if k == 2 then pc + 3 else pc + k)
+                    else (if k == 1 then pc + 2 else if k == 2 then pc + 3 else pc + k)
+                  emitSplit bC Cond.cs oocNb (fun k => pc + k)
+                | _ =>
+                  emitChecksRange b1 mcu (fun k => pc + k)
+              let b3 := b2.emitArm64Word (encodeSubImm64 xCu xCu (BitVec.ofNat 12 mcu))
+              let b4 := emitColdSlowOpToBuf b3 ir env pc op
+              replay b4 (pc + span) fuel'
+            | _ => bCur
     replay b0 startPc (endPc - startPc + 1)
 
 /-- Emit cold deopt slice when a `WindowGuardPlan` misses (executes optimized `ir.getSlot pc` across `[startPc, endPc)`

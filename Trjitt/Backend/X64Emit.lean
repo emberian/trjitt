@@ -1246,15 +1246,214 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
                 let st := emitX64Op ir plan st (pc + 1) (.fastWinStoreReg ws .b8 base r2 origOff2 0) 0 0 false false true
                 go (pc + 2) fuel' st
               | _ => st
-            | _ =>
-              let rawOp := decodeRawSlot ir pc
-              let (st, oocAtPc) := st.allocFaultStub pc.toUInt32 0 .outOfCompute
-              let st := st.withCb fun b =>
-                let b := emitTest64rr b x64Cu x64Cu
-                let b := emitJccFixup b .le oocAtPc
-                emitAlu64ri32 b .sub x64Cu 1
-              let st := emitX64Op ir plan st pc rawOp 0 0 false false true
-              go (pc + opSlotAdvance rawOp) fuel' st
+            | .macroOp kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 =>
+              let span := if spanSlots.toNat == 0 then 1 else spanSlots.toNat
+              let ct := decodeMacroCuX64 cuTaken
+              let ca := decodeMacroCuX64 cuAlt
+              let maxCu := max ct ca
+              let emitOocChecks (sIn : EmitState) (cost : Nat) (oocPcOf : Nat → Nat) : EmitState := Id.run do
+                let mut s := sIn
+                for k in [1 : cost] do
+                  let (s1, oocK) := s.allocFaultStub (oocPcOf k).toUInt32 0 .outOfCompute
+                  let (s2, nextK) := s1.allocTarget
+                  let s3 := s2.withCb fun b =>
+                    let b := emitAlu64ri32 b .cmp x64Cu (Int32.ofInt k)
+                    let b := emitJccFixup b .ne nextK
+                    let b := emitAlu32rr b .xor x64Cu x64Cu
+                    emitJmpFixup b oocK
+                  s := s3.markTargetHere nextK
+                return s
+              if kind == .pubkeyEqBranch then
+                match ir.getSlot (pc + 3), ir.getSlot (pc + 1) with
+                | .fastWinLoad _ .b8 _ baseA offA1 _, .fastWinLoad _ .b8 _ baseB offB0 _ =>
+                  let emitTick (sIn : EmitState) (slotIdx : Nat) : EmitState :=
+                    let (s1, oocSlot) := sIn.allocFaultStub (pc + slotIdx).toUInt32 0 .outOfCompute
+                    s1.withCb fun b =>
+                      let b := emitTest64rr b x64Cu x64Cu
+                      let b := emitJccFixup b .le oocSlot
+                      emitAlu64ri32 b .sub x64Cu 1
+                  -- Step all 4 8B word comparisons with exact per-slot OOC + AV checks (`0` erased interior leaders!)
+                  let slotPairs : Array (Nat × Nat × Nat × Option Nat × Nat) :=
+                    #[(0, 1, 2, none, 0), (3, 4, 5, some 6, 8),
+                      (7, 8, 9, some 10, 16), (11, 12, 13, some 14, 24)]
+                  let st := Id.run do
+                    let mut s := st
+                    -- Push running `accOr` on host stack across the 4 pairs (`[rsp]` after push -> restore before AV/OOC!)
+                    -- Instead of stack push, keep `accOr` in `[rsp + frameOffWin0Spill]` (`16`, unused in slow mode!).
+                    s := s.withCb fun b =>
+                      let b := emitAlu32rr b .xor rax rax
+                      emitMov64mr b rsp frameOffWin0Spill rax
+                    for k in [0 : 4] do
+                      let (iA, iB, iXor, iOr?, disp) := slotPairs[k]!
+                      let oA := Int32.ofInt (offA1.toInt - 8 + (disp : Int))
+                      let oB := Int32.ofInt (offB0.toInt + (disp : Int))
+                      -- Load A
+                      s := emitTick s iA
+                      let (s1, avA) := s.allocFaultStub (pc + iA).toUInt32 0 .accessViolation 8 faultKindLoadAv
+                      s := s1.withCb fun b =>
+                        let b := emitLoadGuestReg b rax baseA
+                        let b := if oA == 0 then b else emitAlu64ri32 b .add rax oA
+                        let b := emitMov32ri b rcx 8
+                        let b := emitCallFixup b targets.translateLoad
+                        let b := emitTest64rr b rax rax
+                        let b := emitJccFixup b .e avA
+                        let b := emitMov64rm b rax rax 0
+                        emitMov64mr b rsp frameOffWin1Spill rax
+                      -- Load B
+                      s := emitTick s iB
+                      let (s2, avB) := s.allocFaultStub (pc + iB).toUInt32 0 .accessViolation 8 faultKindLoadAv
+                      s := s2.withCb fun b =>
+                        let b := emitLoadGuestReg b rax baseB
+                        let b := if oB == 0 then b else emitAlu64ri32 b .add rax oB
+                        let b := emitMov32ri b rcx 8
+                        let b := emitCallFixup b targets.translateLoad
+                        let b := emitTest64rr b rax rax
+                        let b := emitJccFixup b .e avB
+                        emitMov64rm b rdx rax 0
+                      -- XOR (and optional OR)
+                      s := emitTick s iXor
+                      s := match iOr? with
+                        | none =>
+                          s.withCb fun b =>
+                            let b := emitMov64rm b rax rsp frameOffWin1Spill
+                            let b := emitAlu64rr b .xor rax rdx
+                            emitMov64mr b rsp frameOffWin0Spill rax
+                        | some iOr =>
+                          let sOr := emitTick s iOr
+                          sOr.withCb fun b =>
+                            let b := emitMov64rm b rax rsp frameOffWin1Spill
+                            let b := emitAlu64rr b .xor rax rdx
+                            let b := emitMov64rm b rcx rsp frameOffWin0Spill
+                            let b := emitAlu64rr b .or rcx rax
+                            emitMov64mr b rsp frameOffWin0Spill rcx
+                    return s
+                  -- Slot 15: final `jcc`!
+                  let (st, ooc15) := st.allocFaultStub (pc + 15).toUInt32 0 .outOfCompute
+                  let brOff : Int16 := Int16.ofUInt16 arg1.toUInt16
+                  let tgtPc : Nat := ((pc : Int) + span + brOff.toInt).toNat
+                  let tgtId := resolveJumpTarget st.targets tgtPc
+                  let cc : X64Cond := if r2 != 0 then .ne else .e
+                  let st := st.withCb fun b =>
+                    let b := emitTest64rr b x64Cu x64Cu
+                    let b := emitJccFixup b .le ooc15
+                    let b := emitAlu64ri32 b .sub x64Cu 1
+                    let b := emitMov64rm b rax rsp frameOffWin0Spill
+                    let b := emitTest64rr b rax rax
+                    emitJccFixup b cc tgtId
+                  go (pc + span) fuel' st
+                | _, _ => st
+              else
+                -- Check `r15 ≤ 0 -> OOC at pc` first!
+                let (st, ooc0) := st.allocFaultStub pc.toUInt32 0 .outOfCompute
+                let st := st.withCb fun b =>
+                  let b := emitTest64rr b x64Cu x64Cu
+                  emitJccFixup b .le ooc0
+                let isForm1 : Bool :=
+                  match ir.getSlot (pc + 1) with
+                  | .jcc64Reg _ _ _ _ => true
+                  | _ => false
+                let st :=
+                  match kind with
+                  | .csel64 =>
+                    let cond := jmpCondOfU8 arg0.toUInt8
+                    let isImmCmp := ((arg0 >>> 8) &&& 1) == 1
+                    let cmpRhsReg := (arg0 >>> 16).toUInt8
+                    let cmpImm := Int32.ofUInt32 arg1
+                    let cc := jmpCondToX64 cond
+                    let (st, lblTaken) := st.allocTarget
+                    let (st, lblRun) := st.allocTarget
+                    let st := st.withCb fun b =>
+                      let b := if isImmCmp then emitX64Cmp64Imm b cond r1 cmpImm else emitX64Cmp64Reg b cond r1 cmpRhsReg
+                      emitJccFixup b cc lblTaken
+                    let st := emitOocChecks st ca (fun k => pc + k)
+                    let st := st.withCb fun b => emitJmpFixup b lblRun
+                    let st := st.markTargetHere lblTaken
+                    let st := emitOocChecks st ct (fun k => if span == 4 then pc + 3 else pc + k)
+                    st.markTargetHere lblRun
+                  | .boolCset64 =>
+                    let cond := jmpCondOfU8 arg0.toUInt8
+                    let isImmCmp := ((arg0 >>> 8) &&& 1) == 1
+                    let cmpImm := Int32.ofUInt32 arg1
+                    let cc := jmpCondToX64 cond
+                    let (st, lblTaken) := st.allocTarget
+                    let (st, lblRun) := st.allocTarget
+                    let st := st.withCb fun b =>
+                      let b := if isImmCmp then emitX64Cmp64Imm b cond r1 cmpImm else emitX64Cmp64Reg b cond r1 r2
+                      emitJccFixup b cc lblTaken
+                    let st := emitOocChecks st ca (fun k => pc + k)
+                    let st := st.withCb fun b => emitJmpFixup b lblRun
+                    let st := st.markTargetHere lblTaken
+                    let st := emitOocChecks st ct (fun k => if span == 4 then pc + 3 else pc + k)
+                    st.markTargetHere lblRun
+                  | .satSub64 =>
+                    let (st, lblTaken) := st.allocTarget
+                    let (st, lblRun) := st.allocTarget
+                    let st := st.withCb fun b =>
+                      let b := emitX64Cmp64Reg b .ge r1 r2
+                      emitJccFixup b .ae lblTaken
+                    let st := emitOocChecks st ca (fun k => pc + k)
+                    let st := st.withCb fun b => emitJmpFixup b lblRun
+                    let st := st.markTargetHere lblTaken
+                    let st := emitOocChecks st ct (fun k => if span == 4 && ct == 2 then pc + 3 else pc + k)
+                    st.markTargetHere lblRun
+                  | .uMin64 =>
+                    let (st, lblTaken) := st.allocTarget
+                    let (st, lblRun) := st.allocTarget
+                    let st := st.withCb fun b =>
+                      let b := emitX64Cmp64Reg b .lt r1 r2
+                      emitJccFixup b .b lblTaken
+                    let st := emitOocChecks st ca (fun k => pc + k)
+                    let st := st.withCb fun b => emitJmpFixup b lblRun
+                    let st := st.markTargetHere lblTaken
+                    let st := emitOocChecks st ct (fun k => if span == 4 then pc + 3 else pc + k)
+                    st.markTargetHere lblRun
+                  | .uMax64 =>
+                    let (st, lblTaken) := st.allocTarget
+                    let (st, lblRun) := st.allocTarget
+                    let st := st.withCb fun b =>
+                      let b := emitX64Cmp64Reg b .gt r1 r2
+                      emitJccFixup b .a lblTaken
+                    let st := emitOocChecks st ca (fun k => pc + k)
+                    let st := st.withCb fun b => emitJmpFixup b lblRun
+                    let st := st.markTargetHere lblTaken
+                    let st := emitOocChecks st ct (fun k => if span == 4 then pc + 3 else pc + k)
+                    st.markTargetHere lblRun
+                  | .u128Add =>
+                    let (st, lblNoCarry) := st.allocTarget
+                    let (st, lblRun) := st.allocTarget
+                    let st := st.withCb fun b =>
+                      let b := emitLoadGuestReg b rax r0
+                      let (b, hSrc) := resolveGuestSrc b r2 rcx
+                      let b := emitAlu64rr b .add rax hSrc
+                      let b := emitAlu64rr b .cmp rax hSrc
+                      emitJccFixup b .ae lblNoCarry
+                    let st := emitOocChecks st ca (fun k => pc + k)
+                    let st := st.withCb fun b => emitJmpFixup b lblRun
+                    let st := st.markTargetHere lblNoCarry
+                    let st := emitOocChecks st ct (fun k => if isForm1 && k == 2 then pc + 3 else pc + k)
+                    st.markTargetHere lblRun
+                  | .u128Sub =>
+                    let (st, lblNoBorrow) := st.allocTarget
+                    let (st, lblRun) := st.allocTarget
+                    let st := st.withCb fun b =>
+                      let b := emitX64Cmp64Reg b .ge r0 r2
+                      emitJccFixup b .ae lblNoBorrow
+                    let st := emitOocChecks st ca (fun k => pc + k)
+                    let st := st.withCb fun b => emitJmpFixup b lblRun
+                    let st := st.markTargetHere lblNoBorrow
+                    let oocNb (k : Nat) : Nat :=
+                      if isForm1 == true then (if k == 2 then pc + 3 else pc + k)
+                      else (if k == 1 then pc + 2 else if k == 2 then pc + 3 else pc + k)
+                    let st := emitOocChecks st ct oocNb
+                    st.markTargetHere lblRun
+                  | _ =>
+                    -- Fixed-cost pure macro (`rot64Imm`, `rot32Imm`, `zextShift64`, `sextShift64`,
+                    -- `ubfx64`, `shiftAdd64`, `leaImm64`, `constUdiv64`, `constUdiv32`):
+                    emitOocChecks st maxCu (fun k => pc + k)
+                let st := st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt maxCu)
+                let st := emitX64Op ir plan st pc irOp 0 0 false false true
+                go (pc + span) fuel' st
+            | _ => st
     let st := go sPc (ePc - sPc + 1) st
     let endTgt := resolveJumpTarget st.targets ePc
     st.withCb fun b => emitJmpFixup b endTgt

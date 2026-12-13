@@ -263,8 +263,8 @@ static void test_exec_native_callreg_and_syscalls(void) {
      *   14:   exit                 (returns to caller!)
      */
     SbpfWord callx_v3[15] = {
-        sbpf(0x18, 2, 0, 0, 11 * 8),       /* 0..1: r2 = 0x1_0000_0058 (pc=11) */
-        sbpf(0x00, 0, 0, 0, 1),
+        sbpf(0x18, 2, 0, 0, 11 * 8),       /* 0..1: r2 = 0x58 (v3 text_vaddr=0, pc=11) */
+        sbpf(0x00, 0, 0, 0, 0),
         sbpf(0xB7, 6, 0, 0, 0x1234),       /* 2: r6 = 0x1234 */
         sbpf(0xB7, 1, 0, 0, 10),           /* 3: r1 = 10 */
         sbpf(0x8D, 2, 0, 0, 0),            /* 4: callx r2 (pc=11) -> r0 = 25 */
@@ -310,8 +310,8 @@ static void test_exec_native_callreg_and_syscalls(void) {
 
     /* 5c. Invalid `callReg` targets: unaligned & LDDW-mid slot must trap cleanly! */
     SbpfWord callx_lddw_mid[4] = {
-        sbpf(0x18, 2, 0, 0, 1 * 8),        /* 0..1: r2 = 0x1_0000_0008 (pc=1 = LDDW slot 2!) */
-        sbpf(0x00, 0, 0, 0, 1),
+        sbpf(0x18, 2, 0, 0, 1 * 8),        /* 0..1: r2 = 0x08 (v3 text_vaddr=0, pc=1 = LDDW slot 2!) */
+        sbpf(0x00, 0, 0, 0, 0),
         sbpf(0x8D, 2, 0, 0, 0),            /* 2: callx r2 -> invalidCallTarget! */
         sbpf(0x95, 0, 0, 0, 0)             /* 3: exit */
     };

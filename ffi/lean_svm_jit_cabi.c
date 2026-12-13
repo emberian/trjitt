@@ -478,8 +478,8 @@ static int64_t cabi_compile_elf_to_obj(
     uint64_t rodata_vaddr = lean_unbox_uint64(lean_array_get_core(meta_arr, 3));
 
     lean_object *inner     = lean_ctor_get(res, 1);
-    lean_object *rodata_ba = lean_ctor_get(inner, 0);
-    lean_object *native_ba = lean_ctor_get(inner, 1);
+    lean_object *native_ba = lean_ctor_get(inner, 0);
+    lean_object *rodata_ba = lean_ctor_get(inner, 1);
 
     size_t ro_len = lean_sarray_size(rodata_ba);
     uint8_t *ro_copy = NULL;

@@ -9,9 +9,13 @@ import Trjitt.DiffFuzz
 /-!
 # Real-Silicon Wall-Clock `ns/CU` Benchmark Suite (`Trjitt.Bench`)
 
-Measures live in-process native hardware throughput (`ns/CU` and `Gops/s`, 1,000,000 iterations
-amortizing W^X `mmap`/`mprotect`/I-cache-flush setup outside the monotonic timing loop) across
-five representative Solana sBPF workloads:
+Measures live in-process native hardware throughput (`ns/CU` and `Gops/s`, 1,000,000 iterations)
+on ONE persistent `NativeArena`: each kernel is installed once (`Arena.installCode`) and every
+check, warmup, and timed run executes from that slot (`Arena.execSlot*`) with zero `mmap`,
+`mprotect`, I-cache flush, or `malloc` per run. Inside the timed loop only the guest regions in the
+program's static `progDirtyRegionMask` are reset, so read-only / pure-ALU kernels time no
+`memcpy` at all while kernels that write a region still reset it every iteration (the `Reset`
+column reports the mask). Workloads:
 1. `vaultSolventTransfer` (sBPF v1): SPL vault solvency, rent-reserve & overflow-checked transfer
 2. `fnv1aLoop64B`         (sBPF v0): 64-byte iterative FNV-1a streaming hash loop (`LDDW` + loop)
 3. `ammMulDiv64`          (sBPF v0): guarded constant-product AMM `dy = (y * dx) / (x + dx)` swap
@@ -207,6 +211,8 @@ structure BenchRow where
   codeBytes    : Nat
   stats        : PipelineStats
   r0           : UInt64
+  /-- Guest regions reset inside the timed loop (bit 0 = stack, 1 = heap, 2 = input). -/
+  dirtyMask    : UInt32
   deriving Repr
 
 /-- Format a fixed-point decimal ratio `num / den` with 3 decimal places without floats. -/
@@ -224,8 +230,8 @@ private def formatFixed3 (num den : Nat) : String :=
 
 def formatBenchTable (archLabel backendName : String) (rows : Array BenchRow) : String := Id.run do
   let mut out := s!"### `{archLabel}` (`{backendName}`) Wall-Clock `ns/CU` Benchmark Table\n\n"
-  out := out ++ "| Workload | Ver | Mode | CUs/call | Iters | Elapsed (ms) | **ns/CU** | **Gops/s** | Code (B) | Pass Stats (`nop/fuse/win/fMem/frm/fStk`) |\n"
-  out := out ++ "|---|---:|---|---:|---:|---:|---:|---:|---:|---|\n"
+  out := out ++ "| Workload | Ver | Mode | CUs/call | Iters | Elapsed (ms) | **ns/CU** | **Gops/s** | Code (B) | Reset | Pass Stats (`nop/fuse/win/fMem/frm/fStk`) |\n"
+  out := out ++ "|---|---:|---|---:|---:|---:|---:|---:|---:|---|---|\n"
   for row in rows do
     let totalCu := row.cuPerCall * row.iters
     let nsPerCu := formatFixed3 row.elapsedNs totalCu
@@ -234,7 +240,14 @@ def formatBenchTable (archLabel backendName : String) (rows : Array BenchRow) : 
     let verStr := match row.version with | .v0 => "v0" | .v1 => "v1" | .v2 => "v2" | .v3 => "v3"
     let st := row.stats
     let passStr := s!"{st.nopEliminations}/{st.fusedCmpBranches}/{st.checkedWindows}/{st.fastMemOps}/{st.frameBumps}/{st.fastStackOps}"
-    out := out ++ s!"| `{row.name}` | {verStr} | {row.mode} | {row.cuPerCall} | {row.iters} | {elapsedMs} | **{nsPerCu}** | **{gops}** | {row.codeBytes} | `{passStr}` |\n"
+    let resetStr :=
+      if row.dirtyMask == 0 then "none"
+      else
+        let parts := (if row.dirtyMask &&& 1 != 0 then ["stack"] else []) ++
+                     (if row.dirtyMask &&& 2 != 0 then ["heap"] else []) ++
+                     (if row.dirtyMask &&& 4 != 0 then ["input"] else [])
+        "+".intercalate parts
+    out := out ++ s!"| `{row.name}` | {verStr} | {row.mode} | {row.cuPerCall} | {row.iters} | {elapsedMs} | **{nsPerCu}** | **{gops}** | {row.codeBytes} | {resetStr} | `{passStr}` |\n"
   return out
 
 /-- Conservative static dirty-region bitmask for multi-iteration benchmark harness resets:
@@ -307,11 +320,48 @@ def progDirtyRegionMask (prog : VerifiedProgram) (initVm : VmState) : UInt32 := 
   if initVm.mem.input.data.isEmpty then mask := mask &&& (~~~4)
   return mask
 
+/-- Live `NativeArena` slot-discipline check, run on real emitted code `code` (expected to exit `0`
+    from `initVm`): an uninstalled handle is rejected, a full arena returns an explicit
+    out-of-capacity error instead of wrapping over the live slot (which still executes correctly
+    afterwards), and `reset` invalidates every previously issued slot. -/
+def arenaSlotDisciplineCheck (code : ByteArray) (initVm : VmState) : IO Unit := do
+  let mem := initVm.mem
+  let arena ← Arena.create (codeCapBytes := code.size + 16) (stackCapBytes := mem.stack.data.size)
+    (heapCapBytes := mem.heap.data.size) (inputCapBytes := mem.input.data.size)
+  let expectReject (what : String) (act : IO Unit) : IO Unit := do
+    let rejected ← try act; pure false catch _ => pure true
+    if !rejected then throw <| IO.userError s!"NativeArena slot discipline: {what} was NOT rejected"
+  let runSlot (slot : ArenaSlot) : IO NativeRunResult :=
+    Arena.execSlot arena slot 0 initVm.regs initVm.cu mem.rodata.data mem.stack.data mem.heap.data
+      mem.input.data 1
+  expectReject "never-installed slot handle 0" (do let _ ← runSlot { handle := 0, codeSize := code.size })
+  let slot ← Arena.installCode arena code
+  let r1 ← runSlot slot
+  if r1.exitCode != 0 then throw <| IO.userError s!"NativeArena slot discipline: fresh slot exit {r1.exitCode}"
+  expectReject "install into a full arena (must not wrap)" (do let _ ← Arena.installCode arena code)
+  let r2 ← runSlot slot
+  if r2.exitCode != r1.exitCode || r2.regs != r1.regs || r2.cuLeft != r1.cuLeft then
+    throw <| IO.userError "NativeArena slot discipline: live slot changed after a rejected install"
+  expectReject "entryOff past the slot's code bytes"
+    (do let _ ← Arena.execSlot arena slot code.size initVm.regs initVm.cu)
+  Arena.reset arena
+  expectReject "stale slot after Arena.reset" (do let _ ← runSlot slot)
+  let st ← Arena.stats arena
+  if st.slotCount != 0 || st.codeUsedBytes != 0 || st.generation != 2 then
+    throw <| IO.userError s!"NativeArena slot discipline: bad post-reset stats {repr st}"
+
 /-- Run all 5 workloads on live hardware (both block-coalesced `compileSbpf` and optimizing
-`compileIr (optimizeSbpf prog)`), verifying exact bit-for-bit agreement with `Sbpf.runFuel` first! -/
+`compileIr (optimizeSbpf prog)`), verifying exact bit-for-bit agreement with `Sbpf.runFuel` first!
+All native execution goes through one persistent `NativeArena` sized for the whole suite. -/
 def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array BenchRow) := do
   let cases := defaultBenchCases iters
+  let maxOf (f : BenchCase → Nat) : Nat := cases.foldl (fun m bc => Nat.max m (f bc)) 0
+  let arena ← Arena.create (codeCapBytes := 1024 * 1024)
+    (stackCapBytes := maxOf (·.initVm.mem.stack.data.size))
+    (heapCapBytes := maxOf (·.initVm.mem.heap.data.size))
+    (inputCapBytes := maxOf (·.initVm.mem.input.data.size))
   let mut rows : Array BenchRow := #[]
+  let mut disciplineChecked := false
   for bc in cases do
     let optIr := optimizeSbpf bc.prog
     let stats := collectPipelineStats optIr
@@ -335,8 +385,10 @@ def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array Be
       throw <| IO.userError s!"bench {bc.name}: optimizeSbpf did not halt .ok"
 
     let runOne (mode : String) (code : ByteArray) : IO BenchRow := do
+      -- 0. Install once into the persistent arena (the only W^X publication for this kernel)
+      let slot ← Arena.installCode arena code
       -- 1. Single-iteration exactness + memory readback verification
-      let check ← execNativeFull code 0 bc.initVm.regs bc.initVm.cu
+      let check ← Arena.execSlotFull arena slot 0 bc.initVm.regs bc.initVm.cu
         bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data 1
       if check.exitCode != 0 || check.cuLeft != expVm.cu || check.regs[0]! != expVm.getReg 0 ||
          check.input != expVm.mem.input.data || check.stack != expVm.mem.stack.data ||
@@ -350,13 +402,13 @@ def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array Be
         throw <| IO.userError s!"bench {bc.name} [{mode}]: dirtyMask invariant violated on input"
       -- 2. Warmup
       let warmIters := Nat.min 10000 bc.iters
-      let _ ← execNativeMasked code 0 bc.initVm.regs bc.initVm.cu
+      let _ ← Arena.execSlotMasked arena slot 0 bc.initVm.regs bc.initVm.cu
         bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data dirtyMask warmIters
       -- 3. Timed production run (best-of-3 trials of `iters` to reject OS preemption / P-vs-E-core outliers)
       let mut bestNs : UInt64 := 0xFFFFFFFFFFFFFFFF
       let mut finalR0 : UInt64 := 0
       for _ in [0:3] do
-        let res ← execNativeMasked code 0 bc.initVm.regs bc.initVm.cu
+        let res ← Arena.execSlotMasked arena slot 0 bc.initVm.regs bc.initVm.cu
           bc.initVm.mem.rodata.data bc.initVm.mem.stack.data bc.initVm.mem.heap.data bc.initVm.mem.input.data dirtyMask bc.iters
         if res.exitCode != 0 || res.cuLeft != expVm.cu || res.regs[0]! != expVm.getReg 0 then
           throw <| IO.userError s!"bench {bc.name} [{mode}]: post-iter drift! (ec={res.exitCode}, cu={res.cuLeft} vs {expVm.cu}, r0={res.regs[0]!} vs {expVm.getReg 0})"
@@ -373,12 +425,16 @@ def runBenchSuite (backend : JitBackend) (iters : Nat := 1000000) : IO (Array Be
         codeBytes := code.size
         stats
         r0 := finalR0
+        dirtyMask
       }
 
     let sbpfCode := backend.compileSbpf bc.prog
     let irCode := backend.compileIr optIr
     rows := rows.push (← runOne "sbpf-jit" sbpfCode)
     rows := rows.push (← runOne "opt-ir-jit" irCode)
+    if !disciplineChecked then
+      arenaSlotDisciplineCheck irCode bc.initVm
+      disciplineChecked := true
   return rows
 
 end Trjitt.Bench

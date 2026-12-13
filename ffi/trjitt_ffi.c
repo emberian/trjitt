@@ -14,17 +14,32 @@
 #endif
 
 /*
- * Canonical 48-bit user virtual-address bound (`LA48` / `Sv48` / ARMv8 48-bit user VA):
- * every mapped code/context/guest buffer `[ptr, ptr + len)` must lie strictly below `2^47`
- * (`0x0000800000000000ULL`), preventing 5-level paging (`LA57` / `Sv57`) high-address hazards.
+ * Canonical 48-bit user virtual-address bound: every mapped code/context/guest buffer
+ * `[ptr, ptr + len)` AND its one-past-end pointer `ptr + len` must lie strictly below `2^47`
+ * (`0x0000800000000000ULL`), i.e. `ptr + len < 2^47`.
+ *
+ * The bound is the x86-64 4-level-paging canonical low half (`LA48`). ARMv8-A with 48-bit VAs
+ * (TTBR0, T0SZ = 16) admits user addresses up to `2^48`, so on AArch64 this is deliberately the
+ * stricter x86-style bound: one guard predicate for both ISAs, and it also excludes 5-level paging
+ * (`LA57` / `Sv57`) high mappings. The end pointer itself is required to be canonical (strict `<`
+ * rather than `<=`) because emitted code and the cache-maintenance loops below materialize
+ * one-past-end host pointers (stack tops, `[beg, end)` loop bounds). This is exactly the mechanized
+ * `HostSpan.canonicalLa48` invariant (`base + len < 2^47`) in `Trjitt.Emit.MemAndCallSim.Arena`.
  */
 #define TRJITT_LA48_USER_LIMIT (1ULL << 47)
 
 /*
- * Shared ABI context passed in x0 (AArch64) / rdi (SysV x86-64) to Lean-emitted
+ * Native ABI context passed in x0 (AArch64) / rdi (SysV x86-64) to Lean-emitted
  * native machine code: `void (*jit_entry)(TrjittNativeCtx *ctx)`.
  *
- * Byte offsets (prefix +0..+103 matches `LeanSvmJitContext` 1:1):
+ * `TrjittNativeCtx` is a DISTINCT ABI from `LeanSvmJitContext` (`include/lean_svm_jit.h`).
+ * The two layouts share only the 0x68-byte prefix `regs[11]`, `cu`, `exit_code`, `syscall_id`
+ * (+0x00..+0x67, statically asserted below). From +0x68 onward they diverge (`rodata_ptr` here vs.
+ * `next_pc` there; every later field is shifted), so machine code emitted for one ABI must never be
+ * handed the other's context. The C ABI shim converts explicitly through
+ * `trjitt_from_lean_svm_ctx` / `trjitt_to_lean_svm_ctx`.
+ *
+ * Byte offsets:
  *   +0    (0x00) : uint64_t regs[11]     (88 bytes: r0..r10 at +0..+80)
  *   +88   (0x58) : int64_t  cu           (remaining compute units)
  *   +96   (0x60) : uint32_t exit_code    (matches Trjitt.Sbpf.ExitCode.toUInt32)
@@ -103,6 +118,14 @@ _Static_assert(offsetof(LeanSvmJitContext, rodata_ptr) == 0x78, "LeanSvmJitConte
 _Static_assert(offsetof(LeanSvmJitContext, syscall_trampoline) == 0xB8, "LeanSvmJitContext.syscall_trampoline offset");
 _Static_assert(offsetof(LeanSvmJitContext, call_frames) == 0xC0, "LeanSvmJitContext.call_frames offset");
 _Static_assert(sizeof(LeanSvmJitContext) == 0xCC0, "LeanSvmJitContext size == 0xCC0 (3264 bytes)");
+
+/* The ONLY layout the two context ABIs share: the 0x68-byte register/CU/exit/syscall prefix. */
+_Static_assert(offsetof(TrjittNativeCtx, regs) == offsetof(LeanSvmJitContext, regs), "shared prefix: regs");
+_Static_assert(offsetof(TrjittNativeCtx, cu) == offsetof(LeanSvmJitContext, cu_remaining), "shared prefix: cu");
+_Static_assert(offsetof(TrjittNativeCtx, exit_code) == offsetof(LeanSvmJitContext, exit_code), "shared prefix: exit_code");
+_Static_assert(offsetof(TrjittNativeCtx, syscall_id) == offsetof(LeanSvmJitContext, syscall_id), "shared prefix: syscall_id");
+_Static_assert(offsetof(TrjittNativeCtx, rodata_ptr) == 0x68 && offsetof(LeanSvmJitContext, next_pc) == 0x68,
+               "ABIs diverge at +0x68 (rodata_ptr vs next_pc)");
 
 typedef int64_t (*lean_svm_syscall_cb_t)(LeanSvmJitContext *);
 typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
@@ -194,7 +217,12 @@ static inline int trjitt_translate_region_slice(
     if (vaddr < base_vaddr) return 0;
     uint64_t off = vaddr - base_vaddr;
     if (off > region_len || len > region_len - off) return 0;
-    if (len > 0 && host_ptr == NULL) return 0;
+    if (len == 0) {
+        /* Zero-length slice: never form `host_ptr + off` (`NULL + 0` is undefined in C). */
+        *out_ptr = NULL;
+        return 1;
+    }
+    if (host_ptr == NULL) return 0;
     *out_ptr = host_ptr + off;
     return 1;
 }
@@ -443,8 +471,18 @@ static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
 }
 
 /*
- * Bidirectional `LeanSvmJitContext` (0xCC0) <-> `TrjittNativeCtx` (0xC0) C-ABI bridge.
- * Enables drop-in execution with `lean_svm_jit.h` callers and external syscall callbacks.
+ * Explicit `LeanSvmJitContext` (0xCC0) <-> `TrjittNativeCtx` (0xC0) conversion for the
+ * `lean_svm_jit.h` drop-in shim (`ffi/lean_svm_jit_cabi.c`) and external syscall callbacks.
+ *
+ * Round-trip contract (`from` then native run then `to` on the SAME `LeanSvmJitContext`):
+ *   - fields native code can change (`regs`, `cu`, `exit_code`, `syscall_id`) are written back;
+ *   - every `LeanSvmJitContext` field `TrjittNativeCtx` does not model (`next_pc`, `call_depth`,
+ *     `call_frames`, the region pointer/length fields) is never written by `to`, so it survives the
+ *     round trip bit-for-bit. Trjitt native code runs a whole program to `exit` and keeps its call
+ *     frames on the host stack, so it has no suspended `next_pc` / shadow-stack state to report;
+ *   - `cu` is transferred as raw 64-bit two's-complement bits in both directions;
+ *   - `exit_code` maps onto the coarser `LEAN_SVM_EXIT_*` enum: `INVALID_CALL` and `OVERRUN` both
+ *     become `LEAN_SVM_EXIT_INVALID_OP` (the header has no finer code for them).
  */
 static int64_t trjitt_lean_svm_cb_adapter(TrjittNativeCtx *ctx) {
     LeanSvmJitContext *svm = (LeanSvmJitContext *)ctx->user_data;
@@ -503,17 +541,18 @@ void trjitt_to_lean_svm_ctx(
     LeanSvmJitContext *dst,
     const TrjittNativeCtx *src
 ) {
+    /* Writes ONLY the shared mutable prefix; see the round-trip contract above. */
     memcpy(dst->regs, src->regs, sizeof(dst->regs));
     dst->cu_remaining = (uint64_t)src->cu;
     dst->syscall_id = src->syscall_id;
     switch (src->exit_code) {
-    case TRJITT_EXIT_OK:            dst->exit_code = 0; break;
-    case TRJITT_EXIT_OOC:           dst->exit_code = 1; break;
-    case TRJITT_EXIT_DIV_ZERO:      dst->exit_code = 2; break;
-    case TRJITT_EXIT_ACCESS_VIOL:   dst->exit_code = 3; break;
-    case TRJITT_EXIT_CALL_DEPTH:    dst->exit_code = 4; break;
-    case TRJITT_EXIT_SYSCALL_ABORT: dst->exit_code = 5; break;
-    default:                        dst->exit_code = 6; break;
+    case TRJITT_EXIT_OK:            dst->exit_code = 0; break; /* LEAN_SVM_EXIT_OK            */
+    case TRJITT_EXIT_OOC:           dst->exit_code = 1; break; /* LEAN_SVM_EXIT_OOC           */
+    case TRJITT_EXIT_DIV_ZERO:      dst->exit_code = 2; break; /* LEAN_SVM_EXIT_DIV_ZERO      */
+    case TRJITT_EXIT_ACCESS_VIOL:   dst->exit_code = 3; break; /* LEAN_SVM_EXIT_MEM_VIOLATION */
+    case TRJITT_EXIT_CALL_DEPTH:    dst->exit_code = 4; break; /* LEAN_SVM_EXIT_CALL_DEPTH    */
+    case TRJITT_EXIT_SYSCALL_ABORT: dst->exit_code = 5; break; /* LEAN_SVM_EXIT_SYSCALL       */
+    default:                        dst->exit_code = 6; break; /* LEAN_SVM_EXIT_INVALID_OP    */
     }
 }
 
@@ -537,12 +576,16 @@ static uint64_t monotonic_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-/* Overflow-safe check that `[ptr, ptr + len)` lies strictly below `2^47`. */
+/*
+ * Overflow-safe check of `ptr + len < 2^47` (bytes `[ptr, ptr + len)` AND the one-past-end
+ * pointer are canonical; see `TRJITT_LA48_USER_LIMIT`). Never computes `ptr + len` itself.
+ */
 static int ptr_range_strictly_below_la48(const void *ptr, size_t len) {
     if (len == 0) return 1;
     if (ptr == NULL) return 0;
     uint64_t start = (uint64_t)(uintptr_t)ptr;
     if (start >= TRJITT_LA48_USER_LIMIT) return 0;
+    /* `start + len < LIMIT`  <=>  `len < LIMIT - start` (no wrap: start < LIMIT). */
     if ((uint64_t)len >= (TRJITT_LA48_USER_LIMIT - start)) return 0;
     return 1;
 }
@@ -913,6 +956,8 @@ LEAN_EXPORT lean_obj_res trjitt_exec_native_full(
 
 /*
  * SVM-enabled FFI entrypoints with explicit `.rodata` virtual base and built-in Solana syscall trampoline.
+ * `dirty_mask` selects which guest buffers are reset between timed iterations (bit 0 = stack,
+ * bit 1 = heap, bit 2 = input); callers that cannot prove a region read-only pass `7`.
  */
 LEAN_EXPORT lean_obj_res trjitt_exec_native_svm(
     b_lean_obj_arg code_ba,
@@ -925,11 +970,12 @@ LEAN_EXPORT lean_obj_res trjitt_exec_native_svm(
     b_lean_obj_arg heap_ba,
     b_lean_obj_arg input_ba,
     uint8_t enable_syscalls,
+    uint32_t dirty_mask,
     uint64_t iters
 ) {
     return trjitt_exec_core(code_ba, entry_off, init_regs, init_cu_bits,
                             rodata_ba, rodata_vaddr,
-                            stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, 7U, iters, 0);
+                            stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, dirty_mask, iters, 0);
 }
 
 LEAN_EXPORT lean_obj_res trjitt_exec_native_svm_full(
@@ -960,9 +1006,27 @@ LEAN_EXPORT lean_obj_res trjitt_exec_native_svm_full(
  *   - 0 mprotect / pthread_jit_write_protect_np transitions
  *   - 0 I-cache flushes
  *   - 0 malloc / free heap allocations
+ *
+ * Slot discipline: `install_code` bump-allocates and NEVER wraps; a full arena returns an explicit
+ * out-of-capacity error. Every successful install is recorded in a slot table
+ * `(offset, code_len, generation, valid)` and returns an opaque handle
+ * `(generation << 32) | slot_index`. `exec_slot` rejects handles that were never issued, belong to
+ * an earlier generation (invalidated by `reset`), or whose `entry_off` lies outside that slot's own
+ * installed code bytes. Generations start at 1, so the zero handle is never valid.
+ *
+ * Concurrency: one mutex per arena serializes install / reset / stats / exec, because execution
+ * shares the guest slabs and (on Linux) installs re-`mprotect` code pages other slots live on.
  * ============================================================================ */
 
 typedef struct {
+    size_t   offset;
+    size_t   code_len;
+    uint32_t generation;
+    uint8_t  valid;
+} TrjittArenaSlot;
+
+typedef struct {
+    pthread_mutex_t lock;
     uint8_t *code_base;
     size_t   code_cap;
     size_t   code_used;
@@ -975,6 +1039,10 @@ typedef struct {
     size_t   heap_cap;
     uint8_t *input_buf;
     size_t   input_cap;
+    TrjittArenaSlot *slots;
+    uint32_t slot_count;
+    uint32_t slot_cap;
+    uint32_t generation;
     uint64_t install_count;
     uint64_t exec_count;
 } TrjittArena;
@@ -991,6 +1059,8 @@ static void trjitt_arena_finalizer(void *ptr) {
     if (a->mem_slab && a->mem_slab_len > 0) {
         munmap(a->mem_slab, a->mem_slab_len);
     }
+    free(a->slots);
+    pthread_mutex_destroy(&a->lock);
     free(a);
 }
 
@@ -1092,6 +1162,13 @@ LEAN_EXPORT lean_obj_res trjitt_arena_create(
         return lean_io_result_mk_error(lean_mk_io_user_error(
             lean_mk_string("trjitt_arena_create: arena struct allocation failed")));
     }
+    if (pthread_mutex_init(&a->lock, NULL) != 0) {
+        free(a);
+        munmap(code_mem, code_cap);
+        munmap(slab_mem, slab_len);
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_create: arena mutex initialization failed")));
+    }
 
     a->code_base     = (uint8_t *)code_mem;
     a->code_cap      = code_cap;
@@ -1105,11 +1182,20 @@ LEAN_EXPORT lean_obj_res trjitt_arena_create(
     a->heap_cap      = hp_cap;
     a->input_buf     = (uint8_t *)slab_mem + st_aligned + hp_aligned;
     a->input_cap     = in_cap;
+    a->slots         = NULL;
+    a->slot_count    = 0;
+    a->slot_cap      = 0;
+    a->generation    = 1;
     a->install_count = 0;
     a->exec_count    = 0;
 
     lean_object *ext = lean_alloc_external(get_trjitt_arena_class(), a);
     return lean_io_result_mk_ok(ext);
+}
+
+static lean_obj_res trjitt_arena_err(TrjittArena *a, const char *msg) {
+    pthread_mutex_unlock(&a->lock);
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 
 LEAN_EXPORT lean_obj_res trjitt_arena_install_code(
@@ -1118,20 +1204,41 @@ LEAN_EXPORT lean_obj_res trjitt_arena_install_code(
 ) {
     TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
     size_t code_len = lean_sarray_size(code_ba);
+    pthread_mutex_lock(&a->lock);
     if (code_len == 0 || code_len > a->code_cap) {
-        return lean_io_result_mk_error(lean_mk_io_user_error(
-            lean_mk_string("trjitt_arena_install_code: empty code buffer or exceeds arena capacity")));
+        return trjitt_arena_err(a,
+            "trjitt_arena_install_code: empty code buffer or exceeds arena capacity");
     }
 
     size_t aligned_len = 0;
     if (!round_up_checked(code_len, 16U, &aligned_len) || aligned_len > a->code_cap) {
-        return lean_io_result_mk_error(lean_mk_io_user_error(
-            lean_mk_string("trjitt_arena_install_code: aligned code length exceeds arena capacity")));
+        return trjitt_arena_err(a,
+            "trjitt_arena_install_code: aligned code length exceeds arena capacity");
     }
 
-    /* Bump-allocate 16-byte-aligned slot, wrapping cleanly to 0 if full. */
+    /* Bump-allocate a 16-byte-aligned slot. A full arena is an explicit error: never wrap and
+     * silently overwrite code that live slot handles still denote. */
     if (aligned_len > a->code_cap - a->code_used) {
-        a->code_used = 0;
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "trjitt_arena_install_code: arena out of code capacity (need %zu B, %zu of %zu B used); "
+                 "Arena.reset invalidates all slots and reclaims the arena",
+                 aligned_len, a->code_used, a->code_cap);
+        return trjitt_arena_err(a, msg);
+    }
+    if (a->slot_count == UINT32_MAX) {
+        return trjitt_arena_err(a, "trjitt_arena_install_code: slot table index space exhausted");
+    }
+    if (a->slot_count == a->slot_cap) {
+        uint32_t new_cap = (a->slot_cap == 0) ? 16U
+                         : (a->slot_cap > UINT32_MAX / 2U ? UINT32_MAX : a->slot_cap * 2U);
+        TrjittArenaSlot *grown =
+            (TrjittArenaSlot *)realloc(a->slots, (size_t)new_cap * sizeof(TrjittArenaSlot));
+        if (!grown) {
+            return trjitt_arena_err(a, "trjitt_arena_install_code: slot table allocation failed");
+        }
+        a->slots = grown;
+        a->slot_cap = new_cap;
     }
     size_t slot_off = a->code_used;
     uint8_t *dst = a->code_base + slot_off;
@@ -1147,13 +1254,13 @@ LEAN_EXPORT lean_obj_res trjitt_arena_install_code(
     uintptr_t p_end = (((uintptr_t)dst + code_len) + a->page_sz - 1) & p_mask;
     size_t p_len = (size_t)(p_end - p_beg);
     if (mprotect((void *)p_beg, p_len, PROT_READ | PROT_WRITE) != 0) {
-        return lean_io_result_mk_error(lean_mk_io_user_error(
-            lean_mk_string("trjitt_arena_install_code: W^X mprotect(PROT_READ|PROT_WRITE) failed")));
+        return trjitt_arena_err(a,
+            "trjitt_arena_install_code: W^X mprotect(PROT_READ|PROT_WRITE) failed");
     }
     memcpy(dst, lean_sarray_cptr(code_ba), code_len);
     if (mprotect((void *)p_beg, p_len, PROT_READ | PROT_EXEC) != 0) {
-        return lean_io_result_mk_error(lean_mk_io_user_error(
-            lean_mk_string("trjitt_arena_install_code: W^X mprotect(PROT_READ|PROT_EXEC) failed")));
+        return trjitt_arena_err(a,
+            "trjitt_arena_install_code: W^X mprotect(PROT_READ|PROT_EXEC) failed");
     }
 #if defined(__linux__) && defined(__aarch64__)
     trjitt_arm64_linux_sync_icache(dst, code_len);
@@ -1162,37 +1269,74 @@ LEAN_EXPORT lean_obj_res trjitt_arena_install_code(
 #endif
 #endif
 
+    uint32_t idx = a->slot_count;
+    a->slots[idx].offset     = slot_off;
+    a->slots[idx].code_len   = code_len;
+    a->slots[idx].generation = a->generation;
+    a->slots[idx].valid      = 1;
+    a->slot_count = idx + 1;
     a->code_used = slot_off + aligned_len;
     a->install_count += 1;
-    return lean_io_result_mk_ok(lean_box_uint64((uint64_t)slot_off));
+    uint64_t handle = ((uint64_t)a->generation << 32) | (uint64_t)idx;
+    pthread_mutex_unlock(&a->lock);
+    return lean_io_result_mk_ok(lean_box_uint64(handle));
 }
 
 LEAN_EXPORT lean_obj_res trjitt_arena_reset(b_lean_obj_arg arena_obj) {
     TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
+    pthread_mutex_lock(&a->lock);
+    if (a->generation == UINT32_MAX) {
+        return trjitt_arena_err(a, "trjitt_arena_reset: slot generation space exhausted");
+    }
+    for (uint32_t i = 0; i < a->slot_count; i++) {
+        a->slots[i].valid = 0;
+    }
+    a->slot_count = 0;
     a->code_used = 0;
+    a->generation += 1;
+    pthread_mutex_unlock(&a->lock);
     return lean_io_result_mk_ok(lean_box(0));
 }
 
 LEAN_EXPORT lean_obj_res trjitt_arena_stats(b_lean_obj_arg arena_obj) {
     TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
+    pthread_mutex_lock(&a->lock);
+    uint64_t used = (uint64_t)a->code_used;
+    uint64_t cap = (uint64_t)a->code_cap;
+    uint64_t installs = a->install_count;
+    uint64_t execs = a->exec_count;
+    uint64_t slots = (uint64_t)a->slot_count;
+    uint64_t gen = (uint64_t)a->generation;
+    pthread_mutex_unlock(&a->lock);
+
+    /* (used, (cap, (installs, (execs, (slots, generation))))) */
+    lean_object *p5 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p5, 0, lean_box_uint64(slots));
+    lean_ctor_set(p5, 1, lean_box_uint64(gen));
+
+    lean_object *p4 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p4, 0, lean_box_uint64(execs));
+    lean_ctor_set(p4, 1, p5);
+
     lean_object *p3 = lean_alloc_ctor(0, 2, 0);
-    lean_ctor_set(p3, 0, lean_box_uint64(a->install_count));
-    lean_ctor_set(p3, 1, lean_box_uint64(a->exec_count));
+    lean_ctor_set(p3, 0, lean_box_uint64(installs));
+    lean_ctor_set(p3, 1, p4);
 
     lean_object *p2 = lean_alloc_ctor(0, 2, 0);
-    lean_ctor_set(p2, 0, lean_box_uint64((uint64_t)a->code_cap));
+    lean_ctor_set(p2, 0, lean_box_uint64(cap));
     lean_ctor_set(p2, 1, p3);
 
     lean_object *p1 = lean_alloc_ctor(0, 2, 0);
-    lean_ctor_set(p1, 0, lean_box_uint64((uint64_t)a->code_used));
+    lean_ctor_set(p1, 0, lean_box_uint64(used));
     lean_ctor_set(p1, 1, p2);
 
     return lean_io_result_mk_ok(p1);
 }
 
-static lean_obj_res trjitt_arena_exec_core(
-    b_lean_obj_arg arena_obj,
-    uint64_t slot_off,
+/* Caller holds `a->lock`; every return path below leaves it held. */
+static lean_obj_res trjitt_arena_exec_locked(
+    TrjittArena *a,
+    uint64_t slot_handle,
     uint64_t entry_off,
     b_lean_obj_arg init_regs,
     uint64_t init_cu_bits,
@@ -1206,12 +1350,19 @@ static lean_obj_res trjitt_arena_exec_core(
     uint64_t iters,
     int return_mem
 ) {
-    TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
-    if (slot_off >= (uint64_t)a->code_cap || entry_off >= (uint64_t)a->code_cap - slot_off) {
+    uint32_t slot_gen = (uint32_t)(slot_handle >> 32);
+    uint32_t slot_idx = (uint32_t)(slot_handle & 0xFFFFFFFFULL);
+    if (slot_gen != a->generation || slot_idx >= a->slot_count || !a->slots[slot_idx].valid ||
+        a->slots[slot_idx].generation != slot_gen) {
         return lean_io_result_mk_error(lean_mk_io_user_error(
-            lean_mk_string("trjitt_arena_exec_slot: slotOff + entryOff out of arena bounds")));
+            lean_mk_string("trjitt_arena_exec_slot: stale, reset, or never-installed arena slot handle")));
     }
-    uint64_t total_off = slot_off + entry_off;
+    const TrjittArenaSlot *slot = &a->slots[slot_idx];
+    if (entry_off >= (uint64_t)slot->code_len) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_exec_slot: entryOff outside the slot's installed code bytes")));
+    }
+    uint64_t total_off = (uint64_t)slot->offset + entry_off;
 #if defined(__aarch64__) || defined(_M_ARM64)
     if ((total_off & 3ULL) != 0) {
         return lean_io_result_mk_error(lean_mk_io_user_error(
@@ -1352,9 +1503,34 @@ static lean_obj_res trjitt_arena_exec_core(
     return lean_io_result_mk_ok(p1);
 }
 
+static lean_obj_res trjitt_arena_exec_core(
+    b_lean_obj_arg arena_obj,
+    uint64_t slot_handle,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    uint64_t rodata_vaddr,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    int enable_syscalls,
+    uint32_t dirty_mask,
+    uint64_t iters,
+    int return_mem
+) {
+    TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
+    pthread_mutex_lock(&a->lock);
+    lean_obj_res r = trjitt_arena_exec_locked(a, slot_handle, entry_off, init_regs, init_cu_bits,
+                                              rodata_ba, rodata_vaddr, stack_ba, heap_ba, input_ba,
+                                              enable_syscalls, dirty_mask, iters, return_mem);
+    pthread_mutex_unlock(&a->lock);
+    return r;
+}
+
 LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot(
     b_lean_obj_arg arena_obj,
-    uint64_t slot_off,
+    uint64_t slot_handle,
     uint64_t entry_off,
     b_lean_obj_arg init_regs,
     uint64_t init_cu_bits,
@@ -1364,14 +1540,14 @@ LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot(
     b_lean_obj_arg input_ba,
     uint64_t iters
 ) {
-    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+    return trjitt_arena_exec_core(arena_obj, slot_handle, entry_off, init_regs, init_cu_bits,
                                   rodata_ba, TRJITT_MM_RODATA_DEFAULT,
                                   stack_ba, heap_ba, input_ba, 0, 7U, iters, 0);
 }
 
 LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_masked(
     b_lean_obj_arg arena_obj,
-    uint64_t slot_off,
+    uint64_t slot_handle,
     uint64_t entry_off,
     b_lean_obj_arg init_regs,
     uint64_t init_cu_bits,
@@ -1382,14 +1558,14 @@ LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_masked(
     uint32_t dirty_mask,
     uint64_t iters
 ) {
-    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+    return trjitt_arena_exec_core(arena_obj, slot_handle, entry_off, init_regs, init_cu_bits,
                                   rodata_ba, TRJITT_MM_RODATA_DEFAULT,
                                   stack_ba, heap_ba, input_ba, 0, dirty_mask, iters, 0);
 }
 
 LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_full(
     b_lean_obj_arg arena_obj,
-    uint64_t slot_off,
+    uint64_t slot_handle,
     uint64_t entry_off,
     b_lean_obj_arg init_regs,
     uint64_t init_cu_bits,
@@ -1399,14 +1575,14 @@ LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_full(
     b_lean_obj_arg input_ba,
     uint64_t iters
 ) {
-    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+    return trjitt_arena_exec_core(arena_obj, slot_handle, entry_off, init_regs, init_cu_bits,
                                   rodata_ba, TRJITT_MM_RODATA_DEFAULT,
                                   stack_ba, heap_ba, input_ba, 0, 7U, iters, 1);
 }
 
 LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_svm(
     b_lean_obj_arg arena_obj,
-    uint64_t slot_off,
+    uint64_t slot_handle,
     uint64_t entry_off,
     b_lean_obj_arg init_regs,
     uint64_t init_cu_bits,
@@ -1416,16 +1592,17 @@ LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_svm(
     b_lean_obj_arg heap_ba,
     b_lean_obj_arg input_ba,
     uint8_t enable_syscalls,
+    uint32_t dirty_mask,
     uint64_t iters
 ) {
-    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+    return trjitt_arena_exec_core(arena_obj, slot_handle, entry_off, init_regs, init_cu_bits,
                                   rodata_ba, rodata_vaddr,
-                                  stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, 7U, iters, 0);
+                                  stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, dirty_mask, iters, 0);
 }
 
 LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_svm_full(
     b_lean_obj_arg arena_obj,
-    uint64_t slot_off,
+    uint64_t slot_handle,
     uint64_t entry_off,
     b_lean_obj_arg init_regs,
     uint64_t init_cu_bits,
@@ -1437,7 +1614,7 @@ LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_svm_full(
     uint8_t enable_syscalls,
     uint64_t iters
 ) {
-    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+    return trjitt_arena_exec_core(arena_obj, slot_handle, entry_off, init_regs, init_cu_bits,
                                   rodata_ba, rodata_vaddr,
                                   stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, 7U, iters, 1);
 }

@@ -10,7 +10,11 @@ kernel-verified Lean JIT functions to execute natively in-process under strict W
   `dsb ish` / `isb` synchronization.
 - Linux x86-64: `mmap(RW)` → `mprotect(RX)` + `__builtin___clear_cache`.
 - Deterministic per-iteration reset of mutable guest buffers (`stack`/`heap`/`input`) across
-  multi-iteration benchmarks, plus full writable guest-memory readback (`execNativeFull`).
+  multi-iteration benchmarks (only the regions selected by a `dirtyMask`), plus full writable
+  guest-memory readback (`execNativeFull`).
+- Persistent `NativeArena`: install once, execute many times; slots are generation-checked handles
+  and a full arena is an explicit error, never a silent wrap.
+- Every `Nat` entry offset / iteration count is range-checked in Lean before `UInt64` narrowing.
 -/
 
 namespace Trjitt.NativeExec
@@ -35,6 +39,19 @@ def hostArch : IO HostArch := do
 
 /-- Compile-time C `sizeof(LeanSvmJitContext)` (`0xCC0` = 3264 bytes). -/
 def leanSvmCtxSize : IO UInt64 := rawLeanSvmCtxSize
+
+/-- Checked `Nat → UInt64` entry-offset conversion: rejects `entryOff ≥ codeSize` in Lean BEFORE
+narrowing, so an out-of-range offset (e.g. `2^64`) can never truncate to a valid in-bounds offset. -/
+private def checkedEntryOff (fn : String) (entryOff codeSize : Nat) : IO UInt64 := do
+  if entryOff ≥ codeSize then
+    throw <| IO.userError s!"{fn}: entryOff {entryOff} out of bounds for {codeSize}-byte code buffer"
+  pure entryOff.toUInt64
+
+/-- Checked `Nat → UInt64` iteration-count conversion (no silent `mod 2^64` truncation). -/
+private def checkedIters (fn : String) (iters : Nat) : IO UInt64 := do
+  if iters ≥ UInt64.size then
+    throw <| IO.userError s!"{fn}: iters {iters} exceeds UInt64 range"
+  pure iters.toUInt64
 
 @[extern "trjitt_exec_native"]
 private opaque rawExecNative
@@ -88,6 +105,7 @@ private opaque rawExecNativeSvm
     (heap : @& ByteArray)
     (input : @& ByteArray)
     (enableSyscalls : UInt8)
+    (dirtyMask : UInt32)
     (iters : UInt64) :
     IO (UInt32 × (Array UInt64 × (UInt64 × UInt64)))
 
@@ -133,7 +151,8 @@ def execNative
     (input : ByteArray := ByteArray.empty)
     (iters : Nat := 1) : IO NativeRunResult := do
   let (ec, (rs, (cuBits, ns))) ←
-    rawExecNative code entryOff.toUInt64 initRegs initCu.toUInt64 rodata stack heap input iters.toUInt64
+    rawExecNative code (← checkedEntryOff "execNative" entryOff code.size) initRegs initCu.toUInt64
+      rodata stack heap input (← checkedIters "execNative" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -155,8 +174,8 @@ def execNativeMasked
     (dirtyMask : UInt32 := 7)
     (iters : Nat := 1) : IO NativeRunResult := do
   let (ec, (rs, (cuBits, ns))) ←
-    rawExecNativeMasked code entryOff.toUInt64 initRegs initCu.toUInt64
-      rodata stack heap input dirtyMask iters.toUInt64
+    rawExecNativeMasked code (← checkedEntryOff "execNativeMasked" entryOff code.size) initRegs initCu.toUInt64
+      rodata stack heap input dirtyMask (← checkedIters "execNativeMasked" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -175,7 +194,8 @@ def execNativeFull
     (input : ByteArray := ByteArray.empty)
     (iters : Nat := 1) : IO NativeFullRunResult := do
   let (ec, (rs, (cuBits, (ns, (stOut, (hpOut, inOut)))))) ←
-    rawExecNativeFull code entryOff.toUInt64 initRegs initCu.toUInt64 rodata stack heap input iters.toUInt64
+    rawExecNativeFull code (← checkedEntryOff "execNativeFull" entryOff code.size) initRegs initCu.toUInt64
+      rodata stack heap input (← checkedIters "execNativeFull" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -186,7 +206,9 @@ def execNativeFull
     input := inOut
   }
 
-/-- Execute native code with exact `.rodata` virtual base and optional Solana built-in syscall trampoline. -/
+/-- Execute native code with exact `.rodata` virtual base and optional Solana built-in syscall trampoline.
+    `dirtyMask` selects the guest regions reset between iterations (bit 0 = stack, bit 1 = heap,
+    bit 2 = input; default `7` resets all — pass a smaller mask only for provably read-only regions). -/
 def execNativeSvm
     (code : ByteArray)
     (entryOff : Nat := 0)
@@ -198,10 +220,12 @@ def execNativeSvm
     (heap : ByteArray := ByteArray.empty)
     (input : ByteArray := ByteArray.empty)
     (enableSyscalls : Bool := true)
-    (iters : Nat := 1) : IO NativeRunResult := do
+    (iters : Nat := 1)
+    (dirtyMask : UInt32 := 7) : IO NativeRunResult := do
   let (ec, (rs, (cuBits, ns))) ←
-    rawExecNativeSvm code entryOff.toUInt64 initRegs initCu.toUInt64
-      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) iters.toUInt64
+    rawExecNativeSvm code (← checkedEntryOff "execNativeSvm" entryOff code.size) initRegs initCu.toUInt64
+      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) dirtyMask
+      (← checkedIters "execNativeSvm" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -224,8 +248,9 @@ def execNativeSvmFull
     (enableSyscalls : Bool := true)
     (iters : Nat := 1) : IO NativeFullRunResult := do
   let (ec, (rs, (cuBits, (ns, (stOut, (hpOut, inOut)))))) ←
-    rawExecNativeSvmFull code entryOff.toUInt64 initRegs initCu.toUInt64
-      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) iters.toUInt64
+    rawExecNativeSvmFull code (← checkedEntryOff "execNativeSvmFull" entryOff code.size) initRegs initCu.toUInt64
+      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0)
+      (← checkedIters "execNativeSvmFull" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -242,16 +267,29 @@ private opaque NativeArenaPointed : NonemptyType
 
 /-- Persistent W^X code arena + contiguous LA48-verified guest memory slab backed by a C finalizer.
     Allows compiling once via `Arena.installCode` and executing arbitrarily many transactions via
-    `Arena.execSlot` with `0` `mmap`s, `0` `mprotect`s, `0` I-cache flushes, and `0` `malloc`/`free`s. -/
+    `Arena.execSlot` with `0` `mmap`s, `0` `mprotect`s, `0` I-cache flushes, and `0` `malloc`/`free`s.
+    The C side serializes all operations on one arena with a mutex. -/
 def NativeArena : Type := NativeArenaPointed.type
 
 instance : Nonempty NativeArena := NativeArenaPointed.property
+
+/-- An installed code slot: the opaque C slot-table handle (`generation << 32 | index`) plus the
+    exact installed code length. The C side rejects handles never issued or invalidated by
+    `Arena.reset`; `codeSize` lets Lean reject out-of-range `entryOff`s before `UInt64` narrowing. -/
+structure ArenaSlot where
+  handle   : UInt64
+  codeSize : Nat
+  deriving Repr, BEq
 
 structure ArenaStats where
   codeUsedBytes : UInt64
   codeCapBytes  : UInt64
   installCount  : UInt64
   execCount     : UInt64
+  /-- Live slots installed in the current generation. -/
+  slotCount     : UInt64
+  /-- Current slot generation (bumped by every `Arena.reset`). -/
+  generation    : UInt64
   deriving Repr
 
 @[extern "trjitt_arena_create"]
@@ -272,12 +310,12 @@ private opaque rawArenaReset
 
 @[extern "trjitt_arena_stats"]
 private opaque rawArenaStats
-    (arena : @& NativeArena) : IO (UInt64 × (UInt64 × (UInt64 × UInt64)))
+    (arena : @& NativeArena) : IO (UInt64 × (UInt64 × (UInt64 × (UInt64 × (UInt64 × UInt64)))))
 
 @[extern "trjitt_arena_exec_slot"]
 private opaque rawArenaExecSlot
     (arena : @& NativeArena)
-    (slotOff : UInt64)
+    (slotHandle : UInt64)
     (entryOff : UInt64)
     (initRegs : @& Array UInt64)
     (initCuBits : UInt64)
@@ -291,7 +329,7 @@ private opaque rawArenaExecSlot
 @[extern "trjitt_arena_exec_slot_masked"]
 private opaque rawArenaExecSlotMasked
     (arena : @& NativeArena)
-    (slotOff : UInt64)
+    (slotHandle : UInt64)
     (entryOff : UInt64)
     (initRegs : @& Array UInt64)
     (initCuBits : UInt64)
@@ -306,7 +344,7 @@ private opaque rawArenaExecSlotMasked
 @[extern "trjitt_arena_exec_slot_full"]
 private opaque rawArenaExecSlotFull
     (arena : @& NativeArena)
-    (slotOff : UInt64)
+    (slotHandle : UInt64)
     (entryOff : UInt64)
     (initRegs : @& Array UInt64)
     (initCuBits : UInt64)
@@ -320,7 +358,7 @@ private opaque rawArenaExecSlotFull
 @[extern "trjitt_arena_exec_slot_svm"]
 private opaque rawArenaExecSlotSvm
     (arena : @& NativeArena)
-    (slotOff : UInt64)
+    (slotHandle : UInt64)
     (entryOff : UInt64)
     (initRegs : @& Array UInt64)
     (initCuBits : UInt64)
@@ -330,13 +368,14 @@ private opaque rawArenaExecSlotSvm
     (heap : @& ByteArray)
     (input : @& ByteArray)
     (enableSyscalls : UInt8)
+    (dirtyMask : UInt32)
     (iters : UInt64) :
     IO (UInt32 × (Array UInt64 × (UInt64 × UInt64)))
 
 @[extern "trjitt_arena_exec_slot_svm_full"]
 private opaque rawArenaExecSlotSvmFull
     (arena : @& NativeArena)
-    (slotOff : UInt64)
+    (slotHandle : UInt64)
     (entryOff : UInt64)
     (initRegs : @& Array UInt64)
     (initCuBits : UInt64)
@@ -357,28 +396,36 @@ def create
     (codeCapBytes  : Nat := 1024 * 1024)
     (stackCapBytes : Nat := 65536)
     (heapCapBytes  : Nat := 65536)
-    (inputCapBytes : Nat := 65536) : IO NativeArena :=
+    (inputCapBytes : Nat := 65536) : IO NativeArena := do
+  for (label, n) in [("codeCapBytes", codeCapBytes), ("stackCapBytes", stackCapBytes),
+                     ("heapCapBytes", heapCapBytes), ("inputCapBytes", inputCapBytes)] do
+    if n ≥ UInt64.size then
+      throw <| IO.userError s!"Arena.create: {label} {n} exceeds UInt64 range"
   rawArenaCreate codeCapBytes.toUInt64 stackCapBytes.toUInt64 heapCapBytes.toUInt64 inputCapBytes.toUInt64
 
-/-- Bump-allocate a 16-byte-aligned code slot (wrapping cleanly to `0` if full), publish `code`
-    under strict W^X + I-cache synchronization, and return `slotOff`. -/
-def installCode (arena : NativeArena) (code : @& ByteArray) : IO UInt64 :=
-  rawArenaInstallCode arena code
+/-- Bump-allocate a 16-byte-aligned code slot, publish `code` under strict W^X + I-cache
+    synchronization, and return its slot. Fails with an explicit out-of-capacity error when the
+    arena is full (it never wraps over live slots); `reset` reclaims the arena. -/
+def installCode (arena : NativeArena) (code : @& ByteArray) : IO ArenaSlot := do
+  let handle ← rawArenaInstallCode arena code
+  pure { handle, codeSize := code.size }
 
-/-- Reset the arena code bump cursor to `0`. -/
+/-- Reclaim the whole code arena: rewinds the bump cursor and bumps the slot generation, so every
+    previously returned `ArenaSlot` is rejected by `execSlot*` from now on. -/
 def reset (arena : NativeArena) : IO Unit :=
   rawArenaReset arena
 
-/-- Read current arena telemetry (`codeUsedBytes`, `codeCapBytes`, `installCount`, `execCount`). -/
+/-- Read current arena telemetry. -/
 def stats (arena : NativeArena) : IO ArenaStats := do
-  let (used, (cap, (insts, execs))) ← rawArenaStats arena
-  pure { codeUsedBytes := used, codeCapBytes := cap, installCount := insts, execCount := execs }
+  let (used, (cap, (insts, (execs, (slots, gen))))) ← rawArenaStats arena
+  pure { codeUsedBytes := used, codeCapBytes := cap, installCount := insts, execCount := execs,
+         slotCount := slots, generation := gen }
 
-/-- Execute pre-installed native code at `slotOff + entryOff` with ZERO `mmap`s, ZERO `mprotect`s,
-    ZERO I-cache flushes, and ZERO `malloc`/`free` calls. -/
+/-- Execute pre-installed native code at `slot + entryOff` with ZERO `mmap`s, ZERO `mprotect`s,
+    ZERO I-cache flushes, and ZERO `malloc`/`free` calls (all guest regions reset per iteration). -/
 def execSlot
     (arena : NativeArena)
-    (slotOff : UInt64)
+    (slot : ArenaSlot)
     (entryOff : Nat := 0)
     (initRegs : Array UInt64 := Array.replicate 11 0)
     (initCu : Int64 := 10000)
@@ -388,7 +435,8 @@ def execSlot
     (input : ByteArray := ByteArray.empty)
     (iters : Nat := 1) : IO NativeRunResult := do
   let (ec, (rs, (cuBits, ns))) ←
-    rawArenaExecSlot arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64 rodata stack heap input iters.toUInt64
+    rawArenaExecSlot arena slot.handle (← checkedEntryOff "Arena.execSlot" entryOff slot.codeSize)
+      initRegs initCu.toUInt64 rodata stack heap input (← checkedIters "Arena.execSlot" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -396,11 +444,11 @@ def execSlot
     elapsedNs := ns
   }
 
-/-- Execute pre-installed native code at `slotOff + entryOff`, resetting only guest regions
+/-- Execute pre-installed native code at `slot + entryOff`, resetting only guest regions
     selected by `dirtyMask` (bit 0 = stack, bit 1 = heap, bit 2 = input; default `7`). -/
 def execSlotMasked
     (arena : NativeArena)
-    (slotOff : UInt64)
+    (slot : ArenaSlot)
     (entryOff : Nat := 0)
     (initRegs : Array UInt64 := Array.replicate 11 0)
     (initCu : Int64 := 10000)
@@ -411,8 +459,8 @@ def execSlotMasked
     (dirtyMask : UInt32 := 7)
     (iters : Nat := 1) : IO NativeRunResult := do
   let (ec, (rs, (cuBits, ns))) ←
-    rawArenaExecSlotMasked arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64
-      rodata stack heap input dirtyMask iters.toUInt64
+    rawArenaExecSlotMasked arena slot.handle (← checkedEntryOff "Arena.execSlotMasked" entryOff slot.codeSize)
+      initRegs initCu.toUInt64 rodata stack heap input dirtyMask (← checkedIters "Arena.execSlotMasked" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -420,11 +468,11 @@ def execSlotMasked
     elapsedNs := ns
   }
 
-/-- Execute pre-installed native code at `slotOff + entryOff` with full writable guest-memory
+/-- Execute pre-installed native code at `slot + entryOff` with full writable guest-memory
     readback (`stack`, `heap`, `input`) and ZERO per-transaction `mmap`/`malloc` overhead. -/
 def execSlotFull
     (arena : NativeArena)
-    (slotOff : UInt64)
+    (slot : ArenaSlot)
     (entryOff : Nat := 0)
     (initRegs : Array UInt64 := Array.replicate 11 0)
     (initCu : Int64 := 10000)
@@ -434,7 +482,8 @@ def execSlotFull
     (input : ByteArray := ByteArray.empty)
     (iters : Nat := 1) : IO NativeFullRunResult := do
   let (ec, (rs, (cuBits, (ns, (stOut, (hpOut, inOut)))))) ←
-    rawArenaExecSlotFull arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64 rodata stack heap input iters.toUInt64
+    rawArenaExecSlotFull arena slot.handle (← checkedEntryOff "Arena.execSlotFull" entryOff slot.codeSize)
+      initRegs initCu.toUInt64 rodata stack heap input (← checkedIters "Arena.execSlotFull" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -445,11 +494,11 @@ def execSlotFull
     input := inOut
   }
 
-/-- Execute pre-installed native code in the persistent arena with exact `.rodata` virtual base
-    and optional built-in Solana syscall trampoline. -/
+/-- Execute pre-installed native code in the persistent arena with exact `.rodata` virtual base,
+    optional built-in Solana syscall trampoline, and per-iteration resets selected by `dirtyMask`. -/
 def execSlotSvm
     (arena : NativeArena)
-    (slotOff : UInt64)
+    (slot : ArenaSlot)
     (entryOff : Nat := 0)
     (initRegs : Array UInt64 := Array.replicate 11 0)
     (initCu : Int64 := 10000)
@@ -459,10 +508,12 @@ def execSlotSvm
     (heap : ByteArray := ByteArray.empty)
     (input : ByteArray := ByteArray.empty)
     (enableSyscalls : Bool := true)
-    (iters : Nat := 1) : IO NativeRunResult := do
+    (iters : Nat := 1)
+    (dirtyMask : UInt32 := 7) : IO NativeRunResult := do
   let (ec, (rs, (cuBits, ns))) ←
-    rawArenaExecSlotSvm arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64
-      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) iters.toUInt64
+    rawArenaExecSlotSvm arena slot.handle (← checkedEntryOff "Arena.execSlotSvm" entryOff slot.codeSize)
+      initRegs initCu.toUInt64 rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0)
+      dirtyMask (← checkedIters "Arena.execSlotSvm" iters)
   pure {
     exitCode := ec
     regs := rs
@@ -474,7 +525,7 @@ def execSlotSvm
     optional built-in Solana syscall trampoline, and full writable guest-memory readback. -/
 def execSlotSvmFull
     (arena : NativeArena)
-    (slotOff : UInt64)
+    (slot : ArenaSlot)
     (entryOff : Nat := 0)
     (initRegs : Array UInt64 := Array.replicate 11 0)
     (initCu : Int64 := 10000)
@@ -486,8 +537,9 @@ def execSlotSvmFull
     (enableSyscalls : Bool := true)
     (iters : Nat := 1) : IO NativeFullRunResult := do
   let (ec, (rs, (cuBits, (ns, (stOut, (hpOut, inOut)))))) ←
-    rawArenaExecSlotSvmFull arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64
-      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) iters.toUInt64
+    rawArenaExecSlotSvmFull arena slot.handle (← checkedEntryOff "Arena.execSlotSvmFull" entryOff slot.codeSize)
+      initRegs initCu.toUInt64 rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0)
+      (← checkedIters "Arena.execSlotSvmFull" iters)
   pure {
     exitCode := ec
     regs := rs

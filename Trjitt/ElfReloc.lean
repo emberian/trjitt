@@ -837,6 +837,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
     throw "invalid program header table"
   let mut text : ByteArray := ByteArray.empty
   let mut textVaddr : UInt64 := 0x100000000
+  let mut textPVaddr : UInt64 := 0
   let mut textFileOff : Nat := 0
   let mut rodata : ByteArray := ByteArray.empty
   let mut rodataVaddr : UInt64 := if isStrictV3 then 0 else 0x100000000
@@ -856,6 +857,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
         text := slice
         textFileOff := pOffset
         textVaddr := if pVaddr < 0x100000000 then pVaddr + 0x100000000 else pVaddr
+        textPVaddr := pVaddr
         foundText := true
       else if (pFlags &&& 4) != 0 then -- PF_R (rodata)
         rodata := slice
@@ -917,11 +919,21 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
               | _, _ => throw "R_BPF_64_32 without DT_SYMTAB/DT_STRTAB"
     | none => pure ()
 
-  let entryOff : UInt64 :=
-    if eEntry ≥ textVaddr then eEntry - textVaddr
-    else if eEntry + 0x100000000 ≥ textVaddr then (eEntry + 0x100000000) - textVaddr
-    else 0
-  if entryOff.toNat % 8 != 0 || entryOff.toNat ≥ text.size then
+  let hex (n : Nat) : String := "0x" ++ String.ofList (Nat.toDigits 16 n)
+  -- SIMD-0189 strict v3: the executable segment is loaded at exactly `0x1_0000_0000` and `e_entry`
+  -- is an absolute vaddr inside it. Section-less legacy v0..v2 images may instead carry an
+  -- unrebased `e_entry` (`+ 0x1_0000_0000`). Any other `e_entry` is an explicit error, never PC 0.
+  if isStrictV3 && textPVaddr != 0x100000000 then
+    throw s!"invalid v3 executable PT_LOAD p_vaddr {hex textPVaddr.toNat} (must be 0x100000000)"
+  let textStart := textVaddr.toNat
+  let entryNat := eEntry.toNat
+  let entryOff? : Option Nat :=
+    if entryNat ≥ textStart then some (entryNat - textStart)
+    else if !isStrictV3 && entryNat + 0x100000000 ≥ textStart then some (entryNat + 0x100000000 - textStart)
+    else none
+  let some entryOff := entryOff?
+    | throw s!"invalid e_entry {hex entryNat}: below executable segment vaddr {hex textStart}"
+  if entryOff % 8 != 0 || entryOff ≥ text.size then
     throw "entry point out of .text bounds"
   return {
     eFlags
@@ -929,7 +941,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
     rodataVaddr
     text
     textVaddr
-    entryPc := entryOff.toNat / 8
+    entryPc := entryOff / 8
     relocCount := appliedCount
   }
 

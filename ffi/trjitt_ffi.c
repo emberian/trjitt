@@ -1,4 +1,6 @@
 #include <lean/lean.h>
+#include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,7 +11,6 @@
 
 #if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
-#include <pthread.h>
 #endif
 
 /*
@@ -23,25 +24,31 @@
  * Shared ABI context passed in x0 (AArch64) / rdi (SysV x86-64) to Lean-emitted
  * native machine code: `void (*jit_entry)(TrjittNativeCtx *ctx)`.
  *
- * Byte offsets:
- *   +0    : uint64_t regs[11]     (88 bytes: r0..r10 at +0..+80)
- *   +88   : int64_t  cu           (remaining compute units)
- *   +96   : uint32_t exit_code    (matches Trjitt.Sbpf.ExitCode.toUInt32)
- *   +100  : uint32_t _pad
- *   +104  : uint8_t *rodata_ptr
- *   +112  : uint64_t rodata_len
- *   +120  : uint8_t *stack_ptr
- *   +128  : uint64_t stack_len
- *   +136  : uint8_t *heap_ptr
- *   +144  : uint64_t heap_len
- *   +152  : uint8_t *input_ptr
- *   +160  : uint64_t input_len
+ * Byte offsets (prefix +0..+103 matches `LeanSvmJitContext` 1:1):
+ *   +0    (0x00) : uint64_t regs[11]     (88 bytes: r0..r10 at +0..+80)
+ *   +88   (0x58) : int64_t  cu           (remaining compute units)
+ *   +96   (0x60) : uint32_t exit_code    (matches Trjitt.Sbpf.ExitCode.toUInt32)
+ *   +100  (0x64) : uint32_t syscall_id   (Murmur3-32 static syscall hash)
+ *   +104  (0x68) : uint8_t *rodata_ptr
+ *   +112  (0x70) : uint64_t rodata_len
+ *   +120  (0x78) : uint8_t *stack_ptr
+ *   +128  (0x80) : uint64_t stack_len
+ *   +136  (0x88) : uint8_t *heap_ptr
+ *   +144  (0x90) : uint64_t heap_len
+ *   +152  (0x98) : uint8_t *input_ptr
+ *   +160  (0xA0) : uint64_t input_len
+ *   +168  (0xA8) : uint64_t rodata_vaddr (0x100000000 + offset for v0..v2; 0 for v3)
+ *   +176  (0xB0) : int64_t (*syscall_trampoline)(struct TrjittNativeCtx *)
+ *   +184  (0xB8) : void    *user_data    (optional host callback / LeanSvmJitContext*)
  */
-typedef struct {
+typedef struct TrjittNativeCtx TrjittNativeCtx;
+typedef int64_t (*trjitt_syscall_cb_t)(TrjittNativeCtx *);
+
+struct TrjittNativeCtx {
     uint64_t regs[11];
     int64_t  cu;
     uint32_t exit_code;
-    uint32_t _pad;
+    uint32_t syscall_id;
     uint8_t *rodata_ptr;
     uint64_t rodata_len;
     uint8_t *stack_ptr;
@@ -50,9 +57,365 @@ typedef struct {
     uint64_t heap_len;
     uint8_t *input_ptr;
     uint64_t input_len;
-} TrjittNativeCtx;
+    uint64_t rodata_vaddr;
+    trjitt_syscall_cb_t syscall_trampoline;
+    void    *user_data;
+};
 
+_Static_assert(offsetof(TrjittNativeCtx, regs) == 0x00, "TrjittNativeCtx.regs offset");
+_Static_assert(offsetof(TrjittNativeCtx, cu) == 0x58, "TrjittNativeCtx.cu offset");
+_Static_assert(offsetof(TrjittNativeCtx, exit_code) == 0x60, "TrjittNativeCtx.exit_code offset");
+_Static_assert(offsetof(TrjittNativeCtx, syscall_id) == 0x64, "TrjittNativeCtx.syscall_id offset");
+_Static_assert(offsetof(TrjittNativeCtx, rodata_ptr) == 0x68, "TrjittNativeCtx.rodata_ptr offset");
+_Static_assert(offsetof(TrjittNativeCtx, input_len) == 0xA0, "TrjittNativeCtx.input_len offset");
+_Static_assert(offsetof(TrjittNativeCtx, rodata_vaddr) == 0xA8, "TrjittNativeCtx.rodata_vaddr offset");
+_Static_assert(offsetof(TrjittNativeCtx, syscall_trampoline) == 0xB0, "TrjittNativeCtx.syscall_trampoline offset");
+_Static_assert(offsetof(TrjittNativeCtx, user_data) == 0xB8, "TrjittNativeCtx.user_data offset");
+_Static_assert(sizeof(TrjittNativeCtx) == 0xC0, "TrjittNativeCtx size == 192");
+
+/*
+ * ABI-locked `LeanSvmJitContext` (`0xCC0` = 3264 bytes) matching `lean_svm_jit.h` byte-for-byte.
+ */
+typedef struct LeanSvmJitContext {
+    uint64_t regs[11];            /* 0x00: sBPF r0..r10 */
+    uint64_t cu_remaining;        /* 0x58: compute units remaining */
+    uint32_t exit_code;           /* 0x60: LEAN_SVM_EXIT_* */
+    uint32_t syscall_id;          /* 0x64: Murmur3-32 static syscall hash */
+    uint64_t next_pc;             /* 0x68: next sBPF PC (slot index) */
+    uint64_t call_depth;          /* 0x70: active call frames (0..64) */
+    uint64_t rodata_ptr;          /* 0x78: host pointer to guest .rodata (read-only) */
+    uint64_t rodata_len;          /* 0x80: length of guest .rodata */
+    uint64_t stack_ptr;           /* 0x88: host pointer to guest stack (RW) */
+    uint64_t stack_len;           /* 0x90: length of guest stack */
+    uint64_t heap_ptr;            /* 0x98: host pointer to guest heap (RW) */
+    uint64_t heap_len;            /* 0xA0: length of guest heap */
+    uint64_t input_ptr;           /* 0xA8: host pointer to guest input (RW) */
+    uint64_t input_len;           /* 0xB0: length of guest input */
+    uint64_t syscall_trampoline;  /* 0xB8: optional `int64_t (*cb)(LeanSvmJitContext*)` */
+    uint64_t call_frames[64][6];  /* 0xC0: shadow stack (r6..r10, return_pc) */
+} LeanSvmJitContext;
+
+_Static_assert(offsetof(LeanSvmJitContext, regs) == 0x00, "LeanSvmJitContext.regs offset");
+_Static_assert(offsetof(LeanSvmJitContext, cu_remaining) == 0x58, "LeanSvmJitContext.cu_remaining offset");
+_Static_assert(offsetof(LeanSvmJitContext, exit_code) == 0x60, "LeanSvmJitContext.exit_code offset");
+_Static_assert(offsetof(LeanSvmJitContext, syscall_id) == 0x64, "LeanSvmJitContext.syscall_id offset");
+_Static_assert(offsetof(LeanSvmJitContext, rodata_ptr) == 0x78, "LeanSvmJitContext.rodata_ptr offset");
+_Static_assert(offsetof(LeanSvmJitContext, syscall_trampoline) == 0xB8, "LeanSvmJitContext.syscall_trampoline offset");
+_Static_assert(offsetof(LeanSvmJitContext, call_frames) == 0xC0, "LeanSvmJitContext.call_frames offset");
+_Static_assert(sizeof(LeanSvmJitContext) == 0xCC0, "LeanSvmJitContext size == 0xCC0 (3264 bytes)");
+
+typedef int64_t (*lean_svm_syscall_cb_t)(LeanSvmJitContext *);
 typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
+
+/* Exit code constants matching Trjitt.Sbpf.ExitCode.toUInt32 */
+#define TRJITT_EXIT_OK              0U
+#define TRJITT_EXIT_OOC             1U
+#define TRJITT_EXIT_DIV_ZERO        2U
+#define TRJITT_EXIT_ACCESS_VIOL     3U
+#define TRJITT_EXIT_CALL_DEPTH      4U
+#define TRJITT_EXIT_INVALID_CALL    5U
+#define TRJITT_EXIT_OVERRUN         6U
+#define TRJITT_EXIT_SYSCALL_ABORT   7U
+
+/* Canonical Solana Murmur3-32 syscall hashes (match Trjitt.SvmSyscalls) */
+#define TRJITT_SYS_ABORT                 0xb6fc1a11U
+#define TRJITT_SYS_SOL_PANIC             0x686093bbU
+#define TRJITT_SYS_SOL_LOG               0x207559bdU
+#define TRJITT_SYS_SOL_LOG_64            0x5c2a3178U
+#define TRJITT_SYS_SOL_LOG_COMPUTE_UNITS 0x52ba5096U
+#define TRJITT_SYS_SOL_MEMCPY            0x717cc4a3U
+#define TRJITT_SYS_SOL_MEMMOVE           0x434371f8U
+#define TRJITT_SYS_SOL_MEMSET            0x3770fb22U
+#define TRJITT_SYS_SOL_MEMCMP            0x5fdcde31U
+
+#define TRJITT_MM_RODATA_DEFAULT 0x100000000ULL
+#define TRJITT_MM_STACK_START    0x200000000ULL
+#define TRJITT_MM_HEAP_START     0x300000000ULL
+#define TRJITT_MM_INPUT_START    0x400000000ULL
+
+static inline uint64_t trjitt_abs_diff_u64(uint64_t a, uint64_t b) {
+    return (a >= b) ? (a - b) : (b - a);
+}
+
+static inline uint64_t trjitt_mem_op_cu_cost(uint64_t len) {
+    uint64_t scaled = len / 250ULL;
+    return (scaled >= 10ULL) ? scaled : 10ULL;
+}
+
+static inline int trjitt_consume_cu(TrjittNativeCtx *ctx, uint64_t cost) {
+    if (ctx->cu < 0 || cost > (uint64_t)ctx->cu) {
+        ctx->cu = -1;
+        ctx->exit_code = TRJITT_EXIT_OOC;
+        return 0;
+    }
+    ctx->cu = (int64_t)((uint64_t)ctx->cu - cost);
+    return 1;
+}
+
+static inline int trjitt_translate_region_slice(
+    uint64_t base_vaddr,
+    uint8_t *host_ptr,
+    uint64_t region_len,
+    uint64_t vaddr,
+    uint64_t len,
+    uint8_t **out_ptr
+) {
+    if (vaddr < base_vaddr) return 0;
+    uint64_t off = vaddr - base_vaddr;
+    if (off > region_len || len > region_len - off) return 0;
+    if (len > 0 && host_ptr == NULL) return 0;
+    *out_ptr = host_ptr + off;
+    return 1;
+}
+
+/* Priority order matches Trjitt.SvmSyscalls.readGuestSlice: stack -> input -> heap -> rodata. */
+static inline int trjitt_translate_read(
+    const TrjittNativeCtx *ctx,
+    uint64_t vaddr,
+    uint64_t len,
+    const uint8_t **out_ptr
+) {
+    uint8_t *p = NULL;
+    if (trjitt_translate_region_slice(TRJITT_MM_STACK_START, ctx->stack_ptr, ctx->stack_len, vaddr, len, &p) ||
+        trjitt_translate_region_slice(TRJITT_MM_INPUT_START, ctx->input_ptr, ctx->input_len, vaddr, len, &p) ||
+        trjitt_translate_region_slice(TRJITT_MM_HEAP_START,  ctx->heap_ptr,  ctx->heap_len,  vaddr, len, &p) ||
+        trjitt_translate_region_slice(ctx->rodata_vaddr,     ctx->rodata_ptr, ctx->rodata_len, vaddr, len, &p)) {
+        *out_ptr = p;
+        return 1;
+    }
+    return 0;
+}
+
+/* Priority order matches Trjitt.SvmSyscalls.writeGuestSlice: stack -> input -> heap (rodata forbidden). */
+static inline int trjitt_translate_write(
+    const TrjittNativeCtx *ctx,
+    uint64_t vaddr,
+    uint64_t len,
+    uint8_t **out_ptr
+) {
+    uint8_t *p = NULL;
+    if (trjitt_translate_region_slice(TRJITT_MM_STACK_START, ctx->stack_ptr, ctx->stack_len, vaddr, len, &p) ||
+        trjitt_translate_region_slice(TRJITT_MM_INPUT_START, ctx->input_ptr, ctx->input_len, vaddr, len, &p) ||
+        trjitt_translate_region_slice(TRJITT_MM_HEAP_START,  ctx->heap_ptr,  ctx->heap_len,  vaddr, len, &p)) {
+        *out_ptr = p;
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * Native Solana built-in syscall trampoline matching `Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler`
+ * bit-for-bit across registers, CU accounting, overlap enforcement, exit codes, and guest memory.
+ */
+static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
+    uint32_t hash = ctx->syscall_id;
+    uint64_t r1 = ctx->regs[1];
+    uint64_t r2 = ctx->regs[2];
+    uint64_t r3 = ctx->regs[3];
+    uint64_t r4 = ctx->regs[4];
+
+    switch (hash) {
+    case TRJITT_SYS_ABORT:
+        ctx->exit_code = TRJITT_EXIT_SYSCALL_ABORT;
+        return (int64_t)TRJITT_EXIT_SYSCALL_ABORT;
+
+    case TRJITT_SYS_SOL_PANIC:
+        if (!trjitt_consume_cu(ctx, r2)) return (int64_t)TRJITT_EXIT_OOC;
+        ctx->exit_code = TRJITT_EXIT_SYSCALL_ABORT;
+        return (int64_t)TRJITT_EXIT_SYSCALL_ABORT;
+
+    case TRJITT_SYS_SOL_LOG: {
+        uint64_t cost = (r2 >= 100ULL) ? r2 : 100ULL;
+        if (!trjitt_consume_cu(ctx, cost)) return (int64_t)TRJITT_EXIT_OOC;
+        if (r2 > 0) {
+            const uint8_t *msg_ptr = NULL;
+            if (!trjitt_translate_read(ctx, r1, r2, &msg_ptr)) {
+                ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+                return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+            }
+        }
+        ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+
+    case TRJITT_SYS_SOL_LOG_64:
+    case TRJITT_SYS_SOL_LOG_COMPUTE_UNITS:
+        if (!trjitt_consume_cu(ctx, 100ULL)) return (int64_t)TRJITT_EXIT_OOC;
+        ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+
+    case TRJITT_SYS_SOL_MEMCPY: {
+        if (!trjitt_consume_cu(ctx, trjitt_mem_op_cu_cost(r3))) return (int64_t)TRJITT_EXIT_OOC;
+        if (r3 > 0 && trjitt_abs_diff_u64(r1, r2) < r3) {
+            ctx->exit_code = TRJITT_EXIT_SYSCALL_ABORT;
+            return (int64_t)TRJITT_EXIT_SYSCALL_ABORT;
+        }
+        if (r3 > 0) {
+            const uint8_t *src = NULL;
+            uint8_t *dst = NULL;
+            if (!trjitt_translate_read(ctx, r2, r3, &src) ||
+                !trjitt_translate_write(ctx, r1, r3, &dst)) {
+                ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+                return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+            }
+            memcpy(dst, src, (size_t)r3);
+        }
+        ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+
+    case TRJITT_SYS_SOL_MEMMOVE: {
+        if (!trjitt_consume_cu(ctx, trjitt_mem_op_cu_cost(r3))) return (int64_t)TRJITT_EXIT_OOC;
+        if (r3 > 0) {
+            const uint8_t *src = NULL;
+            uint8_t *dst = NULL;
+            if (!trjitt_translate_read(ctx, r2, r3, &src) ||
+                !trjitt_translate_write(ctx, r1, r3, &dst)) {
+                ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+                return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+            }
+            memmove(dst, src, (size_t)r3);
+        }
+        ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+
+    case TRJITT_SYS_SOL_MEMSET: {
+        if (!trjitt_consume_cu(ctx, trjitt_mem_op_cu_cost(r3))) return (int64_t)TRJITT_EXIT_OOC;
+        if (r3 > 0) {
+            uint8_t *dst = NULL;
+            if (!trjitt_translate_write(ctx, r1, r3, &dst)) {
+                ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+                return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+            }
+            memset(dst, (int)(uint8_t)(r2 & 0xFFULL), (size_t)r3);
+        }
+        ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+
+    case TRJITT_SYS_SOL_MEMCMP: {
+        if (!trjitt_consume_cu(ctx, trjitt_mem_op_cu_cost(r3))) return (int64_t)TRJITT_EXIT_OOC;
+        const uint8_t *p1 = NULL;
+        const uint8_t *p2 = NULL;
+        if (r3 > 0) {
+            if (!trjitt_translate_read(ctx, r1, r3, &p1) ||
+                !trjitt_translate_read(ctx, r2, r3, &p2)) {
+                ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+                return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+            }
+        }
+        uint8_t *out_res = NULL;
+        if (!trjitt_translate_write(ctx, r4, 4ULL, &out_res)) {
+            ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL;
+            return (int64_t)TRJITT_EXIT_ACCESS_VIOL;
+        }
+        int32_t diff = 0;
+        for (uint64_t i = 0; i < r3; i++) {
+            if (p1[i] != p2[i]) {
+                diff = (int32_t)p1[i] - (int32_t)p2[i];
+                break;
+            }
+        }
+        uint32_t diff_le = (uint32_t)diff;
+        out_res[0] = (uint8_t)(diff_le & 0xFFU);
+        out_res[1] = (uint8_t)((diff_le >> 8) & 0xFFU);
+        out_res[2] = (uint8_t)((diff_le >> 16) & 0xFFU);
+        out_res[3] = (uint8_t)((diff_le >> 24) & 0xFFU);
+        ctx->regs[0] = 0;
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+
+    default:
+        ctx->exit_code = TRJITT_EXIT_SYSCALL_ABORT;
+        return (int64_t)TRJITT_EXIT_SYSCALL_ABORT;
+    }
+}
+
+/*
+ * Bidirectional `LeanSvmJitContext` (0xCC0) <-> `TrjittNativeCtx` (0xC0) C-ABI bridge.
+ * Enables drop-in execution with `lean_svm_jit.h` callers and external syscall callbacks.
+ */
+static int64_t trjitt_lean_svm_cb_adapter(TrjittNativeCtx *ctx) {
+    LeanSvmJitContext *svm = (LeanSvmJitContext *)ctx->user_data;
+    if (!svm || svm->syscall_trampoline == 0) {
+        return trjitt_solana_builtin_trampoline(ctx);
+    }
+    memcpy(svm->regs, ctx->regs, sizeof(ctx->regs));
+    svm->cu_remaining = (uint64_t)ctx->cu;
+    svm->exit_code = 0;
+    svm->syscall_id = ctx->syscall_id;
+    lean_svm_syscall_cb_t cb = (lean_svm_syscall_cb_t)(uintptr_t)svm->syscall_trampoline;
+    int64_t rc = cb(svm);
+    memcpy(ctx->regs, svm->regs, sizeof(ctx->regs));
+    ctx->cu = (int64_t)svm->cu_remaining;
+    if (rc == 0 && svm->exit_code == 0) {
+        ctx->exit_code = TRJITT_EXIT_OK;
+        return 0;
+    }
+    switch (svm->exit_code) {
+    case 1: ctx->exit_code = TRJITT_EXIT_OOC; break;
+    case 2: ctx->exit_code = TRJITT_EXIT_DIV_ZERO; break;
+    case 3: ctx->exit_code = TRJITT_EXIT_ACCESS_VIOL; break;
+    case 4: ctx->exit_code = TRJITT_EXIT_CALL_DEPTH; break;
+    case 6: ctx->exit_code = TRJITT_EXIT_OVERRUN; break;
+    default: ctx->exit_code = TRJITT_EXIT_SYSCALL_ABORT; break;
+    }
+    return (int64_t)ctx->exit_code;
+}
+
+void trjitt_from_lean_svm_ctx(
+    TrjittNativeCtx *dst,
+    LeanSvmJitContext *src,
+    uint64_t rodata_vaddr
+) {
+    memset(dst, 0, sizeof(*dst));
+    memcpy(dst->regs, src->regs, sizeof(dst->regs));
+    dst->cu = (int64_t)src->cu_remaining;
+    dst->exit_code = 0;
+    dst->syscall_id = src->syscall_id;
+    dst->rodata_ptr = (uint8_t *)(uintptr_t)src->rodata_ptr;
+    dst->rodata_len = src->rodata_len;
+    dst->stack_ptr  = (uint8_t *)(uintptr_t)src->stack_ptr;
+    dst->stack_len  = src->stack_len;
+    dst->heap_ptr   = (uint8_t *)(uintptr_t)src->heap_ptr;
+    dst->heap_len   = src->heap_len;
+    dst->input_ptr  = (uint8_t *)(uintptr_t)src->input_ptr;
+    dst->input_len  = src->input_len;
+    dst->rodata_vaddr = rodata_vaddr;
+    dst->user_data = src;
+    dst->syscall_trampoline = src->syscall_trampoline
+        ? trjitt_lean_svm_cb_adapter
+        : trjitt_solana_builtin_trampoline;
+}
+
+void trjitt_to_lean_svm_ctx(
+    LeanSvmJitContext *dst,
+    const TrjittNativeCtx *src
+) {
+    memcpy(dst->regs, src->regs, sizeof(dst->regs));
+    dst->cu_remaining = (uint64_t)src->cu;
+    dst->syscall_id = src->syscall_id;
+    switch (src->exit_code) {
+    case TRJITT_EXIT_OK:            dst->exit_code = 0; break;
+    case TRJITT_EXIT_OOC:           dst->exit_code = 1; break;
+    case TRJITT_EXIT_DIV_ZERO:      dst->exit_code = 2; break;
+    case TRJITT_EXIT_ACCESS_VIOL:   dst->exit_code = 3; break;
+    case TRJITT_EXIT_CALL_DEPTH:    dst->exit_code = 4; break;
+    case TRJITT_EXIT_SYSCALL_ABORT: dst->exit_code = 5; break;
+    default:                        dst->exit_code = 6; break;
+    }
+}
+
+LEAN_EXPORT uint64_t trjitt_lean_svm_ctx_size(void) {
+    return (uint64_t)sizeof(LeanSvmJitContext);
+}
 
 LEAN_EXPORT uint32_t trjitt_host_arch(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -134,9 +497,12 @@ static lean_obj_res trjitt_exec_core(
     b_lean_obj_arg init_regs,
     uint64_t init_cu_bits,
     b_lean_obj_arg rodata_ba,
+    uint64_t rodata_vaddr,
     b_lean_obj_arg stack_ba,
     b_lean_obj_arg heap_ba,
     b_lean_obj_arg input_ba,
+    int enable_syscalls,
+    uint32_t dirty_mask,
     uint64_t iters,
     int return_mem
 ) {
@@ -275,6 +641,7 @@ static lean_obj_res trjitt_exec_core(
         seed_regs[i] = lean_unbox_uint64(lean_array_get_core(init_regs, i));
     }
 
+    ctx.syscall_id = 0;
     ctx.rodata_ptr = (uint8_t *)ro_src;
     ctx.rodata_len = (uint64_t)ro_len;
     ctx.stack_ptr  = st_buf;
@@ -283,6 +650,9 @@ static lean_obj_res trjitt_exec_core(
     ctx.heap_len   = (uint64_t)hp_len;
     ctx.input_ptr  = in_buf;
     ctx.input_len  = (uint64_t)in_len;
+    ctx.rodata_vaddr = rodata_vaddr;
+    ctx.syscall_trampoline = enable_syscalls ? trjitt_solana_builtin_trampoline : NULL;
+    ctx.user_data  = NULL;
 
     trjitt_fn_t fn = (trjitt_fn_t)((uint8_t *)mem + entry_off);
     if (iters == 0) iters = 1;
@@ -291,16 +661,22 @@ static lean_obj_res trjitt_exec_core(
     if (hp_len) memcpy(hp_buf, hp_src, hp_len);
     if (in_len) memcpy(in_buf, in_src, in_len);
 
+    const int reset_st = (st_len != 0) && ((dirty_mask & 1U) != 0);
+    const int reset_hp = (hp_len != 0) && ((dirty_mask & 2U) != 0);
+    const int reset_in = (in_len != 0) && ((dirty_mask & 4U) != 0);
+    const int any_mem_reset = reset_st | reset_hp | reset_in;
+
     uint64_t t0 = monotonic_ns();
     for (uint64_t it = 0; it < iters; it++) {
-        if (it > 0) {
-            if (st_len) memcpy(st_buf, st_src, st_len);
-            if (hp_len) memcpy(hp_buf, hp_src, hp_len);
-            if (in_len) memcpy(in_buf, in_src, in_len);
+        if (any_mem_reset && it > 0) {
+            if (reset_st) memcpy(st_buf, st_src, st_len);
+            if (reset_hp) memcpy(hp_buf, hp_src, hp_len);
+            if (reset_in) memcpy(in_buf, in_src, in_len);
         }
         memcpy(ctx.regs, seed_regs, sizeof(seed_regs));
         ctx.cu = (int64_t)init_cu_bits;
         ctx.exit_code = 0;
+        ctx.syscall_id = 0;
         fn(&ctx);
     }
     uint64_t elapsed = monotonic_ns() - t0;
@@ -385,7 +761,30 @@ LEAN_EXPORT lean_obj_res trjitt_exec_native(
     uint64_t iters
 ) {
     return trjitt_exec_core(code_ba, entry_off, init_regs, init_cu_bits,
-                            rodata_ba, stack_ba, heap_ba, input_ba, iters, 0);
+                            rodata_ba, TRJITT_MM_RODATA_DEFAULT,
+                            stack_ba, heap_ba, input_ba, 0, 7U, iters, 0);
+}
+
+/*
+ * Masked multi-iteration native entry: resets only guest buffers selected by `dirty_mask`
+ * (bit 0 = stack, bit 1 = heap, bit 2 = input) between iterations, avoiding wasted `memcpy`
+ * resets on regions statically proven read-only.
+ */
+LEAN_EXPORT lean_obj_res trjitt_exec_native_masked(
+    b_lean_obj_arg code_ba,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    uint32_t dirty_mask,
+    uint64_t iters
+) {
+    return trjitt_exec_core(code_ba, entry_off, init_regs, init_cu_bits,
+                            rodata_ba, TRJITT_MM_RODATA_DEFAULT,
+                            stack_ba, heap_ba, input_ba, 0, dirty_mask, iters, 0);
 }
 
 /*
@@ -404,5 +803,537 @@ LEAN_EXPORT lean_obj_res trjitt_exec_native_full(
     uint64_t iters
 ) {
     return trjitt_exec_core(code_ba, entry_off, init_regs, init_cu_bits,
-                            rodata_ba, stack_ba, heap_ba, input_ba, iters, 1);
+                            rodata_ba, TRJITT_MM_RODATA_DEFAULT,
+                            stack_ba, heap_ba, input_ba, 0, 7U, iters, 1);
+}
+
+/*
+ * SVM-enabled FFI entrypoints with explicit `.rodata` virtual base and built-in Solana syscall trampoline.
+ */
+LEAN_EXPORT lean_obj_res trjitt_exec_native_svm(
+    b_lean_obj_arg code_ba,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    uint64_t rodata_vaddr,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    uint8_t enable_syscalls,
+    uint64_t iters
+) {
+    return trjitt_exec_core(code_ba, entry_off, init_regs, init_cu_bits,
+                            rodata_ba, rodata_vaddr,
+                            stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, 7U, iters, 0);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_exec_native_svm_full(
+    b_lean_obj_arg code_ba,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    uint64_t rodata_vaddr,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    uint8_t enable_syscalls,
+    uint64_t iters
+) {
+    return trjitt_exec_core(code_ba, entry_off, init_regs, init_cu_bits,
+                            rodata_ba, rodata_vaddr,
+                            stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, 7U, iters, 1);
+}
+
+/* ============================================================================
+ * Zero-Alloc Persistent W^X Native Arena (`TrjittArena`)
+ *
+ * Allocates ONE upfront W^X code region (MAP_JIT on Apple Silicon; RX arena on
+ * Linux) and ONE upfront contiguous guest memory slab (both LA48-verified once
+ * at creation). Warm `execSlot` calls perform:
+ *   - 0 mmap / munmap syscalls
+ *   - 0 mprotect / pthread_jit_write_protect_np transitions
+ *   - 0 I-cache flushes
+ *   - 0 malloc / free heap allocations
+ * ============================================================================ */
+
+typedef struct {
+    uint8_t *code_base;
+    size_t   code_cap;
+    size_t   code_used;
+    size_t   page_sz;
+    uint8_t *mem_slab;
+    size_t   mem_slab_len;
+    uint8_t *stack_buf;
+    size_t   stack_cap;
+    uint8_t *heap_buf;
+    size_t   heap_cap;
+    uint8_t *input_buf;
+    size_t   input_cap;
+    uint64_t install_count;
+    uint64_t exec_count;
+} TrjittArena;
+
+static lean_external_class *g_trjitt_arena_class = NULL;
+static pthread_once_t g_trjitt_arena_once = PTHREAD_ONCE_INIT;
+
+static void trjitt_arena_finalizer(void *ptr) {
+    TrjittArena *a = (TrjittArena *)ptr;
+    if (!a) return;
+    if (a->code_base && a->code_cap > 0) {
+        munmap(a->code_base, a->code_cap);
+    }
+    if (a->mem_slab && a->mem_slab_len > 0) {
+        munmap(a->mem_slab, a->mem_slab_len);
+    }
+    free(a);
+}
+
+static void trjitt_arena_foreach(void *ptr, b_lean_obj_arg f) {
+    (void)ptr;
+    (void)f;
+}
+
+static void init_trjitt_arena_class(void) {
+    g_trjitt_arena_class = lean_register_external_class(
+        trjitt_arena_finalizer, trjitt_arena_foreach);
+}
+
+static lean_external_class *get_trjitt_arena_class(void) {
+    pthread_once(&g_trjitt_arena_once, init_trjitt_arena_class);
+    return g_trjitt_arena_class;
+}
+
+static int round_up_checked(size_t val, size_t align, size_t *out) {
+    if (align == 0) return 0;
+    if (val > SIZE_MAX - (align - 1)) return 0;
+    *out = ((val + align - 1) / align) * align;
+    return 1;
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_create(
+    uint64_t code_cap_req,
+    uint64_t stack_cap_req,
+    uint64_t heap_cap_req,
+    uint64_t input_cap_req
+) {
+    long page_sz_l = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (page_sz_l > 0) ? (size_t)page_sz_l : 4096U;
+
+    size_t code_req = (code_cap_req == 0) ? page_sz : (size_t)code_cap_req;
+    size_t code_cap = 0;
+    if (!round_up_checked(code_req, page_sz, &code_cap) || code_cap == 0) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_create: code capacity overflow")));
+    }
+
+    size_t st_cap = (size_t)stack_cap_req;
+    size_t hp_cap = (size_t)heap_cap_req;
+    size_t in_cap = (size_t)input_cap_req;
+    size_t st_aligned = 0, hp_aligned = 0, in_aligned = 0;
+    if (!round_up_checked(st_cap, 16U, &st_aligned) ||
+        !round_up_checked(hp_cap, 16U, &hp_aligned) ||
+        !round_up_checked(in_cap, 16U, &in_aligned)) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_create: guest buffer capacity overflow")));
+    }
+    if (st_aligned > SIZE_MAX - hp_aligned ||
+        st_aligned + hp_aligned > SIZE_MAX - in_aligned) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_create: guest slab size overflow")));
+    }
+    size_t raw_slab = st_aligned + hp_aligned + in_aligned;
+    size_t slab_len = 0;
+    if (!round_up_checked(raw_slab > 0 ? raw_slab : page_sz, page_sz, &slab_len)) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_create: guest slab page-alignment overflow")));
+    }
+
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    void *code_mem = mmap(NULL, code_cap, PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+#else
+    void *code_mem = mmap(NULL, code_cap, PROT_READ | PROT_EXEC,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+    if (code_mem == MAP_FAILED) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_create: W^X code arena mmap failed")));
+    }
+    if (!ptr_range_strictly_below_la48(code_mem, code_cap)) {
+        uint64_t bad = (uint64_t)(uintptr_t)code_mem;
+        munmap(code_mem, code_cap);
+        return mk_la48_error("arena-code", bad, code_cap);
+    }
+
+    void *slab_mem = mmap(NULL, slab_len, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (slab_mem == MAP_FAILED) {
+        munmap(code_mem, code_cap);
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_create: guest memory slab mmap failed")));
+    }
+    if (!ptr_range_strictly_below_la48(slab_mem, slab_len)) {
+        uint64_t bad = (uint64_t)(uintptr_t)slab_mem;
+        munmap(code_mem, code_cap);
+        munmap(slab_mem, slab_len);
+        return mk_la48_error("arena-slab", bad, slab_len);
+    }
+
+    TrjittArena *a = (TrjittArena *)calloc(1, sizeof(TrjittArena));
+    if (!a) {
+        munmap(code_mem, code_cap);
+        munmap(slab_mem, slab_len);
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_create: arena struct allocation failed")));
+    }
+
+    a->code_base     = (uint8_t *)code_mem;
+    a->code_cap      = code_cap;
+    a->code_used     = 0;
+    a->page_sz       = page_sz;
+    a->mem_slab      = (uint8_t *)slab_mem;
+    a->mem_slab_len  = slab_len;
+    a->stack_buf     = (uint8_t *)slab_mem;
+    a->stack_cap     = st_cap;
+    a->heap_buf      = (uint8_t *)slab_mem + st_aligned;
+    a->heap_cap      = hp_cap;
+    a->input_buf     = (uint8_t *)slab_mem + st_aligned + hp_aligned;
+    a->input_cap     = in_cap;
+    a->install_count = 0;
+    a->exec_count    = 0;
+
+    lean_object *ext = lean_alloc_external(get_trjitt_arena_class(), a);
+    return lean_io_result_mk_ok(ext);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_install_code(
+    b_lean_obj_arg arena_obj,
+    b_lean_obj_arg code_ba
+) {
+    TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
+    size_t code_len = lean_sarray_size(code_ba);
+    if (code_len == 0 || code_len > a->code_cap) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_install_code: empty code buffer or exceeds arena capacity")));
+    }
+
+    size_t aligned_len = 0;
+    if (!round_up_checked(code_len, 16U, &aligned_len) || aligned_len > a->code_cap) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_install_code: aligned code length exceeds arena capacity")));
+    }
+
+    /* Bump-allocate 16-byte-aligned slot, wrapping cleanly to 0 if full. */
+    if (aligned_len > a->code_cap - a->code_used) {
+        a->code_used = 0;
+    }
+    size_t slot_off = a->code_used;
+    uint8_t *dst = a->code_base + slot_off;
+
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    pthread_jit_write_protect_np(0);
+    memcpy(dst, lean_sarray_cptr(code_ba), code_len);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(dst, code_len);
+#else
+    uintptr_t p_mask = ~(uintptr_t)(a->page_sz - 1);
+    uintptr_t p_beg = ((uintptr_t)dst) & p_mask;
+    uintptr_t p_end = (((uintptr_t)dst + code_len) + a->page_sz - 1) & p_mask;
+    size_t p_len = (size_t)(p_end - p_beg);
+    if (mprotect((void *)p_beg, p_len, PROT_READ | PROT_WRITE) != 0) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_install_code: W^X mprotect(PROT_READ|PROT_WRITE) failed")));
+    }
+    memcpy(dst, lean_sarray_cptr(code_ba), code_len);
+    if (mprotect((void *)p_beg, p_len, PROT_READ | PROT_EXEC) != 0) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_install_code: W^X mprotect(PROT_READ|PROT_EXEC) failed")));
+    }
+#if defined(__linux__) && defined(__aarch64__)
+    trjitt_arm64_linux_sync_icache(dst, code_len);
+#else
+    __builtin___clear_cache((char *)dst, (char *)dst + code_len);
+#endif
+#endif
+
+    a->code_used = slot_off + aligned_len;
+    a->install_count += 1;
+    return lean_io_result_mk_ok(lean_box_uint64((uint64_t)slot_off));
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_reset(b_lean_obj_arg arena_obj) {
+    TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
+    a->code_used = 0;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_stats(b_lean_obj_arg arena_obj) {
+    TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
+    lean_object *p3 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p3, 0, lean_box_uint64(a->install_count));
+    lean_ctor_set(p3, 1, lean_box_uint64(a->exec_count));
+
+    lean_object *p2 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p2, 0, lean_box_uint64((uint64_t)a->code_cap));
+    lean_ctor_set(p2, 1, p3);
+
+    lean_object *p1 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p1, 0, lean_box_uint64((uint64_t)a->code_used));
+    lean_ctor_set(p1, 1, p2);
+
+    return lean_io_result_mk_ok(p1);
+}
+
+static lean_obj_res trjitt_arena_exec_core(
+    b_lean_obj_arg arena_obj,
+    uint64_t slot_off,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    uint64_t rodata_vaddr,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    int enable_syscalls,
+    uint32_t dirty_mask,
+    uint64_t iters,
+    int return_mem
+) {
+    TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
+    if (slot_off >= (uint64_t)a->code_cap || entry_off >= (uint64_t)a->code_cap - slot_off) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_exec_slot: slotOff + entryOff out of arena bounds")));
+    }
+    uint64_t total_off = slot_off + entry_off;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if ((total_off & 3ULL) != 0) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_exec_slot: unaligned AArch64 entry offset (must be 4-byte aligned)")));
+    }
+#endif
+
+    size_t ro_len = lean_sarray_size(rodata_ba);
+    size_t st_len = lean_sarray_size(stack_ba);
+    size_t hp_len = lean_sarray_size(heap_ba);
+    size_t in_len = lean_sarray_size(input_ba);
+
+    if (st_len > a->stack_cap || hp_len > a->heap_cap || in_len > a->input_cap) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(
+            lean_mk_string("trjitt_arena_exec_slot: guest memory buffer exceeds persistent arena slab capacity")));
+    }
+
+    const uint8_t *ro_src = ro_len ? lean_sarray_cptr(rodata_ba) : NULL;
+    const uint8_t *st_src = st_len ? lean_sarray_cptr(stack_ba) : NULL;
+    const uint8_t *hp_src = hp_len ? lean_sarray_cptr(heap_ba) : NULL;
+    const uint8_t *in_src = in_len ? lean_sarray_cptr(input_ba) : NULL;
+
+    TrjittNativeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    if (!ptr_range_strictly_below_la48(&ctx, sizeof(ctx))) {
+        return mk_la48_error("arena-ctx", (uint64_t)(uintptr_t)&ctx, sizeof(ctx));
+    }
+    if (!ptr_range_strictly_below_la48(ro_src, ro_len)) {
+        return mk_la48_error("arena-rodata", (uint64_t)(uintptr_t)ro_src, ro_len);
+    }
+
+    uint64_t seed_regs[11];
+    memset(seed_regs, 0, sizeof(seed_regs));
+    size_t n_regs = lean_array_size(init_regs);
+    for (size_t i = 0; i < 11 && i < n_regs; i++) {
+        seed_regs[i] = lean_unbox_uint64(lean_array_get_core(init_regs, i));
+    }
+
+    uint8_t *st_buf = st_len ? a->stack_buf : NULL;
+    uint8_t *hp_buf = hp_len ? a->heap_buf  : NULL;
+    uint8_t *in_buf = in_len ? a->input_buf : NULL;
+
+    ctx.syscall_id = 0;
+    ctx.rodata_ptr = (uint8_t *)ro_src;
+    ctx.rodata_len = (uint64_t)ro_len;
+    ctx.stack_ptr  = st_buf;
+    ctx.stack_len  = (uint64_t)st_len;
+    ctx.heap_ptr   = hp_buf;
+    ctx.heap_len   = (uint64_t)hp_len;
+    ctx.input_ptr  = in_buf;
+    ctx.input_len  = (uint64_t)in_len;
+    ctx.rodata_vaddr = rodata_vaddr;
+    ctx.syscall_trampoline = enable_syscalls ? trjitt_solana_builtin_trampoline : NULL;
+    ctx.user_data  = NULL;
+
+    trjitt_fn_t fn = (trjitt_fn_t)(a->code_base + total_off);
+    if (iters == 0) iters = 1;
+
+    if (st_len) memcpy(st_buf, st_src, st_len);
+    if (hp_len) memcpy(hp_buf, hp_src, hp_len);
+    if (in_len) memcpy(in_buf, in_src, in_len);
+
+    const int reset_st = (st_len != 0) && ((dirty_mask & 1U) != 0);
+    const int reset_hp = (hp_len != 0) && ((dirty_mask & 2U) != 0);
+    const int reset_in = (in_len != 0) && ((dirty_mask & 4U) != 0);
+    const int any_mem_reset = reset_st | reset_hp | reset_in;
+
+    uint64_t t0 = monotonic_ns();
+    for (uint64_t it = 0; it < iters; it++) {
+        if (any_mem_reset && it > 0) {
+            if (reset_st) memcpy(st_buf, st_src, st_len);
+            if (reset_hp) memcpy(hp_buf, hp_src, hp_len);
+            if (reset_in) memcpy(in_buf, in_src, in_len);
+        }
+        memcpy(ctx.regs, seed_regs, sizeof(seed_regs));
+        ctx.cu = (int64_t)init_cu_bits;
+        ctx.exit_code = 0;
+        ctx.syscall_id = 0;
+        fn(&ctx);
+    }
+    uint64_t elapsed = monotonic_ns() - t0;
+    a->exec_count += iters;
+
+    lean_object *out_stack = NULL;
+    lean_object *out_heap  = NULL;
+    lean_object *out_input = NULL;
+    if (return_mem) {
+        out_stack = mk_byte_array_copy(st_buf, st_len);
+        out_heap  = mk_byte_array_copy(hp_buf, hp_len);
+        out_input = mk_byte_array_copy(in_buf, in_len);
+    }
+
+    lean_object *out_regs = lean_mk_empty_array_with_capacity(lean_box(11));
+    for (size_t i = 0; i < 11; i++) {
+        out_regs = lean_array_push(out_regs, lean_box_uint64(ctx.regs[i]));
+    }
+
+    if (!return_mem) {
+        lean_object *p3 = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(p3, 0, lean_box_uint64((uint64_t)ctx.cu));
+        lean_ctor_set(p3, 1, lean_box_uint64(elapsed));
+
+        lean_object *p2 = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(p2, 0, out_regs);
+        lean_ctor_set(p2, 1, p3);
+
+        lean_object *p1 = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(p1, 0, lean_box_uint32(ctx.exit_code));
+        lean_ctor_set(p1, 1, p2);
+
+        return lean_io_result_mk_ok(p1);
+    }
+
+    lean_object *pm2 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(pm2, 0, out_heap);
+    lean_ctor_set(pm2, 1, out_input);
+
+    lean_object *pm1 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(pm1, 0, out_stack);
+    lean_ctor_set(pm1, 1, pm2);
+
+    lean_object *p4 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p4, 0, lean_box_uint64(elapsed));
+    lean_ctor_set(p4, 1, pm1);
+
+    lean_object *p3 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p3, 0, lean_box_uint64((uint64_t)ctx.cu));
+    lean_ctor_set(p3, 1, p4);
+
+    lean_object *p2 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p2, 0, out_regs);
+    lean_ctor_set(p2, 1, p3);
+
+    lean_object *p1 = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p1, 0, lean_box_uint32(ctx.exit_code));
+    lean_ctor_set(p1, 1, p2);
+
+    return lean_io_result_mk_ok(p1);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot(
+    b_lean_obj_arg arena_obj,
+    uint64_t slot_off,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    uint64_t iters
+) {
+    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+                                  rodata_ba, TRJITT_MM_RODATA_DEFAULT,
+                                  stack_ba, heap_ba, input_ba, 0, 7U, iters, 0);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_masked(
+    b_lean_obj_arg arena_obj,
+    uint64_t slot_off,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    uint32_t dirty_mask,
+    uint64_t iters
+) {
+    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+                                  rodata_ba, TRJITT_MM_RODATA_DEFAULT,
+                                  stack_ba, heap_ba, input_ba, 0, dirty_mask, iters, 0);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_full(
+    b_lean_obj_arg arena_obj,
+    uint64_t slot_off,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    uint64_t iters
+) {
+    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+                                  rodata_ba, TRJITT_MM_RODATA_DEFAULT,
+                                  stack_ba, heap_ba, input_ba, 0, 7U, iters, 1);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_svm(
+    b_lean_obj_arg arena_obj,
+    uint64_t slot_off,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    uint64_t rodata_vaddr,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    uint8_t enable_syscalls,
+    uint64_t iters
+) {
+    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+                                  rodata_ba, rodata_vaddr,
+                                  stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, 7U, iters, 0);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_svm_full(
+    b_lean_obj_arg arena_obj,
+    uint64_t slot_off,
+    uint64_t entry_off,
+    b_lean_obj_arg init_regs,
+    uint64_t init_cu_bits,
+    b_lean_obj_arg rodata_ba,
+    uint64_t rodata_vaddr,
+    b_lean_obj_arg stack_ba,
+    b_lean_obj_arg heap_ba,
+    b_lean_obj_arg input_ba,
+    uint8_t enable_syscalls,
+    uint64_t iters
+) {
+    return trjitt_arena_exec_core(arena_obj, slot_off, entry_off, init_regs, init_cu_bits,
+                                  rodata_ba, rodata_vaddr,
+                                  stack_ba, heap_ba, input_ba, enable_syscalls ? 1 : 0, 7U, iters, 1);
 }

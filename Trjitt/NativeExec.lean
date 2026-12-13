@@ -24,11 +24,17 @@ inductive HostArch where
 @[extern "trjitt_host_arch"]
 private opaque rawHostArch : BaseIO UInt32
 
+@[extern "trjitt_lean_svm_ctx_size"]
+private opaque rawLeanSvmCtxSize : BaseIO UInt64
+
 def hostArch : IO HostArch := do
   match (← rawHostArch) with
   | 1 => pure .arm64
   | 2 => pure .x86_64
   | _ => pure .unknown
+
+/-- Compile-time C `sizeof(LeanSvmJitContext)` (`0xCC0` = 3264 bytes). -/
+def leanSvmCtxSize : IO UInt64 := rawLeanSvmCtxSize
 
 @[extern "trjitt_exec_native"]
 private opaque rawExecNative
@@ -43,6 +49,20 @@ private opaque rawExecNative
     (iters : UInt64) :
     IO (UInt32 × (Array UInt64 × (UInt64 × UInt64)))
 
+@[extern "trjitt_exec_native_masked"]
+private opaque rawExecNativeMasked
+    (code : @& ByteArray)
+    (entryOff : UInt64)
+    (initRegs : @& Array UInt64)
+    (initCuBits : UInt64)
+    (rodata : @& ByteArray)
+    (stack : @& ByteArray)
+    (heap : @& ByteArray)
+    (input : @& ByteArray)
+    (dirtyMask : UInt32)
+    (iters : UInt64) :
+    IO (UInt32 × (Array UInt64 × (UInt64 × UInt64)))
+
 @[extern "trjitt_exec_native_full"]
 private opaque rawExecNativeFull
     (code : @& ByteArray)
@@ -53,6 +73,36 @@ private opaque rawExecNativeFull
     (stack : @& ByteArray)
     (heap : @& ByteArray)
     (input : @& ByteArray)
+    (iters : UInt64) :
+    IO (UInt32 × (Array UInt64 × (UInt64 × (UInt64 × (ByteArray × (ByteArray × ByteArray))))))
+
+@[extern "trjitt_exec_native_svm"]
+private opaque rawExecNativeSvm
+    (code : @& ByteArray)
+    (entryOff : UInt64)
+    (initRegs : @& Array UInt64)
+    (initCuBits : UInt64)
+    (rodata : @& ByteArray)
+    (rodataVaddr : UInt64)
+    (stack : @& ByteArray)
+    (heap : @& ByteArray)
+    (input : @& ByteArray)
+    (enableSyscalls : UInt8)
+    (iters : UInt64) :
+    IO (UInt32 × (Array UInt64 × (UInt64 × UInt64)))
+
+@[extern "trjitt_exec_native_svm_full"]
+private opaque rawExecNativeSvmFull
+    (code : @& ByteArray)
+    (entryOff : UInt64)
+    (initRegs : @& Array UInt64)
+    (initCuBits : UInt64)
+    (rodata : @& ByteArray)
+    (rodataVaddr : UInt64)
+    (stack : @& ByteArray)
+    (heap : @& ByteArray)
+    (input : @& ByteArray)
+    (enableSyscalls : UInt8)
     (iters : UInt64) :
     IO (UInt32 × (Array UInt64 × (UInt64 × (UInt64 × (ByteArray × (ByteArray × ByteArray))))))
 
@@ -91,6 +141,29 @@ def execNative
     elapsedNs := ns
   }
 
+/-- Execute native code for `iters` iterations, resetting only guest regions indicated by
+    `dirtyMask` (bit 0 = stack, bit 1 = heap, bit 2 = input; default `7` resets all). -/
+def execNativeMasked
+    (code : ByteArray)
+    (entryOff : Nat := 0)
+    (initRegs : Array UInt64 := Array.replicate 11 0)
+    (initCu : Int64 := 10000)
+    (rodata : ByteArray := ByteArray.empty)
+    (stack : ByteArray := ByteArray.empty)
+    (heap : ByteArray := ByteArray.empty)
+    (input : ByteArray := ByteArray.empty)
+    (dirtyMask : UInt32 := 7)
+    (iters : Nat := 1) : IO NativeRunResult := do
+  let (ec, (rs, (cuBits, ns))) ←
+    rawExecNativeMasked code entryOff.toUInt64 initRegs initCu.toUInt64
+      rodata stack heap input dirtyMask iters.toUInt64
+  pure {
+    exitCode := ec
+    regs := rs
+    cuLeft := Int64.ofUInt64 cuBits
+    elapsedNs := ns
+  }
+
 def execNativeFull
     (code : ByteArray)
     (entryOff : Nat := 0)
@@ -112,5 +185,319 @@ def execNativeFull
     heap := hpOut
     input := inOut
   }
+
+/-- Execute native code with exact `.rodata` virtual base and optional Solana built-in syscall trampoline. -/
+def execNativeSvm
+    (code : ByteArray)
+    (entryOff : Nat := 0)
+    (initRegs : Array UInt64 := Array.replicate 11 0)
+    (initCu : Int64 := 10000)
+    (rodata : ByteArray := ByteArray.empty)
+    (rodataVaddr : UInt64 := 0x100000000)
+    (stack : ByteArray := ByteArray.empty)
+    (heap : ByteArray := ByteArray.empty)
+    (input : ByteArray := ByteArray.empty)
+    (enableSyscalls : Bool := true)
+    (iters : Nat := 1) : IO NativeRunResult := do
+  let (ec, (rs, (cuBits, ns))) ←
+    rawExecNativeSvm code entryOff.toUInt64 initRegs initCu.toUInt64
+      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) iters.toUInt64
+  pure {
+    exitCode := ec
+    regs := rs
+    cuLeft := Int64.ofUInt64 cuBits
+    elapsedNs := ns
+  }
+
+/-- Execute native code with exact `.rodata` virtual base, optional Solana built-in syscall trampoline,
+    and full writable guest-memory readback (`stack`, `heap`, `input`). -/
+def execNativeSvmFull
+    (code : ByteArray)
+    (entryOff : Nat := 0)
+    (initRegs : Array UInt64 := Array.replicate 11 0)
+    (initCu : Int64 := 10000)
+    (rodata : ByteArray := ByteArray.empty)
+    (rodataVaddr : UInt64 := 0x100000000)
+    (stack : ByteArray := ByteArray.empty)
+    (heap : ByteArray := ByteArray.empty)
+    (input : ByteArray := ByteArray.empty)
+    (enableSyscalls : Bool := true)
+    (iters : Nat := 1) : IO NativeFullRunResult := do
+  let (ec, (rs, (cuBits, (ns, (stOut, (hpOut, inOut)))))) ←
+    rawExecNativeSvmFull code entryOff.toUInt64 initRegs initCu.toUInt64
+      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) iters.toUInt64
+  pure {
+    exitCode := ec
+    regs := rs
+    cuLeft := Int64.ofUInt64 cuBits
+    elapsedNs := ns
+    stack := stOut
+    heap := hpOut
+    input := inOut
+  }
+
+/-! ## Zero-Alloc Persistent W^X Native Arena (`NativeArena`) -/
+
+private opaque NativeArenaPointed : NonemptyType
+
+/-- Persistent W^X code arena + contiguous LA48-verified guest memory slab backed by a C finalizer.
+    Allows compiling once via `Arena.installCode` and executing arbitrarily many transactions via
+    `Arena.execSlot` with `0` `mmap`s, `0` `mprotect`s, `0` I-cache flushes, and `0` `malloc`/`free`s. -/
+def NativeArena : Type := NativeArenaPointed.type
+
+instance : Nonempty NativeArena := NativeArenaPointed.property
+
+structure ArenaStats where
+  codeUsedBytes : UInt64
+  codeCapBytes  : UInt64
+  installCount  : UInt64
+  execCount     : UInt64
+  deriving Repr
+
+@[extern "trjitt_arena_create"]
+private opaque rawArenaCreate
+    (codeCapBytes : UInt64)
+    (stackCapBytes : UInt64)
+    (heapCapBytes : UInt64)
+    (inputCapBytes : UInt64) : IO NativeArena
+
+@[extern "trjitt_arena_install_code"]
+private opaque rawArenaInstallCode
+    (arena : @& NativeArena)
+    (code : @& ByteArray) : IO UInt64
+
+@[extern "trjitt_arena_reset"]
+private opaque rawArenaReset
+    (arena : @& NativeArena) : IO Unit
+
+@[extern "trjitt_arena_stats"]
+private opaque rawArenaStats
+    (arena : @& NativeArena) : IO (UInt64 × (UInt64 × (UInt64 × UInt64)))
+
+@[extern "trjitt_arena_exec_slot"]
+private opaque rawArenaExecSlot
+    (arena : @& NativeArena)
+    (slotOff : UInt64)
+    (entryOff : UInt64)
+    (initRegs : @& Array UInt64)
+    (initCuBits : UInt64)
+    (rodata : @& ByteArray)
+    (stack : @& ByteArray)
+    (heap : @& ByteArray)
+    (input : @& ByteArray)
+    (iters : UInt64) :
+    IO (UInt32 × (Array UInt64 × (UInt64 × UInt64)))
+
+@[extern "trjitt_arena_exec_slot_masked"]
+private opaque rawArenaExecSlotMasked
+    (arena : @& NativeArena)
+    (slotOff : UInt64)
+    (entryOff : UInt64)
+    (initRegs : @& Array UInt64)
+    (initCuBits : UInt64)
+    (rodata : @& ByteArray)
+    (stack : @& ByteArray)
+    (heap : @& ByteArray)
+    (input : @& ByteArray)
+    (dirtyMask : UInt32)
+    (iters : UInt64) :
+    IO (UInt32 × (Array UInt64 × (UInt64 × UInt64)))
+
+@[extern "trjitt_arena_exec_slot_full"]
+private opaque rawArenaExecSlotFull
+    (arena : @& NativeArena)
+    (slotOff : UInt64)
+    (entryOff : UInt64)
+    (initRegs : @& Array UInt64)
+    (initCuBits : UInt64)
+    (rodata : @& ByteArray)
+    (stack : @& ByteArray)
+    (heap : @& ByteArray)
+    (input : @& ByteArray)
+    (iters : UInt64) :
+    IO (UInt32 × (Array UInt64 × (UInt64 × (UInt64 × (ByteArray × (ByteArray × ByteArray))))))
+
+@[extern "trjitt_arena_exec_slot_svm"]
+private opaque rawArenaExecSlotSvm
+    (arena : @& NativeArena)
+    (slotOff : UInt64)
+    (entryOff : UInt64)
+    (initRegs : @& Array UInt64)
+    (initCuBits : UInt64)
+    (rodata : @& ByteArray)
+    (rodataVaddr : UInt64)
+    (stack : @& ByteArray)
+    (heap : @& ByteArray)
+    (input : @& ByteArray)
+    (enableSyscalls : UInt8)
+    (iters : UInt64) :
+    IO (UInt32 × (Array UInt64 × (UInt64 × UInt64)))
+
+@[extern "trjitt_arena_exec_slot_svm_full"]
+private opaque rawArenaExecSlotSvmFull
+    (arena : @& NativeArena)
+    (slotOff : UInt64)
+    (entryOff : UInt64)
+    (initRegs : @& Array UInt64)
+    (initCuBits : UInt64)
+    (rodata : @& ByteArray)
+    (rodataVaddr : UInt64)
+    (stack : @& ByteArray)
+    (heap : @& ByteArray)
+    (input : @& ByteArray)
+    (enableSyscalls : UInt8)
+    (iters : UInt64) :
+    IO (UInt32 × (Array UInt64 × (UInt64 × (UInt64 × (ByteArray × (ByteArray × ByteArray))))))
+
+namespace Arena
+
+/-- Allocate one persistent W^X code region (`MAP_JIT` on Apple Silicon; RX arena on Linux)
+    and one contiguous LA48-verified (`< 2^47`) guest memory slab. -/
+def create
+    (codeCapBytes  : Nat := 1024 * 1024)
+    (stackCapBytes : Nat := 65536)
+    (heapCapBytes  : Nat := 65536)
+    (inputCapBytes : Nat := 65536) : IO NativeArena :=
+  rawArenaCreate codeCapBytes.toUInt64 stackCapBytes.toUInt64 heapCapBytes.toUInt64 inputCapBytes.toUInt64
+
+/-- Bump-allocate a 16-byte-aligned code slot (wrapping cleanly to `0` if full), publish `code`
+    under strict W^X + I-cache synchronization, and return `slotOff`. -/
+def installCode (arena : NativeArena) (code : @& ByteArray) : IO UInt64 :=
+  rawArenaInstallCode arena code
+
+/-- Reset the arena code bump cursor to `0`. -/
+def reset (arena : NativeArena) : IO Unit :=
+  rawArenaReset arena
+
+/-- Read current arena telemetry (`codeUsedBytes`, `codeCapBytes`, `installCount`, `execCount`). -/
+def stats (arena : NativeArena) : IO ArenaStats := do
+  let (used, (cap, (insts, execs))) ← rawArenaStats arena
+  pure { codeUsedBytes := used, codeCapBytes := cap, installCount := insts, execCount := execs }
+
+/-- Execute pre-installed native code at `slotOff + entryOff` with ZERO `mmap`s, ZERO `mprotect`s,
+    ZERO I-cache flushes, and ZERO `malloc`/`free` calls. -/
+def execSlot
+    (arena : NativeArena)
+    (slotOff : UInt64)
+    (entryOff : Nat := 0)
+    (initRegs : Array UInt64 := Array.replicate 11 0)
+    (initCu : Int64 := 10000)
+    (rodata : ByteArray := ByteArray.empty)
+    (stack : ByteArray := ByteArray.empty)
+    (heap : ByteArray := ByteArray.empty)
+    (input : ByteArray := ByteArray.empty)
+    (iters : Nat := 1) : IO NativeRunResult := do
+  let (ec, (rs, (cuBits, ns))) ←
+    rawArenaExecSlot arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64 rodata stack heap input iters.toUInt64
+  pure {
+    exitCode := ec
+    regs := rs
+    cuLeft := Int64.ofUInt64 cuBits
+    elapsedNs := ns
+  }
+
+/-- Execute pre-installed native code at `slotOff + entryOff`, resetting only guest regions
+    selected by `dirtyMask` (bit 0 = stack, bit 1 = heap, bit 2 = input; default `7`). -/
+def execSlotMasked
+    (arena : NativeArena)
+    (slotOff : UInt64)
+    (entryOff : Nat := 0)
+    (initRegs : Array UInt64 := Array.replicate 11 0)
+    (initCu : Int64 := 10000)
+    (rodata : ByteArray := ByteArray.empty)
+    (stack : ByteArray := ByteArray.empty)
+    (heap : ByteArray := ByteArray.empty)
+    (input : ByteArray := ByteArray.empty)
+    (dirtyMask : UInt32 := 7)
+    (iters : Nat := 1) : IO NativeRunResult := do
+  let (ec, (rs, (cuBits, ns))) ←
+    rawArenaExecSlotMasked arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64
+      rodata stack heap input dirtyMask iters.toUInt64
+  pure {
+    exitCode := ec
+    regs := rs
+    cuLeft := Int64.ofUInt64 cuBits
+    elapsedNs := ns
+  }
+
+/-- Execute pre-installed native code at `slotOff + entryOff` with full writable guest-memory
+    readback (`stack`, `heap`, `input`) and ZERO per-transaction `mmap`/`malloc` overhead. -/
+def execSlotFull
+    (arena : NativeArena)
+    (slotOff : UInt64)
+    (entryOff : Nat := 0)
+    (initRegs : Array UInt64 := Array.replicate 11 0)
+    (initCu : Int64 := 10000)
+    (rodata : ByteArray := ByteArray.empty)
+    (stack : ByteArray := ByteArray.empty)
+    (heap : ByteArray := ByteArray.empty)
+    (input : ByteArray := ByteArray.empty)
+    (iters : Nat := 1) : IO NativeFullRunResult := do
+  let (ec, (rs, (cuBits, (ns, (stOut, (hpOut, inOut)))))) ←
+    rawArenaExecSlotFull arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64 rodata stack heap input iters.toUInt64
+  pure {
+    exitCode := ec
+    regs := rs
+    cuLeft := Int64.ofUInt64 cuBits
+    elapsedNs := ns
+    stack := stOut
+    heap := hpOut
+    input := inOut
+  }
+
+/-- Execute pre-installed native code in the persistent arena with exact `.rodata` virtual base
+    and optional built-in Solana syscall trampoline. -/
+def execSlotSvm
+    (arena : NativeArena)
+    (slotOff : UInt64)
+    (entryOff : Nat := 0)
+    (initRegs : Array UInt64 := Array.replicate 11 0)
+    (initCu : Int64 := 10000)
+    (rodata : ByteArray := ByteArray.empty)
+    (rodataVaddr : UInt64 := 0x100000000)
+    (stack : ByteArray := ByteArray.empty)
+    (heap : ByteArray := ByteArray.empty)
+    (input : ByteArray := ByteArray.empty)
+    (enableSyscalls : Bool := true)
+    (iters : Nat := 1) : IO NativeRunResult := do
+  let (ec, (rs, (cuBits, ns))) ←
+    rawArenaExecSlotSvm arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64
+      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) iters.toUInt64
+  pure {
+    exitCode := ec
+    regs := rs
+    cuLeft := Int64.ofUInt64 cuBits
+    elapsedNs := ns
+  }
+
+/-- Execute pre-installed native code in the persistent arena with exact `.rodata` virtual base,
+    optional built-in Solana syscall trampoline, and full writable guest-memory readback. -/
+def execSlotSvmFull
+    (arena : NativeArena)
+    (slotOff : UInt64)
+    (entryOff : Nat := 0)
+    (initRegs : Array UInt64 := Array.replicate 11 0)
+    (initCu : Int64 := 10000)
+    (rodata : ByteArray := ByteArray.empty)
+    (rodataVaddr : UInt64 := 0x100000000)
+    (stack : ByteArray := ByteArray.empty)
+    (heap : ByteArray := ByteArray.empty)
+    (input : ByteArray := ByteArray.empty)
+    (enableSyscalls : Bool := true)
+    (iters : Nat := 1) : IO NativeFullRunResult := do
+  let (ec, (rs, (cuBits, (ns, (stOut, (hpOut, inOut)))))) ←
+    rawArenaExecSlotSvmFull arena slotOff entryOff.toUInt64 initRegs initCu.toUInt64
+      rodata rodataVaddr stack heap input (if enableSyscalls then 1 else 0) iters.toUInt64
+  pure {
+    exitCode := ec
+    regs := rs
+    cuLeft := Int64.ofUInt64 cuBits
+    elapsedNs := ns
+    stack := stOut
+    heap := hpOut
+    input := inOut
+  }
+
+end Arena
 
 end Trjitt.NativeExec

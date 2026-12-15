@@ -198,11 +198,11 @@ static void test_abi_version_parse_and_verify(void) {
     CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)bad_jmp, sizeof(bad_jmp), 3U) < 0,
           "verify_sbpf must reject OOB jump");
 
-    SbpfWord ret9d[1] = { sbpf(0x9D, 0, 0, 0, 0) };
-    CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)ret9d, sizeof(ret9d), 3U) == 0,
-          "verify_sbpf v3 accepts 0x9d RETURN");
-    CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)ret9d, sizeof(ret9d), 2U) < 0,
-          "verify_sbpf v2 rejects 0x9d RETURN");
+    SbpfWord unknown[1] = { sbpf(0x9D, 0, 0, 0, 0) };
+    for (uint32_t version = 0; version <= 3; ++version) {
+        CHECK(lean_svm_jit_verify_sbpf((const uint8_t *)unknown, sizeof(unknown), version) < 0,
+              "verify_sbpf must reject 0x9d");
+    }
     printf("[cabi 3/10] lean_svm_jit_verify_sbpf PASS\n");
 
     /* 4. lean_svm_jit_compile_block */

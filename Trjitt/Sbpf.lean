@@ -447,22 +447,22 @@ def decodeAtWithMode (ver : Version) (text : ByteArray) (pc : Nat)
       else if w.imm < 16 then w.imm.toUInt8 else 0xFF
     return .callReg r
   | 0x95 => return .exit
-  | 0x9d => if ver.staticSyscalls then return .exit else throw (.invalidOpcode pc opc)
   | _ => throw (.invalidOpcode pc opc)
 
 /-- Strict instruction decoder (`permissiveV3Call = false`). -/
 def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError Insn :=
   decodeAtWithMode ver text pc false
 
-/-- SIMD-0377 audit theorem: raw opcode `0x9d` (`RETURN`) is accepted ONLY in sBPF v3
-    (`ver.staticSyscalls = true`) and rejected with `.invalidOpcode` across v0, v1, and v2. -/
-theorem decodeAt_0x9d_v3_only :
-    let raw9d : ByteArray := ByteArray.mk #[0x9d, 0, 0, 0, 0, 0, 0, 0]
-    decodeAt .v0 raw9d 0 = .error (.invalidOpcode 0 0x9d) ∧
-    decodeAt .v1 raw9d 0 = .error (.invalidOpcode 0 0x9d) ∧
-    decodeAt .v2 raw9d 0 = .error (.invalidOpcode 0 0x9d) ∧
-    decodeAt .v3 raw9d 0 = .ok .exit :=
-  ⟨rfl, rfl, rfl, rfl⟩
+/-- Like `solana-sbpf`, all versions reject `0x9d`. The sole EXIT opcode is `0x95`. -/
+theorem decodeAt_0x9d_rejected (ver : Version) (text : ByteArray) (pc : Nat) (w : RawWord)
+    (hread : readRawWord text pc = some w) (hop : w.opc = 0x9d) :
+    decodeAt ver text pc = .error (.invalidOpcode pc 0x9d) := by
+  rw [decodeAt, decodeAtWithMode, hread]
+  cases w with
+  | mk opc dst src off imm =>
+    change opc = 0x9d at hop
+    subst opc
+    rfl
 
 /-! ### Static Verifier & Basic Block Partitioner -/
 

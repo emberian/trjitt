@@ -1325,11 +1325,11 @@ theorem lcnf_qtt_erasure_and_linear_conservation :
 
 /-! ## 6. Concrete Non-Vacuity Witnesses (Joint Satisfiability of All E2E Hypotheses) -/
 
-/-- Real 16-byte sBPF v3 bytecode: `mov64 r0, 42; return` (`0xb7 0x00 0x00 0x00 42; 0x9d ...`). -/
+/-- Real 16-byte sBPF v3 bytecode for `mov64 r0, 42; exit`. -/
 def nonVacSbpfV3Text : ByteArray :=
   ByteArray.mk #[
     0xb7, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00,
-    0x9d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
   ]
 
 /-- Concrete architectural entry state for `nonVacSbpfV3Text` (`pc = 0`, `cu = 100`, `frames = #[]`). -/

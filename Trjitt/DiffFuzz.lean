@@ -269,8 +269,7 @@ def encodeInsn (ver : Version) (pc : Nat) (b : ByteArray) (insn : Insn) : Except
     if ver.callxUsesDst then return pushRawWord b 0x8d r 0 0 0
     else if ver.callxUsesSrc then return pushRawWord b 0x8d 0 r 0 0
     else return pushRawWord b 0x8d 0 0 0 r.toUInt32
-  | .exit =>
-    return pushRawWord b (if ver.staticSyscalls then 0x9d else 0x95) 0 0 0 0
+  | .exit => return pushRawWord b 0x95 0 0 0 0
 
 /-- Assemble a sequence of decoded `Insn`s into raw `.text` bytes. -/
 def assembleInsns (ver : Version) (insns : Array Insn) : Except String ByteArray := do

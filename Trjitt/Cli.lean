@@ -24,7 +24,7 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.ElfReloc.writeLddw64_decode_roundtrip
 #trjitt_verify_axioms Trjitt.ElfReloc.applyReloc_preserves_text_size
 #trjitt_verify_axioms Trjitt.ElfReloc.murmur3_32_known_vectors
-#trjitt_verify_axioms Trjitt.Sbpf.decodeAt_0x9d_v3_only
+#trjitt_verify_axioms Trjitt.Sbpf.decodeAt_0x9d_rejected
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_wf
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_pcWf
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_invariants

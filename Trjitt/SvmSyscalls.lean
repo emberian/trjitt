@@ -2161,7 +2161,7 @@ theorem mainnet_syscalls_and_serializer_witness :
 #trjitt_verify_axioms Trjitt.ElfReloc.tagLegacyInternalCallsGo_preserves_size
 #trjitt_verify_axioms Trjitt.ElfReloc.tagLegacyInternalCallsGo_skips_lddw
 #trjitt_verify_axioms Trjitt.ElfReloc.murmur3_32_known_vectors
-#trjitt_verify_axioms Trjitt.Sbpf.decodeAt_0x9d_v3_only
+#trjitt_verify_axioms Trjitt.Sbpf.decodeAt_0x9d_rejected
 #trjitt_verify_axioms Trjitt.SvmSyscalls.builtin_hashes_match_murmur3
 #trjitt_verify_axioms Trjitt.SvmSyscalls.mainnet_hashes_match_murmur3
 #trjitt_verify_axioms Trjitt.SvmSyscalls.sha256_fips180_4_vectors

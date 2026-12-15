@@ -1,0 +1,7 @@
+out/
+coverage/
+tmp/
+__pycache__/
+*.pyc
+rust-oracle/target/
+rust-oracle/target-cov/

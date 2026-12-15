@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+CONF_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+TRJITT_ROOT="$(cd "$CONF_DIR/../.." && pwd)"
+cd "$CONF_DIR"
+mkdir -p tmp
+export TMPDIR="$CONF_DIR/tmp"
+driver=$(mktemp "$TMPDIR/TrjittRunner.XXXXXXXX.lean")
+trap 'rm -f "$driver"' EXIT
+{
+  echo 'import Trjitt.SbpfSem'
+  echo 'import Trjitt.SvmSyscalls'
+  cat lean/Common.lean lean/TrjittRunner.lean
+} > "$driver"
+(cd "$TRJITT_ROOT" && lake env lean --run "$driver")

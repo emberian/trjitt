@@ -54,9 +54,10 @@ private def emitPath (elf b : ByteArray) (zeros : List Nat)
   IO.println s!"#trjitt_verify_axioms {fn}_returns\nend Trjitt.Decompile.{ns}"
 
 private def regression (elf b : ByteArray) : IO Unit := do
-  let c ← match certify elf b with
+  let c ← match certify elf with
     | .ok c => pure c
     | .error e => throw (IO.userError e)
+  unless transferGuard b do throw (IO.userError "input leaves the certified Transfer path")
   let vm := scenarioVm c.image c.prog b 200000
   let decompiled := transfer b (vm.getReg 10)
   let .halt .ok out := runFuel c.prog solanaBuiltinSyscallHandler 76 vm
@@ -72,7 +73,7 @@ private def regression (elf b : ByteArray) : IO Unit := do
     | throw (IO.userError "expected a short-CU halt")
   -- Change a store offset in a copy. The new slot still decodes.
   let changed := elf.set! (c.image.textFileOff + 8 * 5184 + 2) 161
-  let .error "relocated text does not match the certified path" := certify changed b
+  let .error "relocated text does not match the certified path" := certify changed
     | throw (IO.userError "expected a code mismatch")
   for other in #[b.set! 31360 7, b.set! 205 1, b.set! 21017 0, write64 b src 1,
                  write64 b 31361 0, b.extract 0 31368] do

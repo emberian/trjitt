@@ -5,7 +5,7 @@ import Trjitt.Decompile.Memory
 # SPL Token Transfer on the three-account owner path
 
 The byte and input checks are decidable. A successful check packages the
-relocator and verifier equations with the premises of the generated theorem.
+relocator and verifier equations once for all inputs satisfying the guard.
 No assumptions about other instructions, syscall results or register
 liveness have to be supplied by its caller.
 -/
@@ -88,9 +88,9 @@ theorem transfer_frame {b : ByteArray} (sp : UInt64) {x y : UInt64} {frame : Vie
   refine ⟨h.1, (cell64 src (x - amount b)).transport (write64_size ..) ?_ h₁.2.1, h₂⟩
   exact fun j hj => write64_outside _ _ (fun hd => h.1 j hj (.inl hd))
 
-/-- Checked evidence about an ELF and a particular input. The bytes are
+/-- Checked evidence about the code, independent of the account data. The bytes are
 compared after relocation, using the same strict verifier as the benchmark. -/
-structure Certificate (elf b : ByteArray) where
+structure Certificate (elf : ByteArray) where
   image : LoadedElf
   prog : VerifiedProgram
   loaded : parseElf elf = .ok image
@@ -98,27 +98,24 @@ structure Certificate (elf b : ByteArray) where
   start : image.entryPc = 225
   verified : verifyProgram image.version image.text image.entryPc = .ok prog
   code : transferCode image.text
-  input : transferGuard b
 
-def certify (elf b : ByteArray) : Except String (Certificate elf b) := do
+def certify (elf : ByteArray) : Except String (Certificate elf) := do
   match hl : parseElf elf with
   | .error _ => throw "ELF relocation failed"
   | .ok image =>
     if hv : image.version = .v0 then
       if he : image.entryPc = 225 then
         if hc : transferCode image.text then
-          if hi : transferGuard b then
-            match hp : verifyProgram image.version image.text image.entryPc with
-            | .ok p => return ⟨image, p, hl, hv, he, hp, hc, hi⟩
-            | .error _ => throw "sBPF verification failed"
-          else throw "input leaves the certified Transfer path"
+          match hp : verifyProgram image.version image.text image.entryPc with
+          | .ok p => return ⟨image, p, hl, hv, he, hp, hc⟩
+          | .error _ => throw "sBPF verification failed"
         else throw "relocated text does not match the certified path"
       else throw "unexpected entry PC"
     else throw "unexpected sBPF version"
 
 variable {elf b : ByteArray}
 
-theorem Certificate.run (c : Certificate elf b) (sp : UInt64)
+theorem Certificate.run (c : Certificate elf) (h : transferGuard b) (sp : UInt64)
     (sys : SyscallHandler) (f : VmState) (cu : Int64) (fuel : Nat)
     (stack : StackBelow f) (budget : 76 ≤ cu.toInt) :
     runFuel c.prog sys (fuel + 76) ((entry c.prog.entryPc b sp).vm f cu) =
@@ -127,10 +124,10 @@ theorem Certificate.run (c : Certificate elf b) (sp : UInt64)
   rw [c.version] at hv
   obtain ⟨hd, he, cfg⟩ := decoded_strict hv
   rw [he, c.start]
-  exact transfer_returns sp hd c.code c.input sys f cu fuel stack (by rw [cfg]; rfl) budget
+  exact transfer_returns sp hd c.code h sys f cu fuel stack (by rw [cfg]; rfl) budget
 
 /-- The balance theorem and byte frame at the reference machine boundary. -/
-theorem Certificate.effects (c : Certificate elf b) (sp : UInt64)
+theorem Certificate.effects (c : Certificate elf) (h : transferGuard b) (sp : UInt64)
     (sys : SyscallHandler) (f : VmState) (cu : Int64) (fuel : Nat)
     (stack : StackBelow f) (budget : 76 ≤ cu.toInt) (fit : Fits b) :
     ∃ out, runFuel c.prog sys (fuel + 76) ((entry c.prog.entryPc b sp).vm f cu) = .halt .ok out ∧
@@ -138,7 +135,7 @@ theorem Certificate.effects (c : Certificate elf b) (sp : UInt64)
       out.mem = { f.mem with input := ⟨base, (transfer b sp).data, true⟩ } ∧
       Conserves b out.mem.input.data ∧
       ∀ j, ¬within64 src j → ¬within64 dst j → out.mem.input.data.get! j = b.get! j :=
-  ⟨_, c.run sp sys f cu fuel stack budget, rfl, rfl, rfl, transfer_conserves sp c.input fit,
+  ⟨_, c.run h sp sys f cu fuel stack budget, rfl, rfl, rfl, transfer_conserves sp h fit,
     transfer_untouched b sp⟩
 
 #trjitt_verify_axioms certify

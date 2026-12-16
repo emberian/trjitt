@@ -90,7 +90,7 @@ def single (bytes : ByteArray) : Insn :=
   | .ok i => i
   | .error _ => default
 
-elab "#decompile " name:ident " zero " "[" zeros:num,* "]" " from "
+elab "#decompile " name:ident &"zero" "[" zeros:num,* "]" " from "
     "[" spans:(num str),* "]" : command => do
   let mut slots : Array (Nat × ByteArray) := #[]
   for span in spans.getElems do

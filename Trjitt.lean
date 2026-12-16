@@ -9,6 +9,7 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.SvmSyscalls
 import Trjitt.DiscreteExtRegions
+import Trjitt.Decompile.SplToken
 import Trjitt.LegacyRegistry
 import Trjitt.CostedIsa
 import Trjitt.NativeExec

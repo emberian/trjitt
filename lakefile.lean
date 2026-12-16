@@ -21,6 +21,9 @@ lean_lib «Trjitt» where
 lean_exe «trjitt» where
   root := `Trjitt.Cli
 
+lean_exe «trjitt-decompile» where
+  root := `Trjitt.Decompile.Trace
+
 target trjitt_ffi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_ffi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"

@@ -1,0 +1,97 @@
+import Trjitt.Decompile.SplToken
+import Trjitt.MainnetInputs
+
+/-!
+# Trace extraction and the SPL Token certificate regression
+
+The trace is an untrusted proposal. The generated command rechecks every
+fetch and transition in Lean, independently of the concrete input used here.
+-/
+
+open Trjitt.Sbpf Trjitt.MainnetBench Trjitt.SvmSyscalls
+open Trjitt.Decompile Trjitt.Decompile.SplToken
+
+private def hexByte (x : UInt8) : String :=
+  let ds := String.ofList (Nat.toDigits 16 x.toNat)
+  if x < 16 then "0" ++ ds else ds
+
+private def traceWords (image : LoadedElf) (prog : VerifiedProgram)
+    (initial : VmState) : IO String := do
+  let mut vm := initial
+  let mut rows := #[]
+  let mut row := ""
+  let mut next := none
+  let mut count := 0
+  for _ in [:initial.cu.toInt.toNat] do
+    let pc := vm.pc
+    if pc ≥ prog.numSlots then throw (IO.userError "execution overrun")
+    if next != some pc then
+      if !row.isEmpty then rows := rows.push (row ++ "\"")
+      row := s!"  {pc} \""
+      count := 0
+    else
+      row := row ++ (if count % 5 == 0 then "\n        " else " ")
+    for j in [:8] do row := row ++ hexByte (image.text.get! (pc * 8 + j))
+    count := count + 1
+    next := some (pc + 1)
+    match stepInsn prog solanaBuiltinSyscallHandler vm with
+    | .cont st => vm := st
+    | .halt .ok _ => return ",\n".intercalate (rows.push (row ++ "\"")).toList
+    | .halt code _ => throw (IO.userError s!"reference halt at {pc}: {repr code}")
+  throw (IO.userError "trace exceeds CU budget")
+
+private def emitPath (elf b : ByteArray) (zeros : List Nat)
+    (ns fn : String) : IO Unit := do
+  let .ok image := parseElf elf | throw (IO.userError "ELF relocation failed")
+  unless image.version == .v0 do throw (IO.userError "expected v0")
+  let .ok p := verifyProgram image.version image.text image.entryPc
+    | throw (IO.userError "verification failed")
+  let rows ← traceWords image p (scenarioVm image p b 200000)
+  IO.println s!"import Trjitt.Decompile.Generate\n\nnamespace Trjitt.Decompile.{ns}\n"
+  IO.println "set_option maxHeartbeats 3000000\nset_option maxRecDepth 32768"
+  IO.println "set_option synthInstance.maxSize 2048\n"
+  IO.println s!"#decompile {fn} zero {zeros} from [\n{rows}\n]\n"
+  IO.println s!"#trjitt_verify_axioms {fn}_returns\nend Trjitt.Decompile.{ns}"
+
+private def regression (elf b : ByteArray) : IO Unit := do
+  let c ← match certify elf b with
+    | .ok c => pure c
+    | .error e => throw (IO.userError e)
+  let vm := scenarioVm c.image c.prog b 200000
+  let decompiled := transfer b (vm.getReg 10)
+  let .halt .ok out := runFuel c.prog solanaBuiltinSyscallHandler 76 vm
+    | throw (IO.userError "expected success with 76 steps")
+  unless out.pc == decompiled.pc && out.regs == decompiled.regs &&
+      out.mem.input.data == decompiled.data && out.cu == vm.cu - 76 &&
+      out.mem.heap.data == vm.mem.heap.data && out.mem.stack.data == vm.mem.stack.data &&
+      balance decompiled.data src == 750000 && balance decompiled.data dst == 250005 do
+    throw (IO.userError "reference and decompiled results differ")
+  let .halt .outOfCompute _ := runFuel c.prog solanaBuiltinSyscallHandler 75 vm
+    | throw (IO.userError "expected a short-fuel halt")
+  let .halt .outOfCompute _ := runFuel c.prog solanaBuiltinSyscallHandler 76 { vm with cu := 75 }
+    | throw (IO.userError "expected a short-CU halt")
+  -- Change a store offset in a copy. The new slot still decodes.
+  let changed := elf.set! (c.image.textFileOff + 8 * 5184 + 2) 161
+  let .error "relocated text does not match the certified path" := certify changed b
+    | throw (IO.userError "expected a code mismatch")
+  for other in #[b.set! 31360 7, b.set! 205 1, b.set! 21017 0, write64 b src 1,
+                 write64 b 31361 0, b.extract 0 31368] do
+    if transferGuard other then throw (IO.userError "unexpected guard acceptance")
+  IO.println s!"SPL Token v0, {c.prog.numSlots} slots, {c.image.relocCount} relocations"
+  IO.println <| s!"Transfer passed, 76 CU, source {balance b src} → {balance decompiled.data src}, " ++
+    s!"destination {balance b dst} → {balance decompiled.data dst}"
+  IO.println "Short fuel, short CU, code mismatch and six input exclusions passed"
+
+def main (args : List String) : IO Unit := do
+  match args with
+  | "--emit" :: elfPath :: inputPath :: pcs =>
+    let zeros ← pcs.mapM fun s => match s.toNat? with
+      | some n => pure n
+      | none => throw (IO.userError s!"invalid PC {s}")
+    emitPath (← IO.FS.readBinFile elfPath) (← IO.FS.readBinFile inputPath) zeros "Example" "examplePath"
+  | [] | ["--emit"] =>
+    let elf ← IO.FS.readBinFile "corpus/mainnet/spl_token.so"
+    let some sc := splTokenScenarios.find? (·.label == "Transfer")
+      | throw (IO.userError "missing Transfer scenario")
+    if args.isEmpty then regression elf sc.input else emitPath elf sc.input [4281] "SplToken" "transfer"
+  | _ => throw (IO.userError "usage: trjitt-decompile [--emit [ELF INPUT [ZERO_PC ...]]]")

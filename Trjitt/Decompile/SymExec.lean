@@ -124,6 +124,11 @@ def totalOp (w32 : Bool) (op : AluOp) : Bool :=
   | .uhmul | .shmul | .hor64 => !w32
   | _ => false
 
+/-- Unsigned division or remainder by a constant the operation does not fault on. -/
+def divisorOk (ver : Version) (w32 imm : Bool) (op : AluOp) (y : UInt64) : Bool :=
+  (op == .div || op == .mod) &&
+    (if w32 then y.toUInt32 != 0 else (if imm && ver.enablePqr then zext32 y else y) != 0)
+
 def mkAlu (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : E) : Except String E :=
   match a, b with
   | .k x, .k y =>
@@ -136,10 +141,7 @@ def mkAlu (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : E) : Except Strin
     else
       match b with
       | .k y =>
-        if (!w32 && (op == .div || op == .mod) &&
-              (if imm && ver.enablePqr then zext32 y else y) != 0) ||
-           (w32 && (op == .div || op == .mod) && y.toUInt32 != 0) then
-          .ok (.alu w32 imm op a b)
+        if divisorOk ver w32 imm op y then .ok (.alu w32 imm op a b)
         else .error "partial operation"
       | _ => .error "partial operation on symbolic divisor"
 
@@ -278,6 +280,67 @@ def writeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
       | some o => some (.heap, o)
       | none => none
 
+/-- `MemRegion.offsetOfGapped` on a region shape. -/
+def Shape.offsetOfGapped (r : Shape) (frameSz : Nat) (vaddr len : UInt64) : Option Nat :=
+  if frameSz == 0 then r.offsetOf vaddr len
+  else if vaddr ≥ r.vaddr then
+    let off := (vaddr - r.vaddr).toNat
+    let frameIdx := off / frameSz
+    let inFrame := off % frameSz
+    if frameIdx % 2 == 1 || inFrame + len.toNat > frameSz then
+      none
+    else
+      let physOff := (frameIdx / 2) * frameSz + inFrame
+      if physOff + len.toNat ≤ r.size then some physOff else none
+  else none
+
+/-- `MemRegion.isStackGapFault` on a region shape. -/
+def Shape.isStackGapFault (r : Shape) (cfg : AgaveConfig) (vaddr len : UInt64) : Bool :=
+  if !cfg.enableStackFrameGaps || cfg.stackFrameSize == 0 then false
+  else if vaddr ≥ r.vaddr then
+    let off := (vaddr - r.vaddr).toNat
+    if off < 2 * r.size then
+      let frameIdx := off / cfg.stackFrameSize
+      let inFrame := off % cfg.stackFrameSize
+      frameIdx % 2 == 1 || inFrame + len.toNat > cfg.stackFrameSize
+    else false
+  else false
+
+/-- Region dispatch for instruction loads, as `GuestMem.loadWithCfg`. -/
+def loadRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
+  if !cx.cfg.enableStackFrameGaps then readRegion cx a len
+  else
+    match cx.stack.offsetOfGapped cx.cfg.stackFrameSize a len with
+    | some o => some (.stack, o)
+    | none =>
+      if cx.stack.isStackGapFault cx.cfg a len then none
+      else
+        match cx.input.offsetOf a len with
+        | some o => some (.input, o)
+        | none =>
+          match cx.heap.offsetOf a len with
+          | some o => some (.heap, o)
+          | none =>
+            match cx.rodata.offsetOf a len with
+            | some o => some (.rodata, o)
+            | none => none
+
+/-- Region dispatch for instruction stores, as `GuestMem.storeWithCfg`. -/
+def storeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
+  if !cx.cfg.enableStackFrameGaps then writeRegion cx a len
+  else
+    match cx.stack.offsetOfGapped cx.cfg.stackFrameSize a len with
+    | some o => some (.stack, o)
+    | none =>
+      if cx.stack.isStackGapFault cx.cfg a len then none
+      else
+        match cx.input.offsetOf a len with
+        | some o => some (.input, o)
+        | none =>
+          match cx.heap.offsetOf a len with
+          | some o => some (.heap, o)
+          | none => none
+
 def St.write (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) : St :=
   match r with
   | .stack => { σ with stack := (o, w, v) :: σ.stack }
@@ -360,17 +423,17 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
   | .ldx w d s off =>
     unless regOk d && regOk s do throw "register"
     let .k base := σ.reg s | throw s!"symbolic load address at {σ.pc}"
-    let some (r, o) := readRegion cx (base + offU off) w.bytes | throw s!"load fault at {σ.pc}"
+    let some (r, o) := loadRegion cx (base + offU off) w.bytes | throw s!"load fault at {σ.pc}"
     next (σ1.put d (← σ.load cx r o w))
   | .stx w d s off =>
     unless regOk d && regOk s do throw "register"
     let .k base := σ.reg d | throw s!"symbolic store address at {σ.pc}"
-    let some (r, o) := writeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
+    let some (r, o) := storeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
     next (σ1.write r o w (σ.reg s))
   | .stImm w d off imm =>
     unless regOk d do throw "register"
     let .k base := σ.reg d | throw s!"symbolic store address at {σ.pc}"
-    let some (r, o) := writeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
+    let some (r, o) := storeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
     next (σ1.write r o w (.k (sext32To64 imm)))
   | .ja off => .ok (.next { σ1 with pc := jumpTargetPc σ.pc off }, hints, [])
   | .jcc64Imm c d off imm =>

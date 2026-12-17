@@ -1,5 +1,5 @@
 import Trjitt.Decompile.Replay
-import Trjitt.Decompile.SplToken
+import Trjitt.Decompile.Witness
 import Trjitt.MainnetInputs
 
 /-!
@@ -15,6 +15,14 @@ open Trjitt.Decompile Trjitt.Decompile.SplToken
 private def hexByte (x : UInt8) : String :=
   let ds := String.ofList (Nat.toDigits 16 x.toNat)
   if x < 16 then "0" ++ ds else ds
+
+private def pinned (file : String) : IO ByteArray := do
+  let b ← IO.FS.readBinFile ("corpus/mainnet/" ++ file)
+  let hash := String.join ((sha256 b).data.toList.map hexByte)
+  let manifest ← IO.FS.readFile "corpus/mainnet.sha256"
+  unless (manifest.splitOn "\n").any (·.startsWith (hash ++ "  " ++ file ++ "  ")) do
+    throw (IO.userError s!"manifest mismatch for {file}, got {hash}")
+  return b
 
 private def traceWords (image : LoadedElf) (prog : VerifiedProgram)
     (initial : VmState) : IO String := do
@@ -42,17 +50,17 @@ private def traceWords (image : LoadedElf) (prog : VerifiedProgram)
   throw (IO.userError "trace exceeds CU budget")
 
 private def emitPath (elf b : ByteArray)
-    (ns fn : String) : IO Unit := do
+    (ns fn : String) : IO String := do
   let .ok image := parseElf elf | throw (IO.userError "ELF relocation failed")
   unless image.version == .v0 do throw (IO.userError "expected v0")
   let .ok p := verifyProgram image.version image.text image.entryPc
     | throw (IO.userError "verification failed")
   let rows ← traceWords image p (scenarioVm image p b 200000)
-  IO.println s!"import Trjitt.Decompile.Generate\n\nnamespace Trjitt.Decompile.{ns}\n"
-  IO.println "set_option maxHeartbeats 3000000\nset_option maxRecDepth 32768"
-  IO.println "set_option synthInstance.maxSize 2048\n"
-  IO.println s!"#decompile {fn} from [\n{rows}\n]\n"
-  IO.println s!"#trjitt_verify_axioms {fn}_returns\nend Trjitt.Decompile.{ns}"
+  return s!"import Trjitt.Decompile.Generate\n\nnamespace Trjitt.Decompile.{ns}\n\n" ++
+    "set_option maxHeartbeats 3000000\nset_option maxRecDepth 32768\n" ++
+    "set_option synthInstance.maxSize 2048\n\n" ++
+    s!"#decompile {fn} from [\n{rows}\n]\n\n" ++
+    s!"#trjitt_verify_axioms {fn}_returns\nend Trjitt.Decompile.{ns}\n"
 
 private def regression (elf b : ByteArray) : IO Unit := do
   let c ← match certify elf with
@@ -102,14 +110,17 @@ private def regression (elf b : ByteArray) : IO Unit := do
 def main (args : List String) : IO Unit := do
   match args with
   | ["--emit", elfPath, inputPath] =>
-    emitPath (← IO.FS.readBinFile elfPath) (← IO.FS.readBinFile inputPath) "Example" "examplePath"
-  | [] | ["--emit"] =>
-    let elf ← IO.FS.readBinFile "corpus/mainnet/spl_token.so"
+    IO.print (← emitPath (← IO.FS.readBinFile elfPath) (← IO.FS.readBinFile inputPath) "Example" "examplePath")
+  | [] | ["--check"] | ["--emit"] =>
+    let elf ← pinned "spl_token.so"
     let some sc := splTokenScenarios.find? (·.label == "Transfer")
       | throw (IO.userError "missing Transfer scenario")
-    if args.isEmpty then
+    let proposal ← emitPath elf sc.input "SplToken" "transfer"
+    if args != ["--emit"] then
+      unless proposal == (← IO.FS.readFile "Trjitt/Decompile/Transfer.lean") do
+        throw (IO.userError "Transfer.lean differs from the emitted module")
       regression elf sc.input
-      let elf22 ← IO.FS.readBinFile "corpus/mainnet/spl_token_2022.so"
+      let elf22 ← pinned "spl_token_2022.so"
       Token2022.replayLoops (← IO.ofExcept (Trjitt.Decompile.decompile elf22))
-    else emitPath elf sc.input "SplToken" "transfer"
-  | _ => throw (IO.userError "usage: trjitt-decompile [--emit [ELF INPUT]]")
+    else IO.print proposal
+  | _ => throw (IO.userError "usage: trjitt-decompile [--check | --emit [ELF INPUT]]")

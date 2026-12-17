@@ -1,7 +1,5 @@
 import Trjitt.Decompile.Generate
 
-/-! The non-native, single-signer Transfer path in the pinned SPL Token program. -/
-
 namespace Trjitt.Decompile.SplToken
 
 set_option maxHeartbeats 3000000

@@ -663,6 +663,39 @@ private def parsePtDynamic (elf : ByteArray) (ePhoff ePhentsize ePhnum : Nat) : 
       else if tag == 18 then tbl := { tbl with dtRelSz := val }        -- DT_RELSZ
     return tbl
 
+/-- The key the runtime gives an internal call target: Murmur3-32 of the target's 64-bit
+    little-endian pc (Agave `register_function`, Firedancer `fd_pchash`). -/
+def pcHash (pc : Nat) : UInt32 :=
+  murmur3_32 ((List.range 8).foldl (fun b i => b.push (pc / 2 ^ (8 * i) % 256).toUInt8)
+    ByteArray.empty)
+
+/-- The bytes the runtime maps for the text: trjitt's `text` keeps every internal call in
+    the relative form its decoder reads (`src = 1`, `imm = target - (pc + 1)`) and every
+    syscall with `src = 0`, while the runtime's loader leaves the ELF's register byte on every
+    call and writes `imm = pcHash target` for an internal one (Agave `elf.rs` relocation of
+    `R_BPF_64_32` and `fixup_relative_calls`; `Svm.Elf`). Given the
+    image before relocation `orig` and after `img`, with the text at `textOff`, return `img`
+    with each internal call slot restored to the runtime's encoding. -/
+def runtimeCallEncoding (text orig img : ByteArray) (textOff : Nat) : ByteArray := Id.run do
+  let mut out := img
+  let mut skip := false
+  for pc in [0:text.size / 8] do
+    if skip then
+      skip := false
+    else
+      let pos := pc * 8
+      let opc := text.get! pos
+      if opc == 0x18 then
+        skip := true
+      else if opc == 0x85 then
+        -- The runtime keeps the ELF's register byte on every call, syscalls included.
+        out := out.set! (textOff + pos + 1) (orig.get! (textOff + pos + 1))
+        if ((text.get! (pos + 1)) >>> 4) &&& 0x0F == 1 then
+          let tgt : Int := (pc : Int) + 1 + (Int32.ofUInt32 (readU32LE text (pos + 4))).toInt
+          if 0 ≤ tgt then
+            out := writeU32LE out (textOff + pos + 4) (pcHash tgt.toNat)
+  return out
+
 /-- Structurally-recursive `LDDW`-safe loop for `tagLegacyInternalCalls`:
     - When opcode byte at `textRoOff + pc * 8` is `0x18` (`LDDW`, 16 bytes), advances by `pc + 2`
       so an upper 64-bit immediate word whose low byte happens to be `0x85` with `src = 0` is
@@ -946,6 +979,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
       if sh.shSize > 0 then
         let dst := shRelBase sh - lowestAddr
         rodata := copyBytesInto rodata dst elf sh.shOffset sh.shSize
+    let orig := rodata
 
     -- Collect `.text` slots targeted by `R_BPF_64_32` so legacy PC-relative call tagging skips them
     let mut isRel32Slot : Array Bool := Array.replicate (textSh.shSize / 8) false
@@ -1064,7 +1098,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
         none
     return {
       eFlags
-      rodata
+      rodata := runtimeCallEncoding text orig rodata textRoOff
       rodataVaddr
       text
       textVaddr

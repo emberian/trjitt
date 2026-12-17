@@ -45,36 +45,36 @@ theorem nat_compare_eq_iff (a b : Nat) :
     · rename_i _ hne
       exact ⟨fun h => Ordering.noConfusion h, fun heq => absurd heq hne⟩
 
-/-- Finite-map variable environment (`O(log D)` balanced `Std.TreeMap`, zero heap closure chains)
-    mapping variable IDs to runtime values. -/
+/-- Variable environment: an association list from variable ids to values, newest binding
+    first. A lookup returns the first entry with the requested id, so `set` shadows earlier
+    bindings. The list form reduces well under `whnf` and in the kernel, which the proofs that
+    `#trjitt_reflect_def` generates rely on: there a lookup of a literal id is closed by `rfl`. -/
 structure LcnfEnv where
-  map : Std.TreeMap Nat LcnfVal compare
+  entries : List (Nat × LcnfVal)
 
-instance : Inhabited LcnfEnv := ⟨⟨∅⟩⟩
+instance : Inhabited LcnfEnv := ⟨⟨[]⟩⟩
 
-def LcnfEnv.empty : LcnfEnv := ⟨∅⟩
+def LcnfEnv.empty : LcnfEnv := ⟨[]⟩
 
-@[inline] def LcnfEnv.get (env : LcnfEnv) (k : Nat) : Option LcnfVal :=
-  env.map[k]?
+/-- First value bound to `k` in an association list. -/
+def LcnfEnv.lookup : List (Nat × LcnfVal) → Nat → Option LcnfVal
+  | [], _ => none
+  | (id, v) :: rest, k => bif k == id then some v else LcnfEnv.lookup rest k
+
+def LcnfEnv.get (env : LcnfEnv) (k : Nat) : Option LcnfVal :=
+  LcnfEnv.lookup env.entries k
 
 instance : CoeFun LcnfEnv (fun _ => Nat → Option LcnfVal) := ⟨LcnfEnv.get⟩
 
-@[inline] def LcnfEnv.set (env : LcnfEnv) (id : Nat) (v : LcnfVal) : LcnfEnv :=
-  ⟨env.map.insert id v⟩
+def LcnfEnv.set (env : LcnfEnv) (id : Nat) (v : LcnfVal) : LcnfEnv :=
+  ⟨(id, v) :: env.entries⟩
 
-@[simp] theorem LcnfEnv.empty_apply (k : Nat) : LcnfEnv.empty k = none :=
-  Std.TreeMap.getElem?_emptyc
+@[simp] theorem LcnfEnv.empty_apply (k : Nat) : LcnfEnv.empty k = none := rfl
 
 @[simp] theorem LcnfEnv.set_apply (env : LcnfEnv) (id k : Nat) (v : LcnfVal) :
     (env.set id v) k = if k == id then some v else env k := by
-  change (env.map.insert id v)[k]? = if k == id then some v else env.map[k]?
-  rw [Std.TreeMap.getElem?_insert]
-  by_cases h : k = id
-  · subst h
-    have hc : compare k k = Ordering.eq := (nat_compare_eq_iff k k).mpr rfl
-    simp only [hc, ↓reduceIte, beq_self_eq_true]
-  · have hc : compare id k ≠ Ordering.eq := fun heq => h ((nat_compare_eq_iff id k).mp heq).symm
-    simp only [hc, ↓reduceIte, beq_eq_false_iff_ne.mpr h, Bool.false_eq_true]
+  change (bif k == id then some v else LcnfEnv.lookup env.entries k) = _
+  cases k == id <;> rfl
 
 @[simp] theorem LcnfEnv.set_self (env : LcnfEnv) (id : Nat) (v : LcnfVal) :
     (env.set id v) id = some v := by

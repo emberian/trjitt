@@ -1,3 +1,4 @@
+import Trjitt.Decompile.Replay
 import Trjitt.Decompile.SplToken
 import Trjitt.MainnetInputs
 
@@ -106,5 +107,9 @@ def main (args : List String) : IO Unit := do
     let elf ← IO.FS.readBinFile "corpus/mainnet/spl_token.so"
     let some sc := splTokenScenarios.find? (·.label == "Transfer")
       | throw (IO.userError "missing Transfer scenario")
-    if args.isEmpty then regression elf sc.input else emitPath elf sc.input "SplToken" "transfer"
+    if args.isEmpty then
+      regression elf sc.input
+      let elf22 ← IO.FS.readBinFile "corpus/mainnet/spl_token_2022.so"
+      Token2022.replayLoops (← IO.ofExcept (Trjitt.Decompile.decompile elf22))
+    else emitPath elf sc.input "SplToken" "transfer"
   | _ => throw (IO.userError "usage: trjitt-decompile [--emit [ELF INPUT]]")

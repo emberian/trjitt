@@ -147,6 +147,62 @@ CU charge. `CpiContract sys hash W` covers an arbitrary CPI callee writing
 inside `W`. The built-in handler aborts both invoke entry points without
 effects, so it meets every CPI contract and never continues.
 
+## Symbolic execution
+
+[SymExec](../Trjitt/Decompile/SymExec.lean) is a total function `Sym.run`
+over symbolic states: registers and memory contents are expressions over
+the serialized input bytes, while PCs, call frames and every address stay
+concrete. A branch whose condition does not fold follows a hint (or an
+oracle input) and records the condition it assumed. The run fails rather
+than guess on a symbolic address, an indirect call, a syscall other than
+`sol_memcpy_` and `sol_log_`, a division by a symbolic or zero divisor, or
+a charge past its compute budget. Instruction loads and stores dispatch as
+`loadWithCfg` and `storeWithCfg`, including v0 stack frame gaps.
+
+[SymStep](../Trjitt/Decompile/SymStep.lean) proves it once for every
+program:
+
+```lean
+theorem run_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk sys)
+    (hbud : (budget : Int) ≤ c0) :
+    ∀ n σ s hints acc o h' conds, Rel cx ρ c0 σ s →
+      run cx oracle stop budget n σ hints acc = .ok (o, h', conds) →
+      (∀ x ∈ conds, x.holds ρ) →
+      ∃ s', Rel cx ρ c0 o.st s' ∧ ∃ k, ∀ fuel, runFuel p sys (k + fuel) s =
+        (match o with
+          | .next _ => runFuel p sys fuel s'
+          | .exit _ => .halt .ok s')
+```
+
+`Rel` relates the PC, registers, saved frames, the compute units (initial
+budget less the charged units), every stack, heap and input byte (as the
+evaluation of its symbolic cell under `ρ`) and the read-only bytes the
+context names. `Agrees` says each instruction the context lists is the one
+the verified program fetches. `SysOk sys` asks that the copy and log
+syscalls continue and meet `Contract.CopyOk` (with its frame) or
+`Contract.LogOk` whenever the reference preconditions hold;
+`sys_ok_builtin` proves this for `solanaBuiltinSyscallHandler`.
+
+`trjitt-decompile --sym` measures a run on the pinned Token-2022 image
+with the example TransferChecked input, concrete and with the three amounts
+symbolic.
+
+Open in this lane, in order. A context built from the pinned image whose
+`Agrees` is discharged through `Fetch`, and a kernel-checked run of the
+unextended TransferChecked path; the static precondition is then the
+known bytes plus the recorded conditions, restated over account fields.
+The TLV scan needs a loop rule: the executor keeps addresses concrete, so
+a scan over an arbitrary extension list needs symbolic cursor addresses
+(base plus a variable) and a loop invariant through `iterate_sound`.
+The syscall slice functions (`resolveReadSlice`, `blitGuestSliceFrom`,
+hence `Contract.locate`) translate stack addresses without frame gaps,
+while instruction loads use `offsetOfGapped`. With
+`enableStackFrameGaps` (v0 under `AgaveConfig.forElf`) a syscall slice in
+any frame but the first therefore addresses different bytes than a load
+of the same address. The Token-2022 image is verified with
+`AgaveConfig.forVersion` (no gaps), so its runs are unaffected; the
+executor mirrors both behaviors as specified.
+
 ## Transfer hooks and limits
 
 [Hook.pending](../Trjitt/Decompile/Hook.lean) checks a zero-fee TransferChecked

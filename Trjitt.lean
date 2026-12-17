@@ -5,6 +5,7 @@ import Trjitt.FastBitVec
 import Trjitt.FastByteSlab
 import Trjitt.ArenaSlabs
 import Trjitt.ElfReloc
+import Trjitt.ElfWrite
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.SvmSyscalls
@@ -49,6 +50,7 @@ import Trjitt.Lcnf.Sem
 import Trjitt.Lcnf.LinearCheck
 import Trjitt.Lcnf.LinearExec
 import Trjitt.Lcnf.LowerToSbpf
+import Trjitt.Lcnf.Elf
 import Trjitt.Lcnf.CicSound
 import Trjitt.Lcnf.ReflectDef
 import Trjitt.Emit.ConstDiv

@@ -484,4 +484,638 @@ theorem mkAlu_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {a b e : E} (�
           · cases h
         · cases h
 
+/-! ## Bookkeeping -/
+
+@[simp] theorem St.write_used (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) :
+    (σ.write r o w v).used = σ.used := by
+  cases r <;> rfl
+
+theorem Rel.reg {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {r : Reg} (hr : regOk r = true) : s.getReg r = (σ.reg r).eval ρ :=
+  hR.regs r.toNat (by simpa [regOk] using hr)
+
+theorem Rel.put {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {d : Reg} (hd : regOk d = true) (e : E) :
+    Rel cx ρ c0 (σ.put d e) (s.setReg d (e.eval ρ)) := by
+  have hd' : d.toNat < 11 := by simpa [regOk] using hd
+  refine { hR with nregs := ?_, nsym := ?_, regs := ?_ }
+  · simp only [VmState.setReg, array_set_bang_size, hR.nregs]
+  · simp only [St.put, array_set_bang_size, hR.nsym]
+  · intro i hi
+    simp only [VmState.setReg, St.put]
+    by_cases h : d.toNat = i
+    · subst h
+      rw [getElem_bang_set_bang_self _ _ _ (by rw [hR.nregs]; exact hd'),
+        getElem_bang_set_bang_self _ _ _ (by rw [hR.nsym]; exact hd')]
+    · rw [getElem_bang_set_bang_ne _ _ _ _ h, getElem_bang_set_bang_ne _ _ _ _ h]
+      exact hR.regs i hi
+
+theorem Rel.jump {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {n m : Nat} (h : m = n) :
+    Rel cx ρ c0 { σ with pc := n } { s with pc := m } :=
+  { hR with pc := h }
+
+theorem cu_pred {x : Int64} (h : ¬x ≤ 0) : (x - 1).toInt = x.toInt - 1 := by
+  have hl := x.toInt_lt
+  have hg : 0 < x.toInt := by
+    have := mt Int64.le_iff_toInt_le.mpr h
+    change ¬x.toInt ≤ 0 at this
+    omega
+  rw [Int64.toInt_sub, show (1 : Int64).toInt = 1 from rfl,
+    Int.bmod_eq_of_le (by omega) (by omega)]
+
+theorem Rel.tick {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) (hb : σ.used + 1 ≤ c0) :
+    ¬s.cu ≤ 0 ∧ Rel cx ρ c0 { σ with used := σ.used + 1, steps := σ.steps + 1 }
+      { s with cu := s.cu - 1 } := by
+  have hc := hR.cu
+  have hpos : ¬s.cu ≤ 0 := by
+    intro h
+    have := Int64.le_iff_toInt_le.mp h
+    change s.cu.toInt ≤ 0 at this
+    omega
+  refine ⟨hpos, { hR with cu := ?_ }⟩
+  rw [cu_pred hpos, hc]
+  push_cast
+  omega
+
+/-- Where the reference step lands, for each symbolic outcome. -/
+def Res (cx : Ctx) (ρ : Env) (c0 : Int) : Out → StepOutcome → Prop
+  | .next σ, .cont s => Rel cx ρ c0 σ s
+  | .exit σ, .halt .ok s => Rel cx ρ c0 σ s
+  | _, _ => False
+
+def Out.st : Out → St
+  | .next σ => σ
+  | .exit σ => σ
+
+/-- The context describes the program: same version and configuration, and
+every instruction the context lists is the one the program fetches. -/
+structure Agrees (cx : Ctx) (p : VerifiedProgram) : Prop where
+  ver : cx.ver = p.version
+  cfg : cx.cfg = p.cfg
+  code : ∀ pc i, cx.code.fetch pc = some i → Fetch p pc i
+
+theorem mkEndian_eval (ρ : Env) (k : EndianKind) (a : E) :
+    (mkEndian k a).eval ρ = evalEndian k (a.eval ρ) := by
+  cases a <;> rfl
+
+theorem branch_sound {oracle : Option Env} {σ : St} {hints h' : List Bool} {w32 : Bool}
+    {c : JmpCond} {a b : E} {off : Int16} {o : Out} {conds : List Cond} {ρ : Env}
+    (h : branch oracle σ hints w32 c a b off = .ok (o, h', conds))
+    (hc : ∀ x ∈ conds, x.holds ρ) :
+    o = Out.next ({ σ with used := σ.used + 1, steps := σ.steps + 1, pc := if evalJcc w32 c (a.eval ρ) (b.eval ρ) then jumpTargetPc σ.pc off else σ.pc + 1 }) := by
+  unfold branch at h
+  split at h
+  · cases h; rfl
+  · split at h
+    · cases h
+      have := hc _ (List.mem_singleton_self _)
+      simp only [Cond.holds] at this
+      rw [this]
+    · split at h
+      · cases h
+        have := hc _ (List.mem_singleton_self _)
+        simp only [Cond.holds] at this
+        rw [this]
+      · cases h
+
+
+/-! ## Call frames -/
+
+theorem push_get! {α : Type} [Inhabited α] (a : Array α) (x : α) (i : Nat) : (a.push x)[i]! = if i < a.size then a[i]! else if i = a.size then x else default := by
+  simp only [getElem!_def, Array.getElem?_push]
+  by_cases h : i < a.size
+  · simp [h, Nat.ne_of_lt h]
+  · by_cases h2 : i = a.size
+    · simp [h2]
+    · simp [h, h2]
+theorem pop_get! {α : Type} [Inhabited α] (a : Array α) (i : Nat) (h : i < a.size - 1) : a.pop[i]! = a[i]! := by
+  simp only [getElem!_def, Array.getElem?_pop, h, ↓reduceIte]
+theorem back?_some {α : Type} [Inhabited α] (a : Array α) (x : α) (h : a.back? = some x) : 0 < a.size ∧ a.back! = x := by
+  simp only [Array.back?] at h
+  obtain ⟨hlt, _⟩ := Array.getElem?_eq_some_iff.mp h
+  refine ⟨by omega, ?_⟩
+  show a[a.size - 1]! = x
+  simp [getElem!_def, h]
+theorem back?_none {α : Type} (a : Array α) (h : a.back? = none) : a.size = 0 := by
+  simp only [Array.back?] at h
+  rw [Array.getElem?_eq_none_iff] at h
+  omega
+
+theorem Rel.call {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {fr : Frame} {cf : CallFrame} (hfr : FrameRel ρ fr cf) (n : Nat) :
+    Rel cx ρ c0 { σ with frames := σ.frames.push fr, pc := n }
+      { s with frames := s.frames.push cf, pc := n } := by
+  refine { hR with pc := rfl, nframes := ?_, frames := ?_ }
+  · simp [hR.nframes]
+  · intro i hi
+    simp only [Array.size_push] at hi
+    rw [push_get!, push_get!, hR.nframes]
+    by_cases h : i < σ.frames.size
+    · simp only [h, ↓reduceIte]; exact hR.frames i h
+    · have hi' : i = σ.frames.size := by omega
+      subst hi'
+      simp only [Nat.lt_irrefl, ↓reduceIte]
+      exact hfr
+
+theorem Rel.ret {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {n m : Nat} (h : m = n) :
+    Rel cx ρ c0 { σ with frames := σ.frames.pop, pc := n }
+      { s with frames := s.frames.pop, pc := m } := by
+  refine { hR with pc := h, nframes := ?_, frames := ?_ }
+  · simp [hR.nframes]
+  · intro i hi
+    simp only [Array.size_pop] at hi
+    rw [pop_get! _ _ hi, pop_get! _ _ (by rw [hR.nframes]; exact hi)]
+    exact hR.frames i (by omega)
+
+section cases
+set_option linter.unusedVariables false
+variable {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env}
+    {c0 : Int} {σ : St} {s : VmState} {oracle : Option Env} {hints h' : List Bool} {o : Out}
+    {conds : List Cond}
+
+
+theorem step_alu64Imm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {op : AluOp} {d : Reg} {imm : Int32} (hf : cx.code.fetch σ.pc = some (.alu64Imm op d imm)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hd
+    cases hm : mkAlu cx.ver false true op (σ.reg d) (.k (sext32To64 imm)) with
+    | error _ => rw [hm] at hs; cases hs
+    | ok e =>
+      rw [hm] at hs
+      cases hs
+      obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+      have hval := mkAlu_sound ρ hv hm
+      have hc : evalAlu64 p.version op true ({ s with cu := s.cu - 1 }.getReg d) (sext32To64 imm) = some (e.eval ρ) := by
+        rw [← ha.ver]
+        show evalAlu cx.ver false true op (s.getReg d) _ = _
+        rw [hR.reg hd]
+        exact hval
+      rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+      dsimp only
+      rw [hc]
+      refine Rel.jump (hT.put hd e) ?_
+      simp [VmState.setReg, hR.pc]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_alu64Reg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {op : AluOp} {d src : Reg} (hf : cx.code.fetch σ.pc = some (.alu64Reg op d src)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hds
+    rw [Bool.and_eq_true] at hds
+    obtain ⟨hd, hsr⟩ := hds
+    cases hm : mkAlu cx.ver false false op (σ.reg d) (σ.reg src) with
+    | error _ => rw [hm] at hs; cases hs
+    | ok e =>
+      rw [hm] at hs
+      cases hs
+      obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+      have hval := mkAlu_sound ρ hv hm
+      have hc : evalAlu64 p.version op false ({ s with cu := s.cu - 1 }.getReg d) ({ s with cu := s.cu - 1 }.getReg src) = some (e.eval ρ) := by
+        rw [← ha.ver]
+        show evalAlu cx.ver false false op (s.getReg d) (s.getReg src) = _
+        rw [hR.reg hd, hR.reg hsr]
+        exact hval
+      rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+      dsimp only
+      rw [hc]
+      refine Rel.jump (hT.put hd e) ?_
+      simp [VmState.setReg, hR.pc]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_alu32Imm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {op : AluOp} {d : Reg} {imm : Int32} (hf : cx.code.fetch σ.pc = some (.alu32Imm op d imm)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hd
+    cases hm : mkAlu cx.ver true true op (σ.reg d) (.k (sext32To64 imm)) with
+    | error _ => rw [hm] at hs; cases hs
+    | ok e =>
+      rw [hm] at hs
+      cases hs
+      obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+      have hval := mkAlu_sound ρ hv hm
+      have hc : evalAlu32 p.version op true ({ s with cu := s.cu - 1 }.getReg d) (sext32To64 imm) = some (e.eval ρ) := by
+        rw [← ha.ver]
+        show evalAlu cx.ver true true op (s.getReg d) _ = _
+        rw [hR.reg hd]
+        exact hval
+      rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+      dsimp only
+      rw [hc]
+      refine Rel.jump (hT.put hd e) ?_
+      simp [VmState.setReg, hR.pc]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_alu32Reg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {op : AluOp} {d src : Reg} (hf : cx.code.fetch σ.pc = some (.alu32Reg op d src)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hds
+    rw [Bool.and_eq_true] at hds
+    obtain ⟨hd, hsr⟩ := hds
+    cases hm : mkAlu cx.ver true false op (σ.reg d) (σ.reg src) with
+    | error _ => rw [hm] at hs; cases hs
+    | ok e =>
+      rw [hm] at hs
+      cases hs
+      obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+      have hval := mkAlu_sound ρ hv hm
+      have hc : evalAlu32 p.version op false ({ s with cu := s.cu - 1 }.getReg d) ({ s with cu := s.cu - 1 }.getReg src) = some (e.eval ρ) := by
+        rw [← ha.ver]
+        show evalAlu cx.ver true false op (s.getReg d) (s.getReg src) = _
+        rw [hR.reg hd, hR.reg hsr]
+        exact hval
+      rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+      dsimp only
+      rw [hc]
+      refine Rel.jump (hT.put hd e) ?_
+      simp [VmState.setReg, hR.pc]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_endian (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {kind : EndianKind} {d : Reg} (hf : cx.code.fetch σ.pc = some (.endian kind d)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hd
+    cases hs
+    obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+    rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+    dsimp only
+    have := (hT.put hd (mkEndian kind (σ.reg d)))
+    rw [mkEndian_eval, ← hR.reg hd] at this
+    refine Rel.jump this ?_
+    simp [VmState.setReg, hR.pc]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_lddw (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {d : Reg} {imm : UInt64} (hf : cx.code.fetch σ.pc = some (.lddw d imm)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hd
+    cases hs
+    obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+    rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+    dsimp only
+    refine Rel.jump (hT.put hd (.k imm)) ?_
+    simp [VmState.setReg, hR.pc]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_ja (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {off : Int16} (hf : cx.code.fetch σ.pc = some (.ja off)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  cases hs
+  obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st] using hb)
+  rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+  dsimp only
+  refine Rel.jump hT ?_
+  simp [hR.pc]
+
+theorem step_ldx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {w : MemWidth} {d src : Reg} {off : Int16} (hf : cx.code.fetch σ.pc = some (.ldx w d src off)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hds
+    rw [Bool.and_eq_true] at hds
+    obtain ⟨hd, hsr⟩ := hds
+    split at hs
+    · rename_i base hbase
+      split at hs
+      · rename_i r o' hl
+        cases hld : σ.load cx r o' w with
+        | error _ => rw [hld] at hs; cases hs
+        | ok e =>
+          rw [hld] at hs
+          cases hs
+          obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+          obtain ⟨hmem, hfit⟩ := load_dispatch hR hl
+          have he := load_eval hR hld hfit
+          have haddr : s.getReg src = base := by rw [hR.reg hsr, hbase]; rfl
+          have hc : s.mem.loadWithCfg p.cfg w
+              ({ s with cu := s.cu - 1 }.getReg src + Int64.toUInt64 (Int64.ofInt off.toInt)) =
+              some (e.eval ρ) := by
+            rw [← ha.cfg]
+            show s.mem.loadWithCfg cx.cfg w (s.getReg src + offU off) = _
+            rw [haddr, hmem, he]
+          rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+          dsimp only
+          rw [hc]
+          refine Rel.jump (hT.put hd e) ?_
+          simp [VmState.setReg, hR.pc]
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_stx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {w : MemWidth} {d src : Reg} {off : Int16} (hf : cx.code.fetch σ.pc = some (.stx w d src off)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hds
+    rw [Bool.and_eq_true] at hds
+    obtain ⟨hd, hsr⟩ := hds
+    split at hs
+    · rename_i base hbase
+      split at hs
+      · rename_i r o' hl
+        cases hs
+        obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.write_used] using hb)
+        obtain ⟨hr, hmem, hfit⟩ := store_dispatch hR hl (v := (σ.reg src).eval ρ)
+        have haddr : s.getReg d = base := by rw [hR.reg hd, hbase]; rfl
+        have hc : s.mem.storeWithCfg p.cfg w
+            ({ s with cu := s.cu - 1 }.getReg d + Int64.toUInt64 (Int64.ofInt off.toInt))
+            ({ s with cu := s.cu - 1 }.getReg src) =
+            some (setRgn s.mem r (writeBytesLE (rgnData s.mem r) o' w ((σ.reg src).eval ρ))) := by
+          rw [← ha.cfg]
+          show s.mem.storeWithCfg cx.cfg w (s.getReg d + offU off) (s.getReg src) = _
+          rw [haddr, hR.reg hsr, hmem]
+        rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+        dsimp only
+        rw [hc]
+        refine Rel.jump (hT.write hr (σ.reg src) hfit) ?_
+        simp [hR.pc]
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_stImm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {w : MemWidth} {d : Reg} {off : Int16} {imm : Int32}
+    (hf : cx.code.fetch σ.pc = some (.stImm w d off imm)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hd
+    split at hs
+    · rename_i base hbase
+      split at hs
+      · rename_i r o' hl
+        cases hs
+        obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.write_used] using hb)
+        obtain ⟨hr, hmem, hfit⟩ := store_dispatch hR hl (v := sext32To64 imm)
+        have haddr : s.getReg d = base := by rw [hR.reg hd, hbase]; rfl
+        have hc : s.mem.storeWithCfg p.cfg w
+            ({ s with cu := s.cu - 1 }.getReg d + Int64.toUInt64 (Int64.ofInt off.toInt))
+            (sext32To64 imm) =
+            some (setRgn s.mem r (writeBytesLE (rgnData s.mem r) o' w ((E.k (sext32To64 imm)).eval ρ))) := by
+          rw [← ha.cfg]
+          show s.mem.storeWithCfg cx.cfg w (s.getReg d + offU off) _ = _
+          rw [haddr, hmem]
+          rfl
+        rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+        dsimp only
+        rw [hc]
+        refine Rel.jump (hT.write hr (.k (sext32To64 imm)) hfit) ?_
+        simp [hR.pc]
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_jcc64Imm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0) (hc : ∀ x ∈ conds, x.holds ρ)
+    {c : JmpCond} {d : Reg} {off : Int16} {imm : Int32} (hf : cx.code.fetch σ.pc = some (.jcc64Imm c d off imm)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hd
+    have ho := branch_sound hs hc
+    subst ho
+    obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st] using hb)
+    have hg : ({ s with cu := s.cu - 1 } : VmState).getReg d = (σ.reg d).eval ρ := hR.reg hd
+    rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+    dsimp only
+    rw [hg]
+    refine Rel.jump hT ?_
+    simp [evalJcc, hR.pc, E.eval, Insn.slots]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_jcc64Reg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0) (hc : ∀ x ∈ conds, x.holds ρ)
+    {c : JmpCond} {d src : Reg} {off : Int16} (hf : cx.code.fetch σ.pc = some (.jcc64Reg c d src off)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hds
+    rw [Bool.and_eq_true] at hds
+    obtain ⟨hd, hsr⟩ := hds
+    have ho := branch_sound hs hc
+    subst ho
+    obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st] using hb)
+    have hg : ({ s with cu := s.cu - 1 } : VmState).getReg d = (σ.reg d).eval ρ := hR.reg hd
+    have hg2 : ({ s with cu := s.cu - 1 } : VmState).getReg src = (σ.reg src).eval ρ := hR.reg hsr
+    rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+    dsimp only
+    rw [hg, hg2]
+    refine Rel.jump hT ?_
+    simp [evalJcc, hR.pc, E.eval, Insn.slots]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_jcc32Imm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0) (hc : ∀ x ∈ conds, x.holds ρ)
+    {c : JmpCond} {d : Reg} {off : Int16} {imm : Int32} (hf : cx.code.fetch σ.pc = some (.jcc32Imm c d off imm)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hd
+    have ho := branch_sound hs hc
+    subst ho
+    obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st] using hb)
+    have hg : ({ s with cu := s.cu - 1 } : VmState).getReg d = (σ.reg d).eval ρ := hR.reg hd
+    rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+    dsimp only
+    rw [hg]
+    refine Rel.jump hT ?_
+    simp [evalJcc, hR.pc, E.eval, Insn.slots]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_jcc32Reg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0) (hc : ∀ x ∈ conds, x.holds ρ)
+    {c : JmpCond} {d src : Reg} {off : Int16} (hf : cx.code.fetch σ.pc = some (.jcc32Reg c d src off)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hds
+    rw [Bool.and_eq_true] at hds
+    obtain ⟨hd, hsr⟩ := hds
+    have ho := branch_sound hs hc
+    subst ho
+    obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st] using hb)
+    have hg : ({ s with cu := s.cu - 1 } : VmState).getReg d = (σ.reg d).eval ρ := hR.reg hd
+    have hg2 : ({ s with cu := s.cu - 1 } : VmState).getReg src = (σ.reg src).eval ρ := hR.reg hsr
+    rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+    dsimp only
+    rw [hg, hg2]
+    refine Rel.jump hT ?_
+    simp [evalJcc, hR.pc, E.eval, Insn.slots]
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_callImm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {tgt : Nat} (hf : cx.code.fetch σ.pc = some (.callImm tgt)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i i' hft
+    split at hs
+    · rename_i hdepth
+      cases hm : mkAlu cx.ver false false .add (σ.reg 10) (.k (callFrameBump cx.ver cx.cfg)) with
+      | error _ => rw [hm] at hs; cases hs
+      | ok r10 =>
+        rw [hm] at hs
+        cases hs
+        obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+        have hval := mkAlu_sound ρ hv hm
+        have h10 : r10.eval ρ = (σ.reg 10).eval ρ + callFrameBump cx.ver cx.cfg := by
+          simp only [evalAlu, evalAlu64, E.eval, Bool.false_eq_true, ↓reduceIte] at hval
+          exact (Option.some.inj hval).symm
+        have hFt := ha.code _ _ hft
+        have c1 : ¬((tgt ≥ p.numSlots || p.insns[tgt]!.isNone) = true) := by
+          simp [hFt.2, Nat.not_le.mpr hFt.1]
+        have c2 : ¬(s.frames.size + 1 ≥ p.cfg.maxCallDepth) := by
+          rw [← ha.cfg, hR.nframes]
+          simpa using hdepth
+        rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+        dsimp only
+        rw [ite_eq_right c1, ite_eq_right c2]
+        have hput := hT.put (d := 10) (by decide) r10
+        rw [h10, ← hR.reg (r := 10) (by decide), ha.ver, ha.cfg] at hput
+        refine (hput.call ?_ tgt)
+        exact ⟨hR.reg (by decide), hR.reg (by decide), hR.reg (by decide), hR.reg (by decide),
+          hR.reg (by decide), by simp [hR.pc, Insn.slots]⟩
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem step_callReg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    {r : Reg} (hf : cx.code.fetch σ.pc = some (.callReg r)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  cases hs
+
+theorem step_exit (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    (hf : cx.code.fetch σ.pc = some .exit) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  split at hs
+  · rename_i hnone
+    cases hs
+    obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st] using hb)
+    have hz := back?_none _ hnone
+    rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+    dsimp only
+    rw [ite_eq_right (by rw [hR.nframes, hz]; decide)]
+    exact hT
+  · rename_i fr hfr
+    cases hs
+    obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+    obtain ⟨hsz, hback⟩ := back?_some _ _ hfr
+    have hrel : FrameRel ρ fr s.frames.back! := by
+      have h1 := hR.frames (σ.frames.size - 1) (by omega)
+      have h2 : s.frames.back! = s.frames[σ.frames.size - 1]! := by rw [← hR.nframes]; rfl
+      have h3 : σ.frames[σ.frames.size - 1]! = fr := hback
+      rw [h2, ← h3]
+      exact h1
+    rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+    dsimp only
+    rw [ite_eq_left (by rw [hR.nframes]; exact hsz)]
+    have h6 := hT.put (d := 6) (by decide) fr.r6
+    have h7 := h6.put (d := 7) (by decide) fr.r7
+    have h8 := h7.put (d := 8) (by decide) fr.r8
+    have h9 := h8.put (d := 9) (by decide) fr.r9
+    have h10 := h9.put (d := 10) (by decide) fr.r10
+    rw [← hrel.r6, ← hrel.r7, ← hrel.r8, ← hrel.r9, ← hrel.r10] at h10
+    exact h10.ret hrel.ret
+
+end cases
+
 end Trjitt.Decompile.Sym

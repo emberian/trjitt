@@ -380,6 +380,25 @@ inductive Out where
 
 def regOk (r : Reg) : Bool := r.toNat < 11
 
+/-- A conditional branch: constant conditions fold, others follow the next
+hint (or the oracle) and record the condition they assumed. -/
+def branch (oracle : Option Env) (σ : St) (hints : List Bool) (w32 : Bool) (c : JmpCond)
+    (a b : E) (off : Int16) : Except String (Out × List Bool × List Cond) :=
+  let target (t : Bool) : St :=
+    { σ with used := σ.used + 1, steps := σ.steps + 1,
+             pc := if t then jumpTargetPc σ.pc off else σ.pc + 1 }
+  match a, b with
+  | .k x, .k y => .ok (.next (target (evalJcc w32 c x y)), hints, [])
+  | _, _ =>
+    match hints with
+    | t :: rest => .ok (.next (target t), rest, [.jcc w32 c a b t])
+    | [] =>
+      match oracle with
+      | some ρ =>
+        let t := evalJcc w32 c (a.eval ρ) (b.eval ρ)
+        .ok (.next (target t), [], [.jcc w32 c a b t])
+      | none => .error s!"missing hint at {σ.pc}"
+
 /-- One instruction. Fails when the run would leave the supported fragment. -/
 def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
     Except String (Out × List Bool × List Cond) := do
@@ -387,20 +406,6 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
   let σ1 := { σ with used := σ.used + 1, steps := σ.steps + 1 }
   let next (t : St) : Except String (Out × List Bool × List Cond) :=
     .ok (.next { t with pc := σ.pc + i.slots }, hints, [])
-  let branch (w32 : Bool) (c : JmpCond) (a b : E) (off : Int16) :
-      Except String (Out × List Bool × List Cond) :=
-    let target (t : Bool) := { σ1 with pc := if t then jumpTargetPc σ.pc off else σ.pc + 1 }
-    match a, b with
-    | .k x, .k y => .ok (.next (target (evalJcc w32 c x y)), hints, [])
-    | _, _ =>
-      match hints with
-      | t :: rest => .ok (.next (target t), rest, [.jcc w32 c a b t])
-      | [] =>
-        match oracle with
-        | some ρ =>
-          let t := evalJcc w32 c (a.eval ρ) (b.eval ρ)
-          .ok (.next (target t), [], [.jcc w32 c a b t])
-        | none => .error s!"missing hint at {σ.pc}"
   match i with
   | .alu64Imm op d imm =>
     unless regOk d do throw "register"
@@ -438,16 +443,16 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
   | .ja off => .ok (.next { σ1 with pc := jumpTargetPc σ.pc off }, hints, [])
   | .jcc64Imm c d off imm =>
     unless regOk d do throw "register"
-    branch false c (σ.reg d) (.k (sext32To64 imm)) off
+    branch oracle σ hints false c (σ.reg d) (.k (sext32To64 imm)) off
   | .jcc64Reg c d s off =>
     unless regOk d && regOk s do throw "register"
-    branch false c (σ.reg d) (σ.reg s) off
+    branch oracle σ hints false c (σ.reg d) (σ.reg s) off
   | .jcc32Imm c d off imm =>
     unless regOk d do throw "register"
-    branch true c (σ.reg d) (.k (sext32To64 imm)) off
+    branch oracle σ hints true c (σ.reg d) (.k (sext32To64 imm)) off
   | .jcc32Reg c d s off =>
     unless regOk d && regOk s do throw "register"
-    branch true c (σ.reg d) (σ.reg s) off
+    branch oracle σ hints true c (σ.reg d) (σ.reg s) off
   | .callImm tgt =>
     let some _ := cx.code.fetch tgt | throw s!"uncertified call target {tgt}"
     unless σ.frames.size + 1 < cx.cfg.maxCallDepth do throw "call depth"

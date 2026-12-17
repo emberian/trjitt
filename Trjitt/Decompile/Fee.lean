@@ -134,15 +134,20 @@ def WithFeeEffect (b : ByteArray) (epoch : UInt64) (result : StepOutcome) : Prop
     fee.toNat = charge b epoch ∧ withheldPosition b = some pos ∧
     result = .halt .ok s ∧ s.getReg 0 = 0 ∧
     Balances b s.mem.input.data (fields b) fee ∧
+    s.mem.input.data = withhold pos (credited b fee) fee ∧
     balance s.mem.input.data pos = balance b pos + fee.toNat
 
 structure FeeSuccess (origin : StepOutcome) (b : ByteArray) (epoch : UInt64) where
   fee : UInt64
   pos : Nat
-  result : Success origin b fee
+  out : VmState
+  halt : origin = .halt .ok out
+  ok : out.getReg 0 = 0
+  accounts : Balances b out.mem.input.data (fields b) fee
+  image : out.mem.input.data = withhold pos (credited b fee) fee
   amount : fee.toNat = charge b epoch
   located : withheldPosition b = some pos
-  increase : balance result.out.mem.input.data pos = balance b pos + fee.toNat
+  increase : balance out.mem.input.data pos = balance b pos + fee.toNat
 
 def withFee (c : Image elf) (b : ByteArray) (sys : SyscallHandler) (cu : Int64)
     (n : Nat) (epoch : UInt64) :
@@ -166,8 +171,10 @@ def withFee (c : Image elf) (b : ByteArray) (sys : SyscallHandler) (cu : Int64)
       have paid : Balances b pre f fee := by rw [frame.1]; exact y.accounts
       have law := withhold_correct paid h.1 h.2 frame.2
       have he := t.property.2.2.trans a.property
-      return ⟨fee, pos, ⟨t.val, t.property.1, t.property.2.1, by rw [he]; exact law.1⟩,
-        q.exactFee, z.firstRecord, by dsimp only; rw [he]; exact law.2⟩
+      have result : t.val.mem.input.data = withhold pos (credited b fee) fee :=
+        he.trans (congrArg (fun v => withhold pos v fee) (frame.1.trans y.image))
+      return ⟨fee, pos, t.val, t.property.1, t.property.2.1, by rw [he]; exact law.1, result,
+        q.exactFee, z.firstRecord, by rw [he]; exact law.2⟩
     else throw "withheld fee overflow or overlapping fields"
   else throw "input changed during extension lookup"
 
@@ -177,8 +184,8 @@ theorem withFee_sound (c : Image elf) (b : ByteArray) (sys : SyscallHandler)
     WithFeeEffect b epoch (execute c b sys cu n) := by
   cases hr : withFee c b sys cu n epoch with
   | error _ => rw [hr] at h; cases h
-  | ok v => exact ⟨v.fee, v.pos, v.result.out, v.amount, v.located, v.result.halt,
-      v.result.ok, v.result.accounts, v.increase⟩
+  | ok v => exact ⟨v.fee, v.pos, v.out, v.amount, v.located, v.halt,
+      v.ok, v.accounts, v.image, v.increase⟩
 
 #trjitt_verify_axioms quoteFee
 #trjitt_verify_axioms locate

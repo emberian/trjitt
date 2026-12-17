@@ -66,7 +66,7 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
         throw (IO.userError "incorrect base credit")
     else
       let checked ← IO.ofExcept (withFee c b sys 200000 10000 0)
-      unless checked.fee == 2500 && readU64LE checked.result.out.mem.input.data (dst (fields b)) == 247505 do
+      unless checked.fee == 2500 && readU64LE checked.out.mem.input.data (dst (fields b)) == 247505 do
         throw (IO.userError "incorrect fee credit")
     let pc := if fees then 3681 else 39444
     let some part := c.graph.componentAt pc | throw (IO.userError "missing component")
@@ -90,7 +90,7 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
     let b := exampleInput true true amount
     let .ok proof := withFee c b solanaBuiltinSyscallHandler 200000 10000 0
       | throw (IO.userError s!"fee path rejected amount {amount}")
-    let out := proof.result.out
+    let out := proof.out
     unless proof.fee == expected && readU64LE out.mem.input.data proof.pos == expected &&
         readU64LE out.mem.input.data (dst (fields b)) == 5 + amount - expected do
       throw (IO.userError s!"incorrect rounded fee at {amount}")

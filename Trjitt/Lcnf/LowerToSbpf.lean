@@ -745,6 +745,33 @@ private theorem CodeAt.singleton {prog : VerifiedProgram} {pc0 : Nat} {i : Insn}
   have hd := CodeAt.head h
   exact ⟨hd.1, hd.2.1, hd.2.2.1⟩
 
+@[simp] theorem length_emitLoadU64 (dst : Reg) (v : UInt64) : (emitLoadU64 dst v).length = 1 := by
+  unfold emitLoadU64
+  by_cases h : sext32To64 (Int32.ofUInt32 v.toUInt32) == v <;> simp [h]
+
+@[simp] theorem length_emitPostFix : ∀ pf : List (Reg × PostFixOp), (emitPostFix pf).length = pf.length
+  | [] => rfl
+  | (_, .copyFrom _) :: rest => by simp [emitPostFix, length_emitPostFix rest]
+  | (_, .loadImm _) :: rest => by simp [emitPostFix, length_emitPostFix rest]; omega
+
+theorem length_le_slotsLen : ∀ l : List Insn, l.length ≤ slotsLen l
+  | [] => Nat.le_refl 0
+  | i :: is => by
+    have := length_le_slotsLen is
+    have := Insn.slots_pos i
+    simp only [List.length_cons, slotsLen_cons]; omega
+
+private theorem CodeAt.length_le {prog : VerifiedProgram} {pc0 : Nat} {code : List Insn}
+    (h : CodeAt prog pc0 code) : code.length ≤ prog.numSlots := by
+  have := length_le_slotsLen code
+  have := h.2.2.2.1
+  omega
+
+/-- The step bound of one evaluation step: the instructions of one node, then the rest. -/
+private theorem steps_le_succ_mul {a b n f : Nat} (ha : a ≤ n) (hb : b ≤ f * n) :
+    a + b ≤ (f + 1) * n := by
+  rw [Nat.succ_mul]; omega
+
 /-- Straight-line deterministic multi-step execution combinator (`ExecSteps`). -/
 def ExecSteps (prog : VerifiedProgram) (k : Nat) (st : VmState) (P : VmState → Prop) : Prop :=
   (k : Int) ≤ st.cu.toInt →
@@ -1862,7 +1889,7 @@ private theorem exec_emitArgParallelMoves {prog : VerifiedProgram}
     (hndDst : noDupNat (dstRegs.map (·.toNat)) = true)
     (hdstLt : ∀ r ∈ dstRegs, r.toNat < 7)
     (hemit : emitArgParallelMoves regMap dstRegs manyArgs = .ok insns) :
-    ∃ k, ∀ (st : VmState),
+    ∃ k, k ≤ insns.length ∧ ∀ (st : VmState),
       11 ≤ st.regs.size →
       RegsAgree impEnv regMap st →
       CodeAt prog st.pc insns →
@@ -1935,7 +1962,7 @@ private theorem exec_emitArgParallelMoves {prog : VerifiedProgram}
         | mov d s =>
           dsimp only at hlt
           exact ⟨Nat.lt_of_lt_of_le hlt.1 hnewTopLe, Nat.lt_of_lt_of_le hlt.2 hnewTopLe⟩
-      refine ⟨pmOps.toList.length + pf.length, fun st hsz hagree hcode => ?_⟩
+      refine ⟨pmOps.toList.length + pf.length, by rw [← hemit]; simp, fun st hsz hagree hcode => ?_⟩
       rw [← hemit] at hcode ⊢
       obtain ⟨hpmCode, hpfCode⟩ := CodeAt.split_append hcode
       have hpmSpec := hpmSpec' (vmToSlotEnv st)
@@ -2338,10 +2365,10 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
     ∀ lv rv, evalImpArg impEnv lhs = some lv → evalImpArg impEnv rhsArg = some rv →
       match evalPrimOp op lv rv with
       | none =>
-        ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+        ∃ k, k ≤ insns.length ∧ ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
           ReachesHalt prog k st .divByZeroOrOverflow (fun _ => True)
       | some res =>
-        ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+        ∃ k, k ≤ insns.length ∧ ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
           ExecSteps prog k st (fun st' =>
             st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
             st'.getReg dst = res ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r) := by
@@ -2388,7 +2415,7 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
           rw [evalPrimOp_eq_alu64 prog.version ha64 lv rv]
           cases hev : evalAlu64 prog.version aop false lv rv with
           | none =>
-            refine ⟨lInsns.length + rInsns.length + 1, fun st hsz hagree hcode => ?_⟩
+            refine ⟨lInsns.length + rInsns.length + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
             have hpre := hprefix [.alu64Reg aop 8 9, .alu64Reg .mov dst 8] st hsz hagree hcode
             obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
             refine ExecSteps.then_halt hpre fun st2 hP2 hsz2 _ => ?_
@@ -2405,7 +2432,7 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
             rw [hr8, hr9, hev] at hs
             exact ⟨_, hs, trivial⟩
           | some res =>
-            refine ⟨lInsns.length + rInsns.length + 1 + 1, fun st hsz hagree hcode => ?_⟩
+            refine ⟨lInsns.length + rInsns.length + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
             have hpre := hprefix [.alu64Reg aop 8 9, .alu64Reg .mov dst 8] st hsz hagree hcode
             obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
             have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
@@ -2455,7 +2482,7 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
             rw [evalPrimOp_eq_alu32 ha32 lv rv]
             cases hev : evalAlu32 .v3 aop false lv rv with
             | none =>
-              refine ⟨lInsns.length + rInsns.length + 1, fun st hsz hagree hcode => ?_⟩
+              refine ⟨lInsns.length + rInsns.length + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
               have hpre := hprefix [.alu32Reg aop 8 9, .alu64Reg .mov dst 8] st hsz hagree hcode
               obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
               refine ExecSteps.then_halt hpre fun st2 hP2 hsz2 _ => ?_
@@ -2472,7 +2499,7 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
               rw [hver, hr8, hr9, hev] at hs
               exact ⟨_, hs, trivial⟩
             | some res =>
-              refine ⟨lInsns.length + rInsns.length + 1 + 1, fun st hsz hagree hcode => ?_⟩
+              refine ⟨lInsns.length + rInsns.length + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
               have hpre := hprefix [.alu32Reg aop 8 9, .alu64Reg .mov dst 8] st hsz hagree hcode
               obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
               have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
@@ -2525,7 +2552,7 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
               cases hcond : evalJcc64 cond lv rv with
               | true =>
                 simp only [↓reduceIte]
-                refine ⟨lInsns.length + rInsns.length + 1 + 1, fun st hsz hagree hcode => ?_⟩
+                refine ⟨lInsns.length + rInsns.length + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
                 have hpre := hprefix [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] st hsz hagree hcode
                 obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
                 have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
@@ -2566,7 +2593,7 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
                 exact ⟨hs, rfl, rfl, rfl, by simp [slotsLen_append, Insn.slots]; omega, hmem3, hdst1, hoth3⟩
               | false =>
                 simp only [Bool.false_eq_true, ↓reduceIte]
-                refine ⟨lInsns.length + rInsns.length + 1 + 1 + 1, fun st hsz hagree hcode => ?_⟩
+                refine ⟨lInsns.length + rInsns.length + 1 + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
                 have hpre := hprefix [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] st hsz hagree hcode
                 obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
                 have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
@@ -2634,7 +2661,7 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
     match rhs with
     | .arg a =>
       ∀ v, evalImpArg impEnv a = some v →
-        ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+        ∃ k, k ≤ insns.length ∧ ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
           ExecSteps prog k st (fun st' =>
             st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
             st'.getReg dst = v ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
@@ -2642,16 +2669,16 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
       ∀ lv rv, evalImpArg impEnv lhs = some lv → evalImpArg impEnv rhsArg = some rv →
         match evalPrimOp op lv rv with
         | none =>
-          ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+          ∃ k, k ≤ insns.length ∧ ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
             ReachesHalt prog k st .divByZeroOrOverflow (fun _ => True)
         | some res =>
-          ∃ k, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+          ∃ k, k ≤ insns.length ∧ ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
             ExecSteps prog k st (fun st' =>
               st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
               st'.getReg dst = res ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
     | .endian k a =>
       ∀ v, evalImpArg impEnv a = some v →
-        ∃ steps, ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+        ∃ steps, steps ≤ insns.length ∧ ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
           ExecSteps prog steps st (fun st' =>
             st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
             st'.getReg dst = evalEndian k v ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r)
@@ -2660,7 +2687,7 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
   | erasedProof => simp [emitManyRhs] at hemit
   | arg a =>
     intro v hv
-    refine ⟨insns.length, fun st hsz hagree hcode => ?_⟩
+    refine ⟨insns.length, by simp, fun st hsz hagree hcode => ?_⟩
     exact ExecSteps.weaken (exec_emitLoadArg hagree hv hemit hcode (by omega)) fun st' hP =>
       ⟨hP.1, hP.2.1, hP.2.2.1, fun r _ hr => hP.2.2.2 r hr⟩
   | endian k a =>
@@ -2671,7 +2698,7 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
     | ok aInsns =>
       simp only [ha, pure, Except.pure, Except.ok.injEq] at hemit
       subst hemit
-      refine ⟨aInsns.length + 1, fun st hsz hagree hcode => ?_⟩
+      refine ⟨aInsns.length + 1, by simp, fun st hsz hagree hcode => ?_⟩
       obtain ⟨hca, hctail⟩ := CodeAt.split_append hcode
       have h1 := exec_emitLoadArg hagree hv ha hca (by omega)
       refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
@@ -2718,7 +2745,7 @@ private theorem exec_emitManyRhs {prog : VerifiedProgram}
           cases hev : evalPrimOp op lv litRv with
           | none => simp [hev] at hIsSome
           | some res =>
-            refine ⟨lInsns.length + 1, fun st hsz hagree hcode => ?_⟩
+            refine ⟨lInsns.length + 1, by simp, fun st hsz hagree hcode => ?_⟩
             obtain ⟨hcl, hctail⟩ := CodeAt.split_append hcode
             have h1 := exec_emitLoadArg hagree hlv hl hcl (by omega)
             refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
@@ -2746,7 +2773,7 @@ private theorem exec_emitCasesArmBranch {prog : VerifiedProgram}
     {pcA skip : Nat} {armTag tagVal : UInt64} {off : Int16}
     (hoff : checkedInt16Off (skip : Int) = .ok off)
     (hcode : CodeAt prog pcA (emitCasesArmBranch armTag off)) :
-    ∃ k : Nat, ∀ st1,
+    ∃ k : Nat, k ≤ casesArmHeaderSlots armTag ∧ ∀ st1,
       st1.pc = pcA → 11 ≤ st1.regs.size → st1.getReg 8 = tagVal →
       ExecSteps prog k st1 (fun st3 =>
         st3.pc = (if tagVal == armTag then pcA + casesArmHeaderSlots armTag + skip
@@ -2760,7 +2787,7 @@ private theorem exec_emitCasesArmBranch {prog : VerifiedProgram}
   by_cases hfit : (sext32To64 imm32 == armTag) = true
   · have hsext : sext32To64 imm32 = armTag := beq_iff_eq.mp hfit
     simp only [imm32, hfit, ↓reduceIte] at hcode ⊢
-    refine ⟨1, fun st1 hpc1 hsz1 hr8 => ?_⟩
+    refine ⟨1, by simp, fun st1 hpc1 hsz1 hr8 => ?_⟩
     obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton (hpc1 ▸ hcode)
     have hTarget :
         (if evalJcc64 .eq (st1.getReg 8) (sext32To64 imm32) then jumpTargetPc st1.pc off else st1.pc + 1) =
@@ -2779,7 +2806,7 @@ private theorem exec_emitCasesArmBranch {prog : VerifiedProgram}
     exact ⟨hs, rfl, rfl, rfl, rfl, rfl, hr8, fun _ _ => rfl⟩
   · have hfitF : (sext32To64 imm32 == armTag) = false := Bool.eq_false_iff.mpr hfit
     simp only [imm32, hfitF, Bool.false_eq_true, ↓reduceIte] at hcode ⊢
-    refine ⟨1 + 1, fun st1 hpc1 hsz1 hr8 => ?_⟩
+    refine ⟨1 + 1, by simp, fun st1 hpc1 hsz1 hr8 => ?_⟩
     obtain ⟨_, hpcL, hinsnL, htail⟩ := CodeAt.head (hpc1 ▸ hcode)
     have hstep1 : ExecSteps prog 1 st1 (fun st2 =>
         st2.pc = pcA + 2 ∧ st2.mem = st1.mem ∧ st2.getReg 9 = armTag ∧
@@ -2835,6 +2862,47 @@ private theorem exec_abortSeq {prog : VerifiedProgram} {errCode : UInt64} {mem :
   simp only [hfr0, Nat.lt_irrefl, ↓reduceIte] at hs
   exact ⟨{ st1 with cu := st1.cu - 1 }, hs, hr0_1, hmem1.trans hmem⟩
 
+/-- The arm headers of a compiled `casesTag` occupy `casesHeaderSlots` of its slots. -/
+private theorem casesHeaderSlots_le_compileCasesArms {regMap : RegMap} {jpMap : JpMap}
+    {defInsns : List Insn} :
+    ∀ (as : List (UInt64 × LcnfCode)) (pc : Nat) (aInsns : List Insn),
+      compileCasesArms regMap jpMap pc defInsns as = .ok aInsns →
+      casesHeaderSlots as ≤ slotsLen aInsns
+  | [], _, _, _ => by simp [casesHeaderSlots]
+  | (tagVal, armCode) :: rest, pc, aInsns, h => by
+    simp only [compileCasesArms, bind, Except.bind] at h
+    cases hr : compileCasesArms regMap jpMap (pc + casesArmHeaderSlots tagVal) defInsns rest with
+    | error _ => simp [hr] at h
+    | ok restInsns =>
+      simp only [hr] at h
+      cases ho : checkedInt16Off (slotsLen restInsns : Int) with
+      | error _ => simp [ho] at h
+      | ok off =>
+        simp only [ho] at h
+        cases ha : compileCode regMap jpMap (pc + casesArmHeaderSlots tagVal + slotsLen restInsns)
+            armCode with
+        | error _ => simp [ha] at h
+        | ok armInsns =>
+          simp only [ha, pure, Except.pure, Except.ok.injEq] at h
+          subst h
+          have ih := casesHeaderSlots_le_compileCasesArms rest _ restInsns hr
+          simp only [casesHeaderSlots, slotsLen_append, slotsLen_emitCasesArmBranch]
+          omega
+
+private theorem exists_steps_weaken {f n : Nat} {P : Nat → Prop}
+    (h : ∃ s, s ≤ f * n ∧ P s) : ∃ s, s ≤ (f + 1) * n ∧ P s :=
+  let ⟨s, hs, hp⟩ := h
+  ⟨s, by rw [Nat.succ_mul]; omega, hp⟩
+
+set_option hygiene false in
+/-- Close `local + kRest ≤ (f + 1) * prog.numSlots` from the node's placement `hcode` and the
+    bounds on the step counts in scope. -/
+local macro "steps_bound" : tactic =>
+  `(tactic| (have hlenB := CodeAt.length_le hcode
+             simp only [List.length_append, List.length_cons, List.length_nil,
+               length_emitLoadU64] at hlenB
+             rw [Nat.succ_mul]; omega))
+
 /-- **Core Universal Simulation Theorem (`compileCode_sound`):**
     By structural induction on `fuel` over imperative single-threaded `evalLcnfImp`:
     for EVERY QTT+linear-checked `LcnfCode`, EVERY `regMap`, `jpMap`, `pc`, and compiled
@@ -2855,7 +2923,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
       evalLcnfImp fuel impEnv impJps mem code = res →
       res ≠ .outOfFuel →
       res ≠ .typeError →
-      ∃ steps : Nat, ∀ (st : VmState),
+      ∃ steps : Nat, steps ≤ fuel * prog.numSlots ∧ ∀ (st : VmState),
         st.pc = pc →
         st.frames = #[] →
         11 ≤ st.regs.size →
@@ -2880,7 +2948,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
         simp only [hq, Bool.and_eq_true] at hck
         simp only [compileCode, hq] at hcomp
         simp only [evalLcnfImp, hq] at hev
-        exact ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap pc body insns res
+        exact exists_steps_weaken <| ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap pc body insns res
           hck.2 hwf hjpRel hcomp hcode hev hno hnt
       | one =>
         cases rhs with
@@ -2888,7 +2956,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
           simp only [hq, Bool.and_eq_true] at hck
           simp only [compileCode, hq] at hcomp
           simp only [evalLcnfImp, hq] at hev
-          exact ih manyVars param.id jpSigs impEnv impJps mem regMap jpMap pc body insns res
+          exact exists_steps_weaken <| ih manyVars param.id jpSigs impEnv impJps mem regMap jpMap pc body insns res
             hck.2 hwf hjpRel hcomp hcode hev hno hnt
         | primOp _ _ _ | endian _ _ | erasedProof => simp [hq] at hck
       | many =>
@@ -2958,12 +3026,12 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                 | none => simp [ha] at hev; exact absurd hev.symm hnt
                 | some u =>
                   simp only [ha] at hev
-                  obtain ⟨kRhs, hRhs⟩ := hExecRhs u ha
-                  obtain ⟨kBody, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
+                  obtain ⟨kRhs, hkRhsLe, hRhs⟩ := hExecRhs u ha
+                  obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
                     (impEnv.set param.id u) impJps mem ((param.id, dst) :: pruned) jpMap
                     (pc + slotsLen rhsInsns) body bodyInsns res
                     hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
-                  refine ⟨kRhs + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                  refine ⟨kRhs + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   have hstep := hRhs st hsz hagree (hpc ▸ hcodeRhs)
                   refine ExecSteps.then_halt hstep fun st1 hP1 hsz1 hfr1 => ?_
                   obtain ⟨hpc1, hmem1, hdst1, hoth1⟩ := hP1
@@ -2974,12 +3042,12 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                 | none => simp [ha] at hev; exact absurd hev.symm hnt
                 | some u =>
                   simp only [ha] at hev
-                  obtain ⟨kRhs, hRhs⟩ := hExecRhs u ha
-                  obtain ⟨kBody, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
+                  obtain ⟨kRhs, hkRhsLe, hRhs⟩ := hExecRhs u ha
+                  obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
                     (impEnv.set param.id (evalEndian k u)) impJps mem ((param.id, dst) :: pruned) jpMap
                     (pc + slotsLen rhsInsns) body bodyInsns res
                     hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
-                  refine ⟨kRhs + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                  refine ⟨kRhs + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   have hstep := hRhs st hsz hagree (hpc ▸ hcodeRhs)
                   refine ExecSteps.then_halt hstep fun st1 hP1 hsz1 hfr1 => ?_
                   obtain ⟨hpc1, hmem1, hdst1, hoth1⟩ := hP1
@@ -2997,19 +3065,19 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   | none =>
                     simp only [hop] at hev hOp
                     subst hev
-                    obtain ⟨kTrap, hTrap⟩ := hOp
-                    refine ⟨kTrap, fun st hpc _ hsz _ hagree _ => ?_⟩
+                    obtain ⟨kTrap, hkTrapLe, hTrap⟩ := hOp
+                    refine ⟨kTrap, by steps_bound, fun st hpc _ hsz _ hagree _ => ?_⟩
                     intro sf hf hcu
                     obtain ⟨st', hr, _⟩ := hTrap st hsz hagree (hpc ▸ hcodeRhs) sf hf hcu
                     exact ⟨st', hr, rfl⟩
                   | some val =>
                     simp only [hop] at hev hOp
-                    obtain ⟨kRhs, hRhs⟩ := hOp
-                    obtain ⟨kBody, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
+                    obtain ⟨kRhs, hkRhsLe, hRhs⟩ := hOp
+                    obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
                       (impEnv.set param.id val) impJps mem ((param.id, dst) :: pruned) jpMap
                       (pc + slotsLen rhsInsns) body bodyInsns res
                       hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
-                    refine ⟨kRhs + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                    refine ⟨kRhs + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                     have hstep := hRhs st hsz hagree (hpc ▸ hcodeRhs)
                     refine ExecSteps.then_halt hstep fun st1 hP1 hsz1 hfr1 => ?_
                     obtain ⟨hpc1, hmem1, hdst1, hoth1⟩ := hP1
@@ -3081,7 +3149,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                 cases hld : mem.load w (effMemAddr baseAddr off) with
                 | none =>
                   simp only [hld] at hev; subst hev
-                  refine ⟨1, fun st hpc _ _ hmem hagree _ => ?_⟩
+                  refine ⟨1, by steps_bound, fun st hpc _ _ hmem hagree _ => ?_⟩
                   obtain ⟨_, hpcL, hinsnL⟩ := CodeAt.singleton (hpc ▸ hcodeLd)
                   obtain ⟨v', hv', hregA⟩ := hagree aId rAddr hlu
                   simp only [evalImpArg] at ha; rw [hv', Option.some.injEq] at ha; subst ha
@@ -3097,11 +3165,11 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   exact ⟨_, hs, rfl⟩
                 | some val =>
                   simp only [hld] at hev
-                  obtain ⟨kBody, hBody⟩ := ih (valParam.id :: manyVars) tokOut.id jpSigs
+                  obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (valParam.id :: manyVars) tokOut.id jpSigs
                     (impEnv.set valParam.id val) impJps mem ((valParam.id, dst) :: pruned) jpMap
                     (pc + slotsLen [.ldx w dst rAddr off]) body bodyInsns res
                     hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
-                  refine ⟨1 + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                  refine ⟨1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   obtain ⟨_, hpcL, hinsnL⟩ := CodeAt.singleton (hpc ▸ hcodeLd)
                   obtain ⟨v', hv', hregA⟩ := hagree aId rAddr hlu
                   simp only [evalImpArg] at ha; rw [hv', Option.some.injEq] at ha; subst ha
@@ -3142,7 +3210,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
             cases hld : mem.load w (effMemAddr baseAddr off) with
             | none =>
               simp only [hld] at hev; subst hev
-              refine ⟨1 + 1, fun st hpc _ hsz hmem _ _ => ?_⟩
+              refine ⟨1 + 1, by steps_bound, fun st hpc _ hsz hmem _ _ => ?_⟩
               have hstepImm := exec_emitLoadU64 (hpc ▸ hcodeImm) (by simp; omega)
               refine ExecSteps.then_halt hstepImm fun st1 hP1 _ _ => ?_
               obtain ⟨hpc1, hmem1, hr8, _⟩ := hP1
@@ -3160,11 +3228,11 @@ theorem compileCode_sound (prog : VerifiedProgram) :
               exact ⟨_, hs, rfl⟩
             | some val =>
               simp only [hld] at hev
-              obtain ⟨kBody, hBody⟩ := ih (valParam.id :: manyVars) tokOut.id jpSigs
+              obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (valParam.id :: manyVars) tokOut.id jpSigs
                 (impEnv.set valParam.id val) impJps mem ((valParam.id, dst) :: pruned) jpMap
                 (pc + slotsLen (emitLoadU64 8 baseAddr ++ [.ldx w dst 8 off])) body bodyInsns res
                 hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
-              refine ⟨1 + 1 + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+              refine ⟨1 + 1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
               have hstepImm := exec_emitLoadU64 (hpc ▸ hcodeImm) (by simp; omega)
               have hstepBoth : ExecSteps prog (1 + 1) st (fun st2 =>
                   st2.pc = pc + slotsLen (emitLoadU64 8 baseAddr ++ [.ldx w dst 8 off]) ∧
@@ -3313,7 +3381,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
         cases hst : mem.store w (effMemAddr baseAddr off) vVal with
         | none =>
           simp only [hst] at hev; subst hev
-          refine ⟨addrPre.length + valPre.length + 1, fun st hpc _ hsz hmem hagree _ => ?_⟩
+          refine ⟨addrPre.length + valPre.length + 1, by steps_bound, fun st hpc _ hsz hmem hagree _ => ?_⟩
           have hpre := hpreExec baseAddr vVal ha hv st hpc hsz hagree hcodeStAll
           refine ExecSteps.then_halt hpre fun st2 hP2 _ _ => ?_
           obtain ⟨hpc2, hmem2, hrA, hrV, _⟩ := hP2
@@ -3332,10 +3400,10 @@ theorem compileCode_sound (prog : VerifiedProgram) :
           exact ⟨_, hs, rfl⟩
         | some mem' =>
           simp only [hst] at hev
-          obtain ⟨kBody, hBody⟩ := ih manyVars tokOut.id jpSigs impEnv impJps mem' regMap jpMap
+          obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars tokOut.id jpSigs impEnv impJps mem' regMap jpMap
             (pc + slotsLen (addrPre ++ valPre ++ [.stx w rAddr rVal off])) body bodyInsns res
             hckBody hwf hjpRel hbodyC hcodeBody hev hno hnt
-          refine ⟨addrPre.length + valPre.length + 1 + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+          refine ⟨addrPre.length + valPre.length + 1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
           have hpre := hpreExec baseAddr vVal ha hv st hpc hsz hagree hcodeStAll
           have hboth : ExecSteps prog (addrPre.length + valPre.length + 1) st (fun st3 =>
               st3.pc = pc + slotsLen (addrPre ++ valPre ++ [.stx w rAddr rVal off]) ∧
@@ -3425,7 +3493,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                 | false =>
                   simp only [hc, Bool.false_eq_true, ↓reduceIte] at hev
                   subst hev
-                  refine ⟨lInsns.length + rInsns.length + 1 + (1 + 1), fun st hpc hfr hsz hmem hagree _ => ?_⟩
+                  refine ⟨lInsns.length + rInsns.length + 1 + (1 + 1), by steps_bound, fun st hpc hfr hsz hmem hagree _ => ?_⟩
                   have hpre : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
                       st3.pc = pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem) :=
                     ExecSteps.trans (hloadLR st hpc hsz hagree) fun st2 hP2 _ _ => by
@@ -3450,10 +3518,10 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     exact ⟨st', hrun, rfl, hr0, hm'⟩
                 | true =>
                   simp only [hc, ↓reduceIte] at hev
-                  obtain ⟨kBody, hBody⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
+                  obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
                     (pc + slotsLen prefixInsns) body bodyInsns res
                     hckBody hwf hjpRel hbc hcodeBody hev hno hnt
-                  refine ⟨lInsns.length + rInsns.length + 1 + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                  refine ⟨lInsns.length + rInsns.length + 1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   have hpre : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
                       st3.pc = pc + slotsLen prefixInsns ∧ st3.mem = st.mem ∧
                       ∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) :=
@@ -3532,10 +3600,10 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                       ⟨h1, fun hm => h2 (List.mem_append_left _ hm),
                            fun hm => h2 (List.mem_append_right _ hm)⟩)
                     ⟨tokP, huniqP, hckJp⟩ hjpC hcodeJp hjpRel
-                obtain ⟨kBody, hBody⟩ := ih manyVars liveTok (sig :: jpSigs) impEnv (ijp :: impJps) mem
+                obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars liveTok (sig :: jpSigs) impEnv (ijp :: impJps) mem
                   regMap (cjp :: jpMap) pcBody body bodyInsns res
                   hckBody hwf hjpRel' hbodyC hcodeBody hev hno hnt
-                refine ⟨1 + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                refine ⟨1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                 obtain ⟨_, hpcJa, hinsnJa⟩ := CodeAt.singleton (hpc ▸ hcodeJa)
                 have hstepJa : ExecSteps prog 1 st (fun st1 =>
                     st1.pc = pcBody ∧ st1.mem = st.mem ∧ ∀ r, st1.getReg r = st.getReg r) := by
@@ -3606,12 +3674,12 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     ⟨tokP, huniqP, hckLoop⟩ hbodyC hcodeBody hjpRel
                 have hwfLoop : RegMapWf loopRegMap :=
                   regMapWf_zip_append (fun r hr => (hprSpec r hr).1) (regMapWf_filter hwf _)
-                obtain ⟨kInit, hInit⟩ := exec_emitArgParallelMoves (prog := prog) (impEnv := impEnv)
+                obtain ⟨kInit, hkInitLe, hInit⟩ := exec_emitArgParallelMoves (prog := prog) (impEnv := impEnv)
                   hwf hprNd (fun r hr => (hprSpec r hr).1) hinitC
-                obtain ⟨kBody, hBody⟩ := ih (manyParamIds params ++ manyVars) tokP (sig :: jpSigs)
+                obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (manyParamIds params ++ manyVars) tokP (sig :: jpSigs)
                   env1 (ijp :: impJps) mem loopRegMap (cjp :: jpMap) pcHeader loopBody bodyInsns res
                   hckLoop hwfLoop hjpRel' hbodyC hcodeBody hev hno hnt
-                refine ⟨kInit + kBody, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                refine ⟨kInit + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                 have hstep := hInit st hsz hagree (hpc ▸ hcodeInit)
                 refine ExecSteps.then_halt hstep fun st1 hP1 hsz1 hfr1 => ?_
                 obtain ⟨hpc1, hmem1, _, hpres1, hvals1⟩ := hP1
@@ -3713,16 +3781,16 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                 simp only [hbind] at hev
                 have hwfNext : RegMapWf ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap) :=
                   regMapWf_zip_append (fun r hr => (hprSpec r hr).1) hwfCap
-                obtain ⟨kMv, hMv⟩ := exec_emitArgParallelMoves (prog := prog) (impEnv := impEnv)
+                obtain ⟨kMv, hkMvLe, hMv⟩ := exec_emitArgParallelMoves (prog := prog) (impEnv := impEnv)
                   hwf hprNd (fun r hr => (hprSpec r hr).1) hmv
-                obtain ⟨kJp, hJp⟩ := ih (manyParamIds sig.params ++ sig.manyVars) tokP
+                obtain ⟨kJp, hkJpLe, hJp⟩ := ih (manyParamIds sig.params ++ sig.manyVars) tokP
                   (if ijp.isLoop then sig :: tailSig else tailSig)
                   env' (if ijp.isLoop then ijp :: tailImp else tailImp) mem
                   ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
                   (if ijp.isLoop then cjp :: jpTail else jpTail)
                   cjp.targetPc ijp.jpBody jpInsns res
                   hckJpBody hwfNext hjpRelNext hcompJp hcodeJp hev hno hnt
-                refine ⟨kMv + 1 + kJp, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                refine ⟨kMv + 1 + kJp, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                 have hstepMv := hMv st hsz hagree (hpc ▸ hcodeMv)
                 have hstepAll : ExecSteps prog (kMv + 1) st (fun st2 =>
                     st2.pc = cjp.targetPc ∧ st2.mem = st.mem ∧
@@ -3825,9 +3893,9 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     simp only [hc, Bool.false_eq_true, ↓reduceIte] at hev
                     have hce' : CodeAt prog pcElse elseInsns := by
                       simpa [pcElse, slotsLen_append, Insn.slots, Nat.add_assoc] using hcodeElse
-                    obtain ⟨kE, hE⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
+                    obtain ⟨kE, hkELe, hE⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
                       pcElse elseB elseInsns res hckF hwf hjpRel heC hce' hev hno hnt
-                    refine ⟨lInsns.length + rInsns.length + 1 + kE, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                    refine ⟨lInsns.length + rInsns.length + 1 + kE, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                     have hpre : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
                         st3.pc = pcElse ∧ st3.mem = st.mem ∧ ∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) :=
                       ExecSteps.trans (hloadLR st hpc hsz hagree) fun st2 hP2 _ _ => by
@@ -3855,9 +3923,9 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     simp only [hc, ↓reduceIte] at hev
                     have hct' : CodeAt prog pcThen thenInsns := by
                       simpa [pcThen, pcElse, slotsLen_append, Insn.slots, Nat.add_assoc] using hcodeThen
-                    obtain ⟨kT, hT⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
+                    obtain ⟨kT, hkTLe, hT⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
                       pcThen thenB thenInsns res hckT hwf hjpRel htC hct' hev hno hnt
-                    refine ⟨lInsns.length + rInsns.length + 1 + kT, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                    refine ⟨lInsns.length + rInsns.length + 1 + kT, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                     have hpre : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
                         st3.pc = pcThen ∧ st3.mem = st.mem ∧ ∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) :=
                       ExecSteps.trans (hloadLR st hpc hsz hagree) fun st2 hP2 _ _ => by
@@ -3914,7 +3982,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   (match as.find? (fun p => p.1 == tagVal) with
                    | some (_, armCode) => evalLcnfImp f impEnv impJps mem armCode
                    | none => evalLcnfImp f impEnv impJps mem defArm) = res →
-                  ∃ stepsA : Nat, ∀ st1,
+                  ∃ stepsA : Nat, stepsA ≤ casesHeaderSlots as + f * prog.numSlots ∧ ∀ st1,
                     st1.pc = pcA → st1.frames = #[] → 11 ≤ st1.regs.size → st1.mem = mem →
                     st1.getReg 8 = tagVal →
                     RegsAgree impEnv regMap st1 → JpCapturedAgree jpMap impJps st1 →
@@ -3927,9 +3995,9 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   subst hac
                   simp only [casesHeaderSlots, Nat.add_zero] at hpcDef
                   simp only [List.find?_nil] at heva
-                  obtain ⟨kD, hD⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
+                  obtain ⟨kD, hkDLe, hD⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
                     pcA defArm defInsns res hckDef hwf hjpRel (hpcDef ▸ hdefC) hca heva hno hnt
-                  exact ⟨kD, fun st1 hpc1 hfr1 hsz1 hmem1 _ hagree1 hcap1 =>
+                  exact ⟨kD, by simp only [casesHeaderSlots]; omega, fun st1 hpc1 hfr1 hsz1 hmem1 _ hagree1 hcap1 =>
                     hD st1 hpc1 hfr1 hsz1 hmem1 hagree1 hcap1⟩
                 | cons arm rest ihr =>
                   intro pcA aInsns hpcDef hcka hac hca heva
@@ -3953,7 +4021,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                         subst hac
                         obtain ⟨hca1, hcodeArm⟩ := CodeAt.split_append hca
                         obtain ⟨hcodeBranch, hcodeRest⟩ := CodeAt.split_append hca1
-                        obtain ⟨kBr, hBr⟩ := exec_emitCasesArmBranch (tagVal := tagVal) hoff hcodeBranch
+                        obtain ⟨kBr, hkBrLe, hBr⟩ := exec_emitCasesArmBranch (tagVal := tagVal) hoff hcodeBranch
                         simp only [List.find?] at heva
                         cases hmatch : (armTag == tagVal) with
                         | true =>
@@ -3963,9 +4031,9 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                           have hcaArm' : CodeAt prog pcArm armInsns := by
                             simpa [pcArm, pcAfterJcc, slotsLen_append, slotsLen_emitCasesArmBranch,
                               Nat.add_assoc] using hcodeArm
-                          obtain ⟨kArm, hArm⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
+                          obtain ⟨kArm, hkArmLe, hArm⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
                             pcArm armCode armInsns res hcka.1 hwf hjpRel harmC hcaArm' heva hno hnt
-                          refine ⟨kBr + kArm, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
+                          refine ⟨kBr + kArm, by simp only [casesHeaderSlots]; omega, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
                           refine ExecSteps.then_halt (hBr st1 hpc1 hsz1 hr8) fun st3 hP3 hsz3 hfr3 => ?_
                           obtain ⟨hpc3, hmem3, _, hoth3⟩ := hP3
                           simp only [htagEq, ↓reduceIte] at hpc3
@@ -3986,8 +4054,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                           have hpcDefRest : pcAfterJcc + casesHeaderSlots rest = pc0 + casesHeaderSlots arms := by
                             simp only [casesHeaderSlots] at hpcDef
                             dsimp only [pcAfterJcc]; omega
-                          obtain ⟨kRest, hRest⟩ := ihr pcAfterJcc restInsns hpcDefRest hcka.2 hrestC hcaRest' heva
-                          refine ⟨kBr + kRest, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
+                          obtain ⟨kRest, hkRestLe, hRest⟩ := ihr pcAfterJcc restInsns hpcDefRest hcka.2 hrestC hcaRest' heva
+                          refine ⟨kBr + kRest, by simp only [casesHeaderSlots]; omega, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
                           refine ExecSteps.then_halt (hBr st1 hpc1 hsz1 hr8) fun st3 hP3 hsz3 hfr3 => ?_
                           obtain ⟨hpc3, hmem3, hr8_3, hoth3⟩ := hP3
                           simp only [htagNe, Bool.false_eq_true, ↓reduceIte] at hpc3
@@ -3997,8 +4065,12 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                               exact hoth3 p.2 (hwf p hp))
                             (jpCapturedAgree_frame hcap1 fun r hr =>
                               hoth3 r (jpMapProtectedRegs_lt7 hjpRel r hr))
-              obtain ⟨kArms, hArms⟩ := harmsExec arms pc0 armsInsns rfl hckArms haC hcodeArms hev
-              refine ⟨sInsns.length + kArms, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+              obtain ⟨kArms, hkArmsLe, hArms⟩ := harmsExec arms pc0 armsInsns rfl hckArms haC hcodeArms hev
+              have hhead := casesHeaderSlots_le_compileCasesArms arms pc0 armsInsns haC
+              have hplace := hcode.2.2.2.1
+              rw [slotsLen_append] at hplace
+              have hsLen := length_le_slotsLen sInsns
+              refine ⟨sInsns.length + kArms, by rw [Nat.succ_mul]; omega, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
               have hstepS := exec_emitLoadArg hagree htag hs (hpc ▸ hcodeS) (by simp; omega)
               refine ExecSteps.then_halt hstepS fun st1 hP1 hsz1 hfr1 => ?_
               obtain ⟨hpc1, hmem1, hr8, hoth1⟩ := hP1
@@ -4012,7 +4084,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
       simp only [compileCode, pure, Except.pure, Except.ok.injEq] at hcomp
       subst hcomp
       simp only [evalLcnfImp] at hev; subst hev
-      refine ⟨1 + 1, fun st hpc hfr hsz hmem _ _ => ?_⟩
+      refine ⟨1 + 1, by steps_bound, fun st hpc hfr hsz hmem _ _ => ?_⟩
       have hab := exec_abortSeq hcode st hpc hfr hsz hmem
       exact fun fuel hf hcu => by
         obtain ⟨st', hrun, hr0, hm'⟩ := hab fuel hf hcu
@@ -4030,7 +4102,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
         | none => simp [hv] at hev; exact absurd hev.symm hnt
         | some rv =>
           simp only [hv] at hev; subst hev
-          refine ⟨rInsns.length + 1, fun st hpc hfr hsz hmem hagree _ => ?_⟩
+          refine ⟨rInsns.length + 1, by steps_bound, fun st hpc hfr hsz hmem hagree _ => ?_⟩
           have hstepR := exec_emitLoadArg hagree hv hr (hpc ▸ hcodeR) (by simp; omega)
           refine ExecSteps.then_halt hstepR fun st1 hP1 _ hfr1 => ?_
           obtain ⟨hpc1, hmem1, hr0_1, _⟩ := hP1
@@ -4135,12 +4207,14 @@ private theorem initImpFunEnvAux_agree_params :
           simp only [hidEq] at hlu
           exact hsub id r hlu
 
-/-- **Unified Universal All-Programs Compiler Theorem (`compileLcnfToSbpf_sound_outcome`):**
-    For ALL `prog : LcnfFun`, ALL `sbpfProg : Sbpf.VerifiedProgram`, ALL `fuel`, ALL
-    computational arguments `argVals`, ALL initial `GuestMem` `mem0`, ALL arbitrary `.zero`
-    ghost payloads `zeroEnv`, and ALL terminating outcomes `res` (`.ok`, `.abort`, or `.trap`):
-    if `compileLcnfToSbpf prog = .ok sbpfProg` and `evalLcnfFunWithGhost` terminates with `res`,
-    then `Sbpf.runFuel sbpfProg defaultSyscallHandler` halts with exact `OutcomeMatch res`! -/
+/-- The compiler theorem. If `compileLcnfToSbpf prog = .ok sbpfProg` and
+    `evalLcnfFunWithGhost fuel prog argVals mem0 zeroEnv` ends in `res` (`.ok`, `.abort` or
+    `.trap`), there is a step count `steps ≤ fuel * sbpfProg.numSlots` such that from every
+    state at the entry with no call frames, at least 11 registers, memory `mem0`, the arguments
+    in `r1, r2, ...` and at least `steps` compute units, `runFuel` with at least `steps` fuel
+    halts with `outcomeExitCode res` in a state `OutcomeMatch` relates to `res`. Each
+    evaluation step of the source runs at most `sbpfProg.numSlots` instructions, which is
+    where the bound comes from. -/
 theorem compileLcnfToSbpf_sound_outcome
     (prog : LcnfFun) (sbpfProg : VerifiedProgram)
     (hcomp : compileLcnfToSbpf prog = .ok sbpfProg)
@@ -4148,7 +4222,7 @@ theorem compileLcnfToSbpf_sound_outcome
     (zeroEnv : Nat → Option LcnfVal) (res : LcnfOutcome)
     (heval : evalLcnfFunWithGhost fuel prog argVals mem0 zeroEnv = res)
     (hno : res ≠ .outOfFuel) (hnt : res ≠ .typeError) :
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (st0 : VmState),
+    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ st0.cu.toInt →
       st0.pc = sbpfProg.entryPc →
@@ -4196,11 +4270,11 @@ theorem compileLcnfToSbpf_sound_outcome
                 -- Step 2: Apply universal `compileCode_sound`!
                 have hwf0 : RegMapWf (initParamRegMapAux 1 (manyParamIds prog.params)) :=
                   initParamRegMapAux_wf 1 (manyParamIds prog.params) (by omega)
-                obtain ⟨steps, hRun⟩ := compileCode_sound (buildVerifiedProgram insns)
+                obtain ⟨steps, hstepsLe, hRun⟩ := compileCode_sound (buildVerifiedProgram insns)
                   fuel (manyParamIds prog.params) tokId [] impEnv [] mem0
                   (initParamRegMapAux 1 (manyParamIds prog.params)) [] 0 prog.body insns res
                   hck hwf0 .nil hcBody (CodeAt.of_build insns) heval hno hnt
-                refine ⟨steps, fun sbpfFuel st0 hfuel hcu hpc hfr hsz hmem hargs => ?_⟩
+                refine ⟨steps, hstepsLe, fun sbpfFuel st0 hfuel hcu hpc hfr hsz hmem hargs => ?_⟩
                 have hagree0 : RegsAgree impEnv (initParamRegMapAux 1 (manyParamIds prog.params)) st0 :=
                   initImpFunEnvAux_agree_params prog.params argVals ImpEnv.empty 1 st0 impEnv
                     hnd (by omega) hinit hargs
@@ -4208,19 +4282,15 @@ theorem compileLcnfToSbpf_sound_outcome
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileLcnfToSbpf_sound_outcome
 
-/-- **Headline Universal All-Programs Compiler Theorem (`compileLcnfToSbpf_sound`):**
-    For ALL `prog : LcnfFun`, ALL `sbpfProg`, ALL `fuel`, ALL `argVals`, ALL `mem0`,
-    ALL `retVal`, and ALL `mem'`:
-    if `compileLcnfToSbpf prog = .ok sbpfProg` and `evalLcnfFun fuel prog argVals mem0 = .ok retVal mem'`,
-    then `Sbpf.runFuel sbpfProg defaultSyscallHandler` halts with `.halt .ok st'` where
-    `st'.getReg 0 = retVal` and `st'.mem = mem'`! -/
+/-- `compileLcnfToSbpf_sound_outcome` for a source run that returns `retVal` with memory
+    `mem'`: the compiled run exits `.ok` with `r0 = retVal` and memory `mem'`. -/
 theorem compileLcnfToSbpf_sound
     (prog : LcnfFun) (sbpfProg : VerifiedProgram)
     (hcomp : compileLcnfToSbpf prog = .ok sbpfProg)
     (fuel : Nat) (argVals : List UInt64) (mem0 : GuestMem)
     (retVal : UInt64) (mem' : GuestMem)
     (heval : evalLcnfFun fuel prog argVals mem0 = .ok retVal mem') :
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (st0 : VmState),
+    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ st0.cu.toInt →
       st0.pc = sbpfProg.entryPc →
@@ -4232,24 +4302,23 @@ theorem compileLcnfToSbpf_sound
         Sbpf.runFuel sbpfProg defaultSyscallHandler sbpfFuel st0 = .halt .ok st' ∧
         st'.getReg 0 = retVal ∧
         st'.mem = mem' := by
-  obtain ⟨steps, hRun⟩ := compileLcnfToSbpf_sound_outcome prog sbpfProg hcomp fuel argVals mem0
+  obtain ⟨steps, hstepsLe, hRun⟩ := compileLcnfToSbpf_sound_outcome prog sbpfProg hcomp fuel argVals mem0
     (fun _ => some .erased) (.ok retVal mem') heval (by intro h; cases h) (by intro h; cases h)
-  refine ⟨steps, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
+  refine ⟨steps, hstepsLe, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
   obtain ⟨st', hhalt, _, hr0, hm'⟩ := hRun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs
   exact ⟨st', hhalt, hr0, hm'⟩
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileLcnfToSbpf_sound
 
-/-- **Universal Early-Abort Theorem (`compileLcnfToSbpf_abort_sound`):**
-    If `evalLcnfFun` aborts via `assertGuard` or `abortWith` with `(errCode, mem')`, then
-    sBPF execution halts cleanly with `r0 = errCode` and `st'.mem = mem'`! -/
+/-- `compileLcnfToSbpf_sound_outcome` for a source run that aborts with `errCode` and memory
+    `mem'`: the compiled run exits `.ok` with `r0 = errCode` and memory `mem'`. -/
 theorem compileLcnfToSbpf_abort_sound
     (prog : LcnfFun) (sbpfProg : VerifiedProgram)
     (hcomp : compileLcnfToSbpf prog = .ok sbpfProg)
     (fuel : Nat) (argVals : List UInt64) (mem0 : GuestMem)
     (errCode : UInt64) (mem' : GuestMem)
     (heval : evalLcnfFun fuel prog argVals mem0 = .abort errCode mem') :
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (st0 : VmState),
+    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ st0.cu.toInt →
       st0.pc = sbpfProg.entryPc →
@@ -4261,24 +4330,23 @@ theorem compileLcnfToSbpf_abort_sound
         Sbpf.runFuel sbpfProg defaultSyscallHandler sbpfFuel st0 = .halt .ok st' ∧
         st'.getReg 0 = errCode ∧
         st'.mem = mem' := by
-  obtain ⟨steps, hRun⟩ := compileLcnfToSbpf_sound_outcome prog sbpfProg hcomp fuel argVals mem0
+  obtain ⟨steps, hstepsLe, hRun⟩ := compileLcnfToSbpf_sound_outcome prog sbpfProg hcomp fuel argVals mem0
     (fun _ => some .erased) (.abort errCode mem') heval (by intro h; cases h) (by intro h; cases h)
-  refine ⟨steps, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
+  refine ⟨steps, hstepsLe, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
   obtain ⟨st', hhalt, _, hr0, hm'⟩ := hRun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs
   exact ⟨st', hhalt, hr0, hm'⟩
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileLcnfToSbpf_abort_sound
 
-/-- **Universal Trap Preservation Theorem (`compileLcnfToSbpf_trap_sound`):**
-    If `evalLcnfFun` traps with `tc` (`.divByZeroOrOverflow` or `.accessViolation`), then
-    sBPF execution halts with the exact same `ExitCode` `tc`! -/
+/-- `compileLcnfToSbpf_sound_outcome` for a source run that traps with `tc`: the compiled run
+    halts with `tc`. -/
 theorem compileLcnfToSbpf_trap_sound
     (prog : LcnfFun) (sbpfProg : VerifiedProgram)
     (hcomp : compileLcnfToSbpf prog = .ok sbpfProg)
     (fuel : Nat) (argVals : List UInt64) (mem0 : GuestMem)
     (tc : ExitCode)
     (heval : evalLcnfFun fuel prog argVals mem0 = .trap tc) :
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (st0 : VmState),
+    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ st0.cu.toInt →
       st0.pc = sbpfProg.entryPc →
@@ -4288,9 +4356,9 @@ theorem compileLcnfToSbpf_trap_sound
       (∀ i (hi : i < argVals.length), st0.getReg (UInt8.ofNat (1 + i)) = argVals[i]) →
       ∃ st' : VmState,
         Sbpf.runFuel sbpfProg defaultSyscallHandler sbpfFuel st0 = .halt tc st' := by
-  obtain ⟨steps, hRun⟩ := compileLcnfToSbpf_sound_outcome prog sbpfProg hcomp fuel argVals mem0
+  obtain ⟨steps, hstepsLe, hRun⟩ := compileLcnfToSbpf_sound_outcome prog sbpfProg hcomp fuel argVals mem0
     (fun _ => some .erased) (.trap tc) heval (by intro h; cases h) (by intro h; cases h)
-  refine ⟨steps, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
+  refine ⟨steps, hstepsLe, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
   obtain ⟨st', hhalt, _⟩ := hRun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs
   exact ⟨st', hhalt⟩
 
@@ -5608,7 +5676,7 @@ theorem solanaVault_deposit_withdraw_e2e_witness :
     (∃ sbpfProg, compileLcnfToSbpf solanaVaultFun = .ok sbpfProg ∧
       evalLcnfFun 32 solanaVaultFun [0x400000000, 0, 250] (mkVaultMem 1000) =
         .ok 1250 (mkVaultMem 1250) ∧
-      ∃ steps : Nat, ∀ (sbpfFuel : Nat) (st0 : VmState),
+      ∃ steps : Nat, steps ≤ 32 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
         steps ≤ sbpfFuel → (steps : Int) ≤ st0.cu.toInt →
         st0.pc = sbpfProg.entryPc → st0.frames = #[] → 11 ≤ st0.regs.size →
         st0.mem = mkVaultMem 1000 →
@@ -5654,9 +5722,9 @@ theorem solanaVault_deposit_withdraw_e2e_witness :
   have hevFib : evalLcnfFun 64 countdownLoopFun [10] (mkVaultMem 0) =
       .ok 55 (mkVaultMem 0) := by
     rfl
-  obtain ⟨steps, hOpt⟩ := compileLcnfToSbpf_sound solanaVaultFun pV hpV 32
+  obtain ⟨steps, hstepsLe, hOpt⟩ := compileLcnfToSbpf_sound solanaVaultFun pV hpV 32
     [0x400000000, 0, 250] (mkVaultMem 1000) 1250 (mkVaultMem 1250) hevDep
-  refine ⟨⟨pV, hpV, hevDep, steps, fun sf st0 hf hcu hpc hfr hsz hmem hr1 hr2 hr3 => ?_⟩,
+  refine ⟨⟨pV, hpV, hevDep, steps, hstepsLe, fun sf st0 hf hcu hpc hfr hsz hmem hr1 hr2 hr3 => ?_⟩,
           ⟨pV, hpV, hevWdr⟩, ⟨pV, hpV, hevAbt⟩, ⟨pF, hpF, hevFib⟩⟩
   refine hOpt sf st0 hf hcu hpc hfr hsz hmem fun i hi => ?_
   match i with

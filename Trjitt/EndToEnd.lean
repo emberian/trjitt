@@ -1053,7 +1053,7 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
     let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
     let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ vm0.cu.toInt →
       vm0.pc = sbpfProg.entryPc →
@@ -1069,8 +1069,8 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
         vmOpt.getReg 0 = retVal ∧
         vmOpt.mem = mem' := by
   intro ir0 irOpt plan hprops hwfOpt hnumOpt hplanWf spec
-  obtain ⟨steps, hsbpfAll⟩ := compileLcnfToSbpf_sound f sbpfProg hcomp fuel argVals mem0 retVal mem' heval
-  refine ⟨steps, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
+  obtain ⟨steps, hstepsLe, hsbpfAll⟩ := compileLcnfToSbpf_sound f sbpfProg hcomp fuel argVals mem0 retVal mem' heval
+  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
   obtain ⟨vmSbpf, hsbpf, hr0Sbpf, hmemSbpf⟩ :=
     hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs
   have hlift : packedSemantics.runFuel ir0 defaultSyscallHandler sbpfFuel vm0 = .halt .ok vmSbpf := by
@@ -1120,7 +1120,7 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
     let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
     let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ vm0.cu.toInt →
       vm0.pc = sbpfProg.entryPc →
@@ -1136,8 +1136,8 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
         vmOpt.getReg 0 = errCode ∧
         vmOpt.mem = mem' := by
   intro ir0 irOpt plan hprops hwfOpt hnumOpt hplanWf spec
-  obtain ⟨steps, hsbpfAll⟩ := compileLcnfToSbpf_abort_sound f sbpfProg hcomp fuel argVals mem0 errCode mem' heval
-  refine ⟨steps, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
+  obtain ⟨steps, hstepsLe, hsbpfAll⟩ := compileLcnfToSbpf_abort_sound f sbpfProg hcomp fuel argVals mem0 errCode mem' heval
+  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
   obtain ⟨vmSbpf, hsbpf, hr0Sbpf, hmemSbpf⟩ :=
     hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs
   have hlift : packedSemantics.runFuel ir0 defaultSyscallHandler sbpfFuel vm0 = .halt .ok vmSbpf := by
@@ -1185,7 +1185,7 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
     let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
     let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ vm0.cu.toInt →
       vm0.pc = sbpfProg.entryPc →
@@ -1199,8 +1199,8 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
         StepN (vt.hostMachine arch) k ms0 ms' ∧
         spec.haltRel tc vmOpt ms' := by
   intro ir0 irOpt plan hprops hwfOpt hnumOpt hplanWf spec
-  obtain ⟨steps, hsbpfAll⟩ := compileLcnfToSbpf_trap_sound f sbpfProg hcomp fuel argVals mem0 tc heval
-  refine ⟨steps, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
+  obtain ⟨steps, hstepsLe, hsbpfAll⟩ := compileLcnfToSbpf_trap_sound f sbpfProg hcomp fuel argVals mem0 tc heval
+  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
   obtain ⟨vmSbpf, hsbpf⟩ := hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs
   have hlift : packedSemantics.runFuel ir0 defaultSyscallHandler sbpfFuel vm0 = .halt tc vmSbpf := by
     rw [runPackedIrFuel_lift_eq_sbpf_noCallReg sbpfProg hprops.2.2.1 hprops.2.2.2 defaultSyscallHandler sbpfFuel vm0]
@@ -1255,7 +1255,7 @@ theorem cic_fun_compile_verifiedTarget_e2e_sound_with_pass
     let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
     let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
-    ∃ steps : Nat, ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ vm0.cu.toInt →
       vm0.pc = sbpfProg.entryPc →
@@ -1437,7 +1437,7 @@ theorem nonvacuity_lcnf_e2e_witness
       let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
       let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
-      ∃ steps : Nat, ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+      ∃ steps : Nat, steps ≤ 16 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
         steps ≤ sbpfFuel →
         (steps : Int) ≤ vm0.cu.toInt →
         vm0.pc = sbpfProg.entryPc →
@@ -1460,10 +1460,10 @@ theorem nonvacuity_lcnf_e2e_witness
   obtain ⟨sbpfProg, hcomp⟩ := hex
   have heval : evalLcnfFun 16 nonVacLcnfAdd7Fun [35] nonVacSbpfVm0.mem = .ok 42 nonVacSbpfVm0.mem := by
     rfl
-  obtain ⟨steps, hRun⟩ :=
+  obtain ⟨steps, hstepsLe, hRun⟩ :=
     lcnf_compile_verifiedTarget_e2e_sound_with_pass opt hoptNum arch nonVacLcnfAdd7Fun sbpfProg hcomp
       16 [35] nonVacSbpfVm0.mem 42 nonVacSbpfVm0.mem heval
-  refine ⟨sbpfProg, hcomp, steps, fun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem hr1 hentryHost => ?_⟩
+  refine ⟨sbpfProg, hcomp, steps, hstepsLe, fun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem hr1 hentryHost => ?_⟩
   exact hRun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem
     (fun i hi => by
       have hi0 : i = 0 := by simp at hi; omega
@@ -1494,7 +1494,7 @@ theorem nonvacuity_cic_vault_e2e_witness
       let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
       let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
-      ∃ steps : Nat, ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+      ∃ steps : Nat, steps ≤ 64 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
         steps ≤ sbpfFuel →
         (steps : Int) ≤ vm0.cu.toInt →
         vm0.pc = sbpfProg.entryPc →
@@ -1518,10 +1518,10 @@ theorem nonvacuity_cic_vault_e2e_witness
     | ok sbpfProg => exact ⟨sbpfProg, rfl⟩
   obtain ⟨sbpfProg, hcomp⟩ := hex
   obtain ⟨hty, _, hck, mem0, mem1, _, hlcnf, _, _, hload1⟩ := cicVaultDeposit_nonVacuous_witness
-  obtain ⟨steps, hRun⟩ :=
+  obtain ⟨steps, hstepsLe, hRun⟩ :=
     lcnf_compile_verifiedTarget_e2e_sound_with_pass opt hoptNum arch cicVaultDepositFun sbpfProg hcomp
       64 [0x400000000, 250, 500] mem0 1250 mem1 hlcnf
-  refine ⟨sbpfProg, hcomp, mem0, mem1, hty, hck, hload1, steps,
+  refine ⟨sbpfProg, hcomp, mem0, mem1, hty, hck, hload1, steps, hstepsLe,
     fun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem hr1 hr2 hr3 hentryHost => ?_⟩
   exact hRun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem
     (fun i hi => by

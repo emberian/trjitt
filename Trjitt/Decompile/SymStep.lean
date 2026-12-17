@@ -683,6 +683,36 @@ theorem mkAlu_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {a b e : E} (�
           · cases h
         · cases h
 
+/-- An operation `aluC` accepts computes its expression whenever the conditions it assumed hold
+(a non-constant divisor is then not zero). -/
+theorem aluC_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {a b e : E} {cs : List Cond}
+    (ρ : Env) (hv : ρ.ver = ver) (h : aluC ver w32 imm op a b = .ok (e, cs))
+    (hc : ∀ x ∈ cs, x.holds ρ) :
+    evalAlu ver w32 imm op (a.eval ρ) (b.eval ρ) = some (e.eval ρ) := by
+  unfold aluC at h
+  split at h
+  · cases hm : mkAlu ver w32 imm op a _ with
+    | error _ => rw [hm] at h; cases h
+    | ok e' => rw [hm] at h; cases h; exact mkAlu_sound ρ hv hm
+  · split at h
+    · rename_i hop
+      cases h
+      have hne := hc _ (List.mem_singleton_self _)
+      simp only [Cond.holds, E.eval] at hne
+      have hd : divisorOk ver w32 imm op (b.eval ρ) = true := by
+        have hop' : (op == .div || op == .mod) = true := by revert hop; cases imm <;> simp
+        have him : imm = false := by revert hop; cases imm <;> simp
+        subst him
+        unfold divisorOk
+        rw [hop', Bool.true_and]
+        revert hne
+        cases w32 <;> simp [evalJcc, evalJcc32, evalJcc64]
+      obtain ⟨v, hv'⟩ := divisorOk_some hd (a.eval ρ)
+      simp only [E.eval, hv, hv', Option.getD_some]
+    · cases hm : mkAlu ver w32 imm op a b with
+      | error _ => rw [hm] at h; cases h
+      | ok e' => rw [hm] at h; cases h; exact mkAlu_sound ρ hv hm
+
 /-! ## Bookkeeping -/
 
 @[simp] theorem St.write_used (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) :
@@ -1213,6 +1243,7 @@ theorem step_alu64Imm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ 
 
 theorem step_alu64Reg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    (hcs : ∀ x ∈ conds, x.holds ρ)
     {op : AluOp} {d src : Reg} (hf : cx.code.fetch σ.pc = some (.alu64Reg op d src)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   have hF := ha.code _ _ hf
@@ -1224,13 +1255,14 @@ theorem step_alu64Reg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ 
   · rename_i hds
     rw [Bool.and_eq_true] at hds
     obtain ⟨hd, hsr⟩ := hds
-    cases hm : mkAlu cx.ver false false op (σ.reg d) (σ.reg src) with
+    cases hm : aluC cx.ver false false op (σ.reg d) (σ.reg src) with
     | error _ => rw [hm] at hs; cases hs
-    | ok e =>
+    | ok q =>
+      obtain ⟨e, cs⟩ := q
       rw [hm] at hs
       cases hs
       obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
-      have hval := mkAlu_sound ρ hv hm
+      have hval := aluC_sound ρ hv hm hcs
       have hc : evalAlu64 p.version op false ({ s with cu := s.cu - 1 }.getReg d) ({ s with cu := s.cu - 1 }.getReg src) = some (e.eval ρ) := by
         rw [← ha.ver]
         show evalAlu cx.ver false false op (s.getReg d) (s.getReg src) = _
@@ -1275,6 +1307,7 @@ theorem step_alu32Imm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ 
 
 theorem step_alu32Reg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    (hcs : ∀ x ∈ conds, x.holds ρ)
     {op : AluOp} {d src : Reg} (hf : cx.code.fetch σ.pc = some (.alu32Reg op d src)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   have hF := ha.code _ _ hf
@@ -1286,13 +1319,14 @@ theorem step_alu32Reg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ 
   · rename_i hds
     rw [Bool.and_eq_true] at hds
     obtain ⟨hd, hsr⟩ := hds
-    cases hm : mkAlu cx.ver true false op (σ.reg d) (σ.reg src) with
+    cases hm : aluC cx.ver true false op (σ.reg d) (σ.reg src) with
     | error _ => rw [hm] at hs; cases hs
-    | ok e =>
+    | ok q =>
+      obtain ⟨e, cs⟩ := q
       rw [hm] at hs
       cases hs
       obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
-      have hval := mkAlu_sound ρ hv hm
+      have hval := aluC_sound ρ hv hm hcs
       have hc : evalAlu32 p.version op false ({ s with cu := s.cu - 1 }.getReg d) ({ s with cu := s.cu - 1 }.getReg src) = some (e.eval ρ) := by
         rw [← ha.ver]
         show evalAlu cx.ver true false op (s.getReg d) (s.getReg src) = _
@@ -1919,9 +1953,9 @@ theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cf
   | some i =>
     cases i with
     | alu64Imm => exact step_alu64Imm ha hv hR hs hb hf
-    | alu64Reg => exact step_alu64Reg ha hv hR hs hb hf
+    | alu64Reg => exact step_alu64Reg ha hv hR hs hb hc hf
     | alu32Imm => exact step_alu32Imm ha hv hR hs hb hf
-    | alu32Reg => exact step_alu32Reg ha hv hR hs hb hf
+    | alu32Reg => exact step_alu32Reg ha hv hR hs hb hc hf
     | endian => exact step_endian ha hv hR hs hb hf
     | lddw => exact step_lddw ha hv hR hs hb hf
     | ldx => exact step_ldx ha hv hR hs hb hf

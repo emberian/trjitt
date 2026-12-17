@@ -7,7 +7,9 @@ import Trjitt.SvmSyscalls
 Registers and memory contents are expressions over the serialized input
 bytes and free parameters. Program counters, call frames and every address
 the program touches stay concrete. A branch whose condition does not fold
-to a constant follows a hint and records the condition it assumed.
+to a constant follows a hint and records the condition it assumed; an unsigned
+division or remainder by a register that is not a constant records that the
+divisor is not zero (`aluC`), the condition under which the runtime does not fault.
 
 The executor is an ordinary total function. `SymSound` proves once, for
 every program, that a successful run commutes with `Sbpf.stepInsn` under
@@ -464,6 +466,17 @@ inductive Out where
 
 def regOk (r : Reg) : Bool := r.toNat < 11
 
+/-- An operation on two register values and the conditions it assumes. As `mkAlu`, except that an
+unsigned division or remainder by a divisor that is not a constant assumes the divisor is not
+zero (the condition `divisor != 0`, in the operation's width), as a branch assumes its direction:
+the runtime faults on a zero divisor, and a path that does not is one on which it is not zero. -/
+def aluC (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : E) : Except String (E × List Cond) :=
+  match b with
+  | .k _ => do return (← mkAlu ver w32 imm op a b, [])
+  | _ =>
+    if !imm && (op == .div || op == .mod) then .ok (.alu w32 imm op a b, [.jcc w32 .ne b (.k 0) true])
+    else do return (← mkAlu ver w32 imm op a b, [])
+
 /-- A conditional branch: constant conditions fold, others follow the next
 hint (or the oracle) and record the condition they assumed. -/
 def branch (oracle : Option Env) (σ : St) (hints : List Bool) (w32 : Bool) (c : JmpCond)
@@ -496,13 +509,15 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
     next (σ1.put d (← mkAlu cx.ver false true op (σ.reg d) (.k (sext32To64 imm))))
   | .alu64Reg op d s =>
     unless regOk d && regOk s do throw "register"
-    next (σ1.put d (← mkAlu cx.ver false false op (σ.reg d) (σ.reg s)))
+    let (e, cs) ← aluC cx.ver false false op (σ.reg d) (σ.reg s)
+    .ok (.next { σ1.put d e with pc := σ.pc + i.slots }, hints, cs)
   | .alu32Imm op d imm =>
     unless regOk d do throw "register"
     next (σ1.put d (← mkAlu cx.ver true true op (σ.reg d) (.k (sext32To64 imm))))
   | .alu32Reg op d s =>
     unless regOk d && regOk s do throw "register"
-    next (σ1.put d (← mkAlu cx.ver true false op (σ.reg d) (σ.reg s)))
+    let (e, cs) ← aluC cx.ver true false op (σ.reg d) (σ.reg s)
+    .ok (.next { σ1.put d e with pc := σ.pc + i.slots }, hints, cs)
   | .endian kind d =>
     unless regOk d do throw "register"
     next (σ1.put d (mkEndian kind (σ.reg d)))

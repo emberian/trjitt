@@ -12,7 +12,7 @@ statement about the reference semantics.
 -/
 
 namespace Trjitt.Decompile.Sym
-open Sbpf MainnetBench
+open Sbpf MainnetBench Layout
 
 /-- The context and entry state for an image, an example input and a
 predicate selecting the input bytes left symbolic. -/
@@ -54,5 +54,12 @@ def probeTransferChecked {elf : ByteArray} (c : Image elf) : IO Unit := do
     (Token2022.src ≤ j && j < Token2022.src + 8) || (Token2022.dst f ≤ j && j < Token2022.dst f + 8) ||
     (f.ix + 1 ≤ j && j < f.ix + 9)
   probe c b "TransferChecked, symbolic amounts" amounts
+  -- Everything but the layout: account count, duplicate markers, data
+  -- lengths and the instruction length stay fixed.
+  let layout (j : Nat) : Bool :=
+    j < 8 || [first, f.mint, f.dest, f.auth].any (fun h => j == h ||
+      (Layout.lengthField h ≤ j && j < Layout.lengthField h + 8)) ||
+    (f.ix - 8 ≤ j && j < f.ix)
+  probe c b "TransferChecked, symbolic except layout" (fun j => !layout j)
 
 end Trjitt.Decompile.Sym

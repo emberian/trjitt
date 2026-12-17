@@ -1,6 +1,7 @@
 import Trjitt.Decompile.Replay
 import Trjitt.Decompile.Multi3
 import Trjitt.Decompile.Witness
+import Trjitt.Decompile.CheckedInput
 import Trjitt.Decompile.SymProbe
 import Trjitt.MainnetInputs
 
@@ -109,6 +110,47 @@ private def regression (elf b : ByteArray) : IO Unit := do
     s!"destination {balance b dst} → {balance decompiled.data dst}"
   IO.println "Variable authority layouts, short budgets, code and input exclusions passed"
 
+private def checkedRegression (elf : ByteArray) : IO Unit := do
+  let c ← match certifyChecked elf with
+    | .ok c => pure c
+    | .error e => throw (IO.userError e)
+  for n in [0, 1, 7, 8, 9, 354, 355, 356, 4096] do
+    let b := transferCheckedInput (zeroByteArray n)
+    if n == 355 then
+      if transferCheckedGuard b then throw (IO.userError "unexpected multisig match")
+      continue
+    unless transferCheckedGuard b do
+      throw (IO.userError s!"input leaves the certified TransferChecked path at authority length {n}")
+    let vm := scenarioVm c.image c.prog b 200000
+    let sp := vm.getReg 10
+    let result := transferChecked b sp
+    let .halt .ok out := runFuel c.prog solanaBuiltinSyscallHandler 105 vm
+      | throw (IO.userError s!"expected success with 105 steps at authority length {n}")
+    let framed := pokes vm sp (transferCheckedSpills b sp)
+    unless out.pc == result.pc && out.regs == result.regs && out.mem.input.data == result.data &&
+        out.cu == vm.cu - 105 && out.mem.stack.data == framed.mem.stack.data &&
+        out.mem.heap.data == vm.mem.heap.data &&
+        readU64LE result.data checkedSrc == 750000 && readU64LE result.data checkedDst == 250005 do
+      throw (IO.userError s!"reference and decompiled TransferChecked differ at authority length {n}")
+  let b := transferCheckedInput ByteArray.empty
+  let vm := scenarioVm c.image c.prog b 200000
+  let .halt .outOfCompute _ := runFuel c.prog solanaBuiltinSyscallHandler 104 vm
+    | throw (IO.userError "expected a short-fuel halt")
+  let .halt .outOfCompute _ := runFuel c.prog solanaBuiltinSyscallHandler 105 { vm with cu := 104 }
+    | throw (IO.userError "expected a short-CU halt")
+  -- Change the offset of the debit store in a copy. The new slot still decodes.
+  let changed := elf.set! (c.image.textFileOff + 8 * 5448 + 2) 161
+  let .error "relocated text does not match the certified TransferChecked path" := certifyChecked changed
+    | throw (IO.userError "expected a TransferChecked code mismatch")
+  let ix := Layout.after checkedAuthority 0 + 8
+  for other in #[b.set! ix 3, b.set! (ix + 9) 7, b.set! (Layout.data mintAccount + 45) 0,
+                 b.set! (mintAccount + 8) 0x12, b.set! (checkedAuthority + 1) 0, b.set! 205 1,
+                 b.set! 168 1, b.set! 0 3, write64 b checkedSrc 1, write64 b (ix + 1) 0,
+                 b.extract 0 (ix + 9)] do
+    if transferCheckedGuard other then throw (IO.userError "unexpected TransferChecked guard acceptance")
+  IO.println <| s!"TransferChecked passed, 105 CU, source {readU64LE b checkedSrc} → 750000, " ++
+    s!"destination {readU64LE b checkedDst} → 250005, one stack spill"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["--emit", elfPath, inputPath] =>
@@ -122,11 +164,17 @@ def main (args : List String) : IO Unit := do
       unless proposal == (← IO.FS.readFile "Trjitt/Decompile/Transfer.lean") do
         throw (IO.userError "Transfer.lean differs from the emitted module")
       regression elf sc.input
+      unless (← emitPath elf (transferCheckedInput .empty) "SplToken" "transferChecked") ==
+          (← IO.FS.readFile "Trjitt/Decompile/Checked.lean") do
+        throw (IO.userError "Checked.lean differs from the emitted module")
+      checkedRegression elf
       let elf22 ← pinned "spl_token_2022.so"
       Token2022.replayLoops (← IO.ofExcept (Trjitt.Decompile.decompile elf22))
       let .ok _ := Multi3.certify elf22 | throw (IO.userError "__multi3 certificate rejected")
       IO.println s!"__multi3 summary covers {Multi3.callers.length} call sites"
     else IO.print proposal
+  | ["--emit-checked"] =>
+    IO.print (← emitPath (← pinned "spl_token.so") (transferCheckedInput .empty) "SplToken" "transferChecked")
   | ["--sym"] =>
     Sym.probeTransferChecked (← IO.ofExcept (Trjitt.Decompile.decompile (← pinned "spl_token_2022.so")))
-  | _ => throw (IO.userError "usage: trjitt-decompile [--check | --emit [ELF INPUT] | --sym]")
+  | _ => throw (IO.userError "usage: trjitt-decompile [--check | --emit [ELF INPUT] | --emit-checked | --sym]")

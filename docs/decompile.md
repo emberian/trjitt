@@ -18,8 +18,9 @@ lake env lean TransferReplay.lean
 The first command needs no corpus. The regression (also the executable's
 default) checks both `spl_token.so` and `spl_token_2022.so` in `corpus/mainnet`
 against [the manifest](../corpus/mainnet.sha256), regenerates
-[Transfer.lean](../Trjitt/Decompile/Transfer.lean) byte for byte, and runs
-the reference comparisons. ELF acceptance and file identity are executable
+[Transfer.lean](../Trjitt/Decompile/Transfer.lean) and
+[Checked.lean](../Trjitt/Decompile/Checked.lean) byte for byte, and runs
+the reference comparisons. `--emit-checked` prints the second module. ELF acceptance and file identity are executable
 checks. Lean checks the proofs given the loader and verifier equations.
 The legacy theorem applies to any verified image with the same entry and
 required relocated words. Off-path bytes may differ.
@@ -58,6 +59,50 @@ exclude the mint. `transfer_supply` only frames an eight-byte word at a
 disjoint mint + 36. The strict verifier defaults to gaps off.
 `Certificate.runWithConfig` includes gapped stacks, with stack base plus
 twice the physical size below or equal to the input base.
+
+## Legacy TransferChecked
+
+Mainnet transfers through the pinned SPL Token program use TransferChecked
+(tag 12): source, mint, destination and owner, then the amount and the
+mint's decimals. `#decompile transferChecked` lifts the owner path in 105
+instructions from four segments: 225 to 303 (account checks and
+dispatch), 5204 to 5216 (owner key, then the jump past the 355-byte
+multisig dispatch), 5443 to 5454 (signer, positive amount, both balance
+stores and the is-native check) and the exit at 3798.
+
+The path reads the mint's key, decimals (data + 44) and initialized flag
+(data + 45), and compares the key with the mint of both token accounts and
+the decimals with the last instruction byte. It never writes the mint. It
+writes the two balance words and one stack slot: at 279 it stores the
+source balance to `sp - 2080` and reloads it at 5446. Eight-byte stack
+accesses at a fixed displacement from `sp` are spills in the
+[generator](../Trjitt/Decompile/Generate.lean): `StackPath` threads the
+list of spills, a reload must read the latest spill to its slot, and the
+result is a `StackReturns` that holds for every frame whose stack holds
+the slots in its first frame and ends in that frame with the spills
+applied (`pokes`).
+
+```lean
+theorem CheckedCertificate.scenario (c : CheckedCertificate elf)
+    (h : transferCheckedGuard b)
+    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 105 ≤ cu.toInt)
+    (r2 : UInt64 := 0) :
+    let vm := scenarioVm c.image c.prog b cu r2
+    runFuel c.prog sys (fuel + 105) vm =
+      .halt .ok ((transferChecked b 0x200001000 r2).vm
+        (pokes vm 0x200001000 (transferCheckedSpills b 0x200001000 r2)) (cu - 105))
+```
+
+[CheckedInput.guard](../Trjitt/Decompile/CheckedInput.lean) suffices for
+the guard. It requires four first references with lengths 165, 82, 165
+and any owner length but 355, tag 12, an initialized source, destination
+and mint, equal mint keys, the decimals byte equal to the mint's, the
+owner key, a signer, no delegate tag, no is-native tag, a positive amount
+and the funds. `CheckedInput.balances` gives the two writes at the derived
+offsets, `transferChecked_untouched` the byte frame and
+`transferChecked_conserves` the balance equations. `CheckedWitness.guards`
+proves closed instances for owner lengths 0 and 9. A self-transfer
+serializes the destination as a duplicate reference and leaves this path.
 
 ## Branches and loops
 

@@ -10,6 +10,7 @@ import Trjitt.SbpfSem
 import Trjitt.SvmSyscalls
 import Trjitt.DiscreteExtRegions
 import Trjitt.Decompile.Owner
+import Trjitt.Decompile.CheckedInput
 import Trjitt.Decompile.Tlv
 import Trjitt.Decompile.Hook
 import Trjitt.LegacyRegistry

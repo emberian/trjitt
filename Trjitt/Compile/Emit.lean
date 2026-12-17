@@ -102,7 +102,10 @@ def compileCmd (name path : String) : IO UInt32 := do
   | .error e => throw <| IO.userError s!"compileToElf {name}: {repr e}"
   | .ok out =>
     IO.FS.writeBinFile path out.elf
-    IO.println s!"{name}: {out.elf.size} bytes, {out.prog.numSlots} slots, entry {out.prog.entryPc} -> {path}"
+    let bound := match stepBound out.prog with
+      | some b => s!"{b}"
+      | none => "none (the control-flow graph has a cycle)"
+    IO.println s!"{name}: {out.elf.size} bytes, {out.prog.numSlots} slots, entry {out.prog.entryPc}, stepBound {bound} -> {path}"
     pure 0
 
 /-- Load `elf`, run it from `MainnetBench.scenarioVm` on `input` with `cuLimit` compute units, and

@@ -35,7 +35,9 @@ The step count in every run statement is bounded by `fuel * prog.numSlots`, wher
 is the evaluation fuel of the source: each evaluation step runs at most the program's slot
 count of instructions. `compileToElf_start` states the on-chain form: with at least that
 many compute units the run halts as the outcome says and consumes at most that many
-(`runFuel_cu`: a step consumes at most one unit).
+(`runFuel_cu`: a step consumes at most one unit). When the compiled program's control-flow
+graph has no cycle, `stepBound` computes a tighter bound, the longest path from the entry,
+and `compileToElf_start_stepBound` states the run with it.
 
 Which loader is meant: the proofs are about trjitt's `parseElf`. That the same
 bytes satisfy the `solana-sbpf` strict v3 parser is argued in `Trjitt.ElfWrite`
@@ -375,5 +377,228 @@ theorem compileToElf_scenario (f : LcnfFun) (out : CompiledElf) (h : compileToEl
     (by simp [MainnetBench.scenarioVm]) rfl rfl hcu sbpfFuel hfuel
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileToElf_scenario
+
+/-! ### A step bound from the control-flow graph
+
+`compileToElf_start` bounds the run by `fuel * numSlots`. When the compiled program's
+control-flow graph has no cycle (the compiler emits backward jumps only for `jpLoop` and for
+jumps to join points, which are never jumped to twice), a run from a state with no frames
+visits each instruction at most once, and the longest path from the entry bounds it.
+`stepBound` computes that path length and checks a ranking that certifies it;
+`compileToElf_start_stepBound` states the run with that bound. -/
+
+/-- Whether an instruction pushes a call frame. -/
+def isCallInsn : Insn → Bool
+  | .callImm _ | .callReg _ => true
+  | _ => false
+
+/-- The instructions a run with no call frames can go to after the instruction at `pc`
+    (empty when it always halts). -/
+def succPcs (pc : Nat) : Insn → List Nat
+  | .exit | .callSyscall _ => []
+  | .ja off => [jumpTargetPc pc off]
+  | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
+    [jumpTargetPc pc off, pc + 1]
+  | insn => [pc + insn.slots]
+
+/-- `rank` decreases along every edge of the control-flow graph, every edge stays inside the
+    program, and there are no calls. -/
+def rankOkB (prog : VerifiedProgram) (rank : Array Nat) : Bool :=
+  (List.range prog.numSlots).all fun pc =>
+    match prog.insns[pc]! with
+    | none => true
+    | some insn =>
+      !isCallInsn insn &&
+        (succPcs pc insn).all fun s => decide (s < prog.numSlots) && decide (rank[s]! < rank[pc]!)
+
+/-- The longest path to a halting instruction from each slot, by relaxation (it reaches its
+    fixed point within one pass more than the longest path when the graph has no cycle). -/
+def computeRanks (prog : VerifiedProgram) : Array Nat := Id.run do
+  let mut r : Array Nat := Array.replicate prog.numSlots 0
+  for _ in [0:prog.numSlots + 1] do
+    let r' := (Array.range prog.numSlots).map fun pc =>
+      match prog.insns[pc]! with
+      | none => 0
+      | some insn => (succPcs pc insn).foldl (fun m s => max m (r[s]! + 1)) 0
+    if r' == r then return r
+    r := r'
+  return r
+
+/-- The number of instructions a run from the entry with no call frames executes at most, when
+    the control-flow graph has no cycle: the longest path from the entry plus its final
+    instruction. `none` when the ranking check fails. -/
+def stepBound (prog : VerifiedProgram) : Option Nat :=
+  let rank := computeRanks prog
+  if decide (prog.entryPc < prog.numSlots) && rankOkB prog rank then
+    some (rank[prog.entryPc]! + 1)
+  else none
+
+/-- A continuing step of a non-call instruction with no call frames keeps the frames empty
+    and goes to one of `succPcs`. -/
+theorem stepInsn_cont_succ (prog : VerifiedProgram) (st st' : VmState) (insn : Insn)
+    (hfr : st.frames = #[]) (hpc : st.pc < prog.numSlots)
+    (hins : prog.insns[st.pc]! = some insn) (hnc : isCallInsn insn = false)
+    (h : stepInsn prog defaultSyscallHandler st = .cont st') :
+    st'.frames = #[] ∧ st'.pc ∈ succPcs st.pc insn := by
+  unfold stepInsn at h
+  by_cases h0 : st.cu ≤ 0
+  · simp [h0] at h
+  have hpc' : ¬ prog.numSlots ≤ st.pc := by omega
+  simp only [h0, ite_false, hpc', hins] at h
+  cases insn <;> simp only [isCallInsn, Bool.true_eq_false] at hnc <;>
+    simp only [defaultSyscallHandler] at h <;> (repeat' split at h) <;>
+    first
+    | (cases h; simp [succPcs, VmState.setReg, hfr, Insn.slots]; done)
+    | simp_all
+
+/-- With a ranking, a run with no frames from slot `pc` halts by a step within
+    `rank[pc] + 1` steps: every fuel from there gives the same result. -/
+theorem runFuel_rank (prog : VerifiedProgram) (rank : Array Nat) (hok : rankOkB prog rank = true) :
+    ∀ (n : Nat) (st : VmState), st.frames = #[] → st.pc < prog.numSlots → rank[st.pc]! < n →
+      ∃ c s, ∀ m, n ≤ m → runFuel prog defaultSyscallHandler m st = .halt c s
+  | 0, _, _, _, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, st, hfr, hpc, hr => by
+    cases hstep : stepInsn prog defaultSyscallHandler st with
+    | halt c s =>
+      refine ⟨c, s, fun m hm => ?_⟩
+      obtain ⟨m, rfl⟩ : ∃ k, m = k + 1 := ⟨m - 1, by omega⟩
+      simp [runFuel, hstep]
+    | cont st' =>
+      have hpcOk := List.all_eq_true.mp hok st.pc (List.mem_range.mpr hpc)
+      cases hins : prog.insns[st.pc]! with
+      | none =>
+        exfalso
+        unfold stepInsn at hstep
+        by_cases h0 : st.cu ≤ 0
+        · simp [h0] at hstep
+        · have hpc' : ¬ prog.numSlots ≤ st.pc := by omega
+          simp [h0, hpc', hins] at hstep
+      | some insn =>
+        simp only [hins, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
+          decide_eq_true_eq] at hpcOk
+        obtain ⟨hnc, hsucc⟩ := hpcOk
+        obtain ⟨hfr', hmem⟩ := stepInsn_cont_succ prog st st' insn hfr hpc hins hnc hstep
+        obtain ⟨hlt, hrk⟩ := hsucc _ hmem
+        obtain ⟨c, s, hrun⟩ := runFuel_rank prog rank hok n st' hfr' hlt (by omega)
+        refine ⟨c, s, fun m hm => ?_⟩
+        obtain ⟨m, rfl⟩ : ∃ k, m = k + 1 := ⟨m - 1, by omega⟩
+        simp only [runFuel, hstep]
+        exact hrun m (by omega)
+
+/-- The state a step outcome carries, with its compute units replaced. -/
+def _root_.Trjitt.Sbpf.StepOutcome.setCu (c : Int64) : StepOutcome → StepOutcome
+  | .cont st => .cont { st with cu := c }
+  | .halt e st => .halt e { st with cu := c }
+
+/-- A step depends on the compute units only through whether they are positive and the one
+    it consumes. -/
+theorem stepInsn_cu_shift (prog : VerifiedProgram) (st : VmState) (c : Int64)
+    (h1 : ¬ st.cu ≤ 0) (h2 : ¬ c ≤ 0) :
+    stepInsn prog defaultSyscallHandler { st with cu := c } =
+      (stepInsn prog defaultSyscallHandler st).setCu (c - 1) := by
+  unfold stepInsn
+  simp only [h1, h2, ite_false]
+  split
+  · simp [StepOutcome.setCu]
+  · split
+    · simp [StepOutcome.setCu]
+    · rename_i insn _
+      cases insn <;> simp only [defaultSyscallHandler] <;> (repeat' split) <;>
+        simp_all [StepOutcome.setCu, VmState.setReg, VmState.getReg]
+      all_goals
+        rename_i h3 h2 h1 h0
+        first | omega | exact absurd h0 (UInt64.not_lt.mpr h2)
+
+/-- Two runs from states that differ only in compute units, each holding at least the fuel,
+    differ only in compute units. -/
+theorem runFuel_cu_shift (prog : VerifiedProgram) :
+    ∀ (n : Nat) (st : VmState) (c : Int64), (n : Int) ≤ st.cu.toInt → (n : Int) ≤ c.toInt →
+      (runFuel prog defaultSyscallHandler n { st with cu := c }).setCu 0 =
+        (runFuel prog defaultSyscallHandler n st).setCu 0
+  | 0, st, c, _, _ => by simp [runFuel, StepOutcome.setCu]
+  | n + 1, st, c, h1, h2 => by
+    have hp1 : ¬ st.cu ≤ 0 := fun h => by
+      have := Int64.le_iff_toInt_le.mp h; simp at this; omega
+    have hp2 : ¬ c ≤ 0 := fun h => by
+      have := Int64.le_iff_toInt_le.mp h; simp at this; omega
+    have hcu := stepInsn_cu prog st
+    simp only [runFuel, stepInsn_cu_shift prog st c hp1 hp2]
+    cases hs : stepInsn prog defaultSyscallHandler st with
+    | halt e s => simp [StepOutcome.setCu]
+    | cont s =>
+      rw [hs] at hcu
+      simp only [StepOutcome.setCu, StepOutcome.cu] at hcu ⊢
+      exact runFuel_cu_shift prog n s (c - 1) (by omega)
+        (by rw [int64_toInt_sub_one hp2]; omega)
+
+theorem OutcomeMatch.of_setCu {res : LcnfOutcome} {code : ExitCode} {s t : VmState}
+    (h : { s with cu := 0 } = { t with cu := 0 }) (hm : OutcomeMatch res code s) :
+    OutcomeMatch res code t := by
+  have hregs : s.regs = t.regs := by simpa using congrArg VmState.regs h
+  have hmem : s.mem = t.mem := by simpa using congrArg VmState.mem h
+  cases res <;> simp_all [OutcomeMatch, VmState.getReg]
+
+#trjitt_verify_axioms Trjitt.Lcnf.runFuel_rank
+#trjitt_verify_axioms Trjitt.Lcnf.runFuel_cu_shift
+
+/-- **The run of the deployed program within `stepBound` compute units.** As
+    `compileToElf_start`, with the bound `B` that `stepBound out.prog` computes from the
+    control-flow graph in place of `fuel * out.prog.numSlots`: from every start state with at
+    least `B` compute units, the run with any fuel from `B` halts as `res` says, having
+    consumed at most `B` units. `hcap : fuel * out.prog.numSlots < 2 ^ 63` is arithmetic on
+    the source fuel and the program size, discharged by the caller (it lets the proof compare
+    the run with one that has `2 ^ 63 - 1` compute units). -/
+theorem compileToElf_start_stepBound (f : LcnfFun) (out : CompiledElf)
+    (h : compileToElf f = .ok out) (B : Nat) (hB : stepBound out.prog = some B)
+    (fuel : Nat) (hcap : fuel * out.prog.numSlots < 2 ^ 63)
+    (mem0 : GuestMem) (zeroEnv : Nat → Option LcnfVal) (res : LcnfOutcome)
+    (heval : evalLcnfFunWithGhost fuel f [0x400000000] mem0 zeroEnv = res)
+    (hno : res ≠ .outOfFuel) (hnt : res ≠ .typeError) (st0 : VmState)
+    (hpc : st0.pc = out.prog.entryPc) (hfr : st0.frames = #[]) (hsz : 11 ≤ st0.regs.size)
+    (hr1 : st0.getReg 1 = 0x400000000) (hmem : st0.mem = mem0)
+    (hcu : (B : Int) ≤ st0.cu.toInt) (sbpfFuel : Nat) (hfuel : B ≤ sbpfFuel) :
+    ∃ st' : VmState,
+      runFuel out.prog defaultSyscallHandler sbpfFuel st0 = .halt (outcomeExitCode res) st' ∧
+      OutcomeMatch res (outcomeExitCode res) st' ∧
+      st0.cu.toInt - B ≤ st'.cu.toInt := by
+  unfold stepBound at hB
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hB
+  split at hB
+  · rename_i hchk
+    obtain ⟨hentry, hok⟩ := hchk
+    obtain rfl := (Option.some.inj hB).symm
+    obtain ⟨hp, hv, hrefine⟩ := compileToElf_sound f out h
+    obtain ⟨steps, hle, hrun⟩ := hrefine out.image out.prog hp hv fuel [0x400000000] mem0 zeroEnv
+      res heval hno hnt
+    have hargs : ∀ (s : VmState), s.getReg 1 = 0x400000000 → ∀ i (hi : i < [(0x400000000 : UInt64)].length),
+        s.getReg (UInt8.ofNat (1 + i)) = [(0x400000000 : UInt64)][i] := by
+      intro s hs i hi
+      obtain rfl : i = 0 := by simpa using hi
+      exact hs
+    let C : Int64 := 9223372036854775807
+    have hC : C.toInt = 2 ^ 63 - 1 := rfl
+    let st1 : VmState := { st0 with cu := C }
+    have hrk : (computeRanks out.prog)[st0.pc]! < (computeRanks out.prog)[out.prog.entryPc]! + 1 := by
+      rw [hpc]; omega
+    obtain ⟨c1, s1, hrun1⟩ := runFuel_rank out.prog _ hok _ st1 hfr (hpc ▸ hentry) hrk
+    obtain ⟨c0, s0, hrun0⟩ := runFuel_rank out.prog _ hok _ st0 hfr (hpc ▸ hentry) hrk
+    obtain ⟨s', hrunS, hmatch⟩ := hrun (max steps ((computeRanks out.prog)[out.prog.entryPc]! + 1))
+      st1 (Nat.le_max_left _ _) (by show (steps : Int) ≤ C.toInt; rw [hC]; omega) hpc hfr hsz hmem (hargs st1 hr1)
+    rw [hrun1 _ (Nat.le_max_right _ _)] at hrunS
+    obtain ⟨rfl, rfl⟩ : c1 = outcomeExitCode res ∧ s1 = s' := by
+      cases hrunS; exact ⟨rfl, rfl⟩
+    have hshift := runFuel_cu_shift out.prog
+      ((computeRanks out.prog)[out.prog.entryPc]! + 1) st0 C hcu
+      (by have := Int64.toInt_lt st0.cu; rw [hC]; omega)
+    rw [hrun1 _ (Nat.le_refl _), hrun0 _ (Nat.le_refl _)] at hshift
+    simp only [StepOutcome.setCu, StepOutcome.halt.injEq] at hshift
+    obtain ⟨rfl, hst⟩ := hshift
+    have hcuB := runFuel_cu out.prog ((computeRanks out.prog)[out.prog.entryPc]! + 1) st0
+    rw [hrun0 _ (Nat.le_refl _)] at hcuB
+    exact ⟨s0, hrun0 _ hfuel, OutcomeMatch.of_setCu hst hmatch,
+      by simpa [StepOutcome.cu] using hcuB⟩
+  · cases hB
+
+#trjitt_verify_axioms Trjitt.Lcnf.compileToElf_start_stepBound
 
 end Trjitt.Lcnf

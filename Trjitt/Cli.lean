@@ -268,7 +268,7 @@ private def runElfSelfTest (backend? : Option JitBackend)
   let raw ← match assembleVerified vaultSolventTransferProg with
     | .ok b => pure b
     | .error e => throw <| IO.userError s!"in-memory ELF self-test assembly failed: {e}"
-  let elf := buildElf64 vaultSolventTransferProg.version raw ByteArray.empty vaultSolventTransferProg.entryPc
+  let elf := writeElf vaultSolventTransferProg.version raw ByteArray.empty vaultSolventTransferProg.entryPc
   let input := packU64Fields [5000, 1200, 1500, 1000, 0]
   runElfBytes "<in-memory:vaultSolventTransfer.so>" elf input 10000 10000 backend? true 0 outputFile?
 

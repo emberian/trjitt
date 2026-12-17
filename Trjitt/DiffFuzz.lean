@@ -1,4 +1,5 @@
 import Trjitt.ElfReloc
+import Trjitt.ElfWrite
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.SvmSyscalls
@@ -48,11 +49,12 @@ Program families generated across sBPF `v0`, `v1`, `v2`, and `v3`:
 namespace Trjitt.DiffFuzz
 
 open Trjitt.Sbpf
+open Trjitt.Sbpf.ElfWrite
 open Trjitt.SvmSyscalls
 open Trjitt.Ir
 open Trjitt.Backend
 open Trjitt.NativeExec
-open Trjitt.Examples.SolanaVault
+open Trjitt.Examples.SolanaVault hiding pushU64LE
 
 /-! ## 1. Native JIT Backend Abstraction (`PackedIrProg` + `MachPlan` → `ByteArray`) -/
 
@@ -97,19 +99,6 @@ def Rng.pick {α : Type} [Inhabited α] (r : Rng) (xs : Array α) : α × Rng :=
   (xs[i]!, r')
 
 /-! ## 3. Raw sBPF `v0..v3` Bytecode Assembler & ELF64 / `.rel.dyn` Builders -/
-
-private def pushU16LE (b : ByteArray) (v : UInt16) : ByteArray :=
-  b |>.push (v &&& 0xFF).toUInt8
-    |>.push ((v >>> 8) &&& 0xFF).toUInt8
-
-private def pushU32LE (b : ByteArray) (v : UInt32) : ByteArray :=
-  b |>.push (v &&& 0xFF).toUInt8
-    |>.push ((v >>> 8) &&& 0xFF).toUInt8
-    |>.push ((v >>> 16) &&& 0xFF).toUInt8
-    |>.push ((v >>> 24) &&& 0xFF).toUInt8
-
-private def pushU64LE (b : ByteArray) (v : UInt64) : ByteArray :=
-  pushU32LE (pushU32LE b v.toUInt32) (v >>> 32).toUInt32
 
 private def pushRawWord (b : ByteArray) (opc dst src : UInt8) (off : Int16) (imm : UInt32) : ByteArray :=
   let regs : UInt8 := (dst &&& (0x0F : UInt8)) ||| ((src &&& (0x0F : UInt8)) <<< (4 : UInt8))
@@ -292,64 +281,6 @@ def assembleVerified (prog : VerifiedProgram) : Except String ByteArray := do
       pc := pc + insn.slots
   return out
 
-def versionToFlags : Version → UInt32
-  | .v0 => 0
-  | .v1 => 1
-  | .v2 => 2
-  | .v3 => 3
-
-/-- Build a minimal spec-compliant sBPF `v0..v3` ELF64 little-endian `.so` binary accepted by
-    `Trjitt.Sbpf.parseElf` and `Trjitt.Sbpf.verifyProgram`. -/
-def buildElf64 (ver : Version) (text : ByteArray) (rodata : ByteArray := ByteArray.empty)
-    (entryPc : Nat := 0) : ByteArray := Id.run do
-  let hasRodata := !rodata.isEmpty
-  let phnum : UInt16 := if hasRodata then 2 else 1
-  let textFileOff : UInt64 := 64 + phnum.toUInt64 * 56
-  let textVaddr : UInt64 := 0x100000000
-  let eEntry : UInt64 := textVaddr + (entryPc * 8).toUInt64
-  let eMachine : UInt16 := match ver with | .v0 => 247 | _ => 263
-  let mut out := ByteArray.emptyWithCapacity (textFileOff.toNat + text.size + rodata.size)
-  out := out.push 0x7f |>.push 0x45 |>.push 0x4c |>.push 0x46
-  out := out.push 2 |>.push 1 |>.push 1
-  for _ in [0:9] do out := out.push 0
-  out := pushU16LE out 3
-  out := pushU16LE out eMachine
-  out := pushU32LE out 1
-  out := pushU64LE out eEntry
-  out := pushU64LE out 64
-  out := pushU64LE out 0
-  out := pushU32LE out (versionToFlags ver)
-  out := pushU16LE out 64
-  out := pushU16LE out 56
-  out := pushU16LE out phnum
-  out := pushU16LE out 0
-  out := pushU16LE out 0
-  out := pushU16LE out 0
-  -- PHDR 0: PT_LOAD executable .text (PF_R | PF_X = 5)
-  out := pushU32LE out 1
-  out := pushU32LE out 5
-  out := pushU64LE out textFileOff
-  out := pushU64LE out textVaddr
-  out := pushU64LE out textVaddr
-  out := pushU64LE out text.size.toUInt64
-  out := pushU64LE out text.size.toUInt64
-  out := pushU64LE out 8
-  -- PHDR 1: PT_LOAD read-only .rodata (PF_R = 4)
-  if hasRodata then
-    let roFileOff : UInt64 := textFileOff + text.size.toUInt64
-    let roVaddr : UInt64 := if ver.lowerRodataVaddr then 0 else 0x100000000
-    out := pushU32LE out 1
-    out := pushU32LE out 4
-    out := pushU64LE out roFileOff
-    out := pushU64LE out roVaddr
-    out := pushU64LE out roVaddr
-    out := pushU64LE out rodata.size.toUInt64
-    out := pushU64LE out rodata.size.toUInt64
-    out := pushU64LE out 8
-  out := out ++ text
-  if hasRodata then out := out ++ rodata
-  return out
-
 /-- Build a section-based sBPF `v0`/`v1` ELF64 `.so` with `shAddr != shOffset` exercising ALL 5
     `.rel.dyn` relocation paths: `R_BPF_64_64`, `R_BPF_64_RELATIVE` (`.text`), `R_BPF_64_RELATIVE`
     (`.data.rel.ro` 64-bit data pointer), `R_BPF_64_32` (internal call), and `R_BPF_64_32`
@@ -430,7 +361,7 @@ def buildRelocFixtureElf (ver : Version := .v0)
   out := pushU64LE out (0x100000000 + textShAddr)
   out := pushU64LE out 0
   out := pushU64LE out shoff.toUInt64
-  out := pushU32LE out (versionToFlags ver)
+  out := pushU32LE out (ver.toFlags)
   out := pushU16LE out 64
   out := pushU16LE out 56
   out := pushU16LE out 0
@@ -1739,7 +1670,7 @@ def runDiffFuzzWith (optPass : VerifiedPackedPass packedSemantics.runFuel)
     let raw ← match assembleVerified prog with
       | .ok b => pure b
       | .error e => throw <| IO.userError s!"{name}: assembleVerified failed: {e}"
-    let elfBytes := buildElf64 prog.version raw initVm.mem.rodata.data prog.entryPc
+    let elfBytes := writeElf prog.version raw initVm.mem.rodata.data prog.entryPc
     let loaded ← match parseElf elfBytes with
       | .ok l => pure l
       | .error e => throw <| IO.userError s!"{name}: parseElf round-trip failed: {repr e}"
@@ -1776,7 +1707,7 @@ def runDiffFuzzWith (optPass : VerifiedPackedPass packedSemantics.runFuel)
     let isDefaultCfg := tc.cfg == AgaveConfig.forVersion tc.version
     let (prog, textUsed) ←
       if isDefaultCfg && seed % 10 == 0 then
-        let elfBytes := buildElf64 tc.version raw tc.rodata 0
+        let elfBytes := writeElf tc.version raw tc.rodata 0
         let loaded ← match parseElf elfBytes with
           | .ok l => pure l
           | .error e => throw <| IO.userError s!"seed={seed}: parseElf failed: {repr e}"
@@ -1801,7 +1732,7 @@ def runDiffFuzzWith (optPass : VerifiedPackedPass packedSemantics.runFuel)
     nativeOptChecks := nativeOptChecks + no
     if tc.family < 10 then
       familyCounts := familyCounts.set! tc.family (familyCounts[tc.family]! + 1)
-    let vIdx := (versionToFlags tc.version).toNat
+    let vIdx := tc.version.toFlags.toNat
     if vIdx < 4 then
       versionCounts := versionCounts.set! vIdx (versionCounts[vIdx]! + 1)
     let ecIdx := ec.toUInt32.toNat

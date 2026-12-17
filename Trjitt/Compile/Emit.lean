@@ -1,12 +1,16 @@
 import Trjitt.Lcnf.Elf
+import Trjitt.Compile.WethLcnf
 
 /-!
 # `trjitt-compile`: write the ELF of a registered LCNF function
 
 `trjitt-compile <program> <out.elf>` runs `compileToElf` on the registered
-`LcnfFun` named `<program>` and writes `out.elf`. `compileToElf_sound` is the
-statement about those bytes; this executable computes the `out` it
-quantifies over.
+`LcnfFun` named `<program>` and writes `out.elf`, and writes `stepBound` of the
+loaded program in decimal (or `none` when its control-flow graph has a cycle)
+on one line to `out.elf.stepbound`. `compileToElf_sound` is the statement about
+those bytes and `compileToElf_start_stepBound` the one about the bound; this
+executable computes the `out` they quantify over. The registered programs are
+`solanaVault`, `countdownLoop` and `wethTransfer`.
 
 Two more commands run what was written, for observation:
 
@@ -33,7 +37,8 @@ open Trjitt.Sbpf Trjitt.Lcnf Trjitt.SvmSyscalls
 /-- The programs `trjitt-compile` knows by name. -/
 def programs : List (String × LcnfFun) :=
   [ ("solanaVault", solanaVaultFun),
-    ("countdownLoop", countdownLoopFun) ]
+    ("countdownLoop", countdownLoopFun),
+    ("wethTransfer", Trjitt.Compile.Weth.wethTransferLcnf) ]
 
 def findProgram (name : String) : IO LcnfFun :=
   match programs.lookup name with
@@ -104,8 +109,9 @@ def compileCmd (name path : String) : IO UInt32 := do
     IO.FS.writeBinFile path out.elf
     let bound := match stepBound out.prog with
       | some b => s!"{b}"
-      | none => "none (the control-flow graph has a cycle)"
-    IO.println s!"{name}: {out.elf.size} bytes, {out.prog.numSlots} slots, entry {out.prog.entryPc}, stepBound {bound} -> {path}"
+      | none => "none"
+    IO.FS.writeFile (path ++ ".stepbound") (bound ++ "\n")
+    IO.println s!"{name}: {out.elf.size} bytes, {out.prog.numSlots} slots, entry {out.prog.entryPc}, stepBound {bound} -> {path}, {path}.stepbound"
     pure 0
 
 /-- Load `elf`, run it from `MainnetBench.scenarioVm` on `input` with `cuLimit` compute units, and

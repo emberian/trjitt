@@ -70,34 +70,52 @@ def widthMask : MemWidth → UInt64
   | .b4 => 0xFFFFFFFF
   | .b8 => 0xFFFFFFFFFFFFFFFF
 
-/-- Little-endian reassembly. Constant windows fold, consecutive input
-bytes become one input read, and the bytes of one value become that value. -/
-def mkCat (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E) : E :=
-  let n := w.bytes.toNat
-  let z := E.k 0
-  let c1 := if 1 < n then b1 else z
-  let c2 := if 2 < n then b2 else z
-  let c3 := if 3 < n then b3 else z
-  let c4 := if 4 < n then b4 else z
-  let c5 := if 5 < n then b5 else z
-  let c6 := if 6 < n then b6 else z
-  let c7 := if 7 < n then b7 else z
-  match b0, c1, c2, c3, c4, c5, c6, c7 with
+def pad (w : MemWidth) (i : Nat) (e : E) : E := if i < w.bytes.toNat then e else .k 0
+
+def catConst (w : MemWidth) : E → E → E → E → E → E → E → E → Option UInt64
   | .k x0, .k x1, .k x2, .k x3, .k x4, .k x5, .k x6, .k x7 =>
-    .k (readInput (window x0.toUInt8 x1.toUInt8 x2.toUInt8 x3.toUInt8 x4.toUInt8 x5.toUInt8
+    some (readInput (window x0.toUInt8 x1.toUInt8 x2.toUInt8 x3.toUInt8 x4.toUInt8 x5.toUInt8
       x6.toUInt8 x7.toUInt8) w 0)
-  | .byte o, _, _, _, _, _, _, _ =>
-    if (1 < n → c1 = .byte (o + 1)) ∧ (2 < n → c2 = .byte (o + 2)) ∧ (3 < n → c3 = .byte (o + 3)) ∧
-       (4 < n → c4 = .byte (o + 4)) ∧ (5 < n → c5 = .byte (o + 5)) ∧ (6 < n → c6 = .byte (o + 6)) ∧
-       (7 < n → c7 = .byte (o + 7)) then .rd w o
-    else .cat w b0 c1 c2 c3 c4 c5 c6 c7
-  | .bsel 0 v, _, _, _, _, _, _, _ =>
-    if (1 < n → c1 = .bsel 1 v) ∧ (2 < n → c2 = .bsel 2 v) ∧ (3 < n → c3 = .bsel 3 v) ∧
-       (4 < n → c4 = .bsel 4 v) ∧ (5 < n → c5 = .bsel 5 v) ∧ (6 < n → c6 = .bsel 6 v) ∧
-       (7 < n → c7 = .bsel 7 v) then
-      (if w = .b8 then v else .alu false false .and v (.k (widthMask w)))
-    else .cat w b0 c1 c2 c3 c4 c5 c6 c7
-  | _, _, _, _, _, _, _, _ => .cat w b0 c1 c2 c3 c4 c5 c6 c7
+  | _, _, _, _, _, _, _, _ => none
+
+def catBytes (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E) : Option Nat :=
+  match b0 with
+  | .byte o =>
+    if pad w 1 b1 = pad w 1 (.byte (o + 1)) ∧ pad w 2 b2 = pad w 2 (.byte (o + 2)) ∧
+       pad w 3 b3 = pad w 3 (.byte (o + 3)) ∧ pad w 4 b4 = pad w 4 (.byte (o + 4)) ∧
+       pad w 5 b5 = pad w 5 (.byte (o + 5)) ∧ pad w 6 b6 = pad w 6 (.byte (o + 6)) ∧
+       pad w 7 b7 = pad w 7 (.byte (o + 7)) then some o else none
+  | _ => none
+
+def catSel (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E) : Option E :=
+  match b0 with
+  | .bsel 0 v =>
+    if pad w 1 b1 = pad w 1 (.bsel 1 v) ∧ pad w 2 b2 = pad w 2 (.bsel 2 v) ∧
+       pad w 3 b3 = pad w 3 (.bsel 3 v) ∧ pad w 4 b4 = pad w 4 (.bsel 4 v) ∧
+       pad w 5 b5 = pad w 5 (.bsel 5 v) ∧ pad w 6 b6 = pad w 6 (.bsel 6 v) ∧
+       pad w 7 b7 = pad w 7 (.bsel 7 v) then some v else none
+  | _ => none
+
+/-- Little-endian reassembly. Constant windows fold, consecutive input
+bytes become one input read, and the bytes of one value become that value.
+Bytes beyond the width are dropped. -/
+def mkCat (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E) : E :=
+  let c1 := pad w 1 b1
+  let c2 := pad w 2 b2
+  let c3 := pad w 3 b3
+  let c4 := pad w 4 b4
+  let c5 := pad w 5 b5
+  let c6 := pad w 6 b6
+  let c7 := pad w 7 b7
+  match catConst w b0 c1 c2 c3 c4 c5 c6 c7 with
+  | some x => .k x
+  | none =>
+    match catBytes w b0 b1 b2 b3 b4 b5 b6 b7 with
+    | some o => .rd w o
+    | none =>
+      match catSel w b0 b1 b2 b3 b4 b5 b6 b7 with
+      | some v => if w = .b8 then v else .alu false false .and v (.k (widthMask w))
+      | none => .cat w b0 c1 c2 c3 c4 c5 c6 c7
 
 /-- Operations that return `some` for every pair of arguments. -/
 def totalOp (w32 : Bool) (op : AluOp) : Bool :=

@@ -630,6 +630,321 @@ theorem Rel.ret {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     rw [pop_get! _ _ hi, pop_get! _ _ (by rw [hR.nframes]; exact hi)]
     exact hR.frames i (by omega)
 
+/-! ## Syscall slices -/
+
+
+theorem utf8_go_congr (buf buf' : ByteArray) : ∀ (r idx idx' : Nat),
+    (∀ i, i < r → buf.get! (idx + i) = buf'.get! (idx' + i)) →
+    isValidUtf8Slice.go buf r idx = isValidUtf8Slice.go buf' r idx' := by
+  intro r
+  induction r using Nat.strongRecOn with
+  | ind r ih =>
+  intro idx idx' hk
+  have ih' : ∀ m, m < r → ∀ d, d + m ≤ r →
+      isValidUtf8Slice.go buf m (idx + d) = isValidUtf8Slice.go buf' m (idx' + d) := by
+    intro m hm d hd
+    exact ih m hm _ _ (fun i hi => by
+      have := hk (d + i) (by omega)
+      rwa [← Nat.add_assoc, ← Nat.add_assoc] at this)
+  match r, hk, ih' with
+  | 0, _, _ => rfl
+  | 1, hk, ih' =>
+    have h0 : buf.get! idx = buf'.get! idx' := by simpa using hk 0 (by omega)
+    simp only [isValidUtf8Slice.go, h0]
+  | 2, hk, ih' =>
+    have h0 : buf.get! idx = buf'.get! idx' := by simpa using hk 0 (by omega)
+    simp only [isValidUtf8Slice.go, h0, hk 1 (by omega)]
+  | 3, hk, ih' =>
+    have h0 : buf.get! idx = buf'.get! idx' := by simpa using hk 0 (by omega)
+    conv => lhs; rw [isValidUtf8Slice.go]
+    conv => rhs; rw [isValidUtf8Slice.go]
+    dsimp only
+    rw [h0, hk 1 (by omega), hk 2 (by omega),
+      ih' 2 (by omega) 1 (by omega), ih' 1 (by omega) 2 (by omega), ih' 0 (by omega) 3 (by omega)]
+  | n + 4, hk, ih' =>
+    have h0 : buf.get! idx = buf'.get! idx' := by simpa using hk 0 (by omega)
+    conv => lhs; rw [isValidUtf8Slice.go]
+    conv => rhs; rw [isValidUtf8Slice.go]
+    dsimp only
+    rw [h0, hk 1 (by omega), hk 2 (by omega), hk 3 (by omega),
+      ih' (n + 3) (by omega) 1 (by omega), ih' (n + 2) (by omega) 2 (by omega),
+      ih' (n + 1) (by omega) 3 (by omega), ih' n (by omega) 4 (by omega)]
+
+theorem utf8_congr {buf buf' : ByteArray} {off off' n : Nat}
+    (hk : ∀ i, i < n → buf.get! (off + i) = buf'.get! (off' + i)) :
+    isValidUtf8Slice buf off n = isValidUtf8Slice buf' off' n :=
+  utf8_go_congr buf buf' n off off' hk
+
+def Rgn.id : Rgn → MemRegionId
+  | .stack => .stack
+  | .heap => .heap
+  | .input => .input
+  | .rodata => .rodata
+
+theorem getRegion_id (m : GuestMem) (r : Rgn) : (getRegion m r.id).data = rgnData m r := by
+  cases r <;> rfl
+
+/-- A symbolic syscall source slice resolves as `resolveReadSlice` does. -/
+theorem resolve_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {a len : UInt64} {r : Rgn} {o : Nat}
+    (h : readRegion cx a len = some (r, o)) (hz : len ≠ 0) :
+    resolveReadSlice s.mem a len = some (rgnData s.mem r, o) ∧ o + len.toNat ≤ (cx.shape r).size := by
+  have hs := hR.stack.offsetOf
+  have hi := hR.input.offsetOf
+  have hh := hR.heap.offsetOf
+  have hro := hR.rodata.offsetOf
+  unfold readRegion at h
+  unfold resolveReadSlice
+  simp only [beq_iff_eq, hz, ↓reduceIte, hs, hi, hh, hro]
+  cases h1 : cx.stack.offsetOf a len with
+  | some o' => rw [h1] at h; cases h; exact ⟨rfl, Shape.offsetOf_fit h1⟩
+  | none =>
+    rw [h1] at h
+    cases h2 : cx.input.offsetOf a len with
+    | some o' => rw [h2] at h; cases h; exact ⟨rfl, Shape.offsetOf_fit h2⟩
+    | none =>
+      rw [h2] at h
+      cases h3 : cx.heap.offsetOf a len with
+      | some o' => rw [h3] at h; cases h; exact ⟨rfl, Shape.offsetOf_fit h3⟩
+      | none =>
+        rw [h3] at h
+        cases h4 : cx.rodata.offsetOf a len with
+        | some o' => rw [h4] at h; cases h; exact ⟨rfl, Shape.offsetOf_fit h4⟩
+        | none => rw [h4] at h; cases h
+
+/-- A symbolic syscall destination slice is located as `Contract.locate` does. -/
+theorem locate_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {a len : UInt64} {r : Rgn} {o : Nat}
+    (h : writeRegion cx a len = some (r, o)) :
+    r ≠ .rodata ∧ Contract.locate s.mem a len = some (r.id, o) ∧
+      Contract.writable s.mem r.id = true ∧ o + len.toNat ≤ (cx.shape r).size := by
+  have hs := hR.stack.offsetOf
+  have hi := hR.input.offsetOf
+  have hh := hR.heap.offsetOf
+  unfold writeRegion at h
+  unfold Contract.locate
+  simp only [hs, hi, hh]
+  cases h1 : cx.stack.offsetOf a len with
+  | some o' =>
+    rw [h1] at h; cases h
+    exact ⟨by decide, rfl, hR.stack.writable, Shape.offsetOf_fit h1⟩
+  | none =>
+    rw [h1] at h
+    cases h2 : cx.input.offsetOf a len with
+    | some o' =>
+      rw [h2] at h; cases h
+      exact ⟨by decide, rfl, hR.input.writable, Shape.offsetOf_fit h2⟩
+    | none =>
+      rw [h2] at h
+      cases h3 : cx.heap.offsetOf a len with
+      | some o' =>
+        rw [h3] at h; cases h
+        exact ⟨by decide, rfl, hR.heap.writable, Shape.offsetOf_fit h3⟩
+      | none => rw [h3] at h; cases h
+
+theorem knownBytes_spec (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) :
+    ∀ n bytes, knownBytes cx σ r o n = .ok bytes →
+      bytes.length = n ∧ ∀ i, i < n → ∃ v, σ.byte cx r (o + i) = .ok (.k v) ∧ bytes[i]! = v.toUInt8 := by
+  intro n
+  induction n with
+  | zero => intro bytes h; cases h; exact ⟨rfl, fun i hi => absurd hi (by omega)⟩
+  | succ n ih =>
+    intro bytes h
+    simp only [knownBytes, bind, Except.bind] at h
+    split at h
+    · cases h
+    · rename_i rest hrest
+      obtain ⟨hlen, hall⟩ := ih rest hrest
+      split at h
+      · cases h
+      · rename_i e he
+        split at h
+        · rename_i v
+          cases h
+          refine ⟨by simp [hlen], fun i hi => ?_⟩
+          by_cases hin : i < n
+          · obtain ⟨v', hv', hb⟩ := hall i hin
+            refine ⟨v', hv', ?_⟩
+            have : (rest ++ [v.toUInt8])[i]! = rest[i]! := by
+              simp only [getElem!_def, List.getElem?_append_left (show i < rest.length by omega)]
+            rw [this]
+            exact hb
+          · have : i = n := by omega
+            subst this
+            refine ⟨v, he, ?_⟩
+            simp [getElem!_def, List.getElem?_append_right, hlen]
+        · cases h
+
+theorem copyBytes_spec (cx : Ctx) (src : St) (sr : Rgn) (so : Nat) (dr : Rgn) (dO : Nat)
+    (hdr : dr ≠ .rodata) : ∀ n σ σ', copyBytes cx src sr so dr dO n σ = .ok σ' →
+      σ'.regs = σ.regs ∧ σ'.pc = σ.pc ∧ σ'.frames = σ.frames ∧ σ'.used = σ.used ∧
+      σ'.steps = σ.steps ∧
+      (∀ r, r ≠ dr → ∀ j, σ'.cell cx r j = σ.cell cx r j) ∧
+      (∀ j, ¬(dO ≤ j ∧ j < dO + n) → σ'.cell cx dr j = σ.cell cx dr j) ∧
+      (∀ j, dO ≤ j → j < dO + n →
+        ∃ e, src.byte cx sr (so + (j - dO)) = .ok e ∧ σ'.cell cx dr j = mkBsel 0 e) := by
+  intro n
+  induction n with
+  | zero =>
+    intro σ σ' h
+    cases h
+    exact ⟨rfl, rfl, rfl, rfl, rfl, fun _ _ _ => rfl, fun _ _ => rfl,
+      fun j h1 h2 => absurd h2 (by omega)⟩
+  | succ n ih =>
+    intro σ σ' h
+    simp only [copyBytes, bind, Except.bind] at h
+    split at h
+    · cases h
+    · rename_i σm hm
+      obtain ⟨e1, e2, e3, e4, e5, e6, e7, e8⟩ := ih σ σm hm
+      split at h
+      · cases h
+      · rename_i e he
+        cases h
+        have wpc : ∀ (τ : St) r o w v, (τ.write r o w v).pc = τ.pc := by
+          intro τ r o w v; cases r <;> rfl
+        have wregs : ∀ (τ : St) r o w v, (τ.write r o w v).regs = τ.regs := by
+          intro τ r o w v; cases r <;> rfl
+        have wframes : ∀ (τ : St) r o w v, (τ.write r o w v).frames = τ.frames := by
+          intro τ r o w v; cases r <;> rfl
+        have wsteps : ∀ (τ : St) r o w v, (τ.write r o w v).steps = τ.steps := by
+          intro τ r o w v; cases r <;> rfl
+        refine ⟨by rw [wregs, e1], by rw [wpc, e2], by rw [wframes, e3],
+          by simp only [pure, Except.pure, St.write_used, e4], by rw [wsteps, e5], ?_, ?_, ?_⟩
+        · intro r hr j
+          rw [cell_write_other _ _ hr, e6 r hr j]
+        · intro j hj
+          rw [cell_write_same _ _ _ hdr]
+          rw [ite_eq_right (by change ¬(dO + n ≤ j ∧ j < dO + n + 1); omega)]
+          exact e7 j (by omega)
+        · intro j h1 h2
+          rw [cell_write_same _ _ _ hdr]
+          by_cases hin : dO + n ≤ j
+          · have : j = dO + n := by change j < dO + n + 1 at h2; omega
+            subst this
+            rw [ite_eq_left (by change dO + n ≤ dO + n ∧ dO + n < dO + n + 1; omega)]
+            refine ⟨e, ?_, by simp⟩
+            rw [show dO + n - dO = n by omega]
+            exact he
+          · rw [ite_eq_right (by change ¬(dO + n ≤ j ∧ j < dO + n + 1); omega)]
+            exact e8 j h1 (by omega)
+
+/-- What the symbolic executor assumes of the logging and copying
+syscalls: whenever the reference preconditions hold (enough compute units,
+readable source, writable nonoverlapping destination, valid UTF-8), the
+callee continues and meets its contract. `sys_ok_builtin` shows this for
+`solanaBuiltinSyscallHandler`. -/
+structure SysOk (sys : SyscallHandler) : Prop where
+  memcpy : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
+    (t.getReg 3 ≠ 0 → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2) ∧
+      (∃ buf o, resolveReadSlice t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
+      ∃ rid off, Contract.locate t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+        Contract.writable t.mem rid = true) →
+    ∃ t', sys SYS_SOL_MEMCPY t = .cont t' ∧ Contract.CopyOk t t' ∧
+      Contract.Within (Contract.writes t (t.getReg 1) (t.getReg 3)) t t'
+  log : ∀ t : VmState, Contract.Clean t → ((Contract.logCost t).toNat : Int) ≤ t.cu.toInt →
+    (∃ buf off, resolveReadSlice t.mem (t.getReg 1) (t.getReg 2) = some (buf, off) ∧
+      isValidUtf8Slice buf off (t.getReg 2).toNat = true) →
+    ∃ t', sys SYS_SOL_LOG t = .cont t' ∧ Contract.LogOk t t'
+
+/-! ## Region-generic facts for syscalls -/
+
+def rgnOf (m : GuestMem) : Rgn → MemRegion
+  | .stack => m.stack
+  | .heap => m.heap
+  | .input => m.input
+  | .rodata => m.rodata
+
+theorem rgnOf_data (m : GuestMem) (r : Rgn) : (rgnOf m r).data = rgnData m r := by
+  cases r <;> rfl
+
+theorem Rel.region {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {r : Rgn} (hr : r ≠ .rodata) :
+    Region ρ (cx.shape r) (rgnOf s.mem r) (σ.cell cx r) := by
+  cases r
+  · exact hR.stack
+  · exact hR.input
+  · exact hR.heap
+  · exact absurd rfl hr
+
+/-- Rebuild the relation from its parts, one region at a time. -/
+theorem Rel.ofRegions {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (pc : s.pc = σ.pc) (nregs : s.regs.size = 11) (nsym : σ.regs.size = 11)
+    (regs : ∀ i, i < 11 → s.regs[i]! = (σ.regs[i]!).eval ρ)
+    (nframes : s.frames.size = σ.frames.size)
+    (frames : ∀ i, i < σ.frames.size → FrameRel ρ σ.frames[i]! s.frames[i]!)
+    (cu : s.cu.toInt = c0 - σ.used)
+    (reg : ∀ r, r ≠ .rodata → Region ρ (cx.shape r) (rgnOf s.mem r) (σ.cell cx r))
+    (rodata : RoRegion cx s.mem.rodata) : Rel cx ρ c0 σ s :=
+  ⟨pc, nregs, nsym, regs, nframes, frames, cu, reg .stack (by decide), reg .heap (by decide),
+    reg .input (by decide), rodata⟩
+
+theorem layout_rgn {m m' : GuestMem} (h : MemLayoutEq m m') {r : Rgn} (hr : r ≠ .rodata) :
+    (rgnOf m' r).vaddr = (rgnOf m r).vaddr ∧ (rgnOf m' r).data.size = (rgnOf m r).data.size ∧
+      (rgnOf m' r).writable = (rgnOf m r).writable := by
+  obtain ⟨a1, a2, a3, b1, b2, b3, c1, c2, c3, -⟩ := h
+  cases r
+  · exact ⟨a1.symm, a2.symm, a3.symm⟩
+  · exact ⟨b1.symm, b2.symm, b3.symm⟩
+  · exact ⟨c1.symm, c2.symm, c3.symm⟩
+  · exact absurd rfl hr
+
+/-- A region whose layout and bytes carry over is still a region. -/
+theorem Region.carry {ρ : Env} {sh : Shape} {r r' : MemRegion} {cell cell' : Nat → E}
+    (h : Region ρ sh r cell) (hv : r'.vaddr = r.vaddr) (hs : r'.data.size = r.data.size)
+    (hw : r'.writable = r.writable)
+    (hb : ∀ j, j < sh.size → r'.data.get! j = ((cell' j).eval ρ).toUInt8) : Region ρ sh r' cell' :=
+  ⟨hv.trans h.vaddr, hs.trans h.size, hw.trans h.writable, hb⟩
+
+/-- Outside the located span, a callee within `writes` keeps every byte. -/
+theorem within_frame {t t' : VmState} {dst len : UInt64} {dr : Rgn} {dO : Nat}
+    (hw : Contract.Within (Contract.writes t dst len) t t')
+    (hl : len ≠ 0 → Contract.locate t.mem dst len = some (dr.id, dO))
+    {r : Rgn} (hr : r ≠ .rodata) (j : Nat)
+    (hout : len = 0 ∨ ¬(r = dr ∧ dO ≤ j ∧ j < dO + len.toNat)) :
+    (rgnData t'.mem r).get! j = (rgnData t.mem r).get! j := by
+  have himg : ∀ r', r' ≠ .rodata → ¬(r' = dr ∧ dO ≤ j ∧ j < dO + len.toNat) ∨ len = 0 →
+      (match r' with
+        | .stack => (Contract.image t.mem dst len).stack j
+        | .heap => (Contract.image t.mem dst len).heap j
+        | .input => (Contract.image t.mem dst len).input j
+        | .rodata => False) → False := by
+    intro r' hr' hn hin
+    by_cases hz : len = 0
+    · unfold Contract.image at hin
+      rw [ite_eq_left hz] at hin
+      cases r' <;> exact hin
+    · rw [Contract.image_eq (hl hz) hz] at hin
+      rcases hn with hn | hn
+      · cases r' <;> cases dr <;> simp_all [Contract.place, Rgn.id, Contract.span]
+      · exact hz hn
+  have hn : ¬(r = dr ∧ dO ≤ j ∧ j < dO + len.toNat) ∨ len = 0 := by
+    rcases hout with h | h
+    · exact Or.inr h
+    · exact Or.inl h
+  cases r
+  · exact hw.stack j (fun h => himg .stack (by decide) hn h)
+  · exact hw.input j (fun h => himg .input (by decide) hn h)
+  · exact hw.heap j (fun h => himg .heap (by decide) hn h)
+  · exact absurd rfl hr
+
+theorem mkBsel0_byte (ρ : Env) (e : E) : ((mkBsel 0 e).eval ρ).toUInt8 = (e.eval ρ).toUInt8 := by
+  rw [mkBsel_eval]
+  show selByte (e.eval ρ) 0 = _
+  rw [selByte_zero]
+  apply UInt8.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro k hk
+  rw [toUInt8_bit, toUInt8_bit, UInt64.toBitVec_and, BitVec.getLsbD_and]
+  change (decide (k < 8) && (_ && (255 : UInt64).toBitVec.getLsbD k)) = _
+  rw [bit255]
+  by_cases h : k < 8 <;> simp [h]
+
+theorem invoke_cont {sys : SyscallHandler} {h : UInt32} {s t' : VmState}
+    (hc : sys h (Contract.args s) = .cont t') : Contract.invoke sys h s = .cont t' := by
+  unfold Contract.invoke
+  rw [show ({ s with pc := s.pc + 1, cu := s.cu - 1 } : VmState) = Contract.args s from rfl, hc]
+
 section cases
 set_option linter.unusedVariables false
 variable {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env}
@@ -1116,6 +1431,354 @@ theorem step_exit (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 �
     rw [← hrel.r6, ← hrel.r7, ← hrel.r8, ← hrel.r9, ← hrel.r10] at h10
     exact h10.ret hrel.ret
 
+theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0) (hsys : SysOk sys)
+    {h : UInt32} (hf : cx.code.fetch σ.pc = some (.callSyscall h)) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  have hF := ha.code _ _ hf
+  rw [← hR.pc] at hF
+  unfold step at hs
+  rw [hf] at hs
+  dsimp only at hs
+  have r1 : (Contract.args s).getReg 1 = (σ.reg 1).eval ρ := hR.reg (by decide)
+  have r2 : (Contract.args s).getReg 2 = (σ.reg 2).eval ρ := hR.reg (by decide)
+  have r3 : (Contract.args s).getReg 3 = (σ.reg 3).eval ρ := hR.reg (by decide)
+  split at hs
+  · rename_i hh
+    subst hh
+    split at hs
+    · rename_i dst hdst
+      split at hs
+      · rename_i src hsrc
+        split at hs
+        · rename_i len hlen
+          rw [hdst] at r1
+          rw [hsrc] at r2
+          rw [hlen] at r3
+          simp only [E.eval] at r1 r2 r3
+          split at hs
+          · rename_i hz
+            cases hs
+            have hb' : σ.used + 1 + (memOpCuCost len).toNat ≤ c0 := by
+              simpa [Out.st, St.put] using hb
+            obtain ⟨hpos, hT⟩ := hR.tick (by omega)
+            have hcost : ((Contract.memCost (Contract.args s)).toNat : Int) ≤
+                (Contract.args s).cu.toInt := by
+              simp only [Contract.memCost, r3]
+              show _ ≤ (s.cu - 1).toInt
+              rw [cu_pred hpos, hR.cu]
+              omega
+            obtain ⟨t', hcall, hok, hwith⟩ :=
+              hsys.memcpy _ (Contract.args_cu hpos) hcost (fun hn => absurd (r3.trans hz) hn)
+            rw [Contract.step_syscall hF hpos, invoke_cont hcall]
+            obtain ⟨heq, hcu, -⟩ := hok
+            have hmid : Rel cx ρ c0
+                { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1,
+                         pc := σ.pc + 1 }
+                { Contract.args s with cu := t'.cu, mem := t'.mem } := by
+              refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
+                (fun r hr => ?_) ?_
+              · show s.pc + 1 = σ.pc + 1
+                rw [hR.pc]
+              · show t'.cu.toInt = _
+                rw [hcu]
+                simp only [Contract.memCost, r3]
+                show (s.cu - 1).toInt - _ = _
+                rw [cu_pred hpos, hR.cu]
+                push_cast
+                omega
+              · have hl := layout_rgn hwith.layout hr
+                refine (hR.region hr).carry hl.1 hl.2.1 hl.2.2 (fun j hj => ?_)
+                rw [rgnOf_data, within_frame (dr := .stack) (dO := 0) hwith
+                  (fun hn => absurd (r3.trans hz) hn) hr j (Or.inl (r3.trans hz)), ← rgnOf_data]
+                exact (hR.region hr).bytes j hj
+              · rw [hwith.rodata]
+                exact hR.rodata
+            rw [heq]
+            exact hmid.put (d := 0) (by decide) (.k 0)
+          · rename_i hz
+            split at hs
+            · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+            · rename_i hov
+              split at hs
+              · rename_i sr so hrd
+                split at hs
+                · rename_i dr dO hwr
+                  cases hcp : copyBytes cx σ sr so dr dO len.toNat
+                      { σ with used := σ.used + 1 + (memOpCuCost len).toNat,
+                               steps := σ.steps + 1 } with
+                  | error _ => rw [hcp] at hs; cases hs
+                  | ok σ3 =>
+                    rw [hcp] at hs
+                    cases hs
+                    obtain ⟨hres, hfitS⟩ := resolve_dispatch hR hrd hz
+                    obtain ⟨hdr, hloc, hwrt, hfitD⟩ := locate_dispatch hR hwr
+                    obtain ⟨e1, e2, e3, e4, e5, e6, e7, e8⟩ :=
+                      copyBytes_spec cx σ sr so dr dO hdr len.toNat _ σ3 hcp
+                    have hb' : σ.used + 1 + (memOpCuCost len).toNat ≤ c0 := by
+                      have := hb
+                      simp only [Out.st, St.put] at this
+                      rw [e4] at this
+                      exact this
+                    obtain ⟨hpos, hT⟩ := hR.tick (by omega)
+                    have hcost : ((Contract.memCost (Contract.args s)).toNat : Int) ≤
+                        (Contract.args s).cu.toInt := by
+                      simp only [Contract.memCost, r3]
+                      show _ ≤ (s.cu - 1).toInt
+                      rw [cu_pred hpos, hR.cu]
+                      omega
+                    have hpre : (Contract.args s).getReg 3 ≠ 0 →
+                        (Contract.args s).getReg 3 ≤ absDiffU64 ((Contract.args s).getReg 1)
+                          ((Contract.args s).getReg 2) ∧
+                        (∃ buf o, resolveReadSlice (Contract.args s).mem ((Contract.args s).getReg 2)
+                          ((Contract.args s).getReg 3) = some (buf, o)) ∧
+                        ∃ rid off, Contract.locate (Contract.args s).mem ((Contract.args s).getReg 1)
+                          ((Contract.args s).getReg 3) = some (rid, off) ∧
+                          Contract.writable (Contract.args s).mem rid = true := by
+                      intro _
+                      rw [r1, r2, r3]
+                      exact ⟨UInt64.not_lt.mp hov, ⟨_, _, hres⟩, _, _, hloc, hwrt⟩
+                    obtain ⟨t', hcall, hok, hwith⟩ :=
+                      hsys.memcpy _ (Contract.args_cu hpos) hcost hpre
+                    rw [Contract.step_syscall hF hpos, invoke_cont hcall]
+                    obtain ⟨heq, hcu, hcopy⟩ := hok
+                    obtain ⟨-, buf, o', rid, off, hres', hloc', hbytes⟩ := hcopy (by rw [r3]; exact hz)
+                    rw [r2, r3] at hres'
+                    rw [r1, r3] at hloc'
+                    rw [r3] at hbytes
+                    rw [show (Contract.args s).mem = s.mem from rfl, hres] at hres'
+                    rw [show (Contract.args s).mem = s.mem from rfl, hloc] at hloc'
+                    cases hres'
+                    cases hloc'
+                    have hmid : Rel cx ρ c0 { σ3 with pc := σ.pc + 1 }
+                        { Contract.args s with cu := t'.cu, mem := t'.mem } := by
+                      refine Rel.ofRegions ?_ hR.nregs (by rw [e1]; exact hR.nsym)
+                        (by rw [e1]; exact hR.regs) (by rw [e3]; exact hR.nframes)
+                        (by rw [e3]; exact hR.frames) ?_ (fun r hr => ?_) ?_
+                      · show s.pc + 1 = σ.pc + 1
+                        rw [hR.pc]
+                      · show t'.cu.toInt = _
+                        rw [hcu, e4]
+                        simp only [Contract.memCost, r3]
+                        show (s.cu - 1).toInt - _ = _
+                        rw [cu_pred hpos, hR.cu]
+                        push_cast
+                        omega
+                      · have hl := layout_rgn hwith.layout hr
+                        refine (hR.region hr).carry hl.1 hl.2.1 hl.2.2 (fun j hj => ?_)
+                        show (rgnOf t'.mem r).data.get! j = ((σ3.cell cx r j).eval ρ).toUInt8
+                        by_cases hin : r = dr ∧ dO ≤ j ∧ j < dO + len.toNat
+                        · obtain ⟨rfl, h1, h2⟩ := hin
+                          have hj' := hbytes (j - dO) (by omega)
+                          rw [getRegion_id, show dO + (j - dO) = j by omega] at hj'
+                          obtain ⟨e, he, hcell⟩ := e8 j h1 h2
+                          rw [rgnOf_data, hj', byte_agree hR he (by omega), hcell, mkBsel0_byte]
+                        · rw [rgnOf_data, within_frame hwith (fun _ => by rw [r1, r3]; exact hloc) hr j
+                            (Or.inr (by rw [r3]; exact hin)),
+                            show rgnData (Contract.args s).mem r = rgnData s.mem r from rfl,
+                            ← rgnOf_data, (hR.region hr).bytes j hj]
+                          by_cases hrr : r = dr
+                          · subst hrr
+                            rw [e7 j (fun h => hin ⟨rfl, h⟩)]
+                            rfl
+                          · rw [e6 r hrr j]
+                            rfl
+                      · rw [hwith.rodata]
+                        exact hR.rodata
+                    rw [heq]
+                    exact hmid.put (d := 0) (by decide) (.k 0)
+                · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+              · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · split at hs
+    · rename_i hn hh
+      subst hh
+      split at hs
+      · rename_i ptr hptr
+        split at hs
+        · rename_i len hlen
+          rw [hptr] at r1
+          rw [hlen] at r2
+          simp only [E.eval] at r1 r2
+          split at hs
+          · rename_i r o' hrd
+            cases hk : knownBytes cx σ r o' len.toNat with
+            | error _ => rw [hk] at hs; cases hs
+            | ok bytes =>
+              rw [hk] at hs
+              simp only [bind, Except.bind] at hs
+              split at hs
+              · rename_i hcond
+                cases hs
+                rw [Bool.and_eq_true, decide_eq_true_eq] at hcond
+                obtain ⟨hz, hval⟩ := hcond
+                obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
+                obtain ⟨hblen, hall⟩ := knownBytes_spec cx σ r o' len.toNat bytes hk
+                have hvalid : isValidUtf8Slice (rgnData s.mem r) o' len.toNat = true := by
+                  rw [utf8_congr (buf' := ⟨bytes.toArray⟩) (off' := 0) (fun i hi => ?_)]
+                  · exact hval
+                  · obtain ⟨v, hv', hbv⟩ := hall i hi
+                    rw [byte_agree hR hv' (by omega)]
+                    simp [E.eval, ByteArray.get!, hbv]
+                have hb' : σ.used + 1 + (logCost len).toNat ≤ c0 := by
+                  simpa [Out.st, St.put] using hb
+                obtain ⟨hpos, hT⟩ := hR.tick (by omega)
+                have hcost : ((Contract.logCost (Contract.args s)).toNat : Int) ≤
+                    (Contract.args s).cu.toInt := by
+                  simp only [Contract.logCost, r2]
+                  show _ ≤ (s.cu - 1).toInt
+                  rw [cu_pred hpos, hR.cu]
+                  have : (if len ≥ 100 then len else 100) = logCost len := rfl
+                  rw [this]
+                  omega
+                obtain ⟨t', hcall, hok⟩ := hsys.log _ (Contract.args_cu hpos) hcost
+                  ⟨_, _, by rw [r1, r2]; exact hres, by rw [r2]; exact hvalid⟩
+                rw [Contract.step_syscall hF hpos, invoke_cont hcall]
+                obtain ⟨heq, hcu, -⟩ := hok
+                have hmid : Rel cx ρ c0
+                    { σ with used := σ.used + 1 + (logCost len).toNat, steps := σ.steps + 1,
+                             pc := σ.pc + 1 }
+                    { Contract.args s with cu := t'.cu } := by
+                  refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
+                    (fun r hr => hR.region hr) hR.rodata
+                  · show s.pc + 1 = σ.pc + 1
+                    rw [hR.pc]
+                  · show t'.cu.toInt = _
+                    rw [hcu]
+                    simp only [Contract.logCost, r2]
+                    show (s.cu - 1).toInt - _ = _
+                    rw [cu_pred hpos, hR.cu]
+                    have : (if len ≥ 100 then len else 100) = logCost len := rfl
+                    rw [this]
+                    push_cast
+                    omega
+                rw [heq]
+                exact hmid.put (d := 0) (by decide) (.k 0)
+              · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+/-- One symbolic step is sound: if it succeeds from a related state, its
+recorded conditions hold and its charge fits the budget, then the reference
+step lands in a related state (and halts successfully exactly at the
+outermost exit). -/
+theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk sys)
+    (hR : Rel cx ρ c0 σ s) (hs : step cx oracle σ hints = .ok (o, h', conds))
+    (hc : ∀ x ∈ conds, x.holds ρ) (hb : o.st.used ≤ c0) :
+    Res cx ρ c0 o (stepInsn p sys s) := by
+  cases hf : cx.code.fetch σ.pc with
+  | none =>
+    unfold step at hs
+    rw [hf] at hs
+    simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  | some i =>
+    cases i with
+    | alu64Imm => exact step_alu64Imm ha hv hR hs hb hf
+    | alu64Reg => exact step_alu64Reg ha hv hR hs hb hf
+    | alu32Imm => exact step_alu32Imm ha hv hR hs hb hf
+    | alu32Reg => exact step_alu32Reg ha hv hR hs hb hf
+    | endian => exact step_endian ha hv hR hs hb hf
+    | lddw => exact step_lddw ha hv hR hs hb hf
+    | ldx => exact step_ldx ha hv hR hs hb hf
+    | stx => exact step_stx ha hv hR hs hb hf
+    | stImm => exact step_stImm ha hv hR hs hb hf
+    | ja => exact step_ja ha hv hR hs hb hf
+    | jcc64Imm => exact step_jcc64Imm ha hv hR hs hb hc hf
+    | jcc64Reg => exact step_jcc64Reg ha hv hR hs hb hc hf
+    | jcc32Imm => exact step_jcc32Imm ha hv hR hs hb hc hf
+    | jcc32Reg => exact step_jcc32Reg ha hv hR hs hb hc hf
+    | callImm => exact step_callImm ha hv hR hs hb hf
+    | callSyscall => exact step_callSyscall ha hv hR hs hb hsys hf
+    | callReg => exact step_callReg ha hv hR hs hb hf
+    | exit => exact step_exit ha hv hR hs hb hf
+
 end cases
+
+theorem run_acc {cx : Ctx} {oracle : Option Env} {stop : Nat → Bool} {budget : Nat} :
+    ∀ (n : Nat) (σ : St) (hints : List Bool) (acc : List Cond) (o : Out) (h' : List Bool)
+      (conds : List Cond), run cx oracle stop budget n σ hints acc = .ok (o, h', conds) →
+      ∀ x ∈ acc, x ∈ conds := by
+  intro n
+  induction n with
+  | zero => intro σ hints acc o h' conds h; cases h
+  | succ n ih =>
+    intro σ hints acc o h' conds h x hx
+    simp only [run] at h
+    split at h
+    · cases h; exact hx
+    · split at h
+      · cases h
+      · split at h
+        · cases h; exact List.mem_append_right _ hx
+        · cases h
+      · split at h
+        · exact ih _ _ _ _ _ _ h x (List.mem_append_right _ hx)
+        · cases h
+
+/-- A successful symbolic run is sound: from a related state, the reference
+machine reaches a state related to the run's result, at the stopping PC or
+by halting successfully at the outermost exit. -/
+theorem run_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env} {c0 : Int}
+    {oracle : Option Env} {stop : Nat → Bool} {budget : Nat}
+    (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk sys) (hbud : (budget : Int) ≤ c0) :
+    ∀ (n : Nat) (σ : St) (s : VmState) (hints : List Bool) (acc : List Cond) (o : Out)
+      (h' : List Bool) (conds : List Cond),
+      Rel cx ρ c0 σ s → run cx oracle stop budget n σ hints acc = .ok (o, h', conds) →
+      (∀ x ∈ conds, x.holds ρ) →
+      ∃ s', Rel cx ρ c0 o.st s' ∧ ∃ k, ∀ fuel, runFuel p sys (k + fuel) s =
+        (match o with
+          | .next _ => runFuel p sys fuel s'
+          | .exit _ => .halt .ok s') := by
+  intro n
+  induction n with
+  | zero => intro σ s hints acc o h' conds _ h; cases h
+  | succ n ih =>
+    intro σ s hints acc o h' conds hR h hc
+    simp only [run] at h
+    split at h
+    · cases h
+      exact ⟨s, hR, 0, fun fuel => by simp⟩
+    · cases hst : step cx oracle σ hints with
+      | error e => rw [hst] at h; cases h
+      | ok r =>
+        obtain ⟨o1, h1, c1⟩ := r
+        rw [hst] at h
+        cases o1 with
+        | exit t =>
+          dsimp only at h
+          split at h
+          · rename_i hu
+            cases h
+            have hres := step_sound ha hv hsys hR hst
+              (fun x hx => hc x (List.mem_append_left _ hx)) (by simp only [Out.st]; omega)
+            cases hstep : stepInsn p sys s with
+            | cont s1 => rw [hstep] at hres; exact hres.elim
+            | halt code s1 =>
+              rw [hstep] at hres
+              cases code <;> first
+                | exact hres.elim
+                | exact ⟨s1, hres, 1, fun fuel => by rw [Nat.add_comm, runFuel, hstep]⟩
+          · cases h
+        | next t =>
+          dsimp only at h
+          split at h
+          · rename_i hu
+            have hc1 : ∀ x ∈ c1, x.holds ρ := fun x hx =>
+              hc x (run_acc _ _ _ _ _ _ _ h x (List.mem_append_left _ hx))
+            have hres := step_sound ha hv hsys hR hst hc1 (by simp only [Out.st]; omega)
+            cases hstep : stepInsn p sys s with
+            | halt code s1 => rw [hstep] at hres; cases code <;> exact hres.elim
+            | cont s1 =>
+              rw [hstep] at hres
+              obtain ⟨s', hR', k, hk⟩ := ih t s1 h1 (c1 ++ acc) o h' conds hres h hc
+              refine ⟨s', hR', k + 1, fun fuel => ?_⟩
+              rw [show k + 1 + fuel = (k + fuel) + 1 by omega, runFuel, hstep]
+              exact hk fuel
+          · cases h
+
 
 end Trjitt.Decompile.Sym

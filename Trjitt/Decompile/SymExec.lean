@@ -487,15 +487,19 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
       let t := ((((σ1.put 6 fr.r6).put 7 fr.r7).put 8 fr.r8).put 9 fr.r9).put 10 fr.r10
       .ok (.next { t with frames := σ.frames.pop, pc := fr.ret }, hints, [])
 
-/-- Run until `stop` holds at an instruction boundary, or the outermost exit. -/
-def run (cx : Ctx) (oracle : Option Env) (stop : Nat → Bool) :
+/-- Run until `stop` holds at an instruction boundary, or the outermost exit. Every
+state the run reaches has charged at most `budget` compute units. -/
+def run (cx : Ctx) (oracle : Option Env) (stop : Nat → Bool) (budget : Nat) :
     Nat → St → List Bool → List Cond → Except String (Out × List Bool × List Cond)
   | 0, _, _, _ => .error "symbolic fuel exhausted"
   | n + 1, σ, hints, conds =>
     if stop σ.pc then .ok (.next σ, hints, conds) else
     match step cx oracle σ hints with
     | .error e => .error e
-    | .ok (.exit t, h, c) => .ok (.exit t, h, c ++ conds)
-    | .ok (.next t, h, c) => run cx oracle stop n t h (c ++ conds)
+    | .ok (.exit t, h, c) =>
+      if t.used ≤ budget then .ok (.exit t, h, c ++ conds) else .error "compute budget exceeded"
+    | .ok (.next t, h, c) =>
+      if t.used ≤ budget then run cx oracle stop budget n t h (c ++ conds)
+      else .error "compute budget exceeded"
 
 end Trjitt.Decompile.Sym

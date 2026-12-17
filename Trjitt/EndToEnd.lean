@@ -485,45 +485,92 @@ private theorem emitArgParallelMoves_noCall (regMap : RegMap) (dstRegs : List Re
     cases m with
     | mov d s => exact ⟨fun _ => by nofun, fun _ => by nofun⟩
 
+private theorem argReg_noCall (scratch : Reg) (regMap : RegMap) (a : LcnfArg) (pre : List Insn)
+    (r : Reg) (h : argReg scratch regMap a = .ok (pre, r)) :
+    ∀ i ∈ pre, IsNoCallInsn i := by
+  cases a with
+  | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at h
+  | litU64 v =>
+    simp only [argReg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    rw [← h.1]; exact emitLoadU64_noCall scratch v
+  | var id =>
+    simp only [argReg] at h
+    cases hlu : regMapLookup regMap id with
+    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at h
+    | some r' =>
+      simp only [hlu, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      rw [← h.1]; intro i hi; cases hi
+
+private theorem aluInsn_noCall (w : AluWidth) (aop : AluOp) (d s : Reg) :
+    IsNoCallInsn (w.insn aop d s) := by
+  cases w <;> exact ⟨fun _ => by nofun, fun _ => by nofun⟩
+
+private theorem emitAluOp_noCall (regMap : RegMap) (dst : Reg) (w : AluWidth) (aop : AluOp)
+    (lhs rhs : LcnfArg) (insns : List Insn)
+    (h : emitAluOp regMap dst w aop lhs rhs = .ok insns) :
+    ∀ i ∈ insns, IsNoCallInsn i := by
+  simp only [emitAluOp, bind, Except.bind] at h
+  cases hR : argReg 9 regMap rhs with
+  | error _ => simp [hR] at h
+  | ok p =>
+    obtain ⟨rPre, rS⟩ := p
+    have hpre := argReg_noCall 9 regMap rhs rPre rS hR
+    simp only [hR] at h
+    split at h
+    · cases hL : emitLoadArg dst regMap lhs with
+      | error _ => simp [hL] at h
+      | ok li =>
+        simp only [hL, pure, Except.pure, Except.ok.injEq] at h
+        subst h
+        exact isNoCallInsn_list_append (isNoCallInsn_list_append hpre
+          (emitLoadArg_noCall dst regMap lhs li hL)) (isNoCallInsn_singleton (aluInsn_noCall ..))
+    · split at h
+      · cases hL : argReg 8 regMap lhs with
+        | error _ => simp [hL] at h
+        | ok q =>
+          simp only [hL, pure, Except.pure, Except.ok.injEq] at h
+          subst h
+          exact isNoCallInsn_list_append (argReg_noCall 8 regMap lhs q.1 q.2 hL)
+            (isNoCallInsn_singleton (aluInsn_noCall ..))
+      · cases hL : emitLoadArg 8 regMap lhs with
+        | error _ => simp [hL] at h
+        | ok li =>
+          simp only [hL, pure, Except.pure, Except.ok.injEq] at h
+          subst h
+          refine isNoCallInsn_list_append (emitLoadArg_noCall 8 regMap lhs li hL) ?_
+          intro i hi; simp at hi
+          rcases hi with rfl | rfl
+          · exact aluInsn_noCall ..
+          · exact ⟨fun _ => by nofun, fun _ => by nofun⟩
+
 private theorem emitPrimOpReg_noCall (regMap : RegMap) (dst : Reg) (op : LcnfPrimOp)
     (lhs rhs : LcnfArg) (insns : List Insn)
     (h : emitPrimOpReg regMap dst op lhs rhs = .ok insns) :
     ∀ i ∈ insns, IsNoCallInsn i := by
-  unfold emitPrimOpReg at h
-  dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
-  cases hl : emitLoadArg 8 regMap lhs with
-  | error _ => rw [hl] at h; cases h
-  | ok li =>
-    rw [hl] at h; dsimp only at h
-    cases hr : emitLoadArg 9 regMap rhs with
-    | error _ => rw [hr] at h; cases h
-    | ok ri =>
-      rw [hr] at h; dsimp only at h
-      have hli := emitLoadArg_noCall 8 regMap lhs li hl
-      have hri := emitLoadArg_noCall 9 regMap rhs ri hr
-      cases h64 : primOpToAlu64? op with
-      | some aop =>
-        rw [h64] at h; injection h with h; subst h
-        refine isNoCallInsn_list_append (isNoCallInsn_list_append hli hri) ?_
-        intro i hi; simp at hi
-        rcases hi with rfl | rfl <;> exact ⟨fun _ => by nofun, fun _ => by nofun⟩
-      | none =>
-        rw [h64] at h; dsimp only at h
-        cases h32 : primOpToAlu32? op with
-        | some aop =>
-          rw [h32] at h; injection h with h; subst h
-          refine isNoCallInsn_list_append (isNoCallInsn_list_append hli hri) ?_
+  simp only [emitPrimOpReg] at h
+  cases halu : primOpAlu? op with
+  | some p =>
+    simp only [halu] at h
+    exact emitAluOp_noCall regMap dst p.1 p.2 lhs rhs insns h
+  | none =>
+    simp only [halu] at h
+    cases hcmp : primOpToCmp? op with
+    | none => simp [hcmp, throw, throwThe, MonadExceptOf.throw] at h
+    | some cond =>
+      simp only [hcmp, bind, Except.bind] at h
+      cases hl : emitLoadArg 8 regMap lhs with
+      | error _ => simp [hl] at h
+      | ok li =>
+        simp only [hl] at h
+        cases hr : emitLoadArg 9 regMap rhs with
+        | error _ => simp [hr] at h
+        | ok ri =>
+          simp only [hr, pure, Except.pure, Except.ok.injEq] at h
+          subst h
+          refine isNoCallInsn_list_append (isNoCallInsn_list_append
+            (emitLoadArg_noCall 8 regMap lhs li hl) (emitLoadArg_noCall 9 regMap rhs ri hr)) ?_
           intro i hi; simp at hi
-          rcases hi with rfl | rfl <;> exact ⟨fun _ => by nofun, fun _ => by nofun⟩
-        | none =>
-          rw [h32] at h; dsimp only at h
-          cases hcmp : primOpToCmp? op with
-          | none => rw [hcmp] at h; cases h
-          | some cond =>
-            rw [hcmp] at h; injection h with h; subst h
-            refine isNoCallInsn_list_append (isNoCallInsn_list_append hli hri) ?_
-            intro i hi; simp at hi
-            rcases hi with rfl | rfl | rfl <;> exact ⟨fun _ => by nofun, fun _ => by nofun⟩
+          rcases hi with rfl | rfl | rfl <;> exact ⟨fun _ => by nofun, fun _ => by nofun⟩
 
 private theorem emitManyRhs_noCall (regMap : RegMap) (dst : Reg) (rhs : LcnfLetRhs)
     (insns : List Insn) (h : emitManyRhs regMap dst rhs = .ok insns) :

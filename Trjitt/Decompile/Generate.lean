@@ -1,4 +1,4 @@
-import Trjitt.Decompile.Rules
+import Trjitt.Decompile.Layout
 import Trjitt.Ir.ByteFrame
 
 /-!
@@ -7,7 +7,7 @@ import Trjitt.Ir.ByteFrame
 The command takes contiguous runs of relocated bytes in execution order.
 It emits ordinary terms for the branch conditions and final snapshot, then
 builds a proof by composing edges. The symbolic evaluator, choice of path
-and optional zero specializations have no privileged status in the proof.
+and computed input addresses have no privileged status in the proof.
 -/
 
 namespace Trjitt.Decompile
@@ -90,7 +90,7 @@ def single (bytes : ByteArray) : Insn :=
   | .ok i => i
   | .error _ => default
 
-elab "#decompile " name:ident &"zero" "[" zeros:num,* "]" " from "
+elab "#decompile " name:ident " from "
     "[" spans:(num str),* "]" : command => do
   let mut slots : Array (Nat × ByteArray) := #[]
   for span in spans.getElems do
@@ -98,9 +98,6 @@ elab "#decompile " name:ident &"zero" "[" zeros:num,* "]" " from "
     let b ← fromHex span.raw[1].isStrLit?.get!
     for k in [:b.size / 8] do slots := slots.push (pc + k, b.extract (8*k) (8*k+8))
   if slots.isEmpty then throwError "empty path"
-  let spec := zeros.getElems.map (·.getNat)
-  for pc in spec do
-    unless slots.any (·.1 == pc) do throwError "no instruction at {pc}"
   let codeName := mkIdent (name.getId.appendAfter "Code")
   let guardName := mkIdent (name.getId.appendAfter "Guard")
   let certName := mkIdent (name.getId.appendAfter "_returns")
@@ -111,6 +108,7 @@ elab "#decompile " name:ident &"zero" "[" zeros:num,* "]" " from "
   let mut guards : Array Term := #[]
   let mut edges : Array Term := #[]
   let mut writes : Array (Nat × Nat) := #[]
+  let mut staticWrites := true
   let mut size := 0
   let mut exitProof ← `(True)
   for k in [:slots.size] do
@@ -118,8 +116,6 @@ elab "#decompile " name:ident &"zero" "[" zeros:num,* "]" " from "
     let bs := bytes.data.map (fun x => lit x.toNat)
     let raw ← `(ByteArray.mk #[$bs,*])
     let .ok insn := decodeAt .v0 bytes 0 | throwError "invalid slot at {pc}"
-    if spec.contains pc then
-      unless insn matches .ldx .. do throwError "expected a load at {pc}"
     let s ← snapshot pc regs buf
     let eq ← `(readRawWord text $(lit pc) = some (word $raw))
     facts := facts.push eq
@@ -146,25 +142,39 @@ elab "#decompile " name:ident &"zero" "[" zeros:num,* "]" " from "
       if off < 0 then throwError "expected nonnegative input offset at {pc}"
       let i := off.toInt.toNat
       let wi ← width w
-      size := max size (i + w.bytes.toNat)
-      let fit ← `(by
+      let ptr := match insn with
+        | .ldx _ _ r _ | .stx _ r .. => regs[r.toNat]!
+        | _ => unreachable!
+      let fixed := ptr.raw == (← `(base)).raw
+      let mut pos := lit i
+      let mut ha ← `(rfl)
+      let mut bound ← `(by decide)
+      let mut fit ← `(by
         dsimp only
         try simp only [writeBytesLE_size]
         exact Nat.le_trans (by decide) hsize)
+      if fixed then
+        size := max size (i + w.bytes.toNat)
+      else
+        pos ← `(offset $ptr $(lit i))
+        ha ← `(offset_addr $ptr $(lit i))
+        let h ← project (← `(hg)) guards.size
+        guards := guards.push (← `(base.toNat + $pos < UInt64.size ∧
+          $pos + $(lit w.bytes.toNat) ≤ b.size))
+        bound ← `(($h).1)
+        fit ← `(by
+          dsimp only
+          try simp only [writeBytesLE_size]
+          exact ($h).2)
       match insn with
       | .ldx .. =>
         -- Cancel independent stores in the generated expression. Each skipped
         -- store requires a proof about the complete byte range of the read.
-        let skip := !writes.isEmpty && writes.all fun (lo, hi) => i + w.bytes.toNat ≤ lo || hi ≤ i
+        let skip := fixed && staticWrites && !writes.isEmpty && writes.all fun (lo, hi) => i + w.bytes.toNat ≤ lo || hi ≤ i
         let src ← if skip then `(b) else pure buf
-        let val ← if w == .b8 then `(readU64LE $src $(lit i))
-                  else `((ByteArray.get! $src $(lit i)).toUInt64)
+        let val ← if w == .b8 then `(readU64LE $src $pos)
+                  else `((ByteArray.get! $src $pos).toUInt64)
         let mut eqProof ← `(rfl)
-        let mut out := val
-        if spec.contains pc then
-          eqProof ← project (← `(hg)) guards.size
-          guards := guards.push (← `($val = 0))
-          out ← `(0)
         if skip then
           let lemmaName := if w == .b8 then mkIdent ``Ir.readU64LE_writeBytesLE_disjoint
                            else mkIdent ``Ir.writeBytesLE_get!_out
@@ -172,12 +182,13 @@ elab "#decompile " name:ident &"zero" "[" zeros:num,* "]" " from "
             dsimp only [readInput]
             repeat rw [$lemmaName:ident _ _ _ _ _ (by decide)]
             all_goals exact $eqProof)
-        regs := regs.set! d.toNat out
-        edge ← `(loadAs (s := $s) (v := $out) (i := $(lit i)) $fetch rfl (by decide) $fit $eqProof)
+        regs := regs.set! d.toNat val
+        edge ← `(loadAs (s := $s) (v := $val) (i := $pos) $fetch $ha $bound $fit $eqProof)
       | .stx _ _ r _ =>
+        staticWrites := staticWrites && fixed
         writes := writes.push (i, i + w.bytes.toNat)
-        buf ← `(writeBytesLE $buf $(lit i) $wi $(regs[r.toNat]!))
-        edge ← `(store (s := $s) (i := $(lit i)) $fetch rfl (by decide) $fit)
+        buf ← `(writeBytesLE $buf $pos $wi $(regs[r.toNat]!))
+        edge ← `(store (s := $s) (i := $pos) $fetch $ha $bound $fit)
       | _ => unreachable!
     | .jcc64Imm c d off _ | .jcc64Reg c d _ off =>
       let y := match insn with

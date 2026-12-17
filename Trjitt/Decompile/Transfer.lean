@@ -8,9 +8,7 @@ set_option maxHeartbeats 3000000
 set_option maxRecDepth 32768
 set_option synthInstance.maxSize 2048
 
-/- The words run from the ELF entry to a top-level exit. PC 4281 loads the
-   authority data length. Specializing that load to zero adds a guard. -/
-#decompile transfer zero [4281] from [
+#decompile transfer from [
   225 "7112000000000000 15026d0003000000",
   336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
         55020200a5000000 7112185200000000 1502610fff000000",

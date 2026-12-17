@@ -11,12 +11,23 @@ liveness have to be supplied by its caller.
 -/
 
 namespace Trjitt.Decompile.SplToken
+set_option maxRecDepth 48000
 open Sbpf
 
-/-- Amounts start at byte 64 of each serialized 165-byte token account. -/
-abbrev src : Nat := 96 + 64
-abbrev dst : Nat := 10600 + 64
-def amount (b : ByteArray) := readU64LE b 31361
+open Layout
+
+/-- This path checks both token account lengths against the legacy ABI.
+The authority has variable data and precedes the instruction length. -/
+abbrev destination := after first 165
+abbrev authority := after destination 165
+abbrev src := amountField first
+abbrev dst := amountField destination
+
+def instruction (b : ByteArray) : Nat :=
+  let n := readU64LE b (lengthField authority)
+  offset (base + ((n + 7) &&& 18446744073709551608)) (data authority + 10240 + 8 + 8)
+
+def amount (b : ByteArray) := readU64LE b (instruction b + 1)
 def balance (b : ByteArray) (i : Nat) := (readU64LE b i).toNat
 
 /-- The generated memory component, exposed independently of the registers. -/
@@ -26,11 +37,11 @@ theorem transfer_data (b : ByteArray) (sp : UInt64) :
   rfl
 
 theorem tag_and_funds {b : ByteArray} (h : transferGuard b) :
-    b.get! 31360 = 3 ∧ amount b ≤ readU64LE b src := by
+    b.get! (instruction b) = 3 ∧ amount b ≤ readU64LE b src := by
   unfold transferGuard at h
-  obtain ⟨_, _, _, _, _, _, _, _, tag, _, _, _, _, _, _, funds, _⟩ := h
+  obtain ⟨_, _, _, _, _, _, _, _, _, tag, _, _, _, _, _, _, _, funds, _⟩ := h
   refine ⟨?_, UInt64.not_lt.mp (of_decide_eq_false funds)⟩
-  have ht : (b.get! 31360).toUInt64 = 3 := by simpa using tag
+  have ht : (b.get! (instruction b)).toUInt64 = 3 := by simpa [instruction, data, authority, destination, after, aligned, lengthField, first] using tag
   simpa using congrArg UInt64.toUInt8 ht
 
 theorem transfer_untouched (b : ByteArray) (sp : UInt64) (j : Nat)

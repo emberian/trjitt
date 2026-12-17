@@ -360,6 +360,70 @@ theorem store_layout {cfg : AgaveConfig} {m m' : GuestMem} {w : MemWidth} {a v :
   refine ⟨?_, by rw [extRegions_setData]; exact he⟩
   cases rid <;> first | exact absurd rfl hr | simp_all [MemLayoutEq, setData, getRegion]
 
+/-! ## Writable slots -/
+
+/-- A `len`-byte store at `a` lands in a writable region. -/
+def Writable (cfg : AgaveConfig) (m : GuestMem) (a len : UInt64) : Prop :=
+  ∃ rid o, locate cfg m a len false = some (rid, o) ∧ writable m rid = true
+
+/-- A store to a writable slot succeeds, whatever the value. -/
+theorem store_some {cfg : AgaveConfig} {m : GuestMem} {w : MemWidth} {a : UInt64} (v : UInt64)
+    (hw : Writable cfg m a w.bytes) :
+    ∃ m', m.storeWithCfg cfg w a v = some m' := by
+  obtain ⟨rid, o, hl, hwr⟩ := hw
+  unfold locate rest at hl
+  unfold GuestMem.storeWithCfg
+  cases hg : cfg.enableStackFrameGaps <;>
+    simp only [hg, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+  · simp only [GuestMem.store]
+    split at hl
+    · rename_i o' hs; cases hl
+      simp only [writable] at hwr; simp [hs, hwr]
+    · rename_i hs
+      rw [hs]; dsimp only
+      split at hl
+      · rename_i o' hi; cases hl
+        simp only [writable] at hwr; simp [hi, hwr]
+      · rename_i hi
+        rw [hi]; dsimp only
+        split at hl
+        · rename_i o' hh; cases hl
+          simp only [writable] at hwr; simp [hh, hwr]
+        · cases hl
+  · split at hl
+    · rename_i o' hs; cases hl
+      simp only [writable] at hwr; simp [hs, hwr]
+    · rename_i hs
+      rw [hs]; dsimp only
+      split at hl
+      · cases hl
+      · rename_i hgf
+        rw [ite_eq_right hgf]
+        split at hl
+        · rename_i o' hi; cases hl
+          simp only [writable] at hwr; simp [hi, hwr]
+        · rename_i hi
+          rw [hi]; dsimp only
+          split at hl
+          · rename_i o' hh; cases hl
+            simp only [writable] at hwr; simp [hh, hwr]
+          · cases hl
+
+theorem writable_setData (m : GuestMem) (rid rid' : MemRegionId) (d : ByteArray) :
+    writable (setData m rid d) rid' = writable m rid' := by
+  cases rid <;> cases rid' <;> rfl
+
+/-- Stores keep every slot writable that was. -/
+theorem Writable.store {cfg : AgaveConfig} {m m' : GuestMem} {w : MemWidth} {a v b len : UInt64}
+    (he : m.extRegions = #[]) (hs : m.storeWithCfg cfg w a v = some m')
+    (h : Writable cfg m b len) : Writable cfg m' b len := by
+  obtain ⟨rid, oa, -, -, rfl⟩ := store_eq he hs
+  obtain ⟨rid', o, hl, hw⟩ := h
+  exact ⟨rid', o, by rw [locate_setData _ _ _ _ (writeBytesLE_size ..)]; exact hl,
+    by rw [writable_setData]; exact hw⟩
+
 #trjitt_verify_axioms load_store_apart
 #trjitt_verify_axioms store_layout
+#trjitt_verify_axioms store_some
+#trjitt_verify_axioms Writable.store
 end Trjitt.Decompile.MemFrame

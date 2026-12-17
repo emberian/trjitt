@@ -147,6 +147,47 @@ CU charge. `CpiContract sys hash W` covers an arbitrary CPI callee writing
 inside `W`. The built-in handler aborts both invoke entry points without
 effects, so it meets every CPI contract and never continues.
 
+## Function summaries
+
+A [Summary](../Trjitt/Decompile/Summary.lean) of an internal function is
+one statement about every state at its entry inside some call: if `pre`
+holds and the meter can pay for `bound` instructions, the callee returns
+within the bound to the frame it was entered with (frames popped, r6 to
+r10 restored from it) and `post` relates the entry and return states.
+Nothing about the caller's frames, registers or memory is assumed beyond
+`pre`. `Summary.call` is the call rule: at `callImm S.entry` with a
+decoded target and room for one more frame, the caller continues at the
+next PC with its own frames and r6 to r10 after at most `bound + 1`
+instructions. Callee proofs use step lemmas on the entry state with a
+given PC, charge, register record and memory, so they never inspect the
+caller's frames; `Runs` threads store results and loaded words through a
+straight-line proof.
+
+The memory half of the frame rule is
+[MemFrame.load_store_apart](../Trjitt/Decompile/MemFrame.lean): after a
+successful store, a load whose virtual byte range is apart from the store's
+returns what it returned before, for every `AgaveConfig`, including v0
+stacks with frame gaps (apart virtual ranges in different frames map to
+apart physical frames). Extended regions must be absent. `Writable` says a
+store lands in a writable region; stores keep it and the layout.
+
+[Multi3](../Trjitt/Decompile/Multi3.lean) summarizes compiler-builtins
+`__multi3(ret, a_lo, a_hi, b_lo, b_hi)`, the 44 slots at PC 66264 of the
+pinned Token-2022 image, called from 30 sites including the transfer fee
+multiply at 46376. `Multi3.summary` holds for every program whose text
+decodes to those slots and every syscall handler. Its precondition asks
+that the two spill slots below the callee's frame pointer and the 16
+result bytes be writable, apart from each other and free of address
+wrap-around. Its postcondition gives the low and high words at `ret`, the
+returned registers, an unchanged value for every load apart from the
+result and the spill slots, and the layout. `low_high` proves the two
+words are the low 128 bits of `(a_hi:a_lo) * (b_hi:b_lo)`.
+`Multi3.certify` checks the slots and all 30 call sites in an ELF, and
+`Certificate.call` applies the one summary at any of them; the regression
+requires the certificate on the pinned image. The summary does not yet
+replace the wide-product execution check in the fee path, which needs the
+fee path's caller state at 46376.
+
 ## Symbolic execution
 
 [SymExec](../Trjitt/Decompile/SymExec.lean) is a total function `Sym.run`

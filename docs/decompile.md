@@ -129,20 +129,39 @@ from relocated words plus live read and store annotations. The surrounding
 checks require exact input frames across setup, lookup and cleanup. The
 two success theorems do not prove that every well-formed input passes.
 
+## Callee contracts
+
+A syscall or CPI callee is the `SyscallHandler` parameter of the reference
+semantics. [Contract](../Trjitt/Decompile/Contract.lean) states what a
+callee may do in one invocation. `Meets sys hash pre eff ok` says that for
+every state satisfying `pre`, the outcome, continuing or halting, differs
+from the input only within `eff`: the physical bytes of a per-region
+footprint, `r0` when `eff.result` holds, the return data when
+`eff.returns` holds, and a CU meter that never increases. The PC, frames,
+fault fields, read-only data, layout and the other registers are fixed.
+`ok` constrains a continuing result further. `run_syscall` reduces the
+syscall instruction to one handler call. `solanaBuiltinSyscallHandler`
+meets exact contracts for `sol_log_`, `sol_memset_`, `sol_memcpy_`,
+`sol_memmove_` and `sol_memcmp_` with the written bytes, `r0 = 0` and the
+CU charge. `CpiContract sys hash W` covers an arbitrary CPI callee writing
+inside `W`. The built-in handler aborts both invoke entry points without
+effects, so it meets every CPI contract and never continues.
+
 ## Transfer hooks and limits
 
 [Hook.pending](../Trjitt/Decompile/Hook.lean) checks a zero-fee TransferChecked
 prefix through the Rust CPI at PC 44340. `Site.invoke_eq` specifies
-continuation with remaining fuel or abort at the call PC. Under
-`Hook.Contract sys W args` the hook may change any input byte in W,
-return data and its program ID, set r0 and spend CU. Everything else is
-framed. W must include all writable aliases. `Pending.protected` preserves
-the two balances and supply at the call boundary only if W misses all
-24 bytes. A permitted overlap gives no such guarantee. The two outcomes
+continuation with remaining fuel or abort at the call PC. `Pending.protected`
+holds for every handler meeting `CpiContract sys invokeRust W`: the callee
+may change any byte of `W`, return data and its program ID, set r0 and
+spend CU. W must include all writable aliases. The two balances and the
+supply survive the call, on both outcomes, only if `W` misses all 24 bytes.
+A permitted overlap gives no such guarantee. The two outcomes
 resume at the returned VM or halt with PC reset to the call site. No CPI privilege
 check, rollback or subsequent write-back is inferred. The built-in handler
 aborts at the earlier address lookup. The regression uses a test double
-for address lookup and both CPI outcomes.
+for address lookup and both CPI outcomes. Its CPI entry is proved to meet
+the CPI contract with an empty footprint, so `Pending.protected` applies.
 
 To extend coverage, use `--emit ELF INPUT` with a serialized input for
 straight-line v0 input paths. For calls or loops, compile the image, choose

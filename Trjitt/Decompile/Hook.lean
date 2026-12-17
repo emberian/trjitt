@@ -1,40 +1,19 @@
 import Trjitt.Decompile.TransferChecked
+import Trjitt.Decompile.Contract
 
 /-! A transfer hook is a real sBPF syscall with both return and abort
-continuations. Authority to change account bytes is an explicit premise of
-the caller. No loader, CPI meta validation or transaction rollback is assumed. -/
+continuations. Its callee is any handler meeting `Contract.CpiContract`
+for a writable footprint `W`. Authority to change account bytes is an
+explicit premise of the caller. No loader, CPI meta validation or
+transaction rollback is assumed. -/
 namespace Trjitt.Decompile.Token2022.Hook
-open Sbpf MainnetBench
-
-abbrev invoke : UInt32 := 0xd7449092
-
-theorem invoke_hash : invoke = ElfReloc.murmur3_32_str "sol_invoke_signed_rust" := by
-  decide +kernel
-
-/-- W is a set of physical input offsets, including any writable aliases.
-The hook may replace those bytes arbitrarily, change r0, spend CU and set
-return data. Everything else is framed, even on the VM's abort path. -/
-structure Changes (W : Nat → Prop) (s t : VmState) : Prop where
-  shape : ∃ r0, t = { s with regs := s.regs.set! 0 r0, cu := t.cu
-                             mem := { s.mem with input := { s.mem.input with data := t.mem.input.data } }
-                             returnData := t.returnData, returnProgramId := t.returnProgramId }
-  budget : t.cu ≤ s.cu
-  size : t.mem.input.data.size = s.mem.input.data.size
-  frame : ∀ i, ¬W i → t.mem.input.data.get! i = s.mem.input.data.get! i
-
-def after : StepOutcome → VmState
-  | .cont t | .halt _ t => t
-
-/-- The contract is local to this invocation, after the instruction's CU
-charge and PC increment. It makes no termination or success promise. -/
-def Contract (sys : SyscallHandler) (W : Nat → Prop) (s : VmState) : Prop :=
-  Changes W s (after (sys invoke s))
+open Sbpf MainnetBench Contract
 
 structure Site (p : VerifiedProgram) (sys : SyscallHandler) (origin : StepOutcome) where
   vm : VmState
   left : Nat
   pc : vm.pc = 44340
-  fetch : Fetch p vm.pc (.callSyscall invoke)
+  fetch : Fetch p vm.pc (.callSyscall invokeRust)
   budget : ¬vm.cu ≤ 0
   link : origin = runFuel p sys (left + 1) vm
 
@@ -43,30 +22,29 @@ variable {p : VerifiedProgram} {sys : SyscallHandler} {origin : StepOutcome} {el
 def atCall (x : Cursor p sys origin) : Except String (Site p sys origin) := do
   let s := x.vm
   if h : s.pc = 44340 ∧ s.pc < p.numSlots ∧
-      p.insns[s.pc]? = some (some (.callSyscall invoke)) ∧ ¬s.cu ≤ 0 then
+      p.insns[s.pc]? = some (some (.callSyscall invokeRust)) ∧ ¬s.cu ≤ 0 then
     match hn : x.left with
     | 0 => throw "no fuel for hook"
     | n+1 =>
-      have hf : Fetch p s.pc (.callSyscall invoke) := by
+      have hf : Fetch p s.pc (.callSyscall invokeRust) := by
         obtain ⟨lt, eq⟩ := getElem?_eq_some_iff.mp h.2.2.1
         exact ⟨h.2.1, (getElem!_pos p.insns s.pc lt).trans eq⟩
       return ⟨s, n, h.1, hf, h.2.2.2, by rw [x.link, hn]⟩
   else throw "expected a metered Rust CPI call at PC 44340"
 
-def Site.args (x : Site p sys origin) : VmState :=
-  {x.vm with pc := x.vm.pc + 1, cu := x.vm.cu - 1}
+/-- The state the callee sees: after the instruction's CU charge and PC
+increment. -/
+abbrev Site.args (x : Site p sys origin) : VmState := Contract.args x.vm
 
 def Site.resume (x : Site p sys origin) : StepOutcome → StepOutcome
   | .cont t => runFuel p sys x.left t
   | .halt c t => .halt c {t with pc := x.vm.pc}
 
 theorem Site.invoke_eq (x : Site p sys origin) :
-    origin = x.resume (sys invoke x.args) := by
+    origin = x.resume (sys invokeRust x.args) := by
   refine x.link.trans ?_
-  rw [runFuel, stepInsn, ite_eq_right x.budget,
-    ite_eq_right (Nat.not_le.mpr x.fetch.1), x.fetch.2]
-  dsimp only [Insn.slots, args]
-  cases sys invoke {x.vm with pc := x.vm.pc + 1, cu := x.vm.cu - 1} <;> rfl
+  rw [run_syscall x.fetch x.budget]
+  cases sys invokeRust x.args <;> rfl
 
 /-- Construct a call boundary from the ELF entry, allowing the hook flag
 writes made by Token-2022 itself before the CPI. -/
@@ -89,30 +67,32 @@ def pending (c : Image elf) (b : ByteArray) (sys : SyscallHandler) (cu : Int64) 
     return ⟨call, paid⟩
   else throw "protected fields changed before invocation"
 
-def Protects (W : Nat → Prop) (f : Fields) :=
-  ∀ j, within64 src j ∨ within64 (dst f) j ∨ within64 (supply f) j → ¬W j
+/-- The footprint misses the two balances and the supply. -/
+def Protects (W : Footprint) (f : Fields) :=
+  ∀ j, within64 src j ∨ within64 (dst f) j ∨ within64 (supply f) j → ¬W.input j
 
-private theorem preserve {W : Nat → Prop} {s t : VmState} (h : Changes W s t)
-    {i : Nat} (hw : ∀ j, within64 i j → ¬W j) :
+private theorem preserve {e : Effects} {s t : VmState} (h : Within e s t)
+    {i : Nat} (hw : ∀ j, within64 i j → ¬e.writes.input j) :
     readU64LE t.mem.input.data i = readU64LE s.mem.input.data i := by
   unfold readU64LE readU32LE
   unfold within64 at hw
-  repeat rw [h.frame _ (hw _ (by omega))]
+  repeat rw [h.input _ (hw _ (by omega))]
 
-/-- The three words survive the call under this
-disjointness contract. This says nothing about a later instruction. -/
-theorem Pending.protected {b : ByteArray} (x : Pending b p sys origin) {W : Nat → Prop}
-    (contract : Contract sys W x.call.args) (safe : Protects W (fields b)) :
-    origin = x.call.resume (sys invoke x.call.args) ∧
-    Balances b (after (sys invoke x.call.args)).mem.input.data (fields b) 0 := by
+/-- For every callee meeting the CPI contract with footprint `W`, the three
+words survive the call when `W` misses them, on the continuing and the
+aborting outcome alike. This says nothing about a later instruction. -/
+theorem Pending.protected {b : ByteArray} (x : Pending b p sys origin) {W : VmState → Footprint}
+    (contract : CpiContract sys invokeRust W) (safe : Protects (W x.call.args) (fields b)) :
+    origin = x.call.resume (sys invokeRust x.call.args) ∧
+    Balances b (after (sys invokeRust x.call.args)).mem.input.data (fields b) 0 := by
   refine ⟨x.call.invoke_eq, ?_⟩
+  have h := contract.within x.call.args (args_cu x.call.budget)
   unfold Balances balance
-  rw [preserve contract (i := src) (fun j hj => safe j (.inl hj)),
-    preserve contract (i := dst (fields b)) (fun j hj => safe j (.inr (.inl hj))),
-    preserve contract (i := supply (fields b)) (fun j hj => safe j (.inr (.inr hj)))]
+  rw [preserve h (i := src) (fun j hj => safe j (.inl hj)),
+    preserve h (i := dst (fields b)) (fun j hj => safe j (.inr (.inl hj))),
+    preserve h (i := supply (fields b)) (fun j hj => safe j (.inr (.inr hj)))]
   exact x.paid
 
-#trjitt_verify_axioms invoke_hash
 #trjitt_verify_axioms pending
 #trjitt_verify_axioms Pending.protected
 end Trjitt.Decompile.Token2022.Hook

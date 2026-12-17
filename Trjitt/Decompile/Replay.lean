@@ -41,16 +41,23 @@ def exampleInput (fee skip : Bool) (amount : UInt64 := 250000)
 /-- Test double only. A successful address lookup with no extra accounts,
 then a hook that either acknowledges the call or aborts without writes. -/
 private def fixture (abort : Bool) : SyscallHandler := fun hash s =>
-  if hash == Hook.invoke then
+  if hash == Contract.invokeRust then
     if abort then .halt .syscallAbort (s.setReg 0 1) else .cont (s.setReg 0 0)
   else if hash == 0x48504a38 then .cont (s.setReg 0 0)
   else solanaBuiltinSyscallHandler hash s
 
-private theorem fixture_contract (abort : Bool) (s : VmState) :
-    Hook.Contract (fixture abort) (fun _ => False) s := by
+/-- The double is one of the callees `Hook.Pending.protected` covers: it
+meets the CPI contract with an empty footprint. -/
+private theorem fixture_contract (abort : Bool) :
+    Contract.CpiContract (fixture abort) Contract.invokeRust (fun _ => {}) := by
+  refine ⟨fun s _ => ?_, fun _ _ _ _ => trivial⟩
+  have hr (v : UInt64) : Contract.Within (Contract.cpi {}) s (s.setReg 0 v) :=
+    Contract.within_mk (cu := s.cu) (mem := s.mem) (Contract.set0_size _ _)
+      (Contract.set0_other _ _) (fun n => absurd trivial n) (Int64.le_refl _)
+      (Contract.Rewrites.refl _ _)
   cases abort
-  · exact ⟨⟨0, rfl⟩, Int64.le_refl _, rfl, fun _ _ => rfl⟩
-  · exact ⟨⟨1, rfl⟩, Int64.le_refl _, rfl, fun _ _ => rfl⟩
+  · exact hr 0
+  · exact hr 1
 
 #trjitt_verify_axioms fixture_contract
 
@@ -110,7 +117,7 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
     let pending ← IO.ofExcept (Hook.pending c hookInput (fixture abort) 200000 10000)
     let s := pending.call
     unless s.vm.pc == 44340 do throw (IO.userError "wrong CPI site")
-    match s.resume (fixture abort Hook.invoke s.args) with
+    match s.resume (fixture abort Contract.invokeRust s.args) with
     | .halt .syscallAbort t => unless abort && t.pc == 44340 do throw (IO.userError "bad abort")
     | .halt .ok t => unless !abort && t.getReg 0 == 0 do throw (IO.userError "bad hook return")
     | _ => throw (IO.userError "unexpected hook result")

@@ -238,8 +238,14 @@ def Shape.sliceOffset (r : Shape) (cfg : AgaveConfig) (vaddr len : UInt64) : Opt
     else none
   else r.offsetOf vaddr len
 
+/-- The syscalls the executor has rules for. -/
+def allKeys : List UInt32 :=
+  [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG]
+
 /-- Everything fixed for a run: the program fragment, region shapes, the
-known input bytes the precondition fixes, and known read-only bytes. -/
+known input bytes the precondition fixes, known read-only bytes, and the
+syscalls whose rules the run may use (`keys`; `SysOkOn keys` is what the
+handler must meet on them). -/
 structure Ctx where
   ver : Version
   cfg : AgaveConfig
@@ -252,6 +258,7 @@ structure Ctx where
   ro : List (Nat × UInt8)
   /-- The further input regions, in `GuestMem.extRegions` order. -/
   ext : Array ExtShape := #[]
+  keys : List UInt32 := allKeys
 
 structure Frame where
   r6 : E
@@ -465,6 +472,118 @@ def knownBytes (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) : Nat → Except String 
     | .k v => return rest ++ [v.toUInt8]
     | _ => throw "symbolic log byte"
 
+/-- Write `e`'s low byte at `n` bytes from `dO` on, as single-byte stores. -/
+def setBytes (dr : Rgn) (dO : Nat) (e : E) : Nat → St → St
+  | 0, σ => σ
+  | n + 1, σ => (setBytes dr dO e n σ).write dr (dO + n) .b1 e
+
+/-- The symbolic contents of `n` bytes of a region, from `o` on. -/
+def symBytes (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) : Nat → Except String (List E)
+  | 0 => .ok []
+  | n + 1 => do
+    let rest ← symBytes cx σ r o n
+    return rest ++ [← σ.byte cx r (o + n)]
+
+/-- `sol_memcpy_` (`move = false`) and `sol_memmove_` (`move = true`) at constant addresses and
+length: the destination bytes become the source bytes of the state before the call (`copyBytes`
+reads `σ`), so an overlapping move is a copy too; `sol_memcpy_` refuses an overlap as the
+runtime does. `σ1` is `σ` after the instruction's own unit. -/
+def sysCopy (cx : Ctx) (σ σ1 : St) (move : Bool) : Except String St := do
+  let .k dst := σ.reg 1 | throw "symbolic copy destination"
+  let .k src := σ.reg 2 | throw "symbolic copy source"
+  let .k len := σ.reg 3 | throw "symbolic copy length"
+  let σ2 := { σ1 with used := σ1.used + (memOpCuCost len).toNat }
+  if len = 0 then return σ2.put 0 (.k 0) else
+  if !move && absDiffU64 dst src < len then throw "overlapping memcpy" else
+  let some (sr, so) := readRegion cx src len | throw "copy source fault"
+  let some (dr, dO) := writeRegion cx dst len | throw "copy destination fault"
+  let σ3 ← copyBytes cx σ sr so dr dO len.toNat σ2
+  return σ3.put 0 (.k 0)
+
+/-- `sol_memset_` at a constant address and length: each destination byte becomes the low byte
+of register 2, whatever its expression. -/
+def sysSet (cx : Ctx) (σ σ1 : St) : Except String St := do
+  let .k dst := σ.reg 1 | throw "symbolic memset destination"
+  let .k len := σ.reg 3 | throw "symbolic memset length"
+  let σ2 := { σ1 with used := σ1.used + (memOpCuCost len).toNat }
+  if len = 0 then return σ2.put 0 (.k 0) else
+  let some (dr, dO) := writeRegion cx dst len | throw "memset destination fault"
+  return (setBytes dr dO (σ.reg 2) len.toNat σ2).put 0 (.k 0)
+
+/-- A value the path takes for something the oracle computes: the next of `σ.guesses`, or, with
+none left, the oracle's (`f ρ`). Returns the value and the new guess lists. -/
+def guessOf (oracle : Option Env) (σ : St) (f : Env → UInt64) :
+    Except String (UInt64 × List UInt64 × List UInt64) :=
+  match σ.guesses with
+  | g :: rest => .ok (g, rest, g :: σ.guessed)
+  | [] =>
+    match oracle with
+    | some ρ => .ok (f ρ, [], f ρ :: σ.guessed)
+    | none => .error s!"missing guess at {σ.pc}"
+
+/-- The first `i < n` at which two byte lists differ under `ρ`, or `n`. -/
+def firstDiff (ρ : Env) (a b : List E) (n : Nat) : Nat :=
+  ((List.range n).find? fun i =>
+    ((mkBsel 0 (a.getD i (.k 0))).eval ρ) != ((mkBsel 0 (b.getD i (.k 0))).eval ρ)).getD n
+
+/-- The conditions of a comparison whose first difference is at `k` (`k = n`: none): the bytes
+before `k` are equal and the bytes at `k` differ. They are the path the runtime's comparison
+loop takes. -/
+def cmpConds (a b : List E) (k n : Nat) : List Cond :=
+  (List.range k).map (fun i =>
+      Cond.jcc false .eq (mkBsel 0 (a.getD i (.k 0))) (mkBsel 0 (b.getD i (.k 0))) true) ++
+    (if k < n then
+      [Cond.jcc false .eq (mkBsel 0 (a.getD k (.k 0))) (mkBsel 0 (b.getD k (.k 0))) false]
+    else [])
+
+/-- The result of a comparison whose first difference is at `k`: the byte difference, whose low
+32 bits the runtime writes, or zero. -/
+def cmpDiff (a b : List E) (k n : Nat) : E :=
+  if k < n then .alu false false .sub (mkBsel 0 (a.getD k (.k 0))) (mkBsel 0 (b.getD k (.k 0)))
+  else .k 0
+
+/-- `sol_memcmp_` at constant addresses and a nonzero constant length, its result written to the
+stack or heap at a four-byte aligned offset. The index of the first difference is a value the
+path takes (`guessOf`), and the path assumes the comparison it implies (`cmpConds`). -/
+def sysCmp (cx : Ctx) (oracle : Option Env) (σ σ1 : St) :
+    Except String (St × List Cond) := do
+  let .k a := σ.reg 1 | throw "symbolic memcmp operand"
+  let .k b := σ.reg 2 | throw "symbolic memcmp operand"
+  let .k len := σ.reg 3 | throw "symbolic memcmp length"
+  let .k out := σ.reg 4 | throw "symbolic memcmp result address"
+  if len = 0 then throw "empty memcmp"
+  let some (r1, o1) := readRegion cx a len | throw "memcmp operand fault"
+  let some (r2, o2) := readRegion cx b len | throw "memcmp operand fault"
+  let some (dr, dO) := writeRegion cx out 4 | throw "memcmp result fault"
+  unless (dr == .stack || dr == .heap) && dO % 4 == 0 do throw "memcmp result placement"
+  let la ← symBytes cx σ r1 o1 len.toNat
+  let lb ← symBytes cx σ r2 o2 len.toNat
+  let (k, gs, gd) ← guessOf oracle σ fun ρ => (firstDiff ρ la lb len.toNat).toUInt64
+  unless k.toNat ≤ len.toNat do throw "memcmp index"
+  let σ2 := { σ1 with used := σ1.used + (memOpCuCost len).toNat, guesses := gs, guessed := gd }
+  return ((σ2.write dr dO .b4 (cmpDiff la lb k.toNat len.toNat)).put 0 (.k 0),
+    cmpConds la lb k.toNat len.toNat)
+
+/-- `sol_log_` of a constant slice whose bytes are known: valid UTF-8, nothing written. -/
+def sysLog (cx : Ctx) (σ σ1 : St) : Except String St := do
+  let .k ptr := σ.reg 1 | throw "symbolic log pointer"
+  let .k len := σ.reg 2 | throw "symbolic log length"
+  let some (r, o) := readRegion cx ptr len | throw "log fault"
+  let bytes ← knownBytes cx σ r o len.toNat
+  unless len ≠ 0 && isValidUtf8Slice ⟨bytes.toArray⟩ 0 len.toNat do throw "invalid log"
+  return { σ1 with used := σ1.used + (logCost len).toNat }.put 0 (.k 0)
+
+/-- One syscall: the rule of its key, when the context lists the key. -/
+def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
+    Except String (St × List Cond) :=
+  if h ∉ cx.keys then .error s!"syscall {h} outside the context's keys" else
+  if h = SYS_SOL_MEMCPY then (sysCopy cx σ σ1 false).map (·, [])
+  else if h = SYS_SOL_MEMMOVE then (sysCopy cx σ σ1 true).map (·, [])
+  else if h = SYS_SOL_MEMSET then (sysSet cx σ σ1).map (·, [])
+  else if h = SYS_SOL_MEMCMP then sysCmp cx oracle σ σ1
+  else if h = SYS_SOL_LOG then (sysLog cx σ σ1).map (·, [])
+  else .error s!"unsupported syscall {h}"
+
 inductive Out where
   | next (σ : St)
   | exit (σ : St)
@@ -584,26 +703,18 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
     let r10 ← mkAlu cx.ver false false .add (σ.reg 10) (.k (callFrameBump cx.ver cx.cfg))
     .ok (.next { σ1.put 10 r10 with frames := σ.frames.push fr, pc := tgt }, hints, [])
   | .callSyscall h =>
-    if h = SYS_SOL_MEMCPY then
-      let .k dst := σ.reg 1 | throw "symbolic memcpy destination"
-      let .k src := σ.reg 2 | throw "symbolic memcpy source"
-      let .k len := σ.reg 3 | throw "symbolic memcpy length"
-      let σ2 := { σ1 with used := σ1.used + (memOpCuCost len).toNat }
-      if len = 0 then next (σ2.put 0 (.k 0)) else
-      if absDiffU64 dst src < len then throw "overlapping memcpy" else
-      let some (sr, so) := readRegion cx src len | throw "memcpy source fault"
-      let some (dr, dO) := writeRegion cx dst len | throw "memcpy destination fault"
-      let σ3 ← copyBytes cx σ sr so dr dO len.toNat σ2
-      next (σ3.put 0 (.k 0))
-    else if h = SYS_SOL_LOG then
-      let .k ptr := σ.reg 1 | throw "symbolic log pointer"
-      let .k len := σ.reg 2 | throw "symbolic log length"
-      let some (r, o) := readRegion cx ptr len | throw "log fault"
-      let bytes ← knownBytes cx σ r o len.toNat
-      unless len ≠ 0 && isValidUtf8Slice ⟨bytes.toArray⟩ 0 len.toNat do throw "invalid log"
-      next ({ σ1 with used := σ1.used + (logCost len).toNat }.put 0 (.k 0))
-    else throw s!"unsupported syscall {h}"
-  | .callReg _ => throw "indirect call"
+    let (σ2, cs) ← sysStep cx oracle σ σ1 h
+    .ok (.next { σ2 with pc := σ.pc + i.slots }, hints, cs)
+  | .callReg r =>
+    unless regOk r do throw "register"
+    let (v, gs, cs) ← addrOf oracle σ (σ.reg r)
+    unless v ≥ cx.cfg.textVaddr do throw s!"indirect call below the text at {σ.pc}"
+    let tgt := (v - cx.cfg.textVaddr).toNat / 8
+    let some _ := cx.code.fetch tgt | throw s!"uncertified indirect call target {tgt}"
+    unless σ.frames.size + 1 < cx.cfg.maxCallDepth do throw "call depth"
+    let fr : Frame := ⟨σ.reg 6, σ.reg 7, σ.reg 8, σ.reg 9, σ.reg 10, σ.pc + 1⟩
+    let r10 ← mkAlu cx.ver false false .add (σ.reg 10) (.k (callFrameBump cx.ver cx.cfg))
+    .ok (.next { σ1.put 10 r10 with frames := σ.frames.push fr, pc := tgt, guesses := gs.1, guessed := gs.2 }, hints, cs)
   | .exit =>
     match σ.frames.back? with
     | none => .ok (.exit σ1, hints, [])

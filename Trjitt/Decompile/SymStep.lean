@@ -1088,23 +1088,65 @@ theorem copyBytes_spec (cx : Ctx) (src : St) (sr : Rgn) (so : Nat) (dr : Rgn) (d
           · rw [ite_eq_right (by change ¬(dO + n ≤ j ∧ j < dO + n + 1); omega)]
             exact e8 j h1 (by omega)
 
-/-- What the symbolic executor assumes of the logging and copying
-syscalls: whenever the reference preconditions hold (enough compute units,
-readable source, writable nonoverlapping destination, valid UTF-8), the
-callee continues and meets its contract. `sys_ok_builtin` shows this for
-`solanaBuiltinSyscallHandler`. -/
-structure SysOk (cfg : AgaveConfig) (sys : SyscallHandler) : Prop where
-  memcpy : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
+/-- `sol_memcmp_`'s result without the alignment check (`Contract.CmpOk` with it): register 0
+cleared, the units charged, and the four bytes at register 4 the little-endian first signed byte
+difference of the two slices. -/
+def CmpRes (cfg : AgaveConfig) (s t : VmState) : Prop :=
+  t = { s with regs := s.regs.set! 0 0, cu := t.cu, mem := t.mem } ∧
+    t.cu.toInt = s.cu.toInt - (Contract.memCost s).toNat ∧
+    ∃ b1 o1 b2 o2 rid off,
+      resolveReadSlice cfg s.mem (s.getReg 1) (s.getReg 3) = some (b1, o1) ∧
+      resolveReadSlice cfg s.mem (s.getReg 2) (s.getReg 3) = some (b2, o2) ∧
+      Contract.locate cfg s.mem (s.getReg 4) 4 = some (rid, off) ∧
+      ∀ j < 4, (getRegion t.mem rid).data.get! (off + j) =
+        (le32Bytes (compareBytesDiffAt b1 o1 b2 o2 (s.getReg 3).toNat).toUInt32).get! j
+
+/-- What the symbolic executor assumes of the handler on each syscall key in `keys` it has a
+rule for: whenever the reference preconditions hold (enough compute units, readable sources,
+a writable destination, nonoverlapping for `sol_memcpy_`, a stack or heap result at an aligned
+offset for `sol_memcmp_`, valid UTF-8 for `sol_log_`), the callee continues and meets its
+contract. A key outside `keys` asks nothing. `sys_ok_builtin_on` shows this for
+`solanaBuiltinSyscallHandler` and every `keys`. -/
+structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sys : SyscallHandler) : Prop where
+  memcpy : SYS_SOL_MEMCPY ∈ keys → ∀ t : VmState, Contract.Clean t →
+    ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
     (t.getReg 3 ≠ 0 → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2) ∧
       (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
       ∃ rid off, Contract.locate cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
         Contract.writable t.mem rid = true) →
     ∃ t', sys SYS_SOL_MEMCPY t = .cont t' ∧ Contract.CopyOk cfg t t' ∧
       Contract.Within (Contract.writes cfg t (t.getReg 1) (t.getReg 3)) t t'
-  log : ∀ t : VmState, Contract.Clean t → ((Contract.logCost t).toNat : Int) ≤ t.cu.toInt →
+  memmove : SYS_SOL_MEMMOVE ∈ keys → ∀ t : VmState, Contract.Clean t →
+    ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
+    (t.getReg 3 ≠ 0 →
+      (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
+      ∃ rid off, Contract.locate cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+        Contract.writable t.mem rid = true) →
+    ∃ t', sys SYS_SOL_MEMMOVE t = .cont t' ∧ Contract.MoveOk cfg t t' ∧
+      Contract.Within (Contract.writes cfg t (t.getReg 1) (t.getReg 3)) t t'
+  memset : SYS_SOL_MEMSET ∈ keys → ∀ t : VmState, Contract.Clean t →
+    ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
+    (t.getReg 3 ≠ 0 →
+      ∃ rid off, Contract.locate cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+        Contract.writable t.mem rid = true) →
+    ∃ t', sys SYS_SOL_MEMSET t = .cont t' ∧ Contract.SetOk cfg t t' ∧
+      Contract.Within (Contract.writes cfg t (t.getReg 1) (t.getReg 3)) t t'
+  memcmp : SYS_SOL_MEMCMP ∈ keys → ∀ t : VmState, Contract.Clean t →
+    ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt → t.getReg 3 ≠ 0 →
+    (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 1) (t.getReg 3) = some (buf, o)) →
+    (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) →
+    (∃ rid off, Contract.locate cfg t.mem (t.getReg 4) 4 = some (rid, off) ∧
+      Contract.writable t.mem rid = true ∧ rid ≠ .input ∧ off % 4 = 0) →
+    ∃ t', sys SYS_SOL_MEMCMP t = .cont t' ∧ CmpRes cfg t t' ∧
+      Contract.Within (Contract.writes cfg t (t.getReg 4) 4) t t'
+  log : SYS_SOL_LOG ∈ keys → ∀ t : VmState, Contract.Clean t →
+    ((Contract.logCost t).toNat : Int) ≤ t.cu.toInt →
     (∃ buf off, resolveReadSlice cfg t.mem (t.getReg 1) (t.getReg 2) = some (buf, off) ∧
       isValidUtf8Slice buf off (t.getReg 2).toNat = true) →
     ∃ t', sys SYS_SOL_LOG t = .cont t' ∧ Contract.LogOk cfg t t'
+
+/-- The handler meets every rule the executor has (`allKeys`). -/
+abbrev SysOk (cfg : AgaveConfig) (sys : SyscallHandler) : Prop := SysOkOn allKeys cfg sys
 
 /-! ## Region-generic facts for syscalls -/
 
@@ -1226,6 +1268,185 @@ theorem invoke_cont {sys : SyscallHandler} {h : UInt32} {s t' : VmState}
     (hc : sys h (Contract.args s) = .cont t') : Contract.invoke sys h s = .cont t' := by
   unfold Contract.invoke
   rw [show ({ s with pc := s.pc + 1, cu := s.cu - 1 } : VmState) = Contract.args s from rfl, hc]
+
+
+/-! ## Bytes the syscall rules read and write -/
+
+theorem nat_and255 (n : Nat) : n &&& 255 = n % 256 := Nat.and_two_pow_sub_one_eq_mod n 8
+
+theorem and255 (x : UInt64) : x &&& 255 = x.toUInt8.toUInt64 := by
+  apply UInt64.toNat_inj.mp
+  simp [UInt64.toNat_and, nat_and255]
+
+/-- A byte selected at position zero is the value's low byte. -/
+theorem bsel0_eval (ρ : Env) (e : E) : (mkBsel 0 e).eval ρ = (e.eval ρ).toUInt8.toUInt64 := by
+  rw [mkBsel_eval]
+  simp only [E.eval]
+  rw [show ((8 * 0 : Nat).toUInt64) = 0 from rfl, UInt64.shiftRight_zero, and255]
+
+/-- The four bytes `sol_memcmp_` writes for a byte difference are the low bytes of the 64-bit
+difference. -/
+theorem le32_sel (a b : UInt8) (i : Nat) (hi : i < 4) :
+    selByte (a.toUInt64 - b.toUInt64) i =
+      (le32Bytes (Int32.ofUInt32 (a.toUInt32 - b.toUInt32)).toUInt32).get! i := by
+  have ha := a.toNat_lt
+  have hb := b.toNat_lt
+  have h4 : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+  rcases h4 with rfl | rfl | rfl | rfl <;>
+  · simp [selByte, le32Bytes, ByteArray.get!]
+    apply UInt8.toNat_inj.mp
+    simp [UInt8.toNat_and, UInt64.toNat_sub, UInt32.toNat_sub, UInt8.toNat_sub,
+      UInt64.toNat_shiftRight, UInt32.toNat_shiftRight, Nat.shiftRight_eq_div_pow, nat_and255]
+    try omega
+
+/-- The comparison loop of `sol_memcmp_`, given where the first difference is. -/
+theorem cmp_go (s1 s2 : ByteArray) : ∀ (k i1 i2 n : Nat), k ≤ n →
+    (∀ i, i < k → s1.get! (i1 + i) = s2.get! (i2 + i)) →
+    (k < n → s1.get! (i1 + k) ≠ s2.get! (i2 + k)) →
+    compareBytesDiffAt.go s1 s2 i1 i2 n =
+      if k < n then Int32.ofUInt32 ((s1.get! (i1 + k)).toUInt32 - (s2.get! (i2 + k)).toUInt32)
+      else 0 := by
+  intro k
+  induction k with
+  | zero =>
+    intro i1 i2 n _ _ hd
+    cases n with
+    | zero => rfl
+    | succ m =>
+      have := hd (by omega)
+      simp only [Nat.add_zero] at this
+      simp [compareBytesDiffAt.go, this]
+  | succ k ih =>
+    intro i1 i2 n hk he hd
+    cases n with
+    | zero => omega
+    | succ m =>
+      have h0 := he 0 (by omega)
+      simp only [Nat.add_zero] at h0
+      have := ih (i1 + 1) (i2 + 1) m (by omega)
+        (fun i hi => by rw [Nat.add_assoc, Nat.add_assoc, Nat.add_comm 1 i]; exact he (i + 1) (by omega))
+        (fun h => by rw [Nat.add_assoc, Nat.add_assoc, Nat.add_comm 1 k]; exact hd (by omega))
+      simp only [compareBytesDiffAt.go, h0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      rw [this, Nat.add_assoc, Nat.add_assoc, Nat.add_comm 1 k]
+      by_cases h : k < m
+      · rw [ite_eq_left h, ite_eq_left (by omega)]
+      · rw [ite_eq_right h, ite_eq_right (by omega)]
+
+@[simp] theorem St.write_regs (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) :
+    (σ.write r o w v).regs = σ.regs := by cases r <;> rfl
+@[simp] theorem St.write_pc (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) :
+    (σ.write r o w v).pc = σ.pc := by cases r <;> rfl
+@[simp] theorem St.write_frames (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) :
+    (σ.write r o w v).frames = σ.frames := by cases r <;> rfl
+
+theorem setBytes_spec (cx : Ctx) {dr : Rgn} (hdr : dr ≠ .rodata) (dO : Nat) (e : E) :
+    ∀ n σ, (setBytes dr dO e n σ).regs = σ.regs ∧ (setBytes dr dO e n σ).pc = σ.pc ∧
+      (setBytes dr dO e n σ).frames = σ.frames ∧ (setBytes dr dO e n σ).used = σ.used ∧
+      (∀ r, r ≠ dr → ∀ j, (setBytes dr dO e n σ).cell cx r j = σ.cell cx r j) ∧
+      (∀ j, ¬(dO ≤ j ∧ j < dO + n) → (setBytes dr dO e n σ).cell cx dr j = σ.cell cx dr j) ∧
+      (∀ j, dO ≤ j → j < dO + n → (setBytes dr dO e n σ).cell cx dr j = mkBsel 0 e) := by
+  intro n
+  induction n with
+  | zero =>
+    intro σ
+    exact ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl, fun _ _ => rfl,
+      fun j h1 h2 => absurd h2 (by omega)⟩
+  | succ n ih =>
+    intro σ
+    obtain ⟨e1, e2, e3, e4, e6, e7, e8⟩ := ih σ
+    simp only [setBytes]
+    refine ⟨by rw [St.write_regs, e1], by rw [St.write_pc, e2], by rw [St.write_frames, e3],
+      by rw [St.write_used, e4], ?_, ?_, ?_⟩
+    · intro r hr j
+      rw [cell_write_other _ _ hr, e6 r hr j]
+    · intro j hj
+      rw [cell_write_same _ _ _ hdr]
+      rw [ite_eq_right (by change ¬(dO + n ≤ j ∧ j < dO + n + 1); omega)]
+      exact e7 j (by omega)
+    · intro j h1 h2
+      rw [cell_write_same _ _ _ hdr]
+      by_cases hin : dO + n ≤ j
+      · have : j = dO + n := by change j < dO + n + 1 at h2; omega
+        subst this
+        rw [ite_eq_left (by change dO + n ≤ dO + n ∧ dO + n < dO + n + 1; omega), Nat.sub_self]
+      · rw [ite_eq_right (by change ¬(dO + n ≤ j ∧ j < dO + n + 1); omega)]
+        exact e8 j h1 (by omega)
+
+theorem symBytes_spec (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) :
+    ∀ n l, symBytes cx σ r o n = .ok l →
+      l.length = n ∧ ∀ i, i < n → σ.byte cx r (o + i) = .ok (l.getD i (.k 0)) := by
+  intro n
+  induction n with
+  | zero => intro l h; cases h; exact ⟨rfl, fun i hi => absurd hi (by omega)⟩
+  | succ n ih =>
+    intro l h
+    simp only [symBytes, bind, Except.bind, pure, Except.pure] at h
+    split at h
+    · cases h
+    · rename_i rest hrest
+      obtain ⟨hlen, hall⟩ := ih rest hrest
+      split at h
+      · cases h
+      · rename_i e he
+        cases h
+        refine ⟨by simp [hlen], fun i hi => ?_⟩
+        by_cases hin : i < n
+        · rw [hall i hin, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+            List.getElem?_append_left (by omega)]
+        · have : i = n := by omega
+          subst this
+          rw [he, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), hlen,
+            Nat.sub_self]
+          rfl
+
+/-- The relation after a callee that writes at most the located span `[dO, dO + len)` of the
+flat region `dr` (`Within`), when the new symbolic state changes no other cell and the span's
+bytes are its cells. -/
+theorem Rel.afterWrite {cx : Ctx} {ρ : Env} {c0 : Int} {σ σ' : St} {s t' : VmState}
+    (hR : Rel cx ρ c0 σ s) {dst len : UInt64} {dr : Rgn} {dO : Nat} (hdr : dr.flat = true)
+    (hwith : Contract.Within (Contract.writes cx.cfg (Contract.args s) dst len) (Contract.args s) t')
+    (hloc : len ≠ 0 → Contract.locate cx.cfg s.mem dst len = some (dr.id, dO))
+    (hregs : σ'.regs = σ.regs) (hframes : σ'.frames = σ.frames) (hpc : σ'.pc = σ.pc + 1)
+    (hcu : t'.cu.toInt = c0 - σ'.used)
+    (hother : ∀ r, r ≠ dr → ∀ j, σ'.cell cx r j = σ.cell cx r j)
+    (hout : ∀ j, ¬(dO ≤ j ∧ j < dO + len.toNat) → σ'.cell cx dr j = σ.cell cx dr j)
+    (hin : len ≠ 0 → ∀ j, dO ≤ j → j < dO + len.toNat →
+      (rgnData t'.mem dr).get! j = ((σ'.cell cx dr j).eval ρ).toUInt8) :
+    Rel cx ρ c0 σ' { Contract.args s with cu := t'.cu, mem := t'.mem } := by
+  refine Rel.ofRegions ?_ hR.nregs (by rw [hregs]; exact hR.nsym)
+    (by rw [hregs]; exact hR.regs) (by rw [hframes]; exact hR.nframes)
+    (by rw [hframes]; exact hR.frames) hcu (fun r hr => ?_) ?_
+    (by show t'.mem.extRegions.size = _; rw [hwith.ext]; exact hR.next)
+    (fun i hi => by
+      show XRegion ρ _ t'.mem.extRegions[i]! _
+      rw [hwith.ext]
+      exact (hR.ext i hi).congr (hother (.ext i) (fun h => by rw [← h] at hdr; cases hdr)))
+  · show s.pc + 1 = σ'.pc
+    rw [hpc, hR.pc]
+  · have hl := layout_rgn hwith.layout hr
+    refine (hR.region hr).carry hl.1 hl.2.1 hl.2.2 (fun j hj => ?_)
+    show (rgnOf t'.mem r).data.get! j = ((σ'.cell cx r j).eval ρ).toUInt8
+    by_cases hspan : len ≠ 0 ∧ r = dr ∧ dO ≤ j ∧ j < dO + len.toNat
+    · obtain ⟨hz, rfl, h1, h2⟩ := hspan
+      rw [rgnOf_data]
+      exact hin hz j h1 h2
+    · have hcell : σ'.cell cx r j = σ.cell cx r j := by
+        by_cases hrr : r = dr
+        · subst hrr
+          refine hout j (fun h => hspan ⟨fun hz => ?_, rfl, h⟩)
+          rw [hz] at h
+          simp at h
+          omega
+        · exact hother r hrr j
+      have hw : len = 0 ∨ ¬(r = dr ∧ dO ≤ j ∧ j < dO + len.toNat) := by
+        by_cases hz : len = 0
+        · exact Or.inl hz
+        · exact Or.inr (fun h => hspan ⟨hz, h⟩)
+      rw [rgnOf_data, within_frame hwith hloc hr j hw,
+        show rgnData (Contract.args s).mem r = rgnData s.mem r from rfl, ← rgnOf_data,
+        (hR.region hr).bytes j hj, hcell]
+  · rw [hwith.rodata]
+    exact hR.rodata
 
 section cases
 set_option linter.unusedVariables false
@@ -1681,6 +1902,7 @@ theorem step_callImm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c
 
 theorem step_callReg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    (hcs : ∀ x ∈ conds, x.holds ρ)
     {r : Reg} (hf : cx.code.fetch σ.pc = some (.callReg r)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   have hF := ha.code _ _ hf
@@ -1688,7 +1910,61 @@ theorem step_callReg (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c
   unfold step at hs
   rw [hf] at hs
   dsimp only at hs
-  cases hs
+  split at hs
+  · rename_i hr
+    cases hg : addrOf oracle σ (σ.reg r) with
+    | error _ => rw [hg] at hs; cases hs
+    | ok q =>
+      obtain ⟨v, gs, cs⟩ := q
+      rw [hg] at hs
+      simp only [bind, Except.bind] at hs
+      split at hs
+      · rename_i hge
+        split at hs
+        · rename_i i' hft
+          split at hs
+          · rename_i hdepth
+            cases hm : mkAlu cx.ver false false .add (σ.reg 10) (.k (callFrameBump cx.ver cx.cfg)) with
+            | error _ => rw [hm] at hs; cases hs
+            | ok r10 =>
+              rw [hm] at hs
+              cases hs
+              have hv' := addrOf_sound hg hcs
+              obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
+              have hval := mkAlu_sound ρ hv hm
+              have h10 : r10.eval ρ = (σ.reg 10).eval ρ + callFrameBump cx.ver cx.cfg := by
+                simp only [evalAlu, evalAlu64, E.eval, Bool.false_eq_true, ↓reduceIte] at hval
+                exact (Option.some.inj hval).symm
+              have hFt := ha.code _ _ hft
+              have hreg : ({ s with cu := s.cu - 1 } : VmState).getReg r = v := by
+                show s.getReg r = v
+                rw [hR.reg hr]; exact hv'
+              have c2 : ¬(s.frames.size + 1 ≥ p.cfg.maxCallDepth) := by
+                rw [← ha.cfg, hR.nframes]
+                simpa using hdepth
+              have c3 : ¬(v < p.cfg.textVaddr) := by
+                rw [← ha.cfg]; exact UInt64.not_lt.mpr hge
+              have c4 : ¬((v - p.cfg.textVaddr).toNat / 8 ≥ p.numSlots) := by
+                rw [← ha.cfg]; exact Nat.not_le.mpr hFt.1
+              rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
+              dsimp only
+              rw [ite_eq_right c2, hreg, ite_eq_right c3, ite_eq_right c4]
+              have hput := hT.put (d := 10) (by decide) r10
+              rw [h10, ← hR.reg (r := 10) (by decide), ha.ver, ha.cfg] at hput
+              have e : (v - p.cfg.textVaddr).toNat / 8 = (v - cx.cfg.textVaddr).toNat / 8 := by
+                rw [ha.cfg]
+              rw [e]
+              have hfr : FrameRel ρ ⟨σ.reg 6, σ.reg 7, σ.reg 8, σ.reg 9, σ.reg 10, σ.pc + 1⟩
+                  { savedR6 := s.getReg 6, savedR7 := s.getReg 7, savedR8 := s.getReg 8,
+                    savedR9 := s.getReg 9, savedR10 := s.getReg 10,
+                    returnPc := s.pc + (Insn.callReg r).slots } :=
+                ⟨hR.reg (by decide), hR.reg (by decide), hR.reg (by decide), hR.reg (by decide),
+                  hR.reg (by decide), by simp [hR.pc, Insn.slots]⟩
+              exact (hput.call hfr _).guess gs.1 gs.2
+          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
 
 theorem step_exit (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
@@ -1729,8 +2005,526 @@ theorem step_exit (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 �
     rw [← hrel.r6, ← hrel.r7, ← hrel.r8, ← hrel.r9, ← hrel.r10] at h10
     exact h10.ret hrel.ret
 
+theorem copyOk_move {cfg : AgaveConfig} {s t : VmState} (h : Contract.CopyOk cfg s t) :
+    Contract.MoveOk cfg s t :=
+  ⟨h.1, h.2.1, fun hz => (h.2.2 hz).2⟩
+
+/-- The copy rule (`sol_memcpy_`, `sol_memmove_`): the handler continues into a state related to
+the rule's result. `hsysk` is what `SysOkOn` asks of the handler on the key. -/
+theorem sysCopy_sound (hR : Rel cx ρ c0 σ s) {move : Bool} {key : UInt32} {σ2 : St}
+    (hs : sysCopy cx σ { σ with used := σ.used + 1, steps := σ.steps + 1 } move = .ok σ2)
+    (hb : σ2.used ≤ c0)
+    (hsysk : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
+      (t.getReg 3 ≠ 0 → (move = false → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2)) ∧
+        (∃ buf o, resolveReadSlice cx.cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
+        ∃ rid off, Contract.locate cx.cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+          Contract.writable t.mem rid = true) →
+      ∃ t', sys key t = .cont t' ∧ Contract.MoveOk cx.cfg t t' ∧
+        Contract.Within (Contract.writes cx.cfg t (t.getReg 1) (t.getReg 3)) t t') :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys key (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' := by
+  have r1 : (Contract.args s).getReg 1 = (σ.reg 1).eval ρ := hR.reg (by decide)
+  have r2 : (Contract.args s).getReg 2 = (σ.reg 2).eval ρ := hR.reg (by decide)
+  have r3 : (Contract.args s).getReg 3 = (σ.reg 3).eval ρ := hR.reg (by decide)
+  unfold sysCopy at hs
+  dsimp only at hs
+  split at hs
+  · rename_i dst hdst
+    split at hs
+    · rename_i src hsrc
+      split at hs
+      · rename_i len hlen
+        rw [hdst] at r1
+        rw [hsrc] at r2
+        rw [hlen] at r3
+        simp only [E.eval] at r1 r2 r3
+        split at hs
+        · rename_i hz
+          simp only [pure, Except.pure, Except.ok.injEq] at hs
+          subst hs
+          have hb' : σ.used + 1 + (memOpCuCost len).toNat ≤ c0 := by
+            simpa [St.put] using hb
+          obtain ⟨hpos, -⟩ := hR.tick (by omega)
+          have hcost : ((Contract.memCost (Contract.args s)).toNat : Int) ≤
+              (Contract.args s).cu.toInt := by
+            simp only [Contract.memCost, r3]
+            show _ ≤ (s.cu - 1).toInt
+            rw [cu_pred hpos, hR.cu]
+            omega
+          obtain ⟨t', hcall, hok, hwith⟩ :=
+            hsysk _ (Contract.args_cu hpos) hcost (fun hn => absurd (r3.trans hz) hn)
+          obtain ⟨heq, hcu, -⟩ := hok
+          refine ⟨hpos, t', hcall, ?_⟩
+          have hmid := Rel.afterWrite (σ' := { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1, pc := σ.pc + 1 }) (dr := .stack) (dO := 0) hR rfl hwith
+            (fun hn => absurd (r3.trans hz) hn) rfl rfl rfl
+            (by
+              rw [hcu]
+              simp only [Contract.memCost, r3]
+              show (s.cu - 1).toInt - _ = _
+              rw [cu_pred hpos, hR.cu]
+              push_cast
+              omega)
+            (fun _ _ _ => rfl) (fun _ _ => rfl) (fun hn => absurd (r3.trans hz) hn)
+          rw [heq]
+          exact hmid.put (d := 0) (by decide) (.k 0)
+        · rename_i hz
+          split at hs
+          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+          · rename_i hov
+            split at hs
+            · rename_i sr so hrd
+              split at hs
+              · rename_i dr dO hwr
+                cases hcp : copyBytes cx σ sr so dr dO len.toNat
+                    { σ with used := σ.used + 1 + (memOpCuCost len).toNat,
+                             steps := σ.steps + 1 } with
+                | error _ => rw [hcp] at hs; cases hs
+                | ok σ3 =>
+                  rw [hcp] at hs
+                  simp only [bind, Except.bind, pure, Except.pure, Except.ok.injEq] at hs
+                  subst hs
+                  obtain ⟨hres, hfitS⟩ := resolve_dispatch hR hrd hz
+                  obtain ⟨hdr, hloc, hwrt, hfitD⟩ := locate_dispatch hR hwr
+                  obtain ⟨e1, e2, e3, e4, e5, e6, e7, e8⟩ :=
+                    copyBytes_spec cx σ sr so dr dO hdr len.toNat _ σ3 hcp
+                  have hb' : σ.used + 1 + (memOpCuCost len).toNat ≤ c0 := by
+                    have := hb
+                    simp only [St.put] at this
+                    rw [e4] at this
+                    exact this
+                  obtain ⟨hpos, -⟩ := hR.tick (by omega)
+                  have hcost : ((Contract.memCost (Contract.args s)).toNat : Int) ≤
+                      (Contract.args s).cu.toInt := by
+                    simp only [Contract.memCost, r3]
+                    show _ ≤ (s.cu - 1).toInt
+                    rw [cu_pred hpos, hR.cu]
+                    omega
+                  have hpre : (Contract.args s).getReg 3 ≠ 0 →
+                      (move = false → (Contract.args s).getReg 3 ≤
+                        absDiffU64 ((Contract.args s).getReg 1) ((Contract.args s).getReg 2)) ∧
+                      (∃ buf o, resolveReadSlice cx.cfg (Contract.args s).mem
+                        ((Contract.args s).getReg 2) ((Contract.args s).getReg 3) = some (buf, o)) ∧
+                      ∃ rid off, Contract.locate cx.cfg (Contract.args s).mem
+                        ((Contract.args s).getReg 1) ((Contract.args s).getReg 3) = some (rid, off) ∧
+                        Contract.writable (Contract.args s).mem rid = true := by
+                    intro _
+                    rw [r1, r2, r3]
+                    refine ⟨fun hm => ?_, ⟨_, _, hres⟩, _, _, hloc, hwrt⟩
+                    subst hm
+                    simp only [Bool.not_false, Bool.true_and, decide_eq_true_eq] at hov
+                    exact UInt64.not_lt.mp hov
+                  obtain ⟨t', hcall, hok, hwith⟩ := hsysk _ (Contract.args_cu hpos) hcost hpre
+                  refine ⟨hpos, t', hcall, ?_⟩
+                  obtain ⟨heq, hcu, hcopy⟩ := hok
+                  obtain ⟨buf, o', rid, off, hres', hloc', hbytes⟩ := hcopy (by rw [r3]; exact hz)
+                  rw [r2, r3] at hres'
+                  rw [r1, r3] at hloc'
+                  rw [r3] at hbytes
+                  rw [show (Contract.args s).mem = s.mem from rfl, hres] at hres'
+                  rw [show (Contract.args s).mem = s.mem from rfl, hloc] at hloc'
+                  cases hres'
+                  cases hloc'
+                  have hfl := writeRegion_flat hwr
+                  have hmid := Rel.afterWrite (σ' := { σ3 with pc := σ.pc + 1 }) hR hfl hwith
+                    (fun _ => by rw [r1, r3]; exact hloc) (by rw [← e1]) (by rw [← e3]) rfl
+                    (by
+                      show t'.cu.toInt = _
+                      rw [hcu, e4]
+                      simp only [Contract.memCost, r3]
+                      show (s.cu - 1).toInt - _ = _
+                      rw [cu_pred hpos, hR.cu]
+                      push_cast
+                      omega)
+                    (fun r hr j => e6 r hr j) (fun j hj => by rw [r3] at hj; exact e7 j hj)
+                    (fun _ j h1 h2 => by
+                      rw [r3] at h2
+                      have hj' := hbytes (j - dO) (by omega)
+                      rw [getRegion_id _ _ hfl, show dO + (j - dO) = j by omega] at hj'
+                      obtain ⟨e, he, hcell⟩ := e8 j h1 h2
+                      show _ = ((σ3.cell cx dr j).eval ρ).toUInt8
+                      rw [hj', byte_agree hR he (by omega), hcell, mkBsel0_byte])
+                  rw [heq]
+                  exact hmid.put (d := 0) (by decide) (.k 0)
+              · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+            · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+/-- The fill rule (`sol_memset_`): the handler continues into a state related to the rule's
+result. `hsysk` is what `SysOkOn` asks of the handler on the key. -/
+theorem sysSet_sound (hR : Rel cx ρ c0 σ s) {σ2 : St}
+    (hs : sysSet cx σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok σ2)
+    (hb : σ2.used ≤ c0)
+    (hsysk : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
+      (t.getReg 3 ≠ 0 →
+        ∃ rid off, Contract.locate cx.cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+          Contract.writable t.mem rid = true) →
+      ∃ t', sys SYS_SOL_MEMSET t = .cont t' ∧ Contract.SetOk cx.cfg t t' ∧
+        Contract.Within (Contract.writes cx.cfg t (t.getReg 1) (t.getReg 3)) t t') :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_MEMSET (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' := by
+  have r1 : (Contract.args s).getReg 1 = (σ.reg 1).eval ρ := hR.reg (by decide)
+  have r2 : (Contract.args s).getReg 2 = (σ.reg 2).eval ρ := hR.reg (by decide)
+  have r3 : (Contract.args s).getReg 3 = (σ.reg 3).eval ρ := hR.reg (by decide)
+  unfold sysSet at hs
+  dsimp only at hs
+  split at hs
+  · rename_i dst hdst
+    split at hs
+    · rename_i len hlen
+      rw [hdst] at r1
+      rw [hlen] at r3
+      simp only [E.eval] at r1 r3
+      have hb' : σ.used + 1 + (memOpCuCost len).toNat ≤ c0 := by
+        split at hs
+        · simp only [pure, Except.pure, Except.ok.injEq] at hs
+          subst hs
+          simpa [St.put] using hb
+        · split at hs
+          · simp only [pure, Except.pure, Except.ok.injEq] at hs
+            subst hs
+            rename_i dr dO hwr
+            have := hb
+            simp only [St.put] at this
+            rw [(setBytes_spec cx (locate_dispatch hR hwr).1 dO (σ.reg 2) len.toNat _).2.2.2.1] at this
+            exact this
+          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+      obtain ⟨hpos, -⟩ := hR.tick (by omega)
+      have hcost : ((Contract.memCost (Contract.args s)).toNat : Int) ≤
+          (Contract.args s).cu.toInt := by
+        simp only [Contract.memCost, r3]
+        show _ ≤ (s.cu - 1).toInt
+        rw [cu_pred hpos, hR.cu]
+        omega
+      have hcu' : ∀ t' : VmState, t'.cu.toInt = (Contract.args s).cu.toInt -
+          (Contract.memCost (Contract.args s)).toNat →
+          t'.cu.toInt = c0 - (σ.used + 1 + (memOpCuCost len).toNat : Nat) := by
+        intro t' h
+        rw [h]
+        simp only [Contract.memCost, r3]
+        show (s.cu - 1).toInt - _ = _
+        rw [cu_pred hpos, hR.cu]
+        push_cast
+        omega
+      split at hs
+      · rename_i hz
+        simp only [pure, Except.pure, Except.ok.injEq] at hs
+        subst hs
+        obtain ⟨t', hcall, hok, hwith⟩ :=
+          hsysk _ (Contract.args_cu hpos) hcost (fun hn => absurd (r3.trans hz) hn)
+        obtain ⟨heq, hcu, -⟩ := hok
+        refine ⟨hpos, t', hcall, ?_⟩
+        have hmid := Rel.afterWrite (σ' := { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1, pc := σ.pc + 1 }) (dr := .stack) (dO := 0) hR rfl hwith
+          (fun hn => absurd (r3.trans hz) hn) rfl rfl rfl (hcu' t' hcu)
+          (fun _ _ _ => rfl) (fun _ _ => rfl) (fun hn => absurd (r3.trans hz) hn)
+        rw [heq]
+        exact hmid.put (d := 0) (by decide) (.k 0)
+      · rename_i hz
+        split at hs
+        · rename_i dr dO hwr
+          simp only [pure, Except.pure, Except.ok.injEq] at hs
+          subst hs
+          obtain ⟨hdr, hloc, hwrt, hfitD⟩ := locate_dispatch hR hwr
+          obtain ⟨e1, e2, e3, e4, e6, e7, e8⟩ := setBytes_spec cx hdr dO (σ.reg 2) len.toNat
+            { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1 }
+          obtain ⟨t', hcall, hok, hwith⟩ := hsysk _ (Contract.args_cu hpos) hcost
+            (fun _ => ⟨_, _, by rw [r1, r3]; exact hloc, hwrt⟩)
+          refine ⟨hpos, t', hcall, ?_⟩
+          obtain ⟨heq, hcu, hset⟩ := hok
+          obtain ⟨rid, off, hloc', hbytes⟩ := hset (by rw [r3]; exact hz)
+          rw [r1, r3] at hloc'
+          rw [show (Contract.args s).mem = s.mem from rfl, hloc] at hloc'
+          cases hloc'
+          rw [r3] at hbytes
+          have hfl := writeRegion_flat hwr
+          generalize setBytes dr dO (σ.reg 2) len.toNat { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1 } = τ at e1 e2 e3 e4 e6 e7 e8 ⊢
+          have hmid := Rel.afterWrite (σ' := { τ with pc := σ.pc + 1 })
+            hR hfl hwith (fun _ => by rw [r1, r3]; exact hloc) e1 e3 rfl
+            (by show t'.cu.toInt = _; rw [e4]; exact hcu' t' hcu)
+            (fun r hr j => e6 r hr j) (fun j hj => by rw [r3] at hj; exact e7 j hj)
+            (fun _ j h1 h2 => by
+              rw [r3] at h2
+              have hj' := hbytes (j - dO) (by omega)
+              rw [getRegion_id _ _ hfl, show dO + (j - dO) = j by omega] at hj'
+              show _ = ((τ.cell cx dr j).eval ρ).toUInt8
+              rw [hj', e8 j h1 h2, mkBsel0_byte, ← r2])
+          rw [heq]
+          exact hmid.put (d := 0) (by decide) (.k 0)
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+/-- The log rule (`sol_log_`): the handler continues into a state related to the rule's result.
+`hsysk` is what `SysOkOn` asks of the handler on the key. -/
+theorem sysLog_sound (hR : Rel cx ρ c0 σ s) {σ2 : St}
+    (hs : sysLog cx σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok σ2)
+    (hb : σ2.used ≤ c0)
+    (hsysk : ∀ t : VmState, Contract.Clean t → ((Contract.logCost t).toNat : Int) ≤ t.cu.toInt →
+      (∃ buf off, resolveReadSlice cx.cfg t.mem (t.getReg 1) (t.getReg 2) = some (buf, off) ∧
+        isValidUtf8Slice buf off (t.getReg 2).toNat = true) →
+      ∃ t', sys SYS_SOL_LOG t = .cont t' ∧ Contract.LogOk cx.cfg t t') :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_LOG (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' := by
+  have r1 : (Contract.args s).getReg 1 = (σ.reg 1).eval ρ := hR.reg (by decide)
+  have r2 : (Contract.args s).getReg 2 = (σ.reg 2).eval ρ := hR.reg (by decide)
+  unfold sysLog at hs
+  dsimp only at hs
+  split at hs
+  · rename_i ptr hptr
+    split at hs
+    · rename_i len hlen
+      rw [hptr] at r1
+      rw [hlen] at r2
+      simp only [E.eval] at r1 r2
+      split at hs
+      · rename_i r o' hrd
+        cases hk : knownBytes cx σ r o' len.toNat with
+        | error _ => rw [hk] at hs; cases hs
+        | ok bytes =>
+          rw [hk] at hs
+          simp only [bind, Except.bind] at hs
+          split at hs
+          · rename_i hcond
+            simp only [pure, Except.pure, Except.ok.injEq] at hs
+            subst hs
+            rw [Bool.and_eq_true, decide_eq_true_eq] at hcond
+            obtain ⟨hz, hval⟩ := hcond
+            obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
+            obtain ⟨hblen, hall⟩ := knownBytes_spec cx σ r o' len.toNat bytes hk
+            have hvalid : isValidUtf8Slice (rgnData s.mem r) o' len.toNat = true := by
+              rw [utf8_congr (buf' := ⟨bytes.toArray⟩) (off' := 0) (fun i hi => ?_)]
+              · exact hval
+              · obtain ⟨v, hv', hbv⟩ := hall i hi
+                rw [byte_agree hR hv' (by omega)]
+                simp [E.eval, ByteArray.get!, hbv]
+            have hb' : σ.used + 1 + (logCost len).toNat ≤ c0 := by
+              simpa [Out.st, St.put] using hb
+            obtain ⟨hpos, -⟩ := hR.tick (by omega)
+            have hcost : ((Contract.logCost (Contract.args s)).toNat : Int) ≤
+                (Contract.args s).cu.toInt := by
+              simp only [Contract.logCost, r2]
+              show _ ≤ (s.cu - 1).toInt
+              rw [cu_pred hpos, hR.cu]
+              have : (if len ≥ 100 then len else 100) = logCost len := rfl
+              rw [this]
+              omega
+            obtain ⟨t', hcall, hok⟩ := hsysk _ (Contract.args_cu hpos) hcost
+              ⟨_, _, by rw [r1, r2]; exact hres, by rw [r2]; exact hvalid⟩
+            refine ⟨hpos, t', hcall, ?_⟩
+            obtain ⟨heq, hcu, -⟩ := hok
+            have hmid : Rel cx ρ c0
+                { σ with used := σ.used + 1 + (logCost len).toNat, steps := σ.steps + 1,
+                         pc := σ.pc + 1 }
+                { Contract.args s with cu := t'.cu } := by
+              refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
+                (fun r hr => hR.region hr) hR.rodata hR.next (fun i hi => hR.ext i hi)
+              · show s.pc + 1 = σ.pc + 1
+                rw [hR.pc]
+              · show t'.cu.toInt = _
+                rw [hcu]
+                simp only [Contract.logCost, r2]
+                show (s.cu - 1).toInt - _ = _
+                rw [cu_pred hpos, hR.cu]
+                have : (if len ≥ 100 then len else 100) = logCost len := rfl
+                rw [this]
+                push_cast
+                omega
+            rw [heq]
+            exact hmid.put (d := 0) (by decide) (.k 0)
+          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
+theorem le32_zero (i : Nat) (hi : i < 4) : (le32Bytes (0 : Int32).toUInt32).get! i = selByte 0 i := by
+  have h4 : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+  rcases h4 with rfl | rfl | rfl | rfl <;> rfl
+
+theorem toUInt64_inj8 {a b : UInt8} (h : a.toUInt64 = b.toUInt64) : a = b := by
+  apply UInt8.toNat_inj.mp
+  have := congrArg UInt64.toNat h
+  simpa using this
+
+/-- The comparison rule (`sol_memcmp_`): when the conditions it records hold, the handler
+continues into a state related to the rule's result. `hsysk` is what `SysOkOn` asks of the
+handler on the key. -/
+theorem sysCmp_sound (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
+    (hs : sysCmp cx oracle σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok (σ2, cs))
+    (hb : σ2.used ≤ c0) (hc : ∀ x ∈ cs, x.holds ρ)
+    (hsysk : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
+      t.getReg 3 ≠ 0 →
+      (∃ buf o, resolveReadSlice cx.cfg t.mem (t.getReg 1) (t.getReg 3) = some (buf, o)) →
+      (∃ buf o, resolveReadSlice cx.cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) →
+      (∃ rid off, Contract.locate cx.cfg t.mem (t.getReg 4) 4 = some (rid, off) ∧
+        Contract.writable t.mem rid = true ∧ rid ≠ .input ∧ off % 4 = 0) →
+      ∃ t', sys SYS_SOL_MEMCMP t = .cont t' ∧ CmpRes cx.cfg t t' ∧
+        Contract.Within (Contract.writes cx.cfg t (t.getReg 4) 4) t t') :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_MEMCMP (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' := by
+  have r1 : (Contract.args s).getReg 1 = (σ.reg 1).eval ρ := hR.reg (by decide)
+  have r2 : (Contract.args s).getReg 2 = (σ.reg 2).eval ρ := hR.reg (by decide)
+  have r3 : (Contract.args s).getReg 3 = (σ.reg 3).eval ρ := hR.reg (by decide)
+  have r4 : (Contract.args s).getReg 4 = (σ.reg 4).eval ρ := hR.reg (by decide)
+  have h4 : (4 : UInt64).toNat = 4 := rfl
+  unfold sysCmp at hs
+  dsimp only at hs
+  split at hs
+  · rename_i a ha
+    split at hs
+    · rename_i b hb2
+      split at hs
+      · rename_i len hlen
+        split at hs
+        · rename_i out hout
+          rw [ha] at r1
+          rw [hb2] at r2
+          rw [hlen] at r3
+          rw [hout] at r4
+          simp only [E.eval] at r1 r2 r3 r4
+          split at hs
+          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+          · rename_i hz
+            split at hs
+            · rename_i s1 o1 hrd1
+              split at hs
+              · rename_i s2 o2 hrd2
+                split at hs
+                · rename_i dr dO hwr
+                  split at hs
+                  · rename_i hpl
+                    cases hla : symBytes cx σ s1 o1 len.toNat with
+                    | error _ => rw [hla] at hs; cases hs
+                    | ok la =>
+                    rw [hla] at hs
+                    simp only [bind, Except.bind] at hs
+                    cases hlb : symBytes cx σ s2 o2 len.toNat with
+                    | error _ => rw [hlb] at hs; cases hs
+                    | ok lb =>
+                    rw [hlb] at hs
+                    simp only [bind, Except.bind] at hs
+                    split at hs
+                    · cases hs
+                    rename_i q _
+                    obtain ⟨k, gs, gd⟩ := q
+                    dsimp only at hs
+                    split at hs
+                    · rename_i hk
+                      simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hs
+                      obtain ⟨rfl, rfl⟩ := hs
+                      obtain ⟨hres1, hfit1⟩ := resolve_dispatch hR hrd1 hz
+                      obtain ⟨hres2, hfit2⟩ := resolve_dispatch hR hrd2 hz
+                      obtain ⟨hdr, hloc, hwrt, hfitD⟩ := locate_dispatch hR hwr
+                      rw [h4] at hfitD
+                      have hfl := writeRegion_flat hwr
+                      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hpl
+                      obtain ⟨hsh, hal⟩ := hpl
+                      obtain ⟨hla1, hla2⟩ := symBytes_spec cx σ s1 o1 _ la hla
+                      obtain ⟨hlb1, hlb2⟩ := symBytes_spec cx σ s2 o2 _ lb hlb
+                      have hb' : σ.used + 1 + (memOpCuCost len).toNat ≤ c0 := by
+                        simpa [St.put, St.write_used] using hb
+                      obtain ⟨hpos, -⟩ := hR.tick (by omega)
+                      have hcost : ((Contract.memCost (Contract.args s)).toNat : Int) ≤
+                          (Contract.args s).cu.toInt := by
+                        simp only [Contract.memCost, r3]
+                        show _ ≤ (s.cu - 1).toInt
+                        rw [cu_pred hpos, hR.cu]
+                        omega
+                      have hrid : dr.id ≠ .input := by
+                        rcases hsh with rfl | rfl <;> decide
+                      obtain ⟨t', hcall, ⟨heq, hcu, b1, o1', b2, o2', rid, off, hr1', hr2', hl', hbytes⟩,
+                          hwith⟩ :=
+                        hsysk _ (Contract.args_cu hpos) hcost (by rw [r3]; exact hz)
+                          ⟨_, _, by rw [r1, r3]; exact hres1⟩ ⟨_, _, by rw [r2, r3]; exact hres2⟩
+                          ⟨_, _, by rw [r4]; exact hloc, hwrt, hrid, hal⟩
+                      refine ⟨hpos, t', hcall, ?_⟩
+                      rw [r1, r3, show (Contract.args s).mem = s.mem from rfl, hres1] at hr1'
+                      rw [r2, r3, show (Contract.args s).mem = s.mem from rfl, hres2] at hr2'
+                      rw [r4, show (Contract.args s).mem = s.mem from rfl, hloc] at hl'
+                      cases hr1'
+                      cases hr2'
+                      cases hl'
+                      rw [r3] at hbytes
+                      have hA : ∀ i, i < len.toNat → (rgnData s.mem s1).get! (o1 + i) =
+                          ((la.getD i (.k 0)).eval ρ).toUInt8 :=
+                        fun i hi => byte_agree hR (hla2 i hi) (by omega)
+                      have hB : ∀ i, i < len.toNat → (rgnData s.mem s2).get! (o2 + i) =
+                          ((lb.getD i (.k 0)).eval ρ).toUInt8 :=
+                        fun i hi => byte_agree hR (hlb2 i hi) (by omega)
+                      have heqs : ∀ i, i < k.toNat →
+                          (rgnData s.mem s1).get! (o1 + i) = (rgnData s.mem s2).get! (o2 + i) := by
+                        intro i hi
+                        have := hc _ (List.mem_append_left _ (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩))
+                        simp only [Cond.holds, evalJcc, evalJcc64, Bool.false_eq_true, ↓reduceIte,
+                          beq_iff_eq, bsel0_eval] at this
+                        rw [hA i (by omega), hB i (by omega)]
+                        exact toUInt64_inj8 (by simpa using this)
+                      have hne : k.toNat < len.toNat →
+                          (rgnData s.mem s1).get! (o1 + k.toNat) ≠ (rgnData s.mem s2).get! (o2 + k.toNat) := by
+                        intro hkn heq'
+                        have := hc (Cond.jcc false .eq (mkBsel 0 (la.getD k.toNat (.k 0)))
+                          (mkBsel 0 (lb.getD k.toNat (.k 0))) false)
+                          (List.mem_append_right _ (by rw [ite_eq_left hkn]; exact List.mem_singleton_self _))
+                        simp only [Cond.holds, evalJcc, evalJcc64, Bool.false_eq_true, ↓reduceIte,
+                          beq_iff_eq, bsel0_eval] at this
+                        rw [hA _ hkn, hB _ hkn] at heq'
+                        rw [heq'] at this
+                        simp at this
+                      have hcmp := cmp_go (rgnData s.mem s1) (rgnData s.mem s2) k.toNat o1 o2 len.toNat
+                        hk heqs hne
+                      have hmid := Rel.afterWrite
+                        (σ' := { ({ σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1, guesses := gs, guessed := gd } : St).write dr dO .b4 (cmpDiff la lb k.toNat len.toNat) with pc := σ.pc + 1 })
+                        (dr := dr) (dO := dO) hR hfl hwith
+                        (fun _ => by rw [r4]; exact hloc) (St.write_regs _ _ _ _ _)
+                        (St.write_frames _ _ _ _ _) rfl
+                        (by
+                          show t'.cu.toInt = _
+                          rw [St.write_used, hcu]
+                          simp only [Contract.memCost, r3]
+                          show (s.cu - 1).toInt - _ = _
+                          rw [cu_pred hpos, hR.cu]
+                          push_cast
+                          omega)
+                        (fun r hr j => cell_write_other cx _ hr _ _ _ j)
+                        (fun j hj => by
+                          rw [h4] at hj
+                          show St.cell cx (St.write _ dr dO .b4 _) dr j = _
+                          rw [cell_write_same _ _ _ (fun h => by rw [h] at hfl; cases hfl),
+                            ite_eq_right (by change ¬(dO ≤ j ∧ j < dO + 4); exact hj)]
+                          rfl)
+                        (fun _ j h1 h2 => by
+                          rw [h4] at h2
+                          have hj' := hbytes (j - dO) (by omega)
+                          rw [getRegion_id _ _ hfl, show dO + (j - dO) = j by omega] at hj'
+                          show _ = ((St.cell cx (St.write _ dr dO .b4 _) dr j).eval ρ).toUInt8
+                          rw [cell_write_same _ _ _ (fun h => by rw [h] at hfl; cases hfl),
+                            ite_eq_left (by change dO ≤ j ∧ j < dO + 4; omega), hj', mkBsel_eval]
+                          show _ = selByte ((cmpDiff la lb k.toNat len.toNat).eval ρ) (j - dO)
+                          unfold compareBytesDiffAt
+                          rw [hcmp]
+                          unfold cmpDiff
+                          by_cases hkn : k.toNat < len.toNat
+                          · rw [ite_eq_left hkn, ite_eq_left hkn, hA _ hkn, hB _ hkn]
+                            simp only [E.eval, evalAlu, evalAlu64, Bool.false_eq_true, ↓reduceIte,
+                              bsel0_eval, Option.getD_some]
+                            exact (le32_sel _ _ _ (by omega)).symm
+                          · rw [ite_eq_right hkn, ite_eq_right hkn]
+                            exact le32_zero _ (by omega))
+                      rw [heq]
+                      exact hmid.put (d := 0) (by decide) (.k 0)
+                    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+                  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+                · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+              · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+            · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+
 theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
-    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0) (hsys : SysOk cx.cfg sys)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    (hsys : SysOkOn cx.keys cx.cfg sys) (hcs : ∀ x ∈ conds, x.holds ρ)
     {h : UInt32} (hf : cx.code.fetch σ.pc = some (.callSyscall h)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   have hF := ha.code _ _ hf
@@ -1738,245 +2532,69 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
   unfold step at hs
   rw [hf] at hs
   dsimp only at hs
-  have r1 : (Contract.args s).getReg 1 = (σ.reg 1).eval ρ := hR.reg (by decide)
-  have r2 : (Contract.args s).getReg 2 = (σ.reg 2).eval ρ := hR.reg (by decide)
-  have r3 : (Contract.args s).getReg 3 = (σ.reg 3).eval ρ := hR.reg (by decide)
-  split at hs
-  · rename_i hh
-    subst hh
-    split at hs
-    · rename_i dst hdst
-      split at hs
-      · rename_i src hsrc
-        split at hs
-        · rename_i len hlen
-          rw [hdst] at r1
-          rw [hsrc] at r2
-          rw [hlen] at r3
-          simp only [E.eval] at r1 r2 r3
-          split at hs
-          · rename_i hz
-            cases hs
-            have hb' : σ.used + 1 + (memOpCuCost len).toNat ≤ c0 := by
-              simpa [Out.st, St.put] using hb
-            obtain ⟨hpos, hT⟩ := hR.tick (by omega)
-            have hcost : ((Contract.memCost (Contract.args s)).toNat : Int) ≤
-                (Contract.args s).cu.toInt := by
-              simp only [Contract.memCost, r3]
-              show _ ≤ (s.cu - 1).toInt
-              rw [cu_pred hpos, hR.cu]
-              omega
-            obtain ⟨t', hcall, hok, hwith⟩ :=
-              hsys.memcpy _ (Contract.args_cu hpos) hcost (fun hn => absurd (r3.trans hz) hn)
-            rw [Contract.step_syscall hF hpos, invoke_cont hcall]
-            obtain ⟨heq, hcu, -⟩ := hok
-            have hmid : Rel cx ρ c0
-                { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1,
-                         pc := σ.pc + 1 }
-                { Contract.args s with cu := t'.cu, mem := t'.mem } := by
-              refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
-                (fun r hr => ?_) ?_
-                (by show t'.mem.extRegions.size = _; rw [hwith.ext]; exact hR.next)
-                (fun i hi => by
-                  show XRegion ρ _ t'.mem.extRegions[i]! _
-                  rw [hwith.ext]; exact hR.ext i hi)
-              · show s.pc + 1 = σ.pc + 1
-                rw [hR.pc]
-              · show t'.cu.toInt = _
-                rw [hcu]
-                simp only [Contract.memCost, r3]
-                show (s.cu - 1).toInt - _ = _
-                rw [cu_pred hpos, hR.cu]
-                push_cast
-                omega
-              · have hl := layout_rgn hwith.layout hr
-                refine (hR.region hr).carry hl.1 hl.2.1 hl.2.2 (fun j hj => ?_)
-                rw [rgnOf_data, within_frame (dr := .stack) (dO := 0) hwith
-                  (fun hn => absurd (r3.trans hz) hn) hr j (Or.inl (r3.trans hz)), ← rgnOf_data]
-                exact (hR.region hr).bytes j hj
-              · rw [hwith.rodata]
-                exact hR.rodata
-            rw [heq]
-            exact hmid.put (d := 0) (by decide) (.k 0)
-          · rename_i hz
-            split at hs
-            · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-            · rename_i hov
-              split at hs
-              · rename_i sr so hrd
-                split at hs
-                · rename_i dr dO hwr
-                  cases hcp : copyBytes cx σ sr so dr dO len.toNat
-                      { σ with used := σ.used + 1 + (memOpCuCost len).toNat,
-                               steps := σ.steps + 1 } with
-                  | error _ => rw [hcp] at hs; cases hs
-                  | ok σ3 =>
-                    rw [hcp] at hs
-                    cases hs
-                    obtain ⟨hres, hfitS⟩ := resolve_dispatch hR hrd hz
-                    obtain ⟨hdr, hloc, hwrt, hfitD⟩ := locate_dispatch hR hwr
-                    obtain ⟨e1, e2, e3, e4, e5, e6, e7, e8⟩ :=
-                      copyBytes_spec cx σ sr so dr dO hdr len.toNat _ σ3 hcp
-                    have hb' : σ.used + 1 + (memOpCuCost len).toNat ≤ c0 := by
-                      have := hb
-                      simp only [Out.st, St.put] at this
-                      rw [e4] at this
-                      exact this
-                    obtain ⟨hpos, hT⟩ := hR.tick (by omega)
-                    have hcost : ((Contract.memCost (Contract.args s)).toNat : Int) ≤
-                        (Contract.args s).cu.toInt := by
-                      simp only [Contract.memCost, r3]
-                      show _ ≤ (s.cu - 1).toInt
-                      rw [cu_pred hpos, hR.cu]
-                      omega
-                    have hpre : (Contract.args s).getReg 3 ≠ 0 →
-                        (Contract.args s).getReg 3 ≤ absDiffU64 ((Contract.args s).getReg 1)
-                          ((Contract.args s).getReg 2) ∧
-                        (∃ buf o, resolveReadSlice cx.cfg (Contract.args s).mem ((Contract.args s).getReg 2)
-                          ((Contract.args s).getReg 3) = some (buf, o)) ∧
-                        ∃ rid off, Contract.locate cx.cfg (Contract.args s).mem ((Contract.args s).getReg 1)
-                          ((Contract.args s).getReg 3) = some (rid, off) ∧
-                          Contract.writable (Contract.args s).mem rid = true := by
-                      intro _
-                      rw [r1, r2, r3]
-                      exact ⟨UInt64.not_lt.mp hov, ⟨_, _, hres⟩, _, _, hloc, hwrt⟩
-                    obtain ⟨t', hcall, hok, hwith⟩ :=
-                      hsys.memcpy _ (Contract.args_cu hpos) hcost hpre
-                    rw [Contract.step_syscall hF hpos, invoke_cont hcall]
-                    obtain ⟨heq, hcu, hcopy⟩ := hok
-                    obtain ⟨-, buf, o', rid, off, hres', hloc', hbytes⟩ := hcopy (by rw [r3]; exact hz)
-                    rw [r2, r3] at hres'
-                    rw [r1, r3] at hloc'
-                    rw [r3] at hbytes
-                    rw [show (Contract.args s).mem = s.mem from rfl, hres] at hres'
-                    rw [show (Contract.args s).mem = s.mem from rfl, hloc] at hloc'
-                    cases hres'
-                    cases hloc'
-                    have hmid : Rel cx ρ c0 { σ3 with pc := σ.pc + 1 }
-                        { Contract.args s with cu := t'.cu, mem := t'.mem } := by
-                      refine Rel.ofRegions ?_ hR.nregs (by rw [e1]; exact hR.nsym)
-                        (by rw [e1]; exact hR.regs) (by rw [e3]; exact hR.nframes)
-                        (by rw [e3]; exact hR.frames) ?_ (fun r hr => ?_) ?_
-                        (by show t'.mem.extRegions.size = _; rw [hwith.ext]; exact hR.next)
-                        (fun i hi => by
-                          show XRegion ρ _ t'.mem.extRegions[i]! _
-                          rw [hwith.ext]
-                          exact (hR.ext i hi).congr (e6 (.ext i) (fun h => by
-                            have hf := writeRegion_flat hwr
-                            rw [← h] at hf
-                            simp [Rgn.flat] at hf)))
-                      · show s.pc + 1 = σ.pc + 1
-                        rw [hR.pc]
-                      · show t'.cu.toInt = _
-                        rw [hcu, e4]
-                        simp only [Contract.memCost, r3]
-                        show (s.cu - 1).toInt - _ = _
-                        rw [cu_pred hpos, hR.cu]
-                        push_cast
-                        omega
-                      · have hl := layout_rgn hwith.layout hr
-                        refine (hR.region hr).carry hl.1 hl.2.1 hl.2.2 (fun j hj => ?_)
-                        show (rgnOf t'.mem r).data.get! j = ((σ3.cell cx r j).eval ρ).toUInt8
-                        by_cases hin : r = dr ∧ dO ≤ j ∧ j < dO + len.toNat
-                        · obtain ⟨rfl, h1, h2⟩ := hin
-                          have hj' := hbytes (j - dO) (by omega)
-                          rw [getRegion_id _ _ hr, show dO + (j - dO) = j by omega] at hj'
-                          obtain ⟨e, he, hcell⟩ := e8 j h1 h2
-                          rw [rgnOf_data, hj', byte_agree hR he (by omega), hcell, mkBsel0_byte]
-                        · rw [rgnOf_data, within_frame hwith (fun _ => by rw [r1, r3]; exact hloc) hr j
-                            (Or.inr (by rw [r3]; exact hin)),
-                            show rgnData (Contract.args s).mem r = rgnData s.mem r from rfl,
-                            ← rgnOf_data, (hR.region hr).bytes j hj]
-                          by_cases hrr : r = dr
-                          · subst hrr
-                            rw [e7 j (fun h => hin ⟨rfl, h⟩)]
-                            rfl
-                          · rw [e6 r hrr j]
-                            rfl
-                      · rw [hwith.rodata]
-                        exact hR.rodata
-                    rw [heq]
-                    exact hmid.put (d := 0) (by decide) (.k 0)
-                · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-              · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-  · split at hs
-    · rename_i hn hh
+  cases hss : sysStep cx oracle σ { σ with used := σ.used + 1, steps := σ.steps + 1 } h with
+  | error _ => rw [hss] at hs; cases hs
+  | ok q =>
+    obtain ⟨σ2, cs⟩ := q
+    rw [hss] at hs
+    simp only [bind, Except.bind, Except.ok.injEq, Prod.mk.injEq] at hs
+    obtain ⟨rfl, rfl, rfl⟩ := hs
+    have hb' : σ2.used ≤ c0 := by simpa [Out.st] using hb
+    suffices H : ¬s.cu ≤ 0 ∧ ∃ t', sys h (Contract.args s) = .cont t' ∧
+        Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' by
+      obtain ⟨hpos, t', hcall, hrel⟩ := H
+      rw [Contract.step_syscall hF hpos, invoke_cont hcall]
+      exact hrel
+    unfold sysStep at hss
+    split at hss
+    · cases hss
+    rename_i hk
+    have hk' : h ∈ cx.keys := by simpa using hk
+    have unit : ∀ {x : Except String St} {y : St × List Cond},
+        x.map (·, ([] : List Cond)) = .ok y → ∃ z, x = .ok z ∧ y = (z, []) := by
+      intro x y hx
+      cases x with
+      | error _ => cases hx
+      | ok z => exact ⟨z, rfl, by simp [Except.map] at hx; exact hx.symm⟩
+    split at hss
+    · rename_i hh
       subst hh
-      split at hs
-      · rename_i ptr hptr
-        split at hs
-        · rename_i len hlen
-          rw [hptr] at r1
-          rw [hlen] at r2
-          simp only [E.eval] at r1 r2
-          split at hs
-          · rename_i r o' hrd
-            cases hk : knownBytes cx σ r o' len.toNat with
-            | error _ => rw [hk] at hs; cases hs
-            | ok bytes =>
-              rw [hk] at hs
-              simp only [bind, Except.bind] at hs
-              split at hs
-              · rename_i hcond
-                cases hs
-                rw [Bool.and_eq_true, decide_eq_true_eq] at hcond
-                obtain ⟨hz, hval⟩ := hcond
-                obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
-                obtain ⟨hblen, hall⟩ := knownBytes_spec cx σ r o' len.toNat bytes hk
-                have hvalid : isValidUtf8Slice (rgnData s.mem r) o' len.toNat = true := by
-                  rw [utf8_congr (buf' := ⟨bytes.toArray⟩) (off' := 0) (fun i hi => ?_)]
-                  · exact hval
-                  · obtain ⟨v, hv', hbv⟩ := hall i hi
-                    rw [byte_agree hR hv' (by omega)]
-                    simp [E.eval, ByteArray.get!, hbv]
-                have hb' : σ.used + 1 + (logCost len).toNat ≤ c0 := by
-                  simpa [Out.st, St.put] using hb
-                obtain ⟨hpos, hT⟩ := hR.tick (by omega)
-                have hcost : ((Contract.logCost (Contract.args s)).toNat : Int) ≤
-                    (Contract.args s).cu.toInt := by
-                  simp only [Contract.logCost, r2]
-                  show _ ≤ (s.cu - 1).toInt
-                  rw [cu_pred hpos, hR.cu]
-                  have : (if len ≥ 100 then len else 100) = logCost len := rfl
-                  rw [this]
-                  omega
-                obtain ⟨t', hcall, hok⟩ := hsys.log _ (Contract.args_cu hpos) hcost
-                  ⟨_, _, by rw [r1, r2]; exact hres, by rw [r2]; exact hvalid⟩
-                rw [Contract.step_syscall hF hpos, invoke_cont hcall]
-                obtain ⟨heq, hcu, -⟩ := hok
-                have hmid : Rel cx ρ c0
-                    { σ with used := σ.used + 1 + (logCost len).toNat, steps := σ.steps + 1,
-                             pc := σ.pc + 1 }
-                    { Contract.args s with cu := t'.cu } := by
-                  refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
-                    (fun r hr => hR.region hr) hR.rodata hR.next (fun i hi => hR.ext i hi)
-                  · show s.pc + 1 = σ.pc + 1
-                    rw [hR.pc]
-                  · show t'.cu.toInt = _
-                    rw [hcu]
-                    simp only [Contract.logCost, r2]
-                    show (s.cu - 1).toInt - _ = _
-                    rw [cu_pred hpos, hR.cu]
-                    have : (if len ≥ 100 then len else 100) = logCost len := rfl
-                    rw [this]
-                    push_cast
-                    omega
-                rw [heq]
-                exact hmid.put (d := 0) (by decide) (.k 0)
-              · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
+      obtain ⟨z, hz, hy⟩ := unit hss
+      cases hy
+      exact sysCopy_sound hR hz hb' fun t hc hcost hpre =>
+        let ⟨t', h1, h2, h3⟩ := hsys.memcpy hk' t hc hcost
+          (fun hn => let ⟨x, y, w⟩ := hpre hn; ⟨x rfl, y, w⟩)
+        ⟨t', h1, copyOk_move h2, h3⟩
+    split at hss
+    · rename_i hh
+      subst hh
+      obtain ⟨z, hz, hy⟩ := unit hss
+      cases hy
+      exact sysCopy_sound hR hz hb' fun t hc hcost hpre =>
+        hsys.memmove hk' t hc hcost (fun hn => let ⟨_, y, w⟩ := hpre hn; ⟨y, w⟩)
+    split at hss
+    · rename_i hh
+      subst hh
+      obtain ⟨z, hz, hy⟩ := unit hss
+      cases hy
+      exact sysSet_sound hR hz hb' (hsys.memset hk')
+    split at hss
+    · rename_i hh
+      subst hh
+      exact sysCmp_sound hR hss hb' hcs (hsys.memcmp hk')
+    split at hss
+    · rename_i hh
+      subst hh
+      obtain ⟨z, hz, hy⟩ := unit hss
+      cases hy
+      exact sysLog_sound hR hz hb' (hsys.log hk')
+    cases hss
 
 /-- One symbolic step is sound: if it succeeds from a related state, its
 recorded conditions hold and its charge fits the budget, then the reference
 step lands in a related state (and halts successfully exactly at the
 outermost exit). -/
-theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cfg sys)
+theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOkOn cx.keys cx.cfg sys)
     (hR : Rel cx ρ c0 σ s) (hs : step cx oracle σ hints = .ok (o, h', conds))
     (hc : ∀ x ∈ conds, x.holds ρ) (hb : o.st.used ≤ c0) :
     Res cx ρ c0 o (stepInsn p sys s) := by
@@ -2002,8 +2620,8 @@ theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cf
     | jcc32Imm => exact step_jcc32Imm ha hv hR hs hb hc hf
     | jcc32Reg => exact step_jcc32Reg ha hv hR hs hb hc hf
     | callImm => exact step_callImm ha hv hR hs hb hf
-    | callSyscall => exact step_callSyscall ha hv hR hs hb hsys hf
-    | callReg => exact step_callReg ha hv hR hs hb hf
+    | callSyscall => exact step_callSyscall ha hv hR hs hb hsys hc hf
+    | callReg => exact step_callReg ha hv hR hs hb hc hf
     | exit => exact step_exit ha hv hR hs hb hf
 
 end cases
@@ -2034,7 +2652,7 @@ machine reaches a state related to the run's result, at the stopping PC or
 by halting successfully at the outermost exit. -/
 theorem run_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env} {c0 : Int}
     {oracle : Option Env} {stop : Nat → Bool} {budget : Nat}
-    (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cfg sys) (hbud : (budget : Int) ≤ c0) :
+    (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOkOn cx.keys cx.cfg sys) (hbud : (budget : Int) ≤ c0) :
     ∀ (n : Nat) (σ : St) (s : VmState) (hints : List Bool) (acc : List Cond) (o : Out)
       (h' : List Bool) (conds : List Cond),
       Rel cx ρ c0 σ s → run cx oracle stop budget n σ hints acc = .ok (o, h', conds) →
@@ -2146,10 +2764,60 @@ theorem blit_some {cfg : AgaveConfig} {m : GuestMem} {a len : UInt64} {rid : Mem
           simp [h1, h2, h3, show m.heap.writable = true from hw]
         | none => rw [h3] at hl; cases hl
 
-/-- trjitt's built-in handler continues on every copy and log the
-executor accepts. -/
-theorem sys_ok_builtin (c : SyscallCfg) : SysOk c.vm (solanaBuiltinSyscallHandler c) := by
-  refine ⟨fun t hc hcost hpre => ?_, fun t hc hcost hpre => ?_⟩
+theorem fill_some {cfg : AgaveConfig} {m : GuestMem} {a len : UInt64} {rid : MemRegionId} {off : Nat}
+    (hl : Contract.locate cfg m a len = some (rid, off)) (hw : Contract.writable m rid = true)
+    (v : UInt8) : ∃ m', fillGuestSlice cfg m a len v = some m' := by
+  unfold fillGuestSlice
+  split
+  · exact ⟨_, rfl⟩
+  · unfold Contract.locate at hl
+    cases h1 : m.stack.sliceOffset cfg a len with
+    | some o1 =>
+      rw [h1] at hl; cases hl
+      simp [h1, show m.stack.writable = true from hw]
+    | none =>
+      rw [h1] at hl
+      cases h2 : m.input.offsetOf a len with
+      | some o2 =>
+        rw [h2] at hl; cases hl
+        simp [h1, h2, show m.input.writable = true from hw]
+      | none =>
+        rw [h2] at hl
+        cases h3 : m.heap.offsetOf a len with
+        | some o3 =>
+          rw [h3] at hl; cases hl
+          simp [h1, h2, h3, show m.heap.writable = true from hw]
+        | none => rw [h3] at hl; cases hl
+
+/-- A result slot on the stack or heap at an offset that is a multiple of four passes the
+runtime's alignment check, whatever the input buffer's host address. -/
+theorem hostAligned_of_locate {c : SyscallCfg} {m : GuestMem} {a : UInt64} {rid : MemRegionId}
+    {off : Nat} (hl : Contract.locate c.vm m a 4 = some (rid, off)) (hr : rid ≠ .input)
+    (ha : off % 4 = 0) : hostAligned c m a 4 4 = true := by
+  unfold hostAligned hostOffset
+  unfold Contract.locate at hl
+  cases h1 : m.stack.sliceOffset c.vm a 4 with
+  | some o =>
+    rw [h1] at hl; cases hl
+    simp [ha]
+  | none =>
+    rw [h1] at hl
+    cases h2 : m.input.offsetOf a 4 with
+    | some o => rw [h2] at hl; cases hl; exact absurd rfl hr
+    | none =>
+      rw [h2] at hl
+      cases h3 : m.heap.offsetOf a 4 with
+      | some o =>
+        rw [h3] at hl; cases hl
+        simp [ha]
+      | none => rw [h3] at hl; cases hl
+
+/-- trjitt's built-in handler continues on every copy, fill, comparison and log the executor
+accepts, for every set of keys. -/
+theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) :
+    SysOkOn keys c.vm (solanaBuiltinSyscallHandler c) := by
+  refine ⟨fun _ t hc hcost hpre => ?_, fun _ t hc hcost hpre => ?_, fun _ t hc hcost hpre => ?_,
+    fun _ t hc hcost hz h1 h2 h4 => ?_, fun _ t hc hcost hpre => ?_⟩
   · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
     have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t = .cont t' := by
@@ -2182,6 +2850,94 @@ theorem sys_ok_builtin (c : SyscallCfg) : SysOk c.vm (solanaBuiltinSyscallHandle
     exact this
   · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
+    have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMMOVE t = .cont t' := by
+      have e : solanaBuiltinSyscallHandler c SYS_SOL_MEMMOVE t =
+          match consumeCu t (Contract.memCost t) with
+          | none => .halt .outOfCompute { t with cu := -1 }
+          | some s1 =>
+            match resolveReadSlice c.vm s1.mem (t.getReg 2) (t.getReg 3) with
+            | none => .halt .accessViolation s1
+            | some (srcBuf, srcOff) =>
+              match blitGuestSliceFrom c.vm s1.mem (t.getReg 1) srcBuf srcOff (t.getReg 3) with
+              | none => .halt .accessViolation s1
+              | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
+      rw [e, hs1]
+      dsimp only
+      rw [hm]
+      by_cases hz : t.getReg 3 = 0
+      · simp [hz, resolveReadSlice, blitGuestSliceFrom]
+      · obtain ⟨⟨buf, o, hres⟩, rid, off, hloc, hwr⟩ := hpre hz
+        obtain ⟨m', hb⟩ := blit_some hloc hwr buf o
+        simp [hres, hb]
+    obtain ⟨t', ht'⟩ := hcont
+    refine ⟨t', ht', (Contract.memmove_meets c).result t t' hc ht', ?_⟩
+    have := (Contract.memmove_meets c).within t hc
+    rw [ht'] at this
+    exact this
+  · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
+    have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
+    have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMSET t = .cont t' := by
+      have e : solanaBuiltinSyscallHandler c SYS_SOL_MEMSET t =
+          match consumeCu t (Contract.memCost t) with
+          | none => .halt .outOfCompute { t with cu := -1 }
+          | some s1 =>
+            match fillGuestSlice c.vm s1.mem (t.getReg 1) (t.getReg 3) (t.getReg 2).toUInt8 with
+            | none => .halt .accessViolation s1
+            | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
+      rw [e, hs1]
+      dsimp only
+      rw [hm]
+      by_cases hz : t.getReg 3 = 0
+      · simp [hz, fillGuestSlice]
+      · obtain ⟨rid, off, hloc, hwr⟩ := hpre hz
+        obtain ⟨m', hb⟩ := fill_some hloc hwr (t.getReg 2).toUInt8
+        simp [hb]
+    obtain ⟨t', ht'⟩ := hcont
+    refine ⟨t', ht', (Contract.memset_meets c).result t t' hc ht', ?_⟩
+    have := (Contract.memset_meets c).within t hc
+    rw [ht'] at this
+    exact this
+  · obtain ⟨b1, o1, hr1⟩ := h1
+    obtain ⟨b2, o2, hr2⟩ := h2
+    obtain ⟨rid, off, hl, hw, hr, hal⟩ := h4
+    obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
+    have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
+    have e : solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP t =
+        match consumeCu t (Contract.memCost t) with
+        | none => .halt .outOfCompute { t with cu := -1 }
+        | some s1 =>
+          match resolveReadSlice c.vm s1.mem (t.getReg 1) (t.getReg 3) with
+          | none => .halt .accessViolation s1
+          | some (b1, off1) =>
+            match resolveReadSlice c.vm s1.mem (t.getReg 2) (t.getReg 3) with
+            | none => .halt .accessViolation s1
+            | some (b2, off2) =>
+              match writeGuestSlice c.vm s1.mem (t.getReg 4)
+                  (le32Bytes (compareBytesDiffAt b1 off1 b2 off2 (t.getReg 3).toNat).toUInt32) with
+              | none => .halt .accessViolation s1
+              | some mem' =>
+                if !hostAligned c s1.mem (t.getReg 4) 4 4 then .halt .syscallAbort s1
+                else .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
+    obtain ⟨m', hb⟩ := blit_some hl hw
+      (le32Bytes (compareBytesDiffAt b1 o1 b2 o2 (t.getReg 3).toNat).toUInt32) 0
+    have hcont : solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP t =
+        .cont ({ s1 with mem := m' }.setReg 0 0) := by
+      rw [e, hs1]
+      dsimp only
+      rw [hm, hr1, hr2]
+      dsimp only
+      rw [Contract.writeGuestSlice_le32, hb]
+      dsimp only
+      rw [hostAligned_of_locate hl hr hal]
+      rfl
+    refine ⟨_, hcont, ?_, ?_⟩
+    · obtain ⟨x, y, -, rest⟩ := (Contract.memcmp_meets c).result t _ hc hcont
+      exact ⟨x, y, rest⟩
+    · have := (Contract.memcmp_meets c).within t hc
+      rw [hcont] at this
+      exact this
+  · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
+    have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
     obtain ⟨buf, off, hres, hval⟩ := hpre
     have e : solanaBuiltinSyscallHandler c SYS_SOL_LOG t =
         match consumeCu t (Contract.logCost t) with
@@ -2198,6 +2954,10 @@ theorem sys_ok_builtin (c : SyscallCfg) : SysOk c.vm (solanaBuiltinSyscallHandle
       rw [hm, hres]
       simp [hval]
     exact ⟨_, hcont, (Contract.log_meets c).result t _ hc hcont⟩
+
+/-- trjitt's built-in handler meets every rule the executor has. -/
+theorem sys_ok_builtin (c : SyscallCfg) : SysOk c.vm (solanaBuiltinSyscallHandler c) :=
+  sys_ok_builtin_on allKeys c
 
 #trjitt_verify_axioms step_sound
 #trjitt_verify_axioms run_sound

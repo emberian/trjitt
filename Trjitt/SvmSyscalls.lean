@@ -1870,6 +1870,10 @@ structure SolanaAccountInput where
     if ba != bb then return false
   return true
 
+/-- Offset of the rent epoch in a nonduplicate aligned account record. -/
+@[inline] def rentOffset (header dataSize slack : Nat) :=
+  header + 88 + dataSize + slack + (8 - dataSize % 8) % 8
+
 /-- Serialize `(programId, accounts, ixData)` into Solana's exact Agave BPF input buffer layout
     with configurable per-account realloc slack (Agave default `10240`).
     Linear `O(totalBytes)` single-buffer serialization (`zeroByteArray totalBytes`, `0` quadratic
@@ -1894,8 +1898,7 @@ def serializeSolanaInputWithSlack (reallocSlack : Nat) (programId : ByteArray)
       totalBytes := totalBytes + 8
     | none =>
       -- Non-duplicate: 88B header + data + reallocSlack + align8 pad + 8B rent_epoch
-      let alignPad := (8 - (acc.data.size % 8)) % 8
-      totalBytes := totalBytes + 88 + acc.data.size + reallocSlack + alignPad + 8
+      totalBytes := rentOffset totalBytes acc.data.size reallocSlack + 8
   totalBytes := totalBytes + 8 + ixData.size + 32
 
   -- Pass 2: allocate ONE zero-filled flat ByteArray and populate all fields in-place.
@@ -1922,11 +1925,9 @@ def serializeSolanaInputWithSlack (reallocSlack : Nat) (programId : ByteArray)
         out := blitBytesSlice out (cur + 40) acc.owner 0 ownerLen
       out := writeU64LE out (cur + 72) acc.lamports
       out := writeU64LE out (cur + 80) acc.data.size.toUInt64
-      cur := cur + 88
       if acc.data.size > 0 then
-        out := blitBytesSlice out cur acc.data 0 acc.data.size
-      let alignPad := (8 - (acc.data.size % 8)) % 8
-      cur := cur + acc.data.size + reallocSlack + alignPad
+        out := blitBytesSlice out (cur + 88) acc.data 0 acc.data.size
+      cur := rentOffset cur acc.data.size reallocSlack
       out := writeU64LE out cur 0xFFFFFFFFFFFFFFFF -- SIMD-0084 rent_epoch = u64::MAX
       cur := cur + 8
   out := writeU64LE out cur ixData.size.toUInt64

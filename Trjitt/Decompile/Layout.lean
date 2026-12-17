@@ -1,4 +1,5 @@
 import Trjitt.Decompile.Rules
+import Trjitt.SvmSyscalls
 
 /-! Addresses in the aligned, nonduplicate Solana input ABI. -/
 
@@ -30,10 +31,19 @@ abbrev amountField (header : Nat) := data header + 64
 def after (header n : Nat) := aligned n + (data header + 10240 + 8)
 
 theorem after_eq (h n : Nat) :
-    after h n = h + 88 + n + 10240 + (8 - n % 8) % 8 + 8 := by
-  unfold after data
+    after h n = SvmSyscalls.rentOffset h n 10240 + 8 := by
+  unfold after data SvmSyscalls.rentOffset
   rw [aligned_pad]
   omega
+
+def sameKey (b : ByteArray) (i j : Nat) : Prop :=
+  readU64LE b i = readU64LE b j ∧
+  readU64LE b (i + 8) = readU64LE b (j + 8) ∧
+  readU64LE b (i + 16) = readU64LE b (j + 16) ∧
+  readU64LE b (i + 24) = readU64LE b (j + 24)
+
+instance (b : ByteArray) (i j : Nat) : Decidable (sameKey b i j) := by
+  unfold sameKey; infer_instance
 
 def next (b : ByteArray) (header : Nat) :=
   after header (readU64LE b (lengthField header)).toNat
@@ -57,5 +67,6 @@ theorem pointer (n : UInt64) (i : Nat) (h : n.toNat + 7 < 2^64) :
     offset (base + ((n + 7) &&& 18446744073709551608)) i = aligned n.toNat + i := by
   rw [offset, UInt64.add_comm base, UInt64.add_sub_cancel, mask_align _ h]
 
+#trjitt_verify_axioms after_eq
 end Layout
 end Trjitt.Decompile

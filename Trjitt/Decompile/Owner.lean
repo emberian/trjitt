@@ -7,12 +7,6 @@ namespace Trjitt.Decompile.SplToken
 set_option maxRecDepth 48000
 open Sbpf MainnetBench
 
-def sameKey (b : ByteArray) (i j : Nat) : Prop :=
-  readU64LE b i = readU64LE b j ∧
-  readU64LE b (i + 8) = readU64LE b (j + 8) ∧
-  readU64LE b (i + 16) = readU64LE b (j + 16) ∧
-  readU64LE b (i + 24) = readU64LE b (j + 24)
-
 open Layout
 
 /-- Derived headers for three distinct accounts. -/

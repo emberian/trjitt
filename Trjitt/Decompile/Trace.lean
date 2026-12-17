@@ -1,4 +1,5 @@
 import Trjitt.Decompile.Replay
+import Trjitt.Decompile.Multi3
 import Trjitt.Decompile.Witness
 import Trjitt.Decompile.SymProbe
 import Trjitt.MainnetInputs
@@ -123,6 +124,8 @@ def main (args : List String) : IO Unit := do
       regression elf sc.input
       let elf22 ← pinned "spl_token_2022.so"
       Token2022.replayLoops (← IO.ofExcept (Trjitt.Decompile.decompile elf22))
+      let .ok _ := Multi3.certify elf22 | throw (IO.userError "__multi3 certificate rejected")
+      IO.println s!"__multi3 summary covers {Multi3.callers.length} call sites"
     else IO.print proposal
   | ["--sym"] =>
     Sym.probeTransferChecked (← IO.ofExcept (Trjitt.Decompile.decompile (← pinned "spl_token_2022.so")))

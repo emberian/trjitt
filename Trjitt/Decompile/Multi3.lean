@@ -94,12 +94,12 @@ theorem lookup_mem {pc : Nat} {i : Insn} :
       exact List.mem_cons_self
     · exact List.mem_cons_of_mem _ (lookup_mem h)
 
-theorem prog {p : VerifiedProgram} {text : ByteArray} (hd : Decoded p .v0 text false)
-    (hc : Code text) : Prog p := by
-  intro pc i h
-  have hk := List.all_eq_true.mp hc _ (lookup_mem h)
+theorem fetches {p : VerifiedProgram} {text : ByteArray} (hd : Decoded p .v0 text false)
+    {l : List (Nat × Insn)} (hc : l.all (check text) = true) : ∀ x ∈ l, Fetch p x.1 x.2 := by
+  intro ⟨pc, i⟩ hm
+  have hk := List.all_eq_true.mp hc _ hm
   unfold check at hk
-  dsimp only at hk
+  dsimp only at hk ⊢
   split at hk
   · rename_i w hw
     simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at hk
@@ -108,6 +108,10 @@ theorem prog {p : VerifiedProgram} {text : ByteArray} (hd : Decoded p .v0 text f
       cases e : decodeAtWithMode .v0 text pc false <;> simp_all [Except.toOption]
     exact hd.fetch hw hn this
   · cases hk
+
+theorem prog {p : VerifiedProgram} {text : ByteArray} (hd : Decoded p .v0 text false)
+    (hc : Code text) : Prog p :=
+  fun _ _ h => fetches hd hc _ (lookup_mem h)
 
 /-! ## What it computes -/
 
@@ -422,7 +426,75 @@ def summary {p : VerifiedProgram} (sys : SyscallHandler) (hp : Prog p) : Summary
     obtain ⟨n, t, hr, hn, ret, hcu, post⟩ := run (sys := sys) hp s hpc hfr pre hb
     exact ⟨n, t, hn, hr, ret, hcu, post⟩
 
+/-! ## Every call site of the pinned image -/
+
+/-- The 30 PCs of `call 66264` in the pinned Token-2022 image. -/
+def callers : List Nat := [9034, 39339, 41064, 41120, 41241, 41823, 42258, 42310, 43851, 44243,
+  45688, 45699, 45931, 45948, 46376, 47923, 51744, 54837, 54849, 57607, 57614, 57621, 58116,
+  62557, 64066, 64073, 64160, 64343, 64736, 65205]
+
+def Sites (text : ByteArray) : Prop := (callers.map (·, Insn.callImm entry)).all (check text) = true
+
+instance (text : ByteArray) : Decidable (Sites text) := by unfold Sites; infer_instance
+
+/-- Checked evidence that an ELF holds `__multi3` and its call sites, with
+the program verified under the runtime's configuration. -/
+structure Certificate (elf : ByteArray) where
+  image : LoadedElf
+  prog : VerifiedProgram
+  loaded : parseElf elf = .ok image
+  version : image.version = .v0
+  verified : verifyProgramWithConfig image.version image.text image.entryPc
+    (AgaveConfig.forElf image) = .ok prog
+  code : Code image.text
+  sites : Sites image.text
+
+def certify (elf : ByteArray) : Except String (Certificate elf) := do
+  match hl : parseElf elf with
+  | .error _ => throw "ELF relocation failed"
+  | .ok image =>
+    if hv : image.version = .v0 then
+      if hc : Code image.text then
+        if hs : Sites image.text then
+          match hp : verifyProgramWithConfig image.version image.text image.entryPc
+              (AgaveConfig.forElf image) with
+          | .ok p => return ⟨image, p, hl, hv, hp, hc, hs⟩
+          | .error _ => throw "sBPF verification failed"
+        else throw "relocated text lacks the call sites"
+      else throw "relocated text does not hold __multi3"
+    else throw "unexpected sBPF version"
+
+variable {elf : ByteArray}
+
+theorem Certificate.decoded (c : Certificate elf) : Decoded c.prog .v0 c.image.text false := by
+  have hv := c.verified
+  rw [c.version] at hv
+  exact (decoded_config _ hv).1
+
+theorem Certificate.holds (c : Certificate elf) : Prog c.prog := Multi3.prog c.decoded c.code
+
+theorem Certificate.target (c : Certificate elf) :
+    entry < c.prog.numSlots ∧ c.prog.insns[entry]!.isSome := by
+  have h := c.holds entry _ rfl
+  exact ⟨h.1, by rw [h.2]; rfl⟩
+
+/-- Every one of the 30 call sites steps over the callee with the one
+summary: the caller continues at the next PC with its frames and r6 to r10,
+and the result words and the frame of `Post` hold. -/
+theorem Certificate.call (c : Certificate elf) (sys : SyscallHandler) {st : VmState}
+    (site : st.pc ∈ callers) (depth : st.frames.size + 1 < c.prog.cfg.maxCallDepth)
+    (pre : Pre c.prog.cfg (enterCall c.prog st entry)) (hb : Budget st 45) :
+    ∃ n t, n ≤ 45 ∧ Reaches c.prog sys st n t ∧ t.frames = st.frames ∧ t.pc = st.pc + 1 ∧
+      t.getReg 6 = st.getReg 6 ∧ t.getReg 7 = st.getReg 7 ∧ t.getReg 8 = st.getReg 8 ∧
+      t.getReg 9 = st.getReg 9 ∧ t.getReg 10 = st.getReg 10 ∧
+      t.cu = st.cu - Int64.ofInt n ∧ Post c.prog.cfg (enterCall c.prog st entry) t := by
+  have hf : Fetch c.prog st.pc (.callImm entry) :=
+    fetches c.decoded c.sites (st.pc, .callImm entry) (List.mem_map_of_mem site)
+  exact (summary sys c.holds).call hf ⟨c.target, depth⟩ pre hb
+
 #trjitt_verify_axioms prog
+#trjitt_verify_axioms certify
+#trjitt_verify_axioms Certificate.call
 #trjitt_verify_axioms run
 #trjitt_verify_axioms summary
 end Trjitt.Decompile.Multi3

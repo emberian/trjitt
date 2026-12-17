@@ -1,99 +1,152 @@
 # Proof-producing sBPF decompilation
 
-The first certificate covers one complete successful tag-3 Transfer path in
-`corpus/mainnet/spl_token.so` (v0, 12,826 slots, 107 relocations). It starts
-at ELF entry PC 225 and ends at the top-level exit at PC 3798. The binary
-is pinned by [the corpus manifest](../corpus/mainnet.sha256).
+The legacy SPL Token owner path has a static guard and a reference theorem
+for every input satisfying it. Token-2022 has generated component functions,
+symbolic balance updates and **per-execution** certificates. A successful
+check proves a result about `Sbpf.runFuel` from the ELF entry. A rejected
+check makes no claim about the transaction.
 
-## Reproduce it
+## Reproduce
 
 ```sh
-lake build Trjitt.Decompile.Owner
-lake exe trjitt-decompile
+lake build Trjitt.Decompile.Witness Trjitt.Decompile.Tlv Trjitt.Decompile.Hook
+lake exe trjitt-decompile --check
 .lake/build/bin/trjitt-decompile --emit > TransferReplay.lean
 lake env lean TransferReplay.lean
 ```
 
-The first command needs only the checked-in path bytes. The executable needs
-the local corpus. It runs the relocator and strict verifier, checks the code
-and input, and compares the generated function with reference execution on
-the benchmark's serialized Transfer. The source goes from 1,000,000 to
-750,000 and the destination from 5 to 250,005. It also checks short fuel,
-short CU, a changed store offset and six inputs outside the path.
+The first command needs no corpus. The regression (also the executable's
+default) checks both `spl_token.so` and `spl_token_2022.so` in `corpus/mainnet`
+against [the manifest](../corpus/mainnet.sha256), regenerates
+[Transfer.lean](../Trjitt/Decompile/Transfer.lean) byte for byte, and runs
+the reference comparisons. ELF acceptance and file identity are executable
+checks. Lean checks the proofs given the loader and verifier equations.
+The legacy theorem applies to any verified image with the same entry and
+required relocated words. Off-path bytes may differ.
 
-## Certificate
+## Legacy Transfer
 
-Import `Trjitt.Decompile.Owner`. In `Trjitt.Decompile.SplToken`,
-`certify elf : Except String (Certificate elf)` checks the equations for
-`Sbpf.parseElf` (including relocation), version, entry, `Sbpf.verifyProgram`
-and all 76 relocated words used by the path. The kernel checks the following
-theorem for **every** such certificate. Acceptance of the corpus file is an
-executable check. The kernel does not evaluate the full ELF loader on an
-embedded copy of the file.
+In `Trjitt.Decompile.SplToken`, `certify elf` checks `parseElf`, v0, entry
+225, `verifyProgram` and the 76 executed words. [Fetch](../Trjitt/Decompile/Fetch.lean)
+proves nonzero opcodes cannot be skipped LDDW high slots. The elaborator
+checks the decoder at each original PC. It composes exact reference edges,
+dropping the branch condition when both successors are identical.
 
 ```lean
 theorem Certificate.scenario {elf b : ByteArray} (c : Certificate elf)
-    (h : transferGuard b) (sys : SyscallHandler) (cu : Int64) (fuel : Nat)
-    (budget : 76 ≤ cu.toInt) :
+    (h : transferGuard b)
+    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 76 ≤ cu.toInt) :
     let vm := scenarioVm c.image c.prog b cu
     runFuel c.prog sys (fuel + 76) vm =
       .halt .ok ((transfer b 0x200001000).vm vm (cu - 76))
 ```
 
-`scenarioVm` is the benchmark initializer. `Certificate.run` also allows an
-arbitrary initial stack pointer and frame with stack below the contiguous
-input at `0x400000000`. Both start with no call frames, r1 pointing to input
-and r0 and r2–r9 zero. The result fixes all registers (including r0 = 0),
-PC, CU and memory, preserving fault fields and return data. Each of the 75
-continuing steps and the exit is independent of the syscall handler.
+[OwnerInput.guard](../Trjitt/Decompile/Owner.lean) suffices for the guard.
+The binary requires two 165-byte token accounts. The owner data length is
+symbolic, with 355 taking a separate dispatch. [Layout.after_eq](../Trjitt/Decompile/Layout.lean)
+connects the mask-and-add addressing to the cursor calculation shared by
+both serializer passes. The argument starts one byte after the derived tag.
+`OwnerInput.balances` gives the two generated writes at the derived offsets.
+[Witness](../Trjitt/Decompile/Witness.lean) proves closed guard instances
+for owner lengths 0 and 9 and both polarities of a zero-displacement jump.
 
-[OwnerInput](../Trjitt/Decompile/Owner.lean) gives sufficient conditions
-for the generated guard. These include two distinct serialized account
-slots, initialized accounts with matching mint keys, a signing owner with
-empty account data, no delegate, a non-native source and a positive,
-funded amount. They describe bytes in the aligned ABI. Authenticity and
-runtime validation of the accounts are outside this proof.
+The exit is PC 3798 with r0 zero, independent of the syscall handler.
+`Certificate.effects` proves debit, credit, equal sum and the disjoint
+[view](../Trjitt/Decompile/Memory.lean) frame. Natural-number credit
+requires `Fits` because the machine adds modulo 2⁶⁴. The three accounts
+exclude the mint. `transfer_supply` only frames an eight-byte word at a
+disjoint mint + 36. The strict verifier defaults to gaps off.
+`Certificate.runWithConfig` includes gapped stacks, with stack base plus
+twice the physical size below or equal to the input base.
 
-The generated memory expression is exposed by `transfer_data`. With
-`amount b = readU64LE b 31361`, `src = 160` and `dst = 10664`, it is
+## Branches and loops
+
+`Trjitt.Decompile.decompile elf` returns a dependent `Image elf`.
+[Residual](../Trjitt/Decompile/Residual.lean) specializes the reference
+instruction body before execution. [Components](../Trjitt/Decompile/Components.lean)
+composes block suffixes and runs Tarjan's algorithm on the verifier's
+intraprocedural CFG. Each cyclic SCC gets its own closure over
+`Segment.iterate`. Joins select shared continuations. Calls may enter
+helper blocks until the call depth returns. Instruction fuel, recursion
+visits and signed CU are distinct.
 
 ```lean
-write64 (write64 b src (readU64LE b src - amount b))
-        dst (readU64LE b dst + amount b)
+theorem iterate_sound (inside : VmState → Bool) (body : Segment p) (sys : SyscallHandler)
+    (stop : Stop) (n fuel : Nat) (s : VmState) :
+    (iterate inside body.run sys stop n fuel s).resume p sys = runFuel p sys fuel s
 ```
 
-* `transfer_conserves` proves the natural-number debit, credit and equal
-  sum. The guard supplies sufficient funds. `Fits b` additionally requires
-  destination balance plus amount below 2⁶⁴ because the binary adds modulo
-  2⁶⁴. `Certificate.effects` carries these conclusions through `runFuel`.
-* `transfer_untouched` preserves every byte outside [160,168) and
-  [10664,10672). `transfer_frame` preserves any disjoint [view](../Trjitt/Decompile/Memory.lean)
-  whose predicate depends only on its owned bytes and buffer size.
-* The three accounts are source, destination and authority. There is no
-  mint account argument. `transfer_supply` preserves any supply word at
-  mint + 36 whose full eight bytes are disjoint from both writes. No
-  ledger-wide supply invariant or transaction commit is assumed or proved.
+Induction on visits proves this continuation equation even for early exits.
+It does not guarantee progress. A segment may return unused fuel and a VM.
+[Checkpoints](../Trjitt/Decompile/Checkpoints.lean) require actual arrival
+at each requested PC and a final halt. The pinned Token-2022 image has 296
+cyclic SCCs. The destination scan at 3681 reached 3722 in 37 steps for a
+first-record hit and 91 with a preceding ImmutableOwner record. The latter
+includes the back edge. [Found.sound](../Trjitt/Decompile/Tlv.lean) links
+the returned pointer to the inductive first-record specification and the
+remaining reference execution.
 
-## How to extend it
+## Token-2022 TransferChecked
 
-`--emit ELF INPUT [ZERO_PC ...]` takes a v0 ELF and a serialized input.
-It prints a Lean module with contiguous runs of relocated words in execution
-order. A zero hint specializes a load and adds an equality to the guard.
-For Transfer, PC 4281 loads the authority data length. The path is a
-proposal. [The elaborator](../Trjitt/Decompile/Generate.lean) symbolically
-executes the bytes, simplifies disjoint reads after writes, and emits
-`Code`, `Guard`, a register and memory function, and a `_returns` theorem.
-[Fetch](../Trjitt/Decompile/Fetch.lean) proves nonzero opcodes cannot be
-skipped LDDW high slots. Each decode at its original PC and each edge
-against `stepInsn` must check. [Path](../Trjitt/Decompile/Rules.lean)
-composes edges with arbitrary residual fuel. The final rule discharges exit.
+In `Trjitt.Decompile.Token2022`, `execute c b sys cu n` means
+`runFuel c.prog sys n (scenarioVm c.loaded c.prog b cu)`.
 
-The generator handles byte and doubleword input loads/stores at fixed
-offsets, selected 64-bit ALU and branch operations, and exit. Extend the
-edge library and symbolic evaluator together, then instantiate the new
-code predicate as in [SplToken](../Trjitt/Decompile/SplToken.lean).
-Remaining Transfer paths include zero amounts, duplicate accounts,
-delegates, multisig, native tokens, other layouts and errors. General
-decompilation still needs branch joins, SCC discovery and inductive loop
-certificates, dynamic addresses, calls, syscall and CPI effect contracts,
-and generation for other sBPF versions.
+```lean
+theorem plain_sound (c : Image elf) (b : ByteArray) (sys : SyscallHandler)
+    (cu : Int64) (n : Nat) (h : (plain c b sys cu n).toOption.isSome = true) :
+    Effect b (credited b 0) 0 (execute c b sys cu n)
+
+theorem withFee_sound (c : Image elf) (b : ByteArray) (sys : SyscallHandler)
+    (cu : Int64) (n : Nat) (epoch : UInt64)
+    (h : (withFee c b sys cu n epoch).toOption.isSome = true) :
+    WithFeeEffect b epoch (execute c b sys cu n)
+```
+
+Both results identify the serialized mint and signing owner keys, tag 12,
+successful exit, zero r0 and the entire final input. The deserializer stamps
+four original lengths. The generated [updates](../Trjitt/Decompile/Settlement.lean)
+then debit the source by the request and credit the destination by the
+request less the fee. Their sum plus the fee equals the original sum. The
+supplied mint's supply word is unchanged.
+
+For the exact generated accounting formula, see
+[`settle_correct`](../Trjitt/Decompile/Accounting.lean). It proves the
+balance equations from bounds and matching pre-state fields for arbitrary
+buffers. `stamp_inputs` proves that stamping preserves those fields.
+
+The [fee case](../Trjitt/Decompile/Fee.lean) also increases the first
+destination TransferFeeAmount by exactly
+`min(maximum, (amount * basisPoints + 9999) / 10000)` using natural division.
+The checker validates the live epoch and selected schedule, wide product,
+rounding numerator, quotient inequalities, cap branch and TLV pointer.
+These are execution checks at the arithmetic helper boundaries. The proof
+does not establish the helpers for all possible arguments. The current
+path requires a leading TransferFeeConfig and a positive fee. The tests
+exercise both rounding and the maximum.
+
+`#derive_update` generates the functions and proof-producing transformers
+from relocated words plus live read and store annotations. The surrounding
+checks require exact input frames across setup, lookup and cleanup. The
+two success theorems do not prove that every well-formed input passes.
+
+## Transfer hooks and limits
+
+[Hook.pending](../Trjitt/Decompile/Hook.lean) checks a zero-fee TransferChecked
+prefix through the Rust CPI at PC 44340. `Site.invoke_eq` specifies
+continuation with remaining fuel or abort at the call PC. Under
+`Hook.Contract sys W args` the hook may change any input byte in W,
+return data and its program ID, set r0 and spend CU. Everything else is
+framed. W must include all writable aliases. `Pending.protected` preserves
+the two balances and supply at the call boundary only if W misses all
+24 bytes. A permitted overlap gives no such guarantee. The two outcomes
+resume at the returned VM or halt with PC reset to the call site. No CPI privilege
+check, rollback or subsequent write-back is inferred. The built-in handler
+aborts at the earlier address lookup. The regression uses a test double
+for address lookup and both CPI outcomes.
+
+To extend coverage, use `--emit ELF INPUT` with a serialized input for
+straight-line v0 input paths. For calls or loops, compile the image, choose
+component checkpoints and annotate the live reads of new update regions.
+The remaining work includes static acceptance conditions for Token-2022,
+additional layouts, multisig, aliases, native transfers, error paths,
+general loop invariants, runtime account authentication and ledger commit.

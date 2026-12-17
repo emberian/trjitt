@@ -28,7 +28,7 @@ def probeStart {elf : ByteArray} (c : Image elf) (b : ByteArray) (symbolic : Nat
     input := ⟨vm.mem.input.vaddr, vm.mem.input.data.size⟩,
     rodata := ⟨vm.mem.rodata.vaddr, vm.mem.rodata.data.size⟩,
     known, ro }
-  return (cx, ⟨vm.pc, vm.regs.map E.k, #[], [], [], [], 0, 0⟩)
+  return (cx, ⟨vm.pc, vm.regs.map E.k, #[], [], [], [], 0, 0, []⟩)
 
 def probe {elf : ByteArray} (c : Image elf) (b : ByteArray) (label : String)
     (symbolic : Nat → Bool) : IO Unit := do

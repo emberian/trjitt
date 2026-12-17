@@ -784,11 +784,13 @@ structure LoadedElf where
     `.text` address in region 1; the start of region 1 for sBPF v3, whose
     bytecode region holds only the text), and sBPF v0 stacks have a gap after
     every 4096-byte frame (`enable_stack_frame_gaps`, frame pointer bump
-    8192). `AgaveConfig.forVersion` has neither: it is the configuration of a
-    bare text without an ELF. -/
-def AgaveConfig.forElf (img : LoadedElf) : AgaveConfig :=
+    8192) unless feature `virtual_address_space_adjustments` (`vasAdjust`) is
+    on, which it is on current mainnet: then frames are contiguous (bump 4096,
+    Svm `Program.stackGaps`). `AgaveConfig.forVersion` has neither: it is the
+    configuration of a bare text without an ELF. -/
+def AgaveConfig.forElf (img : LoadedElf) (vasAdjust : Bool := false) : AgaveConfig :=
   { textVaddr := if img.version.lowerRodataVaddr then 0x100000000 else img.textVaddr
-    enableStackFrameGaps := img.version.stackFrameGaps }
+    enableStackFrameGaps := !vasAdjust && img.version.stackFrameGaps }
 
 /-- Parse an sBPF ELF64 little-endian shared object (`.so`) supporting V0..V3,
     including full `.rel.dyn` / `.dynsym` / `.dynstr` / `PT_DYNAMIC` relocation support via

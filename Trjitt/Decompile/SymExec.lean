@@ -13,6 +13,14 @@ The executor is an ordinary total function. `SymSound` proves once, for
 every program, that a successful run commutes with `Sbpf.stepInsn` under
 the recorded conditions. A particular run is then checked by kernel
 reduction, so no per-instruction proof term is generated.
+
+The input may be several regions, as current mainnet maps it (each account's data
+in its own region, trjitt's `GuestMem.extRegions`): `Ctx.ext` lists the further
+regions' shapes and `Rgn.ext i` names one. Every input region's bytes are bytes of
+one input space (`Env.input`), a further region starting at `vaddr - input.vaddr`, so
+`E.byte` and `E.rd` read any of them. Loads and stores reach a further region the
+way `GuestMem.loadWithCfg` and `storeWithCfg` do, after the flat regions; syscall
+slices do not (the executor refuses a copy or log there).
 -/
 
 namespace Trjitt.Decompile.Sym
@@ -170,6 +178,8 @@ def lookup (l : List (Nat × UInt8)) (j : Nat) : Option UInt8 :=
 
 inductive Rgn where
   | stack | input | heap | rodata
+  /-- The further input region `i` of `Ctx.ext`. -/
+  | ext (i : Nat)
   deriving Repr, DecidableEq
 
 /-- Instruction slots in contiguous runs: start PC and the `insns` entries. -/
@@ -189,6 +199,26 @@ def Shape.offsetOf (r : Shape) (vaddr len : UInt64) : Option Nat :=
     let off := vaddr - r.vaddr
     if off.toNat + len.toNat ≤ r.size then some off.toNat else none
   else none
+
+/-- A further input region: current mainnet maps each account's data as its own region
+(`direct_mapping`), which trjitt's machine holds in `GuestMem.extRegions`. Its byte `j` is
+byte `vaddr - input.vaddr + j` of the input space, the bytes `E.byte` and `E.rd` read. -/
+structure ExtShape where
+  vaddr : UInt64
+  size : Nat
+  writable : Bool
+  deriving Repr, DecidableEq, Inhabited
+
+def ExtShape.toShape (e : ExtShape) : Shape := ⟨e.vaddr, e.size⟩
+
+/-- `findExtRegionIdxGo` on the shapes: the first region from `idx` holding `[a, a + len)`. -/
+def extFindGo (exts : Array ExtShape) (a len : UInt64) (idx : Nat) : Option (Nat × Nat) :=
+  if h : idx < exts.size then
+    match exts[idx].toShape.offsetOf a len with
+    | some off => some (idx, off)
+    | none => extFindGo exts a len (idx + 1)
+  else none
+termination_by exts.size - idx
 
 /-- `MemRegion.sliceOffset` on a region shape: the runtime's translation of a syscall slice
 on the stack. -/
@@ -216,6 +246,8 @@ structure Ctx where
   rodata : Shape
   known : List (Nat × UInt8)
   ro : List (Nat × UInt8)
+  /-- The further input regions, in `GuestMem.extRegions` order. -/
+  ext : Array ExtShape := #[]
 
 structure Frame where
   r6 : E
@@ -235,6 +267,8 @@ structure St where
   input : Log
   used : Nat
   steps : Nat
+  /-- Writes to the further input regions, newest first: region, offset, width and value. -/
+  ext : List (Nat × Nat × MemWidth × E) := []
   deriving Repr, DecidableEq, Inhabited
 
 /-- Conditions assumed by the run. -/
@@ -247,6 +281,24 @@ def evalJcc (w32 : Bool) (c : JmpCond) (a b : UInt64) : Bool :=
 
 def Cond.holds (ρ : Env) : Cond → Prop
   | .jcc w32 c a b t => evalJcc w32 c (a.eval ρ) (b.eval ρ) = t
+
+/-- Where further input region `i` starts in the input space. -/
+def Ctx.extBase (cx : Ctx) (i : Nat) : Nat :=
+  ((cx.ext[i]?.map (·.vaddr)).getD cx.input.vaddr - cx.input.vaddr).toNat
+
+def Ctx.extFind (cx : Ctx) (a len : UInt64) : Option (Nat × Nat) := extFindGo cx.ext a len 0
+
+/-- The newest write to byte `j` of further input region `i`. -/
+def extByteAt : List (Nat × Nat × MemWidth × E) → Nat → Nat → Option E
+  | [], _, _ => none
+  | (i, o, w, v) :: l, i', j =>
+    if i = i' ∧ o ≤ j ∧ j < o + w.bytes.toNat then some (mkBsel (j - o) v) else extByteAt l i' j
+
+/-- An input-space byte nothing has written: known, or an input byte. -/
+def inputByte (cx : Ctx) (k : Nat) : E :=
+  match lookup cx.known k with
+  | some v => .k v.toUInt64
+  | none => .byte k
 
 def St.byte (cx : Ctx) (σ : St) : Rgn → Nat → Except String E
   | .stack, j => .ok ((Log.byteAt σ.stack j).getD (.k 0))
@@ -262,6 +314,7 @@ def St.byte (cx : Ctx) (σ : St) : Rgn → Nat → Except String E
     match lookup cx.ro j with
     | some v => .ok (.k v.toUInt64)
     | none => .error s!"unknown read-only byte {j}"
+  | .ext i, j => .ok ((extByteAt σ.ext i j).getD (inputByte cx (cx.extBase i + j)))
 
 def St.load (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) : Except String E := do
   let n := w.bytes.toNat
@@ -322,9 +375,23 @@ def Shape.isStackGapFault (r : Shape) (cfg : AgaveConfig) (vaddr len : UInt64) :
     else false
   else false
 
+/-- A further input region holding `[a, a + len)`, as `loadExtRegions` finds it. -/
+def extLoad (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
+  (cx.extFind a len).map fun (i, o) => (.ext i, o)
+
+/-- A writable further input region holding `[a, a + len)`, as `GuestMem.store` finds it
+after the flat regions (never through the read-only image). -/
+def extStore (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
+  match cx.rodata.offsetOf a len with
+  | some _ => none
+  | none =>
+    match cx.extFind a len with
+    | some (i, o) => if (cx.ext[i]?.map (·.writable)).getD false then some (.ext i, o) else none
+    | none => none
+
 /-- Region dispatch for instruction loads, as `GuestMem.loadWithCfg`. -/
 def loadRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
-  if !cx.cfg.enableStackFrameGaps then readRegion cx a len
+  if !cx.cfg.enableStackFrameGaps then (readRegion cx a len).orElse fun _ => extLoad cx a len
   else
     match cx.stack.offsetOfGapped cx.cfg.stackFrameSize a len with
     | some o => some (.stack, o)
@@ -339,11 +406,11 @@ def loadRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
           | none =>
             match cx.rodata.offsetOf a len with
             | some o => some (.rodata, o)
-            | none => none
+            | none => extLoad cx a len
 
 /-- Region dispatch for instruction stores, as `GuestMem.storeWithCfg`. -/
 def storeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
-  if !cx.cfg.enableStackFrameGaps then writeRegion cx a len
+  if !cx.cfg.enableStackFrameGaps then (writeRegion cx a len).orElse fun _ => extStore cx a len
   else
     match cx.stack.offsetOfGapped cx.cfg.stackFrameSize a len with
     | some o => some (.stack, o)
@@ -355,7 +422,7 @@ def storeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
         | none =>
           match cx.heap.offsetOf a len with
           | some o => some (.heap, o)
-          | none => none
+          | none => extStore cx a len
 
 def St.write (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) : St :=
   match r with
@@ -363,6 +430,7 @@ def St.write (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) : St :=
   | .heap => { σ with heap := (o, w, v) :: σ.heap }
   | .input => { σ with input := (o, w, v) :: σ.input }
   | .rodata => σ
+  | .ext i => { σ with ext := (i, o, w, v) :: σ.ext }
 
 def St.reg (σ : St) (r : Reg) : E := σ.regs[r.toNat]!
 

@@ -1009,6 +1009,13 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
         if rOffset ≥ base && rOffset + len ≤ base + sh.shSize then
           return some ((base - lowestAddr) + (rOffset - base))
       return none
+    -- Whether `[rOffset, rOffset + len)` meets the text or a mapped read-only section.
+    let touchesMapped (rOffset len : Nat) : Bool := Id.run do
+      if rOffset < textRelEnd && textRelBase < rOffset + len then return true
+      for sh in sortedRo do
+        let base := shRelBase sh
+        if rOffset < base + sh.shSize && base < rOffset + len then return true
+      return false
 
     -- Resolve and apply all `.rel.dyn` dynamic relocations via our proved `applyReloc` kernel
     let mut appliedCount : Nat := 0
@@ -1040,10 +1047,17 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
             rodata := applyReloc rodata (.bpf64_relativeText roOff)
             appliedCount := appliedCount + 1
           else
-            let some roOff := mapRelOffToRo rOffset 8
-              | throw "R_BPF_64_RELATIVE data target outside mapped sections"
-            rodata := applyReloc rodata (.bpf64_relativeData roOff)
-            appliedCount := appliedCount + 1
+            match mapRelOffToRo rOffset 8 with
+            | some roOff =>
+              rodata := applyReloc rodata (.bpf64_relativeData roOff)
+              appliedCount := appliedCount + 1
+            | none =>
+              -- The runtime relocates the ELF bytes before it copies the mapped sections out
+              -- of them, so a target inside the file that meets no mapped section changes
+              -- nothing the program sees (mainnet programdata 81093afaaee1cbe2… has such
+              -- targets). One that is past the file or straddles a section is refused.
+              if rOffset + 8 > elf.size || touchesMapped rOffset 8 then
+                throw "R_BPF_64_RELATIVE data target outside mapped sections"
         else if rType == R_BPF_64_32 then
           let some symBase := symOff? | throw "R_BPF_64_32 without .dynsym"
           let some (strBase, strEnd) := strRange? | throw "R_BPF_64_32 without .dynstr"

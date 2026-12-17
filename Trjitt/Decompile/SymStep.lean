@@ -7,7 +7,8 @@ import Trjitt.Decompile.Contract
 `Rel cx ρ c0 σ s` says that the reference state `s` is the instance of the
 symbolic state `σ` under the environment `ρ`: same PC and call depth,
 registers and saved registers evaluate to the concrete words, every byte of
-the stack, heap and input regions evaluates to the concrete byte, every
+the stack, heap and input regions evaluates to the concrete byte, every byte of each
+further input region (`Ctx.ext`, the machine's `extRegions`) evaluates to its byte, every
 read-only byte the context names is the concrete byte, and the remaining
 compute units are the initial budget `c0` less the units the run charged.
 -/
@@ -80,6 +81,7 @@ def St.cell (cx : Ctx) (σ : St) : Rgn → Nat → E
     match lookup cx.ro j with
     | some v => .k v.toUInt64
     | none => .k 0
+  | .ext i, j => (extByteAt σ.ext i j).getD (inputByte cx (cx.extBase i + j))
 
 theorem St.byte_rw (cx : Ctx) (σ : St) (r : Rgn) (hr : r ≠ .rodata) (j : Nat) :
     σ.byte cx r j = .ok (σ.cell cx r j) := by
@@ -93,6 +95,7 @@ theorem St.byte_rw (cx : Ctx) (σ : St) (r : Rgn) (hr : r ≠ .rodata) (j : Nat)
       cases lookup cx.known j <;> rfl
   · rfl
   · exact absurd rfl hr
+  · rfl
 
 theorem St.byte_ro {cx : Ctx} {σ : St} {j : Nat} {e : E} (h : σ.byte cx .rodata j = .ok e) :
     ∃ v, lookup cx.ro j = some v ∧ e = .k v.toUInt64 := by
@@ -106,18 +109,27 @@ def Ctx.shape (cx : Ctx) : Rgn → Shape
   | .heap => cx.heap
   | .input => cx.input
   | .rodata => cx.rodata
+  | .ext i => (cx.ext[i]?.map ExtShape.toShape).getD ⟨0, 0⟩
 
 def rgnData (m : GuestMem) : Rgn → ByteArray
   | .stack => m.stack.data
   | .heap => m.heap.data
   | .input => m.input.data
   | .rodata => m.rodata.data
+  | .ext i => (m.extRegions[i]!).data
 
 /-- A writable region whose bytes are the symbolic cells under `ρ`. -/
 structure Region (ρ : Env) (sh : Shape) (r : MemRegion) (cell : Nat → E) : Prop where
   vaddr : r.vaddr = sh.vaddr
   size : r.data.size = sh.size
   writable : r.writable = true
+  bytes : ∀ j, j < sh.size → r.data.get! j = ((cell j).eval ρ).toUInt8
+
+/-- A further input region whose bytes are the symbolic cells under `ρ`. -/
+structure XRegion (ρ : Env) (sh : ExtShape) (r : MemRegion) (cell : Nat → E) : Prop where
+  vaddr : r.vaddr = sh.vaddr
+  size : r.data.size = sh.size
+  writable : r.writable = sh.writable
   bytes : ∀ j, j < sh.size → r.data.get! j = ((cell j).eval ρ).toUInt8
 
 /-- The read-only region holds every byte the context names. -/
@@ -146,6 +158,8 @@ structure Rel (cx : Ctx) (ρ : Env) (c0 : Int) (σ : St) (s : VmState) : Prop wh
   heap : Region ρ cx.heap s.mem.heap (σ.cell cx .heap)
   input : Region ρ cx.input s.mem.input (σ.cell cx .input)
   rodata : RoRegion cx s.mem.rodata
+  next : s.mem.extRegions.size = cx.ext.size
+  ext : ∀ i, i < cx.ext.size → XRegion ρ cx.ext[i]! s.mem.extRegions[i]! (σ.cell cx (.ext i))
 
 /-! ## Region dispatch -/
 
@@ -231,6 +245,122 @@ theorem readOff_eq (d : ByteArray) (w : MemWidth) (off : Nat) :
       | .b8 => some (readU64LE d off)) = some (readInput d w off) := by
   cases w <;> rfl
 
+def setRgn (m : GuestMem) : Rgn → ByteArray → GuestMem
+  | .stack, d => { m with stack := { m.stack with data := d } }
+  | .heap, d => { m with heap := { m.heap with data := d } }
+  | .input, d => { m with input := { m.input with data := d } }
+  | .rodata, _ => m
+  | .ext i, d => { m with extRegions := m.extRegions.set! i { m.extRegions[i]! with data := d } }
+
+/-! ## Further input regions -/
+
+theorem extFindGo_eq (exts : Array MemRegion) (shs : Array ExtShape) (hn : exts.size = shs.size)
+    (hv : ∀ i, i < shs.size → (exts[i]!).vaddr = (shs[i]!).vaddr ∧ (exts[i]!).data.size = (shs[i]!).size)
+    (a l : UInt64) (k : Nat) : findExtRegionIdxGo exts a l k = extFindGo shs a l k := by
+  unfold findExtRegionIdxGo extFindGo
+  by_cases hk : k < shs.size
+  · have hk' : k < exts.size := hn ▸ hk
+    rw [dif_pos hk', dif_pos hk]
+    obtain ⟨h1, h2⟩ := hv k hk
+    rw [getElem!_pos exts k hk', getElem!_pos shs k hk] at h1 h2
+    have e : exts[k].offsetOf a l = shs[k].toShape.offsetOf a l := offsetOf_shape h1 h2 a l
+    rw [e]
+    cases shs[k].toShape.offsetOf a l with
+    | some _ => rfl
+    | none => exact extFindGo_eq exts shs hn hv a l (k + 1)
+  · rw [dif_neg (by omega), dif_neg hk]
+termination_by shs.size - k
+
+theorem extFindGo_spec {shs : Array ExtShape} {a l : UInt64} :
+    ∀ k i o, extFindGo shs a l k = some (i, o) →
+      ∃ h : i < shs.size, shs[i].toShape.offsetOf a l = some o := by
+  intro k i o h
+  unfold extFindGo at h
+  split at h
+  · rename_i hk
+    split at h
+    · rename_i o' ho
+      cases h
+      exact ⟨hk, ho⟩
+    · exact extFindGo_spec (k + 1) i o h
+  · cases h
+termination_by k => shs.size - k
+
+theorem Rel.extFind {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) (a l : UInt64) :
+    findExtRegionIdx s.mem.extRegions a l = cx.extFind a l :=
+  extFindGo_eq _ _ hR.next (fun i hi => ⟨(hR.ext i hi).vaddr, (hR.ext i hi).size⟩) a l 0
+
+theorem Rel.extFound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {a l : UInt64} {i o : Nat} (h : cx.extFind a l = some (i, o)) :
+    ∃ hi : i < cx.ext.size, s.mem.extRegions.isEmpty = false ∧
+      (cx.shape (.ext i)) = cx.ext[i].toShape ∧ o + l.toNat ≤ cx.ext[i].size := by
+  obtain ⟨hi, ho⟩ := extFindGo_spec 0 i o h
+  refine ⟨hi, ?_, by simp [Ctx.shape, hi], Shape.offsetOf_fit ho⟩
+  rw [Array.isEmpty_eq_false_iff, ne_eq, ← Array.size_eq_zero_iff, hR.next]
+  omega
+
+/-- A load the shapes place in a further input region reads it in the machine. -/
+theorem ext_load_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {a : UInt64} {w : MemWidth} {r : Rgn} {o : Nat}
+    (h : extLoad cx a w.bytes = some (r, o)) :
+    (if s.mem.extRegions.isEmpty then none else loadExtRegions s.mem.extRegions w a) =
+        some (readInput (rgnData s.mem r) w o) ∧
+      o + w.bytes.toNat ≤ (cx.shape r).size := by
+  unfold extLoad at h
+  cases hf : cx.extFind a w.bytes with
+  | none => rw [hf] at h; cases h
+  | some p =>
+    obtain ⟨i, o'⟩ := p
+    rw [hf] at h; cases h
+    obtain ⟨hi, hne, hsh, hfit⟩ := hR.extFound hf
+    refine ⟨?_, by rw [hsh]; exact hfit⟩
+    rw [hne]
+    simp only [Bool.false_eq_true, ↓reduceIte, loadExtRegions, hne, hR.extFind, hf, rgnData]
+    cases w <;> rfl
+
+/-- A store the shapes place in a further input region writes it in the machine. -/
+theorem ext_store_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {a v : UInt64} {w : MemWidth} {r : Rgn} {o : Nat}
+    (h : extStore cx a w.bytes = some (r, o)) :
+    r ≠ .rodata ∧
+      (if s.mem.extRegions.isEmpty then none else
+        match s.mem.rodata.offsetOf a w.bytes with
+        | some _ => none
+        | none =>
+          match storeExtRegions s.mem.extRegions w a v with
+          | some exts' => some { s.mem with extRegions := exts' }
+          | none => none) =
+        some (setRgn s.mem r (writeBytesLE (rgnData s.mem r) o w v)) ∧
+      o + w.bytes.toNat ≤ (cx.shape r).size := by
+  unfold extStore at h
+  rw [← hR.rodata.offsetOf] at h
+  cases hro : s.mem.rodata.offsetOf a w.bytes with
+  | some _ => rw [hro] at h; cases h
+  | none =>
+    rw [hro] at h
+    dsimp only at h
+    cases hf : cx.extFind a w.bytes with
+    | none => rw [hf] at h; cases h
+    | some p =>
+      obtain ⟨i, o'⟩ := p
+      rw [hf] at h
+      dsimp only at h
+      obtain ⟨hi, hne, hsh, hfit⟩ := hR.extFound hf
+      have hw : (cx.ext[i]?.map (·.writable)).getD false = cx.ext[i].writable := by
+        simp [hi]
+      rw [hw] at h
+      split at h
+      · rename_i hwr
+        cases h
+        refine ⟨fun h => Rgn.noConfusion h, ?_, by rw [hsh]; exact hfit⟩
+        have hmw : (s.mem.extRegions[i]!).writable = true := by
+          rw [(hR.ext i hi).writable, getElem!_pos cx.ext i hi]; exact hwr
+        rw [hne]
+        simp only [Bool.false_eq_true, ↓reduceIte, storeExtRegions, hne, hR.extFind, hf, hmw,
+          setRgn, rgnData]
+      · cases h
+
 /-- A symbolic load address resolves to the same region and offset in the
 reference memory, which returns the little-endian read there. -/
 theorem load_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
@@ -271,7 +401,7 @@ theorem load_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
           | some o' =>
             rw [h4] at h; cases h
             exact ⟨by cases w <;> rfl, Shape.offsetOf_fit h4⟩
-          | none => rw [h4] at h; cases h
+          | none => rw [h4] at h; exact ext_load_dispatch hR h
   · simp only [hgap, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h ⊢
     simp only [hg, hf, hi, hh, hro]
     cases h1 : cx.stack.offsetOfGapped cx.cfg.stackFrameSize a w.bytes with
@@ -302,13 +432,7 @@ theorem load_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
             | some o' =>
               rw [h4] at h; cases h
               exact ⟨by cases w <;> rfl, Shape.offsetOf_fit h4⟩
-            | none => rw [h4] at h; cases h
-
-def setRgn (m : GuestMem) : Rgn → ByteArray → GuestMem
-  | .stack, d => { m with stack := { m.stack with data := d } }
-  | .heap, d => { m with heap := { m.heap with data := d } }
-  | .input, d => { m with input := { m.input with data := d } }
-  | .rodata, _ => m
+            | none => rw [h4] at h; exact ext_load_dispatch hR h
 
 /-- A symbolic store address resolves to the same writable region and
 offset in the reference memory. -/
@@ -347,7 +471,7 @@ theorem store_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
         | some o' =>
           rw [h3] at h; cases h
           exact ⟨by decide, by simp [setRgn, rgnData, ws, wi, wh], Shape.offsetOf_fit h3⟩
-        | none => rw [h3] at h; cases h
+        | none => rw [h3] at h; exact ext_store_dispatch hR h
   · simp only [hgap, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h ⊢
     simp only [hg, hf, hi, hh, ws, wi, wh, ↓reduceIte]
     cases h1 : cx.stack.offsetOfGapped cx.cfg.stackFrameSize a w.bytes with
@@ -372,7 +496,7 @@ theorem store_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
           | some o' =>
             rw [h3] at h; cases h
             exact ⟨by decide, by simp [setRgn, rgnData, ws, wi, wh], Shape.offsetOf_fit h3⟩
-          | none => rw [h3] at h; cases h
+          | none => rw [h3] at h; exact ext_store_dispatch hR h
 
 /-! ## Symbolic loads -/
 
@@ -386,6 +510,13 @@ theorem byte_agree {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
   · obtain ⟨v, hl, rfl⟩ := St.byte_ro h
     simp only [E.eval, UInt8.toUInt8_toUInt64]
     exact hR.rodata.bytes j v hl hj
+  · rename_i i
+    rw [St.byte_rw _ _ _ (fun h => Rgn.noConfusion h)] at h; cases h
+    by_cases hi : i < cx.ext.size
+    · have hsz : (cx.shape (.ext i)).size = (cx.ext[i]!).size := by
+        simp [Ctx.shape, hi, getElem!_pos cx.ext i hi, ExtShape.toShape]
+      exact (hR.ext i hi).bytes j (hsz ▸ hj)
+    · simp [Ctx.shape, hi] at hj
 
 theorem window_congr8 (w : MemWidth) (x0 x1 x2 x3 x4 x5 x6 x7 y0 y1 y2 y3 y4 y5 y6 y7 : UInt8)
     (h0 : x0 = y0)
@@ -430,12 +561,15 @@ theorem cell_write_same (cx : Ctx) (σ : St) (r : Rgn) (hr : r ≠ .rodata) (o :
       if o ≤ j ∧ j < o + w.bytes.toNat then mkBsel (j - o) v else σ.cell cx r j := by
   cases r
   all_goals first | exact absurd rfl hr | skip
-  all_goals simp only [St.write, St.cell, Log.byteAt]
+  all_goals simp only [St.write, St.cell, Log.byteAt, extByteAt]
   all_goals by_cases hin : o ≤ j ∧ j < o + w.bytes.toNat <;> simp [hin]
 
 theorem cell_write_other (cx : Ctx) (σ : St) {r r' : Rgn} (h : r' ≠ r) (o : Nat) (w : MemWidth)
     (v : E) (j : Nat) : (σ.write r o w v).cell cx r' j = σ.cell cx r' j := by
-  cases r <;> cases r' <;> first | exact absurd rfl h | rfl
+  cases r <;> cases r' <;> first | exact absurd rfl h | rfl | skip
+  rename_i a b
+  have hne : a ≠ b := fun e => h (by subst e; rfl)
+  simp [St.write, St.cell, extByteAt, hne]
 
 theorem Region.write {ρ : Env} {sh : Shape} {r : MemRegion} {cell : Nat → E}
     (h : Region ρ sh r cell) (o : Nat) (w : MemWidth) (e : E)
@@ -448,6 +582,26 @@ theorem Region.write {ρ : Env} {sh : Shape} {r : MemRegion} {cell : Nat → E}
   split
   · rw [mkBsel_eval]; rfl
   · exact h.bytes j hj
+
+theorem XRegion.write {ρ : Env} {sh : ExtShape} {r : MemRegion} {cell : Nat → E}
+    (h : XRegion ρ sh r cell) (o : Nat) (w : MemWidth) (e : E)
+    (hfit : o + w.bytes.toNat ≤ sh.size) :
+    XRegion ρ sh { r with data := writeBytesLE r.data o w (e.eval ρ) }
+      (fun j => if o ≤ j ∧ j < o + w.bytes.toNat then mkBsel (j - o) e else cell j) := by
+  refine ⟨h.vaddr, by rw [writeBytesLE_size]; exact h.size, h.writable, fun j hj => ?_⟩
+  dsimp only
+  rw [writeBytesLE_get! _ _ _ _ _ (by rw [h.size]; exact hfit)]
+  split
+  · rw [mkBsel_eval]; rfl
+  · exact h.bytes j hj
+
+theorem set!_getElem! (a : Array MemRegion) (i j : Nat) (x : MemRegion) (hi : i < a.size) :
+    (a.set! i x)[j]! = if j = i then x else a[j]! := by
+  simp only [Array.set!, getElem!_def, Array.getElem?_setIfInBounds]
+  by_cases h : j = i
+  · subst h; simp [hi]
+  · have : ¬ i = j := fun e => h e.symm
+    simp [h, this]
 
 theorem Rel.write {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (hR : Rel cx ρ c0 σ s) {r : Rgn} (hr : r ≠ .rodata) {o : Nat} {w : MemWidth} (e : E)
@@ -463,6 +617,26 @@ theorem Rel.write {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
   · refine { hR with stack := hR.stack, heap := ?_, input := hR.input }
     rw [same]; exact hR.heap.write o w e hfit
   · exact absurd rfl hr
+  · rename_i i
+    have hi : i < cx.ext.size := by
+      by_cases hn : i < cx.ext.size
+      · exact hn
+      · have h0 : 0 < w.bytes.toNat := by cases w <;> decide
+        simp [Ctx.shape, hn] at hfit
+        omega
+    have hsz : (cx.shape (.ext i)).size = (cx.ext[i]!).size := by
+      simp [Ctx.shape, hi, getElem!_pos cx.ext i hi, ExtShape.toShape]
+    have hmi : i < s.mem.extRegions.size := hR.next ▸ hi
+    refine { hR with next := by simp [setRgn, Array.set!, hR.next], ext := fun i' hi' => ?_ }
+    show XRegion ρ _ (s.mem.extRegions.set! i _)[i']! _
+    rw [set!_getElem! _ _ _ _ hmi]
+    by_cases e' : i' = i
+    · subst e'
+      rw [if_pos rfl, same]
+      exact (hR.ext i' hi).write o w e (hsz ▸ hfit)
+    · rw [if_neg e', funext (cell_write_other cx σ (r := .ext i) (r' := .ext i')
+        (fun h => e' (by cases h; rfl)) o w e)]
+      exact hR.ext i' hi'
 
 /-! ## Arithmetic -/
 
@@ -705,9 +879,16 @@ def Rgn.id : Rgn → MemRegionId
   | .heap => .heap
   | .input => .input
   | .rodata => .rodata
+  | .ext _ => .rodata
 
-theorem getRegion_id (m : GuestMem) (r : Rgn) : (getRegion m r.id).data = rgnData m r := by
-  cases r <;> rfl
+/-- The regions a syscall slice resolves to: the stack, the heap and the first input region. -/
+def Rgn.flat : Rgn → Bool
+  | .stack | .heap | .input => true
+  | _ => false
+
+theorem getRegion_id (m : GuestMem) (r : Rgn) (hr : r.flat = true) :
+    (getRegion m r.id).data = rgnData m r := by
+  cases r <;> first | rfl | cases hr
 
 /-- A symbolic syscall source slice resolves as `resolveReadSlice` does. -/
 theorem resolve_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
@@ -879,18 +1060,35 @@ def rgnOf (m : GuestMem) : Rgn → MemRegion
   | .heap => m.heap
   | .input => m.input
   | .rodata => m.rodata
+  | .ext i => m.extRegions[i]!
 
 theorem rgnOf_data (m : GuestMem) (r : Rgn) : (rgnOf m r).data = rgnData m r := by
   cases r <;> rfl
 
 theorem Rel.region {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
-    (hR : Rel cx ρ c0 σ s) {r : Rgn} (hr : r ≠ .rodata) :
+    (hR : Rel cx ρ c0 σ s) {r : Rgn} (hr : r.flat = true) :
     Region ρ (cx.shape r) (rgnOf s.mem r) (σ.cell cx r) := by
   cases r
   · exact hR.stack
   · exact hR.input
   · exact hR.heap
-  · exact absurd rfl hr
+  · cases hr
+  · cases hr
+
+theorem XRegion.congr {ρ : Env} {sh : ExtShape} {r : MemRegion} {c c' : Nat → E}
+    (h : XRegion ρ sh r c) (hc : ∀ j, c' j = c j) : XRegion ρ sh r c' :=
+  ⟨h.vaddr, h.size, h.writable, fun j hj => by rw [hc]; exact h.bytes j hj⟩
+
+theorem writeRegion_flat {cx : Ctx} {a len : UInt64} {r : Rgn} {o : Nat}
+    (h : writeRegion cx a len = some (r, o)) : r.flat = true := by
+  unfold writeRegion at h
+  split at h
+  · cases h; rfl
+  · split at h
+    · cases h; rfl
+    · split at h
+      · cases h; rfl
+      · cases h
 
 /-- Rebuild the relation from its parts, one region at a time. -/
 theorem Rel.ofRegions {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
@@ -899,12 +1097,15 @@ theorem Rel.ofRegions {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (nframes : s.frames.size = σ.frames.size)
     (frames : ∀ i, i < σ.frames.size → FrameRel ρ σ.frames[i]! s.frames[i]!)
     (cu : s.cu.toInt = c0 - σ.used)
-    (reg : ∀ r, r ≠ .rodata → Region ρ (cx.shape r) (rgnOf s.mem r) (σ.cell cx r))
-    (rodata : RoRegion cx s.mem.rodata) : Rel cx ρ c0 σ s :=
-  ⟨pc, nregs, nsym, regs, nframes, frames, cu, reg .stack (by decide), reg .heap (by decide),
-    reg .input (by decide), rodata⟩
+    (reg : ∀ r, r.flat = true → Region ρ (cx.shape r) (rgnOf s.mem r) (σ.cell cx r))
+    (rodata : RoRegion cx s.mem.rodata)
+    (next : s.mem.extRegions.size = cx.ext.size)
+    (ext : ∀ i, i < cx.ext.size → XRegion ρ cx.ext[i]! s.mem.extRegions[i]! (σ.cell cx (.ext i))) :
+    Rel cx ρ c0 σ s :=
+  ⟨pc, nregs, nsym, regs, nframes, frames, cu, reg .stack rfl, reg .heap rfl,
+    reg .input rfl, rodata, next, ext⟩
 
-theorem layout_rgn {m m' : GuestMem} (h : MemLayoutEq m m') {r : Rgn} (hr : r ≠ .rodata) :
+theorem layout_rgn {m m' : GuestMem} (h : MemLayoutEq m m') {r : Rgn} (hr : r.flat = true) :
     (rgnOf m' r).vaddr = (rgnOf m r).vaddr ∧ (rgnOf m' r).data.size = (rgnOf m r).data.size ∧
       (rgnOf m' r).writable = (rgnOf m r).writable := by
   obtain ⟨a1, a2, a3, b1, b2, b3, c1, c2, c3, -⟩ := h
@@ -912,7 +1113,8 @@ theorem layout_rgn {m m' : GuestMem} (h : MemLayoutEq m m') {r : Rgn} (hr : r �
   · exact ⟨a1.symm, a2.symm, a3.symm⟩
   · exact ⟨b1.symm, b2.symm, b3.symm⟩
   · exact ⟨c1.symm, c2.symm, c3.symm⟩
-  · exact absurd rfl hr
+  · cases hr
+  · cases hr
 
 /-- A region whose layout and bytes carry over is still a region. -/
 theorem Region.carry {ρ : Env} {sh : Shape} {r r' : MemRegion} {cell cell' : Nat → E}
@@ -925,7 +1127,7 @@ theorem Region.carry {ρ : Env} {sh : Shape} {r r' : MemRegion} {cell cell' : Na
 theorem within_frame {cfg : AgaveConfig} {t t' : VmState} {dst len : UInt64} {dr : Rgn} {dO : Nat}
     (hw : Contract.Within (Contract.writes cfg t dst len) t t')
     (hl : len ≠ 0 → Contract.locate cfg t.mem dst len = some (dr.id, dO))
-    {r : Rgn} (hr : r ≠ .rodata) (j : Nat)
+    {r : Rgn} (hr : r.flat = true) (j : Nat)
     (hout : len = 0 ∨ ¬(r = dr ∧ dO ≤ j ∧ j < dO + len.toNat)) :
     (rgnData t'.mem r).get! j = (rgnData t.mem r).get! j := by
   have himg : ∀ r', r' ≠ .rodata → ¬(r' = dr ∧ dO ≤ j ∧ j < dO + len.toNat) ∨ len = 0 →
@@ -933,7 +1135,8 @@ theorem within_frame {cfg : AgaveConfig} {t t' : VmState} {dst len : UInt64} {dr
         | .stack => (Contract.image cfg t.mem dst len).stack j
         | .heap => (Contract.image cfg t.mem dst len).heap j
         | .input => (Contract.image cfg t.mem dst len).input j
-        | .rodata => False) → False := by
+        | .rodata => False
+        | .ext _ => False) → False := by
     intro r' hr' hn hin
     by_cases hz : len = 0
     · unfold Contract.image at hin
@@ -951,7 +1154,8 @@ theorem within_frame {cfg : AgaveConfig} {t t' : VmState} {dst len : UInt64} {dr
   · exact hw.stack j (fun h => himg .stack (by decide) hn h)
   · exact hw.input j (fun h => himg .input (by decide) hn h)
   · exact hw.heap j (fun h => himg .heap (by decide) hn h)
-  · exact absurd rfl hr
+  · cases hr
+  · cases hr
 
 theorem mkBsel0_byte (ρ : Env) (e : E) : ((mkBsel 0 e).eval ρ).toUInt8 = (e.eval ρ).toUInt8 := by
   rw [mkBsel_eval]
@@ -1503,6 +1707,10 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
                 { Contract.args s with cu := t'.cu, mem := t'.mem } := by
               refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
                 (fun r hr => ?_) ?_
+                (by show t'.mem.extRegions.size = _; rw [hwith.ext]; exact hR.next)
+                (fun i hi => by
+                  show XRegion ρ _ t'.mem.extRegions[i]! _
+                  rw [hwith.ext]; exact hR.ext i hi)
               · show s.pc + 1 = σ.pc + 1
                 rw [hR.pc]
               · show t'.cu.toInt = _
@@ -1580,6 +1788,14 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
                       refine Rel.ofRegions ?_ hR.nregs (by rw [e1]; exact hR.nsym)
                         (by rw [e1]; exact hR.regs) (by rw [e3]; exact hR.nframes)
                         (by rw [e3]; exact hR.frames) ?_ (fun r hr => ?_) ?_
+                        (by show t'.mem.extRegions.size = _; rw [hwith.ext]; exact hR.next)
+                        (fun i hi => by
+                          show XRegion ρ _ t'.mem.extRegions[i]! _
+                          rw [hwith.ext]
+                          exact (hR.ext i hi).congr (e6 (.ext i) (fun h => by
+                            have hf := writeRegion_flat hwr
+                            rw [← h] at hf
+                            simp [Rgn.flat] at hf)))
                       · show s.pc + 1 = σ.pc + 1
                         rw [hR.pc]
                       · show t'.cu.toInt = _
@@ -1595,7 +1811,7 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
                         by_cases hin : r = dr ∧ dO ≤ j ∧ j < dO + len.toNat
                         · obtain ⟨rfl, h1, h2⟩ := hin
                           have hj' := hbytes (j - dO) (by omega)
-                          rw [getRegion_id, show dO + (j - dO) = j by omega] at hj'
+                          rw [getRegion_id _ _ hr, show dO + (j - dO) = j by omega] at hj'
                           obtain ⟨e, he, hcell⟩ := e8 j h1 h2
                           rw [rgnOf_data, hj', byte_agree hR he (by omega), hcell, mkBsel0_byte]
                         · rw [rgnOf_data, within_frame hwith (fun _ => by rw [r1, r3]; exact hloc) hr j
@@ -1667,7 +1883,7 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
                              pc := σ.pc + 1 }
                     { Contract.args s with cu := t'.cu } := by
                   refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
-                    (fun r hr => hR.region hr) hR.rodata
+                    (fun r hr => hR.region hr) hR.rodata hR.next (fun i hi => hR.ext i hi)
                   · show s.pc + 1 = σ.pc + 1
                     rw [hR.pc]
                   · show t'.cu.toInt = _

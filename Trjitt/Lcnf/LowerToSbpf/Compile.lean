@@ -358,9 +358,46 @@ def emitAluOp (regMap : RegMap) (dst : Reg) (w : AluWidth) (aop : AluOp) (lhs rh
     let lInsns ← emitLoadArg 8 regMap lhs
     return lInsns ++ [w.insn aop 8 dst, .alu64Reg .mov dst 8]
 
+/-- The right operand of a 64-bit compare: a register, or a 32-bit immediate that the
+    instruction sign-extends. -/
+inductive CmpSrc where
+  | reg (r : Reg)
+  | imm (i : Int32)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- The conditional jump `if rL cond src goto +off`. -/
+def jccInsn (cond : JmpCond) (rL : Reg) (off : Int16) : CmpSrc → Insn
+  | .reg r => .jcc64Reg cond rL r off
+  | .imm i => .jcc64Imm cond rL off i
+
+/-- A literal that a compare can take as its immediate: one whose low 32 bits sign-extend to
+    the whole value. -/
+def cmpImm? : LcnfArg → Option Int32
+  | .litU64 v =>
+    let imm32 := Int32.ofUInt32 v.toUInt32
+    if sext32To64 imm32 == v then some imm32 else none
+  | _ => none
+
+/-- Operands of a 64-bit compare: the left operand in a register (a literal is loaded into
+    `r8`); the right operand as an immediate (`cmpImm?`) or in a register (another literal is
+    loaded into `r9`). Variables are compared in the registers that hold them. -/
+def emitCmpOperands (regMap : RegMap) (lhs rhs : LcnfArg) :
+    Except CompileError (List Insn × Reg × CmpSrc) := do
+  let (lPre, rL) ← argReg 8 regMap lhs
+  match cmpImm? rhs with
+  | some i => return (lPre, rL, .imm i)
+  | none =>
+    let (rPre, rR) ← argReg 9 regMap rhs
+    return (lPre ++ rPre, rL, .reg rR)
+
+theorem slotsLen_jccInsn (cond : JmpCond) (rL : Reg) (off : Int16) (src : CmpSrc) :
+    slotsLen [jccInsn cond rL off src] = 1 := by
+  cases src <;> rfl
+
 /-- `dst := lhs op rhs` for a binary primitive with register operands: `emitAluOp` for
-    arithmetic, and for a comparison `mov dst, 1; jcc lhs, rhs, +1; mov dst, 0` with the
-    operands loaded into `r8` and `r9`. -/
+    arithmetic; for a comparison, the conditional jump on the operands followed by
+    `mov dst, 0; ja +1; mov dst, 1`. The jump reads the operands before `dst` is written, so
+    `dst` may be the register of either operand. -/
 def emitPrimOpReg (regMap : RegMap) (dst : Reg) (op : LcnfPrimOp) (lhs rhs : LcnfArg) :
     Except CompileError (List Insn) := do
   match primOpAlu? op with
@@ -368,10 +405,8 @@ def emitPrimOpReg (regMap : RegMap) (dst : Reg) (op : LcnfPrimOp) (lhs rhs : Lcn
   | none =>
     match primOpToCmp? op with
     | some cond =>
-      let lInsns ← emitLoadArg 8 regMap lhs
-      let rInsns ← emitLoadArg 9 regMap rhs
-      return lInsns ++ rInsns ++
-        [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0]
+      let (pre, rL, src) ← emitCmpOperands regMap lhs rhs
+      return pre ++ [jccInsn cond rL 2 src, .alu64Imm .mov dst 0, .ja 1, .alu64Imm .mov dst 1]
     | none => throw .illTyped
 
 /-- Emit a `.many`-quantity `LcnfLetRhs` into destination register `dst < 7`.
@@ -531,12 +566,10 @@ def compileCode (regMap : RegMap) (jpMap : JpMap) (pc : Nat) :
     let bodyInsns ← compileCode regMap jpMap (pc + slotsLen storeInsns) body
     return storeInsns ++ bodyInsns
   | .assertGuard cond lhs rhs errCode _ body => do
-    let lInsns ← emitLoadArg 8 regMap lhs
-    let rInsns ← emitLoadArg 9 regMap rhs
+    let (pre, rL, src) ← emitCmpOperands regMap lhs rhs
     let abortSeq := emitLoadU64 0 errCode ++ [.exit]
     let off ← checkedInt16Off (slotsLen abortSeq : Int)
-    let jcc := Insn.jcc64Reg cond 8 9 off
-    let prefixInsns := lInsns ++ rInsns ++ [jcc] ++ abortSeq
+    let prefixInsns := pre ++ [jccInsn cond rL off src] ++ abortSeq
     let bodyInsns ← compileCode regMap jpMap (pc + slotsLen prefixInsns) body
     return prefixInsns ++ bodyInsns
   | .jpDecl jpId params jpBody body => do
@@ -576,14 +609,13 @@ def compileCode (regMap : RegMap) (jpMap : JpMap) (pc : Nat) :
     let off ← checkedInt16Off ((cjp.targetPc : Int) - ((pcJa : Int) + 1))
     return moveInsns ++ [.ja off]
   | .ifCond cond lhs rhs thenBranch elseBranch => do
-    let lInsns ← emitLoadArg 8 regMap lhs
-    let rInsns ← emitLoadArg 9 regMap rhs
-    let pcElse := pc + slotsLen lInsns + slotsLen rInsns + 1
+    let (pre, rL, src) ← emitCmpOperands regMap lhs rhs
+    let pcElse := pc + slotsLen pre + 1
     let elseInsns ← compileCode regMap jpMap pcElse elseBranch
     let off ← checkedInt16Off (slotsLen elseInsns : Int)
     let pcThen := pcElse + slotsLen elseInsns
     let thenInsns ← compileCode regMap jpMap pcThen thenBranch
-    return lInsns ++ rInsns ++ [.jcc64Reg cond 8 9 off] ++ elseInsns ++ thenInsns
+    return pre ++ [jccInsn cond rL off src] ++ elseInsns ++ thenInsns
   | .casesTag scrut arms defaultArm => do
     let sInsns ← emitLoadArg 8 regMap scrut
     let pc0 := pc + slotsLen sInsns

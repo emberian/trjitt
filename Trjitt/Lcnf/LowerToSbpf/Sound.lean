@@ -336,6 +336,101 @@ private theorem argReg_val {scratch : Reg} {regMap : RegMap} {a : LcnfArg} {pre 
     exact absurd hemit.2.symm hne
   | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
 
+private theorem cmpImm?_val {a : LcnfArg} {i : Int32} {impEnv : ImpEnv} {v : UInt64}
+    (h : cmpImm? a = some i) (hv : evalImpArg impEnv a = some v) : sext32To64 i = v := by
+  cases a with
+  | litU64 u =>
+    simp only [cmpImm?] at h
+    split at h
+    · rename_i hs
+      simp only [Option.some.injEq] at h
+      subst h
+      simp only [evalImpArg, Option.some.injEq] at hv
+      subst hv
+      exact beq_iff_eq.mp hs
+    · cases h
+  | var _ => simp [cmpImm?] at h
+  | erased => simp [cmpImm?] at h
+
+/-- Running the operand code of a compare leaves the left operand in `rL`, makes the right
+    operand read as `rv`, and changes no register of `r0..r6`. -/
+private theorem exec_emitCmpOperands {prog : VerifiedProgram} {impEnv : ImpEnv}
+    {regMap : RegMap} {lhs rhs : LcnfArg} {pre : List Insn} {rL : Reg} {src : CmpSrc}
+    {lv rv : UInt64}
+    (hwf : RegMapWf regMap) (hemit : emitCmpOperands regMap lhs rhs = .ok (pre, rL, src))
+    (hlv : evalImpArg impEnv lhs = some lv) (hrv : evalImpArg impEnv rhs = some rv) :
+    ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc pre →
+      ExecSteps prog pre.length st (fun st' =>
+        st'.pc = st.pc + slotsLen pre ∧ st'.mem = st.mem ∧
+        st'.getReg rL = lv ∧ src.val st' = rv ∧
+        ∀ r, r.toNat < 7 → st'.getReg r = st.getReg r) := by
+  intro st hsz hagree hcode
+  simp only [emitCmpOperands, bind, Except.bind] at hemit
+  cases hL : argReg 8 regMap lhs with
+  | error _ => simp [hL] at hemit
+  | ok p =>
+    obtain ⟨lPre, rL'⟩ := p
+    simp only [hL] at hemit
+    cases hI : cmpImm? rhs with
+    | some i =>
+      simp only [hI, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+      obtain ⟨rfl, rfl, rfl⟩ := hemit
+      refine ExecSteps.weaken (exec_argReg hagree hlv hL hcode (by simp; omega)) fun st1 hP1 => ?_
+      exact ⟨hP1.1, hP1.2.1, hP1.2.2.1, cmpImm?_val hI hrv,
+        fun r hr7 => hP1.2.2.2 r (fun h => by subst h; simp at hr7)⟩
+    | none =>
+      simp only [hI] at hemit
+      cases hR : argReg 9 regMap rhs with
+      | error _ => simp [hR] at hemit
+      | ok q =>
+        obtain ⟨rPre, rR⟩ := q
+        simp only [hR, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+        obtain ⟨rfl, rfl, rfl⟩ := hemit
+        obtain ⟨hcL, hcR⟩ := CodeAt.split_append hcode
+        rw [List.length_append]
+        refine ExecSteps.trans (exec_argReg hagree hlv hL hcL (by simp; omega))
+          fun st1 hP1 hsz1 _ => ?_
+        obtain ⟨hpc1, hmem1, hrL1, hoth1⟩ := hP1
+        have hagree1 : RegsAgree impEnv regMap st1 := regsAgree_frame hagree fun r hr => by
+          rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
+          have := hwf p hp
+          exact hoth1 p.2 (fun h => by rw [h] at this; simp at this)
+        refine ExecSteps.weaken (exec_argReg hagree1 hrv hR (by rw [hpc1]; exact hcR)
+          (by simp; omega)) fun st2 hP2 => ?_
+        obtain ⟨hpc2, hmem2, hrR2, hoth2⟩ := hP2
+        have hrL9 : rL' ≠ 9 := by
+          rcases argReg_reg hwf hL with h | ⟨h, _⟩
+          · subst h; decide
+          · intro h9; subst h9; simp at h
+        refine ⟨by rw [hpc2, hpc1, slotsLen_append, Nat.add_assoc], hmem2.trans hmem1,
+          (hoth2 rL' hrL9).trans hrL1, hrR2, fun r hr7 => ?_⟩
+        rw [hoth2 r (fun h => by subst h; simp at hr7), hoth1 r (fun h => by subst h; simp at hr7)]
+
+/-- The operand code of a compare followed by its conditional jump (`off` the checked encoding
+    of `skip`) goes `skip` slots past the jump when `lv cond rv` holds and to the slot after
+    the jump otherwise, changing no register of `r0..r6`. -/
+private theorem exec_cmpJcc {prog : VerifiedProgram} {impEnv : ImpEnv}
+    {regMap : RegMap} {cond : JmpCond} {lhs rhs : LcnfArg} {pre : List Insn} {rL : Reg}
+    {src : CmpSrc} {lv rv : UInt64} {off : Int16} {skip : Nat}
+    (hwf : RegMapWf regMap) (hemit : emitCmpOperands regMap lhs rhs = .ok (pre, rL, src))
+    (hlv : evalImpArg impEnv lhs = some lv) (hrv : evalImpArg impEnv rhs = some rv)
+    (hoff : checkedInt16Off (skip : Int) = .ok off) :
+    ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st →
+      CodeAt prog st.pc (pre ++ [jccInsn cond rL off src]) →
+      ExecSteps prog (pre.length + 1) st (fun st' =>
+        st'.pc = (if evalJcc64 cond lv rv then st.pc + slotsLen pre + 1 + skip
+                  else st.pc + slotsLen pre + 1) ∧
+        st'.mem = st.mem ∧ ∀ r, r.toNat < 7 → st'.getReg r = st.getReg r) := by
+  intro st hsz hagree hcode
+  obtain ⟨hcP, hcJ⟩ := CodeAt.split_append hcode
+  refine ExecSteps.trans (exec_emitCmpOperands hwf hemit hlv hrv st hsz hagree hcP)
+    fun st1 hP1 _ _ => ?_
+  obtain ⟨hpc1, hmem1, hrL1, hsrc1, hoth1⟩ := hP1
+  refine ExecSteps.weaken (exec_jccInsn (by rw [hpc1]; exact hcJ) hoff) fun st2 hP2 => ?_
+  obtain ⟨hpc2, hmem2, hoth2⟩ := hP2
+  refine ⟨?_, hmem2.trans hmem1, fun r hr7 => (hoth2 r).trans (hoth1 r hr7)⟩
+  rw [hpc2, hrL1, hsrc1, hpc1]
+
 /-- The code of `emitAluOp` is a prefix that puts operands with the result `lv op rv` in two
     registers `d` and `s`, the instruction `d := d op s`, and either nothing (`d = dst`) or
     `mov dst, r8` (`d = r8`). The prefix changes no register of `r0..r6` but `dst`. -/
@@ -517,146 +612,67 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
     | none => simp [hcmp, throw, throwThe, MonadExceptOf.throw] at hemit
     | some cond =>
       simp only [hcmp, bind, Except.bind] at hemit
-      cases hl : emitLoadArg 8 regMap lhs with
-      | error _ => simp [hl] at hemit
-      | ok lInsns =>
-        simp only [hl] at hemit
-        cases hr : emitLoadArg 9 regMap rhsArg with
-        | error _ => simp [hr] at hemit
-        | ok rInsns =>
-          simp only [hr] at hemit
-          have hprefix : ∀ (tail : List Insn) (st : VmState),
-              11 ≤ st.regs.size → RegsAgree impEnv regMap st →
-              CodeAt prog st.pc (lInsns ++ rInsns ++ tail) →
-              ExecSteps prog (lInsns.length + rInsns.length) st (fun st2 =>
-                st2.pc = st.pc + slotsLen lInsns + slotsLen rInsns ∧
-                st2.mem = st.mem ∧
-                st2.getReg 8 = lv ∧ st2.getReg 9 = rv ∧
-                ∀ r, r.toNat < 7 → st2.getReg r = st.getReg r) := by
-            intro tail st hsz hagree hcode
-            rw [List.append_assoc] at hcode
-            obtain ⟨hcl, hrest1⟩ := CodeAt.split_append hcode
-            obtain ⟨hcr, _⟩ := CodeAt.split_append hrest1
-            have h1 := exec_emitLoadArg hagree hlv hl hcl (by simp; omega)
-            refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
-            obtain ⟨hpc1, hmem1, hr8_1, hoth1⟩ := hP1
-            have hagree1 : RegsAgree impEnv regMap st1 := fun id r hlu => by
-              obtain ⟨v', hv', hreg⟩ := hagree id r hlu
-              have hr7 : r.toNat < 7 := regMapLookup_lt7 hwf hlu
-              exact ⟨v', hv', (hoth1 r (fun h => by subst h; simp at * <;> omega)).trans hreg⟩
-            have hcr1 : CodeAt prog st1.pc rInsns := by rw [hpc1]; exact hcr
-            have h2 := exec_emitLoadArg hagree1 hrv hr hcr1 (by simp; omega)
-            refine ExecSteps.weaken h2 fun st2 hP2 => ?_
-            obtain ⟨hpc2, hmem2, hr9_2, hoth2⟩ := hP2
-            refine ⟨by omega, hmem2.trans hmem1,
-              (hoth2 8 (by decide)).trans hr8_1, hr9_2, fun r hr7 => ?_⟩
-            exact (hoth2 r (fun h => by subst h; simp at * <;> omega)).trans (hoth1 r (fun h => by subst h; simp at * <;> omega))
-          simp only [hcmp, pure, Except.pure, Except.ok.injEq] at hemit
-          subst hemit
-          rw [evalPrimOp_eq_cmp hcmp lv rv]
-          dsimp only
-          cases hcond : evalJcc64 cond lv rv with
-          | true =>
-            simp only [↓reduceIte]
-            refine ⟨lInsns.length + rInsns.length + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
-            have hpre := hprefix [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] st hsz hagree hcode
-            obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
-            have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                st3.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem ∧
-                st3.getReg 8 = lv ∧ st3.getReg 9 = rv ∧ st3.getReg dst = 1 ∧
-                ∀ r, r.toNat < 7 → r ≠ dst → st3.getReg r = st.getReg r) := by
-              refine ExecSteps.trans hpre fun st2 hP2 hsz2 _ => ?_
-              obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-              have hct2 : CodeAt prog st2.pc [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
-                rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact htail0
-              obtain ⟨_, hpc1, hinsn1, _⟩ := CodeAt.head hct2
-              refine ExecSteps.step1 hpc1 hinsn1
-                (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg dst 1) with pc := st2.pc + 1 }) ?_
-              intro hcu
-              have hs := stepInsn_at hcu hpc1 hinsn1
-              have hs1 : sext32To64 (1 : Int32) = (1 : UInt64) := rfl
-              simp only [evalAlu64, hs1] at hs
-              refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-              exact ⟨by dsimp only; omega, hmem2,
-                (vmState_getReg_setReg_ne _ dst 8 _ (fun h => by subst h; simp at * <;> omega)).trans hr8,
-                (vmState_getReg_setReg_ne _ dst 9 _ (fun h => by subst h; simp at * <;> omega)).trans hr9,
-                vmState_getReg_setReg_self _ dst 1 (by simp; omega),
-                fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth2 r hr7)⟩
-            refine ExecSteps.trans hstep23 fun st3 hP3 hsz3 _ => ?_
-            obtain ⟨hpc3, hmem3, hr8, hr9, hdst1, hoth3⟩ := hP3
-            have hct3 : CodeAt prog st3.pc [.jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
-              have hhd := (CodeAt.head htail0).2.2.2
-              simpa [hpc3, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
-            obtain ⟨_, hpcJ, hinsnJ, _⟩ := CodeAt.head hct3
-            refine ExecSteps.step1 hpcJ hinsnJ
-              (st' := { st3 with cu := st3.cu - 1, pc := st3.pc + 2 }) ?_
-            intro hcu
-            have hs := stepInsn_at hcu hpcJ hinsnJ
-            change stepInsn prog defaultSyscallHandler st3 =
-              .cont { st3 with cu := st3.cu - 1, pc := if evalJcc64 cond (st3.getReg 8) (st3.getReg 9) then jumpTargetPc st3.pc 1 else st3.pc + 1 } at hs
-            rw [hr8, hr9, hcond, jumpTargetPc_one] at hs
-            simp only [↓reduceIte] at hs
-            exact ⟨hs, rfl, rfl, rfl, by simp [slotsLen_append, Insn.slots]; omega, hmem3, hdst1, hoth3⟩
-          | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte]
-            refine ⟨lInsns.length + rInsns.length + 1 + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
-            have hpre := hprefix [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] st hsz hagree hcode
-            obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
-            have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                st3.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem ∧
-                st3.getReg 8 = lv ∧ st3.getReg 9 = rv ∧
-                ∀ r, r.toNat < 7 → r ≠ dst → st3.getReg r = st.getReg r) := by
-              refine ExecSteps.trans hpre fun st2 hP2 hsz2 _ => ?_
-              obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-              have hct2 : CodeAt prog st2.pc [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
-                rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact htail0
-              obtain ⟨_, hpc1, hinsn1, _⟩ := CodeAt.head hct2
-              refine ExecSteps.step1 hpc1 hinsn1
-                (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg dst 1) with pc := st2.pc + 1 }) ?_
-              intro hcu
-              have hs := stepInsn_at hcu hpc1 hinsn1
-              have hs1 : sext32To64 (1 : Int32) = (1 : UInt64) := rfl
-              simp only [evalAlu64, hs1] at hs
-              refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-              exact ⟨by dsimp only; omega, hmem2,
-                (vmState_getReg_setReg_ne _ dst 8 _ (fun h => by subst h; simp at * <;> omega)).trans hr8,
-                (vmState_getReg_setReg_ne _ dst 9 _ (fun h => by subst h; simp at * <;> omega)).trans hr9,
-                fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth2 r hr7)⟩
-            have hstep34 : ExecSteps prog (lInsns.length + rInsns.length + 1 + 1) st (fun st4 =>
-                st4.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 + 1 ∧ st4.mem = st.mem ∧
-                ∀ r, r.toNat < 7 → r ≠ dst → st4.getReg r = st.getReg r) := by
-              refine ExecSteps.trans hstep23 fun st3 hP3 hsz3 _ => ?_
-              obtain ⟨hpc3, hmem3, hr8, hr9, hoth3⟩ := hP3
-              have hct3 : CodeAt prog st3.pc [.jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
-                have hhd := (CodeAt.head htail0).2.2.2
-                simpa [hpc3, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
-              obtain ⟨_, hpcJ, hinsnJ, _⟩ := CodeAt.head hct3
-              refine ExecSteps.step1 hpcJ hinsnJ
-                (st' := { st3 with cu := st3.cu - 1, pc := st3.pc + 1 }) ?_
-              intro hcu
-              have hs := stepInsn_at hcu hpcJ hinsnJ
-              change stepInsn prog defaultSyscallHandler st3 =
-                .cont { st3 with cu := st3.cu - 1, pc := if evalJcc64 cond (st3.getReg 8) (st3.getReg 9) then jumpTargetPc st3.pc 1 else st3.pc + 1 } at hs
-              rw [hr8, hr9, hcond] at hs
-              simp only [Bool.false_eq_true, ↓reduceIte] at hs
-              exact ⟨hs, rfl, rfl, rfl, by dsimp only; omega, hmem3, hoth3⟩
-            refine ExecSteps.trans hstep34 fun st4 hP4 hsz4 _ => ?_
-            obtain ⟨hpc4, hmem4, hoth4⟩ := hP4
-            have hct4 : CodeAt prog st4.pc [.alu64Imm .mov dst 0] := by
-              have hhd := (CodeAt.head (CodeAt.head htail0).2.2.2).2.2.2
-              simpa [hpc4, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
-            obtain ⟨_, hpc0, hinsn0⟩ := CodeAt.singleton hct4
-            refine ExecSteps.step1 hpc0 hinsn0
-              (st' := { (({ st4 with cu := st4.cu - 1 } : VmState).setReg dst 0) with pc := st4.pc + 1 }) ?_
-            intro hcu
-            have hs := stepInsn_at hcu hpc0 hinsn0
-            have hs0 : sext32To64 (0 : Int32) = (0 : UInt64) := rfl
-            simp only [evalAlu64, hs0] at hs
-            refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-            exact ⟨by dsimp only; simp [slotsLen_append, Insn.slots]; omega, hmem4,
-              vmState_getReg_setReg_self _ dst 0 (by simp; omega),
-              fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth4 r hr7 hrNe)⟩
-
+      cases hc : emitCmpOperands regMap lhs rhsArg with
+      | error _ => simp [hc] at hemit
+      | ok t =>
+        obtain ⟨pre, rL, src⟩ := t
+        simp only [hc, pure, Except.pure, Except.ok.injEq] at hemit
+        subst hemit
+        rw [evalPrimOp_eq_cmp hcmp lv rv]
+        have hjcc := exec_cmpJcc (prog := prog) (cond := cond) hwf hc hlv hrv
+          (off := 2) (skip := 2) rfl
+        have hsplit : pre ++ [jccInsn cond rL 2 src, .alu64Imm .mov dst 0, .ja 1,
+            .alu64Imm .mov dst 1] = pre ++ [jccInsn cond rL 2 src] ++ [.alu64Imm .mov dst 0] ++
+            [.ja 1] ++ [.alu64Imm .mov dst 1] := by simp
+        have hsl1 : ∀ (d : Reg) (i : Int32), slotsLen [.alu64Imm .mov d i] = 1 := fun _ _ => rfl
+        have hslJa : slotsLen [.ja 1] = 1 := rfl
+        cases hcond : evalJcc64 cond lv rv with
+        | true =>
+          refine ⟨pre.length + 1 + 1, by simp, fun st hsz hagree hcode => ?_⟩
+          rw [hsplit] at hcode
+          obtain ⟨hc123, hc4⟩ := CodeAt.split_append hcode
+          obtain ⟨hc12, _⟩ := CodeAt.split_append hc123
+          obtain ⟨hc1, _⟩ := CodeAt.split_append hc12
+          refine ExecSteps.trans (hjcc st hsz hagree hc1) fun st1 hP1 hsz1 _ => ?_
+          obtain ⟨hpc1, hmem1, hoth1⟩ := hP1
+          simp only [hcond, ↓reduceIte] at hpc1
+          have hp4 : st1.pc = st.pc + slotsLen (pre ++ [jccInsn cond rL 2 src] ++
+              [.alu64Imm .mov dst 0] ++ [.ja 1]) := by
+            rw [hpc1]; simp only [slotsLen_append, slotsLen_jccInsn, hsl1, hslJa]; omega
+          refine ExecSteps.weaken (exec_movImm (by rw [hp4]; exact hc4) (by omega))
+            fun st2 hP2 => ?_
+          obtain ⟨hpc2, hmem2, hdst2, hoth2⟩ := hP2
+          refine ⟨by rw [hpc2, hp4, hsplit]; simp only [slotsLen_append, hsl1]; omega,
+            hmem2.trans hmem1, by rw [hdst2]; rfl,
+            fun r hr7 hrd => (hoth2 r hrd).trans (hoth1 r hr7)⟩
+        | false =>
+          refine ⟨pre.length + 1 + 1 + 1, by simp, fun st hsz hagree hcode => ?_⟩
+          rw [hsplit] at hcode
+          obtain ⟨hc123, _⟩ := CodeAt.split_append hcode
+          obtain ⟨hc12, hc3⟩ := CodeAt.split_append hc123
+          obtain ⟨hc1, hc2⟩ := CodeAt.split_append hc12
+          have hj : ExecSteps prog (pre.length + 1 + 1) st (fun st2 =>
+              st2.pc = st.pc + slotsLen (pre ++ [jccInsn cond rL 2 src] ++
+                [.alu64Imm .mov dst 0]) ∧ st2.mem = st.mem ∧ st2.getReg dst = 0 ∧
+              ∀ r, r.toNat < 7 → r ≠ dst → st2.getReg r = st.getReg r) := by
+            refine ExecSteps.trans (hjcc st hsz hagree hc1) fun st1 hP1 hsz1 _ => ?_
+            obtain ⟨hpc1, hmem1, hoth1⟩ := hP1
+            simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hpc1
+            have hp2 : st1.pc = st.pc + slotsLen (pre ++ [jccInsn cond rL 2 src]) := by
+              rw [hpc1, slotsLen_append, slotsLen_jccInsn]; omega
+            refine ExecSteps.weaken (exec_movImm (by rw [hp2]; exact hc2) (by omega))
+              fun st2 hP2 => ?_
+            obtain ⟨hpc2, hmem2, hdst2, hoth2⟩ := hP2
+            exact ⟨by rw [hpc2, hp2, slotsLen_append (pre ++ _), hsl1]; omega, hmem2.trans hmem1,
+              by rw [hdst2]; rfl, fun r hr7 hrd => (hoth2 r hrd).trans (hoth1 r hr7)⟩
+          refine ExecSteps.trans hj fun st2 hP2 hsz2 _ => ?_
+          obtain ⟨hpc2, hmem2, hdst2, hoth2⟩ := hP2
+          refine ExecSteps.weaken (exec_ja (skip := 1) (by rw [hpc2]; exact hc3) rfl)
+            fun st3 hP3 => ?_
+          obtain ⟨hpc3, hmem3, hoth3⟩ := hP3
+          refine ⟨by rw [hpc3, hpc2, hsplit]; simp only [slotsLen_append, hsl1, hslJa]; omega,
+            hmem3.trans hmem2, (hoth3 dst).trans hdst2,
+            fun r hr7 hrd => (hoth3 r).trans (hoth2 r hr7 hrd)⟩
 
 /-- Soundness of `emitManyRhs` for both normal values (including direct `alu64Imm` and
     direct-`dst` `.endian`) and `.divByZeroOrOverflow` traps! -/
@@ -1448,113 +1464,68 @@ theorem compileCode_sound (prog : VerifiedProgram) :
       simp only [checkQttLinearCode, Bool.and_eq_true] at hck
       obtain ⟨⟨⟨_, _⟩, _⟩, hckBody⟩ := hck
       simp only [compileCode, bind, Except.bind] at hcomp
-      cases hl : emitLoadArg 8 regMap lhs with
-      | error _ => simp [hl] at hcomp
-      | ok lInsns =>
-        simp only [hl] at hcomp
-        cases hr : emitLoadArg 9 regMap rhs with
-        | error _ => simp [hr] at hcomp
-        | ok rInsns =>
-          simp only [hr] at hcomp
-          let abortSeq := emitLoadU64 0 errCode ++ [.exit]
-          cases hoff : checkedInt16Off (slotsLen abortSeq : Int) with
-          | error _ => simp [abortSeq, hoff] at hcomp
-          | ok off =>
-            simp only [abortSeq, hoff] at hcomp
-            let prefixInsns := lInsns ++ rInsns ++ [.jcc64Reg cond 8 9 off] ++ abortSeq
-            cases hbc : compileCode regMap jpMap (pc + slotsLen prefixInsns) body with
-            | error _ => simp only [prefixInsns, abortSeq, hbc] at hcomp; cases hcomp
-            | ok bodyInsns =>
-              simp only [prefixInsns, abortSeq, hbc, pure, Except.pure, Except.ok.injEq] at hcomp
-              subst hcomp
-              obtain ⟨hcodePre, hcodeBody⟩ := CodeAt.split_append hcode
-              obtain ⟨hcodeLRJ, hcodeAbort⟩ := CodeAt.split_append hcodePre
-              obtain ⟨hcodeLR, hcodeJcc⟩ := CodeAt.split_append hcodeLRJ
-              obtain ⟨hcodeL, hcodeR⟩ := CodeAt.split_append hcodeLR
-              simp only [evalLcnfImp] at hev
-              cases hlv : evalImpArg impEnv lhs <;> cases hrv : evalImpArg impEnv rhs <;>
-                simp only [hlv, hrv] at hev
-              · exact absurd hev.symm hnt
-              · exact absurd hev.symm hnt
-              · exact absurd hev.symm hnt
-              · rename_i lv rv
-                have hloadLR : ∀ st, st.pc = pc → 11 ≤ st.regs.size → RegsAgree impEnv regMap st →
-                    ExecSteps prog (lInsns.length + rInsns.length) st (fun st2 =>
-                      st2.pc = pc + slotsLen lInsns + slotsLen rInsns ∧
-                      st2.mem = st.mem ∧ st2.getReg 8 = lv ∧ st2.getReg 9 = rv ∧
-                      ∀ r, r.toNat < 7 → st2.getReg r = st.getReg r) := by
-                  intro st hpc hsz hagree
-                  have h1 := exec_emitLoadArg hagree hlv hl (hpc ▸ hcodeL) (by simp; omega)
-                  refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
-                  obtain ⟨hpc1, hmem1, hr8, hoth1⟩ := hP1
-                  have hagree1 : RegsAgree impEnv regMap st1 :=
-                    regsAgree_frame hagree fun r hr => by
-                      rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
-                      have := hwf p hp; exact hoth1 p.2 (fun h => by rw [h] at this; simp at this)
-                  have h2 := exec_emitLoadArg hagree1 hrv hr (by rw [hpc1, hpc]; exact hcodeR) (by simp; omega)
-                  refine ExecSteps.weaken h2 fun st2 hP2 => ?_
-                  exact ⟨by omega, hP2.2.1.trans hmem1, (hP2.2.2.2 8 (by decide)).trans hr8,
-                    hP2.2.2.1, fun r hr7 => (hP2.2.2.2 r (fun h => by subst h; simp at * <;> omega)).trans
-                      (hoth1 r (fun h => by subst h; simp at * <;> omega))⟩
-                cases hc : evalJcc64 cond lv rv with
-                | false =>
-                  simp only [hc, Bool.false_eq_true, ↓reduceIte] at hev
-                  subst hev
-                  refine ⟨lInsns.length + rInsns.length + 1 + (1 + 1), by steps_bound, fun st hpc hfr hsz hmem hagree _ => ?_⟩
-                  have hpre : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                      st3.pc = pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem) :=
-                    ExecSteps.trans (hloadLR st hpc hsz hagree) fun st2 hP2 _ _ => by
-                      obtain ⟨hpc2, hmem2, hr8, hr9, _⟩ := hP2
-                      have hcj2 : CodeAt prog st2.pc [.jcc64Reg cond 8 9 off] := by
-                        rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact hcodeJcc
-                      obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton hcj2
-                      refine ExecSteps.step1 hpcJ hinsnJ
-                        (st' := { st2 with cu := st2.cu - 1, pc := st2.pc + 1 }) ?_
-                      intro hcu
-                      have hs := stepInsn_at hcu hpcJ hinsnJ
-                      change stepInsn prog defaultSyscallHandler st2 =
-                        .cont { st2 with cu := st2.cu - 1, pc := if evalJcc64 cond (st2.getReg 8) (st2.getReg 9) then jumpTargetPc st2.pc off else st2.pc + 1 } at hs
-                      rw [hr8, hr9, hc] at hs; simp only [Bool.false_eq_true, ↓reduceIte] at hs
-                      exact ⟨hs, rfl, rfl, rfl, by simp [slotsLen_append, Insn.slots]; omega, hmem2⟩
-                  refine ExecSteps.then_halt hpre fun st3 hP3 hsz3 hfr3 => ?_
-                  obtain ⟨hpc3, hmem3⟩ := hP3
-                  have hab := exec_abortSeq hcodeAbort st3
-                    (by simp [slotsLen_append, Insn.slots]; omega) (hfr3.trans hfr) (by omega) (hmem3.trans hmem)
-                  exact fun fuel hf hcu => by
-                    obtain ⟨st', hrun, hr0, hm'⟩ := hab fuel hf hcu
-                    exact ⟨st', hrun, rfl, hr0, hm'⟩
-                | true =>
-                  simp only [hc, ↓reduceIte] at hev
-                  obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
-                    (pc + slotsLen prefixInsns) body bodyInsns res
-                    hckBody hwf hjpRel hbc hcodeBody hev hno hnt
-                  refine ⟨lInsns.length + rInsns.length + 1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
-                  have hpre : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                      st3.pc = pc + slotsLen prefixInsns ∧ st3.mem = st.mem ∧
-                      ∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) :=
-                    ExecSteps.trans (hloadLR st hpc hsz hagree) fun st2 hP2 _ _ => by
-                    obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-                    have hcj2 : CodeAt prog st2.pc [.jcc64Reg cond 8 9 off] := by
-                      rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact hcodeJcc
-                    obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton hcj2
-                    refine ExecSteps.step1 hpcJ hinsnJ
-                      (st' := { st2 with cu := st2.cu - 1, pc := st2.pc + 1 + slotsLen abortSeq }) ?_
-                    intro hcu
-                    have hs := stepInsn_at hcu hpcJ hinsnJ
-                    change stepInsn prog defaultSyscallHandler st2 =
-                      .cont { st2 with cu := st2.cu - 1, pc := if evalJcc64 cond (st2.getReg 8) (st2.getReg 9) then jumpTargetPc st2.pc off else st2.pc + 1 } at hs
-                    rw [hr8, hr9, hc, jumpTargetPc_fwd_of_checked hoff] at hs
-                    simp only [↓reduceIte] at hs
-                    exact ⟨hs, rfl, rfl, rfl, by simp [prefixInsns, slotsLen_append, Insn.slots]; omega,
-                      hmem2, hoth2⟩
-                  refine ExecSteps.then_halt hpre fun st3 hP3 hsz3 hfr3 => ?_
-                  obtain ⟨hpc3, hmem3, hoth3⟩ := hP3
-                  have hagree3 : RegsAgree impEnv regMap st3 :=
-                    regsAgree_frame hagree fun r hr => by
-                      rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩; exact hoth3 p.2 (hwf p hp)
-                  have hcap3 : JpCapturedAgree jpMap impJps st3 :=
-                    jpCapturedAgree_frame hcap fun r hr => hoth3 r (jpMapProtectedRegs_lt7 hjpRel r hr)
-                  exact hBody st3 hpc3 (hfr3.trans hfr) (by omega) (hmem3.trans hmem) hagree3 hcap3
+      cases hops : emitCmpOperands regMap lhs rhs with
+      | error _ => simp [hops] at hcomp
+      | ok t =>
+        obtain ⟨pre, rL, src⟩ := t
+        simp only [hops] at hcomp
+        let abortSeq := emitLoadU64 0 errCode ++ [.exit]
+        cases hoff : checkedInt16Off (slotsLen abortSeq : Int) with
+        | error _ => simp [abortSeq, hoff] at hcomp
+        | ok off =>
+          simp only [abortSeq, hoff] at hcomp
+          let prefixInsns := pre ++ [jccInsn cond rL off src] ++ abortSeq
+          cases hbc : compileCode regMap jpMap (pc + slotsLen prefixInsns) body with
+          | error _ => simp only [prefixInsns, abortSeq, hbc] at hcomp; cases hcomp
+          | ok bodyInsns =>
+            simp only [prefixInsns, abortSeq, hbc, pure, Except.pure, Except.ok.injEq] at hcomp
+            subst hcomp
+            obtain ⟨hcodePre, hcodeBody⟩ := CodeAt.split_append hcode
+            obtain ⟨hcodePJ, hcodeAbort⟩ := CodeAt.split_append hcodePre
+            simp only [evalLcnfImp] at hev
+            cases hlv : evalImpArg impEnv lhs <;> cases hrv : evalImpArg impEnv rhs <;>
+              simp only [hlv, hrv] at hev
+            · exact absurd hev.symm hnt
+            · exact absurd hev.symm hnt
+            · exact absurd hev.symm hnt
+            · rename_i lv rv
+              have hjcc := exec_cmpJcc (prog := prog) (cond := cond) hwf hops hlv hrv hoff
+              have hslPJ : slotsLen (pre ++ [jccInsn cond rL off src]) = slotsLen pre + 1 := by
+                rw [slotsLen_append, slotsLen_jccInsn]
+              cases hc : evalJcc64 cond lv rv with
+              | false =>
+                simp only [hc, Bool.false_eq_true, ↓reduceIte] at hev
+                subst hev
+                refine ⟨pre.length + 1 + (1 + 1), by steps_bound,
+                  fun st hpc hfr hsz hmem hagree _ => ?_⟩
+                refine ExecSteps.then_halt (hjcc st hsz hagree (hpc ▸ hcodePJ))
+                  fun st3 hP3 hsz3 hfr3 => ?_
+                obtain ⟨hpc3, hmem3, _⟩ := hP3
+                simp only [hc, Bool.false_eq_true, ↓reduceIte] at hpc3
+                have hab := exec_abortSeq hcodeAbort st3
+                  (by rw [hpc3, hslPJ, hpc]; omega) (hfr3.trans hfr) (by omega) (hmem3.trans hmem)
+                exact fun fuel hf hcu => by
+                  obtain ⟨st', hrun, hr0, hm'⟩ := hab fuel hf hcu
+                  exact ⟨st', hrun, rfl, hr0, hm'⟩
+              | true =>
+                simp only [hc, ↓reduceIte] at hev
+                obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
+                  (pc + slotsLen prefixInsns) body bodyInsns res
+                  hckBody hwf hjpRel hbc hcodeBody hev hno hnt
+                refine ⟨pre.length + 1 + kBody, by steps_bound,
+                  fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                refine ExecSteps.then_halt (hjcc st hsz hagree (hpc ▸ hcodePJ))
+                  fun st3 hP3 hsz3 hfr3 => ?_
+                obtain ⟨hpc3, hmem3, hoth3⟩ := hP3
+                simp only [hc, ↓reduceIte] at hpc3
+                have hagree3 : RegsAgree impEnv regMap st3 :=
+                  regsAgree_frame hagree fun r hr => by
+                    rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩; exact hoth3 p.2 (hwf p hp)
+                have hcap3 : JpCapturedAgree jpMap impJps st3 :=
+                  jpCapturedAgree_frame hcap fun r hr => hoth3 r (jpMapProtectedRegs_lt7 hjpRel r hr)
+                exact hBody st3 (by rw [hpc3, hpc]; simp only [prefixInsns, slotsLen_append,
+                    slotsLen_jccInsn]; omega)
+                  (hfr3.trans hfr) (by omega) (hmem3.trans hmem) hagree3 hcap3
     | jpDecl jpId params jpBody body =>
       simp only [checkQttLinearCode] at hck
       cases hjp : checkJpParams manyVars params with
@@ -1843,120 +1814,80 @@ theorem compileCode_sound (prog : VerifiedProgram) :
       simp only [checkQttLinearCode, Bool.and_eq_true] at hck
       obtain ⟨⟨⟨_, _⟩, hckT⟩, hckF⟩ := hck
       simp only [compileCode, bind, Except.bind] at hcomp
-      cases hl : emitLoadArg 8 regMap lhs with
-      | error _ => simp [hl] at hcomp
-      | ok lInsns =>
-        simp only [hl] at hcomp
-        cases hr : emitLoadArg 9 regMap rhs with
-        | error _ => simp [hr] at hcomp
-        | ok rInsns =>
-          simp only [hr] at hcomp
-          let pcElse := pc + slotsLen lInsns + slotsLen rInsns + 1
-          cases heC : compileCode regMap jpMap pcElse elseB with
-          | error _ => simp [pcElse, heC] at hcomp
-          | ok elseInsns =>
-            simp only [pcElse, heC] at hcomp
-            cases hoff : checkedInt16Off (slotsLen elseInsns : Int) with
-            | error _ => simp [hoff] at hcomp
-            | ok off =>
-              simp only [hoff] at hcomp
-              let pcThen := pcElse + slotsLen elseInsns
-              cases htC : compileCode regMap jpMap pcThen thenB with
-              | error _ => simp only [pcElse, pcThen, htC] at hcomp; cases hcomp
-              | ok thenInsns =>
-                simp only [pcElse, pcThen, htC, pure, Except.pure, Except.ok.injEq] at hcomp
-                subst hcomp
-                obtain ⟨hcodeRest1, hcodeThen⟩ := CodeAt.split_append hcode
-                obtain ⟨hcodeRest2, hcodeElse⟩ := CodeAt.split_append hcodeRest1
-                obtain ⟨hcodeLR, hcodeJcc⟩ := CodeAt.split_append hcodeRest2
-                obtain ⟨hcodeL, hcodeR⟩ := CodeAt.split_append hcodeLR
-                simp only [evalLcnfImp] at hev
-                cases hlv : evalImpArg impEnv lhs <;> cases hrv : evalImpArg impEnv rhs <;>
-                  simp only [hlv, hrv] at hev
-                · exact absurd hev.symm hnt
-                · exact absurd hev.symm hnt
-                · exact absurd hev.symm hnt
-                · rename_i lv rv
-                  have hloadLR : ∀ st, st.pc = pc → 11 ≤ st.regs.size → RegsAgree impEnv regMap st →
-                      ExecSteps prog (lInsns.length + rInsns.length) st (fun st2 =>
-                        st2.pc = pc + slotsLen lInsns + slotsLen rInsns ∧
-                        st2.mem = st.mem ∧ st2.getReg 8 = lv ∧ st2.getReg 9 = rv ∧
-                        ∀ r, r.toNat < 7 → st2.getReg r = st.getReg r) := by
-                    intro st hpc hsz hagree
-                    have h1 := exec_emitLoadArg hagree hlv hl (hpc ▸ hcodeL) (by simp; omega)
-                    refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
-                    obtain ⟨hpc1, hmem1, hr8, hoth1⟩ := hP1
-                    have hagree1 : RegsAgree impEnv regMap st1 :=
-                      regsAgree_frame hagree fun r hr => by
-                        rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
-                        have := hwf p hp; exact hoth1 p.2 (fun h => by rw [h] at this; simp at this)
-                    have h2 := exec_emitLoadArg hagree1 hrv hr (by rw [hpc1, hpc]; exact hcodeR) (by simp; omega)
-                    refine ExecSteps.weaken h2 fun st2 hP2 => ?_
-                    exact ⟨by omega, hP2.2.1.trans hmem1, (hP2.2.2.2 8 (by decide)).trans hr8,
-                      hP2.2.2.1, fun r hr7 => (hP2.2.2.2 r (fun h => by subst h; simp at * <;> omega)).trans
-                        (hoth1 r (fun h => by subst h; simp at * <;> omega))⟩
-                  cases hc : evalJcc64 cond lv rv with
-                  | false =>
-                    simp only [hc, Bool.false_eq_true, ↓reduceIte] at hev
-                    have hce' : CodeAt prog pcElse elseInsns := by
-                      simpa [pcElse, slotsLen_append, Insn.slots, Nat.add_assoc] using hcodeElse
-                    obtain ⟨kE, hkELe, hE⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
-                      pcElse elseB elseInsns res hckF hwf hjpRel heC hce' hev hno hnt
-                    refine ⟨lInsns.length + rInsns.length + 1 + kE, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
-                    have hpre : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                        st3.pc = pcElse ∧ st3.mem = st.mem ∧ ∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) :=
-                      ExecSteps.trans (hloadLR st hpc hsz hagree) fun st2 hP2 _ _ => by
-                        obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-                        have hcj2 : CodeAt prog st2.pc [.jcc64Reg cond 8 9 off] := by
-                          rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact hcodeJcc
-                        obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton hcj2
-                        refine ExecSteps.step1 hpcJ hinsnJ
-                          (st' := { st2 with cu := st2.cu - 1, pc := pcElse }) ?_
-                        intro hcu
-                        have hs := stepInsn_at hcu hpcJ hinsnJ
-                        change stepInsn prog defaultSyscallHandler st2 =
-                          .cont { st2 with cu := st2.cu - 1, pc := if evalJcc64 cond (st2.getReg 8) (st2.getReg 9) then jumpTargetPc st2.pc off else st2.pc + 1 } at hs
-                        rw [hr8, hr9, hc] at hs; simp only [Bool.false_eq_true, ↓reduceIte] at hs
-                        have hpcEq : st2.pc + 1 = pcElse := by omega
-                        rw [hpcEq] at hs
-                        exact ⟨hs, rfl, rfl, rfl, rfl, hmem2, hoth2⟩
-                    refine ExecSteps.then_halt hpre fun st3 hP3 hsz3 hfr3 => ?_
-                    obtain ⟨hpc3, hmem3, hoth3⟩ := hP3
-                    exact hE st3 hpc3 (hfr3.trans hfr) (by omega) (hmem3.trans hmem)
-                      (regsAgree_frame hagree fun r hr => by
-                        rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩; exact hoth3 p.2 (hwf p hp))
-                      (jpCapturedAgree_frame hcap fun r hr => hoth3 r (jpMapProtectedRegs_lt7 hjpRel r hr))
-                  | true =>
-                    simp only [hc, ↓reduceIte] at hev
-                    have hct' : CodeAt prog pcThen thenInsns := by
-                      simpa [pcThen, pcElse, slotsLen_append, Insn.slots, Nat.add_assoc] using hcodeThen
-                    obtain ⟨kT, hkTLe, hT⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
-                      pcThen thenB thenInsns res hckT hwf hjpRel htC hct' hev hno hnt
-                    refine ⟨lInsns.length + rInsns.length + 1 + kT, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
-                    have hpre : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                        st3.pc = pcThen ∧ st3.mem = st.mem ∧ ∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) :=
-                      ExecSteps.trans (hloadLR st hpc hsz hagree) fun st2 hP2 _ _ => by
-                      obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-                      have hcj2 : CodeAt prog st2.pc [.jcc64Reg cond 8 9 off] := by
-                        rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact hcodeJcc
-                      obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton hcj2
-                      refine ExecSteps.step1 hpcJ hinsnJ
-                        (st' := { st2 with cu := st2.cu - 1, pc := pcThen }) ?_
-                      intro hcu
-                      have hs := stepInsn_at hcu hpcJ hinsnJ
-                      change stepInsn prog defaultSyscallHandler st2 =
-                        .cont { st2 with cu := st2.cu - 1, pc := if evalJcc64 cond (st2.getReg 8) (st2.getReg 9) then jumpTargetPc st2.pc off else st2.pc + 1 } at hs
-                      rw [hr8, hr9, hc, jumpTargetPc_fwd_of_checked hoff] at hs
-                      simp only [↓reduceIte] at hs
-                      have hpcEq : st2.pc + 1 + slotsLen elseInsns = pcThen := by omega
-                      rw [hpcEq] at hs
-                      exact ⟨hs, rfl, rfl, rfl, rfl, hmem2, hoth2⟩
-                    refine ExecSteps.then_halt hpre fun st3 hP3 hsz3 hfr3 => ?_
-                    obtain ⟨hpc3, hmem3, hoth3⟩ := hP3
-                    exact hT st3 hpc3 (hfr3.trans hfr) (by omega) (hmem3.trans hmem)
-                      (regsAgree_frame hagree fun r hr => by
-                        rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩; exact hoth3 p.2 (hwf p hp))
-                      (jpCapturedAgree_frame hcap fun r hr => hoth3 r (jpMapProtectedRegs_lt7 hjpRel r hr))
+      cases hops : emitCmpOperands regMap lhs rhs with
+      | error _ => simp [hops] at hcomp
+      | ok t =>
+        obtain ⟨pre, rL, src⟩ := t
+        simp only [hops] at hcomp
+        let pcElse := pc + slotsLen pre + 1
+        cases heC : compileCode regMap jpMap pcElse elseB with
+        | error _ => simp [pcElse, heC] at hcomp
+        | ok elseInsns =>
+          simp only [pcElse, heC] at hcomp
+          cases hoff : checkedInt16Off (slotsLen elseInsns : Int) with
+          | error _ => simp [hoff] at hcomp
+          | ok off =>
+            simp only [hoff] at hcomp
+            let pcThen := pcElse + slotsLen elseInsns
+            cases htC : compileCode regMap jpMap pcThen thenB with
+            | error _ => simp only [pcElse, pcThen, htC] at hcomp; cases hcomp
+            | ok thenInsns =>
+              simp only [pcElse, pcThen, htC, pure, Except.pure, Except.ok.injEq] at hcomp
+              subst hcomp
+              obtain ⟨hcodeRest1, hcodeThen⟩ := CodeAt.split_append hcode
+              obtain ⟨hcodePJ, hcodeElse⟩ := CodeAt.split_append hcodeRest1
+              have hslPJ : slotsLen (pre ++ [jccInsn cond rL off src]) = slotsLen pre + 1 := by
+                rw [slotsLen_append, slotsLen_jccInsn]
+              simp only [evalLcnfImp] at hev
+              cases hlv : evalImpArg impEnv lhs <;> cases hrv : evalImpArg impEnv rhs <;>
+                simp only [hlv, hrv] at hev
+              · exact absurd hev.symm hnt
+              · exact absurd hev.symm hnt
+              · exact absurd hev.symm hnt
+              · rename_i lv rv
+                have hjcc := exec_cmpJcc (prog := prog) (cond := cond) hwf hops hlv hrv hoff
+                have hframe : ∀ st st3 : VmState, RegsAgree impEnv regMap st →
+                    JpCapturedAgree jpMap impJps st →
+                    (∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) →
+                    RegsAgree impEnv regMap st3 ∧ JpCapturedAgree jpMap impJps st3 :=
+                  fun st st3 hagree hcap hoth3 =>
+                    ⟨regsAgree_frame hagree fun r hr => by
+                      rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩; exact hoth3 p.2 (hwf p hp),
+                     jpCapturedAgree_frame hcap fun r hr =>
+                      hoth3 r (jpMapProtectedRegs_lt7 hjpRel r hr)⟩
+                cases hc : evalJcc64 cond lv rv with
+                | false =>
+                  simp only [hc, Bool.false_eq_true, ↓reduceIte] at hev
+                  have hce' : CodeAt prog pcElse elseInsns := by
+                    simpa [pcElse, hslPJ, Nat.add_assoc] using hcodeElse
+                  obtain ⟨kE, hkELe, hE⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
+                    pcElse elseB elseInsns res hckF hwf hjpRel heC hce' hev hno hnt
+                  refine ⟨pre.length + 1 + kE, by steps_bound,
+                    fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                  refine ExecSteps.then_halt (hjcc st hsz hagree (hpc ▸ hcodePJ))
+                    fun st3 hP3 hsz3 hfr3 => ?_
+                  obtain ⟨hpc3, hmem3, hoth3⟩ := hP3
+                  simp only [hc, Bool.false_eq_true, ↓reduceIte] at hpc3
+                  obtain ⟨hag3, hcap3⟩ := hframe st st3 hagree hcap hoth3
+                  exact hE st3 (by rw [hpc3, hpc]) (hfr3.trans hfr) (by omega) (hmem3.trans hmem)
+                    hag3 hcap3
+                | true =>
+                  simp only [hc, ↓reduceIte] at hev
+                  have hct' : CodeAt prog pcThen thenInsns := by
+                    rw [show pcThen = pc + slotsLen (pre ++ [jccInsn cond rL off src] ++ elseInsns) by
+                      simp only [pcThen, pcElse, slotsLen_append, slotsLen_jccInsn]; omega]
+                    exact hcodeThen
+                  obtain ⟨kT, hkTLe, hT⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
+                    pcThen thenB thenInsns res hckT hwf hjpRel htC hct' hev hno hnt
+                  refine ⟨pre.length + 1 + kT, by steps_bound,
+                    fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                  refine ExecSteps.then_halt (hjcc st hsz hagree (hpc ▸ hcodePJ))
+                    fun st3 hP3 hsz3 hfr3 => ?_
+                  obtain ⟨hpc3, hmem3, hoth3⟩ := hP3
+                  simp only [hc, ↓reduceIte] at hpc3
+                  obtain ⟨hag3, hcap3⟩ := hframe st st3 hagree hcap hoth3
+                  exact hT st3 (by rw [hpc3, hpc]) (hfr3.trans hfr) (by omega) (hmem3.trans hmem)
+                    hag3 hcap3
     | casesTag scrut arms defArm =>
       simp only [checkQttLinearCode, Bool.and_eq_true] at hck
       obtain ⟨⟨_, hckArms⟩, hckDef⟩ := hck

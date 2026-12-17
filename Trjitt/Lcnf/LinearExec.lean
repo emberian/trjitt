@@ -1838,12 +1838,10 @@ def emitAnnCode (regMap : RegMap) (jpTree : CompiledJpTree) (protMask : UInt8)
     let pc1 := pc + slotsLenLinear storeInsns
     emitAnnCode regMap jpTree protMask pc1 acc1 body
   | .assertGuard cond lhs rhs errCode _ body => do
-    let lInsns ← emitLoadArg 8 regMap lhs
-    let rInsns ← emitLoadArg 9 regMap rhs
+    let (pre, rL, src) ← emitCmpOperands regMap lhs rhs
     let abortSeq := emitLoadU64 0 errCode ++ [.exit]
     let off ← checkedInt16Off (slotsLenLinear abortSeq : Int)
-    let jcc := Insn.jcc64Reg cond 8 9 off
-    let prefixInsns := lInsns ++ rInsns ++ [jcc] ++ abortSeq
+    let prefixInsns := pre ++ [jccInsn cond rL off src] ++ abortSeq
     let acc1 := pushList acc prefixInsns
     let pc1 := pc + slotsLenLinear prefixInsns
     emitAnnCode regMap jpTree protMask pc1 acc1 body
@@ -1886,16 +1884,15 @@ def emitAnnCode (regMap : RegMap) (jpTree : CompiledJpTree) (protMask : UInt8)
     let acc1 := (pushList acc moveInsns).push (.ja off)
     return (acc1, pcJa + 1)
   | .ifCond cond lhs rhs thenBranch elseBranch => do
-    let lInsns ← emitLoadArg 8 regMap lhs
-    let rInsns ← emitLoadArg 9 regMap rhs
-    let acc0 := pushList (pushList acc lInsns) rInsns
+    let (pre, rL, src) ← emitCmpOperands regMap lhs rhs
+    let acc0 := pushList acc pre
     let jccIdx := acc0.size
-    let acc1 := acc0.push (.jcc64Reg cond 8 9 0)
-    let pcElse := pc + slotsLenLinear lInsns + slotsLenLinear rInsns + 1
+    let acc1 := acc0.push (jccInsn cond rL 0 src)
+    let pcElse := pc + slotsLenLinear pre + 1
     let (acc2, pcThen) ← emitAnnCode regMap jpTree protMask pcElse acc1 elseBranch
     let elseSlots := pcThen - pcElse
     let off ← checkedInt16Off (elseSlots : Int)
-    let acc3 := acc2.set! jccIdx (.jcc64Reg cond 8 9 off)
+    let acc3 := acc2.set! jccIdx (jccInsn cond rL off src)
     emitAnnCode regMap jpTree protMask pcThen acc3 thenBranch
   | .casesTag scrut arms defaultArm => do
     let sInsns ← emitLoadArg 8 regMap scrut
@@ -2166,31 +2163,28 @@ private theorem emitAnnCode_spec (c : LcnfCode) :
     unfold annotateLive compileCode
     dsimp only
     unfold emitAnnCode
-    cases hl : emitLoadArg 8 regMap lhs with
+    cases hops : emitCmpOperands regMap lhs rhs with
     | error e => simp only [bind, Except.bind]
-    | ok lInsns =>
+    | ok t =>
+      obtain ⟨pre, rL, src⟩ := t
       simp only [bind, Except.bind, pure, Except.pure]
-      cases hr : emitLoadArg 9 regMap rhs with
+      have hsl0 : slotsLenLinear (emitLoadU64 0 errCode ++ [.exit]) =
+          slotsLen (emitLoadU64 0 errCode ++ [.exit]) := (congrFun slotsLen_eq_linear _).symm
+      rw [hsl0]
+      cases hoff : checkedInt16Off (slotsLen (emitLoadU64 0 errCode ++ [.exit]) : Int) with
       | error e => simp only [bind, Except.bind]
-      | ok rInsns =>
+      | ok off =>
         simp only [bind, Except.bind, pure, Except.pure]
-        have hsl0 : slotsLenLinear (emitLoadU64 0 errCode ++ [.exit]) =
-            slotsLen (emitLoadU64 0 errCode ++ [.exit]) := (congrFun slotsLen_eq_linear _).symm
-        rw [hsl0]
-        cases hoff : checkedInt16Off (slotsLen (emitLoadU64 0 errCode ++ [.exit]) : Int) with
-        | error e => simp only [bind, Except.bind]
-        | ok off =>
-          simp only [bind, Except.bind, pure, Except.pure]
-          let prefixInsns := lInsns ++ rInsns ++ [.jcc64Reg cond 8 9 off] ++ (emitLoadU64 0 errCode ++ [.exit])
-          have hsl1 : slotsLenLinear prefixInsns = slotsLen prefixInsns := (congrFun slotsLen_eq_linear _).symm
-          rw [hsl1, pushList_eq_append]
-          have hih := emitAnnCode_spec body regMap jpMap jpTree jpPTree protMask
-            (pc + slotsLen prefixInsns) (acc ++ prefixInsns.toArray) hj hjp hprot
-          cases hbody : compileCode regMap jpMap (pc + slotsLen prefixInsns) body with
-          | error e => simp only [hbody] at hih ⊢; exact hih
-          | ok bodyInsns =>
-            simp only [hbody] at hih ⊢
-            rw [hih, emitAnn_append_assoc, Nat.add_assoc, ← slotsLen_append]
+        let prefixInsns := pre ++ [jccInsn cond rL off src] ++ (emitLoadU64 0 errCode ++ [.exit])
+        have hsl1 : slotsLenLinear prefixInsns = slotsLen prefixInsns := (congrFun slotsLen_eq_linear _).symm
+        rw [hsl1, pushList_eq_append]
+        have hih := emitAnnCode_spec body regMap jpMap jpTree jpPTree protMask
+          (pc + slotsLen prefixInsns) (acc ++ prefixInsns.toArray) hj hjp hprot
+        cases hbody : compileCode regMap jpMap (pc + slotsLen prefixInsns) body with
+        | error e => simp only [hbody] at hih ⊢; exact hih
+        | ok bodyInsns =>
+          simp only [hbody] at hih ⊢
+          rw [hih, emitAnn_append_assoc, Nat.add_assoc, ← slotsLen_append]
   | jpDecl jpId params jpBody body =>
     intro regMap jpMap jpTree jpPTree protMask pc acc hj hjp hprot
     unfold annotateLive compileCode
@@ -2323,50 +2317,46 @@ private theorem emitAnnCode_spec (c : LcnfCode) :
     unfold annotateLive compileCode
     dsimp only
     unfold emitAnnCode
-    cases hl : emitLoadArg 8 regMap lhs with
+    cases hops : emitCmpOperands regMap lhs rhs with
     | error e => simp only [bind, Except.bind]
-    | ok lInsns =>
+    | ok t =>
+      obtain ⟨pre, rL, src⟩ := t
       simp only [bind, Except.bind, pure, Except.pure]
-      cases hr : emitLoadArg 9 regMap rhs with
-      | error e => simp only [bind, Except.bind]
-      | ok rInsns =>
+      have hslP : slotsLenLinear pre = slotsLen pre := (congrFun slotsLen_eq_linear _).symm
+      rw [hslP, pushList_eq_append]
+      let acc0 := acc ++ pre.toArray
+      let pcElse := pc + slotsLen pre + 1
+      have hihE := emitAnnCode_spec elseBranch regMap jpMap jpTree jpPTree protMask
+        pcElse (acc0.push (jccInsn cond rL 0 src)) hj hjp hprot
+      cases heRes : compileCode regMap jpMap pcElse elseBranch with
+      | error e => simp only [heRes] at hihE ⊢; rw [hihE]
+      | ok elseInsns =>
+        simp only [heRes] at hihE ⊢
+        rw [hihE]
         simp only [bind, Except.bind, pure, Except.pure]
-        have hslL : slotsLenLinear lInsns = slotsLen lInsns := (congrFun slotsLen_eq_linear _).symm
-        have hslR : slotsLenLinear rInsns = slotsLen rInsns := (congrFun slotsLen_eq_linear _).symm
-        rw [hslL, hslR, pushList_eq_append, pushList_eq_append]
-        let acc0 := acc ++ lInsns.toArray ++ rInsns.toArray
-        let pcElse := pc + slotsLen lInsns + slotsLen rInsns + 1
-        have hihE := emitAnnCode_spec elseBranch regMap jpMap jpTree jpPTree protMask
-          pcElse (acc0.push (.jcc64Reg cond 8 9 0)) hj hjp hprot
-        cases heRes : compileCode regMap jpMap pcElse elseBranch with
-        | error e => simp only [heRes] at hihE ⊢; rw [hihE]
-        | ok elseInsns =>
-          simp only [heRes] at hihE ⊢
-          rw [hihE]
+        have hsub : (pcElse + slotsLen elseInsns) - pcElse = slotsLen elseInsns := by omega
+        rw [hsub]
+        cases hoff : checkedInt16Off (slotsLen elseInsns : Int) with
+        | error e => rfl
+        | ok off =>
           simp only [bind, Except.bind, pure, Except.pure]
-          have hsub : (pcElse + slotsLen elseInsns) - pcElse = slotsLen elseInsns := by omega
-          rw [hsub]
-          cases hoff : checkedInt16Off (slotsLen elseInsns : Int) with
-          | error e => rfl
-          | ok off =>
-            simp only [bind, Except.bind, pure, Except.pure]
-            rw [array_set_bang_push_append]
-            have hihT := emitAnnCode_spec thenBranch regMap jpMap jpTree jpPTree protMask
-              (pcElse + slotsLen elseInsns) (acc0.push (Insn.jcc64Reg cond 8 9 off) ++ elseInsns.toArray)
-              hj hjp hprot
-            cases htRes : compileCode regMap jpMap (pcElse + slotsLen elseInsns) thenBranch with
-            | error e => simp only [htRes] at hihT ⊢; exact hihT
-            | ok thenInsns =>
-              simp only [htRes] at hihT ⊢
-              rw [hihT]
-              have harr : acc0.push (Insn.jcc64Reg cond 8 9 off) ++ elseInsns.toArray ++ thenInsns.toArray =
-                  acc ++ (lInsns ++ rInsns ++ [Insn.jcc64Reg cond 8 9 off] ++ elseInsns ++ thenInsns).toArray := by
-                apply Array.ext'
-                simp [acc0, List.append_assoc]
-              have hslAll : pcElse + slotsLen elseInsns + slotsLen thenInsns =
-                  pc + slotsLen (lInsns ++ rInsns ++ [Insn.jcc64Reg cond 8 9 off] ++ elseInsns ++ thenInsns) := by
-                simp only [pcElse, slotsLen_append, slotsLen, Insn.slots]; omega
-              rw [harr, hslAll]
+          rw [array_set_bang_push_append]
+          have hihT := emitAnnCode_spec thenBranch regMap jpMap jpTree jpPTree protMask
+            (pcElse + slotsLen elseInsns) (acc0.push (jccInsn cond rL off src) ++ elseInsns.toArray)
+            hj hjp hprot
+          cases htRes : compileCode regMap jpMap (pcElse + slotsLen elseInsns) thenBranch with
+          | error e => simp only [htRes] at hihT ⊢; exact hihT
+          | ok thenInsns =>
+            simp only [htRes] at hihT ⊢
+            rw [hihT]
+            have harr : acc0.push (jccInsn cond rL off src) ++ elseInsns.toArray ++ thenInsns.toArray =
+                acc ++ (pre ++ [jccInsn cond rL off src] ++ elseInsns ++ thenInsns).toArray := by
+              apply Array.ext'
+              simp [acc0, List.append_assoc]
+            have hslAll : pcElse + slotsLen elseInsns + slotsLen thenInsns =
+                pc + slotsLen (pre ++ [jccInsn cond rL off src] ++ elseInsns ++ thenInsns) := by
+              simp only [pcElse, slotsLen_append, slotsLen_jccInsn]; omega
+            rw [harr, hslAll]
   | casesTag scrut arms defaultArm =>
     intro regMap jpMap jpTree jpPTree protMask pc acc hj hjp hprot
     unfold annotateLive compileCode

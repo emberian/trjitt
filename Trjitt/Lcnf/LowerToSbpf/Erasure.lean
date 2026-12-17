@@ -463,19 +463,15 @@ theorem compileCode_zero_erasure :
   | .assertGuard cond l r errCode tok body, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, hck, hm => by
     simp only [checkQttLinearCode, Bool.and_eq_true] at hck
     simp only [eraseZeroQtyCode, compileCode, bind, Except.bind]
-    cases emitLoadArg 8 regMap l with
+    cases emitCmpOperands regMap l r with
     | error _ => rfl
     | ok _ =>
       dsimp only
-      cases emitLoadArg 9 regMap r with
+      cases checkedInt16Off _ with
       | error _ => rfl
       | ok _ =>
         dsimp only
-        cases checkedInt16Off _ with
-        | error _ => rfl
-        | ok _ =>
-          dsimp only
-          rw [compileCode_zero_erasure body manyVars liveTok sigs regMap jpM₁ jpM₂ _ hck.2 hm]
+        rw [compileCode_zero_erasure body manyVars liveTok sigs regMap jpM₁ jpM₂ _ hck.2 hm]
   | .jpDecl jpId params jpBody body, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, hck, hm => by
     simp only [checkQttLinearCode] at hck
     cases hjp : checkJpParams manyVars params with
@@ -569,24 +565,20 @@ theorem compileCode_zero_erasure :
   | .ifCond cond l r t f, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, hck, hm => by
     simp only [checkQttLinearCode, Bool.and_eq_true] at hck
     simp only [eraseZeroQtyCode, compileCode, bind, Except.bind]
-    cases emitLoadArg 8 regMap l with
+    cases emitCmpOperands regMap l r with
     | error _ => rfl
     | ok _ =>
       dsimp only
-      cases emitLoadArg 9 regMap r with
+      rw [compileCode_zero_erasure f manyVars liveTok sigs regMap jpM₁ jpM₂ _ hck.2 hm]
+      cases compileCode regMap jpM₁ _ f with
       | error _ => rfl
       | ok _ =>
         dsimp only
-        rw [compileCode_zero_erasure f manyVars liveTok sigs regMap jpM₁ jpM₂ _ hck.2 hm]
-        cases compileCode regMap jpM₁ _ f with
+        cases checkedInt16Off _ with
         | error _ => rfl
         | ok _ =>
           dsimp only
-          cases checkedInt16Off _ with
-          | error _ => rfl
-          | ok _ =>
-            dsimp only
-            rw [compileCode_zero_erasure t manyVars liveTok sigs regMap jpM₁ jpM₂ _ hck.1.2 hm]
+          rw [compileCode_zero_erasure t manyVars liveTok sigs regMap jpM₁ jpM₂ _ hck.1.2 hm]
   | .casesTag scrut arms defArm, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, hck, hm => by
     simp only [checkQttLinearCode, Bool.and_eq_true] at hck
     simp only [eraseZeroQtyCode, compileCode, bind, Except.bind]

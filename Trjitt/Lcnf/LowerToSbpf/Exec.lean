@@ -689,6 +689,27 @@ theorem argReg_reg {scratch : Reg} {regMap : RegMap} {a : LcnfArg} {pre : List I
     exact Or.inl hemit.2.symm
   | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
 
+/-- The value a compare reads for its right operand. -/
+def CmpSrc.val (st : VmState) : CmpSrc → UInt64
+  | .reg r => st.getReg r
+  | .imm i => sext32To64 i
+
+
+/-- `jccInsn cond rL off src` with `off` the checked encoding of `skip` jumps `skip` slots past
+    the next one when `rL cond src` holds, and goes to the next slot otherwise. -/
+theorem exec_jccInsn {prog : VerifiedProgram} {st : VmState} {cond : JmpCond} {rL : Reg}
+    {off : Int16} {src : CmpSrc} {skip : Nat}
+    (hcode : CodeAt prog st.pc [jccInsn cond rL off src])
+    (hoff : checkedInt16Off (skip : Int) = .ok off) :
+    ExecSteps prog 1 st (fun st' =>
+      st'.pc = (if evalJcc64 cond (st.getReg rL) (src.val st) then st.pc + 1 + skip
+                else st.pc + 1) ∧
+      st'.mem = st.mem ∧ ∀ r, st'.getReg r = st.getReg r) := by
+  obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
+  refine ExecSteps.step_jump hpc hinsn fun hcu => ?_
+  rw [stepInsn_at hcu hpc hinsn, ← jumpTargetPc_fwd_of_checked (pc := st.pc) hoff]
+  cases src <;> rfl
+
 theorem allocFreeReg_spec {used : List Reg} {r : Reg} (h : allocFreeReg used = some r) :
     r.toNat < 7 ∧ r ∉ used := by
   unfold allocFreeReg at h

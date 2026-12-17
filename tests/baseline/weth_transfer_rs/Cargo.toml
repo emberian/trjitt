@@ -1,0 +1,21 @@
+# The Rust comparator for Trjitt/Compile/WethTransfer.lean: the same checks,
+# return codes and limb arithmetic over the same fixed input offsets, with no
+# dependencies, so the two ELFs can be run on the same inputs and their
+# compute units compared. Build: cargo-build-sbf --arch v3 --manifest-path
+# tests/baseline/weth_transfer_rs/Cargo.toml --sbf-out-dir <dir>.
+[package]
+name = "weth_transfer_rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
+
+[workspace]

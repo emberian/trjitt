@@ -40,16 +40,16 @@ def exampleInput (fee skip : Bool) (amount : UInt64 := 250000)
 
 /-- Test double only. A successful address lookup with no extra accounts,
 then a hook that either acknowledges the call or aborts without writes. -/
-private def fixture (abort : Bool) : SyscallHandler := fun hash s =>
+private def fixture (sc : SyscallCfg) (abort : Bool) : SyscallHandler := fun hash s =>
   if hash == Contract.invokeRust then
     if abort then .halt .syscallAbort (s.setReg 0 1) else .cont (s.setReg 0 0)
   else if hash == 0x48504a38 then .cont (s.setReg 0 0)
-  else solanaBuiltinSyscallHandler hash s
+  else solanaBuiltinSyscallHandler sc hash s
 
 /-- The double is one of the callees `Hook.Pending.protected` covers: it
 meets the CPI contract with an empty footprint. -/
-private theorem fixture_contract (abort : Bool) :
-    Contract.CpiContract (fixture abort) Contract.invokeRust (fun _ => {}) := by
+private theorem fixture_contract (sc : SyscallCfg) (abort : Bool) :
+    Contract.CpiContract (fixture sc abort) Contract.invokeRust (fun _ => {}) := by
   refine ⟨fun s _ => ?_, fun _ _ _ _ => trivial⟩
   have hr (v : UInt64) : Contract.Within (Contract.cpi {}) s (s.setReg 0 v) :=
     Contract.within_mk (cu := s.cu) (mem := s.mem) (Contract.set0_size _ _)
@@ -66,7 +66,7 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
   for (fees, skip) in [(false,false), (true,false), (true,true)] do
     let b := exampleInput fees skip
     let vm := scenarioVm c.loaded c.prog b 200000
-    let sys := solanaBuiltinSyscallHandler
+    let sys := solanaBuiltinSyscallHandler (.ofProgram c.prog)
     if !fees then
       let checked ← IO.ofExcept (plain c b sys 200000 10000)
       unless readU64LE checked.out.mem.input.data (dst (fields b)) == 250005 do
@@ -95,29 +95,29 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
 
   for (amount, expected) in [(1, 1), (100, 1), (101, 2), (900001, 9000)] do
     let b := exampleInput true true amount
-    let .ok proof := withFee c b solanaBuiltinSyscallHandler 200000 10000 0
+    let .ok proof := withFee c b (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 200000 10000 0
       | throw (IO.userError s!"fee path rejected amount {amount}")
     let out := proof.out
     unless proof.fee == expected && readU64LE out.mem.input.data proof.pos == expected &&
         readU64LE out.mem.input.data (dst (fields b)) == 5 + amount - expected do
       throw (IO.userError s!"incorrect rounded fee at {amount}")
   let b := exampleInput true false
-  if (withFee c b solanaBuiltinSyscallHandler 200000 10000 1).toOption.isSome ||
-      (withFee c b solanaBuiltinSyscallHandler 200000 100 0).toOption.isSome ||
-      (plain c b solanaBuiltinSyscallHandler 200000 10000).toOption.isSome then
+  if (withFee c b (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 200000 10000 1).toOption.isSome ||
+      (withFee c b (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 200000 100 0).toOption.isSome ||
+      (plain c b (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 200000 10000).toOption.isSome then
     throw (IO.userError "expected epoch, short fuel and base layout rejection")
   IO.println "Fee rounding, cap, withholding, epoch and layout checks passed"
 
   let hookInput := exampleInput false false 250000 true
   let vm := scenarioVm c.loaded c.prog hookInput 200000
-  let .halt .syscallAbort abortSite := runFuel c.prog solanaBuiltinSyscallHandler 10000 vm
+  let .halt .syscallAbort abortSite := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 10000 vm
     | throw (IO.userError "unexpected built-in result on hook input")
   unless abortSite.pc == 41510 do throw (IO.userError "unexpected abort PC")
   for abort in [false, true] do
-    let pending ← IO.ofExcept (Hook.pending c hookInput (fixture abort) 200000 10000)
+    let pending ← IO.ofExcept (Hook.pending c hookInput (fixture (.ofProgram c.prog) abort) 200000 10000)
     let s := pending.call
     unless s.vm.pc == 44340 do throw (IO.userError "wrong CPI site")
-    match s.resume (fixture abort Contract.invokeRust s.args) with
+    match s.resume (fixture (.ofProgram c.prog) abort Contract.invokeRust s.args) with
     | .halt .syscallAbort t => unless abort && t.pc == 44340 do throw (IO.userError "bad abort")
     | .halt .ok t => unless !abort && t.getReg 0 == 0 do throw (IO.userError "bad hook return")
     | _ => throw (IO.userError "unexpected hook result")

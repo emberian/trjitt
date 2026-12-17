@@ -185,7 +185,9 @@ footprint, `r0` when `eff.result` holds, the return data when
 `eff.returns` holds, and a CU meter that never increases. The PC, frames,
 fault fields, read-only data, layout and the other registers are fixed.
 `ok` constrains a continuing result further. `run_syscall` reduces the
-syscall instruction to one handler call. `solanaBuiltinSyscallHandler`
+syscall instruction to one handler call. `solanaBuiltinSyscallHandler c`,
+for every syscall configuration `c` (the program's `AgaveConfig`, whether
+pointers are alignment-checked, the input buffer's host address modulo 16),
 meets exact contracts for `sol_log_`, `sol_memset_`, `sol_memcpy_`,
 `sol_memmove_` and `sol_memcmp_` with the written bytes, `r0 = 0` and the
 CU charge. `CpiContract sys hash W` covers an arbitrary CPI callee writing
@@ -249,7 +251,7 @@ a charge past its compute budget. Instruction loads and stores dispatch as
 program:
 
 ```lean
-theorem run_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk sys)
+theorem run_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cfg sys)
     (hbud : (budget : Int) ≤ c0) :
     ∀ n σ s hints acc o h' conds, Rel cx ρ c0 σ s →
       run cx oracle stop budget n σ hints acc = .ok (o, h', conds) →
@@ -264,10 +266,11 @@ theorem run_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk sys)
 budget less the charged units), every stack, heap and input byte (as the
 evaluation of its symbolic cell under `ρ`) and the read-only bytes the
 context names. `Agrees` says each instruction the context lists is the one
-the verified program fetches. `SysOk sys` asks that the copy and log
+the verified program fetches. `SysOk cfg sys` asks that the copy and log
 syscalls continue and meet `Contract.CopyOk` (with its frame) or
-`Contract.LogOk` whenever the reference preconditions hold;
-`sys_ok_builtin` proves this for `solanaBuiltinSyscallHandler`.
+`Contract.LogOk` whenever the reference preconditions hold, slices
+translated under `cfg`; `sys_ok_builtin c` proves this for
+`solanaBuiltinSyscallHandler c` with `cfg = c.vm`.
 
 `trjitt-decompile --sym` measures a run on the pinned Token-2022 image
 with the example TransferChecked input, concrete and with the three amounts
@@ -281,13 +284,13 @@ The TLV scan needs a loop rule: the executor keeps addresses concrete, so
 a scan over an arbitrary extension list needs symbolic cursor addresses
 (base plus a variable) and a loop invariant through `iterate_sound`.
 The syscall slice functions (`resolveReadSlice`, `blitGuestSliceFrom`,
-hence `Contract.locate`) translate stack addresses without frame gaps,
-while instruction loads use `offsetOfGapped`. With
-`enableStackFrameGaps` (v0 under `AgaveConfig.forElf`) a syscall slice in
-any frame but the first therefore addresses different bytes than a load
-of the same address. The Token-2022 image is verified with
-`AgaveConfig.forVersion` (no gaps), so its runs are unaffected; the
-executor mirrors both behaviors as specified.
+`Contract.locate`, the executor's `readRegion` and `writeRegion`) translate
+a stack slice by `MemRegion.sliceOffset`, the runtime's rule: on a gapped
+stack a slice starting in a gap faults and any other is the contiguous
+physical range after squeezing out the gaps below it. Instruction loads
+and stores (`offsetOfGapped`) also fault when an access runs past the end
+of its frame; the runtime (`solana-sbpf` `vm_to_host_buffer`, Firedancer
+`fd_vm_mem_haddr`) does not, so the two agree on accesses within a frame.
 
 ## Transfer hooks and limits
 

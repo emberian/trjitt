@@ -14,8 +14,12 @@ Provides:
      `sol_memmove_`, `sol_memset_`, `sol_memcmp_`, `sol_set_return_data` / `sol_get_return_data`
      (1024-byte cap), pure FIPS 180-4 `sol_sha256`, and sysvar syscalls (`sol_get_rent_sysvar`,
      `sol_get_clock_sysvar`, `sol_get_sysvar`).
-   - Matches the native C trampoline in `ffi/trjitt_ffi.c` bit-for-bit across registers, CU
-     remaining, exit codes, return data, and guest memory mutations.
+   - Takes a `SyscallCfg`: the program's `AgaveConfig` (syscall slices on a gapped v0 stack
+     translate by `MemRegion.sliceOffset`, the runtime's rule), whether pointer alignment is
+     checked, and the input buffer's host address modulo 16 (`sol_memcmp_`'s result, and the
+     descriptor arrays of `sol_log_data` and `sol_sha256`, are alignment-checked on it).
+   - The native C trampoline in `ffi/trjitt_ffi.c` implements the same syscalls, but translates a
+     stack slice by plain offset and checks no alignment, and it alone consults `ext_regions`.
 2. **Mechanized Soundness Theorems (`#trjitt_verify_axioms`-gated)**:
    - `solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler`
    - `solanaBuiltinSyscallHandler_pcWf : SyscallPcWf solanaBuiltinSyscallHandler`
@@ -152,13 +156,77 @@ theorem mainnet_hashes_match_murmur3 :
   else
     some { st with cu := Int64.ofUInt64 (st.cu.toUInt64 - cost) }
 
+/-- What the built-in syscalls read beyond the VM state: the program's VM configuration (its
+    stack frame size and gaps), whether pointer alignment is checked, and where the input
+    buffer starts on the host.
+
+    `checkAligned` is `false` exactly for programs owned by the deprecated loader (Agave
+    `InvokeContext::get_check_aligned`, Firedancer `fd_vm_is_check_align_enabled`).
+    `inputHostBase` is the host address of the input buffer's first byte modulo 16 (Svm
+    `InputRegion.hostBase`): Agave serializes the input into one `AlignedMemory<16>` buffer, so a
+    whole-buffer input region starts at 0 modulo 16; the stack, heap and read-only buffers are
+    16-aligned on the host as well. -/
+structure SyscallCfg where
+  vm            : AgaveConfig
+  checkAligned  : Bool := true
+  inputHostBase : Nat := 0
+  deriving Repr, Inhabited
+
+/-- The syscall configuration of a verified program run by a non-deprecated loader from a
+    whole-buffer input region. -/
+def SyscallCfg.ofProgram (p : VerifiedProgram) : SyscallCfg := { vm := p.cfg }
+
+/-- Offset into `r.data` of the syscall slice `[vaddr, vaddr + len)` (`len ≠ 0`) when `r` is the
+    stack region of a configuration `cfg`.
+
+    Without stack frame gaps this is `MemRegion.offsetOf`. With gaps (sBPF v0) it is the rule
+    every runtime applies to a slice on the gapped stack: Agave `solana-sbpf` 0.28.0
+    `MemoryRegion::vm_to_host_buffer` (`memory_region.rs` lines 384-404), Firedancer
+    `fd_vm_mem_haddr`, Svm `Memory.translate` region 2. A slice whose first byte lies in a gap
+    (an odd virtual frame) faults; otherwise the gap frames below it are squeezed out of the
+    offset and the slice is the contiguous physical range from there, so a slice that runs past
+    the end of its frame continues into the next physical frame and faults only past the end of
+    the stack buffer. -/
+def _root_.Trjitt.Sbpf.MemRegion.sliceOffset (r : MemRegion) (cfg : AgaveConfig) (vaddr len : UInt64) : Option Nat :=
+  if cfg.enableStackFrameGaps && cfg.stackFrameSize != 0 then
+    if vaddr ≥ r.vaddr then
+      let off := (vaddr - r.vaddr).toNat
+      let frameIdx := off / cfg.stackFrameSize
+      if frameIdx % 2 == 1 then none
+      else
+        let physOff := (frameIdx / 2) * cfg.stackFrameSize + off % cfg.stackFrameSize
+        if physOff + len.toNat ≤ r.data.size then some physOff else none
+    else none
+  else r.offsetOf vaddr len
+
+theorem _root_.Trjitt.Sbpf.MemRegion.sliceOffset_fit {r : MemRegion} {cfg : AgaveConfig} {vaddr len : UInt64} {off : Nat}
+    (h : r.sliceOffset cfg vaddr len = some off) : off + len.toNat ≤ r.data.size := by
+  unfold MemRegion.sliceOffset at h
+  split at h
+  · split at h
+    · dsimp only at h
+      split at h
+      · cases h
+      · split at h
+        · cases h; assumption
+        · cases h
+    · cases h
+  · unfold MemRegion.offsetOf at h
+    split at h
+    · dsimp only at h
+      split at h
+      · cases h; assumption
+      · cases h
+    · cases h
+
 /-- Resolve a readable guest slice `[vaddr, vaddr + len)` to `(backingBuf, byteOff)` with
-    ZERO `.extract` allocation (exact priority: `stack → input → heap → rodata`). -/
-def resolveReadSlice (m : GuestMem) (vaddr len : UInt64) : Option (ByteArray × Nat) :=
+    ZERO `.extract` allocation (exact priority: `stack → input → heap → rodata`; the stack
+    is translated by `MemRegion.sliceOffset`). -/
+def resolveReadSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option (ByteArray × Nat) :=
   if len == 0 then
     some (ByteArray.empty, 0)
   else
-    match m.stack.offsetOf vaddr len with
+    match m.stack.sliceOffset cfg vaddr len with
     | some off => some (m.stack.data, off)
     | none =>
       match m.input.offsetOf vaddr len with
@@ -173,8 +241,8 @@ def resolveReadSlice (m : GuestMem) (vaddr len : UInt64) : Option (ByteArray × 
 
 /-- Read a contiguous slice `[vaddr, vaddr + len)` from guest memory (exact priority:
     `stack → input → heap → rodata`). Zero-length slices always succeed (matching `solana-sbpf`). -/
-def readGuestSlice (m : GuestMem) (vaddr len : UInt64) : Option ByteArray :=
-  match resolveReadSlice m vaddr len with
+def readGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option ByteArray :=
+  match resolveReadSlice cfg m vaddr len with
   | none => none
   | some (buf, off) =>
     if len == 0 then some ByteArray.empty
@@ -239,14 +307,15 @@ theorem fillBytes_size (dst : ByteArray) (off len : Nat) (val : UInt8) :
   fillBytesSpec_go_size off val len dst
 
 /-- Copy `[srcOff, srcOff + len)` from `srcBuf` directly into writable guest memory at `dstVaddr`
-    with ZERO intermediate `.extract` allocation (`stack → input → heap`). -/
-def blitGuestSliceFrom (m : GuestMem) (dstVaddr : UInt64) (srcBuf : ByteArray) (srcOff : Nat)
-    (len : UInt64) : Option GuestMem :=
+    with ZERO intermediate `.extract` allocation (`stack → input → heap`; the stack is translated
+    by `MemRegion.sliceOffset`). -/
+def blitGuestSliceFrom (cfg : AgaveConfig) (m : GuestMem) (dstVaddr : UInt64) (srcBuf : ByteArray)
+    (srcOff : Nat) (len : UInt64) : Option GuestMem :=
   if len == 0 then
     some m
   else
     let n := len.toNat
-    match m.stack.offsetOf dstVaddr len with
+    match m.stack.sliceOffset cfg dstVaddr len with
     | some off =>
       if m.stack.writable then
         some { m with stack := { m.stack with data := blitBytesSlice m.stack.data off srcBuf srcOff n } }
@@ -267,20 +336,20 @@ def blitGuestSliceFrom (m : GuestMem) (dstVaddr : UInt64) (srcBuf : ByteArray) (
 
 /-- Write `src` into writable guest memory at `[vaddr, vaddr + src.size)` (`stack → input → heap`).
     Writes to `rodata` or out-of-bounds always fail with `none`. Zero-length writes succeed. -/
-def writeGuestSlice (m : GuestMem) (vaddr : UInt64) (src : ByteArray) : Option GuestMem :=
+def writeGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr : UInt64) (src : ByteArray) : Option GuestMem :=
   if src.size == 0 then
     some m
   else if src.size ≥ UInt64.size then
     none
   else
-    blitGuestSliceFrom m vaddr src 0 (UInt64.ofNat src.size)
+    blitGuestSliceFrom cfg m vaddr src 0 (UInt64.ofNat src.size)
 
 /-- Fill writable guest memory `[vaddr, vaddr + len)` with byte `val` (`stack → input → heap`). -/
-def fillGuestSlice (m : GuestMem) (vaddr len : UInt64) (val : UInt8) : Option GuestMem :=
+def fillGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) (val : UInt8) : Option GuestMem :=
   if len == 0 then
     some m
   else
-    match m.stack.offsetOf vaddr len with
+    match m.stack.sliceOffset cfg vaddr len with
     | some off =>
       if m.stack.writable then
         some { m with stack := { m.stack with data := fillBytes m.stack.data off len.toNat val } }
@@ -300,10 +369,10 @@ def fillGuestSlice (m : GuestMem) (vaddr len : UInt64) (val : UInt8) : Option Gu
         | none => none
 
 /-- Check whether `[vaddr, vaddr + len)` lies inside a writable guest region (`stack → input → heap`). -/
-def canWriteGuestSlice (m : GuestMem) (vaddr len : UInt64) : Bool :=
+def canWriteGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Bool :=
   if len == 0 then true
   else
-    match m.stack.offsetOf vaddr len with
+    match m.stack.sliceOffset cfg vaddr len with
     | some _ => m.stack.writable
     | none =>
       match m.input.offsetOf vaddr len with
@@ -312,6 +381,31 @@ def canWriteGuestSlice (m : GuestMem) (vaddr len : UInt64) : Bool :=
         match m.heap.offsetOf vaddr len with
         | some _ => m.heap.writable
         | none => false
+
+/-- Host address, up to a multiple of 16, of the first byte of the slice `[vaddr, vaddr + len)`
+    in the region the read dispatch resolves it to (Svm `Memory.hostAddr`): its offset in the
+    stack, heap or read-only buffer, and `c.inputHostBase` plus its offset in the input buffer. -/
+def hostOffset (c : SyscallCfg) (m : GuestMem) (vaddr len : UInt64) : Nat :=
+  match m.stack.sliceOffset c.vm vaddr len with
+  | some off => off
+  | none =>
+    match m.input.offsetOf vaddr len with
+    | some off => c.inputHostBase + off
+    | none =>
+      match m.heap.offsetOf vaddr len with
+      | some off => off
+      | none => (m.rodata.offsetOf vaddr len).getD 0
+
+/-- The runtime's alignment check on a translated syscall pointer (Agave `translate_type_inner!`
+    and `translate_slice_inner!` under `check_aligned`, Svm `finishTranslate`): where alignment is
+    checked, a non-empty slice must start at a host address that is a multiple of `align`
+    (a divisor of 16). -/
+def hostAligned (c : SyscallCfg) (m : GuestMem) (vaddr len : UInt64) (align : Nat) : Bool :=
+  !c.checkAligned || len == 0 || hostOffset c m vaddr len % align == 0
+
+/-- Little-endian bytes of a 32-bit word. -/
+def le32Bytes (v : UInt32) : ByteArray :=
+  ByteArray.mk #[v.toUInt8, (v >>> 8).toUInt8, (v >>> 16).toUInt8, (v >>> 24).toUInt8]
 
 /-- Zero-allocation in-place lexicographic byte comparison over `(s1, off1)` and `(s2, off2)`
     returning the first signed byte difference `(s1[off1+i] - s2[off2+i]) : Int32`. -/
@@ -403,14 +497,14 @@ def isValidUtf8Slice (buf : ByteArray) (off len : Nat) : Bool :=
         false
   go len off
 
-theorem memLayoutEq_blitGuestSliceFrom {m m' : GuestMem} {vaddr : UInt64}
+theorem memLayoutEq_blitGuestSliceFrom {cfg : AgaveConfig} {m m' : GuestMem} {vaddr : UInt64}
     {srcBuf : ByteArray} {srcOff : Nat} {len : UInt64}
-    (h : blitGuestSliceFrom m vaddr srcBuf srcOff len = some m') :
+    (h : blitGuestSliceFrom cfg m vaddr srcBuf srcOff len = some m') :
     MemLayoutEq m m' ∧ m'.rodata = m.rodata := by
   unfold blitGuestSliceFrom at h
   split at h
   · injection h with h; subst h; exact ⟨by simp [MemLayoutEq], rfl⟩
-  · cases h1 : m.stack.offsetOf vaddr len with
+  · cases h1 : m.stack.sliceOffset cfg vaddr len with
     | some off =>
       simp only [h1] at h
       split at h
@@ -437,8 +531,8 @@ theorem memLayoutEq_blitGuestSliceFrom {m m' : GuestMem} {vaddr : UInt64}
           · cases h
         | none => simp [h3] at h
 
-theorem memLayoutEq_writeGuestSlice {m m' : GuestMem} {vaddr : UInt64} {src : ByteArray}
-    (h : writeGuestSlice m vaddr src = some m') :
+theorem memLayoutEq_writeGuestSlice {cfg : AgaveConfig} {m m' : GuestMem} {vaddr : UInt64} {src : ByteArray}
+    (h : writeGuestSlice cfg m vaddr src = some m') :
     MemLayoutEq m m' ∧ m'.rodata = m.rodata := by
   unfold writeGuestSlice at h
   split at h
@@ -447,13 +541,13 @@ theorem memLayoutEq_writeGuestSlice {m m' : GuestMem} {vaddr : UInt64} {src : By
     · cases h
     · exact memLayoutEq_blitGuestSliceFrom h
 
-theorem memLayoutEq_fillGuestSlice {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
-    (h : fillGuestSlice m vaddr len val = some m') :
+theorem memLayoutEq_fillGuestSlice {cfg : AgaveConfig} {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
+    (h : fillGuestSlice cfg m vaddr len val = some m') :
     MemLayoutEq m m' ∧ m'.rodata = m.rodata := by
   unfold fillGuestSlice at h
   split at h
   · injection h with h; subst h; exact ⟨by simp [MemLayoutEq], rfl⟩
-  · cases h1 : m.stack.offsetOf vaddr len with
+  · cases h1 : m.stack.sliceOffset cfg vaddr len with
     | some off =>
       simp only [h1] at h
       split at h
@@ -646,8 +740,8 @@ def lookupSysvarBytes (idBytes : ByteArray) : ByteArray :=
   else ByteArray.empty
 
 /-- Pure, total Solana sysvar syscall sub-handler (`sol_get_rent_sysvar`, `sol_get_clock_sysvar`,
-`sol_get_sysvar` for Rent/Clock). Matches `ffi/trjitt_ffi.c` bit-for-bit. -/
-def handleSysvarSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
+`sol_get_sysvar` for Rent/Clock). -/
+def handleSysvarSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepOutcome :=
   let r1 := st.getReg 1
   let r2 := st.getReg 2
   let r3 := st.getReg 3
@@ -659,7 +753,7 @@ def handleSysvarSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
       if (r1 &&& 7) != 0 then
         .halt .syscallAbort st1
       else
-        match writeGuestSlice st1.mem r1 defaultRentInMem with
+        match writeGuestSlice c.vm st1.mem r1 defaultRentInMem with
         | none => .halt .accessViolation st1
         | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else if hash == SYS_SOL_GET_CLOCK_SYSVAR then
@@ -669,17 +763,17 @@ def handleSysvarSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
       if (r1 &&& 7) != 0 then
         .halt .syscallAbort st1
       else
-        match writeGuestSlice st1.mem r1 defaultClockBytes with
+        match writeGuestSlice c.vm st1.mem r1 defaultClockBytes with
         | none => .halt .accessViolation st1
         | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else if hash == SYS_SOL_GET_SYSVAR then
     match consumeCu st (100 + memOpCuCost r4) with
     | none => .halt .outOfCompute { st with cu := -1 }
     | some st1 =>
-      match readGuestSlice st1.mem r1 32 with
+      match readGuestSlice c.vm st1.mem r1 32 with
       | none => .halt .accessViolation st1
       | some idBytes =>
-        if !canWriteGuestSlice st1.mem r2 r4 || r3 + r4 < r3 then
+        if !canWriteGuestSlice c.vm st1.mem r2 r4 || r3 + r4 < r3 then
           .halt .accessViolation st1
         else
           let whole := lookupSysvarBytes idBytes
@@ -688,7 +782,7 @@ def handleSysvarSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
           else if r3 + r4 > whole.size.toUInt64 then
             .cont (st1.setReg 0 1)
           else
-            match writeGuestSlice st1.mem r2 (whole.extract r3.toNat (r3 + r4).toNat) with
+            match writeGuestSlice c.vm st1.mem r2 (whole.extract r3.toNat (r3 + r4).toNat) with
             | none => .halt .accessViolation st1
             | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else
@@ -703,17 +797,18 @@ private def logDataSumLengths (descs : ByteArray) (dOff : Nat) : Nat → Nat →
     else logDataSumLengths descs dOff k (idx + 1) (acc + slen)
 
 /-- Validate every non-empty slice descriptor `[sptr, sptr + slen)` for `sol_log_data`. -/
-private def logDataValidateSlices (m : GuestMem) (descs : ByteArray) (dOff : Nat) : Nat → Nat → Bool
+private def logDataValidateSlices (cfg : AgaveConfig) (m : GuestMem) (descs : ByteArray) (dOff : Nat) :
+    Nat → Nat → Bool
   | 0, _ => true
   | k + 1, idx =>
     let sptr := Sbpf.readU64LE descs (dOff + idx * 16)
     let slen := Sbpf.readU64LE descs (dOff + idx * 16 + 8)
-    if slen > 0 && (resolveReadSlice m sptr slen).isNone then false
-    else logDataValidateSlices m descs dOff k (idx + 1)
+    if slen > 0 && (resolveReadSlice cfg m sptr slen).isNone then false
+    else logDataValidateSlices cfg m descs dOff k (idx + 1)
 
 /-- Stream `rem` guest byte-slice descriptors through FIPS 180-4 SHA-256 with Agave per-slice CU
     charging (`max(10, slen / 2)` per slice). -/
-private def sha256FeedSlices (descs : ByteArray) (dOff : Nat) :
+private def sha256FeedSlices (cfg : AgaveConfig) (descs : ByteArray) (dOff : Nat) :
     Nat → Nat → VmState → Sha256State → Except (ExitCode × VmState) (VmState × Sha256State)
   | 0, _, stCur, sha => .ok (stCur, sha)
   | k + 1, idx, stCur, sha =>
@@ -725,17 +820,17 @@ private def sha256FeedSlices (descs : ByteArray) (dOff : Nat) :
     | none => .error (ExitCode.outOfCompute, { stCur with cu := -1 })
     | some stNext =>
       if slen == 0 then
-        sha256FeedSlices descs dOff k (idx + 1) stNext sha
+        sha256FeedSlices cfg descs dOff k (idx + 1) stNext sha
       else
-        match resolveReadSlice stNext.mem sptr slen with
+        match resolveReadSlice cfg stNext.mem sptr slen with
         | none => .error (ExitCode.accessViolation, stNext)
         | some (sbuf, soff) =>
-          sha256FeedSlices descs dOff k (idx + 1) stNext (sha256UpdateSlice sha sbuf soff slen.toNat)
+          sha256FeedSlices cfg descs dOff k (idx + 1) stNext (sha256UpdateSlice sha sbuf soff slen.toNat)
 
 /-- Pure, total mainnet syscall sub-handler (`sol_log_pubkey`, `sol_log_data`,
     `sol_get_stack_height`, `sol_set_return_data`, `sol_get_return_data`, pure FIPS 180-4
-    `sol_sha256`, falling through to `handleSysvarSyscall`). Matches `ffi/trjitt_ffi.c` bit-for-bit. -/
-def handleMainnetSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
+    `sol_sha256`, falling through to `handleSysvarSyscall`). -/
+def handleMainnetSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepOutcome :=
   let r1 := st.getReg 1
   let r2 := st.getReg 2
   let r3 := st.getReg 3
@@ -743,7 +838,7 @@ def handleMainnetSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
     match consumeCu st 100 with
     | none => .halt .outOfCompute { st with cu := -1 }
     | some st1 =>
-      match resolveReadSlice st1.mem r1 32 with
+      match resolveReadSlice c.vm st1.mem r1 32 with
       | none => .halt .accessViolation st1
       | some _ => .cont (st1.setReg 0 0)
   else if hash == SYS_SOL_LOG_DATA then
@@ -753,9 +848,10 @@ def handleMainnetSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
       if r2 > MAX_LOG_DATA_SLICES then
         .halt .syscallAbort st1
       else
-        match resolveReadSlice st1.mem r1 (r2 * 16) with
+        match resolveReadSlice c.vm st1.mem r1 (r2 * 16) with
         | none => .halt .accessViolation st1
         | some (descs, dOff) =>
+          if !hostAligned c st1.mem r1 (r2 * 16) 8 then .halt .syscallAbort st1 else
           match logDataSumLengths descs dOff r2.toNat 0 0 with
           | none => .halt .outOfCompute { st1 with cu := -1 }
           | some totalBytes =>
@@ -766,7 +862,7 @@ def handleMainnetSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
               match consumeCu st1 (baseSlicesCost + totalBytes) with
               | none => .halt .outOfCompute { st1 with cu := -1 }
               | some st2 =>
-                if !logDataValidateSlices st2.mem descs dOff r2.toNat 0 then
+                if !logDataValidateSlices c.vm st2.mem descs dOff r2.toNat 0 then
                   .halt .accessViolation st2
                 else
                   .cont (st2.setReg 0 0)
@@ -782,7 +878,7 @@ def handleMainnetSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
       if r2 > MAX_RETURN_DATA then
         .halt .syscallAbort st1
       else
-        match readGuestSlice st1.mem r1 r2 with
+        match readGuestSlice c.vm st1.mem r1 r2 with
         | none => .halt .accessViolation st1
         | some payload =>
           let pid := if st1.returnProgramId.size == 32 then st1.returnProgramId else zeroPubkey32
@@ -799,11 +895,11 @@ def handleMainnetSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
         match consumeCu st1 ((copyLen + 32) / 250) with
         | none => .halt .outOfCompute { st1 with cu := -1 }
         | some st2 =>
-          match blitGuestSliceFrom st2.mem r1 st2.returnData 0 copyLen with
+          match blitGuestSliceFrom c.vm st2.mem r1 st2.returnData 0 copyLen with
           | none => .halt .accessViolation st2
           | some mem1 =>
             let pid := if st2.returnProgramId.size == 32 then st2.returnProgramId else zeroPubkey32
-            match writeGuestSlice mem1 r3 pid with
+            match writeGuestSlice c.vm mem1 r3 pid with
             | none => .halt .accessViolation st2
             | some mem2 => .cont ({ st2 with mem := mem2 }.setReg 0 avail)
   else if hash == SYS_SOL_SHA256 then
@@ -813,27 +909,30 @@ def handleMainnetSyscall (hash : UInt32) (st : VmState) : StepOutcome :=
       match consumeCu st 85 with
       | none => .halt .outOfCompute { st with cu := -1 }
       | some st1 =>
-        if !canWriteGuestSlice st1.mem r3 32 then
+        if !canWriteGuestSlice c.vm st1.mem r3 32 then
           .halt .accessViolation st1
         else
-          match resolveReadSlice st1.mem r1 (r2 * 16) with
+          match resolveReadSlice c.vm st1.mem r1 (r2 * 16) with
           | none => .halt .accessViolation st1
           | some (descs, dOff) =>
-            match sha256FeedSlices descs dOff r2.toNat 0 st1 sha256Init with
+            if !hostAligned c st1.mem r1 (r2 * 16) 8 then .halt .syscallAbort st1 else
+            match sha256FeedSlices c.vm descs dOff r2.toNat 0 st1 sha256Init with
             | .error (reason, stErr) => .halt reason stErr
             | .ok (stEnd, shaEnd) =>
               let digest := sha256Final shaEnd
-              match writeGuestSlice stEnd.mem r3 digest with
+              match writeGuestSlice c.vm stEnd.mem r3 digest with
               | none => .halt .accessViolation stEnd
               | some mem' => .cont ({ stEnd with mem := mem' }.setReg 0 0)
   else
-    handleSysvarSyscall hash st
+    handleSysvarSyscall c hash st
 
 /-- Pure, total Solana SVM built-in syscall handler implementing core runtime syscalls with
 exact Agave 4.x CU charging, overflow-safe zero-extract slice translation, strict `sol_panic_`
-slice checks, strict RFC 3629 UTF-8 `sol_log_` checks, and non-overlapping `sol_memcpy_`
-enforcement. Matches the native C syscall trampoline in `ffi/trjitt_ffi.c` bit-for-bit. -/
-def solanaBuiltinSyscallHandler : SyscallHandler := fun hash st =>
+slice checks, strict RFC 3629 UTF-8 `sol_log_` checks, non-overlapping `sol_memcpy_`
+enforcement, the runtime's stack-gap translation of every slice, and its host-address alignment
+checks on `sol_memcmp_`'s result and on the slice-descriptor arrays of `sol_log_data` and
+`sol_sha256`. -/
+def solanaBuiltinSyscallHandler (c : SyscallCfg) : SyscallHandler := fun hash st =>
   let r1 := st.getReg 1
   let r2 := st.getReg 2
   let r3 := st.getReg 3
@@ -844,7 +943,7 @@ def solanaBuiltinSyscallHandler : SyscallHandler := fun hash st =>
     match consumeCu st r2 with
     | none => .halt .outOfCompute { st with cu := -1 }
     | some st1 =>
-      match resolveReadSlice st1.mem r1 r2 with
+      match resolveReadSlice c.vm st1.mem r1 r2 with
       | none => .halt .accessViolation st1
       | some _ => .halt .syscallAbort st1
   else if hash == SYS_SOL_LOG then
@@ -852,7 +951,7 @@ def solanaBuiltinSyscallHandler : SyscallHandler := fun hash st =>
     match consumeCu st cost with
     | none => .halt .outOfCompute { st with cu := -1 }
     | some st1 =>
-      match resolveReadSlice st1.mem r1 r2 with
+      match resolveReadSlice c.vm st1.mem r1 r2 with
       | none => .halt .accessViolation st1
       | some (buf, off) =>
         if !isValidUtf8Slice buf off r2.toNat then
@@ -870,45 +969,47 @@ def solanaBuiltinSyscallHandler : SyscallHandler := fun hash st =>
       if r3 > 0 && absDiffU64 r1 r2 < r3 then
         .halt .syscallAbort st1
       else
-        match resolveReadSlice st1.mem r2 r3 with
+        match resolveReadSlice c.vm st1.mem r2 r3 with
         | none => .halt .accessViolation st1
         | some (srcBuf, srcOff) =>
-          match blitGuestSliceFrom st1.mem r1 srcBuf srcOff r3 with
+          match blitGuestSliceFrom c.vm st1.mem r1 srcBuf srcOff r3 with
           | none => .halt .accessViolation st1
           | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else if hash == SYS_SOL_MEMMOVE then
     match consumeCu st (memOpCuCost r3) with
     | none => .halt .outOfCompute { st with cu := -1 }
     | some st1 =>
-      match resolveReadSlice st1.mem r2 r3 with
+      match resolveReadSlice c.vm st1.mem r2 r3 with
       | none => .halt .accessViolation st1
       | some (srcBuf, srcOff) =>
-        match blitGuestSliceFrom st1.mem r1 srcBuf srcOff r3 with
+        match blitGuestSliceFrom c.vm st1.mem r1 srcBuf srcOff r3 with
         | none => .halt .accessViolation st1
         | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else if hash == SYS_SOL_MEMSET then
     match consumeCu st (memOpCuCost r3) with
     | none => .halt .outOfCompute { st with cu := -1 }
     | some st1 =>
-      match fillGuestSlice st1.mem r1 r3 r2.toUInt8 with
+      match fillGuestSlice c.vm st1.mem r1 r3 r2.toUInt8 with
       | none => .halt .accessViolation st1
       | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else if hash == SYS_SOL_MEMCMP then
     match consumeCu st (memOpCuCost r3) with
     | none => .halt .outOfCompute { st with cu := -1 }
     | some st1 =>
-      match resolveReadSlice st1.mem r1 r3 with
+      match resolveReadSlice c.vm st1.mem r1 r3 with
       | none => .halt .accessViolation st1
       | some (b1, off1) =>
-        match resolveReadSlice st1.mem r2 r3 with
+        match resolveReadSlice c.vm st1.mem r2 r3 with
         | none => .halt .accessViolation st1
         | some (b2, off2) =>
           let diff := compareBytesDiffAt b1 off1 b2 off2 r3.toNat
-          match st1.mem.store .b4 r4 diff.toUInt32.toUInt64 with
+          match writeGuestSlice c.vm st1.mem r4 (le32Bytes diff.toUInt32) with
           | none => .halt .accessViolation st1
-          | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
+          | some mem' =>
+            if !hostAligned c st1.mem r4 4 4 then .halt .syscallAbort st1
+            else .cont ({ st1 with mem := mem' }.setReg 0 0)
   else
-    handleMainnetSyscall hash st
+    handleMainnetSyscall c hash st
 
 /-! ## 4. Mechanized Soundness Theorems for `solanaBuiltinSyscallHandler` -/
 
@@ -968,11 +1069,7 @@ private theorem setReg_preserves_regsWf (vm : VmState) (r : Reg) (v : UInt64) (h
   unfold VmState.setReg
   simpa [Array.size_set!] using hwf
 
-private theorem guestMem_store_preserves_rodata {m m' : GuestMem} {w : MemWidth} {vaddr val : UInt64}
-    (h : m.store w vaddr val = some m') : m'.rodata = m.rodata :=
-  guestMem_store_preserves_rodata_all h
-
-private theorem handleSysvarSyscall_wf : SyscallWf handleSysvarSyscall := by
+private theorem handleSysvarSyscall_wf (c : SyscallCfg) : SyscallWf (handleSysvarSyscall c) := by
   intro hash st st' hwf hsys
   unfold handleSysvarSyscall at hsys
   dsimp only at hsys
@@ -983,7 +1080,7 @@ private theorem handleSysvarSyscall_wf : SyscallWf handleSysvarSyscall := by
       simp only [hc] at hsys
       split at hsys
       · cases hsys
-      · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultRentInMem with
+      · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 1) defaultRentInMem with
         | none => simp only [hw] at hsys; cases hsys
         | some mem' =>
           simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -996,7 +1093,7 @@ private theorem handleSysvarSyscall_wf : SyscallWf handleSysvarSyscall := by
         simp only [hc] at hsys
         split at hsys
         · cases hsys
-        · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultClockBytes with
+        · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 1) defaultClockBytes with
           | none => simp only [hw] at hsys; cases hsys
           | some mem' =>
             simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1007,7 +1104,7 @@ private theorem handleSysvarSyscall_wf : SyscallWf handleSysvarSyscall := by
         | none => simp only [hc] at hsys; cases hsys
         | some st1 =>
           simp only [hc] at hsys
-          cases hr : readGuestSlice st1.mem (st.getReg 1) 32 with
+          cases hr : readGuestSlice c.vm st1.mem (st.getReg 1) 32 with
           | none => simp only [hr] at hsys; cases hsys
           | some idBytes =>
             simp only [hr] at hsys
@@ -1021,7 +1118,7 @@ private theorem handleSysvarSyscall_wf : SyscallWf handleSysvarSyscall := by
                 · injection hsys with hsys; subst hsys
                   have h1 := (consumeCu_preserves_regs_mem hc).1
                   exact setReg_preserves_regsWf st1 0 1 (by unfold RegsWf at hwf ⊢; rw [h1]; exact hwf)
-                · cases hw : writeGuestSlice st1.mem (st.getReg 2)
+                · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 2)
                     ((lookupSysvarBytes idBytes).extract (st.getReg 3).toNat (st.getReg 3 + st.getReg 4).toNat) with
                   | none => simp only [hw] at hsys; cases hsys
                   | some mem' =>
@@ -1030,8 +1127,8 @@ private theorem handleSysvarSyscall_wf : SyscallWf handleSysvarSyscall := by
                     exact setReg_preserves_regsWf { st1 with mem := mem' } 0 0 (by unfold RegsWf at hwf ⊢; simpa [h1] using hwf)
       · cases hsys
 
-private theorem handleSysvarSyscall_invariants (hash : UInt32) (st st' : VmState)
-    (hsys : handleSysvarSyscall hash st = .cont st') :
+private theorem handleSysvarSyscall_invariants (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
+    (hsys : handleSysvarSyscall c hash st = .cont st') :
     MemLayoutEq st.mem st'.mem ∧
     st'.mem.rodata = st.mem.rodata ∧
     0 ≤ st'.cu.toInt ∧
@@ -1046,7 +1143,7 @@ private theorem handleSysvarSyscall_invariants (hash : UInt32) (st st' : VmState
       simp only [hc] at hsys
       split at hsys
       · cases hsys
-      · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultRentInMem with
+      · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 1) defaultRentInMem with
         | none => simp only [hw] at hsys; cases hsys
         | some mem' =>
           simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1061,7 +1158,7 @@ private theorem handleSysvarSyscall_invariants (hash : UInt32) (st st' : VmState
         simp only [hc] at hsys
         split at hsys
         · cases hsys
-        · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultClockBytes with
+        · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 1) defaultClockBytes with
           | none => simp only [hw] at hsys; cases hsys
           | some mem' =>
             simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1074,7 +1171,7 @@ private theorem handleSysvarSyscall_invariants (hash : UInt32) (st st' : VmState
         | none => simp only [hc] at hsys; cases hsys
         | some st1 =>
           simp only [hc] at hsys
-          cases hr : readGuestSlice st1.mem (st.getReg 1) 32 with
+          cases hr : readGuestSlice c.vm st1.mem (st.getReg 1) 32 with
           | none => simp only [hr] at hsys; cases hsys
           | some idBytes =>
             simp only [hr] at hsys
@@ -1088,7 +1185,7 @@ private theorem handleSysvarSyscall_invariants (hash : UInt32) (st st' : VmState
                 · injection hsys with hsys; subst hsys
                   obtain ⟨_, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
                   exact ⟨by simpa [VmState.setReg, hmem] using hrefl, by simp [VmState.setReg, hmem], hge0, hle⟩
-                · cases hw : writeGuestSlice st1.mem (st.getReg 2)
+                · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 2)
                     ((lookupSysvarBytes idBytes).extract (st.getReg 3).toNat (st.getReg 3 + st.getReg 4).toNat) with
                   | none => simp only [hw] at hsys; cases hsys
                   | some mem' =>
@@ -1106,9 +1203,9 @@ private theorem consumeCu_pc_frames {st st1 : VmState} {cost : UInt64}
   · cases h
   · injection h with h; subst h; exact ⟨rfl, rfl⟩
 
-private theorem sha256FeedSlices_props (descs : ByteArray) (dOff : Nat) :
+private theorem sha256FeedSlices_props (cfg : AgaveConfig) (descs : ByteArray) (dOff : Nat) :
     ∀ rem idx stCur sha stEnd shaEnd,
-      sha256FeedSlices descs dOff rem idx stCur sha = .ok (stEnd, shaEnd) →
+      sha256FeedSlices cfg descs dOff rem idx stCur sha = .ok (stEnd, shaEnd) →
       stEnd.regs = stCur.regs ∧
       stEnd.mem = stCur.mem ∧
       stEnd.pc = stCur.pc ∧
@@ -1138,7 +1235,7 @@ private theorem sha256FeedSlices_props (descs : ByteArray) (dOff : Nat) :
       · obtain ⟨hregs2, hmem2, hpc2, hfr2, hge02, hle2⟩ := ih (idx + 1) stNext sha stEnd shaEnd h
         exact ⟨hregs2.trans hregs1, hmem2.trans hmem1, hpc2.trans hpc1, hfr2.trans hfr1,
                fun _ => hge02 hge01, Int.le_trans hle2 hle1⟩
-      · cases hr : resolveReadSlice stNext.mem (Sbpf.readU64LE descs (dOff + idx * 16))
+      · cases hr : resolveReadSlice cfg stNext.mem (Sbpf.readU64LE descs (dOff + idx * 16))
             (Sbpf.readU64LE descs (dOff + idx * 16 + 8)) with
         | none => simp only [hr] at h; cases h
         | some s =>
@@ -1152,8 +1249,8 @@ private theorem sha256FeedSlices_props (descs : ByteArray) (dOff : Nat) :
             exact ⟨hregs2.trans hregs1, hmem2.trans hmem1, hpc2.trans hpc1, hfr2.trans hfr1,
                    fun _ => hge02 hge01, Int.le_trans hle2 hle1⟩
 
-private theorem handleSysvarSyscall_pc_frames (hash : UInt32) (st st' : VmState)
-    (hsys : handleSysvarSyscall hash st = .cont st') :
+private theorem handleSysvarSyscall_pc_frames (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
+    (hsys : handleSysvarSyscall c hash st = .cont st') :
     st'.pc = st.pc ∧ st'.frames = st.frames := by
   unfold handleSysvarSyscall at hsys
   dsimp only at hsys
@@ -1164,7 +1261,7 @@ private theorem handleSysvarSyscall_pc_frames (hash : UInt32) (st st' : VmState)
       simp only [hc] at hsys
       split at hsys
       · cases hsys
-      · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultRentInMem with
+      · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 1) defaultRentInMem with
         | none => simp only [hw] at hsys; cases hsys
         | some mem' =>
           simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1176,7 +1273,7 @@ private theorem handleSysvarSyscall_pc_frames (hash : UInt32) (st st' : VmState)
         simp only [hc] at hsys
         split at hsys
         · cases hsys
-        · cases hw : writeGuestSlice st1.mem (st.getReg 1) defaultClockBytes with
+        · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 1) defaultClockBytes with
           | none => simp only [hw] at hsys; cases hsys
           | some mem' =>
             simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1186,7 +1283,7 @@ private theorem handleSysvarSyscall_pc_frames (hash : UInt32) (st st' : VmState)
         | none => simp only [hc] at hsys; cases hsys
         | some st1 =>
           simp only [hc] at hsys
-          cases hr : readGuestSlice st1.mem (st.getReg 1) 32 with
+          cases hr : readGuestSlice c.vm st1.mem (st.getReg 1) 32 with
           | none => simp only [hr] at hsys; cases hsys
           | some idBytes =>
             simp only [hr] at hsys
@@ -1198,7 +1295,7 @@ private theorem handleSysvarSyscall_pc_frames (hash : UInt32) (st st' : VmState)
               · split at hsys
                 · injection hsys with hsys; subst hsys
                   exact consumeCu_pc_frames (st1 := st1) hc
-                · cases hw : writeGuestSlice st1.mem (st.getReg 2)
+                · cases hw : writeGuestSlice c.vm st1.mem (st.getReg 2)
                     ((lookupSysvarBytes idBytes).extract (st.getReg 3).toNat (st.getReg 3 + st.getReg 4).toNat) with
                   | none => simp only [hw] at hsys; cases hsys
                   | some mem' =>
@@ -1206,8 +1303,8 @@ private theorem handleSysvarSyscall_pc_frames (hash : UInt32) (st st' : VmState)
                     exact consumeCu_pc_frames (st1 := st1) hc
       · cases hsys
 
-private theorem handleMainnetSyscall_props (hash : UInt32) (st st' : VmState)
-    (hsys : handleMainnetSyscall hash st = .cont st') :
+private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
+    (hsys : handleMainnetSyscall c hash st = .cont st') :
     (RegsWf st → RegsWf st') ∧
     st'.pc = st.pc ∧
     st'.frames = st.frames ∧
@@ -1224,7 +1321,7 @@ private theorem handleMainnetSyscall_props (hash : UInt32) (st st' : VmState)
     | none => simp only [hc] at hsys; cases hsys
     | some st1 =>
       simp only [hc] at hsys
-      cases hr : resolveReadSlice st1.mem (st.getReg 1) 32 with
+      cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) 32 with
       | none => simp only [hr] at hsys; cases hsys
       | some _ =>
         simp only [hr] at hsys; injection hsys with hsys; subst hsys
@@ -1241,12 +1338,14 @@ private theorem handleMainnetSyscall_props (hash : UInt32) (st st' : VmState)
         simp only [hc1] at hsys
         split at hsys
         · cases hsys
-        · cases hr : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 2 * 16) with
+        · cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2 * 16) with
           | none => simp only [hr] at hsys; cases hsys
           | some ds =>
             cases ds with
             | mk descs dOff =>
               simp only [hr] at hsys
+              split at hsys
+              · cases hsys
               cases hsum : logDataSumLengths descs dOff (st.getReg 2).toNat 0 0 with
               | none => simp only [hsum] at hsys; cases hsys
               | some totalBytes =>
@@ -1289,7 +1388,7 @@ private theorem handleMainnetSyscall_props (hash : UInt32) (st st' : VmState)
             simp only [hc] at hsys
             split at hsys
             · cases hsys
-            · cases hr : readGuestSlice st1.mem (st.getReg 1) (st.getReg 2) with
+            · cases hr : readGuestSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) with
               | none => simp only [hr] at hsys; cases hsys
               | some payload =>
                 simp only [hr] at hsys; injection hsys with hsys; subst hsys
@@ -1317,11 +1416,11 @@ private theorem handleMainnetSyscall_props (hash : UInt32) (st st' : VmState)
                 | none => simp only [hc2] at hsys; cases hsys
                 | some st2 =>
                   simp only [hc2] at hsys
-                  cases hb : blitGuestSliceFrom st2.mem (st.getReg 1) st2.returnData 0 copyLen with
+                  cases hb : blitGuestSliceFrom c.vm st2.mem (st.getReg 1) st2.returnData 0 copyLen with
                   | none => simp only [hb] at hsys; cases hsys
                   | some mem1 =>
                     simp only [hb] at hsys
-                    cases hw : writeGuestSlice mem1 (st.getReg 3)
+                    cases hw : writeGuestSlice c.vm mem1 (st.getReg 3)
                         (if st2.returnProgramId.size == 32 then st2.returnProgramId else zeroPubkey32) with
                     | none => simp only [hw] at hsys; cases hsys
                     | some mem2 =>
@@ -1349,26 +1448,28 @@ private theorem handleMainnetSyscall_props (hash : UInt32) (st st' : VmState)
                   simp only [hc] at hsys
                   split at hsys
                   · cases hsys
-                  · cases hr : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 2 * 16) with
+                  · cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2 * 16) with
                     | none => simp only [hr] at hsys; cases hsys
                     | some ds =>
                       cases ds with
                       | mk descs dOff =>
                         simp only [hr] at hsys
-                        cases hf : sha256FeedSlices descs dOff (st.getReg 2).toNat 0 st1 sha256Init with
+                        split at hsys
+                        · cases hsys
+                        cases hf : sha256FeedSlices c.vm descs dOff (st.getReg 2).toNat 0 st1 sha256Init with
                         | error e => simp only [hf] at hsys; cases hsys
                         | ok res =>
                           cases res with
                           | mk stEnd shaEnd =>
                             simp only [hf] at hsys
-                            cases hw : writeGuestSlice stEnd.mem (st.getReg 3) (sha256Final shaEnd) with
+                            cases hw : writeGuestSlice c.vm stEnd.mem (st.getReg 3) (sha256Final shaEnd) with
                             | none => simp only [hw] at hsys; cases hsys
                             | some mem' =>
                               simp only [hw] at hsys; injection hsys with hsys; subst hsys
                               obtain ⟨hregs1, hmem1, hge01, hle1⟩ := consumeCu_preserves_regs_mem hc
                               obtain ⟨hpc1, hfr1⟩ := consumeCu_pc_frames hc
                               obtain ⟨hregs2, hmem2, hpc2, hfr2, hge02, hle2⟩ :=
-                                sha256FeedSlices_props descs dOff (st.getReg 2).toNat 0 st1 sha256Init stEnd shaEnd hf
+                                sha256FeedSlices_props c.vm descs dOff (st.getReg 2).toNat 0 st1 sha256Init stEnd shaEnd hf
                               obtain ⟨hlay, hro⟩ := memLayoutEq_writeGuestSlice hw
                               have hmem : stEnd.mem = st.mem := hmem2.trans hmem1
                               have hregs : stEnd.regs = st.regs := hregs2.trans hregs1
@@ -1377,15 +1478,15 @@ private theorem handleMainnetSyscall_props (hash : UInt32) (st st' : VmState)
                                      hpc2.trans hpc1, hfr2.trans hfr1, hlay, hro,
                                      hge02 hge01, Int.le_trans hle2 hle1⟩
             · -- Fallback to handleSysvarSyscall
-              have hwf := fun h => handleSysvarSyscall_wf hash st st' h hsys
-              obtain ⟨hpc, hfr⟩ := handleSysvarSyscall_pc_frames hash st st' hsys
-              obtain ⟨hlay, hro, hge0, hle⟩ := handleSysvarSyscall_invariants hash st st' hsys
+              have hwf := fun h => handleSysvarSyscall_wf c hash st st' h hsys
+              obtain ⟨hpc, hfr⟩ := handleSysvarSyscall_pc_frames c hash st st' hsys
+              obtain ⟨hlay, hro, hge0, hle⟩ := handleSysvarSyscall_invariants c hash st st' hsys
               exact ⟨hwf, hpc, hfr, hlay, hro, hge0, hle⟩
 
 /-- **Syscall Well-Formedness Theorem (`solanaBuiltinSyscallHandler_wf`):**
 Every continuing invocation of `solanaBuiltinSyscallHandler` preserves the 11-register sBPF
 register file (`RegsWf`), unlocking `optimizeSbpf_sound` for all real Solana programs! -/
-theorem solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler := by
+theorem solanaBuiltinSyscallHandler_wf (c : SyscallCfg) : SyscallWf (solanaBuiltinSyscallHandler c) := by
   intro hash st st' hwf hsys
   unfold solanaBuiltinSyscallHandler at hsys
   dsimp only at hsys
@@ -1396,13 +1497,13 @@ theorem solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler :
       | none => simp only [hc] at hsys; cases hsys
       | some st1 =>
         simp only [hc] at hsys
-        cases hr : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 2) <;> simp [hr] at hsys
+        cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) <;> simp [hr] at hsys
     · split at hsys
       · cases hc : consumeCu st (if st.getReg 2 ≥ 100 then st.getReg 2 else 100) with
         | none => simp [hc] at hsys
         | some st1 =>
           simp only [hc] at hsys
-          cases hr : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 2) with
+          cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) with
           | none => simp [hr] at hsys
           | some s =>
             cases s with
@@ -1427,13 +1528,13 @@ theorem solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler :
               simp only [hc] at hsys
               split at hsys
               · cases hsys
-              · cases hr : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+              · cases hr : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                 | none => simp [hr] at hsys
                 | some s =>
                   cases s with
                   | mk srcBuf srcOff =>
                     simp only [hr] at hsys
-                    cases hw : blitGuestSliceFrom st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
+                    cases hw : blitGuestSliceFrom c.vm st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
                     | none => simp [hw] at hsys
                     | some mem' =>
                       simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1444,13 +1545,13 @@ theorem solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler :
               | none => simp [hc] at hsys
               | some st1 =>
                 simp only [hc] at hsys
-                cases hr : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+                cases hr : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                 | none => simp [hr] at hsys
                 | some s =>
                   cases s with
                   | mk srcBuf srcOff =>
                     simp only [hr] at hsys
-                    cases hw : blitGuestSliceFrom st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
+                    cases hw : blitGuestSliceFrom c.vm st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
                     | none => simp [hw] at hsys
                     | some mem' =>
                       simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1461,7 +1562,7 @@ theorem solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler :
                 | none => simp [hc] at hsys
                 | some st1 =>
                   simp only [hc] at hsys
-                  cases hf : fillGuestSlice st1.mem (st.getReg 1) (st.getReg 3) (st.getReg 2).toUInt8 with
+                  cases hf : fillGuestSlice c.vm st1.mem (st.getReg 1) (st.getReg 3) (st.getReg 2).toUInt8 with
                   | none => simp [hf] at hsys
                   | some mem' =>
                     simp only [hf] at hsys; injection hsys with hsys; subst hsys
@@ -1472,29 +1573,32 @@ theorem solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler :
                   | none => simp [hc] at hsys
                   | some st1 =>
                     simp only [hc] at hsys
-                    cases hr1 : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 3) with
+                    cases hr1 : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 3) with
                     | none => simp [hr1] at hsys
                     | some s1 =>
                       cases s1 with
                       | mk b1 off1 =>
                         simp only [hr1] at hsys
-                        cases hr2 : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+                        cases hr2 : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                         | none => simp [hr2] at hsys
                         | some s2 =>
                           cases s2 with
                           | mk b2 off2 =>
                             simp only [hr2] at hsys
-                            cases hs : st1.mem.store .b4 (st.getReg 4)
-                                (compareBytesDiffAt b1 off1 b2 off2 (st.getReg 3).toNat).toUInt32.toUInt64 with
+                            cases hs : writeGuestSlice c.vm st1.mem (st.getReg 4)
+                                (le32Bytes (compareBytesDiffAt b1 off1 b2 off2 (st.getReg 3).toNat).toUInt32) with
                             | none => simp [hs] at hsys
                             | some mem' =>
-                              simp only [hs] at hsys; injection hsys with hsys; subst hsys
+                              simp only [hs] at hsys
+                              split at hsys
+                              · cases hsys
+                              injection hsys with hsys; subst hsys
                               have h1 := (consumeCu_preserves_regs_mem hc).1
                               exact setReg_preserves_regsWf { st1 with mem := mem' } 0 0 (by unfold RegsWf at hwf ⊢; simpa [h1] using hwf)
-                · exact (handleMainnetSyscall_props hash st st' hsys).1 hwf
+                · exact (handleMainnetSyscall_props c hash st st' hsys).1 hwf
 
-private theorem solanaBuiltinSyscallHandler_pc_frames (hash : UInt32) (st st' : VmState)
-    (hsys : solanaBuiltinSyscallHandler hash st = .cont st') :
+private theorem solanaBuiltinSyscallHandler_pc_frames (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
+    (hsys : solanaBuiltinSyscallHandler c hash st = .cont st') :
     st'.pc = st.pc ∧ st'.frames = st.frames := by
   unfold solanaBuiltinSyscallHandler at hsys
   dsimp only at hsys
@@ -1505,13 +1609,13 @@ private theorem solanaBuiltinSyscallHandler_pc_frames (hash : UInt32) (st st' : 
       | none => simp only [hc] at hsys; cases hsys
       | some st1 =>
         simp only [hc] at hsys
-        cases hr : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 2) <;> simp [hr] at hsys
+        cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) <;> simp [hr] at hsys
     · split at hsys
       · cases hc : consumeCu st (if st.getReg 2 ≥ 100 then st.getReg 2 else 100) with
         | none => simp [hc] at hsys
         | some st1 =>
           simp only [hc] at hsys
-          cases hr : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 2) with
+          cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) with
           | none => simp [hr] at hsys
           | some s =>
             cases s with
@@ -1534,13 +1638,13 @@ private theorem solanaBuiltinSyscallHandler_pc_frames (hash : UInt32) (st st' : 
               simp only [hc] at hsys
               split at hsys
               · cases hsys
-              · cases hr : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+              · cases hr : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                 | none => simp [hr] at hsys
                 | some s =>
                   cases s with
                   | mk srcBuf srcOff =>
                     simp only [hr] at hsys
-                    cases hw : blitGuestSliceFrom st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
+                    cases hw : blitGuestSliceFrom c.vm st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
                     | none => simp [hw] at hsys
                     | some mem' =>
                       simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1550,13 +1654,13 @@ private theorem solanaBuiltinSyscallHandler_pc_frames (hash : UInt32) (st st' : 
               | none => simp [hc] at hsys
               | some st1 =>
                 simp only [hc] at hsys
-                cases hr : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+                cases hr : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                 | none => simp [hr] at hsys
                 | some s =>
                   cases s with
                   | mk srcBuf srcOff =>
                     simp only [hr] at hsys
-                    cases hw : blitGuestSliceFrom st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
+                    cases hw : blitGuestSliceFrom c.vm st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
                     | none => simp [hw] at hsys
                     | some mem' =>
                       simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1566,7 +1670,7 @@ private theorem solanaBuiltinSyscallHandler_pc_frames (hash : UInt32) (st st' : 
                 | none => simp [hc] at hsys
                 | some st1 =>
                   simp only [hc] at hsys
-                  cases hf : fillGuestSlice st1.mem (st.getReg 1) (st.getReg 3) (st.getReg 2).toUInt8 with
+                  cases hf : fillGuestSlice c.vm st1.mem (st.getReg 1) (st.getReg 3) (st.getReg 2).toUInt8 with
                   | none => simp [hf] at hsys
                   | some mem' =>
                     simp only [hf] at hsys; injection hsys with hsys; subst hsys
@@ -1576,39 +1680,42 @@ private theorem solanaBuiltinSyscallHandler_pc_frames (hash : UInt32) (st st' : 
                   | none => simp [hc] at hsys
                   | some st1 =>
                     simp only [hc] at hsys
-                    cases hr1 : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 3) with
+                    cases hr1 : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 3) with
                     | none => simp [hr1] at hsys
                     | some s1 =>
                       cases s1 with
                       | mk b1 off1 =>
                         simp only [hr1] at hsys
-                        cases hr2 : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+                        cases hr2 : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                         | none => simp [hr2] at hsys
                         | some s2 =>
                           cases s2 with
                           | mk b2 off2 =>
                             simp only [hr2] at hsys
-                            cases hs : st1.mem.store .b4 (st.getReg 4)
-                                (compareBytesDiffAt b1 off1 b2 off2 (st.getReg 3).toNat).toUInt32.toUInt64 with
+                            cases hs : writeGuestSlice c.vm st1.mem (st.getReg 4)
+                                (le32Bytes (compareBytesDiffAt b1 off1 b2 off2 (st.getReg 3).toNat).toUInt32) with
                             | none => simp [hs] at hsys
                             | some mem' =>
-                              simp only [hs] at hsys; injection hsys with hsys; subst hsys
+                              simp only [hs] at hsys
+                              split at hsys
+                              · cases hsys
+                              injection hsys with hsys; subst hsys
                               exact consumeCu_pc_frames (st1 := st1) hc
-                · have hp := handleMainnetSyscall_props hash st st' hsys
+                · have hp := handleMainnetSyscall_props c hash st st' hsys
                   exact ⟨hp.2.1, hp.2.2.1⟩
 
 /-- Every continuing invocation of `solanaBuiltinSyscallHandler` preserves the register file,
     `pc`, and `frames`. -/
-theorem solanaBuiltinSyscallHandler_pcWf : SyscallPcWf solanaBuiltinSyscallHandler :=
-  SyscallPcWf.mk solanaBuiltinSyscallHandler_wf
-    (fun hash st st' _ hs => solanaBuiltinSyscallHandler_pc_frames hash st st' hs)
+theorem solanaBuiltinSyscallHandler_pcWf (c : SyscallCfg) : SyscallPcWf (solanaBuiltinSyscallHandler c) :=
+  SyscallPcWf.mk (solanaBuiltinSyscallHandler_wf c)
+    (fun hash st st' _ hs => solanaBuiltinSyscallHandler_pc_frames c hash st st' hs)
 
 
 /-- **Memory Layout, `.rodata` Immutability, & CU Monotonicity Theorem (`solanaBuiltin_invariants`):**
 Every continuing invocation of `solanaBuiltinSyscallHandler` preserves `MemLayoutEq`, leaves
 `.rodata` bit-for-bit untouched, and monotonically decreases `cu` without wrapping negative! -/
-theorem solanaBuiltin_invariants (hash : UInt32) (st st' : VmState)
-    (hsys : solanaBuiltinSyscallHandler hash st = .cont st') :
+theorem solanaBuiltin_invariants (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
+    (hsys : solanaBuiltinSyscallHandler c hash st = .cont st') :
     MemLayoutEq st.mem st'.mem ∧
     st'.mem.rodata = st.mem.rodata ∧
     0 ≤ st'.cu.toInt ∧
@@ -1623,13 +1730,13 @@ theorem solanaBuiltin_invariants (hash : UInt32) (st st' : VmState)
       | none => simp only [hc] at hsys; cases hsys
       | some st1 =>
         simp only [hc] at hsys
-        cases hr : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 2) <;> simp [hr] at hsys
+        cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) <;> simp [hr] at hsys
     · split at hsys
       · cases hc : consumeCu st (if st.getReg 2 ≥ 100 then st.getReg 2 else 100) with
         | none => simp [hc] at hsys
         | some st1 =>
           simp only [hc] at hsys
-          cases hr : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 2) with
+          cases hr : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) with
           | none => simp [hr] at hsys
           | some s =>
             cases s with
@@ -1654,13 +1761,13 @@ theorem solanaBuiltin_invariants (hash : UInt32) (st st' : VmState)
               simp only [hc] at hsys
               split at hsys
               · cases hsys
-              · cases hr : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+              · cases hr : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                 | none => simp [hr] at hsys
                 | some s =>
                   cases s with
                   | mk srcBuf srcOff =>
                     simp only [hr] at hsys
-                    cases hw : blitGuestSliceFrom st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
+                    cases hw : blitGuestSliceFrom c.vm st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
                     | none => simp [hw] at hsys
                     | some mem' =>
                       simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1673,13 +1780,13 @@ theorem solanaBuiltin_invariants (hash : UInt32) (st st' : VmState)
               | none => simp [hc] at hsys
               | some st1 =>
                 simp only [hc] at hsys
-                cases hr : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+                cases hr : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                 | none => simp [hr] at hsys
                 | some s =>
                   cases s with
                   | mk srcBuf srcOff =>
                     simp only [hr] at hsys
-                    cases hw : blitGuestSliceFrom st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
+                    cases hw : blitGuestSliceFrom c.vm st1.mem (st.getReg 1) srcBuf srcOff (st.getReg 3) with
                     | none => simp [hw] at hsys
                     | some mem' =>
                       simp only [hw] at hsys; injection hsys with hsys; subst hsys
@@ -1692,7 +1799,7 @@ theorem solanaBuiltin_invariants (hash : UInt32) (st st' : VmState)
                 | none => simp [hc] at hsys
                 | some st1 =>
                   simp only [hc] at hsys
-                  cases hf : fillGuestSlice st1.mem (st.getReg 1) (st.getReg 3) (st.getReg 2).toUInt8 with
+                  cases hf : fillGuestSlice c.vm st1.mem (st.getReg 1) (st.getReg 3) (st.getReg 2).toUInt8 with
                   | none => simp [hf] at hsys
                   | some mem' =>
                     simp only [hf] at hsys; injection hsys with hsys; subst hsys
@@ -1705,38 +1812,40 @@ theorem solanaBuiltin_invariants (hash : UInt32) (st st' : VmState)
                   | none => simp [hc] at hsys
                   | some st1 =>
                     simp only [hc] at hsys
-                    cases hr1 : resolveReadSlice st1.mem (st.getReg 1) (st.getReg 3) with
+                    cases hr1 : resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 3) with
                     | none => simp [hr1] at hsys
                     | some s1 =>
                       cases s1 with
                       | mk b1 off1 =>
                         simp only [hr1] at hsys
-                        cases hr2 : resolveReadSlice st1.mem (st.getReg 2) (st.getReg 3) with
+                        cases hr2 : resolveReadSlice c.vm st1.mem (st.getReg 2) (st.getReg 3) with
                         | none => simp [hr2] at hsys
                         | some s2 =>
                           cases s2 with
                           | mk b2 off2 =>
                             simp only [hr2] at hsys
-                            cases hs : st1.mem.store .b4 (st.getReg 4)
-                                (compareBytesDiffAt b1 off1 b2 off2 (st.getReg 3).toNat).toUInt32.toUInt64 with
+                            cases hs : writeGuestSlice c.vm st1.mem (st.getReg 4)
+                                (le32Bytes (compareBytesDiffAt b1 off1 b2 off2 (st.getReg 3).toNat).toUInt32) with
                             | none => simp [hs] at hsys
                             | some mem' =>
-                              simp only [hs] at hsys; injection hsys with hsys; subst hsys
+                              simp only [hs] at hsys
+                              split at hsys
+                              · cases hsys
+                              injection hsys with hsys; subst hsys
                               obtain ⟨_, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
-                              have hlay := memLayoutEq_guestMem_store hs
-                              have hro := guestMem_store_preserves_rodata hs
+                              obtain ⟨hlay, hro⟩ := memLayoutEq_writeGuestSlice hs
                               rw [hmem] at hlay hro
                               exact ⟨hlay, hro, hge0, hle⟩
-                · exact (handleMainnetSyscall_props hash st st' hsys).2.2.2
+                · exact (handleMainnetSyscall_props c hash st st' hsys).2.2.2
 
 /-- **Overlapping `sol_memcpy_` Abort Soundness (`solanaBuiltin_memcpy_overlap_aborts`):**
 Whenever `len > 0`, `|dst - src| < len`, and sufficient CU remain, `sol_memcpy_` halts with
 `.syscallAbort` without mutating any guest memory! -/
-theorem solanaBuiltin_memcpy_overlap_aborts (st st1 : VmState)
+theorem solanaBuiltin_memcpy_overlap_aborts (c : SyscallCfg) (st st1 : VmState)
     (hcu : consumeCu st (memOpCuCost (st.getReg 3)) = some st1)
     (hlen : st.getReg 3 > 0)
     (hov : absDiffU64 (st.getReg 1) (st.getReg 2) < st.getReg 3) :
-    solanaBuiltinSyscallHandler SYS_SOL_MEMCPY st = .halt .syscallAbort st1 ∧
+    solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY st = .halt .syscallAbort st1 ∧
     st1.mem = st.mem := by
   have h1 : (SYS_SOL_MEMCPY == SYS_ABORT) = false := by decide
   have h2 : (SYS_SOL_MEMCPY == SYS_SOL_PANIC) = false := by decide
@@ -2033,7 +2142,7 @@ theorem agave_conformance_witness :
       let mem0 : GuestMem := { rodata := emptyReg, stack := emptyReg, heap := emptyReg, input := inReg }
       let regs := (Array.replicate 11 (0 : UInt64)).set! 1 0x400000000
       let st0 : VmState := { regs := regs, pc := 0, cu := 500, frames := #[], mem := mem0 }
-      match handleSysvarSyscall SYS_SOL_GET_RENT_SYSVAR st0 with
+      match handleSysvarSyscall { vm := {} } SYS_SOL_GET_RENT_SYSVAR st0 with
       | .cont st1 => st1.getReg 0 == 0 && st1.mem.load .b8 0x400000000 == some 3480
       | _ => false) = true := by
   decide
@@ -2067,10 +2176,10 @@ theorem mainnet_syscalls_and_serializer_witness :
       let stOk : VmState := {
         regs := ((Array.replicate 11 (0 : UInt64)).set! 1 0x100000000).set! 2 4,
         pc := 0, cu := 500, frames := #[], mem := mem0 }
-      (match solanaBuiltinSyscallHandler SYS_SOL_PANIC stBad with
+      (match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_PANIC stBad with
        | .halt .accessViolation _ => true
        | _ => false) &&
-      (match solanaBuiltinSyscallHandler SYS_SOL_PANIC stOk with
+      (match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_PANIC stOk with
        | .halt .syscallAbort _ => true
        | _ => false)) = true ∧
     -- 3. sol_log_ UTF-8 validation
@@ -2085,15 +2194,15 @@ theorem mainnet_syscalls_and_serializer_witness :
       let stGood : VmState := {
         regs := ((Array.replicate 11 (0 : UInt64)).set! 1 0x100000000).set! 2 2,
         pc := 0, cu := 500, frames := #[], mem := memGood }
-      (match solanaBuiltinSyscallHandler SYS_SOL_LOG stBad with
+      (match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_LOG stBad with
        | .halt .syscallAbort _ => true
        | _ => false) &&
-      (match solanaBuiltinSyscallHandler SYS_SOL_LOG stGood with
+      (match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_LOG stGood with
        | .cont st1 => st1.getReg 0 == 0 && st1.cu == 400
        | _ => false)) = true ∧
     -- 4. sol_get_stack_height returns 1
     (let st0 : VmState := { regs := Array.replicate 11 0, pc := 0, cu := 500, frames := #[], mem := default }
-      match solanaBuiltinSyscallHandler SYS_SOL_GET_STACK_HEIGHT st0 with
+      match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_GET_STACK_HEIGHT st0 with
       | .cont st1 => st1.getReg 0 == 1 && st1.cu == 400
       | _ => false) = true ∧
     -- 5. sol_set_return_data (> 1024 abort + round-trip with sol_get_return_data)
@@ -2105,17 +2214,17 @@ theorem mainnet_syscalls_and_serializer_witness :
         regs := ((Array.replicate 11 (0 : UInt64)).set! 1 0x100000000).set! 2 1025,
         pc := 0, cu := 1000, frames := #[], mem := mem0 }
       let bigAbort :=
-        match solanaBuiltinSyscallHandler SYS_SOL_SET_RETURN_DATA stBig with
+        match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_SET_RETURN_DATA stBig with
         | .halt .syscallAbort _ => true
         | _ => false
       let stSet : VmState := {
         regs := ((Array.replicate 11 (0 : UInt64)).set! 1 0x100000000).set! 2 5,
         pc := 0, cu := 1000, frames := #[], mem := mem0 }
       let roundTrip :=
-        match solanaBuiltinSyscallHandler SYS_SOL_SET_RETURN_DATA stSet with
+        match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_SET_RETURN_DATA stSet with
         | .cont st1 =>
           let regs2 := (((Array.replicate 11 (0 : UInt64)).set! 1 0x300000000).set! 2 16).set! 3 0x300000010
-          match solanaBuiltinSyscallHandler SYS_SOL_GET_RETURN_DATA { st1 with regs := regs2 } with
+          match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_GET_RETURN_DATA { st1 with regs := regs2 } with
           | .cont st2 =>
             st2.getReg 0 == 5 &&
             st2.mem.heap.data.extract 0 5 == "hello".toUTF8
@@ -2131,7 +2240,7 @@ theorem mainnet_syscalls_and_serializer_witness :
       let mem0 : GuestMem := { rodata := roReg, stack := emptyReg, heap := heapReg, input := emptyReg }
       let regs := (((Array.replicate 11 (0 : UInt64)).set! 1 0x300000000).set! 2 1).set! 3 0x300000010
       let st0 : VmState := { regs := regs, pc := 0, cu := 1000, frames := #[], mem := mem0 }
-      match solanaBuiltinSyscallHandler SYS_SOL_SHA256 st0 with
+      match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_SHA256 st0 with
       | .cont st1 =>
         st1.getReg 0 == 0 &&
         st1.cu == 905 &&
@@ -2149,6 +2258,41 @@ theorem mainnet_syscalls_and_serializer_witness :
       buf2.get! 8 == 0xFF &&
       buf2.get! (8 + 88 + 16 + 8) == 0x00 &&
       buf2.get! (8 + 88 + 16 + 8 + 7) == 0x00) = true := by
+  decide +kernel
+
+/-- Syscall slices on a gapped stack (16-byte frames for the check): the third virtual frame is
+    the second physical one, a slice starting in a gap faults, a slice running past its frame
+    continues into the next physical frame, and a slice past the buffer's end faults. -/
+example :
+    (let cfg : AgaveConfig := { stackFrameSize := 16, enableStackFrameGaps := true }
+      let stReg : MemRegion :=
+        { vaddr := 0x200000000, data := ByteArray.mk (Array.replicate 48 0), writable := true }
+      stReg.sliceOffset cfg 0x200000020 8 == some 16 &&
+      stReg.sliceOffset cfg 0x200000010 1 == none &&
+      stReg.sliceOffset cfg 0x20000000C 8 == some 12 &&
+      stReg.sliceOffset cfg 0x200000048 16 == none) = true := by
+  decide
+
+/-- `sol_memcmp_` with its result at input offset 1: the runtime's alignment check fails when the
+    input buffer starts 16-aligned on the host, passes when it starts at 3 modulo 16, and is
+    skipped for the deprecated loader. -/
+example :
+    (let emptyReg : MemRegion := { vaddr := 0, data := ByteArray.empty, writable := false }
+      let inReg : MemRegion :=
+        { vaddr := 0x400000000, data := ByteArray.mk (Array.replicate 16 0), writable := true }
+      let mem0 : GuestMem := { rodata := emptyReg, stack := emptyReg, heap := emptyReg, input := inReg }
+      let regs := ((((Array.replicate 11 (0 : UInt64)).set! 1 0x400000000).set! 2 0x400000008).set! 3 4).set! 4
+        0x400000001
+      let st0 : VmState := { regs := regs, pc := 0, cu := 500, frames := #[], mem := mem0 }
+      (match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_MEMCMP st0 with
+       | .halt .syscallAbort _ => true
+       | _ => false) &&
+      (match solanaBuiltinSyscallHandler { vm := {}, inputHostBase := 3 } SYS_SOL_MEMCMP st0 with
+       | .cont _ => true
+       | _ => false) &&
+      (match solanaBuiltinSyscallHandler { vm := {}, checkAligned := false } SYS_SOL_MEMCMP st0 with
+       | .cont _ => true
+       | _ => false)) = true := by
   decide +kernel
 
 /-! ## 8. Compile-Time 3-Axiom Allowlist Gates -/

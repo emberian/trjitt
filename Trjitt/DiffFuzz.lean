@@ -1528,7 +1528,7 @@ def verifySingleProgram (optPass : VerifiedPackedPass packedSemantics.runFuel)
     (enableSyscalls : Bool := false) (skipNative : Bool := false) :
     IO (ExitCode × PackedIrStats × Nat × Nat) := do
   let sysHandler : SyscallHandler :=
-    if enableSyscalls then solanaBuiltinSyscallHandler else defaultSyscallHandler
+    if enableSyscalls then solanaBuiltinSyscallHandler (.ofProgram prog) else defaultSyscallHandler
   let ir0 := liftVerifiedProgramWithRaw prog rawText
   let irOpt := optPass.run ir0
   let stats := collectPackedIrStats irOpt
@@ -1598,10 +1598,10 @@ def verifyRelocFixture (optPass : VerifiedPackedPass packedSemantics.runFuel)
       input  := { vaddr := 0x400000000, data := Trjitt.Sbpf.zeroByteArray 64, writable := true }
     }
   }
-  let (cOrig, sOrig) ← match Sbpf.runFuel prog solanaBuiltinSyscallHandler 500 initVm with
+  let (cOrig, sOrig) ← match Sbpf.runFuel prog (solanaBuiltinSyscallHandler (.ofProgram prog)) 500 initVm with
     | .halt c s => pure (c, s)
     | .cont _ => throw <| IO.userError s!"relocFixture/{repr ver}: ref did not halt"
-  let (cOpt, sOpt) ← match packedSemantics.runFuel irOpt solanaBuiltinSyscallHandler 500 initVm with
+  let (cOpt, sOpt) ← match packedSemantics.runFuel irOpt (solanaBuiltinSyscallHandler (.ofProgram prog)) 500 initVm with
     | .halt c s => pure (c, s)
     | .cont _ => throw <| IO.userError s!"relocFixture/{repr ver}: opt did not halt"
   if cOrig != .ok || sOrig.getReg 0 != (roWord0 ^^^ roWord1) then

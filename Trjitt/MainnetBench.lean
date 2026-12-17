@@ -325,12 +325,12 @@ def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (
   let initVm := scenarioVm loaded prog sc.input cuLimit
   let roVaddr := initVm.mem.rodata.vaddr
   let fuel : Nat := cuLimit.toInt.toNat + 16
-  let (refRes, refNs) ← timed (fun _ => Trjitt.Sbpf.runFuel prog solanaBuiltinSyscallHandler fuel initVm)
+  let (refRes, refNs) ← timed (fun _ => Trjitt.Sbpf.runFuel prog (solanaBuiltinSyscallHandler (.ofProgram prog)) fuel initVm)
     fun r => match r with | .halt _ s => s.pc + 1 | .cont s => s.pc + 1
   let (refCode, refVm) ← match refRes with
     | .halt c s => pure (c, s)
     | .cont _ => throw <| IO.userError s!"{name}/{sc.label}: reference interpreter did not halt"
-  let (optCode, optVm) ← match packedSemantics.runFuel optIr solanaBuiltinSyscallHandler fuel initVm with
+  let (optCode, optVm) ← match packedSemantics.runFuel optIr (solanaBuiltinSyscallHandler (.ofProgram prog)) fuel initVm with
     | .halt c s => pure (c, s)
     | .cont _ => throw <| IO.userError s!"{name}/{sc.label}: optimized PackedIr interpreter did not halt"
   if optCode != refCode || optVm.cu != refVm.cu || (refCode == .ok && optVm.getReg 0 != refVm.getReg 0) ||

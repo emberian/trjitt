@@ -190,6 +190,20 @@ def Shape.offsetOf (r : Shape) (vaddr len : UInt64) : Option Nat :=
     if off.toNat + len.toNat ≤ r.size then some off.toNat else none
   else none
 
+/-- `MemRegion.sliceOffset` on a region shape: the runtime's translation of a syscall slice
+on the stack. -/
+def Shape.sliceOffset (r : Shape) (cfg : AgaveConfig) (vaddr len : UInt64) : Option Nat :=
+  if cfg.enableStackFrameGaps && cfg.stackFrameSize != 0 then
+    if vaddr ≥ r.vaddr then
+      let off := (vaddr - r.vaddr).toNat
+      let frameIdx := off / cfg.stackFrameSize
+      if frameIdx % 2 == 1 then none
+      else
+        let physOff := (frameIdx / 2) * cfg.stackFrameSize + off % cfg.stackFrameSize
+        if physOff + len.toNat ≤ r.size then some physOff else none
+    else none
+  else r.offsetOf vaddr len
+
 /-- Everything fixed for a run: the program fragment, region shapes, the
 known input bytes the precondition fixes, and known read-only bytes. -/
 structure Ctx where
@@ -254,9 +268,10 @@ def St.load (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) : Except Str
   let get := fun (i : Nat) => if i < n then σ.byte cx r (o + i) else .ok (.k 0)
   return mkCat w (← get 0) (← get 1) (← get 2) (← get 3) (← get 4) (← get 5) (← get 6) (← get 7)
 
-/-- Region dispatch for reads, in the reference priority order. -/
+/-- Region dispatch for syscall slice reads, as `resolveReadSlice`: the reference priority
+order, the stack translated by `Shape.sliceOffset`. -/
 def readRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
-  match cx.stack.offsetOf a len with
+  match cx.stack.sliceOffset cx.cfg a len with
   | some o => some (.stack, o)
   | none =>
     match cx.input.offsetOf a len with
@@ -269,8 +284,9 @@ def readRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
         | some o => some (.rodata, o)
         | none => none
 
+/-- Region dispatch for syscall slice writes, as `blitGuestSliceFrom`. -/
 def writeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
-  match cx.stack.offsetOf a len with
+  match cx.stack.sliceOffset cx.cfg a len with
   | some o => some (.stack, o)
   | none =>
     match cx.input.offsetOf a len with

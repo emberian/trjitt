@@ -160,6 +160,17 @@ theorem offsetOfGapped_shape {r : MemRegion} {sh : Shape} (hv : r.vaddr = sh.vad
   unfold MemRegion.offsetOfGapped Shape.offsetOfGapped
   rw [offsetOf_shape hv hs, hv, hs]
 
+theorem sliceOffset_shape {r : MemRegion} {sh : Shape} (hv : r.vaddr = sh.vaddr)
+    (hs : r.data.size = sh.size) (cfg : AgaveConfig) (a l : UInt64) :
+    r.sliceOffset cfg a l = sh.sliceOffset cfg a l := by
+  unfold MemRegion.sliceOffset Shape.sliceOffset
+  rw [offsetOf_shape hv hs, hv, hs]
+
+theorem Shape.sliceOffset_of_nogap {sh : Shape} {cfg : AgaveConfig}
+    (h : cfg.enableStackFrameGaps = false) (a l : UInt64) :
+    sh.sliceOffset cfg a l = sh.offsetOf a l := by
+  simp [Shape.sliceOffset, h]
+
 theorem gapFault_shape {r : MemRegion} {sh : Shape} (hv : r.vaddr = sh.vaddr)
     (hs : r.data.size = sh.size) (cfg : AgaveConfig) (a l : UInt64) :
     r.isStackGapFault cfg a l = sh.isStackGapFault cfg a l := by
@@ -189,6 +200,20 @@ theorem Shape.offsetOfGapped_fit {sh : Shape} {fs : Nat} {a l : UInt64} {o : Nat
         · cases h; assumption
         · cases h
     · cases h
+
+theorem Shape.sliceOffset_fit {sh : Shape} {cfg : AgaveConfig} {a l : UInt64} {o : Nat}
+    (h : sh.sliceOffset cfg a l = some o) : o + l.toNat ≤ sh.size := by
+  unfold Shape.sliceOffset at h
+  split at h
+  · split at h
+    · dsimp only at h
+      split at h
+      · cases h
+      · split at h
+        · cases h; assumption
+        · cases h
+    · cases h
+  · exact Shape.offsetOf_fit h
 
 theorem Region.offsetOf {ρ : Env} {sh : Shape} {r : MemRegion} {cell : Nat → E}
     (h : Region ρ sh r cell) (a l : UInt64) : r.offsetOf a l = sh.offsetOf a l :=
@@ -222,7 +247,7 @@ theorem load_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
   unfold loadRegion at h
   unfold GuestMem.loadWithCfg GuestMem.load
   cases hgap : cx.cfg.enableStackFrameGaps
-  · simp only [hgap, Bool.not_false, ↓reduceIte, readRegion] at h ⊢
+  · simp only [hgap, Bool.not_false, ↓reduceIte, readRegion, Shape.sliceOffset_of_nogap hgap] at h ⊢
     simp only [hs, hi, hh, hro]
     cases h1 : cx.stack.offsetOf a w.bytes with
     | some o' =>
@@ -304,7 +329,7 @@ theorem store_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
   unfold storeRegion at h
   unfold GuestMem.storeWithCfg GuestMem.store
   cases hgap : cx.cfg.enableStackFrameGaps
-  · simp only [hgap, Bool.not_false, ↓reduceIte, writeRegion] at h ⊢
+  · simp only [hgap, Bool.not_false, ↓reduceIte, writeRegion, Shape.sliceOffset_of_nogap hgap] at h ⊢
     simp only [hs, hi, hh, ws, wi, wh, ↓reduceIte]
     cases h1 : cx.stack.offsetOf a w.bytes with
     | some o' =>
@@ -688,16 +713,16 @@ theorem getRegion_id (m : GuestMem) (r : Rgn) : (getRegion m r.id).data = rgnDat
 theorem resolve_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (hR : Rel cx ρ c0 σ s) {a len : UInt64} {r : Rgn} {o : Nat}
     (h : readRegion cx a len = some (r, o)) (hz : len ≠ 0) :
-    resolveReadSlice s.mem a len = some (rgnData s.mem r, o) ∧ o + len.toNat ≤ (cx.shape r).size := by
-  have hs := hR.stack.offsetOf
+    resolveReadSlice cx.cfg s.mem a len = some (rgnData s.mem r, o) ∧ o + len.toNat ≤ (cx.shape r).size := by
+  have hs := sliceOffset_shape hR.stack.vaddr hR.stack.size cx.cfg
   have hi := hR.input.offsetOf
   have hh := hR.heap.offsetOf
   have hro := hR.rodata.offsetOf
   unfold readRegion at h
   unfold resolveReadSlice
   simp only [beq_iff_eq, hz, ↓reduceIte, hs, hi, hh, hro]
-  cases h1 : cx.stack.offsetOf a len with
-  | some o' => rw [h1] at h; cases h; exact ⟨rfl, Shape.offsetOf_fit h1⟩
+  cases h1 : cx.stack.sliceOffset cx.cfg a len with
+  | some o' => rw [h1] at h; cases h; exact ⟨rfl, Shape.sliceOffset_fit h1⟩
   | none =>
     rw [h1] at h
     cases h2 : cx.input.offsetOf a len with
@@ -716,18 +741,18 @@ theorem resolve_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState
 theorem locate_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (hR : Rel cx ρ c0 σ s) {a len : UInt64} {r : Rgn} {o : Nat}
     (h : writeRegion cx a len = some (r, o)) :
-    r ≠ .rodata ∧ Contract.locate s.mem a len = some (r.id, o) ∧
+    r ≠ .rodata ∧ Contract.locate cx.cfg s.mem a len = some (r.id, o) ∧
       Contract.writable s.mem r.id = true ∧ o + len.toNat ≤ (cx.shape r).size := by
-  have hs := hR.stack.offsetOf
+  have hs := sliceOffset_shape hR.stack.vaddr hR.stack.size cx.cfg
   have hi := hR.input.offsetOf
   have hh := hR.heap.offsetOf
   unfold writeRegion at h
   unfold Contract.locate
   simp only [hs, hi, hh]
-  cases h1 : cx.stack.offsetOf a len with
+  cases h1 : cx.stack.sliceOffset cx.cfg a len with
   | some o' =>
     rw [h1] at h; cases h
-    exact ⟨by decide, rfl, hR.stack.writable, Shape.offsetOf_fit h1⟩
+    exact ⟨by decide, rfl, hR.stack.writable, Shape.sliceOffset_fit h1⟩
   | none =>
     rw [h1] at h
     cases h2 : cx.input.offsetOf a len with
@@ -834,18 +859,18 @@ syscalls: whenever the reference preconditions hold (enough compute units,
 readable source, writable nonoverlapping destination, valid UTF-8), the
 callee continues and meets its contract. `sys_ok_builtin` shows this for
 `solanaBuiltinSyscallHandler`. -/
-structure SysOk (sys : SyscallHandler) : Prop where
+structure SysOk (cfg : AgaveConfig) (sys : SyscallHandler) : Prop where
   memcpy : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
     (t.getReg 3 ≠ 0 → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2) ∧
-      (∃ buf o, resolveReadSlice t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
-      ∃ rid off, Contract.locate t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+      (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
+      ∃ rid off, Contract.locate cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
         Contract.writable t.mem rid = true) →
-    ∃ t', sys SYS_SOL_MEMCPY t = .cont t' ∧ Contract.CopyOk t t' ∧
-      Contract.Within (Contract.writes t (t.getReg 1) (t.getReg 3)) t t'
+    ∃ t', sys SYS_SOL_MEMCPY t = .cont t' ∧ Contract.CopyOk cfg t t' ∧
+      Contract.Within (Contract.writes cfg t (t.getReg 1) (t.getReg 3)) t t'
   log : ∀ t : VmState, Contract.Clean t → ((Contract.logCost t).toNat : Int) ≤ t.cu.toInt →
-    (∃ buf off, resolveReadSlice t.mem (t.getReg 1) (t.getReg 2) = some (buf, off) ∧
+    (∃ buf off, resolveReadSlice cfg t.mem (t.getReg 1) (t.getReg 2) = some (buf, off) ∧
       isValidUtf8Slice buf off (t.getReg 2).toNat = true) →
-    ∃ t', sys SYS_SOL_LOG t = .cont t' ∧ Contract.LogOk t t'
+    ∃ t', sys SYS_SOL_LOG t = .cont t' ∧ Contract.LogOk cfg t t'
 
 /-! ## Region-generic facts for syscalls -/
 
@@ -897,17 +922,17 @@ theorem Region.carry {ρ : Env} {sh : Shape} {r r' : MemRegion} {cell cell' : Na
   ⟨hv.trans h.vaddr, hs.trans h.size, hw.trans h.writable, hb⟩
 
 /-- Outside the located span, a callee within `writes` keeps every byte. -/
-theorem within_frame {t t' : VmState} {dst len : UInt64} {dr : Rgn} {dO : Nat}
-    (hw : Contract.Within (Contract.writes t dst len) t t')
-    (hl : len ≠ 0 → Contract.locate t.mem dst len = some (dr.id, dO))
+theorem within_frame {cfg : AgaveConfig} {t t' : VmState} {dst len : UInt64} {dr : Rgn} {dO : Nat}
+    (hw : Contract.Within (Contract.writes cfg t dst len) t t')
+    (hl : len ≠ 0 → Contract.locate cfg t.mem dst len = some (dr.id, dO))
     {r : Rgn} (hr : r ≠ .rodata) (j : Nat)
     (hout : len = 0 ∨ ¬(r = dr ∧ dO ≤ j ∧ j < dO + len.toNat)) :
     (rgnData t'.mem r).get! j = (rgnData t.mem r).get! j := by
   have himg : ∀ r', r' ≠ .rodata → ¬(r' = dr ∧ dO ≤ j ∧ j < dO + len.toNat) ∨ len = 0 →
       (match r' with
-        | .stack => (Contract.image t.mem dst len).stack j
-        | .heap => (Contract.image t.mem dst len).heap j
-        | .input => (Contract.image t.mem dst len).input j
+        | .stack => (Contract.image cfg t.mem dst len).stack j
+        | .heap => (Contract.image cfg t.mem dst len).heap j
+        | .input => (Contract.image cfg t.mem dst len).input j
         | .rodata => False) → False := by
     intro r' hr' hn hin
     by_cases hz : len = 0
@@ -1432,7 +1457,7 @@ theorem step_exit (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 �
     exact h10.ret hrel.ret
 
 theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
-    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0) (hsys : SysOk sys)
+    (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0) (hsys : SysOk cx.cfg sys)
     {h : UInt32} (hf : cx.code.fetch σ.pc = some (.callSyscall h)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   have hF := ha.code _ _ hf
@@ -1530,9 +1555,9 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
                     have hpre : (Contract.args s).getReg 3 ≠ 0 →
                         (Contract.args s).getReg 3 ≤ absDiffU64 ((Contract.args s).getReg 1)
                           ((Contract.args s).getReg 2) ∧
-                        (∃ buf o, resolveReadSlice (Contract.args s).mem ((Contract.args s).getReg 2)
+                        (∃ buf o, resolveReadSlice cx.cfg (Contract.args s).mem ((Contract.args s).getReg 2)
                           ((Contract.args s).getReg 3) = some (buf, o)) ∧
-                        ∃ rid off, Contract.locate (Contract.args s).mem ((Contract.args s).getReg 1)
+                        ∃ rid off, Contract.locate cx.cfg (Contract.args s).mem ((Contract.args s).getReg 1)
                           ((Contract.args s).getReg 3) = some (rid, off) ∧
                           Contract.writable (Contract.args s).mem rid = true := by
                       intro _
@@ -1666,7 +1691,7 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
 recorded conditions hold and its charge fits the budget, then the reference
 step lands in a related state (and halts successfully exactly at the
 outermost exit). -/
-theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk sys)
+theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cfg sys)
     (hR : Rel cx ρ c0 σ s) (hs : step cx oracle σ hints = .ok (o, h', conds))
     (hc : ∀ x ∈ conds, x.holds ρ) (hb : o.st.used ≤ c0) :
     Res cx ρ c0 o (stepInsn p sys s) := by
@@ -1724,7 +1749,7 @@ machine reaches a state related to the run's result, at the stopping PC or
 by halting successfully at the outermost exit. -/
 theorem run_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env} {c0 : Int}
     {oracle : Option Env} {stop : Nat → Bool} {budget : Nat}
-    (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk sys) (hbud : (budget : Int) ≤ c0) :
+    (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cfg sys) (hbud : (budget : Int) ≤ c0) :
     ∀ (n : Nat) (σ : St) (s : VmState) (hints : List Bool) (acc : List Cond) (o : Out)
       (h' : List Bool) (conds : List Cond),
       Rel cx ρ c0 σ s → run cx oracle stop budget n σ hints acc = .ok (o, h', conds) →
@@ -1811,14 +1836,14 @@ theorem consume_isSome {s : VmState} {c : UInt64} (hc : Contract.Clean s)
     omega
   simp [h1, h2]
 
-theorem blit_some {m : GuestMem} {a len : UInt64} {rid : MemRegionId} {off : Nat}
-    (hl : Contract.locate m a len = some (rid, off)) (hw : Contract.writable m rid = true)
-    (buf : ByteArray) (o : Nat) : ∃ m', blitGuestSliceFrom m a buf o len = some m' := by
+theorem blit_some {cfg : AgaveConfig} {m : GuestMem} {a len : UInt64} {rid : MemRegionId} {off : Nat}
+    (hl : Contract.locate cfg m a len = some (rid, off)) (hw : Contract.writable m rid = true)
+    (buf : ByteArray) (o : Nat) : ∃ m', blitGuestSliceFrom cfg m a buf o len = some m' := by
   unfold blitGuestSliceFrom
   split
   · exact ⟨_, rfl⟩
   · unfold Contract.locate at hl
-    cases h1 : m.stack.offsetOf a len with
+    cases h1 : m.stack.sliceOffset cfg a len with
     | some o1 =>
       rw [h1] at hl; cases hl
       simp [h1, show m.stack.writable = true from hw]
@@ -1838,22 +1863,22 @@ theorem blit_some {m : GuestMem} {a len : UInt64} {rid : MemRegionId} {off : Nat
 
 /-- trjitt's built-in handler continues on every copy and log the
 executor accepts. -/
-theorem sys_ok_builtin : SysOk solanaBuiltinSyscallHandler := by
+theorem sys_ok_builtin (c : SyscallCfg) : SysOk c.vm (solanaBuiltinSyscallHandler c) := by
   refine ⟨fun t hc hcost hpre => ?_, fun t hc hcost hpre => ?_⟩
   · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
-    have hcont : ∃ t', solanaBuiltinSyscallHandler SYS_SOL_MEMCPY t = .cont t' := by
-      have e : solanaBuiltinSyscallHandler SYS_SOL_MEMCPY t =
+    have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t = .cont t' := by
+      have e : solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t =
           match consumeCu t (Contract.memCost t) with
           | none => .halt .outOfCompute { t with cu := -1 }
           | some s1 =>
             if t.getReg 3 > 0 && absDiffU64 (t.getReg 1) (t.getReg 2) < t.getReg 3 then
               .halt .syscallAbort s1
             else
-              match resolveReadSlice s1.mem (t.getReg 2) (t.getReg 3) with
+              match resolveReadSlice c.vm s1.mem (t.getReg 2) (t.getReg 3) with
               | none => .halt .accessViolation s1
               | some (srcBuf, srcOff) =>
-                match blitGuestSliceFrom s1.mem (t.getReg 1) srcBuf srcOff (t.getReg 3) with
+                match blitGuestSliceFrom c.vm s1.mem (t.getReg 1) srcBuf srcOff (t.getReg 3) with
                 | none => .halt .accessViolation s1
                 | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
       rw [e, hs1]
@@ -1866,28 +1891,28 @@ theorem sys_ok_builtin : SysOk solanaBuiltinSyscallHandler := by
         have hnov : ¬ absDiffU64 (t.getReg 1) (t.getReg 2) < t.getReg 3 := UInt64.not_lt.mpr hle
         simp [hnov, hres, hb]
     obtain ⟨t', ht'⟩ := hcont
-    refine ⟨t', ht', Contract.memcpy_meets.result t t' hc ht', ?_⟩
-    have := Contract.memcpy_meets.within t hc
+    refine ⟨t', ht', (Contract.memcpy_meets c).result t t' hc ht', ?_⟩
+    have := (Contract.memcpy_meets c).within t hc
     rw [ht'] at this
     exact this
   · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
     obtain ⟨buf, off, hres, hval⟩ := hpre
-    have e : solanaBuiltinSyscallHandler SYS_SOL_LOG t =
+    have e : solanaBuiltinSyscallHandler c SYS_SOL_LOG t =
         match consumeCu t (Contract.logCost t) with
         | none => .halt .outOfCompute { t with cu := -1 }
         | some s1 =>
-          match resolveReadSlice s1.mem (t.getReg 1) (t.getReg 2) with
+          match resolveReadSlice c.vm s1.mem (t.getReg 1) (t.getReg 2) with
           | none => .halt .accessViolation s1
           | some (buf, off) =>
             if !isValidUtf8Slice buf off (t.getReg 2).toNat then .halt .syscallAbort s1
             else .cont (s1.setReg 0 0) := rfl
-    have hcont : solanaBuiltinSyscallHandler SYS_SOL_LOG t = .cont (s1.setReg 0 0) := by
+    have hcont : solanaBuiltinSyscallHandler c SYS_SOL_LOG t = .cont (s1.setReg 0 0) := by
       rw [e, hs1]
       dsimp only
       rw [hm, hres]
       simp [hval]
-    exact ⟨_, hcont, Contract.log_meets.result t _ hc hcont⟩
+    exact ⟨_, hcont, (Contract.log_meets c).result t _ hc hcont⟩
 
 #trjitt_verify_axioms step_sound
 #trjitt_verify_axioms run_sound

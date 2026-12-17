@@ -33,11 +33,12 @@ def Footprint.empty : Footprint := {}
 
 abbrev span (off len i : Nat) : Prop := off ≤ i ∧ i < off + len
 
-/-- The bytes that a write of `len` bytes at `vaddr` lands on, using the
-priority of `GuestMem.store` and the slice writers (stack, input, heap). -/
-def image (m : GuestMem) (vaddr len : UInt64) : Footprint :=
+/-- The bytes that a syscall's write of `len` bytes at `vaddr` lands on, in the
+priority of the slice writers (stack, input, heap), the stack translated by
+`MemRegion.sliceOffset`. -/
+def image (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Footprint :=
   if len = 0 then {} else
-  match m.stack.offsetOf vaddr len with
+  match m.stack.sliceOffset cfg vaddr len with
   | some off => { stack := span off len.toNat }
   | none =>
     match m.input.offsetOf vaddr len with
@@ -202,9 +203,9 @@ theorem fill_get! (dst : ByteArray) (off len : Nat) (val : UInt8) (i : Nat) :
 
 /-! ## Region writes -/
 
-/-- Where a write of `len` bytes at `vaddr` lands (stack, input, heap). -/
-def locate (m : GuestMem) (vaddr len : UInt64) : Option (MemRegionId × Nat) :=
-  match m.stack.offsetOf vaddr len with
+/-- Where a syscall's write of `len` bytes at `vaddr` lands (stack, input, heap). -/
+def locate (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option (MemRegionId × Nat) :=
+  match m.stack.sliceOffset cfg vaddr len with
   | some off => some (.stack, off)
   | none =>
     match m.input.offsetOf vaddr len with
@@ -221,13 +222,13 @@ def place (rid : MemRegionId) (off len : Nat) : Footprint :=
   | .heap => { heap := span off len }
   | .rodata => {}
 
-theorem image_eq {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId} {off : Nat}
-    (hl : locate m vaddr len = some (rid, off)) (hz : len ≠ 0) :
-    image m vaddr len = place rid off len.toNat := by
+theorem image_eq {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId} {off : Nat}
+    (hl : locate cfg m vaddr len = some (rid, off)) (hz : len ≠ 0) :
+    image cfg m vaddr len = place rid off len.toNat := by
   unfold image
   rw [ite_eq_right hz]
   unfold locate at hl
-  cases h1 : m.stack.offsetOf vaddr len with
+  cases h1 : m.stack.sliceOffset cfg vaddr len with
   | some o => rw [h1] at hl; cases hl; rfl
   | none =>
     rw [h1] at hl
@@ -275,18 +276,6 @@ theorem rewrites_setData (m : GuestMem) {rid : MemRegionId} (hr : rid ≠ .rodat
   | heap => exact ⟨by simp [MemLayoutEq, setData, hsz, getRegion], rfl, rfl, fun _ _ => rfl, hout, fun _ _ => rfl⟩
   | rodata => exact absurd rfl hr
 
-theorem locate_some {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId} {off : Nat}
-    (h : locate m vaddr len = some (rid, off)) :
-    rid ≠ .rodata ∧ (getRegion m rid).offsetOf vaddr len = some off := by
-  unfold locate at h
-  split at h
-  · cases h; rename_i hs; exact ⟨by decide, hs⟩
-  · split at h
-    · cases h; rename_i hs; exact ⟨by decide, hs⟩
-    · split at h
-      · cases h; rename_i hs; exact ⟨by decide, hs⟩
-      · cases h
-
 theorem offsetOf_fit {r : MemRegion} {vaddr len : UInt64} {off : Nat}
     (h : r.offsetOf vaddr len = some off) : off + len.toNat ≤ r.data.size := by
   unfold MemRegion.offsetOf at h
@@ -297,11 +286,28 @@ theorem offsetOf_fit {r : MemRegion} {vaddr len : UInt64} {off : Nat}
     · cases h
   · cases h
 
+/-- A located write lands in a writable canonical region, inside its bytes: on the
+stack at its `sliceOffset`, elsewhere at its `offsetOf`. -/
+theorem locate_some {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId}
+    {off : Nat} (h : locate cfg m vaddr len = some (rid, off)) :
+    rid ≠ .rodata ∧ off + len.toNat ≤ (getRegion m rid).data.size ∧
+      (rid = .stack → m.stack.sliceOffset cfg vaddr len = some off) ∧
+      (rid ≠ .stack → (getRegion m rid).offsetOf vaddr len = some off) := by
+  unfold locate at h
+  split at h
+  · cases h; rename_i hs
+    exact ⟨by decide, MemRegion.sliceOffset_fit hs, fun _ => hs, fun h => absurd rfl h⟩
+  · split at h
+    · cases h; rename_i hs; exact ⟨by decide, offsetOf_fit hs, fun h => (nomatch h), fun _ => hs⟩
+    · split at h
+      · cases h; rename_i hs; exact ⟨by decide, offsetOf_fit hs, fun h => (nomatch h), fun _ => hs⟩
+      · cases h
+
 /-- A slice copy into writable memory rewrites exactly the located bytes. -/
-theorem blit_spec {m m' : GuestMem} {vaddr : UInt64} {src : ByteArray} {srcOff : Nat}
-    {len : UInt64} (hz : len ≠ 0)
-    (h : blitGuestSliceFrom m vaddr src srcOff len = some m') :
-    ∃ rid off, locate m vaddr len = some (rid, off) ∧ writable m rid = true ∧
+theorem blit_spec {cfg : AgaveConfig} {m m' : GuestMem} {vaddr : UInt64} {src : ByteArray}
+    {srcOff : Nat} {len : UInt64} (hz : len ≠ 0)
+    (h : blitGuestSliceFrom cfg m vaddr src srcOff len = some m') :
+    ∃ rid off, locate cfg m vaddr len = some (rid, off) ∧ writable m rid = true ∧
       m' = setData m rid (blitBytesSlice (getRegion m rid).data off src srcOff len.toNat) := by
   unfold blitGuestSliceFrom at h
   rw [ite_eq_right (by simpa using hz)] at h
@@ -328,9 +334,9 @@ theorem blit_spec {m m' : GuestMem} {vaddr : UInt64} {src : ByteArray} {srcOff :
         · cases h
       · cases h
 
-theorem fill_spec {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8} (hz : len ≠ 0)
-    (h : fillGuestSlice m vaddr len val = some m') :
-    ∃ rid off, locate m vaddr len = some (rid, off) ∧ writable m rid = true ∧
+theorem fill_spec {cfg : AgaveConfig} {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
+    (hz : len ≠ 0) (h : fillGuestSlice cfg m vaddr len val = some m') :
+    ∃ rid off, locate cfg m vaddr len = some (rid, off) ∧ writable m rid = true ∧
       m' = setData m rid (fillBytes (getRegion m rid).data off len.toNat val) := by
   unfold fillGuestSlice at h
   rw [ite_eq_right (by simpa using hz)] at h
@@ -356,34 +362,6 @@ theorem fill_spec {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8} (hz : len
         · cases h
       · cases h
 
-theorem store_spec {m m' : GuestMem} {w : MemWidth} {vaddr v : UInt64}
-    (he : m.extRegions = #[]) (h : m.store w vaddr v = some m') :
-    ∃ rid off, locate m vaddr w.bytes = some (rid, off) ∧ writable m rid = true ∧
-      m' = setData m rid (writeBytesLE (getRegion m rid).data off w v) := by
-  unfold GuestMem.store at h
-  dsimp only at h
-  unfold locate
-  split at h
-  · rename_i off hs1
-    split at h
-    · cases h; rename_i hw; exact ⟨.stack, off, by rw [hs1], hw, rfl⟩
-    · cases h
-  · rename_i hs1
-    rw [hs1]; dsimp only
-    split at h
-    · rename_i off hi
-      split at h
-      · cases h; rename_i hw; exact ⟨.input, off, by rw [hi], hw, rfl⟩
-      · cases h
-    · rename_i hi
-      rw [hi]; dsimp only
-      split at h
-      · rename_i off hh
-        split at h
-        · cases h; rename_i hw; exact ⟨.heap, off, by rw [hh], hw, rfl⟩
-        · cases h
-      · rw [he] at h; cases h
-
 theorem Rewrites.mono {m m' : GuestMem} {fp fp' : Footprint} (h : Rewrites m m' fp)
     (hs : ∀ i, fp.stack i → fp'.stack i) (hh : ∀ i, fp.heap i → fp'.heap i)
     (hi : ∀ i, fp.input i → fp'.input i) : Rewrites m m' fp' :=
@@ -391,11 +369,11 @@ theorem Rewrites.mono {m m' : GuestMem} {fp fp' : Footprint} (h : Rewrites m m' 
     fun i n => h.heap i (mt (hh i) n), fun i n => h.input i (mt (hi i) n)⟩
 
 /-- A located rewrite that keeps every byte outside the written span. -/
-theorem rewrites_located {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId} {off : Nat}
-    (hl : locate m vaddr len = some (rid, off)) (hz : len ≠ 0) (d : ByteArray)
+theorem rewrites_located {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId}
+    {off : Nat} (hl : locate cfg m vaddr len = some (rid, off)) (hz : len ≠ 0) (d : ByteArray)
     (hsz : d.size = (getRegion m rid).data.size)
     (hout : ∀ i, ¬span off len.toNat i → d.get! i = (getRegion m rid).data.get! i) :
-    Rewrites m (setData m rid d) (image m vaddr len) := by
+    Rewrites m (setData m rid d) (image cfg m vaddr len) := by
   rw [image_eq hl hz]
   exact rewrites_setData m (locate_some hl).1 d hsz hout
 
@@ -507,31 +485,31 @@ def logCost (s : VmState) : UInt64 := if s.getReg 2 ≥ 100 then s.getReg 2 else
 
 /-- A continuing log changes nothing but `r0`, which becomes zero, and the
 exact charge `max(100, r2)`. Its message slice was readable UTF-8. -/
-def LogOk (s t : VmState) : Prop :=
+def LogOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
   t = { s with regs := s.regs.set! 0 0, cu := t.cu } ∧
     t.cu.toInt = s.cu.toInt - (logCost s).toNat ∧
-    ∃ buf off, resolveReadSlice s.mem (s.getReg 1) (s.getReg 2) = some (buf, off) ∧
+    ∃ buf off, resolveReadSlice cfg s.mem (s.getReg 1) (s.getReg 2) = some (buf, off) ∧
       isValidUtf8Slice buf off (s.getReg 2).toNat = true
 
-private theorem builtin_log (s : VmState) : solanaBuiltinSyscallHandler SYS_SOL_LOG s =
+private theorem builtin_log (c : SyscallCfg) (s : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_LOG s =
     match consumeCu s (logCost s) with
     | none => .halt .outOfCompute { s with cu := -1 }
     | some s1 =>
-      match resolveReadSlice s1.mem (s.getReg 1) (s.getReg 2) with
+      match resolveReadSlice c.vm s1.mem (s.getReg 1) (s.getReg 2) with
       | none => .halt .accessViolation s1
       | some (buf, off) =>
         if !isValidUtf8Slice buf off (s.getReg 2).toNat then .halt .syscallAbort s1
         else .cont (s1.setReg 0 0) := rfl
 
-theorem log_meets :
-    Meets solanaBuiltinSyscallHandler SYS_SOL_LOG Clean (fun _ => readOnly) LogOk := by
+theorem log_meets (c : SyscallCfg) :
+    Meets (solanaBuiltinSyscallHandler c) SYS_SOL_LOG Clean (fun _ => readOnly) (LogOk c.vm) := by
   refine ⟨fun s hc => ?_, fun s t _ h => ?_⟩
   · rw [builtin_log]
     cases h1 : consumeCu s (logCost s) with
     | none => exact within_exhaust hc
     | some s1 =>
       dsimp only
-      cases h2 : resolveReadSlice s1.mem (s.getReg 1) (s.getReg 2) with
+      cases h2 : resolveReadSlice c.vm s1.mem (s.getReg 1) (s.getReg 2) with
       | none => exact within_charge h1
       | some x =>
         obtain ⟨buf, off⟩ := x
@@ -547,7 +525,7 @@ theorem log_meets :
       dsimp only at h
       obtain ⟨e1, -, e3⟩ := consume_some h1
       have hm : s1.mem = s.mem := by rw [e1]
-      cases h2 : resolveReadSlice s1.mem (s.getReg 1) (s.getReg 2) with
+      cases h2 : resolveReadSlice c.vm s1.mem (s.getReg 1) (s.getReg 2) with
       | none => rw [h2] at h; cases h
       | some x =>
         obtain ⟨buf, off⟩ := x
@@ -565,13 +543,13 @@ theorem getRegion_setData (m : GuestMem) {rid : MemRegionId} (hr : rid ≠ .roda
     (getRegion (setData m rid d) rid).data = d := by
   cases rid <;> first | rfl | exact absurd rfl hr
 
-theorem resolve_fit {m : GuestMem} {vaddr len : UInt64} {buf : ByteArray} {off : Nat}
-    (hz : len ≠ 0) (h : resolveReadSlice m vaddr len = some (buf, off)) :
+theorem resolve_fit {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {buf : ByteArray}
+    {off : Nat} (hz : len ≠ 0) (h : resolveReadSlice cfg m vaddr len = some (buf, off)) :
     off + len.toNat ≤ buf.size := by
   unfold resolveReadSlice at h
   rw [ite_eq_right (by simpa using hz)] at h
   split at h
-  · cases h; exact offsetOf_fit (by assumption)
+  · cases h; exact MemRegion.sliceOffset_fit (by assumption)
   · split at h
     · cases h; exact offsetOf_fit (by assumption)
     · split at h
@@ -581,20 +559,21 @@ theorem resolve_fit {m : GuestMem} {vaddr len : UInt64} {buf : ByteArray} {off :
         · cases h
 
 /-- Effects of a callee that writes `len` bytes at `vaddr` and sets `r0`. -/
-def writes (s : VmState) (vaddr len : UInt64) : Effects := writing (image s.mem vaddr len)
+def writes (cfg : AgaveConfig) (s : VmState) (vaddr len : UInt64) : Effects :=
+  writing (image cfg s.mem vaddr len)
 
-theorem within_write {s s1 : VmState} {c : UInt64} {mem : GuestMem} {vaddr len : UInt64}
-    (h : consumeCu s c = some s1) (hm : Rewrites s.mem mem (image s.mem vaddr len)) :
-    Within (writes s vaddr len) s ({ s1 with mem }.setReg 0 0) := by
+theorem within_write {cfg : AgaveConfig} {s s1 : VmState} {c : UInt64} {mem : GuestMem}
+    {vaddr len : UInt64} (h : consumeCu s c = some s1) (hm : Rewrites s.mem mem (image cfg s.mem vaddr len)) :
+    Within (writes cfg s vaddr len) s ({ s1 with mem }.setReg 0 0) := by
   obtain ⟨h1, -, h3⟩ := consume_some h
   rw [h1]
   exact within_mk (set0_size _ _) (set0_other _ _) (fun n => absurd trivial n)
     (cu_le (by dsimp only; omega)) hm
 
 /-- Fill result: the located bytes all equal the fill byte. -/
-theorem fill_rewrites {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
-    (h : fillGuestSlice m vaddr len val = some m') :
-    Rewrites m m' (image m vaddr len) ∧ (len ≠ 0 → ∃ rid off, locate m vaddr len = some (rid, off) ∧
+theorem fill_rewrites {cfg : AgaveConfig} {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
+    (h : fillGuestSlice cfg m vaddr len val = some m') :
+    Rewrites m m' (image cfg m vaddr len) ∧ (len ≠ 0 → ∃ rid off, locate cfg m vaddr len = some (rid, off) ∧
       ∀ j < len.toNat, (getRegion m' rid).data.get! (off + j) = val) := by
   by_cases hz : len = 0
   · subst hz
@@ -603,17 +582,17 @@ theorem fill_rewrites {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
     exact ⟨Rewrites.refl _ _, fun h => absurd rfl h⟩
   obtain ⟨rid, off, hl, -, rfl⟩ := fill_spec hz h
   have hr := (locate_some hl).1
-  have hfit := offsetOf_fit (locate_some hl).2
+  have hfit := (locate_some hl).2.1
   refine ⟨rewrites_located hl hz _ (fillBytes_size ..) (fun i hi => ?_), fun _ => ⟨rid, off, hl, ?_⟩⟩
   · rw [fill_get!, ite_eq_right (fun h => hi h.1)]
   · intro j hj
     rw [getRegion_setData _ hr, fill_get!, ite_eq_left ⟨⟨by omega, by omega⟩, by omega⟩]
 
 /-- Copy result: the located bytes equal the given source bytes. -/
-theorem blit_rewrites {m m' : GuestMem} {vaddr len : UInt64} {src : ByteArray} {srcOff : Nat}
-    (hs : len ≠ 0 → srcOff + len.toNat ≤ src.size)
-    (h : blitGuestSliceFrom m vaddr src srcOff len = some m') :
-    Rewrites m m' (image m vaddr len) ∧ (len ≠ 0 → ∃ rid off, locate m vaddr len = some (rid, off) ∧
+theorem blit_rewrites {cfg : AgaveConfig} {m m' : GuestMem} {vaddr len : UInt64} {src : ByteArray}
+    {srcOff : Nat} (hs : len ≠ 0 → srcOff + len.toNat ≤ src.size)
+    (h : blitGuestSliceFrom cfg m vaddr src srcOff len = some m') :
+    Rewrites m m' (image cfg m vaddr len) ∧ (len ≠ 0 → ∃ rid off, locate cfg m vaddr len = some (rid, off) ∧
       ∀ j < len.toNat, (getRegion m' rid).data.get! (off + j) = src.get! (srcOff + j)) := by
   by_cases hz : len = 0
   · subst hz
@@ -622,7 +601,7 @@ theorem blit_rewrites {m m' : GuestMem} {vaddr len : UInt64} {src : ByteArray} {
     exact ⟨Rewrites.refl _ _, fun h => absurd rfl h⟩
   obtain ⟨rid, off, hl, -, rfl⟩ := blit_spec hz h
   have hr := (locate_some hl).1
-  have hfit := offsetOf_fit (locate_some hl).2
+  have hfit := (locate_some hl).2.1
   refine ⟨rewrites_located hl hz _ (blitBytesSlice_size ..) (fun i hi => ?_),
     fun _ => ⟨rid, off, hl, ?_⟩⟩
   · rw [blit_get! _ _ _ _ _ (hs hz) hfit, ite_eq_right hi]
@@ -634,22 +613,23 @@ theorem blit_rewrites {m m' : GuestMem} {vaddr len : UInt64} {src : ByteArray} {
 def memCost (s : VmState) : UInt64 := memOpCuCost (s.getReg 3)
 
 /-- `sol_memset_(dst = r1, byte = r2, n = r3)`. -/
-def SetOk (s t : VmState) : Prop :=
+def SetOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
   t = { s with regs := s.regs.set! 0 0, cu := t.cu, mem := t.mem } ∧
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
-    (s.getReg 3 ≠ 0 → ∃ rid off, locate s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
+    (s.getReg 3 ≠ 0 → ∃ rid off, locate cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
       ∀ j < (s.getReg 3).toNat, (getRegion t.mem rid).data.get! (off + j) = (s.getReg 2).toUInt8)
 
-private theorem builtin_memset (s : VmState) : solanaBuiltinSyscallHandler SYS_SOL_MEMSET s =
+private theorem builtin_memset (c : SyscallCfg) (s : VmState) :
+    solanaBuiltinSyscallHandler c SYS_SOL_MEMSET s =
     match consumeCu s (memCost s) with
     | none => .halt .outOfCompute { s with cu := -1 }
     | some s1 =>
-      match fillGuestSlice s1.mem (s.getReg 1) (s.getReg 3) (s.getReg 2).toUInt8 with
+      match fillGuestSlice c.vm s1.mem (s.getReg 1) (s.getReg 3) (s.getReg 2).toUInt8 with
       | none => .halt .accessViolation s1
       | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
 
-theorem memset_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMSET Clean
-    (fun s => writes s (s.getReg 1) (s.getReg 3)) SetOk := by
+theorem memset_meets (c : SyscallCfg) : Meets (solanaBuiltinSyscallHandler c) SYS_SOL_MEMSET Clean
+    (fun s => writes c.vm s (s.getReg 1) (s.getReg 3)) (SetOk c.vm) := by
   refine ⟨fun s hc => ?_, fun s t _ h => ?_⟩
   · rw [builtin_memset]
     cases h1 : consumeCu s (memCost s) with
@@ -657,7 +637,7 @@ theorem memset_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMSET Clean
     | some s1 =>
       have hm : s1.mem = s.mem := by rw [(consume_some h1).1]
       dsimp only
-      cases h2 : fillGuestSlice s1.mem (s.getReg 1) (s.getReg 3) (s.getReg 2).toUInt8 with
+      cases h2 : fillGuestSlice c.vm s1.mem (s.getReg 1) (s.getReg 3) (s.getReg 2).toUInt8 with
       | none => exact within_charge h1
       | some mem' => rw [hm] at h2; exact within_write h1 (fill_rewrites h2).1
   · rw [builtin_memset] at h
@@ -668,7 +648,7 @@ theorem memset_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMSET Clean
       obtain ⟨e1, -, e3⟩ := consume_some h1
       have hm : s1.mem = s.mem := by rw [e1]
       dsimp only at h
-      cases h2 : fillGuestSlice s1.mem (s.getReg 1) (s.getReg 3) (s.getReg 2).toUInt8 with
+      cases h2 : fillGuestSlice c.vm s1.mem (s.getReg 1) (s.getReg 3) (s.getReg 2).toUInt8 with
       | none => rw [h2] at h; cases h
       | some mem' =>
         rw [h2] at h
@@ -678,77 +658,79 @@ theorem memset_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMSET Clean
 
 /-- `sol_memcpy_(dst = r1, src = r2, n = r3)`: nonoverlapping, and the
 destination bytes equal the source bytes of the pre-state. -/
-def CopyOk (s t : VmState) : Prop :=
+def CopyOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
   t = { s with regs := s.regs.set! 0 0, cu := t.cu, mem := t.mem } ∧
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
     (s.getReg 3 ≠ 0 → s.getReg 3 ≤ absDiffU64 (s.getReg 1) (s.getReg 2) ∧
-      ∃ buf o rid off, resolveReadSlice s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
-        locate s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
+      ∃ buf o rid off, resolveReadSlice cfg s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
+        locate cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
         ∀ j < (s.getReg 3).toNat, (getRegion t.mem rid).data.get! (off + j) = buf.get! (o + j))
 
 /-- `sol_memmove_`: the same as `CopyOk` without the overlap requirement. -/
-def MoveOk (s t : VmState) : Prop :=
+def MoveOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
   t = { s with regs := s.regs.set! 0 0, cu := t.cu, mem := t.mem } ∧
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
     (s.getReg 3 ≠ 0 →
-      ∃ buf o rid off, resolveReadSlice s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
-        locate s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
+      ∃ buf o rid off, resolveReadSlice cfg s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
+        locate cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
         ∀ j < (s.getReg 3).toNat, (getRegion t.mem rid).data.get! (off + j) = buf.get! (o + j))
 
-private def copyTail (s s1 : VmState) : StepOutcome :=
-  match resolveReadSlice s1.mem (s.getReg 2) (s.getReg 3) with
+private def copyTail (cfg : AgaveConfig) (s s1 : VmState) : StepOutcome :=
+  match resolveReadSlice cfg s1.mem (s.getReg 2) (s.getReg 3) with
   | none => .halt .accessViolation s1
   | some (srcBuf, srcOff) =>
-    match blitGuestSliceFrom s1.mem (s.getReg 1) srcBuf srcOff (s.getReg 3) with
+    match blitGuestSliceFrom cfg s1.mem (s.getReg 1) srcBuf srcOff (s.getReg 3) with
     | none => .halt .accessViolation s1
     | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0)
 
-private theorem builtin_memcpy (s : VmState) : solanaBuiltinSyscallHandler SYS_SOL_MEMCPY s =
+private theorem builtin_memcpy (c : SyscallCfg) (s : VmState) :
+    solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY s =
     match consumeCu s (memCost s) with
     | none => .halt .outOfCompute { s with cu := -1 }
     | some s1 =>
       if s.getReg 3 > 0 && absDiffU64 (s.getReg 1) (s.getReg 2) < s.getReg 3 then
         .halt .syscallAbort s1
-      else copyTail s s1 := rfl
+      else copyTail c.vm s s1 := rfl
 
-private theorem builtin_memmove (s : VmState) : solanaBuiltinSyscallHandler SYS_SOL_MEMMOVE s =
+private theorem builtin_memmove (c : SyscallCfg) (s : VmState) :
+    solanaBuiltinSyscallHandler c SYS_SOL_MEMMOVE s =
     match consumeCu s (memCost s) with
     | none => .halt .outOfCompute { s with cu := -1 }
-    | some s1 => copyTail s s1 := rfl
+    | some s1 => copyTail c.vm s s1 := rfl
 
-private theorem copyTail_within {s s1 : VmState} (h1 : consumeCu s (memCost s) = some s1) :
-    Within (writes s (s.getReg 1) (s.getReg 3)) s (after (copyTail s s1)) := by
+private theorem copyTail_within {cfg : AgaveConfig} {s s1 : VmState} (h1 : consumeCu s (memCost s) = some s1) :
+    Within (writes cfg s (s.getReg 1) (s.getReg 3)) s (after (copyTail cfg s s1)) := by
   have hm : s1.mem = s.mem := by rw [(consume_some h1).1]
   unfold copyTail
-  cases h2 : resolveReadSlice s1.mem (s.getReg 2) (s.getReg 3) with
+  cases h2 : resolveReadSlice cfg s1.mem (s.getReg 2) (s.getReg 3) with
   | none => exact within_charge h1
   | some x =>
     obtain ⟨buf, o⟩ := x
     dsimp only
-    cases h3 : blitGuestSliceFrom s1.mem (s.getReg 1) buf o (s.getReg 3) with
+    cases h3 : blitGuestSliceFrom cfg s1.mem (s.getReg 1) buf o (s.getReg 3) with
     | none => exact within_charge h1
     | some mem' =>
       rw [hm] at h2 h3
       exact within_write h1 (blit_rewrites (fun hz => resolve_fit hz h2) h3).1
 
-private theorem copyTail_ok {s s1 t : VmState} (h1 : consumeCu s (memCost s) = some s1)
-    (h : copyTail s s1 = .cont t) :
+private theorem copyTail_ok {cfg : AgaveConfig} {s s1 t : VmState} (h1 : consumeCu s (memCost s) = some s1)
+    (h : copyTail cfg s s1 = .cont t) :
     t = { s with regs := s.regs.set! 0 0, cu := t.cu, mem := t.mem } ∧
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
     (s.getReg 3 ≠ 0 →
-      ∃ buf o rid off, resolveReadSlice s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
-        locate s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
+      ∃ buf o rid off, resolveReadSlice cfg s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
+        locate cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
         ∀ j < (s.getReg 3).toNat, (getRegion t.mem rid).data.get! (off + j) = buf.get! (o + j)) := by
   obtain ⟨e1, -, e3⟩ := consume_some h1
   have hm : s1.mem = s.mem := by rw [e1]
   unfold copyTail at h
-  cases h2 : resolveReadSlice s1.mem (s.getReg 2) (s.getReg 3) with
+  cases h2 : resolveReadSlice cfg s1.mem (s.getReg 2) (s.getReg 3) with
   | none => rw [h2] at h; cases h
   | some x =>
     obtain ⟨buf, o⟩ := x
     rw [h2] at h
     dsimp only at h
-    cases h3 : blitGuestSliceFrom s1.mem (s.getReg 1) buf o (s.getReg 3) with
+    cases h3 : blitGuestSliceFrom cfg s1.mem (s.getReg 1) buf o (s.getReg 3) with
     | none => rw [h3] at h; cases h
     | some mem' =>
       rw [h3] at h
@@ -758,8 +740,8 @@ private theorem copyTail_ok {s s1 t : VmState} (h1 : consumeCu s (memCost s) = s
       obtain ⟨rid, off, hl, hc⟩ := (blit_rewrites (fun hz => resolve_fit hz h2) h3).2 hz
       exact ⟨buf, o, rid, off, h2, hl, hc⟩
 
-theorem memcpy_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMCPY Clean
-    (fun s => writes s (s.getReg 1) (s.getReg 3)) CopyOk := by
+theorem memcpy_meets (c : SyscallCfg) : Meets (solanaBuiltinSyscallHandler c) SYS_SOL_MEMCPY Clean
+    (fun s => writes c.vm s (s.getReg 1) (s.getReg 3)) (CopyOk c.vm) := by
   refine ⟨fun s hc => ?_, fun s t _ h => ?_⟩
   · rw [builtin_memcpy]
     cases h1 : consumeCu s (memCost s) with
@@ -789,8 +771,8 @@ theorem memcpy_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMCPY Clean
           omega
         exact UInt64.not_lt.mp (hov hp)
 
-theorem memmove_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMMOVE Clean
-    (fun s => writes s (s.getReg 1) (s.getReg 3)) MoveOk := by
+theorem memmove_meets (c : SyscallCfg) : Meets (solanaBuiltinSyscallHandler c) SYS_SOL_MEMMOVE Clean
+    (fun s => writes c.vm s (s.getReg 1) (s.getReg 3)) (MoveOk c.vm) := by
   refine ⟨fun s hc => ?_, fun s t _ h => ?_⟩
   · rw [builtin_memmove]
     cases h1 : consumeCu s (memCost s) with
@@ -802,63 +784,65 @@ theorem memmove_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMMOVE Clean
     | some s1 => rw [h1] at h; exact copyTail_ok h1 h
 
 /-- `sol_memcmp_(a = r1, b = r2, n = r3, out = r4)`: the four bytes at `out`
-receive the first signed byte difference. Extended regions must be absent,
-since the result store would otherwise fall back to them. -/
-def CmpOk (s t : VmState) : Prop :=
+receive the first signed byte difference, little-endian, and `out` passed the
+runtime's alignment check. -/
+def CmpOk (c : SyscallCfg) (s t : VmState) : Prop :=
   t = { s with regs := s.regs.set! 0 0, cu := t.cu, mem := t.mem } ∧
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
+    hostAligned c s.mem (s.getReg 4) 4 4 = true ∧
     ∃ b1 o1 b2 o2 rid off,
-      resolveReadSlice s.mem (s.getReg 1) (s.getReg 3) = some (b1, o1) ∧
-      resolveReadSlice s.mem (s.getReg 2) (s.getReg 3) = some (b2, o2) ∧
-      locate s.mem (s.getReg 4) 4 = some (rid, off) ∧
-      (getRegion t.mem rid).data = writeBytesLE (getRegion s.mem rid).data off .b4
-        (compareBytesDiffAt b1 o1 b2 o2 (s.getReg 3).toNat).toUInt32.toUInt64
+      resolveReadSlice c.vm s.mem (s.getReg 1) (s.getReg 3) = some (b1, o1) ∧
+      resolveReadSlice c.vm s.mem (s.getReg 2) (s.getReg 3) = some (b2, o2) ∧
+      locate c.vm s.mem (s.getReg 4) 4 = some (rid, off) ∧
+      ∀ j < 4, (getRegion t.mem rid).data.get! (off + j) =
+        (le32Bytes (compareBytesDiffAt b1 o1 b2 o2 (s.getReg 3).toNat).toUInt32).get! j
 
-def CmpPre (s : VmState) : Prop := Clean s ∧ s.mem.extRegions = #[]
-
-private def cmpTail (s s1 : VmState) : StepOutcome :=
-  match resolveReadSlice s1.mem (s.getReg 1) (s.getReg 3) with
+private def cmpTail (c : SyscallCfg) (s s1 : VmState) : StepOutcome :=
+  match resolveReadSlice c.vm s1.mem (s.getReg 1) (s.getReg 3) with
   | none => .halt .accessViolation s1
   | some (b1, off1) =>
-    match resolveReadSlice s1.mem (s.getReg 2) (s.getReg 3) with
+    match resolveReadSlice c.vm s1.mem (s.getReg 2) (s.getReg 3) with
     | none => .halt .accessViolation s1
     | some (b2, off2) =>
       let diff := compareBytesDiffAt b1 off1 b2 off2 (s.getReg 3).toNat
-      match s1.mem.store .b4 (s.getReg 4) diff.toUInt32.toUInt64 with
+      match writeGuestSlice c.vm s1.mem (s.getReg 4) (le32Bytes diff.toUInt32) with
       | none => .halt .accessViolation s1
-      | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0)
+      | some mem' =>
+        if !hostAligned c s1.mem (s.getReg 4) 4 4 then .halt .syscallAbort s1
+        else .cont ({ s1 with mem := mem' }.setReg 0 0)
 
-private theorem builtin_memcmp (s : VmState) : solanaBuiltinSyscallHandler SYS_SOL_MEMCMP s =
+private theorem builtin_memcmp (c : SyscallCfg) (s : VmState) :
+    solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP s =
     match consumeCu s (memCost s) with
     | none => .halt .outOfCompute { s with cu := -1 }
-    | some s1 => cmpTail s s1 := rfl
+    | some s1 => cmpTail c s s1 := rfl
 
-theorem store_rewrites {m m' : GuestMem} {w : MemWidth} {vaddr v : UInt64}
-    (he : m.extRegions = #[]) (h : m.store w vaddr v = some m') :
-    Rewrites m m' (image m vaddr w.bytes) ∧ ∃ rid off, locate m vaddr w.bytes = some (rid, off) ∧
-      (getRegion m' rid).data = writeBytesLE (getRegion m rid).data off w v := by
-  obtain ⟨rid, off, hl, -, rfl⟩ := store_spec he h
-  have hz : w.bytes ≠ 0 := by cases w <;> decide
-  refine ⟨rewrites_located hl hz _ (writeBytesLE_size ..) (fun i hi => ?_),
-    rid, off, hl, getRegion_setData _ (locate_some hl).1 _⟩
-  exact Ir.writeBytesLE_get!_out _ _ _ _ _ (by unfold span at hi; omega)
+theorem le32Bytes_size (v : UInt32) : (le32Bytes v).size = 4 := rfl
 
-theorem memcmp_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMCMP CmpPre
-    (fun s => writes s (s.getReg 4) 4) CmpOk := by
+theorem writeGuestSlice_le32 (cfg : AgaveConfig) (m : GuestMem) (vaddr : UInt64) (v : UInt32) :
+    writeGuestSlice cfg m vaddr (le32Bytes v) = blitGuestSliceFrom cfg m vaddr (le32Bytes v) 0 4 := by
+  unfold writeGuestSlice
+  rw [le32Bytes_size]
+  rfl
+
+theorem memcmp_meets (c : SyscallCfg) : Meets (solanaBuiltinSyscallHandler c) SYS_SOL_MEMCMP Clean
+    (fun s => writes c.vm s (s.getReg 4) 4) (CmpOk c) := by
+  have hsrc : ∀ v : UInt32, (4 : UInt64) ≠ 0 → 0 + (4 : UInt64).toNat ≤ (le32Bytes v).size :=
+    fun v _ => by rw [le32Bytes_size]; decide
   refine ⟨fun s hc => ?_, fun s t hc h => ?_⟩
   · rw [builtin_memcmp]
     cases h1 : consumeCu s (memCost s) with
-    | none => exact within_exhaust hc.1
+    | none => exact within_exhaust hc
     | some s1 =>
       have hm : s1.mem = s.mem := by rw [(consume_some h1).1]
       dsimp only
       unfold cmpTail
-      cases h2 : resolveReadSlice s1.mem (s.getReg 1) (s.getReg 3) with
+      cases h2 : resolveReadSlice c.vm s1.mem (s.getReg 1) (s.getReg 3) with
       | none => exact within_charge h1
       | some x =>
         obtain ⟨b1, o1⟩ := x
         dsimp only
-        cases h3 : resolveReadSlice s1.mem (s.getReg 2) (s.getReg 3) with
+        cases h3 : resolveReadSlice c.vm s1.mem (s.getReg 2) (s.getReg 3) with
         | none => exact within_charge h1
         | some y =>
           obtain ⟨b2, o2⟩ := y
@@ -866,8 +850,10 @@ theorem memcmp_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMCMP CmpPre
           split
           · exact within_charge h1
           · rename_i mem' h4
-            rw [hm] at h4
-            exact within_write h1 (store_rewrites hc.2 h4).1
+            split
+            · exact within_charge h1
+            · rw [hm, writeGuestSlice_le32] at h4
+              exact within_write h1 (blit_rewrites (hsrc _) h4).1
   · rw [builtin_memcmp] at h
     cases h1 : consumeCu s (memCost s) with
     | none => rw [h1] at h; cases h
@@ -877,13 +863,13 @@ theorem memcmp_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMCMP CmpPre
       have hm : s1.mem = s.mem := by rw [e1]
       dsimp only at h
       unfold cmpTail at h
-      cases h2 : resolveReadSlice s1.mem (s.getReg 1) (s.getReg 3) with
+      cases h2 : resolveReadSlice c.vm s1.mem (s.getReg 1) (s.getReg 3) with
       | none => rw [h2] at h; cases h
       | some x =>
         obtain ⟨b1, o1⟩ := x
         rw [h2] at h
         dsimp only at h
-        cases h3 : resolveReadSlice s1.mem (s.getReg 2) (s.getReg 3) with
+        cases h3 : resolveReadSlice c.vm s1.mem (s.getReg 2) (s.getReg 3) with
         | none => rw [h3] at h; cases h
         | some y =>
           obtain ⟨b2, o2⟩ := y
@@ -892,10 +878,15 @@ theorem memcmp_meets : Meets solanaBuiltinSyscallHandler SYS_SOL_MEMCMP CmpPre
           split at h
           · cases h
           · rename_i mem' h4
-            cases h
-            rw [hm] at h2 h3 h4
-            obtain ⟨rid, off, hl, hd⟩ := (store_rewrites hc.2 h4).2
-            exact ⟨by rw [e1]; rfl, e3, b1, o1, b2, o2, rid, off, h2, h3, hl, hd⟩
+            split at h
+            · cases h
+            · rename_i hal
+              cases h
+              rw [hm] at h2 h3 h4 hal
+              rw [writeGuestSlice_le32] at h4
+              obtain ⟨rid, off, hl, hd⟩ := (blit_rewrites (hsrc _) h4).2 (by decide)
+              exact ⟨by rw [e1]; rfl, e3, by simpa using hal, b1, o1, b2, o2, rid, off, h2, h3, hl,
+                fun j hj => by simpa [VmState.setReg] using hd j hj⟩
 
 /-! ## Cross-program invocation -/
 
@@ -918,18 +909,18 @@ def CpiContract (sys : SyscallHandler) (hash : UInt32) (W : VmState → Footprin
 
 /-- trjitt's built-in handler implements no CPI: both entry points abort
 without effects, so it meets every CPI contract and never continues. -/
-theorem builtin_invoke (s : VmState) :
-    solanaBuiltinSyscallHandler invokeRust s = .halt .syscallAbort s ∧
-    solanaBuiltinSyscallHandler invokeC s = .halt .syscallAbort s := by
+theorem builtin_invoke (c : SyscallCfg) (s : VmState) :
+    solanaBuiltinSyscallHandler c invokeRust s = .halt .syscallAbort s ∧
+    solanaBuiltinSyscallHandler c invokeC s = .halt .syscallAbort s := by
   constructor <;>
   · simp only [solanaBuiltinSyscallHandler, handleMainnetSyscall, handleSysvarSyscall]
     rfl
 
-theorem builtin_cpi (W : VmState → Footprint) :
-    CpiContract solanaBuiltinSyscallHandler invokeRust W ∧
-    CpiContract solanaBuiltinSyscallHandler invokeC W := by
-  have hr := fun s => (builtin_invoke s).1
-  have hc := fun s => (builtin_invoke s).2
+theorem builtin_cpi (c : SyscallCfg) (W : VmState → Footprint) :
+    CpiContract (solanaBuiltinSyscallHandler c) invokeRust W ∧
+    CpiContract (solanaBuiltinSyscallHandler c) invokeC W := by
+  have hr := fun s => (builtin_invoke c s).1
+  have hc := fun s => (builtin_invoke c s).2
   constructor <;> refine ⟨fun s _ => ?_, fun s t _ h => ?_⟩
   · rw [hr]; exact within_cu (Int64.le_refl _)
   · rw [hr] at h; cases h

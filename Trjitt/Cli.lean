@@ -186,7 +186,7 @@ private def runElfBytes (sourceLabel : String) (elfBytes : ByteArray) (inputByte
     }
   }
   let sysHandler : SyscallHandler :=
-    if enableSyscalls then solanaBuiltinSyscallHandler else defaultSyscallHandler
+    if enableSyscalls then solanaBuiltinSyscallHandler (.ofProgram prog) else defaultSyscallHandler
   let fuel : Nat := cuLimit.toInt.toNat + 16
   let (refCode, refVm) ← match Trjitt.Sbpf.runFuel prog sysHandler fuel initVm with
     | .halt c s => pure (c, s)

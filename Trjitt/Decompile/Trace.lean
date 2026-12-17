@@ -46,7 +46,7 @@ private def traceWords (image : LoadedElf) (prog : VerifiedProgram)
     for j in [:8] do row := row ++ hexByte (image.text.get! (pc * 8 + j))
     count := count + 1
     next := some (pc + 1)
-    match stepInsn prog solanaBuiltinSyscallHandler vm with
+    match stepInsn prog (solanaBuiltinSyscallHandler (.ofProgram prog)) vm with
     | .cont st => vm := st
     | .halt .ok _ => return ",\n".intercalate (rows.push (row ++ "\"")).toList
     | .halt code _ => throw (IO.userError s!"reference halt at {pc}: {repr code}")
@@ -72,16 +72,16 @@ private def regression (elf b : ByteArray) : IO Unit := do
   unless transferGuard b do throw (IO.userError "input leaves the certified Transfer path")
   let vm := scenarioVm c.image c.prog b 200000
   let decompiled := transfer b (vm.getReg 10)
-  let .halt .ok out := runFuel c.prog solanaBuiltinSyscallHandler 76 vm
+  let .halt .ok out := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 76 vm
     | throw (IO.userError "expected success with 76 steps")
   unless out.pc == decompiled.pc && out.regs == decompiled.regs &&
       out.mem.input.data == decompiled.data && out.cu == vm.cu - 76 &&
       out.mem.heap.data == vm.mem.heap.data && out.mem.stack.data == vm.mem.stack.data &&
       balance decompiled.data src == 750000 && balance decompiled.data dst == 250005 do
     throw (IO.userError "reference and decompiled results differ")
-  let .halt .outOfCompute _ := runFuel c.prog solanaBuiltinSyscallHandler 75 vm
+  let .halt .outOfCompute _ := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 75 vm
     | throw (IO.userError "expected a short-fuel halt")
-  let .halt .outOfCompute _ := runFuel c.prog solanaBuiltinSyscallHandler 76 { vm with cu := 75 }
+  let .halt .outOfCompute _ := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 76 { vm with cu := 75 }
     | throw (IO.userError "expected a short-CU halt")
   -- Change a store offset in a copy. The new slot still decodes.
   let changed := elf.set! (c.image.textFileOff + 8 * 5184 + 2) 161
@@ -96,7 +96,7 @@ private def regression (elf b : ByteArray) : IO Unit := do
     let init := scenarioVm c.image c.prog sc.input 76
     unless transferGuard sc.input && instruction sc.input == Layout.after authority n + 8 do
       throw (IO.userError s!"unexpected layout at authority length {n}")
-    let .halt .ok st := runFuel c.prog solanaBuiltinSyscallHandler 76 init
+    let .halt .ok st := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 76 init
       | throw (IO.userError "variable layout did not return")
     let result := transfer sc.input (init.getReg 10)
     unless st.regs == result.regs && st.mem.input.data == result.data && st.cu == 0 do
@@ -124,7 +124,7 @@ private def checkedRegression (elf : ByteArray) : IO Unit := do
     let vm := scenarioVm c.image c.prog b 200000
     let sp := vm.getReg 10
     let result := transferChecked b sp
-    let .halt .ok out := runFuel c.prog solanaBuiltinSyscallHandler 105 vm
+    let .halt .ok out := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 105 vm
       | throw (IO.userError s!"expected success with 105 steps at authority length {n}")
     let framed := pokes vm sp (transferCheckedSpills b sp)
     unless out.pc == result.pc && out.regs == result.regs && out.mem.input.data == result.data &&
@@ -134,9 +134,9 @@ private def checkedRegression (elf : ByteArray) : IO Unit := do
       throw (IO.userError s!"reference and decompiled TransferChecked differ at authority length {n}")
   let b := transferCheckedInput ByteArray.empty
   let vm := scenarioVm c.image c.prog b 200000
-  let .halt .outOfCompute _ := runFuel c.prog solanaBuiltinSyscallHandler 104 vm
+  let .halt .outOfCompute _ := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 104 vm
     | throw (IO.userError "expected a short-fuel halt")
-  let .halt .outOfCompute _ := runFuel c.prog solanaBuiltinSyscallHandler 105 { vm with cu := 104 }
+  let .halt .outOfCompute _ := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 105 { vm with cu := 104 }
     | throw (IO.userError "expected a short-CU halt")
   -- Change the offset of the debit store in a copy. The new slot still decodes.
   let changed := elf.set! (c.image.textFileOff + 8 * 5448 + 2) 161

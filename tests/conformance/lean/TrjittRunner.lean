@@ -22,7 +22,7 @@ def simulate (x : Sample) : Json := Id.run do
       rodata := ⟨0, rodata, false⟩, input := ⟨0x400000000, .empty, true⟩,
       stack := ⟨stackBase.toUInt64, stack, true⟩, heap := ⟨heapBase.toUInt64, heap, true⟩ }
     let st : VmState := { regs := x.initial, pc := 0, cu := Int64.ofInt x.budget, frames := #[], mem }
-    match runFuel prog Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler (x.budget + 1) st with
+    match runFuel prog (Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler (.ofProgram prog)) (x.budget + 1) st with
     | .cont _ => return reply x [("driver_error", toJson "unexpected continuation")]
     | .halt c s =>
       let status := match c with

@@ -375,8 +375,9 @@ theorem sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     · exact Or.inl ⟨k, ms', vmOpt, hk, hsteps, hhalt, ⟨hpc, hcu, hfr, hmem, hr0⟩⟩
     · exact Or.inr ⟨hco, by rw [← hcu]; exact hncu⟩
 
-/-- **Solana Builtin Syscalls Specialization:** instantiates `sys := solanaBuiltinSyscallHandler`
-    using the kernel-verified `solanaBuiltinSyscallHandler_pcWf` witness. -/
+/-- **Solana Builtin Syscalls Specialization:** instantiates `sys := solanaBuiltinSyscallHandler c`,
+    for every syscall configuration `c`, using the kernel-verified `solanaBuiltinSyscallHandler_pcWf`
+    witness. -/
 theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
@@ -384,9 +385,9 @@ theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
     (arch : Arch) (ver : Version) (text : ByteArray) (entryPc : Nat)
     (prog : VerifiedProgram) (hver : verifyProgram ver text entryPc = .ok prog)
     (hslots : text.size / 8 + 1 < 2 ^ 32)
-    (fuel : Nat) (vm0 : VmState) (ms0 : MState) {code : ExitCode} {vmSbpf : VmState}
+    (c : SyscallCfg) (fuel : Nat) (vm0 : VmState) (ms0 : MState) {code : ExitCode} {vmSbpf : VmState}
     (hregs : RegsWf vm0) (hpc0 : vm0.pc = prog.entryPc) (hfr0 : vm0.frames = #[])
-    (hsbpf : Sbpf.runFuel prog solanaBuiltinSyscallHandler fuel vm0 = .halt code vmSbpf) :
+    (hsbpf : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm0 = .halt code vmSbpf) :
     let ir0 := liftVerifiedProgramWithRaw prog text
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
@@ -398,7 +399,8 @@ theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
       have h3 : prog.numSlots = text.size / 8 := verifyProgram_numSlots_eq ver text entryPc prog hver
       omega
     let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
-    let spec := vt.compile_sim arch irOpt plan solanaBuiltinSyscallHandler hwfOpt hplanWf solanaBuiltinSyscallHandler_pcWf
+    let spec := vt.compile_sim arch irOpt plan (solanaBuiltinSyscallHandler c) hwfOpt hplanWf
+      (solanaBuiltinSyscallHandler_pcWf c)
     spec.entryRel { vm := vm0 } ms0 →
     (∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
         1 ≤ k ∧
@@ -407,7 +409,7 @@ theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
         VmExitObsEq code vmOpt vmSbpf) ∨
       (code = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) :=
   sbpf_compile_verifiedTarget_e2e_sound_with_pass opt hoptNum arch ver text entryPc prog hver hslots
-    solanaBuiltinSyscallHandler solanaBuiltinSyscallHandler_pcWf fuel vm0 ms0 hregs hpc0 hfr0 hsbpf
+    (solanaBuiltinSyscallHandler c) (solanaBuiltinSyscallHandler_pcWf c) fuel vm0 ms0 hregs hpc0 hfr0 hsbpf
 
 /-! ## 4. Surface CIC (`CicSound`) & Quantitative LCNF → sBPF → `PackedIr` → `VerifiedTarget` -/
 
@@ -642,14 +644,14 @@ private theorem emitCasesArmBranch_noCall (tagVal : UInt64) (off : Int16) :
 
 mutual
 private theorem compileCode_props :
-    ∀ (c : LcnfCode) (regMap : RegMap) (jpMap : JpMap) (pc : Nat) (insns : List Insn),
-      compileCode regMap jpMap pc c = .ok insns →
-      0 < slotsLen insns ∧ ∀ i ∈ insns, IsNoCallInsn i
-  | .letVal param rhs body, regMap, jpMap, pc, insns, h => by
+    ∀ (c : LcnfCode) (regMap : RegMap) (jpMap : JpMap) (fall : Option Nat) (pc : Nat) (insns : List Insn),
+      compileCode regMap jpMap fall pc c = .ok insns →
+      (fall = none → 0 < slotsLen insns) ∧ ∀ i ∈ insns, IsNoCallInsn i
+  | .letVal param rhs body, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     cases hq : param.qty with
-    | zero => rw [hq] at h; exact compileCode_props body regMap jpMap pc insns h
-    | one  => rw [hq] at h; exact compileCode_props body regMap jpMap pc insns h
+    | zero => rw [hq] at h; exact compileCode_props body regMap jpMap fall pc insns h
+    | one  => rw [hq] at h; exact compileCode_props body regMap jpMap fall pc insns h
     | many =>
       rw [hq] at h
       dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
@@ -658,15 +660,15 @@ private theorem compileCode_props :
       | error _ => rw [hr] at h; cases h
       | ok ri =>
         rw [hr] at h; dsimp only at h
-        cases hb : compileCode _ jpMap _ body with
+        cases hb : compileCode _ jpMap _ _ body with
         | error _ => rw [hb] at h; cases h
         | ok bi =>
           rw [hb] at h; dsimp only at h
           injection h with h; subst h
-          have hbp := compileCode_props body _ jpMap _ bi hb
-          exact ⟨by rw [slotsLen_append]; omega,
+          have hbp := compileCode_props body _ jpMap _ _ bi hb
+          exact ⟨fun hf => by have := hbp.1 hf; rw [slotsLen_append]; omega,
                  isNoCallInsn_list_append (emitManyRhs_noCall regMap _ rhs ri hr) hbp.2⟩
-  | .letMemLoad vp tok w addr off _ body, regMap, jpMap, pc, insns, h => by
+  | .letMemLoad vp tok w addr off _ body, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
     split at h; · cases h
@@ -675,13 +677,13 @@ private theorem compileCode_props :
     | erased => cases h
     | litU64 v =>
       dsimp only at h
-      cases hb : compileCode _ jpMap _ body with
+      cases hb : compileCode _ jpMap _ _ body with
       | error _ => rw [hb] at h; cases h
       | ok bi =>
         rw [hb] at h; dsimp only at h
         injection h with h; subst h
-        have hbp := compileCode_props body _ jpMap _ bi hb
-        exact ⟨by rw [slotsLen_append, slotsLen_append]; omega,
+        have hbp := compileCode_props body _ jpMap _ _ bi hb
+        exact ⟨fun hf => by have := hbp.1 hf; rw [slotsLen_append, slotsLen_append]; omega,
           isNoCallInsn_list_append
             (isNoCallInsn_list_append (emitLoadU64_noCall 8 v)
               (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩)) hbp.2⟩
@@ -691,28 +693,28 @@ private theorem compileCode_props :
       | none => rw [hlu] at h; cases h
       | some rAdd =>
         rw [hlu] at h; dsimp only at h
-        cases hb : compileCode _ jpMap _ body with
+        cases hb : compileCode _ jpMap _ _ body with
         | error _ => rw [hb] at h; cases h
         | ok bi =>
           rw [hb] at h; dsimp only at h
           injection h with h; subst h
-          have hbp := compileCode_props body _ jpMap _ bi hb
-          exact ⟨by rw [slotsLen_append]; omega,
+          have hbp := compileCode_props body _ jpMap _ _ bi hb
+          exact ⟨fun hf => by have := hbp.1 hf; rw [slotsLen_append]; omega,
             isNoCallInsn_list_append
               (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩) hbp.2⟩
-  | .letMemStore tok w addr off val _ body, regMap, jpMap, pc, insns, h => by
+  | .letMemStore tok w addr off val _ body, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
     split at h; · cases h
     have hfinish : ∀ (ap vp : List Insn) (rA rV : Reg) (bi : List Insn),
         (∀ i ∈ ap, IsNoCallInsn i) → (∀ i ∈ vp, IsNoCallInsn i) →
-        compileCode regMap jpMap (pc + slotsLen (ap ++ vp ++ [Insn.stx w rA rV off])) body = .ok bi →
+        compileCode regMap jpMap fall (pc + slotsLen (ap ++ vp ++ [Insn.stx w rA rV off])) body = .ok bi →
         insns = (ap ++ vp ++ [Insn.stx w rA rV off]) ++ bi →
-        0 < slotsLen insns ∧ ∀ i ∈ insns, IsNoCallInsn i := by
+        (fall = none → 0 < slotsLen insns) ∧ ∀ i ∈ insns, IsNoCallInsn i := by
       intro ap vp rA rV bi hap hvp hb heq
       subst heq
-      have hbp := compileCode_props body regMap jpMap _ bi hb
-      exact ⟨by rw [slotsLen_append]; omega,
+      have hbp := compileCode_props body regMap jpMap _ _ bi hb
+      exact ⟨fun hf => by have := hbp.1 hf; rw [slotsLen_append]; omega,
         isNoCallInsn_list_append
           (isNoCallInsn_list_append (isNoCallInsn_list_append hap hvp)
             (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩)) hbp.2⟩
@@ -724,7 +726,7 @@ private theorem compileCode_props :
       | erased => cases h
       | litU64 vv =>
         dsimp only at h
-        cases hb : compileCode regMap jpMap _ body with
+        cases hb : compileCode regMap jpMap _ _ body with
         | error _ => rw [hb] at h; cases h
         | ok bi =>
           rw [hb] at h; injection h with heq
@@ -736,7 +738,7 @@ private theorem compileCode_props :
         | none => rw [hlv] at h; cases h
         | some rV =>
           rw [hlv] at h; dsimp only at h
-          cases hb : compileCode regMap jpMap _ body with
+          cases hb : compileCode regMap jpMap _ _ body with
           | error _ => rw [hb] at h; cases h
           | ok bi =>
             rw [hb] at h; injection h with heq
@@ -751,7 +753,7 @@ private theorem compileCode_props :
         | erased => cases h
         | litU64 vv =>
           dsimp only at h
-          cases hb : compileCode regMap jpMap _ body with
+          cases hb : compileCode regMap jpMap _ _ body with
           | error _ => rw [hb] at h; cases h
           | ok bi =>
             rw [hb] at h; injection h with heq
@@ -762,12 +764,12 @@ private theorem compileCode_props :
           | none => rw [hlv] at h; cases h
           | some rV =>
             rw [hlv] at h; dsimp only at h
-            cases hb : compileCode regMap jpMap _ body with
+            cases hb : compileCode regMap jpMap _ _ body with
             | error _ => rw [hb] at h; cases h
             | ok bi =>
               rw [hb] at h; injection h with heq
               exact hfinish [] [] rA rV bi (fun _ hi => by cases hi) (fun _ hi => by cases hi) hb heq.symm
-  | .assertGuard cond lhs rhs errCode _ body, regMap, jpMap, pc, insns, h => by
+  | .assertGuard cond lhs rhs errCode _ body, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
     cases hc : emitCmpOperands regMap lhs rhs with
@@ -779,44 +781,63 @@ private theorem compileCode_props :
       | error _ => rw [hoff] at h; cases h
       | ok off =>
         rw [hoff] at h; dsimp only at h
-        cases hb : compileCode regMap jpMap _ body with
+        cases hb : compileCode regMap jpMap _ _ body with
         | error _ => rw [hb] at h; cases h
         | ok bi =>
           rw [hb] at h; dsimp only at h
           injection h with h; subst h
-          have hbp := compileCode_props body regMap jpMap _ bi hb
+          have hbp := compileCode_props body regMap jpMap _ _ bi hb
           have habort : ∀ i ∈ emitLoadU64 0 errCode ++ [.exit], IsNoCallInsn i :=
             isNoCallInsn_list_append (emitLoadU64_noCall 0 errCode)
               (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩)
-          exact ⟨by rw [slotsLen_append]; omega,
+          exact ⟨fun hf => by have := hbp.1 hf; rw [slotsLen_append]; omega,
             isNoCallInsn_list_append
               (isNoCallInsn_list_append
                 (isNoCallInsn_list_append (emitCmpOperands_noCall regMap lhs rhs pre rL src hc)
                   (isNoCallInsn_singleton (jccInsn_noCall cond rL off src))) habort) hbp.2⟩
-  | .jpDecl jpId params jpBody body, regMap, jpMap, pc, insns, h => by
+  | .jpDecl jpId params jpBody body, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
     split at h; rotate_left; · cases h
-    cases hjp : compileCode _ jpMap _ jpBody with
-    | error _ => rw [hjp] at h; cases h
-    | ok ji =>
-      rw [hjp] at h; dsimp only at h
-      cases hoff : checkedInt16Off _ with
-      | error _ => rw [hoff] at h; cases h
-      | ok off =>
-        rw [hoff] at h; dsimp only at h
-        cases hb : compileCode regMap _ _ body with
+    split at h
+    · cases hjp : compileCode _ jpMap _ _ jpBody with
+      | error _ => rw [hjp] at h; cases h
+      | ok ji =>
+        rw [hjp] at h; dsimp only at h
+        cases hoff : checkedInt16Off _ with
+        | error _ => rw [hoff] at h; cases h
+        | ok off =>
+          rw [hoff] at h; dsimp only at h
+          cases hb : compileCode regMap _ _ _ body with
+          | error _ => rw [hb] at h; cases h
+          | ok bi =>
+            rw [hb] at h; dsimp only at h
+            injection h with h; subst h
+            have hjpp := compileCode_props jpBody _ jpMap _ _ ji hjp
+            have hbp := compileCode_props body regMap _ _ _ bi hb
+            exact ⟨fun _ => by simp only [slotsLen_append, slotsLen_cons, slotsLen_nil, Insn.slots]; omega,
+              isNoCallInsn_list_append
+                (isNoCallInsn_list_append
+                  (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩) hjpp.2) hbp.2⟩
+    · cases hpr : compileCode regMap _ _ _ body with
+      | error _ => rw [hpr] at h; cases h
+      | ok pi =>
+        rw [hpr] at h; dsimp only at h
+        cases hb : compileCode regMap _ _ _ body with
         | error _ => rw [hb] at h; cases h
         | ok bi =>
           rw [hb] at h; dsimp only at h
-          injection h with h; subst h
-          have hjpp := compileCode_props jpBody _ jpMap _ ji hjp
-          have hbp := compileCode_props body regMap _ _ bi hb
-          exact ⟨by rw [slotsLen_append, slotsLen_append]; omega,
-            isNoCallInsn_list_append
-              (isNoCallInsn_list_append
-                (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩) hjpp.2) hbp.2⟩
-  | .jpLoop jpId params initArgs loopBody, regMap, jpMap, pc, insns, h => by
+          split at h; · cases h
+          cases hjp : compileCode _ jpMap _ _ jpBody with
+          | error _ => rw [hjp] at h; cases h
+          | ok ji =>
+            rw [hjp] at h; dsimp only at h
+            injection h with h; subst h
+            have hjpp := compileCode_props jpBody _ jpMap _ _ ji hjp
+            have hbp := compileCode_props body regMap _ _ _ bi hb
+            exact ⟨fun hf => by have := hjpp.1 hf; rw [slotsLen_append]; omega,
+              isNoCallInsn_list_append hbp.2 hjpp.2⟩
+  | .jpLoop jpId params initArgs loopBody, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
     split at h; rotate_left; · cases h
@@ -824,15 +845,15 @@ private theorem compileCode_props :
     | error _ => rw [hi] at h; cases h
     | ok ii =>
       rw [hi] at h; dsimp only at h
-      cases hb : compileCode _ _ _ loopBody with
+      cases hb : compileCode _ _ _ _ loopBody with
       | error _ => rw [hb] at h; cases h
       | ok bi =>
         rw [hb] at h; dsimp only at h
         injection h with h; subst h
-        have hbp := compileCode_props loopBody _ _ _ bi hb
-        exact ⟨by rw [slotsLen_append]; omega,
+        have hbp := compileCode_props loopBody _ _ _ _ bi hb
+        exact ⟨fun hf => by have := hbp.1 (by rw [hf]; rfl); rw [slotsLen_append]; omega,
           isNoCallInsn_list_append (emitArgParallelMoves_noCall regMap _ _ ii hi) hbp.2⟩
-  | .jmp jpId args, regMap, jpMap, pc, insns, h => by
+  | .jmp jpId args, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
     split at h; rotate_left; · cases h
@@ -841,15 +862,20 @@ private theorem compileCode_props :
     | error _ => rw [hm] at h; cases h
     | ok mi =>
       rw [hm] at h; dsimp only at h
-      cases hoff : checkedInt16Off _ with
-      | error _ => rw [hoff] at h; cases h
-      | ok off =>
-        rw [hoff] at h; dsimp only at h
+      split at h
+      · rename_i hf
         injection h with h; subst h
-        exact ⟨by rw [slotsLen_append]; simp [Insn.slots],
-          isNoCallInsn_list_append (emitArgParallelMoves_noCall regMap _ _ mi hm)
-            (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩)⟩
-  | .ifCond cond lhs rhs thenBranch elseBranch, regMap, jpMap, pc, insns, h => by
+        refine ⟨fun hn => ?_, emitArgParallelMoves_noCall regMap _ _ mi hm⟩
+        subst hn; simp at hf
+      · cases hoff : checkedInt16Off _ with
+        | error _ => rw [hoff] at h; cases h
+        | ok off =>
+          rw [hoff] at h; dsimp only at h
+          injection h with h; subst h
+          exact ⟨fun _ => by rw [slotsLen_append]; simp [Insn.slots],
+            isNoCallInsn_list_append (emitArgParallelMoves_noCall regMap _ _ mi hm)
+              (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩)⟩
+  | .ifCond cond lhs rhs thenBranch elseBranch, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
     cases hc : emitCmpOperands regMap lhs rhs with
@@ -857,7 +883,7 @@ private theorem compileCode_props :
     | ok t =>
       obtain ⟨pre, rL, src⟩ := t
       rw [hc] at h; dsimp only at h
-      cases he : compileCode regMap jpMap _ elseBranch with
+      cases he : compileCode regMap jpMap _ _ elseBranch with
       | error _ => rw [he] at h; cases h
       | ok ei =>
         rw [he] at h; dsimp only at h
@@ -865,27 +891,27 @@ private theorem compileCode_props :
         | error _ => rw [hoff] at h; cases h
         | ok off =>
           rw [hoff] at h; dsimp only at h
-          cases ht : compileCode regMap jpMap _ thenBranch with
+          cases ht : compileCode regMap jpMap _ _ thenBranch with
           | error _ => rw [ht] at h; cases h
           | ok ti =>
             rw [ht] at h; dsimp only at h
             injection h with h; subst h
-            have hep := compileCode_props elseBranch regMap jpMap _ ei he
-            have htp := compileCode_props thenBranch regMap jpMap _ ti ht
-            exact ⟨by rw [slotsLen_append]; omega,
+            have hep := compileCode_props elseBranch regMap jpMap _ _ ei he
+            have htp := compileCode_props thenBranch regMap jpMap _ _ ti ht
+            exact ⟨fun hf => by have := htp.1 hf; rw [slotsLen_append]; omega,
               isNoCallInsn_list_append
                 (isNoCallInsn_list_append
                   (isNoCallInsn_list_append (emitCmpOperands_noCall regMap lhs rhs pre rL src hc)
                     (isNoCallInsn_singleton (jccInsn_noCall cond rL off src)))
                   hep.2) htp.2⟩
-  | .casesTag scrut arms defaultArm, regMap, jpMap, pc, insns, h => by
+  | .casesTag scrut arms defaultArm, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
     cases hs : emitLoadArg 8 regMap scrut with
     | error _ => rw [hs] at h; cases h
     | ok si =>
       rw [hs] at h; dsimp only at h
-      cases hd : compileCode regMap jpMap _ defaultArm with
+      cases hd : compileCode regMap jpMap _ _ defaultArm with
       | error _ => rw [hd] at h; cases h
       | ok di =>
         rw [hd] at h; dsimp only at h
@@ -894,18 +920,18 @@ private theorem compileCode_props :
         | ok ai =>
           rw [ha] at h; dsimp only at h
           injection h with h; subst h
-          have hdp := compileCode_props defaultArm regMap jpMap _ di hd
-          have hap := compileCasesArms_props arms regMap jpMap _ di ai hdp ha
-          exact ⟨by rw [slotsLen_append]; omega,
+          have hdp := compileCode_props defaultArm regMap jpMap _ _ di hd
+          have hap := compileCasesArms_props arms regMap jpMap _ di ai ⟨hdp.1 rfl, hdp.2⟩ ha
+          exact ⟨fun _ => by have := hap.1; rw [slotsLen_append]; omega,
             isNoCallInsn_list_append (emitLoadArg_noCall 8 regMap scrut si hs) hap.2⟩
-  | .abortWith errCode _, regMap, jpMap, pc, insns, h => by
+  | .abortWith errCode _, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [pure, Except.pure] at h
     injection h with h; subst h
     exact ⟨by rw [slotsLen_append]; simp [Insn.slots],
       isNoCallInsn_list_append (emitLoadU64_noCall 0 errCode)
         (isNoCallInsn_singleton ⟨fun _ => by nofun, fun _ => by nofun⟩)⟩
-  | .ret retVal _, regMap, jpMap, pc, insns, h => by
+  | .ret retVal _, regMap, jpMap, fall, pc, insns, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure] at h
     cases hr : emitLoadArg 0 regMap retVal with
@@ -939,13 +965,13 @@ private theorem compileCasesArms_props :
       | error _ => rw [hoff] at h; cases h
       | ok off =>
         rw [hoff] at h; dsimp only at h
-        cases ha : compileCode regMap jpMap _ armCode with
+        cases ha : compileCode regMap jpMap _ _ armCode with
         | error _ => rw [ha] at h; cases h
         | ok ai =>
           rw [ha] at h; dsimp only at h
           injection h with h; subst h
           have hrp := compileCasesArms_props rest regMap jpMap _ defInsns ri hdef hr
-          have hap := compileCode_props armCode regMap jpMap _ ai ha
+          have hap := compileCode_props armCode regMap jpMap _ _ ai ha
           exact ⟨by rw [slotsLen_append, slotsLen_append]; omega,
             isNoCallInsn_list_append
               (isNoCallInsn_list_append (emitCasesArmBranch_noCall tagVal off) hrp.2) hap.2⟩
@@ -1070,7 +1096,7 @@ theorem compileLcnfToSbpf_ir_props (f : LcnfFun) (sbpfProg : VerifiedProgram)
     by_cases hlen : (manyParamIds f.params).length > 6
     · simp only [hlen, ↓reduceIte] at hcomp; cases hcomp
     · simp only [hlen, ↓reduceIte] at hcomp
-      cases hc : compileCode (initParamRegMapAux 1 (manyParamIds f.params)) [] 0 f.body with
+      cases hc : compileCode (initParamRegMapAux 1 (manyParamIds f.params)) [] none 0 f.body with
       | error _ => rw [hc] at hcomp; cases hcomp
       | ok insns =>
         rw [hc] at hcomp; dsimp only at hcomp
@@ -1078,9 +1104,9 @@ theorem compileLcnfToSbpf_ir_props (f : LcnfFun) (sbpfProg : VerifiedProgram)
         · simp only [hsz, ↓reduceIte] at hcomp; cases hcomp
         · simp only [hsz, ↓reduceIte] at hcomp
           injection hcomp with hcomp; subst hcomp
-          have hprops := compileCode_props f.body _ [] 0 insns hc
+          have hprops := compileCode_props f.body _ [] none 0 insns hc
           have hflatSz : (flattenInsns insns).size = slotsLen insns := flattenInsns_size insns
-          have hpos : 0 < (flattenInsns insns).size := by omega
+          have hpos : 0 < (flattenInsns insns).size := by have := hprops.1 rfl; omega
           have hwf : PackedIrWf (liftVerifiedProgram (buildVerifiedProgram insns)) :=
             liftVerifiedProgram_wf_of_bounds (buildVerifiedProgram insns) hpos
               (computeLeaders_zero_true (flattenInsns insns) hpos)

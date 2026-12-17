@@ -18,8 +18,8 @@ open Trjitt.Lcnf.ParallelMoves
 
 /-! ### 1. Compile Errors, Register Maps & Join-Point Descriptors -/
 
-/-- Pure compile-time rejection reasons (all checked on LCNF input / size bounds;
-    never post-hoc source-vs-output translation validation). -/
+/-- Why `compileLcnfToSbpf` returned no program. `layoutMismatch`: the two compiles of a join
+    point's body (`compileCode`, `.jpDecl`) gave different lengths. -/
 inductive CompileError where
   | failedQttLinearCheck
   | tooManyParams
@@ -29,6 +29,7 @@ inductive CompileError where
   | arityMismatch
   | illTyped
   | programTooLarge
+  | layoutMismatch
   deriving Repr, DecidableEq, Inhabited
 
 /-- Association list mapping live `.many` LCNF variable IDs to physical sBPF registers `0..6`. -/
@@ -508,25 +509,61 @@ def checkedInt16Off (delta : Int) : Except CompileError Int16 :=
     .error .programTooLarge
 
 mutual
-/-- Single-pass total structural compiler from Quantitative `SolanaM` LCNF to `List Sbpf.Insn`:
-    - `.zero` binders & `.one` linear tokens emit 0 instructions and occupy 0 registers.
-    - `jpDecl` uses Layout 1 (`ja +slots(jpBody)` skipping over `jpBody`, then `body`),
-      making every join target PC known immediately with zero backpatching.
-    - `jpLoop` emits parallel moves into loop param regs, then compiles `loopBody` at `pcHeader`
-      so `.jmp jpId nextArgs` emits a backward jump directly to `pcHeader`. -/
-def compileCode (regMap : RegMap) (jpMap : JpMap) (pc : Nat) :
+/-- Whether `c` declares a join point or a loop. -/
+def hasJoin : LcnfCode → Bool
+  | .letVal _ _ body => hasJoin body
+  | .letMemLoad _ _ _ _ _ _ body => hasJoin body
+  | .letMemStore _ _ _ _ _ _ body => hasJoin body
+  | .assertGuard _ _ _ _ _ body => hasJoin body
+  | .jpDecl .. => true
+  | .jpLoop .. => true
+  | .jmp .. => false
+  | .ifCond _ _ _ t e => hasJoin t || hasJoin e
+  | .casesTag _ arms d => hasJoinArms arms || hasJoin d
+  | .abortWith .. => false
+  | .ret .. => false
+termination_by structural c => c
+
+def hasJoinArms : List (UInt64 × LcnfCode) → Bool
+  | [] => false
+  | (_, a) :: rest => hasJoin a || hasJoinArms rest
+termination_by structural arms => arms
+end
+
+/-- The join point that directly follows code compiled in the scope of a new join point or loop
+    `jpId`: unchanged, except that a following `jpId` of an outer scope is no longer reachable
+    by that name. -/
+def fallUnder (jpId : Nat) (fall : Option Nat) : Option Nat :=
+  if fall == some jpId then none else fall
+
+mutual
+/-- The compiler from LCNF code to sBPF instructions, placed at slot `pc`.
+
+    `.zero` binders and the `.one` memory token produce no instruction and use no register;
+    `.many` variables live in `r0..r6` (`regMap`). `fall = some j` says that the code is
+    directly followed by the code of the join point `j`: a `jmp j` in that position is only
+    its parameter moves.
+
+    A join point `jpDecl j params jpBody body` whose `body` declares no join point is laid out
+    as `body` followed by `jpBody`, with `body` compiled under `fall = some j`; its length,
+    which the join point's address depends on, comes from a first compile of `body` with any
+    address (the two compiles differ only in jump offsets, and `layoutMismatch` is returned if
+    their lengths differ). Other join points are laid out as `ja` over `jpBody`, `jpBody`,
+    `body`. A loop `jpLoop` is its parameter moves followed by the loop body, which a `jmp`
+    reaches by a backward jump. -/
+def compileCode (regMap : RegMap) (jpMap : JpMap) (fall : Option Nat) (pc : Nat) :
     LcnfCode → Except CompileError (List Insn)
   | .letVal param rhs body =>
     match param.qty with
     | .zero | .one =>
-      compileCode regMap jpMap pc body
+      compileCode regMap jpMap fall pc body
     | .many => do
       let live := liveManyVars (jpMapToParams jpMap) body
       let pruned := regMap.filter (fun p => p.1 != param.id && live.contains p.1)
       let used := pruned.map Prod.snd ++ jpMapProtectedRegs jpMap
       let some dst := allocFreeReg used | throw .outOfRegisters
       let rhsInsns ← emitManyRhs regMap dst rhs
-      let bodyInsns ← compileCode ((param.id, dst) :: pruned) jpMap (pc + slotsLen rhsInsns) body
+      let bodyInsns ← compileCode ((param.id, dst) :: pruned) jpMap fall (pc + slotsLen rhsInsns) body
       return rhsInsns ++ bodyInsns
   | .letMemLoad valParam tokOut w addr off _ body => do
     if valParam.qty != .many || tokOut.qty != .one then throw .illTyped
@@ -542,7 +579,7 @@ def compileCode (regMap : RegMap) (jpMap : JpMap) (pc : Nat) :
         | some rAdd => pure [.ldx w dst rAdd off]
       | .litU64 v => pure (emitLoadU64 8 v ++ [.ldx w dst 8 off])
       | .erased   => throw .illTyped
-    let bodyInsns ← compileCode ((valParam.id, dst) :: pruned) jpMap (pc + slotsLen loadInsns) body
+    let bodyInsns ← compileCode ((valParam.id, dst) :: pruned) jpMap fall (pc + slotsLen loadInsns) body
     return loadInsns ++ bodyInsns
   | .letMemStore tokOut w addr off val _ body => do
     if tokOut.qty != .one then throw .illTyped
@@ -563,14 +600,14 @@ def compileCode (regMap : RegMap) (jpMap : JpMap) (pc : Nat) :
       | .litU64 v => pure (emitLoadU64 9 v, (9 : Reg))
       | .erased   => throw .illTyped
     let storeInsns := addrPre ++ valPre ++ [.stx w rAddr rVal off]
-    let bodyInsns ← compileCode regMap jpMap (pc + slotsLen storeInsns) body
+    let bodyInsns ← compileCode regMap jpMap fall (pc + slotsLen storeInsns) body
     return storeInsns ++ bodyInsns
   | .assertGuard cond lhs rhs errCode _ body => do
     let (pre, rL, src) ← emitCmpOperands regMap lhs rhs
     let abortSeq := emitLoadU64 0 errCode ++ [.exit]
     let off ← checkedInt16Off (slotsLen abortSeq : Int)
     let prefixInsns := pre ++ [jccInsn cond rL off src] ++ abortSeq
-    let bodyInsns ← compileCode regMap jpMap (pc + slotsLen prefixInsns) body
+    let bodyInsns ← compileCode regMap jpMap fall (pc + slotsLen prefixInsns) body
     return prefixInsns ++ bodyInsns
   | .jpDecl jpId params jpBody body => do
     let jpLive := removeVars (manyParamIds params) (liveManyVars (jpMapToParams jpMap) jpBody)
@@ -578,15 +615,26 @@ def compileCode (regMap : RegMap) (jpMap : JpMap) (pc : Nat) :
     let used := capturedMap.map Prod.snd ++ jpMapProtectedRegs jpMap
     let mIds := manyParamIds params
     let some paramRegs := allocFreeRegs mIds.length used | throw .outOfRegisters
-    let pcJp := pc + 1
     let jpRegMap := mIds.zip paramRegs ++ capturedMap
-    let jpInsns ← compileCode jpRegMap jpMap pcJp jpBody
-    let offOver ← checkedInt16Off (slotsLen jpInsns : Int)
-    let cjp : CompiledJp :=
-      { jpId, targetPc := pcJp, params, paramRegs, capturedMap }
-    let pcBody := pcJp + slotsLen jpInsns
-    let bodyInsns ← compileCode regMap (cjp :: jpMap) pcBody body
-    return [.ja offOver] ++ jpInsns ++ bodyInsns
+    if hasJoin body then
+      let pcJp := pc + 1
+      let jpInsns ← compileCode jpRegMap jpMap none pcJp jpBody
+      let offOver ← checkedInt16Off (slotsLen jpInsns : Int)
+      let cjp : CompiledJp :=
+        { jpId, targetPc := pcJp, params, paramRegs, capturedMap }
+      let pcBody := pcJp + slotsLen jpInsns
+      let bodyInsns ← compileCode regMap (cjp :: jpMap) (fallUnder jpId fall) pcBody body
+      return [.ja offOver] ++ jpInsns ++ bodyInsns
+    else
+      let probe ← compileCode regMap
+        ({ jpId, targetPc := pc, params, paramRegs, capturedMap } :: jpMap) (some jpId) pc body
+      let pcJp := pc + slotsLen probe
+      let cjp : CompiledJp :=
+        { jpId, targetPc := pcJp, params, paramRegs, capturedMap }
+      let bodyInsns ← compileCode regMap (cjp :: jpMap) (some jpId) pc body
+      if slotsLen bodyInsns != slotsLen probe then throw .layoutMismatch
+      let jpInsns ← compileCode jpRegMap jpMap fall pcJp jpBody
+      return bodyInsns ++ jpInsns
   | .jpLoop jpId params initArgs loopBody => do
     let loopLive := removeVars (manyParamIds params)
       (liveManyVars ((jpId, params) :: jpMapToParams jpMap) loopBody)
@@ -599,27 +647,28 @@ def compileCode (regMap : RegMap) (jpMap : JpMap) (pc : Nat) :
     let cjp : CompiledJp :=
       { jpId, targetPc := pcHeader, params, paramRegs, capturedMap }
     let loopRegMap := mIds.zip paramRegs ++ capturedMap
-    let bodyInsns ← compileCode loopRegMap (cjp :: jpMap) pcHeader loopBody
+    let bodyInsns ← compileCode loopRegMap (cjp :: jpMap) (fallUnder jpId fall) pcHeader loopBody
     return initInsns ++ bodyInsns
   | .jmp jpId args => do
     let some cjp := jpMap.find? (fun j => j.jpId == jpId) | throw (.unknownJoinPoint jpId)
     if args.length != cjp.params.length then throw .arityMismatch
     let moveInsns ← emitArgParallelMoves regMap cjp.paramRegs (selectManyArgs cjp.params args)
+    if fall == some jpId then return moveInsns
     let pcJa := pc + slotsLen moveInsns
     let off ← checkedInt16Off ((cjp.targetPc : Int) - ((pcJa : Int) + 1))
     return moveInsns ++ [.ja off]
   | .ifCond cond lhs rhs thenBranch elseBranch => do
     let (pre, rL, src) ← emitCmpOperands regMap lhs rhs
     let pcElse := pc + slotsLen pre + 1
-    let elseInsns ← compileCode regMap jpMap pcElse elseBranch
+    let elseInsns ← compileCode regMap jpMap none pcElse elseBranch
     let off ← checkedInt16Off (slotsLen elseInsns : Int)
     let pcThen := pcElse + slotsLen elseInsns
-    let thenInsns ← compileCode regMap jpMap pcThen thenBranch
+    let thenInsns ← compileCode regMap jpMap fall pcThen thenBranch
     return pre ++ [jccInsn cond rL off src] ++ elseInsns ++ thenInsns
   | .casesTag scrut arms defaultArm => do
     let sInsns ← emitLoadArg 8 regMap scrut
     let pc0 := pc + slotsLen sInsns
-    let defInsns ← compileCode regMap jpMap (pc0 + casesHeaderSlots arms) defaultArm
+    let defInsns ← compileCode regMap jpMap none (pc0 + casesHeaderSlots arms) defaultArm
     let armsInsns ← compileCasesArms regMap jpMap pc0 defInsns arms
     return sInsns ++ armsInsns
   | .abortWith errCode _ =>
@@ -637,22 +686,21 @@ def compileCasesArms (regMap : RegMap) (jpMap : JpMap) (pc : Nat) (defInsns : Li
     let restInsns ← compileCasesArms regMap jpMap pcAfterJcc defInsns rest
     let off ← checkedInt16Off (slotsLen restInsns : Int)
     let pcArm := pcAfterJcc + slotsLen restInsns
-    let armInsns ← compileCode regMap jpMap pcArm armCode
+    let armInsns ← compileCode regMap jpMap none pcArm armCode
     return emitCasesArmBranch tagVal off ++ restInsns ++ armInsns
 termination_by structural arms => arms
 end
 
-/-- **Top-Level Pure Total Quantitative LCNF → sBPF Compiler (`compileLcnfToSbpf`):**
-    1. Checks QTT + single-threaded linear token discipline (`checkQttLinearFun`) on LCNF input,
-    2. Maps `.many` parameters to `r1..r_m` (`m ≤ 6`, Solana sBPF ABI),
-    3. Compiles `f.body` in a single total structural pass (erasing `.zero` and `.one` completely),
-    4. Bounds total program size to `≤ 32767` slots and builds a canonical sBPF v3 `VerifiedProgram`. -/
+/-- The compiler from an LCNF function to an sBPF v3 program: it checks the function with
+    `checkQttLinearFun`, places its `.many` parameters in `r1..r6` (at most six, the Solana
+    calling convention), compiles the body with `compileCode`, and rejects programs of more
+    than 32767 slots. -/
 def compileLcnfToSbpf (f : LcnfFun) : Except CompileError VerifiedProgram := do
   if !checkQttLinearFun f then throw .failedQttLinearCheck
   let mIds := manyParamIds f.params
   if mIds.length > 6 then throw .tooManyParams
   let regMap := initParamRegMapAux 1 mIds
-  let insns ← compileCode regMap [] 0 f.body
+  let insns ← compileCode regMap [] none 0 f.body
   if slotsLen insns > 32767 then throw .programTooLarge
   return buildVerifiedProgram insns
 

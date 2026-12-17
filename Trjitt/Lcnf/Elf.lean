@@ -141,7 +141,7 @@ theorem compileLcnfToSbpf_numSlots {f : LcnfFun} {prog : VerifiedProgram}
     by_cases hlen : (manyParamIds f.params).length > 6
     · simp [hlen, throw, throwThe, MonadExceptOf.throw] at h
     · simp only [hlen, ↓reduceIte] at h
-      cases hcBody : compileCode (initParamRegMapAux 1 (manyParamIds f.params)) [] 0 f.body with
+      cases hcBody : compileCode (initParamRegMapAux 1 (manyParamIds f.params)) [] none 0 f.body with
       | error _ => simp [hcBody] at h
       | ok insns =>
         simp only [hcBody] at h

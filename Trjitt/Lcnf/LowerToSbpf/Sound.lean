@@ -33,6 +33,35 @@ def outcomeExitCode : LcnfOutcome → ExitCode
   | .trap tc   => tc
   | _          => .ok
 
+/-- `fall = some j` says that the join point `j` of `jpMap` starts at `endPc`, the slot after the
+    code compiled under `fall` (`compileCode`). -/
+def FallOk (jpMap : JpMap) (fall : Option Nat) (endPc : Nat) : Prop :=
+  ∀ j, fall = some j →
+    ∃ cjp, jpMap.find? (fun c => c.jpId == j) = some cjp ∧ cjp.targetPc = endPc
+
+theorem FallOk.none_ (jpMap : JpMap) (endPc : Nat) : FallOk jpMap none endPc :=
+  fun _ h => by cases h
+
+theorem FallOk.of_eq {jpMap : JpMap} {fall : Option Nat} {p q : Nat}
+    (h : FallOk jpMap fall p) (hpq : p = q) : FallOk jpMap fall q := hpq ▸ h
+
+theorem FallOk.under {jpMap : JpMap} {fall : Option Nat} {p : Nat}
+    (h : FallOk jpMap fall p) (cjp : CompiledJp) :
+    FallOk (cjp :: jpMap) (fallUnder cjp.jpId fall) p := by
+  intro j hj
+  unfold fallUnder at hj
+  by_cases hf : (fall == some cjp.jpId) = true
+  · simp only [hf, ↓reduceIte] at hj; cases hj
+  · simp only [hf, Bool.false_eq_true, ↓reduceIte] at hj
+    obtain ⟨c, hc, ht⟩ := h j hj
+    refine ⟨c, ?_, ht⟩
+    have hne : (cjp.jpId == j) = false := by
+      rw [beq_eq_false_iff_ne]
+      intro hcj
+      subst hj
+      exact hf (by simp [hcj])
+    simp only [List.find?, hne, hc]
+
 /-- Join-point environment correspondence between compiled `jpMap` and imperative `impJps`. -/
 inductive JpCompileRel (prog : VerifiedProgram) : JpMap → ImpJpEnv → List JpSig → Prop where
   | nil : JpCompileRel prog [] [] []
@@ -53,8 +82,9 @@ inductive JpCompileRel (prog : VerifiedProgram) : JpMap → ImpJpEnv → List Jp
       (∃ tokP, uniqueOneParamId? sig.params = some tokP ∧
         checkQttLinearCode (manyParamIds sig.params ++ sig.manyVars) tokP
           (if ijp.isLoop then sig :: sigRest else sigRest) ijp.jpBody = true) →
-      compileCode ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
-        (if ijp.isLoop then cjp :: jpRest else jpRest) cjp.targetPc ijp.jpBody = .ok jpInsns →
+      (∃ fall, compileCode ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
+        (if ijp.isLoop then cjp :: jpRest else jpRest) fall cjp.targetPc ijp.jpBody = .ok jpInsns ∧
+        FallOk (if ijp.isLoop then cjp :: jpRest else jpRest) fall (cjp.targetPc + slotsLen jpInsns)) →
       CodeAt prog cjp.targetPc jpInsns →
       JpCompileRel prog jpRest ijpRest sigRest →
       JpCompileRel prog (cjp :: jpRest) (ijp :: ijpRest) (sig :: sigRest)
@@ -262,8 +292,9 @@ private theorem find_jpCompileRel {prog : VerifiedProgram}
       (∃ tokP, uniqueOneParamId? sig.params = some tokP ∧
         checkQttLinearCode (manyParamIds sig.params ++ sig.manyVars) tokP
           (if ijp.isLoop then sig :: tailSig else tailSig) ijp.jpBody = true) ∧
-      compileCode ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
-        (if ijp.isLoop then cjp :: jpTail else jpTail) cjp.targetPc ijp.jpBody = .ok jpInsns ∧
+      (∃ fall, compileCode ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
+        (if ijp.isLoop then cjp :: jpTail else jpTail) fall cjp.targetPc ijp.jpBody = .ok jpInsns ∧
+        FallOk (if ijp.isLoop then cjp :: jpTail else jpTail) fall (cjp.targetPc + slotsLen jpInsns)) ∧
       CodeAt prog cjp.targetPc jpInsns ∧
       JpCompileRel prog (if ijp.isLoop then cjp :: jpTail else jpTail)
         (if ijp.isLoop then ijp :: tailImp else tailImp)
@@ -902,7 +933,7 @@ private theorem casesHeaderSlots_le_compileCasesArms {regMap : RegMap} {jpMap : 
       | error _ => simp [ho] at h
       | ok off =>
         simp only [ho] at h
-        cases ha : compileCode regMap jpMap (pc + casesArmHeaderSlots tagVal + slotsLen restInsns)
+        cases ha : compileCode regMap jpMap none (pc + casesArmHeaderSlots tagVal + slotsLen restInsns)
             armCode with
         | error _ => simp [ha] at h
         | ok armInsns =>
@@ -925,27 +956,27 @@ local macro "steps_bound" : tactic =>
              simp only [List.length_append, List.length_cons, List.length_nil,
                length_emitLoadU64] at hlenB
              rw [Nat.succ_mul]; omega))
-
-/-- **Core Universal Simulation Theorem (`compileCode_sound`):**
-    By structural induction on `fuel` over imperative single-threaded `evalLcnfImp`:
-    for EVERY QTT+linear-checked `LcnfCode`, EVERY `regMap`, `jpMap`, `pc`, and compiled
-    `insns` placed at `CodeAt prog pc insns`, if `evalLcnfImp` terminates with any
-    `.ok`, `.abort`, or `.trap` outcome `res`, then there exists `steps : Nat` (independent
-    of `st`!) such that `Sbpf.runFuel prog defaultSyscallHandler` halts with exact
-    `OutcomeMatch res (outcomeExitCode res) st'`! -/
+/-- Soundness of `compileCode`, by induction on `fuel`: for checked code compiled with any
+    `regMap`, `jpMap`, `fall` and `pc` and placed at `pc` (`CodeAt`), with `fall` naming a join
+    point that starts where the code ends (`FallOk`), if `evalLcnfImp` ends in `.ok`, `.abort`
+    or `.trap`, then from every state at `pc` that agrees with the source environment
+    (`RegsAgree`, `JpCapturedAgree`) the program halts as `OutcomeMatch` states within
+    `steps ≤ fuel * prog.numSlots` steps. `JpCompileRel` relates the compiled join points to the
+    source ones; `compileCode_sound`'s callers establish it for the empty join-point map. -/
 theorem compileCode_sound (prog : VerifiedProgram) :
     ∀ (fuel : Nat) (manyVars : List Nat) (liveTok : Nat) (jpSigs : List JpSig)
       (impEnv : ImpEnv) (impJps : ImpJpEnv) (mem : GuestMem)
       (regMap : RegMap) (jpMap : JpMap) (pc : Nat)
-      (code : LcnfCode) (insns : List Insn) (res : LcnfOutcome),
+      (code : LcnfCode) (insns : List Insn) (res : LcnfOutcome) (fall : Option Nat),
       checkQttLinearCode manyVars liveTok jpSigs code = true →
       RegMapWf regMap →
       JpCompileRel prog jpMap impJps jpSigs →
-      compileCode regMap jpMap pc code = .ok insns →
+      compileCode regMap jpMap fall pc code = .ok insns →
       CodeAt prog pc insns →
       evalLcnfImp fuel impEnv impJps mem code = res →
       res ≠ .outOfFuel →
       res ≠ .typeError →
+      FallOk jpMap fall (pc + slotsLen insns) →
       ∃ steps : Nat, steps ≤ fuel * prog.numSlots ∧ ∀ (st : VmState),
         st.pc = pc →
         st.frames = #[] →
@@ -957,12 +988,12 @@ theorem compileCode_sound (prog : VerifiedProgram) :
   intro fuel
   induction fuel with
   | zero =>
-    intro _ _ _ _ _ _ _ _ _ _ _ res _ _ _ _ _ hev hno _
+    intro _ _ _ _ _ _ _ _ _ _ _ res _ _ _ _ _ _ hev hno _ _
     simp [evalLcnfImp] at hev
     exact absurd hev.symm hno
   | succ f ih =>
-    intro manyVars liveTok jpSigs impEnv impJps mem regMap jpMap pc code insns res
-      hck hwf hjpRel hcomp hcode hev hno hnt
+    intro manyVars liveTok jpSigs impEnv impJps mem regMap jpMap pc code insns res fall
+      hck hwf hjpRel hcomp hcode hev hno hnt hfall
     cases code with
     | letVal param rhs body =>
       simp only [checkQttLinearCode] at hck
@@ -971,16 +1002,16 @@ theorem compileCode_sound (prog : VerifiedProgram) :
         simp only [hq, Bool.and_eq_true] at hck
         simp only [compileCode, hq] at hcomp
         simp only [evalLcnfImp, hq] at hev
-        exact exists_steps_weaken <| ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap pc body insns res
-          hck.2 hwf hjpRel hcomp hcode hev hno hnt
+        exact exists_steps_weaken <| ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap pc body insns res fall
+          hck.2 hwf hjpRel hcomp hcode hev hno hnt hfall
       | one =>
         cases rhs with
         | arg a =>
           simp only [hq, Bool.and_eq_true] at hck
           simp only [compileCode, hq] at hcomp
           simp only [evalLcnfImp, hq] at hev
-          exact exists_steps_weaken <| ih manyVars param.id jpSigs impEnv impJps mem regMap jpMap pc body insns res
-            hck.2 hwf hjpRel hcomp hcode hev hno hnt
+          exact exists_steps_weaken <| ih manyVars param.id jpSigs impEnv impJps mem regMap jpMap pc body insns res fall
+            hck.2 hwf hjpRel hcomp hcode hev hno hnt hfall
         | primOp _ _ _ | endian _ _ | erasedProof => simp [hq] at hck
       | many =>
         simp only [hq, Bool.and_eq_true] at hck
@@ -1002,7 +1033,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
           | error _ => simp only [hrhs] at hcomp; cases hcomp
           | ok rhsInsns =>
             simp only [hrhs] at hcomp
-            cases hbodyC : compileCode ((param.id, dst) :: pruned) jpMap (pc + slotsLen rhsInsns) body with
+            cases hbodyC : compileCode ((param.id, dst) :: pruned) jpMap fall (pc + slotsLen rhsInsns) body with
             | error _ => simp only [live, pruned, hbodyC] at hcomp; cases hcomp
             | ok bodyInsns =>
               simp only [live, pruned, hbodyC, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1052,8 +1083,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   obtain ⟨kRhs, hkRhsLe, hRhs⟩ := hExecRhs u ha
                   obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
                     (impEnv.set param.id u) impJps mem ((param.id, dst) :: pruned) jpMap
-                    (pc + slotsLen rhsInsns) body bodyInsns res
-                    hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
+                    (pc + slotsLen rhsInsns) body bodyInsns res fall
+                    hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt (FallOk.of_eq hfall (by rw [slotsLen_append]; omega))
                   refine ⟨kRhs + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   have hstep := hRhs st hsz hagree (hpc ▸ hcodeRhs)
                   refine ExecSteps.then_halt hstep fun st1 hP1 hsz1 hfr1 => ?_
@@ -1068,8 +1099,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   obtain ⟨kRhs, hkRhsLe, hRhs⟩ := hExecRhs u ha
                   obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
                     (impEnv.set param.id (evalEndian k u)) impJps mem ((param.id, dst) :: pruned) jpMap
-                    (pc + slotsLen rhsInsns) body bodyInsns res
-                    hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
+                    (pc + slotsLen rhsInsns) body bodyInsns res fall
+                    hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt (FallOk.of_eq hfall (by rw [slotsLen_append]; omega))
                   refine ⟨kRhs + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   have hstep := hRhs st hsz hagree (hpc ▸ hcodeRhs)
                   refine ExecSteps.then_halt hstep fun st1 hP1 hsz1 hfr1 => ?_
@@ -1098,8 +1129,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     obtain ⟨kRhs, hkRhsLe, hRhs⟩ := hOp
                     obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (param.id :: manyVars) liveTok jpSigs
                       (impEnv.set param.id val) impJps mem ((param.id, dst) :: pruned) jpMap
-                      (pc + slotsLen rhsInsns) body bodyInsns res
-                      hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
+                      (pc + slotsLen rhsInsns) body bodyInsns res fall
+                      hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt (FallOk.of_eq hfall (by rw [slotsLen_append]; omega))
                     refine ⟨kRhs + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                     have hstep := hRhs st hsz hagree (hpc ▸ hcodeRhs)
                     refine ExecSteps.then_halt hstep fun st1 hP1 hsz1 hfr1 => ?_
@@ -1159,7 +1190,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
           | none => simp only [hlu, throw, throwThe, MonadExceptOf.throw] at hcomp; cases hcomp
           | some rAddr =>
             simp only [hlu, pure, Except.pure] at hcomp
-            cases hbodyC : compileCode ((valParam.id, dst) :: pruned) jpMap (pc + slotsLen [.ldx w dst rAddr off]) body with
+            cases hbodyC : compileCode ((valParam.id, dst) :: pruned) jpMap fall (pc + slotsLen [.ldx w dst rAddr off]) body with
             | error _ => simp only [live, pruned, hbodyC] at hcomp; cases hcomp
             | ok bodyInsns =>
               simp only [live, pruned, hbodyC, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1190,8 +1221,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   simp only [hld] at hev
                   obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (valParam.id :: manyVars) tokOut.id jpSigs
                     (impEnv.set valParam.id val) impJps mem ((valParam.id, dst) :: pruned) jpMap
-                    (pc + slotsLen [.ldx w dst rAddr off]) body bodyInsns res
-                    hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
+                    (pc + slotsLen [.ldx w dst rAddr off]) body bodyInsns res fall
+                    hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt (FallOk.of_eq hfall (by rw [slotsLen_append]; omega))
                   refine ⟨1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   obtain ⟨_, hpcL, hinsnL⟩ := CodeAt.singleton (hpc ▸ hcodeLd)
                   obtain ⟨v', hv', hregA⟩ := hagree aId rAddr hlu
@@ -1221,7 +1252,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     (hmem1.trans hmem) (hmkAgree st st1 val hagree hdst1 hoth1) (hmkCap st st1 hcap hoth1)
         | litU64 baseAddr =>
           simp only [pure, Except.pure] at hcomp
-          cases hbodyC : compileCode ((valParam.id, dst) :: pruned) jpMap
+          cases hbodyC : compileCode ((valParam.id, dst) :: pruned) jpMap fall
               (pc + slotsLen (emitLoadU64 8 baseAddr ++ [.ldx w dst 8 off])) body with
           | error _ => simp only [live, pruned, hbodyC] at hcomp; cases hcomp
           | ok bodyInsns =>
@@ -1253,8 +1284,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
               simp only [hld] at hev
               obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (valParam.id :: manyVars) tokOut.id jpSigs
                 (impEnv.set valParam.id val) impJps mem ((valParam.id, dst) :: pruned) jpMap
-                (pc + slotsLen (emitLoadU64 8 baseAddr ++ [.ldx w dst 8 off])) body bodyInsns res
-                hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt
+                (pc + slotsLen (emitLoadU64 8 baseAddr ++ [.ldx w dst 8 off])) body bodyInsns res fall
+                hckBody hwfBody hjpRel hbodyC hcodeBody hev hno hnt (FallOk.of_eq hfall (by rw [slotsLen_append]; omega))
               refine ⟨1 + 1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
               have hstepImm := exec_emitLoadU64 (hpc ▸ hcodeImm) (by simp; omega)
               have hstepBoth : ExecSteps prog (1 + 1) st (fun st2 =>
@@ -1295,7 +1326,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
       -- Factor addr & val preparation uniformly into helper assertion
       have hprep : ∃ (addrPre valPre : List Insn) (rAddr rVal : Reg) (bodyInsns : List Insn),
           insns = (addrPre ++ valPre ++ [.stx w rAddr rVal off]) ++ bodyInsns ∧
-          compileCode regMap jpMap (pc + slotsLen (addrPre ++ valPre ++ [.stx w rAddr rVal off])) body = .ok bodyInsns ∧
+          compileCode regMap jpMap fall (pc + slotsLen (addrPre ++ valPre ++ [.stx w rAddr rVal off])) body = .ok bodyInsns ∧
           (∀ baseAddr vVal, evalImpArg impEnv addr = some baseAddr → evalImpArg impEnv val = some vVal →
             ∀ (st : VmState), st.pc = pc → 11 ≤ st.regs.size → RegsAgree impEnv regMap st →
               CodeAt prog pc (addrPre ++ valPre ++ [.stx w rAddr rVal off]) →
@@ -1319,7 +1350,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
               | none => simp only [hluV, throw, throwThe, MonadExceptOf.throw] at hcomp; cases hcomp
               | some rV =>
                 simp only [hluV, pure, Except.pure] at hcomp
-                cases hbc : compileCode regMap jpMap (pc + slotsLen ([] ++ [] ++ [.stx w rA rV off])) body with
+                cases hbc : compileCode regMap jpMap fall (pc + slotsLen ([] ++ [] ++ [.stx w rA rV off])) body with
                 | error _ => simp only [hbc] at hcomp; cases hcomp
                 | ok bi =>
                   simp only [hbc, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1332,7 +1363,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   exact ExecSteps.refl prog st ⟨by simp [hpc], rfl, hregA, hregV, fun _ _ => rfl⟩
             | litU64 vLit =>
               simp only [pure, Except.pure] at hcomp
-              cases hbc : compileCode regMap jpMap (pc + slotsLen ([] ++ emitLoadU64 9 vLit ++ [.stx w rA 9 off])) body with
+              cases hbc : compileCode regMap jpMap fall (pc + slotsLen ([] ++ emitLoadU64 9 vLit ++ [.stx w rA 9 off])) body with
               | error _ => simp only [hbc] at hcomp; cases hcomp
               | ok bi =>
                 simp only [hbc, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1357,7 +1388,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
             | some rV =>
               simp only [hluV, pure, Except.pure] at hcomp
               have hrVLt : rV.toNat < 7 := regMapLookup_lt7 hwf hluV
-              cases hbc : compileCode regMap jpMap (pc + slotsLen (emitLoadU64 8 aLit ++ [] ++ [.stx w 8 rV off])) body with
+              cases hbc : compileCode regMap jpMap fall (pc + slotsLen (emitLoadU64 8 aLit ++ [] ++ [.stx w 8 rV off])) body with
               | error _ => simp only [hbc] at hcomp; cases hcomp
               | ok bi =>
                 simp only [hbc, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1374,7 +1405,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   fun r hr7 => hP.2.2.2 r (fun h => by subst h; simp at * <;> omega)⟩
           | litU64 vLit =>
             simp only [pure, Except.pure] at hcomp
-            cases hbc : compileCode regMap jpMap (pc + slotsLen (emitLoadU64 8 aLit ++ emitLoadU64 9 vLit ++ [.stx w 8 9 off])) body with
+            cases hbc : compileCode regMap jpMap fall (pc + slotsLen (emitLoadU64 8 aLit ++ emitLoadU64 9 vLit ++ [.stx w 8 9 off])) body with
             | error _ => simp only [hbc] at hcomp; cases hcomp
             | ok bi =>
               simp only [hbc, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1424,8 +1455,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
         | some mem' =>
           simp only [hst] at hev
           obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars tokOut.id jpSigs impEnv impJps mem' regMap jpMap
-            (pc + slotsLen (addrPre ++ valPre ++ [.stx w rAddr rVal off])) body bodyInsns res
-            hckBody hwf hjpRel hbodyC hcodeBody hev hno hnt
+            (pc + slotsLen (addrPre ++ valPre ++ [.stx w rAddr rVal off])) body bodyInsns res fall
+            hckBody hwf hjpRel hbodyC hcodeBody hev hno hnt (FallOk.of_eq hfall (by rw [slotsLen_append]; omega))
           refine ⟨addrPre.length + valPre.length + 1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
           have hpre := hpreExec baseAddr vVal ha hv st hpc hsz hagree hcodeStAll
           have hboth : ExecSteps prog (addrPre.length + valPre.length + 1) st (fun st3 =>
@@ -1475,7 +1506,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
         | ok off =>
           simp only [abortSeq, hoff] at hcomp
           let prefixInsns := pre ++ [jccInsn cond rL off src] ++ abortSeq
-          cases hbc : compileCode regMap jpMap (pc + slotsLen prefixInsns) body with
+          cases hbc : compileCode regMap jpMap fall (pc + slotsLen prefixInsns) body with
           | error _ => simp only [prefixInsns, abortSeq, hbc] at hcomp; cases hcomp
           | ok bodyInsns =>
             simp only [prefixInsns, abortSeq, hbc, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1510,8 +1541,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
               | true =>
                 simp only [hc, ↓reduceIte] at hev
                 obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
-                  (pc + slotsLen prefixInsns) body bodyInsns res
-                  hckBody hwf hjpRel hbc hcodeBody hev hno hnt
+                  (pc + slotsLen prefixInsns) body bodyInsns res fall
+                  hckBody hwf hjpRel hbc hcodeBody hev hno hnt (FallOk.of_eq hfall (by simp only [prefixInsns, abortSeq, slotsLen_append]; omega))
                 refine ⟨pre.length + 1 + kBody, by steps_bound,
                   fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                 refine ExecSteps.then_halt (hjcc st hsz hagree (hpc ▸ hcodePJ))
@@ -1543,62 +1574,102 @@ theorem compileCode_sound (prog : VerifiedProgram) :
         | some paramRegs =>
           simp only [jpLive, capturedMap, used, hprs] at hcomp
           obtain ⟨hprLen, hprSpec, hprNd⟩ := allocFreeRegs_spec hprs
-          cases hjpC : compileCode ((manyParamIds params).zip paramRegs ++ capturedMap) jpMap (pc + 1) jpBody with
-          | error _ => simp only [jpLive, capturedMap, hjpC] at hcomp; cases hcomp
-          | ok jpInsns =>
-            simp only [jpLive, capturedMap, hjpC] at hcomp
-            cases hoff : checkedInt16Off (slotsLen jpInsns : Int) with
-            | error _ => simp only [hoff] at hcomp; cases hcomp
-            | ok offOver =>
-              simp only [hoff] at hcomp
-              let cjp : CompiledJp := { jpId, targetPc := pc + 1, params, paramRegs, capturedMap }
-              let pcBody := pc + 1 + slotsLen jpInsns
-              cases hbodyC : compileCode regMap (cjp :: jpMap) pcBody body with
-              | error _ => simp only [jpLive, capturedMap, cjp, pcBody, hbodyC] at hcomp; cases hcomp
+          simp only [evalLcnfImp] at hev
+          let sig : JpSig := { jpId, params, manyVars }
+          let ijp : ImpJpEntry := { jpId, params, declEnv := impEnv, jpBody, isLoop := false }
+          have hcapDisj : ∀ p ∈ capturedMap, p.1 ∉ manyParamIds params := by
+            intro p hp
+            have hf := (List.mem_filter.mp hp).2
+            simp only [list_contains_true_iff] at hf
+            have hrm := (List.mem_filter.mp hf).2
+            simp only [Bool.not_eq_true', list_contains_false_iff] at hrm
+            exact hrm
+          have hprSpec' : ∀ r ∈ paramRegs, r.toNat < 7 ∧ r ∉ capturedMap.map Prod.snd ∧
+              r ∉ jpMapProtectedRegs jpMap := fun r hr => let ⟨h1, h2⟩ := hprSpec r hr;
+            ⟨h1, fun hm => h2 (List.mem_append_left _ hm), fun hm => h2 (List.mem_append_right _ hm)⟩
+          by_cases hj : hasJoin body = true
+          · simp only [hj, ↓reduceIte] at hcomp
+            cases hjpC : compileCode ((manyParamIds params).zip paramRegs ++ capturedMap) jpMap none
+                (pc + 1) jpBody with
+            | error _ => simp only [jpLive, capturedMap, hjpC] at hcomp; cases hcomp
+            | ok jpInsns =>
+              simp only [jpLive, capturedMap, hjpC] at hcomp
+              cases hoff : checkedInt16Off (slotsLen jpInsns : Int) with
+              | error _ => simp only [hoff] at hcomp; cases hcomp
+              | ok offOver =>
+                simp only [hoff] at hcomp
+                let cjp : CompiledJp := { jpId, targetPc := pc + 1, params, paramRegs, capturedMap }
+                let pcBody := pc + 1 + slotsLen jpInsns
+                cases hbodyC : compileCode regMap (cjp :: jpMap) (fallUnder jpId fall) pcBody body with
+                | error _ => simp only [jpLive, capturedMap, cjp, pcBody, hbodyC] at hcomp; cases hcomp
+                | ok bodyInsns =>
+                  simp only [jpLive, capturedMap, cjp, pcBody, hbodyC, pure, Except.pure,
+                    Except.ok.injEq] at hcomp
+                  subst hcomp
+                  rw [List.append_assoc] at hcode hfall
+                  obtain ⟨hcodeJa, hcodeRest⟩ := CodeAt.split_append hcode
+                  obtain ⟨hcodeJp, hcodeBody⟩ := CodeAt.split_append hcodeRest
+                  simp only [slotsLen_cons, slotsLen_nil, Insn.slots, Nat.add_zero] at hcodeJp hcodeBody
+                  have hjpRel' : JpCompileRel prog (cjp :: jpMap) (ijp :: impJps) (sig :: jpSigs) :=
+                    .cons rfl rfl rfl rfl hndP (regMapWf_filter hwf _) hcapDisj hprLen hprNd hprSpec'
+                      ⟨tokP, huniqP, hckJp⟩ ⟨none, hjpC, FallOk.none_ _ _⟩ hcodeJp hjpRel
+                  have hend : pc + slotsLen ([Insn.ja offOver] ++ (jpInsns ++ bodyInsns)) =
+                      pcBody + slotsLen bodyInsns := by
+                    simp only [pcBody, slotsLen_append, slotsLen_cons, slotsLen_nil, Insn.slots]; omega
+                  have hfallB : FallOk (cjp :: jpMap) (fallUnder jpId fall) (pcBody + slotsLen bodyInsns) :=
+                    FallOk.under (FallOk.of_eq hfall hend) cjp
+                  obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars liveTok (sig :: jpSigs) impEnv (ijp :: impJps) mem
+                    regMap (cjp :: jpMap) pcBody body bodyInsns res (fallUnder jpId fall)
+                    hckBody hwf hjpRel' hbodyC hcodeBody hev hno hnt hfallB
+                  refine ⟨1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                  refine ExecSteps.then_halt (exec_ja (hpc ▸ hcodeJa) hoff) fun st1 hP1 hsz1 hfr1 => ?_
+                  obtain ⟨hpc1, hmem1, hregs1⟩ := hP1
+                  have hagree1 : RegsAgree impEnv regMap st1 := regsAgree_frame hagree fun r _ => hregs1 r
+                  have hcap1 : JpCapturedAgree (cjp :: jpMap) (ijp :: impJps) st1 :=
+                    ⟨regsAgree_filter_key _ hagree1, jpCapturedAgree_frame hcap fun r _ => hregs1 r⟩
+                  exact hBody st1 (by rw [hpc1, hpc]) (hfr1.trans hfr) (by omega) (hmem1.trans hmem)
+                    hagree1 hcap1
+          · simp only [hj, Bool.false_eq_true, ↓reduceIte] at hcomp
+            let cjp0 : CompiledJp := { jpId, targetPc := pc, params, paramRegs, capturedMap }
+            cases hprobe : compileCode regMap (cjp0 :: jpMap) (some jpId) pc body with
+            | error _ => simp only [jpLive, capturedMap, cjp0, hprobe] at hcomp; cases hcomp
+            | ok probe =>
+              simp only [jpLive, capturedMap, cjp0, hprobe] at hcomp
+              let cjp : CompiledJp :=
+                { jpId, targetPc := pc + slotsLen probe, params, paramRegs, capturedMap }
+              cases hbodyC : compileCode regMap (cjp :: jpMap) (some jpId) pc body with
+              | error _ => simp only [jpLive, capturedMap, cjp, hbodyC] at hcomp; cases hcomp
               | ok bodyInsns =>
-                simp only [jpLive, capturedMap, cjp, pcBody, hbodyC, pure, Except.pure, Except.ok.injEq] at hcomp
-                subst hcomp
-                rw [List.append_assoc] at hcode
-                obtain ⟨hcodeJa, hcodeRest⟩ := CodeAt.split_append hcode
-                obtain ⟨hcodeJp, hcodeBody⟩ := CodeAt.split_append hcodeRest
-                simp only [slotsLen_cons, slotsLen_nil, Insn.slots, Nat.add_zero] at hcodeJp hcodeBody
-                simp only [evalLcnfImp] at hev
-                let sig : JpSig := { jpId, params, manyVars }
-                let ijp : ImpJpEntry := { jpId, params, declEnv := impEnv, jpBody, isLoop := false }
-                have hcapDisj : ∀ p ∈ capturedMap, p.1 ∉ manyParamIds params := by
-                  intro p hp
-                  have hf := (List.mem_filter.mp hp).2
-                  simp only [list_contains_true_iff] at hf
-                  have hrm := (List.mem_filter.mp hf).2
-                  simp only [Bool.not_eq_true', list_contains_false_iff] at hrm
-                  exact hrm
-                have hjpRel' : JpCompileRel prog (cjp :: jpMap) (ijp :: impJps) (sig :: jpSigs) :=
-                  .cons rfl rfl rfl rfl hndP (regMapWf_filter hwf _) hcapDisj hprLen hprNd
-                    (fun r hr => let ⟨h1, h2⟩ := hprSpec r hr;
-                      ⟨h1, fun hm => h2 (List.mem_append_left _ hm),
-                           fun hm => h2 (List.mem_append_right _ hm)⟩)
-                    ⟨tokP, huniqP, hckJp⟩ hjpC hcodeJp hjpRel
-                obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars liveTok (sig :: jpSigs) impEnv (ijp :: impJps) mem
-                  regMap (cjp :: jpMap) pcBody body bodyInsns res
-                  hckBody hwf hjpRel' hbodyC hcodeBody hev hno hnt
-                refine ⟨1 + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
-                obtain ⟨_, hpcJa, hinsnJa⟩ := CodeAt.singleton (hpc ▸ hcodeJa)
-                have hstepJa : ExecSteps prog 1 st (fun st1 =>
-                    st1.pc = pcBody ∧ st1.mem = st.mem ∧ ∀ r, st1.getReg r = st.getReg r) := by
-                  refine ExecSteps.step1 hpcJa hinsnJa
-                    (st' := { st with cu := st.cu - 1, pc := pcBody }) ?_
-                  intro hcu
-                  have hs := stepInsn_at hcu hpcJa hinsnJa
-                  change stepInsn prog defaultSyscallHandler st =
-                    .cont { st with cu := st.cu - 1, pc := jumpTargetPc st.pc offOver } at hs
-                  rw [jumpTargetPc_fwd_of_checked hoff, hpc] at hs
-                  exact ⟨hs, rfl, rfl, rfl, rfl, rfl, fun _ => rfl⟩
-                refine ExecSteps.then_halt hstepJa fun st1 hP1 hsz1 hfr1 => ?_
-                obtain ⟨hpc1, hmem1, hregs1⟩ := hP1
-                have hagree1 : RegsAgree impEnv regMap st1 := regsAgree_frame hagree fun r _ => hregs1 r
-                have hcap1 : JpCapturedAgree (cjp :: jpMap) (ijp :: impJps) st1 :=
-                  ⟨regsAgree_filter_key _ hagree1, jpCapturedAgree_frame hcap fun r _ => hregs1 r⟩
-                exact hBody st1 hpc1 (hfr1.trans hfr) (by omega) (hmem1.trans hmem) hagree1 hcap1
+                simp only [jpLive, capturedMap, cjp, hbodyC] at hcomp
+                by_cases hlenEq : slotsLen bodyInsns = slotsLen probe
+                · simp only [hlenEq, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hcomp
+                  cases hjpC : compileCode ((manyParamIds params).zip paramRegs ++ capturedMap) jpMap fall
+                      (pc + slotsLen probe) jpBody with
+                  | error _ => simp only [jpLive, capturedMap, hjpC] at hcomp; cases hcomp
+                  | ok jpInsns =>
+                    simp only [jpLive, capturedMap, hjpC, pure, Except.pure, Except.ok.injEq] at hcomp
+                    subst hcomp
+                    obtain ⟨hcodeBody, hcodeJp⟩ := CodeAt.split_append hcode
+                    rw [hlenEq] at hcodeJp
+                    have hjpRel' : JpCompileRel prog (cjp :: jpMap) (ijp :: impJps) (sig :: jpSigs) :=
+                      .cons rfl rfl rfl rfl hndP (regMapWf_filter hwf _) hcapDisj hprLen hprNd hprSpec'
+                        ⟨tokP, huniqP, hckJp⟩
+                        ⟨fall, hjpC, FallOk.of_eq hfall (by simp only [cjp]; rw [slotsLen_append, hlenEq]; omega)⟩
+                        hcodeJp hjpRel
+                    have hfallB : FallOk (cjp :: jpMap) (some jpId) (pc + slotsLen bodyInsns) := by
+                      intro j hjj
+                      simp only [Option.some.injEq] at hjj
+                      subst hjj
+                      exact ⟨cjp, by simp [List.find?, cjp], by simp [cjp, hlenEq]⟩
+                    obtain ⟨kBody, hkBodyLe, hBody⟩ := ih manyVars liveTok (sig :: jpSigs) impEnv
+                      (ijp :: impJps) mem regMap (cjp :: jpMap) pc body bodyInsns res (some jpId)
+                      hckBody hwf hjpRel' hbodyC hcodeBody hev hno hnt hfallB
+                    refine ⟨kBody, by rw [Nat.succ_mul]; omega,
+                      fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+                    exact hBody st hpc hfr hsz hmem hagree ⟨regsAgree_filter_key _ hagree, hcap⟩
+                · simp only [hlenEq, ↓reduceIte, bne_iff_ne, ne_eq, not_false_eq_true, throw, throwThe,
+                    MonadExceptOf.throw] at hcomp
+                  cases hcomp
     | jpLoop jpId params initArgs loopBody =>
       simp only [checkQttLinearCode] at hck
       cases hjp : checkJpParams manyVars params with
@@ -1624,7 +1695,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
             let pcHeader := pc + slotsLen initInsns
             let cjp : CompiledJp := { jpId, targetPc := pcHeader, params, paramRegs, capturedMap }
             let loopRegMap := (manyParamIds params).zip paramRegs ++ capturedMap
-            cases hbodyC : compileCode loopRegMap (cjp :: jpMap) pcHeader loopBody with
+            cases hbodyC : compileCode loopRegMap (cjp :: jpMap) (fallUnder jpId fall) pcHeader loopBody with
             | error _ => simp only [loopLive, capturedMap, pcHeader, cjp, loopRegMap, hbodyC] at hcomp; cases hcomp
             | ok bodyInsns =>
               simp only [loopLive, capturedMap, pcHeader, cjp, loopRegMap, hbodyC, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1649,14 +1720,17 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     (fun r hr => let ⟨h1, h2⟩ := hprSpec r hr;
                       ⟨h1, fun hm => h2 (List.mem_append_left _ hm),
                            fun hm => h2 (List.mem_append_right _ hm)⟩)
-                    ⟨tokP, huniqP, hckLoop⟩ hbodyC hcodeBody hjpRel
+                    ⟨tokP, huniqP, hckLoop⟩
+                    ⟨fallUnder jpId fall, hbodyC,
+                      FallOk.under (FallOk.of_eq hfall (by simp only [cjp, pcHeader, slotsLen_append]; omega)) cjp⟩
+                    hcodeBody hjpRel
                 have hwfLoop : RegMapWf loopRegMap :=
                   regMapWf_zip_append (fun r hr => (hprSpec r hr).1) (regMapWf_filter hwf _)
                 obtain ⟨kInit, hkInitLe, hInit⟩ := exec_emitArgParallelMoves (prog := prog) (impEnv := impEnv)
                   hwf hprNd (fun r hr => (hprSpec r hr).1) hinitC
                 obtain ⟨kBody, hkBodyLe, hBody⟩ := ih (manyParamIds params ++ manyVars) tokP (sig :: jpSigs)
-                  env1 (ijp :: impJps) mem loopRegMap (cjp :: jpMap) pcHeader loopBody bodyInsns res
-                  hckLoop hwfLoop hjpRel' hbodyC hcodeBody hev hno hnt
+                  env1 (ijp :: impJps) mem loopRegMap (cjp :: jpMap) pcHeader loopBody bodyInsns res (fallUnder jpId fall)
+                  hckLoop hwfLoop hjpRel' hbodyC hcodeBody hev hno hnt (FallOk.under (FallOk.of_eq hfall (by simp only [cjp, pcHeader, slotsLen_append]; omega)) cjp)
                 refine ⟨kInit + kBody, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                 have hstep := hInit st hsz hagree (hpc ▸ hcodeInit)
                 refine ExecSteps.then_halt hstep fun st1 hP1 hsz1 hfr1 => ?_
@@ -1689,127 +1763,147 @@ theorem compileCode_sound (prog : VerifiedProgram) :
           | error _ => simp only [hmv] at hcomp; cases hcomp
           | ok moveInsns =>
             simp only [hmv] at hcomp
-            let pcJa := pc + slotsLen moveInsns
-            cases hoff : checkedInt16Off ((cjp.targetPc : Int) - ((pcJa : Int) + 1)) with
-            | error _ => simp only [pcJa, hoff] at hcomp; cases hcomp
-            | ok off =>
-              simp only [pcJa, hoff, pure, Except.pure, Except.ok.injEq] at hcomp
-              subst hcomp
-              obtain ⟨hcodeMv, hcodeJa⟩ := CodeAt.split_append hcode
-              -- Extract matching `ijp`, `sig`, `jpInsns` from `hjpRel` (independent of `st`!)
-              -- Note: we get `find_jpCompileRel` using a dummy wait — we don't even need `vm` in the
-              -- first extraction, OR we just inspect `hjpRel` directly!
-              have hfindRel : ∃ ijp tailImp sig tailSig jpTail jpInsns,
-                  findImpJpWithTail jpId impJps = some (ijp, tailImp) ∧
-                  cjp.params = ijp.params ∧ sig.params = ijp.params ∧
-                  noDupNat (cjp.params.map (·.id)) = true ∧
-                  RegMapWf cjp.capturedMap ∧
-                  (∀ p ∈ cjp.capturedMap, p.1 ∉ manyParamIds cjp.params) ∧
-                  cjp.paramRegs.length = (manyParamIds cjp.params).length ∧
-                  noDupNat (cjp.paramRegs.map (·.toNat)) = true ∧
-                  (∀ r ∈ cjp.paramRegs, r.toNat < 7 ∧ r ∉ cjp.capturedMap.map Prod.snd ∧
-                    r ∉ jpMapProtectedRegs jpTail) ∧
-                  (∃ tokP, uniqueOneParamId? sig.params = some tokP ∧
-                    checkQttLinearCode (manyParamIds sig.params ++ sig.manyVars) tokP
-                      (if ijp.isLoop then sig :: tailSig else tailSig) ijp.jpBody = true) ∧
-                  compileCode ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
-                    (if ijp.isLoop then cjp :: jpTail else jpTail) cjp.targetPc ijp.jpBody = .ok jpInsns ∧
-                  CodeAt prog cjp.targetPc jpInsns ∧
-                  JpCompileRel prog (if ijp.isLoop then cjp :: jpTail else jpTail)
-                    (if ijp.isLoop then ijp :: tailImp else tailImp)
-                    (if ijp.isLoop then sig :: tailSig else tailSig) ∧
-                  (∀ vm, JpCapturedAgree jpMap impJps vm →
-                    RegsAgree ijp.declEnv cjp.capturedMap vm ∧ JpCapturedAgree jpTail tailImp vm) := by
-                clear hck hwf hcodeMv hcodeJa hcode hev hno hnt hlenB hmv hoff
-                induction hjpRel with
-                | nil => simp at hfind
-                | @cons cj ij sg jR iR sR jIns h1 h2 h3 h4 hnd hwfC hdisj hlen hndR hrSpec hckB hcompB hcodeB hrest ihR =>
-                  simp only [List.find?] at hfind
-                  cases hm : (cj.jpId == jpId) with
+            have hshape : (insns = moveInsns ∧ cjp.targetPc = pc + slotsLen moveInsns) ∨
+                (∃ off, insns = moveInsns ++ [.ja off] ∧
+                  checkedInt16Off ((cjp.targetPc : Int) - (((pc + slotsLen moveInsns : Nat) : Int) + 1))
+                    = .ok off) := by
+              by_cases hf : (fall == some jpId) = true
+              · simp only [hf, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hcomp
+                subst hcomp
+                refine Or.inl ⟨rfl, ?_⟩
+                obtain ⟨c', hc', ht'⟩ := hfall jpId (by simpa using hf)
+                rw [hfind] at hc'
+                cases hc'
+                exact ht'
+              · simp only [hf, Bool.false_eq_true, ↓reduceIte] at hcomp
+                cases hoff : checkedInt16Off ((cjp.targetPc : Int) -
+                    (((pc + slotsLen moveInsns : Nat) : Int) + 1)) with
+                | error _ => simp only [hoff] at hcomp; cases hcomp
+                | ok off =>
+                  simp only [hoff, pure, Except.pure, Except.ok.injEq] at hcomp
+                  exact Or.inr ⟨off, hcomp.symm, rfl⟩
+            have hlay : ∃ kJ, insns.length = moveInsns.length + kJ ∧ CodeAt prog pc moveInsns ∧
+                ∀ st1 : VmState, st1.pc = pc + slotsLen moveInsns →
+                  ExecSteps prog kJ st1 (fun st2 => st2.pc = cjp.targetPc ∧ st2.mem = st1.mem ∧
+                    ∀ r, st2.getReg r = st1.getReg r) := by
+              rcases hshape with ⟨rfl, htgt⟩ | ⟨off, rfl, hoff⟩
+              · exact ⟨0, rfl, hcode, fun st1 hpc1 =>
+                  ExecSteps.refl prog st1 ⟨hpc1.trans htgt.symm, rfl, fun _ => rfl⟩⟩
+              · obtain ⟨hcodeMv, hcodeJa⟩ := CodeAt.split_append hcode
+                refine ⟨1, by simp, hcodeMv, fun st1 hpc1 => ?_⟩
+                obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton (hpc1 ▸ hcodeJa)
+                refine ExecSteps.step_jump hpcJ hinsnJ fun hcu => ?_
+                rw [stepInsn_at hcu hpcJ hinsnJ]
+                show StepOutcome.cont { st1 with cu := st1.cu - 1, pc := jumpTargetPc st1.pc off } = _
+                rw [hpc1, jumpTargetPc_of_checked hoff]
+            obtain ⟨kJ, hlenJ, hcodeMv, hJmp⟩ := hlay
+            have hfindRel : ∃ ijp tailImp sig tailSig jpTail jpInsns,
+                findImpJpWithTail jpId impJps = some (ijp, tailImp) ∧
+                cjp.params = ijp.params ∧ sig.params = ijp.params ∧
+                noDupNat (cjp.params.map (·.id)) = true ∧
+                RegMapWf cjp.capturedMap ∧
+                (∀ p ∈ cjp.capturedMap, p.1 ∉ manyParamIds cjp.params) ∧
+                cjp.paramRegs.length = (manyParamIds cjp.params).length ∧
+                noDupNat (cjp.paramRegs.map (·.toNat)) = true ∧
+                (∀ r ∈ cjp.paramRegs, r.toNat < 7 ∧ r ∉ cjp.capturedMap.map Prod.snd ∧
+                  r ∉ jpMapProtectedRegs jpTail) ∧
+                (∃ tokP, uniqueOneParamId? sig.params = some tokP ∧
+                  checkQttLinearCode (manyParamIds sig.params ++ sig.manyVars) tokP
+                    (if ijp.isLoop then sig :: tailSig else tailSig) ijp.jpBody = true) ∧
+                (∃ fallJ, compileCode ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
+                  (if ijp.isLoop then cjp :: jpTail else jpTail) fallJ cjp.targetPc ijp.jpBody = .ok jpInsns ∧
+                  FallOk (if ijp.isLoop then cjp :: jpTail else jpTail) fallJ
+                    (cjp.targetPc + slotsLen jpInsns)) ∧
+                CodeAt prog cjp.targetPc jpInsns ∧
+                JpCompileRel prog (if ijp.isLoop then cjp :: jpTail else jpTail)
+                  (if ijp.isLoop then ijp :: tailImp else tailImp)
+                  (if ijp.isLoop then sig :: tailSig else tailSig) ∧
+                (∀ vm, JpCapturedAgree jpMap impJps vm →
+                  RegsAgree ijp.declEnv cjp.capturedMap vm ∧ JpCapturedAgree jpTail tailImp vm) := by
+              clear hck hwf hcodeMv hcode hev hno hnt hlenB hmv hJmp hcomp hfall hlenJ
+              induction hjpRel with
+              | nil => simp at hfind
+              | @cons cj ij sg jR iR sR jIns h1 h2 h3 h4 hnd hwfC hdisj hlen hndR hrSpec hckB hcompB hcodeB hrest ihR =>
+                simp only [List.find?] at hfind
+                cases hm : (cj.jpId == jpId) with
+                | true =>
+                  simp only [hm, Option.some.injEq] at hfind; subst hfind
+                  have hmIj : (ij.jpId == jpId) = true := by rw [← h1]; exact hm
+                  refine ⟨ij, iR, sg, sR, jR, jIns, by simp [findImpJpWithTail, hmIj],
+                    h3, h4, hnd, hwfC, hdisj, hlen, hndR, hrSpec, hckB, hcompB, hcodeB, ?_,
+                    fun _ hcap => hcap⟩
+                  cases hlp : ij.isLoop with
+                  | false => simpa [hlp] using hrest
                   | true =>
-                    simp only [hm, Option.some.injEq] at hfind; subst hfind
-                    have hmIj : (ij.jpId == jpId) = true := by rw [← h1]; exact hm
-                    refine ⟨ij, iR, sg, sR, jR, jIns, by simp [findImpJpWithTail, hmIj],
-                      h3, h4, hnd, hwfC, hdisj, hlen, hndR, hrSpec, hckB, hcompB, hcodeB, ?_,
-                      fun _ hcap => hcap⟩
-                    cases hlp : ij.isLoop with
-                    | false => simpa [hlp] using hrest
-                    | true =>
-                      simp only [hlp, ↓reduceIte]
-                      exact .cons h1 h2 h3 h4 hnd hwfC hdisj hlen hndR hrSpec
-                        (by simpa [hlp] using hckB) (by simpa [hlp] using hcompB) hcodeB hrest
-                  | false =>
-                    simp only [hm] at hfind
-                    have hmIj : (ij.jpId == jpId) = false := by rw [← h1]; exact hm
-                    obtain ⟨ij', ti, sg', ts, jt, ji, hfi, rest⟩ := ihR hfind
-                    refine ⟨ij', ti, sg', ts, jt, ji, by simp [findImpJpWithTail, hmIj, hfi],
-                      rest.1, rest.2.1, rest.2.2.1, rest.2.2.2.1, rest.2.2.2.2.1,
-                      rest.2.2.2.2.2.1, rest.2.2.2.2.2.2.1, rest.2.2.2.2.2.2.2.1,
-                      rest.2.2.2.2.2.2.2.2.1, rest.2.2.2.2.2.2.2.2.2.1,
-                      rest.2.2.2.2.2.2.2.2.2.2.1, rest.2.2.2.2.2.2.2.2.2.2.2.1,
-                      fun vm hcap => rest.2.2.2.2.2.2.2.2.2.2.2.2 vm hcap.2⟩
-              obtain ⟨ijp, tailImp, sig, tailSig, jpTail, jpInsns, hfi, hcpEq, hspEq, hndP,
-                      hwfCap, hcapDisj, hprLen, hprNd, hprSpec, ⟨tokP, _, hckJpBody⟩,
-                      hcompJp, hcodeJp, hjpRelNext, hcapExtract⟩ := hfindRel
-              simp only [evalLcnfImp, hfi] at hev
-              rw [← hcpEq] at hev
-              cases hbind : bindImpJpParams impEnv ijp.declEnv cjp.params args with
-              | none => simp [hbind] at hev; exact absurd hev.symm hnt
-              | some env' =>
-                simp only [hbind] at hev
-                have hwfNext : RegMapWf ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap) :=
-                  regMapWf_zip_append (fun r hr => (hprSpec r hr).1) hwfCap
-                obtain ⟨kMv, hkMvLe, hMv⟩ := exec_emitArgParallelMoves (prog := prog) (impEnv := impEnv)
-                  hwf hprNd (fun r hr => (hprSpec r hr).1) hmv
-                obtain ⟨kJp, hkJpLe, hJp⟩ := ih (manyParamIds sig.params ++ sig.manyVars) tokP
-                  (if ijp.isLoop then sig :: tailSig else tailSig)
-                  env' (if ijp.isLoop then ijp :: tailImp else tailImp) mem
-                  ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
-                  (if ijp.isLoop then cjp :: jpTail else jpTail)
-                  cjp.targetPc ijp.jpBody jpInsns res
-                  hckJpBody hwfNext hjpRelNext hcompJp hcodeJp hev hno hnt
-                refine ⟨kMv + 1 + kJp, by steps_bound, fun st hpc hfr hsz hmem hagree hcap => ?_⟩
-                have hstepMv := hMv st hsz hagree (hpc ▸ hcodeMv)
-                have hstepAll : ExecSteps prog (kMv + 1) st (fun st2 =>
-                    st2.pc = cjp.targetPc ∧ st2.mem = st.mem ∧
-                    (∀ r, r.toNat < 7 → r ∉ cjp.paramRegs → st2.getReg r = st.getReg r) ∧
-                    (∀ d a, (d, a) ∈ cjp.paramRegs.zip (selectManyArgs cjp.params args) →
-                      ∀ v, evalImpArg impEnv a = some v → st2.getReg d = v)) :=
-                  ExecSteps.trans hstepMv fun st1 hP1 _ _ => by
-                  obtain ⟨hpc1, hmem1, _, hpres1, hvals1⟩ := hP1
-                  have hcja1 : CodeAt prog st1.pc [.ja off] := by rw [hpc1, hpc]; exact hcodeJa
-                  obtain ⟨_, hpcJ, hinsnJ⟩ := CodeAt.singleton hcja1
-                  refine ExecSteps.step1 hpcJ hinsnJ
-                    (st' := { st1 with cu := st1.cu - 1, pc := cjp.targetPc }) ?_
-                  intro hcu
-                  have hs := stepInsn_at hcu hpcJ hinsnJ
-                  change stepInsn prog defaultSyscallHandler st1 =
-                    .cont { st1 with cu := st1.cu - 1, pc := jumpTargetPc st1.pc off } at hs
-                  have hpcEqJa : st1.pc = pcJa := by omega
-                  rw [hpcEqJa, jumpTargetPc_of_checked hoff] at hs
-                  exact ⟨hs, rfl, rfl, rfl, rfl, hmem1, hpres1, hvals1⟩
-                refine ExecSteps.then_halt hstepAll fun st2 hP2 hsz2 hfr2 => ?_
-                obtain ⟨hpc2, hmem2, hpres2, hvals2⟩ := hP2
-                obtain ⟨hcapSelf0, hcapTail0⟩ := hcapExtract st hcap
-                have hcapSelf2 : RegsAgree ijp.declEnv cjp.capturedMap st2 :=
-                  regsAgree_frame hcapSelf0 fun r hr => by
-                    rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
-                    exact hpres2 p.2 (hwfCap p hp) (fun hm => (hprSpec p.2 hm).2.1 hr)
-                have hcapTail2 : JpCapturedAgree jpTail tailImp st2 := by
-                  have hrelTail : JpCompileRel prog jpTail tailImp tailSig := by
-                    cases hlp : ijp.isLoop <;> simp only [hlp] at hjpRelNext
-                    · exact hjpRelNext
-                    · cases hjpRelNext with | cons _ _ _ _ _ _ _ _ _ _ _ _ _ hr => exact hr
-                  exact jpCapturedAgree_frame hcapTail0 fun r hr =>
-                    hpres2 r (jpMapProtectedRegs_lt7 hrelTail r hr) (fun hm => (hprSpec r hm).2.2 hr)
-                have hagree2 : RegsAgree env' ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap) st2 :=
-                  regsAgree_bind_many_and_cap hndP hbind hprLen hcapSelf2 hcapDisj hvals2
-                have hcapNext : JpCapturedAgree (if ijp.isLoop then cjp :: jpTail else jpTail)
-                    (if ijp.isLoop then ijp :: tailImp else tailImp) st2 := by
-                  cases ijp.isLoop
-                  · exact hcapTail2
-                  · exact ⟨hcapSelf2, hcapTail2⟩
-                exact hJp st2 hpc2 (hfr2.trans hfr) (by omega) (hmem2.trans hmem) hagree2 hcapNext
+                    simp only [hlp, ↓reduceIte]
+                    exact .cons h1 h2 h3 h4 hnd hwfC hdisj hlen hndR hrSpec
+                      (by simpa [hlp] using hckB) (by simpa [hlp] using hcompB) hcodeB hrest
+                | false =>
+                  simp only [hm] at hfind
+                  have hmIj : (ij.jpId == jpId) = false := by rw [← h1]; exact hm
+                  obtain ⟨ij', ti, sg', ts, jt, ji, hfi, rest⟩ := ihR hfind
+                  refine ⟨ij', ti, sg', ts, jt, ji, by simp [findImpJpWithTail, hmIj, hfi],
+                    rest.1, rest.2.1, rest.2.2.1, rest.2.2.2.1, rest.2.2.2.2.1,
+                    rest.2.2.2.2.2.1, rest.2.2.2.2.2.2.1, rest.2.2.2.2.2.2.2.1,
+                    rest.2.2.2.2.2.2.2.2.1, rest.2.2.2.2.2.2.2.2.2.1,
+                    rest.2.2.2.2.2.2.2.2.2.2.1, rest.2.2.2.2.2.2.2.2.2.2.2.1,
+                    fun vm hcap => rest.2.2.2.2.2.2.2.2.2.2.2.2 vm hcap.2⟩
+            obtain ⟨ijp, tailImp, sig, tailSig, jpTail, jpInsns, hfi, hcpEq, hspEq, hndP,
+                    hwfCap, hcapDisj, hprLen, hprNd, hprSpec, ⟨tokP, _, hckJpBody⟩,
+                    ⟨fallJ, hcompJp, hfallJ⟩, hcodeJp, hjpRelNext, hcapExtract⟩ := hfindRel
+            simp only [evalLcnfImp, hfi] at hev
+            rw [← hcpEq] at hev
+            cases hbind : bindImpJpParams impEnv ijp.declEnv cjp.params args with
+            | none => simp [hbind] at hev; exact absurd hev.symm hnt
+            | some env' =>
+              simp only [hbind] at hev
+              have hwfNext : RegMapWf ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap) :=
+                regMapWf_zip_append (fun r hr => (hprSpec r hr).1) hwfCap
+              obtain ⟨kMv, hkMvLe, hMv⟩ := exec_emitArgParallelMoves (prog := prog) (impEnv := impEnv)
+                hwf hprNd (fun r hr => (hprSpec r hr).1) hmv
+              obtain ⟨kJp, hkJpLe, hJp⟩ := ih (manyParamIds sig.params ++ sig.manyVars) tokP
+                (if ijp.isLoop then sig :: tailSig else tailSig)
+                env' (if ijp.isLoop then ijp :: tailImp else tailImp) mem
+                ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap)
+                (if ijp.isLoop then cjp :: jpTail else jpTail)
+                cjp.targetPc ijp.jpBody jpInsns res fallJ
+                hckJpBody hwfNext hjpRelNext hcompJp hcodeJp hev hno hnt hfallJ
+              refine ⟨kMv + kJ + kJp, by have := CodeAt.length_le hcode; rw [Nat.succ_mul]; omega,
+                fun st hpc hfr hsz hmem hagree hcap => ?_⟩
+              have hstepMv := hMv st hsz hagree (hpc ▸ hcodeMv)
+              have hstepAll : ExecSteps prog (kMv + kJ) st (fun st2 =>
+                  st2.pc = cjp.targetPc ∧ st2.mem = st.mem ∧
+                  (∀ r, r.toNat < 7 → r ∉ cjp.paramRegs → st2.getReg r = st.getReg r) ∧
+                  (∀ d a, (d, a) ∈ cjp.paramRegs.zip (selectManyArgs cjp.params args) →
+                    ∀ v, evalImpArg impEnv a = some v → st2.getReg d = v)) :=
+                ExecSteps.trans hstepMv fun st1 hP1 _ _ => by
+                obtain ⟨hpc1, hmem1, _, hpres1, hvals1⟩ := hP1
+                refine ExecSteps.weaken (hJmp st1 (by rw [hpc1, hpc])) fun st2 hP2 => ?_
+                obtain ⟨hpc2, hmem2, hregs2⟩ := hP2
+                exact ⟨hpc2, hmem2.trans hmem1, fun r h7 hn => (hregs2 r).trans (hpres1 r h7 hn),
+                  fun d a hm v hv => (hregs2 d).trans (hvals1 d a hm v hv)⟩
+              refine ExecSteps.then_halt hstepAll fun st2 hP2 hsz2 hfr2 => ?_
+              obtain ⟨hpc2, hmem2, hpres2, hvals2⟩ := hP2
+              obtain ⟨hcapSelf0, hcapTail0⟩ := hcapExtract st hcap
+              have hcapSelf2 : RegsAgree ijp.declEnv cjp.capturedMap st2 :=
+                regsAgree_frame hcapSelf0 fun r hr => by
+                  rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
+                  exact hpres2 p.2 (hwfCap p hp) (fun hm => (hprSpec p.2 hm).2.1 hr)
+              have hcapTail2 : JpCapturedAgree jpTail tailImp st2 := by
+                have hrelTail : JpCompileRel prog jpTail tailImp tailSig := by
+                  cases hlp : ijp.isLoop <;> simp only [hlp] at hjpRelNext
+                  · exact hjpRelNext
+                  · cases hjpRelNext with | cons _ _ _ _ _ _ _ _ _ _ _ _ _ hr => exact hr
+                exact jpCapturedAgree_frame hcapTail0 fun r hr =>
+                  hpres2 r (jpMapProtectedRegs_lt7 hrelTail r hr) (fun hm => (hprSpec r hm).2.2 hr)
+              have hagree2 : RegsAgree env' ((manyParamIds cjp.params).zip cjp.paramRegs ++ cjp.capturedMap) st2 :=
+                regsAgree_bind_many_and_cap hndP hbind hprLen hcapSelf2 hcapDisj hvals2
+              have hcapNext : JpCapturedAgree (if ijp.isLoop then cjp :: jpTail else jpTail)
+                  (if ijp.isLoop then ijp :: tailImp else tailImp) st2 := by
+                cases ijp.isLoop
+                · exact hcapTail2
+                · exact ⟨hcapSelf2, hcapTail2⟩
+              exact hJp st2 hpc2 (hfr2.trans hfr) (by omega) (hmem2.trans hmem) hagree2 hcapNext
     | ifCond cond lhs rhs thenB elseB =>
       simp only [checkQttLinearCode, Bool.and_eq_true] at hck
       obtain ⟨⟨⟨_, _⟩, hckT⟩, hckF⟩ := hck
@@ -1820,7 +1914,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
         obtain ⟨pre, rL, src⟩ := t
         simp only [hops] at hcomp
         let pcElse := pc + slotsLen pre + 1
-        cases heC : compileCode regMap jpMap pcElse elseB with
+        cases heC : compileCode regMap jpMap none pcElse elseB with
         | error _ => simp [pcElse, heC] at hcomp
         | ok elseInsns =>
           simp only [pcElse, heC] at hcomp
@@ -1829,7 +1923,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
           | ok off =>
             simp only [hoff] at hcomp
             let pcThen := pcElse + slotsLen elseInsns
-            cases htC : compileCode regMap jpMap pcThen thenB with
+            cases htC : compileCode regMap jpMap fall pcThen thenB with
             | error _ => simp only [pcElse, pcThen, htC] at hcomp; cases hcomp
             | ok thenInsns =>
               simp only [pcElse, pcThen, htC, pure, Except.pure, Except.ok.injEq] at hcomp
@@ -1861,7 +1955,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   have hce' : CodeAt prog pcElse elseInsns := by
                     simpa [pcElse, hslPJ, Nat.add_assoc] using hcodeElse
                   obtain ⟨kE, hkELe, hE⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
-                    pcElse elseB elseInsns res hckF hwf hjpRel heC hce' hev hno hnt
+                    pcElse elseB elseInsns res none hckF hwf hjpRel heC hce' hev hno hnt (FallOk.none_ _ _)
                   refine ⟨pre.length + 1 + kE, by steps_bound,
                     fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   refine ExecSteps.then_halt (hjcc st hsz hagree (hpc ▸ hcodePJ))
@@ -1878,7 +1972,8 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                       simp only [pcThen, pcElse, slotsLen_append, slotsLen_jccInsn]; omega]
                     exact hcodeThen
                   obtain ⟨kT, hkTLe, hT⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
-                    pcThen thenB thenInsns res hckT hwf hjpRel htC hct' hev hno hnt
+                    pcThen thenB thenInsns res fall hckT hwf hjpRel htC hct' hev hno hnt
+                      (FallOk.of_eq hfall (by simp only [pcThen, pcElse, slotsLen_append, slotsLen_jccInsn]; omega))
                   refine ⟨pre.length + 1 + kT, by steps_bound,
                     fun st hpc hfr hsz hmem hagree hcap => ?_⟩
                   refine ExecSteps.then_halt (hjcc st hsz hagree (hpc ▸ hcodePJ))
@@ -1897,7 +1992,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
       | ok sInsns =>
         simp only [hs] at hcomp
         let pc0 := pc + slotsLen sInsns
-        cases hdefC : compileCode regMap jpMap (pc0 + casesHeaderSlots arms) defArm with
+        cases hdefC : compileCode regMap jpMap none (pc0 + casesHeaderSlots arms) defArm with
         | error _ => simp only [pc0, hdefC] at hcomp; cases hcomp
         | ok defInsns =>
           simp only [pc0, hdefC] at hcomp
@@ -1934,7 +2029,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                   simp only [casesHeaderSlots, Nat.add_zero] at hpcDef
                   simp only [List.find?_nil] at heva
                   obtain ⟨kD, hkDLe, hD⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
-                    pcA defArm defInsns res hckDef hwf hjpRel (hpcDef ▸ hdefC) hca heva hno hnt
+                    pcA defArm defInsns res none hckDef hwf hjpRel (hpcDef ▸ hdefC) hca heva hno hnt (FallOk.none_ _ _)
                   exact ⟨kD, by simp only [casesHeaderSlots]; omega, fun st1 hpc1 hfr1 hsz1 hmem1 _ hagree1 hcap1 =>
                     hD st1 hpc1 hfr1 hsz1 hmem1 hagree1 hcap1⟩
                 | cons arm rest ihr =>
@@ -1952,7 +2047,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                     | ok off =>
                       simp only [hoff] at hac
                       let pcArm := pcAfterJcc + slotsLen restInsns
-                      cases harmC : compileCode regMap jpMap pcArm armCode with
+                      cases harmC : compileCode regMap jpMap none pcArm armCode with
                       | error _ => simp only [pcAfterJcc, pcArm, harmC] at hac; cases hac
                       | ok armInsns =>
                         simp only [pcAfterJcc, pcArm, harmC, pure, Except.pure, Except.ok.injEq] at hac
@@ -1970,7 +2065,7 @@ theorem compileCode_sound (prog : VerifiedProgram) :
                             simpa [pcArm, pcAfterJcc, slotsLen_append, slotsLen_emitCasesArmBranch,
                               Nat.add_assoc] using hcodeArm
                           obtain ⟨kArm, hkArmLe, hArm⟩ := ih manyVars liveTok jpSigs impEnv impJps mem regMap jpMap
-                            pcArm armCode armInsns res hcka.1 hwf hjpRel harmC hcaArm' heva hno hnt
+                            pcArm armCode armInsns res none hcka.1 hwf hjpRel harmC hcaArm' heva hno hnt (FallOk.none_ _ _)
                           refine ⟨kBr + kArm, by simp only [casesHeaderSlots]; omega, fun st1 hpc1 hfr1 hsz1 hmem1 hr8 hagree1 hcap1 => ?_⟩
                           refine ExecSteps.then_halt (hBr st1 hpc1 hsz1 hr8) fun st3 hP3 hsz3 hfr3 => ?_
                           obtain ⟨hpc3, hmem3, _, hoth3⟩ := hP3
@@ -2180,7 +2275,7 @@ theorem compileLcnfToSbpf_sound_outcome
     · simp [hlen, throw, throwThe, MonadExceptOf.throw] at hcomp
     · simp only [hlen, ↓reduceIte] at hcomp
       have hmLe6 : (manyParamIds prog.params).length ≤ 6 := by omega
-      cases hcBody : compileCode (initParamRegMapAux 1 (manyParamIds prog.params)) [] 0 prog.body with
+      cases hcBody : compileCode (initParamRegMapAux 1 (manyParamIds prog.params)) [] none 0 prog.body with
       | error _ => simp [hcBody] at hcomp
       | ok insns =>
         simp only [hcBody] at hcomp
@@ -2210,8 +2305,8 @@ theorem compileLcnfToSbpf_sound_outcome
                   initParamRegMapAux_wf 1 (manyParamIds prog.params) (by omega)
                 obtain ⟨steps, hstepsLe, hRun⟩ := compileCode_sound (buildVerifiedProgram insns)
                   fuel (manyParamIds prog.params) tokId [] impEnv [] mem0
-                  (initParamRegMapAux 1 (manyParamIds prog.params)) [] 0 prog.body insns res
-                  hck hwf0 .nil hcBody (CodeAt.of_build insns) heval hno hnt
+                  (initParamRegMapAux 1 (manyParamIds prog.params)) [] 0 prog.body insns res none
+                  hck hwf0 .nil hcBody (CodeAt.of_build insns) heval hno hnt (FallOk.none_ _ _)
                 refine ⟨steps, hstepsLe, fun sbpfFuel st0 hfuel hcu hpc hfr hsz hmem hargs => ?_⟩
                 have hagree0 : RegsAgree impEnv (initParamRegMapAux 1 (manyParamIds prog.params)) st0 :=
                   initImpFunEnvAux_agree_params prog.params argVals ImpEnv.empty 1 st0 impEnv

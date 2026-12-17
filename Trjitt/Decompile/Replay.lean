@@ -1,4 +1,4 @@
-import Trjitt.Decompile.TransferChecked
+import Trjitt.Decompile.Fee
 import Trjitt.Decompile.Checkpoints
 import Trjitt.MainnetInputs
 
@@ -43,6 +43,10 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
       let checked ← IO.ofExcept (plain c b sys 200000 10000)
       unless readU64LE checked.out.mem.input.data (dst (fields b)) == 250005 do
         throw (IO.userError "incorrect base credit")
+    else
+      let checked ← IO.ofExcept (withFee c b sys 200000 10000 0)
+      unless checked.fee == 2500 && readU64LE checked.result.out.mem.input.data (dst (fields b)) == 247505 do
+        throw (IO.userError "incorrect fee credit")
     let pc := if fees then 3681 else 39444
     let some part := c.graph.componentAt pc | throw (IO.userError "missing component")
     let fn ← if fees then IO.ofExcept (scan c) else pure part.fn
@@ -60,5 +64,20 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
       ref.mem.stack.data == out.mem.stack.data && ref.mem.heap.data == out.mem.heap.data &&
       ref.mem.input.data == out.mem.input.data do throw (IO.userError "component replay failed")
     IO.println s!"Loop {pc} → {y.vm.pc} used {x.left - y.left} steps, {200000 - out.cu} total CU"
+
+  for (amount, expected) in [(1, 1), (100, 1), (101, 2), (900001, 9000)] do
+    let b := exampleInput true true amount
+    let .ok proof := withFee c b solanaBuiltinSyscallHandler 200000 10000 0
+      | throw (IO.userError s!"fee path rejected amount {amount}")
+    let out := proof.result.out
+    unless proof.fee == expected && readU64LE out.mem.input.data proof.pos == expected &&
+        readU64LE out.mem.input.data (dst (fields b)) == 5 + amount - expected do
+      throw (IO.userError s!"incorrect rounded fee at {amount}")
+  let b := exampleInput true false
+  if (withFee c b solanaBuiltinSyscallHandler 200000 10000 1).toOption.isSome ||
+      (withFee c b solanaBuiltinSyscallHandler 200000 100 0).toOption.isSome ||
+      (plain c b solanaBuiltinSyscallHandler 200000 10000).toOption.isSome then
+    throw (IO.userError "expected epoch, short fuel and base layout rejection")
+  IO.println "Fee rounding, cap, withholding, epoch and layout checks passed"
 
 end Trjitt.Decompile.Token2022

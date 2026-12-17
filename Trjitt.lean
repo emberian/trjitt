@@ -52,6 +52,7 @@ import Trjitt.Lcnf.LinearCheck
 import Trjitt.Lcnf.LinearExec
 import Trjitt.Lcnf.LowerToSbpf
 import Trjitt.Lcnf.Elf
+import Trjitt.Compile.WethProgram
 import Trjitt.Lcnf.CicSound
 import Trjitt.Lcnf.ReflectDef
 import Trjitt.Emit.ConstDiv

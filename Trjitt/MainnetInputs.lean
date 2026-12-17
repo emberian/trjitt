@@ -23,7 +23,7 @@ structure ExecScenario where
   input  : ByteArray
   check? : Option (ByteArray → Except String String) := none
 
-def splTokenScenarios : Array ExecScenario :=
+def splTokenScenariosWithAuthority (authorityData : ByteArray) : Array ExecScenario :=
   let mint : SolanaAccountInput := {
     key := keyOf 0x11, owner := splTokenProgramId, lamports := 1000000000,
     data := Trjitt.Sbpf.zeroByteArray 82, isSigner := false, isWritable := true }
@@ -60,7 +60,7 @@ def splTokenScenarios : Array ExecScenario :=
   let dst : SolanaAccountInput := {
     key := keyOf 0x66, owner := splTokenProgramId, lamports := 2039280, data := tokenAcct mintKey (keyOf 0x77) 5 }
   let auth : SolanaAccountInput := {
-    key := authKey, owner := systemId, lamports := 1000000000, data := ByteArray.empty,
+    key := authKey, owner := systemId, lamports := 1000000000, data := authorityData,
     isSigner := true, isWritable := false }
   let (inXfer, _) := serializeSolanaInput splTokenProgramId #[src, dst, auth]
     (ByteArray.mk #[3] ++ u64le 250000)
@@ -70,6 +70,8 @@ def splTokenScenarios : Array ExecScenario :=
     { label := "empty-ix", input := inEmpty },
     { label := "Transfer", input := inXfer },
     { label := "MintTo", input := inMintTo }]
+
+def splTokenScenarios := splTokenScenariosWithAuthority ByteArray.empty
 
 def genericScenarios (programId : ByteArray) : Array ExecScenario :=
   let acc : SolanaAccountInput := {

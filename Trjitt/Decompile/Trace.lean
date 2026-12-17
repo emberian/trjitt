@@ -40,7 +40,7 @@ private def traceWords (image : LoadedElf) (prog : VerifiedProgram)
     | .halt code _ => throw (IO.userError s!"reference halt at {pc}: {repr code}")
   throw (IO.userError "trace exceeds CU budget")
 
-private def emitPath (elf b : ByteArray) (zeros : List Nat)
+private def emitPath (elf b : ByteArray)
     (ns fn : String) : IO Unit := do
   let .ok image := parseElf elf | throw (IO.userError "ELF relocation failed")
   unless image.version == .v0 do throw (IO.userError "expected v0")
@@ -50,7 +50,7 @@ private def emitPath (elf b : ByteArray) (zeros : List Nat)
   IO.println s!"import Trjitt.Decompile.Generate\n\nnamespace Trjitt.Decompile.{ns}\n"
   IO.println "set_option maxHeartbeats 3000000\nset_option maxRecDepth 32768"
   IO.println "set_option synthInstance.maxSize 2048\n"
-  IO.println s!"#decompile {fn} zero {zeros} from [\n{rows}\n]\n"
+  IO.println s!"#decompile {fn} from [\n{rows}\n]\n"
   IO.println s!"#trjitt_verify_axioms {fn}_returns\nend Trjitt.Decompile.{ns}"
 
 private def regression (elf b : ByteArray) : IO Unit := do
@@ -75,24 +75,36 @@ private def regression (elf b : ByteArray) : IO Unit := do
   let changed := elf.set! (c.image.textFileOff + 8 * 5184 + 2) 161
   let .error "relocated text does not match the certified path" := certify changed
     | throw (IO.userError "expected a code mismatch")
-  for other in #[b.set! 31360 7, b.set! 205 1, b.set! 21017 0, write64 b src 1,
-                 write64 b 31361 0, b.extract 0 31368] do
+  for n in [1, 7, 8, 9, 354, 355, 356, 4096] do
+    let some sc := (splTokenScenariosWithAuthority (zeroByteArray n)).find? (·.label == "Transfer")
+      | throw (IO.userError "missing layout scenario")
+    if n == 355 then
+      if transferGuard sc.input then throw (IO.userError "unexpected multisig match")
+      continue
+    let init := scenarioVm c.image c.prog sc.input 76
+    unless transferGuard sc.input && instruction sc.input == Layout.after authority n + 8 do
+      throw (IO.userError s!"unexpected layout at authority length {n}")
+    let .halt .ok st := runFuel c.prog solanaBuiltinSyscallHandler 76 init
+      | throw (IO.userError "variable layout did not return")
+    let result := transfer sc.input (init.getReg 10)
+    unless st.regs == result.regs && st.mem.input.data == result.data && st.cu == 0 do
+      throw (IO.userError s!"reference mismatch at authority length {n}")
+  let ix := instruction b
+  for other in #[b.set! ix 7, b.set! 205 1, b.set! (authority + 1) 0, write64 b src 1,
+                 write64 b (ix + 1) 0, b.extract 0 (ix + 8)] do
     if transferGuard other then throw (IO.userError "unexpected guard acceptance")
   IO.println s!"SPL Token v0, {c.prog.numSlots} slots, {c.image.relocCount} relocations"
   IO.println <| s!"Transfer passed, 76 CU, source {balance b src} → {balance decompiled.data src}, " ++
     s!"destination {balance b dst} → {balance decompiled.data dst}"
-  IO.println "Short fuel, short CU, code mismatch and six input exclusions passed"
+  IO.println "Variable authority layouts, short budgets, code and input exclusions passed"
 
 def main (args : List String) : IO Unit := do
   match args with
-  | "--emit" :: elfPath :: inputPath :: pcs =>
-    let zeros ← pcs.mapM fun s => match s.toNat? with
-      | some n => pure n
-      | none => throw (IO.userError s!"invalid PC {s}")
-    emitPath (← IO.FS.readBinFile elfPath) (← IO.FS.readBinFile inputPath) zeros "Example" "examplePath"
+  | ["--emit", elfPath, inputPath] =>
+    emitPath (← IO.FS.readBinFile elfPath) (← IO.FS.readBinFile inputPath) "Example" "examplePath"
   | [] | ["--emit"] =>
     let elf ← IO.FS.readBinFile "corpus/mainnet/spl_token.so"
     let some sc := splTokenScenarios.find? (·.label == "Transfer")
       | throw (IO.userError "missing Transfer scenario")
-    if args.isEmpty then regression elf sc.input else emitPath elf sc.input [4281] "SplToken" "transfer"
-  | _ => throw (IO.userError "usage: trjitt-decompile [--emit [ELF INPUT [ZERO_PC ...]]]")
+    if args.isEmpty then regression elf sc.input else emitPath elf sc.input "SplToken" "transfer"
+  | _ => throw (IO.userError "usage: trjitt-decompile [--emit [ELF INPUT]]")

@@ -777,6 +777,19 @@ structure LoadedElf where
   relocCount     : Nat := 0
   deriving Inhabited
 
+/-- The configuration the Solana runtime runs a loaded ELF with, as Agave's
+    program-runtime environment and Firedancer's `fd_vm_init` set it up while
+    `virtual_address_space_adjustments` is inactive (it is pending on mainnet):
+    `callx` targets are counted from the text section's own address (the
+    `.text` address in region 1; the start of region 1 for sBPF v3, whose
+    bytecode region holds only the text), and sBPF v0 stacks have a gap after
+    every 4096-byte frame (`enable_stack_frame_gaps`, frame pointer bump
+    8192). `AgaveConfig.forVersion` has neither: it is the configuration of a
+    bare text without an ELF. -/
+def AgaveConfig.forElf (img : LoadedElf) : AgaveConfig :=
+  { textVaddr := if img.version.lowerRodataVaddr then 0x100000000 else img.textVaddr
+    enableStackFrameGaps := img.version.stackFrameGaps }
+
 /-- Parse an sBPF ELF64 little-endian shared object (`.so`) supporting V0..V3,
     including full `.rel.dyn` / `.dynsym` / `.dynstr` / `PT_DYNAMIC` relocation support via
     `Trjitt.ElfReloc.loadRelocatedElf`. -/

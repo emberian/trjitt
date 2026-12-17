@@ -100,14 +100,17 @@ theorem transfer_frame {b : ByteArray} (sp : UInt64) {x y : UInt64} {frame : Vie
   exact fun j hj => write64_outside _ _ (fun hd => h.1 j hj (.inl hd))
 
 /-- Checked evidence about the code, independent of the account data. The bytes are
-compared after relocation, using the same strict verifier as the benchmark. -/
+compared after relocation, and the program is verified with the configuration the
+runtime runs this ELF with (`AgaveConfig.forElf`: the text address from the ELF and
+the v0 stack frame gaps), so `prog` is the program the runtime executes. -/
 structure Certificate (elf : ByteArray) where
   image : LoadedElf
   prog : VerifiedProgram
   loaded : parseElf elf = .ok image
   version : image.version = .v0
   start : image.entryPc = 225
-  verified : verifyProgram image.version image.text image.entryPc = .ok prog
+  verified : verifyProgramWithConfig image.version image.text image.entryPc
+    (AgaveConfig.forElf image) = .ok prog
   code : transferCode image.text
 
 def certify (elf : ByteArray) : Except String (Certificate elf) := do
@@ -117,7 +120,8 @@ def certify (elf : ByteArray) : Except String (Certificate elf) := do
     if hv : image.version = .v0 then
       if he : image.entryPc = 225 then
         if hc : transferCode image.text then
-          match hp : verifyProgram image.version image.text image.entryPc with
+          match hp : verifyProgramWithConfig image.version image.text image.entryPc
+              (AgaveConfig.forElf image) with
           | .ok p => return ⟨image, p, hl, hv, he, hp, hc⟩
           | .error _ => throw "sBPF verification failed"
         else throw "relocated text does not match the certified path"
@@ -133,7 +137,7 @@ theorem Certificate.run (c : Certificate elf) (h : transferGuard b) (sp : UInt64
       .halt .ok ((transfer b sp).vm f (cu - 76)) := by
   have hv := c.verified
   rw [c.version] at hv
-  obtain ⟨hd, he, cfg⟩ := decoded_strict hv
+  obtain ⟨hd, he, cfg⟩ := decoded_config _ hv
   rw [he, c.start]
   exact transfer_returns sp hd c.code h sys f cu fuel stack budget
 

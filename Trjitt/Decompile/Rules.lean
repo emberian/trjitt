@@ -24,23 +24,23 @@ def Snap.vm (s : Snap) (frame : VmState) (cu : Int64) : VmState :=
                mem := { frame.mem with input := ⟨base, s.data, true⟩ } }
 
 def StackBelow (f : VmState) : Prop :=
-  f.mem.stack.vaddr.toNat + f.mem.stack.data.size ≤ base.toNat
+  f.mem.stack.vaddr.toNat + 2 * f.mem.stack.data.size ≤ base.toNat
 
 def Edge (p : VerifiedProgram) (s t : Snap) : Prop :=
   ∀ (sys : SyscallHandler) (f : VmState) (cu : Int64), StackBelow f →
-    p.cfg.enableStackFrameGaps = false → 0 < cu →
+    0 < cu →
     stepInsn p sys (s.vm f cu) = .cont (t.vm f (cu - 1))
 
 def Path (p : VerifiedProgram) (s : Snap) (n : Nat) (t : Snap) : Prop :=
   ∀ (sys : SyscallHandler) (f : VmState) (cu : Int64) (fuel : Nat), StackBelow f →
-    p.cfg.enableStackFrameGaps = false → (n : Int) ≤ cu.toInt →
+    (n : Int) ≤ cu.toInt →
     runFuel p sys (fuel + n) (s.vm f cu) =
       runFuel p sys fuel (t.vm f (cu - Int64.ofInt n))
 
 variable {p : VerifiedProgram} {s t u : Snap} {n : Nat}
 
 theorem Path.done (p : VerifiedProgram) (s : Snap) : Path p s 0 s := by
-  intro sys f cu fuel _ _ _
+  intro sys f cu fuel _ _
   simp [show Int64.ofInt 0 = 0 from rfl]
 
 private theorem tick {cu : Int64} (h : ((n + 1 : Nat) : Int) ≤ cu.toInt) :
@@ -55,20 +55,20 @@ private theorem tick {cu : Int64} (h : ((n + 1 : Nat) : Int) ≤ cu.toInt) :
     rfl
 
 theorem Edge.cons (e : Edge p s t) (rest : Path p t n u) : Path p s (n + 1) u := by
-  intro sys f cu fuel hf cfg hc
+  intro sys f cu fuel hf hc
   obtain ⟨hp, hn, he⟩ := tick hc
-  rw [← Nat.add_assoc, runFuel, e sys f cu hf cfg hp, ← he]
-  exact rest sys f (cu - 1) fuel hf cfg hn
+  rw [← Nat.add_assoc, runFuel, e sys f cu hf hp, ← he]
+  exact rest sys f (cu - 1) fuel hf hn
 
 def Returns (p : VerifiedProgram) (s : Snap) (n : Nat) (t : Snap) : Prop :=
   ∀ (sys : SyscallHandler) (f : VmState) (cu : Int64) (fuel : Nat), StackBelow f →
-    p.cfg.enableStackFrameGaps = false → (n : Int) ≤ cu.toInt →
+    (n : Int) ≤ cu.toInt →
     runFuel p sys (fuel + n) (s.vm f cu) =
       .halt .ok (t.vm f (cu - Int64.ofInt n))
 
 theorem Path.exit (path : Path p s n t) (h : Fetch p t.pc .exit) :
     Returns p s (n + 1) t := by
-  intro sys f cu fuel hf cfg hc
+  intro sys f cu fuel hf hc
   have hn : (n : Int) ≤ cu.toInt := by omega
   have hlt := cu.toInt_lt
   have hpos : ¬cu - Int64.ofInt n ≤ 0 := by
@@ -78,7 +78,7 @@ theorem Path.exit (path : Path p s n t) (h : Fetch p t.pc .exit) :
     rw [Int64.le_iff_toInt_le, Int64.toInt_sub, hcast, Int.bmod_eq_of_le (by omega) (by omega)]
     change ¬_ ≤ (0 : Int)
     omega
-  rw [Nat.add_comm n, ← Nat.add_assoc, path sys f cu (fuel + 1) hf cfg hn, runFuel]
+  rw [Nat.add_comm n, ← Nat.add_assoc, path sys f cu (fuel + 1) hf hn, runFuel]
   simp only [stepInsn, Snap.vm, hpos, ↓reduceIte, Nat.not_le.mpr h.1, h.2]
   rw [Int64.sub_sub, Int.natCast_add, Int64.ofInt_add, Int64.add_comm]
   rfl
@@ -98,7 +98,7 @@ private theorem positive {cu : Int64} (h : 0 < cu) : ¬cu ≤ 0 :=
 
 local macro "fetch_step" h:ident : tactic =>
   `(tactic| (
-    intro sys f cu hf cfg hc
+    intro sys f cu hf hc
     have hcu := positive hc
     dsimp only [Snap.vm]
     rw [stepInsn, ite_eq_right hcu, ite_eq_right (Nat.not_le.mpr $h.1), $h.2]
@@ -137,6 +137,18 @@ theorem branchR (h : Fetch p s.pc (.jcc64Reg c d r off))
   rw [hb]
   rfl
 
+theorem neutralI (h : Fetch p s.pc (.jcc64Imm c d off imm))
+    (same : jumpTargetPc s.pc off = s.pc + 1) :
+    Edge p s { s with pc := s.pc + 1 } := by
+  have e := branchI (s := s) h rfl
+  simpa only [Snap.jump, same, ite_self] using e
+
+theorem neutralR (h : Fetch p s.pc (.jcc64Reg c d r off))
+    (same : jumpTargetPc s.pc off = s.pc + 1) :
+    Edge p s { s with pc := s.pc + 1 } := by
+  have e := branchR (s := s) h rfl
+  simpa only [Snap.jump, same, ite_self] using e
+
 def readInput (b : ByteArray) (w : MemWidth) (i : Nat) : UInt64 :=
   match w with
   | .b1 => (b.get! i).toUInt64
@@ -165,16 +177,60 @@ private theorem translate {f : VmState} (hf : StackBelow f)
   · dsimp only [MemRegion.offsetOf]
     rw [ite_eq_left ha, uint64_sub_toNat_of_le ha, he, Nat.add_sub_cancel_left, ite_eq_left fit]
 
+private theorem beyondStack {f : VmState} (hf : StackBelow f)
+    (cfg : AgaveConfig) (bound : base.toNat + i < UInt64.size)
+    (plain : f.mem.stack.offsetOf (base + UInt64.ofNat i) w.bytes = none) :
+    f.mem.stack.offsetOfGapped cfg.stackFrameSize (base + UInt64.ofNat i) w.bytes = none ∧
+    f.mem.stack.isStackGapFault cfg (base + UInt64.ofNat i) w.bytes = false := by
+  let a := base + UInt64.ofNat i
+  let r := f.mem.stack
+  let d := (a - r.vaddr).toNat
+  let k := cfg.stackFrameSize
+  have ha : r.vaddr ≤ a := by
+    rw [UInt64.le_iff_toNat_le]
+    unfold a r
+    rw [uint64_add_toNat_of_lt _ _ bound]
+    unfold StackBelow at hf
+    omega
+  have hd : 2 * r.data.size ≤ d := by
+    unfold d
+    rw [uint64_sub_toNat_of_le ha]
+    unfold a r
+    rw [uint64_add_toNat_of_lt _ _ bound]
+    unfold StackBelow at hf
+    omega
+  change r.offsetOfGapped k a w.bytes = none ∧ r.isStackGapFault cfg a w.bytes = false
+  constructor
+  · dsimp only [MemRegion.offsetOfGapped]
+    split
+    · exact plain
+    split
+    · rfl
+    rename_i he
+    have even : d / k % 2 = 0 := by
+      have : ¬d / k % 2 = 1 := fun h => he (by rw [Bool.or_eq_true]; exact .inl (beq_iff_eq.mpr h))
+      omega
+    have heq : d / k = 2 * (d / k / 2) := by omega
+    have hmul := Nat.div_add_mod d k
+    rw [heq, Nat.mul_left_comm, Nat.mul_comm k] at hmul
+    have := (memWidth_bytes_pos w).1
+    exact ite_eq_right (by change ¬(d / k / 2 * k + d % k + w.bytes.toNat ≤ r.data.size); omega)
+  · unfold MemRegion.isStackGapFault
+    split
+    · rfl
+    exact ite_eq_right (Nat.not_lt.mpr hd)
+
 theorem load (h : Fetch p s.pc (.ldx w d r off))
     (ha : addr s r off = base + UInt64.ofNat i) (bound : base.toNat + i < UInt64.size)
     (fit : i + w.bytes.toNat ≤ s.data.size) :
     Edge p s (s.put d (readInput s.data w i)) := by
-  intro sys f cu hf cfg hc
+  intro sys f cu hf hc
   obtain ⟨hs, hi⟩ := translate hf bound fit
+  obtain ⟨hg, hn⟩ := beyondStack hf p.cfg bound hs
   have hl : (s.vm f cu).mem.loadWithCfg p.cfg w (addr s r off) = some (readInput s.data w i) := by
-    simp only [GuestMem.loadWithCfg, cfg, Bool.not_false, ↓reduceIte, GuestMem.load,
-      Snap.vm, ha, hs, hi]
-    cases w <;> rfl
+    cases cfg : p.cfg.enableStackFrameGaps <;>
+      simp only [GuestMem.loadWithCfg, cfg, Bool.not_false, Bool.not_true, Bool.false_eq_true,
+        ↓reduceIte, GuestMem.load, Snap.vm, ha, hs, hg, hn, hi] <;> cases w <;> rfl
   have hcu := positive hc
   dsimp only [Snap.vm] at hl ⊢
   rw [stepInsn, ite_eq_right hcu, ite_eq_right (Nat.not_le.mpr h.1), h.2]
@@ -187,13 +243,15 @@ theorem store (h : Fetch p s.pc (.stx w d r off))
     (ha : addr s d off = base + UInt64.ofNat i) (bound : base.toNat + i < UInt64.size)
     (fit : i + w.bytes.toNat ≤ s.data.size) :
     Edge p s { s with pc := s.pc + 1, data := writeBytesLE s.data i w (s.get r) } := by
-  intro sys f cu hf cfg hc
+  intro sys f cu hf hc
   obtain ⟨hs, hi⟩ := translate hf bound fit
+  obtain ⟨hg, hn⟩ := beyondStack hf p.cfg bound hs
   let m := (s.vm f cu).mem
   have hl : m.storeWithCfg p.cfg w (addr s d off) (s.get r) =
       some { m with input := ⟨base, writeBytesLE s.data i w (s.get r), true⟩ } := by
-    simp only [GuestMem.storeWithCfg, cfg, Bool.not_false, ↓reduceIte, GuestMem.store,
-      m, Snap.vm, ha, hs, hi]
+    cases cfg : p.cfg.enableStackFrameGaps <;>
+      simp only [GuestMem.storeWithCfg, cfg, Bool.not_false, Bool.not_true, Bool.false_eq_true,
+        ↓reduceIte, GuestMem.store, m, Snap.vm, ha, hs, hg, hn, hi]
   have hcu := positive hc
   dsimp only [m, Snap.vm] at hl ⊢
   rw [stepInsn, ite_eq_right hcu, ite_eq_right (Nat.not_le.mpr h.1), h.2]

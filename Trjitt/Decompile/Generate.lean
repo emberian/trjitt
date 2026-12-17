@@ -145,6 +145,7 @@ elab "#decompile " name:ident " from "
       let ptr := match insn with
         | .ldx _ _ r _ | .stx _ r .. => regs[r.toNat]!
         | _ => unreachable!
+      if ptr.raw == (← `(sp)).raw then throwError "stack access at {pc} needs the component compiler"
       let fixed := ptr.raw == (← `(base)).raw
       let mut pos := lit i
       let mut ha ← `(rfl)
@@ -197,12 +198,17 @@ elab "#decompile " name:ident " from "
         | _ => unreachable!
       let cond ← test c regs[d.toNat]! y
       unless next == pc + 1 || next == jumpTargetPc pc off do throwError "invalid branch at {pc}"
-      let taken ← if next == jumpTargetPc pc off then `(true) else `(false)
-      let proof ← project (← `(hg)) guards.size
-      guards := guards.push (← `($cond = $taken))
-      match insn with
-      | .jcc64Imm .. => edge ← `(branchI (s := $s) (taken := $taken) $fetch $proof)
-      | _ => edge ← `(branchR (s := $s) (taken := $taken) $fetch $proof)
+      if pc + 1 == jumpTargetPc pc off then
+        match insn with
+        | .jcc64Imm .. => edge ← `(neutralI (s := $s) $fetch rfl)
+        | _ => edge ← `(neutralR (s := $s) $fetch rfl)
+      else
+        let taken ← if next == jumpTargetPc pc off then `(true) else `(false)
+        let proof ← project (← `(hg)) guards.size
+        guards := guards.push (← `($cond = $taken))
+        match insn with
+        | .jcc64Imm .. => edge ← `(branchI (s := $s) (taken := $taken) $fetch $proof)
+        | _ => edge ← `(branchR (s := $s) (taken := $taken) $fetch $proof)
     | _ => throwError "unsupported instruction at {pc}: {repr insn}"
     if last then throwError "expected a final exit"
     unless insn.isBlockTerminator || pc + 1 == next do throwError "invalid successor of {pc}"

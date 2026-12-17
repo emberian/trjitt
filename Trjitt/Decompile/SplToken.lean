@@ -135,7 +135,15 @@ theorem Certificate.run (c : Certificate elf) (h : transferGuard b) (sp : UInt64
   rw [c.version] at hv
   obtain ⟨hd, he, cfg⟩ := decoded_strict hv
   rw [he, c.start]
-  exact transfer_returns sp hd c.code h sys f cu fuel stack (by rw [cfg]; rfl) budget
+  exact transfer_returns sp hd c.code h sys f cu fuel stack budget
+
+theorem Certificate.runWithConfig (c : Certificate elf) (h : transferGuard b)
+    (sp : UInt64) (cfg : AgaveConfig) (p : VerifiedProgram)
+    (hv : verifyProgramWithConfig .v0 c.image.text c.image.entryPc cfg = .ok p) :
+    Returns p (entry p.entryPc b sp) 76 (transfer b sp) := by
+  obtain ⟨hd, he, _⟩ := decoded_config cfg hv
+  rw [he, c.start]
+  exact transfer_returns sp hd c.code h
 
 /-- The balance theorem and byte frame at the reference machine boundary. -/
 theorem Certificate.effects (c : Certificate elf) (h : transferGuard b) (sp : UInt64)
@@ -145,14 +153,17 @@ theorem Certificate.effects (c : Certificate elf) (h : transferGuard b) (sp : UI
       out.getReg 0 = 0 ∧ out.cu = cu - 76 ∧
       out.mem = { f.mem with input := ⟨base, (transfer b sp).data, true⟩ } ∧
       Conserves b out.mem.input.data ∧
+      (∀ x y frame, (accounts x y frame).holds b →
+        (accounts (x - amount b) (y + amount b) frame).holds out.mem.input.data) ∧
       ∀ j, ¬within64 src j → ¬within64 dst j → out.mem.input.data.get! j = b.get! j :=
   ⟨_, c.run h sp sys f cu fuel stack budget, rfl, rfl, rfl, transfer_conserves sp h fit,
-    transfer_untouched b sp⟩
+    fun _ _ _ => transfer_frame sp, transfer_untouched b sp⟩
 
 #trjitt_verify_axioms certify
 #trjitt_verify_axioms transfer_supply
 #trjitt_verify_axioms transfer_frame
 #trjitt_verify_axioms transfer_conserves
 #trjitt_verify_axioms Certificate.run
+#trjitt_verify_axioms Certificate.runWithConfig
 #trjitt_verify_axioms Certificate.effects
 end Trjitt.Decompile.SplToken

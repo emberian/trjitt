@@ -1,0 +1,415 @@
+import Trjitt.Decompile.Rules
+import Trjitt.SvmSyscalls
+
+/-!
+# A reflective symbolic executor for sBPF paths
+
+Registers and memory contents are expressions over the serialized input
+bytes and free parameters. Program counters, call frames and every address
+the program touches stay concrete. A branch whose condition does not fold
+to a constant follows a hint and records the condition it assumed.
+
+The executor is an ordinary total function. `SymSound` proves once, for
+every program, that a successful run commutes with `Sbpf.stepInsn` under
+the recorded conditions. A particular run is then checked by kernel
+reduction, so no per-instruction proof term is generated.
+-/
+
+namespace Trjitt.Decompile.Sym
+open Sbpf SvmSyscalls
+
+/-- Symbolic 64-bit values. `byte j` and `rd w o` read the initial input. -/
+inductive E where
+  | k (v : UInt64)
+  | var (i : Nat)
+  | byte (j : Nat)
+  | bsel (i : Nat) (v : E)
+  | cat (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E)
+  | alu (w32 imm : Bool) (op : AluOp) (a b : E)
+  | endian (kind : EndianKind) (a : E)
+  | rd (w : MemWidth) (o : Nat)
+  deriving Repr, DecidableEq, Inhabited
+
+structure Env where
+  ver : Version
+  input : ByteArray
+  vars : List UInt64 := []
+
+def window (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) : ByteArray :=
+  ⟨#[b0, b1, b2, b3, b4, b5, b6, b7]⟩
+
+def evalAlu (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : UInt64) : Option UInt64 :=
+  if w32 then evalAlu32 ver op imm a b else evalAlu64 ver op imm a b
+
+def E.eval (ρ : Env) : E → UInt64
+  | .k v => v
+  | .var i => ρ.vars.getD i 0
+  | .byte j => (ρ.input.get! j).toUInt64
+  | .bsel i v => (v.eval ρ >>> (8 * i).toUInt64) &&& 255
+  | .cat w b0 b1 b2 b3 b4 b5 b6 b7 =>
+    readInput (window (b0.eval ρ).toUInt8 (b1.eval ρ).toUInt8 (b2.eval ρ).toUInt8
+      (b3.eval ρ).toUInt8 (b4.eval ρ).toUInt8 (b5.eval ρ).toUInt8 (b6.eval ρ).toUInt8
+      (b7.eval ρ).toUInt8) w 0
+  | .alu w32 imm op a b => (evalAlu ρ.ver w32 imm op (a.eval ρ) (b.eval ρ)).getD 0
+  | .endian kind a => evalEndian kind (a.eval ρ)
+  | .rd w o => readInput ρ.input w o
+
+/-! ## Simplifying constructors (each preserves `eval`, see `SymSound`) -/
+
+def mkBsel (i : Nat) (v : E) : E :=
+  match v with
+  | .k c => .k ((c >>> (8 * i).toUInt64) &&& 255)
+  | .rd w o => if i < w.bytes.toNat then .byte (o + i) else .bsel i v
+  | .byte _ => if i = 0 then v else .bsel i v
+  | .bsel _ _ => if i = 0 then v else .bsel i v
+  | _ => .bsel i v
+
+def widthMask : MemWidth → UInt64
+  | .b1 => 0xFF
+  | .b2 => 0xFFFF
+  | .b4 => 0xFFFFFFFF
+  | .b8 => 0xFFFFFFFFFFFFFFFF
+
+/-- Little-endian reassembly. Constant windows fold, consecutive input
+bytes become one input read, and the bytes of one value become that value. -/
+def mkCat (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E) : E :=
+  let n := w.bytes.toNat
+  let z := E.k 0
+  let c1 := if 1 < n then b1 else z
+  let c2 := if 2 < n then b2 else z
+  let c3 := if 3 < n then b3 else z
+  let c4 := if 4 < n then b4 else z
+  let c5 := if 5 < n then b5 else z
+  let c6 := if 6 < n then b6 else z
+  let c7 := if 7 < n then b7 else z
+  match b0, c1, c2, c3, c4, c5, c6, c7 with
+  | .k x0, .k x1, .k x2, .k x3, .k x4, .k x5, .k x6, .k x7 =>
+    .k (readInput (window x0.toUInt8 x1.toUInt8 x2.toUInt8 x3.toUInt8 x4.toUInt8 x5.toUInt8
+      x6.toUInt8 x7.toUInt8) w 0)
+  | .byte o, _, _, _, _, _, _, _ =>
+    if (1 < n → c1 = .byte (o + 1)) ∧ (2 < n → c2 = .byte (o + 2)) ∧ (3 < n → c3 = .byte (o + 3)) ∧
+       (4 < n → c4 = .byte (o + 4)) ∧ (5 < n → c5 = .byte (o + 5)) ∧ (6 < n → c6 = .byte (o + 6)) ∧
+       (7 < n → c7 = .byte (o + 7)) then .rd w o
+    else .cat w b0 c1 c2 c3 c4 c5 c6 c7
+  | .bsel 0 v, _, _, _, _, _, _, _ =>
+    if (1 < n → c1 = .bsel 1 v) ∧ (2 < n → c2 = .bsel 2 v) ∧ (3 < n → c3 = .bsel 3 v) ∧
+       (4 < n → c4 = .bsel 4 v) ∧ (5 < n → c5 = .bsel 5 v) ∧ (6 < n → c6 = .bsel 6 v) ∧
+       (7 < n → c7 = .bsel 7 v) then
+      (if w = .b8 then v else .alu false false .and v (.k (widthMask w)))
+    else .cat w b0 c1 c2 c3 c4 c5 c6 c7
+  | _, _, _, _, _, _, _, _ => .cat w b0 c1 c2 c3 c4 c5 c6 c7
+
+/-- Operations that return `some` for every pair of arguments. -/
+def totalOp (w32 : Bool) (op : AluOp) : Bool :=
+  match op with
+  | .add | .sub | .mul | .or | .and | .lsh | .rsh | .neg | .xor | .mov | .arsh => true
+  | .uhmul | .shmul | .hor64 => !w32
+  | _ => false
+
+def mkAlu (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : E) : Except String E :=
+  match a, b with
+  | .k x, .k y =>
+    match evalAlu ver w32 imm op x y with
+    | some v => .ok (.k v)
+    | none => .error "division fault on constants"
+  | _, _ =>
+    if !w32 && op == .mov then .ok b
+    else if totalOp w32 op then .ok (.alu w32 imm op a b)
+    else
+      match b with
+      | .k y =>
+        if (!w32 && (op == .div || op == .mod) &&
+              (if imm && ver.enablePqr then zext32 y else y) != 0) ||
+           (w32 && (op == .div || op == .mod) && y.toUInt32 != 0) then
+          .ok (.alu w32 imm op a b)
+        else .error "partial operation"
+      | _ => .error "partial operation on symbolic divisor"
+
+def mkEndian (kind : EndianKind) (a : E) : E :=
+  match a with
+  | .k x => .k (evalEndian kind x)
+  | _ => .endian kind a
+
+/-! ## Memory -/
+
+/-- Writes, newest first: offset, width and value. -/
+abbrev Log := List (Nat × MemWidth × E)
+
+def Log.byteAt : Log → Nat → Option E
+  | [], _ => none
+  | (o, w, v) :: l, j => if o ≤ j ∧ j < o + w.bytes.toNat then some (mkBsel (j - o) v) else Log.byteAt l j
+
+def apply (ρ : Env) : Log → ByteArray → ByteArray
+  | [], d => d
+  | (o, w, v) :: l, d => writeBytesLE (apply ρ l d) o w (v.eval ρ)
+
+def lookup (l : List (Nat × UInt8)) (j : Nat) : Option UInt8 :=
+  match l with
+  | [] => none
+  | (i, v) :: rest => if i = j then some v else lookup rest j
+
+inductive Rgn where
+  | stack | input | heap | rodata
+  deriving Repr, DecidableEq
+
+/-- Instruction slots in contiguous runs: start PC and the `insns` entries. -/
+abbrev Code := List (Nat × Array (Option Insn))
+
+def Code.fetch : Code → Nat → Option Insn
+  | [], _ => none
+  | (s, a) :: rest, pc => if s ≤ pc ∧ pc < s + a.size then a[pc - s]!.join else Code.fetch rest pc
+
+structure Shape where
+  vaddr : UInt64
+  size : Nat
+  deriving Repr, DecidableEq
+
+def Shape.offsetOf (r : Shape) (vaddr len : UInt64) : Option Nat :=
+  if vaddr ≥ r.vaddr then
+    let off := vaddr - r.vaddr
+    if off.toNat + len.toNat ≤ r.size then some off.toNat else none
+  else none
+
+/-- Everything fixed for a run: the program fragment, region shapes, the
+known input bytes the precondition fixes, and known read-only bytes. -/
+structure Ctx where
+  ver : Version
+  cfg : AgaveConfig
+  code : Code
+  stack : Shape
+  heap : Shape
+  input : Shape
+  rodata : Shape
+  known : List (Nat × UInt8)
+  ro : List (Nat × UInt8)
+
+structure Frame where
+  r6 : E
+  r7 : E
+  r8 : E
+  r9 : E
+  r10 : E
+  ret : Nat
+  deriving Repr, DecidableEq, Inhabited
+
+structure St where
+  pc : Nat
+  regs : Array E
+  frames : Array Frame
+  stack : Log
+  heap : Log
+  input : Log
+  used : Nat
+  steps : Nat
+  deriving Repr, DecidableEq, Inhabited
+
+/-- Conditions assumed by the run. -/
+inductive Cond where
+  | jcc (w32 : Bool) (c : JmpCond) (a b : E) (taken : Bool)
+  deriving Repr, DecidableEq
+
+def evalJcc (w32 : Bool) (c : JmpCond) (a b : UInt64) : Bool :=
+  if w32 then evalJcc32 c a b else evalJcc64 c a b
+
+def Cond.holds (ρ : Env) : Cond → Prop
+  | .jcc w32 c a b t => evalJcc w32 c (a.eval ρ) (b.eval ρ) = t
+
+def St.byte (cx : Ctx) (σ : St) : Rgn → Nat → Except String E
+  | .stack, j => .ok ((Log.byteAt σ.stack j).getD (.k 0))
+  | .heap, j => .ok ((Log.byteAt σ.heap j).getD (.k 0))
+  | .input, j =>
+    match Log.byteAt σ.input j with
+    | some e => .ok e
+    | none =>
+      match lookup cx.known j with
+      | some v => .ok (.k v.toUInt64)
+      | none => .ok (.byte j)
+  | .rodata, j =>
+    match lookup cx.ro j with
+    | some v => .ok (.k v.toUInt64)
+    | none => .error s!"unknown read-only byte {j}"
+
+def St.load (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) : Except String E := do
+  let n := w.bytes.toNat
+  let get := fun (i : Nat) => if i < n then σ.byte cx r (o + i) else .ok (.k 0)
+  return mkCat w (← get 0) (← get 1) (← get 2) (← get 3) (← get 4) (← get 5) (← get 6) (← get 7)
+
+/-- Region dispatch for reads, in the reference priority order. -/
+def readRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
+  match cx.stack.offsetOf a len with
+  | some o => some (.stack, o)
+  | none =>
+    match cx.input.offsetOf a len with
+    | some o => some (.input, o)
+    | none =>
+      match cx.heap.offsetOf a len with
+      | some o => some (.heap, o)
+      | none =>
+        match cx.rodata.offsetOf a len with
+        | some o => some (.rodata, o)
+        | none => none
+
+def writeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
+  match cx.stack.offsetOf a len with
+  | some o => some (.stack, o)
+  | none =>
+    match cx.input.offsetOf a len with
+    | some o => some (.input, o)
+    | none =>
+      match cx.heap.offsetOf a len with
+      | some o => some (.heap, o)
+      | none => none
+
+def St.write (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) : St :=
+  match r with
+  | .stack => { σ with stack := (o, w, v) :: σ.stack }
+  | .heap => { σ with heap := (o, w, v) :: σ.heap }
+  | .input => { σ with input := (o, w, v) :: σ.input }
+  | .rodata => σ
+
+def St.reg (σ : St) (r : Reg) : E := σ.regs[r.toNat]!
+
+def St.put (σ : St) (r : Reg) (v : E) : St := { σ with regs := σ.regs.set! r.toNat v }
+
+def offU (off : Int16) : UInt64 := Int64.toUInt64 (Int64.ofInt off.toInt)
+
+/-- Read `n` bytes from the pre-state, then write them as single-byte stores. -/
+def copyBytes (cx : Ctx) (src : St) (sr : Rgn) (so : Nat) (dr : Rgn) (dO : Nat) :
+    Nat → St → Except String St
+  | 0, σ => .ok σ
+  | n + 1, σ => do
+    let σ ← copyBytes cx src sr so dr dO n σ
+    let e ← src.byte cx sr (so + n)
+    return σ.write dr (dO + n) .b1 e
+
+def logCost (len : UInt64) : UInt64 := if len ≥ 100 then len else 100
+
+def knownBytes (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) : Nat → Except String (List UInt8)
+  | 0 => .ok []
+  | n + 1 => do
+    let rest ← knownBytes cx σ r o n
+    match ← σ.byte cx r (o + n) with
+    | .k v => return rest ++ [v.toUInt8]
+    | _ => throw "symbolic log byte"
+
+inductive Out where
+  | next (σ : St)
+  | exit (σ : St)
+  deriving Repr, DecidableEq
+
+def regOk (r : Reg) : Bool := r.toNat < 11
+
+/-- One instruction. Fails when the run would leave the supported fragment. -/
+def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
+    Except String (Out × List Bool × List Cond) := do
+  let some i := cx.code.fetch σ.pc | throw s!"no certified instruction at {σ.pc}"
+  let σ1 := { σ with used := σ.used + 1, steps := σ.steps + 1 }
+  let next (t : St) : Except String (Out × List Bool × List Cond) :=
+    .ok (.next { t with pc := σ.pc + i.slots }, hints, [])
+  let branch (w32 : Bool) (c : JmpCond) (a b : E) (off : Int16) :
+      Except String (Out × List Bool × List Cond) :=
+    let target (t : Bool) := { σ1 with pc := if t then jumpTargetPc σ.pc off else σ.pc + 1 }
+    match a, b with
+    | .k x, .k y => .ok (.next (target (evalJcc w32 c x y)), hints, [])
+    | _, _ =>
+      match hints with
+      | t :: rest => .ok (.next (target t), rest, [.jcc w32 c a b t])
+      | [] =>
+        match oracle with
+        | some ρ =>
+          let t := evalJcc w32 c (a.eval ρ) (b.eval ρ)
+          .ok (.next (target t), [], [.jcc w32 c a b t])
+        | none => .error s!"missing hint at {σ.pc}"
+  match i with
+  | .alu64Imm op d imm =>
+    unless regOk d do throw "register"
+    next (σ1.put d (← mkAlu cx.ver false true op (σ.reg d) (.k (sext32To64 imm))))
+  | .alu64Reg op d s =>
+    unless regOk d && regOk s do throw "register"
+    next (σ1.put d (← mkAlu cx.ver false false op (σ.reg d) (σ.reg s)))
+  | .alu32Imm op d imm =>
+    unless regOk d do throw "register"
+    next (σ1.put d (← mkAlu cx.ver true true op (σ.reg d) (.k (sext32To64 imm))))
+  | .alu32Reg op d s =>
+    unless regOk d && regOk s do throw "register"
+    next (σ1.put d (← mkAlu cx.ver true false op (σ.reg d) (σ.reg s)))
+  | .endian kind d =>
+    unless regOk d do throw "register"
+    next (σ1.put d (mkEndian kind (σ.reg d)))
+  | .lddw d imm =>
+    unless regOk d do throw "register"
+    next (σ1.put d (.k imm))
+  | .ldx w d s off =>
+    unless regOk d && regOk s do throw "register"
+    let .k base := σ.reg s | throw s!"symbolic load address at {σ.pc}"
+    let some (r, o) := readRegion cx (base + offU off) w.bytes | throw s!"load fault at {σ.pc}"
+    next (σ1.put d (← σ.load cx r o w))
+  | .stx w d s off =>
+    unless regOk d && regOk s do throw "register"
+    let .k base := σ.reg d | throw s!"symbolic store address at {σ.pc}"
+    let some (r, o) := writeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
+    next (σ1.write r o w (σ.reg s))
+  | .stImm w d off imm =>
+    unless regOk d do throw "register"
+    let .k base := σ.reg d | throw s!"symbolic store address at {σ.pc}"
+    let some (r, o) := writeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
+    next (σ1.write r o w (.k (sext32To64 imm)))
+  | .ja off => .ok (.next { σ1 with pc := jumpTargetPc σ.pc off }, hints, [])
+  | .jcc64Imm c d off imm =>
+    unless regOk d do throw "register"
+    branch false c (σ.reg d) (.k (sext32To64 imm)) off
+  | .jcc64Reg c d s off =>
+    unless regOk d && regOk s do throw "register"
+    branch false c (σ.reg d) (σ.reg s) off
+  | .jcc32Imm c d off imm =>
+    unless regOk d do throw "register"
+    branch true c (σ.reg d) (.k (sext32To64 imm)) off
+  | .jcc32Reg c d s off =>
+    unless regOk d && regOk s do throw "register"
+    branch true c (σ.reg d) (σ.reg s) off
+  | .callImm tgt =>
+    let some _ := cx.code.fetch tgt | throw s!"uncertified call target {tgt}"
+    unless σ.frames.size + 1 < cx.cfg.maxCallDepth do throw "call depth"
+    let fr : Frame := ⟨σ.reg 6, σ.reg 7, σ.reg 8, σ.reg 9, σ.reg 10, σ.pc + 1⟩
+    let r10 ← mkAlu cx.ver false false .add (σ.reg 10) (.k (callFrameBump cx.ver cx.cfg))
+    .ok (.next { σ1.put 10 r10 with frames := σ.frames.push fr, pc := tgt }, hints, [])
+  | .callSyscall h =>
+    if h = SYS_SOL_MEMCPY then
+      let .k dst := σ.reg 1 | throw "symbolic memcpy destination"
+      let .k src := σ.reg 2 | throw "symbolic memcpy source"
+      let .k len := σ.reg 3 | throw "symbolic memcpy length"
+      let σ2 := { σ1 with used := σ1.used + (memOpCuCost len).toNat }
+      if len = 0 then next (σ2.put 0 (.k 0)) else
+      if absDiffU64 dst src < len then throw "overlapping memcpy" else
+      let some (sr, so) := readRegion cx src len | throw "memcpy source fault"
+      let some (dr, dO) := writeRegion cx dst len | throw "memcpy destination fault"
+      let σ3 ← copyBytes cx σ sr so dr dO len.toNat σ2
+      next (σ3.put 0 (.k 0))
+    else if h = SYS_SOL_LOG then
+      let .k ptr := σ.reg 1 | throw "symbolic log pointer"
+      let .k len := σ.reg 2 | throw "symbolic log length"
+      let some (r, o) := readRegion cx ptr len | throw "log fault"
+      let bytes ← knownBytes cx σ r o len.toNat
+      unless len ≠ 0 && isValidUtf8Slice ⟨bytes.toArray⟩ 0 len.toNat do throw "invalid log"
+      next ({ σ1 with used := σ1.used + (logCost len).toNat }.put 0 (.k 0))
+    else throw s!"unsupported syscall {h}"
+  | .callReg _ => throw "indirect call"
+  | .exit =>
+    match σ.frames.back? with
+    | none => .ok (.exit σ1, hints, [])
+    | some fr =>
+      let t := ((((σ1.put 6 fr.r6).put 7 fr.r7).put 8 fr.r8).put 9 fr.r9).put 10 fr.r10
+      .ok (.next { t with frames := σ.frames.pop, pc := fr.ret }, hints, [])
+
+/-- Run until `stop` holds at an instruction boundary, or the outermost exit. -/
+def run (cx : Ctx) (oracle : Option Env) (stop : Nat → Bool) :
+    Nat → St → List Bool → List Cond → Except String (Out × List Bool × List Cond)
+  | 0, _, _, _ => .error "symbolic fuel exhausted"
+  | n + 1, σ, hints, conds =>
+    if stop σ.pc then .ok (.next σ, hints, conds) else
+    match step cx oracle σ hints with
+    | .error e => .error e
+    | .ok (.exit t, h, c) => .ok (.exit t, h, c ++ conds)
+    | .ok (.next t, h, c) => run cx oracle stop n t h (c ++ conds)
+
+end Trjitt.Decompile.Sym

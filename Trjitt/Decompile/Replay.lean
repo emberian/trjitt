@@ -1,4 +1,5 @@
 import Trjitt.Decompile.Fee
+import Trjitt.Decompile.Hook
 import Trjitt.Decompile.Checkpoints
 import Trjitt.MainnetInputs
 
@@ -13,25 +14,45 @@ def programId : ByteArray := ByteArray.mk #[
 private def le (x : UInt64) :=
   ByteArray.mk ((List.range 8).toArray.map fun i => (x >>> (8*i).toUInt64).toUInt8)
 
-def exampleInput (fee skip : Bool) (amount : UInt64 := 250000) : ByteArray :=
+def exampleInput (fee skip : Bool) (amount : UInt64 := 250000)
+    (hook : Bool := false) : ByteArray :=
   let z := Sbpf.zeroByteArray
   let mint := keyOf 17
   let auth := keyOf 34
   let feeCfg := le 0 ++ le 9000 ++ ByteArray.mk #[100,0]
   let mintData := z 36 ++ le 1000000 ++ ByteArray.mk #[6,1] ++ z 36
-  let mintData := if fee then
+  let mintData := if hook then
+    mintData ++ z 83 ++ ByteArray.mk #[1,14,0,64,0] ++ z 32 ++ keyOf 0xab
+    else if fee then
     mintData ++ z 83 ++ ByteArray.mk #[1,1,0,108,0] ++ z 72 ++ feeCfg ++ feeCfg else mintData
   let token (owner : ByteArray) (value : UInt64) (extra : Bool) :=
     let plain := mint ++ owner ++ le value ++ z 36 ++ ByteArray.mk #[1] ++ z 56
     -- ImmutableOwner is an empty TLV before the destination fee record.
     let header := if extra then ByteArray.mk #[2,7,0,0,0] else ByteArray.mk #[2]
-    if fee then plain ++ header ++ ByteArray.mk #[2,0,8,0] ++ le 0 else plain
+    if hook then plain ++ ByteArray.mk #[2,15,0,1,0,0]
+    else if fee then plain ++ header ++ ByteArray.mk #[2,0,8,0] ++ le 0 else plain
   let acct (key data : ByteArray) : SolanaAccountInput :=
     {key, owner := programId, data, lamports := 10000000}
   (serializeSolanaInput programId #[
     acct (keyOf 85) (token auth 1000000 false), acct mint mintData, acct (keyOf 102) (token (keyOf 119) 5 skip),
     {key := auth, owner := z 32, data := ByteArray.empty, isSigner := true, lamports := 10000000}]
     (ByteArray.mk #[12] ++ le amount ++ ByteArray.mk #[6])).1
+
+/-- Test double only. A successful address lookup with no extra accounts,
+then a hook that either acknowledges the call or aborts without writes. -/
+private def fixture (abort : Bool) : SyscallHandler := fun hash s =>
+  if hash == Hook.invoke then
+    if abort then .halt .syscallAbort (s.setReg 0 1) else .cont (s.setReg 0 0)
+  else if hash == 0x48504a38 then .cont (s.setReg 0 0)
+  else solanaBuiltinSyscallHandler hash s
+
+private theorem fixture_contract (abort : Bool) (s : VmState) :
+    Hook.Contract (fixture abort) (fun _ => False) s := by
+  cases abort
+  · exact ⟨⟨0, rfl⟩, Int64.le_refl _, rfl, fun _ _ => rfl⟩
+  · exact ⟨⟨1, rfl⟩, Int64.le_refl _, rfl, fun _ _ => rfl⟩
+
+#trjitt_verify_axioms fixture_contract
 
 def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
   IO.println s!"Token-2022 {c.graph.parts.size} components, {(c.graph.parts.filter (·.cyclic)).size} loops"
@@ -79,5 +100,20 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
       (plain c b solanaBuiltinSyscallHandler 200000 10000).toOption.isSome then
     throw (IO.userError "expected epoch, short fuel and base layout rejection")
   IO.println "Fee rounding, cap, withholding, epoch and layout checks passed"
+
+  let hookInput := exampleInput false false 250000 true
+  let vm := scenarioVm c.loaded c.prog hookInput 200000
+  let .halt .syscallAbort abortSite := runFuel c.prog solanaBuiltinSyscallHandler 10000 vm
+    | throw (IO.userError "unexpected built-in result on hook input")
+  unless abortSite.pc == 41510 do throw (IO.userError "unexpected abort PC")
+  for abort in [false, true] do
+    let pending ← IO.ofExcept (Hook.pending c hookInput (fixture abort) 200000 10000)
+    let s := pending.call
+    unless s.vm.pc == 44340 do throw (IO.userError "wrong CPI site")
+    match s.resume (fixture abort Hook.invoke s.args) with
+    | .halt .syscallAbort t => unless abort && t.pc == 44340 do throw (IO.userError "bad abort")
+    | .halt .ok t => unless !abort && t.getReg 0 == 0 do throw (IO.userError "bad hook return")
+    | _ => throw (IO.userError "unexpected hook result")
+  IO.println "Hook fixture passed at PC 44340 on continuation and abort"
 
 end Trjitt.Decompile.Token2022

@@ -47,6 +47,7 @@ import Trjitt.Ir.FusedPipeline
 import Trjitt.Lcnf.ParallelMoves
 import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem
+import Trjitt.Lcnf.Bridge
 import Trjitt.Lcnf.LinearCheck
 import Trjitt.Lcnf.LinearExec
 import Trjitt.Lcnf.LowerToSbpf

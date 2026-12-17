@@ -337,18 +337,24 @@ theorem evalPrimOp_cmp_b2u (op : LcnfPrimOp) (c : JmpCond) (h : primOpToCmp? op 
     evalPrimOp op a b = some (b2u x) := by
   rw [evalPrimOp_eq_cmp h, hx]; rfl
 
-theorem jcc_eq_decide (a b : UInt64) : evalJcc64 .eq a b = decide (a = b) :=
+theorem jcc_eq_decide (a b : UInt64) (i : Decidable (a = b)) :
+    evalJcc64 .eq a b = @decide (a = b) i :=
   Bool.eq_iff_iff.mpr (by simp [evalJcc64])
-theorem jcc_ne_decide (a b : UInt64) : evalJcc64 .ne a b = decide (a ≠ b) :=
+theorem jcc_ne_decide (a b : UInt64) (i : Decidable (a ≠ b)) :
+    evalJcc64 .ne a b = @decide (a ≠ b) i :=
   Bool.eq_iff_iff.mpr (by simp [evalJcc64])
-theorem jcc_lt_decide (a b : UInt64) : evalJcc64 .lt a b = decide (a < b) := by
-  simp [evalJcc64]
-theorem jcc_le_decide (a b : UInt64) : evalJcc64 .le a b = decide (a ≤ b) := by
-  simp [evalJcc64]
-theorem jcc_gt_decide (a b : UInt64) : evalJcc64 .gt a b = decide (a > b) := by
-  simp [evalJcc64]
-theorem jcc_ge_decide (a b : UInt64) : evalJcc64 .ge a b = decide (a ≥ b) := by
-  simp [evalJcc64]
+theorem jcc_lt_decide (a b : UInt64) (i : Decidable (a < b)) :
+    evalJcc64 .lt a b = @decide (a < b) i :=
+  Bool.eq_iff_iff.mpr (by simp [evalJcc64])
+theorem jcc_le_decide (a b : UInt64) (i : Decidable (a ≤ b)) :
+    evalJcc64 .le a b = @decide (a ≤ b) i :=
+  Bool.eq_iff_iff.mpr (by simp [evalJcc64])
+theorem jcc_gt_decide (a b : UInt64) (i : Decidable (a > b)) :
+    evalJcc64 .gt a b = @decide (a > b) i :=
+  Bool.eq_iff_iff.mpr (by simp [evalJcc64])
+theorem jcc_ge_decide (a b : UInt64) (i : Decidable (a ≥ b)) :
+    evalJcc64 .ge a b = @decide (a ≥ b) i :=
+  Bool.eq_iff_iff.mpr (by simp [evalJcc64])
 
 theorem b2u_xor1 (x : Bool) : evalPrimOp .xor64 (b2u x) 1 = some (b2u (!x)) := by
   cases x <;> decide

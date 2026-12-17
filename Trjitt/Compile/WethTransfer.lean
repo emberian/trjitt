@@ -250,4 +250,14 @@ def wethTransfer (inp : UInt64) (mem : GuestMem) : LcnfOutcome :=
   | some m8 =>
   .ok 0 m8
 
+/-! `wethTransferLcnf` is `wethTransfer` as an LCNF function; `wethTransferLcnf_eq_lean_def`
+states that for every input address, memory and `fuel ≥ 181` its evaluation is
+`wethTransfer inp mem`, and `wethTransferLcnf_ne_outOfFuel` that it does not run out of fuel. -/
+#trjitt_reflect_def wethTransfer as wethTransferLcnf
+
+#trjitt_verify_axioms Trjitt.Compile.Weth.wethTransferLcnf_qtt_linear
+#trjitt_verify_axioms Trjitt.Compile.Weth.wethTransferLcnf_eq_lean_def
+#trjitt_verify_axioms Trjitt.Compile.Weth.wethTransferLcnf_ne_outOfFuel
+#trjitt_verify_axioms Trjitt.Compile.Weth.wethTransferLcnf_erased_and_imp_eq_lean_def
+
 end Trjitt.Compile.Weth

@@ -130,7 +130,7 @@ def locate (c : Image elf) (x : Cursor c.prog sys origin) (b : ByteArray) :
     else throw "TLV scan disagreed with record layout"
 
 def WithFeeEffect (b : ByteArray) (epoch : UInt64) (result : StepOutcome) : Prop :=
-  ∃ fee : UInt64, ∃ pos s,
+  OwnerKeys b ∧ ∃ fee : UInt64, ∃ pos s,
     fee.toNat = charge b epoch ∧ withheldPosition b = some pos ∧
     result = .halt .ok s ∧ s.getReg 0 = 0 ∧
     Balances b s.mem.input.data (fields b) fee ∧
@@ -138,6 +138,7 @@ def WithFeeEffect (b : ByteArray) (epoch : UInt64) (result : StepOutcome) : Prop
     balance s.mem.input.data pos = balance b pos + fee.toNat
 
 structure FeeSuccess (origin : StepOutcome) (b : ByteArray) (epoch : UInt64) where
+  keys : OwnerKeys b
   fee : UInt64
   pos : Nat
   out : VmState
@@ -173,7 +174,7 @@ def withFee (c : Image elf) (b : ByteArray) (sys : SyscallHandler) (cu : Int64)
       have he := t.property.2.2.trans a.property
       have result : t.val.mem.input.data = withhold pos (credited b fee) fee :=
         he.trans (congrArg (fun v => withhold pos v fee) (frame.1.trans y.image))
-      return ⟨fee, pos, t.val, t.property.1, t.property.2.1, by rw [he]; exact law.1, result,
+      return ⟨y.keys, fee, pos, t.val, t.property.1, t.property.2.1, by rw [he]; exact law.1, result,
         q.exactFee, z.firstRecord, by rw [he]; exact law.2⟩
     else throw "withheld fee overflow or overlapping fields"
   else throw "input changed during extension lookup"
@@ -184,7 +185,7 @@ theorem withFee_sound (c : Image elf) (b : ByteArray) (sys : SyscallHandler)
     WithFeeEffect b epoch (execute c b sys cu n) := by
   cases hr : withFee c b sys cu n epoch with
   | error _ => rw [hr] at h; cases h
-  | ok v => exact ⟨v.fee, v.pos, v.out, v.amount, v.located, v.halt,
+  | ok v => exact ⟨v.keys, v.fee, v.pos, v.out, v.amount, v.located, v.halt,
       v.ok, v.accounts, v.image, v.increase⟩
 
 #trjitt_verify_axioms quoteFee

@@ -129,6 +129,29 @@ theorem LcnfRefines.of_sameCode {f : LcnfFun} {p q : VerifiedProgram} (hp : Lcnf
   rw [runFuel_congr hsame]
   exact hrun sbpfFuel st0 hf hcu (hpc.trans hentry) hfr hsz hmem hargs
 
+/-- A program the compiler returns has at most 32767 slots (the compiler refuses a larger one,
+    so that every branch offset fits 16 bits). -/
+theorem compileLcnfToSbpf_numSlots {f : LcnfFun} {prog : VerifiedProgram}
+    (h : compileLcnfToSbpf f = .ok prog) : prog.numSlots ≤ 32767 := by
+  unfold compileLcnfToSbpf at h
+  cases hck : checkQttLinearFun f with
+  | false => simp [hck, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+  | true =>
+    simp only [hck, Bool.not_true, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at h
+    by_cases hlen : (manyParamIds f.params).length > 6
+    · simp [hlen, throw, throwThe, MonadExceptOf.throw] at h
+    · simp only [hlen, ↓reduceIte] at h
+      cases hcBody : compileCode (initParamRegMapAux 1 (manyParamIds f.params)) [] 0 f.body with
+      | error _ => simp [hcBody] at h
+      | ok insns =>
+        simp only [hcBody] at h
+        by_cases hsz : slotsLen insns > 32767
+        · simp [hsz, throw, throwThe, MonadExceptOf.throw] at h
+        · simp only [hsz, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at h
+          subst h
+          show (flattenInsns insns).size ≤ 32767
+          rw [flattenInsns_size]; omega
+
 /-! ### Compiling to an ELF -/
 
 /-- The output of `compileToElf`: the ELF bytes, what trjitt's loader and verifier return for
@@ -216,6 +239,15 @@ theorem compileToElf_sound (f : LcnfFun) (out : CompiledElf) (h : compileToElf f
   exact (compileLcnfToSbpf_refines hc).of_sameCode hsame hentry
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileToElf_sound
+
+/-- The program loaded from a compiled ELF has at most 32767 slots. -/
+theorem compileToElf_numSlots {f : LcnfFun} {out : CompiledElf} (h : compileToElf f = .ok out) :
+    out.prog.numSlots ≤ 32767 := by
+  obtain ⟨hc, -, -, -, -, hsame⟩ := compileToElf_spec h
+  rw [hsame.2.1]
+  exact compileLcnfToSbpf_numSlots hc
+
+#trjitt_verify_axioms Trjitt.Lcnf.compileToElf_numSlots
 
 /-! ### Compute units -/
 

@@ -517,6 +517,178 @@ theorem exec_emitLoadArg {prog : VerifiedProgram} {st : VmState}
     exact exec_emitLoadU64 hcode hdst
   | erased => simp [emitLoadArg] at hemit
 
+/-- One step of an instruction that writes `v` into `d` and moves to `p`. -/
+theorem ExecSteps.step_setReg {prog : VerifiedProgram} {st : VmState} {insn : Insn}
+    {d : Reg} {v : UInt64} {p : Nat}
+    (hpc : st.pc < prog.numSlots) (hinsn : prog.insns[st.pc]! = some insn)
+    (hd : d.toNat < st.regs.size)
+    (hs : (1 : Int) ≤ st.cu.toInt → stepInsn prog defaultSyscallHandler st =
+      .cont { (({ st with cu := st.cu - 1 } : VmState).setReg d v) with pc := p }) :
+    ExecSteps prog 1 st (fun st' => st'.pc = p ∧ st'.mem = st.mem ∧ st'.getReg d = v ∧
+      ∀ r, r ≠ d → st'.getReg r = st.getReg r) :=
+  ExecSteps.step1 hpc hinsn
+    (st' := { (({ st with cu := st.cu - 1 } : VmState).setReg d v) with pc := p }) fun hcu =>
+    ⟨hs hcu, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, rfl, rfl,
+      vmState_getReg_setReg_self _ d v hd, fun r hr => vmState_getReg_setReg_ne _ d r v hr⟩
+
+/-- One step of an instruction that writes no register and moves to `p`. -/
+theorem ExecSteps.step_jump {prog : VerifiedProgram} {st : VmState} {insn : Insn} {p : Nat}
+    (hpc : st.pc < prog.numSlots) (hinsn : prog.insns[st.pc]! = some insn)
+    (hs : (1 : Int) ≤ st.cu.toInt → stepInsn prog defaultSyscallHandler st =
+      .cont { st with cu := st.cu - 1, pc := p }) :
+    ExecSteps prog 1 st (fun st' => st'.pc = p ∧ st'.mem = st.mem ∧
+      ∀ r, st'.getReg r = st.getReg r) :=
+  ExecSteps.step1 hpc hinsn (st' := { st with cu := st.cu - 1, pc := p }) fun hcu =>
+    ⟨hs hcu, rfl, rfl, rfl, rfl, rfl, fun _ => rfl⟩
+
+/-- `mov d, s` copies `s` into `d`. -/
+theorem exec_mov {prog : VerifiedProgram} {st : VmState} {d s : Reg}
+    (hcode : CodeAt prog st.pc [.alu64Reg .mov d s]) (hd : d.toNat < st.regs.size) :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 ∧ st'.mem = st.mem ∧
+      st'.getReg d = st.getReg s ∧ ∀ r, r ≠ d → st'.getReg r = st.getReg r) := by
+  obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
+  exact ExecSteps.step_setReg hpc hinsn hd fun hcu => by
+    rw [stepInsn_at hcu hpc hinsn]; rfl
+
+/-- `mov d, imm` writes the sign-extended immediate into `d`. -/
+theorem exec_movImm {prog : VerifiedProgram} {st : VmState} {d : Reg} {imm : Int32}
+    (hcode : CodeAt prog st.pc [.alu64Imm .mov d imm]) (hd : d.toNat < st.regs.size) :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 ∧ st'.mem = st.mem ∧
+      st'.getReg d = sext32To64 imm ∧ ∀ r, r ≠ d → st'.getReg r = st.getReg r) := by
+  obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
+  exact ExecSteps.step_setReg hpc hinsn hd fun hcu => by
+    rw [stepInsn_at hcu hpc hinsn]; rfl
+
+/-- `ja off` with `off` the checked encoding of `skip` jumps `skip` slots past the next one. -/
+theorem exec_ja {prog : VerifiedProgram} {st : VmState} {off : Int16} {skip : Nat}
+    (hcode : CodeAt prog st.pc [.ja off]) (hoff : checkedInt16Off (skip : Int) = .ok off) :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 + skip ∧ st'.mem = st.mem ∧
+      ∀ r, st'.getReg r = st.getReg r) := by
+  obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
+  exact ExecSteps.step_jump hpc hinsn fun hcu => by
+    rw [stepInsn_at hcu hpc hinsn]
+    show StepOutcome.cont { st with cu := st.cu - 1, pc := jumpTargetPc st.pc off } = _
+    rw [jumpTargetPc_fwd_of_checked hoff]
+
+theorem AluWidth.eval_comm {w : AluWidth} {aop : AluOp} (h : aluCommutes aop = true)
+    (a b : UInt64) : w.eval aop a b = w.eval aop b a := by
+  cases w <;> cases aop <;> simp [aluCommutes] at h <;>
+    simp [AluWidth.eval, evalAlu64, evalAlu32, UInt64.add_comm, UInt64.mul_comm,
+      UInt64.and_comm, UInt64.or_comm, UInt64.xor_comm, UInt32.add_comm, UInt32.mul_comm,
+      UInt32.and_comm, UInt32.or_comm, UInt32.xor_comm]
+
+theorem evalPrimOp_eq_aluWidth {op : LcnfPrimOp} {w : AluWidth} {aop : AluOp}
+    (h : primOpAlu? op = some (w, aop)) (a b : UInt64) :
+    evalPrimOp op a b = w.eval aop a b := by
+  unfold primOpAlu? at h
+  cases h64 : primOpToAlu64? op with
+  | some aop' =>
+    simp only [h64, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact evalPrimOp_eq_alu64 .v3 h64 a b
+  | none =>
+    simp only [h64] at h
+    cases h32 : primOpToAlu32? op with
+    | none => simp [h32] at h
+    | some aop' =>
+      simp only [h32, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact evalPrimOp_eq_alu32 h32 a b
+
+/-- The ALU instruction `d := d op s` when it computes `v`. -/
+theorem exec_aluInsn_some {prog : VerifiedProgram} {st : VmState} {w : AluWidth} {aop : AluOp}
+    {d s : Reg} {v : UInt64}
+    (hcode : CodeAt prog st.pc [w.insn aop d s]) (hd : d.toNat < st.regs.size)
+    (hev : w.eval aop (st.getReg d) (st.getReg s) = some v) :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 ∧ st'.mem = st.mem ∧
+      st'.getReg d = v ∧ ∀ r, r ≠ d → st'.getReg r = st.getReg r) := by
+  obtain ⟨hver, hpc, hinsn⟩ := CodeAt.singleton hcode
+  refine ExecSteps.step_setReg hpc hinsn hd fun hcu => ?_
+  rw [stepInsn_at hcu hpc hinsn]
+  cases w with
+  | w64 =>
+    have hev' : evalAlu64 prog.version aop false (({ st with cu := st.cu - 1 } : VmState).getReg d)
+        (({ st with cu := st.cu - 1 } : VmState).getReg s) = some v := by rw [hver]; exact hev
+    simp only [AluWidth.insn, hev', Insn.slots]
+  | w32 =>
+    have hev' : evalAlu32 prog.version aop false (({ st with cu := st.cu - 1 } : VmState).getReg d)
+        (({ st with cu := st.cu - 1 } : VmState).getReg s) = some v := by rw [hver]; exact hev
+    simp only [AluWidth.insn, hev', Insn.slots]
+
+/-- The ALU instruction `d := d op s` when it faults. -/
+theorem exec_aluInsn_none {prog : VerifiedProgram} {st : VmState} {w : AluWidth} {aop : AluOp}
+    {d s : Reg}
+    (hcode : CodeAt prog st.pc [w.insn aop d s])
+    (hev : w.eval aop (st.getReg d) (st.getReg s) = none) :
+    ReachesHalt prog 1 st .divByZeroOrOverflow (fun _ => True) := by
+  obtain ⟨hver, hpc, hinsn⟩ := CodeAt.singleton hcode
+  refine ReachesHalt.step1 fun hcu => ?_
+  rw [stepInsn_at hcu hpc hinsn]
+  cases w with
+  | w64 =>
+    have hev' : evalAlu64 prog.version aop false (({ st with cu := st.cu - 1 } : VmState).getReg d)
+        (({ st with cu := st.cu - 1 } : VmState).getReg s) = none := by rw [hver]; exact hev
+    simp only [AluWidth.insn, hev']
+    exact ⟨_, rfl, trivial⟩
+  | w32 =>
+    have hev' : evalAlu32 prog.version aop false (({ st with cu := st.cu - 1 } : VmState).getReg d)
+        (({ st with cu := st.cu - 1 } : VmState).getReg s) = none := by rw [hver]; exact hev
+    simp only [AluWidth.insn, hev']
+    exact ⟨_, rfl, trivial⟩
+
+/-- Running the instructions of `argReg scratch regMap a` leaves the value of `a` in the
+    returned register and changes no register but `scratch`. -/
+theorem exec_argReg {prog : VerifiedProgram} {st : VmState}
+    {impEnv : ImpEnv} {regMap : RegMap} {scratch : Reg} {a : LcnfArg}
+    {pre : List Insn} {r : Reg} {v : UInt64}
+    (hagree : RegsAgree impEnv regMap st)
+    (heval : evalImpArg impEnv a = some v)
+    (hemit : argReg scratch regMap a = .ok (pre, r))
+    (hcode : CodeAt prog st.pc pre)
+    (hsc : scratch.toNat < st.regs.size) :
+    ExecSteps prog pre.length st (fun st' =>
+      st'.pc = st.pc + slotsLen pre ∧ st'.mem = st.mem ∧ st'.getReg r = v ∧
+      ∀ x, x ≠ scratch → st'.getReg x = st.getReg x) := by
+  cases a with
+  | var id =>
+    simp only [argReg] at hemit
+    cases hlu : regMapLookup regMap id with
+    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at hemit
+    | some r' =>
+      simp only [hlu, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+      obtain ⟨rfl, rfl⟩ := hemit
+      obtain ⟨v', hv', hreg⟩ := hagree id r' hlu
+      simp only [evalImpArg] at heval
+      rw [hv', Option.some.injEq] at heval
+      subst heval
+      exact ExecSteps.refl prog st ⟨by simp, rfl, hreg, fun _ _ => rfl⟩
+  | litU64 u =>
+    simp only [argReg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+    obtain ⟨rfl, rfl⟩ := hemit
+    simp only [evalImpArg, Option.some.injEq] at heval
+    subst heval
+    rw [emitLoadU64_length]
+    exact exec_emitLoadU64 hcode hsc
+  | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
+
+/-- The register `argReg scratch regMap a` returns is `scratch` or a register of `regMap`. -/
+theorem argReg_reg {scratch : Reg} {regMap : RegMap} {a : LcnfArg} {pre : List Insn} {r : Reg}
+    (hwf : RegMapWf regMap) (hemit : argReg scratch regMap a = .ok (pre, r)) :
+    r = scratch ∨ (r.toNat < 7 ∧ pre = []) := by
+  cases a with
+  | var id =>
+    simp only [argReg] at hemit
+    cases hlu : regMapLookup regMap id with
+    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at hemit
+    | some r' =>
+      simp only [hlu, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+      obtain ⟨rfl, rfl⟩ := hemit
+      exact Or.inr ⟨regMapLookup_lt7 hwf hlu, rfl⟩
+  | litU64 u =>
+    simp only [argReg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+    exact Or.inl hemit.2.symm
+  | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
+
 theorem allocFreeReg_spec {used : List Reg} {r : Reg} (h : allocFreeReg used = some r) :
     r.toNat < 7 ∧ r ∉ used := by
   unfold allocFreeReg at h

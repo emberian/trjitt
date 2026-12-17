@@ -312,6 +312,180 @@ private theorem alu64Imm_sound {op : LcnfPrimOp} {rv : UInt64} {aop : AluOp} {im
     all_goals simp [evalAlu64, evalPrimOp, hsext', Version.swapSubImm]
   · cases h
 
+/-- A variable argument is read in its register: `argReg` returns no instruction for it, and the
+    register holds its value. -/
+private theorem argReg_val {scratch : Reg} {regMap : RegMap} {a : LcnfArg} {pre : List Insn}
+    {r : Reg} {impEnv : ImpEnv} {st : VmState} {v : UInt64}
+    (hemit : argReg scratch regMap a = .ok (pre, r)) (hne : r ≠ scratch)
+    (hagree : RegsAgree impEnv regMap st) (heval : evalImpArg impEnv a = some v) :
+    pre = [] ∧ st.getReg r = v := by
+  cases a with
+  | var id =>
+    simp only [argReg] at hemit
+    cases hlu : regMapLookup regMap id with
+    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at hemit
+    | some r' =>
+      simp only [hlu, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+      obtain ⟨rfl, rfl⟩ := hemit
+      obtain ⟨v', hv', hreg⟩ := hagree id r' hlu
+      simp only [evalImpArg] at heval
+      rw [hv', Option.some.injEq] at heval
+      exact ⟨rfl, hreg.trans heval⟩
+  | litU64 u =>
+    simp only [argReg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+    exact absurd hemit.2.symm hne
+  | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
+
+/-- The code of `emitAluOp` is a prefix that puts operands with the result `lv op rv` in two
+    registers `d` and `s`, the instruction `d := d op s`, and either nothing (`d = dst`) or
+    `mov dst, r8` (`d = r8`). The prefix changes no register of `r0..r6` but `dst`. -/
+private theorem emitAluOp_shape {prog : VerifiedProgram}
+    {impEnv : ImpEnv} {regMap : RegMap} {dst : Reg} {w : AluWidth} {aop : AluOp}
+    {lhs rhsArg : LcnfArg} {insns : List Insn} {lv rv : UInt64}
+    (hwf : RegMapWf regMap) (hdst : dst.toNat < 7)
+    (hemit : emitAluOp regMap dst w aop lhs rhsArg = .ok insns)
+    (hlv : evalImpArg impEnv lhs = some lv) (hrv : evalImpArg impEnv rhsArg = some rv) :
+    ∃ (pre : List Insn) (d s : Reg) (post : List Insn),
+      insns = pre ++ [w.insn aop d s] ++ post ∧ d.toNat < 9 ∧
+      ((post = [] ∧ d = dst) ∨ (post = [.alu64Reg .mov dst 8] ∧ d = 8)) ∧
+      ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc pre →
+        ExecSteps prog pre.length st (fun st' =>
+          st'.pc = st.pc + slotsLen pre ∧ st'.mem = st.mem ∧
+          w.eval aop (st'.getReg d) (st'.getReg s) = w.eval aop lv rv ∧
+          ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r) := by
+  have hregs : ∀ (st st' : VmState) (x : Reg), x.toNat ≥ 7 →
+      (∀ r, r ≠ x → st'.getReg r = st.getReg r) → RegsAgree impEnv regMap st →
+      RegsAgree impEnv regMap st' := fun st st' x hx hoth hagree =>
+    regsAgree_frame hagree fun r hr => by
+      rcases List.mem_map.mp hr with ⟨p, hp, rfl⟩
+      have := hwf p hp
+      exact hoth p.2 (fun h => by rw [h] at this; omega)
+  simp only [emitAluOp, bind, Except.bind] at hemit
+  cases hR : argReg 9 regMap rhsArg with
+  | error _ => simp [hR] at hemit
+  | ok p =>
+    obtain ⟨rPre, rS⟩ := p
+    simp only [hR] at hemit
+    by_cases hne : (rS != dst) = true
+    · simp only [hne, ↓reduceIte] at hemit
+      have hne' : rS ≠ dst := by simpa using hne
+      cases hL : emitLoadArg dst regMap lhs with
+      | error _ => simp [hL] at hemit
+      | ok lInsns =>
+        simp only [hL, pure, Except.pure, Except.ok.injEq] at hemit
+        subst hemit
+        refine ⟨rPre ++ lInsns, dst, rS, [], by simp, by omega, Or.inl ⟨rfl, rfl⟩,
+          fun st hsz hagree hcode => ?_⟩
+        obtain ⟨hcR, hcL⟩ := CodeAt.split_append hcode
+        rw [List.length_append]
+        refine ExecSteps.trans (exec_argReg hagree hrv hR hcR (by simp; omega))
+          fun st1 hP1 hsz1 _ => ?_
+        obtain ⟨hpc1, hmem1, hrS1, hoth1⟩ := hP1
+        have hagree1 := hregs st st1 9 (by simp) hoth1 hagree
+        refine ExecSteps.weaken (exec_emitLoadArg hagree1 hlv hL (by rw [hpc1]; exact hcL)
+          (by omega)) fun st2 hP2 => ?_
+        obtain ⟨hpc2, hmem2, hdst2, hoth2⟩ := hP2
+        refine ⟨by rw [hpc2, hpc1, slotsLen_append, Nat.add_assoc], hmem2.trans hmem1, ?_,
+          fun r hr7 hrd => (hoth2 r hrd).trans (hoth1 r (fun h => by subst h; simp at hr7))⟩
+        rw [hdst2, hoth2 rS hne', hrS1]
+    · simp only [hne, Bool.false_eq_true, ↓reduceIte] at hemit
+      have hSd : rS = dst := by simpa using hne
+      subst hSd
+      have hS9 : rS ≠ 9 := fun h => by subst h; simp at hdst
+      by_cases hc : aluCommutes aop = true
+      · simp only [hc, ↓reduceIte] at hemit
+        cases hL : argReg 8 regMap lhs with
+        | error _ => simp [hL] at hemit
+        | ok q =>
+          obtain ⟨lPre, rL⟩ := q
+          simp only [hL, pure, Except.pure, Except.ok.injEq] at hemit
+          subst hemit
+          refine ⟨lPre, rS, rL, [], by simp, by omega, Or.inl ⟨rfl, rfl⟩,
+            fun st hsz hagree hcode => ?_⟩
+          refine ExecSteps.weaken (exec_argReg hagree hlv hL hcode (by simp; omega)) fun st1 hP1 => ?_
+          obtain ⟨hpc1, hmem1, hrL1, hoth1⟩ := hP1
+          refine ⟨hpc1, hmem1, ?_,
+            fun r hr7 _ => hoth1 r (fun h => by subst h; simp at hr7)⟩
+          rw [hoth1 rS (fun h => by subst h; simp at hdst), (argReg_val hR hS9 hagree hrv).2, hrL1,
+            AluWidth.eval_comm hc]
+      · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hemit
+        cases hL : emitLoadArg 8 regMap lhs with
+        | error _ => simp [hL] at hemit
+        | ok lInsns =>
+          simp only [hL, pure, Except.pure, Except.ok.injEq] at hemit
+          subst hemit
+          refine ⟨lInsns, 8, rS, [.alu64Reg .mov rS 8], by simp, by decide, Or.inr ⟨rfl, rfl⟩,
+            fun st hsz hagree hcode => ?_⟩
+          refine ExecSteps.weaken (exec_emitLoadArg hagree hlv hL hcode (by simp; omega))
+            fun st1 hP1 => ?_
+          obtain ⟨hpc1, hmem1, h81, hoth1⟩ := hP1
+          refine ⟨hpc1, hmem1, ?_, fun r hr7 _ => hoth1 r (fun h => by subst h; simp at hr7)⟩
+          rw [h81, hoth1 rS (fun h => by subst h; simp at hdst), (argReg_val hR hS9 hagree hrv).2]
+
+/-- Soundness of `emitAluOp`: the code computes `lv op rv` into `dst` or faults where the
+    instruction faults, and changes no other register of `r0..r6`. -/
+private theorem exec_emitAluOp {prog : VerifiedProgram}
+    {impEnv : ImpEnv} {regMap : RegMap} {dst : Reg} {w : AluWidth} {aop : AluOp}
+    {lhs rhsArg : LcnfArg} {insns : List Insn}
+    (hwf : RegMapWf regMap) (hdst : dst.toNat < 7)
+    (hemit : emitAluOp regMap dst w aop lhs rhsArg = .ok insns) :
+    ∀ lv rv, evalImpArg impEnv lhs = some lv → evalImpArg impEnv rhsArg = some rv →
+      match w.eval aop lv rv with
+      | none =>
+        ∃ k, k ≤ insns.length ∧ ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+          ReachesHalt prog k st .divByZeroOrOverflow (fun _ => True)
+      | some res =>
+        ∃ k, k ≤ insns.length ∧ ∀ st, 11 ≤ st.regs.size → RegsAgree impEnv regMap st → CodeAt prog st.pc insns →
+          ExecSteps prog k st (fun st' =>
+            st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
+            st'.getReg dst = res ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r) := by
+  intro lv rv hlv hrv
+  obtain ⟨pre, d, s, post, rfl, hd9, hpost, hpre⟩ :=
+    emitAluOp_shape (prog := prog) hwf hdst hemit hlv hrv
+  cases hev : w.eval aop lv rv with
+  | none =>
+    refine ⟨pre.length + 1, by simp, fun st hsz hagree hcode => ?_⟩
+    obtain ⟨hcPA, _⟩ := CodeAt.split_append hcode
+    obtain ⟨hcP, hcA⟩ := CodeAt.split_append hcPA
+    refine ExecSteps.then_halt (hpre st hsz hagree hcP) fun st1 hP1 _ _ => ?_
+    obtain ⟨hpc1, _, hev1, _⟩ := hP1
+    exact exec_aluInsn_none (by rw [hpc1]; exact hcA) (hev1.trans hev)
+  | some res =>
+    rcases hpost with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    · refine ⟨pre.length + 1, by simp, fun st hsz hagree hcode => ?_⟩
+      obtain ⟨hcPA, _⟩ := CodeAt.split_append hcode
+      obtain ⟨hcP, hcA⟩ := CodeAt.split_append hcPA
+      refine ExecSteps.trans (hpre st hsz hagree hcP) fun st1 hP1 hsz1 _ => ?_
+      obtain ⟨hpc1, hmem1, hev1, hoth1⟩ := hP1
+      refine ExecSteps.weaken (exec_aluInsn_some (by rw [hpc1]; exact hcA) (by omega)
+        (hev1.trans hev)) fun st2 hP2 => ?_
+      obtain ⟨hpc2, hmem2, hd2, hoth2⟩ := hP2
+      exact ⟨by rw [hpc2, hpc1]; simp [slotsLen_append, Insn.slots, AluWidth.insn]
+                  <;> cases w <;> simp [AluWidth.insn, Insn.slots] <;> omega,
+        hmem2.trans hmem1, hd2, fun r hr7 hrd => (hoth2 r hrd).trans (hoth1 r hr7 hrd)⟩
+    · refine ⟨pre.length + 1 + 1, by simp, fun st hsz hagree hcode => ?_⟩
+      obtain ⟨hcPA, hcM⟩ := CodeAt.split_append hcode
+      obtain ⟨hcP, hcA⟩ := CodeAt.split_append hcPA
+      have hslA : slotsLen [w.insn aop 8 s] = 1 := by cases w <;> rfl
+      have h2 : ExecSteps prog (pre.length + 1) st (fun st2 =>
+          st2.pc = st.pc + slotsLen pre + 1 ∧ st2.mem = st.mem ∧ st2.getReg 8 = res ∧
+          ∀ r, r.toNat < 7 → r ≠ dst → st2.getReg r = st.getReg r) := by
+        refine ExecSteps.trans (hpre st hsz hagree hcP) fun st1 hP1 hsz1 _ => ?_
+        obtain ⟨hpc1, hmem1, hev1, hoth1⟩ := hP1
+        refine ExecSteps.weaken (exec_aluInsn_some (by rw [hpc1]; exact hcA) (by simp; omega)
+          (hev1.trans hev)) fun st2 hP2 => ?_
+        obtain ⟨hpc2, hmem2, h82, hoth2⟩ := hP2
+        exact ⟨by rw [hpc2, hpc1], hmem2.trans hmem1, h82,
+          fun r hr7 hrd => (hoth2 r (fun h => by subst h; simp at hr7)).trans (hoth1 r hr7 hrd)⟩
+      refine ExecSteps.trans h2 fun st2 hP2 hsz2 _ => ?_
+      obtain ⟨hpc2, hmem2, h82, hoth2⟩ := hP2
+      refine ExecSteps.weaken (exec_mov (by rw [hpc2, ← hslA, Nat.add_assoc, ← slotsLen_append]; exact hcM)
+        (by omega)) fun st3 hP3 => ?_
+      obtain ⟨hpc3, hmem3, hdst3, hoth3⟩ := hP3
+      refine ⟨by rw [hpc3, hpc2, slotsLen_append, slotsLen_append, hslA]; simp [slotsLen, Insn.slots]; omega,
+        hmem3.trans hmem2, hdst3.trans h82, fun r hr7 hrd => ?_⟩
+      rw [hoth3 r hrd, hoth2 r hr7 hrd]
+
 /-- Soundness of the register-operand `emitPrimOpReg` fallback path. -/
 private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
     {impEnv : ImpEnv} {regMap : RegMap} {dst : Reg} {op : LcnfPrimOp} {lhs rhsArg : LcnfArg}
@@ -330,283 +504,159 @@ private theorem exec_emitPrimOpReg {prog : VerifiedProgram}
             st'.pc = st.pc + slotsLen insns ∧ st'.mem = st.mem ∧
             st'.getReg dst = res ∧ ∀ r, r.toNat < 7 → r ≠ dst → st'.getReg r = st.getReg r) := by
   intro lv rv hlv hrv
-  simp only [emitPrimOpReg, bind, Except.bind] at hemit
-  cases hl : emitLoadArg 8 regMap lhs with
-  | error _ => simp [hl] at hemit
-    | ok lInsns =>
-      simp only [hl] at hemit
-      cases hr : emitLoadArg 9 regMap rhsArg with
-      | error _ => simp [hr] at hemit
-      | ok rInsns =>
-        simp only [hr] at hemit
-        have hprefix : ∀ (tail : List Insn) (st : VmState),
-            11 ≤ st.regs.size → RegsAgree impEnv regMap st →
-            CodeAt prog st.pc (lInsns ++ rInsns ++ tail) →
-            ExecSteps prog (lInsns.length + rInsns.length) st (fun st2 =>
-              st2.pc = st.pc + slotsLen lInsns + slotsLen rInsns ∧
-              st2.mem = st.mem ∧
-              st2.getReg 8 = lv ∧ st2.getReg 9 = rv ∧
-              ∀ r, r.toNat < 7 → st2.getReg r = st.getReg r) := by
-          intro tail st hsz hagree hcode
-          rw [List.append_assoc] at hcode
-          obtain ⟨hcl, hrest1⟩ := CodeAt.split_append hcode
-          obtain ⟨hcr, _⟩ := CodeAt.split_append hrest1
-          have h1 := exec_emitLoadArg hagree hlv hl hcl (by simp; omega)
-          refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
-          obtain ⟨hpc1, hmem1, hr8_1, hoth1⟩ := hP1
-          have hagree1 : RegsAgree impEnv regMap st1 := fun id r hlu => by
-            obtain ⟨v', hv', hreg⟩ := hagree id r hlu
-            have hr7 : r.toNat < 7 := regMapLookup_lt7 hwf hlu
-            exact ⟨v', hv', (hoth1 r (fun h => by subst h; simp at * <;> omega)).trans hreg⟩
-          have hcr1 : CodeAt prog st1.pc rInsns := by rw [hpc1]; exact hcr
-          have h2 := exec_emitLoadArg hagree1 hrv hr hcr1 (by simp; omega)
-          refine ExecSteps.weaken h2 fun st2 hP2 => ?_
-          obtain ⟨hpc2, hmem2, hr9_2, hoth2⟩ := hP2
-          refine ⟨by omega, hmem2.trans hmem1,
-            (hoth2 8 (by decide)).trans hr8_1, hr9_2, fun r hr7 => ?_⟩
-          exact (hoth2 r (fun h => by subst h; simp at * <;> omega)).trans (hoth1 r (fun h => by subst h; simp at * <;> omega))
-        cases ha64 : primOpToAlu64? op with
-        | some aop =>
-          simp only [ha64, pure, Except.pure, Except.ok.injEq] at hemit
+  simp only [emitPrimOpReg] at hemit
+  cases halu : primOpAlu? op with
+  | some p =>
+    obtain ⟨w, aop⟩ := p
+    simp only [halu] at hemit
+    rw [evalPrimOp_eq_aluWidth halu]
+    exact exec_emitAluOp hwf hdst hemit lv rv hlv hrv
+  | none =>
+    simp only [halu] at hemit
+    cases hcmp : primOpToCmp? op with
+    | none => simp [hcmp, throw, throwThe, MonadExceptOf.throw] at hemit
+    | some cond =>
+      simp only [hcmp, bind, Except.bind] at hemit
+      cases hl : emitLoadArg 8 regMap lhs with
+      | error _ => simp [hl] at hemit
+      | ok lInsns =>
+        simp only [hl] at hemit
+        cases hr : emitLoadArg 9 regMap rhsArg with
+        | error _ => simp [hr] at hemit
+        | ok rInsns =>
+          simp only [hr] at hemit
+          have hprefix : ∀ (tail : List Insn) (st : VmState),
+              11 ≤ st.regs.size → RegsAgree impEnv regMap st →
+              CodeAt prog st.pc (lInsns ++ rInsns ++ tail) →
+              ExecSteps prog (lInsns.length + rInsns.length) st (fun st2 =>
+                st2.pc = st.pc + slotsLen lInsns + slotsLen rInsns ∧
+                st2.mem = st.mem ∧
+                st2.getReg 8 = lv ∧ st2.getReg 9 = rv ∧
+                ∀ r, r.toNat < 7 → st2.getReg r = st.getReg r) := by
+            intro tail st hsz hagree hcode
+            rw [List.append_assoc] at hcode
+            obtain ⟨hcl, hrest1⟩ := CodeAt.split_append hcode
+            obtain ⟨hcr, _⟩ := CodeAt.split_append hrest1
+            have h1 := exec_emitLoadArg hagree hlv hl hcl (by simp; omega)
+            refine ExecSteps.trans h1 fun st1 hP1 hsz1 _ => ?_
+            obtain ⟨hpc1, hmem1, hr8_1, hoth1⟩ := hP1
+            have hagree1 : RegsAgree impEnv regMap st1 := fun id r hlu => by
+              obtain ⟨v', hv', hreg⟩ := hagree id r hlu
+              have hr7 : r.toNat < 7 := regMapLookup_lt7 hwf hlu
+              exact ⟨v', hv', (hoth1 r (fun h => by subst h; simp at * <;> omega)).trans hreg⟩
+            have hcr1 : CodeAt prog st1.pc rInsns := by rw [hpc1]; exact hcr
+            have h2 := exec_emitLoadArg hagree1 hrv hr hcr1 (by simp; omega)
+            refine ExecSteps.weaken h2 fun st2 hP2 => ?_
+            obtain ⟨hpc2, hmem2, hr9_2, hoth2⟩ := hP2
+            refine ⟨by omega, hmem2.trans hmem1,
+              (hoth2 8 (by decide)).trans hr8_1, hr9_2, fun r hr7 => ?_⟩
+            exact (hoth2 r (fun h => by subst h; simp at * <;> omega)).trans (hoth1 r (fun h => by subst h; simp at * <;> omega))
+          simp only [hcmp, pure, Except.pure, Except.ok.injEq] at hemit
           subst hemit
-          rw [evalPrimOp_eq_alu64 prog.version ha64 lv rv]
-          cases hev : evalAlu64 prog.version aop false lv rv with
-          | none =>
-            refine ⟨lInsns.length + rInsns.length + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
-            have hpre := hprefix [.alu64Reg aop 8 9, .alu64Reg .mov dst 8] st hsz hagree hcode
-            obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
-            refine ExecSteps.then_halt hpre fun st2 hP2 hsz2 _ => ?_
-            obtain ⟨hpc2, _, hr8, hr9, _⟩ := hP2
-            have hct2 : CodeAt prog st2.pc [.alu64Reg aop 8 9, .alu64Reg .mov dst 8] := by
-              rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact htail0
-            obtain ⟨_, hpcA, hinsnA, _⟩ := CodeAt.head hct2
-            refine ReachesHalt.step1 fun hcu => ?_
-            have hs := stepInsn_at hcu hpcA hinsnA
-            change stepInsn prog defaultSyscallHandler st2 =
-              match evalAlu64 prog.version aop false (st2.getReg 8) (st2.getReg 9) with
-              | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1, faultKind := divFaultKind64 aop (st2.getReg 8) (st2.getReg 9) }
-              | some v => .cont { ({ st2 with cu := st2.cu - 1 }).setReg 8 v with pc := st2.pc + 1 } at hs
-            rw [hr8, hr9, hev] at hs
-            exact ⟨_, hs, trivial⟩
-          | some res =>
+          rw [evalPrimOp_eq_cmp hcmp lv rv]
+          dsimp only
+          cases hcond : evalJcc64 cond lv rv with
+          | true =>
+            simp only [↓reduceIte]
             refine ⟨lInsns.length + rInsns.length + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
-            have hpre := hprefix [.alu64Reg aop 8 9, .alu64Reg .mov dst 8] st hsz hagree hcode
+            have hpre := hprefix [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] st hsz hagree hcode
             obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
             have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
                 st3.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem ∧
-                st3.getReg 8 = res ∧ ∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) := by
+                st3.getReg 8 = lv ∧ st3.getReg 9 = rv ∧ st3.getReg dst = 1 ∧
+                ∀ r, r.toNat < 7 → r ≠ dst → st3.getReg r = st.getReg r) := by
               refine ExecSteps.trans hpre fun st2 hP2 hsz2 _ => ?_
               obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-              have hct2 : CodeAt prog st2.pc [.alu64Reg aop 8 9, .alu64Reg .mov dst 8] := by
+              have hct2 : CodeAt prog st2.pc [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
                 rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact htail0
-              obtain ⟨_, hpcA, hinsnA, _⟩ := CodeAt.head hct2
-              refine ExecSteps.step1 hpcA hinsnA
-                (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg 8 res) with pc := st2.pc + 1 }) ?_
+              obtain ⟨_, hpc1, hinsn1, _⟩ := CodeAt.head hct2
+              refine ExecSteps.step1 hpc1 hinsn1
+                (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg dst 1) with pc := st2.pc + 1 }) ?_
               intro hcu
-              have hs := stepInsn_at hcu hpcA hinsnA
-              change stepInsn prog defaultSyscallHandler st2 =
-                match evalAlu64 prog.version aop false (st2.getReg 8) (st2.getReg 9) with
-                | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1, faultKind := divFaultKind64 aop (st2.getReg 8) (st2.getReg 9) }
-                | some v => .cont { ({ st2 with cu := st2.cu - 1 }).setReg 8 v with pc := st2.pc + 1 } at hs
-              rw [hr8, hr9, hev] at hs; dsimp only at hs
+              have hs := stepInsn_at hcu hpc1 hinsn1
+              have hs1 : sext32To64 (1 : Int32) = (1 : UInt64) := rfl
+              simp only [evalAlu64, hs1] at hs
               refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-              exact ⟨by dsimp only; omega, hmem2, vmState_getReg_setReg_self _ 8 _ (by simp; omega),
-                fun r hr7 => (vmState_getReg_setReg_ne _ 8 r _ (fun h => by subst h; simp at * <;> omega)).trans (hoth2 r hr7)⟩
+              exact ⟨by dsimp only; omega, hmem2,
+                (vmState_getReg_setReg_ne _ dst 8 _ (fun h => by subst h; simp at * <;> omega)).trans hr8,
+                (vmState_getReg_setReg_ne _ dst 9 _ (fun h => by subst h; simp at * <;> omega)).trans hr9,
+                vmState_getReg_setReg_self _ dst 1 (by simp; omega),
+                fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth2 r hr7)⟩
             refine ExecSteps.trans hstep23 fun st3 hP3 hsz3 _ => ?_
-            obtain ⟨hpc3, hmem3, hr8_3, hoth3⟩ := hP3
-            have hct3 : CodeAt prog st3.pc [.alu64Reg .mov dst 8] := by
+            obtain ⟨hpc3, hmem3, hr8, hr9, hdst1, hoth3⟩ := hP3
+            have hct3 : CodeAt prog st3.pc [.jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
               have hhd := (CodeAt.head htail0).2.2.2
               simpa [hpc3, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
-            obtain ⟨_, hpcM, hinsnM⟩ := CodeAt.singleton hct3
-            refine ExecSteps.step1 hpcM hinsnM
-              (st' := { (({ st3 with cu := st3.cu - 1 } : VmState).setReg dst res) with pc := st3.pc + 1 }) ?_
+            obtain ⟨_, hpcJ, hinsnJ, _⟩ := CodeAt.head hct3
+            refine ExecSteps.step1 hpcJ hinsnJ
+              (st' := { st3 with cu := st3.cu - 1, pc := st3.pc + 2 }) ?_
             intro hcu
-            have hs := stepInsn_at hcu hpcM hinsnM
-            simp only [evalAlu64] at hs
+            have hs := stepInsn_at hcu hpcJ hinsnJ
             change stepInsn prog defaultSyscallHandler st3 =
-              .cont { (({ st3 with cu := st3.cu - 1 } : VmState).setReg dst (st3.getReg 8)) with pc := st3.pc + 1 } at hs
-            rw [hr8_3] at hs
-            refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-            exact ⟨by dsimp only; simp [slotsLen_append, Insn.slots]; omega, hmem3,
-              vmState_getReg_setReg_self _ dst _ (by simp; omega),
-              fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth3 r hr7)⟩
-        | none =>
-          simp only [ha64] at hemit
-          cases ha32 : primOpToAlu32? op with
-          | some aop =>
-            simp only [ha32, pure, Except.pure, Except.ok.injEq] at hemit
-            subst hemit
-            rw [evalPrimOp_eq_alu32 ha32 lv rv]
-            cases hev : evalAlu32 .v3 aop false lv rv with
-            | none =>
-              refine ⟨lInsns.length + rInsns.length + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
-              have hpre := hprefix [.alu32Reg aop 8 9, .alu64Reg .mov dst 8] st hsz hagree hcode
-              obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
-              refine ExecSteps.then_halt hpre fun st2 hP2 hsz2 _ => ?_
-              obtain ⟨hpc2, _, hr8, hr9, _⟩ := hP2
-              have hct2 : CodeAt prog st2.pc [.alu32Reg aop 8 9, .alu64Reg .mov dst 8] := by
+              .cont { st3 with cu := st3.cu - 1, pc := if evalJcc64 cond (st3.getReg 8) (st3.getReg 9) then jumpTargetPc st3.pc 1 else st3.pc + 1 } at hs
+            rw [hr8, hr9, hcond, jumpTargetPc_one] at hs
+            simp only [↓reduceIte] at hs
+            exact ⟨hs, rfl, rfl, rfl, by simp [slotsLen_append, Insn.slots]; omega, hmem3, hdst1, hoth3⟩
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            refine ⟨lInsns.length + rInsns.length + 1 + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
+            have hpre := hprefix [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] st hsz hagree hcode
+            obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
+            have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
+                st3.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem ∧
+                st3.getReg 8 = lv ∧ st3.getReg 9 = rv ∧
+                ∀ r, r.toNat < 7 → r ≠ dst → st3.getReg r = st.getReg r) := by
+              refine ExecSteps.trans hpre fun st2 hP2 hsz2 _ => ?_
+              obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
+              have hct2 : CodeAt prog st2.pc [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
                 rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact htail0
-              obtain ⟨hver, hpcA, hinsnA, _⟩ := CodeAt.head hct2
-              refine ReachesHalt.step1 fun hcu => ?_
-              have hs := stepInsn_at hcu hpcA hinsnA
-              change stepInsn prog defaultSyscallHandler st2 =
-                match evalAlu32 prog.version aop false (st2.getReg 8) (st2.getReg 9) with
-                | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1, faultKind := divFaultKind32 aop (st2.getReg 8) (st2.getReg 9) }
-                | some v => .cont { ({ st2 with cu := st2.cu - 1 }).setReg 8 v with pc := st2.pc + 1 } at hs
-              rw [hver, hr8, hr9, hev] at hs
-              exact ⟨_, hs, trivial⟩
-            | some res =>
-              refine ⟨lInsns.length + rInsns.length + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
-              have hpre := hprefix [.alu32Reg aop 8 9, .alu64Reg .mov dst 8] st hsz hagree hcode
-              obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
-              have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                  st3.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem ∧
-                  st3.getReg 8 = res ∧ ∀ r, r.toNat < 7 → st3.getReg r = st.getReg r) := by
-                refine ExecSteps.trans hpre fun st2 hP2 hsz2 _ => ?_
-                obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-                have hct2 : CodeAt prog st2.pc [.alu32Reg aop 8 9, .alu64Reg .mov dst 8] := by
-                  rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact htail0
-                obtain ⟨hver, hpcA, hinsnA, _⟩ := CodeAt.head hct2
-                refine ExecSteps.step1 hpcA hinsnA
-                  (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg 8 res) with pc := st2.pc + 1 }) ?_
-                intro hcu
-                have hs := stepInsn_at hcu hpcA hinsnA
-                change stepInsn prog defaultSyscallHandler st2 =
-                  match evalAlu32 prog.version aop false (st2.getReg 8) (st2.getReg 9) with
-                  | none => .halt .divByZeroOrOverflow { st2 with cu := st2.cu - 1, faultKind := divFaultKind32 aop (st2.getReg 8) (st2.getReg 9) }
-                  | some v => .cont { ({ st2 with cu := st2.cu - 1 }).setReg 8 v with pc := st2.pc + 1 } at hs
-                rw [hver, hr8, hr9, hev] at hs; dsimp only at hs
-                refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-                exact ⟨by dsimp only; omega, hmem2, vmState_getReg_setReg_self _ 8 _ (by simp; omega),
-                  fun r hr7 => (vmState_getReg_setReg_ne _ 8 r _ (fun h => by subst h; simp at * <;> omega)).trans (hoth2 r hr7)⟩
+              obtain ⟨_, hpc1, hinsn1, _⟩ := CodeAt.head hct2
+              refine ExecSteps.step1 hpc1 hinsn1
+                (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg dst 1) with pc := st2.pc + 1 }) ?_
+              intro hcu
+              have hs := stepInsn_at hcu hpc1 hinsn1
+              have hs1 : sext32To64 (1 : Int32) = (1 : UInt64) := rfl
+              simp only [evalAlu64, hs1] at hs
+              refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
+              exact ⟨by dsimp only; omega, hmem2,
+                (vmState_getReg_setReg_ne _ dst 8 _ (fun h => by subst h; simp at * <;> omega)).trans hr8,
+                (vmState_getReg_setReg_ne _ dst 9 _ (fun h => by subst h; simp at * <;> omega)).trans hr9,
+                fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth2 r hr7)⟩
+            have hstep34 : ExecSteps prog (lInsns.length + rInsns.length + 1 + 1) st (fun st4 =>
+                st4.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 + 1 ∧ st4.mem = st.mem ∧
+                ∀ r, r.toNat < 7 → r ≠ dst → st4.getReg r = st.getReg r) := by
               refine ExecSteps.trans hstep23 fun st3 hP3 hsz3 _ => ?_
-              obtain ⟨hpc3, hmem3, hr8_3, hoth3⟩ := hP3
-              have hct3 : CodeAt prog st3.pc [.alu64Reg .mov dst 8] := by
+              obtain ⟨hpc3, hmem3, hr8, hr9, hoth3⟩ := hP3
+              have hct3 : CodeAt prog st3.pc [.jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
                 have hhd := (CodeAt.head htail0).2.2.2
                 simpa [hpc3, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
-              obtain ⟨_, hpcM, hinsnM⟩ := CodeAt.singleton hct3
-              refine ExecSteps.step1 hpcM hinsnM
-                (st' := { (({ st3 with cu := st3.cu - 1 } : VmState).setReg dst res) with pc := st3.pc + 1 }) ?_
+              obtain ⟨_, hpcJ, hinsnJ, _⟩ := CodeAt.head hct3
+              refine ExecSteps.step1 hpcJ hinsnJ
+                (st' := { st3 with cu := st3.cu - 1, pc := st3.pc + 1 }) ?_
               intro hcu
-              have hs := stepInsn_at hcu hpcM hinsnM
-              simp only [evalAlu64] at hs
+              have hs := stepInsn_at hcu hpcJ hinsnJ
               change stepInsn prog defaultSyscallHandler st3 =
-                .cont { (({ st3 with cu := st3.cu - 1 } : VmState).setReg dst (st3.getReg 8)) with pc := st3.pc + 1 } at hs
-              rw [hr8_3] at hs
-              refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-              exact ⟨by dsimp only; simp [slotsLen_append, Insn.slots]; omega, hmem3,
-                vmState_getReg_setReg_self _ dst _ (by simp; omega),
-                fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth3 r hr7)⟩
-          | none =>
-            simp only [ha32] at hemit
-            cases hcmp : primOpToCmp? op with
-            | none => simp [hcmp] at hemit
-            | some cond =>
-              simp only [hcmp, pure, Except.pure, Except.ok.injEq] at hemit
-              subst hemit
-              rw [evalPrimOp_eq_cmp hcmp lv rv]
-              dsimp only
-              cases hcond : evalJcc64 cond lv rv with
-              | true =>
-                simp only [↓reduceIte]
-                refine ⟨lInsns.length + rInsns.length + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
-                have hpre := hprefix [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] st hsz hagree hcode
-                obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
-                have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                    st3.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem ∧
-                    st3.getReg 8 = lv ∧ st3.getReg 9 = rv ∧ st3.getReg dst = 1 ∧
-                    ∀ r, r.toNat < 7 → r ≠ dst → st3.getReg r = st.getReg r) := by
-                  refine ExecSteps.trans hpre fun st2 hP2 hsz2 _ => ?_
-                  obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-                  have hct2 : CodeAt prog st2.pc [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
-                    rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact htail0
-                  obtain ⟨_, hpc1, hinsn1, _⟩ := CodeAt.head hct2
-                  refine ExecSteps.step1 hpc1 hinsn1
-                    (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg dst 1) with pc := st2.pc + 1 }) ?_
-                  intro hcu
-                  have hs := stepInsn_at hcu hpc1 hinsn1
-                  have hs1 : sext32To64 (1 : Int32) = (1 : UInt64) := rfl
-                  simp only [evalAlu64, hs1] at hs
-                  refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-                  exact ⟨by dsimp only; omega, hmem2,
-                    (vmState_getReg_setReg_ne _ dst 8 _ (fun h => by subst h; simp at * <;> omega)).trans hr8,
-                    (vmState_getReg_setReg_ne _ dst 9 _ (fun h => by subst h; simp at * <;> omega)).trans hr9,
-                    vmState_getReg_setReg_self _ dst 1 (by simp; omega),
-                    fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth2 r hr7)⟩
-                refine ExecSteps.trans hstep23 fun st3 hP3 hsz3 _ => ?_
-                obtain ⟨hpc3, hmem3, hr8, hr9, hdst1, hoth3⟩ := hP3
-                have hct3 : CodeAt prog st3.pc [.jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
-                  have hhd := (CodeAt.head htail0).2.2.2
-                  simpa [hpc3, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
-                obtain ⟨_, hpcJ, hinsnJ, _⟩ := CodeAt.head hct3
-                refine ExecSteps.step1 hpcJ hinsnJ
-                  (st' := { st3 with cu := st3.cu - 1, pc := st3.pc + 2 }) ?_
-                intro hcu
-                have hs := stepInsn_at hcu hpcJ hinsnJ
-                change stepInsn prog defaultSyscallHandler st3 =
-                  .cont { st3 with cu := st3.cu - 1, pc := if evalJcc64 cond (st3.getReg 8) (st3.getReg 9) then jumpTargetPc st3.pc 1 else st3.pc + 1 } at hs
-                rw [hr8, hr9, hcond, jumpTargetPc_one] at hs
-                simp only [↓reduceIte] at hs
-                exact ⟨hs, rfl, rfl, rfl, by simp [slotsLen_append, Insn.slots]; omega, hmem3, hdst1, hoth3⟩
-              | false =>
-                simp only [Bool.false_eq_true, ↓reduceIte]
-                refine ⟨lInsns.length + rInsns.length + 1 + 1 + 1, by simp; omega, fun st hsz hagree hcode => ?_⟩
-                have hpre := hprefix [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] st hsz hagree hcode
-                obtain ⟨_, htail0⟩ := CodeAt.split_append hcode
-                have hstep23 : ExecSteps prog (lInsns.length + rInsns.length + 1) st (fun st3 =>
-                    st3.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 ∧ st3.mem = st.mem ∧
-                    st3.getReg 8 = lv ∧ st3.getReg 9 = rv ∧
-                    ∀ r, r.toNat < 7 → r ≠ dst → st3.getReg r = st.getReg r) := by
-                  refine ExecSteps.trans hpre fun st2 hP2 hsz2 _ => ?_
-                  obtain ⟨hpc2, hmem2, hr8, hr9, hoth2⟩ := hP2
-                  have hct2 : CodeAt prog st2.pc [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
-                    rw [hpc2, Nat.add_assoc, ← slotsLen_append]; exact htail0
-                  obtain ⟨_, hpc1, hinsn1, _⟩ := CodeAt.head hct2
-                  refine ExecSteps.step1 hpc1 hinsn1
-                    (st' := { (({ st2 with cu := st2.cu - 1 } : VmState).setReg dst 1) with pc := st2.pc + 1 }) ?_
-                  intro hcu
-                  have hs := stepInsn_at hcu hpc1 hinsn1
-                  have hs1 : sext32To64 (1 : Int32) = (1 : UInt64) := rfl
-                  simp only [evalAlu64, hs1] at hs
-                  refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-                  exact ⟨by dsimp only; omega, hmem2,
-                    (vmState_getReg_setReg_ne _ dst 8 _ (fun h => by subst h; simp at * <;> omega)).trans hr8,
-                    (vmState_getReg_setReg_ne _ dst 9 _ (fun h => by subst h; simp at * <;> omega)).trans hr9,
-                    fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth2 r hr7)⟩
-                have hstep34 : ExecSteps prog (lInsns.length + rInsns.length + 1 + 1) st (fun st4 =>
-                    st4.pc = st.pc + slotsLen lInsns + slotsLen rInsns + 1 + 1 ∧ st4.mem = st.mem ∧
-                    ∀ r, r.toNat < 7 → r ≠ dst → st4.getReg r = st.getReg r) := by
-                  refine ExecSteps.trans hstep23 fun st3 hP3 hsz3 _ => ?_
-                  obtain ⟨hpc3, hmem3, hr8, hr9, hoth3⟩ := hP3
-                  have hct3 : CodeAt prog st3.pc [.jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0] := by
-                    have hhd := (CodeAt.head htail0).2.2.2
-                    simpa [hpc3, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
-                  obtain ⟨_, hpcJ, hinsnJ, _⟩ := CodeAt.head hct3
-                  refine ExecSteps.step1 hpcJ hinsnJ
-                    (st' := { st3 with cu := st3.cu - 1, pc := st3.pc + 1 }) ?_
-                  intro hcu
-                  have hs := stepInsn_at hcu hpcJ hinsnJ
-                  change stepInsn prog defaultSyscallHandler st3 =
-                    .cont { st3 with cu := st3.cu - 1, pc := if evalJcc64 cond (st3.getReg 8) (st3.getReg 9) then jumpTargetPc st3.pc 1 else st3.pc + 1 } at hs
-                  rw [hr8, hr9, hcond] at hs
-                  simp only [Bool.false_eq_true, ↓reduceIte] at hs
-                  exact ⟨hs, rfl, rfl, rfl, by dsimp only; omega, hmem3, hoth3⟩
-                refine ExecSteps.trans hstep34 fun st4 hP4 hsz4 _ => ?_
-                obtain ⟨hpc4, hmem4, hoth4⟩ := hP4
-                have hct4 : CodeAt prog st4.pc [.alu64Imm .mov dst 0] := by
-                  have hhd := (CodeAt.head (CodeAt.head htail0).2.2.2).2.2.2
-                  simpa [hpc4, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
-                obtain ⟨_, hpc0, hinsn0⟩ := CodeAt.singleton hct4
-                refine ExecSteps.step1 hpc0 hinsn0
-                  (st' := { (({ st4 with cu := st4.cu - 1 } : VmState).setReg dst 0) with pc := st4.pc + 1 }) ?_
-                intro hcu
-                have hs := stepInsn_at hcu hpc0 hinsn0
-                have hs0 : sext32To64 (0 : Int32) = (0 : UInt64) := rfl
-                simp only [evalAlu64, hs0] at hs
-                refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
-                exact ⟨by dsimp only; simp [slotsLen_append, Insn.slots]; omega, hmem4,
-                  vmState_getReg_setReg_self _ dst 0 (by simp; omega),
-                  fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth4 r hr7 hrNe)⟩
+                .cont { st3 with cu := st3.cu - 1, pc := if evalJcc64 cond (st3.getReg 8) (st3.getReg 9) then jumpTargetPc st3.pc 1 else st3.pc + 1 } at hs
+              rw [hr8, hr9, hcond] at hs
+              simp only [Bool.false_eq_true, ↓reduceIte] at hs
+              exact ⟨hs, rfl, rfl, rfl, by dsimp only; omega, hmem3, hoth3⟩
+            refine ExecSteps.trans hstep34 fun st4 hP4 hsz4 _ => ?_
+            obtain ⟨hpc4, hmem4, hoth4⟩ := hP4
+            have hct4 : CodeAt prog st4.pc [.alu64Imm .mov dst 0] := by
+              have hhd := (CodeAt.head (CodeAt.head htail0).2.2.2).2.2.2
+              simpa [hpc4, slotsLen_append, Insn.slots, Nat.add_assoc] using hhd
+            obtain ⟨_, hpc0, hinsn0⟩ := CodeAt.singleton hct4
+            refine ExecSteps.step1 hpc0 hinsn0
+              (st' := { (({ st4 with cu := st4.cu - 1 } : VmState).setReg dst 0) with pc := st4.pc + 1 }) ?_
+            intro hcu
+            have hs := stepInsn_at hcu hpc0 hinsn0
+            have hs0 : sext32To64 (0 : Int32) = (0 : UInt64) := rfl
+            simp only [evalAlu64, hs0] at hs
+            refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, ?_⟩
+            exact ⟨by dsimp only; simp [slotsLen_append, Insn.slots]; omega, hmem4,
+              vmState_getReg_setReg_self _ dst 0 (by simp; omega),
+              fun r hr7 hrNe => (vmState_getReg_setReg_ne _ dst r _ hrNe).trans (hoth4 r hr7 hrNe)⟩
+
 
 /-- Soundness of `emitManyRhs` for both normal values (including direct `alu64Imm` and
     direct-`dst` `.endian`) and `.divByZeroOrOverflow` traps! -/

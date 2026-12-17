@@ -302,24 +302,77 @@ def alu64Imm? (op : LcnfPrimOp) (rv : UInt64) : Option (AluOp × Int32) :=
   else
     none
 
-/-- Fallback register-operand emitter for binary primitive operations using scratch `r8, r9`. -/
+/-- The register holding an atomic `.many` argument and the instructions that put it there:
+    a variable is read in its register (no instruction); a literal is loaded into `scratch`. -/
+def argReg (scratch : Reg) (regMap : RegMap) : LcnfArg → Except CompileError (List Insn × Reg)
+  | .var id =>
+    match regMapLookup regMap id with
+    | none   => throw (.unboundVar id)
+    | some r => return ([], r)
+  | .litU64 v => return (emitLoadU64 scratch v, scratch)
+  | .erased   => throw .illTyped
+
+/-- Width of a register-register ALU instruction. -/
+inductive AluWidth where
+  | w64
+  | w32
+  deriving Repr, DecidableEq, Inhabited
+
+/-- The instruction `d := d op s` of width `w`. -/
+def AluWidth.insn : AluWidth → AluOp → Reg → Reg → Insn
+  | .w64, op, d, s => .alu64Reg op d s
+  | .w32, op, d, s => .alu32Reg op d s
+
+/-- What `AluWidth.insn w op` computes from its two operands in sBPF v3 (`none`: the
+    instruction faults). -/
+def AluWidth.eval : AluWidth → AluOp → UInt64 → UInt64 → Option UInt64
+  | .w64, op, a, b => evalAlu64 .v3 op false a b
+  | .w32, op, a, b => evalAlu32 .v3 op false a b
+
+/-- The ALU instruction of a 64-bit or 32-bit arithmetic primitive. -/
+def primOpAlu? (op : LcnfPrimOp) : Option (AluWidth × AluOp) :=
+  match primOpToAlu64? op with
+  | some aop => some (.w64, aop)
+  | none => (primOpToAlu32? op).map fun aop => (.w32, aop)
+
+/-- ALU operations whose result does not depend on the order of the operands. -/
+def aluCommutes : AluOp → Bool
+  | .add | .mul | .and | .or | .xor => true
+  | _ => false
+
+/-- `dst := lhs op rhs` with register operands. `rhs` is read in its register (a literal is
+    loaded into `r9`). When that register is not `dst`, `lhs` is moved into `dst` (no instruction
+    when it is there) and `op dst rhs` follows. When `rhs` lives in `dst` and `op` commutes, the
+    code is `op dst lhs` (a literal `lhs` is loaded into `r8`); otherwise `lhs` is loaded into
+    `r8`, `op r8 dst` and `mov dst r8`. -/
+def emitAluOp (regMap : RegMap) (dst : Reg) (w : AluWidth) (aop : AluOp) (lhs rhs : LcnfArg) :
+    Except CompileError (List Insn) := do
+  let (rPre, rS) ← argReg 9 regMap rhs
+  if rS != dst then
+    let lInsns ← emitLoadArg dst regMap lhs
+    return rPre ++ lInsns ++ [w.insn aop dst rS]
+  else if aluCommutes aop then
+    let (lPre, rL) ← argReg 8 regMap lhs
+    return lPre ++ [w.insn aop dst rL]
+  else
+    let lInsns ← emitLoadArg 8 regMap lhs
+    return lInsns ++ [w.insn aop 8 dst, .alu64Reg .mov dst 8]
+
+/-- `dst := lhs op rhs` for a binary primitive with register operands: `emitAluOp` for
+    arithmetic, and for a comparison `mov dst, 1; jcc lhs, rhs, +1; mov dst, 0` with the
+    operands loaded into `r8` and `r9`. -/
 def emitPrimOpReg (regMap : RegMap) (dst : Reg) (op : LcnfPrimOp) (lhs rhs : LcnfArg) :
     Except CompileError (List Insn) := do
-  let lInsns ← emitLoadArg 8 regMap lhs
-  let rInsns ← emitLoadArg 9 regMap rhs
-  match primOpToAlu64? op with
-  | some aop =>
-    return lInsns ++ rInsns ++ [.alu64Reg aop 8 9, .alu64Reg .mov dst 8]
+  match primOpAlu? op with
+  | some (w, aop) => emitAluOp regMap dst w aop lhs rhs
   | none =>
-    match primOpToAlu32? op with
-    | some aop =>
-      return lInsns ++ rInsns ++ [.alu32Reg aop 8 9, .alu64Reg .mov dst 8]
-    | none =>
-      match primOpToCmp? op with
-      | some cond =>
-        return lInsns ++ rInsns ++
-          [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0]
-      | none => throw .illTyped
+    match primOpToCmp? op with
+    | some cond =>
+      let lInsns ← emitLoadArg 8 regMap lhs
+      let rInsns ← emitLoadArg 9 regMap rhs
+      return lInsns ++ rInsns ++
+        [.alu64Imm .mov dst 1, .jcc64Reg cond 8 9 1, .alu64Imm .mov dst 0]
+    | none => throw .illTyped
 
 /-- Emit a `.many`-quantity `LcnfLetRhs` into destination register `dst < 7`.
     Emits direct `alu64Imm` when `rhs` is a signed `Int32`-fitting immediate for supported

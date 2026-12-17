@@ -13,8 +13,11 @@ and computed input addresses have no privileged status in the proof.
 namespace Trjitt.Decompile
 open Sbpf
 
-def entry (pc : Nat) (b : ByteArray) (sp : UInt64) : Snap :=
-  ⟨pc, #[0, base, 0, 0, 0, 0, 0, 0, 0, 0, sp], b⟩
+/-- The machine at a program's entry: r1 the input region, r10 the frame
+    pointer `sp`, and r2 what the runtime passes there (the instruction-data
+    address under `provide_instruction_data_offset_in_vm_r2`, zero before it). -/
+def entry (pc : Nat) (b : ByteArray) (sp : UInt64) (r2 : UInt64 := 0) : Snap :=
+  ⟨pc, #[0, base, r2, 0, 0, 0, 0, 0, 0, 0, sp], b⟩
 
 /-- One eight-byte record from the relocated text. -/
 def word (b : ByteArray) : RawWord := (readRawWord b 0).getD default
@@ -103,7 +106,7 @@ elab "#decompile " name:ident " from "
   let certName := mkIdent (name.getId.appendAfter "_returns")
   let mut buf ← `(b)
   let mut regs := (← `(0)) |> Array.replicate 11
-  regs := (regs.set! 1 (← `(base))).set! 10 (← `(sp))
+  regs := ((regs.set! 1 (← `(base))).set! 2 (← `(r2))).set! 10 (← `(sp))
   let mut facts : Array Term := #[]
   let mut guards : Array Term := #[]
   let mut edges : Array Term := #[]
@@ -227,10 +230,10 @@ elab "#decompile " name:ident " from "
   elabCommand (← `(instance (b : ByteArray) : Decidable ($guardName b) := by
     unfold $guardName:ident
     infer_instance))
-  elabCommand (← `(def $name (b : ByteArray) (sp : UInt64) : Snap := $final))
+  elabCommand (← `(def $name (b : ByteArray) (sp : UInt64) (r2 : UInt64 := 0) : Snap := $final))
   elabCommand (← `(theorem $certName {p : VerifiedProgram} {text b : ByteArray} (sp : UInt64)
-      (hd : Decoded p .v0 text false) (hc : $codeName text) (h : $guardName b) :
-      Returns p (entry $(lit slots[0]!.1) b sp) $(lit slots.size) ($name b sp) := by
+      {r2 : UInt64} (hd : Decoded p .v0 text false) (hc : $codeName text) (h : $guardName b) :
+      Returns p (entry $(lit slots[0]!.1) b sp r2) $(lit slots.size) ($name b sp r2) := by
     have hsize := h.1
     have hg := h.2
     exact Path.exit $path $exitProof))

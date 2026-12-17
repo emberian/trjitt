@@ -115,19 +115,20 @@ end OwnerInput
 /-- Exact reference execution from the same VM initializer as the mainnet benchmark. -/
 theorem Certificate.scenario {elf b : ByteArray} (c : Certificate elf)
     (h : transferGuard b)
-    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 76 ≤ cu.toInt) :
-    let vm := scenarioVm c.image c.prog b cu
+    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 76 ≤ cu.toInt)
+    (r2 : UInt64 := 0) :
+    let vm := scenarioVm c.image c.prog b cu r2
     runFuel c.prog sys (fuel + 76) vm =
-      .halt .ok ((transfer b 0x200001000).vm vm (cu - 76)) := by
-  let vm := scenarioVm c.image c.prog b cu
+      .halt .ok ((transfer b 0x200001000 r2).vm vm (cu - 76)) := by
+  let vm := scenarioVm c.image c.prog b cu r2
   have hs : StackBelow vm := by
     simp only [StackBelow, vm, scenarioVm, zeroByteArray, ElfReloc.zeroByteArray_size, c.version]
     split <;> decide
-  have he : (entry c.prog.entryPc b 0x200001000).vm vm cu = vm := by
+  have he : (entry c.prog.entryPc b 0x200001000 r2).vm vm cu = vm := by
     dsimp only [vm, scenarioVm]
     rw [c.version]
     rfl
-  have hr := c.run h 0x200001000 sys vm cu fuel hs budget
+  have hr := c.run h 0x200001000 sys vm cu fuel hs budget r2
   rw [he] at hr
   exact hr
 

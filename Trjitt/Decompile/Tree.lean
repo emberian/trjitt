@@ -454,11 +454,12 @@ elab "#decompile_tree " name:ident " from " start:num " stop " "[" stops:num,* "
   let rootSound := mkIdent (n.appendAfter "_sound")
   let first := blockName n startPc
   let firstSound := soundName n startPc
-  elabCommand (← `(def $name (b : ByteArray) (sp : UInt64) : Outcome :=
-    $first b 0 base 0 0 0 0 0 0 0 0 sp))
+  elabCommand (← `(def $name (b : ByteArray) (sp : UInt64) (r2 : UInt64 := 0) : Outcome :=
+    $first b 0 base r2 0 0 0 0 0 0 0 sp))
   elabCommand (← `(theorem $rootSound {p : VerifiedProgram} {text : ByteArray}
-      (hd : Decoded p .v0 text false) (hc : $codeName text) (b : ByteArray) (sp : UInt64) :
-      Outcome.Sound p (entry $(lit startPc) b sp) ($name b sp) :=
-    $firstSound hd hc b 0 base 0 0 0 0 0 0 0 0 sp))
+      (hd : Decoded p .v0 text false) (hc : $codeName text) (b : ByteArray) (sp : UInt64)
+      (r2 : UInt64 := 0) :
+      Outcome.Sound p (entry $(lit startPc) b sp r2) ($name b sp r2) :=
+    $firstSound hd hc b 0 base r2 0 0 0 0 0 0 0 sp))
 
 end Trjitt.Decompile

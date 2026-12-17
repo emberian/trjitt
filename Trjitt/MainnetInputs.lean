@@ -83,7 +83,7 @@ def genericScenarios (programId : ByteArray) : Array ExecScenario :=
     { label := "1-account+8B-ix", input := in1 }]
 
 def scenarioVm (loaded : LoadedElf) (prog : VerifiedProgram) (input : ByteArray)
-    (cuLimit : Int64) : VmState :=
+    (cuLimit : Int64) (r2 : UInt64 := 0) : VmState :=
   let hasInternalCalls := prog.insns.any fun o => match o with
     | some (.callImm _) | some (.callReg _) => true
     | _ => false
@@ -97,7 +97,7 @@ def scenarioVm (loaded : LoadedElf) (prog : VerifiedProgram) (input : ByteArray)
   let roVaddr := if loaded.version.lowerRodataVaddr then 0 else loaded.rodataVaddr
   let heapSize := 32768
   {
-    regs   := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, initR10]
+    regs   := #[0, 0x400000000, r2, 0, 0, 0, 0, 0, 0, 0, initR10]
     pc     := prog.entryPc
     cu     := cuLimit
     frames := #[]

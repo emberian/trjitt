@@ -132,9 +132,9 @@ variable {elf b : ByteArray}
 
 theorem Certificate.run (c : Certificate elf) (h : transferGuard b) (sp : UInt64)
     (sys : SyscallHandler) (f : VmState) (cu : Int64) (fuel : Nat)
-    (stack : StackBelow f) (budget : 76 ≤ cu.toInt) :
-    runFuel c.prog sys (fuel + 76) ((entry c.prog.entryPc b sp).vm f cu) =
-      .halt .ok ((transfer b sp).vm f (cu - 76)) := by
+    (stack : StackBelow f) (budget : 76 ≤ cu.toInt) (r2 : UInt64 := 0) :
+    runFuel c.prog sys (fuel + 76) ((entry c.prog.entryPc b sp r2).vm f cu) =
+      .halt .ok ((transfer b sp r2).vm f (cu - 76)) := by
   have hv := c.verified
   rw [c.version] at hv
   obtain ⟨hd, he, cfg⟩ := decoded_config _ hv

@@ -1,3 +1,4 @@
+import Trjitt.Decompile.TransferChecked
 import Trjitt.Decompile.Checkpoints
 import Trjitt.MainnetInputs
 
@@ -38,6 +39,10 @@ def replayLoops {elf : ByteArray} (c : Image elf) : IO Unit := do
     let b := exampleInput fees skip
     let vm := scenarioVm c.loaded c.prog b 200000
     let sys := solanaBuiltinSyscallHandler
+    if !fees then
+      let checked ← IO.ofExcept (plain c b sys 200000 10000)
+      unless readU64LE checked.out.mem.input.data (dst (fields b)) == 250005 do
+        throw (IO.userError "incorrect base credit")
     let pc := if fees then 3681 else 39444
     let some part := c.graph.componentAt pc | throw (IO.userError "missing component")
     let fn ← if fees then IO.ofExcept (scan c) else pure part.fn

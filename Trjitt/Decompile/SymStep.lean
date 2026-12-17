@@ -1781,4 +1781,116 @@ theorem run_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : 
           · cases h
 
 
+/-! ## The built-in syscall handler -/
+
+theorem consume_isSome {s : VmState} {c : UInt64} (hc : Contract.Clean s)
+    (hle : (c.toNat : Int) ≤ s.cu.toInt) : ∃ s1, consumeCu s c = some s1 := by
+  unfold consumeCu
+  have hge0 : 0 ≤ s.cu.toInt := by
+    have := Int64.le_iff_toInt_le.mp hc
+    exact this
+  have hbv : s.cu.toBitVec.toNat = s.cu.toUInt64.toNat := rfl
+  have hcuInt : s.cu.toInt = s.cu.toBitVec.toInt := rfl
+  have hcond := BitVec.toInt_eq_toNat_cond s.cu.toBitVec
+  have hltHalf : 2 * s.cu.toBitVec.toNat < 2 ^ 64 := by
+    by_cases hlt : 2 * s.cu.toBitVec.toNat < 2 ^ 64
+    · exact hlt
+    · simp only [hlt, ↓reduceIte] at hcond
+      have hbound : s.cu.toBitVec.toNat < 2 ^ 64 := s.cu.toBitVec.isLt
+      omega
+  have hstEq : s.cu.toInt = (s.cu.toUInt64.toNat : Int) := by
+    rw [hcuInt, hcond]
+    simp only [hltHalf, ↓reduceIte]
+    rw [hbv]
+  have h1 : ¬ s.cu < 0 := by
+    rw [Int64.lt_iff_toInt_lt]
+    change ¬ s.cu.toInt < 0
+    omega
+  have h2 : ¬ c > s.cu.toUInt64 := by
+    rw [GT.gt, UInt64.lt_iff_toNat_lt]
+    omega
+  simp [h1, h2]
+
+theorem blit_some {m : GuestMem} {a len : UInt64} {rid : MemRegionId} {off : Nat}
+    (hl : Contract.locate m a len = some (rid, off)) (hw : Contract.writable m rid = true)
+    (buf : ByteArray) (o : Nat) : ∃ m', blitGuestSliceFrom m a buf o len = some m' := by
+  unfold blitGuestSliceFrom
+  split
+  · exact ⟨_, rfl⟩
+  · unfold Contract.locate at hl
+    cases h1 : m.stack.offsetOf a len with
+    | some o1 =>
+      rw [h1] at hl; cases hl
+      simp [h1, show m.stack.writable = true from hw]
+    | none =>
+      rw [h1] at hl
+      cases h2 : m.input.offsetOf a len with
+      | some o2 =>
+        rw [h2] at hl; cases hl
+        simp [h1, h2, show m.input.writable = true from hw]
+      | none =>
+        rw [h2] at hl
+        cases h3 : m.heap.offsetOf a len with
+        | some o3 =>
+          rw [h3] at hl; cases hl
+          simp [h1, h2, h3, show m.heap.writable = true from hw]
+        | none => rw [h3] at hl; cases hl
+
+/-- trjitt's built-in handler continues on every copy and log the
+executor accepts. -/
+theorem sys_ok_builtin : SysOk solanaBuiltinSyscallHandler := by
+  refine ⟨fun t hc hcost hpre => ?_, fun t hc hcost hpre => ?_⟩
+  · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
+    have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
+    have hcont : ∃ t', solanaBuiltinSyscallHandler SYS_SOL_MEMCPY t = .cont t' := by
+      have e : solanaBuiltinSyscallHandler SYS_SOL_MEMCPY t =
+          match consumeCu t (Contract.memCost t) with
+          | none => .halt .outOfCompute { t with cu := -1 }
+          | some s1 =>
+            if t.getReg 3 > 0 && absDiffU64 (t.getReg 1) (t.getReg 2) < t.getReg 3 then
+              .halt .syscallAbort s1
+            else
+              match resolveReadSlice s1.mem (t.getReg 2) (t.getReg 3) with
+              | none => .halt .accessViolation s1
+              | some (srcBuf, srcOff) =>
+                match blitGuestSliceFrom s1.mem (t.getReg 1) srcBuf srcOff (t.getReg 3) with
+                | none => .halt .accessViolation s1
+                | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
+      rw [e, hs1]
+      dsimp only
+      rw [hm]
+      by_cases hz : t.getReg 3 = 0
+      · simp [hz, resolveReadSlice, blitGuestSliceFrom]
+      · obtain ⟨hle, ⟨buf, o, hres⟩, rid, off, hloc, hwr⟩ := hpre hz
+        obtain ⟨m', hb⟩ := blit_some hloc hwr buf o
+        have hnov : ¬ absDiffU64 (t.getReg 1) (t.getReg 2) < t.getReg 3 := UInt64.not_lt.mpr hle
+        simp [hnov, hres, hb]
+    obtain ⟨t', ht'⟩ := hcont
+    refine ⟨t', ht', Contract.memcpy_meets.result t t' hc ht', ?_⟩
+    have := Contract.memcpy_meets.within t hc
+    rw [ht'] at this
+    exact this
+  · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
+    have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
+    obtain ⟨buf, off, hres, hval⟩ := hpre
+    have e : solanaBuiltinSyscallHandler SYS_SOL_LOG t =
+        match consumeCu t (Contract.logCost t) with
+        | none => .halt .outOfCompute { t with cu := -1 }
+        | some s1 =>
+          match resolveReadSlice s1.mem (t.getReg 1) (t.getReg 2) with
+          | none => .halt .accessViolation s1
+          | some (buf, off) =>
+            if !isValidUtf8Slice buf off (t.getReg 2).toNat then .halt .syscallAbort s1
+            else .cont (s1.setReg 0 0) := rfl
+    have hcont : solanaBuiltinSyscallHandler SYS_SOL_LOG t = .cont (s1.setReg 0 0) := by
+      rw [e, hs1]
+      dsimp only
+      rw [hm, hres]
+      simp [hval]
+    exact ⟨_, hcont, Contract.log_meets.result t _ hc hcont⟩
+
+#trjitt_verify_axioms step_sound
+#trjitt_verify_axioms run_sound
+#trjitt_verify_axioms sys_ok_builtin
+
 end Trjitt.Decompile.Sym

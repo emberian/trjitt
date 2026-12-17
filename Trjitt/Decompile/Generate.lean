@@ -30,9 +30,9 @@ theorem loadAs {p : VerifiedProgram} {s : Snap} {w : MemWidth} {d r : Reg}
 
 open Lean Elab Command
 
-private def lit (n : Nat) : Term := Syntax.mkNumLit (toString n)
+def lit (n : Nat) : Term := Syntax.mkNumLit (toString n)
 
-private def fromHex (s : String) : CommandElabM ByteArray := do
+def fromHex (s : String) : CommandElabM ByteArray := do
   let mut b := ByteArray.empty
   let mut high := none
   for c in s.toList do
@@ -60,7 +60,7 @@ private def project (h : Term) (n : Nat) : CommandElabM Term := do
 private def snapshot (pc : Nat) (regs : Array Term) (b : Term) : CommandElabM Term := do
   `(Snap.mk $(lit pc) #[$regs,*] $b)
 
-private def alu (op : AluOp) (x y : Term) : CommandElabM Term := do
+def alu (op : AluOp) (x y : Term) : CommandElabM Term := do
   match op with
   | .mov => return y
   | .add => `($x + $y)

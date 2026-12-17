@@ -45,7 +45,6 @@ theorem settle_correct {b pre : ByteArray} {f : Fields} {fee : UInt64}
   have hfund := UInt64.le_iff_toNat_le.mp hb
   unfold balance at hc
   unfold Balances balance settle
-  dsimp only
   rw [keep _ _ (Or.inr (show src + 8 ≤ dst f by omega)), read64_write64 _ _ _ hsrc,
     read64_write64 _ (dst f) _ (by rwa [write64_size]), keep _ _ (Or.inr hm),
     keep _ _ (Or.inl hs), hdebit, UInt64.toNat_add, hdiff, Nat.mod_eq_of_lt hc]
@@ -58,8 +57,8 @@ theorem withhold_correct {b pre : ByteArray} {f : Fields} {fee : UInt64} {pos : 
     (order : src + 8 ≤ supply f ∧ supply f + 8 ≤ dst f ∧ dst f + 8 ≤ pos)
     (fits : pos + 8 ≤ pre.size ∧ balance pre pos + fee.toNat < 2^64)
     (unchanged : readU64LE pre pos = readU64LE b pos) :
-    Balances b (withhold pre pos fee) f fee ∧
-    balance (withhold pre pos fee) pos = balance b pos + fee.toNat := by
+    Balances b (withhold pos pre fee) f fee ∧
+    balance (withhold pos pre fee) pos = balance b pos + fee.toNat := by
   obtain ⟨a, m, d⟩ := order
   obtain ⟨sz, limit⟩ := fits
   unfold balance at limit

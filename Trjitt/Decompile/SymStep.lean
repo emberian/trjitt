@@ -713,6 +713,29 @@ theorem aluC_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {a b e : E} {cs
       | error _ => rw [hm] at h; cases h
       | ok e' => rw [hm] at h; cases h; exact mkAlu_sound ρ hv hm
 
+/-- An address `addrOf` takes is the register's value whenever the condition it assumed holds. -/
+theorem addrOf_sound {oracle : Option Env} {σ : St} {e : E} {v : UInt64}
+    {gs : List UInt64 × List UInt64} {cs : List Cond} {ρ : Env}
+    (h : addrOf oracle σ e = .ok (v, gs, cs)) (hc : ∀ x ∈ cs, x.holds ρ) : e.eval ρ = v := by
+  unfold addrOf at h
+  split at h
+  · cases h; rfl
+  · split at h
+    · cases h
+      have := hc _ (List.mem_singleton_self _)
+      simpa [Cond.holds, evalJcc, evalJcc64, E.eval] using this
+    · split at h
+      · cases h
+        have := hc _ (List.mem_singleton_self _)
+        simpa [Cond.holds, evalJcc, evalJcc64, E.eval] using this
+      · cases h
+
+/-- The relation does not look at the address guesses. -/
+theorem Rel.guess {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState} (h : Rel cx ρ c0 σ s)
+    (a b : List UInt64) : Rel cx ρ c0 { σ with guesses := a, guessed := b } s :=
+  ⟨h.pc, h.nregs, h.nsym, h.regs, h.nframes, h.frames, h.cu, h.stack, h.heap, h.input, h.rodata,
+    h.next, h.ext⟩
+
 /-! ## Bookkeeping -/
 
 @[simp] theorem St.write_used (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) (v : E) :
@@ -1397,6 +1420,7 @@ theorem step_ja (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ 
 
 theorem step_ldx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    (hcs : ∀ x ∈ conds, x.holds ρ)
     {w : MemWidth} {d src : Reg} {off : Int16} (hf : cx.code.fetch σ.pc = some (.ldx w d src off)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   have hF := ha.code _ _ hf
@@ -1408,8 +1432,12 @@ theorem step_ldx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ
   · rename_i hds
     rw [Bool.and_eq_true] at hds
     obtain ⟨hd, hsr⟩ := hds
-    split at hs
-    · rename_i base hbase
+    cases hg : addrOf oracle σ (σ.reg src) with
+    | error _ => rw [hg] at hs; cases hs
+    | ok q =>
+      obtain ⟨base, gs, cs⟩ := q
+      rw [hg] at hs
+      simp only [bind, Except.bind] at hs
       split at hs
       · rename_i r o' hl
         cases hld : σ.load cx r o' w with
@@ -1417,10 +1445,11 @@ theorem step_ldx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ
         | ok e =>
           rw [hld] at hs
           cases hs
+          have hbase := addrOf_sound hg hcs
           obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.put] using hb)
           obtain ⟨hmem, hfit⟩ := load_dispatch hR hl
           have he := load_eval hR hld hfit
-          have haddr : s.getReg src = base := by rw [hR.reg hsr, hbase]; rfl
+          have haddr : s.getReg src = base := by rw [hR.reg hsr]; exact hbase
           have hc : s.mem.loadWithCfg p.cfg w
               ({ s with cu := s.cu - 1 }.getReg src + Int64.toUInt64 (Int64.ofInt off.toInt)) =
               some (e.eval ρ) := by
@@ -1430,14 +1459,13 @@ theorem step_ldx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ
           rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
           dsimp only
           rw [hc]
-          refine Rel.jump (hT.put hd e) ?_
-          simp [VmState.setReg, hR.pc]
+          exact (Rel.jump (hT.put hd e) (by simp [VmState.setReg, hR.pc])).guess gs.1 gs.2
       · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
 
 theorem step_stx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    (hcs : ∀ x ∈ conds, x.holds ρ)
     {w : MemWidth} {d src : Reg} {off : Int16} (hf : cx.code.fetch σ.pc = some (.stx w d src off)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   have hF := ha.code _ _ hf
@@ -1449,14 +1477,19 @@ theorem step_stx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ
   · rename_i hds
     rw [Bool.and_eq_true] at hds
     obtain ⟨hd, hsr⟩ := hds
-    split at hs
-    · rename_i base hbase
+    cases hg : addrOf oracle σ (σ.reg d) with
+    | error _ => rw [hg] at hs; cases hs
+    | ok q =>
+      obtain ⟨base, gs, cs⟩ := q
+      rw [hg] at hs
+      simp only [bind, Except.bind] at hs
       split at hs
       · rename_i r o' hl
         cases hs
+        have hbase := addrOf_sound hg hcs
         obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.write_used] using hb)
         obtain ⟨hr, hmem, hfit⟩ := store_dispatch hR hl (v := (σ.reg src).eval ρ)
-        have haddr : s.getReg d = base := by rw [hR.reg hd, hbase]; rfl
+        have haddr : s.getReg d = base := by rw [hR.reg hd]; exact hbase
         have hc : s.mem.storeWithCfg p.cfg w
             ({ s with cu := s.cu - 1 }.getReg d + Int64.toUInt64 (Int64.ofInt off.toInt))
             ({ s with cu := s.cu - 1 }.getReg src) =
@@ -1467,14 +1500,13 @@ theorem step_stx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ
         rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
         dsimp only
         rw [hc]
-        refine Rel.jump (hT.write hr (σ.reg src) hfit) ?_
-        simp [hR.pc]
+        exact (Rel.jump (hT.write hr (σ.reg src) hfit) (by simp [hR.pc])).guess gs.1 gs.2
       · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
 
 theorem step_stImm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
+    (hcs : ∀ x ∈ conds, x.holds ρ)
     {w : MemWidth} {d : Reg} {off : Int16} {imm : Int32}
     (hf : cx.code.fetch σ.pc = some (.stImm w d off imm)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
@@ -1485,14 +1517,19 @@ theorem step_stImm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 
   dsimp only at hs
   split at hs
   · rename_i hd
-    split at hs
-    · rename_i base hbase
+    cases hg : addrOf oracle σ (σ.reg d) with
+    | error _ => rw [hg] at hs; cases hs
+    | ok q =>
+      obtain ⟨base, gs, cs⟩ := q
+      rw [hg] at hs
+      simp only [bind, Except.bind] at hs
       split at hs
       · rename_i r o' hl
         cases hs
+        have hbase := addrOf_sound hg hcs
         obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.write_used] using hb)
         obtain ⟨hr, hmem, hfit⟩ := store_dispatch hR hl (v := sext32To64 imm)
-        have haddr : s.getReg d = base := by rw [hR.reg hd, hbase]; rfl
+        have haddr : s.getReg d = base := by rw [hR.reg hd]; exact hbase
         have hc : s.mem.storeWithCfg p.cfg w
             ({ s with cu := s.cu - 1 }.getReg d + Int64.toUInt64 (Int64.ofInt off.toInt))
             (sext32To64 imm) =
@@ -1504,10 +1541,8 @@ theorem step_stImm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 
         rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
         dsimp only
         rw [hc]
-        refine Rel.jump (hT.write hr (.k (sext32To64 imm)) hfit) ?_
-        simp [hR.pc]
+        exact (Rel.jump (hT.write hr (.k (sext32To64 imm)) hfit) (by simp [hR.pc])).guess gs.1 gs.2
       · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
-    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
 
 theorem step_jcc64Imm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
@@ -1958,9 +1993,9 @@ theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cf
     | alu32Reg => exact step_alu32Reg ha hv hR hs hb hc hf
     | endian => exact step_endian ha hv hR hs hb hf
     | lddw => exact step_lddw ha hv hR hs hb hf
-    | ldx => exact step_ldx ha hv hR hs hb hf
-    | stx => exact step_stx ha hv hR hs hb hf
-    | stImm => exact step_stImm ha hv hR hs hb hf
+    | ldx => exact step_ldx ha hv hR hs hb hc hf
+    | stx => exact step_stx ha hv hR hs hb hc hf
+    | stImm => exact step_stImm ha hv hR hs hb hc hf
     | ja => exact step_ja ha hv hR hs hb hf
     | jcc64Imm => exact step_jcc64Imm ha hv hR hs hb hc hf
     | jcc64Reg => exact step_jcc64Reg ha hv hR hs hb hc hf

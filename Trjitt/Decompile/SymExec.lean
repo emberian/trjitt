@@ -5,9 +5,11 @@ import Trjitt.SvmSyscalls
 # A reflective symbolic executor for sBPF paths
 
 Registers and memory contents are expressions over the serialized input
-bytes and free parameters. Program counters, call frames and every address
-the program touches stay concrete. A branch whose condition does not fold
-to a constant follows a hint and records the condition it assumed; an unsigned
+bytes and free parameters. Program counters and call frames stay concrete. An
+address that does not fold to a constant takes the next value of `St.guesses` (or the
+oracle's) and the path assumes it, recording `address == value` as a branch records its
+direction (`addrOf`); the guesses a run took are logged in `St.guessed`. A branch
+whose condition does not fold to a constant follows a hint and records the condition it assumed; an unsigned
 division or remainder by a register that is not a constant records that the
 divisor is not zero (`aluC`), the condition under which the runtime does not fault.
 
@@ -271,6 +273,10 @@ structure St where
   steps : Nat
   /-- Writes to the further input regions, newest first: region, offset, width and value. -/
   ext : List (Nat × Nat × MemWidth × E) := []
+  /-- Values to take, in order, for addresses that are not constants (`addrOf`). -/
+  guesses : List UInt64 := []
+  /-- The values taken for such addresses, newest first. -/
+  guessed : List UInt64 := []
   deriving Repr, DecidableEq, Inhabited
 
 /-- Conditions assumed by the run. -/
@@ -477,6 +483,22 @@ def aluC (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : E) : Except String
     if !imm && (op == .div || op == .mod) then .ok (.alu w32 imm op a b, [.jcc w32 .ne b (.k 0) true])
     else do return (← mkAlu ver w32 imm op a b, [])
 
+/-- The value of an address register: its constant, or else the next of `σ.guesses` (or, with
+no guess left, the oracle's value), which the path then assumes: the condition `e == value`
+is recorded as a branch direction is, and the value is logged in `guessed`. The new guess
+lists come back with the value. -/
+def addrOf (oracle : Option Env) (σ : St) (e : E) :
+    Except String (UInt64 × (List UInt64 × List UInt64) × List Cond) :=
+  match e with
+  | .k v => .ok (v, (σ.guesses, σ.guessed), [])
+  | _ =>
+    match σ.guesses with
+    | g :: rest => .ok (g, (rest, g :: σ.guessed), [.jcc false .eq e (.k g) true])
+    | [] =>
+      match oracle with
+      | some ρ => .ok (e.eval ρ, ([], e.eval ρ :: σ.guessed), [.jcc false .eq e (.k (e.eval ρ)) true])
+      | none => .error s!"symbolic address at {σ.pc}"
+
 /-- A conditional branch: constant conditions fold, others follow the next
 hint (or the oracle) and record the condition they assumed. -/
 def branch (oracle : Option Env) (σ : St) (hints : List Bool) (w32 : Bool) (c : JmpCond)
@@ -526,19 +548,22 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
     next (σ1.put d (.k imm))
   | .ldx w d s off =>
     unless regOk d && regOk s do throw "register"
-    let .k base := σ.reg s | throw s!"symbolic load address at {σ.pc}"
+    let (base, gs, cs) ← addrOf oracle σ (σ.reg s)
     let some (r, o) := loadRegion cx (base + offU off) w.bytes | throw s!"load fault at {σ.pc}"
-    next (σ1.put d (← σ.load cx r o w))
+    let e ← σ.load cx r o w
+    .ok (.next { σ1.put d e with pc := σ.pc + i.slots, guesses := gs.1, guessed := gs.2 }, hints, cs)
   | .stx w d s off =>
     unless regOk d && regOk s do throw "register"
-    let .k base := σ.reg d | throw s!"symbolic store address at {σ.pc}"
+    let (base, gs, cs) ← addrOf oracle σ (σ.reg d)
     let some (r, o) := storeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
-    next (σ1.write r o w (σ.reg s))
+    .ok (.next { σ1.write r o w (σ.reg s) with
+      pc := σ.pc + i.slots, guesses := gs.1, guessed := gs.2 }, hints, cs)
   | .stImm w d off imm =>
     unless regOk d do throw "register"
-    let .k base := σ.reg d | throw s!"symbolic store address at {σ.pc}"
+    let (base, gs, cs) ← addrOf oracle σ (σ.reg d)
     let some (r, o) := storeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
-    next (σ1.write r o w (.k (sext32To64 imm)))
+    .ok (.next { σ1.write r o w (.k (sext32To64 imm)) with
+      pc := σ.pc + i.slots, guesses := gs.1, guessed := gs.2 }, hints, cs)
   | .ja off => .ok (.next { σ1 with pc := jumpTargetPc σ.pc off }, hints, [])
   | .jcc64Imm c d off imm =>
     unless regOk d do throw "register"

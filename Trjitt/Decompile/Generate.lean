@@ -47,17 +47,17 @@ def fromHex (s : String) : CommandElabM ByteArray := do
   unless high.isNone && b.size % 8 == 0 do throwError "expected whole sBPF slots"
   return b
 
-private def conjunction (xs : Array Term) : CommandElabM Term := do
+def conjunction (xs : Array Term) : CommandElabM Term := do
   let mut t ← `(True)
   for x in xs.reverse do t ← `($x ∧ $t)
   return t
 
-private def project (h : Term) (n : Nat) : CommandElabM Term := do
+def project (h : Term) (n : Nat) : CommandElabM Term := do
   let mut t := h
   for _ in [:n] do t ← `(($t).2)
   `(($t).1)
 
-private def snapshot (pc : Nat) (regs : Array Term) (b : Term) : CommandElabM Term := do
+def snapshot (pc : Nat) (regs : Array Term) (b : Term) : CommandElabM Term := do
   `(Snap.mk $(lit pc) #[$regs,*] $b)
 
 def alu (op : AluOp) (x y : Term) : CommandElabM Term := do
@@ -68,7 +68,7 @@ def alu (op : AluOp) (x y : Term) : CommandElabM Term := do
   | .and => `($x &&& $y)
   | _ => throwError "unsupported ALU op {repr op}"
 
-private def test (c : JmpCond) (x y : Term) : CommandElabM Term := do
+def test (c : JmpCond) (x y : Term) : CommandElabM Term := do
   let x ← `(($x : UInt64))
   match c with
   | .eq => `($x == $y)
@@ -77,7 +77,7 @@ private def test (c : JmpCond) (x y : Term) : CommandElabM Term := do
   | .lt => `(decide ($x < $y))
   | _ => throwError "unsupported jump {repr c}"
 
-private def width (w : MemWidth) : CommandElabM Term := do
+def width (w : MemWidth) : CommandElabM Term := do
   match w with
   | .b1 => `(MemWidth.b1)
   | .b8 => `(MemWidth.b8)

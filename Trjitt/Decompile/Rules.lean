@@ -260,5 +260,39 @@ theorem store (h : Fetch p s.pc (.stx w d r off))
   rw [hl]
   rfl
 
+theorem storeImm {imm : Int32} (h : Fetch p s.pc (.stImm w d off imm))
+    (ha : addr s d off = base + UInt64.ofNat i) (bound : base.toNat + i < UInt64.size)
+    (fit : i + w.bytes.toNat ≤ s.data.size) :
+    Edge p s { s with pc := s.pc + 1, data := writeBytesLE s.data i w (sext32To64 imm) } := by
+  intro sys f cu hf hc
+  obtain ⟨hs, hi⟩ := translate hf bound fit
+  obtain ⟨hg, hn⟩ := beyondStack hf p.cfg bound hs
+  let m := (s.vm f cu).mem
+  have hl : m.storeWithCfg p.cfg w (addr s d off) (sext32To64 imm) =
+      some { m with input := ⟨base, writeBytesLE s.data i w (sext32To64 imm), true⟩ } := by
+    cases cfg : p.cfg.enableStackFrameGaps <;>
+      simp only [GuestMem.storeWithCfg, cfg, Bool.not_false, Bool.not_true, Bool.false_eq_true,
+        ↓reduceIte, GuestMem.store, m, Snap.vm, ha, hs, hg, hn, hi]
+  have hcu := positive hc
+  dsimp only [m, Snap.vm] at hl ⊢
+  rw [stepInsn, ite_eq_right hcu, ite_eq_right (Nat.not_le.mpr h.1), h.2]
+  dsimp only [VmState.getReg, Insn.slots]
+  unfold addr Snap.get at hl
+  rw [hl]
+
+theorem jump (h : Fetch p s.pc (.ja off)) : Edge p s { s with pc := jumpTargetPc s.pc off } := by
+  intro sys f cu hf hc
+  have hcu := positive hc
+  dsimp only [Snap.vm]
+  rw [stepInsn, ite_eq_right hcu, ite_eq_right (Nat.not_le.mpr h.1), h.2]
+
+/-- The two-slot load of a 64-bit immediate. -/
+theorem wide (h : Fetch p s.pc (.lddw d v)) :
+    Edge p s { s with pc := s.pc + 2, regs := s.regs.set! d.toNat v } := by
+  fetch_step h
+  rfl
+
+#trjitt_verify_axioms storeImm
+#trjitt_verify_axioms wide
 #trjitt_verify_axioms Path.exit
 end Trjitt.Decompile

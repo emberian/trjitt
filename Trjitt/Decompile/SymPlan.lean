@@ -431,4 +431,130 @@ theorem plan_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {c0 :
 #trjitt_verify_axioms plan_sound
 #trjitt_verify_axioms absSt_same
 
+/-! ## Compacting the store logs between instances
+
+A log keeps every store, newest first; a byte a newer store covers is never read through an older
+one (`Log.byteAt` finds the newest). Between instances only the entries some byte of which is still
+the newest need link words: `compactLog` drops the others, and `compactLog_byteAt` shows every byte
+reads the same. `absStC` is `absSt` of the compacted state, and `absStC_same` the receiver's link
+for it. -/
+
+/-- Every byte of the store `(o, w)` has a store in `newer`. -/
+def covered (newer : Log) (o : Nat) (w : MemWidth) : Bool :=
+  (List.range w.bytes.toNat).all fun i => (Log.byteAt newer (o + i)).isSome
+
+/-- `l` without the entries every byte of which `newer` or a kept newer entry of `l` covers. -/
+def compactGo (newer : Log) : Log → Log
+  | [] => []
+  | (o, w, v) :: l =>
+    if covered newer o w then compactGo newer l else (o, w, v) :: compactGo ((o, w, v) :: newer) l
+
+def compactLog (l : Log) : Log := compactGo [] l
+
+theorem compactGo_byteAt : ∀ (l newer : Log) (j : Nat), Log.byteAt newer j = none →
+    Log.byteAt (compactGo newer l) j = Log.byteAt l j
+  | [], _, _, _ => rfl
+  | (o, w, v) :: l, newer, j, hn => by
+    unfold compactGo
+    split
+    · rename_i hc
+      have hj : ¬ (o ≤ j ∧ j < o + w.bytes.toNat) := by
+        intro ⟨h1, h2⟩
+        have := List.all_eq_true.1 hc (j - o) (List.mem_range.2 (by omega))
+        rw [show o + (j - o) = j by omega, hn] at this
+        cases this
+      rw [compactGo_byteAt l newer j hn]
+      simp only [Log.byteAt, hj, ite_false]
+    · simp only [Log.byteAt]
+      split
+      · rfl
+      · rename_i hj
+        refine compactGo_byteAt l _ j ?_
+        simp only [Log.byteAt, hj, ite_false, hn]
+
+theorem compactLog_byteAt (l : Log) (j : Nat) : Log.byteAt (compactLog l) j = Log.byteAt l j :=
+  compactGo_byteAt l [] j rfl
+
+/-- Every byte of the store `(r, o, w)` has a store in `newer`. -/
+def coveredExt (newer : List (Nat × Nat × MemWidth × E)) (r o : Nat) (w : MemWidth) : Bool :=
+  (List.range w.bytes.toNat).all fun i => (extByteAt newer r (o + i)).isSome
+
+def compactExtGo (newer : List (Nat × Nat × MemWidth × E)) :
+    List (Nat × Nat × MemWidth × E) → List (Nat × Nat × MemWidth × E)
+  | [] => []
+  | (r, o, w, v) :: l =>
+    if coveredExt newer r o w then compactExtGo newer l
+    else (r, o, w, v) :: compactExtGo ((r, o, w, v) :: newer) l
+
+def compactExt (l : List (Nat × Nat × MemWidth × E)) : List (Nat × Nat × MemWidth × E) :=
+  compactExtGo [] l
+
+theorem compactExtGo_byteAt : ∀ (l newer : List (Nat × Nat × MemWidth × E)) (i j : Nat),
+    extByteAt newer i j = none → extByteAt (compactExtGo newer l) i j = extByteAt l i j
+  | [], _, _, _, _ => rfl
+  | (r, o, w, v) :: l, newer, i, j, hn => by
+    unfold compactExtGo
+    split
+    · rename_i hc
+      have hj : ¬ (r = i ∧ o ≤ j ∧ j < o + w.bytes.toNat) := by
+        intro ⟨hr, h1, h2⟩
+        subst hr
+        have := List.all_eq_true.1 hc (j - o) (List.mem_range.2 (by omega))
+        rw [show o + (j - o) = j by omega, hn] at this
+        cases this
+      rw [compactExtGo_byteAt l newer i j hn]
+      simp only [extByteAt, hj, ite_false]
+    · simp only [extByteAt]
+      split
+      · rfl
+      · rename_i hj
+        refine compactExtGo_byteAt l _ i j ?_
+        simp only [extByteAt, hj, ite_false, hn]
+
+theorem compactExt_byteAt (l : List (Nat × Nat × MemWidth × E)) (i j : Nat) :
+    extByteAt (compactExt l) i j = extByteAt l i j :=
+  compactExtGo_byteAt l [] i j rfl
+
+/-- `σ` with its store logs compacted. -/
+def St.compact (σ : St) : St :=
+  { σ with stack := compactLog σ.stack, heap := compactLog σ.heap, input := compactLog σ.input,
+           ext := compactExt σ.ext }
+
+theorem St.compact_cell (cx : Ctx) (σ : St) (r : Rgn) (j : Nat) :
+    σ.compact.cell cx r j = σ.cell cx r j := by
+  cases r <;> simp only [St.cell, St.compact, compactLog_byteAt, compactExt_byteAt]
+
+theorem same_compact (cx : Ctx) (ρ : Env) (σ : St) : Same cx ρ ρ σ σ.compact where
+  pc := rfl
+  nsym := rfl
+  regs := fun _ _ => rfl
+  nframes := rfl
+  frames := fun _ _ _ h => h
+  used := rfl
+  cells := fun r _ j => by rw [St.compact_cell]
+
+theorem Same.trans {cx : Ctx} {ρ1 ρ2 ρ3 : Env} {σ1 σ2 σ3 : St} (h1 : Same cx ρ1 ρ2 σ1 σ2)
+    (h2 : Same cx ρ2 ρ3 σ2 σ3) : Same cx ρ1 ρ3 σ1 σ3 where
+  pc := h2.pc.trans h1.pc
+  nsym := h2.nsym.trans h1.nsym
+  regs := fun i hi => (h2.regs i hi).trans (h1.regs i hi)
+  nframes := h2.nframes.trans h1.nframes
+  frames := fun i hi cf h => h2.frames i (h1.nframes ▸ hi) cf (h1.frames i hi cf h)
+  used := h2.used.trans h1.used
+  cells := fun r hr j => (h2.cells r hr j).trans (h1.cells r hr j)
+
+/-- The link words of the compacted state. -/
+def linkValsC (ρ : Env) (σ : St) : List UInt64 := linkVals ρ σ.compact
+
+/-- The next instance's entry: the abstraction of the compacted state. -/
+def absStC (b : Nat) (σ : St) : St := absSt b σ.compact
+
+/-- **The receiver's link, with compacted logs**: as `same_abs`, with one link word per store
+entry that some byte still reads. -/
+theorem absStC_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : σ.regs.size = 11) :
+    Same cx ρ { ρ with vars := pre ++ linkValsC ρ σ } σ (absStC pre.length σ) :=
+  (same_compact cx ρ σ).trans (absSt_same cx ρ σ.compact pre hsz)
+
+#trjitt_verify_axioms absStC_same
+
 end Trjitt.Decompile.Sym

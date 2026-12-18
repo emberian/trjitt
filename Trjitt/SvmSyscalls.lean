@@ -172,6 +172,9 @@ structure SyscallCfg where
   extHostBase   : Array Nat := #[]
   sysvars       : SysvarTable := []
   paramAddrRestrict : Bool := false
+  /-- The invocation depth `sol_get_stack_height` returns: 1 for a transaction's own
+      instruction, one more for each cross-program invocation below it. -/
+  stackHeight   : Nat := 1
   deriving Inhabited
 
 /-- The syscall configuration of a verified program run by a non-deprecated loader from a
@@ -869,7 +872,7 @@ def handleMainnetSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepO
   else if hash == SYS_SOL_GET_STACK_HEIGHT then
     match consumeCu st 100 with
     | none => .halt .outOfCompute { st with cu := -1 }
-    | some st1 => .cont (st1.setReg 0 1)
+    | some st1 => .cont (st1.setReg 0 c.stackHeight.toUInt64)
   else if hash == SYS_SOL_SET_RETURN_DATA then
     let cost : UInt64 := r2 / 250 + 100
     match consumeCu st cost with
@@ -1284,7 +1287,7 @@ private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st 
           simp only [hc] at hsys; injection hsys with hsys; subst hsys
           obtain ⟨hregs, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
           obtain ⟨hpc, hfr⟩ := consumeCu_pc_frames hc
-          exact ⟨fun hwf => setReg_preserves_regsWf st1 0 1 (by unfold RegsWf at hwf ⊢; rw [hregs]; exact hwf),
+          exact ⟨fun hwf => setReg_preserves_regsWf st1 0 _ (by unfold RegsWf at hwf ⊢; rw [hregs]; exact hwf),
                  hpc, hfr, by simpa [VmState.setReg, hmem] using hrefl,
                  by simp [VmState.setReg, hmem], hge0, hle⟩
       · split at hsys
@@ -2065,7 +2068,7 @@ theorem agave_conformance_witness :
     2. `sol_panic_` faults with `.accessViolation` on unmapped `[r1, r1 + r2)` and halts
        `.syscallAbort` on valid readable message slices.
     3. `sol_log_` halts `.syscallAbort` on invalid UTF-8 and continues with `r0 = 0` on valid UTF-8.
-    4. `sol_get_stack_height` charges 100 CU and returns `r0 = 1`.
+    4. `sol_get_stack_height` charges 100 CU and returns `r0 = stackHeight` (1 by default).
     5. `sol_set_return_data` / `sol_get_return_data` round-trip bytes + program ID and abort when
        `len > 1024`.
     6. `sol_sha256` syscall hashes a guest slice descriptor for `"abc"` and writes the exact

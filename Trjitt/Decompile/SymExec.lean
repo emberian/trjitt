@@ -285,7 +285,7 @@ def SvShape.byte (sh : SvShape) (j : Nat) : E := .bsel (j % 8) (.var (sh.base + 
 /-- The syscalls the executor has rules for. -/
 def allKeys : List UInt32 :=
   [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG,
-    SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
+    SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR, SYS_SOL_GET_STACK_HEIGHT]
 
 /-- Everything fixed for a run: the program fragment, region shapes, the
 known input bytes the precondition fixes, known read-only bytes, and the
@@ -306,6 +306,10 @@ structure Ctx where
   keys : List UInt32 := allKeys
   /-- The sysvars a path may read, each as words of `Env.vars` (`SvShape`). -/
   sysvars : List SvShape := []
+  /-- The invocation depth `sol_get_stack_height` returns: 1 for a transaction's own instruction,
+  the caller's depth plus one for a cross-program invocation. A run's place in the call tree, as
+  its region shapes are. -/
+  height : Nat := 1
 
 /-- The context's sysvar whose id is `id`. -/
 def Ctx.sysvar (cx : Ctx) (id : ByteArray) : Option SvShape := cx.sysvars.find? (·.id = id)
@@ -676,6 +680,10 @@ def sysGet (cx : Ctx) (σ σ1 : St) : Except String St :=
           else .error "sysvar destination or range"
   | _, _, _, _ => .error "symbolic sysvar argument"
 
+/-- `sol_get_stack_height`: the context's invocation depth in `r0`, for 100 units. -/
+def sysHeight (cx : Ctx) (σ1 : St) : St :=
+  { σ1 with used := σ1.used + 100 }.put 0 (.k cx.height.toUInt64)
+
 /-- One syscall: the rule of its key, when the context lists the key. -/
 def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
     Except String (St × List Cond) :=
@@ -688,6 +696,7 @@ def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
   else if h = SYS_SOL_GET_CLOCK_SYSVAR then (sysTyped cx σ σ1 SYSVAR_CLOCK_ID 40 40 140).map (·, [])
   else if h = SYS_SOL_GET_RENT_SYSVAR then (sysTyped cx σ σ1 SYSVAR_RENT_ID 17 24 124).map (·, [])
   else if h = SYS_SOL_GET_SYSVAR then (sysGet cx σ σ1).map (·, [])
+  else if h = SYS_SOL_GET_STACK_HEIGHT then .ok (sysHeight cx σ1, [])
   else .error s!"unsupported syscall {h}"
 
 inductive Out where

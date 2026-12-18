@@ -1250,13 +1250,19 @@ theorem write_rewrites {cfg : AgaveConfig} {m m' : GuestMem} {vaddr : UInt64} {b
         have := congrArg UInt64.toNat h0; rw [hn] at this; simpa using this))
       exact ⟨d, off, hl, fun j hj => by rw [hd j (by rw [hn]; exact hj), Nat.zero_add]⟩
 
+/-- A continuing `sol_get_stack_height` changes nothing but `r0`, which becomes the invocation
+depth `height`, and charges 100 units. -/
+def HeightOk (height : Nat) (s t : VmState) : Prop :=
+  t = { s with regs := s.regs.set! 0 height.toUInt64, cu := t.cu } ∧ t.cu.toInt = s.cu.toInt - 100
+
 /-- What the symbolic executor assumes of the handler on each syscall key in `keys` it has a
 rule for: whenever the reference preconditions hold (enough compute units, readable sources,
 a writable destination, nonoverlapping for `sol_memcpy_`, a stack or heap result at an aligned
 offset for `sol_memcmp_`, valid UTF-8 for `sol_log_`), the callee continues and meets its
-contract. A key outside `keys` asks nothing. `sys_ok_builtin_on` shows this for
+contract; `sol_get_stack_height` returns the invocation depth `height`. A key outside `keys` asks nothing. `sys_ok_builtin_on` shows this for
 `solanaBuiltinSyscallHandler` and every `keys`. -/
-structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (sys : SyscallHandler) : Prop where
+structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat)
+    (sys : SyscallHandler) : Prop where
   memcpy : SYS_SOL_MEMCPY ∈ keys → ∀ t : VmState, Contract.Clean t →
     ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
     (t.getReg 3 ≠ 0 → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2) ∧
@@ -1317,10 +1323,12 @@ structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (s
         SvRes cfg t t' (100 + memOpCuCost (t.getReg 4)).toNat (t.getReg 2)
           (b.extract (t.getReg 3).toNat ((t.getReg 3).toNat + (t.getReg 4).toNat)) 0 ∧
         Contract.Within (Contract.writes cfg t (t.getReg 2) (t.getReg 4)) t t')
+  stackHeight : SYS_SOL_GET_STACK_HEIGHT ∈ keys → ∀ t : VmState, Contract.Clean t →
+    (100 : Int) ≤ t.cu.toInt → ∃ t', sys SYS_SOL_GET_STACK_HEIGHT t = .cont t' ∧ HeightOk height t t'
 
 /-- The handler meets every rule the executor has (`allKeys`), serving the sysvar table `sv`. -/
-abbrev SysOk (cfg : AgaveConfig) (sv : SysvarTable) (sys : SyscallHandler) : Prop :=
-  SysOkOn allKeys cfg sv sys
+abbrev SysOk (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat) (sys : SyscallHandler) : Prop :=
+  SysOkOn allKeys cfg sv height sys
 
 /-! ## Region-generic facts for syscalls -/
 
@@ -3036,6 +3044,39 @@ theorem sysGet_sound (hR : Rel cx ρ c0 σ s) {sv : SysvarTable} (hsv : SvRel cx
     exact hmid.put (d := 0) (by decide) (.k 0)
 
 
+/-- The stack height rule: the handler continues into a state related to the rule's result.
+`hsysk` is what `SysOkOn` asks of the handler on the key. -/
+theorem sysHeight_sound (hR : Rel cx ρ c0 σ s)
+    (hb : (sysHeight cx { σ with used := σ.used + 1, steps := σ.steps + 1 }).used ≤ c0)
+    (hsysk : ∀ t : VmState, Contract.Clean t → (100 : Int) ≤ t.cu.toInt →
+      ∃ t', sys SYS_SOL_GET_STACK_HEIGHT t = .cont t' ∧ HeightOk cx.height t t') :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_GET_STACK_HEIGHT (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { sysHeight cx { σ with used := σ.used + 1, steps := σ.steps + 1 } with
+        pc := σ.pc + 1 } t' := by
+  have hb' : σ.used + 1 + 100 ≤ c0 := by simpa [sysHeight, St.put] using hb
+  obtain ⟨hpos, -⟩ := hR.tick (by omega)
+  have hcost : (100 : Int) ≤ (Contract.args s).cu.toInt := by
+    show _ ≤ (s.cu - 1).toInt
+    rw [cu_pred hpos, hR.cu]
+    omega
+  obtain ⟨t', hcall, heq, hcu⟩ := hsysk _ (Contract.args_cu hpos) hcost
+  refine ⟨hpos, t', hcall, ?_⟩
+  have hmid : Rel cx ρ c0
+      { σ with used := σ.used + 1 + 100, steps := σ.steps + 1, pc := σ.pc + 1 }
+      { Contract.args s with cu := t'.cu } := by
+    refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
+      (fun r hr => hR.region hr) hR.rodata hR.next (fun i hi => hR.ext i hi)
+    · show s.pc + 1 = σ.pc + 1
+      rw [hR.pc]
+    · show t'.cu.toInt = _
+      rw [hcu]
+      show (s.cu - 1).toInt - 100 = _
+      rw [cu_pred hpos, hR.cu]
+      push_cast
+      omega
+  rw [heq]
+  exact hmid.put (d := 0) (by decide) (.k cx.height.toUInt64)
+
 /-- Pinning registers keeps the relation whenever the conditions it assumed hold, and keeps the
 program counter. -/
 theorem pinArgs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {s : VmState} {oracle : Option Env} :
@@ -3081,7 +3122,7 @@ theorem sysArgs_ok (h : UInt32) : ∀ r ∈ sysArgs h, regOk r = true := by
 
 theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
-    {sv : SysvarTable} (hsys : SysOkOn cx.keys cx.cfg sv sys) (hsv : SvRel cx ρ sv)
+    {sv : SysvarTable} (hsys : SysOkOn cx.keys cx.cfg sv cx.height sys) (hsv : SvRel cx ρ sv)
     (hcs : ∀ x ∈ conds, x.holds ρ)
     {h : UInt32} (hf : cx.code.fetch σ.pc = some (.callSyscall h)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
@@ -3177,6 +3218,12 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
       exact sysGet_sound hRp hsv hz hb' (hsys.getSysvar hk')
+    split at hss
+    · rename_i hh
+      subst hh
+      simp only [Except.ok.injEq, Prod.mk.injEq] at hss
+      obtain ⟨rfl, rfl⟩ := hss
+      exact sysHeight_sound hRp hb' (hsys.stackHeight hk')
     cases hss
 
 /-- One symbolic step is sound: if it succeeds from a related state, its
@@ -3184,7 +3231,7 @@ recorded conditions hold and its charge fits the budget, then the reference
 step lands in a related state (and halts successfully exactly at the
 outermost exit). -/
 theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) {sv : SysvarTable}
-    (hsys : SysOkOn cx.keys cx.cfg sv sys) (hsv : SvRel cx ρ sv) (hR : Rel cx ρ c0 σ s) (hs : step cx oracle σ hints = .ok (o, h', conds))
+    (hsys : SysOkOn cx.keys cx.cfg sv cx.height sys) (hsv : SvRel cx ρ sv) (hR : Rel cx ρ c0 σ s) (hs : step cx oracle σ hints = .ok (o, h', conds))
     (hc : ∀ x ∈ conds, x.holds ρ) (hb : o.st.used ≤ c0) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   cases hf : cx.code.fetch σ.pc with
@@ -3241,7 +3288,7 @@ machine reaches a state related to the run's result, at the stopping PC or
 by halting successfully at the outermost exit. -/
 theorem run_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env} {c0 : Int}
     {oracle : Option Env} {stop : Nat → Bool} {budget : Nat}
-    {sv : SysvarTable} (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOkOn cx.keys cx.cfg sv sys)
+    {sv : SysvarTable} (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOkOn cx.keys cx.cfg sv cx.height sys)
     (hsv : SvRel cx ρ sv) (hbud : (budget : Int) ≤ c0) :
     ∀ (n : Nat) (σ : St) (s : VmState) (hints : List Bool) (acc : List Cond) (o : Out)
       (h' : List Bool) (conds : List Cond),
@@ -3378,11 +3425,11 @@ theorem hostAligned_of_locate {c : SyscallCfg} {m : GuestMem} {a len : UInt64} {
 /-- trjitt's built-in handler continues on every copy, fill, comparison and log the executor
 accepts, for every set of keys. -/
 theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAligned = true) :
-    SysOkOn keys c.vm c.sysvars (solanaBuiltinSyscallHandler c) := by
+    SysOkOn keys c.vm c.sysvars c.stackHeight (solanaBuiltinSyscallHandler c) := by
   refine ⟨fun _ t hc hcost hpre => ?_, fun _ t hc hcost hpre => ?_, fun _ t hc hcost hpre => ?_,
     fun _ t hc hcost hz h1 h2 h4 => ?_, fun _ t hc hcost hpre => ?_,
     fun key id size n cost hk _ t hc hcost hout hloc b hfind hsize => ?_,
-    fun _ t hc hcost hout hdst buf o hres hov b hfind => ?_⟩
+    fun _ t hc hcost hout hdst buf o hres hov b hfind => ?_, fun _ t hc hcost => ?_⟩
   · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
     have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t = .cont t' := by
@@ -3630,11 +3677,21 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
         fun _ => ⟨⟨by rw [e1]; rfl, e3, fun hn => ?_⟩, Contract.within_write hs1 hrw⟩⟩
       obtain ⟨d', off', hl', hby⟩ := (write_rewrites hwr).2 hn
       exact ⟨d', off', hl', fun j hj => by simpa [VmState.setReg] using hby j hj⟩
+  · -- sol_get_stack_height
+    obtain ⟨s1, hs1⟩ := consume_isSome (c := 100) hc (by simpa using hcost)
+    obtain ⟨e1, -, e3⟩ := Contract.consume_some hs1
+    have e : solanaBuiltinSyscallHandler c SYS_SOL_GET_STACK_HEIGHT t =
+        match consumeCu t 100 with
+        | none => .halt .outOfCompute { t with cu := -1 }
+        | some s1 => .cont (s1.setReg 0 c.stackHeight.toUInt64) := rfl
+    refine ⟨s1.setReg 0 c.stackHeight.toUInt64, by rw [e, hs1], ?_, ?_⟩
+    · rw [e1]; rfl
+    · simpa [VmState.setReg] using e3
 
 /-- trjitt's built-in handler meets every rule the executor has, serving its configuration's
 sysvar table, for a program not of the deprecated loader. -/
 theorem sys_ok_builtin (c : SyscallCfg) (hal : c.checkAligned = true) :
-    SysOk c.vm c.sysvars (solanaBuiltinSyscallHandler c) :=
+    SysOk c.vm c.sysvars c.stackHeight (solanaBuiltinSyscallHandler c) :=
   sys_ok_builtin_on allKeys c hal
 
 #trjitt_verify_axioms step_sound

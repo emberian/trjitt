@@ -8,7 +8,9 @@ Registers and memory contents are expressions over the serialized input
 bytes and free parameters. Program counters and call frames stay concrete. An
 address that does not fold to a constant takes the next value of `St.guesses` (or the
 oracle's) and the path assumes it, recording `address == value` as a branch records its
-direction (`addrOf`); the guesses a run took are logged in `St.guessed`. A branch
+direction (`addrOf`); the guesses a run took are logged in `St.guessed`. A load or store's base
+register then holds that value as a constant, so a pointer the program steps from it stays a
+constant instead of growing an expression every later address repeats. A branch
 whose condition does not fold to a constant follows a hint and records the condition it assumed; an unsigned
 division or remainder by a register that is not a constant records that the
 divisor is not zero (`aluC`), the condition under which the runtime does not fault.
@@ -104,13 +106,37 @@ def catBytes (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E) : Option Nat :=
        pad w 7 b7 = pad w 7 (.byte (o + 7)) then some o else none
   | _ => none
 
+/-- `a = b`, answered at once when `a` and `b` are one object (`withPtrEq`). A load reassembles
+the bytes of one stored expression, each byte selecting from that same object, so comparing
+them structurally would walk the whole expression (a path's values share subexpressions, and
+their trees can be exponentially larger than their graphs). -/
+def E.same (a b : E) : Bool := withPtrEq a b (fun _ => decide (a = b)) (fun h => by simp [h])
+
+theorem E.same_eq {a b : E} (h : E.same a b = true) : a = b := by
+  simpa [E.same, withPtrEq] using h
+
+/-- Byte `i` of a `w`-byte window is byte `i` of `v` (or past the width). -/
+def selOf (w : MemWidth) (i : Nat) (b v : E) : Bool :=
+  if i < w.bytes.toNat then
+    match b with
+    | .bsel j u => j == i && E.same u v
+    | _ => false
+  else true
+
+theorem selOf_eq {w : MemWidth} {i : Nat} {b v : E} (h : selOf w i b v = true)
+    (hi : i < w.bytes.toNat) : b = .bsel i v := by
+  unfold selOf at h
+  simp only [hi, ↓reduceIte] at h
+  split at h
+  · rw [Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1, E.same_eq h.2]
+  · cases h
+
 def catSel (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E) : Option E :=
   match b0 with
   | .bsel 0 v =>
-    if pad w 1 b1 = pad w 1 (.bsel 1 v) ∧ pad w 2 b2 = pad w 2 (.bsel 2 v) ∧
-       pad w 3 b3 = pad w 3 (.bsel 3 v) ∧ pad w 4 b4 = pad w 4 (.bsel 4 v) ∧
-       pad w 5 b5 = pad w 5 (.bsel 5 v) ∧ pad w 6 b6 = pad w 6 (.bsel 6 v) ∧
-       pad w 7 b7 = pad w 7 (.bsel 7 v) then some v else none
+    if selOf w 1 b1 v && selOf w 2 b2 v && selOf w 3 b3 v && selOf w 4 b4 v &&
+       selOf w 5 b5 v && selOf w 6 b6 v && selOf w 7 b7 v then some v else none
   | _ => none
 
 /-- Little-endian reassembly. Constant windows fold, consecutive input
@@ -749,18 +775,19 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
     let (base, gs, cs) ← addrOf oracle σ (σ.reg s)
     let some (r, o) := loadRegion cx (base + offU off) w.bytes | throw s!"load fault at {σ.pc}"
     let e ← σ.load cx r o w
-    .ok (.next { σ1.put d e with pc := σ.pc + i.slots, guesses := gs.1, guessed := gs.2 }, hints, cs)
+    .ok (.next { (σ1.put s (.k base)).put d e with
+      pc := σ.pc + i.slots, guesses := gs.1, guessed := gs.2 }, hints, cs)
   | .stx w d s off =>
     unless regOk d && regOk s do throw "register"
     let (base, gs, cs) ← addrOf oracle σ (σ.reg d)
     let some (r, o) := storeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
-    .ok (.next { σ1.write r o w (σ.reg s) with
+    .ok (.next { (σ1.write r o w (σ.reg s)).put d (.k base) with
       pc := σ.pc + i.slots, guesses := gs.1, guessed := gs.2 }, hints, cs)
   | .stImm w d off imm =>
     unless regOk d do throw "register"
     let (base, gs, cs) ← addrOf oracle σ (σ.reg d)
     let some (r, o) := storeRegion cx (base + offU off) w.bytes | throw s!"store fault at {σ.pc}"
-    .ok (.next { σ1.write r o w (.k (sext32To64 imm)) with
+    .ok (.next { (σ1.write r o w (.k (sext32To64 imm))).put d (.k base) with
       pc := σ.pc + i.slots, guesses := gs.1, guessed := gs.2 }, hints, cs)
   | .ja off => .ok (.next { σ1 with pc := jumpTargetPc σ.pc off }, hints, [])
   | .jcc64Imm c d off imm =>

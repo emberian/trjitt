@@ -284,18 +284,19 @@ theorem catSel_eval (ρ : Env) (w : MemWidth) (b0 b1 b2 b3 b4 b5 b6 b7 : E) (v :
     split at h
     · rename_i c
       cases h
-      obtain ⟨c1, c2, c3, c4, c5, c6, c7⟩ := c
+      simp only [Bool.and_eq_true] at c
+      obtain ⟨⟨⟨⟨⟨⟨c1, c2⟩, c3⟩, c4⟩, c5⟩, c6⟩, c7⟩ := c
       rw [← window_sel]
       simp only [E.eval]
       apply window_congr
       all_goals intro hi
-      · rw [pad_same c1 hi]; rfl
-      · rw [pad_same c2 hi]; rfl
-      · rw [pad_same c3 hi]; rfl
-      · rw [pad_same c4 hi]; rfl
-      · rw [pad_same c5 hi]; rfl
-      · rw [pad_same c6 hi]; rfl
-      · rw [pad_same c7 hi]; rfl
+      · rw [selOf_eq c1 hi]; rfl
+      · rw [selOf_eq c2 hi]; rfl
+      · rw [selOf_eq c3 hi]; rfl
+      · rw [selOf_eq c4 hi]; rfl
+      · rw [selOf_eq c5 hi]; rfl
+      · rw [selOf_eq c6 hi]; rfl
+      · rw [selOf_eq c7 hi]; rfl
     · cases h
   · cases h
 

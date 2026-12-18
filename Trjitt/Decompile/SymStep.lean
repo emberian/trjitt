@@ -762,6 +762,25 @@ theorem Rel.put {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     · rw [getElem_bang_set_bang_ne _ _ _ _ h, getElem_bang_set_bang_ne _ _ _ _ h]
       exact hR.regs i hi
 
+/-- A register may be set to the constant the machine holds in it: after a guessed address the
+path assumes the register's value (`addrOf_sound`), and the executor keeps it as a constant. -/
+theorem Rel.pin {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {r : Reg} (hr : regOk r = true) {v : UInt64} (h : s.getReg r = v) :
+    Rel cx ρ c0 (σ.put r (.k v)) s := by
+  have hp := hR.put hr (.k v)
+  have hlt : r.toNat < s.regs.size := by rw [hR.nregs]; simpa [regOk] using hr
+  have hs : s.setReg r ((E.k v).eval ρ) = s := by
+    have hreg : s.regs.set! r.toNat s.regs[r.toNat]! = s.regs := by
+      apply Array.ext
+      · exact array_set_bang_size _ _ _
+      · intro i h1 h2
+        by_cases he : r.toNat = i
+        · subst he; simp [Array.set!_eq_setIfInBounds, getElem!_pos, hlt]
+        · simp only [Array.set!_eq_setIfInBounds]
+          exact Array.getElem_setIfInBounds_ne h2 he
+    simp only [E.eval, ← h, VmState.setReg, VmState.getReg, hreg]
+  rwa [hs] at hp
+
 theorem Rel.jump {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (hR : Rel cx ρ c0 σ s) {n m : Nat} (h : m = n) :
     Rel cx ρ c0 { σ with pc := n } { s with pc := m } :=
@@ -1869,7 +1888,7 @@ theorem step_ldx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ
           rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
           dsimp only
           rw [hc]
-          exact (Rel.jump (hT.put hd e) (by simp [VmState.setReg, hR.pc])).guess gs.1 gs.2
+          exact (Rel.jump ((hT.pin hsr haddr).put hd e) (by simp [VmState.setReg, hR.pc])).guess gs.1 gs.2
       · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
 
@@ -1897,7 +1916,7 @@ theorem step_stx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ
       · rename_i r o' hl
         cases hs
         have hbase := addrOf_sound hg hcs
-        obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.write_used] using hb)
+        obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.write_used, St.put] using hb)
         obtain ⟨hr, hmem, hfit⟩ := store_dispatch hR hl (v := (σ.reg src).eval ρ)
         have haddr : s.getReg d = base := by rw [hR.reg hd]; exact hbase
         have hc : s.mem.storeWithCfg p.cfg w
@@ -1910,7 +1929,7 @@ theorem step_stx (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ
         rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
         dsimp only
         rw [hc]
-        exact (Rel.jump (hT.write hr (σ.reg src) hfit) (by simp [hR.pc])).guess gs.1 gs.2
+        exact (Rel.jump ((hT.write hr (σ.reg src) hfit).pin hd haddr) (by simp [hR.pc])).guess gs.1 gs.2
       · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
 
@@ -1937,7 +1956,7 @@ theorem step_stImm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 
       · rename_i r o' hl
         cases hs
         have hbase := addrOf_sound hg hcs
-        obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.write_used] using hb)
+        obtain ⟨hpos, hT⟩ := hR.tick (by simpa [Out.st, St.write_used, St.put] using hb)
         obtain ⟨hr, hmem, hfit⟩ := store_dispatch hR hl (v := sext32To64 imm)
         have haddr : s.getReg d = base := by rw [hR.reg hd]; exact hbase
         have hc : s.mem.storeWithCfg p.cfg w
@@ -1951,7 +1970,7 @@ theorem step_stImm (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 
         rw [stepInsn, ite_eq_right hpos, ite_eq_right (Nat.not_le.mpr hF.1), hF.2]
         dsimp only
         rw [hc]
-        exact (Rel.jump (hT.write hr (.k (sext32To64 imm)) hfit) (by simp [hR.pc])).guess gs.1 gs.2
+        exact (Rel.jump ((hT.write hr (.k (sext32To64 imm)) hfit).pin hd haddr) (by simp [hR.pc])).guess gs.1 gs.2
       · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hs
 

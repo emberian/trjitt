@@ -1278,7 +1278,8 @@ rule for: whenever the reference preconditions hold (enough compute units, reada
 a writable destination, nonoverlapping for `sol_memcpy_`, a stack or heap result at an aligned
 offset for `sol_memcmp_`, valid UTF-8 for `sol_log_`), the callee continues and meets its
 contract; `sol_get_stack_height` returns the invocation depth `height`. A key outside `keys` asks nothing. The derivations compute
-the hash and the curve decision with `cr`. `sys_ok_builtin_on` shows this for
+the hash and the curve decision with `cr`; the search, given the candidate `k` it takes, charges
+`pdaUnits` for each of the `k + 1` candidates and writes the address at `r4` and the bump at `r5`. `sys_ok_builtin_on` shows this for
 `solanaBuiltinSyscallHandler` and every `keys`. -/
 structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat)
     (cr : Crypto) (sys : SyscallHandler) : Prop where
@@ -1358,6 +1359,17 @@ structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (h
       ∃ t', sys SYS_SOL_CREATE_PROGRAM_ADDRESS t = .cont t' ∧
         SvRes cfg t t' pdaUnits.toNat (t.getReg 4) (cr.sha256 (seeds ++ pid ++ pdaMarker)) 0 ∧
         Contract.Within (Contract.writes cfg t (t.getReg 4) 32) t t')
+  find : SYS_SOL_TRY_FIND_PROGRAM_ADDRESS ∈ keys → ∀ t : VmState, Contract.Clean t →
+    PdaDescsOk cfg t → ∀ seeds pid, pdaRead cfg t 15 = some (seeds, pid) →
+    ∀ k h, pdaFind cr seeds pid 0 255 = some (k, h) → h.size = 32 →
+    ((pdaUnits.toNat * (k + 1) : Nat) : Int) ≤ t.cu.toInt →
+    (∃ d off, locateWrite cfg t.mem (t.getReg 4) 32 = some (d, off) ∧
+      (d.region t.mem).writable = true) →
+    (∃ d off, locateWrite cfg t.mem (t.getReg 5) 1 = some (d, off) ∧
+      (d.region t.mem).writable = true) →
+    pdaOutsApart cfg t.mem (t.getReg 4) (t.getReg 5) = true →
+    ∃ t', sys SYS_SOL_TRY_FIND_PROGRAM_ADDRESS t = .cont t' ∧
+      FindRes cfg t t' (pdaUnits.toNat * (k + 1)) h (255 - k).toUInt8
 
 /-- The handler meets every rule the executor has (`allKeys`), serving the sysvar table `sv`. -/
 abbrev SysOk (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat) (cr : Crypto)
@@ -3943,6 +3955,11 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
       rw [if_pos rfl] at hss
       exact sysCreate_sound hRp hss hb' hcs' hcr (hsys.create hk')
     rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS
+    · subst hh
+      rw [if_pos rfl] at hss
+      exact sysFind_sound hRp hss hb' hcs' hcr (hsys.find hk')
+    rw [if_neg hh] at hss
     cases hss
 
 /-- One symbolic step is sound: if it succeeds from a related state, its
@@ -4141,6 +4158,45 @@ theorem hostAligned_of_locate {c : SyscallCfg} {m : GuestMem} {a len : UInt64} {
           | none => rw [hf] at hl; cases hl
           | some p => rw [hf] at hl; cases hl; simp at hr
 
+/-- A callee within its effects keeps the layout, so a later write locates where it would have
+before. -/
+theorem within_locate {e : Contract.Effects} {s t : VmState} (hw : Contract.Within e s t)
+    (cfg : AgaveConfig) (a len : UInt64) :
+    locateWrite cfg t.mem a len = locateWrite cfg s.mem a len := by
+  obtain ⟨a1, a2, -, a4, a5, -, a7, a8, -, a10, a11, -⟩ := hw.layout
+  have hext : ExtRegionsLayoutEq t.mem.extRegions s.mem.extRegions := by
+    refine ⟨hw.ext.size, fun i h1 h2 => ?_⟩
+    have hv := hw.ext.vaddr i
+    have hd := hw.ext.dsize i
+    have hwr := hw.ext.writable i
+    rw [getElem!_pos t.mem.extRegions i h1, getElem!_pos s.mem.extRegions i h2] at hv hd hwr
+    exact ⟨hv, hd, hwr⟩
+  unfold locateWrite
+  simp only [MemRegion.sliceOffset, MemRegion.offsetOf, a1, a2, a4, a5, a7, a8, a10, a11,
+    findExtRegionIdx_congr_layout hext]
+
+theorem within_writable {e : Contract.Effects} {s t : VmState} (hw : Contract.Within e s t)
+    (d : SliceDst) : (d.region t.mem).writable = (d.region s.mem).writable := by
+  obtain ⟨-, -, a3, -, -, a6, -, -, a9, -⟩ := hw.layout
+  cases d
+  · exact a3.symm
+  · exact a6.symm
+  · exact a9.symm
+  · exact hw.ext.writable _
+
+/-- The candidate a search takes is one of those it tries. -/
+theorem pdaFind_lt {cr : Crypto} {seeds pid : ByteArray} :
+    ∀ {n i k : Nat} {h : ByteArray}, pdaFind cr seeds pid i n = some (k, h) → k < i + n
+  | 0, _, _, _, hf => by cases hf
+  | n + 1, i, k, h, hf => by
+    have e : pdaFind cr seeds pid i (n + 1) =
+        if cr.onCurve (cr.sha256 (pdaBumpMsg seeds pid i)) then pdaFind cr seeds pid (i + 1) n
+        else some (i, cr.sha256 (pdaBumpMsg seeds pid i)) := rfl
+    rw [e] at hf
+    split at hf
+    · have := pdaFind_lt hf; omega
+    · cases hf; omega
+
 /-- trjitt's built-in handler continues on every copy, fill, comparison and log the executor
 accepts, for every set of keys. -/
 theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAligned = true) :
@@ -4149,7 +4205,8 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     fun _ t hc hcost hz h1 h2 h4 => ?_, fun _ t hc hcost hpre => ?_,
     fun key id size n cost hk _ t hc hcost hout hloc b hfind hsize => ?_,
     fun _ t hc hcost hout hdst buf o hres hov b hfind => ?_, fun _ t hc hcost => ?_,
-    fun _ t hc hcost hdesc seeds pid hrd hsz => ?_⟩
+    fun _ t hc hcost hdesc seeds pid hrd hsz => ?_,
+    fun _ t hc hdesc seeds pid hrd k h hfind hsz hcost hout hbump hap => ?_⟩
   · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
     have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t = .cont t' := by
@@ -4448,6 +4505,77 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     refine ⟨_, hcont, ⟨by rw [e1]; rfl, e3, fun hn => ?_⟩, Contract.within_write hs1 hrw⟩
     obtain ⟨d', off', hl', hby⟩ := (write_rewrites hwr).2 hn
     exact ⟨d', off', hl', fun j hj => by simpa [VmState.setReg] using hby j hj⟩
+  · -- sol_try_find_program_address: one charge, the address at `r4`, then the bump at `r5`
+    have e : solanaBuiltinSyscallHandler c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS t =
+        handlePdaSyscall c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS t := rfl
+    have hin : pdaInputs c t 15 = some (seeds, pid) := by
+      unfold pdaInputs
+      rw [if_neg ?_]
+      · exact hrd
+      by_cases hz : t.getReg 2 = 0
+      · simp [hz]
+      · obtain ⟨d, off, hl, hd, hal8⟩ := hdesc hz
+        simp [hostAligned_of_locate hl hd hal8]
+    have hk : k < 255 := pdaFind_lt hfind
+    have hcu64 : (pdaUnits * (k.toUInt64 + 1)).toNat = pdaUnits.toNat * (k + 1) := by
+      have hkn : k.toUInt64.toNat = k := UInt64.toNat_ofNat_of_lt' (by show k < 2 ^ 64; omega)
+      rw [UInt64.toNat_mul, UInt64.toNat_add, hkn]
+      show 1500 * ((k + 1) % 2 ^ 64) % 2 ^ 64 = 1500 * (k + 1)
+      rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+    obtain ⟨s1, hs1⟩ := consume_isSome (c := pdaUnits * (k.toUInt64 + 1)) hc (by rw [hcu64]; exact hcost)
+    obtain ⟨e1, -, e3⟩ := Contract.consume_some hs1
+    have hm : s1.mem = t.mem := by rw [e1]
+    obtain ⟨d, off, hl, hw⟩ := hout
+    obtain ⟨m1, hb1⟩ := blit_some hl hw h 0
+    have hwr1 : writeGuestSlice c.vm t.mem (t.getReg 4) h = some m1 := by
+      unfold writeGuestSlice
+      rw [if_neg (by rw [hsz]; decide), if_neg (by rw [hsz]; decide), hsz]
+      exact hb1
+    have hrw1 := (write_rewrites hwr1).1
+    rw [hsz] at hrw1
+    have hw1 : Contract.Within (Contract.writes c.vm t (t.getReg 4) 32) t { s1 with mem := m1 } :=
+      Contract.within_mem hs1 hrw1
+    obtain ⟨db, ob, hlb, hwb⟩ := hbump
+    have hlb' : locateWrite c.vm m1 (t.getReg 5) 1 = some (db, ob) := by
+      rw [within_locate hw1]; exact hlb
+    have hwb' : (db.region m1).writable = true := by
+      rw [within_writable hw1 db]; exact hwb
+    obtain ⟨m2, hb2⟩ := blit_some hlb' hwb' (ByteArray.mk #[(255 - k).toUInt8]) 0
+    have hb1sz : (ByteArray.mk #[(255 - k).toUInt8]).size = 1 := rfl
+    have hwr2 : writeGuestSlice c.vm m1 (t.getReg 5) (ByteArray.mk #[(255 - k).toUInt8]) = some m2 := by
+      unfold writeGuestSlice
+      rw [if_neg (by rw [hb1sz]; decide), if_neg (by rw [hb1sz]; decide), hb1sz]
+      exact hb2
+    have hcont : solanaBuiltinSyscallHandler c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS t =
+        .cont ({ ({ s1 with mem := m1 } : VmState) with mem := m2 }.setReg 0 0) := by
+      rw [e]
+      unfold handlePdaSyscall
+      rw [if_neg (by decide), if_pos (by decide), hin]
+      dsimp only
+      rw [hfind]
+      dsimp only
+      rw [hs1]
+      dsimp only
+      rw [hm, hap]
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      rw [hwr1]
+      dsimp only
+      unfold sysvarWrite
+      rw [hwr2]
+    have hrw2 := (write_rewrites hwr2).1
+    refine ⟨_, hcont, by rw [e1]; rfl, ?_, { s1 with mem := m1 }, by rw [e1]; rfl, hw1, ?_,
+      Contract.within_write_last hrw2, ?_⟩
+    · show s1.cu.toInt = _
+      rw [e3, hcu64]
+    · obtain ⟨d', off', hl', hby⟩ := (write_rewrites hwr1).2 (by rw [hsz]; decide)
+      rw [hsz] at hl' hby
+      exact ⟨d', off', hl', hby⟩
+    · obtain ⟨d', off', hl', hby⟩ := (write_rewrites hwr2).2 (by rw [hb1sz]; decide)
+      rw [hb1sz] at hl' hby
+      have hb0 : (ByteArray.mk #[(255 - k).toUInt8]).get! 0 = (255 - k).toUInt8 := rfl
+      have h0 := hby 0 (by decide)
+      rw [hb0, Nat.add_zero] at h0
+      exact ⟨d', off', hl', h0⟩
 
 /-- trjitt's built-in handler meets every rule the executor has, serving its configuration's
 sysvar table, for a program not of the deprecated loader. -/

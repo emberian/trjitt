@@ -288,7 +288,7 @@ def SvShape.byte (sh : SvShape) (j : Nat) : E := .bsel (j % 8) (.var (sh.base + 
 def allKeys : List UInt32 :=
   [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG,
     SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR, SYS_SOL_GET_STACK_HEIGHT,
-    SYS_SOL_CREATE_PROGRAM_ADDRESS]
+    SYS_SOL_CREATE_PROGRAM_ADDRESS, SYS_SOL_TRY_FIND_PROGRAM_ADDRESS]
 
 /-- Everything fixed for a run: the program fragment, region shapes, the
 known input bytes the precondition fixes, known read-only bytes, and the
@@ -871,6 +871,7 @@ def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
   else if h = SYS_SOL_GET_SYSVAR then (sysGet cx σ σ1).map (·, [])
   else if h = SYS_SOL_GET_STACK_HEIGHT then .ok (sysHeight cx σ1, [])
   else if h = SYS_SOL_CREATE_PROGRAM_ADDRESS then sysCreate cx oracle σ σ1
+  else if h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then sysFind cx oracle σ σ1
   else .error s!"unsupported syscall {h}"
 
 inductive Out where

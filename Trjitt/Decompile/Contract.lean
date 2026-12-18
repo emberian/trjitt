@@ -565,6 +565,22 @@ theorem within_write {cfg : AgaveConfig} {s s1 : VmState} {c : UInt64} {mem : Gu
   exact within_mk (set0_size _ _) (set0_other _ _) (fun n => absurd trivial n)
     (cu_le (by dsimp only; omega)) hm
 
+/-- A charge followed by a rewrite of memory that leaves every register as it was: the first
+of two writes a callee makes before it sets `r0`. -/
+theorem within_mem {e : Effects} {s s1 : VmState} {c : UInt64} {mem : GuestMem}
+    (h : consumeCu s c = some s1) (hm : Rewrites s.mem mem e.writes) :
+    Within e s { s1 with mem } := by
+  obtain ⟨h1, -, h3⟩ := consume_some h
+  rw [h1]
+  exact within_mk (regs := s.regs) rfl (fun _ _ => rfl) (fun _ => rfl)
+    (cu_le (by dsimp only; omega)) hm
+
+/-- A rewrite of memory that sets `r0` to zero and charges nothing more: the last of two writes. -/
+theorem within_write_last {cfg : AgaveConfig} {s : VmState} {mem : GuestMem} {vaddr len : UInt64}
+    (hm : Rewrites s.mem mem (image cfg s.mem vaddr len)) :
+    Within (writes cfg s vaddr len) s ({ s with mem }.setReg 0 0) :=
+  within_mk (set0_size _ _) (set0_other _ _) (fun n => absurd trivial n) (cu_le (Int.le_refl _)) hm
+
 /-- Fill result: the located bytes all equal the fill byte. -/
 theorem fill_rewrites {cfg : AgaveConfig} {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
     (h : fillGuestSlice cfg m vaddr len val = some m') :

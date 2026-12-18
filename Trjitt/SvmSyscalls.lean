@@ -18,8 +18,11 @@ Provides:
      translate by `MemRegion.sliceOffset`, the runtime's rule), whether pointer alignment is
      checked, and the input buffer's host address modulo 16 (`sol_memcmp_`'s result, and the
      descriptor arrays of `sol_log_data` and `sol_sha256`, are alignment-checked on it).
+   - A read slice reaches every input region, the further ones (`GuestMem.extRegions`, as
+     current mainnet maps each account's data) after the four flat regions, as the runtime's
+     translation does (Svm `Memory.translate` region 4).
    - The native C trampoline in `ffi/trjitt_ffi.c` implements the same syscalls, but translates a
-     stack slice by plain offset and checks no alignment, and it alone consults `ext_regions`.
+     stack slice by plain offset and checks no alignment.
 2. **Mechanized Soundness Theorems (`#trjitt_verify_axioms`-gated)**:
    - `solanaBuiltinSyscallHandler_wf : SyscallWf solanaBuiltinSyscallHandler`
    - `solanaBuiltinSyscallHandler_pcWf : SyscallPcWf solanaBuiltinSyscallHandler`
@@ -165,11 +168,14 @@ theorem mainnet_hashes_match_murmur3 :
     `inputHostBase` is the host address of the input buffer's first byte modulo 16 (Svm
     `InputRegion.hostBase`): Agave serializes the input into one `AlignedMemory<16>` buffer, so a
     whole-buffer input region starts at 0 modulo 16; the stack, heap and read-only buffers are
-    16-aligned on the host as well. -/
+    16-aligned on the host as well. `extHostBase` holds the same residue for each further input
+    region (`GuestMem.extRegions`, in order; a missing entry is 0): Svm `InputRegion.hostBase`,
+    0 for an account's directly mapped data and the buffer offset for a serialized piece. -/
 structure SyscallCfg where
   vm            : AgaveConfig
   checkAligned  : Bool := true
   inputHostBase : Nat := 0
+  extHostBase   : Array Nat := #[]
   deriving Repr, Inhabited
 
 /-- The syscall configuration of a verified program run by a non-deprecated loader from a
@@ -220,8 +226,8 @@ theorem _root_.Trjitt.Sbpf.MemRegion.sliceOffset_fit {r : MemRegion} {cfg : Agav
     · cases h
 
 /-- Resolve a readable guest slice `[vaddr, vaddr + len)` to `(backingBuf, byteOff)` with
-    ZERO `.extract` allocation (exact priority: `stack → input → heap → rodata`; the stack
-    is translated by `MemRegion.sliceOffset`). -/
+    ZERO `.extract` allocation (exact priority: `stack → input → heap → rodata → extRegions`,
+    the order of `GuestMem.load`; the stack is translated by `MemRegion.sliceOffset`). -/
 def resolveReadSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option (ByteArray × Nat) :=
   if len == 0 then
     some (ByteArray.empty, 0)
@@ -237,10 +243,14 @@ def resolveReadSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : O
         | none =>
           match m.rodata.offsetOf vaddr len with
           | some off => some (m.rodata.data, off)
-          | none => none
+          | none =>
+            match findExtRegionIdx m.extRegions vaddr len with
+            | some (i, off) => some ((m.extRegions[i]!).data, off)
+            | none => none
 
 /-- Read a contiguous slice `[vaddr, vaddr + len)` from guest memory (exact priority:
-    `stack → input → heap → rodata`). Zero-length slices always succeed (matching `solana-sbpf`). -/
+    `stack → input → heap → rodata → extRegions`). Zero-length slices always succeed (matching
+    `solana-sbpf`). -/
 def readGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option ByteArray :=
   match resolveReadSlice cfg m vaddr len with
   | none => none
@@ -384,7 +394,8 @@ def canWriteGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) :
 
 /-- Host address, up to a multiple of 16, of the first byte of the slice `[vaddr, vaddr + len)`
     in the region the read dispatch resolves it to (Svm `Memory.hostAddr`): its offset in the
-    stack, heap or read-only buffer, and `c.inputHostBase` plus its offset in the input buffer. -/
+    stack, heap or read-only buffer, `c.inputHostBase` plus its offset in the input buffer, and
+    the region's `c.extHostBase` entry plus its offset in a further input region. -/
 def hostOffset (c : SyscallCfg) (m : GuestMem) (vaddr len : UInt64) : Nat :=
   match m.stack.sliceOffset c.vm vaddr len with
   | some off => off
@@ -394,7 +405,13 @@ def hostOffset (c : SyscallCfg) (m : GuestMem) (vaddr len : UInt64) : Nat :=
     | none =>
       match m.heap.offsetOf vaddr len with
       | some off => off
-      | none => (m.rodata.offsetOf vaddr len).getD 0
+      | none =>
+        match m.rodata.offsetOf vaddr len with
+        | some off => off
+        | none =>
+          match findExtRegionIdx m.extRegions vaddr len with
+          | some (i, off) => c.extHostBase.getD i 0 + off
+          | none => 0
 
 /-- The runtime's alignment check on a translated syscall pointer (Agave `translate_type_inner!`
     and `translate_slice_inner!` under `check_aligned`, Svm `finishTranslate`): where alignment is

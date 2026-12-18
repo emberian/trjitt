@@ -943,7 +943,8 @@ theorem getRegion_id (m : GuestMem) (r : Rgn) (hr : r.flat = true) :
     (getRegion m r.id).data = rgnData m r := by
   cases r <;> first | rfl | cases hr
 
-/-- A symbolic syscall source slice resolves as `resolveReadSlice` does. -/
+/-- A symbolic syscall source slice resolves as `resolveReadSlice` does, in any region, the
+further input regions included. -/
 theorem resolve_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (hR : Rel cx ρ c0 σ s) {a len : UInt64} {r : Rgn} {o : Nat}
     (h : readRegion cx a len = some (r, o)) (hz : len ≠ 0) :
@@ -969,7 +970,17 @@ theorem resolve_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState
         rw [h3] at h
         cases h4 : cx.rodata.offsetOf a len with
         | some o' => rw [h4] at h; cases h; exact ⟨rfl, Shape.offsetOf_fit h4⟩
-        | none => rw [h4] at h; cases h
+        | none =>
+          rw [h4] at h
+          unfold extLoad at h
+          rw [hR.extFind]
+          cases hf : cx.extFind a len with
+          | none => rw [hf] at h; cases h
+          | some p =>
+            obtain ⟨i, o'⟩ := p
+            rw [hf] at h; cases h
+            obtain ⟨_, _, hsh, hfit⟩ := hR.extFound hf
+            exact ⟨rfl, by rw [hsh]; exact hfit⟩
 
 /-- A symbolic syscall destination slice is located as `Contract.locate` does. -/
 theorem locate_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}

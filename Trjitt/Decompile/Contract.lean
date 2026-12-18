@@ -556,7 +556,10 @@ theorem resolve_fit {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {buf
       · cases h; exact offsetOf_fit (by assumption)
       · split at h
         · cases h; exact offsetOf_fit (by assumption)
-        · cases h
+        · split at h
+          · cases h
+            exact offsetOf_fit (findExtRegionIdx_bounds (by assumption)).2.1
+          · cases h
 
 /-- Effects of a callee that writes `len` bytes at `vaddr` and sets `r0`. -/
 def writes (cfg : AgaveConfig) (s : VmState) (vaddr len : UInt64) : Effects :=

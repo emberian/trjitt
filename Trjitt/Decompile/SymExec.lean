@@ -23,8 +23,8 @@ in its own region, trjitt's `GuestMem.extRegions`): `Ctx.ext` lists the further
 regions' shapes and `Rgn.ext i` names one. Every input region's bytes are bytes of
 one input space (`Env.input`), a further region starting at `vaddr - input.vaddr`, so
 `E.byte` and `E.rd` read any of them. Loads and stores reach a further region the
-way `GuestMem.loadWithCfg` and `storeWithCfg` do, after the flat regions; syscall
-slices do not (the executor refuses a copy or log there).
+way `GuestMem.loadWithCfg` and `storeWithCfg` do, after the flat regions, and so do
+the slices a syscall reads (`readRegion`, as `resolveReadSlice`).
 -/
 
 namespace Trjitt.Decompile.Sym
@@ -336,8 +336,12 @@ def St.load (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) (w : MemWidth) : Except Str
   let get := fun (i : Nat) => if i < n then σ.byte cx r (o + i) else .ok (.k 0)
   return mkCat w (← get 0) (← get 1) (← get 2) (← get 3) (← get 4) (← get 5) (← get 6) (← get 7)
 
+/-- A further input region holding `[a, a + len)`, as `loadExtRegions` finds it. -/
+def extLoad (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
+  (cx.extFind a len).map fun (i, o) => (.ext i, o)
+
 /-- Region dispatch for syscall slice reads, as `resolveReadSlice`: the reference priority
-order, the stack translated by `Shape.sliceOffset`. -/
+order, the stack translated by `Shape.sliceOffset`, the further input regions last. -/
 def readRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
   match cx.stack.sliceOffset cx.cfg a len with
   | some o => some (.stack, o)
@@ -350,7 +354,7 @@ def readRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
       | none =>
         match cx.rodata.offsetOf a len with
         | some o => some (.rodata, o)
-        | none => none
+        | none => extLoad cx a len
 
 /-- Region dispatch for syscall slice writes, as `blitGuestSliceFrom`. -/
 def writeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
@@ -390,10 +394,6 @@ def Shape.isStackGapFault (r : Shape) (cfg : AgaveConfig) (vaddr len : UInt64) :
     else false
   else false
 
-/-- A further input region holding `[a, a + len)`, as `loadExtRegions` finds it. -/
-def extLoad (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
-  (cx.extFind a len).map fun (i, o) => (.ext i, o)
-
 /-- A writable further input region holding `[a, a + len)`, as `GuestMem.store` finds it
 after the flat regions (never through the read-only image). -/
 def extStore (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
@@ -406,7 +406,7 @@ def extStore (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
 
 /-- Region dispatch for instruction loads, as `GuestMem.loadWithCfg`. -/
 def loadRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
-  if !cx.cfg.enableStackFrameGaps then (readRegion cx a len).orElse fun _ => extLoad cx a len
+  if !cx.cfg.enableStackFrameGaps then readRegion cx a len
   else
     match cx.stack.offsetOfGapped cx.cfg.stackFrameSize a len with
     | some o => some (.stack, o)

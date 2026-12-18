@@ -253,10 +253,11 @@ theorem frameWords_getD (ρ : Env) : ∀ (l : List Frame) (i j : Nat), i < l.len
     simp
 
 /-- The abstraction holds what the state holds, when the next environment's link words are the
-state's values (`linkVals`) after `pre` (the sysvar words). -/
-theorem absSt_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : σ.regs.size = 11) :
-    Same cx ρ { ρ with vars := pre ++ linkVals ρ σ } σ (absSt pre.length σ) := by
-  let ρ' : Env := { ρ with vars := pre ++ linkVals ρ σ }
+state's values (`linkVals`) after `pre` (the sysvar words), whatever words `extra` follow them (the
+next instance's call records take theirs there, `St.nvar`). -/
+theorem absSt_same_ext (cx : Ctx) (ρ : Env) (σ : St) (pre extra : List UInt64) (hsz : σ.regs.size = 11) :
+    Same cx ρ { ρ with vars := pre ++ linkVals ρ σ ++ extra } σ (absSt pre.length σ) := by
+  let ρ' : Env := { ρ with vars := pre ++ linkVals ρ σ ++ extra }
   have hin : ρ'.input = ρ.input := rfl
   let R := (List.range 11).map (fun i => (σ.regs[i]!).eval ρ)
   let F := σ.frames.toList.flatMap (frameWords ρ)
@@ -267,7 +268,7 @@ theorem absSt_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : σ
   have hR : R.length = 11 := by simp [R]
   have hF : F.length = 5 * σ.frames.size := by
     simp only [F]; rw [frameWords_length]; simp
-  have hv : ρ'.vars = pre ++ (R ++ (F ++ (S ++ (H ++ (I ++ X))))) := by
+  have hv : ρ'.vars = pre ++ (R ++ (F ++ (S ++ (H ++ (I ++ (X ++ extra)))))) := by
     simp only [ρ', linkVals, List.append_assoc]; rfl
   refine ⟨rfl, ?_, ?_, ?_, ?_, rfl, ?_⟩
   · simp [absSt, hsz]
@@ -303,14 +304,14 @@ theorem absSt_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : σ
   · have hS : ∀ m, m < σ.stack.length →
         ρ'.vars.getD (pre.length + 11 + 5 * σ.frames.size + m) 0 = S.getD m 0 := by
       intro m hm
-      have e : ρ'.vars = (pre ++ R ++ F) ++ (S ++ (H ++ (I ++ X))) := by
+      have e : ρ'.vars = (pre ++ R ++ F) ++ (S ++ (H ++ (I ++ (X ++ extra)))) := by
         rw [hv]; simp only [List.append_assoc]
       rw [e, show pre.length + 11 + 5 * σ.frames.size + m = (pre ++ R ++ F).length + m by
         simp [hR, hF]; omega, getD_mid _ S _ 0 m (by simpa [S, logVals] using hm)]
     have hH : ∀ m, m < σ.heap.length →
         ρ'.vars.getD (pre.length + 11 + 5 * σ.frames.size + σ.stack.length + m) 0 = H.getD m 0 := by
       intro m hm
-      have e : ρ'.vars = (pre ++ R ++ F ++ S) ++ (H ++ (I ++ X)) := by
+      have e : ρ'.vars = (pre ++ R ++ F ++ S) ++ (H ++ (I ++ (X ++ extra))) := by
         rw [hv]; simp only [List.append_assoc]
       rw [e, show pre.length + 11 + 5 * σ.frames.size + σ.stack.length + m =
         (pre ++ R ++ F ++ S).length + m by simp [hR, hF, S, logVals]; omega,
@@ -319,7 +320,7 @@ theorem absSt_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : σ
         ρ'.vars.getD (pre.length + 11 + 5 * σ.frames.size + σ.stack.length + σ.heap.length + m) 0 =
           I.getD m 0 := by
       intro m hm
-      have e : ρ'.vars = (pre ++ R ++ F ++ S ++ H) ++ (I ++ X) := by
+      have e : ρ'.vars = (pre ++ R ++ F ++ S ++ H) ++ (I ++ (X ++ extra)) := by
         rw [hv]; simp only [List.append_assoc]
       rw [e, show pre.length + 11 + 5 * σ.frames.size + σ.stack.length + σ.heap.length + m =
         (pre ++ R ++ F ++ S ++ H).length + m by simp [hR, hF, S, H, logVals]; omega,
@@ -328,8 +329,8 @@ theorem absSt_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : σ
         ρ'.vars.getD (pre.length + 11 + 5 * σ.frames.size + σ.stack.length + σ.heap.length +
           σ.input.length + m) 0 = X.getD m 0 := by
       intro m hm
-      have e : ρ'.vars = (pre ++ R ++ F ++ S ++ H ++ I) ++ (X ++ []) := by
-        rw [hv]; simp only [List.append_assoc, List.append_nil]
+      have e : ρ'.vars = (pre ++ R ++ F ++ S ++ H ++ I) ++ (X ++ extra) := by
+        rw [hv]; simp only [List.append_assoc]
       rw [e, show pre.length + 11 + 5 * σ.frames.size + σ.stack.length + σ.heap.length +
         σ.input.length + m = (pre ++ R ++ F ++ S ++ H ++ I).length + m by
         simp [hR, hF, S, H, I, logVals]; omega,
@@ -357,6 +358,10 @@ theorem absSt_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : σ
     | ext i =>
       exact ge (by unfold inputByte; split <;> rfl)
         (absExt_byteAt hin i j σ.ext _ fun m hm => hX m hm)
+
+theorem absSt_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : σ.regs.size = 11) :
+    Same cx ρ { ρ with vars := pre ++ linkVals ρ σ } σ (absSt pre.length σ) := by
+  simpa using absSt_same_ext cx ρ σ pre [] hsz
 
 /-! ## Plans -/
 
@@ -555,6 +560,13 @@ theorem absStC_same (cx : Ctx) (ρ : Env) (σ : St) (pre : List UInt64) (hsz : �
     Same cx ρ { ρ with vars := pre ++ linkValsC ρ σ } σ (absStC pre.length σ) :=
   (same_compact cx ρ σ).trans (absSt_same cx ρ σ.compact pre hsz)
 
+/-- `absStC_same` with the next instance's call-record words after the link words. -/
+theorem absStC_same_ext (cx : Ctx) (ρ : Env) (σ : St) (pre extra : List UInt64)
+    (hsz : σ.regs.size = 11) :
+    Same cx ρ { ρ with vars := pre ++ linkValsC ρ σ ++ extra } σ (absStC pre.length σ) :=
+  (same_compact cx ρ σ).trans (absSt_same_ext cx ρ σ.compact pre extra hsz)
+
 #trjitt_verify_axioms absStC_same
+#trjitt_verify_axioms absStC_same_ext
 
 end Trjitt.Decompile.Sym

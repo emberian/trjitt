@@ -26,6 +26,10 @@ one input space (`Env.input`), a further region starting at `vaddr - input.vaddr
 way `GuestMem.loadWithCfg` and `storeWithCfg` do, after the flat regions, and so do
 the slices a syscall reads (`readRegion`, as `resolveReadSlice`) and writes
 (`writeRegion`, as `locateWrite`).
+
+The slot's sysvars are values of the run, not of the path: a sysvar the context lists
+(`Ctx.sysvars`) is words of `Env.vars` (`SvShape`), and the getters write those words'
+bytes (`sysTyped`, `sysGet`). `SvRel` says the words are the slot's table the handler serves.
 -/
 
 namespace Trjitt.Decompile.Sym
@@ -239,9 +243,22 @@ def Shape.sliceOffset (r : Shape) (cfg : AgaveConfig) (vaddr len : UInt64) : Opt
     else none
   else r.offsetOf vaddr len
 
+/-- A sysvar a path may read: its 32-byte id, the first of the variables (`E.var`) holding its
+data as little-endian words, and its size. Byte `j` is byte `j % 8` of variable `base + j / 8`
+(`SvShape.byte`). The bytes are the slot's (`SvRel`), never constants of the path. -/
+structure SvShape where
+  id : ByteArray
+  base : Nat
+  size : Nat
+  deriving DecidableEq, Inhabited
+
+/-- Byte `j` of a sysvar, as an expression over its words. -/
+def SvShape.byte (sh : SvShape) (j : Nat) : E := .bsel (j % 8) (.var (sh.base + j / 8))
+
 /-- The syscalls the executor has rules for. -/
 def allKeys : List UInt32 :=
-  [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG]
+  [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG,
+    SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
 
 /-- Everything fixed for a run: the program fragment, region shapes, the
 known input bytes the precondition fixes, known read-only bytes, and the
@@ -260,6 +277,11 @@ structure Ctx where
   /-- The further input regions, in `GuestMem.extRegions` order. -/
   ext : Array ExtShape := #[]
   keys : List UInt32 := allKeys
+  /-- The sysvars a path may read, each as words of `Env.vars` (`SvShape`). -/
+  sysvars : List SvShape := []
+
+/-- The context's sysvar whose id is `id`. -/
+def Ctx.sysvar (cx : Ctx) (id : ByteArray) : Option SvShape := cx.sysvars.find? (·.id = id)
 
 structure Frame where
   r6 : E
@@ -576,6 +598,57 @@ def sysLog (cx : Ctx) (σ σ1 : St) : Except String St := do
   unless len ≠ 0 && isValidUtf8Slice ⟨bytes.toArray⟩ 0 len.toNat do throw "invalid log"
   return { σ1 with used := σ1.used + (logCost len).toNat }.put 0 (.k 0)
 
+/-- Write `f 0, …, f (n - 1)` as single-byte stores from `dO` on. -/
+def writeList (dr : Rgn) (dO : Nat) (f : Nat → E) : Nat → St → St
+  | 0, σ => σ
+  | n + 1, σ => (writeList dr dO f n σ).write dr (dO + n) .b1 (f n)
+
+/-- `sol_get_clock_sysvar` (`size = n = 40`) and `sol_get_rent_sysvar` (`size = 17`, `n = 24`) at a
+constant destination on the stack or heap, 8-aligned and below the input region: the context's
+sysvar `id` of `size` bytes, then zeros to `n` bytes, and `r0 = 0`. -/
+def sysTyped (cx : Ctx) (σ σ1 : St) (id : ByteArray) (size n : Nat) (cost : UInt64) :
+    Except String St :=
+  match σ.reg 1, cx.sysvar id with
+  | .k out, some sh =>
+    if sh.size = size ∧ size ≤ n ∧ 0 < n ∧ n < 2 ^ 64 ∧ out < 0x400000000 then
+      match writeRegion cx out n.toUInt64 with
+      | some (dr, dO) =>
+        if (dr = .stack ∨ dr = .heap) ∧ dO % 8 = 0 then
+          .ok ((writeList dr dO (fun j => if j < size then sh.byte j else .k 0) n
+            { σ1 with used := σ1.used + cost.toNat }).put 0 (.k 0))
+        else .error "sysvar destination placement"
+      | none => .error "sysvar destination fault"
+    else .error "sysvar size or destination"
+  | .k _, none => .error "sysvar outside the context"
+  | _, _ => .error "symbolic sysvar destination"
+
+/-- `sol_get_sysvar` at constant arguments, of a sysvar whose id bytes are known and which the
+context lists: `len` of its bytes from `offset` at the destination and `r0 = 0`, or `r0 = 1` and
+nothing written when the range passes its end. -/
+def sysGet (cx : Ctx) (σ σ1 : St) : Except String St :=
+  match σ.reg 1, σ.reg 2, σ.reg 3, σ.reg 4 with
+  | .k idp, .k out, .k off, .k len =>
+    match readRegion cx idp 32 with
+    | none => .error "sysvar id fault"
+    | some (ir, io) =>
+      match knownBytes cx σ ir io 32 with
+      | .error e => .error e
+      | .ok idl =>
+        match cx.sysvar ⟨idl.toArray⟩ with
+        | none => .error "sysvar outside the context"
+        | some sh =>
+          if out < 0x400000000 ∧ off.toNat + len.toNat < 2 ^ 64 then
+            let σ2 := { σ1 with used := σ1.used + (100 + memOpCuCost len).toNat }
+            if len = 0 then .ok (σ2.put 0 (.k (if sh.size < off.toNat then 1 else 0)))
+            else
+              match writeRegion cx out len with
+              | none => .error "sysvar destination fault"
+              | some (dr, dO) =>
+                if sh.size < off.toNat + len.toNat then .ok (σ2.put 0 (.k 1))
+                else .ok ((writeList dr dO (fun j => sh.byte (off.toNat + j)) len.toNat σ2).put 0 (.k 0))
+          else .error "sysvar destination or range"
+  | _, _, _, _ => .error "symbolic sysvar argument"
+
 /-- One syscall: the rule of its key, when the context lists the key. -/
 def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
     Except String (St × List Cond) :=
@@ -585,6 +658,9 @@ def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
   else if h = SYS_SOL_MEMSET then (sysSet cx σ σ1).map (·, [])
   else if h = SYS_SOL_MEMCMP then sysCmp cx oracle σ σ1
   else if h = SYS_SOL_LOG then (sysLog cx σ σ1).map (·, [])
+  else if h = SYS_SOL_GET_CLOCK_SYSVAR then (sysTyped cx σ σ1 SYSVAR_CLOCK_ID 40 40 140).map (·, [])
+  else if h = SYS_SOL_GET_RENT_SYSVAR then (sysTyped cx σ σ1 SYSVAR_RENT_ID 17 24 124).map (·, [])
+  else if h = SYS_SOL_GET_SYSVAR then (sysGet cx σ σ1).map (·, [])
   else .error s!"unsupported syscall {h}"
 
 inductive Out where

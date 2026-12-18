@@ -3036,6 +3036,49 @@ theorem sysGet_sound (hR : Rel cx ρ c0 σ s) {sv : SysvarTable} (hsv : SvRel cx
     exact hmid.put (d := 0) (by decide) (.k 0)
 
 
+/-- Pinning registers keeps the relation whenever the conditions it assumed hold, and keeps the
+program counter. -/
+theorem pinArgs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {s : VmState} {oracle : Option Env} :
+    ∀ (rs : List Reg) {σ σ' : St} {cs : List Cond}, (∀ r ∈ rs, regOk r = true) →
+      Rel cx ρ c0 σ s → pinArgs oracle rs σ = .ok (σ', cs) → (∀ x ∈ cs, x.holds ρ) →
+      Rel cx ρ c0 σ' s ∧ σ'.pc = σ.pc
+  | [], σ, σ', cs, _, hR, h, _ => by
+    simp only [pinArgs, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨hR, rfl⟩
+  | r :: rs, σ, σ', cs, hrs, hR, h, hc => by
+    unfold pinArgs at h
+    split at h
+    · cases h
+    rename_i v gs c1 ha
+    split at h
+    · cases h
+    rename_i σ'' c2 hp
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    have hr := hrs r (List.mem_cons_self ..)
+    have hv : s.getReg r = v := by
+      rw [hR.reg hr]; exact addrOf_sound ha fun x hx => hc x (List.mem_append_left _ hx)
+    obtain ⟨h1, h2⟩ := pinArgs_sound rs (fun r' hr' => hrs r' (List.mem_cons_of_mem _ hr'))
+      ((hR.pin hr hv).guess gs.1 gs.2) hp fun x hx => hc x (List.mem_append_right _ hx)
+    exact ⟨h1, h2⟩
+
+theorem sysArgs_ok (h : UInt32) : ∀ r ∈ sysArgs h, regOk r = true := by
+  unfold sysArgs
+  split
+  · decide
+  split
+  · decide
+  split
+  · decide
+  split
+  · decide
+  split
+  · decide
+  split
+  · decide
+  · decide
+
 theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
     {sv : SysvarTable} (hsys : SysOkOn cx.keys cx.cfg sv sys) (hsv : SvRel cx ρ sv)
@@ -3047,18 +3090,29 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
   unfold step at hs
   rw [hf] at hs
   dsimp only at hs
-  cases hss : sysStep cx oracle σ { σ with used := σ.used + 1, steps := σ.steps + 1 } h with
+  cases hpa : pinArgs oracle (sysArgs h) σ with
+  | error _ => rw [hpa] at hs; cases hs
+  | ok qp =>
+  obtain ⟨σp, cp⟩ := qp
+  rw [hpa] at hs
+  simp only [bind, Except.bind] at hs
+  cases hss : sysStep cx oracle σp { σp with used := σp.used + 1, steps := σp.steps + 1 } h with
   | error _ => rw [hss] at hs; cases hs
   | ok q =>
     obtain ⟨σ2, cs⟩ := q
     rw [hss] at hs
-    simp only [bind, Except.bind, Except.ok.injEq, Prod.mk.injEq] at hs
+    simp only [Except.ok.injEq, Prod.mk.injEq] at hs
     obtain ⟨rfl, rfl, rfl⟩ := hs
+    obtain ⟨hRp, hpc⟩ := pinArgs_sound (sysArgs h) (sysArgs_ok h) hR hpa
+      fun x hx => hcs x (List.mem_append_left _ hx)
+    have hcs' : ∀ x ∈ cs, x.holds ρ := fun x hx => hcs x (List.mem_append_right _ hx)
+    clear hR
     have hb' : σ2.used ≤ c0 := by simpa [Out.st] using hb
     suffices H : ¬s.cu ≤ 0 ∧ ∃ t', sys h (Contract.args s) = .cont t' ∧
-        Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' by
+        Rel cx ρ c0 { σ2 with pc := σp.pc + 1 } t' by
       obtain ⟨hpos, t', hcall, hrel⟩ := H
       rw [Contract.step_syscall hF hpos, invoke_cont hcall]
+      rw [hpc] at hrel
       exact hrel
     unfold sysStep at hss
     split at hss
@@ -3076,7 +3130,7 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
       subst hh
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
-      exact sysCopy_sound hR hz hb' fun t hc hcost hpre =>
+      exact sysCopy_sound hRp hz hb' fun t hc hcost hpre =>
         let ⟨t', h1, h2, h3⟩ := hsys.memcpy hk' t hc hcost
           (fun hn => let ⟨x, y, w⟩ := hpre hn; ⟨x rfl, y, w⟩)
         ⟨t', h1, copyOk_move h2, h3⟩
@@ -3085,44 +3139,44 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
       subst hh
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
-      exact sysCopy_sound hR hz hb' fun t hc hcost hpre =>
+      exact sysCopy_sound hRp hz hb' fun t hc hcost hpre =>
         hsys.memmove hk' t hc hcost (fun hn => let ⟨_, y, w⟩ := hpre hn; ⟨y, w⟩)
     split at hss
     · rename_i hh
       subst hh
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
-      exact sysSet_sound hR hz hb' (hsys.memset hk')
+      exact sysSet_sound hRp hz hb' (hsys.memset hk')
     split at hss
     · rename_i hh
       subst hh
-      exact sysCmp_sound hR hss hb' hcs (hsys.memcmp hk')
-    split at hss
-    · rename_i hh
-      subst hh
-      obtain ⟨z, hz, hy⟩ := unit hss
-      cases hy
-      exact sysLog_sound hR hz hb' (hsys.log hk')
+      exact sysCmp_sound hRp hss hb' hcs' (hsys.memcmp hk')
     split at hss
     · rename_i hh
       subst hh
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
-      exact sysTyped_sound hR hsv hz hb'
+      exact sysLog_sound hRp hz hb' (hsys.log hk')
+    split at hss
+    · rename_i hh
+      subst hh
+      obtain ⟨z, hz, hy⟩ := unit hss
+      cases hy
+      exact sysTyped_sound hRp hsv hz hb'
         (hsys.typed _ _ _ _ _ (Or.inl ⟨rfl, rfl, rfl, rfl, rfl⟩) hk')
     split at hss
     · rename_i hh
       subst hh
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
-      exact sysTyped_sound hR hsv hz hb'
+      exact sysTyped_sound hRp hsv hz hb'
         (hsys.typed _ _ _ _ _ (Or.inr ⟨rfl, rfl, rfl, rfl, rfl⟩) hk')
     split at hss
     · rename_i hh
       subst hh
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
-      exact sysGet_sound hR hsv hz hb' (hsys.getSysvar hk')
+      exact sysGet_sound hRp hsv hz hb' (hsys.getSysvar hk')
     cases hss
 
 /-- One symbolic step is sound: if it succeeds from a related state, its

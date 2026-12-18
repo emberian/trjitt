@@ -10,7 +10,8 @@ address that does not fold to a constant takes the next value of `St.guesses` (o
 oracle's) and the path assumes it, recording `address == value` as a branch records its
 direction (`addrOf`); the guesses a run took are logged in `St.guessed`. A load or store's base
 register then holds that value as a constant, so a pointer the program steps from it stays a
-constant instead of growing an expression every later address repeats. A branch
+constant instead of growing an expression every later address repeats. A syscall's address and
+length arguments are taken the same way (`pinArgs`), so its rule sees constant slices. A branch
 whose condition does not fold to a constant follows a hint and records the condition it assumed; an unsigned
 division or remainder by a register that is not a constant records that the
 divisor is not zero (`aluC`), the condition under which the runtime does not fault.
@@ -723,6 +724,29 @@ def addrOf (oracle : Option Env) (σ : St) (e : E) :
       | some ρ => .ok (e.eval ρ, ([], e.eval ρ :: σ.guessed), [.jcc false .eq e (.k (e.eval ρ)) true])
       | none => .error s!"symbolic address at {σ.pc}"
 
+/-- The registers a syscall reads as addresses or lengths: the slices it reads and writes. -/
+def sysArgs (h : UInt32) : List Reg :=
+  if h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE then [1, 2, 3]
+  else if h = SYS_SOL_MEMSET then [1, 3]
+  else if h = SYS_SOL_MEMCMP then [1, 2, 3, 4]
+  else if h = SYS_SOL_LOG then [1, 2]
+  else if h = SYS_SOL_GET_CLOCK_SYSVAR ∨ h = SYS_SOL_GET_RENT_SYSVAR then [1]
+  else if h = SYS_SOL_GET_SYSVAR then [1, 2, 3, 4]
+  else []
+
+/-- Registers `rs` as constants: each that is not one takes a value the path assumes, as a load's
+address does (`addrOf`), and then holds it. A syscall's rule sees its slices' addresses and lengths
+as constants this way, whatever expressions computed them. -/
+def pinArgs (oracle : Option Env) : List Reg → St → Except String (St × List Cond)
+  | [], σ => .ok (σ, [])
+  | r :: rs, σ =>
+    match addrOf oracle σ (σ.reg r) with
+    | .error e => .error e
+    | .ok (v, gs, cs) =>
+      match pinArgs oracle rs { σ.put r (.k v) with guesses := gs.1, guessed := gs.2 } with
+      | .error e => .error e
+      | .ok (σ', cs') => .ok (σ', cs ++ cs')
+
 /-- A conditional branch: constant conditions fold, others follow the next
 hint (or the oracle) and record the condition they assumed. -/
 def branch (oracle : Option Env) (σ : St) (hints : List Bool) (w32 : Bool) (c : JmpCond)
@@ -809,8 +833,9 @@ def step (cx : Ctx) (oracle : Option Env) (σ : St) (hints : List Bool) :
     let r10 ← mkAlu cx.ver false false .add (σ.reg 10) (.k (callFrameBump cx.ver cx.cfg))
     .ok (.next { σ1.put 10 r10 with frames := σ.frames.push fr, pc := tgt }, hints, [])
   | .callSyscall h =>
-    let (σ2, cs) ← sysStep cx oracle σ σ1 h
-    .ok (.next { σ2 with pc := σ.pc + i.slots }, hints, cs)
+    let (σp, cp) ← pinArgs oracle (sysArgs h) σ
+    let (σ2, cs) ← sysStep cx oracle σp { σp with used := σp.used + 1, steps := σp.steps + 1 } h
+    .ok (.next { σ2 with pc := σ.pc + i.slots }, hints, cp ++ cs)
   | .callReg r =>
     unless regOk r do throw "register"
     let (v, gs, cs) ← addrOf oracle σ (σ.reg r)

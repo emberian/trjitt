@@ -927,21 +927,22 @@ theorem utf8_congr {buf buf' : ByteArray} {off off' n : Nat}
     isValidUtf8Slice buf off n = isValidUtf8Slice buf' off' n :=
   utf8_go_congr buf buf' n off off' hk
 
-def Rgn.id : Rgn → MemRegionId
+/-- The write destination a region names (`.rodata`, which no write reaches, names the stack). -/
+def Rgn.dst : Rgn → SliceDst
   | .stack => .stack
   | .heap => .heap
   | .input => .input
-  | .rodata => .rodata
-  | .ext _ => .rodata
+  | .rodata => .stack
+  | .ext i => .ext i
 
-/-- The regions a syscall slice resolves to: the stack, the heap and the first input region. -/
+/-- The regions `Rel` holds as `Region`s: the stack, the heap and the first input region. -/
 def Rgn.flat : Rgn → Bool
   | .stack | .heap | .input => true
   | _ => false
 
-theorem getRegion_id (m : GuestMem) (r : Rgn) (hr : r.flat = true) :
-    (getRegion m r.id).data = rgnData m r := by
-  cases r <;> first | rfl | cases hr
+theorem region_dst (m : GuestMem) {r : Rgn} (hr : r ≠ .rodata) :
+    (r.dst.region m).data = rgnData m r := by
+  cases r <;> first | rfl | exact absurd rfl hr
 
 /-- A symbolic syscall source slice resolves as `resolveReadSlice` does, in any region, the
 further input regions included. -/
@@ -982,18 +983,19 @@ theorem resolve_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState
             obtain ⟨_, _, hsh, hfit⟩ := hR.extFound hf
             exact ⟨rfl, by rw [hsh]; exact hfit⟩
 
-/-- A symbolic syscall destination slice is located as `Contract.locate` does. -/
+/-- A symbolic syscall destination slice is located as `locateWrite` does, in a writable region. -/
 theorem locate_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (hR : Rel cx ρ c0 σ s) {a len : UInt64} {r : Rgn} {o : Nat}
     (h : writeRegion cx a len = some (r, o)) :
-    r ≠ .rodata ∧ Contract.locate cx.cfg s.mem a len = some (r.id, o) ∧
-      Contract.writable s.mem r.id = true ∧ o + len.toNat ≤ (cx.shape r).size := by
+    r ≠ .rodata ∧ locateWrite cx.cfg s.mem a len = some (r.dst, o) ∧
+      (r.dst.region s.mem).writable = true ∧ o + len.toNat ≤ (cx.shape r).size := by
   have hs := sliceOffset_shape hR.stack.vaddr hR.stack.size cx.cfg
   have hi := hR.input.offsetOf
   have hh := hR.heap.offsetOf
+  have hro := hR.rodata.offsetOf
   unfold writeRegion at h
-  unfold Contract.locate
-  simp only [hs, hi, hh]
+  unfold locateWrite
+  simp only [hs, hi, hh, hro]
   cases h1 : cx.stack.sliceOffset cx.cfg a len with
   | some o' =>
     rw [h1] at h; cases h
@@ -1010,7 +1012,33 @@ theorem locate_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
       | some o' =>
         rw [h3] at h; cases h
         exact ⟨by decide, rfl, hR.heap.writable, Shape.offsetOf_fit h3⟩
-      | none => rw [h3] at h; cases h
+      | none =>
+        rw [h3] at h
+        unfold extStore at h
+        cases h4 : cx.rodata.offsetOf a len with
+        | some _ => rw [h4] at h; cases h
+        | none =>
+          rw [h4] at h
+          dsimp only at h ⊢
+          rw [hR.extFind]
+          cases hf : cx.extFind a len with
+          | none => rw [hf] at h; cases h
+          | some p =>
+            obtain ⟨i, o'⟩ := p
+            rw [hf] at h
+            dsimp only at h
+            obtain ⟨hi', _, hsh, hfit⟩ := hR.extFound hf
+            have hw : (cx.ext[i]?.map (·.writable)).getD false = cx.ext[i].writable := by
+              simp [hi']
+            rw [hw] at h
+            split at h
+            · rename_i hwr
+              cases h
+              refine ⟨fun h => Rgn.noConfusion h, rfl, ?_, by rw [hsh]; exact hfit⟩
+              show (s.mem.extRegions[i]!).writable = true
+              rw [(hR.ext i hi').writable, getElem!_pos cx.ext i hi']
+              exact hwr
+            · cases h
 
 theorem knownBytes_spec (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) :
     ∀ n bytes, knownBytes cx σ r o n = .ok bytes →
@@ -1108,8 +1136,8 @@ def CmpRes (cfg : AgaveConfig) (s t : VmState) : Prop :=
     ∃ b1 o1 b2 o2 rid off,
       resolveReadSlice cfg s.mem (s.getReg 1) (s.getReg 3) = some (b1, o1) ∧
       resolveReadSlice cfg s.mem (s.getReg 2) (s.getReg 3) = some (b2, o2) ∧
-      Contract.locate cfg s.mem (s.getReg 4) 4 = some (rid, off) ∧
-      ∀ j < 4, (getRegion t.mem rid).data.get! (off + j) =
+      locateWrite cfg s.mem (s.getReg 4) 4 = some (rid, off) ∧
+      ∀ j < 4, (rid.region t.mem).data.get! (off + j) =
         (le32Bytes (compareBytesDiffAt b1 o1 b2 o2 (s.getReg 3).toNat).toUInt32).get! j
 
 /-- What the symbolic executor assumes of the handler on each syscall key in `keys` it has a
@@ -1123,31 +1151,31 @@ structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sys : SyscallHandler
     ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
     (t.getReg 3 ≠ 0 → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2) ∧
       (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
-      ∃ rid off, Contract.locate cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
-        Contract.writable t.mem rid = true) →
+      ∃ rid off, locateWrite cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+        (rid.region t.mem).writable = true) →
     ∃ t', sys SYS_SOL_MEMCPY t = .cont t' ∧ Contract.CopyOk cfg t t' ∧
       Contract.Within (Contract.writes cfg t (t.getReg 1) (t.getReg 3)) t t'
   memmove : SYS_SOL_MEMMOVE ∈ keys → ∀ t : VmState, Contract.Clean t →
     ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
     (t.getReg 3 ≠ 0 →
       (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
-      ∃ rid off, Contract.locate cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
-        Contract.writable t.mem rid = true) →
+      ∃ rid off, locateWrite cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+        (rid.region t.mem).writable = true) →
     ∃ t', sys SYS_SOL_MEMMOVE t = .cont t' ∧ Contract.MoveOk cfg t t' ∧
       Contract.Within (Contract.writes cfg t (t.getReg 1) (t.getReg 3)) t t'
   memset : SYS_SOL_MEMSET ∈ keys → ∀ t : VmState, Contract.Clean t →
     ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
     (t.getReg 3 ≠ 0 →
-      ∃ rid off, Contract.locate cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
-        Contract.writable t.mem rid = true) →
+      ∃ rid off, locateWrite cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+        (rid.region t.mem).writable = true) →
     ∃ t', sys SYS_SOL_MEMSET t = .cont t' ∧ Contract.SetOk cfg t t' ∧
       Contract.Within (Contract.writes cfg t (t.getReg 1) (t.getReg 3)) t t'
   memcmp : SYS_SOL_MEMCMP ∈ keys → ∀ t : VmState, Contract.Clean t →
     ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt → t.getReg 3 ≠ 0 →
     (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 1) (t.getReg 3) = some (buf, o)) →
     (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) →
-    (∃ rid off, Contract.locate cfg t.mem (t.getReg 4) 4 = some (rid, off) ∧
-      Contract.writable t.mem rid = true ∧ rid ≠ .input ∧ off % 4 = 0) →
+    (∃ rid off, locateWrite cfg t.mem (t.getReg 4) 4 = some (rid, off) ∧
+      (rid.region t.mem).writable = true ∧ (rid = .stack ∨ rid = .heap) ∧ off % 4 = 0) →
     ∃ t', sys SYS_SOL_MEMCMP t = .cont t' ∧ CmpRes cfg t t' ∧
       Contract.Within (Contract.writes cfg t (t.getReg 4) 4) t t'
   log : SYS_SOL_LOG ∈ keys → ∀ t : VmState, Contract.Clean t →
@@ -1185,17 +1213,6 @@ theorem XRegion.congr {ρ : Env} {sh : ExtShape} {r : MemRegion} {c c' : Nat →
     (h : XRegion ρ sh r c) (hc : ∀ j, c' j = c j) : XRegion ρ sh r c' :=
   ⟨h.vaddr, h.size, h.writable, fun j hj => by rw [hc]; exact h.bytes j hj⟩
 
-theorem writeRegion_flat {cx : Ctx} {a len : UInt64} {r : Rgn} {o : Nat}
-    (h : writeRegion cx a len = some (r, o)) : r.flat = true := by
-  unfold writeRegion at h
-  split at h
-  · cases h; rfl
-  · split at h
-    · cases h; rfl
-    · split at h
-      · cases h; rfl
-      · cases h
-
 /-- Rebuild the relation from its parts, one region at a time. -/
 theorem Rel.ofRegions {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (pc : s.pc = σ.pc) (nregs : s.regs.size = 11) (nsym : σ.regs.size = 11)
@@ -1229,39 +1246,43 @@ theorem Region.carry {ρ : Env} {sh : Shape} {r r' : MemRegion} {cell cell' : Na
     (hb : ∀ j, j < sh.size → r'.data.get! j = ((cell' j).eval ρ).toUInt8) : Region ρ sh r' cell' :=
   ⟨hv.trans h.vaddr, hs.trans h.size, hw.trans h.writable, hb⟩
 
-/-- Outside the located span, a callee within `writes` keeps every byte. -/
+/-- Outside the located span, a callee within `writes` keeps every byte, in every region. -/
 theorem within_frame {cfg : AgaveConfig} {t t' : VmState} {dst len : UInt64} {dr : Rgn} {dO : Nat}
     (hw : Contract.Within (Contract.writes cfg t dst len) t t')
-    (hl : len ≠ 0 → Contract.locate cfg t.mem dst len = some (dr.id, dO))
-    {r : Rgn} (hr : r.flat = true) (j : Nat)
+    (hl : len ≠ 0 → locateWrite cfg t.mem dst len = some (dr.dst, dO)) (hdr : dr ≠ .rodata)
+    {r : Rgn} (hr : r ≠ .rodata) (j : Nat)
     (hout : len = 0 ∨ ¬(r = dr ∧ dO ≤ j ∧ j < dO + len.toNat)) :
     (rgnData t'.mem r).get! j = (rgnData t.mem r).get! j := by
-  have himg : ∀ r', r' ≠ .rodata → ¬(r' = dr ∧ dO ≤ j ∧ j < dO + len.toNat) ∨ len = 0 →
-      (match r' with
-        | .stack => (Contract.image cfg t.mem dst len).stack j
-        | .heap => (Contract.image cfg t.mem dst len).heap j
-        | .input => (Contract.image cfg t.mem dst len).input j
+  have hfp : ∀ (fp : Contract.Footprint), (fp = Contract.image cfg t.mem dst len) →
+      (match r with
+        | .stack => fp.stack j
+        | .heap => fp.heap j
+        | .input => fp.input j
         | .rodata => False
-        | .ext _ => False) → False := by
-    intro r' hr' hn hin
+        | .ext i => fp.ext i j) → False := by
+    intro fp hfp hin
+    subst hfp
     by_cases hz : len = 0
     · unfold Contract.image at hin
       rw [ite_eq_left hz] at hin
-      cases r' <;> exact hin
+      cases r <;> exact hin
     · rw [Contract.image_eq (hl hz) hz] at hin
-      rcases hn with hn | hn
-      · cases r' <;> cases dr <;> simp_all [Contract.place, Rgn.id, Contract.span]
-      · exact hz hn
-  have hn : ¬(r = dr ∧ dO ≤ j ∧ j < dO + len.toNat) ∨ len = 0 := by
-    rcases hout with h | h
-    · exact Or.inr h
-    · exact Or.inl h
+      rcases hout with hout | hout
+      · exact hz hout
+      · cases r <;> cases dr <;> simp only [Contract.place, Rgn.dst, Contract.span] at hin <;>
+          first
+            | exact hin.elim
+            | exact hout ⟨rfl, hin⟩
+            | (obtain ⟨rfl, h⟩ := hin; exact hout ⟨rfl, h⟩)
+            | exact absurd rfl hdr
+            | exact absurd rfl hr
   cases r
-  · exact hw.stack j (fun h => himg .stack (by decide) hn h)
-  · exact hw.input j (fun h => himg .input (by decide) hn h)
-  · exact hw.heap j (fun h => himg .heap (by decide) hn h)
-  · cases hr
-  · cases hr
+  · exact hw.stack j (fun h => hfp _ rfl h)
+  · exact hw.input j (fun h => hfp _ rfl h)
+  · exact hw.heap j (fun h => hfp _ rfl h)
+  · exact absurd rfl hr
+  · rename_i i
+    exact hw.ext.bytes i j (fun h => hfp _ rfl h)
 
 theorem mkBsel0_byte (ρ : Env) (e : E) : ((mkBsel 0 e).eval ρ).toUInt8 = (e.eval ρ).toUInt8 := by
   rw [mkBsel_eval]
@@ -1411,12 +1432,12 @@ theorem symBytes_spec (cx : Ctx) (σ : St) (r : Rgn) (o : Nat) :
           rfl
 
 /-- The relation after a callee that writes at most the located span `[dO, dO + len)` of the
-flat region `dr` (`Within`), when the new symbolic state changes no other cell and the span's
-bytes are its cells. -/
+region `dr` (`Within`; a flat region or a further input region), when the new symbolic state
+changes no other cell and the span's bytes are its cells. -/
 theorem Rel.afterWrite {cx : Ctx} {ρ : Env} {c0 : Int} {σ σ' : St} {s t' : VmState}
-    (hR : Rel cx ρ c0 σ s) {dst len : UInt64} {dr : Rgn} {dO : Nat} (hdr : dr.flat = true)
+    (hR : Rel cx ρ c0 σ s) {dst len : UInt64} {dr : Rgn} {dO : Nat} (hdr : dr ≠ .rodata)
     (hwith : Contract.Within (Contract.writes cx.cfg (Contract.args s) dst len) (Contract.args s) t')
-    (hloc : len ≠ 0 → Contract.locate cx.cfg s.mem dst len = some (dr.id, dO))
+    (hloc : len ≠ 0 → locateWrite cx.cfg s.mem dst len = some (dr.dst, dO))
     (hregs : σ'.regs = σ.regs) (hframes : σ'.frames = σ.frames) (hpc : σ'.pc = σ.pc + 1)
     (hcu : t'.cu.toInt = c0 - σ'.used)
     (hother : ∀ r, r ≠ dr → ∀ j, σ'.cell cx r j = σ.cell cx r j)
@@ -1424,22 +1445,11 @@ theorem Rel.afterWrite {cx : Ctx} {ρ : Env} {c0 : Int} {σ σ' : St} {s t' : Vm
     (hin : len ≠ 0 → ∀ j, dO ≤ j → j < dO + len.toNat →
       (rgnData t'.mem dr).get! j = ((σ'.cell cx dr j).eval ρ).toUInt8) :
     Rel cx ρ c0 σ' { Contract.args s with cu := t'.cu, mem := t'.mem } := by
-  refine Rel.ofRegions ?_ hR.nregs (by rw [hregs]; exact hR.nsym)
-    (by rw [hregs]; exact hR.regs) (by rw [hframes]; exact hR.nframes)
-    (by rw [hframes]; exact hR.frames) hcu (fun r hr => ?_) ?_
-    (by show t'.mem.extRegions.size = _; rw [hwith.ext]; exact hR.next)
-    (fun i hi => by
-      show XRegion ρ _ t'.mem.extRegions[i]! _
-      rw [hwith.ext]
-      exact (hR.ext i hi).congr (hother (.ext i) (fun h => by rw [← h] at hdr; cases hdr)))
-  · show s.pc + 1 = σ'.pc
-    rw [hpc, hR.pc]
-  · have hl := layout_rgn hwith.layout hr
-    refine (hR.region hr).carry hl.1 hl.2.1 hl.2.2 (fun j hj => ?_)
-    show (rgnOf t'.mem r).data.get! j = ((σ'.cell cx r j).eval ρ).toUInt8
+  have hbytes : ∀ r, r ≠ .rodata → ∀ j, j < (cx.shape r).size →
+      (rgnData t'.mem r).get! j = ((σ'.cell cx r j).eval ρ).toUInt8 := by
+    intro r hr j hj
     by_cases hspan : len ≠ 0 ∧ r = dr ∧ dO ≤ j ∧ j < dO + len.toNat
     · obtain ⟨hz, rfl, h1, h2⟩ := hspan
-      rw [rgnOf_data]
       exact hin hz j h1 h2
     · have hcell : σ'.cell cx r j = σ.cell cx r j := by
         by_cases hrr : r = dr
@@ -1453,11 +1463,28 @@ theorem Rel.afterWrite {cx : Ctx} {ρ : Env} {c0 : Int} {σ σ' : St} {s t' : Vm
         by_cases hz : len = 0
         · exact Or.inl hz
         · exact Or.inr (fun h => hspan ⟨hz, h⟩)
-      rw [rgnOf_data, within_frame hwith hloc hr j hw,
-        show rgnData (Contract.args s).mem r = rgnData s.mem r from rfl, ← rgnOf_data,
-        (hR.region hr).bytes j hj, hcell]
+      rw [within_frame hwith hloc hdr hr j hw, hcell]
+      exact byte_agree hR (St.byte_rw cx σ r hr j) hj
+  refine Rel.ofRegions ?_ hR.nregs (by rw [hregs]; exact hR.nsym)
+    (by rw [hregs]; exact hR.regs) (by rw [hframes]; exact hR.nframes)
+    (by rw [hframes]; exact hR.frames) hcu (fun r hr => ?_) ?_
+    (by show t'.mem.extRegions.size = _; rw [hwith.ext.size]; exact hR.next)
+    (fun i hi => ?_)
+  · show s.pc + 1 = σ'.pc
+    rw [hpc, hR.pc]
+  · have hl := layout_rgn hwith.layout hr
+    have hro : r ≠ .rodata := fun h => by rw [h] at hr; cases hr
+    refine (hR.region hr).carry hl.1 hl.2.1 hl.2.2 (fun j hj => ?_)
+    rw [rgnOf_data]
+    exact hbytes r hro j hj
   · rw [hwith.rodata]
     exact hR.rodata
+  · have hx := hR.ext i hi
+    have hsz : (cx.shape (.ext i)).size = (cx.ext[i]!).size := by
+      simp [Ctx.shape, hi, getElem!_pos cx.ext i hi, ExtShape.toShape]
+    refine ⟨(hwith.ext.vaddr i).trans hx.vaddr, (hwith.ext.dsize i).trans hx.size,
+      (hwith.ext.writable i).trans hx.writable, fun j hj => ?_⟩
+    exact hbytes (.ext i) (fun h => Rgn.noConfusion h) j (hsz ▸ hj)
 
 section cases
 set_option linter.unusedVariables false
@@ -2028,8 +2055,8 @@ theorem sysCopy_sound (hR : Rel cx ρ c0 σ s) {move : Bool} {key : UInt32} {σ2
     (hsysk : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
       (t.getReg 3 ≠ 0 → (move = false → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2)) ∧
         (∃ buf o, resolveReadSlice cx.cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
-        ∃ rid off, Contract.locate cx.cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
-          Contract.writable t.mem rid = true) →
+        ∃ rid off, locateWrite cx.cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+          (rid.region t.mem).writable = true) →
       ∃ t', sys key t = .cont t' ∧ Contract.MoveOk cx.cfg t t' ∧
         Contract.Within (Contract.writes cx.cfg t (t.getReg 1) (t.getReg 3)) t t') :
     ¬s.cu ≤ 0 ∧ ∃ t', sys key (Contract.args s) = .cont t' ∧
@@ -2066,7 +2093,7 @@ theorem sysCopy_sound (hR : Rel cx ρ c0 σ s) {move : Bool} {key : UInt32} {σ2
             hsysk _ (Contract.args_cu hpos) hcost (fun hn => absurd (r3.trans hz) hn)
           obtain ⟨heq, hcu, -⟩ := hok
           refine ⟨hpos, t', hcall, ?_⟩
-          have hmid := Rel.afterWrite (σ' := { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1, pc := σ.pc + 1 }) (dr := .stack) (dO := 0) hR rfl hwith
+          have hmid := Rel.afterWrite (σ' := { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1, pc := σ.pc + 1 }) (dr := .stack) (dO := 0) hR (by decide) hwith
             (fun hn => absurd (r3.trans hz) hn) rfl rfl rfl
             (by
               rw [hcu]
@@ -2115,9 +2142,9 @@ theorem sysCopy_sound (hR : Rel cx ρ c0 σ s) {move : Bool} {key : UInt32} {σ2
                         absDiffU64 ((Contract.args s).getReg 1) ((Contract.args s).getReg 2)) ∧
                       (∃ buf o, resolveReadSlice cx.cfg (Contract.args s).mem
                         ((Contract.args s).getReg 2) ((Contract.args s).getReg 3) = some (buf, o)) ∧
-                      ∃ rid off, Contract.locate cx.cfg (Contract.args s).mem
+                      ∃ rid off, locateWrite cx.cfg (Contract.args s).mem
                         ((Contract.args s).getReg 1) ((Contract.args s).getReg 3) = some (rid, off) ∧
-                        Contract.writable (Contract.args s).mem rid = true := by
+                        (rid.region (Contract.args s).mem).writable = true := by
                     intro _
                     rw [r1, r2, r3]
                     refine ⟨fun hm => ?_, ⟨_, _, hres⟩, _, _, hloc, hwrt⟩
@@ -2135,8 +2162,7 @@ theorem sysCopy_sound (hR : Rel cx ρ c0 σ s) {move : Bool} {key : UInt32} {σ2
                   rw [show (Contract.args s).mem = s.mem from rfl, hloc] at hloc'
                   cases hres'
                   cases hloc'
-                  have hfl := writeRegion_flat hwr
-                  have hmid := Rel.afterWrite (σ' := { σ3 with pc := σ.pc + 1 }) hR hfl hwith
+                  have hmid := Rel.afterWrite (σ' := { σ3 with pc := σ.pc + 1 }) hR hdr hwith
                     (fun _ => by rw [r1, r3]; exact hloc) (by rw [← e1]) (by rw [← e3]) rfl
                     (by
                       show t'.cu.toInt = _
@@ -2150,7 +2176,7 @@ theorem sysCopy_sound (hR : Rel cx ρ c0 σ s) {move : Bool} {key : UInt32} {σ2
                     (fun _ j h1 h2 => by
                       rw [r3] at h2
                       have hj' := hbytes (j - dO) (by omega)
-                      rw [getRegion_id _ _ hfl, show dO + (j - dO) = j by omega] at hj'
+                      rw [region_dst _ hdr, show dO + (j - dO) = j by omega] at hj'
                       obtain ⟨e, he, hcell⟩ := e8 j h1 h2
                       show _ = ((σ3.cell cx dr j).eval ρ).toUInt8
                       rw [hj', byte_agree hR he (by omega), hcell, mkBsel0_byte])
@@ -2169,8 +2195,8 @@ theorem sysSet_sound (hR : Rel cx ρ c0 σ s) {σ2 : St}
     (hb : σ2.used ≤ c0)
     (hsysk : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
       (t.getReg 3 ≠ 0 →
-        ∃ rid off, Contract.locate cx.cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
-          Contract.writable t.mem rid = true) →
+        ∃ rid off, locateWrite cx.cfg t.mem (t.getReg 1) (t.getReg 3) = some (rid, off) ∧
+          (rid.region t.mem).writable = true) →
       ∃ t', sys SYS_SOL_MEMSET t = .cont t' ∧ Contract.SetOk cx.cfg t t' ∧
         Contract.Within (Contract.writes cx.cfg t (t.getReg 1) (t.getReg 3)) t t') :
     ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_MEMSET (Contract.args s) = .cont t' ∧
@@ -2226,7 +2252,7 @@ theorem sysSet_sound (hR : Rel cx ρ c0 σ s) {σ2 : St}
           hsysk _ (Contract.args_cu hpos) hcost (fun hn => absurd (r3.trans hz) hn)
         obtain ⟨heq, hcu, -⟩ := hok
         refine ⟨hpos, t', hcall, ?_⟩
-        have hmid := Rel.afterWrite (σ' := { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1, pc := σ.pc + 1 }) (dr := .stack) (dO := 0) hR rfl hwith
+        have hmid := Rel.afterWrite (σ' := { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1, pc := σ.pc + 1 }) (dr := .stack) (dO := 0) hR (by decide) hwith
           (fun hn => absurd (r3.trans hz) hn) rfl rfl rfl (hcu' t' hcu)
           (fun _ _ _ => rfl) (fun _ _ => rfl) (fun hn => absurd (r3.trans hz) hn)
         rw [heq]
@@ -2248,16 +2274,15 @@ theorem sysSet_sound (hR : Rel cx ρ c0 σ s) {σ2 : St}
           rw [show (Contract.args s).mem = s.mem from rfl, hloc] at hloc'
           cases hloc'
           rw [r3] at hbytes
-          have hfl := writeRegion_flat hwr
           generalize setBytes dr dO (σ.reg 2) len.toNat { σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1 } = τ at e1 e2 e3 e4 e6 e7 e8 ⊢
           have hmid := Rel.afterWrite (σ' := { τ with pc := σ.pc + 1 })
-            hR hfl hwith (fun _ => by rw [r1, r3]; exact hloc) e1 e3 rfl
+            hR hdr hwith (fun _ => by rw [r1, r3]; exact hloc) e1 e3 rfl
             (by show t'.cu.toInt = _; rw [e4]; exact hcu' t' hcu)
             (fun r hr j => e6 r hr j) (fun j hj => by rw [r3] at hj; exact e7 j hj)
             (fun _ j h1 h2 => by
               rw [r3] at h2
               have hj' := hbytes (j - dO) (by omega)
-              rw [getRegion_id _ _ hfl, show dO + (j - dO) = j by omega] at hj'
+              rw [region_dst _ hdr, show dO + (j - dO) = j by omega] at hj'
               show _ = ((τ.cell cx dr j).eval ρ).toUInt8
               rw [hj', e8 j h1 h2, mkBsel0_byte, ← r2])
           rw [heq]
@@ -2367,8 +2392,8 @@ theorem sysCmp_sound (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
       t.getReg 3 ≠ 0 →
       (∃ buf o, resolveReadSlice cx.cfg t.mem (t.getReg 1) (t.getReg 3) = some (buf, o)) →
       (∃ buf o, resolveReadSlice cx.cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) →
-      (∃ rid off, Contract.locate cx.cfg t.mem (t.getReg 4) 4 = some (rid, off) ∧
-        Contract.writable t.mem rid = true ∧ rid ≠ .input ∧ off % 4 = 0) →
+      (∃ rid off, locateWrite cx.cfg t.mem (t.getReg 4) 4 = some (rid, off) ∧
+        (rid.region t.mem).writable = true ∧ (rid = .stack ∨ rid = .heap) ∧ off % 4 = 0) →
       ∃ t', sys SYS_SOL_MEMCMP t = .cont t' ∧ CmpRes cx.cfg t t' ∧
         Contract.Within (Contract.writes cx.cfg t (t.getReg 4) 4) t t') :
     ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_MEMCMP (Contract.args s) = .cont t' ∧
@@ -2427,7 +2452,6 @@ theorem sysCmp_sound (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
                       obtain ⟨hres2, hfit2⟩ := resolve_dispatch hR hrd2 hz
                       obtain ⟨hdr, hloc, hwrt, hfitD⟩ := locate_dispatch hR hwr
                       rw [h4] at hfitD
-                      have hfl := writeRegion_flat hwr
                       simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hpl
                       obtain ⟨hsh, hal⟩ := hpl
                       obtain ⟨hla1, hla2⟩ := symBytes_spec cx σ s1 o1 _ la hla
@@ -2441,8 +2465,8 @@ theorem sysCmp_sound (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
                         show _ ≤ (s.cu - 1).toInt
                         rw [cu_pred hpos, hR.cu]
                         omega
-                      have hrid : dr.id ≠ .input := by
-                        rcases hsh with rfl | rfl <;> decide
+                      have hrid : dr.dst = .stack ∨ dr.dst = .heap := by
+                        rcases hsh with rfl | rfl <;> simp [Rgn.dst]
                       obtain ⟨t', hcall, ⟨heq, hcu, b1, o1', b2, o2', rid, off, hr1', hr2', hl', hbytes⟩,
                           hwith⟩ :=
                         hsysk _ (Contract.args_cu hpos) hcost (by rw [r3]; exact hz)
@@ -2485,7 +2509,7 @@ theorem sysCmp_sound (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
                         hk heqs hne
                       have hmid := Rel.afterWrite
                         (σ' := { ({ σ with used := σ.used + 1 + (memOpCuCost len).toNat, steps := σ.steps + 1, guesses := gs, guessed := gd } : St).write dr dO .b4 (cmpDiff la lb k.toNat len.toNat) with pc := σ.pc + 1 })
-                        (dr := dr) (dO := dO) hR hfl hwith
+                        (dr := dr) (dO := dO) hR hdr hwith
                         (fun _ => by rw [r4]; exact hloc) (St.write_regs _ _ _ _ _)
                         (St.write_frames _ _ _ _ _) rfl
                         (by
@@ -2500,15 +2524,15 @@ theorem sysCmp_sound (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
                         (fun j hj => by
                           rw [h4] at hj
                           show St.cell cx (St.write _ dr dO .b4 _) dr j = _
-                          rw [cell_write_same _ _ _ (fun h => by rw [h] at hfl; cases hfl),
+                          rw [cell_write_same _ _ _ hdr,
                             ite_eq_right (by change ¬(dO ≤ j ∧ j < dO + 4); exact hj)]
                           rfl)
                         (fun _ j h1 h2 => by
                           rw [h4] at h2
                           have hj' := hbytes (j - dO) (by omega)
-                          rw [getRegion_id _ _ hfl, show dO + (j - dO) = j by omega] at hj'
+                          rw [region_dst _ hdr, show dO + (j - dO) = j by omega] at hj'
                           show _ = ((St.cell cx (St.write _ dr dO .b4 _) dr j).eval ρ).toUInt8
-                          rw [cell_write_same _ _ _ (fun h => by rw [h] at hfl; cases hfl),
+                          rw [cell_write_same _ _ _ hdr,
                             ite_eq_left (by change dO ≤ j ∧ j < dO + 4; omega), hj', mkBsel_eval]
                           show _ = selByte ((cmpDiff la lb k.toNat len.toNat).eval ρ) (j - dO)
                           unfold compareBytesDiffAt
@@ -2750,63 +2774,29 @@ theorem consume_isSome {s : VmState} {c : UInt64} (hc : Contract.Clean s)
     omega
   simp [h1, h2]
 
-theorem blit_some {cfg : AgaveConfig} {m : GuestMem} {a len : UInt64} {rid : MemRegionId} {off : Nat}
-    (hl : Contract.locate cfg m a len = some (rid, off)) (hw : Contract.writable m rid = true)
+theorem blit_some {cfg : AgaveConfig} {m : GuestMem} {a len : UInt64} {d : SliceDst} {off : Nat}
+    (hl : locateWrite cfg m a len = some (d, off)) (hw : (d.region m).writable = true)
     (buf : ByteArray) (o : Nat) : ∃ m', blitGuestSliceFrom cfg m a buf o len = some m' := by
   unfold blitGuestSliceFrom
   split
   · exact ⟨_, rfl⟩
-  · unfold Contract.locate at hl
-    cases h1 : m.stack.sliceOffset cfg a len with
-    | some o1 =>
-      rw [h1] at hl; cases hl
-      simp [h1, show m.stack.writable = true from hw]
-    | none =>
-      rw [h1] at hl
-      cases h2 : m.input.offsetOf a len with
-      | some o2 =>
-        rw [h2] at hl; cases hl
-        simp [h1, h2, show m.input.writable = true from hw]
-      | none =>
-        rw [h2] at hl
-        cases h3 : m.heap.offsetOf a len with
-        | some o3 =>
-          rw [h3] at hl; cases hl
-          simp [h1, h2, h3, show m.heap.writable = true from hw]
-        | none => rw [h3] at hl; cases hl
+  · rw [hl]; simp [hw]
 
-theorem fill_some {cfg : AgaveConfig} {m : GuestMem} {a len : UInt64} {rid : MemRegionId} {off : Nat}
-    (hl : Contract.locate cfg m a len = some (rid, off)) (hw : Contract.writable m rid = true)
+theorem fill_some {cfg : AgaveConfig} {m : GuestMem} {a len : UInt64} {d : SliceDst} {off : Nat}
+    (hl : locateWrite cfg m a len = some (d, off)) (hw : (d.region m).writable = true)
     (v : UInt8) : ∃ m', fillGuestSlice cfg m a len v = some m' := by
   unfold fillGuestSlice
   split
   · exact ⟨_, rfl⟩
-  · unfold Contract.locate at hl
-    cases h1 : m.stack.sliceOffset cfg a len with
-    | some o1 =>
-      rw [h1] at hl; cases hl
-      simp [h1, show m.stack.writable = true from hw]
-    | none =>
-      rw [h1] at hl
-      cases h2 : m.input.offsetOf a len with
-      | some o2 =>
-        rw [h2] at hl; cases hl
-        simp [h1, h2, show m.input.writable = true from hw]
-      | none =>
-        rw [h2] at hl
-        cases h3 : m.heap.offsetOf a len with
-        | some o3 =>
-          rw [h3] at hl; cases hl
-          simp [h1, h2, h3, show m.heap.writable = true from hw]
-        | none => rw [h3] at hl; cases hl
+  · rw [hl]; simp [hw]
 
 /-- A result slot on the stack or heap at an offset that is a multiple of four passes the
-runtime's alignment check, whatever the input buffer's host address. -/
-theorem hostAligned_of_locate {c : SyscallCfg} {m : GuestMem} {a : UInt64} {rid : MemRegionId}
-    {off : Nat} (hl : Contract.locate c.vm m a 4 = some (rid, off)) (hr : rid ≠ .input)
+runtime's alignment check, whatever the input regions' host addresses. -/
+theorem hostAligned_of_locate {c : SyscallCfg} {m : GuestMem} {a : UInt64} {d : SliceDst}
+    {off : Nat} (hl : locateWrite c.vm m a 4 = some (d, off)) (hr : d = .stack ∨ d = .heap)
     (ha : off % 4 = 0) : hostAligned c m a 4 4 = true := by
   unfold hostAligned hostOffset
-  unfold Contract.locate at hl
+  unfold locateWrite at hl
   cases h1 : m.stack.sliceOffset c.vm a 4 with
   | some o =>
     rw [h1] at hl; cases hl
@@ -2814,14 +2804,21 @@ theorem hostAligned_of_locate {c : SyscallCfg} {m : GuestMem} {a : UInt64} {rid 
   | none =>
     rw [h1] at hl
     cases h2 : m.input.offsetOf a 4 with
-    | some o => rw [h2] at hl; cases hl; exact absurd rfl hr
+    | some o => rw [h2] at hl; cases hl; simp at hr
     | none =>
       rw [h2] at hl
       cases h3 : m.heap.offsetOf a 4 with
       | some o =>
         rw [h3] at hl; cases hl
         simp [ha]
-      | none => rw [h3] at hl; cases hl
+      | none =>
+        rw [h3] at hl
+        dsimp only at hl
+        split at hl
+        · cases hl
+        · cases hf : findExtRegionIdx m.extRegions a 4 with
+          | none => rw [hf] at hl; cases hl
+          | some p => rw [hf] at hl; cases hl; simp at hr
 
 /-- trjitt's built-in handler continues on every copy, fill, comparison and log the executor
 accepts, for every set of keys. -/

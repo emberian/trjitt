@@ -316,35 +316,60 @@ theorem fillBytes_size (dst : ByteArray) (off len : Nat) (val : UInt8) :
     (fillBytes dst off len val).size = dst.size :=
   fillBytesSpec_go_size off val len dst
 
+/-- Where a syscall writes: one of the writable flat regions, or further input region `i`
+    (`GuestMem.extRegions[i]`, as current mainnet maps an account's data). -/
+inductive SliceDst where
+  | stack | input | heap
+  | ext (i : Nat)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- The region a write destination names. -/
+def SliceDst.region (m : GuestMem) : SliceDst → MemRegion
+  | .stack => m.stack
+  | .input => m.input
+  | .heap => m.heap
+  | .ext i => m.extRegions[i]!
+
+/-- `m` with the bytes of the region `d` names replaced by `data`. -/
+def _root_.Trjitt.Sbpf.GuestMem.setSlice (m : GuestMem) : SliceDst → ByteArray → GuestMem
+  | .stack, d => { m with stack := { m.stack with data := d } }
+  | .input, d => { m with input := { m.input with data := d } }
+  | .heap, d => { m with heap := { m.heap with data := d } }
+  | .ext i, d => { m with extRegions := m.extRegions.set! i { m.extRegions[i]! with data := d } }
+
+/-- Where a syscall's write of `len` bytes at `vaddr` lands and at which offset: the stack
+    (translated by `MemRegion.sliceOffset`), the input, the heap, then the first further input
+    region holding it, never through the read-only image (the order of `GuestMem.store`; Svm
+    `Memory.translate` for a store reaches every input region). Writability is not checked here. -/
+def locateWrite (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option (SliceDst × Nat) :=
+  match m.stack.sliceOffset cfg vaddr len with
+  | some off => some (.stack, off)
+  | none =>
+    match m.input.offsetOf vaddr len with
+    | some off => some (.input, off)
+    | none =>
+      match m.heap.offsetOf vaddr len with
+      | some off => some (.heap, off)
+      | none =>
+        match m.rodata.offsetOf vaddr len with
+        | some _ => none
+        | none => (findExtRegionIdx m.extRegions vaddr len).map fun (i, off) => (.ext i, off)
+
 /-- Copy `[srcOff, srcOff + len)` from `srcBuf` directly into writable guest memory at `dstVaddr`
-    with ZERO intermediate `.extract` allocation (`stack → input → heap`; the stack is translated
-    by `MemRegion.sliceOffset`). -/
+    with ZERO intermediate `.extract` allocation, at the place `locateWrite` finds. -/
 def blitGuestSliceFrom (cfg : AgaveConfig) (m : GuestMem) (dstVaddr : UInt64) (srcBuf : ByteArray)
     (srcOff : Nat) (len : UInt64) : Option GuestMem :=
   if len == 0 then
     some m
   else
-    let n := len.toNat
-    match m.stack.sliceOffset cfg dstVaddr len with
-    | some off =>
-      if m.stack.writable then
-        some { m with stack := { m.stack with data := blitBytesSlice m.stack.data off srcBuf srcOff n } }
+    match locateWrite cfg m dstVaddr len with
+    | some (d, off) =>
+      if (d.region m).writable then
+        some (m.setSlice d (blitBytesSlice (d.region m).data off srcBuf srcOff len.toNat))
       else none
-    | none =>
-      match m.input.offsetOf dstVaddr len with
-      | some off =>
-        if m.input.writable then
-          some { m with input := { m.input with data := blitBytesSlice m.input.data off srcBuf srcOff n } }
-        else none
-      | none =>
-        match m.heap.offsetOf dstVaddr len with
-        | some off =>
-          if m.heap.writable then
-            some { m with heap := { m.heap with data := blitBytesSlice m.heap.data off srcBuf srcOff n } }
-          else none
-        | none => none
+    | none => none
 
-/-- Write `src` into writable guest memory at `[vaddr, vaddr + src.size)` (`stack → input → heap`).
+/-- Write `src` into writable guest memory at `[vaddr, vaddr + src.size)` (`locateWrite`).
     Writes to `rodata` or out-of-bounds always fail with `none`. Zero-length writes succeed. -/
 def writeGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr : UInt64) (src : ByteArray) : Option GuestMem :=
   if src.size == 0 then
@@ -354,43 +379,25 @@ def writeGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr : UInt64) (src : B
   else
     blitGuestSliceFrom cfg m vaddr src 0 (UInt64.ofNat src.size)
 
-/-- Fill writable guest memory `[vaddr, vaddr + len)` with byte `val` (`stack → input → heap`). -/
+/-- Fill writable guest memory `[vaddr, vaddr + len)` with byte `val` (`locateWrite`). -/
 def fillGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) (val : UInt8) : Option GuestMem :=
   if len == 0 then
     some m
   else
-    match m.stack.sliceOffset cfg vaddr len with
-    | some off =>
-      if m.stack.writable then
-        some { m with stack := { m.stack with data := fillBytes m.stack.data off len.toNat val } }
+    match locateWrite cfg m vaddr len with
+    | some (d, off) =>
+      if (d.region m).writable then
+        some (m.setSlice d (fillBytes (d.region m).data off len.toNat val))
       else none
-    | none =>
-      match m.input.offsetOf vaddr len with
-      | some off =>
-        if m.input.writable then
-          some { m with input := { m.input with data := fillBytes m.input.data off len.toNat val } }
-        else none
-      | none =>
-        match m.heap.offsetOf vaddr len with
-        | some off =>
-          if m.heap.writable then
-            some { m with heap := { m.heap with data := fillBytes m.heap.data off len.toNat val } }
-          else none
-        | none => none
+    | none => none
 
-/-- Check whether `[vaddr, vaddr + len)` lies inside a writable guest region (`stack → input → heap`). -/
+/-- Check whether `[vaddr, vaddr + len)` lies inside a writable guest region (`locateWrite`). -/
 def canWriteGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Bool :=
   if len == 0 then true
   else
-    match m.stack.sliceOffset cfg vaddr len with
-    | some _ => m.stack.writable
-    | none =>
-      match m.input.offsetOf vaddr len with
-      | some _ => m.input.writable
-      | none =>
-        match m.heap.offsetOf vaddr len with
-        | some _ => m.heap.writable
-        | none => false
+    match locateWrite cfg m vaddr len with
+    | some (d, _) => (d.region m).writable
+    | none => false
 
 /-- Host address, up to a multiple of 16, of the first byte of the slice `[vaddr, vaddr + len)`
     in the region the read dispatch resolves it to (Svm `Memory.hostAddr`): its offset in the
@@ -514,39 +521,24 @@ def isValidUtf8Slice (buf : ByteArray) (off len : Nat) : Bool :=
         false
   go len off
 
+theorem memLayoutEq_setSlice (m : GuestMem) (d : SliceDst) (data : ByteArray)
+    (hsz : data.size = (d.region m).data.size) :
+    MemLayoutEq m (m.setSlice d data) ∧ (m.setSlice d data).rodata = m.rodata := by
+  cases d <;> simp_all [MemLayoutEq, GuestMem.setSlice, SliceDst.region]
+
 theorem memLayoutEq_blitGuestSliceFrom {cfg : AgaveConfig} {m m' : GuestMem} {vaddr : UInt64}
     {srcBuf : ByteArray} {srcOff : Nat} {len : UInt64}
     (h : blitGuestSliceFrom cfg m vaddr srcBuf srcOff len = some m') :
     MemLayoutEq m m' ∧ m'.rodata = m.rodata := by
   unfold blitGuestSliceFrom at h
   split at h
-  · injection h with h; subst h; exact ⟨by simp [MemLayoutEq], rfl⟩
-  · cases h1 : m.stack.sliceOffset cfg vaddr len with
-    | some off =>
-      simp only [h1] at h
-      split at h
+  · injection h with h; subst h; exact ⟨memLayoutEq_refl m, rfl⟩
+  · split at h
+    · split at h
       · injection h with h; subst h
-        exact ⟨by simp [MemLayoutEq, blitBytesSlice_size], rfl⟩
+        exact memLayoutEq_setSlice _ _ _ (blitBytesSlice_size ..)
       · cases h
-    | none =>
-      simp only [h1] at h
-      cases h2 : m.input.offsetOf vaddr len with
-      | some off =>
-        simp only [h2] at h
-        split at h
-        · injection h with h; subst h
-          exact ⟨by simp [MemLayoutEq, blitBytesSlice_size], rfl⟩
-        · cases h
-      | none =>
-        simp only [h2] at h
-        cases h3 : m.heap.offsetOf vaddr len with
-        | some off =>
-          simp only [h3] at h
-          split at h
-          · injection h with h; subst h
-            exact ⟨by simp [MemLayoutEq, blitBytesSlice_size], rfl⟩
-          · cases h
-        | none => simp [h3] at h
+    · cases h
 
 theorem memLayoutEq_writeGuestSlice {cfg : AgaveConfig} {m m' : GuestMem} {vaddr : UInt64} {src : ByteArray}
     (h : writeGuestSlice cfg m vaddr src = some m') :
@@ -563,33 +555,13 @@ theorem memLayoutEq_fillGuestSlice {cfg : AgaveConfig} {m m' : GuestMem} {vaddr 
     MemLayoutEq m m' ∧ m'.rodata = m.rodata := by
   unfold fillGuestSlice at h
   split at h
-  · injection h with h; subst h; exact ⟨by simp [MemLayoutEq], rfl⟩
-  · cases h1 : m.stack.sliceOffset cfg vaddr len with
-    | some off =>
-      simp only [h1] at h
-      split at h
+  · injection h with h; subst h; exact ⟨memLayoutEq_refl m, rfl⟩
+  · split at h
+    · split at h
       · injection h with h; subst h
-        exact ⟨by simp [MemLayoutEq, fillBytes_size], rfl⟩
+        exact memLayoutEq_setSlice _ _ _ (fillBytes_size ..)
       · cases h
-    | none =>
-      simp only [h1] at h
-      cases h2 : m.input.offsetOf vaddr len with
-      | some off =>
-        simp only [h2] at h
-        split at h
-        · injection h with h; subst h
-          exact ⟨by simp [MemLayoutEq, fillBytes_size], rfl⟩
-        · cases h
-      | none =>
-        simp only [h2] at h
-        cases h3 : m.heap.offsetOf vaddr len with
-        | some off =>
-          simp only [h3] at h
-          split at h
-          · injection h with h; subst h
-            exact ⟨by simp [MemLayoutEq, fillBytes_size], rfl⟩
-          · cases h
-        | none => simp [h3] at h
+    · cases h
 
 /-! ## 2b. Pure Verified FIPS 180-4 SHA-256 (for `sol_sha256`) -/
 

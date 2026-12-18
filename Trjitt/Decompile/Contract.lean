@@ -23,30 +23,48 @@ open Sbpf SvmSyscalls
 
 /-! ## Footprints and effects -/
 
-/-- Physical byte offsets of each writable canonical region. -/
+/-- Physical byte offsets of each writable canonical region, and of each further input region
+(`ext i`: the bytes of `GuestMem.extRegions[i]`). -/
 structure Footprint where
   stack : Nat → Prop := fun _ => False
   heap : Nat → Prop := fun _ => False
   input : Nat → Prop := fun _ => False
+  ext : Nat → Nat → Prop := fun _ _ => False
 
 def Footprint.empty : Footprint := {}
 
 abbrev span (off len i : Nat) : Prop := off ≤ i ∧ i < off + len
 
-/-- The bytes that a syscall's write of `len` bytes at `vaddr` lands on, in the
-priority of the slice writers (stack, input, heap), the stack translated by
-`MemRegion.sliceOffset`. -/
+/-- The footprint of `len` bytes at offset `off` of the region `d` names. -/
+def place (d : SliceDst) (off len : Nat) : Footprint :=
+  match d with
+  | .stack => { stack := span off len }
+  | .input => { input := span off len }
+  | .heap => { heap := span off len }
+  | .ext i => { ext := fun i' k => i' = i ∧ span off len k }
+
+/-- The bytes that a syscall's write of `len` bytes at `vaddr` lands on: the place
+`locateWrite` finds (the order of the slice writers). -/
 def image (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Footprint :=
   if len = 0 then {} else
-  match m.stack.sliceOffset cfg vaddr len with
-  | some off => { stack := span off len.toNat }
-  | none =>
-    match m.input.offsetOf vaddr len with
-    | some off => { input := span off len.toNat }
-    | none =>
-      match m.heap.offsetOf vaddr len with
-      | some off => { heap := span off len.toNat }
-      | none => {}
+  match locateWrite cfg m vaddr len with
+  | some (d, off) => place d off len.toNat
+  | none => {}
+
+/-- `m'`'s further input regions are `m`'s, as many and laid out alike, and each byte `fp`
+does not name is kept. -/
+structure ExtKeeps (m m' : GuestMem) (fp : Nat → Nat → Prop) : Prop where
+  size : m'.extRegions.size = m.extRegions.size
+  vaddr : ∀ i : Nat, (m'.extRegions[i]!).vaddr = (m.extRegions[i]!).vaddr
+  dsize : ∀ i : Nat, (m'.extRegions[i]!).data.size = (m.extRegions[i]!).data.size
+  writable : ∀ i : Nat, (m'.extRegions[i]!).writable = (m.extRegions[i]!).writable
+  bytes : ∀ (i k : Nat), ¬fp i k → (m'.extRegions[i]!).data.get! k = (m.extRegions[i]!).data.get! k
+
+theorem ExtKeeps.of_eq {m m' : GuestMem} {fp : Nat → Nat → Prop}
+    (h : m'.extRegions = m.extRegions) : ExtKeeps m m' fp :=
+  ⟨by rw [h], fun _ => by rw [h], fun _ => by rw [h], fun _ => by rw [h], fun _ _ _ => by rw [h]⟩
+
+theorem ExtKeeps.refl (m : GuestMem) (fp : Nat → Nat → Prop) : ExtKeeps m m fp := .of_eq rfl
 
 structure Effects where
   writes : Footprint
@@ -56,7 +74,7 @@ structure Effects where
   returns : Prop
 
 /-- `t` differs from `s` only as `e` permits. The PC, call frames, fault
-fields, read-only data, region layout and extended regions are fixed. -/
+fields, read-only data and the layout of every region are fixed. -/
 structure Within (e : Effects) (s t : VmState) : Prop where
   shape : t = { s with regs := t.regs, cu := t.cu, mem := t.mem,
                        returnData := t.returnData, returnProgramId := t.returnProgramId }
@@ -66,7 +84,7 @@ structure Within (e : Effects) (s t : VmState) : Prop where
   budget : t.cu ≤ s.cu
   layout : MemLayoutEq s.mem t.mem
   rodata : t.mem.rodata = s.mem.rodata
-  ext : t.mem.extRegions = s.mem.extRegions
+  ext : ExtKeeps s.mem t.mem e.writes.ext
   stack : ∀ i, ¬e.writes.stack i → t.mem.stack.data.get! i = s.mem.stack.data.get! i
   heap : ∀ i, ¬e.writes.heap i → t.mem.heap.data.get! i = s.mem.heap.data.get! i
   input : ∀ i, ¬e.writes.input i → t.mem.input.data.get! i = s.mem.input.data.get! i
@@ -203,78 +221,60 @@ theorem fill_get! (dst : ByteArray) (off len : Nat) (val : UInt8) (i : Nat) :
 
 /-! ## Region writes -/
 
-/-- Where a syscall's write of `len` bytes at `vaddr` lands (stack, input, heap). -/
-def locate (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option (MemRegionId × Nat) :=
-  match m.stack.sliceOffset cfg vaddr len with
-  | some off => some (.stack, off)
-  | none =>
-    match m.input.offsetOf vaddr len with
-    | some off => some (.input, off)
-    | none =>
-      match m.heap.offsetOf vaddr len with
-      | some off => some (.heap, off)
-      | none => none
-
-def place (rid : MemRegionId) (off len : Nat) : Footprint :=
-  match rid with
-  | .stack => { stack := span off len }
-  | .input => { input := span off len }
-  | .heap => { heap := span off len }
-  | .rodata => {}
-
-theorem image_eq {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId} {off : Nat}
-    (hl : locate cfg m vaddr len = some (rid, off)) (hz : len ≠ 0) :
-    image cfg m vaddr len = place rid off len.toNat := by
+theorem image_eq {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {d : SliceDst} {off : Nat}
+    (hl : locateWrite cfg m vaddr len = some (d, off)) (hz : len ≠ 0) :
+    image cfg m vaddr len = place d off len.toNat := by
   unfold image
-  rw [ite_eq_right hz]
-  unfold locate at hl
-  cases h1 : m.stack.sliceOffset cfg vaddr len with
-  | some o => rw [h1] at hl; cases hl; rfl
-  | none =>
-    rw [h1] at hl
-    dsimp only at hl ⊢
-    cases h2 : m.input.offsetOf vaddr len with
-    | some o => rw [h2] at hl; cases hl; rfl
-    | none =>
-      rw [h2] at hl
-      dsimp only at hl ⊢
-      cases h3 : m.heap.offsetOf vaddr len with
-      | some o => rw [h3] at hl; cases hl; rfl
-      | none => rw [h3] at hl; cases hl
-
-def setData (m : GuestMem) : MemRegionId → ByteArray → GuestMem
-  | .stack, d => { m with stack := { m.stack with data := d } }
-  | .input, d => { m with input := { m.input with data := d } }
-  | .heap, d => { m with heap := { m.heap with data := d } }
-  | .rodata, _ => m
-
-def writable (m : GuestMem) : MemRegionId → Bool
-  | .stack => m.stack.writable
-  | .input => m.input.writable
-  | .heap => m.heap.writable
-  | .rodata => false
+  rw [ite_eq_right hz, hl]
 
 /-- Facts about a size-preserving rewrite of one region's bytes. -/
 structure Rewrites (m m' : GuestMem) (fp : Footprint) : Prop where
   layout : MemLayoutEq m m'
   rodata : m'.rodata = m.rodata
-  ext : m'.extRegions = m.extRegions
+  ext : ExtKeeps m m' fp.ext
   stack : ∀ i, ¬fp.stack i → m'.stack.data.get! i = m.stack.data.get! i
   heap : ∀ i, ¬fp.heap i → m'.heap.data.get! i = m.heap.data.get! i
   input : ∀ i, ¬fp.input i → m'.input.data.get! i = m.input.data.get! i
 
 theorem Rewrites.refl (m : GuestMem) (fp : Footprint) : Rewrites m m fp :=
-  ⟨memLayoutEq_refl m, rfl, rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
+  ⟨memLayoutEq_refl m, rfl, ExtKeeps.refl _ _, fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
 
-theorem rewrites_setData (m : GuestMem) {rid : MemRegionId} (hr : rid ≠ .rodata) {off len : Nat}
-    (d : ByteArray) (hsz : d.size = (getRegion m rid).data.size)
-    (hout : ∀ i, ¬span off len i → d.get! i = (getRegion m rid).data.get! i) :
-    Rewrites m (setData m rid d) (place rid off len) := by
-  cases rid with
-  | stack => exact ⟨by simp [MemLayoutEq, setData, hsz, getRegion], rfl, rfl, hout, fun _ _ => rfl, fun _ _ => rfl⟩
-  | input => exact ⟨by simp [MemLayoutEq, setData, hsz, getRegion], rfl, rfl, fun _ _ => rfl, fun _ _ => rfl, hout⟩
-  | heap => exact ⟨by simp [MemLayoutEq, setData, hsz, getRegion], rfl, rfl, fun _ _ => rfl, hout, fun _ _ => rfl⟩
-  | rodata => exact absurd rfl hr
+theorem set!_getElem! (a : Array MemRegion) (i j : Nat) (x : MemRegion) :
+    (a.set! i x)[j]! = if i = j ∧ i < a.size then x else a[j]! := by
+  simp only [Array.set!, getElem!_def, Array.getElem?_setIfInBounds]
+  by_cases h1 : i = j
+  · subst h1
+    by_cases h2 : i < a.size <;> simp [h2]
+  · simp [h1]
+
+theorem rewrites_setData (m : GuestMem) (dst : SliceDst) {off len : Nat}
+    (d : ByteArray) (hsz : d.size = (dst.region m).data.size)
+    (hout : ∀ i, ¬span off len i → d.get! i = (dst.region m).data.get! i) :
+    Rewrites m (m.setSlice dst d) (place dst off len) := by
+  cases dst with
+  | stack => exact ⟨by simp [MemLayoutEq, GuestMem.setSlice, hsz, SliceDst.region], rfl,
+      .of_eq rfl, hout, fun _ _ => rfl, fun _ _ => rfl⟩
+  | input => exact ⟨by simp [MemLayoutEq, GuestMem.setSlice, hsz, SliceDst.region], rfl,
+      .of_eq rfl, fun _ _ => rfl, fun _ _ => rfl, hout⟩
+  | heap => exact ⟨by simp [MemLayoutEq, GuestMem.setSlice, hsz, SliceDst.region], rfl,
+      .of_eq rfl, fun _ _ => rfl, hout, fun _ _ => rfl⟩
+  | ext i =>
+    have hg := fun k => set!_getElem! m.extRegions i k { m.extRegions[i]! with data := d }
+    refine ⟨by simp [MemLayoutEq, GuestMem.setSlice], rfl, ⟨by simp [GuestMem.setSlice], fun k => ?_,
+      fun k => ?_, fun k => ?_, fun k b hb => ?_⟩, fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
+    · simp only [GuestMem.setSlice, hg]; split
+      · rename_i h; obtain ⟨rfl, -⟩ := h; rfl
+      · rfl
+    · simp only [GuestMem.setSlice, hg]; split
+      · rename_i h; obtain ⟨rfl, -⟩ := h; exact hsz
+      · rfl
+    · simp only [GuestMem.setSlice, hg]; split
+      · rename_i h; obtain ⟨rfl, -⟩ := h; rfl
+      · rfl
+    · simp only [GuestMem.setSlice, hg]; split
+      · rename_i h; obtain ⟨rfl, -⟩ := h
+        exact hout b (fun hs => hb ⟨rfl, hs⟩)
+      · rfl
 
 theorem offsetOf_fit {r : MemRegion} {vaddr len : UInt64} {off : Nat}
     (h : r.offsetOf vaddr len = some off) : off + len.toNat ≤ r.data.size := by
@@ -286,96 +286,76 @@ theorem offsetOf_fit {r : MemRegion} {vaddr len : UInt64} {off : Nat}
     · cases h
   · cases h
 
-/-- A located write lands in a writable canonical region, inside its bytes: on the
-stack at its `sliceOffset`, elsewhere at its `offsetOf`. -/
-theorem locate_some {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId}
-    {off : Nat} (h : locate cfg m vaddr len = some (rid, off)) :
-    rid ≠ .rodata ∧ off + len.toNat ≤ (getRegion m rid).data.size ∧
-      (rid = .stack → m.stack.sliceOffset cfg vaddr len = some off) ∧
-      (rid ≠ .stack → (getRegion m rid).offsetOf vaddr len = some off) := by
-  unfold locate at h
+/-- A located write lands inside its region's bytes: on the stack at its `sliceOffset`,
+elsewhere at its `offsetOf`. -/
+theorem locate_some {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {d : SliceDst}
+    {off : Nat} (h : locateWrite cfg m vaddr len = some (d, off)) :
+    off + len.toNat ≤ (d.region m).data.size ∧
+      (d = .stack → m.stack.sliceOffset cfg vaddr len = some off) ∧
+      (d ≠ .stack → (d.region m).offsetOf vaddr len = some off) := by
+  unfold locateWrite at h
   split at h
   · cases h; rename_i hs
-    exact ⟨by decide, MemRegion.sliceOffset_fit hs, fun _ => hs, fun h => absurd rfl h⟩
+    exact ⟨MemRegion.sliceOffset_fit hs, fun _ => hs, fun h => absurd rfl h⟩
   · split at h
-    · cases h; rename_i hs; exact ⟨by decide, offsetOf_fit hs, fun h => (nomatch h), fun _ => hs⟩
+    · cases h; rename_i hs; exact ⟨offsetOf_fit hs, fun h => (nomatch h), fun _ => hs⟩
     · split at h
-      · cases h; rename_i hs; exact ⟨by decide, offsetOf_fit hs, fun h => (nomatch h), fun _ => hs⟩
-      · cases h
+      · cases h; rename_i hs; exact ⟨offsetOf_fit hs, fun h => (nomatch h), fun _ => hs⟩
+      · split at h
+        · cases h
+        · cases hf : findExtRegionIdx m.extRegions vaddr len with
+          | none => rw [hf] at h; cases h
+          | some p =>
+            obtain ⟨i, o⟩ := p
+            rw [hf] at h; cases h
+            have hs := (findExtRegionIdx_bounds hf).2.1
+            exact ⟨offsetOf_fit hs, fun h => (nomatch h), fun _ => hs⟩
 
 /-- A slice copy into writable memory rewrites exactly the located bytes. -/
 theorem blit_spec {cfg : AgaveConfig} {m m' : GuestMem} {vaddr : UInt64} {src : ByteArray}
     {srcOff : Nat} {len : UInt64} (hz : len ≠ 0)
     (h : blitGuestSliceFrom cfg m vaddr src srcOff len = some m') :
-    ∃ rid off, locate cfg m vaddr len = some (rid, off) ∧ writable m rid = true ∧
-      m' = setData m rid (blitBytesSlice (getRegion m rid).data off src srcOff len.toNat) := by
+    ∃ d off, locateWrite cfg m vaddr len = some (d, off) ∧ (d.region m).writable = true ∧
+      m' = m.setSlice d (blitBytesSlice (d.region m).data off src srcOff len.toNat) := by
   unfold blitGuestSliceFrom at h
   rw [ite_eq_right (by simpa using hz)] at h
-  dsimp only at h
-  unfold locate
   split at h
-  · rename_i off hs1
+  · rename_i d off hl
     split at h
-    · cases h; rename_i hw; exact ⟨.stack, off, by rw [hs1], hw, rfl⟩
+    · cases h; rename_i hw; exact ⟨d, off, hl, hw, rfl⟩
     · cases h
-  · rename_i hs1
-    rw [hs1]; dsimp only
-    split at h
-    · rename_i off hi
-      split at h
-      · cases h; rename_i hw; exact ⟨.input, off, by rw [hi], hw, rfl⟩
-      · cases h
-    · rename_i hi
-      rw [hi]; dsimp only
-      split at h
-      · rename_i off hh
-        split at h
-        · cases h; rename_i hw; exact ⟨.heap, off, by rw [hh], hw, rfl⟩
-        · cases h
-      · cases h
+  · cases h
 
 theorem fill_spec {cfg : AgaveConfig} {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
     (hz : len ≠ 0) (h : fillGuestSlice cfg m vaddr len val = some m') :
-    ∃ rid off, locate cfg m vaddr len = some (rid, off) ∧ writable m rid = true ∧
-      m' = setData m rid (fillBytes (getRegion m rid).data off len.toNat val) := by
+    ∃ d off, locateWrite cfg m vaddr len = some (d, off) ∧ (d.region m).writable = true ∧
+      m' = m.setSlice d (fillBytes (d.region m).data off len.toNat val) := by
   unfold fillGuestSlice at h
   rw [ite_eq_right (by simpa using hz)] at h
-  unfold locate
   split at h
-  · rename_i off hs1
+  · rename_i d off hl
     split at h
-    · cases h; rename_i hw; exact ⟨.stack, off, by rw [hs1], hw, rfl⟩
+    · cases h; rename_i hw; exact ⟨d, off, hl, hw, rfl⟩
     · cases h
-  · rename_i hs1
-    rw [hs1]; dsimp only
-    split at h
-    · rename_i off hi
-      split at h
-      · cases h; rename_i hw; exact ⟨.input, off, by rw [hi], hw, rfl⟩
-      · cases h
-    · rename_i hi
-      rw [hi]; dsimp only
-      split at h
-      · rename_i off hh
-        split at h
-        · cases h; rename_i hw; exact ⟨.heap, off, by rw [hh], hw, rfl⟩
-        · cases h
-      · cases h
+  · cases h
 
 theorem Rewrites.mono {m m' : GuestMem} {fp fp' : Footprint} (h : Rewrites m m' fp)
     (hs : ∀ i, fp.stack i → fp'.stack i) (hh : ∀ i, fp.heap i → fp'.heap i)
-    (hi : ∀ i, fp.input i → fp'.input i) : Rewrites m m' fp' :=
-  ⟨h.layout, h.rodata, h.ext, fun i n => h.stack i (mt (hs i) n),
-    fun i n => h.heap i (mt (hh i) n), fun i n => h.input i (mt (hi i) n)⟩
+    (hi : ∀ i, fp.input i → fp'.input i) (he : ∀ i k, fp.ext i k → fp'.ext i k) :
+    Rewrites m m' fp' :=
+  ⟨h.layout, h.rodata, ⟨h.ext.size, h.ext.vaddr, h.ext.dsize, h.ext.writable,
+      fun i k n => h.ext.bytes i k (mt (he i k) n)⟩,
+    fun i n => h.stack i (mt (hs i) n), fun i n => h.heap i (mt (hh i) n),
+    fun i n => h.input i (mt (hi i) n)⟩
 
 /-- A located rewrite that keeps every byte outside the written span. -/
-theorem rewrites_located {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {rid : MemRegionId}
-    {off : Nat} (hl : locate cfg m vaddr len = some (rid, off)) (hz : len ≠ 0) (d : ByteArray)
-    (hsz : d.size = (getRegion m rid).data.size)
-    (hout : ∀ i, ¬span off len.toNat i → d.get! i = (getRegion m rid).data.get! i) :
-    Rewrites m (setData m rid d) (image cfg m vaddr len) := by
+theorem rewrites_located {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {dst : SliceDst}
+    {off : Nat} (hl : locateWrite cfg m vaddr len = some (dst, off)) (hz : len ≠ 0) (d : ByteArray)
+    (hsz : d.size = (dst.region m).data.size)
+    (hout : ∀ i, ¬span off len.toNat i → d.get! i = (dst.region m).data.get! i) :
+    Rewrites m (m.setSlice dst d) (image cfg m vaddr len) := by
   rw [image_eq hl hz]
-  exact rewrites_setData m (locate_some hl).1 d hsz hout
+  exact rewrites_setData m dst d hsz hout
 
 /-! ## Compute units -/
 
@@ -539,9 +519,21 @@ theorem log_meets (c : SyscallCfg) :
 
 /-! ## Memory syscalls -/
 
-theorem getRegion_setData (m : GuestMem) {rid : MemRegionId} (hr : rid ≠ .rodata) (d : ByteArray) :
-    (getRegion (setData m rid d) rid).data = d := by
-  cases rid <;> first | rfl | exact absurd rfl hr
+theorem region_setSlice {m : GuestMem} {dst : SliceDst} {off : Nat}
+    (hpos : off < (dst.region m).data.size) (d : ByteArray) :
+    (dst.region (m.setSlice dst d)).data = d := by
+  cases dst with
+  | stack => rfl
+  | input => rfl
+  | heap => rfl
+  | ext i =>
+    have hi : i < m.extRegions.size := by
+      rcases Nat.lt_or_ge i m.extRegions.size with h | h
+      · exact h
+      · have e : m.extRegions[i]! = default := by simp [getElem!_def, Array.getElem?_eq_none h]
+        simp only [SliceDst.region, e] at hpos
+        exact absurd hpos (Nat.not_lt_zero _)
+    simp [SliceDst.region, GuestMem.setSlice, hi]
 
 theorem resolve_fit {cfg : AgaveConfig} {m : GuestMem} {vaddr len : UInt64} {buf : ByteArray}
     {off : Nat} (hz : len ≠ 0) (h : resolveReadSlice cfg m vaddr len = some (buf, off)) :
@@ -576,40 +568,38 @@ theorem within_write {cfg : AgaveConfig} {s s1 : VmState} {c : UInt64} {mem : Gu
 /-- Fill result: the located bytes all equal the fill byte. -/
 theorem fill_rewrites {cfg : AgaveConfig} {m m' : GuestMem} {vaddr len : UInt64} {val : UInt8}
     (h : fillGuestSlice cfg m vaddr len val = some m') :
-    Rewrites m m' (image cfg m vaddr len) ∧ (len ≠ 0 → ∃ rid off, locate cfg m vaddr len = some (rid, off) ∧
-      ∀ j < len.toNat, (getRegion m' rid).data.get! (off + j) = val) := by
+    Rewrites m m' (image cfg m vaddr len) ∧ (len ≠ 0 → ∃ rid off, locateWrite cfg m vaddr len = some (rid, off) ∧
+      ∀ j < len.toNat, (rid.region m').data.get! (off + j) = val) := by
   by_cases hz : len = 0
   · subst hz
     unfold fillGuestSlice at h
     cases h
     exact ⟨Rewrites.refl _ _, fun h => absurd rfl h⟩
   obtain ⟨rid, off, hl, -, rfl⟩ := fill_spec hz h
-  have hr := (locate_some hl).1
-  have hfit := (locate_some hl).2.1
+  have hfit := (locate_some hl).1
   refine ⟨rewrites_located hl hz _ (fillBytes_size ..) (fun i hi => ?_), fun _ => ⟨rid, off, hl, ?_⟩⟩
   · rw [fill_get!, ite_eq_right (fun h => hi h.1)]
   · intro j hj
-    rw [getRegion_setData _ hr, fill_get!, ite_eq_left ⟨⟨by omega, by omega⟩, by omega⟩]
+    rw [region_setSlice (off := off) (by omega), fill_get!, ite_eq_left ⟨⟨by omega, by omega⟩, by omega⟩]
 
 /-- Copy result: the located bytes equal the given source bytes. -/
 theorem blit_rewrites {cfg : AgaveConfig} {m m' : GuestMem} {vaddr len : UInt64} {src : ByteArray}
     {srcOff : Nat} (hs : len ≠ 0 → srcOff + len.toNat ≤ src.size)
     (h : blitGuestSliceFrom cfg m vaddr src srcOff len = some m') :
-    Rewrites m m' (image cfg m vaddr len) ∧ (len ≠ 0 → ∃ rid off, locate cfg m vaddr len = some (rid, off) ∧
-      ∀ j < len.toNat, (getRegion m' rid).data.get! (off + j) = src.get! (srcOff + j)) := by
+    Rewrites m m' (image cfg m vaddr len) ∧ (len ≠ 0 → ∃ rid off, locateWrite cfg m vaddr len = some (rid, off) ∧
+      ∀ j < len.toNat, (rid.region m').data.get! (off + j) = src.get! (srcOff + j)) := by
   by_cases hz : len = 0
   · subst hz
     unfold blitGuestSliceFrom at h
     cases h
     exact ⟨Rewrites.refl _ _, fun h => absurd rfl h⟩
   obtain ⟨rid, off, hl, -, rfl⟩ := blit_spec hz h
-  have hr := (locate_some hl).1
-  have hfit := (locate_some hl).2.1
+  have hfit := (locate_some hl).1
   refine ⟨rewrites_located hl hz _ (blitBytesSlice_size ..) (fun i hi => ?_),
     fun _ => ⟨rid, off, hl, ?_⟩⟩
   · rw [blit_get! _ _ _ _ _ (hs hz) hfit, ite_eq_right hi]
   · intro j hj
-    rw [getRegion_setData _ hr, blit_get! _ _ _ _ _ (hs hz) hfit, ite_eq_left ⟨by omega, by omega⟩]
+    rw [region_setSlice (off := off) (by omega), blit_get! _ _ _ _ _ (hs hz) hfit, ite_eq_left ⟨by omega, by omega⟩]
     congr 2
     omega
 
@@ -619,8 +609,8 @@ def memCost (s : VmState) : UInt64 := memOpCuCost (s.getReg 3)
 def SetOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
   t = { s with regs := s.regs.set! 0 0, cu := t.cu, mem := t.mem } ∧
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
-    (s.getReg 3 ≠ 0 → ∃ rid off, locate cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
-      ∀ j < (s.getReg 3).toNat, (getRegion t.mem rid).data.get! (off + j) = (s.getReg 2).toUInt8)
+    (s.getReg 3 ≠ 0 → ∃ rid off, locateWrite cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
+      ∀ j < (s.getReg 3).toNat, (rid.region t.mem).data.get! (off + j) = (s.getReg 2).toUInt8)
 
 private theorem builtin_memset (c : SyscallCfg) (s : VmState) :
     solanaBuiltinSyscallHandler c SYS_SOL_MEMSET s =
@@ -666,8 +656,8 @@ def CopyOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
     (s.getReg 3 ≠ 0 → s.getReg 3 ≤ absDiffU64 (s.getReg 1) (s.getReg 2) ∧
       ∃ buf o rid off, resolveReadSlice cfg s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
-        locate cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
-        ∀ j < (s.getReg 3).toNat, (getRegion t.mem rid).data.get! (off + j) = buf.get! (o + j))
+        locateWrite cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
+        ∀ j < (s.getReg 3).toNat, (rid.region t.mem).data.get! (off + j) = buf.get! (o + j))
 
 /-- `sol_memmove_`: the same as `CopyOk` without the overlap requirement. -/
 def MoveOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
@@ -675,8 +665,8 @@ def MoveOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
     (s.getReg 3 ≠ 0 →
       ∃ buf o rid off, resolveReadSlice cfg s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
-        locate cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
-        ∀ j < (s.getReg 3).toNat, (getRegion t.mem rid).data.get! (off + j) = buf.get! (o + j))
+        locateWrite cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
+        ∀ j < (s.getReg 3).toNat, (rid.region t.mem).data.get! (off + j) = buf.get! (o + j))
 
 private def copyTail (cfg : AgaveConfig) (s s1 : VmState) : StepOutcome :=
   match resolveReadSlice cfg s1.mem (s.getReg 2) (s.getReg 3) with
@@ -722,8 +712,8 @@ private theorem copyTail_ok {cfg : AgaveConfig} {s s1 t : VmState} (h1 : consume
     t.cu.toInt = s.cu.toInt - (memCost s).toNat ∧
     (s.getReg 3 ≠ 0 →
       ∃ buf o rid off, resolveReadSlice cfg s.mem (s.getReg 2) (s.getReg 3) = some (buf, o) ∧
-        locate cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
-        ∀ j < (s.getReg 3).toNat, (getRegion t.mem rid).data.get! (off + j) = buf.get! (o + j)) := by
+        locateWrite cfg s.mem (s.getReg 1) (s.getReg 3) = some (rid, off) ∧
+        ∀ j < (s.getReg 3).toNat, (rid.region t.mem).data.get! (off + j) = buf.get! (o + j)) := by
   obtain ⟨e1, -, e3⟩ := consume_some h1
   have hm : s1.mem = s.mem := by rw [e1]
   unfold copyTail at h
@@ -796,8 +786,8 @@ def CmpOk (c : SyscallCfg) (s t : VmState) : Prop :=
     ∃ b1 o1 b2 o2 rid off,
       resolveReadSlice c.vm s.mem (s.getReg 1) (s.getReg 3) = some (b1, o1) ∧
       resolveReadSlice c.vm s.mem (s.getReg 2) (s.getReg 3) = some (b2, o2) ∧
-      locate c.vm s.mem (s.getReg 4) 4 = some (rid, off) ∧
-      ∀ j < 4, (getRegion t.mem rid).data.get! (off + j) =
+      locateWrite c.vm s.mem (s.getReg 4) 4 = some (rid, off) ∧
+      ∀ j < 4, (rid.region t.mem).data.get! (off + j) =
         (le32Bytes (compareBytesDiffAt b1 o1 b2 o2 (s.getReg 3).toNat).toUInt32).get! j
 
 private def cmpTail (c : SyscallCfg) (s s1 : VmState) : StepOutcome :=

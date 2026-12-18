@@ -14,6 +14,25 @@ caller pointed it at leaves every other load of the caller unchanged.
 namespace Trjitt.Decompile.MemFrame
 open Sbpf Contract
 
+/-- `m` with the bytes of the flat region `rid` replaced (the read-only image is never
+replaced). -/
+def setData (m : GuestMem) : MemRegionId → ByteArray → GuestMem
+  | .stack, d => { m with stack := { m.stack with data := d } }
+  | .input, d => { m with input := { m.input with data := d } }
+  | .heap, d => { m with heap := { m.heap with data := d } }
+  | .rodata, _ => m
+
+/-- Whether an instruction store may write the flat region `rid`. -/
+def writable (m : GuestMem) : MemRegionId → Bool
+  | .stack => m.stack.writable
+  | .input => m.input.writable
+  | .heap => m.heap.writable
+  | .rodata => false
+
+theorem getRegion_setData (m : GuestMem) {rid : MemRegionId} (hr : rid ≠ .rodata) (d : ByteArray) :
+    (getRegion (setData m rid d) rid).data = d := by
+  cases rid <;> first | rfl | exact absurd rfl hr
+
 /-- Virtual byte ranges `[a, a + la)` and `[b, b + lb)` do not overlap. -/
 def Apart (a : UInt64) (la : Nat) (b : UInt64) (lb : Nat) : Prop :=
   a.toNat + la ≤ b.toNat ∨ b.toNat + lb ≤ a.toNat

@@ -24,7 +24,8 @@ regions' shapes and `Rgn.ext i` names one. Every input region's bytes are bytes 
 one input space (`Env.input`), a further region starting at `vaddr - input.vaddr`, so
 `E.byte` and `E.rd` read any of them. Loads and stores reach a further region the
 way `GuestMem.loadWithCfg` and `storeWithCfg` do, after the flat regions, and so do
-the slices a syscall reads (`readRegion`, as `resolveReadSlice`).
+the slices a syscall reads (`readRegion`, as `resolveReadSlice`) and writes
+(`writeRegion`, as `locateWrite`).
 -/
 
 namespace Trjitt.Decompile.Sym
@@ -356,7 +357,19 @@ def readRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
         | some o => some (.rodata, o)
         | none => extLoad cx a len
 
-/-- Region dispatch for syscall slice writes, as `blitGuestSliceFrom`. -/
+/-- A writable further input region holding `[a, a + len)`, as `GuestMem.store` finds it
+after the flat regions (never through the read-only image). -/
+def extStore (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
+  match cx.rodata.offsetOf a len with
+  | some _ => none
+  | none =>
+    match cx.extFind a len with
+    | some (i, o) => if (cx.ext[i]?.map (·.writable)).getD false then some (.ext i, o) else none
+    | none => none
+
+/-- Region dispatch for syscall slice writes, as `locateWrite` and the writers' check that the
+place is writable: the stack translated by `Shape.sliceOffset`, the input, the heap, then a
+writable further input region. -/
 def writeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
   match cx.stack.sliceOffset cx.cfg a len with
   | some o => some (.stack, o)
@@ -366,7 +379,7 @@ def writeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
     | none =>
       match cx.heap.offsetOf a len with
       | some o => some (.heap, o)
-      | none => none
+      | none => extStore cx a len
 
 /-- `MemRegion.offsetOfGapped` on a region shape. -/
 def Shape.offsetOfGapped (r : Shape) (frameSz : Nat) (vaddr len : UInt64) : Option Nat :=
@@ -394,16 +407,6 @@ def Shape.isStackGapFault (r : Shape) (cfg : AgaveConfig) (vaddr len : UInt64) :
     else false
   else false
 
-/-- A writable further input region holding `[a, a + len)`, as `GuestMem.store` finds it
-after the flat regions (never through the read-only image). -/
-def extStore (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
-  match cx.rodata.offsetOf a len with
-  | some _ => none
-  | none =>
-    match cx.extFind a len with
-    | some (i, o) => if (cx.ext[i]?.map (·.writable)).getD false then some (.ext i, o) else none
-    | none => none
-
 /-- Region dispatch for instruction loads, as `GuestMem.loadWithCfg`. -/
 def loadRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
   if !cx.cfg.enableStackFrameGaps then readRegion cx a len
@@ -425,7 +428,7 @@ def loadRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
 
 /-- Region dispatch for instruction stores, as `GuestMem.storeWithCfg`. -/
 def storeRegion (cx : Ctx) (a len : UInt64) : Option (Rgn × Nat) :=
-  if !cx.cfg.enableStackFrameGaps then (writeRegion cx a len).orElse fun _ => extStore cx a len
+  if !cx.cfg.enableStackFrameGaps then writeRegion cx a len
   else
     match cx.stack.offsetOfGapped cx.cfg.stackFrameSize a len with
     | some o => some (.stack, o)

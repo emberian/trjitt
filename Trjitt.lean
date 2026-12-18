@@ -101,3 +101,4 @@ import Trjitt.DiffFuzz
 import Trjitt.Bench
 import Trjitt.MainnetBench
 import Trjitt.CAbiExports
+import Trjitt.Decompile.SymPlan

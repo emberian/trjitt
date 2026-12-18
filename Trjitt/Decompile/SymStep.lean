@@ -1255,14 +1255,33 @@ depth `height`, and charges 100 units. -/
 def HeightOk (height : Nat) (s t : VmState) : Prop :=
   t = { s with regs := s.regs.set! 0 height.toUInt64, cu := t.cu } ∧ t.cu.toInt = s.cu.toInt - 100
 
+/-- A continuing `sol_try_find_program_address`: `r0 = 0`, `cost` units charged, and two writes,
+the 32 bytes `h` at `r4` (giving `tm`), then the bump byte `b` at `r5`. -/
+def FindRes (cfg : AgaveConfig) (s t : VmState) (cost : Nat) (h : ByteArray) (b : UInt8) : Prop :=
+  t = { s with regs := s.regs.set! 0 0, cu := t.cu, mem := t.mem } ∧
+    t.cu.toInt = s.cu.toInt - cost ∧
+    ∃ tm : VmState, tm = { s with cu := t.cu, mem := tm.mem } ∧
+      Contract.Within (Contract.writes cfg s (s.getReg 4) 32) s tm ∧
+      (∃ d off, locateWrite cfg s.mem (s.getReg 4) 32 = some (d, off) ∧
+        ∀ j < 32, (d.region tm.mem).data.get! (off + j) = h.get! j) ∧
+      Contract.Within (Contract.writes cfg tm (s.getReg 5) 1) tm t ∧
+      (∃ d off, locateWrite cfg tm.mem (s.getReg 5) 1 = some (d, off) ∧
+        (d.region t.mem).data.get! off = b)
+
+/-- The descriptor array of a derivation lies on the stack or heap, 8-aligned. -/
+def PdaDescsOk (cfg : AgaveConfig) (t : VmState) : Prop :=
+  t.getReg 2 ≠ 0 → ∃ d off, locateWrite cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some (d, off) ∧
+    (d = .stack ∨ d = .heap) ∧ off % 8 = 0
+
 /-- What the symbolic executor assumes of the handler on each syscall key in `keys` it has a
 rule for: whenever the reference preconditions hold (enough compute units, readable sources,
 a writable destination, nonoverlapping for `sol_memcpy_`, a stack or heap result at an aligned
 offset for `sol_memcmp_`, valid UTF-8 for `sol_log_`), the callee continues and meets its
-contract; `sol_get_stack_height` returns the invocation depth `height`. A key outside `keys` asks nothing. `sys_ok_builtin_on` shows this for
+contract; `sol_get_stack_height` returns the invocation depth `height`. A key outside `keys` asks nothing. The derivations compute
+the hash and the curve decision with `cr`. `sys_ok_builtin_on` shows this for
 `solanaBuiltinSyscallHandler` and every `keys`. -/
 structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat)
-    (sys : SyscallHandler) : Prop where
+    (cr : Crypto) (sys : SyscallHandler) : Prop where
   memcpy : SYS_SOL_MEMCPY ∈ keys → ∀ t : VmState, Contract.Clean t →
     ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
     (t.getReg 3 ≠ 0 → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2) ∧
@@ -1325,10 +1344,25 @@ structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (h
         Contract.Within (Contract.writes cfg t (t.getReg 2) (t.getReg 4)) t t')
   stackHeight : SYS_SOL_GET_STACK_HEIGHT ∈ keys → ∀ t : VmState, Contract.Clean t →
     (100 : Int) ≤ t.cu.toInt → ∃ t', sys SYS_SOL_GET_STACK_HEIGHT t = .cont t' ∧ HeightOk height t t'
+  create : SYS_SOL_CREATE_PROGRAM_ADDRESS ∈ keys → ∀ t : VmState, Contract.Clean t →
+    (pdaUnits.toNat : Int) ≤ t.cu.toInt → PdaDescsOk cfg t →
+    ∀ seeds pid, pdaRead cfg t 16 = some (seeds, pid) →
+    (cr.sha256 (seeds ++ pid ++ pdaMarker)).size = 32 →
+    (cr.onCurve (cr.sha256 (seeds ++ pid ++ pdaMarker)) = true →
+      ∃ t', sys SYS_SOL_CREATE_PROGRAM_ADDRESS t = .cont t' ∧
+        SvRes cfg t t' pdaUnits.toNat (t.getReg 4) ByteArray.empty 1 ∧
+        Contract.Within (Contract.writes cfg t (t.getReg 4) 0) t t') ∧
+    (cr.onCurve (cr.sha256 (seeds ++ pid ++ pdaMarker)) = false →
+      (∃ d off, locateWrite cfg t.mem (t.getReg 4) 32 = some (d, off) ∧
+        (d.region t.mem).writable = true) →
+      ∃ t', sys SYS_SOL_CREATE_PROGRAM_ADDRESS t = .cont t' ∧
+        SvRes cfg t t' pdaUnits.toNat (t.getReg 4) (cr.sha256 (seeds ++ pid ++ pdaMarker)) 0 ∧
+        Contract.Within (Contract.writes cfg t (t.getReg 4) 32) t t')
 
 /-- The handler meets every rule the executor has (`allKeys`), serving the sysvar table `sv`. -/
-abbrev SysOk (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat) (sys : SyscallHandler) : Prop :=
-  SysOkOn allKeys cfg sv height sys
+abbrev SysOk (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat) (cr : Crypto)
+    (sys : SyscallHandler) : Prop :=
+  SysOkOn allKeys cfg sv height cr sys
 
 /-! ## Region-generic facts for syscalls -/
 
@@ -1649,6 +1683,62 @@ theorem Rel.afterWrite {cx : Ctx} {ρ : Env} {c0 : Int} {σ σ' : St} {s t' : Vm
     (by show t'.mem.extRegions.size = _; rw [hwith.ext.size]; exact hR.next)
     (fun i hi => ?_)
   · show s.pc + 1 = σ'.pc
+    rw [hpc, hR.pc]
+  · have hl := layout_rgn hwith.layout hr
+    have hro : r ≠ .rodata := fun h => by rw [h] at hr; cases hr
+    refine (hR.region hr).carry hl.1 hl.2.1 hl.2.2 (fun j hj => ?_)
+    rw [rgnOf_data]
+    exact hbytes r hro j hj
+  · rw [hwith.rodata]
+    exact hR.rodata
+  · have hx := hR.ext i hi
+    have hsz : (cx.shape (.ext i)).size = (cx.ext[i]!).size := by
+      simp [Ctx.shape, hi, getElem!_pos cx.ext i hi, ExtShape.toShape]
+    refine ⟨(hwith.ext.vaddr i).trans hx.vaddr, (hwith.ext.dsize i).trans hx.size,
+      (hwith.ext.writable i).trans hx.writable, fun j hj => ?_⟩
+    exact hbytes (.ext i) (fun h => Rgn.noConfusion h) j (hsz ▸ hj)
+
+/-- `Rel.afterWrite` for a write that follows another in the same callee: the span is located in the
+related state itself. The relation after a callee that writes at most the located span `[dO, dO + len)` of the
+region `dr` (`Within`; a flat region or a further input region), when the new symbolic state
+changes no other cell and the span's bytes are its cells. -/
+theorem Rel.afterWrite' {cx : Ctx} {ρ : Env} {c0 : Int} {σ σ' : St} {s t' : VmState}
+    (hR : Rel cx ρ c0 σ s) {dst len : UInt64} {dr : Rgn} {dO : Nat} (hdr : dr ≠ .rodata)
+    (hwith : Contract.Within (Contract.writes cx.cfg s dst len) s t')
+    (hloc : len ≠ 0 → locateWrite cx.cfg s.mem dst len = some (dr.dst, dO))
+    (hregs : σ'.regs = σ.regs) (hframes : σ'.frames = σ.frames) (hpc : σ'.pc = σ.pc)
+    (hcu : t'.cu.toInt = c0 - σ'.used)
+    (hother : ∀ r, r ≠ dr → ∀ j, σ'.cell cx r j = σ.cell cx r j)
+    (hout : ∀ j, ¬(dO ≤ j ∧ j < dO + len.toNat) → σ'.cell cx dr j = σ.cell cx dr j)
+    (hin : len ≠ 0 → ∀ j, dO ≤ j → j < dO + len.toNat →
+      (rgnData t'.mem dr).get! j = ((σ'.cell cx dr j).eval ρ).toUInt8) :
+    Rel cx ρ c0 σ' { s with cu := t'.cu, mem := t'.mem } := by
+  have hbytes : ∀ r, r ≠ .rodata → ∀ j, j < (cx.shape r).size →
+      (rgnData t'.mem r).get! j = ((σ'.cell cx r j).eval ρ).toUInt8 := by
+    intro r hr j hj
+    by_cases hspan : len ≠ 0 ∧ r = dr ∧ dO ≤ j ∧ j < dO + len.toNat
+    · obtain ⟨hz, rfl, h1, h2⟩ := hspan
+      exact hin hz j h1 h2
+    · have hcell : σ'.cell cx r j = σ.cell cx r j := by
+        by_cases hrr : r = dr
+        · subst hrr
+          refine hout j (fun h => hspan ⟨fun hz => ?_, rfl, h⟩)
+          rw [hz] at h
+          simp at h
+          omega
+        · exact hother r hrr j
+      have hw : len = 0 ∨ ¬(r = dr ∧ dO ≤ j ∧ j < dO + len.toNat) := by
+        by_cases hz : len = 0
+        · exact Or.inl hz
+        · exact Or.inr (fun h => hspan ⟨hz, h⟩)
+      rw [within_frame hwith hloc hdr hr j hw, hcell]
+      exact byte_agree hR (St.byte_rw cx σ r hr j) hj
+  refine Rel.ofRegions ?_ hR.nregs (by rw [hregs]; exact hR.nsym)
+    (by rw [hregs]; exact hR.regs) (by rw [hframes]; exact hR.nframes)
+    (by rw [hframes]; exact hR.frames) hcu (fun r hr => ?_) ?_
+    (by show t'.mem.extRegions.size = _; rw [hwith.ext.size]; exact hR.next)
+    (fun i hi => ?_)
+  · show s.pc = σ'.pc
     rw [hpc, hR.pc]
   · have hl := layout_rgn hwith.layout hr
     have hro : r ≠ .rodata := fun h => by rw [h] at hr; cases hr
@@ -3077,6 +3167,614 @@ theorem sysHeight_sound (hR : Rel cx ρ c0 σ s)
   rw [heq]
   exact hmid.put (d := 0) (by decide) (.k cx.height.toUInt64)
 
+/-! ## Derivations -/
+
+/-- `B` holds the low bytes of `l`'s values under `ρ`. -/
+def BytesOf (ρ : Env) (l : List E) (B : ByteArray) : Prop :=
+  B.size = l.length ∧ ∀ i, i < l.length → B.get! i = ((l.getD i (.k 0)).eval ρ).toUInt8
+
+theorem BytesOf.append {ρ : Env} {l1 l2 : List E} {B1 B2 : ByteArray} (h1 : BytesOf ρ l1 B1)
+    (h2 : BytesOf ρ l2 B2) : BytesOf ρ (l1 ++ l2) (B1 ++ B2) := by
+  refine ⟨by rw [ByteArray.size_append, h1.1, h2.1, List.length_append], fun i hi => ?_⟩
+  rw [append_get!, h1.1]
+  rw [List.length_append] at hi
+  by_cases h : i < l1.length
+  · rw [if_pos h, h1.2 i h]
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+  · rw [if_neg h, h2.2 (i - l1.length) (by omega)]
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_append_right (Nat.le_of_not_lt h)]
+
+theorem BytesOf.eq {ρ : Env} {l : List E} {A B : ByteArray} (hA : BytesOf ρ l A)
+    (hB : BytesOf ρ l B) : A = B :=
+  svBytes_ext (by rw [hA.1, hB.1]) fun i hi => by
+    rw [hA.1] at hi
+    rw [hA.2 i hi, hB.2 i hi]
+
+theorem BytesOf.nil (ρ : Env) : BytesOf ρ [] ByteArray.empty :=
+  ⟨rfl, fun _ hi => absurd hi (by simp)⟩
+
+theorem bytesOf_msg (ρ : Env) (c : Call) : BytesOf ρ c.msg (c.msgBytes ρ) := by
+  refine ⟨by simp [Call.msgBytes, ByteArray.size], fun i hi => ?_⟩
+  rw [Contract.get!_eq]
+  simp [Call.msgBytes, List.getD_eq_getElem?_getD, hi]
+
+theorem bytesOf_marker (ρ : Env) : BytesOf ρ markerE pdaMarker := by
+  refine ⟨by simp only [markerE, List.length_map, Array.length_toList]; rfl, fun i _ => ?_⟩
+  simp only [markerE, List.getD_eq_getElem?_getD, List.getElem?_map, Array.getElem?_toList]
+  rw [Contract.get!_eq]
+  cases pdaMarker.data[i]? <;> simp [E.eval]
+
+theorem bytesOf_bump (ρ : Env) (i : Nat) :
+    BytesOf ρ [.k (255 - i).toUInt64] (ByteArray.mk #[(255 - i).toUInt8]) := by
+  refine ⟨rfl, fun j hj => ?_⟩
+  have : j = 0 := by simp at hj; omega
+  subst this
+  rw [Contract.get!_eq]
+  simp only [E.eval, List.getD_cons_zero]
+  apply UInt8.toNat_inj.mp
+  simp
+
+theorem digest_size (ρ : Env) (c : Call) : (c.digest ρ).size = 32 := by
+  simp [Call.digest, ByteArray.size]
+
+theorem digest_get! (ρ : Env) (c : Call) {j : Nat} (hj : j < 32) :
+    (c.digest ρ).get! j = ((c.digestByte j).eval ρ).toUInt8 := by
+  rw [Contract.get!_eq]
+  simp [Call.digest, hj]
+
+theorem bump_msg_bytes {ρ : Env} {seeds pid : List E} {SB PB : ByteArray} (hS : BytesOf ρ seeds SB)
+    (hP : BytesOf ρ pid PB) (b i : Nat) :
+    (pdaCall seeds pid b i).msgBytes ρ = pdaBumpMsg SB PB i :=
+  (bytesOf_msg ρ _).eq ((((hS.append (bytesOf_bump ρ i)).append hP)).append (bytesOf_marker ρ))
+
+theorem create_msg_bytes {ρ : Env} {seeds pid : List E} {SB PB : ByteArray} (hS : BytesOf ρ seeds SB)
+    (hP : BytesOf ρ pid PB) (b : Nat) :
+    (⟨pdaMsg seeds pid none, b⟩ : Call).msgBytes ρ = SB ++ PB ++ pdaMarker := by
+  refine (bytesOf_msg ρ _).eq ?_
+  show BytesOf ρ (seeds ++ [] ++ pid ++ markerE) _
+  rw [List.append_nil]
+  exact (hS.append hP).append (bytesOf_marker ρ)
+
+theorem readGuest_zero (cfg : AgaveConfig) (m : GuestMem) (a : UInt64) :
+    readGuestSlice cfg m a 0 = some ByteArray.empty := by
+  unfold readGuestSlice resolveReadSlice
+  simp
+
+/-- A slice `readRegion` locates and whose cells `symBytes` gives is the slice `readGuestSlice`
+reads, holding those cells' bytes. -/
+theorem readGuest_of {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {a len : UInt64} {r : Rgn} {o : Nat} {l : List E}
+    (hrd : readRegion cx a len = some (r, o)) (hl : symBytes cx σ r o len.toNat = .ok l)
+    (hz : len ≠ 0) : ∃ B, readGuestSlice cx.cfg s.mem a len = some B ∧ BytesOf ρ l B := by
+  obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
+  obtain ⟨hlen, hb⟩ := symBytes_spec cx σ r o len.toNat l hl
+  have hbuf := Contract.resolve_fit hz hres
+  refine ⟨(rgnData s.mem r).extract o (o + len.toNat), ?_, ?_, ?_⟩
+  · unfold readGuestSlice
+    rw [hres]
+    simp [hz]
+  · rw [svExtract_size hbuf, hlen]
+  · intro i hi
+    rw [hlen] at hi
+    rw [svExtract_get! hbuf hi, byte_agree hR (hb i hi) (by omega)]
+
+theorem Rel.book {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState} (h : Rel cx ρ c0 σ s)
+    (a b : List UInt64) (n : Nat) :
+    Rel cx ρ c0 { σ with guesses := a, guessed := b, nvar := n } s :=
+  ⟨h.pc, h.nregs, h.nsym, h.regs, h.nframes, h.frames, h.cu, h.stack, h.heap, h.input, h.rodata,
+    h.next, h.ext⟩
+
+theorem jcc_eq {ρ : Env} {a : E} {v : UInt64} (h : (Cond.jcc false .eq a (.k v) true).holds ρ) :
+    a.eval ρ = v := by
+  simpa [Cond.holds, evalJcc, evalJcc64, E.eval] using h
+
+/-- The seeds the executor reads are the seeds `pdaSeedBytes` reads, when the conditions on the
+descriptor words it took hold. -/
+theorem pdaSeeds_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ0 : St} {s : VmState}
+    {oracle : Option Env} (hR0 : Rel cx ρ c0 σ0 s) {r : Rgn} {o : Nat} :
+    ∀ k i σ acc cs σ' seeds cs', pdaSeeds cx oracle r o k i σ acc cs = .ok (σ', seeds, cs') →
+      (∃ a b, σ = { σ0 with guesses := a, guessed := b }) →
+      (∀ x ∈ cs', x.holds ρ) → o + 16 * (i + k) ≤ (cx.shape r).size →
+      ∀ A, BytesOf ρ acc A →
+      (∃ a b, σ' = { σ0 with guesses := a, guessed := b }) ∧ (∃ more, cs' = cs ++ more) ∧
+      ∃ B, pdaSeedBytes cx.cfg s.mem (rgnData s.mem r) o k i A = some B ∧ BytesOf ρ seeds B := by
+  intro k
+  induction k with
+  | zero =>
+    intro i σ acc cs σ' seeds cs' h hσ _ _ A hA
+    simp only [pdaSeeds, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    exact ⟨hσ, ⟨[], by simp⟩, A, rfl, hA⟩
+  | succ k ih =>
+    intro i σ acc cs σ' seeds cs' h hσ hc hfit A hA
+    obtain ⟨ga, gb, rfl⟩ := hσ
+    have hR := hR0.guess ga gb
+    simp only [pdaSeeds, bind, Except.bind] at h
+    split at h
+    · cases h
+    rename_i pe hpe
+    split at h
+    · cases h
+    rename_i le hle
+    split at h
+    · cases h
+    rename_i q1 hq1
+    obtain ⟨p, gs1, c1⟩ := q1
+    dsimp only at h
+    split at h
+    · cases h
+    rename_i q2 hq2
+    obtain ⟨l, gs2, c2⟩ := q2
+    dsimp only at h
+    split at h
+    · cases h
+    rename_i hl32
+    split at h
+    · cases h
+    rename_i bytes hbytes
+    have hR' := hR0.guess gs2.1 gs2.2
+    have hBi : ∃ Bi, readGuestSlice cx.cfg s.mem p l = some Bi ∧ BytesOf ρ bytes Bi := by
+      unfold seedBytes at hbytes
+      by_cases hl0 : l = 0
+      · subst hl0
+        simp only [ite_true, Except.ok.injEq] at hbytes
+        subst hbytes
+        exact ⟨_, readGuest_zero _ _ _, BytesOf.nil ρ⟩
+      · simp only [hl0, ite_false] at hbytes
+        split at hbytes
+        · cases hbytes
+        rename_i sr so hrd
+        exact readGuest_of hR' hrd hbytes hl0
+    obtain ⟨Bi, hrg, hBi⟩ := hBi
+    obtain ⟨hσ', ⟨more, hmore⟩, B, hB, hBB⟩ := ih (i + 1) _ _ _ σ' seeds cs' h
+      ⟨gs2.1, gs2.2, rfl⟩ hc (by omega) (A ++ Bi) (hA.append hBi)
+    have hc1 : ∀ x ∈ c1, x.holds ρ := fun x hx => hc x (by rw [hmore]; simp [hx])
+    have hc2 : ∀ x ∈ c2, x.holds ρ := fun x hx => hc x (by rw [hmore]; simp [hx])
+    have hp := addrOf_sound hq1 hc1
+    have hl := addrOf_sound hq2 hc2
+    rw [load_eval hR hpe (by rw [show (MemWidth.b8.bytes).toNat = 8 from rfl]; omega)] at hp
+    rw [load_eval (hR0.guess gs1.1 gs1.2) hle (by rw [show (MemWidth.b8.bytes).toNat = 8 from rfl]; omega)] at hl
+    refine ⟨hσ', ⟨c1 ++ c2 ++ more, by rw [hmore]; simp⟩, B, ?_, hBB⟩
+    simp only [pdaSeedBytes]
+    have e1 : Sbpf.readU64LE (rgnData s.mem r) (o + i * 16) = p := by
+      rw [← hp, Nat.mul_comm i 16]; rfl
+    have e2 : Sbpf.readU64LE (rgnData s.mem r) (o + i * 16 + 8) = l := by
+      rw [← hl, Nat.mul_comm i 16]; rfl
+    rw [e1, e2, hrg]
+    simp only [gt_iff_lt, hl32, ite_false]
+    exact hB
+
+theorem u16_toNat {n : UInt64} (hn : n ≤ 16) : (n * 16).toNat = 16 * n.toNat := by
+  have : n.toNat ≤ 16 := by simpa [UInt64.le_iff_toNat_le] using hn
+  rw [UInt64.toNat_mul]
+  simp only [UInt64.reduceToNat]
+  rw [Nat.mod_eq_of_lt (by omega)]
+  omega
+
+theorem pdaDescs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState} {oracle : Option Env}
+    (hR : Rel cx ρ c0 σ s) {sp n : UInt64} (hn : n ≤ 16) {σs : St} {seeds : List E}
+    {cs : List Cond} (h : pdaDescs cx oracle σ sp n = .ok (σs, seeds, cs))
+    (hc : ∀ x ∈ cs, x.holds ρ) :
+    (∃ a b, σs = { σ with guesses := a, guessed := b }) ∧
+    (n ≠ 0 → ∃ d off, locateWrite cx.cfg s.mem sp (n * 16) = some (d, off) ∧
+      (d = .stack ∨ d = .heap) ∧ off % 8 = 0) ∧
+    ∃ descs dOff SB, resolveReadSlice cx.cfg s.mem sp (n * 16) = some (descs, dOff) ∧
+      pdaSeedBytes cx.cfg s.mem descs dOff n.toNat 0 ByteArray.empty = some SB ∧
+      BytesOf ρ seeds SB := by
+  unfold pdaDescs at h
+  by_cases hn0 : n = 0
+  · subst hn0
+    simp only [ite_true, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    refine ⟨⟨σ.guesses, σ.guessed, rfl⟩, fun h => absurd rfl h, ByteArray.empty, 0,
+      ByteArray.empty, ?_, rfl, BytesOf.nil ρ⟩
+    unfold resolveReadSlice
+    simp
+  · rw [if_neg hn0] at h
+    split at h
+    · rename_i r o r' o' hrd hwr
+      split at h
+      · rename_i hpl
+        obtain ⟨rfl, rfl, hst, hal⟩ := hpl
+        have hz : n * 16 ≠ 0 := fun h0 => hn0 (by
+          have := congrArg UInt64.toNat h0
+          rw [u16_toNat hn] at this
+          apply UInt64.toNat_inj.mp
+          simp only [UInt64.reduceToNat] at this ⊢
+          omega)
+        obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
+        obtain ⟨-, hloc, -, -⟩ := locate_dispatch hR hwr
+        rw [u16_toNat hn] at hfit
+        obtain ⟨hσ', -, SB, hSB, hB⟩ := pdaSeeds_sound hR n.toNat 0 σ [] [] σs seeds cs h
+          ⟨σ.guesses, σ.guessed, rfl⟩ hc (by omega) ByteArray.empty (BytesOf.nil ρ)
+        refine ⟨hσ', fun _ => ⟨r.dst, o, hloc, ?_, hal⟩, _, _, SB, hres, hSB, hB⟩
+        rcases hst with rfl | rfl
+        · exact Or.inl rfl
+        · exact Or.inr rfl
+      · cases h
+    · cases h
+
+theorem pdaFront_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    {oracle : Option Env} (hR : Rel cx ρ c0 σ s) {m : UInt64} (hm : m ≤ 16) {σs : St}
+    {seeds pid : List E} {cs : List Cond} (h : pdaFront cx oracle σ m = .ok (σs, seeds, pid, cs))
+    (hc : ∀ x ∈ cs, x.holds ρ) :
+    (∃ a b, σs = { σ with guesses := a, guessed := b }) ∧ PdaDescsOk cx.cfg s ∧
+    ∃ SB PB, pdaRead cx.cfg s m = some (SB, PB) ∧ BytesOf ρ seeds SB ∧ BytesOf ρ pid PB := by
+  unfold pdaFront at h
+  simp only [bind, Except.bind] at h
+  split at h
+  · rename_i sp h1
+    split at h
+    · rename_i n h2
+      split at h
+      · rename_i pp h3
+        split at h
+        · cases h
+        rename_i hmn
+        split at h
+        · cases h
+        rename_i q hq
+        obtain ⟨σd, sd, cd⟩ := q
+        dsimp only at h
+        split at h
+        · rename_i pr po hpr
+          split at h
+          · cases h
+          rename_i pl hpl
+          simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+          have hn : n ≤ 16 := by
+            have := UInt64.not_lt.mp hmn
+            exact UInt64.le_trans this hm
+          have r1 : s.getReg 1 = sp := by rw [hR.reg (by decide), h1]; rfl
+          have r2 : s.getReg 2 = n := by rw [hR.reg (by decide), h2]; rfl
+          have r3 : s.getReg 3 = pp := by rw [hR.reg (by decide), h3]; rfl
+          obtain ⟨⟨a, b, rfl⟩, hloc, descs, dOff, SB, hres, hSB, hB⟩ := pdaDescs_sound hR hn hq hc
+          obtain ⟨PB, hrg, hPB⟩ := readGuest_of (hR.guess a b) hpr hpl (by decide)
+          refine ⟨⟨a, b, rfl⟩, fun hz => ?_, SB, PB, ?_, hB, hPB⟩
+          · rw [r1, r2] at *
+            exact hloc hz
+          · unfold pdaRead
+            rw [r1, r2, r3, if_neg (UInt64.not_lt.mpr (UInt64.not_lt.mp hmn)), hres]
+            simp only [hSB, hrg, Option.map_some]
+        · cases h
+      · cases h
+    · cases h
+  · cases h
+
+theorem curve_dec {cr : Crypto} {ρ : Env} {c : Call} (hh : c.Holds cr ρ) {v : UInt64}
+    (hv : c.curve.eval ρ = v) : (v = 1 ∧ cr.onCurve (c.digest ρ) = true) ∨
+      (v = 0 ∧ cr.onCurve (c.digest ρ) = false) := by
+  rw [hh.2] at hv
+  cases hc : cr.onCurve (c.digest ρ)
+  · rw [hc] at hv; exact Or.inr ⟨hv.symm, rfl⟩
+  · rw [hc] at hv; exact Or.inl ⟨hv.symm, rfl⟩
+
+/-- The `sol_create_program_address` rule: the handler continues into a state related to the
+rule's result when the call record holds (`hcl`) and the conditions hold. `hsysk` is what
+`SysOkOn` asks of the handler on the key. -/
+theorem sysCreate_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    {oracle : Option Env} {sys : SyscallHandler} (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
+    (hs : sysCreate cx oracle σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok (σ2, cs))
+    (hb : σ2.used ≤ c0) (hcs : ∀ x ∈ cs, x.holds ρ) (hcr : ρ.crypto = cx.crypto)
+    (hsysk : ∀ t : VmState, Contract.Clean t →
+      (pdaUnits.toNat : Int) ≤ t.cu.toInt → PdaDescsOk cx.cfg t →
+      ∀ seeds pid, pdaRead cx.cfg t 16 = some (seeds, pid) →
+      (cx.crypto.sha256 (seeds ++ pid ++ pdaMarker)).size = 32 →
+      (cx.crypto.onCurve (cx.crypto.sha256 (seeds ++ pid ++ pdaMarker)) = true →
+        ∃ t', sys SYS_SOL_CREATE_PROGRAM_ADDRESS t = .cont t' ∧
+          SvRes cx.cfg t t' pdaUnits.toNat (t.getReg 4) ByteArray.empty 1 ∧
+          Contract.Within (Contract.writes cx.cfg t (t.getReg 4) 0) t t') ∧
+      (cx.crypto.onCurve (cx.crypto.sha256 (seeds ++ pid ++ pdaMarker)) = false →
+        (∃ d off, locateWrite cx.cfg t.mem (t.getReg 4) 32 = some (d, off) ∧
+          (d.region t.mem).writable = true) →
+        ∃ t', sys SYS_SOL_CREATE_PROGRAM_ADDRESS t = .cont t' ∧
+          SvRes cx.cfg t t' pdaUnits.toNat (t.getReg 4) (cx.crypto.sha256 (seeds ++ pid ++ pdaMarker)) 0 ∧
+          Contract.Within (Contract.writes cx.cfg t (t.getReg 4) 32) t t')) :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_CREATE_PROGRAM_ADDRESS (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' := by
+  unfold sysCreate at hs
+  simp only [bind, Except.bind] at hs
+  split at hs
+  case h_2 => cases hs
+  rename_i out h4
+  split at hs
+  · cases hs
+  rename_i q hq
+  obtain ⟨σs, seeds, pid, csF⟩ := q
+  dsimp only at hs
+  split at hs
+  · cases hs
+  rename_i g hg
+  obtain ⟨v, gs, gd⟩ := g
+  dsimp only at hs
+  have r4 : (Contract.args s).getReg 4 = out := by
+    rw [show (Contract.args s).getReg 4 = s.getReg 4 from rfl, hR.reg (by decide), h4]; rfl
+  -- the record and its meaning
+  let c : Call := ⟨pdaMsg seeds pid none, max σ.nvar cx.varFloor⟩
+  let σ2' : St := { ({ σ with used := σ.used + 1, steps := σ.steps + 1 } : St) with
+    used := σ.used + 1 + pdaUnits.toNat, guesses := gs, guessed := gd,
+    nvar := max σ.nvar cx.varFloor + 5 }
+  have hout : cs = csF ++ [.call c, .jcc false .eq c.curve (.k v) true] ∧
+      ((v = 1 ∧ σ2 = σ2'.put 0 (.k 1)) ∨ (v = 0 ∧ ∃ dr dO, writeRegion cx out 32 = some (dr, dO) ∧
+        σ2 = (writeList dr dO c.digestByte 32 σ2').put 0 (.k 0))) := by
+    by_cases hv1 : v = 1
+    · rw [if_pos hv1] at hs; cases hs; exact ⟨rfl, Or.inl ⟨hv1, rfl⟩⟩
+    · rw [if_neg hv1] at hs
+      by_cases hv0 : v = 0
+      · rw [if_pos hv0] at hs
+        split at hs
+        · rename_i dr dO hwr; cases hs; exact ⟨rfl, Or.inr ⟨hv0, dr, dO, hwr, rfl⟩⟩
+        · cases hs
+      · rw [if_neg hv0] at hs; cases hs
+  obtain ⟨rfl, hcase⟩ := hout
+  have hcs' : ∀ x ∈ csF ++ [.call c, .jcc false .eq c.curve (.k v) true], x.holds ρ := hcs
+  obtain ⟨-, hdesc, SB, PB, hrd, hSB, hPB⟩ := pdaFront_sound hR (UInt64.le_refl _) hq
+    fun x hx => hcs' x (List.mem_append_left _ hx)
+  have hcv : c.curve.eval ρ = v := jcc_eq (hcs' _ (by simp))
+  have hcalls : σ2.used = σ.used + 1 + pdaUnits.toNat := by
+    rcases hcase with ⟨-, rfl⟩ | ⟨-, dr, dO, hwr, rfl⟩
+    · rfl
+    · exact (writeList_spec cx (locate_dispatch hR hwr).1 _ _ _ _).2.2.2.1
+  have hh : c.Holds cx.crypto ρ := by
+    have := hcs' (.call c) (by simp)
+    rw [← hcr]; exact this
+  have hmsg := create_msg_bytes hSB hPB (max σ.nvar cx.varFloor)
+  have hdig : cx.crypto.sha256 (SB ++ PB ++ pdaMarker) = c.digest ρ := by
+    rw [← hmsg]; exact hh.1
+  have hb' : ((σ.used + 1 + pdaUnits.toNat : Nat) : Int) ≤ c0 := by rw [← hcalls]; exact hb
+  obtain ⟨hpos, -⟩ := hR.tick (by omega)
+  have hcost : (pdaUnits.toNat : Int) ≤ (Contract.args s).cu.toInt := by
+    show _ ≤ (s.cu - 1).toInt
+    rw [cu_pred hpos, hR.cu]
+    omega
+  have hcu' : ∀ t' : VmState, t'.cu.toInt = (Contract.args s).cu.toInt - (pdaUnits.toNat : Nat) →
+      t'.cu.toInt = c0 - (σ.used + 1 + pdaUnits.toNat : Nat) := by
+    intro t' h
+    rw [h]
+    show (s.cu - 1).toInt - _ = _
+    rw [cu_pred hpos, hR.cu]
+    push_cast
+    omega
+  have hsk := hsysk _ (Contract.args_cu hpos) hcost hdesc SB PB hrd (by rw [hdig]; exact digest_size ρ c)
+  rw [hdig] at hsk
+  rcases curve_dec hh hcv with ⟨rfl, hon⟩ | ⟨rfl, hoff⟩
+  · -- a curve point: no address, `r0 = 1`
+    obtain ⟨t', hcall, ⟨heq, hcu, -⟩, hwith⟩ := hsk.1 hon
+    refine ⟨hpos, t', hcall, ?_⟩
+    have hσ2 : σ2 = σ2'.put 0 (.k 1) := by
+      rcases hcase with ⟨-, h⟩ | ⟨h0, -⟩
+      · exact h
+      · exact absurd h0 (by decide)
+    subst hσ2
+    have hmid := Rel.afterWrite (σ' := { σ2' with pc := σ.pc + 1 }) (dr := .stack) (dO := 0) hR
+      (by decide) hwith (fun hn => absurd rfl hn) rfl rfl rfl (hcu' t' hcu)
+      (fun _ _ _ => rfl) (fun _ _ => rfl) (fun hn => absurd rfl hn)
+    rw [heq]
+    exact hmid.put (d := 0) (by decide) (.k 1)
+  · -- not a curve point: the digest at `r4`, `r0 = 0`
+    rcases hcase with ⟨h1, -⟩ | ⟨-, dr, dO, hwr, rfl⟩
+    · exact absurd h1 (by decide)
+    obtain ⟨hdr, hloc, hwrt, hfit⟩ := locate_dispatch hR hwr
+    obtain ⟨t', hcall, ⟨heq, hcu, hbytes⟩, hwith⟩ :=
+      hsk.2 hoff ⟨_, _, by rw [r4]; exact hloc, hwrt⟩
+    refine ⟨hpos, t', hcall, ?_⟩
+    rw [digest_size] at hbytes
+    obtain ⟨rid, off, hloc', hby⟩ := hbytes (by decide)
+    rw [r4, show (Contract.args s).mem = s.mem from rfl, show Nat.toUInt64 32 = (32 : UInt64) from rfl,
+      hloc] at hloc'
+    cases hloc'
+    rw [r4] at hwith
+    obtain ⟨e1, e2, e3, e4, e6, e7, e8⟩ := writeList_spec cx hdr dO c.digestByte 32 σ2'
+    generalize writeList dr dO c.digestByte 32 σ2' = τ at e1 e2 e3 e4 e6 e7 e8 ⊢
+    have hmid := Rel.afterWrite (σ' := { τ with pc := σ.pc + 1 }) hR hdr hwith (fun _ => hloc) e1 e3 rfl
+      (by show t'.cu.toInt = _; rw [e4]; exact hcu' t' hcu)
+      (fun r hr j => e6 r hr j) (fun j hj => e7 j hj)
+      (fun _ j hj1 hj2 => by
+        have hj3 : j < dO + 32 := by simpa using hj2
+        have hj' := hby (j - dO) (by omega)
+        rw [region_dst _ hdr, show dO + (j - dO) = j by omega] at hj'
+        show _ = ((τ.cell cx dr j).eval ρ).toUInt8
+        rw [hj', e8 j hj1 hj3, mkBsel0_byte, digest_get! ρ c (by omega)])
+    rw [heq]
+    exact hmid.put (d := 0) (by decide) (.k 0)
+
+theorem pdaFind_of {cr : Crypto} {seeds pid : ByteArray} {k : Nat}
+    (hon : ∀ j, j < k → cr.onCurve (cr.sha256 (pdaBumpMsg seeds pid j)) = true)
+    (hoff : cr.onCurve (cr.sha256 (pdaBumpMsg seeds pid k)) = false) :
+    ∀ n i, i ≤ k → k < i + n →
+      pdaFind cr seeds pid i n = some (k, cr.sha256 (pdaBumpMsg seeds pid k))
+  | 0, _, _, h => by omega
+  | n + 1, i, hi, h => by
+    show (if cr.onCurve (cr.sha256 (pdaBumpMsg seeds pid i)) then pdaFind cr seeds pid (i + 1) n
+      else some (i, cr.sha256 (pdaBumpMsg seeds pid i))) = _
+    by_cases hik : i = k
+    · subst hik
+      rw [hoff]
+      rfl
+    · rw [hon i (by omega)]
+      exact pdaFind_of hon hoff n (i + 1) (by omega) (by omega)
+
+/-- The `sol_try_find_program_address` rule: the handler continues into a state related to the
+rule's result when the call records hold (`hcl`) and the conditions hold. `hsysk` is what
+`SysOkOn` asks of the handler on the key. -/
+theorem sysFind_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    {oracle : Option Env} {sys : SyscallHandler} (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
+    (hs : sysFind cx oracle σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok (σ2, cs))
+    (hb : σ2.used ≤ c0) (hcs : ∀ x ∈ cs, x.holds ρ) (hcr : ρ.crypto = cx.crypto)
+    (hsysk : ∀ t : VmState, Contract.Clean t →
+      PdaDescsOk cx.cfg t → ∀ seeds pid, pdaRead cx.cfg t 15 = some (seeds, pid) →
+      ∀ k h, pdaFind cx.crypto seeds pid 0 255 = some (k, h) → h.size = 32 →
+      ((pdaUnits.toNat * (k + 1) : Nat) : Int) ≤ t.cu.toInt →
+      (∃ d off, locateWrite cx.cfg t.mem (t.getReg 4) 32 = some (d, off) ∧
+        (d.region t.mem).writable = true) →
+      (∃ d off, locateWrite cx.cfg t.mem (t.getReg 5) 1 = some (d, off) ∧
+        (d.region t.mem).writable = true) →
+      pdaOutsApart cx.cfg t.mem (t.getReg 4) (t.getReg 5) = true →
+      ∃ t', sys SYS_SOL_TRY_FIND_PROGRAM_ADDRESS t = .cont t' ∧
+        FindRes cx.cfg t t' (pdaUnits.toNat * (k + 1)) h (255 - k).toUInt8) :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_TRY_FIND_PROGRAM_ADDRESS (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' := by
+  unfold sysFind at hs
+  simp only [bind, Except.bind] at hs
+  split at hs
+  case h_2 => cases hs
+  rename_i out h4
+  split at hs
+  case h_2 => cases hs
+  rename_i bp h5
+  split at hs
+  · cases hs
+  rename_i q hq
+  obtain ⟨σs, seeds, pid, csF⟩ := q
+  dsimp only at hs
+  split at hs
+  · cases hs
+  rename_i g hg
+  obtain ⟨kv, gs, gd⟩ := g
+  dsimp only at hs
+  generalize hkk : kv.toNat = k at hs
+  let b := max σ.nvar cx.varFloor
+  let σ2' : St := { ({ σ with used := σ.used + 1, steps := σ.steps + 1 } : St) with
+    used := σ.used + 1 + pdaUnits.toNat * (k + 1), guesses := gs, guessed := gd,
+    nvar := b + 5 * (k + 1) }
+  have hout : ∃ dr dO br bO, kv < 255 ∧ writeRegion cx out 32 = some (dr, dO) ∧
+      writeRegion cx bp 1 = some (br, bO) ∧ (bO + 1 ≤ dO ∨ dO + 32 ≤ bO) ∧
+      σ2 = ((writeList dr dO (pdaCall seeds pid b k).digestByte 32 σ2').write br bO .b1
+        (.k (255 - k).toUInt64)).put 0 (.k 0) ∧
+      cs = csF ++ (List.range (k + 1)).map (fun i => .call (pdaCall seeds pid b i)) ++
+        (List.range k).map (fun i => .jcc false .eq (pdaCall seeds pid b i).curve (.k 1) true) ++
+        [.jcc false .eq (pdaCall seeds pid b k).curve (.k 0) true] := by
+    by_cases h255 : 255 ≤ kv
+    · rw [if_pos h255] at hs; cases hs
+    · rw [if_neg h255] at hs
+      split at hs
+      · rename_i dr dO hwr
+        split at hs
+        · rename_i br bO hwb
+          split at hs
+          · rename_i hap
+            cases hs
+            exact ⟨dr, dO, br, bO, UInt64.not_le.mp h255, hwr, hwb, hap, rfl, rfl⟩
+          · cases hs
+        · cases hs
+      · cases hs
+  obtain ⟨dr, dO, br, bO, hk255, hwr, hwb, hap, rfl, rfl⟩ := hout
+  have hk : k < 255 := by rw [← hkk]; simpa [UInt64.lt_iff_toNat_lt] using hk255
+  have r4 : (Contract.args s).getReg 4 = out := by
+    rw [show (Contract.args s).getReg 4 = s.getReg 4 from rfl, hR.reg (by decide), h4]; rfl
+  have r5 : (Contract.args s).getReg 5 = bp := by
+    rw [show (Contract.args s).getReg 5 = s.getReg 5 from rfl, hR.reg (by decide), h5]; rfl
+  obtain ⟨-, hdesc, SB, PB, hrd, hSB, hPB⟩ := pdaFront_sound hR (m := 15)
+    (UInt64.le_iff_toNat_le.mpr (by simp)) hq
+    fun x hx => hcs x (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hx)))
+  have hcl' : ∀ i, i ≤ k → (pdaCall seeds pid b i).Holds cx.crypto ρ := fun i hi => by
+    have := hcs (.call (pdaCall seeds pid b i)) (List.mem_append_left _ (List.mem_append_left _
+      (List.mem_append_right _ (List.mem_map.mpr ⟨i, List.mem_range.mpr (by omega), rfl⟩))))
+    rw [← hcr]; exact this
+  have hdig : ∀ i, i ≤ k →
+      cx.crypto.sha256 (pdaBumpMsg SB PB i) = (pdaCall seeds pid b i).digest ρ := fun i hi => by
+    rw [← bump_msg_bytes hSB hPB b i]; exact (hcl' i hi).1
+  have hon : ∀ j, j < k → cx.crypto.onCurve (cx.crypto.sha256 (pdaBumpMsg SB PB j)) = true := by
+    intro j hj
+    have hc := jcc_eq (hcs _ (List.mem_append_left _ (List.mem_append_right _
+      (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩))))
+    rw [hdig j (by omega)]
+    rcases curve_dec (hcl' j (by omega)) hc with ⟨-, h⟩ | ⟨h, -⟩
+    · exact h
+    · exact absurd h (by decide)
+  have hoff : cx.crypto.onCurve (cx.crypto.sha256 (pdaBumpMsg SB PB k)) = false := by
+    have hc := jcc_eq (hcs _ (List.mem_append_right _ (List.mem_singleton_self _)))
+    rw [hdig k (Nat.le_refl _)]
+    rcases curve_dec (hcl' k (Nat.le_refl _)) hc with ⟨h, -⟩ | ⟨-, h⟩
+    · exact absurd h (by decide)
+    · exact h
+  have hfind := pdaFind_of hon hoff 255 0 (by omega) (by omega)
+  obtain ⟨hdr, hloc, hwrt, hfit⟩ := locate_dispatch hR hwr
+  obtain ⟨hdrb, hlocb, hwrtb, hfitb⟩ := locate_dispatch hR hwb
+  have e1 := writeList_spec cx hdr dO (pdaCall seeds pid b k).digestByte 32 σ2'
+  generalize hτ1 : writeList dr dO (pdaCall seeds pid b k).digestByte 32 σ2' = τ1 at e1
+  obtain ⟨e1r, e1p, e1f, e1u, e1o, e1x, e1i⟩ := e1
+  have hused : τ1.used = σ.used + 1 + pdaUnits.toNat * (k + 1) := e1u
+  have hb' : ((σ.used + 1 + pdaUnits.toNat * (k + 1) : Nat) : Int) ≤ c0 := by
+    have h := hb
+    simp only [St.put, St.write_used] at h
+    rw [hτ1, hused] at h
+    exact h
+  obtain ⟨hpos, -⟩ := hR.tick (by omega)
+  have hcost : ((pdaUnits.toNat * (k + 1) : Nat) : Int) ≤ (Contract.args s).cu.toInt := by
+    show _ ≤ (s.cu - 1).toInt
+    rw [cu_pred hpos, hR.cu]
+    omega
+  obtain ⟨t', hcall, heq, hcu, tm, htm, hwith1, ⟨d1, o1, hl1, hby1⟩, hwith2, ⟨d2, o2, hl2, hby2⟩⟩ :=
+    hsysk _ (Contract.args_cu hpos) hdesc SB PB hrd k _ hfind
+      (by rw [hdig k (Nat.le_refl _)]; exact digest_size ρ _) hcost
+      ⟨_, _, by rw [r4]; exact hloc, hwrt⟩ ⟨_, _, by rw [r5]; exact hlocb, hwrtb⟩
+      (by
+        unfold pdaOutsApart
+        rw [r4, r5, show (Contract.args s).mem = s.mem from rfl, hloc, hlocb]
+        simp only [Bool.or_eq_true, decide_eq_true_eq]
+        exact hap)
+  refine ⟨hpos, t', hcall, ?_⟩
+  have htmcu : tm.cu = t'.cu := by rw [htm]
+  rw [r4, show (Contract.args s).mem = s.mem from rfl, hloc] at hl1
+  cases hl1
+  rw [r4] at hwith1
+  have hmid := Rel.afterWrite (σ' := { τ1 with pc := σ.pc + 1 }) hR hdr hwith1 (fun _ => hloc) e1r e1f rfl
+    (by
+      show tm.cu.toInt = _
+      rw [htmcu, hcu, hused]
+      show (s.cu - 1).toInt - _ = _
+      rw [cu_pred hpos, hR.cu]
+      push_cast
+      omega)
+    (fun r hr j => e1o r hr j) (fun j hj => e1x j hj)
+    (fun _ j hj1 hj2 => by
+      have hj3 : j < dO + 32 := by simpa using hj2
+      have hj' := hby1 (j - dO) (by omega)
+      rw [region_dst _ hdr, show dO + (j - dO) = j by omega] at hj'
+      show _ = ((τ1.cell cx dr j).eval ρ).toUInt8
+      rw [hj', e1i j hj1 hj3, mkBsel0_byte, hdig k (Nat.le_refl _), digest_get! ρ _ (by omega)])
+  have hX : tm = { Contract.args s with cu := tm.cu, mem := tm.mem } := by
+    conv => lhs; rw [htm]
+    rw [htmcu]
+  rw [← hX] at hmid
+  obtain ⟨hdrb', hlocb', -, -⟩ := locate_dispatch hmid hwb
+  rw [r5, hlocb'] at hl2
+  cases hl2
+  rw [r5] at hwith2
+  have e2r := St.write_regs τ1 br bO .b1 (.k (255 - k).toUInt64)
+  have hmid2 := Rel.afterWrite' (σ' := { τ1.write br bO .b1 (.k (255 - k).toUInt64) with pc := σ.pc + 1 })
+    hmid hdrb hwith2 (fun _ => hlocb') e2r (St.write_frames _ _ _ _ _) rfl
+    (by
+      show t'.cu.toInt = _
+      rw [St.write_used, hcu, hused]
+      show (s.cu - 1).toInt - _ = _
+      rw [cu_pred hpos, hR.cu]
+      push_cast
+      omega)
+    (fun r hr j => cell_write_other cx τ1 hr bO .b1 _ j)
+    (fun j hj => by
+      have h1 : (MemWidth.b1.bytes).toNat = 1 := rfl
+      have h1' : (1 : UInt64).toNat = 1 := rfl
+      show (τ1.write br bO .b1 _).cell cx br j = τ1.cell cx br j
+      rw [cell_write_same cx τ1 br hdrb, h1, if_neg (by rw [h1'] at hj; exact hj)])
+    (fun _ j hj1 hj2 => by
+      have h1 : (MemWidth.b1.bytes).toNat = 1 := rfl
+      have hj : j = bO := by simp at hj2; omega
+      subst hj
+      show _ = (((τ1.write br j .b1 _).cell cx br j).eval ρ).toUInt8
+      rw [region_dst _ hdrb] at hby2
+      rw [hby2, cell_write_same cx τ1 br hdrb, h1, if_pos ⟨Nat.le_refl _, by omega⟩, Nat.sub_self,
+        mkBsel0_byte]
+      simp only [E.eval]
+      apply UInt8.toNat_inj.mp
+      simp)
+  have hfin := hmid2.put (d := 0) (by decide) (.k 0)
+  rw [hX] at hfin
+  rw [heq]
+  exact hfin
+
 /-- Pinning registers keeps the relation whenever the conditions it assumed hold, and keeps the
 program counter. -/
 theorem pinArgs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {s : VmState} {oracle : Option Env} :
@@ -3118,12 +3816,16 @@ theorem sysArgs_ok (h : UInt32) : ∀ r ∈ sysArgs h, regOk r = true := by
   · decide
   split
   · decide
+  split
+  · decide
+  split
+  · decide
   · decide
 
 theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx ρ c0 σ s)
     (hs : step cx oracle σ hints = .ok (o, h', conds)) (hb : o.st.used ≤ c0)
-    {sv : SysvarTable} (hsys : SysOkOn cx.keys cx.cfg sv cx.height sys) (hsv : SvRel cx ρ sv)
-    (hcs : ∀ x ∈ conds, x.holds ρ)
+    {sv : SysvarTable} (hsys : SysOkOn cx.keys cx.cfg sv cx.height cx.crypto sys) (hsv : SvRel cx ρ sv)
+    (hcs : ∀ x ∈ conds, x.holds ρ) (hcr : ρ.crypto = cx.crypto)
     {h : UInt32} (hf : cx.code.fetch σ.pc = some (.callSyscall h)) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   have hF := ha.code _ _ hf
@@ -3155,75 +3857,92 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
       rw [Contract.step_syscall hF hpos, invoke_cont hcall]
       rw [hpc] at hrel
       exact hrel
+    have hk' : h ∈ cx.keys := by
+      apply Classical.byContradiction
+      intro hn
+      unfold sysStep at hss
+      rw [if_pos hn] at hss
+      cases hss
     unfold sysStep at hss
-    split at hss
-    · cases hss
-    rename_i hk
-    have hk' : h ∈ cx.keys := by simpa using hk
+    rw [if_neg (not_not_intro hk')] at hss
     have unit : ∀ {x : Except String St} {y : St × List Cond},
         x.map (·, ([] : List Cond)) = .ok y → ∃ z, x = .ok z ∧ y = (z, []) := by
       intro x y hx
       cases x with
       | error _ => cases hx
       | ok z => exact ⟨z, rfl, by simp [Except.map] at hx; exact hx.symm⟩
-    split at hss
-    · rename_i hh
-      subst hh
+    by_cases hh : h = SYS_SOL_MEMCPY
+    · subst hh
+      rw [if_pos rfl] at hss
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
       exact sysCopy_sound hRp hz hb' fun t hc hcost hpre =>
         let ⟨t', h1, h2, h3⟩ := hsys.memcpy hk' t hc hcost
           (fun hn => let ⟨x, y, w⟩ := hpre hn; ⟨x rfl, y, w⟩)
         ⟨t', h1, copyOk_move h2, h3⟩
-    split at hss
-    · rename_i hh
-      subst hh
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_MEMMOVE
+    · subst hh
+      rw [if_pos rfl] at hss
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
       exact sysCopy_sound hRp hz hb' fun t hc hcost hpre =>
         hsys.memmove hk' t hc hcost (fun hn => let ⟨_, y, w⟩ := hpre hn; ⟨y, w⟩)
-    split at hss
-    · rename_i hh
-      subst hh
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_MEMSET
+    · subst hh
+      rw [if_pos rfl] at hss
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
       exact sysSet_sound hRp hz hb' (hsys.memset hk')
-    split at hss
-    · rename_i hh
-      subst hh
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_MEMCMP
+    · subst hh
+      rw [if_pos rfl] at hss
       exact sysCmp_sound hRp hss hb' hcs' (hsys.memcmp hk')
-    split at hss
-    · rename_i hh
-      subst hh
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_LOG
+    · subst hh
+      rw [if_pos rfl] at hss
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
       exact sysLog_sound hRp hz hb' (hsys.log hk')
-    split at hss
-    · rename_i hh
-      subst hh
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_GET_CLOCK_SYSVAR
+    · subst hh
+      rw [if_pos rfl] at hss
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
       exact sysTyped_sound hRp hsv hz hb'
         (hsys.typed _ _ _ _ _ (Or.inl ⟨rfl, rfl, rfl, rfl, rfl⟩) hk')
-    split at hss
-    · rename_i hh
-      subst hh
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_GET_RENT_SYSVAR
+    · subst hh
+      rw [if_pos rfl] at hss
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
       exact sysTyped_sound hRp hsv hz hb'
         (hsys.typed _ _ _ _ _ (Or.inr ⟨rfl, rfl, rfl, rfl, rfl⟩) hk')
-    split at hss
-    · rename_i hh
-      subst hh
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_GET_SYSVAR
+    · subst hh
+      rw [if_pos rfl] at hss
       obtain ⟨z, hz, hy⟩ := unit hss
       cases hy
       exact sysGet_sound hRp hsv hz hb' (hsys.getSysvar hk')
-    split at hss
-    · rename_i hh
-      subst hh
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_GET_STACK_HEIGHT
+    · subst hh
+      rw [if_pos rfl] at hss
       simp only [Except.ok.injEq, Prod.mk.injEq] at hss
       obtain ⟨rfl, rfl⟩ := hss
       exact sysHeight_sound hRp hb' (hsys.stackHeight hk')
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_CREATE_PROGRAM_ADDRESS
+    · subst hh
+      rw [if_pos rfl] at hss
+      exact sysCreate_sound hRp hss hb' hcs' hcr (hsys.create hk')
+    rw [if_neg hh] at hss
     cases hss
 
 /-- One symbolic step is sound: if it succeeds from a related state, its
@@ -3231,8 +3950,8 @@ recorded conditions hold and its charge fits the budget, then the reference
 step lands in a related state (and halts successfully exactly at the
 outermost exit). -/
 theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) {sv : SysvarTable}
-    (hsys : SysOkOn cx.keys cx.cfg sv cx.height sys) (hsv : SvRel cx ρ sv) (hR : Rel cx ρ c0 σ s) (hs : step cx oracle σ hints = .ok (o, h', conds))
-    (hc : ∀ x ∈ conds, x.holds ρ) (hb : o.st.used ≤ c0) :
+    (hsys : SysOkOn cx.keys cx.cfg sv cx.height cx.crypto sys) (hsv : SvRel cx ρ sv) (hR : Rel cx ρ c0 σ s) (hs : step cx oracle σ hints = .ok (o, h', conds))
+    (hc : ∀ x ∈ conds, x.holds ρ) (hcr : ρ.crypto = cx.crypto) (hb : o.st.used ≤ c0) :
     Res cx ρ c0 o (stepInsn p sys s) := by
   cases hf : cx.code.fetch σ.pc with
   | none =>
@@ -3256,7 +3975,7 @@ theorem step_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) {sv : SysvarTable}
     | jcc32Imm => exact step_jcc32Imm ha hv hR hs hb hc hf
     | jcc32Reg => exact step_jcc32Reg ha hv hR hs hb hc hf
     | callImm => exact step_callImm ha hv hR hs hb hf
-    | callSyscall => exact step_callSyscall ha hv hR hs hb hsys hsv hc hf
+    | callSyscall => exact step_callSyscall ha hv hR hs hb hsys hsv hc hcr hf
     | callReg => exact step_callReg ha hv hR hs hb hc hf
     | exit => exact step_exit ha hv hR hs hb hf
 
@@ -3288,8 +4007,8 @@ machine reaches a state related to the run's result, at the stopping PC or
 by halting successfully at the outermost exit. -/
 theorem run_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env} {c0 : Int}
     {oracle : Option Env} {stop : Nat → Bool} {budget : Nat}
-    {sv : SysvarTable} (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOkOn cx.keys cx.cfg sv cx.height sys)
-    (hsv : SvRel cx ρ sv) (hbud : (budget : Int) ≤ c0) :
+    {sv : SysvarTable} (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOkOn cx.keys cx.cfg sv cx.height cx.crypto sys)
+    (hsv : SvRel cx ρ sv) (hcr : ρ.crypto = cx.crypto) (hbud : (budget : Int) ≤ c0) :
     ∀ (n : Nat) (σ : St) (s : VmState) (hints : List Bool) (acc : List Cond) (o : Out)
       (h' : List Bool) (conds : List Cond),
       Rel cx ρ c0 σ s → run cx oracle stop budget n σ hints acc = .ok (o, h', conds) →
@@ -3319,7 +4038,7 @@ theorem run_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : 
           · rename_i hu
             cases h
             have hres := step_sound ha hv hsys hsv hR hst
-              (fun x hx => hc x (List.mem_append_left _ hx)) (by simp only [Out.st]; omega)
+              (fun x hx => hc x (List.mem_append_left _ hx)) hcr (by simp only [Out.st]; omega)
             cases hstep : stepInsn p sys s with
             | cont s1 => rw [hstep] at hres; exact hres.elim
             | halt code s1 =>
@@ -3334,7 +4053,7 @@ theorem run_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : 
           · rename_i hu
             have hc1 : ∀ x ∈ c1, x.holds ρ := fun x hx =>
               hc x (run_acc _ _ _ _ _ _ _ h x (List.mem_append_left _ hx))
-            have hres := step_sound ha hv hsys hsv hR hst hc1 (by simp only [Out.st]; omega)
+            have hres := step_sound ha hv hsys hsv hR hst hc1 hcr (by simp only [Out.st]; omega)
             cases hstep : stepInsn p sys s with
             | halt code s1 => rw [hstep] at hres; cases code <;> exact hres.elim
             | cont s1 =>
@@ -3425,11 +4144,12 @@ theorem hostAligned_of_locate {c : SyscallCfg} {m : GuestMem} {a len : UInt64} {
 /-- trjitt's built-in handler continues on every copy, fill, comparison and log the executor
 accepts, for every set of keys. -/
 theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAligned = true) :
-    SysOkOn keys c.vm c.sysvars c.stackHeight (solanaBuiltinSyscallHandler c) := by
+    SysOkOn keys c.vm c.sysvars c.stackHeight c.crypto (solanaBuiltinSyscallHandler c) := by
   refine ⟨fun _ t hc hcost hpre => ?_, fun _ t hc hcost hpre => ?_, fun _ t hc hcost hpre => ?_,
     fun _ t hc hcost hz h1 h2 h4 => ?_, fun _ t hc hcost hpre => ?_,
     fun key id size n cost hk _ t hc hcost hout hloc b hfind hsize => ?_,
-    fun _ t hc hcost hout hdst buf o hres hov b hfind => ?_, fun _ t hc hcost => ?_⟩
+    fun _ t hc hcost hout hdst buf o hres hov b hfind => ?_, fun _ t hc hcost => ?_,
+    fun _ t hc hcost hdesc seeds pid hrd hsz => ?_⟩
   · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
     have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t = .cont t' := by
@@ -3687,11 +4407,52 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     refine ⟨s1.setReg 0 c.stackHeight.toUInt64, by rw [e, hs1], ?_, ?_⟩
     · rw [e1]; rfl
     · simpa [VmState.setReg] using e3
+  · -- sol_create_program_address
+    have e : solanaBuiltinSyscallHandler c SYS_SOL_CREATE_PROGRAM_ADDRESS t =
+        handlePdaSyscall c SYS_SOL_CREATE_PROGRAM_ADDRESS t := rfl
+    have hin : pdaInputs c t 16 = some (seeds, pid) := by
+      unfold pdaInputs
+      rw [if_neg ?_]
+      · exact hrd
+      by_cases hz : t.getReg 2 = 0
+      · simp [hz]
+      · obtain ⟨d, off, hl, hd, hal8⟩ := hdesc hz
+        simp [hostAligned_of_locate hl hd hal8]
+    obtain ⟨s1, hs1⟩ := consume_isSome (c := pdaUnits) hc hcost
+    obtain ⟨e1, -, e3⟩ := Contract.consume_some hs1
+    have hm : s1.mem = t.mem := by rw [e1]
+    have hh : handlePdaSyscall c SYS_SOL_CREATE_PROGRAM_ADDRESS t =
+        if c.crypto.onCurve (c.crypto.sha256 (seeds ++ pid ++ pdaMarker)) then
+          sysvarWrite c s1 (t.getReg 4) ByteArray.empty 1
+        else sysvarWrite c s1 (t.getReg 4) (c.crypto.sha256 (seeds ++ pid ++ pdaMarker)) 0 := by
+      unfold handlePdaSyscall
+      simp only [beq_self_eq_true, ite_true, hin, hs1]
+    refine ⟨fun hon => ⟨{ s1 with mem := s1.mem }.setReg 0 1,
+      by rw [e, hh, if_pos hon]; unfold sysvarWrite; rfl,
+      ⟨by rw [e1]; rfl, e3, fun h => absurd rfl h⟩, Contract.within_result trivial 1 hs1⟩,
+      fun hoff hdst => ?_⟩
+    obtain ⟨d, off, hl, hw⟩ := hdst
+    obtain ⟨m', hb⟩ := blit_some hl hw (c.crypto.sha256 (seeds ++ pid ++ pdaMarker)) 0
+    have hwr : writeGuestSlice c.vm t.mem (t.getReg 4)
+        (c.crypto.sha256 (seeds ++ pid ++ pdaMarker)) = some m' := by
+      unfold writeGuestSlice
+      rw [if_neg (by rw [hsz]; decide), if_neg (by rw [hsz]; decide), hsz]
+      exact hb
+    have hcont : solanaBuiltinSyscallHandler c SYS_SOL_CREATE_PROGRAM_ADDRESS t =
+        .cont ({ s1 with mem := m' }.setReg 0 0) := by
+      rw [e, hh, if_neg (by rw [hoff]; decide)]
+      unfold sysvarWrite
+      rw [hm, hwr]
+    have hrw := (write_rewrites hwr).1
+    rw [hsz] at hrw
+    refine ⟨_, hcont, ⟨by rw [e1]; rfl, e3, fun hn => ?_⟩, Contract.within_write hs1 hrw⟩
+    obtain ⟨d', off', hl', hby⟩ := (write_rewrites hwr).2 hn
+    exact ⟨d', off', hl', fun j hj => by simpa [VmState.setReg] using hby j hj⟩
 
 /-- trjitt's built-in handler meets every rule the executor has, serving its configuration's
 sysvar table, for a program not of the deprecated loader. -/
 theorem sys_ok_builtin (c : SyscallCfg) (hal : c.checkAligned = true) :
-    SysOk c.vm c.sysvars c.stackHeight (solanaBuiltinSyscallHandler c) :=
+    SysOk c.vm c.sysvars c.stackHeight c.crypto (solanaBuiltinSyscallHandler c) :=
   sys_ok_builtin_on allKeys c hal
 
 #trjitt_verify_axioms step_sound

@@ -83,7 +83,8 @@ def Out.after (p : VerifiedProgram) (sys : SyscallHandler) (o : Out) (fuel : Nat
 /-- A successful segment is sound, as `run_sound`. -/
 theorem segRun_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env} {c0 : Int}
     {stop : Nat → Bool} {budget n : Nat} {sv : SysvarTable} (ha : Agrees cx p) (hv : ρ.ver = cx.ver)
-    (hsys : SysOkOn cx.keys cx.cfg sv cx.height sys) (hsv : SvRel cx ρ sv) (hbud : (budget : Int) ≤ c0)
+    (hsys : SysOkOn cx.keys cx.cfg sv cx.height cx.crypto sys) (hsv : SvRel cx ρ sv)
+    (hcr : ρ.crypto = cx.crypto) (hbud : (budget : Int) ≤ c0)
     {σ : St} {s : VmState} {hints h' : List Bool} {o : Out} {conds : List Cond}
     (hR : Rel cx ρ c0 σ s) (h : segRun cx stop budget n σ hints = .ok (o, h', conds))
     (hc : ∀ x ∈ conds, x.holds ρ) :
@@ -100,7 +101,7 @@ theorem segRun_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ
       split at h
       · rename_i hu
         cases h
-        have hres := step_sound ha hv hsys hsv hR hst hc (by simp only [Out.st]; omega)
+        have hres := step_sound ha hv hsys hsv hR hst hc hcr (by simp only [Out.st]; omega)
         cases hstep : stepInsn p sys s with
         | cont s1 => rw [hstep] at hres; exact hres.elim
         | halt code s1 =>
@@ -114,12 +115,12 @@ theorem segRun_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {ρ
       split at h
       · rename_i hu
         have hc1 : ∀ x ∈ c1, x.holds ρ := fun x hx => hc x (run_acc _ _ _ _ _ _ _ h x hx)
-        have hres := step_sound ha hv hsys hsv hR hst hc1 (by simp only [Out.st]; omega)
+        have hres := step_sound ha hv hsys hsv hR hst hc1 hcr (by simp only [Out.st]; omega)
         cases hstep : stepInsn p sys s with
         | halt code s1 => rw [hstep] at hres; cases code <;> exact hres.elim
         | cont s1 =>
           rw [hstep] at hres
-          obtain ⟨s', hR', k, hk⟩ := run_sound ha hv hsys hsv hbud n t s1 h1 c1 o h' conds hres h hc
+          obtain ⟨s', hR', k, hk⟩ := run_sound ha hv hsys hsv hcr hbud n t s1 h1 c1 o h' conds hres h hc
           refine ⟨s', hR', k + 1, fun fuel => ?_⟩
           rw [show k + 1 + fuel = (k + fuel) + 1 by omega, runFuel, hstep]
           dsimp only
@@ -200,7 +201,8 @@ def linkVals (ρ : Env) (σ : St) : List UInt64 :=
   logVals ρ σ.stack ++ logVals ρ σ.heap ++ logVals ρ σ.input ++ extVals ρ σ.ext
 
 /-- The entry state of the next instance: `σ` with every value the receiver does not know
-replaced by its link word, numbered from `b` in the order of `linkVals`. -/
+replaced by its link word, numbered from `b` in the order of `linkVals`; the instance's calls take
+their result words after the link words (`St.nvar`). -/
 def absSt (b : Nat) (σ : St) : St :=
   let nf := 5 * σ.frames.size
   let bs := b + 11 + nf
@@ -208,6 +210,7 @@ def absSt (b : Nat) (σ : St) : St :=
   let bi := bh + σ.heap.length
   let be := bi + σ.input.length
   { σ with
+    nvar := be + σ.ext.length
     regs := (List.range 11).toArray.map fun i => absAt (b + i) (σ.regs[i]!)
     frames := (List.range σ.frames.size).toArray.map fun f =>
       let fr := σ.frames[f]!
@@ -395,27 +398,27 @@ instance's final state.
 
 Who discharges the hypotheses: `ha` (`Agrees`) and `hsys` as for `run_sound`; `hok`'s runs are
 computations (the receiver expands the plan), its conditions and `hl`'s link values the lanes'
-circuits and links; `hv`, `hsv` the environments' construction; `hR` the entry relation
+circuits and links; `hv`, `hsv` and each environment's `crypto` (`cx.crypto`) the environments' construction; `hR` the entry relation
 (`run_entry_rel` for the runtime's entry machine). -/
 theorem plan_sound {cx : Ctx} {p : VerifiedProgram} {sys : SyscallHandler} {c0 : Int} {budget : Nat}
-    {sv : SysvarTable} (ha : Agrees cx p) (hsys : SysOkOn cx.keys cx.cfg sv cx.height sys)
+    {sv : SysvarTable} (ha : Agrees cx p) (hsys : SysOkOn cx.keys cx.cfg sv cx.height cx.crypto sys)
     (hbud : (budget : Int) ≤ c0) :
     ∀ (rest : List Inst) (I : Inst) (s : VmState), Linked cx (I :: rest) →
-      (∀ J ∈ I :: rest, J.Ok cx budget ∧ J.ρ.ver = cx.ver ∧ SvRel cx J.ρ sv) →
+      (∀ J ∈ I :: rest, J.Ok cx budget ∧ J.ρ.ver = cx.ver ∧ SvRel cx J.ρ sv ∧ J.ρ.crypto = cx.crypto) →
       Rel cx I.ρ c0 I.σ s →
       ∃ s', Rel cx ((I :: rest).getLast (List.cons_ne_nil _ _)).ρ c0
           ((I :: rest).getLast (List.cons_ne_nil _ _)).out.st s' ∧
         ∃ k, ∀ fuel, runFuel p sys (k + fuel) s = .halt .ok s'
   | [], I, s, hl, hj, hR => by
     obtain ⟨t, ht⟩ := hl
-    obtain ⟨⟨⟨h', hrun⟩, hc⟩, hv, hsv⟩ := hj I (List.mem_singleton_self _)
-    obtain ⟨s', hR', k, hk⟩ := segRun_sound ha hv hsys hsv hbud hR hrun hc
+    obtain ⟨⟨⟨h', hrun⟩, hc⟩, hv, hsv, hcr⟩ := hj I (List.mem_singleton_self _)
+    obtain ⟨s', hR', k, hk⟩ := segRun_sound ha hv hsys hsv hcr hbud hR hrun hc
     refine ⟨s', hR', k, fun fuel => ?_⟩
     rw [hk fuel, ht]; rfl
   | J :: rest, I, s, hl, hj, hR => by
     obtain ⟨⟨t, ht, hsame⟩, hl'⟩ := hl
-    obtain ⟨⟨⟨h', hrun⟩, hc⟩, hv, hsv⟩ := hj I (List.mem_cons_self ..)
-    obtain ⟨s1, hR1, k1, hk1⟩ := segRun_sound ha hv hsys hsv hbud hR hrun hc
+    obtain ⟨⟨⟨h', hrun⟩, hc⟩, hv, hsv, hcr⟩ := hj I (List.mem_cons_self ..)
+    obtain ⟨s1, hR1, k1, hk1⟩ := segRun_sound ha hv hsys hsv hcr hbud hR hrun hc
     rw [ht] at hR1
     obtain ⟨s', hR', k2, hk2⟩ := plan_sound ha hsys hbud rest J s1 hl'
       (fun K hK => hj K (List.mem_cons_of_mem _ hK)) (hR1.transfer hsame)

@@ -54,6 +54,8 @@ structure Env where
   ver : Version
   input : ByteArray
   vars : List UInt64 := []
+  /-- The hash and curve decision the run's derivations compute (`Cond.call`). -/
+  crypto : Crypto := {}
 
 def window (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) : ByteArray :=
   ⟨#[b0, b1, b2, b3, b4, b5, b6, b7]⟩
@@ -285,7 +287,8 @@ def SvShape.byte (sh : SvShape) (j : Nat) : E := .bsel (j % 8) (.var (sh.base + 
 /-- The syscalls the executor has rules for. -/
 def allKeys : List UInt32 :=
   [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG,
-    SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR, SYS_SOL_GET_STACK_HEIGHT]
+    SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR, SYS_SOL_GET_STACK_HEIGHT,
+    SYS_SOL_CREATE_PROGRAM_ADDRESS]
 
 /-- Everything fixed for a run: the program fragment, region shapes, the
 known input bytes the precondition fixes, known read-only bytes, and the
@@ -310,6 +313,10 @@ structure Ctx where
   the caller's depth plus one for a cross-program invocation. A run's place in the call tree, as
   its region shapes are. -/
   height : Nat := 1
+  /-- The hash and curve decision the derivation syscalls compute. The executor never computes
+  them for a path (a derivation is a call record, `Call`); it uses them only to take the values a
+  run with an oracle takes, and `Call.Holds` states the records' meaning with them. -/
+  crypto : Crypto := {}
 
 /-- The context's sysvar whose id is `id`. -/
 def Ctx.sysvar (cx : Ctx) (id : ByteArray) : Option SvShape := cx.sysvars.find? (·.id = id)
@@ -322,6 +329,36 @@ structure Frame where
   r10 : E
   ret : Nat
   deriving Repr, DecidableEq, Inhabited
+
+/-- A call a path keeps instead of computing (`sol_create_program_address`,
+`sol_try_find_program_address`): the SHA-256 of the message whose bytes are the low bytes of
+`msg`'s values, and the Ed25519 curve decision on the digest. Its results are values of the run,
+words of `Env.vars` from `out`: the digest's little-endian words `out .. out + 3`
+(`Call.digestByte`) and the decision `out + 4`, 1 for a curve point and 0 otherwise (`Call.curve`).
+What a receiver checks of a record is `Call.Holds`, the proofs of a hash and a curve coprocessor. -/
+structure Call where
+  msg : List E
+  out : Nat
+  deriving Repr, DecidableEq, Inhabited
+
+/-- Byte `j` of a call's digest. -/
+def Call.digestByte (c : Call) (j : Nat) : E := .bsel (j % 8) (.var (c.out + j / 8))
+
+/-- A call's curve decision. -/
+def Call.curve (c : Call) : E := .var (c.out + 4)
+
+/-- The message a call hashes, under `ρ`. -/
+def Call.msgBytes (ρ : Env) (c : Call) : ByteArray := ⟨(c.msg.map fun e => (e.eval ρ).toUInt8).toArray⟩
+
+/-- The digest a call returns, under `ρ`. -/
+def Call.digest (ρ : Env) (c : Call) : ByteArray :=
+  ⟨((List.range 32).map fun j => ((c.digestByte j).eval ρ).toUInt8).toArray⟩
+
+/-- **What a call record means**: its digest is the hash of its message and its decision word says
+whether the digest is a curve point. The proofs of the hash and curve coprocessors give this. -/
+def Call.Holds (cr : Crypto) (ρ : Env) (c : Call) : Prop :=
+  cr.sha256 (c.msgBytes ρ) = c.digest ρ ∧
+    c.curve.eval ρ = (if cr.onCurve (c.digest ρ) then 1 else 0)
 
 structure St where
   pc : Nat
@@ -338,11 +375,15 @@ structure St where
   guesses : List UInt64 := []
   /-- The values taken for such addresses, newest first. -/
   guessed : List UInt64 := []
+  /-- The first variable of `Env.vars` no call has taken (`Ctx.varFloor` bounds it below). -/
+  nvar : Nat := 0
   deriving Repr, DecidableEq, Inhabited
 
-/-- Conditions assumed by the run. -/
+/-- Conditions assumed by the run: a branch direction, or a call the path keeps (`Call`), which
+holds when its record is the call's under the run's functions (`Env.crypto`). -/
 inductive Cond where
   | jcc (w32 : Bool) (c : JmpCond) (a b : E) (taken : Bool)
+  | call (c : Call)
   deriving Repr, DecidableEq
 
 def evalJcc (w32 : Bool) (c : JmpCond) (a b : UInt64) : Bool :=
@@ -350,6 +391,7 @@ def evalJcc (w32 : Bool) (c : JmpCond) (a b : UInt64) : Bool :=
 
 def Cond.holds (ρ : Env) : Cond → Prop
   | .jcc w32 c a b t => evalJcc w32 c (a.eval ρ) (b.eval ρ) = t
+  | .call c => c.Holds ρ.crypto ρ
 
 /-- Where further input region `i` starts in the input space. -/
 def Ctx.extBase (cx : Ctx) (i : Nat) : Nat :=
@@ -684,6 +726,137 @@ def sysGet (cx : Ctx) (σ σ1 : St) : Except String St :=
 def sysHeight (cx : Ctx) (σ1 : St) : St :=
   { σ1 with used := σ1.used + 100 }.put 0 (.k cx.height.toUInt64)
 
+/-- The value of an address register: its constant, or else the next of `σ.guesses` (or, with
+no guess left, the oracle's value), which the path then assumes: the condition `e == value`
+is recorded as a branch direction is, and the value is logged in `guessed`. The new guess
+lists come back with the value. -/
+def addrOf (oracle : Option Env) (σ : St) (e : E) :
+    Except String (UInt64 × (List UInt64 × List UInt64) × List Cond) :=
+  match e with
+  | .k v => .ok (v, (σ.guesses, σ.guessed), [])
+  | _ =>
+    match σ.guesses with
+    | g :: rest => .ok (g, (rest, g :: σ.guessed), [.jcc false .eq e (.k g) true])
+    | [] =>
+      match oracle with
+      | some ρ => .ok (e.eval ρ, ([], e.eval ρ :: σ.guessed), [.jcc false .eq e (.k (e.eval ρ)) true])
+      | none => .error s!"symbolic address at {σ.pc}"
+
+/-- The first variable after every sysvar's words: a call's results are taken from here on, so they
+never share a word with a sysvar. -/
+def Ctx.varFloor (cx : Ctx) : Nat :=
+  cx.sysvars.foldl (fun m sh => max m (sh.base + (sh.size + 7) / 8)) 0
+
+/-- The marker every derivation hashes last, as constants. -/
+def markerE : List E := pdaMarker.data.toList.map fun b => .k b.toUInt64
+
+/-- The cells of a seed of `l` bytes at `p`, read where the runtime reads it. -/
+def seedBytes (cx : Ctx) (σ : St) (p l : UInt64) : Except String (List E) :=
+  if l = 0 then .ok []
+  else
+    match readRegion cx p l with
+    | none => .error "seed fault"
+    | some (sr, so) => symBytes cx σ sr so l.toNat
+
+/-- The seeds of a derivation: `k` descriptors from descriptor `i` of the array at offset `o` of
+region `r`, each `(vaddr, len)` word a constant or a value the path takes (`addrOf`), each seed at
+most 32 bytes and read where the runtime reads it; their bytes are appended to `acc` and the
+conditions the taken values assume to `cs`. -/
+def pdaSeeds (cx : Ctx) (oracle : Option Env) (r : Rgn) (o : Nat) :
+    Nat → Nat → St → List E → List Cond → Except String (St × List E × List Cond)
+  | 0, _, σ, acc, cs => .ok (σ, acc, cs)
+  | k + 1, i, σ, acc, cs => do
+    let pe ← σ.load cx r (o + 16 * i) .b8
+    let le ← σ.load cx r (o + 16 * i + 8) .b8
+    let (p, gs1, c1) ← addrOf oracle σ pe
+    let σa := { σ with guesses := gs1.1, guessed := gs1.2 }
+    let (l, gs2, c2) ← addrOf oracle σa le
+    let σb := { σa with guesses := gs2.1, guessed := gs2.2 }
+    if 32 < l then throw "seed longer than 32 bytes"
+    let bytes ← seedBytes cx σb p l
+    pdaSeeds cx oracle r o k (i + 1) σb (acc ++ bytes) (cs ++ c1 ++ c2)
+
+/-- The `n` seed descriptors at `sp`, on the stack or heap and 8-aligned, and their seeds. -/
+def pdaDescs (cx : Ctx) (oracle : Option Env) (σ : St) (sp n : UInt64) :
+    Except String (St × List E × List Cond) :=
+  if n = 0 then .ok (σ, [], [])
+  else
+    match readRegion cx sp (n * 16), writeRegion cx sp (n * 16) with
+    | some (r, o), some (r', o') =>
+      if r = r' ∧ o = o' ∧ (r = .stack ∨ r = .heap) ∧ o % 8 = 0 then
+        pdaSeeds cx oracle r o n.toNat 0 σ [] []
+      else .error "seed descriptors placement"
+    | _, _ => .error "seed descriptors fault"
+
+/-- The message of a candidate: the seeds, the bump `255 - i` when there is one, the program id
+and the marker (Svm `derivePda`). -/
+def pdaMsg (seeds pid : List E) (bump : Option Nat) : List E :=
+  seeds ++ (match bump with | some i => [.k (255 - i).toUInt64] | none => []) ++ pid ++ markerE
+
+/-- The call of the search's candidate `i` (bump `255 - i`), its results from variable `b + 5 i`. -/
+def pdaCall (seeds pid : List E) (b i : Nat) : Call := ⟨pdaMsg seeds pid (some i), b + 5 * i⟩
+
+/-- The candidate a run with the environment `ρ` takes: the first of the 255 whose digest is not
+a curve point, or 255. -/
+def pdaFirst (cr : Crypto) (ρ : Env) (seeds pid : List E) : Nat :=
+  ((List.range 255).find? fun i =>
+    !cr.onCurve (cr.sha256 ((pdaCall seeds pid 0 i).msgBytes ρ))).getD 255
+
+/-- `sol_create_program_address` (`find = false`) and `sol_try_find_program_address` at constant
+addresses and seed count: the seed descriptors on the stack or heap, 8-aligned. The derivation is
+kept as call records (`Cond.call`; the search's candidates 255, 254, …, `255 - k`, one call each, `k`
+the value the path takes), whose results are fresh variables from `max nvar varFloor`; the path assumes
+the decisions the runtime's branch takes (each candidate before the last a curve point, the last
+not), writes the last digest at `r4` (and the bump at `r5`), and sets `r0` to 0, or to 1 for a
+created address that is a curve point. Units: `pdaUnits` a candidate. `pdaFront` reads the registers, the seeds and the program id;
+`sysCreate` and `sysFind` are the two rules. -/
+def pdaFront (cx : Ctx) (oracle : Option Env) (σ : St) (maxSeeds : UInt64) :
+    Except String (St × List E × List E × List Cond) := do
+  let .k sp := σ.reg 1 | throw "symbolic seeds address"
+  let .k n := σ.reg 2 | throw "symbolic seed count"
+  let .k pp := σ.reg 3 | throw "symbolic program id address"
+  if maxSeeds < n then throw "too many seeds"
+  let (σs, seeds, cs) ← pdaDescs cx oracle σ sp n
+  let some (pr, po) := readRegion cx pp 32 | throw "program id fault"
+  let pid ← symBytes cx σs pr po 32
+  return (σs, seeds, pid, cs)
+
+def sysCreate (cx : Ctx) (oracle : Option Env) (σ σ1 : St) : Except String (St × List Cond) := do
+  let .k out := σ.reg 4 | throw "symbolic address destination"
+  let (σs, seeds, pid, cs) ← pdaFront cx oracle σ 16
+  let b := max σ.nvar cx.varFloor
+  let c : Call := ⟨pdaMsg seeds pid none, b⟩
+  let (v, gs, gd) ← guessOf oracle σs fun ρ =>
+    if cx.crypto.onCurve (cx.crypto.sha256 (c.msgBytes ρ)) then 1 else 0
+  let σ2 := { σ1 with
+    used := σ1.used + pdaUnits.toNat, guesses := gs, guessed := gd, nvar := b + 5 }
+  let cs' := cs ++ [.call c, .jcc false .eq c.curve (.k v) true]
+  if v = 1 then return (σ2.put 0 (.k 1), cs')
+  else if v = 0 then
+    let some (dr, dO) := writeRegion cx out 32 | throw "address destination fault"
+    return ((writeList dr dO c.digestByte 32 σ2).put 0 (.k 0), cs')
+  else throw "curve decision"
+
+def sysFind (cx : Ctx) (oracle : Option Env) (σ σ1 : St) : Except String (St × List Cond) := do
+  let .k out := σ.reg 4 | throw "symbolic address destination"
+  let .k bp := σ.reg 5 | throw "symbolic bump destination"
+  let (σs, seeds, pid, cs) ← pdaFront cx oracle σ 15
+  let b := max σ.nvar cx.varFloor
+  let (kv, gs, gd) ← guessOf oracle σs fun ρ => (pdaFirst cx.crypto ρ seeds pid).toUInt64
+  if 255 ≤ kv then throw "no bump"
+  let k := kv.toNat
+  let some (dr, dO) := writeRegion cx out 32 | throw "address destination fault"
+  let some (br, bO) := writeRegion cx bp 1 | throw "bump destination fault"
+  unless bO + 1 ≤ dO ∨ dO + 32 ≤ bO do throw "bump and address overlap"
+  let σ2 := { σ1 with
+    used := σ1.used + pdaUnits.toNat * (k + 1), guesses := gs, guessed := gd,
+    nvar := b + 5 * (k + 1) }
+  let cs' := cs ++ (List.range (k + 1)).map (fun i => .call (pdaCall seeds pid b i)) ++
+    (List.range k).map (fun i => .jcc false .eq (pdaCall seeds pid b i).curve (.k 1) true) ++
+    [.jcc false .eq (pdaCall seeds pid b k).curve (.k 0) true]
+  return (((writeList dr dO (pdaCall seeds pid b k).digestByte 32 σ2).write br bO .b1
+    (.k (255 - k).toUInt64)).put 0 (.k 0), cs')
+
 /-- One syscall: the rule of its key, when the context lists the key. -/
 def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
     Except String (St × List Cond) :=
@@ -697,6 +870,7 @@ def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
   else if h = SYS_SOL_GET_RENT_SYSVAR then (sysTyped cx σ σ1 SYSVAR_RENT_ID 17 24 124).map (·, [])
   else if h = SYS_SOL_GET_SYSVAR then (sysGet cx σ σ1).map (·, [])
   else if h = SYS_SOL_GET_STACK_HEIGHT then .ok (sysHeight cx σ1, [])
+  else if h = SYS_SOL_CREATE_PROGRAM_ADDRESS then sysCreate cx oracle σ σ1
   else .error s!"unsupported syscall {h}"
 
 inductive Out where
@@ -717,22 +891,6 @@ def aluC (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : E) : Except String
     if !imm && (op == .div || op == .mod) then .ok (.alu w32 imm op a b, [.jcc w32 .ne b (.k 0) true])
     else do return (← mkAlu ver w32 imm op a b, [])
 
-/-- The value of an address register: its constant, or else the next of `σ.guesses` (or, with
-no guess left, the oracle's value), which the path then assumes: the condition `e == value`
-is recorded as a branch direction is, and the value is logged in `guessed`. The new guess
-lists come back with the value. -/
-def addrOf (oracle : Option Env) (σ : St) (e : E) :
-    Except String (UInt64 × (List UInt64 × List UInt64) × List Cond) :=
-  match e with
-  | .k v => .ok (v, (σ.guesses, σ.guessed), [])
-  | _ =>
-    match σ.guesses with
-    | g :: rest => .ok (g, (rest, g :: σ.guessed), [.jcc false .eq e (.k g) true])
-    | [] =>
-      match oracle with
-      | some ρ => .ok (e.eval ρ, ([], e.eval ρ :: σ.guessed), [.jcc false .eq e (.k (e.eval ρ)) true])
-      | none => .error s!"symbolic address at {σ.pc}"
-
 /-- The registers a syscall reads as addresses or lengths: the slices it reads and writes. -/
 def sysArgs (h : UInt32) : List Reg :=
   if h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE then [1, 2, 3]
@@ -741,6 +899,8 @@ def sysArgs (h : UInt32) : List Reg :=
   else if h = SYS_SOL_LOG then [1, 2]
   else if h = SYS_SOL_GET_CLOCK_SYSVAR ∨ h = SYS_SOL_GET_RENT_SYSVAR then [1]
   else if h = SYS_SOL_GET_SYSVAR then [1, 2, 3, 4]
+  else if h = SYS_SOL_CREATE_PROGRAM_ADDRESS then [1, 2, 3, 4]
+  else if h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then [1, 2, 3, 4, 5]
   else []
 
 /-- Registers `rs` as constants: each that is not one takes a value the path assumes, as a load's

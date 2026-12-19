@@ -967,7 +967,7 @@ def handleSysvarSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepOu
   else handlePdaSyscall c hash st
 
 /-- Overflow-safe sum of `rem` `(ptr, len)` 16-byte slice lengths for `sol_log_data`. -/
-private def logDataSumLengths (descs : ByteArray) (dOff : Nat) : Nat → Nat → UInt64 → Option UInt64
+def logDataSumLengths (descs : ByteArray) (dOff : Nat) : Nat → Nat → UInt64 → Option UInt64
   | 0, _, acc => some acc
   | k + 1, idx, acc =>
     let slen := Sbpf.readU64LE descs (dOff + idx * 16 + 8)
@@ -975,7 +975,7 @@ private def logDataSumLengths (descs : ByteArray) (dOff : Nat) : Nat → Nat →
     else logDataSumLengths descs dOff k (idx + 1) (acc + slen)
 
 /-- Validate every non-empty slice descriptor `[sptr, sptr + slen)` for `sol_log_data`. -/
-private def logDataValidateSlices (cfg : AgaveConfig) (m : GuestMem) (descs : ByteArray) (dOff : Nat) :
+def logDataValidateSlices (cfg : AgaveConfig) (m : GuestMem) (descs : ByteArray) (dOff : Nat) :
     Nat → Nat → Bool
   | 0, _ => true
   | k + 1, idx =>

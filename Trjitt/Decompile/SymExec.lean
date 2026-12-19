@@ -288,7 +288,8 @@ def SvShape.byte (sh : SvShape) (j : Nat) : E := .bsel (j % 8) (.var (sh.base + 
 def allKeys : List UInt32 :=
   [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG,
     SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR, SYS_SOL_GET_STACK_HEIGHT,
-    SYS_SOL_CREATE_PROGRAM_ADDRESS, SYS_SOL_TRY_FIND_PROGRAM_ADDRESS]
+    SYS_SOL_CREATE_PROGRAM_ADDRESS, SYS_SOL_TRY_FIND_PROGRAM_ADDRESS, SYS_SOL_LOG_PUBKEY,
+    SYS_SOL_LOG_DATA]
 
 /-- Everything fixed for a run: the program fragment, region shapes, the
 known input bytes the precondition fixes, known read-only bytes, and the
@@ -785,20 +786,24 @@ def fixedHost (a : UInt64) : Rgn → Nat → Option Nat
   | .rodata, _ => some (a &&& 0xffffffff).toNat
   | _, _ => none
 
-/-- The `n` seed descriptors at `sp`, read where the runtime reads them, on the stack, the heap
-or the read-only image at a host address that is a multiple of 8, and their seeds. -/
+/-- An array of `n` slice descriptors at `sp` (`sol_create_program_address`,
+`sol_try_find_program_address`, `sol_log_data`), read where the runtime reads it: its region and
+offset, on the stack, the heap or the read-only image at a host offset that is a multiple of 8. -/
+def descArray (cx : Ctx) (sp n : UInt64) : Except String (Rgn × Nat) :=
+  match readRegion cx sp (n * 16) with
+  | some (r, o) =>
+    match fixedHost sp r o with
+    | some h => if h % 8 = 0 then .ok (r, o) else .error "descriptors alignment"
+    | none => .error "descriptors in an input region"
+  | none => .error "descriptors fault"
+
+/-- The `n` seed descriptors at `sp` (`descArray`) and their seeds. -/
 def pdaDescs (cx : Ctx) (oracle : Option Env) (σ : St) (sp n : UInt64) :
     Except String (St × List E × List Cond) :=
   if n = 0 then .ok (σ, [], [])
-  else
-    match readRegion cx sp (n * 16) with
-    | some (r, o) =>
-      match fixedHost sp r o with
-      | some h =>
-        if h % 8 = 0 then pdaSeeds cx oracle r o n.toNat 0 σ [] []
-        else .error "seed descriptors alignment"
-      | none => .error "seed descriptors in an input region"
-    | none => .error "seed descriptors fault"
+  else do
+    let (r, o) ← descArray cx sp n
+    pdaSeeds cx oracle r o n.toNat 0 σ [] []
 
 /-- The message of a candidate: the seeds, the bump `255 - i` when there is one, the program id
 and the marker (Svm `derivePda`). -/
@@ -870,6 +875,51 @@ def sysFind (cx : Ctx) (oracle : Option Env) (σ σ1 : St) : Except String (St �
   return (((writeList dr dO (pdaCall seeds pid b k).digestByte 32 σ2).write br bO .b1
     (.k (255 - k).toUInt64)).put 0 (.k 0), cs')
 
+/-- `sol_log_pubkey` at a constant address: the 32 bytes there readable, 100 units, `r0 = 0`. The
+bytes are not read: a log changes nothing in the machine. -/
+def sysLogPubkey (cx : Ctx) (σ σ1 : St) : Except String St := do
+  let .k p := σ.reg 1 | throw "symbolic pubkey address"
+  let some _ := readRegion cx p 32 | throw "pubkey fault"
+  return { σ1 with used := σ1.used + 100 }.put 0 (.k 0)
+
+/-- The slices of `sol_log_data` from descriptor `i` of the array at offset `o` of region `r`: each
+descriptor's `(vaddr, len)` words a constant or a value the path takes (`addrOf`), each non-empty
+slice readable; their lengths are added to `tot` and the conditions the taken values assume to
+`cs`. The bytes are not read: a log changes nothing in the machine. -/
+def logSlices (cx : Ctx) (oracle : Option Env) (r : Rgn) (o : Nat) :
+    Nat → Nat → St → Nat → List Cond → Except String (St × Nat × List Cond)
+  | 0, _, σ, tot, cs => .ok (σ, tot, cs)
+  | k + 1, i, σ, tot, cs => do
+    let pe ← σ.load cx r (o + 16 * i) .b8
+    let le ← σ.load cx r (o + 16 * i + 8) .b8
+    let (p, gs1, c1) ← addrOf oracle σ pe
+    let σa := { σ with guesses := gs1.1, guessed := gs1.2 }
+    let (l, gs2, c2) ← addrOf oracle σa le
+    let σb := { σa with guesses := gs2.1, guessed := gs2.2 }
+    if l ≠ 0 ∧ (readRegion cx p l).isNone then throw "log data slice fault"
+    logSlices cx oracle r o k (i + 1) σb (tot + l.toNat) (cs ++ c1 ++ c2)
+
+/-- The `n` slice descriptors at `sp` of `sol_log_data` (`descArray`) and their slices. -/
+def logDescs (cx : Ctx) (oracle : Option Env) (σ : St) (sp n : UInt64) :
+    Except String (St × Nat × List Cond) :=
+  if n = 0 then .ok (σ, 0, [])
+  else do
+    let (r, o) ← descArray cx sp n
+    logSlices cx oracle r o n.toNat 0 σ 0 []
+
+/-- `sol_log_data` at a constant descriptor address and count (at most `MAX_LOG_DATA_SLICES`):
+100 units, then 100 a slice and one a byte, and `r0 = 0`; the slices' lengths and addresses are
+constants or values the path takes. -/
+def sysLogData (cx : Ctx) (oracle : Option Env) (σ σ1 : St) : Except String (St × List Cond) := do
+  let .k sp := σ.reg 1 | throw "symbolic log data address"
+  let .k n := σ.reg 2 | throw "symbolic log data count"
+  if MAX_LOG_DATA_SLICES < n then throw "too many log data slices"
+  let (σs, tot, cs) ← logDescs cx oracle σ sp n
+  if 2 ^ 64 ≤ 100 * n.toNat + tot then throw "log data length"
+  let σ2 : St := { σ1 with
+    used := σ1.used + 100 + (100 * n.toNat + tot), guesses := σs.guesses, guessed := σs.guessed }
+  return (σ2.put 0 (.k 0), cs)
+
 /-- One syscall: the rule of its key, when the context lists the key. -/
 def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
     Except String (St × List Cond) :=
@@ -885,6 +935,8 @@ def sysStep (cx : Ctx) (oracle : Option Env) (σ σ1 : St) (h : UInt32) :
   else if h = SYS_SOL_GET_STACK_HEIGHT then .ok (sysHeight cx σ1, [])
   else if h = SYS_SOL_CREATE_PROGRAM_ADDRESS then sysCreate cx oracle σ σ1
   else if h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then sysFind cx oracle σ σ1
+  else if h = SYS_SOL_LOG_PUBKEY then (sysLogPubkey cx σ σ1).map (·, [])
+  else if h = SYS_SOL_LOG_DATA then sysLogData cx oracle σ σ1
   else .error s!"unsupported syscall {h}"
 
 inductive Out where
@@ -915,6 +967,8 @@ def sysArgs (h : UInt32) : List Reg :=
   else if h = SYS_SOL_GET_SYSVAR then [1, 2, 3, 4]
   else if h = SYS_SOL_CREATE_PROGRAM_ADDRESS then [1, 2, 3, 4]
   else if h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then [1, 2, 3, 4, 5]
+  else if h = SYS_SOL_LOG_PUBKEY then [1]
+  else if h = SYS_SOL_LOG_DATA then [1, 2]
   else []
 
 /-- Registers `rs` as constants: each that is not one takes a value the path assumes, as a load's

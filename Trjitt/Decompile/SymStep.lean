@@ -1255,6 +1255,22 @@ depth `height`, and charges 100 units. -/
 def HeightOk (height : Nat) (s t : VmState) : Prop :=
   t = { s with regs := s.regs.set! 0 height.toUInt64, cu := t.cu } ∧ t.cu.toInt = s.cu.toInt - 100
 
+/-- A continuing syscall that changes only the meter and `r0 = 0`, charging `cost` units
+(`sol_log_pubkey`, `sol_log_data`). -/
+def ChargeOk (cost : Nat) (s t : VmState) : Prop :=
+  t = { s with regs := s.regs.set! 0 0, cu := t.cu } ∧ t.cu.toInt = s.cu.toInt - cost
+
+/-- The address word of slice descriptor `i` of the array `D` at `dOff`. -/
+def descPtr (D : ByteArray) (dOff i : Nat) : UInt64 := Sbpf.readU64LE D (dOff + i * 16)
+
+/-- The length word of slice descriptor `i` of the array `D` at `dOff`. -/
+def descLen (D : ByteArray) (dOff i : Nat) : UInt64 := Sbpf.readU64LE D (dOff + i * 16 + 8)
+
+/-- The lengths of descriptors `i ..< i + k`, summed. -/
+def descLenSum (D : ByteArray) (dOff : Nat) : Nat → Nat → Nat
+  | 0, _ => 0
+  | k + 1, i => (descLen D dOff i).toNat + descLenSum D dOff k (i + 1)
+
 /-- A continuing `sol_try_find_program_address`: `r0 = 0`, `cost` units charged, and two writes,
 the 32 bytes `h` at `r4` (giving `tm`), then the bump byte `b` at `r5`. -/
 def FindRes (cfg : AgaveConfig) (s t : VmState) (cost : Nat) (h : ByteArray) (b : UInt8) : Prop :=
@@ -1268,9 +1284,10 @@ def FindRes (cfg : AgaveConfig) (s t : VmState) (cost : Nat) (h : ByteArray) (b 
       (∃ d off, locateWrite cfg tm.mem (s.getReg 5) 1 = some (d, off) ∧
         (d.region t.mem).data.get! off = b)
 
-/-- The descriptor array of a derivation lies on the stack, the heap or the read-only image, at a
-host offset that is a multiple of 8 (`fixedHostOffset`). -/
-def PdaDescsOk (cfg : AgaveConfig) (t : VmState) : Prop :=
+/-- The descriptor array at `r1` of `r2` 16-byte slice descriptors (a derivation's seeds,
+`sol_log_data`'s slices) lies on the stack, the heap or the read-only image, at a host offset that
+is a multiple of 8 (`fixedHostOffset`). -/
+def DescsOk (cfg : AgaveConfig) (t : VmState) : Prop :=
   t.getReg 2 ≠ 0 → ∃ off, fixedHostOffset cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some off ∧
     off % 8 = 0
 
@@ -1280,7 +1297,9 @@ a writable destination, nonoverlapping for `sol_memcpy_`, a stack or heap result
 offset for `sol_memcmp_`, valid UTF-8 for `sol_log_`), the callee continues and meets its
 contract; `sol_get_stack_height` returns the invocation depth `height`. A key outside `keys` asks nothing. The derivations compute
 the hash and the curve decision with `cr`; the search, given the candidate `k` it takes, charges
-`pdaUnits` for each of the `k + 1` candidates and writes the address at `r4` and the bump at `r5`. `sys_ok_builtin_on` shows this for
+`pdaUnits` for each of the `k + 1` candidates and writes the address at `r4` and the bump at `r5`.
+`sol_log_pubkey` and `sol_log_data` only charge, once their slices are readable and
+`sol_log_data`'s descriptor array is placed as `DescsOk` says. `sys_ok_builtin_on` shows this for
 `solanaBuiltinSyscallHandler` and every `keys`. -/
 structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat)
     (cr : Crypto) (sys : SyscallHandler) : Prop where
@@ -1347,7 +1366,7 @@ structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (h
   stackHeight : SYS_SOL_GET_STACK_HEIGHT ∈ keys → ∀ t : VmState, Contract.Clean t →
     (100 : Int) ≤ t.cu.toInt → ∃ t', sys SYS_SOL_GET_STACK_HEIGHT t = .cont t' ∧ HeightOk height t t'
   create : SYS_SOL_CREATE_PROGRAM_ADDRESS ∈ keys → ∀ t : VmState, Contract.Clean t →
-    (pdaUnits.toNat : Int) ≤ t.cu.toInt → PdaDescsOk cfg t →
+    (pdaUnits.toNat : Int) ≤ t.cu.toInt → DescsOk cfg t →
     ∀ seeds pid, pdaRead cfg t 16 = some (seeds, pid) →
     (cr.sha256 (seeds ++ pid ++ pdaMarker)).size = 32 →
     (cr.onCurve (cr.sha256 (seeds ++ pid ++ pdaMarker)) = true →
@@ -1361,7 +1380,7 @@ structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (h
         SvRes cfg t t' pdaUnits.toNat (t.getReg 4) (cr.sha256 (seeds ++ pid ++ pdaMarker)) 0 ∧
         Contract.Within (Contract.writes cfg t (t.getReg 4) 32) t t')
   find : SYS_SOL_TRY_FIND_PROGRAM_ADDRESS ∈ keys → ∀ t : VmState, Contract.Clean t →
-    PdaDescsOk cfg t → ∀ seeds pid, pdaRead cfg t 15 = some (seeds, pid) →
+    DescsOk cfg t → ∀ seeds pid, pdaRead cfg t 15 = some (seeds, pid) →
     ∀ k h, pdaFind cr seeds pid 0 255 = some (k, h) → h.size = 32 →
     ((pdaUnits.toNat * (k + 1) : Nat) : Int) ≤ t.cu.toInt →
     (∃ d off, locateWrite cfg t.mem (t.getReg 4) 32 = some (d, off) ∧
@@ -1371,6 +1390,20 @@ structure SysOkOn (keys : List UInt32) (cfg : AgaveConfig) (sv : SysvarTable) (h
     pdaOutsApart cfg t.mem (t.getReg 4) (t.getReg 5) = true →
     ∃ t', sys SYS_SOL_TRY_FIND_PROGRAM_ADDRESS t = .cont t' ∧
       FindRes cfg t t' (pdaUnits.toNat * (k + 1)) h (255 - k).toUInt8
+  logPubkey : SYS_SOL_LOG_PUBKEY ∈ keys → ∀ t : VmState, Contract.Clean t →
+    (100 : Int) ≤ t.cu.toInt →
+    (∃ buf o, resolveReadSlice cfg t.mem (t.getReg 1) 32 = some (buf, o)) →
+    ∃ t', sys SYS_SOL_LOG_PUBKEY t = .cont t' ∧ ChargeOk 100 t t'
+  logData : SYS_SOL_LOG_DATA ∈ keys → ∀ t : VmState, Contract.Clean t →
+    t.getReg 2 ≤ MAX_LOG_DATA_SLICES → DescsOk cfg t →
+    ∀ D dOff, resolveReadSlice cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some (D, dOff) →
+    100 * (t.getReg 2).toNat + descLenSum D dOff (t.getReg 2).toNat 0 < 2 ^ 64 →
+    ((100 + (100 * (t.getReg 2).toNat + descLenSum D dOff (t.getReg 2).toNat 0) : Nat) : Int) ≤
+      t.cu.toInt →
+    (∀ i, i < (t.getReg 2).toNat → descLen D dOff i ≠ 0 →
+      ∃ buf o, resolveReadSlice cfg t.mem (descPtr D dOff i) (descLen D dOff i) = some (buf, o)) →
+    ∃ t', sys SYS_SOL_LOG_DATA t = .cont t' ∧
+      ChargeOk (100 + (100 * (t.getReg 2).toNat + descLenSum D dOff (t.getReg 2).toNat 0)) t t'
 
 /-- The handler meets every rule the executor has (`allKeys`), serving the sysvar table `sv`. -/
 abbrev SysOk (cfg : AgaveConfig) (sv : SysvarTable) (height : Nat) (cr : Crypto)
@@ -3398,6 +3431,35 @@ theorem fixed_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
           | none => rw [hf] at h; cases h
           | some p => rw [hf] at h; cases h; cases hx
 
+/-- A descriptor array the executor places (`descArray`) resolves as `resolveReadSlice` does, fits
+its region, and has a host offset that is a multiple of 8. -/
+theorem descArray_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {sp n : UInt64} {r : Rgn} {o : Nat} (hz : n * 16 ≠ 0)
+    (h : descArray cx sp n = .ok (r, o)) :
+    resolveReadSlice cx.cfg s.mem sp (n * 16) = some (rgnData s.mem r, o) ∧
+      o + (n * 16).toNat ≤ (cx.shape r).size ∧
+      ∃ off, fixedHostOffset cx.cfg s.mem sp (n * 16) = some off ∧ off % 8 = 0 := by
+  unfold descArray at h
+  split at h
+  · rename_i r' o' hrd
+    split at h
+    · rename_i x hx
+      split at h
+      · rename_i hal
+        cases h
+        obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
+        exact ⟨hres, hfit, x, fixed_dispatch hR hrd hx, hal⟩
+      · cases h
+    · cases h
+  · cases h
+
+theorem n16_ne {n : UInt64} (hn : n ≤ 16) (hn0 : n ≠ 0) : n * 16 ≠ 0 := fun h0 => hn0 (by
+  have := congrArg UInt64.toNat h0
+  rw [u16_toNat hn] at this
+  apply UInt64.toNat_inj.mp
+  simp only [UInt64.reduceToNat] at this ⊢
+  omega)
+
 theorem pdaDescs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState} {oracle : Option Env}
     (hR : Rel cx ρ c0 σ s) {sp n : UInt64} (hn : n ≤ 16) {σs : St} {seeds : List E}
     {cs : List Cond} (h : pdaDescs cx oracle σ sp n = .ok (σs, seeds, cs))
@@ -3417,32 +3479,22 @@ theorem pdaDescs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState} 
     unfold resolveReadSlice
     simp
   · rw [if_neg hn0] at h
-    split at h
-    · rename_i r o hrd
-      split at h
-      · rename_i x hx
-        split at h
-        · rename_i hal
-          have hz : n * 16 ≠ 0 := fun h0 => hn0 (by
-            have := congrArg UInt64.toNat h0
-            rw [u16_toNat hn] at this
-            apply UInt64.toNat_inj.mp
-            simp only [UInt64.reduceToNat] at this ⊢
-            omega)
-          obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
-          rw [u16_toNat hn] at hfit
-          obtain ⟨hσ', -, SB, hSB, hB⟩ := pdaSeeds_sound hR n.toNat 0 σ [] [] σs seeds cs h
-            ⟨σ.guesses, σ.guessed, rfl⟩ hc (by omega) ByteArray.empty (BytesOf.nil ρ)
-          exact ⟨hσ', fun _ => ⟨x, fixed_dispatch hR hrd hx, hal⟩, _, _, SB, hres, hSB, hB⟩
-        · cases h
-      · cases h
-    · cases h
+    cases hd : descArray cx sp n with
+    | error _ => simp [hd, bind, Except.bind] at h
+    | ok q =>
+    obtain ⟨r, o⟩ := q
+    simp only [hd, bind, Except.bind] at h
+    obtain ⟨hres, hfit, hal⟩ := descArray_sound hR (n16_ne hn hn0) hd
+    rw [u16_toNat hn] at hfit
+    obtain ⟨hσ', -, SB, hSB, hB⟩ := pdaSeeds_sound hR n.toNat 0 σ [] [] σs seeds cs h
+      ⟨σ.guesses, σ.guessed, rfl⟩ hc (by omega) ByteArray.empty (BytesOf.nil ρ)
+    exact ⟨hσ', fun _ => hal, _, _, SB, hres, hSB, hB⟩
 
 theorem pdaFront_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     {oracle : Option Env} (hR : Rel cx ρ c0 σ s) {m : UInt64} (hm : m ≤ 16) {σs : St}
     {seeds pid : List E} {cs : List Cond} (h : pdaFront cx oracle σ m = .ok (σs, seeds, pid, cs))
     (hc : ∀ x ∈ cs, x.holds ρ) :
-    (∃ a b, σs = { σ with guesses := a, guessed := b }) ∧ PdaDescsOk cx.cfg s ∧
+    (∃ a b, σs = { σ with guesses := a, guessed := b }) ∧ DescsOk cx.cfg s ∧
     ∃ SB PB, pdaRead cx.cfg s m = some (SB, PB) ∧ BytesOf ρ seeds SB ∧ BytesOf ρ pid PB := by
   unfold pdaFront at h
   simp only [bind, Except.bind] at h
@@ -3502,7 +3554,7 @@ theorem sysCreate_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (hs : sysCreate cx oracle σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok (σ2, cs))
     (hb : σ2.used ≤ c0) (hcs : ∀ x ∈ cs, x.holds ρ) (hcr : ρ.crypto = cx.crypto)
     (hsysk : ∀ t : VmState, Contract.Clean t →
-      (pdaUnits.toNat : Int) ≤ t.cu.toInt → PdaDescsOk cx.cfg t →
+      (pdaUnits.toNat : Int) ≤ t.cu.toInt → DescsOk cx.cfg t →
       ∀ seeds pid, pdaRead cx.cfg t 16 = some (seeds, pid) →
       (cx.crypto.sha256 (seeds ++ pid ++ pdaMarker)).size = 32 →
       (cx.crypto.onCurve (cx.crypto.sha256 (seeds ++ pid ++ pdaMarker)) = true →
@@ -3647,7 +3699,7 @@ theorem sysFind_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
     (hs : sysFind cx oracle σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok (σ2, cs))
     (hb : σ2.used ≤ c0) (hcs : ∀ x ∈ cs, x.holds ρ) (hcr : ρ.crypto = cx.crypto)
     (hsysk : ∀ t : VmState, Contract.Clean t →
-      PdaDescsOk cx.cfg t → ∀ seeds pid, pdaRead cx.cfg t 15 = some (seeds, pid) →
+      DescsOk cx.cfg t → ∀ seeds pid, pdaRead cx.cfg t 15 = some (seeds, pid) →
       ∀ k h, pdaFind cx.crypto seeds pid 0 255 = some (k, h) → h.size = 32 →
       ((pdaUnits.toNat * (k + 1) : Nat) : Int) ≤ t.cu.toInt →
       (∃ d off, locateWrite cx.cfg t.mem (t.getReg 4) 32 = some (d, off) ∧
@@ -3819,6 +3871,293 @@ theorem sysFind_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
   rw [heq]
   exact hfin
 
+/-! ## The log keys that read nothing back: `sol_log_pubkey`, `sol_log_data` -/
+
+/-- The runtime's sum of `k` descriptor lengths from `i`, added to `acc`, is the sum when it fits
+in 64 bits. -/
+theorem logDataSumLengths_eq (D : ByteArray) (dOff : Nat) :
+    ∀ k i (acc : UInt64), acc.toNat + descLenSum D dOff k i < 2 ^ 64 →
+      logDataSumLengths D dOff k i acc = some (UInt64.ofNat (acc.toNat + descLenSum D dOff k i)) := by
+  intro k
+  induction k with
+  | zero => intro i acc _; simp [logDataSumLengths, descLenSum]
+  | succ k ih =>
+    intro i acc h
+    simp only [descLenSum] at h
+    have hl : Sbpf.readU64LE D (dOff + i * 16 + 8) = descLen D dOff i := rfl
+    unfold logDataSumLengths
+    rw [hl]
+    have hsub : (0xFFFFFFFFFFFFFFFF - acc : UInt64).toNat = 2 ^ 64 - 1 - acc.toNat := by
+      rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by have := acc.toNat_lt; simp; omega))]
+      rfl
+    rw [if_neg (by intro h'; rw [gt_iff_lt, UInt64.lt_iff_toNat_lt, hsub] at h'; omega)]
+    have hadd : (acc + descLen D dOff i).toNat = acc.toNat + (descLen D dOff i).toNat := by
+      rw [UInt64.toNat_add]; omega
+    show _ = some (UInt64.ofNat (acc.toNat + ((descLen D dOff i).toNat + descLenSum D dOff k (i + 1))))
+    rw [ih (i + 1) _ (by rw [hadd]; omega), hadd, Nat.add_assoc]
+
+/-- The runtime's check of `sol_log_data`'s slices passes when every non-empty one is readable. -/
+theorem logDataValidate_true (cfg : AgaveConfig) (m : GuestMem) (D : ByteArray) (dOff : Nat) :
+    ∀ k i, (∀ j, j < k → descLen D dOff (i + j) ≠ 0 →
+      ∃ buf o, resolveReadSlice cfg m (descPtr D dOff (i + j)) (descLen D dOff (i + j)) = some (buf, o)) →
+      logDataValidateSlices cfg m D dOff k i = true := by
+  intro k
+  induction k with
+  | zero => intro i _; rfl
+  | succ k ih =>
+    intro i h
+    unfold logDataValidateSlices
+    have hp : Sbpf.readU64LE D (dOff + i * 16) = descPtr D dOff i := rfl
+    have hl : Sbpf.readU64LE D (dOff + i * 16 + 8) = descLen D dOff i := rfl
+    rw [hp, hl]
+    dsimp only
+    have hc : (decide (descLen D dOff i > 0) && (resolveReadSlice cfg m (descPtr D dOff i)
+        (descLen D dOff i)).isNone) = false := by
+      by_cases h0 : descLen D dOff i = 0
+      · simp [h0]
+      · obtain ⟨buf, o, hr⟩ := h 0 (by omega) (by simpa using h0)
+        simp only [Nat.add_zero] at hr
+        simp [hr]
+    rw [hc]
+    simp only [Bool.false_eq_true, ite_false]
+    exact ih (i + 1) fun j hj hz => by
+      have := h (j + 1) (by omega) (by rw [show i + (j + 1) = i + 1 + j by omega]; exact hz)
+      rw [show i + (j + 1) = i + 1 + j by omega] at this
+      exact this
+
+theorem logSlices_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ0 : St} {s : VmState}
+    {oracle : Option Env} (hR0 : Rel cx ρ c0 σ0 s) {r : Rgn} {o : Nat} :
+    ∀ k i σ tot cs σ' tot' cs', logSlices cx oracle r o k i σ tot cs = .ok (σ', tot', cs') →
+      (∃ a b, σ = { σ0 with guesses := a, guessed := b }) →
+      (∀ x ∈ cs', x.holds ρ) → o + 16 * (i + k) ≤ (cx.shape r).size →
+      (∃ a b, σ' = { σ0 with guesses := a, guessed := b }) ∧ (∃ more, cs' = cs ++ more) ∧
+      tot' = tot + descLenSum (rgnData s.mem r) o k i ∧
+      ∀ j, j < k → descLen (rgnData s.mem r) o (i + j) ≠ 0 →
+        ∃ buf off, resolveReadSlice cx.cfg s.mem (descPtr (rgnData s.mem r) o (i + j))
+          (descLen (rgnData s.mem r) o (i + j)) = some (buf, off) := by
+  intro k
+  induction k with
+  | zero =>
+    intro i σ tot cs σ' tot' cs' h hσ _ _
+    simp only [logSlices, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    exact ⟨hσ, ⟨[], by simp⟩, by simp [descLenSum], fun j hj => absurd hj (by omega)⟩
+  | succ k ih =>
+    intro i σ tot cs σ' tot' cs' h hσ hc hfit
+    obtain ⟨ga, gb, rfl⟩ := hσ
+    have hR := hR0.guess ga gb
+    simp only [logSlices, bind, Except.bind] at h
+    split at h
+    · cases h
+    rename_i pe hpe
+    split at h
+    · cases h
+    rename_i le hle
+    split at h
+    · cases h
+    rename_i q1 hq1
+    obtain ⟨p, gs1, c1⟩ := q1
+    dsimp only at h
+    split at h
+    · cases h
+    rename_i q2 hq2
+    obtain ⟨l, gs2, c2⟩ := q2
+    dsimp only at h
+    split at h
+    · cases h
+    rename_i hrd
+    obtain ⟨hσ', ⟨more, hmore⟩, htot, hread⟩ := ih (i + 1) _ _ _ σ' tot' cs' h
+      ⟨gs2.1, gs2.2, rfl⟩ hc (by omega)
+    have hc1 : ∀ x ∈ c1, x.holds ρ := fun x hx => hc x (by rw [hmore]; simp [hx])
+    have hc2 : ∀ x ∈ c2, x.holds ρ := fun x hx => hc x (by rw [hmore]; simp [hx])
+    have hp := addrOf_sound hq1 hc1
+    have hl := addrOf_sound hq2 hc2
+    rw [load_eval hR hpe (by rw [show (MemWidth.b8.bytes).toNat = 8 from rfl]; omega)] at hp
+    rw [load_eval (hR0.guess gs1.1 gs1.2) hle (by rw [show (MemWidth.b8.bytes).toNat = 8 from rfl]; omega)] at hl
+    have e1 : descPtr (rgnData s.mem r) o i = p := by
+      unfold descPtr; rw [← hp, Nat.mul_comm i 16]; rfl
+    have e2 : descLen (rgnData s.mem r) o i = l := by
+      unfold descLen; rw [← hl, Nat.mul_comm i 16]; rfl
+    refine ⟨hσ', ⟨c1 ++ c2 ++ more, by rw [hmore]; simp⟩, ?_, fun j hj hz => ?_⟩
+    · rw [htot]; simp only [descLenSum, e2]; omega
+    · rcases j with _ | j
+      · rw [Nat.add_zero, e1] at *
+        rw [e2] at hz ⊢
+        cases hr : readRegion cx p l with
+        | none => exact absurd ⟨hz, by simp [hr]⟩ hrd
+        | some x =>
+          obtain ⟨r', o'⟩ := x
+          exact ⟨_, _, (resolve_dispatch hR0 hr hz).1⟩
+      · rw [show i + (j + 1) = i + 1 + j by omega] at hz ⊢
+        exact hread j (by omega) hz
+
+theorem mul16_toNat {n : UInt64} (hn : n ≤ MAX_LOG_DATA_SLICES) : (n * 16).toNat = 16 * n.toNat := by
+  have : n.toNat ≤ 10000 := UInt64.le_iff_toNat_le.mp hn
+  rw [UInt64.toNat_mul]
+  simp only [UInt64.reduceToNat]
+  rw [Nat.mod_eq_of_lt (by omega)]
+  omega
+
+theorem logDescs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState} {oracle : Option Env}
+    (hR : Rel cx ρ c0 σ s) {sp n : UInt64} (hn : n ≤ MAX_LOG_DATA_SLICES) {σs : St} {tot : Nat}
+    {cs : List Cond} (h : logDescs cx oracle σ sp n = .ok (σs, tot, cs))
+    (hc : ∀ x ∈ cs, x.holds ρ) :
+    (∃ a b, σs = { σ with guesses := a, guessed := b }) ∧
+    (n ≠ 0 → ∃ off, fixedHostOffset cx.cfg s.mem sp (n * 16) = some off ∧ off % 8 = 0) ∧
+    ∃ D dOff, resolveReadSlice cx.cfg s.mem sp (n * 16) = some (D, dOff) ∧
+      tot = descLenSum D dOff n.toNat 0 ∧
+      ∀ i, i < n.toNat → descLen D dOff i ≠ 0 →
+        ∃ buf o, resolveReadSlice cx.cfg s.mem (descPtr D dOff i) (descLen D dOff i) = some (buf, o) := by
+  unfold logDescs at h
+  by_cases hn0 : n = 0
+  · subst hn0
+    simp only [ite_true, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    refine ⟨⟨σ.guesses, σ.guessed, rfl⟩, fun h => absurd rfl h, ByteArray.empty, 0, ?_, rfl,
+      fun i hi => absurd hi (by simp)⟩
+    unfold resolveReadSlice
+    simp
+  · rw [if_neg hn0] at h
+    cases hd : descArray cx sp n with
+    | error _ => simp [hd, bind, Except.bind] at h
+    | ok q =>
+    obtain ⟨r, o⟩ := q
+    simp only [hd, bind, Except.bind] at h
+    have hz : n * 16 ≠ 0 := fun h0 => hn0 (by
+      have := congrArg UInt64.toNat h0
+      rw [mul16_toNat hn] at this
+      apply UInt64.toNat_inj.mp
+      simp only [UInt64.reduceToNat] at this ⊢
+      omega)
+    obtain ⟨hres, hfit, hal⟩ := descArray_sound hR hz hd
+    rw [mul16_toNat hn] at hfit
+    obtain ⟨hσ', -, htot, hread⟩ := logSlices_sound hR n.toNat 0 σ 0 [] σs tot cs h
+      ⟨σ.guesses, σ.guessed, rfl⟩ hc (by omega)
+    refine ⟨hσ', fun _ => hal, _, _, hres, by rw [htot]; omega, fun i hi hz => ?_⟩
+    have := hread i hi (by simpa using hz)
+    simpa using this
+
+theorem sysLogPubkey_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    {sys : SyscallHandler} (hR : Rel cx ρ c0 σ s) {σ2 : St}
+    (hs : sysLogPubkey cx σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok σ2)
+    (hb : σ2.used ≤ c0)
+    (hsysk : ∀ t : VmState, Contract.Clean t → (100 : Int) ≤ t.cu.toInt →
+      (∃ buf o, resolveReadSlice cx.cfg t.mem (t.getReg 1) 32 = some (buf, o)) →
+      ∃ t', sys SYS_SOL_LOG_PUBKEY t = .cont t' ∧ ChargeOk 100 t t') :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_LOG_PUBKEY (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' := by
+  unfold sysLogPubkey at hs
+  simp only [bind, Except.bind] at hs
+  split at hs
+  case h_2 => cases hs
+  rename_i p h1
+  split at hs
+  case h_2 => cases hs
+  rename_i x hrd
+  simp only [pure, Except.pure, Except.ok.injEq] at hs
+  subst hs
+  obtain ⟨r, o⟩ := x
+  have r1 : (Contract.args s).getReg 1 = p := by
+    rw [show (Contract.args s).getReg 1 = s.getReg 1 from rfl, hR.reg (by decide), h1]; rfl
+  have hb' : σ.used + 1 + 100 ≤ c0 := by simpa [St.put] using hb
+  obtain ⟨hpos, -⟩ := hR.tick (by omega)
+  have hcost : (100 : Int) ≤ (Contract.args s).cu.toInt := by
+    show _ ≤ (s.cu - 1).toInt
+    rw [cu_pred hpos, hR.cu]
+    omega
+  obtain ⟨t', hcall, heq, hcu⟩ := hsysk _ (Contract.args_cu hpos) hcost
+    ⟨_, _, by rw [r1]; exact (resolve_dispatch hR hrd (by decide)).1⟩
+  refine ⟨hpos, t', hcall, ?_⟩
+  have hmid : Rel cx ρ c0
+      { σ with used := σ.used + 1 + 100, steps := σ.steps + 1, pc := σ.pc + 1 }
+      { Contract.args s with cu := t'.cu } := by
+    refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
+      (fun r hr => hR.region hr) hR.rodata hR.next (fun i hi => hR.ext i hi)
+    · show s.pc + 1 = σ.pc + 1
+      rw [hR.pc]
+    · show t'.cu.toInt = _
+      rw [hcu]
+      show (s.cu - 1).toInt - _ = _
+      rw [cu_pred hpos, hR.cu]
+      push_cast
+      omega
+  rw [heq]
+  exact hmid.put (d := 0) (by decide) (.k 0)
+
+theorem sysLogData_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    {oracle : Option Env} {sys : SyscallHandler} (hR : Rel cx ρ c0 σ s) {σ2 : St} {cs : List Cond}
+    (hs : sysLogData cx oracle σ { σ with used := σ.used + 1, steps := σ.steps + 1 } = .ok (σ2, cs))
+    (hb : σ2.used ≤ c0) (hcs : ∀ x ∈ cs, x.holds ρ)
+    (hsysk : ∀ t : VmState, Contract.Clean t →
+      t.getReg 2 ≤ MAX_LOG_DATA_SLICES → DescsOk cx.cfg t →
+      ∀ D dOff, resolveReadSlice cx.cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some (D, dOff) →
+      100 * (t.getReg 2).toNat + descLenSum D dOff (t.getReg 2).toNat 0 < 2 ^ 64 →
+      ((100 + (100 * (t.getReg 2).toNat + descLenSum D dOff (t.getReg 2).toNat 0) : Nat) : Int) ≤
+        t.cu.toInt →
+      (∀ i, i < (t.getReg 2).toNat → descLen D dOff i ≠ 0 →
+        ∃ buf o, resolveReadSlice cx.cfg t.mem (descPtr D dOff i) (descLen D dOff i) = some (buf, o)) →
+      ∃ t', sys SYS_SOL_LOG_DATA t = .cont t' ∧
+        ChargeOk (100 + (100 * (t.getReg 2).toNat + descLenSum D dOff (t.getReg 2).toNat 0)) t t') :
+    ¬s.cu ≤ 0 ∧ ∃ t', sys SYS_SOL_LOG_DATA (Contract.args s) = .cont t' ∧
+      Rel cx ρ c0 { σ2 with pc := σ.pc + 1 } t' := by
+  unfold sysLogData at hs
+  simp only [bind, Except.bind] at hs
+  split at hs
+  case h_2 => cases hs
+  rename_i sp h1
+  split at hs
+  case h_2 => cases hs
+  rename_i n h2
+  split at hs
+  · cases hs
+  rename_i hmax
+  split at hs
+  · cases hs
+  rename_i q hq
+  obtain ⟨σs, tot, csD⟩ := q
+  dsimp only at hs
+  split at hs
+  · cases hs
+  rename_i hlen
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hs
+  obtain ⟨rfl, rfl⟩ := hs
+  have hn : n ≤ MAX_LOG_DATA_SLICES := UInt64.not_lt.mp hmax
+  have r1 : (Contract.args s).getReg 1 = sp := by
+    rw [show (Contract.args s).getReg 1 = s.getReg 1 from rfl, hR.reg (by decide), h1]; rfl
+  have r2 : (Contract.args s).getReg 2 = n := by
+    rw [show (Contract.args s).getReg 2 = s.getReg 2 from rfl, hR.reg (by decide), h2]; rfl
+  obtain ⟨⟨a, b, rfl⟩, hal, D, dOff, hres, htot, hread⟩ := logDescs_sound hR hn hq hcs
+  have hb' : σ.used + 1 + 100 + (100 * n.toNat + tot) ≤ c0 := by simpa [St.put] using hb
+  obtain ⟨hpos, -⟩ := hR.tick (by omega)
+  have hcost : ((100 + (100 * n.toNat + tot) : Nat) : Int) ≤ (Contract.args s).cu.toInt := by
+    show _ ≤ (s.cu - 1).toInt
+    rw [cu_pred hpos, hR.cu]
+    push_cast
+    omega
+  have hmem : (Contract.args s).mem = s.mem := rfl
+  obtain ⟨t', hcall, heq, hcu⟩ := hsysk _ (Contract.args_cu hpos) (by rw [r2]; exact hn)
+    (fun hz => by rw [hmem, r1, r2]; rw [r2] at hz; exact hal hz) D dOff
+    (by rw [hmem, r1, r2]; exact hres) (by rw [r2, ← htot]; omega) (by rw [r2, ← htot]; exact hcost)
+    (by rw [hmem, r2]; exact hread)
+  refine ⟨hpos, t', hcall, ?_⟩
+  rw [r2, ← htot] at hcu
+  have hmid : Rel cx ρ c0
+      { σ with used := σ.used + 1 + 100 + (100 * n.toNat + tot), steps := σ.steps + 1,
+               pc := σ.pc + 1, guesses := a, guessed := b }
+      { Contract.args s with cu := t'.cu } := by
+    refine Rel.ofRegions ?_ hR.nregs hR.nsym hR.regs hR.nframes hR.frames ?_
+      (fun r hr => hR.region hr) hR.rodata hR.next (fun i hi => hR.ext i hi)
+    · show s.pc + 1 = σ.pc + 1
+      rw [hR.pc]
+    · show t'.cu.toInt = _
+      rw [hcu]
+      show (s.cu - 1).toInt - _ = _
+      rw [cu_pred hpos, hR.cu]
+      push_cast
+      omega
+  rw [heq]
+  exact hmid.put (d := 0) (by decide) (.k 0)
+
 /-- Pinning registers keeps the relation whenever the conditions it assumed hold, and keeps the
 program counter. -/
 theorem pinArgs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {s : VmState} {oracle : Option Env} :
@@ -3848,6 +4187,10 @@ theorem pinArgs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {s : VmState} {oracle : O
 
 theorem sysArgs_ok (h : UInt32) : ∀ r ∈ sysArgs h, regOk r = true := by
   unfold sysArgs
+  split
+  · decide
+  split
+  · decide
   split
   · decide
   split
@@ -3991,6 +4334,18 @@ theorem step_callSyscall (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hR : Rel cx 
     · subst hh
       rw [if_pos rfl] at hss
       exact sysFind_sound hRp hss hb' hcs' hcr (hsys.find hk')
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_LOG_PUBKEY
+    · subst hh
+      rw [if_pos rfl] at hss
+      obtain ⟨z, hz, hy⟩ := unit hss
+      cases hy
+      exact sysLogPubkey_sound hRp hz hb' (hsys.logPubkey hk')
+    rw [if_neg hh] at hss
+    by_cases hh : h = SYS_SOL_LOG_DATA
+    · subst hh
+      rw [if_pos rfl] at hss
+      exact sysLogData_sound hRp hss hb' hcs' (hsys.logData hk')
     rw [if_neg hh] at hss
     cases hss
 
@@ -4238,7 +4593,8 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     fun key id size n cost hk _ t hc hcost hout hloc b hfind hsize => ?_,
     fun _ t hc hcost hout hdst buf o hres hov b hfind => ?_, fun _ t hc hcost => ?_,
     fun _ t hc hcost hdesc seeds pid hrd hsz => ?_,
-    fun _ t hc hdesc seeds pid hrd k h hfind hsz hcost hout hbump hap => ?_⟩
+    fun _ t hc hdesc seeds pid hrd k h hfind hsz hcost hout hbump hap => ?_,
+    fun _ t hc hcost hrd => ?_, fun _ t hc hmax hdesc D dOff hres hfits hcost hread => ?_⟩
   · obtain ⟨s1, hs1⟩ := consume_isSome hc hcost
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
     have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t = .cont t' := by
@@ -4608,6 +4964,96 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
       have h0 := hby 0 (by decide)
       rw [hb0, Nat.add_zero] at h0
       exact ⟨d', off', hl', h0⟩
+  · -- sol_log_pubkey
+    obtain ⟨buf, o, hr⟩ := hrd
+    obtain ⟨s1, hs1⟩ := consume_isSome (c := 100) hc hcost
+    obtain ⟨e1, -, e3⟩ := Contract.consume_some hs1
+    have hm : s1.mem = t.mem := by rw [e1]
+    have e : solanaBuiltinSyscallHandler c SYS_SOL_LOG_PUBKEY t =
+        match consumeCu t 100 with
+        | none => .halt .outOfCompute { t with cu := -1 }
+        | some s1 =>
+          match resolveReadSlice c.vm s1.mem (t.getReg 1) 32 with
+          | none => .halt .accessViolation s1
+          | some _ => .cont (s1.setReg 0 0) := rfl
+    refine ⟨s1.setReg 0 0, by rw [e, hs1]; dsimp only; rw [hm, hr], ?_, ?_⟩
+    · rw [e1]; rfl
+    · simpa [VmState.setReg] using e3
+  · -- sol_log_data
+    have hN : (t.getReg 2).toNat ≤ 10000 := UInt64.le_iff_toNat_le.mp hmax
+    have e : solanaBuiltinSyscallHandler c SYS_SOL_LOG_DATA t =
+        match consumeCu t 100 with
+        | none => .halt .outOfCompute { t with cu := -1 }
+        | some st1 =>
+          if t.getReg 2 > MAX_LOG_DATA_SLICES then .halt .syscallAbort st1
+          else
+            match resolveReadSlice c.vm st1.mem (t.getReg 1) (t.getReg 2 * 16) with
+            | none => .halt .accessViolation st1
+            | some (descs, dOff) =>
+              if !hostAligned c st1.mem (t.getReg 1) (t.getReg 2 * 16) 8 then .halt .syscallAbort st1
+              else
+                match logDataSumLengths descs dOff (t.getReg 2).toNat 0 0 with
+                | none => .halt .outOfCompute { st1 with cu := -1 }
+                | some totalBytes =>
+                  if totalBytes > 0xFFFFFFFFFFFFFFFF - t.getReg 2 * 100 then
+                    .halt .outOfCompute { st1 with cu := -1 }
+                  else
+                    match consumeCu st1 (t.getReg 2 * 100 + totalBytes) with
+                    | none => .halt .outOfCompute { st1 with cu := -1 }
+                    | some st2 =>
+                      if !logDataValidateSlices c.vm st2.mem descs dOff (t.getReg 2).toNat 0 then
+                        .halt .accessViolation st2
+                      else .cont (st2.setReg 0 0) := rfl
+    obtain ⟨s1, hs1⟩ := consume_isSome (c := 100) hc (by push_cast at hcost ⊢; omega)
+    obtain ⟨e1, hp1, e3⟩ := Contract.consume_some hs1
+    replace e3 : s1.cu.toInt = t.cu.toInt - 100 := by simpa using e3
+    have hm : s1.mem = t.mem := by rw [e1]
+    have hsum := logDataSumLengths_eq D dOff (t.getReg 2).toNat 0 0
+      (by show 0 + descLenSum D dOff (t.getReg 2).toNat 0 < 2 ^ 64; omega)
+    rw [show (0 : UInt64).toNat = 0 from rfl, Nat.zero_add] at hsum
+    generalize hT : descLenSum D dOff (t.getReg 2).toNat 0 = T at hsum hfits hcost
+    have hTn : (UInt64.ofNat T).toNat = T := UInt64.toNat_ofNat_of_lt' (by show T < 2 ^ 64; omega)
+    have hbase : (t.getReg 2 * 100).toNat = 100 * (t.getReg 2).toNat := by
+      rw [UInt64.toNat_mul]; simp only [UInt64.reduceToNat]; rw [Nat.mod_eq_of_lt (by omega)]; omega
+    have hcl1 : Contract.Clean s1 := Int64.le_iff_toInt_le.mpr hp1
+    have hc2 : ((t.getReg 2 * 100 + UInt64.ofNat T).toNat : Int) ≤ s1.cu.toInt := by
+      rw [UInt64.toNat_add, hbase, hTn, Nat.mod_eq_of_lt (by omega), e3]
+      push_cast at hcost ⊢
+      omega
+    obtain ⟨s2, hs2⟩ := consume_isSome hcl1 hc2
+    obtain ⟨e1', -, e3'⟩ := Contract.consume_some hs2
+    have hm2 : s2.mem = t.mem := by rw [e1', hm]
+    have hval := logDataValidate_true c.vm t.mem D dOff (t.getReg 2).toNat 0
+      (fun j hj hz => by simpa using hread j hj (by simpa using hz))
+    have halign : hostAligned c t.mem (t.getReg 1) (t.getReg 2 * 16) 8 = true := by
+      by_cases hz : t.getReg 2 = 0
+      · simp [hostAligned, hz]
+      · obtain ⟨off, hf, h8⟩ := hdesc hz
+        simp [hostAligned, hostOffset_of_fixed hf, h8]
+    have hov : ¬ (UInt64.ofNat T > 0xFFFFFFFFFFFFFFFF - t.getReg 2 * 100) := by
+      intro h'
+      rw [gt_iff_lt, UInt64.lt_iff_toNat_lt, hTn, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by
+        rw [hbase]; simp; omega)), hbase] at h'
+      simp at h'; omega
+    refine ⟨s2.setReg 0 0, ?_, ?_, ?_⟩
+    · rw [e, hs1]
+      try dsimp only
+      rw [if_neg (UInt64.not_lt.mpr hmax), hm, hres]
+      try dsimp only
+      rw [halign]
+      try dsimp only [Bool.not_true, Bool.false_eq_true, ite_false]
+      rw [hsum]
+      try dsimp only
+      rw [if_neg hov, hs2]
+      try dsimp only
+      rw [hm2, hval]
+      rfl
+    · rw [e1', e1]; rfl
+    · show s2.cu.toInt = _
+      rw [e3', e3, UInt64.toNat_add, hbase, hTn, Nat.mod_eq_of_lt (by omega)]
+      push_cast
+      omega
+
 
 /-- trjitt's built-in handler meets every rule the executor has, serving its configuration's
 sysvar table, for a program not of the deprecated loader. -/

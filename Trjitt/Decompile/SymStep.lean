@@ -1268,10 +1268,11 @@ def FindRes (cfg : AgaveConfig) (s t : VmState) (cost : Nat) (h : ByteArray) (b 
       (∃ d off, locateWrite cfg tm.mem (s.getReg 5) 1 = some (d, off) ∧
         (d.region t.mem).data.get! off = b)
 
-/-- The descriptor array of a derivation lies on the stack or heap, 8-aligned. -/
+/-- The descriptor array of a derivation lies on the stack, the heap or the read-only image, at a
+host offset that is a multiple of 8 (`fixedHostOffset`). -/
 def PdaDescsOk (cfg : AgaveConfig) (t : VmState) : Prop :=
-  t.getReg 2 ≠ 0 → ∃ d off, locateWrite cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some (d, off) ∧
-    (d = .stack ∨ d = .heap) ∧ off % 8 = 0
+  t.getReg 2 ≠ 0 → ∃ off, fixedHostOffset cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some off ∧
+    off % 8 = 0
 
 /-- What the symbolic executor assumes of the handler on each syscall key in `keys` it has a
 rule for: whenever the reference preconditions hold (enough compute units, readable sources,
@@ -3363,13 +3364,46 @@ theorem u16_toNat {n : UInt64} (hn : n ≤ 16) : (n * 16).toNat = 16 * n.toNat :
   rw [Nat.mod_eq_of_lt (by omega)]
   omega
 
+/-- A symbolic slice in a region whose host address the context knows (`fixedHost`) has that host
+offset in the machine (`fixedHostOffset`). -/
+theorem fixed_dispatch {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState}
+    (hR : Rel cx ρ c0 σ s) {a len : UInt64} {r : Rgn} {o x : Nat}
+    (h : readRegion cx a len = some (r, o)) (hx : fixedHost a r o = some x) :
+    fixedHostOffset cx.cfg s.mem a len = some x := by
+  have hs := sliceOffset_shape hR.stack.vaddr hR.stack.size cx.cfg
+  have hi := hR.input.offsetOf
+  have hh := hR.heap.offsetOf
+  have hro := hR.rodata.offsetOf
+  unfold readRegion at h
+  unfold fixedHostOffset
+  simp only [hs, hi, hh, hro]
+  cases h1 : cx.stack.sliceOffset cx.cfg a len with
+  | some o' => rw [h1] at h; cases h; exact hx
+  | none =>
+    rw [h1] at h
+    cases h2 : cx.input.offsetOf a len with
+    | some o' => rw [h2] at h; cases h; cases hx
+    | none =>
+      rw [h2] at h
+      cases h3 : cx.heap.offsetOf a len with
+      | some o' => rw [h3] at h; cases h; exact hx
+      | none =>
+        rw [h3] at h
+        cases h4 : cx.rodata.offsetOf a len with
+        | some o' => rw [h4] at h; cases h; exact hx
+        | none =>
+          rw [h4] at h
+          unfold extLoad at h
+          cases hf : cx.extFind a len with
+          | none => rw [hf] at h; cases h
+          | some p => rw [hf] at h; cases h; cases hx
+
 theorem pdaDescs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState} {oracle : Option Env}
     (hR : Rel cx ρ c0 σ s) {sp n : UInt64} (hn : n ≤ 16) {σs : St} {seeds : List E}
     {cs : List Cond} (h : pdaDescs cx oracle σ sp n = .ok (σs, seeds, cs))
     (hc : ∀ x ∈ cs, x.holds ρ) :
     (∃ a b, σs = { σ with guesses := a, guessed := b }) ∧
-    (n ≠ 0 → ∃ d off, locateWrite cx.cfg s.mem sp (n * 16) = some (d, off) ∧
-      (d = .stack ∨ d = .heap) ∧ off % 8 = 0) ∧
+    (n ≠ 0 → ∃ off, fixedHostOffset cx.cfg s.mem sp (n * 16) = some off ∧ off % 8 = 0) ∧
     ∃ descs dOff SB, resolveReadSlice cx.cfg s.mem sp (n * 16) = some (descs, dOff) ∧
       pdaSeedBytes cx.cfg s.mem descs dOff n.toNat 0 ByteArray.empty = some SB ∧
       BytesOf ρ seeds SB := by
@@ -3384,25 +3418,23 @@ theorem pdaDescs_sound {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmState} 
     simp
   · rw [if_neg hn0] at h
     split at h
-    · rename_i r o r' o' hrd hwr
+    · rename_i r o hrd
       split at h
-      · rename_i hpl
-        obtain ⟨rfl, rfl, hst, hal⟩ := hpl
-        have hz : n * 16 ≠ 0 := fun h0 => hn0 (by
-          have := congrArg UInt64.toNat h0
-          rw [u16_toNat hn] at this
-          apply UInt64.toNat_inj.mp
-          simp only [UInt64.reduceToNat] at this ⊢
-          omega)
-        obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
-        obtain ⟨-, hloc, -, -⟩ := locate_dispatch hR hwr
-        rw [u16_toNat hn] at hfit
-        obtain ⟨hσ', -, SB, hSB, hB⟩ := pdaSeeds_sound hR n.toNat 0 σ [] [] σs seeds cs h
-          ⟨σ.guesses, σ.guessed, rfl⟩ hc (by omega) ByteArray.empty (BytesOf.nil ρ)
-        refine ⟨hσ', fun _ => ⟨r.dst, o, hloc, ?_, hal⟩, _, _, SB, hres, hSB, hB⟩
-        rcases hst with rfl | rfl
-        · exact Or.inl rfl
-        · exact Or.inr rfl
+      · rename_i x hx
+        split at h
+        · rename_i hal
+          have hz : n * 16 ≠ 0 := fun h0 => hn0 (by
+            have := congrArg UInt64.toNat h0
+            rw [u16_toNat hn] at this
+            apply UInt64.toNat_inj.mp
+            simp only [UInt64.reduceToNat] at this ⊢
+            omega)
+          obtain ⟨hres, hfit⟩ := resolve_dispatch hR hrd hz
+          rw [u16_toNat hn] at hfit
+          obtain ⟨hσ', -, SB, hSB, hB⟩ := pdaSeeds_sound hR n.toNat 0 σ [] [] σs seeds cs h
+            ⟨σ.guesses, σ.guessed, rfl⟩ hc (by omega) ByteArray.empty (BytesOf.nil ρ)
+          exact ⟨hσ', fun _ => ⟨x, fixed_dispatch hR hrd hx, hal⟩, _, _, SB, hres, hSB, hB⟩
+        · cases h
       · cases h
     · cases h
 
@@ -4473,8 +4505,8 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
       · exact hrd
       by_cases hz : t.getReg 2 = 0
       · simp [hz]
-      · obtain ⟨d, off, hl, hd, hal8⟩ := hdesc hz
-        simp [hostAligned_of_locate hl hd hal8]
+      · obtain ⟨off, hf, hal8⟩ := hdesc hz
+        simp [hostAligned, hostOffset_of_fixed hf, hal8]
     obtain ⟨s1, hs1⟩ := consume_isSome (c := pdaUnits) hc hcost
     obtain ⟨e1, -, e3⟩ := Contract.consume_some hs1
     have hm : s1.mem = t.mem := by rw [e1]
@@ -4514,8 +4546,8 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
       · exact hrd
       by_cases hz : t.getReg 2 = 0
       · simp [hz]
-      · obtain ⟨d, off, hl, hd, hal8⟩ := hdesc hz
-        simp [hostAligned_of_locate hl hd hal8]
+      · obtain ⟨off, hf, hal8⟩ := hdesc hz
+        simp [hostAligned, hostOffset_of_fixed hf, hal8]
     have hk : k < 255 := pdaFind_lt hfind
     have hcu64 : (pdaUnits * (k.toUInt64 + 1)).toNat = pdaUnits.toNat * (k + 1) := by
       have hkn : k.toUInt64.toNat = k := UInt64.toNat_ofNat_of_lt' (by show k < 2 ^ 64; omega)

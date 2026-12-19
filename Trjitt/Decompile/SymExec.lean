@@ -776,17 +776,29 @@ def pdaSeeds (cx : Ctx) (oracle : Option Env) (r : Rgn) (o : Nat) :
     let bytes ← seedBytes cx σb p l
     pdaSeeds cx oracle r o k (i + 1) σb (acc ++ bytes) (cs ++ c1 ++ c2)
 
-/-- The `n` seed descriptors at `sp`, on the stack or heap and 8-aligned, and their seeds. -/
+/-- The host offset (`fixedHostOffset`) of offset `o` of region `r`, where the slice at `a` lies:
+its offset on the stack or the heap, the offset of `a` in its 4 GiB region in the read-only image;
+`none` in an input region, whose host address the context does not know. -/
+def fixedHost (a : UInt64) : Rgn → Nat → Option Nat
+  | .stack, o => some o
+  | .heap, o => some o
+  | .rodata, _ => some (a &&& 0xffffffff).toNat
+  | _, _ => none
+
+/-- The `n` seed descriptors at `sp`, read where the runtime reads them, on the stack, the heap
+or the read-only image at a host address that is a multiple of 8, and their seeds. -/
 def pdaDescs (cx : Ctx) (oracle : Option Env) (σ : St) (sp n : UInt64) :
     Except String (St × List E × List Cond) :=
   if n = 0 then .ok (σ, [], [])
   else
-    match readRegion cx sp (n * 16), writeRegion cx sp (n * 16) with
-    | some (r, o), some (r', o') =>
-      if r = r' ∧ o = o' ∧ (r = .stack ∨ r = .heap) ∧ o % 8 = 0 then
-        pdaSeeds cx oracle r o n.toNat 0 σ [] []
-      else .error "seed descriptors placement"
-    | _, _ => .error "seed descriptors fault"
+    match readRegion cx sp (n * 16) with
+    | some (r, o) =>
+      match fixedHost sp r o with
+      | some h =>
+        if h % 8 = 0 then pdaSeeds cx oracle r o n.toNat 0 σ [] []
+        else .error "seed descriptors alignment"
+      | none => .error "seed descriptors in an input region"
+    | none => .error "seed descriptors fault"
 
 /-- The message of a candidate: the seeds, the bump `255 - i` when there is one, the program id
 and the marker (Svm `derivePda`). -/
@@ -803,7 +815,8 @@ def pdaFirst (cr : Crypto) (ρ : Env) (seeds pid : List E) : Nat :=
     !cr.onCurve (cr.sha256 ((pdaCall seeds pid 0 i).msgBytes ρ))).getD 255
 
 /-- `sol_create_program_address` (`find = false`) and `sol_try_find_program_address` at constant
-addresses and seed count: the seed descriptors on the stack or heap, 8-aligned. The derivation is
+addresses and seed count: the seed descriptors on the stack, the heap or the read-only image,
+8-aligned on the host (`pdaDescs`). The derivation is
 kept as call records (`Cond.call`; the search's candidates 255, 254, …, `255 - k`, one call each, `k`
 the value the path takes), whose results are fresh variables from `max nvar varFloor`; the path assumes
 the decisions the runtime's branch takes (each candidate before the last a curve point, the last

@@ -597,8 +597,10 @@ def canWriteGuestSlice (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) :
 
 /-- Host address, up to a multiple of 16, of the first byte of the slice `[vaddr, vaddr + len)`
     in the region the read dispatch resolves it to (Svm `Memory.hostAddr`): its offset in the
-    stack, heap or read-only buffer, `c.inputHostBase` plus its offset in the input buffer, and
-    the region's `c.extHostBase` entry plus its offset in a further input region. -/
+    stack or heap; in the read-only image, its offset in the image's 4 GiB region (the image's
+    host buffer starts at the region's start, and trjitt's `rodata` may begin past it, at the
+    first read-only section); `c.inputHostBase` plus its offset in the input buffer; and the
+    region's `c.extHostBase` entry plus its offset in a further input region. -/
 def hostOffset (c : SyscallCfg) (m : GuestMem) (vaddr len : UInt64) : Nat :=
   match m.stack.sliceOffset c.vm vaddr len with
   | some off => off
@@ -610,11 +612,45 @@ def hostOffset (c : SyscallCfg) (m : GuestMem) (vaddr len : UInt64) : Nat :=
       | some off => off
       | none =>
         match m.rodata.offsetOf vaddr len with
-        | some off => off
+        | some _ => (vaddr &&& 0xffffffff).toNat
         | none =>
           match findExtRegionIdx m.extRegions vaddr len with
           | some (i, off) => c.extHostBase.getD i 0 + off
           | none => 0
+
+/-- The host offset (`hostOffset`) of a slice the read dispatch places on the stack, the heap or
+    the read-only image, the placements whose host address does not depend on where the input
+    regions lie on the host; `none` for a slice in an input region or outside memory. -/
+def fixedHostOffset (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option Nat :=
+  match m.stack.sliceOffset cfg vaddr len with
+  | some off => some off
+  | none =>
+    match m.input.offsetOf vaddr len with
+    | some _ => none
+    | none =>
+      match m.heap.offsetOf vaddr len with
+      | some off => some off
+      | none => (m.rodata.offsetOf vaddr len).map fun _ => (vaddr &&& 0xffffffff).toNat
+
+theorem hostOffset_of_fixed {c : SyscallCfg} {m : GuestMem} {vaddr len : UInt64} {o : Nat}
+    (h : fixedHostOffset c.vm m vaddr len = some o) : hostOffset c m vaddr len = o := by
+  unfold fixedHostOffset at h
+  unfold hostOffset
+  cases h1 : m.stack.sliceOffset c.vm vaddr len with
+  | some _ => rw [h1] at h; cases h; rfl
+  | none =>
+    rw [h1] at h
+    cases h2 : m.input.offsetOf vaddr len with
+    | some _ => rw [h2] at h; cases h
+    | none =>
+      rw [h2] at h
+      cases h3 : m.heap.offsetOf vaddr len with
+      | some _ => rw [h3] at h; cases h; rfl
+      | none =>
+        rw [h3] at h
+        cases h4 : m.rodata.offsetOf vaddr len with
+        | none => rw [h4] at h; cases h
+        | some _ => rw [h4] at h; cases h; rfl
 
 /-- The runtime's alignment check on a translated syscall pointer (Agave `translate_type_inner!`
     and `translate_slice_inner!` under `check_aligned`, Svm `finishTranslate`): where alignment is

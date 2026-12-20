@@ -2,7 +2,7 @@
 
 The x86-64 C ABI compiled **1,043,149 instructions in 2.331 s**, down from 2.912 s. All eight programs compiled faster. ARM64 compilation fell from 4.143 s to 2.141 s, with the same emitted size and FNV-64 hash for each program. Removing redundant fault descriptors saved 438,000 bytes across the x86-64 images.
 
-All pairs show **before → after**. Measurements used a single isolated Zen 5 core at 4 GHz with the same eight mainnet ELFs, Lean 4.37.0-rc2 and release builds of solana-sbpf. Both targets were compiled on x86-64. Native execution used x86-64.
+The original comparisons show **before → after** and used a single isolated Zen 5 core at 4 GHz with the same eight mainnet ELFs, Lean 4.37.0-rc2 and release builds of solana-sbpf. Both targets were compiled on x86-64. Native execution used x86-64.
 
 ## Mainnet slot 482,653,434
 
@@ -62,7 +62,17 @@ A separate [Linux probe](compiler-performance/mappings.csv) took the actual emit
 
 The allocation probe counted pushes to nonexclusive byte arrays of at least 16 KiB, summing the lengths of the old buffers. For Jupiter’s ARM64 address-delta emitter, 2,651 such appends accounted for 21,109,154,812 bytes before and zero after. The probe still saw large copies in 32-bit and 64-bit slab writes. ARM64 translation and window helpers still search extended regions linearly. Both x86-64 helpers already use binary search.
 
-The updated mapping cycle is about 0.91% of corpus compilation time. Each published mapping still makes one RW-to-RX transition. The cost and the risk of changing permissions on shared pages did not justify a page pool.
+The mapping cycle at `3148300` was about 0.91% of corpus compilation time. Each program received a dedicated mapping with one RW-to-RX transition.
+
+### Follow-up on packed fixups and executable pages
+
+The [eight-program follow-up](compiler-performance/fixups.csv) compares the tuple representation at `438265d` with the nine-byte fixup records and machine-width immediate shifts at `24fb848`. All eight x86-64 image hashes matched across representations, covering 90,622,431 emitted bytes. The median time to compile the corpus fell **7.64%**, from 3.251 s to 3.003 s. This comparison combines both compiler changes.
+
+Each column of times is a fresh process running `scripts/bench_host_compile.py` on one shared CPU. The columns are in run order. Sum the eight compile times per process, then take the median of each build's three sums. The shared CPU makes these timings unsuitable for direct comparison with the isolated measurements above.
+
+Both builds use the Linux x86-64 allocator introduced at `438265d`. Small images take disjoint whole pages from a 2 MiB writable reservation. The allocator never reopens published pages. Each image has its own RX transition and can be unmapped independently. Large images start on a 2 MiB boundary, with the final allocation rounded only to the system page size. Allocation pressure can trigger an ordinary mapping instead.
+
+The allocator requests transparent huge pages before copying images with mappings of at least 256 KiB. In a separate run with the tuple build, the RX mappings reported 78 MiB in `/proc/self/smaps` under `AnonHugePages` (the `hugeKiB` column). A second host returned zero for the same images. The advice does not guarantee huge pages or establish an instruction TLB speedup.
 
 ## Eight-program compiler comparison
 

@@ -1798,7 +1798,7 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
     ∃ rel ver prog,
       Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel ∧
       Version.ofFlags rel.eFlags = some ver ∧
-      let cfg : AgaveConfig := { textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr }
+      let cfg : AgaveConfig := { textVaddr := rel.textVaddr }
       verifyProgramWithConfig ver rel.text rel.entryPc cfg = .ok prog ∧
       let ir0 := liftVerifiedProgramWithRaw prog rel.text
       let irOpt := CAbiExports.cabiOptPass.run ir0
@@ -1824,7 +1824,7 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
   intro sys hsys fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
   exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     CAbiExports.cabiOptPass CAbiExports.cabiOptPass_numSlots_eq arch
-    ver rel.text rel.entryPc { textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr }
+    ver rel.text rel.entryPc { textVaddr := rel.textVaddr }
     prog hp (hslots rel hrel) sys hsys fuel vm0 ms0 hregs hpc0 hfr0 hsbpf hentryHost
 
 #trjitt_verify_axioms verifyProgram_numSlots_eq

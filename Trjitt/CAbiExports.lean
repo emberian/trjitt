@@ -244,7 +244,7 @@ def compileElfCAbi (elf : ByteArray) (arch : UInt32) :
       (#[((-2 : Int64)).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
     | some ver =>
       let cfg : AgaveConfig := {
-        textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr
+        textVaddr := rel.textVaddr
       }
       match verifyAndCompilePacked ver cfg rel.text rel.entryPc arch with
       | .error e =>
@@ -559,7 +559,7 @@ theorem compileElfCAbi_ok_preserves_semantics
     ∃ rel ver prog,
       Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel ∧
       Version.ofFlags rel.eFlags = some ver ∧
-      let cfg : AgaveConfig := { textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr }
+      let cfg : AgaveConfig := { textVaddr := rel.textVaddr }
       verifyProgramWithConfig ver rel.text rel.entryPc cfg = .ok prog ∧
       let ir0 := liftVerifiedProgramWithRaw prog rel.text
       let irOpt := cabiOptPass.run ir0
@@ -588,7 +588,7 @@ theorem compileElfCAbi_ok_preserves_semantics
     | some ver =>
       simp only [hv] at hOk ⊢
       cases hc : verifyAndCompilePacked ver
-          { textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr }
+          { textVaddr := rel.textVaddr }
           rel.text rel.entryPc arch with
       | error e =>
         simp only [hc] at hOk
@@ -603,7 +603,7 @@ theorem compileElfCAbi_ok_preserves_semantics
             exact absurd hOk (by decide)
         obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
           verifyAndCompilePacked_ok_preserves_sbpf ver
-            { textVaddr := if ver.lowerRodataVaddr then 0 else rel.textVaddr }
+            { textVaddr := rel.textVaddr }
             rel.text rel.entryPc arch bytes (hslots rel hrel) hc
         refine ⟨rel, ver, prog, rfl, hv, hp, hwfOpt, hplanWf, ?_, hsound⟩
         simp only [hne, Bool.false_eq_true, ↓reduceIte]

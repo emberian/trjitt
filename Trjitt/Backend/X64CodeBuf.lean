@@ -187,6 +187,12 @@ def modrmU8 (md reg rm : Nat) := byteToU8 (modrmByte md reg rm)
 abbrev fixupKindRel32 : UInt8 := 0
 abbrev fixupKindRel8  : UInt8 := 1
 
+@[inline] def emitMovqXmmFromGpr (b : CodeBuf) (xmm : UInt8) (gpr : X64Reg) : CodeBuf :=
+  b.withBytes fun bytes => pushMovq bytes 0x6e xmm gpr
+
+@[inline] def emitMovqGprFromXmm (b : CodeBuf) (gpr : X64Reg) (xmm : UInt8) : CodeBuf :=
+  b.withBytes fun bytes => pushMovq bytes 0x7e xmm gpr
+
 @[inline] def emitMov64rr (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
     CodeBuf.pushTriple bytes (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8)) 0x89 (modrmU8 3 src.val dst.val)

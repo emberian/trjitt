@@ -26,7 +26,7 @@ tag == 2 ... else if tag == 0/1 ...`) from `WindowGuardPlan` hot blocks on BOTH 
    - Single paired `LDP xTmp1, xTmp3, [xTmp2, #tblOff]` loads `(adj_base, eff_len)` in 1 instruction;
      exact closed-form word measure (`10` words = `40 B` hot path, down from `236 B`).
    - The extended-register compare uses the decoder miss extension in `stepi_arm64_ext`.
-3. **Zen 5 x86-64 `emitX64IndexedWinGuard` + Full `ZellicX86` Proof (`emitX64IndexedWinGuard_spec`):**
+3. **Zen 5 x86-64 indexed guard prefix + `ZellicX86` proof (`emitX64IndexedWinGuard_spec`):**
    - The preserving variant uses only `rax` + `wReg` (`rdx` or `rcx`) so sibling window and all 10 guest GPRs are
      untouched (`~49 B` relaxed / `~61 B` Pass-1, down from `295 B`), using 2-byte `cmp wReg_32, eax`
      (`off32 ≤ eff_len - span`) without modifying `wReg`!
@@ -1760,8 +1760,7 @@ private theorem rflags_cond_a_sub {w : Nat} (f : Rflags) (x y : BitVec w) (ovf a
 /-! ### 3.4 Single-Source Zen 5 Region Table Initializer & `emitX64IndexedWinGuard` Soundness
     `x64RegionTableBytes`, `x64RegionTablesTotalBytes`, `emitX64InitRegionSlot`,
     `emitX64InitRegionTables`, `x64SpanSubChunks`, `emitX64WinStart`, `emitX64SubSpanChunks`,
-    and `emitX64IndexedWinGuard` are defined single-source in `Trjitt.Backend.X64EmitOps` and
-    consumed directly by `Trjitt.Backend.X64Emit`. -/
+    and `emitX64IndexedWinGuard` are defined in `Trjitt.Backend.X64EmitOps`. -/
 
 private theorem int32_ofUInt32_toInt_of_lt (u : UInt32) (hu : u.toNat < 2 ^ 31) :
     (Int32.ofUInt32 u).toInt = (u.toNat : Int) := by
@@ -1938,6 +1937,17 @@ def mkX64IdxGuardBufs (b : CodeBuf) (g : WindowGuardPlan) (tblAdjOff : Int32) (m
              else emitAdd64rmSib b13 wReg rsp rax ⟨0, by decide⟩ tblAdjOff
   { b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14 }
 
+/-- Identify the exact checkpoint covered by the no-spill trace and the
+    separate register spill appended by the emitter. -/
+theorem indexedGuardSuffix (b : CodeBuf) (g : WindowGuardPlan) (tbl : Int32)
+    (miss : UInt32) (calls spill : Bool) :
+    emitX64IndexedWinGuard b g tbl miss calls spill =
+      let core := (mkX64IdxGuardBufs b g tbl miss calls).b14
+      if spill then emitMovqXmmFromGpr core (winSpillXmm g.winSlot) (winHostReg g.winSlot)
+      else core := by rfl
+
+#trjitt_verify_axioms indexedGuardSuffix
+
 /-- Resolved byte offsets and branch lengths for `emitX64IndexedWinGuard` inside a final image
     (supports both pre-relaxation `jccRel32` = 6 B and post-relaxation `jccRel8` = 2 B). -/
 structure X64IndexedWinGuardOffsets where
@@ -1948,7 +1958,7 @@ structure X64IndexedWinGuardOffsets where
   jcc3L       : Nat
   offAddEnd   : Nat
 
-/-- Single-source placement of `emitX64IndexedWinGuard b g tblAdjOff missTarget hasInternalCalls needSpill`
+/-- Placement of the indexed guard prefix and an optional legacy stack spill
     inside a resolved Zen 5 image `buf` starting at `startOff` and ending at `endOff`, with all
     conditional exit jumps resolved (`jccRel32` or relaxed `jccRel8`) to `missOff`. -/
 structure X64IndexedWinGuardLoaded (buf : ByteArray) (base : Addr) (feat : Features)
@@ -2493,8 +2503,8 @@ private theorem exec_x64AddAdj (prof : Profile) (arena : NativeArena) (buf : Byt
 
 /-! ### 3.7 Master Theorem: Full `ZellicX86` Specification `emitX64IndexedWinGuard_spec` -/
 
-/-- **Full `ZellicX86` Specification of `emitX64IndexedWinGuard` (Universal over ALL `QuietOracle`s):**
-    Proves directly on the production Zen 5 indexed `WinGuard` (using ONLY `rax` + `wReg` = `rdx`/`rcx`,
+/-- **Indexed guard prefix and legacy stack suffix (universal over quiet oracles).**
+    The production XMM suffix lies outside this trace. The indexed guard (using ONLY `rax` + `wReg` = `rdx`/`rcx`,
     covering BOTH leaf and internal-call modes, BOTH `needSpill = false/true`, BOTH pre-relaxation
     `jccRel32` and relaxed `jccRel8`, and ALL `span : UInt32 > 0`) that:
     - **On fast-path HIT (`indexedWinHits`):** lands at `Addr.add arena.codeSpan.base endOff` with

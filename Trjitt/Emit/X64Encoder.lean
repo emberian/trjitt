@@ -2315,6 +2315,14 @@ theorem pushByteList_append (buf : ByteArray) (xs ys : List Byte) :
 @[inline] def pushRexU8 (w r x b : Bool) : UInt8 :=
   (0x40 + (if w then 8 else 0) + (if r then 4 else 0) + (if x then 2 else 0) + (if b then 1 else 0)).toUInt8
 
+/-- SSE2 MOVQ. Both directions put the XMM index in ModRM.reg and the GPR
+    in r/m. The mandatory prefix precedes REX.W. -/
+@[inline] def pushMovq (buf : ByteArray) (opcode xmm : UInt8) (gpr : X64Reg) : ByteArray :=
+  let r := gpr.val.toUInt8
+  let rex := (0x48 : UInt8) ||| ((xmm &&& 8) >>> 1) ||| (r >>> 3)
+  let rm := (0xc0 : UInt8) ||| ((xmm &&& 7) <<< 3) ||| (r &&& 7)
+  ((((buf.push 0x66).push rex).push 0x0f).push opcode).push rm
+
 @[inline] def pushRexOpt (buf : ByteArray) (r x b : Bool) : ByteArray :=
   if r || x || b then buf.push (byteToU8 (rexByte false r x b)) else buf
 

@@ -9,16 +9,16 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Emit.X64Encoder
 open X64IsaLemmas X64Emit X64CodeBuf X64EmitOps
 
 /-- Classify opcodes by decoding an exemplar for each version. The common
-    classes only need register, shift or branch bounds. Keep operand-dependent
-    decoding (calls, endian widths) and rare cases on the general path. -/
+    exemplar uses width 16 so both endian opcodes decode when enabled.
+    The resulting four tables are closed terms, shared by all scans. -/
 private inductive Check where
-  | general | plain | store | jump | wide | shift32 | shift64 | exit
+  | invalid | call | callx | divisor | endian | plain | store | jump | wide | shift32 | shift64 | exit
   deriving BEq
 
-private def straightClasses (ver : Version) : ByteArray := Id.run do
+@[noinline] private def straightClasses (ver : Version) : ByteArray := Id.run do
   let mut classes := ByteArray.emptyWithCapacity 256
   for op in [:256] do
-    let probe := ByteArray.mk #[op.toUInt8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let probe := ByteArray.mk #[op.toUInt8, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     let kind : Check := match decodeAtWithMode ver probe 0 ver.staticSyscalls with
       | .ok (.ldx ..) | .ok (.alu32Reg ..) | .ok (.alu64Reg ..) => .plain
       | .ok (.stx ..) | .ok (.stImm ..) => .store
@@ -30,17 +30,21 @@ private def straightClasses (ver : Version) : ByteArray := Id.run do
       | .ok (.alu64Imm .lsh ..) | .ok (.alu64Imm .rsh ..) | .ok (.alu64Imm .arsh ..) => .shift64
       | .ok (.alu32Imm a ..) | .ok (.alu64Imm a ..) =>
         match a with
-        | .add | .sub | .mul | .or | .and | .neg | .xor | .mov | .hor64 | .shmul | .uhmul => .plain
-        | _ => .general
-      | _ => .general
+        | .div | .mod | .sdiv | .smod => .divisor
+        | _ => .plain
+      | .ok (.callSyscall ..) | .ok (.callImm ..) => .call
+      | .ok (.callReg ..) => .callx
+      | .ok (.endian ..) => .endian
+      | .error _ => .invalid
     classes := classes.push kind.ctorIdx.toUInt8
   return classes
 
-private def classes : Version → ByteArray
-  | .v0 => straightClasses .v0
-  | .v1 => straightClasses .v1
-  | .v2 => straightClasses .v2
-  | .v3 => straightClasses .v3
+-- A match with four identical applications is optimized into a dynamic
+-- call, rebuilding the table for each ELF. Keep a single shared array.
+private def tables : Array ByteArray :=
+  #[straightClasses .v0, straightClasses .v1, straightClasses .v2, straightClasses .v3]
+
+private def classes (ver : Version) := tables[ver.ctorIdx]!
 
 /-- Run the same decoder and static checks without materializing IR slots.
     In a successfully decoded stream the only zero opcode is the second
@@ -56,60 +60,62 @@ private def scan (ver : Version) (text tags : ByteArray) (n : Nat) :
     let regs := (raw >>> 8).toUInt8
     let dst := regs &&& 15
     let next := pc+1
+    let imm := (raw >>> 32).toUInt32
     if regs >= 0xb0 then none
-    else if (kind == Check.plain.ctorIdx.toUInt8 && dst < 10) ||
-        (kind == Check.store.ctorIdx.toUInt8 && dst <= 10) then
+    else if dst >= 10 then
+      if dst == 10 && (kind == Check.store.ctorIdx.toUInt8 ||
+          (raw.toUInt8 == 0x07 && ver.manualStackFrameBump && imm &&& 63 == 0)) then
+        scan ver text tags n fuel next bs
+      else none
+    else if kind == Check.plain.ctorIdx.toUInt8 || kind == Check.store.ctorIdx.toUInt8 then
       scan ver text tags n fuel next bs
-    else if kind == Check.jump.ctorIdx.toUInt8 && dst < 10 then
-      let off := Int16.ofUInt16 (raw >>> 16).toUInt16
-      let dest := (next : Int) + off.toInt
-      if dest < 0 || dest.toNat >= n || text.get! (8*dest.toNat) == 0 then none
-      else
-        let bs := bs.set dest.toNat
-        scan ver text tags n fuel next (if next < n then bs.set next else bs)
-    else if kind == Check.wide.ctorIdx.toUInt8 && dst < 10 then
+    else if kind == Check.wide.ctorIdx.toUInt8 then
       if next >= n || text.get! (8*next) != 0 then none
       else scan ver text tags n fuel (pc+2) bs
-    else if kind == Check.exit.ctorIdx.toUInt8 && dst < 10 then
+    else if kind == Check.jump.ctorIdx.toUInt8 ||
+        (kind == Check.call.ctorIdx.toUInt8 && regs >>> 4 == 1) then
+      let call := kind == Check.call.ctorIdx.toUInt8
+      let off := if call then (Int32.ofUInt32 imm).toInt
+                 else (Int16.ofUInt16 (raw >>> 16).toUInt16).toInt
+      let dest := (next : Int) + off
+      let bs := if next < n then bs.set next else bs
+      if dest < 0 || dest.toNat >= n || text.get! (8*dest.toNat) == 0 then
+        -- v3 unresolved calls trap at runtime, including LDDW middles.
+        if call && ver.staticSyscalls then scan ver text tags n fuel next bs else none
+      else scan ver text tags n fuel next (bs.set dest.toNat)
+    else if kind == Check.exit.ctorIdx.toUInt8 || kind == Check.call.ctorIdx.toUInt8 ||
+        (kind == Check.callx.ctorIdx.toUInt8 &&
+          (if ver.callxUsesDst then true else if ver.callxUsesSrc then regs < 0xa0 else imm < 10)) then
       scan ver text tags n fuel next (if next < n then bs.set next else bs)
-    else if dst < 10 && ((kind == Check.shift32.ctorIdx.toUInt8 && raw >>> 32 < 32) ||
-        (kind == Check.shift64.ctorIdx.toUInt8 && raw >>> 32 < 64)) then
+    else if (kind == Check.shift32.ctorIdx.toUInt8 && imm < 32) ||
+        (kind == Check.shift64.ctorIdx.toUInt8 && imm < 64) ||
+        (kind == Check.divisor.ctorIdx.toUInt8 && imm != 0) ||
+        (kind == Check.endian.ctorIdx.toUInt8 && (imm == 16 || imm == 32 || imm == 64)) then
       scan ver text tags n fuel next bs
-    else
-    match decodeAtWithMode ver text pc ver.staticSyscalls with
-    | .error _ => none
-    | .ok insn =>
-      match readRawWord text pc with
-      | none => none
-      | some word =>
-        match checkRegistersRaw ver pc word insn with
-        | .error _ => none
-        | .ok _ =>
-          match checkInsnStaticWithMode ver pc n insn ver.staticSyscalls with
-          | .error _ => none
-          | .ok _ =>
-            let next := pc + insn.slots
-            let bs := if insn.isBlockTerminator && next < n then bs.set next else bs
-            match insn with
-            | .ja off | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off
-            | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
-              let dest := jumpTargetPc pc off
-              if dest >= n || text.get! (8*dest) == 0 then none
-              else scan ver text tags n fuel next (bs.set dest)
-            | .callImm dest =>
-              if dest >= n || text.get! (8*dest) == 0 then
-                if ver.staticSyscalls then scan ver text tags n fuel next bs else none
-              else scan ver text tags n fuel next (bs.set dest)
-            | _ => scan ver text tags n fuel next bs
+    else none
+
+/-- Exposed separately so differential tests can detect any valid input
+    routed to the diagnostic verifier. -/
+def scan? (ver : Version) (text : ByteArray) (entry : Nat) : Option BitSet :=
+  let n := text.size / 8
+  if text.size % 8 == 0 && entry < n then
+    scan ver text (classes ver) n n 0 (((BitSet.empty n).set 0).set entry)
+  else none
 
 def verify (ver : Version) (cfg : AgaveConfig) (text : ByteArray) (entry : Nat) :
-    Except VerifyError PackedIrProg :=
+    Except VerifyError PackedIrProg := do
   let n := text.size / 8
-  let bs := ((BitSet.empty n).set 0).set entry
-  let checked := if text.size % 8 == 0 && entry < n then scan ver text (classes ver) n n 0 bs else none
-  match checked with
-  | some leaders => .ok ⟨ver, cfg, entry, n, ByteArray.empty, leaders, text⟩
-  | none => FastFrontend.verifyAndLiftPacked ver cfg text entry
+  let leaders ← match scan? ver text entry with
+    | some bs => pure bs
+    | none => do
+      -- Preserve canonical error ordering. If the ISA grows before the
+      -- table is updated, even the diagnostic path never lifts slots.
+      let prog ← verifyProgramWithConfig ver text entry cfg
+      let mut bs := BitSet.empty n
+      for i in [:n] do
+        if prog.isLeader[i]! then bs := bs.set i
+      pure bs
+  return ⟨ver, cfg, entry, n, ByteArray.empty, leaders, text⟩
 
 private def initial (n : Nat) : EmitState :=
   { targets := { mkFixedTargets n with skip := n }

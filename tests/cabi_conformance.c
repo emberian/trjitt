@@ -758,6 +758,26 @@ static void test_presets(void) {
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_QUICK, &quick), "quick ELF");
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_FULL, &full), "full ELF");
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_TIERED, &tier), "tiered ELF");
+    LeanSvmJitBatchItem jobs[] = {
+        {elf, size, LEAN_SVM_MODE_QUICK}, {NULL, size, 0}, {elf, size, LEAN_SVM_MODE_FULL},
+        {elf, size, 99}, {elf, size, LEAN_SVM_MODE_TIERED}, {ro, sizeof(ro), 0},
+        {elf + 1, size - 1, LEAN_SVM_MODE_QUICK}
+    };
+    LeanSvmJitBatchResult results[7];
+    CHECK(!lean_svm_jit_compile_batch_with_mode(NULL, 0, NULL), "empty batch");
+    CHECK(lean_svm_jit_compile_batch_with_mode(jobs, 1, NULL) < 0, "missing batch results");
+    CHECK(!lean_svm_jit_compile_batch_with_mode(jobs, 7, results), "mixed batch");
+    for (unsigned i = 0; i < 7; ++i) {
+        if (i == 0 || i == 2 || i == 4) {
+            CHECK(!results[i].status && results[i].program, "valid batch item");
+            uint64_t a, b;
+            const uint8_t *ref = lean_svm_jit_program_code(i == 2 ? full : quick, &a);
+            const uint8_t *got = lean_svm_jit_program_code(results[i].program, &b);
+            CHECK(ref && got && a && a == b && !memcmp(ref, got, a), "ordered batch bytes");
+        } else {
+            CHECK(results[i].status < 0 && !results[i].program, "isolated batch error");
+        }
+    }
     /* Both transient APIs keep heat on the cached image. */
     for (unsigned i = 0; i <= LEAN_SVM_TIER_THRESHOLD; ++i) {
         LeanSvmJitContext ctx = {.cu_remaining = 100};
@@ -784,6 +804,14 @@ static void test_presets(void) {
               lean_svm_jit_program_code_len(i < LEAN_SVM_TIER_THRESHOLD ? quick : full),
               "shared heat counter across both execution APIs");
     }
+    for (unsigned i = 0; i < LEAN_SVM_TIER_THRESHOLD; ++i) {
+        LeanSvmJitContext ctx = {.cu_remaining = 100};
+        CHECK(!lean_svm_jit_exec_program(results[4].program, &ctx) && ctx.cu_remaining == 95 &&
+              ctx.regs[0] == 0x1020304050607080ULL, "promote after freeing batch input");
+    }
+    CHECK(lean_svm_jit_program_code_len(results[4].program) ==
+          lean_svm_jit_program_code_len(full), "batch promotion");
+    for (unsigned i = 0; i < 7; ++i) lean_svm_jit_free_program(results[i].program);
     lean_svm_jit_free_program(quick);
     lean_svm_jit_free_program(full);
     lean_svm_jit_free_program(tier);

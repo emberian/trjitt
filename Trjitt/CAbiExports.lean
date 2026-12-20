@@ -176,6 +176,15 @@ theorem quick_x64_eq_fast (ir : PackedIrProg) (plan : MachPlan) :
   rw [← FastFinalize.applyX64Rel32Fixups_eq_fast]
   rfl
 
+private def verifyAndCompileUsing
+    (emit : OptPreset → UInt32 → PackedIrProg → MachPlan → ByteArray) (preset : OptPreset)
+    (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
+    (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
+  let ir0 ← FastFrontend.verifyAndLiftPacked ver cfg code entryPc
+  let irOpt := preset.pass.run ir0
+  let plan := buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
+  return emit preset arch irOpt plan
+
 def verifyAndCompilePackedWithPreset (preset : OptPreset)
     (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
     (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
@@ -306,13 +315,9 @@ def compileCodeWithRegistriesCAbi
     textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
     syscallKeys funcKeysAndPcs
 
-/-- `lean_svm_jit_compile_elf()` backing export.
-    Parses + relocates ELF64 `.so`, verifies `.text` under `verifyProgramWithConfig`, optimizes
-    via `cabiOptPass`, builds `MachPlan`, and emits native ARM64 (`arch=1`) or x86-64 (`arch=2`)
-    code alongside relocated `.rodata` and metadata (`#[status, version, entry_pc, rodata_vaddr]`). -/
-@[export trjitt_cabi_compile_elf_preset]
-def compileElfCAbiPreset (preset : OptPreset) (elf : ByteArray) (arch : UInt32) :
-    Array UInt64 × (ByteArray × ByteArray) :=
+private def compileElfUsing
+    (compile : Version → AgaveConfig → ByteArray → Nat → UInt32 → Except VerifyError ByteArray)
+    (elf : ByteArray) (arch : UInt32) : Array UInt64 × (ByteArray × ByteArray) :=
   match Trjitt.ElfReloc.loadRelocatedElf elf with
   | .error msg =>
     (#[(elfErrorMsgToCode msg).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
@@ -324,7 +329,7 @@ def compileElfCAbiPreset (preset : OptPreset) (elf : ByteArray) (arch : UInt32) 
       let cfg : AgaveConfig := {
         textVaddr := rel.textVaddr
       }
-      match verifyAndCompilePackedWithPreset preset ver cfg rel.text rel.entryPc arch with
+      match compile ver cfg rel.text rel.entryPc arch with
       | .error e =>
         (#[(verifyErrorToCode e).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
       | .ok bytes =>
@@ -333,6 +338,62 @@ def compileElfCAbiPreset (preset : OptPreset) (elf : ByteArray) (arch : UInt32) 
         else
           let roVaddr := if ver.lowerRodataVaddr then 0 else rel.rodataVaddr
           (#[0, versionToUInt64 ver, rel.entryPc.toUInt64, roVaddr], (bytes, rel.rodata))
+
+/-- `lean_svm_jit_compile_elf()` backing export.
+    Parses + relocates ELF64 `.so`, verifies `.text` under `verifyProgramWithConfig`, optimizes
+    via `cabiOptPass`, builds `MachPlan`, and emits native ARM64 (`arch=1`) or x86-64 (`arch=2`)
+    code alongside relocated `.rodata` and metadata (`#[status, version, entry_pc, rodata_vaddr]`). -/
+@[export trjitt_cabi_compile_elf_preset]
+def compileElfCAbiPreset (preset : OptPreset) (elf : ByteArray) (arch : UInt32) :
+    Array UInt64 × (ByteArray × ByteArray) :=
+  compileElfUsing (verifyAndCompilePackedWithPreset preset) elf arch
+
+/-- Keep the normal single-image compiler as the serial reference.
+Only the hot layout changes. Both finalizers use the existing fixups. -/
+def compileParallel (workers : Nat) (preset : OptPreset) (arch : UInt32)
+    (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
+  if arch == 1 then
+    let (cb, offs) := Arm64Emit.compileArm64BodyWithWorkers workers ir plan
+    Arm64Emit.applyArm64Fixups cb offs
+  else if arch == 2 then
+    let ((cb, offs), _) := X64Emit.compileX64LayoutWithWorkers workers ir plan
+    let tid := (X64Emit.mkFixedTargets ir.numSlots).pcTable
+    match preset with
+    | .quick => X64Emit.applyX64Rel32Fixups cb offs tid
+    | .full => FastFinalize.finalizeX64BytesFast cb offs tid
+  else ByteArray.empty
+
+abbrev ElfResult := Array UInt64 × ByteArray × ByteArray
+abbrev CompileItem := ByteArray × OptPreset
+
+def compileElfParallel (workers : Nat) (preset : OptPreset) (elf : ByteArray)
+    (arch : UInt32) : ElfResult :=
+  if workers ≤ 1 then compileElfCAbiPreset preset elf arch
+  else compileElfUsing (verifyAndCompileUsing (compileParallel workers) preset) elf arch
+
+/-- Use a single level of task parallelism. Large batches distribute whole
+images. A singleton distributes hot emission without nesting task waits. -/
+def compileBatch (items : Array CompileItem) (arch : UInt32) (workers : Nat := 8) :
+    Array ElfResult :=
+  if h : items.size = 1 then
+    let (elf,preset) := items[0]
+    #[compileElfParallel workers preset elf arch]
+  else
+    (ParallelEmit.orderedMap (fun (elf,preset) => compileElfCAbiPreset preset elf arch)
+      items.toList).toArray
+
+theorem compileBatch_ordered (items : Array CompileItem) (arch : UInt32) (workers : Nat)
+    (h : items.size ≠ 1) :
+    compileBatch items arch workers =
+      items.map (fun (elf,preset) => compileElfCAbiPreset preset elf arch) := by
+  simp only [compileBatch, h, ↓reduceDIte, ParallelEmit.orderedMap_eq]
+  rw [← Array.toList_map, Array.toArray_toList]
+
+#trjitt_verify_axioms compileBatch_ordered
+
+@[export trjitt_cabi_compile_batch]
+def compileBatchCAbi (items : Array CompileItem) (arch : UInt32) : Array ElfResult :=
+  compileBatch items arch
 
 @[export trjitt_cabi_compile_elf]
 def compileElfCAbi (elf : ByteArray) (arch : UInt32) :
@@ -762,7 +823,7 @@ theorem compileElfCAbiPreset_ok_preserves_semantics (preset : OptPreset)
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
             (Sbpf.runFuel prog sys fuel st)) := by
-  unfold compileElfCAbiPreset at hOk ⊢
+  unfold compileElfCAbiPreset compileElfUsing at hOk ⊢
   cases hrel : Trjitt.ElfReloc.loadRelocatedElf elf with
   | error msg =>
     simp only [hrel] at hOk

@@ -1,3 +1,4 @@
+import Trjitt.Backend.ParallelEmit
 import Trjitt.Backend.WindowEdges
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
@@ -1563,8 +1564,62 @@ structure QueuedWinMiss where
     |>.push exitCode.toUInt32.toUInt8
     |>.push aux
 
+private structure IslandHot where
+  buf : CodeBuf
+  offsets : Array UInt32
+  ooc : Array (UInt32 × ColdOocBlockDesc) := #[]
+  faults : Array QueuedFaultStub := #[]
+  misses : Array QueuedWinMiss := #[]
+  deopts : Array QueuedDeoptSlice := #[]
+  loads : Bool := false
+  stores : Bool := false
+
+/-- Keep the original island IDs for branch selection. Only labels after
+the fixed helper table are private. Queue order is also pool insertion order. -/
+private def linkHot (fixed : Nat) (dst : IslandHot) (base : Nat)
+    (part : ParallelEmit.Span × IslandHot) : IslandHot := Id.run do
+  let (r, src) := part
+  let ⟨cb, offsets, ooc, faults, misses, deopts, loads, stores⟩ := dst
+  let delta := (offsets.size - fixed).toUInt32
+  let rename (id : UInt32) := if id.toNat < fixed then id else id + delta
+  let mut offsets := offsets
+  for i in [r.lo:r.hi] do
+    offsets := offsets.set! i (src.offsets[i]! + base.toUInt32)
+  for i in [fixed:src.offsets.size] do
+    let off := src.offsets[i]!
+    offsets := offsets.push (if off == 0 then 0 else off + base.toUInt32)
+  let fs := ParallelEmit.relocate cb.fixupData src.buf.fixupData base.toUInt32 rename
+  let mut ooc := ooc
+  for (id,d) in src.ooc do ooc := ooc.push (rename id,d)
+  let mut faults := faults
+  for t in src.faults do faults := faults.push { t with targetId := rename t.targetId }
+  let mut misses := misses
+  for t in src.misses do
+    misses := misses.push { t with targetId := rename t.targetId, deoptTarget := rename t.deoptTarget,
+                                   resumeAfterGuard := rename t.resumeAfterGuard }
+  let mut deopts := deopts
+  for t in src.deopts do
+    deopts := deopts.push { t with targetId := rename t.targetId, resumeTarget := rename t.resumeTarget }
+  return ⟨{ cb with fixupData := fs }, offsets, ooc, faults, misses, deopts,
+    loads || src.loads, stores || src.stores⟩
+
+private def parallelIsland (fixed width : Nat) (isl : Arm64Island) (cut : Nat → Nat)
+    (emit : ParallelEmit.Span → CodeBuf → Array UInt32 → IslandHot)
+    (buf : CodeBuf) (offsets : Array UInt32) : IslandHot :=
+  if width == 0 then emit ⟨isl.startBlk,isl.endBlk⟩ buf offsets else
+  let chunks := ParallelEmit.orderedMap (fun (r : ParallelEmit.Span) =>
+    let n := r.hi - r.lo
+    let cb : CodeBuf := { bytes := ByteArray.emptyWithCapacity (n * 96)
+                          fixupData := FixupSlab.emptyWithCapacity (n * 4) }
+    (r, emit r cb (Array.replicate fixed 0))) (ParallelEmit.spans cut width isl.startBlk isl.endBlk)
+  let ⟨bytes,pcs,fs⟩ := buf
+  let (out,h) := ParallelEmit.concatChunksWithPrefixSum
+    (fun (c : ParallelEmit.Span × IslandHot) => c.2.buf.bytes) (linkHot fixed)
+    (bytes, { buf := ⟨ByteArray.empty,pcs,fs⟩, offsets }) chunks
+  ⟨⟨out,h.buf.pcOffs,h.buf.fixupData⟩, h.offsets, h.ooc, h.faults, h.misses, h.deopts, h.loads, h.stores⟩
+
 /-- Emit code and fixups. The first targets already contain the block offsets. -/
-def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
+def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
   let nBlks := plan.blocks.size
   let nSlots := ir.numSlots
   -- Build fast `pc -> blockId` lookup table (`UInt32` array, `0xFFFFFFFF` if non-leader)
@@ -1670,7 +1725,12 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
     buf := emitPrologueToBuf buf plan.version plan.cfg plan.hasInternalCalls entryTgt
     -- 2. Emit each `<= 640 KiB` island (hot blocks + island-local cold footer!)
     let edges := WindowEdges.plan ir plan.blocks
-    for isl in islands do
+    let emitHot (isl : Arm64Island) (r : ParallelEmit.Span) (initial : CodeBuf)
+        (initOffs : Array UInt32) : IslandHot := Id.run do
+      let mut buf := initial
+      let mut targetOffs := initOffs
+      let mut hasGuardedLoad := false
+      let mut hasGuardedStore := false
       let mut nextBody : Option UInt32 := none
       let mut nextOoc : Option UInt32 := none
       let mut islandOocTargets : Array (UInt32 × ColdOocBlockDesc) := #[]
@@ -1679,7 +1739,7 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
       let mut islandDeopts     : Array QueuedDeoptSlice := #[]
       let isNearInIsland (tgtId : UInt32) : Bool :=
         tgtId.toNat < blkToIsland.size && blkToIsland[tgtId.toNat]! == isl.islandId
-      for bi in IdxRange.mk isl.startBlk isl.endBlk do
+      for bi in IdxRange.mk r.lo r.hi do
         let blk := plan.blocks[bi]!
         let blkByteOff := buf.bytes.size.toUInt32
         targetOffs := targetOffs.set! bi blkByteOff
@@ -1881,6 +1941,20 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
             buf := emitBToTarget buf epOverrunId
           else
             buf := emitBToTarget buf (pcToBlk fallPc)
+      return ⟨buf, targetOffs, islandOocTargets, islandFaultStubs, islandWinMisses, islandDeopts,
+        hasGuardedLoad, hasGuardedStore⟩
+    for isl in islands do
+      let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) isl.endBlk
+      let width := if workers ≤ 1 || nBlks < 512 then 0 else
+        max 256 ((isl.endBlk - isl.startBlk + workers - 1) / workers)
+      let ⟨out, offs, islandOocTargets, islandFaultStubs, islandWinMisses, islandDeopts, ld, wr⟩ :=
+        parallelIsland dynBase width isl cut (emitHot isl) buf targetOffs
+      buf := out
+      targetOffs := offs
+      hasGuardedLoad := hasGuardedLoad || ld
+      hasGuardedStore := hasGuardedStore || wr
+      let isNearInIsland (tgtId : UInt32) : Bool :=
+        tgtId.toNat < blkToIsland.size && blkToIsland[tgtId.toNat]! == isl.islandId
       -- Flush this island's ultra-compact cold footer (`2` words/fault stub, `2` words/OOC, `5` words/deopt!)
       let coldEnv : EmitEnv := { baseEnv with isNearBlock := isNearInIsland }
       for stub in islandFaultStubs do
@@ -2072,6 +2146,9 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
             0x80000000 ||| emptyWordOff
         buf := buf.emitU32LE off
     return (buf, targetOffs)
+
+def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
+  compileArm64BodyWithWorkers 1 ir plan
 
 /-- Reconstruct the optional leader PC map from the block targets in emission order. -/
 def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=

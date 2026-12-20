@@ -378,6 +378,7 @@ structure Opts where
   full     : Bool := false
   stages   : Bool := false
   breakdown : Bool := false
+  parallelCompile : Bool := false
   quick    : Bool := false
 
 def parseOpts (args : List String) : Except String Opts := do
@@ -389,6 +390,7 @@ def parseOpts (args : List String) : Except String Opts := do
       | none => throw "bench-mainnet: missing <dir> argument"
     | "--exec" :: tl => go tl dir? { o with exec := true }
     | "--quick" :: tl => go tl dir? { o with quick := true }
+    | "--parallel-compile" :: tl => go tl dir? { o with parallelCompile := true }
     | "--breakdown" :: tl => go tl dir? { o with breakdown := true }
     | "--stages" :: tl => go tl dir? { o with stages := true }
     | "--full" :: tl => go tl dir? { o with full := true }
@@ -488,7 +490,29 @@ private def benchBreakdown (name : String) (elf : ByteArray) : IO Unit := do
       kbOf s.table, toString (s.hot + s.stubs + s.pool + s.table), toString s.blocks,
       toString s.total, if s.callx then "callx" else "direct", msOf qns, msOf fns]
 
-/-- `trjitt bench-mainnet <dir> [--stages] [--breakdown] [--exec] [--quick|--full]
+/-- Compare the complete result, including status, entry, relocated data
+and every fixed-up byte. Load input files before either clock starts. -/
+def benchParallel (files : Array IO.FS.DirEntry) (preset : CAbiExports.OptPreset)
+    (arch : UInt32) : IO Unit := do
+  let items : Array CAbiExports.CompileItem ← files.mapM fun f => do
+    return (← IO.FS.readBinFile f.path, preset)
+  let force := fun (rs : Array CAbiExports.ElfResult) => rs.size
+  let (serial, t1) ← timed (fun _ => items.map fun (elf,p) =>
+    CAbiExports.compileElfCAbiPreset p elf arch) force
+  let (batch, tn) ← timed (fun _ => CAbiExports.compileBatch items arch) force
+  unless batch.size == files.size do throw <| IO.userError "missing compilation results"
+  let mut total := 0
+  for h : i in [:files.size] do
+    let expected := serial[i]!
+    unless expected.1[0]! == 0 do
+      throw <| IO.userError s!"{files[i].fileName} failed with {expected.1[0]!.toInt64}"
+    unless expected == batch[i]! do
+      throw <| IO.userError s!"{files[i].fileName} differs at index {i}"
+    total := total + expected.2.1.size
+  IO.println "arch,preset,images,nativeBytes,serialMs,parallelMs,speedup"
+  IO.println s!"{arch},{repr preset},{items.size},{total},{msOf t1},{msOf tn},{fixed3 t1 tn}"
+
+/-- `trjitt bench-mainnet <dir> [--stages] [--breakdown] [--parallel-compile] [--exec] [--quick|--full]
     [--only <file.so>] [--md <out.md>]`. -/
 def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.runFuel)
     (args : List String) : IO UInt32 := do
@@ -502,6 +526,10 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
   if files.isEmpty then
     throw <| IO.userError s!"bench-mainnet: no .so files in {opts.dir}"
   if opts.quick && opts.full then throw <| IO.userError "select either --quick or --full"
+  if opts.parallelCompile then
+    let arch ← hostArch
+    benchParallel files (if opts.full then .full else .quick) (if arch == .arm64 then 1 else 2)
+    unless opts.exec || opts.stages || opts.breakdown do return 0
   if opts.breakdown then
     IO.println "file,x64Preset,hotCodeKiB,coldStubKiB,coldPoolKiB,pcTableKiB,codeBytes,reachableBlocks,totalBlocks,dispatch,quickCompileMs,fullCompileMs"
     for e in files do benchBreakdown e.fileName (← IO.FS.readBinFile e.path)

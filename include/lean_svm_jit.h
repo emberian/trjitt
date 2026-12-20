@@ -101,6 +101,30 @@ int64_t  lean_svm_jit_compile_program(const uint8_t *elf, uint64_t elf_len,
  * Concurrent executions may finish on quick. Join all users before freeing. */
 int64_t  lean_svm_jit_compile_program_with_mode(const uint8_t *elf, uint64_t elf_len,
                                                 uint32_t mode, LeanSvmCompiledProgram **out_prog);
+typedef struct {
+    const uint8_t *elf;
+    uint64_t elf_len;
+    uint32_t mode;
+} LeanSvmJitBatchItem;
+
+typedef struct {
+    int64_t status;
+    LeanSvmCompiledProgram *program;
+} LeanSvmJitBatchResult;
+
+/* Compile independent images on Lean's worker pool. A singleton batch
+ * parallelizes large hot layouts. Inputs are borrowed until return.
+ * A zero return means all results are populated in input order, including
+ * per-item errors (negative status, NULL program). Free each success with
+ * lean_svm_jit_free_program. On a call-level error no results are written.
+ * Both arrays may be NULL for count zero and must otherwise be disjoint. */
+int64_t lean_svm_jit_compile_batch_with_mode(const LeanSvmJitBatchItem *items, size_t count,
+                                            LeanSvmJitBatchResult *results);
+
+/* Borrow an immutable snapshot of the active code and its length. It
+ * remains valid through promotion until the program is freed. */
+const uint8_t *lean_svm_jit_program_code(const LeanSvmCompiledProgram *prog, uint64_t *len);
+
 /* Active emitted bytes, excluding retained old code, padding and read-only ELF data.
  * NULL returns 0. */
 uint64_t lean_svm_jit_program_code_len(const LeanSvmCompiledProgram *prog);

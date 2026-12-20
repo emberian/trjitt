@@ -1,3 +1,4 @@
+import Trjitt.Backend.ParallelEmit
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.LoopSuperblock
 import Trjitt.AxiomGate
@@ -70,6 +71,11 @@ abbrev fixupKindPcTableEntry : UInt8 := 4
 
 /-- Fixed target IDs allocated in `targetOffs : Array UInt32` right after `[0 .. numSlots)`. -/
 structure FixedTargets where
+  -- Workers store just [firstPC,lastPC) followed by dynamic labels.
+  -- The final layout uses the identity map (skip = 0).
+  firstPC : Nat := 0
+  lastPC : Nat := 0
+  skip : Nat := 0
   frameBias          : Nat := 0
   numSlots          : Nat
   epilogueCommon    : UInt32
@@ -94,6 +100,24 @@ structure FixedTargets where
   coldMidShared       : UInt32 := 0
   coldOocBase         : UInt32
   deriving Inhabited
+
+@[inline] private def targetIndex (t : FixedTargets) (id : Nat) : Nat :=
+  if t.skip == 0 then id
+  else if t.firstPC ≤ id && id < t.lastPC then id - t.firstPC
+  else if id ≥ t.skip + (t.lastPC - t.firstPC) then id - t.skip
+  else 0xffffffff
+
+theorem privateLabel_index (t : FixedTargets) (k : Nat)
+    (h : t.lastPC ≤ t.skip + (t.lastPC - t.firstPC)) (hk : t.lastPC - t.firstPC ≤ k) :
+    targetIndex t (k + t.skip) = k := by
+  simp only [targetIndex, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  split
+  · omega
+  split
+  · omega
+  split <;> omega
+
+#trjitt_verify_axioms privateLabel_index
 
 def mkFixedTargets (numSlots : Nat) : FixedTargets where
   numSlots            := numSlots
@@ -174,7 +198,7 @@ structure EmitState extends EmitTasks where
 namespace EmitState
 
 @[inline] def setTargetOff (st : EmitState) (tid : UInt32) (off : Nat) : EmitState :=
-  let idx := tid.toNat
+  let idx := targetIndex st.targets tid.toNat
   match st with
   | ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩ =>
@@ -193,7 +217,7 @@ namespace EmitState
   match st with
   | ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩ =>
-    let tid := targetOffs.size.toUInt32
+    let tid := (targetOffs.size + targets.skip).toUInt32
     (⟨⟨targets, targetOffs.push 0, faultDescs, faultStubs, exitStubs,
       coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩, tid)
 
@@ -209,7 +233,7 @@ namespace EmitState
   match st with
   | ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩ =>
-    let tid := targetOffs.size.toUInt32
+    let tid := (targetOffs.size + targets.skip).toUInt32
     let fIdx := faultDescs.size.toUInt32
     (⟨⟨targets, targetOffs.push 0, faultDescs.push desc,
       faultStubs.push { targetId := tid, faultIdx := fIdx }, exitStubs,
@@ -219,7 +243,7 @@ namespace EmitState
   match st with
   | ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩ =>
-    let tid := targetOffs.size.toUInt32
+    let tid := (targetOffs.size + targets.skip).toUInt32
     (⟨⟨targets, targetOffs.push 0, faultDescs, faultStubs,
       exitStubs.push { targetId := tid, haltPc := haltPc, cuRefund := cuRefund.toUInt32 },
       coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩, tid)
@@ -689,7 +713,8 @@ theorem emitLocalBranch_short (b : CodeBuf) (cc : Option X64Cond) (id target : U
 #trjitt_verify_axioms emitLocalBranch_short
 
 @[inline] private def boundOffset (st : EmitState) (id : UInt32) : UInt32 :=
-  if h : id.toNat < st.targetOffs.size then st.targetOffs[id.toNat] else 0
+  let i := targetIndex st.targets id.toNat
+  if h : i < st.targetOffs.size then st.targetOffs[i] else 0
 
 /-- Emit CU refund + jump to target when exiting a block early (`refund > 0` rare path). -/
 def emitBranchWithOptionalRefund (b : CodeBuf) (cc? : Option X64Cond) (tgtId : UInt32)
@@ -1739,8 +1764,110 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 
 /-! ## 6. Pass 1: Full-Program `compileX64CodeBuf` -/
 
+/-- Preserve virtual label IDs without replicating the full PC, helper
+and OOC table per worker. Offset zero means unbound, so reserve one byte
+before the first leader. The merged queues feed one program-wide pool. -/
+private def privateHot (blocks : Array MachBlock) (targets : FixedTargets) (fixed : Nat)
+    (r : ParallelEmit.Span) : EmitState := Id.run do
+  let mut firstPC := targets.numSlots
+  let mut lastPC := 0
+  for i in [r.lo:r.hi] do
+    let pc := blocks[i]!.startPc.toNat
+    firstPC := min firstPC pc
+    lastPC := max lastPC (pc + 1)
+  let width := lastPC - firstPC
+  let count := r.hi - r.lo
+  return { targets := { targets with firstPC, lastPC, skip := fixed - width }
+           targetOffs := Array.replicate width 0
+           cb := (CodeBuf.emptyWithCapacity (count * 120 + 1) count (count * 5)).emitU8 0
+           faultDescs := #[], faultStubs := #[], exitStubs := #[], coldDeopts := #[] }
+
+/-- A short backward jump can pin earlier relaxation sites. Only the
+leading 128 bytes can see a previous chunk. Inspect the original fixups
+before rebasing and keep the serial layout if a short edge crosses a cut. -/
+private def crossesCut (prev cur : EmitState) : Bool := Id.run do
+  let n := prev.cb.bytes.size
+  if n ≤ 128 then return true
+  for i in [:cur.cb.fixupData.size] do
+    let (p,id,_) := cur.cb.fixupData.read i
+    if p > 130 then break
+    if id.toNat < prev.targets.numSlots then
+      let off := boundOffset prev id
+      if off != 0 && n + p.toNat ≤ off.toNat + 129 then return true
+  return false
+
+private def independent : List (ParallelEmit.Span × EmitState) → Bool
+  | a :: b :: cs => !crossesCut a.2 b.2 && independent (b :: cs)
+  | _ => true
+
+/-- Replay stub insertions by local allocation order. Hash table iteration
+order later controls the physical placement of the shared bodies. -/
+private def linkHot (plan : MachPlan) (fixed : Nat) (dst : EmitState) (base : Nat)
+    (part : ParallelEmit.Span × EmitState) : EmitState := Id.run do
+  let (r,src) := part
+  let shift := (base - 1).toUInt32
+  let ⟨⟨tgts, offsets, descs, faults, exits, deopts, stubs, pool, loads, stores⟩, cb⟩ := dst
+  let mut offsets := offsets
+  let mut pcs := cb.pcOffs
+  for i in [r.lo:r.hi] do
+    let pc := plan.blocks[i]!.startPc.toNat
+    let off := src.targetOffs[pc - src.targets.firstPC]! + shift
+    offsets := offsets.set! pc off
+    pcs := if pc < pcs.size then pcs.set! pc off else pcs.push off
+  let mut stubs := stubs
+  let entries := src.sharedStubs.toArray.qsort fun a b => a.2 < b.2
+  let mut j := 0
+  let start := fixed - src.targets.skip
+  let mut ids := Array.emptyWithCapacity (src.targetOffs.size - start)
+  for i in [start:src.targetOffs.size] do
+    let fresh := offsets.size.toUInt32
+    let mut id := fresh
+    if j < entries.size && entries[j]!.2.toNat == i + src.targets.skip then
+      let key := entries[j]!.1
+      j := j+1
+      match stubs[key]? with
+      | some existing => id := existing
+      | none => stubs := stubs.insert key fresh
+    if id == fresh then
+      let off := src.targetOffs[i]!
+      offsets := offsets.push (if off == 0 then 0 else off + shift)
+    ids := ids.push id
+  let rename := fun (id : UInt32) => if id.toNat < fixed then id else ids[id.toNat-fixed]!
+  let fs := ParallelEmit.relocate cb.fixupData src.cb.fixupData shift rename
+  let faultBase := descs.size.toUInt32
+  let mut faults := faults
+  for t in src.faultStubs do
+    faults := faults.push ⟨rename t.targetId, t.faultIdx + faultBase⟩
+  let mut exits := exits
+  for t in src.exitStubs do exits := exits.push { t with targetId := rename t.targetId }
+  let mut deopts := deopts
+  for t in src.coldDeopts do
+    let ext := t.external.map fun (m,a,h) => (rename m, rename a, rename h)
+    deopts := deopts.push { t with targetId := rename t.targetId, rejoinTgt := rename t.rejoinTgt,
+                                    external := ext, loopOoc := t.loopOoc.map rename }
+  return ⟨⟨tgts, offsets, descs ++ src.faultDescs, faults, exits, deopts, stubs, pool,
+    loads || src.hasWinExtLoad, stores || src.hasWinExtStore⟩, ⟨cb.bytes, pcs, fs⟩⟩
+
+private def parallelHot (plan : MachPlan) (workers fixed : Nat) (cut : Nat → Nat)
+    (emit : EmitState → ParallelEmit.Span → EmitState) (st : EmitState) : EmitState :=
+  let n := plan.blocks.size
+  if workers ≤ 1 || n < 512 then emit st ⟨0,n⟩ else
+  let width := max 256 ((n + workers - 1) / workers)
+  let targets := st.targets
+  let blocks := plan.blocks
+  let chunks := ParallelEmit.orderedMap (fun (r : ParallelEmit.Span) =>
+    (r, emit (privateHot blocks targets fixed r) r)) (ParallelEmit.spans cut width 0 n)
+  if !independent chunks then emit st ⟨0,n⟩ else
+  let ⟨tasks, ⟨buf, pcs, fs⟩⟩ := st
+  let (out,s) := ParallelEmit.concatChunksWithPrefixSum
+    (fun (c : ParallelEmit.Span × EmitState) =>
+      let bs := c.2.cb.bytes
+      bs.copySlice 1 ByteArray.empty 0 (bs.size - 1) false) (linkHot plan fixed)
+    (buf, ⟨tasks, ⟨ByteArray.empty, pcs, fs⟩⟩) chunks
+  ⟨s.toEmitTasks, ⟨out, s.cb.pcOffs, s.cb.fixupData⟩⟩
+
 /-- Build the complete Zen 5 Pass-1 `CodeBuf` and integer `targetOffs` table for `(ir, plan)`. -/
-def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array UInt32) × UInt32 :=
+def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array UInt32) × UInt32 :=
   let numSlots := ir.numSlots
   let targets := { mkFixedTargets numSlots with frameBias := x64FrameBias ir plan.cfg }
   let numColdOoc := plan.coldOocDescs.size
@@ -1781,14 +1908,18 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
     emitX64Prologue b entryTgt targets.refreshWinTables fallthroughEntry targets.frameBias
   let edges := WindowEdges.plan ir plan.blocks
   -- 2. Emit all hot `MachBlock`s in layout order.
-  let st := Id.run do
-    let mut s := st
+  -- Do not hand the indirect-call table or cold descriptors to the task
+  -- manager. Neither is read in hot emission.
+  let hotPlan := { plan with coldOocDescs := #[], faultDescs := #[], callxTable := #[] }
+  let emit (start : EmitState) (r : ParallelEmit.Span) : EmitState := Id.run do
+    let plan := hotPlan
+    let mut s := start
     let mut body := none
-    for i in [:plan.blocks.size] do
+    for i in [r.lo:r.hi] do
       let blk := plan.blocks[i]!
       let nextStart? :=
         if i + 1 < plan.blocks.size then some plan.blocks[i + 1]!.startPc.toNat else none
-      let oocRaw := if blk.blockId.toNat < blockOocMap.size then blockOocMap[blk.blockId.toNat]! else 0xFFFFFFFF
+      let oocRaw : UInt32 := if blk.blockId.toNat < blockOocMap.size then blockOocMap[blk.blockId.toNat]! else 0xFFFFFFFF
       let oocTgt? := if oocRaw == 0xFFFFFFFF then none else some oocRaw
       let edge := edges[i]!
       let mut route := none
@@ -1800,6 +1931,8 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       s := emitX64Block ir plan s i blk nextStart? oocTgt? edge.kind body route childOoc
       body := route.map Prod.fst
     return s
+  let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) plan.blocks.size
+  let st := parallelHot plan workers initTargetsCount cut emit st
   let hotEnd := st.cb.bytes.size.toUInt32
   -- 3. Deopt through the shared stepper for linear slices, native replay otherwise.
   let st := Id.run do
@@ -2020,6 +2153,9 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       if offs[pc]! == 0 then offs := offs.set! pc overrun
     return offs
   ((st.cb, offs), hotEnd)
+
+def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array UInt32) × UInt32 :=
+  compileX64LayoutWithWorkers 1 ir plan
 
 /-- Normal emission discards the section boundary used by the benchmark. -/
 def compileX64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=

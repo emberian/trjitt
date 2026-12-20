@@ -1,0 +1,12 @@
+[package]
+name = "block-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "block-replay"
+path = "main.rs"
+
+[dependencies]
+solana-sbpf = { path = "../sbpf", default-features = false, features = ["jit", "trjitt-jit"] }

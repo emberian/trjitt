@@ -37,7 +37,7 @@ extern "C" {
 #define LEAN_SVM_MM_HEAP_START   0x300000000ULL
 #define LEAN_SVM_MM_INPUT_START  0x400000000ULL
 
-/* Exact ABI-locked JIT context (`0xCC0` = 3264 bytes) */
+/* Fixed-layout JIT context (`0xCC0` = 3264 bytes) */
 typedef struct LeanSvmJitContext {
     uint64_t regs[11];            /* 0x00: sBPF r0..r10 */
     uint64_t cu_remaining;        /* 0x58: compute units remaining */

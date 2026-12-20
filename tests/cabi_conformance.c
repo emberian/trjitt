@@ -588,6 +588,63 @@ static void test_dlopen_shared_lib(const char *so_path) {
     dlclose(h);
 }
 
+typedef struct {
+    uint64_t replacement;
+    int reject_store;
+    int abort;
+} WindowTest;
+
+static int64_t window_callback(TrjittNativeCtx *ctx) {
+    WindowTest *state = ctx->user_data;
+    CHECK(ctx->fault_kind == TRJITT_FAULT_NONE, "ordinary syscall clears prior hint");
+    if (ctx->syscall_id == 1) {
+        trjitt_host_regions_unchanged(ctx);
+        return 0;
+    }
+    CHECK(ctx->syscall_id == 2, "second syscall");
+    if (state->abort) {
+        ctx->regs[0] = 57;
+        ctx->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+        return ctx->exit_code;
+    }
+    /* Legacy success callback. Repoint both views and optionally revoke writes. */
+    ctx->input_ptr = ctx->input_wptr = (uint8_t *)&state->replacement;
+    ctx->input_wlen = state->reject_store ? 0 : sizeof(uint64_t);
+    return 0;
+}
+
+static void test_syscall_windows(void) {
+    SbpfWord code[] = {
+        sbpf(0x85, 0, 0, 0, 1), sbpf(0x85, 0, 0, 0, 2),
+        sbpf(0x79, 0, 6, 0, 0), sbpf(0x07, 0, 0, 0, 1),
+        sbpf(0x7b, 6, 0, 0, 0), sbpf(0x95, 0, 0, 0, 0)
+    };
+    TrjittHostProgram *prog = NULL;
+    CHECK(trjitt_host_compile((const uint8_t *)code, sizeof(code), 0, 3, &prog) == 0,
+          "compile syscall window test");
+    for (int mode = 0; mode < 3; ++mode) {
+        uint64_t original = 17;
+        WindowTest state = {40, mode == 1, mode == 2};
+        TrjittNativeCtx ctx = {.cu = 100, .syscall_trampoline = window_callback, .user_data = &state,
+            .input_ptr = (uint8_t *)&original, .input_len = sizeof(original),
+            .input_wptr = (uint8_t *)&original, .input_wlen = sizeof(original)};
+        ctx.regs[6] = LEAN_SVM_MM_INPUT_START;
+        int64_t rc = trjitt_host_exec(prog, &ctx);
+        CHECK(original == 17, "no stale store");
+        if (state.abort) {
+            CHECK(rc == TRJITT_HOST_EXIT_SYSCALL_ABORT && ctx.halt_pc == 1 && ctx.regs[0] == 57,
+                  "abort restores registers and reports syscall PC");
+        } else if (state.reject_store) {
+            CHECK(rc == TRJITT_HOST_EXIT_ACCESS_VIOL && state.replacement == 40 &&
+                  ctx.fault_kind == TRJITT_FAULT_STORE_AV, "revoked write after syscall");
+        } else {
+            CHECK(rc == 0 && ctx.regs[0] == 41 && state.replacement == 41 &&
+                  ctx.fault_kind == TRJITT_FAULT_NONE, "refresh legacy read and write views");
+        }
+    }
+    trjitt_host_free(prog);
+}
+
 static void test_host_entry(void) {
     const uint8_t code[] = {0xb7, 0, 0, 0, 42, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0};
     TrjittHostProgram *p = NULL;
@@ -614,6 +671,7 @@ static void test_host_entry(void) {
 int main(int argc, char **argv) {
     test_abi_version_parse_and_verify();
     test_host_entry();
+    test_syscall_windows();
     test_exec_native_callreg_and_syscalls();
     test_run_elf_and_litesvm();
 

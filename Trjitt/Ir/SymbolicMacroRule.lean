@@ -65,19 +65,6 @@ def noInteriorLeaders (p : PackedIrProg) (pc : Nat) : Nat → Bool
   | 0     => true
   | j + 1 => !p.isLeader (pc + j + 1) && noInteriorLeaders p pc j
 
-/-- Check interior incoming-edge safety for diamond/branching macros:
-    every interior slot `pc + j` (`1 ≤ j < span`) must not be `entryPc` and must have
-    `inDeg == 1` (or `== 2` at `allowDeg2Idx` when `allowDeg2Idx ≠ 0`). -/
-def diamondInteriorSafe (p : PackedIrProg) (flow : ExactFlow) (pc span allowDeg2Idx : Nat) : Bool :=
-  let rec go : Nat → Bool
-    | 0 => true
-    | rem + 1 =>
-      let j := rem + 1
-      let q := pc + j
-      let maxDeg : UInt8 := if allowDeg2Idx != 0 && j == allowDeg2Idx then 2 else 1
-      (q != p.entryPc) && (flow.inDegOf q == maxDeg) && go rem
-  (!flow.hasCallReg || noInteriorLeaders p pc (span - 1)) && go (span - 1)
-
 private theorem smr_u8_shl_getLsbD (x s : UInt8) (hs : s.toNat < 8) (i : Nat) (hi : i < 8) :
     (x <<< s).toBitVec.getLsbD i =
       (decide (s.toNat ≤ i) && x.toBitVec.getLsbD (i - s.toNat)) := by
@@ -97,6 +84,270 @@ private theorem smr_u8_shr_getLsbD (x s : UInt8) (hs : s.toNat < 8) (i : Nat) :
   rw [UInt8.toBitVec_shiftRight]
   change (x.toBitVec >>> (s.toBitVec % 8#8).toNat).getLsbD i = _
   rw [hmod, BitVec.getLsbD_ushiftRight]
+
+/-- Tail-recursive fallback for `noInteriorLeadersFast` near the end of `.text` or for `k > 56`. -/
+def noInteriorLeadersLoop (p : PackedIrProg) (pc : Nat) : Nat → Bool
+  | 0     => true
+  | j + 1 => if p.isLeader (pc + j + 1) then false else noInteriorLeadersLoop p pc j
+
+private theorem noInteriorLeadersLoop_eq (p : PackedIrProg) (pc : Nat) :
+    ∀ k, noInteriorLeadersLoop p pc k = noInteriorLeaders p pc k
+  | 0     => rfl
+  | j + 1 => by
+    unfold noInteriorLeadersLoop noInteriorLeaders
+    rw [noInteriorLeadersLoop_eq p pc j]
+    cases p.isLeader (pc + j + 1) <;> rfl
+
+/-- `O(1)` 64-bit word-mask fast path for `noInteriorLeaders` (`1` unaligned `UInt64` load +
+    shift + mask whenever `[pc + 1, pc + k]` fits in an in-bounds 8-byte `BitSet` window,
+    covering >99% of calls for all `k ≤ 15`). -/
+@[inline] def noInteriorLeadersFast (p : PackedIrProg) (pc k : Nat) : Bool :=
+  if k == 0 then true
+  else
+    let lo := pc + 1
+    let byteIdx := lo / 8
+    let bitOff := lo % 8
+    if bitOff + k ≤ 64 && byteIdx + 8 ≤ p.leaders.bytes.size then
+      let w := FastByteSlab.baReadU64LE p.leaders.bytes byteIdx
+      let mask : UInt64 := 0xFFFFFFFFFFFFFFFF >>> (64 - k).toUInt64
+      ((w >>> bitOff.toUInt64) &&& mask) == 0
+    else
+      noInteriorLeadersLoop p pc k
+
+section NoInteriorLeadersProof
+
+private theorem smr_u8_testBit_iff (x : UInt8) (k : Nat) (hk : k < 8) :
+    (((x >>> k.toUInt8) &&& (1 : UInt8)) == 1) = x.toBitVec.getLsbD k := by
+  have hkn : k.toUInt8.toNat = k := by
+    simp [Nat.toUInt8, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show k < 256 by omega)]
+  have h1bit : ∀ j : Fin 8, (1 : UInt8).toBitVec.getLsbD j.val = decide (j.val = 0) := by decide
+  have hiff : (((x >>> k.toUInt8) &&& (1 : UInt8)) == 1) = true ↔ x.toBitVec.getLsbD k = true := by
+    constructor
+    · intro h
+      have heq := beq_iff_eq.mp h
+      have h0 := congrArg (fun u : UInt8 => u.toBitVec.getLsbD 0) heq
+      rw [UInt8.toBitVec_and, BitVec.getLsbD_and, smr_u8_shr_getLsbD _ k.toUInt8 (by omega) 0,
+          hkn, Nat.add_zero, h1bit ⟨0, by omega⟩] at h0
+      simpa using h0
+    · intro h
+      apply beq_iff_eq.mpr
+      apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro j hj
+      rw [UInt8.toBitVec_and, BitVec.getLsbD_and, smr_u8_shr_getLsbD _ k.toUInt8 (by omega) j,
+          hkn, h1bit ⟨j, hj⟩]
+      by_cases hj0 : j = 0
+      · subst hj0; simpa using h
+      · simp [hj0]
+  cases hb : x.toBitVec.getLsbD k with
+  | true => exact hiff.mpr hb
+  | false =>
+    cases h2 : (((x >>> k.toUInt8) &&& (1 : UInt8)) == 1) with
+    | false => rfl
+    | true => rw [hiff] at h2; rw [hb] at h2; cases h2
+
+private theorem smr_u8_toUInt32_getLsbD (x : UInt8) (i : Nat) :
+    x.toUInt32.toBitVec.getLsbD i = (decide (i < 8) && x.toBitVec.getLsbD i) := by
+  have h : x.toUInt32.toBitVec = x.toBitVec.setWidth 32 := by
+    apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_setWidth]
+    have hx : x.toNat < 256 := x.toBitVec.isLt
+    change x.toUInt32.toNat = x.toNat % 2 ^ 32
+    rw [UInt8.toNat_toUInt32]; exact (Nat.mod_eq_of_lt (by omega)).symm
+  rw [h, BitVec.getLsbD_setWidth]
+  by_cases hi : i < 8
+  · simp [hi, show i < 32 by omega]
+  · simp [hi, BitVec.getLsbD_of_ge x.toBitVec i (by omega)]
+
+private theorem smr_u32_shl_getLsbD (x s : UInt32) (hs : s.toNat < 32) (i : Nat) (hi : i < 32) :
+    (x <<< s).toBitVec.getLsbD i = (decide (s.toNat ≤ i) && x.toBitVec.getLsbD (i - s.toNat)) := by
+  have hm : (s.toBitVec % 32#32).toNat = s.toNat := by
+    rw [BitVec.toNat_umod]; change s.toNat % 32 = s.toNat; exact Nat.mod_eq_of_lt hs
+  rw [UInt32.toBitVec_shiftLeft]
+  change (x.toBitVec <<< (s.toBitVec % 32#32).toNat).getLsbD i = _
+  rw [hm, BitVec.getLsbD_shiftLeft]
+  by_cases hlt : i < s.toNat
+  · simp [hi, hlt, show ¬ (s.toNat ≤ i) by omega]
+  · simp [hi, hlt, show s.toNat ≤ i by omega]
+
+private theorem smr_u32_toUInt64_getLsbD (x : UInt32) (i : Nat) :
+    x.toUInt64.toBitVec.getLsbD i = (decide (i < 32) && x.toBitVec.getLsbD i) := by
+  have h : x.toUInt64.toBitVec = x.toBitVec.setWidth 64 := by
+    apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_setWidth]
+    have hx : x.toNat < 2 ^ 32 := x.toBitVec.isLt
+    change x.toUInt64.toNat = x.toNat % 2 ^ 64
+    rw [UInt32.toNat_toUInt64]; exact (Nat.mod_eq_of_lt (by omega)).symm
+  rw [h, BitVec.getLsbD_setWidth]
+  by_cases hi : i < 32
+  · simp [hi, show i < 64 by omega]
+  · simp [hi, BitVec.getLsbD_of_ge x.toBitVec i (by omega)]
+
+private theorem smr_u64_shl32_getLsbD (x : UInt64) (i : Nat) (hi : i < 64) :
+    (x <<< 32).toBitVec.getLsbD i = (decide (32 ≤ i) && x.toBitVec.getLsbD (i - 32)) := by
+  have hm : ((32 : UInt64).toBitVec % 64#64).toNat = 32 := by decide
+  rw [UInt64.toBitVec_shiftLeft]
+  change (x.toBitVec <<< ((32 : UInt64).toBitVec % 64#64).toNat).getLsbD i = _
+  rw [hm, BitVec.getLsbD_shiftLeft]
+  by_cases hlt : i < 32
+  · simp [hi, hlt, show ¬ (32 ≤ i) by omega]
+  · simp [hi, hlt, show 32 ≤ i by omega]
+
+private theorem smr_u64_shr_getLsbD (x : UInt64) (s : Nat) (hs : s < 64) (i : Nat) :
+    (x >>> s.toUInt64).toBitVec.getLsbD i = x.toBitVec.getLsbD (s + i) := by
+  have hsn : s.toUInt64.toNat = s := by
+    simp [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show s < 2 ^ 64 by omega)]
+  have hm : (s.toUInt64.toBitVec % 64#64).toNat = s := by
+    rw [BitVec.toNat_umod]; change s.toUInt64.toNat % 64 = s; rw [hsn]; exact Nat.mod_eq_of_lt hs
+  rw [UInt64.toBitVec_shiftRight]
+  change (x.toBitVec >>> (s.toUInt64.toBitVec % 64#64).toNat).getLsbD i = _
+  rw [hm, BitVec.getLsbD_ushiftRight]
+
+private theorem smr_baReadU32LE_getLsbD (b : ByteArray) (off : Nat) (hsz : off + 4 ≤ b.size)
+    (m : Nat) (hm : m < 32) :
+    (FastByteSlab.baReadU32LE b off).toBitVec.getLsbD m =
+      (b.get! (off + m / 8)).toBitVec.getLsbD (m % 8) := by
+  unfold FastByteSlab.baReadU32LE
+  simp only [hsz, ↓reduceIte, UInt32.toBitVec_or, BitVec.getLsbD_or]
+  rw [smr_u32_shl_getLsbD _ 8 (by decide) m hm,
+      smr_u32_shl_getLsbD _ 16 (by decide) m hm,
+      smr_u32_shl_getLsbD _ 24 (by decide) m hm,
+      smr_u8_toUInt32_getLsbD, smr_u8_toUInt32_getLsbD,
+      smr_u8_toUInt32_getLsbD, smr_u8_toUInt32_getLsbD]
+  have h8 : (8 : UInt32).toNat = 8 := rfl
+  have h16 : (16 : UInt32).toNat = 16 := rfl
+  have h24 : (24 : UInt32).toNat = 24 := rfl
+  simp only [h8, h16, h24]
+  by_cases c1 : m < 8
+  · have hd : m / 8 = 0 := by omega
+    have hr : m % 8 = m := by omega
+    simp [c1, hd, hr, show ¬ (8 ≤ m) by omega, show ¬ (16 ≤ m) by omega, show ¬ (24 ≤ m) by omega]
+  · by_cases c2 : m < 16
+    · have hd : m / 8 = 1 := by omega
+      have hr : m % 8 = m - 8 := by omega
+      simp [c1, hd, hr, show 8 ≤ m by omega, show m - 8 < 8 by omega,
+            show ¬ (16 ≤ m) by omega, show ¬ (24 ≤ m) by omega]
+    · by_cases c3 : m < 24
+      · have hd : m / 8 = 2 := by omega
+        have hr : m % 8 = m - 16 := by omega
+        simp [c1, hd, hr, show ¬ (m - 8 < 8) by omega, show 16 ≤ m by omega,
+              show m - 16 < 8 by omega, show ¬ (24 ≤ m) by omega]
+      · have hd : m / 8 = 3 := by omega
+        have hr : m % 8 = m - 24 := by omega
+        simp [c1, hd, hr, show ¬ (m - 8 < 8) by omega, show ¬ (m - 16 < 8) by omega,
+              show 24 ≤ m by omega, show m - 24 < 8 by omega]
+
+private theorem smr_baReadU64LE_getLsbD (b : ByteArray) (off : Nat) (hsz : off + 8 ≤ b.size)
+    (m : Nat) (hm : m < 64) :
+    (FastByteSlab.baReadU64LE b off).toBitVec.getLsbD m =
+      (b.get! (off + m / 8)).toBitVec.getLsbD (m % 8) := by
+  unfold FastByteSlab.baReadU64LE
+  simp only [hsz, ↓reduceIte, UInt64.toBitVec_or, BitVec.getLsbD_or]
+  rw [smr_u64_shl32_getLsbD _ m hm, smr_u32_toUInt64_getLsbD, smr_u32_toUInt64_getLsbD]
+  by_cases hm32 : m < 32
+  · simp only [hm32, decide_true, Bool.true_and, show ¬ (32 ≤ m) by omega,
+               decide_false, Bool.false_and, Bool.or_false]
+    exact smr_baReadU32LE_getLsbD b off (by omega) m hm32
+  · have hsub : m - 32 < 32 := by omega
+    simp only [hm32, decide_false, Bool.false_and, Bool.false_or,
+               show 32 ≤ m by omega, decide_true, Bool.true_and, hsub]
+    rw [smr_baReadU32LE_getLsbD b (off + 4) (by omega) (m - 32) hsub]
+    have hdiv : off + 4 + (m - 32) / 8 = off + m / 8 := by omega
+    have hmod : (m - 32) % 8 = m % 8 := by omega
+    rw [hdiv, hmod]
+
+private theorem smr_lowMask64_getLsbD (k : Nat) (hk0 : 0 < k) (hk64 : k ≤ 64)
+    (i : Nat) (hi : i < 64) :
+    ((0xFFFFFFFFFFFFFFFF : UInt64) >>> (64 - k).toUInt64).toBitVec.getLsbD i = decide (i < k) := by
+  rw [smr_u64_shr_getLsbD _ (64 - k) (by omega) i]
+  have hall : ∀ m : Fin 64, (0xFFFFFFFFFFFFFFFF : UInt64).toBitVec.getLsbD m.val = true := by decide
+  by_cases hlt : i < k
+  · have hpos : (64 - k) + i < 64 := by omega
+    rw [hall ⟨(64 - k) + i, hpos⟩]; simp [hlt]
+  · rw [BitVec.getLsbD_of_ge _ ((64 - k) + i) (by omega)]; simp [hlt]
+
+private theorem noInteriorLeaders_iff_all_false (p : PackedIrProg) (pc : Nat) :
+    ∀ k, noInteriorLeaders p pc k = true ↔ ∀ j < k, p.isLeader (pc + j + 1) = false
+  | 0 => ⟨fun _ _ hj => absurd hj (by omega), fun _ => rfl⟩
+  | m + 1 => by
+    unfold noInteriorLeaders
+    rw [Bool.and_eq_true, Bool.not_eq_true', noInteriorLeaders_iff_all_false p pc m]
+    constructor
+    · rintro ⟨hm, hprev⟩ j hj
+      by_cases heq : j = m
+      · subst heq; exact hm
+      · exact hprev j (by omega)
+    · intro hall
+      exact ⟨hall m (by omega), fun j hj => hall j (by omega)⟩
+
+@[csimp] theorem noInteriorLeaders_eq_fast : @noInteriorLeaders = @noInteriorLeadersFast := by
+  funext p pc k
+  unfold noInteriorLeadersFast
+  by_cases hk0 : (k == 0) = true
+  · have hk : k = 0 := beq_iff_eq.mp hk0
+    subst hk; rfl
+  · simp only [hk0, Bool.false_eq_true, ↓reduceIte]
+    have hkPos : 0 < k := by
+      cases k with
+      | zero => exact absurd rfl hk0
+      | succ n => omega
+    by_cases hwin : ((pc + 1) % 8 + k ≤ 64 && (pc + 1) / 8 + 8 ≤ p.leaders.bytes.size) = true
+    · simp only [hwin, ↓reduceIte]
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hwin
+      obtain ⟨hfit, hsz⟩ := hwin
+      have hk64 : k ≤ 64 := by omega
+      have hbitOffLt : (pc + 1) % 8 < 64 := by omega
+      let w := FastByteSlab.baReadU64LE p.leaders.bytes ((pc + 1) / 8)
+      let mask : UInt64 := 0xFFFFFFFFFFFFFFFF >>> (64 - k).toUInt64
+      have hleadEq : ∀ j < k, p.isLeader (pc + j + 1) = w.toBitVec.getLsbD ((pc + 1) % 8 + j) := by
+        intro j hj
+        dsimp only [w]
+        rw [smr_baReadU64LE_getLsbD p.leaders.bytes ((pc + 1) / 8) hsz ((pc + 1) % 8 + j) (by omega)]
+        unfold PackedIrProg.isLeader BitSet.test
+        have hdiv : (pc + j + 1) / 8 = (pc + 1) / 8 + ((pc + 1) % 8 + j) / 8 := by omega
+        have hmod : (pc + j + 1) % 8 = ((pc + 1) % 8 + j) % 8 := by omega
+        have hinB : (pc + j + 1) / 8 < p.leaders.bytes.size := by omega
+        simp only [hinB, ↓reduceIte]
+        rw [smr_u8_testBit_iff _ ((pc + j + 1) % 8) (Nat.mod_lt _ (by omega)), hdiv, hmod]
+      have hrhs : (((w >>> ((pc + 1) % 8).toUInt64) &&& mask) == 0) = true ↔
+          ∀ j < k, p.isLeader (pc + j + 1) = false := by
+        constructor
+        · intro hz j hj
+          rw [hleadEq j hj]
+          have heq0 := beq_iff_eq.mp hz
+          have hb := congrArg (fun u : UInt64 => u.toBitVec.getLsbD j) heq0
+          rw [UInt64.toBitVec_and, BitVec.getLsbD_and,
+              smr_u64_shr_getLsbD w ((pc + 1) % 8) hbitOffLt j,
+              smr_lowMask64_getLsbD k hkPos hk64 j (by omega)] at hb
+          simpa [hj] using hb
+        · intro hall
+          apply beq_iff_eq.mpr
+          apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro j hj
+          rw [UInt64.toBitVec_and, BitVec.getLsbD_and,
+              smr_u64_shr_getLsbD w ((pc + 1) % 8) hbitOffLt j,
+              smr_lowMask64_getLsbD k hkPos hk64 j hj]
+          by_cases hjk : j < k
+          · have hf := hall j hjk
+            rw [hleadEq j hjk] at hf
+            simp [hjk, hf]
+          · simp [hjk]
+      apply Bool.eq_iff_iff.mpr
+      rw [noInteriorLeaders_iff_all_false, hrhs]
+    · simp only [hwin, Bool.false_eq_true, ↓reduceIte]
+      exact (noInteriorLeadersLoop_eq p pc k).symm
+
+end NoInteriorLeadersProof
+
+#trjitt_verify_axioms noInteriorLeaders_eq_fast
+
+/-- Check interior incoming-edge safety for diamond/branching macros:
+    every interior slot `pc + j` (`1 ≤ j < span`) must not be `entryPc` and must have
+    `inDeg == 1` (or `== 2` at `allowDeg2Idx` when `allowDeg2Idx ≠ 0`). -/
+def diamondInteriorSafe (p : PackedIrProg) (flow : ExactFlow) (pc span allowDeg2Idx : Nat) : Bool :=
+  let rec go : Nat → Bool
+    | 0 => true
+    | rem + 1 =>
+      let j := rem + 1
+      let q := pc + j
+      let maxDeg : UInt8 := if allowDeg2Idx != 0 && j == allowDeg2Idx then 2 else 1
+      (q != p.entryPc) && (flow.inDegOf q == maxDeg) && go rem
+  (!flow.hasCallReg || noInteriorLeaders p pc (span - 1)) && go (span - 1)
 
 private theorem smr_u8_clear_other_bit (cur : UInt8) (k1 k2 : Nat)
     (hk1 : k1 < 8) (hk2 : k2 < 8) (hne : k1 ≠ k2) :

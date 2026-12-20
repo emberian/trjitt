@@ -36,6 +36,130 @@ def markDirect (p : PackedIrProg) : Nat → Nat → BitSet → BitSet
     else bs
     markDirect p n next bs
 
+/-- Zero-allocation raw-tag fast path for `markDirect` (`0` `IrOpView` boxes, `0` `List Nat`). -/
+def markDirectFast (p : PackedIrProg) : Nat → Nat → BitSet → BitSet
+  | 0, _, bs => bs
+  | n + 1, pc, bs =>
+    if pc ≥ p.numSlots then bs
+    else
+      let base := 16 * pc
+      if base + 16 ≤ p.slots.size then
+        let lo := FastByteSlab.baReadU64LE p.slots base
+        match IrOpView.byte0 lo with
+        | 0  => markDirectFast p n (pc + 1) bs
+        | 1  => markDirectFast p n (pc + 1) bs
+        | 2  => markDirectFast p n (pc + 1) bs
+        | 3  => markDirectFast p n (pc + 1) bs
+        | 4  => markDirectFast p n (pc + 1) bs
+        | 5  => markDirectFast p n (pc + 1) bs
+        | 6  => markDirectFast p n (pc + 2) bs
+        | 7  => markDirectFast p n (pc + 1) bs
+        | 8  => markDirectFast p n (pc + 1) bs
+        | 9  => markDirectFast p n (pc + 1) bs
+        | 10 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markDirectFast p n next ((bs.set next).set (jumpTargetPc pc off))
+        | 11 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markDirectFast p n next (((bs.set next).set (jumpTargetPc pc off)).set (pc + 1))
+        | 12 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markDirectFast p n next (((bs.set next).set (jumpTargetPc pc off)).set (pc + 1))
+        | 13 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markDirectFast p n next (((bs.set next).set (jumpTargetPc pc off)).set (pc + 1))
+        | 14 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markDirectFast p n next (((bs.set next).set (jumpTargetPc pc off)).set (pc + 1))
+        | 15 =>
+          let hi := FastByteSlab.baReadU64LE p.slots (base + 8)
+          let tgt := (IrOpView.word0 hi).toNat
+          let next := pc + 1
+          markDirectFast p n next (((bs.set next).set tgt).set (pc + 1))
+        | 16 =>
+          let next := pc + 1
+          markDirectFast p n next ((bs.set next).set (pc + 1))
+        | 17 =>
+          let next := pc + 1
+          markDirectFast p n next (bs.set next)
+        | 18 =>
+          let next := pc + 1
+          markDirectFast p n next (bs.set next)
+        | 19 => markDirectFast p n (pc + 1) bs
+        | 20 => markDirectFast p n (pc + 1) bs
+        | 21 => markDirectFast p n (pc + 1) bs
+        | 22 => markDirectFast p n (pc + 1) bs
+        | 23 => markDirectFast p n (pc + 1) bs
+        | 24 => markDirectFast p n (pc + 1) bs
+        | 25 => markDirectFast p n (pc + 1) bs
+        | 26 => markDirectFast p n (pc + 1) bs
+        | 27 => markDirectFast p n (pc + 1) bs
+        | 28 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 2
+          markDirectFast p n next (((bs.set next).set (jumpTargetPc (pc + 1) off)).set (pc + 2))
+        | _ =>
+          let span := IrOpView.byte2 lo
+          let stride0 := if span.toNat == 0 then 1 else span.toNat
+          let next := pc + stride0
+          match MacroKind.ofU8 (IrOpView.byte1 lo) with
+          | .pubkeyEqBranch =>
+            let hi := FastByteSlab.baReadU64LE p.slots (base + 8)
+            let stride := if span == 0 then 1 else span.toNat
+            let off := Int16.ofUInt16 (IrOpView.word1 hi).toUInt16
+            let tgt := ((pc : Int) + (stride : Int) + off.toInt).toNat
+            markDirectFast p n next (((bs.set next).set tgt).set (pc + stride))
+          | _ =>
+            markDirectFast p n next bs
+      else
+        markDirectFast p n (pc + 1) bs
+
+private theorem getSlot_eq_decode_baRead (p : PackedIrProg) (pc : Nat) :
+    p.getSlot pc =
+      if 16 * pc + 16 ≤ p.slots.size then
+        IrOpView.decodeSlot (FastByteSlab.baReadU64LE p.slots (16 * pc))
+                            (FastByteSlab.baReadU64LE p.slots (16 * pc + 8))
+      else .empty := by
+  unfold PackedIrProg.getSlot
+  rw [PackedIrProg.getSlotRaw_eq_fast]
+  unfold PackedIrProg.getSlotRawFast
+  by_cases h : 16 * pc + 16 ≤ p.slots.size
+  · simp only [h, ↓reduceIte]
+  · simp only [h, ↓reduceIte]; rfl
+
+@[csimp] theorem markDirect_eq_fast : @markDirect = @markDirectFast := by
+  funext p n pc bs
+  induction n generalizing pc bs with
+  | zero => rfl
+  | succ n ih =>
+    unfold markDirect markDirectFast
+    by_cases hge : pc ≥ p.numSlots
+    · simp [hge]
+    · simp only [hge, ↓reduceIte, getSlot_eq_decode_baRead]
+      by_cases hsz : 16 * pc + 16 ≤ p.slots.size
+      · simp only [hsz, ↓reduceIte]
+        generalize FastByteSlab.baReadU64LE p.slots (16 * pc) = lo
+        generalize FastByteSlab.baReadU64LE p.slots (16 * pc + 8) = hi
+        unfold IrOpView.decodeSlot
+        generalize IrOpView.byte0 lo = tag
+        split
+        all_goals try exact ih _ _
+        symm
+        split
+        all_goals try contradiction
+        symm
+        generalize MacroKind.ofU8 (IrOpView.byte1 lo) = mk
+        cases mk <;> exact ih _ _
+      · simp only [hsz, ↓reduceIte]
+        exact ih _ _
+
+#trjitt_verify_axioms markDirect_eq_fast
+
 /-- Direct code layout, retaining every canonical rejoin in the source map. -/
 def directView (p : PackedIrProg) : PackedIrProg :=
   { p with leaders := markDirect p p.numSlots 0 (p.leaders.set p.entryPc) }
@@ -78,6 +202,188 @@ def walk (p : PackedIrProg) : Nat → List Nat → BitSet → Option BitSet
 
 def mask (p : PackedIrProg) (cfg : CfgSummary) : Option BitSet :=
   walk p (2 * p.numSlots + 1) [p.entryPc] (BitSet.empty p.numSlots)
+
+/-- Zero-list, zero-`IrOpView`-boxing structurally-recursive `Array Nat` worklist DFS. -/
+def walkStackLoop (p : PackedIrProg) : Nat → Array Nat → BitSet → Option BitSet
+  | 0, todo, seen =>
+    if todo.size = 0 then some seen else none
+  | fuel' + 1, todo, seen =>
+    if h0 : todo.size = 0 then
+      some seen
+    else
+      let pc := todo[todo.size - 1]'(by omega)
+      let todo0 := todo.pop
+      if pc < p.numSlots && !seen.test pc then
+        let seen' := seen.set pc
+        let base := 16 * pc
+        if base + 16 ≤ p.slots.size then
+          let lo := FastByteSlab.baReadU64LE p.slots base
+          match IrOpView.byte0 lo with
+          | 0  => walkStackLoop p fuel' todo0 seen'
+          | 1  => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 2  => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 3  => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 4  => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 5  => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 6  => walkStackLoop p fuel' (todo0.push (pc + 2)) seen'
+          | 7  => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 8  => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 9  => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 10 =>
+            let off := Int16.ofUInt16 (IrOpView.half2 lo)
+            walkStackLoop p fuel' (todo0.push (jumpTargetPc pc off)) seen'
+          | 11 =>
+            let off := Int16.ofUInt16 (IrOpView.half2 lo)
+            walkStackLoop p fuel' ((todo0.push (pc + 1)).push (jumpTargetPc pc off)) seen'
+          | 12 =>
+            let off := Int16.ofUInt16 (IrOpView.half2 lo)
+            walkStackLoop p fuel' ((todo0.push (pc + 1)).push (jumpTargetPc pc off)) seen'
+          | 13 =>
+            let off := Int16.ofUInt16 (IrOpView.half2 lo)
+            walkStackLoop p fuel' ((todo0.push (pc + 1)).push (jumpTargetPc pc off)) seen'
+          | 14 =>
+            let off := Int16.ofUInt16 (IrOpView.half2 lo)
+            walkStackLoop p fuel' ((todo0.push (pc + 1)).push (jumpTargetPc pc off)) seen'
+          | 15 =>
+            let hi := FastByteSlab.baReadU64LE p.slots (base + 8)
+            walkStackLoop p fuel' ((todo0.push (pc + 1)).push (IrOpView.word0 hi).toNat) seen'
+          | 16 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 17 => none
+          | 18 => walkStackLoop p fuel' todo0 seen'
+          | 19 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 20 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 21 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 22 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 23 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 24 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 25 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 26 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 27 => walkStackLoop p fuel' (todo0.push (pc + 1)) seen'
+          | 28 =>
+            let off := Int16.ofUInt16 (IrOpView.half2 lo)
+            walkStackLoop p fuel' ((todo0.push (pc + 2)).push (jumpTargetPc (pc + 1) off)) seen'
+          | _ =>
+            let span := IrOpView.byte2 lo
+            let stride0 := if span.toNat == 0 then 1 else span.toNat
+            match MacroKind.ofU8 (IrOpView.byte1 lo) with
+            | .pubkeyEqBranch =>
+              let hi := FastByteSlab.baReadU64LE p.slots (base + 8)
+              let stride := if span == 0 then 1 else span.toNat
+              let off := Int16.ofUInt16 (IrOpView.word1 hi).toUInt16
+              let tgt := ((pc : Int) + (stride : Int) + off.toInt).toNat
+              walkStackLoop p fuel' ((todo0.push (pc + stride)).push tgt) seen'
+            | _ =>
+              walkStackLoop p fuel' (todo0.push (pc + stride0)) seen'
+        else
+          walkStackLoop p fuel' todo0 seen'
+      else
+        walkStackLoop p fuel' todo0 seen
+
+private theorem list_reverse_nonempty {α : Type} :
+    ∀ (l : List α) (h : ¬ l.length = 0),
+      l.reverse = l[l.length - 1]'(by omega) :: l.dropLast.reverse
+  | [], h => absurd rfl h
+  | [_], _ => rfl
+  | x :: y :: zs, _ => by
+    have ih := list_reverse_nonempty (y :: zs) (by simp)
+    dsimp only [List.dropLast]
+    rw [List.reverse_cons, ih]
+    simp
+
+private theorem array_toList_reverse_nonempty {α : Type} (a : Array α) (h : ¬ a.size = 0) :
+    a.toList.reverse = a[a.size - 1]'(by omega) :: a.pop.toList.reverse := by
+  cases a with
+  | mk l => exact list_reverse_nonempty l h
+
+private theorem array_push_toList_reverse {α : Type} (a : Array α) (x : α) :
+    (a.push x).toList.reverse = x :: a.toList.reverse := by
+  simp [Array.toList_push]
+
+private theorem walkStackLoop_eq_walk (p : PackedIrProg) :
+    ∀ fuel (todo : Array Nat) (seen : BitSet),
+      walkStackLoop p fuel todo seen = walk p fuel todo.toList.reverse seen := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro todo seen
+    unfold walkStackLoop
+    by_cases h0 : todo.size = 0
+    · simp only [h0, ↓reduceIte]
+      have hnil : todo.toList.reverse = [] := by
+        cases todo with
+        | mk l =>
+          change l.length = 0 at h0
+          cases l <;> first | rfl | cases h0
+      rw [hnil]; rfl
+    · simp only [h0, ↓reduceIte]
+      rw [array_toList_reverse_nonempty todo h0]; rfl
+  | succ fuel' ih =>
+    intro todo seen
+    unfold walkStackLoop
+    by_cases h0 : todo.size = 0
+    · simp only [h0, ↓reduceDIte]
+      have hnil : todo.toList.reverse = [] := by
+        cases todo with
+        | mk l =>
+          change l.length = 0 at h0
+          cases l <;> first | rfl | cases h0
+      rw [hnil]; rfl
+    · simp only [h0, ↓reduceDIte]
+      rw [array_toList_reverse_nonempty todo h0]
+      dsimp only [walk]
+      generalize todo[todo.size - 1]'(by omega) = pc
+      generalize todo.pop = todo0
+      have hcond : (pc < p.numSlots && !seen.test pc) = decide (pc < p.numSlots ∧ seen.test pc = false) := by
+        cases ht : seen.test pc <;> simp
+      rw [hcond]
+      by_cases hc : pc < p.numSlots ∧ seen.test pc = false
+      · simp only [hc.1, hc.2, and_self, decide_true, ↓reduceIte, getSlot_eq_decode_baRead]
+        by_cases hsz : 16 * pc + 16 ≤ p.slots.size
+        · simp only [hsz, ↓reduceIte]
+          generalize FastByteSlab.baReadU64LE p.slots (16 * pc) = lo
+          generalize FastByteSlab.baReadU64LE p.slots (16 * pc + 8) = hi
+          split
+          all_goals try (
+            rename_i htag
+            unfold IrOpView.decodeSlot
+            rw [htag]
+            try rw [ih]
+            try rw [array_push_toList_reverse]
+            try rw [array_push_toList_reverse]
+            rfl)
+          · have hdec : IrOpView.decodeSlot lo hi =
+                let cuPack := IrOpView.byte3 lo
+                let r01 := IrOpView.half2 lo
+                let r23 := IrOpView.half3 lo
+                .macroOp (MacroKind.ofU8 (IrOpView.byte1 lo)) (IrOpView.byte2 lo)
+                  (cuPack &&& 0x0F) (cuPack >>> 4) r01.toUInt8 (r01 >>> 8).toUInt8
+                  r23.toUInt8 (r23 >>> 8).toUInt8 (IrOpView.word0 hi) (IrOpView.word1 hi) := by
+              unfold IrOpView.decodeSlot
+              split <;> first | rfl | contradiction
+            rw [hdec]
+            generalize MacroKind.ofU8 (IrOpView.byte1 lo) = mk
+            cases mk <;> (
+              dsimp only
+              rw [ih]
+              try rw [array_push_toList_reverse]
+              try rw [array_push_toList_reverse]
+              rfl)
+        · simp only [hsz, ↓reduceIte]
+          dsimp only [successors, List.nil_append]
+          exact ih todo0 (seen.set pc)
+      · simp only [hc, decide_false, Bool.false_eq_true, ↓reduceIte]
+        exact ih todo0 seen
+
+def maskFast (p : PackedIrProg) (_cfg : CfgSummary) : Option BitSet :=
+  walkStackLoop p (2 * p.numSlots + 1) ((Array.mkEmpty 256).push p.entryPc) (BitSet.empty p.numSlots)
+
+@[csimp] theorem mask_eq_fast : @mask = @maskFast := by
+  funext p cfg
+  unfold mask maskFast
+  rw [walkStackLoop_eq_walk]
+  rfl
+
+#trjitt_verify_axioms mask_eq_fast
 
 @[inline] def keep (mask : Option BitSet) (pc : Nat) : Bool :=
   match mask with

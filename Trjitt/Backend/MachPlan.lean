@@ -178,61 +178,164 @@ theorem clobbersX64Rcx_eq_machOpClobbersWin1 (op : IrOpView) :
 @[inline] private def machOpClosesBeforeSlice (op : IrOpView) : Bool :=
   op.closesWindowSlice
 
-/-- Collect unboxed `(pc, cuBefore, opCu)` `Array UInt32` arrays for all ops in `[cur, endPc)`
-    in one linear pass (zero boxed `Array Nat` allocations). -/
-private def collectSliceOps (ir : PackedIrProg) :
-    Nat → Nat → Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 →
-    Array UInt32 × Array UInt32 × Array UInt32 × Nat
-  | 0, _, _, cuAcc, pcs, cuBef, opCus => (pcs, cuBef, opCus, cuAcc)
-  | fuel + 1, cur, endPc, cuAcc, pcs, cuBef, opCus =>
-    if cur < endPc then
-      let op := ir.getSlot cur
-      let stride := machOpStride op
-      let c := machOpMaxCu op
-      collectSliceOps ir fuel (cur + stride) endPc (cuAcc + c)
-        (pcs.push cur.toUInt32) (cuBef.push cuAcc.toUInt32) (opCus.push c.toUInt32)
-    else
-      (pcs, cuBef, opCus, cuAcc)
+/-! ### Zero-Allocation Raw Slot Metadata & Tail-Recursive Slice/Fault Planners -/
 
-/-- Record compact `FaultDesc` entries for any trapping op at `pc` inside a block. -/
-private def appendOpFaultDescs (ir : PackedIrProg) (faults : Array FaultDesc)
-    (pc blockMaxCu cuUsed : Nat) (op : IrOpView) : Array FaultDesc :=
-  let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
-  let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
-  let hpc := pc.toUInt32
-  match op with
-  | .alu64Imm aop _ _ | .alu64Reg aop _ _ | .alu32Imm aop _ _ | .alu32Reg aop _ _
-  | .fusedCmpBranch _ _ aop _ _ _ _ _ _ =>
-    match aop with
+@[inline] private def rawLoAt (ir : PackedIrProg) (pc : Nat) : UInt64 :=
+  let b := 16 * pc
+  if b + 16 ≤ ir.slots.size then FastByteSlab.baReadU64LE ir.slots b else 0
+
+@[inline] private def rawHiAt (ir : PackedIrProg) (pc : Nat) : UInt64 :=
+  let b := 16 * pc
+  if b + 16 ≤ ir.slots.size then FastByteSlab.baReadU64LE ir.slots (b + 8) else 0
+
+@[inline] private def rawStrideOf (lo : UInt64) : Nat :=
+  let tag := IrOpView.byte0 lo
+  if tag == 6 || tag == 28 then 2
+  else if tag ≥ 29 then
+    let sp := IrOpView.byte2 lo
+    if sp.toNat == 0 then 1 else sp.toNat
+  else 1
+
+@[inline] private def rawMaxCuOf (lo : UInt64) : Nat :=
+  let tag := IrOpView.byte0 lo
+  if tag == 19 then
+    let c := IrOpView.byte1 lo
+    if c == 0 then 1 else c.toNat
+  else if tag == 28 then 2
+  else if tag ≥ 29 then
+    let cp := IrOpView.byte3 lo
+    max (machDecodeMacroCu (cp &&& 0x0F)) (machDecodeMacroCu (cp >>> 4))
+  else 1
+
+@[inline] private def rawClosesBeforeSlice (lo : UInt64) : Bool :=
+  let tag := IrOpView.byte0 lo
+  (10 ≤ tag && tag ≤ 18) || tag == 28
+
+@[inline] private def rawDefMaskOf (lo : UInt64) : UInt16 :=
+  let tag := IrOpView.byte0 lo
+  if (1 ≤ tag && tag ≤ 7) || tag == 21 || tag == 25 then
+    IrOpView.regBit (IrOpView.byte2 lo)
+  else if tag == 20 then
+    (1 : UInt16) <<< 10
+  else if 15 ≤ tag && tag ≤ 17 then
+    0x003F
+  else if tag ≥ 29 then
+    let r01 := IrOpView.half2 lo
+    let r23 := IrOpView.half3 lo
+    let r0 := r01.toUInt8
+    let r1 := (r01 >>> 8).toUInt8
+    let r2 := r23.toUInt8
+    match MacroKind.ofU8 (IrOpView.byte1 lo) with
+    | .u128Add | .u128Sub => IrOpView.regBit r0 ||| IrOpView.regBit r1
+    | .winLoadPair64 => IrOpView.regBit r1 ||| IrOpView.regBit r2
+    | .pubkeyEqBranch | .winStorePair64 => 0
+    | _ => IrOpView.regBit r0
+  else 0
+
+@[inline] private def rawClobbersWin0Of (lo : UInt64) : Bool :=
+  let tag := IrOpView.byte0 lo
+  if (1 ≤ tag && tag ≤ 4) || tag == 28 then
+    match aluOpOfU8 (IrOpView.byte1 lo) with
+    | .div | .mod | .sdiv | .smod | .uhmul | .shmul => true
+    | _ => false
+  else if tag ≥ 29 then
+    match MacroKind.ofU8 (IrOpView.byte1 lo) with
+    | .constUdiv64 | .constUdiv32 => true
+    | _ => false
+  else false
+
+@[inline] private def rawClobbersWin1Of (lo : UInt64) : Bool :=
+  let tag := IrOpView.byte0 lo
+  if tag == 2 || tag == 4 then
+    let src := IrOpView.byte3 lo
+    match aluOpOfU8 (IrOpView.byte1 lo) with
+    | .lsh | .rsh | .arsh => true
+    | .div | .mod | .sdiv | .smod | .uhmul | .shmul => src.toNat ≥ 10
+    | _ => false
+  else if tag == 1 || tag == 3 then
+    match aluOpOfU8 (IrOpView.byte1 lo) with
+    | .div | .mod | .sdiv | .smod => true
+    | _ => false
+  else if tag == 28 then
+    let f := IrOpView.byte2 lo
+    let isImm := ((f >>> 1) &&& 1) == 1
+    let aop := aluOpOfU8 (IrOpView.byte1 lo)
+    let src := (IrOpView.half3 lo >>> 8).toUInt8
+    if isImm then
+      match aop with
+      | .div | .mod | .sdiv | .smod => true
+      | _ => false
+    else
+      match aop with
+      | .lsh | .rsh | .arsh => true
+      | .div | .mod | .sdiv | .smod | .uhmul | .shmul => src.toNat ≥ 10
+      | _ => false
+  else if tag ≥ 29 then
+    let r2 := (IrOpView.half3 lo).toUInt8
+    match MacroKind.ofU8 (IrOpView.byte1 lo) with
+    | .u128Add | .u128Sub => r2.toNat ≥ 10
+    | _ => false
+  else false
+
+/-- Pure scalar pass computing `blockMaxCu` for `[cur, endPc)` (`0` heap allocations). -/
+private def sumBlockMaxCuLoop (ir : PackedIrProg) : Nat → Nat → Nat → Nat → Nat
+  | 0, _, _, cuAcc => cuAcc
+  | fuel + 1, cur, endPc, cuAcc =>
+    if cur < endPc then
+      let lo := rawLoAt ir cur
+      sumBlockMaxCuLoop ir fuel (cur + rawStrideOf lo) endPc (cuAcc + rawMaxCuOf lo)
+    else
+      cuAcc
+
+/-- Record compact `FaultDesc` entries directly from raw slot words (`0` `IrOpView` boxes). -/
+@[inline] private def appendOpFaultDescsRaw (ir : PackedIrProg) (faults : Array FaultDesc)
+    (pc blockMaxCu cuUsed : Nat) (lo : UInt64) : Array FaultDesc :=
+  let tag := IrOpView.byte0 lo
+  if (1 ≤ tag && tag ≤ 4) || tag == 28 then
+    match aluOpOfU8 (IrOpView.byte1 lo) with
     | .div | .mod | .sdiv | .smod =>
+      let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
+      let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
       faults.push {
-        haltPc := hpc, cuRefund,
+        haltPc := pc.toUInt32, cuRefund,
         exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8, auxInfo := 0
       }
     | _ => faults
-  | .ldx w _ _ _ =>
+  else if tag == 7 then
+    let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
+    let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
+    let w := memWidthOfU8 (IrOpView.byte1 lo)
     faults.push {
-      haltPc := hpc, cuRefund,
+      haltPc := pc.toUInt32, cuRefund,
       exitCode := ExitCode.accessViolation.toUInt32.toUInt8, auxInfo := w.bytes.toUInt8
     }
-  | .stx w _ _ _ | .stImm w _ _ _ =>
+  else if tag == 8 || tag == 9 then
+    let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
+    let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
+    let w := memWidthOfU8 (IrOpView.byte1 lo)
     faults.push {
-      haltPc := hpc, cuRefund,
+      haltPc := pc.toUInt32, cuRefund,
       exitCode := ExitCode.accessViolation.toUInt32.toUInt8,
       auxInfo := w.bytes.toUInt8 ||| 0x80
     }
-  | .callImm tgtPc =>
-    if tgtPc.toNat ≥ ir.numSlots || ir.getSlot tgtPc.toNat == .empty then
+  else if tag == 15 then
+    let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
+    let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
+    let tgtPc := IrOpView.word0 (rawHiAt ir pc)
+    if tgtPc.toNat ≥ ir.numSlots || IrOpView.byte0 (rawLoAt ir tgtPc.toNat) == 0 then
       faults.push {
-        haltPc := hpc, cuRefund,
+        haltPc := pc.toUInt32, cuRefund,
         exitCode := ExitCode.invalidCallTarget.toUInt32.toUInt8, auxInfo := 0
       }
     else
       faults.push {
-        haltPc := hpc, cuRefund,
+        haltPc := pc.toUInt32, cuRefund,
         exitCode := ExitCode.callDepthExceeded.toUInt32.toUInt8, auxInfo := 0
       }
-  | .callReg _ =>
+  else if tag == 17 then
+    let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
+    let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
+    let hpc := pc.toUInt32
     let f1 := faults.push {
       haltPc := hpc, cuRefund,
       exitCode := ExitCode.callDepthExceeded.toUInt32.toUInt8, auxInfo := 0
@@ -241,17 +344,36 @@ private def appendOpFaultDescs (ir : PackedIrProg) (faults : Array FaultDesc)
       haltPc := hpc, cuRefund,
       exitCode := ExitCode.invalidCallTarget.toUInt32.toUInt8, auxInfo := 0
     }
-  | .callSyscall _ =>
+  else if tag == 16 then
+    let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
+    let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
     faults.push {
-      haltPc := hpc, cuRefund,
+      haltPc := pc.toUInt32, cuRefund,
       exitCode := ExitCode.syscallAbort.toUInt32.toUInt8, auxInfo := 0
     }
-  | .empty =>
+  else if tag == 0 then
+    let refundNat := if blockMaxCu ≥ cuUsed then blockMaxCu - cuUsed else 0
+    let cuRefund : UInt16 := (if refundNat < 0xFFFF then refundNat else 0xFFFF).toUInt16
     faults.push {
-      haltPc := hpc, cuRefund,
+      haltPc := pc.toUInt32, cuRefund,
       exitCode := ExitCode.invalidCallTarget.toUInt32.toUInt8, auxInfo := 0
     }
-  | _ => faults
+  else faults
+
+/-- Tail-recursive fault-collection pass over `[cur, endPc)` (`0` `forIn'_loop` `MProd`s). -/
+private def collectBlockFaultsLoop (ir : PackedIrProg) :
+    Nat → Nat → Nat → Nat → Nat → Array FaultDesc → Array FaultDesc
+  | 0, _, _, _, _, faults => faults
+  | fuel + 1, cur, endPc, blockMaxCu, cuAcc, faults =>
+    if cur < endPc then
+      let lo := rawLoAt ir cur
+      let stride := rawStrideOf lo
+      let c := rawMaxCuOf lo
+      let cuUsed := cuAcc + c
+      let faults' := appendOpFaultDescsRaw ir faults cur blockMaxCu cuUsed lo
+      collectBlockFaultsLoop ir fuel (cur + stride) endPc blockMaxCu cuUsed faults'
+    else
+      faults
 
 /-- Reconstruct the native guard from the retained scalar tail. For
     pairs the second access ends at delta + 16. Pubkey comparison uses
@@ -302,225 +424,353 @@ def linearDeoptEnd (ir : PackedIrProg) (sp ep : Nat) : Nat :=
   | .macroOp .pubkeyEqBranch 16 .. => ep - 1
   | _ => ep
 
-/-- Check whether `op` is a `.fastWin*` op and extract `(winSlot, writable, baseReg, minOff, reqSpan)`. -/
-@[inline] private def fastWinInfo (ir : PackedIrProg) (pc : UInt32) (op : IrOpView) : Bool × UInt8 × Bool × Reg × Int32 × UInt32 :=
-  match op with
-  | .fastWinLoad ws w _ base origOff delta =>
+/-- CPS zero-tuple `.fastWin*` / paired-window classifier (`0` 6-tuple `Prod` allocations,
+    `0` `IrOpView` boxes; compiles to unboxed LCNF join points). -/
+@[inline] private def fastWinInfoRawCPS {α : Type} (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
+    (onHit : UInt8 → Bool → Reg → Int32 → UInt32 → α) (onMiss : Unit → α) : α :=
+  let tag := IrOpView.byte0 lo
+  if tag == 25 then
+    let f := IrOpView.byte1 lo
+    let ws := f &&& 1
+    let w := memWidthOfU8 (f >>> 1)
+    let base := IrOpView.byte3 lo
+    let origOff := Int16.ofUInt16 (IrOpView.half2 lo)
+    let delta := IrOpView.half3 lo
     let minOffI : Int := origOff.toInt - (delta.toNat : Int)
     let spanN : Nat := delta.toNat + w.bytes.toNat
-    (true, ws &&& 1, false, base, Int32.ofInt minOffI, spanN.toUInt32)
-  | .fastWinStoreReg ws w base _ origOff delta =>
+    onHit ws false base (Int32.ofInt minOffI) spanN.toUInt32
+  else if tag == 26 || tag == 27 then
+    let f := IrOpView.byte1 lo
+    let ws := f &&& 1
+    let w := memWidthOfU8 (f >>> 1)
+    let base := IrOpView.byte2 lo
+    let origOff := Int16.ofUInt16 (IrOpView.half2 lo)
+    let delta := IrOpView.half3 lo
     let minOffI : Int := origOff.toInt - (delta.toNat : Int)
     let spanN : Nat := delta.toNat + w.bytes.toNat
-    (true, ws &&& 1, true, base, Int32.ofInt minOffI, spanN.toUInt32)
-  | .fastWinStoreImm ws w base origOff delta _ =>
-    let minOffI : Int := origOff.toInt - (delta.toNat : Int)
-    let spanN : Nat := delta.toNat + w.bytes.toNat
-    (true, ws &&& 1, true, base, Int32.ofInt minOffI, spanN.toUInt32)
-  | .macroOp kind _ _ _ ws _ _ _ d _ =>
-    let pair (base : Reg) (off : Int16) (wr : Bool) :=
-      let g := spanGuard 0 ws wr base off 8 d.toUInt16 16
-      (true, g.winSlot, g.writable, g.baseReg, g.minOff, g.span)
-    match kind with
+    onHit ws true base (Int32.ofInt minOffI) spanN.toUInt32
+  else if tag ≥ 29 then
+    match MacroKind.ofU8 (IrOpView.byte1 lo) with
     | .winLoadPair64 =>
-      match ir.getSlot (pc.toNat + 1) with
-      | .fastWinLoad _ .b8 _ base off _ => pair base off false
-      | _ => (false, 0, false, 0, 0, 0)
+      let lo1 := rawLoAt ir (pc + 1)
+      if IrOpView.byte0 lo1 == 25 && memWidthOfU8 ((IrOpView.byte1 lo1) >>> 1) == .b8 then
+        let ws := (IrOpView.half2 lo).toUInt8
+        let d := (IrOpView.word0 (rawHiAt ir pc)).toUInt16
+        let base := IrOpView.byte3 lo1
+        let off := Int16.ofUInt16 (IrOpView.half2 lo1)
+        let g := spanGuard 0 ws false base off 8 d 16
+        onHit g.winSlot g.writable g.baseReg g.minOff g.span
+      else onMiss ()
     | .winStorePair64 =>
-      match ir.getSlot (pc.toNat + 1) with
-      | .fastWinStoreReg _ .b8 base _ off _ => pair base off true
-      | _ => (false, 0, false, 0, 0, 0)
-    | _ => (false, 0, false, 0, 0, 0)
-  | _ => (false, 0, false, 0, 0, 0)
+      let lo1 := rawLoAt ir (pc + 1)
+      if IrOpView.byte0 lo1 == 26 && memWidthOfU8 ((IrOpView.byte1 lo1) >>> 1) == .b8 then
+        let ws := (IrOpView.half2 lo).toUInt8
+        let d := (IrOpView.word0 (rawHiAt ir pc)).toUInt16
+        let base := IrOpView.byte2 lo1
+        let off := Int16.ofUInt16 (IrOpView.half2 lo1)
+        let g := spanGuard 0 ws true base off 8 d 16
+        onHit g.winSlot g.writable g.baseReg g.minOff g.span
+      else onMiss ()
+    | _ => onMiss ()
+  else onMiss ()
+
+/-- Raw-word check for standalone `.pubkeyEqBranch` macro slice (`0` `IrOpView` boxes on miss). -/
+@[inline] private def pubkeySliceRaw? (ir : PackedIrProg) (pc : Nat) (id : UInt32) (lo : UInt64) :
+    Option SliceKind :=
+  if IrOpView.byte0 lo ≥ 29 && MacroKind.ofU8 (IrOpView.byte1 lo) == .pubkeyEqBranch then
+    let lo3 := rawLoAt ir (pc + 3)
+    let lo1 := rawLoAt ir (pc + 1)
+    if IrOpView.byte0 lo3 == 25 && memWidthOfU8 ((IrOpView.byte1 lo3) >>> 1) == .b8 &&
+       IrOpView.byte0 lo1 == 25 && memWidthOfU8 ((IrOpView.byte1 lo1) >>> 1) == .b8 then
+      let r01 := IrOpView.half2 lo
+      let wa := r01.toUInt8
+      let wb := (r01 >>> 8).toUInt8
+      let ds := IrOpView.word0 (rawHiAt ir pc)
+      let a := IrOpView.byte3 lo3
+      let oa := Int16.ofUInt16 (IrOpView.half2 lo3)
+      let b := IrOpView.byte3 lo1
+      let ob := Int16.ofUInt16 (IrOpView.half2 lo1)
+      some (.guarded2 (spanGuard id wa false a oa 8 ds.toUInt16 32)
+        (spanGuard id wb false b ob 0 (ds >>> 16).toUInt16 32))
+    else none
+  else none
+
+/-- Tail-recursive plain-slice scanner (`0` `MProd`s, `0` heap allocations; returns packed
+    `(slEndPc : UInt32, slCu : UInt32)` in a single unboxed `UInt64` register). -/
+private def buildPlainSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
+    Nat → Nat → UInt32 → UInt64
+  | 0, jCur, slCu =>
+    let slEndPc : UInt32 := if jCur < ep then jCur.toUInt32 else endPc
+    (slEndPc.toUInt64 <<< 32) ||| slCu.toUInt64
+  | innerFuel + 1, jCur, slCu =>
+    if jCur < ep then
+      let lo := rawLoAt ir jCur
+      let tag := IrOpView.byte0 lo
+      let stopsPlain : Bool :=
+        tag == 24 ||
+        (tag ≥ 29 && MacroKind.ofU8 (IrOpView.byte1 lo) == .pubkeyEqBranch) ||
+        fastWinInfoRawCPS ir jCur lo (fun _ _ _ _ _ => true) (fun _ => false)
+      if stopsPlain then
+        (jCur.toUInt32.toUInt64 <<< 32) ||| slCu.toUInt64
+      else
+        let strideJ := rawStrideOf lo
+        let opCuJ := (rawMaxCuOf lo).toUInt32
+        buildPlainSliceLoop ir ep endPc innerFuel (jCur + strideJ) (slCu + opCuJ)
+    else
+      (endPc.toUInt64 <<< 32) ||| slCu.toUInt64
+
+/-- Finalize one guarded slice from unboxed scalar state and push onto `sls` (`0` tuple boxes). -/
+@[inline] private def finishGuardedSlicePush (ep : Nat) (endPc : UInt32)
+    (jCur : Nat) (slStartPc slCuBefore slCu myDeopt : UInt32)
+    (sls : Array MachSlice)
+    (g0Ws : UInt8) (g0Wr : Bool) (g0Base : Reg) (g0Min : Int32) (g0Span : UInt32)
+    (hasG1 : Bool) (g1Ws : UInt8) (g1Wr : Bool) (g1Base : Reg) (g1Min : Int32) (g1Span : UInt32)
+    (clob0 clob1 : Bool) : Array MachSlice :=
+  let g0Final : WindowGuardPlan := {
+    winSlot := g0Ws, writable := g0Wr, baseReg := g0Base, minOff := g0Min, span := g0Span,
+    clobbersHostReg := if g0Ws == 0 then clob0 else clob1, coldDeoptSliceId := myDeopt
+  }
+  let kind : SliceKind :=
+    if hasG1 then
+      let g1Final : WindowGuardPlan := {
+        winSlot := g1Ws, writable := g1Wr, baseReg := g1Base, minOff := g1Min, span := g1Span,
+        clobbersHostReg := if g1Ws == 0 then clob0 else clob1, coldDeoptSliceId := myDeopt
+      }
+      .guarded2 g0Final g1Final
+    else
+      .guarded1 g0Final
+  let slEndPc : UInt32 := if jCur < ep then jCur.toUInt32 else endPc
+  sls.push {
+    startPc := slStartPc, endPc := slEndPc,
+    cuConsumedBefore := slCuBefore, sliceCu := slCu, kind := kind
+  }
+
+/-- Standalone structurally-recursive unboxed-scalar guarded-slice scanner (`0` `MProd`s,
+    `0` `PSigma`s, `0` intermediate `WindowGuardPlan` boxes, `0` return tuples). -/
+private def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
+    (slStartPc slCuBefore myDeopt : UInt32) (sls : Array MachSlice) :
+    Nat → Nat →
+    UInt8 → Bool → Reg → Int32 → UInt32 → Bool →
+    Bool → UInt8 → Bool → Reg → Int32 → UInt32 → Bool →
+    UInt16 → Bool → Bool → UInt32 → Array MachSlice
+  | 0, jCur,
+    g0Ws, g0Wr, g0Base, g0Min, g0Span, _,
+    hasG1, g1Ws, g1Wr, g1Base, g1Min, g1Span, _,
+    _, clob0, clob1, slCu =>
+    finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+      g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
+  | innerFuel + 1, jCur,
+    g0Ws, g0Wr, g0Base, g0Min, g0Span, g0Explicit,
+    hasG1, g1Ws, g1Wr, g1Base, g1Min, g1Span, g1Explicit,
+    writtenMask, clob0, clob1, slCu =>
+    if jCur < ep then
+      let lo := rawLoAt ir jCur
+      if rawClosesBeforeSlice lo then
+        finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+          g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
+      else
+        let tag := IrOpView.byte0 lo
+        let strideJ := rawStrideOf lo
+        let opCuJ := (rawMaxCuOf lo).toUInt32
+        if tag == 24 then
+          let f := IrOpView.byte1 lo
+          let ws2' := f &&& 1
+          let wr2 := ((f >>> 1) &&& 1) == 1
+          let base2 := IrOpView.byte2 lo
+          if !hasG1 && ws2' != g0Ws && !machMaskHasReg writtenMask base2 then
+            let hi := rawHiAt ir jCur
+            let min2 := Int32.ofUInt32 (IrOpView.word0 hi)
+            let span2 := IrOpView.word1 hi
+            buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+              innerFuel (jCur + strideJ)
+              g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+              true ws2' wr2 base2 min2 span2 true
+              writtenMask clob0 clob1 (slCu + opCuJ)
+          else
+            finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+              g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
+        else if tag ≥ 29 && MacroKind.ofU8 (IrOpView.byte1 lo) == .pubkeyEqBranch then
+          finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+            g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
+        else
+          fastWinInfoRawCPS ir jCur lo
+            (fun fwWs fwWr fwBase fwMin fwSpan =>
+              if fwWs == g0Ws then
+                if fwBase == g0Base && fwMin == g0Min &&
+                   (!g0Explicit || ((!fwWr || g0Wr) && fwSpan ≤ g0Span)) then
+                  let g0Wr' := if !g0Explicit then (g0Wr || fwWr) else g0Wr
+                  let g0Span' := if !g0Explicit && fwSpan > g0Span then fwSpan else g0Span
+                  let defJ := rawDefMaskOf lo
+                  let writtenMask' := writtenMask ||| defJ
+                  let clob0' := clob0 || rawClobbersWin0Of lo
+                  let clob1' := clob1 || rawClobbersWin1Of lo
+                  let slCu' := slCu + opCuJ
+                  let nextJ := jCur + strideJ
+                  if machMaskHasReg defJ g0Base || (hasG1 && machMaskHasReg defJ g1Base) then
+                    finishGuardedSlicePush ep endPc nextJ slStartPc slCuBefore slCu' myDeopt sls
+                      g0Ws g0Wr' g0Base g0Min g0Span' hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0' clob1'
+                  else
+                    buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+                      innerFuel nextJ
+                      g0Ws g0Wr' g0Base g0Min g0Span' g0Explicit
+                      hasG1 g1Ws g1Wr g1Base g1Min g1Span g1Explicit
+                      writtenMask' clob0' clob1' slCu'
+                else
+                  finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+                    g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
+              else if hasG1 && fwWs == g1Ws then
+                if fwBase == g1Base && fwMin == g1Min &&
+                   (!g1Explicit || ((!fwWr || g1Wr) && fwSpan ≤ g1Span)) then
+                  let g1Wr' := if !g1Explicit then (g1Wr || fwWr) else g1Wr
+                  let g1Span' := if !g1Explicit && fwSpan > g1Span then fwSpan else g1Span
+                  let defJ := rawDefMaskOf lo
+                  let writtenMask' := writtenMask ||| defJ
+                  let clob0' := clob0 || rawClobbersWin0Of lo
+                  let clob1' := clob1 || rawClobbersWin1Of lo
+                  let slCu' := slCu + opCuJ
+                  let nextJ := jCur + strideJ
+                  if machMaskHasReg defJ g0Base || machMaskHasReg defJ g1Base then
+                    finishGuardedSlicePush ep endPc nextJ slStartPc slCuBefore slCu' myDeopt sls
+                      g0Ws g0Wr g0Base g0Min g0Span true g1Ws g1Wr' g1Base g1Min g1Span' clob0' clob1'
+                  else
+                    buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+                      innerFuel nextJ
+                      g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+                      true g1Ws g1Wr' g1Base g1Min g1Span' g1Explicit
+                      writtenMask' clob0' clob1' slCu'
+                else
+                  finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+                    g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
+              else if !hasG1 && fwWs != g0Ws && !machMaskHasReg writtenMask fwBase then
+                let defJ := rawDefMaskOf lo
+                let writtenMask' := writtenMask ||| defJ
+                let clob0' := clob0 || rawClobbersWin0Of lo
+                let clob1' := clob1 || rawClobbersWin1Of lo
+                let slCu' := slCu + opCuJ
+                let nextJ := jCur + strideJ
+                if machMaskHasReg defJ g0Base || machMaskHasReg defJ fwBase then
+                  finishGuardedSlicePush ep endPc nextJ slStartPc slCuBefore slCu' myDeopt sls
+                    g0Ws g0Wr g0Base g0Min g0Span true fwWs fwWr fwBase fwMin fwSpan clob0' clob1'
+                else
+                  buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+                    innerFuel nextJ
+                    g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+                    true fwWs fwWr fwBase fwMin fwSpan false
+                    writtenMask' clob0' clob1' slCu'
+              else
+                finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+                  g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1)
+            (fun _ =>
+              let defJ := rawDefMaskOf lo
+              if machMaskHasReg defJ g0Base || (hasG1 && machMaskHasReg defJ g1Base) then
+                finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+                  g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
+              else
+                let writtenMask' := writtenMask ||| defJ
+                let clob0' := clob0 || rawClobbersWin0Of lo
+                let clob1' := clob1 || rawClobbersWin1Of lo
+                buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+                  innerFuel (jCur + strideJ)
+                  g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+                  hasG1 g1Ws g1Wr g1Base g1Min g1Span g1Explicit
+                  writtenMask' clob0' clob1' (slCu + opCuJ))
+    else
+      finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+        g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
+
+/-- Standalone structurally-recursive outer slice loop over `[cur, ep)` (`0` `collectSliceOps` arrays, `0` `MProd`s). -/
+private def buildSlicesOuterLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
+    Nat → Nat → UInt32 → Array MachSlice → UInt32 → Array MachSlice × UInt32
+  | 0, _, _, sls, deoptId => (sls, deoptId)
+  | rem + 1, cur, slCuBefore, sls, deoptId =>
+    if cur < ep then
+      let slStartPc := cur.toUInt32
+      let lo0 := rawLoAt ir cur
+      let tag0 := IrOpView.byte0 lo0
+      let stride0 := rawStrideOf lo0
+      let opCu0 := (rawMaxCuOf lo0).toUInt32
+      let cur1 := cur + stride0
+      match pubkeySliceRaw? ir cur deoptId lo0 with
+      | some kind =>
+        let stop := if cur1 < ep then cur1.toUInt32 else endPc
+        let sls' := sls.push ⟨slStartPc, stop, slCuBefore, opCu0, kind⟩
+        buildSlicesOuterLoop ir ep endPc rem cur1 (slCuBefore + opCu0) sls' (deoptId + 1)
+      | none =>
+        if tag0 == 24 then
+          let f := IrOpView.byte1 lo0
+          let g0Ws := f &&& 1
+          let g0Wr := ((f >>> 1) &&& 1) == 1
+          let g0Base := IrOpView.byte2 lo0
+          let hi0 := rawHiAt ir cur
+          let g0Min := Int32.ofUInt32 (IrOpView.word0 hi0)
+          let g0Span := IrOpView.word1 hi0
+          let writtenMask := rawDefMaskOf lo0
+          let clob0 := rawClobbersWin0Of lo0
+          let clob1 := rawClobbersWin1Of lo0
+          let myDeopt := deoptId
+          let nextDeoptId := deoptId + 1
+          let sls' :=
+            if machMaskHasReg writtenMask g0Base then
+              finishGuardedSlicePush ep endPc cur1 slStartPc slCuBefore opCu0 myDeopt sls
+                g0Ws g0Wr g0Base g0Min g0Span false 0 false 0 0 0 clob0 clob1
+            else
+              buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+                (ep - cur1) cur1
+                g0Ws g0Wr g0Base g0Min g0Span true
+                false 0 false 0 0 0 false
+                writtenMask clob0 clob1 opCu0
+          let last := sls'[sls'.size - 1]!
+          buildSlicesOuterLoop ir ep endPc rem last.endPc.toNat (slCuBefore + last.sliceCu) sls' nextDeoptId
+        else
+          fastWinInfoRawCPS ir cur lo0
+            (fun fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 =>
+              let writtenMask := rawDefMaskOf lo0
+              let clob0 := rawClobbersWin0Of lo0
+              let clob1 := rawClobbersWin1Of lo0
+              let myDeopt := deoptId
+              let nextDeoptId := deoptId + 1
+              let sls' :=
+                if machMaskHasReg writtenMask fwBase0 then
+                  finishGuardedSlicePush ep endPc cur1 slStartPc slCuBefore opCu0 myDeopt sls
+                    fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 false 0 false 0 0 0 clob0 clob1
+                else
+                  buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+                    (ep - cur1) cur1
+                    fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 false
+                    false 0 false 0 0 0 false
+                    writtenMask clob0 clob1 opCu0
+              let last := sls'[sls'.size - 1]!
+              buildSlicesOuterLoop ir ep endPc rem last.endPc.toNat (slCuBefore + last.sliceCu) sls' nextDeoptId)
+            (fun _ =>
+              let pk := buildPlainSliceLoop ir ep endPc (ep - cur1) cur1 opCu0
+              let slEndPc : UInt32 := (pk >>> 32).toUInt32
+              let slCu : UInt32 := pk.toUInt32
+              let sls' := sls.push {
+                startPc := slStartPc, endPc := slEndPc,
+                cuConsumedBefore := slCuBefore, sliceCu := slCu, kind := .plain
+              }
+              buildSlicesOuterLoop ir ep endPc rem slEndPc.toNat (slCuBefore + slCu) sls' deoptId)
+    else
+      (sls, deoptId)
 
 /-- Partition one basic block `[startPc, endPc)` into 1-branch guarded/plain `MachSlice`s,
-    collecting `FaultDesc`s and `ColdOocBlockDesc`s. -/
+    collecting `FaultDesc`s and `ColdOocBlockDesc`s (`0` `collectSliceOps` arrays, `0` `MProd`s). -/
 private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
     (cfgIdx : Nat) (bid : UInt32) (startPc endPc : UInt32)
     (oocs : Array ColdOocBlockDesc) (faults : Array FaultDesc) (nextDeopt : UInt32) :
     MachBlock × Array ColdOocBlockDesc × Array FaultDesc × UInt32 :=
   let sp := startPc.toNat
   let ep := endPc.toNat
-  let (pcs, cuBef, opCus, blockMaxCu) :=
-    collectSliceOps ir (ep - sp) sp ep 0 #[] #[] #[]
-  let nOps := pcs.size
+  let span := ep - sp
+  let blockMaxCu := sumBlockMaxCuLoop ir span sp ep 0
   let liveIn : UInt16 :=
     let off := 2 * cfgIdx
     if off + 2 ≤ cfg.liveIn.size then readU16LE cfg.liveIn off else 0x07FF
   let liveOut : UInt16 :=
     let off := 2 * cfgIdx
     if off + 2 ≤ cfg.liveOut.size then readU16LE cfg.liveOut off else 0x07FF
-  let (slices, faults', nextDeopt') := Id.run do
-    let mut flts := faults
-    for i in [0 : nOps] do
-      let pc := pcs[i]!.toNat
-      let cuUsed := cuBef[i]!.toNat + opCus[i]!.toNat
-      flts := appendOpFaultDescs ir flts pc blockMaxCu cuUsed (ir.getSlot pc)
-    let mut sls : Array MachSlice := #[]
-    let mut deoptId := nextDeopt
-    let mut i : Nat := 0
-    -- Each slice consumes its first op. Each inner iteration either
-    -- advances j or stops. Explicit bounds keep planning kernel-reducible.
-    for _ in [0 : nOps] do
-      if i ≥ nOps then break
-      let slStartPc : UInt32 := pcs[i]!
-      let op0 := ir.getSlot slStartPc.toNat
-      let slCuBefore : UInt32 := cuBef[i]!
-      let (isFw0, fwWs0, fwWr0, fwBase0, fwMin0, fwSpan0) := fastWinInfo ir slStartPc op0
-      let startsGuarded : Bool :=
-        match op0 with
-        | .checkedWindow _ _ _ _ _ => true
-        | _ => isFw0
-      if let some kind := pubkeySlice? ir slStartPc deoptId op0 then
-        let stop := if i + 1 < nOps then pcs[i + 1]! else endPc
-        sls := sls.push ⟨slStartPc, stop, slCuBefore, opCus[i]!, kind⟩
-        deoptId := deoptId + 1
-        i := i + 1
-      else if startsGuarded then
-        let myDeopt := deoptId
-        deoptId := deoptId + 1
-        let mut g0 : WindowGuardPlan :=
-          match op0 with
-          | .checkedWindow ws wr base minOff span =>
-            { winSlot := ws &&& 1, writable := wr, baseReg := base, minOff, span,
-              clobbersHostReg := false, coldDeoptSliceId := myDeopt }
-          | _ =>
-            { winSlot := fwWs0, writable := fwWr0, baseReg := fwBase0, minOff := fwMin0,
-              span := fwSpan0, clobbersHostReg := false, coldDeoptSliceId := myDeopt }
-        let mut g0Explicit : Bool :=
-          match op0 with | .checkedWindow _ _ _ _ _ => true | _ => false
-        let mut hasG1 : Bool := false
-        let mut g1 : WindowGuardPlan := default
-        let mut g1Explicit : Bool := false
-        let mut writtenMask : UInt16 := machOpDefMask op0
-        let mut clob0 : Bool := machOpClobbersWin0 op0
-        let mut clob1 : Bool := machOpClobbersWin1 op0
-        let mut slCu : UInt32 := opCus[i]!
-        let mut j : Nat := i + 1
-        let mut keepGoing : Bool := !machMaskHasReg writtenMask g0.baseReg
-        for _ in [j : nOps] do
-          if !keepGoing then break
-          let opj := ir.getSlot pcs[j]!.toNat
-          if machOpClosesBeforeSlice opj then
-            keepGoing := false
-          else
-            match opj with
-            | .checkedWindow ws2 wr2 base2 min2 span2 =>
-              let ws2' := ws2 &&& 1
-              if !hasG1 && ws2' != g0.winSlot && !machMaskHasReg writtenMask base2 then
-                hasG1 := true
-                g1Explicit := true
-                g1 := { winSlot := ws2', writable := wr2, baseReg := base2, minOff := min2,
-                        span := span2, clobbersHostReg := false, coldDeoptSliceId := myDeopt }
-                slCu := slCu + opCus[j]!
-                j := j + 1
-              else
-                keepGoing := false
-            | .macroOp .pubkeyEqBranch .. => keepGoing := false
-            | _ =>
-              let (isFw, fwWs, fwWr, fwBase, fwMin, fwSpan) := fastWinInfo ir pcs[j]! opj
-              if isFw then
-                if fwWs == g0.winSlot then
-                  if fwBase == g0.baseReg && fwMin == g0.minOff &&
-                     (!g0Explicit || ((!fwWr || g0.writable) && fwSpan ≤ g0.span)) then
-                    if !g0Explicit then
-                      g0 := { g0 with
-                        writable := g0.writable || fwWr
-                        span := if fwSpan > g0.span then fwSpan else g0.span }
-                    let defJ := machOpDefMask opj
-                    writtenMask := writtenMask ||| defJ
-                    clob0 := clob0 || machOpClobbersWin0 opj
-                    clob1 := clob1 || machOpClobbersWin1 opj
-                    slCu := slCu + opCus[j]!
-                    j := j + 1
-                    if machMaskHasReg defJ g0.baseReg || (hasG1 && machMaskHasReg defJ g1.baseReg) then
-                      keepGoing := false
-                  else
-                    keepGoing := false
-                else if hasG1 && fwWs == g1.winSlot then
-                  if fwBase == g1.baseReg && fwMin == g1.minOff &&
-                     (!g1Explicit || ((!fwWr || g1.writable) && fwSpan ≤ g1.span)) then
-                    if !g1Explicit then
-                      g1 := { g1 with
-                        writable := g1.writable || fwWr
-                        span := if fwSpan > g1.span then fwSpan else g1.span }
-                    let defJ := machOpDefMask opj
-                    writtenMask := writtenMask ||| defJ
-                    clob0 := clob0 || machOpClobbersWin0 opj
-                    clob1 := clob1 || machOpClobbersWin1 opj
-                    slCu := slCu + opCus[j]!
-                    j := j + 1
-                    if machMaskHasReg defJ g0.baseReg || machMaskHasReg defJ g1.baseReg then
-                      keepGoing := false
-                  else
-                    keepGoing := false
-                else if !hasG1 && fwWs != g0.winSlot && !machMaskHasReg writtenMask fwBase then
-                  hasG1 := true
-                  g1Explicit := false
-                  g1 := { winSlot := fwWs, writable := fwWr, baseReg := fwBase, minOff := fwMin,
-                          span := fwSpan, clobbersHostReg := false, coldDeoptSliceId := myDeopt }
-                  let defJ := machOpDefMask opj
-                  writtenMask := writtenMask ||| defJ
-                  clob0 := clob0 || machOpClobbersWin0 opj
-                  clob1 := clob1 || machOpClobbersWin1 opj
-                  slCu := slCu + opCus[j]!
-                  j := j + 1
-                  if machMaskHasReg defJ g0.baseReg || machMaskHasReg defJ g1.baseReg then
-                    keepGoing := false
-                else
-                  keepGoing := false
-              else
-                let defJ := machOpDefMask opj
-                if machMaskHasReg defJ g0.baseReg || (hasG1 && machMaskHasReg defJ g1.baseReg) then
-                  keepGoing := false
-                else
-                  writtenMask := writtenMask ||| defJ
-                  clob0 := clob0 || machOpClobbersWin0 opj
-                  clob1 := clob1 || machOpClobbersWin1 opj
-                  slCu := slCu + opCus[j]!
-                  j := j + 1
-        let g0Final := { g0 with clobbersHostReg := if g0.winSlot == 0 then clob0 else clob1 }
-        let kind : SliceKind :=
-          if hasG1 then
-            let g1Final := { g1 with clobbersHostReg := if g1.winSlot == 0 then clob0 else clob1 }
-            .guarded2 g0Final g1Final
-          else
-            .guarded1 g0Final
-        let slEndPc : UInt32 := if j < nOps then pcs[j]! else endPc
-        sls := sls.push {
-          startPc := slStartPc
-          endPc := slEndPc
-          cuConsumedBefore := slCuBefore
-          sliceCu := slCu
-          kind := kind
-        }
-        i := j
-      else
-        -- Group contiguous plain ops until the next `.checkedWindow` or `.fastWin*`.
-        let mut slCu : UInt32 := opCus[i]!
-        let mut j : Nat := i + 1
-        let mut keepPlain : Bool := true
-        for _ in [j : nOps] do
-          if !keepPlain then break
-          let opj := ir.getSlot pcs[j]!.toNat
-          let (isFw, _, _, _, _, _) := fastWinInfo ir pcs[j]! opj
-          match opj with
-          | .checkedWindow .. | .macroOp .pubkeyEqBranch .. => keepPlain := false
-          | _ =>
-            if isFw then keepPlain := false
-            else
-              slCu := slCu + opCus[j]!
-              j := j + 1
-        let slEndPc : UInt32 := if j < nOps then pcs[j]! else endPc
-        sls := sls.push {
-          startPc := slStartPc
-          endPc := slEndPc
-          cuConsumedBefore := slCuBefore
-          sliceCu := slCu
-          kind := .plain
-        }
-        i := j
-    return (sls, flts, deoptId)
+  let faults' := collectBlockFaultsLoop ir span sp ep blockMaxCu 0 faults
+  let (slices, nextDeopt') := buildSlicesOuterLoop ir ep endPc span sp 0 #[] nextDeopt
   let blk : MachBlock := {
     blockId := bid
     startPc := startPc
@@ -655,6 +905,29 @@ private def emptySlot (ir : PackedIrProg) (pc : Nat) := ir.getSlot pc == .empty
 #trjitt_verify_axioms linearDeoptEnd
 #trjitt_verify_axioms emptySlot_eq_tag
 
+private def seedCallxLeadersLoop (ir : PackedIrProg) (n : Nat) (blocks : Array MachBlock) :
+    Nat → Nat → Array CallxEntryKind → Array CallxEntryKind
+  | 0, _, tbl => tbl
+  | rem + 1, bi, tbl =>
+    let sp := blocks[bi]!.startPc.toNat
+    let tbl' :=
+      if sp < n && ir.isLeader sp && !emptySlot ir sp then
+        let bid := bi.toUInt32
+        tbl.set! sp (if bid == 0xFFFFFFFF then .invalidTarget else .directLeader bid)
+      else tbl
+    seedCallxLeadersLoop ir n blocks rem (bi + 1) tbl'
+
+private def fillCallxInteriorLoop (ir : PackedIrProg) :
+    Nat → Nat → Array CallxEntryKind → Array CallxEntryKind
+  | 0, _, tbl => tbl
+  | pc + 1, nextLead, tbl =>
+    if ir.isLeader pc then
+      fillCallxInteriorLoop ir pc pc tbl
+    else if !emptySlot ir pc then
+      fillCallxInteriorLoop ir pc nextLead (tbl.set! pc (.coldMidBlock pc.toUInt32 nextLead.toUInt32))
+    else
+      fillCallxInteriorLoop ir pc nextLead tbl
+
 /-- Build the `.pc_table` `callxTable` mapping every slot `0 .. ir.numSlots - 1` to:
     - `.invalidTarget` on `lddw` 2nd slots (`.empty`),
     - `.directLeader blockId` on block leaders,
@@ -664,22 +937,9 @@ private def buildCallxTable (ir : PackedIrProg) (blocks : Array MachBlock) :
   let n := ir.numSlots
   if n == 0 then #[]
   else
-    Id.run do
-      -- Seed the final table directly. Only non-leaders need a reverse lookup.
-      let mut tbl := Array.replicate n CallxEntryKind.invalidTarget
-      for bi in [0 : blocks.size] do
-        let sp := blocks[bi]!.startPc.toNat
-        if sp < n && ir.isLeader sp && !emptySlot ir sp then
-          let bid := bi.toUInt32
-          tbl := tbl.set! sp (if bid == 0xFFFFFFFF then .invalidTarget else .directLeader bid)
-      let mut nextLead : Nat := n
-      for i in [0 : n] do
-        let pc := n - 1 - i
-        if ir.isLeader pc then
-          nextLead := pc
-        else if !emptySlot ir pc then
-          tbl := tbl.set! pc (.coldMidBlock pc.toUInt32 nextLead.toUInt32)
-      return tbl
+    let tbl0 := Array.replicate n CallxEntryKind.invalidTarget
+    let tbl1 := seedCallxLeadersLoop ir n blocks blocks.size 0 tbl0
+    fillCallxInteriorLoop ir n n tbl1
 
 /-- The planner only needs bounds, so omit the per-slot block-ID slab. -/
 def directBoundsLoop (hot : PackedIrProg) :
@@ -698,6 +958,12 @@ def directBounds (hot : PackedIrProg) (cfg : CfgSummary) : CfgSummary :=
   { cfg with blockStart := starts, blockEnd := ends, numBlocks := starts.size,
              liveIn := ByteArray.empty, liveOut := ByteArray.empty }
 
+private def findEntryBlockLoop (blocks : Array MachBlock) (entryPc : Nat) : Nat → Nat → UInt32
+  | 0, _ => blocks.size.toUInt32
+  | rem + 1, bi =>
+    if blocks[bi]!.startPc.toNat == entryPc then bi.toUInt32
+    else findEntryBlockLoop blocks entryPc rem (bi + 1)
+
 /-- **Build Target-Independent `MachPlan` (`buildMachPlan`):**
     Lowers `(ir, cfg)` into 1-branch guarded/plain `MachSlice`s, `blockMaxCu` + `ColdOocBlockDesc`s,
     compact `FaultDesc`s, and `.pc_table` `callxTable` consumed identically by `X64Target` and `Arm64Target`. -/
@@ -707,11 +973,7 @@ def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
   let nCand := min bounds.blockStart.size bounds.blockEnd.size
   let (blocks, coldOocDescs, faultDescs, _) :=
     buildMachBlocksLoop hot bounds (Reach.mask ir cfg) nCand 0 #[] #[] #[] 0
-  let entryBlockId : UInt32 := Id.run do
-    for bi in [0 : blocks.size] do
-      if blocks[bi]!.startPc.toNat == ir.entryPc then
-        return bi.toUInt32
-    return blocks.size.toUInt32
+  let entryBlockId : UInt32 := findEntryBlockLoop blocks ir.entryPc blocks.size 0
   let callxTable := if cfg.hasCallReg then buildCallxTable ir blocks else #[]
   { version          := ir.version
     cfg              := ir.cfg

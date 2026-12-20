@@ -1,3 +1,4 @@
+import Trjitt.Ir.DirectEntries
 import Trjitt.AxiomGate
 import Trjitt.FastByteSlab
 import Trjitt.ArenaSlabs
@@ -1034,7 +1035,7 @@ private def findEnclosingBlockLoop (starts : Array UInt32) (pc : Nat) : Nat → 
     (hszSlots : p.slots.size = 16 * p.numSlots) (hsmall : p.numSlots < 2 ^ 32)
     (hblkWf : cfg.blockStart.size = cfg.numBlocks ∧ cfg.blockEnd.size = cfg.numBlocks ∧
       ∀ b < cfg.numBlocks, cfg.blockStart[b]!.toNat < cfg.blockEnd[b]!.toNat ∧
-        cfg.blockEnd[b]!.toNat ≤ p.numSlots ∧ p.isLeader cfg.blockStart[b]!.toNat = true)
+        cfg.blockEnd[b]!.toNat ≤ p.numSlots ∧ (Reach.directView p).isLeader cfg.blockStart[b]!.toNat = true)
     (hdisj : ∀ b1 b2, b1 < cfg.numBlocks → b2 < cfg.numBlocks → b1 ≠ b2 →
       cfg.blockEnd[b1]!.toNat ≤ cfg.blockStart[b2]!.toNat ∨ cfg.blockEnd[b2]!.toNat ≤ cfg.blockStart[b1]!.toNat) :
     ∀ (_rem _rpoIdx : Nat) (acc : HeaderRpoAcc spec p cfg flow mprot) (vis : BitSet),
@@ -1060,7 +1061,7 @@ private def findEnclosingBlockLoop (starts : Array UInt32) (pc : Nat) : Nat → 
               t.1.specState.val startPc = t.2 ∧
               (∀ x, x ≠ startPc → t.1.specState.val x = acc.specState.val x) ∧
               t.1.prog = acc.prog ∧ t.1.blkOut = acc.blkOut ∧ t.1.blkExitPc = acc.blkExitPc } :=
-          if hcross : flow.hasCallReg = false ∧ b < 2 ^ 32 ∧ cfg.blockOfPc startPc = b.toUInt32 ∧ b.toUInt32 ≠ noBlockId then
+          if hcross : (flow.hasCallReg = false ∨ acc.prog.isLeader startPc = false) ∧ b < 2 ^ 32 ∧ cfg.blockOfPc startPc = b.toUInt32 ∧ b.toUInt32 ≠ noBlockId then
             have hbu : b.toUInt32.toNat = b := by
               simp [Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hcross.2.1]
             if hd1 : flow.inDegOf startPc = 1 then
@@ -1072,7 +1073,10 @@ private def findEnclosingBlockLoop (starts : Array UInt32) (pc : Nat) : Nat → 
                 have hb0 := acc.inv.exitSound pb0 hp0ok.1 hp0ok.2.1
                 let acc' := headerRpoSetSpecState acc startPc s0 (hcleanBlk startPc (Nat.le_refl _) hbw.1).1
                   (fun hbar => by rw [hd1] at hbar; exact absurd hbar (by decide))
-                  (fun hcr _ => by rw [hcross.1] at hcr; cases hcr)
+                  (fun hcr hl => by
+                    have hc := hcross.1
+                    rw [acc.inv.hdr.isLeader_eq, hl, hcr] at hc
+                    simp at hc)
                   (fun q hq hedge sys st st' hwf hcu hs hpc => by
                     have hqeq : q = p0Pc := by
                       have := hflow.edgeBlk1 hsmall q hq startPc (by omega) hedge hd1 b.toUInt32
@@ -1114,7 +1118,10 @@ private def findEnclosingBlockLoop (starts : Array UInt32) (pc : Nat) : Nat → 
                 have hb1 := acc.inv.exitSound pb1 hdiam.2.2.2.2.1 hdiam.2.2.2.2.2.1
                 let acc' := headerRpoSetSpecState acc startPc sMeet (hcleanBlk startPc (Nat.le_refl _) hbw.1).1
                   (fun hbar => by rw [hd2] at hbar; exact absurd hbar (by decide))
-                  (fun hcr _ => by rw [hcross.1] at hcr; cases hcr)
+                  (fun hcr hl => by
+                    have hc := hcross.1
+                    rw [acc.inv.hdr.isLeader_eq, hl, hcr] at hc
+                    simp at hc)
                   (fun q hq hedge sys st st' hwf hcu hs hpc => by
                     have hqor := hflow.edgeBlk2 hsmall q hq startPc (by omega) hedge hd2 b.toUInt32
                       hcross.2.2.1 hcross.2.2.2 (by rw [hbu]; exact hb) (by rw [hbu, hblkWf.1]; exact hb) (by rw [hbu])
@@ -1220,7 +1227,7 @@ private def findEnclosingBlockLoop (starts : Array UInt32) (pc : Nat) : Nat → 
     (hsz : p.slots.size = 16 * p.numSlots) (hsmall : p.numSlots < 2 ^ 32)
     (hblkWf : cfg.blockStart.size = cfg.numBlocks ∧ cfg.blockEnd.size = cfg.numBlocks ∧
       ∀ b < cfg.numBlocks, cfg.blockStart[b]!.toNat < cfg.blockEnd[b]!.toNat ∧
-        cfg.blockEnd[b]!.toNat ≤ p.numSlots ∧ p.isLeader cfg.blockStart[b]!.toNat = true)
+        cfg.blockEnd[b]!.toNat ≤ p.numSlots ∧ (Reach.directView p).isLeader cfg.blockStart[b]!.toNat = true)
     (hdisj : ∀ b1 b2, b1 < cfg.numBlocks → b2 < cfg.numBlocks → b1 ≠ b2 →
       cfg.blockEnd[b1]!.toNat ≤ cfg.blockStart[b2]!.toNat ∨ cfg.blockEnd[b2]!.toNat ≤ cfg.blockStart[b1]!.toNat) :
     HeaderRpoAcc spec p cfg flow mprot :=
@@ -4890,7 +4897,7 @@ private def scanAllBlockSuccLoop (p : PackedIrProg) (starts ends : Array UInt32)
     successor scanning and using `RC = 1` linear `bitSetSetLinear` in RPO DFS. -/
 private def buildFusedCfg (p : PackedIrProg) : CfgSummary :=
   let n := p.numSlots
-  let (starts, ends, p2b) := partitionBlocksLoop p n 0 #[] #[] (zeroByteArray (4 * n))
+  let (starts, ends, p2b) := partitionBlocksLoop (Reach.directView p) n 0 #[] #[] (zeroByteArray (4 * n))
   let numBlocks := starts.size
   let entryBlk : UInt32 :=
     let off := 4 * p.entryPc
@@ -4920,15 +4927,15 @@ private theorem buildFusedCfg_blocks_wf (p : PackedIrProg) (hsmall : p.numSlots 
     ∀ i, i < cfg.numBlocks →
       cfg.blockStart[i]!.toNat < cfg.blockEnd[i]!.toNat ∧
       cfg.blockEnd[i]!.toNat ≤ p.numSlots ∧
-      p.isLeader cfg.blockStart[i]!.toNat = true :=
-  buildCfgSummary_blocks_wf p hsmall
+      (Reach.directView p).isLeader cfg.blockStart[i]!.toNat = true :=
+  buildCfgSummary_blocks_wf (Reach.directView p) hsmall
 
 private theorem buildFusedCfg_blocks_disjoint (p : PackedIrProg) (hsmall : p.numSlots < 2 ^ 32) :
     let cfg := buildFusedCfg p
     ∀ b1 b2, b1 < cfg.numBlocks → b2 < cfg.numBlocks → b1 ≠ b2 →
       cfg.blockEnd[b1]!.toNat ≤ cfg.blockStart[b2]!.toNat ∨
       cfg.blockEnd[b2]!.toNat ≤ cfg.blockStart[b1]!.toNat :=
-  buildCfgSummary_blocks_disjoint p hsmall
+  buildCfgSummary_blocks_disjoint (Reach.directView p) hsmall
 
 /-- Raw tag-byte lemma: `p.getSlot pc = .macroOp ...` implies byte `16 * pc` of `p.slots` is `≥ 29`. -/
 private theorem getSlot_macroOp_tag_ge29 (p : PackedIrProg) (pc : Nat)
@@ -5893,12 +5900,13 @@ private def runFullShared (p : PackedIrProg) : PackedIrProg :=
   · rfl
 
 def optimizePackedFusedFull : VerifiedPackedPass packedSemantics.runFuel :=
-  { fullSpec with run := runFull }
+  VerifiedPackedPass.compose DirectEntries.specialize { fullSpec with run := runFull }
 
 theorem optimizePackedFusedFull_numSlots_eq (p : PackedIrProg) :
     (optimizePackedFusedFull.run p).numSlots = p.numSlots := by
   dsimp only [optimizePackedFusedFull, runFull, fullSpec, VerifiedPackedPass.compose]
   rw [macroAndBranchFusionPass_numSlots_eq, deadDefElimPass_numSlots_eq, optimizePackedFused_numSlots_eq]
+  rfl
 
 #trjitt_verify_axioms runFull_eq_shared
 

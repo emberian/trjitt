@@ -219,7 +219,10 @@ theorem runs_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf 
     {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots) :
     keep (mask p (buildBlockBoundsCfg p)) s.vm.pc = true := by
   cases hn : (mask p (buildBlockBoundsCfg p)).isSome with
-  | false => rw [Option.isSome_eq_false_iff.mp hn]; rfl
+  | false =>
+    cases he : mask p (buildBlockBoundsCfg p) with
+    | none => rfl
+    | some _ => rw [he] at hn; cases hn
   | true =>
     have safe : Safe p (buildBlockBoundsCfg p) s := by
       clear lt

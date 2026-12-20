@@ -23,6 +23,8 @@ import Trjitt.Tactics.FrameSpec
 import Trjitt.Tactics.LnsymSim
 import Trjitt.Tactics.StepWp
 import Trjitt.Tactics.ZellicX86Sim
+import Trjitt.Tactics.BvArith
+import Trjitt.Tactics.BvArithTest
 import Trjitt.Tactics.ProofAuto
 import Trjitt.Tactics.AutoCong
 import Trjitt.Tactics.Waterfall

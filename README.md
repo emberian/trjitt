@@ -21,7 +21,7 @@ It ships as a single drop-in shared library (`libleansvm_jit.{so,dylib}`) and CL
   - **`Jupiter_v6`** (`97,094` CUs, 6 ELFs): **`183.7 µs`** warm median (`2.87×` vs Interpreter, `1.92×` vs Agave, `1.27×` vs `Lean-Eager`; cold 1st execution `486.3 µs` also beats Agave `589.0 µs`, `Lean-Eager` `666.5 µs`, and `Lean-Lazy` `2,710.0 µs`).
 - **`442 / 442` `solana-sbpf` conformance** under `SBPF_JIT_BACKEND=trjitt` (`149/149` `execution.rs`, `163/163` unit tests, `assembler`, `elf`, `verifier`, `5/5` `10x1MiB` `direct_mapping` + copy-on-write) **AND `149 / 149` `execution.rs` PASS** under `SBPF_JIT_BACKEND=trjitt-sem` (*"verify your code, test your semantics"* — running Lean's formal `Sbpf.runFuel` directly through `TrjittNativeCtx`).
 - **`5,012 / 5,012` 3-way differential fuzz programs** (`905 ms`), **`216 / 216` ISA co-simulation cases** (`LNSym` + `ZellicX86` vs live silicon), **`10 / 10` `include/lean_svm_jit.h` C-ABI tests** (+ `dlopen`, `157.7 ns/call` warm), and **`8 / 8` deployed mainnet `.so` monoliths** (`1,043,149` instructions, `18/18` bit-exact native runs).
-- **`95` Lean modules · `143,607` LoC · `3,828` kernel-checked theorems · `1,432` `#trjitt_verify_axioms` gates** (`Lean.collectAxioms ⊆ [propext, Classical.choice, Quot.sound]`, `0` violations in `scripts/check_no_sins.py` and `scripts/check_lean_perf.py` across `120` compiled C-IR modules).
+- **Compiled proof audit** checks every theorem and safe definition in the built Trjitt modules against the three allowed axioms, including private helpers and generated declarations.
 
 ---
 
@@ -193,7 +193,7 @@ All 8 pinned mainnet `.so` binaries (`scripts/fetch_mainnet_corpus.py`, SHA-256 
 | **ARMv8-A (`AArch64`) ISA** | `Arm/*` (`leanprover/LNSym` @ `9dbef107d4`) | Amazon `awslabs` / Lean FRO hardware-cosimulated ARMv8-A decoder & stepper, vendored unmodified (`Arm64ExtStepper` adds ARM DDI 0487 `UDIV`/`SDIV`/`MSUB` where upstream leaves `Unimplemented`). |
 | **x86-64 + Linux 6.18 ISA** | `ZellicX86/Spec/*` (`Zellic/x86-formal-verification-research` @ `5f8ed375bc`) | Full 15-byte Intel SDM decoder, instruction semantics with explicit undefined-flag `Req` oracles (`QuietOracle`), canonical `LA48`/`LA57` + page-permission `.fetch`, vendored unmodified. |
 | **W^X, `LA48` & C-ABI Glue** | `Trjitt/CostedIsa.lean`, `ffi/trjitt_ffi.c`, `ffi/lean_svm_jit_cabi.c` | Structural `W^X` (`not_write_and_exec`) & ARMv8 weak I-cache model paired with the C runner (`MAP_JIT` / `mmap(RW)→mprotect(RX)` + `sys_icache_invalidate` / `dc cvau`+`ic ivau`+`isb`). |
-| **3-Axiom Kernel Gate** | `Trjitt/AxiomGate.lean` (`#trjitt_verify_axioms`) | Compile-time `MetaM` check on `1,432` theorems enforcing `Lean.collectAxioms ⊆ [propext, Classical.choice, Quot.sound]`. |
+| **3-Axiom Kernel Gate** | `Trjitt/EnvAudit.lean`, `Trjitt/AxiomGate.lean` | The environment audit enforces `Lean.collectAxioms ⊆ [propext, Classical.choice, Quot.sound]`. Individual `#trjitt_verify_axioms` commands give earlier feedback while editing. |
 
 ### What Is Proved Today vs. Open Work
 
@@ -227,6 +227,14 @@ Tiering trades memory for safe concurrent publication. Until promotion, the hand
 The planner follows direct control flow from the entry, including call targets and return continuations. Any indirect call disables pruning. [ReachProofs](Trjitt/Backend/ReachProofs.lean) proves coverage of every leader visited in packed execution. The [end-to-end results](Trjitt/EndToEnd.lean) share the target simulation assumptions described above.
 
 For one-off replays, start with quick and count promotion time when comparing policies. On [slot 482,653,434](docs/mainnet-block-bench.md), 28 programs reached eight calls during the first replay. Only 15 of the 106 images had no indirect call. In both presets, pruning removed four blocks across two of those images. The `--breakdown` block counts use each preset’s own optimized leaders and conservatively include all blocks when dispatch is indirect.
+
+## Proof checks
+
+Run `python3 scripts/check_no_sins.py --env` to build all Trjitt sources and check the compiled environment. For a warm build, `lake exe trjitt-check-env` scans the existing Trjitt objects. Pass module names to restrict the audit to their import closure. For example, after `lake build Trjitt.Tactics.BvArithTest`, run `lake exe trjitt-check-env --json Trjitt.Tactics.BvArithTest`.
+
+A forbidden axiom or an instance binder whose class has no global instances produces a P0 finding and a failing exit status. The instance check considers the whole imported environment, so a narrower module selection can change the result. It checks registration at the class level. It cannot establish that every parameter choice has an instance. Warnings identify direct loop or opaque runtime references and suspicious premises in public `_sound`, `_spec` and `_e2e` statements.
+
+Import `Trjitt.Tactics.BvArith` or `Trjitt.Tactics.ProofAuto` for `trjitt_bv_arith` and `trjitt_bv_flags`. The former translates fixed-width arithmetic into integer and natural-number constraints. The latter first reduces x86 RFLAGS and ARM NZCV conditions. See [the arithmetic tests](Trjitt/Tactics/BvArithTest.lean) for window bounds, carry chains and saturation.
 
 ## Build & Quickstart
 

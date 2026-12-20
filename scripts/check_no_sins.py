@@ -11,6 +11,7 @@ Fails non-zero if any Lean / C file reintroduces:
    - Hidden runtime translation validators (`ValidBool`, `isReachClosed`, `checkEnvelopeSound`)
 3. Internal infra / hostname / path leaks across tracked repository files.
 """
+import argparse
 import pathlib
 import re
 import subprocess
@@ -82,9 +83,14 @@ def strip_lean_comments_and_strings(src: str) -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env", action="store_true",
+                        help="also build and audit every Trjitt module, including standalone tests")
+    args = parser.parse_args()
     errors = []
 
-    for p in sorted((REPO / "Trjitt").rglob("*.lean")):
+    sources = sorted((REPO / "Trjitt").rglob("*.lean"))
+    for p in sources:
         rel = p.relative_to(REPO)
         raw = p.read_text(errors="replace")
         code = strip_lean_comments_and_strings(raw)
@@ -126,6 +132,17 @@ def main() -> int:
         for e in errors[:60]:
             print(f"  - {e}", file=sys.stderr)
         return 1
+
+    if args.env:
+        # The umbrella module does not import every executable or test. Require a
+        # current build of every source before trusting the compiled audit.
+        modules = [".".join(p.relative_to(REPO).with_suffix("").parts) for p in sources]
+        build = subprocess.run(["lake", "build", "Trjitt", *modules, "trjitt-check-env"], cwd=REPO)
+        if build.returncode:
+            return build.returncode
+        audit = subprocess.run(["lake", "exe", "trjitt-check-env"], cwd=REPO)
+        if audit.returncode:
+            return audit.returncode
 
     print("check_no_sins OK: 0 sins, 0 proof shortcuts, 0 public-hygiene leaks.")
     return 0

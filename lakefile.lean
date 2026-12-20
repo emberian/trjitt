@@ -27,6 +27,10 @@ lean_exe «trjitt-decompile» where
 lean_exe «trjitt-compile» where
   root := `Trjitt.Compile.Emit
 
+lean_exe «trjitt-check-env» where
+  root := `Trjitt.EnvAudit
+  supportInterpreter := true
+
 target trjitt_ffi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_ffi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"

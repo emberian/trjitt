@@ -1,6 +1,7 @@
 import Lean
 import Trjitt.AxiomGate
 import Trjitt.ArenaSlabs
+import Trjitt.Tactics.BvArith
 import Trjitt.Tactics.FrameSpec
 import Trjitt.Tactics.StepWp
 

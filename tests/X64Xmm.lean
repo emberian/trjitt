@@ -85,12 +85,27 @@ private def checkPlan : IO Unit := do
   for op in [IrOpView.alu64Imm .add 1 1, .callReg 2, .callSyscall 0, .stx .b8 1 2 0] do
     let miss := hints #[load 1, op, load 1]
     unless miss[0]!.save0 == 0 && miss[2]!.first.xmm == 0 do throw <| IO.userError "stale window"
+    -- A whole plain block can be encoded by an empty slice array. Check
+    -- that it invalidates the same cached bases as a materialized slice.
+    let (ir, blocks) := program #[load 1, op, load 1] 0
+    let slices := blocks[0]!.slices
+    let bs : Array MachBlock := #[
+      ⟨0, 0, 1, 1, 0, 0, #[slices[0]!]⟩, ⟨1, 1, 2, 1, 0, 0, #[]⟩,
+      ⟨2, 2, 3, 1, 0, 0, #[{ slices[2]! with cuConsumedBefore := 0 }]⟩]
+    let mid := X64Xmm.plan ir bs.size (fun i => bs[i]!) (WindowEdges.plan ir bs)
+    unless mid[0]!.save0 == 0 && mid[2]!.first.xmm == 0 do
+      throw <| IO.userError "stale window across implicit plain block"
   let st := IrOpView.fastFrameStoreReg .b8 1 (-16)
   let ld := IrOpView.fastFrameLoad .b8 2 (-16)
   for op in [IrOpView.fastFrameStoreImm .b4 (-9) 0, .fastFrameStoreReg .b2 3 (-17),
       .frameBump 8, .callReg 1, .stx .b8 3 2 0, .fastWinStoreReg 0 .b8 1 2 0 0] do
     let miss := hints #[st, op, ld]
     unless miss[0]!.frame == 0 && miss[2]!.frame == 0 do throw <| IO.userError "stale frame"
+  let (frameIr, frameBlocks) := program #[st, .alu64Imm .add 1 1, ld, .exit] 0
+  let implicit := #[{ frameBlocks[0]! with slices := #[] }]
+  let f := X64Xmm.plan frameIr 1 (fun i => implicit[i]!) (WindowEdges.plan frameIr implicit)
+  unless f[0]!.frame == 13 && f[2]!.frame == 13 do
+    throw <| IO.userError "missing mirror inside implicit plain block"
   checkHot #[st, .alu64Imm .add 1 1, ld, .exit]
     #[(X64CodeBuf.emitMovqXmmFromGpr {} 13 rdi).bytes, (X64CodeBuf.emitMovqGprFromXmm {} rsi 13).bytes]
   let hit := hints #[st, .alu64Imm .add 1 1, .fastFrameStoreImm .b8 (-8) 0, load 2, ld]

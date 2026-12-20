@@ -695,7 +695,7 @@ def appendRun (pool : ColdPool) (ir : PackedIrProg) (startPc endPc maxCu : Nat) 
 
 /-- Only an indirect entry may read pre-optimization text. Invalid entries
     (including the second half of LDDW) share a single trap instruction. -/
-def addMidEntries (pool : ColdPool) (ir : PackedIrProg) (table : Array CallxEntryKind) :
+@[specialize mid] def addMidEntriesBy (pool : ColdPool) (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) :
     ColdPool × UInt32 × Array UInt32 :=
   let (p, empty) := pool.intern (packColdWord coldOpcEmpty 0 0 0 0) none
   let isEmpty (pc : Nat) := pc < ir.numSlots && ir.getSlot pc == .empty
@@ -709,10 +709,9 @@ def addMidEntries (pool : ColdPool) (ir : PackedIrProg) (table : Array CallxEntr
     match fuel with
     | 0 => (p, offs)
     | fuel' + 1 =>
-      if pc ≥ table.size then (p, offs)
+      if pc ≥ count then (p, offs)
       else
-        match table[pc]! with
-        | .coldMidBlock .. =>
+        if mid pc then
           let raw := Trjitt.FastByteSlab.baReadU64LE ir.rawText (pc * 8)
           let cacheable := raw != 0 && raw.toUInt8 != 0x18 && raw.toUInt8 != 0x85
           let hash := ((raw ^^^ (raw >>> 32)) * 0x9e3779b97f4a7c15) >>> 32
@@ -731,10 +730,16 @@ def addMidEntries (pool : ColdPool) (ir : PackedIrProg) (table : Array CallxEntr
                   Trjitt.FastByteSlab.baWriteU32LE m (pos + 8) i
                 else memo
               go (pc + 1) fuel' p (offs.push i) memo
-        | _ => go (pc + 1) fuel' p (offs.push empty) memo
-  let (p', offs) := go 0 table.size p (Array.emptyWithCapacity table.size)
+        else go (pc + 1) fuel' p (offs.push empty) memo
+  let (p', offs) := go 0 count p (Array.emptyWithCapacity count)
     (zeroByteArray (12 * buckets.toNat))
   (p', empty, offs)
+
+def addMidEntries (pool : ColdPool) (ir : PackedIrProg) (table : Array CallxEntryKind) :
+    ColdPool × UInt32 × Array UInt32 :=
+  pool.addMidEntriesBy ir table.size fun pc => match table[pc]! with
+    | .coldMidBlock .. => true
+    | _ => false
 
 theorem intern_aligned (p : ColdPool) (w : UInt64) (lit : Option UInt64)
     (h : p.words.size % 8 = 0) : (p.intern w lit).1.words.size % 8 = 0 := by

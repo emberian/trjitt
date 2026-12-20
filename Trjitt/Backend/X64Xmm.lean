@@ -126,8 +126,13 @@ private def block (ir : PackedIrProg) (blk : MachBlock) (s : State) : State := I
   let mut s := s
   let mut frames : List Frame := []
   let mut fx : UInt8 := 13
-  for si in [:blk.slices.size] do
-    let sl := blk.slices[si]!
+  -- An implicit plain slice still scans definitions, calls and frame
+  -- traffic, just like an explicit singleton. No guard repair can be
+  -- needed inside it, so forward's cross-slice range is always empty.
+  for si in [:max 1 blk.slices.size] do
+    let sl : MachSlice := if blk.slices.isEmpty then
+        ⟨blk.startPc, blk.endPc, 0, blk.blockMaxCu, .plain⟩
+      else blk.slices[si]!
     let start := sl.startPc.toNat
     let mut replay := false
     match sl.kind with
@@ -185,7 +190,7 @@ def plan (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
     let b := current.getD default
     let child := if i+1 < n then some (getBlock (i+1)) else none
     current := child
-    if b.slices.isEmpty || edges[i]!.reuseNext || (i > 0 && edges[i-1]!.reuseNext) ||
+    if b.startPc >= b.endPc || edges[i]!.reuseNext || (i > 0 && edges[i-1]!.reuseNext) ||
         (LoopSuperblock.select? ir b edges[i]!.kind child).isSome then
       s := { s with wins := [] }
     else

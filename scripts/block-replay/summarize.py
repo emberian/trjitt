@@ -78,8 +78,14 @@ def main(record_dir, log, out):
     assert len(times) == len(blocks) * len(keys)
     assert active.keys() == {(i, e, k) for i in range(rounds+1) for e in dynamic for k in keys}
     assert all(b['instructions'] and b['cycles'] for b in blocks.values())
+    dominant = max(programs, key=lambda p: int(p['cu']))['program']
+    mix = []
     for (i, name), b in blocks.items():
-        assert sum(times[i, name, k] for k in keys) <= b['ns']
+        top = times[i, name, dominant]
+        other = sum(times[i, name, k] for k in keys if k != dominant)
+        assert top + other <= b['ns']
+        mix.append(dict(round=i, engine=name, dominant_program=dominant, dominant_ns=top,
+                        other_programs_ns=other, unattributed_ns=b['ns'] - top - other))
     for p in programs:
         k = p['program']
         slots, n = text[k]
@@ -101,6 +107,7 @@ def main(record_dir, log, out):
     out.mkdir(exist_ok=True)
     write(out / 'programs.csv', programs)
     write(out / 'replays.csv', list(blocks.values()))
+    write(out / 'mix.csv', mix)
     n = sum(p['insns'] for p in programs)
     print('calls', calls, 'programs', len(keys), 'instructions', n, 'cu', cu)
     for name in compilers:

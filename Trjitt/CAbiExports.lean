@@ -186,13 +186,77 @@ private def verifyAndCompileUsing
   let plan := buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
   return emit preset arch irOpt plan
 
+/-- The hot partition is rebuilt from direct leaders. Keep just the
+    three flags from the frontend partition and avoid its two arrays. -/
+private def flagsLoop (ir : PackedIrProg) : Nat → Nat → Bool → Bool → Bool → Bool × Bool × Bool
+  | 0, _, internal, sys, indirect => (internal, sys, indirect)
+  | n+1, pc, internal, sys, indirect =>
+    let tag := machSlotTag ir pc
+    flagsLoop ir n (pc+1) (internal || tag == 15 || tag == 17)
+      (sys || tag == 16) (indirect || tag == 17)
+
+private theorem flagsLoop_eq (ir : PackedIrProg) :
+    ∀ n pc starts ends a b c, flagsLoop ir n pc a b c =
+      (FastFrontend.partitionBlocksAndFlagsLoop ir n pc starts ends a b c).2.2
+  | 0, _, _, _, _, _, _ => rfl
+  | n+1, pc, starts, ends, a, b, c => by
+    rw [flagsLoop, FastFrontend.partitionBlocksAndFlagsLoop]
+    dsimp only
+    split
+    all_goals exact flagsLoop_eq ir n (pc+1) _ _ _ _ _
+
+private def x64Flags (ir : PackedIrProg) : CfgSummary :=
+  let (internal, sys, indirect) := flagsLoop ir ir.numSlots 0 false false false
+  { (default : CfgSummary) with
+    hasInternalCalls := internal, hasSyscalls := sys, hasCallReg := indirect }
+
+private theorem x64Flags_eq (ir : PackedIrProg) :
+    buildMachPlan ir (x64Flags ir) = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir) := by
+  unfold x64Flags
+  rw [flagsLoop_eq ir _ _ #[] #[]]
+  rfl
+
+private def emitFusedX64 (workers : Nat) (preset : OptPreset) (ir : PackedIrProg)
+    (cfg : CfgSummary) : ByteArray :=
+  let ((cb, offs), _) := X64Emit.compileX64FusedWithWorkers workers ir cfg
+  let tid := (X64Emit.mkFixedTargets ir.numSlots).pcTable
+  match preset with
+  | .quick => X64Emit.applyX64Rel32Fixups cb offs tid
+  | .full => FastFinalize.finalizeX64BytesFast cb offs tid
+
+private def emitOptimized (preset : OptPreset) (arch : UInt32) (ir : PackedIrProg) : ByteArray :=
+  compilePackedForArchWithPreset preset arch ir
+    (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))
+
+private def emitOptimizedFast (preset : OptPreset) (arch : UInt32) (ir : PackedIrProg) : ByteArray :=
+  if arch == 2 then emitFusedX64 1 preset ir (x64Flags ir)
+  else compilePackedForArchWithPreset preset arch ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))
+
+@[csimp] private theorem emitOptimized_eq : @emitOptimized = @emitOptimizedFast := by
+  funext preset arch ir
+  unfold emitOptimized emitOptimizedFast
+  split
+  · rename_i h
+    have ha : arch = 2 := beq_iff_eq.mp h
+    subst arch
+    unfold emitFusedX64
+    rw [X64Emit.compileX64FusedWithWorkers_eq, x64Flags_eq]
+    cases preset with
+    | quick => rfl
+    | full =>
+      change X64Emit.compileX64Bytes ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) = _
+      rw [FastFinalize.compileX64Bytes_eq_fast]
+      rfl
+  · rfl
+
+#trjitt_verify_axioms emitOptimized_eq
+
 def verifyAndCompilePackedWithPreset (preset : OptPreset)
     (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
     (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
   let ir0 ← FastFrontend.verifyAndLiftPacked ver cfg code entryPc
   let irOpt := preset.pass.run ir0
-  let plan := buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
-  return compilePackedForArchWithPreset preset arch irOpt plan
+  return emitOptimized preset arch irOpt
 
 def verifyAndCompilePacked := verifyAndCompilePackedWithPreset .full
 def verifyAndCompilePackedQuick := verifyAndCompilePackedWithPreset .quick
@@ -329,7 +393,7 @@ def prepareLazy (bytes : ByteArray) (elf : UInt8) (entry : UInt64) (version : UI
     | .ok ir =>
       if ir.numSlots >= 0xffffff00 then fail (-8)
       else (#[0, versionToUInt64 ver, pc.toUInt64, va, ir.numSlots.toUInt64],
-        { ir with slots := ByteArray.empty }, ro)
+        ir, ro)
   if elf == 0 then
     match Version.ofFlags version with
     | none => fail (-2)
@@ -391,13 +455,41 @@ def compileParallel (workers : Nat) (preset : OptPreset) (arch : UInt32)
     | .full => FastFinalize.finalizeX64BytesFast cb offs tid
   else ByteArray.empty
 
+theorem emitFusedX64_eq_parallel (workers : Nat) (preset : OptPreset) (ir : PackedIrProg) :
+    emitFusedX64 workers preset ir (x64Flags ir) =
+      compileParallel workers preset 2 ir
+        (buildMachPlanWithWorkers workers ir (FastFrontend.buildBlockBoundsCfg ir)) := by
+  unfold emitFusedX64
+  rw [X64Emit.compileX64FusedWithWorkers_eq, x64Flags_eq, buildMachPlanWithWorkers_eq]
+  rfl
+
+#trjitt_verify_axioms emitFusedX64_eq_parallel
+
+/-- Small inputs use the serial entry point. Larger x86 contracts stream
+    slices in the emission workers. ARM retains its shared machine plan. -/
+def verifyAndCompilePackedWithWorkers (workers : Nat) (preset : OptPreset)
+    (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
+    (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
+  if workers ≤ 1 || code.size < 2048 * 8 then
+    verifyAndCompilePackedWithPreset preset ver cfg code entryPc arch
+  else
+    let ir0 ← FastFrontend.verifyAndLiftPacked ver cfg code entryPc
+    let irOpt := preset.pass.run ir0
+    if irOpt.numSlots < 2048 then
+      return emitOptimized preset arch irOpt
+    else if arch == 2 then
+      return emitFusedX64 workers preset irOpt (x64Flags irOpt)
+    else
+      let plan := buildMachPlanWithWorkers workers irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
+      return compileParallel workers preset arch irOpt plan
+
 abbrev ElfResult := Array UInt64 × ByteArray × ByteArray
 abbrev CompileItem := ByteArray × OptPreset
 
 def compileElfParallel (workers : Nat) (preset : OptPreset) (elf : ByteArray)
     (arch : UInt32) : ElfResult :=
   if workers ≤ 1 then compileElfCAbiPreset preset elf arch
-  else compileElfUsing (verifyAndCompileUsing (compileParallel workers) preset) elf arch
+  else compileElfUsing (verifyAndCompilePackedWithWorkers workers preset) elf arch
 
 /-- Use a single level of task parallelism. Large batches distribute whole
 images. A singleton distributes hot emission without nesting task waits. -/

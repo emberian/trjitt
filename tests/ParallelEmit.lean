@@ -23,12 +23,16 @@ def main (paths : List String) : IO Unit := do
       | throw <| IO.userError s!"{path} verification failed"
     for preset in [CAbiExports.OptPreset.quick, .full] do
       let ir := preset.pass.run p
-      let plan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
+      let cfg := FastFrontend.buildBlockBoundsCfg ir
+      let plan := buildMachPlan ir cfg
       let x := X64Emit.compileX64Layout ir plan
       let a := Arm64Emit.compileArm64Body ir plan
       for workers in [3,8] do
         let label := s!"{path} {repr preset} {workers} workers"
         let y := X64Emit.compileX64LayoutWithWorkers workers ir plan
+        let fused := X64Emit.compileX64FusedWithWorkers workers ir cfg
+        unless y.2 == fused.2 do throw <| IO.userError s!"{label} fused hot boundary"
+        compareLayout s!"{label} x64 fused" y.1 fused.1
         unless x.2 == y.2 do throw <| IO.userError s!"{label} x64 hot boundary"
         compareLayout s!"{label} x64" x.1 y.1
         compareLayout s!"{label} arm64" a (Arm64Emit.compileArm64BodyWithWorkers workers ir plan)

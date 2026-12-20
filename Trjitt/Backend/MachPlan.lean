@@ -886,12 +886,28 @@ private theorem buildMachBlocksLoop_keeps (ir : PackedIrProg) (cfg : CfgSummary)
 
 private def emptySlot (ir : PackedIrProg) (pc : Nat) := ir.getSlot pc == .empty
 
+/-- Read just the opcode. Projecting a raw slot pair across the bounds
+    check otherwise boxes the low UInt64 on every iteration. -/
+def machSlotTag (ir : PackedIrProg) (pc : Nat) := IrOpView.byte0 (ir.getSlotRaw pc).1
+
+@[inline] private def machSlotTagFast (ir : PackedIrProg) (pc : Nat) : UInt8 :=
+  let pos := 16 * pc
+  if pos + 16 ≤ ir.slots.size then (FastByteSlab.baReadU64LE ir.slots pos).toUInt8 else 0
+
+@[csimp] private theorem machSlotTag_eq : machSlotTag = machSlotTagFast := by
+  funext ir pc
+  unfold machSlotTag machSlotTagFast
+  rw [PackedIrProg.getSlotRaw_eq_fast]
+  unfold PackedIrProg.getSlotRawFast
+  dsimp only
+  split <;> rfl
+
 @[inline] private def emptyTag (ir : PackedIrProg) (pc : Nat) :=
-  IrOpView.byte0 (ir.getSlotRaw pc).1 == 0
+  machSlotTag ir pc == 0
 
 @[csimp] private theorem emptySlot_eq_tag : @emptySlot = @emptyTag := by
   funext ir pc
-  unfold emptySlot emptyTag PackedIrProg.getSlot IrOpView.decodeSlot
+  unfold emptySlot emptyTag machSlotTag PackedIrProg.getSlot IrOpView.decodeSlot
   cases ir.getSlotRaw pc with
   | mk lo hi =>
     dsimp only
@@ -1668,6 +1684,251 @@ private theorem partition_machBlocks_fold (ir : PackedIrProg) (cfg : CfgSummary)
           (Reach.mask ir cfg) (fun x => x) _ _ 0 _ (#[], #[], #[], 0),
         Nat.sub_zero]
     rfl
+
+/-! ## Streaming x86 layout
+
+Only the block bounds and debit survive the reachability pass. The x86
+emitter allocates its own fault and deopt labels, so the ARM-specific
+running deopt number can be erased at the layout boundary. -/
+namespace X64Stream
+
+abbrev Header := ColdOocBlockDesc
+
+private def header (b : MachBlock) : Header :=
+  ⟨b.blockId, b.startPc, b.endPc, b.blockMaxCu⟩
+
+private def localSlice (s : MachSlice) : MachSlice :=
+  { s with kind := match s.kind with
+    | .plain => .plain
+    | .guarded1 g => .guarded1 { g with coldDeoptSliceId := 0 }
+    | .guarded2 g h => .guarded2 { g with coldDeoptSliceId := 0 } { h with coldDeoptSliceId := 0 } }
+
+/-- A single plain slice carries exactly the enclosing block bounds.
+    The emitter and register planner can iterate those bounds directly. -/
+private def compactSlices (s e : UInt32) (xs : Array MachSlice) : Array MachSlice :=
+  if xs.size == 1 && xs[0]!.kind == .plain && xs[0]!.startPc == s &&
+     xs[0]!.endPc == e && xs[0]!.cuConsumedBefore == 0 then #[] else xs
+
+private def localBlock (b : MachBlock) : MachBlock :=
+  { b with liveIn := 0x07ff, liveOut := 0x07ff, slices := compactSlices b.startPc b.endPc (b.slices.map localSlice) }
+
+private def recover (ir : PackedIrProg) (h : Header) : MachBlock :=
+  let sp := h.startPc.toNat
+  let ep := h.endPc.toNat
+  let sl := buildSlicesOuterLoop ir ep h.endPc (ep-sp) sp 0 #[] 0
+  ⟨h.blockId, h.startPc, h.endPc, h.blockMaxCu, 0x07ff, 0x07ff, compactSlices h.startPc h.endPc (sl.1.map localSlice)⟩
+
+private theorem recover_one (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat)
+    (bid s e : UInt32) (os : Array Header) (fs : Array FaultDesc) (d : UInt32) :
+    localBlock (buildOneMachBlock ir cfg i bid s e os fs d).1 =
+      recover ir (header (buildOneMachBlock ir cfg i bid s e os fs d).1) := by
+  have erase : localSlice ∘ shiftMachSliceDeopt d = localSlice := by
+    funext sl
+    cases sl with
+    | mk _ _ _ _ k => cases k <;> rfl
+  have hs := congrArg Prod.fst (buildSlicesOuterLoop_shift ir e.toNat e d
+    (e.toNat - s.toNat) s.toNat 0 #[] 0)
+  simp only [Array.map_empty, u32_add_zero_mp] at hs
+  simp only [localBlock, buildOneMachBlock, header, recover, hs, Array.map_map, erase]
+
+private def plainStop (ir : PackedIrProg) (s e : UInt32) : UInt32 :=
+  let lo := rawLoAt ir s.toNat
+  let pc := s.toNat + rawStrideOf lo
+  let pk := buildPlainSliceLoop ir e.toNat e (e.toNat - pc) pc (rawMaxCuOf lo).toUInt32
+  (pk >>> 32).toUInt32
+
+private theorem done_slices (ir : PackedIrProg) (e : UInt32) (n : Nat)
+    (cu : UInt32) (xs : Array MachSlice) :
+    buildSlicesOuterLoop ir e.toNat e n e.toNat cu xs 0 = (xs, 0) := by
+  cases n <;> simp [buildSlicesOuterLoop]
+
+private theorem plain_slices (ir : PackedIrProg) (s e : UInt32)
+    (lt : s.toNat < e.toNat) (tag : IrOpView.byte0 (rawLoAt ir s.toNat) < 24)
+    (stop : plainStop ir s e = e) :
+    compactSlices s e ((buildSlicesOuterLoop ir e.toNat e (e.toNat-s.toNat)
+      s.toNat 0 #[] 0).1.map localSlice) = #[] := by
+  have hn : e.toNat - s.toNat = (e.toNat - s.toNat - 1) + 1 := by omega
+  let t := IrOpView.byte0 (rawLoAt ir s.toNat)
+  have ht : t < 24 := tag
+  have h24 : (t == 24) = false := beq_false_of_ne (by intro h; rw [h] at ht; revert ht; decide)
+  have h25 : (t == 25) = false := beq_false_of_ne (by intro h; rw [h] at ht; revert ht; decide)
+  have h26 : (t == 26) = false := beq_false_of_ne (by intro h; rw [h] at ht; revert ht; decide)
+  have h27 : (t == 27) = false := beq_false_of_ne (by intro h; rw [h] at ht; revert ht; decide)
+  have h29 : ¬ t ≥ 29 := by
+    intro h
+    have h1 : t.toNat < 24 := UInt8.lt_iff_toNat_lt.mp ht
+    have h2 : 29 ≤ t.toNat := UInt8.le_iff_toNat_le.mp h
+    omega
+  simp only [t] at h24 h25 h26 h27 h29
+  unfold plainStop at stop
+  dsimp only at stop
+  rw [hn, buildSlicesOuterLoop]
+  simp only [lt, ↓reduceIte, pubkeySliceRaw?, fastWinInfoRawCPS, h29, decide_false,
+    Bool.false_and, h24, h25, h26, h27, Bool.false_eq_true, Bool.false_or,
+    stop, done_slices, UInt32.ofNat_toNat, Array.map_push, Array.map_empty]
+  simp [compactSlices, localSlice]
+  rfl
+
+/-- Use the scalar plain scanner before allocating the first slice.
+    On a mixed block, resume with the general partitioner. -/
+private def recoverFast (ir : PackedIrProg) (h : Header) : MachBlock :=
+  if h.startPc.toNat < h.endPc.toNat && IrOpView.byte0 (rawLoAt ir h.startPc.toNat) < 24 &&
+      plainStop ir h.startPc h.endPc == h.endPc then
+    ⟨h.blockId, h.startPc, h.endPc, h.blockMaxCu, 0x07ff, 0x07ff, #[]⟩
+  else recover ir h
+
+@[csimp] private theorem recover_eq : recover = recoverFast := by
+  funext ir h
+  unfold recoverFast
+  split
+  · rename_i test
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at test
+    unfold recover
+    simp only [plain_slices ir h.startPc h.endPc test.1.1 test.1.2 test.2]
+  · rfl
+
+#trjitt_verify_axioms recover_eq
+
+private def collect (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    Nat → Nat → Array Header → Array Header → Array Header × Array Header
+  | 0, _, hs, os => (hs, os)
+  | n+1, i, hs, os =>
+    if i < cfg.blockStart.size && i < cfg.blockEnd.size then
+      let s := cfg.blockStart[i]!
+      let e := cfg.blockEnd[i]!
+      if s.toNat < e.toNat && e.toNat ≤ ir.numSlots && ir.isLeader s.toNat && Reach.keep live s.toNat then
+        let cu := sumBlockMaxCuLoop ir (e.toNat - s.toNat) s.toNat e.toNat 0
+        let h : Header := ⟨hs.size.toUInt32, s, e, cu.toUInt32⟩
+        collect ir cfg live n (i+1) (hs.push h) (if cu > 0 then os.push h else os)
+      else collect ir cfg live n (i+1) hs os
+    else (hs, os)
+
+private theorem collect_eq (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    ∀ n i (bs : Array MachBlock) os fs d, bs.map localBlock = (bs.map header).map (recover ir) →
+      let r := buildMachBlocksLoop ir cfg live n i bs os fs d
+      collect ir cfg live n i (bs.map header) os = (r.1.map header, r.2.1) ∧
+        r.1.map localBlock = (r.1.map header).map (recover ir)
+  | 0, _, _, _, _, _, h => ⟨rfl, h⟩
+  | n+1, i, bs, os, fs, d, h => by
+    simp only [collect, buildMachBlocksLoop, Array.size_map]
+    split
+    · split
+      · let b := buildOneMachBlock ir cfg i bs.size.toUInt32 cfg.blockStart[i]! cfg.blockEnd[i]! os fs d
+        have hb : (bs.push b.1).map localBlock = ((bs.push b.1).map header).map (recover ir) := by
+          rw [Array.map_push, Array.map_push, Array.map_push, h, recover_one]
+        have ih := collect_eq ir cfg live n (i+1) _ b.2.1 b.2.2.1 b.2.2.2 hb
+        rw [Array.map_push] at ih
+        exact ih
+      · exact collect_eq ir cfg live n (i+1) bs os fs d h
+    · exact ⟨rfl, h⟩
+
+/-- These disjoint ranges fit in immediate Lean scalars on x86-64.
+    Even a full-width PC or block ID needs no allocation. -/
+abbrev midBase : Nat := 0x100000001
+
+@[inline] private def code : CallxEntryKind → Nat
+  | .invalidTarget => 0
+  | .directLeader id => id.toNat + 1
+  | .coldMidBlock pc _ => midBase + pc.toNat
+
+private def seed (ir : PackedIrProg) (hs : Array Header) :
+    Nat → Nat → Array Nat → Array Nat
+  | 0, _, tbl => tbl
+  | n+1, i, tbl =>
+    let sp := hs[i]!.startPc.toNat
+    let tbl := if sp < ir.numSlots && ir.isLeader sp && !emptySlot ir sp then
+        let bid := i.toUInt32
+        tbl.set! sp (if bid == 0xffffffff then 0 else bid.toNat + 1)
+      else tbl
+    seed ir hs n (i+1) tbl
+
+private theorem seed_eq (ir : PackedIrProg) (bs : Array MachBlock) :
+    ∀ n i (t : Array CallxEntryKind), i + n ≤ bs.size → seed ir (bs.map header) n i (t.map code) =
+      (seedCallxLeadersLoop ir ir.numSlots bs n i t).map code
+  | 0, _, _, _ => rfl
+  | n+1, i, t, h => by
+    have hi : i < bs.size := by omega
+    have hi' : i < (bs.map header).size := by simpa
+    rw [seed, seedCallxLeadersLoop, getElem!_pos (bs.map header) i hi', Array.getElem_map, getElem!_pos bs i hi]
+    dsimp only [header]
+    rw [← seed_eq ir bs n (i+1) _ (by omega)]
+    simp only [apply_ite (Array.map code), Array.set!_eq_setIfInBounds, Array.map_setIfInBounds,
+      apply_ite code]
+    rfl
+
+private def fill (ir : PackedIrProg) : Nat → Array Nat → Array Nat
+  | 0, t => t
+  | pc+1, t =>
+    if ir.isLeader pc then fill ir pc t
+    else if !emptySlot ir pc then fill ir pc (t.set! pc (midBase + pc.toUInt32.toNat))
+    else fill ir pc t
+
+private theorem fill_eq (ir : PackedIrProg) : ∀ n next (t : Array CallxEntryKind),
+    fill ir n (t.map code) = (fillCallxInteriorLoop ir n next t).map code
+  | 0, _, _ => rfl
+  | pc+1, next, t => by
+    rw [fill, fillCallxInteriorLoop]
+    split
+    · exact fill_eq ir pc _ _
+    · split
+      · rw [← fill_eq]
+        simp only [Array.set!_eq_setIfInBounds, Array.map_setIfInBounds, code]
+      · exact fill_eq ir pc _ _
+
+private def table (ir : PackedIrProg) (hs : Array Header) : Array Nat :=
+  let n := ir.numSlots
+  if n == 0 then #[] else
+    fill ir n (seed ir hs hs.size 0 (Array.replicate n 0))
+
+private theorem table_eq (ir : PackedIrProg) (bs : Array MachBlock) :
+    table ir (bs.map header) = (buildCallxTable ir bs).map code := by
+  unfold table buildCallxTable
+  dsimp only
+  split
+  · simp
+  · rw [← fill_eq, ← seed_eq ir bs bs.size 0 _ (by simp), Array.map_replicate, Array.size_map]
+    rfl
+
+structure Input where
+  info : MachPlan
+  headers : Array Header
+  targets : Array Nat
+  block : Nat → MachBlock
+
+def ofPlan (p : MachPlan) : Input :=
+  ⟨{ p with entryBlockId := 0, blocks := #[], faultDescs := #[], callxTable := #[] },
+    p.blocks.map header, p.callxTable.map code,
+    fun i => (p.blocks[i]?.map localBlock).getD default⟩
+
+def build (ir : PackedIrProg) (cfg : CfgSummary) : Input :=
+  let hot := Reach.directView ir
+  let bounds := directBounds hot cfg
+  let (hs, os) := collect hot bounds (Reach.mask ir cfg)
+    (min bounds.blockStart.size bounds.blockEnd.size) 0 #[] #[]
+  let info : MachPlan := {
+    version := ir.version, cfg := ir.cfg, entryPc := ir.entryPc.toUInt32, entryBlockId := 0,
+    numSlots := ir.numSlots.toUInt32, hasInternalCalls := cfg.hasInternalCalls,
+    hasSyscalls := cfg.hasSyscalls, hasCallReg := cfg.hasCallReg,
+    blocks := #[], coldOocDescs := os, faultDescs := #[],
+    callxTable := #[] }
+  ⟨info, hs, (if cfg.hasCallReg then table ir hs else #[]), fun i => (hs[i]?.map (recover hot)).getD default⟩
+
+theorem build_eq (ir : PackedIrProg) (cfg : CfgSummary) :
+    build ir cfg = ofPlan (buildMachPlan ir cfg) := by
+  let hot := Reach.directView ir
+  let b := directBounds hot cfg
+  have h := collect_eq hot b (Reach.mask ir cfg)
+    (min b.blockStart.size b.blockEnd.size) 0 #[] #[] #[] 0 (by simp)
+  simp only [Array.map_empty, b, hot] at h
+  unfold build ofPlan buildMachPlan
+  simp only [h.1, table_eq, apply_ite (Array.map code), Array.map_empty]
+  congr 1
+  funext i
+  simp only [← Array.getElem?_map, h.2]
+
+#trjitt_verify_axioms build_eq
+
+end X64Stream
 
 #trjitt_verify_axioms machOpStride_pos
 #trjitt_verify_axioms slotStride_eq_machOpStride

@@ -1532,7 +1532,7 @@ private def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitSt
   -- Emit all slices of `blk` (or direct body if `blk.slices` is empty).
   let st :=
     if blk.slices.isEmpty then
-      emitX64SliceBody ir plan st startPc blk.endPc.toNat blk.blockMaxCu.toNat 0 false false false
+      emitX64SliceBody ir plan st startPc blk.endPc.toNat blk.blockMaxCu.toNat 0 false false false xmm
     else
       blk.slices.foldl (fun acc sl =>
         if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route xmm
@@ -1543,7 +1543,8 @@ private def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitSt
 def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx : Nat)
     (blk : MachBlock) (nextBlockStartPc? : Option Nat) (oocTgt? : Option UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
-    (childOoc : UInt32 := 0xffffffff) (xmm : X64Xmm.Plan := #[]) : EmitState :=
+    (childOoc : UInt32 := 0xffffffff) (xmm : X64Xmm.Plan := #[])
+    (nextBlock : Option MachBlock := plan.blocks[blkIdx+1]?) : EmitState :=
   let startPc := blk.startPc.toNat
   let incoming := (X64Xmm.hint xmm startPc).incoming
   -- Only physical fallthrough skips invalidation. The PC table, direct
@@ -1560,7 +1561,7 @@ def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx 
   let st :=
     if body.isSome || route.isSome then ordinary ()
     else if let some ooc := oocTgt? then
-      let child := if childOoc == 0xffffffff then none else plan.blocks[blkIdx+1]?
+      let child := if childOoc == 0xffffffff then none else nextBlock
       match LoopSuperblock.select? ir blk kind child with
       | some loop => emitLoop ir plan st blk kind loop ooc (child.map (·, childOoc))
       | none => ordinary ()
@@ -2006,15 +2007,39 @@ def parallelBlocks (numBlocks : Nat) (startPcOf : Nat → Nat) (workers fixed : 
     (buf, ⟨tasks, ⟨ByteArray.empty, pcs, fs⟩⟩)
   ⟨s.toEmitTasks, ⟨out, s.cb.pcOffs, s.cb.fixupData⟩⟩
 
-/-- Build the complete Zen 5 Pass-1 `CodeBuf` and integer `targetOffs` table for `(ir, plan)`. -/
-def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array UInt32) × UInt32 :=
+/-- As in WindowEdges.plan, widen from the right. Keep only the adjacent
+    child while crossing a block boundary. -/
+private def streamEdges (ir : PackedIrProg) (hs : Array X64Stream.Header) (get : Nat → MachBlock) :
+    Array WindowEdges.Entry := Id.run do
+  let n := hs.size
+  let mut out := Array.replicate n (⟨.plain, false⟩ : WindowEdges.Entry)
+  let mut child : Option MachBlock := none
+  for j in [:n] do
+    let i := n-1-j
+    -- Only explicit guards (24), window ops and macros can start a
+    -- guarded slice. A plain head breaks the chain in both directions.
+    let off := 16 * hs[i]!.startPc.toNat
+    if off + 16 ≤ ir.slots.size && ir.slots.get! off >= 24 then
+      let b := get i
+      let next := child.bind fun c => WindowEdges.edge? ir b c out[i+1]!.kind
+      let k := next.getD (WindowEdges.firstKind b)
+      out := out.set! i ⟨k, next.isSome⟩
+      child := some b
+    else
+      child := none
+  return out
+
+private def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
+    (CodeBuf × Array UInt32) × UInt32 :=
+  let ⟨plan, headers, callx, getBlock⟩ := input
+  let n := headers.size
   let numSlots := ir.numSlots
   let targets := { mkFixedTargets numSlots with frameBias := x64FrameBias ir plan.cfg }
   let numColdOoc := plan.coldOocDescs.size
   let initTargetsCount := numSlots + 20 + numColdOoc
   -- Map `blockId -> oocTargetId` via dense `Array UInt32` (`0xFFFFFFFF` if none).
   let blockOocMap := Id.run do
-    let mut arr := Array.replicate plan.blocks.size (0xFFFFFFFF : UInt32)
+    let mut arr := Array.replicate n (0xFFFFFFFF : UInt32)
     for i in [:numColdOoc] do
       let d := plan.coldOocDescs[i]!
       if d.blockId.toNat < arr.size then
@@ -2026,8 +2051,8 @@ def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
   let tableBytes := if plan.hasCallReg then numSlots * 4 else 0
   let fixupsPerBlock := if plan.hasCallReg then 7 else 6
   let initCb := CodeBuf.emptyWithCapacity
-    (byteCap := numSlots * 20 + plan.blocks.size * 48 + tableBytes + 6144)
-    (fixupCap := plan.blocks.size * fixupsPerBlock + 128)
+    (byteCap := numSlots * 20 + n * 48 + tableBytes + 6144)
+    (fixupCap := n * fixupsPerBlock + 128)
   let initState : EmitState := {
     cb           := initCb
     targets      := targets
@@ -2043,11 +2068,11 @@ def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
   -- 1. Function prologue (falls straight into block 0 if block 0 starts at `entryPc`!).
   let entryTgt := resolveJumpTarget targets plan.entryPc.toNat
   let fallthroughEntry :=
-    if plan.blocks.size > 0 then plan.blocks[0]!.startPc == plan.entryPc else false
+    if n > 0 then headers[0]!.startPc == plan.entryPc else false
   let st := initState.withCb fun b =>
     emitX64Prologue b entryTgt targets.refreshWinTables fallthroughEntry targets.frameBias
-  let edges := WindowEdges.plan ir plan.blocks
-  let xmm := X64Xmm.plan ir plan.blocks.size (fun i => plan.blocks[i]!) edges
+  let edges := streamEdges ir headers getBlock
+  let xmm := X64Xmm.plan ir n getBlock edges
   -- 2. Emit all hot `MachBlock`s in layout order.
   -- Do not hand the indirect-call table or cold descriptors to the task
   -- manager. Neither is read in hot emission.
@@ -2056,25 +2081,30 @@ def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
     let plan := hotPlan
     let mut s := start
     let mut body := none
+    -- The lookahead used for loop selection becomes the next iteration's block.
+    let mut current := if r.lo < r.hi then some (getBlock r.lo) else none
     for i in [r.lo:r.hi] do
-      let blk := plan.blocks[i]!
+      let blk := current.getD default
+      let child := if i+1 < n then some (getBlock (i+1)) else none
+      current := child
       let nextStart? :=
-        if i + 1 < plan.blocks.size then some plan.blocks[i + 1]!.startPc.toNat else none
+        if i + 1 < n then some headers[i + 1]!.startPc.toNat else none
       let oocRaw : UInt32 := if blk.blockId.toNat < blockOocMap.size then blockOocMap[blk.blockId.toNat]! else 0xFFFFFFFF
       let oocTgt? := if oocRaw == 0xFFFFFFFF then none else some oocRaw
       let edge := edges[i]!
       let mut route := none
-      if edge.reuseNext && i+1 < plan.blocks.size && blockOocMap[i+1]! != 0xFFFFFFFF then
+      if edge.reuseNext && i+1 < n && blockOocMap[i+1]! != 0xFFFFFFFF then
         let (s', dest) := s.allocTarget
         s := s'
-        route := some (dest, plan.blocks[i+1]!.blockMaxCu, blockOocMap[i+1]!)
+        route := some (dest, headers[i+1]!.blockMaxCu, blockOocMap[i+1]!)
       let childOoc := if i+1 < blockOocMap.size then blockOocMap[i+1]! else 0xffffffff
-      s := emitX64Block ir plan s i blk nextStart? oocTgt? edge.kind body route childOoc (xmm := xmm)
+      let kind := if edge.reuseNext then edge.kind else WindowEdges.firstKind blk
+      s := emitX64Block ir plan s i blk nextStart? oocTgt? kind body route childOoc (xmm := xmm) (nextBlock := child)
       body := route.map Prod.fst
     return s
-  let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) plan.blocks.size
-  let st := if workers ≤ 1 then emit st ⟨0, plan.blocks.size⟩
-            else parallelBlocks plan.blocks.size (fun i => plan.blocks[i]!.startPc.toNat) workers initTargetsCount cut emit st
+  let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) n
+  let st := if workers ≤ 1 then emit st ⟨0, n⟩
+            else parallelBlocks n (fun i => headers[i]!.startPc.toNat) workers initTargetsCount cut emit st
   let hotEnd := st.cb.bytes.size.toUInt32
   -- 3. Deopt through the shared stepper for linear slices, native replay otherwise.
   let st := Id.run do
@@ -2132,7 +2162,8 @@ def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
     if plan.hasCallReg then
       match st with
       | ⟨⟨tgts, toffs, fds, fss, ess, cds, wms, crp, hwl, hws⟩, cb⟩ =>
-        let (poolFin, emptyOff, midOffs) := crp.addMidEntries ir plan.callxTable
+        let (poolFin, emptyOff, midOffs) := crp.addMidEntriesBy ir callx.size
+              (fun pc => callx[pc]! >= X64Stream.midBase)
         (⟨⟨tgts, toffs, fds, fss, ess, cds, wms, poolFin, hwl, hws⟩, cb⟩,
          emptyOff, midOffs)
     else
@@ -2281,13 +2312,14 @@ def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
             Trjitt.FastByteSlab.baWriteU32LE bytes (base + 4 * group) offset
           let mut tail : Array UInt32 := #[]
           for pc in [group*256 : group*256+256] do
-            let entry := if pc < plan.callxTable.size then plan.callxTable[pc]! else .invalidTarget
-            let value := match entry with
-              | .directLeader id =>
-                if id.toNat < plan.blocks.size then plan.blocks[id.toNat]!.startPc else pc.toUInt32
-              | .invalidTarget => 0x40000000 ||| emptyWordOff
-              | .coldMidBlock p _ =>
-                0x40000000 ||| (if p.toNat < midSlotWordOffs.size then midSlotWordOffs[p.toNat]! else emptyWordOff)
+            let entry := if pc < callx.size then callx[pc]! else 0
+            let value := if entry == 0 then 0x40000000 ||| emptyWordOff
+              else if entry < X64Stream.midBase then
+                let id := entry-1
+                if id < n then headers[id]!.startPc else pc.toUInt32
+              else
+                let p := entry - X64Stream.midBase
+                0x40000000 ||| (if p < midSlotWordOffs.size then midSlotWordOffs[p]! else emptyWordOff)
             if value >= 0x40000000 && value < 0x4000ff00 then
               cb := cb.emitU16LE value.toUInt16
             else
@@ -2306,6 +2338,24 @@ def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
       if offs[pc]! == 0 then offs := offs.set! pc overrun
     return offs
   ((st.cb, offs), hotEnd)
+
+def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) :
+    (CodeBuf × Array UInt32) × UInt32 :=
+  layout workers ir (X64Stream.ofPlan plan)
+
+/-- Plan slices at the point of consumption, with no program-wide block
+    array or speculative fault table. -/
+def compileX64FusedWithWorkers (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) :
+    (CodeBuf × Array UInt32) × UInt32 :=
+  layout workers ir (X64Stream.build ir cfg)
+
+theorem compileX64FusedWithWorkers_eq (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) :
+    compileX64FusedWithWorkers workers ir cfg =
+      compileX64LayoutWithWorkers workers ir (buildMachPlan ir cfg) := by
+  unfold compileX64FusedWithWorkers compileX64LayoutWithWorkers
+  rw [X64Stream.build_eq]
+
+#trjitt_verify_axioms compileX64FusedWithWorkers_eq
 
 def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array UInt32) × UInt32 :=
   compileX64LayoutWithWorkers 1 ir plan

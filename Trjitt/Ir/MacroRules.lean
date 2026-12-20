@@ -1159,8 +1159,8 @@ def matchU128Add (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       (fun rf => rf hiDst + rf hiSrc + (if rf loDst + rf loSrc ≥ rf loSrc then 0 else 1))
       (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
       hNoCR hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
-      (winSpecAt_diamond_any (b := 1) (by omega) (by rw [h1]; rfl) (fun j h1' h2' => by
-        match j with | 0 | 1 => omega | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
+      (winSpecAt_diamond (fun j hj => by
+        match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
       (fun {_ _ _} _ hPc htails => by
         have ht1 : _ = IrOpView.jcc64Reg c1 jLo jSrc off1 := (htails 1 (by omega) (by omega)).trans h1
         simp only [stepOpView, stepMacroOp, show decodeMacroCu 3 = 3 from rfl,
@@ -1206,8 +1206,8 @@ def matchU128Add (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       (fun rf => rf hiDst + rf hiSrc + (if rf loDst + rf loSrc ≥ rf loSrc then 0 else 1))
       (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
       hNoCR hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
-      (winSpecAt_diamond_any (b := 2) (by omega) (by rw [h2]; rfl) (fun j h1' h2' => by
-        match j with | 0 | 1 | 2 => omega | 3 => rw [h3]; rfl | _ + 4 => omega))
+      (winSpecAt_diamond (fun j hj => by
+        match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
       (fun {_ _ _} _ hPc htails => by
         have ht1 : _ = IrOpView.alu64Reg op1 hiDst hiSrc := (htails 1 (by omega) (by omega)).trans h1
         simp only [stepOpView, stepMacroOp, show decodeMacroCu 3 = 3 from rfl,
@@ -1258,9 +1258,9 @@ def matchU128Sub (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => rf hiDst - rf hiSrc - (if decide (rf loDst ≥ rf loSrc) then 0 else 1))
         (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
         hNoCR hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 1) (by omega) (by rw [h1]; rfl) (fun j h1' h2' => by
+        (winSpecAt_diamond (fun j hj => by
           match j with
-          | 0 | 1 => omega
+          | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl
           | 2 => rcases h2 with h | ⟨_, h⟩ <;> rw [h] <;> rfl
           | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ s2} _ hPc htails => by
@@ -1307,9 +1307,9 @@ def matchU128Sub (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => rf hiDst - rf hiSrc - (if decide (rf loDst ≥ rf loSrc) then 0 else 1))
         (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
         hNoCR hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rw [Nat.add_zero, h0]; rfl) (fun j h1' h2' => by
+        (winSpecAt_diamond (fun j hj => by
           match j with
-          | 0 => omega
+          | 0 => rw [Nat.add_zero, h0]; rfl
           | 1 => rcases h1 with h | ⟨_, h⟩ <;> rw [h] <;> rfl
           | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ s2} _ hPc htails => by
@@ -1361,9 +1361,9 @@ def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rw [Nat.add_zero, h0]; rfl) (fun j h1' h2' => by
+        (winSpecAt_diamond (fun j hj => by
           match j with
-          | 0 => omega
+          | 0 => rw [Nat.add_zero, h0]; rfl
           | 1 => rcases h1 with h | h <;> rw [h] <;> rfl
           | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1398,8 +1398,8 @@ def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 1) (by omega) (by rw [h1]; rfl) (fun j h1' h2' => by
-          match j with | 0 | 1 => omega | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
+        (winSpecAt_diamond (fun j hj => by
+          match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
           simp only [stepOpView, stepMacroOp, show decodeMacroCu 4 = 4 from rfl,
             show decodeMacroCu 2 = 2 from rfl, spanU8_4, nat_beq_4_4, nat_beq_4_2,
@@ -1437,8 +1437,8 @@ def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 2) (by omega) (by rw [h2]; rfl) (fun j h1' h2' => by
-          match j with | 0 | 1 | 2 => omega | 3 => rcases h3 with h | h <;> rw [h] <;> rfl | _ + 4 => omega))
+        (winSpecAt_diamond (fun j hj => by
+          match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rcases h3 with h | h <;> rw [h] <;> rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
           simp only [stepOpView, stepMacroOp, show decodeMacroCu 3 = 3 from rfl,
             show decodeMacroCu 4 = 4 from rfl, spanU8_4, nat_beq_4_4, nat_beq_3_2,
@@ -1480,8 +1480,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf a < rf b then rf a else rf b) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl)
-          (fun j h1' h2' => by match j with | 0 => omega | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
           simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
             show decodeMacroCu 3 = 3 from rfl, spanU8_4, nat_beq_4_4, Bool.true_and,
@@ -1523,8 +1522,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf a < rf b then rf a else rf b) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 1) (by omega) (by rcases h1 with h | h <;> rw [h] <;> rfl)
-          (fun j h1' h2' => by match j with | 0 | 1 => omega | 2 => rw [h2]; rfl | _ + 3 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rcases h1 with h | h <;> rw [h] <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
         (fun {_ _ _} _ hPc _ => by
           simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
             show decodeMacroCu 3 = 3 from rfl, spanU8_3, nat_beq_3_4, Bool.false_and,
@@ -1563,8 +1561,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf dst < rf b then rf dst else rf b) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl)
-          (fun j h1' h2' => by match j with | 0 => omega | 1 => rw [h1]; rfl | _ + 2 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
         (fun {_ _ _} _ hPc _ => by
           simp only [stepOpView, stepMacroOp, show decodeMacroCu 1 = 1 from rfl,
             show decodeMacroCu 2 = 2 from rfl, spanU8_2, nat_beq_2_4, Bool.false_and,
@@ -1607,8 +1604,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf a > rf b then rf a else rf b) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl)
-          (fun j h1' h2' => by match j with | 0 => omega | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
           simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
             show decodeMacroCu 3 = 3 from rfl, spanU8_4, nat_beq_4_4, Bool.true_and,
@@ -1650,8 +1646,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf a > rf b then rf a else rf b) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 1) (by omega) (by rcases h1 with h | h <;> rw [h] <;> rfl)
-          (fun j h1' h2' => by match j with | 0 | 1 => omega | 2 => rw [h2]; rfl | _ + 3 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rcases h1 with h | h <;> rw [h] <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
         (fun {_ _ _} _ hPc _ => by
           simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
             show decodeMacroCu 3 = 3 from rfl, spanU8_3, nat_beq_3_4, Bool.false_and,
@@ -1690,8 +1685,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf dst > rf b then rf dst else rf b) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl)
-          (fun j h1' h2' => by match j with | 0 => omega | 1 => rw [h1]; rfl | _ + 2 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
         (fun {_ _ _} _ hPc _ => by
           simp only [stepOpView, stepMacroOp, show decodeMacroCu 1 = 1 from rfl,
             show decodeMacroCu 2 = 2 from rfl, spanU8_2, nat_beq_2_4, Bool.false_and,
@@ -1741,9 +1735,8 @@ def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if takenFn rf != inv then 1 else 0) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rw [Nat.add_zero, h0]; cases isImm <;> rfl)
-          (fun j h1' h2' => by match j with
-            | 0 => omega
+        (winSpecAt_diamond (fun j hj => by match j with
+            | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl
             | 1 => rcases h1 with h | h <;> rw [h] <;> rfl
             | 2 => rw [h2]; rfl
             | 3 => rcases h3 with h | h <;> rw [h] <;> rfl | _ + 4 => omega))
@@ -1786,8 +1779,7 @@ def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       (fun rf => if takenFn rf != inv then 1 else 0) (by omega) hEnd
       (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
       (fun rf => by split <;> omega)
-      (winSpecAt_diamond_any (b := 1) (by omega) (by rw [h1]; cases isImm <;> rfl)
-        (fun j h1' h2' => by match j with | 0 | 1 => omega | 2 => rcases h2 with h | h <;> rw [h] <;> rfl | _ + 3 => omega))
+      (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; cases isImm <;> rfl | 2 => rcases h2 with h | h <;> rw [h] <;> rfl | _ + 3 => omega))
       (fun {_ _ _} _ hPc _ => by
         have hu := boolCset64_arg0_unpack cond isImm inv
         simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 2 = 2 from rfl,
@@ -1839,8 +1831,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if takenFn rf then rf trueReg else rf falseReg) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rw [Nat.add_zero, h0]; cases isImm <;> rfl)
-          (fun j h1' h2' => by match j with | 0 => omega | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
           have hu := csel64_arg0_unpack cond isImm cmpRhs
           simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 2 = 2 from rfl,
@@ -1877,8 +1868,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if takenFn rf then rf trueReg else rf falseReg) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 1) (by omega) (by rw [h1]; cases isImm <;> rfl)
-          (fun j h1' h2' => by match j with | 0 | 1 => omega | 2 => rw [h2]; rfl | _ + 3 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; cases isImm <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
         (fun {_ _ _} _ hPc _ => by
           have hu := csel64_arg0_unpack cond isImm cmpRhs
           simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 2 = 2 from rfl,
@@ -1928,8 +1918,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if takenFn rf then rf dst else rf falseReg) (by omega) hEnd
         (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hNoCR hOk.1
         (fun rf => by split <;> omega)
-        (winSpecAt_diamond_any (b := 0) (by omega) (by rw [Nat.add_zero, h0]; cases isImm <;> rfl)
-          (fun j h1' h2' => by match j with | 0 => omega | 1 => rw [h1]; rfl | _ + 2 => omega))
+        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
         (fun {_ _ _} _ hPc _ => by
           have hu := csel64_arg0_unpack cond isImm cmpRhs
           simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 1 = 1 from rfl,
@@ -1954,6 +1943,16 @@ end DiamondRules
 
 section SpecializedRules
 
+/-- For an uninstalled window, infer the minimum guard from the scalar
+    access. Packed execution takes the original fault-precise fallback.
+    An installed window must agree with the original base and displacement. -/
+@[inline] def spanFact (e : WinExpect) (base : Reg) (off : Int16) (d : UInt16)
+    (bytes : Nat) (wr : Bool) : Option { wf : WinFact // e.le (.exact wf) } :=
+  match e with
+  | .any => none
+  | .exact wf => some ⟨wf, rfl⟩
+  | .empty => some ⟨⟨base, Int32.ofInt (off.toInt - d.toNat), (d.toNat + bytes).toUInt32, wr⟩, trivial⟩
+
 /-- Rule 16: `winLoadPair64` (2-slot adjacent `.b8` `fastWinLoad` pair under dominating window fact). -/
 def matchWinLoadPair64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) (curWin : WinExpect × WinExpect) (hWinEq : curWin = winSpecAt p1 pc) :
@@ -1965,15 +1964,13 @@ def matchWinLoadPair64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     let ⟨hOk⟩ ← guardP (ws.toNat < 2 ∧ ws = ws2 ∧ base = base2 ∧
       dst1.toNat < 10 ∧ dst2.toNat < 10 ∧ base.toNat < 11 ∧
       dst1 ≠ base ∧ dst1 ≠ dst2 ∧ off2.toInt = off1.toInt + 8 ∧ d2.toNat = d1.toNat + 8)
-    match hw : winPairGet curWin ws with
-    | .exact wf =>
-      let ⟨hWf⟩ ← guardP (wf.baseReg = base ∧ wf.minOff.toInt + (d1.toNat : Int) = off1.toInt)
-      some <| mkCertWinLoadPair64 ws dst1 dst2 base off1 off2 d1 d2 wf hEnd
-        hOk.1 hOk.2.2.2.1 hOk.2.2.2.2.1 hOk.2.2.2.2.2.1
-        hOk.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2.2.2
-        (by rw [← hWinEq]; exact hw) hWf.1 hWf.2 h0
-        (by rcases hOk with ⟨_, rfl, rfl, _, _, _, _, _, _, _⟩; exact h1)
-    | _ => none
+    let ⟨wf, hw⟩ ← spanFact (winPairGet curWin ws) base off1 d1 16 false
+    let ⟨hWf⟩ ← guardP (wf.baseReg = base ∧ wf.minOff.toInt + (d1.toNat : Int) = off1.toInt)
+    some <| mkCertWinLoadPair64 ws dst1 dst2 base off1 off2 d1 d2 wf hEnd
+      hOk.1 hOk.2.2.2.1 hOk.2.2.2.2.1 hOk.2.2.2.2.2.1
+      hOk.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2.2.2
+      (by rw [← hWinEq]; exact hw) hWf.1 hWf.2 h0
+      (by rcases hOk with ⟨_, rfl, rfl, _, _, _, _, _, _, _⟩; exact h1)
   | _, _ => none
 
 /-- Rule 17: `winStorePair64` (2-slot adjacent `.b8` `fastWinStoreReg` pair under dominating window fact). -/
@@ -1987,14 +1984,12 @@ def matchWinStorePair64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     let ⟨hOk⟩ ← guardP (ws.toNat < 2 ∧ ws = ws2 ∧ base = base2 ∧
       base.toNat < 11 ∧ src1.toNat < 11 ∧ src2.toNat < 11 ∧
       off2.toInt = off1.toInt + 8 ∧ d2.toNat = d1.toNat + 8)
-    match hw : winPairGet curWin ws with
-    | .exact wf =>
-      let ⟨hWf⟩ ← guardP (wf.baseReg = base ∧ wf.minOff.toInt + (d1.toNat : Int) = off1.toInt)
-      some <| mkCertWinStorePair64 ws base src1 src2 off1 off2 d1 d2 wf hEnd
-        hOk.1 hOk.2.2.2.1 hOk.2.2.2.2.1 hOk.2.2.2.2.2.1 hOk.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2
-        (by rw [← hWinEq]; exact hw) hWf.1 hWf.2 h0
-        (by rcases hOk with ⟨_, rfl, rfl, _, _, _, _, _⟩; exact h1)
-    | _ => none
+    let ⟨wf, hw⟩ ← spanFact (winPairGet curWin ws) base off1 d1 16 true
+    let ⟨hWf⟩ ← guardP (wf.baseReg = base ∧ wf.minOff.toInt + (d1.toNat : Int) = off1.toInt)
+    some <| mkCertWinStorePair64 ws base src1 src2 off1 off2 d1 d2 wf hEnd
+      hOk.1 hOk.2.2.2.1 hOk.2.2.2.2.1 hOk.2.2.2.2.2.1 hOk.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2
+      (by rw [← hWinEq]; exact hw) hWf.1 hWf.2 h0
+      (by rcases hOk with ⟨_, rfl, rfl, _, _, _, _, _⟩; exact h1)
   | _, _ => none
 
 /-- Rule 1: `pubkeyEqBranch` (16-slot branchless 32-byte `Pubkey` equality/inequality compare + branch). -/
@@ -2042,29 +2037,29 @@ def matchPubkeyEqBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (tB2 ≠ baseA ∧ tB2 ≠ baseB ∧ tB2 ≠ tA0 ∧ tB2 ≠ tA2) ∧
     (tA3 ≠ baseA ∧ tA3 ≠ baseB ∧ tA3 ≠ tA0) ∧
     (tB3 ≠ baseA ∧ tB3 ≠ baseB ∧ tB3 ≠ tA0 ∧ tB3 ≠ tA3))
-  match hwA : winPairGet curWin wsA, hwB : winPairGet curWin wsB with
-  | .exact wfA, .exact wfB =>
-    let ⟨hWfA⟩ ← guardP (wfA.baseReg = baseA ∧ wfA.minOff.toInt + (dA0.toNat : Int) = offA0.toInt ∧ dA0.toNat + 32 ≤ wfA.span.toNat)
-    let ⟨hWfB⟩ ← guardP (wfB.baseReg = baseB ∧ wfB.minOff.toInt + (dB0.toNat : Int) = offB0.toInt ∧ dB0.toNat + 32 ≤ wfB.span.toNat)
-    let tgt := ((pc : Int) + 16 + brOff.toInt).toNat
-    let fall := pc + 16
-    let allDeadP (q : Nat) : Prop :=
-      isRegDeadAt live p1.numSlots q tA0 = true ∧ isRegDeadAt live p1.numSlots q tB0 = true ∧
-      isRegDeadAt live p1.numSlots q tA1 = true ∧ isRegDeadAt live p1.numSlots q tB1 = true ∧
-      isRegDeadAt live p1.numSlots q tA2 = true ∧ isRegDeadAt live p1.numSlots q tB2 = true ∧
-      isRegDeadAt live p1.numSlots q tA3 = true ∧ isRegDeadAt live p1.numSlots q tB3 = true
-    let ⟨hDeadBoth⟩ ← guardP (allDeadP tgt ∧ allDeadP fall)
-    some <| mkCertPubkeyEqBranch wsA wsB baseA baseB tA0 tB0 tA1 tB1 tA2 tB2 tA3 tB3
-      offA0 offA1 offA2 offA3 offB0 offB1 offB2 offB3 dA0 dA1 dA2 dA3 dB0 dB1 dB2 dB3
-      cond brOff wfA wfB hEnd hWs.1 hWs.2.1 hWs.2.2 hOffA hOffB hBase hTemps hDisj
-      (by rw [← hWinEq]; exact hwA) (by rw [← hWinEq]; exact hwB) hWfA hWfB
-      (fun q hq => hq.elim (fun h => h ▸ hDeadBoth.1) (fun h => h ▸ hDeadBoth.2))
-      (by
-        rcases hOps with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-        rcases hEqs with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-          rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-        exact ⟨hs0, hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8, hs9, hs10, hs11, hs12, hs13, hs14, hs15⟩)
-  | _, _ => none
+  let ⟨_⟩ ← guardP (wsA ≠ wsB)
+  let ⟨wfA, hwA⟩ ← spanFact (winPairGet curWin wsA) baseA offA0 dA0 32 false
+  let ⟨wfB, hwB⟩ ← spanFact (winPairGet curWin wsB) baseB offB0 dB0 32 false
+  let ⟨hWfA⟩ ← guardP (wfA.baseReg = baseA ∧ wfA.minOff.toInt + (dA0.toNat : Int) = offA0.toInt ∧ dA0.toNat + 32 ≤ wfA.span.toNat)
+  let ⟨hWfB⟩ ← guardP (wfB.baseReg = baseB ∧ wfB.minOff.toInt + (dB0.toNat : Int) = offB0.toInt ∧ dB0.toNat + 32 ≤ wfB.span.toNat)
+  let tgt := ((pc : Int) + 16 + brOff.toInt).toNat
+  let fall := pc + 16
+  let allDeadP (q : Nat) : Prop :=
+    isRegDeadAt live p1.numSlots q tA0 = true ∧ isRegDeadAt live p1.numSlots q tB0 = true ∧
+    isRegDeadAt live p1.numSlots q tA1 = true ∧ isRegDeadAt live p1.numSlots q tB1 = true ∧
+    isRegDeadAt live p1.numSlots q tA2 = true ∧ isRegDeadAt live p1.numSlots q tB2 = true ∧
+    isRegDeadAt live p1.numSlots q tA3 = true ∧ isRegDeadAt live p1.numSlots q tB3 = true
+  let ⟨hDeadBoth⟩ ← guardP (allDeadP tgt ∧ allDeadP fall)
+  some <| mkCertPubkeyEqBranch wsA wsB baseA baseB tA0 tB0 tA1 tB1 tA2 tB2 tA3 tB3
+    offA0 offA1 offA2 offA3 offB0 offB1 offB2 offB3 dA0 dA1 dA2 dA3 dB0 dB1 dB2 dB3
+    cond brOff wfA wfB hEnd hWs.1 hWs.2.1 hWs.2.2 hOffA hOffB hBase hTemps hDisj
+    (by rw [← hWinEq]; exact hwA) (by rw [← hWinEq]; exact hwB) hWfA hWfB
+    (fun q hq => hq.elim (fun h => h ▸ hDeadBoth.1) (fun h => h ▸ hDeadBoth.2))
+    (by
+      rcases hOps with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      rcases hEqs with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact ⟨hs0, hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8, hs9, hs10, hs11, hs12, hs13, hs14, hs15⟩)
 
 /-- Rule 18: `.fusedCmpBranch` (all 4 `(is32, isImm)` variants of 2-slot pure flag-ALU + Jcc on dead `dst`). -/
 def matchFusedCmpBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
@@ -2304,8 +2299,19 @@ theorem nonvac_u128Add :
                   [0, 3, 4])).getSlot 0 =
     .macroOp .u128Add 4 3 4 1 2 3 4 0 0 := by decide
 
+/-- The production pipeline emits fast slots directly, without a check. -/
+theorem nonvac_inferredPairs :
+    (macroAndBranchFusionPass.run (mkTestProg [
+      .fastWinLoad 0 .b8 2 1 (-8) 16, .fastWinLoad 0 .b8 3 1 0 24, .exit])).getSlot 0 =
+      .macroOp .winLoadPair64 2 2 2 0 2 3 0 16 0 ∧
+    (macroAndBranchFusionPass.run (mkTestProg [
+      .fastWinStoreReg 1 .b8 1 2 0 0, .fastWinStoreReg 1 .b8 1 3 8 8, .exit])).getSlot 0 =
+      .macroOp .winStorePair64 2 2 2 1 2 3 0 0 0 := by decide
+
 end NonVacuity
 
+#trjitt_verify_axioms nonvac_inferredPairs
+#trjitt_verify_axioms spanFact
 #trjitt_verify_axioms matchPubkeyEqBranch
 #trjitt_verify_axioms matchRot64Imm
 #trjitt_verify_axioms matchRot32Imm

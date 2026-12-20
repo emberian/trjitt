@@ -25,7 +25,7 @@ multi-slot IR macro and branch fusion passes (`0 sorry`, `0` custom `axiom`, `0 
      `PackedStepSim` refinement — 100% erased at runtime by Lean 4.
 2. **Zero-Allocation Dominating Window Spec (`winSpecAt`):**
    - Tracks intra-block dominating `.checkedWindow` expectations in `O(1)` register state with
-     automatic chain-preservation lemmas (`winSpecAt_straight_afterWrite`, `winSpecAt_diamond_any`).
+     automatic chain-preservation lemmas (`winSpecAt_straight_afterWrite`, `winSpecAt_diamond`).
 3. **Generic Greedy Non-Overlapping Rewriter (`applyCertifiedScanner_sound`, `mkVerifiedMacroPass`):**
    - Proves ONCE that any certified scanner applied greedily left-to-right (overlaying `r.op2` at
      `pc` while preserving interior tail slots `pc + 1 .. pc + r.span - 1` intact) yields a
@@ -161,15 +161,15 @@ section DominatingWinSpec
 
 @[inline] def WinExpect.clearIf (r : Reg) : WinExpect → WinExpect
   | .exact wf => if wf.baseReg == r then .any else .exact wf
-  | _         => .any
+  | .any => .any
+  | .empty => .empty
 
-@[inline] def WinExpect.noEmpty : WinExpect → WinExpect
-  | .exact wf => .exact wf
-  | _         => .any
-
+/-- Empty windows stay empty through ordinary instructions. Only a checked
+    window can install a runtime pointer. An empty incoming edge therefore
+    imposes no restriction on a guard synthesized for a later access. -/
 @[inline] def WinExpect.joinSpec : WinExpect → WinExpect → WinExpect
-  | .empty, y            => y.noEmpty
-  | x, .empty            => x.noEmpty
+  | .empty, y            => y
+  | x, .empty            => x
   | .exact w1, .exact w2 => if w1 = w2 then .exact w1 else .any
   | _, _                 => .any
 
@@ -186,12 +186,12 @@ section DominatingWinSpec
   | .nop _ | .stx _ _ _ _ | .stImm _ _ _ _
   | .fastFrameStoreReg _ _ _ | .fastFrameStoreImm _ _ _
   | .fastWinStoreReg _ _ _ _ _ _ | .fastWinStoreImm _ _ _ _ _ _ =>
-    (cur.1.noEmpty, cur.2.noEmpty)
+    cur
   | .checkedWindow ws wr base minOff span =>
     let wf : WinFact := ⟨base, minOff, span, wr⟩
-    if ws == 0 then (.exact wf, cur.2.noEmpty)
-    else (cur.1.noEmpty, .exact wf)
-  | _ => (.any, .any)
+    if ws == 0 then (.exact wf, cur.2)
+    else (cur.1, .exact wf)
+  | _ => cur
 
 @[inline] def winScanStep (p : PackedIrProg) (pc : Nat)
     (st : (WinExpect × WinExpect) × (WinExpect × WinExpect)) :
@@ -200,15 +200,15 @@ section DominatingWinSpec
   let pend := st.2
   match p.getSlot pc with
   | .lddw dst _ =>
-    ((pend.1.noEmpty, pend.2.noEmpty), (cur.1.clearIf dst, cur.2.clearIf dst))
+    (pend, (cur.1.clearIf dst, cur.2.clearIf dst))
   | .empty =>
-    ((pend.1.noEmpty, pend.2.noEmpty), (.empty, .empty))
+    (pend, (.empty, .empty))
   | op =>
     let out1 := winTransfer1 cur op
     ((pend.1.joinSpec out1.1, pend.2.joinSpec out1.2), (.empty, .empty))
 
 def winScanState (p : PackedIrProg) : Nat → (WinExpect × WinExpect) × (WinExpect × WinExpect)
-  | 0      => ((.any, .any), (.empty, .empty))
+  | 0      => ((.empty, .empty), (.empty, .empty))
   | pc + 1 => winScanStep p pc (winScanState p pc)
 
 def winSpecAt (p : PackedIrProg) (pc : Nat) : WinExpect × WinExpect :=
@@ -241,9 +241,6 @@ theorem winExpect_le_trans {a b c : WinExpect} (h1 : a.le b) (h2 : b.le c) : a.l
     | any => cases c <;> first | trivial | exact False.elim h2
     | empty => exact False.elim h1
     | exact w2 => cases c <;> first | trivial | exact False.elim h2 | exact h1.trans h2
-
-theorem winExpect_le_noEmpty (x : WinExpect) : x.le x.noEmpty := by
-  cases x <;> simp [WinExpect.noEmpty, WinExpect.le]
 
 theorem winExpect_le_clearIf (x : WinExpect) (r : Reg) : x.le (x.clearIf r) := by
   cases x with
@@ -291,7 +288,7 @@ theorem winExpect_le_joinSpec_left (x y : WinExpect) : x.le (x.joinSpec y) := by
 theorem winExpect_le_joinSpec_right (x y : WinExpect) : y.le (x.joinSpec y) := by
   cases x with
   | any => cases y <;> trivial
-  | empty => exact winExpect_le_noEmpty y
+  | empty => exact winExpect_le_refl y
   | exact w1 =>
     cases y with
     | any => trivial
@@ -318,15 +315,15 @@ theorem winSpecAt_winStepOk (p : PackedIrProg) (hnoMacro : (scanProgFlags p).has
   | lddw dst imm64 =>
     dsimp only [IrOpView.slotSpan, winSpecAt]
     have h1 : winScanState p (pc + 1) =
-        (((winScanState p pc).2.1.noEmpty, (winScanState p pc).2.2.noEmpty),
+        (((winScanState p pc).2.1, (winScanState p pc).2.2),
          ((winScanState p pc).1.1.clearIf dst, (winScanState p pc).1.2.clearIf dst)) := by
       simp only [winScanState, winScanStep, hop]
     have h2 : (winScanState p (pc + 2)).1 = (winScanStep p (pc + 1) (winScanState p (pc + 1))).1 := rfl
     rw [h2, h1]; unfold winScanStep; dsimp only
     cases p.getSlot (pc + 1) with
     | lddw _ _ | empty =>
-      exact ⟨winExpect_le_trans (winExpect_afterWrite_le_clearIf _ dst) (winExpect_le_noEmpty _),
-             winExpect_le_trans (winExpect_afterWrite_le_clearIf _ dst) (winExpect_le_noEmpty _)⟩
+      exact ⟨winExpect_afterWrite_le_clearIf _ dst,
+             winExpect_afterWrite_le_clearIf _ dst⟩
     | _ =>
       exact ⟨winExpect_le_trans (winExpect_afterWrite_le_clearIf _ dst) (winExpect_le_joinSpec_left _ _),
              winExpect_le_trans (winExpect_afterWrite_le_clearIf _ dst) (winExpect_le_joinSpec_left _ _)⟩
@@ -343,14 +340,14 @@ theorem winSpecAt_winStepOk (p : PackedIrProg) (hnoMacro : (scanProgFlags p).has
   | fastFrameStoreReg _ _ _ | fastFrameStoreImm _ _ _
   | fastWinStoreReg _ _ _ _ _ _ | fastWinStoreImm _ _ _ _ _ _ =>
     dsimp only [IrOpView.slotSpan, winSpecAt]; simp only [winScanState, winScanStep, hop, winTransfer1]
-    exact ⟨winExpect_le_trans (winExpect_le_noEmpty _) (winExpect_le_joinSpec_right _ _),
-           winExpect_le_trans (winExpect_le_noEmpty _) (winExpect_le_joinSpec_right _ _)⟩
+    exact ⟨winExpect_le_joinSpec_right _ _,
+           winExpect_le_joinSpec_right _ _⟩
   | checkedWindow ws wr base minOff span =>
     dsimp only [IrOpView.slotSpan, winSpecAt]; simp only [winScanState, winScanStep, hop, winTransfer1]
     split
     · exact ⟨winExpect_le_joinSpec_right _ _,
-             winExpect_le_trans (winExpect_le_noEmpty _) (winExpect_le_joinSpec_right _ _)⟩
-    · exact ⟨winExpect_le_trans (winExpect_le_noEmpty _) (winExpect_le_joinSpec_right _ _),
+             winExpect_le_joinSpec_right _ _⟩
+    · exact ⟨winExpect_le_joinSpec_right _ _,
              winExpect_le_joinSpec_right _ _⟩
 
 /-- Pure single-slot write classifier used to automate `winSpecAt` chaining across spans. -/
@@ -414,58 +411,47 @@ theorem winSpecAt_le_of_store {p : PackedIrProg} {pc : Nat}
   dsimp only [winSpecAt]
   cases hop : p.getSlot pc <;> rw [hop] at h <;> try exact False.elim h
   simp only [winScanState, winScanStep, hop, winTransfer1]
-  exact ⟨winExpect_le_trans (winExpect_le_noEmpty _) (winExpect_le_joinSpec_right _ _),
-         winExpect_le_trans (winExpect_le_noEmpty _) (winExpect_le_joinSpec_right _ _)⟩
+  exact ⟨winExpect_le_joinSpec_right _ _,
+         winExpect_le_joinSpec_right _ _⟩
 
-/-- Branch or pure ALU classifier for automatic `winSpecAt = (.any, .any)` after a diamond branch. -/
+/-- Branch or pure ALU classifier for tracking window facts across diamonds. -/
 def isPureAluOrBranch : IrOpView → Bool
   | .alu64Imm _ _ _ | .alu64Reg _ _ _ | .alu32Imm _ _ _ | .alu32Reg _ _ _
   | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ => true
   | _ => false
 
-def isPureBranch : IrOpView → Bool
-  | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ => true
-  | _ => false
+def WinWeaken (p : PackedIrProg) (pc span : Nat) : Prop :=
+  (winSpecAt p pc).1.le (winSpecAt p (pc + span)).1 ∧
+  (winSpecAt p pc).2.le (winSpecAt p (pc + span)).2
 
-theorem winSpecAt_any_after_branch {p : PackedIrProg} {pc : Nat}
-    (hb : isPureBranch (p.getSlot pc) = true) :
-    winSpecAt p (pc + 1) = (.any, .any) := by
-  dsimp only [winSpecAt]
-  cases hop : p.getSlot pc <;> rw [hop] at hb <;> try cases hb
-  all_goals simp only [winScanState, winScanStep, hop, winTransfer1, winExpect_joinSpec_any]
+/-- A diamond may bypass any of its writes. Keep the incoming expectation
+    as a lower bound on both paths, including the no-window case. -/
+theorem winSpecAt_diamond {p : PackedIrProg} {pc span : Nat}
+    (hall : ∀ j < span, isPureAluOrBranch (p.getSlot (pc + j)) = true) :
+    WinWeaken p pc span := by
+  induction span with
+  | zero => exact ⟨winExpect_le_refl _, winExpect_le_refl _⟩
+  | succ k ih =>
+    have pre := ih (fun j hj => hall j (by omega))
+    have step : ∀ q, isPureAluOrBranch (p.getSlot q) = true → WinWeaken p q 1 := by
+      intro q h
+      dsimp only [WinWeaken, winSpecAt]
+      cases hop : p.getSlot q <;> rw [hop] at h <;> try cases h
+      all_goals
+        simp only [winScanState, winScanStep, hop, winTransfer1]
+        constructor <;> first | exact winExpect_le_joinSpec_right _ _
+                              | exact winExpect_le_trans (winExpect_le_clearIf _ _) (winExpect_le_joinSpec_right _ _)
+    have post := step (pc + k) (hall k (by omega))
+    exact ⟨winExpect_le_trans pre.1 post.1, winExpect_le_trans pre.2 post.2⟩
 
-theorem winSpecAt_any_preserve {p : PackedIrProg} :
-    ∀ k pc, winSpecAt p pc = (.any, .any) →
-      (∀ j < k, isPureAluOrBranch (p.getSlot (pc + j)) = true) →
-      winSpecAt p (pc + k) = (.any, .any)
-  | 0, _, h, _ => h
-  | k + 1, pc, h, hall => by
-    have h0 := hall 0 (by omega)
-    rw [Nat.add_zero] at h0
-    have h1 : winSpecAt p (pc + 1) = (.any, .any) := by
-      dsimp only [winSpecAt] at h ⊢
-      cases hop : p.getSlot pc <;> rw [hop] at h0 <;> try cases h0
-      all_goals simp only [winScanState, winScanStep, hop, winTransfer1, h, WinExpect.clearIf, winExpect_joinSpec_any]
-    have ih := winSpecAt_any_preserve k (pc + 1) h1 (fun j hj => by
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using hall (j + 1) (by omega))
-    have heq : pc + 1 + k = pc + (k + 1) := by omega
-    rwa [heq] at ih
-
-/-- Automatic `winSpecAt p (pc + span) = (.any, .any)` for ANY diamond containing a branch! -/
-theorem winSpecAt_diamond_any {p : PackedIrProg} {pc span b : Nat}
-    (hbLt : b < span) (hb : isPureBranch (p.getSlot (pc + b)) = true)
-    (hrest : ∀ j, b < j → j < span → isPureAluOrBranch (p.getSlot (pc + j)) = true) :
-    winSpecAt p (pc + span) = (.any, .any) := by
-  have h1 := winSpecAt_any_after_branch hb
-  have h2 := winSpecAt_any_preserve (span - (b + 1)) (pc + b + 1) h1 (fun j hj => by
-    have : pc + b + 1 + j = pc + (b + 1 + j) := by omega
-    rw [this]; exact hrest (b + 1 + j) (by omega) (by omega))
-  have heq : pc + b + 1 + (span - (b + 1)) = pc + span := by omega
-  rwa [heq] at h2
-
-theorem winSpecHolds_of_any {p : PackedIrProg} {st : PackedIrState}
-    (h : winSpecAt p st.vm.pc = (.any, .any)) : WinSpecHolds (winSpecAt p) st := by
-  intro _; rw [h]; exact ⟨trivial, trivial⟩
+theorem winExpect_afterWrite_le (x : WinExpect) (r : Reg) : (x.afterWrite r).le x := by
+  cases x with
+  | any | empty => trivial
+  | exact wf =>
+    simp only [WinExpect.afterWrite]
+    split
+    · exact winExpect_empty_le _
+    · exact winExpect_le_refl _
 
 end DominatingWinSpec
 
@@ -652,7 +638,7 @@ private theorem applyCertifiedScannerLoop_inv (p1 : PackedIrProg) (fl : ProgFlag
   else
     let (exitMask, live) := computeVerifiedLiveness p fl
     applyCertifiedScannerLoop p fl exitMask live (mkScanner p fl exitMask live)
-      p.numSlots 0 ((.any, .any), (.empty, .empty)) (show ((.any, .any), (.empty, .empty)) = winScanState p 0 from rfl) p
+      p.numSlots 0 ((.empty, .empty), (.empty, .empty)) (show ((.empty, .empty), (.empty, .empty)) = winScanState p 0 from rfl) p
 
 /-- Top-level driver applying a certified scanner builder to any `PackedIrProg`. -/
 def applyCertifiedScanner
@@ -695,7 +681,7 @@ theorem applyCertifiedScanner_sound
         tailEq := fun _ _ => rfl, rewrittenOk := fun _ h => by omega
       }
       have hinv := applyCertifiedScannerLoop_inv p fl exitMask live
-        (mkScanner p fl exitMask live) hsz p.numSlots 0 ((.any, .any), (.empty, .empty)) rfl p
+        (mkScanner p fl exitMask live) hsz p.numSlots 0 ((.empty, .empty), (.empty, .empty)) rfl p
         (Nat.zero_le _) (by omega) hinv0
       refine ⟨hinv.hdr.entryPcEq, hinv.hdr.numSlotsEq, fun hwf => {
         slotsSize := by rw [hinv.slotsSz, hinv.hdr.numSlotsEq]; exact hwf.slotsSize
@@ -715,7 +701,7 @@ theorem applyCertifiedScanner_sound
         have hcold : ¬ (s1.coldMidBlock && !p.isLeader s1.vm.pc) = true :=
           fun h => hbd (Or.inr (Or.inr h))
         let p2 := applyCertifiedScannerLoop p fl exitMask live (mkScanner p fl exitMask live)
-          p.numSlots 0 ((.any, .any), (.empty, .empty)) rfl p
+          p.numSlots 0 ((.empty, .empty), (.empty, .empty)) rfl p
         by_cases hsame : p2.getSlot s1.vm.pc = p.getSlot s1.vm.pc
         · exact liveStep_untouched_op hinv.hdr hinv.hemp hsys hflDef hnoM
             ⟨hliveAll.2.1, hliveAll.2.2.1⟩ hcu hpc hcold (hliveAll.2.2.2 s1.vm.pc hpc)
@@ -1732,7 +1718,7 @@ def mkCertPureDiamond {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     (hP1NE : (p1.getSlot pc == .empty) = false)
     (hNoCR : fl.hasCallReg = false) (hDstLt : dst.toNat < 10)
     (hCostPos : ∀ rf, 1 ≤ costFn rf)
-    (hWinAny : winSpecAt p1 (pc + span) = (.any, .any))
+    (hWin : WinWeaken p1 pc span)
     (hStep2 : ∀ {p2 : PackedIrProg} {sys : SyscallHandler} {s2 : PackedIrState},
       p2.version = p1.version → s2.vm.pc = pc →
       (∀ k, 1 ≤ k → k < span → p2.getSlot (pc + k) = p1.getSlot (pc + k)) →
@@ -1747,7 +1733,8 @@ def mkCertPureDiamond {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     CertifiedSpanRule p1 fl exitMask live pc :=
   mkCertPureMacro1 op2 span true dst costFn oocPcFn valFn
     hSpanPos hEndLe hOpWf hOpNE hP1NE (fun _ => hNoCR) hDstLt hCostPos
-    (by rw [hWinAny]; exact ⟨winExpect_le_any _, winExpect_le_any _⟩) hStep2
+    ⟨winExpect_le_trans (winExpect_afterWrite_le _ dst) hWin.1,
+     winExpect_le_trans (winExpect_afterWrite_le _ dst) hWin.2⟩ hStep2
     (fun rf => by
       obtain ⟨rfFin, hs, hv⟩ := hSym rf
       exact ⟨rfFin, symExec_widen_writeOk (fun _ h => Or.inl h) hs, hv⟩)
@@ -1766,7 +1753,7 @@ def mkCertPure2Out {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     (hNoCR : fl.hasCallReg = false)
     (hd1Lt : d1.toNat < 10) (hd2Lt : d2.toNat < 10) (hdNe : d1 ≠ d2)
     (hCostPos : ∀ rf, 1 ≤ costFn rf)
-    (hWinAny : winSpecAt p1 (pc + span) = (.any, .any))
+    (hWin : WinWeaken p1 pc span)
     (hStep2 : ∀ {p2 : PackedIrProg} {sys : SyscallHandler} {s2 : PackedIrState},
       p2.version = p1.version → s2.vm.pc = pc →
       (∀ k, 1 ≤ k → k < span → p2.getSlot (pc + k) = p1.getSlot (pc + k)) →
@@ -1865,7 +1852,21 @@ def mkCertPure2Out {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
                 rw [vmState_getReg_setReg_ne _ d2 r _ hr2, vmState_getReg_setReg_ne _ d1 r _ hr1]; rfl
               have hnw : ¬ (r = d1 ∨ r = d2) := fun h => h.elim hr1 hr2
               rw [h2g, ← (hpresFin r hnw).1]; exact hagFin.1 r hr hbit
-        winSpec2 := winSpecHolds_of_any (by change winSpecAt p1 (pc + span) = _; exact hWinAny)
+        winSpec2 := fun _ => by
+          have hs := (liveRel_clearCold hR).winSpec2 rfl
+          have hpc2 := hR.pcEq.trans hpc
+          let init : PackedIrState := { s2 with vm := { s2.vm with cu := s2.vm.cu - Int64.ofInt (costFn s2.vm.getReg) }, coldMidBlock := false }
+          have step : ∀ ws x y, WinExpect.le x y → WinExpectHolds init ws x →
+              WinExpectHolds nextSt ws y := by
+            intro ws x y h h0
+            have h1 := winExpectHolds_setReg d1 (val1Fn s2.vm.getReg) (pc + span) h0
+            have h2 := winExpectHolds_setReg d2 (val2Fn s2.vm.getReg) (pc + span) h1
+            have he := winExpect_le_trans (winExpect_afterWrite_le (x.afterWrite d1) d2)
+              (winExpect_le_trans (winExpect_afterWrite_le x d1) h)
+            simpa [nextSt, init, PackedIrState.setReg2, PackedIrState.setReg, WinExpectHolds, PackedIrState.getWin]
+              using winExpectHolds_mono he h2
+          exact ⟨step 0 _ _ hWin.1 (by simpa [init, hpc2, WinExpectHolds, PackedIrState.getWin] using hs.1),
+                 step 1 _ _ hWin.2 (by simpa [init, hpc2, WinExpectHolds, PackedIrState.getWin] using hs.2)⟩
       }
     exact sim_pureTrace (hCostPos s2.vm.getReg) hcu (liveRel_vmObsEq hR) hp2 htrace
 
@@ -2284,19 +2285,19 @@ private theorem maskSub_back_reg {live : ByteArray} {n q1 q2 : Nat} {w r : Reg}
 private theorem winExpect_from_winPairGet {wp : WinExpect × WinExpect} {ws : UInt8} {wf : WinFact}
     {st : PackedIrState}
     (hspec : WinExpectHolds st 0 wp.1 ∧ WinExpectHolds st 1 wp.2)
-    (hws : ws.toNat < 2) (hget : winPairGet wp ws = .exact wf) :
+    (hws : ws.toNat < 2) (hget : (winPairGet wp ws).le (.exact wf)) :
     WinExpectHolds st ws (.exact wf) := by
   unfold winPairGet at hget
   by_cases h0 : ws == 0
   · have hws0 : ws = 0 := beq_iff_eq.mp h0
-    subst hws0; simp only [beq_self_eq_true, ↓reduceIte] at hget; rw [← hget]; exact hspec.1
+    subst hws0; simp only [beq_self_eq_true, ↓reduceIte] at hget; exact winExpectHolds_mono hget hspec.1
   · have hws1 : ws = 1 := by
       have hne : ws ≠ 0 := fun h => h0 (beq_iff_eq.mpr h)
       apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
       have : ws.toNat ≠ 0 := fun h => hne (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h))
       have h1 : (1 : UInt8).toBitVec.toNat = 1 := rfl
       change ws.toNat = (1 : UInt8).toBitVec.toNat; omega
-    subst hws1; simp only [h0, Bool.false_eq_true, ↓reduceIte] at hget; rw [← hget]; exact hspec.2
+    subst hws1; simp only [h0, Bool.false_eq_true, ↓reduceIte] at hget; exact winExpectHolds_mono hget hspec.2
 
 /-- **Master Combinator 4a (`mkCertWinLoadPair64`):**
     2-slot adjacent `.b8` `fastWinLoad` pair under dominating `WinFact` → `.macroOp .winLoadPair64`. -/
@@ -2307,7 +2308,7 @@ def mkCertWinLoadPair64 {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     (hd1Lt : dst1.toNat < 10) (hd2Lt : dst2.toNat < 10) (_hBaseLt : base.toNat < 11)
     (hd1NeB : dst1 ≠ base) (_hd1Ne2 : dst1 ≠ dst2)
     (hOff2 : off2.toInt = off1.toInt + 8) (_hD2 : d2.toNat = d1.toNat + 8)
-    (hWin : winPairGet (winSpecAt p1 pc) ws = .exact wf)
+    (hWin : (winPairGet (winSpecAt p1 pc) ws).le (.exact wf))
     (hWfBase : wf.baseReg = base) (hWfMin : wf.minOff.toInt + (d1.toNat : Int) = off1.toInt)
     (hSlot0 : p1.getSlot pc = .fastWinLoad ws .b8 dst1 base off1 d1)
     (hSlot1 : p1.getSlot (pc + 1) = .fastWinLoad ws .b8 dst2 base off2 d2) :
@@ -2589,7 +2590,7 @@ def mkCertWinStorePair64 {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
     (hEndLe : pc + 2 ≤ p1.numSlots) (hWs : ws.toNat < 2)
     (_hBaseLt : base.toNat < 11) (_hS1Lt : src1.toNat < 11) (_hS2Lt : src2.toNat < 11)
     (hOff2 : off2.toInt = off1.toInt + 8) (_hD2 : d2.toNat = d1.toNat + 8)
-    (hWin : winPairGet (winSpecAt p1 pc) ws = .exact wf)
+    (hWin : (winPairGet (winSpecAt p1 pc) ws).le (.exact wf))
     (hWfBase : wf.baseReg = base) (hWfMin : wf.minOff.toInt + (d1.toNat : Int) = off1.toInt)
     (hSlot0 : p1.getSlot pc = .fastWinStoreReg ws .b8 base src1 off1 d1)
     (hSlot1 : p1.getSlot (pc + 1) = .fastWinStoreReg ws .b8 base src2 off2 d2) :
@@ -2999,8 +3000,8 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
              (tB2 ≠ baseA ∧ tB2 ≠ baseB ∧ tB2 ≠ tA0 ∧ tB2 ≠ tA2) ∧
              (tA3 ≠ baseA ∧ tA3 ≠ baseB ∧ tA3 ≠ tA0) ∧
              (tB3 ≠ baseA ∧ tB3 ≠ baseB ∧ tB3 ≠ tA0 ∧ tB3 ≠ tA3))
-    (hWinA : winPairGet (winSpecAt p1 pc) wsA = .exact wfA)
-    (hWinB : winPairGet (winSpecAt p1 pc) wsB = .exact wfB)
+    (hWinA : (winPairGet (winSpecAt p1 pc) wsA).le (.exact wfA))
+    (hWinB : (winPairGet (winSpecAt p1 pc) wsB).le (.exact wfB))
     (hWfA : wfA.baseReg = baseA ∧ wfA.minOff.toInt + (dA0.toNat : Int) = offA0.toInt ∧ dA0.toNat + 32 ≤ wfA.span.toNat)
     (hWfB : wfB.baseReg = baseB ∧ wfB.minOff.toInt + (dB0.toNat : Int) = offB0.toInt ∧ dB0.toNat + 32 ≤ wfB.span.toNat)
     (hDead : ∀ q, (q = ((pc : Int) + 16 + brOff.toInt).toNat ∨ q = pc + 16) →
@@ -3582,7 +3583,8 @@ end SpecializedCombinators
 #trjitt_verify_axioms clearLeadersSpan_test_entry
 #trjitt_verify_axioms winSpecAt_winStepOk
 #trjitt_verify_axioms winSpecAt_straight_afterWrite
-#trjitt_verify_axioms winSpecAt_diamond_any
+#trjitt_verify_axioms winExpect_afterWrite_le
+#trjitt_verify_axioms winSpecAt_diamond
 #trjitt_verify_axioms applyCertifiedScanner_sound
 #trjitt_verify_axioms mkVerifiedMacroPass
 #trjitt_verify_axioms mkVerifiedMacroPass_numSlots_eq

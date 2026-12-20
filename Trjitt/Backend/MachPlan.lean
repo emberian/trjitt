@@ -253,8 +253,57 @@ private def appendOpFaultDescs (ir : PackedIrProg) (faults : Array FaultDesc)
     }
   | _ => faults
 
+/-- Reconstruct the native guard from the retained scalar tail. For
+    pairs the second access ends at delta + 16. Pubkey comparison uses
+    slot 3 (A + 8) and slot 1 (B) and requires both complete 32-byte spans. -/
+def spanGuard (id : UInt32) (ws : UInt8) (wr : Bool) (base : Reg)
+    (off : Int16) (skip : Nat) (d : UInt16) (bytes : Nat) : WindowGuardPlan :=
+  { winSlot := ws, writable := wr, baseReg := base
+    minOff := Int32.ofInt (off.toInt - skip - d.toNat)
+    span := (d.toNat + bytes).toUInt32
+    clobbersHostReg := false, coldDeoptSliceId := id }
+
+theorem spanGuard_covers (id : UInt32) (ws : UInt8) (wr : Bool) (base : Reg)
+    (off : Int16) (skip : Nat) (d : UInt16) (bytes : Nat)
+    (hs : skip ≤ 8) (hb : bytes ≤ 32) :
+    let g := spanGuard id ws wr base off skip d bytes
+    g.baseReg = base ∧ g.winSlot = ws ∧ g.writable = wr ∧
+    g.minOff.toInt + d.toNat + skip = off.toInt ∧ g.span.toNat = d.toNat + bytes := by
+  have hd : d.toNat < 65536 := d.toNat_lt
+  have hlo := off.le_toInt
+  have hhi := off.toInt_lt
+  dsimp only [spanGuard]
+  refine ⟨rfl, rfl, rfl, ?_, ?_⟩
+  · rw [Int32.toInt_ofInt_of_le (by omega) (by omega)]
+    omega
+  · change (d.toNat + bytes) % 4294967296 = _
+    exact Nat.mod_eq_of_lt (by omega)
+
+/-- Only the fixed 4 KiB ABI uses biased native frame pointers. Guest r10
+    and all cold virtual addresses stay in guest coordinates. -/
+@[inline] def fixedFrame4K (ver : Version) (cfg : AgaveConfig) : Bool :=
+  !ver.manualStackFrameBump && cfg.stackFrameSize == 4096
+
+/-- A standalone comparison ends its block. Isolate it so its guard miss
+    replays exactly the original loads and ALU ops before the final jump. -/
+def pubkeySlice? (ir : PackedIrProg) (pc id : UInt32) (op : IrOpView) : Option SliceKind :=
+  match op with
+  | .macroOp .pubkeyEqBranch _ _ _ wa wb _ _ ds _ =>
+    match ir.getSlot (pc.toNat + 3), ir.getSlot (pc.toNat + 1) with
+    | .fastWinLoad _ .b8 _ a oa _, .fastWinLoad _ .b8 _ b ob _ =>
+      some (.guarded2 (spanGuard id wa false a oa 8 ds.toUInt16 32)
+        (spanGuard id wb false b ob 0 (ds >>> 16).toUInt16 32))
+    | _, _ => none
+  | _ => none
+
+/-- End of the linear part of a guarded slice, excluding a terminal comparison jump. -/
+def linearDeoptEnd (ir : PackedIrProg) (sp ep : Nat) : Nat :=
+  match ir.getSlot sp with
+  | .macroOp .pubkeyEqBranch 16 .. => ep - 1
+  | _ => ep
+
 /-- Check whether `op` is a `.fastWin*` op and extract `(winSlot, writable, baseReg, minOff, reqSpan)`. -/
-@[inline] private def fastWinInfo (op : IrOpView) : Bool × UInt8 × Bool × Reg × Int32 × UInt32 :=
+@[inline] private def fastWinInfo (ir : PackedIrProg) (pc : UInt32) (op : IrOpView) : Bool × UInt8 × Bool × Reg × Int32 × UInt32 :=
   match op with
   | .fastWinLoad ws w _ base origOff delta =>
     let minOffI : Int := origOff.toInt - (delta.toNat : Int)
@@ -268,6 +317,20 @@ private def appendOpFaultDescs (ir : PackedIrProg) (faults : Array FaultDesc)
     let minOffI : Int := origOff.toInt - (delta.toNat : Int)
     let spanN : Nat := delta.toNat + w.bytes.toNat
     (true, ws &&& 1, true, base, Int32.ofInt minOffI, spanN.toUInt32)
+  | .macroOp kind _ _ _ ws _ _ _ d _ =>
+    let pair (base : Reg) (off : Int16) (wr : Bool) :=
+      let g := spanGuard 0 ws wr base off 8 d.toUInt16 16
+      (true, g.winSlot, g.writable, g.baseReg, g.minOff, g.span)
+    match kind with
+    | .winLoadPair64 =>
+      match ir.getSlot (pc.toNat + 1) with
+      | .fastWinLoad _ .b8 _ base off _ => pair base off false
+      | _ => (false, 0, false, 0, 0, 0)
+    | .winStorePair64 =>
+      match ir.getSlot (pc.toNat + 1) with
+      | .fastWinStoreReg _ .b8 base _ off _ => pair base off true
+      | _ => (false, 0, false, 0, 0, 0)
+    | _ => (false, 0, false, 0, 0, 0)
   | _ => (false, 0, false, 0, 0, 0)
 
 /-- Partition one basic block `[startPc, endPc)` into 1-branch guarded/plain `MachSlice`s,
@@ -303,12 +366,17 @@ private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
       let slStartPc : UInt32 := pcs[i]!
       let op0 := ir.getSlot slStartPc.toNat
       let slCuBefore : UInt32 := cuBef[i]!
-      let (isFw0, fwWs0, fwWr0, fwBase0, fwMin0, fwSpan0) := fastWinInfo op0
+      let (isFw0, fwWs0, fwWr0, fwBase0, fwMin0, fwSpan0) := fastWinInfo ir slStartPc op0
       let startsGuarded : Bool :=
         match op0 with
         | .checkedWindow _ _ _ _ _ => true
         | _ => isFw0
-      if startsGuarded then
+      if let some kind := pubkeySlice? ir slStartPc deoptId op0 then
+        let stop := if i + 1 < nOps then pcs[i + 1]! else endPc
+        sls := sls.push ⟨slStartPc, stop, slCuBefore, opCus[i]!, kind⟩
+        deoptId := deoptId + 1
+        i := i + 1
+      else if startsGuarded then
         let myDeopt := deoptId
         deoptId := deoptId + 1
         let mut g0 : WindowGuardPlan :=
@@ -348,12 +416,9 @@ private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
                 j := j + 1
               else
                 keepGoing := false
-            | .macroOp .pubkeyEqBranch _ _ _ _ _ _ _ _ _ =>
-              slCu := slCu + opCus[j]!
-              j := j + 1
-              keepGoing := false
+            | .macroOp .pubkeyEqBranch .. => keepGoing := false
             | _ =>
-              let (isFw, fwWs, fwWr, fwBase, fwMin, fwSpan) := fastWinInfo opj
+              let (isFw, fwWs, fwWr, fwBase, fwMin, fwSpan) := fastWinInfo ir pcs[j]! opj
               if isFw then
                 if fwWs == g0.winSlot then
                   if fwBase == g0.baseReg && fwMin == g0.minOff &&
@@ -438,9 +503,9 @@ private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
         for _ in [j : nOps] do
           if !keepPlain then break
           let opj := ir.getSlot pcs[j]!.toNat
-          let (isFw, _, _, _, _, _) := fastWinInfo opj
+          let (isFw, _, _, _, _, _) := fastWinInfo ir pcs[j]! opj
           match opj with
-          | .checkedWindow _ _ _ _ _ => keepPlain := false
+          | .checkedWindow .. | .macroOp .pubkeyEqBranch .. => keepPlain := false
           | _ =>
             if isFw then keepPlain := false
             else
@@ -585,6 +650,9 @@ private def emptySlot (ir : PackedIrProg) (pc : Nat) := ir.getSlot pc == .empty
     have h : tag ≠ 0 := by assumption
     exact (beq_eq_false_iff_ne.mpr h).symm
 
+#trjitt_verify_axioms spanGuard_covers
+#trjitt_verify_axioms pubkeySlice?
+#trjitt_verify_axioms linearDeoptEnd
 #trjitt_verify_axioms emptySlot_eq_tag
 
 /-- Build the `.pc_table` `callxTable` mapping every slot `0 .. ir.numSlots - 1` to:

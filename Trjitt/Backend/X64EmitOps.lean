@@ -1814,7 +1814,18 @@ def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool)
       let b := emitPop64 b rax
       let cowFailJmpPatch := b.bytes.size + 1
       let b := emitJmpRel32 b 0
-      (b, some (cowOff, cowNullPatch, cowErrPatch, cowRetryPatch, cowFailPopOff, cowFailJmpPatch))
+      -- Direct-mapping account growth check (`lenLtPatch` / `offGtPatch`):
+      -- Only consult the host `FAULT_STORE_AV` handler when this matched region
+      -- carries `TRJITT_EXT_REGION_COW (2)` or `TRJITT_EXT_REGION_GROWABLE (4)`.
+      let growCheckOff := b.bytes.size
+      let b := emitMov32rm b r13 r11 24
+      let b := emitAlu32ri32 b .and r13 6
+      let growCowPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .ne 0
+      let growFailPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      (b, some (cowOff, cowNullPatch, cowErrPatch, cowRetryPatch, cowFailPopOff, cowFailJmpPatch,
+                growCheckOff, growCowPatch, growFailPatch))
     else (b, none)
   b.withBytes fun bytes0 =>
     let bytes := patchRel32At bytes0 skipExtPatch failOff
@@ -1823,10 +1834,14 @@ def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool)
     let bytes := patchRel32At bytes bsBackPatch bsLoopOff
     let bytes := patchRel32At bytes loZeroPatch failOff
     let bytes := patchRel32At bytes belowPatch failOff
-    let bytes := patchRel32At bytes lenLtPatch failOff
-    let bytes := patchRel32At bytes offGtPatch failOff
     let bytes := match wrPatches?, cowInfo? with
-      | some (hitP, cowP, failP), some (cowOff, cowNullP, cowErrP, cowRetryP, cowFailPopOff, cowFailJmpP) =>
+      | some (hitP, cowP, failP),
+        some (cowOff, cowNullP, cowErrP, cowRetryP, cowFailPopOff, cowFailJmpP,
+              growCheckOff, growCowP, growFailP) =>
+        let bytes := patchRel32At bytes lenLtPatch growCheckOff
+        let bytes := patchRel32At bytes offGtPatch growCheckOff
+        let bytes := patchRel32At bytes growCowP cowOff
+        let bytes := patchRel32At bytes growFailP failOff
         let bytes := patchRel32At bytes hitP hitOff
         let bytes := patchRel32At bytes cowP cowOff
         let bytes := patchRel32At bytes failP failOff
@@ -1834,7 +1849,9 @@ def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool)
         let bytes := patchRel32At bytes cowErrP cowFailPopOff
         let bytes := patchRel32At bytes cowRetryP retryTopOff
         patchRel32At bytes cowFailJmpP failOff
-      | _, _ => bytes
+      | _, _ =>
+        let bytes := patchRel32At bytes lenLtPatch failOff
+        patchRel32At bytes offGtPatch failOff
     bytes
 
 /-- Return the translated load pointer in RAX. The saved virtual address

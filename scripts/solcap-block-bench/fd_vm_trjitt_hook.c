@@ -106,6 +106,8 @@ static void refresh(TrjittNativeCtx *c) {
   for (uint j = 0; j < n; j++) {
     fd_vm_input_region_t const *r = v->input_mem_regions + j;
     uint flags = r->is_writable ? TRJITT_EXT_REGION_WRITABLE : 0U;
+    if (flags && r->address_space_reserved > r->region_sz)
+      flags |= TRJITT_EXT_REGION_GROWABLE;
     if (flags && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX) {
       uchar *t = v->acc_region_metas[r->acc_region_meta_idx].touched;
       if (t && !*t)

@@ -48,6 +48,7 @@ const HOST_REGIONS_UNCHANGED: u32 = 1 << 31;
 
 const EXT_REGION_WRITABLE: u32 = 1 << 0;
 const EXT_REGION_COW: u32 = 1 << 1;
+const EXT_REGION_GROWABLE: u32 = 1 << 2;
 
 const HOST_FLAG_EXEC_SEMANTICS: u32 = 1 << 0;
 const HOST_FLAG_QUICK: u32 = 1 << 1;
@@ -661,7 +662,8 @@ fn fill_regions<const N: usize>(
             return None;
         }
         let writable = hb.is_mutable();
-        let cow = !writable && r.access_violation_handler_payload.is_some();
+        let has_payload = r.access_violation_handler_payload.is_some();
+        let cow = !writable && has_payload;
         has_cow |= cow;
         if unique || (start == ebpf::MM_INPUT_START && !cow) {
             if slot == ro_slot
@@ -701,7 +703,7 @@ fn fill_regions<const N: usize>(
                     *l = len;
                     *wp = ptr;
                     *wl = if writable { len } else { 0 };
-                    if !cow {
+                    if !has_payload {
                         continue;
                     }
                 }
@@ -713,7 +715,7 @@ fn fill_regions<const N: usize>(
             len,
             host_ptr: ptr,
             flags: if writable {
-                EXT_REGION_WRITABLE
+                EXT_REGION_WRITABLE | if has_payload { EXT_REGION_GROWABLE } else { 0 }
             } else if cow {
                 EXT_REGION_COW
             } else {

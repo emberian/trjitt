@@ -44,6 +44,7 @@ extern "C" {
 /* Bit flags for `TrjittExtRegion.flags`. */
 #define TRJITT_EXT_REGION_WRITABLE       (1U << 0)
 #define TRJITT_EXT_REGION_COW            (1U << 1)
+#define TRJITT_EXT_REGION_GROWABLE       (1U << 2)
 
 /* Optional multi-region descriptor (`0x20` = 32 bytes) for hosts with non-contiguous
  * subregions (`direct_mapping` / copy-on-write account regions). */

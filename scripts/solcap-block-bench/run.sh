@@ -35,6 +35,8 @@ for profile in ${4:-warm chain}; do
     else
         cpus=4-11
         if [[ $workers == 16 ]]; then cpus=4-11,16-23; fi
-        SWARM_MEM_MAX=24G "$SWARM_BUILD" taskset -c "$cpus" "${cmd[@]}" >"$output" 2>&1
+        exec_wrap=()
+        if [[ -n "${EXEC_WRAPPER:-}" ]]; then exec_wrap=("$EXEC_WRAPPER"); fi
+        "${exec_wrap[@]}" taskset -c "$cpus" "${cmd[@]}" >"$output" 2>&1
     fi
 done

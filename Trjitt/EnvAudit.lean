@@ -131,7 +131,8 @@ unsafe def run (args : List String) : IO UInt32 := do
   let targets := args.filter (· != "--json")
   let mods ← if targets.isEmpty then discover else pure (targets.toArray.map String.toName)
   let (exes, lib) := mods.partition fun m =>
-    [`Trjitt.Cli, `Trjitt.Decompile.Trace, `Trjitt.Compile.Emit, `Trjitt.EnvAudit].contains m
+    [`Trjitt.Cli, `Trjitt.Decompile.Trace, `Trjitt.Compile.Emit, `Trjitt.EnvAudit,
+     `Trjitt.Gpu.EmitDirectRdna2].contains m
   let mut r : Report := {}
   for batch in #[lib] ++ exes.map (fun m => #[m]) do
     if batch.isEmpty then continue

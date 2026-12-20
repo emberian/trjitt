@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-Mesa-runtime direct RDNA 2 (gfx1031) binary splicer and Vulkan 1.3 benchmark runner.
+"""Lean direct RDNA 2 (gfx1031) binary splicer and Vulkan 1.3 benchmark runner.
 
 Workflow:
 1. Bootstraps one reusable carrier pipeline template in a Mesa multi-file disk cache
@@ -627,7 +627,9 @@ def verify_llvm_mc_disasm(mc_bin: str, words: list[int], asm_out: Path) -> list[
         check=True,
     )
     if res.stderr.strip():
-        raise RuntimeError(f"llvm-mc warnings/errors: {res.stderr}")
+        diagnostics = asm_out.with_suffix(".stderr")
+        diagnostics.write_text(res.stderr)
+        raise RuntimeError(f"llvm-mc diagnostics saved to {diagnostics}")
     inst_lines: list[str] = []
     recovered = bytearray()
     for line in res.stdout.splitlines():
@@ -648,8 +650,8 @@ def verify_llvm_mc_disasm(mc_bin: str, words: list[int], asm_out: Path) -> list[
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--manifest", type=Path, required=True,
-                    help="JSON manifest produced by gpu/EmitDirectRdna2.lean")
+    ap.add_argument("--manifest", type=Path, default=None,
+                    help="JSON manifest produced by trjitt-emit-direct-rdna2 (auto-generated if omitted)")
     ap.add_argument("--work-dir", type=Path, default=Path(".lake/gpu-direct"))
     ap.add_argument("--mc", default="/usr/lib/llvm-19/bin/llvm-mc")
     ap.add_argument("--lanes", default="65536,262144")
@@ -658,7 +660,14 @@ def main() -> int:
 
     work = args.work_dir
     work.mkdir(parents=True, exist_ok=True)
-    manifest = json.loads(args.manifest.read_text())
+    manifest_path = args.manifest
+    if manifest_path is None:
+        manifest_path = work / "manifest.json"
+        emitter_bin = Path(".lake/build/bin/trjitt-emit-direct-rdna2")
+        if not emitter_bin.is_file():
+            subprocess.run(["lake", "build", "trjitt-emit-direct-rdna2"], check=True)
+        subprocess.run([str(emitter_bin), str(work)], check=True)
+    manifest = json.loads(manifest_path.read_text())
     lane_counts = [int(x) for x in args.lanes.split(",") if x.strip()]
 
     runner = build_runner(work)
@@ -681,7 +690,7 @@ def main() -> int:
         splice_info = splice_rdna2_words(tmpl_cache, spliced_cache, words, vgprs=64)
 
         runs = []
-        # Remove PATH access to glslc during contract execution to prove zero glslc dependence
+        # Reuse the carrier SPIR-V with this contract’s private RADV cache.
         run_env = dict(
             os.environ,
             MESA_DISK_CACHE_MULTI_FILE="1",

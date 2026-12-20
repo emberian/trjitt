@@ -224,3 +224,50 @@ The script runs fresh 262,144-lane captures with
 the logs, extracted dwords, LLVM output and checker rendering in the output
 directory. Use `--saved` to repeat the checks on those logs. For the 64-lane
 variant pass `--width 64` and LLVM's corresponding `--mattr` option.
+
+## Direct Wave64 compilation to gfx1031
+
+The Lean emitter compiles four small, acyclic sBPF v3 programs directly to
+gfx1031. A single GLSL carrier supplies the Vulkan pipeline layout and
+Wave64 launch configuration. Each program gets a private copy of the RADV
+cache entry with its code replaced by the Lean output. This depends on
+the Mesa cache format and the carrier ABI.
+
+For each program, the emitter checks decode, re-encoding and wait counters.
+LLVM 19 independently disassembles the binary and reproduces its bytes.
+`compileSbpfToRdna2_sound` relates successful compilation to `Sbpf.runFuel`
+for completed schedules in the asynchronous multi-wave model, assuming a
+valid layout and descriptor table. The `Rdna2Certify` dump checker covers
+a separate guard fixture with a different ABI.
+
+The hardware check cycles through 512 oracle cases per program. On the
+warm-up and final dispatch it compares every lane's 64 input bytes after
+execution, r0, remaining CU and exit code. The syscall case includes
+successful exits, exhausted budgets, access violations and syscall aborts.
+
+All eight runs on the RX 6750 XT (Mesa RADV 24.2.8) matched, for
+**2,621,440 lane comparisons** including both checked dispatches. LLVM 19
+reproduced all 985 instructions. Times are medians of 11 runs after one
+warm-up (host load averages 1.59, 3.27, 2.94). Kernel times come from
+Vulkan timestamps. Wall time spans queue submission through readback.
+The throughput column counts guest compute units per second in billions
+using the larger dispatch and kernel time alone.
+
+| Program | sBPF slots | gfx1031 instructions | 65,536 lanes (µs) | 262,144 lanes (µs) | 262,144 wall (ms) | GCU/s |
+|---|---:|---:|---:|---:|---:|---:|
+| `guard_branch` | 11 | 131 | 43.32 | 157.88 | 7.266 | 7.48 |
+| `escrow_settlement` | 30 | 281 | 124.88 | 293.76 | 8.512 | 15.55 |
+| `amm_quote_diamond` | 23 | 404 | 67.84 | 266.24 | 10.032 | 16.23 |
+| `syscall_gate` | 17 | 169 | 45.80 | 176.80 | 9.630 | 14.94 |
+
+Reproduce from the repository root with LLVM 19, zstd, a C11 compiler,
+and the Vulkan SDK (including `glslc`) available.
+
+```sh
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json
+lake build trjitt-emit-direct-rdna2
+python3 gpu/run_direct_rdna2.py --mc llvm-mc-19 --lanes 65536,262144 --reps 11
+```
+
+The runner writes its manifest, binaries, oracle cases, disassembly and
+`direct_rdna2_results.json` under `.lake/gpu-direct` by default.

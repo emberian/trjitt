@@ -1032,7 +1032,7 @@ theorem setSgprBatch_props (r : ArchRegs) (dst : Nat) (vals : List UInt32) :
     simp only [List.foldl_cons]
     rw [h5 k hk]
     simp only [setSgpr, beq_iff_eq]
-    rw [if_neg (hk j hj)]
+    rw [ite_eq_right (hk j hj)]
 
 theorem setVgprBatch_props (r : ArchRegs) (dst : Nat) (ex : Lane → Bool)
     (vals : List (Lane → UInt32)) :
@@ -1061,7 +1061,7 @@ theorem setVgprBatch_props (r : ArchRegs) (dst : Nat) (ex : Lane → Bool)
     rw [h5 k hk]
     funext i
     simp only [setVgprMasked, beq_iff_eq]
-    rw [if_neg (hk j hj)]
+    rw [ite_eq_right (hk j hj)]
 
 /-- Commutativity of two SGPR batch writes with disjoint destination ranges. -/
 theorem setSgprBatch_comm (r : ArchRegs) (d1 : Nat) (v1 : List UInt32) (d2 : Nat) (v2 : List UInt32)
@@ -2591,7 +2591,7 @@ theorem asyncIssueInst_inv (vram : Vram) {p p' : Pending} {a : AsyncWaveState} {
             have hmo : base + j ∈ span base 4 := mem_span_offset base 4 j hj
             have hm : base + j ∈ (Inst.buffer st n dst addr base soff off).touches := by
               unfold Inst.touches
-              exact List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hmo))
+              exact List.mem_append_right _ hmo
             exact hsg (base + j) (hnoTouch (base + j) hm).2
           have hdescEq : decodeVSharp ((flushArchRegs a).sgpr base) ((flushArchRegs a).sgpr (base + 1))
               ((flushArchRegs a).sgpr (base + 2)) ((flushArchRegs a).sgpr (base + 3)) =
@@ -2647,11 +2647,16 @@ theorem asyncIssueInst_inv (vram : Vram) {p p' : Pending} {a : AsyncWaveState} {
                   n dst addr (readSrc32 a.regs soff ⟨0, by decide⟩) off with
               | error msg =>
                 simp only [hld, Option.some.injEq] at hasync
-                subst hasync
-                refine ⟨_, rfl, (AsyncSyncInv.mk (a := { a with regs := { a.regs with err := some msg } })
-                  ?_ hinv.lds_empty hinv.vm_nonempty hinv.smem_nonempty
-                  hinv.vm_covered hinv.smem_covered hinv.smem_disj hinv.vs_covered).mono hpLe⟩
-                simp [flushToSync, flushGl0Dirty, hdirtyEq, flushArchRegs_setErr]
+                have hinvErr : AsyncSyncInv { regs := span (256 + dst) n ++ p.regs }
+                    { a with regs := { a.regs with err := some msg } }
+                    { regs := { (flushArchRegs a) with err := some msg }, gl0Dirty := a.gl0Dirty, log := a.log } :=
+                  (AsyncSyncInv.mk (a := { a with regs := { a.regs with err := some msg } })
+                    (by rw [flushToSync, flushArchRegs_setErr, flushGl0Dirty, hvsEmpty]; rfl)
+                    hinv.lds_empty hinv.vm_nonempty hinv.smem_nonempty
+                    hinv.vm_covered hinv.smem_covered hinv.smem_disj hinv.vs_covered).mono hpLe
+                rw [← hasync]
+                refine ⟨_, rfl, ?_⟩
+                simpa [hvsEmpty] using hinvErr
               | ok pair =>
                 rcases pair with ⟨vals, rds⟩
                 simp only [hld, Option.some.injEq] at hasync
@@ -2659,7 +2664,7 @@ theorem asyncIssueInst_inv (vram : Vram) {p p' : Pending} {a : AsyncWaveState} {
                 have hvlen : vals.length = n := evalBufferLoad_length _ _ _ _ _ _ _ _ _ _ _ hld
                 refine ⟨_, rfl, ?_⟩
                 refine ⟨?_, hinv.lds_empty, ?_, hinv.smem_nonempty, ?_, ?_, hinv.smem_disj,
-                  fun hne => False.elim (hne (by simpa using hvsEmpty))⟩
+                  fun hne => False.elim (hne (by simp [hvsEmpty]))⟩
                 · simp only [flushToSync, flushGl0Dirty, hdirtyEq, hmask]
                   congr 1
                   unfold flushArchRegs
@@ -2674,7 +2679,7 @@ theorem asyncIssueInst_inv (vram : Vram) {p p' : Pending} {a : AsyncWaveState} {
                   | cons e rest ihe =>
                     intro r0
                     simp only [List.foldl_cons]
-                    rw [← setSgprBatch_setVgprBatch_comm, ihe]
+                    rw [setSgprBatch_setVgprBatch_comm, ihe]
                 · intro e he
                   rcases List.mem_append.mp he with h1 | h2
                   · exact hinv.vm_nonempty e h1
@@ -2718,7 +2723,7 @@ theorem asyncIssueInst_inv (vram : Vram) {p p' : Pending} {a : AsyncWaveState} {
                   intro idx hbound
                   have hvsrcEq : (flushArchRegs a).vgpr (dst + idx) = a.regs.vgpr (dst + idx) := by
                     have hm : 256 + (dst + idx) ∈ (Inst.buffer true n dst addr base soff off).touches := by
-                      simp only [Inst.touches, List.mem_append]; left
+                      simp only [Inst.touches, List.mem_append]; left; left
                       simpa [Nat.add_assoc] using mem_span_offset (256 + dst) n idx (by omega)
                     rw [hvg (dst + idx)]
                     simp only [hinv.lds_empty, List.flatMap_nil, List.append_nil]
@@ -2731,11 +2736,16 @@ theorem asyncIssueInst_inv (vram : Vram) {p p' : Pending} {a : AsyncWaveState} {
                   n dst addr (readSrc32 a.regs soff ⟨0, by decide⟩) off with
               | error msg =>
                 simp only [hst, Option.some.injEq] at hasync
-                subst hasync
-                refine ⟨_, rfl, (AsyncSyncInv.mk (a := { a with regs := { a.regs with err := some msg } })
-                  ?_ hinv.lds_empty hinv.vm_nonempty hinv.smem_nonempty
-                  hinv.vm_covered hinv.smem_covered hinv.smem_disj hinv.vs_covered).mono hpLe⟩
-                simp [flushToSync, flushGl0Dirty, hdirtyEq, flushArchRegs_setErr]
+                have hinvErr : AsyncSyncInv { regs := p.regs, stores := true }
+                    { a with regs := { a.regs with err := some msg } }
+                    { regs := { (flushArchRegs a) with err := some msg }, gl0Dirty := a.gl0Dirty, log := a.log } :=
+                  (AsyncSyncInv.mk (a := { a with regs := { a.regs with err := some msg } })
+                    (by rw [flushToSync, flushArchRegs_setErr, flushGl0Dirty, hvsEmpty]; rfl)
+                    hinv.lds_empty hinv.vm_nonempty hinv.smem_nonempty
+                    hinv.vm_covered hinv.smem_covered hinv.smem_disj hinv.vs_covered).mono hpLe
+                rw [← hasync]
+                refine ⟨_, rfl, ?_⟩
+                simpa [hvsEmpty] using hinvErr
               | ok wrs =>
                 simp only [hst, Option.some.injEq] at hasync
                 subst hasync
@@ -2744,11 +2754,16 @@ theorem asyncIssueInst_inv (vram : Vram) {p p' : Pending} {a : AsyncWaveState} {
                   hinv.vm_covered, hinv.smem_covered, hinv.smem_disj, fun _ => rfl⟩
                 simp [flushToSync, flushArchRegs, flushGl0Dirty, hvsEmpty]
           · simp only [hvalidEnc, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hasync ⊢
-            subst hasync
-            refine ⟨_, rfl, (AsyncSyncInv.mk (a := { a with regs := { a.regs with err := some "invalid MUBUF operand encoding" } })
-              ?_ hinv.lds_empty hinv.vm_nonempty hinv.smem_nonempty
-              hinv.vm_covered hinv.smem_covered hinv.smem_disj hinv.vs_covered).mono hpLe⟩
-            simp [flushToSync, flushGl0Dirty, hdirtyEq, flushArchRegs_setErr]
+            have hinvErr : AsyncSyncInv p'
+                { a with regs := { a.regs with err := some "invalid MUBUF operand encoding" } }
+                { regs := { (flushArchRegs a) with err := some "invalid MUBUF operand encoding" }, gl0Dirty := a.gl0Dirty, log := a.log } :=
+              (AsyncSyncInv.mk (a := { a with regs := { a.regs with err := some "invalid MUBUF operand encoding" } })
+                (by rw [flushToSync, flushArchRegs_setErr, flushGl0Dirty, hvsEmpty]; rfl)
+                hinv.lds_empty hinv.vm_nonempty hinv.smem_nonempty
+                hinv.vm_covered hinv.smem_covered hinv.smem_disj hinv.vs_covered).mono hpLe
+            rw [← hasync]
+            refine ⟨_, rfl, ?_⟩
+            simpa [hvsEmpty] using hinvErr
         · simp only [herrCase, ↓reduceIte, Option.some.injEq] at hasync ⊢
           subst hasync
           have hbaseInv : AsyncSyncInv p a { regs := flushArchRegs a, gl0Dirty := a.gl0Dirty, log := a.log } := by
@@ -2785,11 +2800,16 @@ theorem asyncIssueInst_inv (vram : Vram) {p p' : Pending} {a : AsyncWaveState} {
         simp only [herr, hdirtyEq]
         cases herrCase : a.regs.err.isSome
         · simp only [herrCase, Bool.false_eq_true, ↓reduceIte, evalInstCore, Option.some.injEq] at hasync ⊢
-          subst hasync
-          refine ⟨_, rfl, (AsyncSyncInv.mk (a := { a with regs := { a.regs with err := some "FLAT_GLBL disabled in V# raw-buffer compute profile" } })
-            ?_ hinv.lds_empty hinv.vm_nonempty hinv.smem_nonempty
-            hinv.vm_covered hinv.smem_covered hinv.smem_disj hinv.vs_covered).mono hpLe⟩
-          simp [flushToSync, flushGl0Dirty, hdirtyEq, flushArchRegs_setErr]
+          have hinvErr : AsyncSyncInv p'
+              { a with regs := { a.regs with err := some "FLAT_GLBL disabled in V# raw-buffer compute profile" } }
+              { regs := { (flushArchRegs a) with err := some "FLAT_GLBL disabled in V# raw-buffer compute profile" }, gl0Dirty := a.gl0Dirty, log := a.log } :=
+            (AsyncSyncInv.mk (a := { a with regs := { a.regs with err := some "FLAT_GLBL disabled in V# raw-buffer compute profile" } })
+              (by rw [flushToSync, flushArchRegs_setErr, flushGl0Dirty, hvsEmpty]; rfl)
+              hinv.lds_empty hinv.vm_nonempty hinv.smem_nonempty
+              hinv.vm_covered hinv.smem_covered hinv.smem_disj hinv.vs_covered).mono hpLe
+          rw [← hasync]
+          refine ⟨_, rfl, ?_⟩
+          simpa [hvsEmpty] using hinvErr
         · simp only [herrCase, ↓reduceIte, Option.some.injEq] at hasync ⊢
           subst hasync
           have hbaseInv : AsyncSyncInv p a { regs := flushArchRegs a, gl0Dirty := a.gl0Dirty, log := a.log } := by
@@ -2968,7 +2988,7 @@ theorem asyncWave_eq_syncWave_of_waitcnt (vram : Vram) (c : Code)
       finalAsync.log = syncOut.log) := by
   obtain ⟨p', ks', a', s', hok, hsafe', hinv', heval'⟩ :=
     runAsyncTrace_sim vram trace (stackSafe_of_checkWaitcnt hwait) (AsyncSyncInv.init initRegs) hrun
-  refine ⟨by intro haz h; rw [hok] at h; cases h, ?_⟩
+  refine ⟨(by intro haz h; rw [hok] at h; cases h), ?_⟩
   intro finalAsync hfin
   rw [hok] at hfin
   simp only [Except.ok.injEq, Prod.mk.injEq] at hfin
@@ -3592,9 +3612,46 @@ theorem concurrentDispatch_races_on_overlap (vram : Vram) :
     vsQueue := [⟨wrs⟩]
   }
   have hstore : evalInstCore vram [] (mkRegs ⟨0, by omega⟩) (.buffer true 1 2 0 0 4 0) = .vmemStore wrs := by
+    let desc0 : VSharpRawDesc := { baseAddr := 0x10000, stride := 0, numRecords := 64, oobSelect := OOB_SELECT_RAW }
+    have hdesc : decodeVSharp ((mkRegs ⟨0, by omega⟩).sgpr 0) ((mkRegs ⟨0, by omega⟩).sgpr 1)
+        ((mkRegs ⟨0, by omega⟩).sgpr 2) ((mkRegs ⟨0, by omega⟩).sgpr 3) = desc0 := by
+      dsimp only [mkRegs, desc, desc0]; decide
+    have hsoff0 : readSrc32 (mkRegs ⟨0, by omega⟩) 4 ⟨0, by decide⟩ = 0 := rfl
+    have hres0 : desc0.resolveRawDword 0 = .ok (some ((0x10000 : UInt64) >>> 2)) := by
+      unfold VSharpRawDesc.resolveRawDword
+      have hc1 : (!desc0.isValidRaw || ((0 : UInt64).toNat % 4 != 0)) = false := by dsimp [desc0]; decide
+      have hc2 : (0 : UInt64).toNat + 4 ≤ desc0.numRecords.toNat := by dsimp [desc0]; decide
+      simp [hc1, hc2, desc0]; decide
+    have hlanes : ∀ (ls : List Lane),
+        evalBufferStoreLanes desc0 ((mkRegs ⟨0, by omega⟩).mask 126)
+          ((mkRegs ⟨0, by omega⟩).vgpr 0) ((mkRegs ⟨0, by omega⟩).vgpr 2) 0 0 ls =
+          .ok (List.replicate ls.length ((0x10000 : UInt64) >>> 2, (0 : UInt32))) := by
+      intro ls
+      induction ls with
+      | nil => rfl
+      | cons l rest ih =>
+        unfold evalBufferStoreLanes
+        rw [ih]
+        have hex : ((mkRegs ⟨0, by omega⟩).mask 126 l) = true := rfl
+        have hv0 : ((mkRegs ⟨0, by omega⟩).vgpr 0 l) = 0 := rfl
+        have hv2 : ((mkRegs ⟨0, by omega⟩).vgpr 2 l) = 0 := rfl
+        simp only [bind, Except.bind, hex, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hv0, hv2]
+        change (match desc0.resolveRawDword 0 with
+          | Except.error msg => Except.error msg
+          | Except.ok none => Except.ok (List.replicate rest.length ((0x10000 : UInt64) >>> 2, (0 : UInt32)))
+          | Except.ok (some dwAddr) => Except.ok ((dwAddr, 0) :: List.replicate rest.length ((0x10000 : UInt64) >>> 2, (0 : UInt32)))) = _
+        rw [hres0]; rfl
+    have hev : evalBufferStore (mkRegs ⟨0, by omega⟩) desc0 1 2 0 0 0 = .ok wrs := by
+      unfold evalBufferStore evalBufferStore.loop
+      rw [hlanes (List.finRange 64)]
+      have hlen : (List.finRange 64).length = 64 := List.length_finRange
+      rw [hlen]
+      simp only [bind, Except.bind, evalBufferStore.loop, List.append_nil, wrs]
     dsimp only [evalInstCore]
+    have hcond : (decide (0 < 1) && decide (0 ≤ 100) && 0 % 4 == 0 && validScalarOp 4 &&
+        decide (2 + 1 ≤ 256) && decide (0 < 256)) = true := by decide
+    rw [hcond, hdesc, hsoff0, hev]
     simp only [↓reduceIte]
-    decide
   have hstep0 : asyncStepWave vram [collidingStoreCode] (AsyncWaveState.init (mkRegs ⟨0, by omega⟩)) (.step []) =
       some (.ok ([.next .waitStore .stop], aAfter)) := by
     dsimp only [collidingStoreCode, asyncStepWave, asyncIssueInst, AsyncWaveState.init,

@@ -319,14 +319,6 @@ def haltSite (prog : VerifiedProgram) (code : ExitCode) (vm : VmState) : String 
     | none => "?"
   s!" @pc={sitePc} depth={vm.frames.size} r10={hex (vm.getReg 10)} [{what}]"
 
-/-- Match the native benchmark's fixed rent and clock in ffi/trjitt_ffi.c.
-    The rent account stores 17 bytes. The typed getter adds seven bytes of padding. -/
-private def benchSyscalls (prog : VerifiedProgram) : SyscallHandler :=
-  let rent := ByteArray.mk #[0x98, 0x0d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x32]
-  let clock := ByteArray.mk #[1] ++ Sbpf.zeroByteArray 39
-  solanaBuiltinSyscallHandler { SyscallCfg.ofProgram prog with
-    sysvars := [(SYSVAR_RENT_ID, rent), (SYSVAR_CLOCK_ID, clock)] }
-
 /-- Execute one scenario on `Sbpf.runFuel`, optimized `packedSemantics.runFuel`, and (if available)
     the host native JIT for both unoptimized (`raw-jit`) and optimized (`opt-jit`) `PackedIr`. -/
 def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (optIr : PackedIrProg)
@@ -335,12 +327,12 @@ def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (
   let initVm := scenarioVm loaded prog sc.input cuLimit
   let roVaddr := initVm.mem.rodata.vaddr
   let fuel : Nat := cuLimit.toInt.toNat + 16
-  let (refRes, refNs) ← timed (fun _ => Trjitt.Sbpf.runFuel prog (benchSyscalls prog) fuel initVm)
+  let (refRes, refNs) ← timed (fun _ => Trjitt.Sbpf.runFuel prog (nativeBuiltinHandler prog) fuel initVm)
     fun r => match r with | .halt _ s => s.pc + 1 | .cont s => s.pc + 1
   let (refCode, refVm) ← match refRes with
     | .halt c s => pure (c, s)
     | .cont _ => throw <| IO.userError s!"{name}/{sc.label}: reference interpreter did not halt"
-  let (optCode, optVm) ← match packedSemantics.runFuel optIr (benchSyscalls prog) fuel initVm with
+  let (optCode, optVm) ← match packedSemantics.runFuel optIr (nativeBuiltinHandler prog) fuel initVm with
     | .halt c s => pure (c, s)
     | .cont _ => throw <| IO.userError s!"{name}/{sc.label}: optimized PackedIr interpreter did not halt"
   if optCode != refCode || optVm.cu != refVm.cu || (refCode == .ok && optVm.getReg 0 != refVm.getReg 0) ||

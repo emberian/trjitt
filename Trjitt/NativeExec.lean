@@ -1,3 +1,5 @@
+import Trjitt.SvmSyscalls
+
 /-!
 # W^X + I-Cache Coherent Native JIT Execution Bridge (`Trjitt.NativeExec`)
 
@@ -18,6 +20,15 @@ kernel-verified Lean JIT functions to execute natively in-process under strict W
 -/
 
 namespace Trjitt.NativeExec
+
+open Trjitt.Sbpf Trjitt.SvmSyscalls in
+/-- Reference handler for the fixed clock and rent provided by the native FFI.
+    The rent account stores 17 bytes. The typed getter adds seven bytes of padding. -/
+def nativeBuiltinHandler (prog : VerifiedProgram) : SyscallHandler :=
+  let rent := ByteArray.mk #[0x98, 0x0d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x32]
+  let clock := ByteArray.mk #[1] ++ Sbpf.zeroByteArray 39
+  solanaBuiltinSyscallHandler { SyscallCfg.ofProgram prog with
+    sysvars := [(SYSVAR_RENT_ID, rent), (SYSVAR_CLOCK_ID, clock)] }
 
 inductive HostArch where
   | arm64

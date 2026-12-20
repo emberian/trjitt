@@ -107,15 +107,39 @@ def wordsToLEBytes : List (BitVec 32) → List UInt8
       |>.push v.toUInt8
       |>.push (v >>> 8).toUInt8, pcOffs, fixups⟩
 
+/-- Append a word in one structural traversal during kernel reduction. Four
+successive array pushes otherwise unfold four nested list recursions per
+instruction when checking a concrete image. Compiled code keeps the four
+unboxed pushes via the equality below. -/
+noncomputable def appendWord (buf : ByteArray) (v : UInt32) : ByteArray :=
+  ⟨⟨List.rec (motive := fun _ => List UInt8) (u32LEBytes v)
+    (fun x _ acc => x :: acc) buf.data.toList⟩⟩
+
+@[inline] def pushWord (buf : ByteArray) (v : UInt32) : ByteArray :=
+  buf |>.push v.toUInt8 |>.push (v >>> 8).toUInt8
+      |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
+
+@[csimp] theorem appendWord_eq_pushWord : appendWord = pushWord := by
+  funext buf v
+  apply ByteArray.ext
+  apply Array.ext'
+  simp [appendWord, pushWord, u32LEBytes]
+  induction buf.data.toList with
+  | nil => rfl
+  | cons hd tl ih => exact congrArg (List.cons hd) ih
+
+#trjitt_verify_axioms appendWord_eq_pushWord
+
+@[simp] theorem size_appendWord (buf : ByteArray) (v : UInt32) :
+    (appendWord buf v).size = buf.size + 4 := by
+  simp [appendWord_eq_pushWord, pushWord, Nat.add_assoc]
+
+#trjitt_verify_axioms size_appendWord
+
 /-- Append a 32-bit little-endian integer onto `b.bytes`. -/
 @[inline] def emitU32LE (b : CodeBuf) (v : UInt32) : CodeBuf :=
   match b with
-  | ⟨bytes, pcOffs, fixups⟩ =>
-    ⟨bytes
-      |>.push v.toUInt8
-      |>.push (v >>> 8).toUInt8
-      |>.push (v >>> 16).toUInt8
-      |>.push (v >>> 24).toUInt8, pcOffs, fixups⟩
+  | ⟨bytes, pcOffs, fixups⟩ => ⟨appendWord bytes v, pcOffs, fixups⟩
 
 /-- Append a signed 32-bit little-endian integer onto `b.bytes`. -/
 @[inline] def emitI32LE (b : CodeBuf) (v : Int32) : CodeBuf :=
@@ -254,8 +278,9 @@ theorem isPrefix_emitU8 (b : CodeBuf) (v : UInt8) : IsPrefix b.bytes (b.emitU8 v
 theorem isPrefix_emitU16LE (b : CodeBuf) (v : UInt16) : IsPrefix b.bytes (b.emitU16LE v).bytes :=
   (isPrefix_push _ _).trans (isPrefix_push _ _)
 
-theorem isPrefix_emitU32LE (b : CodeBuf) (v : UInt32) : IsPrefix b.bytes (b.emitU32LE v).bytes :=
-  (((isPrefix_push _ _).trans (isPrefix_push _ _)).trans (isPrefix_push _ _)).trans (isPrefix_push _ _)
+theorem isPrefix_emitU32LE (b : CodeBuf) (v : UInt32) : IsPrefix b.bytes (b.emitU32LE v).bytes := by
+  rw [emitU32LE, appendWord_eq_pushWord]
+  exact (((isPrefix_push _ _).trans (isPrefix_push _ _)).trans (isPrefix_push _ _)).trans (isPrefix_push _ _)
 
 theorem isPrefix_emitI32LE (b : CodeBuf) (v : Int32) : IsPrefix b.bytes (b.emitI32LE v).bytes :=
   isPrefix_emitU32LE b v.toUInt32
@@ -332,8 +357,9 @@ theorem sliceAt_emitU16LE (b : CodeBuf) (v : UInt16) :
   sliceAt_pushBytes b.bytes (u16LEBytes v)
 
 theorem sliceAt_emitU32LE (b : CodeBuf) (v : UInt32) :
-    SliceAt (b.emitU32LE v).bytes b.bytes.size (u32LEBytes v) :=
-  sliceAt_pushBytes b.bytes (u32LEBytes v)
+    SliceAt (b.emitU32LE v).bytes b.bytes.size (u32LEBytes v) := by
+  rw [emitU32LE, appendWord_eq_pushWord]
+  exact sliceAt_pushBytes b.bytes (u32LEBytes v)
 
 theorem sliceAt_emitI32LE (b : CodeBuf) (v : Int32) :
     SliceAt (b.emitI32LE v).bytes b.bytes.size (i32LEBytes v) :=
@@ -349,7 +375,7 @@ theorem emitArm64Words_bytes_eq (b : CodeBuf) (ws : List (BitVec 32)) :
   | nil => rfl
   | cons w ws ih =>
     simp only [emitArm64Words, wordsToLEBytes]
-    rw [ih (b.emitArm64Word w), pushBytes_append]
+    rw [ih (b.emitArm64Word w), pushBytes_append, emitArm64Word, emitU32LE, appendWord_eq_pushWord]
     rfl
 
 theorem sliceAt_emitArm64Words (b : CodeBuf) (ws : List (BitVec 32)) :

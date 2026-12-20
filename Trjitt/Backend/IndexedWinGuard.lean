@@ -608,6 +608,7 @@ private theorem isPrefix_pushBytes_extract {finalBuf : ByteArray} {off : Nat} {s
 
 private theorem emitArm64Word_pushBytes (b : CodeBuf) (w : BitVec 32) :
     (b.emitArm64Word w).bytes = CodeBuf.pushBytes b.bytes (CodeBuf.u32LEBytes (UInt32.ofBitVec w)) := by
+  rw [CodeBuf.emitArm64Word, CodeBuf.emitU32LE, CodeBuf.appendWord_eq_pushWord]
   rfl
 
 /-- `emitMovImm64ToBuf` appends a `b`-independent byte list. -/

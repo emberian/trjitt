@@ -240,6 +240,7 @@ typedef struct CabiCodeObj {
     trjitt_fn_t fn;
     void       *map_base;
     size_t      map_len;
+    size_t      code_len;
     uint8_t    *rodata_buf;
     uint64_t    rodata_len;
     uint32_t    refcnt; /* manipulated exclusively via __atomic_* */
@@ -294,6 +295,7 @@ static CabiCodeObj *cabi_code_obj_create(
         return NULL;
     }
     obj->fn         = (trjitt_fn_t)mem;
+    obj->code_len   = len;
     obj->map_base   = mem;
     obj->map_len    = map_len;
     obj->rodata_buf = rodata_buf;
@@ -804,6 +806,10 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_program(
     return 0;
 }
 
+TRJITT_CABI_API uint64_t lean_svm_jit_program_code_len(const LeanSvmCompiledProgram *prog) {
+    return prog && prog->obj ? prog->obj->code_len : 0;
+}
+
 TRJITT_CABI_API int64_t lean_svm_jit_exec_program(
     const LeanSvmCompiledProgram *prog,
     LeanSvmJitContext *ctx
@@ -1208,6 +1214,24 @@ TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNa
     ctx->fault_kind  = TRJITT_FAULT_NONE;
     prog->fn(ctx);
     return (int64_t)ctx->exit_code;
+}
+
+TRJITT_CABI_API int64_t trjitt_host_exec_program(
+    const LeanSvmCompiledProgram *prog, TrjittNativeCtx *ctx
+) {
+    if (prog == NULL || prog->obj == NULL || ctx == NULL) return -1;
+    if (!trjitt_wx_ptr_below_la48(ctx, sizeof(*ctx))) return -10;
+    uint8_t *saved_ptr = ctx->rodata_ptr;
+    uint64_t saved_len = ctx->rodata_len, saved_addr = ctx->rodata_vaddr;
+    ctx->rodata_ptr = prog->obj->rodata_buf;
+    ctx->rodata_len = prog->obj->rodata_len;
+    ctx->rodata_vaddr = prog->rodata_vaddr;
+    const TrjittHostProgram view = { .fn = prog->obj->fn };
+    int64_t rc = trjitt_host_exec(&view, ctx);
+    ctx->rodata_ptr = saved_ptr;
+    ctx->rodata_len = saved_len;
+    ctx->rodata_vaddr = saved_addr;
+    return rc;
 }
 
 TRJITT_CABI_API void trjitt_host_free(TrjittHostProgram *prog) {

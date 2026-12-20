@@ -173,6 +173,12 @@ int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx);
  * semantics mode. */
 int64_t trjitt_host_exec_semantics(const TrjittHostProgram *prog, TrjittNativeCtx *ctx);
 
+/* Execute a handle from lean_svm_jit_compile_program with the full host ABI,
+ * including disjoint input regions. During execution the handle supplies the
+ * relocated read-only image. The caller's rodata fields are restored on return. */
+struct LeanSvmCompiledProgram;
+int64_t trjitt_host_exec_program(const struct LeanSvmCompiledProgram *prog, TrjittNativeCtx *ctx);
+
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);
 

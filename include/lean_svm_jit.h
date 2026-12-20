@@ -91,6 +91,8 @@ int64_t  lean_svm_jit_run_elf(const uint8_t *elf, uint64_t elf_len,
 /* Pre-compiled program handle C ABI (compile once, execute O(1) with zero hashing/locking) */
 int64_t  lean_svm_jit_compile_program(const uint8_t *elf, uint64_t elf_len,
                                       LeanSvmCompiledProgram **out_prog);
+/* Exact emitted bytes, excluding page padding and read-only ELF data. NULL returns 0. */
+uint64_t lean_svm_jit_program_code_len(const LeanSvmCompiledProgram *prog);
 int64_t  lean_svm_jit_exec_program(const LeanSvmCompiledProgram *prog,
                                    LeanSvmJitContext *ctx);
 void     lean_svm_jit_free_program(LeanSvmCompiledProgram *prog);

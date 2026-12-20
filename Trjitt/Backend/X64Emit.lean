@@ -1475,7 +1475,7 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 /-! ## 6. Pass 1: Full-Program `compileX64CodeBuf` -/
 
 /-- Build the complete Zen 5 Pass-1 `CodeBuf` and integer `targetOffs` table for `(ir, plan)`. -/
-def compileX64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
+def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array UInt32) × UInt32 :=
   let numSlots := ir.numSlots
   let targets := mkFixedTargets numSlots
   let numColdOoc := plan.coldOocDescs.size
@@ -1526,6 +1526,7 @@ def compileX64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt
       let oocTgt? := if oocRaw == 0xFFFFFFFF then none else some oocRaw
       s := emitX64Block ir plan s i blk nextStart? oocTgt?
     return s
+  let hotEnd := st.cb.bytes.size.toUInt32
   -- 2B. Emit compact out-of-line `ext_regions` miss stubs (`~32 B` cold, ZERO hot-block bloat!):
   --     Entry from `emitX64IndexedWinGuard`: `wReg` already holds `winStart`, sibling window & all
   --     guest GPRs intact! Checks `ext_regions_count`, calls `winExtLoad`/`winExtStore` (O(log R)),
@@ -1744,7 +1745,19 @@ def compileX64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt
             cb := cb.emitU32LE (0x40000000 ||| wOff)
         return cb
     else st
-  (st.cb, st.targetOffs)
+  -- No guest block starts at byte zero (the prologue). A cold stub can
+  -- still contain a fixup to a dead lexical successor after a terminator.
+  let offs := if plan.hasCallReg then st.targetOffs else Id.run do
+    let mut offs := st.targetOffs
+    let overrun := offs[targets.overrunStub.toNat]!
+    for pc in [:numSlots] do
+      if offs[pc]! == 0 then offs := offs.set! pc overrun
+    return offs
+  ((st.cb, offs), hotEnd)
+
+/-- Normal emission discards the section boundary used by the benchmark. -/
+def compileX64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
+  (compileX64Layout ir plan).1
 
 /-- Materialize the public PC map only for callers that request an artifact. -/
 def pcPrefix (n : Nat) (offs : Array UInt32) : Array UInt32 :=

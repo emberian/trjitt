@@ -180,7 +180,7 @@ private theorem buildMacroProtected_spec (p : PackedIrProg) :
       (BitSet.size_empty p.numSlots) hm
 
 /-- Every non-call / non-exit step of `stepOpView` reaches a `HasFlowEdge` successor PC. -/
-private theorem stepOpView_hasFlowEdge (p : PackedIrProg) (sys : SyscallHandler)
+theorem stepOpView_hasFlowEdge (p : PackedIrProg) (sys : SyscallHandler)
     (st st' : PackedIrState) (q : Nat) (hq : st.vm.pc = q)
     (hni : ∀ tgt, p.getSlot q ≠ .callImm tgt)
     (hns : ∀ h, p.getSlot q ≠ .callSyscall h)
@@ -1143,7 +1143,7 @@ private theorem stepOpView_ofInsn_cold_step (p : PackedIrProg) (sys : SyscallHan
       exact ⟨by simp [PackedIrState.clearWins], Or.inr (Or.inl ⟨hpos, rfl⟩)⟩
     · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
 
-private theorem stepOpView_nonCall_preserves_frames_and_cold (p : PackedIrProg) (sys : SyscallHandler)
+theorem stepOpView_nonCall_preserves_frames_and_cold (p : PackedIrProg) (sys : SyscallHandler)
     (op : IrOpView) {st st' : PackedIrState} (hcold : st.coldMidBlock = false)
     (hni : ∀ tgt, op ≠ .callImm tgt) (hns : ∀ h, op ≠ .callSyscall h)
     (hnr : ∀ r, op ≠ .callReg r) (hnx : op ≠ .exit) :

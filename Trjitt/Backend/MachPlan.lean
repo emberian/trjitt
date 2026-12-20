@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.OpMeta
+import Trjitt.Backend.Reach
 
 /-!
 # Target-Independent Machine Lowering Plan (`Trjitt.Backend.MachPlan`)
@@ -479,7 +480,7 @@ private theorem buildOneMachBlock_bounds (ir : PackedIrProg) (cfg : CfgSummary)
 
 /-- Structurally-recursive loop over `cfg`'s basic blocks enforcing `MachPlanWf.blocks_cov`
     directly by construction (zero `CfgWf` precondition needed!). -/
-private def buildMachBlocksLoop (ir : PackedIrProg) (cfg : CfgSummary) :
+private def buildMachBlocksLoop (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
     Nat → Nat → Array MachBlock → Array ColdOocBlockDesc → Array FaultDesc → UInt32 →
     Array MachBlock × Array ColdOocBlockDesc × Array FaultDesc × UInt32
   | 0, _, blks, oocs, faults, nextDeopt => (blks, oocs, faults, nextDeopt)
@@ -487,21 +488,21 @@ private def buildMachBlocksLoop (ir : PackedIrProg) (cfg : CfgSummary) :
     if i < cfg.blockStart.size && i < cfg.blockEnd.size then
       let s := cfg.blockStart[i]!
       let e := cfg.blockEnd[i]!
-      if s.toNat < e.toNat && e.toNat ≤ ir.numSlots && ir.isLeader s.toNat then
+      if s.toNat < e.toNat && e.toNat ≤ ir.numSlots && ir.isLeader s.toNat && Reach.keep live s.toNat then
         let bid := blks.size.toUInt32
         let (blk, oocs', faults', nextDeopt') :=
           buildOneMachBlock ir cfg i bid s e oocs faults nextDeopt
-        buildMachBlocksLoop ir cfg rem (i + 1) (blks.push blk) oocs' faults' nextDeopt'
+        buildMachBlocksLoop ir cfg live rem (i + 1) (blks.push blk) oocs' faults' nextDeopt'
       else
-        buildMachBlocksLoop ir cfg rem (i + 1) blks oocs faults nextDeopt
+        buildMachBlocksLoop ir cfg live rem (i + 1) blks oocs faults nextDeopt
     else
       (blks, oocs, faults, nextDeopt)
 
-private theorem buildMachBlocksLoop_cov (ir : PackedIrProg) (cfg : CfgSummary) :
+private theorem buildMachBlocksLoop_cov (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
     ∀ rem i blks oocs faults nextDeopt,
       (∀ b ∈ blks.toList,
         b.startPc.toNat < b.endPc.toNat ∧ b.endPc.toNat ≤ ir.numSlots ∧ ir.isLeader b.startPc.toNat = true) →
-      ∀ b ∈ (buildMachBlocksLoop ir cfg rem i blks oocs faults nextDeopt).1.toList,
+      ∀ b ∈ (buildMachBlocksLoop ir cfg live rem i blks oocs faults nextDeopt).1.toList,
         b.startPc.toNat < b.endPc.toNat ∧ b.endPc.toNat ≤ ir.numSlots ∧ ir.isLeader b.startPc.toNat = true
   | 0, _, blks, _, _, _, hblks => hblks
   | rem + 1, i, blks, oocs, faults, nextDeopt, hblks => by
@@ -511,15 +512,61 @@ private theorem buildMachBlocksLoop_cov (ir : PackedIrProg) (cfg : CfgSummary) :
       split
       · rename_i hcov
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hcov
-        obtain ⟨⟨hlt, hle⟩, hlead⟩ := hcov
-        apply buildMachBlocksLoop_cov ir cfg rem (i + 1)
+        obtain ⟨⟨⟨hlt, hle⟩, hlead⟩, _⟩ := hcov
+        apply buildMachBlocksLoop_cov ir cfg live rem (i + 1)
         intro b hb
         rw [Array.toList_push, List.mem_append, List.mem_singleton] at hb
         rcases hb with hmem | rfl
         · exact hblks b hmem
         · exact ⟨hlt, hle, hlead⟩
-      · exact buildMachBlocksLoop_cov ir cfg rem (i + 1) blks oocs faults nextDeopt hblks
+      · exact buildMachBlocksLoop_cov ir cfg live rem (i + 1) blks oocs faults nextDeopt hblks
     · exact hblks
+
+private theorem buildMachBlocksLoop_keeps (ir : PackedIrProg) (cfg : CfgSummary)
+    (live : Option BitSet) (pc : Nat) (hkeep : Reach.keep live pc = true)
+    (hlead : ir.isLeader pc = true) (k : Nat)
+    (hs : cfg.blockStart[k]!.toNat = pc) (he : pc < cfg.blockEnd[k]!.toNat)
+    (hb : cfg.blockEnd[k]!.toNat ≤ ir.numSlots)
+    (hk : k < min cfg.blockStart.size cfg.blockEnd.size) :
+    ∀ (rem i : Nat) (blks : Array MachBlock) oocs faults nextDeopt, k < i + rem →
+      (i ≤ k ∨ ∃ b ∈ blks.toList, b.startPc.toNat = pc) →
+      ∃ b ∈ (buildMachBlocksLoop ir cfg live rem i blks oocs faults nextDeopt).1.toList,
+        b.startPc.toNat = pc := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro i blks oocs faults nextDeopt h hi
+    exact hi.resolve_left (by omega)
+  | succ rem ih =>
+    intro i blks oocs faults nextDeopt h hi
+    unfold buildMachBlocksLoop
+    split
+    · dsimp only
+      split
+      · apply ih _ _ _ _ _ (by omega)
+        rcases hi with hi | ⟨b, hmem, hpc⟩
+        · by_cases hi' : i = k
+          · subst i
+            right
+            rw [Array.toList_push]
+            exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _), hs⟩
+          · exact Or.inl (by omega)
+        · exact Or.inr ⟨b, by simp [hmem], hpc⟩
+      · apply ih _ _ _ _ _ (by omega)
+        rcases hi with hi | hmem
+        · left
+          by_cases hieq : i = k
+          · subst i
+            rename_i hf
+            simp [hs, he, hb, hlead, hkeep] at hf
+          · omega
+        · exact Or.inr hmem
+    · rename_i hf
+      refine hi.resolve_left (fun hle => hf ?_)
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      have hi := Nat.lt_of_le_of_lt hle hk
+      exact ⟨Nat.lt_of_lt_of_le hi (Nat.min_le_left _ _),
+        Nat.lt_of_lt_of_le hi (Nat.min_le_right _ _)⟩
 
 private def emptySlot (ir : PackedIrProg) (pc : Nat) := ir.getSlot pc == .empty
 
@@ -572,12 +619,12 @@ private def buildCallxTable (ir : PackedIrProg) (blocks : Array MachBlock) :
 def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
   let nCand := min cfg.blockStart.size cfg.blockEnd.size
   let (blocks, coldOocDescs, faultDescs, _) :=
-    buildMachBlocksLoop ir cfg nCand 0 #[] #[] #[] 0
+    buildMachBlocksLoop ir cfg (Reach.mask ir cfg) nCand 0 #[] #[] #[] 0
   let entryBlockId : UInt32 := Id.run do
     for bi in [0 : blocks.size] do
       if blocks[bi]!.startPc.toNat == ir.entryPc then
         return bi.toUInt32
-    return 0
+    return blocks.size.toUInt32
   let callxTable := if cfg.hasCallReg then buildCallxTable ir blocks else #[]
   { version          := ir.version
     cfg              := ir.cfg
@@ -591,6 +638,20 @@ def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
     coldOocDescs     := coldOocDescs
     faultDescs       := faultDescs
     callxTable       := callxTable }
+
+/-- Every well-bounded candidate leader selected by the reachability mask
+    has an actual emitted block. IDs are allocated only after selection. -/
+theorem buildMachPlan_keeps (ir : PackedIrProg) (cfg : CfgSummary) (pc : Nat)
+    (hkeep : Reach.keep (Reach.mask ir cfg) pc = true) (hlead : ir.isLeader pc = true)
+    (k : Nat) (hk : k < min cfg.blockStart.size cfg.blockEnd.size)
+    (hs : cfg.blockStart[k]!.toNat = pc) (he : pc < cfg.blockEnd[k]!.toNat)
+    (hb : cfg.blockEnd[k]!.toNat ≤ ir.numSlots) :
+    ∃ b ∈ (buildMachPlan ir cfg).blocks.toList, b.startPc.toNat = pc :=
+  buildMachBlocksLoop_keeps ir cfg _ pc hkeep hlead k hs he hb hk
+    (min cfg.blockStart.size cfg.blockEnd.size) 0 #[] #[] #[] 0
+    (by omega) (Or.inl (Nat.zero_le _))
+
+#trjitt_verify_axioms buildMachPlan_keeps
 
 theorem buildMachPlan_no_callx (ir : PackedIrProg) (cfg : CfgSummary)
     (h : cfg.hasCallReg = false) : (buildMachPlan ir cfg).callxTable = #[] := by
@@ -611,7 +672,7 @@ theorem buildMachPlan_wf (ir : PackedIrProg) (cfg : CfgSummary)
     numSlots_eq := by
       simp [buildMachPlan, Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hsize]
     blocks_cov  :=
-      buildMachBlocksLoop_cov ir cfg (min cfg.blockStart.size cfg.blockEnd.size) 0 #[] #[] #[] 0
+      buildMachBlocksLoop_cov ir cfg (Reach.mask ir cfg) (min cfg.blockStart.size cfg.blockEnd.size) 0 #[] #[] #[] 0
         (fun _ h => by simp at h) }
 
 #trjitt_verify_axioms machOpStride_pos

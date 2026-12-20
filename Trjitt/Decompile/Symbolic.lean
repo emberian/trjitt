@@ -120,18 +120,36 @@ def branch (x : Symbolic p sys origin b rs) : Except String (Symbolic p sys orig
       exact ⟨x.data, x.regs⟩)
   | _ => .error "expected conditional jump"
 
+/-- Stack lookup precedes input lookup. With frame gaps enabled, a miss
+must also clear the guard fault before the input mapping is reachable. -/
+def missesStack (cfg : AgaveConfig) (stack : MemRegion) (a : UInt64) : Bool :=
+  if cfg.enableStackFrameGaps then
+    (stack.offsetOfGapped cfg.stackFrameSize a 8).isNone && !stack.isStackGapFault cfg a 8
+  else (stack.offsetOf a 8).isNone
+
+theorem store_input {cfg : AgaveConfig} {m : GuestMem} {a : UInt64} {pos : Nat}
+    (hs : missesStack cfg m.stack a) (hi : m.input.offsetOf a 8 = some pos)
+    (hw : m.input.writable = true) (v : UInt64) :
+    m.storeWithCfg cfg .b8 a v =
+      some { m with input := { m.input with data := write64 m.input.data pos v } } := by
+  cases hg : cfg.enableStackFrameGaps <;>
+    simp [missesStack, hg] at hs
+  · simp [GuestMem.storeWithCfg, hg, GuestMem.store, MemWidth.bytes, hs, hi, hw, write64]
+  · simp [GuestMem.storeWithCfg, hg, MemWidth.bytes, hs.1, hs.2, hi, hw, write64]
+
+#trjitt_verify_axioms store_input
+
 def write (x : Symbolic p sys origin b rs) (d r : Reg) (off : Int16) (pos : Nat) :
     Except String (Symbolic p sys origin (write64 b pos rs[r.toNat]!) rs) :=
   let s := x.cursor.vm
   let a := s.getReg d + (Int64.ofInt off.toInt).toUInt64
-  if h : p.cfg.enableStackFrameGaps = false ∧ s.mem.stack.offsetOf a 8 = none ∧
+  if h : missesStack p.cfg s.mem.stack a ∧
       s.mem.input.offsetOf a 8 = some pos ∧ s.mem.input.writable = true then
     x.applyRule (.stx .b8 d r off) _ _ (by
       intro t he
-      obtain ⟨hc, hs, hi, hw⟩ := h
+      obtain ⟨hs, hi, hw⟩ := h
       dsimp only [s, a, VmState.getReg] at hs hi hw
-      simp only [fetched, VmState.getReg, GuestMem.storeWithCfg, hc, Bool.not_false, ↓reduceIte,
-        GuestMem.store, MemWidth.bytes, hs, hi, hw] at he
+      simp only [fetched, VmState.getReg, store_input hs hi hw] at he
       split at he; · cases he
       split at he; · cases he
       cases he

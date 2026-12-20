@@ -199,11 +199,230 @@ theorem walk_wp {inside : Nat → Bool} {text : ByteArray} {p : VerifiedProgram}
       exact (block_sound (Chart.found hc he) h).toWP (fun _ ht => ih ht)
 
 #trjitt_verify_axioms certify
+#trjitt_verify_axioms Row.fetch
+#trjitt_verify_axioms branch_result
+#trjitt_verify_axioms transition_sound
+#trjitt_verify_axioms Chart.checked
+#trjitt_verify_axioms Chart.found
 #trjitt_verify_axioms Row.instruction
 #trjitt_verify_axioms block_sound
 #trjitt_verify_axioms walk_wp
 
+open Summary
+
+/-- A single bank shared by all call sites, indexed by the decoded target.
+A missing entry is an unsolved obligation, including in truncated charts. -/
+abbrev Bank (p : VerifiedProgram) (sys : SyscallHandler) :=
+  (pc : Nat) → Option { S : Summary p sys // S.entry = pc }
+
+variable {p : VerifiedProgram} {sys : SyscallHandler} {text : ByteArray}
+
+abbrev Cont := Nat → VmState → Prop
+
+def invoke (S : Summary p sys) (K : Cont) (n : Nat) (s : VmState) : Prop :=
+  CallOk p s S.entry ∧ S.pre (enterCall p s S.entry) ∧ Budget s (S.bound + 1) ∧
+  ∀ m t, m ≤ S.bound + 1 → CallerFramePreserved s t →
+    t.cu = s.cu - Int64.ofInt m → S.post (enterCall p s S.entry) t → K (n+m) t
+
+def Bank.install (B : Bank p sys) {pc : Nat} (proc : { S : Summary p sys // S.entry = pc }) :
+    Bank p sys :=
+  fun target => if h : pc = target then some ⟨proc.val,proc.property.trans h⟩ else B target
+
+def Bank.call (B : Bank p sys) (pc : Nat) (K : Cont) (n : Nat) (s : VmState) : Prop :=
+  match B pc with
+  | some S => invoke S.val K n s
+  | none => False
+
+theorem Bank.reaches {B : Bank p sys} {pc n : Nat} {s : VmState} {K : Cont}
+    (fetch : Fetch p s.pc (.callImm pc)) (h : B.call pc K n s) :
+    ∃ m t, Reaches p sys s m t ∧ K (n+m) t := by
+  unfold Bank.call at h
+  cases hb : B pc with
+  | none => rw [hb] at h; exact False.elim h
+  | some S =>
+    rw [hb] at h
+    obtain ⟨ok, hpre, hbud, post⟩ := h
+    have hf : Fetch p s.pc (.callImm S.val.entry) := by rw [S.property]; exact fetch
+    obtain ⟨m,t,le,hr,fr,ret,r6,r7,r8,r9,r10,cu,hp⟩ := S.val.call hf ok hpre hbud
+    exact ⟨m,t,hr,post m t le ⟨fr,ret,r6,r7,r8,r9,r10⟩ cu hp⟩
+
+#trjitt_verify_axioms Bank.reaches
+
+def direct : Option Insn → Option Nat
+  | some (.callImm pc) => some pc
+  | _ => none
+
+def chunk (B : Bank p sys) (K : Cont) (Φ : Post) : Block → Cont
+  | [], n, s => K n s
+  | r :: rs, n, s =>
+    s.pc = r.pc ∧
+    match direct r.op with
+    | some f => B.call f (chunk B K Φ rs) n s
+    | none => transition p sys r.op (chunk B K Φ rs (n+1)) Φ s
+
+/-- An interpreter for the continuation. Both total WP and the returning
+procedure judgment are closed under prepending a certified run. -/
+structure Closed (p : VerifiedProgram) (sys : SyscallHandler) (Φ : Post) (D : Cont) : Prop where
+  cont : ∀ {s t n m}, Reaches p sys s m t → D (n+m) t → D n s
+  halt : ∀ {s t c n}, stepInsn p sys s = .halt c t → Φ c t → D n s
+
+theorem chunk_sound {rs : Block} {K D : Cont} {Φ : Post} {B : Bank p sys}
+    (good : rs.all (Row.check text p)) (cl : Closed p sys Φ D)
+    (k : ∀ n t, K n t → D n t) {n s} (h : chunk B K Φ rs n s) : D n s := by
+  induction rs generalizing n s with
+  | nil => exact k n s h
+  | cons r rs ih =>
+    rw [List.all_cons, Bool.and_eq_true] at good
+    obtain ⟨hp, h⟩ := h
+    obtain ⟨hlt, he⟩ := Row.fetch good.1
+    rw [← hp] at hlt he
+    cases hd : direct r.op with
+    | none =>
+      rw [hd] at h
+      have hi := transition_sound hlt he h
+      cases hs : stepInsn p sys s with
+      | halt c t => rw [hs] at hi; exact cl.halt hs hi
+      | cont t =>
+        rw [hs] at hi
+        exact cl.cont (Reaches.cons hs (.refl t)) (ih good.2 hi)
+    | some f =>
+      rw [hd] at h
+      have hf : r.op = some (.callImm f) := by
+        unfold direct at hd
+        split at hd <;> simp_all only [Option.some.injEq, reduceCtorEq]
+      have fetch : Fetch p s.pc (.callImm f) := ⟨hlt, he.trans hf⟩
+      obtain ⟨m,t,hr,hk⟩ := Bank.reaches (B := B) (K := chunk B K Φ rs) (n := n) fetch h
+      exact cl.cont hr (ih good.2 hk)
+
+structure Region where
+  members : List Nat
+  headers : List Nat
+
+/-- Cross at most the acyclic interior between cut points. An attempted
+overrun fails. No bound on the number of returns to the cut points. -/
+def visit (g : Chart) (B : Bank p sys) (reg : Region) (K : Cont) (Φ : Post) :
+    Nat → Cont
+  | 0, _, _ => False
+  | depth+1, n, s => match g.find s.pc with
+    | none => False
+    | some rs => chunk B (fun m t =>
+        if reg.headers.contains t.pc || !reg.members.contains t.pc ||
+            rs.getLast?.any (fun r => r.op == some .exit) then K m t
+        else visit g B reg K Φ depth m t) Φ rs n s
+
+theorem visit_sound {g : Chart} {reg : Region} {D K : Cont} {Φ : Post} {B : Bank p sys}
+    (good : g.valid text p) (cl : Closed p sys Φ D) (k : ∀ n t, K n t → D n t)
+    {d n s} (h : visit g B reg K Φ d n s) : D n s := by
+  induction d generalizing n s with
+  | zero => exact False.elim h
+  | succ d ih =>
+    rw [visit] at h
+    cases he : g.find s.pc with
+    | none => rw [he] at h; exact False.elim h
+    | some rs =>
+      rw [he] at h
+      refine chunk_sound (Chart.found good he) cl ?_ h
+      intro m t ht
+      split at ht
+      · exact k m t ht
+      · exact ih ht
+
+def cycle (g : Chart) (B : Bank p sys) (reg : Region) (Φ : Post)
+    (Inv : VmState → Prop) (rank : VmState → Nat := fun s => s.cu.toInt.toNat) :=
+  ∀ s, s.pc ∈ reg.headers → Inv s →
+    visit g B reg (fun _ t => if t.pc ∈ reg.headers then rank t < rank s ∧ Inv t
+      else WP p sys Φ t) Φ reg.members.length 0 s
+
+theorem cycle_wp {g : Chart} {reg : Region} {B : Bank p sys} {Φ : Post}
+    {Inv : VmState → Prop} {rank : VmState → Nat}
+    (good : g.valid text p) (body : cycle g B reg Φ Inv rank) :
+    ∀ s, s.pc ∈ reg.headers → Inv s → WP p sys Φ s := by
+  have cl : Closed p sys Φ (fun _ t => WP p sys Φ t) :=
+    ⟨fun h k => WP.bind_reaches h k, fun h k => WP.step_halt h k⟩
+  intro s
+  induction s using (measure rank).wf.induction with
+  | h s ih =>
+    intro hs hi
+    refine visit_sound good cl ?_ (body s hs hi)
+    intro _ t ht
+    split at ht
+    · rename_i hmem
+      exact ih t ht.1 hmem ht.2
+    · exact ht
+
+/-- Executable counterpart. Resume after any number of block visits.
+A nested frame stays inside until the helper has returned. -/
+def Region.segment (reg : Region) (g : Chart) (p : VerifiedProgram) : Segment p :=
+  Segment.loop (fun s t => (g.find t.pc).isSome &&
+      ((t.frames.size == s.frames.size && reg.members.contains t.pc) ||
+        t.frames.size > s.frames.size))
+    (Segment.join fun pc =>
+      ((g.find pc).getD []).foldr (fun r seg => Segment.prepend r.pc seg) (.done p))
+
+/-- The executable component may be interrupted at any checkpoint.
+After resumption, its result satisfies the same unbounded proof, by
+the iteration equation used by Segment.loop. -/
+theorem Region.resume {reg : Region} {g : Chart} {s : VmState} {Φ : Post}
+    (h : WP p sys Φ s) :
+    ∃ k code out, Φ code out ∧ ∀ fuel, k ≤ fuel → ∀ stop,
+      ((reg.segment g p).run sys stop fuel s).resume p sys = .halt code out := by
+  obtain ⟨k,c,t,run,post⟩ := h.to_runFuel
+  exact ⟨k,c,t,post,fun fuel le stop => ((reg.segment g p).sound sys stop fuel s).trans (run fuel le)⟩
+
+#trjitt_verify_axioms Region.resume
+
+def Returns (s : VmState) (bound : Nat) (post : VmState → VmState → Prop) : Cont :=
+  fun n t => n ≤ bound ∧ Returned s t ∧ t.cu = s.cu - Int64.ofInt n ∧ post s t
+
+/-- Procedure invariants count instructions since entry. On a back edge
+the remaining allowance strictly decreases. Returning discharges the
+actual frame-pop and CU equations, even for indirect control flow. -/
+def Procedure (g : Chart) (B : Bank p sys) (reg : Region) (pc bound : Nat)
+    (P : VmState → Prop) (Q : VmState → VmState → Prop) (I : VmState → Cont) :=
+  ∀ s, s.pc = pc → 0 < s.frames.size → P s → Budget s bound →
+    I s 0 s ∧ ∀ n u, I s n u →
+    visit g B reg (fun m t => Returns s bound Q m t ∨
+      n < m ∧ m ≤ bound ∧ I s m t) (fun _ _ => False) reg.members.length n u
+
+def summarize {g : Chart} {B : Bank p sys} {reg : Region} {pc bound : Nat}
+    {P : VmState → Prop} {Q : VmState → VmState → Prop} {I : VmState → Cont}
+    (good : g.valid text p) (body : Procedure g B reg pc bound P Q I) : Summary p sys where
+  entry := pc
+  pre := P
+  post := Q
+  bound := bound
+  sound := by
+    intro s hpc hf hpre hb
+    obtain ⟨initial, step⟩ := body s hpc hf hpre hb
+    let D : Cont := fun n u => Runs p sys u (fun m t => Returns s bound Q (n+m) t)
+    have cl : Closed p sys (fun _ _ => False) D := by
+      constructor
+      · intro u t n m hr hd
+        obtain ⟨k, v, hk, hv⟩ := hd
+        exact ⟨m+k, v, hr.trans hk, by simpa only [Nat.add_assoc] using hv⟩
+      · intro _ _ _ _ _ h; contradiction
+    have go : ∀ n u, I s n u → D n u := by
+      intro n
+      induction n using (measure (fun n => bound - n)).wf.induction with
+      | h n ih =>
+        intro u hi
+        refine visit_sound good cl ?_ (step n u hi)
+        intro m t ht
+        rcases ht with ret | ⟨lt, le, inv⟩
+        · exact Runs.done (by simpa using ret)
+        · exact ih m (show bound - m < bound - n by omega) t inv
+    obtain ⟨m,t,hr,hret⟩ := go 0 s initial
+    rw [Nat.zero_add] at hret
+    exact ⟨m,t,hret.1,hr,hret.2⟩
+
+#trjitt_verify_axioms chunk_sound
+#trjitt_verify_axioms visit_sound
+#trjitt_verify_axioms cycle_wp
+#trjitt_verify_axioms Region.segment
+#trjitt_verify_axioms summarize
+
 structure Options where
+  whole : Bool := false
   start : Option Nat := none
   limit : Option Nat := none
   ns : String := "Lifted"
@@ -392,6 +611,93 @@ private def namespaceName (ns : String) : Except String String := do
       throw "invalid namespace (expected a dotted Lean identifier)"
   return ".".intercalate (parts.map fun x => "«" ++ x ++ "»")
 
+private def closures (nodes : Array Node) (start : Nat) : Array Region × Array (Nat × Region) := Id.run do
+  let vertices := nodes.map (·.pc)
+  let domain := Std.HashSet.ofList vertices.toList
+  let mut edgesAt : Std.HashMap Nat (List Nat) := {}
+  let mut entries := #[start]
+  let mut roots : Std.HashSet Nat := {start}
+  for node in nodes do
+    let call := node.rows.getLast?.bind fun r => direct r.op
+    let next := if call.isSome then node.edges.drop 1 else node.edges
+    edgesAt := edgesAt.insert node.pc (next.filter domain.contains)
+    if let some pc := call then
+      if domain.contains pc && !roots.contains pc then
+        roots := roots.insert pc
+        entries := entries.push pc
+  let adj := fun pc => edgesAt[pc]?.getD []
+  let mut incoming : Std.HashMap Nat (List Nat) := {}
+  for pc in vertices do
+    for t in adj pc do incoming := incoming.insert t (pc :: incoming[t]?.getD [])
+  let mut loops := #[]
+  let mut cuts : Std.HashSet Nat := {}
+  for part in Lean.SCC.scc vertices.toList adj do
+    let h :: rest := part | continue
+    if rest.isEmpty && !(adj h).contains h then continue
+    let dom := Std.HashSet.ofList part
+    let mut heads := part.filter fun pc =>
+      roots.contains pc || (incoming[pc]?.getD []).any fun pred => !dom.contains pred
+    if heads.isEmpty then heads := [h]
+    -- Remove the entries and repeat on the residual graph for nested cycles.
+    let mut remaining := part
+    let mut frontier := heads
+    for _ in [:part.length] do
+      for pc in frontier do cuts := cuts.insert pc
+      remaining := remaining.filter fun pc => !cuts.contains pc
+      let left := Std.HashSet.ofList remaining
+      let adj' := fun pc => (adj pc).filter left.contains
+      frontier := []
+      for sub in Lean.SCC.scc remaining adj' do
+        let x :: xs := sub | continue
+        if !xs.isEmpty || (adj' x).contains x then frontier := x :: frontier
+      if frontier.isEmpty then break
+      heads := heads ++ frontier
+    loops := loops.push (Region.mk part heads)
+  let mut procs := #[]
+  for pc in entries do
+    let mut seen : Std.HashSet Nat := {pc}
+    let mut q := #[pc]
+    for i in [:vertices.size] do
+      if i ≥ q.size then break
+      for dst in adj q[i]! do
+        unless seen.contains dst do
+          q := q.push dst
+          seen := seen.insert dst
+    procs := procs.push (pc, Region.mk q.toList (pc :: (q.toList.drop 1).filter cuts.contains))
+  return (loops, procs)
+
+private def emitWhole (nodes : Array Node) (start : Nat) : String × String := Id.run do
+  let (loops, procs) := closures nodes start
+  let mut str := "\nopen Trjitt.Decompile\n"
+  let args := " {elf : ByteArray} (c : ImageCert elf) {sys : SyscallHandler} (B : Bank c.prog sys)\n"
+  for reg in loops do
+    let name := s!"loop_{reg.headers.head!}"
+    str := str ++ s!"def {name} : Region := ⟨{reg.members}, {reg.headers}⟩\n" ++
+      s!"def {name}_run (p : VerifiedProgram) := {name}.segment graph p\n" ++
+      s!"#trjitt_verify_axioms {name}_run\n"
+    for pc in reg.headers do
+      str := str ++ s!"theorem loop_{pc}_wp" ++ args ++
+        "    (Φ : Post) (Inv : VmState → Prop) (s : VmState)\n" ++
+        "    (rank : VmState → Nat := fun u => u.cu.toInt.toNat)\n" ++
+        s!"    (body : cycle graph B {name} Φ Inv rank) (hp : s.pc = {pc}) (hi : Inv s) :\n" ++
+        "    WP c.prog sys Φ s := cycle_wp c.blocks body s (by rw [hp]; decide) hi\n" ++
+        s!"#trjitt_verify_axioms loop_{pc}_wp\n"
+  for (pc, reg) in procs do
+    let name := s!"proc_{pc}"
+    str := str ++ s!"def {name} : Region := ⟨{reg.members}, {reg.headers}⟩\n" ++
+      s!"def {name}_summary" ++ args ++
+      "    {bound : Nat} {P : VmState → Prop} {Q : VmState → VmState → Prop} {I : VmState → Cont}\n" ++
+      s!"    (body : Procedure graph B {name} {pc} bound P Q I) :\n" ++
+      "    { S : Summary c.prog sys // S.entry = " ++ s!"{pc}" ++ " } := ⟨summarize c.blocks body, rfl⟩\n" ++
+      s!"#trjitt_verify_axioms {name}_summary\n"
+  str := str ++ "theorem whole_wp" ++ args ++
+    "    (Φ : Post) (Inv : VmState → Prop) (s : VmState)\n" ++
+    "    (rank : VmState → Nat := fun u => u.cu.toInt.toNat)\n" ++
+    s!"    (body : cycle graph B proc_{start} Φ Inv rank) (hp : s.pc = {start}) (hi : Inv s) :\n" ++
+    "    WP c.prog sys Φ s := cycle_wp c.blocks body s (by rw [hp]; decide) hi\n" ++
+    "#trjitt_verify_axioms whole_wp\n"
+  return (str, s!", {loops.size} cyclic components, {procs.size} procedures")
+
 def emit (elf : ByteArray) (opts : Options) : Except String (String × String) := do
   let ns ← namespaceName opts.ns
   let image ← (parseElf elf).mapError fun e => s!"ELF relocation failed {repr e}"
@@ -412,8 +718,9 @@ def emit (elf : ByteArray) (opts : Options) : Except String (String × String) :
     rows := rows ++ s!"-- PC {n.pc}, static successors {n.edges}, cyclic {n.cyclic}, join {n.join}, call or exit {n.barrier}\n" ++
       s!"def rows_{n.pc} : Block := [\n  " ++ ",\n  ".intercalate (n.rows.map rowTerm) ++ "]\n\n"
   let parts := segments nodes
+  let (whole, stats) := if opts.whole then emitWhole nodes start else ("", "")
   let info := s!"{literal image.version} entry {start}, {a.size}/{count} static blocks, " ++
-    s!"{nins}/{total} instructions, {slots}/{p.numSlots} image slots, {parts.size} segments"
+    s!"{nins}/{total} instructions, {slots}/{p.numSlots} image slots, {parts.size} segments{stats}"
   let mut groups := ""
   for (pc, members) in parts do
     groups := groups ++ s!"def segment_{pc} (p : VerifiedProgram) (sys : SyscallHandler) (K : VmState → Prop) (Φ : Post) :=\n" ++
@@ -431,7 +738,7 @@ def emit (elf : ByteArray) (opts : Options) : Except String (String × String) :
     rows ++ s!"\ndef graph : Chart := {tree.term}\n\n" ++
     s!"abbrev ImageCert (elf : ByteArray) := Cert elf {literal image.version} {image.entryPc} graph\n" ++
     s!"def checkElf (elf : ByteArray) := certify elf {literal image.version} {image.entryPc} graph\n" ++
-    "#trjitt_verify_axioms checkElf\n\n" ++ tree.thms ++ groups ++
+    "#trjitt_verify_axioms checkElf\n\n" ++ tree.thms ++ groups ++ whole ++
     "def entry (p : VerifiedProgram) (sys : SyscallHandler) (K : VmState → Prop) (Φ : Post)\n" ++
     s!"    (visits : Nat) := block_{start} p sys (walk p sys graph K Φ (fun _ => true) visits) Φ\n\n" ++
     "theorem entry_wp {elf : ByteArray} (c : ImageCert elf) (sys : SyscallHandler)\n" ++
@@ -444,6 +751,7 @@ def emit (elf : ByteArray) (opts : Options) : Except String (String × String) :
 
 def parseOptions : List String → Options → Except String Options
   | [], o => .ok o
+  | "--whole" :: xs, o | "--loops" :: xs, o => parseOptions xs { o with whole := true }
   | "--entry" :: s :: xs, o => do
     let some pc := s.toNat? | throw "invalid --entry"
     parseOptions xs { o with start := some pc }

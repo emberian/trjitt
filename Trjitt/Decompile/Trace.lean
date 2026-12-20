@@ -6,7 +6,7 @@ import Trjitt.Decompile.Multi3
 import Trjitt.Decompile.Witness
 import Trjitt.Decompile.CheckedInput
 import Trjitt.Decompile.SymProbe
-import Trjitt.Decompile.Token2022Static
+import Trjitt.Decompile.Token2022Replay
 import Trjitt.MainnetInputs
 
 /-!
@@ -192,7 +192,7 @@ private def token2022StaticRegression (elf22 : ByteArray) : IO Unit := do
 /-- Run the public CLI and ask Lean to elaborate its actual output.
 Keep the generated modules for inspection. -/
 private def checkLift (file ns : String) (limit : Nat) (guards : List Nat)
-    (extra : Array String := #[]) : IO Unit := do
+    (extra : Array String := #[]) (claims : List String := []) : IO Unit := do
   let dest := s!"/tmp/trjitt_autolift_test_{ns}_{← IO.Process.getPID}.lean"
   let cmd := (← IO.appPath).toString
   let lifted ← IO.Process.output { cmd, args := #["--lift", file, "--max-blocks", toString limit,
@@ -201,6 +201,7 @@ private def checkLift (file ns : String) (limit : Nat) (guards : List Nat)
   -- Make an empty or branch-free proposal fail elaboration as well.
   IO.FS.withFile dest .append fun h => do
     h.putStrLn s!"#trjitt_verify_axioms {ns}.entry_wp"
+    for name in claims do h.putStrLn s!"#trjitt_verify_axioms {ns}.{name}"
     for pc in guards do h.putStrLn s!"#trjitt_verify_axioms {ns}.arms_{pc}"
   let checked ← IO.Process.output { cmd := "lake", args := #["env", "lean", "-DwarningAsError=true", dest] }
   unless checked.exitCode == 0 do throw (IO.userError (checked.stdout ++ checked.stderr))
@@ -251,6 +252,8 @@ private def checkStatic (elf b : ByteArray) : IO Unit := do
     let file := s!"/tmp/trjitt_autolift_test_{ns}_{← IO.Process.getPID}.so"
     IO.FS.writeBinFile file (writeElf ver text)
     checkLift file ns 3 [1] #["--entry", "1"]
+  checkLift "corpus/mainnet/spl_token_2022.so" "TokenScan" 155 [] #["--whole", "--entry", "3681"]
+    ["whole_wp", "loop_3681_wp", "proc_46586_summary"]
   checkLift "corpus/mainnet/lean_proof_market.so" "MarketLift" 16 [7, 16]
   checkLift "corpus/mainnet/spl_token.so" "TransferLift" 16 [226, 337]
 
@@ -276,6 +279,7 @@ def main (args : List String) : IO Unit := do
       let elf22 ← pinned "spl_token_2022.so"
       Token2022.replayLoops (← IO.ofExcept (Trjitt.Decompile.decompile elf22))
       token2022StaticRegression elf22
+      Token2022FullSpec.replay elf22
       let .ok _ := Multi3.certify elf22 | throw (IO.userError "__multi3 certificate rejected")
       IO.println s!"__multi3 summary covers {Multi3.callers.length} call sites"
     else IO.print proposal
@@ -283,4 +287,4 @@ def main (args : List String) : IO Unit := do
     IO.print (← emitPath (← pinned "spl_token.so") (transferCheckedInput .empty) "SplToken" "transferChecked")
   | ["--sym"] =>
     Sym.probeTransferChecked (← IO.ofExcept (Trjitt.Decompile.decompile (← pinned "spl_token_2022.so")))
-  | _ => throw (IO.userError "usage: trjitt-decompile [--lift ELF [--entry PC] [--max-blocks N] [--ns NAME] [--out FILE] | --check | --emit [ELF INPUT] | --emit-checked | --sym]")
+  | _ => throw (IO.userError "usage: trjitt-decompile [--lift ELF [--whole|--loops] [--entry PC] [--max-blocks N] [--ns NAME] [--out FILE] | --check | --emit [ELF INPUT] | --emit-checked | --sym]")

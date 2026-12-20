@@ -436,7 +436,7 @@ private def benchStages (name : String) (elf : ByteArray) : IO Unit := do
   IO.println <| String.intercalate "," ([name] ++ vals.map toString ++ [hex64 (fnv64 xc), hex64 (fnv64 ac)])
 
 /-- x64 layout in final bytes. Hot includes the prologue. Stubs include the
-    shared helpers. Pool includes the fault, OOC and deopt descriptor tables.
+    shared helpers. Pool includes fault descriptors and the cold replay data.
     Ask the relaxer to remap just three section boundaries, never all PCs. -/
 private structure Sections where
   hot : Nat

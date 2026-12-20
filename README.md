@@ -226,6 +226,8 @@ Tiering trades memory for safe concurrent publication. Until promotion, the hand
 
 The planner follows direct control flow from the entry, including call targets and return continuations. Any indirect call disables pruning. [ReachProofs](Trjitt/Backend/ReachProofs.lean) proves coverage of every leader visited in packed execution. The [end-to-end results](Trjitt/EndToEnd.lean) share the target simulation assumptions described above.
 
+For one-off replays, start with quick and count promotion time when comparing policies. On [slot 482,653,434](docs/mainnet-block-bench.md), 28 programs reached eight calls during the first replay. Only 15 of the 106 images had no indirect call. In both presets, pruning removed four blocks across two of those images. The `--breakdown` block counts use each preset’s own optimized leaders and conservatively include all blocks when dispatch is indirect.
+
 ## Build & Quickstart
 
 Requires Lean **`v4.37.0-rc2`** (`elan` selects `leanprover/lean4:v4.37.0-rc2` automatically via `lean-toolchain`):

@@ -30,6 +30,10 @@ extern "C" {
 /* Execution modes */
 #define LEAN_SVM_MODE_EAGER      0
 #define LEAN_SVM_MODE_ON_THE_FLY 1
+#define LEAN_SVM_MODE_FULL       LEAN_SVM_MODE_EAGER
+#define LEAN_SVM_MODE_QUICK      2
+#define LEAN_SVM_MODE_TIERED     3
+#define LEAN_SVM_TIER_THRESHOLD  8U
 
 /* Guest virtual address base constants */
 #define LEAN_SVM_MM_RODATA_START 0x100000000ULL
@@ -91,7 +95,14 @@ int64_t  lean_svm_jit_run_elf(const uint8_t *elf, uint64_t elf_len,
 /* Pre-compiled program handle C ABI (compile once, execute O(1) with zero hashing/locking) */
 int64_t  lean_svm_jit_compile_program(const uint8_t *elf, uint64_t elf_len,
                                       LeanSvmCompiledProgram **out_prog);
-/* Exact emitted bytes, excluding page padding and read-only ELF data. NULL returns 0. */
+/* Explicit mode takes priority. The original compile_program and legacy modes
+ * of exec_native/run_elf read TRJITT_OPT_PRESET=full (default), quick, tiered
+ * or auto (tiered). A tiered handle promotes synchronously on call eight.
+ * Concurrent executions may finish on quick. Join all users before freeing. */
+int64_t  lean_svm_jit_compile_program_with_mode(const uint8_t *elf, uint64_t elf_len,
+                                                uint32_t mode, LeanSvmCompiledProgram **out_prog);
+/* Active emitted bytes, excluding retained old code, padding and read-only ELF data.
+ * NULL returns 0. */
 uint64_t lean_svm_jit_program_code_len(const LeanSvmCompiledProgram *prog);
 int64_t  lean_svm_jit_exec_program(const LeanSvmCompiledProgram *prog,
                                    LeanSvmJitContext *ctx);

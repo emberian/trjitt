@@ -10,6 +10,7 @@ import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.FastFrontend
 import Trjitt.Ir.Passes
 import Trjitt.Backend.MachPlan
+import Trjitt.Backend.ReachProofs
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem
@@ -1620,10 +1621,102 @@ theorem nonvacuity_cic_vault_e2e_witness
 
 /-! ## 7. Direct Production C-ABI Entrypoint End-to-End Theorems (`CAbiExports` → `VerifiedTarget`) -/
 
-/-- **Direct Production C-ABI End-to-End Theorem (`CAbiExports.verifyAndCompilePacked`):**
-    Binds the exact production C-ABI compilation pipeline (`verifyAndCompilePacked`) directly
-    to `verifyProgramWithConfig`, `Sbpf.runFuel`, `cabiOptPass`, `buildMachPlan`, and ANY
-    `[VerifiedTarget Arch MState packedSemantics]` with ZERO frontend twin! -/
+/-- The plan that produced the returned bytes covers every leader reached
+    by the optimized program, whichever preset the host chose. -/
+theorem cabi_preset_covers_execution (preset : CAbiExports.OptPreset)
+    (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (archId : UInt32)
+    (bytes : ByteArray) (hslots : code.size / 8 + 1 < 2 ^ 32)
+    (hOk : CAbiExports.verifyAndCompilePackedWithPreset preset ver cfg code entryPc archId = .ok bytes) :
+    ∃ prog, verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
+      let ir := preset.pass.run (liftVerifiedProgramWithRaw prog code)
+      let plan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
+      bytes = CAbiExports.compilePackedForArchWithPreset preset archId ir plan ∧
+      ∀ sys, SyscallPcWf sys → ∀ st, Reach.Runs ir sys st → st.vm.pc < ir.numSlots →
+        ir.isLeader st.vm.pc = true →
+        ∃ b ∈ plan.blocks.toList, b.startPc.toNat = st.vm.pc := by
+  obtain ⟨prog, hp, _, _, hbytes, _⟩ :=
+    CAbiExports.verifyAndCompilePackedWithPreset_ok_preserves_sbpf preset ver cfg code entryPc archId bytes hslots hOk
+  refine ⟨prog, hp, hbytes, ?_⟩
+  intro sys hsys st run lt lead
+  apply Reach.runs_emitted _ hsys run lt lead
+  rw [preset.numSlots_eq]
+  change prog.numSlots < 2 ^ 32
+  rw [CAbiExports.verifyProgramWithConfig_numSlots_eq ver code entryPc cfg prog hp]
+  omega
+
+#trjitt_verify_axioms cabi_preset_covers_execution
+
+/-- The same conditional host simulation for any choice of policy. -/
+theorem cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound
+    (preset : CAbiExports.OptPreset)
+    {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
+    (arch : Arch)
+    (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (archId : UInt32)
+    (bytes : ByteArray)
+    (hslots : code.size / 8 + 1 < 2 ^ 32)
+    (hOk : CAbiExports.verifyAndCompilePackedWithPreset preset ver cfg code entryPc archId = .ok bytes) :
+    ∃ prog,
+      verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
+      let ir0 := liftVerifiedProgramWithRaw prog code
+      let irOpt := preset.pass.run ir0
+      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
+      bytes = CAbiExports.compilePackedForArchWithPreset preset archId irOpt plan ∧
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+        ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
+          (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
+          RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
+          Sbpf.runFuel prog sys fuel vm0 = .halt ec vmSbpf →
+          let spec := vt.compile_sim arch irOpt plan sys hwfOpt hplanWf hsys
+          spec.entryRel { vm := vm0 } ms0 →
+          (∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
+              1 ≤ k ∧
+              StepN (vt.hostMachine arch) k ms0 ms' ∧
+              spec.haltRel ec vmOpt ms' ∧
+              VmExitObsEq ec vmOpt vmSbpf) ∨
+          (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) := by
+  obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, _⟩ :=
+    CAbiExports.verifyAndCompilePackedWithPreset_ok_preserves_sbpf preset ver cfg code entryPc archId bytes hslots hOk
+  refine ⟨prog, hp, hbytes, hwfOpt, hplanWf, ?_⟩
+  intro sys hsys fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
+  exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
+    preset.pass preset.numSlots_eq arch
+    ver code entryPc cfg prog hp hslots sys hsys fuel vm0 ms0 hregs hpc0 hfr0 hsbpf hentryHost
+
+/-- Specialization to a target whose compiler emits the quick bytes. The host
+    simulation and its entry relation come from that target's VerifiedTarget instance. -/
+theorem cabi_verifyAndCompilePackedQuick_verifiedTarget_e2e_sound
+    {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
+    (arch : Arch)
+    (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (archId : UInt32)
+    (hbackend : ∀ ir plan, (vt.compile arch ir plan).code =
+      CAbiExports.compilePackedForArchWithPreset .quick archId ir plan)
+    (bytes : ByteArray)
+    (hslots : code.size / 8 + 1 < 2 ^ 32)
+    (hOk : CAbiExports.verifyAndCompilePackedQuick ver cfg code entryPc archId = .ok bytes) :
+    ∃ prog,
+      verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
+      let ir0 := liftVerifiedProgramWithRaw prog code
+      let irOpt := CAbiExports.OptPreset.quick.pass.run ir0
+      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
+      bytes = (vt.compile arch irOpt plan).code ∧
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+        ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
+          (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
+          RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
+          Sbpf.runFuel prog sys fuel vm0 = .halt ec vmSbpf →
+          let spec := vt.compile_sim arch irOpt plan sys hwfOpt hplanWf hsys
+          spec.entryRel { vm := vm0 } ms0 →
+          (∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
+              1 ≤ k ∧
+              StepN (vt.hostMachine arch) k ms0 ms' ∧
+              spec.haltRel ec vmOpt ms' ∧
+              VmExitObsEq ec vmOpt vmSbpf) ∨
+          (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) := by
+  obtain ⟨prog, hp, hbytes, hsim⟩ :=
+    cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound .quick arch
+      ver cfg code entryPc archId bytes hslots hOk
+  exact ⟨prog, hp, hbytes.trans (hbackend _ _).symm, hsim⟩
+
 theorem cabi_verifyAndCompilePacked_verifiedTarget_e2e_sound
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (arch : Arch)
@@ -1649,14 +1742,9 @@ theorem cabi_verifyAndCompilePacked_verifiedTarget_e2e_sound
               StepN (vt.hostMachine arch) k ms0 ms' ∧
               spec.haltRel ec vmOpt ms' ∧
               VmExitObsEq ec vmOpt vmSbpf) ∨
-          (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) := by
-  obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, _⟩ :=
-    CAbiExports.verifyAndCompilePacked_ok_preserves_sbpf ver cfg code entryPc archId bytes hslots hOk
-  refine ⟨prog, hp, hbytes, hwfOpt, hplanWf, ?_⟩
-  intro sys hsys fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
-  exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
-    CAbiExports.cabiOptPass CAbiExports.cabiOptPass_numSlots_eq arch
-    ver code entryPc cfg prog hp hslots sys hsys fuel vm0 ms0 hregs hpc0 hfr0 hsbpf hentryHost
+          (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) :=
+  cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound .full arch
+    ver cfg code entryPc archId bytes hslots hOk
 
 /-- **Direct Production C-ABI End-to-End Theorem (`CAbiExports.compileCodeCAbi`):** -/
 theorem cabi_compileCodeCAbi_verifiedTarget_e2e_sound
@@ -1845,6 +1933,8 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
 #trjitt_verify_axioms nonvacuity_sbpf_e2e_witness
 #trjitt_verify_axioms nonvacuity_lcnf_e2e_witness
 #trjitt_verify_axioms nonvacuity_cic_vault_e2e_witness
+#trjitt_verify_axioms cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound
+#trjitt_verify_axioms cabi_verifyAndCompilePackedQuick_verifiedTarget_e2e_sound
 #trjitt_verify_axioms cabi_verifyAndCompilePacked_verifiedTarget_e2e_sound
 #trjitt_verify_axioms cabi_compileCodeCAbi_verifiedTarget_e2e_sound
 #trjitt_verify_axioms cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound

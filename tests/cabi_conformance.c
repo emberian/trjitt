@@ -8,6 +8,7 @@
 
 #include <dlfcn.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -651,9 +652,15 @@ static void test_host_entry(void) {
     CHECK(trjitt_host_fn_ptr(NULL) == NULL, "empty handle");
     CHECK(trjitt_host_compile(code, sizeof(code), 0, 0, &p) == 0, "compile host entry");
     trjitt_fn_t entry = trjitt_host_fn_ptr(p);
-    CHECK(entry != NULL, "native entry");
+    const char *preset = getenv("TRJITT_OPT_PRESET");
+    int tiered = preset && (!strcmp(preset, "tiered") || !strcmp(preset, "auto"));
+    CHECK((entry == NULL) == tiered, "tiered entry requires checked dispatcher");
+    int quick = tiered || (preset && !strcmp(preset, "quick"));
+    CHECK(trjitt_host_active_preset(p) == (quick ? (int32_t)TRJITT_HOST_FLAG_QUICK : 0),
+          "environment selects initial preset");
     TrjittNativeCtx a = {.cu = 100}, b = a;
-    entry(&a);
+    if (entry) entry(&a);
+    else CHECK(trjitt_host_exec(p, &a) == 0, "tiered invocation");
     CHECK(trjitt_host_exec(p, &b) == 0, "checked invocation");
     CHECK(a.regs[0] == 42 && a.cu == 98 && a.exit_code == 0 &&
           memcmp(&a, &b, sizeof(a)) == 0, "direct and checked results");
@@ -668,9 +675,103 @@ static void test_host_entry(void) {
     trjitt_host_free(p);
 }
 
+static void *run_tiered_host(void *arg) {
+    TrjittHostProgram *program = arg;
+    for (int i = 0; i < 64; ++i) {
+        TrjittNativeCtx ctx = {.cu = 100};
+        CHECK(trjitt_host_exec(program, &ctx) == 0, "tiered internal call");
+        CHECK(ctx.regs[0] == 42 && ctx.halt_pc == 2 && ctx.cu == 96, "call result, return and meter");
+    }
+    return NULL;
+}
+
+static void test_presets(void) {
+    /* Nonzero entry, dead blocks before and after the caller, legacy keyed call. */
+    SbpfWord text[] = {
+        sbpf(0x95, 0, 0, 0, 0), sbpf(0x85, 0, 0, 0, 777),
+        sbpf(0x95, 0, 0, 0, 0), sbpf(0x95, 0, 0, 0, 0),
+        sbpf(0xb7, 0, 0, 0, 42), sbpf(0x95, 0, 0, 0, 0)
+    };
+    uint32_t pairs[] = {777, 4};
+    TrjittHostConfig cfg = {.max_call_depth = 64, .flags = TRJITT_HOST_FLAG_TIERED};
+    TrjittHostProgram *p = NULL;
+    TrjittHostConfig forced = {.flags = TRJITT_HOST_FLAG_QUICK};
+    CHECK(!trjitt_host_compile_with_config((uint8_t *)text, sizeof(text), 4, 0, &forced, &p),
+          "explicit quick host flag");
+    CHECK(trjitt_host_fn_ptr(p) && trjitt_host_active_preset(p) == TRJITT_HOST_FLAG_QUICK,
+          "quick handle provides stable native entry");
+    trjitt_host_free(p);
+    forced.flags |= TRJITT_HOST_FLAG_TIERED;
+    CHECK(trjitt_host_compile_with_config((uint8_t *)text, sizeof(text), 4, 0, &forced, &p) == -1 &&
+          p == NULL, "refuse conflicting flags");
+    CHECK(trjitt_host_compile_with_registries((uint8_t *)text, sizeof(text), 1, 0,
+          &cfg, NULL, 0, pairs, 1, &p) == 0, "compile tiered registry");
+    memset(text, 0xff, sizeof(text));
+    pairs[1] = 0;
+    const uint8_t *ptr = trjitt_host_code_ptr(p);
+    uint64_t len = trjitt_host_code_len(p);
+    CHECK(ptr && len && !trjitt_host_fn_ptr(p), "immutable initial slice and checked dispatch");
+    for (unsigned i = 1; i < LEAN_SVM_TIER_THRESHOLD; ++i) {
+        TrjittNativeCtx ctx = {.cu = 100};
+        CHECK(trjitt_host_exec(p, &ctx) == 0 && ctx.regs[0] == 42, "quick execution");
+        CHECK(trjitt_host_active_preset(p) == TRJITT_HOST_FLAG_QUICK, "no early promotion");
+    }
+    pthread_t workers[4];
+    for (int i = 0; i < 4; ++i)
+        CHECK(!pthread_create(&workers[i], NULL, run_tiered_host, p), "start concurrent execution");
+    for (int i = 0; i < 4; ++i) CHECK(!pthread_join(workers[i], NULL), "finish concurrent execution");
+    CHECK(trjitt_host_active_preset(p) == 0, "full code published after concurrent calls");
+    CHECK(trjitt_host_code_ptr(p) == ptr && trjitt_host_code_len(p) == len, "stable initial slice");
+    trjitt_host_free(p);
+
+    uint8_t ro[8];
+    write_u64_le(ro, 0x1020304050607080ULL);
+    SbpfWord load[] = {
+        sbpf(0xb7, 0, 0, 0, 1), sbpf(0xb7, 0, 0, 0, 2),
+        sbpf(0xb7, 2, 0, 0, 0), sbpf(0x79, 0, 2, 0, 0), sbpf(0x95, 0, 0, 0, 0)
+    };
+    size_t size;
+    uint8_t *elf = build_sbpf_elf(3, (uint8_t *)load, sizeof(load), ro, sizeof(ro), 0, &size);
+    LeanSvmCompiledProgram *quick, *full, *tier;
+    CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_QUICK, &quick), "quick ELF");
+    CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_FULL, &full), "full ELF");
+    CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_TIERED, &tier), "tiered ELF");
+    /* Both transient APIs keep heat on the cached image. */
+    for (unsigned i = 0; i <= LEAN_SVM_TIER_THRESHOLD; ++i) {
+        LeanSvmJitContext ctx = {.cu_remaining = 100};
+        CHECK(!lean_svm_jit_run_elf(elf, size, LEAN_SVM_MODE_TIERED, &ctx) &&
+              ctx.regs[0] == 0x1020304050607080ULL, "cached tiered ELF");
+        ctx = (LeanSvmJitContext){.cu_remaining = 100, .rodata_ptr = (uintptr_t)ro, .rodata_len = 8};
+        CHECK(!lean_svm_jit_exec_native((uint8_t *)load, sizeof(load), 3, LEAN_SVM_MODE_TIERED, &ctx)
+              && ctx.regs[0] == 0x1020304050607080ULL, "cached tiered raw image");
+    }
+    free(elf);
+    for (unsigned i = 1; i <= LEAN_SVM_TIER_THRESHOLD + 1; ++i) {
+        if (i & 1) {
+            LeanSvmJitContext ctx = {.cu_remaining = 100};
+            CHECK(!lean_svm_jit_exec_program(tier, &ctx) && ctx.cu_remaining == 95 &&
+                  ctx.regs[0] == 0x1020304050607080ULL, "tiered ELF guest ABI");
+        } else {
+            TrjittNativeCtx ctx = {.cu = 100, .rodata_ptr = ro, .rodata_len = 8, .rodata_vaddr = 17};
+            CHECK(!trjitt_host_exec_program(tier, &ctx) && ctx.cu == 95 &&
+                  ctx.regs[0] == 0x1020304050607080ULL, "tiered ELF host ABI");
+            CHECK(ctx.rodata_ptr == ro && ctx.rodata_len == 8 && ctx.rodata_vaddr == 17,
+                  "caller rodata view restored");
+        }
+        CHECK(lean_svm_jit_program_code_len(tier) ==
+              lean_svm_jit_program_code_len(i < LEAN_SVM_TIER_THRESHOLD ? quick : full),
+              "shared heat counter across both execution APIs");
+    }
+    lean_svm_jit_free_program(quick);
+    lean_svm_jit_free_program(full);
+    lean_svm_jit_free_program(tier);
+    puts("[presets] concurrent promotion, registry lifetime and ELF cross-ABI heat PASS");
+}
+
 int main(int argc, char **argv) {
     test_abi_version_parse_and_verify();
     test_host_entry();
+    test_presets();
     test_syscall_windows();
     test_exec_native_callreg_and_syscalls();
     test_run_elf_and_litesvm();

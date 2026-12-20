@@ -57,6 +57,8 @@ typedef struct TrjittExtRegion {
 
 /* Bit flags for `TrjittHostConfig.flags`. */
 #define TRJITT_HOST_FLAG_EXEC_SEMANTICS  (1U << 0)
+#define TRJITT_HOST_FLAG_QUICK           (1U << 1)
+#define TRJITT_HOST_FLAG_TIERED          (1U << 2)
 
 /* Compilation / runtime configuration mirroring `Trjitt.Sbpf.AgaveConfig` (`0x20` = 32 bytes).
  * When passed as `cfg != NULL` to `trjitt_host_compile_with_config`, `text_vaddr`,
@@ -64,7 +66,11 @@ typedef struct TrjittExtRegion {
  * `stack_frame_size == 0` selects the default 4096 bytes. Passing `cfg == NULL` selects
  * standard version defaults (`0x100000000` v0..v2 / `0` v3, depth 64, 4096 B frames, no gaps).
  * Setting `TRJITT_HOST_FLAG_EXEC_SEMANTICS` in `flags` skips native codegen and prepares the
- * verified program for direct execution via formal Lean `Trjitt.Sbpf.runFuel`. */
+ * verified program for direct execution via formal Lean `Trjitt.Sbpf.runFuel`.
+ * Native compilation accepts QUICK or TIERED (mutually exclusive). With neither,
+ * TRJITT_OPT_PRESET selects full (default), quick, tiered or auto (=tiered).
+ * Tiered starts quick and attempts full compilation once on the eighth execution.
+ * Concurrent calls can finish on the initial mapping. Join all users before free. */
 typedef struct TrjittHostConfig {
     uint64_t text_vaddr;               /* 0x00: guest virtual base of `.text` (may be 0 for v3) */
     uint32_t max_call_depth;           /* 0x08: max call frames (0 is valid: immediately exceeds) */
@@ -172,7 +178,7 @@ int64_t trjitt_host_compile_with_registries(const uint8_t *code, uint64_t code_l
                                             uint64_t func_pairs_count,
                                             TrjittHostProgram **out);
 
-/* Native code size in bytes. */
+/* Size of the initial mapping, paired with code_ptr even after promotion. */
 uint64_t trjitt_host_code_len(const TrjittHostProgram *prog);
 
 /* Read-only pointer to the mapped native machine code bytes (`trjitt_host_code_len(prog)` bytes),
@@ -180,11 +186,15 @@ uint64_t trjitt_host_code_len(const TrjittHostProgram *prog);
 const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog);
 
 /* Borrow the unchecked native entry until trjitt_host_free. NULL for a NULL handle
- * or a semantics program. Prefer trjitt_host_exec unless the caller validates the
+ * or a semantics or tiered program. Prefer trjitt_host_exec unless the caller validates the
  * context, descriptor table and every nonempty buffer (non-NULL, exclusive end
  * strictly below 2^47, including after callbacks), and clears exit_code, fault_vaddr,
  * fault_len and fault_kind before entry. Read the result from ctx->exit_code. */
 trjitt_fn_t trjitt_host_fn_ptr(const TrjittHostProgram *prog);
+
+/* Query the active native preset as TRJITT_HOST_FLAG_QUICK or 0 (full).
+ * Returns TRJITT_HOST_FLAG_EXEC_SEMANTICS for a semantics handle and -1 for NULL. */
+int32_t trjitt_host_active_preset(const TrjittHostProgram *prog);
 
 /* Run `prog` on `ctx` until execution halts (native machine code, or formal Lean `Sbpf.runFuel`
  * when compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`). Returns `ctx->exit_code`, or -10 when a

@@ -13,6 +13,7 @@ import Trjitt.Backend.X64Emit
 import Trjitt.NativeExec
 import Trjitt.Ir.FusedPipeline
 import Trjitt.Backend.FastFinalize
+import Trjitt.CAbiExports
 
 /-!
 # Whole-Corpus Mainnet Benchmark (`Trjitt.MainnetBench`)
@@ -376,6 +377,8 @@ structure Opts where
   mdPath?  : Option String := none
   full     : Bool := false
   stages   : Bool := false
+  breakdown : Bool := false
+  quick    : Bool := false
 
 def parseOpts (args : List String) : Except String Opts := do
   let rec go (rest : List String) (dir? : Option String) (o : Opts) : Except String Opts := do
@@ -385,6 +388,8 @@ def parseOpts (args : List String) : Except String Opts := do
       | some d => pure { o with dir := d }
       | none => throw "bench-mainnet: missing <dir> argument"
     | "--exec" :: tl => go tl dir? { o with exec := true }
+    | "--quick" :: tl => go tl dir? { o with quick := true }
+    | "--breakdown" :: tl => go tl dir? { o with breakdown := true }
     | "--stages" :: tl => go tl dir? { o with stages := true }
     | "--full" :: tl => go tl dir? { o with full := true }
     | "--only" :: n :: tl => go tl dir? { o with only := o.only.push n }
@@ -430,7 +435,58 @@ private def benchStages (name : String) (elf : ByteArray) : IO Unit := do
     macroNs, bounds, plan, xEmit, xFix, aEmit, aFix, xc.size, ac.size, forward]
   IO.println <| String.intercalate "," ([name] ++ vals.map toString ++ [hex64 (fnv64 xc), hex64 (fnv64 ac)])
 
-/-- `trjitt bench-mainnet <dir> [--stages] [--exec] [--full] [--only <file.so>] [--md <out.md>]`. -/
+/-- x64 layout in final bytes. Hot includes the prologue. Stubs include the
+    shared helpers. Pool includes the fault, OOC and deopt descriptor tables.
+    Ask the relaxer to remap just three section boundaries, never all PCs. -/
+private structure Sections where
+  hot : Nat
+  stubs : Nat
+  pool : Nat
+  table : Nat
+  blocks : Nat
+  total : Nat
+  callx : Bool
+
+private def measurePreset (preset : CAbiExports.OptPreset) (l : LoadedElf) :
+    Except VerifyError Sections := do
+  let p ← FastFrontend.verifyAndLiftPacked l.version { textVaddr := l.textVaddr } l.text l.entryPc
+  let ir := preset.pass.run p
+  let cfg := FastFrontend.buildBlockBoundsCfg ir
+  let plan := buildMachPlan ir cfg
+  let ((cb, offs), hotEnd) := X64Emit.compileX64Layout ir plan
+  let ids := X64Emit.mkFixedTargets ir.numSlots
+  let marks := #[hotEnd, offs[ids.faultTable.toNat]!, offs[ids.pcTable.toNat]!]
+  let (code, ends) := match preset with
+    | .quick => (FastFinalize.applyX64Rel32FixupsFast cb offs ids.pcTable, marks)
+    | .full => FastFinalize.finalizeX64CodeBufFast { cb with pcOffs := marks } offs ids.pcTable
+  let hot := ends[0]!.toNat
+  let dataStart := ends[1]!.toNat
+  let tableStart := ends[2]!.toNat
+  return {
+    hot
+    stubs := dataStart - hot
+    pool := tableStart - dataStart
+    table := code.size - tableStart
+    blocks := plan.blocks.size
+    total := cfg.numBlocks
+    callx := cfg.hasCallReg
+  }
+
+private def benchBreakdown (name : String) (elf : ByteArray) : IO Unit := do
+  let .ok l := parseElf elf | throw <| IO.userError s!"{name} parse failed"
+  let measure := fun preset => timed (fun _ => measurePreset preset l)
+    (fun r => match r with | .ok s => s.hot + s.stubs + s.pool + s.table | .error _ => 0)
+  let (.ok quick, qns) ← measure .quick | throw <| IO.userError s!"{name} quick failed"
+  let (.ok full, fns) ← measure .full | throw <| IO.userError s!"{name} full failed"
+  for (kind, s) in [("quick", quick), ("full", full)] do
+    unless s.table == (if s.callx then 4 * (l.text.size / 8) else 0) do
+      throw <| IO.userError s!"{name} inconsistent PC table extent"
+    IO.println <| String.intercalate "," [name, kind, kbOf s.hot, kbOf s.stubs, kbOf s.pool,
+      kbOf s.table, toString (s.hot + s.stubs + s.pool + s.table), toString s.blocks,
+      toString s.total, if s.callx then "callx" else "direct", msOf qns, msOf fns]
+
+/-- `trjitt bench-mainnet <dir> [--stages] [--breakdown] [--exec] [--quick|--full]
+    [--only <file.so>] [--md <out.md>]`. -/
 def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.runFuel)
     (args : List String) : IO UInt32 := do
   let opts ← match parseOpts args with
@@ -442,6 +498,11 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
     (fun a b => a.fileName < b.fileName)
   if files.isEmpty then
     throw <| IO.userError s!"bench-mainnet: no .so files in {opts.dir}"
+  if opts.quick && opts.full then throw <| IO.userError "select either --quick or --full"
+  if opts.breakdown then
+    IO.println "file,x64Preset,hotCodeKiB,coldStubKiB,coldPoolKiB,pcTableKiB,codeBytes,reachableBlocks,totalBlocks,dispatch,quickCompileMs,fullCompileMs"
+    for e in files do benchBreakdown e.fileName (← IO.FS.readBinFile e.path)
+    unless opts.exec || opts.stages do return 0
   if opts.stages then
     IO.println "file,slots,blocks,callxEntries,frontNs,forwardWinNs,dceNs,macroNs,boundsNs,planNs,xEmitNs,xFixNs,aEmitNs,aFixNs,xBytes,aBytes,forwardOnlyNs,xHash,aHash"
     for e in files do benchStages e.fileName (← IO.FS.readBinFile e.path)
@@ -461,7 +522,8 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
         | .error _ => pure ()
         | .ok prog =>
           let ir0 := liftVerifiedProgramWithRaw prog loaded.text
-          let optIr := if opts.full then fullPass.run ir0 else corePass.run ir0
+          let optIr := if opts.quick then CAbiExports.OptPreset.quick.pass.run ir0
+            else if opts.full then fullPass.run ir0 else corePass.run ir0
           if opts.full then
             let st := collectPackedIrStats optIr
             let line := s!"{e.fileName}: {fullPass.name} stats: {st.formatCompact}"
@@ -469,7 +531,11 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
             execLines := execLines.push line
           let plan0 := buildMachPlan ir0 (buildCfgSummary ir0)
           let planOpt := buildMachPlan optIr (buildCfgSummary optIr)
-          let native? := (hostCompiler arch).map fun (n, c) => (n, c ir0 plan0, c optIr planOpt)
+          let native? := (hostCompiler arch).map fun (n, c) =>
+            let opt := if opts.quick then
+                CAbiExports.compilePackedForArchWithPreset .quick (if arch == .arm64 then 1 else 2) optIr planOpt
+              else c optIr planOpt
+            (n, c ir0 plan0, opt)
           let (handled, unhandled) := syscallCoverage prog
           let covLine := s!"{e.fileName}: syscalls referenced {handled.length + unhandled.length}, " ++
             s!"handled by reference model {handled.length}; unhandled: " ++

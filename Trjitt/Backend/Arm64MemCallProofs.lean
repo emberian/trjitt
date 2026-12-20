@@ -1386,7 +1386,7 @@ private theorem compile_of_accepted (v : Version) (cfg : AgaveConfig)
     let p := cabiOptPass.run (liftVerifiedProgramWithRaw prog text)
     verifyAndCompilePacked v cfg text 0 1 =
       .ok (compileArm64 p (buildMachPlan p (FastFrontend.buildBlockBoundsCfg p))).code := by
-  unfold verifyAndCompilePacked FastFrontend.verifyAndLiftPacked
+  unfold verifyAndCompilePacked verifyAndCompilePackedWithPreset FastFrontend.verifyAndLiftPacked
   rw [h]
   rfl
 

@@ -210,6 +210,22 @@ All 8 pinned mainnet `.so` binaries (`scripts/fetch_mainnet_corpus.py`, SHA-256 
 
 ---
 
+## Native compilation presets
+
+The C ABI defaults to **full**. Set `TRJITT_OPT_PRESET=quick` to reduce cold compilation work, or `TRJITT_OPT_PRESET=tiered` (alias `auto`) to start quick and promote a frequently used handle. Both presets use the same verifier, guest context, calling convention and machine planner.
+
+| Policy | Initial code | What happens on repeated use |
+|---|---|---|
+| `full` | Fused forward pass, frame and window lowering, dominator window reuse, dead-definition elimination, macro fusion and x64 branch relaxation | Reuse full code |
+| `quick` | Fused forward pass, frame and window lowering, one x64 rel32 fixup pass | Reuse quick code |
+| `tiered` | Quick code | The eighth execution compiles and publishes full code synchronously. Concurrent callers can finish on quick. A failed promotion leaves quick active. |
+
+For a per-program choice, call `lean_svm_jit_compile_program_with_mode(elf, len, mode, &handle)` with `LEAN_SVM_MODE_FULL`, `LEAN_SVM_MODE_QUICK` or `LEAN_SVM_MODE_TIERED`. Raw-code hosts can set `TRJITT_HOST_FLAG_QUICK` or `TRJITT_HOST_FLAG_TIERED` in `TrjittHostConfig.flags`. A host with an existing heat profile can choose full immediately for known hot images. Profile accuracy affects cost only. The Lean preservation theorem quantifies over the preset.
+
+Tiering trades memory for safe concurrent publication. Until promotion, the handle keeps the input and registries. After promotion it keeps both executable mappings until release. `trjitt_host_fn_ptr` returns NULL for tiered programs so calls pass through the heat counter. The borrowed host code slice stays on the initial image. `trjitt_host_active_preset` reports the active choice. Finish all calls before freeing a handle.
+
+The planner follows direct control flow from the entry, including call targets and return continuations. Any indirect call disables pruning. [ReachProofs](Trjitt/Backend/ReachProofs.lean) proves coverage of every leader visited in packed execution. The [end-to-end results](Trjitt/EndToEnd.lean) share the target simulation assumptions described above.
+
 ## Build & Quickstart
 
 Requires Lean **`v4.37.0-rc2`** (`elan` selects `leanprover/lean4:v4.37.0-rc2` automatically via `lean-toolchain`):
@@ -234,7 +250,12 @@ python3 scripts/check_lean_perf.py
 
 # Fetch the pinned mainnet corpus and run dual-ISA compile + differential execution:
 scripts/fetch_mainnet_corpus.py
-.lake/build/bin/trjitt bench-mainnet corpus/mainnet --exec --md mainnet-report.md
+.lake/build/bin/trjitt bench-mainnet corpus/mainnet --exec --full --md mainnet-report.md
+.lake/build/bin/trjitt bench-mainnet corpus/mainnet --exec --quick
+
+# Compare x64 presets from verification to finalized bytes, excluding ELF loading.
+# The two rows per image repeat the timing pair. The cold pool includes descriptors.
+.lake/build/bin/trjitt bench-mainnet corpus/mainnet --breakdown
 
 # Run inside solana-sbpf (native JIT or executable formal semantics):
 SBPF_JIT_BACKEND=trjitt     TRJITT_LIB="$PWD/.lake/build/lib/libleansvm_jit.so" cargo test --release --features "jit trjitt-jit" --lib --test execution

@@ -5618,7 +5618,7 @@ private theorem fusedFrameWinAcc_sound (p : PackedIrProg) (mprot : BitSet)
     3. Run linear `RC = 1` `r10` frame lowering + candidate-only dual-window coalescing reusing `(cfg, mprot)`.
     4. Run `DomWindowHoist.rewriteDomWindowsWith` reusing the SAME `(cfg, flow)`.
     5. Run `DeadStoreAndCopyDce.deadDefElimPass` (`FastLiveness` sparse worklist). -/
-private def runOptimizePackedFused (p : PackedIrProg) : PackedIrProg :=
+private def runOptimizePackedFused (quick : Bool) (p : PackedIrProg) : PackedIrProg :=
   if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32 then
     let cfg := buildFusedCfg p
     let flow := buildExactFlow p cfg
@@ -5633,17 +5633,17 @@ private def runOptimizePackedFused (p : PackedIrProg) : PackedIrProg :=
     have hsz1 : p1.slots.size = 16 * p1.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
     let acc2 := runFusedFrameWinAccWith p1 cfg mprot hsz1
     let p2 := acc2.prog
-    let p3 := rewriteDomWindowsWith p2 cfg flow
-    DeadStoreAndCopyDce.deadDefElimPass.run p3
+    if quick then p2
+    else DeadStoreAndCopyDce.deadDefElimPass.run (rewriteDomWindowsWith p2 cfg flow)
   else p
 
 /-- **Single-CFG Fused IR Optimization Pipeline (`optimizePackedFused`):**
     Verified zero-validator composition of all 7 IR optimization passes (`copyProp`,
     `affineOrigins`, `spillForward`, `redStoreElim`, `frameAndWindowRce`, `domWindowHoist`,
     `deadDefElim`) sharing ONE `(cfg, flow, mprot)` build and ONE fused 4-way RPO walk. -/
-def optimizePackedFused : VerifiedPackedPass packedSemantics.runFuel where
-  name       := "optimizePackedFused"
-  run        := runOptimizePackedFused
+private def fusedPass (quick : Bool) : VerifiedPackedPass packedSemantics.runFuel where
+  name       := if quick then "optimizePackedQuick" else "optimizePackedFused"
+  run        := runOptimizePackedFused quick
   entryPc_eq := fun p => by
     unfold runOptimizePackedFused
     split
@@ -5661,6 +5661,8 @@ def optimizePackedFused : VerifiedPackedPass packedSemantics.runFuel where
       have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
       let acc2 := runFusedFrameWinAccWith acc1.prog cfg mprot hsz1
       have hrel3 := rewriteDomWindowsWith_rel acc2.prog cfg flow
+      split
+      · exact acc2.hdr.entryPc_eq.trans hhdr1.entryPc_eq
       rw [DeadStoreAndCopyDce.deadDefElimPass.entryPc_eq, hrel3.hdr.entryPc_eq, acc2.hdr.entryPc_eq, hhdr1.entryPc_eq]
     · rfl
   wf         := fun p hwf => by
@@ -5680,6 +5682,8 @@ def optimizePackedFused : VerifiedPackedPass packedSemantics.runFuel where
       have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
       let acc2 := runFusedFrameWinAccWith acc1.prog cfg mprot hsz1
       have hrel3 := rewriteDomWindowsWith_rel acc2.prog cfg flow
+      split
+      · exact acc2.hdr.wf (hhdr1.wf hwf)
       exact DeadStoreAndCopyDce.deadDefElimPass.wf _ (hrel3.wf (acc2.hdr.wf (hhdr1.wf hwf)))
     · exact hwf
   sound      := fun p sys hsys fuel vm hentry => by
@@ -5704,6 +5708,8 @@ def optimizePackedFused : VerifiedPackedPass packedSemantics.runFuel where
       have hrel3 := rewriteDomWindowsWith_rel acc2.prog cfg flow
       have h1 := headerRpoAcc_sound fusedForwardSpec p cfg flow hflow mprot hmprot h.1 acc1 sys hsys fuel vm hentry
       have h2 := fusedFrameWinAcc_sound acc1.prog mprot hmprot1 hsz1 acc2 sys fuel vm
+      split
+      · exact OutcomeObsEq.trans h2 h1
       have h3 := winReindexRel_sound hrel3 sys fuel vm
       have hentry3 : EntryState (rewriteDomWindowsWith acc2.prog cfg flow) vm :=
         EntryState.transport (hrel3.hdr.entryPc_eq.trans (acc2.hdr.entryPc_eq.trans hhdr1.entryPc_eq)) hentry
@@ -5712,9 +5718,9 @@ def optimizePackedFused : VerifiedPackedPass packedSemantics.runFuel where
       exact OutcomeObsEq.trans h4 (OutcomeObsEq.trans h3 (OutcomeObsEq.trans h2 h1))
     · exact OutcomeObsEq.refl _
 
-theorem optimizePackedFused_numSlots_eq (p : PackedIrProg) :
-    (optimizePackedFused.run p).numSlots = p.numSlots := by
-  change (runOptimizePackedFused p).numSlots = p.numSlots
+private theorem fusedPass_numSlots_eq (quick : Bool) (p : PackedIrProg) :
+    ((fusedPass quick).run p).numSlots = p.numSlots := by
+  change (runOptimizePackedFused quick p).numSlots = p.numSlots
   unfold runOptimizePackedFused
   split
   · rename_i h
@@ -5731,8 +5737,27 @@ theorem optimizePackedFused_numSlots_eq (p : PackedIrProg) :
     have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
     let acc2 := runFusedFrameWinAccWith acc1.prog cfg mprot hsz1
     have hrel3 := rewriteDomWindowsWith_rel acc2.prog cfg flow
+    split
+    · exact acc2.hdr.numSlots_eq.trans hhdr1.numSlots_eq
     rw [DeadStoreAndCopyDce.deadDefElimPass_numSlots_eq, hrel3.hdr.numSlots_eq, acc2.hdr.numSlots_eq, hhdr1.numSlots_eq]
   · rfl
+
+/-- One fused forward RPO walk and local frame/window lowering. No dominator
+    recoloring, backward liveness, dead-definition removal or macro search. -/
+def optimizePackedQuick := fusedPass true
+
+theorem optimizePackedQuick_numSlots_eq (p : PackedIrProg) :
+    (optimizePackedQuick.run p).numSlots = p.numSlots :=
+  fusedPass_numSlots_eq true p
+
+def optimizePackedFused := fusedPass false
+
+theorem optimizePackedFused_numSlots_eq (p : PackedIrProg) :
+    (optimizePackedFused.run p).numSlots = p.numSlots :=
+  fusedPass_numSlots_eq false p
+
+#trjitt_verify_axioms optimizePackedQuick
+#trjitt_verify_axioms optimizePackedQuick_numSlots_eq
 
 /-- **Full Fused IR Optimization + Macro & Branch Fusion Pipeline (`optimizePackedFusedFull`):**
     `optimizePackedFused >>> macroAndBranchFusionPass`. -/
@@ -5811,7 +5836,7 @@ theorem runOptimizePackedFused_eq_deadDef (p : PackedIrProg)
     (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) :
     optimizePackedFused.run p =
       DeadStoreAndCopyDce.deadDefElimPass.run (runOptimizePackedFusedPreDce p h) := by
-  change runOptimizePackedFused p = _
+  change runOptimizePackedFused false p = _
   unfold runOptimizePackedFused
   simp only [h]
   rfl

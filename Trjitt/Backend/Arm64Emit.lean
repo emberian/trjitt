@@ -730,6 +730,12 @@ def emitPrologueToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
   let b14 := b13.emitArm64Word (encodeAddReg64 xFrameTop xTmp1 xTmp2)
   emitBToTarget b14 entryTarget
 
+/-- Set the context exit code and branch to the shared register writeback. -/
+def emitEpEntry (epCommonId : UInt32) (bIn : CodeBuf) (code : ExitCode) : CodeBuf :=
+  let b1 := bIn.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 code.toUInt32.toNat) 0#2)
+  let b2 := b1.emitArm64Word (encodeStr32 xTmp1 xCtx 24#12)
+  emitBToTarget b2 epCommonId
+
 /-- Emit shared epilogue save-and-return sequence (`SP := x29 + 160`, store `r0..r10` & `xCu`, pop frames, `RET`). -/
 def emitCommonEpilogueToBuf (b : CodeBuf) : CodeBuf :=
   let b1 := b.emitArm64Word (encodeMovToSp 29#5)
@@ -1871,28 +1877,24 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
       emptyWordOff := eOff
       midSlotWordOffs := mOffs
     -- 4. Shared epilogues & runtime helpers (emitted ONCE per program!)
-    let emitEpEntry (bIn : CodeBuf) (code : ExitCode) : CodeBuf :=
-      let b1 := bIn.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 code.toUInt32.toNat) 0#2)
-      let b2 := b1.emitArm64Word (encodeStr32 xTmp1 xCtx 24#12)
-      emitBToTarget b2 epCommonId
     targetOffs := targetOffs.set! epOkId.toNat buf.bytes.size.toUInt32
-    buf := emitEpEntry buf .ok
+    buf := emitEpEntry epCommonId buf .ok
     targetOffs := targetOffs.set! epOocId.toNat buf.bytes.size.toUInt32
-    buf := emitEpEntry buf .outOfCompute
+    buf := emitEpEntry epCommonId buf .outOfCompute
     targetOffs := targetOffs.set! epDivId.toNat buf.bytes.size.toUInt32
-    buf := emitEpEntry buf .divByZeroOrOverflow
+    buf := emitEpEntry epCommonId buf .divByZeroOrOverflow
     targetOffs := targetOffs.set! epAvId.toNat buf.bytes.size.toUInt32
-    buf := emitEpEntry buf .accessViolation
+    buf := emitEpEntry epCommonId buf .accessViolation
     targetOffs := targetOffs.set! epCallDepthId.toNat buf.bytes.size.toUInt32
-    buf := emitEpEntry buf .callDepthExceeded
+    buf := emitEpEntry epCommonId buf .callDepthExceeded
     targetOffs := targetOffs.set! epInvalidCallId.toNat buf.bytes.size.toUInt32
-    buf := emitEpEntry buf .invalidCallTarget
+    buf := emitEpEntry epCommonId buf .invalidCallTarget
     targetOffs := targetOffs.set! epOverrunId.toNat buf.bytes.size.toUInt32
     buf := (emitMovImm64ToBuf buf xTmp1 (UInt64.ofNat nSlots)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
     buf := buf.emitArm64Word (encodeCmpImm64 xCu 0#12)
     buf := emitBcondToTarget buf Cond.le epOocId true
     buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
-    buf := emitEpEntry buf .executionOverrun
+    buf := emitEpEntry epCommonId buf .executionOverrun
     -- `epSyscallAbort`: `ctx->exit_code` already set by syscall callback -> jump straight to `epCommon`
     targetOffs := targetOffs.set! epSyscallAbortId.toNat buf.bytes.size.toUInt32
     buf := emitBToTarget buf epCommonId

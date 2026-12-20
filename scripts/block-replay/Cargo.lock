@@ -67,6 +67,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "lean-svm-jit"
+version = "0.1.0"
+source = "git+https://github.com/aeyakovenko/lean-svm-jit?branch=main#423fc4adb2ee86c25664fa6180cca1e23cf3912c"
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,6 +159,7 @@ dependencies = [
  "byteorder",
  "combine",
  "hash32",
+ "lean-svm-jit",
  "libc",
  "log",
  "rand",

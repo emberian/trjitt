@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include "lean_svm_jit.h"
 #include "trjitt_host.h"
 #include <linux/perf_event.h>
@@ -41,10 +43,48 @@ void pmu_stop(uint64_t *v) {
     memcpy(v, r + 3, 5 * sizeof(*v));
 }
 
+// A separate link namespace keeps the baseline's Lean modules, runtime
+// initialization and code cache independent of the current compiler.
+static __typeof__(lean_svm_jit_compile_program) *old_compile;
+static __typeof__(lean_svm_jit_program_code_len) *old_size;
+static __typeof__(lean_svm_jit_free_program) *old_free;
+static __typeof__(trjitt_host_exec_program) *old_exec;
+static int64_t (*compile_mode)(const uint8_t *, uint64_t, uint32_t, LeanSvmCompiledProgram **);
+
+void native_init(int baseline, int presets) {
+    if (baseline) {
+        const char *path = getenv("BLOCK_BASELINE");
+        if (!path || !*path) { fprintf(stderr, "set BLOCK_BASELINE to the Phase 1 library\n"); abort(); }
+        void *h = dlmopen(LM_ID_NEWLM, path, RTLD_NOW | RTLD_LOCAL);
+        if (!h) { fprintf(stderr, "%s\n", dlerror()); abort(); }
+        old_compile = dlsym(h, "lean_svm_jit_compile_program");
+        old_size = dlsym(h, "lean_svm_jit_program_code_len");
+        old_free = dlsym(h, "lean_svm_jit_free_program");
+        old_exec = dlsym(h, "trjitt_host_exec_program");
+        if (!old_compile || !old_size || !old_free || !old_exec) abort();
+    }
+    compile_mode = dlsym(RTLD_DEFAULT, "lean_svm_jit_compile_program_with_mode");
+    if (presets && !compile_mode) { fprintf(stderr, "%s\n", dlerror()); abort(); }
+}
+
+int64_t native_compile(const uint8_t *elf, uint64_t n, int mode, LeanSvmCompiledProgram **out) {
+    if (mode < 0) return old_compile(elf, n, out);
+    if (compile_mode) return compile_mode(elf, n, mode, out);
+    return lean_svm_jit_compile_program(elf, n, out);
+}
+
+uint64_t native_size(const LeanSvmCompiledProgram *p, int baseline) {
+    return (baseline ? old_size : lean_svm_jit_program_code_len)(p);
+}
+
+void native_free(LeanSvmCompiledProgram *p, int baseline) {
+    (baseline ? old_free : lean_svm_jit_free_program)(p);
+}
+
 // Stack and heap precede the input regions. Keep the first input in the
 // canonical slot, with the rest in the disjoint region table.
 extern int apply_event(void *, uint32_t, uint64_t *, int64_t *);
-typedef struct { void *state; TrjittExtRegion *regions; } Replay;
+typedef struct { void *state; TrjittExtRegion *regions; int baseline; } Replay;
 
 static void input_view(TrjittNativeCtx *ctx, const TrjittExtRegion *r) {
     ctx->input_ptr = ctx->input_wptr = r->host_ptr;
@@ -55,14 +95,17 @@ static void input_view(TrjittNativeCtx *ctx, const TrjittExtRegion *r) {
 static int64_t callback(TrjittNativeCtx *ctx) {
     Replay *replay = ctx->user_data;
     int rc = apply_event(replay->state, ctx->syscall_id, ctx->regs, &ctx->cu);
-    input_view(ctx, replay->regions + 2);
-    if (rc) ctx->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+    if (replay->baseline || (rc & 2)) input_view(ctx, replay->regions + 2);
+#ifdef TRJITT_HOST_REGIONS_UNCHANGED
+    if (!rc && !replay->baseline) trjitt_host_regions_unchanged(ctx);
+#endif
+    if (rc & 1) ctx->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
     return ctx->exit_code;
 }
 
 int64_t execute(const LeanSvmCompiledProgram *prog, void *state,
-                TrjittExtRegion *r, size_t n, uint64_t *regs, int64_t *cu) {
-    Replay replay = {state, r};
+                TrjittExtRegion *r, size_t n, uint64_t *regs, int64_t *cu, int baseline) {
+    Replay replay = {state, r, baseline};
     TrjittNativeCtx ctx = {
         .cu = *cu, .syscall_trampoline = callback, .user_data = &replay,
         .stack_ptr = r[0].host_ptr, .stack_wptr = r[0].host_ptr,
@@ -73,7 +116,7 @@ int64_t execute(const LeanSvmCompiledProgram *prog, void *state,
     };
     input_view(&ctx, r + 2);
     memcpy(ctx.regs, regs, sizeof ctx.regs);
-    int64_t rc = trjitt_host_exec_program(prog, &ctx);
+    int64_t rc = (baseline ? old_exec : trjitt_host_exec_program)(prog, &ctx);
     *cu = ctx.cu;
     regs[0] = ctx.regs[0];
     return rc;

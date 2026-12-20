@@ -24,11 +24,20 @@ def main(record_dir, log, out):
     keys = {p['program'] for p in programs}
     text, compiled, times = {}, {}, {}
     blocks = {}
-    engines = ['Trjitt', 'Agave', 'Rust', 'Lean']
+    active = {}
+    engines = None
     count = None
     for line in log.read_text().splitlines():
         tag, *a = line.split(',')
-        if tag == 'verified':
+        if tag == 'engines':
+            assert engines is None and len(set(a)) == len(a)
+            engines = a
+        elif tag == 'active':
+            i, name, key, size = a
+            index = (int(i), name, key)
+            assert index not in active
+            active[index] = int(size)
+        elif tag == 'verified':
             assert count is None
             count, rounds = map(int, a)
         elif tag == 'compile':
@@ -50,8 +59,24 @@ def main(record_dir, log, out):
             assert index not in blocks
             blocks[index] = dict(round=int(i), engine=name, ns=int(ns), **metrics(pmu))
     assert count == calls and rounds >= 20 and text.keys() == keys
-    assert len(compiled) == 2 * len(keys)
-    assert len(blocks) == 3 * (rounds + 1) + 1 and len(times) == len(blocks) * len(keys)
+    # When all three presets run, require the tiered handle to expose
+    # exactly the same active code size as the corresponding explicit mode.
+    if engines and {'Trjitt', 'Quick', 'Tiered'} <= set(engines):
+        for p in programs:
+            k = p['program']
+            assert compiled[k, 'Tiered']['code_bytes'] == compiled[k, 'Quick']['code_bytes']
+            for i in range(rounds+1):
+                mode = 'Trjitt' if (i+1)*int(p['calls']) >= 8 else 'Quick'
+                assert active[i, 'Tiered', k] == compiled[k, mode]['code_bytes'], (k, i, mode)
+    if engines is None:  # Original four-engine logs
+        engines = ['Trjitt', 'Agave', 'Rust', 'Lean']
+    compilers = [e for e in engines if e not in ('Rust', 'Lean', 'Llvm')]
+    dynamic = [e for e in engines if e in ('Tiered', 'LeanLazy')]
+    assert compiled.keys() == {(key, e) for key in keys for e in compilers}
+    assert all(c['instructions'] and c['cycles'] for c in compiled.values())
+    assert blocks.keys() == {(i, e) for e in engines for i in range(1 if e == 'Lean' else rounds+1)}
+    assert len(times) == len(blocks) * len(keys)
+    assert active.keys() == {(i, e, k) for i in range(rounds+1) for e in dynamic for k in keys}
     assert all(b['instructions'] and b['cycles'] for b in blocks.values())
     for (i, name), b in blocks.items():
         assert sum(times[i, name, k] for k in keys) <= b['ns']
@@ -60,10 +85,13 @@ def main(record_dir, log, out):
         slots, n = text[k]
         assert slots == int(p['slots'])
         p.update(insns=n, cu_pct=round(100 * int(p['cu']) / cu, 6))
-        for name in engines[:2]:
+        for name in compilers:
             c = compiled[k, name]
             p.update({name.lower() + '_' + a: v for a, v in c.items()})
             p[name.lower() + '_minsns_s'] = round(n * 1000 / c['compile_ns'], 6)
+        for name in dynamic:
+            p[name.lower() + '_first_bytes'] = active[0, name, k]
+            p[name.lower() + '_last_bytes'] = active[rounds, name, k]
         for name in engines:
             p[name.lower() + '_first_ns'] = times[0, name, k]
             if name != 'Lean':
@@ -75,10 +103,19 @@ def main(record_dir, log, out):
     write(out / 'replays.csv', list(blocks.values()))
     n = sum(p['insns'] for p in programs)
     print('calls', calls, 'programs', len(keys), 'instructions', n, 'cu', cu)
-    for name in engines[:2]:
+    for name in compilers:
         cs = [compiled[k, name] for k in keys]
         totals = {a: sum(c[a] for c in cs) for a in cs[0]}
         print(name, totals, 'M/s', n * 1000 / totals['compile_ns'])
+    if active:
+        rows = []
+        for i in range(rounds+1):
+            for e in dynamic:
+                sizes = [active[i, e, k] for k in keys]
+                changed = sum(active[i, e, k] != (active[i-1, e, k] if i else
+                              compiled[k, e]['code_bytes']) for k in keys)
+                rows.append(dict(round=i, engine=e, active_bytes=sum(sizes), changed=changed))
+        write(out / 'active.csv', rows)
     for name in engines:
         cold = blocks[0, name]
         bs = [blocks[i, name] for i in range(1, rounds + 1)] if name != 'Lean' else [cold]

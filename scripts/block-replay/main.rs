@@ -1,3 +1,10 @@
+#[cfg(firedancer)]
+mod firedancer;
+#[cfg(feature = "llvm")]
+mod oracle;
+#[cfg(feature = "llvm-profile")]
+mod profile;
+use std::collections::BTreeMap;
 mod records;
 use records::Run;
 use solana_sbpf::{
@@ -20,9 +27,10 @@ use std::{
 };
 
 extern "C" {
-    fn lean_svm_jit_compile_program(data: *const u8, n: u64, out: *mut *mut c_void) -> i64;
-    fn lean_svm_jit_program_code_len(p: *const c_void) -> u64;
-    fn lean_svm_jit_free_program(p: *mut c_void);
+    fn native_init(baseline: i32, presets: i32);
+    fn native_compile(data: *const u8, n: u64, mode: i32, out: *mut *mut c_void) -> i64;
+    fn native_size(p: *const c_void, baseline: i32) -> u64;
+    fn native_free(p: *mut c_void, baseline: i32);
     fn execute(
         p: *const c_void,
         state: *mut c_void,
@@ -30,16 +38,17 @@ extern "C" {
         n: usize,
         regs: *mut u64,
         cu: *mut i64,
+        baseline: i32,
     ) -> i64;
     fn pmu_init();
     fn pmu_start();
     fn pmu_stop(values: *mut u64);
 }
 
-struct Native(*mut c_void);
+struct Native(*mut c_void, i32);
 impl Drop for Native {
     fn drop(&mut self) {
-        unsafe { lean_svm_jit_free_program(self.0) }
+        unsafe { native_free(self.0, self.1) }
     }
 }
 
@@ -127,12 +136,13 @@ unsafe extern "C" fn apply_event(
 ) -> i32 {
     let c = &mut *state.cast::<Context>();
     c.cu = (*cu).try_into().unwrap();
+    let changed = !c.run.events[c.cursor].resize.is_empty();
     let (ret, failed) = c.event(key, std::array::from_fn(|i| *regs.add(i + 1)), true);
     *cu = c.cu as i64;
     if !failed {
         *regs = ret
     }
-    failed as i32
+    failed as i32 | ((changed as i32) << 1)
 }
 
 struct Call<const ID: usize>;
@@ -205,18 +215,82 @@ const NAMES: &[&str] = &[
 struct Program {
     key: String,
     elf: Vec<u8>,
-    jit: Option<Native>,
+    native: BTreeMap<Engine, Native>,
     agave: Option<Executable<Context>>,
-    lean: Option<Executable<Context>>,
+    other: BTreeMap<Engine, Executable<Context>>,
+    #[cfg(firedancer)]
+    fd: Option<firedancer::Program>,
+    #[cfg(feature = "llvm")]
+    oracle: Option<oracle::Program>,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+
+impl Program {
+    fn exe(&self, engine: Engine) -> &Executable<Context> {
+        self.other
+            .get(&engine)
+            .unwrap_or_else(|| self.agave.as_ref().unwrap())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Engine {
     Trjitt,
+    Quick,
+    Tiered,
+    Baseline,
     Agave,
     Rust,
     Lean,
+    #[cfg(firedancer)]
+    Firedancer,
+    #[cfg(feature = "lean-jit")]
+    LeanJit,
+    #[cfg(feature = "lean-jit")]
+    LeanLazy,
+    #[cfg(feature = "llvm")]
+    Llvm,
 }
 use Engine::*;
+
+fn engines() -> Vec<Engine> {
+    let available = [
+        Trjitt,
+        Quick,
+        Tiered,
+        Baseline,
+        Agave,
+        Rust,
+        Lean,
+        #[cfg(firedancer)]
+        Firedancer,
+        #[cfg(feature = "lean-jit")]
+        LeanJit,
+        #[cfg(feature = "lean-jit")]
+        LeanLazy,
+        #[cfg(feature = "llvm")]
+        Llvm,
+    ];
+    let names = env::var("BLOCK_ENGINES").unwrap_or_else(|_| {
+        let mut default = "Trjitt,Agave,Rust,Lean".to_string();
+        if cfg!(firedancer) {
+            default.push_str(",Firedancer");
+        }
+        if cfg!(feature = "lean-jit") {
+            default.push_str(",LeanJit,LeanLazy");
+        }
+        default
+    });
+    let mut chosen = Vec::new();
+    for name in names.split(',') {
+        let e = *available
+            .iter()
+            .find(|e| format!("{e:?}") == name)
+            .unwrap_or_else(|| panic!("unavailable engine {name}, built {available:?}"));
+        assert!(!chosen.contains(&e));
+        chosen.push(e);
+    }
+    chosen
+}
 
 struct State {
     ctx: Context,
@@ -224,10 +298,12 @@ struct State {
     _memory: Vec<Vec<u8>>,
     result: (u64, u64, u64),
     ns: u128,
+    #[cfg(firedancer)]
+    fd: Option<firedancer::Inputs>,
 }
 
 impl State {
-    fn new(run: Arc<Run>, exe: &Executable<Context>) -> Self {
+    fn new(run: Arc<Run>, exe: &Executable<Context>, _engine: Engine) -> Self {
         let mut memory = vec![];
         let mut regions = vec![];
         let mut mapped = vec![exe.get_ro_region()];
@@ -264,6 +340,8 @@ impl State {
             cursor: 0,
         };
         Self {
+            #[cfg(firedancer)]
+            fd: (_engine == Firedancer).then(|| firedancer::Inputs::new(&ctx.regions)),
             ctx,
             _memory: memory,
             result: (0, 0, 0),
@@ -274,17 +352,37 @@ impl State {
         let c = &mut self.ctx;
         let mut regs = c.run.regs;
         let mut cu = c.cu as i64;
-        if engine == Trjitt {
-            let rc = unsafe {
-                execute(
-                    p.jit.as_ref().unwrap().0,
-                    ptr::from_mut(c).cast(),
-                    c.regions.as_mut_ptr(),
-                    c.regions.len(),
+        let state = ptr::from_mut(c).cast();
+        let r = c.regions.as_mut_ptr();
+        let n = c.regions.len();
+        let rc = unsafe {
+            match engine {
+                Trjitt | Quick | Tiered | Baseline => {
+                    let h = &p.native[&engine];
+                    Some(execute(h.0, state, r, n, regs.as_mut_ptr(), &mut cu, h.1))
+                }
+                #[cfg(firedancer)]
+                Firedancer => Some(firedancer::fd_execute(
+                    p.fd.as_ref().unwrap().0,
+                    state,
+                    r,
+                    n,
                     regs.as_mut_ptr(),
                     &mut cu,
-                )
-            };
+                    self.fd.as_ref().unwrap().0,
+                )),
+                #[cfg(feature = "llvm")]
+                Llvm => Some(p.oracle.as_ref().unwrap().invoke(
+                    state,
+                    r,
+                    n,
+                    regs.as_mut_ptr(),
+                    &mut cu,
+                )),
+                _ => None,
+            }
+        };
+        if let Some(rc) = rc {
             let status = match rc {
                 0 => 0,
                 7 => 2,
@@ -294,12 +392,7 @@ impl State {
             };
             self.result = (status, regs[0], cu.try_into().unwrap());
         } else {
-            let exe = if engine == Lean {
-                p.lean.as_ref()
-            } else {
-                p.agave.as_ref()
-            }
-            .unwrap();
+            let exe = p.exe(engine);
             let stack = c.regions[0].len as usize;
             let mut vm = EbpfVm::new(exe.get_loader().clone(), exe.get_sbpf_version(), c, stack);
             vm.registers[..11].copy_from_slice(&regs);
@@ -310,6 +403,10 @@ impl State {
             };
             let (_, result) = vm.execute_program(exe, &mut mode, frames);
             assert_eq!(matches!(mode, ExecutionMode::Interpreted), engine == Rust);
+            #[cfg(feature = "llvm-profile")]
+            if engine == Rust {
+                profile::collect(&p.key, exe, &vm.register_trace);
+            }
             let (status, r0) = match result {
                 ProgramResult::Ok(v) => (0, v),
                 ProgramResult::Err(EbpfError::SyscallError(_)) => (2, vm.registers[0]),
@@ -373,31 +470,55 @@ fn measure<T>(label: &str, f: impl FnOnce() -> T) -> (T, u128, [u64; 5]) {
     (v, ns, counts)
 }
 
-fn compile(p: &mut Program, l: &Arc<BuiltinProgram<Context>>, t: bool) {
+fn compile(p: &mut Program, l: &Arc<BuiltinProgram<Context>>, engine: Engine) {
     let (bytes, ns, [ins, cy, br, bm, dram]) =
-        measure(if t { "compile-Trjitt" } else { "compile-Agave" }, || {
-            if t {
+        measure(&format!("compile-{engine:?}"), || match engine {
+            Trjitt | Quick | Tiered | Baseline => {
                 let mut ptr = ptr::null_mut();
-                let rc = unsafe {
-                    lean_svm_jit_compile_program(p.elf.as_ptr(), p.elf.len() as u64, &mut ptr)
+                let mode = match engine {
+                    Quick => 2,
+                    Tiered => 3,
+                    Baseline => -1,
+                    _ => 0,
                 };
-                assert_eq!(rc, 0, "compile {}", p.key);
-                p.jit = Some(Native(ptr));
-                unsafe { lean_svm_jit_program_code_len(ptr) as usize }
-            } else {
+                let rc =
+                    unsafe { native_compile(p.elf.as_ptr(), p.elf.len() as u64, mode, &mut ptr) };
+                assert_eq!(rc, 0, "{engine:?} compile {}", p.key);
+                let old = (engine == Baseline) as i32;
+                p.native.insert(engine, Native(ptr, old));
+                unsafe { native_size(ptr, old) as usize }
+            }
+            #[cfg(firedancer)]
+            Firedancer => {
+                p.fd = Some(firedancer::Program::load(&p.elf));
+                0
+            }
+            _ => {
                 let exe = Executable::from_elf(&p.elf, l.clone()).unwrap();
                 exe.verify::<RequisiteVerifier>().unwrap();
-                exe.jit_compile_agave().unwrap();
+                match engine {
+                    Agave => exe.jit_compile_agave().unwrap(),
+                    #[cfg(feature = "lean-jit")]
+                    LeanJit => exe.jit_compile_lean().unwrap(),
+                    #[cfg(feature = "lean-jit")]
+                    LeanLazy => exe.jit_compile_lean_lazy().unwrap(),
+                    _ => unreachable!(),
+                }
                 let size = exe.get_compiled_program().unwrap().machine_code_length();
-                p.agave = Some(exe);
+                if engine == Agave {
+                    p.agave = Some(exe);
+                } else {
+                    p.other.insert(engine, exe);
+                }
                 size
             }
         });
-    assert!(bytes > 0);
+    if matches!(engine, Trjitt | Quick | Tiered | Baseline | Agave) {
+        assert!(bytes > 0);
+    }
     println!(
-        "compile,{},{},{bytes},{ns},{ins},{cy},{br},{bm},{dram}",
-        p.key,
-        if t { "Trjitt" } else { "Agave" }
+        "compile,{},{engine:?},{bytes},{ns},{ins},{cy},{br},{bm},{dram}",
+        p.key
     );
 }
 
@@ -433,6 +554,15 @@ fn main() {
     let dir = Path::new(&args[1]);
     let rounds: usize = args[2].parse().unwrap();
     let filter = args.get(3).map(String::as_str).unwrap_or("");
+    let chosen = engines();
+    println!(
+        "engines,{}",
+        chosen
+            .iter()
+            .map(|e| format!("{e:?}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     let loader = loader();
     let mut programs: Vec<Program> = vec![];
     let mut runs = vec![];
@@ -449,9 +579,13 @@ fn main() {
                 programs.push(Program {
                     key: key.into(),
                     elf,
-                    jit: None,
+                    native: BTreeMap::new(),
                     agave: None,
-                    lean: None,
+                    other: BTreeMap::new(),
+                    #[cfg(firedancer)]
+                    fd: None,
+                    #[cfg(feature = "llvm")]
+                    oracle: None,
                 });
                 programs.len() - 1
             });
@@ -462,9 +596,53 @@ fn main() {
     if env::var_os("BLOCK_STAT").is_none() {
         unsafe { pmu_init() }
     }
-    for (i, p) in programs.iter_mut().enumerate() {
-        for t in [i % 2 == 0, i % 2 == 1] {
-            compile(p, &loader, t);
+    unsafe {
+        native_init(
+            chosen.contains(&Baseline) as i32,
+            (chosen.contains(&Quick) || chosen.contains(&Tiered)) as i32,
+        );
+    }
+    let mut compilers: Vec<_> = chosen
+        .iter()
+        .copied()
+        .filter(|e| match *e {
+            Rust | Lean => false,
+            #[cfg(feature = "llvm")]
+            Llvm => false,
+            _ => true,
+        })
+        .collect();
+    for p in &mut programs {
+        for &engine in &compilers {
+            compile(p, &loader, engine);
+        }
+        if compilers.len() > 1 {
+            compilers.rotate_left(1);
+        }
+        // The reference loader supplies the text census and mapping metadata
+        // even in single-engine qualification and perf runs.
+        if p.agave.is_none() {
+            let exe = Executable::from_elf(&p.elf, loader.clone()).unwrap();
+            exe.verify::<RequisiteVerifier>().unwrap();
+            p.agave = Some(exe);
+        }
+        #[cfg(feature = "llvm")]
+        if chosen.contains(&Llvm) {
+            p.oracle = Some(oracle::Program::load(&p.key, p.agave.as_ref().unwrap()));
+        }
+        #[cfg(firedancer)]
+        if let Some(fd) = &p.fd {
+            let e = p.agave.as_ref().unwrap();
+            assert_eq!(
+                fd.1,
+                [
+                    e.get_entrypoint_instruction_offset() as u64,
+                    e.get_text_bytes().1.len() as u64 / 8,
+                    e.get_sbpf_version() as u64
+                ],
+                "{}",
+                p.key
+            );
         }
         let (_, text) = p.agave.as_ref().unwrap().get_text_bytes();
         let mut count = 0;
@@ -487,44 +665,59 @@ fn main() {
             (r.entry, r.slots, r.version)
         );
     }
-    let prepare = |engine| {
-        runs.iter()
-            .map(|r| {
-                let p = &programs[r.program];
-                State::new(
-                    r.clone(),
-                    if engine == Lean { &p.lean } else { &p.agave }
-                        .as_ref()
-                        .unwrap(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
+    let warm: Vec<_> = chosen.iter().copied().filter(|e| *e != Lean).collect();
     for round in 0..=rounds {
-        let mut order = [Trjitt, Agave, Rust];
-        order.rotate_left(round % 3);
-        if (round / 3) % 2 != 0 {
+        let mut order = warm.clone();
+        let n = order.len();
+        if n == 0 {
+            break;
+        }
+        order.rotate_left(round % n);
+        if (round / n) % 2 != 0 {
             order.reverse()
         }
         for engine in order {
-            replay(&mut prepare(engine), &programs, engine, round);
+            let mut states: Vec<_> = runs
+                .iter()
+                .map(|r| State::new(r.clone(), programs[r.program].exe(engine), engine))
+                .collect();
+            replay(&mut states, &programs, engine, round);
+            #[cfg(feature = "llvm-profile")]
+            if engine == Rust {
+                assert_eq!(rounds, 0);
+                for p in &programs {
+                    profile::write(&p.key, p.exe(Agave), Path::new("profiles"));
+                }
+            }
+            for p in &programs {
+                let bytes = match engine {
+                    Tiered => unsafe { native_size(p.native[&Tiered].0, 0) as usize },
+                    #[cfg(feature = "lean-jit")]
+                    LeanLazy => p
+                        .exe(engine)
+                        .get_compiled_program()
+                        .unwrap()
+                        .machine_code_length(),
+                    _ => break,
+                };
+                println!("active,{round},{engine:?},{},{bytes}", p.key);
+            }
         }
     }
-    if env::var("BLOCK_STAT").is_ok_and(|s| s != "Lean") {
-        return;
+    if chosen.contains(&Lean) {
+        assert_eq!(env::var("SBPF_JIT_BACKEND").as_deref(), Ok("trjitt-sem"));
+        for p in &mut programs {
+            let exe = Executable::from_elf(&p.elf, loader.clone()).unwrap();
+            exe.jit_compile_trjitt().unwrap();
+            assert_eq!(exe.get_compiled_program().unwrap().machine_code_length(), 0);
+            p.other.insert(Lean, exe);
+        }
+        let mut states: Vec<_> = runs
+            .iter()
+            .map(|r| State::new(r.clone(), programs[r.program].exe(Lean), Lean))
+            .collect();
+        replay(&mut states, &programs, Lean, 0);
     }
-    assert_eq!(env::var("SBPF_JIT_BACKEND").as_deref(), Ok("trjitt-sem"));
-    for p in &mut programs {
-        let exe = Executable::from_elf(&p.elf, loader.clone()).unwrap();
-        exe.jit_compile_trjitt().unwrap();
-        assert_eq!(exe.get_compiled_program().unwrap().machine_code_length(), 0);
-        p.lean = Some(exe);
-    }
-    let mut states: Vec<_> = runs
-        .iter()
-        .map(|r| State::new(r.clone(), programs[r.program].lean.as_ref().unwrap()))
-        .collect();
-    replay(&mut states, &programs, Lean, 0);
     println!("verified,{},{}", runs.len(), rounds);
 }
 

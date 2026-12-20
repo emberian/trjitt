@@ -10,3 +10,8 @@ path = "main.rs"
 
 [dependencies]
 solana-sbpf = { path = "../sbpf", default-features = false, features = ["jit", "trjitt-jit"] }
+
+[features]
+lean-jit = ["solana-sbpf/lean-jit"]
+llvm = []
+llvm-profile = ["solana-sbpf/tracer"]

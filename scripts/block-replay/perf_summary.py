@@ -12,6 +12,10 @@ def read(directory, phase):
     assert 'Performance counter stats' in text
     count, programs = map(int, re.search(r'^loaded,(\d+),(\d+)$', text, re.M).groups())
     assert count > 0 and programs > 0
+    engine = phase.removeprefix("compile-")
+    if re.search(r'^engines,', text, re.M):
+        assert re.search(fr'^engines,{engine}$', text, re.M)
+        assert re.search(fr'^verified,{count},\d+$', text, re.M)
     intervals = text.count('Events enabled')
     assert intervals > 0
     if phase.startswith('compile-'):
@@ -41,10 +45,16 @@ def read(directory, phase):
 def collect(out, directories):
     rows = []
     for i, directory in enumerate(directories, 1):
-        for name in ('Trjitt', 'Agave', 'Rust', 'compile-Trjitt', 'compile-Agave'):
+        manifest = directory / 'phases.txt'
+        if manifest.exists():
+            phases = manifest.read_text().splitlines()
+            assert phases and len(set(phases)) == len(phases)
+        else:
+            phases = ['Trjitt', 'Agave', 'Rust', 'compile-Trjitt', 'compile-Agave']
+            if (directory / 'Lean.log').exists():
+                phases.append('Lean')
+        for name in phases:
             rows.append([i, *read(directory, name)])
-        if (directory / 'Lean.log').exists():
-            rows.append([i, *read(directory, 'Lean')])
     assert rows
     with (out / 'perf.csv').open('w') as f:
         w = csv.writer(f, lineterminator='\n')

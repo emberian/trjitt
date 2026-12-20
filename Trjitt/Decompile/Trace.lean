@@ -1,3 +1,6 @@
+import Trjitt.Decompile.AutoLift
+import Trjitt.Decompile.TransferPaths
+import Trjitt.Decompile.V3
 import Trjitt.Decompile.Replay
 import Trjitt.Decompile.Multi3
 import Trjitt.Decompile.Witness
@@ -186,8 +189,74 @@ private def token2022StaticRegression (elf22 : ByteArray) : IO Unit := do
   IO.println <| "Token-2022 static TransferChecked certified (165B plain 1791 CU, " ++
     "170B ImmutableOwner ATAs 2031 CU, 207B KYC PermanentDelegate + 170B ATAs 3011 CU)"
 
+/-- Run the public CLI and ask Lean to elaborate its actual output.
+Keep the generated modules for inspection. -/
+private def checkLift (file ns : String) (limit : Nat) (guards : List Nat)
+    (extra : Array String := #[]) : IO Unit := do
+  let dest := s!"/tmp/trjitt_autolift_test_{ns}_{← IO.Process.getPID}.lean"
+  let cmd := (← IO.appPath).toString
+  let lifted ← IO.Process.output { cmd, args := #["--lift", file, "--max-blocks", toString limit,
+    "--ns", ns, "--out", dest] ++ extra }
+  unless lifted.exitCode == 0 do throw (IO.userError (lifted.stdout ++ lifted.stderr))
+  -- Make an empty or branch-free proposal fail elaboration as well.
+  IO.FS.withFile dest .append fun h => do
+    h.putStrLn s!"#trjitt_verify_axioms {ns}.entry_wp"
+    for pc in guards do h.putStrLn s!"#trjitt_verify_axioms {ns}.arms_{pc}"
+  let checked ← IO.Process.output { cmd := "lake", args := #["env", "lean", "-DwarningAsError=true", dest] }
+  unless checked.exitCode == 0 do throw (IO.userError (checked.stdout ++ checked.stderr))
+  IO.println s!"Kernel checked {dest} {lifted.stderr.trimAscii}"
+
+/-- Exercise each program error with the budgets of TransferCertificate.scenario.
+The zero-amount delegate path clears its tag before rejecting the owner. -/
+private def checkTransferResults {elf : ByteArray} (c : Token.TransferCertificate elf)
+    (b : ByteArray) : IO Unit := do
+  let data := Layout.data Token.srcHeader
+  let flag := data + Token.Account.delegateTagAt
+  let state := data + Token.Account.stateAt
+  let zero := (write64 b (Token.ixData b + 1) 0).set! (Token.srcHeader + 40) 0
+  let delegate := blitBytesSlice (zero.set! flag 1) (data + 76) b (Token.authHeader + 8) 32
+  let cases : List (ByteArray × UInt64) :=
+    [(b, 0), (b.set! state 3, 0x400000000), (delegate, 0x700000000),
+     (b.set! (Token.authHeader + 1) 0, 0x800000000), (b.set! state 0, 0xa00000000),
+     (write64 b (data + Token.Account.amountAt) 1, 1), (b.set! data 0, 3),
+     (b.set! (data + 32) 0, 4), (b.set! state 2, 17)]
+  for (input, expected) in cases do
+    let (code, bytes) := match Token.processTransfer input with
+      | .ok out => (0, out)
+      | .err e out => (e.toCode, out)
+    let vm := scenarioVm c.image c.prog input 268
+    let .halt .ok t := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 168 vm
+      | throw (IO.userError s!"Transfer did not exit normally for code {expected}")
+    unless expected == code && code == t.getReg 0 && bytes == t.mem.input.data do
+      throw (IO.userError s!"Transfer output mismatch for code {expected}")
+    if code == 0x700000000 && bytes.get! flag != 0 then
+      throw (IO.userError "expected the delegate tag to clear before rejection")
+  IO.println "Transfer exact post-state passed for success and all eight errors"
+
+private def checkStatic (elf b : ByteArray) : IO Unit := do
+  let c ← IO.ofExcept (Token.certifyTransfer elf)
+  checkTransferResults c b
+  let corrupt := elf.set! (c.image.textFileOff + 8 * 5184 + 2) 161
+  if (Token.certifyTransfer corrupt).isOk then throw (IO.userError "unexpected Transfer certificate")
+  let market ← pinned "lean_proof_market.so"
+  let _ ← IO.ofExcept (V3.certifyMarket market)
+  let vault := s!"/tmp/trjitt_autolift_test_vault_{← IO.Process.getPID}.so"
+  IO.FS.writeBinFile vault V3.v3VaultElf
+  checkLift vault "VaultLift" 64 [2, 5, 39, 40]
+  -- Split the first block at PC 1, the conditional jump. Both successors
+  -- reach the exit. This also exercises sectionless legacy input.
+  let text : ByteArray := ⟨#[0xb7,0,0,0,0,0,0,0, 0x15,1,1,0,0,0,0,0,
+    0xb7,0,0,0,1,0,0,0, 0x95,0,0,0,0,0,0,0]⟩
+  for (ver, ns) in [(Version.v1, "V1Lift"), (Version.v2, "V2Lift")] do
+    let file := s!"/tmp/trjitt_autolift_test_{ns}_{← IO.Process.getPID}.so"
+    IO.FS.writeBinFile file (writeElf ver text)
+    checkLift file ns 3 [1] #["--entry", "1"]
+  checkLift "corpus/mainnet/lean_proof_market.so" "MarketLift" 16 [7, 16]
+  checkLift "corpus/mainnet/spl_token.so" "TransferLift" 16 [226, 337]
+
 def main (args : List String) : IO Unit := do
   match args with
+  | "--lift" :: file :: opts => AutoLift.runCli file opts
   | ["--emit", elfPath, inputPath] =>
     IO.print (← emitPath (← IO.FS.readBinFile elfPath) (← IO.FS.readBinFile inputPath) "Example" "examplePath")
   | [] | ["--check"] | ["--emit"] =>
@@ -198,6 +267,7 @@ def main (args : List String) : IO Unit := do
     if args != ["--emit"] then
       unless proposal == (← IO.FS.readFile "Trjitt/Decompile/Transfer.lean") do
         throw (IO.userError "Transfer.lean differs from the emitted module")
+      if args == ["--check"] then checkStatic elf sc.input
       regression elf sc.input
       unless (← emitPath elf (transferCheckedInput .empty) "SplToken" "transferChecked") ==
           (← IO.FS.readFile "Trjitt/Decompile/Checked.lean") do
@@ -213,4 +283,4 @@ def main (args : List String) : IO Unit := do
     IO.print (← emitPath (← pinned "spl_token.so") (transferCheckedInput .empty) "SplToken" "transferChecked")
   | ["--sym"] =>
     Sym.probeTransferChecked (← IO.ofExcept (Trjitt.Decompile.decompile (← pinned "spl_token_2022.so")))
-  | _ => throw (IO.userError "usage: trjitt-decompile [--check | --emit [ELF INPUT] | --emit-checked | --sym]")
+  | _ => throw (IO.userError "usage: trjitt-decompile [--lift ELF [--entry PC] [--max-blocks N] [--ns NAME] [--out FILE] | --check | --emit [ELF INPUT] | --emit-checked | --sym]")

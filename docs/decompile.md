@@ -1,13 +1,77 @@
 # Proof-producing sBPF decompilation
 
-The legacy SPL Token owner path has a static guard and a reference theorem
-for every input satisfying it. Token-2022 has universally quantified
-static-precondition theorems for base 165-byte accounts, mainnet 170-byte
-`ImmutableOwner` associated token accounts, and extended KYC
-(`DefaultAccountState` + `PermanentDelegate`) mints, alongside generated
-component functions, symbolic balance updates and per-execution fee/hook
-certificates. A successful check proves a result about `Sbpf.runFuel` from
-the ELF entry. A rejected check makes no claim about the transaction.
+## Static lifting
+
+Build the executable once and give it an ELF. The output is a Lean module.
+No transaction buffer or branch hints are needed.
+
+```sh
+lake build trjitt-decompile
+.lake/build/bin/trjitt-decompile --lift corpus/mainnet/spl_token.so \
+  --entry 225 --max-blocks 16 --ns TokenDispatch --out /tmp/TokenDispatch.lean
+lake env lean /tmp/TokenDispatch.lean
+```
+
+[AutoLift](../Trjitt/Decompile/AutoLift.lean) accepts sBPF v0 through v3.
+PCs count eight-byte slots. The default entry is the ELF entry. An interior
+start splits the containing block. Omit `--out` for stdout, `--ns` for
+`Lifted`, or `--max-blocks` to emit the whole static closure. The coverage
+line on stderr compares the breadth-first selection with that closure.
+Instruction counts exclude LDDW high words. Slot counts include them and
+use the full text size as denominator.
+
+Static discovery follows both branch arms, direct callees and call return
+sites. It stops acyclic segments at joins, cyclic components, calls, syscalls
+and exits. Indirect callees have no guessed target. An unresolved landing,
+a destination outside the selection or a depleted visit bound transfers the
+actual VM to the caller's boundary predicate.
+
+* `TokenDispatch.checkElf elf` constructs an `ImageCert elf` by loading and
+  verifying with `AgaveConfig.forElf`, then comparing each emitted word and
+  decoded instruction with the relocated program. Only selected code is
+  pinned. Off-path bytes and data can differ.
+* `block_225` computes a predicate from the entry state, a join continuation
+  `K` and a halt postcondition `Φ`. `arms_226` exposes the two conditional
+  obligations. `block_225_wp` proves a bounded `WPK`. `block_225_wpn`
+  adds the instruction bound for the continuation.
+* `segment_225_wp` composes the acyclic region. `entry_wp` executes the
+  entry block and up to `visits` more blocks, with a proof obligation
+  `∀ t, K t → WP c.prog sys Φ t` at the boundary. The caller can use
+  `WP.cut`, `WP.call` or `WP.loop_wf` there. CFG edges schedule work.
+  Soundness follows from the checked fetches and reference steps.
+
+## Certified programs and caller proofs
+
+[TransferPaths](../Trjitt/Decompile/TransferPaths.lean) proves
+`Token.TransferCertificate.scenario` for every three-account tag-3 input
+satisfying [`Token.Input`](../Trjitt/Decompile/TransferSpec.lean), with at
+least 168 instructions and 268 CU. The result covers owner, delegate,
+multisig-shaped authority, zero-amount and native-account paths. VM exit
+is `.ok` even for a rejected instruction. Register zero carries the exact
+program error. The eight errors are invalid account data, incorrect
+program ID, missing signature, uninitialized account, insufficient funds,
+mint mismatch, owner mismatch and frozen account. The zero-amount delegate
+path can update the allowance before a program-owner rejection. The theorem
+describes that write. Token conservation additionally uses `Fits`.
+
+[V3](../Trjitt/Decompile/V3.lean) exports a closed certificate for a
+56-instruction vault. `v3Vault_elf_runFuel_all` covers every buffer length
+with at least 47 CU, including the first inaccessible load on truncated
+input. `v3Vault_wp` gives the caller a decision tree over initial bytes at
+sizes of 10,384 or more. The tree determines the exact result code, cost
+and writes. For `lean_proof_market.so`, `certifyMarket` pins the entry and
+selected continuations. `market_short_runFuel` proves the zero-account,
+empty-instruction rejection. `market_clock_wp` follows the static Clock
+syscall at PC 30 through the load of the timestamp into r7 at PC 34.
+
+[HigherOrderCF](../Trjitt/Decompile/HigherOrderCF.lean) distinguishes exact
+termination from a caller running out of instruction fuel. `run_wp` gives
+the continuation an extended symbolic world with the accumulated path
+conditions. `plan_sound_wp` handles linked symbolic segments.
+[TlvAlgebra.kyc_extensions_wp](../Trjitt/Decompile/TlvAlgebra.lean) carries
+a disjoint spatial frame through the certified permanent-delegate transfer.
+It preserves the mint's exact default-state and delegate records and allows
+the caller to fold them in either order.
 
 ## Reproduce
 
@@ -18,8 +82,10 @@ lake exe trjitt-decompile --check
 lake env lean TransferReplay.lean
 ```
 
-The first command needs no corpus. The regression (also the executable's
-default) checks both `spl_token.so` and `spl_token_2022.so` in `corpus/mainnet`
+The first command needs no corpus. The explicit `--check` also invokes
+`--lift` and runs `lake env lean` on generated files for all four versions.
+It needs `lean_proof_market.so` alongside the token images. The default
+regression checks both `spl_token.so` and `spl_token_2022.so` in `corpus/mainnet`
 against [the manifest](../corpus/mainnet.sha256), regenerates
 [Transfer.lean](../Trjitt/Decompile/Transfer.lean) and
 [Checked.lean](../Trjitt/Decompile/Checked.lean) byte for byte, and runs
@@ -244,10 +310,9 @@ fee path's caller state at 46376.
 over symbolic states: registers and memory contents are expressions over
 the serialized input bytes, while PCs, call frames and every address stay
 concrete. A branch whose condition does not fold follows a hint (or an
-oracle input) and records the condition it assumed. The run fails rather
-than guess on a symbolic address, an indirect call, a syscall other than
-`sol_memcpy_` and `sol_log_`, a division by a symbolic or zero divisor, or
-a charge past its compute budget. Instruction loads and stores dispatch as
+oracle input) and records the condition it assumed. The run rejects unresolved addresses and indirect
+targets, syscalls outside the context's supported keys and charges past
+its compute budget. Instruction loads and stores dispatch as
 `loadWithCfg` and `storeWithCfg`, including v0 stack frame gaps.
 
 [SymStep](../Trjitt/Decompile/SymStep.lean) proves it once for every
@@ -357,9 +422,18 @@ checks both the real PDA derivation and a stubbed address lookup across
 continuing and aborting CPI outcomes. Its CPI entry is proved to meet
 the CPI contract with an empty footprint, so `Pending.protected` applies.
 
-To extend coverage, use `--emit ELF INPUT` with a serialized input for
-straight-line v0 input paths. For calls or loops, compile the image, choose
-component checkpoints and annotate the live reads of new update regions.
-The remaining work includes static acceptance conditions for Token-2022,
-additional layouts, multisig, aliases, native transfers, error paths,
-general loop invariants, runtime account authentication and ledger commit.
+[StepIndexedCpi](../Trjitt/Decompile/StepIndexedCpi.lean) uses the CU
+charge before invocation to justify a strictly smaller index at reentry.
+`foreign_ownership_wall` requires a CPI footprint contract, monotone
+credits and a world invariant stable under those writes.
+`hook_pending_balances` carries the three protected words to the final
+outcome given callee and residual-program safety. The executable
+`reentrant_depth2_witness` uses a separate modeled program with a CPI at
+the same PC. Three invocations move balances from 600/400 to 570/430 and
+preserve the private sentinel. It does not assert that the deployed runtime
+permits arbitrary reentry.
+
+Use `--emit ELF INPUT` for straight-line v0 paths with a serialized input.
+For new static proofs, start with `--lift` and supply the domain invariants,
+callee specifications and loop variants at the boundaries. Runtime account
+authentication, transaction rollback and ledger commit remain separate.

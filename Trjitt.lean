@@ -103,3 +103,9 @@ import Trjitt.MainnetBench
 import Trjitt.CAbiExports
 import Trjitt.Decompile.SymPlan
 import Trjitt.Decompile.Token2022Static
+import Trjitt.Decompile.TransferPaths
+import Trjitt.Decompile.V3
+import Trjitt.Decompile.HigherOrderCF
+import Trjitt.Decompile.TlvAlgebra
+import Trjitt.Decompile.StepIndexedCpi
+import Trjitt.Decompile.AutoLift

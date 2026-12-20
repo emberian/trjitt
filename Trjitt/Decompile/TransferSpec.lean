@@ -115,6 +115,17 @@ def settle (b d : ByteArray) : Result :=
     else .err .incorrectProgramId d
   else .ok (moveTokens b d)
 
+/-- Authority validation, then `k`. -/
+def withAuthority (b : ByteArray) (k : Result) : Result :=
+  match checkAuthority b with
+  | some e => .err e b
+  | none => k
+
+/-- A delegate debit after the delegate's authority is validated. -/
+def delegateStep (b : ByteArray) : Result :=
+  if (readAccount b (data srcHeader)).delegatedAmount < amountArg b then .err .insufficientFunds b
+  else settle b (delegateDebit b)
+
 def processTransfer (b : ByteArray) : Result :=
   let src := readAccount b (data srcHeader)
   let dst := readAccount b (data dstHeader)
@@ -127,17 +138,9 @@ def processTransfer (b : ByteArray) : Result :=
   else if src.state = 2 ∨ dst.state = 2 then .err .accountFrozen b
   else if src.amount < amt then .err .insufficientFunds b
   else if src.mint ≠ dst.mint then .err .mintMismatch b
-  else if src.hasDelegate ∧ src.delegate = auth.key then
-    match checkAuthority b with
-    | some e => .err e b
-    | none =>
-      if src.delegatedAmount < amt then .err .insufficientFunds b
-      else settle b (delegateDebit b)
+  else if src.hasDelegate ∧ src.delegate = auth.key then withAuthority b (delegateStep b)
   else if src.owner ≠ auth.key then .err .ownerMismatch b
-  else
-    match checkAuthority b with
-    | some e => .err e b
-    | none => settle b b
+  else withAuthority b (settle b b)
 
 /-- A serialized Transfer with three non-duplicate accounts whose first two
 have the 165-byte token account length. These are the facts the program
@@ -240,7 +243,7 @@ theorem processTransfer_ok (h : processTransfer b = .ok out) :
         out = if amt = 0 then b else moveTokens b b)) := by
   intro src dst auth amt
   unfold processTransfer at h
-  simp only at h
+  simp only [withAuthority, delegateStep] at h
   split at h; · cases h
   split at h; · cases h
   split at h; · cases h

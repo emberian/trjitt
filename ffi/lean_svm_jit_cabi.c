@@ -635,6 +635,8 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
 
     uint64_t h1 = 0, h2 = 0;
     cabi_hash128(code, (size_t)code_len, &h1, &h2);
+    /* Spread multiple entry points of the same text across the table. */
+    h1 ^= entry_pc ^ sbpf_ver;
     h1 ^= cabi_mix64(mode); /* independent quick, full and tiered cache entries */
 
     /* Fast path: concurrent cache lookup under a read lock (ZERO mutex serialization across threads!). */

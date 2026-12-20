@@ -614,6 +614,28 @@ static int64_t window_callback(TrjittNativeCtx *ctx) {
     return 0;
 }
 
+/* Keep native code on the return stack while displacing its cache entry.
+ * The invocation owns a reference even after the cache drops its own. */
+static int64_t churn_cache_cb(LeanSvmJitContext *outer) {
+    for (int i = 0; i < 4096; ++i) {
+        SbpfWord inner[] = {sbpf(0xb7, 0, 0, 0, i), sbpf(0x95, 0, 0, 0, 0)};
+        LeanSvmJitContext ctx = {.cu_remaining = 5};
+        int64_t rc = lean_svm_jit_exec_native((const uint8_t *)inner, sizeof(inner),
+                                              3, LEAN_SVM_MODE_EAGER, &ctx);
+        CHECK(rc == 0 && ctx.regs[0] == (uint64_t)i, "cache rollover returned wrong program");
+    }
+    outer->regs[0] = 41;
+    return 0;
+}
+
+static void test_reentrant_cache_rollover(void) {
+    SbpfWord code[] = {sbpf(0x85, 0, 0, 0, 1), sbpf(0x07, 0, 0, 0, 1), sbpf(0x95, 0, 0, 0, 0)};
+    LeanSvmJitContext ctx = {.cu_remaining = 5, .syscall_trampoline = (uintptr_t)churn_cache_cb};
+    int64_t rc = lean_svm_jit_exec_native((const uint8_t *)code, sizeof(code),
+                                          3, LEAN_SVM_MODE_EAGER, &ctx);
+    CHECK(rc == 0 && ctx.regs[0] == 42, "resume active code after cache rollover");
+}
+
 static void test_syscall_windows(void) {
     SbpfWord code[] = {
         sbpf(0x85, 0, 0, 0, 1), sbpf(0x85, 0, 0, 0, 2),
@@ -773,6 +795,7 @@ int main(int argc, char **argv) {
     test_host_entry();
     test_presets();
     test_syscall_windows();
+    test_reentrant_cache_rollover();
     test_exec_native_callreg_and_syscalls();
     test_run_elf_and_litesvm();
 

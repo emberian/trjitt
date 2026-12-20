@@ -102,3 +102,4 @@ import Trjitt.Bench
 import Trjitt.MainnetBench
 import Trjitt.CAbiExports
 import Trjitt.Decompile.SymPlan
+import Trjitt.Decompile.Token2022Static

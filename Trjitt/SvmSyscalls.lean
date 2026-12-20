@@ -2392,12 +2392,12 @@ theorem mainnet_syscalls_and_serializer_witness :
 example :
     (let cfg : AgaveConfig := { stackFrameSize := 16, enableStackFrameGaps := true }
       let stReg : MemRegion :=
-        { vaddr := 0x200000000, data := ByteArray.mk (Array.replicate 48 0), writable := true }
+        { vaddr := 0x200000000, data := ⟨(List.range 48).toArray.map fun _ => 0⟩, writable := true }
       stReg.sliceOffset cfg 0x200000020 8 == some 16 &&
       stReg.sliceOffset cfg 0x200000010 1 == none &&
       stReg.sliceOffset cfg 0x20000000C 8 == some 12 &&
       stReg.sliceOffset cfg 0x200000048 16 == none) = true := by
-  decide
+  decide +kernel
 
 /-- `sol_memcmp_` with its result at input offset 1: the runtime's alignment check fails when the
     input buffer starts 16-aligned on the host, passes when it starts at 3 modulo 16, and is
@@ -2405,7 +2405,7 @@ example :
 example :
     (let emptyReg : MemRegion := { vaddr := 0, data := ByteArray.empty, writable := false }
       let inReg : MemRegion :=
-        { vaddr := 0x400000000, data := ByteArray.mk (Array.replicate 16 0), writable := true }
+        { vaddr := 0x400000000, data := ⟨(List.range 16).toArray.map fun _ => 0⟩, writable := true }
       let mem0 : GuestMem := { rodata := emptyReg, stack := emptyReg, heap := emptyReg, input := inReg }
       let regs := ((((Array.replicate 11 (0 : UInt64)).set! 1 0x400000000).set! 2 0x400000008).set! 3 4).set! 4
         0x400000001

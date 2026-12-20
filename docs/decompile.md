@@ -1,10 +1,13 @@
 # Proof-producing sBPF decompilation
 
 The legacy SPL Token owner path has a static guard and a reference theorem
-for every input satisfying it. Token-2022 has generated component functions,
-symbolic balance updates and **per-execution** certificates. A successful
-check proves a result about `Sbpf.runFuel` from the ELF entry. A rejected
-check makes no claim about the transaction.
+for every input satisfying it. Token-2022 has universally quantified
+static-precondition theorems for base 165-byte accounts, mainnet 170-byte
+`ImmutableOwner` associated token accounts, and extended KYC
+(`DefaultAccountState` + `PermanentDelegate`) mints, alongside generated
+component functions, symbolic balance updates and per-execution fee/hook
+certificates. A successful check proves a result about `Sbpf.runFuel` from
+the ELF entry. A rejected check makes no claim about the transaction.
 
 ## Reproduce
 
@@ -276,13 +279,57 @@ translated under `cfg`; `sys_ok_builtin c` proves this for
 with the example TransferChecked input, concrete and with the three amounts
 symbolic.
 
-Open in this lane, in order. A context built from the pinned image whose
-`Agrees` is discharged through `Fetch`, and a kernel-checked run of the
-unextended TransferChecked path; the static precondition is then the
-known bytes plus the recorded conditions, restated over account fields.
-The TLV scan needs a loop rule: the executor keeps addresses concrete, so
-a scan over an arbitrary extension list needs symbolic cursor addresses
-(base plus a variable) and a loop invariant through `iterate_sound`.
+### Universal static-precondition Token-2022 `TransferChecked`
+
+[Token2022Cert](../Trjitt/Decompile/Token2022Cert.lean) discharges `Agrees`
+and initial `Rel` against `AgaveConfig.forElf` (`version = .v0`, entry
+`39404`, `enableStackFrameGaps = true`) for any ELF passing
+`Token2022Static.certify`, and links two `SymPlan` segment instances cut at
+the balance-settlement PC `31775` via `Sym.absStC_same` (`checkPlan2_sound`).
+[Token2022AtaPaths](../Trjitt/Decompile/Token2022AtaPaths.lean) and
+[Token2022KycPaths](../Trjitt/Decompile/Token2022KycPaths.lean) kernel-check
+the symbolic runs, and [Token2022Static](../Trjitt/Decompile/Token2022Static.lean)
+restates the recorded conditions over decoded `Token.Meta` and
+`Token.Account` fields:
+
+```lean
+theorem Token2022Cert.transferChecked_ata170 {elf b : ByteArray} (c : Token2022Cert elf)
+    (srcImm dstImm : Bool) (hpre : Ata170Pre srcImm dstImm b)
+    {sc : SyscallCfg} (hvm : sc.vm = c.prog.cfg)
+    (cu : Int64) (fuel : Nat) (hbud : (ataCu srcImm dstImm : Int) ≤ cu.toInt) :
+    ∃ out,
+      runFuel c.prog (solanaBuiltinSyscallHandler sc) (ataSteps srcImm dstImm + fuel)
+        (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+      out.getReg 0 = 0 ∧
+      out.cu.toInt = cu.toInt - (ataCu srcImm dstImm : Int) ∧
+      Token2022.Balances b out.mem.input.data (Token2022.fields b) 0 ∧
+      out.mem.input.data = Token2022.credited b 0
+```
+
+* `transferChecked_plain165` (`StaticPlain165 b := Ata170Pre false false b`,
+  `1651 + fuel` steps, `1791` CU) covers base 165-byte Token-2022 accounts
+  with an 82-byte mint.
+* `transferChecked_ata170_both` (`StaticAta170 b := Ata170Pre true true b`,
+  `1891 + fuel` steps, `2031` CU) and `transferChecked_ata170` (`1771 + fuel`
+  steps / `1911` CU when one endpoint is 170 bytes) cover mainnet 170-byte
+  `ImmutableOwner` associated token accounts (`AccountType::Account = 2` at
+  `+165` and `ExtensionType::ImmutableOwner = 7`, length `0`, at `+166..170`).
+* `transferChecked_kyc_ata170` and `transferChecked_kyc_permanent_delegate`
+  (`KycAta170Pre byPermDelegate b`, `2871 + fuel` steps / `3011` CU for
+  `byPermDelegate = true`, `2863 + fuel` steps / `3003` CU for `false`) cover
+  a 207-byte extended mint carrying `DefaultAccountState` (tag `6`, length
+  `1`) and `PermanentDelegate` (tag `12`, length `32`) paired with two
+  170-byte `ImmutableOwner` ATAs, proving on the relocated bytecode that the
+  mint's permanent delegate transfers tokens out of `src` without the account
+  owner's signature.
+* `credited_untouched` proves the full byte frame outside the four 4-byte
+  original-length header stamps and two 8-byte balance words, and
+  `Token2022Static.Witnesses` provides closed pure-kernel witnesses for every
+  precondition (checked against `corpus/mainnet/spl_token_2022.so` in
+  `trjitt-decompile --check`).
+
+An unbounded TLV scan over an arbitrary extension list still needs a symbolic
+cursor loop rule through `iterate_sound`.
 The syscall slice functions (`resolveReadSlice`, `blitGuestSliceFrom`,
 `Contract.locate`, the executor's `readRegion` and `writeRegion`) translate
 a stack slice by `MemRegion.sliceOffset`, the runtime's rule: on a gapped
@@ -303,9 +350,11 @@ spend CU. W must include all writable aliases. The two balances and the
 supply survive the call, on both outcomes, only if `W` misses all 24 bytes.
 A permitted overlap gives no such guarantee. The two outcomes
 resume at the returned VM or halt with PC reset to the call site. No CPI privilege
-check, rollback or subsequent write-back is inferred. The built-in handler
-aborts at the earlier address lookup. The regression uses a test double
-for address lookup and both CPI outcomes. Its CPI entry is proved to meet
+check, rollback or subsequent write-back is inferred. With real PDA derivation
+in `solanaBuiltinSyscallHandler`, the built-in handler derives the extra-account
+meta list PDA and aborts directly at the CPI site (`PC 44340`); the regression
+checks both the real PDA derivation and a stubbed address lookup across
+continuing and aborting CPI outcomes. Its CPI entry is proved to meet
 the CPI contract with an empty footprint, so `Pending.protected` applies.
 
 To extend coverage, use `--emit ELF INPUT` with a serialized input for

@@ -3,6 +3,7 @@ import Trjitt.Decompile.Multi3
 import Trjitt.Decompile.Witness
 import Trjitt.Decompile.CheckedInput
 import Trjitt.Decompile.SymProbe
+import Trjitt.Decompile.Token2022Static
 import Trjitt.MainnetInputs
 
 /-!
@@ -151,6 +152,40 @@ private def checkedRegression (elf : ByteArray) : IO Unit := do
   IO.println <| s!"TransferChecked passed, 105 CU, source {readU64LE b checkedSrc} → 750000, " ++
     s!"destination {readU64LE b checkedDst} → 250005, one stack spill"
 
+private def token2022StaticRegression (elf22 : ByteArray) : IO Unit := do
+  let c ← match Token2022Static.certify elf22 with
+    | .ok c => pure c
+    | .error e => throw (IO.userError e)
+  -- Perturb the store offset at PC 31779 (`stx .b8 [r2+64], r3` -> `stx .b8 [r2+65], r3`)
+  -- and confirm `certify` rejects the modified ELF even though the slot still decodes.
+  let tampered := elf22.set! (c.image.textFileOff + 8 * 31779 + 2) 65
+  let .error "Token-2022 relocated text does not match certified paths" :=
+      Token2022Static.certify tampered
+    | throw (IO.userError "expected Token-2022 static code mismatch")
+  let sys := solanaBuiltinSyscallHandler (.ofProgram c.prog)
+  for (srcImm, dstImm) in [(false, false), (true, false), (false, true), (true, true)] do
+    let b := Token2022Static.Witnesses.buildAtaWitness srcImm dstImm
+    let steps := Token2022Static.ataSteps srcImm dstImm
+    let cu := Token2022Static.ataCu srcImm dstImm
+    let vm := scenarioVm c.image c.prog b 200000
+    let .halt .ok out := runFuel c.prog sys steps vm
+      | throw (IO.userError s!"Token-2022 ATA ({srcImm}, {dstImm}) did not halt ok")
+    unless out.getReg 0 == 0 && out.cu.toInt == vm.cu.toInt - (cu : Int) &&
+        out.mem.input.data == Token2022.credited b 0 do
+      throw (IO.userError s!"Token-2022 ATA ({srcImm}, {dstImm}) mismatch")
+  for byPerm in [true, false] do
+    let b := Token2022Static.Witnesses.buildKycWitness byPerm
+    let steps := Token2022Static.kycSteps byPerm
+    let cu := Token2022Static.kycCu byPerm
+    let vm := scenarioVm c.image c.prog b 200000
+    let .halt .ok out := runFuel c.prog sys steps vm
+      | throw (IO.userError s!"Token-2022 KYC ({byPerm}) did not halt ok")
+    unless out.getReg 0 == 0 && out.cu.toInt == vm.cu.toInt - (cu : Int) &&
+        out.mem.input.data == Token2022.credited b 0 do
+      throw (IO.userError s!"Token-2022 KYC ({byPerm}) mismatch")
+  IO.println <| "Token-2022 static TransferChecked certified (165B plain 1791 CU, " ++
+    "170B ImmutableOwner ATAs 2031 CU, 207B KYC PermanentDelegate + 170B ATAs 3011 CU)"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["--emit", elfPath, inputPath] =>
@@ -170,6 +205,7 @@ def main (args : List String) : IO Unit := do
       checkedRegression elf
       let elf22 ← pinned "spl_token_2022.so"
       Token2022.replayLoops (← IO.ofExcept (Trjitt.Decompile.decompile elf22))
+      token2022StaticRegression elf22
       let .ok _ := Multi3.certify elf22 | throw (IO.userError "__multi3 certificate rejected")
       IO.println s!"__multi3 summary covers {Multi3.callers.length} call sites"
     else IO.print proposal

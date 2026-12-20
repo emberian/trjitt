@@ -59,7 +59,7 @@ def readU256 (b : ByteArray) (off : Nat) : Nat := Id.run do
     n := n + (b.get! (off + i)).toNat * 256 ^ i
   return n
 
-def keyOf (b : UInt8) : ByteArray := ByteArray.mk (Array.replicate 32 b)
+def keyOf (b : UInt8) : ByteArray := ⟨(List.range 32).toArray.map fun _ => b⟩
 
 /-- The serialized input of `wethTransfer`: account 0 the holder (key `0x11..`), account 1 the
     holder's balance account (key `0x22..`, data the holder's key and `holder`), account 2 the
@@ -68,7 +68,7 @@ def keyOf (b : UInt8) : ByteArray := ByteArray.mk (Array.replicate 32 b)
 def wethInput (signer : Bool) (holder recipient wad : Nat) : ByteArray :=
   let owner := keyOf 0x55
   let acc0 : SolanaAccountInput :=
-    { key := keyOf 0x11, owner := ByteArray.mk (Array.replicate 32 0), lamports := 1000000,
+    { key := keyOf 0x11, owner := zeroByteArray 32, lamports := 1000000,
       data := ByteArray.empty, isSigner := signer, isWritable := false }
   let acc1 : SolanaAccountInput :=
     { key := keyOf 0x22, owner, lamports := 1000000, data := keyOf 0x11 ++ u256Bytes holder }

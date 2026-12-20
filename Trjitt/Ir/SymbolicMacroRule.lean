@@ -2976,11 +2976,27 @@ private theorem step1_alu64Reg_pure {p1 : PackedIrProg} {sys : SyscallHandler} {
   · simp [stepOpView, IrOpView.slotSpan, evalAlu64, VmState.getReg, show (AluOp.xor == .xor) = true from rfl]
   · simp [stepOpView, IrOpView.slotSpan, evalAlu64, VmState.getReg, show (AluOp.or == .xor) = false from rfl]
 
+/-- Either destructive operand can receive a commutative result. -/
+abbrev BothOrders (a b dst src : Reg) : Prop :=
+  (dst = a ∧ src = b) ∨ (dst = b ∧ src = a)
+
+private theorem bothOrders_left {a b d s : Reg} (h : BothOrders a b d s)
+    {P : Reg → Prop} (ha : P a) (hb : P b) : P d := by
+  rcases h with ⟨rfl, _⟩ | ⟨rfl, _⟩ <;> assumption
+
 /-- **Master Combinator 4c (`mkCertPubkeyEqBranch`):**
     16-slot branchless 32-byte (4 × u64) `Pubkey` equality/inequality diamond → `.macroOp .pubkeyEqBranch`. -/
 def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     {live : ByteArray} {pc : Nat}
     (wsA wsB : UInt8) (baseA baseB tA0 tB0 tA1 tB1 tA2 tB2 tA3 tB3 : Reg)
+    (xA0 xB0 xA1 xB1 oA0 o1 xA2 xB2 oA0' o2 xA3 xB3 oA0'' o3 : Reg)
+    (hOrders : BothOrders tA0 tB0 xA0 xB0 ∧
+    BothOrders tA1 tB1 xA1 xB1 ∧
+    BothOrders xA0 xA1 oA0 o1 ∧
+    BothOrders tA2 tB2 xA2 xB2 ∧
+    BothOrders oA0 xA2 oA0' o2 ∧
+    BothOrders tA3 tB3 xA3 xB3 ∧
+    BothOrders oA0' xA3 oA0'' o3)
     (offA0 offA1 offA2 offA3 offB0 offB1 offB2 offB3 : Int16)
     (dA0 dA1 dA2 dA3 dB0 dB1 dB2 dB3 : UInt16)
     (cond : JmpCond) (brOff : Int16) (wfA wfB : WinFact)
@@ -2993,12 +3009,12 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
               tA2.toNat < 10 ∧ tB2.toNat < 10 ∧ tA3.toNat < 10 ∧ tB3.toNat < 10)
     (hDisj : (tA0 ≠ baseA ∧ tA0 ≠ baseB) ∧
              (tB0 ≠ baseA ∧ tB0 ≠ baseB ∧ tB0 ≠ tA0) ∧
-             (tA1 ≠ baseA ∧ tA1 ≠ baseB ∧ tA1 ≠ tA0) ∧
-             (tB1 ≠ baseA ∧ tB1 ≠ baseB ∧ tB1 ≠ tA0 ∧ tB1 ≠ tA1) ∧
-             (tA2 ≠ baseA ∧ tA2 ≠ baseB ∧ tA2 ≠ tA0) ∧
-             (tB2 ≠ baseA ∧ tB2 ≠ baseB ∧ tB2 ≠ tA0 ∧ tB2 ≠ tA2) ∧
-             (tA3 ≠ baseA ∧ tA3 ≠ baseB ∧ tA3 ≠ tA0) ∧
-             (tB3 ≠ baseA ∧ tB3 ≠ baseB ∧ tB3 ≠ tA0 ∧ tB3 ≠ tA3))
+             (tA1 ≠ baseA ∧ tA1 ≠ baseB ∧ tA1 ≠ xA0) ∧
+             (tB1 ≠ baseA ∧ tB1 ≠ baseB ∧ tB1 ≠ xA0 ∧ tB1 ≠ tA1) ∧
+             (tA2 ≠ baseA ∧ tA2 ≠ baseB ∧ tA2 ≠ oA0) ∧
+             (tB2 ≠ baseA ∧ tB2 ≠ baseB ∧ tB2 ≠ oA0 ∧ tB2 ≠ tA2) ∧
+             (tA3 ≠ baseA ∧ tA3 ≠ baseB ∧ tA3 ≠ oA0') ∧
+             (tB3 ≠ baseA ∧ tB3 ≠ baseB ∧ tB3 ≠ oA0' ∧ tB3 ≠ tA3))
     (hWinA : (winPairGet (winSpecAt p1 pc) wsA).le (.exact wfA))
     (hWinB : (winPairGet (winSpecAt p1 pc) wsB).le (.exact wfB))
     (hWfA : wfA.baseReg = baseA ∧ wfA.minOff.toInt + (dA0.toNat : Int) = offA0.toInt ∧ dA0.toNat + 32 ≤ wfA.span.toNat)
@@ -3011,20 +3027,20 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
     (hSlots :
       p1.getSlot pc = .fastWinLoad wsA .b8 tA0 baseA offA0 dA0 ∧
       p1.getSlot (pc + 1) = .fastWinLoad wsB .b8 tB0 baseB offB0 dB0 ∧
-      p1.getSlot (pc + 2) = .alu64Reg .xor tA0 tB0 ∧
+      p1.getSlot (pc + 2) = .alu64Reg .xor xA0 xB0 ∧
       p1.getSlot (pc + 3) = .fastWinLoad wsA .b8 tA1 baseA offA1 dA1 ∧
       p1.getSlot (pc + 4) = .fastWinLoad wsB .b8 tB1 baseB offB1 dB1 ∧
-      p1.getSlot (pc + 5) = .alu64Reg .xor tA1 tB1 ∧
-      p1.getSlot (pc + 6) = .alu64Reg .or tA0 tA1 ∧
+      p1.getSlot (pc + 5) = .alu64Reg .xor xA1 xB1 ∧
+      p1.getSlot (pc + 6) = .alu64Reg .or oA0 o1 ∧
       p1.getSlot (pc + 7) = .fastWinLoad wsA .b8 tA2 baseA offA2 dA2 ∧
       p1.getSlot (pc + 8) = .fastWinLoad wsB .b8 tB2 baseB offB2 dB2 ∧
-      p1.getSlot (pc + 9) = .alu64Reg .xor tA2 tB2 ∧
-      p1.getSlot (pc + 10) = .alu64Reg .or tA0 tA2 ∧
+      p1.getSlot (pc + 9) = .alu64Reg .xor xA2 xB2 ∧
+      p1.getSlot (pc + 10) = .alu64Reg .or oA0' o2 ∧
       p1.getSlot (pc + 11) = .fastWinLoad wsA .b8 tA3 baseA offA3 dA3 ∧
       p1.getSlot (pc + 12) = .fastWinLoad wsB .b8 tB3 baseB offB3 dB3 ∧
-      p1.getSlot (pc + 13) = .alu64Reg .xor tA3 tB3 ∧
-      p1.getSlot (pc + 14) = .alu64Reg .or tA0 tA3 ∧
-      p1.getSlot (pc + 15) = .jcc64Imm cond tA0 brOff 0) :
+      p1.getSlot (pc + 13) = .alu64Reg .xor xA3 xB3 ∧
+      p1.getSlot (pc + 14) = .alu64Reg .or oA0'' o3 ∧
+      p1.getSlot (pc + 15) = .jcc64Imm cond oA0'' brOff 0) :
     CertifiedSpanRule p1 fl exitMask live pc where
   op2 := .macroOp .pubkeyEqBranch 16 0 0 wsA wsB (if cond == .ne then 1 else 0) 0
     (dA0.toUInt32 ||| (dB0.toUInt32 <<< 16)) brOff.toUInt16.toUInt32
@@ -3037,6 +3053,7 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
   p1_nonEmpty := by rw [hSlots.1]; rfl
   clr_noCallReg := fun h => by cases h
   local_sim := fun {p2 sys s2 s1} hhdr hlive hR hcu hpc hcold hget2 htails => by
+    rcases hOrders with ⟨hx0, hx1, ho1, hx2, ho2, hx3, ho3⟩
     rcases hSlots with ⟨hs0, hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8, hs9, hs10, hs11, hs12, hs13, hs14, hs15⟩
     rcases hTemps with ⟨htA0, htB0, htA1, htB1, htA2, htB2, htA3, htB3⟩
     rcases hDisj with ⟨⟨hA0bA, hA0bB⟩, ⟨hB0bA, hB0bB, hB0A0⟩, ⟨hA1bA, hA1bB, hA1A0⟩, ⟨hB1bA, hB1bB, hB1A0, hB1A1⟩,
@@ -3279,6 +3296,15 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
     have hinv0 : PkInv 0 s1 := ⟨by rw [hpc, Nat.add_zero], by change s1.vm.cu = s1.vm.cu - 0; simp,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ _ => rfl, fun _ _ => rfl,
       fun _ => hcold, fun h => absurd rfl h, hR.wf1, hR.valid1⟩
+    have htmp : ∀ r, isTemp r → r.toNat < 10 := by
+      rintro r (rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl) <;> assumption
+    have ix0 : isTemp xA0 := bothOrders_left hx0 (Or.inl rfl) (Or.inr (Or.inl rfl))
+    have ix1 : isTemp xA1 := bothOrders_left hx1 (Or.inr (Or.inr (Or.inl rfl))) (Or.inr (Or.inr (Or.inr (Or.inl rfl))))
+    have io1 : isTemp oA0 := bothOrders_left ho1 ix0 ix1
+    have ix2 : isTemp xA2 := bothOrders_left hx2 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))) (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))))
+    have io2 : isTemp oA0' := bothOrders_left ho2 io1 ix2
+    have ix3 : isTemp xA3 := bothOrders_left hx3 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))))) (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr rfl)))))))
+    have io3 : isTemp oA0'' := bothOrders_left ho3 io2 ix3
     -- Backward liveness across all 16 slots for any non-temp register `r` live at `destPc`
     have hLiveNonTemp : ∀ (destPc : Nat) (r : Reg),
         (destPc = targetPc ∨ destPc = pc + 16) → r.toNat < 11 →
@@ -3358,19 +3384,19 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
         match q with
         | 0  => exact hStepLd hs0  (Or.inl rfl)
         | 1  => exact hStepLd hs1  (Or.inr (Or.inl rfl))
-        | 2  => exact hStepAlu hs2 (Or.inl rfl)
+        | 2  => exact hStepAlu hs2 ix0
         | 3  => exact hStepLd hs3  (Or.inr (Or.inr (Or.inl rfl)))
         | 4  => exact hStepLd hs4  (Or.inr (Or.inr (Or.inr (Or.inl rfl))))
-        | 5  => exact hStepAlu hs5 (Or.inr (Or.inr (Or.inl rfl)))
-        | 6  => exact hStepAlu hs6 (Or.inl rfl)
+        | 5  => exact hStepAlu hs5 ix1
+        | 6  => exact hStepAlu hs6 io1
         | 7  => exact hStepLd hs7  (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))
         | 8  => exact hStepLd hs8  (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))))
-        | 9  => exact hStepAlu hs9 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))
-        | 10 => exact hStepAlu hs10 (Or.inl rfl)
+        | 9  => exact hStepAlu hs9 ix2
+        | 10 => exact hStepAlu hs10 io2
         | 11 => exact hStepLd hs11 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))))
         | 12 => exact hStepLd hs12 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr rfl)))))))
-        | 13 => exact hStepAlu hs13 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))))
-        | 14 => exact hStepAlu hs14 (Or.inl rfl)
+        | 13 => exact hStepAlu hs13 ix3
+        | 14 => exact hStepAlu hs14 io3
         | _ + 15 => omega
       have h0 : maskSub (regBit r) (getSlotLive live p1.numSlots (pc + 0)) :=
         hback 0 (by omega) (hback 1 (by omega) (hback 2 (by omega) (hback 3 (by omega)
@@ -3379,43 +3405,57 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
         (hback 12 (by omega) (hback 13 (by omega) (hback 14 (by omega) h15))))))))))))))
       exact ⟨hnt, by simpa using h0⟩
     -- Compositional chunk combinators (zero term nesting, O(1) per word!)
+    have hxval : ∀ {u v d s : Reg} {st : PackedIrState} {x y : UInt64},
+        BothOrders u v d s → st.vm.getReg u = x → st.vm.getReg v = y →
+        st.vm.getReg d ^^^ st.vm.getReg s = x ^^^ y := by
+      rintro u v d s st x y (⟨rfl,rfl⟩ | ⟨rfl,rfl⟩) rfl rfl
+      · rfl
+      · exact UInt64.xor_comm _ _
+    have hoval : ∀ {u v d s : Reg} {st : PackedIrState} {x y : UInt64},
+        BothOrders u v d s → st.vm.getReg u = x → st.vm.getReg v = y →
+        st.vm.getReg d ||| st.vm.getReg s = x ||| y := by
+      rintro u v d s st x y (⟨rfl,rfl⟩ | ⟨rfl,rfl⟩) rfl rfl
+      · rfl
+      · exact UInt64.or_comm _ _
     have hChunk0 : ∀ {rem : Nat} {Q : PackedIrState → Prop} {a0 b0 : UInt64},
         ldA 0 = some a0 → ldB 0 = some b0 →
-        (∀ st3 : PackedIrState, st3.vm.getReg tA0 = a0 ^^^ b0 → PkInv 3 st3 →
+        (∀ st3 : PackedIrState, st3.vm.getReg xA0 = a0 ^^^ b0 → PkInv 3 st3 →
           PureTrace p1 sys (fun k => s1.vm.pc + k) s1.vm Q 3 rem st3) →
         PureTrace p1 sys (fun k => s1.vm.pc + k) s1.vm Q 0 (rem + 3) s1 := by
       intro rem Q a0 b0 hA0 hB0 hcont
       exact hPkLoad hinv0 (by omega) htA0 (Or.inl rfl) hnbA hs0 (by rw [hAddrA0]; exact hA0) fun st1 hg1 _ h1 =>
             hPkLoad h1 (by omega) htB0 (Or.inr (Or.inl rfl)) hnbB hs1 (by rw [hAddrB0]; exact hB0) fun st2 hg2 hn2 h2 =>
-            hPkAlu h2 (by omega) htA0 (Or.inl rfl) hs2 (Or.inl rfl) fun st3 hg3 _ h3 =>
-              hcont st3 (by rw [hg3]; simp only [show (AluOp.xor == .xor) = true from rfl, ↓reduceIte, hn2 tA0 hB0A0.symm, hg1, hg2]) h3
+            hPkAlu h2 (by omega) (htmp _ ix0) ix0 hs2 (Or.inl rfl) fun st3 hg3 _ h3 =>
+              hcont st3 (hg3.trans (hxval (st := st2) hx0 ((hn2 _ hB0A0.symm).trans hg1) hg2)) h3
     have hChunkK : ∀ {j rem : Nat} {st : PackedIrState} {Q : PackedIrState → Prop}
-        {tAk tBk : Reg} {offAk offBk : Int16} {dAk dBk : UInt16} {acc ak bk : UInt64},
-        PkInv j st → j + 4 ≤ 16 → st.vm.getReg tA0 = acc →
+        {tAk tBk prev xd xs od os : Reg} {offAk offBk : Int16} {dAk dBk : UInt16} {acc ak bk : UInt64},
+        PkInv j st → j + 4 ≤ 16 → st.vm.getReg prev = acc →
         tAk.toNat < 10 → tBk.toNat < 10 → isTemp tAk → isTemp tBk →
-        tAk ≠ tA0 → tBk ≠ tA0 → tBk ≠ tAk →
+        tAk ≠ prev → tBk ≠ prev → tBk ≠ tAk →
+        BothOrders tAk tBk xd xs → BothOrders prev xd od os → isTemp prev →
         p1.getSlot (pc + j) = .fastWinLoad wsA .b8 tAk baseA offAk dAk →
         p1.getSlot (pc + (j + 1)) = .fastWinLoad wsB .b8 tBk baseB offBk dBk →
-        p1.getSlot (pc + (j + 2)) = .alu64Reg .xor tAk tBk →
-        p1.getSlot (pc + (j + 3)) = .alu64Reg .or tA0 tAk →
+        p1.getSlot (pc + (j + 2)) = .alu64Reg .xor xd xs →
+        p1.getSlot (pc + (j + 3)) = .alu64Reg .or od os →
         s1.vm.mem.loadWithCfg p1.cfg .b8 (s1.vm.getReg baseA + sextInt64 offAk.toInt) = some ak →
         s1.vm.mem.loadWithCfg p1.cfg .b8 (s1.vm.getReg baseB + sextInt64 offBk.toInt) = some bk →
-        (∀ st' : PackedIrState, st'.vm.getReg tA0 = acc ||| (ak ^^^ bk) → PkInv (j + 4) st' →
+        (∀ st' : PackedIrState, st'.vm.getReg od = acc ||| (ak ^^^ bk) → PkInv (j + 4) st' →
           PureTrace p1 sys (fun k => s1.vm.pc + k) s1.vm Q (j + 4) rem st') →
         PureTrace p1 sys (fun k => s1.vm.pc + k) s1.vm Q j (rem + 4) st := by
-      intro j rem st Q tAk tBk offAk offBk dAk dBk acc ak bk hinv hj hacc htAk htBk hiAk hiBk hAk0 hBk0 hBkAk
-        hsA hsB hsX hsO hldA hldB hcont
+      intro j rem st Q tAk tBk prev xd xs od os offAk offBk dAk dBk acc ak bk hinv hj hacc htAk htBk hiAk hiBk hAk0 hBk0 hBkAk
+        hx ho ip hsA hsB hsX hsO hldA hldB hcont
+      have ix : isTemp xd := bothOrders_left hx hiAk hiBk
+      have io : isTemp od := bothOrders_left ho ip ix
+      have hprev : prev ≠ xd := bothOrders_left (P := fun r => prev ≠ r) hx hAk0.symm hBk0.symm
       exact hPkLoad hinv (by omega) htAk hiAk hnbA hsA hldA fun st1 hg1 hn1 h1 =>
             hPkLoad h1 (by omega) htBk hiBk hnbB hsB hldB fun st2 hg2 hn2 h2 =>
-            hPkAlu h2 (by omega) htAk hiAk hsX (Or.inl rfl) fun st3 hg3 hn3 h3 =>
-            hPkAlu h3 (by omega) htA0 (Or.inl rfl) hsO (Or.inr rfl) fun st4 hg4 _ h4 => by
-              have hacc3 : st3.vm.getReg tA0 = acc :=
-                (hn3 tA0 hAk0.symm).trans ((hn2 tA0 hBk0.symm).trans ((hn1 tA0 hAk0.symm).trans hacc))
-              have hxor3 : st3.vm.getReg tAk = ak ^^^ bk := by
-                rw [hg3]; simp only [show (AluOp.xor == .xor) = true from rfl, ↓reduceIte, hn2 tAk hBkAk.symm, hg1, hg2]
-              have hacc4 : st4.vm.getReg tA0 = acc ||| (ak ^^^ bk) := by
-                rw [hg4]; simp only [show (AluOp.or == .xor) = false from rfl, Bool.false_eq_true, ↓reduceIte, hacc3, hxor3]
-              exact hcont st4 hacc4 h4
+            hPkAlu h2 (by omega) (htmp _ ix) ix hsX (Or.inl rfl) fun st3 hg3 hn3 h3 =>
+            hPkAlu h3 (by omega) (htmp _ io) io hsO (Or.inr rfl) fun st4 hg4 _ h4 => by
+              have hacc3 : st3.vm.getReg prev = acc :=
+                (hn3 prev hprev).trans ((hn2 prev hBk0.symm).trans ((hn1 prev hAk0.symm).trans hacc))
+              have hxor3 : st3.vm.getReg xd = ak ^^^ bk :=
+                hg3.trans (hxval (st := st2) hx ((hn2 _ hBkAk.symm).trans hg1) hg2)
+              exact hcont st4 (hg4.trans (hoval (st := st3) ho hacc3 hxor3)) h4
     -- Now dispatch on the 8 loads cleanly using `hChunk0` + `hChunkK`!
     cases hA0 : ldA 0 with
     | none =>
@@ -3445,12 +3485,12 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
                hPkFaultDone h4 (by omega) hnbB hs4 hAddrB1 hB1)
           | some b1 =>
             have hC1 : ∀ {rem : Nat} {st3 : PackedIrState} {Q : PackedIrState → Prop},
-                PkInv 3 st3 → st3.vm.getReg tA0 = a0 ^^^ b0 →
-                (∀ st7 : PackedIrState, st7.vm.getReg tA0 = (a0 ^^^ b0) ||| (a1 ^^^ b1) → PkInv 7 st7 →
+                PkInv 3 st3 → st3.vm.getReg xA0 = a0 ^^^ b0 →
+                (∀ st7 : PackedIrState, st7.vm.getReg oA0 = (a0 ^^^ b0) ||| (a1 ^^^ b1) → PkInv 7 st7 →
                   PureTrace p1 sys (fun k => s1.vm.pc + k) s1.vm Q 7 rem st7) →
                 PureTrace p1 sys (fun k => s1.vm.pc + k) s1.vm Q 3 (rem + 4) st3 := fun h3 hacc3 hcont =>
               hChunkK h3 (by omega) hacc3 htA1 htB1 (Or.inr (Or.inr (Or.inl rfl))) (Or.inr (Or.inr (Or.inr (Or.inl rfl))))
-                hA1A0 hB1A0 hB1A1 hs3 hs4 hs5 hs6 (by rw [hAddrA1]; exact hA1) (by rw [hAddrB1]; exact hB1) hcont
+                hA1A0 hB1A0 hB1A1 hx1 ho1 ix0 hs3 hs4 hs5 hs6 (by rw [hAddrA1]; exact hA1) (by rw [hAddrB1]; exact hB1) hcont
             cases hA2 : ldA 2 with
             | none =>
               rw [hA0, hB0, hA1, hB1, hA2] at hp2Eq
@@ -3468,13 +3508,13 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
                    hPkFaultDone h8 (by omega) hnbB hs8 hAddrB2 hB2)
               | some b2 =>
                 have hC2 : ∀ {rem : Nat} {st7 : PackedIrState} {Q : PackedIrState → Prop},
-                    PkInv 7 st7 → st7.vm.getReg tA0 = (a0 ^^^ b0) ||| (a1 ^^^ b1) →
-                    (∀ st11 : PackedIrState, st11.vm.getReg tA0 = ((a0 ^^^ b0) ||| (a1 ^^^ b1)) ||| (a2 ^^^ b2) → PkInv 11 st11 →
+                    PkInv 7 st7 → st7.vm.getReg oA0 = (a0 ^^^ b0) ||| (a1 ^^^ b1) →
+                    (∀ st11 : PackedIrState, st11.vm.getReg oA0' = ((a0 ^^^ b0) ||| (a1 ^^^ b1)) ||| (a2 ^^^ b2) → PkInv 11 st11 →
                       PureTrace p1 sys (fun k => s1.vm.pc + k) s1.vm Q 11 rem st11) →
                     PureTrace p1 sys (fun k => s1.vm.pc + k) s1.vm Q 7 (rem + 4) st7 := fun h7 hacc7 hcont =>
                   hChunkK h7 (by omega) hacc7 htA2 htB2 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))
                     (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))))
-                    hA2A0 hB2A0 hB2A2 hs7 hs8 hs9 hs10 (by rw [hAddrA2]; exact hA2) (by rw [hAddrB2]; exact hB2) hcont
+                    hA2A0 hB2A0 hB2A2 hx2 ho2 io1 hs7 hs8 hs9 hs10 (by rw [hAddrA2]; exact hA2) (by rw [hAddrB2]; exact hB2) hcont
                 cases hA3 : ldA 3 with
                 | none =>
                   rw [hA0, hB0, hA1, hB1, hA2, hB2, hA3] at hp2Eq
@@ -3525,15 +3565,15 @@ def mkCertPubkeyEqBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
                           hChunkK (rem := 1) h11 (by omega) hacc11 htA3 htB3
                             (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))))
                             (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr rfl)))))))
-                            hA3A0 hB3A0 hB3A3 hs11 hs12 hs13 hs14 (by rw [hAddrA3]; exact hA3) (by rw [hAddrB3]; exact hB3)
+                            hA3A0 hB3A0 hB3A3 hx3 ho3 io2 hs11 hs12 hs13 hs14 (by rw [hAddrA3]; exact hA3) (by rw [hAddrB3]; exact hB3)
                             fun st15 hAcc15 h15' => by
                               let st16 := PackedIrState.clearWins { st15.vm with cu := st15.vm.cu - 1, pc := destPc } false
                               refine PureTrace.step (s' := st16) (fun hpos => ?_) (fun _ => PureTrace.done ?_)
-                              · have hnorm : stepPackedIr p1 sys st15 = stepOpView p1 sys (.jcc64Imm cond tA0 brOff 0) { st15 with coldMidBlock := false } false := by
+                              · have hnorm : stepPackedIr p1 sys st15 = stepOpView p1 sys (.jcc64Imm cond oA0'' brOff 0) { st15 with coldMidBlock := false } false := by
                                   unfold stepPackedIr
                                   simp only [hpos, show ¬ st15.vm.pc ≥ p1.numSlots by rw [h15'.1]; omega, hPkCold h15', ↓reduceIte]
                                   rw [h15'.1]; exact congrArg (fun op => stepOpView p1 sys op { st15 with coldMidBlock := false } false) hs15
-                                have hacc' : ({ st15.vm with cu := st15.vm.cu - 1 } : VmState).getReg tA0 =
+                                have hacc' : ({ st15.vm with cu := st15.vm.cu - 1 } : VmState).getReg oA0'' =
                                     (((a0 ^^^ b0) ||| (a1 ^^^ b1)) ||| (a2 ^^^ b2)) ||| (a3 ^^^ b3) := hAcc15
                                 rw [hnorm]
                                 simp only [stepOpView, IrOpView.slotSpan, hacc', hJccTaken]

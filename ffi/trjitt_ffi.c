@@ -1,6 +1,7 @@
 #include "../include/lean_svm_jit.h"
 #include "../include/trjitt_host.h"
 #include "../include/trjitt_wx_internal.h"
+#include "fast_mem.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -842,6 +843,22 @@ static int64_t trjitt_solana_builtin(TrjittNativeCtx *ctx) {
     }
 }
 
+LEAN_EXPORT int trjitt_host_enable_inline_mem(TrjittNativeCtx *ctx) {
+#if TRJITT_MEM_LEAF
+    if (!ctx || !ctx->syscall_trampoline || ctx->ext_regions_count ||
+        ctx->ext_regions_ptr || ctx->user_data) return 0;
+    ctx->user_data = (void *)&trjitt_mem_leaf;
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("avx2")) ctx->user_data = (void *)&trjitt_mem_avx2;
+#endif
+    ctx->ext_regions_ptr = (const TrjittExtRegion *)UINTPTR_MAX;
+    return 1;
+#else
+    (void)ctx;
+    return 0;
+#endif
+}
+
 /* Builtins only change guest data, registers, metering and fault details. */
 static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
     int64_t rc = trjitt_solana_builtin(ctx);
@@ -920,10 +937,11 @@ void trjitt_from_lean_svm_ctx(
     dst->input_wptr = dst->input_ptr;
     dst->input_wlen = dst->input_len;
     dst->rodata_vaddr = rodata_vaddr;
-    dst->user_data = src;
+    dst->user_data = src->syscall_trampoline ? src : NULL;
     dst->syscall_trampoline = src->syscall_trampoline
         ? trjitt_lean_svm_cb_adapter
         : trjitt_solana_builtin_trampoline;
+    if (!src->syscall_trampoline) trjitt_host_enable_inline_mem(dst);
 }
 
 void trjitt_to_lean_svm_ctx(
@@ -1102,7 +1120,7 @@ static lean_obj_res trjitt_exec_core(
     ctx.input_wlen = ctx.input_len;
     ctx.rodata_vaddr = rodata_vaddr;
     ctx.syscall_trampoline = enable_syscalls ? trjitt_solana_builtin_trampoline : NULL;
-    ctx.user_data  = NULL;
+    if (enable_syscalls) trjitt_host_enable_inline_mem(&ctx);
 
     trjitt_fn_t fn = (trjitt_fn_t)((uint8_t *)mem + entry_off);
     if (iters == 0) iters = 1;
@@ -1694,7 +1712,7 @@ static lean_obj_res trjitt_arena_exec_under_lock(
     ctx.input_wlen = ctx.input_len;
     ctx.rodata_vaddr = rodata_vaddr;
     ctx.syscall_trampoline = enable_syscalls ? trjitt_solana_builtin_trampoline : NULL;
-    ctx.user_data  = NULL;
+    if (enable_syscalls) trjitt_host_enable_inline_mem(&ctx);
 
     trjitt_fn_t fn = (trjitt_fn_t)(a->code_base + total_off);
     if (iters == 0) iters = 1;
@@ -2025,7 +2043,7 @@ LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_raw_buf(
     ctx.input_wlen = ctx.input_len;
     ctx.rodata_vaddr = rodata_vaddr;
     ctx.syscall_trampoline = enable_syscalls ? trjitt_solana_builtin_trampoline : NULL;
-    ctx.user_data  = NULL;
+    if (enable_syscalls) trjitt_host_enable_inline_mem(&ctx);
 
     trjitt_fn_t fn = (trjitt_fn_t)(a->code_base + total_off);
     if (iters == 0) iters = 1;

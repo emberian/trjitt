@@ -124,6 +124,18 @@ struct TrjittNativeCtx {
     uint64_t ext_regions_count;                 /* 0x110 */
 };
 
+/* Explicitly opt a flat native context into the standard memory builtins
+ * (10 CU through 128 bytes). Returns 1 on success. Requires a fallback
+ * callback, no external regions and unused user_data. The callback must
+ * implement the standard hashes, use canonical nonoverlapping flat regions
+ * and preserve this configuration. Leave disabled for tracing, recorded
+ * replay, custom costs, or custom syscall registries.
+ *
+ * With ext_regions_count=0 the pair (ext_regions_ptr=UINTPTR_MAX, user_data)
+ * is reserved for the native leaf entry. Do not construct it manually.
+ * To disable, clear both pointers before the next execution. */
+int trjitt_host_enable_inline_mem(TrjittNativeCtx *ctx);
+
 /* Optional one-call hint for a successful, ordinary syscall. Call only if
  * all guest mappings (including backing addresses, lengths and permissions)
  * are unchanged. Guest data may change. Never use for fault/COW callbacks.

@@ -459,6 +459,17 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   let entryRspOff : Int32 := frameOffEntryRsp + 16
   let b := emitPush64 b rcx
   let b := emitMov64rm b rdx rsp ctxOff
+  -- Only the opt-in flat mapping can call the native leaf. Misses
+  -- preserve eax (hash), rdx (context) and every guest register.
+  -- The leaf returns CF=1 on success. The inline jumps span 20 and 10 bytes.
+  let b := b.withBytes fun bs =>
+    bs |>.push 0x48 |>.push 0x83 |>.push 0xba |>.push 8 |>.push 1 |>.push 0 |>.push 0 |>.push 0xff
+       |>.push 0x75 |>.push 20 -- cmpq $-1,0x108(%rdx) / jne slow
+       |>.push 0x48 |>.push 0x83 |>.push 0xba |>.push 16 |>.push 1 |>.push 0 |>.push 0 |>.push 0
+       |>.push 0x75 |>.push 10 -- cmpq $0,0x110(%rdx) / jne slow
+       |>.push 0xff |>.push 0x92 |>.push 0xb8 |>.push 0 |>.push 0 |>.push 0 -- call *0xb8(%rdx)
+       |>.push 0x73 |>.push 2 -- jnc slow
+       |>.push 0x59 |>.push 0xc3 -- pop rcx / ret
   -- Store `syscall_id`, clear `exit_code` & `fault_kind`, write `regs[0..10]` & `cu` into `ctx`.
   let b := emitMov32mr b rdx ctxOffSyscallId rax
   let b := emitMov32mi b rdx ctxOffExitCode 0
@@ -736,6 +747,24 @@ def emitBranchWithOptionalRefund (b : CodeBuf) (cc? : Option X64Cond) (tgtId : U
       let delta : Int := (landOff : Int) - ((skipOff + 2 : Nat) : Int)
       let ⟨bytes0, pcOffs0, fixups0⟩ := b
       { bytes := bytes0.set! (skipOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixupData := fixups0 }
+
+/-- SSE2 unaligned loads use only the two guarded window pointers. Each bit
+    of the mask is set iff the corresponding bytes in *both* halves agree.
+    MOVQ restores the full scratch register without changing ZF. -/
+def emitSsePubkey (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) : CodeBuf :=
+  let load (bs : ByteArray) (dst : Nat) (w : UInt8) (d : Int32) :=
+    pushMemRMFast ((bs.push 0x0f).push 0x10) dst (winHostReg w) d
+  b.withBytes fun bs =>
+    let a := Int32.ofInt da.toNat
+    let b := Int32.ofInt db.toNat
+    let bs := load (load (load (load bs 0 wa a) 1 wb b) 2 wa (a+16)) 3 wb (b+16)
+    bs |>.push 0x66 |>.push 0x0f |>.push 0x74 |>.push 0xc1 -- PCMPEQB xmm0,xmm1
+       |>.push 0x66 |>.push 0x0f |>.push 0x74 |>.push 0xd3 -- PCMPEQB xmm2,xmm3
+       |>.push 0x66 |>.push 0x0f |>.push 0xdb |>.push 0xc2 -- PAND xmm0,xmm2
+       |>.push 0x66 |>.push 0x48 |>.push 0x0f |>.push 0x6e |>.push 0xe0 -- MOVQ xmm4,rax
+       |>.push 0x66 |>.push 0x0f |>.push 0xd7 |>.push 0xc0 -- PMOVMSKB eax,xmm0
+       |>.push 0x66 |>.push 0x83 |>.push 0xf8 |>.push 0xff -- CMP ax,-1
+       |>.push 0x66 |>.push 0x48 |>.push 0x0f |>.push 0x7e |>.push 0xe0 -- MOVQ rax,xmm4
 
 /-- Shared ALU emission for a plain slot and the first half of a fused
     branch. Both allocate the same two fault descriptors for division.
@@ -1084,7 +1113,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
           st.withCb fun b => emitJmpFixup b avTgt
       else
         st.withCb fun b =>
-          let b := emitX64PubkeyEqCmp b r0 r1 deltaA deltaB
+          let b := emitSsePubkey b r0 r1 deltaA deltaB
           let b := emitBranchWithOptionalRefund b (some cc) tgtId takenRefund target
           if altRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt altRefund)
     else

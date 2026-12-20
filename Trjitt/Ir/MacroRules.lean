@@ -2012,10 +2012,15 @@ def matchPubkeyEqBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
   let ⟨hWs⟩ ← guardP (wsA.toNat < 2 ∧ wsB.toNat < 2 ∧ (cond = .eq ∨ cond = .ne))
   let ⟨hEqs⟩ ← guardP (
     wsA = wsA1 ∧ wsA = wsA2 ∧ wsA = wsA3 ∧ wsB = wsB1 ∧ wsB = wsB2 ∧ wsB = wsB3 ∧
-    baseA = baseA1 ∧ baseA = baseA2 ∧ baseA = baseA3 ∧ baseB = baseB1 ∧ baseB = baseB2 ∧ baseB = baseB3 ∧
-    tA0 = xA0 ∧ tB0 = xB0 ∧ tA1 = xA1 ∧ tB1 = xB1 ∧ tA0 = oA0 ∧ tA1 = o1 ∧
-    tA2 = xA2 ∧ tB2 = xB2 ∧ tA0 = oA0' ∧ tA2 = o2 ∧ tA3 = xA3 ∧ tB3 = xB3 ∧
-    tA0 = oA0'' ∧ tA3 = o3 ∧ tA0 = brReg)
+    baseA = baseA1 ∧ baseA = baseA2 ∧ baseA = baseA3 ∧ baseB = baseB1 ∧ baseB = baseB2 ∧ baseB = baseB3)
+  let ⟨hOrders⟩ ← guardP (BothOrders tA0 tB0 xA0 xB0 ∧
+    BothOrders tA1 tB1 xA1 xB1 ∧
+    BothOrders xA0 xA1 oA0 o1 ∧
+    BothOrders tA2 tB2 xA2 xB2 ∧
+    BothOrders oA0 xA2 oA0' o2 ∧
+    BothOrders tA3 tB3 xA3 xB3 ∧
+    BothOrders oA0' xA3 oA0'' o3)
+  let ⟨hBr⟩ ← guardP (oA0'' = brReg)
   let ⟨hOffA⟩ ← guardP (offA1.toInt = offA0.toInt + 8 ∧ offA2.toInt = offA0.toInt + 16 ∧ offA3.toInt = offA0.toInt + 24)
   let ⟨hOffB⟩ ← guardP (offB1.toInt = offB0.toInt + 8 ∧ offB2.toInt = offB0.toInt + 16 ∧ offB3.toInt = offB0.toInt + 24)
   let ⟨_⟩ ← guardP (dA1.toNat = dA0.toNat + 8 ∧ dA2.toNat = dA0.toNat + 16 ∧ dA3.toNat = dA0.toNat + 24 ∧
@@ -2025,12 +2030,12 @@ def matchPubkeyEqBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     tA2.toNat < 10 ∧ tB2.toNat < 10 ∧ tA3.toNat < 10 ∧ tB3.toNat < 10)
   let ⟨hDisj⟩ ← guardP ((tA0 ≠ baseA ∧ tA0 ≠ baseB) ∧
     (tB0 ≠ baseA ∧ tB0 ≠ baseB ∧ tB0 ≠ tA0) ∧
-    (tA1 ≠ baseA ∧ tA1 ≠ baseB ∧ tA1 ≠ tA0) ∧
-    (tB1 ≠ baseA ∧ tB1 ≠ baseB ∧ tB1 ≠ tA0 ∧ tB1 ≠ tA1) ∧
-    (tA2 ≠ baseA ∧ tA2 ≠ baseB ∧ tA2 ≠ tA0) ∧
-    (tB2 ≠ baseA ∧ tB2 ≠ baseB ∧ tB2 ≠ tA0 ∧ tB2 ≠ tA2) ∧
-    (tA3 ≠ baseA ∧ tA3 ≠ baseB ∧ tA3 ≠ tA0) ∧
-    (tB3 ≠ baseA ∧ tB3 ≠ baseB ∧ tB3 ≠ tA0 ∧ tB3 ≠ tA3))
+    (tA1 ≠ baseA ∧ tA1 ≠ baseB ∧ tA1 ≠ xA0) ∧
+    (tB1 ≠ baseA ∧ tB1 ≠ baseB ∧ tB1 ≠ xA0 ∧ tB1 ≠ tA1) ∧
+    (tA2 ≠ baseA ∧ tA2 ≠ baseB ∧ tA2 ≠ oA0) ∧
+    (tB2 ≠ baseA ∧ tB2 ≠ baseB ∧ tB2 ≠ oA0 ∧ tB2 ≠ tA2) ∧
+    (tA3 ≠ baseA ∧ tA3 ≠ baseB ∧ tA3 ≠ oA0') ∧
+    (tB3 ≠ baseA ∧ tB3 ≠ baseB ∧ tB3 ≠ oA0' ∧ tB3 ≠ tA3))
   let ⟨_⟩ ← guardP (wsA ≠ wsB)
   let ⟨wfA, hwA⟩ ← spanFact (winPairGet curWin wsA) baseA offA0 dA0 32 false
   let ⟨wfB, hwB⟩ ← spanFact (winPairGet curWin wsB) baseB offB0 dB0 32 false
@@ -2045,14 +2050,15 @@ def matchPubkeyEqBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     isRegDeadAt live p1.numSlots q tA3 = true ∧ isRegDeadAt live p1.numSlots q tB3 = true
   let ⟨hDeadBoth⟩ ← guardP (allDeadP tgt ∧ allDeadP fall)
   some <| mkCertPubkeyEqBranch wsA wsB baseA baseB tA0 tB0 tA1 tB1 tA2 tB2 tA3 tB3
+    xA0 xB0 xA1 xB1 oA0 o1 xA2 xB2 oA0' o2 xA3 xB3 oA0'' o3 hOrders
     offA0 offA1 offA2 offA3 offB0 offB1 offB2 offB3 dA0 dA1 dA2 dA3 dB0 dB1 dB2 dB3
     cond brOff wfA wfB hEnd hWs.1 hWs.2.1 hWs.2.2 hOffA hOffB hBase hTemps hDisj
     (by rw [← hWinEq]; exact hwA) (by rw [← hWinEq]; exact hwB) hWfA hWfB
     (fun q hq => hq.elim (fun h => h ▸ hDeadBoth.1) (fun h => h ▸ hDeadBoth.2))
     (by
       rcases hOps with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-      rcases hEqs with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      rcases hEqs with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      subst brReg
       exact ⟨hs0, hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8, hs9, hs10, hs11, hs12, hs13, hs14, hs15⟩)
 
 /-- Rule 18: `.fusedCmpBranch` (all 4 `(is32, isImm)` variants of 2-slot pure flag-ALU + Jcc on dead `dst`). -/

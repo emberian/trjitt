@@ -320,6 +320,33 @@ def emitImmJcc (b : CodeBuf) (is32 : Bool) (cond : JmpCond) (dst : Reg) (imm : I
       b.bytes.size + 4 * measureImmJcc is32 cond imm near := by
   cases is32 <;> cases h : zeroTest cond imm <;> simp [emitImmJcc, measureImmJcc, h] <;> omega
 
+/-- LDP Q accepts a signed seven-bit displacement in units of 16.
+    Larger or unscaled offsets retain the general scalar emission. -/
+private def neonPair (kind : MacroKind) (ds : UInt32) : Bool :=
+  kind == .pubkeyEqBranch && (ds &&& 0xfc0ffc0f) == 0
+
+/-- Reduce the XOR of both halves to a single byte. UMAXV zeroes all
+    higher bits, so the unsigned conversion is exact for every result
+    and FCMP never sees a subnormal or NaN. No integer scratch register. -/
+def emitNeonPubkey (b : CodeBuf) (wa wb ne : UInt8) (ds tgt : UInt32) (near : Bool) : CodeBuf :=
+  let pair (w : UInt8) (d : UInt16) (rt : Nat) :=
+    BitVec.ofNat 32 (0xad400000 + d.toNat / 16 * 32768 + (rt + 1) * 1024 +
+      (winRegOf w).toNat * 32 + rt)
+  let b := b.emitArm64Word (pair wa ds.toUInt16 0)
+  let b := b.emitArm64Word (pair wb (ds >>> 16).toUInt16 2)
+  let b := b.emitArm64Word 0x6e221c00 -- EOR V0.16B,V0.16B,V2.16B
+  let b := b.emitArm64Word 0x6e231c21 -- EOR V1.16B,V1.16B,V3.16B
+  let b := b.emitArm64Word 0x4ea11c00 -- ORR V0.16B,V0.16B,V1.16B
+  let b := b.emitArm64Word 0x6e30a800 -- UMAXV B0,V0.16B
+  let b := b.emitArm64Word 0x7e21d800 -- UCVTF S0,S0
+  let b := b.emitArm64Word 0x1e202008 -- FCMP S0,#0.0
+  emitBcondToTarget b (if ne == 0 then Cond.eq else Cond.ne) tgt near
+
+@[simp] theorem emitNeonPubkey_size (b : CodeBuf) (wa wb ne : UInt8) (ds tgt : UInt32) (near : Bool) :
+    (emitNeonPubkey b wa wb ne ds tgt near).bytes.size =
+      b.bytes.size + 4 * (8 + measureBcondWords near) := by
+  simp [emitNeonPubkey]; omega
+
 /-- Exact closed-form word count for `emitOpToBuf` covering ALL 30 `IrOpView` constructors. -/
 def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
   match op with
@@ -397,7 +424,8 @@ def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
       if kind == .pubkeyEqBranch then
         env.isNearBlock (env.pcToBlockId (pubkeyTargetPcOf pc spanSlots arg1))
       else true
-    measureMacroWords kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 near
+    if neonPair kind arg0 then 8 + measureBcondWords near
+    else measureMacroWords kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 near
 
 /-- Single-source ARMv8-A emitter for one `IrOpView` directly into `CodeBuf`. -/
 def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeBuf :=
@@ -510,7 +538,8 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
       if kind == .pubkeyEqBranch then env.pcToBlockId (pubkeyTargetPcOf pc spanSlots arg1) else 0
     let near :=
       if kind == .pubkeyEqBranch then env.isNearBlock tgt else true
-    emitMacroToBuf b kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 tgt near
+    if neonPair kind arg0 then emitNeonPubkey b r0 r1 r2 arg0 tgt near
+    else emitMacroToBuf b kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 tgt near
 
 @[simp] theorem emitOpToBuf_size (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) :
     (emitOpToBuf b env pc op).bytes.size = b.bytes.size + 4 * measureOpWords env pc op := by
@@ -551,7 +580,7 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
     · simp
     · cases is32 <;> cases isImm <;> simp <;> omega
   · rename_i kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1
-    cases _hpk : (kind == .pubkeyEqBranch) <;> simp
+    cases h : neonPair kind arg0 <;> cases _hpk : (kind == .pubkeyEqBranch) <;> simp [h]
 
 /-! ## 3. Exact Closed-Form Slice & Block Measure + `emitSlice_words_eq_measure` -/
 
@@ -931,6 +960,18 @@ def emitSlowMemHelperToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (is
       invokes `ctx->syscall_trampoline(ctx)` (`+0xB0`), reloads `r0..r10`, `xCu`, `xFrameTop`, and returns
       `xTmp1 = ctx->exit_code` via `RET`! -/
 def emitSyscallHelperToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) : CodeBuf :=
+  -- Opt-in native leaf. x13 retains the hash on a miss (C=0).
+  let b := b.emitArm64Word (encodeLdr64 xTmp2 xCtx 33#12)
+  let b := b.emitArm64Word (encodeAddsImm64 31#5 xTmp2 1#12)
+  let b := b.emitArm64Word (encodeBcond Cond.ne 9#19)
+  let b := b.emitArm64Word (encodeLdr64 xTmp2 xCtx 34#12)
+  let b := b.emitArm64Word (encodeCbnz64 xTmp2 7#19)
+  let b := b.emitArm64Word (encodeLdr64 xTmp2 xCtx 23#12)
+  let b := b.emitArm64Word (encodeStp64Pre xCtx 30#5 31#5 (BitVec.ofInt 7 (-2)))
+  let b := b.emitArm64Word (encodeBlr xTmp2)
+  let b := b.emitArm64Word (encodeLdp64Post xCtx 30#5 31#5 2#7)
+  let b := b.emitArm64Word (encodeBcond Cond.lo 2#19)
+  let b := b.emitArm64Word (encodeRet 30#5)
   let b1 := b.emitArm64Word (encodeStp64Signed (gprOf 0)  (gprOf 1)  xCtx 0#7)
   let b2 := b1.emitArm64Word (encodeStp64Signed (gprOf 2)  (gprOf 3)  xCtx 2#7)
   let b3 := b2.emitArm64Word (encodeStp64Signed (gprOf 4)  (gprOf 5)  xCtx 4#7)

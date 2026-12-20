@@ -9,6 +9,8 @@ import Trjitt.ElfWrite
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.SvmSyscalls
+import Trjitt.SimdBatch
+import Trjitt.SimdContracts
 import Trjitt.DiscreteExtRegions
 import Trjitt.Decompile.Owner
 import Trjitt.Decompile.CheckedInput

@@ -34,6 +34,8 @@ lean_exe «trjitt-check-env» where
 target trjitt_ffi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_ffi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"
+  let leafJob ← inputTextFile <| pkg.dir / "ffi" / "fast_mem.h"
+  let srcJob := srcJob.zipWith (fun s _ => s) leafJob
   let hdrJob ← inputTextFile <| pkg.dir / "include" / "lean_svm_jit.h"
   let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
   let wxHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_wx_internal.h"

@@ -1356,7 +1356,7 @@ def emitX64InitRegionSlot (b : CodeBuf) (tblOff : Int32) (tag : Nat)
   -- `rcx := 0x1_0000_0000`; if `rdx > rcx`, clamp `eff_len := 0`
   let b := emitMov64ri b rcx 0x100000000
   let b := emitAlu64rr b .cmp rdx rcx
-  let b := emitAlu32rr b .xor rcx rcx
+  let b := emitMov32ri b rcx 0 -- preserve flags from the length comparison
   let b := emitCmovcc64rr b .a rdx rcx
   -- Optional `.rodata` canonical vaddr guard (`ctx.rodata_vaddr == tag * 2^32`):
   -- `movabs rcx, (tag <<< 32); xor rcx, [ctxBase + ctxOffRodataVaddr]; mov ecx, 0; cmovne rdx, rcx`

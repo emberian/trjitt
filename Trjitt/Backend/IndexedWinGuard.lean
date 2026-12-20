@@ -568,38 +568,46 @@ theorem condHolds_invert_hi_lt (cond : BitVec 4) (hc : cond = Cond.hi ∨ cond =
   · change ConditionHolds Cond.ge s = !ConditionHolds Cond.lt s
     simp [ConditionHolds, Cond.ge, Cond.lt, show lsb 10#4 0 = 0#1 by decide, show lsb 11#4 0 = 1#1 by decide]
 
-/-! ### 2.4 Direct `ByteArray.extract` Prefix Bridge for Patched `finalBuf` Images -/
+/-! ### 2.4 Prefix bridge for patched images -/
+
+-- This prefix is only a proof witness. Its underlying array contains
+-- exactly the bytes preceding the patched instruction.
+private def prefixBytes (b : ByteArray) (n : Nat) : ByteArray := ⟨b.data.extract 0 n⟩
+
+private theorem prefixBytes_size (b : ByteArray) (n : Nat) (hn : n ≤ b.size) :
+    (prefixBytes b n).size = n := by
+  change (b.data.extract 0 n).size = n
+  simp [Nat.min_eq_left hn]
 
 private theorem byteArray_get!_extract_zero (b : ByteArray) (n i : Nat)
     (hn : n ≤ b.size) (hi : i < n) :
-    (b.extract 0 n).get! i = b.get! i := by
-  have hexSz : (b.extract 0 n).size = n := by
-    simp [ByteArray.size_extract, Nat.min_eq_left hn]
-  have hlt1 : i < (b.extract 0 n).size := by omega
-  have hlt2 : i < b.size := by omega
-  have hlt1' : i < (b.extract 0 n).data.size := hlt1
-  have hlt2' : i < b.data.size := hlt2
-  change (b.extract 0 n).data[i]! = b.data[i]!
-  simp only [Array.getElem!_eq_getD, Array.getD, hlt1', hlt2', ↓reduceDIte]
-  simp [Nat.zero_add]
+    (prefixBytes b n).get! i = b.get! i := by
+  have h1 : i < (b.data.extract 0 n).size := by
+    change i < (prefixBytes b n).size
+    rw [prefixBytes_size b n hn]
+    exact hi
+  have h2 : i < b.data.size := Nat.lt_of_lt_of_le hi hn
+  change (b.data.extract 0 n)[i]! = b.data[i]!
+  rw [getElem!_pos _ i h1, getElem!_pos _ i h2, Array.getElem_extract]
+  simp
 
-/-- Build a fresh `CodeBuf` whose bytes equal `finalBuf.extract 0 (4 * wOff)`, bridging any
+/-- Build a fresh `CodeBuf` whose bytes equal `prefixBytes finalBuf (4 * wOff)`, bridging any
     disjoint `SliceAt finalBuf (4 * wOff) slice` directly to `CodeBuf.IsPrefix` for
     `Arm64CoreSpecs` emitters (`emitAddImm64DeltaToBuf_spec`, `emitMovImm64ToBuf_spec`)! -/
 private theorem isPrefix_pushBytes_extract {finalBuf : ByteArray} {off : Nat} {slice : List UInt8}
     (hs : CodeBuf.SliceAt finalBuf off slice) :
-    CodeBuf.IsPrefix (CodeBuf.pushBytes (finalBuf.extract 0 off) slice) finalBuf := by
+    CodeBuf.IsPrefix (CodeBuf.pushBytes (prefixBytes finalBuf off) slice) finalBuf := by
   have hoffLe : off ≤ finalBuf.size := by have := hs.1; omega
-  have hexSz : (finalBuf.extract 0 off).size = off := by
-    simp [ByteArray.size_extract, Nat.min_eq_left hoffLe]
+  have hexSz : (prefixBytes finalBuf off).size = off := by
+    exact prefixBytes_size _ _ hoffLe
   refine ⟨by rw [CodeBuf.pushBytes_size, hexSz]; exact hs.1, fun i hi => ?_⟩
   rw [CodeBuf.pushBytes_size, hexSz] at hi
   by_cases hlt : i < off
-  · have hpre := CodeBuf.isPrefix_pushBytes (finalBuf.extract 0 off) slice
+  · have hpre := CodeBuf.isPrefix_pushBytes (prefixBytes finalBuf off) slice
     rw [hpre.2 i (by rw [hexSz]; exact hlt)]
     exact (byteArray_get!_extract_zero finalBuf off i hoffLe hlt).symm
   · have hk : i - off < slice.length := by omega
-    have hsub := CodeBuf.sliceAt_pushBytes (finalBuf.extract 0 off) slice
+    have hsub := CodeBuf.sliceAt_pushBytes (prefixBytes finalBuf off) slice
     rw [hexSz] at hsub
     have h1 := hsub.2 (i - off) hk
     have h2 := hs.2 (i - off) hk
@@ -678,8 +686,8 @@ theorem emitAddImm64DeltaToBuf_spec_at (zones : ZoneMap) (base : BitVec 64) (fin
     rw [← hws b] at h2
     exact h1.trans h2
   have hoffLe : 4 * wOff ≤ finalBuf.size := by have := hsl.1; omega
-  let b0 : CodeBuf := { bytes := finalBuf.extract 0 (4 * wOff), pcOffs := #[] }
-  have hsz0 : b0.bytes.size = 4 * wOff := by simp [b0, ByteArray.size_extract, Nat.min_eq_left hoffLe]
+  let b0 : CodeBuf := { bytes := prefixBytes finalBuf (4 * wOff), pcOffs := #[] }
+  have hsz0 : b0.bytes.size = 4 * wOff := prefixBytes_size _ _ hoffLe
   have hpre0 : CodeBuf.IsPrefix (emitAddImm64DeltaToBuf b0 rd rn delta).bytes finalBuf := by
     rw [hws b0]; exact isPrefix_pushBytes_extract hsl
   exact emitAddImm64DeltaToBuf_spec zones base finalBuf b0 wOff rd rn delta h_rd h_rn h_rn_t1 hsz0 hpre0
@@ -703,8 +711,8 @@ theorem emitMovImm64ToBuf_spec_at (zones : ZoneMap) (base : BitVec 64) (finalBuf
     rw [← hws b] at h2
     exact h1.trans h2
   have hoffLe : 4 * wOff ≤ finalBuf.size := by have := hsl.1; omega
-  let b0 : CodeBuf := { bytes := finalBuf.extract 0 (4 * wOff), pcOffs := #[] }
-  have hsz0 : b0.bytes.size = 4 * wOff := by simp [b0, ByteArray.size_extract, Nat.min_eq_left hoffLe]
+  let b0 : CodeBuf := { bytes := prefixBytes finalBuf (4 * wOff), pcOffs := #[] }
+  have hsz0 : b0.bytes.size = 4 * wOff := prefixBytes_size _ _ hoffLe
   have hpre0 : CodeBuf.IsPrefix (emitMovImm64ToBuf b0 rd imm).bytes finalBuf := by
     rw [hws b0]; exact isPrefix_pushBytes_extract hsl
   exact emitMovImm64ToBuf_spec zones base finalBuf b0 wOff rd imm h_rd hsz0 hpre0

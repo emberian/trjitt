@@ -34,7 +34,7 @@ LuaJIT's `lj_asm.c` (`mcp` decrementing from high addresses downward):
      * Supports static `slotUpperBound ≤ 127` 2-byte `rel8` reservation (patched 1 byte in
        place via `baSetU8`), general `rel32` (`baWriteU32LE`), and ARM64 `B`/`BL`/`B.cond`/
        `CBZ`/`CBNZ` in-place word patching when `bindTargetHere tgt` fires — zero byte shifting.
-   - **Final Extract (`finalizeBackwardBuf`):** single `ByteArray.extract buf mcp cap` (`O(codeSize)`
+   - **Final copy (`finalizeBackwardBuf`):** one pre-sized suffix copy (`O(codeSize)`
      `memcpy`), with universal pure-kernel theorems `BackwardSuffixInv`, `forwardJmp_disp_exact`,
      `forwardJcc_disp_exact`, `arm64ForwardBcond_exact`, and `backEdgePatch_disp_exact`.
 
@@ -63,7 +63,7 @@ open Trjitt.Emit.Arm64Encoder
 open Trjitt.Backend
 open Trjitt.Backend.ColdOp
 
-/-! ## 1. `baSetU8`, `ByteArray.copySlice`, `ByteArray.extract`, & Bit-Exact Encoding Lemmas -/
+/-! ## 1. `baSetU8`, `ByteArray.copySlice`, & Bit-Exact Encoding Lemmas -/
 
 /-- In-place 1-byte write (`RC=1` via `ByteArray.set!`), guarding bounds identically to `baWriteU*LE`. -/
 @[inline] def baSetU8 (b : ByteArray) (off : Nat) (v : UInt8) : ByteArray :=
@@ -175,9 +175,14 @@ theorem copySlice_inPlace_get!_right (src dest : ByteArray) (srcOff destOff len 
   congr 1
   omega
 
+/-- One allocation for the used suffix, with no growth on the final copy. -/
+@[inline] def copyRange (a : ByteArray) (b e : Nat) : ByteArray :=
+  let len := e - b
+  a.copySlice b (ByteArray.emptyWithCapacity len) 0 len false
+
 theorem byteArray_extract_size (a : ByteArray) (b e : Nat) (hbe : b ≤ e) (he : e ≤ a.size) :
-    (a.extract b e).size = e - b := by
-  unfold ByteArray.extract ByteArray.copySlice
+    (copyRange a b e).size = e - b := by
+  unfold copyRange ByteArray.copySlice
   change (ByteArray.empty.data.extract 0 0 ++ a.data.extract b (b + (e - b)) ++
           ByteArray.empty.data.extract (0 + min (e - b) (a.data.size - b))).size = e - b
   have hdd : e ≤ a.data.size := he
@@ -188,8 +193,8 @@ theorem byteArray_extract_size (a : ByteArray) (b e : Nat) (hbe : b ≤ e) (he :
 
 theorem byteArray_extract_get! (a : ByteArray) (b e i : Nat)
     (hbe : b ≤ e) (he : e ≤ a.size) (hi : i < e - b) :
-    (a.extract b e).get! i = a.get! (b + i) := by
-  unfold ByteArray.extract ByteArray.copySlice
+    (copyRange a b e).get! i = a.get! (b + i) := by
+  unfold copyRange ByteArray.copySlice
   have hdd : e ≤ a.data.size := he
   change (ByteArray.empty.data.extract 0 0 ++ a.data.extract b (b + (e - b)) ++
           ByteArray.empty.data.extract (0 + min (e - b) (a.data.size - b)))[i]! = a.data[b + i]!
@@ -206,7 +211,7 @@ theorem byteArray_extract_get! (a : ByteArray) (b e i : Nat)
 
 theorem byteArray_extract_baReadU32LE (a : ByteArray) (b e i : Nat)
     (hbe : b ≤ e) (he : e ≤ a.size) (hi : i + 4 ≤ e - b) :
-    baReadU32LE (a.extract b e) i = baReadU32LE a (b + i) := by
+    baReadU32LE (copyRange a b e) i = baReadU32LE a (b + i) := by
   unfold baReadU32LE
   rw [byteArray_extract_size a b e hbe he]
   have h1 : i + 4 ≤ e - b := hi
@@ -221,7 +226,7 @@ theorem byteArray_extract_baReadU32LE (a : ByteArray) (b e i : Nat)
 theorem byteArray_extract_sliceAt (a : ByteArray) (b e off : Nat) (slice : List UInt8)
     (hbo : b ≤ off) (hoe : off + slice.length ≤ e) (he : e ≤ a.size)
     (hs : CodeBuf.SliceAt a off slice) :
-    CodeBuf.SliceAt (a.extract b e) (off - b) slice := by
+    CodeBuf.SliceAt (copyRange a b e) (off - b) slice := by
   have hbe : b ≤ e := by omega
   refine ⟨by rw [byteArray_extract_size a b e hbe he]; omega, fun i hi => ?_⟩
   rw [byteArray_extract_get! a b e (off - b + i) hbe he (by omega),
@@ -1397,9 +1402,9 @@ theorem bindTargetHere_suffixInv (bb : BackwardBuf) (tgt : Nat) (chain : List Ba
 
 /-! ### 2.7 Single-`memcpy` Final Extraction (`finalizeBackwardBuf`) -/
 
-/-- Finalize a bottom-up `BackwardBuf` in ONE `O(codeSize)` C `memcpy` (`ByteArray.extract buf mcp cap`). -/
+/-- Finalize a bottom-up `BackwardBuf` in ONE `O(codeSize)` C `memcpy`. -/
 @[inline] def finalizeBackwardBuf (bb : BackwardBuf) : ByteArray :=
-  bb.buf.extract bb.mcp bb.cap
+  copyRange bb.buf bb.mcp bb.cap
 
 @[simp] theorem finalizeBackwardBuf_size (bb : BackwardBuf) :
     (finalizeBackwardBuf bb).size = bb.used := by

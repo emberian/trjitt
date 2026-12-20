@@ -87,8 +87,8 @@ def mkQuietOracle (fillOnes : Bool) : ZellicX86.Oracle := fun _ r =>
   | .timezone => 0#64
   | .cpuNode _ => ⟨(0#32, 0#32), by simp; omega⟩
 
-private def mkZellicFrame (b : ByteArray) : ZellicX86.Frame := fun off =>
-  let idx := off.toNat
+private def mkZellicFrame (b : ByteArray) (start : Nat := 0) : ZellicX86.Frame := fun off =>
+  let idx := start + off.toNat
   if idx < b.size then BitVec.ofNat 8 (b.get! idx).toNat else 0#8
 
 private def mkZellicStackFrame : ZellicX86.Frame :=
@@ -97,7 +97,7 @@ private def mkZellicStackFrame : ZellicX86.Frame :=
     let idx := off.toNat
     if idx ≥ 0xFF8 then retBytes.getD (idx - 0xFF8) 0#8 else 0#8
 
-/-- Single-page images for concrete execution, with disjoint code,
+/-- Concrete execution for up to two pages of code, with disjoint code,
     context, host stack and data mappings. -/
 def loadImage (code ctxBuf initMem : ByteArray) : ZellicX86.State :=
   let rxProt : ZellicX86.Prot := { read := true, write := false, exec := true }
@@ -107,10 +107,11 @@ def loadImage (code ctxBuf initMem : ByteArray) : ZellicX86.State :=
     prot := prot, backing := backing, pkey := 0, special := false,
     origin := none, area := area, maxProt := rwxProt, growsDown := false
   }
-  let cover : List (Nat × Nat) := [(x64CodePage, 1), (x64CtxPage, 1), (x64StackPage, 1), (x64MemPage, 1)]
+  let cover : List (Nat × Nat) := [(x64CodePage, 2), (x64CtxPage, 1), (x64StackPage, 1), (x64MemPage, 1)]
   let pageMap : ZellicX86.PageNum → Option ZellicX86.Mapping :=
     ZellicX86.mapOn cover fun p =>
       if p == BitVec.ofNat 52 x64CodePage then some (mkMap rxProt 0 0)
+      else if p == BitVec.ofNat 52 (x64CodePage + 1) && code.size > 4096 then some (mkMap rxProt 4 0)
       else if p == BitVec.ofNat 52 x64CtxPage then some (mkMap rwProt 1 1)
       else if p == BitVec.ofNat 52 x64StackPage then some (mkMap rwProt 2 2)
       else if p == BitVec.ofNat 52 x64MemPage then some (mkMap rwProt 3 3)
@@ -121,13 +122,14 @@ def loadImage (code ctxBuf initMem : ByteArray) : ZellicX86.State :=
     | 1 => .priv (mkZellicFrame ctxBuf)
     | 2 => .priv mkZellicStackFrame
     | 3 => .priv (mkZellicFrame initMem)
+    | 4 => .priv (mkZellicFrame code 4096)
     | _ => .priv (fun _ => 0#8)
   let mem : ZellicX86.Memory := {
     map := pageMap
     backings := backings
     files := { page := fun _ _ => 0#8, size := fun _ => 0, denyWrite := fun _ => false, regular := fun _ => false }
     growsDown := []
-    fresh := 4
+    fresh := 5
     cover := cover
     covers := ZellicX86.mapOn_covers
   }

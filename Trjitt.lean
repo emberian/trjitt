@@ -97,6 +97,12 @@ import Trjitt.Backend.X64CondMacroProofs
 import Trjitt.Backend.X64MemCallProofs
 import Trjitt.Backend.FastFinalize
 import Trjitt.Backend.ArenaFinalize
+import Trjitt.Backend.TargetAdequacy
+import Trjitt.Backend.ColdStepperProofs
+import Trjitt.Backend.RelaxationProofs
+import Trjitt.Backend.X64Machine
+import Trjitt.Backend.Arm64VerifiedTarget
+import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd

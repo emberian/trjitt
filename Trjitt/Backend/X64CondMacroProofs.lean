@@ -1,4 +1,5 @@
 import Trjitt.Backend.X64MacroProofs
+import Trjitt.Tactics.BvArith
 
 /-!
 # Single-Source Conditional-CU & 128-Bit Zen 5 `MacroKind` Proofs (`Trjitt.Backend.X64CondMacroProofs`)
@@ -203,30 +204,15 @@ private theorem x64Spec_cmovcc_step {prof : Profile} {zones : ZoneMap}
 
 private theorem borrowSub_eq_decide_lt (a b : UInt64) :
     borrowSub a.toBitVec b.toBitVec false = decide (a < b) := by
-  simp only [borrowSub, Bool.toNat_false, Nat.add_zero]
-  change decide (a.toNat < b.toNat) = decide (a < b)
-  by_cases h : a < b
-  · rw [decide_eq_true h, decide_eq_true (UInt64.lt_iff_toNat_lt.mp h)]
-  · have hnot : ¬ (a.toNat < b.toNat) := fun hn => h (UInt64.lt_iff_toNat_lt.mpr hn)
-    rw [decide_eq_false h, decide_eq_false hnot]
+  trjitt_bv_flags
 
 private theorem carryAdd_eq_decide_not_ge (a b : UInt64) :
     decide (2 ^ 64 ≤ a.toBitVec.toNat + b.toBitVec.toNat) = !(decide ((a + b) ≥ b)) := by
-  have ha : a.toNat < 2 ^ 64 := a.toBitVec.isLt
-  have hb : b.toNat < 2 ^ 64 := b.toBitVec.isLt
-  have hadd : (a + b).toNat = (a.toNat + b.toNat) % 2 ^ 64 := UInt64.toNat_add a b
-  by_cases hov : 2 ^ 64 ≤ a.toNat + b.toNat
-  · have hlt : (a + b).toNat < b.toNat := by
-      rw [hadd]
-      have : (a.toNat + b.toNat) % 2 ^ 64 = a.toNat + b.toNat - 2 ^ 64 := by omega
-      omega
-    have hnot : ¬ (a + b ≥ b) := fun hge => by have := UInt64.le_iff_toNat_le.mp hge; omega
-    change decide (2 ^ 64 ≤ a.toNat + b.toNat) = !decide (a + b ≥ b)
-    rw [decide_eq_true hov, decide_eq_false hnot]; rfl
-  · have hge : b.toNat ≤ (a + b).toNat := by rw [hadd, Nat.mod_eq_of_lt (by omega)]; omega
-    have hge' : a + b ≥ b := UInt64.le_iff_toNat_le.mpr hge
-    change decide (2 ^ 64 ≤ a.toNat + b.toNat) = !decide (a + b ≥ b)
-    rw [decide_eq_false hov, decide_eq_true hge']; rfl
+  trjitt_bv_arith
+
+private theorem borrowSub_eq_decide_not_ge (a b : UInt64) :
+    decide (a.toBitVec.toNat < b.toBitVec.toNat) = !decide (a ≥ b) := by
+  trjitt_bv_arith
 
 end CondMacroHelpers
 
@@ -1369,13 +1355,8 @@ theorem x64Spec_macro_u128Sub (prof : Profile) (zones : ZoneMap)
   let noBorrow := decide (aLo ≥ bLo)
   let newLo := aLo - bLo
   let newHi := vm.getReg hiDst.val.toUInt8 - vm.getReg hiSrc.val.toUInt8 - (if noBorrow then 0 else 1)
-  have hcfNot : decide (aLo.toBitVec.toNat < bLo.toBitVec.toNat) = !noBorrow := by
-    by_cases h : aLo ≥ bLo
-    · have hnot : ¬ (aLo.toNat < bLo.toNat) := by have := UInt64.le_iff_toNat_le.mp h; omega
-      simp [noBorrow, h, hnot]
-    · have hlt : aLo.toNat < bLo.toNat := by
-        have : ¬ (bLo.toNat ≤ aLo.toNat) := fun hn => h (UInt64.le_iff_toNat_le.mpr hn); omega
-      simp [noBorrow, h, hlt]
+  have hcfNot : decide (aLo.toBitVec.toNat < bLo.toBitVec.toNat) = !noBorrow :=
+    borrowSub_eq_decide_not_ge aLo bLo
   by_cases halias : (loDst.val.toUInt8 == hiSrc.val.toUInt8) = true
   · simp only [halias, ↓reduceIte] at hem ⊢
     let b1 := emitLoadGuestReg b rax hiSrc.val.toUInt8

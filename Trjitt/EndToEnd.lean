@@ -13,6 +13,10 @@ import Trjitt.Ir.Passes
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.ReachProofs
 import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.Arm64VerifiedTarget
+import Trjitt.Backend.X64VerifiedTarget
+import Trjitt.Backend.ColdStepperProofs
+import Trjitt.Backend.RelaxationProofs
 import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem
 import Trjitt.Lcnf.LinearCheck
@@ -23,6 +27,11 @@ import Trjitt.CAbiExports
 
 /-!
 # End-to-End Whole-Program Compiler Correctness (`Trjitt.EndToEnd`)
+
+The generic theorems require an instance and a related host entry.
+`Arm64Target.no_universal_adequacy` gives a counterexample to discharging
+that requirement for arbitrary plans using leader coverage alone. See the
+concrete target results at the end for precise execution boundaries.
 
 Welds the entire single-source `trjitt` verification stack with **ZERO `sorry`**, **ZERO custom
 axioms**, **ZERO mirror `emit*` definitions**, and **ZERO runtime `*ValidBool` translation
@@ -1921,5 +1930,110 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
 #trjitt_verify_axioms cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound
 #trjitt_verify_axioms cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
 #trjitt_verify_axioms cabi_compileElfCAbi_verifiedTarget_e2e_sound
+
+/-! ## Concrete target results
+
+The generic theorem above is conditional on a target simulation. These
+results use the emitted instructions directly. The ARM64 result reaches
+the caller. The x64 block result ends at the common epilogue label.
+-/
+
+theorem vprog_compile_leaders
+    (opt : VerifiedPackedPass packedSemantics.runFuel)
+    (hsize : ∀ p, (opt.run p).numSlots = p.numSlots)
+    (vprog : VerifiedProgram) (hentry : vprog.entryPc < vprog.numSlots)
+    (hlead : vprog.isLeader[vprog.entryPc]! = true) (small : vprog.numSlots < 2^32) :
+    let p := opt.run (liftVerifiedProgram vprog)
+    LeadersWf p (buildMachPlan p (FastFrontend.buildBlockBoundsCfg p)) := by
+  intro p
+  apply buildMachPlan_leadersWf p (opt.wf _ (liftVerifiedProgram_wf_of_bounds _ hentry hlead))
+  unfold p
+  rw [hsize]
+  exact small
+
+section NativeMovExit
+
+open Arm64MemCallProofs Arm64MemCallProofs.MovExit Arm64ProofBase
+open Trjitt.Tactics.FrameSpec
+
+/-- Any verified pass producing this packed image gives the same
+    observable successful result, for every fuel budget of at least two. -/
+theorem vprog_mov_exit_obs
+    (opt : VerifiedPackedPass packedSemantics.runFuel) (vprog : VerifiedProgram)
+    (hlift : LiftExact vprog) (hp : vprog.entryPc = 0)
+    (hout : opt.run (liftVerifiedProgram vprog) = ir)
+    (n : Nat) {code : ExitCode} {vm : VmState}
+    (hs : Sbpf.runFuel vprog defaultSyscallHandler (n+2) nonVacSbpfVm0 = .halt code vm) :
+    code = .ok ∧ VmExitObsEq code result vm := by
+  have run : packedSemantics.runFuel ir defaultSyscallHandler (n+2) nonVacSbpfVm0 =
+      .halt .ok result := by
+    change packedSemantics.runState ir defaultSyscallHandler (n+2) start = _
+    rw [PackedSemantics.runState, show packedSemantics.step ir defaultSyscallHandler start =
+      .cont moved from packed_steps.1]
+    change packedSemantics.runState ir defaultSyscallHandler (n+1) moved = _
+    rw [PackedSemantics.runState, show packedSemantics.step ir defaultSyscallHandler moved =
+      .halt .ok result from packed_steps.2]
+  have h := opt.sound (liftVerifiedProgram vprog) defaultSyscallHandler defaultSyscallHandler_pcWf
+    (n+2) nonVacSbpfVm0 ⟨by simp [RegsWf,nonVacSbpfVm0],hp.symm,rfl⟩
+  rw [hout,run,runPackedIrFuel_lift_eq_sbpf _ hlift,hs] at h
+  obtain ⟨rfl,hpc,hcu,hfr,hmem,hr⟩ := h
+  exact ⟨rfl,hpc,hcu,hfr,hmem,hr⟩
+
+theorem vprog_compile_arm64_mov_exit_e2e_sound
+    (opt : VerifiedPackedPass packedSemantics.runFuel) (vprog : VerifiedProgram)
+    (hlift : LiftExact vprog) (hp : vprog.entryPc = 0)
+    (hout : opt.run (liftVerifiedProgram vprog) = ir)
+    (n : Nat) {code : ExitCode} {vm : VmState}
+    (hs : Sbpf.runFuel vprog defaultSyscallHandler (n+2) nonVacSbpfVm0 = .halt code vm) :
+    let p := opt.run (liftVerifiedProgram vprog)
+    let q := buildMachPlan p (FastFrontend.buildBlockBoundsCfg p)
+    let buf := (Arm64Emit.compileArm64 p q).code
+    LeadersWf p q ∧ CodeBuf.LoadedArm64 (entry buf) 0x10000#64 buf ∧
+      contextRegs 0x20000#64 (entry buf) nonVacSbpfVm0 ∧
+      ∃ k t, 1 ≤ k ∧ StepN arm64HostMachine k (entry buf) t ∧
+        stopped code result t ∧ VmExitObsEq code result vm := by
+  obtain ⟨rfl,obs⟩ := vprog_mov_exit_obs opt vprog hlift hp hout n hs
+  rw [hout]
+  obtain ⟨_,k,t,hk,steps,_,halt⟩ := packedSegment_execution
+  exact ⟨Arm64Target.leaders,blockSim.loaded start _ ⟨rfl,rfl⟩,entry_context _,
+    k,t,hk,steps,halt,obs⟩
+
+theorem vprog_compile_x64_mov_exit_block_sound
+    (opt : VerifiedPackedPass packedSemantics.runFuel) (vprog : VerifiedProgram)
+    (hlift : LiftExact vprog) (hp : vprog.entryPc = 0)
+    (hout : opt.run (liftVerifiedProgram vprog) = ir)
+    (n : Nat) {code : ExitCode} {vm : VmState}
+    (hs : Sbpf.runFuel vprog defaultSyscallHandler (n+2) nonVacSbpfVm0 = .halt code vm) :
+    code = .ok ∧ VmExitObsEq code result vm ∧
+      ∃ t, StepN X64Target.arch.machine 6 X64Target.hotEntry t ∧ X64Target.atEpilogue t.1 result := by
+  obtain ⟨hc,obs⟩ := vprog_mov_exit_obs opt vprog hlift hp hout n hs
+  exact ⟨hc,obs,X64Target.block_steps⟩
+
+theorem nonvacuity_mov_exit :
+    LiftExact program ∧ program.entryPc = 0 ∧
+    CAbiExports.cabiOptPass.run (liftVerifiedProgram program) = ir ∧
+    Sbpf.runFuel program defaultSyscallHandler (6+2) nonVacSbpfVm0 = .halt .ok result ∧
+    CAbiExports.verifyAndCompilePacked .v3 (.forVersion .v3) nonVacSbpfV3Text 0 1 = .ok bytes ∧
+    CAbiExports.verifyAndCompilePacked .v3 (.forVersion .v3) nonVacSbpfV3Text 0 2 =
+      .ok X64Target.image.code := by
+  have raw : (liftVerifiedProgram program).rawText = nonVacSbpfV3Text := by
+    apply (show ∀ {x y : ByteArray}, x.data = y.data → x = y from by
+      rintro ⟨x⟩ ⟨y⟩ h
+      cases h
+      rfl)
+    decide +kernel
+  refine ⟨?_,by decide +kernel,?_,guest,compiled,X64Target.compiled⟩
+  · unfold LiftExact
+    rw [raw]
+    exact verifyProgramWithConfig_liftExactRaw _ _ _ _ _ accepted (by decide)
+  · exact congrArg (fun text => CAbiExports.cabiOptPass.run (liftVerifiedProgramWithRaw program text)) raw
+
+#trjitt_verify_axioms vprog_compile_leaders
+#trjitt_verify_axioms vprog_mov_exit_obs
+#trjitt_verify_axioms vprog_compile_arm64_mov_exit_e2e_sound
+#trjitt_verify_axioms vprog_compile_x64_mov_exit_block_sound
+#trjitt_verify_axioms nonvacuity_mov_exit
+
+end NativeMovExit
 
 end Trjitt.EndToEnd

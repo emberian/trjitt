@@ -1,5 +1,9 @@
 # trjitt — trustless jit for toly *(pronounced "tragedy")*
 
+merry christmas to toly! the GPU backend in here is kickass, but I hit the AI usage wall before the readme could be updated and ... well ... you weren't a good enough boy to earn an *effortful* christmas present.
+
+# BEGIN AI SLOP: BEWARNED
+
 > *Three tragedies plague "verified" JIT compilers:*
 > 1. **Per-program translation-validation crutches** (`validateProg prog = true → ...`) that pay a runtime checker tax on every compile, break on new CFG/IR shapes, and force certified builds to disable peephole and range-check optimizations;
 > 2. **Self-authored toy target ISAs** where the same author writes `encode` and `step`, grading their own encoder homework while eliding W^X page permissions, ARMv8 non-coherent instruction caches, canonical LA48 virtual-address limits, and Intel SDM undefined-flag nondeterminism; and

@@ -710,6 +710,25 @@ def emitBranchWithOptionalRefund (b : CodeBuf) (cc? : Option X64Cond) (tgtId : U
       let ⟨bytes0, pcOffs0, fixups0⟩ := b
       { bytes := bytes0.set! (skipOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixupData := fixups0 }
 
+/-- Shared ALU emission for a plain slot and the first half of a fused
+    branch. Both allocate the same two fault descriptors for division.
+    Keeping this nonrecursive also makes the dispatcher kernel reducible. -/
+@[inline] def emitAluAt (st : EmitState) (ver : Version) (pc : UInt32) (refund : Nat)
+    (spill0 spill1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) : EmitState :=
+  let emit (s : EmitState) (zero overflow : UInt32) := s.withCb fun b =>
+    if is32 then
+      if isImm then emitX64Alu32ImmToBuf ver b op dst imm zero overflow spill0 spill1
+      else emitX64Alu32RegToBuf ver b op dst src zero overflow spill0 spill1
+    else
+      if isImm then emitX64Alu64ImmToBuf ver b op dst imm zero overflow spill0 spill1
+      else emitX64Alu64RegToBuf b op dst src zero overflow spill0 spill1
+  match op with
+  | .div | .mod | .sdiv | .smod =>
+    let (st, zero) := st.allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivZero
+    let (st, overflow) := st.allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivOverflow
+    emit st zero overflow
+  | _ => emit st 0 0
+
 /-- Emit one `IrOpView` at slot `pc` inside a hot slice (or deopt/cold slice when `forceSlowWin = true`).
     `cuBefore` = CUs consumed before `pc` inside the enclosing block (`blockMaxCu` pre-deducted at entry). -/
 def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView)
@@ -731,46 +750,14 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
     st.withCb fun b => emitJmpFixup b invTgt
   | .lddw dst imm64 => st.withCb fun b => emitX64Lddw b dst imm64
   | .endian kind dst => st.withCb fun b => emitX64Endian b kind dst
-  | .alu64Imm aop dst imm =>
-    match aop with
-    | .div | .mod | .sdiv | .smod =>
-      let (st, divZ) := st.allocFaultStub pcU32 trapRefund .divByZeroOrOverflow 0 faultKindDivZero
-      let (st, divO) := st.allocFaultStub pcU32 trapRefund .divByZeroOrOverflow 0 faultKindDivOverflow
-      st.withCb fun cb =>
-        emitX64Alu64ImmToBuf ver cb aop dst imm divZ divO win0Spilled win1Spilled
-    | _ =>
-      st.withCb fun cb =>
-        emitX64Alu64ImmToBuf ver cb aop dst imm 0 0 win0Spilled win1Spilled
-  | .alu64Reg aop dst src =>
-    match aop with
-    | .div | .mod | .sdiv | .smod =>
-      let (st, divZ) := st.allocFaultStub pcU32 trapRefund .divByZeroOrOverflow 0 faultKindDivZero
-      let (st, divO) := st.allocFaultStub pcU32 trapRefund .divByZeroOrOverflow 0 faultKindDivOverflow
-      st.withCb fun cb =>
-        emitX64Alu64RegToBuf cb aop dst src divZ divO win0Spilled win1Spilled
-    | _ =>
-      st.withCb fun cb =>
-        emitX64Alu64RegToBuf cb aop dst src 0 0 win0Spilled win1Spilled
-  | .alu32Imm aop dst imm =>
-    match aop with
-    | .div | .mod | .sdiv | .smod =>
-      let (st, divZ) := st.allocFaultStub pcU32 trapRefund .divByZeroOrOverflow 0 faultKindDivZero
-      let (st, divO) := st.allocFaultStub pcU32 trapRefund .divByZeroOrOverflow 0 faultKindDivOverflow
-      st.withCb fun cb =>
-        emitX64Alu32ImmToBuf ver cb aop dst imm divZ divO win0Spilled win1Spilled
-    | _ =>
-      st.withCb fun cb =>
-        emitX64Alu32ImmToBuf ver cb aop dst imm 0 0 win0Spilled win1Spilled
-  | .alu32Reg aop dst src =>
-    match aop with
-    | .div | .mod | .sdiv | .smod =>
-      let (st, divZ) := st.allocFaultStub pcU32 trapRefund .divByZeroOrOverflow 0 faultKindDivZero
-      let (st, divO) := st.allocFaultStub pcU32 trapRefund .divByZeroOrOverflow 0 faultKindDivOverflow
-      st.withCb fun cb =>
-        emitX64Alu32RegToBuf ver cb aop dst src divZ divO win0Spilled win1Spilled
-    | _ =>
-      st.withCb fun cb =>
-        emitX64Alu32RegToBuf ver cb aop dst src 0 0 win0Spilled win1Spilled
+  | .alu64Imm op dst imm =>
+    emitAluAt st ver pcU32 trapRefund win0Spilled win1Spilled false true op dst 0 imm
+  | .alu64Reg op dst src =>
+    emitAluAt st ver pcU32 trapRefund win0Spilled win1Spilled false false op dst src 0
+  | .alu32Imm op dst imm =>
+    emitAluAt st ver pcU32 trapRefund win0Spilled win1Spilled true true op dst 0 imm
+  | .alu32Reg op dst src =>
+    emitAluAt st ver pcU32 trapRefund win0Spilled win1Spilled true false op dst src 0
   | .ldx w dst src off =>
     let (st, avTgt) := st.allocFaultStub pcU32 trapRefund .accessViolation w.bytes.toUInt8 faultKindLoadAv
     st.withCb fun cb =>
@@ -885,13 +872,8 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
     -- Emit the fused ALU op, eliding redundant `TEST` when flags are already exact for `cmpImm == 0`!
     let tgtId := resolveJumpTarget targets (jumpTargetPc (pc + 1) brOff)
     let target := boundOffset st tgtId
-    let st :=
-      if is32 then
-        if isImm then emitX64Op ir plan st pc (.alu32Imm aluOp dst aluImm) blockMaxCu cuBefore win0Spilled win1Spilled forceSlowWin
-        else emitX64Op ir plan st pc (.alu32Reg aluOp dst src) blockMaxCu cuBefore win0Spilled win1Spilled forceSlowWin
-      else
-        if isImm then emitX64Op ir plan st pc (.alu64Imm aluOp dst aluImm) blockMaxCu cuBefore win0Spilled win1Spilled forceSlowWin
-        else emitX64Op ir plan st pc (.alu64Reg aluOp dst src) blockMaxCu cuBefore win0Spilled win1Spilled forceSlowWin
+    let st := emitAluAt st ver pcU32 trapRefund win0Spilled win1Spilled
+      is32 isImm aluOp dst src aluImm
     let flagsAlreadyExact :=
       cmpImm == 0 && cond != .set && dst.toNat < 10 &&
       (aluOp == .and || aluOp == .or || aluOp == .xor ||
@@ -1946,20 +1928,64 @@ def applyX64Rel32Fixups (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTarge
         Int32.ofInt (tgtOff - ((patchOff.toNat + 4 : Nat) : Int))
     CodeBuf.patchI32LE buf patchOff.toNat disp) cb.bytes
 
+private def checkpointSearch (ck : Array (UInt32 × UInt32)) (off : Nat) : Nat → Nat → Nat → Nat
+  | 0, lo, _ => lo
+  | fuel+1, lo, hi =>
+    if lo ≥ hi then lo
+    else
+      let mid := (lo + hi) / 2
+      if ck[mid]!.1.toNat ≤ off then checkpointSearch ck off fuel (mid + 1) hi
+      else checkpointSearch ck off fuel lo mid
+
+/-- The search interval strictly shrinks. Its width is a reduction bound
+    for the kernel. Native code uses the equivalent unbounded loop. -/
+def remapShrunkOffset.bsearch (ck : Array (UInt32 × UInt32)) (off lo hi : Nat) :=
+  checkpointSearch ck off (hi - lo) lo hi
+
+private def checkpointSearchFast (ck : Array (UInt32 × UInt32)) (off lo hi : Nat) : Nat :=
+  if lo ≥ hi then lo
+  else
+    let mid := (lo + hi) / 2
+    if ck[mid]!.1.toNat ≤ off then checkpointSearchFast ck off (mid + 1) hi
+    else checkpointSearchFast ck off lo mid
+
+private theorem checkpointSearch_exact (ck : Array (UInt32 × UInt32)) (off fuel lo hi : Nat)
+    (bound : hi - lo ≤ fuel) :
+    checkpointSearch ck off fuel lo hi = checkpointSearchFast ck off lo hi := by
+  induction fuel generalizing lo hi with
+  | zero =>
+    rw [checkpointSearch, checkpointSearchFast, ite_eq_left (by omega)]
+  | succ fuel ih =>
+    rw [checkpointSearch, checkpointSearchFast]
+    split
+    · rfl
+    · dsimp only
+      split <;> apply ih <;> omega
+
+@[csimp] theorem remapShrunkOffset.bsearch_eq_fast :
+    remapShrunkOffset.bsearch = checkpointSearchFast := by
+  funext ck off lo hi
+  exact checkpointSearch_exact _ _ _ _ _ (Nat.le_refl _)
+
+theorem remapShrunkOffset.bsearch_step (ck : Array (UInt32 × UInt32)) (off lo hi : Nat) :
+    remapShrunkOffset.bsearch ck off lo hi =
+      if lo ≥ hi then lo
+      else
+        let mid := (lo + hi) / 2
+        if ck[mid]!.1.toNat ≤ off then remapShrunkOffset.bsearch ck off (mid + 1) hi
+        else remapShrunkOffset.bsearch ck off lo mid := by
+  rw [remapShrunkOffset.bsearch_eq_fast, checkpointSearchFast]
+
+#trjitt_verify_axioms checkpointSearch_exact
+#trjitt_verify_axioms remapShrunkOffset.bsearch_eq_fast
+#trjitt_verify_axioms remapShrunkOffset.bsearch_step
+
 /-- Compute exact new byte offset after monotonic `rel8` shrinkage via binary search on the
     sorted array of `(oldEndOff, cumulativeSaved)` checkpoints (`O(log F)` per lookup). -/
 def remapShrunkOffset (checkpoints : Array (UInt32 × UInt32)) (oldOff : Nat) : Nat :=
   if checkpoints.isEmpty then oldOff
   else
-    let rec bsearch (lo hi : Nat) : Nat :=
-      if lo ≥ hi then lo
-      else
-        let mid := (lo + hi) / 2
-        if checkpoints[mid]!.1.toNat ≤ oldOff then
-          bsearch (mid + 1) hi
-        else
-          bsearch lo mid
-    let idx := bsearch 0 checkpoints.size
+    let idx := remapShrunkOffset.bsearch checkpoints oldOff 0 checkpoints.size
     if idx == 0 then oldOff
     else oldOff - checkpoints[idx - 1]!.2.toNat
 

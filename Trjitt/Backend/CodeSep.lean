@@ -1325,7 +1325,7 @@ private theorem bsearch_spec (ckpts : Array (UInt32 × UInt32)) (oldOff : Nat)
   | ind d ih =>
     intro lo hi hd hle hhi hloP hhiP
     dsimp only
-    rw [X64Emit.remapShrunkOffset.bsearch.eq_1]
+    rw [X64Emit.remapShrunkOffset.bsearch_step]
     by_cases hge : lo ≥ hi
     · simp only [hge, ↓reduceIte]
       have heq : lo = hi := by omega
@@ -1552,22 +1552,7 @@ private theorem pass2B_step_inv {cb : CodeBuf} (hwf : X64RelaxFixupsWf cb)
               (CodeBuf.isPrefix_push _ _)).trans (CodeBuf.isPrefix_push _ _)⟩
     simp only [ByteArray.size_push, hszA, houtSz, hsavStep]; omega
 
-private theorem finalizeX64CodeBuf_fst_eq (cb : CodeBuf) (targetOffs : Array UInt32)
-    (pcTableTargetId : UInt32) :
-    (X64Emit.finalizeX64CodeBuf cb targetOffs pcTableTargetId).1 =
-      let p2a := pass2ARun cb targetOffs
-      if p2a.2.1.isEmpty then
-        X64Emit.applyX64Rel32Fixups cb targetOffs pcTableTargetId
-      else
-        let newTargets := targetOffs.map fun off => (X64Emit.remapShrunkOffset p2a.2.1 off.toNat).toUInt32
-        let newPcTableOff : Int :=
-          if pcTableTargetId.toNat < newTargets.size then (newTargets[pcTableTargetId.toNat]!.toNat : Int) else 0
-        let initOut := ByteArray.emptyWithCapacity (cb.bytes.size - p2a.2.1[p2a.2.1.size - 1]!.2.toNat)
-        let res := foldRange cb.fixups.size (initOut, 0) (pass2BStep cb p2a.1 newTargets newPcTableOff)
-        X64Emit.appendByteSlice res.1 cb.bytes res.2 cb.bytes.size := by
-  unfold X64Emit.finalizeX64CodeBuf CodeBuf.fixupCount CodeBuf.fixupAt
-  dsimp only [Id.run, Bind.bind, Pure.pure]
-  have h2a_eq :
+private theorem shrinkPass_eq (cb : CodeBuf) (targetOffs : Array UInt32) :
       (forIn (m := Id) [:cb.fixups.size]
         (Array.replicate cb.fixups.size false, Array.emptyWithCapacity (cb.fixups.size / 2 + 1), 0)
         fun i __s =>
@@ -1603,7 +1588,25 @@ private theorem finalizeX64CodeBuf_fst_eq (cb : CodeBuf) (targetOffs : Array UIn
       · dsimp only [tgtOff, delta] at hd; simp only [hd, ↓reduceIte]
       · dsimp only [tgtOff, delta] at hd; simp only [hd, Bool.false_eq_true, ↓reduceIte]
     · simp only [hk, Bool.false_eq_true, ↓reduceIte]
-  rw [h2a_eq]
+
+#trjitt_verify_axioms shrinkPass_eq
+
+private theorem finalizeX64CodeBuf_fst_eq (cb : CodeBuf) (targetOffs : Array UInt32)
+    (pcTableTargetId : UInt32) :
+    (X64Emit.finalizeX64CodeBuf cb targetOffs pcTableTargetId).1 =
+      let p2a := pass2ARun cb targetOffs
+      if p2a.2.1.isEmpty then
+        X64Emit.applyX64Rel32Fixups cb targetOffs pcTableTargetId
+      else
+        let newTargets := targetOffs.map fun off => (X64Emit.remapShrunkOffset p2a.2.1 off.toNat).toUInt32
+        let newPcTableOff : Int :=
+          if pcTableTargetId.toNat < newTargets.size then (newTargets[pcTableTargetId.toNat]!.toNat : Int) else 0
+        let initOut := ByteArray.emptyWithCapacity (cb.bytes.size - p2a.2.1[p2a.2.1.size - 1]!.2.toNat)
+        let res := foldRange cb.fixups.size (initOut, 0) (pass2BStep cb p2a.1 newTargets newPcTableOff)
+        X64Emit.appendByteSlice res.1 cb.bytes res.2 cb.bytes.size := by
+  unfold X64Emit.finalizeX64CodeBuf CodeBuf.fixupCount CodeBuf.fixupAt
+  dsimp only [Id.run, Bind.bind, Pure.pure]
+  rw [shrinkPass_eq]
   split
   · rfl
   · let p2a := pass2ARun cb targetOffs
@@ -1687,6 +1690,23 @@ private theorem finalizeX64CodeBuf_of_empty_ckpts {cb : CodeBuf} {targetOffs : A
   have hsz0 : (pass2ARun cb targetOffs).2.1.size = 0 := by rw [Array.isEmpty_iff.mp hemp]; rfl
   refine ⟨by rw [finalizeX64CodeBuf_fst_eq]; simp [hemp], fun off => ?_⟩
   unfold x64RemapOff; rw [(hlook off).1 (fun r hr => by omega), Nat.sub_zero]
+
+/-- Every published PC offset uses the very same remapping as the
+    displacements in the rewritten code, also when no site shrinks. -/
+theorem finalizeX64CodeBuf_pcOffs_eq {cb : CodeBuf} (hwf : X64RelaxFixupsWf cb)
+    (offs : Array UInt32) (tid : UInt32) :
+    (X64Emit.finalizeX64CodeBuf cb offs tid).2 =
+      cb.pcOffs.map (fun off => (x64RemapOff cb offs off.toNat).toUInt32) := by
+  unfold X64Emit.finalizeX64CodeBuf CodeBuf.fixupCount CodeBuf.fixupAt
+  dsimp only [Id.run, Bind.bind, Pure.pure]
+  rw [shrinkPass_eq]
+  split
+  · rename_i h
+    have eq := (finalizeX64CodeBuf_of_empty_ckpts (pcTableTargetId := tid) hwf h).2
+    simp [eq]
+  · simp only [remapShrunkOffset_pass2A_eq hwf]
+
+#trjitt_verify_axioms finalizeX64CodeBuf_pcOffs_eq
 
 private def pass2BNewTargets (cb : CodeBuf) (targetOffs : Array UInt32) : Array UInt32 :=
   targetOffs.map fun off => (X64Emit.remapShrunkOffset (pass2ARun cb targetOffs).2.1 off.toNat).toUInt32

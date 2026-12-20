@@ -612,17 +612,36 @@ def init (slots : Nat) : ColdPool :=
   ⟨pushU64LE (ByteArray.emptyWithCapacity (2 * slots + 8)) 0,
    ByteArray.emptyWithCapacity (3 * slots), .emptyWithCapacity (slots / 8), {}⟩
 
+/-- Empty dictionaries have no hits, independently of the platform
+    word size used to compute a bucket index. Keep the first lookup
+    reducible in the kernel, and use the standard lookup in native code. -/
+def lookup {α : Type} [BEq α] [Hashable α] [EquivBEq α] [LawfulHashable α]
+    (m : Std.HashMap α UInt32) (k : α) : Option UInt32 :=
+  if m.isEmpty then none else m[k]?
+
+@[inline] private def lookupFast {α : Type} [BEq α] [Hashable α] [EquivBEq α] [LawfulHashable α]
+    (m : Std.HashMap α UInt32) (k : α) : Option UInt32 := m[k]?
+
+@[csimp] theorem lookup_eq_fast : @lookup = @lookupFast := by
+  funext α _ _ _ _ m k
+  unfold lookup lookupFast
+  split
+  · exact (Std.HashMap.getElem?_of_isEmpty (by assumption)).symm
+  · rfl
+
+#trjitt_verify_axioms lookup_eq_fast
+
 @[inline] def intern (pool : ColdPool) (w : UInt64) (lit : Option UInt64) : ColdPool × UInt32 :=
   match pool with
   | ⟨words, refs, index, wide⟩ =>
     let off := (words.size / 8).toUInt32
     match lit with
     | none =>
-      match index[w]? with
+      match lookup index w with
       | some i => (⟨words, refs, index, wide⟩, i)
       | none => (⟨pushU64LE words w, refs, index.insert w off, wide⟩, off)
     | some v =>
-      match wide[(w,v)]? with
+      match lookup wide (w,v) with
       | some i => (⟨words, refs, index, wide⟩, i)
       | none => (⟨pushU64LE (pushU64LE words w) v, refs, index, wide.insert (w,v) off⟩, off)
 

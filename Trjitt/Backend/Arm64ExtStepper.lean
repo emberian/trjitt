@@ -551,7 +551,7 @@ def exec_inst_arm64_ext (ai : ArmInst) (s : ArmState) : ArmState :=
       exec_inst_arm64_full ai s
   | _ => exec_inst_arm64_full ai s
 
-/-- Single-step execution with `LNSym` `decode_raw_inst` + `exec_inst_arm64_ext`. -/
+/-- Single-step execution with an extended-register compare fallback on decoder misses. -/
 def stepi_arm64_ext (s : ArmState) : ArmState :=
   match read_err s with
   | .None =>
@@ -560,7 +560,14 @@ def stepi_arm64_ext (s : ArmState) : ArmState :=
     | none => write_err (.NotFound s!"No instruction found at PC {pc}!") s
     | some i =>
       match decode_raw_inst i with
-      | none => write_err (.Unimplemented s!"Could not decode instruction {i} at PC {pc}!") s
+      | none =>
+        -- CMP Xn, Wm, UXTW uses the extended-register form, with no shift.
+        match_bv i with
+        | [11101011001, rm:5, 010000, rn:5, 11111] =>
+          let lhs := r (.GPR rn) s
+          let rhs := (read_gpr_zr 32 rm s).setWidth 64
+          write_pstate (AddWithCarry lhs (~~~rhs) 1#1).snd (w .PC (pc + 4#64) s)
+        | _ => write_err (.Unimplemented s!"Could not decode instruction {i} at PC {pc}!") s
       | some ai => exec_inst_arm64_ext ai s
   | _ => s
 

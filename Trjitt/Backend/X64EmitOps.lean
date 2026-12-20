@@ -1444,6 +1444,35 @@ def emitX64IndexedWinGuard (b : CodeBuf) (g : WindowGuardPlan) (tblAdjOff : Int3
       emitAdd64rmSib b13 wReg rsp rax ⟨0, by decide⟩ tblAdjOff
   if needSpill then emitMov64mr b14 rsp spillOff wReg else b14
 
+/-- CMP r64, [base + disp] -/
+def cmp64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
+  [rexByte true (dst.val ≥ 8) false (base.val ≥ 8), 0x3B#8] ++ encodeMemRM dst.val base disp
+
+@[inline] def emitCmp64rm (b : CodeBuf) (dst base : X64Reg) (disp : Int32) : CodeBuf :=
+  b.withBytes fun bytes =>
+    let b0 := (bytes.push (rexU8 true (dst.val ≥ 8) false (base.val ≥ 8))).push 0x3B
+    pushMemRM b0 dst.val base disp
+
+/-- First probe in a slice. The sibling is free until its own probe.
+    The offset is zero extended before the 64-bit addition so an end beyond
+    4 GiB cannot wrap back into the region. Requires a positive signed span. -/
+def emitX64DeadSiblingGuard (b : CodeBuf) (g : WindowGuardPlan) (tbl : Int32)
+    (miss : UInt32) : CodeBuf :=
+  let w := winHostReg g.winSlot
+  let ptr := if g.winSlot == 0 then x64Win1 else x64Win0
+  let b := emitX64WinStart b w g.baseReg g.minOff
+  let b := emitMov64rr b ptr w
+  let b := emitShift64imm b .shr ptr 32
+  let b := emitAlu32ri32 b .cmp ptr 4
+  let b := emitJccFixup b .a miss
+  let b := emitShift32imm b .shl ptr 4
+  let b := emitAdd64rm b ptr rsp frameOffEntryRsp
+  let b := emitMov32rr b rax w
+  let b := emitLea64Disp b rax rax (Int32.ofUInt32 g.span)
+  let b := emitCmp64rm b rax ptr (tbl + 8)
+  let b := emitJccFixup b .a miss
+  emitAdd64rm b w ptr tbl
+
 /-! ## 7. Shared Out-Of-Line Slow-Path Memory Translation Helpers (Zero Inline Bloat!) -/
 
 /-- Emit the shared out-of-line memory translation subroutine (called via `CALL rel32`).

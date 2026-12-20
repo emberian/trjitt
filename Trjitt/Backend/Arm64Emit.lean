@@ -1,3 +1,4 @@
+import Trjitt.Backend.WindowEdges
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
@@ -85,7 +86,7 @@ structure EmitEnv where
   invalidCallOf    : Nat → UInt32
   syscallAbortOf   : Nat → UInt32
   coldDeoptOf      : UInt32 → UInt32
-  -- Shared `ext_regions` window-guard fast-path targets (`useIndexedWin` selects 13-word table guard)
+  -- Shared `ext_regions` window-guard fast-path targets (`useIndexedWin` selects 10-word table guard)
   helperWinExtLoad  : UInt32 := 0
   helperWinExtStore : UInt32 := 0
   useWinExt         : Bool := false
@@ -1619,7 +1620,10 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
       else pcToBlk plan.entryPc.toNat
     buf := emitPrologueToBuf buf plan.version plan.cfg plan.hasInternalCalls entryTgt
     -- 2. Emit each `<= 640 KiB` island (hot blocks + island-local cold footer!)
+    let edges := WindowEdges.plan ir plan.blocks
     for isl in islands do
+      let mut nextBody : Option UInt32 := none
+      let mut nextOoc : Option UInt32 := none
       let mut islandOocTargets : Array (UInt32 × ColdOocBlockDesc) := #[]
       let mut islandFaultStubs : Array QueuedFaultStub := #[]
       let mut islandWinMisses  : Array QueuedWinMiss := #[]
@@ -1631,7 +1635,10 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
         let blkByteOff := buf.bytes.size.toUInt32
         targetOffs := targetOffs.set! bi blkByteOff
         -- Allocate island-local OOC target for this block (if `blockMaxCu > 0`)
-        let (oocTgt, to1) := allocTarget targetOffs
+        let (oocTgt, to1) := match nextOoc with
+          | some id => (id, targetOffs)
+          | none => allocTarget targetOffs
+        nextOoc := none
         targetOffs := to1
         let oocDesc : ColdOocBlockDesc :=
           if bi < oocByBlk.size && oocByBlk[bi]! != 0xFFFFFFFF then
@@ -1645,6 +1652,7 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
         -- Emit slices inside block, queueing island-local fault & deopt stubs as needed
         for si in IdxRange.mk 0 blk.slices.size do
           let sl := blk.slices[si]!
+          let sl := if si == 0 then { sl with kind := edges[bi]!.kind } else sl
           -- Resume target after this slice (for window-guard cold deopt fallback)
           let (resumeTgt, toR) := allocTarget targetOffs
           targetOffs := toR
@@ -1665,7 +1673,7 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
             if g1.writable then hasGuardedStore := true else hasGuardedLoad := true
             islandDeopts := islandDeopts.push
               { targetId := dt, slice := sl, resumeTarget := resumeTgt, blockMaxCu := blk.blockMaxCu.toNat }
-          -- Emit compact 13-word 5-entry indexed guard preamble (`ext_regions` fallback out-of-line in footer!)
+          -- Emit compact 10-word 5-entry indexed guard preamble (`ext_regions` fallback out-of-line in footer!)
           match sl.kind with
           | .plain => pure ()
           | .guarded1 g0 =>
@@ -1691,6 +1699,10 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
             (buf, targetOffs) := buf.recordTarget targetOffs afterTgt1
             islandWinMisses := islandWinMisses.push
               { targetId := missTgt1, deoptTarget := deoptTgt1, resumeAfterGuard := afterTgt1, guard := g1 }
+          if si == 0 then
+            if let some id := nextBody then
+              (buf, targetOffs) := buf.recordTarget targetOffs id
+              nextBody := none
           -- Walk ops in slice, allocating compact per-trapping-op island-local stubs (total `for`, zero `partial`!)
           let mut curPc := sl.startPc.toNat
           let mut cuUsed := sl.cuConsumedBefore.toNat
@@ -1787,6 +1799,18 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
               }
               buf := emitOpToBuf buf opEnv curPc op
               curPc := curPc + stride
+          -- A successful probe can use the internal fallthrough. A cold
+          -- replay resumes at the original comparison and canonical entry.
+          if si == 0 && bi + 1 < isl.endBlk && edges[bi]!.reuseNext then
+            let (childBody, toB) := allocTarget targetOffs
+            let (childOoc, toC) := allocTarget toB
+            targetOffs := toC
+            nextOoc := some childOoc
+            nextBody := some childBody
+            let pc := sl.endPc.toNat
+            buf := emitOpToBuf buf { baseEnv with isNearBlock := isNearInIsland } pc (ir.getSlot pc)
+            buf := emitBlockHeaderToBuf buf plan.blocks[bi+1]!.blockMaxCu childOoc
+            buf := emitBToTarget buf childBody
           -- Mark resume point immediately after slice
           (buf, targetOffs) := buf.recordTarget targetOffs resumeTgt
         -- If this block is the last block of an island and falls through to the next island's first block,

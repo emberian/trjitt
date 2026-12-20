@@ -1,3 +1,5 @@
+import Trjitt.Backend.IndexedWinGuard
+import Trjitt.Backend.WindowEdges
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
@@ -1409,6 +1411,159 @@ def machPlanEndsUnit (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : Bool :=
   | some blk =>
     let op := ir.getSlot pc
     isUnitTerminator op || !(pc + machOpStride op < blk.endPc.toNat)
+
+/-! ## Guarded direct fallthroughs -/
+
+open IndexedWinGuard WindowEdges
+open Trjitt.Emit.MemAndCallSim (NativeArena)
+
+/-- Capabilities carried by the two physical window registers. -/
+def HoldsWindows (arena : NativeArena) (vm : VmState) (ptr : UInt8 → BitVec 64) :
+    SliceKind → Prop
+  | .plain => True
+  | .guarded1 a => CheckedWinPtrValid arena vm a (ptr a.winSlot)
+  | .guarded2 a b => CheckedWinPtrValid arena vm a (ptr a.winSlot) ∧
+    CheckedWinPtrValid arena vm b (ptr b.winSlot)
+
+theorem checkedWindow_shrink {arena : NativeArena} {vm : VmState} {ptr : UInt8 → BitVec 64}
+    {a b : WindowGuardPlan} (h : covers a b = true)
+    (valid : CheckedWinPtrValid arena vm a (ptr a.winSlot)) :
+    CheckedWinPtrValid arena vm b (ptr b.winSlot) := by
+  simp only [covers, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨slot, base⟩, off⟩, wr⟩, span⟩ := h
+  have le : b.span.toNat ≤ a.span.toNat := span
+  obtain ⟨rid, n, hp, hw, hb⟩ := valid
+  refine ⟨rid,n,by rw [← slot]; exact hp,?_,by omega⟩
+  simp only [WinValid, ← base, ← off, ← wr] at hw ⊢
+  obtain ⟨_, hl, hu, ho, hw, hd⟩ := hw
+  refine ⟨trivial,by omega,by omega,?_,hw,?_⟩
+  · have sub : b.span.toNat < UInt64.size := by omega
+    simp only [MemRegion.offsetOf] at ho ⊢
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hl] at ho
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt sub]
+    split at ho <;> try contradiction
+    split at ho <;> try contradiction
+    split
+    · split
+      · exact ho
+      · omega
+    · contradiction
+  · cases rid <;> simp only [regionDisjoint, decide_eq_true_eq] at hd ⊢ <;>
+      first | trivial | grind
+
+theorem holdsWindows_weaken {arena : NativeArena} {vm : VmState} {ptr : UInt8 → BitVec 64}
+    {a b : SliceKind} (h : coversSlice a b = true)
+    (valid : HoldsWindows arena vm ptr a) : HoldsWindows arena vm ptr b := by
+  cases a <;> cases b <;> simp only [coversSlice, Bool.and_eq_true, HoldsWindows] at h valid ⊢ <;>
+    try contradiction
+  · exact checkedWindow_shrink h valid
+  · exact ⟨checkedWindow_shrink h.1 valid.1, checkedWindow_shrink h.2 valid.2⟩
+
+private theorem moveWindow {arena : NativeArena} {vm vm' : VmState} {ptr : BitVec 64}
+    {g : WindowGuardPlan} (mem : vm'.mem = vm.mem)
+    (base : vm'.getReg g.baseReg = vm.getReg g.baseReg)
+    (h : CheckedWinPtrValid arena vm g ptr) : CheckedWinPtrValid arena vm' g ptr := by
+  simp only [CheckedWinPtrValid, WinValid, mem, base] at h ⊢
+  exact h
+
+/-- Exact packed paths through the guarded loads before a conditional. -/
+inductive LoadPath (ir : PackedIrProg) (sys : SyscallHandler) :
+    Nat → Nat → PackedIrState → PackedIrState → Prop
+  | nil (pc s) : LoadPath ir sys pc 0 s s
+  | next {pc n s t u} : s.vm.pc = pc → stepPackedIr ir sys s = .cont t →
+      s.coldMidBlock = false → LoadPath ir sys (pc+1) n t u → LoadPath ir sys pc (n+1) s u
+
+private theorem normal_cont {ir : PackedIrProg} {sys : SyscallHandler} {s t : PackedIrState}
+    {pc : Nat} (hpc : s.vm.pc = pc) (hw : s.coldMidBlock = false)
+    (hs : stepPackedIr ir sys s = .cont t) :
+    stepOpView ir sys (ir.getSlot pc) { s with coldMidBlock := false } false = .cont t := by
+  unfold stepPackedIr at hs
+  split at hs <;> try contradiction
+  split at hs <;> try contradiction
+  simpa only [hw, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hpc] using hs
+
+theorem cleanLoads_preserve {arena : NativeArena} {ptr : UInt8 → BitVec 64}
+    {k : SliceKind} {ir : PackedIrProg} {sys : SyscallHandler} {pc n : Nat} {s t : PackedIrState}
+    (path : LoadPath ir sys pc n s t) (clean : cleanLoads ir k pc n = true)
+    (valid : HoldsWindows arena s.vm ptr k) : HoldsWindows arena t.vm ptr k := by
+  induction path with
+  | nil => exact valid
+  | @next pc n s t u hpc hs hw _ ih =>
+    have step := normal_cont hpc hw hs
+    rw [cleanLoads] at clean
+    split at clean <;> try contradiction
+    rename_i ws width dst base orig delta hop
+    simp only [Bool.and_eq_true] at clean
+    apply ih clean.2
+    rw [hop,stepOpView] at step
+    simp only at step
+    split at step
+    · contradiction
+    · rename_i v _
+      injection step with et
+      subst t
+      have kept := clean.1.2
+      cases k <;> simp only [preservesBase, Bool.and_eq_true, bne_iff_ne, HoldsWindows] at kept valid ⊢
+      · exact moveWindow (vm := s.vm) rfl (vmState_getReg_setReg_ne s.vm dst _ v (Ne.symm kept)) valid
+      · exact ⟨moveWindow (vm := s.vm) rfl (vmState_getReg_setReg_ne s.vm dst _ v (Ne.symm kept.1)) valid.1,
+               moveWindow (vm := s.vm) rfl (vmState_getReg_setReg_ne s.vm dst _ v (Ne.symm kept.2)) valid.2⟩
+
+/-- Only the not-taken edge receives a body label. All other ways into
+    the child use its canonical entry and must run the guard. -/
+def WindowEntryRel {MState : Type} (canonical body : PackedIrState → MState → Prop)
+    (arena : NativeArena) (regs : MState → UInt8 → BitVec 64) (req : SliceKind)
+    (st : PackedIrState) (ms : MState) : Prop :=
+  canonical st ms ∨ (body st ms ∧ HoldsWindows arena st.vm (regs ms) req)
+
+theorem covered_fallthrough {MState : Type} {arena : NativeArena} {ir : PackedIrProg}
+    {sys : SyscallHandler} {s t u : PackedIrState} {p c : MachBlock} {req k : SliceKind}
+    {canonical body : PackedIrState → MState → Prop} {ms : MState} {regs : MState → UInt8 → BitVec 64}
+    (edge : edge? ir p c req = some k)
+    (valid : HoldsWindows arena s.vm (regs ms) k)
+    (loads : LoadPath ir sys p.slices[0]!.startPc.toNat
+      (p.slices[0]!.endPc.toNat - p.slices[0]!.startPc.toNat) s t)
+    (hpc : t.vm.pc = p.slices[1]!.startPc.toNat) (hw : t.coldMidBlock = false)
+    (step : stepPackedIr ir sys t = .cont u) (fall : u.vm.pc = p.endPc.toNat)
+    (atBody : body u ms) :
+    u.vm.pc = c.startPc.toNat ∧ WindowEntryRel canonical body arena regs req u ms := by
+  obtain ⟨endEq,_,hc,clean,hj⟩ := edge_coverage edge
+  have h := holdsWindows_weaken hc (cleanLoads_preserve loads clean valid)
+  refine ⟨by rw [fall,endEq],.inr ⟨atBody,?_⟩⟩
+  have hs := normal_cont hpc hw step
+  cases op : ir.getSlot p.slices[1]!.startPc.toNat <;> rw [op] at hj hs <;> try cases hj
+  all_goals
+    simp only [stepOpView, PackedStepOutcome.cont.injEq] at hs
+    subst u
+    exact h
+
+/-- Instantiate the entry rule with the exact backward plan used for
+    emission. The native step proof supplies preservation of both physical
+    pointers through the loads, the untaken branch and the child CU debit. -/
+theorem planned_fallthrough {MState : Type} {arena : NativeArena} {ir : PackedIrProg}
+    {sys : SyscallHandler} {s t u : PackedIrState} {bs : Array MachBlock} {i : Nat}
+    {canonical body : PackedIrState → MState → Prop} {before after : MState}
+    {regs : MState → UInt8 → BitVec 64}
+    (hi : i < bs.size) (pass : (WindowEdges.plan ir bs)[i]!.reuseNext = true)
+    (valid : HoldsWindows arena s.vm (regs before) (WindowEdges.plan ir bs)[i]!.kind)
+    (loads : LoadPath ir sys bs[i]!.slices[0]!.startPc.toNat
+      (bs[i]!.slices[0]!.endPc.toNat - bs[i]!.slices[0]!.startPc.toNat) s t)
+    (hpc : t.vm.pc = bs[i]!.slices[1]!.startPc.toNat) (hw : t.coldMidBlock = false)
+    (step : stepPackedIr ir sys t = .cont u) (fall : u.vm.pc = bs[i]!.endPc.toNat)
+    (stableRegs : regs after = regs before) (atBody : body u after) :
+    i+1 < bs.size ∧ u.vm.pc = bs[i+1]!.startPc.toNat ∧
+      WindowEntryRel canonical body arena regs (WindowEdges.plan ir bs)[i+1]!.kind u after := by
+  obtain ⟨bound,edge⟩ := WindowEdges.plan_reuse ir bs i hi pass
+  rw [← stableRegs] at valid
+  exact ⟨bound, covered_fallthrough edge valid loads hpc hw step fall atBody⟩
+
+#trjitt_verify_axioms planned_fallthrough
+#trjitt_verify_axioms checkedWindow_shrink
+#trjitt_verify_axioms holdsWindows_weaken
+#trjitt_verify_axioms moveWindow
+#trjitt_verify_axioms normal_cont
+#trjitt_verify_axioms cleanLoads_preserve
+#trjitt_verify_axioms covered_fallthrough
+
 
 /-- Fast-path entry condition for `MachPlanTargetSimSpec`:
     not in cold mid-block `callx` mode, positioned at a planned `MachBlock` leader `blk`, and

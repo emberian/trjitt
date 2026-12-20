@@ -1324,7 +1324,7 @@ def emitWindowGuardWithExtToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig
   · cases ver.lowerRodataVaddr <;> simp [measureBcondWords] <;> omega
   · simp [measureBcondWords]; omega
 
-/-! ### 7B. Single-Source 5-Entry Indexed Region Table `WinGuard` (`13` Words = `52 B` Hot Path!) -/
+/-! ### 7B. Single-Source 5-Entry Indexed Region Table `WinGuard` (10 words) -/
 
 /-- Size in bytes of one 5-entry `(adj_base, eff_len)` region table (`5 × 16 B = 80 B`). -/
 abbrev arm64RegionTableBytes : Nat := 80
@@ -1427,34 +1427,31 @@ def emitArm64SubSpanFlagsToBuf (b : CodeBuf) (span : UInt32) : CodeBuf :=
     · simp
     · simp; omega
 
-/-- Exact closed-form word count of `emitArm64IndexedWinGuard`:
-    `13` words (`52 B`, `12` words after computing `winStart`) for standard `|minOff| < 4096`,
-    `span < 4096` (or `span == 4096`), `near = true` — down from `59` words (`236 B`)! -/
+/-- CMP Xn, Wm, UXTW (SUBS XZR with a zero-extended 32-bit operand). -/
+@[inline] def encodeCmpUxtw (rn rm : BitVec 5) : BitVec 32 :=
+  0b11101011001#11 ++ rm ++ 0b010000#6 ++ rn ++ 31#5
+
+/-- Ten words with a one-word address, small span and local miss branches. -/
 @[inline] def measureArm64IndexedWinGuardWords (g : WindowGuardPlan) (near : Bool := true) : Nat :=
   measureAddImm64DeltaWords (winRegOf g.winSlot) (gprOf g.baseReg) g.minOff +
-    8 + measureArm64SubSpanWords g.span + 3 * measureBcondWords near
+    6 + measureArm64SubSpanWords g.span + 2 * measureBcondWords near
 
-/-- **Prologue-Initialized 5-Entry Indexed Region Table `WinGuard` on ARMv8-A:**
-    Zero 4-region branch waterfall! Uses `x29` (`tblBase = 29#5`, valid across all call depths)
-    and ONLY clobbers `wReg`, `xTmp1`, `xTmp2`, `xTmp3`, and NZCV (preserving all 11 guest GPRs,
-    sibling window reg, `xCtx`, `xCu`, `xFrameTop`, `x29`, `sp`, and all memory untouched!).
-    Certified directly by `Trjitt.Backend.IndexedWinGuard.emitArm64IndexedWinGuard_spec`! -/
+/-- Table displacements are 0 and 80, both signed scaled LDP immediates.
+    A signed comparison rejects subtraction underflow and excess offsets together.
+    The window register still holds the virtual address at both miss exits. -/
 def emitArm64IndexedWinGuard (b : CodeBuf) (g : WindowGuardPlan) (tblOff : Nat)
     (missTarget : UInt32) (near : Bool := true) (tblBase : BitVec 5 := 29#5) : CodeBuf :=
   let wReg := winRegOf g.winSlot
-  let b1  := emitAddImm64DeltaToBuf b wReg (gprOf g.baseReg) g.minOff
-  let b2  := b1.emitArm64Word (encodeLsrImm64 xTmp1 wReg 32#6)
-  let b3  := b2.emitArm64Word (encodeCmpImm64 xTmp1 4#12)
-  let b4  := emitBcondToTarget b3 Cond.hi missTarget near
-  let b5  := b4.emitArm64Word (encodeAddImm64 xTmp2 tblBase (BitVec.ofNat 12 tblOff))
-  let b6  := b5.emitArm64Word (encodeAddReg64 xTmp2 xTmp2 xTmp1 0#2 4#6)
-  let b7  := b6.emitArm64Word (encodeLdp64Signed xTmp1 xTmp3 xTmp2 0#7)
-  let b8  := emitArm64SubSpanFlagsToBuf b7 g.span
-  let b9  := emitBcondToTarget b8 Cond.cc missTarget near
-  let b10 := b9.emitArm64Word (encodeMovReg32 xTmp2 wReg)
-  let b11 := b10.emitArm64Word (encodeCmpReg64 xTmp2 xTmp3)
-  let b12 := emitBcondToTarget b11 Cond.hi missTarget near
-  b12.emitArm64Word (encodeAddReg64 wReg wReg xTmp1)
+  let b1 := emitAddImm64DeltaToBuf b wReg (gprOf g.baseReg) g.minOff
+  let b2 := b1.emitArm64Word (encodeLsrImm64 xTmp1 wReg 32#6)
+  let b3 := b2.emitArm64Word (encodeCmpImm64 xTmp1 4#12)
+  let b4 := emitBcondToTarget b3 Cond.hi missTarget near
+  let b5 := b4.emitArm64Word (encodeAddReg64 xTmp2 tblBase xTmp1 0#2 4#6)
+  let b6 := b5.emitArm64Word (encodeLdp64Signed xTmp1 xTmp3 xTmp2 (BitVec.ofNat 7 (tblOff / 8)))
+  let b7 := emitArm64SubSpanFlagsToBuf b6 g.span
+  let b8 := b7.emitArm64Word (encodeCmpUxtw xTmp3 wReg)
+  let b9 := emitBcondToTarget b8 Cond.lt missTarget near
+  b9.emitArm64Word (encodeAddReg64 wReg wReg xTmp1)
 
 @[simp] theorem emitArm64IndexedWinGuard_size (b : CodeBuf) (g : WindowGuardPlan) (tblOff : Nat)
     (missTarget : UInt32) (near : Bool) (tblBase : BitVec 5 := 29#5) :

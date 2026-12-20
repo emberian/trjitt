@@ -1,0 +1,18 @@
+[package]
+name = "chain-replay-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "chain-replay-bench"
+path = "main.rs"
+
+[dependencies]
+solana-sbpf = { path = "../.sbpf-0.28", default-features = false, features = ["jit", "trjitt-jit"] }
+
+[features]
+default = ["lean-jit"]
+lean-jit = ["solana-sbpf/lean-jit"]

@@ -295,7 +295,10 @@ private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
     let mut sls : Array MachSlice := #[]
     let mut deoptId := nextDeopt
     let mut i : Nat := 0
-    while i < nOps do
+    -- Each slice consumes its first op. Each inner iteration either
+    -- advances j or stops. Explicit bounds keep planning kernel-reducible.
+    for _ in [0 : nOps] do
+      if i ≥ nOps then break
       let slStartPc : UInt32 := pcs[i]!
       let op0 := ir.getSlot slStartPc.toNat
       let slCuBefore : UInt32 := cuBef[i]!
@@ -326,7 +329,8 @@ private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
         let mut slCu : UInt32 := opCus[i]!
         let mut j : Nat := i + 1
         let mut keepGoing : Bool := !machMaskHasReg writtenMask g0.baseReg
-        while keepGoing && j < nOps do
+        for _ in [j : nOps] do
+          if !keepGoing then break
           let opj := ir.getSlot pcs[j]!.toNat
           if machOpClosesBeforeSlice opj then
             keepGoing := false
@@ -430,7 +434,8 @@ private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
         let mut slCu : UInt32 := opCus[i]!
         let mut j : Nat := i + 1
         let mut keepPlain : Bool := true
-        while keepPlain && j < nOps do
+        for _ in [j : nOps] do
+          if !keepPlain then break
           let opj := ir.getSlot pcs[j]!.toNat
           let (isFw, _, _, _, _, _) := fastWinInfo opj
           match opj with
@@ -533,9 +538,8 @@ private def buildCallxTable (ir : PackedIrProg) (blocks : Array MachBlock) :
           pcToBlk := pcToBlk.set! sp bi.toUInt32
       let mut tbl := Array.replicate n CallxEntryKind.invalidTarget
       let mut nextLead : Nat := n
-      let mut pc := n
-      while pc > 0 do
-        pc := pc - 1
+      for i in [0 : n] do
+        let pc := n - 1 - i
         let isL := ir.isLeader pc
         if ir.getSlot pc == .empty then
           tbl := tbl.set! pc .invalidTarget

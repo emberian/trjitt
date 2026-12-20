@@ -463,17 +463,15 @@ section FastFrameAndWin
 
 /-- Instantiate the native disp16 argument of the load/store theorems
     below at the biased offset, retaining the guest effective address. -/
-theorem x64FrameDisp_address (fp : BitVec 64) (off : Int16) (fixed : Bool)
+theorem x64FrameDisp_address (fp : BitVec 64) (off : Int16) (ir : PackedIrProg) (cfg : AgaveConfig)
     (h : off.toInt ≤ 0) :
-    (fp - (if fixed then 3968#64 else 0#64)) +
-        BitVec.ofInt 64 (x64FrameDisp fixed off).toInt = fp + BitVec.ofInt 64 off.toInt := by
-  cases fixed
-  · simp [x64FrameDisp]
-  · have := off.le_toInt
-    simp only [x64FrameDisp, ↓reduceIte]
-    rw [Int16.toInt_ofInt_of_le (by omega) (by omega), BitVec.ofInt_add]
-    rw [BitVec.add_comm (BitVec.ofInt 64 off.toInt), ← BitVec.add_assoc]
-    exact congrArg (· + BitVec.ofInt 64 off.toInt) (BitVec.sub_add_cancel fp 3968#64)
+    (fp - BitVec.ofNat 64 (x64FrameBias ir cfg)) +
+        BitVec.ofInt 64 (x64FrameDisp (x64FrameBias ir cfg) off).toInt = fp + BitVec.ofInt 64 off.toInt := by
+  have := off.le_toInt
+  have hb := x64FrameBias_bound ir cfg
+  unfold x64FrameDisp
+  rw [Int16.toInt_ofInt_of_le (by omega) (by omega), BitVec.ofInt_add, BitVec.ofInt_natCast]
+  rw [BitVec.add_comm (BitVec.ofInt 64 off.toInt), ← BitVec.add_assoc, BitVec.sub_add_cancel]
 
 /-- **Single-Source 1-Instruction `emitX64FastFrameLoad` (64-bit) Soundness:**
     Executing `emitX64FastFrameLoad b .b8 dst off` (`MOV hostReg dst, [rbp + off]`, 4–7 B,

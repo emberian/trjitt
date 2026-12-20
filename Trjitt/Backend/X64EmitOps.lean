@@ -176,14 +176,51 @@ abbrev calleeHeaderBytes : Int32 := 48
   | .b4 => emitMov32mr b base disp src
   | .b8 => emitMov64mr b base disp src
 
-/-- The first 256 bytes of a fixed frame fit signed disp8 when rbp
-    points 128 bytes above its bottom. The guest frame top is unchanged. -/
-@[inline] def x64FrameDisp (fixed : Bool) (off : Int16) : Int16 :=
-  if fixed then Int16.ofInt (off.toInt + 3968) else off
+/-- Pick the densest 256-byte interval of a fixed frame. The packed
+    fast-frame tags 21..23 all carry the original offset in bytes 4..5.
+    This scan only chooses a layout, so even unreachable slots are safe
+    to count. Keep rbp unbiased unless the savings cover setup. -/
+private def bestFrameBias (ir : PackedIrProg) (cfg : AgaveConfig) : Nat := Id.run do
+  if !fixedFrame4K ir.version cfg || ir.slots.size != 16 * ir.numSlots then return 0
+  let mut hist := Array.replicate 4096 (0 : Nat)
+  let mut count := 0
+  let mut original := 0
+  for pc in [:ir.numSlots] do
+    let i := 16 * pc
+    let tag := ir.slots.get! i
+    if tag >= 21 && tag <= 23 then
+      let off := (ir.slots.get! (i+4)).toNat + (ir.slots.get! (i+5)).toNat * 256
+      if off >= 61440 then
+        let d := off - 61440
+        if d >= 3968 then original := original + 1
+        hist := hist.modify d (· + 1)
+        count := count + 1
+  if count ≤ original + 2 then return 0
+  let mut best := original + 2
+  let mut bias := 0
+  let mut cur := 0
+  for i in [:4096] do
+    cur := cur + hist[i]!
+    if i ≥ 256 then cur := cur - hist[i-256]!
+    if i ≥ 255 && cur > best then
+      best := cur
+      bias := 4096 + 127 - i
+  return bias
 
-@[inline] def emitX64PinFrame (b : CodeBuf) (idx : X64Reg) (fixed : Bool) : CodeBuf :=
-  if fixed then emitLea64Sib b rbp rbp idx 0 (-3968)
-  else emitAlu64rr b .add rbp idx
+@[inline] def x64FrameBias (ir : PackedIrProg) (cfg : AgaveConfig) : Nat :=
+  min (bestFrameBias ir cfg) 3968
+
+theorem x64FrameBias_bound (ir : PackedIrProg) (cfg : AgaveConfig) :
+    x64FrameBias ir cfg ≤ 3968 := Nat.min_le_right _ _
+
+@[inline] def x64FrameDisp (bias : Nat) (off : Int16) : Int16 :=
+  Int16.ofInt (off.toInt + bias)
+
+@[inline] def emitX64PinFrame (b : CodeBuf) (idx : X64Reg) (bias : Nat) : CodeBuf :=
+  if bias == 0 then emitAlu64rr b .add rbp idx
+  else emitLea64Sib b rbp rbp idx 0 (Int32.ofInt (-(bias : Int)))
+
+#trjitt_verify_axioms x64FrameBias_bound
 
 /-- Emit a 1-instruction `fastFrameLoad`: `dst := mem[rbp + off]` (`4–7 B`, `0` bounds check!). -/
 @[inline] def emitX64FastFrameLoad (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) : CodeBuf :=

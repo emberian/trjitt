@@ -69,6 +69,7 @@ abbrev fixupKindPcTableEntry : UInt8 := 4
 
 /-- Fixed target IDs allocated in `targetOffs : Array UInt32` right after `[0 .. numSlots)`. -/
 structure FixedTargets where
+  frameBias          : Nat := 0
   numSlots          : Nat
   epilogueCommon    : UInt32
   translateLoad     : UInt32
@@ -262,7 +263,7 @@ end EmitState
     overwritten by guest `r1`!), pins `rbp` (`x64FrameTop`), `r15` (`x64Cu`), and loads guest
     `r0..r9` into `rbx, rdi, rsi, r8..r14`. -/
 def emitX64Prologue (b : CodeBuf) (entryTgt refreshWinTablesTgt : UInt32)
-    (fallthroughEntry fixed : Bool) : CodeBuf :=
+    (fallthroughEntry : Bool) (bias : Nat) : CodeBuf :=
   let b := emitPush64 b rbx
   let b := emitPush64 b rbp
   let b := emitPush64 b r12
@@ -284,7 +285,7 @@ def emitX64Prologue (b : CodeBuf) (entryTgt refreshWinTablesTgt : UInt32)
   let b := emitMov64mr b rsp frameOffGuestR10 rax
   let b := emitMov32rr b rbp rax
   let b := emitMov64rm b rcx rdi ctxOffStackPtr
-  let b := emitX64PinFrame b rcx fixed
+  let b := emitX64PinFrame b rcx bias
   -- Pin `r15 := ctx.cu` (`+0x58`).
   let b := emitMov64rm b r15 rdi ctxOffCu
   -- Load guest `r0..r9` (load `r1 = rdi` LAST!).
@@ -424,7 +425,7 @@ def emitX64OocPureShared (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
     - Reloads `ctx.regs[0..9]` & `ctx.cu` (callee-saved `rbx, rbp, r12..r15` stay intact across C,
       and are refreshed from `ctx` in case the syscall modified `r0`/`cu`/`regs`); on non-zero
       `ctx.exit_code` (or NULL trampoline), unwinds cleanly to `tgtEpilogueCommon` with `halt_pc = call_pc`! -/
-def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) (fixed : Bool) : CodeBuf :=
+def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   -- Stack on entry: `[rsp+0] = retIp`, `[rsp+16] = ctx`, `[rsp+40] = guest_r10`, `[rsp+56] = entry_rsp`.
   -- After `PUSH rcx` (`call_pc`): `rsp ≡ 0 mod 16`! `[rsp+0]=call_pc`, `[rsp+24]=ctx`, `[rsp+48]=guest_r10`, `[rsp+64]=entry_rsp`.
   let ctxOff : Int32 := frameOffCtx + 16
@@ -482,7 +483,7 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) (fixed : Bool) : 
   let b := emitMov64rm b rax rsp r10Off
   let b := emitMov32rr b rbp rax
   let b := emitMov64rm b rcx rdx ctxOffStackPtr
-  let b := emitX64PinFrame b rcx fixed
+  let b := emitX64PinFrame b rcx targets.frameBias
   -- Check `ctx.exit_code != 0`.
   let b := emitMov32rm b rax rdx ctxOffExitCode
   let b := emitTest32rr b rax rax
@@ -802,7 +803,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let cb' := emitX64SlowLoad cb w dst 10 off targets.translateLoad avTgt
         reloadWins cb' false true
     else
-      st.withCb fun b => emitX64FastFrameLoad b w dst (x64FrameDisp (fixedFrame4K ver cfg) off)
+      st.withCb fun b => emitX64FastFrameLoad b w dst (x64FrameDisp targets.frameBias off)
   | .fastFrameStoreReg w src off =>
     if forceSlowWin then
       let (st, avTgt) := st.allocFaultStub pcU32 0 .accessViolation w.bytes.toUInt8 faultKindStoreAv
@@ -812,7 +813,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let cb' := if trapRefund == 0 then cb' else emitAlu64ri32 cb' .sub x64Cu (Int32.ofInt trapRefund)
         reloadWins cb' false true
     else
-      st.withCb fun b => emitX64FastFrameStoreReg b w src (x64FrameDisp (fixedFrame4K ver cfg) off)
+      st.withCb fun b => emitX64FastFrameStoreReg b w src (x64FrameDisp targets.frameBias off)
   | .fastFrameStoreImm w off imm =>
     if forceSlowWin then
       let (st, avTgt) := st.allocFaultStub pcU32 0 .accessViolation w.bytes.toUInt8 faultKindStoreAv
@@ -822,7 +823,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let cb' := if trapRefund == 0 then cb' else emitAlu64ri32 cb' .sub x64Cu (Int32.ofInt trapRefund)
         reloadWins cb' false true
     else
-      st.withCb fun b => emitX64FastFrameStoreImm b w (x64FrameDisp (fixedFrame4K ver cfg) off) imm
+      st.withCb fun b => emitX64FastFrameStoreImm b w (x64FrameDisp targets.frameBias off) imm
   | .checkedWindow .. => st -- handled at `MachSlice` header (`SliceKind.guarded1`/`guarded2`)!
   | .fastWinLoad ws w dst baseReg origOff delta =>
     if forceSlowWin then
@@ -1646,7 +1647,7 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 /-- Build the complete Zen 5 Pass-1 `CodeBuf` and integer `targetOffs` table for `(ir, plan)`. -/
 def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array UInt32) × UInt32 :=
   let numSlots := ir.numSlots
-  let targets := mkFixedTargets numSlots
+  let targets := { mkFixedTargets numSlots with frameBias := x64FrameBias ir plan.cfg }
   let numColdOoc := plan.coldOocDescs.size
   let initTargetsCount := numSlots + 20 + numColdOoc
   -- Map `blockId -> oocTargetId` via dense `Array UInt32` (`0xFFFFFFFF` if none).
@@ -1682,7 +1683,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
   let fallthroughEntry :=
     if plan.blocks.size > 0 then plan.blocks[0]!.startPc == plan.entryPc else false
   let st := initState.withCb fun b =>
-    emitX64Prologue b entryTgt targets.refreshWinTables fallthroughEntry (fixedFrame4K ir.version plan.cfg)
+    emitX64Prologue b entryTgt targets.refreshWinTables fallthroughEntry targets.frameBias
   let edges := WindowEdges.plan ir plan.blocks
   -- 2. Emit all hot `MachBlock`s in layout order.
   let st := Id.run do
@@ -1833,7 +1834,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
   let st :=
     if plan.hasSyscalls then
       let s1 := st.markTargetHere targets.syscallTramp
-      s1.withCb fun b => emitX64SyscallTramp b targets (fixedFrame4K ir.version plan.cfg)
+      s1.withCb fun b => emitX64SyscallTramp b targets
     else st
   let st :=
     if st.hasWinExtLoad then
@@ -1873,7 +1874,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       match s1 with
       | ⟨⟨tgts, toffs0, fds, fss, ess, cds, wms, crp, hwl, hws⟩, cb0⟩ =>
         let (cbStep, offsStep) := emitX64ColdStepperCore cb0 toffs0 targets.coldRawPool
-          targets.translateLoad targets.translateStore targets.epilogueCommon midCfg? crp.words.size (fixedFrame4K ir.version plan.cfg)
+          targets.translateLoad targets.translateStore targets.epilogueCommon midCfg? crp.words.size targets.frameBias
         ⟨⟨tgts, offsStep, fds, fss, ess, cds, wms, crp, hwl, hws⟩, cbStep⟩
     else st
   -- 8. Fault descriptors, instruction dictionary, token streams and PC table.

@@ -246,6 +246,7 @@ theorem applyX64Rel32Fixups_readI32LE_target (cb : CodeBuf) (targetOffs : Array 
     CodeBuf.readI32LE (applyX64Rel32Fixups cb targetOffs pcTableId) patchOff.toNat =
       rel32Disp (patchOff.toNat + 4) targetOffs[tgtId.toNat]!.toNat := by
   unfold applyX64Rel32Fixups rel32Disp
+  unfold CodeBuf.foldFixups
   rw [← Array.foldl_toList]
   have h := foldl_patchI32LE_readI32LE_hit cb.fixups.toList targetOffs
     (if pcTableId.toNat < targetOffs.size then (targetOffs[pcTableId.toNat]!.toNat : Int) else 0)

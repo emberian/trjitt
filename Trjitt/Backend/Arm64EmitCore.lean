@@ -214,7 +214,7 @@ abbrev fixupAdr21   : UInt8 := 5  -- `ADR Xd, imm21` (preserves `Rd` in bits `[4
 @[inline] def emitFixupWord (b : CodeBuf) (placeholder : BitVec 32)
     (targetId : UInt32) (kind : UInt8) : CodeBuf :=
   let patchOff := b.bytes.size.toUInt32
-  let b1 := { b with fixups := b.fixups.push (patchOff, targetId, kind) }
+  let b1 := { b with fixupData := CodeBuf.pushFixup b.fixupData patchOff targetId kind }
   b1.emitArm64Word placeholder
 
 @[simp] theorem emitArm64Word_size (b : CodeBuf) (w : BitVec 32) :

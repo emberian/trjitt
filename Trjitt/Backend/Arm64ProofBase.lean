@@ -291,6 +291,7 @@ theorem sliceAt_applyArm64Fixups_disjoint (buf : CodeBuf) (offs : Array UInt32)
     (hdisj : ∀ f ∈ buf.fixups.toList, f.1.toNat + 4 ≤ off ∨ off + slice.length ≤ f.1.toNat) :
     CodeBuf.SliceAt (applyArm64Fixups buf offs) off slice := by
   unfold applyArm64Fixups
+  unfold CodeBuf.foldFixups
   rw [← Array.foldl_toList]
   have hfold : ∀ (fs : List (UInt32 × UInt32 × UInt8)) (acc : ByteArray),
       CodeBuf.SliceAt acc off slice →

@@ -1282,7 +1282,7 @@ def emitColdOocBlockToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
               let emitSplit (bIn : CodeBuf) (armCond : BitVec 4)
                   (oocTaken oocAlt : Nat → Nat) : CodeBuf :=
                 -- Measure `taken` & `alt` OOC check sequences via scratch `CodeBuf`s (tiny, ≤ 5 words each!)
-                let emptyB : CodeBuf := { bytes := ByteArray.empty, pcOffs := #[], fixups := #[] }
+                let emptyB : CodeBuf := { bytes := ByteArray.empty, pcOffs := #[] }
                 let altSeq := emitChecksRange emptyB ca oocAlt
                 let takSeq := emitChecksRange emptyB ct oocTaken
                 let altW := altSeq.bytes.size / 4
@@ -1381,7 +1381,7 @@ def emitColdDeoptSliceToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
 
 /-- Apply all recorded `(patchByteOff, targetId, fixupKind)` fixups in place over `buf.bytes`. -/
 def applyArm64Fixups (buf : CodeBuf) (targetByteOffs : Array UInt32) : ByteArray :=
-  buf.fixups.foldl (init := buf.bytes) fun bytes (patchOff, targetId, kind) =>
+  buf.foldFixups (init := buf.bytes) fun bytes (patchOff, targetId, kind) =>
     let pos := patchOff.toNat
     if pos + 4 ≤ bytes.size && targetId.toNat < targetByteOffs.size then
       let tgtOff := targetByteOffs[targetId.toNat]!.toNat
@@ -1413,6 +1413,7 @@ theorem applyArm64Fixups_size (buf : CodeBuf) (offs : Array UInt32) :
       split
       · exact CodeBuf.patchU32LE_size acc _ _
       · rfl
+  unfold CodeBuf.foldFixups
   rw [← Array.foldl_toList]
   exact hfold buf.fixups.toList buf.bytes
 
@@ -1598,7 +1599,7 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
     let mut buf : CodeBuf := {
       bytes  := ByteArray.emptyWithCapacity (nSlots * 16 + 1024)
       pcOffs := #[]
-      fixups := Array.emptyWithCapacity (nBlks * 3 + 64)
+      fixupData := FixupSlab.emptyWithCapacity (nBlks * 3 + 64)
     }
     -- Compact shared cold dispatch tables & canonical `ColdOp64` pool (emitted ONCE per program!)
     let mut hasGuardedLoad  : Bool := false

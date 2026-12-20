@@ -1746,7 +1746,7 @@ def emitX64SlowLoad (b : CodeBuf) (w : MemWidth) (dst src : Reg) (off : Int16)
   let b := if dst.toNat < 10 then emitMemLoadWidth b w (hostRegOf dst) rax 0 else b
   let delta : Int := (okLandOff : Int) - ((okOff + 2 : Nat) : Int)
   let ⟨bytes0, pcOffs0, fixups0⟩ := b
-  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixups := fixups0 }
+  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixupData := fixups0 }
 
 /-- Emit compact slow-path store (`stx w dst src off` or `stImm w dst off imm`), calling `translateStoreTgt`. -/
 def emitX64SlowStoreReg (b : CodeBuf) (w : MemWidth) (dst src : Reg) (off : Int16)
@@ -1778,7 +1778,7 @@ def emitX64SlowStoreReg (b : CodeBuf) (w : MemWidth) (dst src : Reg) (off : Int1
       emitMemStoreWidth b w rax 0 rcx
   let delta : Int := (okLandOff : Int) - ((okOff + 2 : Nat) : Int)
   let ⟨bytes0, pcOffs0, fixups0⟩ := b
-  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixups := fixups0 }
+  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixupData := fixups0 }
 
 def emitX64SlowStoreImm (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) (imm : Int32)
     (translateStoreTgt faultAvTgt : UInt32) : CodeBuf :=
@@ -1810,7 +1810,7 @@ def emitX64SlowStoreImm (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) (
       emitMemStoreWidth b w rax 0 rcx
   let delta : Int := (okLandOff : Int) - ((okOff + 2 : Nat) : Int)
   let ⟨bytes0, pcOffs0, fixups0⟩ := b
-  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixups := fixups0 }
+  { bytes := bytes0.set! (okOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixupData := fixups0 }
 
 #trjitt_verify_axioms invertCond_invert
 

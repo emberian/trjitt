@@ -54,7 +54,7 @@ def applyX64Rel32FixupsFast (cb : CodeBuf) (targetOffs : Array UInt32)
     (pcTableTargetId : UInt32 := 0) : ByteArray :=
   let pcTableOff : Int :=
     if pcTableTargetId.toNat < targetOffs.size then (targetOffs[pcTableTargetId.toNat]!.toNat : Int) else 0
-  cb.fixups.foldl (fun buf (patchOff, tgtId, kind) =>
+  cb.foldFixups (fun buf (patchOff, tgtId, kind) =>
     let tgtOff : Int :=
       if tgtId.toNat < targetOffs.size then (targetOffs[tgtId.toNat]!.toNat : Int) else 0
     let disp : Int32 :=
@@ -72,7 +72,7 @@ def applyX64Rel32FixupsFast (cb : CodeBuf) (targetOffs : Array UInt32)
 
 /-- Fast `applyArm64Fixups` executing 1 C `baReadU32LE` + 1 C `baWriteU32LE` per fixup. -/
 def applyArm64FixupsFast (buf : CodeBuf) (targetByteOffs : Array UInt32) : ByteArray :=
-  buf.fixups.foldl (init := buf.bytes) fun bytes (patchOff, targetId, kind) =>
+  buf.foldFixups (init := buf.bytes) fun bytes (patchOff, targetId, kind) =>
     let pos := patchOff.toNat
     if pos + 4 ≤ bytes.size && targetId.toNat < targetByteOffs.size then
       let tgtOff := targetByteOffs[targetId.toNat]!.toNat
@@ -98,6 +98,7 @@ private theorem baWriteU32LE_eq_patchU32LE (b : ByteArray) (pos : Nat) (w : UInt
     @Arm64Emit.applyArm64Fixups = @applyArm64FixupsFast := by
   funext buf targetByteOffs
   unfold Arm64Emit.applyArm64Fixups applyArm64FixupsFast
+  unfold CodeBuf.foldFixups
   rw [← Array.foldl_toList, ← Array.foldl_toList]
   have hfold : ∀ (fs : List (UInt32 × UInt32 × UInt8)) (acc : ByteArray),
       fs.foldl (fun bytes (f : UInt32 × UInt32 × UInt8) =>
@@ -299,13 +300,13 @@ private theorem remapTarget_eq (ck : Checkpoints) :
   · rfl
 
 private def shrinkInfo (cb : CodeBuf) (targetOffs : Array UInt32) : Array Bool × Checkpoints :=
-  let nFix := cb.fixups.size
+  let nFix := cb.fixupCount
   Id.run do
     let mut flags := Array.replicate nFix false
     let mut ckpts : Array (UInt32 × UInt32) := Array.emptyWithCapacity (nFix / 2 + 1)
     let mut saved : Nat := 0
     for i in [:nFix] do
-      let (patchOff, tgtId, kind) := cb.fixups[i]!
+      let (patchOff, tgtId, kind) := cb.fixupAt i
       if kind == fixupKindJmpRelax || kind == fixupKindJccRelax then
         let tgtOff : Int :=
           if tgtId.toNat < targetOffs.size then (targetOffs[tgtId.toNat]!.toNat : Int) else 0
@@ -321,7 +322,7 @@ private def shrinkInfo (cb : CodeBuf) (targetOffs : Array UInt32) : Array Bool �
     Byte-only callers drop both tables without materializing a PC map. -/
 private def relaxX64 (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId : UInt32) :
     ByteArray × Array UInt32 × Checkpoints :=
-  let nFix := cb.fixups.size
+  let nFix := cb.fixupCount
   let (shrinkFlags, checkpoints) := shrinkInfo cb targetOffs
   if checkpoints.isEmpty then
     (applyX64Rel32FixupsFast cb targetOffs pcTableTargetId, targetOffs, checkpoints)
@@ -334,7 +335,7 @@ private def relaxX64 (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId
       let mut out := ByteArray.emptyWithCapacity (cb.bytes.size - totalSaved)
       let mut cursor : Nat := 0
       for i in [:nFix] do
-        let (patchOffU, tgtId, kind) := cb.fixups[i]!
+        let (patchOffU, tgtId, kind) := cb.fixupAt i
         let patchOff := patchOffU.toNat
         let tgtNew : Int :=
           if tgtId.toNat < newTargets.size then (newTargets[tgtId.toNat]!.toNat : Int) else 0

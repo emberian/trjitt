@@ -1565,7 +1565,7 @@ private theorem finalizeX64CodeBuf_fst_eq (cb : CodeBuf) (targetOffs : Array UIn
         let initOut := ByteArray.emptyWithCapacity (cb.bytes.size - p2a.2.1[p2a.2.1.size - 1]!.2.toNat)
         let res := foldRange cb.fixups.size (initOut, 0) (pass2BStep cb p2a.1 newTargets newPcTableOff)
         X64Emit.appendByteSlice res.1 cb.bytes res.2 cb.bytes.size := by
-  unfold X64Emit.finalizeX64CodeBuf
+  unfold X64Emit.finalizeX64CodeBuf CodeBuf.fixupCount CodeBuf.fixupAt
   dsimp only [Id.run, Bind.bind, Pure.pure]
   have h2a_eq :
       (forIn (m := Id) [:cb.fixups.size]

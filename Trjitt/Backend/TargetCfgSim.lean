@@ -133,14 +133,21 @@ theorem CodeBufFixupsWf.toDisjoint {b : CodeBuf} (h : CodeBufFixupsWf b) :
     FixupListDisjoint b.fixups.toList :=
   h.sorted.toDisjoint
 
-theorem CodeBufFixupsWf.empty : CodeBufFixupsWf ({} : CodeBuf) where
-  inBounds := fun _ h => by simp at h
-  sorted   := List.Pairwise.nil
-
 theorem CodeBufFixupsWf.emptyWithCapacity (byteCap pcCap fixupCap : Nat) :
-    CodeBufFixupsWf (CodeBuf.emptyWithCapacity byteCap pcCap fixupCap) where
-  inBounds := fun _ h => by simp [CodeBuf.emptyWithCapacity] at h
-  sorted   := List.Pairwise.nil
+    CodeBufFixupsWf (CodeBuf.emptyWithCapacity byteCap pcCap fixupCap) := by
+  have hempty : (CodeBuf.emptyWithCapacity byteCap pcCap fixupCap).fixups.toList = [] := by
+    apply List.eq_nil_of_length_eq_zero
+    rw [Array.length_toList]
+    change (CodeBuf.emptyWithCapacity byteCap pcCap fixupCap).fixupCount = 0
+    rw [CodeBuf.fixupCount_eq]
+    change (0 : Nat) / 9 = 0
+    decide
+  constructor
+  · rw [hempty]; simp
+  · rw [hempty]; exact List.Pairwise.nil
+
+theorem CodeBufFixupsWf.empty : CodeBufFixupsWf ({} : CodeBuf) :=
+  CodeBufFixupsWf.emptyWithCapacity 0 0 0
 
 theorem CodeBufFixupsWf.of_appendBytes {b b' : CodeBuf} (h : CodeBufFixupsWf b)
     (hfix : b'.fixups = b.fixups) (hsz : b.bytes.size ≤ b'.bytes.size) :
@@ -292,7 +299,8 @@ theorem CodeBufFixupsWf.emitRel32Fixup {b : CodeBuf} (h : CodeBufFixupsWf b)
   have hpo : b.bytes.size.toUInt32.toNat = b.bytes.size := toUInt32_toNat_of_lt hsize
   have hsz : (b.emitRel32Fixup targetId kind).bytes.size = b.bytes.size + 4 := by
     simp [CodeBuf.emitRel32Fixup, CodeBuf.emitU32LE, ByteArray.size_push, Nat.add_assoc]
-  exact h.of_pushFixup b.bytes.size.toUInt32 targetId kind rfl (by omega) (by omega)
+  exact h.of_pushFixup b.bytes.size.toUInt32 targetId kind
+    (CodeBuf.toArray_pushFixup b.fixupData _ _ _) (by omega) (by omega)
 
 theorem CodeBufFixupsWf.emitFixupWord {b : CodeBuf} (h : CodeBufFixupsWf b)
     (w : BitVec 32) (targetId : UInt32) (kind : UInt8) (hsize : b.bytes.size < 2 ^ 32) :
@@ -300,7 +308,8 @@ theorem CodeBufFixupsWf.emitFixupWord {b : CodeBuf} (h : CodeBufFixupsWf b)
   have hpo : b.bytes.size.toUInt32.toNat = b.bytes.size := toUInt32_toNat_of_lt hsize
   have hsz : (Arm64Emit.emitFixupWord b w targetId kind).bytes.size = b.bytes.size + 4 :=
     Arm64Emit.emitFixupWord_size b w targetId kind
-  exact h.of_pushFixup b.bytes.size.toUInt32 targetId kind rfl (by omega) (by omega)
+  exact h.of_pushFixup b.bytes.size.toUInt32 targetId kind
+    (CodeBuf.toArray_pushFixup b.fixupData _ _ _) (by omega) (by omega)
 
 /-- Append-only monotonicity relation between an intermediate `CodeBuf` `b₁` and a later `b₂`:
     - `b₁.bytes` is a byte-for-byte prefix of `b₂.bytes`;
@@ -382,13 +391,15 @@ theorem CodeBufExtends.emitRel32Fixup (b : CodeBuf) (targetId : UInt32) (kind : 
     (hsize : b.bytes.size < 2 ^ 32) :
     CodeBufExtends b (b.emitRel32Fixup targetId kind) :=
   CodeBufExtends.of_pushFixup (CodeBuf.isPrefix_emitRel32Fixup b targetId kind)
-    b.bytes.size.toUInt32 targetId kind rfl (by rw [toUInt32_toNat_of_lt hsize]; exact Nat.le_refl _)
+    b.bytes.size.toUInt32 targetId kind
+    (CodeBuf.toArray_pushFixup b.fixupData _ _ _) (by rw [toUInt32_toNat_of_lt hsize]; exact Nat.le_refl _)
 
 theorem CodeBufExtends.emitFixupWord (b : CodeBuf) (w : BitVec 32) (targetId : UInt32) (kind : UInt8)
     (hsize : b.bytes.size < 2 ^ 32) :
     CodeBufExtends b (Arm64Emit.emitFixupWord b w targetId kind) :=
   CodeBufExtends.of_pushFixup (CodeBuf.isPrefix_emitU32LE _ (UInt32.ofBitVec w))
-    b.bytes.size.toUInt32 targetId kind rfl (by rw [toUInt32_toNat_of_lt hsize]; exact Nat.le_refl _)
+    b.bytes.size.toUInt32 targetId kind
+    (CodeBuf.toArray_pushFixup b.fixupData _ _ _) (by rw [toUInt32_toNat_of_lt hsize]; exact Nat.le_refl _)
 
 theorem CodeBufExtends.mem_fixups {b₁ b₂ : CodeBuf} (hext : CodeBufExtends b₁ b₂)
     {f : Fixup} (hf : f ∈ b₁.fixups.toList) : f ∈ b₂.fixups.toList := by
@@ -622,6 +633,7 @@ theorem applyArm64Fixups_eq_foldFixupsU32 (buf : CodeBuf) (offs : Array UInt32) 
     Arm64Emit.applyArm64Fixups buf offs =
       foldFixupsU32 (arm64FixupResolver buf.bytes.size offs) buf.bytes buf.fixups.toList := by
   unfold Arm64Emit.applyArm64Fixups
+  unfold CodeBuf.foldFixups
   rw [← Array.foldl_toList]
   exact applyArm64Fixups_foldl_eq buf.bytes.size offs buf.fixups.toList buf.bytes rfl
 
@@ -743,6 +755,7 @@ theorem applyX64Rel32Fixups_eq_foldFixupsU32 (cb : CodeBuf) (targetOffs : Array 
     X64Emit.applyX64Rel32Fixups cb targetOffs pcTableTargetId =
       foldFixupsU32 (x64Rel32FixupResolver targetOffs pcTableTargetId) cb.bytes cb.fixups.toList := by
   unfold X64Emit.applyX64Rel32Fixups
+  unfold CodeBuf.foldFixups
   rw [← Array.foldl_toList]
   exact applyX64Rel32Fixups_foldl_eq targetOffs pcTableTargetId cb.fixups.toList cb.bytes
 

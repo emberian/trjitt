@@ -75,6 +75,34 @@ theorem isPrefix_emitX64List (b : CodeBuf) (bs : List Byte) :
 
 /-! ## 2. Zero-Allocation `@[inline]` Direct `CodeBuf` Instruction Emitters -/
 
+/-- Keep displacements and immediates in machine integers through encoding. -/
+@[inline] def pushLe32Fast (buf : ByteArray) (v : UInt32) : ByteArray :=
+  CodeBuf.pushWord buf v
+
+@[inline] def pushLe64Fast (buf : ByteArray) (v : UInt64) : ByteArray :=
+  buf.push v.toUInt8 |>.push (v >>> 8).toUInt8
+    |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
+    |>.push (v >>> 32).toUInt8 |>.push (v >>> 40).toUInt8
+    |>.push (v >>> 48).toUInt8 |>.push (v >>> 56).toUInt8
+
+@[csimp] theorem pushLe32_eq_fast : pushLe32 = pushLe32Fast := by
+  funext buf v
+  rfl
+
+@[inline] def pushLe32iFast (buf : ByteArray) (v : Int32) := pushLe32Fast buf v.toUInt32
+
+@[csimp] theorem pushLe32i_eq_fast : pushLe32i = pushLe32iFast := by
+  funext buf v
+  exact congrFun (congrFun pushLe32_eq_fast buf) v.toUInt32
+
+@[csimp] theorem pushLe64_eq_fast : pushLe64 = pushLe64Fast := by
+  funext buf v
+  rfl
+
+#trjitt_verify_axioms pushLe32_eq_fast
+#trjitt_verify_axioms pushLe32i_eq_fast
+#trjitt_verify_axioms pushLe64_eq_fast
+
 /-- Fixup kinds stored in `CodeBuf.fixups : Array (UInt32 × UInt32 × UInt8)`. -/
 abbrev fixupKindRel32 : UInt8 := 0
 abbrev fixupKindRel8  : UInt8 := 1

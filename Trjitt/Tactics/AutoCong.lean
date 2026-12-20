@@ -1839,10 +1839,10 @@ theorem test_autocong_packedIrProg_getSlot_transitive
 /-- Self-Test 3: Real `CodeBuf` unprojected-field mutation (`fixups`, `pcOffs`) on both
     `codeBufEmitBytesOnly` (through `emitU8`) and `codeBufByteLen` (`match` destructuring)! -/
 theorem test_autocong_codeBuf_unprojected_fixups
-    (cb : CodeBuf) (newPcs : Array UInt32) (newFixups : Array (UInt32 × UInt32 × UInt8)) (v : UInt8) :
-    codeBufEmitBytesOnly { cb with pcOffs := newPcs, fixups := newFixups } v =
+    (cb : CodeBuf) (newPcs : Array UInt32) (newFixups : Trjitt.Tactics.FrameSpec.FixupSlab) (v : UInt8) :
+    codeBufEmitBytesOnly { cb with pcOffs := newPcs, fixupData := newFixups } v =
       codeBufEmitBytesOnly cb v ∧
-    codeBufByteLen { cb with fixups := newFixups } = codeBufByteLen cb := by
+    codeBufByteLen { cb with fixupData := newFixups } = codeBufByteLen cb := by
   constructor <;> trjitt_congr
 
 /-- Self-Test 4: Real `VmState` (10 fields): mutating `pc`, `cu`, `faultVaddr`, `faultKind`,

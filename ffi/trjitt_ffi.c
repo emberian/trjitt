@@ -2132,6 +2132,29 @@ LEAN_EXPORT lean_obj_res trjitt_fill_bytes(
  *   ONCE and execute a single LE store via `memcpy`.
  */
 
+/* CodeBuf.appendFixup. A shared or full slab uses Lean's normal copy and
+ * growth path. The common exclusive case writes one complete record. */
+LEAN_EXPORT lean_obj_res trjitt_ba_push_fixup(
+    lean_obj_arg ba, uint32_t pos, uint32_t target, uint8_t kind
+) {
+    size_t n = lean_sarray_size(ba);
+    if (lean_is_exclusive(ba) && lean_sarray_capacity(ba) - n >= 9U) {
+        uint8_t *dst = lean_sarray_cptr(ba) + n;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        pos = __builtin_bswap32(pos);
+        target = __builtin_bswap32(target);
+#endif
+        memcpy(dst, &pos, 4);
+        memcpy(dst + 4, &target, 4);
+        dst[8] = kind;
+        lean_sarray_set_size(ba, n + 9U);
+        return ba;
+    }
+    for (unsigned i = 0; i < 32; i += 8) ba = lean_byte_array_push(ba, (uint8_t)(pos >> i));
+    for (unsigned i = 0; i < 32; i += 8) ba = lean_byte_array_push(ba, (uint8_t)(target >> i));
+    return lean_byte_array_push(ba, kind);
+}
+
 LEAN_EXPORT uint16_t trjitt_ba_read_u16_le(b_lean_obj_arg ba, b_lean_obj_arg off_obj) {
     if (LEAN_UNLIKELY(!lean_is_scalar(off_obj))) return 0U;
     size_t off = lean_unbox(off_obj);

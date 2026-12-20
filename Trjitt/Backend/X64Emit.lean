@@ -588,7 +588,7 @@ def emitBranchWithOptionalRefund (b : CodeBuf) (cc? : Option X64Cond) (tgtId : U
       let landOff := b.bytes.size
       let delta : Int := (landOff : Int) - ((skipOff + 2 : Nat) : Int)
       let ⟨bytes0, pcOffs0, fixups0⟩ := b
-      { bytes := bytes0.set! (skipOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixups := fixups0 }
+      { bytes := bytes0.set! (skipOff + 1) (Int8.ofInt delta).toUInt8, pcOffs := pcOffs0, fixupData := fixups0 }
 
 /-- Emit one `IrOpView` at slot `pc` inside a hot slice (or deopt/cold slice when `forceSlowWin = true`).
     `cuBefore` = CUs consumed before `pc` inside the enclosing block (`blockMaxCu` pre-deducted at entry). -/
@@ -1494,7 +1494,7 @@ def compileX64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt
   let initCb : CodeBuf := {
     bytes  := ByteArray.emptyWithCapacity (numSlots * 32 + plan.blocks.size * 96 + callSlots * 12 + 1024)
     pcOffs := #[]
-    fixups := Array.emptyWithCapacity (plan.blocks.size * 4 + callSlots + 64)
+    fixupData := FixupSlab.emptyWithCapacity (plan.blocks.size * 4 + callSlots + 64)
   }
   let initState : EmitState := {
     cb           := initCb
@@ -1763,7 +1763,7 @@ def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array U
 def applyX64Rel32Fixups (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId : UInt32 := 0) : ByteArray :=
   let pcTableOff : Int :=
     if pcTableTargetId.toNat < targetOffs.size then (targetOffs[pcTableTargetId.toNat]!.toNat : Int) else 0
-  cb.fixups.foldl (fun buf (patchOff, tgtId, kind) =>
+  cb.foldFixups (fun buf (patchOff, tgtId, kind) =>
     let tgtOff : Int :=
       if tgtId.toNat < targetOffs.size then (targetOffs[tgtId.toNat]!.toNat : Int) else 0
     let disp : Int32 :=
@@ -1816,14 +1816,14 @@ def remapShrunkOffset (checkpoints : Array (UInt32 × UInt32)) (oldOff : Nat) : 
     Returns `(finalCodeBytes, remappedPcOffs)`. -/
 def finalizeX64CodeBuf (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId : UInt32) :
     ByteArray × Array UInt32 :=
-  let nFix := cb.fixups.size
+  let nFix := cb.fixupCount
   -- Pass 2A: identify qualifying `rel8` shrink sites (sorted by `patchOff`!).
   let (shrinkFlags, checkpoints) := Id.run do
     let mut flags := Array.replicate nFix false
     let mut ckpts : Array (UInt32 × UInt32) := Array.emptyWithCapacity (nFix / 2 + 1)
     let mut saved : Nat := 0
     for i in [:nFix] do
-      let (patchOff, tgtId, kind) := cb.fixups[i]!
+      let (patchOff, tgtId, kind) := cb.fixupAt i
       if kind == fixupKindJmpRelax || kind == fixupKindJccRelax then
         let tgtOff : Int :=
           if tgtId.toNat < targetOffs.size then (targetOffs[tgtId.toNat]!.toNat : Int) else 0
@@ -1849,7 +1849,7 @@ def finalizeX64CodeBuf (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTarget
       let mut out := ByteArray.emptyWithCapacity (cb.bytes.size - totalSaved)
       let mut cursor : Nat := 0
       for i in [:nFix] do
-        let (patchOffU, tgtId, kind) := cb.fixups[i]!
+        let (patchOffU, tgtId, kind) := cb.fixupAt i
         let patchOff := patchOffU.toNat
         let tgtNew : Int :=
           if tgtId.toNat < newTargets.size then (newTargets[tgtId.toNat]!.toNat : Int) else 0
@@ -1923,6 +1923,7 @@ private theorem foldl_patchI32LE_size (fixups : List (UInt32 × UInt32 × UInt8)
 theorem applyX64Rel32Fixups_size (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId : UInt32 := 0) :
     (applyX64Rel32Fixups cb targetOffs pcTableTargetId).size = cb.bytes.size := by
   unfold applyX64Rel32Fixups
+  unfold CodeBuf.foldFixups
   rw [← Array.foldl_toList]
   exact foldl_patchI32LE_size cb.fixups.toList targetOffs _ cb.bytes
 
@@ -1957,6 +1958,7 @@ theorem sliceAt_applyX64Rel32Fixups_disjoint (cb : CodeBuf) (targetOffs : Array 
     (hdisj : ∀ f ∈ cb.fixups.toList, f.1.toNat + 4 ≤ off ∨ off + slice.length ≤ f.1.toNat) :
     CodeBuf.SliceAt (applyX64Rel32Fixups cb targetOffs pcTableTargetId) off slice := by
   unfold applyX64Rel32Fixups
+  unfold CodeBuf.foldFixups
   rw [← Array.foldl_toList]
   exact foldl_patchI32LE_sliceAt_disjoint cb.fixups.toList targetOffs _ cb.bytes off slice hs hdisj
 

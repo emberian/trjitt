@@ -677,7 +677,7 @@ theorem emitAddImm64DeltaToBuf_spec_at (zones : ZoneMap) (base : BitVec 64) (fin
     rw [← hws b] at h2
     exact h1.trans h2
   have hoffLe : 4 * wOff ≤ finalBuf.size := by have := hsl.1; omega
-  let b0 : CodeBuf := { bytes := finalBuf.extract 0 (4 * wOff), pcOffs := #[], fixups := #[] }
+  let b0 : CodeBuf := { bytes := finalBuf.extract 0 (4 * wOff), pcOffs := #[] }
   have hsz0 : b0.bytes.size = 4 * wOff := by simp [b0, ByteArray.size_extract, Nat.min_eq_left hoffLe]
   have hpre0 : CodeBuf.IsPrefix (emitAddImm64DeltaToBuf b0 rd rn delta).bytes finalBuf := by
     rw [hws b0]; exact isPrefix_pushBytes_extract hsl
@@ -702,7 +702,7 @@ theorem emitMovImm64ToBuf_spec_at (zones : ZoneMap) (base : BitVec 64) (finalBuf
     rw [← hws b] at h2
     exact h1.trans h2
   have hoffLe : 4 * wOff ≤ finalBuf.size := by have := hsl.1; omega
-  let b0 : CodeBuf := { bytes := finalBuf.extract 0 (4 * wOff), pcOffs := #[], fixups := #[] }
+  let b0 : CodeBuf := { bytes := finalBuf.extract 0 (4 * wOff), pcOffs := #[] }
   have hsz0 : b0.bytes.size = 4 * wOff := by simp [b0, ByteArray.size_extract, Nat.min_eq_left hoffLe]
   have hpre0 : CodeBuf.IsPrefix (emitMovImm64ToBuf b0 rd imm).bytes finalBuf := by
     rw [hws b0]; exact isPrefix_pushBytes_extract hsl

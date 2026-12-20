@@ -439,7 +439,7 @@ theorem tryBackEdgeRel8_implies_exact_back_span (s : IVarSlab) (tgt branchStartO
     immediate Pass-1 2-byte `rel8` emission via `IVarSlab.tryBackEdgeRel8`. -/
 def countImmediateRel8BackEdges (cb : CodeBuf) (targetOffs : Array UInt32) : Nat :=
   let ivar := ivarOfTargetOffs targetOffs
-  cb.fixups.foldl (init := 0) fun acc (patchOff, tgtId, kind) =>
+  cb.foldFixups (init := 0) fun acc (patchOff, tgtId, kind) =>
     if kind == fixupKindJmpRelax then
       let branchStart := patchOff.toNat - 1
       match ivar.tryBackEdgeRel8 tgtId.toNat branchStart with

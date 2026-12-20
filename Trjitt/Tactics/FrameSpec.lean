@@ -1,4 +1,5 @@
 import Lean
+import Trjitt.FastByteSlab
 import Trjitt.AxiomGate
 import Trjitt.Tactics.Core
 import Trjitt.Tactics.LnsymSim
@@ -19,7 +20,7 @@ JIT compiler verification without `sorry`, `bv_decide`, `native_decide`, or `Lea
 
 1. **Unboxed Append-Only `CodeBuf` (`CodeBuf`, `CodeBuf.SliceAt`, `CodeBuf.IsPrefix`):**
    - Flat `ByteArray`-backed code buffer with `pcOffs : Array UInt32` and
-     `fixups : Array (UInt32 × UInt32 × UInt8)` for zero-`String`, zero-`List` native emission.
+     a packed nine-byte fixup slab for zero-`String`, zero-`List` native emission.
    - Append-monotonic slice preservation (`CodeBuf.sliceAt_emitBytes`, `CodeBuf.sliceAt_mono`),
      disjoint 4-byte fixup patching (`CodeBuf.sliceAt_patchU32LE_disjoint`,
      `CodeBuf.readI32LE_patchI32LE_self`), and direct bridges to `ZellicX86Sim.BytesAt` and
@@ -49,23 +50,96 @@ open Trjitt.Emit.X64Stepper
 
 /-! ## Part 1: Append-Only Unboxed `CodeBuf` Foundation -/
 
+/-- Packed little-endian patch offset, target ID and kind. The proof of
+    alignment erases, leaving just a byte array at runtime. -/
+structure FixupSlab where
+  data : ByteArray
+  aligned : data.size % 9 = 0
+
+namespace FixupSlab
+
+abbrev Entry := UInt32 × UInt32 × UInt8
+
+@[inline] def emptyWithCapacity (n : Nat) : FixupSlab :=
+  ⟨ByteArray.emptyWithCapacity (9 * n), rfl⟩
+
+instance : Inhabited FixupSlab := ⟨emptyWithCapacity 0⟩
+
+@[inline] def size (s : FixupSlab) := s.data.size / 9
+
+@[inline] def read (s : FixupSlab) (i : Nat) : Entry :=
+  let off := i * 9
+  (FastByteSlab.baReadU32LE s.data off, FastByteSlab.baReadU32LE s.data (off + 4),
+    s.data.get! (off + 8))
+
+/-- Array view used by the layout and separation proofs. -/
+def toArray (s : FixupSlab) : Array Entry :=
+  Array.ofFn (n := s.size) fun i => s.read i.val
+
+end FixupSlab
+
 /-- Unboxed append-only native machine-code emission buffer backed by a flat `ByteArray` slab,
     an sBPF-PC-to-byte-offset table (`pcOffs`), and pending branch/call fixup records
     `(patchByteOff, targetId, fixupKind)`. -/
 structure CodeBuf where
   bytes  : ByteArray := ByteArray.empty
   pcOffs : Array UInt32 := #[]
-  fixups : Array (UInt32 × UInt32 × UInt8) := #[]
+  fixupData : FixupSlab := default
   deriving Inhabited
 
 namespace CodeBuf
+
+/-- The proof API exposes the original sequence of triples. -/
+def fixups (b : CodeBuf) := b.fixupData.toArray
+
+@[simp] theorem fixups_mk (buf : ByteArray) (pcs : Array UInt32) (s : FixupSlab) :
+    (mk buf pcs s).fixups = s.toArray := rfl
+
+def fixupCount (b : CodeBuf) := b.fixups.size
+def fixupAt (b : CodeBuf) (i : Nat) := b.fixups[i]!
+def foldFixups {α : Type} (b : CodeBuf) (f : α → FixupSlab.Entry → α) (init : α) :=
+  b.fixups.foldl f init
+
+@[inline] def countPacked (b : CodeBuf) := b.fixupData.size
+@[inline] def readPacked (b : CodeBuf) (i : Nat) :=
+  if i < b.fixupData.size then b.fixupData.read i else default
+
+@[csimp] theorem fixupCount_eq : fixupCount = countPacked := by
+  funext b
+  exact Array.size_ofFn
+
+@[csimp] theorem fixupAt_eq : fixupAt = readPacked := by
+  funext b i
+  unfold fixupAt readPacked fixups FixupSlab.toArray
+  by_cases h : i < b.fixupData.size
+  · rw [getElem!_pos _ _ (by simpa using h), Array.getElem_ofFn, ite_eq_left h]
+  · rw [getElem!_neg _ _ (by simpa using h), ite_eq_right h]
+
+@[inline] def foldPacked {α : Type} (b : CodeBuf) (f : α → FixupSlab.Entry → α) (init : α) :=
+  Fin.foldl b.fixupData.size (fun acc i => f acc (b.fixupData.read i.val)) init
+
+@[csimp] theorem foldFixups_eq : @foldFixups = @foldPacked := by
+  funext α b f init
+  unfold foldFixups foldPacked fixups FixupSlab.toArray
+  rw [← Array.foldl_toList, Array.toList_ofFn]
+  suffices ∀ n (g : Fin n → FixupSlab.Entry) (a : α),
+      (List.ofFn g).foldl f a = Fin.foldl n (fun x i => f x (g i)) a from this _ _ _
+  intro n
+  induction n with
+  | zero => simp
+  | succ n ih => intro g a; rw [List.ofFn_succ, List.foldl_cons, Fin.foldl_succ]; exact ih _ _
+
+#trjitt_verify_axioms fixupCount_eq
+#trjitt_verify_axioms fixupAt_eq
+#trjitt_verify_axioms foldFixups_eq
+
 
 /-- Pre-allocate an empty `CodeBuf` with capacity hints to avoid slab reallocations. -/
 @[inline] def emptyWithCapacity (byteCap : Nat := 0) (pcCap : Nat := 0) (fixupCap : Nat := 0) :
     CodeBuf where
   bytes  := ByteArray.emptyWithCapacity byteCap
   pcOffs := Array.emptyWithCapacity pcCap
-  fixups := Array.emptyWithCapacity fixupCap
+  fixupData := FixupSlab.emptyWithCapacity fixupCap
 
 @[simp] theorem emptyWithCapacity_bytes_size (byteCap pcCap fixupCap : Nat) :
     (emptyWithCapacity byteCap pcCap fixupCap).bytes.size = 0 := rfl
@@ -118,6 +192,17 @@ noncomputable def appendWord (buf : ByteArray) (v : UInt32) : ByteArray :=
 @[inline] def pushWord (buf : ByteArray) (v : UInt32) : ByteArray :=
   buf |>.push v.toUInt8 |>.push (v >>> 8).toUInt8
       |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
+
+/-- Append exactly nine bytes with one exclusivity and capacity check. -/
+@[extern "trjitt_ba_push_fixup"]
+def appendFixup (buf : ByteArray) (pos tgt : UInt32) (kind : UInt8) : ByteArray :=
+  (pushWord (pushWord buf pos) tgt).push kind
+
+@[inline] def pushFixup (s : FixupSlab) (pos tgt : UInt32) (kind : UInt8) : FixupSlab :=
+  ⟨appendFixup s.data pos tgt kind, by
+    simp only [appendFixup, pushWord, ByteArray.size_push]
+    have := s.aligned
+    omega⟩
 
 @[csimp] theorem appendWord_eq_pushWord : appendWord = pushWord := by
   funext buf v
@@ -193,7 +278,7 @@ theorem recordTarget_eq (b : CodeBuf) (offsets : Array UInt32) (id : UInt32) :
   match b with
   | ⟨bytes, pcOffs, fixups⟩ =>
     let patchOff := bytes.size.toUInt32
-    let b1 : CodeBuf := ⟨bytes, pcOffs, fixups.push (patchOff, targetId, kind)⟩
+    let b1 : CodeBuf := ⟨bytes, pcOffs, pushFixup fixups patchOff targetId kind⟩
     b1.emitU32LE 0
 
 /-- Patch a 4-byte little-endian `UInt32` in place at byte offset `patchPos` of `buf`. -/
@@ -379,7 +464,7 @@ theorem sliceAt_emitI32LE (b : CodeBuf) (v : Int32) :
 
 theorem sliceAt_emitRel32Fixup (b : CodeBuf) (targetId : UInt32) (kind : UInt8 := 0) :
     SliceAt (b.emitRel32Fixup targetId kind).bytes b.bytes.size (u32LEBytes 0) :=
-  sliceAt_emitU32LE { b with fixups := b.fixups.push (b.bytes.size.toUInt32, targetId, kind) } 0
+  sliceAt_emitU32LE { b with fixupData := pushFixup b.fixupData b.bytes.size.toUInt32 targetId kind } 0
 
 theorem emitArm64Words_bytes_eq (b : CodeBuf) (ws : List (BitVec 32)) :
     (b.emitArm64Words ws).bytes = pushBytes b.bytes (wordsToLEBytes ws) := by
@@ -476,6 +561,59 @@ theorem readU32LE_of_sliceAt {buf : ByteArray} {pos : Nat} {w : UInt32}
   unfold Sbpf.readU32LE
   rw [h0, h1, h2, h3]
   exact u32_le_pack_raw w
+
+private theorem readPackedWord {buf : ByteArray} {pos : Nat} {w : UInt32}
+    (hs : SliceAt buf pos (u32LEBytes w)) :
+    FastByteSlab.baReadU32LE buf pos = w := by
+  have h : pos + 4 ≤ buf.size := hs.1
+  unfold FastByteSlab.baReadU32LE
+  rw [ite_eq_left h]
+  exact readU32LE_of_sliceAt hs
+
+@[simp] theorem toArray_pushFixup (s : FixupSlab) (p t : UInt32) (k : UInt8) :
+    (pushFixup s p t k).toArray = s.toArray.push (p, t, k) := by
+  let a := pushWord s.data p
+  let b := pushWord a t
+  have ha : a.size = s.data.size + 4 := by simp [a, pushWord]
+  have hb : b.size = s.data.size + 8 := by simp [b, pushWord, ha]
+  have hp : IsPrefix s.data a := isPrefix_pushBytes _ (u32LEBytes p)
+  have ht : IsPrefix a b := isPrefix_pushBytes _ (u32LEBytes t)
+  have hk := isPrefix_push b k
+  have hall := (hp.trans ht).trans hk
+  have last : s.size * 9 = s.data.size := by
+    unfold FixupSlab.size
+    have := s.aligned
+    omega
+  have sz : (pushFixup s p t k).size = s.size + 1 := by
+    change (b.push k).size / 9 = _
+    rw [ByteArray.size_push, hb]
+    omega
+  apply Array.ext
+  · simp [FixupSlab.toArray, sz]
+  · intro i hi hj
+    simp only [FixupSlab.toArray, Array.size_ofFn, sz] at hi
+    by_cases h : i < s.size
+    · rw [Array.getElem_push_lt (by simpa [FixupSlab.toArray] using h)]
+      simp only [FixupSlab.toArray, Array.getElem_ofFn, FixupSlab.read, FastByteSlab.baReadU32LE]
+      have hdata : (pushFixup s p t k).data = b.push k := rfl
+      simp only [hdata, ByteArray.size_push, hb, ite_eq_left (show i * 9 + 4 ≤ s.data.size + 8 + 1 by omega),
+        ite_eq_left (show i * 9 + 4 + 4 ≤ s.data.size + 8 + 1 by omega),
+        ite_eq_left (show i * 9 + 4 ≤ s.data.size by omega), ite_eq_left (show i * 9 + 4 + 4 ≤ s.data.size by omega)]
+      repeat rw [hall.2 _ (by omega)]
+    · have he : i = s.size := by omega
+      subst i
+      rw [Array.getElem_push (xs := s.toArray)]
+      simp only [show s.toArray.size = s.size by simp [FixupSlab.toArray], Nat.lt_irrefl, ↓reduceDIte]
+      simp only [FixupSlab.toArray, Array.getElem_ofFn, FixupSlab.read, last]
+      have h1 : SliceAt (b.push k) s.data.size (u32LEBytes p) :=
+        sliceAt_mono (ht.trans hk) (sliceAt_pushBytes _ _)
+      have h2 : SliceAt (b.push k) a.size (u32LEBytes t) :=
+        sliceAt_mono hk (sliceAt_pushBytes _ _)
+      rw [ha] at h2
+      exact Prod.ext (readPackedWord h1) (Prod.ext (readPackedWord h2)
+        (hb ▸ byteArray_get!_push_self b k))
+
+#trjitt_verify_axioms toArray_pushFixup
 
 /-- Patching a 4-byte little-endian `UInt32` at `patchPos` yields exact `readU32LE = w`. -/
 theorem readU32LE_patchU32LE_self (buf : ByteArray) (patchPos : Nat) (w : UInt32)

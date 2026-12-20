@@ -81,6 +81,7 @@ import Trjitt.Backend.Arm64IsaLemmas
 import Trjitt.Backend.Arm64ProofBase
 import Trjitt.Backend.Arm64CoreSpecs
 import Trjitt.Backend.Arm64MacroProofs
+import Trjitt.Backend.Arm64MemCallProofs
 import Trjitt.Backend.X64Insn15
 import Trjitt.Backend.X64CodeBuf
 import Trjitt.Backend.X64EmitOps

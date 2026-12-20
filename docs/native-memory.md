@@ -2,12 +2,29 @@
 
 Use `lean_svm_jit_compile_program_with_mode` to choose a policy per ELF. Full remains the default. The two new modes use the register assignment, native call frames, memory translation and syscall helpers from the x86-64 backend.
 
+## Initial measurements before region coalescing
+
 | Policy | Native bytes at load | Native bytes after block one | Load and verify, including emission | First replay | Warm median |
 |---|---:|---:|---:|---:|---:|
 | Compact eager | 96,006,966 | 96,007,251 | 1,757.69 ms | 55.97 ms | 56.63 ms |
 | On the fly | 0 | 8,292,701 | 234.17 ms | 242.96 ms | 64.47 ms |
 
 Slot 482,653,434 contains 106 programs and 2,960 recorded calls. Each row ran in a separate pinned process with wall-clock timing and 20 warm rounds. All calls passed the replay checks. Both modes retained the same byte count through round 20. Adding load and first replay gives **477.13 ms** for on the fly. Startup remains above the 200 ms target. The smaller images also cost warm execution time. In a separate eight-round comparison, quick used 186,735,461 bytes and took 46.18 ms warm. Full used 249,395,980 bytes and took 46.73 ms warm.
+
+## Region and window coalescing
+
+On the same slot, separate processes pinned to one core compared the six-block emitter with the 24-block emitter on a shared host (one-minute load averages of 2.19–3.09). Each process verified all 2,960 calls on its first replay and 20 warm rounds. The first replay excludes loading the ELFs. The active size stayed constant after round zero.
+
+| Policy | Active bytes before → after | First replay (ms) | Warm median (ms) |
+|---|---:|---:|---:|
+| On the fly | 8,295,245 → 9,364,361 | 266.71 → 272.83 | 45.25 → 38.59 |
+| Compact eager | 96,009,795 → 92,988,199 | 39.66 → 37.68 | 39.56 → 39.24 |
+
+Lazy took about 15% less time on warm replay and 6 ms longer on first use. Compact saved 3 MB. Its warm timing difference was small compared with run-to-run variation.
+
+The larger regions reduce dispatches during warm execution. The emitter follows fallthroughs and prioritizes unpublished loop headers. Conditional forward targets more than 32 slots beyond the fallthrough wait for actual execution. Before publishing a fragment, the runtime can redirect relative branches and direct call target loads to previously published leaders. A local resolver stub remains available when the distance exceeds the signed 32-bit displacement range.
+
+Both modes track copies of the fixed 4 KiB frame pointer through signed immediate adjustments within a block. Other memory accesses can share a checked address in RDX until the base changes, another probe runs, or an instruction clobbers RDX. Mixed reads and writes require both permissions and identical host mappings. A failed span check restores the unspent budget and enters the single-step path at the first access. This preserves partial stores and defers copy-on-write callbacks to the exact store. [Regression cases](../tests/lazy_windows.c) exercise these boundaries and a call back into a published fragment.
 
 ## What the sizes measure
 

@@ -443,6 +443,29 @@ static lean_object *lazy_link(CabiLazy *p, uint32_t pc, uint32_t slow) {
                                  (uintptr_t)p->next, p->helpers, p->published);
 }
 
+/* Under p->lock, before publication, shorten branches and RIP-relative
+ * call target loads to already published entries. Keep the local resolver
+ * veneer whenever the two mappings are outside rel32 range. Neither
+ * previously published code nor the shared runtime is modified. */
+static void lazy_bind_links(CabiLazy *p, lean_object *code, lean_object *links) {
+    const size_t n = lean_sarray_size(code);
+    const uint8_t *data = lean_sarray_cptr(links);
+    for (size_t i = 0; i + 8 <= lean_sarray_size(links); i += 8) {
+        uint32_t pc, pos;
+        memcpy(&pc, data + i, 4);
+        memcpy(&pos, data + i + 4, 4);
+        if (pc >= p->slots || n < 4 || pos > n - 4) continue;
+        LazyPage *page = p->pages[pc >> 8];
+        if (!page || !page->entry[pc & 255]) continue;
+        /* Both addresses are in the lower LA48 arena. */
+        int64_t delta = (int64_t)(uintptr_t)page->entry[pc & 255] -
+                        (int64_t)(uintptr_t)(p->next + pos + 4);
+        if (delta < INT32_MIN || delta > INT32_MAX) continue;
+        int32_t rel = (int32_t)delta;
+        memcpy(lean_sarray_cptr(code) + pos, &rel, sizeof(rel));
+    }
+}
+
 static void *lazy_resolve(CabiLazy *p, uint32_t pc, uint32_t slow) {
     if (pc >= p->slots) return NULL;
     pthread_mutex_lock(&p->lock);
@@ -511,6 +534,7 @@ static void *lazy_resolve(CabiLazy *p, uint32_t pc, uint32_t slow) {
         lean_object *entries = lean_ctor_get(r, 1);
         n = lean_sarray_size(code);
         if (n && n <= p->left) {
+            lazy_bind_links(p, code, lean_ctor_get(r, 2));
             if (trjitt_wx_arena_publish(p->next, lean_sarray_cptr(code), n, p->page_size)
                     == TRJITT_WX_OK) {
                 fn = p->next;

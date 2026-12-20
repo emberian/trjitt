@@ -1,4 +1,5 @@
 import Trjitt.Backend.WindowEdges
+import Trjitt.Backend.LoopSuperblock
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
@@ -128,6 +129,7 @@ structure ColdDeoptTask where
   cuConsumedBefore : UInt32
   rejoinTgt        : UInt32
   external         : Option (UInt32 × UInt32 × UInt32) := none
+  loopOoc          : Option UInt32 := none
   deriving Inhabited
 
 /-- Deferred compact 10-byte trap stub (`mov eax, faultIdx; jmp faultShared`). -/
@@ -732,8 +734,15 @@ def emitBranchWithOptionalRefund (b : CodeBuf) (cc? : Option X64Cond) (tgtId : U
 /-- Emit one `IrOpView` at slot `pc` inside a hot slice (or deopt/cold slice when `forceSlowWin = true`).
     `cuBefore` = CUs consumed before `pc` inside the enclosing block (`blockMaxCu` pre-deducted at entry). -/
 def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView)
-    (blockMaxCu cuBefore : Nat) (win0Spilled win1Spilled : Bool) (forceSlowWin : Bool := false) :
+    (blockMaxCu cuBefore : Nat) (win0Spilled win1Spilled : Bool) (forceSlowWin : Bool := false)
+    (redirect : Option (UInt32 × Bool) := none) :
     EmitState :=
+  let conditional (b : CodeBuf) (cond : JmpCond) (id : UInt32) (refund : Nat) (off : UInt32) :=
+    let cc := jmpCondToX64 cond
+    match redirect with
+    | none => emitBranchWithOptionalRefund b (some cc) id refund off
+    | some (dest, inv) =>
+      emitJccRelaxFixup b (if inv then invertCond cc else cc) dest
   let ver := ir.version
   let cfg := plan.cfg
   let pcU32 := pc.toUInt32
@@ -849,25 +858,25 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
     let target := boundOffset st tgtId
     st.withCb fun b =>
       let b := emitX64Cmp64Imm b cond dst imm
-      emitBranchWithOptionalRefund b (some (jmpCondToX64 cond)) tgtId exitRefund target
+      conditional b cond tgtId exitRefund target
   | .jcc64Reg cond dst src off =>
     let tgtId := resolveJumpTarget targets (jumpTargetPc pc off)
     let target := boundOffset st tgtId
     st.withCb fun b =>
       let b := emitX64Cmp64Reg b cond dst src
-      emitBranchWithOptionalRefund b (some (jmpCondToX64 cond)) tgtId exitRefund target
+      conditional b cond tgtId exitRefund target
   | .jcc32Imm cond dst off imm =>
     let tgtId := resolveJumpTarget targets (jumpTargetPc pc off)
     let target := boundOffset st tgtId
     st.withCb fun b =>
       let b := emitX64Cmp32Imm b cond dst imm
-      emitBranchWithOptionalRefund b (some (jmpCondToX64 cond)) tgtId exitRefund target
+      conditional b cond tgtId exitRefund target
   | .jcc32Reg cond dst src off =>
     let tgtId := resolveJumpTarget targets (jumpTargetPc pc off)
     let target := boundOffset st tgtId
     st.withCb fun b =>
       let b := emitX64Cmp32Reg b cond dst src
-      emitBranchWithOptionalRefund b (some (jmpCondToX64 cond)) tgtId exitRefund target
+      conditional b cond tgtId exitRefund target
   | .fusedCmpBranch is32 isImm aluOp cond dst src brOff aluImm cmpImm =>
     -- Emit the fused ALU op, eliding redundant `TEST` when flags are already exact for `cmpImm == 0`!
     let tgtId := resolveJumpTarget targets (jumpTargetPc (pc + 1) brOff)
@@ -884,7 +893,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         if flagsAlreadyExact then b
         else if is32 then emitX64Cmp32Imm b cond dst cmpImm
         else emitX64Cmp64Imm b cond dst cmpImm
-      emitBranchWithOptionalRefund b (some (jmpCondToX64 cond)) tgtId exitRefund target
+      conditional b cond tgtId exitRefund target
   | .callImm tgtPc =>
     if tgtPc.toNat ≥ ir.numSlots || ir.getSlot tgtPc.toNat == .empty then
       let (st, invTgt) := st.allocFaultStub pcU32 trapRefund .invalidCallTarget 0 faultKindUnsupported
@@ -1182,6 +1191,24 @@ private def emitCoveredEdge (ir : PackedIrProg) (plan : MachPlan) (st : EmitStat
       let b := emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cu)
       emitJmpRelaxFixup (emitJccRelaxFixup b .l ooc) body
 
+/-- A single window operation at the head needs no spill or replay
+    of independent trailing instructions. Fail closed for macros, whose
+    operands can describe more than one access. -/
+private def plainSuffix (ir : PackedIrProg) : Nat → Nat → Bool
+  | _, 0 => true
+  | pc, n+1 =>
+    match ir.getSlot pc with
+    | .nop .. | .alu64Reg .. | .alu64Imm .. | .alu32Reg .. | .alu32Imm ..
+    | .endian .. | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastFrameStoreImm .. =>
+      plainSuffix ir (pc+1) n
+    | _ => false
+
+private def singletonHead (ir : PackedIrProg) (start stop : Nat) : Bool :=
+  start+1 < stop && match ir.getSlot start with
+    | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. =>
+      plainSuffix ir (start+1) (stop-start-1)
+    | _ => false
+
 /-- Emit one `MachSlice` (with 1-branch `WindowGuardPlan` header when `guarded1` / `guarded2`,
     scheduling an out-of-line `ColdDeoptTask` on guard miss so the hot path stays straight-line!). -/
 def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
@@ -1195,22 +1222,26 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
   | .plain =>
     emitX64SliceBody ir plan st sPc ePc bMax cuBef false false false
   | .guarded1 g0 =>
-    let (sc0, sc1) := sliceClobbersWinRegs ir sPc ePc
-    let needSpill0 := g0.clobbersHostReg || (if g0.winSlot == 0 then sc0 else sc1)
+    let single := route.isNone && body.isNone && singletonHead ir sPc ePc
+    let stop := if single then sPc + 1 else ePc
+    let (sc0, sc1) := sliceClobbersWinRegs ir sPc stop
+    let needSpill0 := (!single && g0.clobbersHostReg) || (if g0.winSlot == 0 then sc0 else sc1)
     let w0Spill := if g0.winSlot == 0 then needSpill0 else false
     let w1Spill := if g0.winSlot == 1 then needSpill0 else false
     let (st, deoptTgt) := st.allocTarget
     let (st, rejoinTgt) := st.allocTarget
     let (st, external) := firstProbe st g0 needSpill0 deoptTgt
     let st := match body with | some id => st.markTargetHere id | none => st
-    let st := emitX64SliceBody ir plan st sPc ePc bMax cuBef w0Spill w1Spill false
+    let st := emitX64SliceBody ir plan st sPc stop bMax cuBef w0Spill w1Spill false
     let st := emitCoveredEdge ir plan st ePc route
     let st := st.markTargetHere rejoinTgt
-    st.pushColdDeopt {
+    let st := st.pushColdDeopt {
       targetId := deoptTgt, blockEndPc := blk.endPc, blockMaxCu := blk.blockMaxCu,
-      startPc := sl.startPc, endPc := sl.endPc, cuConsumedBefore := sl.cuConsumedBefore,
+      startPc := sl.startPc, endPc := stop.toUInt32, cuConsumedBefore := sl.cuConsumedBefore,
       rejoinTgt := rejoinTgt, external
     }
+    if single then emitX64SliceBody ir plan st stop ePc bMax (cuBef+1) false false false
+    else st
   | .guarded2 g0 g1 =>
     let (sc0, sc1) := sliceClobbersWinRegs ir sPc ePc
     let needSpill0 := g0.clobbersHostReg || (if g0.winSlot == 0 then sc0 else sc1)
@@ -1269,13 +1300,77 @@ def blockEndsUnconditional (ir : PackedIrProg) (blk : MachBlock) : Bool :=
   | .ja _ | .exit => true
   | _ => false
 
-/-- Emit one hot `MachBlock` (1 coalesced `SUB r15, blockMaxCu; JL .cold_ooc_i` at block entry). -/
-def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx : Nat)
-    (blk : MachBlock) (nextBlockStartPc? : Option Nat) (oocTgt? : Option UInt32)
-    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) : EmitState :=
+/-- The OOC descriptors expect a negative remainder. Use the ordinary
+    scalar debit both below the four-trip threshold and on a probe miss. -/
+private def debit (st : EmitState) (cost ooc : UInt32) : EmitState :=
+  st.withCb fun b => emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) .l ooc
+
+private def loopGuards (st : EmitState) (blk : MachBlock) (kind : SliceKind)
+    (ooc : UInt32) : EmitState :=
+  if !LoopSuperblock.guarded kind then st else
+  let (st, miss) := st.allocTarget
+  let (st, rejoin) := st.allocTarget
+  let (st, external) := match kind with
+    | .plain => (st, none)
+    | .guarded1 a => firstProbe st a false miss
+    | .guarded2 a b =>
+      let (st, ext) := firstProbe st a false miss
+      (emitProbeSite st b false miss, ext)
+  st.pushColdDeopt {
+    targetId := miss, blockEndPc := blk.endPc, blockMaxCu := blk.blockMaxCu,
+    startPc := blk.startPc, endPc := blk.slices[0]!.endPc, cuConsumedBefore := 0,
+    rejoinTgt := rejoin, external, loopOoc := some ooc
+  }
+
+/-- Shared by the four hot copies and the scalar remainder. Retain the
+    existing ALU/flags lowering even for an inverted fused latch. -/
+private def emitIteration (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) :
+    EmitState :=
+  let cost := blk.blockMaxCu.toNat
+  let st := emitX64SliceBody ir plan st blk.startPc.toNat tail.pc cost 0 false false false
+  let op := ir.getSlot tail.pc
+  emitX64Op ir plan st tail.pc op cost (cost - op.maxCu) false false false redirect
+
+/-- Only the canonical label is a PC-table target. Checked back edges
+    re-enter before the debit. A plain successor with a back edge is copied
+    privately so indirect and side entries cannot inherit a stale pointer. -/
+private def emitLoop (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (blk : MachBlock) (kind : SliceKind) (loop : LoopSuperblock.Plan)
+    (ooc : UInt32) (child : Option (MachBlock × UInt32)) : EmitState :=
+  let st := loopGuards st blk kind ooc
+  let (st, back) := st.allocTarget
+  let st := st.markTargetHere back
+  let cost := blk.blockMaxCu
+  if let some tail := loop.second then
+    let st := emitIteration ir plan (debit st cost ooc) blk loop.first none
+    match child with
+    | none => st
+    | some (c, cold) =>
+      let st := emitIteration ir plan (debit st c.blockMaxCu cold) c tail (some (back, false))
+      let exitId := resolveJumpTarget st.targets c.endPc.toNat
+      st.withCb fun b => emitJmpRelaxFixup b exitId
+  else if !loop.unroll then
+    emitIteration ir plan (debit st cost ooc) blk loop.first (some (back, false))
+  else
+    let (st, scalar) := st.allocTarget
+    let (st, finish) := st.allocTarget
+    let st := st.withCb fun b =>
+      let b := emitAlu64ri32 b .cmp x64Cu (Int32.ofUInt32 (LoopSuperblock.threshold cost))
+      emitJccRelaxFixup b .l scalar
+    let st := LoopSuperblock.copies.foldl (fun s inverted =>
+      let s := s.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)
+      let dest := if inverted then finish else back
+      emitIteration ir plan s blk loop.first (some (dest, inverted))) st
+    let st := st.withCb fun b => emitJmpRelaxFixup b finish
+    let st := debit (st.markTargetHere scalar) cost ooc
+    let st := emitIteration ir plan st blk loop.first (some (scalar, false))
+    st.markTargetHere finish
+
+private def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (blk : MachBlock) (oocTgt? : Option UInt32) (kind : SliceKind)
+    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) : EmitState :=
   let startPc := blk.startPc.toNat
-  let st := st.markTargetHere blk.startPc
-  let st := st.withCb fun b => b.markPc startPc
   -- Coalesced block-entry CU check: 1 `SUB` + 1 `JL` per basic block!
   let st :=
     if blk.blockMaxCu.toNat > 0 then
@@ -1294,8 +1389,26 @@ def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx 
       blk.slices.foldl (fun acc sl =>
         if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route
         else emitX64Slice ir plan acc blk sl) st
+  st
+
+/-- Emit one hot `MachBlock` (1 coalesced `SUB r15, blockMaxCu; JL .cold_ooc_i` at block entry). -/
+def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx : Nat)
+    (blk : MachBlock) (nextBlockStartPc? : Option Nat) (oocTgt? : Option UInt32)
+    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (childOoc : UInt32 := 0xffffffff) : EmitState :=
+  let startPc := blk.startPc.toNat
+  let st := st.markTargetHere blk.startPc
+  let st := st.withCb fun b => b.markPc startPc
+  let ordinary (_ : Unit) := emitOrdinaryBlock ir plan st blk oocTgt? kind body route
+  let st :=
+    if body.isSome || route.isSome then ordinary ()
+    else if let some ooc := oocTgt? then
+      let child := if childOoc == 0xffffffff then none else plan.blocks[blkIdx+1]?
+      match LoopSuperblock.select? ir blk kind child with
+      | some loop => emitLoop ir plan st blk kind loop ooc (child.map (·, childOoc))
+      | none => ordinary ()
+    else ordinary ()
   -- Fallthrough handling: if next block in layout isn't `blk.endPc` and block didn't end with `ja`/`exit`, emit `JMP`.
-  let _ := blkIdx
   let endPc := blk.endPc.toNat
   if nextBlockStartPc? == some endPc || blockEndsUnconditional ir blk then st
   else
@@ -1683,7 +1796,8 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
         let (s', dest) := s.allocTarget
         s := s'
         route := some (dest, plan.blocks[i+1]!.blockMaxCu, blockOocMap[i+1]!)
-      s := emitX64Block ir plan s i blk nextStart? oocTgt? edge.kind body route
+      let childOoc := if i+1 < blockOocMap.size then blockOocMap[i+1]! else 0xffffffff
+      s := emitX64Block ir plan s i blk nextStart? oocTgt? edge.kind body route childOoc
       body := route.map Prod.fst
     return s
   let hotEnd := st.cb.bytes.size.toUInt32
@@ -1692,10 +1806,20 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
     let mut s := st
     let tasks := s.coldDeopts
     for t in tasks do
+      if t.loopOoc.isSome then
+        -- A cold replay has no pointer certificate. Its original latch
+        -- branches to the public header or the canonical successor.
+        s := s.markTargetHere t.rejoinTgt
+        let pc := t.endPc.toNat
+        let op := ir.getSlot pc
+        s := emitX64Op ir plan s pc op op.maxCu 0 false false
+        let dest := resolveJumpTarget targets t.blockEndPc.toNat
+        s := s.withCb fun b => emitJmpRelaxFixup b dest
       if let some (miss, after, helper) := t.external then
         s := s.markTargetHere miss
         s := s.withCb fun b => emitJccRelaxFixup (emitCallFixup b helper) .ne after
       s := s.markTargetHere t.targetId
+      if let some ooc := t.loopOoc then s := debit s t.blockMaxCu ooc
       let sp := t.startPc.toNat
       let ep := t.endPc.toNat
       let stop := linearDeoptEnd ir sp ep

@@ -5875,37 +5875,35 @@ theorem eliminateAndFuse_eq (p : PackedIrProg) :
 #trjitt_verify_axioms DceState.fuse_eq
 #trjitt_verify_axioms eliminateAndFuse_eq
 
-/-- A second sweep removes producers whose last consumer disappeared in the first. -/
+/-- Keep the local interval coloring. Dominator reindexing can split a live
+    run when a second base dies, and can widen a singleton across disjoint
+    input regions. The standalone hoisting pass remains available for clients
+    with different entry and mapping policies. -/
+def fullWindows := VerifiedPackedPass.compose optimizePackedQuick chainWindowPass
+
 private def fullSpec :=
-  VerifiedPackedPass.compose (VerifiedPackedPass.compose optimizePackedFused deadDefElimPass)
-    macroAndBranchFusionPass
+  VerifiedPackedPass.compose
+    (VerifiedPackedPass.compose (VerifiedPackedPass.compose fullWindows deadDefElimPass)
+      deadDefElimPass) macroAndBranchFusionPass
 
 private def runFull (p : PackedIrProg) : PackedIrProg := fullSpec.run p
 
 private def runFullShared (p : PackedIrProg) : PackedIrProg :=
-  if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32 then
-    if p.numSlots < 2 ^ 31 then eliminateAndFuse (runOptimizePackedFusedPreDce p h)
-    else fullSpec.run p
-  else fullSpec.run p
+  eliminateAndFuse (fullWindows.run p)
 
 @[csimp] private theorem runFull_eq_shared : runFull = runFullShared := by
   funext p
-  unfold runFull runFullShared
-  split
-  · rename_i h
-    split
-    · simp only [fullSpec, VerifiedPackedPass.compose, runOptimizePackedFused_eq_deadDef p h,
-        eliminateAndFuse_eq, macroAndBranchFusionPass, deadDefElimPass]
-    · rfl
-  · rfl
+  simp only [runFull, fullSpec, VerifiedPackedPass.compose, runFullShared, eliminateAndFuse_eq,
+    macroAndBranchFusionPass, deadDefElimPass]
 
 def optimizePackedFusedFull : VerifiedPackedPass packedSemantics.runFuel :=
   VerifiedPackedPass.compose DirectEntries.specialize { fullSpec with run := runFull }
 
 theorem optimizePackedFusedFull_numSlots_eq (p : PackedIrProg) :
     (optimizePackedFusedFull.run p).numSlots = p.numSlots := by
-  dsimp only [optimizePackedFusedFull, runFull, fullSpec, VerifiedPackedPass.compose]
-  rw [macroAndBranchFusionPass_numSlots_eq, deadDefElimPass_numSlots_eq, optimizePackedFused_numSlots_eq]
+  dsimp only [optimizePackedFusedFull, runFull, fullSpec, fullWindows, VerifiedPackedPass.compose]
+  rw [macroAndBranchFusionPass_numSlots_eq, deadDefElimPass_numSlots_eq,
+    deadDefElimPass_numSlots_eq, chainWindowPass_numSlots_eq, optimizePackedQuick_numSlots_eq]
   rfl
 
 #trjitt_verify_axioms runFull_eq_shared
@@ -6058,12 +6056,8 @@ private def witnessFullMacroProg : PackedIrProg :=
     .exit
   ] [0]
 
-private theorem witnessFullMacroOk :
-    witnessFullMacroProg.slots.size = 16 * witnessFullMacroProg.numSlots ∧ witnessFullMacroProg.numSlots < 2 ^ 32 := by
-  decide
-
 private def witnessFullMacroPreDce : PackedIrProg :=
-  runOptimizePackedFusedPreDce witnessFullMacroProg witnessFullMacroOk
+  fullWindows.run (DirectEntries.specialize.run witnessFullMacroProg)
 
 private def witnessFullMacroOpt : PackedIrProg :=
   optimizePackedFusedFull.run witnessFullMacroProg
@@ -6126,15 +6120,12 @@ theorem witness_fused_full_macro :
     witnessFullMacroOpt.getSlot 1 = .macroOp .leaImm64 2 2 2 0 1 0 0 16 0 := by
   have hrun : witnessFullMacroOpt =
       macroAndBranchFusionPass.run (deadDefElimPass.run (deadDefElimPass.run witnessFullMacroPreDce)) := by
-    change macroAndBranchFusionPass.run
-      (deadDefElimPass.run (optimizePackedFused.run witnessFullMacroProg)) = _
-    rw [runOptimizePackedFused_eq_deadDef witnessFullMacroProg witnessFullMacroOk]
     rfl
   have hfirst : deadDefElimPass.run witnessFullMacroPreDce = witnessFullMacroPreDce := by
     apply program_eq_of_slots (deadDef_structure witnessFullMacroPreDce).1
     unfold runDeadDefElim computeVerifiedLiveness
     dsimp only
-    have hsz := runOptimizePackedFusedPreDce_slots_eq witnessFullMacroProg witnessFullMacroOk
+    have hsz : witnessFullMacroPreDce.slots.size = 16 * witnessFullMacroPreDce.numSlots := by decide
     have hm : (scanProgFlags witnessFullMacroPreDce).hasMacroOp = false := by decide
     simp only [show witnessFullMacroPreDce.slots.size = 16 * witnessFullMacroPreDce.numSlots from hsz,
       hm, ↓reduceIte, Bool.false_eq_true]

@@ -1154,6 +1154,87 @@ theorem domWindowHoistPass_numSlots_eq (p : PackedIrProg) :
     (domWindowHoistPass.run p).numSlots = p.numSlots :=
   (rewriteDomWindows_rel p).hdr.numSlots_eq
 
+private structure LoadGroup where
+  pc : Nat
+  first : Reg × Int
+  second : Option (Reg × Int)
+  deriving Inhabited
+
+private def loadAt? (p : PackedIrProg) (pc : Nat) : Option (Reg × Int) :=
+  if pc < p.numSlots then
+    match p.getSlot pc with
+    | .fastWinLoad _ _ _ base off 0 => some (base, off.toInt)
+    | _ => none
+  else none
+
+private def fitsGroup (a b : Reg × Int) : Bool :=
+  a.1 == b.1 && a.2 ≤ b.2 && b.2 - a.2 ≤ 120
+
+private def recordLoad (d : DomWinPlan) (pc : Nat) (off : Int) (tag : UInt8) : DomWinPlan :=
+  let ids := d.siteSegs.push d.sitePcs.size.toUInt32
+  ⟨d.sitePcs.push pc.toUInt32, ids, d.segMinOff.push (Int32.ofInt off), ids, d.groupWs.push tag⟩
+
+private def recordGroup (d : DomWinPlan) (g : LoadGroup) (pc : Nat) : DomWinPlan :=
+  let d := recordLoad d pc g.first.2 1
+  match g.second with
+  | some (_,off) => recordLoad d (pc+1) off 2
+  | none => d
+
+/-- The fallthrough emitter can reuse one or two live load windows. Align
+    only consecutive load/compare groups with matching bases, increasing
+    offsets and a combined span of at most 128 bytes. In particular, leave
+    local interval coloring intact around stores and pointer updates. -/
+private def chainPlan (p : PackedIrProg) : DomWinPlan :=
+  let init : DomWinPlan := ⟨#[], #[], #[], #[], ByteArray.empty⟩
+  let (plan, _, _, _) := forRange p.numSlots (init, 0, (none : Option LoadGroup), false) fun pc (d, next, group, linked) =>
+    let skip := (d, next, group, linked)
+    if pc < next then skip else
+    match loadAt? p pc with
+    | none => skip
+    | some a =>
+      let b := (loadAt? p (pc+1)).filter (fun x => x.1 != a.1)
+      let endPc := pc + (if b.isSome then 2 else 1)
+      if endPc ≥ p.numSlots then skip else
+      let tail := p.getSlot endPc
+      let branch := match tail with
+        | .jcc64Reg .. | .jcc64Imm .. | .jcc32Reg .. | .jcc32Imm .. => true
+        | _ => false
+      if !branch && tail != .exit then skip else
+      let fresh := (d, endPc+1, if branch then some (LoadGroup.mk pc a b) else none, false)
+      match group with
+      | none => fresh
+      | some g =>
+        let same := match g.second, b with
+          | some x, some y => fitsGroup x y
+          | none, none => true
+          | _, _ => false
+        if pc == next && fitsGroup g.first a && same then
+          let d := if linked then d else recordGroup d g g.pc
+          (recordGroup d g pc, endPc+1, if branch then some g else none, true)
+        else fresh
+  plan
+
+private def chainAcc (p : PackedIrProg) : WinReindexAcc p :=
+  let init : WinReindexAcc p := ⟨p, WinReindexRel.refl p⟩
+  if h : p.slots.size = 16 * p.numSlots then
+    let plan := chainPlan p
+    applyDomWinSitesLoop p h plan plan.sitePcs.size 0 init
+  else init
+
+def chainWindowPass : VerifiedPackedPass packedSemantics.runFuel where
+  name := "chainWindows"
+  run p := (chainAcc p).prog
+  entryPc_eq p := (chainAcc p).rel.hdr.entryPc_eq
+  wf p := (chainAcc p).rel.wf
+  sound p sys _ fuel vm _ := winReindexRel_sound (chainAcc p).rel sys fuel vm
+
+theorem chainWindowPass_numSlots_eq (p : PackedIrProg) :
+    (chainWindowPass.run p).numSlots = p.numSlots :=
+  (chainAcc p).rel.hdr.numSlots_eq
+
+#trjitt_verify_axioms chainWindowPass
+#trjitt_verify_axioms chainWindowPass_numSlots_eq
+
 /-- Composed verified core pipeline with RPO dominator window hoisting (`optimizePackedCore >>> domWindowHoistPass`). -/
 def optimizePackedCoreHoisted : VerifiedPackedPass packedSemantics.runFuel :=
   VerifiedPackedPass.compose optimizePackedCore domWindowHoistPass

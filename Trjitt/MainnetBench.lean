@@ -417,10 +417,9 @@ private def benchStages (name : String) (elf : ByteArray) : IO Unit := do
     (fun _ => FastFrontend.verifyAndLiftPacked l.version {} l.text l.entryPc)
     fun r => match r with | .ok p => p.slots.size | .error _ => 0
   let .ok p := result | throw <| IO.userError s!"{name} verification failed"
-  let .isTrue h := (inferInstance : Decidable (p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32)) |
-    throw <| IO.userError s!"{name} invalid slot count"
   let force := fun (q : PackedIrProg) => q.slots.size
-  let (pre, forwardWin) ← timed (fun _ => FusedPipeline.runOptimizePackedFusedPreDce p h) force
+  let (pre, forwardWin) ← timed
+    (fun _ => FusedPipeline.fullWindows.run (DirectEntries.specialize.run p)) force
   let (first, dce1) ← timed (fun _ => (FusedPipeline.DceState.start pre).sweep) (·.prog.slots.size)
   let nops1 := (collectPackedIrStats first.prog).nopEliminations
   let (dead, dce2) ← timed (fun _ => first.sweep) (·.prog.slots.size)

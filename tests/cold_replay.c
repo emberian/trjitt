@@ -14,8 +14,8 @@ _Static_assert(sizeof(Insn) == 8, "unexpected sBPF instruction size");
 
 static unsigned checks;
 
-static void compare(const char *name, const Insn *code, size_t bytes, unsigned depth,
-                    unsigned len, uint64_t arg) {
+static void compare_through(const char *name, const Insn *code, size_t bytes, unsigned depth,
+                            unsigned len, uint64_t arg, int limit) {
     TrjittHostProgram *prog[2];
     for (unsigned i = 0; i < 2; i++) {
         TrjittHostConfig cfg = {.max_call_depth = depth, .stack_frame_size = 4096,
@@ -29,7 +29,7 @@ static void compare(const char *name, const Insn *code, size_t bytes, unsigned d
     }
     int slots = (int)(bytes / 8);
     int first = slots > 65535 ? slots - 6 : 0;
-    for (int cu = first; cu <= slots + 3; cu++) {
+    for (int cu = first; cu <= limit; cu++) {
         uint64_t mem[2][5] = {{7, 19, 31, 47, 53}, {7, 19, 31, 47, 53}};
         uint8_t stack[2][3 * 4096] = {{0}};
         TrjittNativeCtx state[2] = {0};
@@ -66,10 +66,45 @@ static void compare(const char *name, const Insn *code, size_t bytes, unsigned d
     for (unsigned i = 0; i < 2; i++) trjitt_host_free(prog[i]);
 }
 
+static void compare(const char *name, const Insn *code, size_t bytes, unsigned depth,
+                    unsigned len, uint64_t arg) {
+    compare_through(name, code, bytes, depth, len, arg, (int)(bytes / 8) + 3);
+}
+
 #define EXIT_INSN {0x95, 0, 0, 0}
 #define CHECK(name, depth, len, arg) compare(#name, name, sizeof(name), depth, len, arg)
 
+static void loops(void) {
+    const Insn count[] = {
+        {0x07, 0, 0, 1}, {0xad, 0x20, -2, 0}, EXIT_INSN
+    };
+    const Insn write[] = {
+        {0x79, 0x10, 0, 0}, {0x07, 0, 0, 1}, {0x7b, 0x01, 0, 0},
+        {0x07, 2, 0, -1}, {0x55, 2, -5, 0}, EXIT_INSN
+    };
+    /* An exit from the guarded header and a separate backward branch.
+     * The canonical successor still needs its own debit. */
+    const Insn two[] = {
+        {0x79, 0x10, 0, 0}, {0x15, 2, 2, 3}, {0x07, 2, 0, -1},
+        {0x55, 2, -4, 0}, EXIT_INSN
+    };
+    /* Changing the base must invalidate the first word's translation. */
+    const Insn advance[] = {
+        {0x79, 0x10, 0, 0}, {0x07, 1, 0, 8}, {0x07, 2, 0, -1},
+        {0x55, 2, -4, 0}, EXIT_INSN
+    };
+    for (unsigned trips = 1; trips <= 9; ++trips) {
+        /* Give even one-trip exits enough CU to select the batch. */
+        compare_through("count", count, sizeof count, 3, 8, trips, 21);
+        compare_through("write", write, sizeof write, 3, 8, trips, 48);
+    }
+    compare_through("fault", write, sizeof write, 3, 7, 9, 23);
+    compare_through("two", two, sizeof two, 3, 8, 9, 38);
+    compare_through("advance", advance, sizeof advance, 3, 32, 6, 28);
+}
+
 int main(void) {
+    loops();
     /* A definition before the slice can disappear after propagation. The
      * original r4 is zero, so using it to replay the load would be wrong. */
     const Insn windows[] = {

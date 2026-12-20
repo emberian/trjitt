@@ -1,0 +1,40 @@
+#version 460
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer Input { uint data[]; };
+layout(binding=1,std430) buffer Versions { uint version[]; };
+layout(binding=2,std430) buffer Results { uint result[]; };
+layout(push_constant) uniform Args { uint first; };
+shared uint lanes[256];
+void main() {
+    uint offset = data[first+gl_WorkGroupID.x];
+    uint idx = data[offset++];
+    uint cu = data[offset++];
+    uint keys = data[offset++];
+    uint cpis = data[offset++];
+    uint ok = data[offset++];
+    uint tid = gl_LocalInvocationID.x;
+    uint x = idx*65537u+tid+ok;
+    for(uint j=tid;j<8*keys;j+=256u) {
+        uint lock=offset+17*(j/8);
+        uint v=version[8*(data[lock]>>1)+j%8];
+        if(v!=data[lock+1+j%8]) atomicOr(result[idx*2+1],1u);
+        x ^= v+j;
+    }
+    for(uint j=tid;j<cpis;j+=256u) x ^= data[offset+17*keys+j];
+    // Synthetic integer work. Exactly one step per metered unit across the group.
+    for(uint j=tid;j<cu;j+=256u) x = (x^(x>>13))*1664525u+j;
+    lanes[tid]=x;
+    barrier();
+    for(uint step=128;step>0;step>>=1) {
+        if(tid<step) lanes[tid]^=lanes[tid+step];
+        barrier();
+    }
+    if(tid==0) {
+        result[idx*2]=lanes[0];
+        for(uint j=0;j<keys;j++) {
+            uint lock=offset+17*j;
+            uint key=data[lock];
+            if((key&1u)!=0) for(uint k=0;k<8;k++) version[8*(key>>1)+k]=data[lock+9+k];
+        }
+    }
+}

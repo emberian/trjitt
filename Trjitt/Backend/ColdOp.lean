@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.Ir.PackedIr
@@ -317,6 +318,33 @@ def encodeColdMidInsn (ver : Version) (numSlots : Nat) (isEmptySlot : Nat → Bo
 
 /-! ## 3. Exact Eligibility Checks & Pool Appenders for OOC Blocks and Deopt Slices -/
 
+/-- The fusion pass replaces the head and leaves the optimized tails intact.
+    Recover the first one-CU operation using the operands *after* copy propagation.
+    Reading the original text here can read a register whose definition was eliminated.
+    The shift following a 32-bit rotate's initial move discards the high half.
+    Variable-cost diamonds keep their native refund and continuation logic. -/
+private def coldMacroHead (ir : PackedIrProg) (pc : Nat) (kind : MacroKind)
+    (span dst src idx : UInt8) (a b : UInt32) : Option Insn :=
+  match kind, span with
+  | .leaImm64, 2 | .zextShift64, 3 | .sextShift64, 3 | .ubfx64, 3 =>
+    some (.alu64Reg .mov dst src)
+  | .zextShift64, 2 | .sextShift64, 2 =>
+    some (.alu64Imm .lsh dst (Int32.ofUInt32 (64 - a)))
+  | .ubfx64, 2 => some (.alu64Imm .rsh dst (Int32.ofUInt32 a))
+  | .shiftAdd64, 2 => some (.alu64Imm .lsh idx (Int32.ofUInt32 a))
+  | .shiftAdd64, 3 | .rot64Imm, 4 | .rot64Imm, 5 | .rot32Imm, 4 | .rot32Imm, 5 =>
+    match ir.getSlot (pc + 1) with
+    | .alu64Imm _ tmp _ | .alu32Imm _ tmp _ =>
+      some (.alu64Reg .mov tmp (if kind == .shiftAdd64 then idx else src))
+    | _ => none
+  | .constUdiv64, 1 =>
+    if ((a &&& 2) != 0) == ir.version.enablePqr then
+      some (.alu64Imm (if a &&& 1 == 1 then .mod else .div) dst (Int32.ofUInt32 b))
+    else none
+  | .constUdiv32, 1 =>
+    some (.alu32Imm (if a &&& 1 == 1 then .mod else .div) dst (Int32.ofUInt32 b))
+  | _, _ => none
+
 /-- Encode one straight-line optimized `IrOpView` at `ir.getSlot pc` into `(slotStride, coldWords?)`
     for `coldOoc` (`allowPair := false`, strictly 1-CU ops) and `coldDeopt` (`allowPair := true`,
     un-windowing `.fastWin*`, `.fastFrame*`, `.frameBump`, `.checkedWindow`, `.nop 1`, and 2-slot
@@ -359,34 +387,55 @@ def decodeColdIrSlot (ir : PackedIrProg) (pc : Nat) (allowPair : Bool) :
     | .fastWinStoreImm _ w base origOff _ imm =>
       let o16 := Int16.ofInt origOff.toInt
       .ok (stride, if o16.toInt == origOff.toInt then encodeColdInsn ir.version (.stImm w base o16 imm) else none)
-    | .macroOp .winLoadPair64 2 _ _ _ r1 r2 _ _ _ =>
-      if !allowPair then .ok (stride, none)
-      else
-        match ir.getSlot (pc + 1) with
+    | .fusedCmpBranch is32 isImm aop _ dst src _ imm _ =>
+      let alu := if is32 then
+          (if isImm then Insn.alu32Imm aop dst imm else .alu32Reg aop dst src)
+        else (if isImm then .alu64Imm aop dst imm else .alu64Reg aop dst src)
+      .ok (1, encodeColdInsn ir.version alu)
+    | .macroOp .winLoadPair64 2 2 2 _ r1 r2 _ _ _ =>
+      match ir.getSlot (pc + 1) with
         | .fastWinLoad _ .b8 _ base origOff2 _ =>
           let o1 := origOff2.toInt - 8
           let o2 := origOff2.toInt
           let s1 := Int16.ofInt o1
           let s2 := Int16.ofInt o2
           if s1.toInt == o1 && s2.toInt == o2 then
-            .ok (stride, some (packColdWord (coldOpcLdx8 ||| coldFlagReg) r1 base s1 0,
-                               some (packColdWord (coldOpcLdx8 ||| coldFlagReg) r2 base s2 0)))
+            let first := packColdWord (coldOpcLdx8 ||| coldFlagReg) r1 base s1 0
+            if allowPair then
+              .ok (stride, some (first, some (packColdWord (coldOpcLdx8 ||| coldFlagReg) r2 base s2 0)))
+            else .ok (1, some (first, none))
           else .ok (stride, none)
         | _ => .ok (stride, none)
-    | .macroOp .winStorePair64 2 _ _ _ r1 r2 _ _ _ =>
-      if !allowPair then .ok (stride, none)
-      else
-        match ir.getSlot (pc + 1) with
+    | .macroOp .winStorePair64 2 2 2 _ r1 r2 _ _ _ =>
+      match ir.getSlot (pc + 1) with
         | .fastWinStoreReg _ .b8 base _ origOff2 _ =>
           let o1 := origOff2.toInt - 8
           let o2 := origOff2.toInt
           let s1 := Int16.ofInt o1
           let s2 := Int16.ofInt o2
           if s1.toInt == o1 && s2.toInt == o2 then
-            .ok (stride, some (packColdWord (coldOpcSt8 ||| coldFlagReg) base r1 s1 0,
-                               some (packColdWord (coldOpcSt8 ||| coldFlagReg) base r2 s2 0)))
+            let first := packColdWord (coldOpcSt8 ||| coldFlagReg) base r1 s1 0
+            if allowPair then
+              .ok (stride, some (first, some (packColdWord (coldOpcSt8 ||| coldFlagReg) base r2 s2 0)))
+            else .ok (1, some (first, none))
           else .ok (stride, none)
         | _ => .ok (stride, none)
+    | .macroOp .pubkeyEqBranch 16 0 0 .. =>
+      -- Slot 2 XORs the first load, slot 3 loads from the same base at +8.
+      -- The terminal branch at slot 15 cannot execute on a linear OOC run.
+      match ir.getSlot (pc + 2), ir.getSlot (pc + 3) with
+      | .alu64Reg .xor dst _, .fastWinLoad _ .b8 _ base off _ =>
+        let first := Int16.ofInt (off.toInt - 8)
+        if first.toInt == off.toInt - 8 then
+          .ok (1, encodeColdInsn ir.version (.ldx .b8 dst base first))
+        else .ok (stride, none)
+      | _, _ => .ok (stride, none)
+    | .macroOp kind span ct ca dst src idx _ a b =>
+      if span == ct && span == ca && pc + stride ≤ ir.numSlots then
+        match coldMacroHead ir pc kind span dst src idx a b with
+        | some insn => .ok (1, encodeColdInsn ir.version insn)
+        | none => .ok (stride, none)
+      else .ok (stride, none)
     | _ => .ok (stride, none)
 
 /-- Check whether `ir.slots` in `[startPc, endPc)` form a linear block of `blockMaxCu` 1-CU ops
@@ -542,7 +591,123 @@ def encodeAllColdMidBlocks (pool0 : ByteArray) (ir : PackedIrProg) (callxTable :
   let (poolFin, offsFin) := loop 0 (nTbl + 1) pool1 offs0
   (poolFin, emptyOff, offsFin)
 
-/-! ## 4. Alignment & Size Invariants (`#trjitt_verify_axioms`-Gated) -/
+/-! ## 4. Shared native representation
+
+The PC table doubles as the raw mid-block instruction stream. A cold entry
+indexes one canonical instruction.
+OOC and deopt use short indices into the same dictionary, with a full-width
+escape. This permits different operands for the same PC after optimization.
+LDDW is one token and one CU, with its literal adjacent to its dictionary word. -/
+
+structure ColdPool where
+  words : ByteArray
+  refs : ByteArray
+  index : Std.HashMap UInt64 UInt32
+  wide : Std.HashMap (UInt64 × UInt64) UInt32
+  deriving Inhabited
+
+namespace ColdPool
+
+def init (slots : Nat) : ColdPool :=
+  ⟨pushU64LE (ByteArray.emptyWithCapacity (2 * slots + 8)) 0,
+   ByteArray.emptyWithCapacity (3 * slots), .emptyWithCapacity (slots / 8), {}⟩
+
+def intern (pool : ColdPool) (w : UInt64) (lit : Option UInt64) : ColdPool × UInt32 :=
+  match pool with
+  | ⟨words, refs, index, wide⟩ =>
+    let off := (words.size / 8).toUInt32
+    match lit with
+    | none =>
+      match index[w]? with
+      | some i => (⟨words, refs, index, wide⟩, i)
+      | none => (⟨pushU64LE words w, refs, index.insert w off, wide⟩, off)
+    | some v =>
+      match wide[(w,v)]? with
+      | some i => (⟨words, refs, index, wide⟩, i)
+      | none => (⟨pushU64LE (pushU64LE words w) v, refs, index, wide.insert (w,v) off⟩, off)
+
+def pushIndex (b : ByteArray) (i : UInt32) : ByteArray :=
+  if i < 65535 then (b.push i.toUInt8).push (i >>> 8).toUInt8
+  else (((((b.push 255).push 255).push i.toUInt8).push (i >>> 8).toUInt8).push
+    (i >>> 16).toUInt8).push (i >>> 24).toUInt8
+
+@[inline] def pushRef (pool : ColdPool) (i : UInt32) : ColdPool :=
+  match pool with
+  | ⟨words, refs, index, wide⟩ => ⟨words, pushIndex refs i, index, wide⟩
+
+/-- One eligibility and emission walk. Each accepted iteration costs one CU.
+    An OOC entry cannot execute its final instruction, even when it is a branch.
+    On rejection the caller emits native code and no descriptor points at the prefix. -/
+def appendRun (pool : ColdPool) (ir : PackedIrProg) (startPc endPc maxCu : Nat) :
+    ColdPool × Bool :=
+  let rec go (p : ColdPool) (pc count fuel : Nat) : ColdPool × Bool :=
+    match fuel with
+    | 0 => (p, false)
+    | fuel' + 1 =>
+      if pc ≥ endPc then
+        if pc == endPc && maxCu == 0 then (p.pushRef 0, true) else (p, false)
+      else
+        match decodeColdIrSlot ir pc false with
+        | .error _ => (p, false)
+        | .ok (stride, pair) =>
+          let next := pc + stride
+          if maxCu != 0 && next == endPc then
+            if count + 1 == maxCu && (ir.getSlot pc).maxCu == 1 then (p.pushRef 0, true)
+            else (p, false)
+          else
+            match pair with
+            | none => (p, false)
+            | some (w, lit) =>
+              let (p, i) := p.intern w lit
+              go (p.pushRef i) next (count + 1) fuel'
+  go pool startPc 0 (endPc - startPc + 1)
+
+/-- Pass the cursor as a scalar argument before consuming the pool.
+    Otherwise sinking the size read past appendRun retains the old byte
+    array and forces a full copy at the start of every run. -/
+@[noinline] private def appendFrom (pool : ColdPool) (ir : PackedIrProg)
+    (sp ep cost : Nat) (off : UInt32) : ColdPool × UInt32 × Bool :=
+  let (out, ok) := pool.appendRun ir sp ep cost
+  (out, off, ok)
+
+@[inline] def appendAt (pool : ColdPool) (ir : PackedIrProg) (sp ep cost : Nat) :
+    ColdPool × UInt32 × Bool :=
+  appendFrom pool ir sp ep cost pool.refs.size.toUInt32
+
+/-- Only an indirect entry may read pre-optimization text. Invalid entries
+    (including the second half of LDDW) share a single trap instruction. -/
+def addMidEntries (pool : ColdPool) (ir : PackedIrProg) (table : Array CallxEntryKind) :
+    ColdPool × UInt32 × Array UInt32 :=
+  let (p, empty) := pool.intern (packColdWord coldOpcEmpty 0 0 0 0) none
+  let isEmpty (pc : Nat) := pc < ir.numSlots && ir.getSlot pc == .empty
+  let rec go (pc fuel : Nat) (p : ColdPool) (offs : Array UInt32) : ColdPool × Array UInt32 :=
+    match fuel with
+    | 0 => (p, offs)
+    | fuel' + 1 =>
+      if pc ≥ table.size then (p, offs)
+      else
+        match table[pc]! with
+        | .coldMidBlock .. =>
+          match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
+          | .error _ => go (pc + 1) fuel' p (offs.push empty)
+          | .ok insn =>
+            let (w, lit) := encodeColdMidInsn ir.version ir.numSlots isEmpty insn
+            let (p, i) := p.intern w lit
+            go (pc + 1) fuel' p (offs.push i)
+        | _ => go (pc + 1) fuel' p (offs.push empty)
+  let (p', offs) := go 0 table.size p (Array.emptyWithCapacity table.size)
+  (p', empty, offs)
+
+theorem intern_aligned (p : ColdPool) (w : UInt64) (lit : Option UInt64)
+    (h : p.words.size % 8 = 0) : (p.intern w lit).1.words.size % 8 = 0 := by
+  cases p
+  cases lit <;> simp only [intern] <;> split <;> simp_all
+
+end ColdPool
+
+#trjitt_verify_axioms ColdPool.intern_aligned
+
+/-! ## 5. Alignment & Size Invariants (`#trjitt_verify_axioms`-Gated) -/
 
 theorem appendColdOocPool_size_mod8 (pool : ByteArray) (ir : PackedIrProg) (startPc endPc : Nat)
     (h8 : pool.size % 8 = 0) :

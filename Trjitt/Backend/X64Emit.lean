@@ -75,16 +75,16 @@ structure FixedTargets where
   faultShared       : UInt32
   faultTable        : UInt32
   oocPureShared     : UInt32
-  oocPureTable      : UInt32
+  oocPureWide      : UInt32
   pcTable           : UInt32
   syscallTramp      : UInt32
   overrunStub         : UInt32
   winExtLoad          : UInt32 := 0
   winExtStore         : UInt32 := 0
   coldOocStepShared   : UInt32 := 0
-  oocStepTable        : UInt32 := 0
+  oocStepWide        : UInt32 := 0
   coldDeoptStepShared : UInt32 := 0
-  deoptStepTable      : UInt32 := 0
+  directDepthFault    : UInt32 := 0
   coldStepCore        : UInt32 := 0
   coldRawPool         : UInt32 := 0
   refreshWinTables    : UInt32 := 0
@@ -100,27 +100,21 @@ def mkFixedTargets (numSlots : Nat) : FixedTargets where
   faultShared         := (numSlots + 3).toUInt32
   faultTable          := (numSlots + 4).toUInt32
   oocPureShared       := (numSlots + 5).toUInt32
-  oocPureTable        := (numSlots + 6).toUInt32
+  oocPureWide        := (numSlots + 6).toUInt32
   pcTable             := (numSlots + 7).toUInt32
   syscallTramp        := (numSlots + 8).toUInt32
   overrunStub         := (numSlots + 9).toUInt32
   winExtLoad          := (numSlots + 10).toUInt32
   winExtStore         := (numSlots + 11).toUInt32
   coldOocStepShared   := (numSlots + 12).toUInt32
-  oocStepTable        := (numSlots + 13).toUInt32
+  oocStepWide        := (numSlots + 13).toUInt32
   coldDeoptStepShared := (numSlots + 14).toUInt32
-  deoptStepTable      := (numSlots + 15).toUInt32
+  directDepthFault    := (numSlots + 15).toUInt32
   coldStepCore        := (numSlots + 16).toUInt32
   coldRawPool         := (numSlots + 17).toUInt32
   refreshWinTables    := (numSlots + 18).toUInt32
   coldMidShared       := (numSlots + 19).toUInt32
   coldOocBase         := (numSlots + 20).toUInt32
-
-/-- Compact 8-byte pure-OOC block entry (`startPc : UInt32`, `blockMaxCu : UInt32`). -/
-structure PureOocEntry where
-  startPc    : UInt32
-  blockMaxCu : UInt32
-  deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Deferred cold slice deopt task emitted out-of-line after hot blocks. -/
 structure ColdDeoptTask where
@@ -146,16 +140,12 @@ structure ExitStubTask where
   cuRefund : UInt32
   deriving Inhabited
 
-/-- Deferred out-of-line `ext_regions` window-guard miss stub (keeps hot block at `~49 B`!). -/
-structure WinExtMissTask where
-  targetId  : UInt32
-  rejoinTgt : UInt32
-  deoptTgt  : UInt32
-  winSlot   : UInt8
-  writable  : Bool
-  span      : UInt32
-  needSpill : Bool
-  deriving Inhabited
+/-- Each distinct guard and direct callee gets one shared body. The call
+    site supplies the effective address or fault PC and the return address. -/
+inductive SharedStub where
+  | window (slot : UInt8) (write : Bool) (span : UInt32)
+  | direct (callee : UInt32)
+  deriving BEq, Hashable, Inhabited
 
 /-- Mutable linear-pass emission state (`RC=1` in-place arrays, zero `String`s). -/
 structure EmitState where
@@ -165,12 +155,9 @@ structure EmitState where
   faultDescs    : Array FaultDesc
   faultStubs    : Array FaultStubTask
   exitStubs     : Array ExitStubTask
-  pureOocDescs   : Array PureOocEntry
   coldDeopts     : Array ColdDeoptTask
-  winExtMisses   : Array WinExtMissTask := #[]
-  oocStepDescs   : Array (UInt32 × UInt32 × UInt32) := #[]
-  deoptStepDescs : Array (UInt32 × UInt32 × UInt32) := #[]
-  coldRawPool    : ByteArray := ByteArray.empty
+  sharedStubs    : Std.HashMap SharedStub UInt32 := {}
+  coldRawPool    : ColdPool := ColdPool.init 0
   hasWinExtLoad  : Bool := false
   hasWinExtStore : Bool := false
   deriving Inhabited
@@ -180,14 +167,14 @@ namespace EmitState
 @[inline] def setTargetOff (st : EmitState) (tid : UInt32) (off : Nat) : EmitState :=
   let idx := tid.toNat
   match st with
-  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
+  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
     if idx < targetOffs.size then
-      ⟨cb, targets, targetOffs.set! idx off.toUInt32, faultDescs, faultStubs, exitStubs, pureOocDescs,
-       coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩
+      ⟨cb, targets, targetOffs.set! idx off.toUInt32, faultDescs, faultStubs, exitStubs,
+       coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩
     else
-      ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-       coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩
+      ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+       coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩
 
 @[inline] def markTargetHere (st : EmitState) (tid : UInt32) : EmitState :=
   let off := st.cb.bytes.size
@@ -195,11 +182,11 @@ namespace EmitState
 
 @[inline] def allocTarget (st : EmitState) : EmitState × UInt32 :=
   match st with
-  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
+  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
     let tid := targetOffs.size.toUInt32
-    (⟨cb, targets, targetOffs.push 0, faultDescs, faultStubs, exitStubs, pureOocDescs,
-      coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, tid)
+    (⟨cb, targets, targetOffs.push 0, faultDescs, faultStubs, exitStubs,
+      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, tid)
 
 @[inline] def allocFaultStub (st : EmitState) (haltPc : UInt32) (cuRefund : Nat)
     (exitCode : ExitCode) (faultLen : UInt8 := 0) (faultKind : UInt8 := 0) : EmitState × UInt32 :=
@@ -211,44 +198,56 @@ namespace EmitState
     auxInfo  := aux
   }
   match st with
-  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
+  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
     let tid := targetOffs.size.toUInt32
     let fIdx := faultDescs.size.toUInt32
     (⟨cb, targets, targetOffs.push 0, faultDescs.push desc,
-      faultStubs.push { targetId := tid, faultIdx := fIdx }, exitStubs, pureOocDescs,
-      coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, tid)
+      faultStubs.push { targetId := tid, faultIdx := fIdx }, exitStubs,
+      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, tid)
 
 @[inline] def allocExitStub (st : EmitState) (haltPc : UInt32) (cuRefund : Nat) : EmitState × UInt32 :=
   match st with
-  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
+  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
     let tid := targetOffs.size.toUInt32
     (⟨cb, targets, targetOffs.push 0, faultDescs, faultStubs,
-      exitStubs.push { targetId := tid, haltPc := haltPc, cuRefund := cuRefund.toUInt32 }, pureOocDescs,
-      coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, tid)
+      exitStubs.push { targetId := tid, haltPc := haltPc, cuRefund := cuRefund.toUInt32 },
+      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, tid)
 
 @[inline] def withCb (st : EmitState) (f : CodeBuf → CodeBuf) : EmitState :=
   match st with
-  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
-    ⟨f cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩
+  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
+    ⟨f cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩
 
-@[inline] def pushWinExtMiss (st : EmitState) (task : WinExtMissTask) : EmitState :=
-  match st with
-  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
-    ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses.push task, oocStepDescs, deoptStepDescs, coldRawPool,
-     hasWinExtLoad || !task.writable, hasWinExtStore || task.writable⟩
+def stubFor (st : EmitState) (key : SharedStub) : EmitState × UInt32 :=
+  match st.sharedStubs[key]? with
+  | some tid => (st, tid)
+  | none =>
+    let (st, tid) := st.allocTarget
+    match st with
+    | ⟨cb, tgts, toffs, fds, fss, ess, cds, stubs, pool, hwl, hws⟩ =>
+      let load := match key with | .window _ false _ => true | _ => false
+      let store := match key with | .window _ true _ => true | _ => false
+      (⟨cb, tgts, toffs, fds, fss, ess, cds, stubs.insert key tid,
+        pool, hwl || load, hws || store⟩, tid)
 
 @[inline] def pushColdDeopt (st : EmitState) (task : ColdDeoptTask) : EmitState :=
   match st with
-  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
-    ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs, pureOocDescs,
-     coldDeopts.push task, winExtMisses, oocStepDescs, deoptStepDescs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩
+  | ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩ =>
+    ⟨cb, targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts.push task, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩
+
+/-- Consume the pool linearly, including on the native fallback branch. -/
+@[inline] def appendColdRun (st : EmitState) (ir : PackedIrProg) (sp ep cost : Nat) :
+    EmitState × UInt32 × Bool :=
+  match st with
+  | ⟨cb, tgts, toffs, fds, fss, ess, cds, wms, pool, hwl, hws⟩ =>
+    let (pool', off, ok) := pool.appendAt ir sp ep cost
+    (⟨cb, tgts, toffs, fds, fss, ess, cds, wms, pool', hwl, hws⟩, off, ok)
 
 end EmitState
 
@@ -356,16 +355,53 @@ def emitX64FaultShared (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   let b := emitMovzx8rm b rax rdx 6                       -- `eax := exitCode`
   emitJmpFixup b targets.epilogueCommon
 
-/-- Emit shared pure-OOC dispatcher (`tgtOocPureShared`):
-    Entry: `eax = pureOocIdx`. Reads `(startPc, blockMaxCu)` from `.ooc_pure_table[rax]`,
-    refunds `blockMaxCu` to `r15`, then if `r15 ≤ 0` sets `haltPc = startPc`, else sets
-    `haltPc = startPc + r15` and `r15 = 0`, and jumps to `tgtEpilogueCommon` with `exitCode = 1`! -/
+def packColdArgs (pc cu : UInt32) : UInt32 := pc + (cu <<< 22)
+
+/-- The mask and logical shift used by the shared entries recover both
+    arguments. Larger pairs take the two-immediate path. -/
+theorem unpack_packColdArgs (pc cu : UInt32) (hp : pc < 0x400000) (hc : cu < 1024) :
+    packColdArgs pc cu &&& 0x3fffff = pc ∧ packColdArgs pc cu >>> 22 = cu := by
+  have hpc : pc.toNat < 4194304 := hp
+  have hcu : cu.toNat < 1024 := hc
+  have h : (packColdArgs pc cu).toNat = pc.toNat + cu.toNat * 4194304 := by
+    rw [packColdArgs, UInt32.toNat_add, UInt32.toNat_shiftLeft, Nat.shiftLeft_eq]
+    change (pc.toNat + (cu.toNat * 4194304) % 4294967296) % 4294967296 = _
+    omega
+  constructor
+  · apply UInt32.toNat_inj.mp
+    rw [UInt32.toNat_and, h]
+    change (pc.toNat + cu.toNat * 4194304) &&& (2 ^ 22 - 1) = _
+    rw [Nat.and_two_pow_sub_one_eq_mod]
+    omega
+  · apply UInt32.toNat_inj.mp
+    rw [UInt32.toNat_shiftRight, h, Nat.shiftRight_eq_div_pow]
+    change (pc.toNat + cu.toNat * 4194304) / 4194304 = _
+    omega
+
+#trjitt_verify_axioms unpack_packColdArgs
+
+/-- A 22-bit PC and 10-bit refund fit one MOV immediate. Unusually large
+    programs and blocks enter after the unpack with both full-width values. -/
+private def emitColdTransfer (b : CodeBuf) (pc cu short wide : UInt32)
+    (isCall : Bool := false) : CodeBuf :=
+  let transfer := if isCall then emitCallFixup else emitJmpFixup
+  if pc < 0x400000 && cu < 1024 then
+    transfer (emitMov32ri b rdx (packColdArgs pc cu)) short
+  else
+    transfer (emitMov32ri (emitMov32ri b rdx pc) rcx cu) wide
+
+private def unpackColdArgs (st : EmitState) (short wide : UInt32) : EmitState :=
+  let st := st.markTargetHere short
+  let st := st.withCb fun b =>
+    let b := emitMov32rr b rcx rdx
+    let b := emitShift32imm b .shr rcx 22
+    emitAlu32ri32 b .and rdx 0x3fffff
+  st.markTargetHere wide
+
+/-- EDX holds the initial PC and ECX holds the header debit. -/
 def emitX64OocPureShared (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
-  let b := emitLeaRipFixup b rdx targets.oocPureTable
-  let b := emitLea64Sib b rdx rdx rax ⟨3, by decide⟩ 0
-  let b := emitMov32rm b rcx rdx 0                        -- `rcx := startPc`
-  let b := emitMov32rm b rax rdx 4                        -- `rax := blockMaxCu`
-  let b := emitAlu64rr b .add r15 rax                     -- restore pre-block `r15`
+  let b := emitAlu64rr b .add r15 rcx
+  let b := emitMov32rr b rcx rdx
   let b := emitTest64rr b r15 r15
   let leOff := b.bytes.size
   let b := emitJccRel8 b .le 0
@@ -482,11 +518,11 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
 @[inline] def callFrameStep (ver : Version) (cfg : AgaveConfig) : Int32 :=
   x64CallFrameStep ver cfg
 
-/-- Emit caller-side uniform RSB call frame setup (after depth check has passed with `rax = old_depth`),
-    then execute `callOp` (`CALL rel32` or `CALL rax`), and restore caller frame on `RET`.
-    When `isIndirect = true`, the target host address is passed in `rdx` (and moved to `rax` right before `CALL rax`). -/
+/-- A direct call enters a shared thunk with its own return address.
+    Reserve an extra eight bytes so the callee still enters with aligned RSP.
+    The guest header layout is identical for indirect and direct calls. -/
 def emitX64RsbCallSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
-    (isIndirect : Bool) (directTargetId : UInt32) : CodeBuf :=
+    (directTargetId : UInt32) : CodeBuf :=
   let step := callFrameStep ver cfg
   -- Push caller's callee-saved guest regs `r6..r9` (`r11..r14`) + `rbp` (`40 B`).
   let b := emitPush64 b r11
@@ -494,29 +530,20 @@ def emitX64RsbCallSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
   let b := emitPush64 b r13
   let b := emitPush64 b r14
   let b := emitPush64 b rbp
-  -- Reserve `48 B` callee header (`40 + 48 + 8 (CALL retaddr) = 96 = 6 * 16` -> callee `rsp ≡ 0 mod 16`!).
-  let b := emitAlu64ri32 b .sub rsp calleeHeaderBytes
-  -- Caller header now sits at `rsp + 88` (`48 + 40`):
-  --   caller `ctx`       = `rsp + 96`  -> callee `[rsp + 0]`  (becomes `[callee_rsp + 8]`)
-  --   caller `guest_r10` = `rsp + 120` -> callee `[rsp + 24]` (becomes `[callee_rsp + 32]`)
-  --   caller `depth + 1` = `rax + 1`   -> callee `[rsp + 32]` (becomes `[callee_rsp + 40]`)
-  --   caller `entry_rsp` = `rsp + 136` -> callee `[rsp + 40]` (becomes `[callee_rsp + 48]`)
-  let b := emitMov64rm b rcx rsp 96
+  -- From the caller's RSP, 8 (thunk IP) + 40 (saves) + 56 = 104.
+  let b := emitAlu64ri32 b .sub rsp (calleeHeaderBytes + 8)
+  let b := emitMov64rm b rcx rsp (104 + frameOffCtx)
   let b := emitMov64mr b rsp 0 rcx
-  let b := emitMov64rm b rcx rsp 136
+  let b := emitMov64rm b rcx rsp (104 + frameOffEntryRsp)
   let b := emitMov64mr b rsp 40 rcx
   let b := emitAlu64ri32 b .add rax 1
   let b := emitMov64mr b rsp 32 rax
-  let b := emitMov64rm b rcx rsp 120
+  let b := emitMov64rm b rcx rsp (104 + frameOffGuestR10)
   let b := if step == 0 then b else emitAlu64ri32 b .add rcx step
   let b := emitMov64mr b rsp 24 rcx
   let b := if step == 0 then b else emitAlu64ri32 b .add rbp step
-  -- Native hardware `CALL` (pushes 8-byte return IP onto Zen 5 RSB!).
-  let b :=
-    if isIndirect then emitCallReg b rdx
-    else emitCallFixup b directTargetId
-  -- Return landing pad (callee executed 1-byte `RET`): drop callee header & restore caller regs!
-  let b := emitAlu64ri32 b .add rsp calleeHeaderBytes
+  let b := emitCallFixup b directTargetId
+  let b := emitAlu64ri32 b .add rsp (calleeHeaderBytes + 8)
   let b := emitPop64 b rbp
   let b := emitPop64 b r14
   let b := emitPop64 b r13
@@ -791,15 +818,12 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
       let (st, invTgt) := st.allocFaultStub pcU32 trapRefund .invalidCallTarget 0 faultKindUnsupported
       st.withCb fun b => emitJmpFixup b invTgt
     else
-      let (st, depthTgt) := st.allocFaultStub pcU32 trapRefund .callDepthExceeded
       let callTgt := resolveJumpTarget targets tgtPc.toNat
-      let maxD := if cfg.maxCallDepth > 0 then cfg.maxCallDepth - 1 else 0
+      let (st, stub) := st.stubFor (.direct callTgt)
       st.withCb fun b =>
-        let b := emitMov64rm b rax rsp frameOffCallDepth
-        let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
-        let b := emitJccFixup b .ae depthTgt
+        let b := emitMov32ri b rcx pcU32
         let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
-        let b := emitX64RsbCallSeq ver cfg b false callTgt
+        let b := emitCallFixup b stub
         if trapRefund == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt trapRefund)
   | .callReg reg =>
     -- Agave / `PackedSem` exact consensus order:
@@ -978,6 +1002,53 @@ def emitX64SliceBody (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
         go (pc + opSlotAdvance op) (cuCur + opCuMax op) fuel' st
   go startPc cuStart (endPc - startPc + 1) st
 
+/-- Keep the virtual address in the window register until a successful
+    translation. The probe returns ZF set on failure, preserving its sibling. -/
+private def emitProbeSite (st : EmitState) (g : WindowGuardPlan) (spill : Bool)
+    (deopt : UInt32) : EmitState :=
+  let (st, tid) := st.stubFor (.window g.winSlot g.writable g.span)
+  st.withCb fun b =>
+    let w := winHostReg g.winSlot
+    let b := emitX64WinStart b w g.baseReg g.minOff
+    let b := emitCallFixup b tid
+    let b := emitJccFixup b .e deopt
+    if spill then
+      emitMov64mr b rsp (if g.winSlot == 0 then frameOffWin0Spill else frameOffWin1Spill) w
+    else b
+
+/-- Share both halves of a window check. The saved sibling is scratch for
+    the table entry pointer. It is restored on both paths. The existing
+    external resolver checks wrap, access rights, zero count and pending COW. -/
+private def emitProbe (st : EmitState) (slot : UInt8) (write : Bool) (span : UInt32) : EmitState :=
+  let (st, miss) := st.allocTarget
+  let w := winHostReg slot
+  let other := if slot == 0 then x64Win1 else x64Win0
+  let tbl := if write then frameOffWrWinTbl else frameOffRoWinTbl
+  let resolver := if write then st.targets.winExtStore else st.targets.winExtLoad
+  let st := st.withCb fun b =>
+    let b := emitPush64 b other
+    let b := emitMov64rr b other w
+    let b := emitShift64imm b .shr other 32
+    let b := emitAlu32ri32 b .cmp other 4
+    let b := emitJccRelaxFixup b .a miss
+    let b := emitShift32imm b .shl other 4
+    let b := emitAdd64rm b other rsp (frameOffEntryRsp + 16)
+    let b := emitMov64rm b rax other (tbl + 8)
+    let b := emitX64SubSpanChunks b (x64SpanSubChunks span) miss
+    let b := emitAlu32rr b .cmp w rax
+    let b := emitJccRelaxFixup b .a miss
+    let b := emitAdd64rm b w other tbl
+    let b := emitPop64 b other
+    emitRet (emitTest64rr b w w)
+  let st := st.markTargetHere miss
+  st.withCb fun b =>
+    let b := emitMov64rr b rax w
+    let b := emitMov32ri b rcx span
+    let b := emitCallFixup b resolver
+    let b := emitPop64 b other
+    let b := emitMov64rr b w rax
+    emitRet (emitTest64rr b rax rax)
+
 /-- Emit one `MachSlice` (with 1-branch `WindowGuardPlan` header when `guarded1` / `guarded2`,
     scheduling an out-of-line `ColdDeoptTask` on guard miss so the hot path stays straight-line!). -/
 def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
@@ -996,16 +1067,7 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     let w1Spill := if g0.winSlot == 1 then needSpill0 else false
     let (st, deoptTgt) := st.allocTarget
     let (st, rejoinTgt) := st.allocTarget
-    let (st, missTgt0) := st.allocTarget
-    let (st, afterGuard0) := st.allocTarget
-    let tbl0 : Int32 := if g0.writable then frameOffWrWinTbl else frameOffRoWinTbl
-    let st := st.withCb fun b =>
-      emitX64IndexedWinGuard b g0 tbl0 missTgt0 plan.hasInternalCalls needSpill0
-    let st := st.markTargetHere afterGuard0
-    let st := st.pushWinExtMiss {
-      targetId := missTgt0, rejoinTgt := afterGuard0, deoptTgt := deoptTgt,
-      winSlot := g0.winSlot, writable := g0.writable, span := g0.span, needSpill := needSpill0
-    }
+    let st := emitProbeSite st g0 needSpill0 deoptTgt
     let st := emitX64SliceBody ir plan st sPc ePc bMax cuBef w0Spill w1Spill false
     let st := st.markTargetHere rejoinTgt
     st.pushColdDeopt {
@@ -1021,26 +1083,8 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     let w1Spill := (g0.winSlot == 1 && needSpill0) || (g1.winSlot == 1 && needSpill1)
     let (st, deoptTgt) := st.allocTarget
     let (st, rejoinTgt) := st.allocTarget
-    let (st, missTgt0) := st.allocTarget
-    let (st, afterGuard0) := st.allocTarget
-    let (st, missTgt1) := st.allocTarget
-    let (st, afterGuard1) := st.allocTarget
-    let tbl0 : Int32 := if g0.writable then frameOffWrWinTbl else frameOffRoWinTbl
-    let tbl1 : Int32 := if g1.writable then frameOffWrWinTbl else frameOffRoWinTbl
-    let st := st.withCb fun b =>
-      emitX64IndexedWinGuard b g0 tbl0 missTgt0 plan.hasInternalCalls needSpill0
-    let st := st.markTargetHere afterGuard0
-    let st := st.pushWinExtMiss {
-      targetId := missTgt0, rejoinTgt := afterGuard0, deoptTgt := deoptTgt,
-      winSlot := g0.winSlot, writable := g0.writable, span := g0.span, needSpill := needSpill0
-    }
-    let st := st.withCb fun b =>
-      emitX64IndexedWinGuard b g1 tbl1 missTgt1 plan.hasInternalCalls needSpill1
-    let st := st.markTargetHere afterGuard1
-    let st := st.pushWinExtMiss {
-      targetId := missTgt1, rejoinTgt := afterGuard1, deoptTgt := deoptTgt,
-      winSlot := g1.winSlot, writable := g1.writable, span := g1.span, needSpill := needSpill1
-    }
+    let st := emitProbeSite st g0 needSpill0 deoptTgt
+    let st := emitProbeSite st g1 needSpill1 deoptTgt
     let st := emitX64SliceBody ir plan st sPc ePc bMax cuBef w0Spill w1Spill false
     let st := st.markTargetHere rejoinTgt
     st.pushColdDeopt {
@@ -1127,58 +1171,26 @@ def decodeRawSlot (ir : PackedIrProg) (pc : Nat) : IrOpView :=
     | .error _ => ir.getSlot pc
   else ir.getSlot pc
 
-/-- Emit a single cold OOC block handler (`ColdOocBlockDesc`):
-    - `blockMaxCu ≤ 1`: 10-byte shared `FaultDesc` stub (zero duplicated body!).
-    - Pure fixed-slot block: 10-byte `.ooc_pure_shared` stub (zero duplicated body!).
-    - Side-effecting block: refund `blockMaxCu`, step raw slots `[startPc, endPc)` with per-slot
-      `test r15, r15; jle .ooc_pc; sub r15, 1`. -/
+/-- Pure and single-CU blocks only need the start PC and debit. Other
+    linear blocks also pass their stream offset. No per-block descriptor. -/
 def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (desc : ColdOocBlockDesc) (oocTgt : UInt32) : EmitState :=
   let sPc := desc.startPc.toNat
   let ePc := desc.endPc.toNat
   let bMax := desc.blockMaxCu.toNat
   let targets := st.targets
-  if bMax ≤ 1 then
-    let fIdx := st.faultDescs.size.toUInt32
-    let fDesc : FaultDesc := {
-      haltPc := desc.startPc, cuRefund := bMax.toUInt16,
-      exitCode := ExitCode.outOfCompute.toUInt32.toUInt8, auxInfo := 0
-    }
-    let st : EmitState := match st with
-      | ⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩ =>
-        ⟨cb, tgts, toffs, fds.push fDesc, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩
-    let st := st.markTargetHere oocTgt
+  let st := st.markTargetHere oocTgt
+  if bMax ≤ 1 || isPureFixedSlotOocBlock ir sPc ePc then
     st.withCb fun b =>
-      let b := emitMov32ri b rax fIdx
-      emitJmpFixup b targets.faultShared
-  else if isPureFixedSlotOocBlock ir sPc ePc then
-    let pIdx := st.pureOocDescs.size.toUInt32
-    let st : EmitState := match st with
-      | ⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩ =>
-        ⟨cb, tgts, toffs, fds, fss, ess,
-         pods.push { startPc := desc.startPc, blockMaxCu := desc.blockMaxCu },
-         cds, wms, osds, dsds, crp, hwl, hws⟩
-    let st := st.markTargetHere oocTgt
+      emitColdTransfer b desc.startPc desc.blockMaxCu targets.oocPureShared targets.oocPureWide
+  else
+  let (st, poolOff, compact) := st.appendColdRun ir sPc ePc bMax
+  if compact then
     st.withCb fun b =>
-      let b := emitMov32ri b rax pIdx
-      emitJmpFixup b targets.oocPureShared
-  else if canUseColdLinearOoc ir sPc ePc bMax then
-    -- Compact 10-byte stub into the shared per-program `ColdOp64` bytecode stepper (zero native cloning!)
-    let st := match st with
-      | ⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩ =>
-        let sIdx := osds.size.toUInt32
-        let poolOff := crp.size.toUInt32
-        let pool' := appendColdOocPool crp ir sPc ePc
-        let st1 : EmitState := ⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms,
-          osds.push (poolOff, desc.startPc, desc.blockMaxCu), dsds, pool', hwl, hws⟩
-        let st1 := st1.markTargetHere oocTgt
-        st1.withCb fun b =>
-          let b := emitMov32ri b rax sIdx
-          emitJmpFixup b targets.coldOocStepShared
-    st
+      emitColdTransfer (emitMov32ri b rax poolOff) desc.startPc desc.blockMaxCu
+        targets.coldOocStepShared targets.oocStepWide
   else
     -- Refund `blockMaxCu` and step `ir.getSlot pc` across `[sPc, ePc)` checking `r15 ≤ 0` before each op.
-    let st := st.markTargetHere oocTgt
     let st := st.withCb fun b => emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 desc.blockMaxCu)
     let rec go (pc fuel : Nat) (st : EmitState) : EmitState :=
       match fuel with
@@ -1500,13 +1512,12 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
     cb           := initCb
     targets      := targets
     targetOffs   := Array.replicate initTargetsCount 0
-    coldRawPool  := ByteArray.emptyWithCapacity (callSlots * 8 + 1024)
+    coldRawPool  := ColdPool.init numSlots
     -- Fault stubs and single-instruction OOC exits index the descriptors
     -- appended during emission. No emitted index refers to the plan's copy.
     faultDescs   := #[]
     faultStubs   := #[]
     exitStubs    := #[]
-    pureOocDescs := #[]
     coldDeopts   := #[]
   }
   -- 1. Function prologue (falls straight into block 0 if block 0 starts at `entryPc`!).
@@ -1527,37 +1538,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       s := emitX64Block ir plan s i blk nextStart? oocTgt?
     return s
   let hotEnd := st.cb.bytes.size.toUInt32
-  -- 2B. Emit compact out-of-line `ext_regions` miss stubs (`~32 B` cold, ZERO hot-block bloat!):
-  --     Entry from `emitX64IndexedWinGuard`: `wReg` already holds `winStart`, sibling window & all
-  --     guest GPRs intact! Checks `ext_regions_count`, calls `winExtLoad`/`winExtStore` (O(log R)),
-  --     caches resolved `host_ptr` into `wReg` (+ optional spill), and jumps back to hot slice body!
-  let st := Id.run do
-    let mut s := st
-    let misses := s.winExtMisses
-    for m in misses do
-      s := s.markTargetHere m.targetId
-      let wReg := winHostReg m.winSlot
-      let siblingWinReg := if m.winSlot == 0 then x64Win1 else x64Win0
-      let spillOff : Int32 := if m.winSlot == 0 then frameOffWin0Spill else frameOffWin1Spill
-      let winExtTgt := if m.writable then targets.winExtStore else targets.winExtLoad
-      s := s.withCb fun b =>
-        let b := emitMov64rm b rax rsp frameOffCtx
-        let b := emitMov64rm b rax rax ctxOffExtRegionsCount
-        let b := emitTest64rr b rax rax
-        let b := emitJccRelaxFixup b .e m.deoptTgt
-        let b := emitMov64rr b rax wReg
-        let b := emitPush64 b siblingWinReg
-        let b := emitMov32ri b rcx m.span
-        let b := emitCallFixup b winExtTgt
-        let b := emitPop64 b siblingWinReg
-        let b := emitTest64rr b rax rax
-        let b := emitJccRelaxFixup b .e m.deoptTgt
-        let b := emitMov64rr b wReg rax
-        let b := if m.needSpill then emitMov64mr b rsp spillOff wReg else b
-        emitJmpRelaxFixup b m.rejoinTgt
-    return s
-  -- 3. Emit out-of-line cold deopt slices (compact 12–15B stub into shared `ColdOp64` stepper for
-  --    linear slices; raw-slot `ir.rawText` replay for rare non-linear `pubkeyEqBranch` slices!).
+  -- 3. Deopt through the shared stepper for linear slices, native replay otherwise.
   let st := Id.run do
     let mut s := st
     let tasks := s.coldDeopts
@@ -1565,21 +1546,16 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       s := s.markTargetHere t.targetId
       let sp := t.startPc.toNat
       let ep := t.endPc.toNat
-      if canUseColdLinearDeopt ir sp ep then
+      let (s0, poolOff, compact) := s.appendColdRun ir sp ep 0
+      s := s0
+      if compact then
         let cuRefBase : UInt32 :=
           if t.blockMaxCu.toNat ≥ t.cuConsumedBefore.toNat then
             UInt32.ofNat (t.blockMaxCu.toNat - t.cuConsumedBefore.toNat)
           else 0
-        let (s', dIdx) : EmitState × UInt32 := match s with
-          | ⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩ =>
-            let dIdx := dsds.size.toUInt32
-            let poolOff := crp.size.toUInt32
-            let pool' := appendColdDeoptPool crp ir sp ep
-            (⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds,
-              dsds.push (poolOff, t.startPc, cuRefBase), pool', hwl, hws⟩, dIdx)
-        s := s'.withCb fun b =>
-          let b := emitMov32ri b rax dIdx
-          let b := emitCallFixup b targets.coldDeoptStepShared
+        s := s.withCb fun b =>
+          let b := emitColdTransfer (emitMov32ri b rax poolOff) t.startPc cuRefBase
+            targets.coldDeoptStepShared targets.coldStepCore true
           emitJmpRelaxFixup b t.rejoinTgt
       else
         -- Replay optimized `ir.getSlot pc` slice ops via slow-path memory helpers (never touches uninitialized `x64Win0/1`!)
@@ -1599,12 +1575,34 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
   let (st, emptyWordOff, midSlotWordOffs) : EmitState × UInt32 × Array UInt32 :=
     if plan.hasCallReg then
       match st with
-      | ⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩ =>
-        let (poolFin, emptyOff, midOffs) := encodeAllColdMidBlocks crp ir plan.callxTable
-        (⟨cb, tgts, toffs, fds, fss, ess, pods, cds, wms, osds, dsds, poolFin, hwl, hws⟩,
+      | ⟨cb, tgts, toffs, fds, fss, ess, cds, wms, crp, hwl, hws⟩ =>
+        let (poolFin, emptyOff, midOffs) := crp.addMidEntries ir plan.callxTable
+        (⟨cb, tgts, toffs, fds, fss, ess, cds, wms, poolFin, hwl, hws⟩,
          emptyOff, midOffs)
     else
       (st, 0, #[])
+  -- Finish collecting callees before emitting the shared bodies. On a
+  -- depth fault RCX still holds the guest call PC. Drop only the thunk IP.
+  let st := Id.run do
+    let depthFault := targets.directDepthFault
+    let mut s := st
+    let maxD := plan.cfg.maxCallDepth - 1
+    let stubs := s.sharedStubs
+    for (key, tid) in stubs do
+      s := s.markTargetHere tid
+      match key with
+      | .window slot wr span => s := emitProbe s slot wr span
+      | .direct callee =>
+        s := s.withCb fun b =>
+          let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
+          let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
+          let b := emitJccFixup b .ae depthFault
+          emitRet (emitX64RsbCallSeq ir.version plan.cfg b callee)
+    s := s.markTargetHere depthFault
+    return s.withCb fun b =>
+      let b := emitAlu64ri32 b .add rsp 8
+      let b := emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32
+      emitJmpFixup b targets.epilogueCommon
   -- 6. Emit compact deferred exit stubs & 10-byte fault stubs.
   let st := Id.run do
     let mut s := st
@@ -1643,7 +1641,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
   let st := st.withCb emitX64EpilogueCommon
   let st := st.markTargetHere targets.faultShared
   let st := st.withCb fun b => emitX64FaultShared b targets
-  let st := st.markTargetHere targets.oocPureShared
+  let st := unpackColdArgs st targets.oocPureShared targets.oocPureWide
   let st := st.withCb fun b => emitX64OocPureShared b targets
   let st := st.markTargetHere targets.refreshWinTables
   let st := st.withCb fun b =>
@@ -1668,15 +1666,13 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       let s1 := st.markTargetHere targets.winExtStore
       s1.withCb fun b => emitX64ResolveWindowExtHelper true b
     else st
+  let hasRuns := !st.coldRawPool.refs.isEmpty
   let st :=
-    if !st.oocStepDescs.isEmpty then
-      let s1 := st.markTargetHere targets.coldOocStepShared
-      s1.withCb fun b => emitX64ColdOocEntry b targets.oocStepTable targets.coldStepCore
-    else st
-  let st :=
-    if !st.deoptStepDescs.isEmpty then
-      let s1 := st.markTargetHere targets.coldDeoptStepShared
-      s1.withCb fun b => emitX64ColdDeoptEntry b targets.deoptStepTable targets.coldStepCore
+    if hasRuns then
+      let st := unpackColdArgs st targets.coldOocStepShared targets.oocStepWide
+      let st := st.withCb fun b => emitX64ColdOocEntry b targets.coldStepCore
+      let st := st.markTargetHere targets.coldDeoptStepShared
+      st.withCb fun b => emitX64ColdDeoptEntry b targets.coldStepCore
     else st
   let st :=
     if plan.hasCallReg then
@@ -1684,7 +1680,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       s1.withCb fun b => emitX64ColdMidEntry b targets.coldStepCore
     else st
   let st :=
-    if !st.oocStepDescs.isEmpty || !st.deoptStepDescs.isEmpty || plan.hasCallReg then
+    if hasRuns || plan.hasCallReg then
       let midCfg? : Option X64ColdMidConfig :=
         if plan.hasCallReg then
           some {
@@ -1696,36 +1692,20 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
         else none
       let s1 := st.markTargetHere targets.coldStepCore
       match s1 with
-      | ⟨cb0, tgts, toffs0, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩ =>
+      | ⟨cb0, tgts, toffs0, fds, fss, ess, cds, wms, crp, hwl, hws⟩ =>
         let (cbStep, offsStep) := emitX64ColdStepperCore cb0 toffs0 targets.coldRawPool
-          targets.translateLoad targets.translateStore targets.epilogueCommon midCfg?
-        ⟨cbStep, tgts, offsStep, fds, fss, ess, pods, cds, wms, osds, dsds, crp, hwl, hws⟩
+          targets.translateLoad targets.translateStore targets.epilogueCommon midCfg? crp.words.size
+        ⟨cbStep, tgts, offsStep, fds, fss, ess, cds, wms, crp, hwl, hws⟩
     else st
-  -- 8. Emit embedded compact read-only data tables (`.fault_table`, `.ooc_pure_table`,
-  --    `.ooc_step_table`, `.deopt_step_table`, `.cold_raw_pool`, `.pc_table`).
+  -- 8. Fault descriptors, instruction dictionary, token streams and PC table.
   let st := st.markTargetHere targets.faultTable
   let faultDescs := st.faultDescs
   let st := st.withCb fun b =>
     faultDescs.foldl (fun acc fd =>
       ((acc.emitU32LE fd.haltPc).emitU16LE fd.cuRefund).emitU8 fd.exitCode |>.emitU8 fd.auxInfo) b
-  let st := st.markTargetHere targets.oocPureTable
-  let pureOocDescs := st.pureOocDescs
-  let st := st.withCb fun b =>
-    pureOocDescs.foldl (fun acc pe =>
-      (acc.emitU32LE pe.startPc).emitU32LE pe.blockMaxCu) b
-  let st := st.markTargetHere targets.oocStepTable
-  let oocStepDescs := st.oocStepDescs
-  let st := st.withCb fun b =>
-    oocStepDescs.foldl (fun acc (po, sp, mcu) =>
-      ((acc.emitU32LE po).emitU32LE sp).emitU32LE mcu) b
-  let st := st.markTargetHere targets.deoptStepTable
-  let deoptStepDescs := st.deoptStepDescs
-  let st := st.withCb fun b =>
-    deoptStepDescs.foldl (fun acc (po, sp, crb) =>
-      ((acc.emitU32LE po).emitU32LE sp).emitU32LE crb) b
   let st := st.markTargetHere targets.coldRawPool
   let coldRawPool := st.coldRawPool
-  let st := st.withCb fun b => b.emitByteArray coldRawPool
+  let st := st.withCb fun b => (b.emitByteArray coldRawPool.words).emitByteArray coldRawPool.refs
   let st := st.markTargetHere targets.pcTable
   let st :=
     if plan.hasCallReg then

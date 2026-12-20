@@ -1612,7 +1612,7 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
     let mut oocStepCount    : UInt32 := 0
     let mut deoptStepBytes  : ByteArray := ByteArray.emptyWithCapacity 256
     let mut deoptStepCount  : UInt32 := 0
-    let mut coldRawPool     : ByteArray := ByteArray.emptyWithCapacity 1024
+    let mut coldRawPool := ColdPool.init nSlots
     -- 1. Prologue at byte offset 0
     let entryTgt :=
       if plan.entryBlockId.toNat < nBlks then plan.entryBlockId
@@ -1824,15 +1824,16 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
           oocPureCount := oocPureCount + 1
           oocPureBytes := pushTableU32LE (pushTableU32LE oocPureBytes desc.startPc) desc.blockMaxCu
           buf := emitArm64CompactIdxJump buf idx helperOocPureId
-        else if canUseColdLinearOoc ir sp ep mcu then
-          let idx := oocStepCount
-          oocStepCount := oocStepCount + 1
-          let poolOff := coldRawPool.size.toUInt32
-          coldRawPool := appendColdOocPool coldRawPool ir sp ep
-          oocStepBytes := pushTableU32LE (pushTableU32LE (pushTableU32LE oocStepBytes poolOff) desc.startPc) desc.blockMaxCu
-          buf := emitArm64CompactIdxJump buf idx helperColdOocId
         else
-          buf := emitColdOocBlockToBuf buf ir coldEnv desc
+          let (p, poolOff, compact) := coldRawPool.appendAt ir sp ep mcu
+          coldRawPool := p
+          if compact then
+            let idx := oocStepCount
+            oocStepCount := oocStepCount + 1
+            oocStepBytes := pushTableU32LE (pushTableU32LE (pushTableU32LE oocStepBytes poolOff) desc.startPc) desc.blockMaxCu
+            buf := emitArm64CompactIdxJump buf idx helperColdOocId
+          else
+            buf := emitColdOocBlockToBuf buf ir coldEnv desc
       for wm in islandWinMisses do
         targetOffs := targetOffs.set! wm.targetId.toNat buf.bytes.size.toUInt32
         let wReg := winRegOf wm.guard.winSlot
@@ -1851,11 +1852,11 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
         targetOffs := targetOffs.set! deopt.targetId.toNat buf.bytes.size.toUInt32
         let sp := deopt.slice.startPc.toNat
         let ep := deopt.slice.endPc.toNat
-        if canUseColdLinearDeopt ir sp ep then
+        let (p, poolOff, compact) := coldRawPool.appendAt ir sp ep 0
+        coldRawPool := p
+        if compact then
           let idx := deoptStepCount
           deoptStepCount := deoptStepCount + 1
-          let poolOff := coldRawPool.size.toUInt32
-          coldRawPool := appendColdDeoptPool coldRawPool ir sp ep
           let cuRefBase : UInt32 :=
             if deopt.blockMaxCu ≥ deopt.slice.cuConsumedBefore.toNat then
               UInt32.ofNat (deopt.blockMaxCu - deopt.slice.cuConsumedBefore.toNat)
@@ -1869,7 +1870,7 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
     let mut emptyWordOff : UInt32 := 0
     let mut midSlotWordOffs : Array UInt32 := #[]
     if plan.hasCallReg then
-      let (p', eOff, mOffs) := encodeAllColdMidBlocks coldRawPool ir plan.callxTable
+      let (p', eOff, mOffs) := coldRawPool.addMidEntries ir plan.callxTable
       coldRawPool := p'
       emptyWordOff := eOff
       midSlotWordOffs := mOffs
@@ -1948,11 +1949,13 @@ def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
         else none
       (buf, targetOffs) := buf.recordTarget targetOffs helperColdStepId
       let (bStep, oStep) := emitArm64ColdStepperCore buf targetOffs coldRawPoolId
-        helperLoadId helperStoreId epOocId epDivId epAvId midCfg?
+        helperLoadId helperStoreId epOocId epDivId epAvId midCfg? coldRawPool.words.size
       buf := bStep
       targetOffs := oStep
       (buf, targetOffs) := buf.recordTarget targetOffs coldRawPoolId
-      buf := buf.emitByteArray coldRawPool
+      buf := (buf.emitByteArray coldRawPool.words).emitByteArray coldRawPool.refs
+      -- The next instruction must still be four-byte aligned.
+      if coldRawPool.refs.size % 4 == 2 then buf := buf.emitU16LE 0
     -- `helperColdMid` + `helperCallx` + `helperResolvePc` + `.pc_table` (all adjacent so every `ADR < 256 B << 1 MiB`!)
     if plan.hasCallReg then
       (buf, targetOffs) := buf.recordTarget targetOffs helperColdMidId

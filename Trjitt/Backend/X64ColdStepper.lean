@@ -41,10 +41,9 @@ open Trjitt.Backend.ColdOp
 /-! ## 1. Dedicated Zen 5 `ext_regions` Window Resolver (`helperResolveWindowExt`) -/
 
 /-- Emit dedicated Zen 5 `ext_regions`-only window resolution subroutine (`CALL rel32`):
-    - Entry (matching `WinExtMissTask` / `emitX64WinGuard`): `rax = windowStart (vaddr)`,
-      `rcx = span`, caller pushed `siblingWinReg` immediately before `CALL`, so at entry
-      `[rsp+0] = retIp`, `[rsp+8] = siblingWinReg`, `[rsp+24] = ctx`
-      (after pushing `r10, r11, r12, r13, r14`, `ctx` is at `[rsp + frameOffCtx + 56] = [rsp + 64]`).
+    - The probe saved the sibling window register. With two return addresses
+      and the five saves below, the frame is 64 bytes above RSP.
+      RAX holds the guest address and RCX holds the span.
     - Uses branchless `CMOV` `O(log R)` binary search over sorted `ext_regions` (`32` B/entry).
     - When `writable = true`, requires `(flags & 3) == 1` (`EXT_REGION_WRITABLE && !EXT_REGION_COW`),
       returning `0` on pending-COW regions so execution cleanly deopts to `translateStore` at the
@@ -52,7 +51,7 @@ open Trjitt.Backend.ColdOp
     - Exit: `rax = host_ptr + (vaddr - vm_addr)` on hit, or `rax = 0` on miss/wrap/RO/COW.
     - Preserves ALL guest regs `rbx, rdi, rsi, r8..r14`, `rbp`, `r15`, AND `rdx`! -/
 def emitX64ResolveWindowExtHelper (writable : Bool) (b : CodeBuf) : CodeBuf :=
-  let ctxOff : Int32 := frameOffCtx + 56
+  let ctxOff : Int32 := frameOffCtx + 64
   let b := emitPush64 b r10
   let b := emitPush64 b r11
   let b := emitPush64 b r12
@@ -232,32 +231,17 @@ def emitX64RsbCallPcTableSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
   let b := emitPop64 b r12
   emitPop64 b r11
 
-/-- Entry stub for `coldOocStepShared` (entered via `JMP` with `eax = oocStepIdx`).
-    Reads 12-byte `(poolByteOff, startPc, blockMaxCu)` from `oocStepTable + idx * 12`,
-    refunds `r15 += blockMaxCu`, pushes dummy `0` retIp (`mode = 0`), and jumps to `coldStepCore`. -/
-def emitX64ColdOocEntry (b : CodeBuf) (oocStepTableTgt coldStepCoreTgt : UInt32) : CodeBuf :=
-  let b := emitLeaRipFixup b rdx oocStepTableTgt
-  let b := emitLea64Sib b rcx rax rax ⟨1, by decide⟩ 0     -- `rcx := idx * 3`
-  let b := emitLea64Sib b rdx rdx rcx ⟨2, by decide⟩ 0     -- `rdx := &oocStepTable[idx]`
-  let b := emitMov32rm b rcx rdx 8                         -- `rcx := blockMaxCu`
-  let b := emitAlu64rr b .add x64Cu rcx                    -- refund `blockMaxCu`
-  let b := emitMov32rm b rax rdx 0                         -- `rax := poolByteOff`
-  let b := emitMov32rm b rdx rdx 4                         -- `rdx := startPc`
-  let b := emitAlu32rr b .xor rcx rcx                      -- `rcx := 0` (`cuRefundBase = 0`)
-  let b := emitPush64 b rcx                                -- `[rsp+0] := 0` (dummy retIp -> `OOC` mode)
-  emitJmpFixup b coldStepCoreTgt
+/-- Both entries receive EAX = stream offset. OOC arrives by JMP and
+    restores the entry debit. Deopt arrives by CALL and keeps a refund. -/
+def emitX64ColdOocEntry (b : CodeBuf) (coldStepCoreTgt : UInt32) : CodeBuf :=
+  let b := emitAlu64rr b .add x64Cu rcx
+  let b := emitAlu32rr b .xor rcx rcx
+  emitJmpFixup (emitPush64 b rcx) coldStepCoreTgt
 
-/-- Entry stub for `coldDeoptStepShared` (entered via `CALL` with `eax = deoptStepIdx`,
-    so `[rsp+0]` already holds non-zero `retIp > 1` -> `DEOPT` mode!).
-    Reads 12-byte `(poolByteOff, startPc, cuRefundBase)` from `deoptStepTable + idx * 12`
-    and jumps directly to `coldStepCore`. -/
-def emitX64ColdDeoptEntry (b : CodeBuf) (deoptStepTableTgt coldStepCoreTgt : UInt32) : CodeBuf :=
-  let b := emitLeaRipFixup b rdx deoptStepTableTgt
-  let b := emitLea64Sib b rcx rax rax ⟨1, by decide⟩ 0     -- `rcx := idx * 3`
-  let b := emitLea64Sib b rdx rdx rcx ⟨2, by decide⟩ 0     -- `rdx := &deoptStepTable[idx]`
-  let b := emitMov32rm b rcx rdx 8                         -- `rcx := cuRefundBase`
-  let b := emitMov32rm b rax rdx 0                         -- `rax := poolByteOff`
-  let b := emitMov32rm b rdx rdx 4                         -- `rdx := startPc`
+def emitX64ColdDeoptEntry (b : CodeBuf) (coldStepCoreTgt : UInt32) : CodeBuf :=
+  let b := emitMov32rr b rcx rdx
+  let b := emitShift32imm b .shr rcx 22
+  let b := emitAlu32ri32 b .and rdx 0x3fffff
   emitJmpFixup b coldStepCoreTgt
 
 /-- Entry stub for `coldMidShared` (entered via `CALL rdx` from `.callReg` or mid-block call).
@@ -472,10 +456,9 @@ private def emitX64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
     CodeBuf × Array UInt32 :=
   -- Architectural 1-CU no-op (`0x1E`: `.nop 1` / `.checkedWindow`, `curPc += 1`)
   let st := emitX64ColdCase st coldOpcNop (fun b => b) lblNext1
-  -- LDDW (`0x31`): read next 8-byte `imm64` from `[rdi]`, `rdi += 8`, `ctx.regs[dst] := imm64`, `curPc += 2`
+  -- The dictionary entry for LDDW includes its literal at +8.
   let st := emitX64ColdCase st coldOpcLddw (fun b =>
-    let b := emitMov64rm b r12 rdi 0
-    let b := emitAlu64ri32 b .add rdi 8
+    let b := emitMov64rm b r12 rdx 8
     let b := emitLea64Sib b rdx rbx r11 ⟨3, by decide⟩ 0
     let b := emitMov64mr b rdx 0 r12
     emitAlu64ri32 b .add rsi 2) lblLoop
@@ -662,7 +645,7 @@ private def emitX64ColdMidCases (st : CodeBuf × Array UInt32) (mc : X64ColdMidC
     - All internal branches use symbolic `CodeBuf` target IDs allocated in `targetOffs`. -/
 def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     (coldPoolTgt translateLoad translateStore epilogueCommon : UInt32)
-    (midCfg? : Option X64ColdMidConfig := none) :
+    (midCfg? : Option X64ColdMidConfig := none) (dictBytes : Nat := 0) :
     CodeBuf × Array UInt32 :=
   let (lblLoop, o)            := allocLbl targetOffs0
   let (lblSubCuDecode, o)     := allocLbl o
@@ -714,9 +697,28 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := emitMov64rr buf rsi rdx
   let buf := emitMov64rr buf r9 rcx
   let buf := emitMov64rm buf r8 rsp 0
-  -- 3. Main loop (`lblLoop`)
+  -- OOC/deopt descriptors are relative to the index stream after the dictionary.
+  -- MID enters with a direct word address and looks up the next PC on every step.
+  let (lblWord, o) := allocLbl o
+  let (lblIndex, o) := allocLbl o
+  let (lblNext, o) := allocLbl o
+  let buf := emitMov64rr buf rdx rdi
+  let buf := emitAlu64ri32 buf .cmp r8 1
+  let buf := emitJccFixup buf .e lblWord
+  let buf := emitMov32ri buf rax dictBytes.toUInt32
+  let buf := emitAlu64rr buf .add rdi rax
   let (buf, o) := buf.recordTarget o lblLoop
-  let buf := emitMovzx8rm buf r10 rdi 0                         -- `r10 = rawOpc`
+  let buf := emitMovzx16rm buf rax rdi 0
+  let buf := emitAlu64ri32 buf .add rdi 2
+  let buf := emitAlu32ri32 buf .cmp rax 65535
+  let buf := emitJccFixup buf .ne lblIndex
+  let buf := emitMov32rm buf rax rdi 0
+  let buf := emitAlu64ri32 buf .add rdi 4
+  let (buf, o) := buf.recordTarget o lblIndex
+  let buf := emitLeaRipFixup buf rdx coldPoolTgt
+  let buf := emitLea64Sib buf rdx rdx rax ⟨3, by decide⟩ 0
+  let (buf, o) := buf.recordTarget o lblWord
+  let buf := emitMovzx8rm buf r10 rdx 0
   let buf := emitAlu64ri32 buf .cmp r8 1
   let buf := emitJccFixup buf .a lblDeoptCheck                  -- `r8 > 1 => DEOPT`
   -- `OOC` (`r8 == 0`) or `MIDBLOCK` (`r8 == 1`): check `r15 ≤ 0` FIRST!
@@ -740,23 +742,20 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := emitTest32rr buf r10 r10
   let buf := emitJccFixup buf .e lblDeoptDone
   let buf := emitAlu64ri32 buf .sub r9 1
-  -- 4. Decode 8-byte `ColdOp64` header at `[rdi]`
+  -- 4. Decode the dictionary word at `[rdx]`
   --    `r11 = dst`, `rcx = src`, `rbp = sext16(off)`, `r14 = immU32`, `r12 = regs[dst]`, `r13 = rhs`
   let (buf, o) := buf.recordTarget o lblDecode
-  let buf := emitMovzx8rm buf r11 rdi 1
+  let buf := emitMovzx8rm buf r11 rdx 1
   let buf := emitMov32rr buf rcx r11
   let buf := emitAlu32ri32 buf .and r11 0x0F                    -- `r11 = dst`
   let buf := emitShift32imm buf .shr rcx 4                      -- `rcx = src`
-  let buf := emitMovzx16rm buf rax rdi 2
+  let buf := emitMovzx16rm buf rax rdx 2
   let buf := emitMovsx16_64 buf rbp rax                         -- `rbp = sext16(off)`
-  let buf := emitMov32rm buf r14 rdi 4                          -- `r14 = immU32` (zero-extended)
-  let buf := emitAlu64ri32 buf .add rdi 8                       -- `curPtr += 8`
-  let buf := emitLea64Sib buf rdx rbx r11 ⟨3, by decide⟩ 0
-  let buf := emitMov64rm buf r12 rdx 0                          -- `r12 = regs[dst]`
+  let buf := emitMov32rm buf r14 rdx 4                          -- `r14 = immU32` (zero-extended)
+  let buf := emitMov64rmSib buf r12 rbx r11 ⟨3, by decide⟩ 0
   let buf := emitTest32ri32 buf r10 0x80                        -- `isReg` (bit 7)
   let buf := emitJccFixup buf .e lblRhsImm
-  let buf := emitLea64Sib buf rdx rbx rcx ⟨3, by decide⟩ 0
-  let buf := emitMov64rm buf r13 rdx 0                          -- `r13 = regs[src]`
+  let buf := emitMov64rmSib buf r13 rbx rcx ⟨3, by decide⟩ 0
   let buf := emitJmpFixup buf lblDispatch
   let (buf, o) := buf.recordTarget o lblRhsImm
   let buf := emitMovsxd buf r13 r14                             -- `r13 = sext32(imm)`
@@ -766,7 +765,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := emitAlu32ri32 buf .and rax 0x3F
   let st := emitX64ColdAlu64Cases (buf, o) lblStoreNext1 lblTrapDivZ lblTrapDivOvf
   let st := emitX64ColdAlu32Cases st lblAlu32Fin lblTrapDivZ lblTrapDivOvf
-  let st := emitX64ColdMemAndEndianCases st lblLoop lblStoreNext1 lblNext1
+  let st := emitX64ColdMemAndEndianCases st lblNext lblStoreNext1 lblNext1
     lblTrapAvLoad lblTrapAvStore translateLoad translateStore
   let (buf, o) :=
     match midCfg? with
@@ -785,6 +784,10 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := emitMov64mr buf rdx 0 r12
   let (buf, o) := buf.recordTarget o lblNext1
   let buf := emitAlu64ri32 buf .add rsi 1
+  let (buf, o) := buf.recordTarget o lblNext
+  let buf := if midCfg?.isSome then
+      emitJccFixup (emitAlu64ri32 buf .cmp r8 1) .e lblMidJumpPc
+    else buf
   let buf := emitJmpFixup buf lblLoop
   -- 7. Clean DEOPT return (`lblDeoptDone`): reload `r0..r9`, sync `guest_r10`, refresh `rbp`, `RET`!
   let (buf, o) := buf.recordTarget o lblDeoptDone
@@ -870,9 +873,9 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     -- Positive `.pc_table` entry (`0x40000000 | wordOff`): stay in `coldStepCore` with zero reg reload!
     let buf := emitAlu32ri32 buf .and rax 0x3FFFFFFF
     let buf := emitShift64imm buf .shl rax 3
-    let buf := emitLeaRipFixup buf rdi coldPoolTgt
-    let buf := emitAlu64rr buf .add rdi rax
-    let buf := emitJmpFixup buf lblLoop
+    let buf := emitLeaRipFixup buf rdx coldPoolTgt
+    let buf := emitAlu64rr buf .add rdx rax
+    let buf := emitJmpFixup buf lblWord
     -- Negative `.pc_table` entry (`.directLeader` hot `MachBlock`): reload regs, drop mode, `JMP rax`!
     let (buf, o) := buf.recordTarget o lblMidJumpHot
     let buf := emitMovsxd buf rax rax

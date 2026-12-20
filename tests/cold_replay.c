@@ -1,0 +1,140 @@
+/* cc -std=c11 -O2 -Iinclude tests/cold_replay.c -L.lake/build/lib \
+ *    -Wl,-rpath,$PWD/.lake/build/lib -lleansvm_jit -o cold_replay && ./cold_replay
+ *
+ * Interrupt small programs at every CU boundary. Compare the native path with
+ * the verified interpreter, including trap details and partial stores. */
+#include "trjitt_host.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { uint8_t op, regs; int16_t off; int32_t imm; } Insn;
+_Static_assert(sizeof(Insn) == 8, "unexpected sBPF instruction size");
+
+static unsigned checks;
+
+static void compare(const char *name, const Insn *code, size_t bytes, unsigned depth,
+                    unsigned len, uint64_t arg) {
+    TrjittHostProgram *prog[2];
+    for (unsigned i = 0; i < 2; i++) {
+        TrjittHostConfig cfg = {.max_call_depth = depth, .stack_frame_size = 4096,
+            .flags = i ? TRJITT_HOST_FLAG_EXEC_SEMANTICS : 0};
+        int64_t rc = trjitt_host_compile_with_config((const uint8_t *)code, bytes, 0, 3,
+                                                     &cfg, &prog[i]);
+        if (rc) {
+            fprintf(stderr, "%s compile failed %" PRId64 "\n", name, rc);
+            exit(1);
+        }
+    }
+    int slots = (int)(bytes / 8);
+    int first = slots > 65535 ? slots - 6 : 0;
+    for (int cu = first; cu <= slots + 3; cu++) {
+        uint64_t mem[2][4] = {{7, 19, 31, 47}, {7, 19, 31, 47}};
+        TrjittNativeCtx state[2] = {0};
+        for (unsigned i = 0; i < 2; i++) {
+            TrjittNativeCtx *s = state + i;
+            s->regs[1] = UINT64_C(4) << 32;
+            s->regs[2] = arg;
+            s->regs[3] = 23;
+            s->regs[10] = (UINT64_C(2) << 32) + 4096;
+            s->cu = cu;
+            s->input_ptr = s->input_wptr = (uint8_t *)mem[i];
+            s->input_len = s->input_wlen = len;
+            if (trjitt_host_exec(prog[i], s) != s->exit_code) exit(1);
+        }
+        TrjittNativeCtx *a = state, *b = state + 1;
+        if (a->exit_code != b->exit_code || a->cu != b->cu || a->halt_pc != b->halt_pc ||
+            a->fault_vaddr != b->fault_vaddr || a->fault_kind != b->fault_kind ||
+            a->fault_len != b->fault_len || (!a->exit_code && a->regs[0] != b->regs[0]) ||
+            memcmp(mem[0], mem[1], sizeof(mem[0]))) {
+            fprintf(stderr, "%s budget %d, len %u\n", name, cu, len);
+            for (unsigned i = 0; i < 2; i++) {
+                TrjittNativeCtx *s = state + i;
+                fprintf(stderr, "%s exit %u, cu %" PRId64 ", pc %" PRIu64 ", r0 %" PRIx64
+                        ", fault %u/%u at %" PRIx64 "\n", i ? "reference" : "native",
+                        s->exit_code, s->cu, s->halt_pc, s->regs[0], s->fault_kind,
+                        s->fault_len, s->fault_vaddr);
+            }
+            exit(1);
+        }
+        checks++;
+    }
+    for (unsigned i = 0; i < 2; i++) trjitt_host_free(prog[i]);
+}
+
+#define EXIT_INSN {0x95, 0, 0, 0}
+#define CHECK(name, depth, len, arg) compare(#name, name, sizeof(name), depth, len, arg)
+
+int main(void) {
+    /* A definition before the slice can disappear after propagation. The
+     * original r4 is zero, so using it to replay the load would be wrong. */
+    const Insn windows[] = {
+        {0xbf, 0x14, 0, 0}, {0x79, 0x45, 0, 0}, {0xbf, 0x50, 0, 0},
+        {0x07, 0, 0, 13}, {0x7b, 0x01, 0, 0}, {0x7b, 0x21, 8, 0},
+        {0x79, 0x13, 16, 0}, {0x0f, 0x30, 0, 0}, EXIT_INSN
+    };
+    const Insn math[] = {
+        {0xbf, 0x20, 0, 0}, {0x07, 0, 0, -9}, {0x67, 0, 0, 32},
+        {0xc7, 0, 0, 32}, {0x37, 0, 0, 7}, {0x7b, 0x01, 0, 0},
+        {0x3f, 0x60, 0, 0}, EXIT_INSN
+    };
+    /* Interior entry skips the initial move. LDDW advances two slots at
+     * one CU. The conditional branch must redispatch to the right leader. */
+    const Insn interior[] = {
+        {0x8d, 2, 0, 0}, EXIT_INSN, {0xb7, 3, 0, 1},
+        {0x18, 0, 0, 42}, {0, 0, 0, 1}, {0x7b, 0x01, 0, 0},
+        {0x15, 3, 1, 23}, {0xb7, 0, 0, 0}, EXIT_INSN
+    };
+    const Insn calls[] = {
+        {0x85, 0x10, 0, 2}, {0x85, 0x10, 0, 1}, EXIT_INSN,
+        {0xbf, 0x20, 0, 0}, {0x07, 0, 0, 2}, {0x7b, 0x01, 0, 0}, EXIT_INSN
+    };
+    const Insn shift[] = {
+        {0xbf, 0x28, 0, 0}, {0x67, 8, 0, 13}, {0x77, 2, 0, 51},
+        {0x4f, 0x82, 0, 0}, {0xbf, 0x38, 0, 0}, {0x67, 8, 0, 3},
+        {0x0f, 0x82, 0, 0}, {0x7b, 0x21, 0, 0}, {0x77, 2, 0, 8},
+        {0x57, 2, 0, 65535}, {0x7b, 0x21, 8, 0}, EXIT_INSN
+    };
+    for (unsigned len = 0; len <= 24; len += 8) {
+        CHECK(windows, 3, len, 81);
+        CHECK(math, 3, len, 72);
+        CHECK(shift, 3, len, UINT64_C(0x9876543210abcdef));
+        CHECK(calls, 3, len, 40);
+        CHECK(interior, 3, len, 24);
+    }
+    CHECK(calls, 1, 24, 40);
+    CHECK(interior, 3, 24, 32);
+    /* Exercise both orders of window failure, and taken and untaken paths. */
+    const Insn dual[] = {
+        {0x79, 0x10, 0, 0}, {0x79, 0x26, 0, 0}, {0x0f, 0x60, 0, 0},
+        {0x7b, 0x01, 0, 0}, {0x7b, 0x02, 0, 0}, EXIT_INSN
+    };
+    const Insn branch[] = {
+        {0x79, 0x10, 0, 0}, {0x07, 0, 0, 34}, {0x15, 0, 1, 41},
+        {0xb7, 0, 0, 0}, EXIT_INSN
+    };
+    const Insn diamond[] = {
+        {0xbf, 0x20, 0, 0}, {0xad, 0x32, 1, 0}, {0xbf, 0x30, 0, 0},
+        {0x7b, 0x01, 0, 0}, EXIT_INSN
+    };
+    for (unsigned n = 0; n <= 24; n += 8) {
+        CHECK(dual, 3, n, UINT64_C(0x400000008));
+        CHECK(branch, 3, n, 0);
+        CHECK(diamond, 3, n, 12);
+        CHECK(diamond, 3, n, 42);
+    }
+    /* Cross both the short refund and dictionary index limits. A short
+     * input forces deopt, then the second store faults after the first. */
+    Insn *longrun = calloc(65540, sizeof(Insn));
+    if (!longrun) return 1;
+    longrun[0] = (Insn){0x79, 0x10, 0, 0};
+    for (int i = 1; i < 65537; i++) longrun[i] = (Insn){0x07, 0, 0, i};
+    longrun[65537] = (Insn){0x7b, 0x01, 0, 0};
+    longrun[65538] = (Insn){0x7b, 0x01, 8, 0};
+    longrun[65539] = (Insn)EXIT_INSN;
+    compare("large", longrun, 65540 * sizeof(Insn), 3, 8, 0);
+    free(longrun);
+    printf("%u cold replay checks passed\n", checks);
+    return 0;
+}

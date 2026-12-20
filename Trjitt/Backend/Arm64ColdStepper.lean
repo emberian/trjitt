@@ -369,10 +369,9 @@ private def emitArm64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
     CodeBuf × Array UInt32 :=
   -- Architectural 1-CU no-op (`0x1E`: `.nop 1` / `.checkedWindow`, `curPc += 1`)
   let st := emitArm64ColdCase st coldOpcNop (fun b => b) lblNext1
-  -- LDDW (`0x31`, reads next 8-byte `imm64` from `[x1]`, advances `x1 += 8`, `curPc += 2`)
+  -- LDDW literals occupy the next dictionary word, with no second token.
   let st := emitArm64ColdCase st coldOpcLddw (fun b =>
-    let b := b.emitArm64Word (encodeLdr64 10#5 1#5 0#12)
-    let b := b.emitArm64Word (encodeAddImm64 1#5 1#5 8#12)
+    let b := b.emitArm64Word (encodeLdr64 10#5 xTmp3 1#12)
     let b := b.emitArm64Word (encodeAddReg64 xTmp1 xCtx 6#5 0#2 3#6)
     let b := b.emitArm64Word (encodeStr64 10#5 xTmp1 0#12)
     b.emitArm64Word (encodeAddImm64 2#5 2#5 2#12)) lblLoop
@@ -563,7 +562,7 @@ private def emitArm64ColdMidCases (st : CodeBuf × Array UInt32) (mc : Arm64Cold
     allocated in `targetOffs` (zero hand-counted branch offsets!). -/
 def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     (coldPoolTarget helperLoadSlow helperStoreSlow epOoc epDiv epAv : UInt32)
-    (midCfg? : Option Arm64ColdMidConfig := none) :
+    (midCfg? : Option Arm64ColdMidConfig := none) (dictBytes : Nat := 0) :
     CodeBuf × Array UInt32 :=
   let allocT (o : Array UInt32) : UInt32 × Array UInt32 := (o.size.toUInt32, o.push 0)
   let (lblLoop, o)            := allocT targetOffs0
@@ -605,9 +604,29 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encodeMovReg64 2#5 xTmp2)
   let buf := buf.emitArm64Word (encodeMovReg64 3#5 xTmp3)
   let buf := buf.emitArm64Word (encodeMovReg64 4#5 xWin1)
-  -- 3. Main loop (`lblLoop`)
+  -- MID receives a direct dictionary address. OOC/deopt receive an offset
+  -- into the index stream immediately following the dictionary.
+  let (lblWord, o) := allocT o
+  let (lblIndex, o) := allocT o
+  let (lblNext, o) := allocT o
+  let buf := buf.emitArm64Word (encodeMovReg64 xTmp3 1#5)
+  let buf := buf.emitArm64Word (encCmpImm64 3#5 2#12)
+  let buf := emitBcondToTarget buf Cond.eq lblWord true
+  let buf := emitMovImm64ToBuf buf xTmp1 dictBytes.toUInt64
+  let buf := buf.emitArm64Word (encodeAddReg64 1#5 1#5 xTmp1)
   let o := o.set! lblLoop.toNat buf.bytes.size.toUInt32
-  let buf := buf.emitArm64Word (encodeLdrb 5#5 1#5 0#12)                     -- `x5 = rawOpc`
+  let buf := buf.emitArm64Word (encodeLdrh xTmp1 1#5 0#12)
+  let buf := buf.emitArm64Word (encodeAddImm64 1#5 1#5 2#12)
+  let buf := buf.emitArm64Word (encodeMovz64 xTmp2 65535#16 0#2)
+  let buf := buf.emitArm64Word (encodeCmpReg64 xTmp1 xTmp2)
+  let buf := emitBcondToTarget buf Cond.ne lblIndex true
+  let buf := buf.emitArm64Word (encodeLdr32 xTmp1 1#5 0#12)
+  let buf := buf.emitArm64Word (encodeAddImm64 1#5 1#5 4#12)
+  let o := o.set! lblIndex.toNat buf.bytes.size.toUInt32
+  let buf := emitFixupWord buf (encAdr xTmp3 0#21) coldPoolTarget fixupAdr21
+  let buf := buf.emitArm64Word (encodeAddReg64 xTmp3 xTmp3 xTmp1 0#2 3#6)
+  let o := o.set! lblWord.toNat buf.bytes.size.toUInt32
+  let buf := buf.emitArm64Word (encodeLdrb 5#5 xTmp3 0#12)
   let buf := buf.emitArm64Word (encCmpImm64 3#5 1#12)
   let buf := emitBcondToTarget buf Cond.eq lblDeoptCheck true                -- `mode == 1 => DEOPT`
   -- `OOC` (`mode == 0`) or `MIDBLOCK` (`mode == 2`): check `xCu ≤ 0` FIRST!
@@ -628,15 +647,14 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let o := o.set! lblDeoptCheck.toNat buf.bytes.size.toUInt32
   let buf := emitCbzToTarget buf 5#5 lblDeoptDone true
   let buf := buf.emitArm64Word (encodeSubImm64 4#5 4#5 1#12)
-  -- 4. Decode `ColdOp64` header at `[x1]` (`x6=dst, x7=src, x8=sext16(off), x9=immU32, x10=regs[dst], x11=rhs`)
+  -- 4. Decode `ColdOp64` header at `[xTmp3]` (`x6=dst, x7=src, x8=sext16(off), x9=immU32, x10=regs[dst], x11=rhs`)
   let o := o.set! lblDecode.toNat buf.bytes.size.toUInt32
-  let buf := buf.emitArm64Word (encodeLdrb xTmp1 1#5 1#12)
+  let buf := buf.emitArm64Word (encodeLdrb xTmp1 xTmp3 1#12)
   let buf := buf.emitArm64Word (encodeUbfx64 6#5 xTmp1 0 4)
   let buf := buf.emitArm64Word (encodeUbfx64 7#5 xTmp1 4 4)
-  let buf := buf.emitArm64Word (encodeLdrh 8#5 1#5 1#12)
+  let buf := buf.emitArm64Word (encodeLdrh 8#5 xTmp3 1#12)
   let buf := buf.emitArm64Word (encodeSxth64 8#5 8#5)
-  let buf := buf.emitArm64Word (encodeLdr32 9#5 1#5 1#12)
-  let buf := buf.emitArm64Word (encodeAddImm64 1#5 1#5 8#12)
+  let buf := buf.emitArm64Word (encodeLdr32 9#5 xTmp3 1#12)
   let buf := buf.emitArm64Word (encodeAddReg64 xTmp1 xCtx 6#5 0#2 3#6)
   let buf := buf.emitArm64Word (encodeLdr64 10#5 xTmp1 0#12)
   let buf := buf.emitArm64Word (encodeUbfx64 xTmp1 5#5 7 1)
@@ -651,7 +669,7 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encodeUbfx64 xTmp2 5#5 0 6)
   let st := emitArm64ColdAlu64Cases (buf, o) lblStoreNext1 lblTrapDivZ lblTrapDivOvf
   let st := emitArm64ColdAlu32Cases st lblAlu32Fin lblTrapDivZ lblTrapDivOvf
-  let st := emitArm64ColdMemAndEndianCases st lblLoop lblStoreNext1 lblNext1 lblTrapAv
+  let st := emitArm64ColdMemAndEndianCases st lblNext lblStoreNext1 lblNext1 lblTrapAv
     helperLoadSlow helperStoreSlow
   let (buf, o) :=
     match midCfg? with
@@ -670,6 +688,11 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encodeStr64 10#5 xTmp1 0#12)
   let o := o.set! lblNext1.toNat buf.bytes.size.toUInt32
   let buf := buf.emitArm64Word (encodeAddImm64 2#5 2#5 1#12)
+  let o := o.set! lblNext.toNat buf.bytes.size.toUInt32
+  let buf := if midCfg?.isSome then
+      let b := buf.emitArm64Word (encCmpImm64 3#5 2#12)
+      emitBcondToTarget b Cond.eq lblMidJumpPc true
+    else buf
   let buf := emitBToTarget buf lblLoop
   -- 7. Clean DEOPT return (`lblDeoptDone`): pop `x30`, reload `r0..r10`, refresh `xFrameTop`, `RET`!
   let o := o.set! lblDeoptDone.toNat buf.bytes.size.toUInt32
@@ -739,9 +762,9 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitBlToTarget buf mc.helperResolvePc
     let buf := emitCbzToTarget buf xTmp2 lblMidJumpHot true
     -- Cold-to-cold jump: stay inside `helperColdStep` (`ADR` distance `< 3 KiB << 1 MiB`)!
-    let buf := emitFixupWord buf (encAdr 1#5 0#21) coldPoolTarget fixupAdr21
-    let buf := buf.emitArm64Word (encodeAddReg64 1#5 1#5 xWin0)
-    let buf := emitBToTarget buf lblLoop
+    let buf := emitFixupWord buf (encAdr xTmp3 0#21) coldPoolTarget fixupAdr21
+    let buf := buf.emitArm64Word (encodeAddReg64 xTmp3 xTmp3 xWin0)
+    let buf := emitBToTarget buf lblWord
     -- Hot `.directLeader` jump (`xTmp1 = hotBlockAddr`): pop `x30`, reload regs & `xFrameTop`, `BR xTmp1`!
     let o := o.set! lblMidJumpHot.toNat buf.bytes.size.toUInt32
     let buf := buf.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)

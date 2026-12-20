@@ -59,6 +59,8 @@ typedef struct TrjittExtRegion {
 #define TRJITT_HOST_FLAG_EXEC_SEMANTICS  (1U << 0)
 #define TRJITT_HOST_FLAG_QUICK           (1U << 1)
 #define TRJITT_HOST_FLAG_TIERED          (1U << 2)
+#define TRJITT_HOST_FLAG_LAZY            (1U << 3)
+#define TRJITT_HOST_FLAG_COMPACT         (1U << 4)
 
 /* Compilation / runtime configuration mirroring `Trjitt.Sbpf.AgaveConfig` (`0x20` = 32 bytes).
  * When passed as `cfg != NULL` to `trjitt_host_compile_with_config`, `text_vaddr`,

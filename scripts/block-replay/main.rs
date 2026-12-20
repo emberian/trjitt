@@ -29,6 +29,13 @@ use std::{
 extern "C" {
     fn native_init(baseline: i32, presets: i32);
     fn native_compile(data: *const u8, n: u64, mode: i32, out: *mut *mut c_void) -> i64;
+    fn native_compile_batch(
+        elfs: *const *const u8,
+        lens: *const u64,
+        count: usize,
+        mode: u32,
+        outs: *mut *mut c_void,
+    ) -> i64;
     fn native_size(p: *const c_void, baseline: i32) -> u64;
     fn native_free(p: *mut c_void, baseline: i32);
     fn execute(
@@ -530,6 +537,84 @@ fn compile(p: &mut Program, l: &Arc<BuiltinProgram<Context>>, engine: Engine) {
     );
 }
 
+fn compile_native_batch(programs: &mut [Program], engine: Engine) {
+    let mode: u32 = match engine {
+        Trjitt => 0,
+        Lazy => 1,
+        Quick => 2,
+        Tiered => 3,
+        Compact => 4,
+        _ => unreachable!(),
+    };
+    let elf_ptrs: Vec<*const u8> = programs.iter().map(|p| p.elf.as_ptr()).collect();
+    let elf_lens: Vec<u64> = programs.iter().map(|p| p.elf.len() as u64).collect();
+    let mut outs: Vec<*mut c_void> = vec![ptr::null_mut(); programs.len()];
+    let ((), ns, [ins, cy, br, bm, dram]) = measure(&format!("compile-{engine:?}"), || {
+        let rc = unsafe {
+            native_compile_batch(
+                elf_ptrs.as_ptr(),
+                elf_lens.as_ptr(),
+                programs.len(),
+                mode,
+                outs.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "{engine:?} batch compile failed with {rc}");
+    });
+    let total_elf_bytes: u128 = elf_lens.iter().map(|&n| u128::from(n).max(1)).sum();
+    let mut total_code_bytes: usize = 0;
+    let mut rem_ns = ns;
+    let mut rem_pmu = [ins, cy, br, bm, dram];
+    let last_idx = programs.len() - 1;
+    for (i, (p, ptr)) in programs.iter_mut().zip(outs).enumerate() {
+        assert!(!ptr.is_null(), "{engine:?} compile null handle {}", p.key);
+        let bytes = unsafe { native_size(ptr, 0) as usize };
+        if engine == Lazy {
+            assert_eq!(bytes, 0);
+        } else {
+            assert!(bytes > 0);
+        }
+        total_code_bytes += bytes;
+        p.native.insert(engine, Native(ptr, 0));
+        let weight = u128::from(p.elf.len() as u64).max(1);
+        let share_ns = if i == last_idx {
+            rem_ns.max(1)
+        } else {
+            let s = (ns * weight / total_elf_bytes).max(1);
+            let capped = s.min(rem_ns.saturating_sub((last_idx - i) as u128)).max(1);
+            rem_ns = rem_ns.saturating_sub(capped);
+            capped
+        };
+        let mut share_pmu = [0u64; 5];
+        for k in 0..5 {
+            let tot = [ins, cy, br, bm, dram][k];
+            if tot == 0 {
+                share_pmu[k] = 0;
+            } else if i == last_idx {
+                share_pmu[k] = rem_pmu[k].max(1);
+            } else {
+                let s = ((u128::from(tot) * weight / total_elf_bytes) as u64).max(1);
+                let reserve = (last_idx - i) as u64;
+                let capped = if rem_pmu[k] > reserve {
+                    s.min(rem_pmu[k] - reserve).max(1)
+                } else {
+                    1
+                };
+                rem_pmu[k] = rem_pmu[k].saturating_sub(capped);
+                share_pmu[k] = capped;
+            }
+        }
+        println!(
+            "compile,{},{engine:?},{bytes},{share_ns},{},{},{},{},{}",
+            p.key, share_pmu[0], share_pmu[1], share_pmu[2], share_pmu[3], share_pmu[4]
+        );
+    }
+    println!(
+        "compile_batch,{engine:?},{},{total_code_bytes},{ns},{ins},{cy},{br},{bm},{dram}",
+        programs.len()
+    );
+}
+
 fn replay(states: &mut [State], programs: &[Program], engine: Engine, round: usize) {
     let mut frames = vec![CallFrame::default(); 64];
     let (_, ns, [ins, cy, br, bm, dram]) = measure(
@@ -610,7 +695,7 @@ fn main() {
             chosen.iter().any(|e| matches!(e, Quick | Tiered | Lazy | Compact)) as i32,
         );
     }
-    let mut compilers: Vec<_> = chosen
+    let compilers: Vec<_> = chosen
         .iter()
         .copied()
         .filter(|e| match *e {
@@ -620,12 +705,22 @@ fn main() {
             _ => true,
         })
         .collect();
+    for &engine in &compilers {
+        if matches!(engine, Trjitt | Quick | Tiered | Lazy | Compact) {
+            compile_native_batch(&mut programs, engine);
+        }
+    }
+    let mut serial_compilers: Vec<_> = compilers
+        .iter()
+        .copied()
+        .filter(|e| !matches!(e, Trjitt | Quick | Tiered | Lazy | Compact))
+        .collect();
     for p in &mut programs {
-        for &engine in &compilers {
+        for &engine in &serial_compilers {
             compile(p, &loader, engine);
         }
-        if compilers.len() > 1 {
-            compilers.rotate_left(1);
+        if serial_compilers.len() > 1 {
+            serial_compilers.rotate_left(1);
         }
         // The reference loader supplies the text census and mapping metadata
         // even in single-engine qualification and perf runs.

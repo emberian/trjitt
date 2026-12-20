@@ -347,13 +347,46 @@ private def debitBlock (s : EmitState) (pc cost : Nat) : EmitState :=
     let b := emitAlu64ri32 b .add x64Cu (Int32.ofInt cost)
     emitJmpFixup (emitMov32ri b rdx pc.toUInt32) t.coldStepCore
 
+private def collectCompactBlocksLoop (ir : PackedIrProg) (n : Nat) :
+    Nat → Nat → Array UInt32 → Array UInt64 → Array UInt32 × Array UInt64
+  | 0, _, leaders, blkMeta => (leaders, blkMeta)
+  | rem + 1, pc, leaders, blkMeta =>
+    if pc >= n then (leaders, blkMeta)
+    else
+      let block := nextBlock ir pc
+      let cost := block.insnCount
+      collectCompactBlocksLoop ir n rem block.endPc
+        (leaders.push pc.toUInt32)
+        (blkMeta.push ((pc.toUInt64 <<< 32) ||| cost.toUInt64))
+
+private def emitCompactInsnLoop (ir : PackedIrProg) (plan : MachPlan) (cost : Nat) :
+    Nat → Nat → Nat → EmitState → EmitState
+  | 0, _, _, st => st
+  | rem + 1, i, cur, st =>
+    let op := decoded ir cur
+    let st' := emitOp ir plan st cur (cost - i - 1) op true
+    emitCompactInsnLoop ir plan cost rem (i + 1) (cur + opSlotAdvance op) st'
+
+private def emitCompactBlockLoop (ir : PackedIrProg) (plan : MachPlan) (blkMeta : Array UInt64) :
+    Nat → Nat → EmitState → EmitState
+  | 0, _, st => st
+  | rem + 1, bi, st =>
+    let pk := blkMeta[bi]!
+    let bpc := (pk >>> 32).toUInt32
+    let cost := pk.toUInt32.toNat
+    let st1 := debitBlock (st.markTargetHere bpc) bpc.toNat cost
+    let st2 := emitCompactInsnLoop ir plan cost cost 0 bpc.toNat st1
+    emitCompactBlockLoop ir plan blkMeta rem (bi + 1) st2
+
 /-- Compact eager code covers every decoded instruction, including uncalled
     handlers. For each 64 PCs, two masks identify the leaders. A stream
     offset points at the first leader's absolute code offset followed by
     byte-sized deltas (255 escapes to a full offset). Only an interior
-    indirect landing or interrupted block needs further emission. -/
-@[export trjitt_compact_runtime]
-def compact (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × Array UInt32 := Id.run do
+    indirect landing or interrupted block needs further emission.
+    When `workers > 1` and `ir.numSlots ≥ 2048`, partitions block emission
+    across `workers` ranges via `X64Emit.parallelBlocks` with bit-identical output. -/
+def compactWithWorkers (workers : Nat) (ir : PackedIrProg) (owner callback table : UInt64) :
+    ByteArray × Array UInt32 := Id.run do
   let (shared, helpers) := runtime ir owner callback table
   let n := ir.numSlots
   let plan : MachPlan := {
@@ -361,23 +394,61 @@ def compact (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × A
     hasInternalCalls := true, hasSyscalls := true, hasCallReg := true, entryPc := ir.entryPc.toUInt32,
     entryBlockId := 0, blocks := #[], coldOocDescs := #[], faultDescs := #[], callxTable := #[] }
   let t := mkFixedTargets n
+  let initTargets := Array.replicate n 0 ++ helpers
+  let fixed := initTargets.size
   let mut s : EmitState := {
-    targets := t, targetOffs := Array.replicate n 0 ++ helpers,
-    cb := (CodeBuf.emptyWithCapacity (n*12+shared.size) 1 (n+32)).emitByteArray shared,
+    targets := t, targetOffs := initTargets,
+    cb := (CodeBuf.emptyWithCapacity (n*12+shared.size) 1 fixed).emitByteArray shared,
     faultDescs := #[], faultStubs := #[], exitStubs := #[], coldDeopts := #[] }
-  let mut pc := 0
-  let mut leaders := #[]
-  for _ in [:n] do
-    if pc >= n then break
-    let block := nextBlock ir pc
-    let cost := block.insnCount
-    s := s.markTargetHere pc.toUInt32
-    leaders := leaders.push pc.toUInt32
-    s := debitBlock s pc cost
-    for i in [:cost] do
-      let op := decoded ir pc
-      s := emitOp ir plan s pc (cost-i-1) op true
-      pc := pc + opSlotAdvance op
+  let mut leaders : Array UInt32 := #[]
+  if workers ≤ 1 || n < 2048 then
+    let mut pc := 0
+    for _ in [:n] do
+      if pc >= n then break
+      let block := nextBlock ir pc
+      let cost := block.insnCount
+      s := s.markTargetHere pc.toUInt32
+      leaders := leaders.push pc.toUInt32
+      s := debitBlock s pc cost
+      for i in [:cost] do
+        let op := decoded ir pc
+        s := emitOp ir plan s pc (cost-i-1) op true
+        pc := pc + opSlotAdvance op
+  else
+    let (ls, blkMeta) := collectCompactBlocksLoop ir n n 0
+      (Array.emptyWithCapacity (n / 4 + 1)) (Array.emptyWithCapacity (n / 4 + 1))
+    leaders := ls
+    let numBlocks := blkMeta.size
+    let startPcOf := fun (i : Nat) => (blkMeta[i]! >>> 32).toNat
+    let hasNearBackEdge := fun (cutPc : Nat) => Id.run do
+      let scanEnd := min n (cutPc + 40)
+      for sIdx in [cutPc : scanEnd] do
+        let raw := Trjitt.FastByteSlab.baReadU64LE ir.rawText (8 * sIdx)
+        let opc := raw.toUInt8
+        let cls := opc &&& 7
+        if (cls == 5 || cls == 6) && opc != 0x85 && opc != 0x8d && opc != 0x95 then
+          let off := Int16.ofUInt16 (raw >>> 16).toUInt16
+          if off.toInt < 0 then
+            let dest := (sIdx + 1 : Int) + off.toInt
+            if dest < (cutPc : Int) && (cutPc : Int) - dest ≤ 64 then
+              return true
+      return false
+    let cut := fun (idx : Nat) => Id.run do
+      if idx == 0 || idx >= numBlocks then return idx
+      let lim := min numBlocks (idx + 128)
+      for j in [idx : lim] do
+        let prevStart := startPcOf (j - 1)
+        let curStart := startPcOf j
+        if curStart > prevStart && ir.rawText.get! (8 * (curStart - 1)) == 0x95 &&
+           !hasNearBackEdge curStart then
+          return j
+      for j in [idx : lim] do
+        if !hasNearBackEdge (startPcOf j) then
+          return j
+      return idx
+    let emitRange := fun (start : EmitState) (r : ParallelEmit.Span) =>
+      emitCompactBlockLoop ir plan blkMeta (r.hi - r.lo) r.lo start
+    s := X64Emit.parallelBlocks numBlocks startPcOf workers fixed cut emitRange s
   s := s.withCb fun b => emitJmpFixup b t.overrunStub
   s := faults s
   let offs := s.targetOffs
@@ -403,6 +474,15 @@ def compact (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × A
       pos := pos + 1
     index := ((index.emitU32LE mask.toUInt32).emitU32LE (mask >>> 32).toUInt32).emitU32LE offset
   return (code ++ index.bytes ++ stream.bytes, helpers.set! 17 code.size.toUInt32)
+
+@[export trjitt_compact_runtime]
+def compact (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × Array UInt32 :=
+  compactWithWorkers 1 ir owner callback table
+
+@[export trjitt_compact_runtime_workers]
+def compactRuntimeWorkers (workers : UInt32) (ir : PackedIrProg) (owner callback table : UInt64) :
+    ByteArray × Array UInt32 :=
+  compactWithWorkers workers.toNat ir owner callback table
 
 /-- Follow fallthrough first, then pending branches. A guest call has
     only its continuation as a successor. On a failed debit compile the

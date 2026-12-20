@@ -774,13 +774,15 @@ static void test_dispatch_boundaries(void) {
     uint8_t *elf = build_sbpf_elf(3, (uint8_t *)code, sizeof(code), NULL, 0, 0, &n);
     LeanSvmJitBatchItem jobs[] = {
         {elf, n, LEAN_SVM_MODE_QUICK}, {elf, n, LEAN_SVM_MODE_ON_THE_FLY},
-        {elf, n, LEAN_SVM_MODE_COMPACT}, {elf, n, LEAN_SVM_MODE_FULL}
+        {elf, n, LEAN_SVM_MODE_COMPACT}, {elf, n, LEAN_SVM_MODE_FULL},
+        {elf, n, LEAN_SVM_MODE_COMPACT}, {elf, n, LEAN_SVM_MODE_ON_THE_FLY},
+        {elf, n, LEAN_SVM_MODE_COMPACT}, {elf, n, LEAN_SVM_MODE_ON_THE_FLY}
     };
-    LeanSvmJitBatchResult results[4];
-    CHECK(!lean_svm_jit_compile_batch_with_mode(jobs, 4, results), "mixed dispatch batch");
+    LeanSvmJitBatchResult results[8];
+    CHECK(!lean_svm_jit_compile_batch_with_mode(jobs, 8, results), "mixed dispatch batch");
     free(elf);
     const unsigned targets[] = {2, 63, 64, 115, 255, 256, 257, 511, 512, 519, 520};
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < 8; ++i) {
         CHECK(!results[i].status, "dispatch batch item");
         for (size_t j = 0; j < sizeof(targets)/sizeof(*targets); ++j) {
             unsigned pc = targets[j];
@@ -818,6 +820,21 @@ static void test_presets(void) {
     forced.flags |= TRJITT_HOST_FLAG_TIERED;
     CHECK(trjitt_host_compile_with_config((uint8_t *)text, sizeof(text), 4, 0, &forced, &p) == -1 &&
           p == NULL, "refuse conflicting flags");
+    for (unsigned m = 0; m < 2; ++m) {
+        uint32_t hflag = m ? TRJITT_HOST_FLAG_COMPACT : TRJITT_HOST_FLAG_LAZY;
+        TrjittHostConfig lcfg = {.max_call_depth = 64, .flags = hflag};
+        CHECK(trjitt_host_compile_with_registries((uint8_t *)text, sizeof(text), 1, 0,
+              &lcfg, NULL, 0, pairs, 1, &p) == 0, "compile lazy/compact host registry");
+#if defined(__x86_64__)
+        CHECK(trjitt_host_active_preset(p) == (int32_t)hflag, "host active preset lazy/compact");
+        CHECK((trjitt_host_code_len(p) == 0) == (hflag == TRJITT_HOST_FLAG_LAZY),
+              "host lazy=0 / compact>0 initial code_len");
+#endif
+        TrjittNativeCtx hctx = {.cu = 100};
+        CHECK(trjitt_host_exec(p, &hctx) == 0 && hctx.regs[0] == 42, "exec lazy/compact host registry");
+        CHECK(trjitt_host_code_len(p) > 0, "active bytes > 0 after host lazy/compact exec");
+        trjitt_host_free(p);
+    }
     CHECK(trjitt_host_compile_with_registries((uint8_t *)text, sizeof(text), 1, 0,
           &cfg, NULL, 0, pairs, 1, &p) == 0, "compile tiered registry");
     memset(text, 0xff, sizeof(text));

@@ -25,6 +25,12 @@ def main (paths : List String) : IO Unit := do
       let ir := preset.pass.run p
       let cfg := FastFrontend.buildBlockBoundsCfg ir
       let plan := buildMachPlan ir cfg
+      let planPar := buildMachPlanWithWorkers 8 ir cfg
+      unless plan.blocks.size == planPar.blocks.size &&
+             plan.coldOocDescs == planPar.coldOocDescs &&
+             plan.faultDescs == planPar.faultDescs &&
+             plan.callxTable == planPar.callxTable do
+        throw <| IO.userError s!"{path} {repr preset} buildMachPlanWithWorkers mismatch"
       let x := X64Emit.compileX64Layout ir plan
       let a := Arm64Emit.compileArm64Body ir plan
       for workers in [3,8] do
@@ -41,3 +47,11 @@ def main (paths : List String) : IO Unit := do
         unless !code.isEmpty && code == CAbiExports.compileParallel 8 preset arch ir plan do
           throw <| IO.userError s!"{path} target {arch} fixed-up bytes"
       IO.println s!"{path} {repr preset} {plan.blocks.size} blocks, both layouts and images identical"
+    let .ok irLazy := X64Lazy.verify ver { textVaddr := rel.textVaddr } rel.text rel.entryPc
+      | throw <| IO.userError s!"{path} X64Lazy.verify failed"
+    let c1 := X64Lazy.compact irLazy 0x10000 0x20000 0x30000
+    for workers in [3, 8, 16] do
+      let cw := X64Lazy.compactWithWorkers workers irLazy 0x10000 0x20000 0x30000
+      unless c1.1 == cw.1 && c1.2 == cw.2 do
+        throw <| IO.userError s!"{path} compactWithWorkers {workers} byte mismatch"
+    IO.println s!"{path} compact {c1.1.size} bytes identical across 1/3/8/16 workers"

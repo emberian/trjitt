@@ -4,14 +4,24 @@
  * backed by verified Lean 4 `Trjitt.CAbiExports` (`@[export trjitt_cabi_*]`)
  * and a persistent, thread-safe, zero-alloc W^X native code arena cache.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "../include/lean_svm_jit.h"
 #include "../include/trjitt_host.h"
 #include "../include/trjitt_wx_internal.h"
 #include "../include/trjitt_cache_internal.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ============================================================================
  * Compile-time ABI layout assertions (must match `lean_svm_jit.h` & `trjitt_ffi.c`)
@@ -86,27 +96,37 @@ extern void trjitt_to_lean_svm_ctx(
 
 /* Lean 4 runtime & `@[export trjitt_cabi_*]` declarations from `Trjitt/CAbiExports.lean`. */
 extern void lean_initialize_runtime_module(void);
+extern void lean_init_task_manager_using(unsigned num_workers);
+extern void lean_initialize_thread(void);
+extern void lean_finalize_thread(void);
 extern lean_object *initialize_trjitt_Trjitt_CAbiExports(uint8_t builtin);
 
 extern uint64_t trjitt_cabi_abi_version(uint32_t unused);
 extern lean_obj_res trjitt_cabi_parse_elf(lean_obj_arg elf);
 extern uint64_t trjitt_cabi_verify_sbpf(lean_obj_arg code, uint32_t sbpf_ver);
-extern lean_obj_res trjitt_cabi_compile_code_preset(uint8_t quick,
+extern lean_obj_res trjitt_cabi_compile_code_preset_workers(
+    uint32_t workers, uint8_t quick,
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch
 );
-extern lean_obj_res trjitt_cabi_compile_code_with_config_preset(uint8_t quick,
+extern lean_obj_res trjitt_cabi_compile_code_with_config_preset_workers(
+    uint32_t workers, uint8_t quick,
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch,
     uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
     uint8_t enable_stack_frame_gaps
 );
-extern lean_obj_res trjitt_cabi_compile_code_with_registries_preset(uint8_t quick,
+extern lean_obj_res trjitt_cabi_compile_code_with_registries_preset_workers(
+    uint32_t workers, uint8_t quick,
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch,
     uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
     uint8_t enable_stack_frame_gaps,
     lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs
 );
-extern lean_obj_res trjitt_cabi_compile_batch(lean_obj_arg jobs, uint32_t arch);
-extern lean_obj_res trjitt_cabi_compile_elf_preset(uint8_t quick, lean_obj_arg elf, uint32_t arch);
+extern lean_obj_res trjitt_cabi_compile_batch_workers(
+    lean_obj_arg jobs, uint32_t arch, uint32_t total_workers
+);
+extern lean_obj_res trjitt_cabi_compile_elf_preset_workers(
+    uint32_t workers, uint8_t quick, lean_obj_arg elf, uint32_t arch
+);
 extern lean_obj_res trjitt_cabi_sem_prepare(
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver,
     uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
@@ -122,8 +142,42 @@ extern lean_obj_res trjitt_cabi_sem_exec(lean_obj_arg prog, uint64_t ctx_ptr);
 #endif
 
 /* ============================================================================
- * Thread-safe one-time Lean 4 runtime initialization
+ * CPU-Affinity Worker Detection & Thread-Safe One-Time Lean 4 Task Pool Init
  * ============================================================================ */
+
+static uint32_t cabi_env_threads(void) {
+    const char *env = getenv("TRJITT_THREADS");
+    if (!env || !*env) return 0U;
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || val < 1L) return 0U;
+    if (val > 64L) return 64U;
+    return (uint32_t)val;
+}
+
+static uint32_t cabi_sysconf_cpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 1L) return 1U;
+    if (n > 32L) return 32U;
+    return (uint32_t)n;
+}
+
+static uint32_t cabi_effective_workers(void) {
+    uint32_t env_t = cabi_env_threads();
+    if (env_t >= 1U) return env_t;
+#ifdef __linux__
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(cpu_set_t), &mask) == 0) {
+        int count = CPU_COUNT(&mask);
+        if (count >= 1) {
+            return (count > 32) ? 32U : (uint32_t)count;
+        }
+    }
+#endif
+    return cabi_sysconf_cpus();
+}
 
 static pthread_once_t g_cabi_lean_once = PTHREAD_ONCE_INIT;
 static int g_cabi_lean_ok = 0;
@@ -134,6 +188,20 @@ static void cabi_init_lean_runtime_once(void) {
     if (lean_io_result_is_ok(res)) {
         lean_dec_ref(res);
         lean_io_mark_end_initialization();
+        uint32_t env_t = cabi_env_threads();
+        uint32_t pool_threads;
+        if (env_t == 1U) {
+            pool_threads = 1U;
+        } else if (env_t > 1U) {
+            pool_threads = env_t;
+        } else {
+            uint32_t eff = cabi_effective_workers();
+            uint32_t sys = cabi_sysconf_cpus();
+            pool_threads = (eff > sys) ? eff : sys;
+            if (pool_threads < 1U) pool_threads = 1U;
+            if (pool_threads > 32U) pool_threads = 32U;
+        }
+        lean_init_task_manager_using((unsigned)pool_threads);
         g_cabi_lean_ok = 1;
     } else {
         lean_dec_ref(res);
@@ -257,14 +325,21 @@ static uint32_t cabi_default_mode(void) {
     const char *value = getenv("TRJITT_OPT_PRESET");
     if (value && !strcmp(value, "quick")) return LEAN_SVM_MODE_QUICK;
     if (value && (!strcmp(value, "auto") || !strcmp(value, "tiered"))) return LEAN_SVM_MODE_TIERED;
+    if (value && (!strcmp(value, "lazy") || !strcmp(value, "on-the-fly"))) return LEAN_SVM_MODE_ON_THE_FLY;
+    if (value && !strcmp(value, "compact")) return LEAN_SVM_MODE_COMPACT;
     return LEAN_SVM_MODE_FULL;
 }
 
 static uint32_t cabi_host_mode(const TrjittHostConfig *cfg) {
-    uint32_t flags = cfg ? cfg->flags : 0;
-    if (flags & TRJITT_HOST_FLAG_QUICK)
-        return (flags & TRJITT_HOST_FLAG_TIERED) ? UINT32_MAX : LEAN_SVM_MODE_QUICK;
-    return (flags & TRJITT_HOST_FLAG_TIERED) ? LEAN_SVM_MODE_TIERED : cabi_default_mode();
+    uint32_t flags = cfg ? cfg->flags : 0U;
+    uint32_t mode_bits = flags & (TRJITT_HOST_FLAG_QUICK | TRJITT_HOST_FLAG_TIERED |
+                                  TRJITT_HOST_FLAG_LAZY | TRJITT_HOST_FLAG_COMPACT);
+    if ((mode_bits & (mode_bits - 1U)) != 0U) return UINT32_MAX;
+    if (mode_bits == TRJITT_HOST_FLAG_QUICK) return LEAN_SVM_MODE_QUICK;
+    if (mode_bits == TRJITT_HOST_FLAG_TIERED) return LEAN_SVM_MODE_TIERED;
+    if (mode_bits == TRJITT_HOST_FLAG_LAZY) return LEAN_SVM_MODE_ON_THE_FLY;
+    if (mode_bits == TRJITT_HOST_FLAG_COMPACT) return LEAN_SVM_MODE_COMPACT;
+    return cabi_default_mode();
 }
 
 /* The root object owns the verified image, the immutable mappings and
@@ -295,7 +370,11 @@ typedef struct CabiLazy {
 } CabiLazy;
 
 extern lean_obj_res trjitt_lazy_prepare(lean_obj_arg, uint8_t, uint64_t, uint32_t);
-extern lean_obj_res trjitt_compact_runtime(lean_obj_arg, uint64_t, uint64_t, uint64_t);
+extern lean_obj_res trjitt_lazy_prepare_host(
+    lean_obj_arg, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint8_t,
+    lean_obj_arg, lean_obj_arg
+);
+extern lean_obj_res trjitt_compact_runtime_workers(uint32_t, lean_obj_arg, uint64_t, uint64_t, uint64_t);
 extern lean_obj_res trjitt_lazy_runtime(lean_obj_arg, uint64_t, uint64_t, uint64_t);
 extern lean_obj_res trjitt_lazy_function(lean_obj_arg, uint32_t, uint8_t, uint64_t,
                                          uint64_t, lean_obj_arg, lean_obj_arg);
@@ -467,15 +546,19 @@ static void *lazy_resolve(CabiLazy *p, uint32_t pc, uint32_t slow) {
     return fn;
 }
 
-static void *start_runtime(CabiLazy *p, int compact) {
+static void *start_runtime(CabiLazy *p, int compact, uint32_t workers) {
     void *fn = __atomic_load_n(&p->runtime, __ATOMIC_ACQUIRE);
     if (!fn) {
         pthread_mutex_lock(&p->lock);
         fn = p->runtime;
         if (!fn) {
             lean_inc_ref(p->ir);
-            lean_object *r = (compact ? trjitt_compact_runtime : trjitt_lazy_runtime)(
-                p->ir, (uintptr_t)p, (uintptr_t)lazy_resolve, (uintptr_t)p->pages);
+            lean_object *r = compact
+                ? trjitt_compact_runtime_workers(
+                    workers < 1U ? 1U : workers,
+                    p->ir, (uintptr_t)p, (uintptr_t)lazy_resolve, (uintptr_t)p->pages)
+                : trjitt_lazy_runtime(
+                    p->ir, (uintptr_t)p, (uintptr_t)lazy_resolve, (uintptr_t)p->pages);
             fn = lazy_publish(p, lean_ctor_get(r, 0));
             if (fn) {
                 p->helpers = lean_ctor_get(r, 1);
@@ -500,7 +583,7 @@ static void *start_runtime(CabiLazy *p, int compact) {
 }
 
 static int64_t lazy_run(CabiLazy *p, TrjittNativeCtx *ctx) {
-    void *fn = start_runtime(p, 0);
+    void *fn = start_runtime(p, 0, 1U);
     if (!fn) return -10;
     pthread_mutex_lock(&p->lock);
     if (p->broken) {
@@ -683,21 +766,24 @@ static int64_t cabi_materialize(lean_object *res, int elf, uint8_t quick,
     return 0;
 }
 
-static int64_t cabi_compile_once(CabiInput in, uint8_t quick, CabiCodeObj **out, CabiElfMeta *meta) {
+static int64_t cabi_compile_once(CabiInput in, uint8_t quick, uint32_t workers,
+                                 CabiCodeObj **out, CabiElfMeta *meta) {
+    uint32_t w = (workers < 1U) ? 1U : workers;
     lean_object *res;
     if (in.elf) {
-        res = trjitt_cabi_compile_elf_preset(quick, in.bytes, in.arch);
+        res = trjitt_cabi_compile_elf_preset_workers(w, quick, in.bytes, in.arch);
     } else if (in.syscalls) {
-        res = trjitt_cabi_compile_code_with_registries_preset(
-            quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch, in.cfg.text_vaddr,
+        res = trjitt_cabi_compile_code_with_registries_preset_workers(
+            w, quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch, in.cfg.text_vaddr,
             in.cfg.max_call_depth, in.cfg.stack_frame_size, !!in.cfg.enable_stack_frame_gaps,
             in.syscalls, in.functions);
     } else if (in.configured) {
-        res = trjitt_cabi_compile_code_with_config_preset(
-            quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch, in.cfg.text_vaddr,
+        res = trjitt_cabi_compile_code_with_config_preset_workers(
+            w, quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch, in.cfg.text_vaddr,
             in.cfg.max_call_depth, in.cfg.stack_frame_size, !!in.cfg.enable_stack_frame_gaps);
     } else {
-        res = trjitt_cabi_compile_code_preset(quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch);
+        res = trjitt_cabi_compile_code_preset_workers(
+            w, quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch);
     }
 
     return cabi_materialize(res, in.elf, quick, out, meta);
@@ -711,7 +797,17 @@ static void cabi_share_input(lean_object *bytes) {
 }
 
 static int64_t lazy_prepare(CabiInput in, CabiCodeObj **out, CabiElfMeta *meta) {
-    lean_object *r = trjitt_lazy_prepare(in.bytes, in.elf, in.entry_pc, in.sbpf_ver);
+    lean_object *r;
+    if (!in.elf && (in.syscalls != NULL || in.functions != NULL || in.configured)) {
+        lean_object *sys_ba = in.syscalls ? in.syscalls : lean_alloc_sarray(1, 0, 0);
+        lean_object *fn_ba  = in.functions ? in.functions : lean_alloc_sarray(1, 0, 0);
+        r = trjitt_lazy_prepare_host(
+            in.bytes, in.entry_pc, in.sbpf_ver,
+            in.cfg.text_vaddr, in.cfg.max_call_depth, in.cfg.stack_frame_size,
+            !!in.cfg.enable_stack_frame_gaps, sys_ba, fn_ba);
+    } else {
+        r = trjitt_lazy_prepare(in.bytes, in.elf, in.entry_pc, in.sbpf_ver);
+    }
     lean_object *m = lean_ctor_get(r, 0);
     int64_t rc = (int64_t)lean_unbox_uint64(lean_array_get_core(m, 0));
     if (rc) {
@@ -760,11 +856,13 @@ static int64_t lazy_prepare(CabiInput in, CabiCodeObj **out, CabiElfMeta *meta) 
     return 0;
 }
 
-static int64_t cabi_compile(CabiInput in, uint32_t mode, CabiCodeObj **out, CabiElfMeta *meta) {
+static int64_t cabi_compile_workers(CabiInput in, uint32_t mode, uint32_t workers,
+                                    CabiCodeObj **out, CabiElfMeta *meta) {
     if ((mode == LEAN_SVM_MODE_ON_THE_FLY || mode == LEAN_SVM_MODE_COMPACT) &&
         in.arch == TRJITT_ARCH_X86_64) {
         int64_t status = lazy_prepare(in, out, meta);
-        if (!status && mode == LEAN_SVM_MODE_COMPACT && !start_runtime((*out)->lazy, 1)) {
+        if (!status && mode == LEAN_SVM_MODE_COMPACT &&
+            !start_runtime((*out)->lazy, 1, workers)) {
             cabi_code_obj_release(*out);
             *out = NULL;
             return -10;
@@ -783,13 +881,17 @@ static int64_t cabi_compile(CabiInput in, uint32_t mode, CabiCodeObj **out, Cabi
         cabi_share_input(in.functions);
         tier->input = in;
     }
-    int64_t rc = cabi_compile_once(in, mode == LEAN_SVM_MODE_QUICK || tier, out, meta);
+    int64_t rc = cabi_compile_once(in, mode == LEAN_SVM_MODE_QUICK || tier, workers, out, meta);
     if (!rc) (*out)->tier = tier;
     else if (tier) {
         cabi_drop_input(in);
         free(tier);
     }
     return rc;
+}
+
+static int64_t cabi_compile(CabiInput in, uint32_t mode, CabiCodeObj **out, CabiElfMeta *meta) {
+    return cabi_compile_workers(in, mode, cabi_effective_workers(), out, meta);
 }
 
 static CabiCodeObj *cabi_active(CabiCodeObj *obj) {
@@ -825,8 +927,10 @@ static int64_t cabi_invoke(CabiCodeObj *obj, TrjittNativeCtx *ctx) {
         if (!__atomic_compare_exchange_n(&tier->call_count, &n, n + 1, 1,
                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
         if (n + 1 == LEAN_SVM_TIER_THRESHOLD) {
+            uint32_t eff = cabi_effective_workers();
+            uint32_t promo_workers = (eff / 2U >= 1U) ? (eff / 2U) : 1U;
             CabiCodeObj *full = NULL;
-            int64_t rc = cabi_compile_once(tier->input, 0, &full, NULL);
+            int64_t rc = cabi_compile_once(tier->input, 0, promo_workers, &full, NULL);
             tier->input = (CabiInput){0};
             if (!rc) __atomic_store_n(&tier->full, full, __ATOMIC_RELEASE);
         }
@@ -847,19 +951,29 @@ static int64_t cabi_invoke(CabiCodeObj *obj, TrjittNativeCtx *ctx) {
     return ctx->exit_code;
 }
 
-static int64_t cabi_compile_elf_to_obj(
-    const uint8_t *elf, uint64_t elf_len, uint32_t arch, uint32_t mode,
+static int64_t cabi_compile_elf_to_obj_workers(
+    const uint8_t *elf, uint64_t elf_len, uint32_t arch, uint32_t mode, uint32_t workers,
     CabiCodeObj **out_obj, uint32_t *out_ver, uint64_t *out_entry_pc, uint64_t *out_rodata_vaddr
 ) {
     if (!cabi_ensure_lean()) return -10;
     CabiElfMeta meta;
     CabiInput in = { .bytes = trjitt_mk_lean_byte_array(elf, (size_t)elf_len), .arch = arch, .elf = 1 };
-    int64_t rc = cabi_compile(in, mode, out_obj, &meta);
+    int64_t rc = cabi_compile_workers(in, mode, workers, out_obj, &meta);
     if (rc) return rc;
     *out_ver = meta.version;
     *out_entry_pc = meta.entry_pc;
     *out_rodata_vaddr = meta.rodata_vaddr;
     return 0;
+}
+
+static int64_t cabi_compile_elf_to_obj(
+    const uint8_t *elf, uint64_t elf_len, uint32_t arch, uint32_t mode,
+    CabiCodeObj **out_obj, uint32_t *out_ver, uint64_t *out_entry_pc, uint64_t *out_rodata_vaddr
+) {
+    return cabi_compile_elf_to_obj_workers(
+        elf, elf_len, arch, mode, cabi_effective_workers(),
+        out_obj, out_ver, out_entry_pc, out_rodata_vaddr
+    );
 }
 
 /* ============================================================================
@@ -940,8 +1054,9 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_block(
     if (!cabi_ensure_lean()) return -10;
 
     lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
-    lean_object *pair = trjitt_cabi_compile_code_preset(
-        cabi_default_mode() != LEAN_SVM_MODE_FULL, code_ba, start_pc, sbpf_ver, arch);
+    lean_object *pair = trjitt_cabi_compile_code_preset_workers(
+        cabi_effective_workers(), cabi_default_mode() != LEAN_SVM_MODE_FULL,
+        code_ba, start_pc, sbpf_ver, arch);
 
     /* Propagate exact negative verifier / compilation status codes (-2..-8) faithfully. */
     int64_t status = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
@@ -1172,14 +1287,74 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_program_with_mode(
     return cabi_make_program(obj, (CabiElfMeta){sbpf_ver, entry_pc, rodata_vaddr}, out_prog);
 }
 
-static pthread_once_t cabi_tasks_once = PTHREAD_ONCE_INIT;
-
 static int uses_dispatch(uint32_t mode) {
     return mode == LEAN_SVM_MODE_ON_THE_FLY || mode == LEAN_SVM_MODE_COMPACT;
 }
 
 static int cabi_valid_item(const LeanSvmJitBatchItem *item) {
     return item->elf && item->elf_len >= 64 && item->mode <= LEAN_SVM_MODE_COMPACT;
+}
+
+typedef struct {
+    size_t   orig_idx;
+    uint64_t elf_len;
+} CabiWorkOrder;
+
+static int cabi_cmp_work_desc(const void *a, const void *b) {
+    const CabiWorkOrder *wa = (const CabiWorkOrder *)a;
+    const CabiWorkOrder *wb = (const CabiWorkOrder *)b;
+    if (wa->elf_len > wb->elf_len) return -1;
+    if (wa->elf_len < wb->elf_len) return 1;
+    if (wa->orig_idx < wb->orig_idx) return -1;
+    if (wa->orig_idx > wb->orig_idx) return 1;
+    return 0;
+}
+
+static int64_t cabi_compile_dispatch_program(
+    const LeanSvmJitBatchItem *item,
+    uint32_t arch,
+    uint32_t inner_workers,
+    LeanSvmCompiledProgram **out_prog
+) {
+    *out_prog = NULL;
+    CabiCodeObj *obj = NULL;
+    uint32_t sbpf_ver = 0;
+    uint64_t entry_pc = 0;
+    uint64_t rodata_vaddr = 0;
+    int64_t st = cabi_compile_elf_to_obj_workers(
+        item->elf, item->elf_len, arch, item->mode, inner_workers,
+        &obj, &sbpf_ver, &entry_pc, &rodata_vaddr
+    );
+    if (st != 0) return st;
+    return cabi_make_program(obj, (CabiElfMeta){sbpf_ver, entry_pc, rodata_vaddr}, out_prog);
+}
+
+typedef struct {
+    const LeanSvmJitBatchItem *items;
+    LeanSvmJitBatchResult     *results;
+    const CabiWorkOrder       *order;
+    size_t                     count;
+    size_t                     next_idx;
+    uint32_t                   arch;
+    uint32_t                   inner_workers;
+} CabiDispatchPool;
+
+static void cabi_dispatch_worker_drain(CabiDispatchPool *pool) {
+    for (;;) {
+        size_t k = __atomic_fetch_add(&pool->next_idx, 1U, __ATOMIC_RELAXED);
+        if (k >= pool->count) break;
+        size_t idx = pool->order[k].orig_idx;
+        pool->results[idx].status = cabi_compile_dispatch_program(
+            &pool->items[idx], pool->arch, pool->inner_workers, &pool->results[idx].program
+        );
+    }
+}
+
+static void *cabi_dispatch_pthread_entry(void *arg) {
+    lean_initialize_thread();
+    cabi_dispatch_worker_drain((CabiDispatchPool *)arg);
+    lean_finalize_thread();
+    return NULL;
 }
 
 TRJITT_CABI_API int64_t lean_svm_jit_compile_batch_with_mode(
@@ -1190,55 +1365,123 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_batch_with_mode(
         count > SIZE_MAX / sizeof(*results)) return -1;
     uint32_t arch = trjitt_wx_host_arch();
     if (arch == TRJITT_ARCH_UNKNOWN || !cabi_ensure_lean()) return -10;
-    pthread_once(&cabi_tasks_once, lean_init_task_manager);
 
-    lean_object *jobs = lean_alloc_array(count, count);
-    for (size_t i = 0; i < count; ++i) {
-        const LeanSvmJitBatchItem *item = &items[i];
-        int quick = item->mode == LEAN_SVM_MODE_QUICK || item->mode == LEAN_SVM_MODE_TIERED;
-        lean_object *job = lean_alloc_ctor(0, 2, 0);
-        lean_ctor_set(job, 0, cabi_valid_item(item) && !uses_dispatch(item->mode)
-            ? trjitt_mk_lean_byte_array(item->elf, item->elf_len)
-            : lean_alloc_sarray(1, 0, 0));
-        lean_ctor_set(job, 1, lean_box(quick));
-        lean_array_set_core(jobs, i, job);
-    }
-
-    lean_object *batch = trjitt_cabi_compile_batch(jobs, arch);
-    if (lean_array_size(batch) != count) {
-        lean_dec_ref(batch);
+    CabiWorkOrder *eager_order = calloc(count, sizeof(*eager_order));
+    CabiWorkOrder *disp_order  = calloc(count, sizeof(*disp_order));
+    if (!eager_order || !disp_order) {
+        free(eager_order);
+        free(disp_order);
         return -10;
     }
+
+    size_t eager_count = 0;
+    size_t disp_count  = 0;
     for (size_t i = 0; i < count; ++i) {
         const LeanSvmJitBatchItem *item = &items[i];
-        results[i] = (LeanSvmJitBatchResult){ .status = -1 };
+        results[i] = (LeanSvmJitBatchResult){ .status = -1, .program = NULL };
         if (!cabi_valid_item(item)) continue;
         if (uses_dispatch(item->mode)) {
-            results[i].status = lean_svm_jit_compile_program_with_mode(
-                item->elf, item->elf_len, item->mode, &results[i].program);
-            continue;
+            disp_order[disp_count++] = (CabiWorkOrder){ .orig_idx = i, .elf_len = item->elf_len };
+        } else {
+            eager_order[eager_count++] = (CabiWorkOrder){ .orig_idx = i, .elf_len = item->elf_len };
         }
-        uint8_t quick = item->mode == LEAN_SVM_MODE_QUICK || item->mode == LEAN_SVM_MODE_TIERED;
-        lean_object *res = lean_array_get_core(batch, i);
-        lean_inc_ref(res);
-        CabiCodeObj *obj = NULL;
-        CabiElfMeta meta;
-        int64_t status = cabi_materialize(res, 1, quick, &obj, &meta);
-        if (!status && item->mode == LEAN_SVM_MODE_TIERED) {
-            obj->tier = calloc(1, sizeof(*obj->tier));
-            if (!obj->tier) {
-                cabi_code_obj_release(obj);
-                status = -10;
-            } else {
-                lean_object *bytes = trjitt_mk_lean_byte_array(item->elf, item->elf_len);
-                lean_mark_mt(bytes);
-                obj->tier->input = (CabiInput){ .bytes = bytes, .arch = arch, .elf = 1 };
+    }
+
+    uint32_t eff_workers = cabi_effective_workers();
+
+    if (eager_count > 1U && eff_workers > 1U) {
+        qsort(eager_order, eager_count, sizeof(*eager_order), cabi_cmp_work_desc);
+    }
+    if (disp_count > 1U && eff_workers > 1U) {
+        qsort(disp_order, disp_count, sizeof(*disp_order), cabi_cmp_work_desc);
+    }
+
+    if (eager_count > 0U) {
+        lean_object *jobs = lean_alloc_array(eager_count, eager_count);
+        for (size_t k = 0; k < eager_count; ++k) {
+            size_t idx = eager_order[k].orig_idx;
+            const LeanSvmJitBatchItem *item = &items[idx];
+            int quick = item->mode == LEAN_SVM_MODE_QUICK || item->mode == LEAN_SVM_MODE_TIERED;
+            lean_object *job = lean_alloc_ctor(0, 2, 0);
+            lean_ctor_set(job, 0, trjitt_mk_lean_byte_array(item->elf, item->elf_len));
+            lean_ctor_set(job, 1, lean_box(quick));
+            lean_array_set_core(jobs, k, job);
+        }
+
+        lean_object *batch = trjitt_cabi_compile_batch_workers(jobs, arch, eff_workers);
+        if (lean_array_size(batch) != eager_count) {
+            lean_dec_ref(batch);
+            free(eager_order);
+            free(disp_order);
+            return -10;
+        }
+        for (size_t k = 0; k < eager_count; ++k) {
+            size_t idx = eager_order[k].orig_idx;
+            const LeanSvmJitBatchItem *item = &items[idx];
+            uint8_t quick = item->mode == LEAN_SVM_MODE_QUICK || item->mode == LEAN_SVM_MODE_TIERED;
+            lean_object *res = lean_array_get_core(batch, k);
+            lean_inc_ref(res);
+            CabiCodeObj *obj = NULL;
+            CabiElfMeta meta;
+            int64_t status = cabi_materialize(res, 1, quick, &obj, &meta);
+            if (!status && item->mode == LEAN_SVM_MODE_TIERED) {
+                obj->tier = calloc(1, sizeof(*obj->tier));
+                if (!obj->tier) {
+                    cabi_code_obj_release(obj);
+                    status = -10;
+                } else {
+                    lean_object *bytes = trjitt_mk_lean_byte_array(item->elf, item->elf_len);
+                    lean_mark_mt(bytes);
+                    obj->tier->input = (CabiInput){ .bytes = bytes, .arch = arch, .elf = 1 };
+                }
+            }
+            if (!status) status = cabi_make_program(obj, meta, &results[idx].program);
+            results[idx].status = status;
+        }
+        lean_dec_ref(batch);
+    }
+
+    if (disp_count > 0U) {
+        size_t n_threads = (disp_count < (size_t)eff_workers) ? disp_count : (size_t)eff_workers;
+        if (n_threads <= 1U) {
+            for (size_t k = 0; k < disp_count; ++k) {
+                size_t idx = disp_order[k].orig_idx;
+                results[idx].status = cabi_compile_dispatch_program(
+                    &items[idx], arch, eff_workers, &results[idx].program
+                );
+            }
+        } else {
+            uint32_t inner_workers = (uint32_t)((size_t)eff_workers / n_threads);
+            if (inner_workers < 1U) inner_workers = 1U;
+            CabiDispatchPool pool = {
+                .items         = items,
+                .results       = results,
+                .order         = disp_order,
+                .count         = disp_count,
+                .next_idx      = 0U,
+                .arch          = arch,
+                .inner_workers = inner_workers,
+            };
+            pthread_t tids[64];
+            size_t extra = n_threads - 1U;
+            if (extra > 64U) extra = 64U;
+            size_t spawned = 0;
+            for (size_t t = 0; t < extra; ++t) {
+                if (pthread_create(&tids[spawned], NULL, cabi_dispatch_pthread_entry, &pool) == 0) {
+                    ++spawned;
+                } else {
+                    break;
+                }
+            }
+            cabi_dispatch_worker_drain(&pool);
+            for (size_t t = 0; t < spawned; ++t) {
+                pthread_join(tids[t], NULL);
             }
         }
-        if (!status) status = cabi_make_program(obj, meta, &results[i].program);
-        results[i].status = status;
     }
-    lean_dec_ref(batch);
+
+    free(eager_order);
+    free(disp_order);
     return 0;
 }
 
@@ -1593,6 +1836,9 @@ TRJITT_CABI_API int64_t trjitt_host_compile(
 }
 
 TRJITT_CABI_API uint64_t trjitt_host_code_len(const TrjittHostProgram *prog) {
+    if (prog && prog->obj && prog->obj->lazy) {
+        return __atomic_load_n(&prog->obj->lazy->active, __ATOMIC_ACQUIRE);
+    }
     uint64_t len;
     borrow_code(prog ? prog->obj : NULL, &len, 1);
     return len;
@@ -1603,12 +1849,16 @@ TRJITT_CABI_API const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *pro
 }
 
 TRJITT_CABI_API trjitt_fn_t trjitt_host_fn_ptr(const TrjittHostProgram *prog) {
-    return prog && prog->obj && !prog->obj->tier ? prog->obj->fn : NULL;
+    return prog && prog->obj && !prog->obj->tier && !prog->obj->lazy ? prog->obj->fn : NULL;
 }
 
 TRJITT_CABI_API int32_t trjitt_host_active_preset(const TrjittHostProgram *prog) {
     if (!prog) return -1;
     if (prog->is_semantics) return TRJITT_HOST_FLAG_EXEC_SEMANTICS;
+    if (prog->obj && prog->obj->lazy) {
+        return prog->obj->lazy->index ? (int32_t)TRJITT_HOST_FLAG_COMPACT
+                                      : (int32_t)TRJITT_HOST_FLAG_LAZY;
+    }
     return cabi_active(prog->obj)->quick ? TRJITT_HOST_FLAG_QUICK : 0;
 }
 

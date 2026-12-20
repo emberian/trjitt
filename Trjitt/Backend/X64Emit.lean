@@ -1922,21 +1922,37 @@ private def independent : List (ParallelEmit.Span × EmitState) → Bool
   | a :: b :: cs => !crossesCut a.2 b.2 && independent (b :: cs)
   | _ => true
 
+private def relocateFixupsLoop (src : FixupSlab) (base fixed : UInt32) (ids : Array UInt32) :
+    Nat → Nat → FixupSlab → FixupSlab
+  | 0, _, out => out
+  | rem + 1, i, out =>
+    let (pos, id, k) := src.read i
+    let newId := if id < fixed then id else ids[(id - fixed).toNat]!
+    relocateFixupsLoop src base fixed ids rem (i + 1) (CodeBuf.pushFixup out (pos + base) newId k)
+
+private def linkBlockOffsLoop (startPcOf : Nat → Nat) (srcOffs : Array UInt32)
+    (firstPC : Nat) (shift : UInt32) :
+    Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 × Array UInt32
+  | 0, _, offsets, pcs => (offsets, pcs)
+  | rem + 1, i, offsets, pcs =>
+    let pc := startPcOf i
+    let off := srcOffs[pc - firstPC]! + shift
+    let offsets' := offsets.set! pc off
+    let pcs' := if pc < pcs.size then pcs.set! pc off else pcs.push off
+    linkBlockOffsLoop startPcOf srcOffs firstPC shift rem (i + 1) offsets' pcs'
+
 /-- Replay stub insertions by local allocation order. Hash table iteration
 order later controls the physical placement of the shared bodies. -/
 private def linkHot (startPcOf : Nat → Nat) (fixed : Nat) (dst : EmitState) (base : Nat)
     (part : ParallelEmit.Span × EmitState) : EmitState := Id.run do
   let (r,src) := part
   let shift := (base - 1).toUInt32
-  let ⟨⟨tgts, offsets, descs, faults, exits, deopts, stubs, pool, loads, stores⟩, cb⟩ := dst
-  let mut offsets := offsets
-  let mut pcs := cb.pcOffs
-  for i in [r.lo:r.hi] do
-    let pc := startPcOf i
-    let off := src.targetOffs[pc - src.targets.firstPC]! + shift
-    offsets := offsets.set! pc off
-    pcs := if pc < pcs.size then pcs.set! pc off else pcs.push off
-  let mut stubs := stubs
+  let ⟨⟨tgts, offsets0, descs, faults0, exits0, deopts0, stubs0, pool, loads, stores⟩, cb⟩ := dst
+  let (offsets1, pcs) :=
+    linkBlockOffsLoop startPcOf src.targetOffs src.targets.firstPC shift
+      (r.hi - r.lo) r.lo offsets0 cb.pcOffs
+  let mut offsets := offsets1
+  let mut stubs := stubs0
   let entries := src.sharedStubs.toArray.qsort fun a b => a.2 < b.2
   let mut j := 0
   let start := fixed - src.targets.skip
@@ -1954,15 +1970,16 @@ private def linkHot (startPcOf : Nat → Nat) (fixed : Nat) (dst : EmitState) (b
       let off := src.targetOffs[i]!
       offsets := offsets.push (if off == 0 then 0 else off + shift)
     ids := ids.push id
-  let rename := fun (id : UInt32) => if id.toNat < fixed then id else ids[id.toNat-fixed]!
-  let fs := ParallelEmit.relocate cb.fixupData src.cb.fixupData shift rename
+  let fixedU32 := fixed.toUInt32
+  let rename := fun (id : UInt32) => if id < fixedU32 then id else ids[(id - fixedU32).toNat]!
+  let fs := relocateFixupsLoop src.cb.fixupData shift fixedU32 ids src.cb.fixupData.size 0 cb.fixupData
   let faultBase := descs.size.toUInt32
-  let mut faults := faults
+  let mut faults := faults0
   for t in src.faultStubs do
     faults := faults.push ⟨rename t.targetId, t.faultIdx + faultBase⟩
-  let mut exits := exits
+  let mut exits := exits0
   for t in src.exitStubs do exits := exits.push { t with targetId := rename t.targetId }
-  let mut deopts := deopts
+  let mut deopts := deopts0
   for t in src.coldDeopts do
     let ext := t.external.map fun (m,a,h) => (rename m, rename a, rename h)
     deopts := deopts.push { t with targetId := rename t.targetId, rejoinTgt := rename t.rejoinTgt,

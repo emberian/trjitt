@@ -483,6 +483,70 @@ def verifyAndCompilePackedWithWorkers (workers : Nat) (preset : OptPreset)
       let plan := buildMachPlanWithWorkers workers irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
       return compileParallel workers preset arch irOpt plan
 
+@[export trjitt_cabi_compile_code_preset_workers]
+def compileCodeCAbiPresetWorkers (workers : UInt32) (preset : OptPreset)
+    (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32) :
+    UInt64 × ByteArray :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
+  | some ver =>
+    match verifyAndCompilePackedWithWorkers workers.toNat preset ver (AgaveConfig.forVersion ver)
+        code startPc.toNat arch with
+    | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
+    | .ok bytes =>
+      if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      else (0, bytes)
+
+@[export trjitt_cabi_compile_code_with_config_preset_workers]
+def compileCodeWithConfigCAbiPresetWorkers (workers : UInt32) (preset : OptPreset)
+    (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
+    UInt64 × ByteArray :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
+  | some ver =>
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    match verifyAndCompilePackedWithWorkers workers.toNat preset ver cfg code startPc.toNat arch with
+    | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
+    | .ok bytes =>
+      if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      else (0, bytes)
+
+@[export trjitt_cabi_compile_code_with_registries_preset_workers]
+def compileCodeWithRegistriesCAbiPresetWorkers (workers : UInt32) (preset : OptPreset)
+    (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs : ByteArray) :
+    UInt64 × ByteArray :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
+  | some ver =>
+    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+    compileCodeWithConfigCAbiPresetWorkers workers preset resolved startPc sbpfVer arch
+      textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+
+/-- Host-configurable dual-registry `Lazy`/`Compact` preparation (`trjitt_host_compile_with_registries`
+    with `TRJITT_HOST_FLAG_LAZY` / `TRJITT_HOST_FLAG_COMPACT`), resolving `v0..v2` calls via
+    `Trjitt.LegacyRegistry.resolveLegacyCalls` and honoring explicit `AgaveConfig`. -/
+@[export trjitt_lazy_prepare_host]
+def prepareLazyHost
+    (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs : ByteArray) :
+    Array UInt64 × PackedIrProg × ByteArray :=
+  let fail := fun (rc : Int64) => (#[rc.toUInt64], (default : PackedIrProg), ByteArray.empty)
+  match Version.ofFlags sbpfVer with
+  | none => fail (-2)
+  | some ver =>
+    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    match X64Lazy.verify ver cfg resolved startPc.toNat with
+    | .error e => fail (verifyErrorToCode e)
+    | .ok ir =>
+      if ir.numSlots >= 0xffffff00 then fail (-8)
+      else (#[0, versionToUInt64 ver, startPc, 0, ir.numSlots.toUInt64],
+        ir, ByteArray.empty)
+
 abbrev ElfResult := Array UInt64 × ByteArray × ByteArray
 abbrev CompileItem := ByteArray × OptPreset
 
@@ -491,29 +555,97 @@ def compileElfParallel (workers : Nat) (preset : OptPreset) (elf : ByteArray)
   if workers ≤ 1 then compileElfCAbiPreset preset elf arch
   else compileElfUsing (verifyAndCompilePackedWithWorkers workers preset) elf arch
 
-/-- Use a single level of task parallelism. Large batches distribute whole
-images. A singleton distributes hot emission without nesting task waits. -/
-def compileBatch (items : Array CompileItem) (arch : UInt32) (workers : Nat := 8) :
+@[export trjitt_cabi_compile_elf_preset_workers]
+def compileElfCAbiPresetWorkers (workers : UInt32) (preset : OptPreset)
+    (elf : ByteArray) (arch : UInt32) : Array UInt64 × (ByteArray × ByteArray) :=
+  compileElfParallel workers.toNat preset elf arch
+
+/-- Intra-item worker budget avoiding nested `P × P` task oversubscription:
+    - `numItems = 1` uses all `totalWorkers` intra-contract;
+    - `numItems = 4` on `totalWorkers = 16` uses `4 × 4 = 16`;
+    - `numItems ≥ totalWorkers` (e.g. `106` ELFs on `16` threads) uses `1` inner worker per item. -/
+@[inline] def batchPerItemWorkers (numItems totalWorkers : Nat) : Nat :=
+  if totalWorkers ≤ 1 || numItems == 0 then 1
+  else max 1 (totalWorkers / numItems)
+
+/-- Bounded two-level batch scheduler with zero nested `P × P` task oversubscription
+    and zero task-spawning overhead when `totalWorkers ≤ 1`. -/
+def compileBatch (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat := 8) :
     Array ElfResult :=
-  if h : items.size = 1 then
-    let (elf,preset) := items[0]
-    #[compileElfParallel workers preset elf arch]
+  if totalWorkers ≤ 1 then
+    items.map (fun (elf, preset) => compileElfCAbiPreset preset elf arch)
+  else if h : items.size = 1 then
+    let (elf, preset) := items[0]
+    #[compileElfParallel totalWorkers preset elf arch]
   else
-    (ParallelEmit.orderedMap (fun (elf,preset) => compileElfCAbiPreset preset elf arch)
+    let perItem := batchPerItemWorkers items.size totalWorkers
+    (ParallelEmit.orderedMap (fun (elf, preset) => compileElfParallel perItem preset elf arch)
       items.toList).toArray
 
-theorem compileBatch_ordered (items : Array CompileItem) (arch : UInt32) (workers : Nat)
-    (h : items.size ≠ 1) :
-    compileBatch items arch workers =
-      items.map (fun (elf,preset) => compileElfCAbiPreset preset elf arch) := by
-  simp only [compileBatch, h, ↓reduceDIte, ParallelEmit.orderedMap_eq]
-  rw [← Array.toList_map, Array.toArray_toList]
+private theorem compileElfParallel_one (preset : OptPreset) (elf : ByteArray) (arch : UInt32) :
+    compileElfParallel 1 preset elf arch = compileElfCAbiPreset preset elf arch := rfl
 
+theorem compileBatch_eq (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat) :
+    compileBatch items arch totalWorkers =
+      items.map (fun (elf, preset) =>
+        compileElfParallel (batchPerItemWorkers items.size totalWorkers) preset elf arch) := by
+  unfold compileBatch
+  by_cases hw : totalWorkers ≤ 1
+  · simp only [hw, ↓reduceIte, batchPerItemWorkers, Bool.true_or]
+    rfl
+  · simp only [hw, ↓reduceIte]
+    by_cases h1 : items.size = 1
+    · simp only [h1, ↓reduceDIte]
+      have hbp : batchPerItemWorkers 1 totalWorkers = totalWorkers := by
+        unfold batchPerItemWorkers
+        have hle : ¬ (totalWorkers ≤ 1) := hw
+        simp only [hle, decide_false, Bool.false_or]
+        have hb0 : (1 == 0) = false := rfl
+        rw [hb0]
+        simp only [Bool.false_eq_true, ↓reduceIte, Nat.div_one]
+        omega
+      rw [hbp]
+      apply Array.ext
+      · simp [h1]
+      · intro i hi1 hi2
+        have hi0 : i = 0 := by simp at hi1; omega
+        subst hi0
+        simp
+    · simp only [h1, ↓reduceDIte, ParallelEmit.orderedMap_eq]
+      rw [← Array.toList_map, Array.toArray_toList]
+
+theorem compileBatch_ordered (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat)
+    (h : items.size ≠ 1) (hle : totalWorkers < items.size ∨ items.size = 0 ∨ totalWorkers ≤ 1) :
+    compileBatch items arch totalWorkers =
+      items.map (fun (elf, preset) => compileElfCAbiPreset preset elf arch) := by
+  rw [compileBatch_eq]
+  have hbp : batchPerItemWorkers items.size totalWorkers = 1 := by
+    unfold batchPerItemWorkers
+    rcases hle with hlt | h0 | hw1
+    · by_cases hw : totalWorkers ≤ 1
+      · simp [hw]
+      · have hb : (decide (totalWorkers ≤ 1) || items.size == 0) = false := by
+          have hz : items.size ≠ 0 := by omega
+          simp [hw, beq_false_of_ne hz]
+        rw [hb]
+        simp only [Bool.false_eq_true, ↓reduceIte, Nat.div_eq_of_lt hlt]
+        rfl
+    · simp [h0]
+    · simp [hw1]
+  rw [hbp]
+  rfl
+
+#trjitt_verify_axioms compileBatch_eq
 #trjitt_verify_axioms compileBatch_ordered
 
 @[export trjitt_cabi_compile_batch]
 def compileBatchCAbi (items : Array CompileItem) (arch : UInt32) : Array ElfResult :=
   compileBatch items arch
+
+@[export trjitt_cabi_compile_batch_workers]
+def compileBatchCAbiWorkers (items : Array CompileItem) (arch : UInt32) (totalWorkers : UInt32) :
+    Array ElfResult :=
+  compileBatch items arch totalWorkers.toNat
 
 @[export trjitt_cabi_compile_elf]
 def compileElfCAbi (elf : ByteArray) (arch : UInt32) :

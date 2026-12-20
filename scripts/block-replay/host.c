@@ -50,6 +50,7 @@ static __typeof__(lean_svm_jit_program_code_len) *old_size;
 static __typeof__(lean_svm_jit_free_program) *old_free;
 static __typeof__(trjitt_host_exec_program) *old_exec;
 static int64_t (*compile_mode)(const uint8_t *, uint64_t, uint32_t, LeanSvmCompiledProgram **);
+static int64_t (*compile_batch)(const LeanSvmJitBatchItem *, size_t, LeanSvmJitBatchResult *);
 
 void native_init(int baseline, int presets) {
     if (baseline) {
@@ -64,6 +65,7 @@ void native_init(int baseline, int presets) {
         if (!old_compile || !old_size || !old_free || !old_exec) abort();
     }
     compile_mode = dlsym(RTLD_DEFAULT, "lean_svm_jit_compile_program_with_mode");
+    compile_batch = dlsym(RTLD_DEFAULT, "lean_svm_jit_compile_batch_with_mode");
     if (presets && !compile_mode) { fprintf(stderr, "%s\n", dlerror()); abort(); }
 }
 
@@ -71,6 +73,49 @@ int64_t native_compile(const uint8_t *elf, uint64_t n, int mode, LeanSvmCompiled
     if (mode < 0) return old_compile(elf, n, out);
     if (compile_mode) return compile_mode(elf, n, mode, out);
     return lean_svm_jit_compile_program(elf, n, out);
+}
+
+int64_t native_compile_batch(
+    const uint8_t *const *elfs,
+    const uint64_t *lens,
+    size_t count,
+    uint32_t mode,
+    LeanSvmCompiledProgram **outs
+) {
+    if (count == 0) return 0;
+    if (!compile_batch) {
+        for (size_t i = 0; i < count; ++i) {
+            int64_t rc = native_compile(elfs[i], lens[i], (int)mode, &outs[i]);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    LeanSvmJitBatchItem *items = calloc(count, sizeof(*items));
+    LeanSvmJitBatchResult *res = calloc(count, sizeof(*res));
+    if (!items || !res) {
+        free(items);
+        free(res);
+        return -10;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        items[i] = (LeanSvmJitBatchItem){
+            .elf = elfs[i],
+            .elf_len = lens[i],
+            .mode = mode,
+        };
+    }
+    int64_t rc = compile_batch(items, count, res);
+    if (rc == 0) {
+        for (size_t i = 0; i < count; ++i) {
+            outs[i] = res[i].program;
+            if (res[i].status != 0 && rc == 0) {
+                rc = res[i].status;
+            }
+        }
+    }
+    free(items);
+    free(res);
+    return rc;
 }
 
 uint64_t native_size(const LeanSvmCompiledProgram *p, int baseline) {

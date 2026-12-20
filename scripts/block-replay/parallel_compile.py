@@ -20,7 +20,7 @@ def main():
     parser.add_argument('directory', nargs='?', type=Path, default=Path('records/elf'))
     parser.add_argument('--lib', default=os.getenv('TRJITT_LIB', '.lake/build/lib/libleansvm_jit.so'))
     parser.add_argument('--only', help='select one file by name')
-    parser.add_argument('--mode', choices=['quick', 'full', 'tiered'], default='quick')
+    parser.add_argument('--mode', choices=['quick', 'full', 'tiered', 'compact', 'lazy'], default='quick')
     parser.add_argument('--rounds', type=int, default=1)
     parser.add_argument('--singletons', action='store_true',
                         help='time independent block emission for every ELF, one at a time')
@@ -38,11 +38,14 @@ def main():
     code = lib.lean_svm_jit_program_code
     code.argtypes = [c.c_void_p, c.POINTER(c.c_uint64)]
     code.restype = c.c_void_p
+    code_len = lib.lean_svm_jit_program_code_len
+    code_len.argtypes = [c.c_void_p]
+    code_len.restype = c.c_uint64
     free = lib.lean_svm_jit_free_program
     free.argtypes = [c.c_void_p]
     free.restype = None
 
-    mode = {'quick': 2, 'full': 0, 'tiered': 3}[args.mode]
+    mode = {'quick': 2, 'full': 0, 'tiered': 3, 'compact': 4, 'lazy': 1}[args.mode]
     raw = [path.read_bytes() for path in paths]
     jobs = (Item * len(paths))(*(Item(b, len(b), mode) for b in raw))
     singletons = args.singletons or len(paths) == 1
@@ -74,15 +77,21 @@ def main():
             for i, (path, ref, result) in enumerate(zip(paths, refs, outputs)):
                 if result.status or not result.program:
                     raise RuntimeError(f'item {i} {path}: status {result.status}')
-                n, m = c.c_uint64(), c.c_uint64()
-                a, b = code(ref, c.byref(n)), code(result.program, c.byref(m))
-                if not a or not b or not n.value or n.value != m.value:
-                    raise RuntimeError(f'item {i} {path}: sizes {n.value}, {m.value}')
-                x, y = c.string_at(a, n.value), c.string_at(b, m.value)
-                if x != y:
-                    first = next(k for k, pair in enumerate(zip(x, y)) if pair[0] != pair[1])
-                    raise RuntimeError(f'item {i} {path}: first difference at byte {first}')
-                total += n.value
+                if mode in (1, 4):
+                    nl, ml = code_len(ref), code_len(result.program)
+                    if (mode == 4 and nl == 0) or (mode == 1 and nl != 0) or nl != ml:
+                        raise RuntimeError(f'item {i} {path}: active sizes {nl}, {ml}')
+                    total += nl
+                else:
+                    n, m = c.c_uint64(), c.c_uint64()
+                    a, b = code(ref, c.byref(n)), code(result.program, c.byref(m))
+                    if not a or not b or not n.value or n.value != m.value:
+                        raise RuntimeError(f'item {i} {path}: sizes {n.value}, {m.value}')
+                    x, y = c.string_at(a, n.value), c.string_at(b, m.value)
+                    if x != y:
+                        first = next(k for k, pair in enumerate(zip(x, y)) if pair[0] != pair[1])
+                        raise RuntimeError(f'item {i} {path}: first difference at byte {first}')
+                    total += n.value
         finally:
             for ref, result in zip(refs, outputs):
                 free(ref)

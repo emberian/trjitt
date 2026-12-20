@@ -46,13 +46,73 @@ def known (r : Route) : List (Nat × UInt8) :=
   | .guard => tag s 11 1
   | .memo => tag d 8 1
   | .hook => tag m 14 64 ++ tag s 15 1 ++ tag d 15 1
-  | .fee => tag s 2 8 ++ tag m 1 108 ++ tag d 7 0 ++ tag (d+4) 2 8 ++
-      u64Known (f.ix+1) 101 ++ u16Known (m+92) 100 ++ u16Known (m+110) 100
+  | .fee => tag s 2 8 ++ tag m 1 108 ++ tag d 7 0 ++ tag (d+4) 2 8
   | _ => []
 
 /-- Additional relocated instruction runs and error log literals. -/
 def extra : Code :=
-  [(64440,
+  [(46364,
+    #[some (.ja (46))]),
+   (46383,
+    #[some (.jcc64Imm .ne 3 (8) 9999), some (.alu64Imm .and 2 (1)),
+      some (.jcc64Imm .eq 2 (9) 0)]),
+   (63876,
+    #[some (.alu64Imm .mov 6 (0)), some (.alu64Imm .mov 2 (1)),
+      some (.alu64Imm .mov 1 (1)), some (.ldx .b8 3 10 (-192)),
+      some (.jcc64Reg .ge 9 3 (97)), some (.ldx .b8 4 10 (-184)),
+      some (.jcc64Reg .ge 0 4 (98)), some (.jcc64Reg .ne 0 4 (99)),
+      some (.alu64Imm .and 1 (1)), some (.jcc64Imm .eq 1 (100) 0),
+      some (.alu64Imm .mov 8 (0)), some (.ja (552))]),
+   (63888,
+    #[some (.alu64Reg .mov 5 (3)), some (.alu64Reg .mov 0 (5)),
+      some (.alu64Imm .rsh 0 (1)), some (.alu64Reg .mov 6 (5)),
+      some (.alu64Reg .or 5 (0)), some (.alu64Reg .mov 0 (5)),
+      some (.alu64Imm .rsh 0 (2)), some (.alu64Reg .or 5 (0)),
+      some (.alu64Reg .mov 0 (5)), some (.alu64Imm .rsh 0 (4)),
+      some (.alu64Reg .or 5 (0)), some (.alu64Reg .mov 0 (5)),
+      some (.alu64Imm .rsh 0 (8)), some (.alu64Reg .or 5 (0)),
+      some (.alu64Reg .mov 0 (5)), some (.alu64Imm .rsh 0 (16)),
+      some (.alu64Reg .or 5 (0)), some (.alu64Reg .mov 0 (5)),
+      some (.alu64Imm .rsh 0 (32)), some (.alu64Reg .or 5 (0)),
+      some (.alu64Imm .xor 5 (-1)), some (.alu64Reg .mov 0 (5)),
+      some (.alu64Imm .rsh 0 (1)), some (.alu64Reg .and 0 (4)),
+      some (.alu64Reg .sub 5 (0)), some (.alu64Reg .mov 8 (5)),
+      some (.alu64Reg .and 8 (1)), some (.alu64Imm .rsh 5 (2)),
+      some (.alu64Reg .and 5 (1)), some (.alu64Reg .add 8 (5)),
+      some (.alu64Reg .mov 5 (8)), some (.alu64Imm .rsh 5 (4)),
+      some (.alu64Reg .add 8 (5)), some (.alu64Reg .and 8 (7)),
+      some (.alu64Reg .mul 8 (2)), some (.alu64Imm .rsh 8 (56)),
+      some (.ldx .b8 5 10 (-184)), some (.jcc64Imm .ne 5 (-87) 0)]),
+   (63978,
+    #[some (.alu64Imm .mov 1 (0)), some (.ldx .b8 4 10 (-184)),
+      some (.jcc64Reg .lt 0 4 (-98)), some (.alu64Imm .mov 2 (0)),
+      some (.jcc64Reg .eq 0 4 (-99)), some (.alu64Reg .mov 1 (2)),
+      some (.alu64Imm .and 1 (1)), some (.jcc64Imm .ne 1 (-100) 0),
+      some (.alu64Reg .sub 0 (4)), some (.alu64Imm .mov 8 (0)),
+      some (.alu64Imm .mov 6 (1)), some (.alu64Imm .mov 1 (1)),
+      some (.jcc64Reg .lt 9 3 (1)), some (.alu64Imm .mov 1 (0)),
+      some (.alu64Reg .sub 0 (1)), some (.alu64Reg .sub 9 (3)),
+      some (.ja (445)), some (.alu64Reg .mov 1 (5)),
+      some (.alu64Imm .lsh 1 (32)), some (.alu64Imm .rsh 1 (32)),
+      some (.stx .b8 10 1 (-240)), some (.jcc64Imm .le 1 (34) 95),
+      some (.ldx .b8 4 10 (-192)), some (.alu64Reg .mov 1 (4)),
+      some (.alu64Imm .lsh 1 (32)), some (.alu64Imm .rsh 1 (32)),
+      some (.alu64Reg .mov 2 (0)), some (.alu64Reg .div 2 (1)),
+      some (.alu64Reg .mov 3 (2)), some (.alu64Reg .mul 3 (4)),
+      some (.alu64Reg .sub 0 (3)), some (.alu64Imm .lsh 0 (32)),
+      some (.alu64Reg .mov 5 (9)), some (.alu64Imm .rsh 5 (32)),
+      some (.alu64Reg .or 0 (5)), some (.alu64Reg .div 0 (1)),
+      some (.alu64Reg .mov 3 (0)), some (.alu64Reg .mul 3 (4)),
+      some (.alu64Reg .sub 5 (3)), some (.alu64Reg .mov 8 (0)),
+      some (.alu64Imm .rsh 8 (32)), some (.alu64Reg .or 8 (2)),
+      some (.alu64Imm .lsh 9 (32)), some (.alu64Imm .rsh 9 (32)),
+      some (.alu64Imm .lsh 5 (32)), some (.alu64Reg .or 5 (9)),
+      some (.alu64Reg .mov 9 (5)), some (.alu64Imm .lsh 0 (32)),
+      some (.alu64Reg .mov 2 (9)), some (.alu64Reg .div 2 (1)),
+      some (.alu64Reg .or 0 (2)), some (.alu64Reg .mul 2 (1)),
+      some (.alu64Reg .sub 9 (2)), some (.alu64Reg .mov 6 (0)),
+      some (.alu64Imm .mov 0 (0)), some (.ja (406))]),
+   (64440,
     #[some (Insn.stx (MemWidth.b8) 7 9 16), some (Insn.stx (MemWidth.b8) 7 6 0),
       some (Insn.stx (MemWidth.b8) 7 0 24), some (Insn.stx (MemWidth.b8) 7 8 8), some (Insn.exit)]),
    (63926,
@@ -622,14 +682,9 @@ def guards (r : Route) : List Cond :=
     [.jcc false .eq (.rd .b8 40) (.rd .b8 40) true,owner] ++
     keyEqConds (data first+32) (a+8) ++ authNonMultisigConds a ix
   | .fee =>
-    let overflow (addr : Nat) (x : UInt64) :=
-      Cond.jcc false .lt (.alu false false .add (.rd .b8 addr) (.k x)) (.rd .b8 addr) false
-    common.take 22 ++ [.jcc false .ge (.rd .b8 src) (.k 101) true] ++ common.drop 23 ++
-    [.jcc false .lt (.var 2) (.rd .b8 (data m+260)) false,
-     .jcc false .lt (.rd .b8 (data m+268)) (.k 2) false] ++
+    common ++ [.jcc false .lt (.var 2) (.rd .b8 (data m+260)) false] ++
     (ownerSeg1Chrono m d a ix).drop 33 ++
-    [overflow (dst f) 99, overflow (data d+174) 2,
-     .jcc false .eq (.rd .b4 (data first+109)) (.k 1) false]
+    [.jcc false .eq (.rd .b4 (data first+109)) (.k 1) false]
   | .hook => []
 
 def stamps (r : Route) : Log :=
@@ -639,15 +694,8 @@ def stamps (r : Route) : Log :=
     (if r == .self then [] else [(f.dest+4,.b4,.k a.dl.toUInt64)]) ++
     [(f.mint+4,.b4,.k a.ml.toUInt64),(first+4,.b4,.k a.sl.toUInt64)]
 
-def feeStores : Log :=
-  let f := offsets .fee
-  let pos := data f.dest + 174
-  [(pos,.b8,.alu false false .add (.rd .b8 pos) (.k 2)),
-   (dst f,.b8,.alu false false .add (.rd .b8 (dst f)) (.k 99)),
-   (src,.b8,.alu false false .sub (.rd .b8 src) (.k 101))] ++ stamps .fee
-
 def path (r : Route) (steps cu : Nat) (rc : UInt64) : Path :=
-  ⟨steps, cu, rc, guards r, if r == .fee then feeStores else stamps r⟩
+  ⟨steps, cu, rc, guards r, stamps r⟩
 
 def fundsPath := path .insufficient 1163 1403 1
 def frozenPath := path .frozen 1158 1398 17
@@ -656,6 +704,5 @@ def decimalsPath := path .decimals 1282 1522 18
 def guardPath := path .guard 1624 1964 42
 def memoPath := path .memo 1744 2084 36
 def selfPath := path .self 1427 1557 0
-def feePath := path .fee 3152 3432 0
 
 end Trjitt.Decompile.Token2022FullSpec

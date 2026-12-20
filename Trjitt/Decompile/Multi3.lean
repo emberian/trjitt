@@ -269,6 +269,13 @@ structure Post (cfg : AgaveConfig) (s t : VmState) : Prop where
   layout : MemLayoutEq s.mem t.mem
   ext : t.mem.extRegions = #[]
   writable : ∀ b len, Writable cfg s.mem b len → Writable cfg t.mem b len
+  /-- Concrete spill and result log for callers that resume symbolic execution. -/
+  stores : ∃ m1 m2 m3,
+    s.mem.storeWithCfg cfg .b8 (s.getReg 10 - 16) (s.getReg 3) = some m1 ∧
+    m1.storeWithCfg cfg .b8 (s.getReg 10 - 8) (s.getReg 1) = some m2 ∧
+    m2.storeWithCfg cfg .b8 (s.getReg 1) (low (s.getReg 2) (s.getReg 4)) = some m3 ∧
+    m3.storeWithCfg cfg .b8 (s.getReg 1 + 8)
+      (high (s.getReg 2) (s.getReg 3) (s.getReg 4) (s.getReg 5)) = some t.mem
 
 /-! ## The run -/
 
@@ -392,7 +399,7 @@ theorem run {p : VerifiedProgram} {sys : SyscallHandler} (hp : Prog p) (s : VmSt
   · simp only [leave]
     congr 3
     (repeat' split) <;> omega
-  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_, x4, ?_⟩
+  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_, x4, ?_, ⟨m1,m2,m3,h1,h2,h3,h4'⟩⟩
   · intro fr hfr
     subst hfr
     simp only [leave]

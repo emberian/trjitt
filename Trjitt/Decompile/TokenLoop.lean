@@ -1,3 +1,6 @@
+import Trjitt.Decompile.Token2022Routes
+import Trjitt.Decompile.TlvAlgebra
+import Trjitt.Decompile.Multi3
 import Trjitt.Decompile.HigherOrderCF
 import Trjitt.Decompile.Generate
 import Trjitt.Decompile.SymPlan
@@ -273,3 +276,369 @@ theorem exit_after {elf : ByteArray} (c : ImageCert elf) (sys : SyscallHandler)
 #trjitt_verify_axioms exit_after
 
 end TokenLoop54409
+
+/-! The radix loop above does not access TLVs. The destination's type-2
+search is a different loop, with a call to the saturating header parser. -/
+namespace Trjitt.Decompile.Token2022FullSpec.Scan
+open Sbpf MemFrame Summary TlvAlgebra
+set_option maxHeartbeats 260000
+set_option maxRecDepth 32000
+variable {elf : ByteArray} {p : VerifiedProgram} {sys : SyscallHandler}
+  {s : VmState} {pc k : Nat} {R : Regs} {m : GuestMem}
+
+def table : List (Nat × Insn) := [
+  (3680, .jcc64Reg .ge 2 7 36),
+  (3681, .alu64Reg .mov 1 10),
+  (3682, .alu64Imm .add 1 (-24)),
+  (3683, .callImm 46586),
+  (3684, .ldx .b8 2 10 (-8)),
+  (3685, .jcc64Reg .lt 7 2 31),
+  (3686, .ldx .b8 3 10 (-16)),
+  (3687, .ldx .b8 1 10 (-24)),
+  (3688, .jcc64Reg .lt 3 1 47),
+  (3689, .jcc64Reg .gt 3 7 50),
+  (3690, .alu64Reg .mov 4 3),
+  (3691, .alu64Reg .sub 4 1),
+  (3692, .jcc64Imm .ne 4 24 2),
+  (3693, .alu64Reg .mov 4 9),
+  (3694, .alu64Reg .add 4 1),
+  (3695, .ldx .b2 1 4 0),
+  (3696, .jcc64Imm .eq 1 24 0),
+  (3697, .jcc64Imm .eq 1 24 2),
+  (3698, .jcc64Reg .lt 2 3 46),
+  (3699, .alu64Reg .mov 1 2),
+  (3700, .alu64Reg .sub 1 3),
+  (3701, .jcc64Imm .ne 1 28 2),
+  (3702, .alu64Reg .mov 1 9),
+  (3703, .alu64Reg .add 1 3),
+  (3704, .ldx .b2 3 1 0),
+  (3705, .alu64Reg .mov 1 2),
+  (3706, .alu64Reg .add 1 3),
+  (3707, .alu64Imm .mov 3 1),
+  (3708, .jcc64Reg .ge 1 2 3),
+  (3712, .alu64Imm .mov 3 0),
+  (3713, .alu64Imm .mov 2 (-1)),
+  (3714, .jcc64Imm .ne 3 (-35) 0),
+  (3715, .alu64Reg .mov 2 1),
+  (3716, .ja (-37)),
+  (46586, .alu64Reg .mov 0 2),
+  (46587, .alu64Imm .add 0 (2)),
+  (46588, .alu64Imm .mov 3 (1)),
+  (46589, .alu64Imm .mov 6 (1)),
+  (46590, .jcc64Reg .ge 0 2 (12)),
+  (46598, .alu64Reg .mov 5 0),
+  (46599, .stx .b8 1 2 (0)),
+  (46600, .stx .b8 1 5 (16)),
+  (46601, .stx .b8 1 4 (8)),
+  (46602, .exit),
+  (46603, .alu64Imm .mov 6 (0)),
+  (46604, .alu64Imm .mov 5 (-1)),
+  (46605, .alu64Imm .mov 4 (-1)),
+  (46606, .jcc64Imm .ne 6 (-13) (0)),
+  (46607, .alu64Reg .mov 4 0),
+  (46608, .alu64Reg .mov 0 2),
+  (46609, .alu64Imm .add 0 (4)),
+  (46610, .jcc64Reg .lt 0 2 (-14)),
+  (46611, .alu64Imm .mov 3 (0)),
+  (46612, .jcc64Imm .eq 3 (-15) (0))]
+
+def Code (p : VerifiedProgram) := ∀ pc op, List.lookup pc table = some op → Fetch p pc op
+
+theorem code (c : Cert elf) : Code c.prog := by
+  have ok : table.all (fun x => decide
+      (Sym.Code.fetch (Token2022Static.codeTable ++ extra) x.1 = some x.2)) = true := by
+    decide +kernel
+  intro pc op h
+  exact fetchRows c.rows (of_decide_eq_true (List.all_eq_true.mp ok (pc,op) (Multi3.lookup_mem h)))
+
+private theorem brI {c : JmpCond} {d : Reg} {off : Int16} {v : Int32} {t : Bool}
+    (hf : Fetch p pc (.jcc64Imm c d off v)) (hl : ¬(s.cu - Int64.ofInt k) ≤ 0)
+    (ht : evalJcc64 c (R.get d.toNat) (sext32To64 v) = t) :
+    stepInsn p sys (St s pc k R m) =
+      .cont (St s (if t then jumpTargetPc pc off else pc+1) (k+1) R m) := by
+  unfold St
+  rw [stepInsn, ite_eq_right hl, ite_eq_right (Nat.not_le.mpr hf.1), hf.2]
+  simp only [VmState.getReg, Regs.arr_get, ht, tick, Insn.slots]
+
+private theorem brR {c : JmpCond} {d a : Reg} {off : Int16} {t : Bool}
+    (hf : Fetch p pc (.jcc64Reg c d a off)) (hl : ¬(s.cu - Int64.ofInt k) ≤ 0)
+    (ht : evalJcc64 c (R.get d.toNat) (R.get a.toNat) = t) :
+    stepInsn p sys (St s pc k R m) =
+      .cont (St s (if t then jumpTargetPc pc off else pc+1) (k+1) R m) := by
+  rw [Summary.branchR hf hl,ht]
+
+private theorem go {off : Int16} (hf : Fetch p pc (.ja off))
+    (hl : ¬(s.cu - Int64.ofInt k) ≤ 0) :
+    stepInsn p sys (St s pc k R m) = .cont (St s (jumpTargetPc pc off) (k+1) R m) := by
+  unfold St
+  rw [stepInsn, ite_eq_right hl, ite_eq_right (Nat.not_le.mpr hf.1), hf.2]
+  simp only [tick]
+
+local macro "opStep" hp:ident hb:ident : tactic => `(tactic| ((first
+  | refine Runs.step (Summary.aluR ($hp _ _ rfl) (live $hb (by decide)) rfl) ?_
+  | refine Runs.step (Summary.aluI ($hp _ _ rfl) (live $hb (by decide)) rfl) ?_) <;> try regs_norm))
+
+def ptr (i : Nat) := base + i.toUInt64
+
+/-- The three scratch cells end at the caller's frame pointer. -/
+structure Memory (p : VerifiedProgram) (b : ByteArray) (limit : Nat) (sp : UInt64)
+    (m : GuestMem) : Prop where
+  ext : m.extRegions = #[]
+  range : 24 ≤ sp.toNat ∧ sp.toNat ≤ base.toNat
+  slots : ∀ j : UInt64, j = 0 ∨ j = 8 ∨ j = 16 → Writable p.cfg m (sp-24+j) 8
+  bytes : ∀ i, i+2 ≤ limit → m.loadWithCfg p.cfg .b2 (ptr i) = some (readU16LE b i).toUInt64
+  fits : base.toNat + limit < 2^64
+
+variable {b : ByteArray} {limit start i : Nat} {sp : UInt64}
+
+private theorem Memory.write {j v : UInt64} {m' : GuestMem}
+    (h : Memory p b limit sp m) (hj : j = 0 ∨ j = 8 ∨ j = 16)
+    (hw : m.storeWithCfg p.cfg .b8 (sp-24+j) v = some m') : Memory p b limit sp m' where
+  ext := (store_layout h.ext hw).2
+  range := h.range
+  slots := fun a ha => Writable.store h.ext hw (h.slots a ha)
+  fits := h.fits
+  bytes := by
+    intro a ha
+    rw [load_store_apart h.ext hw, h.bytes a ha]
+    left
+    have ra := h.range
+    have ft := h.fits
+    simp [base] at ra ft
+    change (sp-24+j).toNat + 8 ≤ (base + a.toUInt64).toNat
+    rw [UInt64.toNat_add,UInt64.toNat_add,UInt64.toNat_sub_of_le _ _ (by simp [UInt64.le_iff_toNat_le]; omega)]
+    rcases hj with rfl|rfl|rfl <;> simp [base,Nat.toUInt64,UInt64.toNat_ofNat'] <;> omega
+
+private def frame (R : Regs) : CallFrame := ⟨R.r6,R.r7,R.r8,R.r9,R.r10,3684⟩
+
+private theorem parser (hp : Code p) (hb : Budget s 23)
+    (h : Memory p b limit R.r10 m) (hi : R.r2.toNat + 4 < 2^64)
+    (arg : R.r1 = R.r10-24) (depth : s.frames.size + 1 < p.cfg.maxCallDepth) :
+    Runs p sys (St s 3683 2 R m) fun n t => n = 21 ∧
+      ∃ m', Memory p b limit R.r10 m' ∧
+        m'.loadWithCfg p.cfg .b8 (ea R.r10 (-24)) = some R.r2 ∧
+        m'.loadWithCfg p.cfg .b8 (ea R.r10 (-16)) = some (R.r2+2) ∧
+        m'.loadWithCfg p.cfg .b8 (ea R.r10 (-8)) = some (R.r2+4) ∧
+        t = St s 3684 23 {R with r0 := R.r2+4, r3 := 0, r4 := R.r2+2, r5 := R.r2+4} m' := by
+  have target := hp 46586 (.alu64Reg .mov 0 2) rfl
+  have ok : CallOk p (St s 3683 2 R m) 46586 :=
+    ⟨⟨target.1,by rw [target.2]; rfl⟩,depth⟩
+  let u := {s with frames := s.frames.push (frame R)}
+  have bu : Budget u 23 := hb
+  have call : stepInsn p sys (St s 3683 2 R m) = .cont
+      (St u 46586 3 { R with r10 := R.r10 + callFrameBump p.version p.cfg } m) := by
+    rw [step_call (c := St s 3683 2 R m) (hp 3683 (.callImm 46586) rfl) (live (k := 2) hb (by decide)) ok]
+    simp only [enterCall,St,VmState.getReg,Regs.arr_get,Regs.arr_set,tick,u,frame]
+    rfl
+  refine Runs.step call ?_
+  iterate 4 opStep hp bu
+  have g2 : evalJcc64 .ge (R.r2+2) R.r2 = true := by
+    simp only [evalJcc64,decide_eq_true_eq,ge_iff_le,UInt64.le_iff_toNat_le,UInt64.toNat_add]
+    simp
+    omega
+  refine Runs.step (brR (hp _ _ rfl) (live bu (by decide)) g2) ?_
+  iterate 3 opStep hp bu
+  refine Runs.step (brI (hp _ _ rfl) (live bu (by decide)) (t := false) rfl) ?_
+  iterate 3 opStep hp bu
+  have g4 : evalJcc64 .lt (R.r2+4) R.r2 = false := by
+    simp only [evalJcc64,decide_eq_false_iff_not,UInt64.lt_iff_toNat_lt,UInt64.toNat_add]
+    simp
+    omega
+  refine Runs.step (brR (hp _ _ rfl) (live bu (by decide)) g4) ?_
+  opStep hp bu
+  refine Runs.step (brI (hp _ _ rfl) (live bu (by decide)) (t := true) rfl) ?_
+  opStep hp bu
+  obtain ⟨m1,w1⟩ := store_some (w := .b8) R.r2 (h.slots 0 (.inl rfl))
+  have h1 := h.write (.inl rfl) w1
+  obtain ⟨m2,w2⟩ := store_some (w := .b8) (R.r2+4) (h1.slots 16 (.inr (.inr rfl)))
+  have h2 := h1.write (.inr (.inr rfl)) w2
+  obtain ⟨m3,w3⟩ := store_some (w := .b8) (R.r2+2) (h2.slots 8 (.inr (.inl rfl)))
+  have h3 := h2.write (.inr (.inl rfl)) w3
+  refine Runs.step (Summary.store (hp _ _ rfl) (live bu (by decide)) (by rw [← arg] at w1; exact w1)) ?_
+  refine Runs.step (Summary.store (hp _ _ rfl) (live bu (by decide)) (by rw [← arg] at w2; exact w2)) ?_
+  refine Runs.step (Summary.store (hp _ _ rfl) (live bu (by decide)) (by rw [← arg] at w3; exact w3)) ?_
+  refine Runs.step (Summary.exit (hp _ _ rfl) (live bu (by decide)) (by simp [u])) ?_
+  refine Runs.done ⟨rfl,m3,h3,?_,?_,?_,?_⟩
+  · change m3.loadWithCfg p.cfg .b8 (R.r10 + sext32To64 (-24)) = _
+    rw [show R.r10 + sext32To64 (-24) = R.r10-24+0 by rw [UInt64.add_zero,UInt64.sub_eq_add_neg]; rfl,
+      load_store_apart h2.ext w3,load_store_apart h1.ext w2,
+      Ir.guestMem_loadWithCfg_storeWithCfg_b8_self _ _ _ _ _ w1]
+    all_goals have := h.range; unfold Apart; simp [UInt64.toNat_add,UInt64.toNat_sub]; omega
+  · rw [show ea R.r10 (-16) = R.r10-24+8 by rw [UInt64.sub_eq_add_neg,UInt64.add_assoc]; rfl,
+      Ir.guestMem_loadWithCfg_storeWithCfg_b8_self _ _ _ _ _ w3]
+  · rw [show ea R.r10 (-8) = R.r10-24+16 by rw [UInt64.sub_eq_add_neg,UInt64.add_assoc]; rfl,
+      load_store_apart h2.ext w3, Ir.guestMem_loadWithCfg_storeWithCfg_b8_self _ _ _ _ _ w2]
+    have := h.range
+    unfold Apart
+    simp [UInt64.toNat_add,UInt64.toNat_sub]
+    omega
+  · simp only [leave,u,Array.back!_push,Array.pop_push,St,frame]
+    rfl
+
+structure At (p : VerifiedProgram) (b : ByteArray) (start limit i : Nat)
+    (s : VmState) : Prop where
+  pc : s.pc = 3681
+  size : s.regs.size = 11
+  index : start + (s.getReg 2).toNat = i
+  len : start + (s.getReg 7).toNat = limit
+  input : s.getReg 9 = ptr start
+  mem : Memory p b limit (s.getReg 10) s.mem
+  depth : s.frames.size + 1 < p.cfg.maxCallDepth
+
+private theorem addr {x : UInt64} (h : start + x.toNat = i) :
+    ea (ptr start + x) 0 = ptr i := by
+  subst i
+  unfold ptr
+  rw [Multi3.ea_0]
+  change _ = base + UInt64.ofNat _
+  rw [UInt64.ofNat_add,UInt64.ofNat_toNat,UInt64.add_assoc]
+
+private theorem iteration (hp : Code p) (h : At p b start limit i s)
+    (hfit : i+4+(readU16LE b (i+2)).toNat ≤ limit) (more : readU16LE b i ≠ 2 → i+4+(readU16LE b (i+2)).toNat < limit)
+    (nz : readU16LE b i ≠ 0) (hb : Budget s (if readU16LE b i = 2 then 37 else 54)) :
+    Runs p sys s fun n t => t.frames = s.frames ∧ t.cu.toInt = s.cu.toInt - n ∧
+      if readU16LE b i = 2 then n = 37 ∧ t.pc = 3722 ∧ t.getReg 4 = ptr i
+      else n = 54 ∧ At p b start limit (i+4+(readU16LE b (i+2)).toNat) t := by
+  let r := Regs.ofArray s.regs
+  have eq : St s 3681 0 r s.mem = s := by
+    unfold St r
+    rw [Regs.ofArray_arr h.size,← h.pc]
+    simp
+  have hi : start + r.r2.toNat = i := h.index
+  have hl : start + r.r7.toNat = limit := h.len
+  have inp : r.r9 = ptr start := h.input
+  have hm : Memory p b limit r.r10 s.mem := h.mem
+  have bound := hm.fits
+  have bu : Budget s 37 := by unfold Budget at *; split at hb <;> omega
+  have bp : Budget s 23 := by unfold Budget at *; omega
+  conv => arg 3; rw [← eq]
+  iterate 2 opStep hp bu
+  have hr := parser (sys := sys) (R := {r with r1 := r.r10-24}) hp bp hm
+    (show r.r2.toNat+4 < 2^64 by omega) rfl h.depth
+  obtain ⟨_,_,hr,rfl,m',hm',l1,l2,l4,rfl⟩ := hr
+  rw [UInt64.sub_eq_add_neg] at hr
+  refine Runs.seq hr ?_
+  dsimp only at l1 l2 l4 hm'
+  refine Runs.step (Summary.load (hp _ _ rfl) (live bu (by decide)) l4) ?_
+  have e4 : (r.r2+4).toNat = r.r2.toNat+4 := by rw [UInt64.toNat_add]; simp; omega
+  have e2 : (r.r2+2).toNat = r.r2.toNat+2 := by rw [UInt64.toNat_add]; simp; omega
+  have a : evalJcc64 .lt r.r7 (r.r2+4) = false := by
+    simp [evalJcc64,UInt64.lt_iff_toNat_lt,e4]; omega
+  refine Runs.step (brR (hp _ _ rfl) (live bu (by decide)) a) ?_
+  refine Runs.step (Summary.load (hp _ _ rfl) (live bu (by decide)) l2) ?_
+  refine Runs.step (Summary.load (hp _ _ rfl) (live bu (by decide)) l1) ?_
+  have a : evalJcc64 .lt (r.r2+2) r.r2 = false := by
+    simp [evalJcc64,UInt64.lt_iff_toNat_lt,e2]
+  refine Runs.step (brR (hp _ _ rfl) (live bu (by decide)) a) ?_
+  have a : evalJcc64 .gt (r.r2+2) r.r7 = false := by
+    simp [evalJcc64,UInt64.lt_iff_toNat_lt,e2]; omega
+  refine Runs.step (brR (hp _ _ rfl) (live bu (by decide)) a) ?_
+  iterate 2 opStep hp bu
+  have a : evalJcc64 .ne (r.r2+2-r.r2) 2 = false := by
+    rw [UInt64.add_comm,UInt64.add_sub_cancel]; rfl
+  refine Runs.step (brI (hp _ _ rfl) (live bu (by decide)) a) ?_
+  iterate 2 opStep hp bu
+  have ltag := hm'.bytes i (by omega)
+  rw [← addr hi,← inp] at ltag
+  refine Runs.step (Summary.load (hp _ _ rfl) (live bu (by decide)) ltag) ?_
+  have a : evalJcc64 .eq (readU16LE b i).toUInt64 0 = false := by
+    simp [evalJcc64]
+    intro e
+    exact nz (UInt16.toNat_inj.mp (by simpa using congrArg UInt64.toNat e))
+  refine Runs.step (brI (hp _ _ rfl) (live bu (by decide)) a) ?_
+  by_cases hit : readU16LE b i = 2
+  · have a : evalJcc64 .eq (readU16LE b i).toUInt64 2 = true := by rw [hit]; rfl
+    refine Runs.step (brI (hp _ _ rfl) (live bu (by decide)) a) ?_
+    simp only [ite_eq_left hit]
+    refine Runs.done ⟨rfl,spent bu (by decide),rfl,rfl,?_⟩
+    change r.r9 + r.r2 = ptr i
+    rw [inp,← addr hi,Multi3.ea_0]
+  · rw [ite_eq_right hit] at hb
+    have := more hit
+    have a : evalJcc64 .eq (readU16LE b i).toUInt64 2 = false := by
+      simp [evalJcc64]
+      intro e
+      exact hit (UInt16.toNat_inj.mp (by simpa using congrArg UInt64.toNat e))
+    refine Runs.step (brI (hp _ _ rfl) (live hb (by decide)) a) ?_
+    have a : evalJcc64 .lt (r.r2+4) (r.r2+2) = false := by
+      simp [evalJcc64,UInt64.lt_iff_toNat_lt,e2,e4]
+    refine Runs.step (brR (hp _ _ rfl) (live hb (by decide)) a) ?_
+    iterate 2 opStep hp hb
+    have a : evalJcc64 .ne (r.r2+4-(r.r2+2)) 2 = false := by
+      rw [show r.r2 + 4 = 2 + (r.r2 + 2) by rw [UInt64.add_comm 2,UInt64.add_assoc]; rfl,
+        UInt64.add_sub_cancel]; rfl
+    refine Runs.step (brI (hp _ _ rfl) (live hb (by decide)) a) ?_
+    iterate 2 opStep hp hb
+    have llen := hm'.bytes (i+2) (by omega)
+    rw [← addr (x := r.r2+2) (start := start) (i := i+2) (by omega),← inp] at llen
+    refine Runs.step (Summary.load (hp _ _ rfl) (live hb (by decide)) llen) ?_
+    iterate 3 opStep hp hb
+    let x := r.r2+4+(readU16LE b (i+2)).toUInt64
+    have hx : x.toNat = r.r2.toNat+4+(readU16LE b (i+2)).toNat := by
+      unfold x
+      rw [UInt64.toNat_add,e4]
+      simp; omega
+    have a : evalJcc64 .ge x (r.r2+4) = true := by
+      simp [evalJcc64,UInt64.le_iff_toNat_le,hx,e4]
+    refine Runs.step (brR (hp _ _ rfl) (live hb (by decide)) a) ?_
+    iterate 2 opStep hp hb
+    refine Runs.step (brI (hp _ _ rfl) (live hb (by decide)) (t := false) rfl) ?_
+    opStep hp hb
+    refine Runs.step (go (hp _ _ rfl) (live hb (by decide))) ?_
+    have a : evalJcc64 .ge x r.r7 = false := by
+      simp [evalJcc64,UInt64.le_iff_toNat_le,hx]; omega
+    refine Runs.step (brR (hp _ _ rfl) (live hb (by decide)) a) ?_
+    simp only [ite_eq_right hit]
+    refine Runs.done ⟨rfl,spent hb (by decide),rfl,rfl,rfl,?_,hl,inp,hm',h.depth⟩
+    change start + x.toNat = _
+    omega
+
+def cost (n : Nat) := 54*n + 37
+
+private theorem room {pre rest : List TlvSpan} {fee : TlvSpan}
+    (well : TlvRegion b limit i (pre ++ fee :: rest)) : i < limit := by
+  cases pre <;> cases well <;> omega
+
+theorem lookup (hp : Code p) (h : At p b start limit i s)
+    (exts : List TlvRecord) {pre rest : List TlvSpan} {fee : TlvSpan}
+    (well : TlvRegion b limit i (pre ++ fee :: rest))
+    (records : pre.map TlvSpan.toRecord = exts)
+    (skip : ∀ e ∈ exts, e.ty ≠ 2) (tag : fee.ty = 2) (len : fee.len = 8)
+    (hb : Budget s (cost exts.length)) :
+    ∃ t, Reaches p sys s (cost exts.length) t ∧ t.pc = 3722 ∧
+      t.getReg 4 = ptr fee.off ∧ t.frames = s.frames ∧
+      t.cu.toInt = s.cu.toInt - cost exts.length := by
+  subst exts
+  rw [List.length_map] at hb ⊢
+  induction pre generalizing i s with
+  | nil =>
+    cases well with
+    | cons _ nz fit _ =>
+      change readU16LE b i = 2 at tag
+      have bud : Budget s (if readU16LE b i = 2 then 37 else 54) := by rw [ite_eq_left tag]; exact hb
+      obtain ⟨n,t,run,fr,cu,post⟩ := iteration (sys := sys) hp h fit
+        (fun ne => (ne tag).elim) nz bud
+      rw [ite_eq_left tag] at post
+      obtain ⟨rfl,pc,pt⟩ := post
+      exact ⟨t,run,pc,pt,fr,cu⟩
+  | cons a pre ih =>
+    cases well with
+    | cons _ nz fit tail =>
+      have ne : readU16LE b i ≠ 2 := skip _ (List.mem_cons_self)
+      have bud : Budget s (if readU16LE b i = 2 then 37 else 54) := by
+        rw [ite_eq_right ne]
+        simp only [Budget,cost,List.length_cons] at hb ⊢
+        omega
+      obtain ⟨n,t,run,fr,cu,post⟩ := iteration (sys := sys) hp h fit (fun _ => room tail) nz bud
+      rw [ite_eq_right ne] at post
+      obtain ⟨rfl,ht⟩ := post
+      have add : cost (pre.length+1) = 54 + cost pre.length := by unfold cost; omega
+      rw [List.length_cons,add] at hb ⊢
+      obtain ⟨u,restRun,pc,pt,fr',cu'⟩ := ih ht tail
+        (fun e he => skip e (List.mem_cons_of_mem _ he))
+        (by unfold Budget at hb ⊢; omega)
+      exact ⟨u,run.trans restRun,pc,pt,fr'.trans fr,by omega⟩
+
+#trjitt_verify_axioms code
+#trjitt_verify_axioms lookup
+end Trjitt.Decompile.Token2022FullSpec.Scan

@@ -71,7 +71,7 @@ def main(record_dir, log, out):
     if engines is None:  # Original four-engine logs
         engines = ['Trjitt', 'Agave', 'Rust', 'Lean']
     compilers = [e for e in engines if e not in ('Rust', 'Lean', 'Llvm')]
-    dynamic = [e for e in engines if e in ('Tiered', 'LeanLazy')]
+    dynamic = [e for e in engines if e in ('Tiered', 'Lazy', 'Compact', 'LeanLazy')]
     assert compiled.keys() == {(key, e) for key in keys for e in compilers}
     assert all(c['instructions'] and c['cycles'] for c in compiled.values())
     assert blocks.keys() == {(i, e) for e in engines for i in range(1 if e == 'Lean' else rounds+1)}

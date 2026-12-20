@@ -33,6 +33,7 @@ extern "C" {
 #define LEAN_SVM_MODE_FULL       LEAN_SVM_MODE_EAGER
 #define LEAN_SVM_MODE_QUICK      2
 #define LEAN_SVM_MODE_TIERED     3
+#define LEAN_SVM_MODE_COMPACT    4
 #define LEAN_SVM_TIER_THRESHOLD  8U
 
 /* Guest virtual address base constants */
@@ -92,7 +93,10 @@ int64_t  lean_svm_jit_exec_native(const uint8_t *code, uint64_t code_len,
 int64_t  lean_svm_jit_run_elf(const uint8_t *elf, uint64_t elf_len,
                               uint32_t mode, LeanSvmJitContext *ctx);
 
-/* Pre-compiled program handle C ABI (compile once, execute O(1) with zero hashing/locking) */
+/* Reusable handles. ON_THE_FLY on x86-64 verifies at load and publishes
+ * native functions on first entry. COMPACT emits the entire text at load
+ * with shared runtime helpers. Both modes can materialize precise cold
+ * continuations on demand. Other architectures use full emission. */
 int64_t  lean_svm_jit_compile_program(const uint8_t *elf, uint64_t elf_len,
                                       LeanSvmCompiledProgram **out_prog);
 /* Explicit mode takes priority. The original compile_program and legacy modes
@@ -122,7 +126,9 @@ int64_t lean_svm_jit_compile_batch_with_mode(const LeanSvmJitBatchItem *items, s
                                             LeanSvmJitBatchResult *results);
 
 /* Borrow an immutable snapshot of the active code and its length. It
- * remains valid through promotion until the program is freed. */
+ * remains valid through promotion until the program is freed. A lazy
+ * or compact image is discontiguous and returns NULL with length zero here. Use
+ * program_code_len to measure its total active bytes. */
 const uint8_t *lean_svm_jit_program_code(const LeanSvmCompiledProgram *prog, uint64_t *len);
 
 /* Active emitted bytes, excluding retained old code, padding and read-only ELF data.

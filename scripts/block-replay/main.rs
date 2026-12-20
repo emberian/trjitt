@@ -237,6 +237,8 @@ enum Engine {
     Trjitt,
     Quick,
     Tiered,
+    Lazy,
+    Compact,
     Baseline,
     Agave,
     Rust,
@@ -257,6 +259,8 @@ fn engines() -> Vec<Engine> {
         Trjitt,
         Quick,
         Tiered,
+        Lazy,
+        Compact,
         Baseline,
         Agave,
         Rust,
@@ -357,7 +361,7 @@ impl State {
         let n = c.regions.len();
         let rc = unsafe {
             match engine {
-                Trjitt | Quick | Tiered | Baseline => {
+                Trjitt | Quick | Tiered | Lazy | Compact | Baseline => {
                     let h = &p.native[&engine];
                     Some(execute(h.0, state, r, n, regs.as_mut_ptr(), &mut cu, h.1))
                 }
@@ -473,11 +477,13 @@ fn measure<T>(label: &str, f: impl FnOnce() -> T) -> (T, u128, [u64; 5]) {
 fn compile(p: &mut Program, l: &Arc<BuiltinProgram<Context>>, engine: Engine) {
     let (bytes, ns, [ins, cy, br, bm, dram]) =
         measure(&format!("compile-{engine:?}"), || match engine {
-            Trjitt | Quick | Tiered | Baseline => {
+            Trjitt | Quick | Tiered | Lazy | Compact | Baseline => {
                 let mut ptr = ptr::null_mut();
                 let mode = match engine {
                     Quick => 2,
                     Tiered => 3,
+                    Lazy => 1,
+                    Compact => 4,
                     Baseline => -1,
                     _ => 0,
                 };
@@ -513,7 +519,9 @@ fn compile(p: &mut Program, l: &Arc<BuiltinProgram<Context>>, engine: Engine) {
                 size
             }
         });
-    if matches!(engine, Trjitt | Quick | Tiered | Baseline | Agave) {
+    if engine == Lazy {
+        assert_eq!(bytes, 0);
+    } else if matches!(engine, Trjitt | Quick | Tiered | Compact | Baseline | Agave) {
         assert!(bytes > 0);
     }
     println!(
@@ -599,7 +607,7 @@ fn main() {
     unsafe {
         native_init(
             chosen.contains(&Baseline) as i32,
-            (chosen.contains(&Quick) || chosen.contains(&Tiered)) as i32,
+            chosen.iter().any(|e| matches!(e, Quick | Tiered | Lazy | Compact)) as i32,
         );
     }
     let mut compilers: Vec<_> = chosen
@@ -691,7 +699,7 @@ fn main() {
             }
             for p in &programs {
                 let bytes = match engine {
-                    Tiered => unsafe { native_size(p.native[&Tiered].0, 0) as usize },
+                    Tiered | Lazy | Compact => unsafe { native_size(p.native[&engine].0, 0) as usize },
                     #[cfg(feature = "lean-jit")]
                     LeanLazy => p
                         .exe(engine)

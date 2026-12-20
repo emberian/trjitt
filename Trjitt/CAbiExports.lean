@@ -20,6 +20,7 @@ import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.Arm64Emit
 import Trjitt.Backend.X64Emit
 import Trjitt.Backend.FastFinalize
+import Trjitt.Backend.X64Lazy
 import Trjitt.Backend.ArenaFinalize
 
 /-!
@@ -314,6 +315,33 @@ def compileCodeWithRegistriesCAbi
   compileCodeWithRegistriesCAbiPreset .full code startPc sbpfVer arch
     textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
     syscallKeys funcKeysAndPcs
+
+/-- Verify once. Keep only relocated text and the leader bitset, releasing
+    any expanded IR slots before the first invocation. -/
+@[export trjitt_lazy_prepare]
+def prepareLazy (bytes : ByteArray) (elf : UInt8) (entry : UInt64) (version : UInt32) :
+    Array UInt64 × PackedIrProg × ByteArray :=
+  let fail := fun (rc : Int64) => (#[rc.toUInt64], (default : PackedIrProg), ByteArray.empty)
+  let prepare := fun (code : ByteArray) (pc : Nat) (ver : Version) (cfg : AgaveConfig)
+      (ro : ByteArray) (va : UInt64) =>
+    match X64Lazy.verify ver cfg code pc with
+    | .error e => fail (verifyErrorToCode e)
+    | .ok ir =>
+      if ir.numSlots >= 0xffffff00 then fail (-8)
+      else (#[0, versionToUInt64 ver, pc.toUInt64, va, ir.numSlots.toUInt64],
+        { ir with slots := ByteArray.empty }, ro)
+  if elf == 0 then
+    match Version.ofFlags version with
+    | none => fail (-2)
+    | some v => prepare bytes entry.toNat v (AgaveConfig.forVersion v) ByteArray.empty 0
+  else
+    match Trjitt.ElfReloc.loadRelocatedElf bytes with
+    | .error msg => fail (elfErrorMsgToCode msg)
+    | .ok rel =>
+      match Version.ofFlags rel.eFlags with
+      | none => fail (-2)
+      | some v => prepare rel.text rel.entryPc v { textVaddr := rel.textVaddr }
+          rel.rodata (if v.lowerRodataVaddr then 0 else rel.rodataVaddr)
 
 private def compileElfUsing
     (compile : Version → AgaveConfig → ByteArray → Nat → UInt32 → Except VerifyError ByteArray)

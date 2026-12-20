@@ -249,6 +249,8 @@ typedef struct {
     CabiInput input;
     uint32_t call_count;
     struct CabiCodeObj *full;
+    unsigned readers;
+    uint8_t *snapshot;
 } CabiTier;
 
 static uint32_t cabi_default_mode(void) {
@@ -265,8 +267,258 @@ static uint32_t cabi_host_mode(const TrjittHostConfig *cfg) {
     return (flags & TRJITT_HOST_FLAG_TIERED) ? LEAN_SVM_MODE_TIERED : cabi_default_mode();
 }
 
+/* The root object owns the verified image, the immutable mappings and
+ * a sparse two-level dispatch directory. The mutex protects publication
+ * and entry/exit accounting. No lock spans native execution or callbacks.
+ * Entry pointers remain stable until the program is destroyed. */
+typedef struct LazyImage {
+    struct LazyImage *next;
+    void *base;
+    size_t length;
+} LazyImage;
+
+typedef struct {
+    void *entry[256];
+    void **slow; /* allocated only for interrupted blocks */
+} LazyPage;
+
+typedef struct CabiLazy {
+    pthread_mutex_t lock;
+    lean_object *ir, *ro, *helpers, *published;
+    LazyPage **pages;
+    LazyImage *images;
+    size_t slots, active, page_size, left, readers;
+    int broken;
+    uint8_t *next;
+    void *runtime;
+    const uint8_t *index;
+} CabiLazy;
+
+extern lean_obj_res trjitt_lazy_prepare(lean_obj_arg, uint8_t, uint64_t, uint32_t);
+extern lean_obj_res trjitt_compact_runtime(lean_obj_arg, uint64_t, uint64_t, uint64_t);
+extern lean_obj_res trjitt_lazy_runtime(lean_obj_arg, uint64_t, uint64_t, uint64_t);
+extern lean_obj_res trjitt_lazy_function(lean_obj_arg, uint32_t, uint8_t, uint64_t,
+                                         uint64_t, lean_obj_arg, lean_obj_arg);
+
+static void lazy_destroy(CabiLazy *p) {
+    for (size_t i = 0; i < (p->slots + 255) / 256; ++i) {
+        if (p->pages[i]) free(p->pages[i]->slow);
+        free(p->pages[i]);
+    }
+    free(p->pages);
+    while (p->images) {
+        LazyImage *im = p->images;
+        p->images = im->next;
+        trjitt_wx_unmap(im->base, im->length);
+        free(im);
+    }
+    if (p->helpers) lean_dec_ref(p->helpers);
+    lean_dec_ref(p->published);
+    lean_dec_ref(p->ir);
+    lean_dec_ref(p->ro);
+    pthread_mutex_destroy(&p->lock);
+    free(p);
+}
+
+static void *lazy_publish(CabiLazy *p, lean_object *code) {
+    size_t n = lean_sarray_size(code);
+    if (!n) return NULL;
+    LazyImage *im = malloc(sizeof(*im));
+    if (!im) return NULL;
+    if (trjitt_wx_map_code(lean_sarray_cptr(code), n, &im->base, &im->length, NULL)) {
+        free(im);
+        return NULL;
+    }
+    im->next = p->images;
+    p->images = im;
+    __atomic_fetch_add(&p->active, n, __ATOMIC_RELEASE);
+    return im->base;
+}
+
+/* Allocate writable pages in small batches. Knowing the address before
+ * linking usually removes every absolute jump veneer from the fragment. */
+static int lazy_reserve(CabiLazy *p, size_t need) {
+    if (need <= p->left) return 1;
+    size_t cap = 16 * p->page_size;
+    if (need > cap && !trjitt_wx_round_up_checked(need, p->page_size, &cap)) return 0;
+    LazyImage *im = malloc(sizeof(*im));
+    if (!im) return 0;
+    void *base = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED || !trjitt_wx_ptr_below_la48(base, cap)) {
+        if (base != MAP_FAILED) munmap(base, cap);
+        free(im);
+        return 0;
+    }
+    *im = (LazyImage){p->images, base, cap};
+    p->images = im;
+    p->next = base;
+    p->left = cap;
+    return 1;
+}
+
+static lean_object *lazy_link(CabiLazy *p, uint32_t pc, uint32_t slow) {
+    lean_inc_ref(p->ir);
+    lean_inc_ref(p->helpers);
+    lean_inc_ref(p->published);
+    return trjitt_lazy_function(p->ir, pc, slow, (uintptr_t)p->runtime,
+                                 (uintptr_t)p->next, p->helpers, p->published);
+}
+
+static void *lazy_resolve(CabiLazy *p, uint32_t pc, uint32_t slow) {
+    if (pc >= p->slots) return NULL;
+    pthread_mutex_lock(&p->lock);
+    if (p->broken) {
+        pthread_mutex_unlock(&p->lock);
+        return NULL;
+    }
+    LazyPage *page = p->pages[pc >> 8];
+    if (!page) {
+        page = calloc(1, sizeof(*page));
+        if (!page) {
+            pthread_mutex_unlock(&p->lock);
+            return NULL;
+        }
+        __atomic_store_n(&p->pages[pc >> 8], page, __ATOMIC_RELEASE);
+    }
+    if (slow && !page->slow) {
+        page->slow = calloc(256, sizeof(void *));
+        if (!page->slow) {
+            pthread_mutex_unlock(&p->lock);
+            return NULL;
+        }
+    }
+    void **slot = &(slow ? page->slow : page->entry)[pc & 255];
+    void *fn = *slot;
+    if (!fn && !slow && p->index) {
+        const uint8_t *group = p->index + 12 * (pc >> 6);
+        uint64_t mask, bit = UINT64_C(1) << (pc & 63);
+        memcpy(&mask, group, 8);
+        if (mask & bit) {
+            unsigned rank = __builtin_popcountll(mask & (bit - 1));
+            uint32_t offset, addr;
+            memcpy(&offset, group + 8, 4);
+            const uint8_t *stream = p->index + offset;
+            memcpy(&addr, stream, 4);
+            stream += 4;
+            while (rank--) {
+                unsigned delta = *stream++;
+                if (delta < 255) addr += delta;
+                else {
+                    memcpy(&addr, stream, 4);
+                    stream += 4;
+                }
+            }
+            fn = (uint8_t *)p->runtime + addr;
+            __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
+        }
+    }
+    /* If another caller can be running code on the last page, seal its
+     * tail and publish on fresh pages. Otherwise the only caller is here
+     * in the resolver, which lives in a separate immutable runtime image.
+     * Entry is serialized with this decision, including recursive calls. */
+    if (!fn && p->readers > 1 && p->left) {
+        size_t tail = p->left % p->page_size;
+        p->left -= tail;
+        p->next += tail;
+    }
+    if (!fn && lazy_reserve(p, 1)) {
+        lean_object *r = lazy_link(p, pc, slow);
+        size_t n = lean_sarray_size(lean_ctor_get(r, 0));
+        if (n > p->left && lazy_reserve(p, n + 512)) {
+            lean_dec_ref(r);
+            r = lazy_link(p, pc, slow);
+        }
+        lean_object *code = lean_ctor_get(r, 0);
+        lean_object *entries = lean_ctor_get(r, 1);
+        n = lean_sarray_size(code);
+        if (n && n <= p->left) {
+            if (trjitt_wx_arena_publish(p->next, lean_sarray_cptr(code), n, p->page_size)
+                    == TRJITT_WX_OK) {
+                fn = p->next;
+                p->left -= n;
+                p->next += n;
+                __atomic_fetch_add(&p->active, n, __ATOMIC_RELEASE);
+            } else {
+                /* A failed RX transition may leave a partial page RW.
+                 * Unwind through the standalone runtime and fail closed. */
+                p->broken = 1;
+            }
+        }
+        if (fn && slow) __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
+        if (fn && !slow) {
+            for (size_t i = 0; i + 8 <= lean_sarray_size(entries); i += 8) {
+                uint32_t key, off;
+                memcpy(&key, lean_sarray_cptr(entries) + i, 4);
+                memcpy(&off, lean_sarray_cptr(entries) + i + 4, 4);
+                if (key >= p->slots || off >= lean_sarray_size(code)) continue;
+                LazyPage *q = p->pages[key >> 8];
+                if (!q) {
+                    q = calloc(1, sizeof(*q));
+                    if (!q) continue;
+                    __atomic_store_n(&p->pages[key >> 8], q, __ATOMIC_RELEASE);
+                }
+                lean_sarray_cptr(p->published)[key >> 3] |= 1u << (key & 7);
+                __atomic_store_n(&q->entry[key & 255], (uint8_t *)fn + off, __ATOMIC_RELEASE);
+            }
+        }
+        lean_dec_ref(r);
+    }
+    pthread_mutex_unlock(&p->lock);
+    return fn;
+}
+
+static void *start_runtime(CabiLazy *p, int compact) {
+    void *fn = __atomic_load_n(&p->runtime, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        pthread_mutex_lock(&p->lock);
+        fn = p->runtime;
+        if (!fn) {
+            lean_inc_ref(p->ir);
+            lean_object *r = (compact ? trjitt_compact_runtime : trjitt_lazy_runtime)(
+                p->ir, (uintptr_t)p, (uintptr_t)lazy_resolve, (uintptr_t)p->pages);
+            fn = lazy_publish(p, lean_ctor_get(r, 0));
+            if (fn) {
+                p->helpers = lean_ctor_get(r, 1);
+                lean_inc_ref(p->helpers);
+                lean_mark_mt(p->helpers);
+                if (compact) {
+                    /* Do not recompile leaders on a fallthrough from an
+                     * interior callx. Only their dispatch slots are cold. */
+                    p->index = (uint8_t *)fn + lean_unbox_uint32(lean_array_get_core(p->helpers, 17));
+                    size_t bytes = lean_sarray_size(p->published);
+                    for (size_t i = 0; i < bytes; i += 8)
+                        memcpy(lean_sarray_cptr(p->published) + i, p->index + 12 * (i / 8),
+                               bytes - i < 8 ? bytes - i : 8);
+                }
+                __atomic_store_n(&p->runtime, fn, __ATOMIC_RELEASE);
+            }
+            lean_dec_ref(r);
+        }
+        pthread_mutex_unlock(&p->lock);
+    }
+    return fn;
+}
+
+static int64_t lazy_run(CabiLazy *p, TrjittNativeCtx *ctx) {
+    void *fn = start_runtime(p, 0);
+    if (!fn) return -10;
+    pthread_mutex_lock(&p->lock);
+    if (p->broken) {
+        pthread_mutex_unlock(&p->lock);
+        return -10;
+    }
+    ++p->readers;
+    pthread_mutex_unlock(&p->lock);
+    ((trjitt_fn_t)fn)(ctx);
+    pthread_mutex_lock(&p->lock);
+    --p->readers;
+    pthread_mutex_unlock(&p->lock);
+    return ctx->exit_code == UINT32_MAX ? -10 : (int64_t)ctx->exit_code;
+}
+
 typedef struct CabiCodeObj {
     CabiTier   *tier;
+    CabiLazy   *lazy;
     uint8_t     quick;
     trjitt_fn_t fn;
     void       *map_base;
@@ -294,9 +546,11 @@ static void cabi_code_obj_destroy(CabiCodeObj *obj) {
     if (obj->tier) {
         cabi_drop_input(obj->tier->input);
         cabi_code_obj_release(obj->tier->full);
+        free(obj->tier->snapshot);
         free(obj->tier);
     }
-    free(obj->rodata_buf);
+    if (obj->lazy) lazy_destroy(obj->lazy);
+    else free(obj->rodata_buf);
     free(obj);
 }
 
@@ -314,6 +568,7 @@ static CabiCodeObj *cabi_code_obj_create(
         return NULL;
     }
     obj->tier       = NULL;
+    obj->lazy       = NULL;
     obj->quick      = 0;
     obj->fn         = (trjitt_fn_t)mem;
     obj->code_len   = len;
@@ -348,8 +603,8 @@ static void cabi_caches_teardown(void) {
 }
 #endif
 
-/* Execute pre-installed arena function with exact `LeanSvmJitContext` sync (lock-free!). */
-static trjitt_fn_t cabi_entry(CabiCodeObj *obj);
+/* Invoke outside the cache lock, including on first use and promotion. */
+static int64_t cabi_invoke(CabiCodeObj *obj, TrjittNativeCtx *ctx);
 
 static int64_t cabi_exec_fn(
     CabiCodeObj *obj,
@@ -366,7 +621,7 @@ static int64_t cabi_exec_fn(
         ctx->exit_code = LEAN_SVM_EXIT_MEM_VIOLATION;
         return -10;
     }
-    cabi_entry(obj)(&nctx);
+    if (cabi_invoke(obj, &nctx) < 0) return -10;
     trjitt_to_lean_svm_ctx(ctx, &nctx);
     return (int64_t)ctx->exit_code;
 }
@@ -455,7 +710,67 @@ static void cabi_share_input(lean_object *bytes) {
     }
 }
 
+static int64_t lazy_prepare(CabiInput in, CabiCodeObj **out, CabiElfMeta *meta) {
+    lean_object *r = trjitt_lazy_prepare(in.bytes, in.elf, in.entry_pc, in.sbpf_ver);
+    lean_object *m = lean_ctor_get(r, 0);
+    int64_t rc = (int64_t)lean_unbox_uint64(lean_array_get_core(m, 0));
+    if (rc) {
+        lean_dec_ref(r);
+        return rc;
+    }
+    size_t slots = lean_unbox_uint64(lean_array_get_core(m, 4));
+    CabiCodeObj *obj = calloc(1, sizeof(*obj));
+    CabiLazy *p = calloc(1, sizeof(*p));
+    LazyPage **pages = calloc((slots + 255) / 256, sizeof(*pages));
+    lean_object *payload = lean_ctor_get(r, 1);
+    lean_object *ro = lean_ctor_get(payload, 1);
+    if (!p || !obj || !pages ||
+        !trjitt_wx_ptr_below_la48(lean_sarray_cptr(ro), lean_sarray_size(ro)) ||
+        pthread_mutex_init(&p->lock, NULL)) {
+        free(obj);
+        free(p);
+        free(pages);
+        lean_dec_ref(r);
+        return -10;
+    }
+    if (meta) {
+        meta->version = lean_unbox_uint64(lean_array_get_core(m, 1));
+        meta->entry_pc = lean_unbox_uint64(lean_array_get_core(m, 2));
+        meta->rodata_vaddr = lean_unbox_uint64(lean_array_get_core(m, 3));
+    }
+    p->pages = pages;
+    p->slots = slots;
+    p->page_size = trjitt_wx_page_size();
+    size_t mask_size = (slots + 7) / 8;
+    p->published = lean_alloc_sarray(1, mask_size, mask_size);
+    memset(lean_sarray_cptr(p->published), 0, mask_size);
+    lean_mark_mt(p->published);
+    p->ir = lean_ctor_get(payload, 0);
+    p->ro = ro;
+    lean_inc_ref(p->ir);
+    lean_inc_ref(ro);
+    lean_mark_mt(p->ir);
+    lean_mark_mt(ro);
+    obj->lazy = p;
+    obj->refcnt = 1;
+    obj->rodata_buf = lean_sarray_cptr(ro);
+    obj->rodata_len = lean_sarray_size(ro);
+    lean_dec_ref(r);
+    *out = obj;
+    return 0;
+}
+
 static int64_t cabi_compile(CabiInput in, uint32_t mode, CabiCodeObj **out, CabiElfMeta *meta) {
+    if ((mode == LEAN_SVM_MODE_ON_THE_FLY || mode == LEAN_SVM_MODE_COMPACT) &&
+        in.arch == TRJITT_ARCH_X86_64) {
+        int64_t status = lazy_prepare(in, out, meta);
+        if (!status && mode == LEAN_SVM_MODE_COMPACT && !start_runtime((*out)->lazy, 1)) {
+            cabi_code_obj_release(*out);
+            *out = NULL;
+            return -10;
+        }
+        return status;
+    }
     CabiTier *tier = NULL;
     if (mode == LEAN_SVM_MODE_TIERED) {
         tier = calloc(1, sizeof(*tier));
@@ -484,11 +799,27 @@ static CabiCodeObj *cabi_active(CabiCodeObj *obj) {
 }
 
 /* Called after context validation, outside cache locks. Saturation elects
- * exactly one compiler, including when publication fails. Keep the initial
- * mapping pinned for in-flight calls and borrowed code slices. */
-static trjitt_fn_t cabi_entry(CabiCodeObj *obj) {
+ * exactly one compiler, including when publication fails. No lock crosses
+ * compilation, execution or a host callback. */
+static pthread_mutex_t generation_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void reclaim_quick(CabiCodeObj *obj) {
+    if (obj->map_base && !obj->tier->readers &&
+        cabi_active(obj) != obj) {
+        trjitt_wx_unmap(obj->map_base, obj->map_len);
+        obj->map_base = NULL;
+        obj->map_len = 0;
+    }
+}
+
+static int64_t cabi_invoke(CabiCodeObj *obj, TrjittNativeCtx *ctx) {
+    if (obj->lazy) return lazy_run(obj->lazy, ctx);
     CabiTier *tier = obj->tier;
-    if (!tier) return obj->fn;
+    CabiCodeObj *active = cabi_active(obj);
+    if (!tier || active != obj) {
+        active->fn(ctx);
+        return ctx->exit_code;
+    }
     uint32_t n = __atomic_load_n(&tier->call_count, __ATOMIC_RELAXED);
     while (n < LEAN_SVM_TIER_THRESHOLD) {
         if (!__atomic_compare_exchange_n(&tier->call_count, &n, n + 1, 1,
@@ -501,7 +832,19 @@ static trjitt_fn_t cabi_entry(CabiCodeObj *obj) {
         }
         break;
     }
-    return cabi_active(obj)->fn;
+    pthread_mutex_lock(&generation_lock);
+    active = cabi_active(obj);
+    if (active == obj) ++tier->readers;
+    else reclaim_quick(obj);
+    pthread_mutex_unlock(&generation_lock);
+    active->fn(ctx);
+    if (active == obj) {
+        pthread_mutex_lock(&generation_lock);
+        --tier->readers;
+        reclaim_quick(obj);
+        pthread_mutex_unlock(&generation_lock);
+    }
+    return ctx->exit_code;
 }
 
 static int64_t cabi_compile_elf_to_obj(
@@ -628,8 +971,8 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
     uint32_t mode,
     LeanSvmJitContext *ctx
 ) {
-    if (mode <= LEAN_SVM_MODE_ON_THE_FLY) mode = cabi_default_mode();
-    if (mode > LEAN_SVM_MODE_TIERED) return -1;
+    if (mode == LEAN_SVM_MODE_EAGER) mode = cabi_default_mode();
+    if (mode > LEAN_SVM_MODE_COMPACT) return -1;
     if (code == NULL || ctx == NULL || code_len == 0ULL ||
         (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
         return -1;
@@ -699,8 +1042,8 @@ TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
     uint32_t mode,
     LeanSvmJitContext *ctx
 ) {
-    if (mode <= LEAN_SVM_MODE_ON_THE_FLY) mode = cabi_default_mode();
-    if (mode > LEAN_SVM_MODE_TIERED) return -1;
+    if (mode == LEAN_SVM_MODE_EAGER) mode = cabi_default_mode();
+    if (mode > LEAN_SVM_MODE_COMPACT) return -1;
     if (elf == NULL || ctx == NULL || elf_len < 64ULL) {
         return -1;
     }
@@ -811,7 +1154,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_program_with_mode(
     LeanSvmCompiledProgram **out_prog
 ) {
     if (out_prog != NULL) *out_prog = NULL;
-    if (elf == NULL || out_prog == NULL || elf_len < 64ULL || mode > LEAN_SVM_MODE_TIERED) {
+    if (elf == NULL || out_prog == NULL || elf_len < 64ULL || mode > LEAN_SVM_MODE_COMPACT) {
         return -1;
     }
     uint32_t arch = trjitt_wx_host_arch();
@@ -831,8 +1174,12 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_program_with_mode(
 
 static pthread_once_t cabi_tasks_once = PTHREAD_ONCE_INIT;
 
+static int uses_dispatch(uint32_t mode) {
+    return mode == LEAN_SVM_MODE_ON_THE_FLY || mode == LEAN_SVM_MODE_COMPACT;
+}
+
 static int cabi_valid_item(const LeanSvmJitBatchItem *item) {
-    return item->elf && item->elf_len >= 64 && item->mode <= LEAN_SVM_MODE_TIERED;
+    return item->elf && item->elf_len >= 64 && item->mode <= LEAN_SVM_MODE_COMPACT;
 }
 
 TRJITT_CABI_API int64_t lean_svm_jit_compile_batch_with_mode(
@@ -850,7 +1197,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_batch_with_mode(
         const LeanSvmJitBatchItem *item = &items[i];
         int quick = item->mode == LEAN_SVM_MODE_QUICK || item->mode == LEAN_SVM_MODE_TIERED;
         lean_object *job = lean_alloc_ctor(0, 2, 0);
-        lean_ctor_set(job, 0, cabi_valid_item(item)
+        lean_ctor_set(job, 0, cabi_valid_item(item) && !uses_dispatch(item->mode)
             ? trjitt_mk_lean_byte_array(item->elf, item->elf_len)
             : lean_alloc_sarray(1, 0, 0));
         lean_ctor_set(job, 1, lean_box(quick));
@@ -866,6 +1213,11 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_batch_with_mode(
         const LeanSvmJitBatchItem *item = &items[i];
         results[i] = (LeanSvmJitBatchResult){ .status = -1 };
         if (!cabi_valid_item(item)) continue;
+        if (uses_dispatch(item->mode)) {
+            results[i].status = lean_svm_jit_compile_program_with_mode(
+                item->elf, item->elf_len, item->mode, &results[i].program);
+            continue;
+        }
         uint8_t quick = item->mode == LEAN_SVM_MODE_QUICK || item->mode == LEAN_SVM_MODE_TIERED;
         lean_object *res = lean_array_get_core(batch, i);
         lean_inc_ref(res);
@@ -890,16 +1242,44 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_batch_with_mode(
     return 0;
 }
 
+/* Take the snapshot before releasing the generation lock. The program
+ * accessor always reports the active generation. The two separate host
+ * accessors must keep reporting the same slice across promotion. Only
+ * clients requesting quick bytes need a non-executable copy. */
+static const uint8_t *borrow_code(CabiCodeObj *obj, uint64_t *len, int stable) {
+    if (len) *len = 0;
+    if (!obj) return NULL;
+    if (obj->tier) {
+        pthread_mutex_lock(&generation_lock);
+        CabiCodeObj *active = cabi_active(obj);
+        if (active == obj || (stable && obj->tier->snapshot)) {
+            if (!obj->tier->snapshot) {
+                obj->tier->snapshot = malloc(obj->code_len);
+                if (obj->tier->snapshot)
+                    memcpy(obj->tier->snapshot, obj->map_base, obj->code_len);
+            }
+            const uint8_t *p = obj->tier->snapshot;
+            if (len && p) *len = obj->code_len;
+            pthread_mutex_unlock(&generation_lock);
+            return p;
+        }
+        pthread_mutex_unlock(&generation_lock);
+        obj = active;
+    }
+    if (len) *len = obj->code_len;
+    return obj->map_base;
+}
+
 TRJITT_CABI_API const uint8_t *lean_svm_jit_program_code(
     const LeanSvmCompiledProgram *prog, uint64_t *len
 ) {
-    CabiCodeObj *obj = prog && prog->obj ? cabi_active(prog->obj) : NULL;
-    if (len) *len = obj ? obj->code_len : 0;
-    return obj ? obj->map_base : NULL;
+    return borrow_code(prog ? prog->obj : NULL, len, 0);
 }
 
 TRJITT_CABI_API uint64_t lean_svm_jit_program_code_len(const LeanSvmCompiledProgram *prog) {
-    return prog && prog->obj ? cabi_active(prog->obj)->code_len : 0;
+    if (!prog || !prog->obj) return 0;
+    if (prog->obj->lazy) return __atomic_load_n(&prog->obj->lazy->active, __ATOMIC_ACQUIRE);
+    return cabi_active(prog->obj)->code_len;
 }
 
 TRJITT_CABI_API int64_t lean_svm_jit_exec_program(
@@ -1213,11 +1593,13 @@ TRJITT_CABI_API int64_t trjitt_host_compile(
 }
 
 TRJITT_CABI_API uint64_t trjitt_host_code_len(const TrjittHostProgram *prog) {
-    return prog && prog->obj ? prog->obj->code_len : 0ULL;
+    uint64_t len;
+    borrow_code(prog ? prog->obj : NULL, &len, 1);
+    return len;
 }
 
 TRJITT_CABI_API const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog) {
-    return prog && prog->obj ? (const uint8_t *)prog->obj->map_base : NULL;
+    return borrow_code(prog ? prog->obj : NULL, NULL, 1);
 }
 
 TRJITT_CABI_API trjitt_fn_t trjitt_host_fn_ptr(const TrjittHostProgram *prog) {
@@ -1286,8 +1668,7 @@ TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNa
     ctx->fault_vaddr = 0ULL;
     ctx->fault_len   = 0U;
     ctx->fault_kind  = TRJITT_FAULT_NONE;
-    cabi_entry(prog->obj)(ctx);
-    return (int64_t)ctx->exit_code;
+    return cabi_invoke(prog->obj, ctx);
 }
 
 TRJITT_CABI_API int64_t trjitt_host_exec_program(

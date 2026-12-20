@@ -190,11 +190,13 @@ int64_t trjitt_host_compile_with_registries(const uint8_t *code, uint64_t code_l
                                             uint64_t func_pairs_count,
                                             TrjittHostProgram **out);
 
-/* Size of the initial mapping, paired with code_ptr even after promotion. */
+/* Size of the code snapshot at the first code_len or code_ptr query. Both
+ * accessors preserve that snapshot until free, including across promotion. */
 uint64_t trjitt_host_code_len(const TrjittHostProgram *prog);
 
-/* Read-only pointer to the mapped native machine code bytes (`trjitt_host_code_len(prog)` bytes),
- * valid until `trjitt_host_free(prog)` is called. Returns NULL when `prog == NULL`. */
+/* Read-only pointer to the native machine code bytes (`trjitt_host_code_len(prog)` bytes),
+ * valid until `trjitt_host_free(prog)` is called. A tiered snapshot can be
+ * non-executable. Returns NULL on allocation failure or for a NULL handle. */
 const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog);
 
 /* Borrow the unchecked native entry until trjitt_host_free. NULL for a NULL handle

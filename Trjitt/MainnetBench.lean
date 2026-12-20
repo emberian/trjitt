@@ -484,7 +484,9 @@ private def benchBreakdown (name : String) (elf : ByteArray) : IO Unit := do
   let (.ok quick, qns) ← measure .quick | throw <| IO.userError s!"{name} quick failed"
   let (.ok full, fns) ← measure .full | throw <| IO.userError s!"{name} full failed"
   for (kind, s) in [("quick", quick), ("full", full)] do
-    unless s.table == (if s.callx then 4 * (l.text.size / 8) else 0) do
+    let groups := (l.text.size / 8 + 255) / 256
+    unless (if s.callx then groups * 516 ≤ s.table && s.table ≤ groups * 1540 &&
+        s.table % 4 == 0 else s.table == 0) do
       throw <| IO.userError s!"{name} inconsistent PC table extent"
     IO.println <| String.intercalate "," [name, kind, kbOf s.hot, kbOf s.stubs, kbOf s.pool,
       kbOf s.table, toString (s.hot + s.stubs + s.pool + s.table), toString s.blocks,

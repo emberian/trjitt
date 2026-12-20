@@ -171,7 +171,32 @@ def emitX64ResolveWindowExtHelper (writable : Bool) (b : CodeBuf) : CodeBuf :=
   else if cfg.enableStackFrameGaps then Int32.ofInt (2 * cfg.stackFrameSize)
   else Int32.ofInt cfg.stackFrameSize
 
-/-- Emit caller-side uniform 96-byte RSB call frame setup AND `.pc_table[rdx]` dispatch:
+/-- Each group of 256 PCs has a pointer to a vector of 16-bit dictionary
+    indices. Its top 256 values index the sparse tail of signed leader
+    displacements and large dictionary indices. Keep RCX at the table base
+    for direct jumps. The caller has already checked the PC bound. -/
+private def lookupCallPc (b : CodeBuf) (pc : X64Reg) (table : UInt32) : CodeBuf :=
+  let b := emitPush64 b r11
+  let b := emitLeaRipFixup b rcx table
+  let b := emitMov32rr b rax pc
+  let b := emitShift32imm b .shr rax 8
+  let b := emitLea64Sib b rax rcx rax ⟨2, by decide⟩ 0
+  let b := emitMov32rm b r11 rax 0
+  let b := emitAlu64rr b .add r11 rcx
+  let b := emitMov32rr b rax pc
+  let b := emitAlu32ri32 b .and rax 255
+  let b := emitLea64Sib b rax r11 rax ⟨1, by decide⟩ 0
+  let b := emitMovzx16rm b rax rax 0
+  let b := emitAlu32ri32 b .cmp rax 0xff00
+  let skip := b.bytes.size + 1
+  let b := emitJccRel8 b .b 0
+  let b := emitLea64Sib b rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00)
+  let b := emitMov32rm b rax rax 0
+  let delta := (b.bytes.size - skip - 1).toUInt8
+  let b := b.withBytes fun bytes => bytes.set! skip delta
+  emitPop64 b r11
+
+/-- Emit caller-side uniform 96-byte RSB call frame setup and PC dispatch.
     - Entry: `rax = old_depth` (depth check already passed!), `rdx = tgtPc` (`0 ≤ tgtPc < numSlots`),
       guest regs live, `rsp ≡ 0 mod 16`.
     - Positive `.pc_table[tgtPc]` (`0x40000000 ||| wordOff`) routes through `coldMidShared` passing
@@ -198,9 +223,7 @@ def emitX64RsbCallPcTableSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
   let b := emitMov64mr b rsp 24 rcx
   let b := if step == 0 then b else emitAlu64ri32 b .add rbp step
   -- Resolve `.pc_table[rdx]`: negative = `.directLeader` hot block, positive = tagged `ColdOp64` mid-block/empty!
-  let b := emitLeaRipFixup b rcx pcTableTgt
-  let b := emitLea64Sib b rax rcx rdx ⟨2, by decide⟩ 0
-  let b := emitMov32rm b rax rax 0
+  let b := lookupCallPc b rdx pcTableTgt
   let b := emitTest32rr b rax rax
   let jnsOff := b.bytes.size
   let b := emitJccRel8 b .ns 0
@@ -865,9 +888,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitAlu64ri32 buf .add rsp 8
     let buf := emitJmpFixup buf mc.overrunStubTgt
     let (buf, o) := buf.recordTarget o lblMidJumpInB
-    let buf := emitLeaRipFixup buf rcx mc.pcTableTgt
-    let buf := emitLea64Sib buf rax rcx rsi ⟨2, by decide⟩ 0
-    let buf := emitMov32rm buf rax rax 0
+    let buf := lookupCallPc buf rsi mc.pcTableTgt
     let buf := emitTest32rr buf rax rax
     let buf := emitJccFixup buf .s lblMidJumpHot
     -- Positive `.pc_table` entry (`0x40000000 | wordOff`): stay in `coldStepCore` with zero reg reload!
@@ -905,9 +926,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitMov32ri buf rax ExitCode.outOfCompute.toUInt32
     let buf := emitJmpFixup buf epilogueCommon
     let (buf, o) := buf.recordTarget o lblHotDispInB
-    let buf := emitLeaRipFixup buf rcx mc.pcTableTgt
-    let buf := emitLea64Sib buf rax rcx rdx ⟨2, by decide⟩ 0
-    let buf := emitMov32rm buf rax rax 0
+    let buf := lookupCallPc buf rdx mc.pcTableTgt
     let buf := emitTest32rr buf rax rax
     let buf := emitJccFixup buf .s lblHotDispHot
     -- Cold mid-block / `.empty`: re-enter `coldStepCore` in `MIDBLOCK` mode (`[rsp+0] = 1`)!

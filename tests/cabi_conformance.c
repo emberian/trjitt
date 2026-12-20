@@ -707,6 +707,98 @@ static void *run_tiered_host(void *arg) {
     return NULL;
 }
 
+static void *run_lazy(void *arg) {
+    for (unsigned i = 0; i < 32; ++i) {
+        TrjittNativeCtx ctx = {.cu = 100};
+        CHECK(trjitt_host_exec_program(arg, &ctx) == 0 && ctx.regs[0] == 42 &&
+              ctx.halt_pc == 3 && ctx.cu == 92, "shared lazy caller and callee");
+    }
+    return NULL;
+}
+
+static void test_dispatch(uint32_t mode) {
+    SbpfWord code[] = {
+        sbpf(0x15, 1, 0, 3, 1), sbpf(0x85, 0, 1, 0, 4),
+        sbpf(0x85, 0, 1, 0, 3), sbpf(0x95, 0, 0, 0, 0),
+        sbpf(0x85, 0, 1, 0, 3), sbpf(0x95, 0, 0, 0, 0),
+        sbpf(0x07, 0, 0, 0, 21), sbpf(0x95, 0, 0, 0, 0),
+        sbpf(0x85, 0, 1, 0, -1), sbpf(0x95, 0, 0, 0, 0)
+    };
+    size_t size;
+    uint8_t *elf = build_sbpf_elf(3, (uint8_t *)code, sizeof(code), NULL, 0, 0, &size);
+    LeanSvmCompiledProgram *p = NULL;
+    CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, mode, &p),
+          "lazy verify");
+    free(elf);
+#if defined(__x86_64__)
+    CHECK((lean_svm_jit_program_code_len(p) == 0) == (mode == LEAN_SVM_MODE_ON_THE_FLY),
+          "lazy and compact have distinct load policies");
+#endif
+    pthread_t threads[4];
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(!pthread_create(threads + i, NULL, run_lazy, p), "lazy first execution");
+    for (unsigned i = 0; i < 4; ++i) pthread_join(threads[i], NULL);
+    uint64_t active = lean_svm_jit_program_code_len(p);
+    CHECK(active > 0, "lazy bytes after first invocation");
+    run_lazy(p);
+    CHECK(active == lean_svm_jit_program_code_len(p), "no recompilation");
+    TrjittNativeCtx deep = {.cu = 100, .regs = {0, 1}};
+    CHECK(trjitt_host_exec_program(p, &deep) == TRJITT_HOST_EXIT_CALL_DEPTH &&
+          deep.halt_pc == 8 && deep.cu == 35, "recursive lazy depth trap");
+#if defined(__x86_64__)
+    CHECK((lean_svm_jit_program_code_len(p) > active) == (mode == LEAN_SVM_MODE_ON_THE_FLY),
+          "only lazy compiles the untaken callee on demand");
+#endif
+    for (unsigned i = 0; i <= 8; ++i) {
+        TrjittNativeCtx ctx = {.cu = i};
+        CHECK(trjitt_host_exec_program(p, &ctx) == (i < 8 ? TRJITT_HOST_EXIT_OOC : 0) &&
+              ctx.cu == 0, "lazy CU boundary");
+    }
+    lean_svm_jit_free_program(p);
+    code[8] = sbpf(0xff, 0, 0, 0, 0);
+    elf = build_sbpf_elf(3, (uint8_t *)code, sizeof(code), NULL, 0, 0, &size);
+    CHECK(lean_svm_jit_compile_program_with_mode(elf, size, mode, &p) < 0
+          && !p, "verify uncalled code at load");
+    free(elf);
+}
+
+/* Cover group boundaries, a delta beyond the one-byte encoding and
+ * a call into the middle of a block. The target in r2 uses v3 ELF VAs. */
+static void test_dispatch_boundaries(void) {
+    SbpfWord code[520];
+    for (unsigned i = 0; i < 520; ++i) code[i] = sbpf(0x07, 0, 0, 0, 1);
+    code[0] = sbpf(0x8d, 2, 0, 0, 0);
+    code[1] = code[63] = code[114] = code[255] = code[256] = code[519] =
+        sbpf(0x95, 0, 0, 0, 0);
+    size_t n;
+    uint8_t *elf = build_sbpf_elf(3, (uint8_t *)code, sizeof(code), NULL, 0, 0, &n);
+    LeanSvmJitBatchItem jobs[] = {
+        {elf, n, LEAN_SVM_MODE_QUICK}, {elf, n, LEAN_SVM_MODE_ON_THE_FLY},
+        {elf, n, LEAN_SVM_MODE_COMPACT}, {elf, n, LEAN_SVM_MODE_FULL}
+    };
+    LeanSvmJitBatchResult results[4];
+    CHECK(!lean_svm_jit_compile_batch_with_mode(jobs, 4, results), "mixed dispatch batch");
+    free(elf);
+    const unsigned targets[] = {2, 63, 64, 115, 255, 256, 257, 511, 512, 519, 520};
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(!results[i].status, "dispatch batch item");
+        for (size_t j = 0; j < sizeof(targets)/sizeof(*targets); ++j) {
+            unsigned pc = targets[j];
+            TrjittNativeCtx ctx = {.cu = 1024, .regs = {0, 0, 0x100000000ULL + pc * 8 + 3}};
+            int64_t rc = trjitt_host_exec_program(results[i].program, &ctx);
+            if (pc == 520) {
+                CHECK(rc == TRJITT_HOST_EXIT_INVALID_CALL && ctx.halt_pc == 0, "out of range callx");
+            } else {
+                unsigned end = pc;
+                while (code[end].b[0] != 0x95) ++end;
+                CHECK(!rc && ctx.regs[0] == end - pc && ctx.halt_pc == 1 &&
+                      ctx.cu == 1021 - (int64_t)(end - pc), "dispatch boundary");
+            }
+        }
+        lean_svm_jit_free_program(results[i].program);
+    }
+}
+
 static void test_presets(void) {
     /* Nonzero entry, dead blocks before and after the caller, legacy keyed call. */
     SbpfWord text[] = {
@@ -758,6 +850,9 @@ static void test_presets(void) {
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_QUICK, &quick), "quick ELF");
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_FULL, &full), "full ELF");
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_TIERED, &tier), "tiered ELF");
+    uint64_t borrowed_len;
+    const uint8_t *borrowed = lean_svm_jit_program_code(tier, &borrowed_len);
+    CHECK(borrowed && borrowed_len == lean_svm_jit_program_code_len(quick), "borrow quick");
     LeanSvmJitBatchItem jobs[] = {
         {elf, size, LEAN_SVM_MODE_QUICK}, {NULL, size, 0}, {elf, size, LEAN_SVM_MODE_FULL},
         {elf, size, 99}, {elf, size, LEAN_SVM_MODE_TIERED}, {ro, sizeof(ro), 0},
@@ -812,6 +907,8 @@ static void test_presets(void) {
     CHECK(lean_svm_jit_program_code_len(results[4].program) ==
           lean_svm_jit_program_code_len(full), "batch promotion");
     for (unsigned i = 0; i < 7; ++i) lean_svm_jit_free_program(results[i].program);
+    CHECK(!memcmp(borrowed, lean_svm_jit_program_code(quick, NULL), borrowed_len),
+          "borrowed bytes survive promotion");
     lean_svm_jit_free_program(quick);
     lean_svm_jit_free_program(full);
     lean_svm_jit_free_program(tier);
@@ -822,6 +919,9 @@ int main(int argc, char **argv) {
     test_abi_version_parse_and_verify();
     test_host_entry();
     test_presets();
+    test_dispatch(LEAN_SVM_MODE_ON_THE_FLY);
+    test_dispatch(LEAN_SVM_MODE_COMPACT);
+    test_dispatch_boundaries();
     test_syscall_windows();
     test_reentrant_cache_rollover();
     test_exec_native_callreg_and_syscalls();

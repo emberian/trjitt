@@ -16,7 +16,7 @@ proved directly by `X64Proofs` (`0` mirror functions, `0` `String` labels, `0` i
 
 - **Zen 5 Register ABI (`X64IsaLemmas`):**
   * `r0..r9` permanently pinned in `rbx, rdi, rsi, r8..r14`.
-  * `rbp` (`x64FrameTop`) = `stack_ptr + (r10 - 0x200000000)` (`1`-instruction `.fastFrame*`!).
+  * `rbp` (`x64FrameTop`) = `stack_ptr + (r10 - 0x200000000) - frame bias` (`1`-instruction `.fastFrame*`!).
   * `r15` (`x64Cu`) = compute-unit counter (`1` coalesced `SUB` per block).
   * `rdx` (`x64Win0`), `rcx` (`x64Win1`) = live window host pointers (`1`-instruction `.fastWin*`!).
   * `rax` = primary scratch.
@@ -175,6 +175,15 @@ abbrev calleeHeaderBytes : Int32 := 48
   | .b2 => emitMov16mr b base disp src
   | .b4 => emitMov32mr b base disp src
   | .b8 => emitMov64mr b base disp src
+
+/-- The first 256 bytes of a fixed frame fit signed disp8 when rbp
+    points 128 bytes above its bottom. The guest frame top is unchanged. -/
+@[inline] def x64FrameDisp (fixed : Bool) (off : Int16) : Int16 :=
+  if fixed then Int16.ofInt (off.toInt + 3968) else off
+
+@[inline] def emitX64PinFrame (b : CodeBuf) (idx : X64Reg) (fixed : Bool) : CodeBuf :=
+  if fixed then emitLea64Sib b rbp rbp idx 0 (-3968)
+  else emitAlu64rr b .add rbp idx
 
 /-- Emit a 1-instruction `fastFrameLoad`: `dst := mem[rbp + off]` (`4–7 B`, `0` bounds check!). -/
 @[inline] def emitX64FastFrameLoad (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) : CodeBuf :=

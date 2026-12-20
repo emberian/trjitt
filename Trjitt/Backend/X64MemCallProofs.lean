@@ -461,6 +461,20 @@ end MemCallHelpers
 
 section FastFrameAndWin
 
+/-- Instantiate the native disp16 argument of the load/store theorems
+    below at the biased offset, retaining the guest effective address. -/
+theorem x64FrameDisp_address (fp : BitVec 64) (off : Int16) (fixed : Bool)
+    (h : off.toInt ≤ 0) :
+    (fp - (if fixed then 3968#64 else 0#64)) +
+        BitVec.ofInt 64 (x64FrameDisp fixed off).toInt = fp + BitVec.ofInt 64 off.toInt := by
+  cases fixed
+  · simp [x64FrameDisp]
+  · have := off.le_toInt
+    simp only [x64FrameDisp, ↓reduceIte]
+    rw [Int16.toInt_ofInt_of_le (by omega) (by omega), BitVec.ofInt_add]
+    rw [BitVec.add_comm (BitVec.ofInt 64 off.toInt), ← BitVec.add_assoc]
+    exact congrArg (· + BitVec.ofInt 64 off.toInt) (BitVec.sub_add_cancel fp 3968#64)
+
 /-- **Single-Source 1-Instruction `emitX64FastFrameLoad` (64-bit) Soundness:**
     Executing `emitX64FastFrameLoad b .b8 dst off` (`MOV hostReg dst, [rbp + off]`, 4–7 B,
     ZERO bounds checks!) simulates a 64-bit stack-frame load from `vm.mem.stack` in 1 host step,
@@ -1678,6 +1692,7 @@ end RsbAndBranches
 
 #trjitt_verify_axioms loadedX64_writeBytes_disjoint_span
 #trjitt_verify_axioms x86_guestMemMapped_writeRegion64
+#trjitt_verify_axioms x64FrameDisp_address
 #trjitt_verify_axioms x64_emitX64FastFrameLoad64_sound
 #trjitt_verify_axioms x64_emitX64FastFrameStore64_sound
 #trjitt_verify_axioms x64_emitX64FastWinLoad64_sound

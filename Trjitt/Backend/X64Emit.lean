@@ -259,7 +259,7 @@ end EmitState
     overwritten by guest `r1`!), pins `rbp` (`x64FrameTop`), `r15` (`x64Cu`), and loads guest
     `r0..r9` into `rbx, rdi, rsi, r8..r14`. -/
 def emitX64Prologue (b : CodeBuf) (entryTgt refreshWinTablesTgt : UInt32)
-    (fallthroughEntry : Bool) : CodeBuf :=
+    (fallthroughEntry fixed : Bool) : CodeBuf :=
   let b := emitPush64 b rbx
   let b := emitPush64 b rbp
   let b := emitPush64 b r12
@@ -276,12 +276,12 @@ def emitX64Prologue (b : CodeBuf) (entryTgt refreshWinTablesTgt : UInt32)
   -- Populate 5-entry indexed region tables `[rsp + 56..216)` (`rdi = ctx`, `rsi = entry_rsp`)!
   let b := emitMov64rr b rsi rsp
   let b := emitCallFixup b refreshWinTablesTgt
-  -- Load guest `r10` from `[rdi + 80]`, cache in `[rsp + 32]`, and pin `rbp := stack_ptr + r10.toUInt32`.
+  -- Load guest `r10` from `[rdi + 80]`, cache in `[rsp + 32]`, and pin `rbp := stack_ptr + r10.toUInt32 - frame bias`.
   let b := emitMov64rm b rax rdi 80
   let b := emitMov64mr b rsp frameOffGuestR10 rax
   let b := emitMov32rr b rbp rax
   let b := emitMov64rm b rcx rdi ctxOffStackPtr
-  let b := emitAlu64rr b .add rbp rcx
+  let b := emitX64PinFrame b rcx fixed
   -- Pin `r15 := ctx.cu` (`+0x58`).
   let b := emitMov64rm b r15 rdi ctxOffCu
   -- Load guest `r0..r9` (load `r1 = rdi` LAST!).
@@ -421,7 +421,7 @@ def emitX64OocPureShared (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
     - Reloads `ctx.regs[0..9]` & `ctx.cu` (callee-saved `rbx, rbp, r12..r15` stay intact across C,
       and are refreshed from `ctx` in case the syscall modified `r0`/`cu`/`regs`); on non-zero
       `ctx.exit_code` (or NULL trampoline), unwinds cleanly to `tgtEpilogueCommon` with `halt_pc = call_pc`! -/
-def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
+def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) (fixed : Bool) : CodeBuf :=
   -- Stack on entry: `[rsp+0] = retIp`, `[rsp+16] = ctx`, `[rsp+40] = guest_r10`, `[rsp+56] = entry_rsp`.
   -- After `PUSH rcx` (`call_pc`): `rsp ≡ 0 mod 16`! `[rsp+0]=call_pc`, `[rsp+24]=ctx`, `[rsp+48]=guest_r10`, `[rsp+64]=entry_rsp`.
   let ctxOff : Int32 := frameOffCtx + 16
@@ -463,7 +463,7 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   let b := emitJccRel32 b .ne 0
   let b := emitMov32mi b rdi ctxOffFaultKind 0
   let resumeOff := b.bytes.size
-  -- Reload `ctx` into `rdx`, refresh `regs[0..9]`, `r15 = ctx.cu`, and `rbp = stack_ptr + r10.toUInt32`.
+  -- Reload `ctx` into `rdx`, refresh `regs[0..9]`, `r15 = ctx.cu`, and `rbp = stack_ptr + r10.toUInt32 - frame bias`.
   let b := emitMov64rr b rdx rdi
   let b := emitMov64rm b rbx rdx 0
   let b := emitMov64rm b rdi rdx 8
@@ -479,7 +479,7 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   let b := emitMov64rm b rax rsp r10Off
   let b := emitMov32rr b rbp rax
   let b := emitMov64rm b rcx rdx ctxOffStackPtr
-  let b := emitAlu64rr b .add rbp rcx
+  let b := emitX64PinFrame b rcx fixed
   -- Check `ctx.exit_code != 0`.
   let b := emitMov32rm b rax rdx ctxOffExitCode
   let b := emitTest32rr b rax rax
@@ -719,7 +719,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let cb' := emitX64SlowLoad cb w dst 10 off targets.translateLoad avTgt
         reloadWins cb' false true
     else
-      st.withCb fun b => emitX64FastFrameLoad b w dst off
+      st.withCb fun b => emitX64FastFrameLoad b w dst (x64FrameDisp (fixedFrame4K ver cfg) off)
   | .fastFrameStoreReg w src off =>
     if forceSlowWin then
       let (st, avTgt) := st.allocFaultStub pcU32 0 .accessViolation w.bytes.toUInt8 faultKindStoreAv
@@ -729,7 +729,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let cb' := if trapRefund == 0 then cb' else emitAlu64ri32 cb' .sub x64Cu (Int32.ofInt trapRefund)
         reloadWins cb' false true
     else
-      st.withCb fun b => emitX64FastFrameStoreReg b w src off
+      st.withCb fun b => emitX64FastFrameStoreReg b w src (x64FrameDisp (fixedFrame4K ver cfg) off)
   | .fastFrameStoreImm w off imm =>
     if forceSlowWin then
       let (st, avTgt) := st.allocFaultStub pcU32 0 .accessViolation w.bytes.toUInt8 faultKindStoreAv
@@ -739,7 +739,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let cb' := if trapRefund == 0 then cb' else emitAlu64ri32 cb' .sub x64Cu (Int32.ofInt trapRefund)
         reloadWins cb' false true
     else
-      st.withCb fun b => emitX64FastFrameStoreImm b w off imm
+      st.withCb fun b => emitX64FastFrameStoreImm b w (x64FrameDisp (fixedFrame4K ver cfg) off) imm
   | .checkedWindow .. => st -- handled at `MachSlice` header (`SliceKind.guarded1`/`guarded2`)!
   | .fastWinLoad ws w dst baseReg origOff delta =>
     if forceSlowWin then
@@ -1525,7 +1525,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
   let fallthroughEntry :=
     if plan.blocks.size > 0 then plan.blocks[0]!.startPc == plan.entryPc else false
   let st := initState.withCb fun b =>
-    emitX64Prologue b entryTgt targets.refreshWinTables fallthroughEntry
+    emitX64Prologue b entryTgt targets.refreshWinTables fallthroughEntry (fixedFrame4K ir.version plan.cfg)
   -- 2. Emit all hot `MachBlock`s in layout order.
   let st := Id.run do
     let mut s := st
@@ -1546,7 +1546,8 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       s := s.markTargetHere t.targetId
       let sp := t.startPc.toNat
       let ep := t.endPc.toNat
-      let (s0, poolOff, compact) := s.appendColdRun ir sp ep 0
+      let stop := linearDeoptEnd ir sp ep
+      let (s0, poolOff, compact) := s.appendColdRun ir sp stop 0
       s := s0
       if compact then
         let cuRefBase : UInt32 :=
@@ -1554,9 +1555,13 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
             UInt32.ofNat (t.blockMaxCu.toNat - t.cuConsumedBefore.toNat)
           else 0
         s := s.withCb fun b =>
-          let b := emitColdTransfer (emitMov32ri b rax poolOff) t.startPc cuRefBase
+          emitColdTransfer (emitMov32ri b rax poolOff) t.startPc cuRefBase
             targets.coldDeoptStepShared targets.coldStepCore true
-          emitJmpRelaxFixup b t.rejoinTgt
+        if stop < ep then
+          -- The stepper ran all eight loads in program order. Test the resulting accumulator.
+          s := emitX64Op ir plan s stop (ir.getSlot stop) t.blockMaxCu.toNat
+            (t.cuConsumedBefore.toNat + (stop - sp)) false false true
+        s := s.withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
       else
         -- Replay optimized `ir.getSlot pc` slice ops via slow-path memory helpers (never touches uninitialized `x64Win0/1`!)
         s := emitX64SliceBody ir plan s sp ep t.blockMaxCu.toNat t.cuConsumedBefore.toNat false false true
@@ -1654,7 +1659,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
   let st :=
     if plan.hasSyscalls then
       let s1 := st.markTargetHere targets.syscallTramp
-      s1.withCb fun b => emitX64SyscallTramp b targets
+      s1.withCb fun b => emitX64SyscallTramp b targets (fixedFrame4K ir.version plan.cfg)
     else st
   let st :=
     if st.hasWinExtLoad then
@@ -1694,7 +1699,7 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       match s1 with
       | ⟨cb0, tgts, toffs0, fds, fss, ess, cds, wms, crp, hwl, hws⟩ =>
         let (cbStep, offsStep) := emitX64ColdStepperCore cb0 toffs0 targets.coldRawPool
-          targets.translateLoad targets.translateStore targets.epilogueCommon midCfg? crp.words.size
+          targets.translateLoad targets.translateStore targets.epilogueCommon midCfg? crp.words.size (fixedFrame4K ir.version plan.cfg)
         ⟨cbStep, tgts, offsStep, fds, fss, ess, cds, wms, crp, hwl, hws⟩
     else st
   -- 8. Fault descriptors, instruction dictionary, token streams and PC table.

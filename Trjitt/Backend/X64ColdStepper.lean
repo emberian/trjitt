@@ -284,13 +284,13 @@ private def emitX64ColdCase (st : CodeBuf × Array UInt32) (tag : UInt8)
 
 /-- Reload guest `r0..r9` from `ctx` (`rbx`, loaded LAST) and sync `[rsp + frameOffGuestR10 + 8] := ctx.regs[10]`.
     Preserves `rax` (`exitCode`) and `rcx` (`haltPc`) for trap paths jumping to `epilogueCommon`. -/
-private def emitX64ReloadGuestRegs (b : CodeBuf) : CodeBuf :=
+private def emitX64ReloadGuestRegs (fixed : Bool) (b : CodeBuf) : CodeBuf :=
   let b := emitMov64rm b rdx rbx 80
   let b := emitMov64mr b rsp (frameOffGuestR10 + 8) rdx
   let b := emitMov64ri b r12 0x200000000
   let b := emitAlu64rr b .sub rdx r12
   let b := emitMov64rm b rbp rbx ctxOffStackPtr
-  let b := emitAlu64rr b .add rbp rdx
+  let b := emitX64PinFrame b rdx fixed
   let b := emitMov64rm b rdi rbx 8
   let b := emitMov64rm b rsi rbx 16
   let b := emitMov64rm b r8  rbx 24
@@ -592,7 +592,7 @@ private def emitX64ColdMidCases (st : CodeBuf × Array UInt32) (mc : X64ColdMidC
     let b := emitLea64Disp b rax rsi 1
     let b := emitMov64mr b rsp (frameOffWin0Spill + 8) rax
     let b := emitMov64mr b rsp (frameOffWin1Spill + 8) r14
-    let b := emitX64ReloadGuestRegs b
+    let b := emitX64ReloadGuestRegs (fixedFrame4K mc.ver mc.cfg) b
     emitAlu64ri32 b .add rsp 8) lblMidDoCall
   -- `coldOpcCallSys` (`0x1B`): `r14 = syscallHash`, `rsi = callPc`
   let st :=
@@ -602,7 +602,7 @@ private def emitX64ColdMidCases (st : CodeBuf × Array UInt32) (mc : X64ColdMidC
         let b := emitMov64mr b rsp (frameOffWin0Spill + 8) rax
         let b := emitMov32rr b rax r14
         let b := emitMov32rr b rcx rsi
-        let b := emitX64ReloadGuestRegs b
+        let b := emitX64ReloadGuestRegs (fixedFrame4K mc.ver mc.cfg) b
         let b := emitAlu64ri32 b .add rsp 8
         let b := emitCallFixup b mc.syscallTrampTgt
         emitMov64rm b rdx rsp frameOffWin0Spill) lblHotDispatchPc
@@ -623,7 +623,7 @@ private def emitX64ColdMidCases (st : CodeBuf × Array UInt32) (mc : X64ColdMidC
     let b := emitLea64Disp b rdx rsi 1
     let b := emitMov64mr b rsp (frameOffWin0Spill + 8) rdx
     let b := emitMov64mr b rsp (frameOffWin1Spill + 8) rax
-    let b := emitX64ReloadGuestRegs b
+    let b := emitX64ReloadGuestRegs (fixedFrame4K mc.ver mc.cfg) b
     emitAlu64ri32 b .add rsp 8) lblMidDoCall
   -- `coldOpcExit` (`0x1D`): if `call_depth == 0`, top-level `.ok`; else reload regs, pop mode, `RET`!
   let (b, o) := st
@@ -633,7 +633,7 @@ private def emitX64ColdMidCases (st : CodeBuf × Array UInt32) (mc : X64ColdMidC
   let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
   let b := emitTest64rr b rax rax
   let b := emitJccFixup b .e lblMidExitTop
-  let b := emitX64ReloadGuestRegs b
+  let b := emitX64ReloadGuestRegs (fixedFrame4K mc.ver mc.cfg) b
   let b := emitAlu64ri32 b .add rsp 8
   let b := emitRet b
   b.recordTarget o nextExit
@@ -645,7 +645,7 @@ private def emitX64ColdMidCases (st : CodeBuf × Array UInt32) (mc : X64ColdMidC
     - All internal branches use symbolic `CodeBuf` target IDs allocated in `targetOffs`. -/
 def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     (coldPoolTgt translateLoad translateStore epilogueCommon : UInt32)
-    (midCfg? : Option X64ColdMidConfig := none) (dictBytes : Nat := 0) :
+    (midCfg? : Option X64ColdMidConfig := none) (dictBytes : Nat := 0) (fixed : Bool := false) :
     CodeBuf × Array UInt32 :=
   let (lblLoop, o)            := allocLbl targetOffs0
   let (lblSubCuDecode, o)     := allocLbl o
@@ -791,13 +791,13 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := emitJmpFixup buf lblLoop
   -- 7. Clean DEOPT return (`lblDeoptDone`): reload `r0..r9`, sync `guest_r10`, refresh `rbp`, `RET`!
   let (buf, o) := buf.recordTarget o lblDeoptDone
-  let buf := emitX64ReloadGuestRegs buf
+  let buf := emitX64ReloadGuestRegs fixed buf
   let buf := emitRet buf
   -- 8. OOC halt (`lblHaltOoc`): `rcx = curPc`, `eax = outOfCompute (1)`, reload regs, drop `[rsp+0]`, `JMP epilogueCommon`
   let (buf, o) := buf.recordTarget o lblHaltOoc
   let buf := emitMov64rr buf rcx rsi
   let buf := emitMov32ri buf rax ExitCode.outOfCompute.toUInt32
-  let buf := emitX64ReloadGuestRegs buf
+  let buf := emitX64ReloadGuestRegs fixed buf
   let buf := emitAlu64ri32 buf .add rsp 8
   let buf := emitJmpFixup buf epilogueCommon
   -- 9. Division trap (`lblTrapDivZ` / `lblTrapDivOvf`)
@@ -816,7 +816,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let (buf, o) := buf.recordTarget o lblDivNoRef
   let buf := emitMov64rr buf rcx rsi
   let buf := emitMov32ri buf rax ExitCode.divByZeroOrOverflow.toUInt32
-  let buf := emitX64ReloadGuestRegs buf
+  let buf := emitX64ReloadGuestRegs fixed buf
   let buf := emitAlu64ri32 buf .add rsp 8
   let buf := emitJmpFixup buf epilogueCommon
   -- 10. AccessViolation trap (`lblTrapAvLoad` / `lblTrapAvStore` -> `lblTrapAv`):
@@ -837,7 +837,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let (buf, o) := buf.recordTarget o lblAvNoRef
   let buf := emitMov64rr buf rcx rsi
   let buf := emitMov32ri buf rax ExitCode.accessViolation.toUInt32
-  let buf := emitX64ReloadGuestRegs buf
+  let buf := emitX64ReloadGuestRegs fixed buf
   let buf := emitAlu64ri32 buf .add rsp 8
   let buf := emitJmpFixup buf epilogueCommon
   -- 11. Shared MIDBLOCK continuation, call, exit, and trap tails (emitted ONLY when `hasCallReg = true`!)
@@ -861,7 +861,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitJccFixup buf .b lblMidJumpInB
     let buf := emitTest64rr buf x64Cu x64Cu
     let buf := emitJccFixup buf .le lblHaltOoc
-    let buf := emitX64ReloadGuestRegs buf
+    let buf := emitX64ReloadGuestRegs fixed buf
     let buf := emitAlu64ri32 buf .add rsp 8
     let buf := emitJmpFixup buf mc.overrunStubTgt
     let (buf, o) := buf.recordTarget o lblMidJumpInB
@@ -880,7 +880,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let (buf, o) := buf.recordTarget o lblMidJumpHot
     let buf := emitMovsxd buf rax rax
     let buf := emitAlu64rr buf .add rax rcx
-    let buf := emitX64ReloadGuestRegs buf
+    let buf := emitX64ReloadGuestRegs fixed buf
     let buf := emitAlu64ri32 buf .add rsp 8
     let buf := emitJmpReg buf rax
     -- `lblMidDoCall` (guest regs live, `rsp ≡ 0 mod 16`, `[rsp+16] = retPc`, `[rsp+24] = tgtPc`):
@@ -925,7 +925,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let (buf, o) := buf.recordTarget o lblMidExitTop
     let buf := emitMov64rr buf rcx rsi
     let buf := emitAlu32rr buf .xor rax rax
-    let buf := emitX64ReloadGuestRegs buf
+    let buf := emitX64ReloadGuestRegs fixed buf
     let buf := emitAlu64ri32 buf .add rsp 8
     let buf := emitJmpFixup buf epilogueCommon
     -- `lblTrapEmpty`: `.empty` (LDDW 2nd slot) / unsupported (`invalidCallTarget`, `FAULT_UNSUPPORTED_INSN`)
@@ -934,7 +934,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitMov32mi buf rbx ctxOffFaultLen 0
     let buf := emitMov64rr buf rcx rsi
     let buf := emitMov32ri buf rax ExitCode.invalidCallTarget.toUInt32
-    let buf := emitX64ReloadGuestRegs buf
+    let buf := emitX64ReloadGuestRegs fixed buf
     let buf := emitAlu64ri32 buf .add rsp 8
     let buf := emitJmpFixup buf epilogueCommon
     -- `lblTrapCallDepth`: `callDepthExceeded` (`fault_kind = 0`)
@@ -943,7 +943,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitMov32mi buf rbx ctxOffFaultLen 0
     let buf := emitMov64rr buf rcx rsi
     let buf := emitMov32ri buf rax ExitCode.callDepthExceeded.toUInt32
-    let buf := emitX64ReloadGuestRegs buf
+    let buf := emitX64ReloadGuestRegs fixed buf
     let buf := emitAlu64ri32 buf .add rsp 8
     let buf := emitJmpFixup buf epilogueCommon
     -- `lblTrapInvalidCall`: `vaddr < textVaddr` or `tgt ≥ numSlots` (`invalidCallTarget`, `fault_kind = 0`)
@@ -952,7 +952,7 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitMov32mi buf rbx ctxOffFaultLen 0
     let buf := emitMov64rr buf rcx rsi
     let buf := emitMov32ri buf rax ExitCode.invalidCallTarget.toUInt32
-    let buf := emitX64ReloadGuestRegs buf
+    let buf := emitX64ReloadGuestRegs fixed buf
     let buf := emitAlu64ri32 buf .add rsp 8
     let buf := emitJmpFixup buf epilogueCommon
     (buf, o)

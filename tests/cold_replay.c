@@ -30,7 +30,8 @@ static void compare(const char *name, const Insn *code, size_t bytes, unsigned d
     int slots = (int)(bytes / 8);
     int first = slots > 65535 ? slots - 6 : 0;
     for (int cu = first; cu <= slots + 3; cu++) {
-        uint64_t mem[2][4] = {{7, 19, 31, 47}, {7, 19, 31, 47}};
+        uint64_t mem[2][5] = {{7, 19, 31, 47, 53}, {7, 19, 31, 47, 53}};
+        uint8_t stack[2][3 * 4096] = {{0}};
         TrjittNativeCtx state[2] = {0};
         for (unsigned i = 0; i < 2; i++) {
             TrjittNativeCtx *s = state + i;
@@ -39,6 +40,8 @@ static void compare(const char *name, const Insn *code, size_t bytes, unsigned d
             s->regs[3] = 23;
             s->regs[10] = (UINT64_C(2) << 32) + 4096;
             s->cu = cu;
+            s->stack_ptr = s->stack_wptr = stack[i];
+            s->stack_len = s->stack_wlen = sizeof(stack[i]);
             s->input_ptr = s->input_wptr = (uint8_t *)mem[i];
             s->input_len = s->input_wlen = len;
             if (trjitt_host_exec(prog[i], s) != s->exit_code) exit(1);
@@ -135,6 +138,36 @@ int main(void) {
         CHECK(diamond, 3, n, 12);
         CHECK(diamond, 3, n, 42);
     }
+    /* A second-word fault must expose the first store. Load the first
+     * half and store the second to make the read and write guard extents different. */
+    const Insn pairs[] = {
+        {0x79, 0x14, 0, 0}, {0x79, 0x15, 8, 0},
+        {0x7b, 0x51, 16, 0}, {0x7b, 0x41, 24, 0},
+        {0xbf, 0x50, 0, 0}, EXIT_INSN
+    };
+    /* The two inputs may alias. Even a mismatch in the first word must
+     * not suppress an access violation on the eighth load. */
+    const Insn pubkey[] = {
+        {0x79, 0x13, 0, 0}, {0x79, 0x24, 0, 0}, {0xaf, 0x43, 0, 0},
+        {0x79, 0x15, 8, 0}, {0x79, 0x24, 8, 0}, {0xaf, 0x45, 0, 0}, {0x4f, 0x53, 0, 0},
+        {0x79, 0x15, 16, 0}, {0x79, 0x24, 16, 0}, {0xaf, 0x45, 0, 0}, {0x4f, 0x53, 0, 0},
+        {0x79, 0x15, 24, 0}, {0x79, 0x24, 24, 0}, {0xaf, 0x45, 0, 0}, {0x4f, 0x53, 0, 0},
+        {0x15, 3, 2, 0}, {0xb7, 0, 0, 11}, EXIT_INSN, {0xb7, 0, 0, 17}, EXIT_INSN
+    };
+    for (unsigned n = 0; n <= 40; n += 8) {
+        CHECK(pairs, 3, n, 0);
+        CHECK(pubkey, 3, n, UINT64_C(0x400000000));
+        CHECK(pubkey, 3, n, UINT64_C(0x400000008));
+    }
+    /* The callee writes the same displacement in its own frame.
+     * The paired loads also exercise the bottom of the frame. */
+    const Insn frames[] = {
+        {0x7b, 0x2a, -4088, 0}, {0x7b, 0x3a, -4096, 0},
+        {0x85, 0x10, 0, 6}, {0x79, 0x14, 0, 0}, {0x79, 0x15, 8, 0},
+        {0x79, 0xa0, -4096, 0}, {0x79, 0xa4, -4088, 0}, {0x0f, 0x40, 0, 0}, EXIT_INSN,
+        {0x7b, 0x1a, -4096, 0}, EXIT_INSN
+    };
+    CHECK(frames, 3, 32, 42);
     /* Cross both the short refund and dictionary index limits. A short
      * input forces deopt, then the second store faults after the first. */
     Insn *longrun = calloc(65540, sizeof(Insn));

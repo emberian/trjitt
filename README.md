@@ -116,64 +116,7 @@ Formal verification proves that an implementation refines a specification, but c
 
 ## Comprehensive Benchmarks (`Lean 4.37.0-rc2`)
 
-All `x86-64` measurements below were captured on Linux `x86-64` (AMD Ryzen AI 9 HX PRO 370 Zen 5, isolated cores pinned flat at `4000 MHz`, `nohz_full`, `<0.1%` run-to-run jitter).
-
-### 1. Real Solana Mainnet Transactions (`solana-sbpf` Replay)
-
-100 warm iterations per engine; **100% SHA-256 post-execution account digest agreement** across all five engines (`tests/bench_mainnet_pump_jup_sbpf.rs`):
-
-| Mainnet Transaction (`x86-64` Zen 5 @ `4.0 GHz`) | `Interpreter` | `Agave` (`src/jit.rs`) | `Lean-Eager` (`lean-svm-jit`) | `Lean-Lazy` (`lean-svm-jit`) | **`trjitt`** | **`trjitt` Speedup** |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`Pump.fun`** (`61,190` CUs, 3 ELFs / `2,118 KiB`, `digest=29ceb80a`) | `220.2 µs` | `147.9 µs` | `118.3 µs` | `118.4 µs` | **`115.2 µs`** | **`1.91×` vs Interp, `1.28×` vs Agave** (fastest) |
-| **`Jupiter_v6`** (`97,094` CUs, 6 ELFs / `4,468 KiB`, `digest=2487c083`) | `527.8 µs` | `351.9 µs` | `233.6 µs` | `231.2 µs` | **`183.7 µs`** | **`2.87×` vs Interp, `1.92×` vs Agave, `1.27×` vs Lean-Eager** |
-| **`Jupiter_v6` cold 1st execution** (post-compile) | — | `589.0 µs` | `666.5 µs` | `2,710.0 µs` | **`486.3 µs`** | **`1.21×` vs Agave, `1.37×` vs Lean-Eager, `5.57×` vs Lean-Lazy** |
-
-### 2. Multi-Region `direct_mapping` (`10x1MiB` / 24 Regions, COW) & Micro-Loops
-
-Measured via `tests/bench_direct_mapping_10x1mb.rs`:
-
-| Workload | CUs | `Agave` | `Lean-Eager` | `Lean-Lazy` (warm) | **`trjitt`** | Notes |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `10x1MiB` unaligned ping-pong (24 regions) | `253,976` | `785.5 µs` | `77.3 µs` | `62.8 µs` | **`334.4 µs`** | **`2.35×` vs Agave** |
-| `10x165B` small-acct ping-pong (24 regions) | `104,024` | `368.5 µs` | `41.9 µs` | `45.8 µs` | **`162.1 µs`** | **`2.27×` vs Agave** |
-| `10x1MiB` sequential scan+write (24 regions) | `1,310,784` | `1,195.0 µs` | `143.6 µs` | `110.6 µs` | `1,373.1 µs` | `O(log R)` binary search per `*p++` (*MRU cache is an open perf win*) |
-| `10x1MiB` random load+store (24 regions) | `520,006` | `585.2 µs` | `174.3 µs` | `173.4 µs` | `599.1 µs` | `0.98×` vs Agave |
-| `10x1MiB` ping-pong + RO→RW COW handler | `254,976` | PASS | PASS | PASS | **PASS** | `10x1MiB` COW bit-exact PASS |
-| ALU self-loop (`30k` iters) | `180,004` | `15.6 µs` | `15.1 µs` | `15.1 µs` | **`15.2 µs`** | `1.02×` vs Agave |
-| Call+return loop (`8k` iters) | `72,003` | `16.8 µs` | `26.1 µs` | `26.2 µs` | **`12.9 µs`** | **`1.30×` vs Agave, `2.02×` vs Lean-Eager** |
-
-### 3. Compile-Time Scaling (`17`-Workload `bench_jit_compile_vs_agave`, Pinned Zen 5)
-
-`trjitt` runs its full verified Lean `optimizePackedFusedFull` + `MachPlan` + `X64Emit` pipeline eagerly in pure Lean (`3.0–11.7 MiB/s`, strictly linear `O(N)` with zero quadratic cliffs up to `10 MiB` / `1.31M` instructions). It is currently slower to compile cold than Rust `Agave` (`~400 MiB/s`) or `Lean-Lazy` (deferred block compilation), while producing competitive or smaller code on pathological workloads (`1,890 B` vs `6.59 MB` on `10mib_smallest`; `44.6 MB` vs `65.5 MB` on `10mib_largest`):
-
-| Workload | `.text` (`insns`) | `trjitt` compile | `trjitt` throughput | `trjitt` code | `Agave` code | `Lean-Eager` code |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `relative_call_sbpfv3` | `128 B` (`16`) | `111.3 µs` | `1.10 MiB/s` | `5,548 B` | `3,981 B` | `4,856 B` |
-| `straight_line` | `256 KiB` (`32,768`) | `27.85 ms` | `8.98 MiB/s` | `397.3 KB` | `233.9 KB` | `135.7 KB` |
-| `many_functions` | `320 KiB` (`40,956`) | `70.30 ms` | `4.44 MiB/s` | `1.36 MB` | `826.7 KB` | `405.7 KB` |
-| `mixed_2mib_realistic` | `2.0 MiB` (`262,144`) | `565.69 ms` | `3.54 MiB/s` | `11.21 MB` | `5.97 MB` | `2.99 MB` |
-| `mainnet_spl_token` | `100 KiB` (`12,826`) | `32.00 ms` | `3.06 MiB/s` | `835.1 KB` | `377.9 KB` | `182.2 KB` |
-| `mainnet_token_2022` | `519 KiB` (`66,455`) | `157.75 ms` | `3.21 MiB/s` | `3.37 MB` | `1.65 MB` | `822.1 KB` |
-| `mainnet_pump_fun` | `1.72 MiB` (`225,645`) | `488.21 ms` | `3.53 MiB/s` | `11.85 MB` | `6.09 MB` | `2.78 MB` |
-| `mainnet_jupiter_v6` | `1.91 MiB` (`249,766`) | `550.99 ms` | `3.46 MiB/s` | `12.14 MB` | `6.24 MB` | `2.73 MB` |
-| `10mib_smallest` | `10.0 MiB` (`1,310,720`) | `857.85 ms` | `11.66 MiB/s` | **`1,890 B`** | `6.59 MB` | `7.87 MB` |
-| `10mib_largest` | `10.0 MiB` (`1,310,720`) | `3.32 s` | `3.02 MiB/s` | **`44.57 MB`** | `65.54 MB` | `31.46 MB` |
-
-### 4. Deployed Mainnet Corpus (`1,043,149` Insns — `trjitt bench-mainnet corpus/mainnet --exec`)
-
-All 8 pinned mainnet `.so` binaries (`scripts/fetch_mainnet_corpus.py`, SHA-256 pinned in `corpus/mainnet.sha256`) load, verify, optimize (`71,494` macros firing), emit **both** ARM64 and x86-64 native code, and pass **`18 / 18`** live differential execution runs (`spl_token` `InitializeMint2` + decoded mint state, `Transfer`, `MintTo`, `empty-ix`, plus `no-accounts` and `1-account+8B-ix` across all monoliths) **100% bit-exact**:
-
-| Program | sBPF | Insns | Verify | `coreOpt` | `fullOpt` | Macros | ARM64 codegen | ARM64 size | x86-64 codegen | x86-64 size |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `jupiter_v6.so` | v3 | `258,139` | `21.4 ms` | `297.3 ms` | `255.5 ms` | `17,305` | `1.11 s` | `18.1 MiB` | `223.6 ms` | `21.0 MiB` |
-| `meteora_dlmm.so` | v0 | `238,640` | `15.9 ms` | `114.9 ms` | `249.3 ms` | `18,110` | `714.5 ms` | `16.8 MiB` | `224.1 ms` | `20.0 MiB` |
-| `pump_fun.so` | v0 | `217,728` | `14.2 ms` | `108.3 ms` | `201.6 ms` | `15,505` | `515.1 ms` | `16.5 MiB` | `209.6 ms` | `19.6 MiB` |
-| `orca_whirlpool.so` | v0 | `168,395` | `12.8 ms` | `81.3 ms` | `172.4 ms` | `11,592` | `280.4 ms` | `11.8 MiB` | `149.9 ms` | `14.0 MiB` |
-| `raydium_cpmm.so` | v0 | `80,568` | `4.9 ms` | `35.1 ms` | `82.0 ms` | `5,116` | `86.8 ms` | `5.6 MiB` | `72.1 ms` | `6.7 MiB` |
-| `spl_token_2022.so` | v0 | `64,164` | `4.0 ms` | `28.8 ms` | `70.0 ms` | `3,303` | `54.5 ms` | `3.6 MiB` | `49.3 ms` | `4.4 MiB` |
-| `spl_token.so` | v0 | `12,061` | `0.9 ms` | `5.2 ms` | `14.3 ms` | `336` | `10.8 ms` | `0.8 MiB` | `8.8 ms` | `0.9 MiB` |
-| `lean_proof_market.so` | v3 | `3,454` | `0.4 ms` | `1.8 ms` | `3.9 ms` | `227` | `3.0 ms` | `0.2 MiB` | `2.4 ms` | `0.2 MiB` |
-| **Total** | | **`1,043,149`** | **`74.4 ms`** | **`672.8 ms`** | **`1.05 s`** | **`71,494`** | **`2.77 s`** | **`73.4 MiB`** | **`939.9 ms`** | **`86.8 MiB`** |
+  !RERUNNING AFTER NEW TWEAKS!
 
 ### 5. Conformance & Differential Verification Scoreboard
 

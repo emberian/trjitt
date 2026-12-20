@@ -1,7 +1,8 @@
 import Trjitt.Backend.Arm64MacroProofs
 import Trjitt.Backend.TargetCfgSim
 import Trjitt.Backend.IndexedWinGuard
-import Trjitt.EndToEnd
+import Trjitt.EndToEndWitness
+import Trjitt.CAbiExports
 
 /-!
 # ARM64 memory, linked control flow and execution of a compiled block

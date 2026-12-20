@@ -439,7 +439,7 @@ static inline int64_t trjitt_record_av(
  * Native Solana built-in syscall trampoline matching `Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler`
  * bit-for-bit across registers, CU accounting, overlap enforcement, exit codes, and guest memory.
  */
-static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
+static int64_t trjitt_solana_builtin(TrjittNativeCtx *ctx) {
     uint32_t hash = ctx->syscall_id;
     uint64_t r1 = ctx->regs[1];
     uint64_t r2 = ctx->regs[2];
@@ -788,6 +788,13 @@ static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
     }
 }
 
+/* Builtins only change guest data, registers, metering and fault details. */
+static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
+    int64_t rc = trjitt_solana_builtin(ctx);
+    if (rc == 0) trjitt_host_regions_unchanged(ctx);
+    return rc;
+}
+
 /*
  * Explicit `LeanSvmJitContext` (0xCC0) <-> `TrjittNativeCtx` (0xF8) conversion for the
  * `lean_svm_jit.h` drop-in shim (`ffi/lean_svm_jit_cabi.c`) and external syscall callbacks.
@@ -816,6 +823,8 @@ static int64_t trjitt_lean_svm_cb_adapter(TrjittNativeCtx *ctx) {
     memcpy(ctx->regs, svm->regs, sizeof(ctx->regs));
     ctx->cu = (int64_t)svm->cu_remaining;
     if (rc == 0 && svm->exit_code == 0) {
+        /* Only registers and CU are copied back from the shim. */
+        trjitt_host_regions_unchanged(ctx);
         ctx->exit_code = TRJITT_EXIT_OK;
         return 0;
     }

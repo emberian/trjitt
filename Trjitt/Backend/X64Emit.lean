@@ -418,10 +418,15 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   -- SysV C call: `rdi := ctx`, `rsp ≡ 0 mod 16`, `CALL rax`.
   let b := emitMov64rr b rdi rdx
   let b := emitCallReg b rax
-  -- Refresh `[entry_rsp + frameOffRoWinTbl/WrWinTbl]` in case syscall or COW mutated memory regions!
+  -- Only TRJITT_HOST_REGIONS_UNCHANGED can reuse the entry frame's tables.
+  -- Consume the hint here. Legacy callbacks see and leave a zero fault kind.
   let b := emitMov64rm b rdi rsp ctxOff
-  let b := emitMov64rm b rsi rsp entryRspOff
-  let b := emitCallFixup b targets.refreshWinTables
+  let b := emitMov32rm b rax rdi ctxOffFaultKind
+  let b := emitAlu32ri32 b .cmp rax (Int32.ofInt (-2147483648))
+  let refreshPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .ne 0
+  let b := emitMov32mi b rdi ctxOffFaultKind 0
+  let resumeOff := b.bytes.size
   -- Reload `ctx` into `rdx`, refresh `regs[0..9]`, `r15 = ctx.cu`, and `rbp = stack_ptr + r10.toUInt32`.
   let b := emitMov64rr b rdx rdi
   let b := emitMov64rm b rbx rdx 0
@@ -447,6 +452,14 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   -- Clean return to caller!
   let b := emitAlu64ri32 b .add rsp 8
   let b := emitRet b
+  -- An abort needs the register reload for the epilogue but no table updates.
+  let refreshOff := b.bytes.size
+  let b := emitMov32rm b rax rdi ctxOffExitCode
+  let b := emitTest32rr b rax rax
+  let b := emitJccRel32 b .ne (Int32.ofInt ((resumeOff : Int) - (b.bytes.size + 6 : Nat)))
+  let b := emitMov64rm b rsi rsp entryRspOff
+  let b := emitCallFixup b targets.refreshWinTables
+  let b := emitJmpRel32 b (Int32.ofInt ((resumeOff : Int) - (b.bytes.size + 5 : Nat)))
   -- NULL trampoline sets `eax := syscallAbort (7)`.
   let nullLandOff := b.bytes.size
   let b := emitMov32ri b rax ExitCode.syscallAbort.toUInt32
@@ -460,6 +473,7 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
     CodeBuf.patchI32LE buf patchOff (Int32.ofInt delta)
   b.withBytes fun bytes0 =>
     let bytes := patchRel32 bytes0 nullPatch nullLandOff
+    let bytes := patchRel32 bytes refreshPatch refreshOff
     patchRel32 bytes abortPatch abortLandOff
 
 /-! ## 3. Hardware RSB `CALL rel32` / `CALL rax` & `RET` Emitters -/
@@ -1474,15 +1488,19 @@ def compileX64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt
       if d.blockId.toNat < arr.size then
         arr := arr.set! d.blockId.toNat (targets.coldOocBase + i.toUInt32)
     return arr
+  -- Reserve hot code plus block checks and cold exits. Indirect calls also
+  -- need an interior replay stream and one PC-table displacement per slot.
+  let callSlots := if plan.hasCallReg then numSlots else 0
   let initCb : CodeBuf := {
-    bytes  := ByteArray.emptyWithCapacity (numSlots * 14 + 512)
+    bytes  := ByteArray.emptyWithCapacity (numSlots * 32 + plan.blocks.size * 96 + callSlots * 12 + 1024)
     pcOffs := #[]
-    fixups := Array.emptyWithCapacity (plan.blocks.size * 3 + 64)
+    fixups := Array.emptyWithCapacity (plan.blocks.size * 4 + callSlots + 64)
   }
   let initState : EmitState := {
     cb           := initCb
     targets      := targets
     targetOffs   := Array.replicate initTargetsCount 0
+    coldRawPool  := ByteArray.emptyWithCapacity (callSlots * 8 + 1024)
     -- Fault stubs and single-instruction OOC exits index the descriptors
     -- appended during emission. No emitted index refers to the plan's copy.
     faultDescs   := #[]

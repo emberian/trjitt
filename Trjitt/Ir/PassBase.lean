@@ -1246,13 +1246,18 @@ private def scanFlowLoop (p : PackedIrProg) (cfg : CfgSummary) :
     let (inDeg', p0', p1', hcr') := stepFlowSlot p cfg q inDeg p0 p1 hcr
     scanFlowLoop p cfg rem (q + 1) inDeg' p0' p1' hcr'
 
+-- Keep the two predecessor slabs distinct. Common-subexpression
+-- elimination otherwise passes the first slab twice to scanFlowLoop,
+-- forcing a full copy at the first edge.
+@[noinline] private def secondPredSlab (n : Nat) := zeroByteArray (4 * n)
+
 /-- Build exact all-slot predecessor summary `ExactFlow` in one linear `O(N)` pass. -/
 def buildExactFlow (p : PackedIrProg) (cfg : CfgSummary) : ExactFlow :=
   let n := p.numSlots
   let nb := cfg.numBlocks
   let inDeg0 := flowMarkBarrier (zeroByteArray n) p.entryPc
   let p0Init := zeroByteArray (4 * nb)
-  let p1Init := zeroByteArray (4 * nb)
+  let p1Init := secondPredSlab nb
   let (inDeg, p0, p1, hcr) := scanFlowLoop p cfg n 0 inDeg0 p0Init p1Init false
   { numSlots := n, numBlocks := nb, inDeg, blkPredPc0 := p0, blkPredPc1 := p1, hasCallReg := hcr }
 
@@ -1917,7 +1922,7 @@ theorem buildExactFlow_sound (p : PackedIrProg) (cfg : CfgSummary) :
   have hinit : FlowLoopInv p cfg 0
       (flowMarkBarrier (zeroByteArray p.numSlots) p.entryPc)
       (zeroByteArray (4 * cfg.numBlocks))
-      (zeroByteArray (4 * cfg.numBlocks)) false :=
+      (secondPredSlab cfg.numBlocks) false :=
     { inDegSz     := by rw [flowMarkBarrier_size, zeroByteArray_size]
       p0Sz        := zeroByteArray_size _
       p1Sz        := zeroByteArray_size _

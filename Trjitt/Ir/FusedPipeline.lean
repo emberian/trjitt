@@ -5711,13 +5711,13 @@ private def fusedRewriteWinCandsLoop {p : PackedIrProg} {mprot : BitSet}
     else acc
 
 private def fusedFrameWinBlocksLoop {p : PackedIrProg} {mprot : BitSet}
-    (cfg : CfgSummary) (hsz : p.slots.size = 16 * p.numSlots) :
+    (starts ends : Array UInt32) (hsz : p.slots.size = 16 * p.numSlots) :
     Nat → Nat → FusedFrameWinAcc p mprot → FusedFrameWinAcc p mprot
   | 0, _, acc => acc
   | rem + 1, b, acc =>
-    if b < cfg.blockStart.size && b < cfg.blockEnd.size then
-      let s := cfg.blockStart[b]!.toNat
-      let e := cfg.blockEnd[b]!.toNat
+    if b < starts.size && b < ends.size then
+      let s := starts[b]!.toNat
+      let e := ends[b]!.toNat
       let (acc1, runs, winPcs, winRunIds) :=
         fusedScanAndLowerFrameLoop hsz e (e - s) s 0 acc #[] #[] #[] #[]
       let acc2 :=
@@ -5725,11 +5725,12 @@ private def fusedFrameWinBlocksLoop {p : PackedIrProg} {mprot : BitSet}
           let runWin := assignFusedRunWins runs
           fusedRewriteWinCandsLoop hsz winPcs winRunIds runs runWin winPcs.size 0 acc1
         else acc1
-      fusedFrameWinBlocksLoop cfg hsz rem (b + 1) acc2
+      fusedFrameWinBlocksLoop starts ends hsz rem (b + 1) acc2
     else acc
 
 /-- Run linear `RC = 1` frame lowering + candidate-only dual-window coalescing reusing `(cfg, mprot)`. -/
-private def runFusedFrameWinAccWith (p : PackedIrProg) (cfg : CfgSummary) (mprot : BitSet)
+@[noinline] private def lowerBlocks (p : PackedIrProg) (starts ends : Array UInt32)
+    (count : Nat) (mprot : BitSet)
     (hsz : p.slots.size = 16 * p.numSlots) : FusedFrameWinAcc p mprot :=
   let initAcc : FusedFrameWinAcc p mprot := {
     prog := p
@@ -5738,7 +5739,11 @@ private def runFusedFrameWinAccWith (p : PackedIrProg) (cfg : CfgSummary) (mprot
     macroTails := fun _ _ => rfl
     slotRel := fun _ _ => Or.inl rfl
   }
-  fusedFrameWinBlocksLoop cfg hsz cfg.numBlocks 0 initAcc
+  fusedFrameWinBlocksLoop starts ends hsz count 0 initAcc
+
+@[inline] private def runFusedFrameWinAccWith (p : PackedIrProg) (cfg : CfgSummary) (mprot : BitSet)
+    (hsz : p.slots.size = 16 * p.numSlots) : FusedFrameWinAcc p mprot :=
+  lowerBlocks p cfg.blockStart cfg.blockEnd cfg.numBlocks mprot hsz
 
 private theorem stepOpView_fusedFrameWinRel (p' p : PackedIrProg) (sys : SyscallHandler)
     (op' op : IrOpView) (st : PackedIrState)
@@ -5869,10 +5874,12 @@ private def runOptimizePackedFused (quick : Bool) (p : PackedIrProg) : PackedIrP
     let p1 := acc1.prog
     have hhdr1 := acc1.inv.hdr
     have hsz1 : p1.slots.size = 16 * p1.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
-    let acc2 := runFusedFrameWinAccWith p1 cfg mprot hsz1
-    let p2 := acc2.prog
-    if quick then p2
-    else DeadStoreAndCopyDce.deadDefElimPass.run (rewriteDomWindowsWith p2 cfg flow)
+    -- Branch before lowering. Quick can release ExactFlow, the RPO
+    -- order and the dense PC-to-block index at this ownership boundary.
+    if quick then (runFusedFrameWinAccWith p1 cfg mprot hsz1).prog
+    else
+      let p2 := (runFusedFrameWinAccWith p1 cfg mprot hsz1).prog
+      DeadStoreAndCopyDce.deadDefElimPass.run (rewriteDomWindowsWith p2 cfg flow)
   else p
 
 /-- **Single-CFG Fused IR Optimization Pipeline (`optimizePackedFused`):**

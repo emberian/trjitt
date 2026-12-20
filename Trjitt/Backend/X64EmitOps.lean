@@ -340,7 +340,7 @@ def emitX64Endian (b : CodeBuf) (kind : EndianKind) (dst : Reg) : CodeBuf :=
 
 /-- Emit pure (non-trapping) 64-bit immediate ALU operation on `dst`.
     Returns `(code, clobbersWin0, clobbersWin1)`. -/
-def emitX64Alu64ImmPure (ver : Version) (b : CodeBuf) (op : AluOp) (dst : X64Reg) (imm : Int32) :
+@[inline] def emitX64Alu64ImmPure (ver : Version) (b : CodeBuf) (op : AluOp) (dst : X64Reg) (imm : Int32) :
     CodeBuf × Bool × Bool :=
   match op with
   | .add => (if imm == 0 then b else emitAlu64ri32 b .add dst imm, false, false)
@@ -386,7 +386,7 @@ def emitX64Alu64ImmPure (ver : Version) (b : CodeBuf) (op : AluOp) (dst : X64Reg
 
 /-- Emit full 64-bit immediate ALU operation (including `#DE`-free division/modulo with
     Granlund-Montgomery strength reduction and cold fault jumps). -/
-def emitX64Alu64Imm (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32)
+@[inline] def emitX64Alu64Imm (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32)
     (divZeroTgt divOvfTgt : UInt32) : CodeBuf × Bool × Bool :=
   if dst.toNat ≥ 10 then
     if dst.toNat == 10 && ver.manualStackFrameBump && op == .add then
@@ -441,7 +441,7 @@ def emitX64Alu64Imm (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm 
     | _ => emitX64Alu64ImmPure ver b op hDst imm
 
 /-- Emit pure (non-trapping) 64-bit register-register ALU operation (`dst`, `src` already resolved). -/
-def emitX64Alu64RegPure (b : CodeBuf) (op : AluOp) (dst src : X64Reg) : CodeBuf × Bool × Bool :=
+@[inline] def emitX64Alu64RegPure (b : CodeBuf) (op : AluOp) (dst src : X64Reg) : CodeBuf × Bool × Bool :=
   match op with
   | .add  => (emitAlu64rr b .add dst src, false, false)
   | .sub  => (emitAlu64rr b .sub dst src, false, false)
@@ -465,7 +465,7 @@ def emitX64Alu64RegPure (b : CodeBuf) (op : AluOp) (dst src : X64Reg) : CodeBuf 
   | .hor64 | .div | .mod | .sdiv | .smod => (b, false, false)
 
 /-- Emit full 64-bit register-register ALU operation (including `#DE`-free `div`/`mod`/`sdiv`/`smod`). -/
-def emitX64Alu64Reg (b : CodeBuf) (op : AluOp) (dst src : Reg)
+@[inline] def emitX64Alu64Reg (b : CodeBuf) (op : AluOp) (dst src : Reg)
     (divZeroTgt divOvfTgt : UInt32) : CodeBuf × Bool × Bool :=
   if dst.toNat ≥ 10 then (b, false, false)
   else
@@ -507,7 +507,7 @@ def emitX64Alu64Reg (b : CodeBuf) (op : AluOp) (dst src : Reg)
       | _ => emitX64Alu64RegPure b op hDst hSrc
 
 /-- Emit full 32-bit immediate ALU operation matching `SbpfSem.evalAlu32` for v0..v3. -/
-def emitX64Alu32Imm (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32)
+@[inline] def emitX64Alu32Imm (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32)
     (divZeroTgt divOvfTgt : UInt32) : CodeBuf × Bool × Bool :=
   if dst.toNat ≥ 10 then (b, false, false)
   else
@@ -583,7 +583,7 @@ def emitX64Alu32Imm (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm 
     | .uhmul | .shmul | .hor64 => (b, false, false)
 
 /-- Emit full 32-bit register-register ALU operation matching `SbpfSem.evalAlu32` for v0..v3. -/
-def emitX64Alu32Reg (ver : Version) (b : CodeBuf) (op : AluOp) (dst src : Reg)
+@[inline] def emitX64Alu32Reg (ver : Version) (b : CodeBuf) (op : AluOp) (dst src : Reg)
     (divZeroTgt divOvfTgt : UInt32) : CodeBuf × Bool × Bool :=
   if dst.toNat ≥ 10 then (b, false, false)
   else
@@ -753,7 +753,7 @@ def emitX64PubkeyEqCmp (b : CodeBuf) (winSlotA winSlotB : UInt8) (deltaA deltaB 
 /-- Emit any of the 18 non-branching `MacroKind`s natively on Zen 5 (`pubkeyEqBranch` is handled
     at the block level with its branch target fixup).
     Returns `(code, clobbersWin0, clobbersWin1)`. -/
-def emitX64MacroStraightLine (b : CodeBuf) (kind : MacroKind) (cuTaken cuAlt : UInt8)
+@[inline] def emitX64MacroStraightLine (b : CodeBuf) (kind : MacroKind) (cuTaken cuAlt : UInt8)
     (r0 r1 r2 r3 : UInt8) (arg0 arg1 : UInt32) : CodeBuf × Bool × Bool :=
   match kind with
   | .rot64Imm =>
@@ -1052,6 +1052,42 @@ def emitX64MacroStraightLine (b : CodeBuf) (kind : MacroKind) (cuTaken cuAlt : U
     let b := emitMov64mr b wr (d0 + 8) hSrc2
     (b, false, false)
 
+/-- Consume clobber bits where they are produced. The instruction proofs
+    use the pair projections, while the hot emitters return just a cursor. -/
+@[inline] def reloadWindows (cb : CodeBuf) (c0 c1 spill0 spill1 : Bool) : CodeBuf :=
+  let cb := if c0 && spill0 then emitMov64rm cb x64Win0 rsp frameOffWin0Spill else cb
+  if c1 && spill1 then emitMov64rm cb x64Win1 rsp frameOffWin1Spill else cb
+
+@[noinline] def emitX64Alu64ImmToBuf (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32)
+    (divZeroTgt divOvfTgt : UInt32)
+    (spill0 spill1 : Bool) : CodeBuf :=
+  let (cb, c0, c1) := emitX64Alu64Imm ver b op dst imm divZeroTgt divOvfTgt
+  reloadWindows cb c0 c1 spill0 spill1
+
+@[noinline] def emitX64Alu64RegToBuf (b : CodeBuf) (op : AluOp) (dst src : Reg)
+    (divZeroTgt divOvfTgt : UInt32)
+    (spill0 spill1 : Bool) : CodeBuf :=
+  let (cb, c0, c1) := emitX64Alu64Reg b op dst src divZeroTgt divOvfTgt
+  reloadWindows cb c0 c1 spill0 spill1
+
+@[noinline] def emitX64Alu32ImmToBuf (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32)
+    (divZeroTgt divOvfTgt : UInt32)
+    (spill0 spill1 : Bool) : CodeBuf :=
+  let (cb, c0, c1) := emitX64Alu32Imm ver b op dst imm divZeroTgt divOvfTgt
+  reloadWindows cb c0 c1 spill0 spill1
+
+@[noinline] def emitX64Alu32RegToBuf (ver : Version) (b : CodeBuf) (op : AluOp) (dst src : Reg)
+    (divZeroTgt divOvfTgt : UInt32)
+    (spill0 spill1 : Bool) : CodeBuf :=
+  let (cb, c0, c1) := emitX64Alu32Reg ver b op dst src divZeroTgt divOvfTgt
+  reloadWindows cb c0 c1 spill0 spill1
+
+@[noinline] def emitX64MacroStraightLineToBuf (b : CodeBuf) (kind : MacroKind) (cuTaken cuAlt : UInt8)
+    (r0 r1 r2 r3 : UInt8) (arg0 arg1 : UInt32)
+    (spill0 spill1 : Bool) : CodeBuf :=
+  let (cb, c0, c1) := emitX64MacroStraightLine b kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1
+  reloadWindows cb c0 c1 spill0 spill1
+
 /-! ## 6. 1-Branch `WindowGuardPlan` Slice Guard (`0` Clobber of Sibling Window Reg!) -/
 
 /-- Emit a 1-branch `WindowGuardPlan` guard setting `wReg` (`rdx` for slot `0`, `rcx` for slot `1`)
@@ -1255,13 +1291,13 @@ def add64rmSib (dst base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32 := 0) :
 
 @[inline] def emitAdd64rm (b : CodeBuf) (dst base : X64Reg) (disp : Int32) : CodeBuf :=
   b.withBytes fun bytes =>
-    let b0 := (bytes.push (byteToU8 (rexByte true (dst.val ≥ 8) false (base.val ≥ 8)))).push 0x03
+    let b0 := (bytes.push (rexU8 true (dst.val ≥ 8) false (base.val ≥ 8))).push 0x03
     pushMemRM b0 dst.val base disp
 
 @[inline] def emitAdd64rmSib (b : CodeBuf) (dst base idx : X64Reg) (scaleLog2 : Fin 4)
     (disp : Int32 := 0) : CodeBuf :=
   b.withBytes fun bytes =>
-    let b0 := (bytes.push (byteToU8 (rexByte true (dst.val ≥ 8) (idx.val ≥ 8) (base.val ≥ 8)))).push 0x03
+    let b0 := (bytes.push (rexU8 true (dst.val ≥ 8) (idx.val ≥ 8) (base.val ≥ 8))).push 0x03
     pushSibRM b0 dst.val base idx scaleLog2 disp
 
 /-- Size in bytes of one 5-entry `(adj_base, eff_len)` region table (`5 × 16 B = 80 B`). -/

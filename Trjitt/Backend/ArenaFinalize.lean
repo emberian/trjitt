@@ -435,6 +435,36 @@ theorem tryBackEdgeRel8_implies_exact_back_span (s : IVarSlab) (tgt branchStartO
       omega
     · cases htry
 
+/-- The production emitter checks reach from the two-byte end. At the exact
+    negative limit the long encoding would have been rejected by relaxation. -/
+theorem immediateBackEdge_exact (target : UInt32) (start : Nat)
+    (h : shortBackEdge target start = true) :
+    (start + 2 : Nat) + (Int8.ofInt ((target.toNat : Int) - (start + 2 : Nat))).toInt =
+      (target.toNat : Int) := by
+  obtain ⟨_, _, lo, hi⟩ := (shortBackEdge_range target start).mp h
+  rw [int8_ofInt_toInt_exact _ lo hi]
+  omega
+
+/-- The prefix remains relaxable. Only the intervening conditional is
+    pinned, so shrinking the prefix moves both ends of the short edge. -/
+private def shortLoop : CodeBuf :=
+  let b := emitJmpRelaxFixup default 0
+  let b := emitJccRelaxFixup b .e 1
+  emitBranchWithOptionalRefund b (some .ne) 0 0 5
+
+set_option maxRecDepth 4096 in
+theorem shortLoop_relaxation :
+    shortBackEdge 1 127 = true ∧ shortBackEdge 1 128 = false ∧
+    shortBackEdge 0 5 = false ∧ shortLoop.fixupCount = 2 ∧
+    shortLoop.fixupAt 0 = (1, 0, fixupKindJmpRelax) ∧
+    shortLoop.fixupAt 1 = (7, 1, fixupKindRel32) ∧
+    shortLoop.bytes.data =
+      #[0xE9, 0, 0, 0, 0, 0x0F, 0x84, 0, 0, 0, 0, 0x75, 0xF8] := by
+  decide
+
+#trjitt_verify_axioms immediateBackEdge_exact
+#trjitt_verify_axioms shortLoop_relaxation
+
 /-- Count how many relaxable `JMP`/`Jcc` fixups in `cb` are already short back-edges eligible for
     immediate Pass-1 2-byte `rel8` emission via `IVarSlab.tryBackEdgeRel8`. -/
 def countImmediateRel8BackEdges (cb : CodeBuf) (targetOffs : Array UInt32) : Nat :=

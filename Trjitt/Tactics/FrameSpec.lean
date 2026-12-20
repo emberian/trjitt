@@ -173,23 +173,27 @@ def wordsToLEBytes : List (BitVec 32) → List UInt8
   match b with
   | ⟨bytes, pcOffs, fixups⟩ => ⟨bytes.push v, pcOffs, fixups⟩
 
+@[simp, extern "trjitt_ba_push_pair"]
+def pushPair (buf : ByteArray) (a b : UInt8) := (buf.push a).push b
+
+@[simp, extern "trjitt_ba_push_triple"]
+def pushTriple (buf : ByteArray) (a b c : UInt8) := ((buf.push a).push b).push c
+
 /-- Append a 16-bit little-endian integer onto `b.bytes`. -/
 @[inline] def emitU16LE (b : CodeBuf) (v : UInt16) : CodeBuf :=
   match b with
   | ⟨bytes, pcOffs, fixups⟩ =>
-    ⟨bytes
-      |>.push v.toUInt8
-      |>.push (v >>> 8).toUInt8, pcOffs, fixups⟩
+    ⟨pushPair bytes v.toUInt8 (v >>> 8).toUInt8, pcOffs, fixups⟩
 
 /-- Append a word in one structural traversal during kernel reduction. Four
 successive array pushes otherwise unfold four nested list recursions per
-instruction when checking a concrete image. Compiled code keeps the four
-unboxed pushes via the equality below. -/
+instruction when checking a concrete image. Compiled code appends one word via the equality below. -/
 noncomputable def appendWord (buf : ByteArray) (v : UInt32) : ByteArray :=
   ⟨⟨List.rec (motive := fun _ => List UInt8) (u32LEBytes v)
     (fun x _ acc => x :: acc) buf.data.toList⟩⟩
 
-@[inline] def pushWord (buf : ByteArray) (v : UInt32) : ByteArray :=
+@[extern "trjitt_ba_push_u32_le"]
+def pushWord (buf : ByteArray) (v : UInt32) : ByteArray :=
   buf |>.push v.toUInt8 |>.push (v >>> 8).toUInt8
       |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
 

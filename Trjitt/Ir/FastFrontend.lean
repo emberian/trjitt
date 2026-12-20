@@ -300,6 +300,43 @@ def verifyRawMarkLeadersStepExact (numSlots : Nat) (slots : ByteArray) (permissi
     .ok (markNext bs)
   | _ => .ok bs
 
+/-- Only control transfers need operands in the leader pass. In particular
+    the usual fallthrough path never reads the second word. -/
+@[inline] private def markControl (numSlots : Nat) (slots : ByteArray) (permissive : Bool)
+    (i : Nat) (bs : BitSet) : Except VerifyError BitSet :=
+  let base := 16 * i
+  if base + 16 ≤ slots.size then
+    let lo := readU64LE slots base
+    let markNext (l : BitSet) := if i + 1 < numSlots then l.set (i + 1) else l
+    let branch (tgt : Nat) : Except VerifyError BitSet :=
+      match rawCheckTgtExact numSlots slots i tgt with
+      | .error e => .error e
+      | .ok () => .ok (markNext (bs.set tgt))
+    match IrOpView.byte0 lo with
+    | 10 | 11 | 12 | 13 | 14 => branch (jumpTargetPc i (Int16.ofUInt16 (IrOpView.half2 lo)))
+    | 15 =>
+      let tgt := (IrOpView.word0 (readU64LE slots (base + 8))).toNat
+      if permissive && (tgt ≥ numSlots || rawSlotEmptyExact slots tgt) then .ok (markNext bs)
+      else branch tgt
+    | 16 | 17 | 18 => .ok (markNext bs)
+    | _ => .ok bs
+  else .ok bs
+
+@[csimp] private theorem markControl_eq : verifyRawMarkLeadersStepExact = markControl := by
+  funext n slots perm i bs
+  unfold verifyRawMarkLeadersStepExact markControl
+  by_cases h : 16 * i + 16 ≤ slots.size
+  · simp only [h, ↓reduceIte]
+    generalize hop : IrOpView.decodeSlot (readU64LE slots (16 * i)) (readU64LE slots (16 * i + 8)) = op
+    unfold IrOpView.decodeSlot at hop
+    generalize IrOpView.byte0 (readU64LE slots (16 * i)) = tag at hop ⊢
+    split at hop <;> subst op <;> first | rfl | (subst tag; rfl) | skip
+    dsimp only
+    split <;> first | rfl | contradiction
+  · simp only [h, ↓reduceIte]
+
+#trjitt_verify_axioms markControl_eq
+
 /-- Pass 2 loop for `verifyRawToPackedExact` over `0 .. numSlots - 1`. -/
 def verifyRawMarkLeadersLoopExact (numSlots : Nat) (slots : ByteArray) (permissive : Bool) :
     Nat → Nat → BitSet → Except VerifyError BitSet
@@ -308,6 +345,68 @@ def verifyRawMarkLeadersLoopExact (numSlots : Nat) (slots : ByteArray) (permissi
     match verifyRawMarkLeadersStepExact numSlots slots permissive i bs with
     | .error e => .error e
     | .ok bs'  => verifyRawMarkLeadersLoopExact numSlots slots permissive rem (i + 1) bs'
+
+-- Native compilation only. The decoder is also used by interpreted commands.
+attribute [csimp] readRawWord_eq_fast decodeSlotsFast_eq
+
+/-- Read the first word before decoding so the inlined decoder and raw
+    register check share one bounds check and one machine load. -/
+private def decodeInto (ver : Version) (text : ByteArray) (n pc : Nat)
+    (slots : ByteArray) (perm : Bool) : Except VerifyError ByteArray :=
+  if h : pc < n then
+    match readRawWord text pc with
+    | none => .error (.invalidOpcode pc 0)
+    | some w =>
+      match decodeAtWithMode ver text pc perm with
+      | .error e => .error e
+      | .ok insn =>
+        match checkRegistersRaw ver pc w insn with
+        | .error e => .error e
+        | .ok () =>
+          match checkInsnStaticWithMode ver pc n insn perm with
+          | .error e => .error e
+          | .ok () =>
+            let (lo, hi) := (IrOpView.ofInsn insn).encodeSlot
+            let base := 16 * pc
+            have : n - (pc + insn.slots) < n - pc := by
+              have := insn.slots_pos; omega
+            decodeInto ver text n (pc + insn.slots)
+              (writeU64LE (writeU64LE slots base lo) (base + 8) hi) perm
+  else .ok slots
+termination_by n - pc
+
+@[csimp] private theorem decodeInto_eq : @verifyRawDecodeLoop = @decodeInto := by
+  funext ver text n pc slots perm
+  suffices ∀ k pc slots, n - pc = k →
+      verifyRawDecodeLoop ver text n pc slots perm = decodeInto ver text n pc slots perm from
+    this _ pc slots rfl
+  intro k
+  induction k using Nat.strongRecOn with
+  | ind k ih =>
+    intro pc slots hk
+    rw [verifyRawDecodeLoop, decodeInto]
+    by_cases h : pc < n
+    · simp only [h, ↓reduceDIte, ↓reduceIte]
+      cases hr : readRawWord text pc with
+      | none => unfold decodeAtWithMode; rw [hr]; rfl
+      | some w =>
+        cases decodeAtWithMode ver text pc perm with
+        | error => rfl
+        | ok insn =>
+          dsimp only
+          cases checkRegistersRaw ver pc w insn with
+          | error => rfl
+          | ok u =>
+            cases u
+            dsimp only
+            cases checkInsnStaticWithMode ver pc n insn perm with
+            | error => rfl
+            | ok u =>
+              cases u
+              exact ih (n - (pc + insn.slots)) (by have := insn.slots_pos; omega) _ _ rfl
+    · simp only [h, ↓reduceDIte, ↓reduceIte]
+
+#trjitt_verify_axioms decodeInto_eq
 
 /-- **Zero-Boxing Exact Direct Verifier (`verifyRawToPackedExact`):**
     Decodes raw `.text` directly into the unboxed 16B/slot `ByteArray` slab + unboxed `BitSet`
@@ -869,6 +968,20 @@ theorem verifyRawToPackedExact_eq_sbpf (ver : Version) (cfg : AgaveConfig) (code
 
 /-! ## 3. 1-Pass No-Liveness `MachPlan` CFG Builder (`buildBlockBoundsCfg`) -/
 
+private def slotTag (p : PackedIrProg) (pc : Nat) := IrOpView.byte0 (p.getSlotRaw pc).1
+
+@[inline] private def slotTagFast (p : PackedIrProg) (pc : Nat) : UInt8 :=
+  let base := 16 * pc
+  if base + 16 ≤ p.slots.size then IrOpView.byte0 (readU64LE p.slots base) else 0
+
+@[csimp] private theorem slotTag_eq : slotTag = slotTagFast := by
+  funext p pc
+  unfold slotTag slotTagFast PackedIrProg.getSlotRaw
+  dsimp only
+  split <;> rfl
+
+#trjitt_verify_axioms slotTag_eq
+
 /-- Single linear pass over `0 .. p.numSlots - 1` simultaneously partitioning `p.isLeader` into
     `(blockStart, blockEnd)` and classifying `(hasInternalCalls, hasSyscalls, hasCallReg)` via
     a 1-byte tag read per slot (`0` `pcToBlock`, `0` successor arrays, `0` RPO, `0` liveness!). -/
@@ -877,10 +990,11 @@ def partitionBlocksAndFlagsLoop (p : PackedIrProg) :
     Array UInt32 × Array UInt32 × Bool × Bool × Bool
   | 0, _, starts, ends, hInt, hSys, hCReg => (starts, ends, hInt, hSys, hCReg)
   | rem + 1, pc, starts, ends, hInt, hSys, hCReg =>
-    let tag := IrOpView.byte0 (p.getSlotRaw pc).1
-    let hInt' := hInt || (tag == 15) || (tag == 17)
+    let tag := slotTag p pc
+    let indirect := tag == 17
+    let hInt' := hInt || (tag == 15) || indirect
     let hSys' := hSys || (tag == 16)
-    let hCReg' := hCReg || (tag == 17)
+    let hCReg' := hCReg || indirect
     if p.isLeader pc then
       let ends1 :=
         if starts.size > 0 then ends.set! (starts.size - 1) pc.toUInt32

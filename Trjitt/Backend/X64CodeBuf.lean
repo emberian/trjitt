@@ -79,7 +79,8 @@ theorem isPrefix_emitX64List (b : CodeBuf) (bs : List Byte) :
 @[inline] def pushLe32Fast (buf : ByteArray) (v : UInt32) : ByteArray :=
   CodeBuf.pushWord buf v
 
-@[inline] def pushLe64Fast (buf : ByteArray) (v : UInt64) : ByteArray :=
+@[extern "trjitt_ba_push_u64_le"]
+def pushLe64Fast (buf : ByteArray) (v : UInt64) : ByteArray :=
   buf.push v.toUInt8 |>.push (v >>> 8).toUInt8
     |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
     |>.push (v >>> 32).toUInt8 |>.push (v >>> 40).toUInt8
@@ -188,16 +189,11 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitMov64rr (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8))
-        |>.push 0x89
-        |>.push (modrmU8 3 src.val dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8)) 0x89 (modrmU8 3 src.val dst.val)
 
 @[inline] def emitMov32rr (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes (src.val ≥ 8) false (dst.val ≥ 8))
-        |>.push 0x89
-        |>.push (modrmU8 3 src.val dst.val)
+    CodeBuf.pushPair (pushRexOpt bytes (src.val ≥ 8) false (dst.val ≥ 8)) 0x89 (modrmU8 3 src.val dst.val)
 
 @[inline] def emitMov64ri (b : CodeBuf) (dst : X64Reg) (imm : UInt64) : CodeBuf :=
   b.withBytes fun bytes =>
@@ -207,10 +203,7 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitMov64ri32 (b : CodeBuf) (dst : X64Reg) (imm : Int32) : CodeBuf :=
   b.withBytes fun bytes =>
-    let b0 := bytes
-      |>.push (rexU8 true false false (dst.val ≥ 8))
-      |>.push 0xC7
-      |>.push (modrmU8 3 0 dst.val)
+    let b0 := CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0xC7 (modrmU8 3 0 dst.val)
     pushLe32i b0 imm
 
 @[inline] def emitMov32ri (b : CodeBuf) (dst : X64Reg) (imm : UInt32) : CodeBuf :=
@@ -221,57 +214,36 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitMovsxd (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-        |>.push 0x63
-        |>.push (modrmU8 3 dst.val src.val)
+    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x63 (modrmU8 3 dst.val src.val)
 
 @[inline] def emitMovzx8_64 (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-        |>.push 0x0F
-        |>.push 0xB6
+    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F 0xB6
         |>.push (modrmU8 3 dst.val src.val)
 
 @[inline] def emitMovzx16_64 (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-        |>.push 0x0F
-        |>.push 0xB7
+    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F 0xB7
         |>.push (modrmU8 3 dst.val src.val)
 
 @[inline] def emitMovsx8_64 (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-        |>.push 0x0F
-        |>.push 0xBE
+    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F 0xBE
         |>.push (modrmU8 3 dst.val src.val)
 
 @[inline] def emitMovsx16_64 (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-        |>.push 0x0F
-        |>.push 0xBF
+    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F 0xBF
         |>.push (modrmU8 3 dst.val src.val)
 
 @[inline] def emitSetcc8r (b : CodeBuf) (cc : X64Cond) (dst : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
     let bytes :=
       if dst.val ≥ 4 then
-        bytes
-          |>.push (rexU8 false false false (dst.val ≥ 8))
-          |>.push 0x0F
-          |>.push ((0x90 + cc.code).toUInt8)
+        CodeBuf.pushTriple bytes (rexU8 false false false (dst.val ≥ 8)) 0x0F ((0x90 + cc.code).toUInt8)
           |>.push (modrmU8 3 0 dst.val)
       else
-        bytes
-          |>.push 0x0F
-          |>.push ((0x90 + cc.code).toUInt8)
-          |>.push (modrmU8 3 0 dst.val)
+        CodeBuf.pushTriple bytes 0x0F ((0x90 + cc.code).toUInt8) (modrmU8 3 0 dst.val)
     bytes
 
 @[inline] def emitMov64rm (b : CodeBuf) (dst base : X64Reg) (disp : Int32) : CodeBuf :=
@@ -331,31 +303,20 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitAlu64rr (b : CodeBuf) (op : X64AluOp) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8))
-        |>.push (byteToU8 op.rmRegOpc)
-        |>.push (modrmU8 3 src.val dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8)) (byteToU8 op.rmRegOpc) (modrmU8 3 src.val dst.val)
 
 @[inline] def emitAlu32rr (b : CodeBuf) (op : X64AluOp) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes (src.val ≥ 8) false (dst.val ≥ 8))
-        |>.push (byteToU8 op.rmRegOpc)
-        |>.push (modrmU8 3 src.val dst.val)
+    CodeBuf.pushPair (pushRexOpt bytes (src.val ≥ 8) false (dst.val ≥ 8)) (byteToU8 op.rmRegOpc) (modrmU8 3 src.val dst.val)
 
 @[inline] def emitAlu64ri32 (b : CodeBuf) (op : X64AluOp) (dst : X64Reg) (imm : Int32) : CodeBuf :=
   b.withBytes fun bytes =>
     let bytes :=
       if fitsInt8 imm then
-        bytes
-          |>.push (rexU8 true false false (dst.val ≥ 8))
-          |>.push 0x83
-          |>.push (modrmU8 3 op.grp1Ext dst.val)
+        CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0x83 (modrmU8 3 op.grp1Ext dst.val)
           |>.push (imm.toUInt32.toUInt8)
       else
-        let b0 := bytes
-          |>.push (rexU8 true false false (dst.val ≥ 8))
-          |>.push 0x81
-          |>.push (modrmU8 3 op.grp1Ext dst.val)
+        let b0 := CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0x81 (modrmU8 3 op.grp1Ext dst.val)
         pushLe32i b0 imm
     bytes
 
@@ -363,125 +324,78 @@ abbrev fixupKindRel8  : UInt8 := 1
   b.withBytes fun bytes =>
     let bytes :=
       if fitsInt8 imm then
-        (pushRexOpt bytes false false (dst.val ≥ 8))
-          |>.push 0x83
-          |>.push (modrmU8 3 op.grp1Ext dst.val)
-          |>.push (imm.toUInt32.toUInt8)
+        CodeBuf.pushTriple (pushRexOpt bytes false false (dst.val ≥ 8)) 0x83 (modrmU8 3 op.grp1Ext dst.val) (imm.toUInt32.toUInt8)
       else
-        let b0 := (pushRexOpt bytes false false (dst.val ≥ 8))
-          |>.push 0x81
-          |>.push (modrmU8 3 op.grp1Ext dst.val)
+        let b0 := CodeBuf.pushPair (pushRexOpt bytes false false (dst.val ≥ 8)) 0x81 (modrmU8 3 op.grp1Ext dst.val)
         pushLe32i b0 imm
     bytes
 
 @[inline] def emitAdc64rr (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8))
-        |>.push 0x11
-        |>.push (modrmU8 3 src.val dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8)) 0x11 (modrmU8 3 src.val dst.val)
 
 @[inline] def emitSbb64rr (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8))
-        |>.push 0x19
-        |>.push (modrmU8 3 src.val dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8)) 0x19 (modrmU8 3 src.val dst.val)
 
 @[inline] def emitAdc64ri8 (b : CodeBuf) (dst : X64Reg) (imm : Int8) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (dst.val ≥ 8))
-        |>.push 0x83
-        |>.push (modrmU8 3 2 dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0x83 (modrmU8 3 2 dst.val)
         |>.push (imm8U8 imm.toUInt8)
 
 @[inline] def emitSbb64ri8 (b : CodeBuf) (dst : X64Reg) (imm : Int8) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (dst.val ≥ 8))
-        |>.push 0x83
-        |>.push (modrmU8 3 3 dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0x83 (modrmU8 3 3 dst.val)
         |>.push (imm8U8 imm.toUInt8)
 
 @[inline] def emitCmovcc64rr (b : CodeBuf) (cc : X64Cond) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-        |>.push 0x0F
-        |>.push ((0x40 + cc.code).toUInt8)
+    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F ((0x40 + cc.code).toUInt8)
         |>.push (modrmU8 3 dst.val src.val)
 
 @[inline] def emitTest64rr (b : CodeBuf) (x y : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (y.val ≥ 8) false (x.val ≥ 8))
-        |>.push 0x85
-        |>.push (modrmU8 3 y.val x.val)
+    CodeBuf.pushTriple bytes (rexU8 true (y.val ≥ 8) false (x.val ≥ 8)) 0x85 (modrmU8 3 y.val x.val)
 
 @[inline] def emitTest32rr (b : CodeBuf) (x y : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes (y.val ≥ 8) false (x.val ≥ 8))
-        |>.push 0x85
-        |>.push (modrmU8 3 y.val x.val)
+    CodeBuf.pushPair (pushRexOpt bytes (y.val ≥ 8) false (x.val ≥ 8)) 0x85 (modrmU8 3 y.val x.val)
 
 @[inline] def emitTest64ri32 (b : CodeBuf) (x : X64Reg) (imm : Int32) : CodeBuf :=
   b.withBytes fun bytes =>
-    let b0 := bytes
-      |>.push (rexU8 true false false (x.val ≥ 8))
-      |>.push 0xF7
-      |>.push (modrmU8 3 0 x.val)
+    let b0 := CodeBuf.pushTriple bytes (rexU8 true false false (x.val ≥ 8)) 0xF7 (modrmU8 3 0 x.val)
     pushLe32i b0 imm
 
 @[inline] def emitTest32ri32 (b : CodeBuf) (x : X64Reg) (imm : UInt32) : CodeBuf :=
   b.withBytes fun bytes =>
-    let b0 := (pushRexOpt bytes false false (x.val ≥ 8))
-      |>.push 0xF7
-      |>.push (modrmU8 3 0 x.val)
+    let b0 := CodeBuf.pushPair (pushRexOpt bytes false false (x.val ≥ 8)) 0xF7 (modrmU8 3 0 x.val)
     pushLe32 b0 imm
 
 @[inline] def emitNeg64 (b : CodeBuf) (dst : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (dst.val ≥ 8))
-        |>.push 0xF7
-        |>.push (modrmU8 3 3 dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0xF7 (modrmU8 3 3 dst.val)
 
 @[inline] def emitNeg32 (b : CodeBuf) (dst : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (dst.val ≥ 8))
-        |>.push 0xF7
-        |>.push (modrmU8 3 3 dst.val)
+    CodeBuf.pushPair (pushRexOpt bytes false false (dst.val ≥ 8)) 0xF7 (modrmU8 3 3 dst.val)
 
 @[inline] def emitImul64rr (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-        |>.push 0x0F
-        |>.push 0xAF
+    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F 0xAF
         |>.push (modrmU8 3 dst.val src.val)
 
 @[inline] def emitImul32rr (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes (dst.val ≥ 8) false (src.val ≥ 8))
-        |>.push 0x0F
-        |>.push 0xAF
-        |>.push (modrmU8 3 dst.val src.val)
+    CodeBuf.pushTriple (pushRexOpt bytes (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F 0xAF (modrmU8 3 dst.val src.val)
 
 @[inline] def emitImul64rri32 (b : CodeBuf) (dst src : X64Reg) (imm : Int32) : CodeBuf :=
   b.withBytes fun bytes =>
     let bytes :=
       if fitsInt8 imm then
-        bytes
-          |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-          |>.push 0x6B
-          |>.push (modrmU8 3 dst.val src.val)
+        CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x6B (modrmU8 3 dst.val src.val)
           |>.push (imm.toUInt32.toUInt8)
       else
-        let b0 := bytes
-          |>.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
-          |>.push 0x69
-          |>.push (modrmU8 3 dst.val src.val)
+        let b0 := CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x69 (modrmU8 3 dst.val src.val)
         pushLe32i b0 imm
     bytes
 
@@ -489,56 +403,35 @@ abbrev fixupKindRel8  : UInt8 := 1
   b.withBytes fun bytes =>
     let bytes :=
       if fitsInt8 imm then
-        (pushRexOpt bytes (dst.val ≥ 8) false (src.val ≥ 8))
-          |>.push 0x6B
-          |>.push (modrmU8 3 dst.val src.val)
-          |>.push (imm.toUInt32.toUInt8)
+        CodeBuf.pushTriple (pushRexOpt bytes (dst.val ≥ 8) false (src.val ≥ 8)) 0x6B (modrmU8 3 dst.val src.val) (imm.toUInt32.toUInt8)
       else
-        let b0 := (pushRexOpt bytes (dst.val ≥ 8) false (src.val ≥ 8))
-          |>.push 0x69
-          |>.push (modrmU8 3 dst.val src.val)
+        let b0 := CodeBuf.pushPair (pushRexOpt bytes (dst.val ≥ 8) false (src.val ≥ 8)) 0x69 (modrmU8 3 dst.val src.val)
         pushLe32i b0 imm
     bytes
 
 @[inline] def emitMul64 (b : CodeBuf) (src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (src.val ≥ 8))
-        |>.push 0xF7
-        |>.push (modrmU8 3 4 src.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (src.val ≥ 8)) 0xF7 (modrmU8 3 4 src.val)
 
 @[inline] def emitImul64Wide (b : CodeBuf) (src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (src.val ≥ 8))
-        |>.push 0xF7
-        |>.push (modrmU8 3 5 src.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (src.val ≥ 8)) 0xF7 (modrmU8 3 5 src.val)
 
 @[inline] def emitDiv64 (b : CodeBuf) (src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (src.val ≥ 8))
-        |>.push 0xF7
-        |>.push (modrmU8 3 6 src.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (src.val ≥ 8)) 0xF7 (modrmU8 3 6 src.val)
 
 @[inline] def emitIdiv64 (b : CodeBuf) (src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (src.val ≥ 8))
-        |>.push 0xF7
-        |>.push (modrmU8 3 7 src.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (src.val ≥ 8)) 0xF7 (modrmU8 3 7 src.val)
 
 @[inline] def emitDiv32 (b : CodeBuf) (src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (src.val ≥ 8))
-        |>.push 0xF7
-        |>.push (modrmU8 3 6 src.val)
+    CodeBuf.pushPair (pushRexOpt bytes false false (src.val ≥ 8)) 0xF7 (modrmU8 3 6 src.val)
 
 @[inline] def emitIdiv32 (b : CodeBuf) (src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (src.val ≥ 8))
-        |>.push 0xF7
-        |>.push (modrmU8 3 7 src.val)
+    CodeBuf.pushPair (pushRexOpt bytes false false (src.val ≥ 8)) 0xF7 (modrmU8 3 7 src.val)
 
 @[inline] def emitCqo (b : CodeBuf) : CodeBuf :=
   b.withBytes fun bytes =>
@@ -550,75 +443,47 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitShift64cl (b : CodeBuf) (op : X64ShiftOp) (dst : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (dst.val ≥ 8))
-        |>.push 0xD3
-        |>.push (modrmU8 3 op.grp2Ext dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0xD3 (modrmU8 3 op.grp2Ext dst.val)
 
 @[inline] def emitShift32cl (b : CodeBuf) (op : X64ShiftOp) (dst : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (dst.val ≥ 8))
-        |>.push 0xD3
-        |>.push (modrmU8 3 op.grp2Ext dst.val)
+    CodeBuf.pushPair (pushRexOpt bytes false false (dst.val ≥ 8)) 0xD3 (modrmU8 3 op.grp2Ext dst.val)
 
 @[inline] def emitShift64imm (b : CodeBuf) (op : X64ShiftOp) (dst : X64Reg) (imm : UInt8) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (dst.val ≥ 8))
-        |>.push 0xC1
-        |>.push (modrmU8 3 op.grp2Ext dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0xC1 (modrmU8 3 op.grp2Ext dst.val)
         |>.push (imm8U8 imm)
 
 @[inline] def emitShift32imm (b : CodeBuf) (op : X64ShiftOp) (dst : X64Reg) (imm : UInt8) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (dst.val ≥ 8))
-        |>.push 0xC1
-        |>.push (modrmU8 3 op.grp2Ext dst.val)
-        |>.push (imm8U8 imm)
+    CodeBuf.pushTriple (pushRexOpt bytes false false (dst.val ≥ 8)) 0xC1 (modrmU8 3 op.grp2Ext dst.val) (imm8U8 imm)
 
 @[inline] def emitRor64ri8 (b : CodeBuf) (dst : X64Reg) (imm : UInt8) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (dst.val ≥ 8))
-        |>.push 0xC1
-        |>.push (modrmU8 3 1 dst.val)
+    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0xC1 (modrmU8 3 1 dst.val)
         |>.push (imm8U8 imm)
 
 @[inline] def emitRor32ri8 (b : CodeBuf) (dst : X64Reg) (imm : UInt8) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (dst.val ≥ 8))
-        |>.push 0xC1
-        |>.push (modrmU8 3 1 dst.val)
-        |>.push (imm8U8 imm)
+    CodeBuf.pushTriple (pushRexOpt bytes false false (dst.val ≥ 8)) 0xC1 (modrmU8 3 1 dst.val) (imm8U8 imm)
 
 @[inline] def emitRor16imm (b : CodeBuf) (dst : X64Reg) (imm : UInt8) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push 0x66
-        |>.push (rexU8 false false false (dst.val ≥ 8))
-        |>.push 0xC1
+    CodeBuf.pushTriple bytes 0x66 (rexU8 false false false (dst.val ≥ 8)) 0xC1
         |>.push (modrmU8 3 1 dst.val)
         |>.push (imm8U8 imm)
 
 @[inline] def emitBswap64 (b : CodeBuf) (dst : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    bytes
-        |>.push (rexU8 true false false (dst.val ≥ 8))
-        |>.push 0x0F
-        |>.push ((0xC8 + dst.val % 8).toUInt8)
+    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0x0F ((0xC8 + dst.val % 8).toUInt8)
 
 @[inline] def emitBswap32 (b : CodeBuf) (dst : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (dst.val ≥ 8))
-        |>.push 0x0F
-        |>.push ((0xC8 + dst.val % 8).toUInt8)
+    CodeBuf.pushPair (pushRexOpt bytes false false (dst.val ≥ 8)) 0x0F ((0xC8 + dst.val % 8).toUInt8)
 
 @[inline] def emitLeaRipRel (b : CodeBuf) (dst : X64Reg) (disp : Int32) : CodeBuf :=
   b.withBytes fun bytes =>
-    let b0 := bytes
-      |>.push (rexU8 true (dst.val ≥ 8) false false)
-      |>.push 0x8D
-      |>.push (modrmU8 0 dst.val 5)
+    let b0 := CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false false) 0x8D (modrmU8 0 dst.val 5)
     pushLe32i b0 disp
 
 @[inline] def emitLea64Disp (b : CodeBuf) (dst base : X64Reg) (disp : Int32) : CodeBuf :=
@@ -641,15 +506,11 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitJmpReg (b : CodeBuf) (tgt : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (tgt.val ≥ 8))
-        |>.push 0xFF
-        |>.push (modrmU8 3 4 tgt.val)
+    CodeBuf.pushPair (pushRexOpt bytes false false (tgt.val ≥ 8)) 0xFF (modrmU8 3 4 tgt.val)
 
 @[inline] def emitJccRel8 (b : CodeBuf) (cc : X64Cond) (off : Int8) : CodeBuf :=
   b.withBytes fun bytes =>
-    let b0 := bytes
-      |>.push ((0x70 + cc.code).toUInt8)
-      |>.push (imm8U8 off.toUInt8)
+    let b0 := CodeBuf.pushPair bytes ((0x70 + cc.code).toUInt8) (imm8U8 off.toUInt8)
     b0
 
 @[inline] def emitJccRel32 (b : CodeBuf) (cc : X64Cond) (off : Int32) : CodeBuf :=
@@ -673,9 +534,7 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitCallReg (b : CodeBuf) (tgt : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    (pushRexOpt bytes false false (tgt.val ≥ 8))
-        |>.push 0xFF
-        |>.push (modrmU8 3 2 tgt.val)
+    CodeBuf.pushPair (pushRexOpt bytes false false (tgt.val ≥ 8)) 0xFF (modrmU8 3 2 tgt.val)
 
 @[inline] def emitRet (b : CodeBuf) : CodeBuf :=
   b.withBytes fun bytes =>

@@ -1,3 +1,4 @@
+import Trjitt.FastByteSlab
 import Trjitt.ElfReloc
 
 /-
@@ -185,6 +186,64 @@ def readRawWord (text : ByteArray) (pc : Nat) : Option RawWord :=
   else
     none
 
+private theorem halves (lo hi : UInt32) :
+    let w := lo.toUInt64 ||| (hi.toUInt64 <<< 32)
+    w.toUInt32 = lo ∧ (w >>> 32).toUInt32 = hi := by
+  dsimp only
+  constructor <;> apply UInt32.eq_of_toBitVec_eq <;> apply BitVec.eq_of_getLsbD_eq <;> intro i h <;>
+    simp (disch := omega) [BitVec.getLsbD_of_ge]
+
+private theorem fields (a b c d : UInt8) :
+    let lo := a.toUInt32 ||| (b.toUInt32 <<< 8) ||| (c.toUInt32 <<< 16) ||| (d.toUInt32 <<< 24)
+    let w := lo
+    w.toUInt8 = a ∧ (w >>> 8).toUInt8 = b ∧ (w >>> 16).toUInt16 = (c.toUInt16 ||| (d.toUInt16 <<< 8)) := by
+  dsimp only
+  refine ⟨?_,?_,?_⟩
+  all_goals
+    first | apply UInt8.eq_of_toBitVec_eq | apply UInt16.eq_of_toBitVec_eq | apply UInt32.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i h
+    simp (disch := omega) [BitVec.getLsbD_of_ge]
+  · simp [show ¬ 8 + i < 8 by omega, show 8 + i < 16 by omega, show 8 + i < 24 by omega]
+  · by_cases h8 : i < 8 <;>
+      simp [show ¬ 16 + i < 16 by omega, show (16 + i < 24) = (i < 8) by apply propext; omega,
+        show 16 + i - 24 = i - 8 by omega, h8]
+
+/-- A complete instruction slot needs one unaligned read. The bounds test
+    distinguishes truncated input from a genuine zero word. -/
+@[inline] def readRawWordFast (text : ByteArray) (pc : Nat) : Option RawWord :=
+  let off := pc * 8
+  if off + 8 ≤ text.size then
+    let w := FastByteSlab.baReadU64LE text off
+    let lo := w.toUInt32
+    let regs := (lo >>> 8).toUInt8
+    some ⟨lo.toUInt8, regs &&& 15, (regs >>> 4) &&& 15,
+          Int16.ofUInt16 (lo >>> 16).toUInt16, (w >>> 32).toUInt32⟩
+  else none
+
+theorem readRawWord_eq_fast : readRawWord = readRawWordFast := by
+  funext text pc
+  unfold readRawWord readRawWordFast
+  dsimp only
+  split
+  · rename_i h
+    have hw : FastByteSlab.baReadU64LE text (pc * 8) = readU64LE text (pc * 8) := by
+      simp only [FastByteSlab.baReadU64LE, FastByteSlab.baReadU32LE, h,
+        show pc * 8 + 4 ≤ text.size by omega, ↓reduceIte]
+      rfl
+    rw [hw]
+    have h1 := halves (readU32LE text (pc * 8)) (readU32LE text (pc * 8 + 4))
+    have h2 := fields (text.get! (pc * 8)) (text.get! (pc * 8 + 1))
+      (text.get! (pc * 8 + 2)) (text.get! (pc * 8 + 3))
+    unfold readU64LE
+    rw [h1.1, h1.2]
+    unfold readU32LE
+    rw [h2.1, h2.2.1, h2.2.2]
+    rfl
+  · rfl
+
+#trjitt_verify_axioms readRawWord_eq_fast
+
 /-- Static verification error codes. -/
 inductive VerifyError where
   | emptyProgram
@@ -204,193 +263,190 @@ inductive VerifyError where
   | invalidElf (msg : String)
   deriving Repr, BEq, DecidableEq
 
-/-- Decode a single sBPF instruction at `pc` (consuming 1 or 2 raw 8-byte slots),
-    enforcing all Agave 4.x / `solana-sbpf` 0.26.0 version gating rules.
-    When `permissiveV3Call = true` (used by `verifyProgramWithConfig`), sBPF v3 `CALL_IMM`
-    (`0x85`) with `src > 1` (checked `≤ 10` by `checkRegistersRaw`) or out-of-bounds `src = 1`
-    target is decoded as `.callImm numInsns` so runtime `stepInsn` halts with
-    `UnsupportedInstruction` (matching `solana-sbpf` verifier vs runtime semantics). -/
-def decodeAtWithMode (ver : Version) (text : ByteArray) (pc : Nat)
-    (permissiveV3Call : Bool := false) : Except VerifyError Insn := do
-  let some w := readRawWord text pc | throw (.invalidOpcode pc 0)
+-- Keep the opcode table transparent to proofs that unfold the decoder.
+-- The command elaborator needs the pure reader, while native verification
+-- can use the slab reader. Both instantiate exactly the same term.
+local macro "decodeSlots " read:ident ver:ident text:ident pc:ident permissiveV3Call:ident : term =>
+  `((do
+  let some w := $read $text $pc | throw (.invalidOpcode $pc 0)
   let opc  := w.opc
   let immS : Int32 := Int32.ofUInt32 w.imm
-  let numInsns := text.size / 8
+  let numInsns := ($text).size / 8
   match opc with
   -- 16-byte LDDW (0x18), disabled in V2
   | 0x18 =>
-    if ver.disableLddw then throw (.invalidOpcode pc opc)
-    let some w2 := readRawWord text (pc + 1) | throw (.truncatedLddw pc)
+    if ($ver).disableLddw then throw (.invalidOpcode $pc opc)
+    let some w2 := $read $text ($pc + 1) | throw (.truncatedLddw $pc)
     -- Agave `check_load_dw`: the 2nd slot only needs opcode `0x00` (its dst/src/off are ignored).
     if w2.opc != 0x00 then
-      throw (.invalidLddwSecondSlot pc)
+      throw (.invalidLddwSecondSlot $pc)
     let full : UInt64 := w.imm.toUInt64 ||| (w2.imm.toUInt64 <<< 32)
     return .lddw w.dst full
   -- Classic memory loads (LDX: V0, V1, V3)
-  | 0x71 => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .ldx .b1 w.dst w.src w.off
-  | 0x69 => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .ldx .b2 w.dst w.src w.off
-  | 0x61 => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .ldx .b4 w.dst w.src w.off
-  | 0x79 => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .ldx .b8 w.dst w.src w.off
+  | 0x71 => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .ldx .b1 w.dst w.src w.off
+  | 0x69 => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .ldx .b2 w.dst w.src w.off
+  | 0x61 => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .ldx .b4 w.dst w.src w.off
+  | 0x79 => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .ldx .b8 w.dst w.src w.off
   -- Classic memory stores (STX: V0, V1, V3)
-  | 0x73 => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .stx .b1 w.dst w.src w.off
-  | 0x6b => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .stx .b2 w.dst w.src w.off
-  | 0x63 => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .stx .b4 w.dst w.src w.off
-  | 0x7b => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .stx .b8 w.dst w.src w.off
+  | 0x73 => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .stx .b1 w.dst w.src w.off
+  | 0x6b => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .stx .b2 w.dst w.src w.off
+  | 0x63 => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .stx .b4 w.dst w.src w.off
+  | 0x7b => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .stx .b8 w.dst w.src w.off
   -- Classic immediate memory stores (ST: V0, V1, V3)
-  | 0x72 => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .stImm .b1 w.dst w.off immS
-  | 0x6a => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .stImm .b2 w.dst w.off immS
-  | 0x62 => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .stImm .b4 w.dst w.off immS
-  | 0x7a => if ver.moveMemClasses then throw (.invalidOpcode pc opc) else return .stImm .b8 w.dst w.off immS
+  | 0x72 => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .stImm .b1 w.dst w.off immS
+  | 0x6a => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .stImm .b2 w.dst w.off immS
+  | 0x62 => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .stImm .b4 w.dst w.off immS
+  | 0x7a => if ($ver).moveMemClasses then throw (.invalidOpcode $pc opc) else return .stImm .b8 w.dst w.off immS
   -- ALU32 immediate (always enabled)
   | 0x04 => return .alu32Imm .add  w.dst immS
   | 0x14 => return .alu32Imm .sub  w.dst immS
-  | 0x24 => if ver.enablePqr then throw (.invalidOpcode pc opc) else return .alu32Imm .mul w.dst immS
-  | 0x34 => if ver.enablePqr then throw (.invalidOpcode pc opc) else return .alu32Imm .div w.dst immS
+  | 0x24 => if ($ver).enablePqr then throw (.invalidOpcode $pc opc) else return .alu32Imm .mul w.dst immS
+  | 0x34 => if ($ver).enablePqr then throw (.invalidOpcode $pc opc) else return .alu32Imm .div w.dst immS
   | 0x44 => return .alu32Imm .or   w.dst immS
   | 0x54 => return .alu32Imm .and  w.dst immS
   | 0x64 => return .alu32Imm .lsh  w.dst immS
   | 0x74 => return .alu32Imm .rsh  w.dst immS
-  | 0x84 => if ver.disableNeg then throw (.invalidOpcode pc opc) else return .alu32Imm .neg w.dst 0
-  | 0x94 => if ver.enablePqr then throw (.invalidOpcode pc opc) else return .alu32Imm .mod w.dst immS
+  | 0x84 => if ($ver).disableNeg then throw (.invalidOpcode $pc opc) else return .alu32Imm .neg w.dst 0
+  | 0x94 => if ($ver).enablePqr then throw (.invalidOpcode $pc opc) else return .alu32Imm .mod w.dst immS
   | 0xa4 => return .alu32Imm .xor  w.dst immS
   | 0xb4 => return .alu32Imm .mov  w.dst immS
   | 0xc4 => return .alu32Imm .arsh w.dst immS
   -- ALU32 register / V2 moved LDX
   | 0x0c => return .alu32Reg .add  w.dst w.src
   | 0x1c => return .alu32Reg .sub  w.dst w.src
-  | 0x2c => if ver.moveMemClasses then return .ldx .b1 w.dst w.src w.off else return .alu32Reg .mul w.dst w.src
-  | 0x3c => if ver.moveMemClasses then return .ldx .b2 w.dst w.src w.off else return .alu32Reg .div w.dst w.src
+  | 0x2c => if ($ver).moveMemClasses then return .ldx .b1 w.dst w.src w.off else return .alu32Reg .mul w.dst w.src
+  | 0x3c => if ($ver).moveMemClasses then return .ldx .b2 w.dst w.src w.off else return .alu32Reg .div w.dst w.src
   | 0x4c => return .alu32Reg .or   w.dst w.src
   | 0x5c => return .alu32Reg .and  w.dst w.src
   | 0x6c => return .alu32Reg .lsh  w.dst w.src
   | 0x7c => return .alu32Reg .rsh  w.dst w.src
-  | 0x8c => if ver.moveMemClasses then return .ldx .b4 w.dst w.src w.off else throw (.invalidOpcode pc opc)
-  | 0x9c => if ver.moveMemClasses then return .ldx .b8 w.dst w.src w.off else return .alu32Reg .mod w.dst w.src
+  | 0x8c => if ($ver).moveMemClasses then return .ldx .b4 w.dst w.src w.off else throw (.invalidOpcode $pc opc)
+  | 0x9c => if ($ver).moveMemClasses then return .ldx .b8 w.dst w.src w.off else return .alu32Reg .mod w.dst w.src
   | 0xac => return .alu32Reg .xor  w.dst w.src
   | 0xbc => return .alu32Reg .mov  w.dst w.src
   | 0xcc => return .alu32Reg .arsh w.dst w.src
   -- ALU64 immediate / V2 moved ST_IMM
   | 0x07 => return .alu64Imm .add  w.dst immS
   | 0x17 => return .alu64Imm .sub  w.dst immS
-  | 0x27 => if ver.moveMemClasses then return .stImm .b1 w.dst w.off immS else return .alu64Imm .mul w.dst immS
-  | 0x37 => if ver.moveMemClasses then return .stImm .b2 w.dst w.off immS else return .alu64Imm .div w.dst immS
+  | 0x27 => if ($ver).moveMemClasses then return .stImm .b1 w.dst w.off immS else return .alu64Imm .mul w.dst immS
+  | 0x37 => if ($ver).moveMemClasses then return .stImm .b2 w.dst w.off immS else return .alu64Imm .div w.dst immS
   | 0x47 => return .alu64Imm .or   w.dst immS
   | 0x57 => return .alu64Imm .and  w.dst immS
   | 0x67 => return .alu64Imm .lsh  w.dst immS
   | 0x77 => return .alu64Imm .rsh  w.dst immS
-  | 0x87 => if ver.moveMemClasses then return .stImm .b4 w.dst w.off immS else return .alu64Imm .neg w.dst 0
-  | 0x97 => if ver.moveMemClasses then return .stImm .b8 w.dst w.off immS else return .alu64Imm .mod w.dst immS
+  | 0x87 => if ($ver).moveMemClasses then return .stImm .b4 w.dst w.off immS else return .alu64Imm .neg w.dst 0
+  | 0x97 => if ($ver).moveMemClasses then return .stImm .b8 w.dst w.off immS else return .alu64Imm .mod w.dst immS
   | 0xa7 => return .alu64Imm .xor  w.dst immS
   | 0xb7 => return .alu64Imm .mov  w.dst immS
   | 0xc7 => return .alu64Imm .arsh w.dst immS
-  | 0xf7 => if ver.disableLddw then return .alu64Imm .hor64 w.dst immS else throw (.invalidOpcode pc opc)
+  | 0xf7 => if ($ver).disableLddw then return .alu64Imm .hor64 w.dst immS else throw (.invalidOpcode $pc opc)
   -- ALU64 register / V2 moved ST_REG
   | 0x0f => return .alu64Reg .add  w.dst w.src
   | 0x1f => return .alu64Reg .sub  w.dst w.src
-  | 0x2f => if ver.moveMemClasses then return .stx .b1 w.dst w.src w.off else return .alu64Reg .mul w.dst w.src
-  | 0x3f => if ver.moveMemClasses then return .stx .b2 w.dst w.src w.off else return .alu64Reg .div w.dst w.src
+  | 0x2f => if ($ver).moveMemClasses then return .stx .b1 w.dst w.src w.off else return .alu64Reg .mul w.dst w.src
+  | 0x3f => if ($ver).moveMemClasses then return .stx .b2 w.dst w.src w.off else return .alu64Reg .div w.dst w.src
   | 0x4f => return .alu64Reg .or   w.dst w.src
   | 0x5f => return .alu64Reg .and  w.dst w.src
   | 0x6f => return .alu64Reg .lsh  w.dst w.src
   | 0x7f => return .alu64Reg .rsh  w.dst w.src
-  | 0x8f => if ver.moveMemClasses then return .stx .b4 w.dst w.src w.off else throw (.invalidOpcode pc opc)
-  | 0x9f => if ver.moveMemClasses then return .stx .b8 w.dst w.src w.off else return .alu64Reg .mod w.dst w.src
+  | 0x8f => if ($ver).moveMemClasses then return .stx .b4 w.dst w.src w.off else throw (.invalidOpcode $pc opc)
+  | 0x9f => if ($ver).moveMemClasses then return .stx .b8 w.dst w.src w.off else return .alu64Reg .mod w.dst w.src
   | 0xaf => return .alu64Reg .xor  w.dst w.src
   | 0xbf => return .alu64Reg .mov  w.dst w.src
   | 0xcf => return .alu64Reg .arsh w.dst w.src
   -- Class 0x06: PQR in V2 vs JMP32 in V3 (mutually exclusive!)
-  | 0x16 => if ver.enableJmp32 then return .jcc32Imm .eq  w.dst w.off immS else throw (.invalidOpcode pc opc)
-  | 0x1e => if ver.enableJmp32 then return .jcc32Reg .eq  w.dst w.src w.off else throw (.invalidOpcode pc opc)
-  | 0x26 => if ver.enableJmp32 then return .jcc32Imm .gt  w.dst w.off immS else throw (.invalidOpcode pc opc)
-  | 0x2e => if ver.enableJmp32 then return .jcc32Reg .gt  w.dst w.src w.off else throw (.invalidOpcode pc opc)
+  | 0x16 => if ($ver).enableJmp32 then return .jcc32Imm .eq  w.dst w.off immS else throw (.invalidOpcode $pc opc)
+  | 0x1e => if ($ver).enableJmp32 then return .jcc32Reg .eq  w.dst w.src w.off else throw (.invalidOpcode $pc opc)
+  | 0x26 => if ($ver).enableJmp32 then return .jcc32Imm .gt  w.dst w.off immS else throw (.invalidOpcode $pc opc)
+  | 0x2e => if ($ver).enableJmp32 then return .jcc32Reg .gt  w.dst w.src w.off else throw (.invalidOpcode $pc opc)
   | 0x36 =>
-    if ver.enablePqr then return .alu64Imm .uhmul w.dst immS
-    else if ver.enableJmp32 then return .jcc32Imm .ge w.dst w.off immS
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Imm .uhmul w.dst immS
+    else if ($ver).enableJmp32 then return .jcc32Imm .ge w.dst w.off immS
+    else throw (.invalidOpcode $pc opc)
   | 0x3e =>
-    if ver.enablePqr then return .alu64Reg .uhmul w.dst w.src
-    else if ver.enableJmp32 then return .jcc32Reg .ge w.dst w.src w.off
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Reg .uhmul w.dst w.src
+    else if ($ver).enableJmp32 then return .jcc32Reg .ge w.dst w.src w.off
+    else throw (.invalidOpcode $pc opc)
   | 0x46 =>
-    if ver.enablePqr then return .alu32Imm .div w.dst immS
-    else if ver.enableJmp32 then return .jcc32Imm .set w.dst w.off immS
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu32Imm .div w.dst immS
+    else if ($ver).enableJmp32 then return .jcc32Imm .set w.dst w.off immS
+    else throw (.invalidOpcode $pc opc)
   | 0x4e =>
-    if ver.enablePqr then return .alu32Reg .div w.dst w.src
-    else if ver.enableJmp32 then return .jcc32Reg .set w.dst w.src w.off
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu32Reg .div w.dst w.src
+    else if ($ver).enableJmp32 then return .jcc32Reg .set w.dst w.src w.off
+    else throw (.invalidOpcode $pc opc)
   | 0x56 =>
-    if ver.enablePqr then return .alu64Imm .div w.dst immS
-    else if ver.enableJmp32 then return .jcc32Imm .ne w.dst w.off immS
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Imm .div w.dst immS
+    else if ($ver).enableJmp32 then return .jcc32Imm .ne w.dst w.off immS
+    else throw (.invalidOpcode $pc opc)
   | 0x5e =>
-    if ver.enablePqr then return .alu64Reg .div w.dst w.src
-    else if ver.enableJmp32 then return .jcc32Reg .ne w.dst w.src w.off
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Reg .div w.dst w.src
+    else if ($ver).enableJmp32 then return .jcc32Reg .ne w.dst w.src w.off
+    else throw (.invalidOpcode $pc opc)
   | 0x66 =>
-    if ver.enablePqr then return .alu32Imm .mod w.dst immS
-    else if ver.enableJmp32 then return .jcc32Imm .sgt w.dst w.off immS
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu32Imm .mod w.dst immS
+    else if ($ver).enableJmp32 then return .jcc32Imm .sgt w.dst w.off immS
+    else throw (.invalidOpcode $pc opc)
   | 0x6e =>
-    if ver.enablePqr then return .alu32Reg .mod w.dst w.src
-    else if ver.enableJmp32 then return .jcc32Reg .sgt w.dst w.src w.off
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu32Reg .mod w.dst w.src
+    else if ($ver).enableJmp32 then return .jcc32Reg .sgt w.dst w.src w.off
+    else throw (.invalidOpcode $pc opc)
   | 0x76 =>
-    if ver.enablePqr then return .alu64Imm .mod w.dst immS
-    else if ver.enableJmp32 then return .jcc32Imm .sge w.dst w.off immS
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Imm .mod w.dst immS
+    else if ($ver).enableJmp32 then return .jcc32Imm .sge w.dst w.off immS
+    else throw (.invalidOpcode $pc opc)
   | 0x7e =>
-    if ver.enablePqr then return .alu64Reg .mod w.dst w.src
-    else if ver.enableJmp32 then return .jcc32Reg .sge w.dst w.src w.off
-    else throw (.invalidOpcode pc opc)
-  | 0x86 => if ver.enablePqr then return .alu32Imm .mul w.dst immS else throw (.invalidOpcode pc opc)
-  | 0x8e => if ver.enablePqr then return .alu32Reg .mul w.dst w.src else throw (.invalidOpcode pc opc)
-  | 0x96 => if ver.enablePqr then return .alu64Imm .mul w.dst immS else throw (.invalidOpcode pc opc)
-  | 0x9e => if ver.enablePqr then return .alu64Reg .mul w.dst w.src else throw (.invalidOpcode pc opc)
-  | 0xa6 => if ver.enableJmp32 then return .jcc32Imm .lt w.dst w.off immS else throw (.invalidOpcode pc opc)
-  | 0xae => if ver.enableJmp32 then return .jcc32Reg .lt w.dst w.src w.off else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Reg .mod w.dst w.src
+    else if ($ver).enableJmp32 then return .jcc32Reg .sge w.dst w.src w.off
+    else throw (.invalidOpcode $pc opc)
+  | 0x86 => if ($ver).enablePqr then return .alu32Imm .mul w.dst immS else throw (.invalidOpcode $pc opc)
+  | 0x8e => if ($ver).enablePqr then return .alu32Reg .mul w.dst w.src else throw (.invalidOpcode $pc opc)
+  | 0x96 => if ($ver).enablePqr then return .alu64Imm .mul w.dst immS else throw (.invalidOpcode $pc opc)
+  | 0x9e => if ($ver).enablePqr then return .alu64Reg .mul w.dst w.src else throw (.invalidOpcode $pc opc)
+  | 0xa6 => if ($ver).enableJmp32 then return .jcc32Imm .lt w.dst w.off immS else throw (.invalidOpcode $pc opc)
+  | 0xae => if ($ver).enableJmp32 then return .jcc32Reg .lt w.dst w.src w.off else throw (.invalidOpcode $pc opc)
   | 0xb6 =>
-    if ver.enablePqr then return .alu64Imm .shmul w.dst immS
-    else if ver.enableJmp32 then return .jcc32Imm .le w.dst w.off immS
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Imm .shmul w.dst immS
+    else if ($ver).enableJmp32 then return .jcc32Imm .le w.dst w.off immS
+    else throw (.invalidOpcode $pc opc)
   | 0xbe =>
-    if ver.enablePqr then return .alu64Reg .shmul w.dst w.src
-    else if ver.enableJmp32 then return .jcc32Reg .le w.dst w.src w.off
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Reg .shmul w.dst w.src
+    else if ($ver).enableJmp32 then return .jcc32Reg .le w.dst w.src w.off
+    else throw (.invalidOpcode $pc opc)
   | 0xc6 =>
-    if ver.enablePqr then return .alu32Imm .sdiv w.dst immS
-    else if ver.enableJmp32 then return .jcc32Imm .slt w.dst w.off immS
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu32Imm .sdiv w.dst immS
+    else if ($ver).enableJmp32 then return .jcc32Imm .slt w.dst w.off immS
+    else throw (.invalidOpcode $pc opc)
   | 0xce =>
-    if ver.enablePqr then return .alu32Reg .sdiv w.dst w.src
-    else if ver.enableJmp32 then return .jcc32Reg .slt w.dst w.src w.off
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu32Reg .sdiv w.dst w.src
+    else if ($ver).enableJmp32 then return .jcc32Reg .slt w.dst w.src w.off
+    else throw (.invalidOpcode $pc opc)
   | 0xd6 =>
-    if ver.enablePqr then return .alu64Imm .sdiv w.dst immS
-    else if ver.enableJmp32 then return .jcc32Imm .sle w.dst w.off immS
-    else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Imm .sdiv w.dst immS
+    else if ($ver).enableJmp32 then return .jcc32Imm .sle w.dst w.off immS
+    else throw (.invalidOpcode $pc opc)
   | 0xde =>
-    if ver.enablePqr then return .alu64Reg .sdiv w.dst w.src
-    else if ver.enableJmp32 then return .jcc32Reg .sle w.dst w.src w.off
-    else throw (.invalidOpcode pc opc)
-  | 0xe6 => if ver.enablePqr then return .alu32Imm .smod w.dst immS else throw (.invalidOpcode pc opc)
-  | 0xee => if ver.enablePqr then return .alu32Reg .smod w.dst w.src else throw (.invalidOpcode pc opc)
-  | 0xf6 => if ver.enablePqr then return .alu64Imm .smod w.dst immS else throw (.invalidOpcode pc opc)
-  | 0xfe => if ver.enablePqr then return .alu64Reg .smod w.dst w.src else throw (.invalidOpcode pc opc)
+    if ($ver).enablePqr then return .alu64Reg .sdiv w.dst w.src
+    else if ($ver).enableJmp32 then return .jcc32Reg .sle w.dst w.src w.off
+    else throw (.invalidOpcode $pc opc)
+  | 0xe6 => if ($ver).enablePqr then return .alu32Imm .smod w.dst immS else throw (.invalidOpcode $pc opc)
+  | 0xee => if ($ver).enablePqr then return .alu32Reg .smod w.dst w.src else throw (.invalidOpcode $pc opc)
+  | 0xf6 => if ($ver).enablePqr then return .alu64Imm .smod w.dst immS else throw (.invalidOpcode $pc opc)
+  | 0xfe => if ($ver).enablePqr then return .alu64Reg .smod w.dst w.src else throw (.invalidOpcode $pc opc)
   -- Endianness (`LE` = 0xd4 disabled in V2, `BE` = 0xdc always enabled)
   | 0xd4 =>
-    if ver.disableLe then throw (.invalidOpcode pc opc)
+    if ($ver).disableLe then throw (.invalidOpcode $pc opc)
     match w.imm with
     | 16 => return .endian .le16 w.dst
     | 32 => return .endian .le32 w.dst
     | 64 => return .endian .le64 w.dst
-    | _  => throw (.invalidEndianImm pc w.imm)
+    | _  => throw (.invalidEndianImm $pc w.imm)
   | 0xdc =>
     match w.imm with
     | 16 => return .endian .be16 w.dst
     | 32 => return .endian .be32 w.dst
     | 64 => return .endian .be64 w.dst
-    | _  => throw (.invalidEndianImm pc w.imm)
+    | _  => throw (.invalidEndianImm $pc w.imm)
   -- 64-bit branches (`BPF_JMP64`)
   | 0x05 => return .ja w.off
   | 0x15 => return .jcc64Imm .eq  w.dst w.off immS
@@ -417,24 +473,24 @@ def decodeAtWithMode (ver : Version) (text : ByteArray) (pc : Nat)
   | 0xdd => return .jcc64Reg .sle w.dst w.src w.off
   -- Calls & exit
   | 0x85 =>
-    if ver.staticSyscalls then
+    if ($ver).staticSyscalls then
       if w.src == 1 then
-        let tgt : Int := (pc : Int) + 1 + immS.toInt
+        let tgt : Int := ($pc : Int) + 1 + immS.toInt
         if tgt < 0 || tgt ≥ numInsns then
-          if permissiveV3Call then return .callImm numInsns
-          else throw (.callOutOfBounds pc tgt)
+          if $permissiveV3Call then return .callImm numInsns
+          else throw (.callOutOfBounds $pc tgt)
         return .callImm tgt.toNat
       else if w.src == 0 then
         return .callSyscall w.imm
-      else if permissiveV3Call then
+      else if $permissiveV3Call then
         return .callImm numInsns
       else
-        throw (.invalidOpcode pc opc)
+        throw (.invalidOpcode $pc opc)
     else
       -- V0..V2: `src = 0` is syscall hash (or relocated internal call handled at ELF load).
       if w.src == 1 then
-        let tgt : Int := (pc : Int) + 1 + immS.toInt
-        if tgt < 0 || tgt ≥ numInsns then throw (.callOutOfBounds pc tgt)
+        let tgt : Int := ($pc : Int) + 1 + immS.toInt
+        if tgt < 0 || tgt ≥ numInsns then throw (.callOutOfBounds $pc tgt)
         return .callImm tgt.toNat
       else
         return .callSyscall w.imm
@@ -442,12 +498,33 @@ def decodeAtWithMode (ver : Version) (text : ByteArray) (pc : Nat)
     -- Agave `check_callx_register`: the FULL register index (`imm` for v0/v1) must lie in `0..9`;
     -- out-of-range `imm` maps to `0xFF` so `checkInsnStatic` rejects it (never truncated).
     let r : Reg :=
-      if ver.callxUsesDst then w.dst
-      else if ver.callxUsesSrc then w.src
+      if ($ver).callxUsesDst then w.dst
+      else if ($ver).callxUsesSrc then w.src
       else if w.imm < 16 then w.imm.toUInt8 else 0xFF
     return .callReg r
   | 0x95 => return .exit
-  | _ => throw (.invalidOpcode pc opc)
+  | _ => throw (.invalidOpcode $pc opc) : Except VerifyError Insn))
+
+/-- Decode a single sBPF instruction at `pc` (consuming 1 or 2 raw 8-byte slots),
+    enforcing all Agave 4.x / `solana-sbpf` 0.26.0 version gating rules.
+    When `permissiveV3Call = true` (used by `verifyProgramWithConfig`), sBPF v3 `CALL_IMM`
+    (`0x85`) with `src > 1` (checked `≤ 10` by `checkRegistersRaw`) or out-of-bounds `src = 1`
+    target is decoded as `.callImm numInsns` so runtime `stepInsn` halts with
+    `UnsupportedInstruction` (matching `solana-sbpf` verifier vs runtime semantics). -/
+def decodeAtWithMode (ver : Version) (text : ByteArray) (pc : Nat)
+    (permissiveV3Call : Bool := false) : Except VerifyError Insn :=
+  decodeSlots readRawWord ver text pc permissiveV3Call
+
+@[inline] def decodeSlotsFast (ver : Version) (text : ByteArray) (pc : Nat)
+    (perm : Bool) : Except VerifyError Insn :=
+  decodeSlots readRawWordFast ver text pc perm
+
+theorem decodeSlotsFast_eq : @decodeAtWithMode = decodeSlotsFast := by
+  funext ver text pc perm
+  unfold decodeAtWithMode decodeSlotsFast
+  rw [readRawWord_eq_fast]
+
+#trjitt_verify_axioms decodeSlotsFast_eq
 
 /-- Strict instruction decoder (`permissiveV3Call = false`). -/
 def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError Insn :=
@@ -535,7 +612,7 @@ def checkInsnStatic (ver : Version) (pc numInsns : Nat) (insn : Insn) : Except V
 /-- Agave `solana-sbpf` `check_registers`, applied to the raw first slot of EVERY instruction
 (including jumps, calls and `exit`): `src ≤ 10`; `dst ≤ 9`, or `dst = 10` only as the base of a
 `ST`/`STX` store or as the `add64 r10, imm` dynamic stack-frame bump (`v1`/`v2`). -/
-def checkRegistersRaw (ver : Version) (pc : Nat) (w : RawWord) (insn : Insn) :
+@[inline] def checkRegistersRaw (ver : Version) (pc : Nat) (w : RawWord) (insn : Insn) :
     Except VerifyError Unit := do
   if w.src > 10 then throw (.invalidRegister pc w.src)
   let isStore : Bool := match insn with

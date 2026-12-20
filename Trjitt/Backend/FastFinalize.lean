@@ -299,24 +299,115 @@ private theorem remapTarget_eq (ck : Checkpoints) :
     simp
   · rfl
 
+/-- Keep the fixup accumulators as separate loop arguments. The equality
+    below lets the reference range traversals stay in the layout proofs. -/
+@[inline] private def scanStep (cb : CodeBuf) (targetOffs : Array UInt32)
+    (i : Nat) (s : Array Bool × Checkpoints × Nat) : Id (ForInStep (Array Bool × Checkpoints × Nat)) :=
+  let (patchOff, tgtId, kind) := cb.fixupAt i
+  if kind == fixupKindJmpRelax || kind == fixupKindJccRelax then
+    let tgtOff : Int :=
+      if tgtId.toNat < targetOffs.size then (targetOffs[tgtId.toNat]!.toNat : Int) else 0
+    let delta : Int := tgtOff - ((patchOff.toNat + 4 : Nat) : Int)
+    if -128 ≤ delta && delta ≤ 127 then
+      let saved := s.2.2 + if kind == fixupKindJmpRelax then 3 else 4
+      .yield (s.1.set! i true, s.2.1.push (patchOff + 4, saved.toUInt32), saved)
+    else .yield s
+  else .yield s
+
+private def scanFixups (cb : CodeBuf) (targetOffs : Array UInt32)
+    (n : Nat) (init : Array Bool × Checkpoints × Nat) :=
+  forIn [:n] init fun i s => scanStep cb targetOffs i s
+
+private def scanLoop (cb : CodeBuf) (targetOffs : Array UInt32) :
+    Nat → Nat → Array Bool → Checkpoints → Nat → Array Bool × Checkpoints × Nat
+  | 0, _, flags, ck, saved => (flags, ck, saved)
+  | k + 1, i, flags, ck, saved =>
+    match scanStep cb targetOffs i (flags, ck, saved) with
+    | .done s => s
+    | .yield s => scanLoop cb targetOffs k (i + 1) s.1 s.2.1 s.2.2
+
+@[inline] private def scanFast (cb : CodeBuf) (targetOffs : Array UInt32)
+    (n : Nat) (init : Array Bool × Checkpoints × Nat) :=
+  scanLoop cb targetOffs n 0 init.1 init.2.1 init.2.2
+
+@[csimp] private theorem scanFixups_eq : scanFixups = scanFast := by
+  funext cb targetOffs n init
+  unfold scanFixups scanFast
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  simp only [Std.Legacy.Range.size, Nat.add_one_sub_one, Nat.sub_zero, Nat.div_one]
+  suffices ∀ i s, forIn (List.range' i n 1) s (scanStep cb targetOffs) = scanLoop cb targetOffs n i s.1 s.2.1 s.2.2 from this 0 init
+  intro i s
+  induction n generalizing i s with
+  | zero => rfl
+  | succ n ih =>
+    simp only [List.range'_succ, List.forIn_cons, scanLoop, Bind.bind, Id.run]
+    cases scanStep cb targetOffs i s <;> first | rfl | apply ih
+
 private def shrinkInfo (cb : CodeBuf) (targetOffs : Array UInt32) : Array Bool × Checkpoints :=
   let nFix := cb.fixupCount
-  Id.run do
-    let mut flags := Array.replicate nFix false
-    let mut ckpts : Array (UInt32 × UInt32) := Array.emptyWithCapacity (nFix / 2 + 1)
-    let mut saved : Nat := 0
-    for i in [:nFix] do
-      let (patchOff, tgtId, kind) := cb.fixupAt i
-      if kind == fixupKindJmpRelax || kind == fixupKindJccRelax then
-        let tgtOff : Int :=
-          if tgtId.toNat < targetOffs.size then (targetOffs[tgtId.toNat]!.toNat : Int) else 0
-        let delta : Int := tgtOff - ((patchOff.toNat + 4 : Nat) : Int)
-        if -128 ≤ delta && delta ≤ 127 then
-          flags := flags.set! i true
-          let s := if kind == fixupKindJmpRelax then 3 else 4
-          saved := saved + s
-          ckpts := ckpts.push (patchOff + 4, saved.toUInt32)
-    return (flags, ckpts)
+  let s := scanFixups cb targetOffs nFix (Array.replicate nFix false, Array.emptyWithCapacity (nFix / 2 + 1), 0)
+  (s.1, s.2.1)
+
+@[inline] private def streamStep (cb : CodeBuf) (shrinkFlags : Array Bool) (newTargets : Array UInt32) (newPcTableOff : Int)
+    (i : Nat) (s : ByteArray × Nat) : Id (ForInStep (ByteArray × Nat)) :=
+  let out := s.1
+  let cursor := s.2
+  let (patchOffU, tgtId, kind) := cb.fixupAt i
+  let patchOff := patchOffU.toNat
+  let tgtNew : Int :=
+    if tgtId.toNat < newTargets.size then (newTargets[tgtId.toNat]!.toNat : Int) else 0
+  if shrinkFlags[i]! then
+    if kind == fixupKindJmpRelax then
+      let opcOff := patchOff - 1
+      let out := appendByteSlice out cb.bytes cursor opcOff
+      let rel8Off : Int := tgtNew - ((out.size + 2 : Nat) : Int)
+      .yield (CodeBuf.pushPair out 0xEB (Int8.ofInt rel8Off).toUInt8, patchOff + 4)
+    else
+      let opcOff := patchOff - 2
+      let out := appendByteSlice out cb.bytes cursor opcOff
+      let ccByte := cb.bytes.get! (patchOff - 1) - 0x10
+      let rel8Off : Int := tgtNew - ((out.size + 2 : Nat) : Int)
+      .yield (CodeBuf.pushPair out ccByte (Int8.ofInt rel8Off).toUInt8, patchOff + 4)
+  else
+    let out := appendByteSlice out cb.bytes cursor patchOff
+    let disp : Int32 :=
+      if kind == fixupKindPcTableEntry then
+        Int32.ofInt (tgtNew - newPcTableOff)
+      else
+        Int32.ofInt (tgtNew - ((out.size + 4 : Nat) : Int))
+    .yield (CodeBuf.pushWord out disp.toUInt32, patchOff + 4)
+
+private def streamFixups (cb : CodeBuf) (shrinkFlags : Array Bool) (newTargets : Array UInt32) (newPcTableOff : Int)
+    (n : Nat) (init : ByteArray × Nat) :=
+  forIn [:n] init (streamStep cb shrinkFlags newTargets newPcTableOff)
+
+private def streamLoop (cb : CodeBuf) (shrinkFlags : Array Bool) (newTargets : Array UInt32) (newPcTableOff : Int) :
+    Nat → Nat → ByteArray → Nat → ByteArray × Nat
+  | 0, _, out, cursor => (out, cursor)
+  | k + 1, i, out, cursor =>
+    match streamStep cb shrinkFlags newTargets newPcTableOff i (out, cursor) with
+    | .done s => s
+    | .yield s => streamLoop cb shrinkFlags newTargets newPcTableOff k (i + 1) s.1 s.2
+
+@[inline] private def streamFast (cb : CodeBuf) (shrinkFlags : Array Bool) (newTargets : Array UInt32) (newPcTableOff : Int)
+    (n : Nat) (init : ByteArray × Nat) :=
+  streamLoop cb shrinkFlags newTargets newPcTableOff n 0 init.1 init.2
+
+@[csimp] private theorem streamFixups_eq : streamFixups = streamFast := by
+  funext cb shrinkFlags newTargets newPcTableOff n init
+  unfold streamFixups streamFast
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  simp only [Std.Legacy.Range.size, Nat.add_one_sub_one, Nat.sub_zero, Nat.div_one]
+  suffices ∀ i s, forIn (List.range' i n 1) s (streamStep cb shrinkFlags newTargets newPcTableOff) = streamLoop cb shrinkFlags newTargets newPcTableOff n i s.1 s.2 from this 0 init
+  intro i s
+  induction n generalizing i s with
+  | zero => rfl
+  | succ n ih =>
+    simp only [List.range'_succ, List.forIn_cons, streamLoop, Bind.bind, Id.run]
+    cases streamStep cb shrinkFlags newTargets newPcTableOff i s <;> first | rfl | apply ih
+
+#trjitt_verify_axioms scanFixups_eq
+#trjitt_verify_axioms streamFixups_eq
 
 /-- Stream the relaxed code once. Keep the remapped targets for artifact callers.
     Byte-only callers drop both tables without materializing a PC map. -/
@@ -331,44 +422,8 @@ private def relaxX64 (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId
     let newPcTableOff : Int :=
       if pcTableTargetId.toNat < newTargets.size then (newTargets[pcTableTargetId.toNat]!.toNat : Int) else 0
     let totalSaved := checkpoints[checkpoints.size - 1]!.2.toNat
-    let finalBytes := Id.run do
-      let mut out := ByteArray.emptyWithCapacity (cb.bytes.size - totalSaved)
-      let mut cursor : Nat := 0
-      for i in [:nFix] do
-        let (patchOffU, tgtId, kind) := cb.fixupAt i
-        let patchOff := patchOffU.toNat
-        let tgtNew : Int :=
-          if tgtId.toNat < newTargets.size then (newTargets[tgtId.toNat]!.toNat : Int) else 0
-        if shrinkFlags[i]! then
-          if kind == fixupKindJmpRelax then
-            let opcOff := patchOff - 1
-            out := appendByteSlice out cb.bytes cursor opcOff
-            let rel8Off : Int := tgtNew - ((out.size + 2 : Nat) : Int)
-            out := (out.push 0xEB).push (Int8.ofInt rel8Off).toUInt8
-            cursor := patchOff + 4
-          else
-            let opcOff := patchOff - 2
-            out := appendByteSlice out cb.bytes cursor opcOff
-            let ccByte := cb.bytes.get! (patchOff - 1) - 0x10
-            let rel8Off : Int := tgtNew - ((out.size + 2 : Nat) : Int)
-            out := (out.push ccByte).push (Int8.ofInt rel8Off).toUInt8
-            cursor := patchOff + 4
-        else
-          out := appendByteSlice out cb.bytes cursor patchOff
-          let disp : Int32 :=
-            if kind == fixupKindPcTableEntry then
-              Int32.ofInt (tgtNew - newPcTableOff)
-            else
-              Int32.ofInt (tgtNew - ((out.size + 4 : Nat) : Int))
-          let u := disp.toUInt32
-          out := out
-            |>.push u.toUInt8
-            |>.push (u >>> 8).toUInt8
-            |>.push (u >>> 16).toUInt8
-            |>.push (u >>> 24).toUInt8
-          cursor := patchOff + 4
-      out := appendByteSlice out cb.bytes cursor cb.bytes.size
-      return out
+    let result := streamFixups cb shrinkFlags newTargets newPcTableOff nFix (ByteArray.emptyWithCapacity (cb.bytes.size - totalSaved), 0)
+    let finalBytes := appendByteSlice result.1 cb.bytes result.2 cb.bytes.size
     (finalBytes, newTargets, checkpoints)
 
 /-- Standalone callers may supply an arbitrary PC map unrelated to the target table. -/
@@ -385,7 +440,7 @@ def finalizeX64CodeBufFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
   simp only [applyX64Rel32Fixups_eq_fast, remapTarget_eq]
   by_cases h : (shrinkInfo cb offs).2.isEmpty = true
   all_goals
-    dsimp only [shrinkInfo] at h ⊢
+    dsimp only [shrinkInfo, scanFixups, scanStep, Id.run, Bind.bind, Pure.pure] at h ⊢
     simp only [h, ↓reduceIte, Bool.false_eq_true] <;> rfl
 
 /-- For generated buffers the PC map is the slot prefix of the targets. -/

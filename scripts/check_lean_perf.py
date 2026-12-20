@@ -84,6 +84,31 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                 if "lean_alloc_closure(" in body:
                     errors.append(f"C-IR {rel}:{fname}: unexpected `lean_alloc_closure` inside hot inner loop")
 
+            # Audit the concrete workers. Generic walkers and match splitters
+            # still exist for other callers and legitimately apply functions.
+            if re.search(
+                r"_(?:FastFrontend_(?:decodeInto|verifyRawMarkLeadersLoopExact|partitionBlocksAndFlagsLoop)"
+                r"|FusedPipeline_walkForwardLoop|FastFinalize_(?:scanLoop|streamLoop)"
+                r"|ElfReloc_(?:runtimeCallEncoding_go|loadRelocatedElf_relocate(?:Sections|Segments)))"
+                r"(?:___redArg)?$", fname
+            ):
+                for call in ("lean_apply_", "lean_alloc_closure(", "_Sbpf_readRawWord(",
+                             "_Sbpf_decodeAtWithMode("):
+                    if call in body:
+                        errors.append(f"C-IR {rel}:{fname}: unexpected {call} in specialized loop")
+            # Only the two unsuccessful exits (fuel exhausted or past the
+            # end) may box the copy table here. Successful exits pack it in
+            # forwardExit. Inlining that helper boxes nextS on every slot.
+            if fname.endswith("_FusedPipeline_walkForwardLoop___redArg"):
+                if body.count("lean_box_uint64(") > 2:
+                    errors.append(f"C-IR {rel}:{fname}: boxed forward-pass state")
+            # The cursor and output buffer form one result pair at loop exit.
+            if fname.endswith("_FastFinalize_streamLoop"):
+                if body.count("lean_alloc_ctor(") > 1 or "lean_byte_array_push(" in body:
+                    errors.append(f"C-IR {rel}:{fname}: boxed fixup step or byte-wise displacement")
+            if fname.endswith("_ElfReloc_runtimeCallEncoding_go") and "lean_alloc_ctor(" in body:
+                errors.append(f"C-IR {rel}:{fname}: boxed runtime call scan")
+
             # The two edge cases used to materialize a predecessor triple
             # before testing for duplicates. Only the three products packing
             # the four final results may remain at the end of this scan.

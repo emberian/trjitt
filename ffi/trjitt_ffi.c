@@ -2173,6 +2173,42 @@ LEAN_EXPORT lean_obj_res trjitt_ba_push_fixup(
     return lean_byte_array_push(ba, kind);
 }
 
+/* The shared or growing case uses Lean's own copy and growth policy. */
+static inline lean_obj_res trjitt_append_bytes(lean_obj_arg ba, const uint8_t *src, size_t len) {
+    size_t n = lean_sarray_size(ba);
+    if (lean_is_exclusive(ba) && lean_sarray_capacity(ba) - n >= len) {
+        memcpy(lean_sarray_cptr(ba) + n, src, len);
+        lean_sarray_set_size(ba, n + len);
+        return ba;
+    }
+    for (size_t i = 0; i < len; ++i) ba = lean_byte_array_push(ba, src[i]);
+    return ba;
+}
+
+LEAN_EXPORT lean_obj_res trjitt_ba_push_pair(lean_obj_arg ba, uint8_t a, uint8_t b) {
+    const uint8_t bytes[] = {a, b};
+    return trjitt_append_bytes(ba, bytes, sizeof bytes);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_ba_push_triple(lean_obj_arg ba, uint8_t a, uint8_t b, uint8_t c) {
+    const uint8_t bytes[] = {a, b, c};
+    return trjitt_append_bytes(ba, bytes, sizeof bytes);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_ba_push_u32_le(lean_obj_arg ba, uint32_t v) {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return trjitt_append_bytes(ba, (const uint8_t *)&v, sizeof v);
+}
+
+LEAN_EXPORT lean_obj_res trjitt_ba_push_u64_le(lean_obj_arg ba, uint64_t v) {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return trjitt_append_bytes(ba, (const uint8_t *)&v, sizeof v);
+}
+
 LEAN_EXPORT uint16_t trjitt_ba_read_u16_le(b_lean_obj_arg ba, b_lean_obj_arg off_obj) {
     if (LEAN_UNLIKELY(!lean_is_scalar(off_obj))) return 0U;
     size_t off = lean_unbox(off_obj);

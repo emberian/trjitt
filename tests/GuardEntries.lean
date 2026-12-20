@@ -23,6 +23,14 @@ private def checkDiamond (kind : MacroKind) (body : Array UInt8) : IO Unit := do
     let .coldMidBlock .. := pl.callxTable[3+i]! | throw <| IO.userError "warm macro interior"
 
 private def checkShapes : IO Unit := do
+  -- LDDW r7, textVaddr+8 followed by callx r7. The value names an
+  -- invalid target. It must not split the instruction loading it.
+  let (_, wide) ← compileText (ByteArray.mk #[
+    0x18,7,0,0,8,0,0,0, 0,0,0,0,1,0,0,0,
+    0x8d,7,0,0,0,0,0,0, 0x07,0,0,0,1,0,0,0, 0x95,0,0,0,0,0,0,0])
+  unless wide.blocks[0]!.endPc == 2 && wide.blocks[0]!.blockMaxCu == 1 &&
+      wide.callxTable[1]! == .invalidTarget do
+    throw <| IO.userError "LDDW continuation became a separate block"
   let g : WindowGuardPlan := ⟨0,false,1,0,8,false,0⟩
   let x := X64EmitOps.emitX64DeadSiblingGuard {} g X64EmitOps.frameOffRoWinTbl 0
   let a := Arm64Emit.emitArm64IndexedWinGuard {} g Arm64Emit.arm64RoWinTblOff 0

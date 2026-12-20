@@ -123,6 +123,14 @@ private def agrees (p : PackedIrProg) (pc : Nat) : Bool :=
     | .ok i => decide (p.getSlot pc = IrOpView.ofInsn i)
     | .error _ => false
 
+/-- A constant can point into the continuation word of an LDDW. Such
+    indirect targets are invalid. Making them leaders would split the
+    wide instruction and debit its continuation on normal fallthrough. -/
+@[inline] private def markCandidate (p : PackedIrProg) (bs : BitSet) (tgt : Nat) : BitSet :=
+  let off := 16 * tgt
+  if tgt < p.numSlots && off + 16 ≤ p.slots.size && p.slots.get! off != 0
+  then bs.set tgt else bs
+
 /-- Check the packed source before changing any landing policy. Keep native
     rejoin points at calls, continuations, loop headers and long jumps.
     Retaining call sites also keeps the block-local call flag scan complete. -/
@@ -138,7 +146,7 @@ private def scan (p : PackedIrProg) : Nat → Nat → BitSet → Option BitSet
           let tv := p.cfg.textVaddr
           if imm ≥ tv && ((imm - tv) &&& 7) == 0 then
             let tgt := ((imm - tv) / 8).toNat
-            if tgt < p.numSlots then bs.set tgt else bs
+            markCandidate p bs tgt
           else bs
         | .ja off | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off
         | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
@@ -736,7 +744,7 @@ private def scanFast (p : PackedIrProg) : Nat → Nat → BitSet → Option BitS
               let tv := p.cfg.textVaddr
               if slotHi ≥ tv && ((slotHi - tv) &&& 7) == 0 then
                 let tgt := ((slotHi - tv) / 8).toNat
-                if tgt < p.numSlots then bs.set tgt else bs
+                markCandidate p bs tgt
               else bs
             | 10 | 11 | 12 | 13 | 14 =>
               let off := Int16.ofUInt16 (IrOpView.half2 slotLo)

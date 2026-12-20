@@ -1847,7 +1847,7 @@ theorem MachPlanTargetSimSpec.whole_run_exact {MState : Type} {M : HostMachine M
 theorem verifiedTarget_whole_run {Arch MState : Type}
     [inst : VerifiedTarget Arch MState packedIrSemantics]
     (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
-    (hir : PackedIrWf ir) (hplan : MachPlanWf ir plan) (hsys : SyscallPcWf sys)
+    (hir : PackedIrWf ir) (hplan : CanonicalPlanWf packedIrSemantics ir plan) (hsys : SyscallPcWf sys)
     (fuel : Nat) (vm : VmState) (ms : MState) {code : ExitCode} {vmFinal : VmState}
     (hentry : (inst.compile_sim arch ir plan sys hir hplan hsys).entryRel { vm := vm } ms)
     (hrun : packedIrSemantics.runFuel ir sys fuel vm = .halt code vmFinal) :

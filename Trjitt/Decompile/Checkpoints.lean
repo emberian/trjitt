@@ -49,8 +49,8 @@ def scan {elf : ByteArray} (c : Image elf) : Except String (Segment c.prog) := d
     throw "unexpected TLV component"
   return part.fn
 
-theorem scan_sound {elf : ByteArray} (c : Image elf) {fn : Segment c.prog}
-    (_h : scan c = .ok fn) (sys : SyscallHandler) (fuel : Nat) (s : VmState) :
+theorem scan_sound {elf : ByteArray} (c : Image elf) (fn : Segment c.prog)
+    (sys : SyscallHandler) (fuel : Nat) (s : VmState) :
     (fn.run sys (fun _ => false) fuel s).resume c.prog sys = runFuel c.prog sys fuel s :=
   fn.sound ..
 

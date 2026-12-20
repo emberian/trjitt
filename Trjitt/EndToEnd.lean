@@ -14,6 +14,7 @@ import Trjitt.Backend.MachPlan
 import Trjitt.Backend.ReachProofs
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.Arm64VerifiedTarget
+import Trjitt.Backend.Arm64WholeSim
 import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.Backend.ColdStepperProofs
 import Trjitt.Backend.RelaxationProofs
@@ -143,7 +144,7 @@ theorem vprog_compile_verifiedTarget_e2e_sound_with_pass
       have h1 : irOpt.numSlots = ir0.numSlots := hoptNum ir0
       have h2 : ir0.numSlots = vprog.numSlots := rfl
       omega
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan sys hwfOpt hplanWf hsys
     spec.entryRel { vm := vm0 } ms0 →
     (∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -204,7 +205,7 @@ theorem vprog_compile_verifiedTarget_e2e_ok_with_pass
       have h1 : irOpt.numSlots = ir0.numSlots := hoptNum ir0
       have h2 : ir0.numSlots = vprog.numSlots := rfl
       omega
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan sys hwfOpt hplanWf hsys
     spec.entryRel { vm := vm0 } ms0 →
     ∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -249,7 +250,7 @@ theorem sbpf_compile_verifiedTarget_e2e_sound_with_pass
       have h2 : ir0.numSlots = prog.numSlots := rfl
       have h3 : prog.numSlots = text.size / 8 := verifyProgram_numSlots_eq ver text entryPc prog hver
       omega
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan sys hwfOpt hplanWf hsys
     spec.entryRel { vm := vm0 } ms0 →
     (∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -309,7 +310,7 @@ theorem sbpf_compile_verifiedTarget_e2e_ok_with_pass
       have h2 : ir0.numSlots = prog.numSlots := rfl
       have h3 : prog.numSlots = text.size / 8 := verifyProgram_numSlots_eq ver text entryPc prog hver
       omega
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan sys hwfOpt hplanWf hsys
     spec.entryRel { vm := vm0 } ms0 →
     ∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -349,7 +350,7 @@ theorem sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
       have h2 : ir0.numSlots = prog.numSlots := rfl
       have h3 : prog.numSlots = text.size / 8 := verifyProgramWithConfig_numSlots_eq ver text entryPc cfg prog hver
       omega
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan sys hwfOpt hplanWf hsys
     spec.entryRel { vm := vm0 } ms0 →
     (∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -409,7 +410,7 @@ theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
       have h2 : ir0.numSlots = prog.numSlots := rfl
       have h3 : prog.numSlots = text.size / 8 := verifyProgram_numSlots_eq ver text entryPc prog hver
       omega
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan (solanaBuiltinSyscallHandler c) hwfOpt hplanWf
       (solanaBuiltinSyscallHandler_pcWf c)
     spec.entryRel { vm := vm0 } ms0 →
@@ -1148,7 +1149,7 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
     let hprops := compileLcnfToSbpf_ir_props f sbpfProg hcomp
     let hwfOpt : PackedIrWf irOpt := opt.wf ir0 hprops.1
     let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
     ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
@@ -1215,7 +1216,7 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
     let hprops := compileLcnfToSbpf_ir_props f sbpfProg hcomp
     let hwfOpt : PackedIrWf irOpt := opt.wf ir0 hprops.1
     let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
     ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
@@ -1280,7 +1281,7 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
     let hprops := compileLcnfToSbpf_ir_props f sbpfProg hcomp
     let hwfOpt : PackedIrWf irOpt := opt.wf ir0 hprops.1
     let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
     ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
@@ -1350,7 +1351,7 @@ theorem cic_fun_compile_verifiedTarget_e2e_sound_with_pass
     let hprops := compileLcnfToSbpf_ir_props f sbpfProg hcomp
     let hwfOpt : PackedIrWf irOpt := opt.wf ir0 hprops.1
     let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
-    let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+    let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
     ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
@@ -1442,7 +1443,7 @@ theorem nonvacuity_sbpf_e2e_witness
         show prog.numSlots < 2 ^ 32
         rw [verifyProgram_numSlots_eq .v3 nonVacSbpfV3Text 0 prog hver]
         decide
-      let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+      let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
       ∀ ms0 : MState, spec.entryRel { vm := nonVacSbpfVm0 } ms0 →
         ∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -1512,7 +1513,7 @@ theorem nonvacuity_lcnf_e2e_witness
       let hprops := compileLcnfToSbpf_ir_props nonVacLcnfAdd7Fun sbpfProg hcomp
       let hwfOpt : PackedIrWf irOpt := opt.wf ir0 hprops.1
       let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
-      let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+      let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
       ∃ steps : Nat, steps ≤ 16 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
         steps ≤ sbpfFuel →
@@ -1569,7 +1570,7 @@ theorem nonvacuity_cic_vault_e2e_witness
       let hprops := compileLcnfToSbpf_ir_props cicVaultDepositFun sbpfProg hcomp
       let hwfOpt : PackedIrWf irOpt := opt.wf ir0 hprops.1
       let hnumOpt : irOpt.numSlots < 2 ^ 32 := by rw [hoptNum ir0]; exact hprops.2.1
-      let hplanWf : MachPlanWf irOpt plan := buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt
+      let hplanWf : CanonicalPlanWf packedSemantics irOpt plan := buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler hwfOpt hplanWf defaultSyscallHandler_pcWf
       ∃ steps : Nat, steps ≤ 64 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
         steps ≤ sbpfFuel →
@@ -1651,7 +1652,7 @@ theorem cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound
       let irOpt := preset.pass.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       bytes = CAbiExports.compilePackedForArchWithPreset preset archId irOpt plan ∧
-      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1664,9 +1665,14 @@ theorem cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound
               spec.haltRel ec vmOpt ms' ∧
               VmExitObsEq ec vmOpt vmSbpf) ∨
           (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) := by
-  obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, _⟩ :=
+  obtain ⟨prog, hp, hwfOpt, _, hbytes, _⟩ :=
     CAbiExports.verifyAndCompilePackedWithPreset_ok_preserves_sbpf preset ver cfg code entryPc archId bytes hslots hOk
-  refine ⟨prog, hp, hbytes, hwfOpt, hplanWf, ?_⟩
+  have hnumOpt : (preset.pass.run (liftVerifiedProgramWithRaw prog code)).numSlots < 2 ^ 32 := by
+    rw [preset.numSlots_eq]
+    change prog.numSlots < 2 ^ 32
+    rw [CAbiExports.verifyProgramWithConfig_numSlots_eq ver code entryPc cfg prog hp]
+    omega
+  refine ⟨prog, hp, hbytes, hwfOpt, buildMachPlan_canonicalWf _ hwfOpt hnumOpt, ?_⟩
   intro sys hsys fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
   exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     preset.pass preset.numSlots_eq arch
@@ -1689,7 +1695,7 @@ theorem cabi_verifyAndCompilePackedQuick_verifiedTarget_e2e_sound
       let irOpt := CAbiExports.OptPreset.quick.pass.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       bytes = (vt.compile arch irOpt plan).code ∧
-      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1720,7 +1726,7 @@ theorem cabi_verifyAndCompilePacked_verifiedTarget_e2e_sound
       let irOpt := CAbiExports.cabiOptPass.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       bytes = CAbiExports.compilePackedForArch archId irOpt plan ∧
-      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1751,7 +1757,7 @@ theorem cabi_compileCodeCAbi_verifiedTarget_e2e_sound
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       (CAbiExports.compileCodeCAbi code startPc sbpfVer archId).2 =
         CAbiExports.compilePackedForArch archId irOpt plan ∧
-      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1764,9 +1770,14 @@ theorem cabi_compileCodeCAbi_verifiedTarget_e2e_sound
               spec.haltRel ec vmOpt ms' ∧
               VmExitObsEq ec vmOpt vmSbpf) ∨
           (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) := by
-  obtain ⟨ver, prog, hv, hp, hwfOpt, hplanWf, hbytes, _⟩ :=
+  obtain ⟨ver, prog, hv, hp, hwfOpt, _, hbytes, _⟩ :=
     CAbiExports.compileCodeCAbi_ok_preserves_semantics code startPc sbpfVer archId hslots hOk
-  refine ⟨ver, prog, hv, hp, hbytes, hwfOpt, hplanWf, ?_⟩
+  have hnumOpt : (CAbiExports.cabiOptPass.run (liftVerifiedProgramWithRaw prog code)).numSlots < 2 ^ 32 := by
+    rw [CAbiExports.cabiOptPass_numSlots_eq]
+    change prog.numSlots < 2 ^ 32
+    rw [CAbiExports.verifyProgramWithConfig_numSlots_eq ver code startPc.toNat (AgaveConfig.forVersion ver) prog hp]
+    omega
+  refine ⟨ver, prog, hv, hp, hbytes, hwfOpt, buildMachPlan_canonicalWf _ hwfOpt hnumOpt, ?_⟩
   intro sys hsys fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
   exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     CAbiExports.cabiOptPass CAbiExports.cabiOptPass_numSlots_eq arch
@@ -1792,7 +1803,7 @@ theorem cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound
       (CAbiExports.compileCodeWithConfigCAbi code startPc sbpfVer archId
         textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).2 =
         CAbiExports.compilePackedForArch archId irOpt plan ∧
-      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1806,10 +1817,15 @@ theorem cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound
               VmExitObsEq ec vmOpt vmSbpf) ∨
           (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) := by
   intro cfg
-  obtain ⟨ver, prog, hv, hp, hwfOpt, hplanWf, hbytes, _⟩ :=
+  obtain ⟨ver, prog, hv, hp, hwfOpt, _, hbytes, _⟩ :=
     CAbiExports.compileCodeWithConfigCAbi_ok_preserves_semantics code startPc sbpfVer archId
       textVaddr maxCallDepth stackFrameSize enableStackFrameGaps hslots hOk
-  refine ⟨ver, prog, hv, hp, hbytes, hwfOpt, hplanWf, ?_⟩
+  have hnumOpt : (CAbiExports.cabiOptPass.run (liftVerifiedProgramWithRaw prog code)).numSlots < 2 ^ 32 := by
+    rw [CAbiExports.cabiOptPass_numSlots_eq]
+    change prog.numSlots < 2 ^ 32
+    rw [CAbiExports.verifyProgramWithConfig_numSlots_eq ver code startPc.toNat cfg prog hp]
+    omega
+  refine ⟨ver, prog, hv, hp, hbytes, hwfOpt, buildMachPlan_canonicalWf _ hwfOpt hnumOpt, ?_⟩
   intro sys hsys fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
   exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     CAbiExports.cabiOptPass CAbiExports.cabiOptPass_numSlots_eq arch
@@ -1838,7 +1854,7 @@ theorem cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
       (CAbiExports.compileCodeWithRegistriesCAbi code startPc sbpfVer archId
         textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).2 =
         CAbiExports.compilePackedForArch archId irOpt plan ∧
-      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1852,13 +1868,19 @@ theorem cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
               VmExitObsEq ec vmOpt vmSbpf) ∨
           (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) := by
   intro cfg
-  obtain ⟨ver, prog, hv, hp, hwfOpt, hplanWf, hbytes, _⟩ :=
+  obtain ⟨ver, prog, hv, hp, hwfOpt, _, hbytes, _⟩ :=
     CAbiExports.compileCodeWithRegistriesCAbi_ok_preserves_semantics code startPc sbpfVer archId
       textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs hslots hOk
   have hresSz : (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code).size / 8 + 1 < 2 ^ 32 := by
     rw [Trjitt.LegacyRegistry.resolveLegacyCalls_size]
     exact hslots
-  refine ⟨ver, prog, hv, hp, hbytes, hwfOpt, hplanWf, ?_⟩
+  have hnumOpt : (CAbiExports.cabiOptPass.run (liftVerifiedProgramWithRaw prog
+      (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code))).numSlots < 2 ^ 32 := by
+    rw [CAbiExports.cabiOptPass_numSlots_eq]
+    change prog.numSlots < 2 ^ 32
+    rw [CAbiExports.verifyProgramWithConfig_numSlots_eq ver _ startPc.toNat cfg prog hp]
+    omega
+  refine ⟨ver, prog, hv, hp, hbytes, hwfOpt, buildMachPlan_canonicalWf _ hwfOpt hnumOpt, ?_⟩
   intro sys hsys fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
   exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     CAbiExports.cabiOptPass CAbiExports.cabiOptPass_numSlots_eq arch
@@ -1883,7 +1905,7 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       (CAbiExports.compileElfCAbi elf archId).2.1 =
         CAbiExports.compilePackedForArch archId irOpt plan ∧
-      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : MachPlanWf irOpt plan),
+      ∃ (hwfOpt : PackedIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : SyscallPcWf sys)
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1896,9 +1918,15 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
               spec.haltRel ec vmOpt ms' ∧
               VmExitObsEq ec vmOpt vmSbpf) ∨
           (ec = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) := by
-  obtain ⟨rel, ver, prog, hrel, hv, hp, hwfOpt, hplanWf, hbytes, _⟩ :=
+  obtain ⟨rel, ver, prog, hrel, hv, hp, hwfOpt, _, hbytes, _⟩ :=
     CAbiExports.compileElfCAbi_ok_preserves_semantics elf archId hslots hOk
-  refine ⟨rel, ver, prog, hrel, hv, hp, hbytes, hwfOpt, hplanWf, ?_⟩
+  have hrelSz := hslots rel hrel
+  have hnumOpt : (CAbiExports.cabiOptPass.run (liftVerifiedProgramWithRaw prog rel.text)).numSlots < 2 ^ 32 := by
+    rw [CAbiExports.cabiOptPass_numSlots_eq]
+    change prog.numSlots < 2 ^ 32
+    rw [CAbiExports.verifyProgramWithConfig_numSlots_eq ver rel.text rel.entryPc { textVaddr := rel.textVaddr } prog hp]
+    omega
+  refine ⟨rel, ver, prog, hrel, hv, hp, hbytes, hwfOpt, buildMachPlan_canonicalWf _ hwfOpt hnumOpt, ?_⟩
   intro sys hsys fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
   exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     CAbiExports.cabiOptPass CAbiExports.cabiOptPass_numSlots_eq arch
@@ -2035,5 +2063,76 @@ theorem nonvacuity_mov_exit :
 #trjitt_verify_axioms nonvacuity_mov_exit
 
 end NativeMovExit
+
+section NativeArm64Cfg
+
+open Arm64MemCallProofs Arm64ProofBase Arm64WholeSim
+open Trjitt.Tactics.FrameSpec
+
+/-- **Universal `∀ (vprog : VerifiedProgram)` Multi-Block ARMv8-A `compileArm64` → `LNSym`
+    CFG End-to-End Correctness (`compileArm64_cfg_e2e_sound`):**
+    Zero `[VerifiedTarget]` typeclass binder: connects any verified sBPF program `vprog`
+    satisfying `LiftExact vprog` and any `Arm64CfgSim` over its optimized IR directly from
+    `Sbpf.runFuel` through `opt` + `buildMachPlan` (`CanonicalPlanWf`) + `Arm64Emit.compileArm64`
+    to `StepN arm64HostMachine` with `SupportedArm64Ir` and `VmExitObsEq`. -/
+theorem compileArm64_cfg_e2e_sound
+    (opt : VerifiedPackedPass packedSemantics.runFuel)
+    (hoptNum : ∀ p, (opt.run p).numSlots = p.numSlots)
+    (vprog : VerifiedProgram)
+    (hlift : LiftExact vprog)
+    (hentryLt : vprog.entryPc < vprog.numSlots)
+    (hlead : vprog.isLeader[vprog.entryPc]! = true)
+    (hnum : vprog.numSlots < 2 ^ 32)
+    (sys : SyscallHandler) (hsys : SyscallPcWf sys)
+    (sim : Arm64CfgSim (opt.run (liftVerifiedProgram vprog))
+      (buildMachPlan (opt.run (liftVerifiedProgram vprog))
+        (FastFrontend.buildBlockBoundsCfg (opt.run (liftVerifiedProgram vprog)))) sys)
+    (fuel : Nat) (vm0 : VmState) (ms0 : ArmState) {code : ExitCode} {vmSbpf : VmState}
+    (hregs : RegsWf vm0) (hpc0 : vm0.pc = vprog.entryPc) (hfr0 : vm0.frames = #[])
+    (hentry : sim.start { vm := vm0 } ms0)
+    (hsbpf : Sbpf.runFuel vprog sys fuel vm0 = .halt code vmSbpf) :
+    let irOpt := opt.run (liftVerifiedProgram vprog)
+    let plan := buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
+    SupportedArm64Ir irOpt = true ∧
+    CanonicalPlanWf packedSemantics irOpt plan ∧
+    CodeBuf.LoadedArm64 ms0 sim.codeBase (Arm64Emit.compileArm64 irOpt plan).code ∧
+    ((∃ k ms' vmOpt,
+        1 ≤ k ∧
+        StepN arm64HostMachine k ms0 ms' ∧
+        sim.stop code vmOpt ms' ∧
+        VmExitObsEq code vmOpt vmSbpf) ∨
+      (code = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0)) := by
+  let ir0 := liftVerifiedProgram vprog
+  let irOpt := opt.run ir0
+  let plan := buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
+  have hwf0 : PackedIrWf ir0 := liftVerifiedProgram_wf_of_bounds vprog hentryLt hlead
+  have hwfOpt : PackedIrWf irOpt := opt.wf ir0 hwf0
+  have hnumOpt : irOpt.numSlots < 2 ^ 32 := by
+    rw [hoptNum ir0]; exact hnum
+  have hcanon : CanonicalPlanWf packedSemantics irOpt plan :=
+    buildMachPlan_canonicalWf irOpt hwfOpt hnumOpt
+  have hloaded : CodeBuf.LoadedArm64 ms0 sim.codeBase (Arm64Emit.compileArm64 irOpt plan).code :=
+    sim.loaded { vm := vm0 } ms0 hentry
+  have hrun0 : packedSemantics.runFuel ir0 sys fuel vm0 = .halt code vmSbpf := by
+    exact (runPackedIrFuel_lift_eq_sbpf vprog hlift sys fuel vm0).trans hsbpf
+  have hentryIr0 : EntryState ir0 vm0 := ⟨hregs, hpc0, hfr0⟩
+  have hobs : OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel vm0) (.halt code vmSbpf) := by
+    rw [← hrun0]; exact opt.sound ir0 sys hsys fuel vm0 hentryIr0
+  refine ⟨sim.supported, hcanon, hloaded, ?_⟩
+  cases hoptRun : packedSemantics.runFuel irOpt sys fuel vm0 with
+  | cont _ =>
+    rw [hoptRun] at hobs; exact False.elim hobs
+  | halt codeOpt vmOpt =>
+    rw [hoptRun] at hobs
+    rcases hobs with ⟨hcode, hpc, hcu, hfr, hmem, hr0⟩
+    subst hcode
+    rcases sim.toMachPlan.whole_run fuel vm0 ms0 hentry hoptRun with
+      ⟨k, ms', hk, hsteps, hhalt⟩ | ⟨hco, hncu⟩
+    · exact Or.inl ⟨k, ms', vmOpt, hk, hsteps, hhalt, ⟨hpc, hcu, hfr, hmem, hr0⟩⟩
+    · exact Or.inr ⟨hco, by rw [← hcu]; exact hncu⟩
+
+#trjitt_verify_axioms compileArm64_cfg_e2e_sound
+
+end NativeArm64Cfg
 
 end Trjitt.EndToEnd

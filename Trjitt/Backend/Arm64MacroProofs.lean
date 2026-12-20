@@ -1215,7 +1215,7 @@ theorem emitMacroToBuf_constUdiv64_spec (base : BitVec 64) (finalBuf : ByteArray
     have hrun := (runSteps_ext_eq_run_arm64_linear (wordAddr base wOff) _ hlin _ (Nat.le_refl _) s herr hpc hprog).1
     have hsnd := emitConstUdiv64_arm64_sound (gprOf r0) xTmp1 xTmp2
       (UInt64.ofBitVec (r (.GPR (gprOf r0)) s)) d plan hval
-      hrd31 (by decide) (by decide) hrd1 hrd2 (by decide) s (wordAddr base wOff) herr hpc ha_eq hprog
+      hrd31 (by decide) (by decide) hrd1 hrd2 s (wordAddr base wOff) herr hpc ha_eq hprog
     rw [hrun]
     refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_,
             fun reg h0 h1 h2 _ => hsnd.2.2.2.1 reg h0 h1 h2, hsnd.2.2.2.2.2⟩
@@ -1265,7 +1265,7 @@ theorem emitMacroToBuf_constUdiv64_spec (base : BitVec 64) (finalBuf : ByteArray
     have hrun := (runSteps_ext_eq_run_arm64_linear (wordAddr base wOff) _ hlin _ (Nat.le_refl _) s herr hpc hprog).1
     have hsnd := emitConstUmod64_arm64_sound (gprOf r0) xTmp1 xTmp2 xTmp3
       (UInt64.ofBitVec (r (.GPR (gprOf r0)) s)) d plan hval
-      hrd31 (by decide) (by decide) (by decide) hrd1 hrd2 hrd3 (by decide) (by decide) (by decide)
+      hrd31 (by decide) (by decide) (by decide) hrd1 hrd2 hrd3 (by decide) (by decide)
       s (wordAddr base wOff) herr hpc ha_eq hprog
     rw [hrun]
     refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_, hsnd.2.2.2.1, hsnd.2.2.2.2.2⟩
@@ -1326,7 +1326,7 @@ theorem emitMacroToBuf_constUdiv32_spec (base : BitVec 64) (finalBuf : ByteArray
     have hrun := (runSteps_ext_eq_run_arm64_linear (wordAddr base wOff) _ hlin _ (Nat.le_refl _) s herr hpc hprog).1
     have hsnd := emitConstUdiv32_arm64_sound (gprOf r0) xTmp1 xTmp2
       (UInt64.ofBitVec (r (.GPR (gprOf r0)) s)) arg1 plan hval
-      hrd31 (by decide) (by decide) hrd1 hrd2 (by decide) s (wordAddr base wOff) herr hpc ha_eq hprog
+      hrd31 (by decide) (by decide) (by decide) s (wordAddr base wOff) herr hpc ha_eq hprog
     rw [hrun]
     refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_,
             fun reg h0 h1 h2 _ => hsnd.2.2.2.1 reg h0 h1 h2, hsnd.2.2.2.2.2⟩
@@ -1362,7 +1362,7 @@ theorem emitMacroToBuf_constUdiv32_spec (base : BitVec 64) (finalBuf : ByteArray
     have hrun := (runSteps_ext_eq_run_arm64_linear (wordAddr base wOff) _ hlin _ (Nat.le_refl _) s herr hpc hprog).1
     have hsnd := emitConstUmod32_arm64_sound (gprOf r0) xTmp1 xTmp2 xTmp3
       (UInt64.ofBitVec (r (.GPR (gprOf r0)) s)) arg1 plan hval
-      hrd31 (by decide) (by decide) (by decide) hrd1 hrd2 hrd3 (by decide) (by decide) (by decide)
+      hrd31 (by decide) (by decide) (by decide) hrd1 hrd2 hrd3 (by decide) (by decide)
       s (wordAddr base wOff) herr hpc ha_eq hprog
     rw [hrun]
     refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_, hsnd.2.2.2.1, hsnd.2.2.2.2.2⟩

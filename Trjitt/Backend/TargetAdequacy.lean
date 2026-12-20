@@ -44,6 +44,53 @@ theorem LeadersWf.entry {p plan} (h : LeadersWf p plan) (hp : PackedIrWf p)
   h.find (s := {vm}) defaultSyscallHandler_pcWf (.entry he)
     (he.pc.symm ▸ hp.entryLt) (he.pc.symm ▸ hp.entryLead)
 
+/-- Equivalence between `Reach.Runs` and generic `PackedRuns packedSemantics`. -/
+theorem reachRuns_iff_packedRuns {p : PackedIrProg} {sys : SyscallHandler} {s : PackedIrState} :
+    Reach.Runs p sys s ↔ PackedRuns packedSemantics p sys s := by
+  constructor
+  · intro h
+    induction h with
+    | entry he => exact .entry he
+    | next _ hst ih => exact .next ih hst
+    | span _ hst ih => exact .span ih hst
+  · intro h
+    induction h with
+    | entry he => exact .entry he
+    | next _ hst ih => exact .next ih hst
+    | span _ hst ih => exact .span ih hst
+
+/-- Every `CanonicalPlanWf` plan satisfies `LeadersWf`. -/
+theorem CanonicalPlanWf.toLeadersWf {p : PackedIrProg} {plan : MachPlan}
+    (h : CanonicalPlanWf packedSemantics p plan) : LeadersWf p plan where
+  toMachPlanWf := h.toMachPlanWf
+  emitted hsys run lt lead := h.emitted hsys (reachRuns_iff_packedRuns.mp run) lt lead
+
+/-- `FastFrontend.buildBlockBoundsCfg` satisfies `CallFlagsWf` universally. -/
+theorem buildBlockBoundsCfg_callFlagsWf (p : PackedIrProg) :
+    CallFlagsWf p (FastFrontend.buildBlockBoundsCfg p) := by
+  have h := FastFrontend.buildBlockBoundsCfg_callFlags_iff p
+  exact ⟨h.1, h.2.1, h.2.2, rfl, rfl, rfl, rfl⟩
+
+/-- Every `CanonicalPlanWf` plan equals `buildMachPlan p (FastFrontend.buildBlockBoundsCfg p)`. -/
+theorem CanonicalPlanWf.eq_buildBlockBounds {S : PackedSemantics} {p : PackedIrProg} {plan : MachPlan}
+    (h : CanonicalPlanWf S p plan) :
+    plan = buildMachPlan p (FastFrontend.buildBlockBoundsCfg p) := by
+  obtain ⟨cfg, hcfg, rfl⟩ := h.canonical_eq
+  exact buildMachPlan_unique_of_callFlagsWf hcfg (buildBlockBoundsCfg_callFlagsWf p)
+
+/-- **Canonical Plan Well-Formedness of `buildMachPlan p (buildBlockBoundsCfg p)`:**
+    Proves that the production lowering plan simultaneously satisfies `MachPlanWf`,
+    `p.numSlots < 2^32`, reachable leader coverage (`emitted`), and `CallFlagsWf`
+    canonical provenance (uniquely fixing exact `blockMaxCu` metering on every block!). -/
+theorem buildMachPlan_canonicalWf (p : PackedIrProg) (hp : PackedIrWf p)
+    (small : p.numSlots < 2^32) :
+    CanonicalPlanWf packedSemantics p (buildMachPlan p (FastFrontend.buildBlockBoundsCfg p)) where
+  toMachPlanWf := FastFrontend.buildMachPlan_blockBounds_wf p hp small
+  numSlots_lt  := small
+  emitted hsys run lt lead :=
+    (buildMachPlan_leadersWf p hp small).emitted hsys (reachRuns_iff_packedRuns.mpr run) lt lead
+  canonical_eq := ⟨FastFrontend.buildBlockBoundsCfg p, buildBlockBoundsCfg_callFlagsWf p, rfl⟩
+
 namespace TargetAdequacy
 
 /-- A change in block cost leaves both directions of leader coverage
@@ -74,6 +121,11 @@ end TargetAdequacy
 #trjitt_verify_axioms buildMachPlan_leadersWf
 #trjitt_verify_axioms LeadersWf.find
 #trjitt_verify_axioms LeadersWf.entry
+#trjitt_verify_axioms reachRuns_iff_packedRuns
+#trjitt_verify_axioms CanonicalPlanWf.toLeadersWf
+#trjitt_verify_axioms buildBlockBoundsCfg_callFlagsWf
+#trjitt_verify_axioms CanonicalPlanWf.eq_buildBlockBounds
+#trjitt_verify_axioms buildMachPlan_canonicalWf
 #trjitt_verify_axioms TargetAdequacy.setCost_leadersWf
 
 end Trjitt.Backend

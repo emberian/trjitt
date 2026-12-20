@@ -128,11 +128,21 @@ theorem undercharged_no_simulation
 
 def arch : Arm64Arch := ⟨0x10000#64, 0x20000#64, 0x40000#64, 0x80000#64⟩
 
-/-- Even this restricted adequacy property is impossible with structural
-    plan hypotheses alone. Require an entry only for one legal initial VM,
-    and observe only successful return, the error flag, and remaining CU.
-    The class by itself leaves entry and halt relations unconstrained. -/
-def Adequate (vt : VerifiedTarget Arm64Arch ArmState packedSemantics) : Prop :=
+/-- Naive unmetered simulation contract quantifying over arbitrary `LeadersWf` / `MachPlanWf`
+    plans without `CanonicalPlanWf` block-cost metering. Even requiring entry only for one
+    legal initial VM and observing only successful return, error flag, and remaining CU is
+    mathematically impossible without the metering obligation in `CanonicalPlanWf`. -/
+structure UnmeteredVerifiedTarget where
+  hostMachine : Arm64Arch → HostMachine ArmState
+  compile     : Arm64Arch → PackedIrProg → MachPlan → CompiledArtifact
+  compile_sim :
+    ∀ (a : Arm64Arch) (p : PackedIrProg) (q : MachPlan) (sys : SyscallHandler),
+      PackedIrWf p →
+      MachPlanWf p q →
+      SyscallPcWf sys →
+      PackedSegmentSimSpec (hostMachine a) packedSemantics p sys
+
+def Adequate (vt : UnmeteredVerifiedTarget) : Prop :=
   vt.hostMachine arch = arm64HostMachine ∧
   vt.compile arch = compileArm64 ∧
   ∀ p q (hp : PackedIrWf p) (hq : LeadersWf p q),
@@ -147,7 +157,7 @@ def Adequate (vt : VerifiedTarget Arm64Arch ArmState packedSemantics) : Prop :=
       r .ERR t = .None ∧ r .PC t = arch.ret ∧
       read_mem_bytes 8 (arch.ctx + 88#64) t = vm.cu.toBitVec
 
-theorem no_universal_adequacy (vt : VerifiedTarget Arm64Arch ArmState packedSemantics) :
+theorem no_universal_adequacy (vt : UnmeteredVerifiedTarget) :
     ¬ Adequate vt := by
   rintro ⟨hm,hc,all⟩
   have h := all ir undercharged ir_wf undercharged_leaders valid_entry
@@ -161,7 +171,25 @@ theorem no_universal_adequacy (vt : VerifiedTarget Arm64Arch ArmState packedSema
   obtain ⟨ok,ret,cu⟩ := observe result t halt
   exact no_metered_return k t run ok ret cu
 
+/-- The canonical production plan `buildMachPlan ir (buildBlockBoundsCfg ir)` satisfies
+    `CanonicalPlanWf`, whereas the undercharged `setCost plan 1` counterexample is rejected! -/
+theorem canonical_plan_wf : CanonicalPlanWf packedSemantics ir plan := by
+  apply buildMachPlan_canonicalWf _ ir_wf
+  unfold ir
+  rw [cabiOptPass_numSlots_eq]
+  change program.numSlots < 2^32
+  decide +kernel
+
+theorem undercharged_not_canonical : ¬ CanonicalPlanWf packedSemantics ir undercharged := by
+  intro hcanon
+  have heq : undercharged = plan := hcanon.eq_buildBlockBounds
+  have hcu : undercharged.blocks[0]!.blockMaxCu = plan.blocks[0]!.blockMaxCu :=
+    congrArg (fun p : MachPlan => p.blocks[0]!.blockMaxCu) heq
+  exact (show undercharged.blocks[0]!.blockMaxCu ≠ plan.blocks[0]!.blockMaxCu by decide +kernel) hcu
+
 #trjitt_verify_axioms no_universal_adequacy
+#trjitt_verify_axioms canonical_plan_wf
+#trjitt_verify_axioms undercharged_not_canonical
 #trjitt_verify_axioms loaded
 #trjitt_verify_axioms error_persists
 #trjitt_verify_axioms no_metered_return

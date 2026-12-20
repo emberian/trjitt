@@ -2,7 +2,7 @@
 
 merry christmas to toly! the GPU backend in here is kickass, but I hit the AI usage wall before the readme could be updated and ... well ... you weren't a good enough boy to earn an *effortful* christmas present.
 
-# BEGIN AI SLOP: BEWARNED
+# BEGIN AI SLOP: BEWARNED: EVERYTHING IN THIS README IS STALE AS OF THE GPU WORK, BUT I'm OUT of AI CREDITS and there IS NO WAY I'M WRITING A README DURING MY VACATION. (maybe in a few weeks)
 
 > *Three tragedies plague "verified" JIT compilers:*
 > 1. **Per-program translation-validation crutches** (`validateProg prog = true → ...`) that pay a runtime checker tax on every compile, break on new CFG/IR shapes, and force certified builds to disable peephole and range-check optimizations;

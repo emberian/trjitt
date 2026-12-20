@@ -1,3 +1,4 @@
+import Trjitt.Backend.Reach
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
@@ -1131,15 +1132,14 @@ def matchConstUdiv32 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
 
 end StraightLineRules
 
-/-! ## 3. Diamond & 2-Output Macro Rules (7 `MacroKind`s, `!fl.hasCallReg`) -/
+/-! ## 3. Diamond & 2-Output Macro Rules (7 `MacroKind`s) -/
 
 section DiamondRules
 
-/-- Rule 4: `u128Add` (4-slot Form 1 & Form 2 128-bit unsigned addition; `!hasCallReg`). -/
+/-- Rule 4: `u128Add` (4-slot Form 1 & Form 2 128-bit unsigned addition). -/
 def matchU128Add (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hNoCR⟩ ← guardP (fl.hasCallReg = false)
   let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
   let ⟨op0, loDst, loSrc, ⟨h0⟩⟩ ← viewAlu64Reg (p1.getSlot pc)
   let ⟨hAdd0⟩ ← guardP (op0 = .add)
@@ -1158,7 +1158,7 @@ def matchU128Add (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       (fun rf => rf loDst + rf loSrc)
       (fun rf => rf hiDst + rf hiSrc + (if rf loDst + rf loSrc ≥ rf loSrc then 0 else 1))
       (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
-      hNoCR hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
+      hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
       (winSpecAt_diamond (fun j hj => by
         match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
       (fun {_ _ _} _ hPc htails => by
@@ -1205,7 +1205,7 @@ def matchU128Add (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       (fun rf => rf loDst + rf loSrc)
       (fun rf => rf hiDst + rf hiSrc + (if rf loDst + rf loSrc ≥ rf loSrc then 0 else 1))
       (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
-      hNoCR hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
+      hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
       (winSpecAt_diamond (fun j hj => by
         match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
       (fun {_ _ _} _ hPc htails => by
@@ -1237,11 +1237,10 @@ def matchU128Add (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
             by simp [rfSet, beq_false_of_ne hLoHi],
             by simp only [rfSet_self, rfSet_ne _ _ hLoHi.symm, rfSet_ne _ _ hLoHS.symm, sext_one]⟩)
 
-/-- Rule 5: `u128Sub` (4-slot Form 4 `isForm1=true` & Form 3 `isForm1=false` 128-bit unsigned subtraction; `!hasCallReg`). -/
+/-- Rule 5: `u128Sub` (4-slot Form 4 `isForm1=true` & Form 3 `isForm1=false` 128-bit unsigned subtraction). -/
 def matchU128Sub (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hNoCR⟩ ← guardP (fl.hasCallReg = false)
   let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 3 = true)
@@ -1257,7 +1256,7 @@ def matchU128Sub (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => rf loDst - rf loSrc)
         (fun rf => rf hiDst - rf hiSrc - (if decide (rf loDst ≥ rf loSrc) then 0 else 1))
         (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
-        hNoCR hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
+        hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by
           match j with
           | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl
@@ -1306,7 +1305,7 @@ def matchU128Sub (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => rf loDst - rf loSrc)
         (fun rf => rf hiDst - rf hiSrc - (if decide (rf loDst ≥ rf loSrc) then 0 else 1))
         (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
-        hNoCR hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
+        hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by
           match j with
           | 0 => rw [Nat.add_zero, h0]; rfl
@@ -1343,11 +1342,10 @@ def matchU128Sub (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
                    u64_sub_1_comm]⟩)
     | _, _, _ => none
 
-/-- Rule 6: `satSub64` (4-slot Forms 1, 2, 3 saturating subtraction; `!hasCallReg`). -/
+/-- Rule 6: `satSub64` (4-slot Forms 1, 2, 3 saturating subtraction). -/
 def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hNoCR⟩ ← guardP (fl.hasCallReg = false)
   let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
   let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
   let m1 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
@@ -1359,7 +1357,7 @@ def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf a ≥ rf b then 2 else 3)
         (fun rf k => if rf a ≥ rf b then pc + 3 else pc + k)
         (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by
           match j with
@@ -1396,7 +1394,7 @@ def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       some <| mkCertPureDiamond (.macroOp .satSub64 4 4 2 dst a b 0 0 0) 4 dst
         (fun rf => if rf a ≥ rf b then 4 else 2) (fun _ k => pc + k)
         (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by
           match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
@@ -1435,7 +1433,7 @@ def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       some <| mkCertPureDiamond (.macroOp .satSub64 4 3 4 dst a b 0 0 0) 4 dst
         (fun rf => if rf a ≥ rf b then 3 else 4) (fun _ k => pc + k)
         (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by
           match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rcases h3 with h | h <;> rw [h] <;> rfl | _ + 4 => omega))
@@ -1462,11 +1460,10 @@ def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
               by simpa [Nat.add_assoc] using symDone, by simp [rfSet]⟩)
     | _, _, _ => none
 
-/-- Rule 7: `uMin64` (4-slot diamond, 3-slot branch-over-mov, 2-slot in-place; `!hasCallReg`). -/
+/-- Rule 7: `uMin64` (4-slot diamond, 3-slot branch-over-mov, 2-slot in-place). -/
 def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hNoCR⟩ ← guardP (fl.hasCallReg = false)
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
@@ -1478,7 +1475,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf a < rf b then 2 else 3)
         (fun rf k => if rf a < rf b then pc + 3 else pc + k)
         (fun rf => if rf a < rf b then rf a else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1520,7 +1517,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       some <| mkCertPureDiamond (.macroOp .uMin64 3 2 3 dst a b 0 0 0) 3 dst
         (fun rf => if rf a < rf b then 2 else 3) (fun _ k => pc + k)
         (fun rf => if rf a < rf b then rf a else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rcases h1 with h | h <;> rw [h] <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1559,7 +1556,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       some <| mkCertPureDiamond (.macroOp .uMin64 2 1 2 dst dst b 0 0 0) 2 dst
         (fun rf => if rf dst < rf b then 1 else 2) (fun _ k => pc + k)
         (fun rf => if rf dst < rf b then rf dst else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1586,11 +1583,10 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
                 symAlu64Reg (by omega) h1 rfl (fun h => by omega) hOk.1 rfl <| by simpa [Nat.add_assoc] using symDone)
     | _ => none
 
-/-- Rule 8: `uMax64` (4-slot diamond, 3-slot branch-over-mov, 2-slot in-place; `!hasCallReg`). -/
+/-- Rule 8: `uMax64` (4-slot diamond, 3-slot branch-over-mov, 2-slot in-place). -/
 def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hNoCR⟩ ← guardP (fl.hasCallReg = false)
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
@@ -1602,7 +1598,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if rf a > rf b then 2 else 3)
         (fun rf k => if rf a > rf b then pc + 3 else pc + k)
         (fun rf => if rf a > rf b then rf a else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1644,7 +1640,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       some <| mkCertPureDiamond (.macroOp .uMax64 3 2 3 dst a b 0 0 0) 3 dst
         (fun rf => if rf a > rf b then 2 else 3) (fun _ k => pc + k)
         (fun rf => if rf a > rf b then rf a else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rcases h1 with h | h <;> rw [h] <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1683,7 +1679,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       some <| mkCertPureDiamond (.macroOp .uMax64 2 1 2 dst dst b 0 0 0) 2 dst
         (fun rf => if rf dst > rf b then 1 else 2) (fun _ k => pc + k)
         (fun rf => if rf dst > rf b then rf dst else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1710,11 +1706,10 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
                 symAlu64Reg (by omega) h1 rfl (fun h => by omega) hOk.1 rfl <| by simpa [Nat.add_assoc] using symDone)
     | _ => none
 
-/-- Rule 9: `boolCset64` (4-slot diamond & 3-slot branch-over-mov boolean materialization; `!hasCallReg`). -/
+/-- Rule 9: `boolCset64` (4-slot diamond & 3-slot branch-over-mov boolean materialization). -/
 def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hNoCR⟩ ← guardP (fl.hasCallReg = false)
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
@@ -1733,7 +1728,7 @@ def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if takenFn rf then 2 else 3)
         (fun rf k => if takenFn rf then pc + 3 else pc + k)
         (fun rf => if takenFn rf != inv then 1 else 0) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with
             | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl
@@ -1777,7 +1772,7 @@ def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     some <| mkCertPureDiamond (.macroOp .boolCset64 3 2 3 dst lhs rhsReg 0 arg0 cmpImm.toUInt32) 3 dst
       (fun rf => if takenFn rf then 2 else 3) (fun _ k => pc + k)
       (fun rf => if takenFn rf != inv then 1 else 0) (by omega) hEnd
-      (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hNoCR hOk.1
+      (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
       (fun rf => by split <;> omega)
       (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; cases isImm <;> rfl | 2 => rcases h2 with h | h <;> rw [h] <;> rfl | _ + 3 => omega))
       (fun {_ _ _} _ hPc _ => by
@@ -1810,11 +1805,10 @@ def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
             symDone, ?_⟩
           simp only [rfSet_self, inv]; cases trueVal <;> rfl)
 
-/-- Rule 10: `csel64` (4-slot diamond, 3-slot branch-over-mov, 2-slot conditional move; `!hasCallReg`). -/
+/-- Rule 10: `csel64` (4-slot diamond, 3-slot branch-over-mov, 2-slot conditional move). -/
 def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hNoCR⟩ ← guardP (fl.hasCallReg = false)
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
@@ -1829,7 +1823,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         (fun rf => if takenFn rf then 2 else 3)
         (fun rf k => if takenFn rf then pc + 3 else pc + k)
         (fun rf => if takenFn rf then rf trueReg else rf falseReg) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1866,7 +1860,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       some <| mkCertPureDiamond (.macroOp .csel64 3 2 3 dst lhs trueReg falseReg arg0 cmpImm.toUInt32) 3 dst
         (fun rf => if takenFn rf then 2 else 3) (fun _ k => pc + k)
         (fun rf => if takenFn rf then rf trueReg else rf falseReg) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; cases isImm <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -1916,7 +1910,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       some <| mkCertPureDiamond (.macroOp .csel64 2 1 2 dst lhs dst falseReg arg0 cmpImm.toUInt32) 2 dst
         (fun rf => if takenFn rf then 1 else 2) (fun _ k => pc + k)
         (fun rf => if takenFn rf then rf dst else rf falseReg) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hNoCR hOk.1
+        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hOk.1
         (fun rf => by split <;> omega)
         (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
         (fun {_ _ _} _ hPc _ => by
@@ -2103,7 +2097,7 @@ end SpecializedRules
 
 /-- Tag-indexed priority dispatcher over all 20 certified macro & branch fusion rules
     (`O(1)` rejection on non-matching opcodes; zero dispatch soundness proof required!). -/
-def scanMacroAt (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
+private def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) :
     CertifiedScanner p1 fl exitMask live :=
   fun pc curWin hWinEq =>
@@ -2160,20 +2154,35 @@ def scanMacroAt (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         matchCsel64 p1 fl exitMask live flow pc
     | _ => none
 
+/-- Straight-line rewrites also need to exclude incoming direct branches
+    when their targets have moved to raw callx dispatch. Diamond candidates
+    already checked the exact multiplicity of each of their internal edges. -/
+def scanMacroAt (p : PackedIrProg) (fl : ProgFlags) (mask : UInt16)
+    (live : ByteArray) (flow : ExactFlow) : CertifiedScanner p fl mask live :=
+  fun pc win hw => do
+    let r ← scanCandidate p fl mask live flow pc win hw
+    if !fl.hasCallReg then some r else
+    match r.op2 with
+    | .macroOp k .. =>
+      match k with
+      | .u128Add | .u128Sub | .satSub64 | .uMin64 | .uMax64 | .boolCset64 | .csel64 => some r
+      | _ => if diamondInteriorSafe p flow pc r.span 0 then some r else none
+    | _ => if diamondInteriorSafe p flow pc r.span 0 then some r else none
+
 /-- Minimal `CfgSummary` containing `(numBlocks, blockStart, blockEnd, pcToBlock)` for `buildExactFlow`
     (skips successor scanning, RPO DFS, and full-sweep liveness while staying 100% kernel-`decide` reducible). -/
 def buildFlowBlocksOnlyCfg (p : PackedIrProg) : CfgSummary :=
   let n := p.numSlots
-  let (starts, ends, p2b) := partitionBlocksLoop p n 0 #[] #[] (zeroByteArray (4 * n))
+  let (starts, ends, p2b) := partitionBlocksLoop (Trjitt.Backend.Reach.directView p) n 0 #[] #[] (zeroByteArray (4 * n))
   { numBlocks := starts.size, blockStart := starts, blockEnd := ends, pcToBlock := p2b,
     rpoOrder := #[], predCount := ByteArray.empty, singlePred := ByteArray.empty,
     liveIn := ByteArray.empty, liveOut := ByteArray.empty,
     hasInternalCalls := false, hasSyscalls := false, hasCallReg := false }
 
-/-- Builder wiring `ExactFlow` (computed over `buildFlowBlocksOnlyCfg p1` only when `!fl.hasCallReg`) into `scanMacroAt`. -/
+/-- Builder wiring `ExactFlow` (computed over `buildFlowBlocksOnlyCfg p1`) into `scanMacroAt`. -/
 def mkMacroScanner (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16) (live : ByteArray) :
     CertifiedScanner p1 fl exitMask live :=
-  let flow : ExactFlow := if fl.hasCallReg then default else buildExactFlow p1 (buildFlowBlocksOnlyCfg p1)
+  let flow : ExactFlow := buildExactFlow p1 (buildFlowBlocksOnlyCfg p1)
   scanMacroAt p1 fl exitMask live flow
 
 /-- Arity-1 concrete-return runner hoisting `buildExactFlow` ONCE per program `p`
@@ -2181,7 +2190,7 @@ def mkMacroScanner (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16) (liv
 def runMacroAndBranchFusion (p : PackedIrProg) : PackedIrProg :=
   let fl := scanProgFlags p
   let flow : ExactFlow :=
-    if fl.hasMacroOp || fl.hasCallReg || p.slots.size != 16 * p.numSlots then default
+    if fl.hasMacroOp || p.slots.size != 16 * p.numSlots then default
     else buildExactFlow p (buildFlowBlocksOnlyCfg p)
   if p.slots.size = 16 * p.numSlots then
     applyCertifiedScannerWithFlags

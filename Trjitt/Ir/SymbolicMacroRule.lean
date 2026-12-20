@@ -65,7 +65,7 @@ def noInteriorLeaders (p : PackedIrProg) (pc : Nat) : Nat → Bool
   | 0     => true
   | j + 1 => !p.isLeader (pc + j + 1) && noInteriorLeaders p pc j
 
-/-- Check interior incoming-edge safety for diamond/branching macros (`!hasCallReg` only):
+/-- Check interior incoming-edge safety for diamond/branching macros:
     every interior slot `pc + j` (`1 ≤ j < span`) must not be `entryPc` and must have
     `inDeg == 1` (or `== 2` at `allowDeg2Idx` when `allowDeg2Idx ≠ 0`). -/
 def diamondInteriorSafe (p : PackedIrProg) (flow : ExactFlow) (pc span allowDeg2Idx : Nat) : Bool :=
@@ -76,7 +76,7 @@ def diamondInteriorSafe (p : PackedIrProg) (flow : ExactFlow) (pc span allowDeg2
       let q := pc + j
       let maxDeg : UInt8 := if allowDeg2Idx != 0 && j == allowDeg2Idx then 2 else 1
       (q != p.entryPc) && (flow.inDegOf q == maxDeg) && go rem
-  go (span - 1)
+  (!flow.hasCallReg || noInteriorLeaders p pc (span - 1)) && go (span - 1)
 
 private theorem smr_u8_shl_getLsbD (x s : UInt8) (hs : s.toNat < 8) (i : Nat) (hi : i < 8) :
     (x <<< s).toBitVec.getLsbD i =
@@ -1706,7 +1706,7 @@ abbrev mkCertPureChain4 {p1 fl exitMask live pc}
     (op2 : IrOpView) (dst : Reg) (valFn : (Reg → UInt64) → UInt64) :=
   mkCertPureChain (p1 := p1) (fl := fl) (exitMask := exitMask) (live := live) (pc := pc) op2 4 dst valFn
 
-/-- Diamond/branching single-dest macro combinator (`clr = true`, `fl.hasCallReg = false`, auto `winSpecAt`). -/
+/-- Diamond/branching single-dest macro combinator (retain every indirect rejoin). -/
 def mkCertPureDiamond {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     {live : ByteArray} {pc : Nat}
     (op2 : IrOpView) (span : Nat) (dst : Reg)
@@ -1716,7 +1716,7 @@ def mkCertPureDiamond {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     (hSpanPos : 1 ≤ span) (hEndLe : pc + span ≤ p1.numSlots)
     (hOpWf : op2.WellFormed) (hOpNE : (op2 == .empty) = false)
     (hP1NE : (p1.getSlot pc == .empty) = false)
-    (hNoCR : fl.hasCallReg = false) (hDstLt : dst.toNat < 10)
+    (hDstLt : dst.toNat < 10)
     (hCostPos : ∀ rf, 1 ≤ costFn rf)
     (hWin : WinWeaken p1 pc span)
     (hStep2 : ∀ {p2 : PackedIrProg} {sys : SyscallHandler} {s2 : PackedIrState},
@@ -1731,8 +1731,8 @@ def mkCertPureDiamond {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
         SymExec p1 (oocPcFn rf) (fun w => w = dst) (pc + span) 0 (costFn rf) pc rf rfFin ∧
         rfFin dst = valFn rf) :
     CertifiedSpanRule p1 fl exitMask live pc :=
-  mkCertPureMacro1 op2 span true dst costFn oocPcFn valFn
-    hSpanPos hEndLe hOpWf hOpNE hP1NE (fun _ => hNoCR) hDstLt hCostPos
+  mkCertPureMacro1 op2 span (!fl.hasCallReg) dst costFn oocPcFn valFn
+    hSpanPos hEndLe hOpWf hOpNE hP1NE (fun h => by simpa using h) hDstLt hCostPos
     ⟨winExpect_le_trans (winExpect_afterWrite_le _ dst) hWin.1,
      winExpect_le_trans (winExpect_afterWrite_le _ dst) hWin.2⟩ hStep2
     (fun rf => by
@@ -1750,7 +1750,6 @@ def mkCertPure2Out {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     (hSpanPos : 1 ≤ span) (hEndLe : pc + span ≤ p1.numSlots)
     (hOpWf : op2.WellFormed) (hOpNE : (op2 == .empty) = false)
     (hP1NE : (p1.getSlot pc == .empty) = false)
-    (hNoCR : fl.hasCallReg = false)
     (hd1Lt : d1.toNat < 10) (hd2Lt : d2.toNat < 10) (hdNe : d1 ≠ d2)
     (hCostPos : ∀ rf, 1 ≤ costFn rf)
     (hWin : WinWeaken p1 pc span)
@@ -1768,13 +1767,13 @@ def mkCertPure2Out {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     CertifiedSpanRule p1 fl exitMask live pc where
   op2 := op2
   span := span
-  clrInteriorLeaders := true
+  clrInteriorLeaders := !fl.hasCallReg
   span_pos := hSpanPos
   pc_end_le := hEndLe
   op2_wf := hOpWf
   op2_nonEmpty := hOpNE
   p1_nonEmpty := hP1NE
-  clr_noCallReg := fun _ => hNoCR
+  clr_noCallReg := fun h => by simpa using h
   local_sim := fun {p2 sys s2 s1} hhdr hlive hR hcu hpc hcold hget2 htails => by
     have hp2 : stepPackedIr p2 sys s2 =
         stepMacroCond s2 (costFn s2.vm.getReg) (oocPcFn s2.vm.getReg)

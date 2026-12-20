@@ -129,7 +129,7 @@ structure MachPlanWf (ir : PackedIrProg) (plan : MachPlan) : Prop where
   blocks_cov  : ∀ b ∈ plan.blocks.toList,
     b.startPc.toNat < b.endPc.toNat ∧
     b.endPc.toNat ≤ ir.numSlots ∧
-    ir.isLeader b.startPc.toNat = true
+    (Reach.directView ir).isLeader b.startPc.toNat = true
 
 /-! ## Target-Independent `buildMachPlan` & `buildMachPlan_wf` -/
 
@@ -681,13 +681,32 @@ private def buildCallxTable (ir : PackedIrProg) (blocks : Array MachBlock) :
           tbl := tbl.set! pc (.coldMidBlock pc.toUInt32 nextLead.toUInt32)
       return tbl
 
+/-- The planner only needs bounds, so omit the per-slot block-ID slab. -/
+def directBoundsLoop (hot : PackedIrProg) :
+    Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 × Array UInt32
+  | 0, _, starts, ends => (starts, ends)
+  | n+1, pc, starts, ends =>
+    if hot.isLeader pc then
+      let ends := if starts.size > 0 then ends.set! (starts.size - 1) pc.toUInt32 else ends
+      directBoundsLoop hot n (pc+1) (starts.push pc.toUInt32) (ends.push hot.numSlots.toUInt32)
+    else directBoundsLoop hot n (pc+1) starts ends
+
+/-- Repartition the hot stream separately from raw indirect rejoin points.
+    Do not index incoming liveness by block ID after the partition changes. -/
+def directBounds (hot : PackedIrProg) (cfg : CfgSummary) : CfgSummary :=
+  let (starts, ends) := directBoundsLoop hot hot.numSlots 0 #[] #[]
+  { cfg with blockStart := starts, blockEnd := ends, numBlocks := starts.size,
+             liveIn := ByteArray.empty, liveOut := ByteArray.empty }
+
 /-- **Build Target-Independent `MachPlan` (`buildMachPlan`):**
     Lowers `(ir, cfg)` into 1-branch guarded/plain `MachSlice`s, `blockMaxCu` + `ColdOocBlockDesc`s,
     compact `FaultDesc`s, and `.pc_table` `callxTable` consumed identically by `X64Target` and `Arm64Target`. -/
 def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
-  let nCand := min cfg.blockStart.size cfg.blockEnd.size
+  let hot := Reach.directView ir
+  let bounds := directBounds hot cfg
+  let nCand := min bounds.blockStart.size bounds.blockEnd.size
   let (blocks, coldOocDescs, faultDescs, _) :=
-    buildMachBlocksLoop ir cfg (Reach.mask ir cfg) nCand 0 #[] #[] #[] 0
+    buildMachBlocksLoop hot bounds (Reach.mask ir cfg) nCand 0 #[] #[] #[] 0
   let entryBlockId : UInt32 := Id.run do
     for bi in [0 : blocks.size] do
       if blocks[bi]!.startPc.toNat == ir.entryPc then
@@ -710,13 +729,13 @@ def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
 /-- Every well-bounded candidate leader selected by the reachability mask
     has an actual emitted block. IDs are allocated only after selection. -/
 theorem buildMachPlan_keeps (ir : PackedIrProg) (cfg : CfgSummary) (pc : Nat)
-    (hkeep : Reach.keep (Reach.mask ir cfg) pc = true) (hlead : ir.isLeader pc = true)
-    (k : Nat) (hk : k < min cfg.blockStart.size cfg.blockEnd.size)
-    (hs : cfg.blockStart[k]!.toNat = pc) (he : pc < cfg.blockEnd[k]!.toNat)
-    (hb : cfg.blockEnd[k]!.toNat ≤ ir.numSlots) :
+    (hkeep : Reach.keep (Reach.mask ir cfg) pc = true) (hlead : (Reach.directView ir).isLeader pc = true)
+    (k : Nat) (hk : k < min (directBounds (Reach.directView ir) cfg).blockStart.size (directBounds (Reach.directView ir) cfg).blockEnd.size)
+    (hs : (directBounds (Reach.directView ir) cfg).blockStart[k]!.toNat = pc) (he : pc < (directBounds (Reach.directView ir) cfg).blockEnd[k]!.toNat)
+    (hb : (directBounds (Reach.directView ir) cfg).blockEnd[k]!.toNat ≤ ir.numSlots) :
     ∃ b ∈ (buildMachPlan ir cfg).blocks.toList, b.startPc.toNat = pc :=
-  buildMachBlocksLoop_keeps ir cfg _ pc hkeep hlead k hs he hb hk
-    (min cfg.blockStart.size cfg.blockEnd.size) 0 #[] #[] #[] 0
+  buildMachBlocksLoop_keeps (Reach.directView ir) (directBounds (Reach.directView ir) cfg) _ pc hkeep hlead k hs he hb hk
+    (min (directBounds (Reach.directView ir) cfg).blockStart.size (directBounds (Reach.directView ir) cfg).blockEnd.size) 0 #[] #[] #[] 0
     (by omega) (Or.inl (Nat.zero_le _))
 
 #trjitt_verify_axioms buildMachPlan_keeps
@@ -740,7 +759,10 @@ theorem buildMachPlan_wf (ir : PackedIrProg) (cfg : CfgSummary)
     numSlots_eq := by
       simp [buildMachPlan, Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hsize]
     blocks_cov  :=
-      buildMachBlocksLoop_cov ir cfg (Reach.mask ir cfg) (min cfg.blockStart.size cfg.blockEnd.size) 0 #[] #[] #[] 0
+      let hot := Reach.directView ir
+      let bounds := directBounds hot cfg
+      buildMachBlocksLoop_cov hot bounds (Reach.mask ir cfg)
+        (min bounds.blockStart.size bounds.blockEnd.size) 0 #[] #[] #[] 0
         (fun _ h => by simp at h) }
 
 #trjitt_verify_axioms machOpStride_pos

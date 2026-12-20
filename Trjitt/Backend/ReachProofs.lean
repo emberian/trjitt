@@ -14,7 +14,8 @@ private theorem walk_spec (p : PackedIrProg) (done : BitSet) :
       (∀ i, seen.test i = true → done.test i = true) ∧
       (∀ i ∈ todo, i < p.numSlots → done.test i = true) ∧
       (∀ pc, seen.test pc = false → done.test pc = true →
-        ∀ i ∈ successors pc (p.getSlot pc), i < p.numSlots → done.test i = true) := by
+        (∀ r, p.getSlot pc ≠ .callReg r) ∧
+        (∀ i ∈ successors pc (p.getSlot pc), i < p.numSlots → done.test i = true)) := by
   intro fuel
   induction fuel with
   | zero =>
@@ -51,11 +52,15 @@ private theorem walk_spec (p : PackedIrProg) (done : BitSet) :
           rcases List.mem_cons.mp hi with rfl | ht
           · exact mono _ (BitSet.test_set_self _ _ (by omega))
           · exact pending i (List.mem_append_right _ ht) hiLt
-        · intro q hq hdone i hi hiLt
+        · intro q hq hdone
           by_cases eq : pc = q
           · subst q
-            exact pending i (List.mem_append_left _ hi) hiLt
-          · exact closed q ((BitSet.test_set_ne _ _ _ eq).trans hq) hdone i hi hiLt
+            refine ⟨?_, fun i hi hiLt => pending i (List.mem_append_left _ hi) hiLt⟩
+            intro r hop
+            rename_i no
+            apply no
+            rw [hop]
+          · exact closed q ((BitSet.test_set_ne _ _ _ eq).trans hq) hdone
       · rename_i skip
         obtain ⟨mono, pending, closed⟩ := ih _ _ hsz he
         refine ⟨mono, ?_, closed⟩
@@ -76,13 +81,11 @@ private theorem closed (p : PackedIrProg) (cfg : CfgSummary) :
     ∀ pc, pc < p.numSlots → Live p cfg pc →
       ∀ i ∈ successors pc (p.getSlot pc), Live p cfg i := by
   unfold Live mask
-  split
-  · simp [keep]
   cases h : walk p (2 * p.numSlots + 1) [p.entryPc] (BitSet.empty p.numSlots) with
   | none => simp [keep]
   | some done =>
     obtain ⟨_, pending, succ⟩ := walk_spec p done _ _ _ (BitSet.size_empty _) h
-    exact ⟨pending _ (by simp), fun pc hpc hkeep => succ pc (bitSet_test_empty _ _) (hkeep hpc)⟩
+    exact ⟨pending _ (by simp), fun pc hpc hkeep => (succ pc (bitSet_test_empty _ _) (hkeep hpc)).2⟩
 
 private theorem edge_mem (p : PackedIrProg) (pc i : Nat) (h : HasFlowEdge p pc i) :
     i ∈ successors pc (p.getSlot pc) := by
@@ -116,7 +119,7 @@ private def Continues (r : PackedStepOutcome) (st : PackedIrState) : Prop :=
   r = .cont st ∨ ∃ d sv, r = .contSpan d st sv
 
 private theorem safe_step {p : PackedIrProg} {sys : SyscallHandler}
-    (hsys : SyscallPcWf sys) (hn : (buildBlockBoundsCfg p).hasCallReg = false)
+    (hsys : SyscallPcWf sys) (hn : (mask p (buildBlockBoundsCfg p)).isSome = true)
     {s t : PackedIrState} (hs : Safe p (buildBlockBoundsCfg p) s)
     (step : Continues (stepPackedIr p sys s) t) : Safe p (buildBlockBoundsCfg p) t := by
   unfold stepPackedIr at step
@@ -192,10 +195,13 @@ private theorem safe_step {p : PackedIrProg} {sys : SyscallHandler}
       · cases h
     · rcases step with h | ⟨_, _, h⟩ <;> cases h
   have hr : ∀ r, p.getSlot s.vm.pc ≠ .callReg r := by
-    intro r hr
-    have he := (buildBlockBoundsCfg_callFlags_iff p).2.2.mpr ⟨_, lt, r, hr⟩
-    rw [hn] at he
-    cases he
+    have hl := hs.pc lt
+    unfold mask at hl hn
+    cases hw : walk p (2 * p.numSlots + 1) [p.entryPc] (BitSet.empty p.numSlots) with
+    | none => rw [hw] at hn; cases hn
+    | some bs =>
+      rw [hw] at hl
+      exact ((walk_spec p bs _ _ _ (BitSet.size_empty _) hw).2.2 _ (bitSet_test_empty _ _) hl).1
   have hf := stepOpView_nonCall_preserves_frames_and_cold p sys (p.getSlot s.vm.pc)
     (st := st) (st' := t) rfl (not_exists.mp hi) (not_exists.mp hc) hr hx
   have hedge := stepOpView_hasFlowEdge p sys st t s.vm.pc rfl
@@ -212,9 +218,9 @@ private theorem safe_step {p : PackedIrProg} {sys : SyscallHandler}
 theorem runs_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys)
     {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots) :
     keep (mask p (buildBlockBoundsCfg p)) s.vm.pc = true := by
-  cases hn : (buildBlockBoundsCfg p).hasCallReg with
-  | true => simp [mask, hn, keep]
-  | false =>
+  cases hn : (mask p (buildBlockBoundsCfg p)).isSome with
+  | false => rw [Option.isSome_eq_false_iff.mp hn]; rfl
+  | true =>
     have safe : Safe p (buildBlockBoundsCfg p) s := by
       clear lt
       induction run with
@@ -255,29 +261,62 @@ private theorem leader_mem (p : PackedIrProg) (q : Nat) (lead : p.isLeader q = t
         omega
       · exact .inr hm
 
+private theorem directBounds_eq (p : PackedIrProg) :
+    ∀ n pc starts ends a b c,
+      let r := partitionBlocksAndFlagsLoop p n pc starts ends a b c
+      (r.1, r.2.1) = directBoundsLoop p n pc starts ends := by
+  intro n
+  induction n with
+  | zero => intros; rfl
+  | succ n ih =>
+    intro pc starts ends a b c
+    simp only [partitionBlocksAndFlagsLoop, directBoundsLoop]
+    split <;> apply ih
+
+#trjitt_verify_axioms directBounds_eq
+
 /-- Every leader actually visited from an entry state is in the emitted
     plan, including call targets, returns, fused branches and syscall resumes. -/
+theorem runs_direct_emitted {p : PackedIrProg} {sys : SyscallHandler}
+    (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)
+    {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots)
+    (lead : (directView p).isLeader s.vm.pc = true) :
+    ∃ b ∈ (buildMachPlan p (buildBlockBoundsCfg p)).blocks.toList,
+      b.startPc.toNat = s.vm.pc := by
+  let cfg := buildBlockBoundsCfg (directView p)
+  have hm : s.vm.pc.toUInt32 ∈ cfg.blockStart :=
+    leader_mem (directView p) _ lead p.numSlots 0 #[] #[] false false false (by omega) (.inl (Nat.zero_le _))
+  obtain ⟨k, hk, he⟩ := Array.mem_iff_getElem.mp hm
+  have hs : cfg.blockStart[k]!.toNat = s.vm.pc := by
+    rw [getElem!_pos cfg.blockStart k hk, he]
+    simp [Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_trans lt small)]
+  obtain ⟨ha, hb, wf⟩ := buildBlockBoundsCfg_blocks_wf (directView p) small
+  have hk' : k < cfg.numBlocks := by rw [← ha]; exact hk
+  obtain ⟨hl, hu, _⟩ := wf k hk'
+  have hk'' : k < min cfg.blockStart.size cfg.blockEnd.size := by rw [ha, hb, Nat.min_self]; exact hk'
+  have he : s.vm.pc < cfg.blockEnd[k]!.toNat := hs ▸ hl
+  have hsEq : cfg.blockStart = (directBounds (directView p) (buildBlockBoundsCfg p)).blockStart :=
+    congrArg Prod.fst (directBounds_eq (directView p) p.numSlots 0 #[] #[] false false false)
+  have heEq : cfg.blockEnd = (directBounds (directView p) (buildBlockBoundsCfg p)).blockEnd :=
+    congrArg Prod.snd (directBounds_eq (directView p) p.numSlots 0 #[] #[] false false false)
+  change cfg.blockEnd[k]!.toNat ≤ p.numSlots at hu
+  rw [hsEq, heEq] at hk''
+  rw [hsEq] at hs
+  rw [heEq] at he hu
+  exact buildMachPlan_keeps p _ _ (runs_keep hsys run lt) lead k hk'' hs he hu
+
 theorem runs_emitted {p : PackedIrProg} {sys : SyscallHandler}
     (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)
     {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots)
     (lead : p.isLeader s.vm.pc = true) :
     ∃ b ∈ (buildMachPlan p (buildBlockBoundsCfg p)).blocks.toList,
-      b.startPc.toNat = s.vm.pc := by
-  let cfg := buildBlockBoundsCfg p
-  have hm : s.vm.pc.toUInt32 ∈ cfg.blockStart :=
-    leader_mem p _ lead p.numSlots 0 #[] #[] false false false (by omega) (.inl (Nat.zero_le _))
-  obtain ⟨k, hk, he⟩ := Array.mem_iff_getElem.mp hm
-  have hs : cfg.blockStart[k]!.toNat = s.vm.pc := by
-    rw [getElem!_pos cfg.blockStart k hk, he]
-    simp [Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_trans lt small)]
-  obtain ⟨ha, hb, wf⟩ := buildBlockBoundsCfg_blocks_wf p small
-  have hk' : k < cfg.numBlocks := by rw [← ha]; exact hk
-  obtain ⟨hl, hu, _⟩ := wf k hk'
-  exact buildMachPlan_keeps p cfg _ (runs_keep hsys run lt) lead k
-    (by rw [ha, hb, Nat.min_self]; exact hk') hs (hs ▸ hl) hu
+      b.startPc.toNat = s.vm.pc :=
+  runs_direct_emitted small hsys run lt (directView_keeps p _ lead)
 
-/-- Entry 1 calls 4 and returns to 2. Blocks 0 and 3 are dead. A callx
-    anywhere in the image, even in block 0, disables the filter. -/
+#trjitt_verify_axioms runs_direct_emitted
+
+/-- Entry 1 calls 4 and returns to 2. Blocks 0 and 3 are dead. An unreachable callx
+    leaves the direct closure unchanged. -/
 private def demo (first : UInt8) : MachPlan :=
   let text := ByteArray.mk #[
     first, 0, 0, 0, 0, 0, 0, 0, 0x85, 0x10, 0, 0, 2, 0, 0, 0,
@@ -293,13 +332,16 @@ theorem direct_call_prunes :
     (demo 0x95).entryBlockId = 0 := by
   decide +kernel
 
-theorem indirect_call_keeps :
-    (demo 0x8d).blocks.map (·.startPc) = #[0, 1, 2, 3, 4] ∧
+theorem dead_indirect_prunes :
+    (demo 0x8d).blocks.map (·.startPc) = #[1, 2, 4] ∧
     (demo 0x8d).callxTable.size = 6 := by
   decide +kernel
 
+#trjitt_verify_axioms walk_spec
+#trjitt_verify_axioms closed
+#trjitt_verify_axioms safe_step
 #trjitt_verify_axioms direct_call_prunes
-#trjitt_verify_axioms indirect_call_keeps
+#trjitt_verify_axioms dead_indirect_prunes
 #trjitt_verify_axioms runs_keep
 #trjitt_verify_axioms runs_emitted
 

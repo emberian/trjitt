@@ -1376,7 +1376,7 @@ theorem findMachBlock_some_wf {ir : PackedIrProg} {plan : MachPlan}
     blk.startPc.toNat = pc ∧
     blk.startPc.toNat < blk.endPc.toNat ∧
     blk.endPc.toNat ≤ ir.numSlots ∧
-    ir.isLeader pc = true := by
+    (Reach.directView ir).isLeader pc = true := by
   obtain ⟨hmem, hsp⟩ := findMachBlock_some_mem h
   obtain ⟨hlt, hle, hlead⟩ := hwf.blocks_cov blk hmem
   exact ⟨hsp, hlt, hle, hsp ▸ hlead⟩

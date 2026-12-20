@@ -715,6 +715,30 @@ private structure DomWinPlan where
   segGroup  : Array UInt32
   groupWs   : ByteArray   -- `1` = `win0`, `2` = `win1`
 
+/-- Register-by-register specification. A definition records a write and
+    invalidates any previous segment, leaving other registers untouched. -/
+private def updateRegMask (old defs : UInt16) (onWrite : Bool) : UInt16 :=
+  UInt16.ofBitVec ((BitVec.ofBoolListLE (List.ofFn fun i : Fin 16 =>
+    if defs.toBitVec[i.val] then onWrite else old.toBitVec[i.val])).setWidth 16)
+
+@[inline] private def updateRegMaskFast (old defs : UInt16) (onWrite : Bool) : UInt16 :=
+  if onWrite then old ||| defs else old &&& ~~~defs
+
+@[csimp] private theorem updateRegMask_eq : updateRegMask = updateRegMaskFast := by
+  funext old defs onWrite
+  apply UInt16.toBitVec_inj.mp
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h : i < (List.ofFn fun j : Fin 16 =>
+      if defs.toBitVec[j.val] then onWrite else old.toBitVec[j.val]).length := by simpa
+  unfold updateRegMask updateRegMaskFast
+  rw [UInt16.toBitVec_ofBitVec, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofBoolListLE,
+    List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h, Option.getD_some, List.getElem_ofFn]
+  cases onWrite <;> simp [hi, BitVec.getLsbD_eq_getElem, Bool.and_comm, Bool.or_comm]
+  all_goals cases hd : defs.toBitVec[i] <;> simp [hd]
+
+#trjitt_verify_axioms updateRegMask_eq
+
 /-- Mutable segment-discovery state threaded cleanly across one basic block's ops. -/
 private structure SegBuildState where
   segBase        : Array UInt8
@@ -726,7 +750,8 @@ private structure SegBuildState where
   siteSegs       : Array UInt32
   siteDefsBefore : Array UInt16
   curSeg         : Array UInt32
-  wroteReg       : Array Bool
+  validSeg       : UInt16
+  wroteReg       : UInt16
   explicitWin    : UInt16
   pendingDef     : UInt16
 
@@ -765,7 +790,7 @@ private def scanBlockSegsLoop (p : PackedIrProg) (inSeg : Array UInt32) (ep : Na
         | .checkedWindow _ _ base _ _ =>
           if base.toNat < 10 then
             { st with
-              curSeg      := st.curSeg.set! base.toNat noSegId
+              validSeg    := st.validSeg &&& ~~~(regBit base)
               explicitWin := st.explicitWin ||| regBit base }
           else st
         | _ =>
@@ -775,7 +800,7 @@ private def scanBlockSegsLoop (p : PackedIrProg) (inSeg : Array UInt32) (ep : Na
             if (st.explicitWin &&& ((1 : UInt16) <<< rIdx.toUInt16)) == 0 then
               let offI := origOff.toInt
               let endI := offI + (wBytes : Int)
-              let curSid := st.curSeg[rIdx]!
+              let curSid := if st.validSeg &&& regBit base != 0 then st.curSeg[rIdx]! else noSegId
               let (stA, sid) :=
                 if curSid != noSegId && curSid.toNat < st.segMinOff.size then
                   let sn := curSid.toNat
@@ -790,23 +815,25 @@ private def scanBlockSegsLoop (p : PackedIrProg) (inSeg : Array UInt32) (ep : Na
                        segCount  := st.segCount.set! sn (st.segCount[sn]! + 1) }, curSid)
                   else
                     let newSid := st.segBase.size.toUInt32
-                    let par := if !st.wroteReg[rIdx]! then inSeg[rIdx]! else noSegId
+                    let par := if st.wroteReg &&& regBit base == 0 then inSeg[rIdx]! else noSegId
                     ({ st with
                        segBase   := st.segBase.push base
                        segMinOff := st.segMinOff.push (Int32.ofInt offI)
                        segMaxEnd := st.segMaxEnd.push (Int32.ofInt endI)
                        segCount  := st.segCount.push 1
                        segParent := st.segParent.push par
+                       validSeg  := st.validSeg ||| regBit base
                        curSeg    := st.curSeg.set! rIdx newSid }, newSid)
                 else
                   let newSid := st.segBase.size.toUInt32
-                  let par := if !st.wroteReg[rIdx]! then inSeg[rIdx]! else noSegId
+                  let par := if st.wroteReg &&& regBit base == 0 then inSeg[rIdx]! else noSegId
                   ({ st with
                      segBase   := st.segBase.push base
                      segMinOff := st.segMinOff.push (Int32.ofInt offI)
                      segMaxEnd := st.segMaxEnd.push (Int32.ofInt endI)
                      segCount  := st.segCount.push 1
                      segParent := st.segParent.push par
+                     validSeg  := st.validSeg ||| regBit base
                      curSeg    := st.curSeg.set! rIdx newSid }, newSid)
               { stA with
                 sitePcs        := stA.sitePcs.push cur.toUInt32
@@ -819,14 +846,9 @@ private def scanBlockSegsLoop (p : PackedIrProg) (inSeg : Array UInt32) (ep : Na
       let defM := op.defRegMask
       let st2 :=
         if defM != 0 then
-          let (cs, wr) :=
-            forRange 10 (st1.curSeg, st1.wroteReg) fun r (c, w) =>
-              if (defM &&& ((1 : UInt16) <<< r.toUInt16)) != 0 then
-                (c.set! r noSegId, w.set! r true)
-              else (c, w)
           { st1 with
-            curSeg      := cs
-            wroteReg    := wr
+            validSeg    := updateRegMask st1.validSeg defM false
+            wroteReg    := updateRegMask st1.wroteReg defM true
             explicitWin := st1.explicitWin &&& (~~~defM)
             pendingDef  := st1.pendingDef ||| defM }
         else st1
@@ -913,7 +935,7 @@ private def planDomWindows (p : PackedIrProg) (cfg : CfgSummary) (dom : RpoDomIn
             segCount := st.segCount, segParent := st.segParent,
             sitePcs := st.sitePcs, siteSegs := st.siteSegs, siteDefsBefore := st.siteDefsBefore,
             curSeg := Array.replicate 10 noSegId,
-            wroteReg := Array.replicate 10 false,
+            validSeg := 0, wroteReg := 0,
             explicitWin := 0,
             pendingDef := 0
           }
@@ -923,9 +945,10 @@ private def planDomWindows (p : PackedIrProg) (cfg : CfgSummary) (dom : RpoDomIn
           let bTail' := baWriteU16LE st.blockTailDefMask (2 * b) finBlk.pendingDef
           let outSeg' :=
             forRange 10 st.domOutSeg fun r buf =>
+              let bit := (1 : UInt16) <<< r.toUInt16
               let outS : UInt32 :=
-                if finBlk.curSeg[r]! != noSegId then finBlk.curSeg[r]!
-                else if !finBlk.wroteReg[r]! then inSeg[r]!
+                if finBlk.validSeg &&& bit != 0 && finBlk.curSeg[r]! != noSegId then finBlk.curSeg[r]!
+                else if finBlk.wroteReg &&& bit == 0 then inSeg[r]!
                 else noSegId
               baWriteU32LE buf (4 * (10 * b + r)) outS
           { segBase := finBlk.segBase, segMinOff := finBlk.segMinOff, segMaxEnd := finBlk.segMaxEnd,
@@ -1264,6 +1287,7 @@ private def witnessIntraBlockProg : PackedIrProg :=
 private def witnessIntraBlockHoisted : PackedIrProg :=
   domWindowHoistPass.run witnessIntraBlockProg
 
+set_option maxRecDepth 4096 in
 theorem witness_intraBlock_slice_collapse :
     countBlockGuardedSlices witnessIntraBlockProg 0 5 = (3, 3) ∧
     countBlockGuardedSlices witnessIntraBlockHoisted 0 5 = (1, 1) ∧

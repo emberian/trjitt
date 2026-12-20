@@ -1181,8 +1181,31 @@ end ExactFlow
   else
     (inDeg, p0, p1)
 
+/-- Record distinct successors once each. Split the first edge's result
+    before testing for a duplicate so both branches carry the three slabs
+    separately to the next iteration. -/
+private def flowRecordTwo (cfg : CfgSummary) (d a b : ByteArray) (q t1 t2 : Nat) (h : Bool) :=
+  let r1 := flowRecordEdge cfg d a b q t1
+  let r := if t2 == t1 then r1 else flowRecordEdge cfg r1.1 r1.2.1 r1.2.2 q t2
+  (r.1, r.2.1, r.2.2, h)
+
+@[inline] private def flowRecordTwoFast (cfg : CfgSummary) (d a b : ByteArray) (q t1 t2 : Nat) (h : Bool) :=
+  let (d, a, b) := flowRecordEdge cfg d a b q t1
+  if t2 == t1 then (d, a, b, h)
+  else
+    let (d, a, b) := flowRecordEdge cfg d a b q t2
+    (d, a, b, h)
+
+@[csimp] private theorem flowRecordTwo_eq : flowRecordTwo = flowRecordTwoFast := by
+  funext cfg d a b q t1 t2 h
+  unfold flowRecordTwo flowRecordTwoFast
+  dsimp only
+  split <;> rfl
+
+#trjitt_verify_axioms flowRecordTwo_eq
+
 /-- Single-slot update of `ExactFlow` for slot `q` (extracted so `scanFlowLoop_inv` stays fast). -/
-private def stepFlowSlot (p : PackedIrProg) (cfg : CfgSummary) (q : Nat)
+@[inline] private def stepFlowSlot (p : PackedIrProg) (cfg : CfgSummary) (q : Nat)
     (inDeg p0 p1 : ByteArray) (hcr : Bool) : ByteArray × ByteArray × ByteArray × Bool :=
   let inDeg0 := if rawTextIsCallOpcode p q then flowMarkBarrier inDeg (q + 1) else inDeg
   match p.getSlot q with
@@ -1199,23 +1222,17 @@ private def stepFlowSlot (p : PackedIrProg) (cfg : CfgSummary) (q : Nat)
   | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
     let t1 := jumpTargetPc q off
     let t2 := q + 1
-    let r1 := flowRecordEdge cfg inDeg0 p0 p1 q t1
-    let r := if t2 == t1 then r1 else flowRecordEdge cfg r1.1 r1.2.1 r1.2.2 q t2
-    (r.1, r.2.1, r.2.2, hcr)
+    flowRecordTwo cfg inDeg0 p0 p1 q t1 t2 hcr
   | .fusedCmpBranch _ _ _ _ _ _ brOff _ _ =>
     let t1 := jumpTargetPc (q + 1) brOff
     let t2 := q + 2
-    let r1 := flowRecordEdge cfg inDeg0 p0 p1 q t1
-    let r := if t2 == t1 then r1 else flowRecordEdge cfg r1.1 r1.2.1 r1.2.2 q t2
-    (r.1, r.2.1, r.2.2, hcr)
+    flowRecordTwo cfg inDeg0 p0 p1 q t1 t2 hcr
   | .macroOp .pubkeyEqBranch span _ _ _ _ _ _ _ arg1 =>
     let stride := if span == 0 then 1 else span.toNat
     let off := Int16.ofUInt16 arg1.toUInt16
     let t1 := ((q : Int) + (stride : Int) + off.toInt).toNat
     let t2 := q + stride
-    let r1 := flowRecordEdge cfg inDeg0 p0 p1 q t1
-    let r := if t2 == t1 then r1 else flowRecordEdge cfg r1.1 r1.2.1 r1.2.2 q t2
-    (r.1, r.2.1, r.2.2, hcr)
+    flowRecordTwo cfg inDeg0 p0 p1 q t1 t2 hcr
   | op =>
     let r := flowRecordEdge cfg inDeg0 p0 p1 q (q + op.slotSpan)
     (r.1, r.2.1, r.2.2, hcr)
@@ -1762,7 +1779,7 @@ private theorem stepFlowSlot_inv (p : PackedIrProg) (cfg : CfgSummary) (q : Nat)
     (hinv : FlowLoopInv p cfg q inDeg p0 p1 hcr) :
     let step := stepFlowSlot p cfg q inDeg p0 p1 hcr
     FlowLoopInv p cfg (q + 1) step.1 step.2.1 step.2.2.1 step.2.2.2 := by
-  unfold stepFlowSlot
+  unfold stepFlowSlot flowRecordTwo
   let inDeg0 := if rawTextIsCallOpcode p q then flowMarkBarrier inDeg (q + 1) else inDeg
   have hinv0 : FlowLoopInv p cfg q inDeg0 p0 p1 hcr := by
     dsimp only [inDeg0]; split

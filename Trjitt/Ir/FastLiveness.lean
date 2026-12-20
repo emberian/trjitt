@@ -50,6 +50,44 @@ open Trjitt.Ir
   | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ => pc + 1
   | _ => p.numSlots
 
+/-- Both dependencies from a single packed tag. No instruction view is needed.
+    In particular a call target is the only payload in the high word we use. -/
+@[inline] private def rawSuccs (p : PackedIrProg) (pc : Nat) : Nat × Nat :=
+  let (lo, hi) := p.getSlotRaw pc
+  let n := p.numSlots
+  match IrOpView.byte0 lo with
+  | 6 => (pc + 2, n)
+  | 10 => (jumpTargetPc pc (Int16.ofUInt16 (IrOpView.half2 lo)), n)
+  | 11 | 12 | 13 | 14 => (jumpTargetPc pc (Int16.ofUInt16 (IrOpView.half2 lo)), pc + 1)
+  | 15 => ((IrOpView.word0 hi).toNat, n)
+  | 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 => (pc + 1, n)
+  | _ => (n, n)
+
+private theorem rawSuccs_eq (p : PackedIrProg) (pc : Nat) :
+    rawSuccs p pc = (slotSucc0 p pc, slotSucc1 p pc) := by
+  unfold rawSuccs slotSucc0 slotSucc1 PackedIrProg.getSlot
+  cases p.getSlotRaw pc with
+  | mk lo hi =>
+    dsimp only
+    generalize he : IrOpView.decodeSlot lo hi = op
+    unfold IrOpView.decodeSlot at he
+    generalize IrOpView.byte0 lo = t at *
+    split at he <;> subst op <;> try rfl
+    split <;> first | rfl | contradiction
+
+def dependencies (p : PackedIrProg) :=
+  CsrPreds.build2 p.numSlots (slotSucc0 p) (slotSucc1 p)
+
+private def rawDependencies (p : PackedIrProg) :=
+  CsrPreds.buildPairs p.numSlots (rawSuccs p)
+
+@[csimp] theorem dependencies_eq_raw : dependencies = rawDependencies := by
+  funext p
+  simp only [dependencies, rawDependencies, CsrPreds.buildPairs_eq, rawSuccs_eq]
+
+#trjitt_verify_axioms rawSuccs_eq
+#trjitt_verify_axioms dependencies_eq_raw
+
 /-- One-slot backward liveness requirement evaluated directly against `LVarU16Slab.get`
     (1-instruction C `baReadU16LE` per dependency). -/
 @[inline] def fastSlotLiveReq (p : PackedIrProg) (exitMask : UInt16) (s : LVarU16Slab) (pc : Nat) : UInt16 :=
@@ -500,6 +538,31 @@ def computeSparseLiveness (p : PackedIrProg) (fl : ProgFlags) : UInt16 × ByteAr
   funext p fl
   unfold computeVerifiedLiveness computeSparseLiveness
   rw [livenessFixpoint_eq_sparseWorklist]
+
+/-- The graph depends on control flow alone. Always seed a fresh solution
+    because eliminating a definition can remove uses of other registers. -/
+def solveWithGraph (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
+    (hg : g = dependencies p) : UInt16 × ByteArray :=
+  if h : p.numSlots < 2 ^ 31 then
+    have hn : g.numNodes = p.numSlots := by rw [hg]; rfl
+    let mask : UInt16 := if fl.hasIntCalls then 0x003F else exitUseMask
+    (mask, (solveLVarWorklist g (by omega) (fastSlotLiveReq p mask)
+      (LVarU16Slab.empty p.numSlots) hn.symm).buf)
+  else computeVerifiedLiveness p fl
+
+theorem solveWithGraph_eq (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
+    (hg : g = dependencies p) :
+    solveWithGraph p fl g hg = computeVerifiedLiveness p fl := by
+  subst g
+  unfold solveWithGraph
+  split
+  · rename_i h
+    rw [computeVerifiedLiveness_eq_sparse]
+    simp only [computeSparseLiveness, fastSparseLivenessFixpoint, h, ↓reduceDIte]
+    rfl
+  · rfl
+
+#trjitt_verify_axioms solveWithGraph_eq
 
 /-- Only the low byte participates in classification. Unknown tags decode as macros. -/
 private def scanTags (p : PackedIrProg) : Nat → Nat → ProgFlags → ProgFlags

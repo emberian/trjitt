@@ -3206,6 +3206,80 @@ private theorem runDeadDefElim_hdr (p : PackedIrProg) :
     · exact deadDefSweepLoop_hdr p _ p.numSlots 0 p (ProgHeaderEq.refl p)
   · exact ProgHeaderEq.refl p
 
+open FastLiveness
+
+/-- A dead pure definition occupies exactly one slot, just like its replacement.
+    The header, both liveness edges (even out of bounds), and call classification
+    are unchanged. No such claim is made about the live registers. -/
+theorem deadDef_structure (p : PackedIrProg) :
+    ProgHeaderEq (runDeadDefElim p) p ∧
+    dependencies (runDeadDefElim p) = dependencies p ∧
+    scanProgFlags (runDeadDefElim p) = scanProgFlags p := by
+  have hdr := runDeadDefElim_hdr p
+  refine ⟨hdr, ?_⟩
+  let q := runDeadDefElim p
+  have slots (i : Nat) : q.getSlot i = p.getSlot i ∨
+      (q.getSlot i = .nop 1 ∧ (pureDefDst (p.getSlot i)).toNat < 10) := by
+    unfold q runDeadDefElim
+    split
+    · rename_i h
+      dsimp only
+      split
+      · exact .inl rfl
+      · have hs := deadDefSweepLoop_slot p (computeVerifiedLiveness p (scanProgFlags p)).2
+          h p.numSlots 0 p i (by omega) (ProgHeaderEq.refl p)
+        by_cases hi : i < p.numSlots
+        · rw [hs.2.1 (Nat.zero_le i) (by omega)]
+          split
+          · rename_i ht
+            exact .inr ⟨rfl, of_decide_eq_true (Bool.and_eq_true_iff.mp ht).1⟩
+          · exact .inl rfl
+        · exact .inl (hs.2.2 (by omega))
+    · exact .inl rfl
+  have hn : q.numSlots = p.numSlots := hdr.numSlots_eq
+  have edges (i : Nat) : slotSucc0 q i = slotSucc0 p i ∧ slotSucc1 q i = slotSucc1 p i := by
+    unfold slotSucc0 slotSucc1
+    rw [hn]
+    rcases slots i with h | ⟨h, hd⟩
+    · rw [h]; exact ⟨rfl, rfl⟩
+    · rw [h]
+      generalize p.getSlot i = op at hd ⊢
+      cases op <;> first | exact ⟨rfl, rfl⟩ | simp [pureDefDst] at hd
+  have flags (n i : Nat) (fl : ProgFlags) :
+      scanProgFlagsLoop q n i fl = scanProgFlagsLoop p n i fl := by
+    induction n generalizing i fl with
+    | zero => rfl
+    | succ n ih =>
+      rw [scanProgFlagsLoop, scanProgFlagsLoop, ih]
+      congr 1
+      rcases slots i with h | ⟨h, hd⟩
+      · rw [h]
+      · rw [h]
+        generalize p.getSlot i = op at hd ⊢
+        cases op <;> first | rfl | simp [pureDefDst] at hd
+  change dependencies q = _ ∧ scanProgFlags q = _
+  constructor
+  · unfold dependencies
+    rw [hn, funext (fun i => (edges i).1), funext (fun i => (edges i).2)]
+  · unfold scanProgFlags
+    rw [hn, flags]
+
+/-- Execute one sweep against an existing dependency graph. -/
+def sweepWithGraph (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
+    (hg : g = dependencies p) : PackedIrProg :=
+  if p.slots.size = 16 * p.numSlots then
+    if fl.hasMacroOp then p
+    else deadDefSweepLoop p (solveWithGraph p fl g hg).2 p.numSlots 0 p
+  else p
+
+theorem sweepWithGraph_eq (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
+    (hg : g = dependencies p) (hf : fl = scanProgFlags p) :
+    sweepWithGraph p fl g hg = runDeadDefElim p := by
+  simp only [sweepWithGraph, runDeadDefElim, solveWithGraph_eq, hf]
+
+#trjitt_verify_axioms deadDef_structure
+#trjitt_verify_axioms sweepWithGraph_eq
+
 private theorem deadMask_sub_of_slotReq {u outM d liveCur : UInt16}
     (hreq : maskSub ((u ||| (outM &&& ~~~d)) &&& allRegsMask) liveCur)
     (houtAll : (outM &&& allRegsMask) = outM)

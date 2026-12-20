@@ -1528,12 +1528,17 @@ private theorem scatter2Loop_spec (n : Nat) (hn : n < 2 ^ 31) (succ0 succ1 : Nat
     rw [show p + 1 + rem = p + (rem + 1) by omega] at ih
     exact ih
 
+-- Keep the three mutable buffers distinct across compiler common-subexpression
+-- elimination. Each allocation has a different consumer and dies independently.
+@[noinline] private def emptyDegrees (n : Nat) := zeroByteArray (4 * (n + 1))
+@[noinline] private def emptyCursor (n : Nat) := zeroByteArray (4 * (n + 1))
+
 /-- Build a flat CSR predecessor graph in 2 linear `O(n)` passes over `(succ0, succ1)`
     (`0` `Array (Array Nat)` heap arrays). -/
 def build2 (n : Nat) (succ0 succ1 : Nat → Nat) : CsrPreds :=
-  let counts0 := zeroByteArray (4 * (n + 1))
+  let counts0 := emptyDegrees n
   let counts := countDeg2Loop n succ0 succ1 n 0 counts0
-  let pr := prefixSumLoop counts n 0 0 (zeroByteArray (4 * (n + 1))) (zeroByteArray (4 * (n + 1)))
+  let pr := prefixSumLoop counts n 0 0 (zeroByteArray (4 * (n + 1))) (emptyCursor n)
   let head := pr.1
   let cursor0 := pr.2.1
   let totalEdges := pr.2.2
@@ -1552,6 +1557,58 @@ def build2 (n : Nat) (succ0 succ1 : Nat → Nat) : CsrPreds :=
       rw [zeroByteArray_size] at h
       exact h }
 
+/-- Specialize both passes on a single decoder. In particular, consuming the
+    fallthrough does not issue another load of the packed slot. -/
+@[specialize] private def countPairs (n : Nat) (succs : Nat → Nat × Nat) :
+    Nat → Nat → ByteArray → ByteArray
+  | 0, _, counts => counts
+  | rem + 1, pc, counts =>
+    let (x, y) := succs pc
+    let counts := bumpCount n counts x
+    countPairs n succs rem (pc + 1) (if y != x then bumpCount n counts y else counts)
+
+@[specialize] private def scatterPairs (n : Nat) (succs : Nat → Nat × Nat) :
+    Nat → Nat → ByteArray → ByteArray → ByteArray × ByteArray
+  | 0, _, cursor, edges => (cursor, edges)
+  | rem + 1, pc, cursor, edges =>
+    let (x, y) := succs pc
+    let (c, e) := scatterOneEdge n cursor edges pc x
+    let (c, e) := if y != x then scatterOneEdge n c e pc y else (c, e)
+    scatterPairs n succs rem (pc + 1) c e
+
+private theorem countPairs_eq (n : Nat) (f : Nat → Nat × Nat) :
+    countPairs n f = countDeg2Loop n (fun i => (f i).1) (fun i => (f i).2) := by
+  funext rem pc counts
+  induction rem generalizing pc counts with
+  | zero => rfl
+  | succ rem ih => rw [countPairs, countDeg2Loop]; exact ih _ _
+
+private theorem scatterPairs_eq (n : Nat) (f : Nat → Nat × Nat) :
+    scatterPairs n f = scatter2Loop n (fun i => (f i).1) (fun i => (f i).2) := by
+  funext rem pc cursor edges
+  induction rem generalizing pc cursor edges with
+  | zero => rfl
+  | succ rem ih => rw [scatterPairs, scatter2Loop]; exact ih _ _ _
+
+@[inline] def buildPairs (n : Nat) (f : Nat → Nat × Nat) : CsrPreds :=
+  let counts := countPairs n f n 0 (emptyDegrees n)
+  let pr := prefixSumLoop counts n 0 0 (zeroByteArray (4 * (n + 1))) (emptyCursor n)
+  let edges := scatterPairs n f n 0 pr.2.1 (zeroByteArray (4 * pr.2.2))
+  { numNodes := n, numEdges := pr.2.2, head := pr.1, edges := edges.2
+    hHead := (prefixSumLoop_size counts n 0 0 _ _).1.trans (zeroByteArray_size _)
+    hEdges := by
+      unfold edges
+      rw [scatterPairs_eq]
+      exact (scatter2Loop_size _ _ _ _ _ _ _).2.trans (zeroByteArray_size _) }
+
+theorem buildPairs_eq (n : Nat) (f : Nat → Nat × Nat) :
+    buildPairs n f = build2 n (fun i => (f i).1) (fun i => (f i).2) := by
+  simp only [buildPairs, build2, countPairs_eq, scatterPairs_eq]
+
+#trjitt_verify_axioms countPairs_eq
+#trjitt_verify_axioms scatterPairs_eq
+#trjitt_verify_axioms buildPairs_eq
+
 /-- **Pure-Kernel Soundness of 2-Pass Flat CSR Builder (`build2_sound`):**
     Every graph edge `p -> u` (`succ0 p = u ∨ succ1 p = u`, `p < n`, `u < n`) is stored inside
     `(build2 n succ0 succ1)`'s predecessor slice `[edgeStart u, edgeEnd u)`. -/
@@ -1559,7 +1616,7 @@ theorem build2_sound (n : Nat) (hn : n < 2 ^ 31) (succ0 succ1 : Nat → Nat) :
     let g := build2 n succ0 succ1
     g.numNodes = n ∧
     ∀ p < n, ∀ u < n, (succ0 p = u ∨ succ1 p = u) → g.ContainsEdge p u := by
-  dsimp only [build2]
+  dsimp only [build2, emptyDegrees, emptyCursor]
   have hcnt := countDeg2Loop_spec n hn succ0 succ1 n 0 (zeroByteArray (4 * (n + 1)))
     (by omega) (zeroByteArray_size _) (fun u _ => by rw [baReadU32LE_zeroByteArray]; rfl)
   simp only [Nat.zero_add] at hcnt

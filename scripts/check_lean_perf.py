@@ -41,6 +41,7 @@ RECORD_UPDATE_TRAPS = [
 
 HOT_C_NO_CLOSURE_LOOPS = [
     "walkRpoBlockLoop",
+    "emitX64SliceBody_go",
     "rpoSetSpecState",
     "solveLVarWorklist",
 ]
@@ -82,6 +83,20 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
             if any(tag in fname for tag in HOT_C_NO_CLOSURE_LOOPS) and not fname.endswith("_boxed"):
                 if "lean_alloc_closure(" in body:
                     errors.append(f"C-IR {rel}:{fname}: unexpected `lean_alloc_closure` inside hot inner loop")
+
+            # The two edge cases used to materialize a predecessor triple
+            # before testing for duplicates. Only the three products packing
+            # the four final results may remain at the end of this scan.
+            if fname.endswith("_Ir_scanFlowLoop"):
+                if "_stepFlowSlot(" in body or body.count("lean_alloc_ctor(0, 2, 0)") > 3:
+                    errors.append(f"C-IR {rel}:{fname}: boxed ExactFlow step")
+            if "_rawDependencies_spec" in fname and not fname.endswith("_boxed"):
+                if "lean_apply_" in body:
+                    errors.append(f"C-IR {rel}:{fname}: indirect CSR successor")
+            if re.search(r"_X64EmitOps_emitX64(?:Alu(?:32|64)(?:Reg|Imm)|MacroStraightLine)ToBuf$", fname):
+                for call in ("lean_nat_shiftr(", "FastBitVec_fastOfNat(", "lean_alloc_ctor(0, 2, 0)"):
+                    if call in body:
+                        errors.append(f"C-IR {rel}:{fname}: unexpected {call} in scalar emitter")
 
     # 3. Direct FBIP exclusivity check on `CodeBuf` / `X64CodeBuf` emitters
     for rel_s in HOT_C_SLAB_EMITTERS:

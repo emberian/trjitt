@@ -421,8 +421,12 @@ private def benchStages (name : String) (elf : ByteArray) : IO Unit := do
     throw <| IO.userError s!"{name} invalid slot count"
   let force := fun (q : PackedIrProg) => q.slots.size
   let (pre, forwardWin) ← timed (fun _ => FusedPipeline.runOptimizePackedFusedPreDce p h) force
-  let (dead, dce) ← timed (fun _ => DeadStoreAndCopyDce.deadDefElimPass.run pre) force
-  let (ir, macroNs) ← timed (fun _ => macroAndBranchFusionPass.run dead) force
+  let (first, dce1) ← timed (fun _ => (FusedPipeline.DceState.start pre).sweep) (·.prog.slots.size)
+  let nops1 := (collectPackedIrStats first.prog).nopEliminations
+  let (dead, dce2) ← timed (fun _ => first.sweep) (·.prog.slots.size)
+  let cascading := (collectPackedIrStats dead.prog).nopEliminations - nops1
+  let dce := dce1 + dce2
+  let (ir, macroNs) ← timed (fun _ => dead.fuse) force
   let (cfg, bounds) ← timed (fun _ => FastFrontend.buildBlockBoundsCfg ir) (·.numBlocks)
   let (pl, plan) ← timed (fun _ => buildMachPlan ir cfg) (·.blocks.size)
   let ((xb, xt), xEmit) ← timed (fun _ => X64Emit.compileX64Body ir pl) (·.1.bytes.size)
@@ -433,7 +437,7 @@ private def benchStages (name : String) (elf : ByteArray) : IO Unit := do
   let (_, forward) ← timed (fun _ => FusedPipeline.fusedForwardPass.run p) force
   let vals := [p.numSlots, pl.blocks.size, pl.callxTable.size, front, forwardWin, dce,
     macroNs, bounds, plan, xEmit, xFix, aEmit, aFix, xc.size, ac.size, forward]
-  IO.println <| String.intercalate "," ([name] ++ vals.map toString ++ [hex64 (fnv64 xc), hex64 (fnv64 ac)])
+  IO.println <| String.intercalate "," ([name] ++ vals.map toString ++ [hex64 (fnv64 xc), hex64 (fnv64 ac), toString dce2, toString cascading])
 
 /-- x64 layout in final bytes. Hot includes the prologue. Stubs include the
     shared helpers. Pool includes fault descriptors and the cold replay data.
@@ -504,7 +508,7 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
     for e in files do benchBreakdown e.fileName (← IO.FS.readBinFile e.path)
     unless opts.exec || opts.stages do return 0
   if opts.stages then
-    IO.println "file,slots,blocks,callxEntries,frontNs,forwardWinNs,dceNs,macroNs,boundsNs,planNs,xEmitNs,xFixNs,aEmitNs,aFixNs,xBytes,aBytes,forwardOnlyNs,xHash,aHash"
+    IO.println "file,slots,blocks,callxEntries,frontNs,forwardWinNs,dceNs,macroNs,boundsNs,planNs,xEmitNs,xFixNs,aEmitNs,aFixNs,xBytes,aBytes,forwardOnlyNs,xHash,aHash,dceSecondNs,dceSecondEliminations"
     for e in files do benchStages e.fileName (← IO.FS.readBinFile e.path)
     unless opts.exec do return 0
   let arch ← hostArch

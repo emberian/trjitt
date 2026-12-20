@@ -827,7 +827,7 @@ private def headerRpoStepSeqAcc {spec : HeaderRpoSpec} {p : PackedIrProg} {cfg :
     Reads `acc.prog.getSlot cur` (using `hcurProg : acc.prog.getSlot cur = p.getSlot cur`) and
     passes `acc.prog` to `spec.stepOp` (using `spec.stepOp_hdr`), so `p` is 100% erased at
     runtime and `acc.prog.slots` mutates in place at `RC = 1`! -/
-private def walkFusedRpoBlockLoop (spec : HeaderRpoSpec) (p : PackedIrProg) (cfg : CfgSummary)
+@[specialize spec] private def walkFusedRpoBlockLoop (spec : HeaderRpoSpec) (p : PackedIrProg) (cfg : CfgSummary)
     (flow : ExactFlow) (hflow : ExactFlowSound p cfg flow) (mprot : BitSet)
     (hszSlots : p.slots.size = 16 * p.numSlots) (endPc : Nat) (hend : endPc ≤ p.numSlots) :
     ∀ (_fuel cur : Nat) (acc : HeaderRpoAcc spec p cfg flow mprot) (curS : spec.State),
@@ -1029,7 +1029,7 @@ private def findEnclosingBlockLoop (starts : Array UInt32) (pc : Nat) : Nat → 
       else noBlockId
 
 /-- Process blocks in `cfg.rpoOrder` left-to-right using linear `bitSetSetLinear` (`RC = 1`). -/
-private def headerRpoBlocksLoop (spec : HeaderRpoSpec) (p : PackedIrProg) (cfg : CfgSummary)
+@[specialize spec] private def headerRpoBlocksLoop (spec : HeaderRpoSpec) (p : PackedIrProg) (cfg : CfgSummary)
     (flow : ExactFlow) (hflow : ExactFlowSound p cfg flow) (mprot : BitSet)
     (hszSlots : p.slots.size = 16 * p.numSlots) (hsmall : p.numSlots < 2 ^ 32)
     (hblkWf : cfg.blockStart.size = cfg.numBlocks ∧ cfg.blockEnd.size = cfg.numBlocks ∧
@@ -1215,7 +1215,7 @@ private def headerRpoBlocksLoop (spec : HeaderRpoSpec) (p : PackedIrProg) (cfg :
       acc
 
 /-- Execute a `HeaderRpoSpec` pass over `p` reusing precomputed `(cfg, flow, mprot)`. -/
-private def runHeaderRpoAccWith (spec : HeaderRpoSpec) (p : PackedIrProg) (cfg : CfgSummary)
+@[inline] private def runHeaderRpoAccWith (spec : HeaderRpoSpec) (p : PackedIrProg) (cfg : CfgSummary)
     (flow : ExactFlow) (hflow : ExactFlowSound p cfg flow) (mprot : BitSet)
     (hsz : p.slots.size = 16 * p.numSlots) (hsmall : p.numSlots < 2 ^ 32)
     (hblkWf : cfg.blockStart.size = cfg.numBlocks ∧ cfg.blockEnd.size = cfg.numBlocks ∧
@@ -4750,7 +4750,18 @@ def fastRedStoreElimSpec : HeaderRpoSpec where
     in a single RPO walk (`1` `getSlot` decode per slot, `≤ 1` `setSlotLinear` write per slot,
     `0` empty-table allocations). -/
 def fusedForwardSpec : HeaderRpoSpec :=
-  fastCopyPropSpec.fuse (fastAffineOriginsSpec.fuse (fastSpillForwardSpec.fuse fastRedStoreElimSpec))
+  let spec := fastCopyPropSpec.fuse (fastAffineOriginsSpec.fuse (fastSpillForwardSpec.fuse fastRedStoreElimSpec))
+  -- Expose all four transformations to the specializer without materializing
+  -- intermediate step results or dispatching through nested spec projections.
+  { spec with
+    stepOp := fun p s op =>
+      let a := fastCopyRewriteOp p s.1 op
+      let b := fastOriginRewriteOp p s.2.1 a
+      let c := fastSpillRewriteOp p s.2.2.1 b
+      (fastRedStoreRewriteOp p s.2.2.2 c, fastCopyTransferOp p s.1 op,
+        fastOriginTransferOp p s.2.1 a, fastSpillTransferOp p s.2.2.1 b,
+        fastRedStoreTransferOp p s.2.2.2 c)
+    stepOp_eq := fun _ _ _ => rfl }
 
 /-- Tag-byte fast successor scanner for `buildFusedCfg`: skips decoding all sequential 1-slot
     and 2-slot (`lddw`) opcodes (tags `1..9`, `16..17`, `19..27`), only decoding branches, calls,
@@ -5759,16 +5770,137 @@ theorem optimizePackedFused_numSlots_eq (p : PackedIrProg) :
 #trjitt_verify_axioms optimizePackedQuick
 #trjitt_verify_axioms optimizePackedQuick_numSlots_eq
 
-/-- **Full Fused IR Optimization + Macro & Branch Fusion Pipeline (`optimizePackedFusedFull`):**
-    `optimizePackedFused >>> macroAndBranchFusionPass`. -/
+/-- The shared forward and window passes, exposed for timing independently of DCE. -/
+def runOptimizePackedFusedPreDce (p : PackedIrProg)
+    (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) : PackedIrProg :=
+  let cfg := buildFusedCfg p
+  let flow := buildExactFlow p cfg
+  let mprot := buildFusedMacroProt p
+  have hbw := buildFusedCfg_blocks_wf p h.2
+  have hdisj := buildFusedCfg_blocks_disjoint p h.2
+  have hflow := buildExactFlow_sound p cfg
+  let acc1 := runHeaderRpoAccWith fusedForwardSpec p cfg flow hflow mprot h.1 h.2
+    ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
+  let p1 := acc1.prog
+  have hhdr1 := acc1.inv.hdr
+  have hsz1 : p1.slots.size = 16 * p1.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+  let acc2 := runFusedFrameWinAccWith p1 cfg mprot hsz1
+  rewriteDomWindowsWith acc2.prog cfg flow
+
+theorem runOptimizePackedFused_eq_deadDef (p : PackedIrProg)
+    (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) :
+    optimizePackedFused.run p =
+      DeadStoreAndCopyDce.deadDefElimPass.run (runOptimizePackedFusedPreDce p h) := by
+  change runOptimizePackedFused false p = _
+  unfold runOptimizePackedFused
+  simp only [h]
+  rfl
+
+#trjitt_verify_axioms runOptimizePackedFused_eq_deadDef
+
+open FastLiveness
+
+/-- Keep the flow construction outside the scanner closure. Only the predecessor
+    graph and classification survive DCE. Uses and live sets are recomputed. -/
+private def scanWithGraph (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
+    (hg : g = dependencies p) : PackedIrProg :=
+  let flow : ExactFlow :=
+    if fl.hasMacroOp || p.slots.size != 16 * p.numSlots then default
+    else buildExactFlow p (buildFlowBlocksOnlyCfg p)
+  if p.slots.size = 16 * p.numSlots then
+    if fl.hasMacroOp then p
+    else
+      let (mask, live) := solveWithGraph p fl g hg
+      applyCertifiedScannerLoop p fl mask live (scanMacroAt p fl mask live flow)
+        p.numSlots 0 (winScanState p 0) rfl p
+  else p
+
+private theorem scanWithGraph_eq (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
+    (hg : g = dependencies p) (hf : fl = scanProgFlags p) :
+    scanWithGraph p fl g hg = runMacroAndBranchFusion p := by
+  subst fl
+  unfold scanWithGraph
+  rw [solveWithGraph_eq p _ g hg]
+  rfl
+
+/-- Cache only facts preserved by the rewrite. The proof fields prevent
+    passing stale edges or flags to a different program. -/
+structure DceState where
+  prog : PackedIrProg
+  fl : ProgFlags
+  graph : CsrPreds
+  flagsEq : fl = scanProgFlags prog
+  edgesEq : graph = dependencies prog
+
+@[inline] def DceState.start (p : PackedIrProg) : DceState :=
+  ⟨p, scanProgFlags p, dependencies p, rfl, rfl⟩
+
+@[inline] def DceState.sweep (s : DceState) : DceState :=
+  let q := sweepWithGraph s.prog s.fl s.graph s.edgesEq
+  have hq : q = runDeadDefElim s.prog :=
+    sweepWithGraph_eq s.prog s.fl s.graph s.edgesEq s.flagsEq
+  ⟨q, s.fl, s.graph,
+    by rw [hq, (deadDef_structure s.prog).2.2]; exact s.flagsEq,
+    by rw [hq, (deadDef_structure s.prog).2.1]; exact s.edgesEq⟩
+
+theorem DceState.sweep_eq (s : DceState) :
+    s.sweep.prog = runDeadDefElim s.prog :=
+  sweepWithGraph_eq s.prog s.fl s.graph s.edgesEq s.flagsEq
+
+def DceState.fuse (s : DceState) : PackedIrProg :=
+  scanWithGraph s.prog s.fl s.graph s.edgesEq
+
+theorem DceState.fuse_eq (s : DceState) :
+    s.fuse = runMacroAndBranchFusion s.prog :=
+  scanWithGraph_eq s.prog s.fl s.graph s.edgesEq s.flagsEq
+
+/-- One structural graph, three independent least fixed points. -/
+def eliminateAndFuse (p : PackedIrProg) : PackedIrProg :=
+  (DceState.start p).sweep.sweep.fuse
+
+theorem eliminateAndFuse_eq (p : PackedIrProg) :
+    eliminateAndFuse p = runMacroAndBranchFusion (runDeadDefElim (runDeadDefElim p)) := by
+  rw [eliminateAndFuse, DceState.fuse_eq, DceState.sweep_eq, DceState.sweep_eq]
+  rfl
+
+#trjitt_verify_axioms scanWithGraph_eq
+#trjitt_verify_axioms DceState.sweep_eq
+#trjitt_verify_axioms DceState.fuse_eq
+#trjitt_verify_axioms eliminateAndFuse_eq
+
+/-- A second sweep removes producers whose last consumer disappeared in the first. -/
+private def fullSpec :=
+  VerifiedPackedPass.compose (VerifiedPackedPass.compose optimizePackedFused deadDefElimPass)
+    macroAndBranchFusionPass
+
+private def runFull (p : PackedIrProg) : PackedIrProg := fullSpec.run p
+
+private def runFullShared (p : PackedIrProg) : PackedIrProg :=
+  if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32 then
+    if p.numSlots < 2 ^ 31 then eliminateAndFuse (runOptimizePackedFusedPreDce p h)
+    else fullSpec.run p
+  else fullSpec.run p
+
+@[csimp] private theorem runFull_eq_shared : runFull = runFullShared := by
+  funext p
+  unfold runFull runFullShared
+  split
+  · rename_i h
+    split
+    · simp only [fullSpec, VerifiedPackedPass.compose, runOptimizePackedFused_eq_deadDef p h,
+        eliminateAndFuse_eq, macroAndBranchFusionPass, deadDefElimPass]
+    · rfl
+  · rfl
+
 def optimizePackedFusedFull : VerifiedPackedPass packedSemantics.runFuel :=
-  VerifiedPackedPass.compose optimizePackedFused macroAndBranchFusionPass
+  { fullSpec with run := runFull }
 
 theorem optimizePackedFusedFull_numSlots_eq (p : PackedIrProg) :
     (optimizePackedFusedFull.run p).numSlots = p.numSlots := by
-  unfold optimizePackedFusedFull VerifiedPackedPass.compose
-  dsimp only
-  rw [macroAndBranchFusionPass_numSlots_eq, optimizePackedFused_numSlots_eq]
+  dsimp only [optimizePackedFusedFull, runFull, fullSpec, VerifiedPackedPass.compose]
+  rw [macroAndBranchFusionPass_numSlots_eq, deadDefElimPass_numSlots_eq, optimizePackedFused_numSlots_eq]
+
+#trjitt_verify_axioms runFull_eq_shared
 
 /-! ## 5. Concrete Kernel-Checked Non-Vacuity Witnesses & Axiom-Purity Gates -/
 
@@ -5814,34 +5946,6 @@ private def witnessAll7Prog : PackedIrProg :=
     .alu64Reg .add 0 4,
     .exit
   ] [0, 9, 11, 12]
-
-/-- The shared forward and window passes, exposed for timing independently of DCE. -/
-def runOptimizePackedFusedPreDce (p : PackedIrProg)
-    (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) : PackedIrProg :=
-  let cfg := buildFusedCfg p
-  let flow := buildExactFlow p cfg
-  let mprot := buildFusedMacroProt p
-  have hbw := buildFusedCfg_blocks_wf p h.2
-  have hdisj := buildFusedCfg_blocks_disjoint p h.2
-  have hflow := buildExactFlow_sound p cfg
-  let acc1 := runHeaderRpoAccWith fusedForwardSpec p cfg flow hflow mprot h.1 h.2
-    ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
-  let p1 := acc1.prog
-  have hhdr1 := acc1.inv.hdr
-  have hsz1 : p1.slots.size = 16 * p1.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
-  let acc2 := runFusedFrameWinAccWith p1 cfg mprot hsz1
-  rewriteDomWindowsWith acc2.prog cfg flow
-
-theorem runOptimizePackedFused_eq_deadDef (p : PackedIrProg)
-    (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) :
-    optimizePackedFused.run p =
-      DeadStoreAndCopyDce.deadDefElimPass.run (runOptimizePackedFusedPreDce p h) := by
-  change runOptimizePackedFused false p = _
-  unfold runOptimizePackedFused
-  simp only [h]
-  rfl
-
-#trjitt_verify_axioms runOptimizePackedFused_eq_deadDef
 
 private theorem runOptimizePackedFusedPreDce_slots_eq (p : PackedIrProg)
     (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) :
@@ -5956,24 +6060,79 @@ private def witnessFullMacroPreDce : PackedIrProg :=
 private def witnessFullMacroOpt : PackedIrProg :=
   optimizePackedFusedFull.run witnessFullMacroProg
 
+private theorem program_eq_of_slots {p q : PackedIrProg}
+    (h : ProgHeaderEq p q) (hs : p.slots.data = q.slots.data) : p = q := by
+  cases p
+  cases q
+  exact PackedIrProg.mk.injEq .. |>.mpr
+    ⟨h.version_eq, h.cfg_eq, h.entryPc_eq, h.numSlots_eq, ByteArray.ext hs, h.leaders_eq, h.rawText_eq⟩
+
+#trjitt_verify_axioms program_eq_of_slots
+
+/-- The second move keeps r2 live until the first sweep deletes it. -/
+private def cascadeInput := mkFusedWitnessProg
+  [.alu64Reg .mov 2 1, .alu64Reg .mov 3 2, .exit]
+
+private def cascadeAfterOne := cascadeInput.setSlot 1 (.nop 1)
+
+set_option maxRecDepth 4096 in
+theorem witness_cascading_moves :
+    let s := (DceState.start cascadeInput).sweep
+    s.prog.getSlot 0 = .alu64Reg .mov 2 1 ∧
+    s.prog.getSlot 1 = .nop 1 ∧ s.sweep.prog.getSlot 0 = .nop 1 := by
+  dsimp only
+  simp only [DceState.sweep_eq]
+  change (runDeadDefElim cascadeInput).getSlot 0 = _ ∧
+    (runDeadDefElim cascadeInput).getSlot 1 = _ ∧
+    (runDeadDefElim (runDeadDefElim cascadeInput)).getSlot 0 = _
+  have h : runDeadDefElim cascadeInput = cascadeAfterOne := by
+    apply program_eq_of_slots
+    · have h := (deadDef_structure cascadeInput).1
+      have h' : ProgHeaderEq cascadeAfterOne cascadeInput := (ProgHeaderEq.refl cascadeInput).setSlot 1 (.nop 1)
+      exact ⟨h.version_eq.trans h'.version_eq.symm, h.cfg_eq.trans h'.cfg_eq.symm,
+        h.entryPc_eq.trans h'.entryPc_eq.symm, h.numSlots_eq.trans h'.numSlots_eq.symm,
+        h.leaders_eq.trans h'.leaders_eq.symm, h.rawText_eq.trans h'.rawText_eq.symm,
+        h.slotsSz_eq.trans h'.slotsSz_eq.symm⟩
+    unfold runDeadDefElim computeVerifiedLiveness
+    dsimp only
+    have hs : cascadeInput.slots.size = 16 * cascadeInput.numSlots := by decide
+    have hm : (scanProgFlags cascadeInput).hasMacroOp = false := by decide
+    simp only [hs, hm, ↓reduceIte, Bool.false_eq_true]
+    rw [livenessFixpoint_unfold_2 _ _ _ _ (by decide) (by decide)]
+    decide
+  rw [h]
+  unfold runDeadDefElim computeVerifiedLiveness
+  dsimp only
+  have hs : cascadeAfterOne.slots.size = 16 * cascadeAfterOne.numSlots := by decide
+  have hm : (scanProgFlags cascadeAfterOne).hasMacroOp = false := by decide
+  simp only [hs, hm, ↓reduceIte, Bool.false_eq_true]
+  rw [livenessFixpoint_unfold_2 _ _ _ _ (by decide) (by decide)]
+  decide
+
+#trjitt_verify_axioms witness_cascading_moves
+
 set_option maxRecDepth 8192 in
+set_option maxHeartbeats 2000000 in
 theorem witness_fused_full_macro :
     witnessFullMacroOpt.getSlot 0 = .fastFrameStoreReg .b8 1 (-8) ∧
     witnessFullMacroOpt.getSlot 1 = .macroOp .leaImm64 2 2 2 0 1 0 0 16 0 := by
   have hrun : witnessFullMacroOpt =
-      macroAndBranchFusionPass.run (DeadStoreAndCopyDce.deadDefElimPass.run witnessFullMacroPreDce) := by
-    unfold witnessFullMacroOpt optimizePackedFusedFull VerifiedPackedPass.compose
-    dsimp only
+      macroAndBranchFusionPass.run (deadDefElimPass.run (deadDefElimPass.run witnessFullMacroPreDce)) := by
+    change macroAndBranchFusionPass.run
+      (deadDefElimPass.run (optimizePackedFused.run witnessFullMacroProg)) = _
     rw [runOptimizePackedFused_eq_deadDef witnessFullMacroProg witnessFullMacroOk]
     rfl
-  rw [hrun]
-  unfold DeadStoreAndCopyDce.deadDefElimPass DeadStoreAndCopyDce.runDeadDefElim computeVerifiedLiveness
-  dsimp only
-  have hsz3 : witnessFullMacroPreDce.slots.size = 16 * witnessFullMacroPreDce.numSlots :=
-    runOptimizePackedFusedPreDce_slots_eq witnessFullMacroProg witnessFullMacroOk
-  have hmac3 : (scanProgFlags witnessFullMacroPreDce).hasMacroOp = false := by decide
-  simp only [hsz3, hmac3, ↓reduceIte, Bool.false_eq_true]
-  rw [livenessFixpoint_unfold_2 _ _ _ _ (by decide) (by decide)]
+  have hfirst : deadDefElimPass.run witnessFullMacroPreDce = witnessFullMacroPreDce := by
+    apply program_eq_of_slots (deadDef_structure witnessFullMacroPreDce).1
+    unfold runDeadDefElim computeVerifiedLiveness
+    dsimp only
+    have hsz := runOptimizePackedFusedPreDce_slots_eq witnessFullMacroProg witnessFullMacroOk
+    have hm : (scanProgFlags witnessFullMacroPreDce).hasMacroOp = false := by decide
+    simp only [show witnessFullMacroPreDce.slots.size = 16 * witnessFullMacroPreDce.numSlots from hsz,
+      hm, ↓reduceIte, Bool.false_eq_true]
+    rw [livenessFixpoint_unfold_2 _ _ _ _ (by decide) (by decide)]
+    decide
+  rw [hrun, hfirst, hfirst]
   decide
 
 end NonVacuityWitnesses

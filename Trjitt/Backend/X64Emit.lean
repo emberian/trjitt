@@ -1500,14 +1500,14 @@ def compileX64Layout (ir : PackedIrProg) (plan : MachPlan) : (CodeBuf × Array U
       if d.blockId.toNat < arr.size then
         arr := arr.set! d.blockId.toNat (targets.coldOocBase + i.toUInt32)
     return arr
-  -- Reserve hot code plus block checks and cold exits. Indirect calls also
-  -- need an interior replay stream and one PC-table displacement per slot.
-  let callSlots := if plan.hasCallReg then numSlots else 0
-  let initCb : CodeBuf := {
-    bytes  := ByteArray.emptyWithCapacity (numSlots * 32 + plan.blocks.size * 96 + callSlots * 12 + 1024)
-    pcOffs := #[]
-    fixupData := FixupSlab.emptyWithCapacity (plan.blocks.size * 4 + callSlots + 64)
-  }
+  -- Capacity hints for pass one, including shared helpers and cold streams.
+  -- The indirect-call table costs four bytes per slot. Only direct leaders
+  -- need a fixup because interior entries are already dictionary indices.
+  let tableBytes := if plan.hasCallReg then numSlots * 4 else 0
+  let fixupsPerBlock := if plan.hasCallReg then 7 else 6
+  let initCb := CodeBuf.emptyWithCapacity
+    (byteCap := numSlots * 16 + plan.blocks.size * 48 + tableBytes + 6144)
+    (fixupCap := plan.blocks.size * fixupsPerBlock + 128)
   let initState : EmitState := {
     cb           := initCb
     targets      := targets

@@ -74,6 +74,23 @@ Both builds use the Linux x86-64 allocator introduced at `438265d`. Small images
 
 The allocator requests transparent huge pages before copying images with mappings of at least 256 KiB. In a separate run with the tuple build, the RX mappings reported 78 MiB in `/proc/self/smaps` under `AnonHugePages` (the `hugeKiB` column). A second host returned zero for the same images. The advice does not guarantee huge pages or establish an instruction TLB speedup.
 
+### Shared liveness graph and x86-64 cursor emission
+
+The full preset removed **3,147 additional dead definitions** across the eight pinned ELFs on its second sweep, including 794 on Jupiter. The two sweeps and the macro scanner share one predecessor graph. Each solves liveness from scratch so a deleted consumer can expose a dead producer.
+
+| Corpus | Preset | Before | After | Change | Native bytes before | Native bytes after |
+|---|---|---:|---:|---:|---:|---:|
+| 8 ELFs | Full | 3.108 s | 2.569 s | −17.4% | 23,097,693 | 23,087,269 |
+| 8 ELFs | Quick | 1.897 s | 1.681 s | −11.3% | 23,458,484 | 23,445,724 |
+| 106 ELFs | Full | 29.477 s | 21.352 s | −27.6% | 197,767,314 | 197,772,139 |
+| 106 ELFs | Quick | 16.770 s | 11.884 s | −29.1% | 199,180,537 | 199,035,453 |
+
+The [per-ELF samples](compiler-performance/two-sweep.csv) compare `dc1e982` with the same sources plus the compiler changes in `091ca25` and `d4c137c`. Both builds retained the baseline frame layout, cold pool and indirect-call policy, including the flag check that skips macro flow construction for indirect calls. The full preset included dominator window hoisting. Quick skips hoisting, DCE and macro fusion.
+
+Run `trjitt bench-mainnet <dir> --breakdown` on the pinned programs and on the [106 programs from slot 482,653,434](compiler-performance/programs.csv). Each process measures verification through finalized x86-64 code, quick then full per ELF, excluding file I/O and ELF parsing. The table averages two corpus sums per binary in before, after, after, before order. Each process used the same shared logical CPU. Load varied substantially. For example, the two full runs on eight ELFs took 3.722 and 2.495 seconds before, 3.027 and 2.110 seconds after. Mean user plus system CPU time for the entire two-preset process fell from 5.200 to 4.469 seconds on eight ELFs and from 45.970 to 33.620 seconds on 106. Hardware counters were unavailable.
+
+The full preset was faster on average on 96 of 106 programs. The combined image grew by 4,825 bytes. Immediate short back edges keep intervening branch widths fixed so later relaxation preserves their displacements. DCE can also change which macros match. Code sizes were stable across repetitions of each build. Both presets matched the interpreter on all 18 execution scenarios, including CU and writable memory. The last CSV column comes from a separate `--stages` run on the eight pinned programs.
+
 ## Eight-program compiler comparison
 
 ### x86-64

@@ -9,15 +9,7 @@
 #include <openssl/bn.h>
 #include <openssl/sha.h>
 
-enum { ROUTER, TOKEN, DERIVE, PDA, GROUPS = 120, MAX_N = 4096 };
-#define NEW 0x80000000u
-typedef struct {
-  uint32_t prog, src, dst, amount, fail, begin, edges, tickets, seed, initial,
-      order, oracle, depth, reserved[3];
-} Wire;
-typedef struct {
-  uint32_t data[64];
-} Account;
+#include "prod_reference.h"
 typedef struct {
   uint32_t first, count, phase;
 } Batch;
@@ -144,45 +136,12 @@ static Buffer load_programs(const char *path) {
   return dst;
 }
 
-// Independent SHA and Edwards decompression predicate via OpenSSL.
 static void derive(uint32_t seed, uint32_t *out) {
-  uint8_t msg[58], hash[32];
+  uint8_t msg[58];
   memcpy(msg, &seed, 4);
   memset(msg + 5, 0x42, 32);
   memcpy(msg + 37, "ProgramDerivedAddress", 21);
-  BN_CTX *ctx = BN_CTX_new();
-  CHECK(ctx);
-  BN_CTX_start(ctx);
-  BIGNUM *p = BN_CTX_get(ctx), *y = BN_CTX_get(ctx), *u = BN_CTX_get(ctx),
-         *v = BN_CTX_get(ctx), *d = BN_CTX_get(ctx);
-  CHECK(d && BN_set_bit(p, 255) && BN_sub_word(p, 19) &&
-        BN_set_word(d, 121666) && BN_mod_inverse(d, d, p, ctx) &&
-        BN_mul_word(d, 121665));
-  for (int b = 255; b > 0; b--) {
-    msg[4] = b;
-    CHECK(SHA256(msg, sizeof msg, hash));
-    hash[31] &= 127;
-    CHECK(BN_lebin2bn(hash, 32, y) && BN_mod_sqr(y, y, p, ctx) &&
-          BN_mod_sub(u, y, BN_value_one(), p, ctx) &&
-          BN_mod_mul(v, y, d, p, ctx) &&
-          BN_mod_sub(v, BN_value_one(), v, p, ctx) &&
-          BN_mod_mul(u, u, v, p, ctx));
-    int k = BN_kronecker(u, p, ctx);
-    CHECK(k >= -1);
-    if (k == -1) {
-      CHECK(SHA256(msg, sizeof msg, (unsigned char *)out));
-      out[8] = b;
-      break;
-    }
-    CHECK(b > 1);
-  }
-  BN_CTX_end(ctx);
-  BN_CTX_free(ctx);
-}
-static uint64_t balance(Account *a) {
-  uint64_t x;
-  memcpy(&x, a->data + 16, 8);
-  return x;
+  find_pda(msg, sizeof msg, 4, out);
 }
 static unsigned consensus(Account *a, Wire t) {
   if (t.prog == DERIVE) {
@@ -494,11 +453,29 @@ static void bench(unsigned n, unsigned slots, unsigned mode) {
   free(b);
 }
 
+static void shutdown_context(void) {
+  vkDestroyDescriptorPool(device, descriptors, NULL);
+  vkDestroyDescriptorSetLayout(device, setLayout, NULL);
+  vkDestroyPipelineLayout(device, layout, NULL);
+  vkDestroyQueryPool(device, queries, NULL);
+  vkDestroyCommandPool(device, pool, NULL);
+  vkDestroyDevice(device, NULL);
+  vkDestroyInstance(instance, NULL);
+}
+
+#include "prod_suite.h"
+
 int main(int argc, char **argv) {
-  CHECK(argc == 5);
+  int prod = argc == 6 && !strcmp(argv[5], "--prod-suite");
+  CHECK(argc == 5 || prod);
   reps = atoi(argv[4]);
   CHECK(reps >= 1 && reps <= 101 && reps % 2);
   setbuf(stdout, NULL);
+  if (prod) {
+    run_suite(argv[1], argv[2]);
+    return 0;
+  }
+  init_curve();
   initialize(32);
   probe();
   Buffer arena = load_programs(argv[1]);
@@ -509,14 +486,9 @@ int main(int argc, char **argv) {
       bench(n, 1, mode);
   bench(1024, 32, RESIDENT);
   bench(1024, 1, DEEP);
-  vkDestroyPipeline(device, grid, NULL);
   vkDestroyPipeline(device, host, NULL);
+  vkDestroyPipeline(device, grid, NULL);
   release(arena);
-  vkDestroyDescriptorPool(device, descriptors, NULL);
-  vkDestroyDescriptorSetLayout(device, setLayout, NULL);
-  vkDestroyPipelineLayout(device, layout, NULL);
-  vkDestroyQueryPool(device, queries, NULL);
-  vkDestroyCommandPool(device, pool, NULL);
-  vkDestroyDevice(device, NULL);
-  vkDestroyInstance(instance, NULL);
+  shutdown_context();
+  close_curve();
 }

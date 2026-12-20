@@ -5,7 +5,6 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_subgroup_extended_types_int64 : require
-#include "pda.glsl"
 
 layout(local_size_x=32) in;
 layout(push_constant) uniform Config { uint n, first, count, phase; } cfg;
@@ -13,6 +12,7 @@ layout(std430,binding=0) readonly buffer Arena { uint64_t text[]; };
 layout(std430,binding=1) coherent buffer Pool { uint mem[]; };
 layout(std430,binding=2) coherent buffer Block { uint wire[]; };
 
+#include "pda.glsl"
 const uint ROUTER=0, TOKEN=1, DERIVE=2, SYSCALL_PDA_SHA256=3;
 #if PERSISTENT
 #define W(index) wire[cfg.first+(index)]
@@ -75,6 +75,9 @@ uint steal(out uint prog) {
 }
 #endif
 
+#ifdef PROD
+#include "prod.glsl"
+#else
 void complete(uint id,uint code) {
     uint w=16*id,s=scratch(id);
     if (code==0) {
@@ -87,6 +90,7 @@ void complete(uint id,uint code) {
     }
     mem[status(id)]=code+1;
 }
+#endif
 
 #if PERSISTENT
 // Share long adjacency lists across the subgroup. A release must see
@@ -100,6 +104,9 @@ void releaseChildren(uint id,bool done) {
         uint w=16*subgroupShuffle(id,findLSB(mask));
         mask&=mask-1;
         uint begin=16*cfg.n+W(w+5);
+#ifdef PROD
+        begin+=cfg.n; // direction or high word of second amount
+#endif
         for (uint e=lane();e<W(w+6);e+=32) {
             uint child=W(begin+e);
             if (atomicAdd(W(16*child+7),uint(-1))==1) {
@@ -127,13 +134,29 @@ uint64_t loadGuest(uint id,uint off,uint size,inout uint err) {
           case 88: case 0x2960: return 165ul;
           case 0x5268: return 0ul;
           case 0x7a78: return 9ul;
-          case 0x7a81: return mem[s+6];
+          case 0x7a81:
+#ifdef PROD
+            return get64(s+6);
+#else
+            return mem[s+6];
+#endif
           case 160: return get64(s);
           case 0x29a8: return get64(s+2);
         }
+#ifdef PROD
+        if (off>=96 && off<160) return get64(64*src(16*id,s)+(off-96)/4);
+        if (off>=0x2968 && off<0x2988) return get64(64*dst(16*id,s)+(off-0x2968)/4);
+#else
         if (off>=96 && off<160) return get64(64*W(16*id+1)+(off-96)/4);
         if (off>=0x2968 && off<0x2988) return get64(64*W(16*id+2)+(off-0x2968)/4);
-        if (off>=0x5220 && off<0x5240) return 0x2222222222222222ul;
+#endif
+        if (off>=0x5220 && off<0x5240) {
+#ifdef PROD
+            return get64(64*W(16*id+1)+8+(off-0x5220)/4);
+#else
+            return 0x2222222222222222ul;
+#endif
+        }
     }
     err=3; return 0ul;
 }
@@ -157,11 +180,21 @@ void interpret(uint p,uint item) {
     if (live) {
         if ((item&NEW)!=0) {
             mem[s+4]=0;
+#ifdef PROD
+            mem[s+17]=0;
+            if (p!=DERIVE) {
+                uint amount=W(w+3);
+                if (W(w+13)==SWAP) amount=swapQuote(s,w);
+                startTransfer(s,w,amount);
+                if (p==ROUTER) pc=uint(text[13025]);
+            }
+#else
             if (p==ROUTER) {
                 put64(s,get64(64*W(w+1)+16));
                 put64(s+2,get64(64*W(w+2)+16));
                 mem[s+6]=W(w+3);
             }
+#endif
         } else {
             dep=mem[s+4];
             if ((item&CALL)==0 && p!=TOKEN) {
@@ -176,7 +209,11 @@ void interpret(uint p,uint item) {
     for (uint fuel=0;fuel<512;fuel++) {
         uint selected=subgroupMin(running?pc:NONE);
         if (selected==NONE) break;
+#ifdef PROD
+        uint64_t ins=subgroupBroadcastFirst(text[selected]);
+#else
         uint64_t ins=subgroupBroadcastFirst(text[min(selected,13024u)]);
+#endif
         if (!running || selected!=pc) continue;
         uint op=uint(ins)&255,d=(uint(ins)>>8)&15,b=(uint(ins)>>12)&15;
         int off=int(uint(ins))>>16;
@@ -202,9 +239,17 @@ void interpret(uint p,uint item) {
           case 0xa5: case 0xad: if (x<y) pc+=uint(off); break;
           case 0x71: case 0x79:
             if (p==ROUTER && r[b]==INPUT && op==0x79) {
+#ifdef PROD
+                if (off==56) r[d]=W(w+13)==TWO?1:0;
+                else if (off==64) r[d]=mem[s+6];
+                else if (off==72) r[d]=W(w+13)==COLD?
+                    text[uint(text[13026])+W(w+8)]:
+                    (W(w+11)==NONE?1ul:get64(64*W(w+11)+16));
+#else
                 if (off==56) r[d]=dep==0?W(w+4):0;
                 else if (off==64) r[d]=mem[s+6];
                 else if (off==72) r[d]=dep==0?get64(64*W(w+11)+16):0ul;
+#endif
                 else err=3;
             } else if (r[b]==0x198f8ul) r[d]=text[12998];
             else if (r[b]==0x19c38ul) r[d]=text[12999];
@@ -228,8 +273,21 @@ void interpret(uint p,uint item) {
                        r[3]==INPUT+24ul && r[4]==INPUT+56ul && r[5]==INPUT+88ul))) {
                 saveCaller(s,dep,p,pc,r);
                 if (p==DERIVE) next=SYSCALL_PDA_SHA256;
+#ifdef PROD
+                else {
+                    if (W(w+13)==TWO && mem[s+17]==1) {
+                        put64(s+18,get64(s));
+                        put64(s+20,get64(s+2));
+                        mem[s+17]=2;
+                        startTransfer(s,w,W(w+4));
+                        mem[s+7]=W(16*cfg.n+id);
+                    } else if (W(w+13)==TWO) mem[s+17]=1;
+                    next=TOKEN;
+                }
+#else
                 else if (dep+1<W(w+12)) next=ROUTER|CALL;
                 else next=TOKEN;
+#endif
                 running=false;
             } else err=4;
             break;
@@ -257,6 +315,9 @@ void interpret(uint p,uint item) {
 }
 
 void executeBatch(uint p,uint item) {
+#ifdef PROD
+    interpret(p,item);
+#else
     if (p==SYSCALL_PDA_SHA256) {
         uint id=subgroupBroadcastFirst(item),s=scratch(id),digest[8];
         uint bump=findAddress(W(16*id+8),digest);
@@ -268,10 +329,27 @@ void executeBatch(uint p,uint item) {
             push(DERIVE,id);
         }
     } else interpret(p,item);
+#endif
 }
 
 void main() {
 #if PERSISTENT
+#ifdef PROD
+    // Every swap starts with the same independent syscall. Stripe these
+    // jobs across all waves before allowing idle consumers to retire.
+    if (cfg.phase==SWAP) {
+        for(uint id=gl_WorkGroupID.x;id<cfg.n;id+=gl_NumWorkGroups.x) {
+            uint digest[8],s=scratch(id);
+            uint bump=findAddress(W(16*id+8),digest);
+            if(lane()==0) {
+                for(uint i=0;i<8;i++) mem[s+8+i]=digest[i];
+                mem[s+16]=bump;
+                memoryBarrierBuffer();
+                if (atomicAdd(W(16*id+7),uint(-1))==1) push(ROUTER,id|NEW);
+            }
+        }
+    } else
+#endif
     for (uint i=gl_GlobalInvocationID.x;i<cfg.n;i+=gl_NumWorkGroups.x*32)
         if (W(16*i+9)==0) push(W(16*i),NEW|i);
     // Idle groups may retire. The last producer always rechecks the queues.

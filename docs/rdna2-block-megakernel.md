@@ -151,6 +151,134 @@ Vulkan publication protocol, sBPF specialization and correspondence to
 the C model are tested empirically. The scoped compiled audit checked
 233 declarations across two modules with zero P0 findings or warnings.
 
+## Production Block-Producer Full-Load Suite (`< 400 ms` Cold Deploy, `20 × 1,000` Token/CPI Stream & `48M`-CU Mainnet-Density Blocks)
+
+**The RX 6750 XT committed the W2 stream in 182.856 ms over BAR and
+179.696 ms with full copies.** The single-core C executor took 288.450 ms.
+Both GPU schedules reproduced the [validator producer fixture](validator-prod-bench.md)
+SHA-256 for W1 and W2, including payer debits and all 64 pool accounts.
+With this 144 KiB account set, the small differences between BAR and DMA
+in one stream do not establish a consistent winner.
+
+The comparison aligns transaction order, accounts, economic effects and
+the validator's CU denominator. The GPU starts from decoded records.
+It interprets the pinned SPL Transfer path and linked router calls, and
+specializes Token-2022 fee accounting, AMM math and the PDA syscall in
+[GLSL](../gpu/megakernel/prod.glsl). The GPU timing excludes signatures,
+message decoding, general account validation, bank services and live CU
+metering. The validator runs the full programs. Compare the rates as
+execution and commit measurements with those differences in mind.
+
+### G1 — Fresh program in an existing grid
+
+| Router image | Active new program B | Upload + directory ms | First 1,000 tx + commit ms | Total ms | 400 ms used | Mismatches |
+|---|---:|---:|---:|---:|---:|---:|
+| Market | 28,696 | 0.0051 | 4.3822 | 4.3874 | 1.097% | 0 / 1,000 |
+| Jupiter-sized | 2,892,224 | 1.2004 | 4.6480 | 5.8484 | 1.462% | 0 / 1,000 |
+
+Each fresh process starts with the grid pipeline and SPL callee ready.
+The timer starts with writing the upgradeable loader's 45-byte ProgramData
+header and linked image through coherent BAR, then publishing two directory
+entries. The grid fetches the new entry point and takes 1,000 quotes
+spanning the image through its last word. Each quote changes a transfer
+amount. The entire upload is read back and compared after timing. The
+active byte column counts new code and data, excluding the existing
+104,200-byte arena, metadata and scratch. No shader recompilation occurs
+during installation.
+
+These are size-matched benchmark contracts with 128 bytes of sBPF router
+text and a dense price table. G1 measures the GPU installation stage of
+deployment. It excludes signed BPFLoaderUpgradeable processing, ELF
+verification and relocation. Neither row executes the mainnet Jupiter ELF.
+
+### G2 — W1 token, withholding and two-hop CPI
+
+Each row is 20 consecutive blocks of 1,000 attempted transactions.
+
+| Stream | Median ms | p95 ms | p99 ms | Max ms | Wall ms | tx/s | blocks/s | VmHWM MiB | VRAM MiB | Mismatches |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| W1 BAR | 2.340 | 2.659 | 3.501 | 3.501 | 48.807 | 409,776 | 409.78 | 77.062 | 1.263 | 0 / 20,000 |
+| W1 DMA | 2.348 | 2.705 | 2.905 | 2.905 | 47.635 | 419,859 | 419.86 | 79.707 | 1.263 | 0 / 20,000 |
+| W1 + rollback BAR | 6.554 | 6.853 | 6.976 | 6.976 | 129.872 | 153,998 | 154.00 | 77.082 | 1.263 | 0 / 20,000 |
+| W1 + rollback DMA | 6.787 | 6.901 | 6.954 | 6.954 | 133.678 | 149,613 | 149.61 | 79.688 | 1.263 | 0 / 20,000 |
+
+The validator-aligned W1 block has 350 classic transfers, 200 plain
+ImmutableOwner transfers, 150 fee transfers and 300 router transactions.
+Each router calls `sol_invoke_signed_c` twice, first for classic tokens
+and then for fee settlement. The fee is 100 bps rounded up, capped at
+5,000. Agave charged **2,822,200 CU/block**, or 56,444,000 CU overall.
+Both schedules withheld 2,126,900 units.
+
+The extra stress rows add a cross-pair liquidity read and make 50 second
+hops per block exceed the payer's token balance. All 1,000 expected
+failures discarded the first hop's private writes and retained the
+5,000-lamport transaction charge. Withholding fell to 1,902,600 units.
+These rows have a different conflict graph and no validator CU attribution.
+The compact ticket DAG chains writers and records pending readers. A
+separate reachability test checks RAW, WAR and WAW order for each block.
+
+### G3 — W2 AMM, Wave32 PDA and fee CPI
+
+| Executor | Standalone block ms | Stream median ms | p95 ms | p99 / max ms | 20-block ms | tx/s | blocks/s | GCU/s | vs C | VmHWM MiB | VRAM MiB | Mismatches |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C, one core | 14.846 | 14.427 | 14.547 | 14.687 | 288.450 | 69,336 | 69.34 | 3.325 | 1.00× | 8.879 | 0 | Reference |
+| GPU BAR | 8.237 | 8.412 | 11.475 | 11.645 | 182.856 | 109,376 | 109.38 | 5.246 | 1.58× | 78.770 | 1.359 | 0 / 20,000 |
+| GPU DMA | 8.049 | 8.602 | 11.079 | 11.654 | 179.696 | 111,299 | 111.30 | 5.338 | 1.61× | 81.582 | 1.359 | 0 / 20,000 |
+
+**48M CU is the target.** A quarter of swaps take 93 virtual ticks and
+the rest take 94. Agave measured 47,941,035 CU in the standalone first
+block, 47,935,237–47,979,117 per block, and **959,200,777 CU** overall
+(47,960 CU/tx, 0.083% below 960M). GCU/s uses those measured equivalent
+units. Speedup divides the C stream wall time by each GPU stream time.
+The standalone block starts from the same initial state in a separate run.
+
+Every swap derives its vault PDA from `amm_vault`, the pool public key
+and router program ID. All 120 waves start with independent derivations,
+32 descending bump candidates per wave, using SHA-256 and Edwards
+decompression over GF(2²⁵⁵ − 19). The PDA releases one ticket.
+Pricing starts after both derivation and the preceding pool commit.
+The bump influences each tick's fee. The pool update includes reserves,
+volume, TWAP, output, digest and bump. The router settles by CPI and
+withholds 2,707,031 units across the stream. The C oracle uses OpenSSL
+and 128-bit products, independently of the shader's quotient correction.
+
+### Timing and verification
+
+The machine used an i9-12900 with the runner pinned to logical CPU 4.
+Load averages were 2.62, 3.32 and 2.57 before timing. The gfx1031 card
+had 40 CUs, the COMPUTE profile, 0% starting GPU utilization, a fully
+visible 12 GiB BAR and RADV Mesa 24.2.8. Each row used a fresh process.
+VmHWM is the process high-water mark through execution. VRAM sums the
+Vulkan memory requirements of the live device-local buffers, excluding
+driver-private allocations. Percentiles use nearest rank, so p99 is the
+maximum of 20 slots. The median averages the middle two samples.
+
+* Each timed slot builds tickets, packs records, submits one grid dispatch,
+  waits and collects statuses and committed deltas. The stream clock runs
+  continuously. Input generation, pipeline setup, initial state setup,
+  post-run hashing and verification are outside it.
+* BAR keeps accounts in VRAM and writes 73.560, 75.812 and 71.744 B/tx
+  including edges for W1, rollback and W2. Each receipt uses 52 bytes
+  for W1 or 152 for W2. DMA stages both the packet and all 576 padded
+  records into VRAM, downloads the entire account set through HOST_CACHED
+  memory and feeds the result to the next slot.
+* The [runner](../gpu/megakernel/prod_suite.h) checks every status and
+  delta against [sequential C](../gpu/megakernel/prod_reference.h).
+  It compares every padded account byte and SHA-256 at every DMA boundary
+  and after the final BAR slot. Each mint conserves 1,280,000,000,000
+  units including withheld fees. Payers spend 100,000,000 lamports per
+  stream. The additional SVMPROD1 hash covers key, owner, lamports and
+  unpadded data in validator pair order. This is a fixture digest,
+  distinct from a bank hash.
+* W1 and W2 also match the Agave and Firedancer fixture hashes. The
+  runner fails on a change to either expected digest.
+
+| Stream | SVMPROD1 SHA-256 |
+|---|---|
+| W1 | `90fce4e9384ced77a413f0a4d3994a5a438910269c3639466ccf78bc235f555f` |
+| W1 + rollback | `9ef1cd5d5d94c205d05978d1d0817c068b9c5b536771d139c8eaf8f83f3de6e5` |
+| W2 | `c0744ae486257ec06f0cbe6e3abf42091d43d9b971564a01420052ba2a2f2097` |
+
 ## Reproduction
 
 Use the pinned corpus, a Linux Vulkan 1.3 system with RADV, SDK tools,
@@ -162,4 +290,15 @@ lake build trjitt-check-env Trjitt.Gpu.BlockMegakernel
 lake env .lake/build/bin/trjitt-check-env Trjitt.Gpu.BlockMegakernel
 python3 scripts/check_no_sins.py
 REPS=11 taskset -c 8 gpu/megakernel/build_and_bench.sh
+```
+
+For the full-load suite, leave `STAGING` unset. The runner selects both
+schedules. The standalone C check requires only a C11 compiler with
+128-bit integers and OpenSSL.
+
+```sh
+taskset -c 4 gpu/megakernel/build_and_bench.sh --prod-suite
+out=$(mktemp -d)
+cc -O3 -std=c11 gpu/megakernel/prod_reference.c -lcrypto -o "$out/prod-reference"
+"$out/prod-reference"
 ```

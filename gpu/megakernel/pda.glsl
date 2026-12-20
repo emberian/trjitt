@@ -16,12 +16,23 @@ void candidate(uint seed,uint bump,out uint z[8]) {
     uint w[16];
     for (uint part=0;part<2;part++) {
         for (uint j=0;j<16;j++) w[j]=0;
+#ifdef PROD
+        // Padded amm_vault || pool key || bump || program id || marker.
+        // The bump is byte 41 in a 95-byte preimage.
+        for(uint j=0;j<8;j++) {
+            uint64_t pair=text[13027+16*seed+8*part+j];
+            w[2*j]=flip(uint(pair));
+            w[2*j+1]=flip(uint(pair>>32));
+        }
+        if(part==0) w[10]|=bump<<16;
+#else
         if (part==0) {
             w[0]=flip(seed); w[1]=(bump<<24)|0x424242;
             for (uint j=2;j<9;j++) w[j]=0x42424242;
             w[9]=0x4250726f; w[10]=0x6772616d; w[11]=0x44657269;
             w[12]=0x76656441; w[13]=0x64647265; w[14]=0x73738000;
         } else w[15]=464;
+#endif
         uint a=z[0],b=z[1],c=z[2],d=z[3],e=z[4],f=z[5],g=z[6],h=z[7];
         for (uint i=0;i<64;i++) {
             uint x=w[(i+1)&15],y=w[(i+14)&15];

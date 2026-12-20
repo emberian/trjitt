@@ -17,7 +17,7 @@ below use the extended LNSym stepper and the production relocation pass.
 namespace Trjitt.Backend.Arm64MemCallProofs
 
 open BitVec Trjitt.Sbpf Trjitt.Ir
-open Trjitt.Tactics.LnsymSim Trjitt.Tactics.FrameSpec
+open Trjitt.Tactics Trjitt.Tactics.LnsymSim Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder Trjitt.Emit.Arm64Stepper Trjitt.Emit.Arm64BranchFrames
 open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.BitVecBridges Trjitt.Backend.Arm64IsaLemmas
@@ -73,14 +73,16 @@ variable (zones : ZoneMap) (base : BitVec 64) (code : ByteArray)
   (b : CodeBuf) (env : EmitEnv) (pc i : Nat) (mw : MemWidth)
 
 theorem fastFrameLoad (dst : Reg) (off : Int16) (hd : dst.toNat < 11)
-    (lo : -256 ≤ off.toInt) (hi : off.toInt ≤ 255) (hs : b.bytes.size = 4 * i)
+    (v : Int16) (addr : frameAddr (fixedFrame4K env.ver env.cfg) mw off = .signed v)
+    (lo : -256 ≤ v.toInt) (hi : v.toInt ≤ 255) (hs : b.bytes.size = 4 * i)
     (hp : CodeBuf.IsPrefix (emitOpToBuf b env pc (.fastFrameLoad mw dst off)).bytes code) :
     Arm64StepSpec stepi_arm64_ext zones 1 (regBit (gprOf dst).toNat ||| regBit xTmp1.toNat) 0
       (AtWord base code i) (fun s t => AtWord base code (i+1) t ∧
         r (.GPR (gprOf dst)) t = setWidth 64
-          (read_mem_bytes mw.bytes.toNat (r (.GPR xFrameTop) s + BitVec.ofInt 64 off.toInt) s)) := by
-  have h := emitFastFrameLoadToBuf_spec zones base code b i mw dst off hd hs hp
-  rw [show measureFastFrameLoadWords off = 1 by simp [measureFastFrameLoadWords, lo, hi]] at h
+          (read_mem_bytes mw.bytes.toNat (r (.GPR xFrameTop) s + BitVec.ofInt 64 v.toInt) s)) := by
+  simp only [emitOpToBuf, addr] at hp
+  have h := emitFastFrameLoadToBuf_spec zones base code b i mw dst v hd hs hp
+  rw [show measureFastFrameLoadWords v = 1 by simp [measureFastFrameLoadWords, lo, hi]] at h
   exact h.conseq (fun _ h => h) (fun _ _ _ _ _ ⟨hl, hp', hr⟩ => ⟨⟨hl, hp'⟩, hr⟩)
 
 private theorem win_ne (ws : UInt8) : winRegOf ws ≠ 31#5 := by
@@ -143,11 +145,13 @@ private theorem regionStore_of_write (src : Reg) (addr : ArmState → BitVec 64)
   · exact hm'.1.of_w _ _
 
 theorem fastFrameStore (src : Reg) (off : Int16) (hd : src.toNat < 11)
-    (lo : -256 ≤ off.toInt) (hi : off.toInt ≤ 255) (hs : b.bytes.size = 4 * i)
+    (v : Int16) (addr : frameAddr (fixedFrame4K env.ver env.cfg) mw off = .signed v)
+    (lo : -256 ≤ v.toInt) (hi : v.toInt ≤ 255) (hs : b.bytes.size = 4 * i)
     (hp : CodeBuf.IsPrefix (emitOpToBuf b env pc (.fastFrameStoreReg mw src off)).bytes code) :
-    RegionStore base code i mw src (fun s => r (.GPR xFrameTop) s + BitVec.ofInt 64 off.toInt) :=
-  regionStore_of_write base code i mw src _
-    (emitFastFrameStoreRegToBuf_stur_spec _ _ base code b i mw src off hd lo hi hs hp)
+    RegionStore base code i mw src (fun s => r (.GPR xFrameTop) s + BitVec.ofInt 64 v.toInt) := by
+  simp only [emitOpToBuf, addr] at hp
+  exact regionStore_of_write base code i mw src _
+    (emitFastFrameStoreRegToBuf_stur_spec _ _ base code b i mw src v hd lo hi hs hp)
 
 theorem fastWinStore (ws : UInt8) (dst src : Reg) (off : Int16) (d : UInt16)
     (hd : src.toNat < 11) (ha : d.toNat % memWidthScale mw = 0)
@@ -157,6 +161,48 @@ theorem fastWinStore (ws : UInt8) (dst src : Reg) (off : Int16) (d : UInt16)
   regionStore_of_write base code i mw src _
     (emitFastWinStoreRegToBuf_scaled_spec _ _ base code b i (winRegOf ws) mw (gprOf src)
       d.toNat (sbpfGpr_ne_31 hd) (win_ne ws) ha hr hs hp)
+
+/-- The pin and displacement cancel for every fixed frame offset. -/
+theorem frameAddress (fp : BitVec 64) (off : Int16) (lo : -4096 ≤ off.toInt) :
+    fp - 4096#64 + BitVec.ofNat 64 (off.toInt + 4096).toNat =
+      fp + BitVec.ofInt 64 off.toInt := by
+  rw [show BitVec.ofNat 64 (off.toInt + 4096).toNat = BitVec.ofInt 64 (off.toInt + 4096) by
+    rw [← BitVec.ofInt_natCast, Int.toNat_of_nonneg (by omega)]]
+  rw [BitVec.ofInt_add, BitVec.add_comm (BitVec.ofInt 64 off.toInt), ← BitVec.add_assoc]
+  exact congrArg (· + BitVec.ofInt 64 off.toInt) (BitVec.sub_add_cancel fp 4096#64)
+
+theorem frameScaledLoad (dst : Reg) (off : Int16) (hd : dst.toNat < 11)
+    (fixed : fixedFrame4K env.ver env.cfg = true) (lo : -4096 ≤ off.toInt)
+    (ha : (off.toInt + 4096).toNat % memWidthScale mw = 0)
+    (hr : (off.toInt + 4096).toNat / memWidthScale mw < 4096) (hs : b.bytes.size = 4*i)
+    (hp : CodeBuf.IsPrefix (emitOpToBuf b env pc (.fastFrameLoad mw dst off)).bytes code) :
+    Arm64StepSpec stepi_arm64_ext zones 1 (regBit (gprOf dst).toNat) 0 (AtWord base code i)
+      (fun s t => AtWord base code (i+1) t ∧ r (.GPR (gprOf dst)) t = setWidth 64
+        (read_mem_bytes mw.bytes.toNat
+          (r (.GPR xFrameTop) s + BitVec.ofNat 64 (off.toInt + 4096).toNat) s)) := by
+  simp [emitOpToBuf, frameAddr, fixed, show 0 ≤ off.toInt + 4096 by omega, ha] at hp
+  have hn : gprOf dst ≠ xFrameTop := by
+    intro he
+    have ht := congrArg BitVec.toNat he
+    simp [gprOf, sbpfGpr, xFrameTop] at ht
+    omega
+  have h := emitFastWinLoadToBuf_spec zones base code b i xFrameTop mw (gprOf dst)
+    (off.toInt + 4096).toNat (sbpfGpr_ne_31 hd) (by decide) hn hs hp
+  rw [show measureFastWinAccessWords mw (off.toInt + 4096).toNat = 1 by
+    simp [measureFastWinAccessWords, ha, hr]] at h
+  exact h.conseq (fun _ h => h) (fun _ _ _ _ _ ⟨hl, hpc, hv⟩ => ⟨⟨hl, hpc⟩, hv⟩)
+
+theorem frameScaledStore (src : Reg) (off : Int16) (hd : src.toNat < 11)
+    (fixed : fixedFrame4K env.ver env.cfg = true) (lo : -4096 ≤ off.toInt)
+    (ha : (off.toInt + 4096).toNat % memWidthScale mw = 0)
+    (hr : (off.toInt + 4096).toNat / memWidthScale mw < 4096) (hs : b.bytes.size = 4*i)
+    (hp : CodeBuf.IsPrefix (emitOpToBuf b env pc (.fastFrameStoreReg mw src off)).bytes code) :
+    RegionStore base code i mw src (fun s =>
+      r (.GPR xFrameTop) s + BitVec.ofNat 64 (off.toInt + 4096).toNat) := by
+  simp [emitOpToBuf, frameAddr, fixed, show 0 ≤ off.toInt + 4096 by omega, ha] at hp
+  exact regionStore_of_write base code i mw src _
+    (emitFastWinStoreRegToBuf_scaled_spec _ _ base code b i xFrameTop mw (gprOf src)
+      (off.toInt + 4096).toNat (sbpfGpr_ne_31 hd) (by decide) ha hr hs hp)
 
 end Access
 
@@ -191,6 +237,180 @@ private theorem fetch_fixup {bits : Nat} {op : BitVec 32} {kind : UInt8}
     exact CodeBuf.readU32LE_of_sliceAt (CodeBuf.sliceAt_emitU32LE b _)
   have hf := applyArm64Fixups_fetch_inst_hit hl site.wf hm ha site.bound
   rwa [ext.readU32LE_eq (by simp [site.pos]), hr, site.dest] at hf
+
+private theorem wordAddr_add_imm14 (base : BitVec 64) (i j : Nat)
+    (lo : -(2^13 : Int) ≤ (j : Int) - i) (hi : (j : Int) - i < 2^13) :
+    wordAddr base i + signExtend 64 (BitVec.ofInt 14 ((j : Int) - i) ++ 0#2) = wordAddr base j := by
+  rw [← wordAddr_add_imm19 base i j (by omega) (by omega)]
+  congr 1
+  apply BitVec.eq_of_toInt_eq
+  rw [BitVec.toInt_signExtend_of_le (by omega), BitVec.toInt_signExtend_of_le (by omega)]
+  have a : (BitVec.ofInt 14 ((j : Int) - i)).toInt = (j : Int) - i :=
+    BitVec.toInt_ofInt_eq_self (by decide) lo hi
+  have c : (BitVec.ofInt 19 ((j : Int) - i)).toInt = (j : Int) - i :=
+    BitVec.toInt_ofInt_eq_self (by decide) (by omega) (by omega)
+  rw [BitVec.toInt_eq_toNat_cond] at a c
+  simp only [BitVec.toInt_eq_toNat_cond, BitVec.toNat_append, BitVec.toNat_ofNat,
+    Nat.zero_mod, Nat.shiftLeft_eq, Nat.or_zero]
+  split at a <;> split at c <;> split <;> split <;> omega
+
+private theorem testBitReg (ne : Bool) (rt : BitVec 5) (imm : BitVec 14) :
+    extractLsb' 0 5 (encodeTestBit0 ne rt imm) = rt := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro k hk
+  have h : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 := by omega
+  cases ne <;> rcases h with rfl | rfl | rfl | rfl | rfl <;>
+    simp [encodeTestBit0, BitVec.getLsbD_extractLsb', BitVec.getLsbD_or,
+      BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofNat]
+
+theorem stepTestBit0 (s : ArmState) (addr : BitVec 64) (rt : BitVec 5) (ne : Bool)
+    (imm : BitVec 14) (hr : rt ≠ 31#5) (herr : r .ERR s = .None)
+    (hpc : r .PC s = addr) (hf : fetch_inst addr s = some (encodeTestBit0 ne rt imm)) :
+    stepi_arm64_ext s =
+      w .PC (if (r (.GPR rt) s).getLsbD 0 == ne then addr + signExtend 64 (imm ++ 0#2)
+             else addr + 4#64) s := by
+  have hd : decode_raw_inst (encodeTestBit0 ne rt imm) = none := by
+    cases ne <;> simp only [encodeTestBit0, Bool.false_eq_true, ↓reduceIte] <;> trjitt_lnsym_decode
+  simp only [stepi_arm64_ext, read_err, read_pc, herr, hpc, hf, hd]
+  cases ne <;> simp only [encodeTestBit0, Bool.false_eq_true, ↓reduceIte,
+    trjitt_lnsym_decode_simp, Trjitt.Tactics.bv_zeroExtend_eq_setWidth,
+    Trjitt.Tactics.bv_extractLsb'_or, trjittLnsymExtractSimproc, BitVec.reduceOr, BitVec.zero_or,
+    BitVec.or_zero, BitVec.reduceEq, BitVec.reduceNe, trjittBvBeqConstSimproc, Bool.true_and,
+    Bool.and_true, Bool.false_and, Bool.and_false, read_gpr_zr, read_gpr, hr, getLsbD_setWidth]
+  all_goals
+    simp [hr, Trjitt.Tactics.bv_extractLsb'_or, trjittLnsymExtractSimproc,
+      BitVec.reduceOr, BitVec.zero_or, BitVec.or_zero]
+
+  · rw [show extractLsb' 0 5 (0x36000000#32 ||| setWidth 32 imm <<< 5 ||| setWidth 32 rt) = rt
+      from testBitReg false rt imm]
+  · rw [show extractLsb' 0 5 (0x37000000#32 ||| setWidth 32 imm <<< 5 ||| setWidth 32 rt) = rt
+      from testBitReg true rt imm]
+
+private theorem deltaWords (i j : Nat) :
+    (((4*j : Nat) : Int) - ((4*i : Nat) : Int)) / 4 = (j : Int) - i := by omega
+
+theorem bitBranch_spec (zones : ZoneMap) (base : BitVec 64) (rt : BitVec 5) (ne : Bool)
+    (hr : rt ≠ 31#5) (site : BranchSite b cb offs tgt i j 13)
+    (ext : CodeBufExtends (emitBitBranch b ne rt tgt true) cb) :
+    Arm64StepSpec stepi_arm64_ext zones 1 0 0 (AtWord base (applyArm64Fixups cb offs) i)
+      (fun s t => AtWord base (applyArm64Fixups cb offs)
+        (if (r (.GPR rt) s).getLsbD 0 == ne then j else i+1) t) := by
+  have patch : (patchArm64Word (UInt32.ofBitVec (encodeTestBit0 ne rt 0#14))
+      (if ne then 9 else 8) (4*i) (4*j)).toBitVec =
+      encodeTestBit0 ne rt (BitVec.ofInt 14 ((j : Int) - i)) := by
+    have low : ∀ n r, extractLsb' 0 5 (encodeTestBit0 n r 0#14) = r := by decide
+    cases ne <;> simp only [Bool.false_eq_true, ↓reduceIte, patchArm64Word,
+      UInt32.toBitVec_ofBitVec, low, deltaWords]
+  refine Arm64StepSpec.of_single ?_
+  intro s herr h
+  simp only [emitBitBranch, ↓reduceIte] at ext
+  have hf := fetch_fixup site ext h.1
+  rw [patch] at hf
+  rw [stepTestBit0 s _ rt ne _ hr herr h.2 hf, wordAddr_add_imm14 base i j site.lo site.hi, wordAddr_succ]
+  have fr := arm64Frame_w_pc zones (if (r (.GPR rt) s).getLsbD 0 == ne then wordAddr base j
+    else wordAddr base (i+1)) herr
+  exact ⟨fr, loadedArm64_of_program_eq h.1 fr.prog, by rw [r_of_w_same]; split <;> rfl⟩
+
+/-- The dead destination is preserved. The second guest PC supplies the
+    displacement for either ALU width. -/
+theorem fusedAndOne (zones : ZoneMap) (base : BitVec 64) (env : EmitEnv) (pc : Nat)
+    (is32 ne : Bool) (dst src : Reg) (off : Int16) (hd : dst.toNat < 11)
+    (near : env.bitNear (env.pcToBlockId (jumpPcOf (pc+1) off)) = true)
+    (site : BranchSite b cb offs (env.pcToBlockId (jumpPcOf (pc+1) off)) i j 13)
+    (ext : CodeBufExtends (emitOpToBuf b env pc
+      (.fusedCmpBranch is32 true .and (if ne then .ne else .eq) dst src off 1 0)) cb) :
+    Arm64StepSpec stepi_arm64_ext zones 1 0 0 (AtWord base (applyArm64Fixups cb offs) i)
+      (fun s t => AtWord base (applyArm64Fixups cb offs)
+        (if (r (.GPR (gprOf dst)) s).getLsbD 0 == ne then j else i+1) t) := by
+  apply bitBranch_spec zones base _ ne (sbpfGpr_ne_31 hd) site
+  cases ne <;> simp only [emitOpToBuf, Bool.false_eq_true, ↓reduceIte, near] at ext <;> exact ext
+
+private theorem cbz32_patched (zones : ZoneMap) (base : BitVec 64) (rt : BitVec 5)
+    (hr : rt ≠ 31#5) (site : BranchSite b cb offs tgt i j 18)
+    (ext : CodeBufExtends (emitFixupWord b (encodeCbz32 rt 0#19) tgt 6) cb) :
+    Arm64StepSpec stepi_arm64_ext zones 1 0 0 (AtWord base (applyArm64Fixups cb offs) i)
+      (fun s t => AtWord base (applyArm64Fixups cb offs)
+        (if setWidth 32 (r (.GPR rt) s) = 0#32 then j else i+1) t) := by
+  refine Arm64StepSpec.of_single ?_
+  intro s herr h
+  have hf := fetch_fixup site ext h.1
+  have low : ∀ r, extractLsb' 0 5 (encodeCbz32 r 0#19) = r := by decide
+  simp only [patchArm64Word, UInt32.toBitVec_ofBitVec, low, deltaWords] at hf
+  have he := stepi_ext_eq_stepi_of_decode herr h.2 hf (decode_encodeCbz32 rt _)
+    ⟨trivial, trivial⟩ (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
+  rw [he, Trjitt.Backend.Arm64IsaLemmas.stepi_encodeCbz32 s _ _ _ hr herr h.2 hf,
+    wordAddr_add_imm19 base i j site.lo site.hi, wordAddr_succ]
+  have fr := arm64Frame_w_pc zones (if setWidth 32 (r (.GPR rt) s) = 0#32 then wordAddr base j
+    else wordAddr base (i+1)) herr
+  exact ⟨fr, loadedArm64_of_program_eq h.1 fr.prog, by rw [r_of_w_same]; split <;> rfl⟩
+
+private theorem cbnz32_patched (zones : ZoneMap) (base : BitVec 64) (rt : BitVec 5)
+    (hr : rt ≠ 31#5) (site : BranchSite b cb offs tgt i j 18)
+    (ext : CodeBufExtends (emitFixupWord b (encodeCbnz32 rt 0#19) tgt 7) cb) :
+    Arm64StepSpec stepi_arm64_ext zones 1 0 0 (AtWord base (applyArm64Fixups cb offs) i)
+      (fun s t => AtWord base (applyArm64Fixups cb offs)
+        (if setWidth 32 (r (.GPR rt) s) ≠ 0#32 then j else i+1) t) := by
+  refine Arm64StepSpec.of_single ?_
+  intro s herr h
+  have hf := fetch_fixup site ext h.1
+  have low : ∀ r, extractLsb' 0 5 (encodeCbnz32 r 0#19) = r := by decide
+  simp only [patchArm64Word, UInt32.toBitVec_ofBitVec, low, deltaWords] at hf
+  have he := stepi_ext_eq_stepi_of_decode herr h.2 hf (decode_encodeCbnz32 rt _)
+    ⟨trivial, trivial⟩ (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
+  rw [he, Trjitt.Backend.Arm64IsaLemmas.stepi_encodeCbnz32 s _ _ _ hr herr h.2 hf,
+    wordAddr_add_imm19 base i j site.lo site.hi, wordAddr_succ]
+  have fr := arm64Frame_w_pc zones (if setWidth 32 (r (.GPR rt) s) ≠ 0#32 then wordAddr base j
+    else wordAddr base (i+1)) herr
+  exact ⟨fr, loadedArm64_of_program_eq h.1 fr.prog, by rw [r_of_w_same]; split <;> rfl⟩
+
+/-- Both ordinary and fused zero comparisons use this relocated branch.
+    W-register comparisons deliberately ignore the upper 32 bits. -/
+theorem zeroBranch_spec (zones : ZoneMap) (base : BitVec 64) (rt : BitVec 5) (is32 ne : Bool)
+    (hr : rt ≠ 31#5) (site : BranchSite b cb offs tgt i j 18)
+    (ext : CodeBufExtends (emitZeroBranch b is32 ne rt tgt true) cb) :
+    Arm64StepSpec stepi_arm64_ext zones 1 0 0 (AtWord base (applyArm64Fixups cb offs) i)
+      (fun s t =>
+        let x := r (.GPR rt) s
+        let test := if is32 then
+                      if ne then decide (setWidth 32 x ≠ 0#32) else decide (setWidth 32 x = 0#32)
+                    else if ne then decide (x ≠ 0#64) else decide (x = 0#64)
+        AtWord base (applyArm64Fixups cb offs) (if test then j else i+1) t) := by
+  cases is32 <;> cases ne <;> simp only [Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq]
+  · exact (stepSpec_cbz64_patched zones base rt hr i j site.lo site.hi).conseq
+      (fun _ ⟨hl,hpc⟩ => ⟨hpc, fetch_fixup site (op := encodeCbz64 rt 0#19) (kind := 3) ext hl⟩)
+      (fun _ _ _ h hf hp => ⟨loadedArm64_of_program_eq h.1 hf.prog, by rw [hp]; split <;> rfl⟩)
+  · exact (stepSpec_cbnz64_patched zones base rt hr i j site.lo site.hi).conseq
+      (fun _ ⟨hl,hpc⟩ => ⟨hpc, fetch_fixup site (op := encodeCbnz64 rt 0#19) (kind := 4) ext hl⟩)
+      (fun _ _ _ h hf hp => ⟨loadedArm64_of_program_eq h.1 hf.prog, by rw [hp]; split <;> rfl⟩)
+  · exact cbz32_patched zones base rt hr site ext
+  · exact cbnz32_patched zones base rt hr site ext
+
+theorem lowBitTest (x : BitVec 64) (is32 ne : Bool) :
+    (let zero := if is32 then decide (setWidth 32 x &&& 1#32 = 0#32)
+                 else decide (x &&& 1#64 = 0#64)
+     if ne then !zero else zero) = (x.getLsbD 0 == ne) := by
+  simp only [BitVec.and_one_eq_setWidth_ofBool_getLsbD,
+    show (setWidth 32 x).getLsbD 0 = x.getLsbD 0 by simp]
+  cases is32 <;> cases ne <;> cases x.getLsbD 0 <;> decide
+
+theorem jccZero (zones : ZoneMap) (base : BitVec 64) (env : EmitEnv) (pc : Nat)
+    (is32 ne : Bool) (dst : Reg) (off : Int16) (hd : dst.toNat < 11)
+    (near : env.isNearBlock (env.pcToBlockId (jumpPcOf pc off)) = true)
+    (site : BranchSite b cb offs (env.pcToBlockId (jumpPcOf pc off)) i j 18)
+    (ext : CodeBufExtends (emitOpToBuf b env pc
+      (if is32 then .jcc32Imm (if ne then .ne else .eq) dst off 0
+       else .jcc64Imm (if ne then .ne else .eq) dst off 0)) cb) :
+    Arm64StepSpec stepi_arm64_ext zones 1 0 0 (AtWord base (applyArm64Fixups cb offs) i)
+      (fun s t =>
+        let x := r (.GPR (gprOf dst)) s
+        let test := if is32 then
+                      if ne then decide (setWidth 32 x ≠ 0#32) else decide (setWidth 32 x = 0#32)
+                    else if ne then decide (x ≠ 0#64) else decide (x = 0#64)
+        AtWord base (applyArm64Fixups cb offs) (if test then j else i+1) t) := by
+  apply zeroBranch_spec zones base _ is32 ne (sbpfGpr_ne_31 hd) site
+  have hz : zeroTest (if ne then .ne else .eq) 0 = true := by cases ne <;> rfl
+  have hn : ((if ne then JmpCond.ne else .eq) == .ne) = ne := by cases ne <;> rfl
+  cases is32 <;> simp only [Bool.false_eq_true, ↓reduceIte, emitOpToBuf, near, emitImmJcc, hz, hn] at ext <;> exact ext
 
 theorem emitBToTarget_spec (zones : ZoneMap) (base : BitVec 64)
     (site : BranchSite b cb offs tgt i j 25) (ext : CodeBufExtends (emitBToTarget b tgt) cb) :
@@ -372,7 +592,7 @@ theorem fusedCmpBranch_add64 (zones : ZoneMap) (base : BitVec 64) (env : EmitEnv
     (pc : Nat) (cond : JmpCond) (dst src : Reg) (off : Int16) (delta imm : Int32)
     (hd : dst.toNat < 11) (hn : cond ≠ .set)
     (ha : 0 < delta.toInt ∧ delta.toInt < 4096)
-    (hc : 0 ≤ imm.toInt ∧ imm.toInt < 4096)
+    (hz : zeroTest cond imm = false) (hc : 0 ≤ imm.toInt ∧ imm.toInt < 4096)
     (near : env.isNearBlock (env.pcToBlockId (jumpPcOf (pc+1) off)) = true)
     (hw : CodeBufFixupsWf b)
     (site : BranchSite ((b.emitArm64Word
@@ -389,7 +609,7 @@ theorem fusedCmpBranch_add64 (zones : ZoneMap) (base : BitVec 64) (env : EmitEnv
           then j else i+3) t ∧ r (.GPR (gprOf dst)) t = value s) := by
   intro value
   have hns : (cond == .set) = false := by cases cond <;> first | rfl | contradiction
-  simp [emitOpToBuf, emitAlu64ImmToBuf, emitCmp64FlagsToBuf, near, hns,
+  simp [emitOpToBuf, emitImmJcc, hz, emitAlu64ImmToBuf, emitCmp64FlagsToBuf, near, hns,
     ha.1, ha.2, show delta.toInt ≠ 0 by omega, hc.1, hc.2] at ext
   let rd := gprOf dst
   let a := BitVec.ofNat 12 delta.toInt.toNat
@@ -578,6 +798,7 @@ private theorem cmp32_immediate (zones : ZoneMap) (addr : BitVec 64) (rn : BitVe
 
 theorem jcc32Imm_eq (zones : ZoneMap) (base : BitVec 64) (env : EmitEnv)
     (pc : Nat) (dst : Reg) (off : Int16) (imm : Int32) (small : imm.toUInt32.toNat < 4096)
+    (hz : zeroTest .eq imm = false)
     (near : env.isNearBlock (env.pcToBlockId (jumpPcOf pc off)) = true)
     (hw : CodeBufFixupsWf b)
     (site : BranchSite (b.emitArm64Word (encodeCmpImm32 (gprOf dst)
@@ -592,7 +813,7 @@ theorem jcc32Imm_eq (zones : ZoneMap) (base : BitVec 64) (env : EmitEnv)
     apply BitVec.eq_of_toNat_eq
     change (zeroExtend 32 c).toNat = imm.toUInt32.toNat
     simp only [c, zeroExtend_eq_setWidth, toNat_setWidth, toNat_ofNat]; omega
-  simp only [emitOpToBuf, emitCmp32FlagsToBuf, small, near, ↓reduceIte,
+  simp only [emitOpToBuf, emitImmJcc, hz, emitCmp32FlagsToBuf, small, near, ↓reduceIte,
     show (JmpCond.eq == .set) = false from rfl, Bool.false_eq_true] at ext
   have step := cmp32_immediate zones (wordAddr base i) (gprOf dst) c
   rw [hx] at step
@@ -609,6 +830,7 @@ theorem fusedCmpBranch_add32_eq {b cb : CodeBuf} {offs : Array UInt32} {i j : Na
     (dst src : Reg) (off : Int16) (delta imm : Int32)
     (hd : dst.toNat < 11) (hv : env.ver.explicitSignExt = true)
     (ha : 0 < delta.toInt ∧ delta.toInt < 4096) (small : imm.toUInt32.toNat < 4096)
+    (hz : zeroTest .eq imm = false)
     (near : env.isNearBlock (env.pcToBlockId (jumpPcOf (pc+1) off)) = true)
     (hw : CodeBufFixupsWf b)
     (site : BranchSite ((b.emitArm64Word
@@ -633,9 +855,9 @@ theorem fusedCmpBranch_add32_eq {b cb : CodeBuf} {offs : Array UInt32} {i j : Na
     simp [emitOpToBuf, emitAlu32ImmToBuf, alu32NeedsSext, hv, ha.1, ha.2,
       show delta.toInt ≠ 0 by omega] at ext
     exact ext
-  have h2 := jcc32Imm_eq (i := i+1) zones base env (pc+1) dst off imm small near
+  have h2 := jcc32Imm_eq (i := i+1) zones base env (pc+1) dst off imm small hz near
     (hw.emitArm64Word op) site htail
-  simp only [emitOpToBuf, emitCmp32FlagsToBuf, small, near, ↓reduceIte,
+  simp only [emitOpToBuf, emitImmJcc, hz, emitCmp32FlagsToBuf, small, near, ↓reduceIte,
     show (JmpCond.eq == .set) = false from rfl, Bool.false_eq_true] at htail
   have he := before_word ((CodeBufExtends.emitFixupWord _ (encodeBcond Cond.eq 0#19) _
     fixupBcond19 site.fits).trans htail)
@@ -1422,16 +1644,16 @@ theorem entry_context (buf : ByteArray) : contextRegs 0x20000#64 (entry buf) non
 /-- Boundaries are just before MOV, before EXIT and after RET.
 The guest CU is 100 and 99 at the first two points. The native register
 already holds 98 at both because the header charged both slots. -/
-def afterHeader := runSteps stepi_arm64_ext 67 (entry bytes)
+def afterHeader := runSteps stepi_arm64_ext 68 (entry bytes)
 def afterMov := stepi_arm64_ext afterHeader
 def returned := runSteps stepi_arm64_ext 17 afterMov
 def stopped := haltRel 0x20000#64 0x40000#64 0x80000#64
 
 def Execution : Prop :=
   bytes.size < 65536 ∧
-  r .PC (runSteps stepi_arm64_ext 65 (entry bytes)) = 0x10104#64 ∧
-  r .PC afterHeader = 0x1010c#64 ∧ Boundary afterHeader start 2 ∧
-  r .PC afterMov = 0x10110#64 ∧ Boundary afterMov moved 1 ∧
+  r .PC (runSteps stepi_arm64_ext 66 (entry bytes)) = 0x10108#64 ∧
+  r .PC afterHeader = 0x10110#64 ∧ Boundary afterHeader start 2 ∧
+  r .PC afterMov = 0x10114#64 ∧ Boundary afterMov moved 1 ∧
   stopped .ok result returned
 
 theorem layout :
@@ -1455,7 +1677,7 @@ private def simulation (cert : Execution) : Arm64BlockSim ir plan defaultSyscall
     | some blk =>
       rw [he] at hl
       have hb : blk.blockMaxCu = 2 := Option.some.inj hl
-      refine ⟨rfl,blk,he,?_,67,afterHeader,stepN_arm64HostMachine_of_runSteps _ _,?_⟩
+      refine ⟨rfl,blk,he,?_,68,afterHeader,stepN_arm64HostMachine_of_runSteps _ _,?_⟩
       · rw [hb]; decide
       · rw [hb]
         exact .next cert.2.2.2.1 layout.2 packed_steps.1
@@ -1495,10 +1717,10 @@ theorem compileArm64_e2e :
     result.getReg 0 = 42 ∧ result.cu = 98 ∧ result.pc = 1 ∧
     CodeBuf.LoadedArm64 (entry bytes) 0x10000#64 bytes ∧
     contextRegs 0x20000#64 (entry bytes) nonVacSbpfVm0 ∧
-    StepN arm64HostMachine 85 (entry bytes) returned ∧
+    StepN arm64HostMachine 86 (entry bytes) returned ∧
     haltRel 0x20000#64 0x40000#64 0x80000#64 .ok result returned :=
   ⟨accepted,compiled,guest,by decide,by decide,rfl,blockSim.loaded start _ ⟨rfl,rfl⟩,
-    entry_context _,(stepN_arm64HostMachine_of_runSteps 67 (entry bytes)).trans
+    entry_context _,(stepN_arm64HostMachine_of_runSteps 68 (entry bytes)).trans
       ((stepN_arm64HostMachine_of_runSteps 1 afterHeader).trans
         (stepN_arm64HostMachine_of_runSteps 17 afterMov)), execution.2.2.2.2.2.2⟩
 
@@ -1517,10 +1739,19 @@ end MovExit
 #trjitt_verify_axioms loadedArm64_write_mem_bytes
 #trjitt_verify_axioms loadedArm64_write_disjoint
 #trjitt_verify_axioms arm64_guestMem_writeRegion
+#trjitt_verify_axioms frameAddress
+#trjitt_verify_axioms frameScaledLoad
+#trjitt_verify_axioms frameScaledStore
 #trjitt_verify_axioms fastFrameLoad
 #trjitt_verify_axioms fastWinLoad
 #trjitt_verify_axioms fastFrameStore
 #trjitt_verify_axioms fastWinStore
+#trjitt_verify_axioms stepTestBit0
+#trjitt_verify_axioms bitBranch_spec
+#trjitt_verify_axioms fusedAndOne
+#trjitt_verify_axioms zeroBranch_spec
+#trjitt_verify_axioms jccZero
+#trjitt_verify_axioms lowBitTest
 #trjitt_verify_axioms emitBToTarget_spec
 #trjitt_verify_axioms emitBcondToTarget_spec
 #trjitt_verify_axioms flags_branch

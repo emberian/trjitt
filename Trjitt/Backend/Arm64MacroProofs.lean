@@ -1690,6 +1690,34 @@ theorem emitMacroToBuf_pubkeyEqBranch_body_spec (zones : ZoneMap) (base : BitVec
   rw [ht1_14']
   exact pubkey_eq_iff_xor_or_zero _ _ _ _ _ _ _ _
 
+/-- One signed-offset pair on either a frame or a guarded window. -/
+theorem pair64Load_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : ByteArray)
+    (b : CodeBuf) (wOff : Nat) (rn : BitVec 5) (r1 r2 : Reg) (d : Nat)
+    (hn : rn ≠ 31#5)
+    (hr1 : r1.toNat < 11) (hr2 : r2.toNat < 11) (hne12 : r1 ≠ r2)
+    (hal : d % 8 = 0) (hle : d ≤ 504)
+    (hsz : b.bytes.size = 4 * wOff)
+    (hpre : CodeBuf.IsPrefix (b.emitArm64Word (Pair64.word ⟨true, rn, r1, r2, d⟩)).bytes finalBuf) :
+    Arm64StepSpec stepi_arm64_ext zones 1 (regBit (gprOf r1).toNat ||| regBit (gprOf r2).toNat) 0
+      (fun s => CodeBuf.LoadedArm64 s base finalBuf ∧ r .PC s = wordAddr base wOff)
+      (fun s s' =>
+        let p := r (.GPR rn) s
+        CodeBuf.LoadedArm64 s' base finalBuf ∧ r .PC s' = wordAddr base (wOff + 1) ∧
+        r (.GPR (gprOf r1)) s' = read_mem_bytes 8 (p + BitVec.ofNat 64 d) s ∧
+        r (.GPR (gprOf r2)) s' = read_mem_bytes 8 (p + BitVec.ofNat 64 (d + 8)) s) := by
+  have himm : ((BitVec.signExtend 64 (BitVec.ofInt 7 (Int.ofNat (d / 8)))) <<< 3) = BitVec.ofNat 64 d :=
+    signExtend_imm7_lsl3_ofNat d hal hle
+  exact (stepSpec_ldp64Signed zones (wordAddr base wOff) (gprOf r1) (gprOf r2) rn
+      (BitVec.ofInt 7 (Int.ofNat (d / 8))) (sbpfGpr_ne_31 hr1) (sbpfGpr_ne_31 hr2) (sbpfGpr_inj hr1 hr2 hne12)).conseq
+    (fun s ⟨hl, hpc⟩ => ⟨hpc, fetch_inst_of_emitArm64Word hl hpre hsz, fun hc => absurd hc hn⟩)
+    (fun s s' _ ⟨hl, _⟩ hf ⟨hpc', h1, h2⟩ => by
+      have hsp := read_mem_bytes_16_split (r (.GPR rn) s + BitVec.ofNat 64 d) s
+      have ha8 : r (.GPR rn) s + BitVec.ofNat 64 d + 8#64 =
+          r (.GPR rn) s + BitVec.ofNat 64 (d + 8) := by
+        rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp
+      exact ⟨loadedArm64_of_program_eq hl hf.prog, by rw [hpc', wordAddr_succ],
+             by rw [h1, himm, hsp.1], by rw [h2, himm, hsp.2, ha8]⟩)
+
 /-- **Macro 18 (`winLoadPair64`):** 1-instruction 128-bit `LDP Xt1, Xt2, [xWin, #d]` directly on
     `emitMacroToBuf .winLoadPair64` (`d % 8 = 0 ∧ d ≤ 504 ∧ r1 ≠ r2`) via `signExtend_imm7_lsl3_eq_ofInt`! -/
 theorem emitMacroToBuf_winLoadPair64_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : ByteArray)
@@ -1712,18 +1740,35 @@ theorem emitMacroToBuf_winLoadPair64_spec (zones : ZoneMap) (base : BitVec 64) (
   unfold emitMacroToBuf at hpre
   dsimp only at hpre
   simp only [hcond, ↓reduceIte] at hpre
+  exact pair64Load_spec zones base finalBuf b wOff (winRegOf r0) r1 r2 d (winRegOf_ne_31 r0)
+    hr1 hr2 hne12 hal hle hsz hpre
+
+/-- One signed-offset pair on either a frame or a guarded window. -/
+theorem pair64Store_spec (zones : ZoneMap) (zMod : UInt8)
+    (base : BitVec 64) (finalBuf : ByteArray)
+    (b : CodeBuf) (wOff : Nat) (rn : BitVec 5) (r1 r2 : Reg) (d : Nat)
+    (hn : rn ≠ 31#5)
+    (hr1 : r1.toNat < 11) (hr2 : r2.toNat < 11)
+    (hal : d % 8 = 0) (hle : d ≤ 504)
+    (hsz : b.bytes.size = 4 * wOff)
+    (hpre : CodeBuf.IsPrefix (b.emitArm64Word (Pair64.word ⟨false, rn, r1, r2, d⟩)).bytes finalBuf) :
+    Arm64StepSpec stepi_arm64_ext zones 1 0 zMod
+      (fun s => CodeBuf.LoadedArm64 s base finalBuf ∧ r .PC s = wordAddr base wOff ∧
+        ∀ a : BitVec 64, (zMod &&& zones a == 0) = true →
+          (write_mem_bytes 16 (r (.GPR rn) s + BitVec.ofNat 64 d)
+            ((r (.GPR (gprOf r2)) s ++ r (.GPR (gprOf r1)) s).cast (by decide)) s).mem a = s.mem a)
+      (fun s s' => CodeBuf.LoadedArm64 s' base finalBuf ∧ r .PC s' = wordAddr base (wOff + 1) ∧
+        s' = w .PC (wordAddr base (wOff + 1))
+          (write_mem_bytes 16 (r (.GPR rn) s + BitVec.ofNat 64 d)
+            ((r (.GPR (gprOf r2)) s ++ r (.GPR (gprOf r1)) s).cast (by decide)) s)) := by
   have himm : ((BitVec.signExtend 64 (BitVec.ofInt 7 (Int.ofNat (d / 8)))) <<< 3) = BitVec.ofNat 64 d :=
     signExtend_imm7_lsl3_ofNat d hal hle
-  exact (stepSpec_ldp64Signed zones (wordAddr base wOff) (gprOf r1) (gprOf r2) (winRegOf r0)
-      (BitVec.ofInt 7 (Int.ofNat (d / 8))) (sbpfGpr_ne_31 hr1) (sbpfGpr_ne_31 hr2) (sbpfGpr_inj hr1 hr2 hne12)).conseq
-    (fun s ⟨hl, hpc⟩ => ⟨hpc, fetch_inst_of_emitArm64Word hl hpre hsz, fun hc => absurd hc (winRegOf_ne_31 r0)⟩)
-    (fun s s' _ ⟨hl, _⟩ hf ⟨hpc', h1, h2⟩ => by
-      have hsp := read_mem_bytes_16_split (r (.GPR (winRegOf r0)) s + BitVec.ofNat 64 d) s
-      have ha8 : r (.GPR (winRegOf r0)) s + BitVec.ofNat 64 d + 8#64 =
-          r (.GPR (winRegOf r0)) s + BitVec.ofNat 64 (d + 8) := by
-        rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp
-      exact ⟨loadedArm64_of_program_eq hl hf.prog, by rw [hpc', wordAddr_succ],
-             by rw [h1, himm, hsp.1], by rw [h2, himm, hsp.2, ha8]⟩)
+  exact (stepSpec_stp64Signed zones zMod (wordAddr base wOff) (gprOf r1) (gprOf r2) rn
+      (BitVec.ofInt 7 (Int.ofNat (d / 8))) (sbpfGpr_ne_31 hr1) (sbpfGpr_ne_31 hr2)).conseq
+    (fun s ⟨hl, hpc, hz⟩ => ⟨hpc, fetch_inst_of_emitArm64Word hl hpre hsz,
+      fun hc => absurd hc hn, by rwa [himm]⟩)
+    (fun s s' _ ⟨hl, _, _⟩ hf ⟨hpc', hst⟩ =>
+      ⟨loadedArm64_of_program_eq hl hf.prog, by rw [hpc', wordAddr_succ], by rw [hst, himm, wordAddr_succ]⟩)
 
 /-- **Macro 19 (`winStorePair64`):** 1-instruction 128-bit `STP Xt1, Xt2, [xWin, #d]` directly on
     `emitMacroToBuf .winStorePair64` (`d % 8 = 0 ∧ d ≤ 504`) via `signExtend_imm7_lsl3_eq_ofInt`! -/
@@ -1750,14 +1795,53 @@ theorem emitMacroToBuf_winStorePair64_spec (zones : ZoneMap) (zMod : UInt8)
   unfold emitMacroToBuf at hpre
   dsimp only at hpre
   simp only [hcond, ↓reduceIte] at hpre
-  have himm : ((BitVec.signExtend 64 (BitVec.ofInt 7 (Int.ofNat (d / 8)))) <<< 3) = BitVec.ofNat 64 d :=
-    signExtend_imm7_lsl3_ofNat d hal hle
-  exact (stepSpec_stp64Signed zones zMod (wordAddr base wOff) (gprOf r1) (gprOf r2) (winRegOf r0)
-      (BitVec.ofInt 7 (Int.ofNat (d / 8))) (sbpfGpr_ne_31 hr1) (sbpfGpr_ne_31 hr2)).conseq
-    (fun s ⟨hl, hpc, hz⟩ => ⟨hpc, fetch_inst_of_emitArm64Word hl hpre hsz,
-      fun hc => absurd hc (winRegOf_ne_31 r0), by rwa [himm]⟩)
-    (fun s s' _ ⟨hl, _, _⟩ hf ⟨hpc', hst⟩ =>
-      ⟨loadedArm64_of_program_eq hl hf.prog, by rw [hpc', wordAddr_succ], by rw [hst, himm, wordAddr_succ]⟩)
+  exact pair64Store_spec zones zMod base finalBuf b wOff (winRegOf r0) r1 r2 d (winRegOf_ne_31 r0)
+    hr1 hr2 hal hle hsz hpre
+
+/-- Selection preserves the mapping between scalar registers and byte
+    addresses, even for descending accesses. -/
+theorem adjacent64_layout (load : Bool) (rn : BitVec 5) (r s : Reg) (a b : Int) (p : Pair64)
+    (h : adjacent64 load rn r s a b = some p) :
+    p.rn = rn ∧ p.load = load ∧ p.d % 8 = 0 ∧ p.d ≤ 504 ∧ (load → p.lo ≠ p.hi) ∧
+    ((p.lo = r ∧ p.hi = s ∧ a = p.d ∧ b = a + 8) ∨
+     (p.lo = s ∧ p.hi = r ∧ b = p.d ∧ a = b + 8)) := by
+  unfold adjacent64 at h
+  dsimp only at h
+  split at h
+  · contradiction
+  rename_i ok
+  have distinct : load → r ≠ s := by
+    intro hl he
+    simp [hl, he] at ok
+  have lower : 0 ≤ min a b := by
+    apply Classical.byContradiction
+    intro hneg
+    simp [show min a b < 0 by omega] at ok
+  have upper : min a b ≤ 504 := by
+    apply Classical.byContradiction
+    intro hneg
+    simp [show 504 < min a b by omega] at ok
+  have align : min a b % 8 = 0 := by
+    apply Classical.byContradiction
+    intro hneg
+    simp [hneg] at ok
+  split at h
+  · rename_i ha
+    simp at ha h
+    subst p
+    exact ⟨rfl, rfl, by dsimp; omega, by dsimp; omega, distinct,
+      Or.inl ⟨rfl, rfl, by dsimp; omega, ha.symm⟩⟩
+  split at h
+  · rename_i hb
+    simp at hb h
+    subst p
+    exact ⟨rfl, rfl, by dsimp; omega, by dsimp; omega, fun hl => Ne.symm (distinct hl),
+      Or.inr ⟨rfl, rfl, by dsimp; omega, hb.symm⟩⟩
+  contradiction
+
+#trjitt_verify_axioms adjacent64_layout
+#trjitt_verify_axioms pair64Load_spec
+#trjitt_verify_axioms pair64Store_spec
 
 -- AxiomGate verification across ALL 19 `MacroKind`s!
 #trjitt_verify_axioms emitMacroToBuf_rot64Imm_spec

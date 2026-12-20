@@ -567,6 +567,11 @@ def stepi_arm64_ext (s : ArmState) : ArmState :=
           let lhs := r (.GPR rn) s
           let rhs := (read_gpr_zr 32 rm s).setWidth 64
           write_pstate (AddWithCarry lhs (~~~rhs) 1#1).snd (w .PC (pc + 4#64) s)
+        -- TBZ/TBNZ Wt, #0, label. Both widths read the same low bit.
+        | [0011011, op:1, 00000, imm:14, rt:5] =>
+          let bit := (read_gpr_zr 32 rt s).getLsbD 0
+          let delta := BitVec.signExtend 64 (imm ++ 0#2)
+          w .PC (if bit == (op == 1#1) then pc + delta else pc + 4#64) s
         | _ => write_err (.Unimplemented s!"Could not decode instruction {i} at PC {pc}!") s
       | some ai => exec_inst_arm64_ext ai s
   | _ => s

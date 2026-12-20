@@ -643,21 +643,25 @@ private theorem applyCertifiedScannerLoop_inv (p1 : PackedIrProg) (fl : ProgFlag
           fuel (pc + r.span) (winScanAdvance p1 r.span pc winSt) (by rw [hWinSt, winScanAdvance_eq])
           p2'' (by omega) (by omega) hinv'
 
-/-- Top-level driver applying a certified scanner builder to any `PackedIrProg`,
-    using `@[csimp]`-accelerated `computeVerifiedLiveness` (`O(changed edges)`). -/
+/-- Share a single flag scan with callers that already need it for flow analysis. -/
+@[inline] def applyCertifiedScannerWithFlags
+    (mkScanner : (p : PackedIrProg) → (fl : ProgFlags) → (exitMask : UInt16) → (live : ByteArray) →
+      CertifiedScanner p fl exitMask live)
+    (p : PackedIrProg) (fl : ProgFlags) (_ : fl = scanProgFlags p) : PackedIrProg :=
+  if fl.hasMacroOp then p
+  else
+    let (exitMask, live) := computeVerifiedLiveness p fl
+    applyCertifiedScannerLoop p fl exitMask live (mkScanner p fl exitMask live)
+      p.numSlots 0 ((.any, .any), (.empty, .empty)) (show ((.any, .any), (.empty, .empty)) = winScanState p 0 from rfl) p
+
+/-- Top-level driver applying a certified scanner builder to any `PackedIrProg`. -/
 def applyCertifiedScanner
     (mkScanner : (p : PackedIrProg) → (fl : ProgFlags) → (exitMask : UInt16) → (live : ByteArray) →
       CertifiedScanner p fl exitMask live)
     (p : PackedIrProg) : PackedIrProg :=
   if p.slots.size = 16 * p.numSlots then
-    let fl := scanProgFlags p
-    if fl.hasMacroOp then p
-    else
-      let (exitMask, live) := computeVerifiedLiveness p fl
-      applyCertifiedScannerLoop p fl exitMask live (mkScanner p fl exitMask live)
-        p.numSlots 0 ((.any, .any), (.empty, .empty)) (show ((.any, .any), (.empty, .empty)) = winScanState p 0 from rfl) p
-  else
-    p
+    applyCertifiedScannerWithFlags mkScanner p (scanProgFlags p) rfl
+  else p
 
 /-- **Generic Greedy Rewriter Soundness Theorem (`applyCertifiedScanner_sound`):**
     ANY certified scanner applied via `applyCertifiedScanner` preserves `entryPc`, `numSlots`,
@@ -672,10 +676,9 @@ theorem applyCertifiedScanner_sound
     (∀ (sys : SyscallHandler), SyscallPcWf sys → ∀ (fuel : Nat) (st : VmState), EntryState p st →
       OutcomeObsEq (packedSemantics.runFuel (applyCertifiedScanner mkScanner p) sys fuel st)
                    (packedSemantics.runFuel p sys fuel st)) := by
-  unfold applyCertifiedScanner
+  unfold applyCertifiedScanner applyCertifiedScannerWithFlags
   split
   · rename_i hsz
-    dsimp only
     split
     · exact ⟨rfl, rfl, id, fun _ _ _ _ _ => OutcomeObsEq.refl _⟩
     · rename_i hmacro

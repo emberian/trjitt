@@ -488,6 +488,69 @@ theorem fastSparseLivenessFixpoint_sound (p : PackedIrProg) (exitMask : UInt16) 
   rw [← livenessFixpoint_eq_sparseWorklist]
   exact livenessFixpoint_sound p exitMask live hsz
 
+/-- The original wrapper is compiled before the worklist rewrite is registered.
+    Rewrite the wrapper too, so its downstream callers actually use the worklist. -/
+def computeSparseLiveness (p : PackedIrProg) (fl : ProgFlags) : UInt16 × ByteArray :=
+  let exitMask : UInt16 := if fl.hasIntCalls then 0x003F else exitUseMask
+  let init := zeroByteArray (2 * p.numSlots)
+  (exitMask, fastSparseLivenessFixpoint p exitMask init (zeroByteArray_size _))
+
+@[csimp] theorem computeVerifiedLiveness_eq_sparse :
+    @computeVerifiedLiveness = @computeSparseLiveness := by
+  funext p fl
+  unfold computeVerifiedLiveness computeSparseLiveness
+  rw [livenessFixpoint_eq_sparseWorklist]
+
+/-- Only the low byte participates in classification. Unknown tags decode as macros. -/
+private def scanTags (p : PackedIrProg) : Nat → Nat → ProgFlags → ProgFlags
+  | 0, _, fl => fl
+  | rem + 1, i, fl =>
+    let tag := IrOpView.byte0 (p.getSlotRaw i).1
+    let fl' :=
+      if tag == 15 then { fl with hasCallImm := true }
+      else if tag == 17 then { fl with hasCallReg := true }
+      else if 28 ≤ tag then { fl with hasMacroOp := true }
+      else fl
+    scanTags p rem (i + 1) fl'
+
+private theorem scanTags_eq (p : PackedIrProg) (n i : Nat) (fl : ProgFlags) :
+    scanProgFlagsLoop p n i fl = scanTags p n i fl := by
+  induction n generalizing i fl with
+  | zero => rfl
+  | succ n ih =>
+    rw [scanProgFlagsLoop, scanTags, ih]
+    congr 1
+    let update : IrOpView → ProgFlags
+      | .callImm _ => { fl with hasCallImm := true }
+      | .callReg _ => { fl with hasCallReg := true }
+      | .macroOp .. | .fusedCmpBranch .. => { fl with hasMacroOp := true }
+      | _ => fl
+    change update (p.getSlot i) = _
+    unfold PackedIrProg.getSlot IrOpView.decodeSlot
+    cases p.getSlotRaw i with
+    | mk lo hi =>
+      dsimp only
+      generalize IrOpView.byte0 lo = t
+      split
+      all_goals try rfl
+      have h : 28 ≤ t := by
+        have neg (a b : UInt8) : (a = b → False) ↔ a.toNat ≠ b.toNat := by
+          simp [UInt8.toNat_inj]
+        simp only [neg, UInt8.le_iff_toNat_le, UInt8.toNat_ofNat, Nat.reducePow, Nat.reduceMod] at *
+        omega
+      have h15 : t ≠ 15 := by assumption
+      have h17 : t ≠ 17 := by assumption
+      simp only [beq_iff_eq, h15, h17, h, ↓reduceIte]
+      rfl
+
+def scanProgTags (p : PackedIrProg) : ProgFlags := scanTags p p.numSlots 0 {}
+
+@[csimp] theorem scanProgFlags_eq_tags : @scanProgFlags = @scanProgTags := by
+  funext p
+  exact scanTags_eq p _ _ _
+
+#trjitt_verify_axioms computeVerifiedLiveness_eq_sparse
+#trjitt_verify_axioms scanProgFlags_eq_tags
 #trjitt_verify_axioms fastSlotLiveReq_eq_slotLiveReq
 #trjitt_verify_axioms fastSlotLiveReq_local
 #trjitt_verify_axioms fastSlotLiveReq_mono

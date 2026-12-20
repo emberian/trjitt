@@ -1461,7 +1461,7 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 /-! ## 6. Pass 1: Full-Program `compileX64CodeBuf` -/
 
 /-- Build the complete Zen 5 Pass-1 `CodeBuf` and integer `targetOffs` table for `(ir, plan)`. -/
-def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
+def compileX64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
   let numSlots := ir.numSlots
   let targets := mkFixedTargets numSlots
   let numColdOoc := plan.coldOocDescs.size
@@ -1476,14 +1476,16 @@ def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array U
     return arr
   let initCb : CodeBuf := {
     bytes  := ByteArray.emptyWithCapacity (numSlots * 14 + 512)
-    pcOffs := Array.replicate numSlots 0
+    pcOffs := #[]
     fixups := Array.emptyWithCapacity (plan.blocks.size * 3 + 64)
   }
   let initState : EmitState := {
     cb           := initCb
     targets      := targets
     targetOffs   := Array.replicate initTargetsCount 0
-    faultDescs   := plan.faultDescs
+    -- Fault stubs and single-instruction OOC exits index the descriptors
+    -- appended during emission. No emitted index refers to the plan's copy.
+    faultDescs   := #[]
     faultStubs   := #[]
     exitStubs    := #[]
     pureOocDescs := #[]
@@ -1724,10 +1726,16 @@ def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array U
             cb := cb.emitU32LE (0x40000000 ||| wOff)
         return cb
     else st
-  -- Sync `cb.pcOffs[pc] := targetOffs[pc]` for all `pc < numSlots`.
-  let pcOffs := Array.ofFn (n := numSlots) fun i =>
-    if i.val < st.targetOffs.size then st.targetOffs[i.val]! else 0
-  ({ st.cb with pcOffs }, st.targetOffs)
+  (st.cb, st.targetOffs)
+
+/-- Materialize the public PC map only for callers that request an artifact. -/
+def pcPrefix (n : Nat) (offs : Array UInt32) : Array UInt32 :=
+  if n ≤ offs.size then offs.extract 0 n
+  else Array.ofFn (n := n) fun i => if i.val < offs.size then offs[i.val]! else 0
+
+def compileX64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
+  let (cb, offs) := compileX64Body ir plan
+  ({ cb with pcOffs := pcPrefix ir.numSlots offs }, offs)
 
 /-! ## 7. Non-Shrinking `applyX64Rel32Fixups` & 2-Pass Monotonic `rel8`/`rel32` `finalizeX64CodeBuf` -/
 

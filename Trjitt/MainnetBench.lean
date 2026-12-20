@@ -11,6 +11,8 @@ import Trjitt.Backend.MachPlan
 import Trjitt.Backend.Arm64Emit
 import Trjitt.Backend.X64Emit
 import Trjitt.NativeExec
+import Trjitt.Ir.FusedPipeline
+import Trjitt.Backend.FastFinalize
 
 /-!
 # Whole-Corpus Mainnet Benchmark (`Trjitt.MainnetBench`)
@@ -317,6 +319,14 @@ def haltSite (prog : VerifiedProgram) (code : ExitCode) (vm : VmState) : String 
     | none => "?"
   s!" @pc={sitePc} depth={vm.frames.size} r10={hex (vm.getReg 10)} [{what}]"
 
+/-- Match the native benchmark's fixed rent and clock in ffi/trjitt_ffi.c.
+    The rent account stores 17 bytes. The typed getter adds seven bytes of padding. -/
+private def benchSyscalls (prog : VerifiedProgram) : SyscallHandler :=
+  let rent := ByteArray.mk #[0x98, 0x0d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x32]
+  let clock := ByteArray.mk #[1] ++ Sbpf.zeroByteArray 39
+  solanaBuiltinSyscallHandler { SyscallCfg.ofProgram prog with
+    sysvars := [(SYSVAR_RENT_ID, rent), (SYSVAR_CLOCK_ID, clock)] }
+
 /-- Execute one scenario on `Sbpf.runFuel`, optimized `packedSemantics.runFuel`, and (if available)
     the host native JIT for both unoptimized (`raw-jit`) and optimized (`opt-jit`) `PackedIr`. -/
 def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (optIr : PackedIrProg)
@@ -325,12 +335,12 @@ def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (
   let initVm := scenarioVm loaded prog sc.input cuLimit
   let roVaddr := initVm.mem.rodata.vaddr
   let fuel : Nat := cuLimit.toInt.toNat + 16
-  let (refRes, refNs) ← timed (fun _ => Trjitt.Sbpf.runFuel prog (solanaBuiltinSyscallHandler (.ofProgram prog)) fuel initVm)
+  let (refRes, refNs) ← timed (fun _ => Trjitt.Sbpf.runFuel prog (benchSyscalls prog) fuel initVm)
     fun r => match r with | .halt _ s => s.pc + 1 | .cont s => s.pc + 1
   let (refCode, refVm) ← match refRes with
     | .halt c s => pure (c, s)
     | .cont _ => throw <| IO.userError s!"{name}/{sc.label}: reference interpreter did not halt"
-  let (optCode, optVm) ← match packedSemantics.runFuel optIr (solanaBuiltinSyscallHandler (.ofProgram prog)) fuel initVm with
+  let (optCode, optVm) ← match packedSemantics.runFuel optIr (benchSyscalls prog) fuel initVm with
     | .halt c s => pure (c, s)
     | .cont _ => throw <| IO.userError s!"{name}/{sc.label}: optimized PackedIr interpreter did not halt"
   if optCode != refCode || optVm.cu != refVm.cu || (refCode == .ok && optVm.getReg 0 != refVm.getReg 0) ||
@@ -343,7 +353,7 @@ def execScenario (name : String) (loaded : LoadedElf) (prog : VerifiedProgram) (
     | some chk =>
       match chk refVm.mem.input.data with
       | .ok note => pure s!"; {note}"
-      | .error e => throw <| IO.userError s!"{name}/{sc.label}: semantic check failed: {e}"
+      | .error e => throw <| IO.userError s!"{name}/{sc.label}: semantic check failed at pc {refVm.pc} ({repr refCode}): {e}"
   let site := if refCode == .ok then "" else haltSite prog refCode refVm
   let refLine := s!"exit={repr refCode}{site}, r0=0x{String.ofList (Nat.toDigits 16 (refVm.getReg 0).toNat)}, CU used={cuUsed}, ref-interp {fixed3 refNs 1000} us{semNote}"
   match nativeCode? with
@@ -373,6 +383,7 @@ structure Opts where
   only     : Array String := #[]
   mdPath?  : Option String := none
   full     : Bool := false
+  stages   : Bool := false
 
 def parseOpts (args : List String) : Except String Opts := do
   let rec go (rest : List String) (dir? : Option String) (o : Opts) : Except String Opts := do
@@ -382,6 +393,7 @@ def parseOpts (args : List String) : Except String Opts := do
       | some d => pure { o with dir := d }
       | none => throw "bench-mainnet: missing <dir> argument"
     | "--exec" :: tl => go tl dir? { o with exec := true }
+    | "--stages" :: tl => go tl dir? { o with stages := true }
     | "--full" :: tl => go tl dir? { o with full := true }
     | "--only" :: n :: tl => go tl dir? { o with only := o.only.push n }
     | "--md" :: p :: tl => go tl dir? { o with mdPath? := some p }
@@ -400,7 +412,33 @@ def hostCompiler (arch : HostArch) :
   | .x86_64 => some ("x86_64-zellic", fun ir pl => (X64Emit.compileX64 ir pl).code)
   | .unknown => none
 
-/-- `trjitt bench-mainnet <dir> [--exec] [--full] [--only <file.so>] [--md <out.md>]`. -/
+/-- Measure the packed compiler without the reference verifier, interpreter or statistics
+    in the timed intervals. Forward alone is a separate diagnostic, excluded from totals. -/
+private def benchStages (name : String) (elf : ByteArray) : IO Unit := do
+  let .ok l := parseElf elf | throw <| IO.userError s!"{name} parse failed"
+  let (result, front) ← timed
+    (fun _ => FastFrontend.verifyAndLiftPacked l.version {} l.text l.entryPc)
+    fun r => match r with | .ok p => p.slots.size | .error _ => 0
+  let .ok p := result | throw <| IO.userError s!"{name} verification failed"
+  let .isTrue h := (inferInstance : Decidable (p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32)) |
+    throw <| IO.userError s!"{name} invalid slot count"
+  let force := fun (q : PackedIrProg) => q.slots.size
+  let (pre, forwardWin) ← timed (fun _ => FusedPipeline.runOptimizePackedFusedPreDce p h) force
+  let (dead, dce) ← timed (fun _ => DeadStoreAndCopyDce.deadDefElimPass.run pre) force
+  let (ir, macroNs) ← timed (fun _ => macroAndBranchFusionPass.run dead) force
+  let (cfg, bounds) ← timed (fun _ => FastFrontend.buildBlockBoundsCfg ir) (·.numBlocks)
+  let (pl, plan) ← timed (fun _ => buildMachPlan ir cfg) (·.blocks.size)
+  let ((xb, xt), xEmit) ← timed (fun _ => X64Emit.compileX64Body ir pl) (·.1.bytes.size)
+  let tid := (X64Emit.mkFixedTargets ir.numSlots).pcTable
+  let (xc, xFix) ← timed (fun _ => FastFinalize.finalizeX64BytesFast xb xt tid) (·.size)
+  let ((ab, atg), aEmit) ← timed (fun _ => Arm64Emit.compileArm64Body ir pl) (·.1.bytes.size)
+  let (ac, aFix) ← timed (fun _ => FastFinalize.applyArm64FixupsFast ab atg) (·.size)
+  let (_, forward) ← timed (fun _ => FusedPipeline.fusedForwardPass.run p) force
+  let vals := [p.numSlots, pl.blocks.size, pl.callxTable.size, front, forwardWin, dce,
+    macroNs, bounds, plan, xEmit, xFix, aEmit, aFix, xc.size, ac.size, forward]
+  IO.println <| String.intercalate "," ([name] ++ vals.map toString ++ [hex64 (fnv64 xc), hex64 (fnv64 ac)])
+
+/-- `trjitt bench-mainnet <dir> [--stages] [--exec] [--full] [--only <file.so>] [--md <out.md>]`. -/
 def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.runFuel)
     (args : List String) : IO UInt32 := do
   let opts ← match parseOpts args with
@@ -412,6 +450,10 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
     (fun a b => a.fileName < b.fileName)
   if files.isEmpty then
     throw <| IO.userError s!"bench-mainnet: no .so files in {opts.dir}"
+  if opts.stages then
+    IO.println "file,slots,blocks,callxEntries,frontNs,forwardWinNs,dceNs,macroNs,boundsNs,planNs,xEmitNs,xFixNs,aEmitNs,aFixNs,xBytes,aBytes,forwardOnlyNs,xHash,aHash"
+    for e in files do benchStages e.fileName (← IO.FS.readBinFile e.path)
+    unless opts.exec do return 0
   let arch ← hostArch
   let mut rows : Array Row := #[]
   let mut execLines : Array String := #[]

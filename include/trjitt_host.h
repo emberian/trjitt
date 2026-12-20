@@ -75,6 +75,7 @@ typedef struct TrjittHostConfig {
 } TrjittHostConfig;
 
 typedef struct TrjittNativeCtx TrjittNativeCtx;
+typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
 typedef int64_t (*trjitt_host_syscall_cb_t)(TrjittNativeCtx *);
 
 /* `0x118` = 280 bytes; canonical single-source layout shared by `ffi/trjitt_ffi.c`,
@@ -162,6 +163,13 @@ uint64_t trjitt_host_code_len(const TrjittHostProgram *prog);
 /* Read-only pointer to the mapped native machine code bytes (`trjitt_host_code_len(prog)` bytes),
  * valid until `trjitt_host_free(prog)` is called. Returns NULL when `prog == NULL`. */
 const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog);
+
+/* Borrow the unchecked native entry until trjitt_host_free. NULL for a NULL handle
+ * or a semantics program. Prefer trjitt_host_exec unless the caller validates the
+ * context, descriptor table and every nonempty buffer (non-NULL, exclusive end
+ * strictly below 2^47, including after callbacks), and clears exit_code, fault_vaddr,
+ * fault_len and fault_kind before entry. Read the result from ctx->exit_code. */
+trjitt_fn_t trjitt_host_fn_ptr(const TrjittHostProgram *prog);
 
 /* Run `prog` on `ctx` until execution halts (native machine code, or formal Lean `Sbpf.runFuel`
  * when compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`). Returns `ctx->exit_code`, or -10 when a

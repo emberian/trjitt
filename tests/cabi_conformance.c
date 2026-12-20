@@ -4,6 +4,7 @@
  * `include/lean_svm_jit.h` C ABI entrypoints (both linked and via `dlopen`).
  */
 #include "lean_svm_jit.h"
+#include "trjitt_host.h"
 
 #include <dlfcn.h>
 #include <inttypes.h>
@@ -499,7 +500,7 @@ static void test_run_elf_and_litesvm(void) {
         sbpf(0x79, 0, 1, 0, 0),
         sbpf(0x95, 0, 0, 0, 0)
     };
-    /* Trap 4: rodata write blocked (v3 rodata @ 0) */
+    /* Trap 4: rodata write rejected (v3 rodata @ 0) */
     SbpfWord t_ro_wr[3] = {
         sbpf(0xB7, 1, 0, 0, 0),
         sbpf(0x7A, 1, 0, 0, 99),
@@ -520,7 +521,7 @@ static void test_run_elf_and_litesvm(void) {
         {"div64_by_zero",        3U, t_div0,     sizeof(t_div0),     LEAN_SVM_EXIT_DIV_ZERO},
         {"sdiv64_int64min_neg1", 2U, t_sdiv_ovf, sizeof(t_sdiv_ovf), LEAN_SVM_EXIT_DIV_ZERO},
         {"oob_read",             3U, t_oob,      sizeof(t_oob),      LEAN_SVM_EXIT_MEM_VIOLATION},
-        {"rodata_write_blocked", 3U, t_ro_wr,    sizeof(t_ro_wr),    LEAN_SVM_EXIT_MEM_VIOLATION},
+        {"rodata_write_rejected", 3U, t_ro_wr,    sizeof(t_ro_wr),    LEAN_SVM_EXIT_MEM_VIOLATION},
         {"infinite_loop_ooc",    3U, t_ooc,      sizeof(t_ooc),      LEAN_SVM_EXIT_OOC},
         {"infinite_call_depth",  3U, t_depth,    sizeof(t_depth),    LEAN_SVM_EXIT_CALL_DEPTH}
     };
@@ -587,8 +588,32 @@ static void test_dlopen_shared_lib(const char *so_path) {
     dlclose(h);
 }
 
+static void test_host_entry(void) {
+    const uint8_t code[] = {0xb7, 0, 0, 0, 42, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0};
+    TrjittHostProgram *p = NULL;
+    CHECK(trjitt_host_fn_ptr(NULL) == NULL, "empty handle");
+    CHECK(trjitt_host_compile(code, sizeof(code), 0, 0, &p) == 0, "compile host entry");
+    trjitt_fn_t entry = trjitt_host_fn_ptr(p);
+    CHECK(entry != NULL, "native entry");
+    TrjittNativeCtx a = {.cu = 100}, b = a;
+    entry(&a);
+    CHECK(trjitt_host_exec(p, &b) == 0, "checked invocation");
+    CHECK(a.regs[0] == 42 && a.cu == 98 && a.exit_code == 0 &&
+          memcmp(&a, &b, sizeof(a)) == 0, "direct and checked results");
+    b.input_ptr = (uint8_t *)((uintptr_t)(1ULL << 47) - 1);
+    b.input_len = 1;
+    CHECK(trjitt_host_exec(p, &b) == -10, "checked invocation rejects high endpoint");
+    trjitt_host_free(p);
+    TrjittHostConfig config = {.flags = TRJITT_HOST_FLAG_EXEC_SEMANTICS};
+    CHECK(trjitt_host_compile_with_config(code, sizeof(code), 0, 0, &config, &p) == 0,
+          "prepare semantics");
+    CHECK(trjitt_host_fn_ptr(p) == NULL, "no native entry for semantics");
+    trjitt_host_free(p);
+}
+
 int main(int argc, char **argv) {
     test_abi_version_parse_and_verify();
+    test_host_entry();
     test_exec_native_callreg_and_syscalls();
     test_run_elf_and_litesvm();
 

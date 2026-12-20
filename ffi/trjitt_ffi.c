@@ -56,7 +56,6 @@ _Static_assert(offsetof(TrjittNativeCtx, rodata_ptr) == 0x68 && offsetof(LeanSvm
                "ABIs diverge at +0x68 (rodata_ptr vs next_pc)");
 
 typedef int64_t (*lean_svm_syscall_cb_t)(LeanSvmJitContext *);
-typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
 
 /* Exit code constants matching Trjitt.Sbpf.ExitCode.toUInt32 */
 #define TRJITT_EXIT_OK              0U
@@ -1544,7 +1543,7 @@ LEAN_EXPORT lean_obj_res trjitt_arena_stats(b_lean_obj_arg arena_obj) {
 }
 
 /* Caller holds `a->lock`; every return path below leaves it held. */
-static lean_obj_res trjitt_arena_exec_locked(
+static lean_obj_res trjitt_arena_exec_under_lock(
     TrjittArena *a,
     uint64_t slot_handle,
     uint64_t entry_off,
@@ -1746,7 +1745,7 @@ static lean_obj_res trjitt_arena_exec_core(
 ) {
     TrjittArena *a = (TrjittArena *)lean_get_external_data(arena_obj);
     pthread_mutex_lock(&a->lock);
-    lean_obj_res r = trjitt_arena_exec_locked(a, slot_handle, entry_off, init_regs, init_cu_bits,
+    lean_obj_res r = trjitt_arena_exec_under_lock(a, slot_handle, entry_off, init_regs, init_cu_bits,
                                               rodata_ba, rodata_vaddr, stack_ba, heap_ba, input_ba,
                                               enable_syscalls, dirty_mask, iters, return_mem);
     pthread_mutex_unlock(&a->lock);

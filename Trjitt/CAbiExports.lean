@@ -123,6 +123,21 @@ def compilePackedForArch (arch : UInt32) (ir : PackedIrProg) (plan : MachPlan) :
   else if arch == 2 then (X64Emit.compileX64 ir plan).code
   else ByteArray.empty
 
+/-- Native hosts consume only code. Do not allocate an artifact's PC offset map. -/
+def compileBytesForArch (arch : UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
+  if arch == 1 then FastFinalize.compileArm64BytesFast ir plan
+  else if arch == 2 then FastFinalize.compileX64BytesFast ir plan
+  else ByteArray.empty
+
+@[csimp] theorem compilePackedForArch_eq_bytes :
+    @compilePackedForArch = @compileBytesForArch := by
+  funext arch ir plan
+  unfold compilePackedForArch compileBytesForArch
+  rw [FastFinalize.compileArm64Bytes_eq_fast, ← FastFinalize.compileX64Bytes_eq_fast]
+  rfl
+
+#trjitt_verify_axioms compilePackedForArch_eq_bytes
+
 /-- Shared single-source `verifyProgramWithConfig` → `liftVerifiedProgramWithRaw` →
     `cabiOptPass` → `buildMachPlan` → native codegen pipeline. -/
 def verifyAndCompilePacked (ver : Version) (cfg : AgaveConfig) (code : ByteArray)

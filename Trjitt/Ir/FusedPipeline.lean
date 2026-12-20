@@ -5790,7 +5790,8 @@ private def witnessAll7Prog : PackedIrProg :=
     .exit
   ] [0, 9, 11, 12]
 
-private def runOptimizePackedFusedPreDce (p : PackedIrProg)
+/-- The shared forward and window passes, exposed for timing independently of DCE. -/
+def runOptimizePackedFusedPreDce (p : PackedIrProg)
     (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) : PackedIrProg :=
   let cfg := buildFusedCfg p
   let flow := buildExactFlow p cfg
@@ -5806,7 +5807,7 @@ private def runOptimizePackedFusedPreDce (p : PackedIrProg)
   let acc2 := runFusedFrameWinAccWith p1 cfg mprot hsz1
   rewriteDomWindowsWith acc2.prog cfg flow
 
-private theorem runOptimizePackedFused_eq_deadDef (p : PackedIrProg)
+theorem runOptimizePackedFused_eq_deadDef (p : PackedIrProg)
     (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) :
     optimizePackedFused.run p =
       DeadStoreAndCopyDce.deadDefElimPass.run (runOptimizePackedFusedPreDce p h) := by
@@ -5814,6 +5815,8 @@ private theorem runOptimizePackedFused_eq_deadDef (p : PackedIrProg)
   unfold runOptimizePackedFused
   simp only [h]
   rfl
+
+#trjitt_verify_axioms runOptimizePackedFused_eq_deadDef
 
 private theorem runOptimizePackedFusedPreDce_slots_eq (p : PackedIrProg)
     (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) :

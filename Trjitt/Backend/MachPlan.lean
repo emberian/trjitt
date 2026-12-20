@@ -521,6 +521,25 @@ private theorem buildMachBlocksLoop_cov (ir : PackedIrProg) (cfg : CfgSummary) :
       · exact buildMachBlocksLoop_cov ir cfg rem (i + 1) blks oocs faults nextDeopt hblks
     · exact hblks
 
+private def emptySlot (ir : PackedIrProg) (pc : Nat) := ir.getSlot pc == .empty
+
+@[inline] private def emptyTag (ir : PackedIrProg) (pc : Nat) :=
+  IrOpView.byte0 (ir.getSlotRaw pc).1 == 0
+
+@[csimp] private theorem emptySlot_eq_tag : @emptySlot = @emptyTag := by
+  funext ir pc
+  unfold emptySlot emptyTag PackedIrProg.getSlot IrOpView.decodeSlot
+  cases ir.getSlotRaw pc with
+  | mk lo hi =>
+    dsimp only
+    generalize IrOpView.byte0 lo = tag
+    split
+    all_goals try rfl
+    have h : tag ≠ 0 := by assumption
+    exact (beq_eq_false_iff_ne.mpr h).symm
+
+#trjitt_verify_axioms emptySlot_eq_tag
+
 /-- Build the `.pc_table` `callxTable` mapping every slot `0 .. ir.numSlots - 1` to:
     - `.invalidTarget` on `lddw` 2nd slots (`.empty`),
     - `.directLeader blockId` on block leaders,
@@ -531,25 +550,20 @@ private def buildCallxTable (ir : PackedIrProg) (blocks : Array MachBlock) :
   if n == 0 then #[]
   else
     Id.run do
-      let mut pcToBlk := Array.replicate n (0xFFFFFFFF : UInt32)
+      -- Seed the final table directly. Only non-leaders need a reverse lookup.
+      let mut tbl := Array.replicate n CallxEntryKind.invalidTarget
       for bi in [0 : blocks.size] do
         let sp := blocks[bi]!.startPc.toNat
-        if sp < n then
-          pcToBlk := pcToBlk.set! sp bi.toUInt32
-      let mut tbl := Array.replicate n CallxEntryKind.invalidTarget
+        if sp < n && ir.isLeader sp && !emptySlot ir sp then
+          let bid := bi.toUInt32
+          tbl := tbl.set! sp (if bid == 0xFFFFFFFF then .invalidTarget else .directLeader bid)
       let mut nextLead : Nat := n
       for i in [0 : n] do
         let pc := n - 1 - i
-        let isL := ir.isLeader pc
-        if ir.getSlot pc == .empty then
-          tbl := tbl.set! pc .invalidTarget
-        else if isL then
-          let bid := pcToBlk[pc]!
-          tbl := tbl.set! pc (if bid != 0xFFFFFFFF then .directLeader bid else .invalidTarget)
-        else
-          tbl := tbl.set! pc (.coldMidBlock pc.toUInt32 nextLead.toUInt32)
-        if isL then
+        if ir.isLeader pc then
           nextLead := pc
+        else if !emptySlot ir pc then
+          tbl := tbl.set! pc (.coldMidBlock pc.toUInt32 nextLead.toUInt32)
       return tbl
 
 /-- **Build Target-Independent `MachPlan` (`buildMachPlan`):**
@@ -564,7 +578,7 @@ def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
       if blocks[bi]!.startPc.toNat == ir.entryPc then
         return bi.toUInt32
     return 0
-  let callxTable := buildCallxTable ir blocks
+  let callxTable := if cfg.hasCallReg then buildCallxTable ir blocks else #[]
   { version          := ir.version
     cfg              := ir.cfg
     entryPc          := ir.entryPc.toUInt32
@@ -577,6 +591,12 @@ def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
     coldOocDescs     := coldOocDescs
     faultDescs       := faultDescs
     callxTable       := callxTable }
+
+theorem buildMachPlan_no_callx (ir : PackedIrProg) (cfg : CfgSummary)
+    (h : cfg.hasCallReg = false) : (buildMachPlan ir cfg).callxTable = #[] := by
+  simp [buildMachPlan, h]
+
+#trjitt_verify_axioms buildMachPlan_no_callx
 
 /-- **Universal Structural Coherence (`buildMachPlan_wf`):**
     Holds for ANY `cfg : CfgSummary` with zero `CfgWf` precondition whenever `ir.numSlots < 2^32`. -/

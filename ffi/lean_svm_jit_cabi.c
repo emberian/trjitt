@@ -46,7 +46,6 @@ _Static_assert(sizeof(LeanSvmElfInfo) == 0x40, "sizeof(LeanSvmElfInfo) == 0x40")
 /* `struct TrjittNativeCtx` (declared in `include/trjitt_host.h`) matches `ffi/trjitt_ffi.c`
  * byte-for-byte. */
 typedef trjitt_host_syscall_cb_t trjitt_syscall_cb_t;
-typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
 
 _Static_assert(sizeof(TrjittNativeCtx) == 0x118, "sizeof(TrjittNativeCtx) == 0x118");
 _Static_assert(offsetof(TrjittNativeCtx, rodata_vaddr) == 0xA8, "TrjittNativeCtx.rodata_vaddr");
@@ -315,7 +314,7 @@ static inline void cabi_code_obj_release(CabiCodeObj *obj) {
     }
 }
 
-static void cabi_code_cache_clear_wrlocked(void) {
+static void cabi_code_cache_clear_under_write_lock(void) {
     for (uint32_t i = 0; i < CABI_CACHE_SLOTS; i++) {
         if (g_code_cache[i].occupied) {
             cabi_code_obj_release(g_code_cache[i].obj);
@@ -326,7 +325,7 @@ static void cabi_code_cache_clear_wrlocked(void) {
     g_code_cache_count = 0;
 }
 
-static void cabi_elf_cache_clear_wrlocked(void) {
+static void cabi_elf_cache_clear_under_write_lock(void) {
     for (uint32_t i = 0; i < CABI_CACHE_SLOTS; i++) {
         if (g_elf_cache[i].occupied) {
             cabi_code_obj_release(g_elf_cache[i].obj);
@@ -341,13 +340,13 @@ static void cabi_elf_cache_clear_wrlocked(void) {
 __attribute__((destructor))
 static void cabi_caches_teardown(void) {
     pthread_rwlock_wrlock(&g_cabi_rwlock);
-    cabi_code_cache_clear_wrlocked();
-    cabi_elf_cache_clear_wrlocked();
+    cabi_code_cache_clear_under_write_lock();
+    cabi_elf_cache_clear_under_write_lock();
     pthread_rwlock_unlock(&g_cabi_rwlock);
 }
 #endif
 
-static const CabiCodeCacheEntry *cabi_code_cache_find_locked(
+static const CabiCodeCacheEntry *cabi_code_cache_find_under_lock(
     uint64_t h1, uint64_t h2, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver
 ) {
     uint32_t idx = (uint32_t)(h1 ^ entry_pc ^ sbpf_ver) & CABI_CACHE_MASK;
@@ -362,12 +361,12 @@ static const CabiCodeCacheEntry *cabi_code_cache_find_locked(
     return NULL;
 }
 
-static void cabi_code_cache_insert_wrlocked(
+static void cabi_code_cache_insert_under_write_lock(
     uint64_t h1, uint64_t h2, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver,
     CabiCodeObj *obj
 ) {
     if (g_code_cache_count >= CABI_CACHE_MAX_LOAD) {
-        cabi_code_cache_clear_wrlocked();
+        cabi_code_cache_clear_under_write_lock();
     }
     uint32_t idx = (uint32_t)(h1 ^ entry_pc ^ sbpf_ver) & CABI_CACHE_MASK;
     for (uint32_t probe = 0; probe < CABI_CACHE_SLOTS; probe++) {
@@ -387,7 +386,7 @@ static void cabi_code_cache_insert_wrlocked(
     }
 }
 
-static const CabiElfCacheEntry *cabi_elf_cache_find_locked(
+static const CabiElfCacheEntry *cabi_elf_cache_find_under_lock(
     uint64_t h1, uint64_t h2, uint64_t elf_len
 ) {
     uint32_t idx = (uint32_t)h1 & CABI_CACHE_MASK;
@@ -401,13 +400,13 @@ static const CabiElfCacheEntry *cabi_elf_cache_find_locked(
     return NULL;
 }
 
-static void cabi_elf_cache_insert_wrlocked(
+static void cabi_elf_cache_insert_under_write_lock(
     uint64_t h1, uint64_t h2, uint64_t elf_len,
     uint32_t sbpf_ver, uint64_t entry_pc, uint64_t rodata_vaddr,
     CabiCodeObj *obj
 ) {
     if (g_elf_cache_count >= CABI_CACHE_MAX_LOAD) {
-        cabi_elf_cache_clear_wrlocked();
+        cabi_elf_cache_clear_under_write_lock();
     }
     uint32_t idx = (uint32_t)h1 & CABI_CACHE_MASK;
     for (uint32_t probe = 0; probe < CABI_CACHE_SLOTS; probe++) {
@@ -634,9 +633,9 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
     uint64_t h1 = 0, h2 = 0;
     cabi_hash128(code, (size_t)code_len, &h1, &h2);
 
-    /* Fast path: concurrent read-locked cache lookup (ZERO mutex serialization across threads!). */
+    /* Fast path: concurrent cache lookup under a read lock (ZERO mutex serialization across threads!). */
     pthread_rwlock_rdlock(&g_cabi_rwlock);
-    const CabiCodeCacheEntry *hit = cabi_code_cache_find_locked(h1, h2, code_len, entry_pc, sbpf_ver);
+    const CabiCodeCacheEntry *hit = cabi_code_cache_find_under_lock(h1, h2, code_len, entry_pc, sbpf_ver);
     CabiCodeObj *obj = NULL;
     if (hit != NULL) {
         obj = hit->obj;
@@ -669,7 +668,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
     if (fresh == NULL) return -10;
 
     pthread_rwlock_wrlock(&g_cabi_rwlock);
-    const CabiCodeCacheEntry *existing = cabi_code_cache_find_locked(h1, h2, code_len, entry_pc, sbpf_ver);
+    const CabiCodeCacheEntry *existing = cabi_code_cache_find_under_lock(h1, h2, code_len, entry_pc, sbpf_ver);
     if (existing != NULL) {
         obj = existing->obj;
         cabi_code_obj_retain(obj);
@@ -677,7 +676,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
         cabi_code_obj_destroy(fresh);
     } else {
         obj = fresh; /* caller retains fresh's initial refcnt == 1 */
-        cabi_code_cache_insert_wrlocked(h1, h2, code_len, entry_pc, sbpf_ver, obj);
+        cabi_code_cache_insert_under_write_lock(h1, h2, code_len, entry_pc, sbpf_ver, obj);
         pthread_rwlock_unlock(&g_cabi_rwlock);
     }
 
@@ -702,9 +701,9 @@ TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
     uint64_t h1 = 0, h2 = 0;
     cabi_hash128(elf, (size_t)elf_len, &h1, &h2);
 
-    /* Fast path: concurrent read-locked cache lookup -> sub-microsecond native execution! */
+    /* Fast path: concurrent cache lookup under a read lock -> sub-microsecond native execution! */
     pthread_rwlock_rdlock(&g_cabi_rwlock);
-    const CabiElfCacheEntry *hit = cabi_elf_cache_find_locked(h1, h2, elf_len);
+    const CabiElfCacheEntry *hit = cabi_elf_cache_find_under_lock(h1, h2, elf_len);
     CabiCodeObj *obj = NULL;
     uint64_t entry_pc_cached = 0;
     uint64_t ro_vaddr_cached = 0;
@@ -735,7 +734,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
     if (status != 0) return status;
 
     pthread_rwlock_wrlock(&g_cabi_rwlock);
-    const CabiElfCacheEntry *existing = cabi_elf_cache_find_locked(h1, h2, elf_len);
+    const CabiElfCacheEntry *existing = cabi_elf_cache_find_under_lock(h1, h2, elf_len);
     if (existing != NULL) {
         obj             = existing->obj;
         entry_pc_cached = existing->entry_pc;
@@ -747,7 +746,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
         obj             = fresh; /* caller retains fresh's initial refcnt == 1 */
         entry_pc_cached = entry_pc;
         ro_vaddr_cached = rodata_vaddr;
-        cabi_elf_cache_insert_wrlocked(
+        cabi_elf_cache_insert_under_write_lock(
             h1, h2, elf_len, sbpf_ver, entry_pc, rodata_vaddr, obj
         );
         pthread_rwlock_unlock(&g_cabi_rwlock);
@@ -1154,6 +1153,10 @@ TRJITT_CABI_API uint64_t trjitt_host_code_len(const TrjittHostProgram *prog) {
 
 TRJITT_CABI_API const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog) {
     return prog ? (const uint8_t *)prog->map_base : NULL;
+}
+
+TRJITT_CABI_API trjitt_fn_t trjitt_host_fn_ptr(const TrjittHostProgram *prog) {
+    return prog && !prog->is_semantics ? prog->fn : NULL;
 }
 
 TRJITT_CABI_API int64_t trjitt_host_exec_semantics(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {

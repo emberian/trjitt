@@ -169,6 +169,18 @@ def emitArm64Words (b : CodeBuf) : List (BitVec 32) → CodeBuf
   | [] => b
   | w :: ws => (b.emitArm64Word w).emitArm64Words ws
 
+/-- Finish reading the current position before the next instruction mutates the
+    buffer. Inlining this operation lets the compiler delay the size read, holding
+    a second reference to the whole byte array across the next append. -/
+@[noinline] def recordTarget (b : CodeBuf) (offsets : Array UInt32) (id : UInt32) :
+    CodeBuf × Array UInt32 :=
+  (b, offsets.set! id.toNat b.bytes.size.toUInt32)
+
+theorem recordTarget_eq (b : CodeBuf) (offsets : Array UInt32) (id : UInt32) :
+    b.recordTarget offsets id = (b, offsets.set! id.toNat b.bytes.size.toUInt32) := rfl
+
+#trjitt_verify_axioms recordTarget_eq
+
 /-- Record the current byte offset `b.bytes.size` for guest PC `pc` without mutating `b.bytes`. -/
 @[inline] def markPc (b : CodeBuf) (pc : Nat) : CodeBuf :=
   match b with

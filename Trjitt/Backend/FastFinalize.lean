@@ -5,28 +5,12 @@ import Trjitt.Backend.Arm64Emit
 import Trjitt.Backend.X64Emit
 
 /-!
-# Zero-Rebuild `@[csimp]` Fast Fixup Patching & Bulk `memcpy` Finalizer (`Trjitt.Backend.FastFinalize`)
+# Native fixup and offset rewrites
 
-Accelerates native machine-code finalization on both ARMv8-A and Zen 5 x86-64 without invalidating
-upstream proof `.olean`s (`FrameSpec`, `Arm64Emit`, `X64Emit`, `Arm64Proofs`, `X64Proofs`):
-
-1. **1-Instruction C `baWriteU32LE` Fixup Patching (`patchU32LE_eq_fast`):**
-   - Replaces the 4× refcount/bounds-checked `ByteArray.set!` calls inside `CodeBuf.patchU32LE`
-     with a single `FastByteSlab.baWriteU32LE` (`trjitt_ba_write_u32_le`) store on in-bounds writes.
-   - Propagates via `@[csimp]` into `X64Emit.applyX64Rel32Fixups`, `Arm64Emit.applyArm64Fixups`,
-     `Arm64Emit.finalizeArm64CodeBuf`, and `Arm64Emit.compileArm64`.
-2. **Bulk C `memcpy` Slice Streaming (`appendSliceFast` + `appendSliceFast_eq_pushSliceLoop`):**
-   - Replaces byte-by-byte `out := out.push (cb.bytes.get! cursor)` loops during x86-64 `rel8`
-     branch relaxation with `ByteArray.copySlice cb.bytes cursor out out.size (limit - cursor) false`
-     (`exact := false` preserves pre-allocated `ByteArray.emptyWithCapacity` capacity with zero
-     per-chunk reallocations!).
-   - Proves exact pure-kernel equality `appendSliceFast_eq_pushSliceLoop` against the reference
-     byte-pushing loop (`0 sorry`, strictly `[propext, Classical.choice, Quot.sound]`).
-3. **Bulk-`memcpy` `finalizeX64CodeBufFast` & `compileX64Fast`:**
-   - Complete drop-in accelerated Zen 5 finalizer & compiler entrypoint using `appendSliceFast`
-     and `applyX64Rel32FixupsFast`.
-
-Zero `sorry`, zero custom `axiom`, zero `bv_decide`, zero `native_decide`.
+The ARM64 and x64 non-shrinking paths patch in-bounds words with a single
+`baWriteU32LE`. Both x64 relaxation paths use the reference bulk slice copier.
+The compiler remaps each nonzero target once, then takes the slot prefix for
+artifact callers. The byte-only entry points skip both PC maps.
 -/
 
 namespace Trjitt.Backend.FastFinalize
@@ -297,13 +281,26 @@ theorem appendSliceFast_eq_pushSliceLoop (out src : ByteArray) (cursor limit : N
     rw [hzero]
     rfl
 
-/-- Bulk-`memcpy` Zen 5 `rel8`/`rel32` branch relaxation finalizer replacing all 4 byte-by-byte
-    `while cursor < ...` loops with single-call C `memcpy` (`appendSliceFast`) and using
-    `applyX64Rel32FixupsFast` on the no-shrink fast path. -/
-def finalizeX64CodeBufFast (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId : UInt32) :
-    ByteArray × Array UInt32 :=
+abbrev Checkpoints := Array (UInt32 × UInt32)
+
+/-- Even a malformed checkpoint array can only subtract from an old offset. -/
+@[inline] def remapTarget (ck : Checkpoints) (off : UInt32) : UInt32 :=
+  if off == 0 then 0 else (remapShrunkOffset ck off.toNat).toUInt32
+
+private theorem remapTarget_eq (ck : Checkpoints) :
+    remapTarget ck = fun off => (remapShrunkOffset ck off.toNat).toUInt32 := by
+  funext off
+  unfold remapTarget
+  split
+  · rename_i h
+    rw [beq_iff_eq.mp h]
+    unfold remapShrunkOffset
+    simp
+  · rfl
+
+private def shrinkInfo (cb : CodeBuf) (targetOffs : Array UInt32) : Array Bool × Checkpoints :=
   let nFix := cb.fixups.size
-  let (shrinkFlags, checkpoints) := Id.run do
+  Id.run do
     let mut flags := Array.replicate nFix false
     let mut ckpts : Array (UInt32 × UInt32) := Array.emptyWithCapacity (nFix / 2 + 1)
     let mut saved : Nat := 0
@@ -319,11 +316,17 @@ def finalizeX64CodeBufFast (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTa
           saved := saved + s
           ckpts := ckpts.push (patchOff + 4, saved.toUInt32)
     return (flags, ckpts)
+
+/-- Stream the relaxed code once. Keep the remapped targets for artifact callers.
+    Byte-only callers drop both tables without materializing a PC map. -/
+private def relaxX64 (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId : UInt32) :
+    ByteArray × Array UInt32 × Checkpoints :=
+  let nFix := cb.fixups.size
+  let (shrinkFlags, checkpoints) := shrinkInfo cb targetOffs
   if checkpoints.isEmpty then
-    (applyX64Rel32FixupsFast cb targetOffs pcTableTargetId, cb.pcOffs)
+    (applyX64Rel32FixupsFast cb targetOffs pcTableTargetId, targetOffs, checkpoints)
   else
-    let newTargets := targetOffs.map fun off => (remapShrunkOffset checkpoints off.toNat).toUInt32
-    let newPcOffs  := cb.pcOffs.map fun off => (remapShrunkOffset checkpoints off.toNat).toUInt32
+    let newTargets := targetOffs.map (remapTarget checkpoints)
     let newPcTableOff : Int :=
       if pcTableTargetId.toNat < newTargets.size then (newTargets[pcTableTargetId.toNat]!.toNat : Int) else 0
     let totalSaved := checkpoints[checkpoints.size - 1]!.2.toNat
@@ -338,19 +341,19 @@ def finalizeX64CodeBufFast (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTa
         if shrinkFlags[i]! then
           if kind == fixupKindJmpRelax then
             let opcOff := patchOff - 1
-            out := appendSliceFast out cb.bytes cursor opcOff
+            out := appendByteSlice out cb.bytes cursor opcOff
             let rel8Off : Int := tgtNew - ((out.size + 2 : Nat) : Int)
             out := (out.push 0xEB).push (Int8.ofInt rel8Off).toUInt8
             cursor := patchOff + 4
           else
             let opcOff := patchOff - 2
-            out := appendSliceFast out cb.bytes cursor opcOff
+            out := appendByteSlice out cb.bytes cursor opcOff
             let ccByte := cb.bytes.get! (patchOff - 1) - 0x10
             let rel8Off : Int := tgtNew - ((out.size + 2 : Nat) : Int)
             out := (out.push ccByte).push (Int8.ofInt rel8Off).toUInt8
             cursor := patchOff + 4
         else
-          out := appendSliceFast out cb.bytes cursor patchOff
+          out := appendByteSlice out cb.bytes cursor patchOff
           let disp : Int32 :=
             if kind == fixupKindPcTableEntry then
               Int32.ofInt (tgtNew - newPcTableOff)
@@ -363,17 +366,116 @@ def finalizeX64CodeBufFast (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTa
             |>.push (u >>> 16).toUInt8
             |>.push (u >>> 24).toUInt8
           cursor := patchOff + 4
-      out := appendSliceFast out cb.bytes cursor cb.bytes.size
+      out := appendByteSlice out cb.bytes cursor cb.bytes.size
       return out
-    (finalBytes, newPcOffs)
+    (finalBytes, newTargets, checkpoints)
 
-/-- Fast Zen 5 compiler entrypoint routing through bulk-`memcpy` `finalizeX64CodeBufFast`. -/
+/-- Standalone callers may supply an arbitrary PC map unrelated to the target table. -/
+def finalizeX64CodeBufFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
+    ByteArray × Array UInt32 :=
+  let res := relaxX64 cb offs tid
+  let ck := res.2.2
+  (res.1, if ck.isEmpty then cb.pcOffs else cb.pcOffs.map (remapTarget ck))
+
+@[csimp] theorem finalizeX64CodeBuf_eq_fast :
+    @X64Emit.finalizeX64CodeBuf = @finalizeX64CodeBufFast := by
+  funext cb offs tid
+  unfold X64Emit.finalizeX64CodeBuf finalizeX64CodeBufFast relaxX64
+  simp only [applyX64Rel32Fixups_eq_fast, remapTarget_eq]
+  by_cases h : (shrinkInfo cb offs).2.isEmpty = true
+  all_goals
+    dsimp only [shrinkInfo] at h ⊢
+    simp only [h, ↓reduceIte, Bool.false_eq_true] <;> rfl
+
+/-- For generated buffers the PC map is the slot prefix of the targets. -/
 def compileX64Fast (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
-  let (cb, targetOffs) := compileX64CodeBuf ir plan
-  let targets := mkFixedTargets ir.numSlots
-  let (code, pcOffsets) := finalizeX64CodeBufFast cb targetOffs targets.pcTable
-  { code := code, entryOffset := 0, pcOffsets := pcOffsets }
+  let (cb, offs) := compileX64Body ir plan
+  let (code, targets, _) := relaxX64 cb offs (mkFixedTargets ir.numSlots).pcTable
+  { code, entryOffset := 0, pcOffsets := pcPrefix ir.numSlots targets }
 
+/-- This is the original slot-by-slot map, including zero padding for short tables. -/
+theorem pcPrefix_eq_ofFn (n : Nat) (offs : Array UInt32) :
+    pcPrefix n offs = Array.ofFn (n := n) fun i =>
+      if i.val < offs.size then offs[i.val]! else 0 := by
+  unfold pcPrefix
+  split
+  · apply Array.ext
+    · simp; omega
+    · intro i hi hj
+      have h : i < offs.size := by simp at hj; omega
+      rw [Array.getElem_extract, Array.getElem_ofFn]
+      simp [h]
+  · rfl
+
+#trjitt_verify_axioms pcPrefix_eq_ofFn
+
+private theorem remap_prefix (n : Nat) (offs : Array UInt32) (ck : Checkpoints) :
+    (pcPrefix n offs).map (remapTarget ck) = pcPrefix n (offs.map (remapTarget ck)) := by
+  rw [pcPrefix_eq_ofFn, pcPrefix_eq_ofFn, Array.size_map]
+  apply Array.ext
+  · simp
+  · intro i hi hj
+    rw [Array.getElem_map, Array.getElem_ofFn, Array.getElem_ofFn]
+    dsimp only
+    split
+    · rename_i h
+      rw [getElem!_pos offs i h, getElem!_pos (offs.map (remapTarget ck)) i (by simp [h]),
+        Array.getElem_map]
+    · rfl
+
+private theorem relax_prefix (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (n : Nat) :
+    finalizeX64CodeBufFast { cb with pcOffs := pcPrefix n offs } offs tid =
+      ((relaxX64 cb offs tid).1, pcPrefix n (relaxX64 cb offs tid).2.1) := by
+  have same : relaxX64 { cb with pcOffs := pcPrefix n offs } offs tid =
+      relaxX64 cb offs tid := rfl
+  unfold finalizeX64CodeBufFast
+  rw [same]
+  unfold relaxX64
+  dsimp only
+  generalize shrinkInfo cb offs = info
+  obtain ⟨flags, ck⟩ := info
+  by_cases h : ck.isEmpty = true <;> simp only [h, ↓reduceIte, Bool.false_eq_true, remap_prefix]
+
+@[csimp] theorem compileX64_eq_fast : @X64Emit.compileX64 = @compileX64Fast := by
+  funext ir plan
+  unfold X64Emit.compileX64 compileX64CodeBuf compileX64Fast
+  rw [finalizeX64CodeBuf_eq_fast]
+  simp only [relax_prefix]
+
+def finalizeX64BytesFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) : ByteArray :=
+  (relaxX64 cb offs tid).1
+
+theorem finalizeX64Bytes_eq_fast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
+    (X64Emit.finalizeX64CodeBuf cb offs tid).1 = finalizeX64BytesFast cb offs tid := by
+  rw [finalizeX64CodeBuf_eq_fast]
+  rfl
+
+#trjitt_verify_axioms finalizeX64Bytes_eq_fast
+
+def compileX64BytesFast (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
+  let (cb, offs) := compileX64Body ir plan
+  finalizeX64BytesFast cb offs (mkFixedTargets ir.numSlots).pcTable
+
+@[csimp] theorem compileX64Bytes_eq_fast :
+    @X64Emit.compileX64Bytes = @compileX64BytesFast := by
+  funext ir plan
+  unfold X64Emit.compileX64Bytes
+  rw [compileX64_eq_fast]
+  rfl
+
+def compileArm64BytesFast (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
+  let (buf, offs) := compileArm64Body ir plan
+  applyArm64FixupsFast buf offs
+
+theorem compileArm64Bytes_eq_fast (ir : PackedIrProg) (plan : MachPlan) :
+    (Arm64Emit.compileArm64 ir plan).code = compileArm64BytesFast ir plan := by
+  rw [compileArm64_eq_fast]
+  rfl
+
+#trjitt_verify_axioms finalizeX64CodeBuf_eq_fast
+#trjitt_verify_axioms compileX64_eq_fast
+#trjitt_verify_axioms compileX64Bytes_eq_fast
+#trjitt_verify_axioms compileArm64Bytes_eq_fast
 #trjitt_verify_axioms patchU32LE_eq_fast
 #trjitt_verify_axioms applyX64Rel32Fixups_eq_fast
 #trjitt_verify_axioms applyArm64Fixups_eq_fast

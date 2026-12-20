@@ -2188,7 +2188,10 @@ def runMacroAndBranchFusion (p : PackedIrProg) : PackedIrProg :=
   let flow : ExactFlow :=
     if fl.hasMacroOp || fl.hasCallReg || p.slots.size != 16 * p.numSlots then default
     else buildExactFlow p (buildFlowBlocksOnlyCfg p)
-  applyCertifiedScanner (fun p1 fl1 exitMask live => scanMacroAt p1 fl1 exitMask live flow) p
+  if p.slots.size = 16 * p.numSlots then
+    applyCertifiedScannerWithFlags
+      (fun p1 fl1 exitMask live => scanMacroAt p1 fl1 exitMask live flow) p fl rfl
+  else p
 
 /-- **Verified Single-Pass Macro & Branch Fusion Pass (`macroAndBranchFusionPass`):**
     Fuses all 19 `MacroKind`s + `.fusedCmpBranch` in one greedy left-to-right pass over
@@ -2279,7 +2282,7 @@ theorem nonvac_fusedCmpBranch :
     (macroAndBranchFusionPass.run
       (mkTestProg [.alu64Imm .and 1 7, .jcc64Imm .eq 1 1 0, .alu64Imm .mov 0 1, .exit] [0, 2, 3])).getSlot 0 =
     .fusedCmpBranch false true .and .eq 1 0 1 7 0 := by
-  dsimp only [macroAndBranchFusionPass, runMacroAndBranchFusion, applyCertifiedScanner, computeVerifiedLiveness]
+  dsimp only [macroAndBranchFusionPass, runMacroAndBranchFusion, applyCertifiedScannerWithFlags, computeVerifiedLiveness]
   rw [livenessFixpoint]; dsimp only
   rw [dite_eq_left_of_eq_true (eq_true (by decide))]; rw [livenessFixpoint]; dsimp only
   rw [dite_eq_right_of_eq_false (eq_false (by decide))]

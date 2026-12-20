@@ -56,7 +56,7 @@ HOT_C_SLAB_EMITTERS = [
 
 def extract_c_functions(c_src: str):
     """Yield `(func_name, body)` for top-level Lean-generated C functions."""
-    rx = re.compile(r"^LEAN_EXPORT\s+[A-Za-z0-9_* ]+\s+(l_[A-Za-z0-9_]+)\([^)]*\)\s*\{", re.M)
+    rx = re.compile(r"^LEAN_EXPORT\s+[A-Za-z0-9_* ]+\s+(l(?:p)?_[A-Za-z0-9_]+)\([^)]*\)\s*\{", re.M)
     matches = list(rx.finditer(c_src))
     for idx, m in enumerate(matches):
         start = m.end()

@@ -412,10 +412,6 @@ namespace PackedIrProg
   else
     (0, 0)
 
-@[inline] def getSlot (p : PackedIrProg) (pc : Nat) : IrOpView :=
-  let (lo, hi) := p.getSlotRaw pc
-  IrOpView.decodeSlot lo hi
-
 @[inline] def setSlot (p : PackedIrProg) (pc : Nat) (op : IrOpView) : PackedIrProg :=
   let base := 16 * pc
   if base + 16 ≤ p.slots.size then
@@ -457,6 +453,12 @@ namespace PackedIrProg
     have h5 : 16 * pc + 8 + 4 ≤ p.slots.size := by omega
     simp only [h, h1, h2, h5, ↓reduceIte]
   · simp only [h, ↓reduceIte]
+
+-- Compile the inline decoder after the raw reader rewrite. Otherwise every
+-- caller inlines the old pair of byte-wise reads, even in downstream modules.
+@[inline] def getSlot (p : PackedIrProg) (pc : Nat) : IrOpView :=
+  let (lo, hi) := p.getSlotRaw pc
+  IrOpView.decodeSlot lo hi
 
 @[csimp] theorem setSlot_eq_fast : @PackedIrProg.setSlot = @PackedIrProg.setSlotFast := by
   funext p pc op

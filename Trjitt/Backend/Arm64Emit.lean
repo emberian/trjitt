@@ -1512,9 +1512,8 @@ structure QueuedWinMiss where
     |>.push exitCode.toUInt32.toUInt8
     |>.push aux
 
-/-- Complete single-pass O(N) ARMv8-A compilation into `(CodeBuf, targetByteOffs)` (with exact
-    `pcOffs` recorded for every block leader and `callx` entry!). -/
-def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
+/-- Emit code and fixups. The first targets already contain the block offsets. -/
+def compileArm64Body (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
   let nBlks := plan.blocks.size
   let nSlots := ir.numSlots
   -- Build fast `pc -> blockId` lookup table (`UInt32` array, `0xFFFFFFFF` if non-leader)
@@ -1598,7 +1597,7 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
       (offs.size.toUInt32, offs.push 0)
     let mut buf : CodeBuf := {
       bytes  := ByteArray.emptyWithCapacity (nSlots * 16 + 1024)
-      pcOffs := Array.replicate nSlots (0xFFFFFFFF : UInt32)
+      pcOffs := #[]
       fixups := Array.emptyWithCapacity (nBlks * 3 + 64)
     }
     -- Compact shared cold dispatch tables & canonical `ColdOp64` pool (emitted ONCE per program!)
@@ -1630,9 +1629,6 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
         let blk := plan.blocks[bi]!
         let blkByteOff := buf.bytes.size.toUInt32
         targetOffs := targetOffs.set! bi blkByteOff
-        if blk.startPc.toNat < buf.pcOffs.size then
-          buf := match buf with
-            | ⟨bytes, pcOffs, fixups⟩ => ⟨bytes, pcOffs.set! blk.startPc.toNat blkByteOff, fixups⟩
         -- Allocate island-local OOC target for this block (if `blockMaxCu > 0`)
         let (oocTgt, to1) := allocTarget targetOffs
         targetOffs := to1
@@ -1676,7 +1672,7 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
             let (afterTgt0, toA0) := allocTarget targetOffs; targetOffs := toA0
             let tbl0 := if g0.writable then arm64WrWinTblOff else arm64RoWinTblOff
             buf := emitArm64IndexedWinGuard buf g0 tbl0 missTgt0 true
-            targetOffs := targetOffs.set! afterTgt0.toNat buf.bytes.size.toUInt32
+            (buf, targetOffs) := buf.recordTarget targetOffs afterTgt0
             islandWinMisses := islandWinMisses.push
               { targetId := missTgt0, deoptTarget := deoptTgt0, resumeAfterGuard := afterTgt0, guard := g0 }
           | .guarded2 g0 g1 =>
@@ -1687,11 +1683,11 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
             let tbl0 := if g0.writable then arm64WrWinTblOff else arm64RoWinTblOff
             let tbl1 := if g1.writable then arm64WrWinTblOff else arm64RoWinTblOff
             buf := emitArm64IndexedWinGuard buf g0 tbl0 missTgt0 true
-            targetOffs := targetOffs.set! afterTgt0.toNat buf.bytes.size.toUInt32
+            (buf, targetOffs) := buf.recordTarget targetOffs afterTgt0
             islandWinMisses := islandWinMisses.push
               { targetId := missTgt0, deoptTarget := deoptTgt0, resumeAfterGuard := afterTgt0, guard := g0 }
             buf := emitArm64IndexedWinGuard buf g1 tbl1 missTgt1 true
-            targetOffs := targetOffs.set! afterTgt1.toNat buf.bytes.size.toUInt32
+            (buf, targetOffs) := buf.recordTarget targetOffs afterTgt1
             islandWinMisses := islandWinMisses.push
               { targetId := missTgt1, deoptTarget := deoptTgt1, resumeAfterGuard := afterTgt1, guard := g1 }
           -- Walk ops in slice, allocating compact per-trapping-op island-local stubs (total `for`, zero `partial`!)
@@ -1791,7 +1787,7 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
               buf := emitOpToBuf buf opEnv curPc op
               curPc := curPc + stride
           -- Mark resume point immediately after slice
-          targetOffs := targetOffs.set! resumeTgt.toNat buf.bytes.size.toUInt32
+          (buf, targetOffs) := buf.recordTarget targetOffs resumeTgt
         -- If this block is the last block of an island and falls through to the next island's first block,
         -- emit 1-word `B nextBlock` (or `B epOverrun` if falling off end of `.text`!)
         let fallPc := blk.endPc.toNat
@@ -1813,7 +1809,7 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
         else
           buf := emitFaultStubToBuf buf coldEnv stub.haltPc stub.cuRefund stub.exitCode stub.faultKind stub.faultLen
       for (oocTgt, desc) in islandOocTargets do
-        targetOffs := targetOffs.set! oocTgt.toNat buf.bytes.size.toUInt32
+        (buf, targetOffs) := buf.recordTarget targetOffs oocTgt
         let sp := desc.startPc.toNat
         let ep := desc.endPc.toNat
         let mcu := desc.blockMaxCu.toNat
@@ -1877,66 +1873,66 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
       emptyWordOff := eOff
       midSlotWordOffs := mOffs
     -- 4. Shared epilogues & runtime helpers (emitted ONCE per program!)
-    targetOffs := targetOffs.set! epOkId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epOkId
     buf := emitEpEntry epCommonId buf .ok
-    targetOffs := targetOffs.set! epOocId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epOocId
     buf := emitEpEntry epCommonId buf .outOfCompute
-    targetOffs := targetOffs.set! epDivId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epDivId
     buf := emitEpEntry epCommonId buf .divByZeroOrOverflow
-    targetOffs := targetOffs.set! epAvId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epAvId
     buf := emitEpEntry epCommonId buf .accessViolation
-    targetOffs := targetOffs.set! epCallDepthId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epCallDepthId
     buf := emitEpEntry epCommonId buf .callDepthExceeded
-    targetOffs := targetOffs.set! epInvalidCallId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epInvalidCallId
     buf := emitEpEntry epCommonId buf .invalidCallTarget
-    targetOffs := targetOffs.set! epOverrunId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epOverrunId
     buf := (emitMovImm64ToBuf buf xTmp1 (UInt64.ofNat nSlots)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
     buf := buf.emitArm64Word (encodeCmpImm64 xCu 0#12)
     buf := emitBcondToTarget buf Cond.le epOocId true
     buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
     buf := emitEpEntry epCommonId buf .executionOverrun
     -- `epSyscallAbort`: `ctx->exit_code` already set by syscall callback -> jump straight to `epCommon`
-    targetOffs := targetOffs.set! epSyscallAbortId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epSyscallAbortId
     buf := emitBToTarget buf epCommonId
-    targetOffs := targetOffs.set! epCommonId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs epCommonId
     buf := emitCommonEpilogueToBuf buf
     -- Shared runtime helpers
-    targetOffs := targetOffs.set! helperLoadId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs helperLoadId
     buf := emitSlowMemHelperToBuf buf plan.version plan.cfg false
-    targetOffs := targetOffs.set! helperStoreId.toNat buf.bytes.size.toUInt32
+    (buf, targetOffs) := buf.recordTarget targetOffs helperStoreId
     buf := emitSlowMemHelperToBuf buf plan.version plan.cfg true
     if plan.hasSyscalls then
-      targetOffs := targetOffs.set! helperSyscallId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperSyscallId
       buf := emitSyscallHelperToBuf buf plan.version plan.cfg
     if plan.hasInternalCalls || plan.hasCallReg then
-      targetOffs := targetOffs.set! helperCalleeId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperCalleeId
       buf := emitCalleeRetHelperToBuf buf
     if hasGuardedLoad then
-      targetOffs := targetOffs.set! helperWinExtLoadId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperWinExtLoadId
       buf := emitArm64ResolveWindowExtHelper buf false
     if hasGuardedStore then
-      targetOffs := targetOffs.set! helperWinExtStoreId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperWinExtStoreId
       buf := emitArm64ResolveWindowExtHelper buf true
     -- Compact shared cold dispatchers + data tables (each table IMMEDIATELY follows its helper so `ADR < 1.5 KiB`!)
     if faultCount > 0 then
-      targetOffs := targetOffs.set! helperFaultTableId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperFaultTableId
       buf := emitArm64FaultTableHelper buf faultTableId epCommonId
-      targetOffs := targetOffs.set! faultTableId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs faultTableId
       buf := buf.emitByteArray faultTableBytes
     if oocPureCount > 0 then
-      targetOffs := targetOffs.set! helperOocPureId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperOocPureId
       buf := emitArm64OocPureHelper buf oocPureTableId epOocId
-      targetOffs := targetOffs.set! oocPureTableId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs oocPureTableId
       buf := buf.emitByteArray oocPureBytes
     if oocStepCount > 0 then
-      targetOffs := targetOffs.set! helperColdOocId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperColdOocId
       buf := emitArm64ColdOocEntry buf oocStepTableId helperColdStepId
-      targetOffs := targetOffs.set! oocStepTableId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs oocStepTableId
       buf := buf.emitByteArray oocStepBytes
     if deoptStepCount > 0 then
-      targetOffs := targetOffs.set! helperColdDeoptId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperColdDeoptId
       buf := emitArm64ColdDeoptEntry buf deoptStepTableId helperColdStepId
-      targetOffs := targetOffs.set! deoptStepTableId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs deoptStepTableId
       buf := buf.emitByteArray deoptStepBytes
     if oocStepCount > 0 || deoptStepCount > 0 || plan.hasCallReg then
       let midCfg? : Option Arm64ColdMidConfig :=
@@ -1949,24 +1945,24 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
             epOverrun := epOverrunId, epSyscallAbort := epSyscallAbortId
           }
         else none
-      targetOffs := targetOffs.set! helperColdStepId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperColdStepId
       let (bStep, oStep) := emitArm64ColdStepperCore buf targetOffs coldRawPoolId
         helperLoadId helperStoreId epOocId epDivId epAvId midCfg?
       buf := bStep
       targetOffs := oStep
-      targetOffs := targetOffs.set! coldRawPoolId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs coldRawPoolId
       buf := buf.emitByteArray coldRawPool
     -- `helperColdMid` + `helperCallx` + `helperResolvePc` + `.pc_table` (all adjacent so every `ADR < 256 B << 1 MiB`!)
     if plan.hasCallReg then
-      targetOffs := targetOffs.set! helperColdMidId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperColdMidId
       buf := emitArm64ColdMidEntry buf helperColdStepId
-      targetOffs := targetOffs.set! helperCallxId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperCallxId
       let exactTableOff := (buf.bytes.size + 4 * measureCallxHelperWords plan.cfg nSlots +
         4 * measureResolvePcHelperWords).toUInt64
       buf := emitCallxHelperToBuf buf plan.cfg nSlots pcTableId helperColdMidId exactTableOff
-      targetOffs := targetOffs.set! helperResolvePcId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs helperResolvePcId
       buf := emitResolvePcHelperToBuf buf pcTableId helperColdMidId exactTableOff
-      targetOffs := targetOffs.set! pcTableId.toNat buf.bytes.size.toUInt32
+      (buf, targetOffs) := buf.recordTarget targetOffs pcTableId
       -- Emit `.pc_table` (`4 * nSlots` bytes; bit 31 = 0 hot leader byteOff, bit 31 = 1 tagged `ColdOp64` wordOff)
       for pc in IdxRange.mk 0 nSlots do
         let off : UInt32 :=
@@ -1984,6 +1980,17 @@ def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UI
             0x80000000 ||| emptyWordOff
         buf := buf.emitU32LE off
     return (buf, targetOffs)
+
+/-- Reconstruct the optional leader PC map from the block targets in emission order. -/
+def compileArm64Full (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
+  let (buf, offs) := compileArm64Body ir plan
+  let pcOffs := Id.run do
+    let mut pcs := Array.replicate ir.numSlots (0xFFFFFFFF : UInt32)
+    for i in IdxRange.mk 0 plan.blocks.size do
+      let pc := plan.blocks[i]!.startPc.toNat
+      if pc < pcs.size then pcs := pcs.set! pc offs[i]!
+    return pcs
+  ({ buf with pcOffs }, offs)
 
 /-- Single-source `CodeBuf` ARMv8-A compilation entrypoint (`compileArm64CodeBuf`). -/
 def compileArm64CodeBuf (ir : PackedIrProg) (plan : MachPlan) : CodeBuf :=

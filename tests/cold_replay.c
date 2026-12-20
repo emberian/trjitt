@@ -168,6 +168,70 @@ int main(void) {
         {0x7b, 0x1a, -4096, 0}, EXIT_INSN
     };
     CHECK(frames, 3, 32, 42);
+    /* The first load covers two fallthroughs. A widened miss must still
+     * short-circuit before the unavailable word, at every CU boundary. */
+    Insn chain[] = {
+        {0x79, 0x10, 0, 0}, {0x55, 0, 3, 7},
+        {0x79, 0x10, 8, 0}, {0x55, 0, 1, 19},
+        {0x79, 0x10, 16, 0}, EXIT_INSN
+    };
+    for (unsigned n = 0; n <= 24; n += 8) {
+        chain[1].imm = 7;
+        CHECK(chain, 3, n, 0);
+        chain[1].imm = 8;
+        CHECK(chain, 3, n, 0);
+    }
+    /* A real callx to either arm or to the comparison must see the raw
+     * instruction at that PC. A direct entry may execute the whole macro. */
+    const Insn bool_entry[] = {
+        {0x15, 2, 2, 0}, {0x8d, 2, 0, 0}, EXIT_INSN,
+        {0xb7, 0, 0, 1}, {0x15, 3, 1, 23}, {0xb7, 0, 0, 0}, EXIT_INSN
+    };
+    CHECK(bool_entry, 3, 8, 0);
+    CHECK(bool_entry, 3, 8, 3 * 8);
+    CHECK(bool_entry, 3, 8, 4 * 8);
+    CHECK(bool_entry, 3, 8, 5 * 8);
+    /* The hot fallthrough knows r4 = r1. Callx landing at the load
+     * bypasses the copy and must fault through its original zero r4. */
+    const Insn copy_entry[] = {
+        {0x15, 2, 2, 0}, {0x8d, 2, 0, 0}, EXIT_INSN,
+        {0xbf, 0x14, 0, 0}, {0x55, 3, 1, 23}, {0x79, 0x40, 0, 0}, EXIT_INSN
+    };
+    CHECK(copy_entry, 3, 8, 0);
+    CHECK(copy_entry, 3, 8, 5 * 8);
+    /* The direct arm reaches each diamond in a program that also
+     * contains a reachable indirect call. Exercise both CU costs. */
+#define INDIRECT_ARM {0x55, 2, 2, -1}, {0x8d, 2, 0, 0}, EXIT_INSN
+    const Insn add128[] = {
+        INDIRECT_ARM, {0x0f, 0x32, 0, 0}, {0x3d, 0x32, 1, 0},
+        {0x07, 4, 0, 1}, {0x0f, 0x64, 0, 0},
+        {0xbf, 0x20, 0, 0}, {0xaf, 0x40, 0, 0}, EXIT_INSN
+    };
+    const Insn sub128[] = {
+        INDIRECT_ARM, {0x3d, 0x32, 1, 0}, {0x07, 4, 0, -1},
+        {0x1f, 0x32, 0, 0}, {0x1f, 0x64, 0, 0},
+        {0xbf, 0x20, 0, 0}, {0xaf, 0x40, 0, 0}, EXIT_INSN
+    };
+    const Insn saturation[] = {
+        INDIRECT_ARM, {0x3d, 0x32, 2, 0}, {0xb7, 2, 0, 0}, {0x05, 0, 1, 0},
+        {0x1f, 0x32, 0, 0}, {0xbf, 0x20, 0, 0}, EXIT_INSN
+    };
+    Insn choose[] = {
+        INDIRECT_ARM, {0xbf, 0x20, 0, 0}, {0xad, 0x32, 1, 0}, {0xbf, 0x30, 0, 0}, EXIT_INSN
+    };
+#undef INDIRECT_ARM
+    for (unsigned side = 0; side < 2; side++) {
+        uint64_t val = side ? UINT64_MAX - 3 : 7;
+        CHECK(add128, 3, 8, val);
+        CHECK(sub128, 3, 8, val);
+        CHECK(saturation, 3, 8, val);
+        choose[4].op = 0xad;
+        CHECK(choose, 3, 8, val);
+        choose[4].op = 0x2d;
+        CHECK(choose, 3, 8, val);
+        choose[4].op = 0x1d;
+        CHECK(choose, 3, 8, side ? 23 : 7);
+    }
     /* Cross both the short refund and dictionary index limits. A short
      * input forces deopt, then the second store faults after the first. */
     Insn *longrun = calloc(65540, sizeof(Insn));

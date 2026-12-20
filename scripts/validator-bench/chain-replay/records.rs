@@ -1,23 +1,36 @@
-use std::{fs, path::Path};
-
+use std::{
+    fs::File,
+    io::{BufReader, Read, Seek},
+    path::Path,
+};
 const SYSCALL_INVOKE_SIGNED_C: u32 = 0xa22b_9eab;
 const SYSCALL_INVOKE_SIGNED_RUST: u32 = 0xd744_9092;
 
-struct Reader<'a>(&'a [u8]);
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> &'a [u8] {
-        let (v, tail) = self.0.split_at(n);
-        self.0 = tail;
-        v
+type Reader = BufReader<File>;
+
+trait Fields: Read + Seek {
+    fn take_bytes<const N: usize>(&mut self) -> [u8; N] {
+        let mut bytes = [0; N];
+        self.read_exact(&mut bytes).unwrap();
+        bytes
     }
     fn word(&mut self) -> u64 {
-        u64::from_le_bytes(self.take(8).try_into().unwrap())
+        u64::from_le_bytes(self.take_bytes())
     }
-    fn blob(&mut self) -> &'a [u8] {
+    fn blob(&mut self) -> Vec<u8> {
+        let mut bytes = vec![0; self.word() as usize];
+        self.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+    fn skip(&mut self, n: u64) {
+        self.seek_relative(n.try_into().unwrap()).unwrap()
+    }
+    fn skip_blob(&mut self) {
         let n = self.word();
-        self.take(n as usize)
+        self.skip(n)
     }
 }
+impl Fields for Reader {}
 
 pub struct Input {
     pub addr: u64,
@@ -59,7 +72,8 @@ pub struct Run {
 pub struct SlotPack {
     pub slot: u64,
     pub tx_count: u64,
-    pub runs: Vec<Run>,
+    pub count: usize,
+    reader: Reader,
 }
 
 #[inline]
@@ -68,16 +82,62 @@ fn is_cpi_syscall(key: u32) -> bool {
 }
 
 pub fn read_slot_pack(path: &Path) -> SlotPack {
-    let data = fs::read(path)
-        .unwrap_or_else(|e| panic!("failed to read slot pack {}: {e}", path.display()));
-    let mut b = Reader(&data);
-    assert_eq!(b.take(8), b"SVMSLOT1");
+    let mut b = BufReader::new(File::open(path).unwrap());
+    assert_eq!(&b.take_bytes::<8>(), b"SVMSLOT1");
     let slot = b.word();
     let tx_count = b.word();
-    let run_count = b.word() as usize;
-    let mut runs = Vec::with_capacity(run_count);
+    let count = b.word() as usize;
+    SlotPack {
+        slot,
+        tx_count,
+        count,
+        reader: b,
+    }
+}
 
-    for _ in 0..run_count {
+impl SlotPack {
+    // Index the variable-length records without paging in account or VM blobs.
+    // The second pass checks the index against the full decoder.
+    pub fn index(&mut self) -> Vec<u64> {
+        let b = &mut self.reader;
+        let mut hashes = Vec::with_capacity(self.count);
+        for _ in 0..self.count {
+            b.skip(8 * 8);
+            hashes.push(b.word());
+            b.skip((3 + 16 + 3) * 8); // slots, layout, registers, CU, heap, stack
+            for _ in 0..b.word() {
+                b.skip(4 * 8);
+                b.skip_blob()
+            }
+            for _ in 0..b.word() {
+                b.skip(12 * 8); // key, pc, args, before/after, return, failure, callee
+                for _ in 0..b.word() {
+                    b.skip(8);
+                    b.skip_blob()
+                }
+                let shapes = b.word();
+                b.skip(8 * shapes);
+            }
+            b.skip(4 * 8);
+            for _ in 0..b.word() {
+                b.skip(8);
+                b.skip_blob()
+            }
+            b.skip_blob();
+            b.skip_blob();
+        }
+        self.finish();
+        hashes
+    }
+    pub fn finish(&mut self) {
+        assert_eq!(
+            self.reader.stream_position().unwrap(),
+            self.reader.get_ref().metadata().unwrap().len()
+        );
+    }
+    pub fn next_run(&mut self) -> Run {
+        let slot = self.slot;
+        let b = &mut self.reader;
         let tx = b.word();
         let index = b.word();
         let depth = b.word();
@@ -91,7 +151,7 @@ pub fn read_slot_pack(path: &Path) -> SlotPack {
         assert_eq!(b.word(), 1, "requires contiguous stack frames");
         assert_eq!(b.word(), 16);
         let regs = std::array::from_fn(|_| b.word());
-        assert_eq!(b.take(40), [0; 40]);
+        assert_eq!(b.take_bytes::<40>(), [0; 40]);
         let cu = b.word();
         let heap = b.word() as usize;
         let stack = b.word() as usize;
@@ -113,7 +173,7 @@ pub fn read_slot_pack(path: &Path) -> SlotPack {
             let reserved = b.word() as usize;
             let writable = b.word() == 1;
             let residue = b.word() as usize % 16;
-            let initial = b.blob().to_vec();
+            let initial = b.blob();
             assert!(initial.len() <= reserved);
             reserved_caps.push(reserved);
             regions.push(Input {
@@ -143,7 +203,7 @@ pub fn read_slot_pack(path: &Path) -> SlotPack {
             for _ in 0..b.word() {
                 let addr = b.word();
                 let i = regions.partition_point(|r| r.addr <= addr) - 1;
-                edits.push((i, (addr - regions[i].addr) as usize, b.blob().to_vec()));
+                edits.push((i, (addr - regions[i].addr) as usize, b.blob()));
             }
             assert_eq!(b.word() as usize, regions.len() - 2);
             let mut resize = Vec::new();
@@ -193,7 +253,7 @@ pub fn read_slot_pack(path: &Path) -> SlotPack {
             let i = 2 + b.word() as usize;
             assert!(writable[i] && !expected[i]);
             expected[i] = true;
-            let fin = b.blob().to_vec();
+            let fin = b.blob();
             if fin.len() > sizes[i] && fin.len() <= reserved_caps[i] {
                 if events.is_empty() {
                     regions[i].initial.resize(fin.len(), 0);
@@ -212,7 +272,7 @@ pub fn read_slot_pack(path: &Path) -> SlotPack {
             let trimmed = b.blob();
             assert!(trimmed.len() <= regions[i].capacity);
             let mut full = vec![0u8; regions[i].capacity];
-            full[..trimmed.len()].copy_from_slice(trimmed);
+            full[..trimmed.len()].copy_from_slice(&trimmed);
             regions[i].expected = full;
             expected[i] = true;
         }
@@ -223,7 +283,7 @@ pub fn read_slot_pack(path: &Path) -> SlotPack {
                 assert_eq!(sizes[i], r.expected.len(), "{label} region {i}");
             }
         }
-        runs.push(Run {
+        Run {
             label,
             text_hash,
             regs,
@@ -237,12 +297,6 @@ pub fn read_slot_pack(path: &Path) -> SlotPack {
             entry,
             version,
             depth,
-        });
-    }
-    assert!(b.0.is_empty(), "trailing bytes in {}", path.display());
-    SlotPack {
-        slot,
-        tx_count,
-        runs,
+        }
     }
 }

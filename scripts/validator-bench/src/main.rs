@@ -1,9 +1,8 @@
-//! End-to-end production Solana validator pipeline benchmark (`LiteSVM 0.18.3` + `solana-program-runtime 4.3.2`).
+//! Validator execution benchmarks for LiteSVM 0.18.3 and Agave 4.3.2.
 //!
-//! Exercises 100% real Agave production transaction processing (`TransactionBatchProcessor`,
-//! real Ed25519 signature verification, account locking & parameter serialization, `ProgramCache`
-//! compilation & caching, live Rust syscalls + nested CPIs, and fee/rent/account-state commit):
-//!
+//! - `producer`: Generate and verify shared signed fixtures, or process them in
+//!   conflict-free batches with Agave's TransactionBatchProcessor and an in-memory
+//!   account store. See run_producers.py for the matching Firedancer runs.
 //! - `cold-deploy`: Deploy real mainnet ELFs (`spl_token_2022.so`, `orca_whirlpool.so`,
 //!   `jupiter_v6.so`, `lean_proof_market.so`) into a cold `LiteSVM` instance via real signed
 //!   `BPFLoaderUpgradeable::DeployWithMaxDataLen` transactions and execute immediate signed
@@ -863,7 +862,11 @@ struct SustainedWorld {
 
 const INITIAL_USER_BALANCE: u64 = 10_000_000_000;
 
-fn setup_sustained_world(corpus_dir: &Path, router_elf_path: &Path) -> SustainedWorld {
+fn setup_sustained_world(
+    corpus_dir: &Path,
+    router_elf_path: &Path,
+    num_users: usize,
+) -> SustainedWorld {
     let spl_token_elf = fs::read(corpus_dir.join("spl_token.so")).expect("read spl_token.so");
     let spl_token_2022_elf =
         fs::read(corpus_dir.join("spl_token_2022.so")).expect("read spl_token_2022.so");
@@ -881,7 +884,7 @@ fn setup_sustained_world(corpus_dir: &Path, router_elf_path: &Path) -> Sustained
     svm.airdrop(&admin.pubkey(), 1_000 * LAMPORTS_PER_SOL)
         .unwrap();
 
-    let users: Vec<Keypair> = (0..NUM_USERS as u32)
+    let users: Vec<Keypair> = (0..num_users as u32)
         .map(|i| {
             let kp = det_keypair(0x81, i);
             svm.airdrop(&kp.pubkey(), 100 * LAMPORTS_PER_SOL).unwrap();
@@ -934,8 +937,14 @@ fn setup_sustained_world(corpus_dir: &Path, router_elf_path: &Path) -> Sustained
                         Token2022Mint::LEN as u64,
                         &SPL_TOKEN_2022_ID,
                     ),
-                    init_mint2_2022(&SPL_TOKEN_2022_ID, &mint_t22_plain, &admin.pubkey(), None, 6)
-                        .unwrap(),
+                    init_mint2_2022(
+                        &SPL_TOKEN_2022_ID,
+                        &mint_t22_plain,
+                        &admin.pubkey(),
+                        None,
+                        6,
+                    )
+                    .unwrap(),
                 ],
                 Some(&admin.pubkey()),
                 &bh,
@@ -987,7 +996,7 @@ fn setup_sustained_world(corpus_dir: &Path, router_elf_path: &Path) -> Sustained
     }
 
     // Create & fund 1 classic + 1 170B ImmutableOwner Token-2022 + 1 182B ImmutableOwner+TransferFeeAmount
-    // Token-2022 account per user (`32 * 3 = 96` token accounts).
+    // Token-2022 account per user.
     let imm_len = ExtensionType::try_calculate_account_len::<Token2022Account>(&[
         ExtensionType::ImmutableOwner,
     ])
@@ -1004,9 +1013,9 @@ fn setup_sustained_world(corpus_dir: &Path, router_elf_path: &Path) -> Sustained
     let imm_rent = svm.minimum_balance_for_rent_exemption(imm_len);
     let fee_rent = svm.minimum_balance_for_rent_exemption(fee_acct_len);
 
-    let mut classic_accts = Vec::with_capacity(NUM_USERS);
-    let mut t22_plain_accts = Vec::with_capacity(NUM_USERS);
-    let mut t22_fee_accts = Vec::with_capacity(NUM_USERS);
+    let mut classic_accts = Vec::with_capacity(num_users);
+    let mut t22_plain_accts = Vec::with_capacity(num_users);
+    let mut t22_fee_accts = Vec::with_capacity(num_users);
 
     for (i, user) in users.iter().enumerate() {
         let c_kp = det_keypair(0x83, i as u32);
@@ -1110,6 +1119,81 @@ fn setup_sustained_world(corpus_dir: &Path, router_elf_path: &Path) -> Sustained
     }
 }
 
+fn payment(
+    world: &SustainedWorld,
+    g: usize,
+    bucket: usize,
+    sender_idx: usize,
+    recv_idx: usize,
+) -> Instruction {
+    let payer = &world.users[sender_idx];
+    // Deterministic mix per 20 txs:
+    //   0..7   (35%): classic `spl_token.so` `TransferChecked`
+    //   7..11  (20%): `spl_token_2022.so` `TransferChecked` on 170B `ImmutableOwner` ATAs
+    //   11..14 (15%): `spl_token_2022.so` `TransferChecked` on 182B `TransferFeeConfig` accounts
+    //   14..20 (30%): `cpi_router.so` 2-hop CPI (`spl_token.so` + `spl_token_2022.so` `TransferFeeConfig`)
+    let amount_base = 1_000u64 + ((g as u64 * 137) % 50_000);
+    if bucket < 7 {
+        transfer_checked_classic(
+            &SPL_TOKEN_ID,
+            &world.classic_accts[sender_idx],
+            &world.mint_classic,
+            &world.classic_accts[recv_idx],
+            &payer.pubkey(),
+            &[],
+            amount_base,
+            6,
+        )
+        .unwrap()
+    } else if bucket < 11 {
+        transfer_checked_2022(
+            &SPL_TOKEN_2022_ID,
+            &world.t22_plain_accts[sender_idx],
+            &world.mint_t22_plain,
+            &world.t22_plain_accts[recv_idx],
+            &payer.pubkey(),
+            &[],
+            amount_base,
+            6,
+        )
+        .unwrap()
+    } else if bucket < 14 {
+        transfer_checked_2022(
+            &SPL_TOKEN_2022_ID,
+            &world.t22_fee_accts[sender_idx],
+            &world.mint_t22_fee,
+            &world.t22_fee_accts[recv_idx],
+            &payer.pubkey(),
+            &[],
+            amount_base,
+            6,
+        )
+        .unwrap()
+    } else {
+        let amount_2022 = 2_500u64 + ((g as u64 * 97) % 40_000);
+        let mut data = [0u8; 18];
+        data[0..8].copy_from_slice(&amount_base.to_le_bytes());
+        data[8..16].copy_from_slice(&amount_2022.to_le_bytes());
+        data[16] = 6;
+        data[17] = 6;
+        Instruction {
+            program_id: ROUTER_ID,
+            accounts: vec![
+                AccountMeta::new(world.classic_accts[sender_idx], false),
+                AccountMeta::new_readonly(world.mint_classic, false),
+                AccountMeta::new(world.classic_accts[recv_idx], false),
+                AccountMeta::new(world.t22_fee_accts[sender_idx], false),
+                AccountMeta::new_readonly(world.mint_t22_fee, false),
+                AccountMeta::new(world.t22_fee_accts[recv_idx], false),
+                AccountMeta::new_readonly(payer.pubkey(), true),
+                AccountMeta::new_readonly(SPL_TOKEN_ID, false),
+                AccountMeta::new_readonly(SPL_TOKEN_2022_ID, false),
+            ],
+            data: data.to_vec(),
+        }
+    }
+}
+
 fn build_block_signed_txs(
     world: &SustainedWorld,
     block_idx: usize,
@@ -1124,73 +1208,7 @@ fn build_block_signed_txs(
         let recv_idx = (sender_idx + step) % NUM_USERS;
         let payer = &world.users[sender_idx];
 
-        // Deterministic mix per 20 txs:
-        //   0..7   (35%): classic `spl_token.so` `TransferChecked`
-        //   7..11  (20%): `spl_token_2022.so` `TransferChecked` on 170B `ImmutableOwner` ATAs
-        //   11..14 (15%): `spl_token_2022.so` `TransferChecked` on 182B `TransferFeeConfig` accounts
-        //   14..20 (30%): `cpi_router.so` 2-hop CPI (`spl_token.so` + `spl_token_2022.so` `TransferFeeConfig`)
-        let bucket = t % 20;
-        let amount_base = 1_000u64 + ((g as u64 * 137) % 50_000);
-        let ix = if bucket < 7 {
-            transfer_checked_classic(
-                &SPL_TOKEN_ID,
-                &world.classic_accts[sender_idx],
-                &world.mint_classic,
-                &world.classic_accts[recv_idx],
-                &payer.pubkey(),
-                &[],
-                amount_base,
-                6,
-            )
-            .unwrap()
-        } else if bucket < 11 {
-            transfer_checked_2022(
-                &SPL_TOKEN_2022_ID,
-                &world.t22_plain_accts[sender_idx],
-                &world.mint_t22_plain,
-                &world.t22_plain_accts[recv_idx],
-                &payer.pubkey(),
-                &[],
-                amount_base,
-                6,
-            )
-            .unwrap()
-        } else if bucket < 14 {
-            transfer_checked_2022(
-                &SPL_TOKEN_2022_ID,
-                &world.t22_fee_accts[sender_idx],
-                &world.mint_t22_fee,
-                &world.t22_fee_accts[recv_idx],
-                &payer.pubkey(),
-                &[],
-                amount_base,
-                6,
-            )
-            .unwrap()
-        } else {
-            let amount_2022 = 2_500u64 + ((g as u64 * 97) % 40_000);
-            let mut data = [0u8; 18];
-            data[0..8].copy_from_slice(&amount_base.to_le_bytes());
-            data[8..16].copy_from_slice(&amount_2022.to_le_bytes());
-            data[16] = 6;
-            data[17] = 6;
-            Instruction {
-                program_id: ROUTER_ID,
-                accounts: vec![
-                    AccountMeta::new(world.classic_accts[sender_idx], false),
-                    AccountMeta::new_readonly(world.mint_classic, false),
-                    AccountMeta::new(world.classic_accts[recv_idx], false),
-                    AccountMeta::new(world.t22_fee_accts[sender_idx], false),
-                    AccountMeta::new_readonly(world.mint_t22_fee, false),
-                    AccountMeta::new(world.t22_fee_accts[recv_idx], false),
-                    AccountMeta::new_readonly(payer.pubkey(), true),
-                    AccountMeta::new_readonly(SPL_TOKEN_ID, false),
-                    AccountMeta::new_readonly(SPL_TOKEN_2022_ID, false),
-                ],
-                data: data.to_vec(),
-            }
-        };
-
+        let ix = payment(world, g, t % 20, sender_idx, recv_idx);
         let tx = Transaction::new(
             &[payer],
             Message::new_with_blockhash(&[ix], Some(&payer.pubkey()), &bh),
@@ -1208,7 +1226,7 @@ fn cmd_sustained_blocks(
     txs_per_block: usize,
     label: &str,
 ) {
-    let mut world = setup_sustained_world(corpus_dir, router_elf_path);
+    let mut world = setup_sustained_world(corpus_dir, router_elf_path, NUM_USERS);
     reset_runtime_stats();
 
     let base_slot = world.svm.get_sysvar::<Clock>().slot;
@@ -1313,10 +1331,12 @@ fn cmd_sustained_blocks(
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  litesvm-prod-bench cold-deploy --corpus <DIR> [--iters <N>] [--label <NAME>]\n  litesvm-prod-bench sustained-blocks --corpus <DIR> --router-elf <SO> [--blocks <N>] [--txs-per-block <N>] [--label <NAME>]"
+        "usage:\n  litesvm-prod-bench producer prepare CORPUS ROUTER ROUNDS DIR\n  litesvm-prod-bench producer FIXTURE THREADS\n  litesvm-prod-bench cold-deploy --corpus <DIR> [--iters <N>] [--label <NAME>]\n  litesvm-prod-bench sustained-blocks --corpus <DIR> --router-elf <SO> [--blocks <N>] [--txs-per-block <N>] [--label <NAME>]"
     );
     std::process::exit(2);
 }
+
+mod producer;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -1324,6 +1344,9 @@ fn main() {
         usage();
     }
     let sub = args[1].as_str();
+    if sub == "producer" {
+        return producer::run(&args[2..]);
+    }
     let mut corpus: Option<PathBuf> = None;
     let mut router_elf: Option<PathBuf> = None;
     let mut iters = 5u32;

@@ -9,6 +9,13 @@ name = "litesvm-prod-bench"
 path = "src/main.rs"
 
 [dependencies]
+rayon = "1.11"
+solana-svm = { version = "=4.3.2", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-program-runtime = "=4.3.2"
+solana-bpf-loader-program = "=4.3.2"
+solana-syscalls = "=4.3.2"
+solana-svm-callback = "=4.3.2"
+solana-fee-structure = "4.1.0"
 litesvm = "0.18.3"
 litesvm-token = { version = "0.18.3", features = ["token-2022"] }
 sha2 = "0.10.9"

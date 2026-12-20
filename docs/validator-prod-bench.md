@@ -1,40 +1,269 @@
-# Production Validator Pipeline & Consecutive Mainnet Chain Benchmarks
+# Validator execution and consecutive mainnet replay
 
-This report evaluates `trjitt` (`@ 94c7758`) inside two full-load validator workloads that go beyond single-slot isolated VM microbenchmarks:
+The [producer results](#producer-execution) measure the execution stage of two validator runtimes with signatures already verified. The [chain results](#streaming-mainnet-replay) measure VM execution and compilation as programs first arrive in 27 recorded mainnet slots. The [original LiteSVM measurements](#original-litesvm-measurements) include synchronous signature verification and provide a separate deployment and single-transaction baseline.
 
-1. **Benchmark 1 — Production Agave `solana-program-runtime 4.3.2` + `LiteSVM 0.18.3` Pipeline (`scripts/validator-bench/`)**:
-   Executes 100% live Agave transaction processing (`TransactionBatchProcessor`, Ed25519 signature verification, blockhash checks, account locking, parameter serialization/deserialization, `ProgramCache` compilation and retention, live Rust syscalls, cross-program invocations, and fee/rent/account-state commit — zero recorded stubs):
-   - **Scenario 1A (Cold Smart-Contract Deploy vs. Solana's 400 ms Slot Budget)**: Fresh on-chain `BPFLoaderUpgradeable` deployment, ELF verification, JIT compilation, and immediate signed user transactions against four real mainnet binaries from `corpus/mainnet/` (`spl_token_2022.so`, `orca_whirlpool.so`, `jupiter_v6.so`, `lean_proof_market.so`).
-   - **Scenario 1B (Sustained Full-Load Validator Block Stream — 20 × 1,000 Signed Transactions)**: 20 consecutive 1,000-transaction blocks (`20,000` real Ed25519-signed transactions, `32,000` sBPF VM invocations) mixing classic `spl_token.so`, `spl_token_2022.so` (`170 B` `ImmutableOwner` ATAs and `182 B` `TransferFeeConfig` fee-withholding accounts), and a two-hop sBPF CPI router (`sol_invoke_signed_c`).
-2. **Benchmark 2 — 27-Slot Consecutive Mainnet Chain Replay (`slots 482,658,242 .. 482,658,268`)**:
-   Replays **27 consecutive real Solana mainnet slots** (`16,539` real mainnet transactions, `55,841` sBPF VM invocations, `474,931,777` VM compute units, `369` unique mainnet sBPF programs) inside **one persistent validator process** holding **one persistent `ProgramCache`** across all 27 slots, compiling newly arriving contracts live in the slot where they first appear and checking bit-exact parity on every invocation.
+**W2 showed the largest throughput gains.** With eight workers, Agave Full reached **153,937 TPS** (1.94× stock) and Firedancer Quick reached **177,493 TPS** (2.56× stock). On one worker those speedups were 2.06× and 3.36×. For W1, the best eight-worker gains were 6% on Agave and 4% on Firedancer. Agave Compact and Firedancer Quick lost throughput on that lighter stream.
+
+**Lazy completed all 27 slots under 400 ms each** on the isolated core, with a 348.679 ms cold slot, 62.549 ms warm median and **617.68 MiB** retained. Stock Agave took 434.577 ms cold and retained 1,323.00 MiB. With the 16-CPU mask, Compact also stayed under 400 ms on every slot.
+
+## Measurement setup
+
+All new measurements used Linux 7.0.0-48 on a Ryzen AI 9 HX PRO 370. Each engine ran in a fresh process. The single-worker configuration used isolated Zen 5 CPU 1 at 4.000 GHz. The eight-worker configuration used CPUs 4–11 in the normal scheduler domain. The 16T replay mask also included SMT siblings 16–23. These masks change core type and clock as well as parallelism. Compare engines within a configuration. Short 8T samples are particularly sensitive to scheduling.
+
+Producer runs and the Lazy and Compact chain rows use trjitt `6ae5f6a`. The other chain rows use `7b23715`, before the x64 Lazy and Compact changes. Some isolated chain runs overlapped normal-domain work on separate CPUs. The producer used Rust 1.99.1 in release mode, Agave `solana-svm 4.3.2`, the existing instrumented `solana-sbpf 0.23.0`, and Firedancer `c1c84d9` built with Clang 21.1.8, `-O3 -march=znver5`. The chain used `solana-sbpf 0.28.0` and `lean-svm-jit 423fc4ad` with Rust nightly 1.98.0 and the same Firedancer revision.
+
+## Producer execution
+
+Each stream has 20 blocks of 1,000 successful signed transactions. The [fixture generator](../scripts/validator-bench/src/producer.rs) uses LiteSVM to initialize the mints, token accounts and upgradeable programs, rebases deployment to slot zero, then signs for the test banks’ common genesis blockhash. Each transaction has one signer and pays 5,000 lamports. Both engines consume the same serialized accounts and transaction bytes.
+
+* **W1** uses 350 classic SPL transfers, 200 Token-2022 transfers with 170-byte ImmutableOwner accounts, 150 with 182-byte fee accounts, and 300 two-hop router calls into classic SPL and fee-bearing Token-2022 per block. The stream makes 32,000 VM calls and uses 56,444,000 CU, or 2,822,200 CU per block.
+* **W2** uses the [router’s 19-byte tag 1 instruction](../scripts/validator-bench/cpi-router/src/lib.rs). It derives a vault PDA, runs 64/128-bit constant-product quotes, updates pool reserves and a price accumulator, then calls the mainnet Token-2022 ELF via `sol_invoke_signed_c` for TransferChecked. The mint charges 100 bps capped at 5,000 units. There are 40,000 VM calls and **959,200,777 CU**, or 47,960 CU per transaction. Block 1 uses 47,941,035 CU. Blocks range from 47,935,237 to 47,979,117 CU. This is a synthetic compute-density target. Measured execution CU excludes block admission costs.
+* **Scheduling** uses global index `g = 0..19999`, pair `g % 64`, worker `g % workers` and amount `1000 + 137*g % 50000`. The W1 buckets repeat every 20 transactions and the second transfer uses `2500 + 97*g % 40000`. W2 starts each side of each pool at 10¹², sets the base fee to 30 bps, alternates direction every 64 transactions and runs 94 quote rounds except for 93 when `g % 4 == 0`. A wave of 64 transactions has no overlapping pair accounts. A pair stays on one worker for all 20 blocks.
+
+### What the clocks include
+
+The upstream Rayon pool verifies each Ed25519 signature via `Transaction::verify` on eight threads. Key generation, signing and fixture I/O are outside that interval.
+
+| Stream | Signatures | Wall (ms) | Signatures/s |
+|---|---:|---:|---:|
+| W1 | 20,000 | 115.438 | 173,253.0 |
+| W2 | 20,000 | 110.889 | 180,361.3 |
+
+These are the verification passes for the 8T fixtures. W1 execution exceeds this verifier’s throughput. Sustaining the reported W1 execution rate would require additional upstream verification capacity.
+
+The execution timer starts after parsing, sanitization or wire decoding and worker assignment. It includes worker dispatch and synchronization, account loading, VM setup, real syscalls and CPI, and successful writes. It excludes signature verification, bank setup, slot finalization, hashing and a 64-transaction warm-up whose writes are discarded. TPS divides 20,000 by the sum of 20 block times. Each row uses the middle of three fresh-process streams ranked by that sum. The median and nearest-rank p95 describe that same stream. Speedups use the same runtime, workload and worker count.
+
+* **Agave** calls `TransactionBatchProcessor::load_and_execute_sanitized_transactions` on batches of up to 64 transactions at 1T or eight per worker at 8T. Each worker commits writable accounts to its own in-memory shard. All workers share the processor’s global program cache across slots. The harness supplies checked fee and budget inputs and a linear fork graph. This measures the SVM component used by BankingStage and ReplayStage, excluding packet ingress, scheduling, AccountsDB persistence and consensus.
+* **Firedancer** uses [one C execution bank per thread](../scripts/validator-bench/fd-block-producer/producer.c), with `fd_svm_mini` provisioning the banks, account databases and program caches. The timer includes `fd_runtime_prepare_and_execute_txn` and `fd_runtime_commit_txn`. The stock path enters `fd_vm_interp`. A linker wrapper around `fd_vm_exec_notrace` substitutes one shared set of compiled handles for the three immutable programs, including nested invocations. Both paths use Firedancer’s loader, VM setup, real syscall table and CPI handlers.
+* **Adapter scope** is limited to these successful, fixed-size transfers and swaps. The JIT eagerly initializes stack and heap, maps input regions, refreshes mappings after CPI and marks writable token and pool data as touched because direct stores bypass the interpreter’s first-store handler. This relies on every such region being written in these fixtures. Arbitrary account resizing, fault recovery and program upgrades need additional integration.
+
+### W1 payments and two-hop CPI
+
+| Runtime | Workers | Engine | 20 blocks (ms) | TPS | vs stock | p50 (ms) | p95 (ms) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Agave | 1 | Stock JIT | 330.793 | 60,460.7 | 1.00× | 16.514 | 16.588 |
+| Agave | 1 | Quick | 294.534 | 67,904.0 | 1.12× | 14.699 | 14.757 |
+| Agave | 1 | Compact | 310.481 | 64,416.2 | 1.07× | 15.522 | 15.605 |
+| Agave | 1 | Lazy | 307.214 | 65,101.2 | 1.08× | 15.348 | 15.380 |
+| Agave | 1 | Full | 296.774 | 67,391.2 | 1.11× | 14.776 | 14.867 |
+| Firedancer | 1 | Stock C | 251.165 | 79,628.9 | 1.00× | 12.502 | 13.324 |
+| Firedancer | 1 | Quick | 242.359 | 82,522.2 | 1.04× | 12.100 | 13.039 |
+| Firedancer | 1 | Compact | 247.314 | 80,868.9 | 1.02× | 12.367 | 13.295 |
+| Firedancer | 1 | Lazy | 248.281 | 80,554.0 | 1.01× | 12.383 | 13.481 |
+| Agave | 8 | Stock JIT | 69.369 | 288,314.9 | 1.00× | 3.361 | 3.772 |
+| Agave | 8 | Quick | 65.494 | 305,370.0 | 1.06× | 3.157 | 4.099 |
+| Agave | 8 | Compact | 73.361 | 272,625.4 | 0.95× | 3.348 | 4.978 |
+| Agave | 8 | Lazy | 66.691 | 299,889.8 | 1.04× | 3.135 | 4.203 |
+| Agave | 8 | Full | 66.901 | 298,948.1 | 1.04× | 3.021 | 4.884 |
+| Firedancer | 8 | Stock C | 67.885 | 294,613.8 | 1.00× | 3.651 | 4.229 |
+| Firedancer | 8 | Quick | 74.626 | 268,004.6 | 0.91× | 3.745 | 4.629 |
+| Firedancer | 8 | Compact | 66.883 | 299,028.0 | 1.01× | 3.617 | 4.064 |
+| Firedancer | 8 | Lazy | 65.436 | 305,641.9 | 1.04× | 3.584 | 4.054 |
+
+### W2 AMM pricing, PDA and settlement
+
+| Runtime | Workers | Engine | 20 blocks (ms) | TPS | vs stock | p50 (ms) | p95 (ms) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Agave | 1 | Stock JIT | 1,260.059 | 15,872.3 | 1.00× | 62.977 | 63.185 |
+| Agave | 1 | Quick | 617.252 | 32,401.7 | 2.04× | 30.829 | 31.076 |
+| Agave | 1 | Compact | 744.541 | 26,862.2 | 1.69× | 37.237 | 37.384 |
+| Agave | 1 | Lazy | 748.786 | 26,709.9 | 1.68× | 37.432 | 37.489 |
+| Agave | 1 | Full | 612.088 | 32,675.1 | 2.06× | 30.582 | 30.767 |
+| Firedancer | 1 | Stock C | 1,373.862 | 14,557.5 | 1.00× | 68.840 | 69.360 |
+| Firedancer | 1 | Quick | 408.582 | 48,949.8 | 3.36× | 20.383 | 21.572 |
+| Firedancer | 1 | Compact | 539.505 | 37,071.0 | 2.55× | 27.132 | 27.997 |
+| Firedancer | 1 | Lazy | 542.442 | 36,870.3 | 2.53× | 27.044 | 28.187 |
+| Agave | 8 | Stock JIT | 252.691 | 79,148.2 | 1.00× | 11.322 | 18.554 |
+| Agave | 8 | Quick | 134.260 | 148,964.3 | 1.88× | 6.332 | 9.690 |
+| Agave | 8 | Compact | 145.797 | 137,176.9 | 1.73× | 7.176 | 8.209 |
+| Agave | 8 | Lazy | 145.342 | 137,606.5 | 1.74× | 7.228 | 7.752 |
+| Agave | 8 | Full | 129.923 | 153,937.4 | 1.94× | 6.286 | 7.695 |
+| Firedancer | 8 | Stock C | 288.687 | 69,279.2 | 1.00× | 14.528 | 17.608 |
+| Firedancer | 8 | Quick | 112.680 | 177,493.1 | 2.56× | 6.072 | 6.539 |
+| Firedancer | 8 | Compact | 133.014 | 150,360.2 | 2.17× | 7.244 | 7.814 |
+| Firedancer | 8 | Lazy | 140.598 | 142,249.5 | 2.05× | 7.502 | 8.199 |
+
+### Parity and the GPU comparison
+
+Every row checks the successful transaction count, VM calls and the SHA-256 of all 20,000 little-endian u64 CU charges in transaction order. The state digest covers the key, owner, lamports and unpadded data of all 576 pair-local accounts in fixture order. Both streams debit 100,000,000 lamports. W1 withholds 2,126,900 token units. W2 withholds 2,707,031, updates 64 pools 20,000 times in total and records 518,530,000 input units.
+
+* **W1** state `90fce4e9384ced77a413f0a4d3994a5a438910269c3639466ccf78bc235f555f`
+
+  CU sequence `53e1ad7ca4d8bd1e2816d5cdcb21e7d4aff0cf9c988f828743417876f6db67da`
+* **W2** state `c0744ae486257ec06f0cbe6e3abf42091d43d9b971564a01420052ba2a2f2097`
+
+  CU sequence `2b049818f2f30c7ae24c467f35ea80aebda5338238b67c9e95c8cfe29a959a13`
+
+The [RX 6750 XT suite](rdna2-block-megakernel.md) independently reproduces both state digests. Its specialized kernels start from decoded records. The CPU paths above run the sBPF ELFs and validator services. The common state and CU denominator allow workload comparisons, while execution boundaries differ.
+
+<details>
+<summary>Initial producer sweep at 7b23715</summary>
+
+The initial sweep used the same fixtures. Some W2 8T runs shared the normal scheduler domain with another replay. Use the final tables above for the comparison between engines. Differences between sweeps also reflect scheduler load.
+
+### W1 payments and two-hop CPI
+
+| Runtime | Workers | Engine | 20 blocks (ms) | TPS | vs stock | p50 (ms) | p95 (ms) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Agave | 1 | Stock JIT | 339.052 | 58,988.1 | 1.00× | 16.938 | 17.032 |
+| Agave | 1 | Quick | 300.996 | 66,446.0 | 1.13× | 15.026 | 15.095 |
+| Agave | 1 | Compact | 298.543 | 66,992.1 | 1.14× | 14.905 | 14.962 |
+| Agave | 1 | Lazy | 310.064 | 64,502.8 | 1.09× | 15.459 | 15.566 |
+| Agave | 1 | Full | 295.234 | 67,742.8 | 1.15× | 14.728 | 14.811 |
+| Firedancer | 1 | Stock C | 253.603 | 78,863.4 | 1.00× | 12.728 | 13.357 |
+| Firedancer | 1 | Quick | 243.888 | 82,004.7 | 1.04× | 12.043 | 13.327 |
+| Firedancer | 1 | Compact | 252.864 | 79,094.0 | 1.00× | 12.500 | 13.653 |
+| Firedancer | 1 | Lazy | 256.925 | 77,843.7 | 0.99× | 12.892 | 13.716 |
+| Agave | 8 | Stock JIT | 71.792 | 278,582.0 | 1.00× | 3.373 | 4.357 |
+| Agave | 8 | Quick | 65.775 | 304,067.0 | 1.09× | 3.235 | 3.475 |
+| Agave | 8 | Compact | 62.381 | 320,607.9 | 1.15× | 3.002 | 3.483 |
+| Agave | 8 | Lazy | 77.713 | 257,358.5 | 0.92× | 3.746 | 5.028 |
+| Agave | 8 | Full | 67.332 | 297,037.2 | 1.07× | 2.923 | 4.951 |
+| Firedancer | 8 | Stock C | 72.105 | 277,372.0 | 1.00× | 3.875 | 4.383 |
+| Firedancer | 8 | Quick | 66.049 | 302,803.5 | 1.09× | 3.561 | 3.866 |
+| Firedancer | 8 | Compact | 59.915 | 333,804.3 | 1.20× | 3.354 | 3.725 |
+| Firedancer | 8 | Lazy | 67.022 | 298,409.3 | 1.08× | 3.435 | 4.221 |
+
+### W2 AMM pricing, PDA and settlement
+
+| Runtime | Workers | Engine | 20 blocks (ms) | TPS | vs stock | p50 (ms) | p95 (ms) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Agave | 1 | Stock JIT | 1,264.994 | 15,810.4 | 1.00× | 63.329 | 63.509 |
+| Agave | 1 | Quick | 620.432 | 32,235.6 | 2.04× | 31.037 | 31.137 |
+| Agave | 1 | Compact | 750.021 | 26,665.9 | 1.69× | 37.435 | 37.668 |
+| Agave | 1 | Lazy | 796.595 | 25,106.9 | 1.59× | 39.820 | 40.077 |
+| Agave | 1 | Full | 619.172 | 32,301.2 | 2.04× | 30.930 | 31.064 |
+| Firedancer | 1 | Stock C | 1,379.712 | 14,495.8 | 1.00× | 68.968 | 69.848 |
+| Firedancer | 1 | Quick | 410.573 | 48,712.4 | 3.36× | 20.646 | 21.527 |
+| Firedancer | 1 | Compact | 552.171 | 36,220.7 | 2.50× | 27.543 | 28.662 |
+| Firedancer | 1 | Lazy | 582.995 | 34,305.6 | 2.37× | 29.176 | 30.075 |
+| Agave | 8 | Stock JIT | 369.867 | 54,073.5 | 1.00× | 17.849 | 22.173 |
+| Agave | 8 | Quick | 192.476 | 103,908.8 | 1.92× | 9.063 | 11.671 |
+| Agave | 8 | Compact | 212.365 | 94,177.5 | 1.74× | 10.200 | 12.962 |
+| Agave | 8 | Lazy | 230.817 | 86,648.9 | 1.60× | 10.933 | 13.568 |
+| Agave | 8 | Full | 189.051 | 105,791.5 | 1.96× | 9.236 | 10.603 |
+| Firedancer | 8 | Stock C | 351.551 | 56,890.8 | 1.00× | 17.312 | 19.343 |
+| Firedancer | 8 | Quick | 123.550 | 161,878.4 | 2.85× | 6.144 | 6.787 |
+| Firedancer | 8 | Compact | 154.768 | 129,225.6 | 2.27× | 7.779 | 8.115 |
+| Firedancer | 8 | Lazy | 175.900 | 113,700.8 | 2.00× | 8.418 | 10.420 |
+
+</details>
+
+## Streaming mainnet replay
+
+Each process replays slots **482,658,242–482,658,268** with one cache. The 16,539 transactions contain 55,841 recorded VM invocations and 474,931,777 top-level VM CU. Slot 1 introduces 105 programs. The other 26 introduce 264 more. This harness applies recorded syscall events and checks each execution against its snapshot. Bank hashes, capitalization and LtHash were checked when the original chain packs were captured.
+
+### Why peak RSS changed
+
+The old harness already dropped each slot. Two individual packs were about 2.1 GiB each. Reading a whole pack, copying inputs and expected outputs, expanding trimmed stacks and heaps and pre-touching a second VM image for every invocation drove the old 7.11 GiB Firedancer and 7.40 GiB Lazy peaks.
+
+The [reader](../scripts/validator-bench/chain-replay/records.rs) now scans record headers and seeks over blobs to index first appearances. The [driver](../scripts/validator-bench/chain-replay/main.rs) loads only missing ELFs, calls `lean_svm_jit_compile_batch_with_mode` once per slot for trjitt, and releases the ELF batch. It then decodes, prepares, executes, verifies and drops at most eight runs at a time. After closing each pack it calls glibc `malloc_trim(0)`.
+
+**Peak** is whole-process `VmHWM`, including transient ELF batches, compilation and VM buffers. **Retained** is `VmRSS` after the last trim with all 369 cache entries still live. It includes the runtime, libraries, allocator and worker pools. Both are MiB. Code is active native code in decimal MB.
+
+Times are milliseconds. Cold is slot 1, warm covers slots 2–27 and Σ covers all 27. Total adds compilation and execution, including on-demand emission. Fixture I/O, VM image construction, parity checks and trimming are outside the timers. The 400 ms column counts totals at or above that threshold. **16T** enables automatic batch compilation using the affinity mask with `TRJITT_THREADS` unset. Invocation replay stays ordered and serial. Comparator compilation also stays serial.
+
+### 1T affinity
+
+| Engine | Cold compile | Cold exec | Cold total | Warm p50 | Warm p95 | Warm max | ≥400 ms | Σ compile | Σ exec | Σ total | Code MB | Peak MiB | Retained MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Agave | 400.901 | 33.675 | 434.577 | 77.314 | 155.993 | 174.632 | 1 | 1187.378 | 1476.304 | 2663.681 | 749.95 | 1,335.96 | 1,323.00 |
+| Firedancer | 57.421 | 31.495 | 88.916 | 49.964 | 117.962 | 127.496 | 0 | 172.926 | 1454.574 | 1627.500 | 0.00 | 315.47 | 301.28 |
+| LeanJit | 419.513 | 17.564 | 437.076 | 49.710 | 127.399 | 153.871 | 1 | 1248.660 | 740.021 | 1988.681 | 356.13 | 1,056.77 | 1,043.68 |
+| LeanLazy | 124.267 | 66.470 | 190.736 | 40.048 | 78.839 | 85.236 | 0 | 369.557 | 969.656 | 1339.213 | 46.71 | 734.69 | 720.36 |
+| TrjittQuick | 6459.249 | 14.689 | 6473.938 | 360.088 | 1624.320 | 1960.982 | 12 | 19382.390 | 604.483 | 19986.873 | 601.12 | 902.41 | 843.91 |
+| TrjittCompact | 1937.159 | 18.057 | 1955.216 | 127.023 | 495.321 | 623.647 | 4 | 5819.987 | 722.217 | 6542.204 | 297.19 | 836.31 | 822.05 |
+| TrjittLazy | 139.837 | 208.843 | 348.679 | 62.549 | 148.541 | 154.725 | 0 | 377.346 | 1841.793 | 2219.139 | 40.51 | 630.73 | 617.68 |
+| TrjittFull | 12153.764 | 14.942 | 12168.707 | 693.526 | 3002.900 | 3708.299 | 19 | 36275.397 | 617.583 | 36892.980 | 796.58 | 1,089.46 | 1,049.23 |
+| TrjittTiered | 6432.616 | 3273.357 | 9705.973 | 721.960 | 3778.308 | 4114.649 | 20 | 19302.581 | 20114.684 | 39417.264 | 698.93 | 1,207.06 | 1,186.04 |
+
+### 16T affinity
+
+| Engine | Cold compile | Cold exec | Cold total | Warm p50 | Warm p95 | Warm max | ≥400 ms | Σ compile | Σ exec | Σ total | Code MB | Peak MiB | Retained MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Agave | 485.211 | 44.786 | 529.996 | 103.964 | 203.031 | 221.527 | 1 | 1449.005 | 1996.140 | 3445.146 | 748.12 | 1,333.15 | 1,321.16 |
+| Firedancer | 66.822 | 40.784 | 107.606 | 63.732 | 154.969 | 169.816 | 0 | 206.792 | 1896.062 | 2102.854 | 0.00 | 315.13 | 301.26 |
+| LeanJit | 522.107 | 25.789 | 547.896 | 69.467 | 166.444 | 196.550 | 1 | 1564.592 | 1163.033 | 2727.625 | 356.13 | 1,056.39 | 1,043.68 |
+| LeanLazy | 156.196 | 93.097 | 249.293 | 56.396 | 114.898 | 117.262 | 0 | 456.880 | 1423.472 | 1880.352 | 46.71 | 734.29 | 720.34 |
+| TrjittQuick | 1119.747 | 22.968 | 1142.716 | 235.596 | 555.674 | 679.193 | 6 | 6973.333 | 917.533 | 7890.865 | 601.12 | 1,435.18 | 1,246.16 |
+| TrjittCompact | 307.019 | 25.659 | 332.678 | 100.768 | 192.740 | 231.938 | 0 | 2078.718 | 1032.079 | 3110.797 | 297.19 | 1,166.26 | 1,105.34 |
+| TrjittLazy | 64.107 | 271.603 | 335.709 | 78.629 | 164.278 | 171.659 | 0 | 189.331 | 2484.139 | 2673.470 | 40.51 | 696.91 | 684.11 |
+| TrjittFull | 2133.982 | 20.934 | 2154.917 | 388.057 | 1005.087 | 1246.434 | 13 | 13218.948 | 895.241 | 14114.189 | 796.58 | 1,617.71 | 1,465.00 |
+| TrjittTiered | 1175.635 | 4864.148 | 6039.783 | 937.766 | 3360.004 | 3919.082 | 21 | 7062.552 | 28768.655 | 35831.208 | 698.93 | 1,716.98 | 1,697.05 |
+
+### Effect of the x64 update
+
+Comparing the same chain before and after `6ae5f6a`, Lazy’s 1T execution time fell from 1,895.535 to 1,841.793 ms while its active code grew from 36.42 to 40.51 MB. Compact’s execution fell from 765.154 to 722.217 ms, but compilation increased from 4,933.254 to 5,819.987 ms. That increased Compact’s total time. With the 16T mask its cold compile took 307.019 ms and its cold total stayed within budget. The two processor masks have different serial performance.
+
+<details>
+<summary>Original 7b23715 Lazy and Compact chain results</summary>
+
+### 1T affinity
+
+| Engine | Cold compile | Cold exec | Cold total | Warm p50 | Warm p95 | Warm max | ≥400 ms | Σ compile | Σ exec | Σ total | Code MB | Peak MiB | Retained MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| TrjittCompact | 1642.108 | 17.575 | 1659.683 | 111.170 | 424.929 | 533.549 | 4 | 4933.254 | 765.154 | 5698.408 | 306.13 | 843.23 | 827.36 |
+| TrjittLazy | 141.146 | 187.286 | 328.432 | 65.932 | 145.359 | 146.125 | 0 | 379.312 | 1895.535 | 2274.846 | 36.42 | 625.16 | 611.40 |
+
+### 16T affinity
+
+| Engine | Cold compile | Cold exec | Cold total | Warm p50 | Warm p95 | Warm max | ≥400 ms | Σ compile | Σ exec | Σ total | Code MB | Peak MiB | Retained MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| TrjittCompact | 246.055 | 24.583 | 270.638 | 98.462 | 191.969 | 227.880 | 0 | 1829.294 | 1161.431 | 2990.725 | 306.13 | 1,171.03 | 1,105.46 |
+| TrjittLazy | 64.009 | 244.310 | 308.319 | 84.707 | 161.792 | 163.014 | 0 | 189.006 | 2619.090 | 2808.096 | 36.42 | 694.84 | 682.09 |
+
+</details>
+
+### Per-slot totals and retained memory
+
+Times below are compile plus execution in ms. RSS is measured after releasing each slot.
+
+| Slot | Txs | VM calls | New | Cached | Agave 1T | Lazy 1T | Lazy 16T | Compact 16T | Lazy 1T RSS (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 482658242 | 533 | 1297 | 105 | 105 | 434.577 | 348.679 | 335.709 | 332.678 | 319.02 |
+| 482658243 | 614 | 1418 | 38 | 143 | 134.211 | 154.725 | 171.659 | 141.078 | 351.62 |
+| 482658244 | 616 | 2571 | 23 | 166 | 174.632 | 148.541 | 164.278 | 176.105 | 408.00 |
+| 482658245 | 502 | 1721 | 18 | 184 | 112.524 | 109.025 | 122.740 | 144.949 | 418.72 |
+| 482658246 | 538 | 1690 | 6 | 190 | 96.359 | 71.092 | 84.735 | 231.938 | 443.75 |
+| 482658247 | 764 | 2316 | 14 | 204 | 79.418 | 83.917 | 106.469 | 75.843 | 453.25 |
+| 482658248 | 358 | 1290 | 9 | 213 | 44.453 | 45.850 | 55.319 | 39.960 | 456.28 |
+| 482658249 | 555 | 1745 | 23 | 236 | 144.046 | 128.969 | 151.859 | 186.953 | 494.82 |
+| 482658250 | 488 | 1622 | 13 | 249 | 64.219 | 63.702 | 80.011 | 70.134 | 508.13 |
+| 482658251 | 477 | 1274 | 6 | 255 | 41.152 | 37.975 | 52.912 | 58.125 | 511.42 |
+| 482658252 | 1101 | 3642 | 16 | 271 | 125.003 | 115.095 | 149.471 | 129.272 | 516.57 |
+| 482658253 | 489 | 1427 | 6 | 277 | 57.268 | 53.434 | 67.304 | 103.932 | 540.63 |
+| 482658254 | 501 | 1796 | 6 | 283 | 48.827 | 39.562 | 52.891 | 47.356 | 542.45 |
+| 482658255 | 571 | 1835 | 3 | 286 | 71.797 | 46.806 | 67.425 | 192.740 | 543.59 |
+| 482658256 | 450 | 2092 | 9 | 295 | 61.621 | 39.110 | 51.853 | 102.967 | 546.91 |
+| 482658257 | 677 | 2252 | 10 | 305 | 89.165 | 66.566 | 86.620 | 93.473 | 553.24 |
+| 482658258 | 511 | 1640 | 8 | 313 | 50.159 | 45.148 | 59.978 | 56.654 | 555.23 |
+| 482658259 | 752 | 2212 | 6 | 319 | 75.211 | 55.914 | 71.081 | 98.570 | 570.71 |
+| 482658260 | 595 | 2477 | 2 | 321 | 87.495 | 70.824 | 93.510 | 110.113 | 565.98 |
+| 482658261 | 823 | 3483 | 10 | 331 | 155.993 | 112.360 | 144.972 | 176.240 | 588.29 |
+| 482658262 | 842 | 3416 | 6 | 337 | 132.227 | 89.101 | 123.690 | 175.021 | 589.88 |
+| 482658263 | 790 | 3021 | 11 | 348 | 111.135 | 95.451 | 119.033 | 104.876 | 606.89 |
+| 482658264 | 833 | 2793 | 7 | 355 | 87.336 | 61.396 | 77.246 | 87.939 | 614.92 |
+| 482658265 | 509 | 1767 | 5 | 360 | 52.997 | 43.999 | 57.111 | 47.482 | 616.27 |
+| 482658266 | 551 | 1654 | 3 | 363 | 45.936 | 36.421 | 48.616 | 31.850 | 616.99 |
+| 482658267 | 498 | 1340 | 3 | 366 | 32.624 | 22.288 | 30.681 | 24.247 | 617.20 |
+| 482658268 | 601 | 2050 | 3 | 369 | 53.298 | 33.190 | 46.295 | 70.304 | 617.68 |
+
+### Multi-Slot Runtime Edge Cases Exposed & Verified
+
+The original replay of 27 consecutive mainnet slots (`55,841` invocations) surfaced three real runtime behaviors not present in single-block `482,653,434`:
+
+1. **Guest-Side Direct-Mapping `AccountInfo::realloc` Stores (`slot 482,658,245 tx 359 run 0`)**:
+   Between `sol_get_clock_sysvar` (`ev[1]`) and `sol_get_rent_sysvar` (`ev[2]`), a mainnet program expanded a writable account from `8,184 B` into its `18,424 B` (`8,184 + 10,240`) reserved virtual address space via pure guest stores (`0x400002058`) before invoking CPI (`ev[3]`, which settled the account length to `8,216 B`). Because only `sol_invoke_signed_{c,rust}` can resize accounts inside a syscall, `scripts/validator-bench/chain-replay/records.rs` attributes non-CPI shape expansions (`n > prev_size`, `n <= reserved`, `writable`) to the preceding guest interval, matching Agave's live `AccessViolationHandler` across all nine engines.
+2. **Compute-Exhaustion (`ExceededMaxInstructions`, `status = 10`) Checkpoint vs. Single-Step Boundaries**:
+   On `status = 0` (normal exit) and `status = 2` (syscall abort), all nine engines match `(status, r0, remaining_cu)`, the complete syscall stream, `stack`, `heap`, and every writable account byte 100% bit-for-bit. On `status = 10` (`ExceededMaxInstructions`, e.g., `slot 482,658,243 tx 364 run 0`, `slot 482,658,244 tx 30 run 0`, `slot 482,658,259 tx 285 run 25`), Solana consensus discards `r0` and rolls back all transaction memory (`ProgramResult::Err(EbpfError::ExceededMaxInstructions)` skips `deserialize_parameters`). All nine engines agree on `(status = 10, remaining_cu = 0)` and the pre-fault syscall stream; `TrjittLazy` (via its precise slow-entry single-step OOC path), `TrjittFull`, and `TrjittCompact` additionally match the single-instruction interpreter's dead `r0` and uncommitted `heap` bytes on `slot 482,658,259 tx 285 run 25` where Stock Agave x86-64 JIT (`instruction_meter_checkpoint_distance`) and Firedancer `fd_vm` stop at block/checkpoint boundaries.
+3. **Identical-`.text` / Distinct-`.rodata` Template Deployments**:
+   At slot 28 (`482,658,269 tx 15`), a second mainnet contract arrived with byte-identical `.text` (`textHash = 2eabd5c6a0831a3e`) to an earlier slot's contract but distinct `.rodata` constants. Because the upstream `TraceStats` observer keys cached ELFs by `.text` hash alone, the contiguous collision-free window from `482,658,242` under `.text`-only keying is slots `482,658,242 .. 482,658,268` (`27` consecutive blocks, `16,539` transactions, `55,841` runs).
 
 ---
 
-## Summary of Key Findings
+## Original LiteSVM measurements
 
-* **Cold mainnet contract deployments stay inside Solana's `400 ms` slot budget across `trjitt` `lazy` (`on_the_fly`), `compact`, `quick`, and `tiered` — even for 10 MiB `orca_whirlpool.so`:**
-  On `jupiter_v6.so` (`2.89 MB`, sBPF v3), **`trjitt-lazy` completes full signed `BPFLoaderUpgradeable` deployment, verification, lazy JIT preparation, and first signed transaction commit in `6.502 ms` (`1.63%` of the 400 ms slot budget)** — **`1.54×` faster than Stock Agave JIT (`9.987 ms`, `2.50%`)**, while emitting **`8,341 B` vs. `6,664,518 B` (`799×` less active native code)**. On the maximum-size `10.49 MB` `orca_whirlpool.so` (`10,485,715 B`, `10 MiB - 45 B` `ProgramData` header), `trjitt-lazy` completes in **`25.341 ms` (`6.34%` of 400 ms, `16,481 B` active code = `282×` smaller than Agave's `4.65 MB`)**, `trjitt-compact` in **`57.053 ms` (`14.26%`, `1.86 MB`)**, and `trjitt-quick` in **`175.284 ms` (`43.82%`, `3.66 MB`)**.
-* **Every `trjitt` preset increases end-to-end full-validator TPS over Stock Agave JIT on 20,000 real signed transactions (`20 × 1,000-tx` blocks) with 100% identical final state SHA-256:**
-  Even when ~80% of per-transaction wall time is spent outside the sBPF VM (Ed25519 signature verification, account locking, parameter serialization, live syscalls, CPI account translation, and state commit), replacing Stock Agave JIT (`14,965.6 TPS`, `66.675 ms` median block) with `trjitt` lifts end-to-end validator throughput across every preset: **`15,461.5 TPS` (`trjitt-tiered`, `64.538 ms` median block)**, **`15,439.3 TPS` (`trjitt-quick`, `64.653 ms`)**, **`15,342.2 TPS` (`trjitt-compact`, `64.946 ms`, `2.30×` smaller code)**, **`15,278.5 TPS` (`trjitt-full`, `65.207 ms`)**, and **`15,201.3 TPS` (`trjitt-lazy`, `65.552 ms`, `87.4 KB` active code = `23.0×` smaller)**. All six runs commit the exact same `55,694,000` CU, `2,126,900` withheld Token-2022 transfer-fee units, `3,199,900,000,000` user lamports, and post-state digest `3b78b2cbc2e23bbfcb0534f3282319b8476d7f110a282e7c7019c7e55db4170d`.
-* **Across 27 consecutive mainnet slots (`369` unique contracts, `16,539` txs, `55,841` VM runs), `TrjittLazy` beats Stock Agave JIT on cold Slot 1 latency (`1.29×`), warm median slot latency (`1.11×`), cumulative 27-slot wall time (`1.14×`), active native code (`20.6×` smaller), and Peak RSS (`673 MB` lower `VmHWM`):**
-  `TrjittLazy` replays all 27 consecutive slots (including all live compilation of 369 contracts) in **`2,917.459 ms`** vs. Stock Agave JIT's **`3,337.439 ms`**, hits **`0` of `26` warm/incremental slots over `400 ms`** (`85.657 ms` p50, `185.203 ms` p95, `187.983 ms` max vs. Agave's `95.217 ms` p50 and `239.701 ms` max), emits only **`36.42 MB`** of active native machine code across all 369 cached contracts (vs. **`751.08 MB` for Stock Agave JIT**, **`356.13 MB` for `LeanJit` eager**, and **`46.71 MB` for `LeanLazy`**), and peaks at **`7.40 GiB` (`7,763,604 kB`) `VmHWM`** vs. Stock Agave's **`8.05 GiB` (`8,436,504 kB`)**.
-* **Pure VM execution across the 27-slot chain (`474.93M` VM CU): `TrjittFull` (`813.900 ms`, `1.714 ns/CU`) and `TrjittQuick` (`817.521 ms`, `1.721 ns/CU`) run `2.36×` faster than Stock Agave JIT (`1,920.431 ms`) and `2.34×` faster than Firedancer C (`1,904.357 ms`), and `1.23×` faster than `LeanJit` eager (`998.326 ms`).**
-  Single-threaded upfront compilation of 369 contracts (`47.79 s` in `TrjittFull`, `25.70 s` in `TrjittQuick`) exceeds the 400 ms slot budget when dozens of uncached multi-megabyte contracts arrive in a single slot on one thread, making **`TrjittLazy`** the right online single-thread validator default and background worker-pool precompilation (`lean_svm_jit_compile_batch_with_mode`) the natural path to promote hot persistent contracts to `Quick` / `Full`.
-
----
-
-## Measurement Environment
-
-* **CPU & OS**: AMD Ryzen AI 9 HX PRO 370 (Zen 5 / Zen 5c), Linux `7.0.0-48-generic` x86-64. All benchmark processes were pinned to a single core (`taskset -c 4`) and run sequentially in isolated OS processes so `/proc/self/status` `VmHWM` (Peak RSS) and `VmRSS` reflect each engine's own process watermark without cross-engine contamination.
-* **Toolchains & Revisions**:
-  * `trjitt`: `94c7758` (`libleansvm_jit.so`, Lean 4 verified sBPF v0..v3 frontend, optimizer, x86-64 eager/quick/compact/lazy emitters, and W^X C ABI runtime).
-  * Production validator runtime (Benchmark 1): `litesvm 0.18.3`, `litesvm-token 0.18.4`, `solana-program-runtime 4.3.2`, `solana-syscalls 4.3.2`, `solana-bpf-loader-program 4.3.2`, `solana-transaction-context 4.3.2`, patched against `solana-sbpf 0.23.0` (`scripts/validator-bench/prepare_sbpf.py` + `trjitt_023.rs`), built with `rustc 1.99.1 --release`.
-  * Multi-slot chain replay comparators (Benchmark 2): `solana-sbpf 0.28.0` (`38b9492`), `lean-svm-jit` (`423fc4ad`), and `Firedancer` `fd_vm` (`c1c84d91`, compiled with `clang 21.1.8 -O3 -march=znver5 -mtune=znver5 -falign-loops=64`), built with `rustc 1.98.0-nightly --release`.
-
----
-
-## Benchmark 1: Production Agave `solana-program-runtime 4.3.2` + `LiteSVM 0.18.3`
+These historical results used `94c7758` on CPU 4 with LiteSVM 0.18.3 and Rust 1.99.1. Scenario 1B measures signed transactions sent individually through LiteSVM. It includes synchronous signature verification. The new producer results above use a different router, worker schedule and timing boundary.
 
 ### Scenario 1A: Fresh Smart-Contract Deploy Inside a 400 ms Slot Deadline
 
@@ -95,7 +324,7 @@ Each engine runs in a fresh OS process executing **20 consecutive 1,000-transact
 * **150 txs (15%)**: `corpus/mainnet/spl_token_2022.so` `TransferChecked` across **182-byte `ImmutableOwner + TransferFeeAmount` accounts** on a `TransferFeeConfig` mint (`100 bps` = 1.00% fee, `5,000` cap);
 * **300 txs (30%)**: **`cpi_router.so` two-hop CPI** (`sol_invoke_signed_c` into `spl_token.so` `TransferChecked` followed by `sol_invoke_signed_c` into `spl_token_2022.so` `TransferChecked` on the `TransferFeeConfig` accounts — 3 sBPF VM invocations per transaction).
 
-| Engine | Signed Txs | sBPF VM Calls | Total 20-Block Wall (ms) | End-to-End Validator TPS | Median Block (ms) | p95 Block (ms) | p99 Block (ms) | Min–Max Block (ms) | Active Code Bytes | Peak RSS `VmHWM` (MiB) | State Parity (`SHA-256` prefix) |
+| Engine | Signed Txs | sBPF VM Calls | Total 20-Block Wall (ms) | LiteSVM TPS | Median Block (ms) | p95 Block (ms) | p99 Block (ms) | Min–Max Block (ms) | Active Code Bytes | Peak RSS `VmHWM` (MiB) | State Parity (`SHA-256` prefix) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
 | **Stock Agave JIT** | 20,000 | 32,000 | 1,336.401 | **14,965.6** | 66.675 | 67.288 | 67.862 | 66.478–67.862 | 2,007,541 | 15.35 | `3b78b2cbc2e2...` |
 | **`trjitt-lazy`** | 20,000 | 32,000 | 1,315.681 | **15,201.3** | 65.552 | 66.986 | 67.520 | 65.281–67.520 | **87,427** | 145.57 | `3b78b2cbc2e2...` |
@@ -108,123 +337,47 @@ Each engine runs in a fresh OS process executing **20 consecutive 1,000-transact
 * Total compute units charged: `55,694,000 CU` (`2,784,700 CU` per 1,000-tx block).
 * Classic SPL Token supply: `320,000,000,000` conserved; Token-2022 `ImmutableOwner` supply: `320,000,000,000` conserved; Token-2022 `TransferFeeConfig` supply: `319,997,873,100` circulating + `2,126,900` withheld in `TransferFeeAmount` extensions = `320,000,000,000` exact.
 * Final user lamports across 32 fee-paying signers: `3,199,900,000,000` (`100,000,000` lamports = `20,000 × 5,000` lamport base fees debited).
-* Note on `VmHWM` in Scenario 1B vs. Benchmark 2: loading `libleansvm_jit.so` and initializing the Lean 4 runtime adds ~130 MiB of fixed shared-library/runtime RSS over a minimal 3-program `LiteSVM` process (`15.35 MiB` vs. `145.57 MiB`). Once `ProgramCache` scales to hundreds of mainnet contracts in Benchmark 2 (`369` unique ELFs), `TrjittLazy`'s `20.6×` smaller native code footprint more than recovers that fixed cost, finishing **`673 MB` below Stock Agave JIT's Peak RSS**.
 
----
+## Reproduction
 
-## Benchmark 2: 27-Slot Consecutive Mainnet Chain Replay (`slots 482,658,242 .. 482,658,268`)
-
-### Workload & Validator Cache Semantics
-
-Using the verified Solana block model (`svm-test dump-chain` via `scripts/validator-bench/instrument_chain.py`), we replayed consecutive mainnet slots starting at anchor slot `482,658,242` with carried account state and `ProgramHistory`, verifying every slot's bank hash, capitalization, `LtHash`, and overlapping account states against mainnet footers.
-
-Across the **27 consecutive mainnet slots (`482,658,242 .. 482,658,268`)**:
-* **Transactions**: `16,539` signed mainnet transactions (`358` to `1,101` txs/slot).
-* **sBPF VM Invocations**: `55,841` invocations (`1,274` to `3,642` runs/slot), totaling **`474,931,777` VM compute units**.
-* **Incremental Contract Arrivals into Persistent `ProgramCache`**: `105` unique programs arrive in cold Slot 1 (`482,658,242`), followed by `264` additional first-seen programs arriving across Slots `2..27` (`+38` in Slot 2, `+23` in Slot 3, `+18` in Slot 4, ..., `+3` in Slot 27), reaching **`369` unique cached mainnet programs** by Slot 27.
-
-Each engine runs in its own isolated single-core process (`taskset -c 4`) holding **one persistent `ProgramCache`** across all 27 consecutive slots. When slot $s$ invokes a program not yet in `ProgramCache`, the engine compiles it **live during slot $s$** (`compile_ms`) and retains the handle for all subsequent slots; `slot_total_ms = compile_ms + exec_ms` therefore captures both upfront compilation (for eager JITs) and on-demand native emission during `exec_ms` (for `TrjittLazy` and `LeanLazy`).
-
-### End-to-End 27-Slot Multi-Engine Comparison
-
-| Engine | Slot 1 Cold Compile (ms) | Slot 1 Exec (ms) | Slot 1 Total (ms) | Slots 2..27 Total p50 (ms) | Slots 2..27 Total p95 (ms) | Slots 2..27 Total Max (ms) | Slots 2..27 Exec-Only p50 (ms) | Slots `> 400 ms` (of 27) | Cumulative Compile (ms) | Cumulative Exec (ms) | Cumulative Total (ms) | Slot 1 Active Code (MB) | Final 369-Prog Active Code (MB) | Peak RSS `VmHWM` (GiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|:---:|---:|---:|---:|---:|---:|---:|
-| **`TrjittLazy` (`on_the_fly`)** | 181.345 | 244.395 | **425.740** | **85.657** | 185.203 | **187.983** | 73.495 | **1** (Slot 1) | 486.353 | 2,431.106 | **2,917.459** | **7.43** | **36.42** | **7.40** |
-| **`TrjittCompact`** | 2,053.045 | 24.841 | 2,077.886 | 143.176 | 532.331 | 679.729 | 32.277 | 4 | 6,197.301 | 1,010.816 | 7,208.117 | 102.14 | **306.13** | 7.60 |
-| **`TrjittQuick`** | 8,607.653 | 20.655 | 8,628.308 | 477.607 | 2,133.160 | 2,600.794 | 26.552 | 16 | 25,701.602 | **817.521** | 26,519.123 | 199.57 | 601.12 | 7.63 |
-| **`TrjittTiered`** | 8,640.313 | 4,356.713 | 12,997.027 | 957.330 | 5,029.771 | 5,456.066 | 664.264 | 23 | 25,867.488 | 26,661.382 | 52,528.870 | 217.49 | 698.93 | 7.91 |
-| **`TrjittFull`** | 15,982.438 | **20.416** | 16,002.854 | 922.873 | 3,916.172 | 4,878.844 | **25.006** | 20 | 47,788.970 | **813.900** | 48,602.870 | 263.38 | 796.58 | 7.80 |
-| **Stock Agave JIT** | 505.192 | 44.640 | 549.832 | 95.217 | 180.464 | 239.701 | 62.415 | **1** (Slot 1) | 1,417.007 | 1,920.431 | 3,337.439 | 251.44 | 751.08 | 8.05 |
-| **`LeanJit` (eager)** | 526.631 | 23.819 | 550.450 | 62.227 | 153.855 | 180.693 | 31.339 | **1** (Slot 1) | 1,484.752 | 998.326 | 2,483.078 | 118.77 | 356.13 | 7.80 |
-| **`LeanLazy` (lazy)** | 152.117 | 90.318 | **242.435** | **50.259** | **98.407** | **102.048** | 40.607 | **0** | 403.330 | 1,298.946 | **1,702.276** | 9.66 | 46.71 | 7.48 |
-| **`Firedancer C` (`fd_vm`)** | **65.036** | 40.990 | **106.026** | 64.010 | 152.072 | 161.510 | 60.879 | **0** | **176.192** | 1,904.357 | 2,080.549 | 0.00 | 0.00 | **7.11** |
-
-*(Active code MB denotes $10^6$ bytes; Peak RSS `VmHWM` GiB denotes $\text{kB} / 1024^2$.)*
-
-### Per-Slot Progression: `TrjittLazy` vs. `Stock Agave JIT` (`slots 482,658,242 .. 482,658,268`)
-
-| # | Mainnet Slot | Txs | VM Runs | VM CU | Slot Progs (`+New`) | Cache Progs | `TrjittLazy` Compile (ms) | `TrjittLazy` Exec (ms) | `TrjittLazy` Total (ms) | `Agave` Compile (ms) | `Agave` Exec (ms) | `Agave` Total (ms) | `TrjittLazy` Code (MB) | `Agave` Code (MB) | Bank Hash (verified) |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | 482,658,242 | 533 | 1,297 | 10,435,641 | 105 (`+105`) | 105 | 181.345 | 244.395 | **425.740** | 505.192 | 44.640 | 549.832 | 7.43 | 251.44 | `0bf669694562...` |
-| 2 | 482,658,243 | 614 | 1,418 | 11,417,984 | 117 (`+38`) | 143 | 41.658 | 143.546 | 185.203 | 120.553 | 46.758 | 167.311 | 11.26 | 314.00 | `de008c0b3132...` |
-| 3 | 482,658,244 | 616 | 2,571 | 18,448,850 | 113 (`+23`) | 166 | 46.726 | 141.256 | **187.983** | 138.940 | 71.217 | 210.157 | 14.39 | 389.41 | `782e6344c44a...` |
-| 4 | 482,658,245 | 502 | 1,721 | 14,275,569 | 113 (`+18`) | 184 | 25.423 | 107.746 | **133.169** | 78.360 | 55.705 | 134.064 | 16.78 | 433.69 | `cd84dae8696c...` |
-| 5 | 482,658,246 | 538 | 1,690 | 14,366,554 | 95 (`+6`) | 190 | 20.578 | 71.156 | **91.734** | 63.661 | 53.195 | 116.856 | 17.90 | 470.01 | `1a8361f2e72f...` |
-| 6 | 482,658,247 | 764 | 2,316 | 20,803,422 | 121 (`+14`) | 204 | 10.109 | 102.133 | 112.242 | 22.721 | 75.858 | 98.579 | 19.35 | 482.41 | `7bf1d4539193...` |
-| 7 | 482,658,248 | 358 | 1,290 | 9,165,377 | 96 (`+9`) | 213 | 8.803 | 51.840 | 60.643 | 19.445 | 35.835 | 55.280 | 20.32 | 493.04 | `3f946cada370...` |
-| 8 | 482,658,249 | 555 | 1,745 | 16,622,733 | 127 (`+23`) | 236 | 30.125 | 133.252 | **163.378** | 106.367 | 70.300 | 176.668 | 23.04 | 548.34 | `4cd0a62604cd...` |
-| 9 | 482,658,250 | 488 | 1,622 | 12,525,674 | 105 (`+13`) | 249 | 8.506 | 75.835 | 84.341 | 25.783 | 54.160 | 79.943 | 24.24 | 563.04 | `75f0e4130d78...` |
-| 10 | 482,658,251 | 477 | 1,274 | 10,605,774 | 104 (`+6`) | 255 | 3.536 | 51.609 | 55.145 | 8.899 | 43.938 | 52.837 | 24.78 | 567.44 | `ede3582423d7...` |
-| 11 | 482,658,252 | 1,101 | 3,642 | 34,496,357 | 136 (`+16`) | 271 | 9.106 | 155.184 | 164.290 | 31.400 | 128.565 | 159.965 | 26.58 | 583.92 | `cf2a2b6b3d3c...` |
-| 12 | 482,658,253 | 489 | 1,427 | 11,086,254 | 109 (`+6`) | 277 | 9.720 | 61.368 | 71.088 | 21.133 | 48.401 | 69.534 | 27.48 | 595.03 | `c80d4f5282cc...` |
-| 13 | 482,658,254 | 501 | 1,796 | 13,586,844 | 112 (`+6`) | 283 | 2.352 | 56.272 | **58.623** | 7.020 | 57.252 | 64.272 | 27.96 | 598.87 | `91792aa3f38a...` |
-| 14 | 482,658,255 | 571 | 1,835 | 15,827,893 | 117 (`+3`) | 286 | 6.379 | 63.358 | **69.737** | 25.759 | 65.969 | 91.728 | 28.41 | 610.83 | `054a82f4e443...` |
-| 15 | 482,658,256 | 450 | 2,092 | 14,610,033 | 106 (`+9`) | 295 | 6.253 | 52.014 | **58.267** | 23.468 | 54.229 | 77.696 | 28.85 | 625.13 | `3e1d8d24b7b3...` |
-| 16 | 482,658,257 | 677 | 2,252 | 20,581,737 | 124 (`+10`) | 305 | 9.957 | 80.092 | **90.049** | 32.823 | 79.569 | 112.392 | 29.68 | 644.09 | `7c128abfa044...` |
-| 17 | 482,658,258 | 511 | 1,640 | 12,356,513 | 109 (`+8`) | 313 | 2.292 | 57.951 | **60.243** | 9.268 | 56.209 | 65.477 | 30.35 | 648.74 | `b79bb52fb3ea...` |
-| 18 | 482,658,259 | 752 | 2,212 | 16,572,564 | 108 (`+6`) | 319 | 8.391 | 66.550 | **74.941** | 19.417 | 72.107 | 91.523 | 30.91 | 659.71 | `ec18678b81c4...` |
-| 19 | 482,658,260 | 595 | 2,477 | 24,362,011 | 102 (`+2`) | 321 | 4.180 | 88.942 | **93.123** | 12.913 | 90.834 | 103.748 | 31.74 | 668.51 | `000763337c48...` |
-| 20 | 482,658,261 | 823 | 3,483 | 35,025,788 | 122 (`+10`) | 331 | 16.528 | 126.586 | **143.114** | 42.853 | 138.836 | 181.689 | 32.67 | 693.01 | `e3c6f1c7e8b7...` |
-| 21 | 482,658,262 | 842 | 3,416 | 33,537,774 | 115 (`+6`) | 337 | 8.248 | 112.464 | **120.713** | 24.292 | 130.706 | 154.999 | 33.23 | 705.52 | `01c803c9b614...` |
-| 22 | 482,658,263 | 790 | 3,021 | 25,861,738 | 124 (`+11`) | 348 | 13.038 | 113.215 | **126.254** | 35.553 | 101.413 | 136.966 | 34.62 | 725.37 | `dd8ee2cb1a14...` |
-| 23 | 482,658,264 | 833 | 2,793 | 20,919,518 | 124 (`+7`) | 355 | 8.670 | 78.304 | **86.974** | 29.454 | 78.745 | 108.199 | 35.33 | 743.00 | `f8e6373754fe...` |
-| 24 | 482,658,265 | 509 | 1,767 | 16,204,559 | 111 (`+5`) | 360 | 2.201 | 58.329 | **60.531** | 6.382 | 61.798 | 68.180 | 35.84 | 746.36 | `77a4b6528066...` |
-| 25 | 482,658,266 | 551 | 1,654 | 13,978,294 | 118 (`+3`) | 363 | 0.146 | 54.771 | **54.918** | 0.629 | 58.604 | 59.233 | 36.12 | 746.60 | `2ab39ee1d1d5...` |
-| 26 | 482,658,267 | 498 | 1,340 | 9,886,403 | 110 (`+3`) | 366 | 0.366 | 33.747 | **34.113** | 0.762 | 42.863 | 43.626 | 36.22 | 746.90 | `1bdfc9b7c79c...` |
-| 27 | 482,658,268 | 601 | 2,050 | 17,369,919 | 112 (`+3`) | 369 | 1.714 | 49.189 | **50.904** | 6.756 | 61.180 | 67.936 | **36.42** | **751.08** | `3ea64ad63263...` |
-
-Notice the warm-up crossover in the table above: in Slots 1–12 while newly reached functions inside the hottest contracts are first compiled on demand, `TrjittLazy` already beats Stock Agave JIT on slots with heavier new-ELF arrivals; from **Slot 13 through Slot 27 (all 15 consecutive slots in a row!)**, `TrjittLazy` beats Stock Agave JIT on **every single slot**, including **pure `exec_ms`** (`33.747 ms` vs. `42.863 ms` in Slot 26; `49.189 ms` vs. `61.180 ms` in Slot 27) even while still compiling newly arriving functions on demand.
-
----
-
-### Multi-Slot Runtime Edge Cases Exposed & Verified
-
-Replaying 27 consecutive mainnet slots (`55,841` invocations) surfaced three real runtime behaviors not present in single-block `482,653,434`:
-
-1. **Guest-Side Direct-Mapping `AccountInfo::realloc` Stores (`slot 482,658,245 tx 359 run 0`)**:
-   Between `sol_get_clock_sysvar` (`ev[1]`) and `sol_get_rent_sysvar` (`ev[2]`), a mainnet program expanded a writable account from `8,184 B` into its `18,424 B` (`8,184 + 10,240`) reserved virtual address space via pure guest stores (`0x400002058`) before invoking CPI (`ev[3]`, which settled the account length to `8,216 B`). Because only `sol_invoke_signed_{c,rust}` can resize accounts inside a syscall, `scripts/validator-bench/chain-replay/records.rs` attributes non-CPI shape expansions (`n > prev_size`, `n <= reserved`, `writable`) to the preceding guest interval, matching Agave's live `AccessViolationHandler` across all nine engines.
-2. **Compute-Exhaustion (`ExceededMaxInstructions`, `status = 10`) Checkpoint vs. Single-Step Boundaries**:
-   On `status = 0` (normal exit) and `status = 2` (syscall abort), all nine engines match `(status, r0, remaining_cu)`, the complete syscall stream, `stack`, `heap`, and every writable account byte 100% bit-for-bit. On `status = 10` (`ExceededMaxInstructions`, e.g., `slot 482,658,243 tx 364 run 0`, `slot 482,658,244 tx 30 run 0`, `slot 482,658,259 tx 285 run 25`), Solana consensus discards `r0` and rolls back all transaction memory (`ProgramResult::Err(EbpfError::ExceededMaxInstructions)` skips `deserialize_parameters`). All nine engines agree on `(status = 10, remaining_cu = 0)` and the pre-fault syscall stream; `TrjittLazy` (via its precise slow-entry single-step OOC path), `TrjittFull`, and `TrjittCompact` additionally match the single-instruction interpreter's dead `r0` and uncommitted `heap` bytes on `slot 482,658,259 tx 285 run 25` where Stock Agave x86-64 JIT (`instruction_meter_checkpoint_distance`) and Firedancer `fd_vm` stop at block/checkpoint boundaries.
-3. **Identical-`.text` / Distinct-`.rodata` Template Deployments**:
-   At slot 28 (`482,658,269 tx 15`), a second mainnet contract arrived with byte-identical `.text` (`textHash = 2eabd5c6a0831a3e`) to an earlier slot's contract but distinct `.rodata` constants. Because the upstream `TraceStats` observer keys cached ELFs by `.text` hash alone, the contiguous collision-free window from `482,658,242` under `.text`-only keying is slots `482,658,242 .. 482,658,268` (`27` consecutive blocks, `16,539` transactions, `55,841` runs).
-
----
-
-## Reproducing Both Benchmarks
-
-Build `libleansvm_jit.so` at the repository root, stage the patched `solana-sbpf` crates and benchmark binaries with `scripts/validator-bench/build.sh`, and run `scripts/validator-bench/run_benchmarks.py`:
+Use a Linux x86-64 host with Zen 5 instructions for the supplied Firedancer target. Set `FIREDANCER_DIR` to a clean checkout at `c1c84d9` and `SBPF_028_REPO` to the comparator checkout at `38b9492`. Install Clang 21 and cargo-build-sbf with platform-tools v1.53. The router ELF used here has SHA-256 `61f1fa94034a555c61e0d2969f0f8011a265b1b2622ff911efeebab0294ddc00`. Changes in sBPF code generation can change CU.
 
 ```bash
-# 1. Build the verified trjitt shared library
 lake build libleansvm_jit
+export TRJITT_ROOT="$PWD" CC=clang-21
+export FIREDANCER_DIR
+cd scripts/validator-bench
+python3 prepare_sbpf.py "$SBPF_028_REPO"
+cargo-build-sbf --manifest-path cpi-router/Cargo.toml --sbf-out-dir "$PWD/target/sbf"
+cargo build --release --bin litesvm-prod-bench
+bash fd-block-producer/build.sh
+(cd chain-replay && cargo +nightly build --release --features lean-jit)
 
-# 2. Build cpi_router.so, litesvm-prod-bench (LiteSVM 0.18.3 / Agave 4.3.2), and chain-replay-bench
-bash scripts/validator-bench/build.sh "$SBPF_028_REPO" --firedancer "$FIREDANCER_DIR"
+# Run with ordinary affinity or append --bench-mode "$ISOLATION_LAUNCHER"
+# for an isolated CPU 1. Adjust both CPU selections to the host topology.
+python3 run_producers.py --cpu 1 --cpus 4-11 --repeat 3
+```
 
-# 3. Run Benchmark 1 (Scenario 1A cold-deploy + Scenario 1B 20x1,000-tx sustained validator stream)
-python3 scripts/validator-bench/run_benchmarks.py \
-  --mode bench1 \
-  --litesvm-bin scripts/validator-bench/target/release/litesvm-prod-bench \
-  --corpus corpus/mainnet \
-  --router-elf scripts/validator-bench/target/sbf/cpi_router.so \
-  --trjitt-lib .lake/build/lib/libleansvm_jit.so \
-  --cold-iters 5 \
-  --blocks 20 \
-  --txs-per-block 1000 \
-  --cpu 4 \
-  --out-dir results/validator-bench
+The C build uses a private source copy under `target/fd`. The runner writes fixtures, verification rates, per-stream logs and `producer.csv` under `target/producer-results`. It rejects mismatched post-state, CU totals, ordered CU hashes or VM counts. The C executable accepts only trusted harness fixtures. The W2 calibration uses the 19-byte tag 1 format and 94 as the upper round count.
 
-# 4. Dump a contiguous multi-slot SOLCAP chain window into compact SVMSLOT1 packs and run Benchmark 2
-# (Apply scripts/block-replay/instrument.py followed by scripts/validator-bench/instrument_chain.py
-# to a private Svm checkout, build svm-test, and dump consecutive slots from a read-only capture dir.)
+To generate chain packs, apply `scripts/block-replay/instrument.py` followed by `scripts/validator-bench/instrument_chain.py` to a private SVM checkout and build `svm-test`. With an existing capture, use a fresh output directory for the dump. The following commands run from `scripts/validator-bench`. The isolated run uses a launcher supporting `exec --cpu 1 --`. Ordinary affinity can use `taskset -c 1` instead.
+
+```bash
 "$SVM_TEST_BIN" dump-chain "$CHAIN_CAPTURE_DIR" 482658242 27 "$SCRATCH_CHAIN_OUT"
-python3 scripts/validator-bench/run_benchmarks.py \
-  --mode bench2 \
-  --chain-bin scripts/validator-bench/chain-replay/target/release/chain-replay-bench \
-  --chain-dir "$SCRATCH_CHAIN_OUT" \
-  --max-slots 27 \
-  --trjitt-lib .lake/build/lib/libleansvm_jit.so \
-  --cpu 4 \
-  --out-dir results/validator-bench
-rm -rf "$SCRATCH_CHAIN_OUT"
+common=(--mode bench2 --chain-bin chain-replay/target/release/chain-replay-bench
+        --chain-dir "$SCRATCH_CHAIN_OUT" --max-slots 27
+        --trjitt-lib "$TRJITT_ROOT/.lake/build/lib/libleansvm_jit.so")
+"$ISOLATION_LAUNCHER" exec --cpu 1 -- env TRJITT_THREADS=1 \
+  python3 run_benchmarks.py "${common[@]}" --out-dir target/chain-1
+env -u TRJITT_THREADS python3 run_benchmarks.py "${common[@]}" \
+  --cpu 4-11,16-23 --out-dir target/chain-16
+```
+
+For the historical LiteSVM scenarios use the original router and checkout at `75fccf4` with the shared library from `94c7758`. The current router contains extra dispatch code and changes the CU count.
+
+```bash
+python3 run_benchmarks.py --mode bench1 --litesvm-bin target/release/litesvm-prod-bench \
+  --corpus ../../corpus/mainnet --router-elf target/sbf/cpi_router.so \
+  --trjitt-lib "$TRJITT_ROOT/.lake/build/lib/libleansvm_jit.so" \
+  --cold-iters 5 --blocks 20 --txs-per-block 1000 --cpu 4 --out-dir target/litesvm
 ```

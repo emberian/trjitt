@@ -1,25 +1,6 @@
-#define _GNU_SOURCE
-#include <dlfcn.h>
 #include "lean_svm_jit.h"
 #include "trjitt_host.h"
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-
-static int64_t (*compile_mode_fn)(const uint8_t *, uint64_t, uint32_t, LeanSvmCompiledProgram **);
-
-void native_init(int require_modes) {
-    compile_mode_fn = dlsym(RTLD_DEFAULT, "lean_svm_jit_compile_program_with_mode");
-    if (require_modes && !compile_mode_fn) {
-        fprintf(stderr, "missing lean_svm_jit_compile_program_with_mode: %s\n", dlerror());
-        abort();
-    }
-}
-
-int64_t native_compile(const uint8_t *elf, uint64_t n, int mode, LeanSvmCompiledProgram **out) {
-    if (compile_mode_fn) return compile_mode_fn(elf, n, (uint32_t)mode, out);
-    return lean_svm_jit_compile_program(elf, n, out);
-}
 
 uint64_t native_size(const LeanSvmCompiledProgram *p) {
     return lean_svm_jit_program_code_len(p);

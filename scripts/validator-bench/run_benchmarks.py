@@ -33,7 +33,7 @@ BENCH2_ENGINES = [
 ]
 
 
-def wrap_cmd(cmd: list[str], cpu: int | None) -> list[str]:
+def wrap_cmd(cmd: list[str], cpu: str | None) -> list[str]:
     if cpu is not None:
         return ["taskset", "-c", str(cpu), *cmd]
     return cmd
@@ -220,7 +220,7 @@ def main() -> int:
     p.add_argument("--cold-iters", type=int, default=5)
     p.add_argument("--blocks", type=int, default=20)
     p.add_argument("--txs-per-block", type=int, default=1000)
-    p.add_argument("--cpu", type=int, default=None)
+    p.add_argument("--cpu", help="CPU or taskset list, e.g. 4-11,16-23")
     p.add_argument("--skip-full-orca", action="store_true")
     p.add_argument("--out-dir", type=Path, required=True)
     args = p.parse_args()

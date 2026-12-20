@@ -120,6 +120,11 @@ static inline void trjitt_wx_sync_icache(void *start, size_t len) {
 #endif
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+__attribute__((visibility("hidden")))
+void *trjitt_wx_take_pages(size_t len, size_t page);
+#endif
+
 /*
  * Map `len` bytes of native code into a fresh page-aligned, LA48-checked dedicated W^X
  * mapping that transitions RW -> RX ONCE before publication. Live executable pages are
@@ -160,8 +165,12 @@ static inline int trjitt_wx_map_code(
     pthread_jit_write_protect_np(1);
     trjitt_wx_sync_icache(mem, len);
 #else
+#if defined(__linux__) && defined(__x86_64__)
+    void *mem = trjitt_wx_take_pages(map_len, page);
+#else
     void *mem = mmap(NULL, map_len, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
     if (mem == MAP_FAILED) return TRJITT_WX_ERR_MMAP;
     if (!trjitt_wx_ptr_below_la48(mem, map_len)) {
         if (out_bad_addr != NULL) *out_bad_addr = (uint64_t)(uintptr_t)mem;
@@ -169,6 +178,10 @@ static inline int trjitt_wx_map_code(
         munmap(mem, map_len);
         return TRJITT_WX_ERR_LA48;
     }
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+    /* Best effort before first touch. Ordinary pages remain valid. */
+    if (map_len >= 256U * 1024U) (void)madvise(mem, map_len, MADV_HUGEPAGE);
+#endif
     memcpy(mem, bytes, len);
     if (mprotect(mem, map_len, PROT_READ | PROT_EXEC) != 0) {
         munmap(mem, map_len);

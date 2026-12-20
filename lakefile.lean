@@ -53,6 +53,8 @@ target lean_svm_jit_cabi.o pkg : FilePath := do
   let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
   let wxHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_wx_internal.h"
   let depJob := ((srcJob.zipWith (fun s _ => s) hdrJob).zipWith (fun s _ => s) hostHdrJob).zipWith (fun s _ => s) wxHdrJob
+  let cacheHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_cache_internal.h"
+  let depJob := depJob.zipWith (fun s _ => s) cacheHdrJob
   let weakArgs := #[
     "-I", (pkg.dir / "include").toString,
     "-I", (← getLeanIncludeDir).toString,

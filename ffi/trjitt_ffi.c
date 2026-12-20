@@ -7,6 +7,60 @@
 #include <stdlib.h>
 #include <time.h>
 
+#if defined(__linux__) && defined(__x86_64__)
+/* Only the untouched RW suffix belongs to the pool. Hand out whole pages,
+ * so sealing, releasing or failing one publication cannot affect another.
+ * No lock is held during the copy, mprotect, execution or unmap. */
+#define TRJITT_HUGE_SIZE (2U * 1024U * 1024U)
+static pthread_mutex_t wx_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *wx_next;
+static size_t wx_left;
+
+__attribute__((destructor))
+static void trjitt_wx_pool_teardown(void) {
+    if (wx_left) munmap(wx_next, wx_left);
+}
+
+static void *trjitt_map_rw(size_t len) {
+    return mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+void *trjitt_wx_take_pages(size_t len, size_t page) {
+    if (TRJITT_HUGE_SIZE % page != 0) return trjitt_map_rw(len);
+    if (len < TRJITT_HUGE_SIZE) {
+        pthread_mutex_lock(&wx_pool_lock);
+        if (len > wx_left) {
+            if (wx_left) munmap(wx_next, wx_left);
+            wx_left = 0;
+            wx_next = trjitt_map_rw(TRJITT_HUGE_SIZE);
+            if (wx_next == MAP_FAILED || !trjitt_wx_ptr_below_la48(wx_next, TRJITT_HUGE_SIZE)) {
+                if (wx_next != MAP_FAILED) munmap(wx_next, TRJITT_HUGE_SIZE);
+                pthread_mutex_unlock(&wx_pool_lock);
+                return trjitt_map_rw(len);
+            }
+            wx_left = TRJITT_HUGE_SIZE;
+        }
+        void *mem = wx_next;
+        wx_next += len;
+        wx_left -= len;
+        pthread_mutex_unlock(&wx_pool_lock);
+        return mem;
+    }
+
+    /* Align large images without charging each handle for a partly used
+     * final huge page. Fall back to a plain mapping under address pressure. */
+    size_t extra = TRJITT_HUGE_SIZE - page;
+    if (len > SIZE_MAX - extra) return trjitt_map_rw(len);
+    uint8_t *base = trjitt_map_rw(len + extra);
+    if (base == MAP_FAILED) return trjitt_map_rw(len);
+    size_t prefix = (-(uintptr_t)base) & (TRJITT_HUGE_SIZE - 1);
+    uint8_t *mem = base + prefix;
+    if (prefix) munmap(base, prefix);
+    if (extra > prefix) munmap(mem + len, extra - prefix);
+    return mem;
+}
+#endif
+
 /*
  * Single-source native ABI structs (`TrjittNativeCtx`, `TrjittExtRegion`, `TrjittHostConfig`,
  * `LeanSvmJitContext`) are included directly from `include/trjitt_host.h` and

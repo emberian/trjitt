@@ -2,6 +2,7 @@ import Trjitt.AxiomGate
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.OpMeta
 import Trjitt.Backend.Reach
+import Trjitt.Backend.ParallelEmit
 
 /-!
 # Target-Independent Machine Lowering Plan (`Trjitt.Backend.MachPlan`)
@@ -679,7 +680,7 @@ private def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32
         g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
 
 /-- Standalone structurally-recursive outer slice loop over `[cur, ep)` (`0` `collectSliceOps` arrays, `0` `MProd`s). -/
-private def buildSlicesOuterLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
+def buildSlicesOuterLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
     Nat → Nat → UInt32 → Array MachSlice → UInt32 → Array MachSlice × UInt32
   | 0, _, _, sls, deoptId => (sls, deoptId)
   | rem + 1, cur, slCuBefore, sls, deoptId =>
@@ -755,7 +756,7 @@ private def buildSlicesOuterLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
 
 /-- Partition one basic block `[startPc, endPc)` into 1-branch guarded/plain `MachSlice`s,
     collecting `FaultDesc`s and `ColdOocBlockDesc`s (`0` `collectSliceOps` arrays, `0` `MProd`s). -/
-private def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
+def buildOneMachBlock (ir : PackedIrProg) (cfg : CfgSummary)
     (cfgIdx : Nat) (bid : UInt32) (startPc endPc : UInt32)
     (oocs : Array ColdOocBlockDesc) (faults : Array FaultDesc) (nextDeopt : UInt32) :
     MachBlock × Array ColdOocBlockDesc × Array FaultDesc × UInt32 :=
@@ -1027,6 +1028,647 @@ theorem buildMachPlan_wf (ir : PackedIrProg) (cfg : CfgSummary)
         (min bounds.blockStart.size bounds.blockEnd.size) 0 #[] #[] #[] 0
         (fun _ h => by simp at h) }
 
+/-! ## Parallel `buildMachPlanWithWorkers` & Exact Serial Equivalence (`buildMachPlanWithWorkers_eq`) -/
+
+@[inline] def shiftGuardDeopt (d : UInt32) (g : WindowGuardPlan) : WindowGuardPlan :=
+  { g with coldDeoptSliceId := d + g.coldDeoptSliceId }
+
+@[inline] def shiftSliceKindDeopt (d : UInt32) : SliceKind → SliceKind
+  | .plain => .plain
+  | .guarded1 g0 => .guarded1 (shiftGuardDeopt d g0)
+  | .guarded2 g0 g1 => .guarded2 (shiftGuardDeopt d g0) (shiftGuardDeopt d g1)
+
+@[inline] def shiftMachSliceDeopt (d : UInt32) (s : MachSlice) : MachSlice :=
+  { s with kind := shiftSliceKindDeopt d s.kind }
+
+@[inline] def shiftMachBlock (bidBase deoptBase : UInt32) (b : MachBlock) : MachBlock :=
+  { b with blockId := bidBase + b.blockId
+           slices := if deoptBase == 0 then b.slices else b.slices.map (shiftMachSliceDeopt deoptBase) }
+
+@[inline] def shiftColdOoc (bidBase : UInt32) (o : ColdOocBlockDesc) : ColdOocBlockDesc :=
+  { o with blockId := bidBase + o.blockId }
+
+private abbrev MachBlocksChunk :=
+  Array MachBlock × Array ColdOocBlockDesc × Array FaultDesc × UInt32
+
+@[inline] private def mergeMachBlocksChunk (acc chunk : MachBlocksChunk) : MachBlocksChunk :=
+  let (blksAcc, oocsAcc, faultsAcc, deoptAcc) := acc
+  let (bL, oL, fL, dL) := chunk
+  if blksAcc.isEmpty && oocsAcc.isEmpty && faultsAcc.isEmpty && deoptAcc == 0 then
+    chunk
+  else
+    let bidBase := blksAcc.size.toUInt32
+    let bShifted := if bidBase == 0 && deoptAcc == 0 then bL else bL.map (shiftMachBlock bidBase deoptAcc)
+    let oShifted := if bidBase == 0 then oL else oL.map (shiftColdOoc bidBase)
+    (blksAcc ++ bShifted, oocsAcc ++ oShifted, faultsAcc ++ fL, deoptAcc + dL)
+
+/-- **Parallel Target-Independent `MachPlan` Builder (`buildMachPlanWithWorkers`):**
+    Partitions `[0, nCand)` across `workers` ranges via `ParallelEmit.orderedMap` when
+    `workers > 1 ∧ nCand ≥ 128`, falling back to zero-task-overhead `buildMachPlan` otherwise,
+    and producing the exact same `MachPlan` value (`buildMachPlanWithWorkers_eq`). -/
+def buildMachPlanWithWorkers (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
+  let hot := Reach.directView ir
+  let bounds := directBounds hot cfg
+  let nCand := min bounds.blockStart.size bounds.blockEnd.size
+  if workers ≤ 1 || nCand < 128 then
+    buildMachPlan ir cfg
+  else
+    let live := Reach.mask ir cfg
+    let width := max 64 ((nCand + workers - 1) / workers)
+    let chunks := ParallelEmit.orderedMap
+      (fun (r : ParallelEmit.Span) =>
+        buildMachBlocksLoop hot bounds live (r.hi - r.lo) r.lo #[] #[] #[] 0)
+      (ParallelEmit.spans (fun x => x) width 0 nCand)
+    let (blocks, coldOocDescs, faultDescs, _) :=
+      chunks.foldl mergeMachBlocksChunk (#[], #[], #[], 0)
+    let entryBlockId : UInt32 := findEntryBlockLoop blocks ir.entryPc blocks.size 0
+    let callxTable := if cfg.hasCallReg then buildCallxTable ir blocks else #[]
+    { version          := ir.version
+      cfg              := ir.cfg
+      entryPc          := ir.entryPc.toUInt32
+      entryBlockId     := entryBlockId
+      numSlots         := ir.numSlots.toUInt32
+      hasInternalCalls := cfg.hasInternalCalls
+      hasSyscalls      := cfg.hasSyscalls
+      hasCallReg       := cfg.hasCallReg
+      blocks           := blocks
+      coldOocDescs     := coldOocDescs
+      faultDescs       := faultDescs
+      callxTable       := callxTable }
+
+private theorem u32_zero_add_mp (x : UInt32) : (0 : UInt32) + x = x :=
+  UInt32.eq_of_toBitVec_eq (BitVec.zero_add x.toBitVec)
+
+private theorem u32_add_zero_mp (x : UInt32) : x + (0 : UInt32) = x :=
+  UInt32.eq_of_toBitVec_eq (BitVec.add_zero x.toBitVec)
+
+private theorem u32_add_assoc_mp (a b c : UInt32) : (a + b) + c = a + (b + c) :=
+  UInt32.eq_of_toBitVec_eq (BitVec.add_assoc a.toBitVec b.toBitVec c.toBitVec)
+
+private theorem nat_add_toUInt32_mp (a b : Nat) : (a + b).toUInt32 = a.toUInt32 + b.toUInt32 :=
+  UInt32.eq_of_toBitVec_eq (BitVec.ofNat_add a b)
+
+private theorem shiftMachSliceDeopt_zero : shiftMachSliceDeopt 0 = id := by
+  funext s
+  cases s with
+  | mk sp ep cb sc kind =>
+    cases kind with
+    | plain => rfl
+    | guarded1 g0 =>
+      cases g0; simp [shiftMachSliceDeopt, shiftSliceKindDeopt, shiftGuardDeopt, u32_zero_add_mp]
+    | guarded2 g0 g1 =>
+      cases g0; cases g1
+      simp [shiftMachSliceDeopt, shiftSliceKindDeopt, shiftGuardDeopt, u32_zero_add_mp]
+
+private theorem shiftMachBlock_eq_raw (bidBase deoptBase : UInt32) (b : MachBlock) :
+    shiftMachBlock bidBase deoptBase b =
+      { b with blockId := bidBase + b.blockId
+               slices := b.slices.map (shiftMachSliceDeopt deoptBase) } := by
+  unfold shiftMachBlock
+  split
+  · rename_i h0
+    have hd : deoptBase = 0 := beq_iff_eq.mp h0
+    subst hd
+    simp [shiftMachSliceDeopt_zero]
+  · rfl
+
+private theorem shiftMachBlock_zero_zero : shiftMachBlock 0 0 = id := by
+  funext b
+  rw [shiftMachBlock_eq_raw, shiftMachSliceDeopt_zero]
+  cases b
+  simp [u32_zero_add_mp]
+
+private theorem shiftColdOoc_zero : shiftColdOoc 0 = id := by
+  funext o
+  cases o
+  simp [shiftColdOoc, u32_zero_add_mp]
+
+private theorem array_append_push_mp {α : Type} (a b : Array α) (x : α) :
+    (a ++ b).push x = a ++ b.push x := by
+  apply Array.ext'
+  simp [Array.toList_append, Array.toList_push]
+
+private theorem appendOpFaultDescsRaw_append (ir : PackedIrProg) (pfx faults : Array FaultDesc)
+    (pc blockMaxCu cuUsed : Nat) (lo : UInt64) :
+    appendOpFaultDescsRaw ir (pfx ++ faults) pc blockMaxCu cuUsed lo =
+      pfx ++ appendOpFaultDescsRaw ir faults pc blockMaxCu cuUsed lo := by
+  unfold appendOpFaultDescsRaw
+  dsimp only
+  split
+  · split <;> simp [array_append_push_mp]
+  · split
+    · simp [array_append_push_mp]
+    · split
+      · simp [array_append_push_mp]
+      · split
+        · split <;> simp [array_append_push_mp]
+        · split
+          · simp [array_append_push_mp]
+          · split
+            · simp [array_append_push_mp]
+            · split <;> simp [array_append_push_mp]
+
+private theorem collectBlockFaultsLoop_append (ir : PackedIrProg) :
+    ∀ (fuel cur endPc blockMaxCu cuAcc : Nat) (pfx faults : Array FaultDesc),
+      collectBlockFaultsLoop ir fuel cur endPc blockMaxCu cuAcc (pfx ++ faults) =
+        pfx ++ collectBlockFaultsLoop ir fuel cur endPc blockMaxCu cuAcc faults
+  | 0, _, _, _, _, _, _ => rfl
+  | fuel + 1, cur, endPc, blockMaxCu, cuAcc, pfx, faults => by
+    unfold collectBlockFaultsLoop
+    split
+    · dsimp
+      rw [appendOpFaultDescsRaw_append]
+      exact collectBlockFaultsLoop_append ir fuel _ endPc blockMaxCu _ pfx _
+    · rfl
+
+private theorem finishGuardedSlicePush_pos (ep : Nat) (endPc : UInt32)
+    (jCur : Nat) (slStartPc slCuBefore slCu myDeopt : UInt32) (sls : Array MachSlice)
+    (g0Ws : UInt8) (g0Wr : Bool) (g0Base : Reg) (g0Min : Int32) (g0Span : UInt32)
+    (hasG1 : Bool) (g1Ws : UInt8) (g1Wr : Bool) (g1Base : Reg) (g1Min : Int32) (g1Span : UInt32)
+    (clob0 clob1 : Bool) :
+    0 < (finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+      g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1).size := by
+  unfold finishGuardedSlicePush
+  simp only [Array.size_push]
+  omega
+
+private theorem fastWinInfoRawCPS_prop {α : Type} (P : α → Prop) (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
+    (onHit : UInt8 → Bool → Reg → Int32 → UInt32 → α) (onMiss : Unit → α)
+    (hHit : ∀ a b c d e, P (onHit a b c d e)) (hMiss : P (onMiss ())) :
+    P (fastWinInfoRawCPS ir pc lo onHit onMiss) := by
+  unfold fastWinInfoRawCPS
+  dsimp +zetaHave
+  split
+  · exact hHit ..
+  · split
+    · exact hHit ..
+    · split
+      · split
+        · split
+          · exact hHit ..
+          · exact hMiss
+        · split
+          · exact hHit ..
+          · exact hMiss
+        · exact hMiss
+      · exact hMiss
+
+private theorem fastWinInfoRawCPS_rel {α β : Type} (R : α → β → Prop) (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
+    (onHit1 : UInt8 → Bool → Reg → Int32 → UInt32 → α) (onMiss1 : Unit → α)
+    (onHit2 : UInt8 → Bool → Reg → Int32 → UInt32 → β) (onMiss2 : Unit → β)
+    (hHit : ∀ a b c d e, R (onHit1 a b c d e) (onHit2 a b c d e))
+    (hMiss : R (onMiss1 ()) (onMiss2 ())) :
+    R (fastWinInfoRawCPS ir pc lo onHit1 onMiss1) (fastWinInfoRawCPS ir pc lo onHit2 onMiss2) := by
+  unfold fastWinInfoRawCPS
+  dsimp +zetaHave
+  split
+  · exact hHit ..
+  · split
+    · exact hHit ..
+    · split
+      · split
+        · split
+          · exact hHit ..
+          · exact hMiss
+        · split
+          · exact hHit ..
+          · exact hMiss
+        · exact hMiss
+      · exact hMiss
+
+private theorem buildGuardedSliceLoop_pos (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
+    (slStartPc slCuBefore myDeopt : UInt32) (sls : Array MachSlice) :
+    ∀ (innerFuel jCur : Nat)
+      (g0Ws : UInt8) (g0Wr : Bool) (g0Base : Reg) (g0Min : Int32) (g0Span : UInt32) (g0Explicit : Bool)
+      (hasG1 : Bool) (g1Ws : UInt8) (g1Wr : Bool) (g1Base : Reg) (g1Min : Int32) (g1Span : UInt32) (g1Explicit : Bool)
+      (writtenMask : UInt16) (clob0 clob1 : Bool) (slCu : UInt32),
+      0 < (buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+        innerFuel jCur g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+        hasG1 g1Ws g1Wr g1Base g1Min g1Span g1Explicit writtenMask clob0 clob1 slCu).size
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ =>
+    finishGuardedSlicePush_pos ..
+  | innerFuel + 1, jCur, g0Ws, g0Wr, g0Base, g0Min, g0Span, g0Explicit,
+    hasG1, g1Ws, g1Wr, g1Base, g1Min, g1Span, g1Explicit, writtenMask, clob0, clob1, slCu => by
+    unfold buildGuardedSliceLoop
+    dsimp +zetaHave
+    split
+    · split
+      · exact finishGuardedSlicePush_pos ..
+      · split
+        · split
+          · exact buildGuardedSliceLoop_pos ..
+          · exact finishGuardedSlicePush_pos ..
+        · split
+          · exact finishGuardedSlicePush_pos ..
+          · apply fastWinInfoRawCPS_prop (fun arr : Array MachSlice => 0 < arr.size)
+            · intro a b c d e
+              repeat (first | exact finishGuardedSlicePush_pos .. | apply buildGuardedSliceLoop_pos | split)
+            · split
+              · exact finishGuardedSlicePush_pos ..
+              · exact buildGuardedSliceLoop_pos ..
+    · exact finishGuardedSlicePush_pos ..
+
+private theorem array_map_push_eq_mp {α β : Type} (f : α → β) (as : Array α) (a : α) (b : β)
+    (h : b = f a) : (as.map f).push b = (as.push a).map f := by
+  subst h; exact (Array.map_push ..).symm
+
+private theorem finishGuardedSlicePush_shift (ep : Nat) (endPc : UInt32)
+    (jCur : Nat) (slStartPc slCuBefore slCu d myDeopt : UInt32) (sls : Array MachSlice)
+    (g0Ws : UInt8) (g0Wr : Bool) (g0Base : Reg) (g0Min : Int32) (g0Span : UInt32)
+    (hasG1 : Bool) (g1Ws : UInt8) (g1Wr : Bool) (g1Base : Reg) (g1Min : Int32) (g1Span : UInt32)
+    (clob0 clob1 : Bool) :
+    finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu (d + myDeopt)
+      (sls.map (shiftMachSliceDeopt d))
+      g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1 =
+    (finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+      g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1).map
+      (shiftMachSliceDeopt d) := by
+  unfold finishGuardedSlicePush
+  dsimp +zetaHave
+  cases hasG1
+  · rw [if_neg (by decide : ¬ (false = true)), if_neg (by decide : ¬ (false = true))]
+    exact array_map_push_eq_mp (shiftMachSliceDeopt d) sls _ _ rfl
+  · rw [if_pos (rfl : true = true), if_pos (rfl : true = true)]
+    exact array_map_push_eq_mp (shiftMachSliceDeopt d) sls _ _ rfl
+
+private theorem buildGuardedSliceLoop_shift (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
+    (slStartPc slCuBefore d myDeopt : UInt32) (sls : Array MachSlice) :
+    ∀ (innerFuel jCur : Nat)
+      (g0Ws : UInt8) (g0Wr : Bool) (g0Base : Reg) (g0Min : Int32) (g0Span : UInt32) (g0Explicit : Bool)
+      (hasG1 : Bool) (g1Ws : UInt8) (g1Wr : Bool) (g1Base : Reg) (g1Min : Int32) (g1Span : UInt32) (g1Explicit : Bool)
+      (writtenMask : UInt16) (clob0 clob1 : Bool) (slCu : UInt32),
+      buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore (d + myDeopt)
+        (sls.map (shiftMachSliceDeopt d))
+        innerFuel jCur g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+        hasG1 g1Ws g1Wr g1Base g1Min g1Span g1Explicit writtenMask clob0 clob1 slCu =
+      (buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+        innerFuel jCur g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+        hasG1 g1Ws g1Wr g1Base g1Min g1Span g1Explicit writtenMask clob0 clob1 slCu).map
+        (shiftMachSliceDeopt d)
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ =>
+    finishGuardedSlicePush_shift ..
+  | innerFuel + 1, jCur, g0Ws, g0Wr, g0Base, g0Min, g0Span, g0Explicit,
+    hasG1, g1Ws, g1Wr, g1Base, g1Min, g1Span, g1Explicit, writtenMask, clob0, clob1, slCu => by
+    unfold buildGuardedSliceLoop
+    by_cases hj : jCur < ep
+    · rw [ite_eq_left hj, ite_eq_left hj]
+      dsimp only
+      by_cases hc : rawClosesBeforeSlice (rawLoAt ir jCur) = true
+      · rw [ite_eq_left hc, ite_eq_left hc]
+        exact finishGuardedSlicePush_shift ..
+      · rw [ite_eq_right hc, ite_eq_right hc]
+        split
+        · split
+          · exact buildGuardedSliceLoop_shift ..
+          · exact finishGuardedSlicePush_shift ..
+        · split
+          · exact finishGuardedSlicePush_shift ..
+          · apply fastWinInfoRawCPS_rel (fun x y : Array MachSlice => x = y.map (shiftMachSliceDeopt d))
+            · intro a b c dv ev
+              repeat (first | exact finishGuardedSlicePush_shift .. | apply buildGuardedSliceLoop_shift | split)
+            · split
+              · exact finishGuardedSlicePush_shift ..
+              · exact buildGuardedSliceLoop_shift ..
+    · rw [ite_eq_right hj, ite_eq_right hj]
+      exact finishGuardedSlicePush_shift ..
+
+private theorem pubkeySliceRaw_shift (ir : PackedIrProg) (cur : Nat) (d deoptId : UInt32) (lo0 : UInt64) :
+    pubkeySliceRaw? ir cur (d + deoptId) lo0 =
+      (pubkeySliceRaw? ir cur deoptId lo0).map (shiftSliceKindDeopt d) := by
+  unfold pubkeySliceRaw?
+  split
+  · simp only []
+    split <;> rfl
+  · rfl
+
+private theorem last_shiftMachSlice_meta (arr : Array MachSlice) (d : UInt32) (hpos : 0 < arr.size) :
+    ((arr.map (shiftMachSliceDeopt d))[(arr.map (shiftMachSliceDeopt d)).size - 1]!).endPc =
+      (arr[arr.size - 1]!).endPc ∧
+    ((arr.map (shiftMachSliceDeopt d))[(arr.map (shiftMachSliceDeopt d)).size - 1]!).sliceCu =
+      (arr[arr.size - 1]!).sliceCu := by
+  have hi : arr.size - 1 < arr.size := by omega
+  have him : arr.size - 1 < (arr.map (shiftMachSliceDeopt d)).size := by
+    rw [Array.size_map]; exact hi
+  rw [Array.size_map, getElem!_pos (arr.map (shiftMachSliceDeopt d)) (arr.size - 1) him,
+      getElem!_pos arr (arr.size - 1) hi, Array.getElem_map]
+  exact ⟨rfl, rfl⟩
+
+theorem buildSlicesOuterLoop_shift (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) (d : UInt32) :
+    ∀ (rem cur : Nat) (slCuBefore : UInt32) (sls : Array MachSlice) (deoptId : UInt32),
+      buildSlicesOuterLoop ir ep endPc rem cur slCuBefore (sls.map (shiftMachSliceDeopt d)) (d + deoptId) =
+        let r := buildSlicesOuterLoop ir ep endPc rem cur slCuBefore sls deoptId
+        (r.1.map (shiftMachSliceDeopt d), d + r.2)
+  | 0, _, _, _, _ => rfl
+  | rem + 1, cur, slCuBefore, sls, deoptId => by
+    unfold buildSlicesOuterLoop
+    split
+    · dsimp
+      rw [pubkeySliceRaw_shift]
+      cases hpk : pubkeySliceRaw? ir cur deoptId (rawLoAt ir cur) with
+      | some kind =>
+        dsimp [Option.map]
+        have hpush : (sls.map (shiftMachSliceDeopt d)).push
+            ⟨cur.toUInt32, if cur + rawStrideOf (rawLoAt ir cur) < ep then (cur + rawStrideOf (rawLoAt ir cur)).toUInt32 else endPc,
+             slCuBefore, (rawMaxCuOf (rawLoAt ir cur)).toUInt32, shiftSliceKindDeopt d kind⟩ =
+            (sls.push ⟨cur.toUInt32, if cur + rawStrideOf (rawLoAt ir cur) < ep then (cur + rawStrideOf (rawLoAt ir cur)).toUInt32 else endPc,
+             slCuBefore, (rawMaxCuOf (rawLoAt ir cur)).toUInt32, kind⟩).map (shiftMachSliceDeopt d) := by
+          simp [Array.map_push, shiftMachSliceDeopt]
+        rw [hpush, u32_add_assoc_mp]
+        exact buildSlicesOuterLoop_shift ir ep endPc d rem _ _ _ _
+      | none =>
+        simp only [Option.map]
+        split
+        · split
+          · rw [finishGuardedSlicePush_shift, u32_add_assoc_mp]
+            have hpos := finishGuardedSlicePush_pos ep endPc (cur + rawStrideOf (rawLoAt ir cur))
+              cur.toUInt32 slCuBefore (rawMaxCuOf (rawLoAt ir cur)).toUInt32 deoptId sls
+              (IrOpView.byte1 (rawLoAt ir cur) &&& 1) (((IrOpView.byte1 (rawLoAt ir cur) >>> 1) &&& 1) == 1)
+              (IrOpView.byte2 (rawLoAt ir cur)) (Int32.ofUInt32 (IrOpView.word0 (rawHiAt ir cur)))
+              (IrOpView.word1 (rawHiAt ir cur)) false 0 false 0 0 0
+              (rawClobbersWin0Of (rawLoAt ir cur)) (rawClobbersWin1Of (rawLoAt ir cur))
+            have hmeta := last_shiftMachSlice_meta _ d hpos
+            rw [hmeta.1, hmeta.2]
+            exact buildSlicesOuterLoop_shift ir ep endPc d rem _ _ _ _
+          · rw [buildGuardedSliceLoop_shift, u32_add_assoc_mp]
+            have hpos := buildGuardedSliceLoop_pos ir ep endPc cur.toUInt32 slCuBefore deoptId sls
+              (ep - (cur + rawStrideOf (rawLoAt ir cur))) (cur + rawStrideOf (rawLoAt ir cur))
+              (IrOpView.byte1 (rawLoAt ir cur) &&& 1) (((IrOpView.byte1 (rawLoAt ir cur) >>> 1) &&& 1) == 1)
+              (IrOpView.byte2 (rawLoAt ir cur)) (Int32.ofUInt32 (IrOpView.word0 (rawHiAt ir cur)))
+              (IrOpView.word1 (rawHiAt ir cur)) true false 0 false 0 0 0 false
+              (rawDefMaskOf (rawLoAt ir cur)) (rawClobbersWin0Of (rawLoAt ir cur))
+              (rawClobbersWin1Of (rawLoAt ir cur)) (rawMaxCuOf (rawLoAt ir cur)).toUInt32
+            have hmeta := last_shiftMachSlice_meta _ d hpos
+            rw [hmeta.1, hmeta.2]
+            exact buildSlicesOuterLoop_shift ir ep endPc d rem _ _ _ _
+        · have hPlain :
+              let pk := buildPlainSliceLoop ir ep endPc (ep - (cur + rawStrideOf (rawLoAt ir cur)))
+                (cur + rawStrideOf (rawLoAt ir cur)) (rawMaxCuOf (rawLoAt ir cur)).toUInt32
+              let slEndPc : UInt32 := (pk >>> 32).toUInt32
+              let slCu : UInt32 := pk.toUInt32
+              buildSlicesOuterLoop ir ep endPc rem slEndPc.toNat (slCuBefore + slCu)
+                ((sls.map (shiftMachSliceDeopt d)).push {
+                  startPc := cur.toUInt32, endPc := slEndPc,
+                  cuConsumedBefore := slCuBefore, sliceCu := slCu, kind := .plain
+                }) (d + deoptId) =
+              let r := buildSlicesOuterLoop ir ep endPc rem slEndPc.toNat (slCuBefore + slCu)
+                (sls.push {
+                  startPc := cur.toUInt32, endPc := slEndPc,
+                  cuConsumedBefore := slCuBefore, sliceCu := slCu, kind := .plain
+                }) deoptId
+              (r.1.map (shiftMachSliceDeopt d), d + r.2) := by
+            dsimp only
+            have hp : ∀ (e s : UInt32),
+                (sls.map (shiftMachSliceDeopt d)).push ⟨cur.toUInt32, e, slCuBefore, s, .plain⟩ =
+                (sls.push ⟨cur.toUInt32, e, slCuBefore, s, .plain⟩).map (shiftMachSliceDeopt d) := by
+              intro e s; simp [Array.map_push, shiftMachSliceDeopt, shiftSliceKindDeopt]
+            rw [hp]
+            exact buildSlicesOuterLoop_shift ir ep endPc d rem _ _ _ _
+          have hHit : ∀ (fwWs0 : UInt8) (fwWr0 : Bool) (fwBase0 : Reg) (fwMin0 : Int32) (fwSpan0 : UInt32),
+              (let writtenMask := rawDefMaskOf (rawLoAt ir cur)
+               let clob0 := rawClobbersWin0Of (rawLoAt ir cur)
+               let clob1 := rawClobbersWin1Of (rawLoAt ir cur)
+               let sls' :=
+                 if machMaskHasReg writtenMask fwBase0 then
+                   finishGuardedSlicePush ep endPc (cur + rawStrideOf (rawLoAt ir cur)) cur.toUInt32
+                     slCuBefore (rawMaxCuOf (rawLoAt ir cur)).toUInt32 (d + deoptId)
+                     (sls.map (shiftMachSliceDeopt d))
+                     fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 false 0 false 0 0 0 clob0 clob1
+                 else
+                   buildGuardedSliceLoop ir ep endPc cur.toUInt32 slCuBefore (d + deoptId)
+                     (sls.map (shiftMachSliceDeopt d))
+                     (ep - (cur + rawStrideOf (rawLoAt ir cur))) (cur + rawStrideOf (rawLoAt ir cur))
+                     fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 false false 0 false 0 0 0 false
+                     writtenMask clob0 clob1 (rawMaxCuOf (rawLoAt ir cur)).toUInt32
+               let last := sls'[sls'.size - 1]!
+               buildSlicesOuterLoop ir ep endPc rem last.endPc.toNat (slCuBefore + last.sliceCu)
+                 sls' ((d + deoptId) + 1)) =
+              (let writtenMask := rawDefMaskOf (rawLoAt ir cur)
+               let clob0 := rawClobbersWin0Of (rawLoAt ir cur)
+               let clob1 := rawClobbersWin1Of (rawLoAt ir cur)
+               let sls0 :=
+                 if machMaskHasReg writtenMask fwBase0 then
+                   finishGuardedSlicePush ep endPc (cur + rawStrideOf (rawLoAt ir cur)) cur.toUInt32
+                     slCuBefore (rawMaxCuOf (rawLoAt ir cur)).toUInt32 deoptId sls
+                     fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 false 0 false 0 0 0 clob0 clob1
+                 else
+                   buildGuardedSliceLoop ir ep endPc cur.toUInt32 slCuBefore deoptId sls
+                     (ep - (cur + rawStrideOf (rawLoAt ir cur))) (cur + rawStrideOf (rawLoAt ir cur))
+                     fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 false false 0 false 0 0 0 false
+                     writtenMask clob0 clob1 (rawMaxCuOf (rawLoAt ir cur)).toUInt32
+               let last := sls0[sls0.size - 1]!
+               let r := buildSlicesOuterLoop ir ep endPc rem last.endPc.toNat (slCuBefore + last.sliceCu)
+                 sls0 (deoptId + 1)
+               (r.1.map (shiftMachSliceDeopt d), d + r.2)) := by
+            intro fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0
+            dsimp
+            split
+            · rw [finishGuardedSlicePush_shift, u32_add_assoc_mp]
+              have hpos := finishGuardedSlicePush_pos ep endPc (cur + rawStrideOf (rawLoAt ir cur))
+                cur.toUInt32 slCuBefore (rawMaxCuOf (rawLoAt ir cur)).toUInt32 deoptId sls
+                fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 false 0 false 0 0 0
+                (rawClobbersWin0Of (rawLoAt ir cur)) (rawClobbersWin1Of (rawLoAt ir cur))
+              have hmeta := last_shiftMachSlice_meta _ d hpos
+              rw [hmeta.1, hmeta.2]
+              exact buildSlicesOuterLoop_shift ir ep endPc d rem _ _ _ _
+            · rw [buildGuardedSliceLoop_shift, u32_add_assoc_mp]
+              have hpos := buildGuardedSliceLoop_pos ir ep endPc cur.toUInt32 slCuBefore deoptId sls
+                (ep - (cur + rawStrideOf (rawLoAt ir cur))) (cur + rawStrideOf (rawLoAt ir cur))
+                fwWs0 fwWr0 fwBase0 fwMin0 fwSpan0 false false 0 false 0 0 0 false
+                (rawDefMaskOf (rawLoAt ir cur)) (rawClobbersWin0Of (rawLoAt ir cur))
+                (rawClobbersWin1Of (rawLoAt ir cur)) (rawMaxCuOf (rawLoAt ir cur)).toUInt32
+              have hmeta := last_shiftMachSlice_meta _ d hpos
+              rw [hmeta.1, hmeta.2]
+              exact buildSlicesOuterLoop_shift ir ep endPc d rem _ _ _ _
+          apply fastWinInfoRawCPS_rel
+            (fun (x y : Array MachSlice × UInt32) => x = (y.1.map (shiftMachSliceDeopt d), d + y.2))
+          · exact hHit
+          · exact hPlain
+    · rfl
+
+private theorem mergeMachBlocksChunk_spec (acc chunk : MachBlocksChunk) :
+    mergeMachBlocksChunk acc chunk =
+      let (blksAcc, oocsAcc, faultsAcc, deoptAcc) := acc
+      let (bL, oL, fL, dL) := chunk
+      (blksAcc ++ bL.map (shiftMachBlock blksAcc.size.toUInt32 deoptAcc),
+       oocsAcc ++ oL.map (shiftColdOoc blksAcc.size.toUInt32),
+       faultsAcc ++ fL,
+       deoptAcc + dL) := by
+  rcases acc with ⟨blksAcc, oocsAcc, faultsAcc, deoptAcc⟩
+  rcases chunk with ⟨bL, oL, fL, dL⟩
+  unfold mergeMachBlocksChunk
+  dsimp only
+  split
+  · rename_i hemp
+    simp only [Bool.and_eq_true, Array.isEmpty_iff, beq_iff_eq] at hemp
+    rcases hemp with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
+    simp [shiftMachBlock_zero_zero, shiftColdOoc_zero, u32_zero_add_mp]
+  · split
+    · rename_i h0
+      simp only [Bool.and_eq_true, beq_iff_eq] at h0
+      rcases h0 with ⟨hb0, hd0⟩
+      rw [hb0, hd0]
+      simp [shiftMachBlock_zero_zero, shiftColdOoc_zero]
+    · split
+      · rename_i hb0
+        have hb : blksAcc.size.toUInt32 = 0 := beq_iff_eq.mp hb0
+        rw [hb]
+        simp [shiftColdOoc_zero]
+      · rfl
+
+private theorem buildOneMachBlock_shift (ir : PackedIrProg) (cfg : CfgSummary)
+    (cfgIdx : Nat) (bidBase bid startPc endPc : UInt32)
+    (oocsPfx oocs : Array ColdOocBlockDesc) (faultsPfx faults : Array FaultDesc)
+    (deoptBase nextDeopt : UInt32) :
+    buildOneMachBlock ir cfg cfgIdx (bidBase + bid) startPc endPc
+      (oocsPfx ++ oocs.map (shiftColdOoc bidBase)) (faultsPfx ++ faults) (deoptBase + nextDeopt) =
+    let (blk, oocs', faults', nextDeopt') :=
+      buildOneMachBlock ir cfg cfgIdx bid startPc endPc oocs faults nextDeopt
+    (shiftMachBlock bidBase deoptBase blk,
+     oocsPfx ++ oocs'.map (shiftColdOoc bidBase),
+     faultsPfx ++ faults',
+     deoptBase + nextDeopt') := by
+  unfold buildOneMachBlock
+  simp only []
+  have hempMap : (#[] : Array MachSlice) = (#[] : Array MachSlice).map (shiftMachSliceDeopt deoptBase) := by simp
+  conv => lhs; rw [collectBlockFaultsLoop_append, hempMap, buildSlicesOuterLoop_shift]
+  simp only [shiftMachBlock_eq_raw]
+  by_cases hcu : sumBlockMaxCuLoop ir (endPc.toNat - startPc.toNat) startPc.toNat endPc.toNat 0 > 0
+  · simp [hcu, array_append_push_mp, Array.map_push, shiftColdOoc]
+  · simp [hcu]
+
+private theorem buildMachBlocksLoop_shift (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    ∀ (rem i : Nat) (blksPfx blks : Array MachBlock)
+      (oocsPfx oocs : Array ColdOocBlockDesc) (faultsPfx faults : Array FaultDesc)
+      (deoptBase nextDeopt : UInt32),
+      buildMachBlocksLoop ir cfg live rem i
+        (blksPfx ++ blks.map (shiftMachBlock blksPfx.size.toUInt32 deoptBase))
+        (oocsPfx ++ oocs.map (shiftColdOoc blksPfx.size.toUInt32))
+        (faultsPfx ++ faults)
+        (deoptBase + nextDeopt) =
+      let (bL, oL, fL, dL) := buildMachBlocksLoop ir cfg live rem i blks oocs faults nextDeopt
+      (blksPfx ++ bL.map (shiftMachBlock blksPfx.size.toUInt32 deoptBase),
+       oocsPfx ++ oL.map (shiftColdOoc blksPfx.size.toUInt32),
+       faultsPfx ++ fL,
+       deoptBase + dL)
+  | 0, _, _, _, _, _, _, _, _, _ => rfl
+  | rem + 1, i, blksPfx, blks, oocsPfx, oocs, faultsPfx, faults, deoptBase, nextDeopt => by
+    unfold buildMachBlocksLoop
+    split
+    · dsimp only
+      split
+      · have hsz : (blksPfx ++ blks.map (shiftMachBlock blksPfx.size.toUInt32 deoptBase)).size.toUInt32 =
+            blksPfx.size.toUInt32 + blks.size.toUInt32 := by
+          rw [Array.size_append, Array.size_map, nat_add_toUInt32_mp]
+        rw [hsz, buildOneMachBlock_shift]
+        dsimp only
+        have hpush : (blksPfx ++ blks.map (shiftMachBlock blksPfx.size.toUInt32 deoptBase)).push
+            (shiftMachBlock blksPfx.size.toUInt32 deoptBase
+              (buildOneMachBlock ir cfg i blks.size.toUInt32 cfg.blockStart[i]! cfg.blockEnd[i]! oocs faults nextDeopt).1) =
+            blksPfx ++ (blks.push (buildOneMachBlock ir cfg i blks.size.toUInt32 cfg.blockStart[i]! cfg.blockEnd[i]! oocs faults nextDeopt).1).map
+              (shiftMachBlock blksPfx.size.toUInt32 deoptBase) := by
+          rw [array_append_push_mp, Array.map_push]
+        rw [hpush]
+        exact buildMachBlocksLoop_shift ir cfg live rem (i + 1) blksPfx _ oocsPfx _ faultsPfx _ deoptBase _
+      · exact buildMachBlocksLoop_shift ir cfg live rem (i + 1) blksPfx blks oocsPfx oocs faultsPfx faults deoptBase nextDeopt
+    · rfl
+
+private theorem buildMachBlocksLoop_add (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    ∀ (r1 r2 i : Nat) (blks : Array MachBlock) (oocs : Array ColdOocBlockDesc)
+      (faults : Array FaultDesc) (nextDeopt : UInt32),
+      buildMachBlocksLoop ir cfg live (r1 + r2) i blks oocs faults nextDeopt =
+        buildMachBlocksLoop ir cfg live r2 (i + r1)
+          (buildMachBlocksLoop ir cfg live r1 i blks oocs faults nextDeopt).1
+          (buildMachBlocksLoop ir cfg live r1 i blks oocs faults nextDeopt).2.1
+          (buildMachBlocksLoop ir cfg live r1 i blks oocs faults nextDeopt).2.2.1
+          (buildMachBlocksLoop ir cfg live r1 i blks oocs faults nextDeopt).2.2.2
+  | 0, r2, i, blks, oocs, faults, nextDeopt => by
+    simp [buildMachBlocksLoop]
+  | r1 + 1, r2, i, blks, oocs, faults, nextDeopt => by
+    have hL : buildMachBlocksLoop ir cfg live ((r1 + 1) + r2) i blks oocs faults nextDeopt =
+        buildMachBlocksLoop ir cfg live ((r1 + r2) + 1) i blks oocs faults nextDeopt := by
+      rw [Nat.succ_add]
+    rw [hL]
+    simp only [buildMachBlocksLoop]
+    split
+    · split
+      · rw [buildMachBlocksLoop_add ir cfg live r1 r2 (i + 1), show (i + 1) + r1 = i + (r1 + 1) by omega]
+      · rw [buildMachBlocksLoop_add ir cfg live r1 r2 (i + 1), show (i + 1) + r1 = i + (r1 + 1) by omega]
+    · rename_i hge
+      cases r2 with
+      | zero => rfl
+      | succ r2' =>
+        unfold buildMachBlocksLoop
+        have hge' : (decide (i + (r1 + 1) < cfg.blockStart.size) && decide (i + (r1 + 1) < cfg.blockEnd.size)) = false := by
+          cases h1 : decide (i + (r1 + 1) < cfg.blockStart.size) with
+          | false => rfl
+          | true =>
+            cases h2 : decide (i + (r1 + 1) < cfg.blockEnd.size) with
+            | false => rfl
+            | true =>
+              have lt1 : i < cfg.blockStart.size := Nat.lt_of_le_of_lt (by omega) (of_decide_eq_true h1)
+              have lt2 : i < cfg.blockEnd.size := Nat.lt_of_le_of_lt (by omega) (of_decide_eq_true h2)
+              exact absurd (by simp [lt1, lt2]) hge
+        simp [hge']
+
+private theorem partition_machBlocks_fold (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet)
+    (cut : Nat → Nat) (width : Nat) :
+    ∀ (fuel lo hi : Nat) (acc : MachBlocksChunk),
+      ((ParallelEmit.partition cut width fuel lo hi).map
+        (fun (r : ParallelEmit.Span) =>
+          buildMachBlocksLoop ir cfg live (r.hi - r.lo) r.lo #[] #[] #[] 0)).foldl
+        mergeMachBlocksChunk acc =
+      buildMachBlocksLoop ir cfg live (hi - lo) lo acc.1 acc.2.1 acc.2.2.1 acc.2.2.2
+  | fuel, lo, hi, acc => by
+    induction fuel generalizing lo acc with
+    | zero =>
+      rw [ParallelEmit.partition]
+      split
+      · have h0 : hi - lo = 0 := by omega
+        rw [h0]; simp [buildMachBlocksLoop]
+      · simp only [List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil]
+        rw [mergeMachBlocksChunk_spec]
+        rcases acc with ⟨bA, oA, fA, dA⟩
+        have hstep := buildMachBlocksLoop_shift ir cfg live (hi - lo) lo bA #[] oA #[] fA #[] dA 0
+        simpa [u32_add_zero_mp] using hstep.symm
+    | succ n ih =>
+      rw [ParallelEmit.partition]
+      split
+      · have h0 : hi - lo = 0 := by omega
+        rw [h0]; simp [buildMachBlocksLoop]
+      · let mid := min hi (max (lo + 1) (cut (lo + width)))
+        have hlo : lo ≤ mid := by dsimp only [mid]; omega
+        have hhi : mid ≤ hi := Nat.min_le_left ..
+        simp only [List.map_cons, List.foldl_cons]
+        rw [ih mid]
+        have h1 : mergeMachBlocksChunk acc
+            (buildMachBlocksLoop ir cfg live (mid - lo) lo #[] #[] #[] 0) =
+            buildMachBlocksLoop ir cfg live (mid - lo) lo acc.1 acc.2.1 acc.2.2.1 acc.2.2.2 := by
+          rw [mergeMachBlocksChunk_spec]
+          rcases acc with ⟨bA, oA, fA, dA⟩
+          have hstep := buildMachBlocksLoop_shift ir cfg live (mid - lo) lo bA #[] oA #[] fA #[] dA 0
+          simpa [u32_add_zero_mp] using hstep.symm
+        rw [h1]
+        have hsplit : hi - lo = (mid - lo) + (hi - mid) := by omega
+        rw [hsplit, buildMachBlocksLoop_add, show lo + (mid - lo) = mid by omega]
+
+/-- **Exact Serial Equivalence (`buildMachPlanWithWorkers_eq`):**
+    For ALL `workers`, `ir`, and `cfg`, `buildMachPlanWithWorkers` produces the exact same
+    `MachPlan` value as `buildMachPlan`! -/
+@[simp] theorem buildMachPlanWithWorkers_eq (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) :
+    buildMachPlanWithWorkers workers ir cfg = buildMachPlan ir cfg := by
+  unfold buildMachPlanWithWorkers
+  simp only []
+  by_cases hw : (decide (workers ≤ 1) ||
+      decide (min (directBounds (Reach.directView ir) cfg).blockStart.size
+                  (directBounds (Reach.directView ir) cfg).blockEnd.size < 128)) = true
+  · simp [hw]
+  · simp only [hw, Bool.false_eq_true, ↓reduceIte]
+    rw [ParallelEmit.orderedMap_eq, ParallelEmit.spans,
+        partition_machBlocks_fold (Reach.directView ir) (directBounds (Reach.directView ir) cfg)
+          (Reach.mask ir cfg) (fun x => x) _ _ 0 _ (#[], #[], #[], 0),
+        Nat.sub_zero]
+    rfl
+
 #trjitt_verify_axioms machOpStride_pos
 #trjitt_verify_axioms slotStride_eq_machOpStride
 #trjitt_verify_axioms maxCu_eq_machOpMaxCu
@@ -1034,5 +1676,6 @@ theorem buildMachPlan_wf (ir : PackedIrProg) (cfg : CfgSummary)
 #trjitt_verify_axioms clobbersX64Rdx_eq_machOpClobbersWin0
 #trjitt_verify_axioms clobbersX64Rcx_eq_machOpClobbersWin1
 #trjitt_verify_axioms buildMachPlan_wf
+#trjitt_verify_axioms buildMachPlanWithWorkers_eq
 
 end Trjitt.Backend

@@ -1888,12 +1888,12 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 /-- Preserve virtual label IDs without replicating the full PC, helper
 and OOC table per worker. Offset zero means unbound, so reserve one byte
 before the first leader. The merged queues feed one program-wide pool. -/
-private def privateHot (blocks : Array MachBlock) (targets : FixedTargets) (fixed : Nat)
+private def privateHot (startPcOf : Nat → Nat) (targets : FixedTargets) (fixed : Nat)
     (r : ParallelEmit.Span) : EmitState := Id.run do
   let mut firstPC := targets.numSlots
   let mut lastPC := 0
   for i in [r.lo:r.hi] do
-    let pc := blocks[i]!.startPc.toNat
+    let pc := startPcOf i
     firstPC := min firstPC pc
     lastPC := max lastPC (pc + 1)
   let width := lastPC - firstPC
@@ -1923,7 +1923,7 @@ private def independent : List (ParallelEmit.Span × EmitState) → Bool
 
 /-- Replay stub insertions by local allocation order. Hash table iteration
 order later controls the physical placement of the shared bodies. -/
-private def linkHot (plan : MachPlan) (fixed : Nat) (dst : EmitState) (base : Nat)
+private def linkHot (startPcOf : Nat → Nat) (fixed : Nat) (dst : EmitState) (base : Nat)
     (part : ParallelEmit.Span × EmitState) : EmitState := Id.run do
   let (r,src) := part
   let shift := (base - 1).toUInt32
@@ -1931,7 +1931,7 @@ private def linkHot (plan : MachPlan) (fixed : Nat) (dst : EmitState) (base : Na
   let mut offsets := offsets
   let mut pcs := cb.pcOffs
   for i in [r.lo:r.hi] do
-    let pc := plan.blocks[i]!.startPc.toNat
+    let pc := startPcOf i
     let off := src.targetOffs[pc - src.targets.firstPC]! + shift
     offsets := offsets.set! pc off
     pcs := if pc < pcs.size then pcs.set! pc off else pcs.push off
@@ -1969,22 +1969,41 @@ private def linkHot (plan : MachPlan) (fixed : Nat) (dst : EmitState) (base : Na
   return ⟨⟨tgts, offsets, descs ++ src.faultDescs, faults, exits, deopts, stubs, pool,
     loads || src.hasWinExtLoad, stores || src.hasWinExtStore⟩, ⟨cb.bytes, pcs, fs⟩⟩
 
-private def parallelHot (plan : MachPlan) (workers fixed : Nat) (cut : Nat → Nat)
-    (emit : EmitState → ParallelEmit.Span → EmitState) (st : EmitState) : EmitState :=
-  let n := plan.blocks.size
-  if workers ≤ 1 || n < 512 then emit st ⟨0,n⟩ else
-  let width := max 256 ((n + workers - 1) / workers)
+private def repairCuts (startPcOf : Nat → Nat) (targets : FixedTargets) (fixed : Nat)
+    (emit : EmitState → ParallelEmit.Span → EmitState) :
+    List (ParallelEmit.Span × EmitState) → List (ParallelEmit.Span × EmitState)
+  | a :: b :: cs =>
+    if crossesCut a.2 b.2 then
+      let merged : ParallelEmit.Span := ⟨a.1.lo, b.1.hi⟩
+      repairCuts startPcOf targets fixed emit
+        ((merged, emit (privateHot startPcOf targets fixed merged) merged) :: cs)
+    else
+      a :: repairCuts startPcOf targets fixed emit (b :: cs)
+  | cs => cs
+termination_by cs => cs.length
+
+/-- Generic parallel block-range x86-64 emitter shared by `compileX64LayoutWithWorkers`
+    and `X64Lazy.compactWithWorkers`, guaranteeing bit-exact output vs `workers = 1`. -/
+def parallelBlocks (numBlocks : Nat) (startPcOf : Nat → Nat) (workers fixed : Nat)
+    (cut : Nat → Nat) (emit : EmitState → ParallelEmit.Span → EmitState)
+    (st : EmitState) : EmitState :=
+  let effWorkers := min workers 8
+  if effWorkers ≤ 1 || numBlocks < 512 then emit st ⟨0, numBlocks⟩ else
+  let width := max 256 ((numBlocks + effWorkers - 1) / effWorkers)
   let targets := st.targets
-  let blocks := plan.blocks
-  let chunks := ParallelEmit.orderedMap (fun (r : ParallelEmit.Span) =>
-    (r, emit (privateHot blocks targets fixed r) r)) (ParallelEmit.spans cut width 0 n)
-  if !independent chunks then emit st ⟨0,n⟩ else
+  let rawChunks := ParallelEmit.orderedMap (fun (r : ParallelEmit.Span) =>
+    (r, emit (privateHot startPcOf targets fixed r) r)) (ParallelEmit.spans cut width 0 numBlocks)
+  let chunks := repairCuts startPcOf targets fixed emit rawChunks
+  if !independent chunks then emit st ⟨0, numBlocks⟩ else
   let ⟨tasks, ⟨buf, pcs, fs⟩⟩ := st
-  let (out,s) := ParallelEmit.concatChunksWithPrefixSum
-    (fun (c : ParallelEmit.Span × EmitState) =>
+  let (out, s) := chunks.foldl
+    (fun (acc : ByteArray × EmitState) (c : ParallelEmit.Span × EmitState) =>
+      let (curBuf, curSt) := acc
+      let base := curBuf.size
       let bs := c.2.cb.bytes
-      bs.copySlice 1 ByteArray.empty 0 (bs.size - 1) false) (linkHot plan fixed)
-    (buf, ⟨tasks, ⟨ByteArray.empty, pcs, fs⟩⟩) chunks
+      let nextBuf := if bs.size > 1 then bs.copySlice 1 curBuf base (bs.size - 1) false else curBuf
+      (nextBuf, linkHot startPcOf fixed curSt base c))
+    (buf, ⟨tasks, ⟨ByteArray.empty, pcs, fs⟩⟩)
   ⟨s.toEmitTasks, ⟨out, s.cb.pcOffs, s.cb.fixupData⟩⟩
 
 /-- Build the complete Zen 5 Pass-1 `CodeBuf` and integer `targetOffs` table for `(ir, plan)`. -/
@@ -2055,7 +2074,7 @@ def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
     return s
   let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) plan.blocks.size
   let st := if workers ≤ 1 then emit st ⟨0, plan.blocks.size⟩
-            else parallelHot plan workers initTargetsCount cut emit st
+            else parallelBlocks plan.blocks.size (fun i => plan.blocks[i]!.startPc.toNat) workers initTargetsCount cut emit st
   let hotEnd := st.cb.bytes.size.toUInt32
   -- 3. Deopt through the shared stepper for linear slices, native replay otherwise.
   let st := Id.run do

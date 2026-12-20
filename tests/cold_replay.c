@@ -103,6 +103,17 @@ int main(void) {
         CHECK(calls, 3, len, 40);
         CHECK(interior, 3, len, 24);
     }
+    /* The two interior entries have identical LDDW heads and CALL_IMM
+     * encodings. The ADD at each site is safe to reuse across PCs. */
+    const Insn contextual[] = {
+        {0x8d, 2, 0, 0}, EXIT_INSN, {0xb7, 0, 0, 0},
+        {0x18, 0, 0, 11}, {0, 0, 0, 1}, {0x07, 0, 0, 5},
+        {0x85, 0x10, 0, 1}, EXIT_INSN, {0x07, 0, 0, 31}, EXIT_INSN,
+        {0xb7, 0, 0, 0}, {0x18, 0, 0, 11}, {0, 0, 0, 2}, {0x07, 0, 0, 5},
+        {0x85, 0x10, 0, 1}, EXIT_INSN, {0x07, 0, 0, 47}, EXIT_INSN
+    };
+    CHECK(contextual, 4, 8, 3 * 8);
+    CHECK(contextual, 4, 8, 11 * 8);
     CHECK(calls, 1, 24, 40);
     CHECK(interior, 3, 24, 32);
     /* Exercise both orders of window failure, and taken and untaken paths. */

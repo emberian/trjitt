@@ -166,7 +166,7 @@ abbrev coldOpcSt8         : UInt8 := 0x3F
 
 /-- Encode a straight-line sBPF `Insn` into `1` or `2` canonical 8-byte `ColdOp64` words.
     Returns `none` for control-flow / call / exit terminators. -/
-def encodeColdInsn (ver : Version) : Insn → Option (UInt64 × Option UInt64)
+@[inline] def encodeColdInsn (ver : Version) : Insn → Option (UInt64 × Option UInt64)
   | .alu64Imm op dst imm =>
     let opc? : Option UInt8 :=
       match op with
@@ -612,7 +612,7 @@ def init (slots : Nat) : ColdPool :=
   ⟨pushU64LE (ByteArray.emptyWithCapacity (2 * slots + 8)) 0,
    ByteArray.emptyWithCapacity (3 * slots), .emptyWithCapacity (slots / 8), {}⟩
 
-def intern (pool : ColdPool) (w : UInt64) (lit : Option UInt64) : ColdPool × UInt32 :=
+@[inline] def intern (pool : ColdPool) (w : UInt64) (lit : Option UInt64) : ColdPool × UInt32 :=
   match pool with
   | ⟨words, refs, index, wide⟩ =>
     let off := (words.size / 8).toUInt32
@@ -647,7 +647,7 @@ def appendRun (pool : ColdPool) (ir : PackedIrProg) (startPc endPc maxCu : Nat) 
       if pc ≥ endPc then
         if pc == endPc && maxCu == 0 then (p.pushRef 0, true) else (p, false)
       else
-        match decodeColdIrSlot ir pc false with
+        match inline (decodeColdIrSlot ir pc false) with
         | .error _ => (p, false)
         | .ok (stride, pair) =>
           let next := pc + stride
@@ -680,7 +680,13 @@ def addMidEntries (pool : ColdPool) (ir : PackedIrProg) (table : Array CallxEntr
     ColdPool × UInt32 × Array UInt32 :=
   let (p, empty) := pool.intern (packColdWord coldOpcEmpty 0 0 0 0) none
   let isEmpty (pc : Nat) := pc < ir.numSlots && ir.getSlot pc == .empty
-  let rec go (pc fuel : Nat) (p : ColdPool) (offs : Array UInt32) : ColdPool × Array UInt32 :=
+  -- Only cache complete, single-word, PC-independent instructions.
+  -- CALL_IMM is relative, and LDDW depends on the following word.
+  -- Each 12-byte cache entry stores the full raw word and its dictionary
+  -- index. A zero key means unused. Collisions only cause another decode.
+  let buckets := (ir.numSlots / 4 + 1).toUInt64
+  let rec go (pc fuel : Nat) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray) :
+      ColdPool × Array UInt32 :=
     match fuel with
     | 0 => (p, offs)
     | fuel' + 1 =>
@@ -688,14 +694,27 @@ def addMidEntries (pool : ColdPool) (ir : PackedIrProg) (table : Array CallxEntr
       else
         match table[pc]! with
         | .coldMidBlock .. =>
-          match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
-          | .error _ => go (pc + 1) fuel' p (offs.push empty)
-          | .ok insn =>
-            let (w, lit) := encodeColdMidInsn ir.version ir.numSlots isEmpty insn
-            let (p, i) := p.intern w lit
-            go (pc + 1) fuel' p (offs.push i)
-        | _ => go (pc + 1) fuel' p (offs.push empty)
+          let raw := Trjitt.FastByteSlab.baReadU64LE ir.rawText (pc * 8)
+          let cacheable := raw != 0 && raw.toUInt8 != 0x18 && raw.toUInt8 != 0x85
+          let hash := ((raw ^^^ (raw >>> 32)) * 0x9e3779b97f4a7c15) >>> 32
+          let pos := (hash % buckets).toNat * 12
+          if cacheable && Trjitt.FastByteSlab.baReadU64LE memo pos == raw then
+            let i := Trjitt.FastByteSlab.baReadU32LE memo (pos + 8)
+            go (pc + 1) fuel' p (offs.push i) memo
+          else
+            match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
+            | .error _ => go (pc + 1) fuel' p (offs.push empty) memo
+            | .ok insn =>
+              let (w, lit) := inline (encodeColdMidInsn ir.version ir.numSlots isEmpty insn)
+              let (p, i) := p.intern w lit
+              let memo := if cacheable then
+                  let m := Trjitt.FastByteSlab.baWriteU64LE memo pos raw
+                  Trjitt.FastByteSlab.baWriteU32LE m (pos + 8) i
+                else memo
+              go (pc + 1) fuel' p (offs.push i) memo
+        | _ => go (pc + 1) fuel' p (offs.push empty) memo
   let (p', offs) := go 0 table.size p (Array.emptyWithCapacity table.size)
+    (zeroByteArray (12 * buckets.toNat))
   (p', empty, offs)
 
 theorem intern_aligned (p : ColdPool) (w : UInt64) (lit : Option UInt64)

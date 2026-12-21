@@ -30,11 +30,7 @@ abbrev wordAddr (cb : BitVec 64) (o : Nat) : BitVec 64 := cb + BitVec.ofNat 64 (
 
 theorem wordAddr_add (cb : BitVec 64) (o k : Nat) :
     wordAddr cb o + BitVec.ofNat 64 (4 * k) = wordAddr cb (o + k) := by
-  simp only [wordAddr, BitVec.add_assoc]
-  congr 1
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
-  omega
+  trjitt_bv_arith
 
 theorem wordAddr_succ (cb : BitVec 64) (o : Nat) : wordAddr cb o + 4#64 = wordAddr cb (o + 1) := by
   simpa using wordAddr_add cb o 1
@@ -107,15 +103,7 @@ theorem sext32To64_zero : sext32To64 0 = 0 := by decide
 /-- `CMP Xn, #imm12` compares against `sext32To64 imm` whenever `0 ≤ imm < 4096`. -/
 theorem zeroExtend_imm12_eq_sext (imm : Int32) (h0 : 0 ≤ imm.toInt) (h1 : imm.toInt < 4096) :
     BitVec.zeroExtend 64 (BitVec.ofNat 12 imm.toInt.toNat) = (sext32To64 imm).toBitVec := by
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_ofNat, sext32To64]
-  simp
-  have hse : (BitVec.signExtend 64 imm.toBitVec).toInt = imm.toBitVec.toInt :=
-    BitVec.toInt_signExtend_of_le (by omega)
-  have hti : imm.toInt = imm.toBitVec.toInt := rfl
-  have hc := BitVec.toInt_eq_toNat_cond (BitVec.signExtend 64 imm.toBitVec)
-  have hcn : (imm.toNatClampNeg : Int) = imm.toInt := by rw [Int32.toNatClampNeg]; omega
-  split at hc <;> omega
+  trjitt_bv_arith
 
 theorem evalJcc64_eq_zero (x : BitVec 64) :
     evalJcc64 .eq (UInt64.ofBitVec x) (sext32To64 0) = decide (x = 0#64) := by

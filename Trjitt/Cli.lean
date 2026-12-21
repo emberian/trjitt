@@ -37,16 +37,11 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.ExecSemHost.runFuel_chunk_continue
 #trjitt_verify_axioms Trjitt.Lcnf.ParallelMoves.execMoves_spec
 #trjitt_verify_axioms Trjitt.Ir.IrOpView.decodeSlot_encodeSlot
-#trjitt_verify_axioms Trjitt.Ir.verifyRawToPacked_wf
 #trjitt_verify_axioms Trjitt.Ir.runPackedIrFuel_lift_eq_sbpf
 #trjitt_verify_axioms Trjitt.Ir.verifyProgram_liftWithRaw_eq_sbpf
-#trjitt_verify_axioms Trjitt.Ir.runFuel_obsEq_of_windowRefinement
-#trjitt_verify_axioms Trjitt.Ir.affineOriginsPass
-#trjitt_verify_axioms Trjitt.Ir.spillForwardPass
-#trjitt_verify_axioms Trjitt.Ir.frameAndWindowRcePass
-#trjitt_verify_axioms Trjitt.Ir.optimizePackedCore
+#trjitt_verify_axioms Trjitt.Ir.FusedPipeline.optimizePackedQuick
+#trjitt_verify_axioms Trjitt.Ir.FusedPipeline.optimizePackedFusedFull
 #trjitt_verify_axioms Trjitt.Ir.FastLiveness.livenessFixpoint_eq_sparseWorklist
-#trjitt_verify_axioms Trjitt.Ir.ArenaPasses.optimizePackedArena
 #trjitt_verify_axioms Trjitt.Backend.buildMachPlan_wf
 #trjitt_verify_axioms Trjitt.Backend.Arm64MemCallProofs.arm64_guestMem_writeRegion
 #trjitt_verify_axioms Trjitt.Backend.Arm64MemCallProofs.fastFrameLoad
@@ -465,7 +460,7 @@ def main (args : List String) : IO Unit := do
         runElfBytes path bytes inp opts.cuLimit opts.iters backend? opts.enableSyscalls
           (outputFile? := opts.outputFile?)
   | "bench-mainnet" :: rest =>
-    let code ← Trjitt.MainnetBench.runBenchMainnetWith optimizePackedCore cliOptPass rest
+    let code ← Trjitt.MainnetBench.runBenchMainnetWith Trjitt.Ir.FusedPipeline.optimizePackedQuick cliOptPass rest
     if code != 0 then
       throw <| IO.userError s!"bench-mainnet: {code} failure class(es); see report above"
   | "test-semantics" :: _ =>

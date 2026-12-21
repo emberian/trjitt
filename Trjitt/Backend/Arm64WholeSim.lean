@@ -1,6 +1,4 @@
 import Trjitt.Backend.Arm64VerifiedTarget
-import Trjitt.Tactics.ProofAuto
-import Trjitt.Tactics.AutoCong
 
 /-!
 # Compositional Multi-Block ARMv8-A `LNSym` Simulation Engine & End-to-End CFG Soundness

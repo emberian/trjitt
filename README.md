@@ -237,9 +237,9 @@ Rather than relying solely on per-theorem tags that an edit could forget, [`Trji
 
 ### 2. Custom Pure-Kernel Tactic Stack (`Trjitt/Tactics/*`)
 Because `scripts/check_no_sins.py` forbids `bv_decide` and `native_decide` (`Lean.ofReduceBool`), fixed-width machine proofs use kernel-checked symbolic tactics:
-- **`BvArith.lean` (`trjitt_bv_arith`, `trjitt_bv_flags`):** Normalizes `8/16/32/64/128`-bit `BitVec`/`UInt*`/`Int*` arithmetic, `natMask` power-of-two bitmasks, wraparound splits, ARMv8 `NZCV` `ConditionHolds`, and x86-64 `ZellicX86` `Rflags` into linear `omega` obligations (`0` `ofReduceBool`).
+- **`BvArith.lean`, `BvFlags.lean` (`trjitt_bv_norm`, `trjitt_bv_arith`, `trjitt_bv_progress`, `trjitt_bv_flags`):** Normalizes `8/16/32/64/128`-bit `BitVec`/`UInt*`/`Int*` arithmetic to `toNat` atoms, turns disjoint bit fields (`|||`, `^^^`, shifted masks) into sums and quotients, splits wraparound, and reduces ARMv8 `NZCV` `ConditionHolds` and x86-64 `ZellicX86` `Rflags` to linear `omega` obligations (`0` `ofReduceBool`). `trjitt_bv_norm` stops at the normal form; the closers report the normalized residue when `omega` cannot finish.
 - **`FrameSpec.lean`, `LnsymSim.lean`, `ZellicX86Sim.lean`:** `ZoneMap` / `CodeSliceAt` separation framing and symbolic multi-step decode/execution over unmodified `LNSym` and `ZellicX86` across all undefined-flag `QuietOracle` streams.
-- **`StepWp.lean`, `ProofAuto.lean`, `AutoCong.lean`, `Waterfall.lean`:** `DiscrTree`-indexed `CodeBuf.IsPrefix` / slab monotonicity BFS (`trjitt_prefix_chain`), operational step inversion (`trjitt_invert_step`), and `#trjitt_autocong` structure-footprint congruence synthesis.
+- **`StepWp.lean`:** `Fin 11` register reflection, bitmask-disjointness algebra, and the `Arm64Wp` / `X64Wp` weakest-precondition combinators.
 
 ### 3. What Is Mechanized Today vs. Open Proof Targets
 
@@ -294,4 +294,4 @@ gpu/megakernel/build_and_bench.sh --prod-suite
 
 ## License
 
-Apache-2.0 (`LICENSE`, `NOTICE`). Vendored `leanprover/LNSym` (`Arm/`, `Specs/`, `Tactics/`), `Zellic/x86-formal-verification-research` (`ZellicX86/`), and `samth/waterfall` (`waterfall/`, `waterfall/LICENSE`) retain their upstream Apache-2.0 notices.
+Apache-2.0 (`LICENSE`, `NOTICE`). Vendored `leanprover/LNSym` (`Arm/`, `Specs/`, `Tactics/`) and `Zellic/x86-formal-verification-research` (`ZellicX86/`) retain their upstream Apache-2.0 notices.

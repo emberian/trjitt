@@ -329,12 +329,7 @@ theorem patchU32LE_size (buf : ByteArray) (pos : Nat) (w : UInt32) :
   simp only [byteArray_size_set!]
 
 private theorem u32_and_ff_toUInt8 (u : UInt32) : (u &&& 0xFF).toUInt8 = u.toUInt8 := by
-  apply UInt8.eq_of_toBitVec_eq
-  apply BitVec.eq_of_toNat_eq
-  change (u &&& 0xFF).toUInt8.toNat = u.toUInt8.toNat
-  simp only [UInt32.toNat_toUInt8, UInt32.toNat_and]
-  have hff : (0xFF : UInt32).toNat = 2 ^ 8 - 1 := by decide
-  rw [hff, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+  trjitt_bv_arith
 
 theorem u32_le_pack_raw (w : UInt32) :
     w.toUInt8.toUInt32 |||
@@ -798,25 +793,11 @@ abbrev x64ScratchMask : UInt32 := regBit 0 ||| regBit 1 ||| regBit 2
 
 theorem u32_and_eq_zero_iff (a b : UInt32) :
     ((a &&& b) == 0) = true ↔ a.toBitVec &&& b.toBitVec = 0#32 := by
-  simp only [beq_iff_eq]
-  constructor
-  · intro h
-    have := congrArg UInt32.toBitVec h
-    simpa [UInt32.toBitVec_and] using this
-  · intro h
-    apply UInt32.toBitVec_inj.mp
-    simpa [UInt32.toBitVec_and] using h
+  trjitt_bv_arith
 
 theorem u8_and_eq_zero_iff (a b : UInt8) :
     ((a &&& b) == 0) = true ↔ a.toBitVec &&& b.toBitVec = 0#8 := by
-  simp only [beq_iff_eq]
-  constructor
-  · intro h
-    have := congrArg UInt8.toBitVec h
-    simpa [UInt8.toBitVec_and] using this
-  · intro h
-    apply UInt8.toBitVec_inj.mp
-    simpa [UInt8.toBitVec_and] using h
+  trjitt_bv_arith
 
 theorem u32_and_or_eq_zero_left {a b m : UInt32} (h : (((a ||| b) &&& m) == 0) = true) :
     ((a &&& m) == 0) = true := by

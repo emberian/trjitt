@@ -17,7 +17,7 @@ Lean C IR (`.lake/build/ir/Trjitt/**/*.c`) so `RC=2` `lean_copy_sarray` leaks, a
    - Verifies `CodeBuf.emit*` and `X64CodeBuf.emit*` contain `lean_is_exclusive` (`reset`/`reuse`)
      and NEVER call `lean_inc` on the `ByteArray` slab immediately before `lean_byte_array_push`
      or `trjitt_ba_write_*`.
-   - Verifies hot RPO/worklist inner loops (`walkRpoBlockLoop`, `solveLVarWorklist`) allocate
+   - Verifies hot emit/worklist inner loops (`emitX64SliceBody_go`, `solveLVarWorklist`) allocate
      ZERO heap closures (`lean_alloc_closure`).
 """
 import pathlib
@@ -40,9 +40,7 @@ RECORD_UPDATE_TRAPS = [
 ]
 
 HOT_C_NO_CLOSURE_LOOPS = [
-    "walkRpoBlockLoop",
     "emitX64SliceBody_go",
-    "rpoSetSpecState",
     "solveLVarWorklist",
 ]
 

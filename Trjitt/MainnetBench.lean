@@ -25,7 +25,7 @@ Given a directory (passed at runtime, so no paths are baked into the repository)
 file is pushed through the complete pipeline and each stage is timed independently:
 1. `Sbpf.parseElf` (`ElfReloc.loadRelocatedElf`): single-pass ELF64 parse + `.rel.dyn` relocation,
 2. `Sbpf.verifyProgram` + `liftVerifiedProgramWithRaw`: static verification + `PackedIrProg` slab,
-3. `corePass` (`optimizePackedCore`) & `fullPass` (`optimizePackedFull`) + live `PackedIrStats`,
+3. `corePass` (`optimizePackedQuick`) & `fullPass` (`optimizePackedFusedFull`) + live `PackedIrStats`,
 4. `buildMachPlan`, `Arm64Emit.compileArm64`, and `X64Emit.compileX64`.
 
 Optionally (`--exec`), a live differential smoke test serializes Solana `AccountInfo` input

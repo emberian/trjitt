@@ -21,10 +21,7 @@ def unpackColdWord (w : UInt64) : Fields :=
 
 private theorem shift64 (a b : UInt64) :
     (a <<< b).toBitVec = a.toBitVec <<< (b.toNat % 64) := by
-  rw [UInt64.toBitVec_shiftLeft]
-  change a.toBitVec <<< (b.toBitVec % 64#64).toNat = _
-  rw [BitVec.toNat_umod]
-  rfl
+  trjitt_bv_arith
 
 private theorem shiftNibble (a : UInt8) :
     (a <<< 4).toBitVec = a.toBitVec <<< 4 := by

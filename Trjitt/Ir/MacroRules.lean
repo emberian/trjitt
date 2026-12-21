@@ -10,8 +10,6 @@ import Trjitt.Ir.PassBase
 import Trjitt.Ir.MacroLiveness
 import Trjitt.Ir.FastLiveness
 import Trjitt.Ir.SymbolicMacroRule
-import Trjitt.Ir.Passes
-import Trjitt.Ir.ArenaPasses
 import Trjitt.Backend.BitVecBridges
 
 /-!
@@ -25,9 +23,7 @@ symbolic-execution & span-simulation combinators from `Trjitt.Ir.SymbolicMacroRu
   **zero `sorry`**, **zero custom axioms**, **zero `bv_decide`**, **zero `native_decide`**,
   **zero `Array (Option ...)`**, and **zero tactic-generated `And.casesOn`/`Eq.ndrec` in runtime code**.
 - Reuses `Trjitt.Ir.FastLiveness` (`@[csimp]` sparse-worklist liveness on `computeVerifiedLiveness`).
-- Exports `macroAndBranchFusionPass`, `optimizePackedFull` (`optimizePackedCore >>> macroAndBranchFusionPass`),
-  and `optimizePackedArenaFull` (`ArenaPasses.optimizePackedArena >>> macroAndBranchFusionPass`),
-  all gated by `#trjitt_verify_axioms` and concrete non-vacuity proofs.
+- Exports `macroAndBranchFusionPass`, gated by `#trjitt_verify_axioms` and concrete non-vacuity proofs.
 -/
 
 namespace Trjitt.Ir
@@ -2185,12 +2181,6 @@ def buildFlowBlocksOnlyCfg (p : PackedIrProg) : CfgSummary :=
     liveIn := ByteArray.empty, liveOut := ByteArray.empty,
     hasInternalCalls := false, hasSyscalls := false, hasCallReg := false }
 
-/-- Builder wiring `ExactFlow` (computed over `buildFlowBlocksOnlyCfg p1`) into `scanMacroAt`. -/
-def mkMacroScanner (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16) (live : ByteArray) :
-    CertifiedScanner p1 fl exitMask live :=
-  let flow : ExactFlow := buildExactFlow p1 (buildFlowBlocksOnlyCfg p1)
-  scanMacroAt p1 fl exitMask live flow
-
 /-- Arity-1 concrete-return runner hoisting `buildExactFlow` ONCE per program `p`
     (prevents Lean 4 LCNF arity-7 closure merging from sinking `buildExactFlow` inside the per-slot `pc` loop!). -/
 def runMacroAndBranchFusion (p : PackedIrProg) : PackedIrProg :=
@@ -2223,28 +2213,6 @@ theorem macroAndBranchFusionPass_numSlots_eq (p : PackedIrProg) :
     (macroAndBranchFusionPass.run p).numSlots = p.numSlots := by
   dsimp only [macroAndBranchFusionPass, runMacroAndBranchFusion]
   exact (applyCertifiedScanner_sound _ p).2.1
-
-/-- **Full Composed Verified Optimization Pipeline (`optimizePackedFull`):**
-    `optimizePackedCore >>> macroAndBranchFusionPass`. -/
-def optimizePackedFull : VerifiedPackedPass packedSemantics.runFuel :=
-  VerifiedPackedPass.compose optimizePackedCore macroAndBranchFusionPass
-
-theorem optimizePackedFull_numSlots_eq (p : PackedIrProg) :
-    (optimizePackedFull.run p).numSlots = p.numSlots := by
-  unfold optimizePackedFull VerifiedPackedPass.compose
-  dsimp only
-  rw [macroAndBranchFusionPass_numSlots_eq, optimizePackedCore_numSlots_eq]
-
-/-- **Full Composed Verified Arena Optimization Pipeline (`optimizePackedArenaFull`):**
-    `ArenaPasses.optimizePackedArena >>> macroAndBranchFusionPass`. -/
-def optimizePackedArenaFull : VerifiedPackedPass packedSemantics.runFuel :=
-  VerifiedPackedPass.compose ArenaPasses.optimizePackedArena macroAndBranchFusionPass
-
-theorem optimizePackedArenaFull_numSlots_eq (p : PackedIrProg) :
-    (optimizePackedArenaFull.run p).numSlots = p.numSlots := by
-  unfold optimizePackedArenaFull VerifiedPackedPass.compose
-  dsimp only
-  rw [macroAndBranchFusionPass_numSlots_eq, ArenaPasses.optimizePackedArena_numSlots_eq]
 
 /-! ## 6. Concrete Non-Vacuity Tests & Axiom-Cleanliness Gates -/
 
@@ -2350,9 +2318,5 @@ end NonVacuity
 #trjitt_verify_axioms scanMacroAt
 #trjitt_verify_axioms macroAndBranchFusionPass
 #trjitt_verify_axioms macroAndBranchFusionPass_numSlots_eq
-#trjitt_verify_axioms optimizePackedFull
-#trjitt_verify_axioms optimizePackedFull_numSlots_eq
-#trjitt_verify_axioms optimizePackedArenaFull
-#trjitt_verify_axioms optimizePackedArenaFull_numSlots_eq
 
 end Trjitt.Ir

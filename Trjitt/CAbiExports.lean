@@ -8,8 +8,6 @@ import Trjitt.ExecSemHost
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.PackedSem
 import Trjitt.Ir.CfgSummary
-import Trjitt.Ir.Passes
-import Trjitt.Ir.ArenaPasses
 import Trjitt.Ir.FastLiveness
 import Trjitt.Ir.FastFrontend
 import Trjitt.Ir.DomWindowHoist

@@ -17,6 +17,8 @@ Zero-validator, zero-`sorry` foundational layer shared by all `VerifiedPackedPas
    a single-step relational diagram with zero per-pass fuel induction.
 4. **All-Slot Exact Predecessor Graph (`ExactFlow` + `buildExactFlow_sound`)** computed in one
    linear `O(N)` pass over `0 .. p.numSlots - 1` (zero runtime `*ValidBool` validators!).
+5. **`stepOpView` Program Congruence, Flow Edges, & Frame Preservation:** `stepOpView_congr_prog`,
+   `stepOpView_hasFlowEdge`, and `stepOpView_nonCall_preserves_frames_and_cold`.
 
 Zero `sorry`, zero `bv_decide`, zero `native_decide`, zero `Array (Option ...)`, zero custom axioms.
 -/
@@ -1981,6 +1983,321 @@ theorem buildExactFlow_sound (p : PackedIrProg) (cfg : CfgSummary) :
       exact hres.edgeBlk2 hsm q hq t ht he hd b hb hne hbl hbs hst
   }
 
+/-! ## 5. `stepOpView` Program Congruence, Flow Edges, & Frame Preservation -/
+
+/-- Congruence of `stepOpView` when `p'` and `p` share headers, `.empty` positions, and any
+    `.macroOp` tail slots (`pc + 1`, `pc + 3`). -/
+theorem stepOpView_congr_prog (p' p : PackedIrProg) (sys : SyscallHandler) (op : IrOpView)
+    (st : PackedIrState) (coldNext : Bool)
+    (hhdr : ProgHeaderEq p' p)
+    (hemp : ∀ q, (p'.getSlot q == .empty) = (p.getSlot q == .empty))
+    (htail : (∃ kind sp ct ca r0 r1 r2 r3 a0 a1, op = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) →
+      p'.getSlot (st.vm.pc + 1) = p.getSlot (st.vm.pc + 1) ∧
+      p'.getSlot (st.vm.pc + 3) = p.getSlot (st.vm.pc + 3)) :
+    stepOpView p' sys op st coldNext = stepOpView p sys op st coldNext := by
+  have hL : ∀ x, p'.isLeader x = p.isLeader x := hhdr.isLeader_eq
+  cases op with
+  | macroOp kind sp ct ca r0 r1 r2 r3 a0 a1 =>
+    have ⟨ht1, ht3⟩ := htail ⟨kind, sp, ct, ca, r0, r1, r2, r3, a0, a1, rfl⟩
+    unfold stepOpView stepMacroOp
+    cases kind <;> simp only [hhdr.cfg_eq, ht1, ht3, stepWinStorePairCold]
+  | _ =>
+    unfold stepOpView
+    simp only [hhdr.version_eq, hhdr.cfg_eq, hhdr.numSlots_eq, hL, hemp]
+
+/-- Every non-call / non-exit step of `stepOpView` reaches a `HasFlowEdge` successor PC. -/
+theorem stepOpView_hasFlowEdge (p : PackedIrProg) (sys : SyscallHandler)
+    (st st' : PackedIrState) (q : Nat) (hq : st.vm.pc = q)
+    (hni : ∀ tgt, p.getSlot q ≠ .callImm tgt)
+    (hns : ∀ h, p.getSlot q ≠ .callSyscall h)
+    (hnr : ∀ r, p.getSlot q ≠ .callReg r)
+    (hne : p.getSlot q ≠ .exit) :
+    (stepOpView p sys (p.getSlot q) st false = .cont st' → HasFlowEdge p q st'.vm.pc) ∧
+    (∀ e sv, stepOpView p sys (p.getSlot q) st false = .contSpan e st' sv → HasFlowEdge p q st'.vm.pc) := by
+  subst hq
+  cases hop : p.getSlot st.vm.pc with
+  | empty => exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+  | callImm tgt => exact absurd hop (hni tgt)
+  | callSyscall h => exact absurd hop (hns h)
+  | callReg r => exact absurd hop (hnr r)
+  | exit => exact absurd hop hne
+  | alu64Imm _ _ _ | alu64Reg _ _ _ | alu32Imm _ _ _ | alu32Reg _ _ _ =>
+    simp only [stepOpView, HasFlowEdge, hop]
+    split
+    · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    · refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+      injection h with h; subst h; rfl
+  | endian _ _ | lddw _ _ | frameBump _ =>
+    simp only [stepOpView, HasFlowEdge, hop]
+    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+    injection h with h; subst h; rfl
+  | checkedWindow _ _ _ _ _ =>
+    simp only [stepOpView, HasFlowEdge, hop]
+    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+    injection h with h; subst h; unfold PackedIrState.setWin; split <;> rfl
+  | ldx _ _ _ _ | stx _ _ _ _ | stImm _ _ _ _ | fastFrameLoad _ _ _
+  | fastFrameStoreReg _ _ _ | fastFrameStoreImm _ _ _
+  | fastWinLoad _ _ _ _ _ _ | fastWinStoreReg _ _ _ _ _ _ | fastWinStoreImm _ _ _ _ _ _ =>
+    simp only [stepOpView, HasFlowEdge, hop]
+    split
+    · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    · refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+      injection h with h; subst h; rfl
+  | ja off =>
+    simp only [stepOpView, HasFlowEdge, hop]
+    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+    injection h with h; subst h; rfl
+  | jcc64Imm _ _ off _ | jcc64Reg _ _ _ off | jcc32Imm _ _ off _ | jcc32Reg _ _ _ off =>
+    simp only [stepOpView, HasFlowEdge, hop]
+    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+    injection h with h; subst h
+    dsimp only [PackedIrState.clearWins]
+    split
+    · exact Or.inl rfl
+    · exact Or.inr rfl
+  | nop c =>
+    simp only [stepOpView, stepMacroFixed, stepMacroCond, HasFlowEdge, hop]
+    refine ⟨fun h => ?_, fun _ _ h => ?_⟩
+    · split at h; · split at h <;> cases h
+      split at h; · injection h with h; subst h; rfl
+      · cases h
+    · split at h; · split at h <;> cases h
+      split at h; · cases h
+      · injection h with _ h _; subst h; rfl
+  | fusedCmpBranch _ _ _ _ _ _ brOff _ _ =>
+    simp only [stepOpView, HasFlowEdge, hop, IrOpView.slotSpan]
+    split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
+    injection h with _ h _; subst h
+    dsimp only [PackedIrState.clearWins]
+    split <;> split
+    · exact Or.inl rfl
+    · exact Or.inr rfl
+    · exact Or.inl rfl
+    · exact Or.inr rfl
+  | macroOp kind span _ _ _ _ _ _ arg0 arg1 =>
+    have hmc : ∀ {cost : Nat} {oocPc : Nat → Nat} {nextSt : PackedIrState},
+        (stepMacroCond st cost oocPc nextSt = .cont st' → st'.vm.pc = nextSt.vm.pc) ∧
+        (∀ e sv, stepMacroCond st cost oocPc nextSt = .contSpan e st' sv → st'.vm.pc = nextSt.vm.pc) := by
+      intro cost oocPc nextSt
+      refine ⟨fun h => ?_, fun _ _ h => ?_⟩
+      · unfold stepMacroCond at h; dsimp only at h; split at h; · split at h <;> cases h
+        split at h; · injection h with h; subst h; rfl
+        · cases h
+      · unfold stepMacroCond at h; dsimp only at h; split at h; · split at h <;> cases h
+        split at h; · cases h
+        · injection h with _ h _; subst h; rfl
+    have hmf : ∀ {slotIdx : Nat} {code : ExitCode} {fvm : VmState} {memAt : Nat → GuestMem} {P : Prop},
+        (stepMacroFaultAt st slotIdx code fvm memAt = .cont st' → P) ∧
+        (∀ e sv, stepMacroFaultAt st slotIdx code fvm memAt = .contSpan e st' sv → P) := by
+      intro _ _ _ _ _
+      refine ⟨fun h => ?_, fun _ _ h => ?_⟩
+      · dsimp only [stepMacroFaultAt] at h; split at h <;> (split at h <;> cases h)
+      · dsimp only [stepMacroFaultAt] at h; split at h <;> (split at h <;> cases h)
+    simp only [stepOpView, stepMacroOp, HasFlowEdge, hop, IrOpView.slotSpan]
+    cases kind with
+    | rot64Imm | rot32Imm | zextShift64 | sextShift64 | ubfx64 | shiftAdd64 | leaImm64 =>
+      dsimp only [stepMacroFixed]; exact hmc
+    | csel64 | boolCset64 | satSub64 | uMin64 | uMax64 | u128Add | u128Sub =>
+      dsimp only; exact hmc
+    | constUdiv64 =>
+      dsimp only [stepMacroFixed]
+      by_cases hz : ((arg0 >>> 1 &&& 1) == 1) = true
+      · simp only [hz, ↓reduceIte]; split
+        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+        · exact hmc
+      · simp only [hz, Bool.false_eq_true, ↓reduceIte]; split
+        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+        · exact hmc
+    | constUdiv32 =>
+      dsimp only [stepMacroFixed]; split
+      · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      · exact hmc
+    | pubkeyEqBranch =>
+      dsimp only
+      let stride : Nat := if span == 0 then 1 else span.toNat
+      have hdest : ∀ (taken : Bool),
+          (if taken then ((st.vm.pc : Int) + (stride : Int) +
+              (Int16.ofUInt16 arg1.toUInt16).toInt).toNat
+           else st.vm.pc + stride) =
+            ((st.vm.pc : Int) + (stride : Int) +
+              (Int16.ofUInt16 arg1.toUInt16).toInt).toNat ∨
+          (if taken then ((st.vm.pc : Int) + (stride : Int) +
+              (Int16.ofUInt16 arg1.toUInt16).toInt).toNat
+           else st.vm.pc + stride) =
+            st.vm.pc + stride := fun taken => by
+        cases taken <;> simp
+      split
+      · split
+        · refine ⟨fun h => ?_, fun _ _ h => ?_⟩
+          · rw [hmc.1 h]; exact hdest _
+          · rw [hmc.2 _ _ h]; exact hdest _
+        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      · split
+        · split
+          · refine ⟨fun h => ?_, fun _ _ h => ?_⟩
+            · rw [hmc.1 h]; exact hdest _
+            · rw [hmc.2 _ _ h]; exact hdest _
+          all_goals exact hmf
+        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    | winLoadPair64 =>
+      dsimp only
+      split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      split; · exact hmf
+      refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
+      injection h with _ h _; subst h; rfl
+    | winStorePair64 =>
+      dsimp only
+      have hcold : ∀ {r1 r2 : UInt8} {nextPc : Nat},
+          (stepWinStorePairCold p st r1 r2 nextPc = .cont st' → st'.vm.pc = nextPc) ∧
+          (∀ e sv, stepWinStorePairCold p st r1 r2 nextPc = .contSpan e st' sv → st'.vm.pc = nextPc) := by
+        intro r1 r2 nextPc; unfold stepWinStorePairCold
+        cases p.getSlot (st.vm.pc + 1) with
+        | fastWinStoreReg _ w _ _ _ _ =>
+          cases w with
+          | b8 =>
+            dsimp only
+            split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+            split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+            split; · exact hmf
+            refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
+            injection h with _ h _; subst h; rfl
+          | _ => exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+        | _ => exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      split
+      · split
+        · split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+          refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
+          injection h with _ h _; subst h; rfl
+        · exact hcold
+      · exact hcold
+
+theorem stepOpView_nonCall_preserves_frames_and_cold (p : PackedIrProg) (sys : SyscallHandler)
+    (op : IrOpView) {st st' : PackedIrState} (hcold : st.coldMidBlock = false)
+    (hni : ∀ tgt, op ≠ .callImm tgt) (hns : ∀ h, op ≠ .callSyscall h)
+    (hnr : ∀ r, op ≠ .callReg r) (hnx : op ≠ .exit) :
+    (stepOpView p sys op st false = .cont st' → st'.coldMidBlock = false ∧ st'.vm.frames = st.vm.frames) ∧
+    (∀ e sv, stepOpView p sys op st false = .contSpan e st' sv → st'.coldMidBlock = false ∧ st'.vm.frames = st.vm.frames) := by
+  have hmc : ∀ {cost : Nat} {oocPc : Nat → Nat} {nextSt : PackedIrState},
+      nextSt.coldMidBlock = false → nextSt.vm.frames = st.vm.frames →
+      (stepMacroCond st cost oocPc nextSt = .cont st' → st'.coldMidBlock = false ∧ st'.vm.frames = st.vm.frames) ∧
+      (∀ e sv, stepMacroCond st cost oocPc nextSt = .contSpan e st' sv → st'.coldMidBlock = false ∧ st'.vm.frames = st.vm.frames) := by
+    intro cost oocPc nextSt hnc hnf
+    refine ⟨fun h => ?_, fun _ _ h => ?_⟩
+    · dsimp only [stepMacroCond] at h; split at h; · split at h <;> cases h
+      split at h; · injection h with h; subst h; exact ⟨hnc, hnf⟩
+      cases h
+    · dsimp only [stepMacroCond] at h; split at h; · split at h <;> cases h
+      split at h; · cases h
+      injection h with _ h _; subst h; exact ⟨hnc, hnf⟩
+  have hmf : ∀ {slotIdx : Nat} {code : ExitCode} {faultVm : VmState} {memAt : Nat → GuestMem},
+      (stepMacroFaultAt st slotIdx code faultVm memAt = .cont st' → st'.coldMidBlock = false ∧ st'.vm.frames = st.vm.frames) ∧
+      (∀ e sv, stepMacroFaultAt st slotIdx code faultVm memAt = .contSpan e st' sv → st'.coldMidBlock = false ∧ st'.vm.frames = st.vm.frames) := by
+    intro _ _ _ _
+    refine ⟨fun h => ?_, fun _ _ h => ?_⟩
+    · dsimp only [stepMacroFaultAt] at h; split at h <;> (split at h <;> cases h)
+    · dsimp only [stepMacroFaultAt] at h; split at h <;> (split at h <;> cases h)
+  cases op with
+  | empty => exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+  | callImm tgt => exact absurd rfl (hni tgt)
+  | callSyscall h => exact absurd rfl (hns h)
+  | callReg r => exact absurd rfl (hnr r)
+  | exit => exact absurd rfl hnx
+  | alu64Imm _ _ _ | alu64Reg _ _ _ | alu32Imm _ _ _ | alu32Reg _ _ _
+  | ldx _ _ _ _ | fastFrameLoad _ _ _ | fastWinLoad _ _ _ _ _ _ =>
+    simp only [stepOpView]; split
+    · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    · refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+      injection h with h; subst h; exact ⟨by simp [PackedIrState.setReg], rfl⟩
+  | endian _ _ | lddw _ _ | frameBump _ =>
+    simp only [stepOpView]
+    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+    injection h with h; subst h; exact ⟨by simp [PackedIrState.setReg], rfl⟩
+  | stx _ _ _ _ | stImm _ _ _ _ | fastFrameStoreReg _ _ _ | fastFrameStoreImm _ _ _
+  | fastWinStoreReg _ _ _ _ _ _ | fastWinStoreImm _ _ _ _ _ _ =>
+    simp only [stepOpView]; split
+    · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    · refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+      injection h with h; subst h; exact ⟨by simp, rfl⟩
+  | ja _ | jcc64Imm _ _ _ _ | jcc64Reg _ _ _ _ | jcc32Imm _ _ _ _ | jcc32Reg _ _ _ _ =>
+    simp only [stepOpView]
+    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+    injection h with h; subst h; exact ⟨by simp [PackedIrState.clearWins], rfl⟩
+  | checkedWindow _ _ _ _ _ =>
+    simp only [stepOpView]
+    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩
+    injection h with h; subst h; unfold PackedIrState.setWin; split <;> exact ⟨by simp, rfl⟩
+  | nop _ =>
+    simp only [stepOpView, stepMacroFixed]; exact hmc (by simp) rfl
+  | fusedCmpBranch _ _ _ _ _ _ _ _ _ =>
+    simp only [stepOpView]
+    split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
+    injection h with _ h _; subst h; exact ⟨rfl, rfl⟩
+  | macroOp kind _ _ _ _ _ _ _ arg0 _ =>
+    simp only [stepOpView]
+    cases kind with
+    | rot64Imm | rot32Imm | zextShift64 | sextShift64 | ubfx64 | shiftAdd64 | leaImm64 =>
+      simp only [stepMacroOp, stepMacroFixed]; exact hmc hcold rfl
+    | csel64 | boolCset64 | satSub64 | uMin64 | uMax64 | u128Add | u128Sub =>
+      simp only [stepMacroOp]; exact hmc hcold rfl
+    | constUdiv64 =>
+      simp only [stepMacroOp, stepMacroFixed]
+      by_cases hz : ((arg0 >>> 1 &&& 1) == 1) = true
+      · simp only [hz, ↓reduceIte]; split
+        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+        · exact hmc hcold rfl
+      · simp only [hz, Bool.false_eq_true, ↓reduceIte]; split
+        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+        · exact hmc hcold rfl
+    | constUdiv32 =>
+      simp only [stepMacroOp, stepMacroFixed]; split
+      · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      · exact hmc hcold rfl
+    | pubkeyEqBranch =>
+      simp only [stepMacroOp]; split
+      · split
+        · exact hmc rfl rfl
+        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      · split
+        · split
+          · exact hmc rfl rfl
+          all_goals exact hmf
+        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+    | winLoadPair64 =>
+      simp only [stepMacroOp]
+      split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+      split; · exact hmf
+      refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
+      injection h with _ h _; subst h; exact ⟨hcold, rfl⟩
+    | winStorePair64 =>
+      have hcw : ∀ (ra rb : UInt8) (npc : Nat) (st' : PackedIrState) (e : Nat) (sv : Nat → VmState),
+          (stepWinStorePairCold p st ra rb npc = .cont st' → st'.coldMidBlock = false ∧ st'.vm.frames = st.vm.frames) ∧
+          (stepWinStorePairCold p st ra rb npc = .contSpan e st' sv → st'.coldMidBlock = false ∧ st'.vm.frames = st.vm.frames) := by
+        intro ra rb npc _ _ _; unfold stepWinStorePairCold
+        cases p.getSlot (st.vm.pc + 1) with
+        | fastWinStoreReg _ w _ _ _ _ =>
+          cases w with
+          | b8 =>
+            dsimp only
+            split; · exact ⟨fun h => (by cases h), fun h => (by cases h)⟩
+            split; · exact ⟨fun h => (by cases h), fun h => (by cases h)⟩
+            split; · exact ⟨fun h => (by dsimp only [stepMacroFaultAt] at h; split at h <;> (split at h <;> cases h)),
+                             fun h => (by dsimp only [stepMacroFaultAt] at h; split at h <;> (split at h <;> cases h))⟩
+            exact ⟨fun h => (by cases h), fun h => (by injection h with _ h _; subst h; exact ⟨hcold, rfl⟩)⟩
+          | _ => exact ⟨fun h => (by cases h), fun h => (by cases h)⟩
+        | _ => exact ⟨fun h => (by cases h), fun h => (by cases h)⟩
+      simp only [stepMacroOp]; split
+      · split
+        · split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
+          exact ⟨fun h => (by cases h), fun _ _ h => (by injection h with _ h _; subst h; exact ⟨hcold, rfl⟩)⟩
+        · exact ⟨(hcw _ _ _ _ 0 fun _ => st.vm).1, fun e sv => (hcw _ _ _ _ e sv).2⟩
+      · exact ⟨(hcw _ _ _ _ 0 fun _ => st.vm).1, fun e sv => (hcw _ _ _ _ e sv).2⟩
+
 #trjitt_verify_axioms zeroByteArray_get!
 #trjitt_verify_axioms readU32LE_writeU32LE_self
 #trjitt_verify_axioms readU32LE_writeU32LE_disjoint
@@ -1991,6 +2308,9 @@ theorem buildExactFlow_sound (p : PackedIrProg) (cfg : CfgSummary) :
 #trjitt_verify_axioms runFuel_obsEq_of_stepRel
 #trjitt_verify_axioms stepOpView_preserves_regsWf
 #trjitt_verify_axioms buildExactFlow_sound
+#trjitt_verify_axioms stepOpView_congr_prog
+#trjitt_verify_axioms stepOpView_hasFlowEdge
+#trjitt_verify_axioms stepOpView_nonCall_preserves_frames_and_cold
 
 end Trjitt.Ir
 

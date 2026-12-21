@@ -26,15 +26,14 @@ multi-slot IR macro and branch fusion passes (`0 sorry`, `0` custom `axiom`, `0 
 2. **Zero-Allocation Dominating Window Spec (`winSpecAt`):**
    - Tracks intra-block dominating `.checkedWindow` expectations in `O(1)` register state with
      automatic chain-preservation lemmas (`winSpecAt_straight_afterWrite`, `winSpecAt_diamond`).
-3. **Generic Greedy Non-Overlapping Rewriter (`applyCertifiedScanner_sound`, `mkVerifiedMacroPass`):**
+3. **Generic Greedy Non-Overlapping Rewriter (`applyCertifiedScanner_sound`):**
    - Proves ONCE that any certified scanner applied greedily left-to-right (overlaying `r.op2` at
      `pc` while preserving interior tail slots `pc + 1 .. pc + r.span - 1` intact) yields a
      `VerifiedPackedPass packedSemantics.runFuel`.
 4. **Universal Symbolic Execution Engine & Master Span Combinators:**
    - `SymExec` + `symExec_lockstep` discharges ALL backward liveness chaining, register agreement,
      `cost`/`oocPc` congruence, and `PureTrace` OOC/fuel-truncation lifting ONCE.
-   - Exports `mkCertPureMacro1`, `mkCertPureChain`, `mkCertPureChain2`, `mkCertPureChain3`,
-     `mkCertPureChain4`, `mkCertPureDiamond`, `mkCertPure2Out`, `mkCertFusedCmpBranch`,
+   - Exports `mkCertPureMacro1`, `mkCertPureChain`, `mkCertPureDiamond`, `mkCertPure2Out`, `mkCertFusedCmpBranch`,
      `mkCertWinLoadPair64`, `mkCertWinStorePair64`, and `mkCertPubkeyEqBranch`.
 -/
 
@@ -960,23 +959,6 @@ theorem applyCertifiedScanner_sound
         · obtain ⟨r, hget, _, htails⟩ := hinv.rewrittenOk s1.vm.pc hpc hsame
           exact r.local_sim hinv.hdr hliveAll.2.2.2 hR hcu rfl hcold hget htails
   · exact ⟨rfl, rfl, id, fun _ _ _ _ _ => OutcomeObsEq.refl _⟩
-
-/-- Package any certified scanner builder directly as a `VerifiedPackedPass packedSemantics.runFuel`. -/
-def mkVerifiedMacroPass (name : String)
-    (mkScanner : (p : PackedIrProg) → (fl : ProgFlags) → (exitMask : UInt16) → (live : ByteArray) →
-      CertifiedScanner p fl exitMask live) :
-    VerifiedPackedPass packedSemantics.runFuel where
-  name       := name
-  run        := applyCertifiedScanner mkScanner
-  entryPc_eq := fun p => (applyCertifiedScanner_sound mkScanner p).1
-  wf         := fun p => (applyCertifiedScanner_sound mkScanner p).2.2.1
-  sound      := fun p => (applyCertifiedScanner_sound mkScanner p).2.2.2
-
-theorem mkVerifiedMacroPass_numSlots_eq (name : String)
-    (mkScanner : (p : PackedIrProg) → (fl : ProgFlags) → (exitMask : UInt16) → (live : ByteArray) →
-      CertifiedScanner p fl exitMask live) (p : PackedIrProg) :
-    ((mkVerifiedMacroPass name mkScanner).run p).numSlots = p.numSlots :=
-  (applyCertifiedScanner_sound mkScanner p).2.1
 
 /-! ## 4. Universal `PureTrace`, Symbolic Execution (`SymExec`), & Pure/Diamond Master Combinators -/
 
@@ -1941,21 +1923,6 @@ private theorem symExec_widen_writeOk {p1 : PackedIrProg} {oocPc : Nat → Nat}
   | _, _ + 1, _, _, _, ⟨h1, h2, np, r', w?, cl, hst, ho, hw, hr⟩ =>
     ⟨h1, h2, np, r', w?, cl, hst, ho, fun w hww => ⟨(hw w hww).1, himp w (hw w hww).2⟩,
      symExec_widen_writeOk himp hr⟩
-
-/-- Convenience 2-slot straight-line pure chain combinator. -/
-abbrev mkCertPureChain2 {p1 fl exitMask live pc}
-    (op2 : IrOpView) (dst : Reg) (valFn : (Reg → UInt64) → UInt64) :=
-  mkCertPureChain (p1 := p1) (fl := fl) (exitMask := exitMask) (live := live) (pc := pc) op2 2 dst valFn
-
-/-- Convenience 3-slot straight-line pure chain combinator. -/
-abbrev mkCertPureChain3 {p1 fl exitMask live pc}
-    (op2 : IrOpView) (dst : Reg) (valFn : (Reg → UInt64) → UInt64) :=
-  mkCertPureChain (p1 := p1) (fl := fl) (exitMask := exitMask) (live := live) (pc := pc) op2 3 dst valFn
-
-/-- Convenience 4-slot straight-line pure chain combinator. -/
-abbrev mkCertPureChain4 {p1 fl exitMask live pc}
-    (op2 : IrOpView) (dst : Reg) (valFn : (Reg → UInt64) → UInt64) :=
-  mkCertPureChain (p1 := p1) (fl := fl) (exitMask := exitMask) (live := live) (pc := pc) op2 4 dst valFn
 
 /-- Diamond/branching single-dest macro combinator (retain every indirect rejoin). -/
 def mkCertPureDiamond {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
@@ -3876,8 +3843,6 @@ end SpecializedCombinators
 #trjitt_verify_axioms winExpect_afterWrite_le
 #trjitt_verify_axioms winSpecAt_diamond
 #trjitt_verify_axioms applyCertifiedScanner_sound
-#trjitt_verify_axioms mkVerifiedMacroPass
-#trjitt_verify_axioms mkVerifiedMacroPass_numSlots_eq
 #trjitt_verify_axioms sim_pureTrace
 #trjitt_verify_axioms sim_stepMacroFaultAt_pure
 #trjitt_verify_axioms mkCertPureMacro1

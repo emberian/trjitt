@@ -636,7 +636,7 @@ def runCompilerArenaBenchSuiteWith (optPass : VerifiedPackedPass packedSemantics
 def formatCompilerArenaTable (archLabel : String)
     (rows : Array CompilerArenaBenchRow) (st : ArenaStats) : String := Id.run do
   let mut out := s!"### `{archLabel}` Single-Source `PackedIr` + `MachPlan` Compiler & `NativeArena` Latency Table\n\n"
-  out := out ++ "| Workload | Ver | Slots | `optimizePackedFull` (µs) | `MachPlan` (µs) | `Arm64Emit` (µs / Minsn/s) | `X64Emit` (µs / Minsn/s) | Cold `install+1st` (µs) | Warm `Arena` (µs/tx) | Warm `ns/CU` | ARM64 / x64 (B) | Macros |\n"
+  out := out ++ "| Workload | Ver | Slots | `optPass` (µs) | `MachPlan` (µs) | `Arm64Emit` (µs / Minsn/s) | `X64Emit` (µs / Minsn/s) | Cold `install+1st` (µs) | Warm `Arena` (µs/tx) | Warm `ns/CU` | ARM64 / x64 (B) | Macros |\n"
   out := out ++ "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n"
   for r in rows do
     let verStr := match r.version with | .v0 => "v0" | .v1 => "v1" | .v2 => "v2" | .v3 => "v3"

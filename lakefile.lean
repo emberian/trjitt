@@ -14,7 +14,6 @@ lean_lib «Tactics» where
 lean_lib «Specs» where
 lean_lib «Arm» where
 lean_lib «ZellicX86» where
-lean_lib «waterfall» where
 lean_lib «Trjitt» where
 
 @[default_target]

@@ -518,14 +518,7 @@ theorem emitMovImm64ToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : 
 
 private theorem neg_int32_toBitVec_eq (delta : Int32) (hlo : -4096 < delta.toInt) (hhi : delta.toInt < 0) :
     (sext32To64 delta).toBitVec = -(BitVec.zeroExtend 64 (BitVec.ofNat 12 (-delta.toInt).toNat)) := by
-  apply BitVec.eq_of_toNat_eq
-  change (BitVec.ofInt 64 delta.toInt).toNat = (-(BitVec.setWidth 64 (BitVec.ofNat 12 (-delta.toInt).toNat))).toNat
-  rw [BitVec.toNat_ofInt, BitVec.toNat_neg, BitVec.toNat_setWidth, BitVec.toNat_ofNat]
-  have hm : delta.toInt % (2 ^ 64 : Nat) = delta.toInt + (2 ^ 64 : Int) := by
-    have h' : (delta.toInt + (2 ^ 64 : Int)) % (2 ^ 64 : Int) = delta.toInt + (2 ^ 64 : Int) :=
-      Int.emod_eq_of_lt (by omega) (by omega)
-    rwa [Int.add_emod_right] at h'
-  rw [hm]; omega
+  trjitt_bv_arith
 
 /-- **Single-Source Direct `Arm64StepSpec` on `emitAddImm64DeltaToBuf`:** -/
 theorem emitAddImm64DeltaToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : ByteArray)
@@ -690,44 +683,15 @@ theorem emitAlu32ImmToBuf_add_imm12_spec (zones : ZoneMap) (base : BitVec 64) (f
 
 private theorem signExtend_imm9_eq_ofInt (v : Int) (hlo : -256 ≤ v) (hhi : v ≤ 255) :
     BitVec.signExtend 64 (BitVec.ofInt 9 v) = BitVec.ofInt 64 v := by
-  apply BitVec.eq_of_toInt_eq
-  rw [BitVec.toInt_signExtend_of_le (by omega), BitVec.toInt_ofInt, BitVec.toInt_ofInt]
-  have hb9 : v.bmod (2 ^ 9) = v := by
-    rw [Int.bmod_def]
-    by_cases hnn : 0 ≤ v
-    · rw [Int.emod_eq_of_lt hnn (by omega)]; split <;> omega
-    · have hm : v % (2 ^ 9 : Nat) = v + 512 := by
-        have h1 : (v + 512) % (512 : Int) = v + 512 := Int.emod_eq_of_lt (by omega) (by omega)
-        rwa [Int.add_emod_right] at h1
-      rw [hm]; split <;> omega
-  have hb64 : v.bmod (2 ^ 64) = v := by
-    rw [Int.bmod_def]
-    by_cases hnn : 0 ≤ v
-    · rw [Int.emod_eq_of_lt hnn (by omega)]; split <;> omega
-    · have hm : v % (2 ^ 64 : Nat) = v + (2 ^ 64 : Int) := by
-        have h1 : (v + (2 ^ 64 : Int)) % (2 ^ 64 : Int) = v + (2 ^ 64 : Int) :=
-          Int.emod_eq_of_lt (by omega) (by omega)
-        rwa [Int.add_emod_right] at h1
-      rw [hm]; split <;> omega
-  rw [hb9, hb64]
+  trjitt_bv_arith
 
 private theorem sub_imm12_eq_add_ofInt (x : BitVec 64) (v : Int) (hlo : -4095 ≤ v) (hhi : v < 0) :
     x - BitVec.zeroExtend 64 (BitVec.ofNat 12 (-v).toNat) = x + BitVec.ofInt 64 v := by
-  rw [BitVec.sub_eq_add_neg]; congr 1
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_neg, BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_ofInt]
-  have hm : v % (2 ^ 64 : Nat) = v + (2 ^ 64 : Int) := by
-    have h1 : (v + (2 ^ 64 : Int)) % (2 ^ 64 : Int) = v + (2 ^ 64 : Int) :=
-      Int.emod_eq_of_lt (by omega) (by omega)
-    rwa [Int.add_emod_right] at h1
-  rw [hm]; omega
+  trjitt_bv_arith
 
 private theorem add_imm12_eq_add_ofInt (x : BitVec 64) (v : Int) (hlo : 0 ≤ v) (hhi : v ≤ 4095) :
     x + BitVec.zeroExtend 64 (BitVec.ofNat 12 v.toNat) = x + BitVec.ofInt 64 v := by
-  congr 1; apply BitVec.eq_of_toNat_eq
-  rw [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_ofInt]
-  have hm : v % (2 ^ 64 : Nat) = v := Int.emod_eq_of_lt hlo (by omega)
-  rw [hm]; omega
+  trjitt_bv_arith
 
 /-- **Single-Source Direct `Arm64StepSpec` on `emitFastFrameLoadToBuf` (Zero Bounds Checks!):** -/
 theorem emitFastFrameLoadToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : ByteArray)
@@ -1194,19 +1158,7 @@ theorem emitCuDeltaToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : B
 
 private theorem wordAddr_add_signed_bytes (base : BitVec 64) (fromW tgtW : Nat) :
     wordAddr base fromW + BitVec.ofInt 64 (4 * ((tgtW : Int) - (fromW : Int))) = wordAddr base tgtW := by
-  unfold wordAddr
-  rw [BitVec.add_assoc]; congr 1
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofInt]
-  apply Int.ofNat_inj.mp
-  have h1 : (4 * ((tgtW : Int) - (fromW : Int)) % (2 ^ 64 : Nat)).toNat =
-      4 * ((tgtW : Int) - (fromW : Int)) % (2 ^ 64 : Int) :=
-    Int.toNat_of_nonneg (Int.emod_nonneg _ (by decide))
-  simp only [Int.natCast_emod, Int.natCast_add, Int.natCast_mul]
-  rw [h1]
-  have hM : ((2 ^ 64 : Nat) : Int) = 2 ^ 64 := rfl
-  rw [hM, Int.add_emod, Int.emod_emod, Int.emod_emod, ← Int.add_emod]
-  congr 1; omega
+  trjitt_bv_arith
 
 /-- Pure-kernel signed `imm26` branch offset arithmetic (±128 MiB `B`/`BL` range). -/
 theorem wordAddr_add_imm26 (base : BitVec 64) (fromW tgtW : Nat)

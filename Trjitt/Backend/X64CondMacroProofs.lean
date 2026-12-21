@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64MacroProofs
-import Trjitt.Tactics.BvArith
+import Trjitt.Tactics.BvFlags
 
 /-!
 # Single-Source Conditional-CU & 128-Bit Zen 5 `MacroKind` Proofs (`Trjitt.Backend.X64CondMacroProofs`)

@@ -8,8 +8,6 @@ import Trjitt.Ir.PackedSem
 import Trjitt.Ir.OpMeta
 import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.PassBase
-import Trjitt.Ir.Passes
-import Trjitt.Ir.ArenaPasses
 import Trjitt.Ir.DomWindowHoist
 import Trjitt.Ir.DeadStoreAndCopyDce
 import Trjitt.Ir.MacroRules
@@ -31,7 +29,7 @@ optimization pipeline via two orthogonal verified constructions:
    - `HeaderRpoSpec.fuse (A B : HeaderRpoSpec) : HeaderRpoSpec` proves product soundness once
      and feeds `A`'s rewritten output `op1` directly into `B` in registers within a single RPO walk.
    - Generic flow/macro-protection transfer theorems (`exactFlowSound_of_headerRpo`,
-     `macroProtected_of_headerRpo`) transfer `ExactFlowSound` and `MacroProtectedSpec` across
+     `macroProtected_of_headerRpo`) transfer `ExactFlowSound` and `FusedMacroProtectedSpec` across
      any fused transducer with zero runtime cost.
 2. **4-Way Fused Active-Masked Forward Transducer (`fusedForwardSpec`):**
    - `fastCopyPropSpec` (`FastCopyTable := UInt64` — 11 × 4-bit nibbles packed in one unboxed
@@ -292,7 +290,7 @@ private theorem int32_ofInt_toInt_eq_fp (x : Int) (hlo : -2147483648 ≤ x) (hhi
     - `stepOp` computes `(rewriteOp p s op, transferOp p s op)` in one fused dispatch so chained
       transducers never recompute intermediate rewrites.
     - `rewrite_calls` & `rewrite_flow` guarantee every fused pass automatically preserves
-      `ExactFlowSound` and `MacroProtectedSpec` across the shared `(cfg, flow, mprot)`. -/
+      `ExactFlowSound` and `FusedMacroProtectedSpec` across the shared `(cfg, flow, mprot)`. -/
 structure HeaderRpoSpec where
   name          : String
   State         : Type
@@ -430,7 +428,7 @@ theorem HeaderRpoSpec.stepOp_hdr (spec : HeaderRpoSpec) {p' p : PackedIrProg}
             (B.stepOp p s.2 (A.stepOp p s.1 op0).1).2) = _
     rw [A.stepOp_eq p s.1 op0, B.stepOp_eq p s.2 (A.rewriteOp p s.1 op0)]
 
-/-! ## 2. Zero-Copy Erased-`Prop` Fused RPO Engine (`runHeaderRpoAccWith` & `mkHeaderRpoPass`) -/
+/-! ## 2. Zero-Copy Erased-`Prop` Fused RPO Engine (`runHeaderRpoAccWith` & `mkHeaderRpoPassWith`) -/
 
 /-- Zero-runtime-cost erased ghost wrapper (`Prop`-erased in LCNF -> `0` closures, `RC = 1` FBIP). -/
 private def FGhost (α : Type u) : Type u := { P : α → Prop // ∃ x : α, P = (· = x) }
@@ -459,7 +457,8 @@ private theorem FGhost.val_map {α : Type u} {β : Type v} (f : α → β) (g : 
   have hfg' : (g.map f).1 (f g.val) = (f g.val = (g.map f).val) := congrFun h2 (f g.val)
   exact (hfg'.mp hfg).symm
 
-/-- Macro-tail protection invariant matching `Passes.MacroProtectedSpec`. -/
+/-- Macro-tail protection invariant: the tail slots `q + 1` and `q + 3` of every `.macroOp` at `q`
+    are marked in `mprot`. -/
 def FusedMacroProtectedSpec (p : PackedIrProg) (mprot : BitSet) : Prop :=
   ∀ q < p.numSlots,
     (∃ kind sp ct ca r0 r1 r2 r3 a0 a1, p.getSlot q = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) →
@@ -1393,160 +1392,6 @@ private theorem decodeAtWithMode_call_rawOpcode_fp (ver : Version) (raw : ByteAr
         | (rcases hcall with ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> (repeat (first | split at hdec | cases hdec)))
     · cases hr
 
-private theorem stepOpView_hasFlowEdge_fp (p : PackedIrProg) (sys : SyscallHandler)
-    (st st' : PackedIrState) (q : Nat) (hq : st.vm.pc = q)
-    (hni : ∀ tgt, p.getSlot q ≠ .callImm tgt)
-    (hns : ∀ h, p.getSlot q ≠ .callSyscall h)
-    (hnr : ∀ r, p.getSlot q ≠ .callReg r)
-    (hne : p.getSlot q ≠ .exit) :
-    (stepOpView p sys (p.getSlot q) st false = .cont st' → HasFlowEdge p q st'.vm.pc) ∧
-    (∀ e sv, stepOpView p sys (p.getSlot q) st false = .contSpan e st' sv → HasFlowEdge p q st'.vm.pc) := by
-  subst hq
-  cases hop : p.getSlot st.vm.pc with
-  | empty => exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-  | callImm tgt => exact absurd hop (hni tgt)
-  | callSyscall h => exact absurd hop (hns h)
-  | callReg r => exact absurd hop (hnr r)
-  | exit => exact absurd hop hne
-  | alu64Imm _ _ _ | alu64Reg _ _ _ | alu32Imm _ _ _ | alu32Reg _ _ _ =>
-    simp only [stepOpView, HasFlowEdge, hop]; split
-    · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-    · refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩; injection h with h; subst h; rfl
-  | endian _ _ | lddw _ _ | frameBump _ =>
-    simp only [stepOpView, HasFlowEdge, hop]
-    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩; injection h with h; subst h; rfl
-  | checkedWindow _ _ _ _ _ =>
-    simp only [stepOpView, HasFlowEdge, hop]
-    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩; injection h with h; subst h
-    unfold PackedIrState.setWin; split <;> rfl
-  | ldx _ _ _ _ | stx _ _ _ _ | stImm _ _ _ _ | fastFrameLoad _ _ _
-  | fastFrameStoreReg _ _ _ | fastFrameStoreImm _ _ _
-  | fastWinLoad _ _ _ _ _ _ | fastWinStoreReg _ _ _ _ _ _ | fastWinStoreImm _ _ _ _ _ _ =>
-    simp only [stepOpView, HasFlowEdge, hop]; split
-    · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-    · refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩; injection h with h; subst h; rfl
-  | ja off =>
-    simp only [stepOpView, HasFlowEdge, hop]
-    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩; injection h with h; subst h; rfl
-  | jcc64Imm _ _ off _ | jcc64Reg _ _ _ off | jcc32Imm _ _ off _ | jcc32Reg _ _ _ off =>
-    simp only [stepOpView, HasFlowEdge, hop]
-    refine ⟨fun h => ?_, fun _ _ h => (by cases h)⟩; injection h with h; subst h
-    dsimp only [PackedIrState.clearWins]; split
-    · exact Or.inl rfl
-    · exact Or.inr rfl
-  | nop _ =>
-    simp only [stepOpView, stepMacroFixed, stepMacroCond, HasFlowEdge, hop]
-    refine ⟨fun h => ?_, fun _ _ h => ?_⟩
-    · split at h; · split at h <;> cases h
-      split at h; · injection h with h; subst h; rfl
-      cases h
-    · split at h; · split at h <;> cases h
-      split at h; · cases h
-      injection h with _ h _; subst h; rfl
-  | fusedCmpBranch _ _ _ _ _ _ brOff _ _ =>
-    simp only [stepOpView, HasFlowEdge, hop, IrOpView.slotSpan]
-    split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-    split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-    refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
-    injection h with _ h _; subst h; dsimp only [PackedIrState.clearWins]
-    split <;> split
-    · exact Or.inl rfl
-    · exact Or.inr rfl
-    · exact Or.inl rfl
-    · exact Or.inr rfl
-  | macroOp kind span _ _ _ _ _ _ arg0 arg1 =>
-    have hmc : ∀ {cost : Nat} {oocPc : Nat → Nat} {nextSt : PackedIrState},
-        (stepMacroCond st cost oocPc nextSt = .cont st' → st'.vm.pc = nextSt.vm.pc) ∧
-        (∀ e sv, stepMacroCond st cost oocPc nextSt = .contSpan e st' sv → st'.vm.pc = nextSt.vm.pc) := by
-      intro cost oocPc nextSt
-      refine ⟨fun h => ?_, fun _ _ h => ?_⟩
-      · unfold stepMacroCond at h; dsimp only at h; split at h; · split at h <;> cases h
-        split at h; · injection h with h; subst h; rfl
-        cases h
-      · unfold stepMacroCond at h; dsimp only at h; split at h; · split at h <;> cases h
-        split at h; · cases h
-        injection h with _ h _; subst h; rfl
-    have hmf : ∀ {slotIdx : Nat} {code : ExitCode} {fvm : VmState} {memAt : Nat → GuestMem} {P : Prop},
-        (stepMacroFaultAt st slotIdx code fvm memAt = .cont st' → P) ∧
-        (∀ e sv, stepMacroFaultAt st slotIdx code fvm memAt = .contSpan e st' sv → P) := by
-      intro _ _ _ _ _; refine ⟨fun h => ?_, fun _ _ h => ?_⟩
-      · dsimp only [stepMacroFaultAt] at h; split at h <;> (split at h <;> cases h)
-      · dsimp only [stepMacroFaultAt] at h; split at h <;> (split at h <;> cases h)
-    simp only [stepOpView, stepMacroOp, HasFlowEdge, hop, IrOpView.slotSpan]
-    cases kind with
-    | rot64Imm | rot32Imm | zextShift64 | sextShift64 | ubfx64 | shiftAdd64 | leaImm64 =>
-      dsimp only [stepMacroFixed]; exact hmc
-    | csel64 | boolCset64 | satSub64 | uMin64 | uMax64 | u128Add | u128Sub =>
-      dsimp only; exact hmc
-    | constUdiv64 =>
-      dsimp only [stepMacroFixed]
-      by_cases hz : ((arg0 >>> 1 &&& 1) == 1) = true
-      · simp only [hz, ↓reduceIte]; split
-        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-        · exact hmc
-      · simp only [hz, Bool.false_eq_true, ↓reduceIte]; split
-        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-        · exact hmc
-    | constUdiv32 =>
-      dsimp only [stepMacroFixed]; split
-      · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-      · exact hmc
-    | pubkeyEqBranch =>
-      dsimp only
-      let stride : Nat := if span == 0 then 1 else span.toNat
-      have hdest : ∀ (taken : Bool),
-          (if taken then ((st.vm.pc : Int) + (stride : Int) +
-              (Int16.ofUInt16 arg1.toUInt16).toInt).toNat
-           else st.vm.pc + stride) =
-            ((st.vm.pc : Int) + (stride : Int) +
-              (Int16.ofUInt16 arg1.toUInt16).toInt).toNat ∨
-          (if taken then ((st.vm.pc : Int) + (stride : Int) +
-              (Int16.ofUInt16 arg1.toUInt16).toInt).toNat
-           else st.vm.pc + stride) =
-            st.vm.pc + stride := fun taken => by cases taken <;> simp
-      split
-      · split
-        · refine ⟨fun h => ?_, fun _ _ h => ?_⟩
-          · rw [hmc.1 h]; exact hdest _
-          · rw [hmc.2 _ _ h]; exact hdest _
-        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-      · split
-        · split
-          · refine ⟨fun h => ?_, fun _ _ h => ?_⟩
-            · rw [hmc.1 h]; exact hdest _
-            · rw [hmc.2 _ _ h]; exact hdest _
-          all_goals exact hmf
-        · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-    | winLoadPair64 =>
-      dsimp only
-      split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-      split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-      split; · exact hmf
-      refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩; injection h with _ h _; subst h; rfl
-    | winStorePair64 =>
-      dsimp only
-      have hcold : ∀ {r1 r2 : UInt8} {nextPc : Nat},
-          (stepWinStorePairCold p st r1 r2 nextPc = .cont st' → st'.vm.pc = nextPc) ∧
-          (∀ e sv, stepWinStorePairCold p st r1 r2 nextPc = .contSpan e st' sv → st'.vm.pc = nextPc) := by
-        intro r1 r2 nextPc; unfold stepWinStorePairCold
-        cases p.getSlot (st.vm.pc + 1) with
-        | fastWinStoreReg _ w _ _ _ _ =>
-          cases w with
-          | b8 =>
-            dsimp only
-            split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-            split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-            split; · exact hmf
-            refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩; injection h with _ h _; subst h; rfl
-          | _ => exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-        | _ => exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-      split
-      · split
-        · split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
-          refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩; injection h with _ h _; subst h; rfl
-        · exact hcold
-      · exact hcold
-
 private theorem stepOpView_ofInsn_cold_step_fp (p : PackedIrProg) (sys : SyscallHandler)
     (hsys : SyscallPcWf sys) (insn : Insn) {st st' : PackedIrState} (hwf : RegsWf st.vm) :
     (stepOpView p sys (IrOpView.ofInsn insn) st true = .cont st' →
@@ -1984,7 +1829,7 @@ private theorem headerRpoAcc_sound (spec : HeaderRpoSpec) (p : PackedIrProg) (cf
             | cont st' =>
               have hfc := stepOpView_nonCall_frames_cold_fp p sys (p.getSlot st.vm.pc)
                 (st := st0) (st' := st') rfl hnoCall.1 hnoCall.2.1 hnoCall.2.2.1 hnoCall.2.2.2
-              have hedgeAll := stepOpView_hasFlowEdge_fp p sys st0 st' st.vm.pc rfl
+              have hedgeAll := stepOpView_hasFlowEdge p sys st0 st' st.vm.pc rfl
                 hnoCall.1 hnoCall.2.1 hnoCall.2.2.1 hnoCall.2.2.2
               obtain ⟨hcF', hfrEq⟩ := hfc.1 (by rw [hop]; exact hres)
               refine ⟨rfl, (hregStep st').1 (by rw [hop]; exact hres), fun _ hlt' => ?_, fun h => (by rw [hcF'] at h; cases h), fun i hi hretLt => ?_⟩
@@ -1995,7 +1840,7 @@ private theorem headerRpoAcc_sound (spec : HeaderRpoSpec) (p : PackedIrProg) (cf
             | contSpan e st' sv =>
               have hfc := stepOpView_nonCall_frames_cold_fp p sys (p.getSlot st.vm.pc)
                 (st := st0) (st' := st') rfl hnoCall.1 hnoCall.2.1 hnoCall.2.2.1 hnoCall.2.2.2
-              have hedgeAll := stepOpView_hasFlowEdge_fp p sys st0 st' st.vm.pc rfl
+              have hedgeAll := stepOpView_hasFlowEdge p sys st0 st' st.vm.pc rfl
                 hnoCall.1 hnoCall.2.1 hnoCall.2.2.1 hnoCall.2.2.2
               obtain ⟨hcF', hfrEq⟩ := hfc.2 e sv (by rw [hop]; exact hres)
               refine ⟨rfl, ⟨rfl, (hregStep st').2 e sv (by rw [hop]; exact hres), fun _ hlt' => ?_, fun h => (by rw [hcF'] at h; cases h), fun i hi hretLt => ?_⟩, fun _ => rfl⟩
@@ -4782,7 +4627,7 @@ def fastRedStoreElimSpec : HeaderRpoSpec where
   stepOp        := fun p t op => (fastRedStoreRewriteOp p t op, fastRedStoreTransferOp p t op)
   stepOp_eq     := fun _ _ _ => rfl
 
-/-! ### 3.6 4-Way Fused Product (`fusedForwardSpec`), Fast Single-Pass CFG/MacroProt Builders, & `mkHeaderRpoPass` -/
+/-! ### 3.6 4-Way Fused Product (`fusedForwardSpec`), Fast Single-Pass CFG/MacroProt Builders, & `mkHeaderRpoPassWith` -/
 
 private abbrev ForwardState := FastCopyTable × FastOriginTable × FastSlotTable × FastSlotTable
 
@@ -5336,7 +5181,7 @@ private theorem runHeaderRpoPass_hdr (spec : HeaderRpoSpec)
   · exact (runHeaderRpoAccWith spec walk hw p _ _ _ _ _ _ _ _).inv.hdr
   · exact ProgHeaderEq.refl p
 
-/-- **Universal Verified Compiler for `HeaderRpoSpec` (`mkHeaderRpoPass`):**
+/-- **Universal Verified Compiler for `HeaderRpoSpec` (`mkHeaderRpoPassWith`):**
     Compiles any single or fused `HeaderRpoSpec` transducer into a zero-validator
     `VerifiedPackedPass packedSemantics.runFuel`. -/
 @[inline] private def mkHeaderRpoPassWith (spec : HeaderRpoSpec)
@@ -5352,13 +5197,6 @@ private theorem runHeaderRpoPass_hdr (spec : HeaderRpoSpec)
         (buildExactFlow_sound p (buildFusedCfg p)) (buildFusedMacroProt p) (buildFusedMacroProt_spec p)
         h.1 (runHeaderRpoAccWith spec walk hw p _ _ _ _ _ _ _ _) sys hsys fuel vm hentry
     · exact OutcomeObsEq.refl _
-
-def mkHeaderRpoPass (spec : HeaderRpoSpec) : VerifiedPackedPass packedSemantics.runFuel :=
-  mkHeaderRpoPassWith spec (walkFusedRpoBlockLoop spec) rfl
-
-theorem mkHeaderRpoPass_numSlots_eq (spec : HeaderRpoSpec) (p : PackedIrProg) :
-    ((mkHeaderRpoPass spec).run p).numSlots = p.numSlots :=
-  (runHeaderRpoPass_hdr spec (walkFusedRpoBlockLoop spec) rfl p).numSlots_eq
 
 /-- **Standalone 4-Way Fused Forward Pass (`fusedForwardPass`):**
     Runs `copyProp ⊗ affineOrigins ⊗ spillForward ⊗ redStoreElim` in ONE single RPO walk. -/
@@ -6376,8 +6214,6 @@ end NonVacuityWitnesses
 #trjitt_verify_axioms fastSpillForwardSpec
 #trjitt_verify_axioms fastRedStoreElimSpec
 #trjitt_verify_axioms fusedForwardSpec
-#trjitt_verify_axioms mkHeaderRpoPass
-#trjitt_verify_axioms mkHeaderRpoPass_numSlots_eq
 #trjitt_verify_axioms fusedForwardPass
 #trjitt_verify_axioms fusedForwardPass_numSlots_eq
 #trjitt_verify_axioms optimizePackedFused

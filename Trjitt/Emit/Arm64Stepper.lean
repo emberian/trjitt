@@ -200,17 +200,7 @@ theorem arm64NativeStepper : Arm64NativeStepper stepi_arm64 :=
 /-- Zero-extended 12-bit immediate equals `BitVec.ofInt 64 (n : Int)` for `n < 4096`. -/
 theorem zeroExtend_ofNat12_eq_ofInt (n : Nat) (hn : n < 4096) :
     BitVec.zeroExtend 64 (BitVec.ofNat 12 n) = BitVec.ofInt 64 (n : Int) := by
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_ofNat,
-    BitVec.toNat_ofInt]
-  have h1 : n % 4096 = n := Nat.mod_eq_of_lt (by omega)
-  rw [h1]
-  have h2 : ((n : Int) % (2 ^ 64 : Nat)).toNat = n := by
-    have : (n : Int) % (2 ^ 64 : Nat) = (n : Int) := Int.emod_eq_of_lt (by omega) (by
-      exact_mod_cast (by omega : (n : Int) < (2 ^ 64 : Nat)))
-    rw [this]; rfl
-  rw [h2]
-  exact Nat.mod_eq_of_lt (by omega)
+  trjitt_bv_arith
 
 theorem r_err_write_pstate (ps : PState) (s : ArmState) :
     r .ERR (write_pstate ps s) = r .ERR s := by
@@ -373,9 +363,7 @@ theorem GprPcFrame.fetch {s s' : ArmState} {pc pc' : BitVec 64} {w : BitVec 32}
 /-- `UInt64.toUInt32` corresponds to 32-bit truncation of the underlying `BitVec 64`. -/
 theorem uint64_toUInt32_toBitVec (a : UInt64) :
     a.toUInt32.toBitVec = BitVec.setWidth 32 a.toBitVec := by
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_setWidth]
-  exact UInt64.toNat_toUInt32 a
+  trjitt_bv_arith
 
 /-- `Int32.ofUInt32` signed value equals the 32-bit signed interpretation of the truncated `BitVec`. -/
 theorem int32_ofUInt32_toInt (a : UInt64) :

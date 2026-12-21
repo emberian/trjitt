@@ -57,17 +57,7 @@ theorem rel32_target_exact (rip : Addr) (fromEnd targetOff : Nat)
 
 /-- Signed `x ≤ 0` on `BitVec 64` coincides with `ZF ∨ SF` after `TEST x, x`. -/
 theorem bitvec_le_zero_iff (x : BitVec 64) : ((x == 0) || x.msb) = decide (x.toInt ≤ 0) := by
-  rw [BitVec.msb_eq_toInt]
-  by_cases h0 : x = 0
-  · subst h0; simp
-  · have hne : (x == 0) = false := beq_eq_false_iff_ne.mpr h0
-    rw [hne, Bool.false_or]
-    by_cases hlt : x.toInt < 0
-    · simp [hlt, show x.toInt ≤ 0 by omega]
-    · simp [hlt, show ¬ (x.toInt ≤ 0) by
-        intro hle
-        have : x.toInt = 0 := by omega
-        exact h0 (BitVec.eq_of_toInt_eq (by simpa using this))]
+  trjitt_bv_arith
 
 /-- Pure-kernel flag-to-`evalJcc64` bridge for all 10 `CMP`-based `JmpCond`s. -/
 theorem rflags_cond_eq_evalJcc64 (c : JmpCond) (hns : c ≠ .set) (a b : UInt64) (f : Rflags) :

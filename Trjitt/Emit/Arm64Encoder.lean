@@ -3,6 +3,7 @@ import Trjitt.AxiomGate
 import Trjitt.FastBitVec
 import Trjitt.CostedIsa
 import Trjitt.Tactics.LnsymSim
+import Trjitt.Tactics.BvArith
 
 /-!
 # Certified 32-Bit ARMv8-A Word Encoder & `CostedIsa` Bridge (`Trjitt.Emit.Arm64Encoder`)
@@ -602,16 +603,8 @@ theorem decode_encodeUbfm32 (rd rn : BitVec 5) (immr imms : BitVec 5) :
       some (.DPI (.Bitfield
         { sf := 0#1, opc := 0b10#2, N := 0#1, immr := immr.setWidth 6, imms := imms.setWidth 6, Rn := rn, Rd := rd })) := by
   unfold encodeUbfm32
-  have h1 : (immr.setWidth 32 <<< 16).extractLsb' 16 6 = immr.setWidth 6 := by
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth,
-               hi, show i < 32 by omega, show 16 + i < 32 by omega, show ¬ (16 + i < 16) by omega,
-               show 16 + i - 16 = i by omega, decide_true, decide_false, Bool.not_false, Bool.true_and]
-  have h2 : (imms.setWidth 32 <<< 10).extractLsb' 10 6 = imms.setWidth 6 := by
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth,
-               hi, show i < 32 by omega, show 10 + i < 32 by omega, show ¬ (10 + i < 10) by omega,
-               show 10 + i - 10 = i by omega, decide_true, decide_false, Bool.not_false, Bool.true_and]
+  have h1 : (immr.setWidth 32 <<< 16).extractLsb' 16 6 = immr.setWidth 6 := by trjitt_bv_arith
+  have h2 : (imms.setWidth 32 <<< 10).extractLsb' 10 6 = imms.setWidth 6 := by trjitt_bv_arith
   simp only [decode_raw_inst, decode_data_proc_imm,
     Trjitt.Tactics.bv_extractLsb'_or, trjittLnsymExtractSimproc, h1, h2,
     BitVec.zero_or, BitVec.or_zero, trjittBvBeqConstSimproc,
@@ -623,16 +616,8 @@ theorem decode_encodeSbfm32 (rd rn : BitVec 5) (immr imms : BitVec 5) :
       some (.DPI (.Bitfield
         { sf := 0#1, opc := 0b00#2, N := 0#1, immr := immr.setWidth 6, imms := imms.setWidth 6, Rn := rn, Rd := rd })) := by
   unfold encodeSbfm32
-  have h1 : (immr.setWidth 32 <<< 16).extractLsb' 16 6 = immr.setWidth 6 := by
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth,
-               hi, show i < 32 by omega, show 16 + i < 32 by omega, show ¬ (16 + i < 16) by omega,
-               show 16 + i - 16 = i by omega, decide_true, decide_false, Bool.not_false, Bool.true_and]
-  have h2 : (imms.setWidth 32 <<< 10).extractLsb' 10 6 = imms.setWidth 6 := by
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth,
-               hi, show i < 32 by omega, show 10 + i < 32 by omega, show ¬ (10 + i < 10) by omega,
-               show 10 + i - 10 = i by omega, decide_true, decide_false, Bool.not_false, Bool.true_and]
+  have h1 : (immr.setWidth 32 <<< 16).extractLsb' 16 6 = immr.setWidth 6 := by trjitt_bv_arith
+  have h2 : (imms.setWidth 32 <<< 10).extractLsb' 10 6 = imms.setWidth 6 := by trjitt_bv_arith
   simp only [decode_raw_inst, decode_data_proc_imm,
     Trjitt.Tactics.bv_extractLsb'_or, trjittLnsymExtractSimproc, h1, h2,
     BitVec.zero_or, BitVec.or_zero, trjittBvBeqConstSimproc,

@@ -9,7 +9,6 @@ import Trjitt.Ir.PackedCodec
 import Trjitt.Ir.PackedSem
 import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.FastFrontend
-import Trjitt.Ir.Passes
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.ReachProofs
 import Trjitt.Backend.VerifiedTarget

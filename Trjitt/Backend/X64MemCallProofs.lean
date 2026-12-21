@@ -257,23 +257,12 @@ theorem x86_guestMemMapped_writeHostSp (arena : NativeArena) (m : Sbpf.GuestMem)
 /-- Exact 64-bit sign-extension of a non-negative `Int32.ofInt n` (`n < 2^31`). -/
 theorem int32_ofNat_lt31_sext64 (n : Nat) (hn : n < 2 ^ 31) :
     (Int32.ofInt n).toBitVec.signExtend 64 = BitVec.ofNat 64 n := by
-  have h32 : (Int32.ofInt n).toBitVec.toInt = (n : Int) := by
-    change (BitVec.ofInt 32 (n : Int)).toInt = (n : Int)
-    rw [BitVec.toInt_ofInt]
-    exact Int.bmod_eq_of_le (by omega) (by omega)
-  rw [← BitVec.ofInt_toInt (x := (Int32.ofInt n).toBitVec.signExtend 64),
-      BitVec.toInt_signExtend_of_le (by omega), h32, BitVec.ofInt_natCast]
+  trjitt_bv_arith
 
 /-- Exact 64-bit sign-extension of `Int32.ofInt d + Int32.ofInt k` (`d + k < 2^31`). -/
 theorem int32_ofNat_add_sext64 (d k : Nat) (hdk : d + k < 2 ^ 31) :
     (Int32.ofInt d + Int32.ofInt k).toBitVec.signExtend 64 = BitVec.ofNat 64 (d + k) := by
-  have hbv : (Int32.ofInt d + Int32.ofInt k : Int32).toBitVec = (Int32.ofInt (d + k : Nat)).toBitVec := by
-    rw [Int32.toBitVec_add]
-    change BitVec.ofInt 32 (d : Int) + BitVec.ofInt 32 (k : Int) = BitVec.ofInt 32 ((d + k : Nat) : Int)
-    have hcast : (d : Int) + (k : Int) = ((d + k : Nat) : Int) := by omega
-    rw [← BitVec.ofInt_add, hcast]
-  rw [hbv]
-  exact int32_ofNat_lt31_sext64 (d + k) hdk
+  trjitt_bv_arith
 
 /-- Exact 64-bit sign-extension of `Int32.ofInt off.toInt` for any `off : Int16`. -/
 theorem int32_ofInt16_sext64 (off : Int16) :

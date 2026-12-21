@@ -271,35 +271,11 @@ theorem int32_ofInt_toInt_exact (x : Int) (hlo : -2147483648 ≤ x) (hhi : x ≤
 
 theorem bv19_ofInt_toInt_exact (x : Int) (hlo : -262144 ≤ x) (hhi : x ≤ 262143) :
     (BitVec.ofInt 19 x).toInt = x := by
-  rw [BitVec.toInt_ofInt, Int.bmod_def]
-  have hdiv : ((2 ^ 19 : Nat) + 1 : Int) / 2 = 262144 := by decide
-  rw [hdiv]
-  by_cases hnn : 0 ≤ x
-  · rw [Int.emod_eq_of_lt hnn (by omega), ite_eq_left (by omega)]
-  · have hm : x % (2 ^ 19 : Nat) = x + (2 ^ 19 : Nat) := by
-      have h1 : (x + (2 ^ 19 : Nat)) % (2 ^ 19 : Nat) = x + (2 ^ 19 : Nat) :=
-        Int.emod_eq_of_lt (by omega) (by omega)
-      have h2 : (x + (2 ^ 19 : Nat)) % (2 ^ 19 : Nat) = x % (2 ^ 19 : Nat) :=
-        Int.add_emod_right _ _
-      omega
-    rw [hm, ite_eq_right (by omega)]
-    omega
+  trjitt_bv_arith
 
 theorem bv26_ofInt_toInt_exact (x : Int) (hlo : -33554432 ≤ x) (hhi : x ≤ 33554431) :
     (BitVec.ofInt 26 x).toInt = x := by
-  rw [BitVec.toInt_ofInt, Int.bmod_def]
-  have hdiv : ((2 ^ 26 : Nat) + 1 : Int) / 2 = 33554432 := by decide
-  rw [hdiv]
-  by_cases hnn : 0 ≤ x
-  · rw [Int.emod_eq_of_lt hnn (by omega), ite_eq_left (by omega)]
-  · have hm : x % (2 ^ 26 : Nat) = x + (2 ^ 26 : Nat) := by
-      have h1 : (x + (2 ^ 26 : Nat)) % (2 ^ 26 : Nat) = x + (2 ^ 26 : Nat) :=
-        Int.emod_eq_of_lt (by omega) (by omega)
-      have h2 : (x + (2 ^ 26 : Nat)) % (2 ^ 26 : Nat) = x % (2 ^ 26 : Nat) :=
-        Int.add_emod_right _ _
-      omega
-    rw [hm, ite_eq_right (by omega)]
-    omega
+  trjitt_bv_arith
 
 private theorem byteToU8_ofNat_u8 (b : UInt8) :
     byteToU8 (BitVec.ofNat 8 b.toNat) = b := by

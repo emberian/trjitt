@@ -11,11 +11,11 @@ open X64IsaLemmas X64Emit X64CodeBuf X64EmitOps
 /-- Classify opcodes by decoding an exemplar for each version. The common
     exemplar uses width 16 so both endian opcodes decode when enabled.
     The resulting four tables are closed terms, shared by all scans. -/
-private inductive Check where
+inductive Check where
   | invalid | call | callx | divisor | endian | plain | store | jump | wide | shift32 | shift64 | exit
   deriving BEq
 
-@[noinline] private def straightClasses (ver : Version) : ByteArray := Id.run do
+@[noinline] def straightClasses (ver : Version) : ByteArray := Id.run do
   let mut classes := ByteArray.emptyWithCapacity 256
   for op in [:256] do
     let probe := ByteArray.mk #[op.toUInt8, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -41,16 +41,16 @@ private inductive Check where
 
 -- A match with four identical applications is optimized into a dynamic
 -- call, rebuilding the table for each ELF. Keep a single shared array.
-private def tables : Array ByteArray :=
+def tables : Array ByteArray :=
   #[straightClasses .v0, straightClasses .v1, straightClasses .v2, straightClasses .v3]
 
-private def classes (ver : Version) := tables[ver.ctorIdx]!
+def classes (ver : Version) := tables[ver.ctorIdx]!
 
 /-- Run the same decoder and static checks without materializing IR slots.
     In a successfully decoded stream the only zero opcode is the second
     half of LDDW. This lets us check forward edges in one pass. On any
     failure the caller uses the full verifier for canonical error order. -/
-private def scan (ver : Version) (text tags : ByteArray) (n : Nat) :
+def scan (ver : Version) (text tags : ByteArray) (n : Nat) :
     Nat → Nat → BitSet → Option BitSet
   | 0, _, bs => some bs
   | fuel+1, pc, bs =>

@@ -173,17 +173,7 @@ theorem w_mem_eq (fld : StateField) (v : state_value fld) (s : ArmState) :
 
 theorem shiftAmount32_toNat (v : BitVec 32) :
     (BitVec.ofInt 6 (v.toInt % (32 : Nat))).toNat = v.toNat % 32 := by
-  rw [BitVec.toNat_ofInt]
-  have htoInt : v.toInt % (32 : Int) = ((v.toNat % 32 : Nat) : Int) := by
-    rw [BitVec.toInt_eq_toNat_cond]
-    split
-    · omega
-    · have h232 : ((2 ^ 32 : Nat) : Int) = 32 * (2 ^ 27 : Int) := by decide
-      omega
-  have hlt : v.toNat % 32 < 32 := Nat.mod_lt _ (by decide)
-  change ((v.toInt % (32 : Int)) % (2 ^ 6 : Int)).toNat = v.toNat % 32
-  rw [htoInt]
-  omega
+  trjitt_bv_arith
 
 private theorem shiftAmount32_toNat_ds (v : BitVec 32) :
     (BitVec.ofInt 6 (v.toInt % ((32 <<< (0#1).toNat : Nat) : Int))).toNat = v.toNat % 32 :=
@@ -941,11 +931,7 @@ private theorem partInstall_4chunks_eq (imm : UInt64) :
 private theorem bv_addr_add_mul4 (base : BitVec 64) (a b : Nat) :
     base + BitVec.ofNat 64 (4 * a) + BitVec.ofNat 64 (4 * b) =
     base + BitVec.ofNat 64 (4 * (a + b)) := by
-  rw [BitVec.add_assoc]
-  congr 1
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
-  rw [Nat.mul_add, ← Nat.add_mod]
+  trjitt_bv_arith
 
 private theorem movk_opt_step (rd : BitVec 5) (h : BitVec 16) (hw : BitVec 2)
     (s : ArmState) (base : BitVec 64)
@@ -1176,9 +1162,7 @@ private theorem int64_ofUInt64_ofBitVec_toInt (x : BitVec 64) :
 
 private theorem uint64_ofNat_mod64_toNat (n : Nat) (hn : n < 64) :
     ((UInt64.ofNat n).toBitVec % (64 : BitVec 64)).toNat = n := by
-  rw [BitVec.toNat_umod]
-  change (n % 2 ^ 64) % 64 = n
-  omega
+  trjitt_bv_arith
 
 private theorem pow2_mask_uint64_toBitVec (width : Nat) (_hw1 : 1 ≤ width) (hw2 : width < 64) :
     (((1 : UInt64) <<< UInt64.ofNat width) - 1).toBitVec = BitVec.ofNat 64 (2 ^ width - 1) := by
@@ -1579,53 +1563,7 @@ theorem stepi_superShiftAdd64_sound (s : ArmState) (addr : BitVec 64)
 theorem signExtend_imm7_lsl3_eq_ofInt (off : Int)
     (hlo : -512 ≤ off) (hhi : off ≤ 504) (halign : off % 8 = 0) :
     (BitVec.signExtend 64 (BitVec.ofInt 7 (off / 8)) <<< 3) = BitVec.ofInt 64 off := by
-  let q : Int := off / 8
-  have hq_eq : off = q * 8 := by omega
-  have hq_lo : -64 ≤ q := by omega
-  have hq_hi : q < 64 := by omega
-  have hsext : BitVec.signExtend 64 (BitVec.ofInt 7 q) = BitVec.ofInt 64 q := by
-    apply BitVec.eq_of_toInt_eq
-    rw [BitVec.toInt_signExtend, Nat.min_eq_right (by omega), BitVec.toInt_ofInt, BitVec.toInt_ofInt]
-    have h7 : q.bmod (2 ^ 7) = q := by
-      rw [Int.bmod_def]
-      by_cases hnonneg : 0 ≤ q
-      · rw [Int.emod_eq_of_lt hnonneg (by omega)]; split <;> omega
-      · have hm : q % (2 ^ 7 : Nat) = q + 128 := by
-          have h1 : (q + 128) % (128 : Int) = q + 128 := Int.emod_eq_of_lt (by omega) (by omega)
-          rwa [Int.add_emod_right] at h1
-        rw [hm]; split <;> omega
-    have h64 : q.bmod (2 ^ 64) = q := by
-      rw [Int.bmod_def]
-      by_cases hnonneg : 0 ≤ q
-      · rw [Int.emod_eq_of_lt hnonneg (by omega)]; split <;> omega
-      · have hm : q % (2 ^ 64 : Nat) = q + (2 ^ 64 : Int) := by
-          have h1 : (q + (2 ^ 64 : Int)) % (2 ^ 64 : Int) = q + (2 ^ 64 : Int) :=
-            Int.emod_eq_of_lt (by omega) (by omega)
-          rwa [Int.add_emod_right] at h1
-        rw [hm]; split <;> omega
-    simp only [h7, h64]
-  change (BitVec.signExtend 64 (BitVec.ofInt 7 q) <<< 3) = BitVec.ofInt 64 off
-  rw [hsext]
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofInt, BitVec.toNat_ofInt, Nat.shiftLeft_eq]
-  by_cases hnonneg : 0 ≤ q
-  · have hm1 : q % (2 ^ 64 : Nat) = q := Int.emod_eq_of_lt hnonneg (by omega)
-    have hm2 : off % (2 ^ 64 : Nat) = off := Int.emod_eq_of_lt (by omega) (by omega)
-    rw [hm1, hm2]
-    have hmul : q.toNat * 2 ^ 3 = off.toNat := by omega
-    rw [hmul, Nat.mod_eq_of_lt (by omega)]
-  · have hm1 : q % (2 ^ 64 : Nat) = q + (2 ^ 64 : Int) := by
-      have h1 : (q + (2 ^ 64 : Int)) % (2 ^ 64 : Int) = q + (2 ^ 64 : Int) :=
-        Int.emod_eq_of_lt (by omega) (by omega)
-      rwa [Int.add_emod_right] at h1
-    have hm2 : off % (2 ^ 64 : Nat) = off + (2 ^ 64 : Int) := by
-      have h1 : (off + (2 ^ 64 : Int)) % (2 ^ 64 : Int) = off + (2 ^ 64 : Int) :=
-        Int.emod_eq_of_lt (by omega) (by omega)
-      rwa [Int.add_emod_right] at h1
-    rw [hm1, hm2]
-    have hrew : (q + (2 ^ 64 : Int)).toNat * 2 ^ 3 = 2 ^ 64 * 7 + (off + (2 ^ 64 : Int)).toNat := by
-      omega
-    rw [hrew, Nat.mul_add_mod, Nat.mod_eq_of_lt (by omega)]
+  trjitt_bv_arith
 
 
 end Trjitt.Backend.Arm64IsaLemmas

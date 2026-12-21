@@ -4,6 +4,7 @@ import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.Tactics.Core
+import Trjitt.Tactics.BvArith
 import Trjitt.Tactics.ZellicX86Sim
 
 /-!
@@ -47,21 +48,15 @@ theorem zext32_toBitVec (x : UInt64) :
   change (x &&& 0xFFFFFFFF).toNat = x.toNat % 2 ^ 32
   rw [UInt64.toNat_and, hmask, Nat.and_two_pow_sub_one_eq_mod]
 
+attribute [trjitt_bv_unfold] sext32To64_toBitVec zext32_toBitVec
+
 theorem uint32_toUInt64_toBitVec (x : UInt32) :
     x.toUInt64.toBitVec = x.toBitVec.setWidth 64 := by
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_setWidth]
-  change x.toUInt64.toNat = x.toBitVec.toNat % 2 ^ 64
-  rw [UInt32.toNat_toUInt64]
-  exact (Nat.mod_eq_of_lt (Nat.lt_trans x.toBitVec.isLt (by omega))).symm
+  trjitt_bv_arith
 
 theorem uint64_toUInt32_toBitVec (x : UInt64) :
     x.toUInt32.toBitVec = x.toBitVec.setWidth 32 := by
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_setWidth]
-  change x.toUInt32.toNat = x.toBitVec.toNat % 2 ^ 32
-  rw [UInt64.toNat_toUInt32]
-  rfl
+  trjitt_bv_arith
 
 theorem sext32_ofUInt32_toBitVec (x : UInt32) :
     (sext32To64 (Int32.ofUInt32 x)).toBitVec = x.toBitVec.signExtend 64 := by
@@ -69,96 +64,41 @@ theorem sext32_ofUInt32_toBitVec (x : UInt32) :
 
 theorem uint64_and63_eq_cl_mod64 (b : UInt64) :
     (b &&& 63).toNat = ((b.toBitVec.setWidth 8).toNat % 64) := by
-  have h63 : (63 : UInt64).toNat = 2 ^ 6 - 1 := by decide
-  rw [UInt64.toNat_and, h63, Nat.and_two_pow_sub_one_eq_mod, BitVec.toNat_setWidth]
-  change b.toNat % 64 = (b.toNat % 256) % 64
-  have hdvd : 64 ∣ 256 := by decide
-  rw [Nat.mod_mod_of_dvd _ hdvd]
+  trjitt_bv_arith
 
 theorem uint64_and31_eq_cl_mod32 (b : UInt64) :
     (b &&& 31).toNat = ((b.toBitVec.setWidth 8).toNat % 32) := by
-  have h31 : (31 : UInt64).toNat = 2 ^ 5 - 1 := by decide
-  rw [UInt64.toNat_and, h31, Nat.and_two_pow_sub_one_eq_mod, BitVec.toNat_setWidth]
-  change b.toNat % 32 = (b.toNat % 256) % 32
-  have hdvd : 32 ∣ 256 := by decide
-  rw [Nat.mod_mod_of_dvd _ hdvd]
+  trjitt_bv_arith
 
 theorem uint32_and31_eq_cl_mod32 (b : UInt64) :
     (b.toUInt32 &&& 31).toNat = ((b.toBitVec.setWidth 8).toNat % 32) := by
-  have h31 : (31 : UInt32).toNat = 2 ^ 5 - 1 := by decide
-  rw [UInt32.toNat_and, h31, Nat.and_two_pow_sub_one_eq_mod, UInt64.toNat_toUInt32, BitVec.toNat_setWidth]
-  change (b.toNat % 2 ^ 32) % 32 = (b.toNat % 2 ^ 8) % 32
-  have h1 : 32 ∣ 2 ^ 32 := by decide
-  have h2 : 32 ∣ 2 ^ 8 := by decide
-  rw [Nat.mod_mod_of_dvd _ h1, Nat.mod_mod_of_dvd _ h2]
+  trjitt_bv_arith
 
 theorem sext32_and63_eq_u8_mod64 (imm : Int32) :
     ((sext32To64 imm) &&& 63).toNat = imm.toUInt32.toUInt8.toNat % 64 := by
-  rw [uint64_and63_eq_cl_mod64, sext32To64_toBitVec]
-  have h8 : (imm.toBitVec.signExtend 64).setWidth 8 = imm.toBitVec.setWidth 8 := by
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp [BitVec.getLsbD_setWidth, BitVec.getElem_signExtend, hi, show i < 32 by omega, show i < 64 by omega]
-  rw [h8]
-  have hu8 : imm.toUInt32.toUInt8.toNat = (imm.toBitVec.setWidth 8).toNat := by
-    rw [UInt32.toNat_toUInt8, BitVec.toNat_setWidth]; rfl
-  rw [hu8]
+  trjitt_bv_arith
 
 theorem sext32_and31_eq_u8_mod32 (imm : Int32) :
     ((sext32To64 imm).toUInt32 &&& 31).toNat = imm.toUInt32.toUInt8.toNat % 32 := by
-  rw [uint32_and31_eq_cl_mod32, sext32To64_toBitVec]
-  have h8 : (imm.toBitVec.signExtend 64).setWidth 8 = imm.toBitVec.setWidth 8 := by
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp [BitVec.getLsbD_setWidth, BitVec.getElem_signExtend, hi, show i < 32 by omega, show i < 64 by omega]
-  rw [h8]
-  have hu8 : imm.toUInt32.toUInt8.toNat = (imm.toBitVec.setWidth 8).toNat := by
-    rw [UInt32.toNat_toUInt8, BitVec.toNat_setWidth]; rfl
-  rw [hu8]
+  trjitt_bv_arith
 
 theorem uint64_shl_and63_toBitVec (a b : UInt64) :
     (a <<< (b &&& 63)).toBitVec = a.toBitVec <<< ((b.toBitVec.setWidth 8).toNat % 64) := by
-  rw [UInt64.toBitVec_shiftLeft]
-  have hlt : (b &&& 63).toNat < 64 := by
-    rw [uint64_and63_eq_cl_mod64]; exact Nat.mod_lt _ (by omega)
-  have hmod : (b &&& 63).toBitVec.toNat % 64 = ((b.toBitVec.setWidth 8).toNat % 64) := by
-    change (b &&& 63).toNat % 64 = _
-    rw [Nat.mod_eq_of_lt hlt, uint64_and63_eq_cl_mod64]
-  change a.toBitVec <<< ((b &&& 63).toBitVec.toNat % 64) = _
-  rw [hmod]
+  trjitt_bv_arith
 
 theorem uint64_shr_and63_toBitVec (a b : UInt64) :
     (a >>> (b &&& 63)).toBitVec = a.toBitVec >>> ((b.toBitVec.setWidth 8).toNat % 64) := by
-  rw [UInt64.toBitVec_shiftRight]
-  have hlt : (b &&& 63).toNat < 64 := by
-    rw [uint64_and63_eq_cl_mod64]; exact Nat.mod_lt _ (by omega)
-  have hmod : (b &&& 63).toBitVec.toNat % 64 = ((b.toBitVec.setWidth 8).toNat % 64) := by
-    change (b &&& 63).toNat % 64 = _
-    rw [Nat.mod_eq_of_lt hlt, uint64_and63_eq_cl_mod64]
-  change a.toBitVec >>> ((b &&& 63).toBitVec.toNat % 64) = _
-  rw [hmod]
+  trjitt_bv_arith
 
 theorem uint32_shl_and31_toBitVec (a b : UInt64) :
     ((a.toUInt32 <<< (b.toUInt32 &&& 31)).toUInt64).toBitVec =
       ((a.toBitVec.setWidth 32) <<< ((b.toBitVec.setWidth 8).toNat % 32)).setWidth 64 := by
-  rw [uint32_toUInt64_toBitVec, UInt32.toBitVec_shiftLeft, uint64_toUInt32_toBitVec]
-  have hlt : (b.toUInt32 &&& 31).toNat < 32 := by
-    rw [uint32_and31_eq_cl_mod32]; exact Nat.mod_lt _ (by omega)
-  have hmod : (b.toUInt32 &&& 31).toBitVec.toNat % 32 = ((b.toBitVec.setWidth 8).toNat % 32) := by
-    change (b.toUInt32 &&& 31).toNat % 32 = _
-    rw [Nat.mod_eq_of_lt hlt, uint32_and31_eq_cl_mod32]
-  change ((a.toBitVec.setWidth 32) <<< ((b.toUInt32 &&& 31).toBitVec.toNat % 32)).setWidth 64 = _
-  rw [hmod]
+  trjitt_bv_arith
 
 theorem uint32_shr_and31_toBitVec (a b : UInt64) :
     ((a.toUInt32 >>> (b.toUInt32 &&& 31)).toUInt64).toBitVec =
       ((a.toBitVec.setWidth 32) >>> ((b.toBitVec.setWidth 8).toNat % 32)).setWidth 64 := by
-  rw [uint32_toUInt64_toBitVec, UInt32.toBitVec_shiftRight, uint64_toUInt32_toBitVec]
-  have hlt : (b.toUInt32 &&& 31).toNat < 32 := by
-    rw [uint32_and31_eq_cl_mod32]; exact Nat.mod_lt _ (by omega)
-  have hmod : (b.toUInt32 &&& 31).toBitVec.toNat % 32 = ((b.toBitVec.setWidth 8).toNat % 32) := by
-    change (b.toUInt32 &&& 31).toNat % 32 = _
-    rw [Nat.mod_eq_of_lt hlt, uint32_and31_eq_cl_mod32]
-  change ((a.toBitVec.setWidth 32) >>> ((b.toUInt32 &&& 31).toBitVec.toNat % 32)).setWidth 64 = _
-  rw [hmod]
+  trjitt_bv_arith
 
 /-- Pure-kernel bit-by-bit proof that `Sbpf.arsh64` equals `BitVec.sshiftRight` by `cl % 64`. -/
 theorem arsh64_toBitVec (x sh : UInt64) :
@@ -921,49 +861,27 @@ theorem pubkey_neon_eq_iff (vA0 vB0 vA1 vB1 : BitVec 128) :
 @[inline] def uMax64 (a b : BitVec 64) : BitVec 64 :=
   if b < a then a else b
 
+attribute [trjitt_bv_unfold] satSub64 uMin64 uMax64
+
 /-- Exact natural-number specification of `satSub64`: `(satSub64 a b).toNat = a.toNat - b.toNat`. -/
 theorem satSub64_toNat (a b : BitVec 64) :
     (satSub64 a b).toNat = a.toNat - b.toNat := by
-  unfold satSub64
-  by_cases h : b ≤ a
-  · have hle : b.toNat ≤ a.toNat := BitVec.le_def.mp h
-    simp only [h, ↓reduceIte, BitVec.toNat_sub]
-    have ha := a.isLt
-    have hrew : 2 ^ 64 - b.toNat + a.toNat = (a.toNat - b.toNat) + 2 ^ 64 := by omega
-    rw [hrew, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-  · have hlt : a.toNat < b.toNat := by
-      have := mt BitVec.le_def.mpr h; omega
-    simp only [h, ↓reduceIte, BitVec.toNat_ofNat]
-    omega
+  trjitt_bv_arith
 
 /-- Equivalence with LLVM's `max(a, b) - b` lowering of `a.saturating_sub(b)`. -/
 theorem satSub64_eq_max_sub (a b : BitVec 64) :
     satSub64 a b = uMax64 a b - b := by
-  unfold satSub64 uMax64
-  by_cases h : b < a
-  · have hle : b ≤ a := BitVec.le_def.mpr (Nat.le_of_lt (BitVec.lt_def.mp h))
-    simp [h, hle]
-  · by_cases heq : b = a
-    · subst heq; simp [BitVec.sub_self]
-    · have hnle : ¬ (b ≤ a) := by
-        intro hle
-        have hlt_le := BitVec.le_def.mp hle
-        have hnotlt : ¬ (b.toNat < a.toNat) := fun hlt => h (BitVec.lt_def.mpr hlt)
-        exact heq (BitVec.eq_of_toNat_eq (by omega))
-      simp [h, hnle, BitVec.sub_self]
+  trjitt_bv_arith
 
 /-- `UInt64` saturating subtraction helper matching `satSub64`. -/
 @[inline] def evalSatSub64 (a b : UInt64) : UInt64 :=
   if a ≥ b then a - b else 0
 
+attribute [trjitt_bv_unfold] evalSatSub64
+
 theorem evalSatSub64_toBitVec (a b : UInt64) :
     (evalSatSub64 a b).toBitVec = satSub64 a.toBitVec b.toBitVec := by
-  unfold evalSatSub64 satSub64
-  have hiff : (a ≥ b) ↔ (b.toBitVec ≤ a.toBitVec) := by
-    rw [ge_iff_le, UInt64.le_iff_toNat_le, BitVec.le_def]; rfl
-  by_cases h : a ≥ b
-  · simp [h, hiff.mp h]
-  · simp [h, mt hiff.mpr h]
+  trjitt_bv_arith
 
 
 /-! ### 3.1 Pure-Kernel Shift-Pair Algebraic Identities (`0 bv_decide`) -/
@@ -987,46 +905,17 @@ theorem bv64_shl_shr_eq_zext (x : BitVec 64) (w : Nat) (hw1 : 0 < w) (hw2 : w < 
 /-- Exact sBPF `lsh64 x, 32; rsh64 x, 32` equals `x.toUInt32.toUInt64` (`zext32 x`). -/
 theorem sbpf_zext32_eq_shl32_shr32 (x : UInt64) :
     (x <<< (sext32To64 32 &&& 63)) >>> (sext32To64 32 &&& 63) = x.toUInt32.toUInt64 := by
-  have h32 : (sext32To64 32 &&& 63) = (32 : UInt64) := by decide
-  rw [h32]
-  apply UInt64.eq_of_toBitVec_eq
-  change (x.toBitVec <<< 32) >>> 32 = (x.toBitVec.setWidth 32).setWidth 64
-  have h := bv64_shl_shr_eq_zext x.toBitVec 32 (by omega) (by omega)
-  rwa [bv_extractLsb'_zero_eq_setWidth] at h
+  trjitt_bv_arith
 
 /-- Exact sBPF `lsh64 x, 48; rsh64 x, 48` equals `x &&& 0xFFFF`. -/
 theorem sbpf_zext16_eq_shl48_shr48 (x : UInt64) :
     (x <<< (sext32To64 48 &&& 63)) >>> (sext32To64 48 &&& 63) = x &&& sext32To64 0xFFFF := by
-  have h48 : (sext32To64 48 &&& 63) = (48 : UInt64) := by decide
-  have hm : sext32To64 0xFFFF = (0xFFFF : UInt64) := by decide
-  rw [h48, hm]
-  apply UInt64.eq_of_toBitVec_eq
-  change (x.toBitVec <<< 48) >>> 48 = x.toBitVec &&& 0xFFFF#64
-  rw [bv64_shl_shr_eq_zext x.toBitVec 16 (by omega) (by omega)]
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_extractLsb', BitVec.getLsbD_and,
-             hi, decide_true, Bool.true_and, Nat.zero_add]
-  have hmask : (0xFFFF#64 : BitVec 64).getLsbD i = decide (i < 16) := by
-    have : ∀ k : Fin 64, (0xFFFF#64 : BitVec 64).getLsbD k.val = decide (k.val < 16) := by decide
-    exact this ⟨i, hi⟩
-  rw [hmask]; cases decide (i < 16) <;> simp
+  trjitt_bv_arith
 
 /-- Exact sBPF `lsh64 x, 56; rsh64 x, 56` equals `x &&& 0xFF`. -/
 theorem sbpf_zext8_eq_shl56_shr56 (x : UInt64) :
     (x <<< (sext32To64 56 &&& 63)) >>> (sext32To64 56 &&& 63) = x &&& sext32To64 0xFF := by
-  have h56 : (sext32To64 56 &&& 63) = (56 : UInt64) := by decide
-  have hm : sext32To64 0xFF = (0xFF : UInt64) := by decide
-  rw [h56, hm]
-  apply UInt64.eq_of_toBitVec_eq
-  change (x.toBitVec <<< 56) >>> 56 = x.toBitVec &&& 0xFF#64
-  rw [bv64_shl_shr_eq_zext x.toBitVec 8 (by omega) (by omega)]
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_extractLsb', BitVec.getLsbD_and,
-             hi, decide_true, Bool.true_and, Nat.zero_add]
-  have hmask : (0xFF#64 : BitVec 64).getLsbD i = decide (i < 8) := by
-    have : ∀ k : Fin 64, (0xFF#64 : BitVec 64).getLsbD k.val = decide (k.val < 8) := by decide
-    exact this ⟨i, hi⟩
-  rw [hmask]; cases decide (i < 8) <;> simp
+  trjitt_bv_arith
 
 /-- General pure-kernel sign-extension shift-collapse identity:
     for `0 < w < 64`, `BitVec.sshiftRight (x <<< (64 - w)) (64 - w) = (x.extractLsb' 0 w).signExtend 64`. -/
@@ -1213,38 +1102,11 @@ private theorem int32_toInt_ofNat_lt (k : Nat) (hk : k < 2 ^ 31) :
 
 theorem sext32To64_ofNat_and_63 (k : Nat) (hk : k < 64) :
     (sext32To64 (Int32.ofNat k) &&& 63) = UInt64.ofNat k := by
-  apply UInt64.eq_of_toBitVec_eq
-  apply BitVec.eq_of_toNat_eq
-  have hi : (Int32.ofNat k).toInt = (k : Int) := int32_toInt_ofNat_lt k (by omega)
-  have hsext : (sext32To64 (Int32.ofNat k)).toNat = k := by
-    simp only [sext32To64, hi]
-    change (BitVec.ofInt 64 (k : Int)).toNat = k
-    rw [BitVec.toNat_ofInt]
-    have hm : ((k : Int) % (2 ^ 64 : Nat)) = (k : Int) := Int.emod_eq_of_lt (by omega) (by omega)
-    rw [hm]; omega
-  change ((sext32To64 (Int32.ofNat k)).toNat &&& (63 : UInt64).toNat) = k % 2 ^ 64
-  rw [hsext, Nat.mod_eq_of_lt (by omega)]
-  have h63 : (63 : UInt64).toNat = 2 ^ 6 - 1 := by decide
-  rw [h63, Nat.and_two_pow_sub_one_eq_mod]
-  exact Nat.mod_eq_of_lt (by omega)
+  trjitt_bv_arith
 
 theorem sext32To64_ofNat_toUInt32_and_31 (k : Nat) (hk : k < 32) :
     ((sext32To64 (Int32.ofNat k)).toUInt32 &&& 31) = UInt32.ofNat k := by
-  apply UInt32.eq_of_toBitVec_eq
-  apply BitVec.eq_of_toNat_eq
-  have hi : (Int32.ofNat k).toInt = (k : Int) := int32_toInt_ofNat_lt k (by omega)
-  have hsext : (sext32To64 (Int32.ofNat k)).toUInt32.toNat = k := by
-    simp only [sext32To64, hi]
-    change ((BitVec.ofInt 64 (k : Int)).toNat) % 2 ^ 32 = k
-    rw [BitVec.toNat_ofInt]
-    have hm : ((k : Int) % (2 ^ 64 : Nat)) = (k : Int) := Int.emod_eq_of_lt (by omega) (by omega)
-    rw [hm]; simp only [Int.toNat_natCast]
-    exact Nat.mod_eq_of_lt (by omega)
-  change ((sext32To64 (Int32.ofNat k)).toUInt32.toNat &&& (31 : UInt32).toNat) = k % 2 ^ 32
-  rw [hsext, Nat.mod_eq_of_lt (by omega)]
-  have h31 : (31 : UInt32).toNat = 2 ^ 5 - 1 := by decide
-  rw [h31, Nat.and_two_pow_sub_one_eq_mod]
-  exact Nat.mod_eq_of_lt (by omega)
+  trjitt_bv_arith
 
 theorem rotl64_xor_eq_or (x : UInt64) (k : Nat) (hk1 : 1 ≤ k) (hk2 : k < 64) :
     (x <<< UInt64.ofNat k) ^^^ (x >>> UInt64.ofNat (64 - k)) = evalRotl64 x k := by

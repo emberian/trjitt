@@ -553,11 +553,7 @@ section CoreAluAndEndian
 
 private theorem uint64_lt_2p32_setWidth (v : UInt64) (hlt : v < 0x100000000) :
     (v.toBitVec.setWidth 32).setWidth 64 = v.toBitVec := by
-  apply BitVec.eq_of_toNat_eq
-  have hltN : v.toNat < 2 ^ 32 := UInt64.lt_iff_toNat_lt.mp hlt
-  rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth]
-  change (v.toNat % 2 ^ 32) % 2 ^ 64 = v.toNat
-  rw [Nat.mod_eq_of_lt hltN, Nat.mod_eq_of_lt (by omega)]
+  trjitt_bv_arith
 
 private theorem uint64_ge_neg2p31_signExtend (v : UInt64) (hge : v ≥ 0xFFFFFFFF80000000) :
     (Int32.ofUInt32 v.toUInt32).toBitVec.signExtend 64 = v.toBitVec := by
@@ -716,12 +712,7 @@ theorem x64Spec_emitX64Lddw (prof : Profile) (zones : ZoneMap)
 
 private theorem bv_setWidth16_64_eq_and_ffff (x : UInt64) :
     (x.toBitVec.setWidth 16).setWidth 64 = (x &&& 0xFFFF).toBitVec := by
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_setWidth, UInt64.toBitVec_and, BitVec.getLsbD_and, hi, decide_true, Bool.true_and]
-  have hm : (0xFFFF : UInt64).toBitVec.getLsbD i = decide (i < 16) := by
-    have : ∀ k : Fin 64, (0xFFFF : UInt64).toBitVec.getLsbD k.val = decide (k.val < 16) := by decide
-    exact this ⟨i, hi⟩
-  rw [hm]; cases decide (i < 16) <;> simp
+  trjitt_bv_arith
 
 private theorem bv_ror16_movzx16_eq_bswap16 (x : UInt64) :
     ((((x.toBitVec &&& BitVec.ofNat 64 0xFFFFFFFFFFFF0000) |||

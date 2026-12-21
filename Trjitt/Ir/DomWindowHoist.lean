@@ -7,8 +7,6 @@ import Trjitt.Ir.PackedSem
 import Trjitt.Ir.OpMeta
 import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.PassBase
-import Trjitt.Ir.Passes
-import Trjitt.Ir.ArenaPasses
 import Trjitt.Backend.MachPlan
 
 /-!
@@ -30,7 +28,7 @@ fusion (`MacroRules.macroAndBranchFusionPass`):
      `FastByteSlab` (`baReadU32LE` / `baWriteU32LE` / `baReadU16LE` / `baWriteU16LE`), using
      strictly total structurally-recursive `Nat` loops (`0` `partial`, `0` `Lean.Loop`, 100%
      kernel-reducible).
-2. **Whole-Block & RPO-Dominator Window Span Unification (`rewriteDomWindows`):**
+2. **Whole-Block & RPO-Dominator Window Span Unification (`rewriteDomWindowsWith`):**
    - Groups `.fastWinLoad` / `.fastWinStoreReg` / `.fastWinStoreImm` across maximal unmodified
      segments per base register `r0..r9` inside each basic block (freely crossing unrelated ALU,
      `.fastFrame*`, and other-base accesses) AND merges segments along RPO dominator chains
@@ -38,11 +36,12 @@ fusion (`MacroRules.macroAndBranchFusionPass`):
    - Assigns conflict-free dual-window slots `ws' ∈ {0, 1}` in RPO dominator order so interleaved
      two-base regions (e.g. source/destination accounts) collapse into a single `MachSlice`
      (`.guarded1` / `.guarded2`) and dominated children inherit identical `(ws', minOff_union)`.
-3. **Universal Lockstep Bisimulation (`WinReindexRel` & `domWindowHoistPass`):**
+3. **Universal Lockstep Bisimulation (`WinReindexRel`):**
    - Proves `WinReindexRel p2 p1 → PackedIrStateValid st → stepPackedIr p2 sys st = stepPackedIr p1 sys st`
-     via `execFastWinLoad_eq_load` / `execFastWinStore_eq_store`, lifts via `packedStepSim_of_lockstep`
-     and fuel induction to `domWindowHoistPass : VerifiedPackedPass packedSemantics.runFuel`, and
-     exports `optimizePackedCoreHoisted` and `optimizePackedArenaHoisted`.
+     via `execFastWinLoad_eq_load` / `execFastWinStore_eq_store` and lifts via `packedStepSim_of_lockstep`
+     and fuel induction to `winReindexRel_sound`. `rewriteDomWindowsWith_rel` hands the relation to
+     `Trjitt.Ir.FusedPipeline`, and `chainWindowPass` packages the fallthrough load-chain alignment
+     as a `VerifiedPackedPass packedSemantics.runFuel`.
 
 Strictly `[propext, Classical.choice, Quot.sound]`; ZERO `sorry`, ZERO custom `axiom`,
 ZERO `bv_decide`, ZERO `native_decide`, ZERO `Array (Option ...)`, ZERO runtime validators.
@@ -54,7 +53,6 @@ open Trjitt.Sbpf
 open Trjitt.FastByteSlab
 open Trjitt.ArenaSlabs
 open Trjitt.Backend
-open Trjitt.Ir.ArenaPasses
 
 /-! ## 0. Total Kernel-Reducible Range-Loop Combinators -/
 
@@ -90,33 +88,17 @@ namespace RpoDomInfo
     baReadU32LE d.rpoOrder (4 * idx)
   else noBlockId
 
-/-- `O(1)` lookup of 1-based RPO position for block `b` (`0` if OOB). -/
-@[inline] def getRpoPos (d : RpoDomInfo) (b : Nat) : UInt32 :=
-  if b < d.numBlocks && 4 * b + 4 ≤ d.rpoPos.size then
-    baReadU32LE d.rpoPos (4 * b)
-  else 0
-
 /-- `O(1)` lookup of immediate dominator block ID for block `b` (`noBlockId` for roots / multi-entry joins). -/
 @[inline] def getIdom (d : RpoDomInfo) (b : Nat) : UInt32 :=
   if b < d.numBlocks && 4 * b + 4 ≤ d.idom.size then
     baReadU32LE d.idom (4 * b)
   else noBlockId
 
-/-- `O(1)` lookup of `UInt16` modified-register bitmask (`r0..r10`) for block `b`. -/
-@[inline] def getBlockDefMask (d : RpoDomInfo) (b : Nat) : UInt16 :=
-  if b < d.numBlocks && 2 * b + 2 ≤ d.blockDefMask.size then
-    baReadU16LE d.blockDefMask (2 * b)
-  else allRegsMask
-
 /-- `O(1)` lookup of `UInt16` unmodified-register bitmask (`r0..r9`) along all paths `exit(idom[b]) →* entry(b)`. -/
 @[inline] def getDomCleanMask (d : RpoDomInfo) (b : Nat) : UInt16 :=
   if b < d.numBlocks && 2 * b + 2 ≤ d.domCleanMask.size then
     baReadU16LE d.domCleanMask (2 * b)
   else 0
-
-/-- Whether base register `r ∈ 0..9` is unmodified on all CFG paths from `exit(idom[b])` to `entry(b)`. -/
-@[inline] def isRegCleanFromIdom (d : RpoDomInfo) (b : Nat) (r : Reg) : Bool :=
-  r.toNat < 10 && ((d.getDomCleanMask b &&& ((1 : UInt16) <<< r.toUInt16)) != 0)
 
 end RpoDomInfo
 
@@ -125,23 +107,6 @@ abbrev winRegsMask : UInt16 := 0x03FF
 
 /-- Sentinel segment / group ID (`0xFFFFFFFF`). -/
 abbrev noSegId : UInt32 := 0xFFFFFFFF
-
-/-- Lightweight leader partition `CfgSummary` (block bounds + `pcToBlock` only; zero liveness fixpoint). -/
-def buildFastDomCfg (p : PackedIrProg) : CfgSummary :=
-  let n := p.numSlots
-  let (starts, ends, p2b) := partitionBlocksLoop p n 0 #[] #[] (zeroByteArray (4 * n))
-  { numBlocks        := starts.size
-    blockStart       := starts
-    blockEnd         := ends
-    pcToBlock        := p2b
-    rpoOrder         := #[]
-    predCount        := ByteArray.empty
-    singlePred       := ByteArray.empty
-    liveIn           := ByteArray.empty
-    liveOut          := ByteArray.empty
-    hasInternalCalls := false
-    hasSyscalls      := false
-    hasCallReg       := false }
 
 /-- Scan one basic block `[cur, endPc)` to collect its intra-function CFG successors `(s0, s1)`,
     optional `callImm` callee block ID, modified-register `UInt16` bitmask, and `callReg` flag. -/
@@ -1022,7 +987,7 @@ private def planDomWindows (p : PackedIrProg) (cfg : CfgSummary) (dom : RpoDomIn
 
     { sitePcs := ph1.sitePcs, siteSegs := ph1.siteSegs, segMinOff, segGroup, groupWs }
 
-/-! ## 4. Erased-`Prop` Verified Rewriter & `domWindowHoistPass` -/
+/-! ## 4. Erased-`Prop` Verified Rewriter (`rewriteDomWindowsWith`) & `chainWindowPass` -/
 
 /-- Zero-overhead erased-`Prop` accumulator preserving `WinReindexRel prog p` by construction. -/
 private structure WinReindexAcc (p : PackedIrProg) where
@@ -1118,42 +1083,6 @@ theorem rewriteDomWindowsWith_rel (p : PackedIrProg) (cfg : CfgSummary) (flow : 
   · exact (runDomWindowHoistAccWith p cfg flow _).rel
   · exact WinReindexRel.refl p
 
-/-- Standalone whole-block & RPO-dominator window hoisting rewrite on `p : PackedIrProg`. -/
-def rewriteDomWindows (p : PackedIrProg) : PackedIrProg :=
-  if hsz : p.slots.size = 16 * p.numSlots then
-    let cfg := buildFastDomCfg p
-    let flow := buildExactFlow p cfg
-    (runDomWindowHoistAccWith p cfg flow hsz).prog
-  else p
-
-/-- **Universal Structural & Reindexing Relation (`rewriteDomWindows_rel`):**
-    Holds unconditionally for EVERY `p : PackedIrProg` (`0` runtime validators). -/
-theorem rewriteDomWindows_rel (p : PackedIrProg) :
-    WinReindexRel (rewriteDomWindows p) p := by
-  unfold rewriteDomWindows
-  split
-  · exact (runDomWindowHoistAccWith p _ _ _).rel
-  · exact WinReindexRel.refl p
-
-theorem rewriteDomWindows_wf (p : PackedIrProg) (hwf : PackedIrWf p) :
-    PackedIrWf (rewriteDomWindows p) :=
-  (rewriteDomWindows_rel p).wf hwf
-
-/-- **Verified Whole-Block & RPO-Dominator Window Hoisting Pass (`domWindowHoistPass`):**
-    Unifies `(winSlot, minOff)` within maximal unmodified segments and along RPO dominator chains
-    before macro fusion (`0 sorry`, `0` runtime validators, universal `∀ p`). -/
-def domWindowHoistPass : VerifiedPackedPass packedSemantics.runFuel where
-  name       := "domWindowHoist"
-  run        := rewriteDomWindows
-  entryPc_eq := fun p => (rewriteDomWindows_rel p).hdr.entryPc_eq
-  wf         := rewriteDomWindows_wf
-  sound      := fun p sys _ fuel vm _ =>
-    winReindexRel_sound (rewriteDomWindows_rel p) sys fuel vm
-
-theorem domWindowHoistPass_numSlots_eq (p : PackedIrProg) :
-    (domWindowHoistPass.run p).numSlots = p.numSlots :=
-  (rewriteDomWindows_rel p).hdr.numSlots_eq
-
 private structure LoadGroup where
   pc : Nat
   first : Reg × Int
@@ -1235,266 +1164,7 @@ theorem chainWindowPass_numSlots_eq (p : PackedIrProg) :
 #trjitt_verify_axioms chainWindowPass
 #trjitt_verify_axioms chainWindowPass_numSlots_eq
 
-/-- Composed verified core pipeline with RPO dominator window hoisting (`optimizePackedCore >>> domWindowHoistPass`). -/
-def optimizePackedCoreHoisted : VerifiedPackedPass packedSemantics.runFuel :=
-  VerifiedPackedPass.compose optimizePackedCore domWindowHoistPass
-
-theorem optimizePackedCoreHoisted_numSlots_eq (p : PackedIrProg) :
-    (optimizePackedCoreHoisted.run p).numSlots = p.numSlots := by
-  unfold optimizePackedCoreHoisted VerifiedPackedPass.compose
-  dsimp only
-  rw [domWindowHoistPass_numSlots_eq, optimizePackedCore_numSlots_eq]
-
-/-- Composed verified arena pipeline with RPO dominator window hoisting (`optimizePackedArena >>> domWindowHoistPass`). -/
-def optimizePackedArenaHoisted : VerifiedPackedPass packedSemantics.runFuel :=
-  VerifiedPackedPass.compose optimizePackedArena domWindowHoistPass
-
-theorem optimizePackedArenaHoisted_numSlots_eq (p : PackedIrProg) :
-    (optimizePackedArenaHoisted.run p).numSlots = p.numSlots := by
-  unfold optimizePackedArenaHoisted VerifiedPackedPass.compose
-  dsimp only
-  rw [domWindowHoistPass_numSlots_eq, optimizePackedArena_numSlots_eq]
-
-/-! ## 5. Concrete Kernel-Checked Non-Vacuity Witnesses -/
-
-section NonVacuityWitnesses
-
-/-- Build a small well-formed `PackedIrProg` from an explicit list of ops and leader PCs. -/
-private def mkWitnessProg (ops : List IrOpView) (leadPcs : List Nat) : PackedIrProg :=
-  let n := ops.length
-  let baseProg : PackedIrProg := {
-    version  := .v0
-    cfg      := {}
-    entryPc  := 0
-    numSlots := n
-    slots    := zeroByteArray (16 * n)
-    leaders  := leadPcs.foldl (fun bs pc => bs.set pc) ((BitSet.empty n).set 0)
-    rawText  := zeroByteArray (8 * n)
-  }
-  (ops.zipIdx).foldl (fun acc (op, pc) => acc.setSlot pc op) baseProg
-
-/-- Kernel-reducible exact `MachPlan` guarded-slice & `WindowGuardPlan` counter over `[cur, endPc)`
-    matching `MachPlan.buildOneMachBlock`'s `fwWs == g0.winSlot && fwBase == g0.baseReg && fwMin == g0.minOff`
-    rule (structurally recursive on `Nat`, zero `while`). Returns `(guardedSlices, totalGuards)`. -/
-private def fastWinSpanOf (op : IrOpView) : Bool × UInt8 × Bool × Reg × Int32 × UInt32 :=
-  match op with
-  | .fastWinLoad ws w _ base origOff delta =>
-    (true, ws &&& 1, false, base, Int32.ofInt (origOff.toInt - (delta.toNat : Int)), (delta.toNat + w.bytes.toNat).toUInt32)
-  | .fastWinStoreReg ws w base _ origOff delta =>
-    (true, ws &&& 1, true, base, Int32.ofInt (origOff.toInt - (delta.toNat : Int)), (delta.toNat + w.bytes.toNat).toUInt32)
-  | .fastWinStoreImm ws w base origOff delta _ =>
-    (true, ws &&& 1, true, base, Int32.ofInt (origOff.toInt - (delta.toNat : Int)), (delta.toNat + w.bytes.toNat).toUInt32)
-  | _ => (false, 0, false, 0, 0, 0)
-
-private def maskHasReg11 (mask : UInt16) (r : Reg) : Bool :=
-  r.toNat < 11 && ((mask &&& ((1 : UInt16) <<< r.toUInt16)) != 0)
-
-private def countGuardedSlicesLoop (p : PackedIrProg) (endPc : Nat) :
-    Nat → Nat → Bool → WindowGuardPlan → Bool → WindowGuardPlan → UInt16 → Nat → Nat → Nat × Nat
-  | 0, _, _, _, _, _, _, sCnt, gCnt => (sCnt, gCnt)
-  | fuel + 1, cur, inG, g0, hasG1, g1, wMask, sCnt, gCnt =>
-    if cur < endPc then
-      let op := p.getSlot cur
-      let nextPc := cur + op.slotStride
-      if !inG then
-        let (isFw, fwWs, fwWr, fwBase, fwMin, fwSpan) := fastWinSpanOf op
-        if isFw then
-          let g : WindowGuardPlan := {
-            winSlot := fwWs, writable := fwWr, baseReg := fwBase,
-            minOff := fwMin, span := fwSpan, clobbersHostReg := false, coldDeoptSliceId := 0
-          }
-          let defM := op.defRegMask
-          let keep := !maskHasReg11 defM g.baseReg
-          countGuardedSlicesLoop p endPc fuel nextPc keep g false default defM (sCnt + 1) (gCnt + 1)
-        else
-          countGuardedSlicesLoop p endPc fuel nextPc false default false default 0 sCnt gCnt
-      else if op.closesWindowSlice then
-        countGuardedSlicesLoop p endPc fuel nextPc false default false default 0 sCnt gCnt
-      else
-        let (isFw, fwWs, fwWr, fwBase, fwMin, fwSpan) := fastWinSpanOf op
-        if isFw then
-          if fwWs == g0.winSlot && fwBase == g0.baseReg && fwMin == g0.minOff then
-            let g0' := { g0 with writable := g0.writable || fwWr, span := max g0.span fwSpan }
-            let defM := op.defRegMask
-            let keep := !maskHasReg11 defM g0'.baseReg && (!hasG1 || !maskHasReg11 defM g1.baseReg)
-            countGuardedSlicesLoop p endPc fuel nextPc keep g0' hasG1 g1 (wMask ||| defM) sCnt gCnt
-          else if hasG1 && fwWs == g1.winSlot && fwBase == g1.baseReg && fwMin == g1.minOff then
-            let g1' := { g1 with writable := g1.writable || fwWr, span := max g1.span fwSpan }
-            let defM := op.defRegMask
-            let keep := !maskHasReg11 defM g0.baseReg && !maskHasReg11 defM g1'.baseReg
-            countGuardedSlicesLoop p endPc fuel nextPc keep g0 true g1' (wMask ||| defM) sCnt gCnt
-          else if !hasG1 && fwWs != g0.winSlot && !maskHasReg11 wMask fwBase then
-            let g1' : WindowGuardPlan := {
-              winSlot := fwWs, writable := fwWr, baseReg := fwBase,
-              minOff := fwMin, span := fwSpan, clobbersHostReg := false, coldDeoptSliceId := 0
-            }
-            let defM := op.defRegMask
-            let keep := !maskHasReg11 defM g0.baseReg && !maskHasReg11 defM g1'.baseReg
-            countGuardedSlicesLoop p endPc fuel nextPc keep g0 true g1' (wMask ||| defM) sCnt (gCnt + 1)
-          else
-            let g : WindowGuardPlan := {
-              winSlot := fwWs, writable := fwWr, baseReg := fwBase,
-              minOff := fwMin, span := fwSpan, clobbersHostReg := false, coldDeoptSliceId := 0
-            }
-            let defM := op.defRegMask
-            let keep := !maskHasReg11 defM g.baseReg
-            countGuardedSlicesLoop p endPc fuel nextPc keep g false default defM (sCnt + 1) (gCnt + 1)
-        else
-          let defM := op.defRegMask
-          if maskHasReg11 defM g0.baseReg || (hasG1 && maskHasReg11 defM g1.baseReg) then
-            countGuardedSlicesLoop p endPc fuel nextPc false default false default 0 sCnt gCnt
-          else
-            countGuardedSlicesLoop p endPc fuel nextPc true g0 hasG1 g1 (wMask ||| defM) sCnt gCnt
-    else (sCnt, gCnt)
-
-private def countBlockGuardedSlices (p : PackedIrProg) (startPc endPc : Nat) : Nat × Nat :=
-  countGuardedSlicesLoop p endPc (endPc - startPc) startPc false default false default 0 0 0
-
-/-- **Witness 1 (Intra-Block Reverse-Offset & ALU-Interruption Slice Collapse):**
-    Single basic block accessing `[r6 + 24]` (`minOff = 24`), an unrelated ALU op, `[r6 + 0]`
-    (`minOff = 0`), and `[r6 + 16]` (`minOff = 16`):
-    - Before `domWindowHoistPass`: **3 separate guarded slices / 3 `WindowGuardPlan`s**.
-    - After `domWindowHoistPass`: collapses into **1 single guarded slice / 1 `WindowGuardPlan`**
-      (`ws = 0, minOff = 0, span = 32`)! -/
-private def witnessIntraBlockProg : PackedIrProg :=
-  mkWitnessProg [
-    .fastWinLoad 0 .b8 1 6 24 0,
-    .alu64Imm .add 1 7,
-    .fastWinLoad 0 .b8 2 6 0 0,
-    .fastWinStoreReg 0 .b8 6 1 16 0,
-    .exit
-  ] [0]
-
-private def witnessIntraBlockHoisted : PackedIrProg :=
-  domWindowHoistPass.run witnessIntraBlockProg
-
-set_option maxRecDepth 4096 in
-theorem witness_intraBlock_slice_collapse :
-    countBlockGuardedSlices witnessIntraBlockProg 0 5 = (3, 3) ∧
-    countBlockGuardedSlices witnessIntraBlockHoisted 0 5 = (1, 1) ∧
-    witnessIntraBlockHoisted.getSlot 0 = .fastWinLoad 0 .b8 1 6 24 24 ∧
-    witnessIntraBlockHoisted.getSlot 2 = .fastWinLoad 0 .b8 2 6 0 0 ∧
-    witnessIntraBlockHoisted.getSlot 3 = .fastWinStoreReg 0 .b8 6 1 16 16 := by
-  decide
-
-/-- **Witness 2 (Dual-Base Interleaved Reverse-Offset Slice Collapse):**
-    Single block alternating `r6` (`+24`, `+0`) and `r7` (`+8`, `+0`) all initially colliding on
-    `ws = 0` with separate `minOff`s:
-    - Before `domWindowHoistPass`: `4` separate guarded slices (`4` `WindowGuardPlan`s).
-    - After `domWindowHoistPass`: `1` single `.guarded2` slice (`2` `WindowGuardPlan`s: `r6` on `win0`, `r7` on `win1`)! -/
-private def witnessDualBaseProg : PackedIrProg :=
-  mkWitnessProg [
-    .fastWinLoad 0 .b8 1 6 24 0,
-    .fastWinLoad 0 .b8 2 7 8 0,
-    .fastWinLoad 0 .b8 3 6 0 0,
-    .fastWinLoad 0 .b8 4 7 0 0,
-    .exit
-  ] [0]
-
-private def witnessDualBaseHoisted : PackedIrProg :=
-  domWindowHoistPass.run witnessDualBaseProg
-
-theorem witness_dualBase_slice_collapse :
-    countBlockGuardedSlices witnessDualBaseProg 0 5 = (4, 4) ∧
-    countBlockGuardedSlices witnessDualBaseHoisted 0 5 = (1, 2) ∧
-    witnessDualBaseHoisted.getSlot 0 = .fastWinLoad 0 .b8 1 6 24 24 ∧
-    witnessDualBaseHoisted.getSlot 1 = .fastWinLoad 1 .b8 2 7 8 8 ∧
-    witnessDualBaseHoisted.getSlot 2 = .fastWinLoad 0 .b8 3 6 0 0 ∧
-    witnessDualBaseHoisted.getSlot 3 = .fastWinLoad 1 .b8 4 7 0 0 := by
-  decide
-
-/-- **Witness 3 (Cross-Block RPO Dominator Diamond & Reverse-Offset Alignment):**
-    4-block diamond `B0 -> {B1, B2} -> B3`:
-    - `B0` (`pc = 0..1`): `fastWinLoad 0 .b8 r1 r6 24 0`, `jcc64Imm .eq r1 (+2) 0` (to `B2` at pc 4)
-    - `B1` (`pc = 2..3`): `fastWinLoad 1 .b8 r2 r6 0 0`, `ja (+1)` (to `B3` at pc 5)
-    - `B2` (`pc = 4`): `alu64Imm .add r1 7` (falls through to `B3`, does not clobber `r6`)
-    - `B3` (`pc = 5..6`): `fastWinLoad 1 .b8 r3 r6 40 0`, `exit`
-    Proves `computeRpoIdom` recovers `idom[B1] = idom[B2] = idom[B3] = B0`, `r6` is clean on all
-    paths `B0 ->* B3`, and all 3 blocks unify onto `(ws = 0, minOff = 0)`! -/
-private def witnessDiamondProg : PackedIrProg :=
-  mkWitnessProg [
-    .fastWinLoad 0 .b8 1 6 24 0,
-    .jcc64Imm .eq 1 2 0,
-    .fastWinLoad 1 .b8 2 6 0 0,
-    .ja 1,
-    .alu64Imm .add 1 7,
-    .fastWinLoad 1 .b8 3 6 40 0,
-    .exit
-  ] [0, 2, 4, 5]
-
-private def witnessDiamondDom : RpoDomInfo :=
-  let cfg := buildFastDomCfg witnessDiamondProg
-  let flow := buildExactFlow witnessDiamondProg cfg
-  computeRpoIdom witnessDiamondProg cfg flow
-
-private def witnessDiamondHoisted : PackedIrProg :=
-  domWindowHoistPass.run witnessDiamondProg
-
-set_option maxRecDepth 4096 in
-theorem witness_diamond_idom_and_unify :
-    witnessDiamondDom.getIdom 0 = noBlockId ∧
-    witnessDiamondDom.getIdom 1 = 0 ∧
-    witnessDiamondDom.getIdom 2 = 0 ∧
-    witnessDiamondDom.getIdom 3 = 0 ∧
-    witnessDiamondDom.isRegCleanFromIdom 3 6 = true ∧
-    witnessDiamondDom.isRegCleanFromIdom 3 1 = false ∧
-    witnessDiamondHoisted.getSlot 0 = .fastWinLoad 0 .b8 1 6 24 24 ∧
-    witnessDiamondHoisted.getSlot 2 = .fastWinLoad 0 .b8 2 6 0 0 ∧
-    witnessDiamondHoisted.getSlot 5 = .fastWinLoad 0 .b8 3 6 40 40 := by
-  decide
-
-/-- **Witness 4 (Clobber Isolation & Call Clobber Mask):**
-    In a 2-block call chain `B0 (callSyscall) -> B1`, `B0` clobbers caller-saved `r0..r5`
-    (`callClobberMask = 0x003F`) while preserving callee-saved `r6..r9` (so `B0` and `B1` still
-    unify `r6` onto `ws = 0, minOff = 0`).
-    And in a diamond where one branch modifies `r6`, `domCleanMask` clears bit `6` at the merge! -/
-private def witnessCallPreserveProg : PackedIrProg :=
-  mkWitnessProg [
-    .fastWinLoad 0 .b8 1 6 24 0,
-    .callSyscall 1,
-    .fastWinLoad 1 .b8 2 6 0 0,
-    .exit
-  ] [0, 2]
-
-private def witnessCallDom : RpoDomInfo :=
-  let cfg := buildFastDomCfg witnessCallPreserveProg
-  let flow := buildExactFlow witnessCallPreserveProg cfg
-  computeRpoIdom witnessCallPreserveProg cfg flow
-
-private def witnessCallHoisted : PackedIrProg :=
-  domWindowHoistPass.run witnessCallPreserveProg
-
-private def witnessDiamondClobberProg : PackedIrProg :=
-  mkWitnessProg [
-    .fastWinLoad 0 .b8 1 6 24 0,
-    .jcc64Imm .eq 1 2 0,
-    .alu64Imm .add 6 8,
-    .ja 1,
-    .alu64Imm .add 1 7,
-    .fastWinLoad 1 .b8 3 6 0 0,
-    .exit
-  ] [0, 2, 4, 5]
-
-private def witnessDiamondClobberDom : RpoDomInfo :=
-  let cfg := buildFastDomCfg witnessDiamondClobberProg
-  let flow := buildExactFlow witnessDiamondClobberProg cfg
-  computeRpoIdom witnessDiamondClobberProg cfg flow
-
-set_option maxRecDepth 4096 in
-theorem witness_clobber_and_call_semantics :
-    (witnessCallDom.getBlockDefMask 0 &&& callClobberMask) = callClobberMask ∧
-    (witnessCallDom.getBlockDefMask 0 &&& regBit 6) = 0 ∧
-    witnessCallDom.getIdom 1 = 0 ∧
-    witnessCallDom.isRegCleanFromIdom 1 6 = true ∧
-    witnessCallHoisted.getSlot 0 = .fastWinLoad 0 .b8 1 6 24 24 ∧
-    witnessCallHoisted.getSlot 2 = .fastWinLoad 0 .b8 2 6 0 0 ∧
-    witnessDiamondClobberDom.getIdom 3 = 0 ∧
-    witnessDiamondClobberDom.isRegCleanFromIdom 3 6 = false := by
-  decide
-
-end NonVacuityWitnesses
-
-/-! ## 6. Axiom-Purity Gates (`[propext, Classical.choice, Quot.sound]` Only) -/
+/-! ## 5. Axiom-Purity Gates (`[propext, Classical.choice, Quot.sound]` Only) -/
 
 #trjitt_verify_axioms WinReindexRel.refl
 #trjitt_verify_axioms WinReindexRel.wf
@@ -1503,17 +1173,5 @@ end NonVacuityWitnesses
 #trjitt_verify_axioms winReindexRel_runState_eq
 #trjitt_verify_axioms winReindexRel_sound
 #trjitt_verify_axioms rewriteDomWindowsWith_rel
-#trjitt_verify_axioms rewriteDomWindows_rel
-#trjitt_verify_axioms rewriteDomWindows_wf
-#trjitt_verify_axioms domWindowHoistPass
-#trjitt_verify_axioms domWindowHoistPass_numSlots_eq
-#trjitt_verify_axioms optimizePackedCoreHoisted
-#trjitt_verify_axioms optimizePackedCoreHoisted_numSlots_eq
-#trjitt_verify_axioms optimizePackedArenaHoisted
-#trjitt_verify_axioms optimizePackedArenaHoisted_numSlots_eq
-#trjitt_verify_axioms witness_intraBlock_slice_collapse
-#trjitt_verify_axioms witness_dualBase_slice_collapse
-#trjitt_verify_axioms witness_diamond_idom_and_unify
-#trjitt_verify_axioms witness_clobber_and_call_semantics
 
 end Trjitt.Ir

@@ -1,5 +1,5 @@
 import Trjitt.Ir.FastFrontend
-import Trjitt.Ir.Passes
+import Trjitt.Ir.PassBase
 
 /-! Semantic coverage for pruning. Machine-plan well-formedness alone would
     also hold for an empty block array. The result here is positive coverage

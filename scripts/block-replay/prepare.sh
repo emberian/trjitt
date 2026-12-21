@@ -16,8 +16,13 @@ git -C "$repo" archive 527662e558dc9c39d155ac2cca1cbf4d8034a706 \
 if [[ $# -ge 4 ]]; then
   mv "$dest/trjitt" "$dest/baseline"
   mkdir "$dest/trjitt"
-  git -C "$repo" archive "$4" Trjitt Trjitt.lean Arm Specs Tactics ZellicX86 waterfall \
-    waterfall.lean ffi include lean-toolchain lake-manifest.json lakefile.lean \
+  # Revisions before the waterfall library was dropped still need it to build.
+  vendored=()
+  if git -C "$repo" cat-file -e "$4:waterfall.lean" 2>/dev/null; then
+    vendored=(waterfall waterfall.lean)
+  fi
+  git -C "$repo" archive "$4" Trjitt Trjitt.lean Arm Specs Tactics ZellicX86 \
+    ${vendored[@]+"${vendored[@]}"} ffi include lean-toolchain lake-manifest.json lakefile.lean \
     | tar -C "$dest/trjitt" -xf -
 fi
 git -C "$svm" archive 1a8ed5433064b1c7fecd127926196cf77ac787d1 \

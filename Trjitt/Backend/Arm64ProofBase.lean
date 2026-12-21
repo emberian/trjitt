@@ -866,31 +866,11 @@ theorem stepSpec_orrReg64 (zones : ZoneMap) (addr : BitVec 64)
 
 private theorem and_0xff_eq_setWidth8 (x : BitVec 64) :
     x &&& 0xFF#64 = BitVec.setWidth 64 (BitVec.setWidth 8 x) := by
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_and, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofNat, hi, decide_true, Bool.true_and]
-  by_cases h8 : i < 8
-  · have hm : (0xFF : Nat).testBit i = true := by revert i h8; decide
-    simp [h8, hm]
-  · have hm : (0xFF : Nat).testBit i = false := by
-      rw [Nat.testBit_eq_decide_div_mod_eq]
-      have hpow : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (show 8 ≤ i by omega)
-      have hd : 0xFF / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-      simp [hd]
-    simp [h8, hm]
+  trjitt_bv_arith
 
 private theorem and_0xffff_eq_setWidth16 (x : BitVec 64) :
     x &&& 0xFFFF#64 = BitVec.setWidth 64 (BitVec.setWidth 16 x) := by
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_and, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofNat, hi, decide_true, Bool.true_and]
-  by_cases h16 : i < 16
-  · have hm : (0xFFFF : Nat).testBit i = true := by revert i h16; decide
-    simp [h16, hm]
-  · have hm : (0xFFFF : Nat).testBit i = false := by
-      rw [Nat.testBit_eq_decide_div_mod_eq]
-      have hpow : 2 ^ 16 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (show 16 ≤ i by omega)
-      have hd : 0xFFFF / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-      simp [hd]
-    simp [h16, hm]
+  trjitt_bv_arith
 
 theorem stepSpec_uxtb64 (zones : ZoneMap) (addr : BitVec 64)
     (rd rn : BitVec 5) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) :

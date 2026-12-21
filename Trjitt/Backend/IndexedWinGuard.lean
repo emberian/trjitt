@@ -77,18 +77,7 @@ section AlgebraicCore
     zero-extended lower 32-bit offset: `((x >>> 32) <<< 32) + zext64(lo32(x)) = x`. -/
 theorem bv64_hi32_lo32_decomp (x : BitVec 64) :
     ((x >>> 32) <<< 32) + (x.setWidth 32).setWidth 64 = x := by
-  have h1 : (((x >>> 32) <<< 32) + (x.setWidth 32).setWidth 64).toNat = x.toNat := by
-    rw [BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight,
-        BitVec.toNat_setWidth, BitVec.toNat_setWidth]
-    have hx : x.toNat < 2 ^ 64 := x.isLt
-    have hdiv : x.toNat / 2 ^ 32 < 2 ^ 32 := by omega
-    have hmod1 : (x.toNat / 2 ^ 32) * 2 ^ 32 < 2 ^ 64 := by omega
-    have hlo : x.toNat % 2 ^ 32 < 2 ^ 64 := by omega
-    rw [Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq,
-        Nat.mod_eq_of_lt hmod1, Nat.mod_eq_of_lt hlo]
-    have hrecomb : (x.toNat / 2 ^ 32) * 2 ^ 32 + x.toNat % 2 ^ 32 = x.toNat := by omega
-    rw [hrecomb, Nat.mod_eq_of_lt hx]
-  exact BitVec.eq_of_toNat_eq h1
+  trjitt_bv_arith
 
 /-- **Wrapping `BitVec 64` `adj_base` Ring Identity:**
     For ANY `hostPtr winStart : BitVec 64`, letting `tag := winStart >>> 32` and
@@ -1010,14 +999,7 @@ theorem signedWindowMiss (len : UInt64) (span : UInt32) (off : BitVec 32)
     (hl : len.toNat ≤ 2 ^ 32) :
     decide ((len.toBitVec - span.toUInt64.toBitVec).toInt < (off.setWidth 64).toInt) =
       decide (len.toNat < span.toNat + off.toNat) := by
-  have hs : span.toUInt64.toBitVec.toNat = span.toNat := UInt32.toNat_toUInt64 _
-  have hl' : len.toBitVec.toNat = len.toNat := rfl
-  have := off.isLt
-  have hspan : span.toNat < 2^32 := span.toBitVec.isLt
-  have hsub := Nat.sub_add_cancel (show span.toNat ≤ 2^64 by omega)
-  rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond, BitVec.toNat_sub, BitVec.toNat_setWidth, hs, hl']
-  rw [Bool.eq_iff_iff, decide_eq_true_eq, decide_eq_true_eq]
-  split <;> split <;> omega
+  trjitt_bv_arith
 
 #trjitt_verify_axioms stepSpec_cmpWindow
 #trjitt_verify_axioms signedWindowMiss

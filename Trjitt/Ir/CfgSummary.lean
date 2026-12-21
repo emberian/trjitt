@@ -15,9 +15,6 @@ Computes the canonical CSR basic-block layout, Reverse Post-Order (`rpoOrder`), 
   * `.callSyscall` reads `r1..r5` (`0x003E`), clobbers `r0..r5` (`0x003F`), and preserves `r6..r10`.
   * `.callImm tgt` reads `0x003E &&& liveIn[callee]` when `tgt` is a leader block, clobbers `r0..r5` (`0x003F`),
     and preserves `r6..r10`.
-- **Zero Exponential Recursion:** `regLiveAfter` performs a strictly linear straight-line scan within
-  the enclosing basic block plus an `O(1)` `blockLiveOut` bit-test (zero `O(2^32)` CFG tree DFS), and
-  `computeBlockSlotLiveAfter` produces exact per-slot `UInt16` live-after masks for a basic block in `O(B)`.
 
 Zero `sorry`, zero `bv_decide`, zero `native_decide`, zero `Array (Option ...)`, zero runtime validators.
 -/
@@ -114,36 +111,7 @@ namespace CfgSummary
   let off := 4 * pc
   if off + 4 ≤ cfg.pcToBlock.size then readU32LE cfg.pcToBlock off else noBlockId
 
-/-- `O(1)` predecessor count of block `b`. -/
-@[inline] def getPredCount (cfg : CfgSummary) (b : Nat) : UInt16 :=
-  let off := 2 * b
-  if off + 2 ≤ cfg.predCount.size then readU16LE cfg.predCount off else 0
-
-/-- `O(1)` unique intra-function predecessor block ID (`0xFFFFFFFF` unless `predCount == 1`
-    and block is neither `entryPc` nor a `callImm` target). -/
-@[inline] def getSinglePred (cfg : CfgSummary) (b : Nat) : UInt32 :=
-  let off := 4 * b
-  if off + 4 ≤ cfg.singlePred.size then readU32LE cfg.singlePred off else noBlockId
-
-/-- `O(1)` `UInt16` register bitmask (`bits 0..10`) live at entry of block `b`. -/
-@[inline] def blockLiveIn (cfg : CfgSummary) (b : Nat) : UInt16 :=
-  let off := 2 * b
-  if off + 2 ≤ cfg.liveIn.size then readU16LE cfg.liveIn off else 0x07FF
-
-/-- `O(1)` `UInt16` register bitmask (`bits 0..10`) live at exit of block `b`. -/
-@[inline] def blockLiveOut (cfg : CfgSummary) (b : Nat) : UInt16 :=
-  let off := 2 * b
-  if off + 2 ≤ cfg.liveOut.size then readU16LE cfg.liveOut off else 0x07FF
-
 end CfgSummary
-
-/-- Top-level `O(1)` accessor for `cfg.liveIn[b]`. -/
-@[inline] def blockLiveIn (cfg : CfgSummary) (b : Nat) : UInt16 :=
-  cfg.blockLiveIn b
-
-/-- Top-level `O(1)` accessor for `cfg.liveOut[b]`. -/
-@[inline] def blockLiveOut (cfg : CfgSummary) (b : Nat) : UInt16 :=
-  cfg.blockLiveOut b
 
 /-! ## 2. Exact `UInt16` Register Bitmasks & Per-Op Transfer Functions -/
 
@@ -169,9 +137,6 @@ abbrev calleeSavedMask : UInt16 := 0x07C0
 /-- Number of 16-byte `PackedIrProg` slots spanned by an `IrOpView` (`≥ 1`), routed through `OpMeta`. -/
 @[inline] def cfgOpStride (op : IrOpView) : Nat :=
   op.slotStride
-
-theorem cfgOpStride_pos (op : IrOpView) : 0 < cfgOpStride op :=
-  op.slotStride_pos
 
 /-- Canonical `OpMeta` agreement: `IrOpView.slotStride` agrees identically with `cfgOpStride`. -/
 theorem slotStride_eq_cfgOpStride (op : IrOpView) : op.slotStride = cfgOpStride op := rfl
@@ -261,28 +226,6 @@ def opUseDefMasks (p : PackedIrProg) (pc : Nat) (op : IrOpView) : UInt16 × UInt
 theorem opUseDefMasks_snd_eq_defRegMask (p : PackedIrProg) (pc : Nat) (op : IrOpView)
     (hne : op ≠ .exit) : (opUseDefMasks p pc op).2 = op.defRegMask := by
   cases op <;> first | rfl | exact absurd rfl hne
-
-/-- Backward single-op liveness transfer `liveBefore = use ||| (liveAfter &&& ~~~def)`. -/
-@[inline] def stepOpLiveBack (p : PackedIrProg) (pc : Nat) (op : IrOpView)
-    (liveAfter : UInt16) : UInt16 :=
-  match op with
-  | .exit => exitUseMask
-  | _ =>
-    let (u, d) := opUseDefMasks p pc op
-    u ||| (liveAfter &&& (~~~d))
-
-/-- Callee-aware backward single-op liveness transfer using `cfg.liveIn[callee]` on `.callImm`. -/
-@[inline] def stepOpLiveBackWithCfg (p : PackedIrProg) (cfg : CfgSummary) (pc : Nat)
-    (op : IrOpView) (liveAfter : UInt16) : UInt16 :=
-  match op with
-  | .exit => exitUseMask
-  | .callImm tgt =>
-    let cb := cfg.blockOfPc tgt.toNat
-    let argMask :=
-      if cb.toNat < cfg.numBlocks then callArgMask &&& cfg.blockLiveIn cb.toNat
-      else callArgMask
-    argMask ||| (liveAfter &&& (~~~callClobberMask))
-  | _ => stepOpLiveBack p pc op liveAfter
 
 /-! ## 3. Single Linear Leader Partition (`partitionBlocksLoop`) & Structural Proofs -/
 
@@ -734,142 +677,7 @@ def buildCfgSummary (p : PackedIrProg) : CfgSummary :=
     hasSyscalls      := aux.hasSyscalls
     hasCallReg       := aux.hasCallReg }
 
-/-! ## 5. Single-Block Per-Slot Liveness & `O(1)` Non-Recursive `regLiveAfter` -/
-
-/-- Collect valid op start PCs inside `[cur, endPc)` in linear `O(endPc - cur)` time. -/
-private def collectBlockOpPcs (p : PackedIrProg) (cur endPc : Nat) (acc : Array Nat) : Array Nat :=
-  if h : cur < endPc then
-    let op := p.getSlot cur
-    let stride := cfgOpStride op
-    let acc' := acc.push cur
-    if cfgOpIsTerminator op then acc'
-    else
-      have : endPc - (cur + stride) < endPc - cur := by have := cfgOpStride_pos op; omega
-      collectBlockOpPcs p (cur + stride) endPc acc'
-  else acc
-termination_by endPc - cur
-
-/-- Compute exact per-slot `UInt16` live-after masks for all slots in `[startPc, endPc)`
-    in a single linear backward sweep (`O(endPc - startPc)` time, zero CFG recursion).
-    Entry `res[pc - startPc]` is the exact mask of registers live immediately AFTER `pc`. -/
-def computeBlockSlotLiveAfter (p : PackedIrProg) (startPc endPc : Nat) (outMask : UInt16) :
-    Array UInt16 :=
-  if endPc ≤ startPc then #[]
-  else
-    let len := endPc - startPc
-    let opPcs := collectBlockOpPcs p startPc endPc (Array.mkEmpty len)
-    Id.run do
-      let mut res := Array.replicate len outMask
-      let mut live := outMask
-      let mut i := opPcs.size
-      while i > 0 do
-        i := i - 1
-        let pc := opPcs[i]!
-        if pc ≥ startPc && pc - startPc < len then
-          res := res.set! (pc - startPc) live
-        live := stepOpLiveBack p pc (p.getSlot pc) live
-      return res
-
-/-- Callee-aware version of `computeBlockSlotLiveAfter` for block `b` using `cfg.blockLiveOut b`
-    and `cfg.blockLiveIn callee` on `.callImm`. -/
-def computeBlockSlotLiveAfterWithCfg (p : PackedIrProg) (cfg : CfgSummary) (b : Nat) :
-    Array UInt16 :=
-  if b ≥ cfg.numBlocks || b ≥ cfg.blockStart.size || b ≥ cfg.blockEnd.size then #[]
-  else
-    let startPc := cfg.blockStart[b]!.toNat
-    let endPc := cfg.blockEnd[b]!.toNat
-    let outMask := cfg.blockLiveOut b
-    if endPc ≤ startPc then #[]
-    else
-      let len := endPc - startPc
-      let opPcs := collectBlockOpPcs p startPc endPc (Array.mkEmpty len)
-      Id.run do
-        let mut res := Array.replicate len outMask
-        let mut live := outMask
-        let mut i := opPcs.size
-        while i > 0 do
-          i := i - 1
-          let pc := opPcs[i]!
-          if pc ≥ startPc && pc - startPc < len then
-            res := res.set! (pc - startPc) live
-          live := stepOpLiveBackWithCfg p cfg pc (p.getSlot pc) live
-        return res
-
-/-- Binary-search `cfg.blockStart` to find the enclosing basic-block ID for `pc` (`O(log B)`). -/
-def findEnclosingBlock (cfg : CfgSummary) (pc : Nat) : UInt32 :=
-  let direct := cfg.blockOfPc pc
-  if direct != noBlockId then direct
-  else
-    let n := min cfg.blockStart.size cfg.blockEnd.size
-    if n == 0 then noBlockId
-    else
-      Id.run do
-        let mut lo : Nat := 0
-        let mut hi : Nat := n
-        let mut fuel := n + 1
-        while lo + 1 < hi && fuel > 0 do
-          fuel := fuel - 1
-          let mid := (lo + hi) / 2
-          if cfg.blockStart[mid]!.toNat ≤ pc then
-            lo := mid
-          else
-            hi := mid
-        if lo < n && cfg.blockStart[lo]!.toNat ≤ pc && pc < cfg.blockEnd[lo]!.toNat then
-          return lo.toUInt32
-        else
-          return noBlockId
-
-/-- Straight-line forward liveness probe inside a single basic block `[cur, endPc)` for register `r`. -/
-private def regLiveForwardInBlock (p : PackedIrProg) (cfg : CfgSummary)
-    (cur endPc : Nat) (outMask : UInt16) (rBit : UInt16) : Bool :=
-  if h : cur < endPc then
-    let op := p.getSlot cur
-    match op with
-    | .exit => (exitUseMask &&& rBit) != 0
-    | .callImm tgt =>
-      let cb := cfg.blockOfPc tgt.toNat
-      let argMask :=
-        if cb.toNat < cfg.numBlocks then callArgMask &&& cfg.blockLiveIn cb.toNat
-        else callArgMask
-      if (argMask &&& rBit) != 0 then true
-      else if (callClobberMask &&& rBit) != 0 then false
-      else (outMask &&& rBit) != 0
-    | _ =>
-      let (u, d) := opUseDefMasks p cur op
-      if (u &&& rBit) != 0 then true
-      else if (d &&& rBit) != 0 then false
-      else if cfgOpIsTerminator op then (outMask &&& rBit) != 0
-      else
-        let stride := cfgOpStride op
-        have : endPc - (cur + stride) < endPc - cur := by have := cfgOpStride_pos op; omega
-        regLiveForwardInBlock p cfg (cur + stride) endPc outMask rBit
-  else
-    (outMask &&& rBit) != 0
-termination_by endPc - cur
-
-/-- **Fast Non-Recursive Register Liveness Query (`regLiveAfter`):**
-    Returns `true` iff register `r` may be live immediately after executing the op at `pc`.
-    Zero CFG recursion (`O(1)` at block-tail ops via `blockLiveOut`; strictly linear straight-line
-    inside the enclosing block otherwise, with zero heap allocations). -/
-def regLiveAfter (p : PackedIrProg) (cfg : CfgSummary) (pc : Nat) (r : Reg) : Bool :=
-  let rBit := regBit r
-  if rBit == 0 then false
-  else
-    let bid := findEnclosingBlock cfg pc
-    if bid == noBlockId || bid.toNat ≥ cfg.blockEnd.size then true
-    else
-      let op := p.getSlot pc
-      if op == .exit then false
-      else
-        let endPc := cfg.blockEnd[bid.toNat]!.toNat
-        let outMask := cfg.blockLiveOut bid.toNat
-        if cfgOpIsTerminator op then
-          (outMask &&& rBit) != 0
-        else
-          let nextPc := pc + cfgOpStride op
-          regLiveForwardInBlock p cfg nextPc endPc outMask rBit
-
-/-! ## 6. Structural Coherence & ABI Hygiene Theorems -/
+/-! ## 5. Structural Coherence & ABI Hygiene Theorems -/
 
 theorem exitUseMask_r0_only :
     (exitUseMask &&& regBit 0) ≠ 0 ∧
@@ -975,7 +783,6 @@ theorem buildCfgSummary_blocks_disjoint (p : PackedIrProg) (hsmall : p.numSlots 
 
 #trjitt_verify_axioms writeU16LE_eq_fast
 #trjitt_verify_axioms writeU32LE_eq_fast
-#trjitt_verify_axioms cfgOpStride_pos
 #trjitt_verify_axioms slotStride_eq_cfgOpStride
 #trjitt_verify_axioms isBlockTerminator_eq_cfgOpIsTerminator
 #trjitt_verify_axioms opUseDefMasks_snd_eq_defRegMask

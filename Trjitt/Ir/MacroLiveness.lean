@@ -24,12 +24,7 @@ Foundational verification engine for `Trjitt.Ir.MacroRules` (`0 sorry`, `0` runt
    - Proves that any untouched op at `pc` preserves `LiveRel` across `stepPackedIr`, including
      `coldMidBlock = true` `rawText` execution, `callSyscall` (`SyscallPcWf`), `callImm` frames,
      and `fastWin*` window independence via `execFastWinLoad_eq_load` / `execFastWinStore_eq_store`.
-3. **Generic Multi-Step Macro Lifter (`sim_stepMacroCond`, `StepChain`):**
-   - Reduces all 17 pure/branching `MacroKind`s (`rot64Imm`, `rot32Imm`, `csel64`, `boolCset64`,
-     `satSub64`, `uMin64`, `uMax64`, `zextShift64`, `sextShift64`, `ubfx64`, `shiftAdd64`,
-     `leaImm64`, `u128Add`, `u128Sub`, `constUdiv64`, `constUdiv32`, `pubkeyEqBranch`) to straight-line
-     step chains with zero duplicated fuel / `haltSpan` / `contSpan` induction!
-4. **Intra-Block Dominating Window Spec (`WinSpec` & `WinSpecValid`):**
+3. **Intra-Block Dominating Window Spec (`WinSpec` & `WinSpecValid`):**
    - Guarantees `winLoadPair64`, `winStorePair64`, and `pubkeyEqBranch` fast-path window accesses
      match `GuestMem.loadWithCfg` / `storeWithCfg` unconditionally for all `PackedIrProg`s.
 -/
@@ -1104,7 +1099,7 @@ theorem winFact_store_eq_storeWithCfg {vm : VmState} {lw : LiveWindow} {wf : Win
     unfold GuestMem.store; simp [hns, hni, hsub, hrw, writeRegionBytes]
   | rodata => exact absurd hreg hnero
 
-/-! ## 6. Generic Multi-Step Pure/Branching Macro Lifter (`sim_stepMacroCond`) -/
+/-! ## 6. Exact `Int64` Compute-Unit Debit Arithmetic -/
 
 private theorem int64_sub_toInt_exact (cu : Int64) (j : Nat) (hj : (j : Int) ≤ cu.toInt) :
     (cu - Int64.ofInt (j : Int)).toInt = cu.toInt - (j : Int) := by
@@ -1141,159 +1136,6 @@ theorem int64_sub_succ (cu : Int64) (j : Nat) :
     rw [this, BitVec.ofInt_add]; rfl
   rw [h1, BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg,
       BitVec.neg_add, BitVec.sub_eq_add_neg, BitVec.add_assoc]
-
-private theorem packedRunState_zero (p : PackedIrProg) (sys : SyscallHandler) (s : PackedIrState) :
-    packedSemantics.runState p sys 0 s = .halt .outOfCompute s.vm := by
-  rw [PackedSemantics.runState]
-
-private theorem packedRunState_succ_cont (p : PackedIrProg) (sys : SyscallHandler) (m : Nat)
-    {s s' : PackedIrState} (h : stepPackedIr p sys s = .cont s') :
-    packedSemantics.runState p sys (m + 1) s = packedSemantics.runState p sys m s' := by
-  rw [PackedSemantics.runState]
-  have hst : packedSemantics.step p sys s = .cont s' := h
-  rw [hst]
-
-/-- Inductive chain of `k` pure `.cont` steps in `p1` (preserving `frames` and `mem`,
-    decrementing `cu` by 1 each step, advancing `pc` according to `oocPc`). -/
-inductive StepChain (p1 : PackedIrProg) (sys : SyscallHandler) (oocPc : Nat → Nat) (baseVm : VmState) :
-    Nat → Nat → PackedIrState → PackedIrState → Prop where
-  | nil (j : Nat) (s : PackedIrState) : StepChain p1 sys oocPc baseVm j 0 s s
-  | cons {j rem : Nat} {s s' sFin : PackedIrState} :
-      stepPackedIr p1 sys s = .cont s' →
-      s'.vm.pc = oocPc (j + 1) →
-      s'.vm.cu = baseVm.cu - Int64.ofInt ((j + 1 : Nat) : Int) →
-      s'.vm.frames = baseVm.frames →
-      s'.vm.mem = baseVm.mem →
-      StepChain p1 sys oocPc baseVm (j + 1) rem s' sFin →
-      StepChain p1 sys oocPc baseVm j (rem + 1) s sFin
-
-theorem stepChain_runState_ge {p1 : PackedIrProg} {sys : SyscallHandler} {oocPc : Nat → Nat}
-    {baseVm : VmState} :
-    ∀ {j rem : Nat} {s sFin : PackedIrState},
-      StepChain p1 sys oocPc baseVm j rem s sFin →
-      ∀ n, rem ≤ n →
-        packedSemantics.runState p1 sys n s = packedSemantics.runState p1 sys (n - rem) sFin
-  | _, 0, _, _, .nil _ _, n, _ => by simp
-  | _, rem + 1, s, sFin, .cons hstep _ _ _ _ hrest, n, hle => by
-    obtain ⟨m, rfl⟩ : ∃ m, n = m + 1 := ⟨n - 1, by omega⟩
-    rw [packedRunState_succ_cont p1 sys m hstep]
-    have ih := stepChain_runState_ge hrest m (by omega)
-    have hsub : m + 1 - (rem + 1) = m - rem := by omega
-    rw [hsub]; exact ih
-
-theorem stepChain_runState_lt {p1 : PackedIrProg} {sys : SyscallHandler} {oocPc : Nat → Nat}
-    {baseVm : VmState} :
-    ∀ {j rem : Nat} {s sFin : PackedIrState},
-      StepChain p1 sys oocPc baseVm j rem s sFin →
-      ∀ n, 1 ≤ n → n ≤ rem →
-        ∃ sn : PackedIrState, packedSemantics.runState p1 sys n s = .halt .outOfCompute sn.vm ∧
-          sn.vm.pc = oocPc (j + n) ∧
-          sn.vm.cu = baseVm.cu - Int64.ofInt ((j + n : Nat) : Int) ∧
-          sn.vm.frames = baseVm.frames ∧
-          sn.vm.mem = baseVm.mem
-  | _, 0, _, _, .nil _ _, n, h1, hle => by omega
-  | j, rem + 1, s, sFin, .cons hstep hpc hcu hfr hmem hrest, n, h1, hle => by
-    obtain ⟨m, rfl⟩ : ∃ m, n = m + 1 := ⟨n - 1, by omega⟩
-    rw [packedRunState_succ_cont p1 sys m hstep]
-    cases m with
-    | zero =>
-      rw [packedRunState_zero]
-      exact ⟨_, rfl, hpc, hcu, hfr, hmem⟩
-    | succ m' =>
-      obtain ⟨sn, hrun, hpc', hcu', hfr', hmem'⟩ := stepChain_runState_lt hrest (m' + 1) (by omega) (by omega)
-      refine ⟨sn, hrun, ?_, ?_, hfr', hmem'⟩
-      · have : j + 1 + (m' + 1) = j + (m' + 1 + 1) := by omega
-        rwa [this] at hpc'
-      · have : j + 1 + (m' + 1) = j + (m' + 1 + 1) := by omega
-        rwa [this] at hcu'
-
-/-- **Universal `stepMacroCond` → `PackedStepSim` Lifter (`sim_stepMacroCond`):**
-    Given a `StepChain` in `p1` of length `min (cu.toNat) (max 1 cost)` matching `oocPc`,
-    immediately closes `PackedStepSim` for ALL `fuel : Nat`, BOTH `cu < cost` (`.halt`/`.haltSpan`)
-    AND `cu ≥ cost` (`.cont`/`.contSpan`)! -/
-theorem sim_stepMacroCond {p2 p1 : PackedIrProg} {sys : SyscallHandler}
-    {R : PackedIrState → PackedIrState → Prop}
-    {s2 s1 nextSt : PackedIrState} {cost : Nat} {oocPc : Nat → Nat}
-    (hcuPos : ¬ s1.vm.cu ≤ 0)
-    (hobs : VmObsEq s2.vm s1.vm)
-    (hstep2 : stepPackedIr p2 sys s2 = stepMacroCond s2 cost oocPc nextSt)
-    (hshort : s1.vm.cu.toInt < (Nat.max 1 cost : Int) →
-      ∃ sEnd, StepChain p1 sys oocPc s1.vm 0 s1.vm.cu.toInt.toNat s1 sEnd ∧
-              sEnd.vm.pc = oocPc s1.vm.cu.toInt.toNat ∧
-              sEnd.vm.cu = 0 ∧
-              sEnd.vm.frames = s1.vm.frames ∧
-              sEnd.vm.mem = s1.vm.mem)
-    (hfull : ¬ s1.vm.cu.toInt < (Nat.max 1 cost : Int) →
-      ∃ sFin, StepChain p1 sys oocPc s1.vm 0 (Nat.max 1 cost) s1 sFin ∧ R nextSt sFin) :
-    PackedStepSim p2 p1 sys R s2 s1 := by
-  obtain ⟨hpcEq, hcuEq, hfrEq, hmemEq⟩ := hobs
-  have hcuGt : 0 < s1.vm.cu.toInt := by
-    have : ¬ s1.vm.cu.toInt ≤ 0 := fun h => hcuPos (Int64.le_iff_toInt_le.mpr h)
-    omega
-  unfold PackedStepSim
-  rw [hstep2]
-  dsimp only [stepMacroCond]
-  rw [hcuEq]
-  by_cases hlt : s1.vm.cu.toInt < (Nat.max 1 cost : Int)
-  · simp only [hlt, ↓reduceIte]
-    obtain ⟨sEnd, hchain, hpcE, hcuE, hfrE, hmemE⟩ := hshort hlt
-    have hkPos : 1 ≤ s1.vm.cu.toInt.toNat := by omega
-    by_cases hk1 : s1.vm.cu.toInt.toNat ≤ 1
-    · simp only [hk1, ↓reduceIte]
-      have hkEq : s1.vm.cu.toInt.toNat = 1 := by omega
-      intro n
-      have hge := stepChain_runState_ge hchain (n + 1) (by omega)
-      rw [hge]
-      cases n with
-      | zero =>
-        simp only [hkEq, Nat.sub_self]
-        rw [packedRunState_zero]
-        exact ⟨rfl, by rw [← hkEq]; exact hpcE.symm, hcuE.symm, hfrEq.trans hfrE.symm, hmemEq.trans hmemE.symm, fun h => by cases h⟩
-      | succ m =>
-        have hrem : m + 1 + 1 - s1.vm.cu.toInt.toNat = (m + 1 - 1) + 1 := by omega
-        rw [hrem, runState_cu_le_zero p1 sys sEnd (by rw [hcuE]; decide)]
-        exact ⟨rfl, hpcE.symm, hcuE.symm, hfrEq.trans hfrE.symm, hmemEq.trans hmemE.symm, fun h => by cases h⟩
-    · simp only [hk1, ↓reduceIte]
-      intro n
-      by_cases hle : s1.vm.cu.toInt.toNat - 1 ≤ n
-      · simp only [hle, ↓reduceIte]
-        have hge := stepChain_runState_ge hchain (n + 1) (by omega)
-        rw [hge]
-        by_cases heq : n + 1 = s1.vm.cu.toInt.toNat
-        · rw [heq, Nat.sub_self, packedRunState_zero]
-          exact ⟨rfl, hpcE.symm, hcuE.symm, hfrEq.trans hfrE.symm, hmemEq.trans hmemE.symm, fun h => by cases h⟩
-        · have hpos : n + 1 - s1.vm.cu.toInt.toNat = (n - s1.vm.cu.toInt.toNat) + 1 := by omega
-          rw [hpos, runState_cu_le_zero p1 sys sEnd (by rw [hcuE]; decide)]
-          exact ⟨rfl, hpcE.symm, hcuE.symm, hfrEq.trans hfrE.symm, hmemEq.trans hmemE.symm, fun h => by cases h⟩
-      · simp only [hle, ↓reduceIte]
-        obtain ⟨sn, hrun, hpc', hcu', hfr', hmem'⟩ := stepChain_runState_lt hchain (n + 1) (by omega) (by omega)
-        rw [hrun]
-        exact ⟨rfl, by simpa using hpc'.symm, by simpa using hcu'.symm,
-               hfrEq.trans hfr'.symm, hmemEq.trans hmem'.symm, fun h => by cases h⟩
-  · simp only [hlt, ↓reduceIte]
-    obtain ⟨sFin, hchain, hR⟩ := hfull hlt
-    by_cases hc1 : Nat.max 1 cost ≤ 1
-    · simp only [hc1, ↓reduceIte]
-      have hcEq : Nat.max 1 cost = 1 := by
-        have : 1 ≤ Nat.max 1 cost := Nat.le_max_left 1 cost
-        omega
-      rw [hcEq] at hchain
-      cases hchain with
-      | cons hst1 _ _ _ _ hnil =>
-        cases hnil
-        exact ⟨sFin, hst1, hR⟩
-    · simp only [hc1, ↓reduceIte]
-      intro n
-      by_cases hle : Nat.max 1 cost - 1 ≤ n
-      · simp only [hle, ↓reduceIte]
-        have hge := stepChain_runState_ge hchain (n + 1) (by omega)
-        refine ⟨sFin, hR, ?_⟩
-        rw [hge]; congr 1; omega
-      · simp only [hle, ↓reduceIte]
-        obtain ⟨sn, hrun, hpc', hcu', hfr', hmem'⟩ := stepChain_runState_lt hchain (n + 1) (by omega) (by omega)
-        rw [hrun]
-        exact ⟨rfl, by simpa using hpc'.symm, by simpa using hcu'.symm,
-               hfrEq.trans hfr'.symm, hmemEq.trans hmem'.symm, fun h => by cases h⟩
 
 /-! ## 7. Pure-Kernel `BitVec` Helpers for Macro Idioms -/
 
@@ -3095,7 +2937,6 @@ theorem liveStep_untouched_op {p2 p1 : PackedIrProg} {sys : SyscallHandler}
 #trjitt_verify_axioms computeVerifiedLiveness_sound
 #trjitt_verify_axioms winFact_load_eq_loadWithCfg
 #trjitt_verify_axioms winFact_store_eq_storeWithCfg
-#trjitt_verify_axioms sim_stepMacroCond
 #trjitt_verify_axioms udiv64_pos_imm_sext
 #trjitt_verify_axioms jmpCond_invert_evalJcc64
 

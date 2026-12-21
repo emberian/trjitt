@@ -138,14 +138,7 @@ section CoreLemmas
 
 private theorem nat_toUInt64_shl3_toNat {k : Nat} (hk : k < 8) :
     (k.toUInt64 <<< 3).toNat = k * 8 := by
-  have h1 : k.toUInt64.toNat = k := by
-    simp only [Nat.toUInt64, UInt64.toNat_ofNat']
-    exact Nat.mod_eq_of_lt (by omega)
-  have h3 : (3 : UInt64).toNat = 3 := rfl
-  rw [UInt64.toNat_shiftLeft, h1, h3]
-  have hmod : 3 % 64 = 3 := by decide
-  rw [hmod, Nat.shiftLeft_eq]
-  exact Nat.mod_eq_of_lt (by omega)
+  trjitt_bv_arith
 
 private theorem u64_getLsbD_shiftRight_lane (w : UInt64) {k bit : Nat} (hk : k < 8) (hb : bit < 8) :
     ((w >>> (k.toUInt64 <<< 3)).toUInt8).toBitVec.getLsbD bit =
@@ -207,30 +200,15 @@ private theorem u64_byte_or_shift_ne (w : UInt64) (b : UInt8) {j k : Nat}
   rw [hzero, Bool.or_false]
 
 private theorem u8_toUInt64_eq_nat (u : UInt8) : u.toUInt64 = u.toNat.toUInt64 := by
-  apply UInt64.eq_of_toBitVec_eq
-  apply BitVec.eq_of_toNat_eq
-  have hu : u.toNat = u.toBitVec.toNat := rfl
-  have hlt := u.toBitVec.isLt
-  change u.toUInt64.toNat = u.toNat.toUInt64.toNat
-  simp only [UInt8.toNat_toUInt64, Nat.toUInt64, UInt64.toNat_ofNat']
-  exact (Nat.mod_eq_of_lt (by omega)).symm
+  trjitt_bv_arith
 
 private theorem u8_sub8_toNat {u : UInt8} (hge : 8 ≤ u.toNat) :
     (u - 8).toNat = u.toNat - 8 := by
-  have hu : u.toNat = u.toBitVec.toNat := rfl
-  have hlt := u.toBitVec.isLt
-  change (u.toBitVec - 8#8).toNat = u.toBitVec.toNat - 8
-  rw [BitVec.toNat_sub]
-  simp only [BitVec.toNat_ofNat]
-  omega
+  trjitt_bv_arith
 
 private theorem u8_add1_toNat {u : UInt8} (hlt : u.toNat < 15) :
     (u + 1).toNat = u.toNat + 1 := by
-  have hu : u.toNat = u.toBitVec.toNat := rfl
-  change (u.toBitVec + 1#8).toNat = u.toBitVec.toNat + 1
-  rw [BitVec.toNat_add]
-  simp only [BitVec.toNat_ofNat]
-  omega
+  trjitt_bv_arith
 
 theorem wf_empty : X64Insn15.empty.Wf := by
   refine ⟨by decide, fun k _ _ => ?_⟩
@@ -393,15 +371,11 @@ private theorem u64_shr_toNat_eq (v s : UInt64) (hs : s.toNat < 64) :
 
 private theorem u32_toUInt8_toBitVec (v : UInt32) :
     v.toUInt8.toBitVec = BitVec.ofNat 8 v.toNat := by
-  apply BitVec.eq_of_toNat_eq
-  change v.toUInt8.toNat = (BitVec.ofNat 8 v.toNat).toNat
-  simp [UInt32.toNat_toUInt8, BitVec.toNat_ofNat]
+  trjitt_bv_arith
 
 private theorem u64_toUInt8_toBitVec (v : UInt64) :
     v.toUInt8.toBitVec = BitVec.ofNat 8 v.toNat := by
-  apply BitVec.eq_of_toNat_eq
-  change v.toUInt8.toNat = (BitVec.ofNat 8 v.toNat).toNat
-  simp [UInt64.toNat_toUInt8, BitVec.toNat_ofNat]
+  trjitt_bv_arith
 
 theorem wf_pushU16LE {i : X64Insn15} (hwf : i.Wf) (hlen : i.len.toNat + 2 ≤ 15) (v : UInt16) :
     (i.pushU16LE v).Wf := by

@@ -42,13 +42,7 @@ theorem hostRegOf_fin10 (r : Fin 10) : hostRegOf r.val.toUInt8 = hostReg r := by
   congr 1; exact Fin.ext (fin10_toUInt8_toNat r)
 
 theorem fin10_u8_beq_iff (a b : Fin 10) : (a.val.toUInt8 == b.val.toUInt8) = (a == b) := by
-  by_cases h : a = b
-  · subst h; simp
-  · have hne : a.val.toUInt8 ≠ b.val.toUInt8 := by
-      intro heq; apply h; apply Fin.ext
-      have := congrArg UInt8.toNat heq
-      rw [fin10_toUInt8_toNat, fin10_toUInt8_toNat] at this; exact this
-    simp [beq_eq_false_iff_ne.mpr hne, beq_eq_false_iff_ne.mpr h]
+  trjitt_bv_arith
 
 theorem hostReg_ne_rsp (r : Fin 10) : hostReg r ≠ rsp := by revert r; decide
 theorem hostReg_ne_x64Cu (r : Fin 10) : hostReg r ≠ x64Cu := by revert r; decide
@@ -315,19 +309,7 @@ def macroCuRefundVal (cuTaken cuAlt : UInt8) (taken : Bool) : Nat :=
 
 private theorem int32_ofNat_small_sext64 (n : Nat) (hlt : n < 256) :
     (Int32.ofInt (n : Int)).toBitVec.signExtend 64 = BitVec.ofNat 64 n := by
-  apply BitVec.eq_of_toNat_eq
-  have htoNat : (Int32.ofInt (n : Int)).toBitVec.toNat = n := by
-    change (BitVec.ofInt 32 (n : Int)).toNat = n
-    rw [BitVec.toNat_ofInt]
-    have hmod : (n : Int) % ((2 ^ 32 : Nat) : Int) = (n : Int) := Int.emod_eq_of_lt (by omega) (by omega)
-    rw [hmod]; exact Int.toNat_natCast n
-  have hmsb : (Int32.ofInt (n : Int)).toBitVec.msb = false := by
-    rw [BitVec.msb_eq_toInt, BitVec.toInt, htoNat]
-    have hlt2 : 2 * n < 2 ^ 32 := by omega
-    simp only [hlt2, ↓reduceIte]; exact decide_eq_false (by omega)
-  rw [BitVec.toNat_signExtend, hmsb]
-  simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero, BitVec.toNat_setWidth, htoNat,
-             BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show n < 2 ^ 64 by omega)]
+  trjitt_bv_arith
 
 /-- **Single-Source Universal `emitX64MacroCuRefund` Soundness (`LEA tmp, [r15 + diff]; CMOVcc r15, tmp`):**
     Proves directly on `X64EmitOps.emitX64MacroCuRefund` that for ANY `tmp ≠ x64Cu` (`rax`/`rcx`)
@@ -930,19 +912,11 @@ theorem x64Spec_macro_shiftAdd64 (prof : Profile) (zones : ZoneMap)
 
 private theorem bv_setWidth8_64_eq_and_ff (x : UInt64) :
     (x.toBitVec.setWidth 8).setWidth 64 = (x &&& 0xFF).toBitVec := by
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_setWidth, UInt64.toBitVec_and, BitVec.getLsbD_and, hi, decide_true, Bool.true_and]
-  have hm : (0xFF : UInt64).toBitVec.getLsbD i = decide (i < 8) :=
-    (show ∀ k : Fin 64, (0xFF : UInt64).toBitVec.getLsbD k.val = decide (k.val < 8) by decide) ⟨i, hi⟩
-  rw [hm]; cases decide (i < 8) <;> simp
+  trjitt_bv_arith
 
 private theorem bv_setWidth16_64_eq_and_ffff' (x : UInt64) :
     (x.toBitVec.setWidth 16).setWidth 64 = (x &&& 0xFFFF).toBitVec := by
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_setWidth, UInt64.toBitVec_and, BitVec.getLsbD_and, hi, decide_true, Bool.true_and]
-  have hm : (0xFFFF : UInt64).toBitVec.getLsbD i = decide (i < 16) :=
-    (show ∀ k : Fin 64, (0xFFFF : UInt64).toBitVec.getLsbD k.val = decide (k.val < 16) by decide) ⟨i, hi⟩
-  rw [hm]; cases decide (i < 16) <;> simp
+  trjitt_bv_arith
 
 /-- **Macro 5/19 (`.zextShift64`) Soundness (All 3 Canonical Widths `8`/`16`/`32`):**
     Directly certifies 1-instruction `MOVZX8_64`/`MOVZX16_64`/`MOV32` inside

@@ -166,10 +166,7 @@ theorem fastWinStore (ws : UInt8) (dst src : Reg) (off : Int16) (d : UInt16)
 theorem frameAddress (fp : BitVec 64) (off : Int16) (lo : -4096 ≤ off.toInt) :
     fp - 4096#64 + BitVec.ofNat 64 (off.toInt + 4096).toNat =
       fp + BitVec.ofInt 64 off.toInt := by
-  rw [show BitVec.ofNat 64 (off.toInt + 4096).toNat = BitVec.ofInt 64 (off.toInt + 4096) by
-    rw [← BitVec.ofInt_natCast, Int.toNat_of_nonneg (by omega)]]
-  rw [BitVec.ofInt_add, BitVec.add_comm (BitVec.ofInt 64 off.toInt), ← BitVec.add_assoc]
-  exact congrArg (· + BitVec.ofInt 64 off.toInt) (BitVec.sub_add_cancel fp 4096#64)
+  trjitt_bv_arith
 
 theorem frameScaledLoad (dst : Reg) (off : Int16) (hd : dst.toNat < 11)
     (fixed : fixedFrame4K env.ver env.cfg = true) (lo : -4096 ≤ off.toInt)

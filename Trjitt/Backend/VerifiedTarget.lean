@@ -50,7 +50,7 @@ theorem StepN.trans {MState : Type} {M : HostMachine MState} {k₁ k₂ : Nat} {
 
 /-! ## 2. Generic Stuttering Whole-CFG Simulation Over `PackedIrProg` -/
 
-/-- Abstract `PackedIrProg` stepper & fuel runner parameterizing Seam B before `Passes.lean` seals
+/-- Abstract `PackedIrProg` stepper & fuel runner parameterizing Seam B before `PackedSem.lean` seals
     the concrete `stepPackedIr` table. -/
 structure PackedSemantics where
   step : PackedIrProg → SyscallHandler → PackedIrState → PackedStepOutcome

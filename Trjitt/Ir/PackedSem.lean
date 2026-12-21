@@ -14,7 +14,8 @@ verified optimizer passes and target backends (`X64Target`, `Arm64Target`), cove
 - All 30 `IrOpView` tags and all 19 `MacroKind`s under the shared `(r0, r1, r2, r3, arg0, arg1)` ABI.
 - Exact sub-slot out-of-compute and short-fuel `shortVm` reporting.
 - Cold mid-block `callx` landing (`coldMidBlock = true`) stepping `rawText` until the next leader.
-- Zero-boxing direct raw verifier `verifyRawToPacked` (`0` `Array (Option Insn)` allocation).
+- Zero-boxing raw decode loop `verifyRawDecodeLoop` (`0` `Array (Option Insn)` allocation), the
+  reference of `FastFrontend`'s `@[csimp]` decoder.
 - `liftVerifiedProgram`, `liftVerifiedProgram_wf`, `liftVerifiedProgram_wf_of_bounds`, and
   `runPackedIrFuel_lift_eq_sbpf`.
 
@@ -1286,8 +1287,7 @@ private theorem packedRunState_succ (p : PackedIrProg) (sys : SyscallHandler) (n
         if extra ≤ n then .halt c vm' else .halt .outOfCompute (sv (n + 1)) := by
   rw [PackedSemantics.runState]; rfl
 
-/-- Lock-step 1-to-1 helper for non-fusing passes (`affineOriginsPass`, `spillForwardPass`,
-    `frameAndWindowRcePass`) and untouched slots in fusion passes. -/
+/-- Lock-step 1-to-1 helper for non-fusing passes and untouched slots in fusion passes. -/
 theorem packedStepSim_of_lockstep {p2 p1 : PackedIrProg} {sys : SyscallHandler}
     {R : PackedIrState → PackedIrState → Prop} {s2 s1 : PackedIrState}
     (h1 : match stepPackedIr p2 sys s2, stepPackedIr p1 sys s1 with
@@ -1386,9 +1386,9 @@ theorem packedStepSim_runState {p2 p1 : PackedIrProg} {sys : SyscallHandler}
           exact ih (n - extra) (by omega) s2' s1' hR'
         · simp only [hle, ↓reduceIte] at hsn ⊢; exact hsn
 
-/-! ## 5. Zero-Boxing Direct Verifier (`verifyRawToPacked`) -/
+/-! ## 5. Zero-Boxing Raw Decode Loop (`verifyRawDecodeLoop`) -/
 
-/-- Pass 1 of `verifyRawToPacked`: decode `.text` straight into the 16B/slot `ByteArray` slab. -/
+/-- Decode `.text` straight into the 16B/slot `ByteArray` slab (Pass 1 of `FastFrontend.verifyRawToPackedExact`). -/
 def verifyRawDecodeLoop (ver : Version) (text : ByteArray) (numSlots : Nat)
     (pc : Nat) (slots : ByteArray) (permissive : Bool := false) : Except VerifyError ByteArray :=
   if h : pc < numSlots then
@@ -1413,189 +1413,6 @@ def verifyRawDecodeLoop (ver : Version) (text : ByteArray) (numSlots : Nat)
   else
     .ok slots
 termination_by numSlots - pc
-
-theorem verifyRawDecodeLoop_size (ver : Version) (text : ByteArray) (numSlots : Nat)
-    (pc : Nat) (slots slots' : ByteArray) (permissive : Bool := false)
-    (h : verifyRawDecodeLoop ver text numSlots pc slots permissive = .ok slots') :
-    slots'.size = slots.size := by
-  suffices hall : ∀ rem pc slots, numSlots - pc = rem →
-      verifyRawDecodeLoop ver text numSlots pc slots permissive = .ok slots' →
-      slots'.size = slots.size from hall (numSlots - pc) pc slots rfl h
-  intro rem
-  induction rem using Nat.strongRecOn with
-  | ind rem ih =>
-    intro pc slots hrem hloop
-    rw [verifyRawDecodeLoop] at hloop
-    split at hloop
-    · rename_i hlt
-      cases hdec : decodeAtWithMode ver text pc permissive with
-      | error _ => rw [hdec] at hloop; cases hloop
-      | ok insn =>
-        rw [hdec] at hloop; dsimp only at hloop
-        cases hr : readRawWord text pc with
-        | none => rw [hr] at hloop; cases hloop
-        | some w =>
-          rw [hr] at hloop; dsimp only at hloop
-          cases hreg : checkRegistersRaw ver pc w insn with
-          | error _ => rw [hreg] at hloop; cases hloop
-          | ok _ =>
-            rw [hreg] at hloop; dsimp only at hloop
-            cases hchk : checkInsnStaticWithMode ver pc numSlots insn permissive with
-            | error _ => rw [hchk] at hloop; cases hloop
-            | ok _ =>
-              rw [hchk] at hloop; dsimp only at hloop
-              have hpos := insn.slots_pos
-              have hsz := ih (numSlots - (pc + insn.slots)) (by omega) (pc + insn.slots) _ rfl hloop
-              simpa [writeU64LE_size] using hsz
-    · injection hloop with heq; subst heq; rfl
-
-private def rawSlotEmpty (slots : ByteArray) (tgt : Nat) : Bool :=
-  let b := 16 * tgt
-  if b + 16 ≤ slots.size then IrOpView.byte0 (readU64LE slots b) == 0 else true
-
-private def rawCheckTgt (numSlots : Nat) (slots : ByteArray) (i tgt : Nat) : Except VerifyError Unit :=
-  if tgt ≥ numSlots then .error (.jumpOutOfBounds i tgt)
-  else if rawSlotEmpty slots tgt then .error (.jumpIntoLddwMiddle i tgt)
-  else .ok ()
-
-private def verifyRawMarkLeadersOp (numSlots : Nat) (slots : ByteArray) (permissive : Bool)
-    (i : Nat) (bs : BitSet) (op : IrOpView) : Except VerifyError BitSet :=
-  let markNext (l : BitSet) : BitSet := if i + 1 < numSlots then l.set (i + 1) else l
-  match op with
-  | .empty => .ok bs
-  | .ja off
-  | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off
-  | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
-    let tgt := jumpTargetPc i off
-    match rawCheckTgt numSlots slots i tgt with
-    | .error e => .error e
-    | .ok () => .ok (markNext (bs.set tgt))
-  | .callImm tgtU32 =>
-    let tgt := tgtU32.toNat
-    if permissive && (tgt ≥ numSlots || rawSlotEmpty slots tgt) then
-      .ok (markNext bs)
-    else
-      match rawCheckTgt numSlots slots i tgt with
-      | .error e => .error e
-      | .ok () => .ok (markNext (bs.set tgt))
-  | .callSyscall _ | .callReg _ | .exit =>
-    .ok (markNext bs)
-  | _ => .ok bs
-
-/-- Single-slot step of Pass 2 (`verifyRawMarkLeadersLoop`). -/
-def verifyRawMarkLeadersStep (numSlots : Nat) (slots : ByteArray) (permissive : Bool)
-    (i : Nat) (bs : BitSet) : Except VerifyError BitSet :=
-  let base := 16 * i
-  let op := if base + 16 ≤ slots.size then
-              IrOpView.decodeSlot (readU64LE slots base) (readU64LE slots (base + 8))
-            else .empty
-  verifyRawMarkLeadersOp numSlots slots permissive i bs op
-
-private theorem verifyRawMarkLeadersOp_mono (numSlots : Nat) (slots : ByteArray)
-    (permissive : Bool) (i : Nat) (bs bs' : BitSet) (op : IrOpView) (idx : Nat)
-    (h : verifyRawMarkLeadersOp numSlots slots permissive i bs op = .ok bs')
-    (ht : bs.test idx = true) : bs'.test idx = true := by
-  have hmk : ∀ b : BitSet, b.test idx = true →
-      (if i + 1 < numSlots then b.set (i + 1) else b).test idx = true := fun b hb => by
-    split; · exact BitSet.test_set_mono b (i + 1) idx hb
-    · exact hb
-  unfold verifyRawMarkLeadersOp at h
-  cases op with
-  | ja off | jcc64Imm _ _ off _ | jcc64Reg _ _ _ off | jcc32Imm _ _ off _ | jcc32Reg _ _ _ off =>
-    dsimp only at h
-    cases hc : rawCheckTgt numSlots slots i (jumpTargetPc i off) with
-    | error _ => rw [hc] at h; cases h
-    | ok _ => rw [hc] at h; injection h with h; subst h; exact hmk _ (BitSet.test_set_mono bs _ idx ht)
-  | callImm tgtU32 =>
-    dsimp only at h
-    split at h
-    · injection h with h; subst h; exact hmk bs ht
-    · cases hc : rawCheckTgt numSlots slots i tgtU32.toNat with
-      | error _ => rw [hc] at h; cases h
-      | ok _ => rw [hc] at h; injection h with h; subst h; exact hmk _ (BitSet.test_set_mono bs _ idx ht)
-  | callSyscall _ | callReg _ | exit =>
-    injection h with h; subst h; exact hmk bs ht
-  | _ => injection h with h; subst h; exact ht
-
-private theorem verifyRawMarkLeadersStep_mono (numSlots : Nat) (slots : ByteArray)
-    (permissive : Bool) (i : Nat) (bs bs' : BitSet) (idx : Nat)
-    (h : verifyRawMarkLeadersStep numSlots slots permissive i bs = .ok bs')
-    (ht : bs.test idx = true) : bs'.test idx = true :=
-  verifyRawMarkLeadersOp_mono numSlots slots permissive i bs bs' _ idx h ht
-
-/-- Pass 2 of `verifyRawToPacked`: validate branch/call targets against `.empty` (LDDW slot 2)
-    and mark all static basic-block leaders directly in the unboxed `BitSet`. -/
-def verifyRawMarkLeadersLoop (numSlots : Nat) (slots : ByteArray) (permissive : Bool := false) :
-    Nat → Nat → BitSet → Except VerifyError BitSet
-  | 0, _, bs => .ok bs
-  | rem + 1, i, bs =>
-    match verifyRawMarkLeadersStep numSlots slots permissive i bs with
-    | .error e => .error e
-    | .ok bs'  => verifyRawMarkLeadersLoop numSlots slots permissive rem (i + 1) bs'
-
-theorem verifyRawMarkLeadersLoop_mono (numSlots : Nat) (slots : ByteArray) (permissive : Bool) :
-    ∀ rem i bs bs' idx,
-      verifyRawMarkLeadersLoop numSlots slots permissive rem i bs = .ok bs' →
-      bs.test idx = true → bs'.test idx = true
-  | 0, _, bs, bs', _, h, ht => by injection h with h; subst h; exact ht
-  | rem + 1, i, bs, bs', idx, h, ht => by
-    dsimp only [verifyRawMarkLeadersLoop] at h
-    cases hs : verifyRawMarkLeadersStep numSlots slots permissive i bs with
-    | error e => rw [hs] at h; cases h
-    | ok bs1  =>
-      rw [hs] at h
-      exact verifyRawMarkLeadersLoop_mono numSlots slots permissive rem (i + 1) bs1 bs' idx h
-        (verifyRawMarkLeadersStep_mono numSlots slots permissive i bs bs1 idx hs ht)
-
-/-- **Direct Zero-Boxing sBPF Verifier (`verifyRawToPacked`):**
-    Verifies raw `.text` bytes directly into a 16B/slot `PackedIrProg` slab + unboxed `BitSet`,
-    matching Agave 4.x `verifyProgramWithConfig` semantics. -/
-def verifyRawToPacked (ver : Version) (cfg : AgaveConfig) (text : ByteArray) (entryPc : Nat := 0) :
-    Except VerifyError PackedIrProg := do
-  if text.size == 0 then throw .emptyProgram
-  if text.size % 8 != 0 then throw .unalignedText
-  let numSlots := text.size / 8
-  if entryPc ≥ numSlots then throw (.callOutOfBounds 0 entryPc)
-  let permissive := ver.staticSyscalls
-  let slots ← verifyRawDecodeLoop ver text numSlots 0 (zeroByteArray (16 * numSlots)) permissive
-  let bs0 := ((BitSet.empty numSlots).set 0).set entryPc
-  let leaders ← verifyRawMarkLeadersLoop numSlots slots permissive numSlots 0 bs0
-  return { version := ver, cfg, entryPc, numSlots, slots, leaders, rawText := text }
-
-theorem verifyRawToPacked_wf (ver : Version) (cfg : AgaveConfig) (text : ByteArray)
-    (entryPc : Nat) (p : PackedIrProg)
-    (h : verifyRawToPacked ver cfg text entryPc = .ok p) :
-    PackedIrWf p := by
-  dsimp only [verifyRawToPacked, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
-  split at h; · cases h
-  split at h; · cases h
-  rename_i hne0 hmod
-  split at h; · cases h
-  rename_i hent
-  cases hdec : verifyRawDecodeLoop ver text (text.size / 8) 0 (zeroByteArray (16 * (text.size / 8))) ver.staticSyscalls with
-  | error e => rw [hdec] at h; cases h
-  | ok slots =>
-    rw [hdec] at h; dsimp only at h
-    cases hmk : verifyRawMarkLeadersLoop (text.size / 8) slots ver.staticSyscalls (text.size / 8) 0
-        (((BitSet.empty (text.size / 8)).set 0).set entryPc) with
-    | error e => rw [hmk] at h; cases h
-    | ok leaders =>
-      rw [hmk] at h; injection h with hp; subst hp
-      have hsz := verifyRawDecodeLoop_size _ _ _ _ _ _ _ hdec
-      rw [zeroByteArray_size] at hsz
-      have hdiv8 : text.size % 8 = 0 := by simpa using hmod
-      have hraw : text.size = 8 * (text.size / 8) := by omega
-      have hentLt : entryPc < text.size / 8 := by omega
-      have hbit : (((BitSet.empty (text.size / 8)).set 0).set entryPc).test entryPc = true := by
-        apply BitSet.test_set_self
-        simp only [BitSet.size_set, BitSet.size_empty]
-        omega
-      exact {
-        slotsSize := hsz
-        rawSize   := hraw
-        entryLt   := hentLt
-        entryLead := verifyRawMarkLeadersLoop_mono _ _ _ _ _ _ _ entryPc hmk hbit
-      }
 
 /-! ## 6. `liftVerifiedProgram`, `liftVerifiedProgramWithRaw`, & `Sbpf.runFuel` Equivalence -/
 
@@ -2388,7 +2205,6 @@ theorem verifyProgramWithConfig_liftWithRaw_eq_sbpf (ver : Version) (text : Byte
 #trjitt_verify_axioms stepPackedIr_preserves_valid
 #trjitt_verify_axioms packedStepSim_of_lockstep
 #trjitt_verify_axioms packedStepSim_runState
-#trjitt_verify_axioms verifyRawToPacked_wf
 #trjitt_verify_axioms liftVerifiedProgram_wf_of_bounds
 #trjitt_verify_axioms liftVerifiedProgram_wf
 #trjitt_verify_axioms verifyProgram_liftWithRaw_wf

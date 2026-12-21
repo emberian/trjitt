@@ -35,6 +35,8 @@ extern "C" {
 #define LEAN_SVM_MODE_TIERED     3
 #define LEAN_SVM_MODE_COMPACT    4
 #define LEAN_SVM_TIER_THRESHOLD  8U
+#define LEAN_SVM_TIER1_DEFAULT_CALLS 2U
+#define LEAN_SVM_TIER2_DEFAULT_CALLS 64U
 
 /* Guest virtual address base constants */
 #define LEAN_SVM_MM_RODATA_START 0x100000000ULL
@@ -100,9 +102,13 @@ int64_t  lean_svm_jit_run_elf(const uint8_t *elf, uint64_t elf_len,
 int64_t  lean_svm_jit_compile_program(const uint8_t *elf, uint64_t elf_len,
                                       LeanSvmCompiledProgram **out_prog);
 /* Explicit mode takes priority. The original compile_program and legacy modes
- * of exec_native/run_elf read TRJITT_OPT_PRESET=full (default), quick, tiered
- * or auto (tiered). A tiered handle promotes synchronously on call eight.
- * Concurrent executions may finish on quick. Join all users before freeing. */
+ * of exec_native/run_elf read TRJITT_OPT_PRESET=full (default), quick, lazy,
+ * compact, tiered or auto (tiered). On x86-64, a tiered handle starts in
+ * ON_THE_FLY (Lazy: < 2 ms zero-lift verify, 0 upfront code bytes; QUICK on
+ * ARM64) and promotes 100% asynchronously in the background (Lazy -> Quick at
+ * TRJITT_TIER1_CALLS=2, Quick -> Full at TRJITT_TIER2_CALLS=64) without ever
+ * blocking live execution threads, reclaiming superseded mappings lock-free
+ * once active readers drain. */
 int64_t  lean_svm_jit_compile_program_with_mode(const uint8_t *elf, uint64_t elf_len,
                                                 uint32_t mode, LeanSvmCompiledProgram **out_prog);
 typedef struct {
@@ -134,6 +140,12 @@ const uint8_t *lean_svm_jit_program_code(const LeanSvmCompiledProgram *prog, uin
 /* Active emitted bytes, excluding retained old code, padding and read-only ELF data.
  * NULL returns 0. */
 uint64_t lean_svm_jit_program_code_len(const LeanSvmCompiledProgram *prog);
+/* Query the active generation's LEAN_SVM_MODE_* (FULL=0, ON_THE_FLY=1, QUICK=2, COMPACT=4),
+ * or -1 for NULL. */
+int32_t  lean_svm_jit_program_active_mode(const LeanSvmCompiledProgram *prog);
+/* Wait for queued and in-flight background promotions and deferred unmaps to drain
+ * (for deterministic tests and diagnostics; never needed on execution threads). */
+void     lean_svm_jit_flush_promotions(void);
 int64_t  lean_svm_jit_exec_program(const LeanSvmCompiledProgram *prog,
                                    LeanSvmJitContext *ctx);
 void     lean_svm_jit_free_program(LeanSvmCompiledProgram *prog);

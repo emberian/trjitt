@@ -569,7 +569,7 @@ fn compile_native_batch(programs: &mut [Program], engine: Engine) {
     for (i, (p, ptr)) in programs.iter_mut().zip(outs).enumerate() {
         assert!(!ptr.is_null(), "{engine:?} compile null handle {}", p.key);
         let bytes = unsafe { native_size(ptr, 0) as usize };
-        if engine == Lazy {
+        if matches!(engine, Lazy | Tiered) && cfg!(target_arch = "x86_64") {
             assert_eq!(bytes, 0);
         } else {
             assert!(bytes > 0);

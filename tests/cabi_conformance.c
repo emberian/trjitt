@@ -676,9 +676,24 @@ static void test_host_entry(void) {
     trjitt_fn_t entry = trjitt_host_fn_ptr(p);
     const char *preset = getenv("TRJITT_OPT_PRESET");
     int tiered = preset && (!strcmp(preset, "tiered") || !strcmp(preset, "auto"));
-    CHECK((entry == NULL) == tiered, "tiered entry requires checked dispatcher");
-    int quick = tiered || (preset && !strcmp(preset, "quick"));
-    CHECK(trjitt_host_active_preset(p) == (quick ? (int32_t)TRJITT_HOST_FLAG_QUICK : 0),
+    int lazy = preset && (!strcmp(preset, "lazy") || !strcmp(preset, "on-the-fly") ||
+                          !strcmp(preset, "on_the_fly") || !strcmp(preset, "otf"));
+    int compact = preset && !strcmp(preset, "compact");
+    int quick = preset && !strcmp(preset, "quick");
+#if defined(__x86_64__)
+    int checked_only = tiered || lazy || compact;
+    int32_t expected_preset = (tiered || lazy) ? (int32_t)TRJITT_HOST_FLAG_LAZY
+                            : compact          ? (int32_t)TRJITT_HOST_FLAG_COMPACT
+                            : quick            ? (int32_t)TRJITT_HOST_FLAG_QUICK
+                                               : 0;
+#else
+    (void)lazy;
+    (void)compact;
+    int checked_only = tiered;
+    int32_t expected_preset = (tiered || quick) ? (int32_t)TRJITT_HOST_FLAG_QUICK : 0;
+#endif
+    CHECK((entry == NULL) == checked_only, "tiered/lazy entry requires checked dispatcher");
+    CHECK(trjitt_host_active_preset(p) == expected_preset,
           "environment selects initial preset");
     TrjittNativeCtx a = {.cu = 100}, b = a;
     if (entry) entry(&a);
@@ -837,22 +852,57 @@ static void test_presets(void) {
     }
     CHECK(trjitt_host_compile_with_registries((uint8_t *)text, sizeof(text), 1, 0,
           &cfg, NULL, 0, pairs, 1, &p) == 0, "compile tiered registry");
+    /* Tier-0 Async Host-Interpreter API smoke check before clobbering `text`/`pairs`: */
+    TrjittHostProgram *ap = NULL;
+    CHECK(trjitt_host_compile_with_registries_async((uint8_t *)text, sizeof(text), 1, 0,
+          NULL, NULL, 0, pairs, 1, &ap) == 0 && ap != NULL, "compile async registry");
     memset(text, 0xff, sizeof(text));
     pairs[1] = 0;
+    CHECK(!trjitt_host_fn_ptr(p) && trjitt_host_is_ready(p) == 1, "checked dispatch & ready");
+#if defined(__x86_64__)
+    CHECK(trjitt_host_active_preset(p) == TRJITT_HOST_FLAG_LAZY && trjitt_host_code_len(p) == 0,
+          "x86-64 tiered starts on zero-lift Lazy");
+#else
+    CHECK(trjitt_host_active_preset(p) == TRJITT_HOST_FLAG_QUICK && trjitt_host_code_len(p) > 0,
+          "ARM64 tiered starts on Quick");
+#endif
+    /* Call #1 (< TRJITT_DEFAULT_TIER1_CALLS == 2): executes Stage 0 without promoting. */
+    {
+        TrjittNativeCtx ctx = {.cu = 100};
+        CHECK(trjitt_host_exec(p, &ctx) == 0 && ctx.regs[0] == 42, "stage 0 execution");
+#if defined(__x86_64__)
+        CHECK(trjitt_host_active_preset(p) == TRJITT_HOST_FLAG_LAZY, "no promotion on call 1");
+#endif
+    }
+    /* Call #2 triggers non-blocking background Lazy -> Quick promotion. */
+    {
+        TrjittNativeCtx ctx = {.cu = 100};
+        CHECK(trjitt_host_exec(p, &ctx) == 0 && ctx.regs[0] == 42, "call 2 triggers bg Quick");
+    }
+    trjitt_host_flush_promotions();
+    CHECK(trjitt_host_active_preset(p) == TRJITT_HOST_FLAG_QUICK, "bg Quick published");
     const uint8_t *ptr = trjitt_host_code_ptr(p);
     uint64_t len = trjitt_host_code_len(p);
-    CHECK(ptr && len && !trjitt_host_fn_ptr(p), "immutable initial slice and checked dispatch");
-    for (unsigned i = 1; i < LEAN_SVM_TIER_THRESHOLD; ++i) {
-        TrjittNativeCtx ctx = {.cu = 100};
-        CHECK(trjitt_host_exec(p, &ctx) == 0 && ctx.regs[0] == 42, "quick execution");
-        CHECK(trjitt_host_active_preset(p) == TRJITT_HOST_FLAG_QUICK, "no early promotion");
+    CHECK(ptr && len && !trjitt_host_fn_ptr(p), "immutable Quick slice and checked dispatch");
+
+    /* Async handle must also have published Quick during flush, and promote to Full at 64 calls: */
+    CHECK(trjitt_host_is_ready(ap) == 1 && trjitt_host_async_status(ap) == 0 &&
+          trjitt_host_active_preset(ap) == TRJITT_HOST_FLAG_QUICK, "async Quick published");
+    for (unsigned i = 0; i < TRJITT_DEFAULT_TIER2_CALLS; ++i) {
+        TrjittNativeCtx actx = {.cu = 100};
+        CHECK(trjitt_host_exec(ap, &actx) == 0 && actx.regs[0] == 42, "async Quick exec");
     }
+    trjitt_host_flush_promotions();
+    CHECK(trjitt_host_active_preset(ap) == 0, "async Full published");
+    trjitt_host_free(ap);
+
     pthread_t workers[4];
     for (int i = 0; i < 4; ++i)
         CHECK(!pthread_create(&workers[i], NULL, run_tiered_host, p), "start concurrent execution");
     for (int i = 0; i < 4; ++i) CHECK(!pthread_join(workers[i], NULL), "finish concurrent execution");
+    trjitt_host_flush_promotions();
     CHECK(trjitt_host_active_preset(p) == 0, "full code published after concurrent calls");
-    CHECK(trjitt_host_code_ptr(p) == ptr && trjitt_host_code_len(p) == len, "stable initial slice");
+    CHECK(trjitt_host_code_ptr(p) == ptr && trjitt_host_code_len(p) == len, "stable borrowed slice");
     trjitt_host_free(p);
 
     uint8_t ro[8];
@@ -867,9 +917,12 @@ static void test_presets(void) {
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_QUICK, &quick), "quick ELF");
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_FULL, &full), "full ELF");
     CHECK(!lean_svm_jit_compile_program_with_mode(elf, size, LEAN_SVM_MODE_TIERED, &tier), "tiered ELF");
-    uint64_t borrowed_len;
-    const uint8_t *borrowed = lean_svm_jit_program_code(tier, &borrowed_len);
-    CHECK(borrowed && borrowed_len == lean_svm_jit_program_code_len(quick), "borrow quick");
+#if defined(__x86_64__)
+    CHECK(lean_svm_jit_program_active_mode(tier) == LEAN_SVM_MODE_ON_THE_FLY &&
+          lean_svm_jit_program_code_len(tier) == 0, "tiered ELF starts on Lazy on x86-64");
+#else
+    CHECK(lean_svm_jit_program_active_mode(tier) == LEAN_SVM_MODE_QUICK, "tiered ELF starts Quick on ARM64");
+#endif
     LeanSvmJitBatchItem jobs[] = {
         {elf, size, LEAN_SVM_MODE_QUICK}, {NULL, size, 0}, {elf, size, LEAN_SVM_MODE_FULL},
         {elf, size, 99}, {elf, size, LEAN_SVM_MODE_TIERED}, {ro, sizeof(ro), 0},
@@ -880,18 +933,27 @@ static void test_presets(void) {
     CHECK(lean_svm_jit_compile_batch_with_mode(jobs, 1, NULL) < 0, "missing batch results");
     CHECK(!lean_svm_jit_compile_batch_with_mode(jobs, 7, results), "mixed batch");
     for (unsigned i = 0; i < 7; ++i) {
-        if (i == 0 || i == 2 || i == 4) {
-            CHECK(!results[i].status && results[i].program, "valid batch item");
+        if (i == 0 || i == 2) {
+            CHECK(!results[i].status && results[i].program, "valid eager batch item");
             uint64_t a, b;
             const uint8_t *ref = lean_svm_jit_program_code(i == 2 ? full : quick, &a);
             const uint8_t *got = lean_svm_jit_program_code(results[i].program, &b);
             CHECK(ref && got && a && a == b && !memcmp(ref, got, a), "ordered batch bytes");
+        } else if (i == 4) {
+            CHECK(!results[i].status && results[i].program, "valid tiered batch item");
+#if defined(__x86_64__)
+            CHECK(lean_svm_jit_program_active_mode(results[i].program) == LEAN_SVM_MODE_ON_THE_FLY,
+                  "batch tiered starts Lazy on x86-64");
+#else
+            CHECK(lean_svm_jit_program_active_mode(results[i].program) == LEAN_SVM_MODE_QUICK,
+                  "batch tiered starts Quick on ARM64");
+#endif
         } else {
             CHECK(results[i].status < 0 && !results[i].program, "isolated batch error");
         }
     }
     /* Both transient APIs keep heat on the cached image. */
-    for (unsigned i = 0; i <= LEAN_SVM_TIER_THRESHOLD; ++i) {
+    for (unsigned i = 0; i <= LEAN_SVM_TIER2_DEFAULT_CALLS; ++i) {
         LeanSvmJitContext ctx = {.cu_remaining = 100};
         CHECK(!lean_svm_jit_run_elf(elf, size, LEAN_SVM_MODE_TIERED, &ctx) &&
               ctx.regs[0] == 0x1020304050607080ULL, "cached tiered ELF");
@@ -899,8 +961,11 @@ static void test_presets(void) {
         CHECK(!lean_svm_jit_exec_native((uint8_t *)load, sizeof(load), 3, LEAN_SVM_MODE_TIERED, &ctx)
               && ctx.regs[0] == 0x1020304050607080ULL, "cached tiered raw image");
     }
+    lean_svm_jit_flush_promotions();
     free(elf);
-    for (unsigned i = 1; i <= LEAN_SVM_TIER_THRESHOLD + 1; ++i) {
+    uint64_t borrowed_len = 0;
+    const uint8_t *borrowed = NULL;
+    for (unsigned i = 1; i <= LEAN_SVM_TIER2_DEFAULT_CALLS; ++i) {
         if (i & 1) {
             LeanSvmJitContext ctx = {.cu_remaining = 100};
             CHECK(!lean_svm_jit_exec_program(tier, &ctx) && ctx.cu_remaining == 95 &&
@@ -912,24 +977,35 @@ static void test_presets(void) {
             CHECK(ctx.rodata_ptr == ro && ctx.rodata_len == 8 && ctx.rodata_vaddr == 17,
                   "caller rodata view restored");
         }
-        CHECK(lean_svm_jit_program_code_len(tier) ==
-              lean_svm_jit_program_code_len(i < LEAN_SVM_TIER_THRESHOLD ? quick : full),
-              "shared heat counter across both execution APIs");
+        if (i == LEAN_SVM_TIER1_DEFAULT_CALLS) {
+            lean_svm_jit_flush_promotions();
+            CHECK(lean_svm_jit_program_active_mode(tier) == LEAN_SVM_MODE_QUICK &&
+                  lean_svm_jit_program_code_len(tier) == lean_svm_jit_program_code_len(quick),
+                  "bg promotion Lazy -> Quick across guest+host ABIs");
+            borrowed = lean_svm_jit_program_code(tier, &borrowed_len);
+            CHECK(borrowed && borrowed_len == lean_svm_jit_program_code_len(quick), "borrow Quick");
+        }
     }
-    for (unsigned i = 0; i < LEAN_SVM_TIER_THRESHOLD; ++i) {
+    lean_svm_jit_flush_promotions();
+    CHECK(lean_svm_jit_program_active_mode(tier) == LEAN_SVM_MODE_FULL &&
+          lean_svm_jit_program_code_len(tier) == lean_svm_jit_program_code_len(full),
+          "bg promotion Quick -> Full across guest+host ABIs");
+    for (unsigned i = 0; i < LEAN_SVM_TIER2_DEFAULT_CALLS; ++i) {
         LeanSvmJitContext ctx = {.cu_remaining = 100};
         CHECK(!lean_svm_jit_exec_program(results[4].program, &ctx) && ctx.cu_remaining == 95 &&
               ctx.regs[0] == 0x1020304050607080ULL, "promote after freeing batch input");
     }
-    CHECK(lean_svm_jit_program_code_len(results[4].program) ==
-          lean_svm_jit_program_code_len(full), "batch promotion");
+    lean_svm_jit_flush_promotions();
+    CHECK(lean_svm_jit_program_active_mode(results[4].program) == LEAN_SVM_MODE_FULL &&
+          lean_svm_jit_program_code_len(results[4].program) ==
+          lean_svm_jit_program_code_len(full), "batch promotion to Full");
     for (unsigned i = 0; i < 7; ++i) lean_svm_jit_free_program(results[i].program);
-    CHECK(!memcmp(borrowed, lean_svm_jit_program_code(quick, NULL), borrowed_len),
-          "borrowed bytes survive promotion");
+    CHECK(borrowed && !memcmp(borrowed, lean_svm_jit_program_code(quick, NULL), borrowed_len),
+          "borrowed Quick bytes survive promotion to Full");
     lean_svm_jit_free_program(quick);
     lean_svm_jit_free_program(full);
     lean_svm_jit_free_program(tier);
-    puts("[presets] concurrent promotion, registry lifetime and ELF cross-ABI heat PASS");
+    puts("[presets] zero-stall bg promotion, async Tier-0 API, registry lifetime and ELF cross-ABI heat PASS");
 }
 
 int main(int argc, char **argv) {

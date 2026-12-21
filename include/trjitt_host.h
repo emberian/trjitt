@@ -62,6 +62,17 @@ typedef struct TrjittExtRegion {
 #define TRJITT_HOST_FLAG_TIERED          (1U << 2)
 #define TRJITT_HOST_FLAG_LAZY            (1U << 3)
 #define TRJITT_HOST_FLAG_COMPACT         (1U << 4)
+#define TRJITT_HOST_FLAG_ASYNC           (1U << 5)
+
+/* Returned in < 5 ns by `trjitt_host_exec` (and `trjitt_host_async_status`) when an
+ * async program (`TRJITT_HOST_FLAG_ASYNC` / `trjitt_host_compile_*_async`) has not yet
+ * published its initial native generation, signaling the host to run its Tier-0 interpreter. */
+#define TRJITT_HOST_NOT_READY            (-11)
+
+/* Default heat thresholds for non-blocking background tiering
+ * (overridable via `TRJITT_TIER1_CALLS` and `TRJITT_TIER2_CALLS`). */
+#define TRJITT_DEFAULT_TIER1_CALLS       2U
+#define TRJITT_DEFAULT_TIER2_CALLS       64U
 
 /* Compilation / runtime configuration mirroring `Trjitt.Sbpf.AgaveConfig` (`0x20` = 32 bytes).
  * When passed as `cfg != NULL` to `trjitt_host_compile_with_config`, `text_vaddr`,
@@ -70,10 +81,14 @@ typedef struct TrjittExtRegion {
  * standard version defaults (`0x100000000` v0..v2 / `0` v3, depth 64, 4096 B frames, no gaps).
  * Setting `TRJITT_HOST_FLAG_EXEC_SEMANTICS` in `flags` skips native codegen and prepares the
  * verified program for direct execution via formal Lean `Trjitt.Sbpf.runFuel`.
- * Native compilation accepts QUICK or TIERED (mutually exclusive). With neither,
- * TRJITT_OPT_PRESET selects full (default), quick, tiered or auto (=tiered).
- * Tiered starts quick and attempts full compilation once on the eighth execution.
- * Concurrent calls can finish on the initial mapping. Join all users before free. */
+ * Native compilation accepts QUICK, TIERED, LAZY, COMPACT (mutually exclusive), optionally
+ * combined with `TRJITT_HOST_FLAG_ASYNC` (`ASYNC`, `ASYNC | TIERED`, or `ASYNC | QUICK`).
+ * With no mode bit set, `TRJITT_OPT_PRESET` selects full (default), quick, lazy, compact,
+ * tiered or auto (=tiered).
+ * On x86-64, TIERED starts in LAZY (< 2 ms zero-lift verify, 0 upfront code bytes; QUICK on
+ * ARM64) and promotes 100% asynchronously in the background (`Lazy -> Quick` at
+ * `TRJITT_TIER1_CALLS=2`, `Quick -> Full` at `TRJITT_TIER2_CALLS=64`) with zero mutexes on
+ * execution and lock-free atomic active-reader reclamation of superseded RX mappings. */
 typedef struct TrjittHostConfig {
     uint64_t text_vaddr;               /* 0x00: guest virtual base of `.text` (may be 0 for v3) */
     uint32_t max_call_depth;           /* 0x08: max call frames (0 is valid: immediately exceeds) */
@@ -209,13 +224,70 @@ const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog);
  * fault_len and fault_kind before entry. Read the result from ctx->exit_code. */
 trjitt_fn_t trjitt_host_fn_ptr(const TrjittHostProgram *prog);
 
-/* Query the active native preset as TRJITT_HOST_FLAG_QUICK or 0 (full).
+/* Query the active native preset: 0 (full), TRJITT_HOST_FLAG_QUICK, TRJITT_HOST_FLAG_LAZY,
+ * TRJITT_HOST_FLAG_COMPACT, or TRJITT_HOST_FLAG_ASYNC (while initial async compile is pending).
  * Returns TRJITT_HOST_FLAG_EXEC_SEMANTICS for a semantics handle and -1 for NULL. */
 int32_t trjitt_host_active_preset(const TrjittHostProgram *prog);
 
+/* Non-blocking (< 2 us) async compilation for hosts with a Tier-0 interpreter
+ * (e.g. `fd_vm_interp` or `solana-sbpf` interpreter): copies `code` and optional v0..v2
+ * registry tables into an owned program shell without touching the Lean runtime on the
+ * caller thread, enqueues background `Quick -> Full` compilation (or `Quick`-only when
+ * `cfg->flags` includes `TRJITT_HOST_FLAG_QUICK`) on the bounded background JIT worker
+ * pool, and returns 0 immediately (-1 on invalid arguments, -10 on allocation failure).
+ * Never blocks even under adversarial contract spam. */
+int64_t trjitt_host_compile_async(const uint8_t *code, uint64_t code_len,
+                                  uint64_t entry_pc, uint32_t sbpf_ver,
+                                  const TrjittHostConfig *cfg,
+                                  TrjittHostProgram **out);
+
+int64_t trjitt_host_compile_with_registries_async(const uint8_t *code, uint64_t code_len,
+                                                  uint64_t entry_pc, uint32_t sbpf_ver,
+                                                  const TrjittHostConfig *cfg,
+                                                  const uint32_t *syscall_keys,
+                                                  uint64_t syscall_keys_count,
+                                                  const uint32_t *func_keys_and_pcs,
+                                                  uint64_t func_pairs_count,
+                                                  TrjittHostProgram **out);
+
+/* Lock-free readiness probe (< 2 ns single atomic acquire load):
+ * returns 1 once a native generation (`Quick` or `Full`, or synchronous `Lazy`/`Compact`)
+ * is atomically published and ready for `trjitt_host_exec`, or 0 while still compiling
+ * in the background (or if `prog == NULL` / permanently rejected). */
+int trjitt_host_is_ready(const TrjittHostProgram *prog);
+
+/* Non-blocking status check for async handles:
+ *   0                     : native generation is published and ready,
+ *   TRJITT_HOST_NOT_READY : background compilation is still pending/running (-11),
+ *   -1                    : `prog == NULL`,
+ *   -2..-10               : background verifier or compiler permanently rejected the image. */
+int64_t trjitt_host_async_status(const TrjittHostProgram *prog);
+
+/* Wait until all currently queued and in-progress background promotions and deferred
+ * RX page unmaps have drained. For deterministic tests and diagnostics; never called
+ * on live validator execution threads. */
+void trjitt_host_flush_promotions(void);
+
+/* Diagnostic counters for zero-stall background tiering and lock-free RX reclamation. */
+typedef struct TrjittTierStats {
+    uint64_t bg_quick_completed;   /* background Quick compilations published */
+    uint64_t bg_full_completed;    /* background Full compilations published */
+    uint64_t bg_queue_drops;       /* non-blocking promotion hints dropped on full ring */
+    uint64_t bg_compile_errors;    /* background verifier/compile rejections */
+    uint64_t reclaimed_lazy_gens;  /* superseded Lazy generations destroyed & unmapped */
+    uint64_t reclaimed_quick_gens; /* superseded Quick RX mappings unmapped */
+    uint64_t reclaimed_rx_bytes;   /* total superseded RX page bytes munmapped */
+    uint64_t active_bg_jobs;       /* currently queued + in-progress background jobs */
+} TrjittTierStats;
+
+void trjitt_host_tier_stats(TrjittTierStats *out_stats);
+
 /* Run `prog` on `ctx` until execution halts (native machine code, or formal Lean `Sbpf.runFuel`
- * when compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`). Returns `ctx->exit_code`, or -10 when a
- * region or the context lies outside the canonical 47-bit user range the native code is proved for. */
+ * when compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`). Returns `TRJITT_HOST_NOT_READY` (-11)
+ * in < 5 ns if `prog` was created asynchronously and its initial native generation is not ready
+ * yet, negative verifier/compile error (-2..-10) if background verification rejected `prog`,
+ * `ctx->exit_code` on halt, or -10 when a region or the context lies outside the canonical
+ * 47-bit user range the native code is proved for. */
 int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx);
 
 /* Explicitly execute `prog` (compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`) directly through

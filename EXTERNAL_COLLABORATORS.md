@@ -1,6 +1,6 @@
 # External Collaborators & Integration Guide (`trjitt`)
 
-This guide documents the stable C-ABI, Rust host-VM, and CLI integration surfaces of **`trjitt`** (*trustless jit for toly*), its build and mechanical verification gates, what is **already 100% kernel-proved** today, and the **open proof & engineering roadmap** for collaborators.
+This guide documents the stable C-ABI, Rust host-VM, and CLI integration surfaces of **`trjitt`** (*trustless jit for toly*), its build and mechanical verification gates, what is **already 100% kernel-proved** today, and the **open proof & engineering roadmap** for collaborators. For measured Agave & Firedancer multiplier tables, preset selection recipes, and post-VM bottleneck analysis, see **[docs/drop-in-performance-multiplier.md](docs/drop-in-performance-multiplier.md)**.
 
 ---
 

@@ -13,6 +13,7 @@ Across **`220` compiled `Trjitt` modules (`59,731` declarations, `37,921` theore
 
 It ships as a single drop-in shared library (`libleansvm_jit.{so,dylib}`) and CLI (`trjitt`) that plugs directly into **Agave** (`solana-sbpf` / `solana-program-runtime` / `LiteSVM`), **Firedancer** (`flamenco` `fd_vm_exec_notrace` / `libfd_exec_sol_compat.so`), and standalone C/Rust hosts (`include/lean_svm_jit.h`, `include/trjitt_host.h`).
 
+- **Drop-in validator & block-producer integration brief:** [docs/drop-in-performance-multiplier.md](docs/drop-in-performance-multiplier.md)
 - **Integration guide, C-ABI reference, and open proof roadmap:** [EXTERNAL_COLLABORATORS.md](EXTERNAL_COLLABORATORS.md)
 - **Detailed benchmark & design reports:**
   - [Full-Validator Mainnet Block Replay (Agave, Firedancer Alpenglow Bank-Hash & RDNA 2)](docs/mainnet-full-validator-bench.md)

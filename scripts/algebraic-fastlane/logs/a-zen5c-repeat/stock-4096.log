@@ -1,0 +1,19 @@
+load|19.92 18.63 17.83|2026-12-21T22:06:11Z
+elf|jupiter|JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4|bytes=2892224|sha256=10f8a4d13a906512455662f54536125e777b963d60e59c0bd5921e58e4b8336a
+elf|whirlpool|whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc|bytes=10485715|sha256=c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f
+elf|token|TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA|bytes=108600|sha256=8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697
+elf|memo|MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr|bytes=74800|sha256=f520eaf096361abbb9639ea4dc3e5388a87b9330e121f476607b87c46ef67954
+backend|agave|preset=full|trjitt_loaded=true|features=mainnet
+conflict|txs=4096|lock_schedule_chains=1|fast_lane_chains=64
+collector|before=(123456789, 125496069)|after_serial=(891602029, 893641309)
+serial_error|InstructionError(0, Custom(6001))|first=96|count=42
+serial|txs=4096|ok=4054|failed=42|first_failed=Some(96)|cu=176413403|wall_ms=2759.194|cpu_ms=2737.838|tps=1484.5|exec_p50_us=671.5|exec_p95_us=743.6|runs_ms=2829.9,2701.8,2716.7,2805.5,2759.2
+fastlane|workers=1|chains=64|wall_ms=2794.064|tps=1466.0|speedup=0.99|exec_p50_us=722.4|exec_p95_us=788.7|plan_ms=12.126|validate_ms=0.531|commit_ms=14.444|snapshot_ms=1.508|slowest_worker_ms=3039.671|workers_cpu_ms=3009.434|busiest_worker_cpu_ms=3009.434|rounds=1|serial_fallback_txs=0|discarded_speculations=0|first_unjustified=None|cu=176413403|account_mismatches=0/13023|outcome_mismatches=0/4096|runs_ms=2696.7,2125.8,2794.1,3124.0,3072.7
+fastlane|workers=2|chains=64|wall_ms=1285.615|tps=3186.0|speedup=2.15|exec_p50_us=438.4|exec_p95_us=558.5|plan_ms=11.336|validate_ms=0.470|commit_ms=12.265|snapshot_ms=2.043|slowest_worker_ms=1063.727|workers_cpu_ms=1718.873|busiest_worker_cpu_ms=1063.527|rounds=1|serial_fallback_txs=0|discarded_speculations=0|first_unjustified=None|cu=176413403|account_mismatches=0/13023|outcome_mismatches=0/4096|runs_ms=1371.9,1285.6,1397.7,1263.6,1092.3
+fastlane|workers=4|chains=64|wall_ms=720.340|tps=5686.2|speedup=3.83|exec_p50_us=665.5|exec_p95_us=741.2|plan_ms=12.678|validate_ms=0.507|commit_ms=14.380|snapshot_ms=3.136|slowest_worker_ms=746.825|workers_cpu_ms=2769.131|busiest_worker_cpu_ms=737.241|rounds=1|serial_fallback_txs=0|discarded_speculations=0|first_unjustified=None|cu=176413403|account_mismatches=0/13023|outcome_mismatches=0/4096|runs_ms=611.1,655.9,720.3,756.7,780.0
+fastlane|workers=8|chains=64|wall_ms=573.590|tps=7141.0|speedup=4.81|exec_p50_us=573.1|exec_p95_us=1723.4|plan_ms=12.307|validate_ms=0.584|commit_ms=14.117|snapshot_ms=8.586|slowest_worker_ms=535.604|workers_cpu_ms=2376.279|busiest_worker_cpu_ms=391.399|rounds=1|serial_fallback_txs=0|discarded_speculations=0|first_unjustified=None|cu=176413403|account_mismatches=0/13023|outcome_mismatches=0/4096|runs_ms=613.6,600.8,568.6,438.2,573.6
+fastlane|workers=16|chains=64|wall_ms=486.036|tps=8427.4|speedup=5.68|exec_p50_us=782.8|exec_p95_us=3948.4|plan_ms=12.775|validate_ms=0.718|commit_ms=14.196|snapshot_ms=16.267|slowest_worker_ms=445.856|workers_cpu_ms=3222.277|busiest_worker_cpu_ms=222.219|rounds=1|serial_fallback_txs=0|discarded_speculations=0|first_unjustified=None|cu=176413403|account_mismatches=0/13023|outcome_mismatches=0/4096|runs_ms=486.0,481.1,499.7,488.5,485.8
+stats|JitRuntimeStats { backend: "agave", trjitt_compiles: 0, agave_compiles: 4, compile_errors: 0, trjitt_invocations: 0, agave_invocations: 1141482, interp_fallbacks: 0, stock_jit_fallbacks: 0, promotions: 0, total_compile_ns: 17422367, active_handles: 0, active_code_bytes: 11942674 }
+verdict|PASS: byte-identical bank and outcomes
+exit|0
+load|18.62 18.52 17.84|2026-12-21T22:06:58Z

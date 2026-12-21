@@ -1,0 +1,32 @@
+[package]
+name = "algebraic-fastlane"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "fastlane"
+path = "src/main.rs"
+
+[dependencies]
+agave-feature-set = "=4.3.2"
+libc = "0.2"
+litesvm = "=0.18.3"
+sha2 = "0.10.9"
+solana-account = "4.3.0"
+solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519"] }
+solana-clock = "~3.2.0"
+solana-instruction = "~3.5.0"
+solana-message = "4.2.4"
+solana-program-runtime = "=4.3.2"
+solana-sbpf = "=0.23.0"
+solana-transaction = "4.1.5"
+tikv-jemallocator = "0.6"
+
+[profile.release]
+opt-level = 3
+debug = 1
+
+# build.sh links .sbpf-0.23.0 to the release-pinned adapter (adapters/agave-4.3-sbpf-0.23).
+[patch.crates-io]
+solana-sbpf = { path = ".sbpf-0.23.0" }

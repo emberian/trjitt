@@ -1,0 +1,7 @@
+load|18.62 18.52 17.84|2026-12-21T22:06:58Z
+independent|txs=4096|processes=1|mean_wall_ms=1422.451|sum_tps=2879.5
+independent|txs=4096|processes=2|mean_wall_ms=1428.543|sum_tps=5736.3
+independent|txs=4096|processes=4|mean_wall_ms=1900.448|sum_tps=8632.0
+independent|txs=4096|processes=8|mean_wall_ms=1580.658|sum_tps=21360.7
+independent|txs=4096|processes=16|mean_wall_ms=4083.005|sum_tps=16134.0
+load|19.36 18.92 18.04|2026-12-21T22:08:14Z

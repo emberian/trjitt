@@ -1,0 +1,15 @@
+load|33.84 28.35 27.32|2026-12-21T21:58:01Z
+elf|jupiter|JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4|bytes=2892224|sha256=10f8a4d13a906512455662f54536125e777b963d60e59c0bd5921e58e4b8336a
+elf|whirlpool|whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc|bytes=10485715|sha256=c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f
+elf|token|TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA|bytes=108600|sha256=8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697
+elf|memo|MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr|bytes=74800|sha256=f520eaf096361abbb9639ea4dc3e5388a87b9330e121f476607b87c46ef67954
+backend|trjitt|preset=full|trjitt_loaded=true|features=mainnet
+conflict|txs=1024|lock_schedule_chains=1|fast_lane_chains=65
+collector|before=(123456789, 125496069)|after_serial=(283920998, 285960278)
+serial_error|InstructionError(0, Custom(6001))|first=96|count=10
+serial|txs=1024|ok=1014|failed=10|first_failed=Some(96)|cu=44277102|wall_ms=362.547|cpu_ms=359.128|tps=2824.5|exec_p50_us=373.9|exec_p95_us=416.8|runs_ms=362.5
+fastlane|workers=8|chains=65|wall_ms=153.092|tps=6688.8|speedup=2.37|exec_p50_us=383.4|exec_p95_us=517.7|plan_ms=3.250|validate_ms=0.154|commit_ms=10.875|snapshot_ms=5.012|slowest_worker_ms=87.843|workers_cpu_ms=419.518|busiest_worker_cpu_ms=59.851|rounds=2|serial_fallback_txs=1|discarded_speculations=512|first_unjustified=Some(512)|cu=44277102|account_mismatches=0/3807|outcome_mismatches=0/1024|runs_ms=153.1
+stats|JitRuntimeStats { backend: "trjitt", trjitt_compiles: 4, agave_compiles: 0, compile_errors: 0, trjitt_invocations: 32189, agave_invocations: 0, interp_fallbacks: 0, stock_jit_fallbacks: 0, promotions: 0, total_compile_ns: 2682685101, active_handles: 4, active_code_bytes: 11950799 }
+verdict|PASS: byte-identical bank and outcomes
+exit|0
+load|32.65 28.19 27.27|2026-12-21T21:58:05Z

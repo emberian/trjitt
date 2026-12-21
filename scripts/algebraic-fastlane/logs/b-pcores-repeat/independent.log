@@ -1,0 +1,7 @@
+load|62.90 37.37 30.03|2026-12-21T22:07:13Z
+independent|txs=4096|processes=1|mean_wall_ms=1330.471|sum_tps=3078.6
+independent|txs=4096|processes=2|mean_wall_ms=1577.767|sum_tps=5209.9
+independent|txs=4096|processes=4|mean_wall_ms=1495.596|sum_tps=10955.1
+independent|txs=4096|processes=8|mean_wall_ms=1870.160|sum_tps=17535.3
+independent|txs=4096|processes=16|mean_wall_ms=5301.090|sum_tps=12525.4
+load|44.45 37.48 30.73|2026-12-21T22:08:44Z

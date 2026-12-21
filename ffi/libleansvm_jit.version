@@ -1,0 +1,9 @@
+{
+  global:
+    lean_svm_jit_*;
+    litesvm_*;
+    trjitt_host_*;
+    trjitt_simd_*;
+  local:
+    *;
+};

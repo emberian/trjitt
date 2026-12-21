@@ -34,9 +34,20 @@ cc tests/cabi_conformance.c -Iinclude -L.lake/build/lib -lleansvm_jit -ldl -lpth
 # 4. Co-simulate formal LNSym (ARMv8-A) & ZellicX86 (x86-64) ISA specs against live silicon + 5,012 DiffFuzz runs:
 .lake/build/bin/trjitt test-semantics
 .lake/build/bin/trjitt fuzz 5000
+
+# 5. Package a portable, zero-Lean-install-required `trjitt-runtime/` bundle & run 256-thread clean-env churn test:
+./scripts/package_runtime.sh ./trjitt-runtime
+cc tests/runtime_bundle_churn.c -Itrjitt-runtime/include -ldl -lpthread -O2 -Wall -Wextra -Werror -o /tmp/runtime_bundle_churn
+env -u LEAN_PATH -u LD_LIBRARY_PATH /tmp/runtime_bundle_churn "$PWD/trjitt-runtime/lib/libleansvm_jit.so"
+
+# 6. Verify release-pinned Agave/Jito `solana-sbpf` `[patch.crates-io]` adapters (`0.23.0` & `0.27.0`):
+./adapters/verify_adapters.sh
 ```
 
-> **Automatic Multi-Threading & `dlopen` Note:** `lakefile.lean` links `libleansvm_jit.{so,dylib}` with `-Wl,--no-as-needed -lleanshared` and an embedded toolchain `rpath`. On first C-ABI entry, `cabi_init_lean_runtime_once` (`ffi/lean_svm_jit_cabi.c`) initializes Lean's task manager once and auto-detects worker concurrency from `TRJITT_THREADS` or Linux `sched_getaffinity` (`CPU_COUNT`), so single-core `taskset` runs pay zero task overhead while multi-core hosts automatically parallelize single-ELF (`numSlots ≥ 2048`) and batch compilation.
+> **Portable Runtime Closure, Symbol Isolation & Thread Lifecycle Note:**
+> - **Symbol Allowlist (`jemalloc` Isolation):** `lakefile.lean` links `libleansvm_jit.{so,dylib}` with `ffi/libleansvm_jit.{version,exports}`, restricting dynamic exports strictly to `lean_svm_jit_*`, `litesvm_*`, `trjitt_host_*`, and `trjitt_simd_*` (`~45` C-ABI symbols instead of `18,714` internal compiler symbols) while `libleanshared.so` prefixes mimalloc (`mi_*`) under `RTLD_LOCAL`.
+> - **Portable `trjitt-runtime/` Closure:** `scripts/package_runtime.sh` bundles `include/{lean_svm_jit.h,trjitt_host.h}`, `lib/libleansvm_jit.{so,dylib}`, the transitive `lib/runtime/libleanshared.{so,dylib}` closure patched to `$ORIGIN:$ORIGIN/runtime` `DT_RUNPATH` (zero producer paths), and `manifest.json` (`abi_version`, target triple, `glibc` baseline, SHA-256).
+> - **Worker Sizing & Foreign-Thread TLS:** `cabi_init_lean_runtime_once` (`ffi/lean_svm_jit_cabi.c`) sizes `cabi_effective_workers()` from `TRJITT_THREADS` or Linux `sched_getaffinity`, while Lean's global task pool initializes to `max(effective, sysconf_cpus)` capped at `32` unless `TRJITT_THREADS` is set (plus `TRJITT_BG_THREADS=1..2` for background promotion). Arbitrary foreign threads entering compilation, verification, or cold `Lazy` linking attach once via a `pthread_key_create` TLS slot (`lean_initialize_thread`) and detach cleanly on thread exit (`lean_finalize_thread`); warm native execution calls zero Lean functions.
 
 ---
 
@@ -48,20 +59,21 @@ All integration entrypoints compile through the same single-source Lean 4 export
 
 Designed for production validator runtimes (`solana-sbpf`, Agave `TransactionBatchProcessor`, Firedancer `flamenco` `fd_vm_exec_notrace`) managing their own account memory mappings, copy-on-write / `AccountInfo::realloc` direct-mapping slices, and host syscall tables:
 
-1. **Five Native Compilation Policies (`TrjittHostConfig.flags` / `TRJITT_OPT_PRESET`):**
-   - **`0` (`full`, default):** Full optimizing pipeline (`copyProp ⊗ affineOrigins ⊗ spillForward ⊗ redFrameStoreElim` 4-table RPO walker, `r10` frame & dual-window RCE, `DomWindowHoist`, `chainWindowPass`, 2-sweep CSR sparse-worklist DCE, 19 certified `MacroKind`s + `.fusedCmpBranch`, `XMM5..XMM15` window/spill cache, `4×` metered loop superblocks, and 2-pass `rel8` relaxation).
-   - **`TRJITT_HOST_FLAG_QUICK` (`1 << 1`, `quick`):** Single RPO forward pass + frame/window lowering + `XMM` window/spill cache + streamed `Plan ∘ Emit` transducer + 1-pass `rel32` fixups (`-39.5%` compiler cache misses, fastest warm replay on general DeFi mixes).
-   - **`TRJITT_HOST_FLAG_TIERED` (`1 << 2`, `tiered`):** Starts in fast compilation mode, upgrades hot handles to `full`, and drains/unmaps superseded `PROT_EXEC` pages once in-flight readers complete.
-   - **`TRJITT_HOST_FLAG_LAZY` (`1 << 3`, `lazy` / `on_the_fly`):** 1-pass zero-allocation `v0..v3` operand & leader scan (`0` `PackedIr` slot bytes, `0` upfront native bytes; `1.9 ms` on `jupiter_v6.so`), compiling 24-block loop-prioritized regions on demand with `r10`-alias fast-frame lowering, same-base window coalescing, and direct prepublication `rel32` linking (`8.30–9.38 MB` active code across all 106 programs of mainnet slot `482,653,434`).
-   - **`TRJITT_HOST_FLAG_COMPACT` (`1 << 4`, `compact`):** Multi-threaded linear block emission with `r10`-alias fast-frame + window coalescing and a 64-PC bitmap + byte-delta `callx` directory (`92.99 MB` upfront across 106 mainnet ELFs; `274.6 ms` 16-thread batch compile).
-2. **Execute Many (`trjitt_host_exec` over `TrjittNativeCtx`, `0x118` = 280 bytes):**
+1. **Five Native Compilation Policies (`TrjittHostConfig.flags` / `TRJITT_OPT_PRESET` — Requested vs. Effective by ISA):**
+   - **`0` (`full`, default — x86-64 & AArch64):** Full optimizing pipeline (`copyProp ⊗ affineOrigins ⊗ spillForward ⊗ redFrameStoreElim` 4-table RPO walker, `r10` frame & dual-window RCE, `DomWindowHoist`, `chainWindowPass`, 2-sweep CSR sparse-worklist DCE, 19 certified `MacroKind`s + `.fusedCmpBranch`, `XMM5..XMM15` window/spill cache on x86-64 / NEON `pubkeyEq` on AArch64, `4×` metered loop superblocks, and 2-pass `rel8` relaxation).
+   - **`TRJITT_HOST_FLAG_QUICK` (`1 << 1`, `quick` — x86-64 & AArch64):** Single RPO forward pass + frame/window lowering + streamed `Plan ∘ Emit` transducer + 1-pass fixups (`-39.5%` compiler cache misses, fastest warm replay on general DeFi mixes).
+   - **`TRJITT_HOST_FLAG_TIERED` (`1 << 2`, `tiered`):** On x86-64, admits in zero-lift `Lazy` (`< 2 ms`, `0` upfront code bytes), promotes asynchronously in the background to `Quick` at `TRJITT_TIER1_CALLS=2` and `Full` at `TRJITT_TIER2_CALLS=64`; on AArch64, admits in `Quick` and promotes asynchronously to `Full` at `64` calls. Superseded `PROT_EXEC` pages drain and unmap lock-free once active readers complete.
+   - **`TRJITT_HOST_FLAG_LAZY` (`1 << 3`, `lazy` / `on_the_fly` — native on x86-64; falls back to eager `Full` on AArch64):** On x86-64, runs a 1-pass zero-allocation `v0..v3` operand & leader scan (`0` `PackedIr` slot bytes, `0` upfront native bytes; `1.9 ms` on `jupiter_v6.so`), compiling 24-block loop-prioritized regions on demand (`8.30–9.38 MB` active code across all 106 programs of mainnet slot `482,653,434`). Query `trjitt_host_active_preset` and `trjitt_host_live_code_len` for effective policy and dynamic byte accounting.
+   - **`TRJITT_HOST_FLAG_COMPACT` (`1 << 4`, `compact` — native on x86-64; falls back to eager `Full` on AArch64):** Multi-threaded linear x86-64 block emission with `r10`-alias fast-frame + window coalescing and a 64-PC bitmap + byte-delta `callx` directory (`92.99 MB` upfront across 106 mainnet ELFs; `274.6 ms` 16-thread batch compile).
+2. **Execute Many (`trjitt_host_exec` over `TrjittNativeCtx`, `0x118` = 280 bytes; Release-Pinned Rust Adapters in [`adapters/`](adapters/)):**
+   - **Release-Pinned Agave & Jito Adapters:** Use [`adapters/agave-4.3-sbpf-0.23/`](adapters/agave-4.3-sbpf-0.23/) (`solana-sbpf = 0.23.0` for Agave/Jito `v4.3.2` & `LiteSVM 0.18.3`) or [`adapters/agave-4.5-sbpf-0.27/`](adapters/agave-4.5-sbpf-0.27/) (`solana-sbpf = 0.27.0` for Agave/Jito `v4.5.0`–`v4.5.1`) via Cargo `[patch.crates-io]` — zero panics on missing/incompatible libraries, automatic `$TRJITT_RUNTIME_DIR` / `$ORIGIN` discovery, dynamic page-rounded `mem_size()`, and clean fallback for legacy gapped `SBPFv0` and debugger/traced VMs.
    - **5 Flat 4 GiB Regions** (`rodata` at `0x1_0000_0000` or `0x0` in `v3`, `stack` at `0x2_0000_0000`, `heap` at `0x3_0000_0000`, `input` at `0x4_0000_0000`) with split read/write `(ptr, len)` views indexed in $O(1)$ via stack-resident `[roTbl, wrTbl]` tables, plus `HOST_REGIONS_UNCHANGED` (`1 << 31`) fast return from non-resizing syscalls.
-   - **Multi-Region `direct_mapping`, Copy-on-Write & Account Realloc Growth (`TrjittExtRegion`, 32 bytes/entry):**
-     - Pass sorted subregions in `ext_regions_ptr[0..ext_regions_count)`.
+   - **Multi-Region `direct_mapping`, Copy-on-Write & `0`-Byte Account Realloc Growth (`TrjittExtRegion`, 32 bytes/entry, x86-64 & AArch64):**
+     - Pass sorted subregions in `ext_regions_ptr[0..ext_regions_count)` (including initially `0`-byte writable or pending-COW accounts carrying an `AccessViolationHandler` payload).
      - **`TRJITT_EXT_REGION_WRITABLE` (`1 << 0`):** Direct in-bounds native stores (`1` instruction after window validation).
-     - **`TRJITT_EXT_REGION_COW` (`1 << 1`):** Read-only pending-COW account (or untouched Firedancer account); first store invokes `ctx->syscall_trampoline(ctx)` with `fault_kind = TRJITT_FAULT_STORE_AV (2)`, refreshes `[roTbl, wrTbl]`, and retries seamlessly.
-     - **`TRJITT_EXT_REGION_GROWABLE` (`1 << 2`):** Combinable with `TRJITT_EXT_REGION_WRITABLE` for Solana `SIMD-0033` direct-mapping accounts carrying reserved `MAX_PERMITTED_DATA_INCREASE` virtual space — in-bounds stores take the 1-instruction writable fast path, while stores past current `len` invoke `FAULT_STORE_AV` (`AccessViolationHandler`) to grow the account or fault with `AccessViolation`.
-   - **Optional Native Leaf Memory Syscalls (`trjitt_host_enable_inline_mem` / `ffi/fast_mem.h`):** Executes `≤ 128 B` non-overlapping flat `sol_memcpy_`, `sol_memset_`, and `sol_memcmp_` in `5.31 ns/call` inline assembly without crossing Rust/C FFI.
+     - **`TRJITT_EXT_REGION_COW` (`1 << 1`):** Read-only pending-COW account (or untouched Firedancer account); first store invokes `ctx->syscall_trampoline(ctx)` with `fault_kind = TRJITT_FAULT_STORE_AV (2)`, refreshes `[roTbl, wrTbl]`, and retries seamlessly on both x86-64 and AArch64.
+     - **`TRJITT_EXT_REGION_GROWABLE` (`1 << 2`):** Combinable with `TRJITT_EXT_REGION_WRITABLE` for Solana `SIMD-0033` direct-mapping accounts (including `0`-byte accounts grown via `AccountInfo::realloc` up to `10 KiB` `MAX_PERMITTED_DATA_INCREASE`) — in-bounds stores take the 1-instruction writable fast path, while stores past current `len` invoke `FAULT_STORE_AV` (`AccessViolationHandler`) to grow the account or fault cleanly with `AccessViolation` on both x86-64 and AArch64.
+   - **Strictly Opt-In Native Leaf Memory Syscalls (`trjitt_host_enable_inline_mem` / `ffi/fast_mem.h`):** Executes `≤ 128 B` non-overlapping flat `sol_memcpy_`, `sol_memset_`, and `sol_memcmp_` (`10` CU) in `5.31 ns/call` inline assembly (x86-64 & AArch64); disabled by default so custom, instrumented, or traced host handlers are never bypassed without explicit certification.
 3. **"Verify Your Code, Test Your Semantics" Dual Mode (`TRJITT_HOST_FLAG_EXEC_SEMANTICS`):**
    - `SBPF_JIT_BACKEND=trjitt-sem` runs unmodified `Trjitt.Sbpf.runFuel` (`Trjitt/ExecSemHost.lean`) directly behind `TrjittNativeCtx` and live host syscalls (`149/149` `solana-sbpf` `execution.rs` PASS).
 
@@ -115,7 +127,7 @@ python3 scripts/fetch_mainnet_corpus.py
 1. **Close the Global `VerifiedTarget` Instances (`21` `P0 spec.uninhabited_class` markers in `trjitt-check-env`):**
    - **ARMv8-A (`Arm64WholeSim.lean` → `VerifiedTarget Arm64Arch`):** Cover the 4 remaining cases outside `SupportedArm64Ir` (AdvSIMD/FP `UMAXV`/`UCVTF`/`FCMP` in `emitNeonPubkey`, external C `callSyscall` ABI specification, indirect `callReg` `helperColdStep`, and unpromoted slow memory helpers).
    - **x86-64 (`X64VerifiedTarget.lean` → `VerifiedTarget X64Arch`):** Glue multi-block `ZellicX86` simulations across `X64Xmm` (`MOVQ xmm <-> gpr`), `LoopSuperblock`, and `TRJITT_EXT_REGION_GROWABLE`, eliminating the `[VerifiedTarget]` typeclass binder from `Trjitt/EndToEnd.lean`.
-2. **Mechanize `X64Lazy` (`Lazy` & `Compact`) & Port Both Modes to ARMv8-A:**
-   - Prove `X64Lazy.scan` equivalent to `Sbpf.verifyProgramWithConfig` (`0` slot allocation), mechanize 24-block on-demand `rel32` linking and window coalescing against `ZellicX86`, and add ARMv8-A `Lazy` / `Compact` / `TRJITT_EXT_REGION_GROWABLE` parity.
+2. **Mechanize `X64Lazy` (`Lazy` & `Compact`) & Port On-Demand `Lazy`/`Compact` Emission to ARMv8-A:**
+   - Prove `X64Lazy.scan` equivalent to `Sbpf.verifyProgramWithConfig` (`0` slot allocation), mechanize 24-block on-demand `rel32` linking and window coalescing against `ZellicX86`, and add native ARMv8-A `Lazy` / `Compact` codegen (`TRJITT_EXT_REGION_GROWABLE` & `TRJITT_EXT_REGION_COW` store retry parity is now live on ARMv8-A).
 3. **Zero-Stall Lock-Free Background Tiering & Full-Validator Integration (`emberian/emberdancer`):**
    - Non-blocking background promotion (`Tier 0` zero-stall admission → background `Quick` → background `Full` with lock-free epoch reclamation and zero mutexes on execution threads), zero-copy cross-CPI account descriptors, and hybrid CPU + GPU (`BLAKE3 → LtHash`, batch `Ed25519`, and pre-decoded multi-ELF GPU sBPF Megakernel) block execution.

@@ -1,0 +1,11 @@
+[package]
+name = "verify-agave-4-5"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+solana-sbpf = { version = "=0.27.0", features = ["jit"] }
+
+[patch.crates-io]
+solana-sbpf = { path = "../agave-4.5-sbpf-0.27" }

@@ -212,6 +212,19 @@ int64_t trjitt_host_compile_with_registries(const uint8_t *code, uint64_t code_l
  * accessors preserve that snapshot until free, including across promotion. */
 uint64_t trjitt_host_code_len(const TrjittHostProgram *prog);
 
+/* Live active native machine-code bytes currently published on `prog` (reflecting
+ * on-demand `Lazy` page materialization and background `Tiered` promotions without
+ * returning a latched initial `code_ptr` snapshot length). Returns 0 for NULL or semantics. */
+uint64_t trjitt_host_live_code_len(const TrjittHostProgram *prog);
+
+/* Optional explicit foreign-thread Lean TLS attachment / detachment.
+ * Every compilation, verification, semantics, and cold-lazy entrypoint attaches
+ * foreign caller threads automatically via a pthread TLS key and finalizes them
+ * cleanly on thread exit; pure warm native execution (`trjitt_host_exec` /
+ * `trjitt_host_fn_ptr`) makes zero Lean runtime or TLS calls. */
+int trjitt_host_attach_thread(void);
+void trjitt_host_detach_thread(void);
+
 /* Read-only pointer to the native machine code bytes (`trjitt_host_code_len(prog)` bytes),
  * valid until `trjitt_host_free(prog)` is called. A tiered snapshot can be
  * non-executable. Returns NULL on allocation failure or for a NULL handle. */

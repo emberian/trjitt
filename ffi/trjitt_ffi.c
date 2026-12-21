@@ -2309,7 +2309,7 @@ static lean_obj_res trjitt_sem_snapshot_ctx(const TrjittNativeCtx *ctx, uint8_t 
     lean_object *ext_data = lean_mk_empty_array_with_capacity(lean_box((size_t)ext_count));
     for (uint64_t i = 0ULL; i < ext_count; i++) {
         const TrjittExtRegion *r = &ctx->ext_regions_ptr[i];
-        if ((r->flags & TRJITT_EXT_REGION_COW) != 0U) {
+        if ((r->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE)) != 0U) {
             any_cow = 1;
         }
         ext_meta = lean_array_push(ext_meta, lean_box_uint64(r->vm_addr));

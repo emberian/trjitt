@@ -148,15 +148,17 @@ impl JitProgram {
     pub(crate) fn invoke<C: ContextObject>(
         &self,
         config: &Config,
+        executable: &Executable<C>,
         vm: &mut EbpfVm<C>,
         registers: [u64; 12],
+        call_frames: &mut [crate::vm::CallFrame],
     ) {
         match self {
             Self::Agave(p) => {
                 crate::trjitt_jit::record_agave_invoke();
                 p.invoke(config, vm, registers);
             }
-            Self::Trjitt(p) => p.invoke(vm, registers),
+            Self::Trjitt(p) => p.invoke(executable, vm, registers, call_frames),
         }
     }
 
@@ -244,9 +246,17 @@ impl PartialEq for AgaveJitProgram {""",
             return Ok(());
         }
         let compiled = if crate::trjitt_jit::selected_by_env() {
-            Arc::new(JitProgram::Trjitt(
-                crate::trjitt_jit::TrjittJitProgram::compile(self)?,
-            ))
+            match crate::trjitt_jit::TrjittJitProgram::compile(self) {
+                Ok(p) => Arc::new(JitProgram::Trjitt(p)),
+                Err(crate::error::EbpfError::JitNotCompiled)
+                    if !crate::trjitt_jit::semantics_mode_by_env() =>
+                {
+                    crate::trjitt_jit::record_stock_jit_fallback();
+                    let jit = JitCompiler::<C>::new(self)?;
+                    Arc::new(jit.compile()?)
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             let jit = JitCompiler::<C>::new(self)?;
             Arc::new(jit.compile()?)
@@ -258,6 +268,109 @@ impl PartialEq for AgaveJitProgram {""",
         *guard = Some(compiled);
         Ok(())
     }""",
+    )
+
+    vm_rs = DEST / "src" / "vm.rs"
+    replace_once(
+        vm_rs,
+        """                #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+                ExecutionMode::PreferJit => {
+                    if let Some(compiled_program) = executable.get_compiled_program() {
+                        *mode = ExecutionMode::Jit;
+                        break 'execute compiled_program.invoke(config, self, self.registers);
+                    }
+                }""",
+        """                #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+                ExecutionMode::PreferJit => {
+                    if !self.requires_traced_or_debugger_interpreter(config) {
+                        if let Some(compiled_program) = executable.get_compiled_program() {
+                            *mode = ExecutionMode::Jit;
+                            break 'execute compiled_program.invoke(
+                                config,
+                                executable,
+                                self,
+                                self.registers,
+                                call_frames,
+                            );
+                        }
+                    } else if executable.get_compiled_program().is_some() {
+                        crate::trjitt_jit::record_interp_fallback();
+                    }
+                }""",
+    )
+    replace_once(
+        vm_rs,
+        """                #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+                ExecutionMode::Jit => {
+                    let Some(compiled_program) = executable.get_compiled_program() else {
+                        return (0, ProgramResult::Err(EbpfError::JitNotCompiled));
+                    };
+                    *mode = ExecutionMode::Jit;
+                    break 'execute compiled_program.invoke(config, self, self.registers);
+                }""",
+        """                #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+                ExecutionMode::Jit => {
+                    let Some(compiled_program) = executable.get_compiled_program() else {
+                        return (0, ProgramResult::Err(EbpfError::JitNotCompiled));
+                    };
+                    if self.requires_traced_or_debugger_interpreter(config) {
+                        crate::trjitt_jit::record_interp_fallback();
+                        *mode = ExecutionMode::Interpreted;
+                        break 'execute self.run_trjitt_interpreter_fallback(
+                            executable,
+                            self.registers,
+                            call_frames,
+                        );
+                    }
+                    *mode = ExecutionMode::Jit;
+                    break 'execute compiled_program.invoke(
+                        config,
+                        executable,
+                        self,
+                        self.registers,
+                        call_frames,
+                    );
+                }""",
+    )
+    replace_once(
+        vm_rs,
+        "    pub(crate) fn memory(&mut self) -> &mut MemoryMapping {\n        // SAFETY: we've the unique reference to self here, so there can't be other live references\n        // to `C` either, whether via the memory_mapping or the context_object_pointer itself.\n        //\n        // The `context_object_pointer` is pointing at a valid-to-dereference `C` at all times\n        // through the EbpfVm lifetime.\n        unsafe { self.memory_mapping.as_mut() }\n    }\n}",
+        """    pub(crate) fn memory(&mut self) -> &mut MemoryMapping {
+        unsafe { self.memory_mapping.as_mut() }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn requires_traced_or_debugger_interpreter(&self, config: &Config) -> bool {
+        if config.enable_register_tracing {
+            return true;
+        }
+        #[cfg(feature = "debugger")]
+        if self.debug_port.is_some() {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[allow(dead_code)]
+    pub(crate) fn run_trjitt_interpreter_fallback(
+        &mut self,
+        executable: &Executable<C>,
+        registers: [u64; 12],
+        call_frames: &mut [CallFrame],
+    ) {
+        let needed = executable.get_config().max_call_depth;
+        if call_frames.len() >= needed {
+            let interpreter = Interpreter::new(self, executable, registers, call_frames);
+            run_interpreter(interpreter);
+        } else {
+            let mut owned_frames = vec![CallFrame::default(); needed];
+            let interpreter = Interpreter::new(self, executable, registers, &mut owned_frames);
+            run_interpreter(interpreter);
+        }
+    }
+}""",
     )
 
 

@@ -1,16 +1,22 @@
-//! Drop-in `trjitt` JIT backend for `solana-sbpf 0.23.0` (`solana-program-runtime 4.3.2` / `LiteSVM 0.18.3`).
+//! Release-pinned `trjitt` JIT backend for `solana-sbpf 0.23.0`.
 //!
-//! Controlled by environment variables at runtime:
-//! - `SBPF_JIT_BACKEND=agave` (default when unset): stock `solana-sbpf 0.23.0` x86-64 JIT (`src/jit.rs`).
-//! - `SBPF_JIT_BACKEND=interpreter`: skip JIT compilation so `PreferJit` executes the Rust interpreter.
-//! - `SBPF_JIT_BACKEND=trjitt`: verified `trjitt` native JIT via `TRJITT_LIB` (`libleansvm_jit.{so,dylib}`),
-//!   using `TRJITT_OPT_PRESET` (`full`, `lazy`/`on_the_fly`, `quick`, `tiered`, `compact`).
+//! Runtime controls:
+//! - `SBPF_JIT_BACKEND=agave` (default when unset): stock `solana-sbpf` x86-64 JIT (`src/jit.rs`).
+//! - `SBPF_JIT_BACKEND=interpreter`: skip JIT compilation so `PreferJit` executes the interpreter.
+//! - `SBPF_JIT_BACKEND=trjitt`: verified `trjitt` native JIT via `TRJITT_LIB` (or auto-discovered
+//!   `$TRJITT_RUNTIME_DIR` / `$ORIGIN` `trjitt-runtime/`), using `TRJITT_OPT_PRESET`
+//!   (`full`, `lazy`/`on_the_fly`, `quick`, `tiered`, `compact`).
 //! - `SBPF_JIT_BACKEND=trjitt-sem`: execute formal Lean `Trjitt.Sbpf.runFuel` via `TRJITT_LIB`.
+//!
+//! Zero-panic guarantee: missing, unreadable, or ABI-incompatible `libleansvm_jit` libraries never
+//! panic or terminate host RPC/replay worker threads; failures are recorded once in
+//! [`trjitt_runtime_status`] and `Executable::jit_compile` falls back cleanly to stock execution.
 
-#![allow(missing_docs, clippy::arithmetic_side_effects, clippy::ptr_as_ptr)]
+#![allow(missing_docs, dead_code, clippy::arithmetic_side_effects, clippy::ptr_as_ptr)]
 
 use std::convert::TryFrom;
-use std::ffi::{c_void, CString};
+use std::ffi::{c_void, CStr, CString};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex, OnceLock,
@@ -23,8 +29,26 @@ use crate::{
     error::{EbpfError, ProgramResult, StableResult},
     memory_region::{AccessType, MemoryMapping, MemoryRegion},
     program::{BuiltinFunction, SBPFVersion},
-    vm::{ContextObject, EbpfVm},
+    vm::{CallFrame, ContextObject, EbpfVm},
 };
+
+#[inline]
+fn round_up_to_os_page(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    let page = *PAGE_SIZE.get_or_init(|| {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 { ps as usize } else { 4096 }
+    });
+    let rem = bytes % page;
+    if rem == 0 {
+        bytes
+    } else {
+        bytes.saturating_add(page - rem)
+    }
+}
 
 pub const UNKNOWN_PC: u64 = u64::MAX;
 
@@ -53,6 +77,11 @@ const EXT_REGION_GROWABLE: u32 = 1 << 2;
 const HOST_FLAG_EXEC_SEMANTICS: u32 = 1 << 0;
 const HOST_FLAG_QUICK: u32 = 1 << 1;
 const HOST_FLAG_TIERED: u32 = 1 << 2;
+const HOST_FLAG_LAZY: u32 = 1 << 3;
+const HOST_FLAG_COMPACT: u32 = 1 << 4;
+const HOST_NOT_READY: i64 = -11;
+const EXPECTED_ABI_MAJOR_MINOR: u64 = 0x0001_0000;
+const EXPECTED_ABI_SBPF_MASK: u64 = 0xF;
 
 /// Native compilation policy matching `LEAN_SVM_MODE_*` from `include/lean_svm_jit.h`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +96,9 @@ pub enum TrjittCompileMode {
 }
 
 impl TrjittCompileMode {
+    #[allow(non_upper_case_globals)]
+    pub const Lazy: Self = Self::OnTheFly;
+
     pub fn from_env() -> Result<Self, EbpfError> {
         match std::env::var("TRJITT_OPT_PRESET").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("full" | "eager") => Ok(Self::Full),
@@ -80,35 +112,64 @@ impl TrjittCompileMode {
 
     fn host_flags(self) -> u32 {
         match self {
-            Self::Full | Self::OnTheFly | Self::Compact => 0,
+            Self::Full => 0,
+            Self::OnTheFly => HOST_FLAG_LAZY,
             Self::Quick => HOST_FLAG_QUICK,
             Self::Tiered => HOST_FLAG_TIERED,
+            Self::Compact => HOST_FLAG_COMPACT,
         }
     }
 }
 
+/// Snapshot of runtime shared-library discovery and ABI version negotiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrjittRuntimeStatus {
+    pub selected: bool,
+    pub semantics_mode: bool,
+    pub loaded: bool,
+    pub library_path: Option<String>,
+    pub abi_version: u64,
+    pub load_error: Option<String>,
+}
+
 /// Diagnostic runtime telemetry queried outside timed transaction loops.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JitRuntimeStats {
     pub backend: &'static str,
     pub trjitt_compiles: u64,
     pub agave_compiles: u64,
+    pub compile_errors: u64,
     pub trjitt_invocations: u64,
     pub agave_invocations: u64,
+    pub interp_fallbacks: u64,
+    pub stock_jit_fallbacks: u64,
+    pub promotions: u64,
     pub total_compile_ns: u64,
+    pub active_handles: u64,
     pub active_code_bytes: u64,
 }
 
 static TRJITT_COMPILES: AtomicU64 = AtomicU64::new(0);
 static AGAVE_COMPILES: AtomicU64 = AtomicU64::new(0);
+static COMPILE_ERRORS: AtomicU64 = AtomicU64::new(0);
 static TRJITT_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
 static AGAVE_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
+static INTERP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static STOCK_JIT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
 static AGAVE_ACTIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 enum TrackedHandle {
-    Elf(usize),
-    Host(usize),
+    Elf {
+        prog: usize,
+        elf_code_len: Option<ElfCodeLen>,
+        initial_len: usize,
+    },
+    Host {
+        prog: usize,
+        code_len: CodeLenFn,
+        live_code_len: Option<CodeLenFn>,
+    },
 }
 
 static LIVE_TRJITT_HANDLES: Mutex<Vec<(usize, TrackedHandle)>> = Mutex::new(Vec::new());
@@ -131,12 +192,38 @@ pub(crate) fn record_agave_invoke() {
     AGAVE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
 }
 
+#[allow(dead_code)]
+pub(crate) fn record_interp_fallback() {
+    INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub(crate) fn record_stock_jit_fallback() {
+    STOCK_JIT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn reset_runtime_stats() {
     TRJITT_COMPILES.store(0, Ordering::Relaxed);
     AGAVE_COMPILES.store(0, Ordering::Relaxed);
+    COMPILE_ERRORS.store(0, Ordering::Relaxed);
     TRJITT_INVOCATIONS.store(0, Ordering::Relaxed);
     AGAVE_INVOCATIONS.store(0, Ordering::Relaxed);
+    INTERP_FALLBACKS.store(0, Ordering::Relaxed);
+    STOCK_JIT_FALLBACKS.store(0, Ordering::Relaxed);
     TOTAL_COMPILE_NS.store(0, Ordering::Relaxed);
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct TrjittTierStats {
+    bg_quick_completed: u64,
+    bg_full_completed: u64,
+    bg_queue_drops: u64,
+    bg_compile_errors: u64,
+    reclaimed_lazy_gens: u64,
+    reclaimed_quick_gens: u64,
+    reclaimed_rx_bytes: u64,
+    active_bg_jobs: u64,
 }
 
 pub fn runtime_stats() -> JitRuntimeStats {
@@ -149,41 +236,65 @@ pub fn runtime_stats() -> JitRuntimeStats {
     } else {
         "agave"
     };
-    let active_code_bytes = if selected_by_env() && !semantics_mode_by_env() {
+    let (active_handles, trjitt_bytes) = {
         let guard = LIVE_TRJITT_HANDLES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if guard.is_empty() {
-            0
-        } else {
-            let l = lib();
-            let mut sum = 0u64;
-            for &(_, ref h) in guard.iter() {
-                unsafe {
-                    match *h {
-                        TrackedHandle::Elf(p) => {
-                            if let Some(f) = l.elf_code_len {
-                                sum += f(p as *const LeanSvmCompiledProgram);
-                            }
-                        }
-                        TrackedHandle::Host(p) => {
-                            sum += (l.code_len)(p as *const TrjittHostProgram);
-                        }
-                    }
-                }
-            }
-            sum
+        let mut sum = 0u64;
+        for &(_, ref h) in guard.iter() {
+            let n = match *h {
+                TrackedHandle::Elf {
+                    prog,
+                    elf_code_len,
+                    initial_len,
+                } => unsafe {
+                    elf_code_len.map_or(initial_len as u64, |f| {
+                        f(prog as *const LeanSvmCompiledProgram)
+                    })
+                },
+                TrackedHandle::Host {
+                    prog,
+                    code_len,
+                    live_code_len,
+                } => unsafe {
+                    let f = live_code_len.unwrap_or(code_len);
+                    f(prog as *const TrjittHostProgram)
+                },
+            };
+            sum = sum.saturating_add(n);
         }
+        (guard.len() as u64, sum)
+    };
+    let active_code_bytes = if selected_by_env() && !semantics_mode_by_env() && trjitt_bytes > 0 {
+        trjitt_bytes
     } else {
-        AGAVE_ACTIVE_BYTES.load(Ordering::Relaxed)
+        trjitt_bytes.saturating_add(AGAVE_ACTIVE_BYTES.load(Ordering::Relaxed))
+    };
+    let promotions = match LIB.get() {
+        Some(Ok(loaded)) => match loaded.tier_stats {
+            Some(get_stats) => {
+                let mut stats = TrjittTierStats::default();
+                unsafe { get_stats(&mut stats) };
+                stats
+                    .bg_quick_completed
+                    .saturating_add(stats.bg_full_completed)
+            }
+            None => 0,
+        },
+        _ => 0,
     };
     JitRuntimeStats {
         backend,
         trjitt_compiles: TRJITT_COMPILES.load(Ordering::Relaxed),
         agave_compiles: AGAVE_COMPILES.load(Ordering::Relaxed),
+        compile_errors: COMPILE_ERRORS.load(Ordering::Relaxed),
         trjitt_invocations: TRJITT_INVOCATIONS.load(Ordering::Relaxed),
         agave_invocations: AGAVE_INVOCATIONS.load(Ordering::Relaxed),
+        interp_fallbacks: INTERP_FALLBACKS.load(Ordering::Relaxed),
+        stock_jit_fallbacks: STOCK_JIT_FALLBACKS.load(Ordering::Relaxed),
+        promotions,
         total_compile_ns: TOTAL_COMPILE_NS.load(Ordering::Relaxed),
+        active_handles,
         active_code_bytes,
     }
 }
@@ -314,6 +425,7 @@ struct LeanSvmCompiledProgram {
     _opaque: [u8; 0],
 }
 
+type AbiVersionFn = unsafe extern "C" fn() -> u64;
 type CompileWithRegistriesFn = unsafe extern "C" fn(
     *const u8,
     u64,
@@ -332,6 +444,9 @@ type GetEntry = unsafe extern "C" fn(*const TrjittHostProgram) -> Option<Entry>;
 type ExecFn = unsafe extern "C" fn(*const TrjittHostProgram, *mut TrjittNativeCtx) -> i64;
 type FreeFn = unsafe extern "C" fn(*mut TrjittHostProgram);
 type CtxSizeFn = unsafe extern "C" fn() -> u64;
+type FlushPromotionsFn = unsafe extern "C" fn();
+type TierStatsFn = unsafe extern "C" fn(*mut TrjittTierStats);
+type EnableInlineMemFn = unsafe extern "C" fn(*mut TrjittNativeCtx) -> libc::c_int;
 
 type CompileMode =
     unsafe extern "C" fn(*const u8, u64, u32, *mut *mut LeanSvmCompiledProgram) -> i64;
@@ -340,19 +455,30 @@ type FreeElf = unsafe extern "C" fn(*mut LeanSvmCompiledProgram);
 type ElfCodeLen = unsafe extern "C" fn(*const LeanSvmCompiledProgram) -> u64;
 
 struct TrjittLib {
+    library_path: String,
+    abi_version: u64,
     compile_with_registries: CompileWithRegistriesFn,
     code_len: CodeLenFn,
+    live_code_len: Option<CodeLenFn>,
     exec: ExecFn,
     get_entry: Option<GetEntry>,
     exec_semantics: Option<ExecFn>,
     free: FreeFn,
+    flush_promotions: Option<FlushPromotionsFn>,
+    tier_stats: Option<TierStatsFn>,
+    enable_inline_mem: Option<EnableInlineMemFn>,
     compile_mode: Option<CompileMode>,
     exec_elf: Option<ExecElf>,
     free_elf: Option<FreeElf>,
     elf_code_len: Option<ElfCodeLen>,
 }
 
-static LIB: OnceLock<TrjittLib> = OnceLock::new();
+struct LoadFailure {
+    attempted_path: Option<String>,
+    message: String,
+}
+
+static LIB: OnceLock<Result<TrjittLib, LoadFailure>> = OnceLock::new();
 
 pub fn selected_by_env() -> bool {
     static SELECTED: OnceLock<bool> = OnceLock::new();
@@ -392,20 +518,99 @@ pub fn interpreter_only_by_env() -> bool {
     })
 }
 
-unsafe fn sym<T: Copy>(handle: *mut c_void, name: &str, path: &str) -> T {
-    let cname = CString::new(name).unwrap();
-    let p = libc::dlsym(handle, cname.as_ptr());
-    if p.is_null() {
-        panic!(
-            "trjitt backend: symbol `{}` not found in TRJITT_LIB={}",
-            name, path
+fn shared_lib_filename() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libleansvm_jit.dylib"
+    } else {
+        "libleansvm_jit.so"
+    }
+}
+
+fn push_unique_path(out: &mut Vec<(String, bool)>, path: PathBuf, require_exists: bool) {
+    if let Some(s) = path.to_str() {
+        if !s.is_empty() && !out.iter().any(|(existing, _)| existing == s) {
+            out.push((s.to_owned(), require_exists));
+        }
+    }
+}
+
+fn candidate_library_paths() -> Vec<(String, bool)> {
+    if let Ok(explicit) = std::env::var("TRJITT_LIB") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return vec![(trimmed.to_owned(), false)];
+        }
+    }
+    let soname = shared_lib_filename();
+    let mut candidates = Vec::new();
+    if let Ok(rt_dir) = std::env::var("TRJITT_RUNTIME_DIR") {
+        let trimmed = rt_dir.trim();
+        if !trimmed.is_empty() {
+            let base = PathBuf::from(trimmed);
+            push_unique_path(&mut candidates, base.join("lib").join(soname), false);
+            push_unique_path(&mut candidates, base.join(soname), true);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            push_unique_path(&mut candidates, exe_dir.join(soname), true);
+            push_unique_path(&mut candidates, exe_dir.join("lib").join(soname), true);
+            push_unique_path(
+                &mut candidates,
+                exe_dir.join("trjitt-runtime").join("lib").join(soname),
+                true,
+            );
+            if let Some(parent) = exe_dir.parent() {
+                push_unique_path(&mut candidates, parent.join("lib").join(soname), true);
+                push_unique_path(
+                    &mut candidates,
+                    parent.join("trjitt-runtime").join("lib").join(soname),
+                    true,
+                );
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique_path(
+            &mut candidates,
+            cwd.join("trjitt-runtime").join("lib").join(soname),
+            true,
+        );
+        push_unique_path(
+            &mut candidates,
+            cwd.join(".lake").join("build").join("lib").join(soname),
+            true,
         );
     }
-    std::mem::transmute_copy::<*mut c_void, T>(&p)
+    candidates.push((soname.to_owned(), false));
+    candidates
+}
+
+unsafe fn dlerror_string() -> String {
+    let err_ptr = libc::dlerror();
+    if err_ptr.is_null() {
+        "unknown dlopen/dlsym error".to_owned()
+    } else {
+        CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+    }
+}
+
+unsafe fn req_sym<T: Copy>(handle: *mut c_void, name: &str, path: &str) -> Result<T, String> {
+    let cname = CString::new(name)
+        .map_err(|_| format!("invalid NUL byte in symbol name `{}`", name))?;
+    let p = libc::dlsym(handle, cname.as_ptr());
+    if p.is_null() {
+        Err(format!(
+            "required symbol `{}` not found in `{}`",
+            name, path
+        ))
+    } else {
+        Ok(std::mem::transmute_copy::<*mut c_void, T>(&p))
+    }
 }
 
 unsafe fn opt_sym<T: Copy>(handle: *mut c_void, name: &str) -> Option<T> {
-    let cname = CString::new(name).unwrap();
+    let cname = CString::new(name).ok()?;
     let p = libc::dlsym(handle, cname.as_ptr());
     if p.is_null() {
         None
@@ -414,48 +619,136 @@ unsafe fn opt_sym<T: Copy>(handle: *mut c_void, name: &str) -> Option<T> {
     }
 }
 
-fn lib() -> &'static TrjittLib {
-    LIB.get_or_init(|| {
-        let path = std::env::var("TRJITT_LIB").unwrap_or_else(|_| {
-            panic!(
-                "SBPF_JIT_BACKEND=trjitt/trjitt-sem requires TRJITT_LIB to name trjitt's \
-                 libleansvm_jit shared library"
-            )
-        });
-        let cpath = CString::new(path.clone()).unwrap();
-        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            let err = unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) };
-            panic!(
-                "trjitt backend: dlopen(TRJITT_LIB={}) failed: {:?}",
-                path, err
-            );
-        }
-        unsafe {
-            let ctx_size: CtxSizeFn = sym(handle, "trjitt_host_ctx_size", &path);
+fn try_open_library(path: &str) -> Result<TrjittLib, String> {
+    let cpath = CString::new(path)
+        .map_err(|_| format!("library path contains interior NUL: `{}`", path))?;
+    unsafe {
+        let _ = libc::dlerror();
+    }
+    let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        let err = unsafe { dlerror_string() };
+        return Err(format!("dlopen(`{}`) failed: {}", path, err));
+    }
+    let loaded = unsafe {
+        (|| -> Result<TrjittLib, String> {
+            let abi_fn: AbiVersionFn = req_sym(handle, "lean_svm_jit_abi_version", path)?;
+            let abi_version = abi_fn();
+            let major_minor = abi_version >> 32;
+            let sbpf_mask = abi_version & 0xFFFF_FFFF;
+            if major_minor != EXPECTED_ABI_MAJOR_MINOR
+                || (sbpf_mask & EXPECTED_ABI_SBPF_MASK) != EXPECTED_ABI_SBPF_MASK
+            {
+                return Err(format!(
+                    "incompatible ABI version {:#018x} in `{}`",
+                    abi_version, path
+                ));
+            }
+            let ctx_size: CtxSizeFn = req_sym(handle, "trjitt_host_ctx_size", path)?;
             let size = ctx_size();
             if size != std::mem::size_of::<TrjittNativeCtx>() as u64 {
-                panic!(
-                    "trjitt backend: TrjittNativeCtx is {} bytes in {}, expected {}",
-                    size,
+                return Err(format!(
+                    "TrjittNativeCtx size mismatch in `{}`: got {}, expected {}",
                     path,
+                    size,
                     std::mem::size_of::<TrjittNativeCtx>()
-                );
+                ));
             }
-            TrjittLib {
-                compile_with_registries: sym(handle, "trjitt_host_compile_with_registries", &path),
-                code_len: sym(handle, "trjitt_host_code_len", &path),
-                exec: sym(handle, "trjitt_host_exec", &path),
+            Ok(TrjittLib {
+                library_path: path.to_owned(),
+                abi_version,
+                compile_with_registries: req_sym(
+                    handle,
+                    "trjitt_host_compile_with_registries",
+                    path,
+                )?,
+                code_len: req_sym(handle, "trjitt_host_code_len", path)?,
+                live_code_len: opt_sym(handle, "trjitt_host_live_code_len"),
+                exec: req_sym(handle, "trjitt_host_exec", path)?,
                 get_entry: opt_sym(handle, "trjitt_host_fn_ptr"),
                 exec_semantics: opt_sym(handle, "trjitt_host_exec_semantics"),
-                free: sym(handle, "trjitt_host_free", &path),
+                free: req_sym(handle, "trjitt_host_free", path)?,
+                flush_promotions: opt_sym(handle, "trjitt_host_flush_promotions")
+                    .or_else(|| opt_sym(handle, "lean_svm_jit_flush_promotions")),
+                tier_stats: opt_sym(handle, "trjitt_host_tier_stats"),
+                enable_inline_mem: opt_sym(handle, "trjitt_host_enable_inline_mem"),
                 compile_mode: opt_sym(handle, "lean_svm_jit_compile_program_with_mode"),
                 exec_elf: opt_sym(handle, "trjitt_host_exec_program"),
                 free_elf: opt_sym(handle, "lean_svm_jit_free_program"),
                 elf_code_len: opt_sym(handle, "lean_svm_jit_program_code_len"),
+            })
+        })()
+    };
+    if loaded.is_err() {
+        unsafe {
+            let _ = libc::dlclose(handle);
+        }
+    }
+    loaded
+}
+
+fn init_lib() -> Result<TrjittLib, LoadFailure> {
+    let candidates = candidate_library_paths();
+    let mut last_path = None;
+    let mut last_err = None;
+    for (candidate, require_exists) in candidates {
+        if require_exists && !Path::new(&candidate).is_file() {
+            continue;
+        }
+        match try_open_library(&candidate) {
+            Ok(loaded) => return Ok(loaded),
+            Err(err) => {
+                last_path = Some(candidate);
+                last_err = Some(err);
             }
         }
+    }
+    let message = last_err.unwrap_or_else(|| {
+        "no libleansvm_jit candidate found via TRJITT_LIB, TRJITT_RUNTIME_DIR, or $ORIGIN".to_owned()
+    });
+    log::error!("trjitt runtime unavailable: {}", message);
+    Err(LoadFailure {
+        attempted_path: last_path,
+        message,
     })
+}
+
+fn lib() -> Result<&'static TrjittLib, EbpfError> {
+    match LIB.get_or_init(init_lib) {
+        Ok(loaded) => Ok(loaded),
+        Err(_) => Err(EbpfError::JitNotCompiled),
+    }
+}
+
+pub fn trjitt_runtime_status() -> TrjittRuntimeStatus {
+    let selected = selected_by_env();
+    let semantics_mode = semantics_mode_by_env();
+    match LIB.get_or_init(init_lib) {
+        Ok(loaded) => TrjittRuntimeStatus {
+            selected,
+            semantics_mode,
+            loaded: true,
+            library_path: Some(loaded.library_path.clone()),
+            abi_version: loaded.abi_version,
+            load_error: None,
+        },
+        Err(fail) => TrjittRuntimeStatus {
+            selected,
+            semantics_mode,
+            loaded: false,
+            library_path: fail.attempted_path.clone(),
+            abi_version: 0,
+            load_error: Some(fail.message.clone()),
+        },
+    }
+}
+
+pub fn flush_trjitt_promotions() {
+    if let Ok(loaded) = lib() {
+        if let Some(flush) = loaded.flush_promotions {
+            unsafe { flush() };
+        }
+    }
 }
 
 fn map_version(ver: SBPFVersion) -> Option<u32> {
@@ -472,11 +765,17 @@ enum Handle {
     Host {
         prog: *mut TrjittHostProgram,
         entry: Option<Entry>,
+        exec: ExecFn,
+        exec_semantics: Option<ExecFn>,
+        free: FreeFn,
+        code_len: CodeLenFn,
+        live_code_len: Option<CodeLenFn>,
     },
     Elf {
         prog: *mut LeanSvmCompiledProgram,
         exec: ExecElf,
         free: FreeElf,
+        elf_code_len: Option<ElfCodeLen>,
     },
 }
 
@@ -486,6 +785,7 @@ pub struct TrjittJitProgram {
     code_len: usize,
     mode: Option<TrjittCompileMode>,
     lower_rodata: bool,
+    inline_mem: Option<EnableInlineMemFn>,
 }
 
 unsafe impl Send for TrjittJitProgram {}
@@ -493,14 +793,17 @@ unsafe impl Sync for TrjittJitProgram {}
 
 impl Drop for TrjittJitProgram {
     fn drop(&mut self) {
-        if let Ok(mut guard) = LIVE_TRJITT_HANDLES.lock() {
+        if self.id != 0 {
+            let mut guard = LIVE_TRJITT_HANDLES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard.iter().position(|(id, _)| *id == self.id) {
                 guard.swap_remove(pos);
             }
         }
         unsafe {
             match self.handle {
-                Handle::Host { prog, .. } => (lib().free)(prog),
+                Handle::Host { prog, free, .. } => free(prog),
                 Handle::Elf { prog, free, .. } => free(prog),
             }
         }
@@ -574,6 +877,7 @@ fn fill_canonical(
         || heap.gap_size() != 0
         || input.vm_addr_range().start != ebpf::MM_INPUT_START
         || input.gap_size() != 0
+        || input.access_violation_handler_payload.is_some()
         || !stack.host_buffer().is_mutable()
         || !heap.host_buffer().is_mutable()
         || !input.host_buffer().is_mutable()
@@ -638,16 +942,21 @@ fn fill_regions<const N: usize>(
         ebpf::MM_BYTECODE_START
     };
 
+    // Retain 0-byte regions carrying an access-violation payload (initially empty writable
+    // or pending-COW direct-mapping accounts eligible for `AccountInfo::realloc` growth).
     let mut regions = mapping
         .get_regions()
         .iter()
         .enumerate()
-        .filter(|(_, r)| !r.is_empty())
+        .filter(|(_, r)| !r.is_empty() || r.access_violation_handler_payload.is_some())
         .peekable();
     let mut previous = u64::MAX;
     let ro_slot = u64::from(!lower_rodata);
     let mut has_cow = false;
     while let Some((i, r)) = regions.next() {
+        if r.gap_size() != 0 {
+            return None;
+        }
         let start = r.vm_addr_range().start;
         let slot = start >> ebpf::VIRTUAL_ADDRESS_BITS;
         let unique = previous != slot
@@ -741,6 +1050,24 @@ fn fill_regions<const N: usize>(
         return None;
     }
     Some(has_cow)
+}
+
+fn inline_mem_for<C: ContextObject>(exe: &Executable<C>) -> Option<EnableInlineMemFn> {
+    if exe.get_config().enable_register_tracing { return None; }
+    let env_opt_in = std::env::var("TRJITT_INLINE_MEM")
+        .map(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false);
+    if !env_opt_in {
+        return None;
+    }
+    let registry = exe.get_loader().get_function_registry();
+    for name in [b"sol_memcpy_", b"sol_memset_", b"sol_memcmp_"] {
+        registry.lookup_by_key(ebpf::hash_symbol_name(name))?;
+    }
+    lib().ok()?.enable_inline_mem
 }
 
 #[repr(C)]
@@ -840,9 +1167,8 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
         return EXIT_SYSCALL_ABORT as i64;
     };
     let function: BuiltinFunction<C> = function;
-    // IMPORTANT (`solana-sbpf 0.23.0` convention in `BuiltinFunctionDefinition::vm`):
-    // `used_cus = vm.previous_instruction_meter - vm.due_insn_count`, so `due_insn_count`
-    // MUST hold the remaining instruction meter (`ctx.cu`) on entry to `invoke_function`.
+    // `solana-sbpf 0.23.0` BuiltinFunctionDefinition::vm computes
+    // `used_cus = vm.previous_instruction_meter - vm.due_insn_count`.
     vm.due_insn_count = ctx.cu.max(0) as u64;
     vm.registers[0..11].copy_from_slice(&ctx.regs);
     vm.invoke_function(function);
@@ -866,15 +1192,44 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
     }
 }
 
-fn use_elf_abi<C: ContextObject>(executable: &Executable<C>) -> bool {
+fn elf_e_flags(elf: &[u8]) -> Option<u32> {
+    let bytes = elf.get(48..52)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn check_host_config_admissible<C: ContextObject>(executable: &Executable<C>) -> bool {
     let config = executable.get_config();
-    let gaps = executable.get_sbpf_version().stack_frame_gaps() && config.enable_stack_frame_gaps;
-    config.max_call_depth == 64
+    let ver = executable.get_sbpf_version();
+    if ver.stack_frame_gaps() && config.enable_stack_frame_gaps {
+        return false;
+    }
+    if !config.enable_address_translation
+        || !config.enable_instruction_meter
+        || config.enable_register_tracing
+    {
+        return false;
+    }
+    true
+}
+
+fn use_elf_abi<C: ContextObject>(executable: &Executable<C>, elf: &[u8]) -> bool {
+    let Ok(loaded) = lib() else {
+        return false;
+    };
+    let Some(ef) = elf_e_flags(elf) else {
+        return false;
+    };
+    if !check_host_config_admissible(executable) {
+        return false;
+    }
+    let config = executable.get_config();
+    ef <= 3
+        && !(ef < 3 && config.optimize_rodata)
+        && config.max_call_depth == 64
         && config.stack_frame_size == 4096
-        && !gaps
-        && lib().compile_mode.is_some()
-        && lib().exec_elf.is_some()
-        && lib().free_elf.is_some()
+        && loaded.compile_mode.is_some()
+        && loaded.exec_elf.is_some()
+        && loaded.free_elf.is_some()
 }
 
 impl TrjittJitProgram {
@@ -885,22 +1240,35 @@ impl TrjittJitProgram {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        if !check_host_config_admissible(executable) {
+            COMPILE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return Err(EbpfError::JitNotCompiled);
+        }
         let res = if semantics_mode_by_env() {
             Self::compile_host(executable, None)
         } else {
-            let mode = TrjittCompileMode::from_env()?;
-            if let Some(elf_bytes) = raw_elf.as_deref().filter(|_| use_elf_abi(executable)) {
-                Self::compile_elf_bytes(executable, elf_bytes, mode)
-            } else if matches!(mode, TrjittCompileMode::OnTheFly | TrjittCompileMode::Compact) {
-                Err(EbpfError::JitNotCompiled)
-            } else {
-                Self::compile_host(executable, Some(mode))
+            match TrjittCompileMode::from_env() {
+                Ok(mode) => {
+                    if let Some(elf_bytes) =
+                        raw_elf.as_deref().filter(|elf| use_elf_abi(executable, elf))
+                    {
+                        Self::compile_elf_bytes(executable, elf_bytes, mode)
+                    } else {
+                        Self::compile_host(executable, Some(mode))
+                    }
+                }
+                Err(err) => Err(err),
             }
         };
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
-        if res.is_ok() {
-            TRJITT_COMPILES.fetch_add(1, Ordering::Relaxed);
-            TOTAL_COMPILE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+        match &res {
+            Ok(_) => {
+                TRJITT_COMPILES.fetch_add(1, Ordering::Relaxed);
+                TOTAL_COMPILE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+            }
+            Err(_) => {
+                COMPILE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         res
     }
@@ -910,7 +1278,7 @@ impl TrjittJitProgram {
         elf: &[u8],
         mode: TrjittCompileMode,
     ) -> Result<Self, EbpfError> {
-        let lib = lib();
+        let lib = lib()?;
         let compile = lib.compile_mode.ok_or(EbpfError::JitNotCompiled)?;
         let exec = lib.exec_elf.ok_or(EbpfError::JitNotCompiled)?;
         let free = lib.free_elf.ok_or(EbpfError::JitNotCompiled)?;
@@ -921,15 +1289,31 @@ impl TrjittJitProgram {
         }
         let code_len = unsafe { lib.elf_code_len.map_or(0, |f| f(prog) as usize) };
         let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed) as usize;
-        if let Ok(mut guard) = LIVE_TRJITT_HANDLES.lock() {
-            guard.push((id, TrackedHandle::Elf(prog as usize)));
+        {
+            let mut guard = LIVE_TRJITT_HANDLES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push((
+                id,
+                TrackedHandle::Elf {
+                    prog: prog as usize,
+                    elf_code_len: lib.elf_code_len,
+                    initial_len: code_len,
+                },
+            ));
         }
         Ok(Self {
             id,
-            handle: Handle::Elf { prog, exec, free },
+            handle: Handle::Elf {
+                prog,
+                exec,
+                free,
+                elf_code_len: lib.elf_code_len,
+            },
             code_len,
             mode: Some(mode),
             lower_rodata: executable.get_sbpf_version().enable_lower_rodata_vaddr(),
+            inline_mem: inline_mem_for(executable),
         })
     }
 
@@ -937,11 +1321,11 @@ impl TrjittJitProgram {
         executable: &Executable<C>,
         mode: Option<TrjittCompileMode>,
     ) -> Result<Self, EbpfError> {
-        let lib = lib();
+        let lib = lib()?;
         let flags = mode.map_or(HOST_FLAG_EXEC_SEMANTICS, TrjittCompileMode::host_flags);
         let is_semantics = mode.is_none();
         if is_semantics && lib.exec_semantics.is_none() {
-            panic!("SBPF_JIT_BACKEND=trjitt-sem requires `trjitt_host_exec_semantics` in TRJITT_LIB");
+            return Err(EbpfError::JitNotCompiled);
         }
         let ver =
             map_version(executable.get_sbpf_version()).ok_or(EbpfError::UnsupportedInstruction)?;
@@ -949,15 +1333,13 @@ impl TrjittJitProgram {
         let (text_vaddr, text) = executable.get_text_bytes();
         let (syscall_keys, func_keys_and_pcs) = collect_legacy_registries(executable);
         let entry_pc = executable.get_entrypoint_instruction_offset() as u64;
-        let gaps =
-            executable.get_sbpf_version().stack_frame_gaps() && config.enable_stack_frame_gaps;
         let host_cfg = TrjittHostConfig {
             text_vaddr,
             max_call_depth: u32::try_from(config.max_call_depth)
                 .map_err(|_| EbpfError::JitNotCompiled)?,
             stack_frame_size: u32::try_from(config.stack_frame_size)
                 .map_err(|_| EbpfError::JitNotCompiled)?,
-            enable_stack_frame_gaps: u32::from(gaps),
+            enable_stack_frame_gaps: 0,
             flags,
             reserved: 0,
         };
@@ -992,54 +1374,92 @@ impl TrjittJitProgram {
                 _ => EbpfError::JitNotCompiled,
             });
         }
-        let code_len = unsafe { (lib.code_len)(prog) } as usize;
+        let code_len = unsafe {
+            let f = lib.live_code_len.unwrap_or(lib.code_len);
+            f(prog) as usize
+        };
         let entry = if is_semantics || mode == Some(TrjittCompileMode::Tiered) {
             None
         } else {
             lib.get_entry.and_then(|get| unsafe { get(prog) })
         };
-        let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed) as usize;
-        if !is_semantics {
-            if let Ok(mut guard) = LIVE_TRJITT_HANDLES.lock() {
-                guard.push((id, TrackedHandle::Host(prog as usize)));
-            }
-        }
+        let id = if is_semantics {
+            0
+        } else {
+            let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed) as usize;
+            let mut guard = LIVE_TRJITT_HANDLES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push((
+                id,
+                TrackedHandle::Host {
+                    prog: prog as usize,
+                    code_len: lib.code_len,
+                    live_code_len: lib.live_code_len,
+                },
+            ));
+            id
+        };
         Ok(Self {
             id,
-            handle: Handle::Host { prog, entry },
+            handle: Handle::Host {
+                prog,
+                entry,
+                exec: lib.exec,
+                exec_semantics: lib.exec_semantics,
+                free: lib.free,
+                code_len: lib.code_len,
+                live_code_len: lib.live_code_len,
+            },
             code_len,
             mode,
             lower_rodata: executable.get_sbpf_version().enable_lower_rodata_vaddr(),
+            inline_mem: inline_mem_for(executable),
         })
     }
 
     pub fn machine_code_length(&self) -> usize {
         match self.handle {
-            Handle::Elf { prog, .. } => unsafe {
-                lib().elf_code_len.map_or(self.code_len, |f| f(prog) as usize)
+            Handle::Elf {
+                prog, elf_code_len, ..
+            } => unsafe { elf_code_len.map_or(self.code_len, |f| f(prog) as usize) },
+            Handle::Host {
+                prog,
+                code_len,
+                live_code_len,
+                ..
+            } => unsafe {
+                let f = live_code_len.unwrap_or(code_len);
+                f(prog) as usize
             },
-            Handle::Host { .. } => self.code_len,
         }
     }
 
     pub fn mem_size(&self) -> usize {
-        self.machine_code_length()
+        round_up_to_os_page(self.machine_code_length())
     }
 
-    pub(crate) fn invoke<C: ContextObject>(&self, vm: &mut EbpfVm<C>, registers: [u64; 12]) {
-        TRJITT_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn invoke<C: ContextObject>(
+        &self,
+        executable: &Executable<C>,
+        vm: &mut EbpfVm<C>,
+        registers: [u64; 12],
+        call_frames: &mut [CallFrame],
+    ) {
         if vm.memory().get_regions().len() <= 5 {
-            self.invoke_sized::<C, 5>(vm, registers)
+            self.invoke_sized::<C, 5>(executable, vm, registers, call_frames)
         } else {
-            self.invoke_sized::<C, EXT_INLINE_CAP>(vm, registers)
+            self.invoke_sized::<C, EXT_INLINE_CAP>(executable, vm, registers, call_frames)
         }
     }
 
     #[inline(never)]
     fn invoke_sized<C: ContextObject, const N: usize>(
         &self,
+        executable: &Executable<C>,
         vm: &mut EbpfVm<C>,
         registers: [u64; 12],
+        call_frames: &mut [CallFrame],
     ) {
         let lower_rodata = self.lower_rodata;
         let mut ctx = TrjittNativeCtx {
@@ -1093,7 +1513,11 @@ impl TrjittJitProgram {
                 std::mem::size_of_val(ctx) as u64,
             )
         {
-            panic!("trjitt backend: context lies outside the 47-bit range");
+            INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            state
+                .vm
+                .run_trjitt_interpreter_fallback(executable, registers, call_frames);
+            return;
         }
         let mapping = state.vm.memory();
         let canonical =
@@ -1108,7 +1532,16 @@ impl TrjittJitProgram {
             )
             .is_none()
         {
-            panic!("trjitt backend: a guest region lies outside the 47-bit range");
+            INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            state
+                .vm
+                .run_trjitt_interpreter_fallback(executable, registers, call_frames);
+            return;
+        }
+        if canonical && state.native {
+            if let Some(enable) = self.inline_mem {
+                unsafe { enable(ctx) };
+            }
         }
         invocation.state = (&raw mut state) as *mut c_void;
         let ptr = (&raw mut invocation) as *mut TrjittNativeCtx;
@@ -1120,22 +1553,29 @@ impl TrjittJitProgram {
                     entry(ptr);
                     i64::from(invocation.ctx.exit_code)
                 }
-                Handle::Host { prog, .. } if self.mode.is_none() => {
-                    (lib().exec_semantics.expect("checked at compile time"))(prog, ptr)
-                }
-                Handle::Host { prog, .. } => (lib().exec)(prog, ptr),
+                Handle::Host {
+                    prog,
+                    exec_semantics,
+                    ..
+                } if self.mode.is_none() => match exec_semantics {
+                    Some(sem_fn) => sem_fn(prog, ptr),
+                    None => -1,
+                },
+                Handle::Host { prog, exec, .. } => exec(prog, ptr),
                 Handle::Elf { prog, exec, .. } => exec(prog, ptr),
             }
         };
         let ctx = invocation.ctx;
         let TrampolineState { vm, pending, .. } = state;
-        if rc == -10 {
-            panic!("trjitt backend: a guest region or the context lies outside the 47-bit range");
+        if rc == -10 || rc == HOST_NOT_READY {
+            INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            vm.run_trjitt_interpreter_fallback(executable, registers, call_frames);
+            return;
         }
+        TRJITT_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
 
         vm.registers[0..11].copy_from_slice(&ctx.regs);
         vm.registers[11] = ctx.halt_pc;
-        // On return to `EbpfVm::execute_program`, `0.23.0` consumes `vm.due_insn_count` directly.
         vm.due_insn_count = (vm.previous_instruction_meter as i64 - ctx.cu).max(0) as u64;
         vm.program_result = match ctx.exit_code {
             EXIT_OK => ProgramResult::Ok(ctx.regs[0]),
@@ -1189,7 +1629,7 @@ impl TrjittJitProgram {
                 Some(err) => ProgramResult::Err(err),
                 None => std::mem::replace(&mut vm.program_result, ProgramResult::Ok(0)),
             },
-            other => panic!("trjitt backend: unknown native exit code {}", other),
+            _ => ProgramResult::Err(EbpfError::InvalidInstruction),
         };
     }
 }

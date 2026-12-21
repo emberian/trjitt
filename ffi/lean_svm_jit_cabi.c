@@ -185,11 +185,31 @@ static uint32_t cabi_effective_workers(void) {
     return cabi_affinity_cpus();
 }
 
+#define CABI_TLS_UNATTACHED ((void *)0)
+#define CABI_TLS_FOREIGN    ((void *)(uintptr_t)1U)
+#define CABI_TLS_OWNED      ((void *)(uintptr_t)2U)
+
 static pthread_once_t g_cabi_lean_once = PTHREAD_ONCE_INIT;
 static int g_cabi_lean_ok = 0;
+static pthread_key_t g_cabi_thread_tls_key;
+static int g_cabi_thread_tls_key_ok = 0;
+
+static void cabi_foreign_thread_tls_dtor(void *val) {
+    /* POSIX resets the key value to NULL before invoking this destructor. */
+    if (val == CABI_TLS_FOREIGN && g_cabi_lean_ok) {
+        lean_finalize_thread();
+    }
+}
 
 static void cabi_init_lean_runtime_once(void) {
+    if (pthread_key_create(&g_cabi_thread_tls_key, cabi_foreign_thread_tls_dtor) == 0) {
+        g_cabi_thread_tls_key_ok = 1;
+    }
+    /* Note: `lean_initialize_runtime_module()` initializes Lean TLS on this caller thread. */
     lean_initialize_runtime_module();
+    if (g_cabi_thread_tls_key_ok) {
+        (void)pthread_setspecific(g_cabi_thread_tls_key, CABI_TLS_FOREIGN);
+    }
     lean_object *res = initialize_trjitt_Trjitt_CAbiExports(1 /* builtin */);
     if (lean_io_result_is_ok(res)) {
         lean_dec_ref(res);
@@ -218,6 +238,42 @@ static void cabi_init_lean_runtime_once(void) {
 static int cabi_ensure_lean(void) {
     pthread_once(&g_cabi_lean_once, cabi_init_lean_runtime_once);
     return g_cabi_lean_ok;
+}
+
+/* Attach an arbitrary foreign caller thread to Lean's per-thread allocator/task TLS
+ * at most once, scheduling `lean_finalize_thread()` automatically on pthread exit. */
+static int cabi_ensure_lean_thread(void) {
+    pthread_once(&g_cabi_lean_once, cabi_init_lean_runtime_once);
+    if (!g_cabi_lean_ok) return 0;
+    if (g_cabi_thread_tls_key_ok) {
+        void *cur = pthread_getspecific(g_cabi_thread_tls_key);
+        if (cur == CABI_TLS_UNATTACHED) {
+            lean_initialize_thread();
+            (void)pthread_setspecific(g_cabi_thread_tls_key, CABI_TLS_FOREIGN);
+        }
+    }
+    return 1;
+}
+
+static void cabi_attach_owned_worker_thread(void) {
+    pthread_once(&g_cabi_lean_once, cabi_init_lean_runtime_once);
+    if (!g_cabi_lean_ok) return;
+    if (g_cabi_thread_tls_key_ok) {
+        if (pthread_getspecific(g_cabi_thread_tls_key) == CABI_TLS_UNATTACHED) {
+            lean_initialize_thread();
+        }
+        (void)pthread_setspecific(g_cabi_thread_tls_key, CABI_TLS_OWNED);
+    } else {
+        lean_initialize_thread();
+    }
+}
+
+static void cabi_detach_owned_worker_thread(void) {
+    if (!g_cabi_lean_ok) return;
+    if (g_cabi_thread_tls_key_ok) {
+        (void)pthread_setspecific(g_cabi_thread_tls_key, CABI_TLS_UNATTACHED);
+    }
+    lean_finalize_thread();
 }
 
 /* ============================================================================
@@ -632,6 +688,10 @@ static void *lazy_resolve(CabiLazy *p, uint32_t pc, uint32_t slow) {
         }
     }
     if (!fn) {
+        if (!cabi_ensure_lean_thread()) {
+            pthread_mutex_unlock(&p->lock);
+            return NULL;
+        }
         size_t cap = 0;
         void *dst = lazy_alloc_rw_pages(p->page_size, p->page_size, &cap);
         lean_object *r = dst ? lazy_link_at(p, pc, slow, (uintptr_t)dst) : NULL;
@@ -700,6 +760,10 @@ static void *start_runtime(CabiLazy *p, int compact, uint32_t workers) {
         pthread_mutex_lock(&p->lock);
         fn = p->runtime;
         if (!fn) {
+            if (!cabi_ensure_lean_thread()) {
+                pthread_mutex_unlock(&p->lock);
+                return NULL;
+            }
             lean_inc_ref(p->ir);
             lean_object *r = compact
                 ? trjitt_compact_runtime_workers(
@@ -868,6 +932,11 @@ static void cabi_gen_free_shell(CabiGen *gen) {
 
 static void cabi_code_obj_destroy(CabiCodeObj *obj) {
     if (obj == NULL) return;
+    if (g_cabi_lean_ok &&
+        (obj->tier != NULL || obj->ro_owner != NULL ||
+         (obj->active_gen != NULL && obj->active_gen->lazy != NULL))) {
+        (void)cabi_ensure_lean_thread();
+    }
     if (obj->tier) {
         cabi_drop_input_ptr(&obj->tier->input);
         cabi_free_raw_async(obj->tier->raw_async);
@@ -1402,7 +1471,7 @@ static void *cabi_bg_worker_main(void *arg) {
 #endif
 #endif
     (void)cabi_ensure_lean();
-    lean_initialize_thread();
+    cabi_attach_owned_worker_thread();
 
     for (;;) {
         cabi_bg_drain_reclaim();
@@ -1458,7 +1527,7 @@ static void *cabi_bg_worker_main(void *arg) {
 #endif
     }
 
-    lean_finalize_thread();
+    cabi_detach_owned_worker_thread();
     return NULL;
 }
 
@@ -1848,7 +1917,7 @@ static int64_t cabi_compile_elf_to_obj_workers(
     const uint8_t *elf, uint64_t elf_len, uint32_t arch, uint32_t mode, uint32_t workers,
     CabiCodeObj **out_obj, uint32_t *out_ver, uint64_t *out_entry_pc, uint64_t *out_rodata_vaddr
 ) {
-    if (!cabi_ensure_lean()) return -10;
+    if (!cabi_ensure_lean_thread()) return -10;
     CabiElfMeta meta;
     CabiInput in = { .bytes = trjitt_mk_lean_byte_array(elf, (size_t)elf_len), .arch = arch, .elf = 1 };
     int64_t rc = cabi_compile_workers(in, mode, workers, out_obj, &meta);
@@ -1874,7 +1943,7 @@ static int64_t cabi_compile_elf_to_obj(
  * ============================================================================ */
 
 TRJITT_CABI_API uint64_t lean_svm_jit_abi_version(void) {
-    if (!cabi_ensure_lean()) {
+    if (!cabi_ensure_lean_thread()) {
         return 0x000100000000000FULL;
     }
     return trjitt_cabi_abi_version(0U);
@@ -1891,7 +1960,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_parse_elf(
     if (elf == NULL || out_info == NULL || elf_len < 64ULL) {
         return -1;
     }
-    if (!cabi_ensure_lean()) return -10;
+    if (!cabi_ensure_lean_thread()) return -10;
 
     lean_object *elf_ba = trjitt_mk_lean_byte_array(elf, (size_t)elf_len);
     lean_object *arr = trjitt_cabi_parse_elf(elf_ba); /* consumes elf_ba */
@@ -1923,7 +1992,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_verify_sbpf(
     if (code == NULL || code_len == 0ULL || (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
         return -1;
     }
-    if (!cabi_ensure_lean()) return -10;
+    if (!cabi_ensure_lean_thread()) return -10;
 
     lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
     uint64_t rc_bits = trjitt_cabi_verify_sbpf(code_ba, sbpf_ver); /* consumes code_ba */
@@ -1944,7 +2013,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_block(
     }
     uint32_t arch = trjitt_wx_host_arch();
     if (arch == TRJITT_ARCH_UNKNOWN) return -1;
-    if (!cabi_ensure_lean()) return -10;
+    if (!cabi_ensure_lean_thread()) return -10;
 
     lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
     lean_object *pair = trjitt_cabi_compile_code_preset_workers(
@@ -2013,7 +2082,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
     }
 
     /* Cold path: verify + optimize + compile in Lean, map dedicated W^X pages, insert in cache. */
-    if (!cabi_ensure_lean()) return -10;
+    if (!cabi_ensure_lean_thread()) return -10;
 
     CabiInput in = { .bytes = trjitt_mk_lean_byte_array(code, (size_t)code_len),
                      .entry_pc = entry_pc, .sbpf_ver = sbpf_ver, .arch = arch };
@@ -2249,9 +2318,9 @@ static void cabi_dispatch_worker_drain(CabiDispatchPool *pool) {
 }
 
 static void *cabi_dispatch_pthread_entry(void *arg) {
-    lean_initialize_thread();
+    cabi_attach_owned_worker_thread();
     cabi_dispatch_worker_drain((CabiDispatchPool *)arg);
-    lean_finalize_thread();
+    cabi_detach_owned_worker_thread();
     return NULL;
 }
 
@@ -2262,7 +2331,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_batch_with_mode(
     if (!items || !results || count > SIZE_MAX / sizeof(*items) ||
         count > SIZE_MAX / sizeof(*results)) return -1;
     uint32_t arch = trjitt_wx_host_arch();
-    if (arch == TRJITT_ARCH_UNKNOWN || !cabi_ensure_lean()) return -10;
+    if (arch == TRJITT_ARCH_UNKNOWN || !cabi_ensure_lean_thread()) return -10;
 
     CabiWorkOrder *eager_order = calloc(count, sizeof(*eager_order));
     CabiWorkOrder *disp_order  = calloc(count, sizeof(*disp_order));
@@ -2867,7 +2936,7 @@ TRJITT_CABI_API int64_t trjitt_host_compile_with_config(
     }
     uint32_t arch = trjitt_wx_host_arch();
     if (arch == TRJITT_ARCH_UNKNOWN) return -1;
-    if (!cabi_ensure_lean()) return -10;
+    if (!cabi_ensure_lean_thread()) return -10;
 
     CabiInput in = { .bytes = trjitt_mk_lean_byte_array(code, (size_t)code_len),
                      .entry_pc = entry_pc, .sbpf_ver = sbpf_ver, .arch = arch,
@@ -2913,7 +2982,7 @@ TRJITT_CABI_API int64_t trjitt_host_compile_with_registries(
     }
     uint32_t arch = trjitt_wx_host_arch();
     if (!is_sem && arch == TRJITT_ARCH_UNKNOWN) return -1;
-    if (!cabi_ensure_lean()) return -10;
+    if (!cabi_ensure_lean_thread()) return -10;
 
     uint64_t text_vaddr = (cfg != NULL) ? cfg->text_vaddr
                                         : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
@@ -2965,6 +3034,23 @@ TRJITT_CABI_API uint64_t trjitt_host_code_len(const TrjittHostProgram *prog) {
         pthread_mutex_unlock(&tier->meta_lock);
     }
     return cabi_live_code_len(prog->obj);
+}
+
+TRJITT_CABI_API uint64_t trjitt_host_live_code_len(const TrjittHostProgram *prog) {
+    if (!prog || prog->is_semantics || !prog->obj) return 0ULL;
+    return cabi_live_code_len(prog->obj);
+}
+
+TRJITT_CABI_API int trjitt_host_attach_thread(void) {
+    return cabi_ensure_lean_thread();
+}
+
+TRJITT_CABI_API void trjitt_host_detach_thread(void) {
+    if (!g_cabi_lean_ok || !g_cabi_thread_tls_key_ok) return;
+    if (pthread_getspecific(g_cabi_thread_tls_key) == CABI_TLS_FOREIGN) {
+        (void)pthread_setspecific(g_cabi_thread_tls_key, CABI_TLS_UNATTACHED);
+        lean_finalize_thread();
+    }
 }
 
 TRJITT_CABI_API const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog) {
@@ -3049,6 +3135,7 @@ TRJITT_CABI_API int64_t trjitt_host_exec_semantics(const TrjittHostProgram *prog
          ctx->ext_regions_count > (uint64_t)(SIZE_MAX / sizeof(TrjittExtRegion)))) {
         return -10;
     }
+    if (!cabi_ensure_lean_thread()) return -10;
     ctx->exit_code   = 0U;
     ctx->fault_vaddr = 0ULL;
     ctx->fault_len   = 0U;
@@ -3132,6 +3219,7 @@ TRJITT_CABI_API void trjitt_host_free(TrjittHostProgram *prog) {
     if (prog == NULL) return;
     if (prog->is_semantics) {
         if (prog->sem_prog != NULL) {
+            if (g_cabi_lean_ok) (void)cabi_ensure_lean_thread();
             lean_dec_ref(prog->sem_prog);
         }
         free(prog);

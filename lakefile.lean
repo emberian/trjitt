@@ -71,6 +71,19 @@ target lean_svm_jit_cabi.o pkg : FilePath := do
   ]
   buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
 
+target trjitt_simd_batch.o pkg : FilePath := do
+  let oFile := pkg.buildDir / "c" / "trjitt_simd_batch.o"
+  let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_simd_batch.c"
+  let intHdrJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_simd_batch.h"
+  let pubHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_simd_batch.h"
+  let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
+  let depJob := ((srcJob.zipWith (fun s _ => s) intHdrJob).zipWith (fun s _ => s) pubHdrJob).zipWith (fun s _ => s) hostHdrJob
+  let weakArgs := #[
+    "-I", (pkg.dir / "include").toString,
+    "-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"
+  ]
+  buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
+
 /-- Drop-in `include/lean_svm_jit.h` C ABI shared library (`libleansvm_jit.{dylib,so}`)
     exporting all 10 verified `lean_svm_jit_*` and `litesvm_*` entrypoints. -/
 target libleansvm_jit pkg : Dynlib := do
@@ -78,25 +91,45 @@ target libleansvm_jit pkg : Dynlib := do
     | error "missing module Trjitt.CAbiExports"
   let ffiO ← trjitt_ffi.o.fetch
   let cabiO ← lean_svm_jit_cabi.o.fetch
+  let simdOs ←
+    if ← (pkg.dir / "ffi" / "trjitt_simd_batch.c").pathExists then
+      pure #[← trjitt_simd_batch.o.fetch]
+    else
+      pure #[]
+  let allowlistFile :=
+    if System.Platform.isOSX then
+      pkg.dir / "ffi" / "libleansvm_jit.exports"
+    else
+      pkg.dir / "ffi" / "libleansvm_jit.version"
+  let allowlistJob ← inputTextFile allowlistFile
   let transJob ← mod.transImports.fetch
   let leanLibDir ← getLeanLibDir
   let libName := nameToSharedLib "leansvm_jit"
   let rpathArgs :=
     if System.Platform.isOSX then
-      #["-Wl,-rpath," ++ leanLibDir.toString,
+      #["-Wl,-rpath,@loader_path",
+        "-Wl,-rpath,@loader_path/runtime",
+        "-Wl,-rpath," ++ leanLibDir.toString,
         "-Wl,-install_name,@rpath/" ++ libName]
     else
-      #["-Wl,-rpath," ++ leanLibDir.toString]
+      #["-Wl,-rpath,$ORIGIN:$ORIGIN/runtime:" ++ leanLibDir.toString]
   -- Lake links `-lLake_shared` inside `--as-needed`. On Linux that library defines none of the
   -- symbols this one imports (they live in `libleanshared.so`, which it only depends on), so the
   -- linker drops it and the result has no DT_NEEDED on the Lean runtime: `dlopen` then fails with
-  -- undefined `l_Lean_*` symbols. Name `libleanshared` directly, outside `--as-needed`. These are
-  -- traced (unlike the machine-specific rpath), so changing them relinks.
+  -- undefined `l_Lean_*` symbols. Name `libleanshared` directly, outside `--as-needed`, and enforce
+  -- our strict C-ABI symbol export allowlist (`ffi/libleansvm_jit.{version,exports}`) so internal
+  -- compiler symbols never leak into host processes (such as `tikv-jemallocator` validators).
   let runtimeArgs :=
-    if System.Platform.isOSX || System.Platform.isWindows then #[]
-    else #["-Wl,--no-as-needed", "-lleanshared"]
-  transJob.bindM fun trans => do
-    let localMods := trans.filter (fun m => m.pkg.keyName == pkg.keyName) |>.push mod
-    let oJobs ← localMods.mapM (fun m => m.oExport.fetch)
-    buildLeanSharedLib "leansvm_jit" (pkg.sharedLibDir / libName)
-      (oJobs.push ffiO |>.push cabiO) #[] rpathArgs runtimeArgs (linkDeps := true)
+    if System.Platform.isOSX then
+      #["-Wl,-exported_symbols_list," ++ allowlistFile.toString]
+    else if System.Platform.isWindows then
+      #[]
+    else
+      #["-Wl,--version-script=" ++ allowlistFile.toString,
+        "-Wl,--no-as-needed", "-lleanshared"]
+  allowlistJob.bindM fun _ =>
+    transJob.bindM fun trans => do
+      let localMods := trans.filter (fun m => m.pkg.keyName == pkg.keyName) |>.push mod
+      let oJobs ← localMods.mapM (fun m => m.oExport.fetch)
+      buildLeanSharedLib "leansvm_jit" (pkg.sharedLibDir / libName)
+        ((oJobs.push ffiO |>.push cabiO) ++ simdOs) #[] rpathArgs runtimeArgs (linkDeps := true)

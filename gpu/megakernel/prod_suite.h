@@ -260,8 +260,9 @@ static void production(Test test, const char *elf, const char *shader) {
 
   initialize(32);
   probe();
-  CHECK(bar && strstr(props.deviceName, "RX 6750 XT") &&
-        strstr(props.deviceName, "RADV"));
+  if (!bar)
+    fprintf(stderr, "note: Resizable BAR not detected on %s; using host-visible fallback\n",
+            props.deviceName);
   grid = pipeline(shader, 32);
   Buffer base = load_programs(elf);
   Buffer programs = alloc_buffer(ENTRY * 8 + bytes, usage, mapped);

@@ -948,6 +948,8 @@ static void vk_bind_buf(uint32_t binding, vk_buf_t b) {
   vkUpdateDescriptorSets(g_vk.device, 1, &w, 0, NULL);
 }
 
+static int g_vk_use_sg_ctrl = 0;
+
 static void vk_init(void) {
   VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
   VkInstanceCreateInfo ic = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
@@ -955,23 +957,52 @@ static void vk_init(void) {
   uint32_t cnt = 0;
   VK(vkEnumeratePhysicalDevices(g_vk.instance, &cnt, NULL));
   CHECK(cnt >= 1);
-  VkPhysicalDevice devs[8];
-  if (cnt > 8) cnt = 8;
+  VkPhysicalDevice devs[16];
+  if (cnt > 16) cnt = 16;
   VK(vkEnumeratePhysicalDevices(g_vk.instance, &cnt, devs));
-  g_vk.gpu = devs[0];
+
+  int best_score = -1;
+  VkPhysicalDeviceDriverProperties best_drv = {0};
   for (uint32_t i = 0; i < cnt; i++) {
-    VkPhysicalDeviceProperties p;
-    vkGetPhysicalDeviceProperties(devs[i], &p);
-    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-      g_vk.gpu = devs[i];
-      break;
+    VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceSubgroupSizeControlProperties sg_sz = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+        .pNext = &drv};
+    VkPhysicalDeviceSubgroupProperties sg = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        .pNext = &sg_sz};
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg};
+    vkGetPhysicalDeviceProperties2(devs[i], &p2);
+
+    VkPhysicalDeviceVulkan13Features f13_av = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 f2_av = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13_av};
+    vkGetPhysicalDeviceFeatures2(devs[i], &f2_av);
+    if (!f2_av.features.shaderInt64) continue;
+
+    int can_ctrl_32 = f13_av.subgroupSizeControl &&
+                      (sg_sz.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                      sg_sz.minSubgroupSize <= 32u && 32u <= sg_sz.maxSubgroupSize;
+    int can_nat_32  = (sg.subgroupSize == 32u);
+    if (!can_ctrl_32 && !can_nat_32) continue;
+
+    int score = 100;
+    if (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
+    else if (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 500;
+    if (drv.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+        drv.driverID == VK_DRIVER_ID_MESA_RADV ||
+        drv.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) score += 25;
+
+    if (score > best_score) {
+      best_score       = score;
+      g_vk.gpu         = devs[i];
+      g_vk.props       = p2.properties;
+      best_drv         = drv;
+      g_vk_use_sg_ctrl = can_ctrl_32 ? 1 : 0;
     }
   }
-  VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-  VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
-  vkGetPhysicalDeviceProperties2(g_vk.gpu, &p2);
-  g_vk.props = p2.properties;
-  printf("GPU Device: %s | Driver: %s (%s)\n", g_vk.props.deviceName, drv.driverName, drv.driverInfo);
+  CHECK(best_score >= 0);
+  printf("GPU Device: %s | Driver: %s (%s) | sg_ctrl=%d\n",
+         g_vk.props.deviceName, best_drv.driverName, best_drv.driverInfo, g_vk_use_sg_ctrl);
 
   VkPhysicalDeviceMemoryProperties mp;
   vkGetPhysicalDeviceMemoryProperties(g_vk.gpu, &mp);
@@ -1006,12 +1037,12 @@ static void vk_init(void) {
   };
   VkPhysicalDeviceVulkan13Features f13 = {
       .sType               = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-      .subgroupSizeControl = VK_TRUE,
+      .subgroupSizeControl = g_vk_use_sg_ctrl ? VK_TRUE : VK_FALSE,
   };
   VkPhysicalDeviceFeatures feats = {.shaderInt64 = VK_TRUE};
   VkDeviceCreateInfo dc = {
       .sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext                = &f13,
+      .pNext                = g_vk_use_sg_ctrl ? &f13 : NULL,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos    = &qc,
       .pEnabledFeatures     = &feats,
@@ -1098,7 +1129,7 @@ static VkPipeline vk_create_wave32_pipeline(const uint32_t *spv, size_t spv_byte
   VkComputePipelineCreateInfo cpci = {
       .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage  = {.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                 .pNext  = &req,
+                 .pNext  = g_vk_use_sg_ctrl ? &req : NULL,
                  .stage  = VK_SHADER_STAGE_COMPUTE_BIT,
                  .module = mod,
                  .pName  = "main"},

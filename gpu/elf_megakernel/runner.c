@@ -531,8 +531,6 @@ int main(int argc, char **argv) {
   check_dag();
   fixture_keys();
   initialize(32);
-  CHECK(strstr(props.deviceName, "RX 6750 XT") &&
-        strstr(props.deviceName, "RADV"));
   queued = getenv("READY_QUEUE") != NULL;
   CHECK(!queued || atoi(argv[6]) < 2);
   direct = atoi(argv[6]) < 2 && atoi(argv[3]) == 1 && !getenv("CHECK_MULTI3") &&

@@ -1,0 +1,267 @@
+# Provider simulation engine
+
+`sim/trjitt_sim_engine.c` (`include/trjitt_sim_engine.h`) runs `simulateTransaction`, ordered
+bundle simulation and batched counterfactual quotes against one immutable slot snapshot, with
+programs executed by the `trjitt` JIT. This page says how it works, what was checked, what it
+measures on one machine next to stock LiteSVM, and where it falls short.
+
+## How it works
+
+- **Snapshot** (`TrjittSimSnapshot`): accounts, sysvars, address lookup tables, the blockhash
+  queue and compiled programs for one slot. Built once, sealed, then read by any number of
+  workers. Building it copies every account and compiles every program.
+- **Worker** (`TrjittSimWorker`), one per thread. It never writes the snapshot. Writes go to a
+  per-worker overlay of 64-byte lines tagged with a `sim_epoch`; the next simulation starts with
+  `sim_epoch++` and a few counter resets (1.0 ns measured).
+  - An account of up to 32 KiB is *staged*: its bytes are copied into the call frame's
+    contiguous input image, the program runs on that, and afterwards the image is compared with
+    the account's current bytes and only the lines that changed become overlay lines. Native code
+    reaches a staged account through its inline input-window guard.
+  - A larger account is *mapped* onto the snapshot copy-on-write. A store to a clean line traps
+    to the host, which copies that one line and patches the frame's region table in place.
+  - A bundle runs its transactions in one epoch, so each sees the lines of the ones before it; a
+    failing transaction is undone from an undo log.
+- **Guest memory is zero where a program has not written in the current run.** The stack's
+  writable window starts small and a store past it re-runs the frame with a wider one (learned
+  per program); the heap starts read-only and becomes writable the first time a program stores
+  to it; the realloc padding behind every staged account is checked each run. Before each run
+  the engine clears exactly what the previous run at that call depth could have written.
+- **Engine** (`TrjittSimEngine`): a worker pool. Helpers spin briefly before parking, per-thread
+  counters sit on their own cache lines, and a batch only wakes a helper when its share of the
+  work is worth more than the wake (judged from the per-item cost of earlier batches).
+  `trjitt_sim_quote_batch` evaluates many variations of one transaction:
+  - *Gear 2*: native `trjitt` code on the pool. The default.
+  - *Gear 1*: eight simulations of one program in lockstep, on the native 8-lane AVX-512 image
+    when the program has one (compiled on first use), otherwise on an 8-lane/4-lane interpreter
+    (`TRJITT_SIM_GEAR_1_LOCKSTEP` asks for the interpreter). `TRJITT_SIM_GEAR_AUTO` picks Gear 1
+    only after it has measured cheaper than Gear 2 on that engine, which does not happen today.
+  - *Gear 3*: a hook for a GPU quote engine.
+
+## What was checked
+
+`tests/sim_engine_conformance.c` (every check is an `assert` that stays active in release
+builds):
+
+| Check | What would make it fail |
+|---|---|
+| 10,000 consecutive Token-2022 fee transfers on one worker, post-balances recomputed from the snapshot each time | any overlay line or lamport change surviving an epoch |
+| Planted secrets: one simulation writes a marker three call frames deep on the stack, at four heap offsets (including the top of a 256 KiB heap, with a default-heap run in between) and into an account's realloc padding; the next simulation reads those addresses | stack, heap or input bytes surviving a simulation. The engine as found failed this (`read 0xdeadbeefcafef00d`), and a build of the current engine without the padding check fails it too |
+| Ed25519 `sigVerify` (RFC 8032 vector, one flipped bit), `sigVerify` with `replaceRecentBlockhash`, out-of-range lookup-table index, custom program error | wrong `err` classification |
+| 5-transaction bundle in which each transfer spends what the previous one delivered; same bundle with transaction 4 overdrawn | bundle state not chained, or a failed transaction not undone |
+| 8 captured mainnet transactions (slot 482,653,434: Whirlpool, Whirlpool with Token-2022 fee, Jupiter routes, Raydium CLMM, others with up to 11 CPIs): compute units against the capture, and every account's owner, lamports, length and bytes against the captured post-state | any execution difference from mainnet |
+| Gear 1 on the native 8-lane image and on the interpreter against Gear 2, 16 quotes each on two Whirlpool fixtures | the 8-lane backends disagreeing with the JIT |
+| **RPC observables against stock LiteSVM** (below) | any difference in `err`, `unitsConsumed`, a log line, `returnData`, or an inner instruction |
+
+### Observables against LiteSVM
+
+`sim/litesvm_bench.rs` with `ORACLE_OUT_DIR` writes what LiteSVM 0.18 (Agave 4.3 runtime) observes
+for each fixture: `err`, `unitsConsumed`, every log line, `returnData`, and each inner instruction
+with its stack height, program, accounts and data. The conformance test runs the same
+transaction and compares field by field (`LITESVM_ORACLE_DIR`). Fixtures without a ComputeBudget
+instruction of their own are run twice with an explicit `SetComputeUnitLimit`: `base` (1,400,000)
+and `cu_cap` (half the units the transaction needs, so it fails part-way).
+
+Result, 14 cases: `err` 14/14, `unitsConsumed` 14/14, logs 14/14 (3 to 62 lines), `returnData`
+14/14, `innerInstructions` 13/14. The one difference is the lamport amount in a System
+`CreateAccount` CPI of `tx40`, where the program funds a 165-byte account to rent exemption:
+754,475 here, which is 293 bytes at the Rent captured with the slot (2,575 lamports per
+byte-year, threshold 1.0), and 1,488,440 in LiteSVM, which is 293 bytes at 5,080. The oracle
+files were produced with LiteSVM's own Rent sysvar, not the captured one, and the engine's
+post-state for this transaction matches the mainnet capture byte for byte. `litesvm_bench.rs`
+now loads the captured Rent and EpochSchedule; the oracle files have not been regenerated with
+that change yet, so 14/14 on this field is expected but not observed.
+
+Making this comparison real found three engine defects, all fixed:
+
+- the VM's instruction meter running out was reported as `ComputationalBudgetExceeded`; Agave
+  reports `ProgramFailedToComplete` (log `exceeded CUs meter at BPF instruction`) and keeps
+  `ComputationalBudgetExceeded` (log `Computational budget exceeded`) for a syscall that runs out;
+- `Program return:` was logged before `consumed N of M compute units` and only for the program
+  that set the data; Agave logs it after, for every program that finishes while return data is
+  non-empty;
+- failure logs printed an internal error number instead of the error's text.
+
+Only the two budget texts and the custom-error text are confirmed by the oracle; the other
+failure texts follow Agave's `InstructionError` display strings but no fixture exercises them.
+
+Not compared against LiteSVM: bundles (LiteSVM has no bundle simulation), `sigVerify`, lookup
+tables, and requested post-simulation `accounts[]` (compared against the mainnet capture instead).
+
+## Measurements
+
+One machine: Ryzen AI 9 HX PRO 370, Linux 7.0. Single-thread rows ran on one isolated Zen 5 core
+pinned at 4.0 GHz (`nohz_full`, sibling idle); best and median of each repetition set differ by
+under 2%. Three-thread rows ran on the three isolated Zen 5 cores, one pinned thread each. The
+rest of the machine was busy with builds throughout (load 20 to 32), so there is no quiet
+eight-thread measurement; the one eight-thread reading taken is marked as contended.
+
+Both sides are release builds. The engine and its bench were compiled with clang 22
+(`zig cc -O3`, x86-64 baseline) and linked against a `libleansvm_jit` built from this tree; the
+programs were JIT-compiled with `LEAN_SVM_MODE_FULL`. Built with gcc 15.2 `-O3` instead, a
+slightly earlier revision of the engine measured 8% to 10% slower than its clang build on the
+same core (token quote 2.22 us against 1.99 us, rotation 15,311 /s against 16,926 /s). LiteSVM is 0.18.3 with the Agave 4.3.2
+runtime and its own JIT (solana-sbpf 0.23.0), mainnet features, signature and blockhash checks
+off. Both run the same transactions over the same accounts and return logs, inner instructions
+and return data.
+
+### One thread
+
+| Workload | Compute units | LiteSVM | Engine | Ratio |
+|---|---:|---:|---:|---:|
+| Token-2022 `TransferChecked` with fee, per quote (batch of 16,384) | 3,539 | 13.19 us | 2.01 us | 6.6x |
+| Whirlpool swap, per quote | 45,838 | 142.6 us | 22.5 us | 6.3x |
+| Whirlpool swap with Token-2022 fee, per quote | 56,563 | 181.6 us | 29.5 us | 6.2x |
+| `tx40` (11 CPIs), p50 | 119,031 | 440.2 us | 54.2 us | 8.1x |
+| `tx49`, p50 | 98,154 | 315.1 us | 66.5 us | 4.7x |
+| `tx285`, p50 | 47,787 | 158.3 us | 26.7 us | 5.9x |
+| `tx356`, p50 | 40,342 | 105.3 us | 15.7 us | 6.7x |
+| `route296`, p50 | 55,293 | 176.5 us | 34.5 us | 5.1x |
+| `route302`, p50 | 37,262 | 156.9 us | 29.4 us | 5.3x |
+| The six transactions above in rotation | | 3,076 /s | 18,346 /s | 6.0x |
+| 5-transaction Whirlpool bundle, p50 | | 721.9 us | 117.8 us | 6.1x |
+| 1 MiB account, one 8-byte update | 5 | 30.3 us | 0.25 us | 122x |
+| 4 MiB account, one 8-byte update | 5 | 78.5 us | 0.25 us | 317x |
+| 1 MiB account, 33 scattered updates | 682 | 30.5 us | 4.0 us | 7.6x |
+| 4 MiB account, 33 scattered updates | 682 | 80.1 us | 3.9 us | 20.6x |
+
+LiteSVM has no bundle call; its bundle row executes the five transactions on a copy of the VM.
+Five independent simulations on the unchanged VM take 720.7 us, so the copy is not what the row
+measures. For the large-account rows both sides run the same two programs (byte-identical code)
+and end in the same post-state (equal sum over every 8-byte word of the account: 23,131 /
+92,251 for the single update, 26,043 / 95,163 for the scattered one).
+
+### Three threads, one per isolated core
+
+| Workload | LiteSVM | Engine | Ratio | Engine vs its one-thread rate |
+|---|---:|---:|---:|---:|
+| Token-2022 fee quotes (16,384) | 190,256 /s | 1,366,296 /s | 7.2x | 2.75x |
+| Transaction rotation | 8,162 /s | 47,745 /s | 5.8x | 2.60x |
+| 5-transaction bundles | 3,303 /s | 22,253 /s | 6.7x | 2.62x |
+| Whirlpool quotes (16,384) | 13,673 /s | 112,550 /s | 8.2x | 2.53x |
+| Whirlpool with fee quotes (16,384) | 14,857 /s | 88,407 /s | 6.0x | 2.61x |
+| 1 MiB account, 33 scattered updates (512) | 88,457 /s | 718,157 /s | 8.1x | 2.90x |
+| 4 MiB account, 33 scattered updates (512) | 15,015 /s | 739,054 /s | 49x | 2.87x |
+
+### Eight threads on busy shared cores (not a quiet measurement)
+
+Eight pinned threads on the efficiency-class Zen 5c cores while builds ran on the same cores
+(load 24): Token-2022 fee quotes 1,276,768 /s against 133,178 /s; transaction rotation 19,184 /s
+against 4,633 /s; bundles 14,861 /s against 1,751 /s. Repetitions of one batch size differed by
+up to 1.6x.
+
+### The 8-lane gears
+
+Per quote, one thread:
+
+| Workload | Gear 2 (JIT) | Gear 1, native 8-lane image | Gear 1, interpreter |
+|---|---:|---:|---:|
+| Token-2022 fee | 2.01 us | 2.73 us | 8.86 us |
+| Whirlpool swap | 22.5 us | 107.3 us | 106.9 us |
+| Whirlpool swap with Token-2022 fee | 29.5 us | 120.1 us | 117.1 us |
+
+The interpreter spends about 77 cycles per lockstep step (19 ns for eight lanes of one
+instruction): dispatch, per-lane bookkeeping, and every load and store done lane by lane through
+a region lookup. Eight lanes amortise that to about 9.6 cycles per simulated instruction; the
+JIT runs the same instruction in about 1.1. No interpreter of this shape reaches the JIT, which
+is why Gear 1 is no longer selected by batch size. The native 8-lane image is within 1.4x of the
+JIT on the straight-line Token-2022 transfer and no faster than the interpreter on the
+CPI-heavy swaps; all three produce identical quotes.
+
+## What changed in the engine, and what each change bought
+
+Single-thread figures on the same core. "Before" is the engine as it stood, built with gcc 15.2
+`-O3`; "after" is the clang build of the tables above (see the note there on gcc).
+
+| | Before | After |
+|---|---:|---:|
+| Token-2022 fee quote | 4.63 us | 2.01 us |
+| Whirlpool quote | 76.2 us | 22.5 us |
+| Transaction rotation | 2,588 /s | 18,346 /s |
+| Rotation p50 / p95 | 221 us / 1,224 us | 50 us / 79 us |
+| 5-transaction bundle | 349 us | 118 us |
+
+Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
+
+1. **Region-table rebuild scanned every account, 64 bytes at a time, on every copy-on-write
+   fault.** 38.5% of all cycles in the benchmark. Dirty lines are now kept in a sorted
+   per-account chain; a rebuild walks only dirty lines, and a single fault patches the table in
+   place. (The in-place patch alone took 33 scattered writes to a 1 MiB account from 12.6 us to
+   5.6 us per simulation, both measured on a busy core.)
+2. **Every account access went through the JIT's out-of-line region search.** With accounts
+   presented as many small regions, a binary search over the region table was the hottest code
+   in the process: 32% of cycles on a token quote. Staging small accounts into one contiguous
+   input image moved those accesses onto the inline guard: JIT time per token quote 2.29 us to
+   1.01 us.
+3. **Stack and heap carried bytes from one simulation into the next** (only the first 4 KiB of
+   stack was cleared; heap clearing trusted the default allocator's bump pointer). Fixed as
+   described above; cost about 0.4 us per token quote, the largest remaining engine cost.
+4. **Program-address derivation**: the curve check raised to `2^252 - 3` with 250 unnecessary
+   multiplications and no dedicated squaring (10.9% of cycles on the transaction rotation). Now
+   the standard 251-squaring, 11-multiplication chain, and the answer per 32-byte hash is
+   remembered per worker.
+5. **Pool**: four per-thread counters shared one cache line and were written per simulation;
+   the work cursor shared a line with read-mostly fields; every batch woke every helper through
+   a mutex and condition variable. Three-thread scaling is now 2.5x to 2.9x.
+6. **Automatic gear selection sent batches of up to 64 quotes to the interpreter**, which is
+   4x slower than the JIT.
+7. Smaller: O(1) program lookup; one caller-table rebuild per CPI return instead of one per
+   writable account; workers no longer zero 5 MiB at creation; a never-read copy of every
+   program's ELF removed (it is back, read once, for the lazy 8-lane compile); bounded overlay
+   tables (the metadata table could spin forever once 256 accounts were touched in one epoch).
+8. By inspection, without a dedicated test: before a CPI the caller's lamport, length and owner
+   changes are written through, so the callee sees them.
+
+## Where it loses, and limits
+
+- **It is 5x to 8x LiteSVM per core on real transactions, not more.** With the engine's own
+  overhead reduced, a simulation's time is mostly `trjitt` native code and the syscalls it makes.
+- **Mapped accounts are slow to touch.** Each first store to a line of an account over 32 KiB
+  costs a host trap (about 100 ns), and every access to such an account goes through the region
+  search. 33 scattered updates cost 4 us for 682 compute units.
+- **Zeroing is paid in reads.** Each run checks 10,240 bytes of realloc padding per staged
+  account, because nothing tells the engine whether the program wrote there. A JIT that reported
+  the highest input address it stored to would remove most of the 0.4 us this costs per token
+  quote.
+- **Bounds.** 64 accounts per transaction, 48 per instruction, CPI instruction data up to 1,024
+  bytes, `sol_memcpy`-family lengths up to 256 KiB, 4,096 dirty lines (256 KiB of distinct
+  writes) and 768 touched accounts per epoch, 512 mapped regions per call frame. An overlay bound
+  yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY` (the simulation is rolled back; route it elsewhere);
+  the other bounds fail the transaction with an instruction error a validator would not give.
+- **Semantics that differ from Agave:** a caller must be lamport-balanced at every CPI, not
+  only at the end of its instruction; a write to a read-only staged account is reported when the
+  frame is checked (next CPI or return), not at the store; v0 stack frames are contiguous (no
+  guard gaps), so stack addresses differ from Agave's; dynamic-frame programs (sBPF v1, v2) have
+  their whole 256 KiB stack cleared per call.
+- **Snapshots are rebuilt whole.** There is no incremental update from one slot to the next and
+  no program cache shared between snapshots; building a snapshot recompiles its programs.
+- **The GPU gear is a hook.** Nothing here measures it.
+- `lean_svm_jit_run_elf` (the drop-in entry point of `include/lean_svm_jit.h`, not used by this
+  engine) hashes the whole ELF and takes a process-wide read lock on every call, by contract.
+  Hosts that execute repeatedly should compile once and call `trjitt_host_exec`, whose path is
+  one atomic load and an indirect call.
+
+## Reproducing
+
+```sh
+LIB=.lake/build/lib   # libleansvm_jit built from this tree
+cc -std=c17 -O3 -pthread -Iinclude ffi/trjitt_simd_batch.c sim/trjitt_sim_engine.c \
+   tests/sim_engine_conformance.c -L$LIB -lleansvm_jit -Wl,-rpath,$LIB -o sim_engine_conformance
+cc -std=c17 -O3 -pthread -Iinclude ffi/trjitt_simd_batch.c sim/trjitt_sim_engine.c \
+   sim/bench_provider_sim.c -L$LIB -lleansvm_jit -Wl,-rpath,$LIB -o bench_provider_sim
+
+# sim/litesvm_bench.rs builds as the `litesvm-bench` binary of the package in
+# scripts/solcap-block-bench (same dependencies, `path = ".../sim/litesvm_bench.rs"`).
+export LIVE_FIXTURE_DIR=<captured fixtures> LIVE_ELF_DIR=<program ELFs by address>
+
+ORACLE_OUT_DIR=oracle ./litesvm-bench 1                       # LiteSVM observables
+LITESVM_ORACLE_DIR=oracle timeout 45s ./sim_engine_conformance
+
+./bench_provider_sim 1                                         # one thread
+BENCH_PIN_CPUS=1,2,3 ./bench_provider_sim 3                    # one pinned thread per listed CPU
+RAYON_NUM_THREADS=1 ./litesvm-bench 1
+BENCH_PIN_CPUS=1,2,3 RAYON_NUM_THREADS=3 ./litesvm-bench 3
+```
+
+`BENCH_ONLY=token,clob,mix,bundle,whirl` restricts either bench to some sections;
+`BENCH_NO_SIMD=1` skips Gear 1 in `bench_provider_sim`. Both benches use the working directory's
+`corpus/mainnet/spl_token_2022.so`.

@@ -1,0 +1,500 @@
+/*
+ * trjitt_sim_engine.h
+ * Provider simulation engine: `simulateTransaction`, ordered bundle simulation and batched
+ * counterfactual quotes over one immutable slot snapshot.
+ *
+ *   1. `TrjittSimSnapshot`: accounts, sysvars, address lookup tables, the blockhash queue and
+ *      compiled programs for one slot, built once and then shared read-only by any number of
+ *      workers.
+ *   2. `TrjittSimWorker`: one per thread. It never modifies the snapshot. Writes go to a
+ *      per-worker overlay of 64-byte lines tagged with a `sim_epoch`; starting the next
+ *      simulation is `sim_epoch++` and a handful of counter resets, with no allocation and
+ *      no pass over the overlay.
+ *        - An account of up to 32 KiB is staged: its bytes are copied into the call frame's
+ *          contiguous input image for the run and the lines the program changed are written
+ *          to the overlay afterwards.
+ *        - A larger account is mapped onto the snapshot copy-on-write: only the 64-byte lines
+ *          a program stores to are copied, whatever the account's size.
+ *        - Guest stack, heap and the input image are zero wherever a program has not written
+ *          in the current run, as on a validator; nothing of an earlier simulation is visible.
+ *      Results carry `err`, `unitsConsumed`, ordered `logs[]`, `returnData`, `innerInstructions`
+ *      with stack heights and requested post-simulation `accounts[]`.
+ *   3. `TrjittSimEngine`: a worker pool and `trjitt_sim_quote_batch`, which evaluates many
+ *      variations of one transaction:
+ *        - Gear 2: native `trjitt` code on the worker pool (the default on CPU);
+ *        - Gear 1: eight simulations of one program in lockstep, on the native 8-lane
+ *          AVX-512 image where the program has one (compiled on first use) and otherwise on
+ *          an 8-lane (AVX-512) / 4-lane (AVX2) interpreter (`TRJITT_SIM_GEAR_1_LOCKSTEP`
+ *          asks for the interpreter by name);
+ *        - Gear 3: an optional GPU hook for bulk sweeps.
+ *
+ * Bounds: 64 accounts per transaction, 48 per instruction, 32 top-level instructions, CPI
+ * depth 9, 1,024 bytes of CPI instruction data, 4,096 dirty lines and 768 touched accounts
+ * per epoch. Exceeding an overlay bound yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY`.
+ */
+#ifndef TRJITT_SIM_ENGINE_H
+#define TRJITT_SIM_ENGINE_H
+
+#include "lean_svm_jit.h"
+#include "trjitt_host.h"
+#include "trjitt_simd_batch.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TRJITT_SIM_COW_LINE_BYTES       64U
+#define TRJITT_SIM_MAX_TX_ACCOUNTS      64U
+#define TRJITT_SIM_MAX_IX_ACCOUNTS      48U
+#define TRJITT_SIM_MAX_TX_IXS           32U
+#define TRJITT_SIM_MAX_CPI_DEPTH        9U     /* Top-level depth 1 .. max stack height 9 (SIMD-0268) */
+#define TRJITT_SIM_MAX_INNER_IXS        64U
+#define TRJITT_SIM_MAX_RETURN_DATA      1024U
+#define TRJITT_SIM_MAX_LOG_BYTES        10000U /* Canonical Solana LogCollector 10,000-byte limit */
+#define TRJITT_SIM_MAX_LOG_LINES        256U
+#define TRJITT_SIM_MAX_DATA_GROWTH      10240U /* MAX_PERMITTED_DATA_INCREASE (10 KiB) */
+#define TRJITT_SIM_MAX_ACCOUNT_BYTES    (10U << 20) /* 10 MiB max Solana account size */
+
+/* Adaptive 3-Gear Router modes */
+#define TRJITT_SIM_GEAR_AUTO            0U
+#define TRJITT_SIM_GEAR_1_SIMD          1U /* Lockstep AVX-512 8-lane / AVX2 4-lane CPU SIMD */
+#define TRJITT_SIM_GEAR_2_MULTICORE_COW 2U /* Multi-core Zero-Clone 64B-CoW native `trjitt` */
+#define TRJITT_SIM_GEAR_3_GPU           3U /* Vulkan real-ELF GPU quote engine (CPU fallback) */
+#define TRJITT_SIM_GEAR_1_LOCKSTEP      4U /* Gear 1 on the lockstep interpreter, never the native image */
+
+/* Canonical Solana RPC `TransactionError` / `InstructionError` classifications */
+typedef enum TrjittSimErrKind {
+    TRJITT_SIM_OK                               = 0,
+    TRJITT_SIM_ERR_INVALID_PARAMS               = 1,  /* e.g. sigVerify && replaceRecentBlockhash */
+    TRJITT_SIM_ERR_SIGNATURE_FAILURE            = 2,
+    TRJITT_SIM_ERR_BLOCKHASH_NOT_FOUND          = 3,
+    TRJITT_SIM_ERR_ACCOUNT_NOT_FOUND            = 4,
+    TRJITT_SIM_ERR_INSUFFICIENT_FUNDS_FOR_FEE   = 5,
+    TRJITT_SIM_ERR_INVALID_ACCOUNT_FOR_FEE      = 6,
+    TRJITT_SIM_ERR_ADDRESS_LOOKUP_NOT_FOUND     = 7,
+    TRJITT_SIM_ERR_ADDRESS_LOOKUP_INVALID_INDEX = 8,
+    TRJITT_SIM_ERR_DUPLICATE_INSTRUCTION        = 9,
+    /* Instruction-scoped errors (`err.ix_index` identifies the outer instruction) */
+    TRJITT_SIM_IX_ERR_CUSTOM                    = 10, /* `err.custom_code` holds u32 program error */
+    TRJITT_SIM_IX_ERR_INVALID_ARGUMENT          = 11,
+    TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA  = 12,
+    TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_DATA      = 13,
+    TRJITT_SIM_IX_ERR_ACCOUNT_DATA_TOO_SMALL    = 14,
+    TRJITT_SIM_IX_ERR_INSUFFICIENT_FUNDS        = 15,
+    TRJITT_SIM_IX_ERR_INCORRECT_PROGRAM_ID      = 16,
+    TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG      = 17,
+    TRJITT_SIM_IX_ERR_ACCOUNT_ALREADY_INIT      = 18,
+    TRJITT_SIM_IX_ERR_UNINITIALIZED_ACCOUNT     = 19,
+    TRJITT_SIM_IX_ERR_UNBALANCED_INSTRUCTION    = 20,
+    TRJITT_SIM_IX_ERR_MODIFIED_PROGRAM_ID       = 21,
+    TRJITT_SIM_IX_ERR_EXTERNAL_LAMPORT_SPEND    = 22,
+    TRJITT_SIM_IX_ERR_EXTERNAL_DATA_MODIFIED    = 23,
+    TRJITT_SIM_IX_ERR_READONLY_LAMPORT_CHANGE   = 24,
+    TRJITT_SIM_IX_ERR_READONLY_DATA_MODIFIED    = 25,
+    TRJITT_SIM_IX_ERR_PRIVILEGE_ESCALATION      = 26,
+    TRJITT_SIM_IX_ERR_EXECUTABLE_MODIFIED       = 27,
+    TRJITT_SIM_IX_ERR_RENT_EPOCH_MODIFIED       = 28,
+    TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS   = 29,
+    TRJITT_SIM_IX_ERR_MAX_DATA_INCREASE_EXCEEDED= 30,
+    TRJITT_SIM_IX_ERR_CALL_DEPTH                = 31,
+    TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET      = 32,
+    TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE= 33,
+    TRJITT_SIM_IX_ERR_UNSUPPORTED_PROGRAM       = 34,
+    /* Not a transaction outcome: the worker's bounded overlay (4,096 dirty 64 B lines,
+     * 768 touched accounts per epoch, 512 mapped regions per call frame) ran out. The
+     * simulation was rolled back; route the request to a simulator without these bounds. */
+    TRJITT_SIM_ERR_OVERLAY_CAPACITY             = 35
+} TrjittSimErrKind;
+
+typedef struct TrjittSimErr {
+    uint32_t kind;        /* TrjittSimErrKind (0 = TRJITT_SIM_OK) */
+    uint32_t ix_index;    /* 0-based outer instruction index when `kind >= 10` */
+    uint32_t custom_code; /* Program custom error code when `kind == TRJITT_SIM_IX_ERR_CUSTOM` */
+} TrjittSimErr;
+
+/* Sysvar configurations stored in `TrjittSimSnapshot` */
+typedef struct TrjittSimClock {
+    uint64_t slot;
+    int64_t  epoch_start_timestamp;
+    uint64_t epoch;
+    uint64_t leader_schedule_epoch;
+    int64_t  unix_timestamp;
+} TrjittSimClock;
+
+typedef struct TrjittSimRent {
+    uint64_t lamports_per_byte_year; /* default 3480 */
+    double   exemption_threshold;    /* default 2.0 */
+    uint8_t  burn_percent;           /* default 50 */
+} TrjittSimRent;
+
+typedef struct TrjittSimEpochSchedule {
+    uint64_t slots_per_epoch;
+    uint64_t leader_schedule_slot_offset;
+    uint8_t  warmup;
+    uint64_t first_normal_epoch;
+    uint64_t first_normal_slot;
+} TrjittSimEpochSchedule;
+
+/* Immutable view of a snapshot account */
+typedef struct TrjittSimAccountView {
+    uint8_t        pubkey[32];
+    uint8_t        owner[32];
+    uint64_t       lamports;
+    uint64_t       data_len;
+    uint64_t       rent_epoch;
+    uint8_t        executable;
+    const uint8_t *data;
+} TrjittSimAccountView;
+
+/* v0 VersionedTransaction Address Lookup Table (ALT) reference */
+typedef struct TrjittSimAltLookup {
+    uint8_t        account_key[32];
+    const uint8_t *writable_indexes;
+    uint32_t       writable_count;
+    const uint8_t *readonly_indexes;
+    uint32_t       readonly_count;
+} TrjittSimAltLookup;
+
+/* Compiled Solana instruction inside a message */
+typedef struct TrjittSimCompiledIx {
+    uint8_t        program_id_index;
+    const uint8_t *accounts;      /* indices into resolved message account list */
+    uint32_t       accounts_len;
+    const uint8_t *data;
+    uint32_t       data_len;
+} TrjittSimCompiledIx;
+
+/* Transaction descriptor (supports both Legacy and v0 ALT messages) */
+typedef struct TrjittSimTx {
+    /* Static message header */
+    uint8_t                     num_required_signatures;
+    uint8_t                     num_readonly_signed;
+    uint8_t                     num_readonly_unsigned;
+    uint8_t                     static_accounts_len;
+    const uint8_t             (*static_accounts)[32];
+    uint8_t                     recent_blockhash[32];
+    /* Compiled top-level instructions */
+    const TrjittSimCompiledIx  *instructions;
+    uint32_t                    instructions_len;
+    /* Optional v0 Address Lookup Table lookups (NULL / 0 for legacy messages) */
+    const TrjittSimAltLookup   *address_table_lookups;
+    uint32_t                    address_table_lookups_len;
+    /* Optional Ed25519 signatures + signed message bytes for `sig_verify = 1` */
+    const uint8_t             (*signatures)[64];
+    uint32_t                    signatures_len;
+    const uint8_t              *message_bytes;
+    uint32_t                    message_bytes_len;
+} TrjittSimTx;
+
+/* Per-simulation RPC configuration matching Helius / Solana `simulateTransaction` */
+typedef struct TrjittSimOptions {
+    uint8_t         sig_verify;               /* Verify Ed25519 signatures before execution */
+    uint8_t         replace_recent_blockhash; /* Replace message blockhash with snapshot tip */
+    uint8_t         check_blockhash;          /* Require recent_blockhash in snapshot queue */
+    uint8_t         collect_logs;             /* Populate ordered `logs[]` */
+    uint8_t         collect_inner_ixs;        /* Populate ordered CPI `innerInstructions[]` */
+    uint8_t         collect_return_data;      /* Populate `returnData` */
+    uint32_t        default_cu_limit;         /* 0 => standard 200,000 per non-builtin ix */
+    uint64_t        lamports_per_signature;   /* 0 => 5,000; UINT64_MAX => 0 fee (quote mode) */
+    const uint8_t (*requested_accounts)[32];  /* Optional post-sim `accounts[]` keys to return */
+    uint32_t        requested_accounts_len;
+} TrjittSimOptions;
+
+/* Recorded CPI inner instruction matching Solana RPC `innerInstructions` */
+typedef struct TrjittSimInnerIx {
+    uint16_t outer_ix_index;                  /* 0-based outer instruction index */
+    uint16_t stack_height;                    /* 2 .. 9 (Agave RPC stackHeight) */
+    uint8_t  program_id[32];
+    uint8_t  program_id_index;                /* Index in resolved tx accounts (0xFF if dynamic) */
+    uint8_t  accounts_len;
+    uint8_t  accounts[TRJITT_SIM_MAX_IX_ACCOUNTS];
+    uint16_t data_len;
+    uint8_t  data[1024];
+} TrjittSimInnerIx;
+
+/* Recorded transaction return data matching Solana RPC `returnData` */
+typedef struct TrjittSimReturnData {
+    uint8_t  present;
+    uint8_t  program_id[32];
+    uint16_t len;
+    uint8_t  data[TRJITT_SIM_MAX_RETURN_DATA];
+} TrjittSimReturnData;
+
+/* Materialized post-simulation account snapshot */
+typedef struct TrjittSimAccountPost {
+    uint8_t  exists;
+    uint8_t  executable;
+    uint8_t  pubkey[32];
+    uint8_t  owner[32];
+    uint64_t lamports;
+    uint64_t rent_epoch;
+    uint64_t data_len;
+    uint8_t *data; /* Owned buffer when `data_len > 0`; freed by `trjitt_sim_result_clear` */
+} TrjittSimAccountPost;
+
+/* Complete RPC `simulateTransaction` observable result */
+typedef struct TrjittSimResult {
+    TrjittSimErr          err;
+    uint64_t              units_consumed;
+    uint64_t              fee_lamports;
+    /* Replacement blockhash metadata when `replace_recent_blockhash != 0` */
+    uint8_t               has_replacement_blockhash;
+    uint8_t               replacement_blockhash[32];
+    uint64_t              last_valid_block_height;
+    /* Ordered RPC log lines (pointing into `log_buf`) */
+    uint32_t              log_count;
+    uint8_t               logs_truncated;
+    const char           *logs[TRJITT_SIM_MAX_LOG_LINES];
+    char                  log_buf[TRJITT_SIM_MAX_LOG_BYTES + 256U];
+    /* Return data */
+    TrjittSimReturnData   return_data;
+    /* Ordered CPI inner instructions (inline fast-path for `<= 4` CPIs -> 0 heap allocs!) */
+    uint32_t              inner_ix_count;
+    uint32_t              inner_ix_cap;
+    TrjittSimInnerIx     *inner_ixs;
+    TrjittSimInnerIx      inline_inner_ixs[4];
+    /* Requested post-simulation account snapshots */
+    uint32_t              post_account_count;
+    TrjittSimAccountPost *post_accounts;
+    /* Zero-Clone `64 B` Sparse-CoW telemetry */
+    uint32_t              cow_lines_dirtied;
+    uint64_t              cow_bytes_materialized;
+} TrjittSimResult;
+
+/* Ordered Jito `simulateBundle` (`tx_1 .. tx_N`) result */
+typedef struct TrjittSimBundleResult {
+    uint8_t          succeeded;
+    uint32_t         tx_count;
+    uint32_t         executed_count;
+    uint32_t         failed_tx_index; /* Valid when `succeeded == 0` */
+    TrjittSimErr     first_err;
+    uint64_t         total_units_consumed;
+    TrjittSimResult *tx_results;      /* Caller-supplied array of `tx_count` results */
+} TrjittSimBundleResult;
+
+/* Counterfactual quote variation patch & compact output for `trjitt_sim_quote_batch` */
+typedef struct TrjittSimQuotePatch {
+    uint32_t ix_index;        /* Outer instruction index to patch (usually 0 for swap ix) */
+    uint32_t data_offset;     /* Byte offset inside `ix.data` (e.g. 8 for Whirlpool `amount`, 1 for SPL Token) */
+    uint32_t data_len;        /* 1..16 bytes to overwrite */
+    uint8_t  bytes[16];       /* Counterfactual parameter bytes (e.g. little-endian u64 swap amount) */
+    uint8_t  probe_src_acct;  /* Resolved tx account index of source vault/token account (0xFF = skip) */
+    uint8_t  probe_dst_acct;  /* Resolved tx account index of destination token account (0xFF = skip) */
+    uint16_t balance_offset;  /* Offset of u64 token balance inside account data (64 for SPL/Token-2022) */
+    uint16_t withheld_offset; /* Offset of u64 withheld fee inside dst data (0 = none, 174/183 for Token-2022) */
+} TrjittSimQuotePatch;
+
+typedef struct TrjittSimQuoteOut {
+    TrjittSimErr err;
+    uint64_t     units_consumed;
+    uint64_t     post_src_balance;
+    uint64_t     post_dst_balance;
+    uint64_t     amount_out_delta;
+    uint64_t     withheld_fee;
+    uint64_t     return_data_u64;
+} TrjittSimQuoteOut;
+
+typedef struct TrjittSimBatchStats {
+    uint32_t selected_gear;          /* TRJITT_SIM_GEAR_* actually dispatched */
+    uint32_t worker_threads_used;    /* CPU threads used (0 if pure GPU) */
+    uint32_t simd_vector_width;      /* 8 (AVX-512), 4 (AVX2/Portable), or 1 (native JIT) */
+    uint32_t gear1_native;           /* 1 when Gear 1 ran the native 8-lane AVX-512 image */
+    uint64_t total_units_consumed;
+    uint64_t total_cow_lines_dirtied;
+    uint64_t simd_broadcast_loads;
+    uint64_t simd_lane_insns_retired;
+    uint64_t elapsed_ns;
+} TrjittSimBatchStats;
+
+typedef struct TrjittSimSnapshot TrjittSimSnapshot;
+typedef struct TrjittSimWorker   TrjittSimWorker;
+typedef struct TrjittSimEngine   TrjittSimEngine;
+
+/* Optional Vulkan GPU bulk-quote callback hook for Gear 3 (`>= 2,048` counterfactual sweeps) */
+typedef int (*trjitt_sim_gpu_quote_fn_t)(const TrjittSimSnapshot *snap,
+                                         const TrjittSimTx *base_tx,
+                                         const TrjittSimQuotePatch *patches,
+                                         size_t count,
+                                         TrjittSimQuoteOut *outs,
+                                         TrjittSimBatchStats *stats,
+                                         void *gpu_ctx);
+
+/* ============================================================================
+ * 1. Immutable Shared Slot Snapshot (`TrjittSimSnapshot`) Lifecycle
+ * ============================================================================ */
+
+TrjittSimSnapshot *trjitt_sim_snapshot_new(uint64_t slot, uint64_t last_valid_block_height);
+void               trjitt_sim_snapshot_free(TrjittSimSnapshot *snap);
+
+int trjitt_sim_snapshot_set_clock(TrjittSimSnapshot *snap, const TrjittSimClock *clock);
+int trjitt_sim_snapshot_set_rent(TrjittSimSnapshot *snap, const TrjittSimRent *rent);
+int trjitt_sim_snapshot_set_epoch_schedule(TrjittSimSnapshot *snap,
+                                           const TrjittSimEpochSchedule *sched);
+int trjitt_sim_snapshot_add_blockhash(TrjittSimSnapshot *snap, const uint8_t blockhash[32]);
+
+/* Insert or update an account in the snapshot before sealing. Its data (up to 10 MiB) is
+ * copied once into 64-byte aligned snapshot storage that every worker then reads in place. */
+int trjitt_sim_snapshot_add_account(TrjittSimSnapshot *snap,
+                                    const uint8_t pubkey[32],
+                                    const uint8_t owner[32],
+                                    uint64_t lamports,
+                                    const uint8_t *data,
+                                    uint64_t data_len,
+                                    uint8_t executable,
+                                    uint64_t rent_epoch);
+
+/* Register and pre-compile an unmodified sBPF v0..v3 ELF64 `.so` program into BOTH:
+ *   - `trjitt` native machine code (`jit_mode`: `LEAN_SVM_MODE_QUICK` / `FULL`), and
+ *   - `trjitt_simd_batch` pre-decoded SoA vector ISA (`AVX-512` 8-lane / `AVX2` 4-lane). */
+int trjitt_sim_snapshot_add_program(TrjittSimSnapshot *snap,
+                                    const uint8_t program_id[32],
+                                    const uint8_t *elf,
+                                    uint64_t elf_len,
+                                    uint32_t jit_mode);
+
+/* Register a v0 Address Lookup Table (ALT) with `addr_count` 32-byte addresses. */
+int trjitt_sim_snapshot_add_alt(TrjittSimSnapshot *snap,
+                                const uint8_t table_key[32],
+                                const uint8_t (*addresses)[32],
+                                uint32_t addr_count);
+
+/* Seal the snapshot for lock-free concurrent read-only sharing across 1..256 workers. */
+int trjitt_sim_snapshot_seal(TrjittSimSnapshot *snap);
+
+/* Inspect snapshot metadata & accounts (zero-copy). */
+uint32_t trjitt_sim_snapshot_account_count(const TrjittSimSnapshot *snap);
+uint32_t trjitt_sim_snapshot_program_count(const TrjittSimSnapshot *snap);
+int      trjitt_sim_snapshot_get_account(const TrjittSimSnapshot *snap,
+                                         const uint8_t pubkey[32],
+                                         TrjittSimAccountView *out_view);
+
+/* Load a captured mainnet live transaction/quote fixture (`285.bin`, `fee.bin`, `tx40.bin`,
+ * `tx49.bin`, `tx285.bin`, `tx356.bin`, `route296.bin`, `route302.bin` + ELF directory)
+ * directly into a sealed `TrjittSimSnapshot` and populate `*out_tx` (with owned message storage
+ * freed via `trjitt_sim_loaded_fixture_free`). */
+typedef struct TrjittSimLoadedFixture {
+    TrjittSimSnapshot   *snapshot;
+    TrjittSimTx          tx;
+    uint32_t             expected_cu;
+    uint32_t             default_cu_limit;
+    uint8_t              payer_pubkey[32];
+    void                *owned_backing;
+} TrjittSimLoadedFixture;
+
+int  trjitt_sim_load_live_fixture(const char *fixture_bin_path,
+                                  const char *elf_dir_path,
+                                  uint32_t jit_mode,
+                                  TrjittSimLoadedFixture *out_fix);
+void trjitt_sim_loaded_fixture_free(TrjittSimLoadedFixture *fix);
+
+/* ============================================================================
+ * 2. Per-Thread `64 B` Sparse-CoW Overlay Worker (`< 30 ns` `sim_epoch++` Reset)
+ * ============================================================================ */
+
+TrjittSimWorker *trjitt_sim_worker_new(const TrjittSimSnapshot *snap);
+void             trjitt_sim_worker_free(TrjittSimWorker *worker);
+
+/* Number of `sol_create_program_address` / `sol_try_find_program_address` calls this worker
+ * has answered from its program-address memo. The memo is keyed by the exact seed count, seed
+ * lengths, seed bytes and program id, and an answer taken from it charges the compute units
+ * and performs the guest reads and writes of the search it replaces. */
+uint64_t         trjitt_sim_worker_pda_memo_hits(const TrjittSimWorker *worker);
+
+/* Rebind a worker to a newer slot-tip snapshot and increment `sim_epoch++` in O(1). */
+int      trjitt_sim_worker_bind_snapshot(TrjittSimWorker *worker, const TrjittSimSnapshot *snap);
+
+/* Start a fresh epoch: `sim_epoch++` plus a few counter resets. Every dirty line and
+ * account-metadata entry of earlier epochs becomes invisible without being visited. */
+void     trjitt_sim_worker_reset(TrjittSimWorker *worker);
+uint64_t trjitt_sim_worker_epoch(const TrjittSimWorker *worker);
+
+/* Free any heap buffers inside `*res` (`inner_ixs`, `post_accounts[i].data`) and zero it. */
+void     trjitt_sim_result_clear(TrjittSimResult *res);
+
+/* Execute a single `simulateTransaction` against `worker`'s bound `TrjittSimSnapshot`
+ * (a new epoch is started first, so every call sees exactly the snapshot).
+ * Returns 0 when simulation completed (check `out_res->err.kind`
+ * for guest transaction/instruction status), negative only on NULL/invalid host pointers. */
+int trjitt_sim_transaction(TrjittSimWorker *worker,
+                           const TrjittSimTx *tx,
+                           const TrjittSimOptions *opts,
+                           TrjittSimResult *out_res);
+
+/* Execute an ordered Jito `simulateBundle` (`txs[0 .. tx_count - 1]`) sequentially against
+ * one cumulative `64 B` Sparse-CoW `sim_epoch`:
+ *   - `txs[k]` reads `txs[0..k-1]`'s dirty `64 B` lines, balances, owners, and resized lengths!
+ *   - If `txs[k]` fails, `txs[k]`'s partial writes roll back atomically to `txs[k-1]`'s state
+ *     and bundle execution halts with `out_bundle->failed_tx_index = k`.
+ *   - Resets the entire `N`-tx bundle at start/end in `1` `sim_epoch++` (`< 30 ns`). */
+int trjitt_sim_bundle(TrjittSimWorker *worker,
+                      const TrjittSimTx *txs,
+                      size_t tx_count,
+                      const TrjittSimOptions *per_tx_opts, /* length `tx_count`, or NULL for defaults */
+                      TrjittSimResult *out_tx_results,     /* caller array of length `tx_count` */
+                      TrjittSimBundleResult *out_bundle);
+
+/* Format a `TrjittSimResult` as an exact Helius / Solana RPC `simulateTransaction` JSON response
+ * (`value: { err, logs, accounts, unitsConsumed, returnData, innerInstructions, replacementBlockhash }`).
+ * Returns number of bytes written (excluding NUL), or required size if `buf_cap` is too small. */
+size_t trjitt_sim_format_rpc_json(const TrjittSimSnapshot *snap,
+                                  const TrjittSimResult *res,
+                                  char *buf,
+                                  size_t buf_cap);
+
+/* Base58 encode 32-byte Solana pubkey into `out_b58` (must have capacity >= 45 bytes). */
+void trjitt_sim_base58_encode32(const uint8_t key[32], char out_b58[45]);
+
+/* ============================================================================
+ * 3. Multi-Core Engine & Adaptive 3-Gear Counterfactual Router
+ * ============================================================================ */
+
+TrjittSimEngine *trjitt_sim_engine_new(const TrjittSimSnapshot *snap, uint32_t num_workers);
+void             trjitt_sim_engine_free(TrjittSimEngine *eng);
+int              trjitt_sim_engine_update_snapshot(TrjittSimEngine *eng, const TrjittSimSnapshot *snap);
+
+/* Pin the engine's helper threads: helper `i` (1-based; the caller is worker 0 and keeps its
+ * own affinity) runs on `cpus[i % cpu_count]`. Linux only; returns 0, or -1 if unsupported. */
+int              trjitt_sim_engine_set_affinity(TrjittSimEngine *eng,
+                                                const uint32_t *cpus, uint32_t cpu_count);
+
+/* Register an optional Vulkan GPU quote offload callback for Gear 3 (`>= 2,048` quotes). */
+void trjitt_sim_engine_set_gpu_hook(TrjittSimEngine *eng,
+                                    trjitt_sim_gpu_quote_fn_t fn,
+                                    void *gpu_ctx);
+
+/* Execute `count` heterogeneous RPC `simulateTransaction` requests in parallel across
+ * `eng`'s multi-core Zero-Clone `64 B`-CoW worker pool (Gear 2). */
+int trjitt_sim_batch_transactions(TrjittSimEngine *eng,
+                                  const TrjittSimTx *txs,
+                                  const TrjittSimOptions *opts, /* shared or NULL */
+                                  size_t count,
+                                  TrjittSimResult *out_results,
+                                  TrjittSimBatchStats *out_stats);
+
+/* Adaptive 3-Gear Counterfactual Quote Router:
+ * Evaluates `count` counterfactual variations (`patches[0 .. count-1]`) of `base_tx`
+ * against the immutable `TrjittSimSnapshot`:
+ *   - `gear_hint == TRJITT_SIM_GEAR_AUTO`:
+ *       * Gear 3 for `>= 2,048` quotes when a GPU hook is registered.
+ *       * Otherwise Gear 2 (native `trjitt` on the worker pool), unless this engine has run
+ *         both CPU gears and measured Gear 1 cheaper per quote. Gear 1 is therefore only
+ *         chosen automatically after an explicit Gear 1 batch on the same engine has shown
+ *         it faster; the lockstep interpreter is several times slower per quote than the JIT.
+ *   - Or pass explicit `TRJITT_SIM_GEAR_1_SIMD` / `2_MULTICORE_COW` / `3_GPU` for
+ *     head-to-head differential conformance and crossover benchmarking. */
+int trjitt_sim_quote_batch(TrjittSimEngine *eng,
+                           const TrjittSimTx *base_tx,
+                           const TrjittSimQuotePatch *patches,
+                           size_t count,
+                           uint32_t gear_hint,
+                           TrjittSimQuoteOut *out_quotes,
+                           TrjittSimBatchStats *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRJITT_SIM_ENGINE_H */

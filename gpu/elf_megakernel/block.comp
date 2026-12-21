@@ -1,0 +1,127 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x=32) in;
+layout(push_constant) uniform Config { uint first,count,options,budget; } cfg;
+layout(std430,binding=0) readonly buffer Programs {uvec4 cache[];};
+layout(std430,binding=1) buffer Bank {uint bank[];};
+layout(std430,binding=2) buffer Work {uint scratch[];};
+#include "registers.glsl"
+#include "memory.glsl"
+#include "alu.glsl"
+#include "accounts.glsl"
+#include "syscalls.glsl"
+
+#ifdef WATCH_PC
+uint visits=0;
+#endif
+void runVM(){
+    uint prepaid=0;
+    for(;;){
+        if(code!=0)break;
+#if MASKED
+        uint p=subgroupBroadcastFirst(prog);
+        uint selected=subgroupMin(p==prog?pc:~0u);
+        uvec4 info=subgroupBroadcastFirst(cache[4*p]);
+        uvec4 x=subgroupBroadcastFirst(cache[info.x+min(selected,info.y-1)]);
+        if(prog!=p || pc!=selected)continue;
+#else
+        uvec4 x=cache[program.x+min(pc,program.y-1)];
+#endif
+        if(pc>=program.y){code=6;break;}
+        uint cost=x.x>>16;
+        if(cost!=0 && cu>=cost){
+            cu-=cost;prepaid=cost;
+        }
+        // Slow path for budget exhaustion inside a block or CALLX into
+        // its interior. Never run the faulting over-budget instruction.
+        if(prepaid==0){
+            if(cu==0){code=1;break;}
+            cu--;
+        }else prepaid=x.y>>16;
+#ifdef WATCH_PC
+        if(prog==WATCH_PROGRAM){
+            if(pc==WATCH_PC)visits++;
+            if(pc==WATCH_SITE && x.w==WATCH_PC)visits+=65536;
+        }
+#endif
+        uint op=x.x&255,k=op>>4,cls=op&7,d=(x.x>>8)&15,s=(x.x>>12)&15;
+        bool rr=(op&8)!=0,v2=version==2;
+        int off=int(x.y<<16)>>16;
+        uint64_t a=reg(d),b=rr?reg(s):sext(x.z);
+        pc++;
+        if(op==0x95){
+            if(depth!=0)loadRegs(SAVE+11*(--depth));
+            else {
+                if(r0!=0ul){code=10;break;}
+                verifyChanges();
+                if(code!=0)break;
+                commitChanges();
+                if(level==0)break;
+                resumeCaller();
+            }
+        }else if(op==0x85 && d==1)syscall(x.w);
+        else if(op==0x85 || op==0x8d){
+            uint target=x.w;
+            if(op==0x8d){
+                uint64_t ptr=reg(v2?s:version==3?d:x.z);
+                uint64_t rel=ptr-0x100000000ul-ro.z;
+                if((rel&7ul)!=0ul || (rel>>3)>=program.y || (cache[program.x+uint(rel>>3)].x&255)==0){code=5;break;}
+                target=uint(rel>>3);
+            }
+            if(depth>=63){code=4;break;}
+            saveRegs(SAVE+11*depth++);
+            if(version==0 || version==3)r10+=4096ul;
+            pc=target;
+        }else if(op==0x18){
+            put(d,pair64(x.z,x.w)); pc++;
+        }else if(cls==5 || (cls==6 && version==3)){
+            if(jump(k,a,b,cls==6))pc=x.w;
+        }else{
+            bool moved=v2 && (cls==7 || (cls==4 && rr)) && (k==2 || k==3 || k==8 || k==9);
+            if(moved || (cls>=1 && cls<=3)){
+                bool load=moved?cls==4:cls==1;
+                bool fromReg=moved?rr:cls==3;
+                uint logSize=moved?((k&1)+((k&8)>>2)):((0xc6u>>((op>>2)&6))&3);
+                uint64_t addr=(load?reg(s):a)+uint64_t(int64_t(off));
+                if(load)put(d,readVM(addr,1u<<logSize));
+                else writeVM(addr,1u<<logSize,fromReg?reg(s):sext(x.z));
+            }else if(cls==4 || cls==7 || (cls==6 && v2)){
+                uint64_t v=alu(cls,k,rr,a,cls==4 && k==13?x.z:b,code);
+                if(code==0)put(d,v);
+            }else code=5;
+        }
+    }
+    cu+=prepaid;
+}
+
+void main(){
+    uint id=gl_GlobalInvocationID.x;
+    if(id>=cfg.count)return;
+    frame=frameBase(id);
+    uint tx=cfg.first+32*id;
+    if(bank[tx]==~0u)return;
+    parent=level=code=calls=0; S(META+16)=S(META+17)=0;
+    cu=cfg.budget;
+    uint payer=100*bank[tx+2];
+    uint64_t bal=pair64(bank[payer+16],bank[payer+17]);
+    if(bal<5000ul){bank[tx+4]=11;return;}
+    bal-=5000ul;
+    bank[payer+16]=uint(bal); bank[payer+17]=uint(bal>>32);
+    S(META)=bank[tx+1];
+    for(uint i=0;i<accounts();i++){
+        S(row(i))=bank[tx+8+i]; S(row(i)+2)=0;
+    }
+    for(uint i=0;i<8;i++)S(IX+i)=bank[tx+24+i];
+    serialize(bank[tx],bank[tx+3]);
+    runVM();
+    bank[tx+4]=code; bank[tx+5]=cfg.budget-cu;
+    bank[tx+6]=uint(r0); bank[tx+7]=calls|(prog<<16);
+#ifdef WATCH_PC
+    if(code==0)bank[tx+6]=visits;
+#endif
+}

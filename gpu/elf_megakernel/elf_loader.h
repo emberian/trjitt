@@ -33,7 +33,13 @@ static const char *const imports[] = {"",
                                       "sol_alloc_free_",
                                       "sol_create_program_address",
                                       "sol_log_data",
-                                      "sol_set_return_data"};
+                                      "sol_set_return_data",
+                                      "sol_get_return_data",
+                                      "sol_invoke_signed_rust",
+                                      "sol_keccak256",
+                                      "sol_blake3",
+                                      "sol_get_sysvar",
+                                      "sol_get_epoch_schedule_sysvar"};
 static uint32_t hash_id(const void *ptr, size_t len) {
   const uint8_t *p = ptr;
   uint32_t h = 0;
@@ -53,11 +59,11 @@ static uint32_t hash_id(const void *ptr, size_t len) {
   return h ^ (h >> 16);
 }
 static unsigned syscall_id(uint32_t h) {
-  static uint32_t hashes[21];
+  static uint32_t hashes[sizeof imports / sizeof *imports];
   if (!hashes[1])
-    for (int j = 1; j <= 20; j++)
+    for (unsigned j = 1; j < sizeof imports / sizeof *imports; j++)
       hashes[j] = hash_id(imports[j], strlen(imports[j]));
-  for (int j = 1; j <= 20; j++)
+  for (unsigned j = 1; j < sizeof imports / sizeof *imports; j++)
     if (hashes[j] == h)
       return j;
   return 255; // trap only if reached
@@ -65,7 +71,7 @@ static unsigned syscall_id(uint32_t h) {
 
 #define MAX_IMAGE (16u << 20)
 typedef struct {
-  uint8_t ro[MAX_IMAGE], leader[MAX_IMAGE / 8 + 1];
+  uint8_t ro[MAX_IMAGE];
   GpuInsn ins[MAX_IMAGE / 8];
 } Decode;
 static void span(size_t offset, size_t len, size_t limit) {
@@ -209,8 +215,6 @@ static Program decode(Decode *d, const uint8_t *elf, size_t size) {
   p.entry = (h->e_entry - text.sh_addr) / 8;
   const Slot *raw = (const void *)(p.version == 3 ? elf + text.sh_offset
                                                   : d->ro + p.text_addr);
-  memset(d->leader, 0, p.count + 1);
-  d->leader[0] = d->leader[p.entry] = 1;
   for (uint32_t i = 0; i < p.count; i++) {
     Slot s = raw[i];
     unsigned op = s.op, cls = op & 7;
@@ -219,32 +223,17 @@ static Program decode(Decode *d, const uint8_t *elf, size_t size) {
       CHECK(i + 1 < p.count && !raw[i + 1].op);
       x.target = raw[i + 1].imm;
     } else if (cls == 5 || (cls == 6 && p.version == 3)) {
-      d->leader[i + 1] = 1;
       if (op == 0x85 && (p.version == 3 ? s.regs < 16 : s.regs == 0xf0)) {
         x.target = syscall_id(s.imm);
         x.tag = 0x185; // dst=1 denotes syscall
       } else if (op != 0x95 && op != 0x8d) {
         x.target = i + 1 + (op == 0x85 ? s.imm : s.off);
         CHECK(x.target < p.count && raw[x.target].op);
-        d->leader[x.target] = 1;
         if (op == 0x85)
           x.tag = 0x85;
       }
     }
     d->ins[i] = x;
-  }
-  // High half of tag = cost on leader, high half of displacement =
-  // unexecuted suffix for precise faults. CALLX may enter mid-block.
-  unsigned cost = 0;
-  for (unsigned i = p.count; i--;) {
-    GpuInsn *x = d->ins + i;
-    if (!(x->tag & 255))
-      continue;
-    x->displacement |= cost << 16;
-    if (++cost == 65535 || d->leader[i]) {
-      x->tag |= cost << 16;
-      cost = 0;
-    }
   }
   return p;
 }
@@ -258,7 +247,7 @@ static unsigned upload_program(Buffer cache, unsigned id, unsigned offset,
   if (key)
     memcpy(p.key, key, 32);
   unsigned end = (p.ro * 16 + p.bytes + 15) & ~15u;
-  CHECK(id < 16 && offset >= 16 * sizeof p && end <= cache.size);
+  CHECK(id < 255 && offset >= (id + 1) * sizeof p && end <= cache.size);
   memcpy(cache.map + 4 * p.text, tmp->ins, 16 * p.count);
   memcpy(cache.map + 4 * p.ro, tmp->ro, p.bytes);
   memcpy(cache.map + id * 16, &p, sizeof p);

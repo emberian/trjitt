@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "bindings.glsl"
+#include "registers.glsl"
+#include "memory.glsl"
+#include "accounts.glsl"
+#include "continuation.glsl"
+#include "queue.glsl"
+#include "invoke.glsl"
+#include "hash.glsl"
+#include "system.glsl"
+void main(){
+    uint id=gl_WorkGroupID.x;
+    root=frameBase(id);
+    tx=packetAddress(id);
+    if((cfg.first&QUEUE)!=0 && tx==0)return;
+    if(bank[tx]==~0u || R(CONT)==0 || R(CONT+1)>=28 || R(CONT+1)==0)return;
+    heapSize=bank[tx+71];
+    restoreVM();
+    bool cpi=reason==1 || reason==22;
+    if(cpi)charge(LEGACY?1000:946);
+    if(code==0 && reason!=27 && (!cpi || r5!=0ul))hashSlices(reason);
+    if(gl_SubgroupInvocationID!=0)return;
+    if(code==0 && cpi)invoke(reason==22);
+    if(code==0 && prog==254)systemProgram();
+    if(reason!=YIELD_HOST)reason=0;
+    suspendVM();
+}

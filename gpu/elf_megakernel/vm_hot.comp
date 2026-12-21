@@ -1,0 +1,40 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "bindings.glsl"
+#include "lane_regs.glsl"
+#include "memory.glsl"
+#ifdef DIRECT
+// The narrow-frontier variant is selected only for a verified v0 cache.
+#define version 0u
+#endif
+#include "alu.glsl"
+#include "syscalls.glsl"
+#define HOT
+#include "continuation.glsl"
+#include "queue.glsl"
+#include "execute.glsl"
+void main(){
+    uint id=gl_GlobalInvocationID.x;
+    if(id>=cfg.count)return;
+    root=frame=frameBase(id);
+    tx=packetAddress(id);
+    if(((cfg.first&QUEUE)!=0 && tx==0) || bank[tx]==~0u)return;
+    heapSize=bank[tx+71];
+    if(R(CONT)==0 || R(CONT+1)==YIELD_HOST)return;
+    restoreVM();
+    bool initial=(cfg.first>>31)==0;
+    reason=0;
+    if(prog==253){
+        // ComputeBudget parameters have already been folded into the packet.
+        charge(150);
+    }else if(prog==254){
+        if(initial)reason=27;
+    }else runVM();
+    if(reason!=0){suspendVM();return;}
+    R(CONT)=0;
+    bank[tx+4]=code;bank[tx+5]=cfg.budget-cu;
+    bank[tx+6]=uint(r0);bank[tx+7]=calls|(prog<<16);
+#ifdef WATCH_PC
+    if(code==0)bank[tx+6]=visits;
+#endif
+}

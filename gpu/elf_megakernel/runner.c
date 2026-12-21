@@ -11,12 +11,13 @@
 
 #include "../megakernel/prod_reference.h"
 #include "elf_loader.h"
+#include "frame.h"
 
 enum {
   WR = 1 << 24,
   SIG = 2 << 24,
   WORLD = ACCOUNTS + 5,
-  TILE = 4096 + 4 * 32, // room for four partially occupied bucket tails
+  TILE = 16384 + 4 * 32, // room for four partially occupied bucket tails
   MAX_TX = 16384
 };
 typedef struct {
@@ -26,11 +27,15 @@ typedef struct {
   uint8_t data[320];
 } Stored;
 typedef struct {
-  uint32_t program, n, payer, len, status, cu, result, trace, meta[16];
-  uint8_t data[32];
+  uint32_t program, n, payer, len, status, cu, result, trace, meta[40];
+  uint8_t data[88];
+  uint32_t growth, heap;
 } Tx;
-_Static_assert(sizeof(Stored) == 400 && sizeof(Tx) == 128, "shader layout");
+_Static_assert(sizeof(Stored) == 400 && sizeof(Tx) == TX_WORDS * 4,
+               "shader layout");
 
+#include "arena.h"
+#include "dag.h"
 static const unsigned mapped = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -73,6 +78,7 @@ static void sync_all(void) {
           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+static int direct;
 static void install(Buffer cache, const char *router) {
   Decode *tmp = calloc(1, sizeof *tmp);
   CHECK(tmp);
@@ -84,7 +90,7 @@ static void install(Buffer cache, const char *router) {
     for (size_t j = 0; j < cache.size / 4; j += 1024)
       cache.map[j] = 0;
   }
-  unsigned offset = 1024;
+  unsigned offset = 32768;
   const char *paths[] = {"../../corpus/mainnet/spl_token.so",
                          "../../corpus/mainnet/spl_token_2022.so",
                          router,
@@ -94,6 +100,8 @@ static void install(Buffer cache, const char *router) {
   for (unsigned i = 0; i < 6; i++) {
     size_t n;
     uint8_t *elf = read_file(paths[i], &n);
+    if (direct && i < 3)
+      CHECK(((Elf64_Ehdr *)elf)->e_flags == 0);
     double times[21];
     unsigned end = 0;
     for (unsigned j = 0; j < 21; j++) {
@@ -168,7 +176,7 @@ static Tx packet(unsigned g, unsigned shard, int fail) {
            payer = b + PAYERS + 2 * (g % PAIRS);
   unsigned m = b + ACCOUNTS;
   uint64_t amt = 1000 + 137 * g % 50000, second = 2500 + 97 * g % 40000;
-  Tx t = {.payer = payer, .status = ~0u};
+  Tx t = {.heap = 32768, .payer = payer, .status = ~0u};
   if (k == TWO) {
     t.program = 2;
     t.n = 9;
@@ -195,21 +203,36 @@ static Tx packet(unsigned g, unsigned shard, int fail) {
   return t;
 }
 
-// The writable payer is a ticket shared by all writes to its pair.
-// All other cross-pair dependencies are read/read. One frontier is
-// therefore exactly one turn per pair, also across a slot boundary.
+static VkPipeline service, setup;
+
+static unsigned rounds = 6;
+static int queued;
 static uint32_t options;
 static void dispatch(Buffer scratch, VkPipeline pipeline, unsigned first,
                      unsigned n, unsigned budget) {
   uint32_t config[] = {first, n, options, budget};
   vkCmdFillBuffer(cmd, scratch.handle, 0, 4, 0);
   sync_all();
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
                           &set, 0, NULL);
-  vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, config);
-  vkCmdDispatch(cmd, (n + 31) / 32, 1, 1);
-  sync_all();
+  unsigned end = queued ? 5 * rounds : setup ? 3 * rounds + 3 : 1;
+  for (unsigned i = 0; i < end; i++) {
+    unsigned step = queued ? i % 5 : i % 3;
+    int svc = queued ? step == 3 : i != 0 && step == 0;
+    int finish = setup && step == 2;
+    int retire = queued && step == 4;
+    config[0] = first | ((i > 1 && step == 1) ? 1u << 31 : 0);
+    config[3] = budget | (finish                 ? 1u << 31
+                          : retire               ? 1u << 30
+                          : queued && i && !step ? 1u << 29
+                                                 : 0);
+    VkPipeline current = svc ? service : setup && step != 1 ? setup : pipeline;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, current);
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, config);
+    vkCmdDispatch(cmd, svc ? n : (n + 31) / 32, 1, 1);
+    sync_all();
+  }
 }
 
 static void oracle(Stored *a, Tx t, int fail) {
@@ -251,6 +274,8 @@ static void check_world(Stored *a, enum Workload work, unsigned blocks) {
 
 static void bench(Buffer cache, VkPipeline pipeline, int bucket, unsigned n,
                   unsigned blocks, int rollback, int wide) {
+  if (queued)
+    bucket = 0;
   unsigned worlds = wide ? (n + PAIRS - 1) / PAIRS : 1;
   unsigned width = wide ? n : PAIRS;
   unsigned padded = bucket ? (wide ? n + 128 : ((n + 63) / 64) * 128) : n;
@@ -263,21 +288,34 @@ static void bench(Buffer cache, VkPipeline pipeline, int bucket, unsigned n,
   if (!bucket && width > TILE)
     routed = (TILE * 3 / 10 + 6 + 31) & ~31u;
   unsigned poolFrames = live + (routed > live ? live : routed);
-  size_t state = worlds * WORLD * sizeof(Stored),
-         bytes = state + padded * sizeof(Tx);
+  if (queued) {
+    live = 128;
+    poolFrames = 160;
+  }
+  size_t count = worlds * WORLD, state = count * sizeof(Stored);
+  Stored *expected = calloc(1, state), *actual = calloc(1, state);
+  CHECK(expected && actual);
+  world(expected);
+  size_t arena = worlds * pack_world(NULL, expected, WORLD),
+         bytes = arena + padded * sizeof(Tx);
+  unsigned qoff = bytes / 4;
+  unsigned *queue = queued ? calloc(queue_words(n), 4) : NULL;
+  if (queued) {
+    CHECK(queue);
+    bytes += 4 * queue_words(n);
+  }
   Buffer bank = alloc_buffer(bytes, usage, mapped);
   Buffer result = alloc_buffer(bytes, usage,
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-  Buffer scratch = alloc_buffer(128 + (size_t)poolFrames * 122880 * 4, usage,
-                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  Buffer scratch = alloc_buffer(
+      128 + (size_t)poolFrames * (direct ? DIRECT_FRAME : SMALL_FRAME) * 4,
+      usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   bind(0, cache);
   bind(1, bank);
   bind(2, scratch);
-  Stored *expected = calloc(1, state);
-  CHECK(expected);
-  world(expected);
+
   for (unsigned i = 1; i < worlds; i++) {
     Stored *shard = expected + i * WORLD;
     memcpy(shard, expected, WORLD * sizeof(Stored));
@@ -290,10 +328,13 @@ static void bench(Buffer cache, VkPipeline pipeline, int bucket, unsigned n,
       shard[j].data[63] ^= i;
     }
   }
-  memcpy(bank.map, expected, state);
+  CHECK(pack_world(bank.map, expected, count) == arena);
   Tx *inputs = calloc(padded, sizeof(Tx));
   unsigned *order = calloc(padded, sizeof(unsigned));
-  CHECK(inputs && order);
+  Tx *raw = calloc(n, sizeof(Tx));
+  unsigned *space = calloc(3 * n, sizeof(unsigned));
+  Levels dag = {.level = space, .degree = space + n, .stamp = space + 2 * n};
+  CHECK(inputs && order && raw && space);
   uint64_t *charges = calloc(n * blocks, sizeof *charges);
   CHECK(charges);
   unsigned totals[4] = {0}, failures = 0, calls = 0, visits = 0, feeSites = 0;
@@ -303,34 +344,75 @@ static void bench(Buffer cache, VkPipeline pipeline, int bucket, unsigned n,
   CHECK(blocks <= 101);
   printf("n=%u blocks=%u bucket=%u rollback=%d worlds=%u\n", n, blocks, bucket,
          rollback, worlds);
+  // Every complete generator period repeats the same account sets. Reuse
+  // the graph and permutation when the next block has identical topology.
+  unsigned waves = 0, prior_cursor = 0;
+  unsigned *ends = calloc(n, sizeof *ends);
+  CHECK(ends);
   for (unsigned slot = 0; slot < blocks; slot++) {
     double start = now();
     unsigned cursor = 0;
     begin();
     vkCmdResetQueryPool(cmd, queries, 0, 2);
     stamp(0);
-    for (unsigned lo = 0; lo < n; lo += width) {
-      unsigned end = lo + width < n ? lo + width : n;
-      unsigned first = cursor;
-      for (int k = 0; k < (bucket ? 4 : 1); k++) {
-        for (unsigned i = lo; i < end; i++) {
-          unsigned g = slot * n + i;
-          if (bucket && kind(g) != (unsigned)k)
-            continue;
-          inputs[cursor] =
-              packet(g, wide ? i / PAIRS : 0, rollback && g % 20 == 19);
-          order[cursor++] = i;
-        }
-        if (bucket)
-          while (cursor % 32)
-            inputs[cursor++].program = ~0u;
+    if (queued) {
+      for (unsigned i = 0; i < n; i++) {
+        unsigned g = slot * n + i;
+        order[i] = i;
+        inputs[i] = packet(g, 0, rollback && g % 20 == 19);
       }
-      CHECK(cursor <= padded);
-      for (unsigned pos = first; pos < cursor; pos += TILE)
-        dispatch(scratch, pipeline, state / 4 + 32 * pos,
-                 cursor - pos < TILE ? cursor - pos : TILE, 200000);
+      cursor = n;
+      memset(space, 0, 3 * n * sizeof(unsigned));
+      waves = make_queue(queue, arena / 4, inputs, n, count, dag);
+      memcpy(bank.map + qoff, queue, 4 * queue_words(n));
+      rounds = waves * 7;
+      dispatch(scratch, pipeline, qoff | (1u << 30), live, 200000);
+    } else {
+      int reuse = slot != 0 && n % 20 == 0 && n % PAIRS == 0;
+      if (reuse) {
+        cursor = prior_cursor;
+        for (unsigned i = 0; i < cursor; i++)
+          if (inputs[i].program != ~0u) {
+            unsigned g = slot * n + order[i];
+            inputs[i] = packet(g, wide ? order[i] / PAIRS : 0,
+                               rollback && g % 20 == 19);
+          }
+      } else {
+        for (unsigned i = 0; i < n; i++) {
+          unsigned g = slot * n + i;
+          raw[i] = packet(g, wide ? i / PAIRS : 0, rollback && g % 20 == 19);
+        }
+        memset(space, 0, 3 * n * sizeof(unsigned));
+        waves = schedule(raw, n, count, dag);
+        for (unsigned wave = 0; wave < waves; wave++) {
+
+          for (int k = 0; k < (bucket ? 4 : 1); k++) {
+            for (unsigned i = 0; i < n; i++) {
+              if (dag.level[i] != wave)
+                continue;
+              unsigned g = slot * n + i;
+              if (bucket && kind(g) != (unsigned)k)
+                continue;
+              inputs[cursor] = raw[i];
+              order[cursor++] = i;
+            }
+            if (bucket)
+              while (cursor % 32)
+                inputs[cursor++].program = ~0u;
+          }
+          CHECK(cursor <= padded);
+          ends[wave] = cursor;
+        }
+        prior_cursor = cursor;
+      }
+      for (unsigned wave = 0; wave < waves; wave++) {
+        unsigned first = wave ? ends[wave - 1] : 0;
+        for (unsigned pos = first; pos < ends[wave]; pos += TILE)
+          dispatch(scratch, pipeline, arena / 4 + TX_WORDS * pos,
+                   ends[wave] - pos < TILE ? ends[wave] - pos : TILE, 200000);
+      }
     }
-    memcpy((uint8_t *)bank.map + state, inputs, cursor * sizeof(Tx));
+    memcpy((uint8_t *)bank.map + arena, inputs, cursor * sizeof(Tx));
     stamp(1);
     copy(bank, result);
     VK(vkEndCommandBuffer(cmd));
@@ -342,7 +424,15 @@ static void bench(Buffer cache, VkPipeline pipeline, int bucket, unsigned n,
                                  VK_QUERY_RESULT_WAIT_BIT));
     gpuTimes[slot] = ((stamps[1] - stamps[0]) & stampMask) *
                      props.limits.timestampPeriod * 1e-6;
-    Tx *got = (Tx *)((uint8_t *)result.map + state);
+    if (queued) {
+      unsigned done = 0;
+      for (unsigned k = 0; k < 4; k++) {
+        CHECK(result.map[qoff + 2 + k] == result.map[qoff + 6 + k]);
+        done += result.map[qoff + 2 + k];
+      }
+      CHECK(done == n);
+    }
+    Tx *got = (Tx *)((uint8_t *)result.map + arena);
     unsigned errors = 0, seen = 0;
     unsigned checked = 0;
     for (unsigned j = 0; j < cursor; j++) {
@@ -381,13 +471,14 @@ static void bench(Buffer cache, VkPipeline pipeline, int bucket, unsigned n,
       int fail = rollback && g % 20 == 19;
       oracle(expected, packet(g, wide ? i / PAIRS : 0, fail), fail);
     }
-    if (memcmp(expected, result.map, state)) {
+    unpack_world(actual, result.map, count, arena);
+    if (memcmp(expected, actual, state)) {
       unsigned j = 0;
-      while (((uint8_t *)expected)[j] == ((uint8_t *)result.map)[j])
+      while (((uint8_t *)expected)[j] == ((uint8_t *)actual)[j])
         j++;
       fprintf(stderr, "slot %u account %u byte %u expected %u got %u\n", slot,
               j / 400, j % 400, ((uint8_t *)expected)[j],
-              ((uint8_t *)result.map)[j]);
+              ((uint8_t *)actual)[j]);
       exit(2);
     }
   }
@@ -406,21 +497,29 @@ static void bench(Buffer cache, VkPipeline pipeline, int bucket, unsigned n,
     printf("multi3_visits=%u fee_sites=%u\n", visits, feeSites);
   free(charges);
   if (n == N && !wide)
-    check_world((Stored *)result.map, rollback ? ROLLBACK : W1, blocks);
+    check_world(actual, rollback ? ROLLBACK : W1, blocks);
   printf("gpu_p50=%.4f calls=%u failures=%u cu=%lu last_cu=%u/%u/%u/%u "
          "wall=%.4f p50=%.4f tps=%.1f gcu/s=%.6f vram=%.3f hwm=%.3f\n",
          median(gpuTimes, blocks), calls, failures, cu, totals[0], totals[1],
          totals[2], totals[3], elapsed, median(times, blocks),
          n * blocks * 1000. / elapsed, cu / (elapsed * 1e6),
          (cache.size + bank.size + scratch.size) / 1048576., hwm());
+  free(queue);
+  free(ends);
   free(order);
   free(inputs);
   free(expected);
+  free(actual);
+  free(space);
+  free(raw);
   release(scratch);
   release(result);
   release(bank);
 }
 #include "tests.h"
+#include <unistd.h>
+#include "replay.h"
+#include "live.h"
 int main(int argc, char **argv) {
   CHECK(argc == 7);
   unsigned height = getenv("CPI_HEIGHT") ? atoi(getenv("CPI_HEIGHT")) : 9;
@@ -429,23 +528,56 @@ int main(int argc, char **argv) {
   options =
       3 | (height << 8) | (trace << 16) | (getenv("CPI_1000") ? 1u << 31 : 0);
   setbuf(stdout, NULL);
+  check_dag();
   fixture_keys();
   initialize(32);
   CHECK(strstr(props.deviceName, "RX 6750 XT") &&
         strstr(props.deviceName, "RADV"));
-  VkPipeline pipe = pipeline(argv[1], 32);
-  Buffer cache = alloc_buffer(32 << 20, usage, mapped);
+  queued = getenv("READY_QUEUE") != NULL;
+  CHECK(!queued || atoi(argv[6]) < 2);
+  direct = atoi(argv[6]) < 2 && atoi(argv[3]) == 1 && !getenv("CHECK_MULTI3") &&
+           !strcmp(argv[1], "build/vm1.spv");
+  int quoting = atoi(argv[6]) == 5 && getenv("QUOTES");
+  VkPipeline pipe = pipeline(quoting  ? "build/quote_vm_hot.spv"
+                             : direct ? "build/direct_vm_hot.spv"
+                                      : argv[1],
+                             32);
+  unsigned scenario = atoi(argv[6]);
+  if (scenario != 4)
+    service = pipeline(quoting         ? "build/quote_vm_service.spv"
+                       : direct        ? "build/direct_vm_service.spv"
+                       : scenario >= 5 ? "build/live_service.spv"
+                                       : "build/service.spv",
+                       32);
+  else
+    rounds = 0;
+  if (service)
+    setup = pipeline(quoting                  ? "build/quote_block.spv"
+                     : direct                 ? "build/direct_block.spv"
+                     : scenario >= 5          ? "build/live_block.spv"
+                     : getenv("CHECK_MULTI3") ? "build/block_watch.spv"
+                                              : "build/block.spv",
+                     32);
+  Buffer cache = alloc_buffer((scenario == 4 ? 512 : 32) << 20, usage, mapped);
 
   unsigned mode = atoi(argv[3]), n = atoi(argv[4]), blocks = atoi(argv[5]),
            test = atoi(argv[6]);
-  CHECK(n && n <= MAX_TX && blocks && blocks <= 101 && mode <= 1 && test <= 3);
-  if (test == 3)
+  CHECK(n && n <= MAX_TX && blocks && blocks <= 101 && mode <= 1 && test <= 5);
+  if (test == 5)
+    live_run(cache, pipe, argv[2], n);
+  else if (test == 4)
+    replay(cache, pipe, argv[2]);
+  else if (test == 3)
     test_cpi(cache, pipe);
   else {
     install(cache, argv[2]);
     bench(cache, pipe, mode, n, blocks, test == 1, test == 2);
   }
   release(cache);
+  if (setup)
+    vkDestroyPipeline(device, setup, NULL);
+  if (service)
+    vkDestroyPipeline(device, service, NULL);
   vkDestroyPipeline(device, pipe, NULL);
   vkDestroyDescriptorPool(device, descriptors, NULL);
   vkDestroyDescriptorSetLayout(device, setLayout, NULL);

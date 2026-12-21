@@ -1,0 +1,101 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "bindings.glsl"
+#include "registers.glsl"
+#define REPLAY
+uint pc,depth,version,cu,prog,code,regions,nreg,cursor,stop,frame;
+uvec4 program,ro;
+uint64_t pair64(uint l,uint h){return uint64_t(l)|(uint64_t(h)<<32);}
+uint64_t wide(uint i){return pair64(bank[i],bank[i+1]);}
+#include "alu.glsl"
+const uint SAVE=0;
+#define S(i) scratch[frame+32*(i)]
+void saveRegs(uint pos){
+    for(uint j=0;j<5;j++){
+        uint64_t v=reg(j+6);
+        S(pos+2*j)=uint(v); S(pos+2*j+1)=uint(v>>32);
+    }
+    S(pos+10)=pc;
+}
+void loadRegs(uint pos){
+    for(uint j=0;j<5;j++)put(j+6,pair64(S(pos+2*j),S(pos+2*j+1)));
+    pc=S(pos+10);
+}
+// Region descriptor = guest offset, byte length, permission, physical byte base.
+// The stack and heap have fixed indices. Direct mapping leaves unmapped gaps.
+uint translate(uint64_t a,uint n,bool wr){
+    uint r=uint(a>>32),o=uint(a),i=r-2;
+    if(r==4){
+        uint end=nreg;
+        while(i+1<end){
+            uint mid=(i+end)/2;
+            if(bank[regions+4*mid]<=o)i=mid;else end=mid;
+        }
+    }else if(r!=2 && r!=3){code=3;return 0;}
+    uint d=regions+4*i,delta=o-bank[d],len=bank[d+1];
+    if(delta>len || n>len-delta || (wr && bank[d+2]==0)){code=3;return 0;}
+    return bank[d+3]+delta;
+}
+uint fetch(bool image,uint w){
+    return image?cache[ro.x+(w>>2)][w&3]:bank[w];
+}
+uint64_t readVM(uint64_t a,uint n){
+    bool image=uint(a>>32)==(version==3?0:1);
+    if(image && (n>ro.y || uint(a)>ro.y-n)){code=3;return 0ul;}
+    uint b=image?uint(a):translate(a,n,false);
+    uint w=b>>2,s=(b&3)*8;
+    uint64_t v=fetch(image,w);
+    if(s+8*n>32)v|=uint64_t(fetch(image,w+1))<<32;
+    v>>=s;
+    if(n==8 && s!=0)v|=uint64_t(fetch(image,w+2))<<(64-s);
+    return n==8?v:v&((1ul<<(8*n))-1ul);
+}
+void writeVM(uint64_t a,uint n,uint64_t v){
+    uint b=translate(a,n,true);
+    if(code!=0)return;
+    if((b&3)==0 && n>=4){
+        bank[b>>2]=uint(v);
+        if(n==8)bank[(b>>2)+1]=uint(v>>32);
+    }else for(uint i=0;i<n;i++,b++)
+        bank[b>>2]=bitfieldInsert(bank[b>>2],uint(v>>(8*i)),int(b&3)*8,8);
+}
+void recorded(uint key){
+    uint e=cursor;
+    if(e>=stop || key!=bank[e] || cu!=bank[e+1]){code=20;return;}
+    for(uint i=0;i<5;i++)if(reg(i+1)!=wide(e+6+2*i)){code=21+i;return;}
+    cu=bank[e+2];
+    if(bank[e+3]!=0)code=2;else r0=wide(e+4);
+    cursor=e+18;
+    for(uint j=0;j<bank[e+16];j++){
+        uint d=regions+4*bank[cursor],n=bank[cursor+1];
+        for(uint k=bank[d+1];k<n;k++){
+            uint b=bank[d+3]+k;
+            bank[b>>2]&=~(255u<<((b&3)*8));
+        }
+        bank[d+1]=n;bank[d+2]=bank[cursor+2];cursor+=3;
+    }
+    for(uint j=0;j<bank[e+17];j++){
+        uint b=bank[cursor],n=bank[cursor+1];cursor+=2;
+        for(uint i=0;i<n;i++,b++){
+            uint v=bank[cursor+i/4]>>((i&3)*8);
+            bank[b>>2]=bitfieldInsert(bank[b>>2],v,int(b&3)*8,8);
+        }
+        cursor+=(n+3)/4;
+    }
+}
+#include "execute.glsl"
+void main(){
+    uint id=gl_GlobalInvocationID.x;
+    if(id>=cfg.count)return;
+    frame=(id&~31u)*704+(id&31);
+    uint h=bank[id];
+    prog=bank[h];program=cache[4*prog];ro=cache[4*prog+1];version=program.w;
+    pc=program.z;cu=bank[h+1];regions=h+32;nreg=bank[h+2];
+    cursor=bank[h+3];stop=bank[h+4];
+    for(uint i=0;i<11;i++)put(i,wide(h+10+2*i));
+    depth=code=0;
+    runVM();
+    bank[h+5]=code==1?10:code==3?16:code;
+    bank[h+6]=cu;bank[h+7]=uint(r0);bank[h+8]=uint(r0>>32);
+    bank[h+9]=cursor;bank[h+10]=pc;
+}

@@ -5,7 +5,7 @@ static void test_cpi(Buffer cache, VkPipeline pipe) {
     Tx tx;
   } Case;
   Buffer bank = alloc_buffer(sizeof(Case), usage, mapped);
-  Buffer scratch = alloc_buffer(128 + 32 * 122880 * 4, usage,
+  Buffer scratch = alloc_buffer(128 + 32 * SMALL_FRAME * 4, usage,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   bind(0, cache);
   bind(1, bank);
@@ -38,6 +38,10 @@ static void test_cpi(Buffer cache, VkPipeline pipe) {
         {9, 64, 2, 2, 9, 1, 200000}, // writable escalation
         {9, 64, 1, 3, 8, 1, 200000}, // unbalanced lamports
         {9, 64, 1, 4, 8, 1, 200000}, // read-only store
+        {9, 64, 1, 5, 0, 1, 200000}, // hash known-answer tests
+        {9, 64, 1, 6, 0, 1, 200000}, // grow into zeroed storage
+        {9, 64, 1, 7, 8, 1, 200000}, // reject oversized growth, discard write
+        {9, 64, 1, 8, 0, 1, 200000}, // both directions and misaligned tails
         {9, 64, 2, 0, 1, 1, 2}       // budget expires inside a block
     };
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -48,6 +52,7 @@ static void test_cpi(Buffer cache, VkPipeline pipe) {
       memcpy(c.a[1].owner, keys[POOLS], 32);
       c.a[1].len = 40;
       c.a[2].lamports = 50000;
+      c.tx.heap = 32768;
       c.tx.n = 2;
       c.tx.len = 2;
       c.tx.payer = 2;
@@ -55,15 +60,27 @@ static void test_cpi(Buffer cache, VkPipeline pipe) {
       c.tx.data[0] = cases[i].depth;
       c.tx.data[1] = cases[i].mode;
       options = 1 | (cases[i].height << 8) | (cases[i].trace << 16);
-      memcpy(bank.map, &c, sizeof c);
+      size_t bytes = pack_world(bank.map, c.a, 3);
+      if (cases[i].mode == 6 || cases[i].mode == 7) {
+        bank.map[META_WORDS + 21] = 48;
+        memset((uint8_t *)bank.map + bytes, 0, 8);
+        bytes += 8;
+      }
+      memcpy((uint8_t *)bank.map + bytes, &c.tx, sizeof(Tx));
+      rounds = 2 * cases[i].height + 2;
       begin();
-      dispatch(scratch, pipe, 300, 1, cases[i].budget);
+      dispatch(scratch, pipe, bytes / 4, 1, cases[i].budget);
       VK(vkEndCommandBuffer(cmd));
       submit();
-      Case got;
-      memcpy(&got, bank.map, sizeof got);
+      Case got = {0};
+      unpack_world(got.a, bank.map, 3, bytes);
+      memcpy(&got.tx, (uint8_t *)bank.map + bytes, sizeof(Tx));
       c.a[2].lamports -= 5000;
-      if (!cases[i].code) {
+      if (cases[i].mode == 6) {
+        c.a[1].len = 48;
+        c.a[1].data[47] = 77;
+      }
+      if (!cases[i].code && cases[i].mode == 0) {
         c.a[1].data[0] = cases[i].depth;
         c.a[1].data[1] = digest[0];
         memcpy(c.a[1].data + 2, digest, 32);
@@ -79,7 +96,7 @@ static void test_cpi(Buffer cache, VkPipeline pipe) {
       }
     }
     printf("v%u recursive signed CPI / depth 5,9,16 / trace / privilege / "
-           "rollback / budget PASS\n",
+           "rollback / budget / hashes / realloc / memory PASS\n",
            v);
   }
   free(tmp);

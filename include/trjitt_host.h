@@ -314,6 +314,42 @@ int64_t trjitt_host_exec_semantics(const TrjittHostProgram *prog, TrjittNativeCt
 struct LeanSvmCompiledProgram;
 int64_t trjitt_host_exec_program(const struct LeanSvmCompiledProgram *prog, TrjittNativeCtx *ctx);
 
+/* Per-slot partial evaluation. Filled by `trjitt_host_specialize_for_slot`. */
+typedef struct TrjittSlotSpecInfo {
+    uint32_t certified;      /* 1: residual certified; 0: `*out` is the unspecialized program */
+    uint32_t prefix_steps;   /* template steps (compute units) evaluated ahead of time */
+    uint32_t kept_slots;     /* instruction slots reachable after the prefix */
+    uint32_t path_slots;     /* instruction slots executed by the prefix */
+    uint32_t total_slots;    /* instruction slots of the program */
+} TrjittSlotSpecInfo;
+
+/* Compile `code` specialized for one slot environment.
+ *
+ * `template_ctx` is a context prepared exactly as for `trjitt_host_exec` on a representative
+ * call: `regs`, the rodata, stack, heap and input buffers and `rodata_vaddr`
+ * (`ext_regions_count` must be 0). `unknown_input_mask` has `template_ctx->input_len` bytes;
+ * a non-zero byte marks an input byte that varies per call. Everything else in the template is
+ * frozen for the slot.
+ *
+ * The returned program may be executed only on a context whose registers, stack, heap, rodata
+ * and unmasked input bytes equal the template's, with the same region lengths and write
+ * permissions and no external regions. `cu` is free. On such a context it produces the same
+ * exit code, halt pc, remaining compute units, memory and `r0` as the unspecialized program
+ * (`Trjitt.Ir.SlotSpecialize.specializeProg_sound`), provided the program never transfers
+ * control back to `entry_pc`. Indirect calls leave the specialized code and are executed from
+ * the original instructions.
+ *
+ * `max_prefix_steps` bounds the ahead-of-time evaluation (0 selects 4096). Returns 0 and the
+ * program in `*out`, or the status of `trjitt_host_compile_with_config`. */
+int64_t trjitt_host_specialize_for_slot(const uint8_t *code, uint64_t code_len,
+                                        uint64_t entry_pc, uint32_t sbpf_ver,
+                                        const TrjittHostConfig *cfg,
+                                        const TrjittNativeCtx *template_ctx,
+                                        const uint8_t *unknown_input_mask,
+                                        uint32_t max_prefix_steps,
+                                        TrjittSlotSpecInfo *info,
+                                        TrjittHostProgram **out);
+
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);
 

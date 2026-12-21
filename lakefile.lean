@@ -33,6 +33,9 @@ lean_exe «trjitt-check-env» where
 lean_exe «trjitt-emit-direct-rdna2» where
   root := `Trjitt.Gpu.EmitDirectRdna2
 
+lean_exe «trjitt-slot-spec» where
+  root := `Trjitt.SlotSpecMain
+
 target trjitt_ffi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_ffi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"

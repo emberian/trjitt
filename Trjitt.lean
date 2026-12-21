@@ -130,6 +130,11 @@ import Trjitt.Gpu.BlockMegakernel
 import Trjitt.Gpu.Rdna2.Cert
 import Trjitt.Gpu.Rdna2.CertSound
 import Trjitt.Gpu.Rdna2.Decode
+import Trjitt.Ir.SlotSpecMem
+import Trjitt.Ir.SlotSpecPrefix
+import Trjitt.Ir.SlotSpecCert
+import Trjitt.Ir.SlotSpecialize
+import Trjitt.SlotSpecBench
 import Trjitt.Gpu.Rdna2.Encode
 import Trjitt.Gpu.Rdna2.Limbs
 import Trjitt.Gpu.Rdna2.Normalize

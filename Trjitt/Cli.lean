@@ -1,5 +1,6 @@
 import Trjitt
 import Trjitt.MainnetBench
+import Trjitt.SlotSpecBench
 import Trjitt.TestIsaSemantics
 import Trjitt.Backend.FastFinalize
 
@@ -463,6 +464,10 @@ def main (args : List String) : IO Unit := do
     let code ← Trjitt.MainnetBench.runBenchMainnetWith Trjitt.Ir.FusedPipeline.optimizePackedQuick cliOptPass rest
     if code != 0 then
       throw <| IO.userError s!"bench-mainnet: {code} failure class(es); see report above"
+  | "slot-spec" :: rest =>
+    let code ← Trjitt.SlotSpecBench.main rest
+    if code != 0 then
+      throw <| IO.userError s!"slot-spec: {code} failure(s); see report above"
   | "test-semantics" :: _ =>
     let ok ← Trjitt.TestIsaSemantics.runIsaSemanticsSuite
     if !ok then

@@ -114,10 +114,10 @@ private theorem scanProgFlagsFastLoop_eq (p : PackedIrProg) :
 
 #trjitt_verify_axioms scanProgFlags_eq_fast
 
-private def decoded (p : PackedIrProg) (pc : Nat) :=
+def decoded (p : PackedIrProg) (pc : Nat) :=
   decodeAtWithMode p.version p.rawText pc p.version.staticSyscalls
 
-private def agrees (p : PackedIrProg) (pc : Nat) : Bool :=
+def agrees (p : PackedIrProg) (pc : Nat) : Bool :=
   if p.getSlot pc == .empty then true
   else match decoded p pc with
     | .ok i => decide (p.getSlot pc = IrOpView.ofInsn i)
@@ -134,7 +134,7 @@ private def agrees (p : PackedIrProg) (pc : Nat) : Bool :=
 /-- Check the packed source before changing any landing policy. Keep native
     rejoin points at calls, continuations, loop headers and long jumps.
     Retaining call sites also keeps the block-local call flag scan complete. -/
-private def scan (p : PackedIrProg) : Nat → Nat → BitSet → Option BitSet
+def scan (p : PackedIrProg) : Nat → Nat → BitSet → Option BitSet
   | 0, _, bs => some bs
   | n+1, pc, bs =>
     if agrees p pc then
@@ -808,7 +808,7 @@ end FastScan
 
 #trjitt_verify_axioms scan_eq_fast
 
-private theorem scan_ok (p : PackedIrProg) (out : BitSet) :
+theorem scan_ok (p : PackedIrProg) (out : BitSet) :
     ∀ n pc bs, scan p n pc bs = some out →
       ∀ i, pc ≤ i → i < pc + n → agrees p i = true := by
   intro n
@@ -851,7 +851,8 @@ private theorem raw_slot (p : PackedIrProg) (sys : SyscallHandler) (bs : BitSet)
   · exact ⟨true, s, rfl, rfl⟩
   · exact ⟨false, {s with coldMidBlock := false}, rfl, rfl⟩
 
-private theorem run_eq (p : PackedIrProg) (sys : SyscallHandler) (bs : BitSet)
+/-- Any landing set is sound for a program whose packed slots all agree with their raw decode. -/
+theorem run_eq (p : PackedIrProg) (sys : SyscallHandler) (bs : BitSet)
     (h : ∀ i < p.numSlots, agrees p i = true) (fuel : Nat) (vm : VmState) :
     OutcomeObsEq (packedSemantics.runFuel { p with leaders := bs } sys fuel vm)
       (packedSemantics.runFuel p sys fuel vm) := by

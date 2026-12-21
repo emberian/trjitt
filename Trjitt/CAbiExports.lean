@@ -20,6 +20,7 @@ import Trjitt.Backend.X64Emit
 import Trjitt.Backend.FastFinalize
 import Trjitt.Backend.X64Lazy
 import Trjitt.Backend.ArenaFinalize
+import Trjitt.Ir.SlotSpecialize
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)
@@ -1133,6 +1134,68 @@ theorem compileElfCAbi_ok_preserves_semantics
   compileElfCAbiPreset_ok_preserves_semantics .full elf arch hslots hOk
 
 #trjitt_verify_axioms OptPreset.numSlots_eq
+/-! ## Per-slot partial evaluation (`trjitt_host_specialize_for_slot`) -/
+
+/-- Template state of a slot environment from host buffers. `regs` holds 11 little-endian
+    words; bits 0, 1, 2 of `writable` are the stack, heap and input permissions. -/
+def slotTemplate (startPc : Nat) (regs rodata stack heap input : ByteArray)
+    (rodataVaddr : UInt64) (writable : UInt8) : VmState :=
+  { regs := (Array.range 11).map (fun i => readU64LE regs (8 * i))
+    pc := startPc
+    cu := 0x3FFFFFFFFFFFFFFF
+    frames := #[]
+    mem := {
+      rodata := { vaddr := rodataVaddr, data := rodata, writable := false }
+      stack  := { vaddr := 0x200000000, data := stack, writable := writable &&& 1 != 0 }
+      heap   := { vaddr := 0x300000000, data := heap, writable := writable &&& 2 != 0 }
+      input  := { vaddr := 0x400000000, data := input, writable := writable &&& 4 != 0 } } }
+
+private def countKept (bs : BitSet) : Nat → Nat → Nat
+  | 0, acc => acc
+  | n + 1, acc => countKept bs n (if bs.test n then acc + 1 else acc)
+
+/-- Verify and lift `code`, specialize it for the slot environment, run the full verified
+    pipeline on the residual and emit native code.
+    Result: `(#[certified, prefixSteps, keptSlots, pathSlots, numSlots], (status, code))`.
+    `mask` marks the per-call input bytes (non-zero = unknown) and must be as long as `input`. -/
+@[export trjitt_cabi_specialize_for_slot]
+def specializeForSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (regs rodata stack heap input mask : ByteArray) (rodataVaddr : UInt64) (writable : UInt8)
+    (maxSteps : UInt32) : Array UInt64 × (UInt64 × ByteArray) :=
+  let fail := fun (rc : Int64) => ((#[] : Array UInt64), (rc.toUInt64, ByteArray.empty))
+  match Version.ofFlags sbpfVer with
+  | none => fail (-2)
+  | some ver =>
+    if mask.size != input.size || regs.size != 88 then fail (-1)
+    else
+      let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+      match FastFrontend.verifyAndLiftPacked ver cfg code startPc.toNat with
+      | .error e => fail (verifyErrorToCode e)
+      | .ok ir0 =>
+        let env : Trjitt.Ir.SlotSpecialize.SlotEnv := {
+          template := slotTemplate startPc.toNat regs rodata stack heap input rodataVaddr writable
+          marks := { regs := zeroByteArray 16, stack := zeroByteArray stack.size,
+                     heap := zeroByteArray heap.size, input := mask }
+          maxSteps := maxSteps.toNat }
+        -- Reduce the landing set first, on the unmodified program where that pass applies:
+        -- the residual no longer agrees with its raw text, so the pass would skip it later
+        -- and the optimizer would treat every block start as an indirect landing.
+        let ir1 := DirectEntries.specialize.run ir0
+        let res := Trjitt.Ir.SlotSpecialize.specialize env ir1
+        -- Native code needs the standard landing set: use the residual only when it keeps no
+        -- indirect call, otherwise compile the unspecialized program.
+        let res := if res.callxFree then res else { res with prog := ir1, certified := false }
+        let irOpt := OptPreset.full.pass.run res.prog
+        let bytes := compilePackedForArchWithPreset .full arch irOpt
+          (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
+        let info : Array UInt64 := #[
+          (if res.certified then 1 else 0), res.steps.toUInt64,
+          (countKept res.keep ir0.numSlots 0).toUInt64, (countKept res.path ir0.numSlots 0).toUInt64,
+          ir0.numSlots.toUInt64]
+        if bytes.isEmpty then (info, (((-7 : Int64)).toUInt64, ByteArray.empty))
+        else (info, (0, bytes))
+
 #trjitt_verify_axioms quick_x64_eq_fast
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_ok_preserves_sbpf
 #trjitt_verify_axioms verifyAndCompilePackedQuick_ok_preserves_sbpf

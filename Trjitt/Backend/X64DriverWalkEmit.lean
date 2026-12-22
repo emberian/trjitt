@@ -477,11 +477,13 @@ instance Patched.patchRel8At {b₀ : CodeBuf} {x y : ByteArray} (X : CodeBuf) (t
   unfold Trjitt.Backend.X64EmitOps.patchRel8At
   exact Patched.set X 1 _
 
-/-- The fast path in front of a load lookup helper: every forward displacement is patched once
+set_option maxRecDepth 4096 in
+/-- The fast path in front of a lookup helper: every forward displacement is patched once
     its landing is known. -/
-instance grew_emitX64ExtLoadFast {b₀ : CodeBuf} (b : CodeBuf) (ctxOff : Int32) [Grew b₀ b] :
-    Grew b₀ (emitX64ExtLoadFast b ctxOff) := by
-  unfold emitX64ExtLoadFast; dsimp only; infer_instance
+instance grew_emitX64ExtFast {b₀ : CodeBuf} (wr : Bool) (b : CodeBuf) (ctxOff : Int32) [Grew b₀ b] :
+    Grew b₀ (emitX64ExtFast wr b ctxOff) := by
+  unfold emitX64ExtFast
+  cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
 
 set_option maxRecDepth 4096 in
 /-- The window resolver over the external region table. -/
@@ -700,7 +702,7 @@ instance grew_emptyWithCapacity (a b c : Nat) :
      CodeBufFixupsWf.emptyWithCapacity a b c⟩
   relax := fun _ _ => relaxWf_emptyWithCapacity a b c
 
-#trjitt_verify_axioms grew_emitX64ExtLoadFast
+#trjitt_verify_axioms grew_emitX64ExtFast
 #trjitt_verify_axioms grew_emitX64ResolveWindowExtHelper
 #trjitt_verify_axioms grew_emitX64TranslateHelper
 #trjitt_verify_axioms grew_emptyWithCapacity

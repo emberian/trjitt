@@ -1,6 +1,6 @@
 # Five DeFi venues from mainnet slot 482,653,434
 
-Across the five venues trjitt quick replays 2,407 recorded invocations in **40.59 ms**, **2.02×** the throughput of the Agave x86-64 JIT (82.09 ms) and 2.42× Firedancer's interpreter (98.21 ms). Every pass of every engine reproduced exit kind, r0, remaining compute units and all writable memory of every invocation. The baskets hold 269 transactions and **83.07%** of the slot's VM compute units.
+Across the five venues trjitt quick replays 2,407 recorded invocations in **39.30 ms**, **2.03×** the throughput of the Agave x86-64 JIT (79.70 ms) and 2.47× Firedancer's interpreter (97.11 ms). Every pass of every engine reproduced exit kind, r0, remaining compute units and all writable memory of every invocation. The baskets hold 269 transactions and **83.07%** of the slot's VM compute units.
 
 Profiling the largest venue led to one general change in the x86-64 backend: a fast path in front of the out-of-line account-region lookup. Quick and full now retire **15% fewer instructions on every venue**. Time moved far less, 2% to 6% depending on the control, because the removed instructions were cheap. The profile after the change puts emitted code at the same cycle count as the path-specialized LLVM build on the Prop AMM. [What the profile showed](#what-the-profile-showed) has the measurements and what is left.
 
@@ -24,31 +24,33 @@ A venue here is whatever one slot contained. The Pump.fun, Meteora and CLMM rows
 
 ## Execution on one core
 
-One isolated Zen 5 core at 4.000 GHz (AMD Ryzen AI 9 HX PRO 370, Linux 7.0). Other cores of the machine were busy throughout, with one-minute load between 23 and 37, so compare rows within a table and read differences of a few percent across tables as noise. One process per venue ran a first pass with each engine and then 24 warm passes in rotating order. Counters are user-mode medians per pass.
+One isolated Zen 5 core at 4.000 GHz (AMD Ryzen AI 9 HX PRO 370, Linux 7.0). Other cores of the machine were busy throughout, with one-minute load between 23 and 89 over the runs on this page, so compare rows within a table and read differences of a few percent across tables as noise. One process per venue ran a first pass with each engine and then 24 warm passes in rotating order. Counters are user-mode medians per pass.
 
 | Engine | Five venues, ms | ns/CU | Instructions | Cycles | Branch misses | vs Agave JIT |
 |---|---:|---:|---:|---:|---:|---:|
-| trjitt full | 41.036 | 1.912 | 191,403,422 | 161,773,938 | 110,953 | 2.00× |
-| trjitt quick | 40.591 | 1.891 | 193,739,985 | 160,223,864 | 112,849 | 2.02× |
-| trjitt tiered | 40.970 | 1.909 | 191,581,638 | 162,142,974 | 110,582 | 2.00× |
-| trjitt compact | 50.123 | 2.336 | 329,557,568 | 197,543,132 | 137,742 | 1.64× |
-| trjitt on the fly | 53.582 | 2.497 | 334,913,779 | 211,967,128 | 166,890 | 1.53× |
-| Agave x86-64 JIT | 82.087 | 3.825 | 785,434,008 | 325,134,604 | 716,547 | 1.00× |
-| Firedancer C | 98.207 | 4.576 | 584,829,479 | 388,899,609 | 4,688,195 | 0.84× |
+| trjitt full | 39.318 | 1.832 | 191,446,317 | 157,642,982 | 107,824 | 2.03× |
+| trjitt quick | 39.299 | 1.831 | 193,653,690 | 157,695,849 | 107,862 | 2.03× |
+| trjitt tiered | 38.971 | 1.816 | 191,624,279 | 156,364,715 | 104,076 | 2.05× |
+| trjitt compact | 44.221 | 2.061 | 256,300,242 | 177,303,640 | 135,971 | 1.80× |
+| trjitt on the fly | 49.003 | 2.283 | 261,656,454 | 196,494,041 | 160,344 | 1.63× |
+| Agave x86-64 JIT | 79.698 | 3.714 | 783,287,843 | 318,999,682 | 728,733 | 1.00× |
+| Firedancer C | 97.112 | 4.525 | 585,254,246 | 388,866,478 | 4,671,847 | 0.82× |
+| LLVM, profiled | 38.050 | 1.773 | 184,720,891 | 152,748,373 | 123,825 | 2.09× |
 
 Per venue, warm median in ms and throughput against the Agave JIT in the same process:
 
 | Engine | Pump.fun | PumpSwap | Prop AMM | Meteora | CLMM |
 |---|---:|---:|---:|---:|---:|
-| trjitt full | 0.502 (2.68×) | 4.011 (2.82×) | 33.498 (1.85×) | 0.953 (2.29×) | 2.072 (2.47×) |
-| trjitt quick | 0.493 (2.73×) | 3.957 (2.86×) | 33.142 (1.87×) | 0.945 (2.30×) | 2.054 (2.49×) |
-| trjitt tiered | 0.510 (2.64×) | 3.964 (2.85×) | 33.485 (1.86×) | 0.943 (2.31×) | 2.068 (2.48×) |
-| trjitt compact | 0.572 (2.35×) | 5.143 (2.20×) | 40.999 (1.52×) | 1.043 (2.09×) | 2.366 (2.16×) |
-| trjitt on the fly | 0.777 (1.73×) | 6.186 (1.83×) | 41.824 (1.49×) | 1.493 (1.46×) | 3.303 (1.55×) |
-| Agave x86-64 JIT | 1.345 | 11.309 | 62.133 | 2.177 | 5.122 |
-| Firedancer C | 1.133 (1.19×) | 11.388 (0.99×) | 78.589 (0.79×) | 2.418 (0.90×) | 4.679 (1.09×) |
+| trjitt full | 0.476 (2.74×) | 3.787 (2.93×) | 32.095 (1.87×) | 0.940 (2.27×) | 2.019 (2.48×) |
+| trjitt quick | 0.470 (2.78×) | 3.811 (2.91×) | 32.075 (1.88×) | 0.940 (2.27×) | 2.003 (2.50×) |
+| trjitt tiered | 0.465 (2.81×) | 3.778 (2.93×) | 31.794 (1.89×) | 0.955 (2.23×) | 1.979 (2.53×) |
+| trjitt compact | 0.528 (2.47×) | 4.570 (2.43×) | 35.911 (1.68×) | 0.992 (2.15×) | 2.219 (2.25×) |
+| trjitt on the fly | 0.704 (1.85×) | 5.527 (2.01×) | 38.240 (1.57×) | 1.415 (1.51×) | 3.118 (1.60×) |
+| Agave x86-64 JIT | 1.305 | 11.083 | 60.178 | 2.132 | 4.999 |
+| Firedancer C | 1.113 (1.17×) | 11.278 (0.98×) | 77.657 (0.77×) | 2.434 (0.88×) | 4.630 (1.08×) |
+| LLVM, profiled | 0.519 (2.51×) | 3.771 (2.94×) | 30.793 (1.95×) | 0.939 (2.27×) | 2.027 (2.47×) |
 
-Mean time per invocation under quick is 13.3 µs for Pump.fun, 7.0 µs for PumpSwap, 21.7 µs for the Prop AMM, 6.7 µs for Meteora and 15.3 µs for the CLMMs. [execution.csv](mainnet-defi-5venue/execution.csv) has instructions, cycles, branches, branch misses and DRAM fills for every venue and engine.
+Mean time per invocation under quick is 12.7 µs for Pump.fun, 6.7 µs for PumpSwap, 21.0 µs for the Prop AMM, 6.7 µs for Meteora and 15.0 µs for the CLMMs. [execution.csv](mainnet-defi-5venue/execution.csv) has instructions, cycles, branches, branch misses and DRAM fills for every venue and engine.
 
 The Prop AMM is where trjitt's lead over the Agave JIT is smallest. Half of that venue's cycles are spent outside any VM, in the host applying the recorded effect of 119,791 memory syscalls, and that half is the same for every engine.
 
@@ -83,7 +85,7 @@ The slot's [comparison with an LLVM build specialized to the paths taken](mainne
 * The remembered index lives in `exit_code`, which emitted code clears before every host call, reads only directly after one returns and writes on every halt. Whatever is found there is a hint: an index past the table or pointing at the wrong entry fails the range test and the search runs.
 * Region entries are sorted, pairwise disjoint and disjoint from the flat regions, which is the contract the backend proofs already state for the host (`GuestMapped.ext_sorted`, `ext_flat_disj`). Under it an access inside one entry is in no other region, so the helper would return the same pointer.
 
-Neither lookup helper changed by a byte, for loads or stores, and no frame or context layout moved. The store path, the compact and on-the-fly generators and ARM64 do not have the prefix.
+Neither lookup helper changed by a byte, for loads or stores, and no frame or context layout moved. The next section extends the prefix to stores, compact, on the fly and ARM64.
 
 [tests/ext_load_fast.c](../tests/ext_load_fast.c) checks loads through a region table against a model: 4,000 random scripts, 109,199 loads at entry edges, across entry ends, in gaps, below and above the table and wrapping past 2⁶⁴, with 21,859 swaps of the whole table mid-run so that the remembered index goes stale. Full, quick, compact and on the fly agree with the model and with each other on exit code, r0, compute units and fault fields. It passes on the library before the change as well, as it should.
 
@@ -107,6 +109,38 @@ Time is a weaker result. The search the prefix skips was straight-line code over
 * Against the LLVM build in the same process: quick took 1.13× its time on the Prop AMM before (two runs: 1.129, 1.139) and 1.065× after (1.063, 1.068); on the whole slot 1.116× before and 1.052× after.
 
 A cycle profile after the change gives emitted code 49.5% of the Prop AMM's cycles and the LLVM build's generated code 52.3% of its own. Taken with the run totals that is about 58 million cycles per pass for each. The remainder of the difference is at the host boundary: the C entry (1.5% of cycles), the benchmark's callback shim (1.0%) and its argument marshalling for 119,791 syscalls per pass (7.8% against the LLVM build's 5.3% for the same events). That boundary is where the next gain on this venue is, and part of it belongs to the benchmark harness and not to trjitt.
+
+### Stores, compact, on the fly and ARM64
+
+The prefix (now `emitX64ExtFast`) also stands in front of both store lookups and in the compact and on-the-fly runtimes; `emitArm64ExtFast` is the ARM64 version. A store takes it only when the entry is writable and not pending copy-on-write, `(flags & 3) == 1`, which is the helper's own test. Five venues, three before-and-after pairs, every pass checked against the recording. Instruction counts are from the last pair, built from the revision this landed on; its predecessors agree to 0.2%.
+
+| Engine | Instructions before | after | change | Warm ms before | after |
+|---|---:|---:|---:|---:|---:|
+| trjitt full | 191,879 K | 191,446 K | −0.2% | 40.71, 39.65, 40.41 | 39.35, 38.20, 39.56 |
+| trjitt quick | 194,215 K | 193,654 K | −0.3% | 40.52, 39.40, 40.41 | 39.33, 38.04, 39.63 |
+| trjitt compact | 329,985 K | 256,271 K | −22.3% | 47.04, 47.29, 48.65 | 43.40, 42.61, 45.71 |
+| trjitt on the fly | 335,341 K | 261,628 K | −22.0% | 51.24, 50.47, 52.81 | 46.30, 46.03, 49.62 |
+| Agave JIT (control) | 785,499 K | 782,545 K | −0.4% | 80.24, 80.85, 79.52 | 79.34, 78.77, 79.54 |
+
+Compact and on the fly retire 32% and 35% more instructions than quick, down from 70% and 73%, and run 6% to 10% faster. **Eager stores gain nothing measurable on these venues**: the instruction count of full and quick moves less than the control's, and so, within a percent or two, does their time. ARM64 has no venue timing; its prefix was tested, not benchmarked.
+
+[tests/ext_load_fast.c](../tests/ext_load_fast.c) now covers stores, shared window checks, copy-on-write, growth and table swaps against an interpreter: 16,000 scripts on x86-64 across four generators, and 12,000 on Apple silicon with full and quick images from the same emitter.
+
+### Memory syscalls on direct-mapped accounts
+
+`trjitt_host_enable_region_mem` (`ffi/region_mem.h`) puts a library callback in front of the host's. It executes `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` when each slice lies in one region it may use and the budget covers `max(10, len / 250)`; faults, slices across entries, pending copy-on-write and every other syscall reach the host unchanged. No emitted code changes. A 32-byte copy between two accounts of an 18-entry table takes 26 ns including the call out of guest code and back.
+
+With `BLOCK_MEM=library` the replay lets the library execute these calls instead of applying their recorded effects. All 2,960 invocations of the slot still reproduce exactly on full, quick, compact and on the fly.
+
+| Engine | Recorded effects, ms | Executed, ms | Instructions | Cycles |
+|---|---:|---:|---:|---:|
+| trjitt full | 39.318 | 25.534 | 159,442,344 (-16.7%) | 102,069,652 (-35.3%) |
+| trjitt quick | 39.299 | 25.745 | 161,649,712 (-16.5%) | 103,102,505 (-34.6%) |
+| trjitt tiered | 38.971 | 25.474 | 159,620,274 (-16.7%) | 102,116,095 (-34.7%) |
+| trjitt compact | 44.221 | 31.395 | 224,296,262 (-12.5%) | 125,821,193 (-29.0%) |
+| trjitt on the fly | 49.003 | 34.254 | 229,652,477 (-12.2%) | 137,128,655 (-30.2%) |
+
+**This is not a speedup over the Agave row.** In the ordinary tables every engine pays the harness for matching and applying 119,791 recorded memory calls on the Prop AMM; here trjitt's rows do the copies themselves and skip that work, and no other engine was given the same treatment. It says what the recorded-effects tables overstate for trjitt, and that the calls themselves are cheap.
 
 ## Simulation throughput
 
@@ -145,7 +179,7 @@ A PumpSwap transaction derives eleven addresses, mostly associated token account
 * **Pump.fun has no simulation fixture.** The capture tool takes transactions that succeed, whose top-level instructions are sBPF programs, two-account System transfers or ComputeBudget, with at most 40 accounts per instruction. Of the 36 venue transactions it rejects, 12 carry another System instruction at top level, 7 failed on chain, 6 pass more than 40 accounts, 4 have a System transfer to an account no program reads and one has instruction data too long for its packet. All 6 Pump.fun transactions are among them. [fixtures.csv](mainnet-defi-5venue/fixtures.csv) lists each one. The execution tables above do cover those transactions.
 * **The GPU megakernel was not run** on these baskets.
 * **One slot.** A 27-slot capture of the same day exists in a different record format; the baskets here come from slot 482,653,434 alone.
-* **The load prefix is x86-64, eager generators only.** Compact and on the fly retire 70% more instructions than quick on these venues and would gain from it; their runtime layout is covered by proofs that this change left alone.
+* **ARM64 was not timed** on these baskets.
 * **Timing was taken on a shared machine.** Instruction counts are exact; times carry the noise described above.
 
 ## Reproduce
@@ -168,4 +202,4 @@ SIM_VENUES=$PWD/sim_venues LITESVM_VENUES=/path/to/litesvm-venues RUN_WRAPPER="t
   bash scripts/defi-5venue-bench/sim.sh fixtures "$OUT/records" sim-results
 ```
 
-`litesvm_venues.rs` builds as the single binary of a crate with the dependencies of the LiteSVM bench in [provider-simulation-engine.md](provider-simulation-engine.md). `run.sh` takes `ENGINES` (add `Llvm` with `BLOCK_LLVM` set for the profiled build) and `TRJITT_LIBDIR` to compare two libraries; `report.py results baseline` prints the change between two runs.
+`litesvm_venues.rs` builds as the single binary of a crate with the dependencies of the LiteSVM bench in [provider-simulation-engine.md](provider-simulation-engine.md). `run.sh` takes `ENGINES` (add `Llvm` with `BLOCK_LLVM` set for the profiled build, and `RUN_TIMEOUT=100s` for the longer Prop AMM run), `BLOCK_MEM=library` and `TRJITT_LIBDIR` to compare two libraries; `report.py results baseline` prints the change between two runs.

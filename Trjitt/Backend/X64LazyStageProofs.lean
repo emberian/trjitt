@@ -222,9 +222,11 @@ def rtSteps : List (UInt32 × (EmitState → EmitState)) :=
    (rtT.refreshWinTables, fun st => st.withCb fun b =>
       emitRet (emitX64InitRegionTables ir.version ir.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi)),
    (rtT.translateLoad, fun st => st.withCb fun b =>
-      emitX64TranslateHelper ir.version ir.cfg false b none),
+      emitX64TranslateHelper ir.version ir.cfg false (emitX64ExtFast false b (frameOffCtx + 16))
+        none),
    (rtT.translateStore, fun st => st.withCb fun b =>
-      emitX64TranslateHelper ir.version ir.cfg true b (some rtT.refreshWinTables)),
+      emitX64TranslateHelper ir.version ir.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
+        (some rtT.refreshWinTables)),
    (rtT.syscallTramp, fun st => st.withCb fun b => emitX64SyscallTramp b rtT),
    (probeId 0 false .b1, fun st => emitSingleton st false MemWidth.b1.bytes.toUInt32),
    (probeId 0 false .b2, fun st => emitSingleton st false MemWidth.b2.bytes.toUInt32),
@@ -234,8 +236,12 @@ def rtSteps : List (UInt32 × (EmitState → EmitState)) :=
    (probeId 0 true .b2, fun st => emitSingleton st true MemWidth.b2.bytes.toUInt32),
    (probeId 0 true .b4, fun st => emitSingleton st true MemWidth.b4.bytes.toUInt32),
    (probeId 0 true .b8, fun st => emitSingleton st true MemWidth.b8.bytes.toUInt32),
-   (rtT.coldOocStepShared, fun st => st.withCb (X64ColdStepper.emitX64ResolveWindowExtHelper false)),
-   (rtT.coldDeoptStepShared, fun st => st.withCb (X64ColdStepper.emitX64ResolveWindowExtHelper true)),
+   (rtT.coldOocStepShared, fun st => st.withCb fun b =>
+      X64ColdStepper.emitX64ResolveWindowExtHelper false
+        (emitX64ExtFast false b (frameOffCtx + 24))),
+   (rtT.coldDeoptStepShared, fun st => st.withCb fun b =>
+      X64ColdStepper.emitX64ResolveWindowExtHelper true
+        (emitX64ExtFast true b (frameOffCtx + 24))),
    (runProbe 0 1, fun st => emitRunProbe st 1),
    (runProbe 0 2, fun st => emitRunProbe st 2),
    (runProbe 0 3, fun st => emitRunProbe st 3),
@@ -429,8 +435,8 @@ theorem rtSteps_ok (hp : PatchingHelpersAppend) :
     ⟨by decide, stageBody_callThunk _ _ _, fun st => appends_callThunk _ _ _ _⟩,
     ⟨by decide, .code (by apc)⟩, ⟨by decide, .code (by apc)⟩, ⟨by decide, .code (by apc)⟩,
     ⟨by decide, .code (by apc)⟩, ⟨by decide, .code (by apc)⟩,
-    ⟨by decide, .code fun b => hp.translate _ _ _ b _⟩,
-    ⟨by decide, .code fun b => hp.translate _ _ _ b _⟩,
+    ⟨by decide, .code fun b => (hp.extFast _ b _).trans (hp.translate _ _ _ _ _)⟩,
+    ⟨by decide, .code fun b => (hp.extFast _ b _).trans (hp.translate _ _ _ _ _)⟩,
     ⟨by decide, .code fun b => hp.syscallTramp b _⟩,
     ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
     ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
@@ -440,7 +446,8 @@ theorem rtSteps_ok (hp : PatchingHelpersAppend) :
     ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
     ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
     ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
-    ⟨by decide, .code fun b => hp.resolveExt _ b⟩, ⟨by decide, .code fun b => hp.resolveExt _ b⟩,
+    ⟨by decide, .code fun b => (hp.extFast _ b _).trans (hp.resolveExt _ _)⟩,
+    ⟨by decide, .code fun b => (hp.extFast _ b _).trans (hp.resolveExt _ _)⟩,
     ⟨by decide, stageBody_emitRunProbe _, fun st => appends_emitRunProbe _ _⟩,
     ⟨by decide, stageBody_emitRunProbe _, fun st => appends_emitRunProbe _ _⟩,
     ⟨by decide, stageBody_emitRunProbe _, fun st => appends_emitRunProbe _ _⟩,

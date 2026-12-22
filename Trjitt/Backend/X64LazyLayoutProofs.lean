@@ -659,9 +659,10 @@ def rtMemHelpers : EmitState :=
   let st := ((rtExits ir owner callback table).markTargetHere rtT.refreshWinTables).withCb fun b =>
     emitRet (emitX64InitRegionTables ir.version ir.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi)
   let st := (st.markTargetHere rtT.translateLoad).withCb fun b =>
-    emitX64TranslateHelper ir.version ir.cfg false b none
+    emitX64TranslateHelper ir.version ir.cfg false (emitX64ExtFast false b (frameOffCtx + 16)) none
   let st := (st.markTargetHere rtT.translateStore).withCb fun b =>
-    emitX64TranslateHelper ir.version ir.cfg true b (some rtT.refreshWinTables)
+    emitX64TranslateHelper ir.version ir.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
+      (some rtT.refreshWinTables)
   (st.markTargetHere rtT.syscallTramp).withCb fun b => emitX64SyscallTramp b rtT
 
 /-- One exact single-access probe. -/
@@ -679,10 +680,10 @@ def rtProbes : EmitState :=
   let st := rtSingleton st true .b2
   let st := rtSingleton st true .b4
   let st := rtSingleton st true .b8
-  let st := (st.markTargetHere rtT.coldOocStepShared).withCb
-    (X64ColdStepper.emitX64ResolveWindowExtHelper false)
-  let st := (st.markTargetHere rtT.coldDeoptStepShared).withCb
-    (X64ColdStepper.emitX64ResolveWindowExtHelper true)
+  let st := (st.markTargetHere rtT.coldOocStepShared).withCb fun b =>
+    X64ColdStepper.emitX64ResolveWindowExtHelper false (emitX64ExtFast false b (frameOffCtx + 24))
+  let st := (st.markTargetHere rtT.coldDeoptStepShared).withCb fun b =>
+    X64ColdStepper.emitX64ResolveWindowExtHelper true (emitX64ExtFast true b (frameOffCtx + 24))
   let st := emitRunProbe (st.markTargetHere (runProbe 0 1)) 1
   let st := emitRunProbe (st.markTargetHere (runProbe 0 2)) 2
   emitRunProbe (st.markTargetHere (runProbe 0 3)) 3
@@ -768,8 +769,10 @@ theorem appends_rtMemHelpers (hp : PatchingHelpersAppend) :
   unfold rtMemHelpers
   dsimp only
   refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b => hp.syscallTramp b _))
-  refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b => hp.translate _ _ _ b _))
-  refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b => hp.translate _ _ _ b _))
+  refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b =>
+    (hp.extFast _ b _).trans (hp.translate _ _ _ _ _)))
+  refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b =>
+    (hp.extFast _ b _).trans (hp.translate _ _ _ _ _)))
   exact appends_mark_withCb _ _ _ (by apc)
 
 theorem appends_rtSingleton (st : EmitState) (wr : Bool) (w : MemWidth) :
@@ -785,8 +788,10 @@ theorem appends_rtProbes (hp : PatchingHelpersAppend) :
   refine Appends.trans ?_ (appends_mark (appends_emitRunProbe _ _))
   refine Appends.trans ?_ (appends_mark (appends_emitRunProbe _ _))
   refine Appends.trans ?_ (appends_mark (appends_emitRunProbe _ _))
-  refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b => hp.resolveExt _ b))
-  refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b => hp.resolveExt _ b))
+  refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b =>
+    (hp.extFast _ b _).trans (hp.resolveExt _ _)))
+  refine Appends.trans ?_ (appends_mark_withCb _ _ _ (fun b =>
+    (hp.extFast _ b _).trans (hp.resolveExt _ _)))
   refine Appends.trans ?_ (appends_rtSingleton _ _ _)
   refine Appends.trans ?_ (appends_rtSingleton _ _ _)
   refine Appends.trans ?_ (appends_rtSingleton _ _ _)

@@ -2289,9 +2289,11 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     emitRet b
   let st := st.markTargetHere targets.translateLoad
   let st := st.withCb fun b =>
-    emitX64TranslateHelper ir.version plan.cfg false (emitX64ExtLoadFast b (frameOffCtx + 16)) none
+    emitX64TranslateHelper ir.version plan.cfg false (emitX64ExtFast false b (frameOffCtx + 16)) none
   let st := st.markTargetHere targets.translateStore
-  let st := st.withCb fun b => emitX64TranslateHelper ir.version plan.cfg true b (some targets.refreshWinTables)
+  let st := st.withCb fun b =>
+    emitX64TranslateHelper ir.version plan.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
+      (some targets.refreshWinTables)
   let st :=
     if plan.hasSyscalls then
       let s1 := st.markTargetHere targets.syscallTramp
@@ -2300,12 +2302,12 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
   let st :=
     if st.hasWinExtLoad then
       let s1 := st.markTargetHere targets.winExtLoad
-      s1.withCb fun b => emitX64ResolveWindowExtHelper false (emitX64ExtLoadFast b (frameOffCtx + 24))
+      s1.withCb fun b => emitX64ResolveWindowExtHelper false (emitX64ExtFast false b (frameOffCtx + 24))
     else st
   let st :=
     if st.hasWinExtStore then
       let s1 := st.markTargetHere targets.winExtStore
-      s1.withCb fun b => emitX64ResolveWindowExtHelper true b
+      s1.withCb fun b => emitX64ResolveWindowExtHelper true (emitX64ExtFast true b (frameOffCtx + 24))
     else st
   let hasRuns := !st.coldRawPool.refs.isEmpty
   let st :=

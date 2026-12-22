@@ -4,8 +4,8 @@ import Trjitt.Decompile.Contract
 /-!
 # The self-patching runtime helpers only append
 
-The syscall trampoline, the two translation helpers and the two external-window resolvers fill in
-their own forward branches after emitting them (`ByteArray.set!`, `patchI32LE`). Every patch lands
+The syscall trampoline, the region fast path, the two translation helpers and the two
+external-window resolvers fill in their own forward branches after emitting them (`ByteArray.set!`, `patchI32LE`). Every patch lands
 inside the code the helper itself emitted, so seen from the buffer it started with each of them
 only appends: `patchingHelpersAppend`.
 -/
@@ -179,15 +179,20 @@ theorem appends_resolveExt (wr : Bool) (b : CodeBuf) :
   unfold X64ColdStepper.emitX64ResolveWindowExtHelper
   emit_walk
 
+theorem appends_extFast (wr : Bool) (b : CodeBuf) (ctxOff : Int32) :
+    Appends AnyId b (emitX64ExtFast wr b ctxOff) := by
+  unfold emitX64ExtFast
+  emit_walk
+
 theorem appends_translate (ver : Version) (cfg : AgaveConfig) (wr : Bool) (b : CodeBuf)
     (r? : Option UInt32) : Appends AnyId b (emitX64TranslateHelper ver cfg wr b r?) := by
   unfold emitX64TranslateHelper
   emit_walk
 
-/-- **The three self-patching helpers only append**, so nothing about the runtime image is left to
+/-- **The four self-patching helpers only append**, so nothing about the runtime image is left to
     assume. -/
 theorem patchingHelpersAppend : PatchingHelpersAppend :=
-  ⟨appends_syscallTramp, appends_translate, appends_resolveExt⟩
+  ⟨appends_syscallTramp, appends_translate, appends_extFast, appends_resolveExt⟩
 
 #trjitt_verify_axioms patchingHelpersAppend
 

@@ -260,15 +260,18 @@ def runtime (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × A
   st := (st.markTargetHere t.refreshWinTables).withCb fun b =>
     emitRet (emitX64InitRegionTables ir.version ir.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi)
   st := (st.markTargetHere t.translateLoad).withCb fun b =>
-    emitX64TranslateHelper ir.version ir.cfg false b none
+    emitX64TranslateHelper ir.version ir.cfg false (emitX64ExtFast false b (frameOffCtx + 16)) none
   st := (st.markTargetHere t.translateStore).withCb fun b =>
-    emitX64TranslateHelper ir.version ir.cfg true b (some t.refreshWinTables)
+    emitX64TranslateHelper ir.version ir.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
+      (some t.refreshWinTables)
   st := (st.markTargetHere t.syscallTramp).withCb fun b => emitX64SyscallTramp b t
   for wr in [false, true] do
     for w in [MemWidth.b1, .b2, .b4, .b8] do
       st := emitSingleton (st.markTargetHere (probeId 0 wr w)) wr w.bytes.toUInt32
-  st := (st.markTargetHere t.coldOocStepShared).withCb (X64ColdStepper.emitX64ResolveWindowExtHelper false)
-  st := (st.markTargetHere t.coldDeoptStepShared).withCb (X64ColdStepper.emitX64ResolveWindowExtHelper true)
+  st := (st.markTargetHere t.coldOocStepShared).withCb fun b =>
+    X64ColdStepper.emitX64ResolveWindowExtHelper false (emitX64ExtFast false b (frameOffCtx + 24))
+  st := (st.markTargetHere t.coldDeoptStepShared).withCb fun b =>
+    X64ColdStepper.emitX64ResolveWindowExtHelper true (emitX64ExtFast true b (frameOffCtx + 24))
   for access in [1, 2, 3] do
     st := emitRunProbe (st.markTargetHere (runProbe 0 access)) access
   st := (st.markTargetHere t.overrunStub).withCb fun b =>

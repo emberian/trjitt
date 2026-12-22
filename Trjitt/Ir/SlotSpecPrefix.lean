@@ -273,10 +273,31 @@ theorem alu_ni (eval : UInt64 → UInt64 → Option UInt64) (isMov total : Bool)
     obtain ⟨va, hva⟩ := htot hok aS bS
     exact ⟨va, hva, fun h => by cases h⟩
 
-/-! ## 3. The concrete prefix step -/
+/-! ## 3. Syscall models -/
+
+/-- A model of the syscalls the prefix may step through: given the syscall hash, the template
+    state the handler would receive and the marks, it returns the template state and marks
+    after the call, or `none` to end the prefix there. A model may be optimistic about
+    conditions under which the real handler halts (compute budget, alignment, overlap): it is
+    only consulted for runs in which the handler continues. -/
+abbrev SysModel := UInt32 → VmState → Marks → Option (VmState × Marks)
+
+/-- `M` is sound for the handler `sys`: whenever the handler continues from a state related
+    to the template, its result is related to the model's result. -/
+def SysModel.Sound (M : SysModel) (sys : SyscallHandler) : Prop :=
+  ∀ (h : UInt32) (s t : VmState) (T : Marks) (t' : VmState) (T' : Marks),
+    PrefixRel T s t → M h t T = some (t', T') → ∀ s', sys h s = .cont s' → PrefixRel T' s' t'
+
+/-- The model that steps through no syscall. It is sound for every handler. -/
+def SysModel.stop : SysModel := fun _ _ _ => none
+
+theorem SysModel.stop_sound (sys : SyscallHandler) : SysModel.stop.Sound sys :=
+  fun _ _ _ _ _ _ _ h => by cases h
+
+/-! ## 4. The concrete prefix step -/
 
 /-- One template step with marker propagation. `none` means "stop the prefix here". -/
-def cstepOp (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
+def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
     Option (VmState × Marks) :=
   match op with
   | .alu64Imm aop dst imm =>
@@ -383,6 +404,7 @@ def cstepOp (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
                 frames := t.frames.push frame, pc := tgtU32.toNat },
             T.setReg 10 false)
     else none
+  | .callSyscall h => M h { t with pc := t.pc + 1 } T
   | .exit =>
     if t.frames.size > 0 then
       let frame := t.frames.back!
@@ -398,7 +420,7 @@ def cstepOp (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
 
 /-- In-place twin of `cstepOp`: the template state is taken apart first, so its register
     file and memory regions stay uniquely referenced and every update is destructive. -/
-def cstepOpFast (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
+def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
     Option (VmState × Marks) :=
   match t with
   | ⟨regs, pc, cu, frames, mem, fv, fl, fk, rd, rp⟩ =>
@@ -504,6 +526,7 @@ def cstepOpFast (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
                 tgtU32.toNat, cu, frames.push frame, mem, fv, fl, fk, rd, rp⟩,
               T.setReg 10 false)
       else none
+    | .callSyscall h => M h ⟨regs, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩ T
     | .exit =>
       if frames.size > 0 then
         let frame := frames.back!
@@ -516,11 +539,11 @@ def cstepOpFast (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
     | _ => none
 
 @[csimp] theorem cstepOp_eq_fast : @cstepOp = @cstepOpFast := by
-  funext P op t T
+  funext M P op t T
   obtain ⟨regs, pc, cu, frames, mem, fv, fl, fk, rd, rp⟩ := t
   cases op <;> rfl
 
-/-! ## 4. Non-interference of one prefix step -/
+/-! ## 5. Non-interference of one prefix step -/
 
 theorem PrefixRel.getReg_eq {T : Marks} {s t : VmState} (h : PrefixRel T s t) (r : Reg)
     (hr : T.reg r = false) (c : Int64) : ({ s with cu := c } : VmState).getReg r = t.getReg r :=
@@ -610,10 +633,10 @@ theorem PrefixRel.exit_next {T : Marks} {vm1 t : VmState} (h : PrefixRel T vm1 t
 
 /-- **Non-interference of the prefix step.** If the template steps under `cstepOp`, every
     related warm actual state takes a continuing `stepOpView` step to a related warm state. -/
-theorem cstepOp_sound (P : PackedIrProg) (sys : SyscallHandler) (op : IrOpView)
+theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (op : IrOpView)
     (s : PackedIrState) (t : VmState) (T : Marks) (t' : VmState) (T' : Marks)
-    (hrel : PrefixRel T s.vm t)
-    (h : cstepOp P op t T = some (t', T')) :
+    (hrel : PrefixRel T s.vm t) (hns : ∀ hash, op ≠ .callSyscall hash)
+    (h : cstepOp M P op t T = some (t', T')) :
     ∃ s', stepOpView P sys op s false = .cont s' ∧ PrefixRel T' s'.vm t' ∧
       s'.coldMidBlock = false := by
   have hpc := hrel.pc
@@ -879,9 +902,40 @@ theorem cstepOp_sound (P : PackedIrProg) (sys : SyscallHandler) (op : IrOpView)
       rw [hfr]
       exact hrel1.exit_next t.frames.back! t.frames.pop
     · cases h
+  | callSyscall hash => exact absurd rfl (hns hash)
   | _ => simp only [cstepOp] at h; cases h
 
+/-- **Non-interference of the prefix step, syscalls included.** If the template steps under
+    `cstepOp` and the syscall model is sound for the handler, every continuing `stepOpView`
+    step of a related warm actual state lands on a related warm state. A plain operation
+    always continues (`cstepOp_plain`); a syscall may halt in the actual run, in which case
+    there is nothing to relate. -/
+theorem cstepOp_sound (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (hM : M.Sound sys)
+    (op : IrOpView) (s : PackedIrState) (t : VmState) (T : Marks) (t' : VmState) (T' : Marks)
+    (hrel : PrefixRel T s.vm t) (h : cstepOp M P op t T = some (t', T')) :
+    ∀ s', stepOpView P sys op s false = .cont s' →
+      PrefixRel T' s'.vm t' ∧ s'.coldMidBlock = false := by
+  intro s' hs'
+  by_cases hsc : ∃ hash, op = .callSyscall hash
+  · obtain ⟨hash, rfl⟩ := hsc
+    simp only [cstepOp] at h
+    simp only [stepOpView] at hs'
+    split at hs'
+    · rename_i vm' hsys
+      injection hs' with hs'
+      subst hs'
+      exact ⟨hM hash _ _ T t' T'
+        (hrel.jump (s.vm.cu - 1) _ _ (congrArg (· + 1) hrel.pc)) h vm' hsys, rfl⟩
+    · cases hs'
+  · obtain ⟨s0, hs0, hrel', hcold⟩ := cstepOp_plain M P sys op s t T t' T' hrel
+      (fun hash he => hsc ⟨hash, he⟩) h
+    rw [hs0] at hs'
+    injection hs' with hs'
+    subst hs'
+    exact ⟨hrel', hcold⟩
+
 #trjitt_verify_axioms cstepOp_eq_fast
+#trjitt_verify_axioms cstepOp_plain
 #trjitt_verify_axioms cstepOp_sound
 
 end Trjitt.Ir.SlotSpec

@@ -138,6 +138,9 @@ import Trjitt.Gpu.Rdna2.Decode
 import Trjitt.Ir.SlotSpecMem
 import Trjitt.Ir.SlotSpecPrefix
 import Trjitt.Ir.SlotSpecCert
+import Trjitt.Ir.SlotSpecSys
+import Trjitt.Ir.SlotSpecFacts
+import Trjitt.Ir.SlotSpecResume
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.SlotSpecBench
 import Trjitt.Gpu.Rdna2.Encode

@@ -1214,7 +1214,7 @@ def specializeForSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt3
         -- the residual no longer agrees with its raw text, so the pass would skip it later
         -- and the optimizer would treat every block start as an indirect landing.
         let ir1 := DirectEntries.specialize.run ir0
-        let res := Trjitt.Ir.SlotSpecialize.specialize env ir1
+        let res := Trjitt.Ir.SlotSpecialize.specialize Trjitt.Ir.SlotSpec.SysModel.stop env ir1
         -- Native code needs the standard landing set: use the residual only when it keeps no
         -- indirect call, otherwise compile the unspecialized program.
         let res := if res.callxFree then res else { res with prog := ir1, certified := false }
@@ -1227,6 +1227,59 @@ def specializeForSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt3
           ir0.numSlots.toUInt64]
         if bytes.isEmpty then (info, (((-7 : Int64)).toUInt64, ByteArray.empty))
         else (info, (0, bytes))
+
+/-- Snapshot-resume specialization (`trjitt_host_specialize_resume`). Bit 0 of `flags` says the
+    host's `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_` and logging syscalls
+    behave as `solanaBuiltinSyscallHandler` does when they continue; the prefix then steps
+    through them. Result: `(info, (stack, heap), (status, code))` with
+    `info = #[ok, skippedSteps, resumePc, residualPrefixSteps, keptSlots, totalSlots, cpiFree,
+    syscallFree, r0 .. r10]`. When `ok = 0` the code is the unspecialized program entered at
+    `startPc` and the snapshot is the template's. -/
+@[export trjitt_cabi_specialize_resume]
+def specializeResumeCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (regs rodata stack heap input mask : ByteArray) (rodataVaddr : UInt64) (writable : UInt8)
+    (maxSteps : UInt32) (flags : UInt32) :
+    Array UInt64 × (ByteArray × ByteArray) × (UInt64 × ByteArray) :=
+  let fail := fun (rc : Int64) =>
+    ((#[] : Array UInt64), (ByteArray.empty, ByteArray.empty), (rc.toUInt64, ByteArray.empty))
+  match Version.ofFlags sbpfVer with
+  | none => fail (-2)
+  | some ver =>
+    if mask.size != input.size || regs.size != 88 then fail (-1)
+    else
+      let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+      match FastFrontend.verifyAndLiftPacked ver cfg code startPc.toNat with
+      | .error e => fail (verifyErrorToCode e)
+      | .ok ir0 =>
+        let template := slotTemplate startPc.toNat regs rodata stack heap input rodataVaddr writable
+        let env : Trjitt.Ir.SlotSpecialize.SlotEnv := {
+          template
+          marks := { regs := zeroByteArray 16, stack := zeroByteArray stack.size,
+                     heap := zeroByteArray heap.size, input := mask }
+          maxSteps := maxSteps.toNat
+          maxForks := 64 }
+        let M : Trjitt.Ir.SlotSpec.SysModel :=
+          if flags &&& 1 != 0 then Trjitt.Ir.SlotSpec.builtinModel { vm := cfg }
+          else Trjitt.Ir.SlotSpec.SysModel.stop
+        let ir1 := DirectEntries.specialize.run ir0
+        let rs := Trjitt.Ir.SlotSpecialize.specializeResume M env ir1
+        let prog := if rs.ok then rs.spec.prog else ir1
+        let snap := if rs.ok then rs.state else template
+        let facts := Trjitt.Ir.SlotSpecialize.residualFacts rs.spec rs.steps
+        let irOpt := OptPreset.full.pass.run prog
+        let bytes := compilePackedForArchWithPreset .full arch irOpt
+          (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
+        let b (x : Bool) : UInt64 := if x then 1 else 0
+        let info : Array UInt64 := #[
+          b rs.ok, (if rs.ok then rs.steps else 0).toUInt64, snap.pc.toUInt64,
+          (if rs.ok then rs.spec.steps else 0).toUInt64,
+          (countKept rs.spec.keep ir0.numSlots 0).toUInt64, ir0.numSlots.toUInt64,
+          b (rs.ok && facts.cpiFree), b (rs.ok && facts.syscallFree)] ++
+          (Array.range 11).map (fun i => snap.regs[i]!)
+        if bytes.isEmpty then
+          (info, (snap.mem.stack.data, snap.mem.heap.data), (((-7 : Int64)).toUInt64, ByteArray.empty))
+        else (info, (snap.mem.stack.data, snap.mem.heap.data), (0, bytes))
 
 #trjitt_verify_axioms quick_x64_eq_fast
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_ok_preserves_sbpf

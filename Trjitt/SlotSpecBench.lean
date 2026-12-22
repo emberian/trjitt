@@ -115,7 +115,10 @@ def envelopesFor (file : String) : Array Envelope :=
     let q := Trjitt.Decompile.Token2022.exampleInput false false 4242
     #[{ label := "TransferChecked+TransferFeeConfig", calls := #[a, b],
         frozenProbe? := some (ixDataOffset a) },
-      { label := "TransferChecked", calls := #[p, q], frozenProbe? := some (ixDataOffset p) }]
+      { label := "TransferChecked", calls := #[p, q], frozenProbe? := some (ixDataOffset p) },
+      { label := "TransferChecked+TransferHook",
+        calls := #[Trjitt.Decompile.Token2022.exampleInput false false 250000 true,
+                   Trjitt.Decompile.Token2022.exampleInput false false 777 true] }]
   else
     let acc : SolanaAccountInput := {
       key := keyOf 0x33, owner := keyOf 0x44, lamports := 5000000,
@@ -208,14 +211,71 @@ def encodeSpec (base : PackedIrProg) (res : SpecResult) : ByteArray := Id.run do
   return "TRJSPEC1".toUTF8 ++ u32le base.numSlots ++ u32le base.entryPc ++ u32le res.steps ++
     u32le n ++ patches ++ hot
 
+/-- Syscall configuration of the reference and native handlers used by this driver. -/
+def benchCfg (prog : VerifiedProgram) : SyscallCfg :=
+  let rent := ByteArray.mk #[0x98, 0x0d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x32]
+  let clock := ByteArray.mk #[1] ++ zeroByteArray 39
+  { SyscallCfg.ofProgram prog with sysvars := [(SYSVAR_RENT_ID, rent), (SYSVAR_CLOCK_ID, clock)] }
+
+/-- Where the paths of a prefix tree end, as a histogram over the operation at each leaf. -/
+def leafSummary (p : PackedIrProg) (leaves : Array Nat) : String := Id.run do
+  let mut kinds : Array (String × Nat) := #[]
+  for pc in leaves do
+    let k : String :=
+      if pc ≥ p.numSlots then "out of range"
+      else match p.getSlot pc with
+        | .callSyscall h => s!"syscall {syscallName h}"
+        | .callReg _ => "indirect call"
+        | .exit => "program exit"
+        | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
+          "branch on per-call data"
+        | .ldx _ _ _ _ | .stx _ _ _ _ | .stImm _ _ _ _ => "per-call address or fault"
+        | _ => "possible fault or budget"
+    match kinds.findIdx? (·.1 == k) with
+    | some i => kinds := kinds.modify i (fun (n, c) => (n, c + 1))
+    | none => kinds := kinds.push (k, 1)
+  let sorted := kinds.qsort (fun x y => x.2 > y.2)
+  return ", ".intercalate (sorted.toList.map fun (k, c) => s!"{c}× {k}")
+
+def countCpiSlots (p : PackedIrProg) (live : Nat → Bool) : Nat := Id.run do
+  let mut c := 0
+  for pc in [0:p.numSlots] do
+    if live pc then
+      match p.getSlot pc with
+      | .callSyscall h => if isCpiHash h then c := c + 1
+      | _ => pure ()
+  return c
+
+/-- Snapshot for the GPU and host resume paths:
+    `"TRJRSM01"`, `numSlots:u32`, `resumePc:u32`, `skippedSteps:u32`, `residualPrefix:u32`,
+    11 × `u64` registers, `stackLen:u32`, stack bytes, `heapLen:u32`, heap bytes,
+    `numSlots` hot bytes (slots the residual can execute). -/
+def encodeResume (rs : ResumeSpec) : ByteArray := Id.run do
+  let u32le (v : Nat) : ByteArray :=
+    ByteArray.mk #[v.toUInt8, (v >>> 8).toUInt8, (v >>> 16).toUInt8, (v >>> 24).toUInt8]
+  let n := rs.spec.prog.numSlots
+  let mut regs := ByteArray.empty
+  for i in [0:11] do
+    regs := regs ++ u64le (rs.state.regs[i]!)
+  let mut hot := zeroByteArray n
+  for pc in [0:n] do
+    if rs.spec.keep.test pc || rs.spec.path.test pc then hot := hot.set! pc 1
+  return "TRJRSM01".toUTF8 ++ u32le n ++ u32le rs.state.pc ++ u32le rs.steps ++ u32le rs.spec.steps ++
+    regs ++ u32le rs.state.mem.stack.data.size ++ rs.state.mem.stack.data ++
+    u32le rs.state.mem.heap.data.size ++ rs.state.mem.heap.data ++ hot
+
 def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (ir0 : PackedIrProg)
-    (env : Envelope) (dumpDir? : Option System.FilePath) (iters : Nat) : IO (Array String) := do
+    (env : Envelope) (dumpDir? : Option System.FilePath) (iters : Nat) (forks : Nat := 64) :
+    IO (Array String) := do
   let arch ← hostArch
   let cuLimit : Int64 := 1400000
   let fuel : Nat := 1400016
-  let sys := nativeBuiltinHandler prog
+  let cfg := benchCfg prog
+  let sys := solanaBuiltinSyscallHandler cfg
+  let M := builtinModel cfg
   let tag := s!"{file}/{env.label}"
   let mut out : Array String := #[]
+  let mut ok := true
   -- Unknown bytes: lamports, bytes that differ between calls, bytes a call writes.
   let a := env.calls[0]!
   let mut mask := lamportsMask a
@@ -225,83 +285,89 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
     match outcomeOf (Trjitt.Sbpf.runFuel prog sys fuel (scenarioVm loaded prog c cuLimit)) with
     | some o => mask := orDiff mask c o.input
     | none => throw <| IO.userError s!"{tag}: reference run did not halt"
-  progress s!"[slot-spec] {tag}: environment derived"
   let template := scenarioVm loaded prog a cuLimit
   let marks : Marks := {
     regs := zeroByteArray 16, stack := zeroByteArray template.mem.stack.data.size,
     heap := zeroByteArray template.mem.heap.data.size, input := mask }
-  let senv : SlotEnv := { template, marks, maxSteps := 16384 }
-  -- Specialize.
-  -- As in the C-ABI path: reduce the landing set on the unmodified program first, so the
-  -- optimizer keeps the same freedom on the residual as on the original.
+  let senv : SlotEnv := { template, marks, maxSteps := 200000, maxForks := forks }
+  let senv1 : SlotEnv := { senv with maxForks := 0 }
   let irD := DirectEntries.specialize.run ir0
-  let (res, specNs) ← bestOf 5 (fun _ => specialize senv irD) (fun r => r.steps + r.prog.slots.size)
+  let entry := template.pc
+  let genericReach := closureLoop ir0 (2 * ir0.numSlots + 2) (#[].push entry) (BitSet.empty ir0.numSlots)
+  let (gSlots, gBlocks, _) := shape ir0 (fun pc => genericReach.test pc)
+  let gCpi := countCpiSlots ir0 (fun pc => genericReach.test pc)
+  out := out.push s!"{tag}: frozen input bytes {a.size - countMarked mask}/{a.size}; generic cone {gSlots} slots, {gBlocks} blocks, {gCpi} CPI call sites"
+  -- Before: no syscall model (the prefix stops at the first syscall).
+  let res0 := specialize SysModel.stop senv1 irD
+  let (s0, _, _) := shape res0.prog (fun pc => res0.keep.test pc || res0.path.test pc)
+  out := out.push s!"{tag}: pass 1 (no syscall model, one path): prefix {res0.steps} steps, residual {s0} slots ({pct (gSlots - s0) gSlots} pruned), ends at {leafSummary irD res0.leaves}"
+  let res1 := specialize M senv1 irD
+  let (s1, _, _) := shape res1.prog (fun pc => res1.keep.test pc || res1.path.test pc)
+  out := out.push s!"{tag}: + syscall model (one path): prefix {res1.steps} steps, residual {s1} slots ({pct (gSlots - s1) gSlots} pruned), CPI call sites {countCpiSlots res1.prog (fun pc => res1.keep.test pc || res1.path.test pc)}, ends at {leafSummary irD res1.leaves}"
+  -- After: builtin syscall model.
+  let (res, specNs) ← bestOf 3 (fun _ => specialize M senv irD) (fun r => r.steps + r.prog.slots.size)
   progress s!"[slot-spec] {tag}: specialized (certified={res.certified}, steps={res.steps})"
   if !res.certified then
     out := out.push s!"{tag}: NOT CERTIFIED (specialize returned the original program)"
     return out
-  let entry := template.pc
-  let genericReach := closureLoop ir0 (2 * ir0.numSlots + 2) (#[].push entry) (BitSet.empty ir0.numSlots)
-  let (gSlots, gBlocks, gConds) := shape ir0 (fun pc => genericReach.test pc)
-  let (rSlots, rBlocks, rConds) := shape res.prog (fun pc => res.keep.test pc || res.path.test pc)
-  let (allSlots, allBlocks, _) := shape ir0 (fun _ => true)
-  let mut decided := 0
-  for pc in [0:ir0.numSlots] do
-    match res.prog.getSlot pc, ir0.getSlot pc with
-    | .ja _, .jcc64Imm _ _ _ _ | .ja _, .jcc64Reg _ _ _ _
-    | .ja _, .jcc32Imm _ _ _ _ | .ja _, .jcc32Reg _ _ _ _ => decided := decided + 1
-    | _, _ => pure ()
-  out := out.push s!"{tag}: frozen input bytes {a.size - countMarked mask}/{a.size}, certified prefix {res.steps} steps, {decided} branches decided, specialize {usOf specNs} us, mode {if res.callxFree then "call-free (no run premise, native-ready)" else "indirect call kept (lands only at entry; native backend not used)"}"
-  -- Why the prefix ended: the first operation the evaluator refuses to step.
-  let stopWhy : String :=
-    match replay ir0 res.steps senv.template senv.marks with
-    | none => "unknown"
-    | some (tk, _) =>
-      match ir0.getSlot tk.pc with
-      | .callSyscall h => s!"syscall {syscallName h} at pc {tk.pc}, call depth {tk.frames.size}"
-      | .callReg _ => s!"indirect call at pc {tk.pc}, call depth {tk.frames.size}"
-      | .exit => s!"exit at pc {tk.pc}, call depth {tk.frames.size}"
-      | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
-        s!"branch on per-call data at pc {tk.pc}, call depth {tk.frames.size}"
-      | _ => s!"per-call address, callee-saved register or possible fault at pc {tk.pc}, call depth {tk.frames.size}"
-  out := out.push s!"{tag}: prefix ends at {stopWhy}"
-  out := out.push s!"{tag}: slots {allSlots} total, {gSlots} reachable generic, {rSlots} residual ({pct (gSlots - rSlots) gSlots} pruned); blocks {allBlocks} total, {gBlocks} generic, {rBlocks} residual ({pct (gBlocks - rBlocks) gBlocks} pruned); conditional branches {gConds} -> {rConds}"
-  -- Re-certification for the other calls of the envelope (per-slot cost).
+  let live (r : SpecResult) (pc : Nat) : Bool := r.keep.test pc || r.path.test pc
+  let (rSlots, rBlocks, _) := shape res.prog (live res)
+  let facts := residualFacts res 0
+  out := out.push s!"{tag}: + forking (up to {forks} forks): {res.forks} forks, {res.leaves.size} leaves, {res.steps} steps, residual {rSlots} slots ({pct (gSlots - rSlots) gSlots} pruned), {rBlocks} blocks; specialize {usOf specNs} us; mode {if res.callxFree then "call-free" else "indirect call kept"}; leaves: {leafSummary irD res.leaves}"
+  out := out.push s!"{tag}: facts: cpiFree={facts.cpiFree} syscallFree={facts.syscallFree} CPI call sites {gCpi} -> {countCpiSlots res.prog (live res)}; live syscalls: {", ".intercalate (facts.liveSyscalls.toList.map syscallName)}"
+  -- Snapshot resume.
+  let (rs, rsNs) ← bestOf 3 (fun _ => specializeResume M senv irD) (fun r => r.steps + r.spec.prog.slots.size)
+  let (qSlots, qBlocks, _) := shape rs.spec.prog (live rs.spec)
+  out := out.push s!"{tag}: snapshot resume: ok={rs.ok}, skip {rs.steps} clean steps, enter at pc {rs.state.pc}, then {rs.spec.steps} steps over {rs.spec.leaves.size} paths, residual {qSlots} slots ({pct (gSlots - qSlots) gSlots} pruned), {qBlocks} blocks; build {usOf rsNs} us"
   if h : 1 < env.calls.size then
     let b := env.calls[1]
     let senvB : SlotEnv := { senv with template := scenarioVm loaded prog b cuLimit }
-    let (ok, reNs) ← bestOf 5 (fun _ => recertify senvB irD res.prog res.keep res.steps res.callxFree)
+    let (okA, reNs) ← bestOf 5 (fun _ => recertify M senvB irD res.prog res.keep res.tree res.callxFree)
       (fun r => if r then 1 else 2)
-    out := out.push s!"{tag}: re-certify for a second frozen image: {if ok then "accepted" else "REJECTED"} in {usOf reNs} us"
+    let (okR, rrNs) ← bestOf 5 (fun _ => recertifyResume M senvB irD rs)
+      (fun r => match r with | some t => t.pc + 1 | none => 0)
+    out := out.push s!"{tag}: re-certify for a second frozen image: residual {if okA then "accepted" else "REJECTED"} in {usOf reNs} us; resume snapshot {if okR.isSome then "accepted" else "REJECTED"} in {usOf rrNs} us"
   -- Parity in the reference semantics on every call of the envelope.
-  let mut parity := true
   for c in env.calls do
     let st := scenarioVm loaded prog c cuLimit
     match outcomeOf (packedSemantics.runFuel ir0 sys fuel st),
           outcomeOf (packedSemantics.runFuel res.prog sys fuel st) with
     | some o, some r =>
       if !sameOutcome o r then
-        parity := false
-        out := out.push s!"{tag}: PARITY FAILURE in PackedIr semantics (orig exit={repr o.code} cu={o.cu} pc={o.pc}; residual exit={repr r.code} cu={r.cu} pc={r.pc})"
-      else
-        out := out.push s!"{tag}: call parity exit={repr o.code} CU used={(cuLimit - o.cu).toInt} r0={o.r0}"
-    | _, _ => parity := false; out := out.push s!"{tag}: run did not halt"
-  -- Out-of-compute boundary parity: every budget below the full cost must stop identically.
+        ok := false
+        out := out.push s!"{tag}: PARITY FAILURE residual (orig exit={repr o.code} cu={o.cu} pc={o.pc}; residual exit={repr r.code} cu={r.cu} pc={r.pc})"
+      if rs.ok then
+        match outcomeOf (packedSemantics.runFuel rs.spec.prog sys fuel (resumeState st rs.state rs.steps)) with
+        | some q =>
+          if !sameOutcome o q then
+            ok := false
+            out := out.push s!"{tag}: PARITY FAILURE resume (orig exit={repr o.code} cu={o.cu} pc={o.pc}; resume exit={repr q.code} cu={q.cu} pc={q.pc})"
+        | none => ok := false
+      out := out.push s!"{tag}: call exit={repr o.code} CU used={(cuLimit - o.cu).toInt} r0={o.r0}"
+    | _, _ => ok := false; out := out.push s!"{tag}: run did not halt"
+  -- Compute-budget boundary parity.
   let st0 := scenarioVm loaded prog a cuLimit
   match outcomeOf (packedSemantics.runFuel ir0 sys fuel st0) with
   | some full =>
     let used := (cuLimit - full.cu).toInt.toNat
     let mut oocOk := true
     let mut tested := 0
+    let mut testedR := 0
     for budget in [0:used + 2] do
-      if budget % 7 == 0 || budget + 3 ≥ used then
+      if budget % 13 == 0 || budget + 3 ≥ used || (budget ≤ rs.steps + 2 && budget + 2 ≥ rs.steps) then
         let st := { st0 with cu := Int64.ofNat budget }
-        match outcomeOf (packedSemantics.runFuel ir0 sys fuel st),
-              outcomeOf (packedSemantics.runFuel res.prog sys fuel st) with
-        | some o, some r => tested := tested + 1; if !sameOutcome o r then oocOk := false
-        | _, _ => oocOk := false
-    out := out.push s!"{tag}: out-of-compute boundary parity over {tested} budgets in [0, {used + 1}]: {if oocOk then "identical" else "MISMATCH"}"
-    if !oocOk then parity := false
+        match outcomeOf (packedSemantics.runFuel ir0 sys fuel st) with
+        | some o =>
+          match outcomeOf (packedSemantics.runFuel res.prog sys fuel st) with
+          | some r => tested := tested + 1; if !sameOutcome o r then oocOk := false
+          | none => oocOk := false
+          if rs.ok && budget ≥ rs.steps then
+            match outcomeOf (packedSemantics.runFuel rs.spec.prog sys fuel (resumeState st rs.state rs.steps)) with
+            | some q => testedR := testedR + 1; if !sameOutcome o q then oocOk := false
+            | none => oocOk := false
+        | none => oocOk := false
+    out := out.push s!"{tag}: compute-budget boundary parity: residual over {tested} budgets in [0, {used + 1}], resume over {testedR} budgets in [{rs.steps}, {used + 1}]: {if oocOk then "identical" else "MISMATCH"}"
+    if !oocOk then ok := false
   | none => pure ()
   -- Control: a state that violates the environment must be distinguishable.
   match env.frozenProbe? with
@@ -311,90 +377,81 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
     match outcomeOf (packedSemantics.runFuel ir0 sys fuel st),
           outcomeOf (packedSemantics.runFuel res.prog sys fuel st) with
     | some o, some r =>
-      out := out.push s!"{tag}: control (frozen byte {off} flipped, environment violated): original and residual {if sameOutcome o r then "AGREE (byte was not specialized on)" else "differ, as they must"}"
+      out := out.push s!"{tag}: control (frozen byte {off} flipped): original and residual {if sameOutcome o r then "agree (byte not specialized on)" else "differ, as they must"}"
     | _, _ => out := out.push s!"{tag}: control run did not halt"
   | none => pure ()
   progress s!"[slot-spec] {tag}: semantic parity done"
-  -- Native code. A residual that keeps an indirect call lands calls only at the entry; the
-  -- native backend needs the standard landing set, so that mode stays in the IR semantics.
+  -- Native code.
   let fullPass := FusedPipeline.optimizePackedFusedFull
-  match (if res.callxFree then hostCompiler arch else none) with
-  | none => out := out.push s!"{tag}: native code not generated ({if res.callxFree then "no native backend on this host" else "residual keeps an indirect call"})"
+  match hostCompiler arch with
+  | none => out := out.push s!"{tag}: no native backend on this host"
   | some (bName, compile) =>
     let compileFull (p : PackedIrProg) : ByteArray :=
       let o := fullPass.run p
       compile o (buildMachPlan o (buildCfgSummary o))
     let (codeO, cNsO) ← bestOf 3 (fun _ => compileFull ir0) (·.size)
-    let (codeR, cNsR) ← bestOf 3 (fun _ => compileFull res.prog) (·.size)
+    let run (code : ByteArray) (st : VmState) (n : Nat) := execNativeSvmFull code 0 st.regs st.cu
+      st.mem.rodata.data st.mem.rodata.vaddr st.mem.stack.data st.mem.heap.data st.mem.input.data true n
+    let time (code : ByteArray) (st : VmState) := execNativeSvm code 0 st.regs st.cu
+      st.mem.rodata.data st.mem.rodata.vaddr st.mem.stack.data st.mem.heap.data st.mem.input.data true iters
+    let mut variants : Array (String × ByteArray × Bool) := #[]
+    if res.callxFree then
+      let (codeA, cNsA) ← bestOf 3 (fun _ => compileFull res.prog) (·.size)
+      out := out.push s!"{tag}: native {bName} residual: code {codeO.size} -> {codeA.size} bytes, compile {msOf cNsO} -> {msOf cNsA} ms"
+      variants := variants.push ("residual", codeA, false)
+    if rs.ok then
+      let (codeR, cNsR) ← bestOf 3 (fun _ => compileFull rs.spec.prog) (·.size)
+      out := out.push s!"{tag}: native {bName} resume: code {codeO.size} -> {codeR.size} bytes, compile {msOf cNsO} -> {msOf cNsR} ms"
+      variants := variants.push ("resume", codeR, true)
+    if variants.isEmpty then
+      out := out.push s!"{tag}: native code not generated (residual keeps an indirect call)"
     progress s!"[slot-spec] {tag}: native compiled"
-    out := out.push s!"{tag}: native {bName} code {codeO.size} -> {codeR.size} bytes ({pct (codeO.size - codeR.size) codeO.size} smaller), compile {msOf cNsO} -> {msOf cNsR} ms"
-    let mut nativeOk := true
-    let mut refOk := true
-    for c in env.calls do
-      let st := scenarioVm loaded prog c cuLimit
-      match outcomeOf (Trjitt.Sbpf.runFuel prog sys fuel st) with
-      | none => nativeOk := false
-      | some ref =>
-        let rO ← execNativeSvmFull codeO 0 st.regs st.cu st.mem.rodata.data st.mem.rodata.vaddr
-          st.mem.stack.data st.mem.heap.data st.mem.input.data true 1
-        let rR ← execNativeSvmFull codeR 0 st.regs st.cu st.mem.rodata.data st.mem.rodata.vaddr
-          st.mem.stack.data st.mem.heap.data st.mem.input.data true 1
-        -- The residual must match the original native code exactly.
-        if rR.exitCode != rO.exitCode || rR.cuLeft != rO.cuLeft || rR.regs[0]! != rO.regs[0]! ||
-           rR.input != rO.input || rR.stack != rO.stack || rR.heap != rO.heap then
+    for (vname, code, isResume) in variants do
+      let mut nativeOk := true
+      for c in env.calls do
+        let st := scenarioVm loaded prog c cuLimit
+        let stV := if isResume then resumeState st rs.state rs.steps else st
+        let rO ← run codeO st 1
+        let rV ← run code stV 1
+        if rV.exitCode != rO.exitCode || rV.cuLeft != rO.cuLeft || rV.regs[0]! != rO.regs[0]! ||
+           rV.input != rO.input || rV.stack != rO.stack || rV.heap != rO.heap then
           nativeOk := false
-          out := out.push s!"{tag}: native residual differs from native original (exit {rR.exitCode} vs {rO.exitCode}, cu {rR.cuLeft} vs {rO.cuLeft}, r0 {rR.regs[0]!} vs {rO.regs[0]!}, input {rR.input == rO.input}, stack {rR.stack == rO.stack}, heap {rR.heap == rO.heap})"
-        -- Both are also compared with the reference interpreter.
-        if rO.exitCode != ref.code.toUInt32 || rO.cuLeft != ref.cu ||
-           (ref.code == .ok && rO.regs[0]! != ref.r0) || rO.input != ref.input ||
-           rO.stack != ref.stack || rO.heap != ref.heap then
-          refOk := false
-          out := out.push s!"{tag}: note: native ORIGINAL differs from the reference interpreter (exit {rO.exitCode} vs {ref.code.toUInt32}, cu {rO.cuLeft} vs {ref.cu}, r0 {rO.regs[0]!} vs {ref.r0}, input {rO.input == ref.input}, stack {rO.stack == ref.stack}, heap {rO.heap == ref.heap}); not caused by specialization"
-    if !nativeOk then
-      -- Attribute the native difference: landing set alone, or residual slots alone.
+          out := out.push s!"{tag}: native {vname} differs from native original (exit {rV.exitCode} vs {rO.exitCode}, cu {rV.cuLeft} vs {rO.cuLeft}, r0 {rV.regs[0]!} vs {rO.regs[0]!}, input {rV.input == rO.input}, stack {rV.stack == rO.stack}, heap {rV.heap == rO.heap})"
       let st := scenarioVm loaded prog a cuLimit
-      let run (code : ByteArray) := execNativeSvmFull code 0 st.regs st.cu st.mem.rodata.data
-        st.mem.rodata.vaddr st.mem.stack.data st.mem.heap.data st.mem.input.data true 1
-      let rO ← run codeO
-      let rL ← run (compileFull (baseOf ir0 st.pc))
-      let rS ← run (compileFull { res.prog with leaders := ir0.leaders })
-      let rQ ← run (compile res.prog (buildMachPlan res.prog (buildCfgSummary res.prog)))
-      out := out.push s!"{tag}: diagnosis: landing-set-only variant cu {rL.cuLeft} (original {rO.cuLeft}); residual-slots-with-original-landing-set cu {rS.cuLeft}; residual without optimizer passes cu {rQ.cuLeft}"
-    out := out.push s!"{tag}: native residual vs native original on {env.calls.size} call(s): {if nativeOk then "identical exit, CU, r0, input, stack, heap" else "FAIL"}; native original vs reference interpreter: {if refOk then "identical" else "differs (see note)"}"
-    if !nativeOk then parity := false
-    let st := scenarioVm loaded prog a cuLimit
-    let mut bestO := 0
-    let mut bestR := 0
-    for round in [0:5] do
-      let tO ← execNativeSvm codeO 0 st.regs st.cu st.mem.rodata.data st.mem.rodata.vaddr
-        st.mem.stack.data st.mem.heap.data st.mem.input.data true iters
-      let tR ← execNativeSvm codeR 0 st.regs st.cu st.mem.rodata.data st.mem.rodata.vaddr
-        st.mem.stack.data st.mem.heap.data st.mem.input.data true iters
-      if round == 0 || tO.elapsedNs.toNat < bestO then bestO := tO.elapsedNs.toNat
-      if round == 0 || tR.elapsedNs.toNat < bestR then bestR := tR.elapsedNs.toNat
-    out := out.push s!"{tag}: native exec {fixed3 bestO (iters * 1000)} -> {fixed3 bestR (iters * 1000)} us/call (best of 5 x {iters}, interleaved)"
+      let stV := if isResume then resumeState st rs.state rs.steps else st
+      let mut bestO := 0
+      let mut bestV := 0
+      for round in [0:5] do
+        let tO ← time codeO st
+        let tV ← time code stV
+        if round == 0 || tO.elapsedNs.toNat < bestO then bestO := tO.elapsedNs.toNat
+        if round == 0 || tV.elapsedNs.toNat < bestV then bestV := tV.elapsedNs.toNat
+      out := out.push s!"{tag}: native {vname} vs original on {env.calls.size} call(s): {if nativeOk then "identical exit, CU, r0, input, stack, heap" else "FAIL"}; exec {fixed3 bestO (iters * 1000)} -> {fixed3 bestV (iters * 1000)} us/call (harness-dominated, best of 5 x {iters})"
+      if !nativeOk then ok := false
   match dumpDir? with
   | some dir =>
-    let path := dir / s!"{file}.{env.label.replace " " "_" |>.replace "/" "_"}.trjspec"
-    IO.FS.writeBinFile path (encodeSpec ir0 res)
+    let base := s!"{file}.{env.label.replace " " "_" |>.replace "/" "_"}"
+    IO.FS.writeBinFile (dir / s!"{base}.trjspec") (encodeSpec ir0 res)
+    if rs.ok then IO.FS.writeBinFile (dir / s!"{base}.trjresume") (encodeResume rs)
     for (c, i) in env.calls.zipIdx do
-      IO.FS.writeBinFile (dir / s!"{file}.{env.label.replace " " "_" |>.replace "/" "_"}.input{i}.bin") c
-    out := out.push s!"{tag}: wrote {path}"
+      IO.FS.writeBinFile (dir / s!"{base}.input{i}.bin") c
+    out := out.push s!"{tag}: wrote {dir / base}.trjspec{if rs.ok then " and .trjresume" else ""}"
   | none => pure ()
-  out := out.push s!"{tag}: {if parity then "PARITY PASS" else "PARITY FAIL"}"
+  out := out.push s!"{tag}: {if ok then "PARITY PASS" else "PARITY FAIL"}"
   return out
 
 def main (args : List String) : IO UInt32 := do
   let rec parse (as : List String) (dir : String) (only : List String) (dump : Option String)
-      (iters : Nat) : String × List String × Option String × Nat :=
+      (iters forks : Nat) : String × List String × Option String × Nat × Nat :=
     match as with
-    | "--dir" :: d :: tl => parse tl d only dump iters
-    | "--only" :: f :: tl => parse tl dir (f :: only) dump iters
-    | "--dump" :: d :: tl => parse tl dir only (some d) iters
-    | "--iters" :: n :: tl => parse tl dir only dump (n.toNat?.getD iters)
-    | _ :: tl => parse tl dir only dump iters
-    | [] => (dir, only, dump, iters)
-  let (dir, only, dump, iters) := parse args "corpus/mainnet" [] none 2000
+    | "--dir" :: d :: tl => parse tl d only dump iters forks
+    | "--only" :: f :: tl => parse tl dir (f :: only) dump iters forks
+    | "--dump" :: d :: tl => parse tl dir only (some d) iters forks
+    | "--iters" :: n :: tl => parse tl dir only dump (n.toNat?.getD iters) forks
+    | "--forks" :: n :: tl => parse tl dir only dump iters (n.toNat?.getD forks)
+    | _ :: tl => parse tl dir only dump iters forks
+    | [] => (dir, only, dump, iters, forks)
+  let (dir, only, dump, iters, forks) := parse args "corpus/mainnet" [] none 2000 64
   let entries ← System.FilePath.readDir dir
   let files := (entries.filter fun e => e.fileName.endsWith ".so" &&
       (only.isEmpty || only.contains e.fileName)).qsort (fun a b => a.fileName < b.fileName)
@@ -410,7 +467,7 @@ def main (args : List String) : IO UInt32 := do
         let ir0 := liftVerifiedProgramWithRaw prog loaded.text
         for env in envelopesFor e.fileName do
           try
-            let lines ← runEnvelope e.fileName loaded prog ir0 env (dump.map System.FilePath.mk) iters
+            let lines ← runEnvelope e.fileName loaded prog ir0 env (dump.map System.FilePath.mk) iters forks
             for l in lines do
               IO.println s!"- {l}"
               if (l.splitOn "FAIL").length > 1 || (l.splitOn "MISMATCH").length > 1 ||

@@ -350,6 +350,54 @@ int64_t trjitt_host_specialize_for_slot(const uint8_t *code, uint64_t code_len,
                                         TrjittSlotSpecInfo *info,
                                         TrjittHostProgram **out);
 
+/* Snapshot resume. Filled by `trjitt_host_specialize_resume`. */
+typedef struct TrjittSlotResumeInfo {
+    uint32_t ok;                    /* 1: `*out` is entered at `resume_pc` from the snapshot;
+                                          0: `*out` is the unspecialized program (ordinary entry) */
+    uint32_t skipped_steps;         /* compute units to debit before entering */
+    uint32_t resume_pc;             /* sBPF pc the program is entered at */
+    uint32_t residual_prefix_steps; /* further template steps evaluated ahead of time */
+    uint32_t kept_slots;            /* instruction slots reachable after the prefix */
+    uint32_t total_slots;
+    uint32_t cpi_free;              /* 1: no matching call can reach `sol_invoke_signed_*` */
+    uint32_t syscall_free;          /* 1: no matching call can reach any syscall */
+    uint64_t regs[11];              /* snapshot registers */
+} TrjittSlotResumeInfo;
+
+/* Bit flags for `trjitt_host_specialize_resume`. */
+/* The host's `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_`, `sol_log_`,
+ * `sol_log_64_` and `sol_log_compute_units_` have the standard effect on registers and memory
+ * whenever they return without stopping execution. The evaluator then steps through them. */
+#define TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS (1U << 0)
+
+/* Specialize `code` for one slot environment (as `trjitt_host_specialize_for_slot`) and skip
+ * the part of the call that is the same for every matching call.
+ *
+ * On return with `info->ok == 1`, a matching call whose `cu >= info->skipped_steps` is run by
+ * preparing its context as usual and then overwriting `regs` with `info->regs`, the stack
+ * with `stack_snapshot` (`template_ctx->stack_len` bytes) and the heap with `heap_snapshot`
+ * (`template_ctx->heap_len` bytes), subtracting `info->skipped_steps` from `cu`, and
+ * executing `*out`. The exit code, halt pc, remaining compute units, memory and `r0` are those
+ * of the unspecialized program on the original context
+ * (`Trjitt.Ir.SlotSpecialize.specializeResume_sound`). A call with a smaller budget must run
+ * the unspecialized program, so that running out of budget inside the skipped part is
+ * reported at its instruction.
+ *
+ * `info->cpi_free` is a property of the envelope, not of the program: when set, the outcome of
+ * every matching call is independent of what a cross-program invocation would do
+ * (`Trjitt.Ir.SlotSpecialize.envelope_independent`). A scheduler may treat the call as a leaf.
+ *
+ * Either snapshot pointer may be NULL when the corresponding length is 0. */
+int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
+                                      uint64_t entry_pc, uint32_t sbpf_ver,
+                                      const TrjittHostConfig *cfg,
+                                      const TrjittNativeCtx *template_ctx,
+                                      const uint8_t *unknown_input_mask,
+                                      uint32_t max_prefix_steps, uint32_t flags,
+                                      TrjittSlotResumeInfo *info,
+                                      uint8_t *stack_snapshot, uint8_t *heap_snapshot,
+                                      TrjittHostProgram **out);
+
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);
 

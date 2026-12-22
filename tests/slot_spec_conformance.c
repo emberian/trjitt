@@ -1,10 +1,12 @@
 /*
  * tests/slot_spec_conformance.c
  * Conformance and timing test for per-slot partial evaluation through the host C ABI
- * (`trjitt_host_specialize_for_slot`, include/trjitt_host.h), on the unmodified mainnet images
+ * (`trjitt_host_specialize_for_slot` and `trjitt_host_specialize_resume`, include/trjitt_host.h),
+ * on the unmodified mainnet images
  *
  *   corpus/mainnet/spl_token.so       TransferChecked
  *   corpus/mainnet/spl_token_2022.so  TransferChecked, mint carrying a TransferFeeConfig extension
+ *   corpus/mainnet/spl_token_2022.so  TransferChecked, plain mint and token accounts (no extensions)
  *
  * An envelope is N calls with the same accounts and instruction shape and different amounts and
  * balances. For each envelope:
@@ -16,15 +18,22 @@
  *   2. the unknown-input mask is derived from observations only: a byte is unknown iff it differs
  *      between two calls' initial inputs or a call changes it; everything else is frozen;
  *   3. `trjitt_host_specialize_for_slot` is called with call 0 as the template; the result must
- *      be certified;
+ *      be certified for spl_token.so (Token-2022 may return the unspecialized program);
  *   4. the specialized program must reproduce exit code, compute units, r0, halt pc, input, stack
  *      and heap of the generic program on every call, and exit code, compute units, halt pc and
  *      input at the compute budgets of call 0 from 0 to used + 1 (all of them when the call uses
  *      at most 8192 units);
  *   5. a control flips one frozen instruction-data byte and reports whether the two programs
  *      then agree (informational: such a context is outside the environment);
- *   6. both programs are timed on call 0, best of 5 interleaved rounds; before each execution
- *      memcpy restores every byte a run changes (checked against the full buffers each round).
+ *   6. `trjitt_host_specialize_resume` is called with the same template and mask, once with
+ *      flags 0 and once with `TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS` (the syscall callback below
+ *      gives the memory and logging syscalls their standard effect on registers and memory).
+ *      A call is run as a host runs it: registers, stack and heap from the snapshot and the
+ *      budget less `skipped_steps`, or the generic program when the budget is smaller than
+ *      that. Every call and every swept budget of call 0 must reproduce the generic outcome;
+ *   7. the programs are timed on call 0, best of 5 interleaved rounds; before each execution
+ *      memcpy restores every byte a run changes (checked against the full buffers each round),
+ *      from the snapshot for a resume program.
  *
  * Build and run from the repository root:
  *   cc -std=c11 -O2 -Wall -Wextra -Iinclude tests/slot_spec_conformance.c -L.lake/build/lib \
@@ -613,7 +622,7 @@ typedef struct InputLayout {
     size_t ix_data_off;
 } InputLayout;
 
-static InputLayout build_transfer_checked_input(uint8_t *buf, int token_2022_fee, uint64_t amount,
+static InputLayout build_transfer_checked_input(uint8_t *buf, int token_2022, int fee_ext, uint64_t amount,
                                                 uint64_t src_balance, uint64_t dst_balance,
                                                 uint8_t decimals) {
     /* Accounts: [0] source token account, [1] mint, [2] destination token account,
@@ -630,7 +639,7 @@ static InputLayout build_transfer_checked_input(uint8_t *buf, int token_2022_fee
         13,  39,  254, 189, 249, 40,  216, 161, 139, 252
     };
     uint8_t prog_id[32], mint_pk[32], src_pk[32], dst_pk[32], auth_pk[32], sys_pk[32];
-    memcpy(prog_id, token_2022_fee ? SPL_TOKEN_2022_ID : SPL_TOKEN_ID, 32);
+    memcpy(prog_id, token_2022 ? SPL_TOKEN_2022_ID : SPL_TOKEN_ID, 32);
     memset(mint_pk, 0x33, 32);
     memset(src_pk,  0x44, 32);
     memset(dst_pk,  0x55, 32);
@@ -646,7 +655,7 @@ static InputLayout build_transfer_checked_input(uint8_t *buf, int token_2022_fee
     wr_u64(mint_data + 36, 1000000000000ULL);  /* supply */
     mint_data[44] = decimals;
     mint_data[45] = 1U;                        /* is_initialized */
-    if (token_2022_fee) {
+    if (fee_ext) {
         mint_data[165] = 1U;                   /* AccountType::Mint */
         wr_u16(mint_data + 166, 1U);           /* ExtensionType::TransferFeeConfig */
         wr_u16(mint_data + 168, 108U);
@@ -675,7 +684,7 @@ static InputLayout build_transfer_checked_input(uint8_t *buf, int token_2022_fee
     memcpy(dst_data + 32, auth_pk, 32);
     wr_u64(dst_data + 64, dst_balance);
     dst_data[108] = 1U;
-    if (token_2022_fee) {
+    if (fee_ext) {
         src_data[165] = 2U;                    /* AccountType::Account */
         wr_u16(src_data + 166, 7U);            /* ImmutableOwner */
         wr_u16(src_data + 168, 0U);
@@ -845,6 +854,57 @@ static void run_elf_handle(Fixture *fx, const LeanSvmCompiledProgram *prog,
     capture(o, rc, &ctx, fx);
 }
 
+/* ============================================================================
+ * Snapshot resume (`trjitt_host_specialize_resume`)
+ * ============================================================================ */
+
+#define N_RESUME 2
+
+typedef struct ResumeVariant {
+    const char *name;
+    uint32_t flags;
+    TrjittSlotResumeInfo info;
+    TrjittHostProgram *prog;
+    uint64_t code_len;
+    uint8_t *stack_snap;        /* as returned: `stack_len` and `heap_len` bytes */
+    uint8_t *heap_snap;
+    /* How a matching call enters `prog`: from the snapshot when `info.ok`, otherwise as the
+     * unspecialized program is entered. */
+    uint64_t regs[11];
+    const uint8_t *stack_src;
+    const uint8_t *heap_src;
+    int64_t skipped;
+    Outcome call0;              /* call 0 at the full budget */
+    double best_ns;
+} ResumeVariant;
+
+/* Run a call the way a host does: a budget below `skipped` runs the generic program; any other
+ * enters the resume program with the snapshot registers, stack and heap and the budget less
+ * `skipped`. Returns 1 when the generic program ran. */
+static int run_resume(Fixture *fx, const TrjittHostProgram *generic, const ResumeVariant *v,
+                      const uint8_t *initial_input, int64_t cu, Outcome *o) {
+    TrjittNativeCtx ctx;
+    prepare(fx, initial_input, cu, &ctx);
+    if (cu < v->skipped) {
+        int64_t rc = trjitt_host_exec(generic, &ctx);
+        capture(o, rc, &ctx, fx);
+        return 1;
+    }
+    memcpy(ctx.regs, v->regs, sizeof(ctx.regs));
+    memcpy(fx->stack, v->stack_src, STACK_CAP);
+    memcpy(fx->heap, v->heap_src, HEAP_CAP);
+    ctx.cu = cu - v->skipped;
+    int64_t rc = trjitt_host_exec(v->prog, &ctx);
+    capture(o, rc, &ctx, fx);
+    return 0;
+}
+
+static size_t count_diff(const uint8_t *a, const uint8_t *b, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) n += a[i] != b[i];
+    return n;
+}
+
 enum {
     D_RC = 1, D_EXIT = 2, D_CU = 4, D_R0 = 8, D_HALT = 16, D_INPUT = 32, D_STACK = 64, D_HEAP = 128,
     D_ALL = 255
@@ -881,9 +941,9 @@ static void describe_buffer_diff(const char *name, const uint8_t *a, const uint8
 
 static void describe_diff(const char *a_name, const Outcome *a, const char *b_name, const Outcome *b,
                           size_t input_len) {
-    printf("           %-11s rc=%" PRId64 " exit=%u cu=%" PRId64 " r0=0x%" PRIx64 " halt_pc=%" PRIu64 "\n",
+    printf("           %-13s rc=%" PRId64 " exit=%u cu=%" PRId64 " r0=0x%" PRIx64 " halt_pc=%" PRIu64 "\n",
            a_name, a->rc, a->exit_code, a->cu, a->r0, a->halt_pc);
-    printf("           %-11s rc=%" PRId64 " exit=%u cu=%" PRId64 " r0=0x%" PRIx64 " halt_pc=%" PRIu64 "\n",
+    printf("           %-13s rc=%" PRId64 " exit=%u cu=%" PRId64 " r0=0x%" PRIx64 " halt_pc=%" PRIu64 "\n",
            b_name, b->rc, b->exit_code, b->cu, b->r0, b->halt_pc);
     describe_buffer_diff("input", a->input, b->input, input_len);
     describe_buffer_diff("stack", a->stack, b->stack, STACK_CAP);
@@ -903,12 +963,14 @@ typedef struct Spans {
     size_t len[MAX_SPANS];
 } Spans;
 
-/* Cover every byte where `a` or `b` differs from `pristine`. */
-static void spans_build(Spans *sp, const uint8_t *pristine, const uint8_t *a, const uint8_t *b,
-                        size_t len) {
+/* Cover every byte where one of `others` differs from `pristine`. */
+static void spans_build(Spans *sp, const uint8_t *pristine, const uint8_t *const *others,
+                        size_t n_others, size_t len) {
     sp->n = 0;
     for (size_t i = 0; i < len; i++) {
-        if (pristine[i] == a[i] && pristine[i] == b[i]) continue;
+        int differs = 0;
+        for (size_t k = 0; k < n_others; k++) differs |= others[k][i] != pristine[i];
+        if (!differs) continue;
         if (sp->n > 0 && i - (sp->off[sp->n - 1] + sp->len[sp->n - 1]) < SPAN_GAP) {
             sp->len[sp->n - 1] = i + 1U - sp->off[sp->n - 1];
         } else if (sp->n == MAX_SPANS) {
@@ -947,22 +1009,35 @@ static void sort_u64(uint64_t *v, size_t n) {
     }
 }
 
-/* One timing round. `prog == NULL` measures the restore and context setup alone. */
-static uint64_t timed_round(const TrjittHostProgram *prog, Fixture *fx, const RestorePlan *plan,
-                            const uint8_t *initial_input, const TrjittNativeCtx *pristine_ctx,
-                            const Outcome *expect, uint32_t iters, uint64_t *unexpected) {
+/* One timed program: the initial stack and heap its calls start from (the pristine images, or
+ * the snapshot for a resume program), its entry context, and the outcome every call must have.
+ * Every program restores the same spans, so the restore cost is the same for all of them. */
+typedef struct TimedCase {
+    const char *name;
+    const TrjittHostProgram *prog;      /* NULL: restore and context setup alone */
+    const uint8_t *stack_src;
+    const uint8_t *heap_src;
+    TrjittNativeCtx ctx;
+    const Outcome *expect;
+    uint64_t t[TIMING_ROUNDS];
+    double best_ns;
+    double med_ns;
+} TimedCase;
+
+static uint64_t timed_round(const TimedCase *c, Fixture *fx, const RestorePlan *plan,
+                            const uint8_t *initial_input, uint32_t iters, uint64_t *unexpected) {
     volatile int64_t sink = 0;
     uint64_t t0 = now_ns();
     for (uint32_t i = 0; i < iters; i++) {
         spans_restore(&plan->input, fx->input, initial_input);
-        spans_restore(&plan->stack, fx->stack, fx->zero_stack);
-        spans_restore(&plan->heap, fx->heap, fx->zero_heap);
+        spans_restore(&plan->stack, fx->stack, c->stack_src);
+        spans_restore(&plan->heap, fx->heap, c->heap_src);
         fx->env.heap_bump = 0;
         fx->env.log_calls = 0;
-        TrjittNativeCtx ctx = *pristine_ctx;
-        if (prog != NULL) {
-            int64_t rc = trjitt_host_exec(prog, &ctx);
-            if (rc != expect->rc || ctx.cu != expect->cu) (*unexpected)++;
+        TrjittNativeCtx ctx = c->ctx;
+        if (c->prog != NULL) {
+            int64_t rc = trjitt_host_exec(c->prog, &ctx);
+            if (rc != c->expect->rc || ctx.cu != c->expect->cu) (*unexpected)++;
         }
         sink += ctx.cu;
     }
@@ -972,18 +1047,18 @@ static uint64_t timed_round(const TrjittHostProgram *prog, Fixture *fx, const Re
 }
 
 /* After a round: the working buffers hold the expected final state, and the restore plan
- * brings them back to the initial state exactly. */
-static int round_state_ok(Fixture *fx, const RestorePlan *plan, const uint8_t *initial_input,
-                          const Outcome *expect) {
-    int ok = memcmp(fx->input, expect->input, fx->input_len) == 0 &&
-             memcmp(fx->stack, expect->stack, STACK_CAP) == 0 &&
-             memcmp(fx->heap, expect->heap, HEAP_CAP) == 0;
+ * brings them back to the program's initial state exactly. */
+static int round_state_ok(const TimedCase *c, Fixture *fx, const RestorePlan *plan,
+                          const uint8_t *initial_input) {
+    int ok = memcmp(fx->input, c->expect->input, fx->input_len) == 0 &&
+             memcmp(fx->stack, c->expect->stack, STACK_CAP) == 0 &&
+             memcmp(fx->heap, c->expect->heap, HEAP_CAP) == 0;
     spans_restore(&plan->input, fx->input, initial_input);
-    spans_restore(&plan->stack, fx->stack, fx->zero_stack);
-    spans_restore(&plan->heap, fx->heap, fx->zero_heap);
+    spans_restore(&plan->stack, fx->stack, c->stack_src);
+    spans_restore(&plan->heap, fx->heap, c->heap_src);
     return ok && memcmp(fx->input, initial_input, fx->input_len) == 0 &&
-           memcmp(fx->stack, fx->zero_stack, STACK_CAP) == 0 &&
-           memcmp(fx->heap, fx->zero_heap, HEAP_CAP) == 0;
+           memcmp(fx->stack, c->stack_src, STACK_CAP) == 0 &&
+           memcmp(fx->heap, c->heap_src, HEAP_CAP) == 0;
 }
 
 /* ============================================================================
@@ -1007,7 +1082,11 @@ static int budget_selected(int64_t budget, int64_t used, int64_t prefix_steps) {
            llabs(budget - prefix_steps) <= 2;
 }
 
-static void run_envelope(const char *label, const char *elf_path, int token_2022_fee) {
+/* `token_2022` selects the program id the accounts are owned by; `fee_ext` gives the mint a
+ * TransferFeeConfig extension and the token accounts their TransferFeeAmount records. Without
+ * it the mint is the 82-byte base mint and the token accounts are the 165-byte base accounts
+ * for either program. */
+static void run_envelope(const char *label, const char *elf_path, int token_2022, int fee_ext) {
     int failures_before = g_failures;
     printf("== %s ==\n", label);
 
@@ -1060,7 +1139,7 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
     int shape_ok = 1;
     for (int i = 0; i < N_CALLS; i++) {
         inputs[i] = (uint8_t *)xcalloc(INPUT_CAP);
-        InputLayout li = build_transfer_checked_input(inputs[i], token_2022_fee, AMOUNTS[i],
+        InputLayout li = build_transfer_checked_input(inputs[i], token_2022, fee_ext, AMOUNTS[i],
                                                       SRC_BALANCES[i], DST_BALANCES[i], 6U);
         if (i == 0) lay = li;
         else if (li.len != lay.len || li.ix_data_off != lay.ix_data_off) shape_ok = 0;
@@ -1089,6 +1168,23 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
     uint64_t generic_code_len = 0, specialized_code_len = 0;
     size_t frozen = 0;
     double best_gen_ns = 0.0, best_spec_ns = 0.0;
+
+    /* The callback above gives `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_`,
+     * `sol_log_`, `sol_log_64_` and `sol_log_compute_units_` their standard effect on registers
+     * and memory whenever it continues (snapshot copy, low-byte fill, first-difference `i32`
+     * through `r4`, `r0 = 0`, no other register touched), so the flag is truthful for this host
+     * and both settings are exercised. */
+    ResumeVariant rv[N_RESUME];
+    memset(rv, 0, sizeof(rv));
+    rv[0].name = "resume";
+    rv[0].flags = 0U;
+    rv[1].name = "resume+stdmem";
+    rv[1].flags = TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS;
+    for (int v = 0; v < N_RESUME; v++) {
+        rv[v].stack_snap = (uint8_t *)xcalloc(STACK_CAP);
+        rv[v].heap_snap  = (uint8_t *)xcalloc(HEAP_CAP);
+        outcome_alloc(&rv[v].call0, lay.len);
+    }
 
     /* 2. Generic program on every call. */
     const TrjittHostConfig cfg = {
@@ -1121,13 +1217,13 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
                  i, g->rc, g->exit_code, g->r0, g->halt_pc, g->cu);
         } else {
             uint64_t fee = 0;
-            if (token_2022_fee) {
+            if (fee_ext) {
                 fee = (AMOUNTS[i] * 100ULL + 9999ULL) / 10000ULL;
                 if (fee > 5000ULL) fee = 5000ULL;
             }
             uint64_t new_src = rd_u64(g->input + lay.src_data_off + 64);
             uint64_t new_dst = rd_u64(g->input + lay.dst_data_off + 64);
-            uint64_t withheld = token_2022_fee ? rd_u64(g->input + lay.dst_data_off + 174) : 0;
+            uint64_t withheld = fee_ext ? rd_u64(g->input + lay.dst_data_off + 174) : 0;
             if (new_src != SRC_BALANCES[i] - AMOUNTS[i] ||
                 new_dst != DST_BALANCES[i] + AMOUNTS[i] - fee || withheld != fee) {
                 fail("generic call %d token accounting: source %" PRIu64 " (want %" PRIu64
@@ -1239,7 +1335,7 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
             /* The native path uses a residual only when it keeps no indirect call. SPL Token
              * must specialize; Token-2022 keeps one today and returns the unspecialized
              * program, on which every parity check below still has to hold. */
-            if (!token_2022_fee) {
+            if (!token_2022) {
                 fail("NOT CERTIFIED: the returned program is the unspecialized one");
             } else {
                 printf("  note: not specialized (residual keeps an indirect call); "
@@ -1250,6 +1346,71 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
             info.path_slots > info.total_slots) {
             fail("implausible TrjittSlotSpecInfo (program has %" PRIu64 " slots)", lp->text_len / 8U);
         }
+    }
+
+    /* 4b. Snapshot resume with the same template and mask, under both flag settings. */
+    for (int v = 0; v < N_RESUME; v++) {
+        ResumeVariant *r = &rv[v];
+        const TrjittSlotResumeInfo *ri = &r->info;
+        TrjittNativeCtx tmpl;
+        prepare(&fx, inputs[0], CU_LIMIT, &tmpl);
+        uint64_t t0 = now_ns();
+        rc = trjitt_host_specialize_resume(lp->text, lp->text_len, lp->entry_pc, lp->sbpf_ver,
+                                           &cfg, &tmpl, mask, SLOT_SPEC_MAX_PREFIX_STEPS, r->flags,
+                                           &r->info, r->stack_snap, r->heap_snap, &r->prog);
+        double resume_ms = (double)(now_ns() - t0) / 1e6;
+        if (rc != 0 || r->prog == NULL) {
+            fail("trjitt_host_specialize_resume (%s, flags=0x%x) rc=%" PRId64, r->name, r->flags, rc);
+            if (r->prog != NULL) trjitt_host_free(r->prog);
+            r->prog = NULL;
+            continue;
+        }
+        r->code_len = trjitt_host_code_len(r->prog);
+        printf("  %s: rc=0 ok=%u skipped_steps=%u resume_pc=%u residual_prefix_steps=%u kept_slots=%u"
+               " total_slots=%u cpi_free=%u syscall_free=%u (flags=0x%x, %.1f ms)\n",
+               r->name, ri->ok, ri->skipped_steps, ri->resume_pc, ri->residual_prefix_steps,
+               ri->kept_slots, ri->total_slots, ri->cpi_free, ri->syscall_free, r->flags, resume_ms);
+        printf("  %s: regs", r->name);
+        for (int k = 0; k < 11; k++) printf(" r%d=0x%" PRIx64, k, ri->regs[k]);
+        printf("\n");
+        printf("  %s: native code %" PRIu64 " B (generic %" PRIu64 " B); snapshot differs from the template in"
+               " %zu stack and %zu heap byte(s)\n",
+               r->name, r->code_len, generic_code_len,
+               count_diff(r->stack_snap, fx.zero_stack, STACK_CAP),
+               count_diff(r->heap_snap, fx.zero_heap, HEAP_CAP));
+        if (ri->ok != 0U) {
+            memcpy(r->regs, ri->regs, sizeof(r->regs));
+            r->stack_src = r->stack_snap;
+            r->heap_src  = r->heap_snap;
+            r->skipped   = (int64_t)ri->skipped_steps;
+        } else {
+            memcpy(r->regs, tmpl.regs, sizeof(r->regs));
+            r->stack_src = fx.zero_stack;
+            r->heap_src  = fx.zero_heap;
+            r->skipped   = 0;
+            printf("  %s: note: ok=0, the returned program is the unspecialized one; "
+                   "the checks below enter it as such\n", r->name);
+        }
+        if (ri->total_slots != lp->text_len / 8U || ri->kept_slots > ri->total_slots ||
+            (ri->ok != 0U && (ri->resume_pc >= ri->total_slots || (int64_t)ri->skipped_steps > used))) {
+            fail("implausible TrjittSlotResumeInfo (%s; program has %" PRIu64 " slots, call 0 uses %" PRId64 " CU)",
+                 r->name, lp->text_len / 8U, used);
+        }
+    }
+    printf("  leaf facts (informational):");
+    for (int v = 0; v < N_RESUME; v++) {
+        if (rv[v].prog == NULL) continue;
+        printf(" %s cpi_free=%u syscall_free=%u;", rv[v].name, rv[v].info.cpi_free, rv[v].info.syscall_free);
+    }
+    printf("\n");
+    if (token_2022 && !fee_ext && rv[0].prog != NULL && rv[1].prog != NULL) {
+        /* With no extension every path of the template prefix reaches the program's exit once
+         * the memory syscalls are stepped through; without the flag the prefix stops at the
+         * first syscall. Reported, not required. */
+        int as_expected = rv[0].info.ok == 0U && rv[1].info.ok == 1U && rv[1].info.cpi_free == 1U;
+        printf("  expectation (informational): %s ok=%u (expected 0); %s ok=%u cpi_free=%u (expected 1, 1): %s\n",
+               rv[0].name, rv[0].info.ok, rv[1].name, rv[1].info.ok, rv[1].info.cpi_free,
+               as_expected ? "as expected" : "NOT as expected");
     }
 
     /* 5. Specialized program on every call. */
@@ -1265,15 +1426,40 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
                 same++;
             }
         }
-        printf("  parity: %d of %d calls identical (exit code, CU, r0, halt pc, input, stack, heap)\n",
+        printf("  parity: specialized: %d of %d calls identical (exit code, CU, r0, halt pc, input, stack, heap)\n",
                same, N_CALLS);
+    }
+    for (int v = 0; v < N_RESUME; v++) {
+        ResumeVariant *r = &rv[v];
+        if (r->prog == NULL) continue;
+        int same = 0;
+        for (int i = 0; i < N_CALLS; i++) {
+            Outcome *o = (i == 0) ? &r->call0 : &tmp_b;
+            (void)run_resume(&fx, generic, r, inputs[i], CU_LIMIT, o);
+            unsigned d = diff_outcomes(&gen[i], o, lay.len) & required_bits(&gen[i], D_ALL);
+            if (d != 0) {
+                fail("%s call %d differs from generic (mask 0x%02x)", r->name, i, d);
+                describe_diff("generic", &gen[i], r->name, o, lay.len);
+            } else {
+                same++;
+            }
+        }
+        printf("  parity: %s: %d of %d calls identical, %s\n", r->name, same, N_CALLS,
+               r->info.ok != 0U ? "entered from the snapshot" : "entered as the unspecialized program");
     }
 
     /* 6. Compute-unit boundaries on call 0. */
     {
         int64_t tested = 0, mismatched = 0, stack_heap_only = 0;
+        int64_t r_resumed[N_RESUME] = {0}, r_fallback[N_RESUME] = {0}, r_mismatched[N_RESUME] = {0};
+        int64_t r_stack_heap_only[N_RESUME] = {0};
         for (int64_t budget = 0; budget <= used + 1; budget++) {
-            if (!budget_selected(budget, used, (int64_t)info.prefix_steps)) continue;
+            int selected = budget_selected(budget, used, (int64_t)info.prefix_steps);
+            for (int v = 0; v < N_RESUME; v++) {
+                int64_t residual_end = rv[v].skipped + (int64_t)rv[v].info.residual_prefix_steps;
+                if (llabs(budget - rv[v].skipped) <= 2 || llabs(budget - residual_end) <= 2) selected = 1;
+            }
+            if (!selected) continue;
             run_host(&fx, generic, inputs[0], budget, &tmp_a);
             run_host(&fx, specialized, inputs[0], budget, &tmp_b);
             unsigned d = diff_outcomes(&tmp_a, &tmp_b, lay.len);
@@ -1290,13 +1476,44 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
             } else if ((d & (D_STACK | D_HEAP)) != 0) {
                 stack_heap_only++;
             }
+            for (int v = 0; v < N_RESUME; v++) {
+                const ResumeVariant *r = &rv[v];
+                if (r->prog == NULL) continue;
+                if (run_resume(&fx, generic, r, inputs[0], budget, &tmp_b)) r_fallback[v]++;
+                else r_resumed[v]++;
+                d = diff_outcomes(&tmp_a, &tmp_b, lay.len);
+                req = d & required_bits(&tmp_a, D_RC | D_EXIT | D_CU | D_R0 | D_HALT | D_INPUT);
+                if (req != 0) {
+                    if (r_mismatched[v] < 5) {
+                        fail("%s: budget %" PRId64 " differs (mask 0x%02x)", r->name, budget, req);
+                        describe_diff("generic", &tmp_a, r->name, &tmp_b, lay.len);
+                    } else {
+                        g_failures++;
+                    }
+                    r_mismatched[v]++;
+                } else if ((d & (D_STACK | D_HEAP)) != 0) {
+                    r_stack_heap_only[v]++;
+                }
+            }
         }
-        printf("  budgets: %" PRId64 " budgets in [0, %" PRId64 "], %" PRId64
+        printf("  budgets: specialized: %" PRId64 " budgets in [0, %" PRId64 "], %" PRId64
                " mismatched (exit code, CU, halt pc, input; r0 on success)\n",
                tested, used + 1, mismatched);
         if (stack_heap_only > 0) {
             printf("  budgets: note: %" PRId64 " budget(s) agree on the above but leave different stack or heap bytes\n",
                    stack_heap_only);
+        }
+        for (int v = 0; v < N_RESUME; v++) {
+            if (rv[v].prog == NULL) continue;
+            printf("  budgets: %s: %" PRId64 " budgets in [0, %" PRId64 "]: %" PRId64
+                   " fallback (budget < skipped_steps = %" PRId64 ", generic program), %" PRId64
+                   " resumed, %" PRId64 " mismatched\n",
+                   rv[v].name, r_fallback[v] + r_resumed[v], used + 1, r_fallback[v], rv[v].skipped,
+                   r_resumed[v], r_mismatched[v]);
+            if (r_stack_heap_only[v] > 0) {
+                printf("  budgets: note: %s: %" PRId64 " budget(s) agree on the above but leave different"
+                       " stack or heap bytes\n", rv[v].name, r_stack_heap_only[v]);
+            }
         }
     }
 
@@ -1325,79 +1542,123 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
         }
     }
 
-    /* 8. Timing on call 0. */
+    /* 8. Timing on call 0: generic, specialized and each resume program, interleaved. */
     {
-        RestorePlan plan;
-        spans_build(&plan.input, inputs[0], gen[0].input, spec[0].input, lay.len);
-        spans_build(&plan.stack, fx.zero_stack, gen[0].stack, spec[0].stack, STACK_CAP);
-        spans_build(&plan.heap, fx.zero_heap, gen[0].heap, spec[0].heap, HEAP_CAP);
-        size_t restore_bytes = spans_bytes(&plan.input) + spans_bytes(&plan.stack) + spans_bytes(&plan.heap);
-
+        TimedCase cases[2 + N_RESUME], base;
+        const ResumeVariant *case_rv[2 + N_RESUME] = {0};
+        size_t n_cases = 0;
         TrjittNativeCtx pristine_ctx;
         prepare(&fx, inputs[0], CU_LIMIT, &pristine_ctx);
+
+        memset(cases, 0, sizeof(cases));
+        cases[n_cases++] = (TimedCase){ .name = "generic", .prog = generic, .stack_src = fx.zero_stack,
+                                        .heap_src = fx.zero_heap, .ctx = pristine_ctx, .expect = &gen[0] };
+        cases[n_cases++] = (TimedCase){ .name = "specialized", .prog = specialized, .stack_src = fx.zero_stack,
+                                        .heap_src = fx.zero_heap, .ctx = pristine_ctx, .expect = &spec[0] };
+        for (int v = 0; v < N_RESUME; v++) {
+            const ResumeVariant *r = &rv[v];
+            if (r->prog == NULL || r->skipped > CU_LIMIT) continue;
+            TimedCase *c = &cases[n_cases];
+            *c = (TimedCase){ .name = r->name, .prog = r->prog, .stack_src = r->stack_src,
+                              .heap_src = r->heap_src, .ctx = pristine_ctx, .expect = &r->call0 };
+            memcpy(c->ctx.regs, r->regs, sizeof(c->ctx.regs));
+            c->ctx.cu = CU_LIMIT - r->skipped;
+            case_rv[n_cases++] = r;
+        }
+        base = (TimedCase){ .name = "restore", .prog = NULL, .stack_src = fx.zero_stack,
+                            .heap_src = fx.zero_heap, .ctx = pristine_ctx, .expect = &gen[0] };
+
+        /* One restore plan for every program: each byte any of them finds or leaves different
+         * from the pristine images, so a resume program's snapshot bytes are restored too. */
+        RestorePlan plan;
+        const uint8_t *in_bufs[2 + N_RESUME], *st_bufs[2 * (2 + N_RESUME)], *hp_bufs[2 * (2 + N_RESUME)];
+        size_t n_in = 0, n_st = 0, n_hp = 0;
+        for (size_t k = 0; k < n_cases; k++) {
+            in_bufs[n_in++] = cases[k].expect->input;
+            st_bufs[n_st++] = cases[k].expect->stack;
+            st_bufs[n_st++] = cases[k].stack_src;
+            hp_bufs[n_hp++] = cases[k].expect->heap;
+            hp_bufs[n_hp++] = cases[k].heap_src;
+        }
+        spans_build(&plan.input, inputs[0], in_bufs, n_in, lay.len);
+        spans_build(&plan.stack, fx.zero_stack, st_bufs, n_st, STACK_CAP);
+        spans_build(&plan.heap, fx.zero_heap, hp_bufs, n_hp, HEAP_CAP);
+        size_t restore_bytes = spans_bytes(&plan.input) + spans_bytes(&plan.stack) + spans_bytes(&plan.heap);
+
         const uint32_t iters = SLOT_SPEC_TIMING_ITERS;
         uint64_t unexpected = 0, best_base = UINT64_MAX;
-        uint64_t t_gen[TIMING_ROUNDS], t_spec[TIMING_ROUNDS];
         int state_ok = 1;
 
-        (void)timed_round(generic, &fx, &plan, inputs[0], &pristine_ctx, &gen[0], 256U, &unexpected);
-        state_ok &= round_state_ok(&fx, &plan, inputs[0], &gen[0]);
-        (void)timed_round(specialized, &fx, &plan, inputs[0], &pristine_ctx, &spec[0], 256U, &unexpected);
-        state_ok &= round_state_ok(&fx, &plan, inputs[0], &spec[0]);
-
+        for (size_t k = 0; k < n_cases; k++) {
+            (void)timed_round(&cases[k], &fx, &plan, inputs[0], 256U, &unexpected);
+            state_ok &= round_state_ok(&cases[k], &fx, &plan, inputs[0]);
+        }
         for (int round = 0; round < TIMING_ROUNDS; round++) {
-            for (int k = 0; k < 2; k++) {
-                int do_generic = ((round + k) & 1) == 0;
-                const TrjittHostProgram *p = do_generic ? generic : specialized;
-                const Outcome *expect = do_generic ? &gen[0] : &spec[0];
-                uint64_t dt = timed_round(p, &fx, &plan, inputs[0], &pristine_ctx, expect, iters, &unexpected);
-                state_ok &= round_state_ok(&fx, &plan, inputs[0], expect);
-                if (do_generic) t_gen[round] = dt;
-                else            t_spec[round] = dt;
+            for (size_t j = 0; j < n_cases; j++) {
+                TimedCase *c = &cases[((size_t)round + j) % n_cases];
+                c->t[round] = timed_round(c, &fx, &plan, inputs[0], iters, &unexpected);
+                state_ok &= round_state_ok(c, &fx, &plan, inputs[0]);
             }
-            uint64_t dt = timed_round(NULL, &fx, &plan, inputs[0], &pristine_ctx, &gen[0], iters, &unexpected);
+            uint64_t dt = timed_round(&base, &fx, &plan, inputs[0], iters, &unexpected);
             if (dt < best_base) best_base = dt;
         }
         if (unexpected != 0) fail("%" PRIu64 " timed execution(s) returned an unexpected rc or CU", unexpected);
         if (!state_ok) fail("timed executions did not start from, or end in, the reference state");
 
-        sort_u64(t_gen, TIMING_ROUNDS);
-        sort_u64(t_spec, TIMING_ROUNDS);
-        best_gen_ns = (double)t_gen[0] / (double)iters;
-        best_spec_ns = (double)t_spec[0] / (double)iters;
-        double med_gen_ns = (double)t_gen[TIMING_ROUNDS / 2] / (double)iters;
-        double med_spec_ns = (double)t_spec[TIMING_ROUNDS / 2] / (double)iters;
-        double base_ns = (double)best_base / (double)iters;
-        printf("  timing: best of %d x %u, interleaved; %zu B restored per call\n",
-               TIMING_ROUNDS, (unsigned)iters, restore_bytes);
-        printf("  timing: generic %.1f ns/call, specialized %.1f ns/call, specialized/generic %.3f (%.3fx)\n",
-               best_gen_ns, best_spec_ns, best_spec_ns / best_gen_ns, best_gen_ns / best_spec_ns);
-        if (best_gen_ns > base_ns && best_spec_ns > base_ns) {
-            printf("  timing: restore alone %.1f ns/call; net of it generic %.1f, specialized %.1f, ratio %.3f (%.3fx)\n",
-                   base_ns, best_gen_ns - base_ns, best_spec_ns - base_ns,
-                   (best_spec_ns - base_ns) / (best_gen_ns - base_ns),
-                   (best_gen_ns - base_ns) / (best_spec_ns - base_ns));
-        } else {
-            printf("  timing: restore alone %.1f ns/call\n", base_ns);
-        }
         /* Rounds of one program that disagree mean the machine was busy, and then the best of
-         * each side is not a comparison of the two programs. */
-        printf("  timing: median round generic %.1f, specialized %.1f ns/call%s\n", med_gen_ns, med_spec_ns,
-               (med_gen_ns > 1.2 * best_gen_ns || med_spec_ns > 1.2 * best_spec_ns)
-                   ? "  ** NOISY: rounds differ by more than 20%, rerun on a quiet machine **" : "");
+         * each program is not a comparison of the programs. */
+        int noisy = 0;
+        for (size_t k = 0; k < n_cases; k++) {
+            sort_u64(cases[k].t, TIMING_ROUNDS);
+            cases[k].best_ns = (double)cases[k].t[0] / (double)iters;
+            cases[k].med_ns  = (double)cases[k].t[TIMING_ROUNDS / 2] / (double)iters;
+            if (cases[k].med_ns > 1.2 * cases[k].best_ns) noisy = 1;
+            if (case_rv[k] != NULL) rv[case_rv[k] - rv].best_ns = cases[k].best_ns;
+        }
+        best_gen_ns  = cases[0].best_ns;
+        best_spec_ns = cases[1].best_ns;
+        double base_ns = (double)best_base / (double)iters;
+        printf("  timing: best of %d x %u, %zu programs interleaved; %zu B restored per call,"
+               " restore alone %.1f ns/call\n",
+               TIMING_ROUNDS, (unsigned)iters, n_cases, restore_bytes, base_ns);
+        for (size_t k = 0; k < n_cases; k++) {
+            const TimedCase *c = &cases[k];
+            printf("  timing: %-13s %8.1f ns/call, %.3f of generic (%.3fx)", c->name, c->best_ns,
+                   c->best_ns / best_gen_ns, best_gen_ns / c->best_ns);
+            if (best_gen_ns > base_ns && c->best_ns > base_ns) {
+                printf("; net of restore %8.1f, %.3f of generic (%.3fx)", c->best_ns - base_ns,
+                       (c->best_ns - base_ns) / (best_gen_ns - base_ns),
+                       (best_gen_ns - base_ns) / (c->best_ns - base_ns));
+            }
+            printf("; median round %8.1f\n", c->med_ns);
+        }
+        if (noisy) {
+            printf("  timing: ** NOISY: a program's rounds differ by more than 20%%, rerun on a quiet machine **\n");
+        }
     }
 
 cleanup:
     /* 9. Summary. */
     if (g_failures == failures_before) {
         printf("%s: PASS (certified=%u, prefix %u steps, %zu/%zu input bytes frozen, native %" PRIu64
-               " -> %" PRIu64 " B, %.1f -> %.1f ns/call)\n\n",
+               " -> %" PRIu64 " B, %.1f -> %.1f ns/call",
                label, info.certified, info.prefix_steps, frozen, lay.len, generic_code_len,
                specialized_code_len, best_gen_ns, best_spec_ns);
+        for (int v = 0; v < N_RESUME; v++) {
+            printf("; %s ok=%u skips %u CU, %" PRIu64 " B, %.1f ns/call", rv[v].name, rv[v].info.ok,
+                   rv[v].info.skipped_steps, rv[v].code_len, rv[v].best_ns);
+        }
+        printf(")\n\n");
     } else {
         printf("%s: FAIL (%d failed check(s))\n\n", label, g_failures - failures_before);
     }
 
+    for (int v = 0; v < N_RESUME; v++) {
+        if (rv[v].prog != NULL) trjitt_host_free(rv[v].prog);
+        free(rv[v].stack_snap);
+        free(rv[v].heap_snap);
+        outcome_free(&rv[v].call0);
+    }
     if (specialized != NULL) trjitt_host_free(specialized);
     if (generic != NULL) trjitt_host_free(generic);
     if (elf_handle != NULL) lean_svm_jit_free_program(elf_handle);
@@ -1430,9 +1691,11 @@ int main(void) {
         fail("Murmur3-32 self-check");
     }
 
-    run_envelope("spl_token.so/TransferChecked", "corpus/mainnet/spl_token.so", 0);
+    run_envelope("spl_token.so/TransferChecked", "corpus/mainnet/spl_token.so", 0, 0);
     run_envelope("spl_token_2022.so/TransferChecked+TransferFeeConfig",
-                 "corpus/mainnet/spl_token_2022.so", 1);
+                 "corpus/mainnet/spl_token_2022.so", 1, 1);
+    run_envelope("spl_token_2022.so/TransferChecked (plain mint)",
+                 "corpus/mainnet/spl_token_2022.so", 1, 0);
 
     printf("slot_spec_conformance: %s\n", g_failures == 0 ? "PASS" : "FAIL");
     return g_failures == 0 ? 0 : 1;

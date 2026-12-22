@@ -34,8 +34,8 @@ structure MemInv (ver : Version) (arena : NativeArena) (env : HostEnv) (fixed ca
     (fb : BitVec 64) (ret : Stk) (st : PackedIrState) (s : ArmState) : Prop where
   inv    : Arm64Rel.Inv arena fixed calls fb ret st s
   site   : Site arena env fb
-  -- 16 bytes for the slot's own push, 48 for the store helper's and 112 for its host call
-  room   : env.stack.base.toNat + 176 + ret.off st.vm.frames.size ≤ fb.toNat
+  -- 16 bytes for the slot's own push or a replay's stub, 16 for the cold stepper's, 48 for the store helper's and 112 for its host call
+  room   : env.stack.base.toNat + 192 + ret.off st.vm.frames.size ≤ fb.toNat
   mapped : ∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧
              HostMem ver env L st.vm.mem fb.toNat s
 
@@ -51,7 +51,7 @@ theorem MemInv.sp_toNat (h : MemInv ver arena env fixed calls fb ret st s) :
   omega
 
 theorem MemInv.stackRoom (h : MemInv ver arena env fixed calls fb ret st s) :
-    env.stack.base.toNat + 176 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ fb.toNat := by
+    env.stack.base.toNat + 192 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ fb.toNat := by
   have hr := h.room
   have ht := h.site.top
   rw [h.sp_toNat]
@@ -79,17 +79,16 @@ theorem memInv_quiet (hq : Quiet st s st' t) (h : MemInv ver arena env fixed cal
   rw [hm]
   exact hg.congr h.site.wf hmem
 
-/-- **A slow load preserves the invariant**: the 48 stack bytes it writes lie below every saved
-    caller frame, and the remembered ext-region index is not a field the invariant reads. -/
-theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
-    (hq : SlowLoaded (gprOf dst) st s st' t) (h : MemInv ver arena env fixed calls fb ret st s) :
+/-- Host code that writes no register the invariant reads, and memory only in the 48 bytes below `sp` and in the remembered
+    ext-region index, preserves the invariant: those bytes lie below every saved caller frame, and the index is not a field it reads. -/
+theorem memInv_low (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames) (h10 : st'.vm.getReg 10 = st.vm.getReg 10)
+    (reg : ∀ rn : BitVec 5, rn ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s)
+    (kept : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) (h : MemInv ver arena env fixed calls fb ret st s) :
     MemInv ver arena env fixed calls fb ret st' t := by
-  obtain ⟨hk, hm, hfr, h10⟩ := hq
   obtain ⟨L, hp, hL, hg, htab, htr⟩ := h.mapped
   have hsr := h.stackRoom
   have htp := h.site.top
   have hx0 : r (.GPR xCtx) s = env.ctx := h.inv.ctx.1.trans h.site.ctx
-  have kept : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a := hx0 ▸ hk.mem
   have hcs := h.site.wf.ctx_stack
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
@@ -97,14 +96,6 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
   have hsp := h.sp_toNat
   have hroom := h.room
   have hfb := fb.isLt
-  -- registers the invariant reads
-  have reg : ∀ rn : BitVec 5, rn ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)) →
-      r (.GPR rn) t = r (.GPR rn) s := by
-    intro rn hrn
-    have key : ∀ d : Fin 10, ∀ x ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)),
-        x ≠ xTmp1 ∧ x ≠ xTmp2 ∧ x ≠ xTmp3 ∧ x ≠ sbpfGpr d.val := by decide
-    obtain ⟨n1, n2, n3, n4⟩ := key ⟨dst.toNat, hd⟩ rn hrn
-    exact hk.gpr rn n1 n2 n3 (fun he => n4 (by injection he))
   -- every byte of the native stack at or above the stack pointer
   have hst := h.site.wf.stack_canon
   unfold HostSpan.canonicalLa48 la48UserLimit at hst
@@ -158,6 +149,18 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
     htr.congr h.site.wf (fun x hx => by
       have := h.site.wf.ready_apart hx
       exact kept x (by unfold Below48; omega) (by unfold Hint; omega))⟩
+
+/-- **A slow load preserves the invariant.** -/
+theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
+    (hq : SlowLoaded (gprOf dst) st s st' t) (h : MemInv ver arena env fixed calls fb ret st s) :
+    MemInv ver arena env fixed calls fb ret st' t := by
+  obtain ⟨hk, hm, hfr, h10⟩ := hq
+  have hx0 : r (.GPR xCtx) s = env.ctx := h.inv.ctx.1.trans h.site.ctx
+  refine memInv_low hm hfr h10 (fun rn hrn => ?_) (hx0 ▸ hk.mem) h
+  have key : ∀ d : Fin 10, ∀ x ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)),
+      x ≠ xTmp1 ∧ x ≠ xTmp2 ∧ x ≠ xTmp3 ∧ x ≠ sbpfGpr d.val := by decide
+  obtain ⟨n1, n2, n3, n4⟩ := key ⟨dst.toNat, hd⟩ rn hrn
+  exact hk.gpr rn n1 n2 n3 (fun he => n4 (by injection he))
 
 /-- **A slow store preserves the invariant.** The host callback may move ext regions, and the helper may
     refill the region tables; saved caller frames and the flat regions stay. -/
@@ -221,7 +224,7 @@ theorem MemInv.storeHere {sys : SyscallHandler} {H : HostCallContract ver env sy
     ∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧ StoreHere H L fb.toNat base J st.vm.mem s := by
   obtain ⟨L, hp, hm⟩ := h.mapped
   exact ⟨L, hp, hs, h.site.wf, hm, hw, h.inv.ctx.1.trans h.site.ctx, h.spAligned, congrArg BitVec.toNat h.inv.fp,
-    h.stackRoom.1, h.stackRoom.2, h.site.top⟩
+    Nat.le_trans (by omega) h.stackRoom.1, h.stackRoom.2, h.site.top⟩
 
 /-- A slow store keeps `MemInv`, as an effect on slot steps. -/
 theorem store_step_keeps {sys : SyscallHandler} {H : HostCallContract ver env sys} {base : BitVec 64}
@@ -243,6 +246,7 @@ theorem ldx_step_keeps {base : BitVec 64} {img : ByteArray} {ir : PackedIrProg} 
 
 #trjitt_verify_axioms ldx_step_keeps
 #trjitt_verify_axioms memInv_quiet
+#trjitt_verify_axioms memInv_low
 #trjitt_verify_axioms memInv_slowLoaded
 #trjitt_verify_axioms memInv_stored
 #trjitt_verify_axioms store_step_keeps

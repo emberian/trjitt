@@ -128,32 +128,43 @@ theorem halt_tail (g0 : Ground env sp fb) {vm : VmState} {M : Memory} {F : BitVe
     Go t (Leaving env sp fb lr dep base img vm E (T tgt)) :=
   (halt_tail_mem g0 Hd S C h h0 h12 h29 h31).mono fun _ h => h.1
 
-/-- The pieces of the halts. -/
+/-- The pieces of the halts, and the return of a slice's replay. -/
 structure HaltAt (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (P : Par) : Prop where
   ooc : ∃ k, LAt base img T n k (oocL P)
   div : ∃ k, LAt base img T n k (divL (lid n) P)
   av  : ∃ k, LAt base img T n k (avL P)
+  back : ∃ k, LAt base img T n k (backL P)
 
-/-- The pop of the return address, and the refund a slice's replay would get. -/
-theorem refund_run (hmd : md ≠ 1#64) (g0 : Ground env sp fb) {F : BitVec 4 → Option Bool} {M : Memory} (C : LAt base img T n k refundL) (h : On base img k ⟨G, F, M⟩ t)
+/-- The meter a trap leaves: a slice's replay gives back what is left of the block's debit. -/
+def paid (md rf cu : BitVec 64) : BitVec 64 := if md = 1#64 then cu + rf else cu
+
+theorem paid_other (h : md ≠ 1#64) : paid md rf cu = cu := ite_eq_right h
+
+/-- The pop of the return address, and the refund of a slice's replay. -/
+theorem refund_run (g0 : Ground env sp fb) {F : BitVec 4 → Option Bool} {M : Memory} (C : LAt base img T n k refundL) (h : On base img k ⟨G, F, M⟩ t)
     (L : Loop env sp fb dep pc md rf cu G) :
-    Go t (fun t' => ∃ G', On base img (k + 4) ⟨G', noF, M⟩ t' ∧ Same [30#5, 31#5] G G' ∧ G' 31#5 = sp ∧ G' 30#5 = extractLsb' 0 64 (Memory.read_bytes 16 (sp - 16#64) M)) := by
+    Go t (fun t' => ∃ G', On base img (k + 4) ⟨G', noF, M⟩ t' ∧ Same [12#5, 30#5, 31#5] G G' ∧ G' 31#5 = sp ∧ G' 12#5 = paid md rf cu) := by
   pieces [refundL] at C
-  obtain ⟨c1, c2, -⟩ := C
+  obtain ⟨c1, c2, c3⟩ := C
   refine Go.trans (h.run _ c1 ⟨by show Aligned (G 31#5) 4; rw [L.sp]; exact g0.align16, trivial, trivial⟩) fun u hu => ?_
-  have b : evalJcc64 .ne (.ofBitVec (G 3#5)) (.ofBitVec (zeroExtend 64 1#12)) = true := by rw [jcc_ne, L.md, decide_eq_false (show ¬ md = zeroExtend 64 1#12 from hmd)]; rfl
-  refine (hu.skip (n := 2) (by decide) c2.1 (congrArg some b)).mono fun u2 hu2 => ⟨hu2.sy.G, hu2.forget, by same, ?_, ?_⟩
-  · show G 31#5 + 16#64 = _
-    rw [L.sp, BitVec.sub_add_cancel]
-  · show extractLsb' 0 64 (Memory.read_bytes 16 (G 31#5) M) = _
-    rw [L.sp]
+  have b : evalJcc64 .ne (.ofBitVec (G 3#5)) (.ofBitVec (zeroExtend 64 1#12)) = !decide (md = 1#64) := by rw [jcc_ne, L.md]; rfl
+  have e31 : G 31#5 + 16#64 = sp := by rw [L.sp, BitVec.sub_add_cancel]
+  unfold paid
+  by_cases hmd : md = 1#64
+  · rw [ite_eq_left hmd]
+    refine Go.trans (hu.skip (n := 2) (b := false) (by decide) c2.1 (congrArg some (b.trans (by rw [decide_eq_true hmd]; first | done | rfl)))) fun u2 hu2 => ?_
+    refine ((show On base img (k + 2 + 1) hu.sy u2 from hu2).run _ c3 ⟨trivial, trivial⟩).mono fun u3 hu3 => ⟨hu3.sy.G, hu3.forget, by same, e31, ?_⟩
+    show G 12#5 + G 4#5 = _
+    rw [L.cu, L.rf]
+  · rw [ite_eq_right hmd]
+    exact (hu.skip (n := 2) (b := true) (by decide) c2.1 (congrArg some (b.trans (by rw [decide_eq_false hmd]; first | done | rfl)))).mono fun u2 hu2 => ⟨hu2.sy.G, hu2.forget, by same, e31, L.cu⟩
 
 /-- The exit of a halt code. -/
 def Par.exit (P : Par) (code : ExitCode) : UInt32 := if code = .outOfCompute then P.ooc else if code = .accessViolation then P.av else P.div
 
 /-- **From the label of a halt to its epilogue entry.** -/
-theorem halt_run (N : HaltAt base img T n P) (g0 : Ground env sp fb) (hmd : md ≠ 1#64) {code : ExitCode} {vm : VmState} {j : Nat} (hj : HaltLabel code j)
-    (h : Cold ver env sp fb lr dep E base img HL m (regOf vm) vm.pc md rf vm.cu.toBitVec rd (T (lid n j)) t) : Go t (Leaving env sp fb lr dep base img vm E (T (P.exit code))) := by
+theorem halt_run (N : HaltAt base img T n P) (g0 : Ground env sp fb) {code : ExitCode} {vm : VmState} {j : Nat} (hj : HaltLabel code j) (hmd : code = .outOfCompute → md ≠ 1#64)
+    (hcu : vm.cu.toBitVec = paid md rf cu) (h : Cold ver env sp fb lr dep E base img HL m (regOf vm) vm.pc md rf cu rd (T (lid n j)) t) : Go t (Leaving env sp fb lr dep base img vm E (T (P.exit code))) := by
   obtain ⟨G, h, L, -, Hd⟩ := h
   have hc := g0.lines.ctx
   rcases hj with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, hj⟩
@@ -163,7 +174,7 @@ theorem halt_run (N : HaltAt base img T n P) (g0 : Ground env sp fb) (hmd : md �
     obtain ⟨c1, c2⟩ := lat_append.mp C
     rw [c0.1] at h
     refine Go.trans (h.run _ c1 ⟨by show Aligned (G 31#5) 4; rw [L.sp]; exact g0.align16, trivial, trivial⟩) fun u hu => ?_
-    refine halt_tail g0 (M := hu.sy.M) Hd ?_ c2 hu L.ctx L.cu L.fb ?_
+    refine halt_tail g0 (M := hu.sy.M) Hd ?_ c2 hu L.ctx (L.cu.trans (by rw [hcu]; exact (ite_eq_right (hmd rfl)).symm)) L.fb ?_
     · show Side env.ctx vm.pc t.mem (Memory.write_bytes 8 (G 0#5 + zeroExtend 64 24#12 <<< 3) (G 2#5) t.mem)
       rw [L.ctx, L.pc]; exact Side.first hc
     show G 31#5 + 16#64 = _
@@ -174,11 +185,11 @@ theorem halt_run (N : HaltAt base img T n P) (g0 : Ground env sp fb) (hmd : md �
     obtain ⟨c1, C⟩ := lat_append.mp C
     obtain ⟨c2, c3⟩ := lat_append.mp C
     rw [c0.1] at h
-    refine Go.trans (refund_run hmd g0 c1 h L) fun u ⟨G1, hu, hs, e31, _⟩ => ?_
+    refine Go.trans (refund_run g0 c1 h L) fun u ⟨G1, hu, hs, e31, e12⟩ => ?_
     have x0 : G1 0#5 = env.ctx := (hs _ (by decide)).trans L.ctx
     have x2 : G1 2#5 = BitVec.ofNat 64 vm.pc := (hs _ (by decide)).trans L.pc
     refine Go.trans (hu.run _ c2 ⟨trivial, trivial, trivial, trivial, trivial⟩) fun u2 hu2 => ?_
-    refine halt_tail g0 (M := hu2.sy.M) Hd ?_ c3 hu2 x0 ((hs _ (by decide)).trans L.cu) ((hs _ (by decide)).trans L.fb) e31
+    refine halt_tail g0 (M := hu2.sy.M) Hd ?_ c3 hu2 x0 (e12.trans hcu.symm) ((hs _ (by decide)).trans L.fb) e31
     show Side env.ctx vm.pc t.mem (Memory.write_bytes 4 (G1 0#5 + zeroExtend 64 65#12 <<< 2) (setWidth 32 (G1 14#5)) (Memory.write_bytes 4 (G1 0#5 + zeroExtend 64 64#12 <<< 2) (setWidth 32 (G1 9#5))
       (Memory.write_bytes 8 (G1 0#5 + zeroExtend 64 31#12 <<< 3) (G1 15#5) (Memory.write_bytes 8 (G1 0#5 + zeroExtend 64 24#12 <<< 3) (G1 2#5) t.mem))))
     rw [x0, x2]
@@ -196,12 +207,12 @@ theorem halt_run (N : HaltAt base img T n P) (g0 : Ground env sp fb) (hmd : md �
     have tail : ∀ {G0 : Regs} {F : BitVec 4 → Option Bool} {u : ArmState}, On base img (T (lid n 13)) ⟨G0, F, t.mem⟩ u → Same [14#5] G G0 → Go u (Leaving env sp fb lr dep base img vm E (T P.div)) := by
       intro G0 F u hu hs0
       rw [c4.1] at hu
-      refine Go.trans (refund_run hmd g0 c5 hu (L.same hs0 (by decide))) fun u ⟨G1, hu, hs, e31, _⟩ => ?_
-      have hs : Same [14#5, 30#5, 31#5] G G1 := (hs0.mono (by decide)).trans (hs.mono (by decide))
+      refine Go.trans (refund_run g0 c5 hu (L.same hs0 (by decide))) fun u ⟨G1, hu, hs, e31, e12⟩ => ?_
+      have hs : Same [12#5, 14#5, 30#5, 31#5] G G1 := (hs0.mono (by decide)).trans (hs.mono (by decide))
       have x0 : G1 0#5 = env.ctx := (hs _ (by decide)).trans L.ctx
       have x2 : G1 2#5 = BitVec.ofNat 64 vm.pc := (hs _ (by decide)).trans L.pc
       refine Go.trans (hu.run _ c6 ⟨trivial, trivial, trivial⟩) fun u2 hu2 => ?_
-      refine halt_tail g0 (M := hu2.sy.M) Hd ?_ c7 hu2 x0 ((hs _ (by decide)).trans L.cu) ((hs _ (by decide)).trans L.fb) e31
+      refine halt_tail g0 (M := hu2.sy.M) Hd ?_ c7 hu2 x0 (e12.trans hcu.symm) ((hs _ (by decide)).trans L.fb) e31
       show Side env.ctx vm.pc t.mem (Memory.write_bytes 4 (G1 0#5 + zeroExtend 64 65#12 <<< 2) (setWidth 32 (G1 14#5)) (Memory.write_bytes 8 (G1 0#5 + zeroExtend 64 24#12 <<< 3) (G1 2#5) t.mem))
       rw [x0, x2]
       exact (Side.first hc).more (j := 4) (d := 260) hc (by decide) (by decide) _
@@ -217,6 +228,7 @@ theorem halt_run (N : HaltAt base img T n P) (g0 : Ground env sp fb) (hmd : md �
 end
 
 #trjitt_verify_axioms start_run
+#trjitt_verify_axioms refund_run
 #trjitt_verify_axioms halt_run
 
 end Trjitt.Backend.Arm64Cold

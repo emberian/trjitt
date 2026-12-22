@@ -88,7 +88,7 @@ structure AbiCall (ver : Version) (env : HostEnv) (fb ra : BitVec 64) (vm : VmSt
   align  : Aligned fb 4
   wf     : EnvWf env
   /-- The frame, one slot's scratch space and one host call fit on the native stack. -/
-  room   : env.stack.base.toNat + 176 ≤ fb.toNat ∧ fb.toNat + 192 ≤ env.stack.base.toNat + env.stack.len
+  room   : env.stack.base.toNat + 192 ≤ fb.toNat ∧ fb.toNat + 192 ≤ env.stack.base.toNat + env.stack.len
   regs   : contextRegs env.ctx s vm
   memory : ∃ L : HostLayout, L.Fixed vm.mem ∧ GuestMapped ver env L vm.mem s
   ready  : HostReady env s
@@ -275,7 +275,7 @@ theorem prologue_entry {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {fb r
     · exact absurd (show j < vm.frames.size from hj) (by omega)
     · exact absurd (show j < vm.frames.size from hj) (by omega)
     · exact absurd (show j < vm.frames.size from hj) (by omega)
-  · show env.stack.base.toNat + 176 + ret.off vm.frames.size ≤ fb.toNat
+  · show env.stack.base.toNat + 192 + ret.off vm.frames.size ≤ fb.toNat
     rw [hsize]; show _ + 0 ≤ _; omega
   · refine regionTables_of_fields hm9 (W := fun o => env.field64 t4 o) (fun o ho => ?_) (h5.cells.keep m9)
     exact (read_mem_bytes_of_mem_eq m9 _ _).trans ((ctx5 o ho).trans (ctx4 o ho).symm)

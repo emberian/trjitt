@@ -1,4 +1,6 @@
 import Trjitt.Backend.Arm64Overrun
+import Trjitt.Backend.Arm64PairSlot
+import Trjitt.Backend.X64ProgramSim
 import Trjitt.Backend.X64ReturnSites
 import Trjitt.Backend.X64FrameSafe
 import Trjitt.Ir.OkHalt
@@ -12,11 +14,13 @@ programs: blocks of arithmetic, division, loads and stores through the lookup he
 frame, direct branches,
 direct and indirect calls at any depth, syscalls and `exit`.
 
+A block is a list of slices, each behind the window checks it asks for. Two adjacent accesses may share a word, and a slice whose checks fail is replayed on
+the stepper: the host is then ahead of the guest, which catches up without it (`Rel.ahead`).
+
 The shape of the blocks is not assumed. That a block is a whole number of operations, that a transfer of
 control ends it, and that control goes to block starts all come from `HeadsWf` (`PlanFlow`).
 
-What a block does when the guest cannot pay for it is the parameter `Broke`. `Arm64OocSim` supplies it for
-blocks of cost one and for blocks without memory accesses.
+What a block does when the guest cannot pay for it, and what the host does in front of a slice with checks, are fields of the parameter `ColdTo`.
 
 An indirect call may lead into the middle of a block. The cold stepper then runs the program's own text, one guest step
 at a time, up to the next block, and calls it makes there return to it. Where the host stands meanwhile is the parameter
@@ -37,7 +41,12 @@ open Trjitt.Backend.Arm64OpSimDiv Trjitt.Backend.Arm64BranchHost Trjitt.Backend.
 open Trjitt.Backend.Arm64Call Trjitt.Backend.Arm64Rel Trjitt.Backend.Arm64Relocation Trjitt.Backend.Arm64FaultPath
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Arm64Walk Trjitt.Backend.PlanFlow
 open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
+open Trjitt.Backend.X64ColdMacro (HaltsAt Cacheless)
+open Trjitt.Backend.X64BlockRun (GPath)
+open Trjitt.Backend.Reach (Strides)
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xCu xWin0 xWin1)
+
+export Trjitt.Backend.X64ProgramSim (Fated)
 
 section Sim
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64}
@@ -52,24 +61,6 @@ structure AtBlock (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp
   pc   : st.vm.pc = plan.blocks[i]!.startPc.toNat
   live : Live ir plan env base sp ra fb st 0 (blockWord ir plan i) s
 
-/-- The guest halts with `code` in `vm`, some steps from here. -/
-inductive Fated (ir : PackedIrProg) (sys : SyscallHandler) (code : ExitCode) (vm : VmState) : PackedIrState → Prop
-  | now {st : PackedIrState} (h : stepPackedIr ir sys st = .halt code vm) : Fated ir sys code vm st
-  | later {st st' : PackedIrState} {c : Nat} (h : Took ir sys c st st') (h' : Fated ir sys code vm st') : Fated ir sys code vm st
-
-/-- **What an underfunded entry into block `i` does**: the guest halts somewhere in the block, out of compute
-    or at a trap in front of that, and the host reports the same halt to the C caller. -/
-def BrokeTo (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop :=
-  ∀ (st : PackedIrState) (m : ArmState × HostSide), AtBlock ir plan env base sp ra fb i st m.1 → st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat →
-    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1
-
-abbrev Broke (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop := BrokeTo (Observed env.ctx sp ra) ir plan H base sp ra fb i
-
-theorem BrokeTo.mono {O' : ExitCode → VmState → ArmState → Prop} {H : HostCallContract ir.version env sys} {i : Nat} (h : BrokeTo O ir plan H base sp ra fb i)
-    (hO : ∀ {code vm t}, O code vm t → O' code vm t) : BrokeTo O' ir plan H base sp ra fb i := fun st m A hu => by
-  obtain ⟨code, vm, h1, k, t, h2, h3, h4⟩ := h st m A hu
-  exact ⟨code, vm, h1, k, t, h2, h3, hO h4⟩
-
 /-- The guest stack a program with unchecked frame accesses is entered with. -/
 structure StackIn (ir : PackedIrProg) (vm : VmState) : Prop where
   writable : vm.mem.stack.writable = true
@@ -83,6 +74,19 @@ structure Guest (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) 
   from' : ∃ vm0, EntryState ir vm0 ∧ (HasFrames ir → StackIn ir vm0) ∧ PackedReach ir sys { vm := vm0 } st ∧
     st.vm.mem.stack.data.size = vm0.mem.stack.data.size ∧ st.vm.mem.stack.writable = vm0.mem.stack.writable
 
+/-- **What an underfunded entry into block `i` does**: the guest halts somewhere in the block, out of compute
+    or at a trap in front of that, and the host reports the same halt to the C caller. -/
+def BrokeTo (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop :=
+  ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtBlock ir plan env base sp ra fb i st m.1 → st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat →
+    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1
+
+abbrev Broke (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop := BrokeTo (Observed env.ctx sp ra) ir plan H base sp ra fb i
+
+theorem BrokeTo.mono {O' : ExitCode → VmState → ArmState → Prop} {H : HostCallContract ir.version env sys} {i : Nat} (h : BrokeTo O ir plan H base sp ra fb i)
+    (hO : ∀ {code vm t}, O code vm t → O' code vm t) : BrokeTo O' ir plan H base sp ra fb i := fun st m G A hu => by
+  obtain ⟨code, vm, h1, k, t, h2, h3, h4⟩ := h st m G A hu
+  exact ⟨code, vm, h1, k, t, h2, h3, hO h4⟩
+
 /-- **Where the host stands between two guest steps in the text**: in the stepper again, at a block's label, or on its way to the
     guest's halt. -/
 def Stands (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState)
@@ -90,10 +94,33 @@ def Stands (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) 
   W st m.1 ∨ (∃ i, AtBlock ir plan env base sp ra fb i st m.1) ∨
     ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1
 
+/-- **In front of slice `k`** of block `i`, before its checks. -/
+structure AtSlice (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (k : Nat) (st : PackedIrState) (s : ArmState) : Prop where
+  lt    : i < plan.blocks.size
+  block : BlockAt ir plan isl i t
+  pick  : (isl, t) = pickAt ir plan i
+  idx   : k < plan.blocks[i]!.slices.size
+  pc    : st.vm.pc = startAt ir plan i k
+  live  : Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (word (sliceIn ir plan isl.islandId i t k)) s
+  fund  : (left ir plan i (startAt ir plan i k) : Int) ≤ st.vm.cu.toInt
+
+/-- **What the host does with the checks of slice `k`**, without a step of the guest: it stands behind them with the windows held. Or it has replayed the slice and stands
+    behind it, where the guest will arrive. Or the replay met the guest's halt and reports it. -/
+def Headed (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (k : Nat)
+    (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
+  ∃ n u, StepN (oracleMachine H) n m (u, m.2) ∧
+    ((Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (word (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k))) u ∧ Held ir.version env (checks ir plan i k) st u) ∨
+     (∃ c st1, GPath ir sys c st st1 ∧ Guest ir sys st1 m.2 ∧ st1.vm.pc = stopAt ir plan i k ∧ (left ir plan i (stopAt ir plan i k) : Int) ≤ st1.vm.cu.toInt ∧
+        Live ir plan env base sp ra fb st1 (left ir plan i (stopAt ir plan i k)) (word (sliceOut ir plan isl.islandId i t k)) u) ∨
+     ∃ code vm, Fated ir sys code vm st ∧ ∃ n' v, 1 ≤ n' ∧ StepN (oracleMachine H) n' (u, m.2) v ∧ O code vm v.1)
+
 /-- **What the cold stepper owes a program**: its underfunded blocks and, with `W` for the host in front of a word of the text, the way
     in from an indirect call, the way back into it from a callee, and one guest step. -/
 structure ColdTo (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : Prop where
   broke : ∀ i, i < plan.blocks.size → BrokeTo O ir plan H base sp ra fb i
+  /-- The checks in front of a slice, with their miss stubs and the slice's replay. -/
+  head  : ∀ {isl : Arm64Island} {i : Nat} {t : HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × HostSide}, Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t k st m.1 →
+            checks ir plan i k ≠ [] → Headed O ir plan H base sp ra fb isl i t k st m
   land  : ∀ {st : PackedIrState} {s : ArmState}, CallxLive ir plan → Landed ir plan env base sp ra fb st s → ∀ g, ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ W st t
   back  : ∀ {st : PackedIrState} {s : ArmState}, Resumed ir plan env base sp ra fb st s → ∀ g, ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb W st (t, g)
   text  : ∀ {st : PackedIrState} {s : ArmState}, Guest ir sys st (.of st.vm) → W st s →
@@ -131,23 +158,26 @@ theorem past_not_ok {st : PackedIrState} {code : ExitCode} {vm : VmState} (h : i
   split at hs <;> cases hs
 
 /-- **The simulation relation.** -/
-inductive Rel (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState) (m : ArmState × HostSide) : Prop
+inductive Rel (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : PackedIrState → ArmState × HostSide → Prop
   /-- The C caller has just called the image. -/
-  | start (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
-      (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1)
-  | block (i : Nat) (G : Guest ir sys st m.2) (h : AtBlock ir plan env base sp ra fb i st m.1)
+  | start {st : PackedIrState} {m : ArmState × HostSide} (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
+      (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) : Rel O ir plan H base sp ra fb W st m
+
+  | block {st : PackedIrState} {m : ArmState × HostSide} (i : Nat) (G : Guest ir sys st m.2) (h : AtBlock ir plan env base sp ra fb i st m.1) : Rel O ir plan H base sp ra fb W st m
   /-- In front of a slot. -/
-  | slot (isl : Arm64Island) (i : Nat) (t : HotSt) (u : SlotSt) (n : Nat) (G : Guest ir sys st m.2) (h : At ir plan env base sp ra fb isl i t u st m.1 n)
+  | slot {st : PackedIrState} {m : ArmState × HostSide} (isl : Arm64Island) (i : Nat) (t : HotSt) (si : Nat) (u : SlotSt) (G : Guest ir sys st m.2) (h : Front ir plan env base sp ra fb isl i t si u st m.1) : Rel O ir plan H base sp ra fb W st m
+  /-- The host has done the guest's next step already. -/
+  | ahead {st : PackedIrState} {m : ArmState × HostSide} (c : Nat) (st' : PackedIrState) (h : Took ir sys c st st') (h' : Rel O ir plan H base sp ra fb W st' m) : Rel O ir plan H base sp ra fb W st m
   /-- In the stepper, in front of a word of the program's text. -/
-  | text (G : Guest ir sys st m.2) (h : W st m.1)
+  | text {st : PackedIrState} {m : ArmState × HostSide} (G : Guest ir sys st m.2) (h : W st m.1) : Rel O ir plan H base sp ra fb W st m
   /-- The guest cannot pay: the host waits for its halt. -/
-  | broke (code : ExitCode) (vm : VmState) (hd : Fated ir sys code vm st) (k : Nat) (t : ArmState × HostSide) (hk : 1 ≤ k)
-      (run : StepN (oracleMachine H) k m t) (ho : O code vm t.1)
+  | broke {st : PackedIrState} {m : ArmState × HostSide} (code : ExitCode) (vm : VmState) (hd : Fated ir sys code vm st) (k : Nat) (t : ArmState × HostSide) (hk : 1 ≤ k)
+      (run : StepN (oracleMachine H) k m t) (ho : O code vm t.1) : Rel O ir plan H base sp ra fb W st m
 
 /-- One guest step matched by the host. -/
 def Moves (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
   (∃ (c : Nat) (st' : PackedIrState) (k : Nat) (m' : ArmState × HostSide), Took ir sys c st st' ∧ StepN (oracleMachine H) k m m' ∧ Rel O ir plan H base sp ra fb W st' m') ∨
-  (∃ (code : ExitCode) (vm' : VmState) (k : Nat) (m' : ArmState × HostSide), stepPackedIr ir sys st = .halt code vm' ∧ 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧
+  (∃ (code : ExitCode) (vm' : VmState) (k : Nat) (m' : ArmState × HostSide), HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧
     O code vm' m'.1)
 
 variable {H : HostCallContract ir.version env sys} {W : PackedIrState → ArmState → Prop}
@@ -192,6 +222,36 @@ theorem Guest.step {st st' : PackedIrState} {g : HostSide} {c : Nat} (G : Guest 
   · exact ⟨.next G.reach h, G.side.trans (k.1 (hs ▸ h)).symm, vm0, f1, f2, .cont f3 h, hl.2.1.trans f4, hl.2.2.trans f5⟩
   · exact ⟨.span G.reach h, G.side.trans (k.2 _ _ (hs ▸ h)).symm, vm0, f1, f2, .contSpan f3 h, hl.2.1.trans f4, hl.2.2.trans f5⟩
 
+/-- **Along a path** that left the callback side and the layout of memory alone. -/
+theorem Guest.path {st st' : PackedIrState} {g : HostSide} {n : Nat} (G : Guest ir sys st g) (p : GPath ir sys n st st') (hs : HostSide.of st'.vm = .of st.vm) (lay : ExtMemLayoutEq st.vm.mem st'.vm.mem) :
+    Guest ir sys st' g := by
+  obtain ⟨vm0, f1, f2, f3, f4, f5⟩ := G.from'
+  have hl := layout_flat lay .stack
+  have key : ∀ {n : Nat} {a b : PackedIrState}, GPath ir sys n a b → Reach.Runs ir sys a → PackedReach ir sys { vm := vm0 } a → Reach.Runs ir sys b ∧ PackedReach ir sys { vm := vm0 } b := by
+    intro n a b p
+    induction p with
+    | refl => exact fun h1 h2 => ⟨h1, h2⟩
+    | step t _ ih =>
+      intro h1 h2
+      rcases t with ⟨h, -⟩ | ⟨_, h, -⟩
+      · exact ih (.next h1 h) (.cont h2 h)
+      · exact ih (.span h1 h) (.contSpan h2 h)
+  obtain ⟨r1, r2⟩ := key p G.reach f3
+  exact ⟨r1, G.side.trans hs.symm, vm0, f1, f2, r2, hl.2.1.trans f4, hl.2.2.trans f5⟩
+
+/-- The guest's window cache is right, and empty in a program without explicit checks. -/
+theorem Guest.valid {st : PackedIrState} {g : HostSide} (G : Guest ir sys st g) : PackedIrStateValid st := by
+  obtain ⟨vm0, -, -, h, -, -⟩ := G.from'
+  clear G
+  induction h with
+  | refl => exact ⟨fun _ h => (by cases h), fun _ h => (by cases h)⟩
+  | @cont st st' _ h ih => exact (stepPackedIr_preserves_valid ir sys (st' := st') ih).1 h
+  | @contSpan st st' n sv _ h ih => exact ((stepPackedIr_preserves_valid ir sys (st' := st') ih).2.1 n sv h).1
+
+theorem Guest.cacheless {st : PackedIrState} {g : HostSide} (G : Guest ir sys st g) : Cacheless ir st := by
+  obtain ⟨vm0, -, -, h, -, -⟩ := G.from'
+  exact .reach h
+
 /-- **The guest's frame lies in its stack**, in a program that counts on it. -/
 theorem Guest.framePos (X : Setting ir plan H base fb) {st : PackedIrState} {g : HostSide} (G : Guest ir sys st g) (hF : HasFrames ir) :
     X64OpSimMem.FramePos ir.cfg.stackFrameSize st := by
@@ -218,13 +278,61 @@ theorem boundary_same {st : PackedIrState} {n : Nat} {s t : ArmState} (h : Bound
   have key : ∀ rn : BitVec 5, ((0 &&& regBit rn.toNat) == 0) = true := by decide
   exact ⟨hf.err, (hf.gpr _ (key _)).trans h.2.1, fun i => (hf.gpr _ (key _)).trans (h.2.2 i)⟩
 
-theorem block_word (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) {isl : Arm64Island} {t : HotSt} (B : BlockAt ir plan isl i t)
-    (hp : (isl, t) = pickAt ir plan i) : t.buf.bytes.size = 4 * blockWord ir plan i := by
+theorem grew_block (isl : Arm64Island) (i : Nat) (t : HotSt) : Grew (blockHead plan i t).buf (blockNext ir plan isl.islandId isl.endBlk i t).buf := by
+  have h := (slice_rest (ir := ir) (plan := plan) isl.islandId i t (Nat.zero_le _) 0).1.buf
+  have e : Grew (blockSlots ir plan isl.islandId i t).buf (blockNext ir plan isl.islandId isl.endBlk i t).buf := by
+    show Grew _ (islandJump _ _ _ _ _)
+    unfold islandJump; infer_instance
+  exact Grew.trans h e
+
+theorem block_word (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) {isl : Arm64Island} {t : HotSt} (B : BlockAt ir plan isl i t) :
+    t.buf.bytes.size = 4 * blockWord ir plan i := by
   have hB := X.cov.fits.blocks
-  have r := (inBlock_first X.cov hi B hp)
-  have k : Grew t.buf (bodyHead plan i t).buf := by unfold bodyHead blockHead; infer_instance
-  have g := (k.trans ((r.run.keeps 0).buf)).trans (grew_tail X.cov.plain isl hi t)
+  have k : Grew t.buf (blockHead plan i t).buf := by unfold blockHead; infer_instance
+  have g := k.trans (grew_block (ir := ir) isl i t)
   exact word_of_offset B.al (by rw [small_id (by omega)]; exact B.here) (Nat.le_trans g.le B.ext.bytesPrefix.1) X.cov.fits.code
+
+/-! ### The head of a slice -/
+
+theorem guards_pc (d : UInt32) : ∀ (l : List WindowGuardPlan) (t : SlotSt), (l.foldl (guardNext d) t).pc = t.pc ∧ (l.foldl (guardNext d) t).cu = t.cu
+  | [], _ => ⟨rfl, rfl⟩
+  | g :: l, t => by have h := guards_pc d l (guardNext d t g); exact ⟨h.1, h.2⟩
+
+theorem head_pc (i k : Nat) (t : SlotSt) : (sliceHead ir plan i k t).pc = startAt ir plan i k ∧ (sliceHead ir plan i k t).cu = (sliceAt ir plan i k).cuConsumedBefore.toNat := by
+  unfold sliceHead
+  dsimp only
+  split
+  · exact ⟨rfl, rfl⟩
+  · exact guards_pc _ _ _
+
+theorem head_grew (i k : Nat) (t : SlotSt) : Grew t.buf (sliceHead ir plan i k t).buf := (keeps_sliceHead ir plan 0 i k t).buf
+
+/-- No checks, no words. -/
+theorem head_plain {i k : Nat} (t : SlotSt) (h : checks ir plan i k = []) : (sliceHead ir plan i k t).buf = t.buf := by
+  unfold sliceHead
+  dsimp only
+  rw [show guardsOf (sliceAt ir plan i k).kind = [] from h]
+  rfl
+
+/-- **The first slot of slice `k`.** -/
+theorem inBlock_head (C : Covered ir plan) {isl : Arm64Island} {i k : Nat} {t : HotSt} (hi : i < plan.blocks.size) (B : BlockAt ir plan isl i t) (hp : (isl, t) = pickAt ir plan i)
+    (hk : k < plan.blocks[i]!.slices.size) : InBlock ir plan isl i t k (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)) := by
+  have S := C.shape hi hk
+  obtain ⟨e1, e2⟩ := head_pc (ir := ir) (plan := plan) i k (sliceIn ir plan isl.islandId i t k)
+  have run : SlotRun ir plan isl.islandId i (stopAt ir plan i k) (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)) (sliceOut ir plan isl.islandId i t k) :=
+    slotRun_loop isl.islandId i _ _ 0 _ (by rw [e1]; have := S.lt; show stopAt ir plan i k ≤ startAt ir plan i k + (stopAt ir plan i k - startAt ir plan i k - 0); omega)
+  have g0 : Grew t.buf (blockHead plan i t).buf := by unfold blockHead; infer_instance
+  have g := (g0.trans (grew_in (ir := ir) isl.islandId i t k)).trans (head_grew (ir := ir) (plan := plan) i k _)
+  have small := Nat.lt_of_le_of_lt (Nat.le_trans ((run.keeps 0).buf.trans (grew_tail isl t hk)).le B.ext.bytesPrefix.1) C.fits.code
+  exact ⟨hi, B, hp, hk, S, run, g.wf small B.wf, g.al B.al, by rw [e1]; exact S.lead, by rw [e1]; exact Nat.le_refl _, by rw [e1, e2]; exact S.cu⟩
+
+/-- Every operation of a slice is charged for, and ends where the next one starts. -/
+theorem Covered.meta (C : Covered ir plan) {i k q : Nat} (hi : i < plan.blocks.size) (hk : k < plan.blocks[i]!.slices.size) (hs : Strides ir (startAt ir plan i k) q) (hlt : q < stopAt ir plan i k) :
+    opSlotStride (ir.getSlot q) = (ir.getSlot q).slotSpan ∧ (ir.getSlot q).slotStride = (ir.getSlot q).slotSpan ∧ 1 ≤ (ir.getSlot q).maxCu := by
+  have F := C.slices i hi k hk
+  by_cases h : checks ir plan i k = []
+  · exact (F.plain h q hs hlt).meta
+  · exact (heldSlot_meta (F.held h q hs hlt).slot).1
 
 /-- **At a place control goes to**: a block starts there, or it is the end of the program. -/
 theorem arrive (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) {st : PackedIrState} {m : ArmState × HostSide} (reach : st.vm.pc < ir.numSlots → Reach.Runs ir sys st)
@@ -237,7 +345,7 @@ theorem arrive (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base
       exact ite_eq_right (Nat.not_lt.mpr this)
     rw [e] at L
     obtain ⟨code, vm, hs, k, t, hk, hh⟩ := overrun_run (sys := sys) X he L
-    refine .inr (.inr ⟨code, vm, .now hs, k, (t, m.2), ?_, stepN_oracle H m.2 hk, hO.failed (past_not_ok (Nat.le_of_eq he.symm) hs) (.of_haltRel hh)⟩)
+    refine .inr (.inr ⟨code, vm, .now (.now hs), k, (t, m.2), ?_, stepN_oracle H m.2 hk, hO.failed (past_not_ok (Nat.le_of_eq he.symm) hs) (.of_haltRel hh)⟩)
     cases hk with
     | zero => exact absurd (.of_haltRel hh) (live_not_halted L)
     | succ _ _ => omega
@@ -253,18 +361,20 @@ theorem last_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   generalize hq : pickAt ir plan i = q at B
   obtain ⟨isl, t⟩ := q
   dsimp only at B
-  have I := inBlock_first X.cov hi B hq.symm
   have eL : lastAt ir plan i = blockSlots ir plan isl.islandId i t := by unfold lastAt; rw [hq]
   unfold behind at L
   rw [eL] at L
   generalize hu : blockSlots ir plan isl.islandId i t = u at L
-  have gu : Grew (bodyHead plan i t).buf u.buf := by rw [← hu, (blockSlots_plain X.cov.plain isl.islandId hi t).1]; exact (I.run.keeps 0).buf
-  have gt := grew_tail X.cov.plain isl hi t
-  rw [← (blockSlots_plain X.cov.plain isl.islandId hi t).1, hu] at gt
+  have g0 : Grew t.buf (blockHead plan i t).buf := by unfold blockHead; infer_instance
+  have gu : Grew t.buf u.buf := by rw [← hu]; exact g0.trans (slice_rest (ir := ir) (plan := plan) isl.islandId i t (Nat.zero_le _) 0).1.buf
+  have gt : Grew u.buf (blockNext ir plan isl.islandId isl.endBlk i t).buf := by
+    rw [← hu]
+    show Grew _ (islandJump _ _ _ _ _)
+    unfold islandJump; infer_instance
   have ext := B.ext
   have small := Nat.lt_of_le_of_lt (Nat.le_trans gt.le ext.bytesPrefix.1) X.cov.fits.code
-  have al := gu.al I.al
-  have wfu := gu.wf small I.wf
+  have al := gu.al B.al
+  have wfu := gu.wf small B.wf
   have hB := X.cov.fits.blocks
   have hz : u.buf.bytes.size = 4 * word u := by unfold word; omega
   have hbuf : (blockNext ir plan isl.islandId isl.endBlk i t).buf = islandJump ir plan (i + 1 == isl.endBlk) i u.buf := by rw [← hu]; rfl
@@ -326,54 +436,174 @@ theorem last_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     rw [show blockWord ir plan (i + 1) = word u by omega]
     exact L
 
-/-- **Behind a slot**: in front of the next one, or on to the next block. -/
-theorem after_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) {isl : Arm64Island} {i n : Nat} {t : HotSt} {u : SlotSt} {st st' : PackedIrState} {s s' : ArmState} {g : HostSide}
-    (A : At ir plan env base sp ra fb isl i t u st s n) (G : Guest ir sys st' g) (hpc : st'.vm.pc = u.pc + (ir.getSlot u.pc).slotSpan)
-    (hcu : st.vm.cu.toInt - ((ir.getSlot u.pc).maxCu : Nat) ≤ st'.vm.cu.toInt) (L : Live ir plan env base sp ra fb st' n (word (after ir plan isl i u)) s') :
-    ∃ k m', StepN (oracleMachine H) k (s', g) m' ∧ Rel O ir plan H base sp ra fb W st' m' := by
-  have hok := X.cov.slots i A.blk.lt u.pc A.blk.strides A.lt
-  have I := A.blk.next X.cov.fits A.lt hok
-  obtain ⟨e1, e2, e3, e4⟩ := A.blk.after_buf A.lt
-  obtain ⟨m1, m2, m3⟩ := hok.meta
-  have hcost := I.cost
-  have hrest := A.rest
-  have hfund := A.fund
-  rw [m1] at e3
-  have hn : n = blockCuSum ir (after ir plan isl i u).pc plan.blocks[i]!.endPc.toNat := by
-    have e4 : (after ir plan isl i u).cu = u.cu + (ir.getSlot u.pc).maxCu := e4
-    omega
-  -- the end of the block is one of the slot boundaries ahead
-  have hle : (after ir plan isl i u).pc ≤ plan.blocks[i]!.endPc.toNat := by
-    have tl := A.blk.strides.tail (X.cov.strides A.blk.lt) (Nat.le_of_lt A.lt)
-    have hlt := A.lt
-    generalize plan.blocks[i]!.endPc.toNat = e at tl hlt ⊢
-    cases tl with
-    | refl => omega
-    | step r => rw [e3, ← m2]; exact r.le
-  by_cases hlt : (after ir plan isl i u).pc < plan.blocks[i]!.endPc.toNat
-  · have hmc := blockCuSum_of_lt ir hlt
-    refine ⟨0, (s', g), .zero _, .slot isl i t _ (blockCuSum ir ((after ir plan isl i u).pc + (ir.getSlot (after ir plan isl i u).pc).slotStride) plan.blocks[i]!.endPc.toNat) G
-      ⟨I, hlt, ?_, hpc.trans e3.symm, ?_, ?_⟩⟩
-    · rw [show blockCuSum ir ((after ir plan isl i u).pc + (ir.getSlot (after ir plan isl i u).pc).slotStride) plan.blocks[i]!.endPc.toNat +
-        (ir.getSlot (after ir plan isl i u).pc).maxCu = n by omega]
-      exact L
-    · omega
-    · omega
-  · have hend : (after ir plan isl i u).pc = plan.blocks[i]!.endPc.toNat := by omega
-    have hz : n = 0 := by rw [hn, blockCuSum_of_ge ir (by omega)]
-    subst hz
-    obtain ⟨k, m', r, S⟩ := last_moves (W := W) X hO (m := (s', g)) A.blk.lt (fun _ => G.reach) ((hpc.trans e3.symm).trans hend) (by
-      unfold behind
-      rw [← I.last (by omega)]
-      exact L)
-    exact ⟨k, (m', g), r, S.rel G⟩
+/-! ### From slice to slice -/
+
+/-- The guest is behind the host by the steps of a path. -/
+theorem Rel.behind {st st' : PackedIrState} {m : ArmState × HostSide} {n : Nat} (p : GPath ir sys n st st') (h : Rel O ir plan H base sp ra fb W st' m) : Rel O ir plan H base sp ra fb W st m := by
+  induction p with
+  | refl => exact h
+  | step t _ ih => exact .ahead _ _ t (ih h)
+
+/-- The host stands where the guest's next step can be matched: in front of a slot, ahead of the guest, or on its way to the guest's halt. -/
+def Ready (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
+  (∃ isl i t si u, Guest ir sys st m.2 ∧ Front ir plan env base sp ra fb isl i t si u st m.1) ∨
+  (∃ c st', Took ir sys c st st' ∧ Rel O ir plan H base sp ra fb W st' m) ∨
+  ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1
+
+theorem Ready.rel {st : PackedIrState} {m : ArmState × HostSide} (h : Ready O ir plan H base sp ra fb W st m) : Rel O ir plan H base sp ra fb W st m := by
+  rcases h with ⟨isl, i, t, si, u, G, h⟩ | ⟨c, st', h, h'⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
+  · exact .slot isl i t si u G h
+  · exact .ahead c st' h h'
+  · exact .broke code vm hd k t hk run ho
+
+/-- **Behind the last slot of slice `k`**, given what holds in front of the next one. -/
+theorem leave_of (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) {isl : Arm64Island} {i k : Nat} {t : HotSt} (hi : i < plan.blocks.size) (B : BlockAt ir plan isl i t)
+    (hp : (isl, t) = pickAt ir plan i) (hk : k < plan.blocks[i]!.slices.size)
+    (next : k + 1 < plan.blocks[i]!.slices.size → ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t (k + 1) st m.1 →
+      ∃ n m', StepN (oracleMachine H) n m m' ∧ Ready O ir plan H base sp ra fb W st m')
+    {st : PackedIrState} {m : ArmState × HostSide} (G : Guest ir sys st m.2) (hpc : st.vm.pc = stopAt ir plan i k) (hf : (left ir plan i (stopAt ir plan i k) : Int) ≤ st.vm.cu.toInt)
+    (L : Live ir plan env base sp ra fb st (left ir plan i (stopAt ir plan i k)) (word (sliceOut ir plan isl.islandId i t k)) m.1) :
+    ∃ n m', StepN (oracleMachine H) n m m' ∧ Rel O ir plan H base sp ra fb W st m' := by
+  rcases (X.cov.shape hi hk).next with ⟨h1, -, e⟩ | ⟨h1, e⟩
+  · obtain ⟨n, m', run, r⟩ := next h1 st m G ⟨hi, B, hp, h1, by rw [e]; exact hpc, by
+      rw [e]
+      have ew : word (sliceIn ir plan isl.islandId i t (k + 1)) = word (sliceOut ir plan isl.islandId i t k) := by unfold word; rw [slots_next]
+      rw [ew]; exact L, by rw [e]; exact hf⟩
+    exact ⟨n, m', run, r.rel⟩
+  · have hz : left ir plan i (stopAt ir plan i k) = 0 := blockCuSum_of_ge ir (by omega)
+    rw [hz] at L
+    obtain ⟨n, m', r, S⟩ := last_moves (W := W) X hO (m := m) hi (fun _ => G.reach) (hpc.trans e) (by
+      have ew : behind ir plan i = word (sliceOut ir plan isl.islandId i t k) := by
+        unfold behind word lastAt
+        rw [← hp, slots_last isl.islandId i t h1]
+      rw [ew]; exact L)
+    exact ⟨n, (m', m.2), r, S.rel G⟩
+
+/-- **In front of a slice.** -/
+theorem enter_slice (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {isl : Arm64Island} {i : Nat} {t : HotSt} : ∀ (r k : Nat),
+    plan.blocks[i]!.slices.size ≤ k + 1 + r → ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t k st m.1 →
+      ∃ n m', StepN (oracleMachine H) n m m' ∧ Ready O ir plan H base sp ra fb W st m' := by
+  intro r
+  induction r with
+  | zero => ?_
+  | succ r ih => ?_
+  all_goals
+    intro k hr st m G A
+    have S := X.cov.shape A.lt A.idx
+    have I := inBlock_head X.cov A.lt A.block A.pick A.idx
+    obtain ⟨e1, -⟩ := head_pc (ir := ir) (plan := plan) i k (sliceIn ir plan isl.islandId i t k)
+    have front : ∀ {s : ArmState}, Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (word (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k))) s →
+        Held ir.version env (checks ir plan i k) st s → Ready O ir plan H base sp ra fb W st (s, m.2) := fun L Hd =>
+      .inl ⟨isl, i, t, k, _, G, I, by rw [e1]; exact S.lt, by rw [e1]; exact L, by rw [e1]; exact A.pc, by rw [e1]; exact A.fund, Hd⟩
+    by_cases hc : checks ir plan i k = []
+    · refine ⟨0, m, .zero _, front ?_ (by rw [hc]; exact fun _ h => absurd h List.not_mem_nil)⟩
+      have ew : word (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)) = word (sliceIn ir plan isl.islandId i t k) := by unfold word; rw [head_plain _ hc]
+      rw [ew]; exact A.live
+    obtain ⟨n, u, run, ⟨L, Hd⟩ | ⟨c, st1, p, G1, q1, q2, L1⟩ | ⟨code, vm, hd, n', v, h1, h2, h3⟩⟩ := hcold.head G A hc
+    · exact ⟨n, _, run, front L Hd⟩
+    · have next : k + 1 < plan.blocks[i]!.slices.size → ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t (k + 1) st m.1 →
+          ∃ n m', StepN (oracleMachine H) n m m' ∧ Ready O ir plan H base sp ra fb W st m' := by
+        intro h1
+        first
+          | (exfalso; omega)
+          | exact ih (k + 1) (by omega)
+      obtain ⟨n', m', run', R⟩ := leave_of (W := W) X hO A.lt A.block A.pick A.idx next (m := (u, m.2)) G1 q1 q2 L1
+      refine ⟨_, m', run.trans run', .inr (.inl ?_)⟩
+      cases p with
+      | refl => exact absurd (A.pc.symm.trans q1) (Nat.ne_of_lt S.lt)
+      | step t p => exact ⟨_, _, t, R.behind p⟩
+    · exact ⟨n, _, run, .inr (.inr ⟨code, vm, hd, n', v, h1, h2, h3⟩)⟩
+
+/-- **Behind a slot**: in front of the next one, or on to the next slice or block. -/
+theorem after_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {isl : Arm64Island} {i si : Nat} {t : HotSt} {u : SlotSt} {st : PackedIrState} {s : ArmState} {g : HostSide}
+    (I : InBlock ir plan isl i t si u) (hle : u.pc ≤ stopAt ir plan i si) (G : Guest ir sys st g) (hpc : st.vm.pc = u.pc) (hf : (left ir plan i u.pc : Int) ≤ st.vm.cu.toInt)
+    (L : Live ir plan env base sp ra fb st (left ir plan i u.pc) (word u) s) (Hd : u.pc < stopAt ir plan i si → Held ir.version env (checks ir plan i si) st s) :
+    ∃ k m', StepN (oracleMachine H) k (s, g) m' ∧ Rel O ir plan H base sp ra fb W st m' := by
+  by_cases hlt : u.pc < stopAt ir plan i si
+  · exact ⟨0, (s, g), .zero _, .slot isl i t si u G ⟨I, hlt, L, hpc, hf, Hd hlt⟩⟩
+  · have he : u.pc = stopAt ir plan i si := by omega
+    have eo := I.run.over (by omega)
+    refine leave_of X hO I.lt I.block I.pick I.idx (fun _ st m G A => enter_slice X hO hcold _ (si + 1) (Nat.le_add_left _ _) st m G A) (m := (s, g)) G (hpc.trans he) (by rw [← he]; exact hf) ?_
+    rw [← he, ← eo]; exact L
+
+theorem access_direct {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (ha : (match op with | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastWinLoad .. | .fastWinStoreReg .. => true | _ => false) = true)
+    (h1 : gs = [] → SlotOk F op) (h2 : gs ≠ [] → heldSlot F gs op = true) : Direct F gs op := by
+  by_cases hg : gs = []
+  · have h := h1 hg
+    unfold SlotOk at h
+    cases op <;> simp only [Bool.false_eq_true] at ha <;>
+      simp [aluSlot, divSlot, branchSlot, memSlot, Arm64OpSimMacro.macroSlot, Arm64OpSimMacro.condSlot, Arm64OpSimMacro.wideSlot, Arm64OpSimFrame.bumpOf] at h <;> first | exact .inl h | exact .inl h.1 | (exfalso; revert h; simp [frameSlot]) | skip
+  · have h := h2 hg
+    unfold heldSlot at h
+    simp only [Bool.or_eq_true, List.any_eq_true] at h
+    rcases h with ((h | h) | h) | h
+    · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [aluSlot])
+    · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [Arm64OpSimMacro.macroSlot])
+    · exact .inl h
+    · exact .inr h
+
+/-- Only plain accesses share a word. -/
+theorem pair_access {fixed : Bool} {pc stop : Nat} {p : Pair64} (h : selectPair64 ir fixed pc stop (ir.getSlot pc) = some p) :
+    (match ir.getSlot pc with | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastWinLoad .. | .fastWinStoreReg .. => true | _ => false) = true ∧
+    (match ir.getSlot (pc + 1) with | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastWinLoad .. | .fastWinStoreReg .. => true | _ => false) = true ∧
+    pc + 1 < stop ∧ (ir.getSlot pc).slotStride = 1 := by
+  unfold selectPair64 at h
+  split at h
+  · cases h
+  rename_i hs
+  refine (fun h' : _ ∧ _ ∧ _ => ⟨h'.1, h'.2.1, by omega, h'.2.2⟩) ?_
+  split at h
+  all_goals first
+    | (cases h; done)
+    | (rename_i e
+       rw [e]
+       repeat' split at h
+       all_goals first
+         | (cases h; done)
+         | (rename_i e2 _; rw [e2]; exact ⟨rfl, rfl, rfl⟩)
+         | (rename_i e2; rw [e2]; exact ⟨rfl, rfl, rfl⟩))
 
 /-- **In front of a slot.** -/
-theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {isl : Arm64Island} {i n : Nat} {t : HotSt} {u : SlotSt} {st : PackedIrState} {m : ArmState × HostSide}
-    (G : Guest ir sys st m.2) (A : At ir plan env base sp ra fb isl i t u st m.1 n) : Moves O ir plan H base sp ra fb W st m := by
-  have hok := X.cov.slots i A.blk.lt u.pc A.blk.strides A.lt
+theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {isl : Arm64Island} {i si : Nat} {t : HotSt} {u : SlotSt} {st : PackedIrState} {m : ArmState × HostSide}
+    (G : Guest ir sys st m.2) (F : Front ir plan env base sp ra fb isl i t si u st m.1) : Moves O ir plan H base sp ra fb W st m := by
+  have S := F.blk.shape
+  have str := F.blk.strideIn
+  have fit := X.cov.slices i F.blk.lt si F.blk.idx
+  cases two : pairAt ir plan i si u with
+  | some p =>
+    obtain ⟨a1, a2, hs1, st1⟩ := pair_access two
+    have str1 : Strides ir (startAt ir plan i si) (u.pc + 1) := str.trans (by have := Strides.step (ir := ir) (a := u.pc) (.refl _); rwa [st1] at this)
+    have hne : ∀ {gs : List WindowGuardPlan} {w : WindowGuardPlan}, w ∈ gs → gs ≠ [] := fun h e => by rw [e] at h; cases h
+    obtain ⟨M1, M2, M3, M4, s1, s2, t', R⟩ := F.pair X two G.valid (G.framePos X) (access_direct a1 (fun h => fit.plain h _ str F.inS) (fun h => (fit.held h _ str F.inS).slot))
+      (access_direct a2 (fun h => fit.plain h _ str1 hs1) (fun h => (fit.held h _ str1 hs1).slot))
+      (fun g hg => (fit.held (hne hg) _ str F.inS).base (by rw [st1]; exact hs1) g hg)
+      (fun h g hg => (fit.held (hne hg) _ str1 hs1).base (by
+        have hm := (heldSlot_meta (fit.held (hne hg) _ str1 hs1).slot).1
+        have : (ir.getSlot (u.pc + 1)).slotStride = 1 := by revert a2; cases ir.getSlot (u.pc + 1) <;> first | exact fun h => absurd h Bool.false_ne_true | exact fun _ => rfl
+        omega) g hg)
+    have hbd := X.cov.bounds F.blk.lt
+    have hin := F.blk.inside F.inS
+    have hle := S.le
+    have ns : ∀ q h, (match ir.getSlot q with | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastWinLoad .. | .fastWinStoreReg .. => true | _ => false) = true → ir.getSlot q ≠ .callSyscall h := fun q h ha e => by
+      rw [e] at ha; cases ha
+    have hfund := F.fund
+    have c1 : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le, Int64.toInt_zero]; omega
+    have e1 := cu_pred_toInt (cu := st.vm.cu) (by omega)
+    have c2 : ¬ s1.vm.cu ≤ 0 := by rw [R.cu1, Int64.le_iff_toInt_le, Int64.toInt_zero]; omega
+    have e2 := cu_pred_toInt (cu := st.vm.cu - 1) (by omega)
+    have T1 : Took ir sys 1 st s1 := .inl ⟨R.took1, rfl⟩
+    have T2 : Took ir sys 1 s1 s2 := .inl ⟨R.took2, rfl⟩
+    have G1 := G.step c1 (by rw [F.pc]; omega) F.live.cold (fun h => by rw [F.pc]; exact ns _ h a1) R.lay1 T1
+    have G2 := G1.step c2 (by rw [R.pc1]; omega) R.cold1 (fun h => by rw [R.pc1]; exact ns _ h a2) R.lay2 T2
+    have epc := (after_pair (isl := isl) F.inS two).2.1
+    have I := F.blk.next' X.cov.fits F.inS (c := 2) (by rw [epc]; exact M3) M2 (by rw [epc]; show left ir plan i u.pc = 2 + left ir plan i (u.pc + 2); omega)
+    obtain ⟨k, m', r2, rel⟩ := after_moves (g := m.2) X hO hcold I (by rw [epc]; exact M4) G2 (by rw [epc]; exact R.pc2) (by rw [epc, R.cu2, R.cu1, e2, e1]; omega) (by rw [epc]; exact R.live)
+      (by rw [epc]; exact R.held)
+    exact .inl ⟨1, s1, _, m', T1, (stepN_oracle H m.2 R.run).trans r2, .ahead 1 s2 T2 rel⟩
+  | none =>
+  have A := F.at two
+  have hm := X.cov.meta F.blk.lt F.blk.idx str F.inS
   have hbd := X.cov.leads A.blk.lt
-  have hm := hok.meta
   have hcu := A.funded hm.2.2
   have pos : ∀ {code : ExitCode} {vm : VmState} {k : Nat} {t' : ArmState} {g' : HostSide}, StepN (oracleMachine H) k m (t', g') →
       Observed env.ctx sp ra code vm t' → 1 ≤ k := fun run ho => by
@@ -384,10 +614,10 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   · obtain ⟨hs, k, t', run, ho, kept⟩ := A.exit_ends X m.2 hex.1 hex.2
     obtain ⟨_, _, I, _⟩ := A.live.inv
     obtain ⟨_, -, hm⟩ := I.mapped
-    exact .inr ⟨_, _, _, _, hs, pos run ho, run, hO.exit X.wf hm kept ho⟩
+    exact .inr ⟨_, _, _, _, .now hs, pos run ho, run, hO.exit X.wf hm kept ho⟩
   have halts : ∀ {code : ExitCode} {vm : VmState} {k : Nat} {t' : ArmState} {g' : HostSide}, stepPackedIr ir sys st = .halt code vm →
       StepN (oracleMachine H) k m (t', g') → Observed env.ctx sp ra code vm t' → Moves O ir plan H base sp ra fb W st m := fun hs run ho =>
-    .inr ⟨_, _, _, _, hs, pos run ho, run, hO.halted hs A.live.size (fun _ he => Nat.pos_of_ne_zero fun h0 => hex ⟨by
+    .inr ⟨_, _, _, _, .now hs, pos run ho, run, hO.halted hs A.live.size (fun _ he => Nat.pos_of_ne_zero fun h0 => hex ⟨by
       unfold AtExit at he
       rw [A.live.cold, Bool.false_and, ite_eq_right (by decide), A.pc] at he
       exact he, h0⟩) ho⟩
@@ -410,14 +640,29 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   have hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h := fun h e => hsc ⟨h, e⟩
   have G' : ∀ {c : Nat} {st' : PackedIrState}, ExtMemLayoutEq st.vm.mem st'.vm.mem → Took ir sys c st st' → Guest ir sys st' m.2 :=
     fun lay took => G.step hcu (A.num X) A.live.cold (by rw [A.pc]; exact hns) lay took
-  have R := A.step X m.2 hok hns (fun r h => by
-    have h' : ir.getSlot st.vm.pc = .callReg r := by rw [A.pc]; exact h
-    exact ⟨(X.cov.callx (A.num X) h').1, Reach.runs_callReg X.sysWf.pcWf G.reach (A.num X) h' _⟩) (G.framePos X)
+  have R : StepRes ir plan H base sp ra fb st m.2 m.1 (left ir plan i (u.pc + (ir.getSlot u.pc).slotStride) + (ir.getSlot u.pc).maxCu) (u.pc + (ir.getSlot u.pc).slotSpan) (word (after ir plan isl i si u)) := by
+    by_cases hc : checks ir plan i si = []
+    · exact A.step X m.2 (fit.plain hc _ str F.inS) hns (fun r h => by
+        have h' : ir.getSlot st.vm.pc = .callReg r := by rw [A.pc]; exact h
+        exact ⟨(X.cov.callx (A.num X) h').1, Reach.runs_callReg X.sysWf.pcWf G.reach (A.num X) h' _⟩) (G.framePos X)
+    · exact A.held X m.2 G.valid F.held (fit.held hc _ str F.inS).slot (G.framePos X)
   cases R with
-  | on hc took run lay pc cu live =>
-    rw [A.pc] at hc live
+  | on hc took run lay pc cu live win =>
+    rename_i c k st' t'
+    rw [A.pc] at hc live win
     rw [Nat.add_sub_cancel] at live
-    obtain ⟨k, m', r2, rel⟩ := after_moves (g := m.2) X hO A (G' lay took) pc (by omega) live
+    obtain ⟨-, -, e3, -⟩ := after_buf (isl := isl) F.inS two
+    rw [hm.1] at e3
+    have I := F.blk.next X.cov.fits F.inS two hm
+    have hle : (after ir plan isl i si u).pc ≤ stopAt ir plan i si := by
+      rw [e3, ← hm.2.1]; exact strides_next (str.tail S.run (Nat.le_of_lt F.inS)) F.inS
+    have hfund := A.fund
+    rw [hm.2.1, ← e3] at live hfund
+    obtain ⟨k', m', r2, rel⟩ := after_moves (g := m.2) X hO hcold I hle (G' lay took) (pc.trans e3.symm) (by omega) live (fun hlt => by
+      by_cases hc : checks ir plan i si = []
+      · rw [hc]; exact fun _ h => absurd h List.not_mem_nil
+      · have Hk := fit.held hc _ str F.inS
+        exact win _ Hk.slot F.held (Hk.base (by rw [hm.2.1, ← e3]; exact hlt)))
     exact .inl ⟨_, _, _, m', took, run.trans r2, rel⟩
   | jump hc took run lay ends lands inside live =>
     rw [A.pc] at hc ends lands
@@ -446,31 +691,31 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     obtain ⟨k', t2, r2, w⟩ := hcold.back h m.2
     exact .inl ⟨_, _, _, (t2, m.2), took, run.trans r2, w.rel (G' lay took)⟩
   | halt hs run ho => exact halts hs run ho
-
 /-- The word of the out-of-compute stub of block `i`. -/
 abbrev oocWord (ir : PackedIrProg) (plan : MachPlan) (t : HotSt) : Nat := wordOf (fin ir plan).2 t.offs.size.toUInt32
 
 /-- **The header of block `i`** debits the block's cost, or goes to its out-of-compute stub. -/
 theorem header (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t : HotSt} (hi : i < plan.blocks.size) (B : BlockAt ir plan isl i t)
-    (hp : (isl, t) = pickAt ir plan i) {st : PackedIrState} {s : ArmState} (L : Live ir plan env base sp ra fb st 0 (blockWord ir plan i) s) :
+    {st : PackedIrState} {s : ArmState} (L : Live ir plan env base sp ra fb st 0 (blockWord ir plan i) s) :
     ∃ k s', StepN arm64HostMachine k s s' ∧ Live ir plan env base sp ra fb st plan.blocks[i]!.blockMaxCu.toNat
-      (if st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat then oocWord ir plan t else word (bodyHead plan i t)) s' := by
+      (if st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat then oocWord ir plan t else word (blockHead plan i t)) s' := by
   have hb := X.cov.bounds hi
-  have I := inBlock_first X.cov hi B hp
-  have g := ((I.run.keeps 0).buf).trans (grew_tail X.cov.plain isl hi t)
-  have hw := block_word X hi B hp
+  have g := grew_block (ir := ir) (plan := plan) isl i t
+  have hw := block_word X hi B
   have R := X.cov.reloc
   have ext : CodeBufExtends (emitBlockHeaderToBuf t.buf plan.blocks[i]!.blockMaxCu t.offs.size.toUInt32) (fin ir plan).1 := by
     have := (g.ext (Nat.lt_of_le_of_lt B.ext.bytesPrefix.1 X.cov.fits.code)).trans B.ext
-    unfold bodyHead blockHead at this
+    unfold blockHead at this
     dsimp only at this
     rwa [set_size] at this
-  have hsz : (bodyHead plan i t).buf.bytes.size = t.buf.bytes.size + 4 * measureBlockHeaderWords plan.blocks[i]!.blockMaxCu := emitBlockHeaderToBuf_size _ _ _
+  have hsz : (blockHead plan i t).buf.bytes.size = t.buf.bytes.size + 4 * measureBlockHeaderWords plan.blocks[i]!.blockMaxCu := emitBlockHeaderToBuf_size _ _ _
   have pos : 0 < plan.blocks[i]!.blockMaxCu.toNat := by
     rw [X.cov.cost hi, blockCuSum_of_lt ir hb.1]
-    have := (X.cov.slots i hi _ (.refl _) hb.1).meta.2.2
+    obtain ⟨h0, h1⟩ := X.cov.first hi
+    have := (X.cov.meta hi h0 (.refl _) (X.cov.shape hi h0).lt).2.2
+    rw [h1] at this
     omega
-  have hword : word (bodyHead plan i t) = blockWord ir plan i + measureBlockHeaderWords plan.blocks[i]!.blockMaxCu := by
+  have hword : word (blockHead plan i t) = blockWord ir plan i + measureBlockHeaderWords plan.blocks[i]!.blockMaxCu := by
     unfold word; rw [hsz, hw]; omega
   have fin' : ∀ {k : Nat} {s' : ArmState} {q : Nat}, StepN arm64HostMachine k s s' → Boundary s' st plan.blocks[i]!.blockMaxCu.toNat →
       AtWord base (image ir plan) q s' → Arm64Frame defaultZoneMap scratchMask 0 s s' → Live ir plan env base sp ra fb st plan.blocks[i]!.blockMaxCu.toNat q s' :=
@@ -506,31 +751,30 @@ theorem header (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t 
     refine ⟨_, s', h1, fin' h1 h2 ?_ h4⟩
     rw [hword, ← Nat.add_assoc]; exact h3
 
+/-- What is ready is matched. -/
+theorem Ready.moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {st : PackedIrState} {m : ArmState × HostSide} (h : Ready O ir plan H base sp ra fb W st m) :
+    Moves O ir plan H base sp ra fb W st m := by
+  rcases h with ⟨isl, i, t, si, u, G, h⟩ | ⟨c, st', h, h'⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
+  · exact slot_moves X hO hcold G h
+  · exact .inl ⟨c, st', 0, m, h, .zero _, h'⟩
+  · exact broke_moves hd hk run ho
+
 /-- **At a block's label.** -/
 theorem block_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {i : Nat} {st : PackedIrState}
     {m : ArmState × HostSide} (G : Guest ir sys st m.2) (A : AtBlock ir plan env base sp ra fb i st m.1) : Moves O ir plan H base sp ra fb W st m := by
   by_cases hu : st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat
-  · obtain ⟨_, vm, hd, k, t, hk, run, ho⟩ := hcold.broke i A.lt st m A hu
+  · obtain ⟨_, vm, hd, k, t, hk, run, ho⟩ := hcold.broke i A.lt st m G A hu
     exact broke_moves hd hk run ho
   · have B := Arm64ProgramSim.Fits.pick X.cov.fits A.lt
     generalize hq : pickAt ir plan i = q at B
     obtain ⟨isl, t⟩ := q
     dsimp only at B
-    obtain ⟨k, s', run, L⟩ := header X A.lt B hq.symm A.live
+    obtain ⟨k, s', run, L⟩ := header X A.lt B A.live
     rw [ite_eq_right hu] at L
-    have I := inBlock_first X.cov A.lt B hq.symm
-    have hb := X.cov.bounds A.lt
-    have hc := X.cov.cost A.lt
-    rw [blockCuSum_of_lt ir hb.1] at hc
-    have hpc : (bodyHead plan i t).pc = plan.blocks[i]!.startPc.toNat := rfl
-    have hcu : (bodyHead plan i t).cu = 0 := rfl
-    refine Moves.trans (m1 := (s', m.2)) (stepN_oracle H m.2 run) (slot_moves X hO hcold (isl := isl) (i := i) (t := t) (u := bodyHead plan i t)
-      (G := G) (n := blockCuSum ir (plan.blocks[i]!.startPc.toNat + (ir.getSlot plan.blocks[i]!.startPc.toNat).slotStride) plan.blocks[i]!.endPc.toNat) ⟨I, ?_, ?_, ?_, ?_, ?_⟩)
-    · rw [hpc]; exact hb.1
-    · rw [hpc, Nat.add_comm, ← hc]; exact L
-    · rw [hpc]; exact A.pc
-    · rw [hpc]; omega
-    · rw [hpc, hcu]; omega
+    obtain ⟨h0, h1⟩ := X.cov.first A.lt
+    have hc : left ir plan i (startAt ir plan i 0) = plan.blocks[i]!.blockMaxCu.toNat := by rw [h1]; exact (X.cov.cost A.lt).symm
+    obtain ⟨n, m', r2, R⟩ := enter_slice (W := W) X hO hcold _ 0 (Nat.le_add_left _ _) st (s', m.2) G (t := t) (isl := isl) (i := i) ⟨A.lt, B, hq.symm, h0, A.pc.trans h1.symm, by rw [hc]; exact L, by rw [hc]; omega⟩
+    exact ((R.moves X hO hcold).trans r2).trans (stepN_oracle H m.2 run)
 
 /-! ## The C call -/
 
@@ -556,14 +800,15 @@ theorem rel_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys b
   cases h with
   | start vm hst he hz hg hF hsp hat C => subst hst; exact start_moves X hO hcold he hz hg hF hsp hat C
   | block i G h => exact block_moves X hO hcold G h
-  | slot isl i t u n G h => exact slot_moves X hO hcold G h
+  | slot isl i t si u G h => exact slot_moves X hO hcold G h
+  | ahead c st' h h' => exact .inl ⟨c, st', 0, m, h, .zero _, h'⟩
   | text G h =>
     obtain ⟨s, g⟩ := m
     have G0 : Guest ir sys st g := G
     obtain rfl : g = .of st.vm := G0.side
     rcases hcold.text G0 h with ⟨st', k, t, hs, run, lay, w⟩ | ⟨code, vm, k, m', hs, hk, run, ho⟩
     · exact .inl ⟨1, _, _, _, .inl ⟨hs, rfl⟩, run, w.rel (G0.text hs lay)⟩
-    · exact .inr ⟨_, _, _, _, hs, hk, run, ho⟩
+    · exact .inr ⟨_, _, _, _, .now hs, hk, run, ho⟩
   | broke code vm hd k t hk run ho => exact broke_moves hd hk run ho
 
 /-! ## The simulation -/
@@ -586,24 +831,24 @@ def coveredSim (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩
       · rw [hs] at ht; cases ht; exact ⟨k, m', run, hA⟩
       · rw [hs] at ht; cases ht
-    · rw [hs] at hh; cases hh
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh
   unit_span := fun st0 m st st' d short h _ hp hs => by
     have hs : stepPackedIr ir sys st0 = .contSpan d st' short := path_refl hp ▸ hs
     rcases rel_moves X hO hcold h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, _, _, hh, -⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩
       · rw [hs] at ht; cases ht
       · rw [hs] at ht; cases ht; exact ⟨k, m', run, hA⟩
-    · rw [hs] at hh; cases hh
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh
   unit_halt := fun st0 m st code vm' h _ hp hs => by
     have hs : stepPackedIr ir sys st0 = .halt code vm' := path_refl hp ▸ hs
     rcases rel_moves X hO hcold h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, k, m', hh, hk, run, ho⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
-    · rw [hs] at hh; cases hh; exact ⟨k, m', hk, run, ho⟩
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
   unit_haltSpan := fun st0 m st d code vm' short h _ hp hs => by
     have hs : stepPackedIr ir sys st0 = .haltSpan d code vm' short := path_refl hp ▸ hs
-    rcases rel_moves X hO hcold h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, _, _, hh, -⟩
+    rcases rel_moves X hO hcold h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, k, m', hh, hk, run, ho⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
-    · rw [hs] at hh; cases hh
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
 
 /-- **Whole runs.** A C call of a covered program's image returns to the C caller, who sees `O`, unless the
     guest's own fuel ran out first. -/
@@ -624,6 +869,8 @@ theorem covered_whole_run (X : Setting ir plan H base fb) (hcold : Cold ir plan 
 end Sim
 
 #trjitt_verify_axioms At.step
+#trjitt_verify_axioms enter_slice
+#trjitt_verify_axioms slot_moves
 #trjitt_verify_axioms coveredSim
 #trjitt_verify_axioms covered_ends
 #trjitt_verify_axioms covered_whole_run

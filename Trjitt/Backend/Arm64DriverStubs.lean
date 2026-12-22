@@ -56,6 +56,8 @@ theorem Good.replay {t : ColdSt} (h : Good t) : t.deopt.size % 4 = 0 := by rw [h
 
 /-- `t` was reached from `s` without binding `X`. -/
 structure Goes (X : Nat) (s t : ColdSt) : Prop where
+  /-- A resolver that is asked for stays asked for. -/
+  uses  : (s.ld = true → t.ld = true) ∧ (s.wr = true → t.wr = true)
   keeps : Keeps X (s.buf, s.offs) (t.buf, t.offs)
   table : CodeBuf.IsPrefix s.table t.table
   pure  : CodeBuf.IsPrefix s.pure t.pure
@@ -64,10 +66,10 @@ structure Goes (X : Nat) (s t : ColdSt) : Prop where
   deopt : CodeBuf.IsPrefix s.deopt t.deopt
   good  : t.buf.bytes.size < 2 ^ 32 → Good s → Good t
 
-theorem Goes.refl (X : Nat) (s : ColdSt) : Goes X s s := ⟨.refl _ _, .refl _, .refl _, .refl _, .refl _, .refl _, fun _ => id⟩
+theorem Goes.refl (X : Nat) (s : ColdSt) : Goes X s s := ⟨⟨id, id⟩, .refl _ _, .refl _, .refl _, .refl _, .refl _, .refl _, fun _ => id⟩
 
 theorem Goes.trans {X : Nat} {s t u : ColdSt} (h1 : Goes X s t) (h2 : Goes X t u) : Goes X s u :=
-  ⟨h1.keeps.trans h2.keeps, h1.table.trans h2.table, h1.pure.trans h2.pure, h1.step.trans h2.step, h1.pool.trans h2.pool, h1.deopt.trans h2.deopt,
+  ⟨⟨fun h => h2.uses.1 (h1.uses.1 h), fun h => h2.uses.2 (h1.uses.2 h)⟩, h1.keeps.trans h2.keeps, h1.table.trans h2.table, h1.pure.trans h2.pure, h1.step.trans h2.step, h1.pool.trans h2.pool, h1.deopt.trans h2.deopt,
     fun h g => h2.good h (h1.good (Nat.lt_of_le_of_lt h2.keeps.buf.le h) g)⟩
 
 theorem goes_fold {α : Type} {g : ColdSt → α → ColdSt} {id : α → Nat} {X : Nat} (l : List α)
@@ -128,7 +130,7 @@ theorem faultStep_fold (isl : UInt32) (l : List QueuedFaultStub) : ∀ t : ColdS
 theorem goes_fault (isl : UInt32) (X : Nat) (t : ColdSt) (x : QueuedFaultStub) (hX : x.targetId.toNat ≠ X) :
     Goes X t (faultStep ir plan isl t x) := by
   have k := keeps_fault (coldEnv ir plan isl) (fid plan 17) (t.buf, t.offs, t.table, t.count) x hX
-  refine ⟨k, ?_, .refl _, .refl _, .refl _, .refl _, fun hs g => ?_⟩
+  refine ⟨by unfold faultStep; exact ⟨id, id⟩, k, ?_, .refl _, .refl _, .refl _, .refl _, fun hs g => ?_⟩
   · unfold faultStep faultNext
     split
     · exact entry_prefix _ _ _ _ _ _
@@ -309,7 +311,7 @@ theorem goes_native (isl : UInt32) {X : Nat} {t : ColdSt} {o : Array UInt32} (o1
     have := y.targetId.toNat_lt; omega
   have g0 := key Y hY
   rw [es] at g0
-  refine ⟨⟨gb.trans g0.keeps.buf, Nat.le_trans (o1.trans (k X)).size g0.keeps.offs.size, fun hs hx => ?_⟩, g0.table, g0.pure, g0.step, hp.trans g0.pool, g0.deopt, fun hs g => g0.good hs ?_⟩
+  refine ⟨⟨id, id⟩, ⟨gb.trans g0.keeps.buf, Nat.le_trans (o1.trans (k X)).size g0.keeps.offs.size, fun hs hx => ?_⟩, g0.table, g0.pure, g0.step, hp.trans g0.pool, g0.deopt, fun hs g => g0.good hs ?_⟩
   · have hz := g0.keeps.offs.size
     have hz' := (k X).size
     have hz'' := o1.size
@@ -331,7 +333,7 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
   split
   · -- cost one: an entry of the fault table
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.count (fid plan 17)
-    refine ⟨⟨g1, o1⟩, entry_prefix _ _ _ _ _ _, .refl _, .refl _, .refl _, .refl _, fun hs g => ?_⟩
+    refine ⟨⟨id, id⟩, ⟨g1, o1⟩, entry_prefix _ _ _ _ _ _, .refl _, .refl _, .refl _, .refl _, fun hs g => ?_⟩
     have := g.room; have := g.table
     have hs' : (emitArm64CompactIdxJump t.buf t.count (fid plan 17)).bytes.size < 2 ^ 32 := hs
     refine ⟨g1.wf hs g.wf, g1.al g.al, ?_, g.pure, ?_, g.steps, g.replays, g.dict⟩
@@ -342,7 +344,7 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
   split
   · -- pure: an entry of the pure table
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.pureN (fid plan 19)
-    refine ⟨⟨g1, o1⟩, .refl _, (word_prefix _ _).trans (word_prefix _ _), .refl _, .refl _, .refl _, fun hs g => ?_⟩
+    refine ⟨⟨id, id⟩, ⟨g1, o1⟩, .refl _, (word_prefix _ _).trans (word_prefix _ _), .refl _, .refl _, .refl _, fun hs g => ?_⟩
     have := g.room; have := g.pure
     have hs' : (emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)).bytes.size < 2 ^ 32 := hs
     refine ⟨g1.wf hs g.wf, g1.al g.al, g.table, ?_, ?_, g.steps, g.replays, g.dict⟩
@@ -354,7 +356,7 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
   · -- a run of the shared stepper
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.stepN (fid plan 21)
     have hp := ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat
-    refine ⟨⟨g1, o1⟩, .refl _, .refl _, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), hp, .refl _, fun hs g => ?_⟩
+    refine ⟨⟨id, id⟩, ⟨g1, o1⟩, .refl _, .refl _, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), hp, .refl _, fun hs g => ?_⟩
     have := g.room; have hst := g.steps
     have hs' : (emitArm64CompactIdxJump t.buf t.stepN (fid plan 21)).bytes.size < 2 ^ 32 := hs
     have hn : (t.stepN + 1).toNat = t.stepN.toNat + 1 := next_count (m := 0) (by omega) hs'
@@ -372,7 +374,7 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
 omit ir in
 theorem goes_miss (X : Nat) (t : ColdSt) (x : QueuedWinMiss) (hX : x.targetId.toNat ≠ X) : Goes X t (missNext plan t x) := by
   have g1 : Grew t.buf (missNext plan t x).buf := by unfold missNext; dsimp only; infer_instance
-  exact ⟨⟨g1, (KeepsO.refl _ _).set _ hX⟩, .refl _, .refl _, .refl _, .refl _, .refl _,
+  exact ⟨⟨id, id⟩, ⟨g1, (KeepsO.refl _ _).set _ hX⟩, .refl _, .refl _, .refl _, .refl _, .refl _,
     fun hs g => ⟨g1.wf hs g.wf, g1.al g.al, g.table, g.pure, Nat.le_trans g.room g1.le, g.steps, g.replays, g.dict⟩⟩
 
 theorem deoptStub_grows (b : CodeBuf) (i t : UInt32) :
@@ -410,7 +412,7 @@ theorem goes_deopt (isl : UInt32) (X : Nat) (t : ColdSt) (x : QueuedDeoptSlice) 
           (ir.getSlot (linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat)) else emitArm64CompactDeoptStub t.buf t.deoptN (fid plan 23)) x.resumeTarget) := by infer_instance
     have g4 := g1.trans g3
     have hle := g3.le
-    refine ⟨⟨g4, o1⟩, .refl _, .refl _, .refl _, hp, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), fun hs g => ?_⟩
+    refine ⟨⟨id, id⟩, ⟨g4, o1⟩, .refl _, .refl _, .refl _, hp, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), fun hs g => ?_⟩
     have := g.room; have hst := g.replays
     dsimp only at hs
     have hn : (t.deoptN + 1).toNat = t.deoptN.toNat + 1 := next_count (m := 0) (by omega) hs

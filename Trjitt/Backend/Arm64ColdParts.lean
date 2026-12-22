@@ -58,10 +58,10 @@ theorem core_parts (C : LAt base img T n k (coreL n P)) :
     intro j tl
     unfold tailL at tl
     obtain ⟨t1, C⟩ := lat_append.mp tl
-    obtain ⟨-, C⟩ := lat_append.mp C
+    obtain ⟨t2, C⟩ := lat_append.mp C
     obtain ⟨t3, C⟩ := lat_append.mp C
     obtain ⟨t4, t5⟩ := lat_append.mp C
-    exact ⟨⟨by rw [e0]; exact c2, by rw [e25, e0], by rw [e25]; exact c3, by rw [e3]; exact c4, a1, a2, a3, ⟨_, t1⟩⟩, ⟨⟨_, t3⟩, ⟨_, t4⟩, ⟨_, t5⟩⟩⟩
+    exact ⟨⟨by rw [e0]; exact c2, by rw [e25, e0], by rw [e25]; exact c3, by rw [e3, e25], by rw [e3]; exact c4, a1, a2, a3, ⟨_, t1⟩⟩, ⟨⟨_, t3⟩, ⟨_, t4⟩, ⟨_, t5⟩, ⟨_, t2⟩⟩⟩
   revert C
   cases hm : P.mid with
   | none => intro C; obtain ⟨x, y⟩ := core _ C; exact ⟨c1, e0, x, y, fun _ h => by cases h⟩

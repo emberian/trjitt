@@ -104,7 +104,7 @@ theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {r
     (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callImm tgt)) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s)
     (I : MemInv ir.version arena env fixed true fb ret st s)
-    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 176 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 192 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
     (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + measureCallPushWords ir.version ir.cfg + 1)) :
     (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
         Boundary t (called ir st tgt.toNat) n ∧

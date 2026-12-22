@@ -102,7 +102,7 @@ theorem Root.ground (Rt : Root ir plan env base sp ra fb HL frames sps lr dep E)
   obtain ⟨arena, o, st0, v, I, -, -, -, rfl, -, -, -⟩ := Rt.inv
   have h1 := I.stackRoom
   have h2 := I.spAligned
-  exact ⟨X.wf, by simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using h2, h1.1, h1.2, X.room⟩
+  exact ⟨X.wf, by simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using h2, by omega, h1.2, X.room⟩
 
 theorem Root.depth (Rt : Root ir plan env base sp ra fb HL frames sps lr dep E) (hic : plan.hasInternalCalls = true) : dep = BitVec.ofNat 64 frames.size := by
   obtain ⟨arena, o, st0, v, I, -, rfl, -, -, -, rfl, -⟩ := Rt.inv
@@ -206,13 +206,13 @@ theorem jumped_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env s
     have hpc : st.vm.pc = ir.numSlots := Nat.le_antisymm hle hge
     obtain ⟨code, vm, hs, k, t, hk, hh⟩ := overrun_at (sys := sys) X hpc (o.boundary on (BitVec.sub_zero _).symm) on.at' ((on.gpr _).trans o.ctx) ((on.gpr _).trans o.fb) (Rt.callerAt X o.held)
     have run := stepN_oracle H g hk
-    exact .inr (.inr ⟨code, vm, .now hs, k, (t, g), steps_pos X Rt.caller run (by show (r (.GPR 31#5) u).toNat ≤ _; rw [on.gpr, show Sy.G _ 31#5 = _ from o.sp]; exact g0.le) (.of_haltRel hh), run, hO.failed (past_not_ok (Nat.le_of_eq hpc.symm) hs) (.of_haltRel hh)⟩)
+    exact .inr (.inr ⟨code, vm, .now (.now hs), k, (t, g), steps_pos X Rt.caller run (by show (r (.GPR 31#5) u).toNat ≤ _; rw [on.gpr, show Sy.G _ 31#5 = _ from o.sp]; exact g0.le) (.of_haltRel hh), run, hO.failed (past_not_ok (Nat.le_of_eq hpc.symm) hs) (.of_haltRel hh)⟩)
   | ooc hge hv h =>
     obtain ⟨-, -, -, halts⟩ := Setting.parts X hcr
-    obtain ⟨k, t, hk, ho⟩ := Go.trans (halt_run halts g0 (by decide) (code := .outOfCompute) (vm := st.vm) (.inl ⟨rfl, rfl⟩) h) fun u hu => Setting.leave X X.cov.fits.epilogue.2.1 Rt.caller g0 (k := 1) hu
+    obtain ⟨k, t, hk, ho⟩ := Go.trans (halt_run halts g0 (code := .outOfCompute) (vm := st.vm) (.inl ⟨rfl, rfl⟩) (fun _ => by decide) (paid_other (by decide)).symm h) fun u hu => Setting.leave X X.cov.fits.epilogue.2.1 Rt.caller g0 (k := 1) hu
     have run := stepN_oracle H g hk
     obtain ⟨G, on, L, -⟩ := h
-    refine .inr (.inr ⟨.outOfCompute, st.vm, .now (stepPackedIr_cu_le_zero ir sys st hv), k, (t, g), steps_pos X Rt.caller run ?_ ho, run, hO.failed (by decide) ho⟩)
+    refine .inr (.inr ⟨.outOfCompute, st.vm, .now (.now (stepPackedIr_cu_le_zero ir sys st hv)), k, (t, g), steps_pos X Rt.caller run ?_ ho, run, hO.failed (by decide) ho⟩)
     show (r (.GPR 31#5) u).toNat ≤ _
     have := g0.le
     rw [on.gpr, show Sy.G _ 31#5 = _ from L.sp, g0.lines.sp16]; omega

@@ -1,11 +1,12 @@
 import Trjitt.Backend.Arm64ColdPlaced
 import Trjitt.Backend.Arm64ColdParts
-import Trjitt.Backend.Arm64ColdGuest
+import Trjitt.Backend.Arm64PureOoc
+import Trjitt.Backend.X64ColdBroke
 
 /-!
 # Underfunded blocks of a compiled ARM64 program
 
-`cold_block_ooc`: when the guest cannot pay for a block of one-unit slots, whatever loads, stores and divisions it holds, the host leaves
+`cold_block_ooc`: when the guest cannot pay for a block of instructions, window accesses and macros that are their words, the host leaves
 through the block's descriptor, runs it word by word on the shared stepper, and reports the guest's halt to the C caller. `broke_all` is
 `Broke` for every block that `coldB` or the earlier checks accept.
 -/
@@ -51,7 +52,7 @@ theorem Live.ground (X : Setting ir plan H base fb) {st : PackedIrState} {n i : 
   obtain ⟨a, _, I, _⟩ := L.inv
   have h1 := I.stackRoom
   have h2 := I.spAligned
-  exact ⟨X.wf, by simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using h2, h1.1, h1.2, X.room⟩
+  exact ⟨X.wf, by simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using h2, by omega, h1.2, X.room⟩
 
 /-- The lookup helpers of the image. -/
 theorem Setting.helps (X : Setting ir plan H base fb) : Helps ir.version base (image ir plan) (wordOf (fin ir plan).2 (drvPar ir plan).tl) (wordOf (fin ir plan).2 (drvPar ir plan).ts) := by
@@ -185,23 +186,17 @@ theorem enter_run (X : Setting ir plan H base fb) (hS : HasStepper ir plan) {st 
   rw [ite_eq_right (by decide), show hu2.sy.G 30#5 = r (.GPR 30#5) s from old _ (by decide), show hu2.sy.G 19#5 = r (.GPR 19#5) s from old _ (by decide), m3] at h4
   exact h4
 
-/-- The words of a run are words the stepper knows. -/
-theorem Quiet.toks {p : PackedIrProg} {pc : Nat} {toks : List Token} (h : Quiet p pc toks) (hop : OperandWf p) :
-    ∀ t ∈ toks, X64ColdSim.ColdTok p.version t := by
-  induction h with
-  | stop => intro t ht; cases ht
-  | next lt dec unit _ _ ih =>
-    intro t ht
-    rcases List.mem_cons.mp ht with rfl | ht
-    · exact X64ColdMacro.cold_tok hop lt (.inl unit) dec
-    · exact ih t ht
+/-- The C caller cannot tell the two halts apart. -/
+theorem Failed.alike {ctx : HostEnv} {code : ExitCode} {vm vm' : VmState} {t : ArmState} (h : Failed ctx sp ra code vm t) (a : X64ColdMacro.Alike code vm vm') : Failed ctx sp ra code vm' t := by
+  obtain ⟨hc, o⟩ := h
+  exact ⟨hc, o.err, o.pc, o.sp, o.exit, o.abort, by rw [a.2.1]; exact o.cu, by rw [a.1]; exact o.halt, fun e => absurd e hc⟩
 
-/-- **An underfunded block of one-unit slots.** -/
+/-- **An underfunded block** of slots the cold path goes over. -/
 theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : 1 < plan.blocks[i]!.blockMaxCu.toNat)
     (h2 : isPureSingleSlotBlock ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = false)
-    (hu : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → unitSlot (ir.getSlot pc) = true ∧ readsWin (ir.getSlot pc) = false)
+    (hu : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → X64ColdMacro.ColdSlot ir pc)
     (ht : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
-  intro st m A hcu
+  intro st m Gu A hcu
   have F := X.cov.fits
   have R := X.cov.reloc
   have hW := X.cov.wf
@@ -221,7 +216,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
   rw [e2] at ps
   rw [e3] at pl
   -- the run in the pool
-  obtain ⟨toks, hq, hlen, iss⟩ := quiet_of_success (by omega) hu (plan.blocks[i]!.endPc.toNat - plan.blocks[i]!.startPc.toNat + 1) cs.pool plan.blocks[i]!.startPc.toNat 0 (Nat.le_refl _) hok
+  obtain ⟨toks, hq, hlen, iss⟩ := path_of_success (by omega) (plan.blocks[i]!.endPc.toNat - plan.blocks[i]!.startPc.toNat + 1) cs.pool plan.blocks[i]!.startPc.toNat 0 hok
   -- its table entry
   have hz1 := word_size cs.step cs.pool.refs.size.toUInt32
   have hz2 := word_size (pushTableU32LE cs.step cs.pool.refs.size.toUInt32) plan.blocks[i]!.startPc
@@ -276,12 +271,12 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
   have g0 := Live.ground X L
   obtain ⟨CL, -, -⟩ := Fits.stepper F R hS base
   obtain ⟨-, -, core, halts, -⟩ := core_parts CL
-  have hcold : ∀ t ∈ toks, X64ColdSim.ColdTok ir.version t := hq.toks hW.operands
+  have hcold : ∀ t ∈ toks, X64ColdSim.ColdTok ir.version t := X64ColdCompiled.path_toks hW.toPackedIrWf hW.operands hq hu
   have go : OGo H m.2 s' (fun u => ∃ code vm, replay ir sys toks st = .halt code vm ∧ Failed env sp ra code vm u) := by
     refine OGo.trans start.lift fun u hu => ?_
     refine OGo.trans (cold_run X.serves core X.img g0 (Setting.helps X) rfl hW.noGaps (rp := 4 * fidWord ir plan 26 + ((thePool ir plan).words.size + cs.pool.refs.size))
       (by rw [← Nat.add_assoc]; exact stream) hcold L.size hu) fun u2 ⟨code, vm, HL', m', rd', j, hr, hj, hc⟩ => ?_
-    refine OGo.trans (halt_run halts g0 (by decide) hj hc).lift fun u3 h3 => ?_
+    refine OGo.trans (halt_run halts g0 hj (fun _ => by decide) (paid_other (by decide)).symm hc).lift fun u3 h3 => ?_
     have hcode : code = .outOfCompute ∨ code = .divByZeroOrOverflow ∨ code = .accessViolation := by
       rcases hj with ⟨a, -⟩ | ⟨a, -⟩ | ⟨a, -⟩
       · exact .inl a
@@ -290,7 +285,8 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
     obtain ⟨n', u4, r4, ho⟩ := Leaving.halts X hcode L.caller g0 h3
     exact (show Go u3 _ from ⟨n', u4, r4, code, vm, hr, by rcases hcode with rfl | rfl | rfl <;> decide, ho⟩).lift
   obtain ⟨k2, u, r2', code, vm, hr, ho⟩ := go
-  refine ⟨code, vm, fated_of_quiet hW.operands hW.noGaps hq ⟨rfl, L.cold, L.cold⟩ hpc (by omega) hr, k + k2, (u, m.2), ?_, (stepN_oracle H m.2 run).trans r2', ho⟩
+  obtain ⟨vm', hd, al⟩ := X64ColdBroke.fated_of_replay hW.operands hW.noGaps _ (Nat.le_refl _) hq hu ⟨rfl, L.cold, L.cold⟩ hpc (by omega) (by have := L.size; omega) Gu.valid Gu.cacheless hr
+  refine ⟨code, vm', hd, k + k2, (u, m.2), ?_, (stepN_oracle H m.2 run).trans r2', Failed.alike ho al⟩
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := (stepN_oracle H m.2 run).trans r2'
     rw [h0] at this

@@ -30,8 +30,8 @@ open Trjitt.Backend.X64HostOracle (HostSide)
 /-! ## Any checked program -/
 
 /-- The image of the theorems is the compiler's output. -/
-theorem compiled_image {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) : (compileArm64 ir plan).code = image ir plan := by
-  have e := body_phases P.noShare
+theorem compiled_image {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) : (compileArm64 ir plan).code = image ir plan := by
+  have e := body_phases P
   show applyArm64Fixups (compileArm64Full ir plan).1 (compileArm64Full ir plan).2 = _
   unfold compileArm64Full
   rw [e]
@@ -64,14 +64,14 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan)
   refine ⟨hw, ?_⟩
   have C := callState_call (ra := ra) hd hs hD S.mem
   have X : Setting ir plan (registerHost ir.version (callEnv D img) hw hsys) codeAt (frameBase D) :=
-    { cov := hC, serves := registerHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.plain]; exact call_image hs, wf := hw, room := C.room.2
-      deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 176 + 80 * D ≤ _; omega
+    { cov := hC, serves := registerHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.share]; exact call_image hs, wf := hw, room := C.room.2
+      deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 192 + 80 * D ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
       sysWf := hwf }
   exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X (cold_of_check X .refl hB) fuel (m := (callState D img ra vm, .of vm))
-    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image hC.plain]; exact call_at hs) C hrun
+    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image hC.share]; exact call_at hs) C hrun
 
-theorem image_small {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) (h : (fin ir plan).1.bytes.size < 2 ^ 20) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
+theorem image_small {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) (h : (fin ir plan).1.bytes.size < 2 ^ 20) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
   rw [compiled_image P]
   unfold image
   rw [applyArm64Fixups_size]
@@ -95,7 +95,7 @@ theorem served : stepperB ir plan = true := by decide +kernel
 /-- **The compiled program runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem arm64_witness_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run covered served (image_small covered.plain output_size) (by decide +kernel) hsys hwf
+  checked_run covered served (image_small covered.share output_size) (by decide +kernel) hsys hwf
     fuel ra S (fun h => absurd h frameless) hrun
 
 /-! ## Calls and a syscall -/
@@ -117,7 +117,7 @@ theorem served : stepperB ir plan = true := by decide +kernel
 theorem arm64_calls_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run covered served (image_small covered.plain output_size) (by decide +kernel) hsys hwf fuel ra S (fun h => absurd h frameless) hrun
+  checked_run covered served (image_small covered.share output_size) (by decide +kernel) hsys hwf fuel ra S (fun h => absurd h frameless) hrun
 
 /-- `arm64_calls_run` with a handler that charges one unit and goes on: no hypothesis is left but the start state
     and the guest's run. -/

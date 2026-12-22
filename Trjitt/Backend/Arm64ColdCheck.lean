@@ -1,5 +1,6 @@
 import Trjitt.Backend.Arm64ColdTextStep
 import Trjitt.Backend.Arm64CoverCheck
+import Trjitt.Backend.Arm64SliceHead
 
 /-!
 # What the cold stepper serves
@@ -15,16 +16,16 @@ open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend.ColdOp Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64CoverCheck
 open Trjitt.Backend.X64ColdBroke (coldTakes)
 
-open Trjitt.Backend.X64CoverCheck (rangeAll rangeAll_sound)
+open Trjitt.Backend.X64CoverCheck (coldAll coldAll_sound)
 
 set_option autoImplicit false
 
-/-- The block costs more than one unit, is not one of the pure blocks, holds one-unit slots without window accesses, and the pool takes it. -/
+/-- The block costs more than one unit, is not one of the pure blocks, holds slots the cold path goes over, and the pool takes it. -/
 def coldB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool :=
   let s := plan.blocks[i]!.startPc.toNat
   let e := plan.blocks[i]!.endPc.toNat
   let c := plan.blocks[i]!.blockMaxCu.toNat
-  decide (1 < c) && !isPureSingleSlotBlock ir s e && rangeAll ir (fun op => unitSlot op && !readsWin op) (e - s) s && coldTakes ir s e c
+  decide (1 < c) && !isPureSingleSlotBlock ir s e && coldAll ir (e - s) s && coldTakes ir s e c
 
 /-- An underfunded entry into the block is served, by a stub or by the shared stepper. -/
 def servedB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool := brokeB ir plan i || coldB ir plan i
@@ -39,8 +40,7 @@ theorem failed_all (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
   · simp only [coldB, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
     obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
     refine cold_block_ooc X hi h1 h2 (fun pc a b => ?_) h4
-    have := rangeAll_sound _ _ h3 pc a (by omega)
-    simpa only [Bool.and_eq_true, Bool.not_eq_true'] using this
+    exact coldAll_sound X.cov.wf.toPackedIrWf X.cov.wf.operands (X.cov.bounds hi).2 _ _ h3 pc a ⟨by omega, b⟩
 
 theorem broke_all (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h : servedB ir plan i = true) : Broke ir plan H base sp ra fb i :=
   (failed_all X hi h).mono fun h => h.2
@@ -89,10 +89,18 @@ theorem middleB_sound (h : middleB ir plan = true) (hcr : CallxLive ir plan) : T
 /-- **The check of the cold stepper**: every underfunded block is served, and so is the text behind an indirect call. -/
 def stepperB (ir : PackedIrProg) (plan : MachPlan) : Bool := (List.range plan.blocks.size).all (servedB ir plan) && middleB ir plan
 
+theorem _root_.Trjitt.Backend.Arm64ProgramSim.Headed.mono {O' : ExitCode → VmState → ArmState → Prop} {isl : Arm64Island} {i : Nat} {t : Arm64Driver.HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × X64HostOracle.HostSide}
+    (h : Headed O' ir plan H base sp ra fb isl i t k st m) (hO : ∀ {code vm t}, O' code vm t → O code vm t) : Headed O ir plan H base sp ra fb isl i t k st m := by
+  obtain ⟨n, u, run, h | h | ⟨code, vm, hd, n', v, h1, h2, h3⟩⟩ := h
+  · exact ⟨n, u, run, .inl h⟩
+  · exact ⟨n, u, run, .inr (.inl h)⟩
+  · exact ⟨n, u, run, .inr (.inr ⟨code, vm, hd, n', v, h1, h2, hO h3⟩)⟩
+
 /-- **A program that passes gets all it asks of the stepper.** -/
 theorem cold_of_check (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (h : stepperB ir plan = true) : ColdTo O ir plan H base sp ra fb (InText ir plan env base sp ra fb) := by
   simp only [stepperB, Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
-  exact cold_of X hO (fun i hi => (failed_all X hi (h.1 i hi)).mono fun h => hO.failed h.1 h.2) (middleB_sound h.2)
+  exact cold_of X hO (fun i hi => (failed_all X hi (h.1 i hi)).mono fun h => hO.failed h.1 h.2)
+    (fun G A hc => (headed X G A hc).mono fun h => hO.failed h.1 h.2) (middleB_sound h.2)
 
 #trjitt_verify_axioms failed_all
 #trjitt_verify_axioms middleB_sound

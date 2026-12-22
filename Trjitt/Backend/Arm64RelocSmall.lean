@@ -353,7 +353,7 @@ theorem near_ok {s : ColdSt} {y : Arm64Island} (hy : y ∈ (parts ir plan).1.toL
   have n3 : (nearIn ir plan y.islandId f.2.1 && decide ((parts ir plan).2.2[max i f.2.1.toNat + 1]! - (parts ir plan).2.2[min i f.2.1.toNat]! < 8192)) = true := n2
   rw [Bool.and_eq_true, decide_eq_true_eq] at n3
   have n3 := n3.2
-  obtain ⟨-, -, v, ex, -⟩ := F.inIsland M u1 u2 h2 (hg _ u1 u2)
+  obtain ⟨-, -, -, v, ex, -⟩ := F.inIsland M u1 u2 h2 (hg _ u1 u2)
   unfold Close
   generalize f.2.1.toNat = u at *
   let pos : Nat → Nat := fun k => (inIsland (ir := ir) (plan := plan) s y k).buf.bytes.size

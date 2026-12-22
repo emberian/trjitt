@@ -49,9 +49,9 @@ theorem lifted_fits {ver : Version} {text : ByteArray} {entry : Nat} {prog : Ver
 theorem image_fits {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (h : arm64CoverB ir plan = true) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
   simp only [arm64CoverB, Bool.and_eq_true] at h
   have ho := h.2
-  rw [output_eq hC.plain] at ho
+  rw [output_eq hC.share] at ho
   simp only [outputOk, Bool.and_eq_true, decide_eq_true_eq] at ho
-  rw [compiled_image hC.plain]
+  rw [compiled_image hC.share]
   unfold image
   rw [applyArm64Fixups_size]
   exact ho.1.1.1.1

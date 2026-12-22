@@ -30,6 +30,7 @@ structure CoreAt (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : 
   fetch  : LAt base img T n (T (lid n 0)) (fetchL (lid n) P)
   word   : T (lid n 25) = T (lid n 0) + 9
   meter  : LAt base img T n (T (lid n 25)) (meterL (lid n) P)
+  body   : T (lid n 3) = T (lid n 25) + len (meterL (lid n) P)
   decode : LAt base img T n (T (lid n 3)) (decodeL (lid n))
   a64    : LAt base img T n (T (lid n 5) + 1) (casesL n 28 (alu64 (lid n 7) (lid n 11) (lid n 12)))
   a32    : LAt base img T n (T (lid n 5) + 1 + len (casesL n 28 (alu64 (lid n 7) (lid n 11) (lid n 12)))) (casesL n 49 (alu32 (lid n 6) (lid n 11) (lid n 12)))
@@ -53,6 +54,19 @@ structure AtOp (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : M
   opc  : G 5#5 = byteR f.opc
   word : G 15#5 = base + BitVec.ofNat 64 q
 
+/-- From behind the meter to the decoded word. -/
+theorem to_fields (C : CoreAt base img T n P) (I : ImageAt env base img) (g : Ground env sp fb) {G1 : Regs} {u : ArmState} (hu : On base img (T (lid n 3)) ⟨G1, noF, u.mem⟩ u)
+    (L : Loop env sp fb dep pc md rf cu G1) (h1 : G1 1#5 = rd) (Hd : Held ver env sp fb lr HL m R E u)
+    {q : Nat} {f : Fields} (h15 : G1 15#5 = base + BitVec.ofNat 64 q) (e5 : G1 5#5 = f.opc.toBitVec.setWidth 64) (hW : WordAt img q f) (hd : f.dst.toNat < 11) (hs : ((f.opc &&& coldFlagReg) == 0) = false → f.src.toNat < 11) :
+    Go u (fun t' => ∃ G', AtOp ver env sp fb lr dep E base img HL m R pc md rf cu rd q f (T (lid n 5) + 1) G' t') := by
+  have hr : RegsAt (G1 0#5) R u.mem := by rw [L.ctx]; exact Hd.regs
+  refine (decode_run I g.wf Hd.image C.decode hu hW h15 e5 hr hd hs).mono fun u2 ⟨G2, hu2, D⟩ => ⟨G2, ?_⟩
+  have key := D.rest
+  refine ⟨hu2.weak (fun _ => rfl) hu2.mem.symm (fun _ _ h => (by cases h)), ?_, (key _ (by decide)).trans h1, Hd.congr g hu2.mem, ⟨_, D⟩,
+    (key _ (by decide)).trans e5, (key _ (by decide)).trans h15⟩
+  exact ⟨(key _ (by decide)).trans L.ctx, (key _ (by decide)).trans L.pc, (key _ (by decide)).trans L.md, (key _ (by decide)).trans L.rf,
+    (key _ (by decide)).trans L.cu, (key _ (by decide)).trans L.dep, (key _ (by decide)).trans L.fb, (key _ (by decide)).trans L.sp⟩
+
 /-- From the word label to the decoded word, with a unit paid. -/
 theorem to_decode (C : CoreAt base img T n P) (I : ImageAt env base img) (g : Ground env sp fb) (h : On base img (T (lid n 25)) ⟨G, noF, t.mem⟩ t)
     {v : Int64} (L : Loop env sp fb dep pc md rf v.toBitVec G) (h1 : G 1#5 = rd) (Hd : Held ver env sp fb lr HL m R E t) (hmd : md ≠ 1#64) (hv : ¬ v ≤ 0)
@@ -66,15 +80,10 @@ theorem to_decode (C : CoreAt base img T n P) (I : ImageAt env base img) (g : Gr
   refine Go.trans (meter_run C.meter h h15 hop (by rw [show (Sy.G _ 3#5) = _ from L.md]; exact hmd) L.cu) fun u ⟨G1, e5, hu⟩ => ?_
   rw [ite_eq_right hv, ite_eq_right h0] at hu
   obtain ⟨hu, e12, hs1⟩ := hu
-  have m1 : u.mem = t.mem := hu.mem
-  have H1 := Hd.congr g m1
-  have hr : RegsAt (G1 0#5) R t.mem := by rw [hs1 _ (by decide)]; show RegsAt (G 0#5) R t.mem; rw [L.ctx]; exact Hd.regs
-  refine (decode_run I g.wf Hd.image C.decode hu hW ((hs1 _ (by decide)).trans h15) e5 hr hd hs).mono fun u2 ⟨G2, hu2, D⟩ => ⟨G2, ?_⟩
-  have key : Same [5#5, 6#5, 7#5, 8#5, 9#5, 10#5, 11#5, 12#5, 13#5, 14#5] G G2 := (hs1.mono (by decide)).trans (D.rest.mono (by decide))
-  refine ⟨hu2.weak (fun _ => rfl) hu2.mem.symm (fun _ _ h => (by cases h)), ?_, (key _ (by decide)).trans h1, H1.congr g (hu2.mem.trans m1.symm), ⟨_, D⟩,
-    (D.rest _ (by decide)).trans e5, (key _ (by decide)).trans h15⟩
-  exact ⟨(key _ (by decide)).trans L.ctx, (key _ (by decide)).trans L.pc, (key _ (by decide)).trans L.md, (key _ (by decide)).trans L.rf,
-    (D.rest _ (by decide)).trans e12, (key _ (by decide)).trans L.dep, (key _ (by decide)).trans L.fb, (key _ (by decide)).trans L.sp⟩
+  exact to_fields C I g (hu.weak (z' := ⟨G1, noF, u.mem⟩) (fun _ => rfl) hu.mem.symm (fun _ _ h => h))
+    ⟨(hs1 _ (by decide)).trans L.ctx, (hs1 _ (by decide)).trans L.pc, (hs1 _ (by decide)).trans L.md, (hs1 _ (by decide)).trans L.rf, e12,
+      (hs1 _ (by decide)).trans L.dep, (hs1 _ (by decide)).trans L.fb, (hs1 _ (by decide)).trans L.sp⟩
+    ((hs1 _ (by decide)).trans h1) (Hd.congr g hu.mem) ((hs1 _ (by decide)).trans h15) e5 hW hd hs
 
 /-- Past a group that lacks the tag. -/
 theorem past {tag : UInt8} {l : List Case} {c : Nat} (h : On base img k ⟨G, noF, s.mem⟩ t) (h14 : G 14#5 = byteR tag) (C : LAt base img T n k (casesL n c l))
@@ -91,6 +100,15 @@ theorem to_mem (C : CoreAt base img T n P) (h : On base img (T (lid n 5) + 1) �
   have := cases_run tag _ C.mem hu2 h14
   rwa [h3] at this
 
+/-- What one word leaves when the host's meter is `mc`: the invariant at the step-to-next label for the guest's next state, or a trap label for its halt. -/
+def SteppedAt (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (HL : HostLayout)
+    (md rf mc rd : BitVec 64) (st : PackedIrState) (o : PackedStepOutcome) (t : ArmState) : Prop :=
+  match o with
+  | .cont st' => st'.vm.cu = st.vm.cu - 1 ∧ ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver env sp fb lr dep E base img HL' st'.vm.mem (regOf st'.vm) st'.vm.pc md rf mc rd (T (lid n 27)) t
+  | .halt code vm => vm.regs = st.vm.regs ∧ vm.pc = st.vm.pc ∧ vm.cu = st.vm.cu - 1 ∧ ∃ HL' j, (code = .accessViolation ∧ j = 14 ∨ code = .divByZeroOrOverflow ∧ (j = 11 ∨ j = 12)) ∧
+      Cold ver env sp fb lr dep E base img HL' st.vm.mem (regOf st.vm) st.vm.pc md rf mc rd (T (lid n j)) t
+  | _ => False
+
 /-- What one word leaves: the invariant at the step-to-next label for the guest's next state, or a trap label for its halt. -/
 def Stepped (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (HL : HostLayout)
     (md rf rd : BitVec 64) (st : PackedIrState) (o : PackedStepOutcome) (t : ArmState) : Prop :=
@@ -99,6 +117,14 @@ def Stepped (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memo
   | .halt code vm => vm.regs = st.vm.regs ∧ vm.pc = st.vm.pc ∧ vm.cu = st.vm.cu - 1 ∧ ∃ HL' j, (code = .accessViolation ∧ j = 14 ∨ code = .divByZeroOrOverflow ∧ (j = 11 ∨ j = 12)) ∧
       Cold ver env sp fb lr dep E base img HL' st.vm.mem (regOf st.vm) st.vm.pc md rf vm.cu.toBitVec rd (T (lid n j)) t
   | _ => False
+
+/-- The host's meter follows the guest's. -/
+theorem SteppedAt.meter {st : PackedIrState} {o : PackedStepOutcome} (h : SteppedAt ver env sp fb lr dep E base img T n HL md rf (st.vm.cu - 1).toBitVec rd st o t) :
+    Stepped ver env sp fb lr dep E base img T n HL md rf rd st o t := by
+  cases o with
+  | cont st' => obtain ⟨e, HL', h1, h2⟩ := h; exact ⟨HL', h1, by rw [e]; exact h2⟩
+  | halt code vm => obtain ⟨e1, e2, e3, HL', j, hj, h2⟩ := h; exact ⟨e1, e2, e3, HL', j, hj, by rw [e3]; exact h2⟩
+  | _ => exact h
 
 end
 

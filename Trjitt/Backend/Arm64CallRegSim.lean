@@ -166,7 +166,7 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
       (∀ a : BitVec 64, a.toNat < (r (.GPR 31#5) s).toNat - 64 ∨ (r (.GPR 31#5) s).toNat ≤ a.toNat → M a = s.mem a) →
       PcEntry M base jt tgt (entry tgt))
     (I : MemInv ir.version arena env fixed true fb ret st s)
-    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 176 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 192 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
     (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + measureOpWords emv st.vm.pc (.callReg reg) - 1)) :
     (∃ tgt, callxSlot ir.cfg.textVaddr ir.numSlots (st.vm.getReg reg) = some tgt ∧
         stepPackedIr ir sys st = .cont (called ir st tgt (!ir.isLeader tgt)) ∧

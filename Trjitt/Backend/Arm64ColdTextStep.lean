@@ -76,13 +76,15 @@ theorem stands_end (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   · have h1 := X.cov.bounds S.lt
     have := S.pc; omega
   · refine .inr (.inr ⟨code, vm, .now ?_, r⟩)
-    rw [step_end h]
     have hh : ∀ st', stepPackedIr ir sys st = .cont st' → False := fun st' hs => by
       unfold stepPackedIr at hs
       simp only [h, ge_iff_le, Nat.le_refl, ↓reduceIte] at hs
       split at hs <;> cases hs
     cases hf with
-    | now h => exact h
+    | now h' =>
+      rcases h' with h' | ⟨d, sh, h'⟩
+      · exact .now ((step_end h b).trans h')
+      · exact .span d sh ((step_end h b).trans h')
     | later h1 _ =>
       rcases h1 with ⟨h1, -⟩ | ⟨short, h1, -⟩
       · exact (hh _ h1).elim
@@ -139,7 +141,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     fun hs hc ⟨k, t, run, ho⟩ => fin hs (fun e => absurd e hc) ⟨k, (t, .of st.vm), stepN_oracle H _ run, ho⟩
   by_cases hcu : st.vm.cu ≤ 0
   · refine fin1 (stepPackedIr_cu_le_zero ir sys st hcu) (by decide) ?_
-    refine Go.trans (leave_loop C X.img g0 tok.word.opc (by decide) (.inl hcu) hw) fun u hu => Go.trans (halt_run halts g0 (by decide) (code := .outOfCompute) (vm := st.vm) (.inl ⟨rfl, rfl⟩) hu) fun u2 h2 =>
+    refine Go.trans (leave_loop C X.img g0 tok.word.opc (by decide) (.inl hcu) hw) fun u hu => Go.trans (halt_run halts g0 (code := .outOfCompute) (vm := st.vm) (.inl ⟨rfl, rfl⟩) (fun _ => by decide) (paid_other (by decide)).symm hu) fun u2 h2 =>
       Setting.leave X X.cov.fits.epilogue.2.1 Rt.caller g0 (k := 1) h2
   -- the decoded word
   have decode : ∀ {f : Fields}, WordAt (image ir plan) q f → f.opc ≠ 0 → f.dst.toNat < 11 → (((f.opc &&& coldFlagReg) == 0) = false → f.src.toNat < 11) →
@@ -225,10 +227,10 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
             rcases hj with ⟨a, -⟩ | ⟨a, -⟩
             · exact .inr (.inr a)
             · exact .inr (.inl a)
-          obtain ⟨k2, t2, r2, ho2⟩ := Go.trans (halt_run (md := 2#64) halts g0 (by decide) (code := code) (vm := vm) (j := j) (by
+          obtain ⟨k2, t2, r2, ho2⟩ := Go.trans (halt_run (md := 2#64) halts g0 (code := code) (vm := vm) (j := j) (by
               rcases hj with ⟨a, b⟩ | ⟨a, b⟩
               · exact .inr (.inl ⟨a, b⟩)
-              · exact .inr (.inr ⟨a, b⟩)) (by rw [show regOf vm = regOf st.vm from by unfold regOf; rw [h1], h2]; exact hc)) fun u hu => Leaving.halts X hcode Rt.caller g0 hu
+              · exact .inr (.inr ⟨a, b⟩)) (fun _ => by decide) (paid_other (by decide)).symm (by rw [show regOf vm = regOf st.vm from by unfold regOf; rw [h1], h2]; exact hc)) fun u hu => Leaving.halts X hcode Rt.caller g0 hu
           exact ⟨_, (t2, .of st.vm), r1.trans (stepN_oracle H _ r2), ho2⟩)
       | contSpan => rw [ho] at run; obtain ⟨_, _, _, hc⟩ := run; exact hc.elim
       | haltSpan => rw [ho] at run; obtain ⟨_, _, _, hc⟩ := run; exact hc.elim
@@ -512,9 +514,13 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   | _ => exact absurd trivial hst
 
 /-- **The stepper keeps what a program asks of it.** -/
-theorem cold_of (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hB : ∀ i, i < plan.blocks.size → BrokeTo O ir plan H base sp ra fb i) (hT : CallxLive ir plan → TextOk ir plan) :
+theorem cold_of (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hB : ∀ i, i < plan.blocks.size → BrokeTo O ir plan H base sp ra fb i)
+    (hH : ∀ {isl : Arm64Island} {i : Nat} {t : HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × HostSide}, Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t k st m.1 →
+      checks ir plan i k ≠ [] → Headed O ir plan H base sp ra fb isl i t k st m)
+    (hT : CallxLive ir plan → TextOk ir plan) :
     ColdTo O ir plan H base sp ra fb (InText ir plan env base sp ra fb) where
   broke := hB
+  head := hH
   land hcr L g := landed_text X hcr (hT hcr).table L g
   back R g := resumed_stands X hO (hT R.callx).table R g
   text G h := text_moves X hO (hT h.callx) G.reach h

@@ -3,7 +3,7 @@ import Trjitt.Backend.Arm64DriverStubs
 /-!
 # Where the ARM64 driver puts everything
 
-For a `Plain` program whose code and target table stay below `2 ^ 32` (`Fits`), over the buffer and offsets
+For a program without shared windows (`NoShare`) whose code and target table stay below `2 ^ 32` (`Fits`), over the buffer and offsets
 `compileArm64Body` returns:
 
 - `block_at`: every planned block starts at the offset its id is bound to, its header and slots are in the
@@ -44,7 +44,7 @@ theorem islandNext_eq (t : ColdSt) (isl : Arm64Island) : islandNext ir plan t is
 theorem goes_hot {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : isl.startBlk ≤ isl.endBlk) (hX : X < isl.startBlk ∨ isl.endBlk ≤ X) :
     Goes X t (footer ir plan t isl) := by
   have k := keeps_hot ir plan (X := X) isl.islandId isl.endBlk (isl.endBlk - isl.startBlk) isl.startBlk ⟨t.buf, t.offs, #[], #[], #[], #[], false, false⟩ (by omega)
-  exact ⟨k, .refl _, .refl _, .refl _, .refl _, .refl _, fun hs g => ⟨k.buf.wf hs g.wf, k.buf.al g.al, g.table, g.pure, Nat.le_trans g.room k.buf.le, g.steps, g.replays, g.dict⟩⟩
+  exact ⟨⟨fun h => by show (t.ld || _) = true; rw [h]; rfl, fun h => by show (t.wr || _) = true; rw [h]; rfl⟩, k, .refl _, .refl _, .refl _, .refl _, .refl _, fun hs g => ⟨k.buf.wf hs g.wf, k.buf.al g.al, g.table, g.pure, Nat.le_trans g.room k.buf.le, g.steps, g.replays, g.dict⟩⟩
 
 theorem hot_queued (t : ColdSt) (isl : Arm64Island) : Queued t.offs.size (hot ir plan isl t.buf t.offs) :=
   hot_queue ir plan _ _ _ _ _ ⟨Nat.le_refl _, fun _ => .nil _ _⟩
@@ -110,7 +110,7 @@ theorem goes_island {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : isl.startBlk
     (hz : X < t.offs.size ∨ 2 ^ 32 ≤ X) : Goes X t (islandNext ir plan t isl) := by
   have g0 := goes_hot ir plan t isl h hX
   have k0 := goes_footer_big ir plan t isl (Nat.le_refl _)
-  refine ⟨⟨g0.keeps.buf.trans k0.keeps.buf, Nat.le_trans g0.keeps.offs.size k0.keeps.offs.size, fun hs hx => ?_⟩, g0.table.trans k0.table,
+  refine ⟨⟨fun h => k0.uses.1 (g0.uses.1 h), fun h => k0.uses.2 (g0.uses.2 h)⟩, ⟨g0.keeps.buf.trans k0.keeps.buf, Nat.le_trans g0.keeps.offs.size k0.keeps.offs.size, fun hs hx => ?_⟩, g0.table.trans k0.table,
     g0.pure.trans k0.pure, g0.step.trans k0.step, g0.pool.trans k0.pool, g0.deopt.trans k0.deopt, fun hs g => k0.good hs (g0.good (Nat.lt_of_le_of_lt k0.keeps.buf.le hs) g)⟩
   have k1 := goes_footer_old ir plan t isl hx (Nat.lt_of_le_of_lt k0.keeps.offs.size hs)
   exact (g0.keeps.offs.trans k1.keeps.offs).keep hs hx
@@ -391,6 +391,8 @@ structure BlockAt (isl : Arm64Island) (i : Nat) (t : HotSt) : Prop where
     (fin ir plan).2[x.resumeAfterGuard.toNat]! = (blockSlots ir plan isl.islandId i t).offs[x.resumeAfterGuard.toNat]!
   deopts : ∀ x ∈ (blockSlots ir plan isl.islandId i t).deopts.toList, DeoptAt ir plan isl.islandId x ∧
     (fin ir plan).2[x.resumeTarget.toNat]! = (blockSlots ir plan isl.islandId i t).offs[x.resumeTarget.toNat]!
+  /-- The resolvers they ask for are emitted. -/
+  uses   : ((blockSlots ir plan isl.islandId i t).ld = true → (cold ir plan).ld = true) ∧ ((blockSlots ir plan isl.islandId i t).wr = true → (cold ir plan).wr = true)
   /-- The next block of the island follows it. -/
   next : i + 1 < isl.endBlk → (fin ir plan).2[i + 1]! = (blockNext ir plan isl.islandId isl.endBlk i t).buf.bytes.size.toUInt32
   /-- So is its out-of-compute exit. -/
@@ -454,6 +456,38 @@ theorem hot_mono (isl : UInt32) (stop : Nat) : ∀ (n k : Nat) (t : HotSt), let 
     split
     · rw [Array.toList_push]; exact List.mem_append_left _ hx
     · exact hx
+
+/-- So do the uses of the resolvers. -/
+theorem slice_uses (isl : UInt32) (bi k : Nat) (t : SlotSt) : (t.ld = true → (sliceNext ir plan isl bi k t).ld = true) ∧ (t.wr = true → (sliceNext ir plan isl bi k t).wr = true) := by
+  obtain ⟨-, -, e1, e2⟩ := Arm64Driver.slots_rest (ir := ir) (plan := plan) isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)
+  have g : ∀ (d : UInt32) (l : List WindowGuardPlan) (t : SlotSt), (l.foldl (guardNext d) t).ld = t.ld ∧ (l.foldl (guardNext d) t).wr = t.wr := fun d l => by
+    induction l with
+    | nil => exact fun _ => ⟨rfl, rfl⟩
+    | cons g l ih => exact fun t => ih (guardNext d t g)
+  have h : (t.ld = true → (sliceHead ir plan bi k t).ld = true) ∧ (t.wr = true → (sliceHead ir plan bi k t).wr = true) := by
+    unfold sliceHead
+    dsimp only
+    split
+    · exact ⟨id, id⟩
+    · rw [(g _ _ _).1, (g _ _ _).2]
+      exact ⟨fun h => by rw [h]; rfl, fun h => by rw [h]; rfl⟩
+  exact ⟨fun x => e1.trans (h.1 x), fun x => e2.trans (h.2 x)⟩
+
+theorem slices_uses (isl : UInt32) (bi : Nat) : ∀ (n k : Nat) (t : SlotSt),
+    (t.ld = true → (loop (sliceNext ir plan isl bi) k n t).ld = true) ∧ (t.wr = true → (loop (sliceNext ir plan isl bi) k n t).wr = true)
+  | 0, _, _ => ⟨id, id⟩
+  | n + 1, k, t => by
+    have h := slice_uses ir plan isl bi k t
+    have h' := slices_uses isl bi n (k + 1) (sliceNext ir plan isl bi k t)
+    exact ⟨fun x => h'.1 (h.1 x), fun x => h'.2 (h.2 x)⟩
+
+theorem hot_uses (isl : UInt32) (stop : Nat) : ∀ (n k : Nat) (t : HotSt),
+    (t.ld = true → (loop (blockNext ir plan isl stop) k n t).ld = true) ∧ (t.wr = true → (loop (blockNext ir plan isl stop) k n t).wr = true)
+  | 0, _, _ => ⟨id, id⟩
+  | n + 1, k, t => by
+    have h := slices_uses ir plan isl k (plan.blocks[k]!.slices.size - 0) 0 (blockHead plan k t)
+    have h' := hot_uses isl stop n (k + 1) (blockNext ir plan isl stop k t)
+    exact ⟨fun x => h'.1 (h.1 x), fun x => h'.2 (h.2 x)⟩
 
 /-- An island on the way to the end. -/
 structure Mid (s : ColdSt) (isl : Arm64Island) : Prop where
@@ -575,6 +609,7 @@ def inIsland (s : ColdSt) (isl : Arm64Island) (i : Nat) : HotSt :=
 theorem Fits.inIsland {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {i : Nat} (a1 : isl.startBlk ≤ i) (a2 : i < isl.endBlk)
     (a5 : isl.endBlk ≤ plan.blocks.size) (a4 : Goes i (islandNext ir plan s isl) (cold ir plan)) :
     let t := Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i
+    (((blockSlots ir plan isl.islandId i t).ld = true → (cold ir plan).ld = true) ∧ ((blockSlots ir plan isl.islandId i t).wr = true → (cold ir plan).wr = true)) ∧
     CodeBufFixupsWf t.buf ∧ t.buf.bytes.size % 4 = 0 ∧ (fin ir plan).2[i]! = t.buf.bytes.size.toUInt32 ∧
     CodeBufExtends (blockNext ir plan isl.islandId isl.endBlk i t).buf (fin ir plan).1 ∧
     (blockNext ir plan isl.islandId isl.endBlk i t).offs.size < 2 ^ 32 ∧
@@ -622,7 +657,11 @@ theorem Fits.inIsland {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {
     rw [← hh] at k
     exact (F.label M h2).trans (k.offs.keep M.ids hr.2)
   obtain ⟨-, -, i3, i4⟩ := mem_ids (h := blockNext ir plan isl.islandId isl.endBlk i t)
-  refine ⟨k1.buf.wf c5 gs.wf, k1.buf.al gs.al, ?_, k5.ext F.code, c6, fun x hx => F.fault M (mono.1 x hx),
+  have hu := hot_uses ir plan isl.islandId isl.endBlk (isl.endBlk - (i + 1)) (i + 1) (blockNext ir plan isl.islandId isl.endBlk i t)
+  rw [← hh] at hu
+  have big := (goes_footer_big ir plan s isl (Nat.le_refl _)).uses
+  refine ⟨⟨fun h => a4.uses.1 (big.1 (by show (s.ld || (hot ir plan isl s.buf s.offs).ld) = true; rw [hu.1 h, Bool.or_true])), fun h => a4.uses.2 (big.2 (by show (s.wr || (hot ir plan isl s.buf s.offs).wr) = true; rw [hu.2 h, Bool.or_true]))⟩,
+    k1.buf.wf c5 gs.wf, k1.buf.al gs.al, ?_, k5.ext F.code, c6, fun x hx => F.fault M (mono.1 x hx),
     fun x hx => ⟨F.missAt M (mono.2.2.1 x hx), label _ (i3 x hx).2 (List.mem_append_left _ (List.mem_map_of_mem (f := (·.resumeAfterGuard)) (mono.2.2.1 x hx)))⟩,
     fun x hx => ⟨F.deoptAt M (mono.2.2.2 x hx), label _ (i4 x hx).2 (List.mem_append_right _ (List.mem_map_of_mem (f := (·.resumeTarget)) (mono.2.2.2 x hx)))⟩,
     fun hcu => F.oocAt M (mono.2.1 _ ?_)⟩
@@ -663,9 +702,9 @@ theorem block_at {i : Nat} (hi : i < plan.blocks.size) : ∃ isl t, BlockAt ir p
   have M : Mid ir plan s isl := ⟨gs, lo, fun X h1 h2 => a4 X (.inr h1) (.inl h2), b3.good c2 gs, c1,
     Nat.lt_of_le_of_lt b2.keeps.offs.size (Nat.lt_of_le_of_lt b1.keeps.offs.size hids)⟩
   have hsz : s.offs.size ≤ (islandNext ir plan s isl).offs.size := Nat.le_trans b3.keeps.offs.size b2.keeps.offs.size
-  obtain ⟨h1, h2, h3, h4, h5, h6, hm, hd, h7⟩ := F.inIsland M a1 a2 a5 (a4 i (.inl a2) (.inl (by omega)))
-  refine ⟨isl, Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i, a2, a5, h1, h2, h3, h4, h5, h6, hm, hd, fun hn => ?_, h7⟩
-  obtain ⟨-, -, h8, -⟩ := F.inIsland M (show isl.startBlk ≤ i + 1 by omega) hn a5 (a4 (i + 1) (.inl hn) (.inl (by omega)))
+  obtain ⟨h0, h1, h2, h3, h4, h5, h6, hm, hd, h7⟩ := F.inIsland M a1 a2 a5 (a4 i (.inl a2) (.inl (by omega)))
+  refine ⟨isl, Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i, a2, a5, h1, h2, h3, h4, h5, h6, hm, hd, h0, fun hn => ?_, h7⟩
+  obtain ⟨-, -, -, h8, -⟩ := F.inIsland M (show isl.startBlk ≤ i + 1 by omega) hn a5 (a4 (i + 1) (.inl hn) (.inl (by omega)))
   rw [h8]
   unfold Arm64Driver.inIsland
   rw [show i + 1 - isl.startBlk = (i - isl.startBlk) + 1 by omega, loop_split, show isl.startBlk + (i - isl.startBlk) = i by omega]

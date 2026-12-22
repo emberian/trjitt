@@ -310,7 +310,7 @@ local notation "img" => applyArm64Fixups cb offs
     return address in `x30`. -/
 theorem called_inv {u t : ArmState} {tgt : Nat} {cold : Bool} (I : MemInv ver arena env fixed true fb ret st s)
     (hver : ver = ir.version) (hrel : Boundary s st (n + 1)) (hsize : 11 ≤ st.vm.regs.size)
-    (ho : ret.out st.vm.frames.size = false) (room : env.stack.base.toNat + 176 + ret.off (st.vm.frames.size + 1) ≤ fb.toNat)
+    (ho : ret.out st.vm.frames.size = false) (room : env.stack.base.toNat + 192 + ret.off (st.vm.frames.size + 1) ≤ fb.toNat)
     (E : Entered (callStackBumpBytes ir.version ir.cfg) s u) (herr : r .ERR t = .None) (hmem : t.mem = u.mem)
     (hreg : ∀ rn, rn ≠ 30#5 → r (.GPR rn) t = r (.GPR rn) u) (hlink : r (.GPR 30#5) t = ret.site (st.vm.pc + 1)) :
     Boundary t (called ir st tgt cold) n ∧ MemInv ver arena env fixed true fb ret (called ir st tgt cold) t := by
@@ -365,7 +365,7 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (Lt : Link cb offs (emv.pcToBlockId tgt.toNat) (i + measureCallPushWords ir.version ir.cfg) 1 jt 25)
     (I : MemInv ir.version arena env fixed true fb ret st s)
     -- the native stack has room for the deepest call, and `ret` names the word after this `BL`
-    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 176 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 192 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
     (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + measureCallPushWords ir.version ir.cfg + 1)) :
     (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
         Boundary t (called ir st tgt.toNat) n ∧ AtWord base img jt t ∧

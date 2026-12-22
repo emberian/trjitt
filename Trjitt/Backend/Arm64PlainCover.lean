@@ -190,15 +190,10 @@ theorem planB_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (entr
     rw [getElem!_pos _ i hi]; exact Array.getElem_mem_toList hi
   have one := fun i hi => one_slice P wf0 _ (mem i hi)
   simp only [planB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true', Bool.or_eq_true]
-  refine ⟨⟨⟨entry, ?_⟩, fun pc hpc => ?_⟩, fun i hi => ?_⟩
+  refine ⟨⟨entry, ?_⟩, fun i hi => ?_⟩
   · by_cases hc : CallxLive ir (buildMachPlan ir cfg)
     · exact .inr (tableB_of_targets (table hc))
     · exact .inl (decide_eq_false hc)
-  · unfold pairFree selectPair64
-    rw [ite_eq_right (by omega)]
-    rcases P.slot wf0 pc with e | ⟨x, e⟩ <;> rw [e]
-    · rfl
-    · cases x <;> rfl
   · obtain ⟨c, hc⟩ := one i hi
     have hw : walkAll ir (fun _ => slotB ir.cfg.stackFrameSize) (buildMachPlan ir cfg).blocks[i]!.endPc.toNat
         ((buildMachPlan ir cfg).blocks[i]!.endPc.toNat - (buildMachPlan ir cfg).blocks[i]!.startPc.toNat + 1) (buildMachPlan ir cfg).blocks[i]!.startPc.toNat = true :=
@@ -207,24 +202,28 @@ theorem planB_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (entr
         obtain ⟨x, e⟩ := insn_at wf P F (mem i hi) h1 h2
         rw [e]
         exact slotB_insn x
-    unfold blockB
-    dsimp only
-    rw [edges_plain ir _ one hi, hc, hw]
-    simp
-    rfl
+    simp only [blockB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true']
+    refine ⟨by rw [edges_plain ir _ one hi], fun k hk => ?_⟩
+    have h0 : k = 0 := by rw [hc] at hk; exact Nat.lt_one_iff.mp hk
+    subst h0
+    have e : edgeSlice (buildMachPlan ir cfg) (WindowEdges.plan ir (buildMachPlan ir cfg).blocks) i 0 = ⟨(buildMachPlan ir cfg).blocks[i]!.startPc, (buildMachPlan ir cfg).blocks[i]!.endPc, 0, c, .plain⟩ := by
+      unfold edgeSlice
+      rw [edges_plain ir _ one hi, hc]; rfl
+    rw [e]
+    exact hw
 
 /-! ## The cold stepper -/
 
 /-- What the test for a pure block says of instructions: one slot, one unit, and all but the last touch neither memory nor the pc. -/
-theorem pure_slots {e : Nat} : ∀ (n pc : Nat), pc + n = e → isPureSingleSlotBlock.go ir e pc n = true →
+theorem pure_slots {F e : Nat} : ∀ (n pc : Nat), pc + n = e → isPureSingleSlotBlock.go ir e pc n = true →
     (∀ q, pc ≤ q → q < e → ir.getSlot q = .empty ∨ ∃ x, ir.getSlot q = .ofInsn x ∧ (IrOpView.ofInsn x).operandOk ir.version ir.numSlots q = true) →
-    ∀ q, pc ≤ q → q < e → (ir.getSlot q).slotStride = 1 ∧ (ir.getSlot q).maxCu = 1 ∧ (q + 1 < e → innerB (ir.getSlot q) = true)
+    ∀ q, pc ≤ q → q < e → (ir.getSlot q).slotStride = 1 ∧ (ir.getSlot q).maxCu = 1 ∧ (q + 1 < e → innerB F (ir.getSlot q) = true)
   | 0, pc, he, _, _ => fun q h1 h2 => by omega
   | n + 1, pc, he, h, ops => fun q h1 h2 => by
     unfold isPureSingleSlotBlock.go at h
     rw [ite_eq_right (by omega)] at h
     have next : isPureSingleSlotBlock.go ir e (pc + 1) n = true → pc ≠ q → _ := fun h hne =>
-      pure_slots n (pc + 1) (by omega) h (fun q a b => ops q (by omega) b) q (by omega) h2
+      pure_slots (F := F) n (pc + 1) (by omega) h (fun q a b => ops q (by omega) b) q (by omega) h2
     have last : (pc + 1 == e) = true → pc = q := fun h => by have := beq_iff_eq.mp h; omega
     dsimp only at h
     rcases ops pc (Nat.le_refl _) (by omega) with e0 | ⟨x, e0, ho⟩
@@ -251,6 +250,13 @@ theorem unit_cost {e : Nat} : ∀ (n s : Nat), s + n = e → (∀ q, s ≤ q →
   | n + 1, s, he, h => by
     obtain ⟨h1, h2⟩ := h s (Nat.le_refl _) (by omega)
     rw [blockCuSum_of_lt ir (by omega), h1, h2, unit_cost n (s + 1) (by omega) fun q a b => h q (by omega) b, Nat.add_comm]
+
+/-- Slots of one instruction are slots the cold path goes over. -/
+theorem coldAll_unit : ∀ (n pc : Nat), (∀ q, pc ≤ q → q < pc + n → unitSlot (ir.getSlot q) = true) → X64CoverCheck.coldAll ir n pc = true
+  | 0, _, _ => rfl
+  | n + 1, pc, h => by
+    unfold X64CoverCheck.coldAll X64CoverCheck.coldB
+    rw [h pc (Nat.le_refl _) (by omega), coldAll_unit n (pc + 1) fun q a b => h q (by omega) (by omega)]; rfl
 
 /-- **Every block of an unoptimized program is served when the guest cannot pay for it.** -/
 theorem served_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (F : Reach.HeadsWf ir) {i : Nat} (hi : i < (buildMachPlan ir cfg).blocks.size) :
@@ -279,13 +285,13 @@ theorem served_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (F :
   have h1' : 1 < b.blockMaxCu.toNat := by omega
   cases hp : isPureSingleSlotBlock ir b.startPc.toNat b.endPc.toNat with
   | true =>
-    have S := pure_slots (ir := ir) _ _ (by omega) hp fun q a c => (P.slots q (by omega)).imp_right fun ⟨x, e⟩ => ⟨x, e, by have := wf.operands q (by omega); rwa [e] at this⟩
+    have S := pure_slots (ir := ir) (F := ir.cfg.stackFrameSize) _ _ (by omega) hp fun q a c => (P.slots q (by omega)).imp_right fun ⟨x, e⟩ => ⟨x, e, by have := wf.operands q (by omega); rwa [e] at this⟩
     have hc : b.blockMaxCu.toNat = b.endPc.toNat - b.startPc.toNat := hcost.trans (unit_cost _ _ (by omega) fun q a c => ⟨(S q a c).1, (S q a c).2.1⟩)
-    have hr : rangeAll ir innerB (b.endPc.toNat - b.startPc.toNat - 1) b.startPc.toNat = true := rangeAll_complete _ _ fun q a c => (S q a (by omega)).2.2 (by omega)
+    have hr : rangeAll ir (innerB ir.cfg.stackFrameSize) (b.endPc.toNat - b.startPc.toNat - 1) b.startPc.toNat = true := rangeAll_complete _ _ fun q a c => (S q a (by omega)).2.2 (by omega)
     rw [hr, decide_eq_true h1', beq_iff_eq.mpr hc]
     simp
   | false =>
-    have hr : rangeAll ir (fun op => unitSlot op && !readsWin op) (b.endPc.toNat - b.startPc.toNat) b.startPc.toNat = true := rangeAll_complete _ _ fun q a c => by
+    have hr : X64CoverCheck.coldAll ir (b.endPc.toNat - b.startPc.toNat) b.startPc.toNat = true := coldAll_unit _ _ fun q a c => by
       rcases P.slots q (by omega) with e | ⟨x, e⟩
       · rw [e]; rfl
       · rw [e]; cases x <;> rfl

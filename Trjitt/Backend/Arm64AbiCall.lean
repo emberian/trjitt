@@ -271,7 +271,7 @@ theorem callState_call {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.siz
     simp only [BitVec.extractLsb, BitVec.extractLsb'_toNat, hb, e3, Nat.shiftRight_zero, BitVec.toNat_ofNat]
     show _ = 0
     omega
-  · show nativeAt.toNat + 176 ≤ _ ∧ _ ≤ nativeAt.toNat + (80 * D + 4096); omega
+  · show nativeAt.toNat + 192 ≤ _ ∧ _ ≤ nativeAt.toNat + (80 * D + 4096); omega
   · have := call_field (D := D) (img := img) (ra := ra) (vm := vm) (k := i.val) (by omega)
     refine this.trans ?_
     unfold callWord contextWord

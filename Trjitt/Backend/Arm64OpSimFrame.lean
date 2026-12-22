@@ -273,7 +273,9 @@ theorem frameLoad_host {mw : MemWidth} {dst : Reg} {off : Int16} {x : UInt64} (h
   rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
     simp only [e] at ext ⊢ <;> rw [← hd] at hv
   · exact loadSigned_host hok here hv ext
-  · exact loadScaled_host hok here hv ext
+  · exact loadScaled_host hok (by decide) (by
+      have : ∀ k : Fin 10, Arm64IsaLemmas.sbpfGpr k.val ≠ xFrameTop := by decide
+      exact this ⟨dst.toNat, hok⟩) here hv ext
 
 /-- The words of a fast-frame store of a register. -/
 theorem frameStoreReg_host {mw : MemWidth} {src : Reg} {off : Int16} (hfix : fixedFrame4K env.ver env.cfg = fixed) (hfs : frameFits F mw off = true)
@@ -287,7 +289,41 @@ theorem frameStoreReg_host {mw : MemWidth} {src : Reg} {off : Int16} (hfix : fix
   rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
     simp only [e] at ext ⊢ <;> rw [← hd]
   · exact storeSigned_host (sbpfGpr_ne_xTmp1 hok) here ext
-  · exact storeScaled_host (sbpfGpr_ne_xTmp1 hok) here ext
+  · exact storeScaled_host (by decide) (by decide) (sbpfGpr_ne_xTmp1 hok) here ext
+
+/-- The operand of a store of a constant: `XZR` for zero, else the second scratch register. -/
+theorem immOperand_host {imm : Int32} (here : Here base (applyArm64Fixups cb offs) b i s) :
+    ∀ {bb : CodeBuf}, bb = (if imm == 0 then b else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) →
+      CodeBufExtends bb cb → ∃ (m : UInt32) (t : ArmState),
+        HostRun base (applyArm64Fixups cb offs) m s bb
+          (i + if imm == 0 then 0 else measureMovImm64Words (sext32To64 imm)) t ∧
+        Keeps m (fun _ => True) ∧
+        storeReg (if imm == 0 then 31#5 else xTmp2) t = (sext32To64 imm).toBitVec ∧
+        ∀ rn, rn ≠ xTmp2 → r (.GPR rn) t = r (.GPR rn) s := by
+  rintro _ rfl e
+  by_cases hz : (imm == 0) = true
+  · simp only [hz, ↓reduceIte] at e ⊢
+    obtain rfl : imm = 0 := eq_of_beq hz
+    exact ⟨0, s, .refl here, keeps_zero _, by simp only [storeReg, ↓reduceIte]; decide, fun _ _ => rfl⟩
+  · simp only [hz, Bool.false_eq_true, ↓reduceIte] at e ⊢
+    obtain ⟨t, hr, ht⟩ := run_mov (rd := xTmp2) (by decide) (sext32To64 imm) here e
+    exact ⟨_, t, hr, keeps_tmp2 _, by unfold storeReg; rw [ite_eq_right (by decide)]; exact ht,
+      fun rn hn => hr.frame.gpr _ (regBit_disj_of_ne (Ne.symm hn))⟩
+
+/-- **A store of a constant at a scaled displacement** from the frame register or a window register. -/
+theorem storeScaledImm_host {rn : BitVec 5} (hft : rn ≠ 31#5) (hr1 : rn ≠ xTmp1) (hr2 : rn ≠ xTmp2) {mw : MemWidth} {d : Nat} {imm : Int32}
+    (here : Here base (applyArm64Fixups cb offs) b i s) (ext : CodeBufExtends (emitFastWinStoreImmToBuf b rn mw d imm) cb) :
+    StoreHost base (applyArm64Fixups cb offs) s (i + measureFastWinStoreImmWords mw d imm) mw.bytes.toNat (r (.GPR rn) s + BitVec.ofNat 64 d)
+      (setWidth (mw.bytes.toNat * 8) (sext32To64 imm).toBitVec) := by
+  have hne : (if imm == 0 then 31#5 else xTmp2) ≠ xTmp1 := by split <;> decide
+  have ext' : CodeBufExtends (emitFastWinStoreRegToBuf (if imm == 0 then b else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) rn mw
+      (if imm == 0 then 31#5 else xTmp2) d) cb := by
+    unfold emitFastWinStoreImmToBuf at ext
+    cases hz : (imm == 0) <;> simp only [hz, Bool.false_eq_true, ↓reduceIte] at ext ⊢ <;> exact ext
+  obtain ⟨m, t, hr, hk, hx, ho⟩ := immOperand_host here rfl ((ext_storeScaled _ _ _ _ _).trans ext')
+  have hs := (storeScaled_host hft hr1 hne hr.here ext').prepend hr hk
+  rw [hx, ho rn hr2] at hs
+  exact hs.cast (by unfold measureFastWinStoreImmWords; omega)
 
 /-- The words of a fast-frame store of a constant. -/
 theorem frameStoreImm_host {mw : MemWidth} {off : Int16} {imm : Int32} (hfix : fixedFrame4K env.ver env.cfg = fixed) (hfs : frameFits F mw off = true)
@@ -296,23 +332,6 @@ theorem frameStoreImm_host {mw : MemWidth} {off : Int16} {imm : Int32} (hfix : f
     (ext : CodeBufExtends (emitOpToBuf b env pc (.fastFrameStoreImm mw off imm)) cb) :
     StoreHost base (applyArm64Fixups cb offs) s (i + measureOpWords env pc (.fastFrameStoreImm mw off imm)) mw.bytes.toNat A
       (setWidth (mw.bytes.toNat * 8) (sext32To64 imm).toBitVec) := by
-  -- the operand register: `XZR` for zero, else the second scratch register
-  have load : ∀ {bb : CodeBuf}, bb = (if imm == 0 then b else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) →
-      CodeBufExtends bb cb → ∃ (m : UInt32) (t : ArmState),
-        HostRun base (applyArm64Fixups cb offs) m s bb
-          (i + if imm == 0 then 0 else measureMovImm64Words (sext32To64 imm)) t ∧
-        Keeps m (fun _ => True) ∧
-        storeReg (if imm == 0 then 31#5 else xTmp2) t = (sext32To64 imm).toBitVec ∧
-        r (.GPR xFrameTop) t = r (.GPR xFrameTop) s := by
-    rintro _ rfl e
-    by_cases hz : (imm == 0) = true
-    · simp only [hz, ↓reduceIte] at e ⊢
-      obtain rfl : imm = 0 := eq_of_beq hz
-      exact ⟨0, s, .refl here, keeps_zero _, by simp only [storeReg, ↓reduceIte]; decide, rfl⟩
-    · simp only [hz, Bool.false_eq_true, ↓reduceIte] at e ⊢
-      obtain ⟨t, hr, ht⟩ := run_mov (rd := xTmp2) (by decide) (sext32To64 imm) here e
-      exact ⟨_, t, hr, keeps_tmp2 _, by unfold storeReg; rw [ite_eq_right (by decide)]; exact ht,
-        hr.frame.gpr _ (by decide)⟩
   have hne : (if imm == 0 then 31#5 else xTmp2) ≠ xTmp1 := by split <;> decide
   simp only [emitOpToBuf, measureOpWords, hfix] at ext ⊢
   rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
@@ -321,19 +340,13 @@ theorem frameStoreImm_host {mw : MemWidth} {off : Int16} {imm : Int32} (hfix : f
         else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) mw (if imm == 0 then 31#5 else xTmp2) v) cb := by
       unfold emitFastFrameStoreImmToBuf at ext
       cases hz : (imm == 0) <;> simp only [hz, Bool.false_eq_true, ↓reduceIte] at ext ⊢ <;> exact ext
-    obtain ⟨m, t, hr, hk, hx, hft⟩ := load rfl ((ext_storeSigned _ _ _ _).trans ext')
+    obtain ⟨m, t, hr, hk, hx, hft⟩ := immOperand_host here rfl ((ext_storeSigned _ _ _ _).trans ext')
     have hs := (storeSigned_host hne hr.here ext').prepend hr hk
-    rw [hx, hft, ha] at hs
+    rw [hx, hft _ (by decide), ha] at hs
     exact hs.cast (by unfold measureFastFrameStoreImmWords; omega)
-  · have ext' : CodeBufExtends (emitFastWinStoreRegToBuf (if imm == 0 then b
-        else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) xFrameTop mw
-        (if imm == 0 then 31#5 else xTmp2) d) cb := by
-      unfold emitFastWinStoreImmToBuf at ext
-      cases hz : (imm == 0) <;> simp only [hz, Bool.false_eq_true, ↓reduceIte] at ext ⊢ <;> exact ext
-    obtain ⟨m, t, hr, hk, hx, hft⟩ := load rfl ((ext_storeScaled _ _ _ _).trans ext')
-    have hs := (storeScaled_host hne hr.here ext').prepend hr hk
-    rw [hx, hft, show BitVec.ofNat 64 d = BitVec.ofInt 64 (d : Int) by simp, ha] at hs
-    exact hs.cast (by unfold measureFastWinStoreImmWords; omega)
+  · have h := storeScaledImm_host (imm := imm) (rn := xFrameTop) (by decide) (by decide) (by decide) here ext
+    rw [show BitVec.ofNat 64 d = BitVec.ofInt 64 (d : Int) by simp, ha] at h
+    exact h
 
 end Host
 

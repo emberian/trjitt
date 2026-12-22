@@ -51,7 +51,7 @@ theorem served : stepperB ir plan = true := by decide +kernel
 /-- **The compiled division runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem div_run (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run (covered reloc) served (image_small (covered reloc).plain output_size) (by decide +kernel) hsys hwf
+  checked_run (covered reloc) served (image_small (covered reloc).share output_size) (by decide +kernel) hsys hwf
     fuel ra S (fun h => absurd h frameless) hrun
 
 end ColdDiv
@@ -90,7 +90,7 @@ theorem served : stepperB ir plan = true := by decide +kernel
 /-- **The compiled store runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem store_run (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run (covered reloc) served (image_small (covered reloc).plain output_size) (by decide +kernel) hsys hwf
+  checked_run (covered reloc) served (image_small (covered reloc).share output_size) (by decide +kernel) hsys hwf
     fuel ra S (fun h => absurd h frameless) hrun
 
 end ColdStore

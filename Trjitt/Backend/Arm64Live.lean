@@ -124,6 +124,18 @@ theorem Live.above {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir 
   · unfold Below48; omega
   · unfold Hint; rw [hx]; omega
 
+/-- Host code between two slots that writes only scratch and window registers, and memory only below `sp` and in the remembered ext-region index. -/
+theorem Live.low {st : PackedIrState} {n i j : Nat} {s t : ArmState} (h : Live ir plan env base sp ra fb st n i s) (he : r .ERR t = .None)
+    (ha : AtWord base (image ir plan) j t)
+    (hg : ∀ rn, rn ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s)
+    (hm : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) : Live ir plan env base sp ra fb st n j t := by
+  obtain ⟨a, o, I, F⟩ := h.inv
+  have key : ∀ i : Fin 11, sbpfGpr i.val ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1] : List (BitVec 5)) := by decide
+  have key2 : ∀ rn ∈ ([0#5, 29#5, 30#5, 31#5, Arm64IsaLemmas.xCallDepth, Arm64IsaLemmas.xFrameTop] : List (BitVec 5)), rn ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1] : List (BitVec 5)) := by decide
+  refine ⟨⟨he, (hg _ (by decide)).trans h.rel.2.1, fun i => (hg _ (key i)).trans (h.rel.2.2 i)⟩, ha,
+    ⟨a, o, memInv_low rfl rfl rfl (fun rn hr => hg rn (key2 rn hr)) hm I, F⟩, Caller.congr h.caller (fun x h1 h2 => hm x (h.above h1 h2).1 ?_), h.size, h.cold⟩
+  rw [← h.ctx]; exact (h.above h1 h2).2
+
 /-- A slow load. -/
 theorem Live.loaded {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {dst : Reg} (hd : dst.toNat < 10) (h : Live ir plan env base sp ra fb st n i s)
     (hq : SlowLoaded (gprOf dst) st s st' t) (hb : Boundary t st' n') (ha : AtWord base (image ir plan) j t) (hz : st'.vm.regs.size = st.vm.regs.size)
@@ -204,6 +216,7 @@ end
 
 #trjitt_verify_axioms Stopped.halts
 #trjitt_verify_axioms Live.quiet
+#trjitt_verify_axioms Live.low
 #trjitt_verify_axioms Live.loaded
 #trjitt_verify_axioms Live.stored
 #trjitt_verify_axioms Live.loadStop

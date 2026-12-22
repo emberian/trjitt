@@ -67,6 +67,49 @@ theorem frameLoad_slot {mw : MemWidth} {dst : Reg} {off : Int16} (hop : ir.getSl
   have h := I.inv.gmem.region_synced .stack
   exact h.2 (o + k) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left hk o) hb)
 
+/-- A store straight to its host address: a store's effect, and the description `L` of the host's memory still fits. -/
+structure DirectEff (ver : Version) (env : HostEnv) (L : HostLayout) (T : Nat) (st : PackedIrState) (s : ArmState) (st' : PackedIrState) (t : ArmState) : Prop
+    extends StoreEff ver env L T st s st' t where
+  same : HostMem ver env L st'.vm.mem T t
+
+/-- **What a store at a host address known in advance leaves**: the guest behind its own store. Scratch code took the host from `s` to `t`, and `u` is `t` but for the
+    bytes at `A` and the program counter. -/
+theorem direct_lands {t u : ArmState} {m : UInt32} {mw : MemWidth} {addr x : UInt64} {A : BitVec 64} {m' : GuestMem} (hfb : env.stack.base.toNat ≤ fb.toNat)
+    (hg : ir.cfg.enableStackFrameGaps = false) (hrel : Boundary s st (n + 1)) (I : MemInv ir.version arena env fixed calls fb ret st s) {L : HostLayout}
+    (hM : HostMem ir.version env L st.vm.mem fb.toNat s) (to : WritesTo L st.vm.mem addr mw A) (hst : st.vm.mem.storeWithCfg ir.cfg mw addr x = some m')
+    (hf : Arm64Frame defaultZoneMap m 0 s t) (hk : Keeps m (fun _ => True)) (he : r .ERR u = r .ERR t) (hp : u.program = t.program) (hr : ∀ rn, r (.GPR rn) u = r (.GPR rn) t)
+    (hm : u.mem = (write_mem_bytes mw.bytes.toNat A (setWidth (mw.bytes.toNat * 8) x.toBitVec) t).mem) :
+    Boundary u { st with vm := { st.vm with cu := st.vm.cu - 1, mem := m', pc := st.vm.pc + 1 }, coldMidBlock := false } n ∧
+      DirectEff ir.version env L fb.toNat st s { st with vm := { st.vm with cu := st.vm.cu - 1, mem := m', pc := st.vm.pc + 1 }, coldMidBlock := false } u := by
+  have hbt : Boundary t (charged st (st.vm.pc + 1)) n := boundary_charged hrel hf hk
+  have ht : t.mem = s.mem := hf.mem_eq_of_pure
+  have hwf := I.site.wf
+  have htp := I.site.top
+  obtain ⟨m1, hst1, S⟩ := mapped_store (t := u) (hM.congr hwf ht).mapped hwf to x hg hm
+  obtain rfl : m1 = m' := Option.some.inj (hst1.symm.trans hst)
+  have hh := (hM.congr hwf ht).stored hwf hfb htp S
+  refine ⟨⟨he.trans hbt.1, (hr _).trans hbt.2.1, fun i => (hr _).trans (hbt.2.2 i)⟩, ⟨⟨⟨he.trans hf.err, hp.trans hf.prog, fun rn a1 a2 a3 a4 => ?_, fun y a1 a2 a3 => ?_⟩, rfl, rfl, S.layout, L, rfl, hh⟩, hh⟩⟩
+  · exact (hr rn).trans (keeps_regs hf hk a1 a2 a3)
+  · have hsr := I.stackRoom
+    refine (S.mem y (fun sp hos => ?_)).trans (congrFun ht y)
+    have hd := (hM.mapped.owned_sep sp hos).2
+    unfold HostSpan.disjoint at hd
+    omega
+
+/-- **A store at a host address known in advance**, given its guest step and its words. -/
+theorem directStore_slot {im : ByteArray} {mw : MemWidth} {addr x : UInt64} {A : BitVec 64} {m' : GuestMem} {j : Nat} (hfb : env.stack.base.toNat ≤ fb.toNat)
+    (hg : ir.cfg.enableStackFrameGaps = false) (hrel : Boundary s st (n + 1)) (I : MemInv ir.version arena env fixed calls fb ret st s) {L : HostLayout}
+    (hM : HostMem ir.version env L st.vm.mem fb.toNat s) (to : WritesTo L st.vm.mem addr mw A) (hst : st.vm.mem.storeWithCfg ir.cfg mw addr x = some m')
+    (guest : stepPackedIr ir sys st = .cont { st with vm := { st.vm with cu := st.vm.cu - 1, mem := m', pc := st.vm.pc + 1 }, coldMidBlock := false })
+    (host : StoreHost base im s j mw.bytes.toNat A (setWidth (mw.bytes.toNat * 8) x.toBitVec)) :
+    SlotStep (DirectEff ir.version env L fb.toNat) base im ir sys st s n (st.vm.pc + 1) j := by
+  obtain ⟨m, k, t, hrun, hf, hk, h1, hat⟩ := host
+  obtain ⟨hb, E⟩ := direct_lands hfb hg hrel I hM to hst hf hk
+    ((r_of_w_different (by decide)).trans r_of_write_mem_bytes) (by rw [w_program, write_mem_bytes_program])
+    (fun rn => (r_of_w_different (fun h => StateField.noConfusion h)).trans r_of_write_mem_bytes)
+    (u := w .PC (wordAddr base j) (write_mem_bytes mw.bytes.toNat A (setWidth (mw.bytes.toNat * 8) x.toBitVec) t)) (by rw [ArmState.mem_w_eq_mem])
+  exact ⟨_, _, k + 1, guest, rfl, rfl, rfl, rfl, hrun.trans h1, hb, hat, E⟩
+
 /-- **A fast-frame store**, given its guest step and its words. -/
 theorem frameStore_slot {im : ByteArray} {mw : MemWidth} {off : Int16} {o j : Nat} {x : UInt64} (hfb : env.stack.base.toNat ≤ fb.toNat)
     (hg : ir.cfg.enableStackFrameGaps = false) (hrel : Boundary s st (n + 1))
@@ -75,41 +118,18 @@ theorem frameStore_slot {im : ByteArray} {mw : MemWidth} {off : Int16} {o j : Na
     (hp : ∀ rid, L.flatPtr rid = arena.regionPtr rid) (hM : HostMem ir.version env L st.vm.mem fb.toNat s)
     (guest : stepPackedIr ir sys st = .cont (stored st o mw x))
     (host : StoreHost base im s j mw.bytes.toNat (arena.stackPtr + BitVec.ofNat 64 o) (setWidth (mw.bytes.toNat * 8) x.toBitVec)) :
-    SlotStep (StoreEff ir.version env L fb.toNat) base im ir sys st s n (st.vm.pc + 1) j := by
-  obtain ⟨m, k, t, hrun, hf, hk, h1, hat⟩ := host
-  have hq := quietFrame hf hk.2.2 rfl
-  have hbt : Boundary t (charged st (st.vm.pc + 1)) n := boundary_charged hrel hf hk
-  have ht : t.mem = s.mem := hf.mem_eq_of_pure
-  have hwf := I.site.wf
-  have hsr := I.stackRoom
-  have htp := I.site.top
+    SlotStep (DirectEff ir.version env L fb.toNat) base im ir sys st s n (st.vm.pc + 1) j := by
   -- the store in the terms of the search the slow path makes
   have hin := X64StoreFaultGuest.offsetOf_eq_some_iff.mp ho
   have to : WritesTo L st.vm.mem (st.vm.getReg 10 + sextInt64 off.toInt) mw (arena.stackPtr + BitVec.ofNat 64 o) := by
     refine .flat .stack (by decide) hw hin.1 ?_ fun cfg x hg => ?_
     · rw [hp .stack, hin.2]; rfl
     · rw [store_stack hg hw ho, hin.2]; rfl
-  obtain ⟨m', hst, S⟩ := mapped_store (t := w .PC (wordAddr base j) (write_mem_bytes mw.bytes.toNat (arena.stackPtr + BitVec.ofNat 64 o)
-    (setWidth (mw.bytes.toNat * 8) x.toBitVec) t)) (hM.congr hwf ht).mapped hwf to x hg (by rw [ArmState.mem_w_eq_mem])
-  have em : m' = writeRegionBytes st.vm.mem .stack o mw x := by
-    rw [store_stack hg hw ho] at hst
-    exact (Option.some.inj hst).symm
-  subst em
-  refine ⟨_, _, k + 1, guest, rfl, rfl, rfl, rfl, hrun.trans h1, ?_, hat, ⟨⟨?_, ?_, fun rn a1 a2 a3 a4 => ?_, fun y a1 a2 a3 => ?_⟩, rfl, rfl, S.layout, L, rfl, ?_⟩⟩
-  · exact ⟨((r_of_w_different (by decide)).trans r_of_write_mem_bytes).trans hbt.1,
-      ((r_of_w_different (by decide)).trans r_of_write_mem_bytes).trans hbt.2.1, fun i =>
-      ((r_of_w_different (fun h => StateField.noConfusion h)).trans r_of_write_mem_bytes).trans (hbt.2.2 i)⟩
-  · exact ((r_of_w_different (by decide)).trans r_of_write_mem_bytes).trans hf.err
-  · rw [w_program, write_mem_bytes_program]; exact hf.prog
-  · rw [r_of_w_different (by simp), r_of_write_mem_bytes]
-    exact keeps_regs hf hk a1 a2 a3
-  · refine (S.mem y (fun sp hos => ?_)).trans (congrFun ht y)
-    have hd := (hM.mapped.owned_sep sp hos).2
-    unfold HostSpan.disjoint at hd
-    omega
-  · exact (hM.congr hwf ht).stored hwf hfb htp S
+  exact directStore_slot hfb hg hrel I hM to (store_stack hg hw ho) guest host
 
 #trjitt_verify_axioms frameLoad_slot
+#trjitt_verify_axioms direct_lands
+#trjitt_verify_axioms directStore_slot
 #trjitt_verify_axioms frameStore_slot
 
 end Trjitt.Backend.Arm64SlowMem

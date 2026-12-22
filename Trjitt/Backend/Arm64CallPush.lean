@@ -114,7 +114,7 @@ theorem memInv_push (h : MemInv ver arena env fixed calls fb ret st s) {cf : Cal
     (hslot : ret.out st.vm.frames.size = true → read_mem_bytes 8 (r (.GPR 31#5) s - BitVec.ofNat 64 (ret.span st.vm.frames.size) + 72#64) t = BitVec.ofNat 64 cf.returnPc)
     (hb : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (st.vm.getReg k.val.toUInt8).toBitVec)
     (hF : FrameOf st cf) (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames.push cf)
-    (room : env.stack.base.toNat + 176 + ret.off (st.vm.frames.size + 1) ≤ fb.toNat)
+    (room : env.stack.base.toNat + 192 + ret.off (st.vm.frames.size + 1) ≤ fb.toNat)
     (hctx : r (.GPR 0#5) t = r (.GPR 0#5) s) (hfp : r (.GPR 29#5) t = r (.GPR 29#5) s)
     (hsp : r (.GPR 31#5) t = r (.GPR 31#5) s - BitVec.ofNat 64 (ret.span st.vm.frames.size))
     (hdep : r (.GPR xCallDepth) t = r (.GPR xCallDepth) s + 1#64)

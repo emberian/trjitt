@@ -76,15 +76,12 @@ def AtWordLabel (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : 
     (pc : Nat) (md rf cu rd : BitVec 64) (q k : Nat) (t : ArmState) : Prop :=
   ∃ G, On base img k ⟨G, noF, t.mem⟩ t ∧ Loop env sp fb dep pc md rf cu G ∧ G 1#5 = rd ∧ G 15#5 = base + BitVec.ofNat 64 q ∧ Held ver env sp fb lr HL m R E t
 
-/-- **One funded word**, from the word label. -/
-theorem word_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {prog : PackedIrProg}
-    (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {tok : Token} (ht : ColdTok ver tok) {st : PackedIrState} (hsz : 11 ≤ st.vm.regs.size) (hmd : md ≠ 1#64)
+/-- **One decoded word**, whatever the host's meter `mc`. -/
+theorem op_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {prog : PackedIrProg}
+    (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {tok : Token} (ht : ColdTok ver tok) {st : PackedIrState} (hsz : 11 ≤ st.vm.regs.size) {mc : BitVec 64}
     {q : Nat} (hT : TokAt img q tok) (hpos : ¬ st.vm.cu ≤ 0) (cold : Bool)
-    (h : AtWordLabel ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc md rf st.vm.cu.toBitVec rd q (T (lid n 25)) t) :
-    OGo H g t (Stepped ver env sp fb lr dep E base img T n HL md rf rd st (stepToken prog sys tok st cold)) := by
-  obtain ⟨G, on, L, h1, h15, Hd⟩ := h
-  obtain ⟨hd, hr⟩ := word_fields ht
-  refine OGo.trans (to_decode C I g0 on L h1 Hd hmd hpos h15 hT.word ht.opc_ne hd hr).lift fun u ⟨G', A⟩ => ?_
+    (A : AtOp ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc md rf mc rd q (unpackColdWord tok.1) (T (lid n 5) + 1) G t) :
+    OGo H g t (SteppedAt ver env sp fb lr dep E base img T n HL md rf mc rd st (stepToken prog sys tok st cold)) := by
   have hstep : stepToken prog sys tok st cold = stepOpView prog sys (decodeCold tok) { st with coldMidBlock := cold } cold := by simp only [stepToken, hpos, ↓reduceIte]
   rw [hstep]
   cases ht with
@@ -101,11 +98,22 @@ theorem word_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt 
       rw [ite_eq_right h1, ite_eq_left (Nat.le_refl 1)]
       rfl
     rw [hv]
-    exact (nop_word C g0 (by rw [hf]) A).lift.mono fun u2 h2 => ⟨HL, rfl, h2⟩
+    exact (nop_word C g0 (by rw [hf]) A).lift.mono fun u2 h2 => ⟨rfl, HL, rfl, h2⟩
   | @insn i tok hi he =>
     subst hver
     rw [decode_encodeColdInsn _ _ (hi.fits he) he]
     exact insn_step hs C I g0 Hp rfl hgap hi he (st := { st with coldMidBlock := cold }) hsz cold hT A
+
+/-- **One funded word**, from the word label. -/
+theorem word_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {prog : PackedIrProg}
+    (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {tok : Token} (ht : ColdTok ver tok) {st : PackedIrState} (hsz : 11 ≤ st.vm.regs.size) (hmd : md ≠ 1#64)
+    {q : Nat} (hT : TokAt img q tok) (hpos : ¬ st.vm.cu ≤ 0) (cold : Bool)
+    (h : AtWordLabel ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc md rf st.vm.cu.toBitVec rd q (T (lid n 25)) t) :
+    OGo H g t (Stepped ver env sp fb lr dep E base img T n HL md rf rd st (stepToken prog sys tok st cold)) := by
+  obtain ⟨G, on, L, h1, h15, Hd⟩ := h
+  obtain ⟨hd, hr⟩ := word_fields ht
+  refine OGo.trans (to_decode C I g0 on L h1 Hd hmd hpos h15 hT.word ht.opc_ne hd hr).lift fun u ⟨G', A⟩ => ?_
+  exact (op_run hs C I g0 Hp hver hgap ht hsz hT hpos cold A).mono fun _ h => h.meter
 
 /-- The label a halt of a cold run ends at. -/
 def HaltLabel (code : ExitCode) (j : Nat) : Prop := code = .outOfCompute ∧ j = 10 ∨ code = .accessViolation ∧ j = 14 ∨ code = .divByZeroOrOverflow ∧ (j = 11 ∨ j = 12)

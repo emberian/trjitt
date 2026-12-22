@@ -34,9 +34,9 @@ variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {H : HostCallCon
 /-- **One word is one guest instruction.** -/
 theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {prog : PackedIrProg}
     (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {i : Insn} (hi : RegsIn i) {tok : Token} (he : encodeColdInsn ver i = some tok) {st : PackedIrState}
-    (hsz : 11 ≤ st.vm.regs.size) (cold : Bool) {q : Nat} (hT : TokAt img q tok)
-    (A : AtOp ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc md rf (st.vm.cu - 1).toBitVec rd q (unpackColdWord tok.1) (T (lid n 5) + 1) G t) :
-    OGo H g t (Stepped ver env sp fb lr dep E base img T n HL md rf rd st (stepOpView prog sys (IrOpView.ofInsn i) st cold)) := by
+    (hsz : 11 ≤ st.vm.regs.size) (cold : Bool) {mc : BitVec 64} {q : Nat} (hT : TokAt img q tok)
+    (A : AtOp ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc md rf mc rd q (unpackColdWord tok.1) (T (lid n 5) + 1) G t) :
+    OGo H g t (SteppedAt ver env sp fb lr dep E base img T n HL md rf mc rd st (stepOpView prog sys (IrOpView.ofInsn i) st cold)) := by
   subst hver
   obtain ⟨w, lit⟩ := tok
   have alu : ∀ {w32 imm : Bool} {op : AluOp} {d : UInt8} {y : UInt64}, AluFields prog.version w32 imm op d (unpackColdWord w) → d.toNat < 11 → rhsOf (regOf st.vm) (unpackColdWord w) = y →
@@ -45,19 +45,19 @@ theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt
           o = .cont st' ∧ st'.vm.mem = st.vm.mem ∧ regOf st'.vm = upd (regOf st.vm) d.toNat v ∧ st'.vm.pc = st.vm.pc + 1 ∧ st'.vm.cu = st.vm.cu - 1) →
         (aluEval prog.version w32 op imm (regOf st.vm d.toNat) y = none → ∃ vm : VmState, o = .halt .divByZeroOrOverflow vm ∧
           vm.pc = st.vm.pc ∧ vm.cu = st.vm.cu - 1 ∧ vm.regs = st.vm.regs) →
-      OGo H g t (Stepped prog.version env sp fb lr dep E base img T n HL md rf rd st o) := by
+      OGo H g t (SteppedAt prog.version env sp fb lr dep E base img T n HL md rf mc rd st o) := by
     intro w32 imm op d y hf hd hy hz o hsome hnone
     refine (alu_word C g0 hf hd hy hz A).lift.mono fun s1 h1 => ?_
     cases hv : aluEval prog.version w32 op imm (regOf st.vm d.toNat) y with
     | some v =>
       rw [hv] at h1
       obtain ⟨st', rfl, e1, e2, e3, e4⟩ := hsome v hv
-      exact ⟨HL, rfl, by rw [e1, e2, e3, e4]; exact h1⟩
+      exact ⟨e4, HL, rfl, by rw [e1, e2, e3]; exact h1⟩
     | none =>
       rw [hv] at h1
       obtain ⟨vm, rfl, e1, e2, e3⟩ := hnone hv
       obtain ⟨j, hj, hc⟩ := h1
-      exact ⟨e3, e1, e2, HL, j, .inr ⟨rfl, hj⟩, by rw [e2]; exact hc⟩
+      exact ⟨e3, e1, e2, HL, j, .inr ⟨rfl, hj⟩, hc⟩
   cases i with
   | alu64Imm op d im =>
     have hd : d.toNat < 11 := hi
@@ -95,12 +95,12 @@ theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt
     have hd : d.toNat < 11 := hi
     obtain ⟨hf, hl⟩ := fields_lddw (by omega) he
     subst hl
-    refine (lddw_word C I g0 (v := v) hf hd (hT.lit v rfl) A).lift.mono fun s1 h1 => ⟨HL, rfl, ?_⟩
+    refine (lddw_word C I g0 (v := v) hf hd (hT.lit v rfl) A).lift.mono fun s1 h1 => ⟨rfl, HL, rfl, ?_⟩
     have e : regOf (st.vm.setReg d v) = upd (regOf st.vm) d.toNat v := regOf_upd hd hsz v
     exact e ▸ h1
   | endian kd d =>
     have hd : d.toNat < 11 := hi
-    refine (endian_word C g0 (fields_endian (by omega) he) hd A).lift.mono fun s1 h1 => ⟨HL, rfl, ?_⟩
+    refine (endian_word C g0 (fields_endian (by omega) he) hd A).lift.mono fun s1 h1 => ⟨rfl, HL, rfl, ?_⟩
     have e : regOf (st.vm.setReg d (evalEndian kd (regOf st.vm d.toNat))) = upd (regOf st.vm) d.toNat _ := regOf_upd hd hsz _
     exact e ▸ h1
   | ldx wd d x o =>
@@ -114,7 +114,7 @@ theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt
       rw [hv] at h1 hld
       rw [show st.vm.mem.loadWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } x + sextInt64 o.toInt) = some v from hld]
       have e : regOf (st.vm.setReg d v) = upd (regOf st.vm) d.toNat v := regOf_upd hd hsz v
-      exact ⟨HL, rfl, e ▸ h1⟩
+      exact ⟨rfl, HL, rfl, e ▸ h1⟩
     | none =>
       rw [hv] at h1 hld
       rw [show st.vm.mem.loadWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } x + sextInt64 o.toInt) = none from hld]
@@ -130,7 +130,7 @@ theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt
     | some m' =>
       rw [hv] at h1
       rw [show st.vm.mem.storeWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } d + sextInt64 o.toInt) (VmState.getReg { st.vm with cu := st.vm.cu - 1 } x) = some m' from hv]
-      exact ⟨HL', e, h1⟩
+      exact ⟨rfl, HL', e, h1⟩
     | none =>
       rw [hv] at h1
       rw [show st.vm.mem.storeWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } d + sextInt64 o.toInt) (VmState.getReg { st.vm with cu := st.vm.cu - 1 } x) = none from hv]
@@ -146,7 +146,7 @@ theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt
     | some m' =>
       rw [hv] at h1
       rw [show st.vm.mem.storeWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } d + sextInt64 o.toInt) (sext32To64 im) = some m' from hv]
-      exact ⟨HL', e, h1⟩
+      exact ⟨rfl, HL', e, h1⟩
     | none =>
       rw [hv] at h1
       rw [show st.vm.mem.storeWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } d + sextInt64 o.toInt) (sext32To64 im) = none from hv]

@@ -6,8 +6,7 @@ import Trjitt.Tactics.OpenPrivate
 
 `compileArm64Body` is one function of 450 lines. Here every phase is a definition of its own and every loop
 a recursion, so the cursor in front of each block, slot, stub and helper has a name. `body_phases` says that
-the phases compose to the driver, for `Plain` programs: each block is one plain slice, no window is carried
-over a block edge, and no two accesses are paired.
+the phases compose to the driver, for programs in which no window is carried over a block edge (`NoShare`).
 -/
 
 namespace Trjitt.Backend.Arm64Driver
@@ -545,15 +544,6 @@ def finish (t : ColdSt) : Cur :=
 
 /-- **The programs this file follows**: no window is carried over a block edge. -/
 def NoShare : Prop := ∀ i, i < plan.blocks.size → (WindowEdges.plan ir plan.blocks)[i]!.reuseNext = false
-
-/-- Programs whose blocks are one plain slice each, with no two accesses paired. -/
-structure Plain : Prop where
-  slice : ∀ i, i < plan.blocks.size → ∃ c, plan.blocks[i]!.slices = #[⟨plan.blocks[i]!.startPc, plan.blocks[i]!.endPc, 0, c, .plain⟩]
-  edge  : ∀ i, i < plan.blocks.size → (WindowEdges.plan ir plan.blocks)[i]!.kind = .plain ∧ (WindowEdges.plan ir plan.blocks)[i]!.reuseNext = false
-  pair  : ∀ i, i < plan.blocks.size → ∀ pc, pc < plan.blocks[i]!.endPc.toNat →
-    selectPair64 ir (fixedFrame4K plan.version plan.cfg) pc plan.blocks[i]!.endPc.toNat (ir.getSlot pc) = none
-
-theorem Plain.noShare {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) : NoShare ir plan := fun i hi => (P.edge i hi).2
 
 end Phases
 

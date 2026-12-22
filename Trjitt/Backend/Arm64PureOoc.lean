@@ -271,13 +271,15 @@ theorem to_ooc (X : Setting ir plan H base fb) {i : Nat} {st : PackedIrState} {s
   generalize hq : pickAt ir plan i = q at B
   obtain ⟨isl, t⟩ := q
   dsimp only at B
-  obtain ⟨k, s', run, L⟩ := header X A.lt B hq.symm A.live
+  obtain ⟨k, s', run, L⟩ := header X A.lt B A.live
   rw [ite_eq_left hu] at L
   have hb := X.cov.bounds A.lt
   have pos : plan.blocks[i]!.blockMaxCu > 0 := by
     show (0 : UInt32) < _
     rw [UInt32.lt_iff_toNat_lt, X.cov.cost A.lt, blockCuSum_of_lt ir hb.1]
-    have := (X.cov.slots i A.lt _ (.refl _) hb.1).meta.2.2
+    obtain ⟨h0, h1⟩ := X.cov.first A.lt
+    have := (X.cov.meta A.lt h0 (.refl _) (X.cov.shape A.lt h0).lt).2.2
+    rw [h1] at this
     show 0 < _
     omega
   exact ⟨isl.islandId, t, k, s', run, L, B.ooc pos⟩
@@ -297,7 +299,7 @@ abbrev Failed (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmStat
 
 /-- **A block of cost one**: the guest is out of compute where it stands. -/
 theorem failed_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : plan.blocks[i]!.blockMaxCu.toNat = 1) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
-  intro st m A hu
+  intro st m _ A hu
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hu
   obtain ⟨d1, d2, d3⟩ := X.cov.desc hi
   have hle : st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show st.vm.cu.toInt ≤ 0; omega
@@ -312,7 +314,7 @@ theorem failed_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
   have St : Stopped ir plan env base sp ra fb st.vm 1 (oocWord ir plan t) s' := ⟨h1 ▸ L.rel, L.at', L.ctx, L.fp, L.ready, L.caller⟩
   rw [← hpc] at S
   obtain ⟨k2, u, r2, hh⟩ := St.halts X.wf (by decide) (by decide) (by omega) E S
-  refine ⟨_, st.vm, .now (stepPackedIr_cu_le_zero ir sys st hle), _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r2), by decide, Observed.of_haltRel hh⟩
+  refine ⟨_, st.vm, .now (.now (stepPackedIr_cu_le_zero ir sys st hle)), _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r2), by decide, Observed.of_haltRel hh⟩
   have hO := Observed.of_haltRel hh
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := run.trans r2
@@ -329,17 +331,13 @@ structure PureBlock (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop where
   pure  : isPureSingleSlotBlock ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = true
   cost  : plan.blocks[i]!.blockMaxCu.toNat = plan.blocks[i]!.endPc.toNat - plan.blocks[i]!.startPc.toNat
   inner : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc + 1 < plan.blocks[i]!.endPc.toNat → Inner (ir.getSlot pc)
-  loads : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat - 1 → ∀ w dst off, ir.getSlot pc ≠ .fastFrameLoad w dst off
-
-theorem doomed_fated {st : PackedIrState} {vm : VmState} (h : Doomed ir sys st vm) : Fated ir sys .outOfCompute vm st := by
-  induction h with
-  | now h => exact .now h
-  | later h _ ih => exact .later (.inl ⟨h, rfl⟩) ih
+  /-- Its frame loads stay in the frame. -/
+  loads : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat - 1 → ∀ w dst off, ir.getSlot pc = .fastFrameLoad w dst off → Arm64OpSimFrame.frameSlot ir.cfg.stackFrameSize (ir.getSlot pc) = true
 
 /-- **A pure block.** -/
 theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (P : PureBlock ir plan i) (h2 : 1 < plan.blocks[i]!.blockMaxCu.toNat) :
     BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
-  intro st m A hu
+  intro st m Gu A hu
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hu
   obtain ⟨d1, d2, d3⟩ := X.cov.desc hi
   have hn := X.cov.bounds hi
@@ -347,7 +345,15 @@ theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
   have hpc := A.pc
   have hc := P.cost
   -- the guest's side
-  obtain ⟨vm, hd, e1, e2⟩ := pure_doomed sys hn.2 _ st rfl L.cold (by omega) (fun pc a b => P.inner pc (by omega) b) (.inl fun pc a b => P.loads pc (by omega) b)
+  have safe : FrameSafe ir st.vm st.vm.pc (plan.blocks[i]!.endPc.toNat - 1) := by
+    by_cases h : ∃ pc, plan.blocks[i]!.startPc.toNat ≤ pc ∧ pc < plan.blocks[i]!.endPc.toNat - 1 ∧ ∃ w dst off, ir.getSlot pc = .fastFrameLoad w dst off
+    · obtain ⟨pc, a, b, w, dst, off, e⟩ := h
+      have hF : HasFrames ir := ⟨pc, by omega, P.loads pc a b w dst off e⟩
+      obtain ⟨_, _, I, _⟩ := L.inv
+      obtain ⟨HL, -, hm⟩ := I.mapped
+      exact X64ColdOoc.frameSafe_of_pos (X.cov.frames hF) X.cov.wf.noGaps (hm.mapped.flat_vaddr .stack (by decide)) (Gu.framePos X hF) (by omega)
+    · exact .inl fun pc a b w dst off e => h ⟨pc, by omega, b, w, dst, off, e⟩
+  obtain ⟨vm, hd, e1, e2⟩ := pure_doomed sys hn.2 _ st rfl L.cold (by omega) (fun pc a b => P.inner pc (by omega) b) safe
   -- the stub and its entry
   obtain ⟨cs, G, o1, x1, -, pp, -⟩ := O
   have hbr : ∀ s, (oocNext ir plan isl s (t.offs.size.toUInt32, descOf plan i)).buf = emitArm64CompactIdxJump s.buf s.pureN (fid plan 19) ∧
@@ -402,7 +408,7 @@ theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
           rw [hz1, BitVec.add_assoc, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, ← BitVec.ofNat_add, Nat.add_assoc], r2, u32])
     (by rw [hA', hcode]; dsimp only; omega) (by rw [hA', hcode]; dsimp only; omega)
   have hO := observed_ooc hh e1 e2
-  refine ⟨_, vm, doomed_fated hd, _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r3), by decide, hO⟩
+  refine ⟨_, vm, X64ProgramSim.Fated.of_doomed hd, _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r3), by decide, hO⟩
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := run.trans r3
     rw [h0] at this

@@ -114,7 +114,7 @@ theorem call_out (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (TT :
   have link : (stk ir plan base (marked o' st.vm.frames.size true)).linkAt st.vm.frames.size = 64 := by
     unfold Stk.linkAt; rw [show (stk ir plan base (marked o' st.vm.frames.size true)).out st.vm.frames.size = true from ite_eq_left rfl]; rfl
   have hon : (stk ir plan base (marked o' st.vm.frames.size true)).off (st.vm.frames.size + 1) = (stk ir plan base (marked o' st.vm.frames.size true)).off st.vm.frames.size + 80 := by rw [← span]; rfl
-  have room : env.stack.base.toNat + 176 + (stk ir plan base (marked o' st.vm.frames.size true)).off (st.vm.frames.size + 1) ≤ fb.toNat := by omega
+  have room : env.stack.base.toNat + 192 + (stk ir plan base (marked o' st.vm.frames.size true)).off (st.vm.frames.size + 1) ≤ fb.toNat := by omega
   have hsr := I.stackRoom
   have r80 : 80 ≤ (r (.GPR 31#5) s).toNat := by omega
   -- the code
@@ -317,11 +317,11 @@ theorem disp_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
       obtain ⟨code, vm, hs, k2, t2, hk, hh⟩ := overrun_at (sys := sys) (sp := sp) (ra := ra) X hpc ⟨h6.err, (old _ (by decide)).trans hb.2.1, fun k => (old _ (key k)).trans (hb.2.2 k)⟩ h6.at'
         ((old _ (by decide)).trans ctx) ((old _ (by decide)).trans I.inv.fp) (by rw [h6.mem]; exact C)
       have run2 := stepN_oracle H g hk
-      exact ⟨k, t, stepN_oracle H g run, .inr (.inr ⟨code, vm, .now hs, k2, (t2, g), steps_pos X C run2 (by show (r (.GPR 31#5) t).toNat ≤ _; rw [old _ (by decide)]; exact hsr.2) (.of_haltRel hh), run2, hO.failed (past_not_ok (Nat.le_of_eq hpc.symm) hs) (.of_haltRel hh)⟩)⟩
-    · have g0 : Ground env (r (.GPR 31#5) s) fb := ⟨X.wf, al, hsr.1, hsr.2, X.room⟩
+      exact ⟨k, t, stepN_oracle H g run, .inr (.inr ⟨code, vm, .now (.now hs), k2, (t2, g), steps_pos X C run2 (by show (r (.GPR 31#5) t).toNat ≤ _; rw [old _ (by decide)]; exact hsr.2) (.of_haltRel hh), run2, hO.failed (past_not_ok (Nat.le_of_eq hpc.symm) hs) (.of_haltRel hh)⟩)⟩
+    · have g0 : Ground env (r (.GPR 31#5) s) fb := ⟨X.wf, al, by omega, hsr.2, X.room⟩
       obtain ⟨k2, t2, hk, ho⟩ := Setting.leave X X.cov.fits.epilogue.2.1 C g0 (k := 1) h1
       have run2 := stepN_oracle H g hk
-      exact ⟨k, t, stepN_oracle H g run, .inr (.inr ⟨.outOfCompute, st.vm, .now (stepPackedIr_cu_le_zero ir sys st hv), k2, (t2, g), steps_pos X C run2 (by show (r (.GPR 31#5) t).toNat ≤ _; rw [h1.top]; exact hsr.2) ho, run2, hO.failed (by decide) ho⟩)⟩
+      exact ⟨k, t, stepN_oracle H g run, .inr (.inr ⟨.outOfCompute, st.vm, .now (.now (stepPackedIr_cu_le_zero ir sys st hv)), k2, (t2, g), steps_pos X C run2 (by show (r (.GPR 31#5) t).toNat ≤ _; rw [h1.top]; exact hsr.2) ho, run2, hO.failed (by decide) ho⟩)⟩
 
 /-- **A callee's return into the stepper.** -/
 theorem resumed_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (TT : TableText ir plan) {s : ArmState} (h : Resumed ir plan env base sp ra fb st s) (g : HostSide) :

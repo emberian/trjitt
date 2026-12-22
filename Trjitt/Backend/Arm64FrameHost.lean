@@ -218,19 +218,15 @@ theorem loadSigned_host {dst : Reg} (hd : dst.toNat < 10) {mw : MemWidth} {v : I
     exact (load_after hd ht1 (hr.trans hr') ((keeps_tmp1 _).or (keeps_tmp1 _))
       (ht'.trans (by rw [ht, hr.frame.gpr xFrameTop (by decide)]; rfl)) hv ext).cast (by omega)
 
-/-- **A fast-frame load at a scaled displacement.** -/
-theorem loadScaled_host {dst : Reg} (hd : dst.toNat < 10) {mw : MemWidth} {d : Nat}
+/-- **A load at a scaled displacement** from the frame register or a window register. -/
+theorem loadScaled_host {dst : Reg} (hd : dst.toNat < 10) {rn : BitVec 5} (hft : rn ≠ 31#5) (hne : gprOf dst ≠ rn) {mw : MemWidth} {d : Nat}
     {x : UInt64} (h : Here base img b i s)
     (hv : setWidth 64 (read_mem_bytes mw.bytes.toNat
-      (r (.GPR xFrameTop) s + BitVec.ofNat 64 d) s) = x.toBitVec)
-    (ext : CodeBufExtends (emitFastWinLoadToBuf b xFrameTop mw (gprOf dst) d) cb) :
-    AluHost base img dst s (emitFastWinLoadToBuf b xFrameTop mw (gprOf dst) d)
+      (r (.GPR rn) s + BitVec.ofNat 64 d) s) = x.toBitVec)
+    (ext : CodeBufExtends (emitFastWinLoadToBuf b rn mw (gprOf dst) d) cb) :
+    AluHost base img dst s (emitFastWinLoadToBuf b rn mw (gprOf dst) d)
       (i + measureFastWinAccessWords mw d) x := by
   have h1 : gprOf dst ≠ 31#5 := sbpfGpr_ne_31 (by omega)
-  have hft : xFrameTop ≠ 31#5 := by decide
-  have hne : gprOf dst ≠ xFrameTop := by
-    have : ∀ k : Fin 10, Arm64IsaLemmas.sbpfGpr k.val ≠ xFrameTop := by decide
-    exact this ⟨dst.toNat, hd⟩
   have hk := keeps_dst (dst := dst) (by omega) (by omega)
   unfold emitFastWinLoadToBuf at ext ⊢; unfold measureFastWinAccessWords; dsimp only at ext ⊢
   simp only [beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte] at ext ⊢
@@ -238,7 +234,7 @@ theorem loadScaled_host {dst : Reg} (hd : dst.toNat < 10) {mw : MemWidth} {d : N
   · simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at c0
     exact alu_word hd (word_ldr mw _ h1 hft) h ext (by rw [scaledOff_ofNat mw d c0.1 c0.2]; exact hv)
   split at ext <;> rename_i c1 <;> simp only [c1, ↓reduceIte]
-  · obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_addImm64 _ _ (gprOf dst) xFrameTop
+  · obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_addImm64 _ _ (gprOf dst) rn
       (BitVec.ofNat 12 d) h1) h ((CodeBufExtends.emitArm64Word _ _).trans ext)
     refine load_after hd h1 hr hk (ht.trans ?_) hv ext
     congr 1
@@ -247,10 +243,10 @@ theorem loadScaled_host {dst : Reg} (hd : dst.toNat < 10) {mw : MemWidth} {d : N
     omega
   · have e2 := (CodeBufExtends.emitArm64Word _ _).trans ext
     obtain ⟨t, hr, ht⟩ := run_mov h1 (UInt64.ofNat d) h ((CodeBufExtends.emitArm64Word _ _).trans e2)
-    obtain ⟨t', hr', ht'⟩ := run_word (.of_step fun _ => stepSpec_addReg64 _ _ (gprOf dst) xFrameTop
+    obtain ⟨t', hr', ht'⟩ := run_word (.of_step fun _ => stepSpec_addReg64 _ _ (gprOf dst) rn
       (gprOf dst) h1 hft h1) hr.here e2
     exact (load_after hd h1 (hr.trans hr') (hk.or hk)
-      (ht'.trans (by rw [ht, hr.frame.gpr xFrameTop (regBit_disj_of_ne hne)]; rfl)) hv ext).cast
+      (ht'.trans (by rw [ht, hr.frame.gpr rn (regBit_disj_of_ne hne)]; rfl)) hv ext).cast
       (by omega)
 
 /-! ## Stores -/
@@ -323,8 +319,8 @@ theorem ext_storeSigned (b : CodeBuf) (mw : MemWidth) (rt : BitVec 5) (v : Int16
     | exact ((ext_mov _ _ _).trans (CodeBufExtends.emitArm64Word _ _)).trans
         (CodeBufExtends.emitArm64Word _ _)
 
-theorem ext_storeScaled (b : CodeBuf) (mw : MemWidth) (rt : BitVec 5) (d : Nat) :
-    CodeBufExtends b (emitFastWinStoreRegToBuf b xFrameTop mw rt d) := by
+theorem ext_storeScaled (b : CodeBuf) (rn : BitVec 5) (mw : MemWidth) (rt : BitVec 5) (d : Nat) :
+    CodeBufExtends b (emitFastWinStoreRegToBuf b rn mw rt d) := by
   unfold emitFastWinStoreRegToBuf
   dsimp only
   repeat' split
@@ -370,15 +366,14 @@ theorem storeSigned_host {mw : MemWidth} {rt : BitVec 5} (hne : rt ≠ xTmp1) {v
       (by rw [scaledOff_zero, BitVec.add_zero, ht', ht, hr.frame.gpr xFrameTop (by decide)]; rfl)
       (storeReg_frame (hr.trans hr').frame (spares_or hsp hsp)) ext).cast (by omega)
 
-/-- **A fast-frame store at a scaled displacement.** -/
-theorem storeScaled_host {mw : MemWidth} {rt : BitVec 5} (hne : rt ≠ xTmp1) {d : Nat}
+/-- **A store at a scaled displacement** from the frame register or a window register. -/
+theorem storeScaled_host {rn : BitVec 5} (hft : rn ≠ 31#5) (hr1 : rn ≠ xTmp1) {mw : MemWidth} {rt : BitVec 5} (hne : rt ≠ xTmp1) {d : Nat}
     (h : Here base img b i s)
-    (ext : CodeBufExtends (emitFastWinStoreRegToBuf b xFrameTop mw rt d) cb) :
+    (ext : CodeBufExtends (emitFastWinStoreRegToBuf b rn mw rt d) cb) :
     StoreHost base img s (i + measureFastWinAccessWords mw d) mw.bytes.toNat
-      (r (.GPR xFrameTop) s + BitVec.ofNat 64 d)
+      (r (.GPR rn) s + BitVec.ofNat 64 d)
       (setWidth (mw.bytes.toNat * 8) (storeReg rt s)) := by
   have ht1 : xTmp1 ≠ 31#5 := by decide
-  have hft : xFrameTop ≠ 31#5 := by decide
   have hsp : Spares (regBit xTmp1.toNat) rt := spares_regBit hne.symm
   unfold emitFastWinStoreRegToBuf at ext; unfold measureFastWinAccessWords; dsimp only at ext ⊢
   split at ext <;> rename_i c0 <;> simp only [c0, ↓reduceIte, Bool.false_eq_true]
@@ -386,7 +381,7 @@ theorem storeScaled_host {mw : MemWidth} {rt : BitVec 5} (hne : rt ≠ xTmp1) {d
     exact store_after (store_str mw _ hft) (.refl h) (keeps_zero _)
       (by rw [scaledOff_ofNat mw d c0.1 c0.2]) rfl ext
   split at ext <;> rename_i c1 <;> simp only [c1, ↓reduceIte]
-  · obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_addImm64 _ _ xTmp1 xFrameTop
+  · obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_addImm64 _ _ xTmp1 rn
       (BitVec.ofNat 12 d) ht1) h ((CodeBufExtends.emitArm64Word _ _).trans ext)
     refine store_after (store_str mw _ ht1) hr (keeps_tmp1 _) ?_
       (storeReg_frame hr.frame hsp) ext
@@ -397,10 +392,10 @@ theorem storeScaled_host {mw : MemWidth} {rt : BitVec 5} (hne : rt ≠ xTmp1) {d
     omega
   · have e2 := (CodeBufExtends.emitArm64Word _ _).trans ext
     obtain ⟨t, hr, ht⟩ := run_mov ht1 (UInt64.ofNat d) h ((CodeBufExtends.emitArm64Word _ _).trans e2)
-    obtain ⟨t', hr', ht'⟩ := run_word (.of_step fun _ => stepSpec_addReg64 _ _ xTmp1 xFrameTop
+    obtain ⟨t', hr', ht'⟩ := run_word (.of_step fun _ => stepSpec_addReg64 _ _ xTmp1 rn
       xTmp1 ht1 hft ht1) hr.here e2
     exact (store_after (store_str mw _ ht1) (hr.trans hr') ((keeps_tmp1 _).or (keeps_tmp1 _))
-      (by rw [scaledOff_zero, BitVec.add_zero, ht', ht, hr.frame.gpr xFrameTop (by decide)]; rfl)
+      (by rw [scaledOff_zero, BitVec.add_zero, ht', ht, hr.frame.gpr rn (regBit_disj_of_ne hr1.symm)]; rfl)
       (storeReg_frame (hr.trans hr').frame (spares_or hsp hsp)) ext).cast (by omega)
 
 end Host

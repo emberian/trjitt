@@ -79,7 +79,7 @@ const uint MODE_WIN_MISS            = 4u;
 const uint EXIT_FN                  = 0xffffffffu;
 
 const uint HDR = 40u; // lane header words (aco_continuation_t)
-const uint HDR_STK_TOUCH = 32u, HDR_HEAP_TOUCH = 33u, HDR_STAGE = 34u, HDR_TRACE = 35u,
+const uint HDR_STK_TOUCH = 32u, HDR_HEAP_TOUCH = 33u, HDR_TRACE = 35u,
            HDR_STK_TOUCH_HI = 37u, HDR_PARENT = 36u; // 1 + the lane waiting on this one (0: a root call)
 const uint HDR_NEXT = 38u, HDR_CHAIN = 39u; // the transaction's next top-level call; waiting for it
 const uint GUEST_STACK_BYTES = 262144u;
@@ -96,6 +96,14 @@ const uint ZONE_STACK = HDR;
 #define L_ST32(w, v)  (lane_w[L_IDX(w)] = (v))
 #define L_LD64(w)     (uint64_t(L_LD32(w)) | (uint64_t(L_LD32((w) + 1u)) << 32))
 #define L_ST64(w, v)  do { uint _w = (w); uint64_t _v = (v); L_ST32(_w, uint(_v)); L_ST32(_w + 1u, uint(_v >> 32)); } while (false)
+
+// Header word 1: status | stage to run next << 8 | round << 16. The stages of a round run at once and
+// their group lists overlap, so this one word decides who may take a lane, and a lane written in the
+// current round is nobody's until the next: its other words may not be visible yet. Rounds are
+// numbered 1..255 in turn; 0 is a dispatch outside a round.
+#define ROUND ((cfg.flagsAndProg >> 8) & 255u)
+uint laneWord(uint status, uint stage) { return status | (stage << 8) | (ROUND << 16); }
+bool thisRound(uint word)              { return ROUND != 0u && ((word >> 16) & 255u) == ROUND; }
 
 uint64_t r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10;
 int64_t  cu;
@@ -1217,10 +1225,11 @@ bool initLaneState(bool resume, uint resumeStatus) {
 
     uint cProg  = cfg.flagsAndProg >> 16;
 
-    if (resume && L_LD32(1u) != resumeStatus) return false;
+    uint word = L_LD32(1u);
+    if (resume && ((word & 255u) != resumeStatus || thisRound(word))) return false;
     // A listed group can hold lanes for several stages, all running at once: take only our own
     if (resumeStatus == ACO_STATUS_YIELD_COLD && (cfg.flagsAndProg & ACO_FLAG_LISTED) != 0u &&
-        L_LD32(HDR_STAGE) != ACO_STAGE) return false;
+        ((word >> 8) & 255u) != ACO_STAGE) return false;
 
     patVecOff   = L_LD32(0u);
     uvec4 ph0   = shared_arena[patVecOff];
@@ -1285,7 +1294,7 @@ bool initLaneState(bool resume, uint resumeStatus) {
 }
 
 void saveContinuation() {
-    L_ST32(1u, code);
+    uint next = 0u;
     L_ST64(2u, uint64_t(cu));
     L_ST64(4u, r0);
     L_ST32(29u, (heapTop & 65535u) | (retDataLen << 16));
@@ -1307,7 +1316,8 @@ void saveContinuation() {
     if (code == ACO_STATUS_YIELD_COLD) {
         // Which stage runs the lane next: the pipeline compiled for this entry, or 0 for Tier-0
         uvec4 p0 = prog_arena[4u + 4u * progIdx];
-        L_ST32(HDR_STAGE, (coldOnly || pc >= p0.y) ? 0u : (prog_arena[p0.x + pc].x >> 16));
+        next = (coldOnly || pc >= p0.y) ? 0u : (prog_arena[p0.x + pc].x >> 16);
     }
+    L_ST32(1u, laneWord(code, next));
 }
 #endif // ACO_QUOTE_IO

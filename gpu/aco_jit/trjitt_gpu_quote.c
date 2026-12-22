@@ -120,6 +120,7 @@ struct trjitt_gpu_quote {
 
   arena_t  arena;
   uint32_t rounds_hint;
+  uint32_t round;              /* 1..255 in turn, over all submissions */
   uint32_t last_lanes;
   uint32_t *order;             /* lane -> quote of the submission in progress or last run */
   uint32_t  cap_order;
@@ -1264,11 +1265,12 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
       use(q, q->fixed[P_SCHED], &c);
       vkCmdDispatch(q->cmd, G, 1, 1);
       barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, CS_RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+      q->round = q->round % 255u + 1u;
       for (uint32_t s = 0; s < S; s++) {
         VkPipeline p = s == 0 ? (profile ? q->profile_tier0 : q->fixed[P_TIER0])
                      : s == S - 1u ? q->fixed[P_CPI] : s == S - 2u ? q->fixed[P_CRYPTO] : q->stage[s];
         c.lane_base = a->lists + s * G;
-        c.flags_and_prog = ACO_DISPATCH_FLAG_LISTED | ACO_DISPATCH_FLAG_RESUME;
+        c.flags_and_prog = ACO_DISPATCH_FLAG_LISTED | ACO_DISPATCH_FLAG_RESUME | (q->round << ACO_DISPATCH_ROUND_SHIFT);
         if (s == 0 && !profile && q->n_tier1) c.flags_and_prog |= ACO_DISPATCH_FLAG_REENTER;
         if (s == S - 1u) c.flags_and_prog |= (a->per / 32u) << 16;
         use(q, p, &c);

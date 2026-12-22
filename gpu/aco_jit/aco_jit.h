@@ -79,6 +79,10 @@ extern "C" {
 /* Tier-0 parks a lane that reaches a slot whose decoded tag names a Tier-1 stage */
 #define ACO_DISPATCH_FLAG_REENTER        (1u << 7)
 
+/* Bits 8..15: the scheduler round (1..255, in turn) a stage runs in. It leaves alone every lane that was
+   written in the same round: the stages of a round are not ordered. */
+#define ACO_DISPATCH_ROUND_SHIFT         8
+
 /* Segment flags in aco_segment_desc_t.flags_priv_off */
 #define ACO_SEG_FLAG_WRITABLE      (0x80000000u)
 #define ACO_SEG_FLAG_COW_SLAB      (0x40000000u)
@@ -139,7 +143,8 @@ enum {
 /* Per-lane header: 40 x uint32 continuation & receipt record (stored transposed in lane words 0..39) */
 typedef struct {
   uint32_t pattern_vec_off; /* word  0: uvec4 offset in SharedArena of PatternHeader */
-  uint32_t status;          /* word  1: ACO_STATUS_* */
+  uint32_t status;          /* word  1: bits 0..7 ACO_STATUS_*, 8..15 at YIELD_COLD the stage to run next (0: Tier-0),
+                                        16..23 the scheduler round that wrote it (0: none) */
   int64_t  cu;              /* words 2..3: remaining compute units (input budget / output remaining) */
   uint64_t r[11];           /* words 4..25: sBPF registers r0..r10 (preserved across yield/resume) */
   uint32_t pc;              /* word 26: resume slot index on yield */
@@ -150,7 +155,7 @@ typedef struct {
   uint32_t vm_calls;        /* word 31: number of VM entries executed */
   uint32_t stack_touch;     /* word 32 (high half: word 37): chunks of the lane stack written since they were last zero */
   uint32_t heap_touch;      /* word 33: the same for the lane heap */
-  uint32_t stage;           /* word 34: at YIELD_COLD, the stage to run next (0: Tier-0) */
+  uint32_t reserved;        /* word 34 */
   uint32_t trace_len;       /* word 35: slots recorded by a profiling Tier-0 */
   uint32_t parent;          /* word 36: 1 + index of the lane whose CPI this lane runs (0: a root call) */
   uint32_t stack_touch_hi;  /* word 37 */

@@ -9,7 +9,8 @@
  * quotes at a time, on snapshots whose payer holds less and less, so that the transfer comes to
  * fail; its row counts the quotes that failed there in place of the mean units. Each quote's whole result is compared with Gear 2's. With COMPILE = 1 the
  * GPU pipelines for the fixture are built first. TRJITT_GPU_QUOTE_LIB and the GPU_SHADERS and
- * GPU_CACHE environment variables locate the library, its shaders and the pipeline cache.
+ * GPU_CACHE environment variables locate the library, its shaders and the pipeline cache;
+ * GPU_LEVELS sets the call levels. CPU_ONLY=1 times Gear 2 alone, and its GPU columns repeat it.
  *
  *     gear3,<fixture>,<batch>,<quotes>,<answered on the GPU>,<succeeded>,<mismatches>,<mean units>,<cpu ms>,<gpu ms>,<cpu k/s>,<gpu k/s>
  */
@@ -140,9 +141,9 @@ int main(int argc, char **argv) {
                 .call_levels = getenv("GPU_LEVELS") ? (uint32_t)atoi(getenv("GPU_LEVELS")) : 0U
             };
             eng = trjitt_sim_engine_new(fix.snapshot, threads);
-            int rc = trjitt_sim_engine_enable_gpu(eng, &o);
+            int rc = getenv("CPU_ONLY") ? -1 : trjitt_sim_engine_enable_gpu(eng, &o);
             fprintf(stderr, "%s\n", trjitt_sim_engine_gpu_info(eng));
-            if (rc != 0) return 2;
+            if (rc != 0 && !getenv("CPU_ONLY")) return 2;
         } else {
             (void)trjitt_sim_engine_update_snapshot(eng, fix.snapshot);
             trjitt_sim_loaded_fixture_free(&prev);
@@ -180,7 +181,7 @@ int main(int argc, char **argv) {
                 memcpy(p[i].bytes, &v, 8U);
             }
             const TrjittSimTx *tx = &fix.tx;
-            if (compile && !sweep && trjitt_sim_engine_compile_gpu(eng, &tx, p, 1U) != 0) {
+            if (compile && !sweep && !getenv("CPU_ONLY") && trjitt_sim_engine_compile_gpu(eng, &tx, p, 1U) != 0) {
                 fprintf(stderr, "%s: not compiled\n", base);
             }
             double tc[32], tg[32];
@@ -206,7 +207,7 @@ int main(int argc, char **argv) {
             printf("gear3,%s,%s,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",%.3f,%.3f,%.1f,%.1f\n", base, sweep ? "sweep" : "same", n,
                    sg.gpu_quotes, good, bad, units / n, c, g, n / c, n / g);
         }
-        wrong += poor_payer(eng, &fix, base, ix, p, n, cpu, gpu);
+        if (!getenv("CPU_ONLY")) wrong += poor_payer(eng, &fix, base, ix, p, n, cpu, gpu);
     }
     trjitt_sim_engine_free(eng);
     trjitt_sim_loaded_fixture_free(&prev);

@@ -67,10 +67,9 @@ void armCallee(uint cb, uint child, uint prog, uint level, uint lid) {
     X_ST32(cb, 27u, (prog << 16) | (level << 24));
     X_ST32(cb, 28u, 0u); X_ST32(cb, 29u, 0u); X_ST32(cb, 30u, 0u); X_ST32(cb, 31u, 1u);
     X_ST32(cb, HDR_STK_TOUCH, 0u); X_ST32(cb, HDR_STK_TOUCH_HI, 0u); X_ST32(cb, HDR_HEAP_TOUCH, 0u);
-    X_ST32(cb, HDR_STAGE, stageOf(prog, pr.z));
     X_ST32(cb, HDR_PARENT, lid + 1u);
-    X_ST32(cb, 1u, ACO_STATUS_YIELD_COLD);
     X_ST32(cb, HDR_NEXT, 0u); X_ST32(cb, HDR_CHAIN, 0u);
+    X_ST32(cb, 1u, laneWord(ACO_STATUS_YIELD_COLD, stageOf(prog, pr.z)));
 }
 
 // System transfer on the caller's own accounts. `sig` metas are at HASH_SCRATCH + 3.
@@ -265,23 +264,23 @@ void startNext(uint lid) {
     L_ST32(HDR_NEXT, 0u);
     if ((L_LD32(4u) | L_LD32(5u)) != 0u) return;
     patVecOff = L_LD32(0u);
-    if (lid + lanesPerLevel() >= cfg.laneCount || !verifyAccounts()) { L_ST32(1u, ACO_STATUS_NEEDS_CPU); return; }
+    if (lid + lanesPerLevel() >= cfg.laneCount || !verifyAccounts()) { L_ST32(1u, laneWord(ACO_STATUS_NEEDS_CPU, 0u)); return; }
     cu = int64_t(L_LD64(2u));
     L_ST32(HDR_NEXT, shared_arena[child + 2u].z);
     L_ST32(HDR_CHAIN, 1u);
     loadCallee(cb, child);
     armCallee(cb, child, shared_arena[child].x & 65535u, 0u, lid);
-    L_ST32(1u, ACO_STATUS_WAIT_CHILD);
+    L_ST32(1u, laneWord(ACO_STATUS_WAIT_CHILD, 0u));
 }
 
 // A callee lane has reached a final status: give its results to the caller and make that runnable.
 void finishCpi(uint lid, uint parentLid) {
-    uint st = L_LD32(1u), pb = laneIdxOf(parentLid), cb = laneBaseIdx;
+    uint st = L_LD32(1u) & 255u, pb = laneIdxOf(parentLid), cb = laneBaseIdx;
     patVecOff = L_LD32(0u);
     progIdx = (L_LD32(27u) >> 16) & 255u;
     uint r0any = L_LD32(4u) | L_LD32(5u);
     L_ST32(HDR_PARENT, 0u);
-    L_ST32(1u, ACO_STATUS_RUNNING);
+    L_ST32(1u, laneWord(ACO_STATUS_RUNNING, 0u));
     X_ST32(pb, 2u, L_LD32(2u)); X_ST32(pb, 3u, L_LD32(3u));
     X_ST32(pb, 31u, X_LD32(pb, 31u) + L_LD32(31u));
     if (st == ACO_STATUS_OK && r0any != 0u) st = ACO_STATUS_PROG_ERR;
@@ -290,7 +289,7 @@ void finishCpi(uint lid, uint parentLid) {
     if (closedAny && X_LD32(pb, HDR_NEXT) != 0u) st = ACO_STATUS_NEEDS_CPU; // later layouts have it open
     if (st != ACO_STATUS_OK) {
         X_ST32(pb, 4u, L_LD32(4u)); X_ST32(pb, 5u, L_LD32(5u));
-        X_ST32(pb, 1u, st);
+        X_ST32(pb, 1u, laneWord(st, 0u));
         return;
     }
     uvec4 c4 = shared_arena[patVecOff + 4u];
@@ -305,23 +304,23 @@ void finishCpi(uint lid, uint parentLid) {
         [[dont_unroll]] for (uint w = 0u; w < 8u + ((rl + 3u) >> 2); w++) X_ST32(pb, ret + w, L_LD32(ret + w));
     }
     X_ST32(pb, 4u, 0u); X_ST32(pb, 5u, 0u);
-    if (chained) { X_ST32(pb, HDR_CHAIN, 0u); X_ST32(pb, 1u, ACO_STATUS_OK); return; }
-    X_ST32(pb, HDR_STAGE, stageOf((X_LD32(pb, 27u) >> 16) & 255u, X_LD32(pb, 26u)));
-    X_ST32(pb, 1u, ACO_STATUS_YIELD_COLD);
+    if (chained) { X_ST32(pb, HDR_CHAIN, 0u); X_ST32(pb, 1u, laneWord(ACO_STATUS_OK, 0u)); return; }
+    X_ST32(pb, 1u, laneWord(ACO_STATUS_YIELD_COLD, stageOf((X_LD32(pb, 27u) >> 16) & 255u, X_LD32(pb, 26u))));
 }
 
 void main() {
     uint lid = laneId();
     if (lid >= cfg.laneCount) return;
     laneBaseIdx = laneIdxOf(lid);
-    uint st = L_LD32(1u), parent = L_LD32(HDR_PARENT);
+    uint word = L_LD32(1u), st = word & 255u, parent = L_LD32(HDR_PARENT);
+    if (thisRound(word)) return;
     if (st == ACO_STATUS_YIELD_CPI) {
         if (!initLaneState(true, ACO_STATUS_YIELD_CPI)) return;
         if (!invokeCpi(lid) && code == ACO_STATUS_OK) return; // waiting for its layout
         L_ST32(29u, (heapTop & 65535u) | (retDataLen << 16));
         L_ST64(2u, uint64_t(cu));
-        if (code == ACO_STATUS_YIELD_COLD) { L_ST64(4u, r0); L_ST32(HDR_STAGE, stageOf(progIdx, pc)); }
-        L_ST32(1u, code);
+        if (code == ACO_STATUS_YIELD_COLD) L_ST64(4u, r0);
+        L_ST32(1u, laneWord(code, code == ACO_STATUS_YIELD_COLD ? stageOf(progIdx, pc) : 0u));
     } else if (parent != 0u && (st <= ACO_STATUS_PROG_ERR || st == ACO_STATUS_NEEDS_CPU)) {
         finishCpi(lid, parent - 1u);
     } else if (parent == 0u && st == ACO_STATUS_OK && L_LD32(HDR_NEXT) != 0u) {

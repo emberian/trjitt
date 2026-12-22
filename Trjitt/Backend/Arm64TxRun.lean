@@ -563,7 +563,7 @@ theorem quick_solana_run_mem (verified : verifyProgramWithConfig ver text entry 
   subst hir
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   have hh := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
-  exact pass_tx_run_mem _ (optimizePackedQuick_targetIrWf _ wf0) (fun hv => optimizedQuick_frameSafe verified hv) verified hh.1 hh.2.1 hp checked served _ (solanaBuiltin_targetWf c) ra cow fuel S hF
+  exact pass_tx_run_mem _ (optimizePackedQuick_targetIrWf _ wf0 (fresh_lifted prog text)) (fun hv => optimizedQuick_frameSafe verified hv) verified hh.1 hh.2.1 hp checked served _ (solanaBuiltin_targetWf c) ra cow fuel S hF
     ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
 
 /-- The same through the full pipeline, for the programs that pass. -/
@@ -573,7 +573,7 @@ theorem full_solana_run_mem (verified : verifyProgramWithConfig ver text entry (
     (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (hF : StackIn (liftVerifiedProgramWithRaw prog text) vm)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) : TxRunsMem ir plan (solanaBuiltin_memorySyscalls c) cow ra vm code vmF := by
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  have h1 := optimizePackedFusedFull_targetIrWf _ wf0
+  have h1 := optimizePackedFusedFull_targetIrWf _ wf0 (fresh_lifted prog text)
   have h2 := fun hv => optimizedFull_frameSafe verified hv
   obtain ⟨h3, h4, -⟩ := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
   generalize FusedPipeline.optimizePackedFusedFull = opt at *

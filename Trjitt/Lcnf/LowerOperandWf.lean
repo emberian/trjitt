@@ -1,3 +1,4 @@
+import Trjitt.Ir.MacroTails
 import Trjitt.Lcnf.LowerToSbpf
 import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Ir.TargetIrWf
@@ -1162,6 +1163,8 @@ theorem compileLcnfToSbpf_ir_props (f : LcnfFun) (sbpfProg : VerifiedProgram)
           have hn := (hat pc i hi).noCall.2
           rw [hi] at h
           cases i <;> first | exact absurd rfl (hn _) | cases h
+      tails := (fresh_liftVerifiedProgram _).tails
+      fits := fun q hq => (fresh_liftVerifiedProgram _ q hq).2
       heads := fun _ => buildVerifiedProgram_heads insns hcode hpos
       slots_lt := by show (flattenInsns insns).size < 2 ^ 23; omega
       noGaps := rfl

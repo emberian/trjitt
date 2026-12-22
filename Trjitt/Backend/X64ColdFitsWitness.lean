@@ -73,7 +73,7 @@ theorem fits : DriverFits ir plan := fits_of_cold front
 
 theorem targetWf : TargetIrWf ir :=
   optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _
-    (targetConfigWf_forVersion .v3) _ verified (by decide +kernel))
+    (targetConfigWf_forVersion .v3) _ verified (by decide +kernel)) (fresh_lifted _ _)
 
 theorem checked : coverB ir plan false = true := by decide +kernel
 

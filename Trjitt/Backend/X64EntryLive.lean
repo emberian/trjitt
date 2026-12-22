@@ -349,7 +349,7 @@ theorem framePos_of_live {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : 
   obtain ⟨_, _, _, g4, g5, _⟩ := hI.inv.gmem
   have g4' : st.vm.mem.stack.data.size = vmE.mem.stack.data.size := g4
   have g5' : st.vm.mem.stack.writable = vmE.mem.stack.writable := g5
-  exact framePos_of_reach hp hsys.pcWf (fun _ _ _ h => hsys.fp h) h0.regsWf h0.frames
+  exact framePos_of_reach hp hsys.pcWf (fun _ _ _ h => hsys.fp h) h0.regsWf h0.frames rfl
     (by rw [g4', hE.1]; exact hcov) hr (g5'.trans (hE.2.trans hw))
 
 #trjitt_verify_axioms compiled_head

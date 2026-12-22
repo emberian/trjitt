@@ -326,7 +326,7 @@ private theorem frameSafe_of_header {ver : Version} {text : ByteArray} {entryPc 
   have e2 : p.cfg = prog.cfg := hh.2.1
   have e3 : p.numSlots = prog.numSlots := hh.2.2.1
   have e4 : p.rawText = text := hh.2.2.2
-  refine ⟨by rw [e1]; exact hver, hok, fun q hq => ?_, fun q insn hq hd => ?_⟩
+  refine ⟨by rw [e1]; exact hver, hok, fun q hq => ?_, fun _ q insn hq hd => ?_⟩
   · rw [e1, e2, ← hv]; exact hf q (e3 ▸ hq)
   · rw [e1, e4] at hd
     rw [e1, e3, hn]

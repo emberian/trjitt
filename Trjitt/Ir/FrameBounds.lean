@@ -308,12 +308,71 @@ structure FrameSafe (p : PackedIrProg) : Prop where
   operands : OperandWf p
   frameOps : ∀ q, q < p.numSlots → FrameOpOk p.version p.cfg (p.getSlot q)
   /-- The instructions a mid-block `callx` runs from `rawText`. -/
-  raw      : ∀ q insn, q < p.numSlots →
+  raw      : (∃ pc r, pc < p.numSlots ∧ p.getSlot pc = .callReg r) → ∀ q insn, q < p.numSlots →
     decodeAtWithMode p.version p.rawText q p.version.staticSyscalls = .ok insn →
     (IrOpView.ofInsn insn).operandOk p.version p.numSlots q = true
 
+/-- The program has an indirect call. Only then does a state run raw text. -/
+private abbrev MayRunRaw (p : PackedIrProg) (st : PackedIrState) : Prop :=
+  st.coldMidBlock = true → ∃ pc r, pc < p.numSlots ∧ p.getSlot pc = .callReg r
+
+/-- The outcome does not run raw text. -/
+private def outHot : PackedStepOutcome → Prop
+  | .cont st | .contSpan _ st _ => st.coldMidBlock = false
+  | _ => True
+
+private theorem macroCond_hot {st next : PackedIrState} {c : Nat} {f : Nat → Nat} (h : next.coldMidBlock = false) : outHot (stepMacroCond st c f next) := by
+  unfold stepMacroCond; dsimp only
+  repeat' split
+  all_goals first | exact trivial | exact h
+
+private theorem macroFault_hot {st : PackedIrState} {k : Nat} {c : ExitCode} {v : VmState} {m : Nat → GuestMem} : outHot (stepMacroFaultAt st k c v m) := by
+  unfold stepMacroFaultAt; dsimp only
+  repeat' split
+  all_goals exact trivial
+
+private theorem pairCold_hot {p : PackedIrProg} {st : PackedIrState} {r1 r2 : UInt8} {n : Nat} (h : st.coldMidBlock = false) :
+    outHot (stepWinStorePairCold p st r1 r2 n) := by
+  unfold stepWinStorePairCold
+  split
+  · dsimp only
+    split
+    · exact trivial
+    · split
+      · exact trivial
+      · split
+        · exact macroFault_hot
+        · exact h
+  · exact trivial
+
+/-- Only an indirect call leads from the program's own slots to raw text. -/
+private theorem stepOpView_hot (p : PackedIrProg) (sys : SyscallHandler) {op : IrOpView} (ho : ∀ r, op ≠ .callReg r) {st : PackedIrState}
+    (h : st.coldMidBlock = false) : outHot (stepOpView p sys op st false) := by
+  obtain ⟨vm, w0, w1, cold⟩ := st
+  obtain rfl : cold = false := h
+  cases op with
+  | callReg r => exact absurd rfl (ho r)
+  | macroOp kind sp ct ca r0 r1 r2 r3 a0 a1 =>
+    show outHot (stepMacroOp p _ kind sp ct ca r0 r1 r2 r3 a0 a1)
+    cases kind <;> unfold stepMacroOp <;> dsimp only <;> (try unfold stepMacroFixed) <;> (repeat' split) <;>
+      first
+        | exact macroCond_hot rfl
+        | exact macroFault_hot
+        | exact trivial
+        | exact rfl
+        | exact pairCold_hot rfl
+  | nop c => exact macroCond_hot rfl
+  | checkedWindow ws =>
+    simp only [stepOpView, PackedIrState.setWin]
+    split <;> rfl
+  | _ =>
+    simp only [stepOpView]
+    (repeat' split) <;> first
+      | exact trivial
+      | exact rfl
+
 private theorem stepPackedIr_keeps {p : PackedIrProg} (hp : FrameSafe p) {sys : SyscallHandler}
-    (hsys : SyscallPcWf sys) (hsys10 : SyscallKeepsR10 sys) {st : PackedIrState}
+    (hsys : SyscallPcWf sys) (hsys10 : SyscallKeepsR10 sys) {st : PackedIrState} (hc : MayRunRaw p st)
     (h : FrameInv p.version p.cfg top st.vm) :
     Keeps (FrameInv p.version p.cfg top) (stepPackedIr p sys st) := by
   unfold stepPackedIr
@@ -322,10 +381,12 @@ private theorem stepPackedIr_keeps {p : PackedIrProg} (hp : FrameSafe p) {sys : 
   rename_i hpc
   have hpc' : st.vm.pc < p.numSlots := by omega
   split
-  · split; · exact Keeps.halt
+  · rename_i hcold
+    simp only [Bool.and_eq_true] at hcold
+    split; · exact Keeps.halt
     split
     · rename_i insn hdec
-      exact stepOpView_keeps p sys hp.fixed hsys hsys10 _ (hp.raw _ insn hpc' hdec)
+      exact stepOpView_keeps p sys hp.fixed hsys hsys10 _ (hp.raw (hc hcold.1) _ insn hpc' hdec)
         (.of_not_frameOp (ofInsn_isFrameOp insn)) true h
     · exact Keeps.halt
   · exact stepOpView_keeps p sys hp.fixed hsys hsys10 _ (hp.operands _ hpc')
@@ -340,14 +401,33 @@ inductive PackedReach (p : PackedIrProg) (sys : SyscallHandler) (st0 : PackedIrS
   | contSpan {st st' n sv} : PackedReach p sys st0 st → stepPackedIr p sys st = .contSpan n st' sv →
       PackedReach p sys st0 st'
 
+private theorem stepPackedIr_raw {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} (hc : MayRunRaw p st) :
+    (∀ st', stepPackedIr p sys st = .cont st' → MayRunRaw p st') ∧ ∀ n st' sv, stepPackedIr p sys st = .contSpan n st' sv → MayRunRaw p st' := by
+  by_cases hx : ∃ pc r, pc < p.numSlots ∧ p.getSlot pc = .callReg r
+  · exact ⟨fun _ _ _ => hx, fun _ _ _ _ _ => hx⟩
+  have hf : st.coldMidBlock = false := by
+    cases h : st.coldMidBlock with
+    | false => rfl
+    | true => exact absurd (hc h) hx
+  unfold stepPackedIr
+  rw [hf, Bool.false_and, ite_eq_right (c := false = true) (by decide)]
+  split; · exact ⟨fun _ h => (nomatch h), fun _ _ _ h => (nomatch h)⟩
+  split; · exact ⟨fun _ h => (nomatch h), fun _ _ _ h => (nomatch h)⟩
+  rename_i hpc
+  have hot := stepOpView_hot p sys (op := p.getSlot st.vm.pc) (fun r e => hx ⟨_, r, by omega, e⟩) (st := { st with coldMidBlock := false }) rfl
+  refine ⟨fun st' h hh => ?_, fun n st' sv h hh => ?_⟩ <;>
+    (rw [h] at hot; rw [show st'.coldMidBlock = false from hot] at hh; cases hh)
+
 theorem PackedReach.frameInv {p : PackedIrProg} (hp : FrameSafe p) {sys : SyscallHandler}
     (hsys : SyscallPcWf sys) (hsys10 : SyscallKeepsR10 sys) {st0 st : PackedIrState}
-    (hr : PackedReach p sys st0 st) (h0 : FrameInv p.version p.cfg top st0.vm) :
+    (hr : PackedReach p sys st0 st) (h0 : FrameInv p.version p.cfg top st0.vm) (hc : st0.coldMidBlock = false) :
     FrameInv p.version p.cfg top st.vm := by
-  induction hr with
-  | refl => exact h0
-  | cont _ hs ih => exact (stepPackedIr_keeps hp hsys hsys10 ih).1 _ hs
-  | contSpan _ hs ih => exact (stepPackedIr_keeps hp hsys hsys10 ih).2 _ _ _ hs
+  have key : FrameInv p.version p.cfg top st.vm ∧ MayRunRaw p st := by
+    induction hr with
+    | refl => exact ⟨h0, fun h => (by rw [hc] at h; cases h)⟩
+    | cont _ hs ih => exact ⟨(stepPackedIr_keeps hp hsys hsys10 ih.2 ih.1).1 _ hs, (stepPackedIr_raw ih.2).1 _ hs⟩
+    | contSpan _ hs ih => exact ⟨(stepPackedIr_keeps hp hsys hsys10 ih.2 ih.1).2 _ _ _ hs, (stepPackedIr_raw ih.2).2 _ _ _ hs⟩
+  exact key.1
 
 /-! ## 3. The host contract and the bound -/
 
@@ -378,7 +458,7 @@ private theorem add_sextInt64_toNat (a : UInt64) (o : Int) (hlo : -(2 ^ 63 : Int
     `[host frame pointer + off]` addresses bytes of `[base, base + len)`. -/
 theorem frameAccess_in_stack {p : PackedIrProg} (hp : FrameSafe p) {sys : SyscallHandler}
     (hsys : SyscallPcWf sys) (hsys10 : SyscallKeepsR10 sys) {st0 st : PackedIrState}
-    (hregs : RegsWf st0.vm) (hentry : st0.vm.frames = #[]) {base len : Nat}
+    (hregs : RegsWf st0.vm) (hcold : st0.coldMidBlock = false) (hentry : st0.vm.frames = #[]) {base len : Nat}
     (hcov : StackCovers p.version p.cfg base len (st0.vm.getReg 10))
     (hr : PackedReach p sys st0 st) {w : MemWidth} {off : Int16}
     (hlo : -(p.cfg.stackFrameSize : Int) ≤ off.toInt)
@@ -388,7 +468,7 @@ theorem frameAccess_in_stack {p : PackedIrProg} (hp : FrameSafe p) {sys : Syscal
   have h0 : FrameInv p.version p.cfg (st0.vm.getReg 10) st0.vm :=
     ⟨hregs, by rw [hentry]; simp, fun i hi => by rw [hentry] at hi; simp at hi,
       by rw [hentry]; exact Nat.zero_le _⟩
-  have hinv := hr.frameInv hp hsys hsys10 h0
+  have hinv := hr.frameInv hp hsys hsys10 h0 hcold
   generalize st0.vm.getReg 10 = top at hcov hinv
   have hd : st.vm.frames.size * (callFrameBump p.version p.cfg).toNat ≤
       maxFrameIdx p.cfg * (callFrameBump p.version p.cfg).toNat :=
@@ -410,7 +490,7 @@ theorem frameAccess_in_stack {p : PackedIrProg} (hp : FrameSafe p) {sys : Syscal
     semantics performs finds the stack region, at the displacement native code uses. -/
 theorem frameAccess_offsetOf {p : PackedIrProg} (hp : FrameSafe p) {sys : SyscallHandler}
     (hsys : SyscallPcWf sys) (hsys10 : SyscallKeepsR10 sys) {st0 st : PackedIrState}
-    (hregs : RegsWf st0.vm) (hentry : st0.vm.frames = #[])
+    (hregs : RegsWf st0.vm) (hcold : st0.coldMidBlock = false) (hentry : st0.vm.frames = #[])
     (hcov : StackCovers p.version p.cfg st.vm.mem.stack.vaddr.toNat st.vm.mem.stack.data.size
       (st0.vm.getReg 10))
     (hr : PackedReach p sys st0 st) {w : MemWidth} {off : Int16}
@@ -418,7 +498,7 @@ theorem frameAccess_offsetOf {p : PackedIrProg} (hp : FrameSafe p) {sys : Syscal
     (hhi : off.toInt + (w.bytes.toNat : Int) ≤ 0) :
     st.vm.mem.stack.offsetOf (st.vm.getReg 10 + sextInt64 off.toInt) w.bytes =
       some ((st.vm.getReg 10 + sextInt64 off.toInt).toNat - st.vm.mem.stack.vaddr.toNat) := by
-  have ⟨hb, he⟩ := frameAccess_in_stack hp hsys hsys10 hregs hentry hcov hr hlo hhi
+  have ⟨hb, he⟩ := frameAccess_in_stack hp hsys hsys10 hregs hcold hentry hcov hr hlo hhi
   have hge : st.vm.getReg 10 + sextInt64 off.toInt ≥ st.vm.mem.stack.vaddr :=
     UInt64.le_iff_toNat_le.mpr hb
   unfold MemRegion.offsetOf

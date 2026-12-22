@@ -172,6 +172,7 @@ import Trjitt.Ir.OpHeadsFusion
 import Trjitt.Ir.TargetIrWfPasses
 import Trjitt.Lcnf.LowerOperandWf
 import Trjitt.Ir.OperandWfPasses
+import Trjitt.Ir.TailsWf
 import Trjitt.Ir.MacroTails
 import Trjitt.Ir.Lower
 import Trjitt.Ir.LowerPair

@@ -167,7 +167,7 @@ theorem quick_tx_run_mem
   subst hir
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   have hh := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
-  exact pass_tx_run_mem _ verified hv (optimizePackedQuick_targetIrWf _ wf0) (optimizedQuick_frameSafe verified hv) hh.1 hh.2.1 hp checked hcode hids
+  exact pass_tx_run_mem _ verified hv (optimizePackedQuick_targetIrWf _ wf0 (fresh_lifted prog text)) (optimizedQuick_frameSafe verified hv) hh.1 hh.2.1 hp checked hcode hids
     arch hsys hwf cow fuel S pos hrun
 
 /-- **The full pipeline on a transaction.** Mainnet's SPL Token passes the evaluations. -/
@@ -182,7 +182,7 @@ theorem full_tx_run_mem
     (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
     TxRunsMem arch ir plan hsys cow vm code vmF pos := by
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  have h1 := optimizePackedFusedFull_targetIrWf _ wf0
+  have h1 := optimizePackedFusedFull_targetIrWf _ wf0 (fresh_lifted prog text)
   have h2 := optimizedFull_frameSafe verified hv
   obtain ⟨h3, h4, -⟩ := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
   generalize FusedPipeline.optimizePackedFusedFull = opt at *

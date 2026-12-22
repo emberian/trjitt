@@ -98,7 +98,7 @@ theorem lifted_frameSafe {ver : Version} {text : ByteArray} {entry : Nat} {cfg :
     fixed := by rw [e1, h1]; exact hv
     operands := wf.operands
     frameOps := wf.frames
-    raw := fun q insn hq hd => by
+    raw := fun _ q insn hq hd => by
       rw [e1, h1, e2, h3]
       rw [e1, h1] at hd
       exact hraw q insn (by rw [← h3, ← e2]; exact hq) hd }
@@ -205,7 +205,7 @@ theorem quick_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : Verif
   subst hir
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   have hh := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
-  exact pass_run _ verified hsz hv (optimizePackedQuick_targetIrWf _ wf0) (optimizedQuick_frameSafe verified hv) hh.1 hh.2.1 hp checked hcode hids
+  exact pass_run _ verified hsz hv (optimizePackedQuick_targetIrWf _ wf0 (fresh_lifted prog text)) (optimizedQuick_frameSafe verified hv) hh.1 hh.2.1 hp checked hcode hids
     arch hsys hwf fuel S pos hrun
 
 /-- **The full pipeline**, for the programs whose blocks are all covered. -/
@@ -220,7 +220,7 @@ theorem full_checked_run {ver : Version} {text : ByteArray} {entry : Nat} {prog 
     (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
     Runs arch ir plan hsys vm code vmF pos := by
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  have h1 := optimizePackedFusedFull_targetIrWf _ wf0
+  have h1 := optimizePackedFusedFull_targetIrWf _ wf0 (fresh_lifted prog text)
   have h2 := optimizedFull_frameSafe verified hv
   obtain ⟨h3, h4, -⟩ := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
   generalize FusedPipeline.optimizePackedFusedFull = opt at *
@@ -235,7 +235,7 @@ open Trjitt.Backend.X64DriverTotal.Covered (ir plan cfg fits verified shape fron
 
 theorem wf : TargetIrWf ir :=
   optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v3) _
-    verified (by decide +kernel))
+    verified (by decide +kernel)) (fresh_lifted _ _)
 
 theorem canon : CanonicalPlanWf packedSemantics ir plan := buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt
 

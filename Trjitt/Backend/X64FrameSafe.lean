@@ -25,12 +25,12 @@ open Trjitt.Backend.X64OpSimMem Trjitt.Backend.FrameGuest Trjitt.Backend.X64RunS
     `r10` lies in the stack. -/
 theorem framePos_of_reach {p : PackedIrProg} (hp : Ir.FrameSafe p) {sys : SyscallHandler}
     (hsys : SyscallPcWf sys) (hsys10 : SyscallKeepsR10 sys) {st0 st : PackedIrState} (hregs : RegsWf st0.vm)
-    (hentry : st0.vm.frames = #[])
+    (hentry : st0.vm.frames = #[]) (hcold : st0.coldMidBlock = false)
     (hcov : StackCovers p.version p.cfg stackBase.toNat st.vm.mem.stack.data.size (st0.vm.getReg 10))
     (hr : PackedReach p sys st0 st) (hw : st.vm.mem.stack.writable = true) :
     FramePos p.cfg.stackFrameSize st := by
   have hinv := hr.frameInv hp hsys hsys10 (top := st0.vm.getReg 10)
-    ⟨hregs, by rw [hentry]; simp, fun i hi => by rw [hentry] at hi; simp at hi, by rw [hentry]; exact Nat.zero_le _⟩
+    ⟨hregs, by rw [hentry]; simp, fun i hi => by rw [hentry] at hi; simp at hi, by rw [hentry]; exact Nat.zero_le _⟩ hcold
   obtain ⟨hl, hh, ha⟩ := hcov
   have hd : st.vm.frames.size * (callFrameBump p.version p.cfg).toNat ≤
       maxFrameIdx p.cfg * (callFrameBump p.version p.cfg).toNat := Nat.mul_le_mul_right _ hinv.depth

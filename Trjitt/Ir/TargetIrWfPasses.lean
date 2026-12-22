@@ -1,6 +1,8 @@
+import Trjitt.Ir.MacroTails
 import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Ir.OpHeadsFusion
 import Trjitt.Ir.TargetIrWf
+import Trjitt.Ir.MacroTails
 import Trjitt.VerifierPasses
 
 /-!
@@ -261,7 +263,7 @@ attribute [local irreducible] optimizePackedFusedFull macroAndBranchFusionPass d
 
 /-- A pass that keeps the header, the slot-wise contracts and every `callx` keeps `TargetIrWf`. -/
 theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHeader p' p)
-    (hwf : PackedIrWf p') (hop : OperandWf p')
+    (hwf : PackedIrWf p') (hop : OperandWf p') (hsh : ∀ q, q < p.numSlots → Shaped p' q)
     (hfr : ∀ q, q < p.numSlots → FrameOpOk p.version p.cfg (p'.getSlot q))
     (hcr : KeepsCalls p' p)
     (hent : (p'.getSlot p'.entryPc == .empty) = (p.getSlot p.entryPc == .empty))
@@ -270,6 +272,8 @@ theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHe
   exact {
     toPackedIrWf := hwf
     operands := hop
+    tails := fun q hq => (hsh q (hn ▸ hq)).1
+    fits := fun q hq => (hsh q (hn ▸ hq)).2
     frames := fun q hq => by rw [hv, hc]; exact hfr q (hn ▸ hq)
     rawOps := fun hx => by rw [hv, hn, hr]; exact h.rawOps (hcr.callx.mp hx)
     text := fun hx => hcr.text (hcr.callx.mp hx) (h.text (hcr.callx.mp hx))
@@ -280,21 +284,25 @@ theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHe
     callDepth_lt := hc ▸ h.callDepth_lt
     frameSize_lt := hc ▸ h.frameSize_lt }
 
-/-- The quick pipeline preserves `TargetIrWf`. -/
-theorem optimizePackedQuick_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) :
+/-- With fixed frames, unchecked frame accesses are safe in every program a backend compiles. -/
+theorem TargetIrWf.frameSafe {p : PackedIrProg} (h : TargetIrWf p) (hv : p.version.manualStackFrameBump = false) : FrameSafe p :=
+  ⟨hv, h.operands, h.frames, h.rawOps⟩
+
+/-- The quick pipeline preserves `TargetIrWf` of a program with nothing fused. -/
+theorem optimizePackedQuick_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) (hn : Fresh p) :
     TargetIrWf (optimizePackedQuick.run p) :=
   h.of_pass (.of_hdr (optimizePackedQuick_hdr p)) (optimizePackedQuick.wf p h.toPackedIrWf)
-    (optimizePackedQuick_operandWf p h.operands)
+    (optimizePackedQuick_operandWf p h.operands) (optimizePackedQuick_shape p hn)
     (fun q hq => optimizePackedQuick_frameOps p q hq (h.frames q hq))
     (optimizePackedQuick_calls p)
     (by rw [optimizePackedQuick.entryPc_eq]; exact (optimizePackedQuick_flow p _ h.entryLt).empty)
     (optimizePackedQuick_heads p h.toPackedIrWf)
 
-/-- The full pipeline preserves `TargetIrWf`. -/
-theorem optimizePackedFusedFull_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) :
+/-- The full pipeline preserves `TargetIrWf` of a program with nothing fused. -/
+theorem optimizePackedFusedFull_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) (hn : Fresh p) :
     TargetIrWf (optimizePackedFusedFull.run p) :=
   h.of_pass (optimizePackedFusedFull_header p) (optimizePackedFusedFull.wf p h.toPackedIrWf)
-    (optimizePackedFusedFull_operandWf p h.operands)
+    (optimizePackedFusedFull_operandWf p h.operands) (fun q _ => optimizePackedFusedFull_shape p h.toPackedIrWf hn q)
     (fun q hq => optimizePackedFusedFull_frameOps p q hq (h.frames q hq))
     (optimizePackedFusedFull_calls p h.toPackedIrWf)
     (by rw [optimizePackedFusedFull.entryPc_eq]; exact optimizePackedFusedFull_empty p h.toPackedIrWf h.entryLt)
@@ -311,6 +319,8 @@ theorem verifyProgramWithConfig_targetIrWf (ver : Version) (text : ByteArray) (e
   exact {
     toPackedIrWf := verifyProgramWithConfig_liftWithRaw_wf ver text entryPc cfg prog h
     operands := verifyProgramWithConfig_liftWithRaw_operandWf ver text entryPc cfg prog h
+    tails := (fresh_lifted prog text).tails
+    fits := fun q hq => (fresh_lifted prog text q hq).2
     frames := fun q hq => liftVerifiedProgramWithRaw_frameOps prog text q hq
     rawOps := fun _ q insn hq hd => by
       change decodeAtWithMode prog.version text q prog.version.staticSyscalls = .ok insn at hd
@@ -338,6 +348,8 @@ theorem verifyProgram_targetIrWf (ver : Version) (text : ByteArray) (entryPc : N
   exact {
     toPackedIrWf := verifyProgram_liftWithRaw_wf ver text entryPc prog h
     operands := verifyProgram_liftWithRaw_operandWf ver text entryPc prog h
+    tails := (fresh_lifted prog text).tails
+    fits := fun q hq => (fresh_lifted prog text q hq).2
     frames := fun q hq => liftVerifiedProgramWithRaw_frameOps prog text q hq
     rawOps := fun _ q insn hq hd => by
       change decodeAtWithMode prog.version text q prog.version.staticSyscalls = .ok insn at hd

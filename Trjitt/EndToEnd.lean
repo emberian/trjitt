@@ -110,10 +110,10 @@ theorem verifyProgramWithConfig_numSlots_eq (ver : Version) (text : ByteArray) (
 
 /-- Both C ABI presets preserve the backend contract. -/
 theorem optPreset_targetIrWf (preset : CAbiExports.OptPreset) (p : PackedIrProg)
-    (h : TargetIrWf p) : TargetIrWf (preset.pass.run p) := by
+    (h : TargetIrWf p) (hn : Fresh p) : TargetIrWf (preset.pass.run p) := by
   cases preset with
-  | full => exact optimizePackedFusedFull_targetIrWf p h
-  | quick => exact optimizePackedQuick_targetIrWf p h
+  | full => exact optimizePackedFusedFull_targetIrWf p h hn
+  | quick => exact optimizePackedQuick_targetIrWf p h hn
 
 /-- A host configuration with at least one frame, within the signed 32-bit immediates the backends emit. -/
 theorem mkAgaveConfig_targetWf (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32)
@@ -148,7 +148,7 @@ def VmExitObsEq (code : ExitCode) (vmOpt vmRef : VmState) : Prop :=
 theorem vprog_compile_verifiedTarget_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) (vprog : VerifiedProgram)
     (hir : TargetIrWf (liftVerifiedProgram vprog))
     (hliftExact : LiftExact vprog)
@@ -159,7 +159,7 @@ theorem vprog_compile_verifiedTarget_e2e_sound_with_pass
     let ir0 := liftVerifiedProgram vprog
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hir
+    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hir (fresh_liftVerifiedProgram _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -204,7 +204,7 @@ theorem vprog_compile_verifiedTarget_e2e_sound_with_pass
 theorem vprog_compile_verifiedTarget_e2e_ok_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) (vprog : VerifiedProgram)
     (hir : TargetIrWf (liftVerifiedProgram vprog))
     (hliftExact : LiftExact vprog)
@@ -216,7 +216,7 @@ theorem vprog_compile_verifiedTarget_e2e_ok_with_pass
     let ir0 := liftVerifiedProgram vprog
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hir
+    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hir (fresh_liftVerifiedProgram _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -247,7 +247,7 @@ theorem vprog_compile_verifiedTarget_e2e_ok_with_pass
 theorem sbpf_compile_verifiedTarget_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) (ver : Version) (text : ByteArray) (entryPc : Nat)
     (prog : VerifiedProgram) (hver : verifyProgram ver text entryPc = .ok prog)
     (hslots : text.size / 8 < 2 ^ 23)
@@ -259,7 +259,7 @@ theorem sbpf_compile_verifiedTarget_e2e_sound_with_pass
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
     let hirOpt : TargetIrWf irOpt :=
-      hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots)
+      hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots) (fresh_lifted _ _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -304,7 +304,7 @@ theorem sbpf_compile_verifiedTarget_e2e_sound_with_pass
 theorem sbpf_compile_verifiedTarget_e2e_ok_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) (ver : Version) (text : ByteArray) (entryPc : Nat)
     (prog : VerifiedProgram) (hver : verifyProgram ver text entryPc = .ok prog)
     (hslots : text.size / 8 < 2 ^ 23)
@@ -317,7 +317,7 @@ theorem sbpf_compile_verifiedTarget_e2e_ok_with_pass
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
     let hirOpt : TargetIrWf irOpt :=
-      hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots)
+      hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots) (fresh_lifted _ _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -343,7 +343,7 @@ theorem sbpf_compile_verifiedTarget_e2e_ok_with_pass
 theorem sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) (ver : Version) (text : ByteArray) (entryPc : Nat) (cfg : AgaveConfig)
     (hcfg : TargetConfigWf cfg)
     (prog : VerifiedProgram) (hver : verifyProgramWithConfig ver text entryPc cfg = .ok prog)
@@ -356,7 +356,7 @@ theorem sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
     let hirOpt : TargetIrWf irOpt :=
-      hoptIr ir0 (verifyProgramWithConfig_targetIrWf ver text entryPc cfg hcfg prog hver hslots)
+      hoptIr ir0 (verifyProgramWithConfig_targetIrWf ver text entryPc cfg hcfg prog hver hslots) (fresh_lifted _ _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -403,7 +403,7 @@ theorem sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
 theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) (ver : Version) (text : ByteArray) (entryPc : Nat)
     (prog : VerifiedProgram) (hver : verifyProgram ver text entryPc = .ok prog)
     (hslots : text.size / 8 < 2 ^ 23)
@@ -414,7 +414,7 @@ theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
     let hirOpt : TargetIrWf irOpt :=
-      hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots)
+      hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots) (fresh_lifted _ _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg (solanaBuiltinSyscallHandler c))
@@ -438,7 +438,7 @@ theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
 theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch)
     (f : LcnfFun) (sbpfProg : VerifiedProgram)
     (hcomp : compileLcnfToSbpf f = .ok sbpfProg)
@@ -449,7 +449,7 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
     let hprops := compileLcnfToSbpf_ir_props f sbpfProg hcomp
-    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
+    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1 (fresh_liftVerifiedProgram _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
@@ -507,7 +507,7 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
 theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch)
     (f : LcnfFun) (sbpfProg : VerifiedProgram)
     (hcomp : compileLcnfToSbpf f = .ok sbpfProg)
@@ -518,7 +518,7 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
     let hprops := compileLcnfToSbpf_ir_props f sbpfProg hcomp
-    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
+    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1 (fresh_liftVerifiedProgram _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
@@ -574,7 +574,7 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
 theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch)
     (f : LcnfFun) (sbpfProg : VerifiedProgram)
     (hcomp : compileLcnfToSbpf f = .ok sbpfProg)
@@ -585,7 +585,7 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
     let hprops := compileLcnfToSbpf_ir_props f sbpfProg hcomp
-    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
+    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1 (fresh_liftVerifiedProgram _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
@@ -641,7 +641,7 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
 theorem cic_fun_compile_verifiedTarget_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch)
     (name : String) (params : List (Nat × CicSort)) (tokId : Nat) (body : CicExpr)
     (f : LcnfFun) (sbpfProg : VerifiedProgram)
@@ -657,7 +657,7 @@ theorem cic_fun_compile_verifiedTarget_e2e_sound_with_pass
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
     let hprops := compileLcnfToSbpf_ir_props f sbpfProg hcomp
-    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
+    let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1 (fresh_liftVerifiedProgram _)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
@@ -740,14 +740,14 @@ theorem lcnf_qtt_erasure_and_linear_conservation :
 theorem nonvacuity_sbpf_e2e_witness
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) :
     ∃ (prog : VerifiedProgram) (hver : verifyProgram .v3 nonVacSbpfV3Text 0 = .ok prog),
       let ir0 := liftVerifiedProgramWithRaw prog nonVacSbpfV3Text
       let irOpt := opt.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       let hirOpt : TargetIrWf irOpt :=
-        hoptIr ir0 (verifyProgram_targetIrWf .v3 nonVacSbpfV3Text 0 prog hver (by decide))
+        hoptIr ir0 (verifyProgram_targetIrWf .v3 nonVacSbpfV3Text 0 prog hver (by decide)) (fresh_lifted _ _)
       let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
       ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
@@ -812,14 +812,14 @@ def nonVacLcnfAdd7Fun : LcnfFun where
 theorem nonvacuity_lcnf_e2e_witness
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) :
     ∃ (sbpfProg : VerifiedProgram) (hcomp : compileLcnfToSbpf nonVacLcnfAdd7Fun = .ok sbpfProg),
       let ir0 := liftVerifiedProgram sbpfProg
       let irOpt := opt.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       let hprops := compileLcnfToSbpf_ir_props nonVacLcnfAdd7Fun sbpfProg hcomp
-      let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
+      let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1 (fresh_liftVerifiedProgram _)
       let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
       ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
@@ -868,7 +868,7 @@ theorem nonvacuity_lcnf_e2e_witness
 theorem nonvacuity_cic_vault_e2e_witness
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
-    (hoptIr : ∀ p, TargetIrWf p → TargetIrWf (opt.run p))
+    (hoptIr : ∀ p, TargetIrWf p → Fresh p → TargetIrWf (opt.run p))
     (arch : Arch) :
     ∃ (sbpfProg : VerifiedProgram) (hcomp : compileLcnfToSbpf cicVaultDepositFun = .ok sbpfProg)
       (mem0 mem1 : GuestMem),
@@ -879,7 +879,7 @@ theorem nonvacuity_cic_vault_e2e_witness
       let irOpt := opt.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       let hprops := compileLcnfToSbpf_ir_props cicVaultDepositFun sbpfProg hcomp
-      let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
+      let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1 (fresh_liftVerifiedProgram _)
       let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
       ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
@@ -985,7 +985,7 @@ theorem cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound
   obtain ⟨prog, hp, _, _, hbytes, _⟩ :=
     CAbiExports.verifyAndCompilePackedWithPreset_ok_preserves_sbpf preset ver cfg code entryPc archId bytes (by omega) hOk
   have hirOpt := optPreset_targetIrWf preset _
-    (verifyProgramWithConfig_targetIrWf ver code entryPc cfg hcfg prog hp hslots)
+    (verifyProgramWithConfig_targetIrWf ver code entryPc cfg hcfg prog hp hslots) (fresh_lifted _ _)
   refine ⟨prog, hp, hbytes, hirOpt,
     buildMachPlan_canonicalWf _ hirOpt.toPackedIrWf hirOpt.numSlots_lt, ?_⟩
   intro sys hsys host hfit fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
@@ -1096,7 +1096,7 @@ theorem cabi_compileCodeCAbi_verifiedTarget_e2e_sound
   obtain ⟨ver, prog, hv, hp, _, _, hbytes, _⟩ :=
     CAbiExports.compileCodeCAbi_ok_preserves_semantics code startPc sbpfVer archId (by omega) hOk
   have hirOpt := optimizePackedFusedFull_targetIrWf _
-    (verifyProgramWithConfig_targetIrWf ver code startPc.toNat _ (targetConfigWf_forVersion ver) prog hp hslots)
+    (verifyProgramWithConfig_targetIrWf ver code startPc.toNat _ (targetConfigWf_forVersion ver) prog hp hslots) (fresh_lifted _ _)
   refine ⟨ver, prog, hv, hp, hbytes, hirOpt,
     buildMachPlan_canonicalWf _ hirOpt.toPackedIrWf hirOpt.numSlots_lt, ?_⟩
   intro sys hsys host hfit fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
@@ -1150,7 +1150,7 @@ theorem cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound
     rw [hgaps]
     exact mkAgaveConfig_targetWf _ _ _ hpos hdepth hframe
   have hirOpt := optimizePackedFusedFull_targetIrWf _
-    (verifyProgramWithConfig_targetIrWf ver code startPc.toNat cfg hcfg prog hp hslots)
+    (verifyProgramWithConfig_targetIrWf ver code startPc.toNat cfg hcfg prog hp hslots) (fresh_lifted _ _)
   refine ⟨ver, prog, hv, hp, hbytes, hirOpt,
     buildMachPlan_canonicalWf _ hirOpt.toPackedIrWf hirOpt.numSlots_lt, ?_⟩
   intro sys hsys host hfit fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
@@ -1210,7 +1210,7 @@ theorem cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
     rw [hgaps]
     exact mkAgaveConfig_targetWf _ _ _ hpos hdepth hframe
   have hirOpt := optimizePackedFusedFull_targetIrWf _
-    (verifyProgramWithConfig_targetIrWf ver _ startPc.toNat cfg hcfg prog hp hresSz)
+    (verifyProgramWithConfig_targetIrWf ver _ startPc.toNat cfg hcfg prog hp hresSz) (fresh_lifted _ _)
   refine ⟨ver, prog, hv, hp, hbytes, hirOpt,
     buildMachPlan_canonicalWf _ hirOpt.toPackedIrWf hirOpt.numSlots_lt, ?_⟩
   intro sys hsys host hfit fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
@@ -1259,7 +1259,7 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
   have hcfg : TargetConfigWf { textVaddr := rel.textVaddr } :=
     ⟨rfl, show 0 < (64 : Nat) by decide, show (64 : Nat) < 2 ^ 31 by decide, show (4096 : Nat) < 2 ^ 31 by decide⟩
   have hirOpt := optimizePackedFusedFull_targetIrWf _
-    (verifyProgramWithConfig_targetIrWf ver rel.text rel.entryPc _ hcfg prog hp hrelSz)
+    (verifyProgramWithConfig_targetIrWf ver rel.text rel.entryPc _ hcfg prog hp hrelSz) (fresh_lifted _ _)
   refine ⟨rel, ver, prog, hrel, hv, hp, hbytes, hirOpt,
     buildMachPlan_canonicalWf _ hirOpt.toPackedIrWf hirOpt.numSlots_lt, ?_⟩
   intro sys hsys host hfit fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost

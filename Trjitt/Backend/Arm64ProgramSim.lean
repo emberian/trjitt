@@ -256,7 +256,7 @@ theorem Guest.cacheless {st : PackedIrState} {g : HostSide} (G : Guest ir sys st
 theorem Guest.framePos (X : Setting ir plan H base fb) {st : PackedIrState} {g : HostSide} (G : Guest ir sys st g) (hF : HasFrames ir) :
     X64OpSimMem.FramePos ir.cfg.stackFrameSize st := by
   obtain ⟨vm0, f1, f2, f3, f4, f5⟩ := G.from'
-  exact X64ColdOoc.framePos_of_reach (X.cov.frames hF) X.sysWf.pcWf (fun _ _ _ h => X.sysWf.fp h) f1.regsWf f1.frames
+  exact X64ColdOoc.framePos_of_reach (X.cov.frames hF) X.sysWf.pcWf (fun _ _ _ h => X.sysWf.fp h) f1.regsWf f1.frames rfl
     (by rw [f4]; exact (f2 hF).covers) f3 (f5.trans (f2 hF).writable)
 
 /-- **A step in the text keeps what is known of the guest.** -/

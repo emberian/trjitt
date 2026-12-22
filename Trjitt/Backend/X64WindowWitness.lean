@@ -122,7 +122,7 @@ def hotOk (s : EmitState) : Bool :=
 
 theorem wf : TargetIrWf ir :=
   optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ verified
-    (by decide +kernel))
+    (by decide +kernel)) (fresh_lifted _ _)
 
 /-- A fresh stub. -/
 theorem stub_new {t : EmitState} (h : t.sharedStubs = {}) :

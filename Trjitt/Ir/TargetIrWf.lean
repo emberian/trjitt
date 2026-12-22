@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.FrameOps
 import Trjitt.Ir.OperandWf
+import Trjitt.Ir.TailsWf
 import Trjitt.Backend.OpHeads
 
 /-!
@@ -51,6 +52,11 @@ structure TextWf (ir : PackedIrProg) : Prop where
 structure TargetIrWf (ir : PackedIrProg) : Prop extends PackedIrWf ir where
   /-- Operand shapes are ones the decoder or the optimizer produces. -/
   operands     : OperandWf ir
+  /-- A paired access or a pubkey comparison stands in front of the accesses it was fused from. -/
+  tails        : TailsWf ir
+  /-- No operation caches a window for later ones, and none costs more than one unit a slot. A paired access would read the cached window
+      whatever its base. -/
+  fits         : ∀ pc, pc < ir.numSlots → (ir.getSlot pc).fits = true
   /-- Unchecked frame accesses stay in the current frame. -/
   frames       : ∀ pc, pc < ir.numSlots → FrameOpOk ir.version ir.cfg (ir.getSlot pc)
   /-- A `callx` may land inside a block, where execution continues from `rawText`. The

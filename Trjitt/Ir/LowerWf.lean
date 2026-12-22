@@ -355,16 +355,6 @@ theorem lowerIr_tails (hw : PackedIrWf p) (ht : TailsWf p) : TailsWf (lowerIr p 
     | _ => exact fun _ _ => rfl
   | loads _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 => rw [f0]; trivial
 
-/-- No window check appears. -/
-theorem lowerIr_window (hw : PackedIrWf p) (ht : TailsWf p) (h : ∀ pc a b c d e, p.getSlot pc ≠ .checkedWindow a b c d e) :
-    ∀ pc a b c d e, (lowerIr p deep pick).getSlot pc ≠ .checkedWindow a b c d e := fun pc a b c d e => by
-  rw [lowerIr_slot hw.slotsSize]
-  have h := h pc a b c d e
-  cases slot_case (deep := deep) (pick := pick) hw.slotsSize ht pc with
-  | same e => rw [e]; exact h
-  | single e => rw [e]; revert h; cases p.getSlot pc <;> first | exact fun h => h | (intro _ hh; cases hh)
-  | loads _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 => rw [f0]; intro hh; cases hh
-
 theorem lowerIr_text (hw : PackedIrWf p) (ht : TailsWf p) (T : TextWf p) : TextWf (lowerIr p deep pick) := by
   have H := lowerIr_hdr (deep := deep) (pick := pick) hw.slotsSize
   have S := lowerIr_slot (deep := deep) (pick := pick) hw.slotsSize
@@ -391,8 +381,18 @@ theorem lowerIr_text (hw : PackedIrWf p) (ht : TailsWf p) (T : TextWf p) : TextW
     obtain ⟨q, hq, y, e⟩ := T.sys pc hpc he x hd
     exact ⟨q, H.num ▸ hq, y, by rw [S, (lowerAt_call hw ht q).2 (by rw [e]; rfl)]; exact e⟩
 
+/-- Every operation of the lowered program fits its slots. -/
+theorem lowerIr_fits (hw : PackedIrWf p) (ht : TailsWf p) (h : ∀ pc, pc < p.numSlots → (p.getSlot pc).fits = true) {pc : Nat} (hpc : pc < p.numSlots) :
+    (lowerAt p deep pick pc).fits = true := by
+  have h := h pc hpc
+  cases slot_case (deep := deep) (pick := pick) hw.slotsSize ht pc with
+  | same e => rw [e]; exact h
+  | single e => rw [e]; revert h; cases p.getSlot pc <;> first | exact fun h => h | exact fun _ => rfl
+  | loads _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 => rw [f0]; rfl
+
 /-- **A backend compiles the lowered program.** -/
-theorem lowerIr_targetIrWf (h : TargetIrWf p) (ht : TailsWf p) : TargetIrWf (lowerIr p deep pick) := by
+theorem lowerIr_targetIrWf (h : TargetIrWf p) : TargetIrWf (lowerIr p deep pick) := by
+  have ht := h.tails
   have hw := h.toPackedIrWf
   have H := lowerIr_hdr (deep := deep) (pick := pick) hw.slotsSize
   have S := lowerIr_slot (deep := deep) (pick := pick) hw.slotsSize
@@ -407,6 +407,8 @@ theorem lowerIr_targetIrWf (h : TargetIrWf p) (ht : TailsWf p) : TargetIrWf (low
     entryLt := by rw [H.entry, H.num]; exact hw.entryLt
     entryLead := by unfold PackedIrProg.isLeader; rw [H.leaders, H.entry]; exact hw.entryLead
     operands := lowerIr_operands hw h.operands ht
+    tails := lowerIr_tails hw ht
+    fits := fun pc hpc => by rw [S]; exact lowerIr_fits hw ht h.fits (H.num ▸ hpc)
     frames := fun pc hpc => by rw [H.version, H.cfg, S]; exact lowerIr_frames hw ht h.frames (H.num ▸ hpc)
     rawOps := fun hx => by rw [H.version, H.num, H.raw]; exact h.rawOps (cr hx)
     text := fun hx => lowerIr_text hw ht (h.text (cr hx))
@@ -420,7 +422,7 @@ theorem lowerIr_targetIrWf (h : TargetIrWf p) (ht : TailsWf p) : TargetIrWf (low
 #trjitt_verify_axioms lowerIr_lowered
 #trjitt_verify_axioms lowerIr_heads
 #trjitt_verify_axioms lowerIr_tails
-#trjitt_verify_axioms lowerIr_window
+#trjitt_verify_axioms lowerIr_fits
 #trjitt_verify_axioms lowerIr_targetIrWf
 
 end Trjitt.Ir

@@ -28,9 +28,9 @@
  *          asks for the interpreter by name);
  *        - Gear 3: an optional GPU hook for bulk sweeps.
  *
- * Bounds: 64 accounts per transaction, 48 per instruction, 32 top-level instructions, CPI
- * depth 9, 1,024 bytes of CPI instruction data, 4,096 dirty lines and 768 touched accounts
- * per epoch. Exceeding an overlay bound yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY`.
+ * Bounds: 64 accounts per transaction, 48 per instruction, CPI
+ * depth 9, 1,536 bytes of instruction data (1,024 for a CPI), 4,096 dirty lines and 768 touched
+ * accounts per epoch. Exceeding an overlay bound yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY`.
  */
 #ifndef TRJITT_SIM_ENGINE_H
 #define TRJITT_SIM_ENGINE_H
@@ -49,13 +49,12 @@ extern "C" {
 #define TRJITT_SIM_COW_LINE_BYTES       64U
 #define TRJITT_SIM_MAX_TX_ACCOUNTS      64U
 #define TRJITT_SIM_MAX_IX_ACCOUNTS      48U
-#define TRJITT_SIM_MAX_TX_IXS           32U
 #define TRJITT_SIM_MAX_CPI_DEPTH        9U     /* Top-level depth 1 .. max stack height 9 (SIMD-0268) */
 #define TRJITT_SIM_MAX_INNER_IXS        64U
 #define TRJITT_SIM_MAX_RETURN_DATA      1024U
 #define TRJITT_SIM_MAX_LOG_BYTES        10000U /* Canonical Solana LogCollector 10,000-byte limit */
 #define TRJITT_SIM_MAX_LOG_LINES        256U
-#define TRJITT_SIM_MAX_DATA_GROWTH      10240U /* MAX_PERMITTED_DATA_INCREASE (10 KiB) */
+#define TRJITT_SIM_MAX_DATA_GROWTH      10240U /* MAX_PERMITTED_DATA_INCREASE: per account and instruction */
 #define TRJITT_SIM_MAX_ACCOUNT_BYTES    (10U << 20) /* 10 MiB max Solana account size */
 
 /* Adaptive 3-Gear Router modes */
@@ -106,7 +105,12 @@ typedef enum TrjittSimErrKind {
     /* Not a transaction outcome: the worker's bounded overlay (4,096 dirty 64 B lines,
      * 768 touched accounts per epoch, 512 mapped regions per call frame) ran out. The
      * simulation was rolled back; route the request to a simulator without these bounds. */
-    TRJITT_SIM_ERR_OVERLAY_CAPACITY             = 35
+    TRJITT_SIM_ERR_OVERLAY_CAPACITY             = 35,
+    TRJITT_SIM_IX_ERR_INVALID_REALLOC           = 36, /* an account grew by more than 10 KiB in one
+                                                         instruction, or past 10 MiB */
+    /* Not a transaction outcome either: native code could not be run (the JIT had no memory for
+     * it). Nothing the request did caused it and nothing was kept; it can be sent again. */
+    TRJITT_SIM_ERR_ENGINE                       = 37
 } TrjittSimErrKind;
 
 typedef struct TrjittSimErr {
@@ -275,11 +279,13 @@ typedef struct TrjittSimBundleResult {
     TrjittSimResult *tx_results;      /* Caller-supplied array of `tx_count` results */
 } TrjittSimBundleResult;
 
-/* Counterfactual quote variation patch & compact output for `trjitt_sim_quote_batch` */
+/* Counterfactual quote variation patch & compact output for `trjitt_sim_quote_batch`. A patch
+ * that does not fit (no such instruction, bytes past the end of its data, a probe index past the
+ * transaction's accounts) gives that quote `TRJITT_SIM_ERR_INVALID_PARAMS`; the others run. */
 typedef struct TrjittSimQuotePatch {
     uint32_t ix_index;        /* Outer instruction index to patch (usually 0 for swap ix) */
     uint32_t data_offset;     /* Byte offset inside `ix.data` (e.g. 8 for Whirlpool `amount`, 1 for SPL Token) */
-    uint32_t data_len;        /* 1..16 bytes to overwrite */
+    uint32_t data_len;        /* 1..16 bytes to overwrite; 0 evaluates the transaction as it is */
     uint8_t  bytes[16];       /* Counterfactual parameter bytes (e.g. little-endian u64 swap amount) */
     uint8_t  probe_src_acct;  /* Resolved tx account index of source vault/token account (0xFF = skip) */
     uint8_t  probe_dst_acct;  /* Resolved tx account index of destination token account (0xFF = skip) */
@@ -312,6 +318,26 @@ typedef struct TrjittSimBatchStats {
 typedef struct TrjittSimSnapshot TrjittSimSnapshot;
 typedef struct TrjittSimWorker   TrjittSimWorker;
 typedef struct TrjittSimEngine   TrjittSimEngine;
+typedef struct TrjittSimProgram      TrjittSimProgram;
+typedef struct TrjittSimProgramStore TrjittSimProgramStore;
+
+/* One account a slot changed. `lamports == 0` means the account was closed: the other fields are
+ * then ignored and the account reads as absent. */
+typedef struct TrjittSimAccountUpdate {
+    const uint8_t *pubkey;      /* 32 bytes */
+    const uint8_t *owner;       /* 32 bytes */
+    uint64_t       lamports;
+    const uint8_t *data;        /* `data_len` bytes, copied by the call */
+    uint64_t       data_len;
+    uint64_t       rent_epoch;
+    uint8_t        executable;
+} TrjittSimAccountUpdate;
+
+typedef struct TrjittSimProgramStoreStats {
+    uint32_t programs;          /* programs in the store */
+    uint64_t compiles;          /* requests that compiled */
+    uint64_t hits;              /* requests answered by an earlier or concurrent compile */
+} TrjittSimProgramStoreStats;
 
 /* Optional Vulkan GPU bulk-quote callback hook for Gear 3 (`>= 2,048` counterfactual sweeps) */
 typedef int (*trjitt_sim_gpu_quote_fn_t)(const TrjittSimSnapshot *snap,
@@ -323,11 +349,53 @@ typedef int (*trjitt_sim_gpu_quote_fn_t)(const TrjittSimSnapshot *snap,
                                          void *gpu_ctx);
 
 /* ============================================================================
- * 1. Immutable Shared Slot Snapshot (`TrjittSimSnapshot`) Lifecycle
+ * 1. Compiled-Program Store
+ * ============================================================================ */
+
+/* Compiled programs keyed by (SHA-256 of the ELF, JIT mode) and shared by reference. All calls
+ * are thread-safe; two threads asking for the same new program compile it once. A store made
+ * here keeps its programs until `trim` or `free`; the one behind `trjitt_sim_snapshot_new` drops
+ * a program with the last snapshot that uses it. Snapshots hold a reference on their store, so
+ * the two may be freed in either order. */
+TrjittSimProgramStore *trjitt_sim_program_store_new(void);
+void                   trjitt_sim_program_store_free(TrjittSimProgramStore *store);
+
+/* The program for `elf`, compiled if the store does not have it. `*out` is the caller's reference
+ * (`trjitt_sim_program_release`). Returns 0, -1 (arguments or memory), -2 (rejected by the native
+ * compiler) or -3 (rejected by the 8-lane decoder). */
+int                    trjitt_sim_program_store_get(TrjittSimProgramStore *store,
+                                                    const uint8_t *elf, uint64_t elf_len,
+                                                    uint32_t jit_mode, TrjittSimProgram **out);
+void                   trjitt_sim_program_release(TrjittSimProgram *prog);
+
+/* Drop the programs no snapshot and no caller references; returns how many. */
+uint32_t               trjitt_sim_program_store_trim(TrjittSimProgramStore *store);
+void                   trjitt_sim_program_store_stats(TrjittSimProgramStore *store,
+                                                      TrjittSimProgramStoreStats *out);
+
+/* ============================================================================
+ * 1b. Immutable Shared Slot Snapshot (`TrjittSimSnapshot`) Lifecycle
  * ============================================================================ */
 
 TrjittSimSnapshot *trjitt_sim_snapshot_new(uint64_t slot, uint64_t last_valid_block_height);
+TrjittSimSnapshot *trjitt_sim_snapshot_new_in_store(TrjittSimProgramStore *store,
+                                                    uint64_t slot, uint64_t last_valid_block_height);
 void               trjitt_sim_snapshot_free(TrjittSimSnapshot *snap);
+
+/* The next slot's snapshot: everything `parent` (sealed) holds, with `changed[0 .. count - 1]`
+ * applied (a key listed twice takes its last entry). Unchanged accounts, programs and lookup
+ * tables are shared with the parent, not copied, and no program is compiled; the cost is the
+ * changed accounts' bytes plus 12 bytes of table per account.
+ *
+ * The result is not sealed: set the clock, add the blockhash and block height, add accounts,
+ * programs or lookup tables the slot introduced, then `trjitt_sim_snapshot_seal` it. Parent and
+ * child may be freed in any order and from any thread, workers may keep reading the parent
+ * meanwhile, and several children may be derived from one parent (forks). NULL on bad
+ * arguments or lack of memory. */
+TrjittSimSnapshot *trjitt_sim_snapshot_derive_delta(const TrjittSimSnapshot *parent,
+                                                    const TrjittSimAccountUpdate *changed,
+                                                    size_t count);
+int trjitt_sim_snapshot_set_last_valid_block_height(TrjittSimSnapshot *snap, uint64_t height);
 
 int trjitt_sim_snapshot_set_clock(TrjittSimSnapshot *snap, const TrjittSimClock *clock);
 int trjitt_sim_snapshot_set_rent(TrjittSimSnapshot *snap, const TrjittSimRent *rent);
@@ -346,7 +414,8 @@ int trjitt_sim_snapshot_add_account(TrjittSimSnapshot *snap,
                                     uint8_t executable,
                                     uint64_t rent_epoch);
 
-/* Register and pre-compile an unmodified sBPF v0..v3 ELF64 `.so` program into BOTH:
+/* Register an unmodified sBPF v0..v3 ELF64 `.so` program, compiled through the snapshot's program
+ * store (so at most once per store and mode), into BOTH:
  *   - `trjitt` native machine code (`jit_mode`: `LEAN_SVM_MODE_QUICK` / `FULL`), and
  *   - `trjitt_simd_batch` pre-decoded SoA vector ISA (`AVX-512` 8-lane / `AVX2` 4-lane). */
 int trjitt_sim_snapshot_add_program(TrjittSimSnapshot *snap,
@@ -355,7 +424,14 @@ int trjitt_sim_snapshot_add_program(TrjittSimSnapshot *snap,
                                     uint64_t elf_len,
                                     uint32_t jit_mode);
 
-/* Register a v0 Address Lookup Table (ALT) with `addr_count` 32-byte addresses. */
+/* The same for a program already compiled (`trjitt_sim_program_store_get`). The snapshot takes
+ * its own reference. */
+int trjitt_sim_snapshot_add_program_ref(TrjittSimSnapshot *snap,
+                                        const uint8_t program_id[32],
+                                        TrjittSimProgram *prog);
+
+/* Register a v0 Address Lookup Table (ALT) with `addr_count` 32-byte addresses, replacing the
+ * snapshot's table of that key if it has one. */
 int trjitt_sim_snapshot_add_alt(TrjittSimSnapshot *snap,
                                 const uint8_t table_key[32],
                                 const uint8_t (*addresses)[32],
@@ -403,7 +479,8 @@ void             trjitt_sim_worker_free(TrjittSimWorker *worker);
  * and performs the guest reads and writes of the search it replaces. */
 uint64_t         trjitt_sim_worker_pda_memo_hits(const TrjittSimWorker *worker);
 
-/* Rebind a worker to a newer slot-tip snapshot and increment `sim_epoch++` in O(1). */
+/* Rebind a worker to a newer slot-tip snapshot and increment `sim_epoch++` in O(1). The old
+ * snapshot may be freed once no worker or engine is bound to it. */
 int      trjitt_sim_worker_bind_snapshot(TrjittSimWorker *worker, const TrjittSimSnapshot *snap);
 
 /* Start a fresh epoch: `sim_epoch++` plus a few counter resets. Every dirty line and

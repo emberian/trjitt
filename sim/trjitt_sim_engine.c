@@ -109,18 +109,22 @@ static inline uint64_t sim_hash_pubkey(const uint8_t pk[32]) {
                      (w2 * 0xc2b2ae3d27d4eb4fULL) ^ (w3 * 0x165667b19e3779f9ULL));
 }
 
-/* Shared read-only 16 KiB zero page mapped `TRJITT_EXT_REGION_COW` across all
- * `10,240 B` `MAX_PERMITTED_DATA_INCREASE` account growth windows (`0` `memset`!). */
-static const uint8_t g_sim_zero_page[16384] __attribute__((aligned(64))) = { 0 };
+/* Zeros behind the end of every mapped account: its growth window, and all of an account a
+ * transaction created. One span covers the largest account, so such an account is one region.
+ * Only ever mapped copy-on-write; never written, so its pages stay the kernel's zero page. */
+static uint8_t g_sim_zero_page[TRJITT_SIM_MAX_ACCOUNT_BYTES + TRJITT_SIM_MAX_DATA_GROWTH + 64U]
+    __attribute__((aligned(64)));
 
 /* Accounts up to this many data bytes are staged: copied into the frame's contiguous input
  * image, which the JIT addresses with its inline window guard. Larger ones stay mapped onto the
  * snapshot copy-on-write, at the price of a region search per access. */
 #define SIM_STAGE_MAX_ACCT   32768U
+#define SIM_STAGE_MAX_INLINE 131072U  /* the same for programs that live off the native memory leaf */
 #define SIM_IMAGE_BYTES      (2U << 20)
 #define SIM_STACK_BYTES      262144U
 #define SIM_HEAP_BYTES       262144U
 #define SIM_STACK_WIN_START  16384U
+#define SIM_MAX_IX_DATA      1536U    /* instruction data bytes a frame's trailer has room for */
 
 /* Zero every 64 B line of `[p, p + len)` that holds a non-zero byte (`p` 64-byte aligned, `len`
  * a multiple of 64). Guest stack and heap are handed to a program all-zero; this restores that
@@ -243,39 +247,96 @@ TRJITT_SIM_API void trjitt_sim_base58_encode32(const uint8_t key[32], char out_b
 }
 
 /* ============================================================================
- * 2. Immutable Shared Slot Snapshot (`TrjittSimSnapshot`)
+ * 2. Compiled-Program Store and Slot Snapshots
  * ============================================================================ */
 
-typedef struct SimSnapAcct {
+/* One compiled program. It depends on the ELF bytes and the JIT mode and on nothing in a
+ * snapshot, so every snapshot (and every program id) with the same bytes shares it. What the
+ * engine learns from running it lives here too and therefore survives a new slot tip. */
+struct TrjittSimProgram {
+    uint32_t                refs;       /* atomic: table entries, caller handles, a store's own */
+    int32_t                 state;      /* under the store's lock: 0 compiling, 1 ready, < 0 failed */
+    uint32_t                jit_mode;
+    uint8_t                 elf_sha256[32];
+    struct TrjittSimProgram *next;      /* store bucket chain */
+    LeanSvmCompiledProgram *jit_prog;
+    TrjittSimdProgram      *simd_prog;
+    /* Native 8-lane AVX-512 image, compiled the first time a quote batch asks for Gear 1
+     * (atomic: 0 not tried, 1 unavailable, else a `TrjittSimd8Program *`). */
+    uintptr_t               simd8_state;
+    uint8_t                *elf;        /* owned copy, for that compile */
+    uint64_t                elf_len;
+    uint32_t                sbpf_ver;
+    /* Learned from earlier runs (all atomic, all monotone): */
+    uint32_t                stack_win;  /* store window fixed-frame runs start with */
+    uint32_t                heap_writes;/* 1 once a run stored to its heap */
+    uint32_t                inline_mem; /* SIM_INLINE_* where the native memory leaf pays for itself */
+    uint64_t                pad_slots;  /* account slots whose growth window a run stored to */
+};
+
+#define SIM_INLINE_ALWAYS 1U            /* in any run */
+#define SIM_INLINE_STREAK 2U            /* in a frame that keeps running the same call */
+#define SIM_STORE_BUCKETS 256U
+
+struct TrjittSimProgramStore {
+    uint32_t          refs;       /* atomic: the creator and every snapshot built on it */
+    uint32_t          keep;       /* 1: programs stay until trimmed; 0: until no snapshot uses them */
+    pthread_mutex_t   mu;
+    pthread_cond_t    built;
+    uint32_t          count;
+    uint64_t          compiles;
+    uint64_t          hits;
+    TrjittSimProgram *buckets[SIM_STORE_BUCKETS];
+};
+
+/* One account version. Immutable once a sealed snapshot can see it; shared by every snapshot
+ * derived from the one that introduced it. The data follows the header in the same block. */
+typedef struct SimAcctRec {
     uint8_t  pubkey[32];
     uint8_t  owner[32];
     uint64_t lamports;
     uint64_t data_len;
     uint64_t rent_epoch;
     uint8_t  executable;
-    uint8_t *data;      /* 64-byte aligned LA48 buffer owned by snapshot (`NULL` if len == 0) */
-    int32_t  prog_idx;  /* Index in `snap->progs[]` if executable sBPF, -1 otherwise */
-} SimSnapAcct;
+    uint8_t *data;      /* 64-byte aligned, below LA48 (`NULL` if len == 0) */
+} SimAcctRec;
+
+/* Reference counts of the account versions of one family of snapshots (a snapshot and all that
+ * derive from it). They sit in one dense array beside the records rather than inside them, so
+ * deriving or freeing a snapshot walks 4 bytes per account and touches no account. */
+typedef struct SimAcctPool {
+    uint32_t        refs;       /* atomic: snapshots of the family */
+    pthread_mutex_t mu;         /* everything below */
+    uint32_t       *rec_refs;
+    SimAcctRec    **recs;
+    uint32_t       *free_ids;
+    uint32_t        free_count;
+    uint32_t        used;
+    uint32_t        cap;
+} SimAcctPool;
+
+/* Pubkey -> account index, open addressed. Shared until a snapshot adds a new pubkey. */
+typedef struct SimPkIndex {
+    uint32_t refs;              /* atomic */
+    uint32_t cap;               /* power of 2 */
+    uint32_t slots[];           /* UINT32_MAX = empty, else index in `accounts` */
+} SimPkIndex;
 
 typedef struct SimSnapProg {
-    uint8_t                 program_id[32];
-    char                    program_id_b58[45];
-    LeanSvmCompiledProgram *jit_prog;
-    TrjittSimdProgram      *simd_prog;
-    /* Native 8-lane AVX-512 image, compiled the first time a quote batch asks for Gear 1
-     * (atomic: 0 not tried, 1 unavailable, else a `TrjittSimd8Program *`). */
-    uintptr_t               simd8_state;
-    uint8_t                *elf;         /* owned copy, for that compile */
-    uint64_t                elf_len;
-    uint32_t                sbpf_ver;
-    uint32_t                stack_win;  /* atomic: store window fixed-frame runs start with */
-    uint32_t                heap_writes;/* atomic: 1 once a run of this program stored to its heap */
+    uint8_t           program_id[32];
+    char              program_id_b58[45];
+    TrjittSimProgram *p;        /* one reference */
 } SimSnapProg;
 
+typedef struct SimAltTable {
+    uint32_t refs;              /* atomic */
+    uint32_t addr_count;
+    uint8_t  addresses[][32];
+} SimAltTable;
+
 typedef struct SimSnapAlt {
-    uint8_t   table_key[32];
-    uint32_t  addr_count;
-    uint8_t (*addresses)[32];
+    uint8_t      table_key[32];
+    SimAltTable *t;             /* one reference */
 } SimSnapAlt;
 
 struct TrjittSimSnapshot {
@@ -297,17 +358,22 @@ struct TrjittSimSnapshot {
     uint8_t  blockhashes[152][32];
     uint32_t bh_count;
 
-    /* Immutable Account Table + Open-Addressed Pubkey Hash Index */
-    SimSnapAcct *accounts;
+    /* Account table: record pointers, and the pool ids that count them */
+    SimAcctPool *pool;
+    SimAcctRec **accounts;
+    uint32_t    *acct_rec_ids;
     uint32_t     acct_count;
     uint32_t     acct_cap;
-    uint32_t    *pk_hash_slots; /* UINT32_MAX = empty, else index in `accounts` */
-    uint32_t     pk_hash_cap;   /* power of 2 */
+    uint32_t     acct_closed;   /* entries with zero lamports: reclaimed when a child compacts */
+    SimPkIndex  *pk_index;
 
-    /* Pre-compiled Program Table */
+    /* Program table and its open-addressed index (UINT32_MAX = empty) */
+    TrjittSimProgramStore *store;
     SimSnapProg *progs;
     uint32_t     prog_count;
     uint32_t     prog_cap;
+    uint32_t    *prog_slots;
+    uint32_t     prog_slots_cap;
 
     /* Address Lookup Tables (ALTs) */
     SimSnapAlt  *alts;
@@ -342,43 +408,183 @@ static void sim_snap_refresh_sysvar_bytes(TrjittSimSnapshot *s) {
     memcpy(s->sysvar_epoch_padded + 24, s->sysvar_epoch_raw + 17, 16U);
 }
 
-static int sim_snap_rehash(TrjittSimSnapshot *s, uint32_t new_cap) {
-    uint32_t *tbl = (uint32_t *)malloc((size_t)new_cap * sizeof(uint32_t));
-    if (!tbl) return -1;
-    memset(tbl, 0xFF, (size_t)new_cap * sizeof(uint32_t));
-    uint32_t mask = new_cap - 1U;
-    for (uint32_t i = 0U; i < s->acct_count; i++) {
-        uint32_t slot = (uint32_t)sim_hash_pubkey(s->accounts[i].pubkey) & mask;
-        while (tbl[slot] != UINT32_MAX) slot = (slot + 1U) & mask;
-        tbl[slot] = i;
+/* ---- compiled programs ---- */
+
+static void sim_program_destroy(TrjittSimProgram *p) {
+    if (p->jit_prog)  lean_svm_jit_free_program(p->jit_prog);
+    if (p->simd_prog) trjitt_simd_free(p->simd_prog);
+    if (p->simd8_state > 1U) trjitt_host_free_simd8((TrjittSimd8Program *)p->simd8_state);
+    free(p->elf);
+    free(p);
+}
+
+TRJITT_SIM_API void trjitt_sim_program_release(TrjittSimProgram *p) {
+    if (p && __atomic_sub_fetch(&p->refs, 1U, __ATOMIC_ACQ_REL) == 0U) sim_program_destroy(p);
+}
+
+static inline TrjittSimProgram *sim_program_retain(TrjittSimProgram *p) {
+    __atomic_fetch_add(&p->refs, 1U, __ATOMIC_RELAXED);
+    return p;
+}
+
+/* Compile into the shell `p` (nobody else reads it yet). Returns 0, -1, -2 (JIT) or -3 (SIMD). */
+static int sim_program_build(TrjittSimProgram *p, const uint8_t *elf, uint64_t elf_len) {
+    p->elf = (uint8_t *)malloc((size_t)elf_len);
+    if (!p->elf) return -1;
+    memcpy(p->elf, elf, (size_t)elf_len);
+    p->elf_len   = elf_len;
+    p->stack_win = SIM_STACK_WIN_START;
+    if (lean_svm_jit_compile_program_with_mode(p->elf, elf_len, p->jit_mode, &p->jit_prog) != 0 ||
+        !p->jit_prog) {
+        return -2;
     }
-    free(s->pk_hash_slots);
-    s->pk_hash_slots = tbl;
-    s->pk_hash_cap   = new_cap;
+    if (trjitt_simd_compile_elf(p->elf, elf_len, NULL, &p->simd_prog) != 0 || !p->simd_prog) return -3;
+    p->sbpf_ver = trjitt_simd_program_version(p->simd_prog);
     return 0;
 }
 
-static int32_t sim_snap_lookup_acct(const TrjittSimSnapshot *s, const uint8_t pk[32]) {
-    if (!s || s->pk_hash_cap == 0U) return -1;
-    uint32_t mask = s->pk_hash_cap - 1U;
-    uint32_t slot = (uint32_t)sim_hash_pubkey(pk) & mask;
-    for (;;) {
-        uint32_t idx = s->pk_hash_slots[slot];
-        if (idx == UINT32_MAX) return -1;
-        if (memcmp(s->accounts[idx].pubkey, pk, 32U) == 0) return (int32_t)idx;
-        slot = (slot + 1U) & mask;
-    }
+TRJITT_SIM_API TrjittSimProgramStore *trjitt_sim_program_store_new(void) {
+    TrjittSimProgramStore *st = (TrjittSimProgramStore *)calloc(1, sizeof(*st));
+    if (!st) return NULL;
+    st->refs = 1U;
+    st->keep = 1U;
+    pthread_mutex_init(&st->mu, NULL);
+    pthread_cond_init(&st->built, NULL);
+    return st;
 }
 
-static void sim_prog_free_simd8(SimSnapProg *sp) {
-    uintptr_t st = __atomic_exchange_n(&sp->simd8_state, 0U, __ATOMIC_ACQ_REL);
-    if (st > 1U) trjitt_host_free_simd8((TrjittSimd8Program *)st);
+/* Drop every program that only the store itself still references. Such a program cannot gain a
+ * reference meanwhile: new ones are handed out under the lock. */
+TRJITT_SIM_API uint32_t trjitt_sim_program_store_trim(TrjittSimProgramStore *st) {
+    if (!st) return 0U;
+    TrjittSimProgram *dead = NULL;
+    uint32_t n = 0U;
+    pthread_mutex_lock(&st->mu);
+    for (uint32_t b = 0U; b < SIM_STORE_BUCKETS; b++) {
+        TrjittSimProgram **link = &st->buckets[b];
+        while (*link) {
+            TrjittSimProgram *p = *link;
+            if (__atomic_load_n(&p->refs, __ATOMIC_ACQUIRE) == 1U) {
+                *link   = p->next;
+                p->next = dead;
+                dead    = p;
+                st->count--;
+                n++;
+            } else {
+                link = &p->next;
+            }
+        }
+    }
+    pthread_mutex_unlock(&st->mu);
+    while (dead) {
+        TrjittSimProgram *p = dead;
+        dead = p->next;
+        trjitt_sim_program_release(p);
+    }
+    return n;
+}
+
+TRJITT_SIM_API void trjitt_sim_program_store_free(TrjittSimProgramStore *st) {
+    if (!st || __atomic_sub_fetch(&st->refs, 1U, __ATOMIC_ACQ_REL) != 0U) return;
+    for (uint32_t b = 0U; b < SIM_STORE_BUCKETS; b++) {
+        while (st->buckets[b]) {
+            TrjittSimProgram *p = st->buckets[b];
+            st->buckets[b] = p->next;
+            trjitt_sim_program_release(p);
+        }
+    }
+    pthread_cond_destroy(&st->built);
+    pthread_mutex_destroy(&st->mu);
+    free(st);
+}
+
+TRJITT_SIM_API void trjitt_sim_program_store_stats(TrjittSimProgramStore *st,
+                                                   TrjittSimProgramStoreStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!st) return;
+    pthread_mutex_lock(&st->mu);
+    out->programs = st->count;
+    out->compiles = st->compiles;
+    out->hits     = st->hits;
+    pthread_mutex_unlock(&st->mu);
+}
+
+/* The process-wide store behind `trjitt_sim_snapshot_new`: it shares programs between live
+ * snapshots and keeps none that no snapshot uses. */
+static TrjittSimProgramStore g_sim_default_store = {
+    .refs = 1U, .keep = 0U, .mu = PTHREAD_MUTEX_INITIALIZER, .built = PTHREAD_COND_INITIALIZER
+};
+
+TRJITT_SIM_API int trjitt_sim_program_store_get(TrjittSimProgramStore *st, const uint8_t *elf,
+                                                uint64_t elf_len, uint32_t jit_mode,
+                                                TrjittSimProgram **out) {
+    if (out) *out = NULL;
+    if (!st || !elf || !out || elf_len < 64ULL) return -1;
+
+    uint8_t   digest[32];
+    SimSha256 sha;
+    sim_sha256_init(&sha);
+    sim_sha256_update(&sha, elf, (size_t)elf_len);
+    sim_sha256_final(&sha, digest);
+    TrjittSimProgram **bucket = &st->buckets[digest[0]];
+
+    pthread_mutex_lock(&st->mu);
+    TrjittSimProgram *p = *bucket;
+    while (p && !(p->jit_mode == jit_mode && memcmp(p->elf_sha256, digest, 32U) == 0)) p = p->next;
+    if (p) {
+        /* Compiled already, or being compiled by another thread: that compile serves both. */
+        (void)sim_program_retain(p);
+        while (p->state == 0) pthread_cond_wait(&st->built, &st->mu);
+        int rc = (p->state == 1) ? 0 : p->state;
+        if (rc == 0) st->hits++;
+        pthread_mutex_unlock(&st->mu);
+        if (rc != 0) {
+            trjitt_sim_program_release(p);
+            return rc;
+        }
+        *out = p;
+        return 0;
+    }
+    p = (TrjittSimProgram *)calloc(1, sizeof(*p));
+    if (!p) {
+        pthread_mutex_unlock(&st->mu);
+        return -1;
+    }
+    p->refs     = 2U;           /* the store's and the caller's */
+    p->jit_mode = jit_mode;
+    memcpy(p->elf_sha256, digest, 32U);
+    p->next = *bucket;
+    *bucket = p;
+    st->count++;
+    pthread_mutex_unlock(&st->mu);
+
+    int rc = sim_program_build(p, elf, elf_len);
+
+    pthread_mutex_lock(&st->mu);
+    p->state = (rc == 0) ? 1 : rc;
+    if (rc == 0) {
+        st->compiles++;
+    } else {
+        TrjittSimProgram **link = bucket;
+        while (*link != p) link = &(*link)->next;
+        *link = p->next;
+        st->count--;
+    }
+    pthread_cond_broadcast(&st->built);
+    pthread_mutex_unlock(&st->mu);
+    if (rc != 0) {
+        trjitt_sim_program_release(p);
+        trjitt_sim_program_release(p);
+        return rc;
+    }
+    *out = p;
+    return 0;
 }
 
 /* The program's native 8-lane image, compiling it on first request. NULL when the CPU lacks
  * AVX-512 or the 8-lane compiler does not accept the program. */
-static const TrjittSimd8Program *sim_prog_simd8(const TrjittSimSnapshot *snap, int32_t pidx) {
-    SimSnapProg *sp = (SimSnapProg *)&snap->progs[pidx];
+static const TrjittSimd8Program *sim_prog_simd8(TrjittSimProgram *sp) {
     uintptr_t st = __atomic_load_n(&sp->simd8_state, __ATOMIC_ACQUIRE);
     if (st == 0U) {
         TrjittSimd8Program *p = NULL;
@@ -397,17 +603,181 @@ static const TrjittSimd8Program *sim_prog_simd8(const TrjittSimSnapshot *snap, i
     return (st > 1U) ? (const TrjittSimd8Program *)st : NULL;
 }
 
-static int32_t sim_snap_lookup_prog(const TrjittSimSnapshot *s, const uint8_t pid[32]) {
-    for (uint32_t i = 0U; i < s->prog_count; i++) {
-        if (memcmp(s->progs[i].program_id, pid, 32U) == 0) return (int32_t)i;
+/* ---- account records ---- */
+
+static SimAcctPool *sim_pool_new(void) {
+    SimAcctPool *pool = (SimAcctPool *)calloc(1, sizeof(*pool));
+    if (!pool) return NULL;
+    pool->refs = 1U;
+    pthread_mutex_init(&pool->mu, NULL);
+    return pool;
+}
+
+static void sim_pool_release(SimAcctPool *pool) {
+    if (!pool || __atomic_sub_fetch(&pool->refs, 1U, __ATOMIC_ACQ_REL) != 0U) return;
+    pthread_mutex_destroy(&pool->mu);
+    free(pool->rec_refs);
+    free(pool->recs);
+    free(pool->free_ids);
+    free(pool);
+}
+
+/* Room for `n` more records (under the pool's lock). */
+static int sim_pool_reserve(SimAcctPool *pool, size_t n) {
+    if (n <= (size_t)pool->free_count + (size_t)(pool->cap - pool->used)) return 0;
+    size_t ncap = pool->cap ? (size_t)pool->cap * 2U : 256U;
+    while (ncap - pool->used < n) ncap *= 2U;
+    if (ncap >= UINT32_MAX) return -1;
+    uint32_t *r = (uint32_t *)realloc(pool->rec_refs, ncap * sizeof(*r));
+    if (!r) return -1;
+    pool->rec_refs = r;
+    SimAcctRec **p = (SimAcctRec **)realloc(pool->recs, ncap * sizeof(*p));
+    if (!p) return -1;
+    pool->recs = p;
+    uint32_t *f = (uint32_t *)realloc(pool->free_ids, ncap * sizeof(*f));
+    if (!f) return -1;
+    pool->free_ids = f;
+    pool->cap = (uint32_t)ncap;
+    return 0;
+}
+
+/* Enter `rec` with one reference (under the lock, after `sim_pool_reserve`). */
+static uint32_t sim_pool_enter(SimAcctPool *pool, SimAcctRec *rec) {
+    uint32_t id = pool->free_count ? pool->free_ids[--pool->free_count] : pool->used++;
+    pool->recs[id]     = rec;
+    pool->rec_refs[id] = 1U;
+    return id;
+}
+
+/* Drop one reference (under the lock); returns the record when it was the last. */
+static SimAcctRec *sim_pool_drop(SimAcctPool *pool, uint32_t id) {
+    if (--pool->rec_refs[id] != 0U) return NULL;
+    pool->free_ids[pool->free_count++] = id;
+    return pool->recs[id];
+}
+
+static SimAcctRec *sim_acct_rec_new(const uint8_t pubkey[32], const uint8_t owner[32],
+                                    uint64_t lamports, const uint8_t *data, uint64_t data_len,
+                                    uint8_t executable, uint64_t rent_epoch) {
+    const size_t hdr = (sizeof(SimAcctRec) + 63U) & ~(size_t)63U;
+    size_t padded = ((size_t)data_len + 63U) & ~(size_t)63U;
+    SimAcctRec *r = (SimAcctRec *)sim_alloc_la48(hdr + padded, 0);
+    if (!r) return NULL;
+    memcpy(r->pubkey, pubkey, 32U);
+    memcpy(r->owner,  owner,  32U);
+    r->lamports   = lamports;
+    r->data_len   = data_len;
+    r->rent_epoch = rent_epoch;
+    r->executable = executable ? 1U : 0U;
+    r->data       = data_len ? (uint8_t *)r + hdr : NULL;
+    if (data_len) {
+        memcpy(r->data, data, (size_t)data_len);
+        memset(r->data + data_len, 0, padded - (size_t)data_len);
     }
-    return -1;
+    return r;
+}
+
+static inline const SimAcctRec *sim_snap_acct(const TrjittSimSnapshot *s, uint32_t acct_id) {
+    return s->accounts[acct_id];
+}
+
+/* ---- pubkey and program indexes ---- */
+
+static void sim_pk_index_release(SimPkIndex *ix) {
+    if (ix && __atomic_sub_fetch(&ix->refs, 1U, __ATOMIC_ACQ_REL) == 0U) free(ix);
+}
+
+static int sim_snap_rehash(TrjittSimSnapshot *s, uint32_t new_cap) {
+    SimPkIndex *ix = (SimPkIndex *)malloc(sizeof(SimPkIndex) + (size_t)new_cap * sizeof(uint32_t));
+    if (!ix) return -1;
+    ix->refs = 1U;
+    ix->cap  = new_cap;
+    memset(ix->slots, 0xFF, (size_t)new_cap * sizeof(uint32_t));
+    uint32_t mask = new_cap - 1U;
+    for (uint32_t i = 0U; i < s->acct_count; i++) {
+        uint32_t slot = (uint32_t)sim_hash_pubkey(s->accounts[i]->pubkey) & mask;
+        while (ix->slots[slot] != UINT32_MAX) slot = (slot + 1U) & mask;
+        ix->slots[slot] = i;
+    }
+    sim_pk_index_release(s->pk_index);
+    s->pk_index = ix;
+    return 0;
+}
+
+static int32_t sim_snap_lookup_acct(const TrjittSimSnapshot *s, const uint8_t pk[32]) {
+    if (!s || !s->pk_index) return -1;
+    const SimPkIndex *ix = s->pk_index;
+    uint32_t mask = ix->cap - 1U;
+    uint32_t slot = (uint32_t)sim_hash_pubkey(pk) & mask;
+    for (;;) {
+        uint32_t idx = ix->slots[slot];
+        if (idx == UINT32_MAX) return -1;
+        if (memcmp(s->accounts[idx]->pubkey, pk, 32U) == 0) return (int32_t)idx;
+        slot = (slot + 1U) & mask;
+    }
+}
+
+static int32_t sim_snap_lookup_prog(const TrjittSimSnapshot *s, const uint8_t pid[32]) {
+    if (s->prog_slots_cap == 0U) return -1;
+    uint32_t mask = s->prog_slots_cap - 1U;
+    uint32_t slot = (uint32_t)sim_hash_pubkey(pid) & mask;
+    for (;;) {
+        uint32_t idx = s->prog_slots[slot];
+        if (idx == UINT32_MAX) return -1;
+        if (memcmp(s->progs[idx].program_id, pid, 32U) == 0) return (int32_t)idx;
+        slot = (slot + 1U) & mask;
+    }
+}
+
+/* Append a program-table entry (without its program) and index it. */
+static int32_t sim_snap_push_prog(TrjittSimSnapshot *s, const uint8_t program_id[32]) {
+    if (s->prog_count == s->prog_cap) {
+        uint32_t ncap = s->prog_cap ? s->prog_cap * 2U : 16U;
+        SimSnapProg *np = (SimSnapProg *)realloc(s->progs, (size_t)ncap * sizeof(SimSnapProg));
+        if (!np) return -1;
+        s->progs    = np;
+        s->prog_cap = ncap;
+    }
+    if ((s->prog_count + 1U) * 2U >= s->prog_slots_cap) {
+        uint32_t ncap = s->prog_slots_cap ? s->prog_slots_cap * 2U : 32U;
+        uint32_t *ns = (uint32_t *)malloc((size_t)ncap * sizeof(uint32_t));
+        if (!ns) return -1;
+        memset(ns, 0xFF, (size_t)ncap * sizeof(uint32_t));
+        for (uint32_t i = 0U; i < s->prog_count; i++) {
+            uint32_t slot = (uint32_t)sim_hash_pubkey(s->progs[i].program_id) & (ncap - 1U);
+            while (ns[slot] != UINT32_MAX) slot = (slot + 1U) & (ncap - 1U);
+            ns[slot] = i;
+        }
+        free(s->prog_slots);
+        s->prog_slots     = ns;
+        s->prog_slots_cap = ncap;
+    }
+    uint32_t idx = s->prog_count++;
+    SimSnapProg *e = &s->progs[idx];
+    memcpy(e->program_id, program_id, 32U);
+    trjitt_sim_base58_encode32(program_id, e->program_id_b58);
+    e->p = NULL;
+    uint32_t mask = s->prog_slots_cap - 1U;
+    uint32_t slot = (uint32_t)sim_hash_pubkey(program_id) & mask;
+    while (s->prog_slots[slot] != UINT32_MAX) slot = (slot + 1U) & mask;
+    s->prog_slots[slot] = idx;
+    return (int32_t)idx;
 }
 
 TRJITT_SIM_API TrjittSimSnapshot *trjitt_sim_snapshot_new(uint64_t slot,
                                                           uint64_t last_valid_block_height) {
+    return trjitt_sim_snapshot_new_in_store(&g_sim_default_store, slot, last_valid_block_height);
+}
+
+TRJITT_SIM_API TrjittSimSnapshot *trjitt_sim_snapshot_new_in_store(TrjittSimProgramStore *store,
+                                                                   uint64_t slot,
+                                                                   uint64_t last_valid_block_height) {
+    if (!store) return NULL;
     TrjittSimSnapshot *s = (TrjittSimSnapshot *)calloc(1, sizeof(TrjittSimSnapshot));
     if (!s) return NULL;
+    __atomic_fetch_add(&store->refs, 1U, __ATOMIC_RELAXED);
+    s->store = store;
+    s->pool  = sim_pool_new();
     s->slot = slot;
     s->last_valid_block_height = last_valid_block_height;
 
@@ -435,8 +805,8 @@ TRJITT_SIM_API TrjittSimSnapshot *trjitt_sim_snapshot_new(uint64_t slot,
     memcpy(s->blockhashes[0], default_bh, 32U);
     s->bh_count = 1U;
 
-    if (sim_snap_rehash(s, 256U) != 0) {
-        free(s);
+    if (!s->pool || !s->store || sim_snap_rehash(s, 256U) != 0) {
+        trjitt_sim_snapshot_free(s);
         return NULL;
     }
 
@@ -452,22 +822,34 @@ TRJITT_SIM_API TrjittSimSnapshot *trjitt_sim_snapshot_new(uint64_t slot,
 
 TRJITT_SIM_API void trjitt_sim_snapshot_free(TrjittSimSnapshot *s) {
     if (!s) return;
-    for (uint32_t i = 0U; i < s->acct_count; i++) {
-        sim_free_la48(s->accounts[i].data);
+    if (s->pool) {
+        /* Unlink under the lock, free outside it. The dropped ids collect at the front of this
+         * snapshot's own pointer table, which nobody else reads. */
+        uint32_t n_dead = 0U;
+        pthread_mutex_lock(&s->pool->mu);
+        for (uint32_t i = 0U; i < s->acct_count; i++) {
+            SimAcctRec *dead = sim_pool_drop(s->pool, s->acct_rec_ids[i]);
+            if (dead) s->accounts[n_dead++] = dead;
+        }
+        pthread_mutex_unlock(&s->pool->mu);
+        for (uint32_t i = 0U; i < n_dead; i++) sim_free_la48(s->accounts[i]);
+        sim_pool_release(s->pool);
     }
     free(s->accounts);
-    free(s->pk_hash_slots);
-    for (uint32_t i = 0U; i < s->prog_count; i++) {
-        lean_svm_jit_free_program(s->progs[i].jit_prog);
-        trjitt_simd_free(s->progs[i].simd_prog);
-        sim_prog_free_simd8(&s->progs[i]);
-        free(s->progs[i].elf);
-    }
+    free(s->acct_rec_ids);
+    sim_pk_index_release(s->pk_index);
+    for (uint32_t i = 0U; i < s->prog_count; i++) trjitt_sim_program_release(s->progs[i].p);
     free(s->progs);
+    free(s->prog_slots);
     for (uint32_t i = 0U; i < s->alt_count; i++) {
-        free(s->alts[i].addresses);
+        SimAltTable *t = s->alts[i].t;
+        if (t && __atomic_sub_fetch(&t->refs, 1U, __ATOMIC_ACQ_REL) == 0U) free(t);
     }
     free(s->alts);
+    if (s->store) {
+        if (!s->store->keep && s->prog_count) (void)trjitt_sim_program_store_trim(s->store);
+        trjitt_sim_program_store_free(s->store);
+    }
     free(s);
 }
 
@@ -504,6 +886,54 @@ TRJITT_SIM_API int trjitt_sim_snapshot_add_blockhash(TrjittSimSnapshot *s, const
     return 0;
 }
 
+/* Put `rec` (owned by the call) into the table, replacing the entry with its pubkey if there is
+ * one. Called with the pool locked and room for one record reserved. Returns -1 when the table
+ * or index cannot grow; `rec` is then not consumed. `*out_dead` receives a record to free. */
+static int sim_snap_put_rec(TrjittSimSnapshot *s, SimAcctRec *rec, SimAcctRec **out_dead) {
+    *out_dead = NULL;
+    int32_t existing = sim_snap_lookup_acct(s, rec->pubkey);
+    if (existing >= 0) {
+        s->acct_closed += (rec->lamports == 0ULL) ? 1U : 0U;
+        s->acct_closed -= (s->accounts[existing]->lamports == 0ULL) ? 1U : 0U;
+        *out_dead = sim_pool_drop(s->pool, s->acct_rec_ids[existing]);
+        s->acct_rec_ids[existing] = sim_pool_enter(s->pool, rec);
+        s->accounts[existing]     = rec;
+        return 0;
+    }
+    if (s->acct_count == s->acct_cap) {
+        uint32_t ncap = s->acct_cap ? s->acct_cap + (s->acct_cap >> 1) + 16U : 128U;
+        SimAcctRec **na = (SimAcctRec **)realloc(s->accounts, (size_t)ncap * sizeof(*na));
+        if (!na) return -1;
+        s->accounts = na;
+        uint32_t *ni = (uint32_t *)realloc(s->acct_rec_ids, (size_t)ncap * sizeof(*ni));
+        if (!ni) return -1;
+        s->acct_rec_ids = ni;
+        s->acct_cap     = ncap;
+    }
+    if ((s->acct_count + 1U) * 2U >= s->pk_index->cap) {
+        if (sim_snap_rehash(s, s->pk_index->cap * 2U) != 0) return -1;
+    } else if (__atomic_load_n(&s->pk_index->refs, __ATOMIC_ACQUIRE) != 1U) {
+        /* The index is another snapshot's too: take a copy before the first new pubkey. */
+        size_t bytes = sizeof(SimPkIndex) + (size_t)s->pk_index->cap * sizeof(uint32_t);
+        SimPkIndex *own = (SimPkIndex *)malloc(bytes);
+        if (!own) return -1;
+        own->refs = 1U;
+        own->cap  = s->pk_index->cap;
+        memcpy(own->slots, s->pk_index->slots, (size_t)own->cap * sizeof(uint32_t));
+        sim_pk_index_release(s->pk_index);
+        s->pk_index = own;
+    }
+    uint32_t idx = s->acct_count++;
+    s->accounts[idx]     = rec;
+    s->acct_rec_ids[idx] = sim_pool_enter(s->pool, rec);
+    s->acct_closed      += (rec->lamports == 0ULL) ? 1U : 0U;
+    uint32_t mask = s->pk_index->cap - 1U;
+    uint32_t slot = (uint32_t)sim_hash_pubkey(rec->pubkey) & mask;
+    while (s->pk_index->slots[slot] != UINT32_MAX) slot = (slot + 1U) & mask;
+    s->pk_index->slots[slot] = idx;
+    return 0;
+}
+
 TRJITT_SIM_API int trjitt_sim_snapshot_add_account(TrjittSimSnapshot *s,
                                                    const uint8_t pubkey[32],
                                                    const uint8_t owner[32],
@@ -514,59 +944,48 @@ TRJITT_SIM_API int trjitt_sim_snapshot_add_account(TrjittSimSnapshot *s,
                                                    uint64_t rent_epoch) {
     if (!s || !pubkey || !owner || s->sealed || data_len > TRJITT_SIM_MAX_ACCOUNT_BYTES) return -1;
     if (data_len > 0ULL && data == NULL) return -1;
+    SimAcctRec *rec = sim_acct_rec_new(pubkey, owner, lamports, data, data_len, executable, rent_epoch);
+    if (!rec) return -1;
+    SimAcctRec *dead = NULL;
+    pthread_mutex_lock(&s->pool->mu);
+    int rc = sim_pool_reserve(s->pool, 1U);
+    if (rc == 0) rc = sim_snap_put_rec(s, rec, &dead);
+    pthread_mutex_unlock(&s->pool->mu);
+    if (rc != 0) dead = rec;
+    if (dead) sim_free_la48(dead);
+    return rc;
+}
 
-    uint8_t *aligned_data = NULL;
-    if (data_len > 0ULL) {
-        size_t padded = ((size_t)data_len + 63U) & ~(size_t)63U;
-        aligned_data = (uint8_t *)sim_alloc_la48(padded, 0);
-        if (!aligned_data) return -1;
-        memcpy(aligned_data, data, (size_t)data_len);
-        memset(aligned_data + data_len, 0, padded - (size_t)data_len);
-    }
+TRJITT_SIM_API int trjitt_sim_snapshot_add_program_ref(TrjittSimSnapshot *s,
+                                                       const uint8_t program_id[32],
+                                                       TrjittSimProgram *prog) {
+    if (!s || !program_id || !prog || s->sealed) return -1;
 
-    int32_t existing = sim_snap_lookup_acct(s, pubkey);
-    if (existing >= 0) {
-        SimSnapAcct *a = &s->accounts[existing];
-        sim_free_la48(a->data);
-        memcpy(a->owner, owner, 32U);
-        a->lamports   = lamports;
-        a->data_len   = data_len;
-        a->rent_epoch = rent_epoch;
-        a->executable = executable ? 1U : 0U;
-        a->data       = aligned_data;
-        a->prog_idx   = executable ? sim_snap_lookup_prog(s, pubkey) : -1;
-        return 0;
-    }
-
-    if (s->acct_count == s->acct_cap) {
-        uint32_t ncap = (s->acct_cap == 0U) ? 128U : (s->acct_cap * 2U);
-        SimSnapAcct *na = (SimSnapAcct *)realloc(s->accounts, (size_t)ncap * sizeof(SimSnapAcct));
-        if (!na) { sim_free_la48(aligned_data); return -1; }
-        s->accounts = na;
-        s->acct_cap = ncap;
-    }
-    if ((s->acct_count + 1U) * 2U >= s->pk_hash_cap) {
-        if (sim_snap_rehash(s, s->pk_hash_cap * 2U) != 0) {
-            sim_free_la48(aligned_data);
+    /* The program's account must exist and be executable. */
+    int32_t aidx = sim_snap_lookup_acct(s, program_id);
+    if (aidx < 0) {
+        uint8_t bpf_loader[32];
+        memset(bpf_loader, 0x02, 32U);
+        if (trjitt_sim_snapshot_add_account(s, program_id, bpf_loader,
+                                            1141440ULL, NULL, 0ULL, 1U, UINT64_MAX) != 0) {
             return -1;
         }
+    } else {
+        const SimAcctRec *a = sim_snap_acct(s, (uint32_t)aidx);
+        if (!a->executable || a->lamports == 0ULL) {
+            if (trjitt_sim_snapshot_add_account(s, program_id, a->owner,
+                                                a->lamports ? a->lamports : 1ULL, a->data, a->data_len,
+                                                1U, a->rent_epoch) != 0) {
+                return -1;
+            }
+        }
     }
-
-    uint32_t idx = s->acct_count++;
-    SimSnapAcct *a = &s->accounts[idx];
-    memcpy(a->pubkey, pubkey, 32U);
-    memcpy(a->owner,  owner,  32U);
-    a->lamports   = lamports;
-    a->data_len   = data_len;
-    a->rent_epoch = rent_epoch;
-    a->executable = executable ? 1U : 0U;
-    a->data       = aligned_data;
-    a->prog_idx   = executable ? sim_snap_lookup_prog(s, pubkey) : -1;
-
-    uint32_t mask = s->pk_hash_cap - 1U;
-    uint32_t slot = (uint32_t)sim_hash_pubkey(pubkey) & mask;
-    while (s->pk_hash_slots[slot] != UINT32_MAX) slot = (slot + 1U) & mask;
-    s->pk_hash_slots[slot] = idx;
+    int32_t pidx = sim_snap_lookup_prog(s, program_id);
+    if (pidx < 0) pidx = sim_snap_push_prog(s, program_id);
+    if (pidx < 0) return -1;
+    (void)sim_program_retain(prog);
+    trjitt_sim_program_release(s->progs[pidx].p);
+    s->progs[pidx].p = prog;
     return 0;
 }
 
@@ -576,71 +995,12 @@ TRJITT_SIM_API int trjitt_sim_snapshot_add_program(TrjittSimSnapshot *s,
                                                    uint64_t elf_len,
                                                    uint32_t jit_mode) {
     if (!s || !program_id || !elf || elf_len < 64ULL || s->sealed) return -1;
-
-    LeanSvmCompiledProgram *jit_p = NULL;
-    if (lean_svm_jit_compile_program_with_mode(elf, elf_len, jit_mode, &jit_p) != 0 || !jit_p) {
-        return -2;
-    }
-    TrjittSimdProgram *simd_p = NULL;
-    if (trjitt_simd_compile_elf(elf, elf_len, NULL, &simd_p) != 0 || !simd_p) {
-        lean_svm_jit_free_program(jit_p);
-        return -3;
-    }
-    uint8_t *elf_copy = (uint8_t *)malloc((size_t)elf_len);
-    if (!elf_copy) {
-        trjitt_simd_free(simd_p);
-        lean_svm_jit_free_program(jit_p);
-        return -1;
-    }
-    memcpy(elf_copy, elf, (size_t)elf_len);
-
-    int32_t pidx = sim_snap_lookup_prog(s, program_id);
-    if (pidx >= 0) {
-        lean_svm_jit_free_program(s->progs[pidx].jit_prog);
-        trjitt_simd_free(s->progs[pidx].simd_prog);
-        sim_prog_free_simd8(&s->progs[pidx]);
-        free(s->progs[pidx].elf);
-    } else {
-        if (s->prog_count == s->prog_cap) {
-            uint32_t ncap = (s->prog_cap == 0U) ? 16U : (s->prog_cap * 2U);
-            SimSnapProg *np = (SimSnapProg *)realloc(s->progs, (size_t)ncap * sizeof(SimSnapProg));
-            if (!np) {
-                trjitt_simd_free(simd_p);
-                free(elf_copy);
-                lean_svm_jit_free_program(jit_p);
-                return -1;
-            }
-            s->progs    = np;
-            s->prog_cap = ncap;
-        }
-        pidx = (int32_t)(s->prog_count++);
-        memcpy(s->progs[pidx].program_id, program_id, 32U);
-        trjitt_sim_base58_encode32(program_id, s->progs[pidx].program_id_b58);
-    }
-    s->progs[pidx].jit_prog  = jit_p;
-    s->progs[pidx].simd_prog = simd_p;
-    s->progs[pidx].simd8_state = 0U;
-    s->progs[pidx].elf         = elf_copy;
-    s->progs[pidx].elf_len     = elf_len;
-    s->progs[pidx].sbpf_ver  = trjitt_simd_program_version(simd_p);
-    s->progs[pidx].stack_win   = SIM_STACK_WIN_START;
-    s->progs[pidx].heap_writes = 0U;
-
-    /* Ensure an executable account record exists in the snapshot */
-    int32_t aidx = sim_snap_lookup_acct(s, program_id);
-    if (aidx >= 0) {
-        s->accounts[aidx].executable = 1U;
-        s->accounts[aidx].prog_idx   = pidx;
-        if (s->accounts[aidx].lamports == 0ULL) s->accounts[aidx].lamports = 1ULL;
-    } else {
-        uint8_t bpf_loader[32];
-        memset(bpf_loader, 0x02, 32U);
-        if (trjitt_sim_snapshot_add_account(s, program_id, bpf_loader,
-                                            1141440ULL, NULL, 0ULL, 1U, UINT64_MAX) != 0) {
-            return -1;
-        }
-    }
-    return 0;
+    TrjittSimProgram *prog = NULL;
+    int rc = trjitt_sim_program_store_get(s->store, elf, elf_len, jit_mode, &prog);
+    if (rc != 0) return rc;
+    rc = trjitt_sim_snapshot_add_program_ref(s, program_id, prog);
+    trjitt_sim_program_release(prog);
+    return rc;
 }
 
 TRJITT_SIM_API int trjitt_sim_snapshot_add_alt(TrjittSimSnapshot *s,
@@ -648,33 +1008,168 @@ TRJITT_SIM_API int trjitt_sim_snapshot_add_alt(TrjittSimSnapshot *s,
                                                const uint8_t (*addresses)[32],
                                                uint32_t addr_count) {
     if (!s || !table_key || s->sealed || (addr_count > 0U && !addresses)) return -1;
+    SimAltTable *t = (SimAltTable *)malloc(sizeof(SimAltTable) + (size_t)addr_count * 32U);
+    if (!t) return -1;
+    t->refs       = 1U;
+    t->addr_count = addr_count;
+    if (addr_count > 0U) memcpy(t->addresses, addresses, (size_t)addr_count * 32U);
+
+    for (uint32_t i = 0U; i < s->alt_count; i++) {
+        if (memcmp(s->alts[i].table_key, table_key, 32U) != 0) continue;
+        SimAltTable *old = s->alts[i].t;
+        s->alts[i].t = t;
+        if (__atomic_sub_fetch(&old->refs, 1U, __ATOMIC_ACQ_REL) == 0U) free(old);
+        return 0;
+    }
     if (s->alt_count == s->alt_cap) {
         uint32_t ncap = (s->alt_cap == 0U) ? 8U : (s->alt_cap * 2U);
         SimSnapAlt *na = (SimSnapAlt *)realloc(s->alts, (size_t)ncap * sizeof(SimSnapAlt));
-        if (!na) return -1;
+        if (!na) { free(t); return -1; }
         s->alts    = na;
         s->alt_cap = ncap;
     }
-    uint8_t (*copy)[32] = NULL;
-    if (addr_count > 0U) {
-        copy = (uint8_t (*)[32])malloc((size_t)addr_count * 32U);
-        if (!copy) return -1;
-        memcpy(copy, addresses, (size_t)addr_count * 32U);
-    }
     SimSnapAlt *alt = &s->alts[s->alt_count++];
     memcpy(alt->table_key, table_key, 32U);
-    alt->addr_count = addr_count;
-    alt->addresses  = copy;
+    alt->t = t;
     return 0;
+}
+
+TRJITT_SIM_API int trjitt_sim_snapshot_set_last_valid_block_height(TrjittSimSnapshot *s,
+                                                                   uint64_t height) {
+    if (!s || s->sealed) return -1;
+    s->last_valid_block_height = height;
+    return 0;
+}
+
+/* A closed account keeps its table entry until this many have piled up and they are at least a
+ * quarter of the table; the next derived snapshot then rebuilds the table without them. */
+#define SIM_COMPACT_MIN_CLOSED 4096U
+
+TRJITT_SIM_API TrjittSimSnapshot *trjitt_sim_snapshot_derive_delta(
+    const TrjittSimSnapshot *parent, const TrjittSimAccountUpdate *changed, size_t count) {
+    if (!parent || !parent->sealed || (count > 0U && !changed) || count > (UINT32_MAX >> 2)) return NULL;
+    for (size_t i = 0U; i < count; i++) {
+        if (!changed[i].pubkey || (changed[i].lamports != 0ULL &&
+            (!changed[i].owner || changed[i].data_len > TRJITT_SIM_MAX_ACCOUNT_BYTES ||
+             (changed[i].data_len > 0ULL && !changed[i].data)))) {
+            return NULL;
+        }
+    }
+
+    TrjittSimSnapshot *s = (TrjittSimSnapshot *)malloc(sizeof(*s));
+    if (!s) return NULL;
+    *s = *parent;       /* slot, sysvars, blockhashes, counts */
+    s->sealed       = 0;
+    s->pool         = NULL;
+    s->accounts     = NULL;
+    s->acct_rec_ids = NULL;
+    s->acct_count   = 0U;
+    s->pk_index     = NULL;
+    s->progs        = NULL;
+    s->prog_slots   = NULL;
+    s->prog_count   = 0U;
+    s->prog_cap     = 0U;
+    s->alts         = NULL;
+    s->alt_count    = 0U;
+    s->alt_cap      = 0U;
+    __atomic_fetch_add(&s->store->refs, 1U, __ATOMIC_RELAXED);
+
+    /* Programs and lookup tables: one reference each. */
+    if (parent->prog_count) {
+        s->progs      = (SimSnapProg *)malloc((size_t)parent->prog_count * sizeof(SimSnapProg));
+        s->prog_slots = (uint32_t *)malloc((size_t)parent->prog_slots_cap * sizeof(uint32_t));
+        if (!s->progs || !s->prog_slots) goto fail;
+        memcpy(s->progs, parent->progs, (size_t)parent->prog_count * sizeof(SimSnapProg));
+        memcpy(s->prog_slots, parent->prog_slots, (size_t)parent->prog_slots_cap * sizeof(uint32_t));
+        s->prog_count = s->prog_cap = parent->prog_count;
+        for (uint32_t i = 0U; i < s->prog_count; i++) (void)sim_program_retain(s->progs[i].p);
+    }
+    if (parent->alt_count) {
+        s->alts = (SimSnapAlt *)malloc((size_t)parent->alt_count * sizeof(SimSnapAlt));
+        if (!s->alts) goto fail;
+        memcpy(s->alts, parent->alts, (size_t)parent->alt_count * sizeof(SimSnapAlt));
+        s->alt_count = s->alt_cap = parent->alt_count;
+        for (uint32_t i = 0U; i < s->alt_count; i++) {
+            __atomic_fetch_add(&s->alts[i].t->refs, 1U, __ATOMIC_RELAXED);
+        }
+    }
+
+    /* The account table: the parent's pointers, with one more reference on each record. */
+    size_t want = (size_t)parent->acct_count + count + 16U;
+    if (want >= UINT32_MAX) goto fail;
+    s->acct_cap     = (uint32_t)want;
+    s->accounts     = (SimAcctRec **)malloc(want * sizeof(SimAcctRec *));
+    s->acct_rec_ids = (uint32_t *)malloc(want * sizeof(uint32_t));
+    if (!s->accounts || !s->acct_rec_ids) goto fail;
+
+    const int compact = parent->acct_closed >= SIM_COMPACT_MIN_CLOSED &&
+                        parent->acct_closed >= parent->acct_count / 4U;
+    if (!compact) {
+        memcpy(s->accounts, parent->accounts, (size_t)parent->acct_count * sizeof(SimAcctRec *));
+        memcpy(s->acct_rec_ids, parent->acct_rec_ids, (size_t)parent->acct_count * sizeof(uint32_t));
+        s->acct_count = parent->acct_count;
+        __atomic_fetch_add(&parent->pk_index->refs, 1U, __ATOMIC_RELAXED);
+        s->pk_index = parent->pk_index;
+    } else {
+        for (uint32_t i = 0U; i < parent->acct_count; i++) {
+            if (parent->accounts[i]->lamports == 0ULL) continue;
+            s->accounts[s->acct_count]     = parent->accounts[i];
+            s->acct_rec_ids[s->acct_count] = parent->acct_rec_ids[i];
+            s->acct_count++;
+        }
+        s->acct_closed = 0U;
+        uint32_t cap = 256U;
+        while (cap <= (s->acct_count + 1U) * 2U) cap *= 2U;
+        if (sim_snap_rehash(s, cap) != 0) { s->acct_count = 0U; goto fail; }
+    }
+    s->pool = parent->pool;
+    __atomic_fetch_add(&s->pool->refs, 1U, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&s->pool->mu);
+    {
+        uint32_t *rr = s->pool->rec_refs;
+        for (uint32_t i = 0U; i < s->acct_count; i++) rr[s->acct_rec_ids[i]]++;
+    }
+    pthread_mutex_unlock(&s->pool->mu);
+
+    /* The changed accounts. Copying their bytes happens outside the pool's lock. */
+    if (count > 0U) {
+        SimAcctRec **recs = (SimAcctRec **)calloc(count, sizeof(SimAcctRec *));
+        int rc = recs ? 0 : -1;
+        for (size_t i = 0U; i < count && rc == 0; i++) {
+            const TrjittSimAccountUpdate *u = &changed[i];
+            /* Zero lamports is how a closed account arrives: it owns nothing and holds nothing. */
+            recs[i] = (u->lamports == 0ULL)
+                ? sim_acct_rec_new(u->pubkey, SIM_SYSTEM_PROGRAM_ID, 0ULL, NULL, 0ULL, 0U, UINT64_MAX)
+                : sim_acct_rec_new(u->pubkey, u->owner, u->lamports, u->data, u->data_len,
+                                   u->executable, u->rent_epoch);
+            if (!recs[i]) rc = -1;
+        }
+        size_t placed = 0U;
+        if (rc == 0) {
+            pthread_mutex_lock(&s->pool->mu);
+            rc = sim_pool_reserve(s->pool, count);
+            for (; placed < count && rc == 0; placed++) {
+                SimAcctRec *dead = NULL;
+                rc = sim_snap_put_rec(s, recs[placed], &dead);
+                if (rc != 0) break;
+                recs[placed] = dead;    /* a key listed twice: the later update wins */
+            }
+            pthread_mutex_unlock(&s->pool->mu);
+        }
+        for (size_t i = 0U; recs && i < count; i++) if (recs[i]) sim_free_la48(recs[i]);
+        free(recs);
+        if (rc != 0) goto fail;
+    }
+    return s;
+
+fail:
+    if (!s->pool) s->acct_count = 0U;   /* no references were taken */
+    trjitt_sim_snapshot_free(s);
+    return NULL;
 }
 
 TRJITT_SIM_API int trjitt_sim_snapshot_seal(TrjittSimSnapshot *s) {
     if (!s) return -1;
-    for (uint32_t i = 0U; i < s->acct_count; i++) {
-        if (s->accounts[i].executable) {
-            s->accounts[i].prog_idx = sim_snap_lookup_prog(s, s->accounts[i].pubkey);
-        }
-    }
     s->sealed = 1;
     return 0;
 }
@@ -693,7 +1188,7 @@ TRJITT_SIM_API int trjitt_sim_snapshot_get_account(const TrjittSimSnapshot *s,
     if (!s || !pubkey || !out_view) return -1;
     int32_t idx = sim_snap_lookup_acct(s, pubkey);
     if (idx < 0) return -1;
-    const SimSnapAcct *a = &s->accounts[idx];
+    const SimAcctRec *a = s->accounts[idx];
     memcpy(out_view->pubkey, a->pubkey, 32U);
     memcpy(out_view->owner,  a->owner,  32U);
     out_view->lamports   = a->lamports;
@@ -1144,6 +1639,8 @@ typedef struct SimIxAcctSlot {
     uint64_t parent_len_va; /* Guest vaddr in parent frame where resized length is written back */
     uint8_t  pubkey[32];
     uint8_t  staged;        /* payload lives in the frame image (else mapped copy-on-write) */
+    uint8_t  pad_open;      /* staged: the growth window behind the data may be stored to */
+    const SimAcctRec *clean_rec; /* staged: the image equals this snapshot record, as last compared */
     uint8_t  data_changed;  /* this frame, or a callee, changed the account's data or length */
     /* Serialized pieces of this account inside the frame image: */
     uint8_t *abi_hdr;       /* 88 B header, or the 8 B duplicate marker when `is_dup` */
@@ -1151,16 +1648,25 @@ typedef struct SimIxAcctSlot {
     uint8_t *rent_buf;      /* 8 B rent epoch */
 } SimIxAcctSlot;
 
+#define SIM_STREAK_MIN 3U
+
 typedef struct SimCallFrame {
     uint32_t        depth;           /* 1 .. 9 */
     uint32_t        outer_ix_index;
-    int32_t         prog_idx;        /* Index in `snap->progs`, or -1 builtin */
+    TrjittSimProgram *prog;          /* NULL for a builtin (or a program the snapshot lacks) */
+    const SimSnapProg *prog_entry;   /* its table entry (id in base58) */
     uint8_t         program_id[32];
     uint32_t        n_accts;
     SimIxAcctSlot   accts[TRJITT_SIM_MAX_IX_ACCOUNTS];
     uint8_t        *trailer_buf;     /* inside `image` */
-    uint32_t        image_len;       /* bytes of `image` this frame's layout uses */
-    uint32_t        image_dirty_len; /* bytes of `image` that may be non-zero from an earlier run */
+    uint32_t        image_len;       /* bytes of `image` this frame's layout uses; the rest are zero */
+    uint32_t        small_mem;       /* memory syscalls the native leaf would have served */
+    uint32_t        n_mapped;        /* accounts mapped rather than staged */
+    uint32_t        n_closed_pads;   /* growth windows closed at entry */
+    uint32_t        mapped_max;      /* data length of the longest mapped account */
+    uint32_t        mapped_bytes;    /* data bytes of the mapped accounts, saturating */
+    uint8_t         streak;          /* runs in a row of the same program with as many accounts */
+    uint8_t         clean_known;     /* the last run ended well: `clean_rec` of its slots holds */
     uint64_t        trailer_va;
     uint64_t        trailer_len;
     uint64_t        ix_data_va;
@@ -1173,11 +1679,27 @@ typedef struct SimCallFrame {
     uint8_t         signers_pda[16][32];
     TrjittExtRegion ext_regs[SIM_MAX_EXT_REGS];
     uint32_t        ext_reg_count;
-    TrjittNativeCtx native_ctx;
+    uint64_t        flat_len;        /* leading input bytes contiguous in `image` */
+    TrjittHostCtx   host;            /* `host.host_data` is the worker */
     uint8_t         image[SIM_IMAGE_BYTES]     __attribute__((aligned(64)));
     uint8_t         stack_mem[SIM_STACK_BYTES] __attribute__((aligned(64)));
     uint8_t         heap_mem[SIM_HEAP_BYTES]   __attribute__((aligned(64)));
 } SimCallFrame;
+
+/* A transaction after validation: the one form every gear executes. Nothing downstream reads a
+ * length, an index or a ComputeBudget field from the message without it having been checked
+ * here (`sim_parse_tx`). */
+typedef struct SimParsedTx {
+    uint32_t n_accts;                       /* static accounts, then lookup-table accounts */
+    uint32_t n_sigs;
+    uint32_t heap_bytes;                    /* 32..256 KiB in 1 KiB steps */
+    uint32_t cu_limit;                      /* at most 1,400,000 */
+    uint64_t cu_price_micro;
+    uint8_t  keys[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
+    uint32_t snap_ids[TRJITT_SIM_MAX_TX_ACCOUNTS]; /* snapshot account, or SIM_COW_NONE */
+    uint8_t  sig[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint8_t  wr[TRJITT_SIM_MAX_TX_ACCOUNTS];
+} SimParsedTx;
 
 struct TrjittSimWorker {
     const TrjittSimSnapshot *snap;
@@ -1198,6 +1720,7 @@ struct TrjittSimWorker {
     uint32_t        dirty_acct_count;
     uint32_t        dyn_acct_next;
     uint32_t        overlay_full;   /* set when a table or the line arena ran out this epoch */
+    uint32_t        engine_fail;    /* set when native code could not be run at all this epoch */
 
     /* LIFO Undo Log for atomic intra-tx & failed-bundle-tx rollback */
     SimUndoEntry   *undo_log;
@@ -1211,18 +1734,16 @@ struct TrjittSimWorker {
     uint32_t        tx_heap_size;
     int64_t         tx_cu_remaining;
     uint64_t        tx_cu_limit;
-    uint32_t        tx_total_growth;
+    int64_t         tx_resize_delta; /* net change of all account lengths so far in this tx */
     uint32_t        pending_ix_err;
     uint32_t        pending_custom_code;
+    int             commit_rc;       /* the last committed frame's `sim_commit_frame_changes` */
     uint32_t        stack_win_miss;  /* a host-side write landed past the frame's stack store window */
     uint32_t        heap_win_miss;   /* a host-side write landed on a heap the frame holds read-only */
 
     /* Resolved transaction accounts for the currently executing tx */
-    uint32_t        tx_acct_count;
-    uint8_t         tx_acct_keys[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
     uint32_t        tx_acct_ids[TRJITT_SIM_MAX_TX_ACCOUNTS];
-    uint8_t         tx_acct_sig[TRJITT_SIM_MAX_TX_ACCOUNTS];
-    uint8_t         tx_acct_wr[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    SimParsedTx     parsed;          /* for transactions that arrive one at a time */
 
     /* Observables collector pointers (bound to active `TrjittSimResult`) */
     TrjittSimResult *active_res;
@@ -1275,6 +1796,8 @@ TRJITT_SIM_API uint64_t trjitt_sim_worker_pda_memo_hits(const TrjittSimWorker *w
 TRJITT_SIM_API int trjitt_sim_worker_bind_snapshot(TrjittSimWorker *w,
                                                    const TrjittSimSnapshot *snap) {
     if (!w || !snap || !snap->sealed) return -1;
+    /* A record of the old snapshot may be freed and its address used again. */
+    for (uint32_t d = 0U; d < TRJITT_SIM_MAX_CPI_DEPTH; d++) w->frames[d].clean_known = 0U;
     w->snap = snap;
     trjitt_sim_worker_reset(w);
     return 0;
@@ -1292,6 +1815,7 @@ TRJITT_SIM_API void trjitt_sim_worker_reset(TrjittSimWorker *w) {
     w->dirty_acct_count = 0U;
     w->dyn_acct_next    = 0U;
     w->overlay_full     = 0U;
+    w->engine_fail      = 0U;
     w->undo_count       = 0U;
 }
 
@@ -1352,7 +1876,10 @@ static void sim_undo_push(TrjittSimWorker *w, const SimUndoEntry *e) {
     if (w->undo_count == w->undo_cap) {
         uint32_t ncap = w->undo_cap * 2U;
         SimUndoEntry *nl = (SimUndoEntry *)realloc(w->undo_log, (size_t)ncap * sizeof(SimUndoEntry));
-        if (!nl) return;
+        if (!nl) {
+            w->overlay_full = 1U;   /* an unlogged change: the transaction cannot be kept */
+            return;
+        }
         w->undo_log = nl;
         w->undo_cap = ncap;
     }
@@ -1450,11 +1977,11 @@ static void sim_undo_rollback(TrjittSimWorker *w, SimUndoMark m) {
 }
 
 /* Resolve `pubkey` to an `acct_key_id`:
- *   - `0 .. snap->acct_count - 1` if present in `snap`, or
- *   - `0x80000000U | dyn_id` for freshly referenced zero-lamport accounts in the tx. */
-static uint32_t sim_resolve_acct_id(TrjittSimWorker *w, const uint8_t pk[32]) {
-    int32_t sidx = sim_snap_lookup_acct(w->snap, pk);
-    if (sidx >= 0) return (uint32_t)sidx;
+ *   - `0 .. snap->acct_count - 1` if present in `snap` (`snap_id`, looked up by the parser), or
+ *   - `0x80000000U | dyn_id` for freshly referenced zero-lamport accounts in the tx, or
+ *   - `SIM_COW_NONE`, with `overlay_full` set, when the overlay has no entry left. */
+static uint32_t sim_resolve_acct_id(TrjittSimWorker *w, const uint8_t pk[32], uint32_t snap_id) {
+    if (snap_id != SIM_COW_NONE) return snap_id;
 
     /* Accounts created earlier in this epoch are found by their dynamic id. */
     uint32_t mask = SIM_META_HASH_CAP - 1U;
@@ -1520,7 +2047,7 @@ static void sim_read_acct_meta(const TrjittSimWorker *w,
         }
         slot = (slot + 1U) & mask;
     }
-    const SimSnapAcct *a = &w->snap->accounts[acct_id];
+    const SimAcctRec *a = sim_snap_acct(w->snap, acct_id);
     if (out_pk)         memcpy(out_pk, a->pubkey, 32U);
     if (out_owner)      memcpy(out_owner, a->owner, 32U);
     if (out_lamports)   *out_lamports   = a->lamports;
@@ -1559,7 +2086,7 @@ static SimMetaEntry *sim_ensure_acct_meta_mut(TrjittSimWorker *w, uint32_t acct_
     sim_undo_push(w, &ue);
 
     SimMetaEntry *m = &w->meta_hash[slot];
-    const SimSnapAcct *a = &w->snap->accounts[acct_id];
+    const SimAcctRec *a = sim_snap_acct(w->snap, acct_id);
     m->epoch       = w->sim_epoch;
     m->acct_key_id = acct_id;
     memcpy(m->pubkey, a->pubkey, 32U);
@@ -1622,7 +2149,7 @@ static uint8_t *sim_cow_materialize_line(TrjittSimWorker *w,
 
     /* Copy initial `64 B` from immutable snapshot (or zero-fill beyond `orig_len`) */
     if ((acct_id & 0x80000000U) == 0U) {
-        const SimSnapAcct *sa = &w->snap->accounts[acct_id];
+        const SimAcctRec *sa = sim_snap_acct(w->snap, acct_id);
         uint64_t byte_off = (uint64_t)line_idx * 64ULL;
         if (byte_off < sa->data_len) {
             uint64_t avail = sa->data_len - byte_off;
@@ -1660,7 +2187,7 @@ static void sim_cow_read_acct_bytes(const TrjittSimWorker *w,
                                     uint64_t offset,
                                     uint8_t *dst,
                                     size_t len) {
-    const SimSnapAcct *sa = ((acct_id & 0x80000000U) == 0U) ? &w->snap->accounts[acct_id] : NULL;
+    const SimAcctRec *sa = ((acct_id & 0x80000000U) == 0U) ? sim_snap_acct(w->snap, acct_id) : NULL;
     size_t done = 0U;
     while (done < len) {
         uint64_t cur = offset + (uint64_t)done;
@@ -1733,11 +2260,15 @@ static void sim_zero_span(uint8_t *p, size_t len) {
     if (len > mid) memset(p + mid, 0, len - mid);
 }
 
+/* The snapshot's version of the slot's account, NULL for one created since. */
+static inline const SimAcctRec *sim_slot_rec(const TrjittSimWorker *w, const SimIxAcctSlot *s) {
+    return ((s->acct_key_id & 0x80000000U) == 0U) ? sim_snap_acct(w->snap, s->acct_key_id) : NULL;
+}
+
 /* Copy the current bytes `[0, dlen)` of the slot's account (snapshot plus dirty lines) into
  * its staged payload. */
 static void sim_stage_in(TrjittSimWorker *w, const SimIxAcctSlot *s, uint64_t dlen) {
-    const SimSnapAcct *sa = ((s->acct_key_id & 0x80000000U) == 0U)
-                                ? &w->snap->accounts[s->acct_key_id] : NULL;
+    const SimAcctRec *sa = sim_slot_rec(w, s);
     uint64_t from_snap = (sa && sa->data_len < dlen) ? sa->data_len : (sa ? dlen : 0ULL);
     if (from_snap) memcpy(s->img_data, sa->data, (size_t)from_snap);
     if (dlen > from_snap) memset(s->img_data + from_snap, 0, (size_t)(dlen - from_snap));
@@ -1756,19 +2287,20 @@ static void sim_stage_in(TrjittSimWorker *w, const SimIxAcctSlot *s, uint64_t dl
  * program may not write is the instruction error Agave reports when it deserializes the input
  * buffer. Returns 0, or -1 with `pending_ix_err` set. */
 static int sim_stage_flush(TrjittSimWorker *w, SimCallFrame *f, SimIxAcctSlot *s, uint64_t new_len) {
-    const SimSnapAcct *sa = ((s->acct_key_id & 0x80000000U) == 0U)
-                                ? &w->snap->accounts[s->acct_key_id] : NULL;
+    const SimAcctRec *sa = sim_slot_rec(w, s);
     uint64_t orig_len = sa ? sa->data_len : 0ULL;
     const SimCowAcct *ca = (w->cow_lines_used != 0U) ? sim_cow_acct_find(w, s->acct_key_id) : NULL;
     uint32_t node = ca ? ca->head : SIM_COW_NONE;
 
+    s->clean_rec = NULL;
     if (new_len == 0ULL) return 0;
     if (node == SIM_COW_NONE && new_len <= orig_len &&
         memcmp(s->img_data, sa->data, (size_t)new_len) == 0) {
+        if (new_len == orig_len) s->clean_rec = sa;
         return 0;
     }
 
-    uint16_t changed[(SIM_STAGE_MAX_ACCT + TRJITT_SIM_MAX_DATA_GROWTH + 63U) / 64U];
+    uint16_t changed[(SIM_STAGE_MAX_INLINE + TRJITT_SIM_MAX_DATA_GROWTH + 63U) / 64U];
     uint32_t n_changed = 0U;
     uint32_t n_lines = (uint32_t)((new_len + 63ULL) >> 6);
     for (uint32_t L = 0U; L < n_lines; L++) {
@@ -1811,17 +2343,23 @@ static int sim_stage_flush(TrjittSimWorker *w, SimCallFrame *f, SimIxAcctSlot *s
     return 0;
 }
 
-/* The leading image run is the context's contiguous input window (inline guards in native
- * code); whatever follows it is searched as extended regions. `f->ext_regs` keeps the whole
- * table for the host-side accessors. */
+/* Hand `f->ext_regs` (the frame's whole input, sorted) to native code.
+ *
+ * Loads use one flat window over the leading run of the image, `flat_len` bytes, whatever the
+ * store rights inside it. Stores use the flat window only up to the first growth window that is
+ * closed; past it they are looked up in the region table, where a closed growth window is
+ * copy-on-write: a store to it calls `sim_handle_cow_fault`, which opens it. The bytes a load
+ * finds through the window and through the table are the same bytes. With every growth window
+ * open there is one region, no table, and the native memory leaf can serve the frame. */
 static inline void sim_expose_regions(SimCallFrame *f) {
-    TrjittNativeCtx *c = &f->native_ctx;
+    TrjittNativeCtx *c = &f->host.native;
     c->input_ptr  = f->ext_regs[0].host_ptr;
-    c->input_len  = f->ext_regs[0].len;
+    c->input_len  = f->flat_len;
     c->input_wptr = c->input_ptr;
-    c->input_wlen = c->input_len;
-    c->ext_regions_ptr   = (f->ext_reg_count > 1U) ? &f->ext_regs[1] : NULL;
-    c->ext_regions_count = f->ext_reg_count - 1U;
+    c->input_wlen = f->ext_regs[0].len;
+    c->ext_regions_ptr   = (f->ext_reg_count > 1U) ? f->ext_regs : NULL;
+    c->ext_regions_count = (f->ext_reg_count > 1U) ? f->ext_reg_count : 0U;
+    if (f->ext_reg_count == 1U) (void)trjitt_host_enable_inline_mem_ctx(&f->host);
 }
 
 static int sim_patch_dirty_line_region(TrjittSimWorker *w, SimCallFrame *f, const SimIxAcctSlot *s,
@@ -1832,6 +2370,7 @@ static int sim_patch_dirty_line_region(TrjittSimWorker *w, SimCallFrame *f, cons
  * zero-copy `TRJITT_EXT_REGION_COW` & `TRJITT_EXT_REGION_WRITABLE` regions! */
 static int sim_rebuild_frame_ext_regions(TrjittSimWorker *w, SimCallFrame *f) {
     uint32_t cnt = 0U;
+    f->flat_len = 0ULL;
     #define EMIT_REG(VA, LEN, PTR, FLG, RIDX)                                      \
         do {                                                                       \
             uint64_t _va = (VA), _len = (LEN);                                     \
@@ -1866,17 +2405,28 @@ static int sim_rebuild_frame_ext_regions(TrjittSimWorker *w, SimCallFrame *f) {
         }
         EMIT_REG(s->vm_base, 88ULL, s->abi_hdr, TRJITT_EXT_REGION_WRITABLE, 0xFFFFU);
         if (s->staged) {
-            EMIT_REG(s->payload_va, s->payload_cap, s->img_data, TRJITT_EXT_REGION_WRITABLE, 0xFFFFU);
+            if (s->pad_open) {
+                EMIT_REG(s->payload_va, s->payload_cap, s->img_data, TRJITT_EXT_REGION_WRITABLE, 0xFFFFU);
+            } else {
+                uint64_t used = s->payload_cap - TRJITT_SIM_MAX_DATA_GROWTH;
+                EMIT_REG(s->payload_va, used, s->img_data, TRJITT_EXT_REGION_WRITABLE, 0xFFFFU);
+                /* A store that starts in the data and ends in the growth window is offered to
+                 * the host as well. */
+                f->ext_regs[cnt - 1U].flags |= TRJITT_EXT_REGION_GROWABLE;
+                EMIT_REG(s->payload_va + used, TRJITT_SIM_MAX_DATA_GROWTH, s->img_data + used,
+                         TRJITT_EXT_REGION_COW, i);
+            }
             EMIT_REG(s->payload_va + s->payload_cap, 8ULL, s->rent_buf,
                      TRJITT_EXT_REGION_WRITABLE, 0xFFFFU);
             continue;
         }
 
+        if (f->flat_len == 0ULL) f->flat_len = s->payload_va - 0x400000000ULL;
+
         /* Payload + `10,240 B` growth window (`[s->payload_va, +s->payload_cap)`): dirty lines
          * come from the account's sorted chain, clean spans in between map the snapshot bytes
          * and, past the snapshot length, the shared zero page. */
-        const SimSnapAcct *sa = ((s->acct_key_id & 0x80000000U) == 0U)
-                                    ? &w->snap->accounts[s->acct_key_id] : NULL;
+        const SimAcctRec *sa = sim_slot_rec(w, s);
         uint64_t orig_len = sa ? sa->data_len : 0ULL;
         uint32_t ridx = i;
         const SimCowAcct *ca = (w->cow_lines_used != 0U) ? sim_cow_acct_find(w, s->acct_key_id) : NULL;
@@ -1916,6 +2466,7 @@ static int sim_rebuild_frame_ext_regions(TrjittSimWorker *w, SimCallFrame *f) {
     /* 3. Instruction trailer + SIMD-0449 account pointers */
     EMIT_REG(f->trailer_va, f->trailer_len, f->trailer_buf, TRJITT_EXT_REGION_WRITABLE, 0xFFFFU);
     #undef EMIT_REG
+    if (f->flat_len == 0ULL) f->flat_len = f->trailer_va + f->trailer_len - 0x400000000ULL;
 
     f->ext_reg_count = cnt;
     sim_expose_regions(f);
@@ -2012,11 +2563,60 @@ static int sim_check_cow_write_perm(TrjittSimWorker *w, SimCallFrame *f, SimIxAc
     return 1;
 }
 
-/* Handle a `64 B` Sparse-CoW store upgrade at `[va, va + width)` inside `f`. */
+/* The region of `f->ext_regs` that holds `va`, or NULL. */
+static inline const TrjittExtRegion *sim_region_at(const SimCallFrame *f, uint64_t va) {
+    uint32_t lo = 0U, hi = f->ext_reg_count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (f->ext_regs[mid].vm_addr <= va) lo = mid + 1U;
+        else hi = mid;
+    }
+    if (lo == 0U) return NULL;
+    const TrjittExtRegion *r = &f->ext_regs[lo - 1U];
+    return (va - r->vm_addr < r->len) ? r : NULL;
+}
+
+/* Host address of `[va, va + len)` when one contiguous host span backs all of it, else NULL.
+ * For a store the span must be plainly writable. NULL is not a fault: the piecewise walkers
+ * below decide that, and open copy-on-write spans. */
+static uint8_t *sim_vm_span(const SimCallFrame *f, uint64_t va, size_t len, int store) {
+    const TrjittNativeCtx *c = &f->host.native;
+    uint8_t *base = NULL;
+    uint64_t cap = 0ULL, off = va & 0xFFFFFFFFULL;
+    switch (va >> 32) {
+        case 2U: base = c->stack_ptr; cap = store ? c->stack_wlen : c->stack_len; break;
+        case 3U: base = c->heap_ptr;  cap = store ? c->heap_wlen  : c->heap_len;  break;
+        case 4U: base = c->input_ptr; cap = store ? c->input_wlen : c->input_len; break;
+        default: return NULL;
+    }
+    if (off <= cap && (uint64_t)len <= cap - off) return base + off;
+    if ((va >> 32) != 4U) return NULL;
+    const TrjittExtRegion *r = sim_region_at(f, va);
+    if (!r || (uint64_t)len > r->len - (va - r->vm_addr)) return NULL;
+    if (store && (r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) !=
+                     TRJITT_EXT_REGION_WRITABLE) {
+        return NULL;
+    }
+    return r->host_ptr + (va - r->vm_addr);
+}
+
+/* A store reached `[va, va + width)`, which native code or a syscall could not write directly:
+ * a clean line of a mapped account, which is copied to the overlay, or the closed growth window
+ * of a staged one, which opens. Returns 0 when the store can be retried. */
 static int sim_handle_cow_fault(TrjittSimWorker *w, SimCallFrame *f, uint64_t va, uint32_t width) {
     for (uint32_t i = 0U; i < f->n_accts; i++) {
         SimIxAcctSlot *s = &f->accts[i];
-        if (s->is_dup || s->staged) continue;
+        if (s->is_dup) continue;
+        if (s->staged) {
+            uint64_t end = s->payload_va + s->payload_cap;
+            if (s->pad_open || va >= end || va + (uint64_t)width <= end - TRJITT_SIM_MAX_DATA_GROWTH) {
+                continue;
+            }
+            if (va + (uint64_t)width < va || va < s->vm_base) return -1;
+            s->pad_open = 1U;
+            __atomic_fetch_or(&f->prog->pad_slots, 1ULL << i, __ATOMIC_RELAXED);
+            return sim_rebuild_frame_ext_regions(w, f);
+        }
         if (va >= s->payload_va && va < s->payload_va + s->payload_cap) {
             uint64_t off = va - s->payload_va;
             if (off + (uint64_t)width > s->payload_cap) return -1;
@@ -2056,7 +2656,12 @@ static int sim_handle_cow_fault(TrjittSimWorker *w, SimCallFrame *f, uint64_t va
 static int sim_vm_read(TrjittSimWorker *w, SimCallFrame *f, uint64_t va, uint8_t *dst, size_t len) {
     (void)w;
     if (len == 0U) return 1;
-    TrjittNativeCtx *c = &f->native_ctx;
+    TrjittNativeCtx *c = &f->host.native;
+    const uint8_t *span = sim_vm_span(f, va, len, 0);
+    if (span) {
+        memcpy(dst, span, len);
+        return 1;
+    }
     if (va >= 0x200000000ULL && va < 0x300000000ULL) {
         uint64_t off = va - 0x200000000ULL;
         if (off <= c->stack_len && len <= c->stack_len - off) {
@@ -2085,16 +2690,9 @@ static int sim_vm_read(TrjittSimWorker *w, SimCallFrame *f, uint64_t va, uint8_t
         size_t done = 0U;
         while (done < len) {
             uint64_t cur = va + (uint64_t)done;
-            uint32_t lo = 0U, hi = f->ext_reg_count;
-            while (lo < hi) {
-                uint32_t mid = lo + ((hi - lo) >> 1);
-                if (f->ext_regs[mid].vm_addr <= cur) lo = mid + 1U;
-                else hi = mid;
-            }
-            if (lo == 0U) return 0;
-            const TrjittExtRegion *r = &f->ext_regs[lo - 1U];
+            const TrjittExtRegion *r = sim_region_at(f, cur);
+            if (!r) return 0;
             uint64_t off = cur - r->vm_addr;
-            if (off >= r->len) return 0;
             size_t avail = (r->len - off > (uint64_t)(len - done))
                                ? (len - done) : (size_t)(r->len - off);
             memcpy(dst + done, r->host_ptr + off, avail);
@@ -2107,7 +2705,7 @@ static int sim_vm_read(TrjittSimWorker *w, SimCallFrame *f, uint64_t va, uint8_t
 
 static int sim_vm_check_readable(TrjittSimWorker *w, SimCallFrame *f, uint64_t va, size_t len) {
     if (len == 0U) return 1;
-    TrjittNativeCtx *c = &f->native_ctx;
+    TrjittNativeCtx *c = &f->host.native;
     if (va >= 0x200000000ULL && va < 0x300000000ULL) {
         uint64_t off = va - 0x200000000ULL;
         return off <= c->stack_len && len <= c->stack_len - off;
@@ -2124,16 +2722,9 @@ static int sim_vm_check_readable(TrjittSimWorker *w, SimCallFrame *f, uint64_t v
         size_t done = 0U;
         while (done < len) {
             uint64_t cur = va + (uint64_t)done;
-            uint32_t lo = 0U, hi = f->ext_reg_count;
-            while (lo < hi) {
-                uint32_t mid = lo + ((hi - lo) >> 1);
-                if (f->ext_regs[mid].vm_addr <= cur) lo = mid + 1U;
-                else hi = mid;
-            }
-            if (lo == 0U) return 0;
-            const TrjittExtRegion *r = &f->ext_regs[lo - 1U];
+            const TrjittExtRegion *r = sim_region_at(f, cur);
+            if (!r) return 0;
             uint64_t off = cur - r->vm_addr;
-            if (off >= r->len) return 0;
             size_t avail = (r->len - off > (uint64_t)(len - done))
                                ? (len - done) : (size_t)(r->len - off);
             done += avail;
@@ -2148,7 +2739,7 @@ static int sim_vm_write(TrjittSimWorker *w, SimCallFrame *f,
                         const uint8_t *src, uint64_t va, size_t len,
                         int *out_regions_mutated) {
     if (len == 0U) return 1;
-    TrjittNativeCtx *c = &f->native_ctx;
+    TrjittNativeCtx *c = &f->host.native;
     if (va >= 0x200000000ULL && va < 0x300000000ULL) {
         uint64_t off = va - 0x200000000ULL;
         if (off <= c->stack_wlen && len <= c->stack_wlen - off) {
@@ -2172,16 +2763,9 @@ static int sim_vm_write(TrjittSimWorker *w, SimCallFrame *f,
         size_t done = 0U;
         while (done < len) {
             uint64_t cur = va + (uint64_t)done;
-            uint32_t lo = 0U, hi = f->ext_reg_count;
-            while (lo < hi) {
-                uint32_t mid = lo + ((hi - lo) >> 1);
-                if (f->ext_regs[mid].vm_addr <= cur) lo = mid + 1U;
-                else hi = mid;
-            }
-            if (lo == 0U) return 0;
-            const TrjittExtRegion *r = &f->ext_regs[lo - 1U];
+            const TrjittExtRegion *r = sim_region_at(f, cur);
+            if (!r) return 0;
             uint64_t off = cur - r->vm_addr;
-            if (off >= r->len) return 0;
             size_t avail = (r->len - off > (uint64_t)(len - done))
                                ? (len - done) : (size_t)(r->len - off);
             if ((r->flags & TRJITT_EXT_REGION_COW) != 0U) {
@@ -2198,13 +2782,7 @@ static int sim_vm_write(TrjittSimWorker *w, SimCallFrame *f,
         done = 0U;
         while (done < len) {
             uint64_t cur = va + (uint64_t)done;
-            uint32_t lo = 0U, hi = f->ext_reg_count;
-            while (lo < hi) {
-                uint32_t mid = lo + ((hi - lo) >> 1);
-                if (f->ext_regs[mid].vm_addr <= cur) lo = mid + 1U;
-                else hi = mid;
-            }
-            const TrjittExtRegion *r = &f->ext_regs[lo - 1U];
+            const TrjittExtRegion *r = sim_region_at(f, cur);
             uint64_t off = cur - r->vm_addr;
             size_t avail = (r->len - off > (uint64_t)(len - done))
                                ? (len - done) : (size_t)(r->len - off);
@@ -2234,12 +2812,25 @@ static int sim_exec_frame(TrjittSimWorker *w,
                           const uint8_t *ix_data,
                           uint32_t ix_len);
 
-/* Verify ABIv1 header invariants (`lamports` conservation, `owner` reassignment rules,
- * `10 KiB` per-account & cumulative resize caps, readonly immutability) matching `accounts.glsl`. */
+/* What `sim_verify_frame_changes` and the commits below enforce on account lengths (Agave 4.3,
+ * `solana-transaction-context` and `serialization.rs`):
+ *   - no account is ever longer than 10 MiB (`InvalidRealloc`);
+ *   - a program's own frame ends with no account more than 10,240 bytes longer than it was when
+ *     that frame was entered (`InvalidRealloc`). The next instruction starts from the new length.
+ *     Builtins resize accounts directly and have no such limit;
+ *   - after a CPI, no account of the call is more than 10,240 bytes longer than when the *caller*
+ *     was entered (`InvalidRealloc`, raised in the caller by `sim_handle_cpi`);
+ *   - the net growth of all accounts over the transaction, shrinking counted as negative, stays
+ *     within 20 MiB (`MaxAccountsDataAllocationsExceeded`). */
+#define SIM_MAX_TX_RESIZE ((int64_t)TRJITT_SIM_MAX_ACCOUNT_BYTES * 2)
+
+/* Check what the frame left in its account headers and staged data: address and rent epoch
+ * untouched, owner, data and lamport changes only by those allowed to make them, lamports
+ * conserved, lengths within the limits above. Changed staged data is written to the overlay. */
 static int sim_verify_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
     __extension__ typedef unsigned __int128 u128;
     u128 debit = 0, credit = 0;
-    uint32_t growth = 0U;
+    int64_t resize_delta = w->tx_resize_delta;
 
     for (uint32_t i = 0U; i < f->n_accts; i++) {
         SimIxAcctSlot *s = &f->accts[i];
@@ -2254,8 +2845,7 @@ static int sim_verify_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
             return -1;
         }
         if (sim_rd64_le(s->rent_buf) != UINT64_MAX) {
-            const SimSnapAcct *sa = ((s->acct_key_id & 0x80000000U) == 0U)
-                                        ? &w->snap->accounts[s->acct_key_id] : NULL;
+            const SimAcctRec *sa = sim_slot_rec(w, s);
             uint64_t exp_rent = sa ? sa->rent_epoch : UINT64_MAX;
             if (sim_rd64_le(s->rent_buf) != exp_rent) {
                 w->pending_ix_err = TRJITT_SIM_IX_ERR_RENT_EPOCH_MODIFIED;
@@ -2265,28 +2855,23 @@ static int sim_verify_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
 
         int reassigned = (memcmp(hdr + 40U, s->snap_owner, 32U) != 0);
         uint64_t new_len = sim_rd64_le(hdr + 80U);
-        const SimSnapAcct *sa = ((s->acct_key_id & 0x80000000U) == 0U)
-                                    ? &w->snap->accounts[s->acct_key_id] : NULL;
-        uint64_t orig_len = sa ? sa->data_len : 0ULL;
 
-        if (new_len > orig_len) {
-            uint64_t diff = new_len - orig_len;
-            if (diff > TRJITT_SIM_MAX_DATA_GROWTH) {
+        if (new_len > TRJITT_SIM_MAX_ACCOUNT_BYTES ||
+            (f->prog && new_len > s->entry_len + TRJITT_SIM_MAX_DATA_GROWTH)) {
+            w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_REALLOC;
+            return -1;
+        }
+        if (new_len != s->snap_len) {
+            resize_delta += (int64_t)new_len - (int64_t)s->snap_len;
+            if (resize_delta > SIM_MAX_TX_RESIZE) {
                 w->pending_ix_err = TRJITT_SIM_IX_ERR_MAX_DATA_INCREASE_EXCEEDED;
                 return -1;
             }
-            growth += (uint32_t)diff;
-        }
-        if (growth > TRJITT_SIM_MAX_DATA_GROWTH ||
-            new_len > s->entry_len + TRJITT_SIM_MAX_DATA_GROWTH ||
-            new_len > TRJITT_SIM_MAX_ACCOUNT_BYTES) {
-            w->pending_ix_err = TRJITT_SIM_IX_ERR_MAX_DATA_INCREASE_EXCEEDED;
-            return -1;
-        }
-        if (new_len != s->snap_len && (!mine || !writable)) {
-            w->pending_ix_err = !writable ? TRJITT_SIM_IX_ERR_READONLY_DATA_MODIFIED
-                                          : TRJITT_SIM_IX_ERR_EXTERNAL_DATA_MODIFIED;
-            return -1;
+            if (!mine || !writable) {
+                w->pending_ix_err = !writable ? TRJITT_SIM_IX_ERR_READONLY_DATA_MODIFIED
+                                              : TRJITT_SIM_IX_ERR_EXTERNAL_DATA_MODIFIED;
+                return -1;
+            }
         }
         /* Zero newly shortened tail bytes so later regrowth within the tx sees clean zeros */
         if (new_len < s->snap_len) {
@@ -2307,8 +2892,7 @@ static int sim_verify_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
         if (s->staged && sim_stage_flush(w, f, s, new_len) != 0) return -1;
         if (reassigned) {
             if (!mine || !writable) {
-                w->pending_ix_err = !writable ? TRJITT_SIM_IX_ERR_READONLY_DATA_MODIFIED
-                                              : TRJITT_SIM_IX_ERR_MODIFIED_PROGRAM_ID;
+                w->pending_ix_err = TRJITT_SIM_IX_ERR_MODIFIED_PROGRAM_ID;
                 return -1;
             }
             /* Reassigned account payload must be all zeros */
@@ -2346,13 +2930,25 @@ static int sim_verify_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_UNBALANCED_INSTRUCTION;
         return -1;
     }
-    if (f->depth == 1U) {
-        if (w->tx_total_growth + growth > TRJITT_SIM_MAX_DATA_GROWTH) {
-            w->pending_ix_err = TRJITT_SIM_IX_ERR_MAX_DATA_INCREASE_EXCEEDED;
-            return -1;
-        }
-    }
     return 0;
+}
+
+/* Write one account's lamports, length and owner to the overlay if they differ from what the
+ * overlay holds *now*. The value an account had when the frame was entered, or in the snapshot,
+ * says nothing about that: an earlier instruction or a CPI may have changed it since, and a
+ * change back to the old value is still a change. */
+static void sim_put_acct_meta(TrjittSimWorker *w, uint32_t acct_id, uint64_t lamports, uint64_t len,
+                              const uint8_t owner[32]) {
+    uint8_t  cur_owner[32];
+    uint64_t cur_lamports = 0ULL, cur_len = 0ULL;
+    sim_read_acct_meta(w, acct_id, NULL, cur_owner, &cur_lamports, &cur_len, NULL, NULL);
+    if (lamports == cur_lamports && len == cur_len && memcmp(owner, cur_owner, 32U) == 0) return;
+    SimMetaEntry *me = sim_ensure_acct_meta_mut(w, acct_id);
+    if (!me) return;                /* `overlay_full` is set */
+    w->tx_resize_delta += (int64_t)len - (int64_t)cur_len;
+    me->lamports = lamports;
+    me->data_len = len;
+    memcpy(me->owner, owner, 32U);
 }
 
 /* Before a CPI the callee must see what the caller did to its accounts. Data was flushed by
@@ -2361,25 +2957,16 @@ static void sim_sync_caller_meta(TrjittSimWorker *w, SimCallFrame *f) {
     for (uint32_t i = 0U; i < f->n_accts; i++) {
         SimIxAcctSlot *s = &f->accts[i];
         if (s->is_dup || !s->is_writable) continue;
-        uint64_t lamports = sim_rd64_le(s->abi_hdr + 72U);
-        uint64_t len      = sim_rd64_le(s->abi_hdr + 80U);
-        const uint8_t *owner = s->abi_hdr + 40U;
-        uint8_t  cur_owner[32];
-        uint64_t cur_lamports = 0ULL, cur_len = 0ULL;
-        sim_read_acct_meta(w, s->acct_key_id, NULL, cur_owner, &cur_lamports, &cur_len, NULL, NULL);
-        if (lamports == cur_lamports && len == cur_len && memcmp(owner, cur_owner, 32U) == 0) {
-            continue;
-        }
-        SimMetaEntry *me = sim_ensure_acct_meta_mut(w, s->acct_key_id);
-        if (!me) continue;
-        me->lamports = lamports;
-        me->data_len = len;
-        memcpy(me->owner, owner, 32U);
+        s->snap_len = sim_rd64_le(s->abi_hdr + 80U);
+        sim_put_acct_meta(w, s->acct_key_id, sim_rd64_le(s->abi_hdr + 72U), s->snap_len,
+                          s->abi_hdr + 40U);
     }
 }
 
-static void sim_commit_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
-    uint32_t growth = 0U;
+/* Keep a verified frame's changes, and show them to its caller. Returns -1 when the callee grew
+ * an account past what the caller's frame can hold; that is the caller's error to report. */
+static int sim_commit_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
+    int rc = 0;
     for (uint32_t i = 0U; i < f->n_accts; i++) {
         SimIxAcctSlot *s = &f->accts[i];
         if (s->is_dup || !s->is_writable) continue;
@@ -2387,24 +2974,7 @@ static void sim_commit_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
         uint64_t new_lamports = sim_rd64_le(s->abi_hdr + 72U);
         uint64_t new_len      = sim_rd64_le(s->abi_hdr + 80U);
         const uint8_t *new_ow = s->abi_hdr + 40U;
-
-        const SimSnapAcct *sa = ((s->acct_key_id & 0x80000000U) == 0U)
-                                    ? &w->snap->accounts[s->acct_key_id] : NULL;
-        uint64_t orig_len = sa ? sa->data_len : 0ULL;
-        if (f->depth == 1U && new_len > orig_len) {
-            growth += (uint32_t)(new_len - orig_len);
-        }
-
-        /* Persist metadata changes into `w->meta_hash` so sibling CPIs & post-sim queries see them */
-        if (new_lamports != s->entry_lamports || new_len != s->entry_len ||
-            !sa || memcmp(new_ow, sa->owner, 32U) != 0) {
-            SimMetaEntry *me = sim_ensure_acct_meta_mut(w, s->acct_key_id);
-            if (me) {
-                me->lamports = new_lamports;
-                me->data_len = new_len;
-                memcpy(me->owner, new_ow, 32U);
-            }
-        }
+        sim_put_acct_meta(w, s->acct_key_id, new_lamports, new_len, new_ow);
 
         s->snap_lamports = new_lamports;
         s->snap_len      = new_len;
@@ -2416,18 +2986,21 @@ static void sim_commit_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
             for (uint32_t p = 0U; p < pf->n_accts; p++) {
                 SimIxAcctSlot *ps = &pf->accts[p];
                 if (ps->is_dup || ps->acct_key_id != s->acct_key_id) continue;
+                if (new_len != ps->snap_len && new_len > ps->entry_len + TRJITT_SIM_MAX_DATA_GROWTH) {
+                    rc = -1;
+                    continue;
+                }
                 if (s->data_changed) {
                     /* The callee changed the data: the caller's staged copy is refreshed from
                      * the overlay, and the change keeps travelling up when the caller returns. */
                     ps->data_changed = 1U;
                     if (ps->staged) {
-                        if (new_len > ps->payload_cap) {
-                            w->overlay_full = 1U;
-                        } else {
-                            sim_stage_in(w, ps, new_len);
-                            if (new_len < ps->snap_len) {
-                                memset(ps->img_data + new_len, 0, (size_t)(ps->snap_len - new_len));
-                            }
+                        /* Data that now reaches into the growth window makes it the caller's to
+                         * write, and no longer zero. */
+                        if (new_len > ps->payload_cap - TRJITT_SIM_MAX_DATA_GROWTH) ps->pad_open = 1U;
+                        sim_stage_in(w, ps, new_len);
+                        if (new_len < ps->snap_len) {
+                            memset(ps->img_data + new_len, 0, (size_t)(ps->snap_len - new_len));
                         }
                     }
                 }
@@ -2449,13 +3022,17 @@ static void sim_commit_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
             }
         }
     }
-    if (f->depth == 1U) {
-        w->tx_total_growth += growth;
-    } else {
-        /* The child may have dirtied lines of accounts the parent maps: one rebuild covers all. */
-        (void)sim_rebuild_frame_ext_regions(w, &w->frames[f->depth - 2U]);
-    }
+    if (rc != 0) return -1;
+    /* The child may have dirtied lines of accounts the parent maps: one rebuild covers all. */
+    if (f->depth > 1U) (void)sim_rebuild_frame_ext_regions(w, &w->frames[f->depth - 2U]);
+    return 0;
 }
+
+/* `SystemError` codes, reported as custom program errors. */
+#define SIM_SYSERR_ALREADY_IN_USE             0U
+#define SIM_SYSERR_NEGATIVE_LAMPORTS          1U
+#define SIM_SYSERR_INVALID_DATA_LENGTH        3U
+#define SIM_SYSERR_ADDRESS_WITH_SEED_MISMATCH 5U
 
 /* Native System Program (`150` CU) supporting `CreateAccount(0)`, `Assign(1)`, `Transfer(2)`,
  * `CreateAccountWithSeed(3)`, and `Allocate(8)` matching `system.glsl`. */
@@ -2517,7 +3094,8 @@ static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
         sim_sha256_update(&sha, data + 20U + skip, 32U);
         sim_sha256_final(&sha, derived);
         if (memcmp(ts->pubkey, derived, 32U) != 0) {
-            w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_ARGUMENT;
+            w->pending_ix_err = TRJITT_SIM_IX_ERR_CUSTOM;
+            w->pending_custom_code = SIM_SYSERR_ADDRESS_WITH_SEED_MISMATCH;
             return -1;
         }
     }
@@ -2530,7 +3108,8 @@ static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
             return -1;
         }
         if (memcmp(ts->abi_hdr + 40U, SIM_SYSTEM_PROGRAM_ID, 32U) != 0) {
-            w->pending_ix_err = TRJITT_SIM_IX_ERR_ACCOUNT_ALREADY_INIT;
+            w->pending_ix_err = is_allocate ? TRJITT_SIM_IX_ERR_CUSTOM : TRJITT_SIM_IX_ERR_MODIFIED_PROGRAM_ID;
+            w->pending_custom_code = is_allocate ? SIM_SYSERR_ALREADY_IN_USE : 0U;
             return -1;
         }
     }
@@ -2557,12 +3136,13 @@ static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
             return -1;
         }
         if (is_create && b1 != 0ULL) {
-            w->pending_ix_err = TRJITT_SIM_IX_ERR_ACCOUNT_ALREADY_INIT;
+            w->pending_ix_err = TRJITT_SIM_IX_ERR_CUSTOM;
+            w->pending_custom_code = SIM_SYSERR_ALREADY_IN_USE;
             return -1;
         }
         if (b0 < amount) {
             w->pending_ix_err = TRJITT_SIM_IX_ERR_CUSTOM;
-            w->pending_custom_code = 1U; /* SystemError::ResultWithNegativeLamports */
+            w->pending_custom_code = SIM_SYSERR_NEGATIVE_LAMPORTS;
             return -1;
         }
         if (UINT64_MAX - b1 < amount) {
@@ -2576,27 +3156,22 @@ static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
     }
 
     if (is_allocate) {
-        uint32_t need = (is_create ? 20U : 12U) + skip;
-        if (len < need || sim_rd64_le(ts->abi_hdr + 80U) != 0ULL) {
-            w->pending_ix_err = TRJITT_SIM_IX_ERR_ACCOUNT_ALREADY_INIT;
+        if (len < (is_create ? 20U : 12U) + skip) {
+            w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
             return -1;
         }
         uint64_t space = sim_rd64_le(data + (is_create ? 12U : 4U) + skip);
-        if (space > TRJITT_SIM_MAX_DATA_GROWTH || space > ts->payload_cap) {
-            w->pending_ix_err = TRJITT_SIM_IX_ERR_MAX_DATA_INCREASE_EXCEEDED;
+        if (sim_rd64_le(ts->abi_hdr + 80U) != 0ULL || space > TRJITT_SIM_MAX_ACCOUNT_BYTES) {
+            w->pending_ix_err = TRJITT_SIM_IX_ERR_CUSTOM;
+            w->pending_custom_code = (space > TRJITT_SIM_MAX_ACCOUNT_BYTES &&
+                                      sim_rd64_le(ts->abi_hdr + 80U) == 0ULL)
+                                         ? SIM_SYSERR_INVALID_DATA_LENGTH : SIM_SYSERR_ALREADY_IN_USE;
             return -1;
         }
+        /* The new bytes need no overlay lines: past an account's length both the snapshot and
+         * the overlay read as zeros (`sim_verify_frame_changes` clears what a shrink gives up). */
         sim_wr64_le(ts->abi_hdr + 80U, space);
         ts->data_changed = 1U;
-        uint32_t nlines = (uint32_t)((space + 63ULL) >> 6);
-        for (uint32_t L = 0U; L < nlines; L++) {
-            uint8_t *dl = sim_cow_materialize_line(w, ts->acct_key_id, L, 1);
-            if (!dl) {
-                w->pending_ix_err = TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE;
-                return -1;
-            }
-            memset(dl, 0, 64U);
-        }
     }
 
     if (sim_verify_frame_changes(w, f) != 0) return -1;
@@ -2611,7 +3186,7 @@ static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
         memcpy(ts->snap_owner,    data + start, 32U);
     }
 
-    sim_commit_frame_changes(w, f);
+    w->commit_rc = sim_commit_frame_changes(w, f);
     return 0;
 }
 
@@ -3099,13 +3674,28 @@ static int sim_handle_cpi(TrjittSimWorker *w, SimCallFrame *f, TrjittNativeCtx *
                            : TRJITT_HOST_EXIT_SYSCALL_ABORT;
         return 1;
     }
+    if (w->commit_rc != 0) {
+        /* The callee succeeded; taking over what it did is where the caller fails. */
+        sim_append_log(w, "Account data size realloc limited to %u in inner instructions",
+                       TRJITT_SIM_MAX_DATA_GROWTH);
+        w->commit_rc      = 0;
+        w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_REALLOC;
+        c->exit_code      = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+        return 1;
+    }
     c->regs[0] = 0ULL;
     return 0; /* Notice: NO `regions_unchanged` hint because child CPI may have upgraded CoW regions! */
 }
 
+/* One memory syscall that reached the host only because the frame has closed growth windows
+ * (`sim_learn_frame` weighs the two against each other). */
+static inline void sim_count_small_mem(SimCallFrame *f, uint64_t n) {
+    if (n <= 128ULL) f->small_mem++;
+}
+
 /* Syscall and store-fault handler behind `TrjittNativeCtx.syscall_trampoline`. */
 static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
-    TrjittSimWorker *w = (TrjittSimWorker *)c->user_data;
+    TrjittSimWorker *w = (TrjittSimWorker *)trjitt_host_ctx_data(c);
     SimCallFrame    *f = &w->frames[w->cur_depth - 1U];
 
     /* 1. Handle `64 B` Sparse-CoW store trap-and-retry (`TRJITT_FAULT_STORE_AV`)! */
@@ -3135,7 +3725,12 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                 return 1;
             }
-            if (n > 0ULL) {
+            if (c->syscall_id == SIM_SYS_MEMCPY) sim_count_small_mem(f, n);
+            uint8_t       *dp = (n > 0ULL) ? sim_vm_span(f, dst, (size_t)n, 1) : NULL;
+            const uint8_t *sp = dp ? sim_vm_span(f, src, (size_t)n, 0) : NULL;
+            if (sp) {
+                memmove(dp, sp, (size_t)n);
+            } else if (n > 0ULL) {
                 uint8_t stack_tmp[2048];
                 uint8_t *tmp = (n <= sizeof(stack_tmp)) ? stack_tmp : (uint8_t *)malloc((size_t)n);
                 if (!tmp) { c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; return 1; }
@@ -3155,7 +3750,11 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
             uint64_t cost = (n / 250ULL > 10ULL) ? (n / 250ULL) : 10ULL;
             if (c->cu < (int64_t)cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
             c->cu -= (int64_t)cost;
-            if (n > 0ULL) {
+            sim_count_small_mem(f, n);
+            uint8_t *dp = (n > 0ULL) ? sim_vm_span(f, dst, (size_t)n, 1) : NULL;
+            if (dp) {
+                memset(dp, (int)(val & 0xFFULL), (size_t)n);
+            } else if (n > 0ULL) {
                 uint8_t fill[512];
                 memset(fill, (int)(val & 0xFFULL), (n < sizeof(fill)) ? (size_t)n : sizeof(fill));
                 uint64_t done = 0ULL;
@@ -3183,22 +3782,26 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                 return 1;
             }
+            sim_count_small_mem(f, n);
             int32_t diff = 0;
             uint64_t done = 0ULL;
             uint8_t b1[512], b2[512];
             while (done < n) {
                 size_t chunk = (n - done > sizeof(b1)) ? sizeof(b1) : (size_t)(n - done);
-                if (!sim_vm_read(w, f, s1 + done, b1, chunk) ||
-                    !sim_vm_read(w, f, s2 + done, b2, chunk)) {
-                    c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
-                    return 1;
-                }
-                if (diff == 0) {
-                    for (size_t k = 0U; k < chunk; k++) {
-                        if (b1[k] != b2[k]) { diff = (int32_t)b1[k] - (int32_t)b2[k]; break; }
-                    }
+                const uint8_t *p1 = sim_vm_span(f, s1 + done, chunk, 0);
+                const uint8_t *p2 = sim_vm_span(f, s2 + done, chunk, 0);
+                if (!p1) { if (!sim_vm_read(w, f, s1 + done, b1, chunk)) goto cmp_fault; p1 = b1; }
+                if (!p2) { if (!sim_vm_read(w, f, s2 + done, b2, chunk)) goto cmp_fault; p2 = b2; }
+                if (diff == 0 && memcmp(p1, p2, chunk) != 0) {
+                    size_t k = 0U;
+                    while (p1[k] == p2[k]) k++;
+                    diff = (int32_t)p1[k] - (int32_t)p2[k];
                 }
                 done += (uint64_t)chunk;
+                continue;
+            cmp_fault:
+                c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+                return 1;
             }
             uint8_t rb[4];
             memcpy(rb, &diff, 4U);
@@ -3629,7 +4232,7 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
  * Running out of compute units inside a syscall is `ComputationalBudgetExceeded`; the VM's own
  * meter running out between syscalls is reported differently (`sim_finish_sbpf_frame`). */
 static int64_t sim_host_syscall_trampoline(TrjittNativeCtx *c) {
-    TrjittSimWorker *w = (TrjittSimWorker *)c->user_data;
+    TrjittSimWorker *w = (TrjittSimWorker *)trjitt_host_ctx_data(c);
     int64_t rc = sim_syscall_dispatch(c);
     if (c->exit_code == TRJITT_HOST_EXIT_OOC && w->pending_ix_err == TRJITT_SIM_OK) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET;
@@ -3640,6 +4243,56 @@ static int64_t sim_host_syscall_trampoline(TrjittNativeCtx *c) {
 /* ============================================================================
  * 9. Frame Preparation, Execution & Multi-Instruction Transaction Driver
  * ============================================================================ */
+
+/* A byte range of a frame image. */
+typedef struct SimSpan { uint32_t lo, hi; } SimSpan;
+#define SIM_MAX_SPANS (2U * TRJITT_SIM_MAX_IX_ACCOUNTS + 2U)
+
+/* The image bytes the frame's last layout and run may have left non-zero, ascending: all of the
+ * layout except the growth windows nothing could store to. Every other image byte is zero. */
+static uint32_t sim_image_spans(const SimCallFrame *f, SimSpan out[SIM_MAX_SPANS]) {
+    if (f->image_len == 0U) return 0U;
+    uint32_t n = 0U;
+    out[n++] = (SimSpan){ 0U, 8U };
+    for (uint32_t i = 0U; i <= f->n_accts; i++) {
+        SimSpan part[2];
+        uint32_t np = 0U;
+        if (i == f->n_accts) {
+            part[np++] = (SimSpan){ (uint32_t)(f->trailer_buf - f->image), f->image_len };
+        } else {
+            const SimIxAcctSlot *s = &f->accts[i];
+            uint32_t at = (uint32_t)(s->abi_hdr - f->image);
+            if (s->is_dup) {
+                part[np++] = (SimSpan){ at, at + 8U };
+            } else {
+                uint32_t body = 88U;
+                if (s->staged) {
+                    body += (uint32_t)s->payload_cap - (s->pad_open ? 0U : TRJITT_SIM_MAX_DATA_GROWTH);
+                }
+                uint32_t rent = (uint32_t)(s->rent_buf - f->image);
+                part[np++] = (SimSpan){ at, at + body };
+                part[np++] = (SimSpan){ rent, rent + 8U };
+            }
+        }
+        for (uint32_t k = 0U; k < np; k++) {
+            if (part[k].lo <= out[n - 1U].hi) out[n - 1U].hi = part[k].hi;
+            else                              out[n++] = part[k];
+        }
+    }
+    return n;
+}
+
+/* Zero what `[lo, hi)` shares with the spans. Calls come in ascending order; `*k` remembers how
+ * far the list is used up. */
+static void sim_clear_spans(uint8_t *image, const SimSpan *sp, uint32_t n, uint32_t *k,
+                            uint32_t lo, uint32_t hi) {
+    while (*k < n && sp[*k].hi <= lo) (*k)++;
+    for (uint32_t i = *k; i < n && sp[i].lo < hi; i++) {
+        uint32_t a = (sp[i].lo > lo) ? sp[i].lo : lo;
+        uint32_t b = (sp[i].hi < hi) ? sp[i].hi : hi;
+        sim_zero_span(image + a, (size_t)(b - a));
+    }
+}
 
 static int sim_prepare_frame(TrjittSimWorker *w,
                              uint32_t depth,
@@ -3656,26 +4309,56 @@ static int sim_prepare_frame(TrjittSimWorker *w,
                              uint32_t ix_len,
                              SimCallFrame **out_frame) {
     if (depth < 1U || depth > TRJITT_SIM_MAX_CPI_DEPTH || n_accts > TRJITT_SIM_MAX_IX_ACCOUNTS ||
-        ix_len > 1536U) {
+        ix_len > SIM_MAX_IX_DATA) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
         return -1;
     }
     SimCallFrame *f = &w->frames[depth - 1U];
+    SimSpan  old[SIM_MAX_SPANS];
+    uint32_t n_old = sim_image_spans(f, old), old_at = 0U;
+
+    const uint32_t last_n_accts = f->n_accts;
     f->depth          = depth;
     f->outer_ix_index = outer_ix_index;
     memcpy(f->program_id, program_id, 32U);
     f->n_accts        = n_accts;
     f->heap_bump      = 0ULL;
     f->n_signers_pda  = 0U;
-    int32_t prog_acct = sim_snap_lookup_acct(w->snap, program_id);
-    f->prog_idx       = (prog_acct >= 0) ? w->snap->accounts[prog_acct].prog_idx : -1;
+    f->small_mem      = 0U;
+    f->n_mapped       = 0U;
+    f->n_closed_pads  = 0U;
+    f->mapped_max     = 0U;
+    f->mapped_bytes   = 0U;
+    /* Slots past the last run's own accounts describe some older layout. */
+    const uint32_t n_known = f->clean_known ? last_n_accts : 0U;
+    f->clean_known    = 0U;
+    int32_t prog_idx  = sim_snap_lookup_prog(w->snap, program_id);
+    f->prog_entry     = (prog_idx >= 0) ? &w->snap->progs[prog_idx] : NULL;
+    const TrjittSimProgram *last_prog = f->prog;    /* compared, never followed */
+    f->prog           = f->prog_entry ? f->prog_entry->p : NULL;
+    f->streak         = (f->prog != last_prog || n_accts != last_n_accts) ? 0U
+                      : (f->streak < UINT8_MAX) ? (uint8_t)(f->streak + 1U) : UINT8_MAX;
 
     /* Lay the serialized instruction input out in the frame image. Headers, duplicate markers,
      * rent epochs and the trailer always live there. An account's payload (data plus the 10,240 B
      * growth window) is staged into the image when it is small enough and the image has room;
      * otherwise it stays mapped copy-on-write and the image simply continues after it. Builtins
-     * never read payloads, so their frames stage none. */
-    const int stage_payloads = (f->prog_idx >= 0);
+     * never read payloads, so their frames stage none.
+     *
+     * A staged account's growth window has to read as zeros. It starts closed to stores, and a
+     * window that was closed during the last run needs no look at all: only the parts of it that
+     * the last layout used for something else are cleared (`sim_clear_spans`). A window opens
+     * when a program stores to it, and from then on starts open for that account slot of that
+     * program. */
+    const int stage_payloads = (f->prog != NULL);
+    const int lockstep_lane  = (w->is_simd_mode && depth == 1U);
+    const int inline_mem     = f->prog && (__atomic_load_n(&f->prog->inline_mem, __ATOMIC_RELAXED) &
+                                           (f->streak >= SIM_STREAK_MIN
+                                                ? (SIM_INLINE_ALWAYS | SIM_INLINE_STREAK)
+                                                : SIM_INLINE_ALWAYS)) != 0U;
+    const int all_open       = lockstep_lane || inline_mem;
+    const uint64_t stage_max = (inline_mem && !lockstep_lane) ? SIM_STAGE_MAX_INLINE : SIM_STAGE_MAX_ACCT;
+    const uint64_t open_slots = f->prog ? __atomic_load_n(&f->prog->pad_slots, __ATOMIC_RELAXED) : 0ULL;
     uint64_t image_room = (uint64_t)SIM_IMAGE_BYTES - 8ULL - (uint64_t)n_accts * 104ULL - 2048ULL;
     uint8_t *img = f->image;
     sim_wr64_le(img, (uint64_t)n_accts);
@@ -3684,6 +4367,10 @@ static int sim_prepare_frame(TrjittSimWorker *w,
 
     for (uint32_t i = 0U; i < n_accts; i++) {
         SimIxAcctSlot *s = &f->accts[i];
+        /* What the last run left at this slot's place in the image, if it is known to be a
+         * snapshot record's bytes. Nothing written so far reaches past `img`. */
+        const SimAcctRec *left_rec  = (i < n_known && s->staged) ? s->clean_rec : NULL;
+        const uint8_t    *left_data = s->img_data;
         memset(s, 0, sizeof(*s));
         s->acct_key_id   = acct_ids[i];
         s->tx_acct_idx   = tx_indices ? tx_indices[i] : (uint8_t)i;
@@ -3730,13 +4417,28 @@ static int sim_prepare_frame(TrjittSimWorker *w,
         sim_wr64_le(img + 80U, dlen);
         img += 88U;
 
-        if (stage_payloads && dlen <= SIM_STAGE_MAX_ACCT && s->payload_cap <= image_room) {
+        if (stage_payloads && dlen <= stage_max && s->payload_cap <= image_room) {
+            uint64_t used = s->payload_cap - TRJITT_SIM_MAX_DATA_GROWTH;
+            uint32_t pad  = (uint32_t)(img - f->image) + (uint32_t)used;
             s->staged   = 1U;
+            s->pad_open = (all_open || ((open_slots >> i) & 1ULL)) ? 1U : 0U;
             s->img_data = img;
-            sim_stage_in(w, s, dlen);
-            sim_zero_span(img + dlen, (size_t)(s->payload_cap - dlen));
+            /* Batches of quotes lay the same accounts out in the same places. */
+            if (!(left_rec && left_data == img && left_rec == sim_slot_rec(w, s) &&
+                  dlen == left_rec->data_len &&
+                  (w->cow_lines_used == 0U || !sim_cow_acct_find(w, s->acct_key_id)))) {
+                sim_stage_in(w, s, dlen);
+            }
+            if (used > dlen) memset(img + dlen, 0, (size_t)(used - dlen));
+            sim_clear_spans(f->image, old, n_old, &old_at, pad, pad + TRJITT_SIM_MAX_DATA_GROWTH);
+            f->n_closed_pads += s->pad_open ? 0U : 1U;
             img        += s->payload_cap;
             image_room -= s->payload_cap;
+        } else {
+            f->n_mapped++;
+            uint32_t d32 = (uint32_t)dlen;
+            if (d32 > f->mapped_max) f->mapped_max = d32;
+            f->mapped_bytes = (f->mapped_bytes > UINT32_MAX - d32) ? UINT32_MAX : f->mapped_bytes + d32;
         }
         s->rent_buf = img;
         sim_wr64_le(img, rent_ep);
@@ -3770,19 +4472,15 @@ static int sim_prepare_frame(TrjittSimWorker *w,
     }
     f->trailer_len = (uint64_t)tpos;
 
-    /* Every image byte of this layout was written or zero-swept above. What an earlier, longer
-     * layout left past its end is zeroed here, so the image never carries bytes between runs. */
-    uint32_t image_len = (uint32_t)((size_t)(img - f->image) + tpos);
-    if (f->image_dirty_len > image_len) {
-        sim_zero_span(f->image + image_len, (size_t)(f->image_dirty_len - image_len));
-    }
-    f->image_len       = image_len;
-    f->image_dirty_len = image_len;
+    /* Everything of this layout outside the growth windows was written above; what the last
+     * layout used past the end of this one is cleared here. */
+    f->image_len = (uint32_t)((size_t)(img - f->image) + tpos);
+    sim_clear_spans(f->image, old, n_old, &old_at, f->image_len, UINT32_MAX);
 
-    /* Initialize `TrjittNativeCtx` (zero-copy direct-mapped `ext_regions_ptr`!) */
-    TrjittNativeCtx *c = &f->native_ctx;
-    memset(c, 0, sizeof(*c));
-    uint32_t sbpf_ver = (f->prog_idx >= 0) ? w->snap->progs[f->prog_idx].sbpf_ver : 0U;
+    /* Initialize `TrjittNativeCtx` */
+    TrjittNativeCtx *c = &f->host.native;
+    memset(&f->host, 0, sizeof(f->host));
+    uint32_t sbpf_ver = f->prog ? f->prog->sbpf_ver : 0U;
     c->regs[1]  = 0x400000000ULL;
     c->regs[2]  = f->ix_data_va; /* SIMD-0449 fast instruction-data pointer! */
     c->regs[10] = 0x200000000ULL + ((sbpf_ver == 1U || sbpf_ver == 2U) ? 262144ULL : 4096ULL);
@@ -3799,8 +4497,8 @@ static int sim_prepare_frame(TrjittSimWorker *w,
     uint32_t stack_win = 0U;
     uint32_t heap_len  = 0U;
     uint32_t heap_win  = 0U;
-    if (f->prog_idx >= 0) {
-        const SimSnapProg *sp = &w->snap->progs[f->prog_idx];
+    if (f->prog) {
+        const TrjittSimProgram *sp = f->prog;
         stack_win = (sbpf_ver == 1U || sbpf_ver == 2U)
                         ? SIM_STACK_BYTES
                         : __atomic_load_n(&sp->stack_win, __ATOMIC_RELAXED);
@@ -3824,9 +4522,10 @@ static int sim_prepare_frame(TrjittSimWorker *w,
     c->heap_wptr  = f->heap_mem;
     c->heap_wlen  = heap_win;
     c->syscall_trampoline = sim_host_syscall_trampoline;
-    c->user_data          = w;
+    f->host.host_data     = w;
 
-    if (sim_rebuild_frame_ext_regions(w, f) != 0) {
+    /* A builtin works on the image headers and the overlay; only guest code needs a memory map. */
+    if (f->prog && sim_rebuild_frame_ext_regions(w, f) != 0) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE;
         return -1;
     }
@@ -3867,7 +4566,7 @@ static inline void sim_obs_restore(TrjittSimWorker *w, SimObsMark m) {
 /* True when the frame halted because a store (guest code or a syscall writing on its behalf)
  * fell on stack bytes past the frame's store window, or on a heap it holds read-only. */
 static int sim_frame_missed_store_window(const TrjittSimWorker *w, const SimCallFrame *f) {
-    const TrjittNativeCtx *c = &f->native_ctx;
+    const TrjittNativeCtx *c = &f->host.native;
     const int store_av = (c->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL &&
                           c->fault_kind == TRJITT_FAULT_STORE_AV);
     uint64_t len = c->fault_len ? c->fault_len : 1U;
@@ -3890,8 +4589,8 @@ static int sim_frame_missed_store_window(const TrjittSimWorker *w, const SimCall
 
 /* Record, for every later run of this program, the wider window the missed store needs. */
 static void sim_grow_store_window(TrjittSimWorker *w, const SimCallFrame *f) {
-    SimSnapProg *sp = (SimSnapProg *)&w->snap->progs[f->prog_idx];
-    const TrjittNativeCtx *c = &f->native_ctx;
+    TrjittSimProgram *sp = f->prog;
+    const TrjittNativeCtx *c = &f->host.native;
     const int store_av = (c->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL &&
                           c->fault_kind == TRJITT_FAULT_STORE_AV);
     if (w->heap_win_miss ||
@@ -3936,6 +4635,7 @@ static const char *sim_ix_err_display(uint32_t kind) {
         case TRJITT_SIM_IX_ERR_RENT_EPOCH_MODIFIED:        return "instruction modified rent epoch of an account";
         case TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS:    return "insufficient account keys for instruction";
         case TRJITT_SIM_IX_ERR_MAX_DATA_INCREASE_EXCEEDED: return "Accounts data allocations exceeded the maximum allowed per transaction";
+        case TRJITT_SIM_IX_ERR_INVALID_REALLOC:            return "Failed to reallocate account data";
         case TRJITT_SIM_IX_ERR_CALL_DEPTH:                 return "Cross-program invocation call depth too deep";
         case TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET:       return "Computational budget exceeded";
         case TRJITT_SIM_IX_ERR_UNSUPPORTED_PROGRAM:        return "Unsupported program id";
@@ -3971,7 +4671,7 @@ static void sim_log_consumed_and_return(TrjittSimWorker *w, const SimCallFrame *
 }
 
 static int sim_finish_sbpf_frame(TrjittSimWorker *w, SimCallFrame *f, int64_t entry_cu, const char *pid_b58) {
-    TrjittNativeCtx *c = &f->native_ctx;
+    TrjittNativeCtx *c = &f->host.native;
     w->tx_cu_remaining = c->cu;
     uint64_t consumed = (entry_cu > c->cu) ? (uint64_t)(entry_cu - c->cu) : 0ULL;
 
@@ -4005,13 +4705,42 @@ static int sim_finish_sbpf_frame(TrjittSimWorker *w, SimCallFrame *f, int64_t en
         return -1;
     }
 
-    sim_commit_frame_changes(w, f);
+    f->clean_known = 1U;
 
+    /* A callee's own frame succeeds even when its caller cannot take over the result. */
     if (w->collect_logs) {
         sim_log_consumed_and_return(w, f, consumed, entry_cu, pid_b58);
         sim_append_log(w, "Program %s success", pid_b58);
     }
+    w->commit_rc = sim_commit_frame_changes(w, f);
     return 0;
+}
+
+/* What a run teaches later runs of the same program: whether to give it one flat, writable
+ * input, which the native memory leaf needs to serve `sol_memcpy_`, `sol_memset_` and
+ * `sol_memcmp_` up to 128 bytes. The price is a sweep of every growth window before each run
+ * and, for accounts otherwise mapped, a comparison of all their bytes after it; and a copy of
+ * them before it unless the image still holds them, as it does when the same call repeats (a
+ * batch of quotes) but not when other instructions or CPIs use the frame in between. A program
+ * for which it pays only without that copy gets it in streaks only. Accounts past
+ * `SIM_STAGE_MAX_INLINE` stay mapped, and one mapped account is enough to rule the leaf out.
+ * Nanoseconds, measured on a 4 GHz Zen 5 core. */
+#define SIM_MEM_LEAF_NS  18U
+#define SIM_PAD_SWEEP_NS 75U
+#define SIM_CMP_BYTES_PER_NS 48U
+#define SIM_COPY_BYTES_PER_NS 24U
+static inline void sim_learn_frame(const SimCallFrame *f) {
+    if (f->small_mem == 0U || f->mapped_max > SIM_STAGE_MAX_INLINE ||
+        (uint64_t)f->mapped_bytes + (uint64_t)f->image_len +
+            (uint64_t)f->n_mapped * TRJITT_SIM_MAX_DATA_GROWTH > SIM_IMAGE_BYTES / 2U) {
+        return;
+    }
+    uint64_t cost = (uint64_t)(f->n_closed_pads + f->n_mapped) * SIM_PAD_SWEEP_NS +
+                    f->mapped_bytes / SIM_CMP_BYTES_PER_NS;
+    uint64_t gain = (uint64_t)f->small_mem * SIM_MEM_LEAF_NS;
+    uint32_t bits = (gain > cost + f->mapped_bytes / SIM_COPY_BYTES_PER_NS) ? SIM_INLINE_ALWAYS
+                  : (gain > cost) ? SIM_INLINE_STREAK : 0U;
+    if (bits) (void)__atomic_fetch_or(&f->prog->inline_mem, bits, __ATOMIC_RELAXED);
 }
 
 static int sim_exec_frame(TrjittSimWorker *w,
@@ -4051,8 +4780,8 @@ static int sim_exec_frame(TrjittSimWorker *w,
     const char *pid_b58 = "";
     char pid_b58_buf[45];
     if (w->collect_logs) {
-        if (f->prog_idx >= 0) {
-            pid_b58 = w->snap->progs[f->prog_idx].program_id_b58;
+        if (f->prog_entry) {
+            pid_b58 = f->prog_entry->program_id_b58;
         } else if (memcmp(program_id, SIM_SYSTEM_PROGRAM_ID, 32U) == 0) {
             pid_b58 = "11111111111111111111111111111111";
         } else {
@@ -4073,7 +4802,7 @@ static int sim_exec_frame(TrjittSimWorker *w,
     }
 
     /* sBPF Program via `trjitt` native machine code */
-    if (f->prog_idx < 0 || !w->snap->progs[f->prog_idx].jit_prog) {
+    if (!f->prog) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_UNSUPPORTED_PROGRAM;
         if (w->collect_logs) sim_log_program_failure(w, pid_b58, NULL);
         return -1;
@@ -4082,11 +4811,18 @@ static int sim_exec_frame(TrjittSimWorker *w,
     int64_t entry_cu = w->tx_cu_remaining;
     const SimUndoMark   entry_mark = sim_undo_mark(w);
     const SimObsMark    entry_obs  = sim_obs_mark(w);
+    const int64_t       entry_resize = w->tx_resize_delta;
     for (;;) {
         w->cur_depth      = depth;
         w->stack_win_miss = 0U;
         w->heap_win_miss  = 0U;
-        (void)trjitt_host_exec_program(w->snap->progs[f->prog_idx].jit_prog, &f->native_ctx);
+        if (trjitt_host_exec_program(f->prog->jit_prog, &f->host.native) < 0) {
+            /* Not a guest outcome: the code did not run, or stopped for want of memory for more
+             * code. `exit_code` and the registers mean nothing. */
+            w->engine_fail    = 1U;
+            w->pending_ix_err = TRJITT_SIM_ERR_ENGINE;
+            return -1;
+        }
         if (!sim_frame_missed_store_window(w, f)) break;
 
         /* The run stored outside a window it was given. Undo everything it did, widen the
@@ -4095,6 +4831,8 @@ static int sim_exec_frame(TrjittSimWorker *w,
         sim_obs_restore(w, entry_obs);
         sim_grow_store_window(w, f);
         w->tx_cu_remaining     = entry_cu;
+        w->tx_resize_delta     = entry_resize;
+        w->commit_rc           = 0;
         w->pending_ix_err      = TRJITT_SIM_OK;
         w->pending_custom_code = 0U;
         if (sim_prepare_frame(w, depth, outer_ix_index, program_id, n_accts,
@@ -4103,245 +4841,213 @@ static int sim_exec_frame(TrjittSimWorker *w,
             return -1;
         }
     }
+    sim_learn_frame(f);
     return sim_finish_sbpf_frame(w, f, entry_cu, pid_b58);
 }
 
-/* Core single-transaction execution against `w`'s current `sim_epoch` (optionally recording
- * an undo mark so failed intra-tx writes or failed Jito bundle steps roll back cleanly). */
-static int sim_run_tx_on_epoch(TrjittSimWorker *w,
-                               const TrjittSimTx *tx,
-                               const TrjittSimOptions *opts,
-                               int atomic_rollback_on_err,
-                               TrjittSimResult *out_res) {
-    sim_result_reset_fast(out_res);
-    TrjittSimOptions def_opts;
-    if (!opts) {
-        memset(&def_opts, 0, sizeof(def_opts));
-        def_opts.collect_logs        = 1U;
-        def_opts.collect_inner_ixs   = 1U;
-        def_opts.collect_return_data = 1U;
-        opts = &def_opts;
-    }
+/* One instruction of a message replaced for this run (a counterfactual quote). */
+typedef struct SimIxPatch {
+    uint32_t            ix_index;
+    TrjittSimCompiledIx ix;
+} SimIxPatch;
 
-    /* Agave RPC rule: `sigVerify && replaceRecentBlockhash` is rejected */
-    if (opts->sig_verify && opts->replace_recent_blockhash) {
-        out_res->err.kind = TRJITT_SIM_ERR_INVALID_PARAMS;
-        return 0;
-    }
+static inline const TrjittSimCompiledIx *sim_tx_ix(const TrjittSimTx *tx, const SimIxPatch *patch,
+                                                   uint32_t ix) {
+    return (patch && patch->ix_index == ix) ? &patch->ix : &tx->instructions[ix];
+}
 
-    /* 1. Optional Ed25519 signature verification */
-    if (opts->sig_verify) {
-        if (tx->num_required_signatures == 0U ||
-            tx->signatures_len < tx->num_required_signatures ||
-            !tx->signatures || !tx->message_bytes ||
-            tx->num_required_signatures > tx->static_accounts_len) {
-            out_res->err.kind = TRJITT_SIM_ERR_SIGNATURE_FAILURE;
-            return 0;
-        }
-        for (uint8_t s = 0U; s < tx->num_required_signatures; s++) {
-            if (!sim_ed25519_verify(tx->signatures[s], tx->static_accounts[s],
-                                    tx->message_bytes, tx->message_bytes_len)) {
-                out_res->err.kind = TRJITT_SIM_ERR_SIGNATURE_FAILURE;
-                return 0;
-            }
-        }
-    }
+/* Validate a message against `snap` and resolve it into `pt`: the header, the lookup tables, every
+ * instruction's program, account indices and data length, and the ComputeBudget instructions.
+ * Returns 0, or -1 with the transaction's error in `*err`; nothing has been executed then. */
+static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, const SimIxPatch *patch,
+                        uint32_t default_cu_limit, SimParsedTx *pt, TrjittSimErr *err) {
+    #define SIM_REJECT(KIND, IX)                                                     \
+        do { *err = (TrjittSimErr){ (KIND), (IX), 0U }; return -1; } while (0)
 
-    /* 2. Blockhash replacement or queue membership check */
-    if (opts->replace_recent_blockhash) {
-        out_res->has_replacement_blockhash = 1U;
-        memcpy(out_res->replacement_blockhash,
-               w->snap->blockhashes[w->snap->bh_count - 1U], 32U);
-        out_res->last_valid_block_height = w->snap->last_valid_block_height;
-    } else if (opts->check_blockhash) {
-        int bh_found = 0;
-        for (uint32_t b = 0U; b < w->snap->bh_count; b++) {
-            if (memcmp(w->snap->blockhashes[b], tx->recent_blockhash, 32U) == 0) {
-                bh_found = 1;
-                break;
-            }
-        }
-        if (!bh_found) {
-            out_res->err.kind = TRJITT_SIM_ERR_BLOCKHASH_NOT_FOUND;
-            return 0;
-        }
+    /* Header */
+    const uint32_t n_static = tx->static_accounts_len;
+    const uint32_t n_sigs   = tx->num_required_signatures;
+    if (n_static == 0U || n_static > TRJITT_SIM_MAX_TX_ACCOUNTS || !tx->static_accounts ||
+        n_sigs == 0U || n_sigs > n_static ||
+        tx->num_readonly_signed > n_sigs || tx->num_readonly_unsigned > n_static - n_sigs ||
+        (tx->instructions_len > 0U && !tx->instructions) ||
+        (tx->address_table_lookups_len > 0U && !tx->address_table_lookups)) {
+        SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, 0U);
     }
+    const uint32_t n_wr_signed = n_sigs - (uint32_t)tx->num_readonly_signed;
+    const uint32_t wr_unsig_end = n_static - (uint32_t)tx->num_readonly_unsigned;
+    pt->n_sigs = n_sigs;
 
-    /* 3. Resolve static accounts + v0 Address Lookup Tables */
-    uint32_t n_static = tx->static_accounts_len;
-    if (n_static == 0U || n_static > TRJITT_SIM_MAX_TX_ACCOUNTS ||
-        tx->num_required_signatures == 0U || tx->num_required_signatures > n_static) {
-        out_res->err.kind = TRJITT_SIM_ERR_INVALID_PARAMS;
-        return 0;
+    /* Static accounts, then each lookup table's writable and read-only addresses */
+    uint32_t n = 0U;
+    for (; n < n_static; n++) {
+        memcpy(pt->keys[n], tx->static_accounts[n], 32U);
+        pt->sig[n] = (n < n_sigs) ? 1U : 0U;
+        pt->wr[n]  = (n < n_wr_signed || (n >= n_sigs && n < wr_unsig_end)) ? 1U : 0U;
     }
-    uint32_t n_wr_signed = (uint32_t)tx->num_required_signatures - (uint32_t)tx->num_readonly_signed;
-    uint32_t n_unsig     = n_static - (uint32_t)tx->num_required_signatures;
-    if (tx->num_readonly_signed > tx->num_required_signatures ||
-        tx->num_readonly_unsigned > n_unsig) {
-        out_res->err.kind = TRJITT_SIM_ERR_INVALID_PARAMS;
-        return 0;
-    }
-    uint32_t n_wr_unsig = n_unsig - (uint32_t)tx->num_readonly_unsigned;
-
-    uint32_t total_accts = 0U;
-    for (uint32_t i = 0U; i < n_static; i++) {
-        memcpy(w->tx_acct_keys[total_accts], tx->static_accounts[i], 32U);
-        w->tx_acct_sig[total_accts] = (i < tx->num_required_signatures) ? 1U : 0U;
-        w->tx_acct_wr[total_accts]  =
-            (i < n_wr_signed ||
-             (i >= tx->num_required_signatures && i < tx->num_required_signatures + n_wr_unsig))
-                ? 1U : 0U;
-        total_accts++;
-    }
-
     for (uint32_t l = 0U; l < tx->address_table_lookups_len; l++) {
         const TrjittSimAltLookup *lu = &tx->address_table_lookups[l];
-        const SimSnapAlt *alt = NULL;
-        for (uint32_t a = 0U; a < w->snap->alt_count; a++) {
-            if (memcmp(w->snap->alts[a].table_key, lu->account_key, 32U) == 0) {
-                alt = &w->snap->alts[a];
-                break;
-            }
+        const SimAltTable *alt = NULL;
+        for (uint32_t a = 0U; a < snap->alt_count && !alt; a++) {
+            if (memcmp(snap->alts[a].table_key, lu->account_key, 32U) == 0) alt = snap->alts[a].t;
         }
-        if (!alt) {
-            out_res->err.kind = TRJITT_SIM_ERR_ADDRESS_LOOKUP_NOT_FOUND;
-            return 0;
-        }
-        for (uint32_t k = 0U; k < lu->writable_count; k++) {
-            uint8_t idx = lu->writable_indexes[k];
-            if (idx >= alt->addr_count || total_accts >= TRJITT_SIM_MAX_TX_ACCOUNTS) {
-                out_res->err.kind = TRJITT_SIM_ERR_ADDRESS_LOOKUP_INVALID_INDEX;
-                return 0;
+        if (!alt) SIM_REJECT(TRJITT_SIM_ERR_ADDRESS_LOOKUP_NOT_FOUND, 0U);
+        for (int writable = 1; writable >= 0; writable--) {
+            const uint8_t *indexes = writable ? lu->writable_indexes : lu->readonly_indexes;
+            const uint32_t count   = writable ? lu->writable_count   : lu->readonly_count;
+            if (count > 0U && !indexes) SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, 0U);
+            for (uint32_t k = 0U; k < count; k++) {
+                if (indexes[k] >= alt->addr_count || n >= TRJITT_SIM_MAX_TX_ACCOUNTS) {
+                    SIM_REJECT(TRJITT_SIM_ERR_ADDRESS_LOOKUP_INVALID_INDEX, 0U);
+                }
+                memcpy(pt->keys[n], alt->addresses[indexes[k]], 32U);
+                pt->sig[n] = 0U;
+                pt->wr[n]  = (uint8_t)writable;
+                n++;
             }
-            memcpy(w->tx_acct_keys[total_accts], alt->addresses[idx], 32U);
-            w->tx_acct_sig[total_accts] = 0U;
-            w->tx_acct_wr[total_accts]  = 1U;
-            total_accts++;
-        }
-        for (uint32_t k = 0U; k < lu->readonly_count; k++) {
-            uint8_t idx = lu->readonly_indexes[k];
-            if (idx >= alt->addr_count || total_accts >= TRJITT_SIM_MAX_TX_ACCOUNTS) {
-                out_res->err.kind = TRJITT_SIM_ERR_ADDRESS_LOOKUP_INVALID_INDEX;
-                return 0;
-            }
-            memcpy(w->tx_acct_keys[total_accts], alt->addresses[idx], 32U);
-            w->tx_acct_sig[total_accts] = 0U;
-            w->tx_acct_wr[total_accts]  = 0U;
-            total_accts++;
         }
     }
-    w->tx_acct_count = total_accts;
+    pt->n_accts = n;
+    for (uint32_t i = 0U; i < n; i++) {
+        int32_t sidx = sim_snap_lookup_acct(snap, pt->keys[i]);
+        pt->snap_ids[i] = (sidx >= 0) ? (uint32_t)sidx : SIM_COW_NONE;
+    }
 
-    /* 4. Pre-scan ComputeBudget instructions (heap frame, CU limit, CU price) */
-    uint32_t heap_bytes = 32768U;
-    uint32_t cu_limit   = 0U;
-    int      has_cu_lim = 0;
-    uint64_t cu_price_micro = 0ULL;
-    uint8_t  seen_cb_tag[8] = {0};
-    uint32_t non_cb_ixs = 0U;
-
+    /* Instructions */
+    pt->heap_bytes     = 32768U;
+    pt->cu_price_micro = 0ULL;
+    uint32_t cu_limit = 0U, non_cb_ixs = 0U;
+    int      has_cu_limit = 0;
+    uint8_t  seen_tag[5] = { 0 };
     for (uint32_t ix = 0U; ix < tx->instructions_len; ix++) {
-        const TrjittSimCompiledIx *ci = &tx->instructions[ix];
-        if (ci->program_id_index >= total_accts) {
-            out_res->err.kind     = TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS;
-            out_res->err.ix_index = ix;
-            return 0;
+        const TrjittSimCompiledIx *ci = sim_tx_ix(tx, patch, ix);
+        if (ci->program_id_index >= n) SIM_REJECT(TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS, ix);
+        if ((ci->accounts_len > 0U && !ci->accounts) || (ci->data_len > 0U && !ci->data)) {
+            SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, ix);
         }
-        if (memcmp(w->tx_acct_keys[ci->program_id_index], SIM_COMPUTE_BUDGET_ID, 32U) == 0) {
-            if (ci->data_len < 1U) {
-                out_res->err.kind = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
-                out_res->err.ix_index = ix;
-                return 0;
-            }
-            uint8_t tag = ci->data[0];
-            if (tag >= 1U && tag <= 4U) {
-                if (seen_cb_tag[tag]) {
-                    out_res->err.kind = TRJITT_SIM_ERR_DUPLICATE_INSTRUCTION;
-                    out_res->err.ix_index = ix;
-                    return 0;
-                }
-                seen_cb_tag[tag] = 1U;
-            }
-            if (tag == 1U && ci->data_len == 5U) {
-                uint32_t req = sim_rd32_le(ci->data + 1U);
-                if (req < 32768U || req > 262144U || (req % 1024U) != 0U) {
-                    out_res->err.kind = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
-                    out_res->err.ix_index = ix;
-                    return 0;
-                }
-                heap_bytes = req;
-            } else if (tag == 2U && ci->data_len == 5U) {
-                uint32_t lim = sim_rd32_le(ci->data + 1U);
-                if (lim > 1400000U) lim = 1400000U;
-                cu_limit   = lim;
-                has_cu_lim = 1;
-            } else if (tag == 3U && ci->data_len == 9U) {
-                cu_price_micro = sim_rd64_le(ci->data + 1U);
-            } else if (tag == 4U && ci->data_len == 5U) {
-                /* SetLoadedAccountsDataSizeLimit */
-            } else {
-                out_res->err.kind = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
-                out_res->err.ix_index = ix;
-                return 0;
-            }
-        } else {
+        if (ci->accounts_len > TRJITT_SIM_MAX_IX_ACCOUNTS) SIM_REJECT(TRJITT_SIM_IX_ERR_INVALID_ARGUMENT, ix);
+        if (ci->data_len > SIM_MAX_IX_DATA) SIM_REJECT(TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, ix);
+        for (uint32_t k = 0U; k < ci->accounts_len; k++) {
+            if (ci->accounts[k] >= n) SIM_REJECT(TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS, ix);
+        }
+        if (memcmp(pt->keys[ci->program_id_index], SIM_COMPUTE_BUDGET_ID, 32U) != 0) {
             non_cb_ixs++;
+            continue;
         }
-    }
-    if (!has_cu_lim) {
-        if (opts->default_cu_limit > 0U) {
-            cu_limit = opts->default_cu_limit;
-        } else {
-            uint64_t def = (uint64_t)non_cb_ixs * 200000ULL;
-            if (def == 0ULL) def = 200000ULL;
-            if (def > 1400000ULL) def = 1400000ULL;
-            cu_limit = (uint32_t)def;
+        const uint32_t tag = (ci->data_len > 0U) ? ci->data[0] : 0U;
+        if (tag < 1U || tag > 4U || ci->data_len != ((tag == 3U) ? 9U : 5U)) {
+            SIM_REJECT(TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, ix);
         }
+        if (seen_tag[tag]) SIM_REJECT(TRJITT_SIM_ERR_DUPLICATE_INSTRUCTION, ix);
+        seen_tag[tag] = 1U;
+        if (tag == 1U) {            /* RequestHeapFrame */
+            uint32_t req = sim_rd32_le(ci->data + 1U);
+            if (req < 32768U || req > SIM_HEAP_BYTES || (req % 1024U) != 0U) {
+                SIM_REJECT(TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, ix);
+            }
+            pt->heap_bytes = req;
+        } else if (tag == 2U) {     /* SetComputeUnitLimit */
+            cu_limit     = sim_rd32_le(ci->data + 1U);
+            has_cu_limit = 1;
+        } else if (tag == 3U) {     /* SetComputeUnitPrice */
+            pt->cu_price_micro = sim_rd64_le(ci->data + 1U);
+        }                           /* 4: SetLoadedAccountsDataSizeLimit */
     }
+    if (!has_cu_limit) {
+        cu_limit = default_cu_limit ? default_cu_limit
+                 : (non_cb_ixs == 0U) ? 200000U
+                 : (non_cb_ixs >= 7U) ? 1400000U : non_cb_ixs * 200000U;
+    }
+    pt->cu_limit = (cu_limit > 1400000U) ? 1400000U : cu_limit;
+    return 0;
+    #undef SIM_REJECT
+}
 
-    /* 5. Resolve account IDs & debit fee payer BEFORE instruction execution
-     *    (fee debit persists if instructions fail in single-tx view, while in a Jito bundle
-     *     a failed tx rolls back cleanly if `atomic_rollback_on_err` wraps the whole tx!). */
+/* The worker state every execution of a parsed transaction starts from. */
+static void sim_begin_tx(TrjittSimWorker *w, const SimParsedTx *pt, TrjittSimResult *res) {
+    w->active_res          = res;
+    w->log_buf_used        = 0U;
+    w->tx_heap_size        = pt->heap_bytes;
+    w->tx_cu_limit         = pt->cu_limit;
+    w->tx_cu_remaining     = (int64_t)pt->cu_limit;
+    w->tx_resize_delta     = 0;
+    w->commit_rc           = 0;
+    w->is_simd_mode        = 0U;
+    w->pending_ix_err      = TRJITT_SIM_OK;
+    w->pending_custom_code = 0U;
+    w->stack_win_miss      = 0U;
+    w->heap_win_miss       = 0U;
+}
+
+/* Overlay ids of the transaction's accounts. Returns -1 when the overlay is full: an id is
+ * missing then, and none may be used. */
+static int sim_resolve_accts(TrjittSimWorker *w, const SimParsedTx *pt) {
+    for (uint32_t i = 0U; i < pt->n_accts; i++) {
+        w->tx_acct_ids[i] = sim_resolve_acct_id(w, pt->keys[i], pt->snap_ids[i]);
+        if (w->tx_acct_ids[i] == SIM_COW_NONE) return -1;
+    }
+    return 0;
+}
+
+/* The engine's own limits override whatever outcome they produced. */
+static int sim_engine_limit_hit(const TrjittSimWorker *w, TrjittSimErr *err) {
+    if (w->overlay_full)     *err = (TrjittSimErr){ TRJITT_SIM_ERR_OVERLAY_CAPACITY, 0U, 0U };
+    else if (w->engine_fail) *err = (TrjittSimErr){ TRJITT_SIM_ERR_ENGINE, 0U, 0U };
+    else return 0;
+    return 1;
+}
+
+/* Execute a parsed transaction on `w`'s current epoch. `patch` must be the one it was parsed
+ * with. `atomic_rollback_on_err` undoes the fee as well when the transaction fails. */
+static int sim_exec_parsed(TrjittSimWorker *w,
+                           const TrjittSimTx *tx,
+                           const SimParsedTx *pt,
+                           const SimIxPatch *patch,
+                           const TrjittSimOptions *opts,
+                           int atomic_rollback_on_err,
+                           TrjittSimResult *out_res) {
+    /* Resolve accounts and debit the fee payer BEFORE instruction execution
+     * (fee debit persists if instructions fail in single-tx view, while in a Jito bundle
+     *  a failed tx rolls back cleanly if `atomic_rollback_on_err` wraps the whole tx!). */
     int prev_rec = w->record_undo;
     w->record_undo = atomic_rollback_on_err ? 1 : prev_rec;
     SimUndoMark tx_mark = sim_undo_mark(w);
     uint32_t cow_before = w->cow_lines_used;
-
-    for (uint32_t i = 0U; i < total_accts; i++) {
-        w->tx_acct_ids[i] = sim_resolve_acct_id(w, w->tx_acct_keys[i]);
+    if (sim_resolve_accts(w, pt) != 0) {
+        sim_undo_rollback(w, tx_mark);
+        w->record_undo = prev_rec;
+        (void)sim_engine_limit_hit(w, &out_res->err);
+        return 0;
     }
 
     /* Fee payer validation & fee debit (account 0) */
-    uint64_t fee_per_sig = (opts->lamports_per_signature == UINT64_MAX)
-                               ? 0ULL
-                               : ((opts->lamports_per_signature == 0ULL)
-                                      ? 5000ULL : opts->lamports_per_signature);
-    uint64_t priority_fee = ((uint64_t)cu_limit * cu_price_micro + 999999ULL) / 1000000ULL;
-    uint64_t total_fee = (fee_per_sig == 0ULL)
-                             ? 0ULL
-                             : (fee_per_sig * (uint64_t)tx->num_required_signatures + priority_fee);
-
+    uint64_t total_fee = 0ULL;
+    if (opts->lamports_per_signature != UINT64_MAX) {
+        uint64_t per_sig = opts->lamports_per_signature ? opts->lamports_per_signature : 5000ULL;
+        /* ceil(limit x price / 10^6), with whole lamports per unit split off so that only a price
+         * no balance could pay overflows; that saturates. */
+        uint64_t sigs = 0ULL, whole = 0ULL;
+        uint64_t part = (pt->cu_limit * (pt->cu_price_micro % 1000000ULL) + 999999ULL) / 1000000ULL;
+        if (__builtin_mul_overflow(per_sig, (uint64_t)pt->n_sigs, &sigs) ||
+            __builtin_mul_overflow((uint64_t)pt->cu_limit, pt->cu_price_micro / 1000000ULL, &whole) ||
+            __builtin_add_overflow(sigs, whole, &total_fee) ||
+            __builtin_add_overflow(total_fee, part, &total_fee)) {
+            total_fee = UINT64_MAX;
+        }
+    }
     if (total_fee > 0ULL) {
         uint8_t p_owner[32];
         uint64_t p_lam = 0ULL, p_len = 0ULL;
         uint8_t p_exec = 0U;
         sim_read_acct_meta(w, w->tx_acct_ids[0], NULL, p_owner, &p_lam, &p_len, NULL, &p_exec);
-        if (p_lam == 0ULL) {
+        uint32_t bad = (p_lam == 0ULL) ? TRJITT_SIM_ERR_ACCOUNT_NOT_FOUND
+                     : (p_exec || p_len != 0ULL || memcmp(p_owner, SIM_SYSTEM_PROGRAM_ID, 32U) != 0)
+                         ? TRJITT_SIM_ERR_INVALID_ACCOUNT_FOR_FEE
+                     : (p_lam < total_fee) ? TRJITT_SIM_ERR_INSUFFICIENT_FUNDS_FOR_FEE : TRJITT_SIM_OK;
+        if (bad != TRJITT_SIM_OK) {
             if (atomic_rollback_on_err) sim_undo_rollback(w, tx_mark);
             w->record_undo = prev_rec;
-            out_res->err.kind = TRJITT_SIM_ERR_ACCOUNT_NOT_FOUND;
-            return 0;
-        }
-        if (p_exec || p_len != 0ULL || memcmp(p_owner, SIM_SYSTEM_PROGRAM_ID, 32U) != 0) {
-            if (atomic_rollback_on_err) sim_undo_rollback(w, tx_mark);
-            w->record_undo = prev_rec;
-            out_res->err.kind = TRJITT_SIM_ERR_INVALID_ACCOUNT_FOR_FEE;
-            return 0;
-        }
-        if (p_lam < total_fee) {
-            if (atomic_rollback_on_err) sim_undo_rollback(w, tx_mark);
-            w->record_undo = prev_rec;
-            out_res->err.kind = TRJITT_SIM_ERR_INSUFFICIENT_FUNDS_FOR_FEE;
+            out_res->err.kind = bad;
             return 0;
         }
         SimMetaEntry *pm = sim_ensure_acct_meta_mut(w, w->tx_acct_ids[0]);
@@ -4355,56 +5061,30 @@ static int sim_run_tx_on_epoch(TrjittSimWorker *w,
     w->record_undo = 1;
     SimUndoMark ix_body_mark = sim_undo_mark(w);
 
-    w->active_res          = out_res;
+    sim_begin_tx(w, pt, out_res);
     w->collect_logs        = opts->collect_logs;
     w->collect_inner_ixs   = opts->collect_inner_ixs;
     w->collect_return_data = opts->collect_return_data;
-    w->log_buf_used        = 0U;
-    w->tx_heap_size        = heap_bytes;
-    w->tx_cu_limit         = cu_limit;
-    w->tx_cu_remaining     = (int64_t)cu_limit;
-    w->tx_total_growth     = 0U;
-    w->is_simd_mode        = 0U;
-    w->pending_ix_err      = TRJITT_SIM_OK;
-    w->pending_custom_code = 0U;
 
-    /* 6. Execute top-level instructions sequentially */
+    /* Execute top-level instructions sequentially */
     int tx_failed = 0;
     for (uint32_t ix = 0U; ix < tx->instructions_len; ix++) {
-        const TrjittSimCompiledIx *ci = &tx->instructions[ix];
-        if (ci->accounts_len > TRJITT_SIM_MAX_IX_ACCOUNTS) {
-            w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_ARGUMENT;
-            out_res->err.kind     = w->pending_ix_err;
-            out_res->err.ix_index = ix;
-            tx_failed = 1;
-            break;
-        }
+        const TrjittSimCompiledIx *ci = sim_tx_ix(tx, patch, ix);
         uint32_t ix_aids[TRJITT_SIM_MAX_IX_ACCOUNTS];
-        uint8_t  ix_tidx[TRJITT_SIM_MAX_IX_ACCOUNTS];
         uint8_t  ix_sig[TRJITT_SIM_MAX_IX_ACCOUNTS];
         uint8_t  ix_wr[TRJITT_SIM_MAX_IX_ACCOUNTS];
-
-        int bad_idx = 0;
         for (uint32_t k = 0U; k < ci->accounts_len; k++) {
             uint8_t ti = ci->accounts[k];
-            if (ti >= total_accts) { bad_idx = 1; break; }
             ix_aids[k] = w->tx_acct_ids[ti];
-            ix_tidx[k] = ti;
-            ix_sig[k]  = w->tx_acct_sig[ti];
-            ix_wr[k]   = w->tx_acct_wr[ti];
-        }
-        if (bad_idx) {
-            out_res->err.kind     = TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS;
-            out_res->err.ix_index = ix;
-            tx_failed = 1;
-            break;
+            ix_sig[k]  = pt->sig[ti];
+            ix_wr[k]   = pt->wr[ti];
         }
         /* Clear returnData at start of each outer instruction matching Agave `InvokeContext` */
         out_res->return_data.present = 0U;
         out_res->return_data.len     = 0U;
 
-        int rc = sim_exec_frame(w, 1U, ix, w->tx_acct_keys[ci->program_id_index],
-                                ci->accounts_len, ix_aids, ix_tidx, ix_sig, ix_wr,
+        int rc = sim_exec_frame(w, 1U, ix, pt->keys[ci->program_id_index],
+                                ci->accounts_len, ix_aids, ci->accounts, ix_sig, ix_wr,
                                 NULL, NULL, ci->data, ci->data_len);
         if (rc != 0) {
             out_res->err.kind        = (w->pending_ix_err != TRJITT_SIM_OK)
@@ -4418,20 +5098,15 @@ static int sim_run_tx_on_epoch(TrjittSimWorker *w,
     }
 
     w->cur_depth = 0U;
-    out_res->units_consumed = (w->tx_cu_remaining >= 0 && (uint64_t)w->tx_cu_remaining <= cu_limit)
-                                  ? (cu_limit - (uint64_t)w->tx_cu_remaining)
-                                  : cu_limit;
+    out_res->units_consumed = (w->tx_cu_remaining >= 0 && (uint64_t)w->tx_cu_remaining <= pt->cu_limit)
+                                  ? (pt->cu_limit - (uint64_t)w->tx_cu_remaining)
+                                  : pt->cu_limit;
     if (!opts->collect_return_data) {
         out_res->return_data.present = 0U;
         out_res->return_data.len     = 0U;
     }
 
-    if (w->overlay_full) {
-        /* An overlay table, the line arena or a frame's region table ran out: the outcome below
-         * is the engine's limit, not the transaction's. */
-        out_res->err = (TrjittSimErr){ TRJITT_SIM_ERR_OVERLAY_CAPACITY, 0U, 0U };
-        tx_failed = 1;
-    }
+    if (sim_engine_limit_hit(w, &out_res->err)) tx_failed = 1;
     if (tx_failed) {
         /* Roll back uncommitted instruction mutations */
         sim_undo_rollback(w, atomic_rollback_on_err ? tx_mark : ix_body_mark);
@@ -4488,6 +5163,58 @@ static int sim_run_tx_on_epoch(TrjittSimWorker *w,
 
     w->active_res = NULL;
     return 0;
+}
+
+/* One transaction as an RPC request states it: signatures, blockhash, validation, execution. */
+static int sim_run_tx_on_epoch(TrjittSimWorker *w,
+                               const TrjittSimTx *tx,
+                               const TrjittSimOptions *opts,
+                               int atomic_rollback_on_err,
+                               TrjittSimResult *out_res) {
+    static const TrjittSimOptions DEFAULT_OPTS = {
+        .collect_logs = 1U, .collect_inner_ixs = 1U, .collect_return_data = 1U
+    };
+    if (!opts) opts = &DEFAULT_OPTS;
+    sim_result_reset_fast(out_res);
+
+    /* Agave RPC rule: `sigVerify && replaceRecentBlockhash` is rejected */
+    if (opts->sig_verify && opts->replace_recent_blockhash) {
+        out_res->err.kind = TRJITT_SIM_ERR_INVALID_PARAMS;
+        return 0;
+    }
+    if (opts->sig_verify) {
+        if (tx->num_required_signatures == 0U ||
+            tx->signatures_len < tx->num_required_signatures ||
+            !tx->signatures || !tx->message_bytes || !tx->static_accounts ||
+            tx->num_required_signatures > tx->static_accounts_len) {
+            out_res->err.kind = TRJITT_SIM_ERR_SIGNATURE_FAILURE;
+            return 0;
+        }
+        for (uint8_t s = 0U; s < tx->num_required_signatures; s++) {
+            if (!sim_ed25519_verify(tx->signatures[s], tx->static_accounts[s],
+                                    tx->message_bytes, tx->message_bytes_len)) {
+                out_res->err.kind = TRJITT_SIM_ERR_SIGNATURE_FAILURE;
+                return 0;
+            }
+        }
+    }
+    if (opts->replace_recent_blockhash) {
+        out_res->has_replacement_blockhash = 1U;
+        memcpy(out_res->replacement_blockhash,
+               w->snap->blockhashes[w->snap->bh_count - 1U], 32U);
+        out_res->last_valid_block_height = w->snap->last_valid_block_height;
+    } else if (opts->check_blockhash) {
+        int bh_found = 0;
+        for (uint32_t b = 0U; b < w->snap->bh_count && !bh_found; b++) {
+            bh_found = memcmp(w->snap->blockhashes[b], tx->recent_blockhash, 32U) == 0;
+        }
+        if (!bh_found) {
+            out_res->err.kind = TRJITT_SIM_ERR_BLOCKHASH_NOT_FOUND;
+            return 0;
+        }
+    }
+    if (sim_parse_tx(w->snap, tx, NULL, opts->default_cu_limit, &w->parsed, &out_res->err) != 0) return 0;
+    return sim_exec_parsed(w, tx, &w->parsed, NULL, opts, atomic_rollback_on_err, out_res);
 }
 
 TRJITT_SIM_API int trjitt_sim_transaction(TrjittSimWorker *w,
@@ -4597,6 +5324,7 @@ static const char *sim_ix_err_name(uint32_t kind) {
         case TRJITT_SIM_IX_ERR_RENT_EPOCH_MODIFIED:        return "RentEpochModified";
         case TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS:    return "NotEnoughAccountKeys";
         case TRJITT_SIM_IX_ERR_MAX_DATA_INCREASE_EXCEEDED: return "MaxAccountsDataAllocationsExceeded";
+        case TRJITT_SIM_IX_ERR_INVALID_REALLOC:            return "InvalidRealloc";
         case TRJITT_SIM_IX_ERR_CALL_DEPTH:                 return "CallDepth";
         case TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET:       return "ComputationalBudgetExceeded";
         case TRJITT_SIM_IX_ERR_UNSUPPORTED_PROGRAM:        return "UnsupportedProgramId";
@@ -4621,6 +5349,8 @@ TRJITT_SIM_API size_t trjitt_sim_format_rpc_json(const TrjittSimSnapshot *snap,
                         res->err.ix_index, res->err.custom_code);
     } else if (res->err.kind == TRJITT_SIM_ERR_OVERLAY_CAPACITY) {
         sim_json_printf(&jb, "\"TrjittOverlayCapacity\"");
+    } else if (res->err.kind == TRJITT_SIM_ERR_ENGINE) {
+        sim_json_printf(&jb, "\"TrjittEngineUnavailable\"");
     } else if (res->err.kind >= 10U) {
         sim_json_printf(&jb, "{\"InstructionError\":[%u,\"%s\"]}",
                         res->err.ix_index, sim_ix_err_name(res->err.kind));
@@ -4748,6 +5478,17 @@ typedef enum SimPoolJobKind {
     SIM_JOB_STOP        = 4
 } SimPoolJobKind;
 
+/* What a helper needs to decide whether it takes part in a job, in one word: generation, thread
+ * count and kind. The caller waits only for the helpers a job names, so a helper it does not
+ * name may still be looking at job N when job N + 1 is published. Were kind and thread count
+ * separate fields, it could pair N's generation with N + 1's fields, run N + 1, and then run it
+ * again under its own generation. The other `job_*` fields are read by participants only, and
+ * the caller does not touch them while one is running. */
+#define SIM_JOB_WORD(gen, threads, kind) (((uint64_t)(gen) << 16) | ((uint64_t)(threads) << 4) | (uint64_t)(kind))
+#define SIM_JOB_GEN(word)     ((word) >> 16)
+#define SIM_JOB_THREADS(word) ((uint32_t)((word) >> 4) & 0xFFFU)
+#define SIM_JOB_KIND(word)    ((SimPoolJobKind)((word) & 0xFU))
+
 typedef struct SimThreadStats {
     uint64_t cu;
     uint64_t cow_lines;
@@ -4761,7 +5502,7 @@ struct TrjittSimEngine {
     const TrjittSimSnapshot  *snap;
     uint32_t                  num_workers;
     TrjittSimWorker         **workers;         /* Main worker per thread (`[0 .. num_workers-1]`) */
-    TrjittSimWorker         **simd_subworkers; /* Extra 7 lane workers per thread (`7 * num_workers`) */
+    TrjittSimWorker         **simd_subworkers; /* 7 more lanes per thread, each allocated on first Gear 1 use */
     pthread_t                *threads;         /* `num_workers - 1` helper pthreads */
     uint32_t                 *thread_ids;
 
@@ -4769,14 +5510,12 @@ struct TrjittSimEngine {
     trjitt_sim_gpu_quote_fn_t gpu_quote_fn;
     void                     *gpu_ctx;
 
-    /* Persistent fork-join pool. Helpers spin briefly on `job_gen` before parking on
+    /* Persistent fork-join pool. Helpers spin briefly on `job_word` before parking on
      * `cv_start`, so back-to-back batches do not pay a futex wake per helper. */
     pthread_mutex_t           mu;
     pthread_cond_t            cv_start;
     pthread_cond_t            cv_done;
-    uint64_t                  job_gen;          /* atomic */
-    SimPoolJobKind            job_kind;
-    uint32_t                  target_threads;
+    uint64_t                  job_word;         /* atomic: `SIM_JOB_WORD` of the latest job */
     uint32_t                  sleepers;         /* helpers parked on `cv_start` (under `mu`) */
     uint32_t                  started_helpers;
     uint64_t                  item_ns_kind[5];  /* per-item cost of recent batches, by job kind */
@@ -4789,6 +5528,8 @@ struct TrjittSimEngine {
 
     uint32_t                  job_gear1_native; /* Gear 1 batch runs the native 8-lane image */
     const TrjittSimTx        *job_base_tx;
+    SimParsedTx               job_parsed;       /* `job_base_tx`, validated once per batch */
+    TrjittSimErr              job_parse_err;    /* why it was rejected, if it was */
     const TrjittSimQuotePatch*job_patches;
     TrjittSimQuoteOut        *job_quote_outs;
 
@@ -4801,8 +5542,43 @@ struct TrjittSimEngine {
     uint8_t                   tail_pad[60];
 };
 
+/* Build the instruction `patch` asks for: the base instruction with some of its data bytes
+ * replaced, in `buf`. `out->ix_index` is UINT32_MAX when the quote leaves the message as it is
+ * (`data_len == 0`). Returns -1 when the patch does not fit the message. */
+static int sim_apply_quote_patch(const TrjittSimTx *tx, uint32_t n_accts,
+                                 const TrjittSimQuotePatch *patch, uint8_t buf[SIM_MAX_IX_DATA],
+                                 SimIxPatch *out) {
+    out->ix_index = UINT32_MAX;
+    if ((patch->probe_src_acct != 0xFFU && patch->probe_src_acct >= n_accts) ||
+        (patch->probe_dst_acct != 0xFFU && patch->probe_dst_acct >= n_accts)) {
+        return -1;
+    }
+    if (patch->data_len == 0U) return 0;
+    if (patch->ix_index >= tx->instructions_len || patch->data_len > sizeof(patch->bytes)) return -1;
+    const TrjittSimCompiledIx *orig = &tx->instructions[patch->ix_index];
+    if (orig->data_len > SIM_MAX_IX_DATA || patch->data_offset > orig->data_len ||
+        patch->data_len > orig->data_len - patch->data_offset) {
+        return -1;
+    }
+    memcpy(buf, orig->data, orig->data_len);
+    memcpy(buf + patch->data_offset, patch->bytes, patch->data_len);
+    out->ix_index = patch->ix_index;
+    out->ix       = *orig;
+    out->ix.data  = buf;
+    return 0;
+}
+
+/* A little-endian u64 of account `ti` as the run left it, 0 past the account's end. */
+static uint64_t sim_probe_u64(const TrjittSimWorker *w, uint32_t acct_id, uint32_t off) {
+    uint64_t len = 0ULL;
+    uint8_t  b[8];
+    sim_read_acct_meta(w, acct_id, NULL, NULL, NULL, &len, NULL, NULL);
+    if ((uint64_t)off + 8ULL > len) return 0ULL;
+    sim_cow_read_acct_bytes(w, acct_id, off, b, 8U);
+    return sim_rd64_le(b);
+}
+
 static void sim_extract_quote_out(const TrjittSimWorker *w,
-                                  const TrjittSimTx *tx,
                                   const TrjittSimQuotePatch *patch,
                                   const TrjittSimResult *res,
                                   TrjittSimQuoteOut *out) {
@@ -4814,140 +5590,156 @@ static void sim_extract_quote_out(const TrjittSimWorker *w,
     }
     if (res->err.kind != TRJITT_SIM_OK) return;
 
-    uint16_t boff = (patch->balance_offset == 0U &&
-                     (patch->probe_src_acct != 0xFFU || patch->probe_dst_acct != 0xFFU))
-                        ? 64U : patch->balance_offset;
-
-    if (patch->probe_src_acct < tx->static_accounts_len) {
-        int32_t sidx = sim_snap_lookup_acct(w->snap, tx->static_accounts[patch->probe_src_acct]);
-        if (sidx >= 0 && (uint64_t)boff + 8ULL <= w->snap->accounts[sidx].data_len) {
-            uint8_t b[8];
-            sim_cow_read_acct_bytes(w, (uint32_t)sidx, boff, b, 8U);
-            out->post_src_balance = sim_rd64_le(b);
-        }
+    const uint32_t boff = patch->balance_offset ? patch->balance_offset : 64U;
+    if (patch->probe_src_acct != 0xFFU) {
+        out->post_src_balance = sim_probe_u64(w, w->tx_acct_ids[patch->probe_src_acct], boff);
     }
-    if (patch->probe_dst_acct < tx->static_accounts_len) {
-        int32_t didx = sim_snap_lookup_acct(w->snap, tx->static_accounts[patch->probe_dst_acct]);
-        if (didx >= 0) {
-            uint64_t pre_bal = 0ULL;
-            if ((uint64_t)boff + 8ULL <= w->snap->accounts[didx].data_len) {
-                pre_bal = sim_rd64_le(w->snap->accounts[didx].data + boff);
-                uint8_t b[8];
-                sim_cow_read_acct_bytes(w, (uint32_t)didx, boff, b, 8U);
-                out->post_dst_balance = sim_rd64_le(b);
-                if (out->post_dst_balance >= pre_bal) {
-                    out->amount_out_delta = out->post_dst_balance - pre_bal;
-                }
-            }
-            if (patch->withheld_offset > 0U &&
-                (uint64_t)patch->withheld_offset + 8ULL <= w->snap->accounts[didx].data_len) {
-                uint8_t wb[8];
-                sim_cow_read_acct_bytes(w, (uint32_t)didx, patch->withheld_offset, wb, 8U);
-                out->withheld_fee = sim_rd64_le(wb);
-            }
+    if (patch->probe_dst_acct != 0xFFU) {
+        const uint32_t id = w->tx_acct_ids[patch->probe_dst_acct];
+        uint64_t pre = 0ULL;
+        if ((id & 0x80000000U) == 0U) {
+            const SimAcctRec *sa = sim_snap_acct(w->snap, id);
+            if ((uint64_t)boff + 8ULL <= sa->data_len) pre = sim_rd64_le(sa->data + boff);
         }
+        out->post_dst_balance = sim_probe_u64(w, id, boff);
+        if (out->post_dst_balance >= pre) out->amount_out_delta = out->post_dst_balance - pre;
+        if (patch->withheld_offset > 0U) out->withheld_fee = sim_probe_u64(w, id, patch->withheld_offset);
     }
 }
 
-/* Execute up to 8 counterfactual quotes of a single-instruction sBPF transaction
- * in lockstep 8-lane `AVX-512` (`ZMM`) / 4-lane `AVX2` (`YMM`) via `trjitt_simd_exec_batch`! */
+/* Counterfactual quotes pay no fee and collect nothing but return data. */
+static const TrjittSimOptions SIM_QUOTE_OPTS = {
+    .collect_return_data    = 1U,
+    .lamports_per_signature = UINT64_MAX
+};
+
+/* One quote on native `trjitt` code. The base transaction was parsed once for the whole batch;
+ * only a quote that patches a ComputeBudget instruction is parsed again. */
+static void sim_run_gear2_cow_item(TrjittSimEngine *eng, uint32_t tid, size_t idx) {
+    TrjittSimWorker *w = eng->workers[tid];
+    const TrjittSimTx *btx = eng->job_base_tx;
+    const TrjittSimQuotePatch *patch = &eng->job_patches[idx];
+    TrjittSimQuoteOut *out = &eng->job_quote_outs[idx];
+
+    if (eng->job_parse_err.kind != TRJITT_SIM_OK) {
+        memset(out, 0, sizeof(*out));
+        out->err = eng->job_parse_err;
+        return;
+    }
+    uint8_t    buf[SIM_MAX_IX_DATA];
+    SimIxPatch ip;
+    const SimParsedTx *pt = &eng->job_parsed;
+    TrjittSimErr perr = { TRJITT_SIM_ERR_INVALID_PARAMS, patch->ix_index, 0U };
+    int rc = sim_apply_quote_patch(btx, pt->n_accts, patch, buf, &ip);
+    if (rc == 0 && ip.ix_index != UINT32_MAX &&
+        memcmp(pt->keys[ip.ix.program_id_index], SIM_COMPUTE_BUDGET_ID, 32U) == 0) {
+        rc = sim_parse_tx(w->snap, btx, &ip, 0U, &w->parsed, &perr);
+        pt = &w->parsed;
+    }
+    if (rc != 0) {
+        memset(out, 0, sizeof(*out));
+        out->err = perr;
+        return;
+    }
+
+    TrjittSimResult res;
+    sim_result_reset_fast(&res);
+    trjitt_sim_worker_reset(w);
+    (void)sim_exec_parsed(w, btx, pt, &ip, &SIM_QUOTE_OPTS, 0, &res);
+    sim_extract_quote_out(w, patch, &res, out);
+    eng->thr[tid].cu        += res.units_consumed;
+    eng->thr[tid].cow_lines += res.cow_lines_dirtied;
+    trjitt_sim_result_clear(&res);
+}
+
+/* The lane workers of thread `tid`, allocated the first time the thread runs Gear 1. */
+static int sim_gear1_workers(TrjittSimEngine *eng, uint32_t tid, uint32_t lanes, TrjittSimWorker *out[8]) {
+    out[0] = eng->workers[tid];
+    for (uint32_t l = 1U; l < lanes; l++) {
+        TrjittSimWorker **sub = &eng->simd_subworkers[(size_t)tid * 7U + (l - 1U)];
+        if (!*sub) *sub = trjitt_sim_worker_new(eng->snap);
+        if (!*sub) return -1;
+        out[l] = *sub;
+    }
+    return 0;
+}
+
+/* Execute up to 8 quotes of a transaction with one sBPF instruction (first, then ComputeBudget
+ * instructions only) in lockstep. Whatever does not fit the lockstep form, down to a single
+ * lane that cannot be set up, sends the chunk to Gear 2, which reports it per quote. */
 static void sim_run_gear1_simd_chunk(TrjittSimEngine *eng,
                                      uint32_t tid,
                                      size_t base_idx,
                                      uint32_t chunk_n) {
     const TrjittSimTx *btx = eng->job_base_tx;
+    const SimParsedTx *pt  = &eng->job_parsed;
     const TrjittSimCompiledIx *ci = &btx->instructions[0];
-    const uint8_t *prog_id = btx->static_accounts[ci->program_id_index];
-    int32_t pidx = sim_snap_lookup_prog(eng->snap, prog_id);
-    const TrjittSimdProgram *simd_prog = (pidx >= 0) ? eng->snap->progs[pidx].simd_prog : NULL;
-
-    /* Precompute static signer/writable flags once for the chunk */
-    uint32_t n_static    = btx->static_accounts_len;
-    uint32_t n_wr_signed = (uint32_t)btx->num_required_signatures - (uint32_t)btx->num_readonly_signed;
-    uint32_t n_unsig     = n_static - (uint32_t)btx->num_required_signatures;
-    uint32_t n_wr_unsig  = n_unsig - (uint32_t)btx->num_readonly_unsigned;
-
-    uint32_t cu_limit = 200000U;
-    uint32_t heap_sz  = 32768U;
-    for (uint32_t ix = 1U; ix < btx->instructions_len; ix++) {
-        const TrjittSimCompiledIx *cb = &btx->instructions[ix];
-        if (memcmp(btx->static_accounts[cb->program_id_index], SIM_COMPUTE_BUDGET_ID, 32U) == 0 &&
-            cb->data_len == 5U) {
-            if (cb->data[0] == 2U) cu_limit = sim_rd32_le(cb->data + 1U);
-            else if (cb->data[0] == 1U) heap_sz = sim_rd32_le(cb->data + 1U);
-        }
-    }
-    if (cu_limit > 1400000U) cu_limit = 1400000U;
-    uint64_t cb_overhead = (uint64_t)(btx->instructions_len - 1U) * 150ULL;
-    int64_t  entry_cu    = ((uint64_t)cu_limit > cb_overhead)
-                               ? (int64_t)((uint64_t)cu_limit - cb_overhead) : 0;
-
     TrjittSimWorker *lanes_w[8]   = {0};
     TrjittNativeCtx *lane_ctxs[8] = {0};
     TrjittSimResult  lane_res[8];
-    uint8_t          patched_data[8][1024];
+    uint8_t          patched_data[8][SIM_MAX_IX_DATA];
+
+    int fits = sim_gear1_workers(eng, tid, chunk_n, lanes_w) == 0;
+    for (uint32_t l = 0U; l < chunk_n && fits; l++) {
+        SimIxPatch ip;
+        fits = sim_apply_quote_patch(btx, pt->n_accts, &eng->job_patches[base_idx + l],
+                                     patched_data[l], &ip) == 0;
+        if (fits && ip.ix_index == UINT32_MAX && ci->data_len) {
+            memcpy(patched_data[l], ci->data, ci->data_len);
+        }
+    }
 
 again:
-    for (uint32_t l = 0U; l < chunk_n; l++) {
-        TrjittSimWorker *w = (l == 0U)
-                                 ? eng->workers[tid]
-                                 : eng->simd_subworkers[(size_t)tid * 7U + (l - 1U)];
-        lanes_w[l] = w;
+    for (uint32_t l = 0U; l < chunk_n && fits; l++) {
+        TrjittSimWorker *w = lanes_w[l];
         trjitt_sim_worker_reset(w);
         sim_result_reset_fast(&lane_res[l]);
-
-        const TrjittSimQuotePatch *patch = &eng->job_patches[base_idx + l];
-        memcpy(patched_data[l], ci->data, ci->data_len);
-        if (patch->data_len > 0U && patch->data_offset + patch->data_len <= ci->data_len) {
-            memcpy(patched_data[l] + patch->data_offset, patch->bytes, patch->data_len);
-        }
-
-        uint32_t ix_aids[TRJITT_SIM_MAX_IX_ACCOUNTS];
-        uint8_t  ix_tidx[TRJITT_SIM_MAX_IX_ACCOUNTS];
-        uint8_t  ix_sig[TRJITT_SIM_MAX_IX_ACCOUNTS];
-        uint8_t  ix_wr[TRJITT_SIM_MAX_IX_ACCOUNTS];
-        for (uint32_t k = 0U; k < ci->accounts_len; k++) {
-            uint8_t ti = ci->accounts[k];
-            ix_aids[k] = sim_resolve_acct_id(w, btx->static_accounts[ti]);
-            ix_tidx[k] = ti;
-            ix_sig[k]  = (ti < btx->num_required_signatures) ? 1U : 0U;
-            ix_wr[k]   = (ti < n_wr_signed ||
-                          (ti >= btx->num_required_signatures &&
-                           ti < btx->num_required_signatures + n_wr_unsig)) ? 1U : 0U;
-        }
-
-        w->active_res          = &lane_res[l];
+        sim_begin_tx(w, pt, &lane_res[l]);
         w->collect_logs        = 0U;
         w->collect_inner_ixs   = 0U;
         w->collect_return_data = 1U;
-        w->tx_heap_size        = heap_sz;
-        w->tx_cu_limit         = cu_limit;
-        w->tx_cu_remaining     = entry_cu;
-        w->tx_total_growth     = 0U;
         w->is_simd_mode        = 1U;
         w->record_undo         = 1;   /* nested CPI frames may be re-run (`sim_exec_frame`) */
-        w->pending_ix_err      = TRJITT_SIM_OK;
-        w->pending_custom_code = 0U;
-        w->stack_win_miss      = 0U;
-        w->heap_win_miss       = 0U;
         w->cur_depth           = 1U;
 
+        uint32_t ix_aids[TRJITT_SIM_MAX_IX_ACCOUNTS];
+        uint8_t  ix_sig[TRJITT_SIM_MAX_IX_ACCOUNTS];
+        uint8_t  ix_wr[TRJITT_SIM_MAX_IX_ACCOUNTS];
         SimCallFrame *f = NULL;
-        (void)sim_prepare_frame(w, 1U, 0U, prog_id, ci->accounts_len,
-                                ix_aids, ix_tidx, ix_sig, ix_wr,
-                                NULL, NULL, patched_data[l], ci->data_len, &f);
-        lane_ctxs[l] = &f->native_ctx;
+        fits = sim_resolve_accts(w, pt) == 0;
+        for (uint32_t k = 0U; k < ci->accounts_len && fits; k++) {
+            uint8_t ti = ci->accounts[k];
+            ix_aids[k] = w->tx_acct_ids[ti];
+            ix_sig[k]  = pt->sig[ti];
+            ix_wr[k]   = pt->wr[ti];
+        }
+        fits = fits && sim_prepare_frame(w, 1U, 0U, pt->keys[ci->program_id_index], ci->accounts_len,
+                                         ix_aids, ci->accounts, ix_sig, ix_wr,
+                                         NULL, NULL, patched_data[l], ci->data_len, &f) == 0;
+        if (fits) lane_ctxs[l] = &f->host.native;
     }
 
+    TrjittSimProgram *prog = fits ? lanes_w[0]->frames[0].prog : NULL;
     TrjittSimdStats simd_st;
-    const TrjittSimd8Program *simd8_prog = (pidx >= 0 && eng->job_gear1_native)
-                                               ? sim_prog_simd8(eng->snap, pidx) : NULL;
-    if (simd8_prog != NULL) {
-        memset(&simd_st, 0, sizeof(simd_st));
-        (void)trjitt_host_exec_simd8(simd8_prog, lane_ctxs, chunk_n, NULL);
-    } else {
-        (void)trjitt_simd_exec_batch(simd_prog, lane_ctxs, chunk_n,
-                                     TRJITT_SIMD_BACKEND_AUTO, &simd_st);
+    memset(&simd_st, 0, sizeof(simd_st));
+    if (fits) {
+        const TrjittSimd8Program *simd8_prog = eng->job_gear1_native ? sim_prog_simd8(prog) : NULL;
+        if (simd8_prog != NULL) {
+            fits = trjitt_host_exec_simd8(simd8_prog, lane_ctxs, chunk_n, NULL) == 0;
+        } else {
+            fits = trjitt_simd_exec_batch(prog->simd_prog, lane_ctxs, chunk_n,
+                                          TRJITT_SIMD_BACKEND_AUTO, &simd_st) == 0;
+        }
+    }
+    if (!fits) {
+        for (uint32_t l = 0U; l < chunk_n; l++) {
+            if (lanes_w[l]) {
+                lanes_w[l]->active_res = NULL;
+                lanes_w[l]->cur_depth  = 0U;
+            }
+        }
+        for (uint32_t l = 0U; l < chunk_n; l++) sim_run_gear2_cow_item(eng, tid, base_idx + l);
+        return;
     }
     /* A lane that stored outside a window it was given widens it; every lane starts over from
      * a fresh epoch, so the whole chunk is simply run again. */
@@ -4962,68 +5754,37 @@ again:
 
     for (uint32_t l = 0U; l < chunk_n; l++) {
         TrjittSimWorker *w = lanes_w[l];
-        SimCallFrame    *f = &w->frames[0];
-        int rc = sim_finish_sbpf_frame(w, f, entry_cu, "");
-        w->cur_depth = 0U;
-        w->active_res = NULL;
-
-        uint64_t used_body = (entry_cu > f->native_ctx.cu)
-                                 ? (uint64_t)(entry_cu - f->native_ctx.cu)
-                                 : (uint64_t)entry_cu;
-        lane_res[l].units_consumed = cb_overhead + used_body;
-        if (w->overlay_full) {
-            lane_res[l].err = (TrjittSimErr){ TRJITT_SIM_ERR_OVERLAY_CAPACITY, 0U, 0U };
-        } else if (rc != 0) {
-            lane_res[l].err.kind        = (w->pending_ix_err != TRJITT_SIM_OK)
-                                              ? w->pending_ix_err
-                                              : TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE;
-            lane_res[l].err.ix_index    = 0U;
-            lane_res[l].err.custom_code = w->pending_custom_code;
+        int rc = sim_finish_sbpf_frame(w, &w->frames[0], (int64_t)pt->cu_limit, "");
+        uint32_t failed_ix = 0U;
+        /* The ComputeBudget instructions behind it: 150 units each. */
+        for (uint32_t ix = 1U; ix < btx->instructions_len && rc == 0; ix++) {
+            if (w->tx_cu_remaining < 150) {
+                w->tx_cu_remaining = 0;
+                w->pending_ix_err  = TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET;
+                failed_ix = ix;
+                rc = -1;
+            } else {
+                w->tx_cu_remaining -= 150;
+                lane_res[l].return_data.present = 0U;
+                lane_res[l].return_data.len     = 0U;
+            }
         }
-        sim_extract_quote_out(w, btx, &eng->job_patches[base_idx + l],
+        w->cur_depth  = 0U;
+        w->active_res = NULL;
+        lane_res[l].units_consumed = (w->tx_cu_remaining >= 0)
+                                         ? pt->cu_limit - (uint64_t)w->tx_cu_remaining : pt->cu_limit;
+        if (!sim_engine_limit_hit(w, &lane_res[l].err) && rc != 0) {
+            lane_res[l].err = (TrjittSimErr){
+                (w->pending_ix_err != TRJITT_SIM_OK) ? w->pending_ix_err
+                                                     : (uint32_t)TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE,
+                failed_ix, w->pending_custom_code
+            };
+        }
+        sim_extract_quote_out(w, &eng->job_patches[base_idx + l],
                               &lane_res[l], &eng->job_quote_outs[base_idx + l]);
         eng->thr[tid].cu        += lane_res[l].units_consumed;
         eng->thr[tid].cow_lines += w->cow_lines_used;
     }
-}
-
-/* Execute a slice of counterfactual quotes via Gear 2 Zero-Clone `64 B`-CoW native `trjitt`! */
-static void sim_run_gear2_cow_item(TrjittSimEngine *eng, uint32_t tid, size_t idx) {
-    TrjittSimWorker *w = eng->workers[tid];
-    const TrjittSimTx *btx = eng->job_base_tx;
-    const TrjittSimQuotePatch *patch = &eng->job_patches[idx];
-
-    TrjittSimCompiledIx local_ixs[TRJITT_SIM_MAX_TX_IXS];
-    uint8_t patched_buf[1024];
-    uint32_t nix = btx->instructions_len;
-    memcpy(local_ixs, btx->instructions, (size_t)nix * sizeof(TrjittSimCompiledIx));
-
-    if (patch->ix_index < nix && patch->data_len > 0U) {
-        const TrjittSimCompiledIx *orig = &btx->instructions[patch->ix_index];
-        if (orig->data_len <= sizeof(patched_buf) &&
-            patch->data_offset + patch->data_len <= orig->data_len) {
-            memcpy(patched_buf, orig->data, orig->data_len);
-            memcpy(patched_buf + patch->data_offset, patch->bytes, patch->data_len);
-            local_ixs[patch->ix_index].data = patched_buf;
-        }
-    }
-
-    TrjittSimTx ltx = *btx;
-    ltx.instructions = local_ixs;
-
-    TrjittSimOptions qopts;
-    memset(&qopts, 0, sizeof(qopts));
-    qopts.collect_return_data    = 1U;
-    qopts.lamports_per_signature = UINT64_MAX; /* Fee-free counterfactual quote mode */
-
-    TrjittSimResult res;
-    trjitt_sim_worker_reset(w);
-    (void)sim_run_tx_on_epoch(w, &ltx, &qopts, 0, &res);
-
-    sim_extract_quote_out(w, btx, patch, &res, &eng->job_quote_outs[idx]);
-    eng->thr[tid].cu        += res.units_consumed;
-    eng->thr[tid].cow_lines += res.cow_lines_dirtied;
-    trjitt_sim_result_clear(&res);
 }
 
 static void sim_worker_exec_job(TrjittSimEngine *eng, uint32_t tid, SimPoolJobKind kind) {
@@ -5086,34 +5847,46 @@ typedef struct SimThreadArg {
 /* About 100 us of polling on a 4 GHz core before a helper parks. */
 #define SIM_POOL_SPIN_ITERS 20000U
 
+/* A test build (`-DSIM_POOL_TEST_DELAY_US=<n>`) holds helpers up between noticing a job and acting
+ * on it, which is where a stale helper meets the next job. */
+#ifdef SIM_POOL_TEST_DELAY_US
+#define SIM_POOL_TEST_DELAY(tid)                                                          \
+    do {                                                                                  \
+        struct timespec _d = { 0, (long)(((tid) % 4U) * (SIM_POOL_TEST_DELAY_US) * 1000L) }; \
+        nanosleep(&_d, NULL);                                                             \
+    } while (0)
+#else
+#define SIM_POOL_TEST_DELAY(tid) ((void)(tid))
+#endif
+
 static void *sim_pool_thread_main(void *arg) {
     SimThreadArg *ta = (SimThreadArg *)arg;
     TrjittSimEngine *eng = ta->eng;
     uint32_t tid = ta->tid;
     free(ta);
 
-    uint64_t seen_gen = 0ULL;
+    uint64_t seen = 0ULL;
     for (;;) {
-        uint64_t gen = seen_gen;
+        uint64_t word = seen;
         for (uint32_t spin = 0U; spin < SIM_POOL_SPIN_ITERS; spin++) {
-            gen = __atomic_load_n(&eng->job_gen, __ATOMIC_ACQUIRE);
-            if (gen != seen_gen) break;
+            word = __atomic_load_n(&eng->job_word, __ATOMIC_ACQUIRE);
+            if (word != seen) break;
             SIM_CPU_RELAX();
         }
-        if (gen == seen_gen) {
+        if (word == seen) {
             pthread_mutex_lock(&eng->mu);
             eng->sleepers++;
-            while ((gen = __atomic_load_n(&eng->job_gen, __ATOMIC_ACQUIRE)) == seen_gen) {
+            while ((word = __atomic_load_n(&eng->job_word, __ATOMIC_ACQUIRE)) == seen) {
                 pthread_cond_wait(&eng->cv_start, &eng->mu);
             }
             eng->sleepers--;
             pthread_mutex_unlock(&eng->mu);
         }
-        seen_gen = gen;
-        SimPoolJobKind kind = eng->job_kind;
-        if (kind == SIM_JOB_STOP) break;
-        if (tid < eng->target_threads) {
-            sim_worker_exec_job(eng, tid, kind);
+        seen = word;
+        SIM_POOL_TEST_DELAY(tid);
+        if (SIM_JOB_KIND(word) == SIM_JOB_STOP) break;
+        if (tid < SIM_JOB_THREADS(word)) {
+            sim_worker_exec_job(eng, tid, SIM_JOB_KIND(word));
             if (__atomic_sub_fetch(&eng->active_helpers, 1U, __ATOMIC_ACQ_REL) == 0U) {
                 pthread_mutex_lock(&eng->mu);
                 pthread_cond_signal(&eng->cv_done);
@@ -5158,13 +5931,6 @@ TRJITT_SIM_API TrjittSimEngine *trjitt_sim_engine_new(const TrjittSimSnapshot *s
             trjitt_sim_engine_free(eng);
             return NULL;
         }
-        for (uint32_t l = 0U; l < 7U; l++) {
-            eng->simd_subworkers[(size_t)i * 7U + l] = trjitt_sim_worker_new(snap);
-            if (!eng->simd_subworkers[(size_t)i * 7U + l]) {
-                trjitt_sim_engine_free(eng);
-                return NULL;
-            }
-        }
     }
 
     if (num_workers > 1U) {
@@ -5192,8 +5958,8 @@ TRJITT_SIM_API void trjitt_sim_engine_free(TrjittSimEngine *eng) {
     if (!eng) return;
     if (eng->threads) {
         pthread_mutex_lock(&eng->mu);
-        eng->job_kind = SIM_JOB_STOP;
-        __atomic_add_fetch(&eng->job_gen, 1ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&eng->job_word,
+                         SIM_JOB_WORD(SIM_JOB_GEN(eng->job_word) + 1ULL, 0U, SIM_JOB_STOP), __ATOMIC_RELEASE);
         pthread_cond_broadcast(&eng->cv_start);
         pthread_mutex_unlock(&eng->mu);
         for (uint32_t i = 0U; i < eng->started_helpers; i++) {
@@ -5243,7 +6009,8 @@ TRJITT_SIM_API int trjitt_sim_engine_update_snapshot(TrjittSimEngine *eng,
     for (uint32_t i = 0U; i < eng->num_workers; i++) {
         (void)trjitt_sim_worker_bind_snapshot(eng->workers[i], snap);
         for (uint32_t l = 0U; l < 7U; l++) {
-            (void)trjitt_sim_worker_bind_snapshot(eng->simd_subworkers[(size_t)i * 7U + l], snap);
+            TrjittSimWorker *sub = eng->simd_subworkers[(size_t)i * 7U + l];
+            if (sub) (void)trjitt_sim_worker_bind_snapshot(sub, snap);
         }
     }
     return 0;
@@ -5282,10 +6049,9 @@ static uint32_t sim_dispatch_pool(TrjittSimEngine *eng, SimPoolJobKind kind, uin
         sim_worker_exec_job(eng, 0U, kind);
     } else {
         pthread_mutex_lock(&eng->mu);
-        eng->job_kind       = kind;
-        eng->target_threads = use_threads;
         __atomic_store_n(&eng->active_helpers, use_threads - 1U, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&eng->job_gen, 1ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&eng->job_word,
+                         SIM_JOB_WORD(SIM_JOB_GEN(eng->job_word) + 1ULL, use_threads, kind), __ATOMIC_RELEASE);
         if (eng->sleepers > 0U) pthread_cond_broadcast(&eng->cv_start);
         pthread_mutex_unlock(&eng->mu);
 
@@ -5345,18 +6111,12 @@ TRJITT_SIM_API int trjitt_sim_batch_transactions(TrjittSimEngine *eng,
     return 0;
 }
 
-static int sim_tx_is_homogeneous_single_sbpf(const TrjittSimSnapshot *snap,
-                                             const TrjittSimTx *tx) {
-    if (!tx || tx->instructions_len == 0U || tx->address_table_lookups_len > 0U) return 0;
-    const TrjittSimCompiledIx *ix0 = &tx->instructions[0];
-    if (ix0->program_id_index >= tx->static_accounts_len) return 0;
-    if (sim_snap_lookup_prog(snap, tx->static_accounts[ix0->program_id_index]) < 0) return 0;
+/* Gear 1 takes one sBPF instruction followed by ComputeBudget instructions only. */
+static int sim_fits_gear1(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, const SimParsedTx *pt) {
+    if (tx->instructions_len == 0U) return 0;
+    if (sim_snap_lookup_prog(snap, pt->keys[tx->instructions[0].program_id_index]) < 0) return 0;
     for (uint32_t i = 1U; i < tx->instructions_len; i++) {
-        const TrjittSimCompiledIx *ci = &tx->instructions[i];
-        if (ci->program_id_index >= tx->static_accounts_len) return 0;
-        if (memcmp(tx->static_accounts[ci->program_id_index], SIM_COMPUTE_BUDGET_ID, 32U) != 0) {
-            return 0;
-        }
+        if (memcmp(pt->keys[tx->instructions[i].program_id_index], SIM_COMPUTE_BUDGET_ID, 32U) != 0) return 0;
     }
     return 1;
 }
@@ -5372,7 +6132,10 @@ TRJITT_SIM_API int trjitt_sim_quote_batch(TrjittSimEngine *eng,
     if (!eng || !base_tx || (count > 0U && (!patches || !out_quotes))) return -1;
     if (count == 0U) return 0;
 
-    int can_gear1 = sim_tx_is_homogeneous_single_sbpf(eng->snap, base_tx);
+    /* No job is running here, so the job fields are this call's to write. */
+    eng->job_parse_err = (TrjittSimErr){ 0U, 0U, 0U };
+    int can_gear1 = sim_parse_tx(eng->snap, base_tx, NULL, 0U, &eng->job_parsed, &eng->job_parse_err) == 0 &&
+                    sim_fits_gear1(eng->snap, base_tx, &eng->job_parsed);
     for (size_t i = 0U; i < count && can_gear1; i++) {
         if (patches[i].ix_index != 0U) can_gear1 = 0;
     }
@@ -5397,9 +6160,9 @@ TRJITT_SIM_API int trjitt_sim_quote_batch(TrjittSimEngine *eng,
      * calling thread) and the lockstep interpreter otherwise or when asked for by name. */
     uint32_t gear1_native = 0U;
     if (gear == TRJITT_SIM_GEAR_1_SIMD) {
-        const TrjittSimCompiledIx *ix0 = &base_tx->instructions[0];
-        int32_t pidx = sim_snap_lookup_prog(eng->snap, base_tx->static_accounts[ix0->program_id_index]);
-        gear1_native = (pidx >= 0 && sim_prog_simd8(eng->snap, pidx) != NULL) ? 1U : 0U;
+        int32_t pidx = sim_snap_lookup_prog(
+            eng->snap, eng->job_parsed.keys[base_tx->instructions[0].program_id_index]);
+        gear1_native = (pidx >= 0 && sim_prog_simd8(eng->snap->progs[pidx].p) != NULL) ? 1U : 0U;
     } else if (gear == TRJITT_SIM_GEAR_1_LOCKSTEP) {
         gear = TRJITT_SIM_GEAR_1_SIMD;
     }

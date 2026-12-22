@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #define CABI_CACHE_SLOTS 2048U
 #define CABI_CACHE_MASK (CABI_CACHE_SLOTS - 1U)
@@ -10,9 +11,11 @@
 
 typedef struct {
     uint64_t h1, h2, len;
+    const uint8_t *content;  /* `len` bytes the object was compiled from; `obj` owns them */
     uint64_t entry_pc, rodata_vaddr;
     struct CabiCodeObj *obj; /* NULL terminates a probe chain */
     uint32_t sbpf_ver;
+    uint32_t mode;
     uint8_t accessed;
 } CabiCacheEntry;
 
@@ -21,18 +24,20 @@ typedef struct {
     uint32_t count, hand;
 } CabiCache;
 
-/* Caller holds the read or write lock. ELF metadata comes from the image,
+/* Caller holds the read or write lock. The hashes only locate candidates: an entry is returned
+ * when its bytes, length and mode are the ones asked for. ELF metadata comes from the image,
  * whereas raw code needs the entry PC and version as additional keys. */
 static inline const CabiCacheEntry *cabi_cache_find(
-    CabiCache *cache, uint64_t h1, uint64_t h2, uint64_t len,
-    int raw, uint64_t entry_pc, uint32_t sbpf_ver
+    CabiCache *cache, uint64_t h1, uint64_t h2, const uint8_t *content, uint64_t len,
+    uint32_t mode, int raw, uint64_t entry_pc, uint32_t sbpf_ver
 ) {
     uint32_t i = (uint32_t)h1 & CABI_CACHE_MASK;
     for (;; i = (i + 1) & CABI_CACHE_MASK) {
         CabiCacheEntry *e = &cache->entries[i];
         if (!e->obj) return NULL;
-        if (e->h1 == h1 && e->h2 == h2 && e->len == len &&
-            (!raw || (e->entry_pc == entry_pc && e->sbpf_ver == sbpf_ver))) {
+        if (e->h1 == h1 && e->h2 == h2 && e->len == len && e->mode == mode &&
+            (!raw || (e->entry_pc == entry_pc && e->sbpf_ver == sbpf_ver)) &&
+            memcmp(e->content, content, (size_t)len) == 0) {
             /* Readers can race only with other readers on this byte. */
             __atomic_store_n(&e->accessed, 1, __ATOMIC_RELAXED);
             return e;

@@ -294,6 +294,9 @@ static void cabi_detach_owned_worker_thread(void) {
 
 /* ============================================================================
  * Fast 128-bit content hash (32-byte unrolled folding + fast zero-block skip)
+ *
+ * It picks the cache slot and nothing more: collisions are easy to construct, and program bytes
+ * come from whoever deployed them, so a lookup also compares the content (`cabi_cache_find`).
  * ============================================================================ */
 
 static inline uint64_t cabi_mix64(uint64_t z) {
@@ -507,6 +510,7 @@ typedef struct LazyImage {
     struct LazyImage *next;
     void *base;
     size_t length;
+    int in_reserve; /* code in `g_lazy_reserve`, not a mapping of its own */
 } LazyImage;
 
 typedef struct {
@@ -520,7 +524,6 @@ typedef struct CabiLazy {
     LazyPage **pages;
     LazyImage *images;
     size_t slots, active, page_size;
-    int broken;
     void *runtime;
     const uint8_t *index;
 } CabiLazy;
@@ -534,6 +537,53 @@ extern lean_obj_res trjitt_compact_runtime_workers(uint32_t, lean_obj_arg, uint6
 extern lean_obj_res trjitt_lazy_runtime(lean_obj_arg, uint64_t, uint64_t, uint64_t);
 extern lean_obj_res trjitt_lazy_function(lean_obj_arg, uint32_t, uint8_t, uint64_t,
                                          uint64_t, lean_obj_arg, lean_obj_arg);
+
+/* A last place to put code. Resolving a fragment happens in the middle of a guest run, which has
+ * already changed guest memory and cannot be started over by us, so running out of mappings at
+ * that point must not end it. One region is mapped, executable, when the process creates its
+ * first lazy handle, along with a second, normally inaccessible view of the same pages; a
+ * fragment whose own pages cannot be had is written through that view. Making it writable and
+ * inaccessible again changes one whole mapping and so needs no new one. The space is handed out
+ * front to back and reused once no live handle has code in it. */
+#if defined(__linux__) && defined(__x86_64__) && defined(MFD_CLOEXEC)
+#define LAZY_RESERVE_BYTES (8U << 20)
+static struct {
+    pthread_mutex_t lock;
+    uint8_t        *rx, *rw;    /* the two views; NULL when the kernel refused them */
+    size_t          used;
+    size_t          images;     /* live fragments */
+} g_lazy_reserve = { .lock = PTHREAD_MUTEX_INITIALIZER };
+static pthread_once_t g_lazy_reserve_once = PTHREAD_ONCE_INIT;
+
+static void lazy_reserve_init(void) {
+    int fd = memfd_create("trjitt-code", MFD_CLOEXEC);
+    if (fd < 0) return;
+    if (ftruncate(fd, LAZY_RESERVE_BYTES) == 0) {
+        void *rx = mmap(NULL, LAZY_RESERVE_BYTES, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        void *rw = mmap(NULL, LAZY_RESERVE_BYTES, PROT_NONE, MAP_SHARED, fd, 0);
+        if (rx != MAP_FAILED && rw != MAP_FAILED && trjitt_wx_ptr_below_la48(rx, LAZY_RESERVE_BYTES)) {
+            g_lazy_reserve.rx = (uint8_t *)rx;
+            g_lazy_reserve.rw = (uint8_t *)rw;
+        } else {
+            if (rx != MAP_FAILED) munmap(rx, LAZY_RESERVE_BYTES);
+            if (rw != MAP_FAILED) munmap(rw, LAZY_RESERVE_BYTES);
+        }
+    }
+    close(fd);
+}
+
+static void lazy_reserve_release(void) {
+    pthread_mutex_lock(&g_lazy_reserve.lock);
+    if (--g_lazy_reserve.images == 0) g_lazy_reserve.used = 0;
+    pthread_mutex_unlock(&g_lazy_reserve.lock);
+}
+#define LAZY_RESERVE 1
+#else
+#define LAZY_RESERVE 0
+static void lazy_reserve_init(void) {}
+static void lazy_reserve_release(void) {}
+static pthread_once_t g_lazy_reserve_once = PTHREAD_ONCE_INIT;
+#endif
 
 static size_t lazy_total_mapped_bytes(const CabiLazy *p) {
     size_t sum = 0;
@@ -553,7 +603,8 @@ static void lazy_destroy(CabiLazy *p) {
     while (p->images) {
         LazyImage *im = p->images;
         p->images = im->next;
-        trjitt_wx_unmap(im->base, im->length);
+        if (im->in_reserve) lazy_reserve_release();
+        else trjitt_wx_unmap(im->base, im->length);
         free(im);
     }
     if (p->helpers) lean_dec_ref(p->helpers);
@@ -573,6 +624,7 @@ static void *lazy_publish(CabiLazy *p, lean_object *code) {
         free(im);
         return NULL;
     }
+    im->in_reserve = 0;
     im->next = p->images;
     p->images = im;
     __atomic_fetch_add(&p->active, n, __ATOMIC_RELEASE);
@@ -655,13 +707,74 @@ static void lazy_bind_links_at(CabiLazy *p, uint8_t *dst_base, lean_object *code
     }
 }
 
+/* Link the fragment for `pc` at an address of its own and publish it there. Returns its address
+ * and the link result `*out_r` (code, entries, links; to be released), or NULL with nothing
+ * changed. Under `p->lock`. */
+static void *lazy_place_own_pages(CabiLazy *p, uint32_t pc, uint32_t slow, LazyImage *im,
+                                  lean_object **out_r) {
+    size_t cap = 0, need = p->page_size;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        void *dst = lazy_alloc_rw_pages(need, p->page_size, &cap);
+        if (!dst) return NULL;
+        lean_object *r = lazy_link_at(p, pc, slow, (uintptr_t)dst);
+        lean_object *code = lean_ctor_get(r, 0);
+        size_t n = lean_sarray_size(code);
+        if (n > 0 && n <= cap) {
+            lazy_bind_links_at(p, (uint8_t *)dst, code, lean_ctor_get(r, 2));
+            if (lazy_seal_rx_pages(dst, lean_sarray_cptr(code), n, cap) == 0) {
+                *im = (LazyImage){ p->images, dst, cap, 0 };
+                *out_r = r;
+                return dst;
+            }
+            attempt = 2;
+        }
+        munmap(dst, cap);
+        lean_dec_ref(r);
+        if (n == 0) return NULL;
+        need = n;
+    }
+    return NULL;
+}
+
+static void *lazy_place_in_reserve(CabiLazy *p, uint32_t pc, uint32_t slow, LazyImage *im,
+                                   lean_object **out_r) {
+    void *fn = NULL;
+#if LAZY_RESERVE
+    pthread_mutex_lock(&g_lazy_reserve.lock);
+    size_t at = (g_lazy_reserve.used + 63U) & ~(size_t)63U;
+    if (g_lazy_reserve.rx && at < LAZY_RESERVE_BYTES) {
+        uint8_t *dst = g_lazy_reserve.rx + at;
+        lean_object *r = lazy_link_at(p, pc, slow, (uintptr_t)dst);
+        lean_object *code = lean_ctor_get(r, 0);
+        size_t n = lean_sarray_size(code);
+        if (n > 0 && n <= LAZY_RESERVE_BYTES - at &&
+            mprotect(g_lazy_reserve.rw, LAZY_RESERVE_BYTES, PROT_READ | PROT_WRITE) == 0) {
+            lazy_bind_links_at(p, dst, code, lean_ctor_get(r, 2));
+            memcpy(g_lazy_reserve.rw + at, lean_sarray_cptr(code), n);
+            (void)mprotect(g_lazy_reserve.rw, LAZY_RESERVE_BYTES, PROT_NONE);
+            trjitt_wx_sync_icache(dst, n);
+            g_lazy_reserve.used = at + n;
+            g_lazy_reserve.images++;
+            *im = (LazyImage){ p->images, dst, n, 1 };
+            *out_r = r;
+            fn = dst;
+        } else {
+            lean_dec_ref(r);
+        }
+    }
+    pthread_mutex_unlock(&g_lazy_reserve.lock);
+#else
+    (void)p; (void)pc; (void)slow; (void)im; (void)out_r;
+#endif
+    return fn;
+}
+
+/* Called by emitted code for a block it has no address for. NULL stops the run with -10; it is
+ * returned only when neither pages nor reserve could be had, records nothing, and the next
+ * request for the same block tries again. */
 static void *lazy_resolve(CabiLazy *p, uint32_t pc, uint32_t slow) {
     if (pc >= p->slots) return NULL;
     pthread_mutex_lock(&p->lock);
-    if (__atomic_load_n(&p->broken, __ATOMIC_RELAXED)) {
-        pthread_mutex_unlock(&p->lock);
-        return NULL;
-    }
     LazyPage *page = p->pages[pc >> 8];
     if (!page) {
         page = calloc(1, sizeof(*page));
@@ -708,43 +821,20 @@ static void *lazy_resolve(CabiLazy *p, uint32_t pc, uint32_t slow) {
             pthread_mutex_unlock(&p->lock);
             return NULL;
         }
-        size_t cap = 0;
-        void *dst = lazy_alloc_rw_pages(p->page_size, p->page_size, &cap);
-        lean_object *r = dst ? lazy_link_at(p, pc, slow, (uintptr_t)dst) : NULL;
-        if (r) {
-            size_t n = lean_sarray_size(lean_ctor_get(r, 0));
-            if (n > cap) {
-                munmap(dst, cap);
-                dst = NULL;
-                cap = 0;
-                lean_dec_ref(r);
-                r = NULL;
-                dst = lazy_alloc_rw_pages(n, p->page_size, &cap);
-                if (dst) r = lazy_link_at(p, pc, slow, (uintptr_t)dst);
-            }
-        }
-        if (r && dst) {
-            lean_object *code = lean_ctor_get(r, 0);
+        LazyImage *im = malloc(sizeof(*im));
+        lean_object *r = NULL;
+        if (im) fn = lazy_place_own_pages(p, pc, slow, im, &r);
+        if (im && !fn) fn = lazy_place_in_reserve(p, pc, slow, im, &r);
+        if (!fn) {
+            free(im);
+        } else {
             lean_object *entries = lean_ctor_get(r, 1);
-            size_t n = lean_sarray_size(code);
-            LazyImage *im = (n > 0 && n <= cap) ? malloc(sizeof(*im)) : NULL;
-            if (im) {
-                lazy_bind_links_at(p, (uint8_t *)dst, code, lean_ctor_get(r, 2));
-                if (lazy_seal_rx_pages(dst, lean_sarray_cptr(code), n, cap) == 0) {
-                    *im = (LazyImage){ p->images, dst, cap };
-                    p->images = im;
-                    fn = dst;
-                    dst = NULL;
-                    __atomic_fetch_add(&p->active, n, __ATOMIC_RELEASE);
-                } else {
-                    free(im);
-                    __atomic_store_n(&p->broken, 1, __ATOMIC_RELEASE);
-                }
+            size_t n = lean_sarray_size(lean_ctor_get(r, 0));
+            p->images = im;
+            __atomic_fetch_add(&p->active, n, __ATOMIC_RELEASE);
+            if (slow) {
+                __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
             } else {
-                __atomic_store_n(&p->broken, 1, __ATOMIC_RELEASE);
-            }
-            if (fn && slow) __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
-            if (fn && !slow) {
                 for (size_t i = 0; i + 8 <= lean_sarray_size(entries); i += 8) {
                     uint32_t key, off;
                     memcpy(&key, lean_sarray_cptr(entries) + i, 4);
@@ -760,11 +850,8 @@ static void *lazy_resolve(CabiLazy *p, uint32_t pc, uint32_t slow) {
                     __atomic_store_n(&q->entry[key & 255], (uint8_t *)fn + off, __ATOMIC_RELEASE);
                 }
             }
-        } else {
-            __atomic_store_n(&p->broken, 1, __ATOMIC_RELEASE);
+            lean_dec_ref(r);
         }
-        if (dst) munmap(dst, cap);
-        if (r) lean_dec_ref(r);
     }
     pthread_mutex_unlock(&p->lock);
     return fn;
@@ -814,7 +901,7 @@ static void *start_runtime(CabiLazy *p, int compact, uint32_t workers) {
  * and outer generation `pin_state` prevents `lazy_destroy` while active. */
 static int64_t lazy_run(CabiLazy *p, TrjittNativeCtx *ctx) {
     void *fn = start_runtime(p, 0, 1U);
-    if (!fn || __atomic_load_n(&p->broken, __ATOMIC_ACQUIRE)) return -10;
+    if (!fn) return -10;
     ((trjitt_fn_t)fn)(ctx);
     return ctx->exit_code == UINT32_MAX ? -10 : (int64_t)ctx->exit_code;
 }
@@ -866,6 +953,7 @@ typedef struct CabiCodeObj {
     uint8_t     *rodata_buf;
     uint64_t     rodata_len;
     lean_object *ro_owner;   /* keeps borrowed Lean rodata ByteArray alive across Lazy retirement */
+    uint8_t     *cache_key;  /* the bytes this object was compiled from, when it is in a cache */
     uint32_t     refcnt;     /* manipulated exclusively via __atomic_* */
     uint8_t      abandoned;  /* set to 1 on handle free / cache eviction to skip queued bg work */
 } CabiCodeObj;
@@ -974,6 +1062,7 @@ static void cabi_code_obj_destroy(CabiCodeObj *obj) {
     } else {
         free(obj->rodata_buf);
     }
+    free(obj->cache_key);
     free(obj);
 }
 
@@ -1773,6 +1862,7 @@ static int64_t lazy_prepare(
     p->slots = slots;
     p->page_size = trjitt_wx_page_size();
     size_t mask_size = (slots + 7) / 8;
+    (void)pthread_once(&g_lazy_reserve_once, lazy_reserve_init);
     p->published = lean_alloc_sarray(1, mask_size, mask_size);
     memset(lean_sarray_cptr(p->published), 0, mask_size);
     lean_mark_mt(p->published);
@@ -2057,6 +2147,14 @@ TRJITT_CABI_API int64_t lean_svm_jit_compile_block(
     return (int64_t)n_len;
 }
 
+/* Keep a copy of the bytes `obj` was compiled from, for later lookups to compare with. */
+static int cabi_set_cache_key(CabiCodeObj *obj, const uint8_t *bytes, uint64_t len) {
+    obj->cache_key = (uint8_t *)malloc((size_t)len);
+    if (obj->cache_key == NULL) return 0;
+    memcpy(obj->cache_key, bytes, (size_t)len);
+    return 1;
+}
+
 TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
     const uint8_t *code,
     uint64_t code_len,
@@ -2084,7 +2182,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
 
     /* Fast path: concurrent cache lookup under a read lock (ZERO mutex serialization across threads!). */
     pthread_rwlock_rdlock(&g_cabi_rwlock);
-    const CabiCacheEntry *hit = cabi_cache_find(&g_code_cache, h1, h2, code_len, 1, entry_pc, sbpf_ver);
+    const CabiCacheEntry *hit = cabi_cache_find(&g_code_cache, h1, h2, code, code_len, mode, 1, entry_pc, sbpf_ver);
     CabiCodeObj *obj = NULL;
     if (hit != NULL) {
         obj = hit->obj;
@@ -2105,9 +2203,13 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
     CabiCodeObj *fresh = NULL;
     int64_t status = cabi_compile(in, mode, &fresh, NULL);
     if (status) return status;
+    if (!cabi_set_cache_key(fresh, code, code_len)) {
+        cabi_code_obj_release(fresh);
+        return -10;
+    }
 
     pthread_rwlock_wrlock(&g_cabi_rwlock);
-    const CabiCacheEntry *existing = cabi_cache_find(&g_code_cache, h1, h2, code_len, 1, entry_pc, sbpf_ver);
+    const CabiCacheEntry *existing = cabi_cache_find(&g_code_cache, h1, h2, code, code_len, mode, 1, entry_pc, sbpf_ver);
     if (existing != NULL) {
         obj = existing->obj;
         cabi_code_obj_retain(obj);
@@ -2117,7 +2219,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_native(
         obj = fresh; /* caller retains fresh's initial refcnt == 1 */
         cabi_code_obj_retain(obj);
         CabiCodeObj *victim = cabi_cache_insert(&g_code_cache, (CabiCacheEntry){
-            .h1 = h1, .h2 = h2, .len = code_len, .entry_pc = entry_pc,
+            .h1 = h1, .h2 = h2, .content = obj->cache_key, .len = code_len, .mode = mode, .entry_pc = entry_pc,
             .sbpf_ver = sbpf_ver, .rodata_vaddr = rodata_vaddr, .obj = obj
         });
         pthread_rwlock_unlock(&g_cabi_rwlock);
@@ -2150,7 +2252,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
 
     /* Fast path: concurrent cache lookup under a read lock -> sub-microsecond native execution! */
     pthread_rwlock_rdlock(&g_cabi_rwlock);
-    const CabiCacheEntry *hit = cabi_cache_find(&g_elf_cache, h1, h2, elf_len, 0, 0, 0);
+    const CabiCacheEntry *hit = cabi_cache_find(&g_elf_cache, h1, h2, elf, elf_len, mode, 0, 0, 0);
     CabiCodeObj *obj = NULL;
     uint64_t entry_pc_cached = 0;
     uint64_t ro_vaddr_cached = 0;
@@ -2179,9 +2281,13 @@ TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
         elf, elf_len, arch, mode, &fresh, &sbpf_ver, &entry_pc, &rodata_vaddr
     );
     if (status != 0) return status;
+    if (!cabi_set_cache_key(fresh, elf, elf_len)) {
+        cabi_code_obj_release(fresh);
+        return -10;
+    }
 
     pthread_rwlock_wrlock(&g_cabi_rwlock);
-    const CabiCacheEntry *existing = cabi_cache_find(&g_elf_cache, h1, h2, elf_len, 0, 0, 0);
+    const CabiCacheEntry *existing = cabi_cache_find(&g_elf_cache, h1, h2, elf, elf_len, mode, 0, 0, 0);
     if (existing != NULL) {
         obj             = existing->obj;
         entry_pc_cached = existing->entry_pc;
@@ -2195,7 +2301,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_run_elf(
         ro_vaddr_cached = rodata_vaddr;
         cabi_code_obj_retain(obj);
         CabiCodeObj *victim = cabi_cache_insert(&g_elf_cache, (CabiCacheEntry){
-            .h1 = h1, .h2 = h2, .len = elf_len, .entry_pc = entry_pc,
+            .h1 = h1, .h2 = h2, .content = obj->cache_key, .len = elf_len, .mode = mode, .entry_pc = entry_pc,
             .sbpf_ver = sbpf_ver, .rodata_vaddr = rodata_vaddr, .obj = obj
         });
         pthread_rwlock_unlock(&g_cabi_rwlock);

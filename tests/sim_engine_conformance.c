@@ -869,6 +869,7 @@ static void test_stack_heap_hygiene(void) {
  * here and compared field by field. `cu_cap` variants stop the transaction halfway through
  * its compute budget, so the failure path (error, truncated logs, units) is compared too.
  * ============================================================================ */
+#define ORACLE_MAX_IXS 32U
 static const uint8_t ORACLE_CB_ID[32] = {
     0x03, 0x06, 0x46, 0x6f, 0xe5, 0x21, 0x17, 0x32, 0xff, 0xec, 0xad, 0xba, 0x72, 0xc3, 0x9b, 0xe7,
     0xbc, 0x8c, 0xe5, 0xbb, 0xc5, 0xf7, 0x12, 0x6b, 0x2c, 0x43, 0x9b, 0x3a, 0x40, 0x00, 0x00, 0x00
@@ -934,12 +935,12 @@ static void compare_fixture_with_oracle(const char *fix_dir, const char *elf_dir
     /* The captured instructions, plus the same explicit ComputeBudget instructions the oracle
      * side appends when the capture has none. */
     uint8_t keys[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
-    TrjittSimCompiledIx ixs[TRJITT_SIM_MAX_TX_IXS];
+    TrjittSimCompiledIx ixs[ORACLE_MAX_IXS];
     uint8_t limit_data[5], heap_data[5];
     TrjittSimTx tx = fix.tx;
     uint32_t n_keys = tx.static_accounts_len;
     memcpy(keys, tx.static_accounts, (size_t)n_keys * 32U);
-    assert(n_stages <= tx.instructions_len && n_stages + 2U <= TRJITT_SIM_MAX_TX_IXS);
+    assert(n_stages <= tx.instructions_len && n_stages + 2U <= ORACLE_MAX_IXS);
     memcpy(ixs, tx.instructions, (size_t)n_stages * sizeof(TrjittSimCompiledIx));
     uint32_t n_ixs = n_stages;
     if (!has_cb) {

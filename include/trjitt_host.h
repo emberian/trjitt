@@ -154,6 +154,29 @@ struct TrjittNativeCtx {
  * To disable, clear both pointers before the next execution. */
 int trjitt_host_enable_inline_mem(TrjittNativeCtx *ctx);
 
+/* The same for hosts whose callback needs a pointer of its own.
+ *
+ * Emitted code calls the leaf through the word at 0xB8 (`user_data`), and `TrjittNativeCtx` has
+ * no spare word: its size and offsets are fixed by the layout theorems and by every host that
+ * checks them. So the host's pointer moves out: embed the context in a `TrjittHostCtx`, keep the
+ * pointer in `host_data`, pass `&h->native` wherever a context is wanted, and read the pointer
+ * in the callback with `trjitt_host_ctx_data(ctx)`.
+ *
+ * Requires a fallback callback and `ext_regions_count == 0`; returns 1 on success. It may be
+ * called again at any time, including from the callback, for instance after a region table has
+ * come and gone; a `user_data` that is not the leaf's is moved to `host_data` first. Setting
+ * `ext_regions_ptr`/`ext_regions_count` to a real table switches the leaf off. */
+typedef struct TrjittHostCtx {
+    TrjittNativeCtx native;     /* first: `&h->native` and `h` are the same address */
+    void           *host_data;
+} TrjittHostCtx;
+
+static inline void *trjitt_host_ctx_data(const TrjittNativeCtx *ctx) {
+    return ((const TrjittHostCtx *)(const void *)ctx)->host_data;
+}
+
+int trjitt_host_enable_inline_mem_ctx(TrjittHostCtx *h);
+
 /* Optional one-call hint for a successful, ordinary syscall. Call only if
  * all guest mappings (including backing addresses, lengths and permissions)
  * are unchanged. Guest data may change. Never use for fault/COW callbacks.
@@ -300,7 +323,12 @@ void trjitt_host_tier_stats(TrjittTierStats *out_stats);
  * in < 5 ns if `prog` was created asynchronously and its initial native generation is not ready
  * yet, negative verifier/compile error (-2..-10) if background verification rejected `prog`,
  * `ctx->exit_code` on halt, or -10 when a region or the context lies outside the canonical
- * 47-bit user range the native code is proved for. */
+ * 47-bit user range the native code is proved for.
+ *
+ * -10 also ends a run of a LAZY or COMPACT program that needed more code when no memory for it
+ * could be had. `ctx->exit_code` is then `UINT32_MAX`, no result is meaningful, and the guest's
+ * buffers hold whatever it had written: restore them before running anything on them again. The
+ * program itself is unharmed and can be run at once. */
 int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx);
 
 /* Explicitly execute `prog` (compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`) directly through

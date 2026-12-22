@@ -662,7 +662,106 @@ fn dump_oracles(fix_dir: &str, elf_dir: &str, out_dir: &str) {
     }
 }
 
+fn unhex(s: &str) -> Vec<u8> {
+    if s == "-" {
+        return Vec::new();
+    }
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+fn key_of(s: &str) -> Address {
+    Address::new_from_array(unhex(s).try_into().unwrap())
+}
+
+/// `STATE_ORACLE_DIR=<dir>`: run every `<dir>/*.scn` that `sim_account_rules --emit` wrote
+/// (accounts, one transaction, accounts to report) and write what stock LiteSVM makes of it to
+/// `<name>.state`: `err`, `cu`, and owner, lamports, length and FNV-1a of the data per account.
+fn dump_state_oracles(dir: &str) {
+    let elf = fs::read(format!("{dir}/script.so")).unwrap();
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "scn"))
+        .collect();
+    names.sort();
+    for path in &names {
+        let mut svm = LiteSVM::default()
+            .with_mainnet_features()
+            .with_builtins()
+            .with_lamports(1_000_000_000)
+            .with_sysvars()
+            .with_feature_accounts()
+            .with_sigverify(false)
+            .with_blockhash_check(false)
+            .with_transaction_history(0);
+        let (mut payer, mut ixs, mut watch) = (Address::default(), Vec::new(), Vec::new());
+        for line in fs::read_to_string(path).unwrap().lines() {
+            let w: Vec<&str> = line.split(' ').collect();
+            match w[0] {
+                "payer" => {
+                    payer = key_of(w[1]);
+                    let acct = Account { lamports: 1_000_000 * 1_000_000_000, ..Account::default() };
+                    svm.set_account(payer, acct).unwrap();
+                }
+                "prog" => svm.add_program(key_of(w[1]), &elf).unwrap(),
+                "acct" => svm
+                    .set_account(
+                        key_of(w[1]),
+                        Account {
+                            lamports: w[3].parse().unwrap(),
+                            owner: key_of(w[2]),
+                            data: vec![w[5].parse().unwrap(); w[4].parse().unwrap()],
+                            executable: false,
+                            rent_epoch: u64::MAX,
+                        },
+                    )
+                    .unwrap(),
+                "ix" => ixs.push(Instruction {
+                    program_id: key_of(w[1]),
+                    accounts: w[3..]
+                        .iter()
+                        .map(|a| {
+                            let (k, f) = a.split_once(':').unwrap();
+                            let f: u8 = f.parse().unwrap();
+                            AccountMeta { pubkey: key_of(k), is_signer: f & 2 != 0, is_writable: f & 1 != 0 }
+                        })
+                        .collect(),
+                    data: unhex(w[2]),
+                }),
+                "watch" => watch.push(key_of(w[1])),
+                other => panic!("{other}"),
+            }
+        }
+        let tx = Transaction::new_unsigned(Message::new(&ixs, Some(&payer)));
+        let mut out = String::new();
+        match svm.simulate_transaction(tx) {
+            Err(f) => out.push_str(&format!("err {:?}\ncu {}\n", f.err, f.meta.compute_units_consumed)),
+            Ok(info) => {
+                out.push_str(&format!("err ok\ncu {}\n", info.meta.compute_units_consumed));
+                for (i, k) in watch.iter().enumerate() {
+                    let a = &info.post_accounts.iter().find(|(p, _)| p == k).unwrap().1;
+                    let h = a.data().iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                        (h ^ b as u64).wrapping_mul(0x100000001b3)
+                    });
+                    out.push_str(&format!(
+                        "acct {i} {} {} {} {h:016x}\n",
+                        hex(a.owner().as_ref()),
+                        a.lamports(),
+                        a.data().len()
+                    ));
+                }
+            }
+        }
+        fs::write(path.with_extension("state"), out).unwrap();
+    }
+    println!("LITESVM_STATE_ORACLE scenarios={}", names.len());
+}
+
 fn main() {
+    if let Ok(dir) = env::var("STATE_ORACLE_DIR") {
+        dump_state_oracles(&dir);
+        return;
+    }
     let args: Vec<String> = env::args().collect();
     let max_threads: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);
     let fix_dir = env::var("LIVE_FIXTURE_DIR").unwrap_or_else(|_| "live_fixtures".to_string());

@@ -2,3 +2,4 @@ _lean_svm_jit_*
 _litesvm_*
 _trjitt_host_*
 _trjitt_simd_*
+_trjitt_sim_*

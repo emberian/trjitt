@@ -108,6 +108,20 @@ target trjitt_simd8.o pkg : FilePath := do
   ]
   buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
 
+target trjitt_sim_engine.o pkg : FilePath := do
+  let oFile := pkg.buildDir / "c" / "trjitt_sim_engine.o"
+  let srcJob ← inputTextFile <| pkg.dir / "sim" / "trjitt_sim_engine.c"
+  let cryHdrJob ← inputTextFile <| pkg.dir / "sim" / "trjitt_sim_crypto.h"
+  let pubHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_sim_engine.h"
+  let simdHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_simd_batch.h"
+  let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
+  let depJob := (((srcJob.zipWith (fun s _ => s) cryHdrJob).zipWith (fun s _ => s) pubHdrJob).zipWith (fun s _ => s) simdHdrJob).zipWith (fun s _ => s) hostHdrJob
+  let weakArgs := #[
+    "-I", (pkg.dir / "include").toString,
+    "-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"
+  ]
+  buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
+
 /-- Drop-in `include/lean_svm_jit.h` C ABI shared library (`libleansvm_jit.{dylib,so}`)
     exporting all 10 verified `lean_svm_jit_*` and `litesvm_*` entrypoints. -/
 target libleansvm_jit pkg : Dynlib := do
@@ -118,6 +132,11 @@ target libleansvm_jit pkg : Dynlib := do
   let simdOs ←
     if ← (pkg.dir / "ffi" / "trjitt_simd_batch.c").pathExists then
       pure #[← trjitt_simd_batch.o.fetch, ← trjitt_simd8.o.fetch]
+    else
+      pure #[]
+  let simEngineOs ←
+    if ← (pkg.dir / "sim" / "trjitt_sim_engine.c").pathExists then
+      pure #[← trjitt_sim_engine.o.fetch]
     else
       pure #[]
   let allowlistFile :=
@@ -156,4 +175,4 @@ target libleansvm_jit pkg : Dynlib := do
       let localMods := trans.filter (fun m => m.pkg.keyName == pkg.keyName) |>.push mod
       let oJobs ← localMods.mapM (fun m => m.oExport.fetch)
       buildLeanSharedLib "leansvm_jit" (pkg.sharedLibDir / libName)
-        ((oJobs.push ffiO |>.push cabiO) ++ simdOs) #[] rpathArgs runtimeArgs (linkDeps := true)
+        ((oJobs.push ffiO |>.push cabiO) ++ simdOs ++ simEngineOs) #[] rpathArgs runtimeArgs (linkDeps := true)

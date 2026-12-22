@@ -5,7 +5,8 @@
 #     include/
 #       lean_svm_jit.h
 #       trjitt_host.h
-#       [trjitt_simd_batch.h]
+#       trjitt_simd_batch.h
+#       trjitt_sim_engine.h              (provider simulation engine; includes the other three)
 #     lib/
 #       libleansvm_jit.{so,dylib}        (patched to $ORIGIN:$ORIGIN/runtime / @loader_path)
 #       runtime/
@@ -41,11 +42,9 @@ fi
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/include" "$OUT_DIR/lib/runtime" "$OUT_DIR/LICENSES"
 
-cp "$REPO_ROOT/include/lean_svm_jit.h" "$OUT_DIR/include/"
-cp "$REPO_ROOT/include/trjitt_host.h" "$OUT_DIR/include/"
-if [[ -f "$REPO_ROOT/include/trjitt_simd_batch.h" ]]; then
-  cp "$REPO_ROOT/include/trjitt_simd_batch.h" "$OUT_DIR/include/"
-fi
+for header in lean_svm_jit.h trjitt_host.h trjitt_simd_batch.h trjitt_sim_engine.h; do
+  cp "$REPO_ROOT/include/$header" "$OUT_DIR/include/"
+done
 if [[ -f "$REPO_ROOT/LICENSE" ]]; then
   cp "$REPO_ROOT/LICENSE" "$OUT_DIR/LICENSES/"
 fi
@@ -169,6 +168,20 @@ def patch_elf64_runpath(elf_path: Path, new_runpath: str) -> None:
     elf_path.write_bytes(bytes(raw))
 
 
+def require_declared_symbols(exported: set[str]) -> None:
+    """Every function a shipped header declares must be exported by the shipped library."""
+    missing = set()
+    for header in sorted((out_dir / "include").glob("*.h")):
+        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", header.read_text(), flags=re.S)
+        text = re.sub(r"^\s*#.*(?:\\\n.*)*$", " ", text, flags=re.M)
+        text = re.sub(r"static inline[^{;]*\{.*?\n\}", " ", text, flags=re.S)
+        for m in re.finditer(r"\b((?:lean_svm_jit|litesvm|trjitt)_\w+)\s*\([^;{}]*\)\s*;", text):
+            if m.group(1) not in exported:
+                missing.add(f"{header.name}: {m.group(1)}")
+    if missing:
+        raise SystemExit("error: declared but not exported:\n  " + "\n  ".join(sorted(missing)))
+
+
 def bundle_linux() -> tuple[str, int]:
     main_so = lib_dir / "libleansvm_jit.so"
     queue = [src_lib]
@@ -206,6 +219,7 @@ def bundle_linux() -> tuple[str, int]:
                 max_ver = tup
 
     nm_out = subprocess.check_output(["nm", "-D", "--defined-only", str(main_so)], text=True)
+    require_declared_symbols({l.split()[-1].split("@")[0] for l in nm_out.splitlines() if l.strip()})
     sym_count = sum(1 for l in nm_out.splitlines() if l.strip())
     glibc_str = "glibc-" + ".".join(str(x) for x in max_ver)
     return glibc_str, sym_count
@@ -281,6 +295,7 @@ def bundle_macos() -> tuple[str, int]:
                 check=True,
             )
     nm_out = subprocess.check_output(["nm", "-gU", str(main_dylib)], text=True)
+    require_declared_symbols({l.split()[-1].removeprefix("_") for l in nm_out.splitlines() if l.strip()})
     sym_count = sum(1 for l in nm_out.splitlines() if l.strip())
     return "macos-libSystem", sym_count
 

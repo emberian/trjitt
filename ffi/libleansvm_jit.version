@@ -4,6 +4,7 @@
     litesvm_*;
     trjitt_host_*;
     trjitt_simd_*;
+    trjitt_sim_*;
   local:
     *;
 };

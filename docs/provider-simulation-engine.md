@@ -9,7 +9,17 @@ measures on one machine next to stock LiteSVM, and where it falls short.
 
 - **Snapshot** (`TrjittSimSnapshot`): accounts, sysvars, address lookup tables, the blockhash
   queue and compiled programs for one slot. Built once, sealed, then read by any number of
-  workers. Building it copies every account and compiles every program.
+  workers.
+  - *Programs* come from a store (`TrjittSimProgramStore`) keyed by the SHA-256 of the ELF and
+    the JIT mode, and are shared by reference. Two threads that ask for the same new program
+    compile it once. What the engine has learned about a program lives with it, so it carries
+    over to the next slot.
+  - *The next slot* is `trjitt_sim_snapshot_derive_delta(parent, changed, count)`: the parent's
+    table of account pointers with the changed accounts replaced. Unchanged accounts, programs
+    and lookup tables are shared, not copied. Parents and children are freed in any order.
+- **One parser.** Every gear executes a transaction that `sim_parse_tx` has validated: header,
+  lookup tables, account indices, instruction lengths, ComputeBudget values. A batch of quotes
+  is parsed once.
 - **Worker** (`TrjittSimWorker`), one per thread. It never writes the snapshot. Writes go to a
   per-worker overlay of 64-byte lines tagged with a `sim_epoch`; the next simulation starts with
   `sim_epoch++` and a few counter resets (1.0 ns measured).
@@ -24,8 +34,18 @@ measures on one machine next to stock LiteSVM, and where it falls short.
 - **Guest memory is zero where a program has not written in the current run.** The stack's
   writable window starts small and a store past it re-runs the frame with a wider one (learned
   per program); the heap starts read-only and becomes writable the first time a program stores
-  to it; the realloc padding behind every staged account is checked each run. Before each run
-  the engine clears exactly what the previous run at that call depth could have written.
+  to it. The 10,240-byte growth window behind every staged account starts closed: loads read it
+  through the flat input window, but it is copy-on-write in the region table that stores past
+  the first window are looked up in, so the first store to one calls the host, which opens it
+  (learned per program and account position). A window that was closed is known to be zero and
+  is not looked at again. Before each run the engine clears exactly what the previous run at
+  that call depth could have written.
+- **Memory syscalls inline.** With no region table, native code serves `sol_memcpy_`,
+  `sol_memset_` and `sol_memcmp_` up to 128 bytes itself. That needs one flat, writable input:
+  every growth window open and swept before each run, and no account mapped. For each program the
+  engine weighs the calls a run made against that price, and for a program worth it stages
+  accounts up to 128 KiB. In a streak of the same call (a batch of quotes) a staged account that
+  a run left unchanged is not copied again.
 - **Engine** (`TrjittSimEngine`): a worker pool. Helpers spin briefly before parking, per-thread
   counters sit on their own cache lines, and a batch only wakes a helper when its share of the
   work is worth more than the wake (judged from the per-item cost of earlier batches).
@@ -50,7 +70,28 @@ builds):
 | 5-transaction bundle in which each transfer spends what the previous one delivered; same bundle with transaction 4 overdrawn | bundle state not chained, or a failed transaction not undone |
 | 8 captured mainnet transactions (slot 482,653,434: Whirlpool, Whirlpool with Token-2022 fee, Jupiter routes, Raydium CLMM, others with up to 11 CPIs): compute units against the capture, and every account's owner, lamports, length and bytes against the captured post-state | any execution difference from mainnet |
 | Gear 1 on the native 8-lane image and on the interpreter against Gear 2, 16 quotes each on two Whirlpool fixtures | the 8-lane backends disagreeing with the JIT |
+| `tests/sim_account_rules.c`: 21 scenarios of ownership, lamports, account creation and growth across instructions and CPIs, each against its stated outcome and against stock LiteSVM (`err`, units, owner, lamports, length, data hash) | any difference. The engine before these rules were fixed fails 15 of the 21 |
+| `tests/sim_engine_limits.c`: heap requests, lengths, indices and patches that do not fit, on all three CPU gears; a bundle past the overlay's capacity; 4,000 batches whose thread count changes each time; scans of every growth window after stores of six kinds, in four account layouts; large staged accounts across illegal stores, faults and new slots | a gear believing a field, a quote computed twice or late, a byte surviving a run |
+| `tests/sim_program_store.c`: 400 derivations over chains and forks against a model; tips derived while four threads simulate | a derived snapshot that differs from a rebuild, a use after free |
 | **RPC observables against stock LiteSVM** (below) | any difference in `err`, `unitsConsumed`, a log line, `returnData`, or an inner instruction |
+
+The limits test and the store test also pass under AddressSanitizer with UBSan and under
+ThreadSanitizer (with helper threads delayed between noticing a job and acting on it); the
+sanitizers instrument the engine and the tests, not the JIT library or its generated code. Six
+deliberate defects in the engine's image bookkeeping each make the limits test fail.
+
+### Account rules
+
+As in Agave 4.3 (`solana-transaction-context`, `serialization.rs`, `cpi.rs`):
+
+- an instruction may grow an account by at most 10,240 bytes over its length when that
+  instruction's frame was entered; the next instruction starts from the new length
+  (`InvalidRealloc` past it, in a caller also when its callee did the growing);
+- the System program creates accounts of up to 10 MiB at top level;
+- the lengths of all accounts together may grow by at most 20 MiB per transaction, shrinking
+  counted against it (`MaxAccountsDataAllocationsExceeded`);
+- an account's owner, lamports and length are kept by comparison with their current value in the
+  overlay, so a change back to an earlier value is a change like any other.
 
 ### Observables against LiteSVM
 
@@ -147,6 +188,39 @@ Eight pinned threads on the efficiency-class Zen 5c cores while builds ran on th
 (load 24): Token-2022 fee quotes 1,276,768 /s against 133,178 /s; transaction rotation 19,184 /s
 against 4,633 /s; bundles 14,861 /s against 1,751 /s. Repetitions of one batch size differed by
 up to 1.6x.
+
+### A new slot
+
+`sim_program_store --bench corpus/mainnet/spl_token_2022.so`, one isolated core, gcc 15.2. Each
+step applies 2,000 changed accounts (165 to 613 bytes, 1% of them new to the snapshot), sets the
+clock and blockhash, seals, rebinds the engine and runs one quote; 101 steps.
+
+| Snapshot | Building it whole | Tip to first quote, p50 | p99 | max |
+|---|---:|---:|---:|---:|
+| 100 programs (Token-2022, distinct ELFs), 100,000 accounts | 5,218 ms | 0.56 ms | 0.86 ms | 0.96 ms |
+| 1 program, 1,000,000 accounts | 335 ms | 2.3 ms | 5.1 ms | 5.2 ms |
+
+Building whole is what every slot cost before: the first row is almost all compilation. The
+derived cost is the changed bytes plus 12 bytes of table per account in the snapshot, which is
+what the second row shows; freeing the parent takes another 0.4 ms and 1.4 ms.
+
+### Closed growth windows and inline memory calls
+
+The engine before and after this change, both built with gcc 15.2 `-O3` against one library, run
+at the same time on two isolated cores (so these are not comparable with the clang table above).
+
+| | Before | After |
+|---|---:|---:|
+| Token-2022 fee quote | 2.10 to 2.16 us | 1.96 to 2.05 us |
+| Whirlpool quote | 23.4 us | 21.5 us |
+| Whirlpool quote with Token-2022 fee | 29.1 us | 28.0 us |
+| `tx40` p50 | 58.3 us | 55.5 us |
+| Transaction rotation | 16,272 to 17,464 /s | 19,428 to 19,862 /s |
+
+A Whirlpool swap makes about 210 memory calls of up to 128 bytes; what kept them out of line was
+one 74,800-byte program account. The token quote gains less than the 0.4 us once attributed to
+checking padding: sweeping a window that is in cache costs about 60 ns, and stores past the
+first window now take the region search.
 
 ### The 8-lane gears
 
@@ -255,12 +329,10 @@ Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
 - **Mapped accounts are slow to touch.** Each first store to a line of an account over 32 KiB
   costs a host trap (about 100 ns), and every access to such an account goes through the region
   search. 33 scattered updates cost 4 us for 682 compute units.
-- **Zeroing is paid in reads.** Each run checks 10,240 bytes of realloc padding per staged
-  account, because nothing tells the engine whether the program wrote there. A JIT that reported
-  the highest input address it stored to would remove most of the 0.4 us this costs per token
-  quote.
-- **Bounds.** 64 accounts per transaction, 48 per instruction, CPI instruction data up to 1,024
-  bytes, `sol_memcpy`-family lengths up to 256 KiB, 4,096 dirty lines (256 KiB of distinct
+- **An account over 128 KiB rules out inline memory calls** for the whole frame, since native
+  code serves them only when there is no region table.
+- **Bounds.** 64 accounts per transaction, 48 per instruction, instruction data up to 1,536
+  bytes (1,024 for a CPI), `sol_memcpy`-family lengths up to 256 KiB, 4,096 dirty lines (256 KiB of distinct
   writes) and 768 touched accounts per epoch, 512 mapped regions per call frame. An overlay bound
   yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY` (the simulation is rolled back; route it elsewhere);
   the other bounds fail the transaction with an instruction error a validator would not give.
@@ -269,11 +341,16 @@ Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
   frame is checked (next CPI or return), not at the store; v0 stack frames are contiguous (no
   guard gaps), so stack addresses differ from Agave's; dynamic-frame programs (sBPF v1, v2) have
   their whole 256 KiB stack cleared per call.
-- **Snapshots are rebuilt whole.** There is no incremental update from one slot to the next and
-  no program cache shared between snapshots; building a snapshot recompiles its programs.
+- **Deriving a snapshot is linear in its accounts**, at 12 bytes each. Past a few million
+  accounts that is the cost of a new slot. A new pubkey also copies the parent's index once.
+- **Shrinking an account writes zeros over what it gives up**, 64 bytes per overlay line, so
+  closing one larger than 256 KiB exceeds the overlay.
+- **`trjitt_sim_snapshot_add_program` hashes the ELF** even when the store has the program. Hold
+  the program (`trjitt_sim_program_store_get`) and add it by reference to avoid that.
 - **The GPU gear is a hook.** The engine does not call the GPU quote path; the numbers under "Bulk quotes on a GPU" are that path measured by its own harness.
 - `lean_svm_jit_run_elf` (the drop-in entry point of `include/lean_svm_jit.h`, not used by this
-  engine) hashes the whole ELF and takes a process-wide read lock on every call, by contract.
+  engine) hashes the whole ELF, compares it with the cached program's and takes a process-wide
+  read lock on every call, by contract.
   Hosts that execute repeatedly should compile once and call `trjitt_host_exec`, whose path is
   one atomic load and an indirect call.
 
@@ -292,6 +369,13 @@ export LIVE_FIXTURE_DIR=<captured fixtures> LIVE_ELF_DIR=<program ELFs by addres
 
 ORACLE_OUT_DIR=oracle ./litesvm-bench 1                       # LiteSVM observables
 LITESVM_ORACLE_DIR=oracle timeout 45s ./sim_engine_conformance
+
+# tests/sim_{account_rules,engine_limits,program_store}.c build like the conformance test.
+mkdir -p scn && ./sim_account_rules --emit scn                 # scenarios
+STATE_ORACLE_DIR=scn ./litesvm-bench                           # LiteSVM's outcome for each
+./sim_account_rules --oracle scn
+./sim_engine_limits && ./sim_program_store
+./sim_program_store --bench corpus/mainnet/spl_token_2022.so   # new-slot latency
 
 ./bench_provider_sim 1                                         # one thread
 BENCH_PIN_CPUS=1,2,3 ./bench_provider_sim 3                    # one pinned thread per listed CPU

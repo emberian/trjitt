@@ -843,18 +843,38 @@ static int64_t trjitt_solana_builtin(TrjittNativeCtx *ctx) {
     }
 }
 
+#if TRJITT_MEM_LEAF
+static void *trjitt_inline_mem_entry(void) {
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("avx2")) return (void *)&trjitt_mem_avx2;
+#endif
+    return (void *)&trjitt_mem_leaf;
+}
+#endif
+
 LEAN_EXPORT int trjitt_host_enable_inline_mem(TrjittNativeCtx *ctx) {
 #if TRJITT_MEM_LEAF
     if (!ctx || !ctx->syscall_trampoline || ctx->ext_regions_count ||
         ctx->ext_regions_ptr || ctx->user_data) return 0;
-    ctx->user_data = (void *)&trjitt_mem_leaf;
-#if defined(__x86_64__)
-    if (__builtin_cpu_supports("avx2")) ctx->user_data = (void *)&trjitt_mem_avx2;
-#endif
+    ctx->user_data = trjitt_inline_mem_entry();
     ctx->ext_regions_ptr = (const TrjittExtRegion *)UINTPTR_MAX;
     return 1;
 #else
     (void)ctx;
+    return 0;
+#endif
+}
+
+LEAN_EXPORT int trjitt_host_enable_inline_mem_ctx(TrjittHostCtx *h) {
+#if TRJITT_MEM_LEAF
+    if (!h || !h->native.syscall_trampoline || h->native.ext_regions_count) return 0;
+    void *entry = trjitt_inline_mem_entry();
+    if (h->native.user_data && h->native.user_data != entry) h->host_data = h->native.user_data;
+    h->native.user_data = entry;
+    h->native.ext_regions_ptr = (const TrjittExtRegion *)UINTPTR_MAX;
+    return 1;
+#else
+    (void)h;
     return 0;
 #endif
 }

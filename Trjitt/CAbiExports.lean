@@ -22,6 +22,7 @@ import Trjitt.Backend.X64Lazy
 import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Ir.SlotSpecialize
+import Trjitt.Analysis.CAbi
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)

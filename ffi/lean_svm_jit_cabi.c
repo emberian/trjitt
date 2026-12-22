@@ -3453,6 +3453,69 @@ TRJITT_CABI_API void trjitt_host_free(TrjittHostProgram *prog) {
  * The runtime that executes the images is `ffi/trjitt_simd8.c`.
  * ============================================================================ */
 
+/* ---- Static contract analysis (`Trjitt.Analysis.analyzeShapeCAbi`) ---- */
+
+extern lean_obj_res trjitt_cabi_analyze_shape(
+    lean_obj_arg elf, lean_obj_arg regs_le, uint64_t stack_len, uint64_t heap_len,
+    lean_obj_arg input, lean_obj_arg mask, lean_obj_arg acct_table, uint64_t budget);
+
+_Static_assert(sizeof(trjitt_contract_summary_t) == 0x270, "trjitt_contract_summary_t layout");
+
+TRJITT_CABI_API int64_t trjitt_host_analyze_elf(
+    const uint8_t *elf,
+    uint64_t elf_len,
+    const TrjittNativeCtx *t,
+    const uint8_t *unknown_input_mask,
+    const trjitt_account_slot_t *accounts,
+    uint32_t n_accounts,
+    uint64_t max_steps,
+    trjitt_contract_summary_t *out
+) {
+    if (out != NULL) memset(out, 0, sizeof(*out));
+    if (elf == NULL || elf_len == 0ULL || t == NULL || out == NULL ||
+        t->ext_regions_count != 0ULL ||
+        (t->input_len != 0ULL && (unknown_input_mask == NULL || t->input_ptr == NULL)) ||
+        (n_accounts != 0U && accounts == NULL)) {
+        return -1;
+    }
+    if (!cabi_ensure_lean_thread()) return -10;
+
+    uint8_t regs_le[88];
+    for (int i = 0; i < 11; i++) {
+        for (int b = 0; b < 8; b++) regs_le[8 * i + b] = (uint8_t)(t->regs[i] >> (8 * b));
+    }
+    size_t table_len = (size_t)n_accounts * 16U;
+    uint8_t *table = (uint8_t *)malloc(table_len != 0U ? table_len : 1U);
+    if (table == NULL) return -10;
+    for (uint32_t i = 0; i < n_accounts; i++) {
+        for (int b = 0; b < 8; b++) {
+            table[16U * i + (size_t)b] = (uint8_t)(accounts[i].hdr_off >> (8 * b));
+            table[16U * i + 8U + (size_t)b] = (uint8_t)(accounts[i].data_len >> (8 * b));
+        }
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    lean_object *res = trjitt_cabi_analyze_shape(
+        trjitt_mk_lean_byte_array(elf, (size_t)elf_len),
+        trjitt_mk_lean_byte_array(regs_le, sizeof(regs_le)),
+        t->stack_len, t->heap_len,
+        trjitt_mk_lean_byte_array(t->input_ptr, (size_t)t->input_len),
+        trjitt_mk_lean_byte_array(unknown_input_mask, (size_t)t->input_len),
+        trjitt_mk_lean_byte_array(table, table_len),
+        max_steps);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    free(table);
+    if (lean_sarray_size(res) != sizeof(*out)) {
+        lean_dec_ref(res);
+        return -10;
+    }
+    memcpy(out, lean_sarray_cptr(res), sizeof(*out));
+    lean_dec_ref(res);
+    out->analysis_ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL +
+                       (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+    return 0;
+}
+
 extern lean_obj_res trjitt_cabi_compile_simd8(
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint64_t text_vaddr,
     uint32_t max_call_depth, uint32_t stack_frame_size, uint8_t enable_stack_frame_gaps,

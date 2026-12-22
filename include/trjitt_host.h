@@ -402,6 +402,92 @@ int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
 void trjitt_host_free(TrjittHostProgram *prog);
 
 /* ============================================================================
+ * Static contract analysis (`Trjitt.Analysis`)
+ *
+ * One analysis of a program for one *entry shape* answers, for every call of that shape,
+ * how many compute units suffice, which input bytes can be read and which can be written.
+ * An entry shape is a template context plus a per-byte marker of what varies per call:
+ * the shape covers every context with the template's registers, zeroed stack and heap of
+ * the template's lengths, rodata, input length, and input bytes equal to the template's
+ * wherever `unknown_input_mask` is zero.
+ *
+ * What a certified summary means is proved in Lean over `Trjitt.Sbpf.runFuel`
+ * (`Trjitt/Analysis/Contract.lean`, `Trjitt/Analysis/EntryPrecond.lean`):
+ *   - with `max_cu` compute units the program halts with exit code 0 or inside one of the
+ *     host calls the analysis models (`abort`, `sol_panic_`, the logging calls, `sol_memcpy_`,
+ *     `sol_memmove_`, `sol_memset_`, `sol_memcmp_`); it meets no fault and no compute
+ *     exhaustion in its own instructions (`hoisted_precond_no_fault`). With `host_calls == 0`
+ *     it halts with exit code 0 under any syscall handler (`pure_no_syscall_run`);
+ *   - bit i of `never_writes_mask`: on a successful exit account i's owner, lamports, data
+ *     length and data are byte-identical to entry (`never_writes_preserves_account`);
+ *   - bit i of `unobserved_lamports_mask` / `unobserved_spl_amount_mask`: replacing account
+ *     i's lamports / data bytes [64, 72) changes neither the exit, the return value, the
+ *     compute units nor any other byte the run leaves behind (`unobserved_u64_invariant`);
+ *   - data bytes of account i outside [write_lo[i], write_hi[i]) are unchanged
+ *     (`write_span_bounds_account`).
+ * The proofs assume the syscall handler meets `Trjitt.Analysis.SysContract` for the modeled
+ * calls (the reference handler does: `solanaBuiltin_sysContract`) and are stated for a flat
+ * context (no external regions). A path that reaches any
+ * other syscall is not certified.
+ * ============================================================================ */
+
+#define TRJITT_SUMMARY_MAX_ACCOUNTS 64U
+
+/* Refusal kinds (`refusal_kind` when `certified == 0`). */
+#define TRJITT_REFUSAL_NONE        0U
+#define TRJITT_REFUSAL_PATH_LENGTH 1U  /* one path exceeded the step bound */
+#define TRJITT_REFUSAL_BUDGET      2U  /* the exploration exceeded `max_steps` */
+#define TRJITT_REFUSAL_FOOTPRINT   3U  /* an access left the footprint arrays */
+#define TRJITT_REFUSAL_STEP        4U  /* an instruction could not be followed (`refusal_why`) */
+#define TRJITT_REFUSAL_PROGRAM     5U  /* the ELF or the arguments were rejected */
+
+/* Where one serialized account lives in the input region. `hdr_off == UINT64_MAX` marks a
+ * duplicate record (no fields of its own). */
+typedef struct trjitt_account_slot_t {
+    uint64_t hdr_off;   /* offset of the account record (marker byte) in the input region */
+    uint64_t data_len;  /* serialized data length */
+} trjitt_account_slot_t;
+
+/* `0x270` = 624 bytes, fixed layout. Masks cover the first 64 accounts. */
+typedef struct trjitt_contract_summary_t {
+    uint32_t certified;                   /* 0x00: 1 when every path was followed to an exit */
+    uint32_t refusal_kind;                /* 0x04: TRJITT_REFUSAL_* */
+    uint32_t refusal_why;                 /* 0x08: step refusal reason (13 = unmodeled syscall) */
+    uint32_t n_accounts;                  /* 0x0C */
+    uint64_t refusal_pc;                  /* 0x10: sBPF pc of the refused instruction */
+    uint64_t max_cu;                      /* 0x18: compute units sufficient for every path */
+    uint64_t never_writes_mask;           /* 0x20 */
+    uint64_t unobserved_lamports_mask;    /* 0x28 */
+    uint64_t unobserved_spl_amount_mask;  /* 0x30 */
+    uint64_t read_bytes;                  /* 0x38: input bytes some path may read */
+    uint64_t written_bytes;               /* 0x40: input bytes some path may write */
+    uint64_t steps;                       /* 0x48: abstract steps explored */
+    uint64_t forks;                       /* 0x50: branches on per-call values */
+    uint64_t exits;                       /* 0x58: path ends */
+    uint64_t host_calls;                  /* 0x60: host-call instructions on explored paths; 0 = no path makes a syscall */
+    uint64_t analysis_ns;                 /* 0x68: wall time of this analysis */
+    uint32_t write_lo[TRJITT_SUMMARY_MAX_ACCOUNTS]; /* 0x70 */
+    uint32_t write_hi[TRJITT_SUMMARY_MAX_ACCOUNTS]; /* 0x170 */
+} trjitt_contract_summary_t;
+
+/* Analyze `elf` for the entry shape `(template_ctx, unknown_input_mask)`.
+ *
+ * `template_ctx` is prepared as for `trjitt_host_exec` on a representative call: `regs`,
+ * `stack_len`, `heap_len`, `input_ptr`, `input_len` (`ext_regions_count` must be 0; the stack
+ * and heap contents are taken as zero). `unknown_input_mask` has `input_len` bytes.
+ * `accounts[i]` locates account i for the per-account fields. `max_steps` bounds the work
+ * (0 selects 2,000,000 abstract steps).
+ *
+ * Returns 0 with `*out` filled (inspect `out->certified`), -1 for bad arguments, -10 for a
+ * runtime failure. The summary is plain data: cache it per shape and consult it in O(1). */
+int64_t trjitt_host_analyze_elf(const uint8_t *elf, uint64_t elf_len,
+                                const TrjittNativeCtx *template_ctx,
+                                const uint8_t *unknown_input_mask,
+                                const trjitt_account_slot_t *accounts, uint32_t n_accounts,
+                                uint64_t max_steps,
+                                trjitt_contract_summary_t *out);
+
+/* ============================================================================
  * Native 8-lane AVX-512 lockstep execution (`Trjitt.Backend.X64Simd8Emit`)
  *
  * One compiled image runs up to eight independent `TrjittNativeCtx` instances of the same

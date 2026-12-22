@@ -39,6 +39,9 @@ lean_exe «trjitt-slot-spec» where
 lean_exe «trjitt-simd8-image» where
   root := `Trjitt.Simd8Image
 
+lean_exe «trjitt-analyze» where
+  root := `Trjitt.Analysis.Cli
+
 target trjitt_ffi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_ffi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"

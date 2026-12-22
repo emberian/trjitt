@@ -153,3 +153,6 @@ import Trjitt.Gpu.Rdna2.Waitcnt
 import Trjitt.Gpu.Rdna2Certify
 import Trjitt.Gpu.Rdna2AsyncModel
 import Trjitt.Gpu.Rdna2Emit
+import Trjitt.Analysis.EntryPrecond
+import Trjitt.Analysis.CAbi
+import Trjitt.Analysis.SysInstance

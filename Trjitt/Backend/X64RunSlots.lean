@@ -108,19 +108,24 @@ theorem RunOp.r10 {op : IrOpView} (h : RunOp fast F op) : movesR10 op = false :=
   | frameStoreReg => rfl
   | frameStoreImm => rfl
 
-/-- What the slots need of the final image: every target id is bound inside it, it is within the code
-    span and `rel32` reach, and the two translation helpers are at their ids. -/
+/-- What the slots need of the final image: the ids in `[B, N)`, which the blocks allocate for their
+    stubs, are bound inside it, it is within the code span and `rel32` reach, and the two translation
+    helpers are at their ids. (Not every id is bound inside: an empty table's label is the end.) -/
 structure ImageOk (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (cb : CodeBuf) (offs : Array UInt32)
-    (tid : UInt32) (T : FixedTargets) : Prop where
+    (tid : UInt32) (T : FixedTargets) (B N : Nat) : Prop where
   wf     : X64RelaxFixupsWf cb
-  bound  : ∀ i, i < offs.size → offs[i]!.toNat ≤ cb.bytes.size ∧
+  ids    : N ≤ offs.size
+  id32   : N ≤ 2 ^ 32
+  bound  : ∀ i, B ≤ i → i < N → offs[i]!.toNat ≤ cb.bytes.size ∧
              x64RemapOff cb offs offs[i]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size
   buf    : cb.bytes.size < 2 ^ 31
   len    : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len
   size   : (finalizeX64CodeBuf cb offs tid).1.size < 2 ^ 31
-  loadId : T.translateLoad.toNat < offs.size
-  storeId : T.translateStore.toNat < offs.size
+  loadId : T.translateLoad.toNat < offs.size ∧ offs[T.translateLoad.toNat]!.toNat ≤ cb.bytes.size ∧
+             x64RemapOff cb offs offs[T.translateLoad.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size
+  storeId : T.translateStore.toNat < offs.size ∧ offs[T.translateStore.toNat]!.toNat ≤ cb.bytes.size ∧
+             x64RemapOff cb offs offs[T.translateStore.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size
   loads  : LoadsAt a.profile ver cfg env (finalizeX64CodeBuf cb offs tid).1
              (x64RemapOff cb offs offs[T.translateLoad.toNat]!.toNat)
   stores : StoresAt a H cfg (finalizeX64CodeBuf cb offs tid).1
@@ -140,7 +145,7 @@ section Slot
 
 variable {a : X64Arch} {sys : SyscallHandler} {H : HostCallContract ver a.profile env sys}
   {ir : PackedIrProg} {plan : MachPlan} {ms : X64Arch.MachineState} {g : HostSide} {b cb : CodeBuf}
-  {tk : EmitTasks} {offs : Array UInt32} {tid : UInt32} {n bmax cuB : Nat} {w0 w1 : Bool}
+  {tk : EmitTasks} {offs : Array UInt32} {tid : UInt32} {n bmax cuB B N : Nat} {w0 w1 : Bool}
 
 /-- The effect of a run on the invariant. -/
 def Keeps (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
@@ -172,10 +177,6 @@ theorem halt_of_mem {img : ByteArray} {vm' : VmState} {addr : UInt64} {refund st
   obtain ⟨mt, k, h1, h2, h3, h4, _⟩ := h
   exact ⟨_, vm', refund, stub, mt, k, h1, h2, h3, h4⟩
 
-/-- An id below the table's size stays below it as a 32-bit id. -/
-theorem fresh_id {i : Nat} (h : i < offs.size) : i.toUInt32.toNat < offs.size :=
-  Nat.lt_of_le_of_lt (by simp only [Nat.toUInt32, UInt32.toNat_ofNat']; exact Nat.mod_le _ _) h
-
 /-- The ids a slot allocates for its trap stubs: two for a division, one for a general access. -/
 def slotIds : IrOpView → Nat
   | .alu64Imm op .. | .alu64Reg op .. | .alu32Imm op .. | .alu32Reg op .. => if trapsOnDiv op then 2 else 0
@@ -183,10 +184,11 @@ def slotIds : IrOpView → Nat
   | _ => 0
 
 /-- **One straight-line slot**, at the bytes `emitX64Op` appends to `b`. -/
-theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets) (hwf : OperandWf ir)
+theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : OperandWf ir)
     (hop : RunOp fast F (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false)
     (hver : ir.version = ver) (hbias : tk.targets.frameBias = L.bias) (hb : L.bias ≤ 3968)
-    (hid : tk.targetOffs.size + slotIds (ir.getSlot st.vm.pc) + tk.targets.skip ≤ offs.size) (hn : n = restCu bmax cuB) (hn31 : n < 2 ^ 31)
+    (hB : B ≤ tk.targetOffs.size)
+    (hid : tk.targetOffs.size + slotIds (ir.getSlot st.vm.pc) + tk.targets.skip ≤ N) (hn : n = restCu bmax cuB) (hn31 : n < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hI : RunInv ver ir.cfg a.profile.feat env L top fast F st ms.1) (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b)
@@ -202,10 +204,17 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets) (hwf : OperandW
   obtain ⟨HL, hM⟩ := hI.mem
   have wf := P.wf
   have hm := hop.r10
-  have T : ∀ {tl : UInt32}, slotIds (ir.getSlot st.vm.pc) = 1 → tl.toNat < offs.size →
+  have fresh : ∀ i, B ≤ i → i < N → i.toUInt32.toNat < offs.size ∧
+      offs[i.toUInt32.toNat]!.toNat ≤ cb.bytes.size ∧
+      x64RemapOff cb offs offs[i.toUInt32.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size := fun i h1 h2 => by
+    rw [toUInt32_toNat_of_lt (Nat.lt_of_lt_of_le h2 P.id32)]
+    exact ⟨Nat.lt_of_lt_of_le h2 P.ids, P.bound i h1 h2⟩
+  have T : ∀ {tl : UInt32}, slotIds (ir.getSlot st.vm.pc) = 1 → (tl.toNat < offs.size ∧
+      offs[tl.toNat]!.toNat ≤ cb.bytes.size ∧
+      x64RemapOff cb offs offs[tl.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size) →
       Targets env cb offs tid tl (tk.targetOffs.size + tk.targets.skip).toUInt32 := fun h1 h =>
-    have i0 := fresh_id (offs := offs) (i := tk.targetOffs.size + tk.targets.skip) (by omega)
-    ⟨h, (P.bound _ h).1, i0, (P.bound _ i0).1, P.len, P.size, (P.bound _ h).2, (P.bound _ i0).2⟩
+    have i0 := fresh (tk.targetOffs.size + tk.targets.skip) (by omega) (by omega)
+    ⟨h.1, h.2.1, i0.1, i0.2.1, P.len, P.size, h.2.2, i0.2.2⟩
   generalize hopv : ir.getSlot st.vm.pc = op at hop ext hm hid T ⊢
   have hm' : movesR10 (ir.getSlot st.vm.pc) = false := by rw [hopv]; exact hm
   cases hop with
@@ -218,12 +227,11 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets) (hwf : OperandW
     rw [hspan]
     have S : StubsOk cb offs tid (stubZero tk) (stubOvf tk) := by
       have h2 : slotIds op = 2 := by cases h <;> rename_i sg q _ _ <;> cases sg <;> cases q <;> rfl
-      have i0 := fresh_id (offs := offs) (i := tk.targetOffs.size + tk.targets.skip) (by omega)
-      have i1 := fresh_id (offs := offs) (i := tk.targetOffs.size + 1 + tk.targets.skip) (by omega)
+      have i0 := fresh (tk.targetOffs.size + tk.targets.skip) (by omega) (by omega)
+      have i1 := fresh (tk.targetOffs.size + 1 + tk.targets.skip) (by omega) (by omega)
       have e : stubOvf tk = (tk.targetOffs.size + 1 + tk.targets.skip).toUInt32 := by
         unfold stubOvf; rw [Array.size_push]
-      exact ⟨i0, (P.bound _ i0).1, (P.bound _ i0).2, by rw [e]; exact i1, by rw [e]; exact (P.bound _ i1).1,
-        by rw [e]; exact (P.bound _ i1).2, P.buf⟩
+      exact ⟨i0.1, i0.2.1, i0.2.2, by rw [e]; exact i1.1, by rw [e]; exact i1.2.1, by rw [e]; exact i1.2.2, P.buf⟩
     rcases div_emitX64Op a env.code.base (sys := sys) h hcu hpc hcold hopv (fun src he => srcOk_of hM (hs src he)) hrel hw wf
       ext S hat with h | h | h
     · exact .inl (keeps_of hwf hcold hm' hI (fun st' t e => ⟨HL, memInv_quiet e.quiet hM⟩) (.of_slotStep h))
@@ -269,25 +277,26 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets) (hwf : OperandW
 
 /-- `len` slots from `pc` to `pcEnd`, each a `RunOp`, each emitted by `emitX64Op` where the previous
     one ended. `cuB` counts the units of the block debit `bmax` consumed before the slot. The helper
-    ids `T` are the same along the run. -/
+    ids `T` are the same along the run, and the slots allocate their ids in `[B, N)`. -/
 inductive Straight (fast : Bool) (F : Nat) (ir : PackedIrProg) (plan : MachPlan) (cb : CodeBuf) (offs : Array UInt32)
-    (T : FixedTargets) (bmax : Nat) (w0 w1 : Bool) : Nat → Nat → Nat → Nat → Nat → Nat → Prop
-  | nil (pc cuB off : Nat) : Straight fast F ir plan cb offs T bmax w0 w1 pc cuB off pc off 0
+    (T : FixedTargets) (B N : Nat) (bmax : Nat) (w0 w1 : Bool) : Nat → Nat → Nat → Nat → Nat → Nat → Prop
+  | nil (pc cuB off : Nat) : Straight fast F ir plan cb offs T B N bmax w0 w1 pc cuB off pc off 0
   | cons {b : CodeBuf} {tk : EmitTasks} {pc cuB pcEnd offEnd len : Nat} :
       RunOp fast F (ir.getSlot pc) → pc < ir.numSlots → CodeBufFixupsWf b →
-      tk.targets = T → tk.targetOffs.size + slotIds (ir.getSlot pc) + tk.targets.skip ≤ offs.size →
+      tk.targets = T → B ≤ tk.targetOffs.size →
+      tk.targetOffs.size + slotIds (ir.getSlot pc) + tk.targets.skip ≤ N →
       X64Ext (emitX64Op ir plan ⟨tk, b⟩ pc (ir.getSlot pc) bmax cuB w0 w1 false none).cb cb →
-      Straight fast F ir plan cb offs T bmax w0 w1 (pc + (ir.getSlot pc).slotSpan) (cuB + 1)
+      Straight fast F ir plan cb offs T B N bmax w0 w1 (pc + (ir.getSlot pc).slotSpan) (cuB + 1)
         (emitX64Op ir plan ⟨tk, b⟩ pc (ir.getSlot pc) bmax cuB w0 w1 false none).cb.bytes.size pcEnd offEnd len →
-      Straight fast F ir plan cb offs T bmax w0 w1 pc cuB b.bytes.size pcEnd offEnd (len + 1)
+      Straight fast F ir plan cb offs T B N bmax w0 w1 pc cuB b.bytes.size pcEnd offEnd (len + 1)
 
 /-- **A straight run.** From a funded boundary with `n` units of the block debit to spare behind the run,
     either the guest takes all `len` slots and the host stands behind them, or after fewer slots the
     guest halts and the host is at that slot's trap stub. -/
-theorem run_slots {T : FixedTargets} (P : ImageOk a H ir.cfg cb offs tid T) (hwf : OperandWf ir)
+theorem run_slots {T : FixedTargets} (P : ImageOk a H ir.cfg cb offs tid T B N) (hwf : OperandWf ir)
     (hg : ir.cfg.enableStackFrameGaps = false) (hver : ir.version = ver) (hbias : T.frameBias = L.bias)
     (hb : L.bias ≤ 3968) (hbmax : bmax < 2 ^ 31) {pc off pcEnd offEnd len : Nat}
-    (lay : Straight fast F ir plan cb offs T bmax w0 w1 pc cuB off pcEnd offEnd len) :
+    (lay : Straight fast F ir plan cb offs T B N bmax w0 w1 pc cuB off pcEnd offEnd len) :
     ∀ (n : Nat) (st : PackedIrState) (ms : X64Arch.MachineState), cuB + len + n = bmax →
       st.vm.pc = pc → st.coldMidBlock = false → ((n + len : Nat) : Int) ≤ st.vm.cu.toInt →
       X64Boundary ms.1 st (n + len) →
@@ -304,11 +313,11 @@ theorem run_slots {T : FixedTargets} (P : ImageOk a H ir.cfg cb offs tid T) (hwf
   | nil pc cuB off =>
     intro n st ms _ hpc hcold _ hrel hat hI
     exact ⟨0, st, ms, 0, .refl st, .zero _, .inl ⟨rfl, hpc, hcold, by simp, hrel, hat, hI⟩⟩
-  | @cons b tk pc cuB pcEnd offEnd len hop hlt hw hT hid ext _ ih =>
+  | @cons b tk pc cuB pcEnd offEnd len hop hlt hw hT hB hid ext _ ih =>
     intro n st ms hsum hpc hcold hfund hrel hat hI
     subst hpc hT
     have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded (m := n + len) hfund
-    rcases run_slot (g := g) P hwf hop hg hver hbias hb hid (n := n + len) (by unfold restCu; omega) (by omega) hcu hlt hcold hI hrel hw
+    rcases run_slot (g := g) P hwf hop hg hver hbias hb hB hid (n := n + len) (by unfold restCu; omega) (by omega) hcu hlt hcold hI hrel hw
       ext hat with h | h
     · obtain ⟨st1, m1, k1, hstep, hpc1, hcu1, _, hcold1, hrun1, hrel1, hat1, hI1⟩ := h
       have hcuInt : st1.vm.cu.toInt = st.vm.cu.toInt - 1 := by

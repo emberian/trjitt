@@ -229,6 +229,9 @@ import Trjitt.Backend.X64OpSimRaw
 import Trjitt.Backend.X64ExtFastProofs
 import Trjitt.Backend.X64LoadHelperProofs
 import Trjitt.Backend.X64OpSimWinGuard
+import Trjitt.Backend.MachPlanWindowProofs
+import Trjitt.Backend.MachPlanWindowCover
+import Trjitt.Backend.X64WinRestore
 import Trjitt.Backend.X64WinProbeKit
 import Trjitt.Backend.X64WinProbeMiss
 import Trjitt.Backend.X64WinProbe

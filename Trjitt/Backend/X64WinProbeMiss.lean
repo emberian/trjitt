@@ -35,6 +35,23 @@ def ChunkCode (P : Nat → List Byte → Prop) (D M : Nat) : List Int32 → Nat 
   | c :: cs, C => P C (alu64ri32 .sub rax c) ∧
       ∃ E, JccP P (C + (alu64ri32 .sub rax c).length) .b E M ∧ ChunkCode P D M cs E
 
+/-- The miss path at `M`: the arguments, the call of the resolver at `T`, the sibling back, the test. -/
+structure MissCode (P : Nat → List Byte → Prop) (w o : X64Reg) (span : UInt32) (T M : Nat) : Prop where
+  marg  : P M (Trjitt.Emit.X64Encoder.mov64rr rax w)
+  mspan : P (M + 3) (Trjitt.Emit.X64Encoder.mov32ri rcx span)
+  mcall : ∃ off : Int32, P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length)
+              (Trjitt.Emit.X64Encoder.callRel32 off) ∧
+            ∀ e : Addr, Addr.add e (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5) +
+              off.toBitVec.signExtend 64 = Addr.add e T
+  mpop  : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5)
+            (Trjitt.Emit.X64Encoder.pop64 o)
+  mres  : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 +
+            (Trjitt.Emit.X64Encoder.pop64 o).length) (Trjitt.Emit.X64Encoder.mov64rr w rax)
+  mtest : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 +
+            (Trjitt.Emit.X64Encoder.pop64 o).length + 3) (Trjitt.Emit.X64Encoder.test64rr rax rax)
+  mret  : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 +
+            (Trjitt.Emit.X64Encoder.pop64 o).length + 3 + 3) Trjitt.Emit.X64Encoder.ret
+
 /-- Every instruction of the stub: entry at `A`, table lookup at `B`, span test from `C` to `D`, hit at
     `F`, and the call of the resolver at `T` from the miss path `M`. -/
 structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (span : UInt32)
@@ -60,20 +77,7 @@ structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) 
             (Trjitt.Emit.X64Encoder.test64rr w w)
   hret  : P (F + (add64rm w o d).length + (Trjitt.Emit.X64Encoder.pop64 o).length + 3)
             Trjitt.Emit.X64Encoder.ret
-  marg  : P M (Trjitt.Emit.X64Encoder.mov64rr rax w)
-  mspan : P (M + 3) (Trjitt.Emit.X64Encoder.mov32ri rcx span)
-  mcall : ∃ off : Int32, P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length)
-              (Trjitt.Emit.X64Encoder.callRel32 off) ∧
-            ∀ e : Addr, Addr.add e (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5) +
-              off.toBitVec.signExtend 64 = Addr.add e T
-  mpop  : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5)
-            (Trjitt.Emit.X64Encoder.pop64 o)
-  mres  : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 +
-            (Trjitt.Emit.X64Encoder.pop64 o).length) (Trjitt.Emit.X64Encoder.mov64rr w rax)
-  mtest : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 +
-            (Trjitt.Emit.X64Encoder.pop64 o).length + 3) (Trjitt.Emit.X64Encoder.test64rr rax rax)
-  mret  : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 +
-            (Trjitt.Emit.X64Encoder.pop64 o).length + 3 + 3) Trjitt.Emit.X64Encoder.ret
+  miss  : MissCode P w o span T M
 
 /-- The surroundings of the stub at its first instruction: the return address at `hp`, the block's
     frame header above it, and the window tables of the entry frame at `top`. -/
@@ -203,13 +207,13 @@ theorem fastW_mono {hi hi' : Nat} (h : hi ≤ hi') : ∀ a, FastW env hi a → F
   · exact Or.inr h'
 
 /-- **The miss path**: ask the resolver, restore the sibling, return its answer. -/
-theorem probe_miss {w o : X64Reg} {d : Int32} {span : UInt32} {T A B D F M : Nat} {img : ByteArray}
+theorem probe_miss {w o : X64Reg} {span : UInt32} {T M : Nat} {img : ByteArray}
     {va : UInt64} {wr : Bool} {av : BitVec 64} {ov : BitVec 64} {mem : ZellicX86.Memory} {cf zf : Bool}
     {s1 : State} (hwo : Pair w o) (hE : ProbeEntry ver cfg prof.feat env HL m s hp top)
     (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len)
     (hload : CodeBuf.LoadedX64 prof.feat s env.code.base img)
-    (C : ProbeCode (fun k bs => CodeK prof.feat ⟨s, FastW env hp, env.stack⟩
-      (Addr.add env.code.base k) bs) w o d span T A B D F M)
+    (C : MissCode (fun k bs => CodeK prof.feat ⟨s, FastW env hp, env.stack⟩
+      (Addr.add env.code.base k) bs) w o span T M)
     (hR : ResolvesAt prof ver env img T wr)
     (hT : Addr.canonical prof.feat.la57 (Addr.add env.code.base T) = true)
     (h : Run ⟨s, FastW env hp, env.stack⟩ s1 ⟨Addr.add env.code.base M,

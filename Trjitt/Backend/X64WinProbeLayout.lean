@@ -22,7 +22,7 @@ open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64
 open Trjitt.Backend.X64OpSimTrap Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64HostOracle
 open Trjitt.Backend.X64CallKit (Item itemsLen ItemsAt)
-open Trjitt.Backend.X64StoreFault (Pair ProbeCode ChunkCode JccP CodeK Act FastW fastW_other)
+open Trjitt.Backend.X64StoreFault (Pair ProbeCode MissCode ChunkCode JccP CodeK Act FastW fastW_other)
 open Trjitt.Backend.X64DriverWalk (grew_emitX64SubSpanChunks)
 
 instance em_emitAdd64rm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (d s : X64Reg) (o : Int32) :
@@ -171,6 +171,33 @@ theorem len4 (x y z u : List Byte) :
     itemsLen [.ins x, .ins y, .ins z, .ins u] = x.length + y.length + z.length + u.length := by
   simp [itemsLen, Item.len, Nat.add_assoc]
 
+/-- The miss path stands at the offset of its cursor. -/
+theorem missCode_final {w o : X64Reg} {span res : UInt32} (hw : CodeBufFixupsWf b)
+    (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (ext : X64Ext (missPart b w o span res) cb)
+    (hres : res.toNat < offs.size) (hresB : offs[res.toNat]!.toNat ≤ cb.bytes.size) :
+    MissCode (At (finalizeX64CodeBuf cb offs ptid).1) w o span
+      (x64RemapOff cb offs offs[res.toNat]!.toNat) (x64RemapOff cb offs b.bytes.size) := by
+  have small : ∀ x, x64RemapOff cb offs x ≤ x := fun x => x64RemapOff_le_self _ _ _
+  have e8 := missPart_emits b w o span res
+  obtain ⟨i8, -⟩ := seg (offs := offs) (ptid := ptid) e8 hw wf ext (fun opc t h => by
+    simp only [List.nil_append, List.cons_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,
+      false_or, Item.rel.injEq] at h
+    obtain ⟨-, rfl⟩ := h
+    exact ⟨hres, hresB⟩)
+  have hsz := ext.bytes.1
+  have sm := small b.bytes.size
+  have sr := small offs[res.toNat]!.toNat
+  have hcallEnd : x64RemapOff cb offs b.bytes.size + 3 +
+      (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 < 2 ^ 31 := by
+    have hl := e8.size
+    simp only [itemsLen, List.nil_append, List.cons_append, List.map_cons, List.map_nil, List.sum_cons,
+      List.sum_nil, Item.len, List.length_cons, List.length_nil] at hl
+    have : (Trjitt.Emit.X64Encoder.mov64rr rax w).length = 3 := rfl
+    omega
+  have hTlt : x64RemapOff cb offs offs[res.toNat]!.toNat < 2 ^ 31 := by omega
+  exact ⟨i8.1, i8.2.1, ⟨_, i8.2.2.1, fun e => rel32_target_exact e _ _ hcallEnd hTlt⟩,
+    i8.2.2.2.1, i8.2.2.2.2.1, i8.2.2.2.2.2.1, i8.2.2.2.2.2.2.1⟩
+
 /-- **The stub in the relaxed image.** -/
 theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
@@ -200,7 +227,6 @@ theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
   rw [hb5] at e5
   have e7 := hitPart_emits b6 w o d
   rw [hHead] at e7
-  have e8 := missPart_emits b7 w o span res
   have g1 : X64DriverWalk.Grew b b1 := by rw [← hb1]; unfold tagPart; infer_instance
   have g2 : X64DriverWalk.Grew b1 b2 := by rw [← hb2]; infer_instance
   have g3 : X64DriverWalk.Grew b2 b3 := by rw [← hb3]; unfold rowPart; infer_instance
@@ -236,11 +262,8 @@ theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
   obtain ⟨i3, o3⟩ := seg (offs := offs) (ptid := ptid) e3 w2 wf y3 (none1 [_, _, _])
   obtain ⟨i5, o5⟩ := seg (offs := offs) (ptid := ptid) e5 w4 wf y5 (none1 [_])
   obtain ⟨i7, o7⟩ := seg (offs := offs) (ptid := ptid) e7 w6 wf y7 (none1 [_, _, _, _])
-  obtain ⟨i8, -⟩ := seg (offs := offs) (ptid := ptid) e8 w7 wf ext (fun opc t h => by
-    simp only [List.nil_append, List.cons_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,
-      false_or, Item.rel.injEq] at h
-    obtain ⟨-, rfl⟩ := h
-    exact ⟨hres, hresB⟩)
+  have hmc := missCode_final (offs := offs) (ptid := ptid) w7 wf hsize ext hres hresB
+  rw [← hmiss] at hmc
   have hc := chunks_final (ptid := ptid) wf hsize hid hv.1 (x64SpanSubChunks span) b3 w3
     (by rw [hb4]; exact y4)
   have j2 := jccSite (offs := offs) (ptid := ptid) .a w1 wf (by rw [hb2]; exact y2) hid hv
@@ -256,31 +279,20 @@ theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
   rw [hb2, o1, q1] at j2
   rw [hb6, o5, q5] at j6
   rw [hb4, o3, q3] at hc
-  rw [← hmiss] at i8
   have sm := small offs[miss.toNat]!.toNat
   have s2 := small b2.bytes.size
   have s6 := small b6.bytes.size
-  have sr := small offs[res.toNat]!.toNat
-  have se := small (missPart b7 w o span res).bytes.size
   have z2 := y2.bytes.1
   have z6 := y6.bytes.1
   have zm := hv.1
-  have hcallEnd : x64RemapOff cb offs offs[miss.toNat]!.toNat + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 <
-      2 ^ 31 := by
-    have hl := e8.size
-    simp only [itemsLen, List.nil_append, List.cons_append, List.map_cons, List.map_nil, List.sum_cons,
-      List.sum_nil, Item.len, List.length_cons, List.length_nil] at hl
-    have : (Trjitt.Emit.X64Encoder.mov64rr rax w).length = 3 := rfl
-    omega
-  have hTlt : x64RemapOff cb offs offs[res.toNat]!.toNat < 2 ^ 31 := by omega
   refine ⟨_, _, _, ⟨i1.1, i1.2.1, i1.2.2.1, i1.2.2.2.1, jccP_of_relaxed j2 (by omega) (by omega), i3.1,
     i3.2.1, i3.2.2.1, hc, i5.1, jccP_of_relaxed j6 (by omega) (by omega), i7.1, i7.2.1, i7.2.2.1,
-    i7.2.2.2.1, i8.1, i8.2.1, ⟨_, i8.2.2.1, fun e => rel32_target_exact e _ _ hcallEnd hTlt⟩,
-    i8.2.2.2.1, i8.2.2.2.2.1, i8.2.2.2.2.2.1, i8.2.2.2.2.2.2.1⟩⟩
+    i7.2.2.2.1, hmc⟩⟩
 
 end Final
 
 #trjitt_verify_axioms emitProbe_cb
+#trjitt_verify_axioms missCode_final
 #trjitt_verify_axioms probeCode_final
 
 end Trjitt.Backend.X64WinProbeLayout

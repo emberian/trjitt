@@ -1692,7 +1692,8 @@ theorem prologue_ready (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef :
 
 /-- The activation site of placement `a` for the guest memory of `vm`: the arena view of the
     placement, with the post-prologue `rsp` as entry `rsp`. -/
-def X64Abi.site (a : X64Abi) (vm : VmState) (bias : Nat) (ret thunk : Nat → Addr) :
+def X64Abi.site (a : X64Abi) (vm : VmState) (bias : Nat) (ret : Nat → Addr → Prop)
+    (thunk : X64Rel.CallKind → Addr → Prop) :
     X64Rel.X64Site :=
   { arena := a.arena vm.mem, bias := bias, entryRsp := a.frameBase, ret := ret, thunk := thunk }
 
@@ -1850,25 +1851,23 @@ theorem FrameReady.jmp {prof : Profile} {a : X64Abi} {img : ByteArray} {vm : VmS
     image. Needs of the guest state: eleven registers, an empty call stack, and `r10` in the
     stack band. -/
 theorem entry_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
-    (bias entry : Nat) (ret thunk : Nat → Addr) (s0 s : State)
+    (bias entry : Nat) (ret : Nat → Addr → Prop) (thunk : X64Rel.CallKind → Addr → Prop)
+    (s0 s : State)
     (hpl : Placed a (.ofMem vm.mem)) (hregs : 11 ≤ vm.regs.size) (hfr : vm.frames = #[])
     (hr10 : R10InStackBand vm) (hreg : EntryRegions prof a vm s0) (hw : Wrote (stkW a) s0 s)
     (hready : FrameReady prof a img vm bias entry s) :
     X64Rel.X64Rel prof.feat (a.site vm bias ret thunk) s { vm := vm } 0 ∧ X64Rel.X64ProcInv s ∧
       (s.cpu.rip = a.codeBase.add entry ∧ CodeBuf.LoadedX64 prof.feat s a.codeBase img) := by
-  have hfb0 : X64Rel.frameBase (a.site vm bias ret thunk) 0 = a.frameBase := by
-    show a.frameBase - BitVec.ofNat 64 (X64Rel.callFrameBytes * 0) = a.frameBase
-    simp
   have hslot : ∀ o, a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) :=
     fun o => addr_add_add _ _ _
-  have hsz : (#[] : Array CallFrame).size = 0 := rfl
+  have hsp : s.cpu.gpr.get rsp = (a.site vm bias ret thunk).entryRsp := hready.sp
   refine ⟨⟨⟨⟨hready.env.tf, hregs, hready.regs⟩, ?_⟩, ?_⟩,
     ⟨hready.env.ac, hready.env.shstk, hready.env.noAlias⟩, hready.rip, hready.env.loaded⟩
   · show s.cpu.gpr.get r15 = vm.cu.toBitVec - BitVec.ofNat 64 0
     rw [hready.cu]; simp
   · show X64Rel.X64HostInv prof.feat (a.site vm bias ret thunk) vm.mem vm.frames (vm.getReg 10) s
     rw [hfr]
-    refine ⟨?_, ?_, ⟨?_, ?_, ?_, ?_⟩, fun j hj => absurd hj (Nat.not_lt_zero j),
+    refine ⟨?_, hsp ▸ .entry ⟨?_, ?_, ?_, ?_⟩,
       guestMem_of_wrote hpl hw hreg.gmem,
       ⟨hready.ctx.word 13 (by decide), hready.ctx.word 14 (by decide),
        hready.ctx.word 15 (by decide), hready.ctx.word 16 (by decide),
@@ -1880,17 +1879,16 @@ theorem entry_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
       ⟨fun rid => hw.perm (hreg.regionR rid), fun rid h => hw.perm (hreg.regionW rid h),
        hready.env.stackR, hready.env.stackW, hready.env.ctxR, hready.env.ctxW⟩,
       ⟨hready.env.ac, hready.env.shstk, hready.env.noAlias⟩⟩
-    · rw [hsz, hfb0]; exact hready.sp
     · show s.cpu.gpr.get rbp = X64Rel.x64HostFrameTop (a.arena vm.mem) bias (vm.getReg 10)
       rw [hready.frameTop]
       unfold pinnedFrame X64Rel.x64HostFrameTop
       rw [zext32_of_stackBand _ hr10.1 hr10.2]
       show _ + a.stackPtr - _ = a.stackPtr + _ - _
       rw [BitVec.add_comm]
-    · rw [hsz, hfb0, hslot]; exact hready.slotCtx
-    · rw [hsz, hfb0, hslot]; exact hready.slotR10
-    · rw [hsz, hfb0, hslot]; exact hready.slotDepth
-    · rw [hsz, hfb0, hslot]; exact hready.slotEntry
+    · exact (congrArg (load64 _) (hslot _)).trans hready.slotCtx
+    · exact (congrArg (load64 _) (hslot _)).trans hready.slotR10
+    · exact (congrArg (load64 _) (hslot _)).trans hready.slotDepth
+    · exact (congrArg (load64 _) (hslot _)).trans hready.slotEntry
 
 #trjitt_verify_axioms abiEntry_regions
 #trjitt_verify_axioms guestMem_of_wrote
@@ -1905,7 +1903,8 @@ theorem entry_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
     the prologue's end lands on it. -/
 theorem prologue_enters (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef : CodeBuf)
     (ver : Version) (cfg : AgaveConfig) (refreshTgt : UInt32) (bias off refreshOff : Nat)
-    (rel : Int32) (vm : VmState) (s : State) (ret thunk : Nat → Addr) (entry fall : Nat)
+    (rel : Int32) (vm : VmState) (s : State) (ret : Nat → Addr → Prop)
+    (thunk : X64Rel.CallKind → Addr → Prop) (entry fall : Nat)
     (hwf : AbiWf a) (hbias : bias < 2 ^ 31)
     (hemHead : EmittedAt b (prologueHead b) img off)
     (hcall : CodeBuf.SliceAt img (off + 41) ((callRel32 rel).map byteToU8))

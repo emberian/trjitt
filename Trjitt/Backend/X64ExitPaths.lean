@@ -236,7 +236,8 @@ theorem exitLeaf_epilogueEntry (prof : Profile) (a : X64Abi) (img : ByteArray) (
     frame give `ExitSite` for the guest state after the unit charge. `X64Rel` does not keep the
     saved registers, so they are a separate hypothesis. -/
 theorem exitSite_of_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vmE : VmState)
-    (bias : Nat) (ret thunk : Nat → Addr) (st : PackedIrState) (refund : Nat) (s : State)
+    (bias : Nat) (ret : Nat → Addr → Prop) (thunk : X64Rel.CallKind → Addr → Prop)
+    (st : PackedIrState) (refund : Nat) (s : State)
     (hwf : AbiWf a) (himg : img.size ≤ a.codeLen)
     (hrel : X64Rel.X64Rel prof.feat (a.site vmE bias ret thunk) s st (refund + 1))
     (hproc : X64Rel.X64ProcInv s)
@@ -247,14 +248,11 @@ theorem exitSite_of_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vmE : V
   have hD := hwf.stackRoom
   have hinv : X64Rel.X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
       (st.vm.getReg 10) s := hrel.2
-  have hfb0 : X64Rel.frameBase (a.site vmE bias ret thunk) 0 = a.frameBase := by
-    show a.frameBase - BitVec.ofNat 64 (X64Rel.callFrameBytes * 0) = a.frameBase
-    simp
   have hslot : ∀ o, a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) :=
     fun o => addr_add_add _ _ _
-  have hsp := hinv.sp
+  have hsp : s.cpu.gpr.get rsp = a.frameBase := hinv.frames.nil_sp hfr
   have hh := hinv.header
-  rw [hfr, hfb0] at hsp hh
+  rw [hsp] at hh
   exact {
     env := {
       imgFits := himg
@@ -284,7 +282,8 @@ theorem exitSite_of_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vmE : V
     resolved to the epilogue at `offE`. -/
 theorem exit_leaf_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b bE : CodeBuf)
     (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (vmE : VmState)
-    (bias : Nat) (ret thunk : Nat → Addr) (refund off offE : Nat) (rel : Int32) (s : State)
+    (bias : Nat) (ret : Nat → Addr → Prop) (thunk : X64Rel.CallKind → Addr → Prop)
+    (refund off offE : Nat) (rel : Int32) (s : State)
     (hwf : AbiWf a) (himg : img.size ≤ a.codeLen)
     (hrefund : refund < 2 ^ 31) (hpc32 : st.vm.pc < 2 ^ 32)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -321,7 +320,8 @@ theorem exit_leaf_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b bE 
 /-- `exit_leaf_haltRel` in the `HostMachine` of `X64Arch`: a positive number of host steps. -/
 theorem exit_leaf_stepN (arch : X64Arch) (a : X64Abi) (img : ByteArray) (b bE : CodeBuf)
     (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (vmE : VmState)
-    (bias : Nat) (ret thunk : Nat → Addr) (refund off offE : Nat) (rel : Int32) (s : State)
+    (bias : Nat) (ret : Nat → Addr → Prop) (thunk : X64Rel.CallKind → Addr → Prop)
+    (refund off offE : Nat) (rel : Int32) (s : State)
     (pos : Nat)
     (hwf : AbiWf a) (himg : img.size ≤ a.codeLen)
     (hrefund : refund < 2 ^ 31) (hpc32 : st.vm.pc < 2 ^ 32)

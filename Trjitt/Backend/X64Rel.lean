@@ -8,8 +8,8 @@ import Trjitt.Backend.Arm64SliceSim
 
 `X64Boundary` relates the meter `r15` and guest `r0..r9` in their host registers, with part of
 the block's debit already taken from the meter. `X64HostInv` is the rest of what hot code
-reads between two slots: the frame header at `rsp`, the pinned frame pointer `rbp`, the caller
-frames of internal calls, the synced guest regions, the context metadata and the page
+reads between two slots: the pinned frame pointer `rbp`, the host call stack from `rsp` up to the
+entry frame (`FramesMapped`), the synced guest regions, the context metadata and the page
 permissions, and `X64ProcInv`, the three facts every memory-operand and call step asks for
 (alignment checking off, no shadow stack, private unaliased pages). `X64Rel` is their conjunction.
 
@@ -74,23 +74,47 @@ theorem boundary_charged {s t : ZellicX86.State} {st : PackedIrState} {n next : 
 
 /-! ## Host state outside the boundary -/
 
+/-- How the frame of an internal call was pushed. A direct call goes through its callee's shared
+    thunk, which leaves two return addresses. `callReg` calls out of the slot itself. `mid` is
+    the call sequence of the cold stepper, which keeps the guest return pc in the caller's
+    header at `[rsp+16]`. -/
+inductive CallKind where
+  | direct
+  | indirect
+  | mid
+  deriving DecidableEq, Repr
+
+/-- Bytes of host stack between the caller's `rsp` and the callee's. -/
+def CallKind.bytes : CallKind → Nat
+  | .direct => 112
+  | .indirect => 96
+  | .mid => 96
+
+/-- Offset from the callee's `rsp` of the saved `rbp`, with `r14`, `r13`, `r12`, `r11` above. -/
+def CallKind.save : CallKind → Nat
+  | .direct => 64
+  | .indirect => 56
+  | .mid => 56
+
+theorem CallKind.bytes_le (k : CallKind) : k.bytes ≤ 112 := by cases k <;> decide
+
+/-- The instructions the callee's `ret` returns to: drop the callee header and restore the
+    caller's `rbp` and `r6..r9`. The thunk then returns to the call site. -/
+def popTail : CallKind → List (List Byte)
+  | .direct =>
+    [alu64ri32 .add rsp 56, pop64 rbp, pop64 r14, pop64 r13, pop64 r12, pop64 r11, ret]
+  | _ => [alu64ri32 .add rsp 48, pop64 rbp, pop64 r14, pop64 r13, pop64 r12, pop64 r11]
+
 /-- Where one activation of a compiled image lives. `entryRsp` is `rsp` after the prologue.
-    `ret pc` is the host address a direct-call thunk returns to for guest return pc `pc`, and
-    `thunk pc` the address inside the thunk that the callee's `ret` returns to. -/
+    `ret pc x`: at host address `x` the caller goes on once a callee whose guest return pc is
+    `pc` has returned and the saved registers are back. `thunk k x`: `popTail k` sits at `x`.
+    Both are predicates because one slot can be emitted at several places. -/
 structure X64Site where
   arena    : NativeArena
   bias     : Nat
   entryRsp : Addr
-  ret      : Nat → Addr
-  thunk    : Nat → Addr
-
-/-- Bytes of host stack one internal call consumes: the thunk's return address, five saved
-    registers, the callee header and the callee's return address. -/
-abbrev callFrameBytes : Nat := 112
-
-/-- `rsp` at call depth `d`. -/
-def frameBase (L : X64Site) (d : Nat) : Addr :=
-  L.entryRsp - BitVec.ofNat 64 (callFrameBytes * d)
+  ret      : Nat → Addr → Prop
+  thunk    : CallKind → Addr → Prop
 
 /-- The value of the pinned frame pointer `rbp` when guest `r10` is `r10`: the stack region's
     host pointer plus the offset of `r10` in the guest stack, less the emitter's frame bias.
@@ -101,26 +125,166 @@ def x64HostFrameTop (arena : NativeArena) (bias : Nat) (r10 : UInt64) : BitVec 6
 /-- The frame header at host address `p`.
     `ctx` (`[p+8]`) is read by the epilogue, the fault dispatcher, the syscall trampoline and
     the call sequence; `r10` (`[p+32]`) by every operand that names guest `r10`, by `frameBump`
-    and by the epilogue; `depth` (`[p+40]`) by `exit` and `callReg`; `entry` (`[p+48]`) by the
+    and by the epilogue; `depth` (`[p+40]`) by `exit` and the calls; `entry` (`[p+48]`) by the
     epilogue unwind and by callee frames reaching the window tables. -/
-structure X64Header (s : ZellicX86.State) (p ctx : Addr) (r10 : UInt64) (depth : Nat)
+structure X64Header (m : ZellicX86.Memory) (p ctx : Addr) (r10 : UInt64) (depth : Nat)
     (entryRsp : Addr) : Prop where
-  ctx   : load64 s.proc.mm.mem (p.add 8) = ctx
-  r10   : load64 s.proc.mm.mem (p.add 32) = r10.toBitVec
-  depth : load64 s.proc.mm.mem (p.add 40) = BitVec.ofNat 64 depth
-  entry : load64 s.proc.mm.mem (p.add 48) = entryRsp
+  ctx   : load64 m (p.add 8) = ctx
+  r10   : load64 m (p.add 32) = r10.toBitVec
+  depth : load64 m (p.add 40) = BitVec.ofNat 64 depth
+  entry : load64 m (p.add 48) = entryRsp
 
-/-- What `emitX64RsbCallSeq` left above a callee frame at `p` for the guest frame `cf`: the
-    callee's return address into the thunk, the caller's pinned frame pointer and `r6..r9`,
-    and the thunk's return address into the call site. -/
-structure X64Saved (L : X64Site) (s : ZellicX86.State) (p : Addr) (cf : CallFrame) : Prop where
-  thunk : load64 s.proc.mm.mem p = L.thunk cf.returnPc
-  top   : load64 s.proc.mm.mem (p.add 64) = x64HostFrameTop L.arena L.bias cf.savedR10
-  r9    : load64 s.proc.mm.mem (p.add 72) = cf.savedR9.toBitVec
-  r8    : load64 s.proc.mm.mem (p.add 80) = cf.savedR8.toBitVec
-  r7    : load64 s.proc.mm.mem (p.add 88) = cf.savedR7.toBitVec
-  r6    : load64 s.proc.mm.mem (p.add 96) = cf.savedR6.toBitVec
-  site  : load64 s.proc.mm.mem (p.add 104) = L.ret cf.returnPc
+/-- Where the caller goes on after the callee at `p` returned. -/
+def CallKind.resume (k : CallKind) (m : ZellicX86.Memory) (p : Addr) : Addr :=
+  match k with
+  | .direct => load64 m (p.add 104)
+  | k => (load64 m p).add (popTail k).flatten.length
+
+/-- What a call of kind `k` left above the callee's `rsp = p` for the guest frame `cf`: the
+    callee's return address, the caller's pinned frame pointer and `r6..r9`, and the address
+    the caller goes on at. -/
+structure X64Saved (L : X64Site) (m : ZellicX86.Memory) (k : CallKind) (p : Addr)
+    (cf : CallFrame) : Prop where
+  thunk : L.thunk k (load64 m p)
+  top   : load64 m (p.add k.save) = x64HostFrameTop L.arena L.bias cf.savedR10
+  r9    : load64 m (p.add (k.save + 8)) = cf.savedR9.toBitVec
+  r8    : load64 m (p.add (k.save + 16)) = cf.savedR8.toBitVec
+  r7    : load64 m (p.add (k.save + 24)) = cf.savedR7.toBitVec
+  r6    : load64 m (p.add (k.save + 32)) = cf.savedR6.toBitVec
+  site  : L.ret cf.returnPc (k.resume m p)
+  mid   : k = .mid → load64 m (p.add 112) = BitVec.ofNat 64 cf.returnPc
+
+/-- **The host call stack.** `FramesMapped L m frames p r10`: with `rsp = p` and current guest
+    frame pointer `r10`, memory `m` holds the activation the prologue built at `L.entryRsp`
+    and, below it, one call record per guest frame of `frames`, oldest first. Every activation
+    has its own header, which keeps the frame pointer of that activation. -/
+inductive FramesMapped (L : X64Site) (m : ZellicX86.Memory) :
+    Array CallFrame → Addr → UInt64 → Prop
+  | entry {r10 : UInt64} (h : X64Header m L.entryRsp L.arena.ctxBase r10 0 L.entryRsp) :
+      FramesMapped L m #[] L.entryRsp r10
+  | push {frames : Array CallFrame} {p : Addr} {cf : CallFrame} {r10 : UInt64} (k : CallKind)
+      (caller : FramesMapped L m frames p cf.savedR10)
+      (h : X64Header m (p - BitVec.ofNat 64 k.bytes) L.arena.ctxBase r10 (frames.size + 1)
+        L.entryRsp)
+      (saved : X64Saved L m k (p - BitVec.ofNat 64 k.bytes) cf) :
+      FramesMapped L m (frames.push cf) (p - BitVec.ofNat 64 k.bytes) r10
+
+theorem FramesMapped.header {L : X64Site} {m : ZellicX86.Memory} {frames : Array CallFrame}
+    {p : Addr} {r10 : UInt64} (h : FramesMapped L m frames p r10) :
+    X64Header m p L.arena.ctxBase r10 frames.size L.entryRsp := by
+  cases h with
+  | entry h => exact h
+  | push k _ h _ => rw [Array.size_push]; exact h
+
+theorem FramesMapped.nil_sp {L : X64Site} {m : ZellicX86.Memory} {frames : Array CallFrame}
+    {p : Addr} {r10 : UInt64} (h : FramesMapped L m frames p r10) (h0 : frames.size = 0) :
+    p = L.entryRsp := by
+  cases h with
+  | entry _ => rfl
+  | push _ _ _ _ => rw [Array.size_push] at h0; omega
+
+/-- The stack grew by at most 112 bytes per guest frame. -/
+theorem FramesMapped.offset {L : X64Site} {m : ZellicX86.Memory} {frames : Array CallFrame}
+    {p : Addr} {r10 : UInt64} (h : FramesMapped L m frames p r10) :
+    ∃ o, o ≤ 112 * frames.size ∧ p = L.entryRsp - BitVec.ofNat 64 o := by
+  induction h with
+  | entry _ => exact ⟨0, by omega, by simp⟩
+  | push k _ _ _ ih =>
+    obtain ⟨o, ho, hp⟩ := ih
+    have := k.bytes_le
+    refine ⟨o + k.bytes, by rw [Array.size_push]; omega, ?_⟩
+    rw [hp, BitVec.sub_sub, BitVec.ofNat_add]
+
+theorem FramesMapped.offset_nat {L : X64Site} {m : ZellicX86.Memory} {frames : Array CallFrame}
+    {p : Addr} {r10 : UInt64} (h : FramesMapped L m frames p r10)
+    (hroom : 112 * frames.size ≤ L.entryRsp.toNat) :
+    p.toNat ≤ L.entryRsp.toNat ∧ L.entryRsp.toNat ≤ p.toNat + 112 * frames.size := by
+  obtain ⟨o, ho, hp⟩ := h.offset
+  have hlt := L.entryRsp.isLt
+  have e : p.toNat = L.entryRsp.toNat - o := by
+    rw [hp, BitVec.toNat_sub_of_le (by
+      rw [BitVec.le_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega),
+      BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  omega
+
+/-- The header reads bytes `[p+8, p+56)`. -/
+theorem X64Header.congr {m m' : ZellicX86.Memory} {p ctx : Addr} {r10 : UInt64} {depth : Nat}
+    {entryRsp : Addr} (h : X64Header m p ctx r10 depth entryRsp)
+    (hs : ∀ i, 8 ≤ i → i < 56 → m'.readByte (p.add i) = m.readByte (p.add i)) :
+    X64Header m' p ctx r10 depth entryRsp := by
+  have w : ∀ o, 8 ≤ o → o + 8 ≤ 56 → load64 m' (p.add o) = load64 m (p.add o) := by
+    intro o h1 h2
+    refine load64_congr fun i hi => ?_
+    rw [addr_add_add]
+    exact hs _ (by omega) (by omega)
+  exact ⟨(w _ (by omega) (by omega)).trans h.ctx, (w _ (by omega) (by omega)).trans h.r10,
+    (w _ (by omega) (by omega)).trans h.depth, (w _ (by omega) (by omega)).trans h.entry⟩
+
+/-- The call record reads bytes `[p, p+120)`. -/
+theorem X64Saved.congr {L : X64Site} {m m' : ZellicX86.Memory} {k : CallKind} {p : Addr}
+    {cf : CallFrame} (h : X64Saved L m k p cf)
+    (hs : ∀ i, i < 120 → m'.readByte (p.add i) = m.readByte (p.add i)) :
+    X64Saved L m' k p cf := by
+  have w : ∀ o, o + 8 ≤ 120 → load64 m' (p.add o) = load64 m (p.add o) := by
+    intro o h2
+    refine load64_congr fun i hi => ?_
+    rw [addr_add_add]
+    exact hs _ (by omega)
+  have w0 : load64 m' p = load64 m p := by
+    have h0 := w 0 (by omega)
+    rwa [addr_add_zero] at h0
+  have hk : k.save ≤ 64 := by cases k <;> decide
+  have hres : k.resume m' p = k.resume m p := by
+    cases k
+    · exact w 104 (by omega)
+    · exact congrArg (fun x => Addr.add x _) w0
+    · exact congrArg (fun x => Addr.add x _) w0
+  exact ⟨by rw [w0]; exact h.thunk, (w _ (by omega)).trans h.top, (w _ (by omega)).trans h.r9,
+    (w _ (by omega)).trans h.r8, (w _ (by omega)).trans h.r7, (w _ (by omega)).trans h.r6,
+    by rw [hres]; exact h.site, fun hm => (w _ (by omega)).trans (h.mid hm)⟩
+
+/-- `FramesMapped` depends only on the bytes from the current `rsp` to the end of the entry
+    header. -/
+theorem FramesMapped.congr {L : X64Site} {m m' : ZellicX86.Memory} {frames : Array CallFrame}
+    {p : Addr} {r10 : UInt64} (h : FramesMapped L m frames p r10)
+    (hroom : 112 * frames.size ≤ L.entryRsp.toNat) (htop : L.entryRsp.toNat + 56 ≤ 2 ^ 64)
+    (hs : ∀ x : Addr, p.toNat ≤ x.toNat → x.toNat < L.entryRsp.toNat + 56 →
+      m'.readByte x = m.readByte x) : FramesMapped L m' frames p r10 := by
+  have at_ : ∀ (q : Addr) (i : Nat), q.toNat + i < 2 ^ 64 → (q.add i).toNat = q.toNat + i := by
+    intro q i hq
+    rw [Addr.add, BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (a := i) (by omega),
+      Nat.mod_eq_of_lt hq]
+  induction h with
+  | entry h =>
+    exact .entry (h.congr fun i _ hi => hs _ (by rw [at_ _ _ (by omega)]; omega)
+      (by rw [at_ _ _ (by omega)]; omega))
+  | @push frames p cf r10 k caller h saved ih =>
+    rw [Array.size_push] at hroom
+    obtain ⟨b1, b2⟩ := caller.offset_nat (by omega)
+    have hk := k.bytes_le
+    have hk' : 96 ≤ k.bytes := by cases k <;> decide
+    have e : (p - BitVec.ofNat 64 k.bytes).toNat = p.toNat - k.bytes := by
+      rw [BitVec.toNat_sub_of_le (by
+        rw [BitVec.le_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega),
+        BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    rw [e] at hs
+    refine .push k (ih (by omega) fun x h1 h2 => hs x (by omega) h2)
+      (h.congr fun i _ hi => hs _ ?_ ?_) (saved.congr fun i hi => hs _ ?_ ?_) <;>
+      rw [at_ _ _ (by omega), e] <;> omega
+
+/-- The host may move or resize any guest region except the stack: the records of outer frames
+    keep the pinned frame pointer computed from the stack's host address. -/
+theorem FramesMapped.rearena {L : X64Site} {A : NativeArena} {m : ZellicX86.Memory}
+    {frames : Array CallFrame} {p : Addr} {r10 : UInt64} (h : FramesMapped L m frames p r10)
+    (hctx : A.ctxBase = L.arena.ctxBase) (hst : A.stackPtr = L.arena.stackPtr) :
+    FramesMapped { L with arena := A } m frames p r10 := by
+  induction h with
+  | entry h => exact .entry (hctx ▸ h)
+  | push k _ h saved ih =>
+    refine .push k ih (hctx ▸ h) ⟨saved.thunk, ?_, saved.r9, saved.r8, saved.r7, saved.r6,
+      saved.site, saved.mid⟩
+    rw [saved.top]
+    simp only [x64HostFrameTop, hst]
 
 /-- The region pointers and lengths of `TrjittNativeCtx` (`+0x68..+0xA0`) and its store views
     (`+0xC8..+0xF0`), read by the address-translation helpers and the window-table refresh.
@@ -170,20 +334,22 @@ theorem X64ProcInv.of_frame {feat : Features} {zones : ZoneMap} {m : UInt32} {z 
   ⟨hf.ac_false h.ac, hf.shstk_none h.shstk, hf.noAlias h.noAlias⟩
 
 /-- Everything a block boundary maintains besides the meter and guest `r0..r9`, against the
-    guest memory `mem`, call stack `frames` and frame pointer `r10`. Frame `j` of `frames` was
-    pushed by the caller at depth `j`, whose header keeps the caller's `r10`. -/
+    guest memory `mem`, call stack `frames` and frame pointer `r10`. -/
 structure X64HostInv (feat : Features) (L : X64Site) (mem : GuestMem) (frames : Array CallFrame)
     (r10 : UInt64) (s : ZellicX86.State) : Prop where
-  sp      : s.cpu.gpr.get rsp = frameBase L frames.size
   top     : s.cpu.gpr.get x64FrameTop = x64HostFrameTop L.arena L.bias r10
-  header  : X64Header s (frameBase L frames.size) L.arena.ctxBase r10 frames.size L.entryRsp
-  callers : ∀ (j : Nat) (hj : j < frames.size),
-              X64Header s (frameBase L j) L.arena.ctxBase frames[j].savedR10 j L.entryRsp ∧
-              X64Saved L s (frameBase L (j + 1)) frames[j]
+  frames  : FramesMapped L s.proc.mm.mem frames (s.cpu.gpr.get rsp) r10
   gmem    : X86GuestMemMapped L.arena mem s.proc.mm.mem
   ctx     : X64CtxMeta L.arena s
   perms   : X64Perms feat L.arena s
   proc    : X64ProcInv s
+
+/-- The header of the current activation, addressed from `rsp`, at every call depth. -/
+theorem X64HostInv.header {feat : Features} {L : X64Site} {mem : GuestMem}
+    {frames : Array CallFrame} {r10 : UInt64} {s : ZellicX86.State}
+    (h : X64HostInv feat L mem frames r10 s) :
+    X64Header s.proc.mm.mem (s.cpu.gpr.get rsp) L.arena.ctxBase r10 frames.size L.entryRsp :=
+  h.frames.header
 
 /-- Host registers a register-only slot may clobber: the registers of guest `r0..r9`, the
     meter `r15`, `rax`, `rcx`, `rdx` and the flags. `rsp` and `rbp` lie outside it. -/
@@ -197,20 +363,17 @@ theorem load64_of_frame {feat : Features} {zones : ZoneMap} {m : UInt32} {s t : 
     load64 t.proc.mm.mem a = load64 s.proc.mm.mem a :=
   load64_congr (fun _ _ => hf.mem _ (by simp))
 
-theorem X64Header.of_frame {feat : Features} {zones : ZoneMap} {m : UInt32}
-    {s t : ZellicX86.State} (hf : X64Frame feat zones m 0 s t) {p ctx : Addr} {r10 : UInt64}
-    {depth : Nat} {entryRsp : Addr} (h : X64Header s p ctx r10 depth entryRsp) :
-    X64Header t p ctx r10 depth entryRsp :=
-  ⟨(load64_of_frame hf _).trans h.ctx, (load64_of_frame hf _).trans h.r10,
-    (load64_of_frame hf _).trans h.depth, (load64_of_frame hf _).trans h.entry⟩
-
-theorem X64Saved.of_frame {feat : Features} {zones : ZoneMap} {m : UInt32}
-    {s t : ZellicX86.State} (hf : X64Frame feat zones m 0 s t) {L : X64Site} {p : Addr}
-    {cf : CallFrame} (h : X64Saved L s p cf) : X64Saved L t p cf :=
-  ⟨(load64_of_frame hf _).trans h.thunk, (load64_of_frame hf _).trans h.top,
-    (load64_of_frame hf _).trans h.r9, (load64_of_frame hf _).trans h.r8,
-    (load64_of_frame hf _).trans h.r7, (load64_of_frame hf _).trans h.r6,
-    (load64_of_frame hf _).trans h.site⟩
+/-- A step that writes no memory keeps the host call stack. -/
+theorem FramesMapped.of_frame {feat : Features} {zones : ZoneMap} {m : UInt32}
+    {s t : ZellicX86.State} (hf : X64Frame feat zones m 0 s t) {L : X64Site}
+    {frames : Array CallFrame} {p : Addr} {r10 : UInt64}
+    (h : FramesMapped L s.proc.mm.mem frames p r10) :
+    FramesMapped L t.proc.mm.mem frames p r10 := by
+  have w : ∀ i (x : Addr), t.proc.mm.mem.readByte (x.add i) = s.proc.mm.mem.readByte (x.add i) :=
+    fun _ _ => hf.mem _ (by simp)
+  induction h with
+  | entry h => exact .entry (h.congr fun i _ _ => w i _)
+  | push k _ h saved ih => exact .push k ih (h.congr fun i _ _ => w i _) (saved.congr fun i _ => w i _)
 
 theorem X64CtxMeta.of_frame {feat : Features} {zones : ZoneMap} {m : UInt32}
     {s t : ZellicX86.State} (hf : X64Frame feat zones m 0 s t) {arena : NativeArena}
@@ -245,10 +408,8 @@ theorem X64HostInv.of_frame {feat : Features} {zones : ZoneMap} {L : X64Site} {m
     {frames : Array CallFrame} {r10 : UInt64} {s t : ZellicX86.State}
     (hf : X64Frame feat zones hotMask 0 s t) (h : X64HostInv feat L mem frames r10 s) :
     X64HostInv feat L mem frames r10 t :=
-  ⟨(hf.gpr Trjitt.Emit.X64Encoder.rsp hotMask_spares_rsp).trans h.sp,
-    (hf.gpr Trjitt.Emit.X64Encoder.rbp hotMask_spares_rbp).trans h.top,
-    h.header.of_frame hf,
-    fun j hj => ⟨(h.callers j hj).1.of_frame hf, (h.callers j hj).2.of_frame hf⟩,
+  ⟨(hf.gpr Trjitt.Emit.X64Encoder.rbp hotMask_spares_rbp).trans h.top,
+    by rw [hf.gpr Trjitt.Emit.X64Encoder.rsp hotMask_spares_rsp]; exact h.frames.of_frame hf,
     guestMemMapped_of_frame hf h.gmem, h.ctx.of_frame hf, h.perms.of_frame hf,
     h.proc.of_frame hf⟩
 
@@ -299,7 +460,7 @@ def demoArena : NativeArena :=
     inputPtr := 0, inputLen := 0 }
 
 def demoSite : X64Site :=
-  { arena := demoArena, bias := 0, entryRsp := 0x400000#64, ret := fun _ => 0, thunk := fun _ => 0 }
+  { arena := demoArena, bias := 0, entryRsp := 0x400000#64, ret := fun _ _ => True, thunk := fun _ _ => True }
 
 def demoVm : VmState :=
   { regs := #[0, 0x200000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200000000], pc := 0, cu := 0, frames := #[],
@@ -353,10 +514,9 @@ theorem demo_procInv : X64ProcInv demoHost :=
 set_option maxRecDepth 20000 in
 theorem x64Rel_inhabited :
     X64Rel X64Machine.zellicBaseProfile.feat demoSite demoHost { vm := demoVm } 0 := by
-  refine ⟨⟨⟨?_, ?_, ?_⟩, ?_⟩, ⟨?_, ?_, ⟨?_, ?_, ?_, ?_⟩, fun j hj => ?_, ?_,
+  refine ⟨⟨⟨?_, ?_, ?_⟩, ?_⟩, ⟨?_, .entry ⟨?_, ?_, ?_, ?_⟩, ?_,
     ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, demo_perms, demo_procInv⟩⟩
   any_goals decide +kernel
-  · exact absurd hj (Nat.not_lt_zero j)
   · refine ⟨rfl, rfl, ?_, rfl, rfl, ?_, rfl, rfl, ?_, rfl, rfl, ?_⟩ <;>
       exact fun i hi => absurd hi (Nat.not_lt_zero i)
 
@@ -365,6 +525,10 @@ theorem x64Rel_inhabited :
 #trjitt_verify_axioms boundary_charged
 #trjitt_verify_axioms load64_of_frame
 #trjitt_verify_axioms guestMemMapped_of_frame
+#trjitt_verify_axioms FramesMapped.offset_nat
+#trjitt_verify_axioms FramesMapped.congr
+#trjitt_verify_axioms FramesMapped.rearena
+#trjitt_verify_axioms X64HostInv.header
 #trjitt_verify_axioms X64HostInv.of_frame
 #trjitt_verify_axioms inv_of_frame
 #trjitt_verify_axioms demo_perms

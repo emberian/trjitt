@@ -1,0 +1,284 @@
+/*
+ * pool_fission.h
+ * Split execution of a batch of transactions that contend on the same accounts.
+ *
+ * Executed in order, such a batch is one long critical section: every transaction reads what
+ * the one before it wrote to the pool. Almost none of a transaction's work depends on those
+ * few bytes, though. This engine records, for each transaction, how its outcome depends on
+ * the shared bytes, and then replays only that dependence in order:
+ *
+ *   Phase 1 (parallel): each transaction runs once on the batch's initial state under a
+ *     taint-tracking sBPF interpreter that sits behind the simulation engine's executor hook
+ *     (`trjitt_sim_worker_set_exec_hooks`), so accounts, syscalls, CPI and account rules are
+ *     the engine's own. Every data byte and the lamports of the shared accounts are symbolic;
+ *     everything else is concrete. The result is a *path*: the conditions on the shared bytes
+ *     under which the run takes the same branches (guards), the values it stores to shared
+ *     accounts and to its own accounts as expressions of the shared bytes, and the concrete
+ *     rest (status, compute units, the post images of its own accounts).
+ *   Fold (parallel): a shared byte no path of the batch stores to has one value for the whole
+ *     batch, so reads of it become constants and guards on it are decided. What is left is the
+ *     *residual tape*. Tapes that differ only in constants are one *shape*; the constants are
+ *     the transaction's parameters. A transaction is then a `TrjittPoolDigest`: a shape and its
+ *     parameters.
+ *   Phase 2 (one thread): the digests are evaluated in order on the shared bytes. When a
+ *     path's guards hold, its stores are applied; when no recorded path's guards hold, that one
+ *     transaction is executed in full on the current state.
+ *   Phase 3 (parallel): each transaction's own accounts take their recorded post image, with
+ *     the bytes that depend on shared state filled in from Phase 2's outputs.
+ *
+ * The final account state, every transaction's status and its compute units are those of
+ * executing the batch in order with `trjitt_sim_transaction` (`tests/pool_fission_conformance.c`
+ * compares them byte for byte). Logs, return data and inner-instruction records are not produced
+ * for transactions that take a recorded path.
+ *
+ * Nothing here names a program. A function a program calls with shared values and that
+ * branches on them (128-bit division is the common one) is recorded as one operation and
+ * re-run on the actual arguments; with `intrinsics` set, callees listed in a table pinned by the
+ * SHA-256 of their program's ELF are evaluated natively instead.
+ */
+#ifndef TRJITT_POOL_FISSION_H
+#define TRJITT_POOL_FISSION_H
+
+#include "../include/trjitt_sim_engine.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- the residual tape ----------------------------------------------------------------------
+ *
+ * A shape's values are numbered: parameters `[0, n_params)`, the shape's constants
+ * `[n_params, n_params + n_consts)`, then one value per operation in order. Every operand is a
+ * value number. All values are 64-bit. LOAD reads the shared bytes as they were before the
+ * transaction; STOREs are applied after every GUARD of the tape has held. */
+enum {
+    TRJITT_FX_NOP = 0,
+    TRJITT_FX_CONST,        /* slicer only */
+    TRJITT_FX_LOAD,         /* aux = width (1, 2, 4, 8), imm = arena offset; zero-extended */
+    /* two operands a, b */
+    TRJITT_FX_ADD, TRJITT_FX_SUB, TRJITT_FX_MUL, TRJITT_FX_DIV, TRJITT_FX_MOD,
+    TRJITT_FX_SDIV, TRJITT_FX_SMOD, TRJITT_FX_OR, TRJITT_FX_AND, TRJITT_FX_XOR,
+    TRJITT_FX_SHL, TRJITT_FX_SHR, TRJITT_FX_SAR,          /* shift count taken modulo 64 */
+    TRJITT_FX_UMULH, TRJITT_FX_SMULH,
+    TRJITT_FX_SHL32, TRJITT_FX_SHR32, TRJITT_FX_SAR32,    /* on the low halves, count modulo 32, zero-extended */
+    TRJITT_FX_DIV32, TRJITT_FX_MOD32, TRJITT_FX_SDIV32, TRJITT_FX_SMOD32,
+    TRJITT_FX_EQ, TRJITT_FX_NE, TRJITT_FX_LTU, TRJITT_FX_LEU, TRJITT_FX_LTS, TRJITT_FX_LES,
+    TRJITT_FX_SET,          /* (a & b) != 0 */
+    /* one operand a */
+    TRJITT_FX_NEG, TRJITT_FX_ZEXT32, TRJITT_FX_SEXT32,
+    TRJITT_FX_BSWAP16, TRJITT_FX_BSWAP32, TRJITT_FX_BSWAP64,
+    /* a recorded call, re-run on its arguments: imm = index into the shape's calls. Defines the
+     * callee's r0 and, in the `aux` values after it (held by CALLOUT operations), its outputs. */
+    TRJITT_FX_CALLF, TRJITT_FX_CALLOUT,
+    /* 128 by 128 bit unsigned division with remainder: (a, b) = dividend low, high; (c, d) =
+     * divisor low, high. Defines the quotient's low half and, in the three values after it (held
+     * by PART operations), its high half and the remainder's low and high halves. A zero divisor
+     * is a path that does not hold. */
+    TRJITT_FX_UDIVMOD128, TRJITT_FX_PART,
+    /* exact sums: ACCZ clears two 128-bit accumulators, ACCA / ACCB add a to one, ACCEQ is 1
+     * when they are equal */
+    TRJITT_FX_ACCZ, TRJITT_FX_ACCA, TRJITT_FX_ACCB, TRJITT_FX_ACCEQ,
+    /* effects */
+    TRJITT_FX_GUARD,        /* the path holds only if (a != 0) == aux */
+    TRJITT_FX_STORE,        /* aux = width, imm = arena offset: the low `aux` bytes of a */
+    TRJITT_FX_OUT,          /* aux = slot: a value Phase 3 needs (the reduce tape emits one per LOAD) */
+    TRJITT_FX_OP_COUNT
+};
+
+typedef struct TrjittFissionOp {
+    uint8_t  op;
+    uint8_t  aux;
+    uint16_t a, b, c, d;
+    uint16_t pad;
+    uint32_t imm;
+} TrjittFissionOp;              /* 16 bytes */
+
+#define TRJITT_FISSION_MAX_PARAMS 32U   /* per shape */
+#define TRJITT_FISSION_MAX_LOADS  64U   /* per shape */
+
+/* What a reducer may do with a shape beyond evaluating it in order. */
+#define TRJITT_FISSION_CLASS_SERIAL 0U /* general */
+#define TRJITT_FISSION_CLASS_PREFIX 1U /* every store adds a parameter-only amount to what it loads, and every guard
+                                          compares such a word with a parameter-only bound: a run of these reduces
+                                          with a prefix sum */
+#define TRJITT_FISSION_CLASS_RECIP  2U /* its 128-bit divisions divide by words that only take such additive stores:
+                                          the divisors of a run are known before the run is reduced */
+
+typedef struct TrjittFissionShape {
+    uint64_t               hash;
+    uint32_t               n_params, n_consts, n_ops, n_values;
+    uint32_t               n_guards, n_stores, n_outs, n_calls, n_loads;
+    uint32_t               klass;
+    uint32_t               members;     /* digests of this shape */
+    const TrjittFissionOp *ops;
+    const uint64_t        *consts;
+} TrjittFissionShape;
+
+#define TRJITT_FISSION_NOOP     0xFFFFFFFFU /* nothing of this path depends on shared bytes or stores to them */
+#define TRJITT_FISSION_FALLBACK 0xFFFFFFFEU /* no recorded path: execute in full */
+#define TRJITT_FISSION_NONE     0xFFFFFFFDU
+
+/* One recorded path of one transaction as Phase 2 sees it: a shape and where its parameters are
+ * in the batch's parameter words (`trjitt_fission_params`). Transaction `i` owns digest `i`;
+ * further paths of the same transaction are chained through `next`. A swap whose tape has one
+ * varying constant is 16 + 8 bytes. */
+typedef struct TrjittPoolDigest {
+    uint32_t shape;             /* shape index, TRJITT_FISSION_NOOP or TRJITT_FISSION_FALLBACK */
+    uint32_t next;              /* digest to try when this path's guards do not hold, or TRJITT_FISSION_NONE */
+    uint32_t param_off;         /* first parameter word */
+    uint32_t n_params;
+} TrjittPoolDigest;             /* 16 bytes */
+
+/* What Phase 2 leaves per transaction: which path held, and (at `out_off` of the batch's output
+ * words, `trjitt_fission_out_words`) the shared words it read: the values of its LOADs in tape
+ * order. Phase 3 recomputes everything else from those. */
+typedef struct TrjittFissionOut {
+    uint32_t taken;             /* digest whose path held, or TRJITT_FISSION_FALLBACK */
+    uint32_t out_off;
+} TrjittFissionOut;             /* 8 bytes */
+
+/* Why a transaction has no recorded path. */
+enum {
+    TRJITT_FISSION_BAIL_NONE = 0,
+    TRJITT_FISSION_BAIL_TAPE,           /* more nodes, guards or sinks than a path may hold */
+    TRJITT_FISSION_BAIL_FOREIGN_WRITE,  /* a store whose legality depends on shared bytes */
+    TRJITT_FISSION_BAIL_HOT_META,       /* a shared account was resized, reassigned or closed */
+    TRJITT_FISSION_BAIL_POISON,         /* a value left behind by a summarized call was read */
+    TRJITT_FISSION_BAIL_LOOKUP_TABLE,   /* the message loads accounts through a lookup table */
+    TRJITT_FISSION_BAIL_BUILTIN,        /* a builtin instruction with shared operands that is not modelled */
+    TRJITT_FISSION_BAIL_PARAMS,         /* more than TRJITT_FISSION_MAX_PARAMS parameters */
+    TRJITT_FISSION_BAIL_OUTS,           /* more than TRJITT_FISSION_MAX_LOADS shared words read */
+    TRJITT_FISSION_BAIL_ENGINE,         /* the engine could not run it (overlay bounds) */
+    TRJITT_FISSION_BAIL_CLAIMED,        /* one of its own accounts belongs to an earlier transaction */
+    TRJITT_FISSION_BAIL_COUNT
+};
+
+#define TRJITT_FISSION_HOW_PATH     0U  /* a recorded path held */
+#define TRJITT_FISSION_HOW_FALLBACK 1U  /* executed in full during Phase 2 */
+
+typedef struct TrjittFissionTxResult {
+    TrjittSimErr err;
+    uint32_t     how;           /* TRJITT_FISSION_HOW_* */
+    uint64_t     units_consumed;
+    uint64_t     fee_lamports;
+    uint8_t      path;          /* which recorded path held (0 = the one of the initial state) */
+    uint8_t      bail;          /* TRJITT_FISSION_BAIL_* when it had no recorded path */
+    uint8_t      pad[6];
+} TrjittFissionTxResult;
+
+/* A callee that may be evaluated natively: `kind` is TRJITT_FX_UDIVMOD128 with the ABI Rust's
+ * `u128_div_rem` has on sBPF (r1 = pointer to quotient low, high, remainder low, high; r2:r3
+ * dividend; r4:r5 divisor). The table is data: an entry is a claim about one function of one ELF,
+ * and `trjitt_fission_certify_intrinsic` is how a claim is tested before it is written down.
+ * Native evaluation gives the values only; the compute units the callee takes are still found by
+ * re-running it, in Phase 3. */
+typedef struct TrjittFissionIntrinsic {
+    uint8_t  elf_sha256[32];
+    uint64_t entry_pc;
+    uint32_t kind;
+    uint32_t pad;
+} TrjittFissionIntrinsic;
+
+typedef struct TrjittFissionIntrinsics {
+    const TrjittFissionIntrinsic *entries;
+    uint32_t                      count;
+} TrjittFissionIntrinsics;
+
+/* Zero-initialize; a zero field takes the default in brackets. */
+typedef struct TrjittFissionOptions {
+    uint32_t         threads;           /* threads of phases 1 and 3 [1] */
+    const uint32_t  *cpus;              /* thread i runs on cpus[i % n_cpus] */
+    uint32_t         n_cpus;
+    uint32_t         max_paths;         /* recorded paths per transaction, 1..4 [2] */
+    uint32_t         hot_min_refs;      /* an account some transaction may write is shared when this many reference it [2] */
+    uint32_t         summarize_guards;  /* a call that branches on shared values this often becomes one operation [3] */
+    const TrjittFissionIntrinsics *intrinsics; /* callees to evaluate natively [none: every summarized call is re-run] */
+    TrjittSimOptions sim;               /* fee and compute-unit settings of every transaction; collection flags are ignored */
+} TrjittFissionOptions;
+
+typedef struct TrjittFissionStats {
+    uint64_t n_tx, n_hot, hot_bytes, written_bytes;
+    uint64_t extract_ns, fold_ns, reduce_ns, post_ns;
+    uint64_t n_path0, n_alt, n_noop, n_fallback;       /* how transactions were decided in Phase 2 */
+    uint64_t n_bail[TRJITT_FISSION_BAIL_COUNT];        /* transactions without a recorded path, by reason */
+    uint64_t n_digests, n_shapes;
+    uint64_t ops_evaluated, guard_misses, calls_replayed, calls_native;
+    uint64_t raw_nodes, raw_guards;                    /* before folding, summed over paths */
+    uint64_t insns, tainted_insns, sliced_frames, native_frames, summarized_calls;
+    uint64_t fallback_ns;                              /* part of reduce_ns spent executing in full */
+    uint64_t fold_invalidated;                         /* 1: a fallback wrote a byte the fold took as constant; the rest ran in full */
+} TrjittFissionStats;
+
+typedef struct TrjittFissionBatch TrjittFissionBatch;
+
+/* `txs[0 .. n - 1]` in execution order on `snap`. The snapshot and the transactions are borrowed
+ * until the batch is freed. NULL on bad arguments or lack of memory. */
+TrjittFissionBatch *trjitt_fission_new(const TrjittSimSnapshot *snap, const TrjittSimTx *txs,
+                                       size_t n, const TrjittFissionOptions *opts);
+void                trjitt_fission_free(TrjittFissionBatch *b);
+
+int trjitt_fission_extract(TrjittFissionBatch *b);   /* Phase 1 and the fold */
+int trjitt_fission_reduce(TrjittFissionBatch *b);    /* Phase 2 */
+int trjitt_fission_post(TrjittFissionBatch *b);      /* Phase 3 */
+
+const TrjittFissionTxResult *trjitt_fission_results(const TrjittFissionBatch *b);
+void                         trjitt_fission_stats(const TrjittFissionBatch *b, TrjittFissionStats *out);
+
+/* Every account the batch changed, with its final state, valid until the batch is freed. An
+ * account the batch closed has `lamports == 0`. */
+size_t trjitt_fission_changed_accounts(const TrjittFissionBatch *b, const TrjittSimAccountUpdate **out);
+
+/* ---- what another reducer needs (`gpu/pool_fission`) ------------------------------------------
+ * The shared bytes are one arena: for each shared account its lamports (8 bytes) and its data,
+ * at the offsets LOAD and STORE use. */
+const TrjittPoolDigest   *trjitt_fission_digests(const TrjittFissionBatch *b, size_t *count);
+const uint64_t           *trjitt_fission_params(const TrjittFissionBatch *b, size_t *count);
+uint32_t                  trjitt_fission_shape_count(const TrjittFissionBatch *b);
+const TrjittFissionShape *trjitt_fission_shape(const TrjittFissionBatch *b, uint32_t i);
+/* The arena before Phase 2 (after it: the final shared bytes). */
+const uint8_t            *trjitt_fission_arena(const TrjittFissionBatch *b, size_t *len);
+/* Phase 2's per-transaction records, and the output words they index (`count` of them; the
+ * offsets are fixed by the extraction, so another reducer writes to the same places). */
+const TrjittFissionOut   *trjitt_fission_outs(const TrjittFissionBatch *b);
+const uint64_t           *trjitt_fission_out_words(const TrjittFissionBatch *b, size_t *count);
+/* Take Phase 2's result from another reducer instead of running `trjitt_fission_reduce`: the
+ * final arena, which digest held for each transaction, and the output words. Every `taken` must
+ * be a digest of its transaction; a reducer that meets a transaction with no path that holds has
+ * to stop there. */
+int trjitt_fission_reduce_external(TrjittFissionBatch *b, const uint8_t *arena, size_t arena_len,
+                                   const uint32_t *taken, const uint64_t *out_words);
+
+/* Evaluate one digest on `arena`. Returns 1 and applies its stores when its guards hold, 0 (and
+ * leaves the arena alone) when they do not. `out` receives the shared words it read (at most
+ * TRJITT_FISSION_MAX_LOADS). Not for use while a phase of the batch is running. */
+int trjitt_fission_eval(const TrjittFissionBatch *b, const TrjittPoolDigest *d, uint8_t *arena, uint64_t *out);
+
+/* Test the claim that the function at `entry_pc` of `elf` is `kind`: `vectors` argument pairs
+ * (edge cases, then pseudo-random with every operand width) run through the function and through
+ * native arithmetic. Returns the number of disagreements, or -1 when the function cannot be run
+ * in isolation. 0 is evidence, not proof. */
+int64_t trjitt_fission_certify_intrinsic(const uint8_t *elf, uint64_t elf_len, uint64_t entry_pc,
+                                         uint32_t kind, uint64_t vectors);
+
+/* The functions an extracted batch recorded as one operation: where intrinsic claims come from. */
+typedef struct TrjittFissionCallee {
+    uint8_t  elf_sha256[32];
+    uint64_t entry_pc;
+    uint64_t sites;             /* calls of it in the batch's shapes */
+    uint32_t n_in, n_out;       /* memory words it reads from its caller, and stores to it */
+} TrjittFissionCallee;
+uint32_t trjitt_fission_callees(const TrjittFissionBatch *b, TrjittFissionCallee *out, uint32_t cap);
+/* `trjitt_fission_certify_intrinsic` for callee `i` of that list, on the program the batch ran. */
+int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, uint32_t kind, uint64_t vectors);
+
+/* Print a shape's tape. */
+void trjitt_fission_dump_shape(const TrjittFissionBatch *b, uint32_t i, void *file);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRJITT_POOL_FISSION_H */

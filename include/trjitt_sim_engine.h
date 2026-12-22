@@ -525,6 +525,73 @@ int trjitt_sim_transaction(TrjittSimWorker *worker,
                            const TrjittSimOptions *opts,
                            TrjittSimResult *out_res);
 
+/* The same on the snapshot with `state[0 .. n_state - 1]` laid over it first: each listed
+ * account reads as the given owner, lamports and data (`lamports == 0`: absent), every other
+ * account as the snapshot has it. The cost is the bytes that differ from the snapshot. A split
+ * executor runs one transaction this way on shared state it carries itself
+ * (`sim/pool_fission.h`). */
+int trjitt_sim_transaction_with_state(TrjittSimWorker *worker,
+                                      const TrjittSimTx *tx,
+                                      const TrjittSimOptions *opts,
+                                      const TrjittSimAccountUpdate *state,
+                                      size_t n_state,
+                                      TrjittSimResult *out_res);
+
+/* Executor hooks: another way to run a call frame than the worker's native code, with the
+ * engine's accounts, syscalls, CPI and account rules unchanged around it. */
+
+/* One account of a call frame, as serialized in the frame's input. The 88-byte record at
+ * `hdr_va` holds flags, the key at +8, the owner at +40, lamports at +72 and the data length at
+ * +80; a duplicate (`is_dup`) has only an 8-byte marker and no fields of its own. */
+typedef struct TrjittSimFrameAcct {
+    uint64_t       hdr_va;
+    uint64_t       data_va;       /* guest address of the data */
+    uint64_t       data_cap;      /* addressable bytes there: the data rounded up to 8, plus 10,240 */
+    uint64_t       entry_len;     /* data length when the frame was entered */
+    const uint8_t *hdr;           /* host address of the record */
+    uint8_t        tx_index;      /* index among the transaction's accounts */
+    uint8_t        is_signer;
+    uint8_t        is_writable;
+    uint8_t        executable;
+    uint8_t        is_dup;
+    uint8_t        dup_of;
+    uint8_t        owned;         /* owned by the frame's program at entry */
+    uint8_t        pad;
+} TrjittSimFrameAcct;
+
+typedef struct TrjittSimFrameInfo {
+    uint32_t                  depth;            /* 1 = top level */
+    uint32_t                  outer_ix_index;
+    uint32_t                  n_accts;
+    uint32_t                  ix_len;
+    const uint8_t            *program_id;       /* 32 bytes */
+    const TrjittSimdProgram  *program;          /* decoded instructions; NULL for a builtin */
+    uint64_t                  ix_data_va;
+    const uint8_t            *ix_data;          /* host address of the instruction data */
+    TrjittNativeCtx          *ctx;              /* as prepared for native code; stack and heap fully writable */
+    const TrjittSimFrameAcct *accts;
+    const uint8_t            *elf_sha256;       /* of the program's ELF; NULL for a builtin */
+    uint64_t                  cu_limit;         /* the transaction's compute-unit limit */
+    uint64_t                  fee_lamports;     /* what its fee payer was debited before the first instruction */
+    /* Written by `run`: bytes from the start of the stack and of the heap it may have stored to. */
+    uint32_t                  stack_dirty;
+    uint32_t                  heap_dirty;
+} TrjittSimFrameInfo;
+
+typedef struct TrjittSimExecHooks {
+    void *user;
+    /* Run an sBPF frame. Return 0 after leaving `ctx` as `trjitt_host_exec` would (registers,
+     * `cu`, `exit_code`, `halt_pc`, fault fields), with every syscall delivered through
+     * `ctx->syscall_trampoline`; or a negative value to have the engine run its native code. */
+    int  (*run)(void *user, TrjittSimFrameInfo *frame);
+    /* The System program is about to execute `frame` (`done == 0`), or has (`done == 1`, `ok`
+     * telling whether it succeeded). */
+    void (*builtin)(void *user, const TrjittSimFrameInfo *frame, int done, int ok);
+} TrjittSimExecHooks;
+
+/* Install (`hooks != NULL`) or remove executor hooks on one worker. */
+void trjitt_sim_worker_set_exec_hooks(TrjittSimWorker *worker, const TrjittSimExecHooks *hooks);
+
 /* Execute an ordered Jito `simulateBundle` (`txs[0 .. tx_count - 1]`) sequentially against
  * one cumulative `64 B` Sparse-CoW `sim_epoch`:
  *   - `txs[k]` reads `txs[0..k-1]`'s dirty `64 B` lines, balances, owners, and resized lengths!

@@ -1,0 +1,669 @@
+/* Split execution of a batch on one pool against executing it in order.
+ *
+ *     pool_fission_conformance ELF_DIR SELL.bin BUY.bin [N]
+ *
+ * SELL.bin and BUY.bin are two captured mainnet transactions on the same PumpSwap pool (written
+ * by gpu/elf_megakernel/capture.py --transaction): a `sell` and a `buy_exact_quote_in`, each with
+ * its account creation, wrapping and closing instructions. The test builds one world from them
+ * with N distinct users, each with accounts of their own at the addresses the programs derive,
+ * and N transactions on the one pool: buys and sells of different sizes, some with a minimum
+ * output the price will have moved past by the time they run, some from users who cannot pay.
+ *
+ * The reference executes the N transactions in order with `trjitt_sim_transaction`, carrying
+ * every account a transaction wrote to the transactions after it. (For the first few hundred it
+ * also derives a new snapshot per transaction with `trjitt_sim_snapshot_derive_delta`, and checks
+ * that the two ways of carrying state agree.) The batch then runs through `sim/pool_fission.h`.
+ * Compared: every transaction's error, failing instruction, custom code, compute units and fee,
+ * and owner, lamports and every data byte of every account any transaction names.
+ *
+ * Environment:
+ *   FISSION_THREADS (1)   FISSION_CPUS (none: e.g. 1,2,3)   FISSION_PATHS (2)   FISSION_SEED (1)
+ *   FISSION_INTRINSICS (0; 1: evaluate callees natively that pass FISSION_VECTORS (1000000) test vectors)
+ *   FISSION_BUY_PCT (50)  FISSION_SNIPE_PCT (40)  FISSION_BROKE_PCT (3)  FISSION_FEE (1: charge fees)
+ *   FISSION_SHAPES (0; 1: print the tapes)   FISSION_DUMP (file to write the reduce problem to)
+ */
+#define _GNU_SOURCE
+#include "../sim/pool_fission.h"
+#include "lean_svm_jit.h"
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../sim/trjitt_sim_crypto.h"
+#pragma GCC diagnostic pop
+
+#include <inttypes.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+static uint64_t rng_state;
+static uint64_t rng(void) {
+    uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+static uint32_t env_u(const char *name, uint32_t dflt) { const char *v = getenv(name); return v ? (uint32_t)strtoul(v, NULL, 10) : dflt; }
+
+/* ---- program addresses ---------------------------------------------------------------------- */
+
+static int find_pda(const uint8_t *const *seeds, const size_t *lens, uint32_t n, const uint8_t program[32], uint8_t out[32]) {
+    for (int bump = 255; bump >= 1; bump--) {
+        SimSha256 sha;
+        uint8_t b = (uint8_t)bump;
+        sim_sha256_init(&sha);
+        for (uint32_t i = 0U; i < n; i++) sim_sha256_update(&sha, seeds[i], lens[i]);
+        sim_sha256_update(&sha, &b, 1U);
+        sim_sha256_update(&sha, program, 32U);
+        sim_sha256_update(&sha, (const uint8_t *)"ProgramDerivedAddress", 21U);
+        sim_sha256_final(&sha, out);
+        if (sim_ed25519_is_off_curve(out)) return bump;
+    }
+    return -1;
+}
+
+/* ---- the two templates ------------------------------------------------------------------------- */
+
+typedef struct Template {
+    TrjittSimLoadedFixture fix;
+    uint32_t swap_ix;       /* the AMM instruction */
+    uint32_t wrap_ix;       /* System transfer into the wrapped-SOL account, or UINT32_MAX */
+    uint8_t  user, user_base, user_quote, user_vol;   /* transaction account indices (user_vol: 0xFF when none) */
+    uint8_t  pool_base, pool_quote, base_mint, quote_mint, base_prog, quote_prog, program;
+    uint8_t  ata_prog[32];
+    TrjittSimAccountView base_acct, vol_acct;
+    uint8_t  user_key[32];
+    int      is_buy;
+} Template;
+
+static int template_load(Template *t, const char *path, const char *elf_dir, int is_buy) {
+    memset(t, 0, sizeof(*t));
+    t->is_buy = is_buy;
+    if (trjitt_sim_load_live_fixture(path, elf_dir, LEAN_SVM_MODE_QUICK, &t->fix) != 0) return -1;
+    const TrjittSimTx *tx = &t->fix.tx;
+    t->swap_ix = UINT32_MAX; t->wrap_ix = UINT32_MAX; t->user_vol = 0xFFU;
+    for (uint32_t i = 0U; i < tx->instructions_len; i++) if (tx->instructions[i].accounts_len >= 17U) t->swap_ix = i;
+    if (t->swap_ix == UINT32_MAX) return -1;
+    const TrjittSimCompiledIx *ix = &tx->instructions[t->swap_ix];
+    if (ix->data_len < 24U) return -1;
+    t->user = ix->accounts[1]; t->base_mint = ix->accounts[3]; t->quote_mint = ix->accounts[4];
+    t->user_base = ix->accounts[5]; t->user_quote = ix->accounts[6];
+    t->pool_base = ix->accounts[7]; t->pool_quote = ix->accounts[8];
+    t->base_prog = ix->accounts[11]; t->quote_prog = ix->accounts[12]; t->program = ix->accounts[16];
+    if (is_buy && ix->accounts_len > 20U) t->user_vol = ix->accounts[20];
+    memcpy(t->user_key, tx->static_accounts[t->user], 32U);
+    /* the System transfer that funds the wrapped-SOL account */
+    for (uint32_t i = 0U; i < t->swap_ix; i++) {
+        const TrjittSimCompiledIx *c = &tx->instructions[i];
+        if (c->accounts_len == 2U && c->data_len == 12U && c->data[0] == 2U && c->accounts[0] == t->user && c->accounts[1] == t->user_quote) t->wrap_ix = i;
+    }
+    /* the Associated Token Account program is the one the first ATA instruction names */
+    int have_ata = 0;
+    for (uint32_t i = 0U; i < t->swap_ix && !have_ata; i++) {
+        const TrjittSimCompiledIx *c = &tx->instructions[i];
+        if (c->accounts_len == 6U && c->data_len == 1U) { memcpy(t->ata_prog, tx->static_accounts[c->program_id_index], 32U); have_ata = 1; }
+    }
+    if (!have_ata) return -1;
+    if (trjitt_sim_snapshot_get_account(t->fix.snapshot, tx->static_accounts[t->user_base], &t->base_acct) != 0) return -1;
+    if (t->user_vol != 0xFFU && trjitt_sim_snapshot_get_account(t->fix.snapshot, tx->static_accounts[t->user_vol], &t->vol_acct) != 0) return -1;
+    return 0;
+}
+
+static void ata_address(const Template *t, const uint8_t user[32], int quote, uint8_t out[32]) {
+    const TrjittSimTx *tx = &t->fix.tx;
+    const uint8_t *seeds[3] = { user, tx->static_accounts[quote ? t->quote_prog : t->base_prog], tx->static_accounts[quote ? t->quote_mint : t->base_mint] };
+    const size_t lens[3] = { 32U, 32U, 32U };
+    (void)find_pda(seeds, lens, 3U, t->ata_prog, out);
+}
+static void vol_address(const Template *t, const uint8_t user[32], uint8_t out[32]) {
+    const uint8_t *seeds[2] = { (const uint8_t *)"user_volume_accumulator", user };
+    const size_t lens[2] = { 23U, 32U };
+    (void)find_pda(seeds, lens, 2U, t->fix.tx.static_accounts[t->program], out);
+}
+
+/* ---- the world and its transactions --------------------------------------------------------------- */
+
+typedef struct Tx {
+    TrjittSimTx          tx;
+    uint8_t            (*keys)[32];
+    TrjittSimCompiledIx *ixs;
+    uint8_t              swap_data[32];
+    uint8_t              wrap_data[12];
+    uint8_t              is_buy, snipe, broke;
+} Tx;
+
+typedef struct World {
+    TrjittSimSnapshot *snap;
+    Tx                *txs;
+    TrjittSimTx       *sim_txs;
+    size_t             n;
+    uint8_t           *blob;            /* account data of the users */
+    uint8_t          (*added_keys)[32];
+} World;
+
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8U); }
+static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8U); return v; }
+
+/* `len` bytes of `src` with every occurrence of `from` replaced by `to`. */
+static void clone_rekeyed(uint8_t *dst, const uint8_t *src, size_t len, const uint8_t from[32], const uint8_t to[32]) {
+    memcpy(dst, src, len);
+    for (size_t i = 0U; i + 32U <= len; i++) if (memcmp(src + i, from, 32U) == 0) { memcpy(dst + i, to, 32U); i += 31U; }
+}
+
+static int world_build(World *w, const Template *sell, const Template *buy, size_t n, uint32_t buy_pct, uint32_t broke_pct) {
+    static const uint8_t SYSTEM[32] = { 0 };
+    memset(w, 0, sizeof(*w));
+    w->n = n;
+    w->txs = (Tx *)calloc(n, sizeof(Tx));
+    w->sim_txs = (TrjittSimTx *)calloc(n, sizeof(TrjittSimTx));
+    const size_t per_user = 3U * 32U + buy->base_acct.data_len + sell->base_acct.data_len + buy->vol_acct.data_len + 64U;
+    w->blob = (uint8_t *)calloc(n, per_user);
+    TrjittSimAccountUpdate *ch = (TrjittSimAccountUpdate *)calloc(3U * n + 64U, sizeof(TrjittSimAccountUpdate));
+    w->added_keys = (uint8_t (*)[32])calloc(4U * n + 64U, 32U);
+    if (!w->txs || !w->sim_txs || !w->blob || !ch || !w->added_keys) return -1;
+    size_t n_ch = 0U, n_keys = 0U;
+
+    /* accounts the sell names that the buy's snapshot (the parent) does not hold */
+    const TrjittSimTx *stx = &sell->fix.tx;
+    TrjittSimAccountView *views = (TrjittSimAccountView *)calloc(stx->static_accounts_len, sizeof(TrjittSimAccountView));
+    if (!views) return -1;
+    for (uint32_t a = 0U; a < stx->static_accounts_len; a++) {
+        TrjittSimAccountView *v = &views[a];
+        if (trjitt_sim_snapshot_get_account(buy->fix.snapshot, stx->static_accounts[a], v) == 0) continue;
+        if (trjitt_sim_snapshot_get_account(sell->fix.snapshot, stx->static_accounts[a], v) != 0 || v->lamports == 0ULL) continue;
+        TrjittSimAccountUpdate *u = &ch[n_ch++];
+        memcpy(w->added_keys[n_keys], v->pubkey, 32U);
+        u->pubkey = w->added_keys[n_keys++]; u->owner = v->owner; u->lamports = v->lamports; u->data = v->data;
+        u->data_len = v->data_len; u->rent_epoch = v->rent_epoch; u->executable = v->executable;
+    }
+
+    for (size_t i = 0U; i < n; i++) {
+        Tx *t = &w->txs[i];
+        t->is_buy = (rng() % 100ULL) < buy_pct;
+        t->broke = (rng() % 100ULL) < broke_pct;
+        const Template *tp = t->is_buy ? buy : sell;
+        const TrjittSimTx *src = &tp->fix.tx;
+        uint8_t *blob = w->blob + i * per_user;
+        uint8_t *user = blob, *base = blob + 32U, *quote = blob + 64U, *vol = blob + 96U;
+        uint8_t *base_data = blob + 128U, *vol_data = base_data + tp->base_acct.data_len;
+        uint64_t r[4] = { rng(), rng(), rng(), rng() };
+        memcpy(user, r, 32U);
+        ata_address(tp, user, 0, base);
+        ata_address(tp, user, 1, quote);
+        if (tp->user_vol != 0xFFU) vol_address(tp, user, vol);
+
+        /* amounts: 0.002 .. 0.2 SOL of quote for a buy, a comparable share of base for a sell */
+        const uint64_t tmpl_in = get64(src->instructions[tp->swap_ix].data + 8U);
+        const uint64_t amount = tmpl_in / 16ULL + rng() % (tmpl_in * 2ULL);
+        memcpy(t->swap_data, src->instructions[tp->swap_ix].data, 24U);
+        put64(t->swap_data + 8U, amount);
+        put64(t->swap_data + 16U, 1ULL);     /* the program refuses a minimum of zero */
+        const uint64_t wrap = amount + amount / 4ULL + 100000ULL;
+        if (tp->wrap_ix != UINT32_MAX) { memcpy(t->wrap_data, src->instructions[tp->wrap_ix].data, 12U); put64(t->wrap_data + 4U, wrap); }
+
+        /* the user's accounts */
+        TrjittSimAccountUpdate *u = &ch[n_ch++];
+        u->pubkey = user; u->owner = SYSTEM; u->rent_epoch = UINT64_MAX;
+        u->lamports = 20000000ULL + (t->is_buy ? (t->broke ? wrap / 2ULL : wrap) : 0ULL);
+        clone_rekeyed(base_data, tp->base_acct.data, (size_t)tp->base_acct.data_len, tp->user_key, user);
+        put64(base_data + 64U, t->is_buy ? 0ULL : (t->broke ? amount / 2ULL : amount + rng() % 1000ULL));
+        u = &ch[n_ch++];
+        u->pubkey = base; u->owner = tp->base_acct.owner; u->lamports = tp->base_acct.lamports;
+        u->data = base_data; u->data_len = tp->base_acct.data_len; u->rent_epoch = tp->base_acct.rent_epoch;
+        if (tp->user_vol != 0xFFU) {
+            clone_rekeyed(vol_data, tp->vol_acct.data, (size_t)tp->vol_acct.data_len, tp->user_key, user);
+            u = &ch[n_ch++];
+            u->pubkey = vol; u->owner = tp->vol_acct.owner; u->lamports = tp->vol_acct.lamports;
+            u->data = vol_data; u->data_len = tp->vol_acct.data_len; u->rent_epoch = tp->vol_acct.rent_epoch;
+        }
+
+        /* the transaction: the template with this user's keys and amounts */
+        t->keys = (uint8_t (*)[32])malloc((size_t)src->static_accounts_len * 32U);
+        t->ixs = (TrjittSimCompiledIx *)malloc((size_t)src->instructions_len * sizeof(TrjittSimCompiledIx));
+        if (!t->keys || !t->ixs) return -1;
+        memcpy(t->keys, src->static_accounts, (size_t)src->static_accounts_len * 32U);
+        memcpy(t->keys[tp->user], user, 32U);
+        memcpy(t->keys[tp->user_base], base, 32U);
+        memcpy(t->keys[tp->user_quote], quote, 32U);
+        if (tp->user_vol != 0xFFU) memcpy(t->keys[tp->user_vol], vol, 32U);
+        memcpy(t->ixs, src->instructions, (size_t)src->instructions_len * sizeof(TrjittSimCompiledIx));
+        t->ixs[tp->swap_ix].data = t->swap_data;
+        if (tp->wrap_ix != UINT32_MAX) t->ixs[tp->wrap_ix].data = t->wrap_data;
+        t->tx = *src;
+        t->tx.static_accounts = (const uint8_t (*)[32])t->keys;
+        t->tx.instructions = t->ixs;
+        t->tx.signatures = NULL; t->tx.signatures_len = 0U; t->tx.message_bytes = NULL; t->tx.message_bytes_len = 0U;
+    }
+    w->snap = trjitt_sim_snapshot_derive_delta(buy->fix.snapshot, ch, n_ch);
+    free(ch);
+    free(views);
+    if (!w->snap || trjitt_sim_snapshot_seal(w->snap) != 0) return -1;
+    for (size_t i = 0U; i < n; i++) w->sim_txs[i] = w->txs[i].tx;
+    return 0;
+}
+
+/* What a transaction would hand its user on the initial state: the amount of the token transfer
+ * from the pool's vault to the user's account. 0 when it does not get that far. */
+static uint64_t quote_out(TrjittSimWorker *wk, const World *w, size_t i, const Template *tp, const TrjittSimOptions *base_opts) {
+    static TrjittSimResult res;
+    TrjittSimOptions o = *base_opts;
+    o.collect_inner_ixs = 1U;
+    uint64_t out = 0ULL;
+    if (trjitt_sim_transaction(wk, &w->sim_txs[i], &o, &res) != 0) return 0ULL;
+    const uint8_t src = tp->is_buy ? tp->pool_base : tp->pool_quote, dst = tp->is_buy ? tp->user_base : tp->user_quote;
+    for (uint32_t k = 0U; k < res.inner_ix_count && res.err.kind == TRJITT_SIM_OK; k++) {
+        const TrjittSimInnerIx *ii = &res.inner_ixs[k];
+        if (ii->accounts_len == 4U && ii->data_len == 10U && ii->data[0] == 12U && ii->accounts[0] == src && ii->accounts[2] == dst) out = get64(ii->data + 1U);
+    }
+    trjitt_sim_result_clear(&res);
+    return out;
+}
+
+/* ---- account states by key ---------------------------------------------------------------------------- */
+
+typedef struct Acct { uint8_t key[32], owner[32]; uint64_t lamports, len; uint8_t *data; uint8_t used, exec; uint64_t rent_epoch; } Acct;
+typedef struct Map { Acct *e; size_t cap, n; } Map;
+
+static Acct *map_get(Map *m, const uint8_t key[32], int insert) {
+    uint64_t h; memcpy(&h, key + 4, 8); h *= 0x9E3779B97F4A7C15ULL;
+    size_t s = (size_t)(h >> 20) & (m->cap - 1U);
+    while (m->e[s].used) { if (memcmp(m->e[s].key, key, 32U) == 0) return &m->e[s]; s = (s + 1U) & (m->cap - 1U); }
+    if (!insert) return NULL;
+    m->e[s].used = 1U; memcpy(m->e[s].key, key, 32U); m->n++;
+    return &m->e[s];
+}
+static void map_set(Map *m, const uint8_t key[32], const uint8_t *owner, uint64_t lamports, const uint8_t *data, uint64_t len, uint64_t rent_epoch, uint8_t exec) {
+    Acct *a = map_get(m, key, 1);
+    if (lamports == 0ULL) len = 0ULL;
+    if (owner) memcpy(a->owner, owner, 32U); else memset(a->owner, 0, 32U);
+    a->lamports = lamports; a->rent_epoch = rent_epoch; a->exec = exec;
+    if (len > a->len || !a->data) a->data = (uint8_t *)realloc(a->data, len ? (size_t)len : 1U);
+    a->len = len;
+    if (len) memcpy(a->data, data, (size_t)len);
+}
+static int map_init(Map *m, size_t want) {
+    m->cap = 1024U; while (m->cap < want * 2U) m->cap <<= 1;
+    m->n = 0U; m->e = (Acct *)calloc(m->cap, sizeof(Acct));
+    return m->e ? 0 : -1;
+}
+
+typedef struct Outcome { TrjittSimErr err; uint64_t units, fee; } Outcome;
+
+/* The batch in order: every account a transaction may write is carried to the ones after it. */
+static int run_sequential(const World *w, const TrjittSimOptions *opts, Map *state, Outcome *out, uint64_t *exec_ns) {
+    TrjittSimWorker *wk = trjitt_sim_worker_new(w->snap);
+    static TrjittSimResult res;
+    if (!wk) return -1;
+    uint8_t (*req)[32] = (uint8_t (*)[32])malloc((size_t)TRJITT_SIM_MAX_TX_ACCOUNTS * 32U);
+    TrjittSimAccountUpdate st[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    *exec_ns = 0ULL;
+    for (size_t i = 0U; i < w->n; i++) {
+        const TrjittSimTx *tx = &w->sim_txs[i];
+        uint32_t n_req = 0U, n_st = 0U;
+        const uint32_t ns = tx->num_required_signatures;
+        for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
+            const int wr = a < ns - tx->num_readonly_signed || (a >= ns && a < (uint32_t)tx->static_accounts_len - tx->num_readonly_unsigned);
+            if (wr) memcpy(req[n_req++], tx->static_accounts[a], 32U);
+            const Acct *c = map_get(state, tx->static_accounts[a], 0);
+            if (c) {
+                TrjittSimAccountUpdate *u = &st[n_st++];
+                u->pubkey = c->key; u->owner = c->owner; u->lamports = c->lamports; u->data = c->data; u->data_len = c->len;
+                u->rent_epoch = c->rent_epoch; u->executable = c->exec;
+            }
+        }
+        TrjittSimOptions o = *opts;
+        o.requested_accounts = (const uint8_t (*)[32])req; o.requested_accounts_len = n_req;
+        const uint64_t t0 = now_ns();
+        if (trjitt_sim_transaction_with_state(wk, tx, &o, st, n_st, &res) != 0) return -1;
+        *exec_ns += now_ns() - t0;
+        out[i].err = res.err; out[i].units = res.units_consumed; out[i].fee = res.fee_lamports;
+        for (uint32_t q = 0U; q < res.post_account_count; q++) {
+            const TrjittSimAccountPost *pa = &res.post_accounts[q];
+            map_set(state, pa->pubkey, pa->exists ? pa->owner : NULL, pa->exists ? pa->lamports : 0ULL, pa->data, pa->data_len, pa->rent_epoch, pa->executable);
+        }
+        trjitt_sim_result_clear(&res);
+    }
+    free(req);
+    trjitt_sim_worker_free(wk);
+    return 0;
+}
+
+/* The same for the first `n` transactions with a snapshot derived per transaction, compared with
+ * `out` and with nothing shared with the carrying above but the engine. Returns mismatches. */
+static size_t check_with_derived_snapshots(const World *w, const TrjittSimOptions *opts, const Outcome *out, size_t n) {
+    TrjittSimSnapshot *cur = w->snap;
+    TrjittSimWorker *wk = trjitt_sim_worker_new(cur);
+    static TrjittSimResult res;
+    size_t bad = 0U;
+    uint8_t (*req)[32] = (uint8_t (*)[32])malloc((size_t)TRJITT_SIM_MAX_TX_ACCOUNTS * 32U);
+    TrjittSimAccountUpdate ch[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    for (size_t i = 0U; i < n && wk; i++) {
+        const TrjittSimTx *tx = &w->sim_txs[i];
+        uint32_t n_req = 0U;
+        const uint32_t ns = tx->num_required_signatures;
+        for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
+            if (a < ns - tx->num_readonly_signed || (a >= ns && a < (uint32_t)tx->static_accounts_len - tx->num_readonly_unsigned)) memcpy(req[n_req++], tx->static_accounts[a], 32U);
+        }
+        TrjittSimOptions o = *opts;
+        o.requested_accounts = (const uint8_t (*)[32])req; o.requested_accounts_len = n_req;
+        if (trjitt_sim_transaction(wk, tx, &o, &res) != 0) { bad++; break; }
+        if (res.err.kind != out[i].err.kind || res.err.custom_code != out[i].err.custom_code || res.units_consumed != out[i].units) bad++;
+        for (uint32_t q = 0U; q < res.post_account_count; q++) {
+            const TrjittSimAccountPost *pa = &res.post_accounts[q];
+            ch[q].pubkey = pa->pubkey; ch[q].owner = pa->owner; ch[q].lamports = pa->exists ? pa->lamports : 0ULL;
+            ch[q].data = pa->data; ch[q].data_len = pa->data_len; ch[q].rent_epoch = pa->rent_epoch; ch[q].executable = pa->executable;
+        }
+        TrjittSimSnapshot *next = trjitt_sim_snapshot_derive_delta(cur, ch, res.post_account_count);
+        trjitt_sim_result_clear(&res);
+        if (!next || trjitt_sim_snapshot_seal(next) != 0 || trjitt_sim_worker_bind_snapshot(wk, next) != 0) { bad++; break; }
+        if (cur != w->snap) trjitt_sim_snapshot_free(cur);
+        cur = next;
+    }
+    if (wk) trjitt_sim_worker_free(wk);
+    if (cur != w->snap) trjitt_sim_snapshot_free(cur);
+    free(req);
+    return bad;
+}
+
+/* The reduce problem as a file (gpu/pool_fission/README.md has the layout): digests, parameters,
+ * shapes and the shared bytes before Phase 2, with what Phase 2 made of them. */
+static void wr(FILE *f, const void *p, size_t n) {
+    static const uint8_t zero[8] = { 0 };
+    if (n) fwrite(p, 1U, n, f);
+    if (n & 7U) fwrite(zero, 1U, 8U - (n & 7U), f);
+}
+static int dump_reduce(const char *path, const TrjittFissionBatch *b, size_t n_tx, const uint8_t *arena0, size_t arena_len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n_dig = 0U, n_par = 0U, n_ow = 0U, alen = 0U;
+    const TrjittPoolDigest *dg = trjitt_fission_digests(b, &n_dig);
+    const uint64_t *par = trjitt_fission_params(b, &n_par);
+    const uint64_t *ow = trjitt_fission_out_words(b, &n_ow);
+    const uint8_t *arena = trjitt_fission_arena(b, &alen);
+    const TrjittFissionOut *outs = trjitt_fission_outs(b);
+    const uint32_t n_sh = trjitt_fission_shape_count(b);
+    const uint64_t hdr[6] = { n_tx, n_dig, n_sh, n_par, arena_len, n_ow };
+    wr(f, "FXDUMP01", 8U);
+    wr(f, hdr, sizeof(hdr));
+    wr(f, dg, n_dig * sizeof(TrjittPoolDigest));
+    wr(f, par, n_par * 8U);
+    wr(f, arena0, arena_len);
+    wr(f, arena, alen);
+    uint32_t *col = (uint32_t *)malloc((n_tx + 1U) * 4U);
+    for (size_t i = 0U; i < n_tx; i++) col[i] = outs[i].taken;
+    wr(f, col, n_tx * 4U);
+    for (size_t i = 0U; i < n_tx; i++) col[i] = outs[i].out_off;
+    wr(f, col, n_tx * 4U);
+    free(col);
+    wr(f, ow, n_ow * 8U);
+    for (uint32_t s = 0U; s < n_sh; s++) {
+        const TrjittFissionShape *sh = trjitt_fission_shape(b, s);
+        const uint32_t h[12] = { sh->n_params, sh->n_consts, sh->n_ops, sh->n_values, sh->n_loads, sh->n_guards, sh->n_stores,
+                                 sh->n_calls, sh->klass, sh->members, 0U, 0U };
+        wr(f, h, sizeof(h));
+        wr(f, sh->consts, (size_t)sh->n_consts * 8U);
+        wr(f, sh->ops, (size_t)sh->n_ops * sizeof(TrjittFissionOp));
+    }
+    return fclose(f);
+}
+
+static const char *bail_name(uint32_t b) {
+    static const char *const N[] = { "none", "tape", "foreign-write", "shared-meta", "poison", "lookup-table", "builtin", "params", "outs", "engine", "claimed" };
+    return b < sizeof(N) / sizeof(N[0]) ? N[b] : "?";
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "usage: pool_fission_conformance ELF_DIR SELL.bin BUY.bin [N]\n"); return 2; }
+    const size_t n = (argc > 4) ? (size_t)strtoull(argv[4], NULL, 10) : 16384U;
+    rng_state = env_u("FISSION_SEED", 1U);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
+    uint32_t cpus[64], n_cpus = 0U;
+    if (getenv("FISSION_CPUS")) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%s", getenv("FISSION_CPUS"));
+        for (char *tok = strtok(buf, ","); tok && n_cpus < 64U; tok = strtok(NULL, ",")) cpus[n_cpus++] = (uint32_t)strtoul(tok, NULL, 10);
+    }
+    if (n_cpus) { cpu_set_t set; CPU_ZERO(&set); CPU_SET(cpus[0], &set); (void)sched_setaffinity(0, sizeof(set), &set); }
+
+    Template sell, buy;
+    if (template_load(&sell, argv[2], argv[1], 0) != 0 || template_load(&buy, argv[3], argv[1], 1) != 0) { fprintf(stderr, "cannot load the fixtures\n"); return 2; }
+    /* the templates' own accounts sit at the addresses derived here */
+    uint8_t chk[32];
+    ata_address(&sell, sell.user_key, 0, chk);
+    int derive_ok = memcmp(chk, sell.fix.tx.static_accounts[sell.user_base], 32U) == 0;
+    ata_address(&buy, buy.user_key, 1, chk);
+    derive_ok &= memcmp(chk, buy.fix.tx.static_accounts[buy.user_quote], 32U) == 0;
+    if (buy.user_vol != 0xFFU) { vol_address(&buy, buy.user_key, chk); derive_ok &= memcmp(chk, buy.fix.tx.static_accounts[buy.user_vol], 32U) == 0; }
+    printf("templates: sell %u accounts / %u instructions, buy %u / %u; derived addresses %s\n",
+           sell.fix.tx.static_accounts_len, sell.fix.tx.instructions_len, buy.fix.tx.static_accounts_len, buy.fix.tx.instructions_len,
+           derive_ok ? "match the captured ones" : "DO NOT match the captured ones");
+    if (!derive_ok) return 2;
+
+    World w;
+    if (world_build(&w, &sell, &buy, n, env_u("FISSION_BUY_PCT", 50U), env_u("FISSION_BROKE_PCT", 3U)) != 0) { fprintf(stderr, "cannot build the world\n"); return 2; }
+
+    TrjittSimOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.replace_recent_blockhash = 1U;
+    opts.default_cu_limit = sell.fix.default_cu_limit;
+    opts.lamports_per_signature = env_u("FISSION_FEE", 1U) ? 0ULL : UINT64_MAX;
+
+    /* snipes: a minimum output equal to what the initial state would pay */
+    const uint32_t snipe_pct = env_u("FISSION_SNIPE_PCT", 40U);
+    size_t n_snipe = 0U, n_broke = 0U, n_buy = 0U;
+    {
+        TrjittSimWorker *wk = trjitt_sim_worker_new(w.snap);
+        for (size_t i = 0U; i < n; i++) {
+            Tx *t = &w.txs[i];
+            n_buy += t->is_buy; n_broke += t->broke;
+            if (t->broke || (rng() % 100ULL) >= snipe_pct) continue;
+            const uint64_t out = quote_out(wk, &w, i, t->is_buy ? &buy : &sell, &opts);
+            if (!out) continue;
+            put64(t->swap_data + 16U, out);
+            t->snipe = 1U; n_snipe++;
+        }
+        trjitt_sim_worker_free(wk);
+    }
+    printf("batch: %zu transactions on one pool: %zu buys, %zu sells; %zu with a minimum output at the initial price, %zu from users who cannot pay\n",
+           n, n_buy, n - n_buy, n_snipe, n_broke);
+
+    /* reference */
+    Map ref;
+    Outcome *ref_out = (Outcome *)calloc(n, sizeof(Outcome));
+    uint64_t seq_ns = 0ULL;
+    if (map_init(&ref, 8U * n + 1024U) != 0 || !ref_out || run_sequential(&w, &opts, &ref, ref_out, &seq_ns) != 0) { fprintf(stderr, "reference failed\n"); return 2; }
+    size_t ref_ok = 0U, ref_slip = 0U, ref_other = 0U;
+    for (size_t i = 0U; i < n; i++) {
+        if (ref_out[i].err.kind == TRJITT_SIM_OK) ref_ok++;
+        else if (w.txs[i].snipe) ref_slip++;
+        else ref_other++;
+    }
+    {
+        /* what the failures are */
+        struct { TrjittSimErr e; size_t n; } hist[12];
+        uint32_t nh = 0U;
+        for (size_t i = 0U; i < n; i++) {
+            if (ref_out[i].err.kind == TRJITT_SIM_OK) continue;
+            uint32_t k = 0U;
+            for (; k < nh; k++) if (memcmp(&hist[k].e, &ref_out[i].err, sizeof(TrjittSimErr)) == 0) break;
+            if (k == nh) { if (nh == 12U) continue; hist[nh].e = ref_out[i].err; hist[nh].n = 0U; nh++; }
+            hist[k].n++;
+        }
+        for (uint32_t k = 0U; k < nh; k++) printf("  %zu transactions fail with error %u at instruction %u (custom %u)\n", hist[k].n, hist[k].e.kind, hist[k].e.ix_index, hist[k].e.custom_code);
+        if (getenv("FISSION_LOG_TX")) {
+            static TrjittSimResult lr;
+            TrjittSimOptions lo = opts;
+            lo.collect_logs = 1U;
+            TrjittSimWorker *wk = trjitt_sim_worker_new(w.snap);
+            const size_t li = env_u("FISSION_LOG_TX", 0U) % n;
+            (void)trjitt_sim_transaction(wk, &w.sim_txs[li], &lo, &lr);
+            printf("  transaction %zu alone on the initial state: error %u at instruction %u (custom %u), %" PRIu64 " units\n", li, lr.err.kind, lr.err.ix_index, lr.err.custom_code, lr.units_consumed);
+            for (uint32_t l = 0U; l < lr.log_count; l++) printf("    %s\n", lr.logs[l]);
+            trjitt_sim_result_clear(&lr);
+            trjitt_sim_worker_free(wk);
+        }
+    }
+    const size_t n_derived = (n < 256U) ? n : 256U;
+    const size_t derived_bad = check_with_derived_snapshots(&w, &opts, ref_out, n_derived);
+    printf("in order:  %.1f ms executing (%.0f swaps/s, %.1f us each); %zu succeed, %zu snipes fail, %zu other failures; first %zu agree with per-transaction snapshots: %s\n",
+           (double)seq_ns / 1e6, (double)n * 1e9 / (double)seq_ns, (double)seq_ns / 1e3 / (double)n, ref_ok, ref_slip, ref_other,
+           n_derived, derived_bad ? "NO" : "yes");
+
+    /* fission */
+    TrjittFissionOptions fo;
+    memset(&fo, 0, sizeof(fo));
+    fo.threads = env_u("FISSION_THREADS", 1U);
+    fo.cpus = n_cpus ? cpus : NULL; fo.n_cpus = n_cpus;
+    fo.max_paths = env_u("FISSION_PATHS", 2U);
+    fo.sim = opts;
+    TrjittFissionIntrinsic itab[16];
+    TrjittFissionIntrinsics intr = { itab, 0U };
+    if (env_u("FISSION_INTRINSICS", 0U)) {
+        /* which callees does the slicer record as one operation, and which of them divide? */
+        TrjittFissionOptions so = fo;
+        so.threads = 1U; so.max_paths = 1U;
+        TrjittFissionBatch *sb = trjitt_fission_new(w.snap, w.sim_txs, n < 64U ? n : 64U, &so);
+        TrjittFissionCallee cl[16];
+        const uint64_t vectors = env_u("FISSION_VECTORS", 1000000U);
+        if (!sb || trjitt_fission_extract(sb) != 0) { fprintf(stderr, "sample extraction failed\n"); return 2; }
+        const uint32_t nc = trjitt_fission_callees(sb, cl, 16U);
+        for (uint32_t c = 0U; c < nc && c < 16U; c++) {
+            const uint64_t c0 = now_ns();
+            const int64_t bad = trjitt_fission_certify_callee(sb, c, TRJITT_FX_UDIVMOD128, vectors);
+            printf("callee pc %" PRIu64 " of ELF %02x%02x%02x%02x..: %" PRIu64 " sites, %u inputs, %u outputs; as 128-bit division with remainder: %" PRId64 " of %" PRIu64 " vectors disagree (%.1f s)\n",
+                   cl[c].entry_pc, cl[c].elf_sha256[0], cl[c].elf_sha256[1], cl[c].elf_sha256[2], cl[c].elf_sha256[3], cl[c].sites,
+                   cl[c].n_in, cl[c].n_out, bad, vectors, (double)(now_ns() - c0) / 1e9);
+            if (bad == 0) {
+                memcpy(itab[intr.count].elf_sha256, cl[c].elf_sha256, 32U);
+                itab[intr.count].entry_pc = cl[c].entry_pc; itab[intr.count].kind = TRJITT_FX_UDIVMOD128; itab[intr.count].pad = 0U;
+                intr.count++;
+            }
+        }
+        trjitt_fission_free(sb);
+        fo.intrinsics = &intr;
+    }
+    const uint64_t f0 = now_ns();
+    TrjittFissionBatch *b = trjitt_fission_new(w.snap, w.sim_txs, n, &fo);
+    if (!b) { fprintf(stderr, "cannot create the batch\n"); return 2; }
+    const uint64_t f1 = now_ns();
+    if (trjitt_fission_extract(b) != 0) { fprintf(stderr, "extraction failed\n"); return 2; }
+    const uint64_t f2 = now_ns();
+    size_t arena_len = 0U;
+    const uint8_t *arena_before = trjitt_fission_arena(b, &arena_len);
+    uint8_t *arena0 = (uint8_t *)malloc(arena_len + 8U);
+    if (!arena0) return 2;
+    memcpy(arena0, arena_before, arena_len);
+    int rounds = 0, rc;
+    uint64_t reduce_total = 0ULL, post_total = 0ULL;
+    TrjittFissionStats st;
+    do {
+        if (trjitt_fission_reduce(b) != 0) { fprintf(stderr, "reduction failed\n"); return 2; }
+        rc = trjitt_fission_post(b);
+        trjitt_fission_stats(b, &st);
+        reduce_total += st.reduce_ns; post_total += st.post_ns;
+        rounds++;
+    } while (rc == 1 && rounds < 8);
+    if (rc != 0) { fprintf(stderr, "post failed (%d)\n", rc); return 2; }
+    const uint64_t f3 = now_ns();
+
+    /* compare */
+    const TrjittFissionTxResult *fr = trjitt_fission_results(b);
+    size_t bad_tx = 0U, shown = 0U;
+    for (size_t i = 0U; i < n; i++) {
+        if (fr[i].err.kind == ref_out[i].err.kind && fr[i].err.ix_index == ref_out[i].err.ix_index &&
+            fr[i].err.custom_code == ref_out[i].err.custom_code && fr[i].units_consumed == ref_out[i].units &&
+            fr[i].fee_lamports == ref_out[i].fee) continue;
+        bad_tx++;
+        if (shown++ < 8U) {
+            printf("  transaction %zu (%s%s%s, how %u path %u): error %u/%u/%u units %" PRIu64 " fee %" PRIu64 "; in order: %u/%u/%u units %" PRIu64 " fee %" PRIu64 "\n",
+                   i, w.txs[i].is_buy ? "buy" : "sell", w.txs[i].snipe ? ", snipe" : "", w.txs[i].broke ? ", cannot pay" : "", fr[i].how, fr[i].path,
+                   fr[i].err.kind, fr[i].err.ix_index, fr[i].err.custom_code, fr[i].units_consumed, fr[i].fee_lamports,
+                   ref_out[i].err.kind, ref_out[i].err.ix_index, ref_out[i].err.custom_code, ref_out[i].units, ref_out[i].fee);
+        }
+    }
+    Map fm;
+    const TrjittSimAccountUpdate *ch = NULL;
+    const size_t n_ch = trjitt_fission_changed_accounts(b, &ch);
+    if (map_init(&fm, n_ch + 1024U) != 0) return 2;
+    for (size_t k = 0U; k < n_ch; k++) map_set(&fm, ch[k].pubkey, ch[k].lamports ? ch[k].owner : NULL, ch[k].lamports, ch[k].data, ch[k].data_len, ch[k].rent_epoch, ch[k].executable);
+    size_t bad_acct = 0U, n_acct = 0U, n_bytes = 0U;
+    Map seen;
+    if (map_init(&seen, 8U * n + 1024U) != 0) return 2;
+    shown = 0U;
+    for (size_t i = 0U; i < n; i++) {
+        const TrjittSimTx *tx = &w.sim_txs[i];
+        for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
+            const uint8_t *key = tx->static_accounts[a];
+            if (map_get(&seen, key, 0)) continue;
+            (void)map_get(&seen, key, 1);
+            TrjittSimAccountView v;
+            memset(&v, 0, sizeof(v));
+            const int in_snap = trjitt_sim_snapshot_get_account(w.snap, key, &v) == 0;
+            Acct init = { 0 };
+            if (in_snap) { memcpy(init.owner, v.owner, 32U); init.lamports = v.lamports; init.len = v.data_len; init.data = (uint8_t *)(uintptr_t)v.data; }
+            const Acct *r = map_get(&ref, key, 0), *f = map_get(&fm, key, 0);
+            if (!r) r = &init;
+            if (!f) f = &init;
+            n_acct++;
+            const int r_live = r->lamports != 0ULL, f_live = f->lamports != 0ULL;
+            int same = (r_live == f_live);
+            if (same && r_live) {
+                same = r->lamports == f->lamports && r->len == f->len && memcmp(r->owner, f->owner, 32U) == 0 &&
+                       (r->len == 0ULL || memcmp(r->data, f->data, (size_t)r->len) == 0);
+                n_bytes += (size_t)r->len;
+            }
+            if (same) continue;
+            bad_acct++;
+            if (shown++ < 8U) {
+                char b58[45];
+                trjitt_sim_base58_encode32(key, b58);
+                size_t at = 0U;
+                while (r_live && f_live && at < r->len && at < f->len && r->data[at] == f->data[at]) at++;
+                printf("  account %s (transaction %zu, index %u): lamports %" PRIu64 " / in order %" PRIu64 ", %" PRIu64 " / %" PRIu64 " bytes, first data difference at %zu\n",
+                       b58, i, a, f->lamports, r->lamports, f->len, r->len, at);
+            }
+        }
+    }
+
+    const uint64_t e2e = f3 - f1;
+    printf("fission:   %u threads, %" PRIu64 " shared accounts (%" PRIu64 " bytes, %" PRIu64 " written), %" PRIu64 " shapes, %" PRIu64 " digests\n",
+           fo.threads, st.n_hot, st.hot_bytes, st.written_bytes, st.n_shapes, st.n_digests);
+    printf("  phase 1  %9.1f ms slicing + %.1f ms folding (%.1f us per transaction per thread; %" PRIu64 " instructions sliced, %.1f%% on shared values; %" PRIu64 " frames sliced, %" PRIu64 " native)\n",
+           (double)st.extract_ns / 1e6, (double)st.fold_ns / 1e6, (double)st.extract_ns * fo.threads / 1e3 / (double)n, st.insns,
+           st.insns ? 100.0 * (double)st.tainted_insns / (double)st.insns : 0.0, st.sliced_frames, st.native_frames);
+    printf("  phase 2  %9.3f ms on one thread: %" PRIu64 " on their first path, %" PRIu64 " on another recorded path, %" PRIu64 " independent of shared bytes, %" PRIu64 " executed in full (%.3f ms)\n",
+           (double)reduce_total / 1e6, st.n_path0, st.n_alt, st.n_noop, st.n_fallback, (double)st.fallback_ns / 1e6);
+    {
+        const uint64_t taped = st.n_path0 + st.n_alt;
+        const double tape_ns = (double)(st.reduce_ns - st.fallback_ns);
+        printf("           %.1f ns per transaction on a recorded path (%.1f operations each, %" PRIu64 " calls re-run, %" PRIu64 " divisions native, %" PRIu64 " paths tried that did not hold)%s\n",
+               taped ? tape_ns / (double)(taped + st.n_noop) : 0.0, taped ? (double)st.ops_evaluated / (double)taped : 0.0,
+               st.calls_replayed, st.calls_native, st.guard_misses, st.fold_invalidated ? "; A FULL EXECUTION WROTE A BYTE THE FOLD TOOK AS CONSTANT" : "");
+    }
+    printf("  phase 3  %9.3f ms (%d reduce/post round%s)\n", (double)post_total / 1e6, rounds, rounds == 1 ? "" : "s");
+    for (uint32_t k = 1U; k < TRJITT_FISSION_BAIL_COUNT; k++) if (st.n_bail[k]) printf("  no recorded path: %" PRIu64 " transactions (%s)\n", st.n_bail[k], bail_name(k));
+    printf("  end to end %.1f ms after setup (%.1f ms): %.0f swaps/s, %.2fx the in-order execution; the in-order critical section went from %.1f us to %.3f us per swap\n",
+           (double)e2e / 1e6, (double)(f1 - f0) / 1e6, (double)n * 1e9 / (double)e2e, (double)seq_ns / (double)e2e,
+           (double)seq_ns / 1e3 / (double)n, (double)reduce_total / 1e3 / (double)n);
+    (void)f2;
+    printf("compared:  %zu transactions (error, instruction, custom code, compute units, fee): %zu differ; %zu accounts, %zu data bytes: %zu differ\n",
+           n, bad_tx, n_acct, n_bytes, bad_acct);
+    if (env_u("FISSION_SHAPES", 0U)) for (uint32_t s = 0U; s < trjitt_fission_shape_count(b); s++) trjitt_fission_dump_shape(b, s, stdout);
+    if (getenv("FISSION_DUMP")) {
+        const int drc = dump_reduce(getenv("FISSION_DUMP"), b, n, arena0, arena_len);
+        printf("reduce problem written to %s: %s (%" PRIu64 " transactions were executed in full and are marked so)\n",
+               getenv("FISSION_DUMP"), drc == 0 ? "ok" : "FAILED", st.n_fallback);
+    }
+
+    const int ok = (bad_tx == 0U && bad_acct == 0U && derived_bad == 0U);
+    printf("%s\n", ok ? "PASS" : "FAIL");
+    trjitt_fission_free(b);
+    return ok ? 0 : 1;
+}

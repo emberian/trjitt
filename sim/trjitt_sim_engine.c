@@ -1814,6 +1814,9 @@ struct TrjittSimWorker {
 
     /* Pre-allocated CPI frame stack (depths 1..9 => zero malloc during CPI!) */
     SimCallFrame    frames[TRJITT_SIM_MAX_CPI_DEPTH];
+
+    TrjittSimExecHooks hooks;        /* all NULL unless `trjitt_sim_worker_set_exec_hooks` */
+    TrjittSimFrameAcct (*hook_accts)[TRJITT_SIM_MAX_IX_ACCOUNTS]; /* one table per depth, with hooks */
 };
 
 static void sim_worker_hard_clear_epochs(TrjittSimWorker *w) {
@@ -1840,7 +1843,18 @@ TRJITT_SIM_API TrjittSimWorker *trjitt_sim_worker_new(const TrjittSimSnapshot *s
 TRJITT_SIM_API void trjitt_sim_worker_free(TrjittSimWorker *w) {
     if (!w) return;
     free(w->undo_log);
+    free(w->hook_accts);
     sim_free_la48(w);
+}
+
+TRJITT_SIM_API void trjitt_sim_worker_set_exec_hooks(TrjittSimWorker *w, const TrjittSimExecHooks *hooks) {
+    if (!w) return;
+    if (hooks && !w->hook_accts) {
+        w->hook_accts = calloc(TRJITT_SIM_MAX_CPI_DEPTH, sizeof(*w->hook_accts));
+        if (!w->hook_accts) return;
+    }
+    if (hooks) w->hooks = *hooks;
+    else memset(&w->hooks, 0, sizeof(w->hooks));
 }
 
 TRJITT_SIM_API uint64_t trjitt_sim_worker_pda_memo_hits(const TrjittSimWorker *w) {
@@ -5303,6 +5317,72 @@ static inline void sim_learn_frame(const SimCallFrame *f) {
     if (bits) (void)__atomic_fetch_or(&f->prog->inline_mem, bits, __ATOMIC_RELAXED);
 }
 
+/* A prepared frame as an executor hook sees it. */
+static void sim_frame_info(const TrjittSimWorker *w, SimCallFrame *f, uint32_t ix_len,
+                           TrjittSimFrameInfo *fi, TrjittSimFrameAcct *accts) {
+    memset(fi, 0, sizeof(*fi));
+    fi->elf_sha256     = f->prog ? f->prog->elf_sha256 : NULL;
+    fi->cu_limit       = w->tx_cu_limit;
+    fi->fee_lamports   = w->active_res ? w->active_res->fee_lamports : 0ULL;
+    fi->depth          = f->depth;
+    fi->outer_ix_index = f->outer_ix_index;
+    fi->n_accts        = f->n_accts;
+    fi->ix_len         = ix_len;
+    fi->program_id     = f->program_id;
+    fi->program        = f->prog ? f->prog->simd_prog : NULL;
+    fi->ix_data_va     = f->ix_data_va;
+    fi->ix_data        = f->trailer_buf + 8U;
+    fi->ctx            = &f->host.native;
+    fi->accts          = accts;
+    for (uint32_t i = 0U; i < f->n_accts; i++) {
+        const SimIxAcctSlot *s = &f->accts[i];
+        TrjittSimFrameAcct *a = &accts[i];
+        memset(a, 0, sizeof(*a));
+        a->hdr_va      = s->vm_base;
+        a->hdr         = s->abi_hdr;
+        a->tx_index    = s->tx_acct_idx;
+        a->is_signer   = s->is_signer;
+        a->is_writable = s->is_writable;
+        a->is_dup      = s->is_dup;
+        a->dup_of      = s->dup_of;
+        if (s->is_dup) continue;
+        a->data_va     = s->payload_va;
+        a->data_cap    = s->payload_cap;
+        a->entry_len   = s->entry_len;
+        a->executable  = s->executable;
+        a->owned       = (memcmp(s->snap_owner, f->program_id, 32U) == 0) ? 1U : 0U;
+    }
+}
+
+/* Offer a prepared sBPF frame to the worker's `run` hook. The hook stores to the whole stack and
+ * heap: everything past the frame's dirty extents is zero, so no store window is needed, and what
+ * the hook reports having dirtied is swept before the frame's next run. Returns 1 when the hook
+ * ran the frame, 0 (with the frame as prepared) when it declined. */
+static int sim_run_hooked_frame(TrjittSimWorker *w, SimCallFrame *f, uint32_t ix_len) {
+    TrjittNativeCtx *c = &f->host.native;
+    const uint64_t stack_wlen = c->stack_wlen, heap_wlen = c->heap_wlen;
+    const uint32_t stack_win = f->stack_win, heap_win = f->heap_win;
+    TrjittSimFrameInfo fi;
+    sim_frame_info(w, f, ix_len, &fi, w->hook_accts[f->depth - 1U]);
+    c->stack_wlen = sizeof(f->stack_mem);
+    c->heap_wlen  = c->heap_len;
+    f->stack_win  = SIM_STACK_BYTES;
+    f->heap_win   = (uint32_t)c->heap_len;
+    if (w->hooks.run(w->hooks.user, &fi) < 0) {
+        c->stack_wlen = stack_wlen;
+        c->heap_wlen  = heap_wlen;
+        f->stack_win  = stack_win;
+        f->heap_win   = heap_win;
+        return 0;
+    }
+    uint32_t sd = (fi.stack_dirty > SIM_STACK_BYTES) ? SIM_STACK_BYTES : ((fi.stack_dirty + 63U) & ~63U);
+    uint32_t hd = (fi.heap_dirty > (uint32_t)c->heap_len) ? (uint32_t)c->heap_len : fi.heap_dirty;
+    hd = (hd + 63U) & ~63U;
+    if (sd > f->stack_dirty_len) f->stack_dirty_len = sd;
+    if (hd > f->heap_dirty_len)  f->heap_dirty_len  = hd;
+    return 1;
+}
+
 static int sim_exec_frame(TrjittSimWorker *w,
                           uint32_t depth,
                           uint32_t outer_ix_index,
@@ -5353,7 +5433,13 @@ static int sim_exec_frame(TrjittSimWorker *w,
 
     /* Builtin 2: System Program (`150` CU) */
     if (memcmp(program_id, SIM_SYSTEM_PROGRAM_ID, 32U) == 0) {
+        TrjittSimFrameInfo hook_fi;
+        if (w->hooks.builtin) {
+            sim_frame_info(w, f, ix_len, &hook_fi, w->hook_accts[depth - 1U]);
+            w->hooks.builtin(w->hooks.user, &hook_fi, 0, 0);
+        }
         int rc = sim_exec_system_program(w, f, ix_data, ix_len);
+        if (w->hooks.builtin) w->hooks.builtin(w->hooks.user, &hook_fi, 1, rc == 0);
         if (w->collect_logs) {
             if (rc == 0) sim_append_log(w, "Program %s success", pid_b58);
             else         sim_log_program_failure(w, pid_b58, NULL);
@@ -5376,6 +5462,7 @@ static int sim_exec_frame(TrjittSimWorker *w,
         w->cur_depth      = depth;
         w->stack_win_miss = 0U;
         w->heap_win_miss  = 0U;
+        if (w->hooks.run && f->prog->simd_prog && sim_run_hooked_frame(w, f, ix_len)) break;
         if (sim_exec_native(f) < 0) {
             /* Not a guest outcome: the code did not run, or stopped for want of memory for more
              * code. `exit_code` and the registers mean nothing. */
@@ -5783,6 +5870,65 @@ TRJITT_SIM_API int trjitt_sim_transaction(TrjittSimWorker *w,
                                           TrjittSimResult *out_res) {
     if (!w || !w->snap || !w->snap->sealed || !tx || !out_res) return -1;
     trjitt_sim_worker_reset(w);
+    return sim_run_tx_on_epoch(w, tx, opts, 0, out_res);
+}
+
+/* Make `u` what the current epoch reads for its account. */
+static int sim_overlay_account(TrjittSimWorker *w, const TrjittSimAccountUpdate *u) {
+    static const uint8_t zero_owner[32] = { 0 };
+    int32_t  sidx = sim_snap_lookup_acct(w->snap, u->pubkey);
+    uint32_t aid  = sim_resolve_acct_id(w, u->pubkey, (sidx >= 0) ? (uint32_t)sidx : SIM_COW_NONE);
+    if (aid == SIM_COW_NONE) return -1;
+    uint64_t old_len = 0ULL;
+    sim_read_acct_meta(w, aid, NULL, NULL, NULL, &old_len, NULL, NULL);
+    const uint64_t new_len = (u->lamports == 0ULL) ? 0ULL : u->data_len;
+    if (new_len > TRJITT_SIM_MAX_ACCOUNT_BYTES || (new_len > 0ULL && !u->data)) return -1;
+    SimMetaEntry *me = sim_ensure_acct_meta_mut(w, aid);
+    if (!me) return -1;
+    me->lamports   = u->lamports;
+    me->data_len   = new_len;
+    me->executable = (u->lamports == 0ULL) ? 0U : u->executable;
+    memcpy(me->owner, (u->lamports == 0ULL || !u->owner) ? zero_owner : u->owner, 32U);
+    if (u->lamports != 0ULL) me->rent_epoch = u->rent_epoch;
+    /* Past an account's length the overlay reads as zeros. */
+    const uint64_t span = (old_len > new_len) ? old_len : new_len;
+    for (uint64_t off = 0ULL; off < span; off += 64ULL) {
+        uint8_t cur[64], want[64];
+        const size_t take = (span - off > 64ULL) ? 64U : (size_t)(span - off);
+        sim_cow_read_acct_bytes(w, aid, off, cur, take);
+        memset(want, 0, sizeof(want));
+        if (off < new_len) {
+            memcpy(want, u->data + off, (new_len - off > (uint64_t)take) ? take : (size_t)(new_len - off));
+        }
+        if (memcmp(cur, want, take) == 0) continue;
+        uint8_t *line = sim_cow_materialize_line(w, aid, (uint32_t)(off >> 6), 0);
+        if (!line) return -1;
+        memcpy(line, want, take);
+    }
+    return 0;
+}
+
+TRJITT_SIM_API int trjitt_sim_transaction_with_state(TrjittSimWorker *w,
+                                                     const TrjittSimTx *tx,
+                                                     const TrjittSimOptions *opts,
+                                                     const TrjittSimAccountUpdate *state,
+                                                     size_t n_state,
+                                                     TrjittSimResult *out_res) {
+    if (!w || !w->snap || !w->snap->sealed || !tx || !out_res || (n_state > 0U && !state)) return -1;
+    trjitt_sim_worker_reset(w);
+    const int prev_rec = w->record_undo;
+    w->record_undo = 0;
+    int bad = 0;
+    for (size_t i = 0U; i < n_state && !bad; i++) {
+        if (!state[i].pubkey) return -1;
+        bad = sim_overlay_account(w, &state[i]) != 0;
+    }
+    w->record_undo = prev_rec;
+    if (bad) {
+        sim_result_reset_fast(out_res);
+        out_res->err.kind = TRJITT_SIM_ERR_OVERLAY_CAPACITY;
+        return 0;
+    }
     return sim_run_tx_on_epoch(w, tx, opts, 0, out_res);
 }
 

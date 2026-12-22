@@ -2379,38 +2379,31 @@ int aco_jit_compile_spirv(const char  *glsl_source,
   static atomic_uint seq = 0;
   unsigned id = atomic_fetch_add_explicit(&seq, 1u, memory_order_relaxed);
   const char *tmp_dir = plat_temp_dir();
-  char src_path[512], spv_path[512], cmd[3072];
-  snprintf(src_path, sizeof(src_path), "%s/aco_jit_%d_%u.comp", tmp_dir, (int)getpid(), id);
+  char spv_path[512], cmd[3072];
   snprintf(spv_path, sizeof(spv_path), "%s/aco_jit_%d_%u.spv",  tmp_dir, (int)getpid(), id);
-
-  FILE *f = fopen(src_path, "wb");
-  if (!f) return ACO_JIT_ERR_COMPILER;
-  if (fwrite(glsl_source, 1, glsl_len, f) != glsl_len) {
-    fclose(f);
-    unlink(src_path);
-    return ACO_JIT_ERR_COMPILER;
-  }
-  fclose(f);
 
   const char *bin = (compiler_bin && *compiler_bin) ? compiler_bin : "glslangValidator";
   const char *inc = (include_dir && *include_dir) ? include_dir : ".";
   int is_glslc = (strstr(bin, "glslc") != NULL);
 
+  /* The source goes in through a pipe: on Windows a file just written can still be held by a scanner */
   double t0 = aco_now_ms();
   if (is_glslc) {
     snprintf(cmd, sizeof(cmd),
-             PLAT_SHELL_OPEN "\"%s\" --target-env=vulkan1.2 -O -I\"%s\" \"%s\" -o \"%s\"" PLAT_SHELL_CLOSE,
-             bin, inc, src_path, spv_path);
+             PLAT_SHELL_OPEN "\"%s\" --target-env=vulkan1.2 -O -fshader-stage=compute -I\"%s\" - -o \"%s\"" PLAT_SHELL_CLOSE,
+             bin, inc, spv_path);
   } else {
     snprintf(cmd, sizeof(cmd),
-             PLAT_SHELL_OPEN "\"%s\" -V --target-env vulkan1.2 -I\"%s\" \"%s\" -o \"%s\" >" PLAT_NULL_DEVICE PLAT_SHELL_CLOSE,
-             bin, inc, src_path, spv_path);
+             PLAT_SHELL_OPEN "\"%s\" --stdin -S comp -V --target-env vulkan1.2 -I\"%s\" -o \"%s\" >" PLAT_NULL_DEVICE PLAT_SHELL_CLOSE,
+             bin, inc, spv_path);
   }
-  int rc = system(cmd);
+  FILE *f = plat_popen_write(cmd);
+  if (!f) return ACO_JIT_ERR_COMPILER;
+  int wrote = fwrite(glsl_source, 1, glsl_len, f) == glsl_len;
+  int rc = plat_pclose(f);
   double elapsed = aco_now_ms() - t0;
-  unlink(src_path);
 
-  if (rc != 0) {
+  if (rc != 0 || !wrote) {
     unlink(spv_path);
     return ACO_JIT_ERR_COMPILER;
   }

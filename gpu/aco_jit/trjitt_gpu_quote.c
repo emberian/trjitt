@@ -1072,7 +1072,7 @@ static int finish(trjitt_gpu_quote_t *q) {
 
 static void use(trjitt_gpu_quote_t *q, VkPipeline p, const aco_push_config_t *c) {
   vkCmdBindPipeline(q->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-  vkCmdPushConstants(q->cmd, q->layout, CS, 0, sizeof(*c), c);
+  vkCmdPushConstants(q->cmd, q->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*c), c);
 }
 
 static aco_push_config_t base_cfg(const trjitt_gpu_quote_t *q) {

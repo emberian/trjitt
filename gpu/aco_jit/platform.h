@@ -3,6 +3,10 @@
 /* What the quote library and its benchmark need from the OS besides C17. POSIX as it is; on Windows
    (clang with the MSVC runtime) the same names over Win32. */
 
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
 #ifndef _WIN32
 
 #include <dlfcn.h>
@@ -21,6 +25,8 @@ static inline const char *plat_temp_dir(void) { return access("/dev/shm", W_OK) 
 #define PLAT_SHELL_OPEN  ""
 #define PLAT_SHELL_CLOSE ""
 #define PLAT_NULL_DEVICE "/dev/null"
+static inline FILE *plat_popen_write(const char *cmd) { return popen(cmd, "w"); }
+static inline int plat_pclose(FILE *f) { return pclose(f); }
 
 /* The whole of a file, read-only; NULL on failure */
 static inline const void *plat_map_file(const char *path, size_t *len) {
@@ -60,6 +66,8 @@ static inline const char *plat_temp_dir(void) {
 #define PLAT_SHELL_OPEN  "\""
 #define PLAT_SHELL_CLOSE "\""
 #define PLAT_NULL_DEVICE "NUL"
+static inline FILE *plat_popen_write(const char *cmd) { return _popen(cmd, "wb"); }
+static inline int plat_pclose(FILE *f) { return _pclose(f); }
 
 static inline const void *plat_map_file(const char *path, size_t *len) {
   HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL), m = NULL;
@@ -126,6 +134,8 @@ static inline int pthread_join(pthread_t t, void **ret) {
 #define ELFDATA2LSB 1
 #define ET_DYN 3
 #define PT_LOAD 1
+#define PF_X 1
+#define SHN_UNDEF 0
 #define SHT_PROGBITS 1
 #define SHT_STRTAB 3
 #define SHT_NOBITS 8

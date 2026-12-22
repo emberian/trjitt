@@ -12,6 +12,7 @@
 #include <time.h>
 
 #define FX_MAX_PATHS   32U
+#define FX_PICKS       4U
 #define FX_TAPE_OPS    4096U
 #define FX_TAPE_PARAMS 512U
 #define FX_TAPE_CALLS  16U
@@ -118,7 +119,8 @@ typedef struct FxClass {
     uint32_t  n_paths;
     FxPath   *path;         /* room for the batch's `max_paths` */
     uint8_t **pmask;        /* per top-level instruction: which data bytes vary among the members (NULL: none) */
-    uint32_t  pick;         /* the member to slice the next path from, or UINT32_MAX */
+    uint32_t  pick[FX_PICKS];   /* members to slice further paths from, this round */
+    uint32_t  n_pick;
     uint64_t  hash;
     uint32_t  chain;
 } FxClass;
@@ -394,7 +396,7 @@ static int fx_find_classes(TrjittFissionBatch *b) {
         if (ci == UINT32_MAX) {
             ci = b->n_cls++;
             FxClass *c = &b->cls[ci];
-            c->rep = (uint32_t)i; c->hash = h; c->pick = UINT32_MAX;
+            c->rep = (uint32_t)i; c->hash = h;
             c->path = (FxPath *)fx_alloc(pool, (size_t)b->opt.max_paths * sizeof(FxPath));
             if (!c->path) { free(tab); return -1; }
             if (!alone) tab[s] = ci + 1U;
@@ -713,7 +715,7 @@ static void fx_job_slice(TrjittFissionBatch *b, uint32_t tid) {
         for (size_t ci = at; ci < end; ci++) {
             FxClass *c = &b->cls[ci];
             if (b->round == 0) fx_slice_one(b, tid, c->rep, NULL);
-            else if (c->pick != UINT32_MAX && c->n_paths < b->opt.max_paths) fx_slice_one(b, tid, c->pick, b->tx[c->pick].witness);
+            else for (uint32_t k = 0U; k < c->n_pick && c->n_paths < b->opt.max_paths; k++) fx_slice_one(b, tid, c->pick[k], b->tx[c->pick[k]].witness);
         }
     }
 }
@@ -1050,6 +1052,15 @@ static void fx_job_fold(TrjittFissionBatch *b, uint32_t tid) {
                 if (!s || !p->params || !p->psrc || !p->patch || !p->rec) { p->bail = TRJITT_FISSION_BAIL_TAPE; p->usable = 0U; continue; }
                 p->n_params = t->n_params; p->n_patch = t->n_pouts; p->n_rec = t->n_calls;
                 p->sp = s;
+                for (uint32_t e = 0U; e < k && p->usable; e++) {
+                    const FxPath *q = &cl->path[e];
+                    if (!q->usable || q->sp != s || q->n_params != p->n_params) continue;
+                    int same = 1;
+                    for (uint32_t x = 0U; x < p->n_params && same; x++) {
+                        same = (p->psrc[x] == q->psrc[x]) && (p->psrc[x] != UINT32_MAX || p->params[x] == q->params[x]);
+                    }
+                    if (same) p->usable = 0U;       /* not a failure: `bail` stays 0 */
+                }
             }
         }
     }
@@ -1457,7 +1468,7 @@ int trjitt_fission_extract(TrjittFissionBatch *b) {
         for (size_t i = 0U; i < b->n; i++) {
             FxTx *t = &b->tx[i];
             FxClass *cl = &b->cls[t->cls];
-            if (fx_try_paths(b, i, b->arena, out) != TRJITT_FISSION_FALLBACK || cl->n_paths >= b->opt.max_paths || cl->pick != UINT32_MAX) continue;
+            if (fx_try_paths(b, i, b->arena, out) != TRJITT_FISSION_FALLBACK || cl->n_paths + cl->n_pick >= b->opt.max_paths || cl->n_pick == FX_PICKS) continue;
             if (cl->n_paths && cl->path[0].bail && cl->path[0].bail != TRJITT_FISSION_BAIL_TAPE) continue;  /* another state will not help */
             size_t wl = 0U;
             for (uint32_t a = 0U; a < b->txs[i].static_accounts_len; a++) if (t->gid[a] >= 0) wl += 8U + b->hot[t->gid[a]].data_len;
@@ -1471,7 +1482,7 @@ int trjitt_fission_extract(TrjittFissionBatch *b) {
                 memcpy(w + 8U, b->arena + h->data_off, h->data_len);
                 w += 8U + h->data_len;
             }
-            cl->pick = (uint32_t)i;
+            cl->pick[cl->n_pick++] = (uint32_t)i;
             wanting++;
         }
         b->st.guard_misses = 0ULL; b->st.ops_evaluated = 0ULL; b->st.calls_replayed = 0ULL; b->st.calls_native = 0ULL;
@@ -1479,7 +1490,7 @@ int trjitt_fission_extract(TrjittFissionBatch *b) {
         b->round = (int)round;
         memset(b->wgrow, 0, b->n_threads);
         fx_run_job(b, fx_job_slice, b->n_cls);
-        for (uint32_t ci = 0U; ci < b->n_cls; ci++) b->cls[ci].pick = UINT32_MAX;
+        for (uint32_t ci = 0U; ci < b->n_cls; ci++) b->cls[ci].n_pick = 0U;
         const uint64_t r1 = fx_now();
         b->st.extract_ns += r1 - r0;
         int grew = 0;

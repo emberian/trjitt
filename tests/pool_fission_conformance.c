@@ -21,6 +21,7 @@
  *   FISSION_INTRINSICS (0; 1: evaluate callees natively that pass FISSION_VECTORS (1000000) test vectors)
  *   FISSION_BUY_PCT (50)  FISSION_SNIPE_PCT (40)  FISSION_BROKE_PCT (3)  FISSION_FEE (1: charge fees)
  *   FISSION_WALLETS (0: a user per transaction; K: K wallets send all of them)
+ *   FISSION_PAYER_SOL (the fee payer's balance; the captured one pays for 50,000 transactions)
  *   FISSION_SHAPES (0; 1: print the tapes)   FISSION_DUMP (file to write the reduce problem to)
  */
 #define _GNU_SOURCE
@@ -185,6 +186,15 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
         memcpy(w->added_keys[n_keys], v->pubkey, 32U);
         u->pubkey = w->added_keys[n_keys++]; u->owner = v->owner; u->lamports = v->lamports; u->data = v->data;
         u->data_len = v->data_len; u->rent_epoch = v->rent_epoch; u->executable = v->executable;
+    }
+
+    /* the fee payer both templates name, with more to spend when asked */
+    static TrjittSimAccountView payer;
+    if (getenv("FISSION_PAYER_SOL") && trjitt_sim_snapshot_get_account(buy->fix.snapshot, buy->fix.tx.static_accounts[0], &payer) == 0) {
+        TrjittSimAccountUpdate *u = &ch[n_ch++];
+        u->pubkey = payer.pubkey; u->owner = payer.owner; u->data = payer.data; u->data_len = payer.data_len;
+        u->rent_epoch = payer.rent_epoch; u->executable = payer.executable;
+        u->lamports = (uint64_t)env_u("FISSION_PAYER_SOL", 1U) * 1000000000ULL;
     }
 
     /* wallets: accounts that serve both directions */

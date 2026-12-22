@@ -161,10 +161,10 @@ typedef struct {
   uint32_t acct_touch_hi;   /* word 37 */
   uint32_t next;            /* word 38: a root lane's next top-level call (pattern), 0 after the last */
   uint32_t chained;         /* word 39: waiting for that call, not for a CPI */
-  uint32_t stack_touch[8];  /* words 40..47: chunks of the lane stack written since they were last zero */
+  uint32_t stack_touch[16]; /* words 40..55: chunks of the lane stack written since they were last zero */
 } aco_continuation_t;
 
-#define ACO_LANE_HDR_WORDS 48u
+#define ACO_LANE_HDR_WORDS 56u
 _Static_assert(sizeof(aco_continuation_t) == ACO_LANE_HDR_WORDS * 4u, "lane header");
 
 /* Pattern header: ACO_PATTERN_VECS uvec4 in the SharedArena.
@@ -200,7 +200,7 @@ _Static_assert(sizeof(aco_push_config_t) == 32, "32-byte push constants");
 typedef struct {
   uint8_t  patch[16];
   uint32_t template_vec;   /* SharedArena uvec4 offset of the template's pattern header */
-  uint32_t patch_info;     /* bits 0..23: byte offset in ZONE_PRIV, bits 24..31: patch length (0..16) */
+  uint32_t patch_info;     /* bits 0..23: byte offset in ZONE_PRIV, bits 24..30: patch length (0..16), bit 31: it lies in the instruction data */
   int64_t  initial_cu;     /* compute budget; -1 takes the template's */
 } aco_quote_arg_t;
 

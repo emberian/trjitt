@@ -762,13 +762,36 @@ static void router_refusals(void) {
    runs with the short cut and without it, several batches each since the first ones only learn; every
    receipt and every account byte has to be the same. */
 enum { M_NONE, M_OWNER, M_SRC_MINT, M_DST_MINT, M_AUTHORITY, M_NO_SIGNER, M_DECIMALS, M_SRC_FROZEN, M_DST_FROZEN, M_DELEGATE,
-       M_DST_EMPTY, M_NATIVE, M_READONLY, M_MULTISIG, M_ELF, M_ID, M_MINT_DELEGATE, M_MINT_HOOK, M_DST_MEMO, M_NO_WITHHELD };
+       M_DST_EMPTY, M_NATIVE, M_READONLY, M_MULTISIG, M_ELF, M_ID, M_MINT_DELEGATE, M_DELEGATE_SIGNS, M_DELEGATE_WRONG, M_HOOK_IDLE, M_HOOK_SET, M_HOOK_RUNNING, M_UNPAUSED, M_PAUSED,
+       M_IDLE_ALL, M_UNKNOWN_EXT, M_FEE_ZERO, M_DST_MEMO, M_NO_WITHHELD };
+/* Append extension `type` with `len` value bytes from `v` (NULL: zeros) at the end of `data` */
+static void add_ext(uint8_t *data, uint32_t *data_len, uint32_t type, uint32_t len, const uint8_t *v) {
+  w16(data + *data_len, (uint16_t)type);
+  w16(data + *data_len + 2, (uint16_t)len);
+  if (v) memcpy(data + *data_len + 4, v, len);
+  *data_len += 4u + len;
+}
+/* What a mainnet mint and its accounts carry (the one of the Whirlpool capture), and interest, group
+   pointers and a close authority besides: nothing a transfer looks at, or switched off */
+static void add_idle_exts(uint8_t *src, uint32_t *src_len, uint8_t *mint, uint32_t *mint_len, uint8_t *dst, uint32_t *dst_len) {
+  static const uint8_t unpaused[33] = {9}, one[1] = {1};
+  uint8_t some[64];
+  memset(some, 0x46, sizeof(some));
+  add_ext(mint, mint_len, 18, 64, some); add_ext(mint, mint_len, 12, 32, some);
+  add_ext(mint, mint_len, 6, 1, one);    add_ext(mint, mint_len, 25, 56, some);
+  add_ext(mint, mint_len, 26, 33, unpaused); add_ext(mint, mint_len, 4, 65, NULL);
+  add_ext(mint, mint_len, 14, 64, NULL); add_ext(mint, mint_len, 10, 52, some);
+  add_ext(mint, mint_len, 20, 64, some); add_ext(mint, mint_len, 22, 64, some);
+  add_ext(mint, mint_len, 3, 32, some);
+  add_ext(src, src_len, 27, 0, NULL); add_ext(src, src_len, 15, 1, NULL);
+  add_ext(dst, dst_len, 27, 0, NULL); add_ext(dst, dst_len, 15, 1, NULL);
+}
 static uint32_t transfer_case(int m, int half, int off, trjitt_gpu_quote_req_t *rq, const uint64_t (*amt)[2], uint32_t n,
                               trjitt_gpu_receipt_t *rc, uint8_t *bytes, uint32_t *n_bytes) {
   trjitt_gpu_quote_options_t o = {.shader_dir = g_inc, .pipeline_cache = g_cache, .max_lanes = n, .call_levels = 2, .stack_bytes = 32768,
                                   .heap_bytes = 32768, .cow_lines = 1, .no_inline_transfers = (uint32_t)off};
   if (trjitt_gpu_quote_open(&o, &g_q)) DIE("open: %s", trjitt_gpu_quote_error(NULL));
-  uint8_t id[3][32], d[6][400] = {{0}}, ix[18] = {0};
+  uint8_t id[3][32], d[6][1024] = {{0}}, ix[18] = {0};
   unb58(TOKEN, id[0]); unb58(T22, id[1]); memset(id[2], 0x52, 32);
   if (m == M_ID) id[half][31] ^= 1; /* the known build under another address */
   uint32_t p[3], at = half ? 3u : 0u;
@@ -803,7 +826,9 @@ static uint32_t transfer_case(int m, int half, int off, trjitt_gpu_quote_req_t *
     }
   }
   uint8_t *src = d[at], *mint = d[at + 1], *dst = d[at + 2];
-  static const uint8_t multisig[355] = {1, 1, 1};
+  static const uint8_t multisig[355] = {1, 1, 1}, unpaused[33] = {9}, paused[33] = {[32] = 1};
+  static uint8_t other[32], two[64];
+  memset(other, 0x45, sizeof(other)); memset(two, 0x46, sizeof(two));
   w64(ix, 1000); w64(ix + 8, 2500); ix[16] = ix[17] = 6;
   switch (m) {
     case M_OWNER:         memset(a[at].owner, 0x33, 32); break;
@@ -818,8 +843,19 @@ static uint32_t transfer_case(int m, int half, int off, trjitt_gpu_quote_req_t *
     case M_NATIVE:        src[109] = dst[109] = 1; w64(src + 113, 890880); w64(dst + 113, 890880); break;
     case M_READONLY:      a[at + 2].is_writable = 0; break;
     case M_MULTISIG:      a[6].data = multisig; a[6].data_len = 355; memcpy(a[6].owner, id[half], 32); break;
-    case M_MINT_DELEGATE: w16(mint + 278, 12); w16(mint + 280, 32); memset(mint + 282, 0x45, 32); a[at + 1].data_len = 314; break;
-    case M_MINT_HOOK:     w16(mint + 278, 14); w16(mint + 280, 64); a[at + 1].data_len = 346; break;
+    case M_MINT_DELEGATE: add_ext(mint, &a[at + 1].data_len, 12, 32, other); break;
+    case M_DELEGATE_SIGNS: add_ext(mint, &a[at + 1].data_len, 12, 32, a[6].key); memcpy(src + 32, other, 32); break;
+    case M_DELEGATE_WRONG: add_ext(mint, &a[at + 1].data_len, 12, 32, other); src[63] ^= 1; break;
+    case M_HOOK_IDLE:     add_ext(mint, &a[at + 1].data_len, 14, 64, NULL); break;
+    case M_HOOK_SET:      add_ext(mint, &a[at + 1].data_len, 14, 64, two); break;
+    case M_HOOK_RUNNING:  add_ext(mint, &a[at + 1].data_len, 14, 64, NULL); add_ext(dst, &a[at + 2].data_len, 15, 1, other); break;
+    case M_UNPAUSED:      add_ext(mint, &a[at + 1].data_len, 26, 33, unpaused); break;
+    case M_PAUSED:        add_ext(mint, &a[at + 1].data_len, 26, 33, paused); break;
+    case M_IDLE_ALL:
+      add_idle_exts(src, &a[at].data_len, mint, &a[at + 1].data_len, dst, &a[at + 2].data_len);
+      break;
+    case M_UNKNOWN_EXT:   add_ext(mint, &a[at + 1].data_len, 9, 0, NULL); break; /* NonTransferable: its accounts carry the mark that counts */
+    case M_FEE_ZERO:      w16(mint + 258, 0); w16(mint + 276, 0); break;
     case M_DST_MEMO:      w16(dst + 182, 8); w16(dst + 184, 1); dst[186] = 1; a[at + 2].data_len = 187; break;
     case M_NO_WITHHELD:   a[at + 2].data_len = 170; w16(dst + 170, 0); w16(dst + 172, 0); break;
     default: break;
@@ -877,8 +913,17 @@ static void suite_transfers(int half) {
       {"Token-2022: wrong decimals", M_DECIMALS, 1, 0},
       {"Token-2022: source frozen", M_SRC_FROZEN, 1, 0},
       {"Token-2022: source has a delegate", M_DELEGATE, 1, 3},
-      {"Token-2022: mint with a permanent delegate", M_MINT_DELEGATE, 1, 3},
-      {"Token-2022: mint with a transfer hook field", M_MINT_HOOK, 1, 3},
+      {"Token-2022: a permanent delegate that does not sign", M_MINT_DELEGATE, 1, 2},
+      {"Token-2022: the permanent delegate signs", M_DELEGATE_SIGNS, 1, 2},
+      {"Token-2022: neither owner nor permanent delegate", M_DELEGATE_WRONG, 1, 0},
+      {"Token-2022: transfer hook without a program", M_HOOK_IDLE, 1, 2},
+      {"Token-2022: transfer hook with a program", M_HOOK_SET, 1, 0},
+      {"Token-2022: account marked as inside a hook", M_HOOK_RUNNING, 1, 3},
+      {"Token-2022: pausable, not paused", M_UNPAUSED, 1, 2},
+      {"Token-2022: paused", M_PAUSED, 1, 0},
+      {"Token-2022: every extension without a say at once", M_IDLE_ALL, 1, 2},
+      {"Token-2022: extension not on the list", M_UNKNOWN_EXT, 1, 3},
+      {"Token-2022: fee of 0 basis points", M_FEE_ZERO, 1, 2},
       {"Token-2022: destination wants a memo", M_DST_MEMO, 1, 0},
       {"Token-2022: destination without a withheld fee", M_NO_WITHHELD, 1, 0},
       {"authority is a multisig account", M_MULTISIG, 0, 0},
@@ -895,7 +940,7 @@ static void suite_transfers(int half) {
   }
   trjitt_gpu_quote_req_t *rq = calloc(N, sizeof(*rq));
   trjitt_gpu_receipt_t *rc[2] = {calloc(4 * N, sizeof(**rc)), calloc(4 * N, sizeof(**rc))};
-  uint8_t *by[2] = {malloc(N * 4096u), malloc(N * 4096u)};
+  uint8_t *by[2] = {malloc(N * 8192u), malloc(N * 8192u)};
   CK(rq && rc[0] && rc[1] && by[0] && by[1]);
   for (size_t c = 0; c < sizeof(k) / sizeof(k[0]); c++) {
     if (c && k[c].half != half) continue;
@@ -928,8 +973,9 @@ static void suite_transfers(int half) {
    (tokenTransfer in aco_cpi.glsl). Amounts of every magnitude it accepts, against several fees: within
    a class every one has to cost the same. */
 static void suite_costs(void) {
-  static const struct { uint32_t bps; uint64_t most; } k[] = {
-      {0, 0} /* SPL Token */, {1, UINT64_MAX}, {25, 1000000}, {100, 5000}, {100, UINT64_MAX}, {1000, 1000000000}, {9999, UINT64_MAX}, {10000, UINT64_MAX}};
+  static const struct { uint32_t bps; uint64_t most; int idle; } k[] = { /* idle: with every extension that has no say */
+      {0, 0, 0} /* SPL Token */, {1, UINT64_MAX, 0}, {25, 1000000, 0}, {100, 5000, 0}, {100, UINT64_MAX, 0}, {1000, 1000000000, 0},
+      {9999, UINT64_MAX, 0}, {10000, UINT64_MAX, 0}, {0, 0, 1}, {100, 5000, 1}, {100, UINT64_MAX, 1}};
   enum { K = sizeof(k) / sizeof(k[0]), PER = 4096 };
   open_q(1, 65536, 32768, 1, K * PER);
   uint32_t prog[2], tm[K];
@@ -947,7 +993,7 @@ static void suite_costs(void) {
   CK(rq && rc && amt);
   for (uint32_t c = 0; c < K; c++) {
     int f = c != 0;
-    uint8_t d[3][278] = {{0}}, ix[10] = {12};
+    uint8_t d[3][1024] = {{0}}, ix[10] = {12};
     ix[9] = 6;
     trjitt_gpu_account_t a[4];
     memset(a, 0, sizeof(a));
@@ -962,6 +1008,7 @@ static void suite_costs(void) {
       a[i].data_len = i == 1 ? (f ? 278 : 82) : (f ? 182 : 165);
       a[i].is_writable = i != 1;
     }
+    if (k[c].idle) add_idle_exts(d[0], &a[0].data_len, d[1], &a[1].data_len, d[2], &a[2].data_len);
     a[3].is_signer = 1;
     trjitt_gpu_template_t t = {.program = prog[f], .compute_units = 200000, .accounts = a, .n_accounts = 4, .data = ix, .data_len = 10};
     Q(trjitt_gpu_quote_prepare_template(g_q, &t, &tm[c]));
@@ -981,14 +1028,14 @@ static void suite_costs(void) {
     uint32_t seen[4] = {0};
     for (uint32_t i = c * PER; i < (c + 1u) * PER; i++) {
       uint64_t top = amt[i] * k[c].bps + 9999u, raw = top / 10000u;
-      int cls = !c ? 0 : top < 16384u ? 3 : raw == k[c].most ? 2 : raw > k[c].most; /* 0, 1: accepted; 2, 3: always run the program */
+      int cls = !k[c].bps ? 0 : top < 16384u ? 3 : raw == k[c].most ? 2 : raw > k[c].most; /* 0, 1: accepted; 2, 3: always run the program */
       int64_t used = 200000 - rc[i].units_left;
       if (rc[i].status) DIE("costs: %" PRIu64 " at %u bps: status %u", amt[i], k[c].bps, rc[i].status);
       if (seen[cls]++ && cls < 2 && cost[cls] != used) DIE("costs: %" PRIu64 " at %u bps takes %" PRId64 " units, others of its class %" PRId64, amt[i], k[c].bps, used, cost[cls]);
       cost[cls] = used;
     }
     printf("[COSTS] %-10s %5u bps, at most %20" PRIu64 " | %4u amounts below the maximum: %" PRId64 " units | %4u above: %" PRId64 " | %u at it, %u tiny (left to the program)\n",
-           c ? "Token-2022" : "SPL Token", k[c].bps, k[c].most, seen[0], cost[0], seen[1], cost[1], seen[2], seen[3]);
+           k[c].idle ? "2022, idle" : c ? "Token-2022" : "SPL Token", k[c].bps, k[c].most, seen[0], cost[0], seen[1], cost[1], seen[2], seen[3]);
   }
   free(rq); free(rc); free(amt);
   trjitt_gpu_quote_close(g_q);
@@ -1280,6 +1327,149 @@ static void suite_limits(void) {
   run_later_calls();
 }
 
+/* ------------------------------------------------------------------ m: the compiler's 128-bit multiplication */
+
+/* Compiled stages compute it without running it. Two calls in a row, on operands made of the 16
+   patched bytes; r0 folds in the product, r0..r9 after the call and what the callee left in its
+   frame, so the interpreter's receipt has to be met to the bit, units included. */
+static void suite_multiply(void) {
+#define FOLD(r) {0x27, R(0, 0), 0, 0x01000193}, {0xaf, R(0, r), 0, 0}
+#define FOLDM(off) {0xbf, R(9, 10), 0, 0}, {0x07, R(9, 0), 0, (off)}, {0x79, R(9, 9), 0, 0}, FOLD(9)
+#define ROUND_TRIP(call) {0xbf, R(1, 10), 0, 0}, {0x07, R(1, 0), 0, -32}, {0x85, R(0, 1), 0, (call)}, \
+    {0xaf, R(0, 6), 0, 0}, FOLD(1), FOLD(2), FOLD(3), FOLD(4), FOLD(5), FOLD(7), FOLD(8), FOLDM(-32), FOLDM(-24), FOLDM(4080), FOLDM(4088)
+  enum { TRIP = 3 + 1 + 14 + 20, HEAD = 9, N = 4096 };
+  static const ins_t code[] = {
+      {0x79, R(6, 2), 8, 0}, {0x79, R(2, 2), 0, 0}, {0xbf, R(3, 6), 0, 0}, {0xbf, R(4, 3), 0, 0},
+      {0xbf, R(5, 2), 0, 0}, {0xaf, R(5, 3), 0, 0}, {0xb7, R(7, 0), 0, 77}, {0xb7, R(8, 0), 0, 88}, {0xb7, R(0, 0), 0, 5},
+      ROUND_TRIP(TRIP + TRIP - 3 + 2),
+      {0xbf, R(6, 0), 0, 0},
+      ROUND_TRIP(TRIP - 3 + 1),
+      {0x95, 0, 0, 0},
+      {0x7b,0x3a,-16,0}, {0x7b,0x1a,-8,0}, {0xbf,0x21,0,0}, {0x67,0x01,0,32}, {0x77,0x01,0,32}, {0xbf,0x47,0,0},
+      {0x67,0x07,0,32}, {0x77,0x07,0,32}, {0xbf,0x26,0,0}, {0x77,0x06,0,32}, {0xbf,0x73,0,0}, {0x2f,0x13,0,0},
+      {0x2f,0x67,0,0}, {0xbf,0x40,0,0}, {0x77,0x00,0,32}, {0xbf,0x09,0,0}, {0x2f,0x19,0,0}, {0xbf,0x91,0,0},
+      {0x0f,0x71,0,0}, {0xb7,0x08,0,1}, {0xad,0x91,1,0}, {0xb7,0x08,0,0}, {0xbf,0x19,0,0}, {0x67,0x09,0,32},
+      {0xbf,0x37,0,0}, {0x0f,0x97,0,0}, {0xb7,0x09,0,1}, {0xad,0x37,1,0}, {0xb7,0x09,0,0}, {0x79,0xa3,-8,0},
+      {0x7b,0x73,0,0}, {0x77,0x01,0,32}, {0x67,0x08,0,32}, {0x4f,0x18,0,0}, {0x79,0xa1,-16,0}, {0x2f,0x14,0,0},
+      {0x2f,0x25,0,0}, {0x2f,0x60,0,0}, {0x0f,0x80,0,0}, {0x0f,0x45,0,0}, {0x0f,0x90,0,0}, {0x0f,0x05,0,0},
+      {0x7b,0x53,8,0}, {0x95,0x00,0,0}};
+  open_q(1, 65536, 32768, 1, N);
+  static uint8_t elf[8192];
+  uint8_t id[32] = {9}, ix[16] = {0};
+  uint32_t p, tm;
+  Q(trjitt_gpu_quote_add_program(g_q, elf, tiny_elf(elf, code, sizeof(code) / sizeof(code[0])), id, &p));
+  trjitt_gpu_template_t t = {.program = p, .compute_units = 1000, .data = ix, .data_len = 16};
+  Q(trjitt_gpu_quote_prepare_template(g_q, &t, &tm));
+  static const uint64_t e[] = {0, 1, 2, 0xffffffffu, 0x100000000u, 0xffffffff00000000u, UINT64_MAX, UINT64_MAX - 1, 1ull << 63, 0x80000000u, 0x7fffffffffffffffu};
+  enum { E = sizeof(e) / sizeof(e[0]) };
+  trjitt_gpu_quote_req_t *rq = calloc(N, sizeof(*rq));
+  trjitt_gpu_receipt_t *want = calloc(N, sizeof(*want)), *got = calloc(N, sizeof(*got));
+  CK(rq && want && got);
+  uint64_t rnd = 88172645463325252ull;
+  for (uint32_t i = 0; i < N; i++) {
+    uint64_t v[2];
+    for (int k = 0; k < 2; k++) { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; v[k] = rnd; }
+    if (i < E * E) { v[0] = e[i % E]; v[1] = e[i / E]; }
+    rq[i] = (trjitt_gpu_quote_req_t){.tmpl = tm, .patch_len = 16, .patch_offset = trjitt_gpu_quote_data_offset(g_q, tm),
+                                     .compute_units = i % 7u == 6u ? 40u + i % 200u : 0u}; /* some run out on the way */
+    w64(rq[i].patch, v[0]); w64(rq[i].patch + 8, v[1]);
+  }
+  trjitt_gpu_stats_t st;
+  Q(trjitt_gpu_quote_submit(g_q, rq, N, want, NULL));
+  Q(trjitt_gpu_quote_compile(g_q, rq, 32, NULL));
+  uint32_t by_units[4] = {0}, out_of = 0;
+  for (int r = 0; r < 3; r++) {
+    Q(trjitt_gpu_quote_submit(g_q, rq, N, got, &st));
+    for (uint32_t i = 0; i < N; i++) {
+      if (memcmp(&got[i], &want[i], sizeof(*got))) DIE("multiply: quote %u: r0 %" PRIx64 " units %" PRId64 ", interpreted %" PRIx64 " and %" PRId64, i, got[i].r0, got[i].units_left, want[i].r0, want[i].units_left);
+    }
+  }
+  int64_t most = 0;
+  for (uint32_t i = 0; i < N; i++) if (want[i].status != 1 && i % 7u != 6u && want[i].units_left > most) most = want[i].units_left;
+  for (uint32_t i = 0; i < N; i++) {
+    if (want[i].status == 1) out_of++;
+    else if (i % 7u != 6u) { int64_t c = most - want[i].units_left; if (c < 4) by_units[c]++; }
+  }
+  printf("[MULTIPLY] %u pairs of operands: receipts equal to the interpreter's; units above the least 0: %u, 1: %u, 2: %u, 3: %u; %u ran out\n",
+         (unsigned)N, by_units[0], by_units[1], by_units[2], by_units[3], out_of);
+  free(rq); free(want); free(got);
+  trjitt_gpu_quote_close(g_q);
+}
+
+/* ------------------------------------------------------------------ o: Rust's memory functions */
+
+/* memcmp, memcpy and memset through the small functions Rust has for them, which compiled stages do
+   without entering: lengths 0 to 80 and a few that fault, every alignment, operands that overlap each
+   other or the word the compare function clears, budgets that run out on the way. */
+static void suite_memory(void) {
+#define FIELD(r, sh, mask) {0xbf, R(r, 7), 0, 0}, {0x77, R(r, 0), 0, (sh)}, {0x57, R(r, 0), 0, (mask)}
+#define FOLDALL FOLD(1), FOLD(2), FOLD(3), FOLD(4), FOLD(5), FOLD(8)
+#define FOLD8(off) FOLDM(off), FOLDM((off) + 8), FOLDM((off) + 16), FOLDM((off) + 24), FOLDM((off) + 32), FOLDM((off) + 40), FOLDM((off) + 48), FOLDM((off) + 56), FOLDM((off) + 64), FOLDM((off) + 72), FOLDM((off) + 80)
+#define COPY8(k) {0x79, R(1, 6), 16 + 8 * (k), 0}, {0x7b, R(10, 1), -600 + 8 * (k), 0}
+  static ins_t code[] = {
+      {0xbf, R(6, 2), 0, 0}, {0x79, R(7, 6), 0, 0}, {0x79, R(8, 6), 8, 0}, {0xb7, R(0, 0), 0, 5}, {0xb7, R(4, 0), 0, 4}, {0xb7, R(5, 0), 0, 6},
+      COPY8(0), COPY8(1), COPY8(2), COPY8(3), COPY8(4), COPY8(5), COPY8(6), COPY8(7),
+      /* memcmp(r10 - 600 + a, r10 - 600 + b, n) */
+      FIELD(1, 0, 63), {0x0f, R(1, 10), 0, 0}, {0x07, R(1, 0), 0, -600},
+      FIELD(2, 8, 8191), {0x0f, R(2, 10), 0, 0}, {0x07, R(2, 0), 0, -600},
+      FIELD(3, 24, 0xffffff), {0x85, R(0, 1), 0, 0}, {0xaf, R(0, 8), 0, 0}, FOLDALL, FOLDM(4088),
+      {0x7b, R(10, 0), -8, 0},
+      /* memcpy(r10 - 700 + c, r10 - 600 + a, n) */
+      {0xbf, R(1, 8), 0, 0}, {0x57, R(1, 0), 0, 127}, {0x0f, R(1, 10), 0, 0}, {0x07, R(1, 0), 0, -700},
+      FIELD(2, 0, 63), {0x0f, R(2, 10), 0, 0}, {0x07, R(2, 0), 0, -600},
+      FIELD(3, 24, 0xffffff), {0x85, R(0, 1), 0, 1}, {0x1f, R(0, 10), 0, 0}, {0x79, R(9, 10), -8, 0}, FOLD(9), FOLDALL, FOLD8(-704),
+      {0x7b, R(10, 0), -8, 0},
+      /* memset(r10 - 700 + d, v, n) */
+      {0xbf, R(1, 8), 0, 0}, {0x77, R(1, 0), 0, 8}, {0x57, R(1, 0), 0, 63}, {0x0f, R(1, 10), 0, 0}, {0x07, R(1, 0), 0, -700},
+      {0xbf, R(2, 8), 0, 0}, {0x77, R(2, 0), 0, 16}, FIELD(3, 24, 0xffffff), {0x85, R(0, 1), 0, 2},
+      {0x1f, R(0, 10), 0, 0}, {0x79, R(9, 10), -8, 0}, FOLD(9), FOLDALL, FOLD8(-704),
+      {0x95, 0, 0, 0},
+      {0x62, R(10, 0), -4, 0}, {0xbf, R(4, 10), 0, 0}, {0x07, R(4, 0), 0, -4}, {0x85, R(0, 15), 0, 0}, {0x61, R(0, 10), -4, 0}, {0x67, R(0, 0), 0, 32}, {0xc7, R(0, 0), 0, 32}, {0x95, 0, 0, 0},
+      {0xbf, R(6, 1), 0, 0}, {0x85, R(0, 15), 0, 0}, {0xbf, R(0, 6), 0, 0}, {0x95, 0, 0, 0},
+      {0xbf, R(6, 1), 0, 0}, {0x85, R(0, 15), 0, 0}, {0xbf, R(0, 6), 0, 0}, {0x95, 0, 0, 0}};
+  enum { LEN = sizeof(code) / sizeof(code[0]), CMP = LEN - 16, CPY = LEN - 8, SET = LEN - 4, N = 8192 };
+  for (int i = 0; i < CMP; i++) if (code[i].op == 0x85) code[i].imm = (code[i].imm == 0 ? CMP : code[i].imm == 1 ? CPY : SET) - i - 1;
+  code[CMP + 3].imm = (int32_t)sys_hash("sol_memcmp_");
+  code[CPY + 1].imm = (int32_t)sys_hash("sol_memcpy_");
+  code[SET + 1].imm = (int32_t)sys_hash("sol_memset_");
+  open_q(1, 65536, 32768, 1, N);
+  static uint8_t elf[8192];
+  uint8_t id[32] = {10}, ix[80] = {0};
+  for (uint32_t i = 0; i < 64; i++) ix[16 + i] = (uint8_t)(i % 16u < 12u ? 7u : i); /* long equal stretches */
+  uint32_t p, tm;
+  Q(trjitt_gpu_quote_add_program(g_q, elf, tiny_elf(elf, code, LEN), id, &p));
+  trjitt_gpu_template_t t = {.program = p, .compute_units = 2000, .data = ix, .data_len = 80};
+  Q(trjitt_gpu_quote_prepare_template(g_q, &t, &tm));
+  trjitt_gpu_quote_req_t *rq = calloc(N, sizeof(*rq));
+  trjitt_gpu_receipt_t *want = calloc(N, sizeof(*want)), *got = calloc(N, sizeof(*got));
+  CK(rq && want && got);
+  uint64_t rnd = 88172645463325252ull;
+  for (uint32_t i = 0; i < N; i++) {
+    rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17;
+    uint64_t r = rnd;
+    uint64_t a = r % 64u, b = (r >> 8) % 64u, n = (r >> 16) % 81u;
+    if (i % 9u == 8u) b = 4680u + (r >> 8) % 24u;                       /* at the word memcmp clears: r10 + 4092 */
+    if (i % 31u == 30u) n = (r >> 16) % 3u == 0u ? 0xffffffu : 4000u + (r >> 24) % 400u;
+    rq[i] = (trjitt_gpu_quote_req_t){.tmpl = tm, .patch_len = 16, .patch_offset = trjitt_gpu_quote_data_offset(g_q, tm),
+                                     .compute_units = i % 7u == 6u ? 40u + (r >> 40) % 260u : 0u};
+    w64(rq[i].patch, a | b << 8 | n << 24);
+    w64(rq[i].patch + 8, r >> 5);
+  }
+  Q(trjitt_gpu_quote_submit(g_q, rq, N, want, NULL));
+  Q(trjitt_gpu_quote_compile(g_q, rq, 32, NULL));
+  uint32_t by[12] = {0};
+  for (int r = 0; r < 3; r++) {
+    Q(trjitt_gpu_quote_submit(g_q, rq, N, got, NULL));
+    for (uint32_t i = 0; i < N; i++) {
+      if (memcmp(&got[i], &want[i], sizeof(*got))) DIE("memory: quote %u: status %u r0 %" PRIx64 " units %" PRId64 ", interpreted %u, %" PRIx64 " and %" PRId64, i, got[i].status, got[i].r0, got[i].units_left, want[i].status, want[i].r0, want[i].units_left);
+    }
+  }
+  for (uint32_t i = 0; i < N; i++) by[want[i].status < 11 ? want[i].status : 11]++;
+  printf("[MEMORY] %u calls: receipts equal to the interpreter's; %u ran through, %u out of units, %u faulted\n", (unsigned)N, by[0] + by[10], by[1], by[3]);
+  free(rq); free(want); free(got);
+  trjitt_gpu_quote_close(g_q);
+}
+
 /* ------------------------------------------------------------------ L: what an instruction costs
 
    Loops of one shape each, 2,000 iterations, compiled: device time per executed instruction at a lane
@@ -1370,7 +1560,7 @@ static void suite_latency(void) {
 
 int main(int argc, char **argv) {
   setbuf(stdout, NULL);
-  const char *suites = "htfdDpPkijcwxab";
+  const char *suites = "htfdDpPmokijcwxab";
   for (int i = 1; i + 1 < argc; i += 2) {
     const char *k = argv[i], *v = argv[i + 1];
     if (!strcmp(k, "--include")) g_inc = v;
@@ -1401,6 +1591,8 @@ int main(int argc, char **argv) {
   if (g_records && strchr(suites, 'D')) suite_capture("dammHkt7jm", "dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN", 1526, 32, 65536, 1);
   if (g_records && strchr(suites, 'p')) suite_capture("raydium_cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", 16, 1, 98304, 0);
   if (g_records && strchr(suites, 'P')) suite_capture("raydium_cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", 16, 1, 98304, 1);
+  if (strchr(suites, 'm')) suite_multiply();
+  if (strchr(suites, 'o')) suite_memory();
   if (strchr(suites, 'k')) suite_costs();
   if (g_router && strchr(suites, 'i')) suite_transfers(0);
   if (g_router && strchr(suites, 'j')) suite_transfers(1);

@@ -530,6 +530,45 @@ static int is_ext_syscall(aco_sbpf_slot_t s, uint32_t ver) {
   return s.op == 0x85u && (ver == 3u ? s.regs < 16 : s.regs == 0xf0);
 }
 
+/* compiler-builtins' __multi3 as four mainnet programs of the captured slot have it, both Pump
+   programs and Whirlpool among them. See wideMultiply() in aco_runtime.glsl. */
+static const aco_sbpf_slot_t k_multi3[44] = {
+    {0x7b,0x3a,-16,0}, {0x7b,0x1a,-8,0}, {0xbf,0x21,0,0}, {0x67,0x01,0,32}, {0x77,0x01,0,32}, {0xbf,0x47,0,0},
+    {0x67,0x07,0,32}, {0x77,0x07,0,32}, {0xbf,0x26,0,0}, {0x77,0x06,0,32}, {0xbf,0x73,0,0}, {0x2f,0x13,0,0},
+    {0x2f,0x67,0,0}, {0xbf,0x40,0,0}, {0x77,0x00,0,32}, {0xbf,0x09,0,0}, {0x2f,0x19,0,0}, {0xbf,0x91,0,0},
+    {0x0f,0x71,0,0}, {0xb7,0x08,0,1}, {0xad,0x91,1,0}, {0xb7,0x08,0,0}, {0xbf,0x19,0,0}, {0x67,0x09,0,32},
+    {0xbf,0x37,0,0}, {0x0f,0x97,0,0}, {0xb7,0x09,0,1}, {0xad,0x37,1,0}, {0xb7,0x09,0,0}, {0x79,0xa3,-8,0},
+    {0x7b,0x73,0,0}, {0x77,0x01,0,32}, {0x67,0x08,0,32}, {0x4f,0x18,0,0}, {0x79,0xa1,-16,0}, {0x2f,0x14,0,0},
+    {0x2f,0x25,0,0}, {0x2f,0x60,0,0}, {0x0f,0x80,0,0}, {0x0f,0x45,0,0}, {0x0f,0x90,0,0}, {0x0f,0x05,0,0},
+    {0x7b,0x53,8,0}, {0x95,0x00,0,0}};
+/* Whether the call at slot `pc` goes to it */
+static int calls_multi3(const aco_program_view_t *p, uint32_t pc) {
+  aco_sbpf_slot_t s = p->text[pc];
+  int64_t to = (int64_t)pc + 1 + s.imm;
+  return p->sbpf_version == 0u && s.op == 0x85u && s.regs != 0xf0 && to >= 0 && to + 44 <= (int64_t)p->slot_count &&
+         memcmp(p->text + to, k_multi3, sizeof(k_multi3)) == 0;
+}
+
+/* The syscall id when the call at slot `pc` goes to Rust's memcmp, memcpy or memset function, else 0.
+   See leafEnter() in aco_runtime.glsl. */
+static uint32_t leaf_mem(const aco_program_view_t *p, uint32_t pc) {
+  static const aco_sbpf_slot_t cmp[8] = {{0x62,0x0a,-4,0},{0xbf,0xa4,0,0},{0x07,0x04,0,-4},{0x85,0xf0,0,0},{0x61,0xa0,-4,0},{0x67,0x00,0,32},{0xc7,0x00,0,32},{0x95,0,0,0}};
+  static const aco_sbpf_slot_t cpy[4] = {{0xbf,0x16,0,0},{0x85,0xf0,0,0},{0xbf,0x60,0,0},{0x95,0,0,0}};
+  aco_sbpf_slot_t s = p->text[pc];
+  int64_t to = (int64_t)pc + 1 + s.imm;
+  if (p->sbpf_version != 0u || s.op != 0x85u || s.regs == 0xf0 || to < 0) return 0;
+  for (int k = 0; k < 2; k++) {
+    const aco_sbpf_slot_t *want = k ? cpy : cmp;
+    uint32_t n = k ? 4u : 8u, at = k ? 1u : 3u, i = 0;
+    if (to + n > (int64_t)p->slot_count) continue;
+    for (; i < n; i++) if (memcmp(&p->text[to + i], &want[i], i == at ? 4u : 8u)) break; /* the syscall's hash is looked at below */
+    if (i < n) continue;
+    uint32_t id = aco_jit_syscall_id((uint32_t)p->text[to + at].imm);
+    if (k ? id == ACO_SYS_MEMCPY || id == ACO_SYS_MEMSET : id == ACO_SYS_MEMCMP) return id;
+  }
+  return 0;
+}
+
 /* A load or store the profile says windows cannot serve */
 static int is_exact_mem(const aco_program_view_t *p, aco_sbpf_slot_t s, uint32_t pc) {
   uint32_t cls = s.op & 7u;
@@ -1391,6 +1430,9 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   }
   free(joins);
 
+  int wide_multiply = 0;
+  for (uint32_t i = 0; i < n_hot_insns && opts->stage != 0u && !r10_mut; i++) wide_multiply |= calls_multi3(prog, insn_pcs[i]);
+
   /* Populate intraprocedural successors & post-call continuation edges */
   for (uint32_t i = 0; i < n_sb; i++) {
     for (uint32_t k = 0; k + 1u < sbs[i].insn_count; k++) { /* side exits */
@@ -1420,6 +1462,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
       }
       if (yields && next_pc < N && sb_of_pc[next_pc] >= 0) {
         sbs[i].call_cont_sb = sb_of_pc[next_pc];
+        if (wide_multiply && calls_multi3(prog, last_pc)) sbs[i].succ[sbs[i].n_succ++] = sb_of_pc[next_pc]; /* goes on without the call */
       }
     } else if (s.op == 0x8du) {
       if (next_pc < N && sb_of_pc[next_pc] >= 0) {
@@ -1673,6 +1716,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
       if (sid == ACO_SYS_MEMCPY || sid == ACO_SYS_MEMSET || sid == ACO_SYS_MEMCMP) hot_fast_mem = 1;
       continue;
     }
+    if (!r10_mut && opts->stage != 0u && leaf_mem(prog, i)) hot_fast_mem = 1;
     uint32_t cls = s.op & 7u, k = s.op >> 4;
     int rr = (s.op & 8u) != 0;
     if (cls == 7u && ver != 2u && (k == 3u || k == 9u)) {
@@ -1707,6 +1751,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   }
   /* v0 and v3 programs that never write r10: frame pointers are 4 KiB apart */
   if (opts->stage && !r10_mut) sb_printf(&out, "#define ACO_R10_BY_DEPTH 1\n");
+  if (wide_multiply) sb_printf(&out, "#define ACO_WIDE_MULTIPLY 1\n");
   if (need_div64) sb_printf(&out, "#define ACO_NEED_DIV64 1\n");
   if (need_eval_alu) sb_printf(&out, "#define ACO_NEED_EVAL_ALU 1\n");
   int any_exact = 0;
@@ -1746,7 +1791,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
 
   /* Emit Tier-1 Mesa-ACO Hot Function & Superblock Executor with Single-Site Call/Return Frames */
   sb_printf(&out, "void runHot() {\n");
-  sb_printf(&out, "    uint callAct = 0u, callRetPc = 0u, callRetHint = 0u, callColdPc = 0u, callSuffRem = 0u;\n");
+  sb_printf(&out, "    uint callAct = 0u, callElse = 0u, callRetPc = 0u, callRetHint = 0u, callColdPc = 0u, callSuffRem = 0u;\n");
   sb_printf(&out, "    [[dont_unroll]] for (;;) {\n");
   sb_printf(&out, "        if (mode != MODE_HOT || code != ACO_STATUS_OK) return;\n");
   sb_printf(&out, "        uint lb = next_lb;\n");
@@ -2023,13 +2068,13 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
         }
 
         /* Mark the stack chunks this superblock's r10-relative stores write */
-        uint32_t st_far = 0, st_near = 4096, st_chunks = 0; /* bit c: a store hits [r10 - 4096 + 256 c, + 256) */
+        uint32_t st_far = 0, st_near = 4096, st_chunks = 0; /* bit c: a store hits [r10 - 4096 + 128 c, + 128) */
         for (uint32_t idx = 0; idx < sb->insn_count; idx++) {
           if (mp[idx].mode != MPLAN_FAST_STACK || mp[idx].is_load) continue;
           if (mp[idx].udisp > st_far) st_far = mp[idx].udisp;
           if (mp[idx].udisp - mp[idx].sz < st_near) st_near = mp[idx].udisp - mp[idx].sz;
           uint32_t at = 4096u - mp[idx].udisp;
-          st_chunks |= (1u << (at >> 8)) | (1u << ((at + mp[idx].sz - 1u) >> 8));
+          st_chunks |= (1u << (at >> 7)) | (1u << ((at + mp[idx].sz - 1u) >> 7));
         }
         if (st_far) {
           sb_printf(&out, "%smarkFrame(0x%xu, %uu, %uu);\n", bi, st_chunks, st_far, st_near + 1u);
@@ -2113,6 +2158,12 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             /* CALL: hand the frame push to the one site after the function switch (pushCallFrame inlined per call site is twelve lane stores each) */
             terminated_explicitly = 1;
             int64_t tgt = (int64_t)ipc + 1 + s.imm;
+            if (wide_multiply && calls_multi3(prog, ipc)) {
+              int stack = prog->regions && prog->regions[tgt + 30] == 1u << ACO_REGION_STACK; /* where the product was seen to go */
+              sb_printf(&out, "%sif (wideMultiply(%s(r1, 16u, 3u, true))) { ", bi, stack ? "stackWindow" : "fastResolveRwWord");
+              emit_edge_transition(&out, "", sbs, sb_of_pc, N, (int32_t)f, l, span.lb_lo, span.lb_hi, in_loop, (int64_t)next_pc);
+              sb_printf(&out, "%sbreak; }\n", bi);
+            }
             uint32_t ret_hint = 0xffffffffu;
             if (next_pc < N && sb_of_pc[next_pc] >= 0) {
               int32_t csb = sb_of_pc[next_pc];
@@ -2120,13 +2171,17 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             }
             sb_printf(&out, "%scallRetPc = %uu; callRetHint = 0x%08xu; callSuffRem = %uu;\n",
                       bi, next_pc, ret_hint, suff_rem);
+            /* callAct 5: a memory function, done at the fastMem() site; when that declines, callElse is the call */
+            uint32_t leaf = hot_fast_mem && !r10_mut && ret_hint != 0xffffffffu ? leaf_mem(prog, ipc) : 0u;
+            const char *act = leaf ? "callElse" : "callAct";
+            if (leaf) sb_printf(&out, "%spendingSysId = %uu; callAct = 5u;\n", bi, leaf);
             if (tgt >= 0 && tgt < (int64_t)N && sb_of_pc[tgt] >= 0) {
               int32_t tsb = sb_of_pc[tgt];
-              sb_printf(&out, "%sfn_id = %uu; next_lb = %uu; callAct = 1u; ",
-                        bi, (uint32_t)sbs[tsb].owner_fn, sbs[tsb].local_lb);
+              sb_printf(&out, "%sfn_id = %uu; next_lb = %uu; %s = 1u; ",
+                        bi, (uint32_t)sbs[tsb].owner_fn, sbs[tsb].local_lb, act);
             } else {
-              sb_printf(&out, "%scallColdPc = %uu; callAct = 2u; ",
-                        bi, (uint32_t)(tgt < 0 ? N : tgt));
+              sb_printf(&out, "%scallColdPc = %uu; %s = 2u; ",
+                        bi, (uint32_t)(tgt < 0 ? N : tgt), act);
             }
             emit_exit_fn_stmt(&out, "", in_loop);
             continue;
@@ -2493,9 +2548,13 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "        if (callAct != 0u) {\n");
   sb_printf(&out, "            uint act = callAct; callAct = 0u;\n");
   if (hot_fast_mem) {
-    sb_printf(&out, "            if (act == 4u) {\n");
-    sb_printf(&out, "                if (!fastMem(pendingSysId)) { mode = MODE_SYSCALL; return; }\n");
-    sb_printf(&out, "            } else\n");
+    sb_printf(&out, "            if (act >= 4u) {\n");
+    sb_printf(&out, "                uint64_t was4 = r4; int64_t had = cu;\n");
+    sb_printf(&out, "                bool ok = (act == 4u || leafEnter(pendingSysId)) && fastMem(pendingSysId);\n");
+    sb_printf(&out, "                if (act == 4u) { if (!ok) { mode = MODE_SYSCALL; return; } continue; }\n");
+    sb_printf(&out, "                if (ok) { leafLeave(pendingSysId); fn_id = (callRetHint >> 13) & 2047u; next_lb = callRetHint & 8191u; continue; }\n");
+    sb_printf(&out, "                r4 = was4; cu = had; act = callElse;\n");
+    sb_printf(&out, "            }\n");
   }
   sb_printf(&out, "            if (act == 3u) {\n");
   sb_printf(&out, "                if (depth == 0u) { mode = MODE_DONE; return; }\n");
@@ -2711,7 +2770,7 @@ int aco_jit_emit_quote_io_glsl(char **out_glsl, size_t *out_glsl_len) {
     "        uvec4 ph0 = shared_arena[tmpl], ph1 = shared_arena[tmpl + 1u], ph2 = shared_arena[tmpl + 2u];\n"
     "        clearTouched();\n"
     "        copyFromShared(ZONE_PRIV, ph2.x, ph2.y);\n"
-    "        uint off = pinfo & 0x00ffffffu, n = min(pinfo >> 24, 16u);\n"
+    "        uint off = pinfo & 0x00ffffffu, n = min((pinfo >> 24) & 127u, 16u);\n"
     "        [[dont_unroll]] for (uint b = 0u; b < n; b++) {\n"
     "            uint p = off + b, w = ZONE_PRIV + (p >> 2), sh = (p & 3u) * 8u;\n"
     "            uint v = (lane_w[q + (b >> 2)] >> ((b & 3u) * 8u)) & 255u;\n"
@@ -2724,7 +2783,9 @@ int aco_jit_emit_quote_io_glsl(char **out_glsl, size_t *out_glsl_len) {
     "        L_ST32(2u, own ? ph1.z : c0);\n"
     "        L_ST32(3u, own ? ph1.w : c1);\n"
     "        [[dont_unroll]] for (uint w = 4u; w < HDR; w++) L_ST32(w, 0u);\n"
-    "        L_ST32(HDR_ACCT_TOUCH, 0xffffffffu); L_ST32(HDR_ACCT_TOUCH_HI, 0xffffffffu); // the patch may have changed a header\n"
+    "        // a patch outside the instruction data may have changed an account's header\n"
+    "        uint seen = (n != 0u && (pinfo >> 31) == 0u) ? 0xffffffffu : 0u;\n"
+    "        L_ST32(HDR_ACCT_TOUCH, seen); L_ST32(HDR_ACCT_TOUCH_HI, seen);\n"
     "        L_ST32(HDR_NEXT, ph2.z);\n"
     "        L_ST32(7u, 4u);\n"
     "        L_ST32(8u, ph0.z); L_ST32(9u, 4u + ph0.w);\n"

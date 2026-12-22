@@ -1142,10 +1142,11 @@ static void need_bytes(conds_t *c, uint32_t word, uint32_t at, const uint8_t *v,
    the caller's lane pass the conditions written here; if so, its description for tokenTransfer() in
    aco_cpi.glsl, else 0. What decides it: the program is one of the two known builds; source, mint and
    destination belong to it; source and destination are different writable accounts; the authority
-   signs, and is not a multisig; the mint is read-only here, so that its contents are known; and no
-   account has an extension with a say in transfers other than the transfer fee. Conditions keep the
-   token accounts as they have to be: initialized, not frozen, of this mint, owned by the authority,
-   without a delegate, extensions as in the template. */
+   signs, is not a multisig, and is the source's owner or the mint's permanent delegate; the mint is
+   read-only here, so that its contents are known; and no extension has a say in this transfer other
+   than the fee: a pausable mint is not paused, a hook entry names no program. Conditions keep the
+   token accounts as they have to be: initialized, not frozen, of this mint, with the owner they have
+   in the template, without a delegate, extensions as in the template. */
 static uint32_t token_transfer(trjitt_gpu_quote_t *q, const pattern_t *parent, const uint32_t *sig) {
   const int kind = q->progs[sig[0]].token;
   const uint32_t n = sig[2], checked = sig[1] == 10u;
@@ -1156,6 +1157,7 @@ static uint32_t token_transfer(trjitt_gpu_quote_t *q, const pattern_t *parent, c
   const uint8_t *pid = q->progs[sig[0]].img.program_id;
   if (src == dst || !(m_src & WRITABLE) || !(m_dst & WRITABLE) || !(m_auth & SIGNER) || auth->len == 355u ||
       src->data_word == 0xffffffffu || dst->data_word == 0xffffffffu || memcmp(src->owner, pid, 32) || memcmp(dst->owner, pid, 32)) return 0;
+  int by_delegate = 0; /* the authority is the mint's permanent delegate */
   const uint8_t *sd = (const uint8_t *)tw(q, parent->img + src->data_word), *dd = (const uint8_t *)tw(q, parent->img + dst->data_word);
   uint32_t t[20] = {0, 0, src->data_word + 16u, dst->data_word + 16u,
                     src->hdr_word + 18u, src->snap_word, dst->hdr_word + 18u, dst->snap_word};
@@ -1183,12 +1185,24 @@ static uint32_t token_transfer(trjitt_gpu_quote_t *q, const pattern_t *parent, c
           const uint8_t *f = m + at + 4u + (epoch >= from ? 90u : 72u);
           memcpy(&most, f + 8, 8);
           memcpy(&bps, f + 16, 2);
-          if (bps == 0u || bps > 10000u) return 0;
-          fee = 1;
+          if (bps > 10000u) return 0;
+          fee = bps != 0u;
           t[9] = bps;
           memcpy(t + 10, &most, 8);
-        } else if (type != 3u && type != 18u && type != 19u) { /* close authority, metadata pointer, metadata */
-          return 0;
+        } else if (type == 12u && len == 32u) { /* PermanentDelegate: may sign for any source */
+          by_delegate = memcmp(m + at + 4u, auth->key, 32) == 0;
+        } else if (type == 14u && len == 64u) { /* TransferHook: authority, program; without a program nothing is called */
+          for (uint32_t i = 32; i < 64u; i++) if (m[at + 4u + i]) return 0;
+        } else if (type == 26u && len == 33u) { /* Pausable: authority, paused */
+          if (m[at + 4u + 32u]) return 0;
+        } else {
+          /* Never looked at by a transfer: MintCloseAuthority, ConfidentialTransferMint (its accounts are
+             what matters), DefaultAccountState, InterestBearingConfig, MetadataPointer, TokenMetadata,
+             GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember, ScaledUiAmount */
+          static const uint8_t idle[] = {3, 4, 6, 10, 18, 19, 20, 21, 22, 23, 25};
+          int known = 0;
+          for (uint32_t i = 0; i < sizeof(idle); i++) known |= type == idle[i];
+          if (!known) return 0;
         }
         at += 4u + len;
       }
@@ -1206,14 +1220,22 @@ static uint32_t token_transfer(trjitt_gpu_quote_t *q, const pattern_t *parent, c
     need_bytes(&c, w, 0, sd, 32);
     need_bytes(&c, w, 108, &one, 1);
     need_bytes(&c, w, 109, d + 109, 4);
-    if (!k) { need_bytes(&c, w, 32, auth->key, 32); need_bytes(&c, w, 72, zero4, 4); }
+    if (!k) {
+      if (!by_delegate && memcmp(d + 32, auth->key, 32)) return 0;
+      need_bytes(&c, w, 32, d + 32, 32);
+      need_bytes(&c, w, 72, zero4, 4);
+    }
     if (a->len != 165u) {
       if (kind != TOKEN_2022 || a->len < 170u || a->len > 220u || d[165] != 2u) return 0;
       for (uint32_t at = 166; at + 4u <= a->len;) {
         uint32_t type = d[at] | (uint32_t)d[at + 1] << 8, len = d[at + 2] | (uint32_t)d[at + 3] << 8;
         if (type == 0u) break;
-        if (at + 4u + len > a->len || !((type == 7u && len == 0u) || (type == 2u && len == 8u && !held))) return 0;
-        if (type == 2u) held = at + 4u; /* ImmutableOwner has no value; TransferFeeAmount's is a balance */
+        /* ImmutableOwner and PausableAccount are marks without a value, TransferHookAccount is a flag that is
+           set only while a hook runs, TransferFeeAmount is a balance */
+        int fine = ((type == 7u || type == 27u) && len == 0u) || (type == 15u && len == 1u && at + 4u < a->len && !d[at + 4u]) ||
+                   (type == 2u && len == 8u && !held);
+        if (at + 4u + len > a->len || !fine) return 0;
+        if (type == 2u) held = at + 4u;
         at += 4u + len;
       }
       for (uint32_t b = 165; b < a->len; b++) if (!held || b < held || b >= held + 8u) need_bytes(&c, w, b, d + b, 1);
@@ -2164,7 +2186,7 @@ static int order_quotes(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *req
 static int stage_args(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *reqs, const uint32_t *order, uint32_t n) {
   TRY(size_transfer(q, &q->up, (VkDeviceSize)n * sizeof(aco_quote_arg_t)));
   aco_quote_arg_t *args = (aco_quote_arg_t *)(void *)q->up.map;
-  uint32_t c_tmpl = UINT32_MAX, c_off = 0, c_len = 0, c_byte = 0, c_vec = 0;
+  uint32_t c_tmpl = UINT32_MAX, c_off = 0, c_len = 0, c_byte = 0, c_vec = 0, c_data = 0;
   for (uint32_t i = 0; i < n; i++) {
     const trjitt_gpu_quote_req_t *r = &reqs[order[i]];
     if (r->tmpl != c_tmpl || r->patch_offset != c_off || r->patch_len != c_len) {
@@ -2173,8 +2195,9 @@ static int stage_args(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *reqs,
       c_byte = r->patch_len ? priv_byte(p, r->patch_offset, r->patch_len) : 0u;
       if (c_byte > 0xffffffu) return fail(q, TRJITT_GPU_ERR_ARGS, "quote %u: the patch is not inside lane state", order[i]);
       c_tmpl = r->tmpl; c_off = r->patch_offset; c_len = r->patch_len; c_vec = p->vec;
+      c_data = r->patch_offset >= p->ix_off && r->patch_offset - p->ix_off + r->patch_len <= p->ix_len ? 1u << 31 : 0u;
     }
-    aco_quote_arg_t a = {.template_vec = c_vec, .patch_info = c_byte | (c_len << 24),
+    aco_quote_arg_t a = {.template_vec = c_vec, .patch_info = c_byte | (c_len << 24) | c_data,
                          .initial_cu = r->compute_units ? (int64_t)r->compute_units : -1};
     memcpy(a.patch, r->patch, 16);
     args[i] = a;
@@ -2379,13 +2402,13 @@ int trjitt_gpu_quote_check_reset(trjitt_gpu_quote_t *q, uint32_t *out_dirty, uin
   uint32_t n = q->last_lanes, words_stk = q->o.stack_bytes / 4u, words_heap = q->o.heap_bytes / 4u;
   if (out_touched) {
     /* Chunk size of a zone as in touchShift() */
-    uint32_t chunk[2] = {64u, 64u}, sum = 0, m = n < 32u ? n : 32u;
-    while (chunk[0] * 256u < words_stk) chunk[0] *= 2u;
+    uint32_t chunk[2] = {32u, 64u}, sum = 0, m = n < 32u ? n : 32u;
+    while (chunk[0] * 512u < words_stk) chunk[0] *= 2u;
     while (chunk[1] * 32u < words_heap) chunk[1] *= 2u;
-    TRY(fetch(q, 0, 32u * 32u, 16u * 32u));
+    TRY(fetch(q, 0, 32u * 32u, 24u * 32u));
     const uint32_t *w = (const uint32_t *)(const void *)q->down.map;
     for (uint32_t l = 0; l < m; l++) {
-      for (uint32_t k = 8; k < 16u; k++) for (uint32_t v = w[k * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
+      for (uint32_t k = 8; k < 24u; k++) for (uint32_t v = w[k * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
       for (uint32_t v = w[32u + l]; v; v &= v - 1u) sum += chunk[1] * 4u;
     }
     *out_touched = sum / m;

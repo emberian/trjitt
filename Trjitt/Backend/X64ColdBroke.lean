@@ -1,5 +1,6 @@
 import Trjitt.Backend.X64ProgramSim
 import Trjitt.Backend.X64ColdBlockRun
+import Trjitt.Backend.X64NativeBlock
 
 /-!
 # Blocks the cold stepper finishes
@@ -23,35 +24,6 @@ open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ColdOoc Trjitt.Backend.X64C
 open Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdSim Trjitt.Backend.X64BlockRun
 
 set_option maxHeartbeats 1000000
-
-/-- The pool takes the instructions of `[s, e)` as the run of a block that charges `cost`. -/
-def coldTakes (ir : PackedIrProg) (s e cost : Nat) : Bool := ((ColdPool.init 0).appendRun ir s e cost).2
-
-theorem go_takes (ir : PackedIrProg) (e cost : Nat) : ∀ (fuel : Nat) (p q : ColdPool) (pc count : Nat),
-    (ColdPool.appendRun.go ir e cost p pc count fuel).2 = (ColdPool.appendRun.go ir e cost q pc count fuel).2 := by
-  intro fuel
-  induction fuel with
-  | zero => intros; rfl
-  | succ fuel ih =>
-    intro p q pc count
-    rw [ColdPool.appendRun.go, ColdPool.appendRun.go]
-    split
-    · split <;> rfl
-    · simp only [inline]
-      cases decodeColdIrSlot ir pc false with
-      | error => rfl
-      | ok r =>
-        obtain ⟨stride, pair⟩ := r
-        dsimp only
-        split
-        · split <;> rfl
-        · cases pair with
-          | none => rfl
-          | some t => obtain ⟨w, lit⟩ := t; exact ih _ _ _ _
-
-/-- What the pool holds has no say in whether it takes a run. -/
-theorem takes_any (p : ColdPool) {ir : PackedIrProg} {s e cost : Nat} (h : coldTakes ir s e cost = true) :
-    (p.appendRun ir s e cost).2 = true := (go_takes ir e cost _ p (ColdPool.init 0) s 0).trans h
 
 section
 
@@ -186,17 +158,20 @@ theorem broke_cold (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.
     (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → ColdSlot ir pc)
     (htake : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) :
     Broke arch a ir plan fast H i := by
-  intro vmE st m A hu
+  refine .of_halts fun vmE st m A hu => ?_
   obtain ⟨j, hj, eD, hL⟩ := A.live
   exact cold_block_ooc X.cov.fits X.serves X.cov.wf.noGaps X.cov.wf.toPackedIrWf X.cov.wf.operands X.abi X.img X.cfg_eq hj eD hnp hunit htake m A.pc A.cold
     A.valid A.cache hu hL
 
 /-- What a block needs for its underfunded entry: a shared stub serves it, or it has only slots the cold path goes over
-    and the pool takes it. -/
+    and the pool takes it, or the pool does not and its native copy has only slots with a simulation. -/
 def ColdOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop :=
   PureDesc ir (X64Stream.header plan.blocks[i]!) ∨
   ((∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → ColdSlot ir pc) ∧
-    coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true)
+    coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) ∨
+  (coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = false ∧
+    Strides ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat ∧
+    ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → X64Native.NativeSlot (ir.getSlot q))
 
 /-- A pure block is a walk of single slots. -/
 theorem pure_strides {ir : PackedIrProg} {s e : Nat} (h : isPureFixedSlotOocBlock ir s e = true) :
@@ -243,9 +218,10 @@ theorem broke_all (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
         rcases h with ⟨d, imm, h⟩ | ⟨d, r, h⟩ <;> rw [h] at hw <;>
           simp only [IrOpView.operandOk, Bool.and_eq_true] at hw <;> (have hw := hw.2; revert hw; cases aop <;> simp [alu32OpOk])
       · exact (B.ops pc (hst pc h1 (by omega)) (by omega)).2 hf w dst off he
-  · rcases hc with hc | ⟨h1, h2⟩
+  · rcases hc with hc | ⟨h1, h2⟩ | ⟨h1, h2, h3⟩
     · exact absurd hc hp
     · exact broke_cold X hi hp h1 h2
+    · exact fun _ _ _ _ _ _ _ run G A _ => Moves.trans run (X64Native.native_moves X hi hp h1 h2 h3 G A)
 
 /-- The same in every placement a syscall can leave. -/
 theorem brokes (X : Setting arch a ir plan fast H) (hc : ∀ i, i < plan.blocks.size → ColdOk ir plan i) :

@@ -1074,6 +1074,10 @@ theorem condMask_hot (d : Fin 10) :
     ((condMacroMask d &&& hotMask) == condMacroMask d) = true := by
   revert d; decide
 
+/-- Such a macro computes in `rax` and its target; the window registers are not in its footprint. -/
+theorem condMask_w (d : Fin 10) : ((condMacroMask d &&& (regBit rdx.val ||| regBit rcx.val)) == 0) = true := by
+  revert d; decide
+
 /-- **A conditional one-register macro at the bytes `emitX64Op` emits for it.** The block
     holds `n + max ct ca` units of debit before the slot and `n` after; the guest is charged
     `ct` or `ca` by the outcome, and the host spec of the macro's bytes refunds the rest. -/
@@ -1089,7 +1093,7 @@ theorem sim_emitX64Op_macroCond (a : X64Arch) (base : Addr) {zones : ZoneMap} {m
     (hfund : (((if taken then decodeMacroCu cuT else decodeMacroCu cuA : Nat)) : Int) ≤
       st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + max (decodeMacroCu cuT) (decodeMacroCu cuA)))
-    (hm : ((m &&& hotMask) == m) = true)
+    (hm : ((m &&& hotMask) == m) = true) (hmw : ((m &&& (regBit rdx.val ||| regBit rcx.val)) == 0) = true)
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (hpure : Pure b (emitX64MacroStraightLine b kind cuT cuA d.val.toUInt8 r1 r2 r3 a0 a1).1)
     (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow
@@ -1110,7 +1114,7 @@ theorem sim_emitX64Op_macroCond (a : X64Arch) (base : Addr) {zones : ZoneMap} {m
           X64SimRel (st.vm.setReg d.val.toUInt8 v) s' ∧
           s'.cpu.gpr.get x64Cu =
             s.cpu.gpr.get x64Cu + BitVec.ofNat 64 (macroCuRefundVal cuT cuA taken))) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (if taken then decodeMacroCu cuT else decodeMacroCu cuA) n
       (st.vm.pc + (if span == 0 then 1 else span.toNat))
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
@@ -1119,13 +1123,17 @@ theorem sim_emitX64Op_macroCond (a : X64Arch) (base : Addr) {zones : ZoneMap} {m
   rw [hop, emitX64Op_regMacro hk.1] at ext ⊢
   dsimp only at ext ⊢
   rw [macroToBuf_of_noClob (macro_noClob hk.2 _ _ _ _ _ _ _ _ _)] at ext ⊢
-  refine SpanStep.weaken (fun _ _ _ _ h => h.1)
-    (sim_spanMacro a base (zones := zones) (reload := false) (win := x64Win0) (xu := 5) (by decide) (Or.inl rfl)
-      hrel (macroCost_le cuT cuA taken) (guest_macroCond hmc hcu hpc hcold hop hfund)
-      (spanSucc_wroteSpan (fin10_ne10 d)) hm hw wf hpure ext hat (fun hem => ?_))
-  obtain ⟨k, hs⟩ := spec hem
-  refine ⟨k, hs.conseq (fun _ h => h) (fun s s' _ _ _ h => ⟨h.1, h.2.1, h.2.2.1, ?_⟩)⟩
-  rw [h.2.2.2, macroCuRefundVal_eq]
+  have succ := spanSucc_wroteSpan (st := st) (v := v) (next := st.vm.pc + (if span == 0 then 1 else span.toNat))
+    (c := if taken then decodeMacroCu cuT else decodeMacroCu cuA) (fin10_ne10 d)
+  obtain ⟨hem, hoff⟩ := emittedAt_final offs tid hw hpure.1 hpure.2 ext wf
+  obtain ⟨k, hspec⟩ := spec hem
+  obtain ⟨mt, hstep, hf, hrip, hload, hsim, hcuR⟩ :=
+    a.of_execSteps (hspec.sound ms.1 hrel.1.1 ⟨hat.1, hat.2, hrel.1⟩) ms.2
+  refine ⟨_, mt, k, guest_macroCond hmc hcu hpc hcold hop hfund, rfl, succ.cu, succ.size, succ.cold, hstep,
+    ⟨x64SimRel_of_regs hsim succ.regs, ?_⟩, ⟨by rw [hoff]; exact hrip, hload⟩,
+    ⟨quietFrame hf hm, succ.mem, succ.frames, succ.r10⟩, hf.gpr rdx (mask_part hmw).1, hf.gpr rcx (mask_part hmw).2⟩
+  rw [hcuR, macroCuRefundVal_eq, hrel.2, succ.cu]
+  exact cu_refund_span st.vm.cu n _ _ (macroCost_le cuT cuA taken)
 
 theorem pure_macro_csel64 (b : CodeBuf) (cuT cuA : UInt8) (d l t f : Fin 10) (a0 a1 : UInt32) :
     Pure b (emitX64MacroStraightLine b .csel64 cuT cuA d.val.toUInt8 l.val.toUInt8 t.val.toUInt8 f.val.toUInt8 a0 a1).1 := by
@@ -1151,12 +1159,12 @@ theorem sim_emitX64Op_csel64 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (if cselTaken st.vm l.val.toUInt8 a0 a1 then decodeMacroCu cuT else decodeMacroCu cuA) n (st.vm.pc + (if span == 0 then 1 else span.toNat))
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
         w0 w1 slow redirect).cb.bytes.size) :=
   sim_emitX64Op_macroCond a base (zones := defaultZoneMap)
-    (MacroCond.csel64 l.val.toUInt8 t.val.toUInt8 f.val.toUInt8 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) hw wf
+    (MacroCond.csel64 l.val.toUInt8 t.val.toUInt8 f.val.toUInt8 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) (condMask_w d) hw wf
     (pure_macro_csel64 b cuT cuA _ _ _ _ _ _) ext hat
     (fun hem => by
       rw [cselTaken_eq]
@@ -1185,12 +1193,12 @@ theorem sim_emitX64Op_boolCset64 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (if csetTaken st.vm l.val.toUInt8 r.val.toUInt8 a0 a1 then decodeMacroCu cuT else decodeMacroCu cuA) n (st.vm.pc + (if span == 0 then 1 else span.toNat))
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
         w0 w1 slow redirect).cb.bytes.size) :=
   sim_emitX64Op_macroCond a base (zones := defaultZoneMap)
-    (MacroCond.boolCset64 l.val.toUInt8 r.val.toUInt8 r3 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) hw wf
+    (MacroCond.boolCset64 l.val.toUInt8 r.val.toUInt8 r3 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) (condMask_w d) hw wf
     (pure_macro_boolCset64 b cuT cuA _ _ _ _ _ _) ext hat
     (fun hem => by
       rw [csetTaken_eq]
@@ -1219,12 +1227,12 @@ theorem sim_emitX64Op_satSub64 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (if decide (st.vm.getReg l.val.toUInt8 ≥ st.vm.getReg r.val.toUInt8) then decodeMacroCu cuT else decodeMacroCu cuA) n (st.vm.pc + (if span == 0 then 1 else span.toNat))
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
         w0 w1 slow redirect).cb.bytes.size) :=
   sim_emitX64Op_macroCond a base (zones := defaultZoneMap)
-    (MacroCond.satSub64 l.val.toUInt8 r.val.toUInt8 r3 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) hw wf
+    (MacroCond.satSub64 l.val.toUInt8 r.val.toUInt8 r3 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) (condMask_w d) hw wf
     (pure_macro_satSub64 b cuT cuA _ _ _ _ _ _) ext hat
     (fun hem => by
       exact x64Spec_macro_satSub64 a.profile defaultZoneMap b _ base _ st.vm cuT cuA d l r r3 a0 a1
@@ -1251,12 +1259,12 @@ theorem sim_emitX64Op_uMin64 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (if decide (st.vm.getReg l.val.toUInt8 < st.vm.getReg r.val.toUInt8) then decodeMacroCu cuT else decodeMacroCu cuA) n (st.vm.pc + (if span == 0 then 1 else span.toNat))
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
         w0 w1 slow redirect).cb.bytes.size) :=
   sim_emitX64Op_macroCond a base (zones := defaultZoneMap)
-    (MacroCond.uMin64 l.val.toUInt8 r.val.toUInt8 r3 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) hw wf
+    (MacroCond.uMin64 l.val.toUInt8 r.val.toUInt8 r3 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) (condMask_w d) hw wf
     (pure_macro_uMin64 b cuT cuA _ _ _ _ _ _) ext hat
     (fun hem => by
       exact x64Spec_macro_uMin64 a.profile defaultZoneMap b _ base _ st.vm cuT cuA d l r r3 a0 a1
@@ -1283,12 +1291,12 @@ theorem sim_emitX64Op_uMax64 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (if decide (st.vm.getReg l.val.toUInt8 > st.vm.getReg r.val.toUInt8) then decodeMacroCu cuT else decodeMacroCu cuA) n (st.vm.pc + (if span == 0 then 1 else span.toNat))
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
         w0 w1 slow redirect).cb.bytes.size) :=
   sim_emitX64Op_macroCond a base (zones := defaultZoneMap)
-    (MacroCond.uMax64 l.val.toUInt8 r.val.toUInt8 r3 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) hw wf
+    (MacroCond.uMax64 l.val.toUInt8 r.val.toUInt8 r3 a0 a1) hcu hpc hcold hop hfund hrel (condMask_hot d) (condMask_w d) hw wf
     (pure_macro_uMax64 b cuT cuA _ _ _ _ _ _) ext hat
     (fun hem => by
       exact x64Spec_macro_uMax64 a.profile defaultZoneMap b _ base _ st.vm cuT cuA d l r r3 a0 a1

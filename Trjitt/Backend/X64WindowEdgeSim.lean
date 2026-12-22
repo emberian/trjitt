@@ -38,47 +38,35 @@ theorem guarded_local {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} 
     (h : GuardedOp ir fast F xmm gs pc op) : Local op := by
   cases h with
   | alu h _ => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
-  | fusedOp h => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
+  | fusedOp h | fork h => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
   | _ => exact ⟨by simp, by simp, by simp, by simp⟩
 
-/-- **Over the operations of a slice** the guest keeps what the relation knows of it, and pays what they cost. -/
+/-- **Over the operations of a slice** the guest keeps what the relation knows of it. -/
 theorem Guest.slice (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {g : HostSide} {F s0 e : Nat}
-    {gs : List WindowGuardPlan} (he : e ≤ ir.numSlots) (lands : Strides ir s0 e)
-    (ops : ∀ q, Strides ir s0 q → q < e → ∃ xm, GuardedOp ir fast F xm gs q (ir.getSlot q)) {n : Nat} {st st' : PackedIrState}
-    (h : GPath ir sys n st st') : ∀ p, st.vm.pc = p → Strides ir s0 p → p ≤ e → n = blockCuSum ir p e →
-    st.coldMidBlock = false → (n : Int) ≤ st.vm.cu.toInt → Guest ir plan fast sys vm0 vmE st g →
-    Guest ir plan fast sys vm0 vmE st' g ∧ st'.vm.cu.toInt = st.vm.cu.toInt - n ∧ ∀ F', FramePos F' st → FramePos F' st' := by
+    {gs : List WindowGuardPlan} (he : e ≤ ir.numSlots) (ops : ∀ q, Strides ir s0 q → q < e → ∃ xm, GuardedOp ir fast F xm gs q (ir.getSlot q))
+    {st st' : PackedIrState} (h : Within ir sys e st st') : Strides ir s0 st.vm.pc → st.coldMidBlock = false → Guest ir plan fast sys vm0 vmE st g →
+    Guest ir plan fast sys vm0 vmE st' g ∧ ∀ F', FramePos F' st → FramePos F' st' := by
   induction h with
-  | refl => exact fun _ _ _ _ _ _ _ G => ⟨G, by simp, fun _ h => h⟩
-  | @step c n st st1 st2 t _ ih =>
-    intro p hp hs hle hn hcold hfund G
-    have hc : 1 ≤ c := by rcases t with ⟨-, rfl⟩ | ⟨_, -, h⟩ <;> omega
-    have hlt : p < e := by
-      refine Classical.byContradiction fun hge => ?_
-      rw [blockCuSum_of_ge ir (Nat.le_of_not_lt hge)] at hn; omega
-    subst hp
+  | stop => exact fun _ _ G => ⟨G, fun _ h => h⟩
+  | @step c st st1 st2 hlt t _ ih =>
+    intro hs hcold G
     obtain ⟨xm, hop⟩ := ops _ hs hlt
-    have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
-    obtain ⟨n1, n2, n3, n4⟩ := guarded_next hop X.cov.wf.noGaps hcu (by omega) hcold t
-    have m1 := hop.meta.1
-    have hs1 : Strides ir s0 (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) := by rw [← m1]; exact hs.snoc
-    have hle1 : st.vm.pc + (ir.getSlot st.vm.pc).slotSpan ≤ e := by
-      rw [← m1]
-      have := hs.tail lands hle
-      cases this with
-      | refl => omega
-      | step h => exact h.le
-    rw [blockCuSum_of_lt ir hlt] at hn
-    have ec : opCuMax (ir.getSlot st.vm.pc) = (ir.getSlot st.vm.pc).maxCu := rfl
-    have hcu1 : st1.vm.cu.toInt = st.vm.cu.toInt - c := by rw [n3]; exact int64_sub_nat_toInt_exact _ _ (by omega)
+    have hcu := took_funded t
+    obtain ⟨n1, n4⟩ := guarded_next hop X.cov.wf.noGaps hcu (by omega) hcold t
+    have hs1 : Strides ir s0 st1.vm.pc := by rw [n1, ← hop.meta.1]; exact hs.snoc
     have hfr : ∀ F', FramePos F' st → FramePos F' st1 := fun F' hP => by
       obtain ⟨e1, e2, e3⟩ := X64OpSimMem.extLayout_flat (leaves_took (sys := sys) hop X.cov.wf.noGaps G.valid hcu (by omega) hcold t).1.1 .stack
       have h10 := stepPackedIr_r10 (sys := sys) X.cov.wf.operands hcold (guarded_r10 hop) (cont_of_took t)
       exact ⟨by rw [show st1.vm.mem.stack.writable = _ from e3]; exact hP.writable, by rw [h10]; exact hP.lo,
         by rw [h10, show st1.vm.mem.stack.data.size = _ from e2]; exact hP.hi⟩
-    obtain ⟨g1, g2, g3⟩ := ih _ n1 hs1 hle1 (by rw [← m1]; omega) n4 (by omega)
-      (G.step hcu (by omega) hcold (guarded_local hop) t)
-    exact ⟨g1, by omega, fun F' hP => g3 F' (hfr F' hP)⟩
+    obtain ⟨g1, g3⟩ := ih hs1 n4 (G.step hcu (by omega) hcold (guarded_local hop) t)
+    exact ⟨g1, fun F' hP => g3 F' (hfr F' hP)⟩
+
+/-- Over a slice that is not empty the guest takes a step. -/
+theorem _root_.Trjitt.Backend.X64BlockRun.Within.goes {e : Nat} {st st' : PackedIrState} (h : Within ir sys e st st') (hlt : st.vm.pc < e) : ∃ c, Goes ir sys c st st' := by
+  cases h with
+  | stop h => omega
+  | step _ t r => obtain ⟨n, p⟩ := r.path; exact ⟨_, _, n, t, p⟩
 
 /-! ## Behind the checks -/
 
@@ -233,9 +221,8 @@ theorem edge_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan
     by_cases hu : st'.vm.cu.toInt < ((drvInp plan).block (i + 1)).blockMaxCu.toNat
     · rw [ite_eq_left hu] at a2
       rw [← kC] at hu b2
-      obtain ⟨code, vm, hf, k3, t, run3, ho⟩ := hbroke (i + 1) hk vmE st' (m2, m.2)
+      exact hbroke (i + 1) hk vm0 vmE st' (mt, m.2) (m2, m.2) 2 (by decide) run2 G'
         ⟨hk, by rw [kS]; exact hstart, g5, G'.valid, G'.cacheless, frame', j, hj, hjd, b2, a2, HL, hM2⟩ hu
-      exact .inr ⟨code, vm, hf, 2 + k3, t, by omega, run2.trans run3, ho⟩
     · rw [ite_eq_right hu, ← hoo, ← eY] at a2
       -- the jump behind the checks
       have hid := (hot_ok ir (drvInp plan) (i + 1)).body body hbody (small_hot h hi')
@@ -384,17 +371,16 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
           (offAt ir plan (bodyPart ir plan i s sl g0 g1)) (((drvInp plan).block i).blockMaxCu.toNat -
             (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl))) (guardStop ir plan i g1 sl) st' mt.1 :=
       fun {ks} k1 k2 => by
-    obtain ⟨c, n', st1, st', mt', k', t1, t2, t5, t3, t4⟩ := body_run (sys := sys) (HL := HL) (a := arch) (env := oracleEnv a) P'
+    obtain ⟨st', mt', k', t1, t3, t4⟩ := body_run (sys := sys) (HL := HL) (a := arch) (env := oracleEnv a) P'
       (X.ctx vmE hb) I.wf I.len h.slot hbd hcle k1 w0r wO (fun x hx hlt g hg => guard_scratch h g hg x hx hlt)
       (fun x hx hlt g hg => h.bases g hg x hx hlt) k2 h.passes st m.1 G.cacheless
       ⟨hpc, hcold, G.valid, hfund, hR, by rw [eimg]; exact hA', hI, hframe, hH, hC⟩ h.lt
     rw [eimg] at t4
     rw [show innerCerts ir plan sl (guardPair g0 g1) (guardStop ir plan i g1 sl) = certsAt ir plan (guardStop ir plan i g1 sl) from
       ite_eq_right (by have := h.lt; omega)] at t4
-    have path : GPath ir sys (blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl)) st st' := by
-      rw [show blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl) = n' + c by omega]; exact .step t1 t2
-    exact ⟨c, k', st', mt', ⟨st1, n', t1, t2⟩, X64Arch.stepN_oracle_of_machine arch H m.2 t3,
-      (Guest.slice X (by omega) h.lands (fun q h1 h2 => slice_plain (h.ops q h1 h2)) path _ hpc (.refl _) (Nat.le_of_lt h.lt) rfl hcold (by omega) G).1, t4⟩
+    obtain ⟨c, go⟩ := t1.goes (by rw [hpc]; exact h.lt)
+    exact ⟨c, k', st', mt', go, X64Arch.stepN_oracle_of_machine arch H m.2 t3,
+      (Guest.slice X (by omega) (fun q h1 h2 => slice_plain (h.ops q h1 h2)) t1 (by rw [hpc]; exact .refl _) hcold G).1, t4⟩
   cases hR' : slRoute ir plan i sl with
   | none =>
     obtain ⟨c, k, st', mt, t1, t2, G', t4⟩ := body (ks := []) (fun _ h => by cases h) (fun _ _ _ _ h => by cases h)

@@ -46,9 +46,9 @@ These theorems are about the bytes the production emitters write, run from the C
 | :--- | :---: | :---: |
 | Unoptimized | **`3,546 / 3,546`** | **`3,546 / 3,546`** |
 | `Quick` (`optimizePackedQuick`) | **`3,546 / 3,546`** | `1,810 / 3,546` |
-| `Full` (`optimizePackedFusedFull`) | `3,569 / 3,644` (`97.94%`) | `1,909 / 3,644` |
+| `Full` (`optimizePackedFusedFull`) | **`3,644 / 3,644`** | `1,909 / 3,644` |
 
-  The check is all or nothing for a program, so for `Full` SPL Token the theorem does not apply yet. The counts are native evaluations of a check that is proved sound. They are not themselves kernel theorems.
+  The check is all or nothing for a program. On x86-64 SPL Token passes it in all three rows, so `quick_solana_run` and `full_solana_run` apply to its optimized images. The counts are native evaluations of a check that is proved sound. They are not themselves kernel theorems.
 - **Nothing left to assume, for a small program.** [`windowed_run`](Trjitt/Backend/X64WindowWitness.lean) takes a seven-slot program whose blocks share a window check, and proves the image right for every meter and every register value. The kernel evaluates the compiler and the check.
 - **Final memory, on ARM64.** `solana_tx_run_mem` adds that the C caller finds the guest's final bytes in every region and account, privatized copy-on-write accounts included. It covers programs without `callx`. x86-64 has no such theorem yet.
 
@@ -308,7 +308,7 @@ Because `scripts/check_no_sins.py` forbids `bv_decide` and `native_decide` (`Lea
 1. **Loader and verifier.** `Sbpf.verifyProgramWithConfig` (`v0..v3`, `LegacyRegistry`) and the relocating ELF loader. `ElfReloc` applies three rules of Agave's and Firedancer's loaders it used to miss (function symbols outside `.text`, `R_BPF_64_RELATIVE` over a zero immediate, header and section checks), with a theorem for each refusal ([`ElfRelocLoaderProofs`](Trjitt/ElfRelocLoaderProofs.lean)). Parity with the runtime itself is tested: of `18,000` mutated files, `solana-sbpf` refused `4,086` under these rules and the loader accepted none of them.
 2. **Optimizers.** `FastFrontend` → `PackedIr` equivalence, `optimizePackedQuick` and `optimizePackedFusedFull` with all 19 `MacroKind`s, for every program; the zero-malloc `@[csimp]` loops; and [`FrameBounds`](Trjitt/Ir/FrameBounds.lean), by which every unchecked frame access of a fixed-frame program stays in its stack.
 3. **Parallel and streamed emission.** `ParallelEmit.parallel_blocks`, `buildMachPlanWithWorkers_eq`, `compileX64FusedWithWorkers` and `compileBatch_eq` give the bytes of sequential compilation.
-4. **x86-64 images over `ZellicX86`.** Whole programs with internal calls, `callx`, syscalls, faults, underfunded blocks on the cold stepper, guarded and shared window checks, and windows and spills kept in vector registers, for the programs described in [the first section](#1-whole-compiled-programs-proved-on-the-x86-64-and-armv8-a-models).
+4. **x86-64 images over `ZellicX86`.** Whole programs with internal calls, `callx`, syscalls, faults, underfunded blocks and failed window checks on the cold stepper or in a native copy, guarded and shared window checks, and windows and spills kept in vector registers, for the programs described in [the first section](#1-whole-compiled-programs-proved-on-the-x86-64-and-armv8-a-models).
 5. **ARM64 images over `LNSym`.** Whole programs with calls, syscalls, faults, arithmetic macros, constant division and the shared cold stepper, with final memory. Indirect calls are simulated, but the theorems for transactions still exclude programs that use them or take the cold stepper as a hypothesis.
 6. **`Lazy` runtime parts.** Scan soundness, block lowering, `rel32` linking, helper offsets (`runtime_stage_offsets`), coalesced probes (`scanRun_covers_all`) and the probe contract of the linked image (`runtime_run_contract`).
 7. **8-lane AVX-512 selection.** `native_run_sound`: any sequence of native blocks takes each lane along its own `Sbpf.runFuel` trace, memory, opmasks and metering included. It is about the selected operations, not the encoded bytes.
@@ -319,7 +319,7 @@ Because `scripts/check_no_sins.py` forbids `bv_decide` and `native_decide` (`Lea
 **Open**
 
 1. **No global `VerifiedTarget` instance on either target.** `EndToEnd.lean` still takes one as a parameter. The contract states what compiled code relies on, and [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside it. The verifier and both optimizer pipelines establish the clauses on programs. The x86-64 simulation still leaves out v1 and v2 programs with syscalls, programs entered at the second slot of an `lddw`, and the optimized blocks `coverB` rejects.
-2. **x86-64, `Full`:** 75 blocks of SPL Token. 43 load through a pair of windows, 31 have an underfunded entry written out natively because a macro's price depends on the data, and one guarded slice is refused.
+2. **x86-64, optimized programs in general:** `coverB` has to accept each one. Mainnet's SPL Token passes under `Quick` and `Full`; no theorem says that everything the optimizers write does.
 3. **x86-64, final memory:** no theorem says yet what the caller finds in the accounts.
 4. **ARM64, windows:** guarded window slices and the resolver loop over the account table are not simulated. That is every missing `Full` block but none of the unoptimized program. The NEON public-key compare uses instructions `LNSym` does not have.
 5. **Some loop superblocks, and v1/v2 programs** (manual frame bumps), at machine level. On x86-64 plain loops are proved, loops behind window guards and two-block loops are not. On AArch64 none are.

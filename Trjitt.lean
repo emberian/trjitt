@@ -193,6 +193,14 @@ import Trjitt.Backend.X64ColdEmit
 import Trjitt.Backend.X64ColdDeoptSim
 import Trjitt.Backend.X64ColdPool
 import Trjitt.Backend.X64ColdBroke
+import Trjitt.Backend.X64ColdTakes
+import Trjitt.Backend.X64NativeSteps
+import Trjitt.Backend.X64NativeEmit
+import Trjitt.Backend.X64NativePlace
+import Trjitt.Backend.X64NativeLadder
+import Trjitt.Backend.X64NativeSlots
+import Trjitt.Backend.X64NativeRun
+import Trjitt.Backend.X64NativeBlock
 import Trjitt.Backend.X64WindowLone
 import Trjitt.Backend.X64ColdMidCompiled
 import Trjitt.Backend.X64ColdDecodeLocal
@@ -226,6 +234,7 @@ import Trjitt.Backend.X64ColdSliceWords
 import Trjitt.Backend.X64ColdSliceLayout
 import Trjitt.Backend.X64ColdSliceReplay
 import Trjitt.Backend.X64ColdSliceGuest
+import Trjitt.Backend.X64ColdSliceSlow
 import Trjitt.Backend.X64EntryExit
 import Trjitt.Backend.X64ExitPaths
 import Trjitt.Backend.X64FusedTest
@@ -251,6 +260,7 @@ import Trjitt.Backend.X64OpSimWinMacro
 import Trjitt.Backend.X64OpSimWinMacroSlow
 import Trjitt.Backend.X64OpSimFault
 import Trjitt.Backend.X64OpSimMacro
+import Trjitt.Backend.X64ForkSlots
 import Trjitt.Backend.X64OpSimRegMacro
 import Trjitt.Backend.X64OpSimTrap
 import Trjitt.Backend.X64RefreshProofs

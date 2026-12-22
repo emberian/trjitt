@@ -195,28 +195,33 @@ theorem call_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hS : ServesFa
   rw [hend']
   exact deopt_run I N hwf himg hL hat (by rw [← hend']; exact X.call.ins) hpc rfl rfl (by rw [e17]; exact hstream) htoks (hlen _ hrun) hfund
 
-/-- **The repair and the jump back.** -/
-theorem repair_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
+theorem _root_.Trjitt.Backend.X64ColdSlice.Laid.stopTargets (X : Laid ir plan l1 d) : (stopSt ir plan l1 d).targets = drvTargets ir (drvInp plan) := by
+  have w : Walk 0 (callSt ir plan l1 d) (stopSt ir plan l1 d) := by
+    show Walk 0 _ (afterStop _ _ _ _)
+    unfold afterStop; infer_instance
+  rw [w.targets, X.targets]
+
+/-- **The repair and the jump back**, behind the replay's code `x`. -/
+theorem repair_run (h : DriverFits ir plan) {x : EmitState} (hT : x.targets = drvTargets ir (drvInp plan)) (cx : Cur ir plan x.cb)
+    (cr : Cur ir plan (repairReplay x (hintOf ir plan d)).cb)
+    (cj : X64Ext (emitJmpRelaxFixup (repairReplay x (hintOf ir plan d)).cb d.rejoinTgt) (compileX64CodeBuf ir plan).1)
+    (hj : d.rejoinTgt.toNat < (compileX64CodeBuf ir plan).2.size ∧ land ir plan d.rejoinTgt < (compileX64 ir plan).code.size)
+    (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
     {F n : Nat} {st : PackedIrState} {s : State} (hF : (hintOf ir plan d).repair ≠ [] → FramePos F st)
     (hfit : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true)
-    (hL : LiveC arch a ir plan vmE ret thunk (offOf ir plan (stopSt ir plan l1 d)) st n s) :
+    (hL : LiveC arch a ir plan vmE ret thunk (offOf ir plan x) st n s) :
     X64Arch.OReach arch H s (Rejoined arch a ir plan vmE ret thunk d st n) := by
   obtain ⟨h1, h2, HL, hI⟩ := hL
   refine oreach_step fun ms hms => ?_
   subst hms
-  have hT : (stopSt ir plan l1 d).targets = drvTargets ir (drvInp plan) := by
-    have w : Walk 0 (callSt ir plan l1 d) (stopSt ir plan l1 d) := by
-      show Walk 0 _ (afterStop _ _ _ _)
-      unfold afterStop; infer_instance
-    rw [w.targets, X.targets]
   have hsz := h.bytes
   have eimg : (finalizeX64CodeBuf (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable).1 =
       (compileX64 ir plan).code := (compileX64_code ir plan).symm
   obtain ⟨k1, m1, r1, H1, W⟩ := sim_repairReplay (F := F) (cb := (compileX64CodeBuf ir plan).1) (offs := (compileX64CodeBuf ir plan).2)
-    (ptid := (mkFixedTargets ir.numSlots).pcTable) (stopSt ir plan l1 d) (hintOf ir plan d) (by rw [hT]; rfl) hgap hF
-    (x64FrameBias_bound _ _) hfit ⟨hI, h1, by rw [eimg]; exact h2⟩ X.stop.wf (wf_compiled h) X.repair.ext
-  obtain ⟨j1, j2⟩ := X.rejoin
-  obtain ⟨m2, r2, I2, B2, A2, g2, e2, v2⟩ := sim_jmpRelax H1 X.repair.wf (wf_compiled h) hsz X.jump j1 (compiled_valid h _ j1)
+    (ptid := (mkFixedTargets ir.numSlots).pcTable) x (hintOf ir plan d) (by rw [hT]; rfl) hgap hF
+    (x64FrameBias_bound _ _) hfit ⟨hI, h1, by rw [eimg]; exact h2⟩ cx.wf (wf_compiled h) cr.ext
+  obtain ⟨j1, j2⟩ := hj
+  obtain ⟨m2, r2, I2, B2, A2, g2, e2, v2⟩ := sim_jmpRelax H1 cr.wf (wf_compiled h) hsz cj j1 (compiled_valid h _ j1)
     (by rw [eimg]; exact j2)
   rw [eimg] at A2
   exact ⟨_, m2, r1.trans r2, ⟨B2, A2, HL, I2⟩, X64XmmProofs.xmmLo ms.1, fun y => by
@@ -368,7 +373,7 @@ theorem slice_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan
         hroom hpc1 (ran.cold hcold) (fun hf => hF (of_decide_eq_true hf) toks st1 hrun hr) (by omega) h1) fun s2 h2 => ?_
       obtain ⟨st2, g1, g2, g3⟩ := h2
       rcases g3 with g3 | g3
-      · refine (repair_run h X hcfg hgap (F := F) (fun hf => g2 (decide_eq_true hf)) R.slots g3).mono fun s3 h3 => ?_
+      · refine (repair_run h X.stopTargets X.stop X.repair X.jump X.rejoin hcfg hgap (F := F) (fun hf => g2 (decide_eq_true hf)) R.slots g3).mono fun s3 h3 => ?_
         unfold Back
         rw [ite_eq_left hstop]
         exact ⟨st2, g1, .inl h3⟩
@@ -377,7 +382,7 @@ theorem slice_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan
         rw [ite_eq_left hstop]
         exact ⟨st2, g1, .inr ⟨off, hj, g3⟩⟩
     · have eS : stopSt ir plan l1 d = callSt ir plan l1 d := ite_eq_right hstop
-      refine (repair_run h X hcfg hgap (F := F) (fun hf => hF hf toks st1 hrun hr) R.slots (by rw [eS]; exact h1)).mono fun s3 h3 => ?_
+      refine (repair_run h X.stopTargets X.stop X.repair X.jump X.rejoin hcfg hgap (F := F) (fun hf => hF hf toks st1 hrun hr) R.slots (by rw [eS]; exact h1)).mono fun s3 h3 => ?_
       unfold Back
       rw [ite_eq_right hstop]
       exact h3

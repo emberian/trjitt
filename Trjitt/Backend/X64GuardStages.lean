@@ -262,7 +262,7 @@ theorem behind_hold {i : Nat} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Opti
     of the replay. -/
 theorem external_live (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
     (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none)
-    (hk : coldTakes ir d.startPc.toNat (stopOf ir d) 0 = true) {miss after helper res : UInt32}
+    {miss after helper res : UInt32}
     (hx : d.external = some (miss, after, helper)) {g : WindowGuardPlan} {bs : CodeBuf}
     (hP : ExternalBound arch.profile ir.version (oracleEnv a) (compileX64CodeBuf ir plan).1 bs (compileX64CodeBuf ir plan).2
       (mkFixedTargets ir.numSlots).pcTable helper res g)
@@ -275,7 +275,7 @@ theorem external_live (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeop
           WinAt HL st mt.1 (winHostReg g.winSlot) g.baseReg g.minOff.toInt g.span.toNat g.writable) ∨
         Inside arch a ir plan vmE HL st n (finalAt ir plan d.targetId.toNat) mt.1) := by
   have h := X.cov.fits
-  have Y := task_laid h X.starts hl ho hk
+  have Y := task_entry h X.starts hl ho
   obtain ⟨-, L, -, -, -, B, gU, hSd⟩ := compiled_deopt h hl ho
   have L := L _ hx
   have eH : (entrySt ir plan l1 d).cb = externalSite (deoptAt ir plan l1).cb helper after := by
@@ -289,9 +289,9 @@ theorem external_live (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeop
       (deoptAt ir plan l1).cb.bytes.size := by unfold finalAt; rw [L.offset]
   obtain ⟨hI, h1, h2⟩ := hL
   obtain ⟨k, mt, r1, r2, r3, -, r5, r6⟩ := sim_externalMiss (a := arch) (cfg := ir.cfg) (after := after) hslot h0 hI h1
-    gU.wf (wf_compiled h) h.bytes (by rw [eimg]; exact X.img) (by rw [← eH]; exact Y.entry.ext) hP hafter.lt (compiled_valid h _ hafter.lt)
+    gU.wf (wf_compiled h) h.bytes (by rw [eimg]; exact X.img) (by rw [← eH]; exact Y.1) hP hafter.lt (compiled_valid h _ hafter.lt)
     (by rw [eimg]; exact hafter.inside) (by rw [eimg, ← em]; exact h2) hva
-  rw [eimg, ← eH, ← Y.label] at r6
+  rw [eimg, ← eH, ← Y.2] at r6
   exact ⟨k, mt, r1, r5, r6.imp (fun h => ⟨⟨r2, r3, h.1⟩, h.2⟩) fun h => ⟨r2, r3, h⟩⟩
 
 /-- **Behind the inline check** the window's pointer is copied to its vector register, if the slice asks for it. -/

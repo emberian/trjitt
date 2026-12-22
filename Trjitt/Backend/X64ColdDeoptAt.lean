@@ -44,7 +44,7 @@ theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
       (∀ e, d.external = some e → LabelAt ir plan e.1.toNat (deoptAt ir plan l1).cb
         (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb) ∧
       ColdOp.PoolLe (sHot ir (drvInp plan)).coldRawPool (deoptAt ir plan l1).coldRawPool ∧
-      ColdOp.PoolLe (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).coldRawPool (sDeopt ir (drvInp plan)).coldRawPool ∧
+      Walk 0 (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) (sDeopt ir (drvInp plan)) ∧
       (deoptAt ir plan l1).targets = drvTargets ir (drvInp plan) ∧
       (∃ B, Good B (deoptAt ir plan l1) ∧ Small (deoptNext ir (drvInp plan) d (deoptAt ir plan l1))) := by
   have hSm := small_ooc h (Nat.zero_le _)
@@ -193,7 +193,7 @@ theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
     obtain ⟨f1, f2, f3⟩ := fin i hi _ hb
     exact label_front h hw hg gF f2 (by unfold fixedIds at f1; omega) (dyn_not_tail f1) f3
   have hSn := hSd.1
-  refine ⟨mk _ List.mem_cons_self _ hwH gT ?_, fun e he => mk _ ?_ _ gU.wf (s3.trans gT) ?_, w1.tasks.pool, w2.tasks.pool,
+  refine ⟨mk _ List.mem_cons_self _ hwH gT ?_, fun e he => mk _ ?_ _ gU.wf (s3.trans gT) ?_, w1.tasks.pool, w2,
     w1.targets.trans ((hotW ir (drvInp plan) 0 (drvInp plan).headers.size).targets |> fun g => by rw [Nat.zero_add] at g; exact g),
     _, gU, hSd⟩
   · rw [L0.keep hSn (by rw [markTargetHere_targets]; exact s1) _ (by rw [mark_size]; omega) List.not_mem_nil,

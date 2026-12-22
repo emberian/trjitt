@@ -171,7 +171,7 @@ theorem quick_tx_run
   exact pass_tx_run _ verified hv (optimizePackedQuick_targetIrWf _ wf0) (optimizedQuick_frameSafe verified hv) hh.1 hh.2.1 hp checked hcode hids
     arch hsys hwf cow fuel S pos hrun
 
-/-- **The full pipeline on a transaction**, for the programs whose blocks are all covered. -/
+/-- **The full pipeline on a transaction.** Mainnet's SPL Token passes the evaluations. -/
 theorem full_tx_run
     (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     (hv : ver.manualStackFrameBump = false) {ir : PackedIrProg}

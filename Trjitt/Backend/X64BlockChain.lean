@@ -275,10 +275,12 @@ structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Op
     (7 ≤ c.reg.toNat ∧ c.reg.toNat < 16)
   repair : ∀ f ∈ (hintAt ir plan sl.startPc.toNat).repair, fast = true ∧ f.xmm.toNat < 16 ∧
     FrameGuest.frameFits ir.cfg.stackFrameSize .b8 f.off = true
-  /-- The shared stepper can replay it. -/
+  /-- Its replay, when a check fails: the shared stepper takes the slice, or the emitter wrote an unguarded copy of it. -/
   linear : linearDeoptEnd ir sl.startPc.toNat (guardStop ir plan i g1 sl) = guardStop ir plan i g1 sl
-  takesP : ((ColdOp.ColdPool.init 0).appendRun ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0).2 = true
-  whole  : ∀ q, sl.startPc.toNat ≤ q → q < guardStop ir plan i g1 sl → X64ColdMacro.MacroIn ir (guardStop ir plan i g1 sl) q
+  replay : (((ColdOp.ColdPool.init 0).appendRun ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0).2 = true ∧
+      ∀ q, sl.startPc.toNat ≤ q → q < guardStop ir plan i g1 sl → X64ColdMacro.MacroIn ir (guardStop ir plan i g1 sl) q) ∨
+    (((ColdOp.ColdPool.init 0).appendRun ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0).2 = false ∧
+      ∀ q, Strides ir sl.startPc.toNat q → q < guardStop ir plan i g1 sl → Pairless (ir.getSlot q))
 
 /-- **A window item of block `i`**: what is emitted from `s` in front of slot `pc` with `cu` units of the block's debit used,
     up to the state, slot and use behind it. -/

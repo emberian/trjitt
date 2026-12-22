@@ -52,9 +52,8 @@ theorem runToks_append {p : PackedIrProg} (sys : SyscallHandler) : ∀ (E rest :
     | _ => rfl
 
 /-- What the words did, in the program's own steps. -/
-def Over (ir : PackedIrProg) (sys : SyscallHandler) (last n : Nat) (t : PackedIrState) : PackedStepOutcome → Prop
-  | .cont s1 => ∃ t1, GPath ir sys n t t1 ∧ s1.vm = t1.vm ∧ t1.coldMidBlock = false ∧ t1.vm.pc = last ∧
-      (PackedIrStateValid t → PackedIrStateValid t1)
+def Over (ir : PackedIrProg) (sys : SyscallHandler) (last : Nat) (t : PackedIrState) : PackedStepOutcome → Prop
+  | .cont s1 => ∃ t1, Within ir sys last t t1 ∧ s1.vm = t1.vm ∧ t1.coldMidBlock = false
   | .halt code vm => ∃ vm', Fated ir sys code vm' t ∧ Alike code vm vm'
   | _ => False
 
@@ -62,18 +61,18 @@ def Over (ir : PackedIrProg) (sys : SyscallHandler) (last n : Nat) (t : PackedIr
 theorem over_of_run {ir : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf ir) (hop : OperandWf ir)
     (hgap : ir.cfg.enableStackFrameGaps = false) {last : Nat} : ∀ (n : Nat) {pc : Nat} {toks : List Token}, toks.length ≤ n → RunOver ir last pc toks →
     (∀ q, pc ≤ q → q < last → Whole ir last q) → ∀ {s t : PackedIrState}, SameVm s t → t.vm.pc = pc → 11 ≤ t.vm.regs.size →
-    PackedIrStateValid t → Cacheless ir t → Over ir sys last toks.length t (runToks ir sys toks s) := by
+    PackedIrStateValid t → Cacheless ir t → Over ir sys last t (runToks ir sys toks s) := by
   intro n
   induction n with
   | zero =>
     intro pc toks hn hr _ s t h hpc _ _ _
     obtain rfl := List.eq_nil_of_length_eq_zero (Nat.le_zero.mp hn)
     cases hr
-    exact ⟨t, .refl t, h.1, h.2.2, hpc, id⟩
+    exact ⟨t, .stop hpc, h.1, h.2.2⟩
   | succ n ih =>
     intro pc toks hn hr hu s t hsm hpc hsz hv hca
     cases hr with
-    | stop => exact ⟨t, .refl t, hsm.1, hsm.2.2, hpc, id⟩
+    | stop => exact ⟨t, .stop hpc, hsm.1, hsm.2.2⟩
     | @next _ stride tok rest lt hlt dec tail =>
       have hval := fun (t' : PackedIrState) => (stepPackedIr_preserves_valid ir sys (st' := t') hv).1
       rcases hu pc (Nat.le_refl _) hlt with hun | ⟨E, hM, hin⟩
@@ -95,8 +94,8 @@ theorem over_of_run {ir : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf 
             revert r
             cases runToks ir sys rest s1 with
             | cont s2 =>
-              rintro ⟨t2, g1, g2, g3, g4, g5⟩
-              exact ⟨t2, .step T g1, g2, g3, g4, fun _ => g5 (hval t1 ht)⟩
+              rintro ⟨t2, g1, g2, g3⟩
+              exact ⟨t2, .step (by omega) T g1, g2, g3⟩
             | halt code vm => rintro ⟨vm', f, a⟩; exact ⟨vm', .later T f, a⟩
             | contSpan => exact id
             | haltSpan => exact id
@@ -117,8 +116,8 @@ theorem over_of_run {ir : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf 
       · have hpos := hM.pos
         have sem := hM.sem sys hsm hpc hsz hca
         obtain ⟨rest', e, tl⟩ := run_split E hM.words hin (.next lt hlt dec tail)
-        rw [e, List.length_append] at hn ⊢
-        rw [runToks_append]
+        rw [e, List.length_append] at hn
+        rw [e, runToks_append]
         revert sem
         cases hq : runToks ir sys E s with
         | cont s1 =>
@@ -130,8 +129,8 @@ theorem over_of_run {ir : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf 
           revert r
           cases runToks ir sys rest' s1 with
           | cont s2 =>
-            rintro ⟨t2, g1, g2, g3, g4, g5⟩
-            exact ⟨t2, by rw [Nat.add_comm]; exact .step T g1, g2, g3, g4, fun _ => g5 hv1⟩
+            rintro ⟨t2, g1, g2, g3⟩
+            exact ⟨t2, .step (by omega) T g1, g2, g3⟩
           | halt code vm => rintro ⟨vm', f, a⟩; exact ⟨vm', .later T f, a⟩
           | contSpan => exact id
           | haltSpan => exact id
@@ -161,9 +160,9 @@ theorem rejoined_congr {n : Nat} {st t : PackedIrState} {s : State} (e : st.vm =
 /-- How a replay ends, for a guest that was at the slice's first slot in `t`. -/
 def SliceEnd (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler) (vmE : VmState)
     (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (d : ColdDeoptTask) (t : PackedIrState) (s : State) : Prop :=
-  (∃ t1, GPath ir sys (blockCuSum ir d.startPc.toNat d.endPc.toNat) t t1 ∧ t1.vm.pc = d.endPc.toNat ∧ t1.coldMidBlock = false ∧
-    (PackedIrStateValid t → PackedIrStateValid t1) ∧ Rejoined arch a ir plan vmE ret thunk d t1
-      (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - blockCuSum ir d.startPc.toNat d.endPc.toNat) s) ∨
+  (∃ t1, Within ir sys d.endPc.toNat t t1 ∧ t1.coldMidBlock = false ∧
+    ((d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - blockCuSum ir d.startPc.toNat d.endPc.toNat : Nat) : Int) ≤ t1.vm.cu.toInt ∧
+    Rejoined arch a ir plan vmE ret thunk d t1 (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - blockCuSum ir d.startPc.toNat d.endPc.toNat) s) ∨
   ∃ code vm vm', Fated ir sys code vm' t ∧ Alike code vm vm' ∧ HaltRel a code vm s
 
 /-- **The cold replay of a slice, in the program's own steps.** -/
@@ -173,8 +172,7 @@ theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.
     (hu : ∀ q, d.startPc.toNat ≤ q → q < d.endPc.toNat → Whole ir d.endPc.toNat q) {t : PackedIrState} {s : State}
     (hpc : t.vm.pc = d.startPc.toNat) (hcold : t.coldMidBlock = false) (hv : PackedIrStateValid t) (hca : Cacheless ir t)
     (hfund : ((d.blockMaxCu.toNat - d.cuConsumedBefore.toNat : Nat) : Int) ≤ t.vm.cu.toInt)
-    (hF : (hintOf ir plan d).repair ≠ [] → ∀ t1, GPath ir sys (blockCuSum ir d.startPc.toNat d.endPc.toNat) t t1 → t1.vm.pc = d.endPc.toNat →
-      FramePos F t1)
+    (hF : (hintOf ir plan d).repair ≠ [] → ∀ t1, Within ir sys d.endPc.toNat t t1 → FramePos F t1)
     (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) t (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat) s) :
     X64Arch.OReach arch H s (SliceEnd arch a ir plan sys vmE ret thunk d t) := by
   have hov := fun toks (hr : RunOver ir (stopOf ir d) d.startPc.toNat toks) =>
@@ -182,26 +180,27 @@ theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.
   obtain ⟨toks, hrun, htoks, hr⟩ := slice_replay h hS hcfg hgap hir hop hsw hwf himg hl R hpc hcold hfund (fun hf toks st1 h1 h2 => by
     have o := hov toks h1
     rw [h2] at o
-    obtain ⟨t1, g1, g2, -, g4, -⟩ := o
-    have e1 := run_sum _ (Nat.le_refl _) h1 (by rw [he]; exact hu)
-    rw [he] at e1
-    rw [e1] at g1
-    have P := hF hf t1 g1 (by rw [g4, he])
+    obtain ⟨t1, g1, g2, -⟩ := o
+    rw [he] at g1
+    have P := hF hf t1 g1
     exact ⟨by rw [g2]; exact P.writable, by rw [g2]; exact P.lo, by rw [g2]; exact P.hi⟩) hL
   have o := hov toks hrun
   have hlen := run_sum _ (Nat.le_refl _) hrun (by rw [he]; exact hu)
   rw [he] at hlen
   refine hr.mono fun s1 h1 => ?_
   revert h1 o
-  cases runToks ir sys toks t with
+  cases hrt : runToks ir sys toks t with
   | cont st1 =>
-    rintro ⟨t1, g1, g2, g3, g4, g5⟩ h1
+    rintro ⟨t1, g1, g2, g3⟩ h1
+    have hcu := (runToks_ran sys htoks hrt).cu
+    have hpaid := R.paid toks hrun
     replace h1 : Rejoined arch a ir plan vmE ret thunk d st1 (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - toks.length) s1 := by
       have hb : Back arch a ir plan sys vmE ret thunk d st1 (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - toks.length) s1 := h1
       unfold Back at hb
       rwa [ite_eq_right (by rw [he]; exact Nat.lt_irrefl _)] at hb
-    rw [hlen] at g1 h1
-    exact .inl ⟨t1, g1, by rw [g4, he], g3, g5, rejoined_congr g2 h1⟩
+    rw [hlen] at h1 hcu hpaid
+    rw [he] at g1
+    exact .inl ⟨t1, g1, g3, by rw [← g2]; omega, rejoined_congr g2 h1⟩
   | halt code vm => exact fun ⟨vm', o, al⟩ h1 => .inr ⟨code, vm, vm', o, al, h1⟩
   | contSpan => exact fun _ h1 => h1.elim
   | haltSpan => exact fun _ h1 => h1.elim

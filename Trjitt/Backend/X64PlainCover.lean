@@ -263,7 +263,7 @@ theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf
         rw [safe.fixed, Bool.and_false, Bool.or_false] at hw
         exact hw
       | _ => rfl
-    refine ⟨⟨?_, ?_, fun c hc => (by rw [P.certs wf0 cfg] at hc; cases hc), fun q h1 h2 => ?_⟩, .inr ⟨fun pc h1 h2 => ?_, ?_⟩⟩
+    refine ⟨⟨?_, ?_, fun c hc => (by rw [P.certs wf0 cfg] at hc; cases hc), fun q h1 h2 => ?_⟩, .inr (.inl ⟨fun pc h1 h2 => ?_, ?_⟩)⟩
     · have hr : ∀ k, routedAt ir (drvInp (buildMachPlan ir cfg)) k = false := fun k => by
         unfold routedAt; rw [P.edges wf0 cfg k]; rfl
       exact .inr ⟨hkind i, hot_none (by unfold takesB; rw [hr]; exact Bool.and_false _), hr i, fun q h1 h2 => (ok q h1 h2).1, P.certs wf0 cfg _, P.certs wf0 cfg _⟩

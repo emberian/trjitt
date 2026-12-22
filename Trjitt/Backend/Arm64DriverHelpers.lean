@@ -199,13 +199,93 @@ theorem Fits.epilogue : Placed ir plan 0 (fun b => emitEpEntry (fid plan 14) b .
     iterate 8 (refine keeps_put ?_ _ _ (n _))
     exact .refl _ _
 
-/-- The entry for a guest past its last slot: `outOfCompute` if the meter is used up, else one unit and
-    `executionOverrun`. -/
+/-- The entry for a guest without a slot to run: `outOfCompute` if the meter is used up, else one unit and `executionOverrun`. In a program
+    entered at an empty slot it stands for that slot. -/
 def overrunEntry (ir : PackedIrProg) (plan : MachPlan) (b : CodeBuf) : CodeBuf :=
-  emitEpEntry (fid plan 14) ((emitBcondToTarget (((emitMovImm64ToBuf b xTmp1 (UInt64.ofNat ir.numSlots)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)).emitArm64Word
-    (Arm64Emit.encodeCmpImm64 xCu 0#12)) Cond.le (fid plan 1) true).emitArm64Word (encodeSubImm64 xCu xCu 1#12)) .executionOverrun
+  emitStopEntry b (fid plan 14) (fid plan 1) (if ir.getSlot ir.entryPc == .empty then ir.entryPc else ir.numSlots) (ir.getSlot ir.entryPc == .empty)
 
 instance (b : CodeBuf) : Grew b (overrunEntry ir plan b) := by unfold overrunEntry; infer_instance
+
+/-- **The epilogue entries of the traps.** -/
+theorem Fits.exits : Placed ir plan 2 (fun b => emitEpEntry (fid plan 14) b .divByZeroOrOverflow) ∧ Placed ir plan 3 (fun b => emitEpEntry (fid plan 14) b .accessViolation) ∧
+    Placed ir plan 4 (fun b => emitEpEntry (fid plan 14) b .callDepthExceeded) ∧ Placed ir plan 5 (fun b => emitEpEntry (fid plan 14) b .invalidCallTarget) ∧
+    Placed ir plan 7 (emitBToTarget · (fid plan 14)) := by
+  have small : ∀ {p : Cur}, Keeps (2 ^ 32) p (tEp ir plan) → p.1.bytes.size < 2 ^ 32 := fun h =>
+    Nat.lt_of_le_of_lt (Nat.le_trans h.buf.le (F.fromEp (free_big _)).le) F.code
+  have n := fun k : UInt32 => free_big (plan := plan) [k] k (List.mem_singleton.mpr rfl)
+  have f2 := F.free 2 [3, 4, 5, 6, 7, 14] (by decide)
+  have f3 := F.free 3 [4, 5, 6, 7, 14] (by decide)
+  have f4 := F.free 4 [5, 6, 7, 14] (by decide)
+  have f5 := F.free 5 [6, 7, 14] (by decide)
+  have f7 := F.free 7 [14] (by decide)
+  have p2 : ∀ (p : Cur), InTail (plan := plan) p → Keeps (2 ^ 32) (Arm64Driver.put (fid plan 3) (fun b => emitEpEntry (fid plan 14) b .accessViolation) (Arm64Driver.put (fid plan 2) (fun b => emitEpEntry (fid plan 14) b .divByZeroOrOverflow)
+      (Arm64Driver.put (fid plan 1) (fun b => emitEpEntry (fid plan 14) b .outOfCompute) (Arm64Driver.put (fid plan 0) (fun b => emitEpEntry (fid plan 14) b .ok) p)))) (tEp ir plan) →
+      InTail (plan := plan) (Arm64Driver.put (fid plan 3) (fun b => emitEpEntry (fid plan 14) b .accessViolation) (Arm64Driver.put (fid plan 2) (fun b => emitEpEntry (fid plan 14) b .divByZeroOrOverflow)
+      (Arm64Driver.put (fid plan 1) (fun b => emitEpEntry (fid plan 14) b .outOfCompute) (Arm64Driver.put (fid plan 0) (fun b => emitEpEntry (fid plan 14) b .ok) p)))) := fun p I k =>
+    I.next (keeps_put (keeps_put (keeps_put (keeps_put (.refl _ _) _ _ (n 0)) _ _ (n 1)) _ _ (n 2)) _ _ (n 3)) (small k)
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · have k1 : Keeps (2 ^ 32) (Arm64Driver.put (fid plan 1) (fun b => emitEpEntry (fid plan 14) b .outOfCompute) (Arm64Driver.put (fid plan 0) (fun b => emitEpEntry (fid plan 14) b .ok) (cur (cold ir plan)))) (tEp ir plan) := by
+      unfold tEp epilogues
+      dsimp only
+      iterate 7 (refine keeps_put ?_ _ _ (n _))
+      exact .refl _ _
+    refine F.put (by decide) (F.tail0.next (keeps_put (keeps_put (.refl _ _) _ _ (n 0)) _ _ (n 1)) (small k1)) (Ends.trans ?_ (F.fromEp (F.free 2 _ (by decide))))
+    refine Keeps.ends ?_
+    unfold tEp epilogues
+    dsimp only
+    iterate 6 (refine keeps_put ?_ _ _ (f2 _ (by decide)))
+    exact .refl _ _
+  · have k1 : Keeps (2 ^ 32) (Arm64Driver.put (fid plan 2) (fun b => emitEpEntry (fid plan 14) b .divByZeroOrOverflow) (Arm64Driver.put (fid plan 1) (fun b => emitEpEntry (fid plan 14) b .outOfCompute)
+        (Arm64Driver.put (fid plan 0) (fun b => emitEpEntry (fid plan 14) b .ok) (cur (cold ir plan))))) (tEp ir plan) := by
+      unfold tEp epilogues
+      dsimp only
+      iterate 6 (refine keeps_put ?_ _ _ (n _))
+      exact .refl _ _
+    refine F.put (by decide) (F.tail0.next (keeps_put (keeps_put (keeps_put (.refl _ _) _ _ (n 0)) _ _ (n 1)) _ _ (n 2)) (small k1)) (Ends.trans ?_ (F.fromEp (F.free 3 _ (by decide))))
+    refine Keeps.ends ?_
+    unfold tEp epilogues
+    dsimp only
+    iterate 5 (refine keeps_put ?_ _ _ (f3 _ (by decide)))
+    exact .refl _ _
+  · refine F.put (by decide) (p2 (cur (cold ir plan)) F.tail0 ?_) (Ends.trans ?_ (F.fromEp (F.free 4 _ (by decide))))
+    · unfold tEp epilogues
+      dsimp only
+      iterate 5 (refine keeps_put ?_ _ _ (n _))
+      exact .refl _ _
+    · refine Keeps.ends ?_
+      unfold tEp epilogues
+      dsimp only
+      iterate 4 (refine keeps_put ?_ _ _ (f4 _ (by decide)))
+      exact .refl _ _
+  · have k4 : Keeps (2 ^ 32) (Arm64Driver.put (fid plan 4) (fun b => emitEpEntry (fid plan 14) b .callDepthExceeded) (Arm64Driver.put (fid plan 3) (fun b => emitEpEntry (fid plan 14) b .accessViolation)
+        (Arm64Driver.put (fid plan 2) (fun b => emitEpEntry (fid plan 14) b .divByZeroOrOverflow) (Arm64Driver.put (fid plan 1) (fun b => emitEpEntry (fid plan 14) b .outOfCompute)
+        (Arm64Driver.put (fid plan 0) (fun b => emitEpEntry (fid plan 14) b .ok) (cur (cold ir plan))))))) (tEp ir plan) := by
+      unfold tEp epilogues
+      dsimp only
+      iterate 4 (refine keeps_put ?_ _ _ (n _))
+      exact .refl _ _
+    refine F.put (by decide) ((p2 (cur (cold ir plan)) F.tail0 ((keeps_put (.refl _ _) _ _ (n 4)).trans k4)).next (keeps_put (.refl _ _) _ _ (n 4)) (small k4)) (Ends.trans ?_ (F.fromEp (F.free 5 _ (by decide))))
+    refine Keeps.ends ?_
+    unfold tEp epilogues
+    dsimp only
+    iterate 3 (refine keeps_put ?_ _ _ (f5 _ (by decide)))
+    exact .refl _ _
+  · have k6 : Keeps (2 ^ 32) (Arm64Driver.put (fid plan 6) (overrunEntry ir plan) (Arm64Driver.put (fid plan 5) (fun b => emitEpEntry (fid plan 14) b .invalidCallTarget)
+        (Arm64Driver.put (fid plan 4) (fun b => emitEpEntry (fid plan 14) b .callDepthExceeded) (Arm64Driver.put (fid plan 3) (fun b => emitEpEntry (fid plan 14) b .accessViolation)
+        (Arm64Driver.put (fid plan 2) (fun b => emitEpEntry (fid plan 14) b .divByZeroOrOverflow) (Arm64Driver.put (fid plan 1) (fun b => emitEpEntry (fid plan 14) b .outOfCompute)
+        (Arm64Driver.put (fid plan 0) (fun b => emitEpEntry (fid plan 14) b .ok) (cur (cold ir plan))))))))) (tEp ir plan) := by
+      unfold tEp epilogues
+      dsimp only
+      iterate 2 (refine keeps_put ?_ _ _ (n _))
+      exact .refl _ _
+    have k456 := fun p => ((keeps_put (X := 2 ^ 32) (.refl _ p) (fid plan 4) (fun b => emitEpEntry (fid plan 14) b .callDepthExceeded) (n 4)).trans
+      (keeps_put (.refl _ _) (fid plan 5) (fun b => emitEpEntry (fid plan 14) b .invalidCallTarget) (n 5))).trans (keeps_put (.refl _ _) (fid plan 6) (overrunEntry ir plan) (n 6))
+    refine F.put (by decide) ((p2 (cur (cold ir plan)) F.tail0 ((k456 _).trans k6)).next (k456 _) (small k6)) (Ends.trans ?_ (F.fromEp (F.free 7 _ (by decide))))
+    refine Keeps.ends ?_
+    unfold tEp epilogues
+    dsimp only
+    iterate 1 (refine keeps_put ?_ _ _ (f7 _ (by decide)))
+    exact .refl _ _
 
 /-- **The overrun entry.** -/
 theorem Fits.overrun : Placed ir plan 6 (overrunEntry ir plan) := by

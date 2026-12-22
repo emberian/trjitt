@@ -81,7 +81,7 @@ structure Live (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra
   at'    : AtWord base (image ir plan) i s
   inv    : ∃ arena o, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s ∧ FramesOk ir plan o st.vm.frames
   caller : Caller env.ctx sp ra fb s.mem
-  size   : st.vm.regs.size = 11
+  size   : 11 ≤ st.vm.regs.size
   cold   : st.coldMidBlock = false
 
 theorem Caller.congr {ctx : BitVec 64} {M M' : Memory} (C : Caller ctx sp ra fb M)
@@ -111,7 +111,7 @@ theorem Live.quiet {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} (h
     (hq : Quiet st s st' t) (hb : Boundary t st' n') (ha : AtWord base (image ir plan) j t) (hz : st'.vm.regs.size = st.vm.regs.size)
     (hc : st'.coldMidBlock = false) : Live ir plan env base sp ra fb st' n' j t := by
   obtain ⟨a, o, I, F⟩ := h.inv
-  exact ⟨hb, ha, ⟨a, o, memInv_quiet hq I, by rw [hq.2.2.1]; exact F⟩, by rw [hq.1.mem_eq_of_pure]; exact h.caller, hz.trans h.size, hc⟩
+  exact ⟨hb, ha, ⟨a, o, memInv_quiet hq I, by rw [hq.2.2.1]; exact F⟩, by rw [hq.1.mem_eq_of_pure]; exact h.caller, Nat.le_trans h.size (Nat.le_of_eq hz.symm), hc⟩
 
 /-- The native stack from the saved return address on is out of reach of a slot's scratch space. -/
 theorem Live.above {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) {x : BitVec 64}
@@ -130,7 +130,7 @@ theorem Live.loaded {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {
     (hc : st'.coldMidBlock = false) : Live ir plan env base sp ra fb st' n' j t := by
   obtain ⟨a, o, I, F⟩ := h.inv
   exact ⟨hb, ha, ⟨a, o, memInv_slowLoaded hd hq I, by rw [hq.2.2.1]; exact F⟩, Caller.congr h.caller (fun x h1 h2 => hq.1.mem x (h.above h1 h2).1 (h.above h1 h2).2),
-    hz.trans h.size, hc⟩
+    Nat.le_trans h.size (Nat.le_of_eq hz.symm), hc⟩
 
 /-- A slow store. -/
 theorem Live.stored {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {arena : NativeArena} {o : Nat → Bool} {L : HostLayout}
@@ -141,7 +141,7 @@ theorem Live.stored {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {
     Live ir plan env base sp ra fb st' n' j t := by
   have hr := I.stackRoom
   exact ⟨hb, ha, ⟨arena, o, memInv_stored hL hq I, by rw [hq.frames]; exact F⟩, Caller.congr h.caller (fun x h1 h2 => hq.kept.above x (by omega) (by omega) (by omega)),
-    hz.trans h.size, hc⟩
+    Nat.le_trans h.size (Nat.le_of_eq hz.symm), hc⟩
 
 /-! ## Traps -/
 

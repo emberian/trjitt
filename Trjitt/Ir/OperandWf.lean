@@ -36,6 +36,11 @@ def alu32OpOk : AluOp → Bool
   | .uhmul | .shmul | .hor64 => false
   | _ => true
 
+/-- The divisions, which trap on a zero divisor. -/
+def aluTraps : AluOp → Bool
+  | .div | .mod | .sdiv | .smod => true
+  | _ => false
+
 /-- A direct jump from `pc` with offset `off` lands on a slot of the program. -/
 @[inline] def jumpOk (numSlots pc : Nat) (off : Int16) : Bool :=
   decide (jumpTargetPc pc off < numSlots)
@@ -70,12 +75,29 @@ def macroOperandOk (kind : MacroKind) (cuTaken cuAlt r0 r1 r2 r3 : UInt8)
   | .winLoadPair64 => winSlotOk r0 && wregOk r1 && wregOk r2 && decide (max ct ca = 2)
   | .winStorePair64 => winSlotOk r0 && rregOk r1 && rregOk r2 && decide (max ct ca = 2)
 
+/-- The constants of one `macroOp`, per kind: shift amounts and field positions the guest instructions can encode, a divisor other
+    than zero, and prices of selecting macros below 16, which is encoded as 0. -/
+def macroArgsOk (kind : MacroKind) (cuTaken cuAlt r2 : UInt8) (arg0 arg1 : UInt32) : Bool :=
+  match kind with
+  | .rot64Imm => decide (1 ≤ arg0.toNat) && decide (arg0.toNat < 64)
+  | .rot32Imm => decide (1 ≤ arg0.toNat) && decide (arg0.toNat < 32)
+  | .sextShift64 => arg0 == 8 || arg0 == 16 || arg0 == 32
+  | .ubfx64 => decide (1 ≤ arg1.toNat) && decide (arg1.toNat < 64) && decide (arg0.toNat + arg1.toNat ≤ 64)
+  | .shiftAdd64 => decide (arg0.toNat < 64)
+  | .csel64 => cuTaken != 0 && cuAlt != 0 && rregOk ((arg0 >>> 16) &&& 0xFF).toUInt8
+  | .boolCset64 => cuTaken != 0 && cuAlt != 0 && rregOk r2
+  | .satSub64 | .uMin64 | .uMax64 | .u128Add | .u128Sub => cuTaken != 0 && cuAlt != 0
+  | .constUdiv64 | .constUdiv32 => arg1 != 0
+  | _ => true
+
 /-- Operand well-formedness of the op at slot `pc` of a `numSlots`-slot program of version `ver`.
 
     * registers written are `r0..r9`, except `add64 r10, imm` where the version has dynamic frames;
     * registers read are `r0..r10`;
     * ALU ops are ones the decoder produces for their class;
     * direct jump targets are slots of the program;
+    * a `nop` costs one unit;
+    * the ALU op of a `fusedCmpBranch` does not trap, and the constants of a macro satisfy `macroArgsOk`;
     * a multi-slot op ends inside the program. -/
 def IrOpView.operandOk (ver : Version) (numSlots pc : Nat) : IrOpView → Bool
   | .empty => true
@@ -98,7 +120,7 @@ def IrOpView.operandOk (ver : Version) (numSlots pc : Nat) : IrOpView → Bool
   | .callSyscall _ => true
   | .callReg r => rregOk r
   | .exit => true
-  | .nop _ => true
+  | .nop c => decide (c.toNat ≤ 1)
   | .frameBump _ => true
   | .fastFrameLoad _ dst _ => wregOk dst
   | .fastFrameStoreReg _ src _ => rregOk src
@@ -108,7 +130,7 @@ def IrOpView.operandOk (ver : Version) (numSlots pc : Nat) : IrOpView → Bool
   | .fastWinStoreReg ws _ base src _ _ => winSlotOk ws && rregOk base && rregOk src
   | .fastWinStoreImm ws _ base _ _ _ => winSlotOk ws && rregOk base
   | .fusedCmpBranch is32 isImm aluOp _ dst src brOff _ _ =>
-    wregOk dst && (isImm || rregOk src) &&
+    !aluTraps aluOp && wregOk dst && (isImm || rregOk src) &&
       (if is32 then alu32OpOk aluOp else (isImm || alu64RegOpOk aluOp)) &&
       jumpOk numSlots (pc + 1) brOff && decide (pc + 2 ≤ numSlots)
   | .macroOp kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 =>
@@ -118,7 +140,7 @@ def IrOpView.operandOk (ver : Version) (numSlots pc : Nat) : IrOpView → Bool
        | .pubkeyEqBranch =>
          decide (((pc : Int) + (macroSpan spanSlots : Int) +
            (Int16.ofUInt16 arg1.toUInt16).toInt).toNat < numSlots)
-       | _ => true)
+       | _ => macroArgsOk kind cuTaken cuAlt r2 arg0 arg1)
 
 /-- Every slot of `ir` is operand-well-formed. -/
 def OperandWf (ir : PackedIrProg) : Prop :=

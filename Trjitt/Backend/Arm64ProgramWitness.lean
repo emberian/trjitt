@@ -37,10 +37,9 @@ theorem compiled_image {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan)
   rw [e]
   rfl
 
-/-- The start states: a zeroed stack of the configured size, and eleven registers. -/
+/-- The start states: a zeroed stack of the configured size. -/
 structure Begins (ir : PackedIrProg) (vm : VmState) : Prop where
   entry : EntryState ir vm
-  regs  : vm.regs.size = 11
   mem   : vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize)
 
 /-- **The image runs as the guest does.** `callState` is a C call of the image. It returns to the C caller with the
@@ -56,7 +55,6 @@ def Runs (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : Re
 theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB : stepperB ir plan = true)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) (hD : ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 32)
     {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
-    (hk : plan.hasSyscalls = true → ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
     (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF := by
   unfold Runs
@@ -69,9 +67,9 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan)
     { cov := hC, serves := registerHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.plain]; exact call_image hs, wf := hw, room := C.room.2
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 176 + 80 * D ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
-      sysWf := hwf, sysRegs := hk }
+      sysWf := hwf }
   exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X (cold_of_check X .refl hB) fuel (m := (callState D img ra vm, .of vm))
-    S.entry S.regs rfl hF C.sp (by rw [← compiled_image hC.plain]; exact call_at hs) C hrun
+    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image hC.plain]; exact call_at hs) C hrun
 
 theorem image_small {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) (h : (fin ir plan).1.bytes.size < 2 ^ 20) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
   rw [compiled_image P]
@@ -98,7 +96,7 @@ theorem served : stepperB ir plan = true := by decide +kernel
 theorem arm64_witness_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
   checked_run covered served (image_small covered.plain output_size) (by decide +kernel) hsys hwf
-    (fun h => absurd h (by decide +kernel)) fuel ra S (fun h => absurd h frameless) hrun
+    fuel ra S (fun h => absurd h frameless) hrun
 
 /-! ## Calls and a syscall -/
 
@@ -117,16 +115,15 @@ theorem served : stepperB ir plan = true := by decide +kernel
 
 /-- **Nested calls, a store, a syscall and `exit`, compiled and run.** -/
 theorem arm64_calls_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
-    (hk : ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
     (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run covered served (image_small covered.plain output_size) (by decide +kernel) hsys hwf (fun _ => hk) fuel ra S (fun h => absurd h frameless) hrun
+  checked_run covered served (image_small covered.plain output_size) (by decide +kernel) hsys hwf fuel ra S (fun h => absurd h frameless) hrun
 
 /-- `arm64_calls_run` with a handler that charges one unit and goes on: no hypothesis is left but the start state
     and the guest's run. -/
 theorem arm64_charged_run (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm)
     (hrun : packedSemantics.runFuel ir chargeOne fuel vm = .halt code vmF) : Runs ir plan chargeOne_admitted.1 ra vm code vmF :=
-  arm64_calls_run chargeOne_admitted.1 chargeOne_admitted.2 (fun h e => by cases e; exact h) fuel ra S hrun
+  arm64_calls_run chargeOne_admitted.1 chargeOne_admitted.2 fuel ra S hrun
 
 end Calls
 

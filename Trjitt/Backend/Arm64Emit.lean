@@ -358,39 +358,12 @@ def emitFusedAndTest (b : CodeBuf) (is32 isImm : Bool) (cond : JmpCond) (dst src
   cases is32 <;> cases isImm <;> cases h : zeroTest cond cmpImm <;>
     simp [emitFusedAndTest, measureFusedAndTest, h] <;> omega
 
-/-- LDP Q accepts a signed seven-bit displacement in units of 16.
-    Larger or unscaled offsets retain the general scalar emission. -/
-private def neonPair (kind : MacroKind) (ds : UInt32) : Bool :=
-  kind == .pubkeyEqBranch && (ds &&& 0xfc0ffc0f) == 0
-
-/-- Reduce the XOR of both halves to a single byte. UMAXV zeroes all
-    higher bits, so the unsigned conversion is exact for every result
-    and FCMP never sees a subnormal or NaN. No integer scratch register. -/
-def emitNeonPubkey (b : CodeBuf) (wa wb ne : UInt8) (ds tgt : UInt32) (near : Bool) : CodeBuf :=
-  let pair (w : UInt8) (d : UInt16) (rt : Nat) :=
-    BitVec.ofNat 32 (0xad400000 + d.toNat / 16 * 32768 + (rt + 1) * 1024 +
-      (winRegOf w).toNat * 32 + rt)
-  let b := b.emitArm64Word (pair wa ds.toUInt16 0)
-  let b := b.emitArm64Word (pair wb (ds >>> 16).toUInt16 2)
-  let b := b.emitArm64Word 0x6e221c00 -- EOR V0.16B,V0.16B,V2.16B
-  let b := b.emitArm64Word 0x6e231c21 -- EOR V1.16B,V1.16B,V3.16B
-  let b := b.emitArm64Word 0x4ea11c00 -- ORR V0.16B,V0.16B,V1.16B
-  let b := b.emitArm64Word 0x6e30a800 -- UMAXV B0,V0.16B
-  let b := b.emitArm64Word 0x7e21d800 -- UCVTF S0,S0
-  let b := b.emitArm64Word 0x1e202008 -- FCMP S0,#0.0
-  emitBcondToTarget b (if ne == 0 then Cond.eq else Cond.ne) tgt near
-
-@[simp] theorem emitNeonPubkey_size (b : CodeBuf) (wa wb ne : UInt8) (ds tgt : UInt32) (near : Bool) :
-    (emitNeonPubkey b wa wb ne ds tgt near).bytes.size =
-      b.bytes.size + 4 * (8 + measureBcondWords near) := by
-  simp [emitNeonPubkey]; omega
-
 /-- Exact closed-form word count for `emitOpToBuf` covering ALL 30 `IrOpView` constructors. -/
 def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
   match op with
   | .empty => 1
   | .nop _ => 0
-  | .alu64Imm aop _ imm => measureAlu64ImmWords env.ver aop imm
+  | .alu64Imm aop dst imm => if dst == 10 && aop == .add then measureFrameBumpWords imm else measureAlu64ImmWords env.ver aop imm
   | .alu64Reg aop dst src => measureAlu64RegWords aop dst src
   | .alu32Imm aop _ imm => measureAlu32ImmWords env.ver aop imm
   | .alu32Reg aop _ _ => measureAlu32RegWords env.ver aop
@@ -464,8 +437,7 @@ def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
       if kind == .pubkeyEqBranch then
         env.isNearBlock (env.pcToBlockId (pubkeyTargetPcOf pc spanSlots arg1))
       else true
-    if neonPair kind arg0 then 8 + measureBcondWords near
-    else measureMacroWords kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 near
+    measureMacroWords kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 near
 
 /-- Single-source ARMv8-A emitter for one `IrOpView` directly into `CodeBuf`. -/
 def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeBuf :=
@@ -473,7 +445,9 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
   | .empty => emitBToTarget b (env.invalidCallOf pc)
   | .nop _ => b
   | .alu64Imm aop dst imm =>
-    emitAlu64ImmToBuf b env.ver aop dst imm (env.divZeroStubOf pc) (env.divOvfStubOf pc)
+    -- `add64 r10, imm` moves the frame of a version with manual frames, and the pinned frame register with it.
+    if dst == 10 && aop == .add then emitFrameBumpToBuf b imm
+    else emitAlu64ImmToBuf b env.ver aop dst imm (env.divZeroStubOf pc) (env.divOvfStubOf pc)
   | .alu64Reg aop dst src =>
     emitAlu64RegToBuf b aop dst src (env.divZeroStubOf pc) (env.divOvfStubOf pc)
   | .alu32Imm aop dst imm =>
@@ -581,14 +555,13 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
       if kind == .pubkeyEqBranch then env.pcToBlockId (pubkeyTargetPcOf pc spanSlots arg1) else 0
     let near :=
       if kind == .pubkeyEqBranch then env.isNearBlock tgt else true
-    if neonPair kind arg0 then emitNeonPubkey b r0 r1 r2 arg0 tgt near
-    else emitMacroToBuf b kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 tgt near
+    emitMacroToBuf b kind cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 tgt near
 
 @[simp] theorem emitOpToBuf_size (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) :
     (emitOpToBuf b env pc op).bytes.size = b.bytes.size + 4 * measureOpWords env pc op := by
   cases op <;> unfold emitOpToBuf measureOpWords <;> dsimp only
   · simp
-  · simp
+  · split <;> simp
   · simp
   · simp
   · simp
@@ -625,7 +598,7 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
       · simp
       · cases is32 <;> cases isImm <;> simp <;> omega
   · rename_i kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1
-    cases h : neonPair kind arg0 <;> cases _hpk : (kind == .pubkeyEqBranch) <;> simp [h]
+    cases (kind == .pubkeyEqBranch) <;> simp
 
 /-! ## 3. Exact Closed-Form Slice & Block Measure + `emitSlice_words_eq_measure` -/
 
@@ -852,6 +825,19 @@ def emitEpEntry (epCommonId : UInt32) (bIn : CodeBuf) (code : ExitCode) : CodeBu
   let b1 := bIn.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 code.toUInt32.toNat) 0#2)
   let b2 := b1.emitArm64Word (encodeStr32 xTmp1 xCtx 24#12)
   emitBToTarget b2 epCommonId
+
+/-- Where a guest stops that has no slot to run: behind the last slot, and at an entry in the second slot of an `lddw` (`empty`), which
+    the verifier admits. Out of compute if the meter is used up, else one unit and the exit code. A program of the second kind enters no
+    block, so both share one label. -/
+def emitStopEntry (b : CodeBuf) (epCommon epOoc : UInt32) (pc : Nat) (empty : Bool) : CodeBuf :=
+  let b1 := (emitMovImm64ToBuf b xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+  let b2 := b1.emitArm64Word (encodeCmpImm64 xCu 0#12)
+  let b3 := emitBcondToTarget b2 Cond.le epOoc true
+  let b4 := b3.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+  if empty then
+    let b5 := (b4.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 faultKindUnsupported.toNat) 0#2)).emitArm64Word (encodeStr32 xTmp1 xCtx 65#12)
+    emitEpEntry epCommon b5 .invalidCallTarget
+  else emitEpEntry epCommon b4 .executionOverrun
 
 /-- Emit shared epilogue save-and-return sequence (`SP := x29 + 160`, store `r0..r10` & `xCu`, pop frames, `RET`). -/
 def emitCommonEpilogueToBuf (b : CodeBuf) : CodeBuf :=
@@ -1990,7 +1976,8 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
     let mut coldRawPool := ColdPool.init nSlots
     -- 1. Prologue at byte offset 0
     let entryTgt :=
-      if plan.entryBlockId.toNat < nBlks then plan.entryBlockId
+      if ir.getSlot ir.entryPc == .empty then epOverrunId
+      else if plan.entryBlockId.toNat < nBlks then plan.entryBlockId
       else pcToBlk plan.entryPc.toNat
     buf := emitPrologueToBuf buf plan.version plan.cfg plan.hasInternalCalls entryTgt
     -- 2. Emit each `<= 640 KiB` island (hot blocks + island-local cold footer!)
@@ -2257,11 +2244,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
     (buf, targetOffs) := buf.recordTarget targetOffs epInvalidCallId
     buf := emitEpEntry epCommonId buf .invalidCallTarget
     (buf, targetOffs) := buf.recordTarget targetOffs epOverrunId
-    buf := (emitMovImm64ToBuf buf xTmp1 (UInt64.ofNat nSlots)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
-    buf := buf.emitArm64Word (encodeCmpImm64 xCu 0#12)
-    buf := emitBcondToTarget buf Cond.le epOocId true
-    buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
-    buf := emitEpEntry epCommonId buf .executionOverrun
+    buf := emitStopEntry buf epCommonId epOocId (if ir.getSlot ir.entryPc == .empty then ir.entryPc else nSlots) (ir.getSlot ir.entryPc == .empty)
     -- `epSyscallAbort`: `ctx->exit_code` already set by syscall callback -> jump straight to `epCommon`
     (buf, targetOffs) := buf.recordTarget targetOffs epSyscallAbortId
     buf := emitBToTarget buf epCommonId

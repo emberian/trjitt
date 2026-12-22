@@ -927,13 +927,19 @@ theorem evalAlu32_trapFree (ver : Version) {aop : AluOp} (h : trapFree aop = tru
 /-- The host half of an ALU op and the guest step that writes the same value are one slot. -/
 theorem slot_of_alu {base : BitVec 64} {img : ByteArray} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {s : ArmState} {dst : Reg} {v : UInt64} {b' : CodeBuf} {n next j : Nat}
-    (hd : dst.toNat < 10) (hsize : st.vm.regs.size = 11) (hrel : Boundary s st (n + 1))
+    (hd : dst.toNat < 10) (hsize : 11 ≤ st.vm.regs.size) (hrel : Boundary s st (n + 1))
     (guest : stepPackedIr ir sys st = .cont (wrote st dst v next))
     (host : AluHost base img dst s b' j v) : SlotStep Quiet base img ir sys st s n next j := by
   obtain ⟨m, t, ⟨⟨k, hrun⟩, hf, hhere⟩, hk, hv⟩ := host
   exact ⟨_, t, k, guest, rfl, rfl, by simp [wrote, PackedIrState.setReg, VmState.setReg], rfl, hrun,
     boundary_wrote (by omega) hsize hrel hf hk hv, hhere.at', quietFrame hf hk.2.2 rfl, rfl, rfl,
     vmState_getReg_setReg_ne _ dst 10 v (fun h => by rw [← h] at hd; exact absurd hd (by decide))⟩
+
+/-- `alu64Imm` other than `add64 r10, imm`, which moves the frame. -/
+theorem alu64Imm_emit {b : CodeBuf} {env : EmitEnv} {pc : Nat} {aop : AluOp} {dst : Reg} {imm : Int32} (h : (dst == 10 && aop == .add) = false) :
+    emitOpToBuf b env pc (.alu64Imm aop dst imm) = emitAlu64ImmToBuf b env.ver aop dst imm (env.divZeroStubOf pc) (env.divOvfStubOf pc) ∧
+      measureOpWords env pc (.alu64Imm aop dst imm) = measureAlu64ImmWords env.ver aop imm := by
+  simp only [emitOpToBuf, measureOpWords, h, Bool.false_eq_true, ↓reduceIte]; exact ⟨trivial, trivial⟩
 
 /-- **Every trap-free ALU slot** of an operand-well-formed program, wherever its words sit in the
     relocated image: 64- and 32-bit register and immediate forms, `lddw`, and byte order. -/
@@ -946,7 +952,10 @@ theorem slotSim_alu (base : BitVec 64) : SlotSim Quiet base aluFrag := by
   have hr := aluSlot_dst hok ha
   cases op <;> simp only [aluSlot, Bool.false_eq_true] at ha <;> dsimp only at hr
   case alu64Imm aop dst imm =>
-    simp only [Bool.and_eq_true] at ha
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at ha
+    obtain ⟨em, mm⟩ := alu64Imm_emit (b := b) (env := env) (pc := st.vm.pc) (imm := imm) ha.2
+    rw [em] at ext
+    rw [mm]
     obtain ⟨v, hv⟩ := evalAlu64_trapFree ir.version ha.1 true (st.vm.getReg dst) (sext32To64 imm)
     exact slot_of_alu hr hsize hrel (guest_alu64Imm hcu hpc hcold hop hv)
       (alu64Imm_host _ _ hr ha.1 (boundaryReg hrel (by omega)) (by rw [hver]; exact hv) here ext)

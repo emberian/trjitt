@@ -1400,19 +1400,68 @@ private theorem signExtend_imm7_lsl3_ofNat (d : Nat) (hal : d % 8 = 0) (hle : d 
   change ((BitVec.signExtend 64 (BitVec.ofInt 7 ((d / 8 : Nat) : Int))) <<< 3) = BitVec.ofNat 64 d
   rw [h]; apply BitVec.eq_of_toNat_eq; simp
 
-/-- **Macro 17 (`pubkeyEqBranch`):** Direct proof on the 4×64-bit `LDP`/`LDR` + `EOR`/`ORR` core of
-    `emitMacroToBuf .pubkeyEqBranch` (`dA` 8-byte aligned `≤ 504`, `dB` 8-byte aligned `< 4096*8`):
+/-- The words that load the first 16 bytes of a key: one `LDP`, or two loads where its offset does not fit. -/
+def measureKeyHead (d : Nat) : Nat :=
+  if d % 8 == 0 && d ≤ 504 then 1 else measureFastWinAccessWords .b8 d + measureFastWinAccessWords .b8 (d + 8)
+
+def emitKeyHead (b : CodeBuf) (win : BitVec 5) (d : Nat) : CodeBuf :=
+  if d % 8 == 0 && d ≤ 504 then b.emitArm64Word (encodeLdp64Signed xTmp1 xTmp2 win (BitVec.ofInt 7 (Int.ofNat (d / 8))))
+  else emitFastWinLoadToBuf (emitFastWinLoadToBuf b win .b8 xTmp1 d) win .b8 xTmp2 (d + 8)
+
+theorem emitKeyHead_size (b : CodeBuf) (win : BitVec 5) (d : Nat) : (emitKeyHead b win d).bytes.size = b.bytes.size + 4 * measureKeyHead d := by
+  unfold emitKeyHead measureKeyHead
+  split <;> simp <;> omega
+
+/-- **The first 16 bytes of a key**, in `xTmp1` and `xTmp2`, at every offset. -/
+theorem emitKeyHead_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : ByteArray) (b : CodeBuf) (wOff : Nat) (w : UInt8) (d : Nat)
+    (hsz : b.bytes.size = 4 * wOff) (hpre : CodeBuf.IsPrefix (emitKeyHead b (winRegOf w) d).bytes finalBuf) :
+    Arm64StepSpec stepi_arm64_ext zones (measureKeyHead d) (regBit xTmp1.toNat ||| regBit xTmp2.toNat) 0
+      (fun s => CodeBuf.LoadedArm64 s base finalBuf ∧ r .PC s = wordAddr base wOff)
+      (fun s s' => CodeBuf.LoadedArm64 s' base finalBuf ∧ r .PC s' = wordAddr base (wOff + measureKeyHead d) ∧
+        r (.GPR xTmp1) s' = read_mem_bytes 8 (r (.GPR (winRegOf w)) s + BitVec.ofNat 64 d) s ∧
+        r (.GPR xTmp2) s' = read_mem_bytes 8 (r (.GPR (winRegOf w)) s + BitVec.ofNat 64 (d + 8)) s) := by
+  unfold emitKeyHead at hpre
+  unfold measureKeyHead
+  cases hc : (d % 8 == 0 && decide (d ≤ 504)) with
+  | true =>
+    simp only [hc, ↓reduceIte] at hpre ⊢
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hc
+    refine ⟨fun s herr ⟨hl, hpc⟩ => ?_⟩
+    obtain ⟨hf, hpc1, h1, h2⟩ := (stepSpec_ldp64Signed zones (wordAddr base wOff) xTmp1 xTmp2 (winRegOf w)
+      (BitVec.ofInt 7 (Int.ofNat (d / 8))) (by decide) (by decide) (by decide)).sound
+      s herr ⟨hpc, fetch_inst_of_emitArm64Word hl hpre hsz, fun hc => absurd hc (winRegOf_ne_31 w)⟩
+    have himm := signExtend_imm7_lsl3_ofNat d hc.1 hc.2
+    have hsplit := read_mem_bytes_16_split (r (.GPR (winRegOf w)) s + BitVec.ofNat 64 d) s
+    have ha : r (.GPR (winRegOf w)) s + BitVec.ofNat 64 d + 8#64 = r (.GPR (winRegOf w)) s + BitVec.ofNat 64 (d + 8) := by
+      rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp
+    exact ⟨hf, loadedArm64_of_program_eq hl hf.prog, by rw [hpc1, wordAddr_succ], by rw [h1, himm, hsplit.1], by rw [h2, himm, hsplit.2, ha]⟩
+  | false =>
+    simp only [hc, Bool.false_eq_true, ↓reduceIte] at hpre ⊢
+    refine ⟨fun s herr ⟨hl, hpc⟩ => ?_⟩
+    have hw : (((regBit xTmp1.toNat) &&& regBit (winRegOf w).toNat) == 0) = true := by unfold winRegOf; split <;> decide
+    have hs1 : (emitFastWinLoadToBuf b (winRegOf w) .b8 xTmp1 d).bytes.size = 4 * (wOff + measureFastWinAccessWords .b8 d) := by simp [hsz]; omega
+    obtain ⟨hf1, hl1, hpc1, h1⟩ := (emitFastWinLoadToBuf_spec zones base finalBuf b wOff (winRegOf w) .b8 xTmp1 d
+      (by decide) (winRegOf_ne_31 w) (winRegOf_ne_tmp1 w).symm hsz ((isPrefix_emitFastWinLoadToBuf _ _ _ _ _).trans hpre)).sound s herr ⟨hl, hpc⟩
+    obtain ⟨hf2, hl2, hpc2, h2⟩ := (emitFastWinLoadToBuf_spec zones base finalBuf _ _ (winRegOf w) .b8 xTmp2 (d + 8)
+      (by decide) (winRegOf_ne_31 w) (winRegOf_ne_tmp2 w).symm hs1 hpre).sound _ hf1.err ⟨hl1, hpc1⟩
+    rw [runSteps_add]
+    have hf1' : Arm64Frame zones (regBit xTmp1.toNat ||| regBit xTmp2.toNat) 0 s _ := hf1.weaken (by decide) (by decide)
+    have hf2' : Arm64Frame zones (regBit xTmp1.toNat ||| regBit xTmp2.toNat) 0 _ _ := hf2.weaken (by decide) (by decide)
+    refine ⟨(hf1'.trans hf2').weaken (by decide) (by decide), hl2, by rw [hpc2, Nat.add_assoc], (hf2.gpr xTmp1 (by decide)).trans (by rw [h1]; simp), ?_⟩
+    rw [h2, hf1.gpr _ hw, read_mem_bytes_eq_of_mem_eq hf1.mem_eq_of_pure]; simp
+
+/-- **Macro 17 (`pubkeyEqBranch`):** the 4×64-bit `LDP`/`LDR` + `EOR`/`ORR` core of
+    `emitMacroToBuf .pubkeyEqBranch`, at every pair of offsets:
     reduces all 32 bytes (`[winA+dA..+31]` vs `[winB+dB..+31]`) into `xTmp1 = 0 ↔ a0=b0 ∧ a1=b1 ∧ a2=b2 ∧ a3=b3`
     via `BitVecBridges.pubkey_eq_iff_xor_or_zero` (leaving `PC` directly at the `CBZ`/`CBNZ` branch)! -/
 theorem emitMacroToBuf_pubkeyEqBranch_body_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : ByteArray)
     (b : CodeBuf) (wOff : Nat) (cuTaken cuAlt r0 r1 r2 r3 : UInt8) (arg0 arg1 pt : UInt32) (pn : Bool)
-    (hdA_al : (arg0 &&& 0xFFFF).toNat % 8 = 0) (hdA_le : (arg0 &&& 0xFFFF).toNat ≤ 504)
     (hsz : b.bytes.size = 4 * wOff)
     (hpre : CodeBuf.IsPrefix (emitMacroToBuf b .pubkeyEqBranch cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 pt pn).bytes finalBuf) :
     let dA := (arg0 &&& 0xFFFF).toNat
     let dB := ((arg0 >>> 16) &&& 0xFFFF).toNat
     let bodyW :=
-      1 + measureFastWinAccessWords .b8 dB + 1 + measureFastWinAccessWords .b8 (dB + 8) + 2 +
+      measureKeyHead dA + measureFastWinAccessWords .b8 dB + 1 + measureFastWinAccessWords .b8 (dB + 8) + 2 +
       measureFastWinAccessWords .b8 (dA + 16) + measureFastWinAccessWords .b8 (dB + 16) + 2 +
       measureFastWinAccessWords .b8 (dA + 24) + measureFastWinAccessWords .b8 (dB + 24) + 2
     Arm64StepSpec stepi_arm64_ext zones bodyW
@@ -1436,12 +1485,9 @@ theorem emitMacroToBuf_pubkeyEqBranch_body_spec (zones : ZoneMap) (base : BitVec
   let winB := winRegOf r1
   let dA := (arg0 &&& 0xFFFF).toNat
   let dB := ((arg0 >>> 16) &&& 0xFFFF).toNat
-  have hcondA : ((arg0 &&& 0xFFFF).toNat % 8 == 0 && decide ((arg0 &&& 0xFFFF).toNat ≤ 504)) = true := by
-    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]; exact ⟨hdA_al, hdA_le⟩
   unfold emitMacroToBuf at hpre
   dsimp only at hpre
-  simp only [hcondA, ↓reduceIte] at hpre
-  let b1 := b.emitArm64Word (encodeLdp64Signed xTmp1 xTmp2 winA (BitVec.ofInt 7 (Int.ofNat (dA / 8))))
+  let b1 := emitKeyHead b winA dA
   let b2 := emitFastWinLoadToBuf b1 winB .b8 xTmp3 dB
   let b3 := b2.emitArm64Word (encodeEorReg64 xTmp1 xTmp1 xTmp3)
   let b4 := emitFastWinLoadToBuf b3 winB .b8 xTmp3 (dB + 8)
@@ -1473,7 +1519,7 @@ theorem emitMacroToBuf_pubkeyEqBranch_body_spec (zones : ZoneMap) (base : BitVec
   have hpre2  : CodeBuf.IsPrefix b2.bytes finalBuf  := (isPrefix_emitArm64Word b2 _).trans hpre3
   have hpre1  : CodeBuf.IsPrefix b1.bytes finalBuf  := (isPrefix_emitFastWinLoadToBuf b1 _ _ _ _).trans hpre2
   -- Word offsets along the 14-stage straight-line pipeline
-  let w1 := wOff + 1
+  let w1 := wOff + measureKeyHead dA
   let w2 := w1 + measureFastWinAccessWords .b8 dB
   let w3 := w2 + 1
   let w4 := w3 + measureFastWinAccessWords .b8 (dB + 8)
@@ -1487,7 +1533,7 @@ theorem emitMacroToBuf_pubkeyEqBranch_body_spec (zones : ZoneMap) (base : BitVec
   let w12 := w11 + measureFastWinAccessWords .b8 (dB + 24)
   let w13 := w12 + 1
   let w14 := w13 + 1
-  have hsz1 : b1.bytes.size = 4 * w1 := by simp [b1, w1, hsz]; omega
+  have hsz1 : b1.bytes.size = 4 * w1 := by rw [emitKeyHead_size, hsz]; dsimp only [w1]; omega
   have hsz2 : b2.bytes.size = 4 * w2 := by simp [b2, w2, hsz1]; omega
   have hsz3 : b3.bytes.size = 4 * w3 := by simp [b3, w3, hsz2]; omega
   have hsz4 : b4.bytes.size = 4 * w4 := by simp [b4, w4, hsz3]; omega
@@ -1500,8 +1546,6 @@ theorem emitMacroToBuf_pubkeyEqBranch_body_spec (zones : ZoneMap) (base : BitVec
   have hsz11 : b11.bytes.size = 4 * w11 := by simp [b11, w11, hsz10]; omega
   have hsz12 : b12.bytes.size = 4 * w12 := by simp [b12, w12, hsz11]; omega
   have hsz13 : b13.bytes.size = 4 * w13 := by simp [b13, w13, hsz12]; omega
-  have himmA : ((BitVec.signExtend 64 (BitVec.ofInt 7 (Int.ofNat (dA / 8)))) <<< 3) = BitVec.ofNat 64 dA :=
-    signExtend_imm7_lsl3_ofNat dA hdA_al hdA_le
   have hmask : ∀ (m : UInt32),
       m = regBit xTmp1.toNat ∨ m = regBit xTmp2.toNat ∨ m = regBit xTmp3.toNat ∨
       m = (regBit xTmp1.toNat ||| regBit xTmp2.toNat) ∨
@@ -1521,22 +1565,10 @@ theorem emitMacroToBuf_pubkeyEqBranch_body_spec (zones : ZoneMap) (base : BitVec
       Arm64Frame zones M 0 sA sB → Arm64Frame zones m 0 sB sC → ((m &&& M) == m) = true →
       Arm64Frame zones M 0 sA sC := fun h1 h2 hm =>
     (h1.trans ((h2.weaken hm (by decide)) : Arm64Frame zones M 0 _ _)).weaken (by decide) (by decide)
-  -- Stage 1: LDP xTmp1, xTmp2, [winA, #dA]
-  have sp1 := (stepSpec_ldp64Signed zones (wordAddr base wOff) xTmp1 xTmp2 winA
-      (BitVec.ofInt 7 (Int.ofNat (dA / 8))) (by decide) (by decide) (by decide)).sound
-    s herr ⟨hpc0, fetch_inst_of_emitArm64Word hl0 hpre1 hsz, fun hc => absurd hc (winRegOf_ne_31 r0)⟩
-  obtain ⟨hf1, hpc1, ht1_1, ht2_1⟩ := sp1
-  have hf1' : Arm64Frame zones M 0 s (runSteps stepi_arm64_ext 1 s) := hf1.weaken (hmask _ (Or.inr (Or.inr (Or.inr (Or.inl rfl))))) (by simp)
-  let s1 := runSteps stepi_arm64_ext 1 s
-  have hl1 : CodeBuf.LoadedArm64 s1 base finalBuf := loadedArm64_of_program_eq hl0 hf1'.prog
-  have hpc1' : r .PC s1 = wordAddr base w1 := by rw [hpc1, wordAddr_succ]
-  have hsplit := read_mem_bytes_16_split (r (.GPR winA) s + BitVec.ofNat 64 dA) s
-  have ha1_addr : r (.GPR winA) s + BitVec.ofNat 64 dA + 8#64 = r (.GPR winA) s + BitVec.ofNat 64 (dA + 8) := by
-    rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp
-  have ht1_1' : r (.GPR xTmp1) s1 = read_mem_bytes 8 (r (.GPR winA) s + BitVec.ofNat 64 dA) s := by
-    rw [ht1_1, himmA, hsplit.1]
-  have ht2_1' : r (.GPR xTmp2) s1 = read_mem_bytes 8 (r (.GPR winA) s + BitVec.ofNat 64 (dA + 8)) s := by
-    rw [ht2_1, himmA, hsplit.2, ha1_addr]
+  -- Stage 1: the first 16 bytes of key A
+  obtain ⟨hf1, hl1, hpc1', ht1_1', ht2_1'⟩ := (emitKeyHead_spec zones base finalBuf b wOff r0 dA hsz hpre1).sound s herr ⟨hl0, hpc0⟩
+  let s1 := runSteps stepi_arm64_ext (measureKeyHead dA) s
+  have hf1' : Arm64Frame zones M 0 s s1 := hf1.weaken (hmask _ (Or.inr (Or.inr (Or.inr (Or.inl rfl))))) (by simp)
   -- Stage 2..14: cleanly chain via `emitFastWinLoadToBuf_spec` (which NEVER clobbers `xTmp1`!)
   obtain ⟨hf2, hl2, hpc2, ht3_2⟩ :=
     (emitFastWinLoadToBuf_spec zones base finalBuf b1 w1 winB .b8 xTmp3 dB
@@ -1675,13 +1707,13 @@ theorem emitMacroToBuf_pubkeyEqBranch_body_spec (zones : ZoneMap) (base : BitVec
         read_mem_bytes_eq_of_mem_eq hacc11.mem_eq_of_pure]; simp
   -- Collapse all 14 `runSteps` stages into a single `runSteps stepi_arm64_ext bodyW s = s14`
   have hs14_eq : runSteps stepi_arm64_ext
-      (1 + measureFastWinAccessWords .b8 dB + 1 + measureFastWinAccessWords .b8 (dB + 8) + 2 +
+      (measureKeyHead dA + measureFastWinAccessWords .b8 dB + 1 + measureFastWinAccessWords .b8 (dB + 8) + 2 +
        measureFastWinAccessWords .b8 (dA + 16) + measureFastWinAccessWords .b8 (dB + 16) + 2 +
        measureFastWinAccessWords .b8 (dA + 24) + measureFastWinAccessWords .b8 (dB + 24) + 2) s = s14 := by
     dsimp only [s14, s13, s12, s11, s10, s9, s8, s7, s6, s5, s4, s3, s2, s1]
     simp only [← runSteps_add]
   have hw14_eq : w14 = wOff +
-      (1 + measureFastWinAccessWords .b8 dB + 1 + measureFastWinAccessWords .b8 (dB + 8) + 2 +
+      (measureKeyHead dA + measureFastWinAccessWords .b8 dB + 1 + measureFastWinAccessWords .b8 (dB + 8) + 2 +
        measureFastWinAccessWords .b8 (dA + 16) + measureFastWinAccessWords .b8 (dB + 16) + 2 +
        measureFastWinAccessWords .b8 (dA + 24) + measureFastWinAccessWords .b8 (dB + 24) + 2) := by
     dsimp only [w14, w13, w12, w11, w10, w9, w8, w7, w6, w5, w4, w3, w2, w1]; omega
@@ -1860,6 +1892,7 @@ theorem adjacent64_layout (load : Bool) (rn : BitVec 5) (r s : Reg) (a b : Int) 
 #trjitt_verify_axioms emitMacroToBuf_u128Sub_spec
 #trjitt_verify_axioms emitMacroToBuf_constUdiv64_spec
 #trjitt_verify_axioms emitMacroToBuf_constUdiv32_spec
+#trjitt_verify_axioms emitKeyHead_spec
 #trjitt_verify_axioms emitMacroToBuf_pubkeyEqBranch_body_spec
 #trjitt_verify_axioms emitMacroToBuf_winLoadPair64_spec
 #trjitt_verify_axioms emitMacroToBuf_winStorePair64_spec

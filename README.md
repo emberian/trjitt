@@ -154,7 +154,7 @@ These theorems are about the bytes the production emitters write, run from the C
   │   - `TRJITT_EXT_REGION_GROWABLE` direct-mapping realloc  │
   │ • ARMv8-A (`Arm64Emit*`, `Arm64WholeSim`):               │
   │   - Closed-form word sizing, `LDP`/`STP` pairs, `CBZ`,   │
-  │     NEON `pubkeyEq`, `W^X` + `dc cvau`/`ic ivau` I-cache │
+  │     64-bit `pubkeyEq`, `W^X` + `dc cvau`/`ic ivau` cache │
   │ • 4-Lane Register-Major SIMD VM (`SimdBatch`: 2.29 Ginsn/s) & `5.31 ns` AVX2/NEON `fast_mem.h` leaf syscalls           │
   └──────────────────────────────────────────────────────────┘
 ```
@@ -320,8 +320,8 @@ Because `scripts/check_no_sins.py` forbids `bv_decide` and `native_decide` (`Lea
 
 1. **No global `VerifiedTarget` instance on either target.** `EndToEnd.lean` still takes one as a parameter. The contract states what compiled code relies on, and [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside it. The verifier and both optimizer pipelines establish the clauses on programs. On x86-64 the optimized blocks `coverB` rejects are what is left.
 2. **x86-64, optimized programs in general:** `coverB` has to accept each one. Mainnet's SPL Token passes under `Quick` and `Full`; no theorem says that everything the optimizers write does.
-3. **ARM64, windows:** guarded window slices and the resolver loop over the account table are not simulated. That is every missing `Full` block but none of the unoptimized program. The NEON public-key compare uses instructions `LNSym` does not have.
-4. **Some loop superblocks, and v1/v2 programs on AArch64** (manual frame bumps), at machine level. On x86-64 plain loops are proved, loops behind window guards and two-block loops are not. On AArch64 none are.
+3. **ARM64, windows:** guarded window slices and the resolver loop over the account table are not simulated. That is every missing `Full` block but none of the unoptimized program.
+4. **Some loop superblocks**, at machine level. On x86-64 plain loops are proved, loops behind window guards and two-block loops are not. On AArch64 none are.
 5. **`Lazy`, `Compact` and the 8-lane JIT, end to end.** Tested against the interpreter and mainnet recordings; no whole-program theorem.
 6. **Trusted, not proved:** the C runtime (`ffi/*.c`, W^X pages, threads, syscall trampolines), the simulation and split-execution engines in `sim/`, the Rust adapters, Mesa and the GPU drivers, and the GLSL in `gpu/`. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
 

@@ -220,7 +220,7 @@ end Host
 
 /-- The boundary after `c` units were charged at once. -/
 theorem boundary_wroteSpan {m : UInt32} {s t : ArmState} {st : PackedIrState} {n next c : Nat} {dst : Reg} {v : UInt64}
-    (hd : dst.toNat < 11) (hsize : st.vm.regs.size = 11) (hrel : Boundary s st (n + c)) (hf : Arm64Frame defaultZoneMap m 0 s t)
+    (hd : dst.toNat < 11) (hsize : 11 ≤ st.vm.regs.size) (hrel : Boundary s st (n + c)) (hf : Arm64Frame defaultZoneMap m 0 s t)
     (hm : Keeps m (· ≠ dst.toNat)) (hval : r (.GPR (gprOf dst)) t = v.toBitVec) : Boundary t (wroteSpan st dst v next c) n := by
   refine ⟨hf.err, ?_, fun k => ?_⟩
   · rw [hf.gpr xCu hm.1, hrel.2.1]
@@ -247,7 +247,7 @@ theorem boundary_wroteSpan {m : UInt32} {s t : ArmState} {st : PackedIrState} {n
 
 /-- A host run that leaves `v` in `dst` and a guest step of `c` units that writes the same value are one slot. -/
 theorem span_of_run {base : BitVec 64} {img : ByteArray} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {s : ArmState} {dst : Reg}
-    {v : UInt64} {n next j c : Nat} (hd : dst.toNat < 10) (hsize : st.vm.regs.size = 11) (hrel : Boundary s st (n + c))
+    {v : UInt64} {n next j c : Nat} (hd : dst.toNat < 10) (hsize : 11 ≤ st.vm.regs.size) (hrel : Boundary s st (n + c))
     (guest : (stepPackedIr ir sys st = .cont (wroteSpan st dst v next c) ∧ c = 1) ∨
       ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) (wroteSpan st dst v next c) short ∧ 1 < c)
     (host : ∃ m k t, StepN arm64HostMachine k s t ∧ Arm64Frame defaultZoneMap m 0 s t ∧ AtWord base img j t ∧ Keeps m (· ≠ dst.toNat) ∧
@@ -258,7 +258,7 @@ theorem span_of_run {base : BitVec 64} {img : ByteArray} {ir : PackedIrProg} {sy
     vmState_getReg_setReg_ne _ dst 10 v (fun h => by rw [← h] at hd; exact absurd hd (by decide))⟩
 
 theorem span_of_alu {base : BitVec 64} {img : ByteArray} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {s : ArmState} {dst : Reg}
-    {v : UInt64} {b' : CodeBuf} {n next j c : Nat} (hd : dst.toNat < 10) (hsize : st.vm.regs.size = 11) (hrel : Boundary s st (n + c))
+    {v : UInt64} {b' : CodeBuf} {n next j c : Nat} (hd : dst.toNat < 10) (hsize : 11 ≤ st.vm.regs.size) (hrel : Boundary s st (n + c))
     (guest : (stepPackedIr ir sys st = .cont (wroteSpan st dst v next c) ∧ c = 1) ∨
       ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) (wroteSpan st dst v next c) short ∧ 1 < c)
     (host : AluHost base img dst s b' j v) : SpanStep Quiet base img ir sys st s c n next j := by
@@ -324,7 +324,7 @@ theorem sext_eq (x : UInt64) {w : Nat} (h1 : 0 < w) (h2 : w < 64) :
 
 /-- **Every macro of the list**, wherever its words sit in the relocated image. -/
 theorem sim_macro (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
-    {st : PackedIrState} {s : ArmState} (hwf : OperandWf ir) (hm : macroSlot (ir.getSlot st.vm.pc) = true) (hsize : st.vm.regs.size = 11)
+    {st : PackedIrState} {s : ArmState} (hwf : OperandWf ir) (hm : macroSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
     (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hfund : (((ir.getSlot st.vm.pc).maxCu : Nat) : Int) ≤ st.vm.cu.toInt) (hrel : Boundary s st (n + (ir.getSlot st.vm.pc).maxCu))
     (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b env st.vm.pc (ir.getSlot st.vm.pc)) cb)

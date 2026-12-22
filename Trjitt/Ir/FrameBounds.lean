@@ -228,7 +228,7 @@ private theorem stepOpView_keeps (prog : PackedIrProg) (sys : SyscallHandler)
   | nop _ => exact Keeps.macroCond (h.congr rfl rfl)
   | fusedCmpBranch _ _ _ _ dst _ _ _ _ =>
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hok
-    have hd := wreg_lt hok.1.1.1.1
+    have hd := wreg_lt hok.1.1.1.1.2
     simp only [stepOpView]
     split; · exact Keeps.halt
     split; · exact Keeps.halt

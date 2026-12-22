@@ -60,10 +60,12 @@ def midSlotB (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : Bool :=
 
 /-- `TextOk`, for a program with indirect calls. -/
 def middleB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
-  !plan.hasCallReg || (decide (plan.callxTable.size = ir.numSlots) && (decide (ir.numSlots < 2 ^ 30) && (List.range ir.numSlots).all (midSlotB ir plan)))
+  !decide (CallxLive ir plan) || (decide (plan.callxTable.size = ir.numSlots) && (decide (ir.numSlots < 2 ^ 30) && (List.range ir.numSlots).all (midSlotB ir plan)))
 
-theorem middleB_sound (h : middleB ir plan = true) (hcr : plan.hasCallReg = true) : TextOk ir plan := by
-  simp only [middleB, hcr, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
+theorem middleB_sound (h : middleB ir plan = true) (hcr : CallxLive ir plan) : TextOk ir plan := by
+  unfold middleB at h
+  rw [decide_eq_true hcr] at h
+  simp only [Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
   obtain ⟨h1, h2, h3⟩ := h
   have h3 := fun pc hpc => Bool.and_eq_true_iff.mp (h3 pc hpc)
   refine ⟨⟨h1, h2, fun pc hpc hl he => ?_, fun pc hpc hl he => ?_⟩, fun pc hpc hc => ?_, fun pc hpc hl he i hi => ?_⟩

@@ -146,7 +146,7 @@ theorem ldx_slot {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {env : HostEnv} {L : HostLayout} {w : MemWidth} {dst src : Reg} {off : Int16} {n H F : Nat}
     (hop : ir.getSlot st.vm.pc = .ldx w dst src off) (hd : dst.toNat < 10) (hs : src.toNat < 11)
     (hg : ir.cfg.enableStackFrameGaps = false)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.ldx w dst src off)) cb)

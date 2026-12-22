@@ -19,7 +19,7 @@ open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Ar
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu64Cases Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu32Cases
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMemAndEndianCases Trjitt.Backend.Arm64ColdStepper.emitArm64RefreshFrameTop
   from Trjitt.Backend.Arm64ColdStepper
-open_private Trjitt.Backend.Arm64Emit.emitColdSlowOpToBuf Trjitt.Backend.Arm64Emit.neonPair from Trjitt.Backend.Arm64Emit
+open_private Trjitt.Backend.Arm64Emit.emitColdSlowOpToBuf from Trjitt.Backend.Arm64Emit
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000
@@ -115,13 +115,13 @@ instance (c : JmpCond) (l r : BitVec 5) (m : Bool) (i : Int32) : Grew a (emitCmp
 instance (c : JmpCond) (l r : BitVec 5) (m : Bool) (i : Int32) : Grew a (emitCmp32FlagsToBuf b c l m r i).1 := by unfold emitCmp32FlagsToBuf; grow
 instance (w : Bool) (c : JmpCond) (d : Reg) (i : Int32) (t : UInt32) (n : Bool) : Grew a (emitImmJcc b w c d i t n) := by unfold emitImmJcc; grow
 instance (w m : Bool) (c : JmpCond) (d r : Reg) (i j : Int32) (t : UInt32) (n : Bool) : Grew a (emitFusedAndTest b w m c d r i j t n) := by unfold emitFusedAndTest; grow
-instance (x y z : UInt8) (d t : UInt32) (n : Bool) : Grew a (emitNeonPubkey b x y z d t n) := by unfold emitNeonPubkey; grow
 instance (k : MacroKind) (x y p q r t : UInt8) (i j u : UInt32) (n : Bool) : Grew a (emitMacroToBuf b k x y p q r t i j u n) := by unfold emitMacroToBuf; grow
 instance (e : EmitEnv) (pc : Nat) (op : IrOpView) : Grew a (emitOpToBuf b e pc op) := by unfold emitOpToBuf; grow
 instance (c t : UInt32) : Grew a (emitBlockHeaderToBuf b c t) := by unfold emitBlockHeaderToBuf; grow
 instance (f : Bool) : Grew a (biasFrame b f) := by unfold biasFrame; grow
 instance (v : Version) (c : AgaveConfig) (f : Bool) (t : UInt32) : Grew a (emitPrologueToBuf b v c f t) := by unfold emitPrologueToBuf; grow
 instance (e : UInt32) (c : ExitCode) : Grew a (emitEpEntry e b c) := by unfold emitEpEntry; grow
+instance (e o : UInt32) (pc : Nat) (z : Bool) : Grew a (emitStopEntry b e o pc z) := by unfold emitStopEntry; grow
 instance : Grew a (emitCommonEpilogueToBuf b) := by unfold emitCommonEpilogueToBuf; grow
 instance (v : Version) (c : AgaveConfig) (w : Bool) : Grew a (emitSlowMemHelperToBuf b v c w) := by unfold emitSlowMemHelperToBuf; grow
 instance (v : Version) (c : AgaveConfig) : Grew a (emitSyscallHelperToBuf b v c) := by unfold emitSyscallHelperToBuf; grow

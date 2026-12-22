@@ -9,9 +9,8 @@ The slots of `Arm64CallRegSim` and `Arm64SyscallSim` and the prologue, with ever
 replaced by `relocOk`: stubs, helpers, the pc table and the cold entry are where their targets resolve
 to.
 
-`relocOk_of_small` says what `relocOk` asks of an image that every branch can span. Two things do not
-follow from the size: `TBZ` reaches 32 KiB, so its sites must have been chosen near, and `relocOk` keeps
-32 words of slack, so the last 128 bytes below 1 MiB are not covered.
+The size of an image alone does not give `relocOk`: `TBZ` reaches 32 KiB, so its sites must have been chosen near (`small_not_relocOk`).
+`Arm64RelocSmall` proves that the driver chooses them so.
 -/
 
 namespace Trjitt.Backend.Arm64Relocation
@@ -49,35 +48,7 @@ theorem relocOk_adr (R : relocOk cb offs = true) (ext : CodeBufExtends (emitFixu
   obtain ⟨⟨⟨_, hb⟩, hal⟩, hlo, hhi⟩ := hf
   refine ⟨relocOk_wf R, hs', by omega, hb, by unfold wordOf; omega, ?_, ?_⟩ <;> unfold wordOf <;> omega
 
-/-! ## What the image size gives -/
-
-/-- What one recorded word needs beyond the image size. -/
-def placedAt (size : Nat) (offs : Array UInt32) (f : Fixup) : Prop :=
-  f.1.toNat % 4 = 0 ∧ f.2.1.toNat < offs.size ∧ offs[f.2.1.toNat]!.toNat % 4 = 0 ∧ offs[f.2.1.toNat]!.toNat ≤ size ∧
-  f.2.2 ≤ 9 ∧ (kindBits f.2.2 = some 13 → reaches offs f = true)
-
-/-- **`relocOk` for an image 128 bytes short of 1 MiB**, from the driver's bookkeeping and the reach of its
-    `TBZ` words. -/
-theorem relocOk_of_small (hs : cb.bytes.size + 128 ≤ 2 ^ 20) (hc : chained cb.bytes.size cb.fixups.toList = true)
-    (hf : ∀ f ∈ cb.fixups.toList, placedAt cb.bytes.size offs f) : relocOk cb offs = true := by
-  have hin := (chained_wf hc).1
-  simp only [relocOk, Bool.and_eq_true, decide_eq_true_eq]
-  refine ⟨⟨by omega, hc⟩, List.all_eq_true.mpr fun f hfm => ?_⟩
-  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hf f hfm
-  have hi := hin f hfm
-  have key : ∀ k : Fin 10, kindBits k.val.toUInt8 = some 25 ∨ kindBits k.val.toUInt8 = some 18 ∨ kindBits k.val.toUInt8 = some 13 ∨
-      kindBits k.val.toUInt8 = none := by decide
-  have hk5 : f.2.2.toNat < 10 := by have : f.2.2.toNat ≤ 9 := h5; omega
-  have hk := key ⟨f.2.2.toNat, hk5⟩
-  rw [show (f.2.2.toNat).toUInt8 = f.2.2 from UInt8.ofNat_toNat ..] at hk
-  rcases hk with hk | hk | hk | hk
-  · simp only [reaches, hk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, slack]
-    exact ⟨⟨⟨h1, h2⟩, h3⟩, by omega, by omega⟩
-  · simp only [reaches, hk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, slack]
-    exact ⟨⟨⟨h1, h2⟩, h3⟩, by omega, by omega⟩
-  · exact h6 hk
-  · simp only [reaches, hk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
-    exact ⟨⟨⟨h1, h2⟩, h3⟩, by omega, by omega⟩
+/-! ## What the image size does not give -/
 
 /-- The size alone is not enough: a short image with one `TBZ` out of its 32 KiB. -/
 theorem small_not_relocOk : ∃ (cb : CodeBuf) (offs : Array UInt32), cb.bytes.size < 2 ^ 20 ∧
@@ -98,7 +69,7 @@ local notation "img" => applyArm64Fixups cb offs
 /-- **The `callSyscall` slot in the relocated image.** -/
 theorem syscall_slot_linked (R : relocOk cb offs = true) (H : HostCallContract ir.version env sys) {hash : UInt32}
     (hop : ir.getSlot st.vm.pc = .callSyscall hash) (hsys : TargetSyscallWf sys)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st 1) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callSyscall hash)) cb) (hat : AtWord base img i s)
     (hh : HasWords base (wordOf offs emv.helperSyscall) s (syscallWords ir.version fixed))
@@ -151,7 +122,7 @@ theorem callReg_slot_linked (R : relocOk cb offs = true) (H : HostCallContract i
     (hop : ir.getSlot st.vm.pc = .callReg reg) (hreg : reg.toNat < 11) (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
     (hmax : ir.cfg.maxCallDepth < 2 ^ 64) (hbump : callStackBumpBytes ir.version ir.cfg < 2 ^ 64) (hslots : ir.numSlots < 2 ^ 62)
     (hlen : measureOpWords emv st.vm.pc (.callReg reg) ≤ slack)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callReg reg)) cb) (hat : AtWord base img i s)
     (hb0 : base ≠ 0#64) (hbfit : base.toNat + 2 ^ 32 ≤ 2 ^ 64)
@@ -225,7 +196,6 @@ theorem prologue_entry_linked (R : relocOk cb offs = true) {ver : Version} {cfg 
 end Slots
 
 #trjitt_verify_axioms relocOk_adr
-#trjitt_verify_axioms relocOk_of_small
 #trjitt_verify_axioms small_not_relocOk
 #trjitt_verify_axioms syscall_slot_linked
 #trjitt_verify_axioms callx_sites

@@ -828,7 +828,7 @@ def Arm64IndexedTableLoaded (ver : Version) (cfg : AgaveConfig) (arena : NativeA
   ∀ tag : Nat, tag ≤ 4 →
     let entry := mkRegionTableEntry ver cfg arena m writable tag
     let full := read_mem_bytes 16 (r (.GPR 29#5) s + BitVec.ofNat 64 (tblOff + tag * 16)) s
-    BitVec.extractLsb' 0 64 full = entry.adjBase ∧
+    (entry.effLen ≠ 0 → BitVec.extractLsb' 0 64 full = entry.adjBase) ∧
     BitVec.extractLsb' 64 64 full = entry.effLen.toBitVec
 
 /-- Preservation of `Arm64IndexedTableLoaded` across any pure (`zoneMod = 0`) `Arm64Frame`
@@ -1288,7 +1288,7 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
         (fun s7 => CodeBuf.LoadedArm64 s7 base finalBuf ∧
           r .PC s7 = wordAddr base (wOff + nDelta + 4 + nBr) ∧
           r (.GPR wReg) s7 = winStart.toBitVec ∧
-          r (.GPR xTmp1) s7 = entry.adjBase ∧
+          (entry.effLen ≠ 0 → r (.GPR xTmp1) s7 = entry.adjBase) ∧
           r (.GPR xTmp3) s7 = entry.effLen.toBitVec) s := by
       refine bindMask wp6 fun s6 hf6 ⟨hl6, hpc6, hw6, ht2_6⟩ => ?_
       have hldpOff : (BitVec.signExtend 64 (BitVec.ofNat 7 (tblOff / 8)) <<< 3) =
@@ -1305,14 +1305,14 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
                    by rw [hpc7, wordAddr_succ]; congr 1; omega,
                    by rw [hf7.gpr wReg (u32_disj_or_intro (regBit_disj_of_ne hwReg_ne_t1.symm)
                             (regBit_disj_of_ne hwReg_ne_t3.symm)), hw6],
-                   ht1_7.trans hread.1, ht3_7.trans hread.2⟩)
+                   fun hl => ht1_7.trans (hread.1 hl), ht3_7.trans hread.2⟩)
         hm_t13 (by decide) (fun _ _ h => h)
     -- Step 5: `SUBS xTmp3, xTmp3, #span`
     have wp8 : Arm64Wp stepi_arm64_ext zones (nDelta + 1 + 1 + 1 + 1 + 1 + nSub) mask 0
         (fun s8 => CodeBuf.LoadedArm64 s8 base finalBuf ∧
           r .PC s8 = wordAddr base (wOff + nDelta + 4 + nBr + nSub) ∧
           r (.GPR wReg) s8 = winStart.toBitVec ∧
-          r (.GPR xTmp1) s8 = entry.adjBase ∧
+          (entry.effLen ≠ 0 → r (.GPR xTmp1) s8 = entry.adjBase) ∧
           r (.GPR xTmp3) s8 = entry.effLen.toBitVec - g.span.toUInt64.toBitVec ∧
           ConditionHolds Cond.cc s8 = decide (entry.effLen.toNat < g.span.toNat)) s := by
       refine bindMask wp7 fun s7 hf7 ⟨hl7, hpc7, hw7, ht1_7, ht3_7⟩ => ?_
@@ -1325,8 +1325,8 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
             rw [hf8.gpr wReg (u32_disj_or_intro
               (u32_disj_or_intro (regBit_disj_of_ne hwReg_ne_t2.symm) (regBit_disj_of_ne hwReg_ne_t3.symm))
               (flagsBit_disj_bv5 hwReg_ne_31)), hw7]
-          have ht1_8 : r (.GPR xTmp1) s8 = entry.adjBase := by
-            rw [hf8.gpr xTmp1 (by decide), ht1_7]
+          have ht1_8 : entry.effLen ≠ 0 → r (.GPR xTmp1) s8 = entry.adjBase := fun hl => by
+            rw [hf8.gpr xTmp1 (by decide), ht1_7 hl]
           rw [ht3_7] at ht3_8 hcc8
           exact ⟨hl8, hpc8, hw8, ht1_8, ht3_8, hcc8⟩)
         hm_sub (by decide) (fun _ _ h => h)
@@ -1334,7 +1334,7 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
         (fun s11 => CodeBuf.LoadedArm64 s11 base finalBuf ∧
           r .PC s11 = wordAddr base (wOff + nDelta + 5 + nBr + nSub) ∧
           r (.GPR wReg) s11 = winStart.toBitVec ∧
-          r (.GPR xTmp1) s11 = entry.adjBase ∧
+          (entry.effLen ≠ 0 → r (.GPR xTmp1) s11 = entry.adjBase) ∧
           ConditionHolds Cond.lt s11 = decide (entry.effLen.toNat < g.span.toNat + off32)) s := by
       refine bindMask wp8 fun s8 hf8 ⟨hl8, hpc8, hw8, ht1_8, ht3_8, _⟩ => ?_
       refine Arm64Wp.weaken
@@ -1345,7 +1345,7 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
             ⟨loadedArm64_of_program_eq hl8 hf11.prog,
              by rw [hpc11, wordAddr_succ]; congr 1; omega,
              by rw [hf11.gpr wReg (flagsBit_disj_bv5 hwReg_ne_31), hw8],
-             by rw [hf11.gpr xTmp1 (by decide), ht1_8],
+             fun hl => by rw [hf11.gpr xTmp1 (by decide), ht1_8 hl],
              by
                rw [hcmp11, ht3_8, hw8]
                exact signedWindowMiss _ _ _ (mkRegionTableEntry_effLen_le ver cfg arena vm.mem g.writable tag)⟩)
@@ -1382,7 +1382,7 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
         exact Arm64Wp.weaken hbr (by simp) (by decide) fun s12 hf12 ⟨hl12, hpc12⟩ =>
           ⟨hl12, by rw [hpc12]; congr 1; omega,
            by rw [hf12.gpr wReg (by simp), hw11],
-           by rw [hf12.gpr xTmp1 (by simp), ht1_11]⟩
+           by rw [hf12.gpr xTmp1 (by simp), ht1_11 fun h0 => by rw [h0] at hspanLe; exact absurd (Nat.lt_of_lt_of_le hspanPos hspanLe) (Nat.lt_irrefl 0)]⟩
       -- Step 7: `ADD wReg, wReg, xTmp1` -> `wReg = winStart + adj_base = host_ptr + off32`!
       refine finish (by simp) (bindMask (k₂ := 1) wp12 fun s12 hf12 ⟨hl12, hpc12, hw12, ht1_12⟩ => ?_)
       refine Arm64Wp.weaken

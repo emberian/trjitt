@@ -258,13 +258,13 @@ theorem rel_run {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret
     (sys : SyscallHandler) {pc i pcEnd iEnd len : Nat}
     (lay : Laid frag ir env cb pc i pcEnd iEnd len)
     (n : Nat) (st : PackedIrState) (s : ArmState)
-    (hpc : st.vm.pc = pc) (hsize : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false)
+    (hpc : st.vm.pc = pc) (hsize : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = false)
     (hfund : ((n + len : Nat) : Int) ≤ st.vm.cu.toInt)
     (hrel : Arm64Rel arena fixed calls fb ret s st (n + len))
     (hat : AtWord base (applyArm64Fixups cb offs) i s) :
     ∃ (st' : PackedIrState) (t : ArmState) (k : Nat),
       ContPath ir sys (fun q => frag ir env q (ir.getSlot q)) len st st' ∧
-      st'.vm.pc = pcEnd ∧ st'.vm.regs.size = 11 ∧ st'.coldMidBlock = false ∧
+      st'.vm.pc = pcEnd ∧ 11 ≤ st'.vm.regs.size ∧ st'.coldMidBlock = false ∧
       st'.vm.cu.toInt = st.vm.cu.toInt - len ∧
       StepN arm64HostMachine k s t ∧ Arm64Rel arena fixed calls fb ret t st' n ∧
       AtWord base (applyArm64Fixups cb offs) iEnd t := by
@@ -285,13 +285,13 @@ theorem rel_block_small {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 
       cb offs tgt (i + 1) j 18)
     (ext : CodeBufExtends (emitBlockHeaderToBuf b cost tgt) cb)
     (lay : Laid frag ir env cb st.vm.pc (i + 2) pcEnd iEnd len)
-    (hsize : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = false)
     (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt)
     (hrel : Arm64Rel arena fixed calls fb ret s st 0)
     (hat : AtWord base (applyArm64Fixups cb offs) i s) :
     ∃ (st' : PackedIrState) (t : ArmState) (k : Nat),
       ContPath ir sys (fun q => frag ir env q (ir.getSlot q)) len st st' ∧
-      st'.vm.pc = pcEnd ∧ st'.vm.regs.size = 11 ∧ st'.coldMidBlock = false ∧
+      st'.vm.pc = pcEnd ∧ 11 ≤ st'.vm.regs.size ∧ st'.coldMidBlock = false ∧
       st'.vm.cu.toInt = st.vm.cu.toInt - len ∧
       StepN arm64HostMachine k s t ∧ Arm64Rel arena fixed calls fb ret t st' n ∧
       AtWord base (applyArm64Fixups cb offs) iEnd t := by
@@ -313,10 +313,10 @@ theorem trace_run {I : PackedIrState → ArmState → Prop}
     (hmid : ∀ q, frag ir env q (ir.getSlot q) → machPlanEndsUnit ir plan q = false)
     {pc i pcEnd iEnd len : Nat} (lay : Laid frag ir env cb pc i pcEnd iEnd len) :
     ∀ (n : Nat) (st : PackedIrState) (s : ArmState),
-      st.vm.pc = pc → st.vm.regs.size = 11 → st.coldMidBlock = false →
+      st.vm.pc = pc → 11 ≤ st.vm.regs.size → st.coldMidBlock = false →
       ((n + len : Nat) : Int) ≤ st.vm.cu.toInt →
       Boundary s st (n + len) → AtWord base (applyArm64Fixups cb offs) i s → I st s →
-      (∀ (st' : PackedIrState) (t : ArmState), st'.vm.pc = pcEnd → st'.vm.regs.size = 11 →
+      (∀ (st' : PackedIrState) (t : ArmState), st'.vm.pc = pcEnd → 11 ≤ st'.vm.regs.size →
         st'.coldMidBlock = false → st'.vm.cu.toInt = st.vm.cu.toInt - len →
         Boundary t st' n → AtWord base (applyArm64Fixups cb offs) iEnd t → I st' t →
         Arm64CfgTrace ir plan sys entry halt n st' t) →
@@ -334,7 +334,7 @@ theorem trace_run {I : PackedIrState → ArmState → Prop}
     have hcuInt : st1.vm.cu.toInt = st.vm.cu.toInt - 1 := by
       rw [hcu1]; exact cu_pred_toInt (by omega)
     exact .step_cont hrel (hmid _ hfrag) hstep hrun1
-      (ih n st1 t1 hpc1 (hsize1.trans hsize) hcold1 (by omega) hrel1 hat1 heff
+      (ih n st1 t1 hpc1 (Nat.le_trans hsize (Nat.le_of_eq hsize1.symm)) hcold1 (by omega) hrel1 hat1 heff
         (fun st' t h1 h2 h3 h4 h5 h6 h7 => kont st' t h1 h2 h3 (by omega) h5 h6 h7))
 
 /-- **A terminator as the end of a trace.** A step that ends its emission unit and consumes
@@ -374,11 +374,11 @@ theorem trace_block_small {I : PackedIrState → ArmState → Prop}
     (ext : CodeBufExtends (emitBlockHeaderToBuf b cost tgt) cb)
     (hmid : ∀ q, frag ir env q (ir.getSlot q) → machPlanEndsUnit ir plan q = false)
     (lay : Laid frag ir env cb st.vm.pc (i + 2) pcEnd iEnd len)
-    (hsize : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = false)
     (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt)
     (hrel : Boundary s st 0) (hat : AtWord base (applyArm64Fixups cb offs) i s) (hI : I st s)
     (hterm : ∀ (st1 : PackedIrState) (t1 : ArmState), st1.vm.pc = pcEnd →
-      st1.vm.regs.size = 11 → st1.coldMidBlock = false → (c : Int) ≤ st1.vm.cu.toInt →
+      11 ≤ st1.vm.regs.size → st1.coldMidBlock = false → (c : Int) ≤ st1.vm.cu.toInt →
       Boundary t1 st1 c → AtWord base (applyArm64Fixups cb offs) iEnd t1 → I st1 t1 →
       Arm64CfgTrace ir plan sys entry halt c st1 t1) :
     ∃ k t, StepN arm64HostMachine k s t ∧

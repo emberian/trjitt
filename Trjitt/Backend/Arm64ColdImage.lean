@@ -79,14 +79,14 @@ abbrev entOf (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : BitVec 32 := (ta
 /-- Where the targets land. -/
 abbrev Tf (ir : PackedIrProg) (plan : MachPlan) : UInt32 → Nat := wordOf (fin ir plan).2
 
-theorem Setting.mid (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) : MidAt base (image ir plan) (Tf ir plan) (coreN ir plan) (drvPar ir plan) (theMc ir plan) :=
-  midAt_of (mid_some hcr) (Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr) base).1
+theorem Setting.mid (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) : MidAt base (image ir plan) (Tf ir plan) (coreN ir plan) (drvPar ir plan) (theMc ir plan) :=
+  midAt_of (mid_some hcr.1) (Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr.1) base).1
 
 /-- **The lookup of a slot.** -/
-theorem Setting.look (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) :
+theorem Setting.look (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) :
     Look env base (image ir plan) (Tf ir plan) (theMc ir plan).helperResolvePc (theMc ir plan).numSlots (entOf ir plan) (fidWord ir plan 27) := by
-  obtain ⟨-, -, -, br, off, w, z, x, hoff⟩ := X.cov.fits.callx X.cov.reloc hcr
-  have P := X.cov.fits.pcTable X.cov.reloc hcr X.img X.wf
+  obtain ⟨-, -, -, br, off, w, z, x, hoff⟩ := X.cov.fits.callx X.cov.reloc hcr.1
+  have P := X.cov.fits.pcTable X.cov.reloc hcr.1 X.img X.wf
   exact ⟨fid plan 13, fid plan 27, off, _, hoff, rfl, placed_plain X.cov.reloc X.cov.fits.ids rfl w z (by rw [← resolve_code]; exact x), fun M hM => P.at X.wf hM⟩
 
 /-- The stepper pushes the frame compiled code pushes. -/
@@ -94,14 +94,14 @@ theorem push_words (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) : codeOf (c
   (callPush_code ver cfg b).symm.trans rfl
 
 /-- **The frame the call sequence pushes.** -/
-theorem Setting.push (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) {s : ArmState} (he : r .ERR s = .None)
+theorem Setting.push (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) {s : ArmState} (he : r .ERR s = .None)
     (hat : AtWord base (image ir plan) (Tf ir plan (lid (coreN ir plan) 18) + 3) s) (hsp : CheckSPAlignment s) (room : 64 ≤ (r (.GPR 31#5) s).toNat) :
     ∃ k t, StepN arm64HostMachine k s t ∧ AtWord base (image ir plan) (Tf ir plan (lid (coreN ir plan) 18) + 3 + len (callPushL plan.version plan.cfg)) t ∧
       Entered (callStackBumpBytes plan.version plan.cfg) s t := by
-  obtain ⟨C, -, -, b, o, hw, hz, ext⟩ := Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr) base
+  obtain ⟨C, -, -, b, o, hw, hz, ext⟩ := Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr.1) base
   have code := X.cov.fits.code
   generalize hn : coreN ir plan = n at *
-  have hP : (drvPar ir plan).mid = some (theMc ir plan) := mid_some hcr
+  have hP : (drvPar ir plan).mid = some (theMc ir plan) := mid_some hcr.1
   generalize hp : drvPar ir plan = P at *
   generalize hm : theMc ir plan = mc at *
   have hv : mc.ver = plan.version := by rw [← hm]
@@ -155,8 +155,8 @@ def midEntryL (core : UInt32) : List L := ws [movR 13#5 16#5, movR 14#5 17#5, mo
 
 theorem midEntry_code (b : CodeBuf) (core : UInt32) : emitArm64ColdMidEntry b core = codeOf (midEntryL core) b := rfl
 
-theorem Setting.midEntry (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) : LAt base (image ir plan) (Tf ir plan) (fin ir plan).2.size (fidWord ir plan 27) (midEntryL (fid plan 25)) := by
-  obtain ⟨-, -, ⟨be, w, z, x⟩, -⟩ := X.cov.fits.callx X.cov.reloc hcr
+theorem Setting.midEntry (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) : LAt base (image ir plan) (Tf ir plan) (fin ir plan).2.size (fidWord ir plan 27) (midEntryL (fid plan 25)) := by
+  obtain ⟨-, -, ⟨be, w, z, x⟩, -⟩ := X.cov.fits.callx X.cov.reloc hcr.1
   exact placed_plain X.cov.reloc X.cov.fits.ids rfl w z (by rw [← midEntry_code]; exact x)
 
 /-! ## The text -/
@@ -183,14 +183,14 @@ theorem cold_tag {i : UInt32} (h : i.toNat < 2 ^ 29) : (0x80000000 ||| i : UInt3
   omega
 
 /-- **The word of a slot in the middle of a block**, through the table. -/
-theorem Setting.word (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) (TT : TableText ir plan) {pc : Nat} (hpc : pc < ir.numSlots) (hl : ir.isLeader pc = false) :
+theorem Setting.word (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) {pc : Nat} (hpc : pc < ir.numSlots) (hl : ir.isLeader pc = false) :
     (entOf ir plan pc).msb = true ∧ TokAt (image ir plan) (4 * fidWord ir plan 26 + 8 * (entOf ir plan pc &&& 0x7FFFFFFF#32).toNat) (textTok ir pc) := by
   have F := X.cov.fits
   have code := F.code
-  obtain ⟨-, sw, -, -⟩ := Fits.stepper F X.cov.reloc (stepper_of hcr) base
+  obtain ⟨-, sw, -, -⟩ := Fits.stepper F X.cov.reloc (stepper_of hcr.1) base
   have hsz : (image ir plan).size < 2 ^ 32 := by rw [show (image ir plan).size = (fin ir plan).1.bytes.size from applyArm64Fixups_size _ _]; exact code
   have hw : (thePool ir plan).words.size < 2 ^ 32 := by have := sw.1; omega
-  have em : midPool ir plan (cold ir plan).pool = (cold ir plan).pool.addMidEntries ir plan.callxTable := by unfold midPool; exact ite_eq_left hcr
+  have em : midPool ir plan (cold ir plan).pool = (cold ir plan).pool.addMidEntries ir plan.callxTable := by unfold midPool; exact ite_eq_left hcr.1
   have hle := (midPool_le ir plan).words.1
   have D : Dict (cold ir plan).pool := F.coldGood.dict (by omega)
   have hw' : ((cold ir plan).pool.addMidEntries ir plan.callxTable).1.words.size < 2 ^ 32 := by rw [← em]; exact hw
@@ -224,7 +224,7 @@ theorem Setting.word (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = tr
     | error e => exact fin' (tok := emptyWord) ev (hO.lt pc hlt) (hO.none pc hlt hm (fun i h => by unfold decodesTo at h; rw [hd] at h; cases h)) (by unfold textTok; rw [he, hd]; rfl)
 
 /-- **The code of the block that starts at a slot**, through the table. -/
-theorem Setting.leader (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) {pc : Nat} (hpc : pc < ir.numSlots) (hl : ir.isLeader pc = true) :
+theorem Setting.leader (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) {pc : Nat} (hpc : pc < ir.numSlots) (hl : ir.isLeader pc = true) :
     ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = pc ∧ (entOf ir plan pc).toNat = 4 * blockWord ir plan i ∧ (entOf ir plan pc).msb = false := by
   have T := X.cov.table hcr
   obtain ⟨hts, bid, hbid, hbl, hst⟩ := T.leader pc hpc hl

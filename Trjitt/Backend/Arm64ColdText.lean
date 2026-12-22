@@ -76,7 +76,7 @@ theorem Setting.leave (X : Setting ir plan H base fb) {code : ExitCode} {vm : Vm
   (Setting.leave_ends X hp C g h).mono fun _ h => h.1
 
 /-- **`exit` in the outermost activation, run by the stepper**: back in the C caller with the guest's memory as it was. -/
-theorem Setting.text_exit (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) {vm : VmState} {sps lr dep : BitVec 64} {E : Memory} {HL : HostLayout} {m : GuestMem} {md rf rd : BitVec 64}
+theorem Setting.text_exit (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) {vm : VmState} {sps lr dep : BitVec 64} {E : Memory} {HL : HostLayout} {m : GuestMem} {md rf rd : BitVec 64}
     (C : Caller env.ctx sp ra fb E) (g : Ground env sps fb) {t : ArmState}
     (h : Cold ir.version env sps fb lr dep E base (image ir plan) HL m (regOf vm) vm.pc md rf vm.cu.toBitVec rd (Tf ir plan (lid (coreN ir plan) 20)) t) :
     Go t (fun u => Observed env.ctx sp ra .ok vm u ∧ Arm64FaultPath.EndKept env.ctx t.mem u) := by
@@ -148,40 +148,40 @@ structure InText (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp 
   at'    : ∃ HL sps lr dep E rf rd q, Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E ∧
     AtWordLabel ir.version env sps fb lr dep E base (image ir plan) HL st.vm.mem (regOf st.vm) st.vm.pc 2#64 rf st.vm.cu.toBitVec rd q (Tf ir plan (lid (coreN ir plan) 25)) s ∧
     TokAt (image ir plan) q (textTok ir st.vm.pc)
-  callx  : plan.hasCallReg = true
-  size   : st.vm.regs.size = 11
+  callx  : CallxLive ir plan
+  size   : 11 ≤ st.vm.regs.size
   inside : st.vm.pc < ir.numSlots
   middle : ir.isLeader st.vm.pc = false ∧ st.coldMidBlock = true
 
-theorem calls_of (C : Covered ir plan) (hcr : plan.hasCallReg = true) : plan.hasInternalCalls = true := by
+theorem calls_of (C : Covered ir plan) (hcr : CallxLive ir plan) : plan.hasInternalCalls = true := by
   obtain ⟨cfgS, F, rfl⟩ := C.plan_eq
-  obtain ⟨pc, hpc, r, h⟩ := F.callReg_iff.mp hcr
+  obtain ⟨pc, hpc, r, h⟩ := F.callReg_iff.mp hcr.1
   exact F.internalCalls_iff.mpr ⟨pc, hpc, .inr ⟨r, h⟩⟩
 
 section
 variable {HL : HostLayout} {sps lr dep : BitVec 64} {E : Memory} {rf rd : BitVec 64}
 
 /-- The pieces of the stepper in the image. -/
-theorem Setting.parts (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) :
+theorem Setting.parts (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) :
     LAt base (image ir plan) (Tf ir plan) (coreN ir plan) (fidWord ir plan 25) (startL (lid (coreN ir plan)) (drvPar ir plan)) ∧
     Tf ir plan (lid (coreN ir plan) 0) = fidWord ir plan 25 + len (startL (lid (coreN ir plan)) (drvPar ir plan)) ∧
     CoreAt base (image ir plan) (Tf ir plan) (coreN ir plan) (drvPar ir plan) ∧ HaltAt base (image ir plan) (Tf ir plan) (coreN ir plan) (drvPar ir plan) := by
-  obtain ⟨a, b, c, d, -⟩ := core_parts (Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr) base).1
+  obtain ⟨a, b, c, d, -⟩ := core_parts (Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr.1) base).1
   exact ⟨a, b, c, d⟩
 
 /-- At a block's label with the invariant in place. -/
-theorem atBlock_of (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) {st : PackedIrState} {u : ArmState} (hpc : st.vm.pc < ir.numSlots) (hl : ir.isLeader st.vm.pc = true) {j : Nat}
+theorem atBlock_of (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) {st : PackedIrState} {u : ArmState} (hpc : st.vm.pc < ir.numSlots) (hl : ir.isLeader st.vm.pc = true) {j : Nat}
     (he : (entOf ir plan st.vm.pc).toNat = 4 * j) (hat : AtWord base (image ir plan) j u) (hb : Boundary u st 0) {arena : NativeArena} {o : Nat → Bool}
     (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st u) (F : FramesOk ir plan o st.vm.frames)
-    (C : Caller env.ctx sp ra fb u.mem) (hz : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false) : ∃ i, AtBlock ir plan env base sp ra fb i st u := by
+    (C : Caller env.ctx sp ra fb u.mem) (hz : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = false) : ∃ i, AtBlock ir plan env base sp ra fb i st u := by
   obtain ⟨i, hi, hst, hw, -⟩ := Setting.leader X hcr hpc hl
   have ej : j = blockWord ir plan i := by omega
   subst ej
   exact ⟨i, hi, hst.symm, hb, hat, ⟨arena, o, I, F⟩, C, hz, hcold⟩
 
 /-- **Where a jump of the stepper leaves the host.** -/
-theorem jumped_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : plan.hasCallReg = true) (TT : TableText ir plan) {st : PackedIrState} (Rt : Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E)
-    (hz : st.vm.regs.size = 11) (hcold : st.coldMidBlock = !ir.isLeader st.vm.pc) (hle : st.vm.pc ≤ ir.numSlots) {u : ArmState} (g : HostSide)
+theorem jumped_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) {st : PackedIrState} (Rt : Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E)
+    (hz : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = !ir.isLeader st.vm.pc) (hle : st.vm.pc ≤ ir.numSlots) {u : ArmState} (g : HostSide)
     (h : Jumped ir.version env sps fb lr dep E base (image ir plan) (Tf ir plan) (coreN ir plan) (drvPar ir plan) (theMc ir plan) (entOf ir plan) HL st.vm.mem (regOf st.vm) st.vm.pc rf st.vm.cu rd u) :
     Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st (u, g) := by
   have g0 := Rt.ground X
@@ -218,8 +218,8 @@ theorem jumped_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env s
     rw [on.gpr, show Sy.G _ 31#5 = _ from L.sp, g0.lines.sp16]; omega
 
 /-- **From the jump label on.** -/
-theorem go_on (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : plan.hasCallReg = true) (TT : TableText ir plan) {st : PackedIrState} (Rt : Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E)
-    (hz : st.vm.regs.size = 11) (hcold : st.coldMidBlock = !ir.isLeader st.vm.pc) (hle : st.vm.pc ≤ ir.numSlots) {s : ArmState} (g : HostSide)
+theorem go_on (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) {st : PackedIrState} (Rt : Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E)
+    (hz : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = !ir.isLeader st.vm.pc) (hle : st.vm.pc ≤ ir.numSlots) {s : ArmState} (g : HostSide)
     (h : Cold ir.version env sps fb lr dep E base (image ir plan) HL st.vm.mem (regOf st.vm) st.vm.pc 2#64 rf st.vm.cu.toBitVec rd (Tf ir plan (lid (coreN ir plan) 15)) s) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st (t, g) := by
   have hs := TT.small
@@ -232,7 +232,7 @@ theorem go_on (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base 
 /-! ## The way in -/
 
 /-- **From the landing of an indirect call to the slot's word.** -/
-theorem landed_text (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) (TT : TableText ir plan) {st : PackedIrState} {s : ArmState} (h : Landed ir plan env base sp ra fb st s) (g : HostSide) :
+theorem landed_text (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) {st : PackedIrState} {s : ArmState} (h : Landed ir plan env base sp ra fb st s) (g : HostSide) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ InText ir plan env base sp ra fb st t := by
   obtain ⟨arena, o, I, F⟩ := h.inv
   obtain ⟨em, tok⟩ := Setting.word X hcr TT h.inside h.middle.1
@@ -244,7 +244,7 @@ theorem landed_text (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = tru
   obtain ⟨c1, c2⟩ := lat_append.mp (Setting.midEntry X hcr)
   obtain ⟨start, e0, -, -⟩ := Setting.parts X hcr
   have hsz := X.cov.fits.code
-  obtain ⟨-, sw, -, -⟩ := Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr) base
+  obtain ⟨-, sw, -, -⟩ := Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr.1) base
   have hw : (thePool ir plan).words.size < 2 ^ 32 := by
     have := sw.1; rw [show (image ir plan).size = (fin ir plan).1.bytes.size from applyArm64Fixups_size _ _] at this; omega
   have go : Go s (fun t => InText ir plan env base sp ra fb st t) := by

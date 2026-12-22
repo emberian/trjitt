@@ -111,7 +111,7 @@ theorem endsMem (hsys : SyscallsNotOk sys) : Ends (ObservedMem env sp ra) ir pla
 /-- **Whole runs, with the final memory.** -/
 theorem covered_run_mem {H : HostCallContract ir.version env sys} (X : Setting ir plan H base fb) (hsys : SyscallsNotOk sys)
     (hcold : ColdTo (ObservedMem env sp ra) ir plan H base sp ra fb W) (fuel : Nat) {vm vmF : VmState}
-    {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
+    {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
     (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ ObservedMem env sp ra code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=

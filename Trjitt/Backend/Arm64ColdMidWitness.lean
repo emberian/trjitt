@@ -22,7 +22,7 @@ theorem planned : planB ir plan = true := by decide +kernel
 theorem served : stepperB ir plan = true := by decide +kernel
 
 /-- **What indirect calls ask of a program's text** holds of a planned one. -/
-theorem textOk : TextOk ir plan := middleB_sound (Bool.and_eq_true_iff.mp served).2 X64ColdMidWitness.shape.2.1
+theorem textOk : TextOk ir plan := middleB_sound (Bool.and_eq_true_iff.mp served).2 ⟨X64ColdMidWitness.shape.2.1, by decide +kernel⟩
 
 /-- The same slots without the leader at slot 1. -/
 def ir' : PackedIrProg := { ir with leaders := ⟨7, ByteArray.mk #[0x15]⟩ }

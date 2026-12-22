@@ -309,7 +309,7 @@ local notation "img" => applyArm64Fixups cb offs
 /-- **The callee's first state**, from the caller's invariant, the pushed frame and a branch that left the
     return address in `x30`. -/
 theorem called_inv {u t : ArmState} {tgt : Nat} {cold : Bool} (I : MemInv ver arena env fixed true fb ret st s)
-    (hver : ver = ir.version) (hrel : Boundary s st (n + 1)) (hsize : st.vm.regs.size = 11)
+    (hver : ver = ir.version) (hrel : Boundary s st (n + 1)) (hsize : 11 ≤ st.vm.regs.size)
     (ho : ret.out st.vm.frames.size = false) (room : env.stack.base.toNat + 176 + ret.off (st.vm.frames.size + 1) ≤ fb.toNat)
     (E : Entered (callStackBumpBytes ir.version ir.cfg) s u) (herr : r .ERR t = .None) (hmem : t.mem = u.mem)
     (hreg : ∀ rn, rn ≠ 30#5 → r (.GPR rn) t = r (.GPR rn) u) (hlink : r (.GPR 30#5) t = ret.site (st.vm.pc + 1)) :
@@ -357,7 +357,7 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (hvalid : (decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) = false)
     (hinv : emv.isInvalidCallImm tgt = false) (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
     (hmax : ir.cfg.maxCallDepth < 2 ^ 64) (hbump : callStackBumpBytes ir.version ir.cfg < 2 ^ 64)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callImm tgt)) cb)
     (hat : AtWord base img i s) {jd jt : Nat}
@@ -582,7 +582,7 @@ theorem guest_exit (hop : ir.getSlot st.vm.pc = .exit) (hcu : ¬ st.vm.cu ≤ 0)
   simp only [stepOpView, Bool.false_and]
   rfl
 
-theorem regs_set {vm : VmState} (h : vm.regs.size = 11) (a b c d e : UInt64) :
+theorem regs_set {vm : VmState} (h : 11 ≤ vm.regs.size) (a b c d e : UInt64) :
     let v := ((((vm.setReg 6 a).setReg 7 b).setReg 8 c).setReg 9 d).setReg 10 e
     v.getReg 6 = a ∧ v.getReg 7 = b ∧ v.getReg 8 = c ∧ v.getReg 9 = d ∧ v.getReg 10 = e ∧
       ∀ k : Fin 11, k.val < 6 → v.getReg k.val.toUInt8 = vm.getReg k.val.toUInt8 := by
@@ -592,19 +592,19 @@ theorem regs_set {vm : VmState} (h : vm.regs.size = 11) (a b c d e : UInt64) :
   have ne := fun (vm : VmState) (r r' : Reg) (x : UInt64) (h : r' ≠ r) => vmState_getReg_setReg_ne vm r r' x h
   refine ⟨?_, ?_, ?_, ?_, ?_, fun k hk => ?_⟩
   · exact (ne _ 10 6 _ (by decide)).trans ((ne _ 9 6 _ (by decide)).trans ((ne _ 8 6 _ (by decide)).trans
-      ((ne _ 7 6 _ (by decide)).trans (vmState_getReg_setReg_self _ 6 _ (by rw [h]; decide)))))
+      ((ne _ 7 6 _ (by decide)).trans (vmState_getReg_setReg_self _ 6 _ (by show 6 < _; omega)))))
   · exact (ne _ 10 7 _ (by decide)).trans ((ne _ 9 7 _ (by decide)).trans ((ne _ 8 7 _ (by decide)).trans
-      (vmState_getReg_setReg_self _ 7 _ (by rw [sz, h]; decide))))
+      (vmState_getReg_setReg_self _ 7 _ (by rw [sz]; show 7 < _; omega))))
   · exact (ne _ 10 8 _ (by decide)).trans ((ne _ 9 8 _ (by decide)).trans
-      (vmState_getReg_setReg_self _ 8 _ (by rw [sz, sz, h]; decide)))
-  · exact (ne _ 10 9 _ (by decide)).trans (vmState_getReg_setReg_self _ 9 _ (by rw [sz, sz, sz, h]; decide))
-  · exact vmState_getReg_setReg_self _ 10 _ (by rw [sz, sz, sz, sz, h]; decide)
+      (vmState_getReg_setReg_self _ 8 _ (by rw [sz, sz]; show 8 < _; omega)))
+  · exact (ne _ 10 9 _ (by decide)).trans (vmState_getReg_setReg_self _ 9 _ (by rw [sz, sz, sz]; show 9 < _; omega))
+  · exact vmState_getReg_setReg_self _ 10 _ (by rw [sz, sz, sz, sz]; show 10 < _; omega)
   · have key : ∀ k : Fin 11, k.val < 6 → k.val.toUInt8 ≠ 10 ∧ k.val.toUInt8 ≠ 9 ∧ k.val.toUInt8 ≠ 8 ∧ k.val.toUInt8 ≠ 7 ∧
         k.val.toUInt8 ≠ 6 := by decide
     obtain ⟨a1, a2, a3, a4, a5⟩ := key k hk
     exact (ne _ 10 _ _ a1).trans ((ne _ 9 _ _ a2).trans ((ne _ 8 _ _ a3).trans ((ne _ 7 _ _ a4).trans (ne _ 6 _ _ a5))))
 
-theorem returned_regs (st : PackedIrState) (cf : CallFrame) (h : st.vm.regs.size = 11) :
+theorem returned_regs (st : PackedIrState) (cf : CallFrame) (h : 11 ≤ st.vm.regs.size) :
     (returned st cf).vm.getReg 6 = cf.savedR6 ∧ (returned st cf).vm.getReg 7 = cf.savedR7 ∧
     (returned st cf).vm.getReg 8 = cf.savedR8 ∧ (returned st cf).vm.getReg 9 = cf.savedR9 ∧
     (returned st cf).vm.getReg 10 = cf.savedR10 ∧
@@ -652,7 +652,7 @@ theorem exit_unwinds {j : Nat} {bh : CodeBuf} (hcalls : emv.hasInternalCalls = t
     U.sp.trans (by rw [same]), U.dep.trans (by rw [same]), u6, u7, u8, u9, u10, utop, fun rn h => (U.other rn h).trans (same rn)⟩⟩
 
 /-- **Behind the return helper**: the reload the call site left there, and the caller's state. -/
-theorem return_tail {t3 : ArmState} {R : Nat} (hsize : st.vm.regs.size = 11) (hrel : Boundary s st (n + 1)) (code : CodeBuf.LoadedArm64 s base img)
+theorem return_tail {t3 : ArmState} {R : Nat} (hsize : 11 ≤ st.vm.regs.size) (hrel : Boundary s st (n + 1)) (code : CodeBuf.LoadedArm64 s base img)
     (I : MemInv ir.version arena env fixed true fb ret st s) (hdeep : 0 < st.vm.frames.size) (U : Unwound s t3)
     (ho : ret.out (st.vm.frames.size - 1) = false) (hret : ret.site st.vm.frames.back!.returnPc = wordAddr base R)
     (hpop : fetch_inst (wordAddr base R) s = some (encodeLdp64Post 30#5 31#5 31#5 2#7)) :
@@ -723,7 +723,7 @@ theorem return_tail {t3 : ArmState} {R : Nat} (hsize : st.vm.regs.size = 11) (hr
 /-- **`exit` inside a call.** The guest resumes after the call it returns to; the host runs the shared
     return helper and the reload the call site left behind, and stands at the word of that slot. -/
 theorem return_slot {j R : Nat} {bh : CodeBuf} (hop : ir.getSlot st.vm.pc = .exit) (hcalls : emv.hasInternalCalls = true)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc .exit) cb)
     (hat : AtWord base img i s) (I : MemInv ir.version arena env fixed true fb ret st s)

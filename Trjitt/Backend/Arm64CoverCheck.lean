@@ -18,27 +18,29 @@ open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Rel
 open Trjitt.Backend.Arm64OpSimAlu Trjitt.Backend.Arm64OpSimBranch Trjitt.Backend.Arm64OpSimDiv
 open Trjitt.Backend.X64CoverCheck (walkAll walkAll_sound rangeAll rangeAll_sound)
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.X64ColdOoc
-open Trjitt.Backend.Arm64OpSimFrame (frameSlot)
-open Trjitt.Backend.Arm64OpSimMacro (macroSlot condSlot)
+open Trjitt.Backend.Arm64OpSimFrame (frameSlot bumpOf)
+open Trjitt.Backend.Arm64OpSimMacro (macroSlot condSlot wideSlot)
 
 /-! ## Slots -/
 
 def slotB (F : Nat) (op : IrOpView) : Bool :=
-  aluSlot op || divSlot op || branchSlot op || memSlot op || frameSlot F op || macroSlot op || condSlot op ||
+  aluSlot op || divSlot op || branchSlot op || memSlot op || frameSlot F op || macroSlot op || condSlot op || wideSlot op || (bumpOf op).isSome ||
     match op with
     | .exit | .empty | .callImm _ | .callSyscall _ | .callReg _ => true
     | _ => false
 
 theorem slotB_sound {F : Nat} {op : IrOpView} (h : slotB F op = true) : SlotOk F op := by
   simp only [slotB, Bool.or_eq_true] at h
-  rcases h with ((((((h | h) | h) | h) | h) | h) | h) | h
+  rcases h with ((((((((h | h) | h) | h) | h) | h) | h) | h) | h) | h
   · exact .inl h
   · exact .inr (.inl h)
   · exact .inr (.inr (.inl h))
   · exact .inr (.inr (.inr (.inl h)))
   · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h))))))))
   · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h))))))))))
-  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr h))))))))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h)))))))))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h))))))))))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (Option.isSome_iff_exists.mp h)))))))))))))
   · cases op <;> simp only [Bool.false_eq_true] at h
     · exact .inr (.inr (.inr (.inr (.inr (.inl rfl)))))
     · exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, rfl⟩))))))
@@ -65,7 +67,7 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (edges : Array WindowEdges.Entr
   let b := plan.blocks[i]!
   let s := b.slices[0]!
   b.slices.size == 1 && s.kind == .plain && s.startPc == b.startPc && s.endPc == b.endPc && s.cuConsumedBefore == 0 &&
-  edges[i]!.kind == .plain && !edges[i]!.reuseNext && decide (b.blockMaxCu.toNat < 65536) &&
+  edges[i]!.kind == .plain && !edges[i]!.reuseNext &&
   walkAll ir (fun _ => slotB ir.cfg.stackFrameSize) b.endPc.toNat (b.endPc.toNat - b.startPc.toNat + 1) b.startPc.toNat
 
 /-- The planner's table has the block of every leader. -/
@@ -88,7 +90,7 @@ theorem tableB_sound {ir : PackedIrProg} {plan : MachPlan} (h : tableB ir plan =
 
 /-- The check of the program and its plan. -/
 def planB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
-  !(ir.getSlot ir.entryPc == .empty) && (!plan.hasCallReg || tableB ir plan) && (List.range ir.numSlots).all (pairFree ir (fixedFrame4K plan.version plan.cfg)) &&
+  !(ir.getSlot ir.entryPc == .empty) && (!decide (CallxLive ir plan) || tableB ir plan) && (List.range ir.numSlots).all (pairFree ir (fixedFrame4K plan.version plan.cfg)) &&
   (let edges := WindowEdges.plan ir plan.blocks
    (List.range plan.blocks.size).all (blockB ir plan edges))
 
@@ -110,12 +112,11 @@ theorem kind_plain {k : SliceKind} (h : (k == .plain) = true) : k = .plain := by
 theorem blockB_sound {ir : PackedIrProg} {plan : MachPlan} {i : Nat} (h : blockB ir plan (WindowEdges.plan ir plan.blocks) i = true) :
     (∃ c, plan.blocks[i]!.slices = #[⟨plan.blocks[i]!.startPc, plan.blocks[i]!.endPc, 0, c, .plain⟩]) ∧
     ((WindowEdges.plan ir plan.blocks)[i]!.kind = .plain ∧ (WindowEdges.plan ir plan.blocks)[i]!.reuseNext = false) ∧
-    plan.blocks[i]!.blockMaxCu.toNat < 65536 ∧
     ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → SlotOk ir.cfg.stackFrameSize (ir.getSlot q) := by
   simp only [blockB, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h9⟩ := h
   have h2 := kind_plain h2
-  refine ⟨⟨plan.blocks[i]!.slices[0]!.sliceCu, ?_⟩, ⟨kind_plain h6, h7⟩, h8, fun q hq hlt => slotB_sound (walkAll_sound _ _ h9 q hq hlt)⟩
+  refine ⟨⟨plan.blocks[i]!.slices[0]!.sliceCu, ?_⟩, ⟨kind_plain h6, h7⟩, fun q hq hlt => slotB_sound (walkAll_sound _ _ h9 q hq hlt)⟩
   generalize plan.blocks[i]!.slices = xs at *
   rw [← h3, ← h4, ← h5, ← h2]
   refine Array.ext (by rw [h1]; rfl) fun j hj _ => ?_
@@ -149,11 +150,10 @@ theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf
     start := h1
     plain := P
     fits := ⟨Nat.lt_trans h5 (by decide), h6⟩
-    table := fun hc => tableB_sound (h2.resolve_left (by rw [hc]; decide)) h5
+    table := fun hc => tableB_sound (h2.resolve_left (by rw [decide_eq_true hc]; decide)) h5
     reloc := h7
-    slots := fun i hi => (B i hi).2.2.2
-    small := fun i hi => (B i hi).2.2.1
-    entry := ⟨_, h8, h9, by unfold entryTgt; rw [ite_eq_left h8]; exact (UInt32.ofNat_toNat ..).symm⟩ }
+    slots := fun i hi => (B i hi).2.2
+    entry := ⟨_, h8, h9, by unfold entryTgt; rw [ite_eq_right (by rw [h1]; decide), ite_eq_left h8]; exact (UInt32.ofNat_toNat ..).symm⟩ }
 
 /-- **A program that passes the check is covered.** -/
 theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)

@@ -13,7 +13,7 @@ namespace Trjitt.Ir
 open Trjitt.Sbpf
 
 /-- No syscall halts with `ok`. The native ABI has no word for it. -/
-def SyscallsNotOk (sys : SyscallHandler) : Prop := ∀ hash vm vm', vm.regs.size = 11 → sys hash vm ≠ .halt .ok vm'
+def SyscallsNotOk (sys : SyscallHandler) : Prop := ∀ hash vm vm', 11 ≤ vm.regs.size → sys hash vm ≠ .halt .ok vm'
 
 theorem stepMacroCond_not_ok {st next : PackedIrState} {cost : Nat} {oocPc : Nat → Nat} {vm : VmState} : stepMacroCond st cost oocPc next ≠ .halt .ok vm := by
   intro h
@@ -41,7 +41,7 @@ theorem stepWinStorePairCold_not_ok {p : PackedIrProg} {st : PackedIrState} {a b
   · cases h
 
 theorem stepOpView_ok {p : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} {st : PackedIrState} {c : Bool} {vm : VmState}
-    (hsys : (∀ hash, op ≠ .callSyscall hash) ∨ SyscallsNotOk sys ∧ st.vm.regs.size = 11)
+    (hsys : (∀ hash, op ≠ .callSyscall hash) ∨ SyscallsNotOk sys ∧ 11 ≤ st.vm.regs.size)
     (h : stepOpView p sys op st c = .halt .ok vm) : op = .exit ∧ st.vm.frames.size = 0 ∧ vm = { st.vm with cu := st.vm.cu - 1 } := by
   cases op
   case exit =>
@@ -83,7 +83,7 @@ def AtExit (p : PackedIrProg) (st : PackedIrState) : Prop :=
   if st.coldMidBlock && !p.isLeader st.vm.pc then decodeAtWithMode p.version p.rawText st.vm.pc p.version.staticSyscalls = .ok .exit else p.getSlot st.vm.pc = .exit
 
 /-- **A step that halts with `ok`** is an `exit` in the outermost activation. -/
-theorem stepPackedIr_ok {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {vm : VmState} (hsys : SyscallsNotOk sys) (hr : st.vm.regs.size = 11)
+theorem stepPackedIr_ok {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {vm : VmState} (hsys : SyscallsNotOk sys) (hr : 11 ≤ st.vm.regs.size)
     (h : stepPackedIr p sys st = .halt .ok vm) :
     st.vm.frames.size = 0 ∧ vm = { st.vm with cu := st.vm.cu - 1 } ∧ AtExit p st := by
   unfold stepPackedIr at h

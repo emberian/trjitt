@@ -280,7 +280,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
   have go : OGo H m.2 s' (fun u => ∃ code vm, replay ir sys toks st = .halt code vm ∧ Failed env sp ra code vm u) := by
     refine OGo.trans start.lift fun u hu => ?_
     refine OGo.trans (cold_run X.serves core X.img g0 (Setting.helps X) rfl hW.noGaps (rp := 4 * fidWord ir plan 26 + ((thePool ir plan).words.size + cs.pool.refs.size))
-      (by rw [← Nat.add_assoc]; exact stream) hcold (by rw [L.size]; exact Nat.le_refl _) hu) fun u2 ⟨code, vm, HL', m', rd', j, hr, hj, hc⟩ => ?_
+      (by rw [← Nat.add_assoc]; exact stream) hcold L.size hu) fun u2 ⟨code, vm, HL', m', rd', j, hr, hj, hc⟩ => ?_
     refine OGo.trans (halt_run halts g0 (by decide) hj hc).lift fun u3 h3 => ?_
     have hcode : code = .outOfCompute ∨ code = .divByZeroOrOverflow ∨ code = .accessViolation := by
       rcases hj with ⟨a, -⟩ | ⟨a, -⟩ | ⟨a, -⟩

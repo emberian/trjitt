@@ -6,7 +6,8 @@ import Trjitt.Backend.Arm64CallLinks
 import Trjitt.Backend.Arm64FrameSlot
 import Trjitt.Ir.FrameBounds
 import Trjitt.Backend.Arm64DriverCallx
-import Trjitt.Backend.Arm64OpSimCondMacro
+import Trjitt.Backend.Arm64OpSimWide
+import Trjitt.Backend.Arm64WideStub
 
 /-!
 # One slot of a compiled ARM64 program
@@ -25,13 +26,13 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.Arm64Encoder Trjitt.Emit.Arm64Stepper Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64MemCallProofs
 open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64SliceSim Trjitt.Backend.Arm64OpSimAlu Trjitt.Backend.Arm64OpSimBranch
-open Trjitt.Backend.Arm64OpSimMacro (macroSlot macroSlot_meta sim_macro condSlot condSlot_meta sim_condMacro)
+open Trjitt.Backend.Arm64OpSimMacro (macroSlot macroSlot_meta sim_macro condSlot condSlot_meta sim_condMacro wideSlot wideSlot_meta sim_wideMacro)
 open Trjitt.Backend.Arm64OpSimDiv Trjitt.Backend.Arm64BranchHost Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64HostOracle
 open Trjitt.Backend.Arm64Call Trjitt.Backend.Arm64Rel Trjitt.Backend.Arm64Relocation Trjitt.Backend.Arm64FaultPath
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.PlanFlow
 open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
 open Trjitt.Backend.X64OpSimMem (FramePos)
-open Trjitt.Backend.Arm64OpSimFrame (frameSlot frameStoreReg_host frameStoreImm_host)
+open Trjitt.Backend.Arm64OpSimFrame (frameSlot frameStoreReg_host frameStoreImm_host bumpOf bumpOf_meta slot_frameBump)
 open Trjitt.Backend.Arm64Walk Trjitt.Backend.Arm64OpSim
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xCu xWin0 xWin1 xCallDepth xFrameTop)
 
@@ -45,10 +46,11 @@ def memSlot : IrOpView → Bool
 /-- **The slots this file simulates.** `F` is the size of a stack frame. -/
 def SlotOk (F : Nat) (op : IrOpView) : Prop :=
   aluSlot op = true ∨ divSlot op = true ∨ branchSlot op = true ∨ memSlot op = true ∨ op = .exit ∨ op = .empty ∨ (∃ t, op = .callImm t) ∨
-    (∃ h, op = .callSyscall h) ∨ frameSlot F op = true ∨ (∃ r, op = .callReg r) ∨ macroSlot op = true ∨ condSlot op = true
+    (∃ h, op = .callSyscall h) ∨ frameSlot F op = true ∨ (∃ r, op = .callReg r) ∨ macroSlot op = true ∨ condSlot op = true ∨
+    wideSlot op = true ∨ ∃ d, bumpOf op = some d
 
 theorem SlotOk.meta {F : Nat} {op : IrOpView} (h : SlotOk F op) : opSlotStride op = op.slotSpan ∧ op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu := by
-  rcases h with h | h | h | h | rfl | rfl | ⟨_, rfl⟩ | ⟨_, rfl⟩ | h | ⟨_, rfl⟩ | h | h
+  rcases h with h | h | h | h | rfl | rfl | ⟨_, rfl⟩ | ⟨_, rfl⟩ | h | ⟨_, rfl⟩ | h | h | h | ⟨_, h⟩
   · cases op <;> simp only [aluSlot, Bool.false_eq_true] at h <;> exact ⟨rfl, rfl, by first | exact Nat.le_refl 1 | exact Nat.le_succ 1⟩
   · cases op <;> simp only [divSlot, Bool.false_eq_true] at h <;> exact ⟨rfl, rfl, by first | exact Nat.le_refl 1 | exact Nat.le_succ 1⟩
   · cases op <;> simp only [branchSlot, Bool.false_eq_true] at h <;> exact ⟨rfl, rfl, by first | exact Nat.le_refl 1 | exact Nat.le_succ 1⟩
@@ -58,12 +60,21 @@ theorem SlotOk.meta {F : Nat} {op : IrOpView} (h : SlotOk F op) : opSlotStride o
     | (cases op <;> simp only [frameSlot, Bool.false_eq_true] at h <;> exact ⟨rfl, rfl, Nat.le_refl 1⟩)
     | exact macroSlot_meta h
     | exact condSlot_meta h
+    | exact wideSlot_meta h
+    | (obtain ⟨a, b, c, d⟩ := bumpOf_meta h; rw [a, b, c, d]; exact ⟨rfl, rfl, Nat.le_refl 1⟩)
 
 /-- Some block starts at `pc`. -/
 def IsStart (plan : MachPlan) (pc : Nat) : Prop := ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = pc
 
 /-- Some slot is an unchecked frame access. -/
 def HasFrames (ir : PackedIrProg) : Prop := ∃ pc, pc < ir.numSlots ∧ frameSlot ir.cfg.stackFrameSize (ir.getSlot pc) = true
+
+/-- Unchecked frame accesses occur in versions with fixed frames only. -/
+theorem HasFrames.fixed {ir : PackedIrProg} (h : HasFrames ir) (wf : TargetIrWf ir) : ir.version.manualStackFrameBump = false := by
+  obtain ⟨pc, hpc, hf⟩ := h
+  have h := wf.frames pc hpc
+  revert h hf
+  cases ir.getSlot pc <;> first | exact fun hf _ => absurd hf Bool.false_ne_true | exact fun _ h => h.1
 
 /-- **The planner's table of indirect targets** has the block of every leader, and the image is small enough for
     the table's tag bit. Both are computable checks. -/
@@ -86,9 +97,8 @@ structure Covered (ir : PackedIrProg) (plan : MachPlan) : Prop where
   slots  : ∀ i, i < plan.blocks.size → ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → SlotOk ir.cfg.stackFrameSize (ir.getSlot q)
   /-- Unchecked frame accesses count on fixed frames. -/
   frames : HasFrames ir → Trjitt.Ir.FrameSafe ir
-  table  : plan.hasCallReg = true → TableOk ir plan
-  /-- The fault table's refund field has 16 bits; the driver has another stub for what does not fit. -/
-  small  : ∀ i, i < plan.blocks.size → plan.blocks[i]!.blockMaxCu.toNat < 65536
+  /-- An indirect call that can run finds the block of every leader. -/
+  table  : CallxLive ir plan → TableOk ir plan
   /-- The prologue branches to a block that starts at the entry. -/
   entry  : ∃ j, j < plan.blocks.size ∧ plan.blocks[j]!.startPc.toNat = ir.entryPc ∧ entryTgt ir plan = j.toUInt32
 
@@ -311,8 +321,6 @@ structure Setting (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir
   /-- The image is not at address 0, which the resolver returns for "no target". -/
   place  : plan.hasCallReg = true → base ≠ 0#64 ∧ base.toNat + 2 ^ 32 ≤ 2 ^ 64
   sysWf  : TargetSyscallWf sys
-  /-- A handler keeps the eleven registers. -/
-  sysRegs : plan.hasSyscalls = true → ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11
 
 /-- **Where a `callx` into the middle of a block leaves the host**: at the entry of the cold stepper, with the
     target's slot and its run in the window registers. -/
@@ -322,7 +330,7 @@ structure Landed (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp 
   lands  : Landing base (fidWord ir plan 27) (tableWord ir plan st.vm.pc).toBitVec st.vm.pc s
   inv    : ∃ arena o, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s ∧ FramesOk ir plan o st.vm.frames
   caller : Caller env.ctx sp ra fb s.mem
-  size   : st.vm.regs.size = 11
+  size   : 11 ≤ st.vm.regs.size
   inside : st.vm.pc < ir.numSlots
   middle : ir.isLeader st.vm.pc = false ∧ st.coldMidBlock = true
 
@@ -338,9 +346,9 @@ structure Resumed (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp
     r (.GPR 30#5) u = read_mem_bytes 8 (r (.GPR 31#5) s + 16#64) s → (∀ rn ∈ ([0#5, 29#5, xCallDepth, xFrameTop] : List (BitVec 5)), r (.GPR rn) u = r (.GPR rn) s) →
     MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st u
   caller : Caller env.ctx sp ra fb s.mem
-  size   : st.vm.regs.size = 11
+  size   : 11 ≤ st.vm.regs.size
   warm   : st.coldMidBlock = false
-  callx  : plan.hasCallReg = true
+  callx  : CallxLive ir plan
   place  : st.vm.pc ≤ ir.numSlots ∧ (st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true)
 
 /-- Where a slot leaves the guest and the host. -/
@@ -367,7 +375,7 @@ inductive StepRes (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir
       (lt : i < plan.blocks.size) (pc : st'.vm.pc = plan.blocks[i]!.startPc.toNat) (live : Live ir plan env base sp ra fb st' (n - c) (wordOf (fin ir plan).2 i.toUInt32) t)
   /-- Into the middle of a block. -/
   | middle {c k : Nat} {st' : PackedIrState} {t : ArmState} (hc : c = (ir.getSlot st.vm.pc).maxCu) (took : Took ir sys c st st')
-      (run : StepN (oracleMachine H) k (s, g) (t, g)) (lay : ExtMemLayoutEq st.vm.mem st'.vm.mem) (callx : plan.hasCallReg = true) (h : Landed ir plan env base sp ra fb st' t)
+      (run : StepN (oracleMachine H) k (s, g) (t, g)) (lay : ExtMemLayoutEq st.vm.mem st'.vm.mem) (callx : CallxLive ir plan) (h : Landed ir plan env base sp ra fb st' t)
   /-- The guest halted, and the host is back in the C caller. -/
   | halt {code : ExitCode} {vm : VmState} {k : Nat} {t : ArmState} (hs : stepPackedIr ir sys st = .halt code vm)
       (run : StepN (oracleMachine H) k (s, g) (t, g)) (ho : Observed env.ctx sp ra code vm t)
@@ -384,15 +392,24 @@ theorem Setting.epilogue (X : Setting ir plan H base fb) : ∃ b, Epilogue b (fi
   obtain ⟨b, w, z, x⟩ := X.cov.fits.epilogue.2.2.word X.cov.fits
   exact ⟨b, w, z, x⟩
 
+/-- The exit codes of the traps a compiled slot can take. -/
+def trapCode : ExitCode → Bool
+  | .accessViolation | .divByZeroOrOverflow | .callDepthExceeded | .invalidCallTarget => true
+  | _ => false
+
 /-- **A stopped host returns**, given that the driver queued the fault with that halt pc, refund and code. -/
 theorem Setting.halts (X : Setting ir plan H base fb) {vm : VmState} {n q : Nat} {t : ArmState} {isl : UInt32} {x : QueuedFaultStub}
     (h : Stopped ir plan env base sp ra fb vm n q t) (hx : FaultAt ir plan isl x) (hq : q = wordOf (fin ir plan).2 x.targetId) (hpc : x.haltPc = vm.pc) (hr : x.cuRefund = n)
-    (hcode : x.exitCode ≠ .syscallAbort) (hn : n < 65536) (hp : vm.pc < 2 ^ 32) :
+    (hcode : trapCode x.exitCode = true) (hn : n < 2 ^ 32) (hp : vm.pc < 2 ^ 32) :
     ∃ k u, StepN arm64HostMachine k t u ∧ haltRel env.ctx sp ra x.exitCode vm u := by
   obtain ⟨b, E⟩ := X.epilogue
-  have S := X.cov.fits.fault_here X.cov.reloc X.img X.wf hx (by omega)
-  rw [← hq, hpc, hr] at S
-  exact h.halts X.wf hcode hn hp E S
+  by_cases hs : n < 65536
+  · have S := X.cov.fits.fault_here X.cov.reloc X.img X.wf hx (by omega)
+    rw [← hq, hpc, hr] at S
+    exact h.halts X.wf (fun e => by rw [e] at hcode; cases hcode) hs hp E S
+  · refine h.wide X.cov.fits X.cov.reloc E hx hq hpc hr (by omega) (by omega) ?_
+    revert hcode
+    cases x.exitCode <;> simp [trapCode]
 
 /-- The slot at `u`, with a live host in front of it. -/
 structure At (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (u : SlotSt)
@@ -488,6 +505,45 @@ theorem At.condMacro (X : Setting ir plan H base fb) (A : At ir plan env base sp
   rw [A.pc, Nat.add_sub_cancel]
   exact A.live.quiet h9 h7 h8' h4 h5
 
+/-- **A 128-bit macro.** -/
+theorem At.wideMacro (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hop : wideSlot (ir.getSlot u.pc) = true) :
+    StepRes ir plan H base sp ra fb st g s (n + (ir.getSlot u.pc).maxCu) (u.pc + (ir.getSlot u.pc).slotSpan) (word (after ir plan isl i u)) := by
+  have H' := A.blk.here X.cov.fits A.lt
+  have rel := A.live.rel
+  have fund := A.fund
+  have h := sim_wideMacro (sys := sys) (env := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) (n := n) base (b := u.buf)
+    (offs := (fin ir plan).2) X.cov.wf.operands (by rw [A.pc]; exact hop) A.live.size (A.num X) A.live.cold (by rw [A.pc]; omega) (by rw [A.pc]; exact rel)
+    A.blk.wf H'.size (by rw [A.pc]; exact H'.ext) A.live.at'
+  rw [A.pc] at h
+  obtain ⟨c, hc, st', t', k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  have h8' : AtWord base (image ir plan) (word (after ir plan isl i u)) t' := by rw [H'.next]; exact h8
+  refine .on (by rw [A.pc]; exact hc) h1 (stepN_oracle H g h6) (lay_of_eq h9.2.1) h2 (slot_cu h3 (by omega)) ?_
+  rw [A.pc, Nat.add_sub_cancel]
+  exact A.live.quiet h9 h7 h8' h4 h5
+
+/-- **A manual frame bump** moves `r10` and the pinned register. -/
+theorem At.bump (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) {d : Int32} (hop : bumpOf (ir.getSlot u.pc) = some d) :
+    StepRes ir plan H base sp ra fb st g s (n + (ir.getSlot u.pc).maxCu) (u.pc + (ir.getSlot u.pc).slotSpan) (word (after ir plan isl i u)) := by
+  have H' := A.blk.here X.cov.fits A.lt
+  obtain ⟨hc, hs, -⟩ := bumpOf_meta hop
+  have rel := A.live.rel
+  rw [hc] at rel
+  have hf1 := A.fund
+  rw [hc] at hf1
+  obtain ⟨arena, o, I, F⟩ := A.live.inv
+  obtain ⟨st', t', k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := slot_frameBump (sys := sys) (env := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) (n := n)
+    (b := u.buf) (cb := (fin ir plan).1) (offs := (fin ir plan).2) (base := base) (op := ir.getSlot u.pc) hop (by rw [A.pc]) A.live.size (A.funded (by omega)) (A.num X) A.live.cold rel A.blk.wf H'.size (by rw [A.pc]; exact H'.ext)
+    A.live.at' I.inv
+  obtain ⟨hf, hm, hfr, hI⟩ := h9
+  have hmem : t'.mem = s.mem := hf.mem_eq_of_pure
+  obtain ⟨L, hp, hg⟩ := I.mapped
+  have e1 : (ir.getSlot st.vm.pc).maxCu = 1 := by rw [A.pc]; exact hc
+  refine .on (c := 1) (Nat.le_of_eq e1.symm) (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) (lay_of_eq hm) (by rw [h2, A.pc, hs]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
+  rw [e1, hc, Nat.add_sub_cancel]
+  rw [A.pc] at h8
+  exact ⟨h7, by rw [H'.next]; exact h8, ⟨arena, o, ⟨hI, I.site, by rw [hfr]; exact I.room, L, hp, by rw [hm]; exact hg.congr I.site.wf hmem⟩, by rw [hfr]; exact F⟩,
+    by rw [hmem]; exact A.live.caller, Nat.le_trans A.live.size (Nat.le_of_eq h4.symm), h5⟩
+
 /-! ### Stubs -/
 
 deriving instance DecidableEq for TrapSite
@@ -533,9 +589,9 @@ theorem At.stub2 (X : Setting ir plan H base fb) (A : At ir plan env base sp ra 
 theorem At.halted (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) {g : HostSide} {vm : VmState} {tr : UInt32} {code : ExitCode}
     {kind len : UInt32} {k : Nat} {t' : ArmState} (hs : stepPackedIr ir sys st = .halt code vm) (run : StepN (oracleMachine H) k (s, g) (t', g))
     (hx : FaultAt ir plan isl.islandId ⟨tr, u.pc, n, code, kind, len⟩) (h : Stopped ir plan env base sp ra fb vm n (wordOf (fin ir plan).2 tr) t')
-    (hpc : vm.pc = u.pc) (hcode : code ≠ .syscallAbort) {N next j : Nat} : StepRes ir plan H base sp ra fb st g s N next j := by
+    (hpc : vm.pc = u.pc) (hcode : trapCode code = true) {N next j : Nat} : StepRes ir plan H base sp ra fb st g s N next j := by
   have h1 := X.cov.bounds A.blk.lt
-  have h2 := X.cov.small i A.blk.lt
+  have h2 := plan.blocks[i]!.blockMaxCu.toNat_lt
   have h3 := A.rest
   have h4 := X.cov.wf.numSlots_lt
   have h5 := A.lt
@@ -941,7 +997,7 @@ theorem At.call (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
     · rw [hc.1]
       have hsp := I.stackRoom
       exact ⟨hb, ha, ⟨arena, _, by rw [hcalls]; exact I', F.push hcalls (f := callerFrame st (st.vm.pc + 1)) site.back⟩, Caller.congr A.live.caller (fun x h1 _ => hm x (by omega)),
-        (called_size _ _).trans A.live.size, rfl⟩
+        Nat.le_trans A.live.size (Nat.le_of_eq (called_size _ _).symm), rfl⟩
   · have hf : slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot u.pc) = [(.callDepth, .callDepthExceeded, faultKindNone, 0)] := by
       rw [hop]
       unfold slotFaults
@@ -950,7 +1006,7 @@ theorem At.call (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
     exact A.halted X hs (stepN_oracle H g hk) (A.stub1 X hf hc.2.1) (A.live.quietStop hb ha hf') A.pc (by decide)
 
 /-- **An indirect call**, at any depth and for every value of the register. -/
-theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) {reg : Reg}
+theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hcr : CallxLive ir plan) {reg : Reg}
     (hop : ir.getSlot u.pc = .callReg reg) {next j : Nat} : StepRes ir plan H base sp ra fb st g s (n + (ir.getSlot u.pc).maxCu) next j := by
   have H' := A.blk.here X.cov.fits A.lt
   have hc : (ir.getSlot u.pc).maxCu = 1 ∧ trapUsed (ir.getSlot u.pc) u.cu = u.cu + (ir.getSlot u.pc).maxCu ∧ (ir.getSlot u.pc).isBlockTerminator = true ∧
@@ -958,7 +1014,7 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
   have hcu := A.funded (by omega)
   have hpc := A.num X
   have hop' : ir.getSlot st.vm.pc = .callReg reg := by rw [A.pc]; exact hop
-  obtain ⟨hcr, hcalls⟩ := X.cov.callx hpc hop'
+  have hcalls := (X.cov.callx hpc hop').2
   obtain ⟨hend, h0⟩ := A.last X hc.2.2.1
   subst h0
   have hok := A.operand X
@@ -1001,11 +1057,11 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
   obtain ⟨cfgS, -, hp⟩ := X.cov.plan_eq
   have hret := site.addr hp hw.numSlots_lt base
   rw [hbe] at hret
-  obtain ⟨⟨bh, off, wh, ph, xh, hoff⟩, -⟩ := X.cov.fits.callx X.cov.reloc hcr
+  obtain ⟨⟨bh, off, wh, ph, xh, hoff⟩, -⟩ := X.cov.fits.callx X.cov.reloc hcr.1
   rw [hver.2] at xh
-  have P := X.cov.fits.pcTable X.cov.reloc hcr X.img X.wf
+  have P := X.cov.fits.pcTable X.cov.reloc hcr.1 X.img X.wf
   have T := X.cov.table hcr
-  obtain ⟨hb0, hbfit⟩ := X.place hcr
+  obtain ⟨hb0, hbfit⟩ := X.place hcr.1
   have h := callReg_slot_linked (sys := sys) (n := 0) (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1)
     X.cov.reloc H g hop' hok hver.1 hver.2 (Nat.lt_trans hw.callDepth_lt (by decide)) hbump (Nat.lt_trans hw.slots_lt (by decide)) hlen A.live.size hcu hpc A.live.cold rel
     A.blk.wf H'.size ext A.live.at' hb0 hbfit (table := fid plan 13) (cold := fid plan 27) wh ph xh hoff (pcTable_ready P I) I (ite_eq_left rfl) (X.deep hcalls) hret
@@ -1032,7 +1088,7 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
       · injection hsl with hsl; omega
     have hsp := I.stackRoom
     have cal : Caller env.ctx sp ra fb t'.mem := Caller.congr A.live.caller (fun x h1 _ => hm x (by omega))
-    have size : (called ir st tgt (!ir.isLeader tgt)).vm.regs.size = 11 := (called_size _ _).trans A.live.size
+    have size : 11 ≤ (called ir st tgt (!ir.isLeader tgt)).vm.regs.size := Nat.le_trans A.live.size (Nat.le_of_eq (called_size _ _).symm)
     have fr : FramesOk ir plan _ (called ir st tgt (!ir.isLeader tgt)).vm.frames := F.push hcalls (f := callerFrame st (st.vm.pc + 1)) site.back
     have hmc : 1 = (ir.getSlot st.vm.pc).maxCu := by rw [A.pc]; exact hc.1.symm
     cases hld : ir.isLeader tgt with
@@ -1080,10 +1136,10 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
 
 /-- The frame of a call the stepper made, unwound. -/
 theorem resumed_of {arena : NativeArena} {o : Nat → Bool} {t : ArmState} (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) true fb (stk ir plan base o) st s)
-    (F : FramesOk ir plan o st.vm.frames) (hcalls : plan.hasInternalCalls = true) (hcr : plan.hasCallReg = true) (hd : 0 < st.vm.frames.size) (ho : o (st.vm.frames.size - 1) = true)
+    (F : FramesOk ir plan o st.vm.frames) (hcalls : plan.hasInternalCalls = true) (hcr : CallxLive ir plan) (hd : 0 < st.vm.frames.size) (ho : o (st.vm.frames.size - 1) = true)
     (back : st.vm.frames.back!.returnPc ≤ ir.numSlots ∧ (st.vm.frames.back!.returnPc < ir.numSlots → ir.isLeader st.vm.frames.back!.returnPc = true))
-    (C : Caller env.ctx sp ra fb s.mem) (hz : (returned st st.vm.frames.back!).vm.regs.size = 11) (rel : Boundary s st (0 + 1)) (code : CodeBuf.LoadedArm64 t base (image ir plan))
-    (U : Unwound s t) (hsize : st.vm.regs.size = 11) : Resumed ir plan env base sp ra fb (returned st st.vm.frames.back!) t := by
+    (C : Caller env.ctx sp ra fb s.mem) (hz : 11 ≤ (returned st st.vm.frames.back!).vm.regs.size) (rel : Boundary s st (0 + 1)) (code : CodeBuf.LoadedArm64 t base (image ir plan))
+    (U : Unwound s t) (hsize : 11 ≤ st.vm.regs.size) : Resumed ir plan env base sp ra fb (returned st st.vm.frames.back!) t := by
   obtain ⟨n', hn⟩ : ∃ n', st.vm.frames.size = n' + 1 := ⟨st.vm.frames.size - 1, by omega⟩
   have back' : st.vm.frames.back! = st.vm.frames[n']'(by omega) := by simp [Array.back!, hn]
   have Fr := F.pop
@@ -1201,8 +1257,8 @@ theorem At.exit (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
     have Lh : Link (fin ir plan).1 (fin ir plan).2 (fid plan 11) (word u + 1) 1 (fidWord ir plan 11) 25 :=
       relocOk_link (op := encodeB 0#26) (kind := fixupB26) (q := word u + 1) R xB rfl (by rw [emitArm64Word_size, H'.size]; omega) (Nat.le_refl _) (by omega) (by decide)
     rw [hcalls] at I
-    have size' : (returned st st.vm.frames.back!).vm.regs.size = 11 := by
-      show (VmState.setReg _ _ _).regs.size = 11
+    have size' : 11 ≤ (returned st st.vm.frames.back!).vm.regs.size := by
+      show 11 ≤ (VmState.setReg _ _ _).regs.size
       simp only [VmState.setReg, Array.size_set!]
       exact A.live.size
     have B := F.last hd
@@ -1231,9 +1287,9 @@ theorem At.exit (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
 
 /-- **One slot of a covered block** that asks nothing of the host's syscalls. -/
 theorem At.step (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hok : SlotOk ir.cfg.stackFrameSize (ir.getSlot u.pc))
-    (hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h) (P : HasFrames ir → FramePos ir.cfg.stackFrameSize st) :
+    (hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h) (hcr : ∀ r, ir.getSlot u.pc = .callReg r → CallxLive ir plan) (P : HasFrames ir → FramePos ir.cfg.stackFrameSize st) :
     StepRes ir plan H base sp ra fb st g s (n + (ir.getSlot u.pc).maxCu) (u.pc + (ir.getSlot u.pc).slotSpan) (word (after ir plan isl i u)) := by
-  rcases hok with h | h | h | h | h | h | ⟨tgt, h⟩ | ⟨hash, h⟩ | h | ⟨reg, h⟩ | h | h
+  rcases hok with h | h | h | h | h | h | ⟨tgt, h⟩ | ⟨hash, h⟩ | h | ⟨reg, h⟩ | h | h | h | ⟨d, h⟩
   · exact A.alu X g h
   · exact A.div X g h
   · exact A.branch X g h
@@ -1244,9 +1300,11 @@ theorem At.step (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
   · exact A.call X g h
   · exact absurd h (hns hash)
   · exact A.frame X g h (P ⟨u.pc, by rw [← A.pc]; exact A.num X, h⟩)
-  · exact A.callReg X g h
+  · exact A.callReg X g (hcr reg h) h
   · exact A.macro X g h
   · exact A.condMacro X g h
+  · exact A.wideMacro X g h
+  · exact A.bump X g h
 
 /-! ### Syscalls -/
 
@@ -1293,7 +1351,7 @@ theorem At.syscall (X : Setting ir plan H base fb) (A : At ir plan env base sp r
     · show FramesOk ir plan o vm'.frames
       rw [hfr]; exact F
     · have := X.room; omega
-    · exact X.sysRegs (X.cov.syscalls hpc hop') (vm := syscallVm st) A.live.size ho
+    · exact (X.sysWf.pcWf _ (syscallVm st) _ A.live.size ho).1
   | halt code vm' =>
     obtain ⟨b, E⟩ := X.epilogue
     have S := X.cov.fits.fault_here X.cov.reloc X.img X.wf (A.stub1 X hf hc.2.1) (Nat.zero_lt_succ _)

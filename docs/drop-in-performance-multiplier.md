@@ -33,7 +33,7 @@ Stock single-pass JITs (`solana-sbpf`'s `jit.rs`) translate one sBPF instruction
 2. **1-Instruction Stack & Guarded Dual-Window Memory (`[rbp + disp]`, `rdx`/`rcx` + `XMM7..XMM12` Victim Cache):**
    - Tracks `r10` and `r10 + const` frame aliases across copies/adjustments so guest stack accesses compile to a single native `[rbp + disp]` load or store (`0` bounds branches on fixed `4 KiB` frames).
    - Hoists and coalesces account/heap/rodata bounds checks to slice headers (`O(1)` 5-region stack `[roTbl, wrTbl]` lookup or branchless `CMOV` `O(log R)` `ext_regions` binary search), caching up to **8 validated host pointers** (`rdx`, `rcx`, plus 6 victim slots in `xmm7..xmm12`) and keeping clobber/guest spills in `xmm5..xmm6` and `xmm13..xmm15` (`0` L1D load/store queue pressure).
-3. **Hardware RSB `CALL`/`RET`, 19 Superinstructions & `4×` Loop Superblocks:** Uses native x86-64 `CALL`/`RET` (unlocking the CPU's Return Stack Buffer instead of software call-frame dispatch), fuses 19 multi-instruction idioms (Granlund–Montgomery division, `LDP`/`STP` pairs, SSE2/NEON 32-byte `pubkeyEqBranch`, `csel`, `rot`, `u128` carry chains), and unrolls hot single-block loops `4×`.
+3. **Hardware RSB `CALL`/`RET`, 19 Superinstructions & `4×` Loop Superblocks:** Uses native x86-64 `CALL`/`RET` (unlocking the CPU's Return Stack Buffer instead of software call-frame dispatch), fuses 19 multi-instruction idioms (Granlund–Montgomery division, `LDP`/`STP` pairs, SSE2 or 64-bit 32-byte `pubkeyEqBranch`, `csel`, `rot`, `u128` carry chains), and unrolls hot single-block loops `4×`.
 4. **Native Direct-Mapping Account Growth (`TRJITT_EXT_REGION_GROWABLE`):** Supports Solana `SIMD-0033` direct-mapping `AccountInfo::realloc` guest stores out of the box — fast 1-instruction stores in-bounds, routing out-of-length stores on growable regions cleanly through the host's `FAULT_STORE_AV` (`AccessViolationHandler`) callback.
 
 ---
@@ -44,7 +44,7 @@ Because x86-64 and AArch64 currently differ in on-demand `Lazy` / `Compact` back
 
 | Policy (`TRJITT_OPT_PRESET`) | x86-64 Effective Execution | AArch64 Effective Execution | Direct-Mapping `0`-Byte `realloc` & CoW |
 | :--- | :--- | :--- | :--- |
-| **`full`** (`0`) | Eager full `PackedIr` optimizer + XMM cache + superblocks | Eager full `PackedIr` optimizer + NEON `pubkeyEq` | Supported (`FAULT_STORE_AV` + retry) |
+| **`full`** (`0`) | Eager full `PackedIr` optimizer + XMM cache + superblocks | Eager full `PackedIr` optimizer + 64-bit `pubkeyEq` | Supported (`FAULT_STORE_AV` + retry) |
 | **`quick`** (`TRJITT_HOST_FLAG_QUICK`) | Single-pass RPO + frame/window lowering + streamed emit | Single-pass RPO + frame/window lowering | Supported (`FAULT_STORE_AV` + retry) |
 | **`lazy`** (`TRJITT_HOST_FLAG_LAZY`) | 1-pass scan at load (`0 B` upfront) + 24-block on-demand emit | Eager `Full` fallback | Supported (`FAULT_STORE_AV` + retry) |
 | **`compact`** (`TRJITT_HOST_FLAG_COMPACT`) | Whole-text compact x86-64 + shared runtime helpers | Eager `Full` fallback | Supported (`FAULT_STORE_AV` + retry) |

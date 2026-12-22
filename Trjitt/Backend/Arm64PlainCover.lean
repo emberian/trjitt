@@ -16,6 +16,7 @@ open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.B
 open Trjitt.Backend.ColdOp Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64CoverCheck Trjitt.Backend.Arm64Cold
 open Trjitt.Backend.Arm64OpSimAlu (aluSlot trapFree)
 open Trjitt.Backend.Arm64OpSimDiv (divSlot)
+open Trjitt.Backend.Arm64OpSimFrame (bumpOf)
 open Trjitt.Backend.X64ColdCompiled (TargetsOk)
 open Trjitt.Backend.X64ColdBroke (coldTakes)
 open Trjitt.Backend.X64CoverCheck (walkAll rangeAll)
@@ -136,19 +137,15 @@ theorem edges_plain (ir : PackedIrProg) (bs : Array MachBlock) (h : ∀ i, i < b
 /-! ## The program and its plan -/
 
 /-- Every instruction with admissible operands is a slot of the simulation. -/
-theorem slotB_insn {F : Nat} {ver : Version} {n pc : Nat} {x : Insn} (hw : (IrOpView.ofInsn x).operandOk ver n pc = true) (hv : ver.manualStackFrameBump = false) :
-    slotB F (.ofInsn x) = true := by
+theorem slotB_insn {F : Nat} (x : Insn) : slotB F (.ofInsn x) = true := by
   cases x with
   | alu64Imm op d imm =>
-    have hw : (wregOk d || (d == 10 && op == .add && ver.manualStackFrameBump)) = true := hw
-    rw [hv, Bool.and_false, Bool.or_false] at hw
-    have hd : (d == 10) = false := beq_eq_false_iff_ne.mpr fun e => by subst e; exact absurd hw (by decide)
-    cases op <;> simp [slotB, aluSlot, divSlot, trapFree, IrOpView.ofInsn, hd]
+    show slotB F (.alu64Imm op d imm) = true
+    unfold slotB aluSlot divSlot bumpOf
+    dsimp only
+    cases (d == 10) <;> cases op <;> rfl
   | alu64Reg op _ _ | alu32Imm op _ _ | alu32Reg op _ _ => cases op <;> rfl
   | _ => rfl
-
-/-- The refund field of the fault table takes the cost of every block. -/
-def smallB (plan : MachPlan) : Bool := (List.range plan.blocks.size).all fun i => decide (plan.blocks[i]!.blockMaxCu.toNat < 65536)
 
 /-- The planner's entry of a leader is its block. -/
 theorem tableB_of_targets {plan : MachPlan} (T : TargetsOk ir plan) : tableB ir plan = true := by
@@ -184,8 +181,8 @@ theorem insn_at (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (F : Reach.H
   exact (P.slots q (by omega)).resolve_left (P.walk q (by omega) ((B.aligned F).trans h1))
 
 /-- **An unoptimized program and its plan pass.** -/
-theorem planB_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (entry : (ir.getSlot ir.entryPc == .empty) = false) (safe : Trjitt.Ir.FrameSafe ir)
-    (table : (buildMachPlan ir cfg).hasCallReg = true → TargetsOk ir (buildMachPlan ir cfg)) (small : smallB (buildMachPlan ir cfg) = true) :
+theorem planB_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (entry : (ir.getSlot ir.entryPc == .empty) = false)
+    (table : CallxLive ir (buildMachPlan ir cfg) → TargetsOk ir (buildMachPlan ir cfg)) :
     planB ir (buildMachPlan ir cfg) = true := by
   have F := wf.heads entry
   have wf0 := wf.toPackedIrWf
@@ -194,9 +191,9 @@ theorem planB_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (entr
   have one := fun i hi => one_slice P wf0 _ (mem i hi)
   simp only [planB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true', Bool.or_eq_true]
   refine ⟨⟨⟨entry, ?_⟩, fun pc hpc => ?_⟩, fun i hi => ?_⟩
-  · cases hc : (buildMachPlan ir cfg).hasCallReg with
-    | false => exact .inl rfl
-    | true => exact .inr (tableB_of_targets (table hc))
+  · by_cases hc : CallxLive ir (buildMachPlan ir cfg)
+    · exact .inr (tableB_of_targets (table hc))
+    · exact .inl (decide_eq_false hc)
   · unfold pairFree selectPair64
     rw [ite_eq_right (by omega)]
     rcases P.slot wf0 pc with e | ⟨x, e⟩ <;> rw [e]
@@ -207,14 +204,12 @@ theorem planB_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (entr
         ((buildMachPlan ir cfg).blocks[i]!.endPc.toNat - (buildMachPlan ir cfg).blocks[i]!.startPc.toNat + 1) (buildMachPlan ir cfg).blocks[i]!.startPc.toNat = true :=
       walkAll_complete _ _ (Nat.lt_succ_self _) fun q h1 h2 => by
         have := (planned_bounds ir cfg wf.numSlots_lt _ (mem i hi)).le
-        have ho := wf.operands q (by omega)
         obtain ⟨x, e⟩ := insn_at wf P F (mem i hi) h1 h2
-        rw [e] at ho ⊢
-        exact slotB_insn ho safe.fixed
-    have hs := List.all_eq_true.mp small i (List.mem_range.mpr hi)
+        rw [e]
+        exact slotB_insn x
     unfold blockB
     dsimp only
-    rw [edges_plain ir _ one hi, hc, hw, hs]
+    rw [edges_plain ir _ one hi, hc, hw]
     simp
     rfl
 
@@ -334,12 +329,13 @@ theorem textOk_of_mid {plan : MachPlan} (M : MidOk ir plan) : TextOk ir plan := 
     | _ => exact h
 
 /-- The check of the text passes whenever its meaning holds. -/
-theorem middleB_complete {plan : MachPlan} (h : plan.hasCallReg = true → TextOk ir plan) : middleB ir plan = true := by
+theorem middleB_complete {plan : MachPlan} (h : CallxLive ir plan → TextOk ir plan) : middleB ir plan = true := by
   unfold middleB
-  cases hc : plan.hasCallReg with
-  | false => rfl
-  | true =>
+  by_cases hc : CallxLive ir plan
+  case neg => rw [decide_eq_false hc]; rfl
+  case pos =>
     obtain ⟨⟨t1, t2, t3, t4⟩, h3, h4⟩ := h hc
+    rw [decide_eq_true hc]
     simp only [Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range]
     refine ⟨t1, t2, fun pc hpc => ?_⟩
     unfold Arm64Cold.midSlotB
@@ -365,7 +361,7 @@ theorem middleB_complete {plan : MachPlan} (h : plan.hasCallReg = true → TextO
 
 /-- **The cold stepper serves every unoptimized program.** -/
 theorem stepperB_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (entry : (ir.getSlot ir.entryPc == .empty) = false)
-    (mid : (buildMachPlan ir cfg).hasCallReg = true → MidOk ir (buildMachPlan ir cfg)) : stepperB ir (buildMachPlan ir cfg) = true := by
+    (mid : CallxLive ir (buildMachPlan ir cfg) → MidOk ir (buildMachPlan ir cfg)) : stepperB ir (buildMachPlan ir cfg) = true := by
   simp only [stepperB, Bool.and_eq_true, List.all_eq_true, List.mem_range]
   exact ⟨fun i hi => served_of_plain wf P (wf.heads entry) hi, middleB_complete fun hc => textOk_of_mid (mid hc)⟩
 

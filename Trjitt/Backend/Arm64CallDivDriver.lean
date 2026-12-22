@@ -28,7 +28,7 @@ variable {base ctx sp ra fb : BitVec 64} {b bCom cb : CodeBuf} {offs : Array UIn
     host returns to its C caller with `divByZeroOrOverflow`, the registers, meter and `halt_pc` of
     the halted guest, and the guest's fault kind. -/
 theorem div_halt (R : relocOk cb offs = true) (hwf : OperandWf ir) (hver : emv.ver = ir.version)
-    (hdiv : divSlot (ir.getSlot st.vm.pc) = true) (hsize : st.vm.regs.size = 11)
+    (hdiv : divSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (ir.getSlot st.vm.pc)) cb)
@@ -99,7 +99,7 @@ theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {r
     (hinv : emv.isInvalidCallImm tgt = false) (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
     (hmax : ir.cfg.maxCallDepth < 2 ^ 64) (hbump : callStackBumpBytes ir.version ir.cfg < 2 ^ 64)
     (hlen : measureCallPushWords ir.version ir.cfg ≤ slack)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callImm tgt)) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s)

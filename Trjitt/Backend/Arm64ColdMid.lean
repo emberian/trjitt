@@ -70,7 +70,7 @@ theorem mid_framed {s u v t : ArmState} {x : BitVec 64} (room : 80 ≤ (r (.GPR 
     rw [show (BitVec.ofNat 64 8 : BitVec 64) = 8#64 from rfl, ← half_hi, pair, two_hi]
 
 /-- The callee's registers and meter. -/
-theorem called_regs {st : PackedIrState} {s t : ArmState} {n tgt : Nat} {cold : Bool} (hrel : Boundary s st (n + 1)) (hsize : st.vm.regs.size = 11) (herr : r .ERR t = .None)
+theorem called_regs {st : PackedIrState} {s t : ArmState} {n tgt : Nat} {cold : Bool} (hrel : Boundary s st (n + 1)) (hsize : 11 ≤ st.vm.regs.size) (herr : r .ERR t = .None)
     (h10 : r (.GPR (sbpfGpr 10)) t = r (.GPR (sbpfGpr 10)) s + BitVec.ofNat 64 (callStackBumpBytes ir.version ir.cfg))
     (oth : ∀ rn, rn ∉ ([13#5, 14#5, 15#5, 16#5, 17#5, 19#5, 20#5, 30#5, 31#5, sbpfGpr 10] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s) :
     Boundary t (called ir st tgt cold) n ∧ (called ir st tgt cold).vm.getReg 10 = st.vm.getReg 10 + callFrameBump ir.version ir.cfg := by
@@ -92,7 +92,7 @@ section
 variable {HL : HostLayout} {sps lr dep : BitVec 64} {E : Memory} {rf rd : BitVec 64} {st : PackedIrState}
 
 /-- **A call out of the text.** It returns into the stepper, with the slot behind the call on the stack. -/
-theorem call_out (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) (TT : TableText ir plan) (Rt : Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E) (hz : st.vm.regs.size = 11)
+theorem call_out (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) (Rt : Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E) (hz : 11 ≤ st.vm.regs.size)
     {tgt : Nat} (htgt : tgt < ir.numSlots) (hd : ¬ st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth) (back : st.vm.pc + 1 ≤ ir.numSlots ∧ (st.vm.pc + 1 < ir.numSlots → ir.isLeader (st.vm.pc + 1) = true))
     {s : ArmState} (h : CallAt ir.version env sps fb lr dep E base (image ir plan) HL st.vm.mem (regOf st.vm) (st.vm.cu - 1).toBitVec (fixedFrame4K plan.version plan.cfg) (st.vm.pc + 1) tgt
       (Tf ir plan (lid (coreN ir plan) 18)) s) (g : HostSide) :
@@ -195,7 +195,7 @@ theorem call_out (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) 
   have cal : Caller env.ctx sp ra fb t.mem := by
     refine Caller.congr (Rt.callerAt X o.held) fun x h1 h2 => ?_
     rw [Fr.mem x (.inr (by rw [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega))]
-  have size : (called ir st tgt (!ir.isLeader tgt)).vm.regs.size = 11 := (called_size _ _).trans hz
+  have size : 11 ≤ (called ir st tgt (!ir.isLeader tgt)).vm.regs.size := Nat.le_trans hz (Nat.le_of_eq (called_size _ _).symm)
   have run := ((stepN_oracle H g run1).trans (stepN_oracle H g run2)).trans (.succ step (.zero _))
   have loaded := loadedArm64_of_program_eq hv.1 prog
   cases hld : ir.isLeader tgt with
@@ -217,9 +217,9 @@ theorem call_out (X : Setting ir plan H base fb) (hcr : plan.hasCallReg = true) 
 /-! ## Back in the stepper -/
 
 /-- **At the dispatch behind a call or a syscall**: slot `x13` starts a block or ends the program. -/
-theorem disp_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : plan.hasCallReg = true) (TT : TableText ir plan) {s : ArmState} (hat : AtWord base (image ir plan) (Tf ir plan (lid (coreN ir plan) 19)) s)
+theorem disp_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) {s : ArmState} (hat : AtWord base (image ir plan) (Tf ir plan (lid (coreN ir plan) 19)) s)
     (hb : Boundary s st 0) {arena : NativeArena} {o : Nat → Bool} (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s)
-    (F : FramesOk ir plan o st.vm.frames) (C : Caller env.ctx sp ra fb s.mem) (hz : st.vm.regs.size = 11) (hcold : st.vm.pc < ir.numSlots → st.coldMidBlock = false)
+    (F : FramesOk ir plan o st.vm.frames) (C : Caller env.ctx sp ra fb s.mem) (hz : 11 ≤ st.vm.regs.size) (hcold : st.vm.pc < ir.numSlots → st.coldMidBlock = false)
     (h13 : r (.GPR 13#5) s = BitVec.ofNat 64 st.vm.pc) (place : st.vm.pc ≤ ir.numSlots ∧ (st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true)) (g : HostSide) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st (t, g) := by
   have hN := X.cov.wf.numSlots_lt

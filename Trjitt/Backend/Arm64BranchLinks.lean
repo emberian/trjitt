@@ -147,6 +147,23 @@ theorem branch_short (env : EmitEnv) (pc : Nat) {op : IrOpView} (h : branchSlot 
       have a4 := alu64Reg_le aop d r
       (repeat' split) <;> omega
 
+/-- A slot with a `TBZ` is that word. -/
+theorem bit_short (env : EmitEnv) (pc : Nat) {op : IrOpView} (h : reachBits env (env.pcToBlockId (takenPc pc op)) op = 13) : measureOpWords env pc op ≤ 3 := by
+  have cond : ∀ n, condBits n ≠ 13 := by intro n; cases n <;> decide
+  cases op
+  case ja => exact absurd h (by decide : (25 : Nat) ≠ 13)
+  case fusedCmpBranch w m aop c d r o i j =>
+    unfold reachBits at h
+    unfold measureOpWords
+    dsimp only at h ⊢
+    split at h
+    · rename_i hb
+      rw [ite_eq_left (show (m && aop == .and && i == 1 && zeroTest c j) = true from hb)]
+      have := (near_le (env.bitNear (env.pcToBlockId (jumpPcOf (pc + 1) o)))).2
+      omega
+    · exact absurd h (cond _)
+  all_goals exact absurd h (cond _)
+
 /-- **The link of a direct branch slot.** -/
 theorem branch_link {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {pc i : Nat} {op : IrOpView} (R : relocOk cb offs = true)
     (h : branchSlot op = true) (hs : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b env pc op) cb) :
@@ -157,7 +174,7 @@ theorem branch_link {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {pc i
   rw [e] at ext hz
   rw [emitFixupWord_size, hs] at hz
   have hp := branch_short env pc h
-  exact relocOk_link (q := i + measureOpWords env pc op - 1) R ext hk (by omega) (by omega) (by omega) hp.2
+  exact relocOk_link (q := i + measureOpWords env pc op - 1) R ext hk (by omega) (by omega) (by omega) hp.2 (bit_short env pc)
 
 #trjitt_verify_axioms branch_link
 #trjitt_verify_axioms branch_last

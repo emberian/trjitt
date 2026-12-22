@@ -55,7 +55,7 @@ theorem MemInv.frameAt (I : MemInv ir.version arena env fixed calls fb ret st s)
 
 /-- **A fast-frame load.** -/
 theorem frameLoad_slot {mw : MemWidth} {dst : Reg} {off : Int16} (hop : ir.getSlot st.vm.pc = .fastFrameLoad mw dst off) (hfs : frameFits F mw off = true)
-    (hd : dst.toNat < 10) (hfix : fixedFrame4K emv.ver emv.cfg = fixed) (hg : ir.cfg.enableStackFrameGaps = false) (hsize : st.vm.regs.size = 11)
+    (hd : dst.toNat < 10) (hfix : fixedFrame4K emv.ver emv.cfg = fixed) (hg : ir.cfg.enableStackFrameGaps = false) (hsize : 11 ≤ st.vm.regs.size)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.fastFrameLoad mw dst off)) cb) (hat : AtWord base (applyArm64Fixups cb offs) i s)
     (I : MemInv ir.version arena env fixed calls fb ret st s) (P : FramePos F st) :

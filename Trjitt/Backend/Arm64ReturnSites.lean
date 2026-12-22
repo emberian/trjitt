@@ -4,6 +4,7 @@ import Trjitt.Backend.Arm64DriverTargets
 import Trjitt.Backend.Arm64BranchLinks
 import Trjitt.Backend.Arm64CallSlot
 import Trjitt.Backend.PlanFlow
+import Trjitt.Backend.CallxLive
 
 /-!
 # Return addresses of a compiled ARM64 program
@@ -84,7 +85,7 @@ noncomputable abbrev stk (ir : PackedIrProg) (plan : MachPlan) (base : BitVec 64
 /-- Where a frame returns to: behind a call of compiled code or, if the stepper pushed it, to a slot that starts a block or
     ends the program. -/
 def BackTo (ir : PackedIrProg) (plan : MachPlan) (out : Bool) (pc : Nat) : Prop :=
-  if out then plan.hasCallReg = true ∧ pc ≤ ir.numSlots ∧ (pc < ir.numSlots → ir.isLeader pc = true) else ∃ i, RetSite ir plan pc i
+  if out then CallxLive ir plan ∧ pc ≤ ir.numSlots ∧ (pc < ir.numSlots → ir.isLeader pc = true) else ∃ i, RetSite ir plan pc i
 
 theorem RetSite.back {pc i : Nat} (R : RetSite ir plan pc i) : BackTo ir plan false pc := ⟨i, R⟩
 

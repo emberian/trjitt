@@ -1,3 +1,4 @@
+import Trjitt.Backend.CallxLive
 import Trjitt.Backend.X64SingletonExit
 import Trjitt.Backend.X64BlockEntry
 import Trjitt.Backend.X64EntryLive
@@ -180,11 +181,6 @@ def RetAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (pc : Nat) (x : Ad
 /-- The stepper's own pop tail, behind the call it makes for a word in the middle of a block. -/
 def midPop (ir : PackedIrProg) (plan : MachPlan) : Nat :=
   X64ColdSim.popAt (land ir plan) (X64ColdCompiled.coreN ir plan) (X64ColdCompiled.midCfg ir plan)
-
-/-- **An indirect call can run**: the program has one, and the planner's walk from the entry met it. When all are dead code the planner
-    prunes, and the call table has no entry for the blocks it drops. -/
-def CallxLive (ir : PackedIrProg) (plan : MachPlan) : Prop :=
-  plan.hasCallReg = true ∧ Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir) = none
 
 /-- **Where a pop tail of kind `kd` stands.** There is one for calls out of the middle of a block. -/
 def ThunkAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (kd : CallKind) (x : Addr) : Prop :=

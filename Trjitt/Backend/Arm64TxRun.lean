@@ -353,7 +353,6 @@ open Trjitt.Backend.X64EntryLive (TxMem)
 /-- The start states: a transaction's memory, eleven registers. All contents are free. -/
 structure TxBegins (ir : PackedIrProg) (vm : VmState) : Prop where
   entry : EntryState ir vm
-  regs  : vm.regs.size = 11
   mem   : TxMem ir.version vm.mem
 
 /-- **The image runs as the guest does**: `Runs` on the memory of a transaction. -/
@@ -370,7 +369,6 @@ variable {ir : PackedIrProg} {plan : MachPlan}
 /-- **Every covered program with a small image, on every transaction**, once the cold stepper serves it. -/
 theorem whole_tx_run {W : PackedIrState → ArmState → Prop} (hC : Covered ir plan) (hs : (compileArm64 ir plan).code.size < 2 ^ 31)
     {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    (hk : plan.hasSyscalls = true → ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
     (ra : BitVec 64) (cold : ∀ hw : EnvWf (callEnv ir.cfg.maxCallDepth (compileArm64 ir plan).code),
       Cold ir plan (memoryHost ir.version _ hw hsys) codeAt (frameBase ir.cfg.maxCallDepth + 192#64) ra (frameBase ir.cfg.maxCallDepth) W)
     (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
@@ -385,9 +383,9 @@ theorem whole_tx_run {W : PackedIrState → ArmState → Prop} (hC : Covered ir 
     { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.plain]; exact call_image hs, wf := hw, room := C.room.2
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 176 + 80 * D ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
-      sysWf := hwf, sysRegs := hk }
+      sysWf := hwf }
   exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X (cold hw) fuel (m := (txState D img ra cow vm, .of vm))
-    S.entry S.regs rfl hF C.sp (by rw [← compiled_image hC.plain]; exact tx_at hs) C hrun
+    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image hC.plain]; exact tx_at hs) C hrun
 
 /-- **The image runs as the guest does, and the accounts end as the guest left them**: `TxRuns` with the guest's final
     memory in the C caller's hands after `ok` (`ObservedMem`). -/
@@ -407,14 +405,13 @@ theorem TxRunsMem.runs {sys : SyscallHandler} {hsys : MemorySyscalls sys} {ir : 
 
 /-- A syscall that may write memory never halts with `ok`. -/
 theorem memorySyscalls_notOk {sys : SyscallHandler} (hsys : MemorySyscalls sys) : SyscallsNotOk sys := fun hash vm vm' hr h => by
-  have q := hsys.writes hash vm (Nat.le_of_eq hr.symm)
+  have q := hsys.writes hash vm hr
   rw [h] at q
   exact q.1 rfl
 
 /-- **Every covered program with a small image, on every transaction**, with the final memory, once the cold stepper serves it. -/
 theorem whole_tx_run_mem {W : PackedIrState → ArmState → Prop} (hC : Covered ir plan) (hs : (compileArm64 ir plan).code.size < 2 ^ 31)
     {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    (hk : plan.hasSyscalls = true → ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
     (ra : BitVec 64) (cold : ∀ hw : EnvWf (callEnv ir.cfg.maxCallDepth (compileArm64 ir plan).code),
       ColdTo (ObservedMem (callEnv ir.cfg.maxCallDepth (compileArm64 ir plan).code) (frameBase ir.cfg.maxCallDepth + 192#64) ra) ir plan (memoryHost ir.version _ hw hsys) codeAt (frameBase ir.cfg.maxCallDepth + 192#64) ra (frameBase ir.cfg.maxCallDepth) W)
     (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
@@ -429,25 +426,24 @@ theorem whole_tx_run_mem {W : PackedIrState → ArmState → Prop} (hC : Covered
     { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.plain]; exact call_image hs, wf := hw, room := C.room.2
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 176 + 80 * D ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
-      sysWf := hwf, sysRegs := hk }
+      sysWf := hwf }
   exact covered_run_mem (sp := frameBase D + 192#64) (ra := ra) X (memorySyscalls_notOk hsys) (cold hw) fuel (m := (txState D img ra cow vm, .of vm))
-    S.entry S.regs rfl hF C.sp (by rw [← compiled_image hC.plain]; exact tx_at hs) C hrun
+    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image hC.plain]; exact tx_at hs) C hrun
 
 /-- **Every checked program with a small image, on every transaction**, with the final memory. -/
 theorem checked_tx_run_mem (hC : Covered ir plan) (hB : stepperB ir plan = true)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    (hk : plan.hasSyscalls = true → ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
     (ra : BitVec 64) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMem ir plan hsys cow ra vm code vmF := by
   have hd : ir.cfg.maxCallDepth < 2 ^ 31 := hC.wf.callDepth_lt
   refine whole_tx_run_mem (W := Arm64Cold.InText ir plan (callEnv ir.cfg.maxCallDepth (compileArm64 ir plan).code) codeAt (frameBase ir.cfg.maxCallDepth + 192#64) ra
-    (frameBase ir.cfg.maxCallDepth)) hC hs hsys hwf hk ra (fun hw => ?_) cow fuel S hF hrun
+    (frameBase ir.cfg.maxCallDepth)) hC hs hsys hwf ra (fun hw => ?_) cow fuel S hF hrun
   have X : Setting ir plan (memoryHost ir.version (callEnv ir.cfg.maxCallDepth (compileArm64 ir plan).code) hw hsys) codeAt (frameBase ir.cfg.maxCallDepth) :=
     { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.plain]; exact call_image hs, wf := hw
       room := (txState_call (ra := ra) (cow := cow) S.mem hd hs).room.2
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 176 + 80 * _ ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
-      sysWf := hwf, sysRegs := hk }
+      sysWf := hwf }
   exact cold_of_check X (endsMem (memorySyscalls_notOk hsys)) hB
 
 /-- **A checked program with the built-in Solana syscalls**, with the final memory, for every configuration of them. -/
@@ -456,16 +452,14 @@ theorem solana_tx_run_mem (hC : Covered ir plan) (hB : stepperB ir plan = true)
     (ra : BitVec 64) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMem ir plan (solanaBuiltin_memorySyscalls c) cow ra vm code vmF :=
-  checked_tx_run_mem hC hB hs _ (solanaBuiltin_targetWf c)
-    (fun _ {_ _ _} hr h => (solanaBuiltin_keeps (Nat.le_of_eq hr.symm) (.inl h)).2.2.2.1.trans hr) ra cow fuel S hF hrun
+  checked_tx_run_mem hC hB hs _ (solanaBuiltin_targetWf c) ra cow fuel S hF hrun
 
 /-- **Every checked program with a small image, on every transaction.** -/
 theorem checked_tx_run (hC : Covered ir plan) (hB : stepperB ir plan = true)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    (hk : plan.hasSyscalls = true → ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
     (ra : BitVec 64) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRuns ir plan hsys cow ra vm code vmF :=
-  (checked_tx_run_mem hC hB hs hsys hwf hk ra cow fuel S hF hrun).runs
+  (checked_tx_run_mem hC hB hs hsys hwf ra cow fuel S hF hrun).runs
 
 /-- **A checked program with the built-in Solana syscalls**, for every configuration of them. -/
 theorem solana_tx_run (hC : Covered ir plan) (hB : stepperB ir plan = true)
@@ -478,7 +472,7 @@ theorem solana_tx_run (hC : Covered ir plan) (hB : stepperB ir plan = true)
 /-- **A verified program without the optimizer**, once `arm64CoverB` and `stepperB` accept it. What the
     reference interpreter computes with the built-in syscalls, the image computes, and the C caller holds the final memory. -/
 theorem lifted_tx_run_mem {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23) (hv : ver.manualStackFrameBump = false)
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     {plan : MachPlan} (hp : plan = buildMachPlan (liftVerifiedProgramWithRaw prog text) (FastFrontend.buildBlockBoundsCfg (liftVerifiedProgramWithRaw prog text)))
     (checked : arm64CoverB (liftVerifiedProgramWithRaw prog text) plan = true)
     (c : SyscallCfg) (ra : BitVec 64)
@@ -490,13 +484,12 @@ theorem lifted_tx_run_mem {ver : Version} {text : ByteArray} {entry : Nat} {prog
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   have canon : CanonicalPlanWf packedSemantics (liftVerifiedProgramWithRaw prog text) plan := by
     rw [hp]; exact buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
-  have hC := covered_of_check wf canon (fun _ => X64ProgramWitness.lifted_frameSafe verified wf hv) checked
-  exact checked_tx_run_mem hC served (image_fits hC checked) _ (solanaBuiltin_targetWf c)
-    (fun _ {_ _ _} hr h => (solanaBuiltin_keeps (Nat.le_of_eq hr.symm) (.inl h)).2.2.2.1.trans hr) ra cow fuel S hF
+  have hC := covered_of_check wf canon (fun h => X64ProgramWitness.lifted_frameSafe verified wf ((verifyProgramWithConfig_raw_operandOk verified).1 ▸ h.fixed wf)) checked
+  exact checked_tx_run_mem hC served (image_fits hC checked) _ (solanaBuiltin_targetWf c) ra cow fuel S hF
     ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
 
 theorem lifted_tx_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23) (hv : ver.manualStackFrameBump = false)
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     {plan : MachPlan} (hp : plan = buildMachPlan (liftVerifiedProgramWithRaw prog text) (FastFrontend.buildBlockBoundsCfg (liftVerifiedProgramWithRaw prog text)))
     (checked : arm64CoverB (liftVerifiedProgramWithRaw prog text) plan = true)
     (c : SyscallCfg) (ra : BitVec 64)
@@ -505,19 +498,19 @@ theorem lifted_tx_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : V
     (hF : HasFrames (liftVerifiedProgramWithRaw prog text) → StackIn (liftVerifiedProgramWithRaw prog text) vm)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRuns (liftVerifiedProgramWithRaw prog text) plan (solanaBuiltin_memorySyscalls c) cow ra vm code vmF :=
-  (lifted_tx_run_mem verified hsz hv hp checked c ra served cow fuel S hF hrun).runs
+  (lifted_tx_run_mem verified hsz hp checked c ra served cow fuel S hF hrun).runs
 
 /-- **Every verified program without the optimizer, on every transaction**, against the reference interpreter. No block and no instruction
-    is evaluated; `arm64FitsB` is about the entry, the size of the blocks and the emitted image. -/
+    is evaluated; `arm64FitsB` is about the entry and the emitted image. -/
 theorem lifted_universal_tx_run_mem {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23) (hv : ver.manualStackFrameBump = false)
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     (hfits : arm64FitsB (liftVerifiedProgramWithRaw prog text) = true) (c : SyscallCfg) (ra : BitVec 64)
     (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm)
     (hF : HasFrames (liftVerifiedProgramWithRaw prog text) → StackIn (liftVerifiedProgramWithRaw prog text) vm)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMem (liftVerifiedProgramWithRaw prog text) (X64PlannerCover.planOf (liftVerifiedProgramWithRaw prog text)) (solanaBuiltin_memorySyscalls c) cow ra vm code vmF :=
-  have h := lifted_checks verified hsz hv hfits
-  lifted_tx_run_mem verified hsz hv rfl h.1 c ra h.2 cow fuel S hF hrun
+  have h := lifted_checks verified hsz hfits
+  lifted_tx_run_mem verified hsz rfl h.1 c ra h.2 cow fuel S hF hrun
 
 #trjitt_verify_axioms whole_tx_run
 #trjitt_verify_axioms lifted_tx_run

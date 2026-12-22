@@ -425,7 +425,7 @@ theorem macroSpan_sixteen : macroSpan 16 = 16 := rfl
 macro "op_conjuncts" : tactic => `(tactic|
   (dsimp only [mkCertPureChain, mkCertPureDiamond, mkCertPure2Out, mkCertPureMacro1,
      mkCertFusedCmpBranch, mkCertWinLoadPair64, mkCertWinStorePair64, mkCertPubkeyEqBranch]
-   simp only [IrOpView.operandOk, macroOperandOk, wregOk, rregOk, winSlotOk,
+   simp only [IrOpView.operandOk, macroOperandOk, macroArgsOk, wregOk, rregOk, winSlotOk,
      Bool.and_eq_true, decide_eq_true_eq]
    try simp only [decodeMacroCu_zero, decodeMacroCu_one, decodeMacroCu_two,
      decodeMacroCu_three, decodeMacroCu_four, decodeMacroCu_five, macroSpan_one,
@@ -437,12 +437,30 @@ macro "leaf" : tactic => `(tactic|
   first
     | with_reducible exact True.intro
     | with_reducible rfl
+    | decide
     | (split_ands; first | (with_reducible assumption) | omega)
     | (with_reducible refine bne_iff_ne.mpr ?_
        split_ands
        with_reducible assumption)
+    | (split_ands; rw [(csel64_arg0_unpack _ _ _).2.2]; first | omega | decide)
     | (simp only [Bool.or_eq_true, decide_eq_true_eq]; right;
        first | omega | (rw [(csel64_arg0_unpack _ _ _).2.2]; omega)))
+
+theorem small_toUInt32 {k : Nat} (h : k < 2 ^ 32) : k.toUInt32.toNat = k := UInt32.toNat_ofNat_of_lt h
+
+/-- Close a bound on a constant a rule computed from the guarded shift amounts. -/
+macro "const_leaf" : tactic => `(tactic|
+  first
+    | leaf
+    | (split_ands
+       first
+         | (rw [small_toUInt32 (by omega)]; omega)
+         | (rw [small_toUInt32 (by omega), small_toUInt32 (by omega)]; omega)
+         | (split <;> (rw [small_toUInt32 (by omega)]; omega))
+         | (split <;> (try split) <;> decide)))
+
+theorem isFlagAluOp_aluTraps {aop : AluOp} (h : isFlagAluOp aop = true) : aluTraps aop = false := by
+  cases aop <;> first | rfl | exact absurd h (by decide)
 
 theorem isFlagAluOp_alu32OpOk {aop : AluOp} (h : isFlagAluOp aop = true) :
     alu32OpOk aop = true := by
@@ -465,7 +483,7 @@ theorem matchRot64Imm_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16
     r.op2.operandOk p1.version p1.numSlots pc = true := by
   unfold matchRot64Imm at h
   peel
-  all_goals (op_conjuncts <;> leaf)
+  all_goals (op_conjuncts <;> const_leaf)
 
 theorem matchRot32Imm_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
     {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
@@ -473,7 +491,7 @@ theorem matchRot32Imm_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16
     r.op2.operandOk p1.version p1.numSlots pc = true := by
   unfold matchRot32Imm at h
   peel
-  all_goals (op_conjuncts <;> leaf)
+  all_goals (op_conjuncts <;> const_leaf)
 
 theorem matchSextShift64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
     {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
@@ -481,7 +499,7 @@ theorem matchSextShift64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UIn
     r.op2.operandOk p1.version p1.numSlots pc = true := by
   unfold matchSextShift64 at h
   peel
-  all_goals (op_conjuncts <;> leaf)
+  all_goals (op_conjuncts <;> const_leaf)
 
 theorem matchUbfx64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
     {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
@@ -489,7 +507,7 @@ theorem matchUbfx64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} 
     r.op2.operandOk p1.version p1.numSlots pc = true := by
   unfold matchUbfx64 at h
   peel
-  all_goals (op_conjuncts <;> leaf)
+  all_goals (op_conjuncts <;> const_leaf)
 
 theorem matchShiftAdd64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
     {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
@@ -497,7 +515,7 @@ theorem matchShiftAdd64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt
     r.op2.operandOk p1.version p1.numSlots pc = true := by
   unfold matchShiftAdd64 at h
   peel
-  all_goals (op_conjuncts <;> leaf)
+  all_goals (op_conjuncts <;> const_leaf)
 
 theorem matchLeaImm64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
     {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
@@ -550,6 +568,7 @@ theorem matchFusedCmpBranch_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : 
        rw [‹p1.getSlot (pc + 1) = _›] at hj
        simp only [IrOpView.operandOk, Bool.and_eq_true] at hj
        exact hj.2)
+    | (rw [isFlagAluOp_aluTraps ‹isFlagAluOp _ = true›]; rfl)
     | (simp [isFlagAluOp_alu32OpOk ‹isFlagAluOp _ = true›,
         isFlagAluOp_alu64RegOpOk ‹isFlagAluOp _ = true›] <;> omega)
 

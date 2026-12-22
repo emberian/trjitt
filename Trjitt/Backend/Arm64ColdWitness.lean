@@ -52,7 +52,7 @@ theorem served : stepperB ir plan = true := by decide +kernel
 theorem div_run (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
   checked_run (covered reloc) served (image_small (covered reloc).plain output_size) (by decide +kernel) hsys hwf
-    (fun h => absurd h (by decide +kernel)) fuel ra S (fun h => absurd h frameless) hrun
+    fuel ra S (fun h => absurd h frameless) hrun
 
 end ColdDiv
 
@@ -91,7 +91,7 @@ theorem served : stepperB ir plan = true := by decide +kernel
 theorem store_run (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
   checked_run (covered reloc) served (image_small (covered reloc).plain output_size) (by decide +kernel) hsys hwf
-    (fun h => absurd h (by decide +kernel)) fuel ra S (fun h => absurd h frameless) hrun
+    fuel ra S (fun h => absurd h frameless) hrun
 
 end ColdStore
 

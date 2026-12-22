@@ -332,7 +332,7 @@ def DivOutcome (base : BitVec 64) (im : ByteArray) (ir : PackedIrProg) (sys : Sy
 
 theorem outcome {im : ByteArray} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {w32 sg q : Bool} {d : Fin 10} {y : UInt64} {b' : CodeBuf} {n p jz jo : Nat}
-    (hsize : st.vm.regs.size = 11) (hrel : Boundary s st (n + 1))
+    (hsize : 11 ≤ st.vm.regs.size) (hrel : Boundary s st (n + 1))
     (guest : DivGuest ir sys st w32 sg q d y)
     (host : DivHost base im d.val.toUInt8 s b' p jz jo (isZero w32 y)
       (sg && isMin w32 (st.vm.getReg d.val.toUInt8) && isM1 w32 y)
@@ -405,6 +405,8 @@ def signedSlot : IrOpView → Bool
   | .alu64Imm aop _ _ | .alu64Reg aop _ _ | .alu32Imm aop _ _ | .alu32Reg aop _ _ => aop == .sdiv || aop == .smod
   | _ => false
 
+theorem divOp_add (sg q : Bool) : (divOp sg q == .add) = false := by cases sg <;> cases q <;> rfl
+
 theorem divOp_of {aop : AluOp} (h : trapFree aop = false) :
     ∃ sg q, aop = divOp sg q ∧ (aop == .sdiv || aop == .smod) = sg := by
   cases aop <;> first
@@ -440,7 +442,7 @@ def ovfSite (ver : Version) (op : IrOpView) : Bool :=
 theorem sim_div (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv}
     {i n jz jo : Nat} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {s : ArmState}
     (hwf : OperandWf ir) (hver : env.ver = ir.version)
-    (hdiv : divSlot (ir.getSlot st.vm.pc) = true) (hsize : st.vm.regs.size = 11)
+    (hdiv : divSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (Lz : zeroSite ir.version (ir.getSlot st.vm.pc) = true →
@@ -462,7 +464,7 @@ theorem sim_div (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env :
     have hd : dst.toNat < 10 := hok.elim id fun h => absurd h.1.2 (by cases sg <;> cases q <;> decide)
     obtain ⟨d, rfl⟩ := fin_of hd
     simp only [ovfSite, zeroSite, zeroBits, signedSlot, hsg, ← Bool.and_assoc] at Lo Lz
-    simp only [emitOpToBuf, measureOpWords, hver, (emitAlu64Imm_div _ _ _ _ _ _ _ _).1,
+    simp only [emitOpToBuf, measureOpWords, divOp_add, Bool.and_false, Bool.false_eq_true, ↓reduceIte, hver, (emitAlu64Imm_div _ _ _ _ _ _ _ _).1,
       (emitAlu64Imm_div b ir.version sg q d.val.toUInt8 imm 0 0).2] at ext Lz Lo ⊢
     refine outcome hsize hrel (guest_imm64 hcu hpc hcold hop) (divImm_host false sg q _ _ hd
       (boundaryReg hrel (by omega)) rfl rfl (fun h => ?_) here ext Lz Lo)

@@ -145,7 +145,7 @@ theorem callReg_emit (b : CodeBuf) (emv : EmitEnv) (pc : Nat) (reg : Reg) :
 theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {reg : Reg}
     (hop : ir.getSlot st.vm.pc = .callReg reg) (hreg : reg.toNat < 11) (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
     (hmax : ir.cfg.maxCallDepth < 2 ^ 64) (hbump : callStackBumpBytes ir.version ir.cfg < 2 ^ 64) (hslots : ir.numSlots < 2 ^ 62)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callReg reg)) cb) (hat : AtWord base img i s) {jd jv jh : Nat}
     (Ld : Link cb offs (emv.callDepthStubOf st.vm.pc) i (measureOpWords emv st.vm.pc (.callReg reg)) jd 18)

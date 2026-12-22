@@ -338,7 +338,7 @@ def reachBits (env : EmitEnv) (tgt : UInt32) : IrOpView → Nat
 theorem sim_branch (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv}
     {i j n : Nat} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {s : ArmState}
     (hwf : OperandWf ir) (hver : env.ver = ir.version)
-    (hb : branchSlot (ir.getSlot st.vm.pc) = true) (hsize : st.vm.regs.size = 11)
+    (hb : branchSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
     (hcu : ((ir.getSlot st.vm.pc).maxCu : Int) ≤ st.vm.cu.toInt) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st (n + (ir.getSlot st.vm.pc).maxCu)) (hw : CodeBufFixupsWf b)
@@ -398,7 +398,7 @@ theorem sim_branch (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {en
   case fusedCmpBranch is32 isImm aop cond dst src off aluImm cmpImm =>
     simp only [IrOpView.operandOk, wregOk, rregOk, Bool.and_eq_true, Bool.or_eq_true,
       decide_eq_true_eq] at hok
-    obtain ⟨⟨⟨⟨hd, hsrc⟩, hclass⟩, _⟩, _⟩ := hok
+    obtain ⟨⟨⟨⟨⟨-, hd⟩, hsrc⟩, hclass⟩, _⟩, _⟩ := hok
     have hd11 : dst.toNat < 11 := by omega
     have hsrc' : isImm = false → src.toNat < 11 := fun e => hsrc.resolve_left (by rw [e]; decide)
     have hda := boundaryReg hrel hd11

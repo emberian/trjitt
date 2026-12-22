@@ -94,7 +94,7 @@ def Stands (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) 
     in from an indirect call, the way back into it from a callee, and one guest step. -/
 structure ColdTo (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : Prop where
   broke : ∀ i, i < plan.blocks.size → BrokeTo O ir plan H base sp ra fb i
-  land  : ∀ {st : PackedIrState} {s : ArmState}, plan.hasCallReg = true → Landed ir plan env base sp ra fb st s → ∀ g, ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ W st t
+  land  : ∀ {st : PackedIrState} {s : ArmState}, CallxLive ir plan → Landed ir plan env base sp ra fb st s → ∀ g, ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ W st t
   back  : ∀ {st : PackedIrState} {s : ArmState}, Resumed ir plan env base sp ra fb st s → ∀ g, ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb W st (t, g)
   text  : ∀ {st : PackedIrState} {s : ArmState}, Guest ir sys st (.of st.vm) → W st s →
     (∃ (st' : PackedIrState) (k : Nat) (t : ArmState), stepPackedIr ir sys st = .cont st' ∧ StepN (oracleMachine H) k (s, .of st.vm) (t, .of st'.vm) ∧
@@ -110,7 +110,7 @@ abbrev Cold (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.versi
 structure Ends (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) : Prop where
   observed : ∀ {code vm t}, O code vm t → Observed env.ctx sp ra code vm t
   failed   : ∀ {code vm t}, code ≠ .ok → Observed env.ctx sp ra code vm t → O code vm t
-  other    : ∀ {st vm t}, stepPackedIr ir sys st = .halt .ok vm → st.vm.regs.size = 11 → (AtExit ir st → 0 < st.vm.frames.size) →
+  other    : ∀ {st vm t}, stepPackedIr ir sys st = .halt .ok vm → 11 ≤ st.vm.regs.size → (AtExit ir st → 0 < st.vm.frames.size) →
                Observed env.ctx sp ra .ok vm t → O .ok vm t
   exit     : ∀ {st : PackedIrState} {L : X64HostOracle.HostLayout} {s t : ArmState}, EnvWf env → HostMem ir.version env L st.vm.mem fb.toNat s → Arm64FaultPath.EndKept env.ctx s.mem t →
                Observed env.ctx sp ra .ok { st.vm with cu := st.vm.cu - 1 } t → O .ok { st.vm with cu := st.vm.cu - 1 } t
@@ -118,7 +118,7 @@ structure Ends (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrPr
 theorem Ends.refl : Ends (Observed env.ctx sp ra) ir plan env sys base sp ra fb := ⟨id, fun _ h => h, fun _ _ _ h => h, fun _ _ _ h => h⟩
 
 theorem Ends.halted (hO : Ends O ir plan env sys base sp ra fb) {st : PackedIrState} {code : ExitCode} {vm : VmState} {t : ArmState} (hs : stepPackedIr ir sys st = .halt code vm)
-    (hz : st.vm.regs.size = 11) (hx : code = .ok → AtExit ir st → 0 < st.vm.frames.size) (ho : Observed env.ctx sp ra code vm t) : O code vm t := by
+    (hz : 11 ≤ st.vm.regs.size) (hx : code = .ok → AtExit ir st → 0 < st.vm.frames.size) (ho : Observed env.ctx sp ra code vm t) : O code vm t := by
   by_cases e : code = .ok
   · subst e; exact hO.other hs hz (hx rfl) ho
   · exact hO.failed e ho
@@ -133,7 +133,7 @@ theorem past_not_ok {st : PackedIrState} {code : ExitCode} {vm : VmState} (h : i
 /-- **The simulation relation.** -/
 inductive Rel (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState) (m : ArmState × HostSide) : Prop
   /-- The C caller has just called the image. -/
-  | start (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
+  | start (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
       (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1)
   | block (i : Nat) (G : Guest ir sys st m.2) (h : AtBlock ir plan env base sp ra fb i st m.1)
   /-- In front of a slot. -/
@@ -410,7 +410,9 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   have hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h := fun h e => hsc ⟨h, e⟩
   have G' : ∀ {c : Nat} {st' : PackedIrState}, ExtMemLayoutEq st.vm.mem st'.vm.mem → Took ir sys c st st' → Guest ir sys st' m.2 :=
     fun lay took => G.step hcu (A.num X) A.live.cold (by rw [A.pc]; exact hns) lay took
-  have R := A.step X m.2 hok hns (G.framePos X)
+  have R := A.step X m.2 hok hns (fun r h => by
+    have h' : ir.getSlot st.vm.pc = .callReg r := by rw [A.pc]; exact h
+    exact ⟨(X.cov.callx (A.num X) h').1, Reach.runs_callReg X.sysWf.pcWf G.reach (A.num X) h' _⟩) (G.framePos X)
   cases R with
   | on hc took run lay pc cu live =>
     rw [A.pc] at hc live
@@ -534,7 +536,7 @@ theorem block_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
 
 /-- **From the C caller** to the entry block. -/
 theorem start_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {vm : VmState} (he : EntryState ir vm)
-    (hz : vm.regs.size = 11) {m : ArmState × HostSide} (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) :
+    (hz : 11 ≤ vm.regs.size) {m : ArmState × HostSide} (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) :
     Moves O ir plan H base sp ra fb W { vm := vm } m := by
   obtain ⟨j, hj, hs, hE⟩ := X.cov.entry
   obtain ⟨w, z, ext⟩ := X.cov.fits.prologue
@@ -606,7 +608,7 @@ def coveredSim (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base
 /-- **Whole runs.** A C call of a covered program's image returns to the C caller, who sees `O`, unless the
     guest's own fuel ran out first. -/
 theorem covered_ends (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) (fuel : Nat) {vm vmF : VmState}
-    {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp)
+    {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp)
     (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ O code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
   packedSegmentSim_whole_run (coveredSim X hO hcold) fuel vm m (Rel.start vm rfl he hz hg hF hsp hat C) hrun
@@ -614,7 +616,7 @@ theorem covered_ends (X : Setting ir plan H base fb) (hO : Ends O ir plan env sy
 /-- **Whole runs.** A C call of a covered program's image returns with the exit code, meter, halt pc and result
     of the guest's run, unless the guest's own fuel ran out first. -/
 theorem covered_whole_run (X : Setting ir plan H base fb) (hcold : Cold ir plan H base sp ra fb W) (fuel : Nat) {vm vmF : VmState}
-    {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp)
+    {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp)
     (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ Observed env.ctx sp ra code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
   covered_ends X .refl hcold fuel he hz hg hF hsp hat C hrun

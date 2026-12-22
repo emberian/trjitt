@@ -7,7 +7,7 @@ import Trjitt.Backend.Arm64StxSlot
 `applyArm64Fixups` writes a branch displacement into every word the driver recorded, truncating it
 to the field. `relocOk` is the check that no displacement was truncated: over the final buffer and
 its resolved targets, every recorded word lies in bounds and apart from the others, its target is
-resolved to a word address, and the distance fits the field with `slack` words to spare. It is a
+resolved to a word address, and the distance fits the field with `slackOf` words to spare. It is a
 computable function of what `compileArm64Full` returns.
 
 From it alone, `relocOk_site` gives the `BranchSite` of any relocated word anywhere in the buffer,
@@ -37,13 +37,17 @@ def kindBits (kind : UInt8) : Option Nat :=
     every word of it. -/
 abbrev slack : Nat := 32
 
+/-- The slack of a reach. A `TBZ` reaches 32 KiB, and the driver chooses its sites by an estimate with little to spare:
+    a block of 8165 words may end in a `TBZ` back to its start. Its slot has at most 3 words. -/
+def slackOf (bits : Nat) : Nat := if bits = 13 then 3 else slack
+
 /-- One recorded word: its target is resolved, both are word aligned, and the distance fits. -/
 def reaches (offs : Array UInt32) (f : Fixup) : Bool :=
   let i := f.1.toNat / 4
   let j := offs[f.2.1.toNat]!.toNat / 4
   f.1.toNat % 4 == 0 && decide (f.2.1.toNat < offs.size) && offs[f.2.1.toNat]!.toNat % 4 == 0 &&
   match kindBits f.2.2 with
-  | some bits => decide (i + slack ≤ j + 2 ^ bits) && decide (j + slack ≤ i + 2 ^ bits)
+  | some bits => decide (i + slackOf bits ≤ j + 2 ^ bits) && decide (j + slackOf bits ≤ i + 2 ^ bits)
   | none => decide (4 * i ≤ 4 * j + 2 ^ 20) && decide (4 * j < 4 * i + 2 ^ 20)
 
 /-- The recorded words follow one another without overlap and end inside the buffer. -/
@@ -56,6 +60,11 @@ def chained (size : Nat) : List Fixup → Bool
 def relocOk (cb : CodeBuf) (offs : Array UInt32) : Bool :=
   decide (cb.bytes.size < 2 ^ 32) && chained cb.bytes.size cb.fixups.toList &&
     cb.fixups.toList.all (reaches offs)
+
+/-- The longest `TBZ` the driver emits: a block of 8165 words at offset 128 that ends in a bit test back to its start counts 8191 in
+    `partitionIslands` (24 for the reserve, one for the jump at the end of an island, one for the far form of the test). It is in reach with the
+    slack of its slot. With `slack` it would not be. -/
+theorem tbz_longest : 8165 + 24 + 1 + 1 < 8192 ∧ reaches #[128] (128 + 4 * 8164, 0, 8) = true ∧ ¬ 8164 + slack ≤ 2 ^ 13 := by decide
 
 theorem chained_wf {size : Nat} : ∀ {fs : List Fixup}, chained size fs = true →
     (∀ f ∈ fs, f.1.toNat + 4 ≤ size) ∧ FixupListSorted fs
@@ -95,7 +104,8 @@ theorem relocOk_small (R : relocOk cb offs = true) : cb.bytes.size < 2 ^ 32 := b
 
 theorem relocOk_link (R : relocOk cb offs = true) (ext : CodeBufExtends (emitFixupWord b op tgt kind) cb)
     (hk : kindBits kind = some bits) (hs : b.bytes.size = 4 * q) (h1 : i ≤ q) (h2 : q < i + len)
-    (hlen : len ≤ slack) : Link cb offs tgt i len (wordOf offs tgt) bits := by
+    (hlen : len ≤ slack) (h13 : bits = 13 → len ≤ 3 := by intro h; first | omega | exact absurd h (by decide)) :
+    Link cb offs tgt i len (wordOf offs tgt) bits := by
   have hle := ext.bytesPrefix.1
   rw [emitFixupWord_size] at hle
   have hsm := (relocOk_small R)
@@ -116,13 +126,18 @@ theorem relocOk_link (R : relocOk cb offs = true) (ext : CodeBufExtends (emitFix
   unfold wordOf
   generalize offs[tgt.toNat]!.toNat / 4 = j at *
   generalize 2 ^ bits = B at *
-  simp only [slack] at hlen hlo hhi
+  have hs : len ≤ slackOf bits := by
+    unfold slackOf
+    split
+    · exact h13 ‹_›
+    · exact hlen
+  generalize slackOf bits = sl at *
   omega
 
 theorem relocOk_site (R : relocOk cb offs = true) (ext : CodeBufExtends (emitFixupWord b op tgt kind) cb)
     (hk : kindBits kind = some bits) (hs : b.bytes.size = 4 * q) {b' : CodeBuf}
     (hs' : b'.bytes.size = 4 * q) : BranchSite b' cb offs tgt q (wordOf offs tgt) bits := by
-  have L := relocOk_link R (i := q) (len := 1) ext hk hs (Nat.le_refl _) (by omega) (by decide)
+  have L := relocOk_link R (i := q) (len := 1) ext hk hs (Nat.le_refl _) (by omega) (by decide) (fun _ => by decide)
   have hle := ext.bytesPrefix.1
   rw [emitFixupWord_size] at hle
   have hr := L.reach q (Nat.le_refl _) (by omega)
@@ -161,7 +176,7 @@ variable {base : BitVec 64} {b cb : CodeBuf} {offs : Array UInt32} {i n : Nat} {
 theorem ldx_slot_linked (R : relocOk cb offs = true)
     (hop : ir.getSlot st.vm.pc = .ldx w dst src off) (hd : dst.toNat < 10) (hs : src.toNat < 11)
     (hg : ir.cfg.enableStackFrameGaps = false)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.ldx w dst src off)) cb)
@@ -304,7 +319,7 @@ theorem divImm_links (R : relocOk cb offs = true) {w32 sg q m1 zero : Bool} {rd 
 /-- **Every dividing slot in the relocated image.** The stubs are where the slot's two fault targets
     resolve to. -/
 theorem sim_div_linked (R : relocOk cb offs = true) (hwf : OperandWf ir) (hver : emv.ver = ir.version)
-    (hdiv : divSlot (ir.getSlot st.vm.pc) = true) (hsize : st.vm.regs.size = 11)
+    (hdiv : divSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (ir.getSlot st.vm.pc)) cb)
@@ -324,7 +339,7 @@ theorem sim_div_linked (R : relocOk cb offs = true) (hwf : OperandWf ir) (hver :
       obtain ⟨sg, q, rfl, hsg⟩ := divOp_of hdiv <;>
       simp only [ovfSite, zeroSite, zeroBits, signedSlot, hsg, ← Bool.and_assoc, Bool.and_true, forall_const]
     case alu64Imm dst imm =>
-      simp only [emitOpToBuf, measureOpWords, hver, (emitAlu64Imm_div _ _ _ _ _ _ _ _).1,
+      simp only [emitOpToBuf, measureOpWords, divOp_add, Bool.and_false, Bool.false_eq_true, ↓reduceIte, hver, (emitAlu64Imm_div _ _ _ _ _ _ _ _).1,
         (emitAlu64Imm_div b ir.version sg q dst imm 0 0).2] at ext ⊢
       exact divImm_links R ext hsz
     case alu32Imm dst imm =>
@@ -344,6 +359,7 @@ theorem sim_div_linked (R : relocOk cb offs = true) (hwf : OperandWf ir) (hver :
 end Slots
 
 #trjitt_verify_axioms relocOk_wf
+#trjitt_verify_axioms tbz_longest
 #trjitt_verify_axioms relocOk_link
 #trjitt_verify_axioms relocOk_site
 #trjitt_verify_axioms ldx_slot_linked

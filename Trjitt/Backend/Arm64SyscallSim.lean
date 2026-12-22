@@ -137,7 +137,7 @@ def SyscallOutcome (H : HostCallContract ver env sys) (base : BitVec 64) (im : B
     make it, so the meter the host sees is exact. -/
 theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     (hop : ir.getSlot st.vm.pc = .callSyscall hash) (hsys : TargetSyscallWf sys)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st 1) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callSyscall hash)) cb) (hat : AtWord base img i s) {jh jt : Nat}
     (Lh : Link cb offs emv.helperSyscall i (measureOpWords emv st.vm.pc (.callSyscall hash)) jh 25)
@@ -217,7 +217,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     unfold VmState.getReg
     rw [n4]; rfl
   obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base jh fb.toNat fixed t3 p3 f3.err a3
-    (fun k hk => fetch_prog pr3 (hh k hk)) I.site.wf hg3 hL (Nat.le_of_eq hsize.symm)
+    (fun k hk => fetch_prog pr3 (hh k hk)) I.site.wf hg3 hL hsize
     (htr.congr I.site.wf (fun x hx => mem3 x (by have := I.site.wf.ready_apart hx; omega)))
     ((o3 _ (by decide) (by decide) (by decide)).trans hx)
     (congrArg BitVec.toNat ((o3 _ (by decide) (by decide) (by decide)).trans I.inv.fp))
@@ -296,7 +296,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
   | cont vm' =>
     rw [hs] at hres guest
     obtain ⟨hec, hholds, L', hmap, hfix, hstk⟩ := hres
-    obtain ⟨hwf', hpc', hfr⟩ := hsys.pcWf hash (syscallVm st) vm' (Nat.le_of_eq hsize.symm) hs
+    obtain ⟨hwf', hpc', hfr⟩ := hsys.pcWf hash (syscallVm st) vm' hsize hs
     have hg' : g' = .of vm' := hside vm' hs
     subst hg'
     have hstk' : L'.flatPtr .stack = arena.stackPtr := hstk.trans (hp .stack)

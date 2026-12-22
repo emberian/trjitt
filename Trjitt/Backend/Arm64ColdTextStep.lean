@@ -159,7 +159,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     refine Go.trans (midhalt_run M g0 (vm := vm) (.inr (.inl ⟨.inl rfl, rfl⟩)) (by rw [show regOf vm = regOf st.vm from by unfold regOf; rw [h1], h2, h3]; exact h2')) fun u3 h3' => ?_
     exact Setting.leave X Fx.2.2.2.1 Rt.caller g0 (k := 5) h3'
   -- on at another slot, with the memory and the frames as they are
-  have onward : ∀ {st' : PackedIrState} {HL' : HostLayout}, stepPackedIr ir sys st = .cont st' → HL'.flatPtr = HL.flatPtr → st'.vm.frames = st.vm.frames → st'.vm.regs.size = 11 →
+  have onward : ∀ {st' : PackedIrState} {HL' : HostLayout}, stepPackedIr ir sys st = .cont st' → HL'.flatPtr = HL.flatPtr → st'.vm.frames = st.vm.frames → 11 ≤ st'.vm.regs.size →
       st'.coldMidBlock = (!ir.isLeader st'.vm.pc) → st'.vm.pc ≤ ir.numSlots → HostSide.of st'.vm = .of st.vm →
       (st'.vm.mem.stack.data.size = st.vm.mem.stack.data.size ∧ st'.vm.mem.stack.writable = st.vm.mem.stack.writable) →
       OGo H (.of st.vm) s (Cold ir.version env sps fb lr dep E base (image ir plan) HL' st'.vm.mem (regOf st'.vm) st'.vm.pc 2#64 rf st'.vm.cu.toBitVec rd (Tf ir plan (lid (coreN ir plan) 15))) → Moved O ir plan H base sp ra fb st s := by
@@ -215,8 +215,8 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
         obtain ⟨K, -, -⟩ := straight_kept (sys := sys) he0 (hstep ▸ ho)
         obtain ⟨k, t, r1, HL', e1, hc⟩ := run
         have lay := Trjitt.Backend.Arm64SlowMem.layout_flat K.layout .stack
-        exact onward (HL' := HL') ho e1 K.frames (K.size.trans hz) T1.cold T1.le side ⟨lay.2.1, lay.2.2⟩ (OGo.trans ⟨k, t, r1, hc⟩ fun u hu => (again_run C.next g0 hu).lift.mono fun u2 h2 => by
-          rwa [ite_eq_left ⟨by rw [mid_some hcr]; rfl, rfl⟩] at h2)
+        exact onward (HL' := HL') ho e1 K.frames (Nat.le_trans hz (Nat.le_of_eq K.size.symm)) T1.cold T1.le side ⟨lay.2.1, lay.2.2⟩ (OGo.trans ⟨k, t, r1, hc⟩ fun u hu => (again_run C.next g0 hu).lift.mono fun u2 h2 => by
+          rwa [ite_eq_left ⟨by rw [mid_some hcr.1]; rfl, rfl⟩] at h2)
       | halt code vm =>
         rw [ho] at run
         obtain ⟨k, t, r1, h1, h2, h3, HL', j, hj, hc⟩ := run
@@ -305,8 +305,8 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       have rel : Boundary v st (0 + 1) := ov.boundary onv rfl
       have cal : Caller env.ctx sp ra fb v.mem := Rt.callerAt X ov.held
       have run' := (stepN_oracle H (.of st.vm) run).trans (stepN_oracle H (.of st.vm) run2)
-      have size' : (returned st st.vm.frames.back!).vm.regs.size = 11 := by
-        show (VmState.setReg _ _ _).regs.size = 11
+      have size' : 11 ≤ (returned st st.vm.frames.back!).vm.regs.size := by
+        show 11 ≤ (VmState.setReg _ _ _).regs.size
         simp only [VmState.setReg, Array.size_set!]
         exact hz
       have B := F.last h0
@@ -402,7 +402,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     have help := X.cov.fits.syscallHelper (base := base) (by rw [hv.2]; exact hwf.noGaps) hsc A.on.at'.1
     rw [hv.1] at help
     obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base (fidWord ir plan 10) fb.toNat (fixedFrame4K ir.version plan.cfg) u A.on.at'.2 A.on.err
-      (align_of A.on (by rw [show Sy.G _ 31#5 = _ from A.sp]; exact g0.align16)) help X.wf A.held.host.mapped A.held.host.fixed (Nat.le_of_eq hz.symm) A.held.host.ready
+      (align_of A.on (by rw [show Sy.G _ 31#5 = _ from A.sp]; exact g0.align16)) help X.wf A.held.host.mapped A.held.host.fixed hz A.held.host.ready
       ((A.on.gpr _).trans A.ctx) (congrArg BitVec.toNat ((A.on.gpr _).trans A.fb)) (by rw [u31, lines.sp16]; omega) (by rw [u31, lines.sp16]; omega) (by omega)
       (fun k => (A.on.gpr _).trans ((A.regs k.val k.isLt).trans (by
         unfold regOf; rfl))) ((A.on.gpr _).trans A.cu) (by
@@ -441,7 +441,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     | cont vm' =>
       rw [hans] at res es
       obtain ⟨hec, hholds, L', hmap, hfix, hstk⟩ := res
-      obtain ⟨hwf', hpc', hfr⟩ := X.sysWf.pcWf hash (syscallVm st) vm' (Nat.le_of_eq hz.symm) hans
+      obtain ⟨hwf', hpc', hfr⟩ := X.sysWf.pcWf hash (syscallVm st) vm' hz hans
       have hpc' : vm'.pc = st.vm.pc + 1 := hpc'
       have hg' : g' = .of vm' := side vm' hans
       subst hg'
@@ -466,7 +466,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
         show vm'.pc ≤ _ ∧ (vm'.pc < _ → ir.isLeader vm'.pc = true)
         rw [hpc']; exact haf
       obtain ⟨k6, t6, r6, S⟩ := disp_stands (H := H) X hO hcr TT (st := st') on5.at' (rel5 on5 s5 hholds) I' (by show FramesOk ir plan o0 vm'.frames; rw [show vm'.frames = st.vm.frames from hfr]; exact F0) (by rw [m5]; exact cal5)
-        (X.sysRegs hsc (vm := syscallVm st) hz hans) (fun hp => by show (!ir.isLeader vm'.pc) = false; rw [show ir.isLeader vm'.pc = true from place.2 hp]; rfl) (by show r (.GPR 13#5) t5 = BitVec.ofNat 64 vm'.pc; rw [on5.gpr, hpc']; exact h13) place (.of vm')
+        (X.sysWf.pcWf _ (syscallVm st) _ hz hans).1 (fun hp => by show (!ir.isLeader vm'.pc) = false; rw [show ir.isLeader vm'.pc = true from place.2 hp]; rfl) (by show r (.GPR 13#5) t5 = BitVec.ofNat 64 vm'.pc; rw [on5.gpr, hpc']; exact h13) place (.of vm')
       exact .inl ⟨st', _, t6, hstep.trans es, (((stepN_oracle H _ run).trans r4).trans (stepN_oracle H _ r5)).trans r6, (X.sysWf.stack hans).2, S⟩
     | halt code vm' =>
       rw [hans] at res es
@@ -512,7 +512,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   | _ => exact absurd trivial hst
 
 /-- **The stepper keeps what a program asks of it.** -/
-theorem cold_of (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hB : ∀ i, i < plan.blocks.size → BrokeTo O ir plan H base sp ra fb i) (hT : plan.hasCallReg = true → TextOk ir plan) :
+theorem cold_of (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hB : ∀ i, i < plan.blocks.size → BrokeTo O ir plan H base sp ra fb i) (hT : CallxLive ir plan → TextOk ir plan) :
     ColdTo O ir plan H base sp ra fb (InText ir plan env base sp ra fb) where
   broke := hB
   land hcr L g := landed_text X hcr (hT hcr).table L g

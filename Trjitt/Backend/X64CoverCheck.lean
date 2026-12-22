@@ -175,7 +175,7 @@ theorem slotB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {ver : Version} 
   | fusedCmpBranch w32 isImm op cond d src off a c =>
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
     obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, -⟩, -⟩ := hw
-    obtain ⟨f, rfl⟩ := fin_reg h1
+    obtain ⟨f, rfl⟩ := fin_reg h1.2
     exact .op (.fused w32 isImm op cond f src off a c h3 fun hi => lt11 (by rw [hi] at h2; exact h2))
   | nop c => exact .nop c
   | checkedWindow ws wr base mo span =>
@@ -389,7 +389,7 @@ theorem nativeB_sound {ver : Version} {n pc : Nat} {op : IrOpView} (hw : op.oper
   | fusedCmpBranch w32 isImm op cond d src off a c =>
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
     obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, -⟩, -⟩ := hw
-    obtain ⟨f, rfl⟩ := fin_reg h1
+    obtain ⟨f, rfl⟩ := fin_reg h1.2
     exact .fused w32 isImm op cond f src off a c h3 (fun hi => lt11 (by rw [hi] at h2; exact h2))
   | nop c =>
     refine .nop c ?_
@@ -613,7 +613,7 @@ theorem branchyB_sound {ver : Version} {n pc : Nat} {op : IrOpView} (hw : op.ope
   | jcc32Reg c d src off => simp only [IrOpView.operandOk, Bool.and_eq_true] at hw; exact .jcc (.reg32 c d src off (lt11 hw.1.1) (lt11 hw.1.2))
   | fusedCmpBranch w32 isImm op cond d src off a c =>
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
-    obtain ⟨f, rfl⟩ := fin_reg hw.1.1.1.1
+    obtain ⟨f, rfl⟩ := fin_reg hw.1.1.1.1.2
     exact .fused w32 isImm op cond f src off a c
   | _ => cases h
 

@@ -142,6 +142,14 @@ import Trjitt.Backend.Arm64Adequacy
 import Trjitt.Backend.Arm64OpSim
 import Trjitt.Backend.Arm64SliceSim
 import Trjitt.Backend.Arm64WholeSim
+import Trjitt.Backend.Arm64WholeSimWitness
+import Trjitt.Backend.Arm64OpSimWide
+import Trjitt.Backend.Arm64WideStub
+import Trjitt.Backend.Arm64EmptyEntry
+import Trjitt.Backend.Arm64AdequacyBundle
+import Trjitt.Backend.CallxLive
+import Trjitt.Backend.Arm64RelocIds
+import Trjitt.Backend.Arm64ImageFits
 import Trjitt.Backend.Arm64Rel
 import Trjitt.Backend.Arm64RelWitness
 import Trjitt.Backend.Arm64ByteOrder

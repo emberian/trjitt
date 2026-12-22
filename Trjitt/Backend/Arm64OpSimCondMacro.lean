@@ -84,7 +84,7 @@ def ShortStep (base : BitVec 64) (img : ByteArray) (ir : PackedIrProg) (sys : Sy
 
 /-- **Every macro of the list**, wherever its words sit in the relocated image. -/
 theorem sim_condMacro (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
-    {st : PackedIrState} {s : ArmState} (hwf : OperandWf ir) (hm : condSlot (ir.getSlot st.vm.pc) = true) (hsize : st.vm.regs.size = 11)
+    {st : PackedIrState} {s : ArmState} (hwf : OperandWf ir) (hm : condSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
     (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hfund : (((ir.getSlot st.vm.pc).maxCu : Nat) : Int) ≤ st.vm.cu.toInt) (hrel : Boundary s st (n + (ir.getSlot st.vm.pc).maxCu))
     (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b env st.vm.pc (ir.getSlot st.vm.pc)) cb)

@@ -420,7 +420,7 @@ def buf0 : CodeBuf where
   fixupData := FixupSlab.emptyWithCapacity (plan.blocks.size * 3 + 64)
 
 def entryTgt : UInt32 :=
-  if plan.entryBlockId.toNat < plan.blocks.size then plan.entryBlockId else pcToBlk ir plan plan.entryPc.toNat
+  if ir.getSlot ir.entryPc == .empty then fid plan 6 else if plan.entryBlockId.toNat < plan.blocks.size then plan.entryBlockId else pcToBlk ir plan plan.entryPc.toNat
 
 /-- Behind the prologue. -/
 def start : ColdSt where
@@ -453,9 +453,7 @@ def epilogues (p : Cur) : Cur :=
   let p := put (fid plan 5) (ep .invalidCallTarget) <| put (fid plan 4) (ep .callDepthExceeded) <|
     put (fid plan 3) (ep .accessViolation) <| put (fid plan 2) (ep .divByZeroOrOverflow) <|
     put (fid plan 1) (ep .outOfCompute) <| put (fid plan 0) (ep .ok) p
-  let p := put (fid plan 6) (fun b => ep .executionOverrun
-    ((emitBcondToTarget (((emitMovImm64ToBuf b xTmp1 (UInt64.ofNat ir.numSlots)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)).emitArm64Word
-      (Arm64Emit.encodeCmpImm64 xCu 0#12)) Cond.le (fid plan 1) true).emitArm64Word (encodeSubImm64 xCu xCu 1#12))) p
+  let p := put (fid plan 6) (emitStopEntry · (fid plan 14) (fid plan 1) (if ir.getSlot ir.entryPc == .empty then ir.entryPc else ir.numSlots) (ir.getSlot ir.entryPc == .empty)) p
   put (fid plan 14) emitCommonEpilogueToBuf (put (fid plan 7) (emitBToTarget · (fid plan 14)) p)
 
 def loadHelper (p : Cur) : Cur :=
@@ -858,8 +856,8 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) 
     rw [Id.run_bind, Id.run_pure]
     dsimp (config := {zeta := false}) only [coldView]
     extract_lets o1 s1 b0 s2 g1 s3 g2 s4 tb1 s5 fc1 s6 pb1 s7 pn1 s8 sb1 s9 sn1 s10 db1 s11 dn1 pool1
-      b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 jp
-    have h1 : (b15, (b14.recordTarget (b13.recordTarget (b12.recordTarget (b11.recordTarget (b6.recordTarget (b5.recordTarget (b4.recordTarget (b3.recordTarget (b2.recordTarget (b1.recordTarget (b0.recordTarget o1 epOk).2 epOoc).2 epDiv).2 epAv).2 epCallDepth).2 epInvalid).2 epOverrun).2 epSys).2 epCommon).2 hLoad).2 hStore).2) = storeHelper plan (loadHelper plan (epilogues ir plan (t.buf, t.offs))) := by kernel_rfl
+      b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 jp
+    have h1 : (b11, (b10.recordTarget (b9.recordTarget (b8.recordTarget (b7.recordTarget (b6.recordTarget (b5.recordTarget (b4.recordTarget (b3.recordTarget (b2.recordTarget (b1.recordTarget (b0.recordTarget o1 epOk).2 epOoc).2 epDiv).2 epAv).2 epCallDepth).2 epInvalid).2 epOverrun).2 epSys).2 epCommon).2 hLoad).2 hStore).2) = storeHelper plan (loadHelper plan (epilogues ir plan (t.buf, t.offs))) := by kernel_rfl
     have key : ∀ pool e m, (jp () pool e m).run = (callxTail ir plan e m (stepper ir plan (coldUses t) pool (deoptTable plan t.deoptN t.deopt (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure (faultTable plan t.count t.table (winStoreHelper plan t.wr (winLoadHelper plan t.ld (helpers ir plan (t.buf, t.offs)))))))))) := ?_
     · unfold finish midPool
       by_cases hcr : plan.hasCallReg = true
@@ -869,10 +867,10 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) 
     unfold helpers
     rw [← h1]
     clear h1
-    dsimp (config := {zeta := false}) only [jp, b16]
-    generalize (b14.recordTarget (b13.recordTarget (b12.recordTarget (b11.recordTarget (b6.recordTarget (b5.recordTarget (b4.recordTarget (b3.recordTarget (b2.recordTarget (b1.recordTarget (b0.recordTarget o1 epOk).2 epOoc).2 epDiv).2 epAv).2 epCallDepth).2 epInvalid).2 epOverrun).2 epSys).2 epCommon).2 hLoad).2 hStore).2 = o
-    clear_value b15
-    generalize b15 = b
+    dsimp (config := {zeta := false}) only [jp, b12]
+    generalize (b10.recordTarget (b9.recordTarget (b8.recordTarget (b7.recordTarget (b6.recordTarget (b5.recordTarget (b4.recordTarget (b3.recordTarget (b2.recordTarget (b1.recordTarget (b0.recordTarget o1 epOk).2 epOoc).2 epDiv).2 epAv).2 epCallDepth).2 epInvalid).2 epOverrun).2 epSys).2 epCommon).2 hLoad).2 hStore).2 = o
+    clear_value b11
+    generalize b11 = b
     have hm : midCfg = Arm64Driver.midCfg ir plan := rfl
     clear_value midCfg
     subst hm

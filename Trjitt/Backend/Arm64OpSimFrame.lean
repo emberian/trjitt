@@ -376,31 +376,71 @@ theorem invSim_frame (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
 /-- Registers a frame bump may write. -/
 def bumpMask : UInt32 := regBit (gprOf 10).toNat ||| (regBit xFrameTop.toNat ||| regBit xTmp1.toNat)
 
-/-- **`frameBump`** (`add64 r10, imm` on versions with manual frames): `r10` and the pinned
+/-- The two forms of a manual frame bump: `add64 r10, imm`, and `frameBump`. -/
+def bumpOf : IrOpView → Option Int32
+  | .frameBump delta => some delta
+  | .alu64Imm aop dst imm => if dst == 10 && aop == .add then some imm else none
+  | _ => none
+
+theorem bumpOf_emit {op : IrOpView} {delta : Int32} (h : bumpOf op = some delta) (b : CodeBuf) (env : EmitEnv) (pc : Nat) :
+    emitOpToBuf b env pc op = emitFrameBumpToBuf b delta ∧ measureOpWords env pc op = measureFrameBumpWords delta := by
+  cases op <;> simp only [bumpOf, reduceCtorEq, Option.some.injEq] at h
+  · split at h
+    · rename_i hc
+      cases h
+      simp only [emitOpToBuf, measureOpWords, hc, ↓reduceIte]
+      exact ⟨trivial, trivial⟩
+    · cases h
+  · subst h; exact ⟨rfl, rfl⟩
+
+theorem bumpOf_meta {op : IrOpView} {delta : Int32} (h : bumpOf op = some delta) : op.maxCu = 1 ∧ op.slotSpan = 1 ∧ op.slotStride = 1 ∧ opSlotStride op = 1 := by
+  cases op <;> simp only [bumpOf, reduceCtorEq] at h <;> exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem guest_bump {op : IrOpView} {delta : Int32} (h : bumpOf op = some delta) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hop : ir.getSlot st.vm.pc = op) :
+    stepPackedIr ir sys st = .cont (wrote st 10 (st.vm.getReg 10 + sext32To64 delta) (st.vm.pc + 1)) := by
+  cases op with
+  | alu64Imm aop dst imm =>
+    simp only [bumpOf] at h
+    split at h
+    · rename_i hc
+      cases h
+      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      obtain ⟨rfl, hc⟩ := hc
+      cases aop <;> first | exact absurd hc (by decide) | exact guest_alu64Imm hcu hpc hcold hop rfl
+    · cases h
+  | frameBump d =>
+    simp only [bumpOf, Option.some.injEq] at h
+    subst h; exact guest_frameBump hcu hpc hcold hop
+  | _ => simp only [bumpOf, reduceCtorEq] at h
+
+/-- **A manual frame bump**: `r10` and the pinned
     register move together, so `HostInv` holds for the new `r10`. This is the only op besides
     calls and returns that writes `r10`. The position bounds of `FrameInv` are not among the
     conclusions: nothing bounds a manual bump. -/
-theorem slot_frameBump {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n : Nat}
-    {delta : Int32} (hop : ir.getSlot st.vm.pc = .frameBump delta)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+theorem slot_frameBump {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n : Nat} {op : IrOpView}
+    {delta : Int32} (hb : bumpOf op = some delta) (hop : ir.getSlot st.vm.pc = op)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i)
-    (ext : CodeBufExtends (emitOpToBuf b env st.vm.pc (.frameBump delta)) cb)
+    (ext : CodeBufExtends (emitOpToBuf b env st.vm.pc op) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s) (hI : Inv arena fixed calls fb ret st s) :
-    SlotStep (Keep (Inv arena fixed calls fb ret)) base (applyArm64Fixups cb offs) ir sys st s n
-      (st.vm.pc + 1) (i + measureOpWords env st.vm.pc (.frameBump delta)) := by
+    SlotStep (fun st s st' t => Arm64Frame defaultZoneMap bumpMask 0 s t ∧ st'.vm.mem = st.vm.mem ∧ st'.vm.frames = st.vm.frames ∧ Inv arena fixed calls fb ret st' t) base (applyArm64Fixups cb offs) ir sys st s n
+      (st.vm.pc + 1) (i + measureOpWords env st.vm.pc op) := by
+  obtain ⟨em, mm⟩ := bumpOf_emit hb b env st.vm.pc
+  rw [em] at ext
+  rw [mm]
   have here : Here base (applyArm64Fixups cb offs) b i s := ⟨hrel.1, hw, hsz, hat⟩
   have h10 : gprOf 10 ≠ 31#5 := by decide
   have hft : xFrameTop ≠ 31#5 := by decide
   have ht1 : xTmp1 ≠ 31#5 := by decide
   -- the host adds the same amount to both registers
   have host : ∃ (m : UInt32) (t : ArmState), HostRun base (applyArm64Fixups cb offs) m s
-      (emitOpToBuf b env st.vm.pc (.frameBump delta))
-      (i + measureOpWords env st.vm.pc (.frameBump delta)) t ∧ ((m &&& bumpMask) == m) = true ∧
+      (emitFrameBumpToBuf b delta)
+      (i + measureFrameBumpWords delta) t ∧ ((m &&& bumpMask) == m) = true ∧
       r (.GPR (gprOf 10)) t = r (.GPR (gprOf 10)) s + (sext32To64 delta).toBitVec ∧
       r (.GPR xFrameTop) t = r (.GPR xFrameTop) s + (sext32To64 delta).toBitVec := by
     have he : (sext32To64 delta).toBitVec = BitVec.ofInt 64 delta.toInt := rfl
-    simp only [emitOpToBuf, measureOpWords] at ext ⊢
     unfold emitFrameBumpToBuf at ext ⊢; unfold measureFrameBumpWords; dsimp only at ext ⊢
     split at ext <;> rename_i c0 <;> simp only [c0, ↓reduceIte, Bool.false_eq_true]
     · have hz : (sext32To64 delta).toBitVec = 0#64 := by
@@ -438,7 +478,7 @@ theorem slot_frameBump {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i
   obtain ⟨m, t, ⟨⟨k, hrun⟩, hf, hhere⟩, hm, e10, etop⟩ := host
   have hfb : Arm64Frame defaultZoneMap bumpMask 0 s t := hf.weaken hm (by decide)
   have hr10 : r (.GPR (gprOf 10)) s = (st.vm.getReg 10).toBitVec := boundaryReg hrel (by decide)
-  refine ⟨_, t, k, guest_frameBump hcu hpc hcold hop, rfl, rfl,
+  refine ⟨_, t, k, guest_bump hb hcu hpc hcold hop, rfl, rfl,
     by simp [wrote, PackedIrState.setReg, VmState.setReg], rfl, hrun, ?_, hhere.at', ?_⟩
   · refine boundary_of_frame hrel hfb rfl (by unfold Spares; decide) (fun j => ?_)
     by_cases hj : j.val = 10
@@ -459,6 +499,7 @@ theorem slot_frameBump {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i
     have e : (wrote st 10 (st.vm.getReg 10 + sext32To64 delta) (st.vm.pc + 1)).vm.getReg 10 =
         st.vm.getReg 10 + sext32To64 delta :=
       vmState_getReg_setReg_self _ 10 _ (by change 10 < st.vm.regs.size; omega)
+    refine ⟨hfb, rfl, rfl, ?_⟩
     change HostInv arena fixed calls fb ret st.vm.mem st.vm.frames _ t
     rw [e]
     exact HostInv.bump hq hI etop
@@ -498,14 +539,14 @@ theorem rel_block {b bj cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {pla
       (measureOpWords env pcEnd (ir.getSlot pcEnd)) jT
       (reachBits env (env.pcToBlockId (takenPc pcEnd (ir.getSlot pcEnd))) (ir.getSlot pcEnd)))
     (extJ : CodeBufExtends (emitOpToBuf bj env pcEnd (ir.getSlot pcEnd)) cb)
-    (hsize : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = false)
     (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt) (hrel : Boundary s st 0)
     (hI : FrameInv arena fixed calls fb ret F st s)
     (hat : AtWord base (applyArm64Fixups cb offs) i s)
     (hentry : ∀ (taken : Bool) (st' : PackedIrState) (t : ArmState),
       st'.vm.pc = (if taken then takenPc pcEnd (ir.getSlot pcEnd)
         else pcEnd + (ir.getSlot pcEnd).slotSpan) →
-      st'.vm.regs.size = 11 → st'.coldMidBlock = false → Boundary t st' 0 →
+      11 ≤ st'.vm.regs.size → st'.coldMidBlock = false → Boundary t st' 0 →
       FrameInv arena fixed calls fb ret F st' t →
       AtWord base (applyArm64Fixups cb offs)
         (if taken then jT else iEnd + measureOpWords env pcEnd (ir.getSlot pcEnd)) t →
@@ -522,7 +563,7 @@ theorem rel_block {b bj cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {pla
   obtain ⟨taken, hspan⟩ := sim_branch base (n := 0) (sys := sys) hwf hver hb hs hcu1 hpcEnd hc
     (by rw [Nat.zero_add]; exact hb1) hwj hszj L extJ ha1
   exact trace_exit hb1 hend (hspan.keep frameInv_quiet hi1)
-    (fun st' t h1 h2 h3 h4 h5 h6 => hentry taken st' t h1 (h2.trans hs) h3 h4 h6 h5)
+    (fun st' t h1 h2 h3 h4 h5 h6 => hentry taken st' t h1 (Nat.le_trans hs (Nat.le_of_eq h2.symm)) h3 h4 h6 h5)
 
 end Slots
 

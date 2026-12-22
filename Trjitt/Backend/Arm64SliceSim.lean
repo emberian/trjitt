@@ -154,7 +154,7 @@ theorem boundary_of_frame {zones : ZoneMap} {m : UInt32} {z : UInt8} {s t : ArmS
 
 theorem boundary_wrote {zones : ZoneMap} {m : UInt32} {z : UInt8} {s t : ArmState}
     {st : PackedIrState} {n next : Nat} {dst : Reg} {v : UInt64}
-    (hd : dst.toNat < 11) (hsize : st.vm.regs.size = 11)
+    (hd : dst.toNat < 11) (hsize : 11 ≤ st.vm.regs.size)
     (hrel : Boundary s st (n + 1)) (hf : Arm64Frame zones m z s t)
     (hm : Keeps m (· ≠ dst.toNat))
     (hval : r (.GPR (gprOf dst)) t = v.toBitVec) :
@@ -225,7 +225,7 @@ def SlotStep (E : Effect) (base : BitVec 64) (img : ByteArray) (ir : PackedIrPro
 theorem slotStep_wrote {zones : ZoneMap} {m : UInt32} {z : UInt8} {base : BitVec 64}
     {img : ByteArray} {i k n next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {s t : ArmState} {dst : Reg} {v : UInt64}
-    (hd : dst.toNat < 11) (h10 : dst.toNat ≠ 10) (hsize : st.vm.regs.size = 11)
+    (hd : dst.toNat < 11) (h10 : dst.toNat ≠ 10) (hsize : 11 ≤ st.vm.regs.size)
     (hrel : Boundary s st (n + 1))
     (guest : stepPackedIr ir sys st = .cont (wrote st dst v next))
     (hm : Keeps m (· ≠ dst.toNat))
@@ -415,7 +415,7 @@ def SlotSim (E : Effect) (base : BitVec 64) (frag : Frag) : Prop :=
   ∀ (b cb : CodeBuf) (offs : Array UInt32) (env : EmitEnv) (i n : Nat) (ir : PackedIrProg)
     (sys : SyscallHandler) (st : PackedIrState) (s : ArmState),
     frag ir env st.vm.pc (ir.getSlot st.vm.pc) →
-    st.vm.regs.size = 11 → ¬ st.vm.cu ≤ 0 → st.vm.pc < ir.numSlots → st.coldMidBlock = false →
+    11 ≤ st.vm.regs.size → ¬ st.vm.cu ≤ 0 → st.vm.pc < ir.numSlots → st.coldMidBlock = false →
     Boundary s st (n + 1) → CodeBufFixupsWf b → b.bytes.size = 4 * i →
     CodeBufExtends (emitOpToBuf b env st.vm.pc (ir.getSlot st.vm.pc)) cb →
     AtWord base (applyArm64Fixups cb offs) i s →
@@ -457,7 +457,7 @@ def InvSim (I : PackedIrState → ArmState → Prop) (base : BitVec 64) (frag : 
   ∀ (b cb : CodeBuf) (offs : Array UInt32) (env : EmitEnv) (i n : Nat) (ir : PackedIrProg)
     (sys : SyscallHandler) (st : PackedIrState) (s : ArmState),
     frag ir env st.vm.pc (ir.getSlot st.vm.pc) →
-    st.vm.regs.size = 11 → ¬ st.vm.cu ≤ 0 → st.vm.pc < ir.numSlots → st.coldMidBlock = false →
+    11 ≤ st.vm.regs.size → ¬ st.vm.cu ≤ 0 → st.vm.pc < ir.numSlots → st.coldMidBlock = false →
     Boundary s st (n + 1) → CodeBufFixupsWf b → b.bytes.size = 4 * i →
     CodeBufExtends (emitOpToBuf b env st.vm.pc (ir.getSlot st.vm.pc)) cb →
     AtWord base (applyArm64Fixups cb offs) i s → I st s →
@@ -610,12 +610,12 @@ theorem sim_run {I : PackedIrState → ArmState → Prop}
     (sys : SyscallHandler) {pc i pcEnd iEnd len : Nat}
     (lay : Laid frag ir env cb pc i pcEnd iEnd len) :
     ∀ (n : Nat) (st : PackedIrState) (s : ArmState),
-      st.vm.pc = pc → st.vm.regs.size = 11 → st.coldMidBlock = false →
+      st.vm.pc = pc → 11 ≤ st.vm.regs.size → st.coldMidBlock = false →
       ((n + len : Nat) : Int) ≤ st.vm.cu.toInt →
       Boundary s st (n + len) → AtWord base (applyArm64Fixups cb offs) i s → I st s →
       ∃ (st' : PackedIrState) (t : ArmState) (k : Nat),
         ContPath ir sys (fun q => frag ir env q (ir.getSlot q)) len st st' ∧
-        st'.vm.pc = pcEnd ∧ st'.vm.regs.size = 11 ∧ st'.coldMidBlock = false ∧
+        st'.vm.pc = pcEnd ∧ 11 ≤ st'.vm.regs.size ∧ st'.coldMidBlock = false ∧
         st'.vm.cu.toInt = st.vm.cu.toInt - len ∧
         StepN arm64HostMachine k s t ∧ Boundary t st' n ∧
         AtWord base (applyArm64Fixups cb offs) iEnd t ∧ I st' t := by
@@ -632,7 +632,7 @@ theorem sim_run {I : PackedIrState → ArmState → Prop}
     have hcuInt : st1.vm.cu.toInt = st.vm.cu.toInt - 1 := by
       rw [hcu1]; exact cu_pred_toInt (by omega)
     obtain ⟨st', t, k, hpath, hpcE, hsizeE, hcoldE, hcuE, hrun, hrelE, hatE, hIE⟩ :=
-      ih n st1 t1 hpc1 (hsize1.trans hsize) hcold1 (by omega) hrel1 hat1 heff
+      ih n st1 t1 hpc1 (Nat.le_trans hsize (Nat.le_of_eq hsize1.symm)) hcold1 (by omega) hrel1 hat1 heff
     exact ⟨st', t, k1 + k, .step hfrag hstep hpath, hpcE, hsizeE, hcoldE, by omega,
       hrun1.trans hrun, hrelE, hatE, hIE⟩
 
@@ -714,12 +714,12 @@ theorem sim_block_small {I : PackedIrState → ArmState → Prop}
       cb offs tgt (i + 1) j 18)
     (ext : CodeBufExtends (emitBlockHeaderToBuf b cost tgt) cb)
     (lay : Laid frag ir env cb st.vm.pc (i + 2) pcEnd iEnd len)
-    (hsize : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = false)
     (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt)
     (hrel : Boundary s st 0) (hat : AtWord base (applyArm64Fixups cb offs) i s) (hI : I st s) :
     ∃ (st' : PackedIrState) (t : ArmState) (k : Nat),
       ContPath ir sys (fun q => frag ir env q (ir.getSlot q)) len st st' ∧
-      st'.vm.pc = pcEnd ∧ st'.vm.regs.size = 11 ∧ st'.coldMidBlock = false ∧
+      st'.vm.pc = pcEnd ∧ 11 ≤ st'.vm.regs.size ∧ st'.coldMidBlock = false ∧
       st'.vm.cu.toInt = st.vm.cu.toInt - len ∧
       StepN arm64HostMachine k s t ∧ Boundary t st' n ∧
       AtWord base (applyArm64Fixups cb offs) iEnd t ∧ I st' t := by
@@ -746,12 +746,12 @@ theorem sim_block_large {I : PackedIrState → ArmState → Prop}
     (ext : CodeBufExtends (emitBlockHeaderToBuf b cost tgt) cb)
     (lay : Laid frag ir env cb st.vm.pc (i + measureMovImm64Words cost.toUInt64 + 2)
       pcEnd iEnd len)
-    (hsize : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false)
+    (hsize : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = false)
     (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt)
     (hrel : Boundary s st 0) (hat : AtWord base (applyArm64Fixups cb offs) i s) (hI : I st s) :
     ∃ (st' : PackedIrState) (t : ArmState) (k : Nat),
       ContPath ir sys (fun q => frag ir env q (ir.getSlot q)) len st st' ∧
-      st'.vm.pc = pcEnd ∧ st'.vm.regs.size = 11 ∧ st'.coldMidBlock = false ∧
+      st'.vm.pc = pcEnd ∧ 11 ≤ st'.vm.regs.size ∧ st'.coldMidBlock = false ∧
       st'.vm.cu.toInt = st.vm.cu.toInt - len ∧
       StepN arm64HostMachine k s t ∧ Boundary t st' n ∧
       AtWord base (applyArm64Fixups cb offs) iEnd t ∧ I st' t := by

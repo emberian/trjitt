@@ -242,12 +242,53 @@ patches), 4,096 and 16,384 lanes, exact output parity on every lane:
 | | two-call profile | 105 | 5 | 20,872 | 218 ms | 1.00 |
 | | pass-1 residual | 449 | 202 | 101,884 | 873 ms | 0.66 / 0.65 |
 
-So the pass-1 residual was a large improvement over static reachability and a loss against a
-profile, because it kept every slot that could run after a short prefix. The pass-2 residuals
-are a third of that size (146 / 149 hot slots for SPL Token, 1,047 for Token-2022 on a plain
-mint) and carry no patches, and the resume snapshot removes the prefix from the shader
-altogether. Their GPU measurement was still running when this was written; no pass-2 GPU
-number is claimed here.
+Pass-2 residuals carry no patches and are a third of that size. "Resume" starts every lane at
+`resumePc` as a continuation (snapshot registers, `cu` already debited). "Resume, constants" is
+the same shader with the snapshot registers compiled in, so no per-lane continuation record is
+loaded. Ratios are throughput against the profile shader, at 4,096 / 16,384 lanes: median of 5
+rounds, configurations alternating on one allocation.
+
+| Envelope | Configuration | Hot insns | Superblocks | Shader code bytes | VGPRs | Pipeline create | Slim | With in-shader cold interpreter |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| SPL Token `Transfer` | two-call profile | 76 | 6 | 17,632 | 64 | 75 ms | 1.00 | 1.00 |
+| | residual | 146 | 30 | 40,040 | 80 | 147 ms | 0.87 / 0.90 | 0.87 / 0.89 |
+| | resume | 114 | 24 | 33,512 | 80 | 113 ms | 1.05 / 0.84 | 1.04 / 0.80 |
+| | resume, constants | 114 | 24 | 33,852 | 80 | 117 ms | 1.11 / 1.04 | 1.11 / 1.06 |
+| SPL Token `TransferChecked` | two-call profile | 105 | 5 | 20,976 | 64 | 94 ms | 1.00 | 1.00 |
+| | residual | 149 | 27 | 40,192 | 80 | 150 ms | 0.90 / 0.89 | 0.88 / 0.87 |
+| | resume | 104 | 23 | 32,872 | 80 | 112 ms | 1.10 / 0.93 | 1.10 / 0.88 |
+| | resume, constants | 104 | 23 | 33,128 | 80 | 112 ms | 1.14 / 1.14 | 1.16 / 1.15 |
+| Token-2022 plain mint | two-call profile | 987 | 163 | 130,312 | 80 | 2.4 s | 1.00 | 1.00 |
+| | residual | 1,047 | 199 | 144,472 | 80 | 3.0 s | 0.92 / 0.90 | 0.94 / 0.93 |
+| | resume (skips 3 CU) | 1,044 | 199 | 144,388 | 80 | 2.7 s | 0.92 / 0.90 | 0.91 / 0.88 |
+| | resume, constants | 1,044 | 199 | 144,712 | 80 | 1.7 s | 0.93 / 0.93 | 0.94 / 0.92 |
+
+Shader columns are from the slim build. No configuration spills VGPRs. In every row 0 of 4,096
+lanes differ from the host reference or from the baseline in status, remaining compute units,
+`r0`, return length or account bytes.
+
+What it says.
+
+- The residual entered at the ordinary entry is still slower than the profile shader
+  (0.87–0.94), much closer than pass 1 (0.62–0.77).
+- Resume as a continuation wins at 4,096 lanes on SPL Token and loses at 16,384. Compiling the
+  snapshot in wins at both sizes there, by 4–16%. That is far less than the 42–43% of compute
+  units it skips: the remaining shader is larger than the profile's and needs more VGPRs, which
+  drops the wave limit from 16 to 12 per SIMD.
+- On Token-2022 nothing beats the profile shader: 3 of 1,790 units are skipped, so there is no
+  prefix to win back.
+- The baseline is favourable to itself: the profile is taken from the same calls that are
+  timed, so it never leaves its hot set.
+
+Caveats. The Token-2022 rows give the residual address-alignment hints from the same two-call
+profile; with conservative hints the residual and resume fall to 0.69–0.80 in the slim build.
+On Token-2022 the scratch memory (stack, frames, heap) left behind by the residual and resume
+shaders differs from the baseline's in every lane, while all outputs agree; the cause was not
+investigated. The Token-2022 static-reachability compile was not run, and the
+conservative-hint run with the cold interpreter was stopped before its 16,384-lane half. The
+resume configurations are in the runner's working copy and not yet in the committed
+`aco_runner.c`; "constants" is spliced into the emitted GLSL by the runner and is an
+experiment, not a transpiler option.
 
 ## What limits it today
 
@@ -297,4 +338,4 @@ cc -std=c11 -O2 -Wall -Wextra -Iinclude tests/slot_spec_conformance.c -L.lake/bu
 | `Trjitt/SlotSpecBench.lean`, `Trjitt/SlotSpecMain.lean` | corpus driver |
 | `Trjitt/CAbiExports.lean`, `ffi/lean_svm_jit_cabi.c`, `include/trjitt_host.h` | C ABI |
 | `tests/slot_spec_conformance.c` | C-ABI conformance and timing, three envelopes |
-| `gpu/aco_jit/aco_runner.c` | `--spec-elf` / `--trjspec` bench mode |
+| `gpu/aco_jit/aco_runner.c` | `--spec-elf` / `--trjspec` bench mode (`--trjresume`: working copy only) |

@@ -23,7 +23,7 @@ theorem strides0 : Strides ir 0 3 := by
   exact .one (by rw [h0]; rfl) (.one (by rw [h1]; rfl) (.one (by rw [h2]; rfl) (.refl 3)))
 
 /-- Each slot of block 0 is one `slot_step` covers. -/
-theorem covered0 (xmm : X64Xmm.Plan) (q : Nat) (hq : q < 3) : BlockOp false 0 xmm q (ir.getSlot q) := by
+theorem covered0 {F : Nat} (xmm : X64Xmm.Plan) (q : Nat) (hq : q < 3) : BlockOp false F xmm q (ir.getSlot q) := by
   obtain ⟨_, _, _, _, _, _, _, h0, h1, h2⟩ := shape
   rcases (by omega : q = 0 ∨ q = 1 ∨ q = 2) with rfl | rfl | rfl
   · rw [h0]

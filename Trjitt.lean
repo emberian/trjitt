@@ -321,6 +321,7 @@ import Trjitt.Backend.X64CompiledHelpers
 import Trjitt.Backend.X64MemBetween
 import Trjitt.Backend.X64SingletonExit
 import Trjitt.Backend.X64EntryLive
+import Trjitt.Backend.X64ProgramWitness
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64BlockCompiled

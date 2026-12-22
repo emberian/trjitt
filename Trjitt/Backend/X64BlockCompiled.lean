@@ -41,10 +41,11 @@ theorem BlockOp.meta {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {pc : Nat} {op 
 
 /-- The walk over the slots of `[pc, e)`, when it lands on `e` and each slot it meets is covered, is a run
     that charges the block's sum. -/
-theorem run_of_covered {fast : Bool} {F : Nat} {ir : PackedIrProg} {env : SliceEnv} (hnum : env.endPc ≤ ir.numSlots) :
+theorem run_of_covered {G : Frag} {ir : PackedIrProg} {env : SliceEnv} (hnum : env.endPc ≤ ir.numSlots)
+    (hmeta : ∀ q op, G ir env q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu ∧ op.maxCu ≤ op.slotSpan) :
     ∀ (n pc cu : Nat), env.endPc - pc ≤ n → Strides ir pc env.endPc →
-      (∀ q, Strides ir pc q → q < env.endPc → BlockOp fast F env.xmm q (ir.getSlot q)) →
-      ∃ len, Run (blockFrag fast F) ir env pc cu env.endPc (cu + blockCuSum ir pc env.endPc) len ∧
+      (∀ q, Strides ir pc q → q < env.endPc → G ir env q (ir.getSlot q)) →
+      ∃ len, Run G ir env pc cu env.endPc (cu + blockCuSum ir pc env.endPc) len ∧
         blockCuSum ir pc env.endPc + pc ≤ env.endPc ∧ (pc < env.endPc → 0 < blockCuSum ir pc env.endPc ∧ 0 < len) := by
   intro n
   induction n with
@@ -58,7 +59,7 @@ theorem run_of_covered {fast : Bool} {F : Nat} {ir : PackedIrProg} {env : SliceE
     intro pc cu hn ha hc
     by_cases hlt : pc < env.endPc
     · have h := hc pc (.refl _) hlt
-      obtain ⟨h1, h2, h3⟩ := h.meta
+      obtain ⟨h1, h2, h3⟩ := hmeta _ _ h
       have hp := slotSpan_pos (ir.getSlot pc)
       have ha' : Strides ir (pc + (ir.getSlot pc).slotSpan) env.endPc := by
         rw [← h1]
@@ -212,20 +213,23 @@ def blockTail (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (e : EmitState) : 
 /-- **The slots of a block are laid out one after the other** behind its debit, and `blockTail` closes the
     block. `slices.isEmpty` holds for a block that is one plain slice, and the loop selection has to have
     passed the block over. -/
-theorem block_slots {fast : Bool} {F i pcE cuE len : Nat} {ooc : UInt32} (hclear : clearAt ir (drvInp plan) i = 0)
+theorem block_slots {G : Frag} {i pcE cuE len : Nat} {ooc : UInt32}
+    (hG : EmittedByOp G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan))))
+    (hclear : clearAt ir (drvInp plan) i = 0)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
     (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
       (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none)
     (hs : ((drvInp plan).block i).slices.isEmpty = true) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
-    (hr : Run (blockFrag fast F) ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan)))
+    (hr : Run G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan)))
       ((drvInp plan).block i).startPc.toNat 0 pcE cuE len)
     (hend : ((drvInp plan).block i).endPc.toNat ≤ pcE) :
     ∃ e, Slots ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false
-        (InBlock fast F (drvXmm ir (drvInp plan)) ((drvInp plan).block i).endPc.toNat)
+        (fun q op => q < ((drvInp plan).block i).endPc.toNat ∧
+          G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan))) q op)
         (blockDebit ir plan i ooc) ((drvInp plan).block i).startPc.toNat 0 e pcE cuE len ∧
       (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e := by
   refine ⟨_, slots_of_run (env := blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan)))
-    rfl hr hend (((drvInp plan).block i).endPc.toNat - ((drvInp plan).block i).startPc.toNat + 1)
+    hG hr hend (((drvInp plan).block i).endPc.toNat - ((drvInp plan).block i).startPc.toNat + 1)
     (blockDebit ir plan i ooc) (Nat.lt_succ_self _), ?_⟩
   have hl := labelSt_eq ir (drvInp plan) hclear
   change (hotNext ir (drvInp plan) i (hot ir (drvInp plan) i)).1 = _

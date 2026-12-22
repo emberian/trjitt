@@ -786,6 +786,78 @@ theorem between_of_frame {prof : Profile} {img : ByteArray} {ver : Version} {cfg
     codeR := hf.spanPerm h.codeR
     rodata := h.rodata }
 
+/-- **The host half of an underfunded entry** into a block whose cold descriptor goes to the pure stub: the
+    debit takes the out-of-compute edge, and the stub reports the guest's remaining meter and pc to the C
+    caller. -/
+theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
+    (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
+    (hi : i < (buildMachPlan ir cfgS).blocks.size)
+    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
+    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
+      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
+      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
+        else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+    (hdesc : PureDesc ir (X64Stream.header (buildMachPlan ir cfgS).blocks[i]!))
+    (hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
+    (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
+    {vmE : VmState} {cfg : AgaveConfig} {bias : Nat} {ret : Nat → Addr → Prop}
+    {thunk : CallKind → Addr → Prop} {st : PackedIrState}
+    {ms : X64Arch.MachineState} (hwf : AbiWf a) (hroom : StackRoom a cfg)
+    (himg : (compileX64 ir (buildMachPlan ir cfgS)).code.size ≤ a.codeLen)
+    (hpc : st.vm.pc = (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat)
+    (hunder : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
+    (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
+      bias ret thunk (finalAt ir (buildMachPlan ir cfgS)
+        (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) st 0 ms.1) :
+    ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧ HaltRel a .outOfCompute (oocVm st.vm) t.1 := by
+  have hf := fixedIds_lt h
+  have hn : ir.numSlots < 2 ^ 32 := by unfold fixedIds at hf; omega
+  -- the block's label, its descriptor and the code between
+  obtain ⟨j, hj, hooc, hjd⟩ := planned_ooc ir cfgS hir h hi hpos
+  have hi' : i < (drvInp (buildMachPlan ir cfgS)).headers.size := by
+    rw [MachPlanSliceProofs.ofPlan_headers_size]; exact hi
+  have hblk := MachPlanSliceProofs.ofPlan_block (buildMachPlan ir cfgS) i hi
+  have eS : ((drvInp (buildMachPlan ir cfgS)).block i).startPc =
+      (buildMachPlan ir cfgS).blocks[i]!.startPc := by rw [hblk]; rfl
+  have eC : ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu =
+      (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu := by rw [hblk]; rfl
+  have LB := compiled_block h (planned_starts ir cfgS hir hn) hi'
+  have LO := compiled_ooc h (i := j) hj
+  rw [labelSt_eq ir (drvInp (buildMachPlan ir cfgS)) hclear, eS] at LB
+  have hG := grew_debit_block (ir := ir) (hotPlan (drvInp (buildMachPlan ir cfgS)))
+    (est ir (drvInp (buildMachPlan ir cfgS)) i) i ((drvInp (buildMachPlan ir cfgS)).block i)
+    (nextPcAt (drvInp (buildMachPlan ir cfgS)) i) (oocId ir (drvInp (buildMachPlan ir cfgS)) j)
+    (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) (hot ir (drvInp (buildMachPlan ir cfgS)) i).2
+    (routeAt ir (drvInp (buildMachPlan ir cfgS)) i (hot ir (drvInp (buildMachPlan ir cfgS)) i).1)
+    (childOocAt ir (drvInp (buildMachPlan ir cfgS)) i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))
+    (childAt (drvInp (buildMachPlan ir cfgS)) i) (by rw [eC]; exact hpos) hclear (fun _ => hord)
+  rw [← hooc] at hG
+  change Grew _ (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1.cb at hG
+  rw [eC] at hG
+  have h32 : (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1.cb.bytes.size < 2 ^ 32 :=
+    Nat.lt_of_le_of_lt LB.ext.bytes.1 (Nat.lt_trans h.bytes (by decide))
+  have hwm : CodeBufFixupsWf ((est ir (drvInp (buildMachPlan ir cfgS)) i).cb.markPc
+      ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat) :=
+    LB.wf.of_appendBytes (markPc_fixups _ _) (by rw [markPc_bytes]; exact Nat.le_refl _)
+  have hwd := ((inferInstance : Grew ((est ir (drvInp (buildMachPlan ir cfgS)) i).cb.markPc
+      ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat) _).ext
+      (Nat.lt_of_le_of_lt hG.le h32) hwm).2
+  have hext := (hG.ext h32 hwd).1.trans LB.ext
+  -- the debit takes the out-of-compute edge
+  obtain ⟨mt, hsteps, hbd, hat, hfr⟩ := X64BranchSites.sim_header_emitted arch a.codeBase
+    (ptid := (mkFixedTargets ir.numSlots).pcTable) _ hc31 hwm (wf_compiled h) hext h.bytes LO.lt
+    LO.valid LO.inside h.image hb.rel.1 (by
+      rw [markPc_bytes, ← LB.offset]
+      exact ⟨hb.rip, hb.loaded⟩)
+  rw [ite_eq_left hunder] at hat
+  have eD : (buildMachPlan ir cfgS).coldOocDescs[j]! =
+      X64Stream.header (buildMachPlan ir cfgS).blocks[i]! := hjd
+  obtain ⟨k, t, hk, hst, hh⟩ := ooc_edge (plan := buildMachPlan ir cfgS) h (arch := arch)
+    (st := st) (ms := mt) (j := j) hwf hroom himg hj (by rw [eD]; exact hdesc)
+    (by rw [eD]; exact hpc) (by rw [eD]; exact hpos)
+    (between_of_frame hb hfr (by rw [eD]; exact hbd) hat)
+  exact ⟨2 + k, t, by omega, hsteps.trans hst, hh⟩
+
 /-- **An underfunded entry into a pure block of a planned program.** The host stands at the
     offset bound to the block's pc in the block-boundary relation, at any call depth, and the
     guest has fewer units than the block charges. The guest's run halts out of compute, without
@@ -830,58 +902,15 @@ theorem pure_block_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir
   -- the guest
   obtain ⟨vm, hd, hvp, hvc⟩ := pure_doomed sys hcov.2.1 st.vm.cu.toInt.toNat st rfl hcold
     (by omega) (fun pc h1 h2 => hinner pc (by omega) h2) hframe
-  refine ⟨vm, hd, ?_⟩
-  -- the block's label, its descriptor and the code between
-  obtain ⟨j, hj, hooc, hdesc⟩ := planned_ooc ir cfgS hir h hi hpos
-  have hi' : i < (drvInp (buildMachPlan ir cfgS)).headers.size := by
-    rw [MachPlanSliceProofs.ofPlan_headers_size]; exact hi
-  have hblk := MachPlanSliceProofs.ofPlan_block (buildMachPlan ir cfgS) i hi
-  have eS : ((drvInp (buildMachPlan ir cfgS)).block i).startPc =
-      (buildMachPlan ir cfgS).blocks[i]!.startPc := by rw [hblk]; rfl
-  have eC : ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu =
-      (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu := by rw [hblk]; rfl
-  have LB := compiled_block h (planned_starts ir cfgS hir hn) hi'
-  have LO := compiled_ooc h (i := j) hj
-  rw [labelSt_eq ir (drvInp (buildMachPlan ir cfgS)) hclear, eS] at LB
-  have hG := grew_debit_block (ir := ir) (hotPlan (drvInp (buildMachPlan ir cfgS)))
-    (est ir (drvInp (buildMachPlan ir cfgS)) i) i ((drvInp (buildMachPlan ir cfgS)).block i)
-    (nextPcAt (drvInp (buildMachPlan ir cfgS)) i) (oocId ir (drvInp (buildMachPlan ir cfgS)) j)
-    (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) (hot ir (drvInp (buildMachPlan ir cfgS)) i).2
-    (routeAt ir (drvInp (buildMachPlan ir cfgS)) i (hot ir (drvInp (buildMachPlan ir cfgS)) i).1)
-    (childOocAt ir (drvInp (buildMachPlan ir cfgS)) i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))
-    (childAt (drvInp (buildMachPlan ir cfgS)) i) (by rw [eC]; exact hpos) hclear (fun _ => hord)
-  rw [← hooc] at hG
-  change Grew _ (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1.cb at hG
-  rw [eC] at hG
-  have h32 : (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1.cb.bytes.size < 2 ^ 32 :=
-    Nat.lt_of_le_of_lt LB.ext.bytes.1 (Nat.lt_trans h.bytes (by decide))
-  have hwm : CodeBufFixupsWf ((est ir (drvInp (buildMachPlan ir cfgS)) i).cb.markPc
-      ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat) :=
-    LB.wf.of_appendBytes (markPc_fixups _ _) (by rw [markPc_bytes]; exact Nat.le_refl _)
-  have hwd := ((inferInstance : Grew ((est ir (drvInp (buildMachPlan ir cfgS)) i).cb.markPc
-      ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat) _).ext
-      (Nat.lt_of_le_of_lt hG.le h32) hwm).2
-  have hext := (hG.ext h32 hwd).1.trans LB.ext
-  -- the debit takes the out-of-compute edge
-  obtain ⟨mt, hsteps, hbd, hat, hfr⟩ := X64BranchSites.sim_header_emitted arch a.codeBase
-    (ptid := (mkFixedTargets ir.numSlots).pcTable) _ hc31 hwm (wf_compiled h) hext h.bytes LO.lt
-    LO.valid LO.inside h.image hb.rel.1 (by
-      rw [markPc_bytes, ← LB.offset]
-      exact ⟨hb.rip, hb.loaded⟩)
-  rw [ite_eq_left hunder] at hat
-  have eD : (buildMachPlan ir cfgS).coldOocDescs[j]! =
-      X64Stream.header (buildMachPlan ir cfgS).blocks[i]! := hdesc
-  obtain ⟨k, t, hk, hst, hh⟩ := ooc_edge (plan := buildMachPlan ir cfgS) h (arch := arch)
-    (st := st) (ms := mt) (j := j) hwf hroom himg hj (by rw [eD]; exact Or.inr hpure)
-    (by rw [eD]; exact hpc) (by rw [eD]; exact hpos)
-    (between_of_frame hb hfr (by rw [eD]; exact hbd) hat)
-  exact ⟨2 + k, t, by omega, hsteps.trans hst, observed_of_same hh hvp hvc⟩
+  obtain ⟨k, t, hk, hst, hh⟩ := pure_desc_ooc cfgS hir h hi hclear hord (.inr hpure) hpos hc31 hwf hroom himg hpc hunder hb
+  exact ⟨vm, hd, k, t, hk, hst, observed_of_same hh hvp hvc⟩
 
 end Header
 
 #trjitt_verify_axioms stubAt_compiled
 #trjitt_verify_axioms descAt_compiled
 #trjitt_verify_axioms ooc_edge
+#trjitt_verify_axioms pure_desc_ooc
 #trjitt_verify_axioms pure_block_ooc
 
 end Compiled

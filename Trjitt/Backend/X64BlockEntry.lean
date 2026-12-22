@@ -23,6 +23,62 @@ open Trjitt.Backend.MachPlanSliceProofs
 open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64SlowSite Trjitt.Backend.X64OpSimMem
 open Trjitt.Backend.X64OpSimSlow Trjitt.Backend.X64RunSlots Trjitt.Backend.X64OpSimFused
 
+/-- **The slots of a planned block**, one plain slice of any class `G` the slice loop hands to `emitX64Op`:
+    they are laid out behind the block's debit, charge exactly the block's cost, and `blockTail` closes the
+    block. The debit goes to the cold descriptor `j` when the guest cannot pay. -/
+theorem planned_layout {ir : PackedIrProg} {G : Frag} (cfgS : CfgSummary) (hir : PackedIrWf ir)
+    (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat} (hi : i < (buildMachPlan ir cfgS).blocks.size)
+    (hG : EmittedByOp G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))))
+    (hmeta : ∀ q op, G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) q op →
+      op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu ∧ op.maxCu ≤ op.slotSpan)
+    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
+    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i) (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
+      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+    (hs : ((drvInp (buildMachPlan ir cfgS)).block i).slices.isEmpty = true)
+    (hal : Strides ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat)
+    (hcov : ∀ q, Strides ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat q → q < (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat →
+      G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) q (ir.getSlot q)) :
+    ∃ (j : Nat) (e : EmitState) (len : Nat), j < (buildMachPlan ir cfgS).coldOocDescs.size ∧
+      (buildMachPlan ir cfgS).coldOocDescs[j]! = X64Stream.header (buildMachPlan ir cfgS).blocks[i]! ∧ 0 < len ∧
+      Slots ir (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat false false
+        (fun q op => q < ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat ∧ G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) q op)
+        (blockDebit ir (buildMachPlan ir cfgS) i (oocId ir (drvInp (buildMachPlan ir cfgS)) j)) ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat 0 e ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat len ∧
+      (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1 = blockTail ir (buildMachPlan ir cfgS) i e ∧ ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat ≤ ir.numSlots := by
+  have hf := fixedIds_lt h
+  have hn : ir.numSlots < 2 ^ 32 := by unfold fixedIds at hf; omega
+  have hblk := ofPlan_block (buildMachPlan ir cfgS) i hi
+  have hm := Array.getElem_mem_toList hi
+  have hcv := (buildMachPlan_wf ir cfgS hir hn).blocks_cov _ hm
+  obtain ⟨c1, c2⟩ := buildMachPlan_blockMaxCu_eq ir cfgS _ hm
+  rw [← getElem!_pos _ i hi] at hcv c1 c2
+  rw [c2] at c1
+  have eS : (buildMachPlan ir cfgS).blocks[i]!.startPc = ((drvInp (buildMachPlan ir cfgS)).block i).startPc := by
+    rw [hblk]; rfl
+  have eE : (buildMachPlan ir cfgS).blocks[i]!.endPc = ((drvInp (buildMachPlan ir cfgS)).block i).endPc := by
+    rw [hblk]; rfl
+  have eC : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu = ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu := by
+    rw [hblk]; rfl
+  have hooc := planned_ooc ir cfgS hir h hi
+  rw [eS, eE] at hal hcov hcv c1
+  rw [eC] at c1 hooc
+  obtain ⟨len, hr, hle, hpos⟩ := run_of_covered (G := G)
+    (env := blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i)
+      (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) hcv.2.1
+      hmeta _ _ 0 (Nat.le_refl _) hal hcov
+  replace hle : blockCuSum ir ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat
+      ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat + ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat ≤
+      ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat := hle
+  replace hpos : 0 < blockCuSum ir ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat
+      ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat ∧ 0 < len := hpos hcv.1
+  obtain ⟨hp0, hl0⟩ := hpos
+  have hcost : ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat = blockCuSum ir
+      ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat := by
+    rw [c1]; exact toUInt32_toNat_of_lt (by have h1 := hcv.2.1; omega)
+  obtain ⟨j, hj, hoj, hdesc⟩ := hooc (by omega)
+  obtain ⟨e, hslots, htail⟩ := block_slots hG hclear hoj hord hs (by omega) hr (Nat.le_refl _)
+  rw [Nat.zero_add, ← hcost] at hslots
+  exact ⟨j, e, len, hj, hdesc, hl0, hslots, htail, by have h1 := hcv.2.1; omega⟩
+
 /-- **A block of a compiled program.** The host is at the label of a planned block and the guest at its
     first slot. If the guest cannot pay for the whole block, the host takes the debit and goes to the
     label of the block's cold descriptor. Otherwise the guest runs, and either it is at a branch target or
@@ -78,38 +134,15 @@ theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
   have hsw := planned_starts ir cfgS hir hn
   have hi' : i < (drvInp (buildMachPlan ir cfgS)).headers.size := by rw [ofPlan_headers_size]; exact hi
   have hblk := ofPlan_block (buildMachPlan ir cfgS) i hi
-  have hm := Array.getElem_mem_toList hi
-  have hcv := (buildMachPlan_wf ir cfgS hir hn).blocks_cov _ hm
-  obtain ⟨c1, c2⟩ := buildMachPlan_blockMaxCu_eq ir cfgS _ hm
-  rw [← getElem!_pos _ i hi] at hcv c1 c2
-  rw [c2] at c1
-  have eS : (buildMachPlan ir cfgS).blocks[i]!.startPc = ((drvInp (buildMachPlan ir cfgS)).block i).startPc := by
-    rw [hblk]; rfl
-  have eE : (buildMachPlan ir cfgS).blocks[i]!.endPc = ((drvInp (buildMachPlan ir cfgS)).block i).endPc := by
-    rw [hblk]; rfl
-  have eC : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu = ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu := by
-    rw [hblk]; rfl
-  have hooc := planned_ooc ir cfgS hir h hi
-  rw [eS, eE] at hal hcov hcv c1
+  have eS : (buildMachPlan ir cfgS).blocks[i]!.startPc = ((drvInp (buildMachPlan ir cfgS)).block i).startPc := by rw [hblk]; rfl
+  have eE : (buildMachPlan ir cfgS).blocks[i]!.endPc = ((drvInp (buildMachPlan ir cfgS)).block i).endPc := by rw [hblk]; rfl
+  have eC : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu = ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu := by rw [hblk]; rfl
+  obtain ⟨j, e, len, hj, hdesc, hl0, hslots, htail, -⟩ := planned_layout (G := blockFrag fast F) cfgS hir h hi
+    (blockFrag_emitted rfl) (fun _ _ h => BlockOp.meta h) hclear hord hs hal hcov
   rw [eE] at hnext
   rw [eS] at C
-  rw [eC] at X c1 hooc
+  rw [eC] at X
   rw [eC, eE]
-  obtain ⟨len, hr, hle, hpos⟩ := run_of_covered (fast := fast) (F := F)
-    (env := blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i)
-      (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) hcv.2.1 _ _ 0 (Nat.le_refl _) hal hcov
-  replace hle : blockCuSum ir ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat
-      ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat + ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat ≤
-      ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat := hle
-  replace hpos : 0 < blockCuSum ir ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat
-      ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat ∧ 0 < len := hpos hcv.1
-  obtain ⟨hp0, hl0⟩ := hpos
-  have hcost : ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat = blockCuSum ir
-      ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat := by
-    rw [c1]; exact toUInt32_toNat_of_lt (by have h1 := hcv.2.1; omega)
-  obtain ⟨j, hj, hoj, hdesc⟩ := hooc (by omega)
-  obtain ⟨e, hslots, htail⟩ := block_slots (fast := fast) (F := F) hclear hoj hord hs (by omega) hr (Nat.le_refl _)
-  rw [Nat.zero_add, ← hcost] at hslots
   have wt : Walk (fixedIds ir (drvInp (buildMachPlan ir cfgS))) e
       (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1 := by rw [htail]; unfold blockTail; infer_instance
   obtain ⟨m0, r0, hI, hd⟩ := debit_run h hsw hi' hj X.bmax ((hslots.walk _).trans wt) C
@@ -118,6 +151,7 @@ theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
   · obtain ⟨n, st', mt, k, p1, p2, p3⟩ := funded_run (g := g) h hsw hi' hnext X I hl0 hslots inferInstance htail C0
     exact .inr ⟨n, st', mt, _, p1, (X64Arch.stepN_oracle_of_machine a H g r0).trans p2, p3⟩
 
+#trjitt_verify_axioms planned_layout
 #trjitt_verify_axioms compiled_block_run
 
 end Trjitt.Backend.X64BlockRun

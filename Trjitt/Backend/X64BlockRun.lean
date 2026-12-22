@@ -196,12 +196,21 @@ theorem Slots.cu_le (h : Slots ir plan bmax w0 w1 Q s pc cu e pcE cuE len) : cu 
   | nil => exact Nat.le_refl _
   | cons _ _ _ ih => omega
 
+/-- The slice loop hands every slot of `G` to `emitX64Op`. -/
+def EmittedByOp (G : Frag) (ir : PackedIrProg) (env : SliceEnv) : Prop :=
+  ∀ (s : EmitState) (pc cu : Nat), pc < env.endPc → G ir env pc (ir.getSlot pc) →
+    sliceOp ir env pc cu s.toEmitTasks s.cb =
+      emitX64Op ir env.plan s pc (ir.getSlot pc) env.blockMaxCu cu env.win0Spilled env.win1Spilled false none
+
+theorem blockFrag_emitted {fast : Bool} {F : Nat} {ir : PackedIrProg} {env : SliceEnv} (hslow : env.forceSlowWin = false) :
+    EmittedByOp (blockFrag fast F) ir env := fun s _ _ hlt h => sliceOp_block s hlt hslow h
+
 /-- **One slice of the emitter is a run of slots.** The loop of `emitX64SliceBody` over a run that
     reaches the end of the slice emits exactly those slots and stops. -/
-theorem slots_of_run {fast : Bool} {F : Nat} {env : SliceEnv} (hslow : env.forceSlowWin = false)
-    (hr : Run (blockFrag fast F) ir env pc cu pcE cuE len) (hend : env.endPc ≤ pcE) :
+theorem slots_of_run {G : Frag} {env : SliceEnv} (hG : EmittedByOp G ir env)
+    (hr : Run G ir env pc cu pcE cuE len) (hend : env.endPc ≤ pcE) :
     ∀ (fuel : Nat) (s : EmitState), env.endPc - pc < fuel →
-      Slots ir env.plan env.blockMaxCu env.win0Spilled env.win1Spilled (InBlock fast F env.xmm env.endPc) s pc cu
+      Slots ir env.plan env.blockMaxCu env.win0Spilled env.win1Spilled (fun q op => q < env.endPc ∧ G ir env q op) s pc cu
         (goE ir env pc cu fuel s.toEmitTasks s.cb) pcE cuE len := by
   induction hr with
   | nil pc cu =>
@@ -212,7 +221,7 @@ theorem slots_of_run {fast : Bool} {F : Nat} {env : SliceEnv} (hslow : env.force
     intro fuel s hf
     obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
     have hp := slotSpan_pos (ir.getSlot pc)
-    rw [go_succ ir env pc cu f _ _ hlt, opSlotAdvance_eq_slotSpan, sliceOp_block s hlt hslow hfrag]
+    rw [go_succ ir env pc cu f _ _ hlt, opSlotAdvance_eq_slotSpan, hG s _ _ hlt hfrag]
     exact .cons ⟨hlt, hfrag⟩ hnum (ih hend f _ (by omega))
 
 /-- `emitX64SliceBody` over a run is a `Slots` run from the state it is entered with. -/
@@ -222,7 +231,7 @@ theorem sliceBody_slots {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {sPc ePc : N
     Slots ir plan bmax w0 w1 (InBlock fast F xmm ePc) s sPc cu
       (emitX64SliceBody ir plan s sPc ePc bmax cu w0 w1 false xmm) pcE cuE len := by
   rw [emitX64SliceBody_eq]
-  exact slots_of_run (env := ⟨plan, ePc, bmax, w0, w1, false, xmm⟩) rfl hr hend _ s (by simp only; omega)
+  exact slots_of_run (env := ⟨plan, ePc, bmax, w0, w1, false, xmm⟩) (blockFrag_emitted rfl) hr hend _ s (by simp only; omega)
 
 /-! ## Where the run sits in the final buffer -/
 

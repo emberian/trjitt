@@ -387,9 +387,9 @@ theorem faultTable_size (fds : Array FaultDesc) (b : CodeBuf) :
       simp [CodeBuf.emitU8, CodeBuf.emitU16LE, CodeBuf.emitU32LE, ByteArray.size_push]
     omega
 
-/-- **A program with no indirect call, syscall, external window or cold run fits**, given the
-    evaluated size of everything in front of the window-table refresh. -/
-theorem fits_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallReg = false)
+/-- The size of the image and of the table of target ids, for a program whose emission in front of the shared
+    helpers is small. -/
+theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallReg = false)
     (hsy : plan.hasSyscalls = false)
     (h1 : (sOocPure ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20)
     (h2 : (sOocPure ir (drvInp plan)).targetOffs.size ≤ 2 ^ 20)
@@ -397,7 +397,8 @@ theorem fits_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
     (h4 : (sOocPure ir (drvInp plan)).hasWinExtStore = false)
     (h5 : (sOocPure ir (drvInp plan)).coldRawPool.refs.isEmpty = true)
     (h6 : (sOocPure ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20)
-    (h7 : (sOocPure ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20) : DriverFits ir plan := by
+    (h7 : (sOocPure ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20) :
+    (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 24 ∧ (compileX64CodeBuf ir plan).2.size < 2 ^ 32 := by
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := label_facts_of (t := sRefresh ir (drvInp plan))
     (s := sOocPure ir (drvInp plan)) (tid := (drvTargets ir (drvInp plan)).refreshWinTables)
     (f := fun b => emitRet (emitX64InitRegionTables
@@ -475,6 +476,21 @@ theorem fits_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
   · rw [final_size, k, mark_size]
     omega
 
+/-- **A program with no indirect call, syscall, external window or cold run fits**, given the
+    evaluated size of everything in front of the window-table refresh. -/
+theorem fits_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallReg = false)
+    (hsy : plan.hasSyscalls = false)
+    (h1 : (sOocPure ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20)
+    (h2 : (sOocPure ir (drvInp plan)).targetOffs.size ≤ 2 ^ 20)
+    (h3 : (sOocPure ir (drvInp plan)).hasWinExtLoad = false)
+    (h4 : (sOocPure ir (drvInp plan)).hasWinExtStore = false)
+    (h5 : (sOocPure ir (drvInp plan)).coldRawPool.refs.isEmpty = true)
+    (h6 : (sOocPure ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20)
+    (h7 : (sOocPure ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20) : DriverFits ir plan :=
+  let ⟨h, h'⟩ := size_of_small ir plan hcr hsy h1 h2 h3 h4 h5 h6 h7
+  ⟨Nat.lt_trans h (by decide), h'⟩
+
+#trjitt_verify_axioms size_of_small
 #trjitt_verify_axioms fits_of_small
 
 /-! ## A compiled program -/

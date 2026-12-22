@@ -408,6 +408,36 @@ def exitTopItems (pc32 : UInt32) (refund : Nat) (epi : UInt32) : List Item :=
   optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund)) ++
     [.ins (mov32ri rcx pc32), .ins (alu32rr .xor rax rax), .rel [0xE9#8] epi]
 
+/-- **The last instructions of an `exit` at depth 0**: return the refund, load the halt pc and `ok`, and leave
+    through the epilogue. -/
+theorem exitTail_haltRel {off : UInt32 → Nat} {vm : VmState} {kX refund p lo hi : Nat} {c : Bool} {s0 s : State}
+    {g : Gprs} {F : List Fact} {pc32 epi : UInt32} {bE : CodeBuf} (hwf : AbiWf a) (z : RunIn prof a img hi s0)
+    (x : ExitSite prof a img vm refund p s0) (hhi : hi ≤ p) (hrefund : refund < 2 ^ 31) (hpc : vm.pc = pc32.toNat)
+    (h : CS a lo hi c s0 kX g F s) (hregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
+    (hcu : g.r15 = s0.cpu.gpr.r15) (hsp : g.rsp = s0.cpu.gpr.rsp)
+    (hcode : ItemsAt img off kX (exitTopItems pc32 refund epi)) (hepi : off epi < img.size)
+    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) : ExecReach prof s (HaltRel a .ok vm) := by
+  obtain ⟨d1, d2⟩ := itemsAt_append.mp hcode
+  obtain ⟨d2, d3, d4, -⟩ := d2
+  kruns h.optAdd z _ x64Cu _ (optRefund_zero refund) d1 => s3 h3
+  krun h3.mov32ri z rcx pc32 d2 => s4 h4
+  krun h4.xorSelf z rax d3 => s5 h5
+  krun h5.jmp z (off epi) hepi d4 => s6 h6
+  refine ExecReach.of_steps (epilogue_haltRel prof a img bE (off epi) _ _ p s6 hwf hemE
+    h6.rip (epilogueEntry_of_run hwf x hhi h6 (fun i => ?_) ?_ hsp ?_ ?_))
+  · rw [← hregs i]
+    match i with
+    | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
+  · show g.r15 + _ = _
+    rw [sext_ofInt_nat refund hrefund, hcu]
+  · exact ⟨fun _ => rfl, fun he => by cases he⟩
+  · show pc32.toBitVec.setWidth 64 = BitVec.ofNat 64 vm.pc
+    rw [hpc]
+    apply BitVec.eq_of_toNat_eq
+    have : pc32.toBitVec.toNat < 2 ^ 32 := pc32.toBitVec.isLt
+    rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+    rfl
+
 /-- **`exit` at depth 0 in a program with internal calls**: the C caller sees `ok`. -/
 theorem exit_top_haltRel {off : UInt32 → Nat} {kX refund : Nat} {s0 : State}
     {pc32 exitTop epi : UInt32} {bE : CodeBuf}
@@ -437,28 +467,13 @@ theorem exit_top_haltRel {off : UInt32 → Nat} {kX refund : Nat} {s0 : State}
   obtain ⟨c1, -⟩ := itemsAt_append.mp hcode
   simp only [ItemsAt] at c1
   obtain ⟨c1, c2, c3, -⟩ := c1
-  obtain ⟨d1, d2⟩ := itemsAt_append.mp hstub
-  obtain ⟨d2, d3, d4, -⟩ := d2
   krun h0.load z rax rsp 40 (.stk (p + 40)) _ (by kmem)
     (ea_stk (d := 40) x.sp (by decide +kernel) (by omega)) c1 => s1 h1
   kruns ExecReach.of_steps (h1.testJe_t z rax (off exitTop) htop c2 c3 rfl) => s2 h2
-  kruns h2.optAdd z _ x64Cu _ (optRefund_zero refund) d1 => s3 h3
-  krun h3.mov32ri z rcx pc32 d2 => s4 h4
-  krun h4.xorSelf z rax d3 => s5 h5
-  krun h5.jmp z (off epi) hepi d4 => s6 h6
-  refine ExecReach.of_steps (epilogue_haltRel prof a img bE (off epi) _ _ p s6 hwf hemE
-    h6.rip (epilogueEntry_of_run hwf x (Nat.zero_le _) h6 (fun i => ?_) ?_ rfl ?_ ?_))
-  · match i with
-    | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
-  · show s0.cpu.gpr.r15 + _ = _
-    rw [sext_ofInt_nat refund hrefund]
-  · exact ⟨fun _ => rfl, fun he => by cases he⟩
-  · show pc32.toBitVec.setWidth 64 = BitVec.ofNat 64 st.vm.pc
-    rw [hpc]
-    apply BitVec.eq_of_toNat_eq
-    have : pc32.toBitVec.toNat < 2 ^ 32 := pc32.toBitVec.isLt
-    rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
-    rfl
+  exact exitTail_haltRel hwf z x (Nat.zero_le _) hrefund hpc h2 (fun i => by
+    match i with
+    | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl) rfl rfl
+    hstub hepi hemE
 
 end
 
@@ -467,6 +482,7 @@ end
 #trjitt_verify_axioms faultStub_haltRel
 #trjitt_verify_axioms trapStep_haltRel
 #trjitt_verify_axioms callImm_depth_haltRel
+#trjitt_verify_axioms exitTail_haltRel
 #trjitt_verify_axioms exit_top_haltRel
 
 end Trjitt.Backend.X64OpSimCall

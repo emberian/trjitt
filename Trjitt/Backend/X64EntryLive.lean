@@ -260,8 +260,7 @@ theorem compiled_entry_live {prof : Profile} {a : X64Abi} {vm : VmState} {s : St
 
 /-- When block 0 is the entry block and clears no vector state, the prologue falls to its label. -/
 theorem entryAt_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (h0 : 0 < (drvInp plan).headers.size)
-    (hclear : clearAt ir (drvInp plan) 0 = 0) (hr : routedAt ir (drvInp plan) 0 = false)
-    (hpc : plan.entryPc.toNat < ir.numSlots) : entryAt ir plan = finalAt ir plan plan.entryPc.toNat := by
+    (hclear : clearAt ir (drvInp plan) 0 = 0) (hpc : plan.entryPc.toNat < ir.numSlots) : entryAt ir plan = finalAt ir plan plan.entryPc.toNat := by
   unfold entryAt
   cases hf : fallsIn (drvInp plan) with
   | false =>
@@ -282,7 +281,9 @@ theorem entryAt_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
     unfold finalAt
     rw [← e, L.offset, labelSt_eq _ _ hclear]
     unfold est blockIn
-    rw [hr]; rfl
+    split
+    · rw [allocTarget_cb]; rfl
+    · rfl
 
 end Compiled
 

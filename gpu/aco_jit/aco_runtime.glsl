@@ -208,6 +208,8 @@ void markPair(uint c0, uint c1, bool ok) {
     markWord(c0 >> 5, (1u << (c0 & 31u)) | ((c1 >> 5) == (c0 >> 5) ? 1u << (c1 & 31u) : 0u));
     if ((c1 >> 5) != (c0 >> 5)) markWord(c1 >> 5, 1u << (c1 & 31u));
 }
+#else
+void markFrame(uint chunks, uint far, uint near) { markStack((uint(r10) - far) >> 2, (uint(r10) - near) >> 2); }
 #endif
 void clearChunks(uint zone, uint zoneWords, uint mask, uint sh) {
     [[dont_unroll]] while (mask != 0u) {

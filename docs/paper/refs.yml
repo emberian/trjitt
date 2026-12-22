@@ -1,0 +1,100 @@
+compcert:
+  type: article
+  title: Formal verification of a realistic compiler
+  author: ["Leroy, Xavier"]
+  date: 2009
+  page-range: 107-115
+  serial-number: { doi: "10.1145/1538788.1538814" }
+  parent: { type: periodical, title: "Communications of the ACM", volume: 52, issue: 7 }
+cakeml:
+  type: article
+  title: The verified CakeML compiler backend
+  author: ["Tan, Yong Kiam", "Myreen, Magnus O.", "Kumar, Ramana", "Fox, Anthony", "Owens, Scott", "Norrish, Michael"]
+  date: 2019
+  serial-number: { doi: "10.1017/S0956796818000229" }
+  parent: { type: periodical, title: "Journal of Functional Programming", volume: 29 }
+pnueli98:
+  type: article
+  title: Translation validation
+  author: ["Pnueli, Amir", "Siegel, Michael", "Singerman, Eli"]
+  date: 1998
+  page-range: 151-166
+  serial-number: { doi: "10.1007/BFb0054170" }
+  parent: { type: proceedings, title: "Tools and Algorithms for the Construction and Analysis of Systems (TACAS)" }
+lnsym:
+  type: web
+  title: "LNSym: Native Code Symbolic Simulator in Lean"
+  author: ["Goel, Shilpi", "Bhat, Siddharth"]
+  date: 2024
+  url: https://github.com/leanprover/LNSym
+zellic:
+  type: web
+  title: "x86 formal verification research"
+  author: { name: "Zellic Inc.", given-name: "" }
+  date: 2026
+  url: https://github.com/Zellic/x86-formal-verification-research
+leansvm:
+  type: web
+  title: "lean-svm-jit"
+  author: ["Yakovenko, Anatoly"]
+  date: 2026
+  url: https://github.com/aeyakovenko/lean-svm-jit
+blockrace:
+  type: web
+  title: "Block race (rattlesnake)"
+  author: ["Millan, Bastian"]
+  date: 2026
+  url: https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race
+jitterbug:
+  type: article
+  title: "Specification and verification in the field: Applying formal methods to BPF just-in-time compilers in the Linux kernel"
+  author: ["Nelson, Luke", "Van Geffen, Jacob", "Torlak, Emina", "Wang, Xi"]
+  date: 2020
+  url: https://www.usenix.org/conference/osdi20/presentation/nelson
+  parent: { type: proceedings, title: "14th USENIX Symposium on Operating Systems Design and Implementation (OSDI)" }
+yuancav:
+  type: article
+  title: "End-to-End Mechanized Proof of a JIT-Accelerated eBPF Virtual Machine for IoT"
+  author: ["Yuan, Shenghao", "Besson, Frédéric", "Talpin, Jean-Pierre"]
+  date: 2024
+  page-range: 325-347
+  serial-number: { doi: "10.1007/978-3-031-65627-9_16" }
+  parent: { type: proceedings, title: "Computer Aided Verification (CAV)" }
+yuansolana:
+  type: article
+  title: "A Complete Formal Semantics of eBPF Instruction Set Architecture for Solana"
+  author: ["Yuan, Shenghao", "Zhang, Zhuoruo", "Lu, Jiayi", "Sanan, David", "Chang, Rui", "Zhao, Yongwang"]
+  date: 2025
+  serial-number: { doi: "10.1145/3720414" }
+  parent: { type: periodical, title: "Proceedings of the ACM on Programming Languages", volume: 9, issue: OOPSLA1 }
+lux86:
+  type: article
+  title: "Formalizing x86-64 ISA in Isabelle/HOL: A Binary Semantics for eBPF JIT Correctness"
+  author: ["Lu, Jiayi", "Yuan, Shenghao", "Sanan, David", "Zhao, Yongwang"]
+  date: 2024
+  page-range: 197-216
+  serial-number: { doi: "10.1007/978-981-96-0602-3_11" }
+  parent: { type: proceedings, title: "Dependable Software Engineering. Theories, Tools, and Applications" }
+barriere:
+  type: article
+  title: "Formally Verified Native Code Generation in an Effectful JIT: Turning the CompCert Backend into a Formally Verified JIT Compiler"
+  author: ["Barrière, Aurèle", "Blazy, Sandrine", "Pichardie, David"]
+  date: 2023
+  page-range: 249-277
+  serial-number: { doi: "10.1145/3571202" }
+  parent: { type: periodical, title: "Proceedings of the ACM on Programming Languages", volume: 7, issue: POPL }
+safejit:
+  type: article
+  title: "SafeJIT: A Speculating JIT Engine Verified Down to the Machine Code"
+  author: ["Ebner, Gabriel"]
+  date: 2026
+  url: https://arxiv.org/abs/2611.28436
+  parent: { type: periodical, title: "arXiv:2611.28436" }
+blockstm:
+  type: article
+  title: "Block-STM: Scaling Blockchain Execution by Turning Ordering Curse to a Performance Blessing"
+  author: ["Gelashvili, Rati", "Spiegelman, Alexander", "Xiang, Zhuolun", "Danezis, George", "Li, Zekun", "Malkhi, Dahlia", "Xia, Yu", "Zhou, Runtian"]
+  date: 2023
+  page-range: 232-244
+  serial-number: { doi: "10.1145/3572848.3577524" }
+  parent: { type: proceedings, title: "Proceedings of the 28th ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming" }

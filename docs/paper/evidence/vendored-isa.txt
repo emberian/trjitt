@@ -1,0 +1,9 @@
+Comparison of the machine models in this repository, at df06395, with their upstream repositories.
+Every file here was compared byte by byte with the file of the same path upstream.
+
+https://github.com/leanprover/LNSym at 9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e
+  Arm/: 59 files here, 59 identical, 0 differ, 0 not upstream; 95 files upstream
+  Specs/: 2 files here, 2 identical, 0 differ, 0 not upstream; 8 files upstream
+  Tactics/: 4 files here, 4 identical, 0 differ, 0 not upstream; 26 files upstream
+https://github.com/Zellic/x86-formal-verification-research at 5f8ed375bc60d7d140415061bad01d491e497f0e
+  ZellicX86/: 69 files here, 69 identical, 0 differ, 0 not upstream; 70 files upstream

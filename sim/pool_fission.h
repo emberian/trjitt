@@ -217,8 +217,8 @@ typedef struct TrjittFissionRun {
     uint64_t     units_consumed, fee_lamports;
     uint32_t     n_post, pad;
     /* One per account the transaction may write, in message order, as the batch is to go on with it
-     * (after a failure: what remains is the fee). `data` stays the caller's; it is read before the
-     * next call on the same thread. */
+     * (after a failure: what remains is the fee). `data` stays the caller's, or is that of `state`;
+     * it is read before the next call on the same thread. */
     TrjittSimAccountPost post[TRJITT_SIM_MAX_TX_ACCOUNTS];
 } TrjittFissionRun;
 typedef int (*TrjittFissionExecute)(void *user, uint32_t thread, size_t tx,
@@ -283,7 +283,7 @@ typedef struct TrjittFissionBatch TrjittFissionBatch;
 
 /* For callers that load the library at run time and declare these types themselves: a digest of the
  * size of every structure that crosses the interface, and of the version of what they mean. */
-#define TRJITT_FISSION_ABI_VERSION 1ULL
+#define TRJITT_FISSION_ABI_VERSION 2ULL
 #define TRJITT_FISSION_ABI_STEP(h, size) (((h) ^ (uint64_t)(size)) * 0x100000001B3ULL)
 uint64_t trjitt_fission_abi(void);
 

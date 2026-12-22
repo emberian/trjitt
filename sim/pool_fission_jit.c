@@ -1216,6 +1216,44 @@ static void cl_run(Cl *c, uint32_t bi, int emit) {
     if (emit && !a->bad) memcpy(a->p + count_at - 4U, &n, 4U);
 }
 
+/* Mark where blocks start in the code that can be reached from `entry`. */
+static int cl_leaders(Cl *c, uint64_t entry) {
+    const uint64_t n = c->p->num_slots;
+    uint8_t *seen = (uint8_t *)calloc((size_t)n / 8U + 8U, 1U);
+    uint64_t *todo = NULL;
+    size_t nt = 0U, cap = 0U;
+    int rc = seen ? 0 : -1;
+    #define BIT(m, at) ((m)[(at) >> 3] & (uint8_t)(1U << ((at) & 7U)))
+    #define SET(m, at) ((m)[(at) >> 3] |= (uint8_t)(1U << ((at) & 7U)))
+    #define LEAD(to) do { const uint64_t at_ = (uint64_t)(to);                                             \
+        if (at_ < n && !BIT(c->leader, at_)) {                                                              \
+            SET(c->leader, at_);                                                                            \
+            if (nt == cap) {                                                                                \
+                cap = cap ? cap * 2U : 64U;                                                                 \
+                uint64_t *g = (uint64_t *)realloc(todo, cap * sizeof(uint64_t));                            \
+                if (!g) { rc = -1; break; }                                                                 \
+                todo = g;                                                                                   \
+            }                                                                                               \
+            todo[nt++] = at_;                                                                               \
+        } } while (0)
+    if (!rc) LEAD(entry);
+    while (nt && !rc) {
+        for (uint64_t pc = todo[--nt]; pc < n && !BIT(seen, pc) && !rc; pc++) {
+            const TrjittSimdInsn *q = &c->p->insns[pc];
+            SET(seen, pc);
+            if (q->kind == SIMD_OP_JA) { LEAD((int64_t)pc + 1 + q->off); break; }
+            if (q->kind == SIMD_OP_EXIT) break;
+            if (cl_is_jcc(q->kind)) { LEAD((int64_t)pc + 1 + q->off); LEAD(pc + 1U); }
+            else if (q->kind == SIMD_OP_CALL_IMM) { LEAD(q->hash); LEAD(pc + 1U); }
+        }
+    }
+    #undef LEAD
+    #undef SET
+    #undef BIT
+    free(seen); free(todo);
+    return rc;
+}
+
 FxCalleeFn fx_jit_callee(FxCode *code, const FxCall *k, const uint8_t known[5]) {
     if (!code || k->prog->sbpf_ver == 2U || k->n_out > 31U) return NULL;
     FxCalleeFn fn = NULL;
@@ -1226,13 +1264,7 @@ FxCalleeFn fx_jit_callee(FxCode *code, const FxCall *k, const uint8_t known[5]) 
     c->leader = (uint8_t *)calloc((size_t)c->p->num_slots / 8U + 8U, 1U);
     c->b = (ClBlock *)malloc((size_t)CL_BLOCKS * sizeof(ClBlock));
     if (!c->leader || !c->b) goto done;
-    #define LEAD(at) do { const uint64_t at_ = (uint64_t)(at); if (at_ < c->p->num_slots) c->leader[at_ >> 3] |= (uint8_t)(1U << (at_ & 7U)); } while (0)
-    for (uint64_t pc = 0ULL; pc < c->p->num_slots; pc++) {
-        const TrjittSimdInsn *q = &c->p->insns[pc];
-        if (q->kind == SIMD_OP_JA || cl_is_jcc(q->kind)) { LEAD((int64_t)pc + 1 + q->off); LEAD(pc + 1U); }
-        else if (q->kind == SIMD_OP_CALL_IMM) { LEAD(q->hash); LEAD(pc + 1U); }
-    }
-    #undef LEAD
+    if (cl_leaders(c, k->entry_pc) != 0) goto done;
     c->nc = 1U;
     ClState *s0 = (ClState *)calloc(1U, sizeof(ClState));
     if (!s0) goto done;

@@ -442,9 +442,11 @@ int trjitt_sim_snapshot_add_account(TrjittSimSnapshot *snap,
                                     uint64_t rent_epoch);
 
 /* The same for many accounts at once, in one allocation. The order is that of calls one by one. After
- * an error some of them may have been added. */
+ * an error some of them may have been added. With `borrow`, their data is not copied: each `data` is
+ * 64-byte aligned, below 2^47, followed by zeros up to a multiple of 64 bytes, and has to stay as it is
+ * until the snapshot and all that derive from it are freed. */
 int trjitt_sim_snapshot_add_accounts(TrjittSimSnapshot *snap,
-                                     const TrjittSimAccountUpdate *accts, size_t count);
+                                     const TrjittSimAccountUpdate *accts, size_t count, int borrow);
 
 /* Register an unmodified sBPF v0..v3 ELF64 `.so` program, compiled through the snapshot's program
  * store (so at most once per store and mode), into BOTH:

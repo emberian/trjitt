@@ -253,7 +253,7 @@ typedef struct FxFull { TrjittSimErr err; uint64_t units, fee; FxImg *img; uint3
 
 /* A transaction on a recorded path that `execute` is to confirm: the shared accounts it names
  * before and after it, as `fx_witness` packs them, and what became of the run. */
-typedef struct FxCert { uint32_t tx, path; uint8_t *pre, *post; uint32_t tag; uint8_t agrees; } FxCert;
+typedef struct FxCert { uint32_t tx, path; uint8_t *pre, *post; TrjittFissionRun *run; uint32_t tag; uint8_t agrees; } FxCert;
 
 typedef struct FxTx {
     uint32_t  cls, rank;
@@ -359,6 +359,7 @@ struct TrjittFissionBatch {
     TrjittSimAccountUpdate *changed;
     const uint8_t *full;                    /* transactions the caller wants executed in full */
     FxCert    *certs; size_t n_certs, cap_certs;
+    size_t     next_cert;                   /* atomic: the next of them to run beside Phase 3 */
     int        save_all;                    /* keep the state before every transaction whose path is not known to be sound */
     size_t     n_changed, n_own_changed;
 
@@ -3177,10 +3178,11 @@ static int fx_full(TrjittFissionBatch *b, size_t i) {
             if (h->data_len) memcpy(b->arena + h->data_off, pa->data, h->data_len);
         } else {
             /* it no longer has the form the tapes were folded for: full execution from here on */
-            free(h->cur_data);
+            uint8_t *old = h->cur_data;     /* which `pa->data` may be */
             h->cur_data = (uint8_t *)malloc(pa->exists && pa->data_len ? (size_t)pa->data_len : 1U);
+            if (h->cur_data && pa->exists && pa->data_len) memcpy(h->cur_data, pa->data, (size_t)pa->data_len);
+            free(old);
             if (!h->cur_data) return -1;
-            if (pa->exists && pa->data_len) memcpy(h->cur_data, pa->data, (size_t)pa->data_len);
             if (pa->exists) memcpy(h->cur_owner, pa->owner, 32U);
             h->cur.pubkey = h->key; h->cur.owner = h->cur_owner; h->cur.lamports = lam;
             h->cur.data = h->cur_data; h->cur.data_len = pa->exists ? pa->data_len : 0ULL;
@@ -3230,7 +3232,7 @@ static int fx_ask(TrjittFissionBatch *b, size_t i, uint32_t k, const uint8_t *pr
         b->certs = c; b->cap_certs = cap;
     }
     FxCert *c = &b->certs[b->n_certs++];
-    c->tx = (uint32_t)i; c->path = k; c->tag = 0U; c->agrees = 0U;
+    c->tx = (uint32_t)i; c->path = k; c->tag = 0U; c->agrees = 0U; c->run = NULL;
     c->pre = (uint8_t *)fx_dup(&b->pool, pre, pre_len);
     c->post = fx_witness(b, i, b->arena);
     return (c->pre && c->post) ? 0 : -1;
@@ -3283,6 +3285,7 @@ static void fx_job_confirm(TrjittFissionBatch *b, uint32_t tid) {
         size_t end, at = fx_take(b, 1U, &end);
         if (at >= b->job_n || !run) break;
         FxCert *c = &b->certs[at];
+        if (c->run) { c->tag = c->run->tag; c->agrees = (uint8_t)fx_agrees(b, c, c->run); continue; }
         const uint32_t n_st = fx_state_of_witness(b, c->tx, c->pre, st);
         memset(run, 0, offsetof(TrjittFissionRun, post));
         if (b->opt.execute(b->opt.execute_user, tid, c->tx, st, n_st, run) != 0) { b->th[tid].failed = 1U; break; }
@@ -3445,10 +3448,31 @@ static int fx_write_images(const TrjittFissionBatch *b, FxThread *th, size_t i, 
     return 0;
 }
 
+/* Have the caller execute the transactions that stand for a path, and keep what it says until the
+ * images to compare it with are there. */
+static void fx_ask_caller(TrjittFissionBatch *b, uint32_t tid) {
+    FxThread *th = &b->th[tid];
+    TrjittSimAccountUpdate st[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    for (;;) {
+        const size_t at = __atomic_fetch_add(&b->next_cert, 1U, __ATOMIC_RELAXED);
+        if (at >= b->n_certs) return;
+        FxCert *c = &b->certs[at];
+        c->run = (TrjittFissionRun *)fx_zalloc(&th->pool, sizeof(TrjittFissionRun));
+        if (!c->run || b->opt.execute(b->opt.execute_user, tid, c->tx, st, fx_state_of_witness(b, c->tx, c->pre, st), c->run) != 0) { th->failed = 1U; return; }
+        for (uint32_t q = 0U; q < c->run->n_post; q++) {
+            TrjittSimAccountPost *p = &c->run->post[q];
+            if (!p->exists || !p->data_len) continue;
+            p->data = (uint8_t *)fx_dup(&th->pool, p->data, (size_t)p->data_len);
+            if (!p->data) { th->failed = 1U; return; }
+        }
+    }
+}
+
 static void fx_job_post(TrjittFissionBatch *b, uint32_t tid) {
     FxThread *th = &b->th[tid];
     uint64_t raw[FX_TAPE_PARAMS];
     uint64_t pout[FX_TAPE_PATCH + FX_TAPE_CALLS + 2U];
+    if (b->opt.certify == TRJITT_FISSION_CERTIFY_PATHS) fx_ask_caller(b, tid);
     for (;;) {
         size_t end, at = fx_take(b, 64U, &end);
         if (at >= b->job_n) return;
@@ -3532,6 +3556,7 @@ int trjitt_fission_post(TrjittFissionBatch *b) {
     if (!b || !b->reduced) return -1;
     const uint64_t t0 = fx_now();
     b->redo = 0;
+    b->next_cert = 0U;
     if (!b->changed) {
         b->changed = (TrjittSimAccountUpdate *)fx_alloc(&b->pool, (b->n_hot + b->n_own_changed + 1U) * sizeof(TrjittSimAccountUpdate));
         if (!b->changed) return -1;

@@ -1006,13 +1006,14 @@ TRJITT_SIM_API int trjitt_sim_snapshot_add_account(TrjittSimSnapshot *s,
 }
 
 TRJITT_SIM_API int trjitt_sim_snapshot_add_accounts(TrjittSimSnapshot *s,
-                                                    const TrjittSimAccountUpdate *accts, size_t count) {
+                                                    const TrjittSimAccountUpdate *accts, size_t count, int borrow) {
     if (!s || s->sealed || (count && !accts) || count > (UINT32_MAX >> 3)) return -1;
     size_t total = 64U;
     for (size_t i = 0U; i < count; i++) {
         const TrjittSimAccountUpdate *u = &accts[i];
         if (!u->pubkey || !u->owner || u->data_len > TRJITT_SIM_MAX_ACCOUNT_BYTES || (u->data_len && !u->data)) return -1;
-        total += sizeof(SimLa48AllocHdr) + sim_acct_rec_size(u->data_len);
+        if (borrow && u->data_len && (((uintptr_t)u->data & 63U) || (uintptr_t)u->data + u->data_len + 64U >= (1ULL << 47))) return -1;
+        total += sizeof(SimLa48AllocHdr) + sim_acct_rec_size(borrow ? 0ULL : u->data_len);
     }
     if (!count) return 0;
     uint32_t cap = s->pk_index->cap;
@@ -1031,14 +1032,15 @@ TRJITT_SIM_API int trjitt_sim_snapshot_add_accounts(TrjittSimSnapshot *s,
     for (size_t i = 0U; i < count && rc == 0; i++) {
         const TrjittSimAccountUpdate *u = &accts[i];
         if (i + 8U < count) {
-            __builtin_prefetch(accts[i + 8U].pubkey); __builtin_prefetch(accts[i + 8U].data);
+            __builtin_prefetch(accts[i + 8U].pubkey); __builtin_prefetch(accts[i + 8U].owner);
             __builtin_prefetch(&s->pk_index->slots[(uint32_t)sim_hash_pubkey(accts[i + 4U].pubkey) & (s->pk_index->cap - 1U)]);
         }
         SimLa48AllocHdr *hdr = (SimLa48AllocHdr *)at;
         SimAcctRec *rec = (SimAcctRec *)(at + sizeof(SimLa48AllocHdr)), *dead = NULL;
-        at += sizeof(SimLa48AllocHdr) + sim_acct_rec_size(u->data_len);
+        at += sizeof(SimLa48AllocHdr) + sim_acct_rec_size(borrow ? 0ULL : u->data_len);
         hdr->is_mmap = SIM_LA48_PIECE; hdr->map_size = (uint64_t)(uintptr_t)left;
-        sim_acct_rec_init(rec, u->pubkey, u->owner, u->lamports, u->data, u->data_len, u->executable, u->rent_epoch);
+        sim_acct_rec_init(rec, u->pubkey, u->owner, u->lamports, u->data, borrow ? 0ULL : u->data_len, u->executable, u->rent_epoch);
+        if (borrow && u->data_len) { rec->data = (uint8_t *)(uintptr_t)u->data; rec->data_len = u->data_len; }
         __atomic_fetch_add(left, 1ULL, __ATOMIC_RELAXED);
         rc = sim_snap_put_rec(s, rec, &dead);
         if (rc != 0) dead = rec;

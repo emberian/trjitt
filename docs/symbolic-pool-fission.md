@@ -148,11 +148,11 @@ A validator has a runtime of its own, and only that runtime's outcomes count. Fo
 - **`certify`** also runs transactions that took a recorded path through `execute`, on the state they met, and compares outcome, compute units, fee and every byte of every account they may write. `TRJITT_FISSION_CERTIFY_PATHS` does so for the first transaction on each path, `TRJITT_FISSION_CERTIFY_ALL` for all. A path that is contradicted is dropped and the batch reduced again. One confirmed transaction does not prove a path: it catches a rule the simulation engine lacks, not a mistake that shows on other operands only.
 - **`keep_rent_exempt`** adds a guard for every balance a path computes, that it stays at or above the rent-exempt minimum. The simulation engine itself does not check rent at the end of a transaction.
 - **`external_threads`** runs the engine on the caller's threads (`trjitt_fission_open`, `_serve`, `_close`), and `trjitt_fission_set_full` names transactions that are to be executed in full.
-- `trjitt_sim_snapshot_add_accounts` enters many accounts at once.
+- `trjitt_sim_snapshot_add_accounts` enters many accounts at once and can borrow their data.
 
 The engine is part of `libleansvm_jit`. `trjitt_fission_abi` lets a caller that loads the library at run time check that it means the same structures.
 
-Its first such caller found three mistakes, each now covered by a test: the fee of a failed transaction was not taken when all fee payers had the same balance (`FISSION_OWN_PAYER=2`); a path that runs out of compute units was charged its recorded number corrected by the length of short branches, where the charge is the whole limit; and the simulation engine did not charge the rest of the limit for a fault of the program (SIMD-0182).
+Its first such caller found four mistakes: the fee of a failed transaction was not taken when all fee payers had the same balance (`FISSION_OWN_PAYER=2`); a path that runs out of compute units was charged its recorded number corrected by the length of short branches, where the charge is the whole limit; the simulation engine did not charge the rest of the limit for a fault of the program (SIMD-0182); and the contents of a shared account that had been resized could be read after they were freed. `FISSION_OWN_PAYER=2` covers the first, the caller's own tests the others.
 
 ## Soundness, in one paragraph
 

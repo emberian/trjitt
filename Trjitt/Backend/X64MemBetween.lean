@@ -384,14 +384,14 @@ theorem exit_live {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE
     (st.vm.frames.size > 0 ∧
       stepPackedIr ir sys st = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)) ∧
       ExecReach arch.profile s0 (fun s => ∃ kR,
-        ret st.vm.frames.back!.returnPc (a.codeBase.add kR) ∧ kR < img.size ∧
+        Back a ret thunk st.vm.frames.back!.returnPc kR s ∧
         Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := returnedVm st st.vm.frames.back! } 0 s)) := by
   rcases exit_slot (sys := sys) hwf hroom (h.placed hwf) himg hrefund hsites hcu hpc hcold hop hpc32 (h.between hwf)
     hcode hstub htop hepi hemE with h1 | ⟨h1, h2, h3⟩
   · exact Or.inl h1
   · refine Or.inr ⟨h1, h2, h3.mono ?_⟩
-    rintro s ⟨kR, r1, r2, hB, hw⟩
-    exact ⟨kR, r1, r2, Live.of_wrote hwf hroom himg h hB rfl (Nat.zero_le _) hw⟩
+    rintro s ⟨kR, r1, hB, hw⟩
+    exact ⟨kR, r1, Live.of_wrote hwf hroom himg h hB rfl (Nat.zero_le _) hw⟩
 
 /-- The call site takes its block's outstanding debit again. -/
 theorem debit_live {kR refund : Nat} {s : State} (hwf : AbiWf a) (hroom : StackRoom a cfg)
@@ -439,7 +439,7 @@ theorem callSyscall_live {H : HostCallContract ver arch.profile (oracleEnv a) sy
   | halt ec vm' => rw [hs] at hd; exact hd
   | cont vm' =>
     rw [hs] at hd
-    obtain ⟨d1, HL', d2, d3, d4, d5, d6, d7, d8⟩ := hd
+    obtain ⟨d1, HL', d2, d3, d4, d5, d6, d7, d8, -⟩ := hd
     exact ⟨d1, HL', d7, d3, d2.rel.1, ⟨d2.rip, d2.loaded⟩, HL',
       memInv_of_between (a := movedAbi a HL') d3 hroom himg d2 (layoutOf_moved a HL') d5 (d6 hI.serv) d8⟩
 

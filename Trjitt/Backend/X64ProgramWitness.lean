@@ -9,6 +9,7 @@ import Trjitt.Ir.TargetIrWfPasses
 `checked_run`: any program that passes `coverB` runs as the guest does, on a host that exists
 (`registerHost`), from a C call that exists (`callAbi_call`), for every register-only syscall handler.
 
+* `lifted_run`: the same for a verified program compiled without the optimizer, with everything else proved.
 * `small_run`: the program of `X64DriverInstance`, `mov64 r0, 7; add64 r0, r1; ja +1; exit; exit`. Nothing is
   assumed.
 * `witness_run`: a function call, a store and a load in the callee's frame, a syscall and `exit`:
@@ -79,6 +80,50 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
         | (rw [h10, f3]; decide)
         | (rw [h10, f4, f5, hsz]; decide)
         | (rw [hsz]; decide)⟩) rfl hA hrun
+
+/-- A lifted program keeps its frame accesses in the frame, unless its version moves the frame pointer by hand. -/
+theorem lifted_frameSafe {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}
+    (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (wf : TargetIrWf (liftVerifiedProgramWithRaw prog text))
+    (hv : ver.manualStackFrameBump = false) : Trjitt.Ir.FrameSafe (liftVerifiedProgramWithRaw prog text) := by
+  obtain ⟨h1, h2, h3, hraw⟩ := verifyProgramWithConfig_raw_operandOk verified
+  have e1 : (liftVerifiedProgramWithRaw prog text).version = prog.version := rfl
+  have e2 : (liftVerifiedProgramWithRaw prog text).numSlots = prog.numSlots := rfl
+  exact {
+    fixed := by rw [e1, h1]; exact hv
+    operands := wf.operands
+    frameOps := wf.frames
+    raw := fun q insn hq hd => by
+      rw [e1, h1, e2, h3]
+      rw [e1, h1] at hd
+      exact hraw q insn (by rw [← h3, ← e2]; exact hq) hd }
+
+/-- **A verified program without the optimizer**: once `coverB` accepts it and its image is small, the image runs as the guest does.
+    Both are evaluations; mainnet's SPL Token passes them. -/
+theorem lifted_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
+    (hv : ver.manualStackFrameBump = false) {plan : MachPlan}
+    (hp : plan = buildMachPlan (liftVerifiedProgramWithRaw prog text) (FastFrontend.buildBlockBoundsCfg (liftVerifiedProgramWithRaw prog text)))
+    (checked : coverB (liftVerifiedProgramWithRaw prog text) plan true = true)
+    (hcode : 3 * (compileX64 (liftVerifiedProgramWithRaw prog text) plan).code.size < 2 ^ 31)
+    (hids : (compileX64CodeBuf (liftVerifiedProgramWithRaw prog text) plan).2.size < 2 ^ 32)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (hk : SyscallKeeps sys)
+    (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
+    (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
+    Runs arch (liftVerifiedProgramWithRaw prog text) plan hsys vm code vmF pos := by
+  have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
+  have canon : CanonicalPlanWf packedSemantics (liftVerifiedProgramWithRaw prog text) plan := by
+    rw [hp]; exact buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
+  obtain ⟨h1, h2, -⟩ := verifyProgramWithConfig_raw_operandOk verified
+  have F : StackFacts (liftVerifiedProgramWithRaw prog text) := by
+    have e1 : (liftVerifiedProgramWithRaw prog text).cfg = .forVersion ver := h2
+    have e2 : (liftVerifiedProgramWithRaw prog text).version = ver := h1
+    unfold StackFacts
+    rw [e1, e2]
+    refine ⟨rfl, rfl, ?_, rfl⟩
+    unfold callFrameBump
+    rw [hv]; rfl
+  exact checked_run (covered_of_check wf canon (.of_code hcode hids) (fun _ => lifted_frameSafe verified wf hv) checked) (by omega) F arch hsys hwf
+    (fun _ => hk) fuel S pos hrun
 
 /-! ## A small program, nothing assumed -/
 
@@ -156,17 +201,7 @@ theorem canon : CanonicalPlanWf packedSemantics ir plan := buildMachPlan_canonic
 
 theorem facts : ir.version = .v0 ∧ StackFacts ir := ⟨by decide +kernel, by decide +kernel⟩
 
-theorem frameSafe : Trjitt.Ir.FrameSafe ir where
-  fixed := by rw [facts.1]; rfl
-  operands := wf.operands
-  frameOps := wf.frames
-  raw := fun q insn hq hd => by
-    obtain ⟨hv, hc, hn, hraw⟩ := verifyProgramWithConfig_raw_operandOk verified
-    have e1 : ir.version = prog.version := rfl
-    have e2 : ir.numSlots = prog.numSlots := rfl
-    rw [e1, hv, e2, hn]
-    rw [e1, hv] at hd
-    exact hraw q insn (by rw [← hn, ← e2]; exact hq) hd
+theorem frameSafe : Trjitt.Ir.FrameSafe ir := lifted_frameSafe verified wf rfl
 
 /-- **The program is covered**, blocks the guest cannot pay for included. -/
 theorem covered (fits : DriverFits ir plan) :
@@ -208,6 +243,7 @@ theorem charged_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids 
   witness_run hcode hids arch charge_register charge_wf charge_keeps fuel S pos hrun
 
 #trjitt_verify_axioms checked_run
+#trjitt_verify_axioms lifted_run
 #trjitt_verify_axioms Small.small_run
 #trjitt_verify_axioms charged_run
 #trjitt_verify_axioms covered

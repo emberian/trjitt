@@ -154,7 +154,8 @@ structure X64Saved (L : X64Site) (m : ZellicX86.Memory) (k : CallKind) (p : Addr
   r8    : load64 m (p.add (k.save + 16)) = cf.savedR8.toBitVec
   r7    : load64 m (p.add (k.save + 24)) = cf.savedR7.toBitVec
   r6    : load64 m (p.add (k.save + 32)) = cf.savedR6.toBitVec
-  site  : L.ret cf.returnPc (k.resume m p)
+  /-- A call out of the middle of a block goes on in the shared stepper, whatever the slot. -/
+  site  : k ≠ .mid → L.ret cf.returnPc (k.resume m p)
   mid   : k = .mid → load64 m (p.add 112) = BitVec.ofNat 64 cf.returnPc
 
 /-- **The host call stack.** `FramesMapped L m frames p r10`: with `rsp = p` and current guest

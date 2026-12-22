@@ -569,7 +569,7 @@ theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {kS tgt refund
     refine ⟨by rw [h0]; exact hth, (hF' 64 _ (by kmem)).trans hi.top,
       (hF' 72 _ (by kmem)).trans hr9, (hF' 80 _ (by kmem)).trans hr8,
       (hF' 88 _ (by kmem)).trans hr7, (hF' 96 _ (by kmem)).trans hr6,
-      ?_, fun hx => by cases hx⟩
+      fun _ => ?_, fun hx => by cases hx⟩
     show ret _ (load64 s.proc.mm.mem ((a.stackBase.add q).add 104))
     rw [hF' 104 _ (by kmem)]; exact hret
   · rcases hx with hx | hx

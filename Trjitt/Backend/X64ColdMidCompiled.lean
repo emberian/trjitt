@@ -5,7 +5,7 @@ import Trjitt.Backend.X64ColdBlockRun
 /-!
 # The mid-block machinery of a compiled program
 
-For a compiled program with indirect calls, `compiled_mid` places everything `mid_run` and `mid_enter` need in the image but the
+For a compiled program with indirect calls, `compiled_mid` places everything `mid_step` and `mid_enter` need in the image but the
 contents of the pc table: the stepper's mid-block cases and tail, and the shared entry.
 -/
 

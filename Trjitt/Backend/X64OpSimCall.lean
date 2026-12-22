@@ -104,7 +104,7 @@ theorem exit_slot {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE
     (st.vm.frames.size > 0 ∧
       stepPackedIr ir sys st = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)) ∧
       ExecReach arch.profile s0 (fun s => ∃ kR,
-        ret st.vm.frames.back!.returnPc (a.codeBase.add kR) ∧ kR < img.size ∧
+        Back a ret thunk st.vm.frames.back!.returnPc kR s ∧
         Between arch.profile a img ver cfg vmE bias ret thunk kR
           { vm := returnedVm st st.vm.frames.back! } 0 s ∧ Wrote (Zone a 0 0 false) s0 s)) := by
   rcases Nat.eq_zero_or_pos st.vm.frames.size with h0 | h0

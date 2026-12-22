@@ -16,7 +16,7 @@ open Trjitt.Backend.FrameGuest Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSl
 open Trjitt.Backend.X64Emit Trjitt.Backend.X64ColdOoc Trjitt.Backend.X64OpSimFused
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64RunSlots Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64ColdBroke
 open Trjitt.Backend.X64OpSimAluAll Trjitt.Backend.X64OpSimDivMacro Trjitt.Backend.ColdOp
-open Trjitt.Backend.X64SingletonSim Trjitt.Backend.X64SingletonExit
+open Trjitt.Backend.X64SingletonSim Trjitt.Backend.X64SingletonExit Trjitt.Backend.X64ReturnSites
 
 /-! ## Slots -/
 
@@ -30,7 +30,7 @@ def slotB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → 
   | .alu64Imm _ d _ => wregOk d
   | .alu64Reg .. | .alu32Imm .. | .alu32Reg .. | .endian .. | .lddw .. | .ldx .. | .stx .. | .stImm .. | .ja ..
   | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fusedCmpBranch .. | .nop _ | .checkedWindow ..
-  | .empty | .callImm _ | .callSyscall _ | .exit => true
+  | .empty | .callImm _ | .callSyscall _ | .callReg _ | .exit => true
   | .frameBump _ => !fast
   | .fastFrameLoad w _ off | .fastFrameStoreReg w _ off => fast && frameFits F w off && frameHomeB xmm pc w
   | .fastFrameStoreImm w off _ => fast && frameFits F w off
@@ -118,6 +118,7 @@ theorem slotB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {ver : Version} 
   | callImm t => exact .call t
   | callSyscall hash => exact .syscall hash
   | exit => exact .exit
+  | callReg r => exact .callReg r
   | frameBump d => exact .bump d (by simpa [slotB] using h)
   | fastFrameLoad w d off =>
     simp only [slotB, Bool.and_eq_true] at h
@@ -460,9 +461,52 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) : Bool 
   walkAll ir (fun _ => opB fast) e (e - s + 1) s &&
   (decide (c ≤ 1) || isPureFixedSlotOocBlock ir s e || (rangeAll ir unitSlot (e - s) s && coldTakes ir s e c))
 
+/-! ## Indirect calls -/
+
+/-- The planner's call target of slot `pc`, and what the slot asks of the text (`MidOk`). -/
+def midSlotB (ir : PackedIrProg) (plan : MachPlan) (tg : Array Nat) (pc : Nat) : Bool :=
+  let inp := drvInp plan
+  let t := tg[pc]!
+  (match ir.getSlot pc with
+    | .callImm _ | .callReg _ => afterB ir (pc + 1)
+    | _ => true) &&
+  if ir.isLeader pc then
+    decide (1 ≤ t) && (decide (t - 1 < inp.headers.size) && (decide (t < X64Stream.midBase) &&
+      ((inp.block (t - 1)).startPc.toNat == pc && inp.headers[t - 1]!.startPc.toNat == pc)))
+  else if ir.getSlot pc == .empty then t == 0
+  else t == X64Stream.midBase + pc && match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
+    | .ok i => wordB ir plan pc i
+    | .error _ => true
+
+/-- `MidOk`, for a program with indirect calls. -/
+def midB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
+  !plan.hasCallReg || (decide (ir.numSlots < 2 ^ 30) && ((drvInp plan).targets.size == ir.numSlots &&
+    (List.range ir.numSlots).all (midSlotB ir plan (drvInp plan).targets)))
+
+theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan = true) (hcr : plan.hasCallReg = true) : MidOk ir plan := by
+  simp only [midB, hcr, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true, List.mem_range] at h
+  obtain ⟨h1, h2, h3⟩ := h
+  have key : ∀ pc, pc < ir.numSlots → _ := fun pc hpc => Bool.and_eq_true_iff.mp (h3 pc hpc)
+  refine ⟨⟨h2, fun pc hpc hl he => ?_, fun pc hpc hl he => ?_, fun pc hpc hl => ?_⟩, h1, fun pc hpc hc => ?_, fun pc hpc hl he i hi => ?_⟩
+  · have k := (key pc hpc).2
+    simp only [hl, he, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at k
+    exact k.1
+  · have k := (key pc hpc).2
+    simp only [hl, he, Bool.false_eq_true, ↓reduceIte, beq_iff_eq] at k
+    exact k
+  · have k := (key pc hpc).2
+    simp only [hl, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at k
+    obtain ⟨k1, k2, k3, k4, k5⟩ := k
+    exact ⟨_, k2, by omega, by omega, k4, k5⟩
+  · have k := (key pc hpc).1
+    rcases hc with ⟨t, hc⟩ | ⟨r, hc⟩ <;> (rw [hc] at k; exact k)
+  · have k := (key pc hpc).2
+    simp only [hl, he, hi, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at k
+    exact k.2
+
 /-- **The check.** -/
 def coverB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Bool :=
-  !(ir.getSlot ir.entryPc == .empty) && (List.range plan.blocks.size).all (blockB ir plan fast)
+  !(ir.getSlot ir.entryPc == .empty) && ((List.range plan.blocks.size).all (blockB ir plan fast) && midB ir plan)
 
 /-- **A program that passes the check is covered**, underfunded entries included. -/
 theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf : TargetIrWf ir)
@@ -472,7 +516,7 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
   simp only [coverB, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, List.mem_range] at h
   have key : ∀ i, i < plan.blocks.size → BlockOk ir plan fast i ∧ ColdOk ir plan i := by
     intro i hi
-    have hb := h.2 i hi
+    have hb := h.2.1 i hi
     simp only [blockB, Bool.and_eq_true] at hb
     obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := hb
     have hc := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
@@ -494,8 +538,9 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
       · exact .inl (.inl h5)
       · exact .inl (.inr h5)
       · exact .inr ⟨fun pc a b => rangeAll_sound _ _ h5 pc a (by omega), h6⟩
-  exact ⟨⟨wf, canon, h.1, fits, fixed, fun i hi => (key i hi).1⟩, fun i hi => (key i hi).2⟩
+  exact ⟨⟨wf, canon, h.1, fits, fixed, fun i hi => (key i hi).1, midB_sound h.2.2⟩, fun i hi => (key i hi).2⟩
 
+#trjitt_verify_axioms midB_sound
 #trjitt_verify_axioms guardB_sound
 #trjitt_verify_axioms slicesB_sound
 #trjitt_verify_axioms slotB_sound

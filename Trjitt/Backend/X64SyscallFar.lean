@@ -80,7 +80,7 @@ theorem afterCall {q kH : Nat} {s t : State} (hwf : AbiWf a) (hq : q + 8 ≤ a.s
 /-- What the assembled syscall ends in, by the answer of the handler. A continuing syscall
     stands between slots at the call site's return address, for the placement with the regions
     where the host put them, and the host can still serve every store fault if it could before
-    (`s0`); a halting one has returned to the C caller. -/
+    (`s0`); the first words of the caller's frame are kept; a halting one has returned to the C caller. -/
 def SyscallDone (arch : X64Arch) (a : X64Abi) (img : ByteArray) (ver : Version) (cfg : AgaveConfig)
     (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (HL : HostLayout)
     (st : PackedIrState) (kR : Nat) (o : StepOutcome) (s0 s : State) (g : HostSide) : Prop :=
@@ -91,7 +91,9 @@ def SyscallDone (arch : X64Arch) (a : X64Abi) (img : ByteArray) (ver : Version) 
       GuestMapped ver arch.profile.feat (oracleEnv a) HL' vm'.mem s ∧
       (HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0 →
         HL'.Servable arch.profile.feat (oracleEnv a) vm'.mem s) ∧ HL'.flatPtr .stack = a.stackPtr ∧
-      TrampOk arch.profile.feat (oracleEnv a) s.proc.mm.mem
+      TrampOk arch.profile.feat (oracleEnv a) s.proc.mm.mem ∧
+      ∀ d, d + 8 ≤ 56 → load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) d) =
+        load64 s0.proc.mm.mem (Addr.add (s0.cpu.gpr.get rsp) d)
   | .halt ec vm' => HaltRel a ec { vm' with pc := st.vm.pc } s
 
 /-- What holds at the resume block's exit, on the way to either end. `t` is the state after the

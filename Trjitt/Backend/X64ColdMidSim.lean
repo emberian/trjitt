@@ -5,9 +5,9 @@ import Trjitt.Backend.X64ColdMidBranch
 
 The optimizer only keeps the first slots of blocks as entry points. An indirect call to any other slot runs the program's own text,
 one instruction at a time, on the shared stepper in mode 1, until it reaches a slot that starts a block. `mid_step` is one such
-instruction, `mid_run` a run up to the next block of compiled code or a halt, `mid_enter` the landing of the call.
+instruction, `mid_enter` the landing of the call.
 
-Covered are straight-line instructions and `ja`. `Plain` says so for a slot.
+Covered here are the instructions that stay in their function (`Plain`). `X64ColdMidExit` and `X64ColdMidCalls` have the others.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
@@ -61,14 +61,6 @@ def Easy (p : PackedIrProg) (pc : Nat) (i : Insn) : Prop :=
 /-- The guest's step at the slot is one this file covers. -/
 def Plain (p : PackedIrProg) (pc : Nat) : Prop :=
   Blank p pc ∨ (p.getSlot pc == .empty) = false ∧ ∃ i, decodeAtWithMode p.version p.rawText pc p.version.staticSyscalls = .ok i ∧ Easy p pc i
-
-/-- The guest's run through the middle of a block: it ends at a slot that starts a block or lies behind the last one, or halts. -/
-inductive MidPath (p : PackedIrProg) (sys : SyscallHandler) : PackedIrState → PackedStepOutcome → Prop
-  | out {st : PackedIrState} (h : ¬ Interior p st) : MidPath p sys st (.cont st)
-  | halt {st : PackedIrState} {code : ExitCode} {vm : VmState} (h : Interior p st) (hp : Plain p st.vm.pc)
-      (hs : stepPackedIr p sys st = .halt code vm) : MidPath p sys st (.halt code vm)
-  | step {st st' : PackedIrState} {o : PackedStepOutcome} (h : Interior p st) (hp : Plain p st.vm.pc)
-      (hs : stepPackedIr p sys st = .cont st') (tail : MidPath p sys st' o) : MidPath p sys st o
 
 section
 variable {arch : X64Arch} {a : X64Abi} {sys : SyscallHandler} {prog : PackedIrProg}
@@ -225,39 +217,6 @@ theorem mid_step (X : MidImage arch prog H img off n core pool tl ts epi mc dict
     rw [h1]
     exact trap hT hcu
 
-/-- The host behind a run in the middle of a block, for the guest's outcome. -/
-def MidEnd (arch : X64Arch) (a : X64Abi) (prog : PackedIrProg) (img : ByteArray) (off : UInt32 → Nat) (mc : X64ColdMidConfig) (vmE : VmState)
-    (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (K : Nat → Nat) (o : PackedStepOutcome) (s : State) : Prop :=
-  match o with
-  | .cont st' => st'.coldMidBlock = !prog.isLeader st'.vm.pc ∧ Left arch a prog img off mc vmE bias ret thunk K st' s
-  | .halt code vm => HaltRel a code vm s
-  | _ => False
-
-/-- **A run in the middle of a block**, up to the next block or a halt. -/
-theorem mid_run (X : MidImage arch prog H img off n core pool tl ts epi mc dict bias j hh K) {o : PackedStepOutcome}
-    (hr : MidPath prog sys st o) : ∀ {s : State}, st.coldMidBlock = !prog.isLeader st.vm.pc →
-    (AtSlot arch a prog img off n pool mc vmE bias ret thunk st s ∨ Left arch a prog img off mc vmE bias ret thunk K st s) →
-    X64Arch.OReach arch H s (MidEnd arch a prog img off mc vmE bias ret thunk K o) := by
-  have stay : ∀ {st : PackedIrState} {s : State}, Interior prog st → Left arch a prog img off mc vmE bias ret thunk K st s → False := by
-    rintro st s ⟨h1, h2⟩ (⟨-, h3, -⟩ | ⟨h3, -⟩ | ⟨h3, -⟩)
-    · rw [h2] at h3; cases h3
-    · omega
-    · omega
-  induction hr with
-  | out h => exact fun hc hs => X64Arch.OReach.refl ⟨hc, hs.resolve_left fun h' => h h'.1⟩
-  | halt h hp hs =>
-    intro s hc hh'
-    rw [h.2] at hc
-    have := mid_step X hp hc (hh'.resolve_right (stay h))
-    rw [hs] at this
-    exact this
-  | step h hp hs _ ih =>
-    intro s hc hh'
-    rw [h.2] at hc
-    have := mid_step X hp hc (hh'.resolve_right (stay h))
-    rw [hs] at this
-    exact X64Arch.OReach.trans this fun s1 h1 => ih h1.1 h1.2
-
 /-- **The landing of an indirect call in the middle of a block**, as `callReg_live` leaves it: at the shared entry, with the word's
     offset and the slot in the callee's frame. -/
 theorem mid_enter (X : MidImage arch prog H img off n core pool tl ts epi mc dict bias j hh K) (himg : img.size ≤ a.codeLen) {coldMid : UInt32}
@@ -290,7 +249,6 @@ theorem mid_enter (X : MidImage arch prog H img off n core pool tl ts epi mc dic
 end
 
 #trjitt_verify_axioms mid_step
-#trjitt_verify_axioms mid_run
 #trjitt_verify_axioms mid_enter
 
 end Trjitt.Backend.X64ColdSim

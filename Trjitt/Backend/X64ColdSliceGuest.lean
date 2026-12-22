@@ -105,11 +105,8 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {sy
 
 /-- The host's state is about the guest's registers and memory, not about its window cache. -/
 theorem live_congr {k n : Nat} {st t : PackedIrState} {s : State} (e : st.vm = t.vm)
-    (h : LiveC arch a ir plan vmE ret thunk k st n s) : LiveC arch a ir plan vmE ret thunk k t n s := by
-  obtain ⟨h1, h2, HL, hI⟩ := h
-  have hp := hI.inv.proc
-  exact ⟨by unfold X64Boundary at h1 ⊢; rw [← e]; exact h1, h2, HL,
-    hI.sameMem rfl rfl rfl rfl hp.ac hI.df hp.shstk (by rw [e]) (by rw [e]) (by rw [e])⟩
+    (h : LiveC arch a ir plan vmE ret thunk k st n s) : LiveC arch a ir plan vmE ret thunk k t n s :=
+  X64ColdSim.Live.congr e h
 
 theorem rejoined_congr {n : Nat} {st t : PackedIrState} {s : State} (e : st.vm = t.vm)
     (h : Rejoined arch a ir plan vmE ret thunk d st n s) : Rejoined arch a ir plan vmE ret thunk d t n s := by

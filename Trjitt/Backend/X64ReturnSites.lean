@@ -2,6 +2,8 @@ import Trjitt.Backend.X64SingletonExit
 import Trjitt.Backend.X64BlockEntry
 import Trjitt.Backend.X64EntryLive
 import Trjitt.Backend.X64OpEmitArms
+import Trjitt.Backend.X64ColdMidCalls
+import Trjitt.Backend.X64ColdMidCompiled
 
 /-!
 # The calls, returns and syscalls of a compiled program
@@ -37,10 +39,11 @@ open Trjitt.Backend.MachPlanSliceProofs
 /-- What a syscall may change beside registers and memory. -/
 abbrev sideOf (st : PackedIrState) : HostSide := .of st.vm
 
-theorem stepOpView_side (p : PackedIrProg) (sys : SyscallHandler) (op : IrOpView) {st st' : PackedIrState}
+/-- In compiled code and in the program's text (`c`) alike. -/
+theorem stepOpView_sideAt (p : PackedIrProg) (sys : SyscallHandler) (op : IrOpView) {st st' : PackedIrState} {c : Bool}
     (hns : ∀ h, op ≠ .callSyscall h) :
-    (stepOpView p sys op st false = .cont st' → sideOf st' = sideOf st) ∧
-    (∀ e sv, stepOpView p sys op st false = .contSpan e st' sv → sideOf st' = sideOf st) := by
+    (stepOpView p sys op st c = .cont st' → sideOf st' = sideOf st) ∧
+    (∀ e sv, stepOpView p sys op st c = .contSpan e st' sv → sideOf st' = sideOf st) := by
   have hmc : ∀ {cost : Nat} {oocPc : Nat → Nat} {nextSt : PackedIrState}, sideOf nextSt = sideOf st →
       (stepMacroCond st cost oocPc nextSt = .cont st' → sideOf st' = sideOf st) ∧
       (∀ e sv, stepMacroCond st cost oocPc nextSt = .contSpan e st' sv → sideOf st' = sideOf st) := by
@@ -152,6 +155,11 @@ theorem stepOpView_side (p : PackedIrProg) (sys : SyscallHandler) (op : IrOpView
         · exact ⟨(hcw _ _ _ _ 0 fun _ => st.vm).1, fun e sv => (hcw _ _ _ _ e sv).2⟩
       · exact ⟨(hcw _ _ _ _ 0 fun _ => st.vm).1, fun e sv => (hcw _ _ _ _ e sv).2⟩
 
+theorem stepOpView_side (p : PackedIrProg) (sys : SyscallHandler) (op : IrOpView) {st st' : PackedIrState}
+    (hns : ∀ h, op ≠ .callSyscall h) :
+    (stepOpView p sys op st false = .cont st' → sideOf st' = sideOf st) ∧
+    (∀ e sv, stepOpView p sys op st false = .contSpan e st' sv → sideOf st' = sideOf st) := stepOpView_sideAt p sys op hns
+
 /-! ## 2. Return addresses -/
 
 /-- `e` is the emitter behind the last slot of block `i`, which can hand on to the block's end. -/
@@ -169,10 +177,14 @@ abbrev offAt (ir : PackedIrProg) (plan : MachPlan) (e : EmitState) : Nat :=
 def RetAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (pc : Nat) (x : Addr) : Prop :=
   ∃ i e, Behind ir plan i e ∧ pc = ((drvInp plan).block i).endPc.toNat ∧ x = base.add (offAt ir plan e)
 
-/-- **Where a pop tail of kind `kd` stands.** -/
+/-- The stepper's own pop tail, behind the call it makes for a word in the middle of a block. -/
+def midPop (ir : PackedIrProg) (plan : MachPlan) : Nat :=
+  X64ColdSim.popAt (land ir plan) (X64ColdCompiled.coreN ir plan) (X64ColdCompiled.midCfg ir plan)
+
+/-- **Where a pop tail of kind `kd` stands.** There is one for calls out of the middle of a block. -/
 def ThunkAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (kd : CallKind) (x : Addr) : Prop :=
   ∃ kT, x = base.add kT ∧ kT < (compileX64 ir plan).code.size ∧
-    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd)
+    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → plan.hasCallReg = true ∧ kT = midPop ir plan)
 
 section Compiled
 
@@ -186,7 +198,7 @@ theorem Behind.inside (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
 
 theorem retSites (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (a : X64Abi) :
     RetSites a (compileX64 ir plan).code (land ir plan) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) where
-  tail := fun _ _ h => h
+  tail := fun _ _ ⟨kT, h1, h2, h3, _⟩ => ⟨kT, h1, h2, h3⟩
   site := fun _ _ ⟨_, e, B, _, hx⟩ => ⟨offAt ir plan e, hx, B.inside h hs⟩
 
 theorem popItems_inside {img : ByteArray} {off : UInt32 → Nat} {kd : CallKind} {k : Nat}
@@ -224,6 +236,24 @@ abbrev LiveIn (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan
     (st : PackedIrState) (n : Nat) (s : State) : Prop :=
   Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE
     (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) off st n s
+
+/-- **Behind a return**: behind the caller's block, or, for a call out of the middle of a block, behind the stepper's pop tail with
+    the return slot in the frame. -/
+def CameBack (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (t : State) : Prop :=
+  (∃ i e, Behind ir plan i e ∧ st.vm.pc = ((drvInp plan).block i).endPc.toNat ∧ LiveIn arch a ir plan vmE (offAt ir plan e) st 0 t) ∨
+  (plan.hasCallReg = true ∧ LiveIn arch a ir plan vmE (midPop ir plan + (popTail .mid).flatten.length) st 0 t ∧
+    load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 16) = BitVec.ofNat 64 st.vm.pc)
+
+theorem cameBack_of {kR : Nat} {t : State} (h : Back a (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) st.vm.pc kR t)
+    (hL : LiveIn arch a ir plan vmE kR st 0 t) : CameBack arch a ir plan vmE st t := by
+  obtain ⟨l1, ⟨g1, g2⟩, l3⟩ := hL
+  rcases h with h | ⟨kT, h4, h5, h6⟩
+  · obtain ⟨i, e, B, r1, r2⟩ := h
+    exact .inl ⟨i, e, B, r1, l1, ⟨by rw [g1]; exact r2, g2⟩, l3⟩
+  · obtain ⟨kT', h1, h4⟩ := h4
+    obtain ⟨hcr, hk⟩ := h4.2.2 rfl
+    refine .inr ⟨hcr, ⟨l1, ⟨?_, g2⟩, l3⟩, h6⟩
+    rw [g1, h5, ← addr_add_add, h1, hk, addr_add_add]
 
 /-- **A direct call at the end of its block.** `hret` says that the code behind it is a return address. -/
 theorem call_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir)
@@ -292,7 +322,7 @@ theorem call_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : Targ
   have key := callImm_live (sys := sys) (refund := 0) hwf hroom himg rfl rfl hir.callDepth_lt
     (by rw [hir.noGaps]; exact hir.frameSize_lt) (by decide) hcu hpc hcold hop
     (toUInt32_toNat_of_lt (by omega)).symm hok hL I t1 D1 T2 D2 hci hepi hret
-    ⟨_, rfl, popItems_inside t2, t2⟩ (epilogueAt_compiled h)
+    ⟨_, rfl, popItems_inside t2, t2, fun hx => by cases hx⟩ (epilogueAt_compiled h)
   have eF : finalAt ir plan t.toNat = land ir plan callee := by unfold land landing finalAt; rw [eT]
   rw [eF]
   exact key
@@ -307,7 +337,7 @@ theorem fixed_target (h : DriverFits ir plan) {k : Nat} (hk : k ≤ 18) :
       (compileX64CodeBuf ir plan).2[(ir.numSlots + k).toUInt32.toNat]!.toNat ≤ (compileX64CodeBuf ir plan).1.bytes.size :=
   ⟨(fixedId_lt h hk).2, (compiled_valid h _ (fixedId_lt h hk).2).1⟩
 
-/-- **`exit`**, at any depth: back to the C caller from the outermost frame, behind the caller's block
+/-- **`exit`**, at any depth: back to the C caller from the outermost frame, behind the call
     otherwise. A program without internal calls has no frames. -/
 theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir : TargetIrWf ir)
     (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
@@ -322,9 +352,7 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir 
       ExecReach arch.profile ms.1 (HaltRel a .ok { st.vm with cu := st.vm.cu - 1 })) ∨
     (st.vm.frames.size > 0 ∧
       stepPackedIr ir sys st = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)) ∧
-      ExecReach arch.profile ms.1 (fun t => ∃ i e, Behind ir plan i e ∧
-        st.vm.frames.back!.returnPc = ((drvInp plan).block i).endPc.toNat ∧
-        LiveIn arch a ir plan vmE (offAt ir plan e) { vm := returnedVm st st.vm.frames.back! } 0 t)) := by
+      ExecReach arch.profile ms.1 (CameBack arch a ir plan vmE { vm := returnedVm st st.vm.frames.back! })) := by
   have hn : ir.numSlots < 2 ^ 32 := hir.numSlots_lt
   have hpc32 : st.vm.pc = st.vm.pc.toUInt32.toNat := (toUInt32_toNat_of_lt (by omega)).symm
   have hrf : refundOf bmax cu = bmax - (cu + 1) := by unfold refundOf; omega
@@ -399,10 +427,8 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir 
       (epi_inside h) (epilogueAt_compiled h) with ⟨-, h1, h2⟩ | ⟨h0, h1, h2⟩
     · exact .inl ⟨h1, h2⟩
     · refine .inr ⟨h0, h1, h2.mono ?_⟩
-      rintro t ⟨kR, ⟨i, e, B, r1, r2⟩, r3, hL'⟩
-      refine ⟨i, e, B, r1, hL'.1, ?_, hL'.2.2⟩
-      obtain ⟨g1, g2⟩ := hL'.2.1
-      exact ⟨by rw [g1]; exact r2, g2⟩
+      rintro t ⟨kR, r1, hL'⟩
+      exact cameBack_of r1 hL'
 
 /-- **A syscall at the end of its block.** The host is behind the block, in the placement the callback left
     guest memory in, or back in the C caller. -/

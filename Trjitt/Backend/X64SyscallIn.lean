@@ -172,31 +172,22 @@ theorem setWidth_64_32 (x : BitVec 32) : (x.setWidth 64).setWidth 32 = x := by
   have := x.isLt
   omega
 
-/-- **From a syscall site to the first instruction of the callback.** -/
-theorem sysIn_run {q kS bias refund : Nat} {s0 : State} {hash pc32 tramp refresh epi : UInt32}
-    {r10v depth entry T X : BitVec 64}
-    (z : RunIn prof a img (q + 24) s0) (hrip : s0.cpu.rip = a.codeBase.add kS)
-    (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24))
-    (hH : Held a s0.proc.mm.mem (callerHeader (q + 24) a.ctx depth r10v entry ++
-      [.w64 (.ctx 0xB0) T, .w64 (.ctx 0x108) X]))
-    (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
+/-- **From the `call` of the trampoline to the first instruction of the callback.** The syscall's hash is in `eax`, its pc in `rcx`. -/
+theorem sysCall_run {q k3 bias : Nat} {c' : Bool} {s0 s3 : State} {g : Gprs} {hash tramp refresh epi : UInt32}
+    {pcv r10v depth entry T X : BitVec 64} (z : RunIn prof a img (q + 24) s0) (hc' : c' = true)
+    (h3 : CS a q (q + 24) c' s0 k3 g (callerHeader (q + 24) a.ctx depth r10v entry ++
+      [.w64 (.ctx 0xB0) T, .w64 (.ctx 0x108) X]) s3)
+    (hrax : g.rax = hash.toBitVec.setWidth 64) (hrcx : g.rcx = pcv) (hsp' : g.rsp = a.stackBase.add (q + 24))
+    (c4 : CodeBuf.SliceAt img k3 ((callRel32 (rel32Disp (k3 + 5) (off tramp))).map byteToU8))
     (htr : TrampAt img off (off tramp) bias refresh epi)
     (hT : ¬ T = 0#64) (hTc : Addr.canonical prof.feat.la57 T = true) (hX : X ≠ BitVec.allOnes 64) :
-    ExecReach prof s0 (CS a q (q + 24) true s0 (T - a.codeBase).toNat
-      { s0.cpu.gpr with
-        rax := T, rcx := pc32.toBitVec.setWidth 64, rdx := a.ctx, rdi := a.ctx
-        r15 := s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64
-        rsp := a.stackBase.add q }
-      (callbackFacts a s0.cpu.gpr q (oHint (off tramp))
-        (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) (pc32.toBitVec.setWidth 64) r10v depth
-        entry (s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64) T X hash)) := by
+    ExecReach prof s3 (CS a q (q + 24) true s0 (T - a.codeBase).toNat
+      { g with rax := T, rdx := a.ctx, rdi := a.ctx, rsp := a.stackBase.add q }
+      (callbackFacts a g q (oHint (off tramp)) (k3 + 5) pcv r10v depth entry g.r15 T X hash)) := by
+  subst hc'
   have hbnd := htr.bound
-  have hsp' : s0.cpu.gpr.rsp = a.stackBase.add (q + 24) := hsp
-  unfold callerHeader at hH
-  simp only [List.cons_append, List.nil_append] at hH
-  have h0 := CS.start (lo := q) (c := true) z hrip hH
-  obtain ⟨c1, c2⟩ := itemsAt_append.mp hsite
-  obtain ⟨c2, c3, c4, -⟩ := c2
+  unfold callerHeader at h3
+  simp only [List.cons_append, List.nil_append] at h3
   have hen := htr.entry
   have hsy := htr.sync
   have hca := htr.call
@@ -212,9 +203,6 @@ theorem sysIn_run {q kS bias refund : Nat} {s0 : State} {hash pc32 tramp refresh
     rw [List.length_map] at this
     have hp : 0 < (mov32mr rdx 0x64 rax).length := by decide
     omega
-  kruns h0.optAdd z _ x64Cu _ (optRefund_zero refund) c1 => s1 h1
-  krun h1.mov32ri z rax hash c2 => s2 h2
-  krun h2.mov32ri z rcx pc32 c3 => s3 h3
   krun h3.call z (off tramp) (q + 16) hsp' (by omega) (by omega) (by kclear) (by
     refine Nat.lt_of_le_of_lt ?_ hord; unfold oSync; omega) c4 => s4 h4
   krun h4.push z rcx (q + 8) rfl (by omega) (by omega) (by kclear) a1 => s5 h5
@@ -282,21 +270,49 @@ theorem sysIn_run {q kS bias refund : Nat} {s0 : State} {hash pc32 tramp refresh
   rw [ej] at hJ
   krun hJ.mov64rr z rdi rdx d1 => sK hK
   krun hK.callOut z rax q hTc rfl (by omega) (by omega) (by kclear) d2 => sL hL
-  rw [setWidth_64_32] at hL
-  refine ExecReach.refl (hL.cast rfl rfl ?_)
-  have k1 : kS + itemsLen (sysSiteItems hash pc32 refund tramp) =
-      kS + itemsLen (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund))) +
-        (mov32ri rax hash).length + (mov32ri rcx pc32).length + 5 := by
-    unfold sysSiteItems; klen
+  rw [hrax, setWidth_64_32, hrcx] at hL
+  refine ExecReach.refl (hL.cast rfl (by rw [hrcx]) ?_)
   have k2 : oHint (off tramp) = oCall (off tramp) + (mov64rr rdi rdx).length +
       (Trjitt.Emit.X64Encoder.callReg rax).length := by unfold oHint trCall; klen
-  rw [k1, k2]
+  rw [k2]
   intro f hf
   simp only [callbackFacts, List.mem_cons, List.not_mem_nil, or_false] at hf
   rcases hf with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> kmem
 
+/-- **From a syscall site to the first instruction of the callback.** -/
+theorem sysIn_run {q kS bias refund : Nat} {s0 : State} {hash pc32 tramp refresh epi : UInt32}
+    {r10v depth entry T X : BitVec 64}
+    (z : RunIn prof a img (q + 24) s0) (hrip : s0.cpu.rip = a.codeBase.add kS)
+    (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24))
+    (hH : Held a s0.proc.mm.mem (callerHeader (q + 24) a.ctx depth r10v entry ++
+      [.w64 (.ctx 0xB0) T, .w64 (.ctx 0x108) X]))
+    (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
+    (htr : TrampAt img off (off tramp) bias refresh epi)
+    (hT : ¬ T = 0#64) (hTc : Addr.canonical prof.feat.la57 T = true) (hX : X ≠ BitVec.allOnes 64) :
+    ExecReach prof s0 (CS a q (q + 24) true s0 (T - a.codeBase).toNat
+      { s0.cpu.gpr with
+        rax := T, rcx := pc32.toBitVec.setWidth 64, rdx := a.ctx, rdi := a.ctx
+        r15 := s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64
+        rsp := a.stackBase.add q }
+      (callbackFacts a s0.cpu.gpr q (oHint (off tramp))
+        (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) (pc32.toBitVec.setWidth 64) r10v depth
+        entry (s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64) T X hash)) := by
+  have hsp' : s0.cpu.gpr.rsp = a.stackBase.add (q + 24) := hsp
+  have h0 := CS.start (lo := q) (c := true) z hrip hH
+  obtain ⟨c1, c2⟩ := itemsAt_append.mp hsite
+  obtain ⟨c2, c3, c4, -⟩ := c2
+  kruns h0.optAdd z _ x64Cu _ (optRefund_zero refund) c1 => s1 h1
+  krun h1.mov32ri z rax hash c2 => s2 h2
+  krun h2.mov32ri z rcx pc32 c3 => s3 h3
+  have e5 : kS + itemsLen (sysSiteItems hash pc32 refund tramp) =
+      kS + itemsLen (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund))) + (mov32ri rax hash).length +
+        (mov32ri rcx pc32).length + 5 := by unfold sysSiteItems; klen
+  rw [e5]
+  exact sysCall_run z rfl h3 rfl rfl hsp' c4 htr hT hTc hX
+
 end
 
+#trjitt_verify_axioms sysCall_run
 #trjitt_verify_axioms sysIn_run
 
 end Trjitt.Backend.X64OpSimCall

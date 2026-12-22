@@ -52,4 +52,7 @@ theorem output_size : (fin ir plan).1.bytes.size < 2 ^ 20 := by decide +kernel
 
 theorem reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true := by decide +kernel
 
+#trjitt_verify_axioms output_size
+#trjitt_verify_axioms reloc
+
 end Trjitt.Backend.Arm64ProgramWitness

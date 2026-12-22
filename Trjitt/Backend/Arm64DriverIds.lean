@@ -18,6 +18,8 @@ open_private Trjitt.Backend.Arm64Emit.pushFaultTableEntry Trjitt.Backend.Arm64Em
 open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Arm64ColdStepper.emitArm64ReloadGuestRegs
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu64Cases Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu32Cases
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMemAndEndianCases Trjitt.Backend.Arm64ColdStepper.emitArm64RefreshFrameTop
+  Trjitt.Backend.Arm64ColdStepper.emitArm64ColdJccDispatch Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMidCases
+  Trjitt.Backend.Arm64ColdStepper.emitArm64MidCallPush
   from Trjitt.Backend.Arm64ColdStepper
 
 set_option synthInstance.maxSize 4000000
@@ -243,7 +245,117 @@ theorem keeps_core (X : Nat) (b : CodeBuf) (o : Array UInt32) (t1 t2 t3 t4 t5 t6
   iterate 28 (refine KeepsO.push (h := ?_) _)
   exact .refl _ _
 
+/-! ## The mid-block stepper -/
+
+/-- Binding an id that was allocated in front of `q`'s own ids. -/
+theorem KeepsO.label {X : Nat} {o q : Array UInt32} (h : KeepsO X o q) (v : UInt32) : KeepsO X o ((q.push 0).set! q.size.toUInt32.toNat v) :=
+  .fresh (.push (h := h) _) _ h.size (by rw [Array.size_push]; omega)
+
+theorem keeps_foldl_b {X : Nat} {α : Type} (f : Cur → α → Cur) (hf : ∀ q x, Keeps X q (f q x)) (l : List α) (p : Cur) (t : UInt32) :
+    Keeps X p (emitBToTarget (l.foldl f p).1 t, (l.foldl f p).2) := by
+  have key : ∀ (l : List α) (p : Cur), Keeps X p (l.foldl f p) := fun l => by
+    induction l with
+    | nil => exact fun _ => .refl _ _
+    | cons x l ih => exact fun p => (hf p x).trans (ih _)
+  exact ⟨(key l p).buf.trans (grew_b _ _), (key l p).offs⟩
+
+theorem keeps_jcc {X : Nat} {x p : Cur} (h : Keeps X x p) (w : Bool) (a b : UInt32) : Keeps X x (emitArm64ColdJccDispatch p w a b) := by
+  obtain ⟨c, o⟩ := p
+  unfold emitArm64ColdJccDispatch
+  dsimp only
+  refine Keeps.trans ?_ (keeps_foldl_b _ (fun q y => ?_) _ _ _)
+  · refine ⟨h.buf.trans ?_, KeepsO.label h.offs _⟩
+    infer_instance
+  · obtain ⟨q1, q2⟩ := q
+    obtain ⟨y1, y2⟩ := y
+    refine ⟨?_, KeepsO.label (.refl _ _) _⟩
+    dsimp only
+    infer_instance
+
+/-- A label allocated in front of what `J` emits, and bound behind it. -/
+theorem keeps_label {X : Nat} {x p : Cur} (h : Keeps X x p) {J : Cur → Cur} (hJ : ∀ p, Keeps X p (J p)) {b' : CodeBuf} (hb : Grew p.1 b') (v : UInt32) :
+    Keeps X x ((J (b', p.2.push 0)).1, (J (b', p.2.push 0)).2.set! p.2.size.toUInt32.toNat v) := by
+  have k := hJ (b', p.2.push 0)
+  have hs : (p.2.push 0).size ≤ (J (b', p.2.push 0)).2.size := k.offs.size
+  rw [Array.size_push] at hs
+  exact ⟨h.buf.trans (hb.trans k.buf), KeepsO.fresh ((KeepsO.push (h := h.offs) _).trans k.offs) _ h.offs.size (by omega)⟩
+
+section
+variable {a b : CodeBuf} [g : Grew a b]
+include g
+instance (v : Version) (c : AgaveConfig) : Grew a (emitArm64MidCallPush b v c) := by unfold emitArm64MidCallPush; grow
+end
+
+attribute [local irreducible] emitArm64ColdJccDispatch emitArm64ColdCase in
+theorem keeps_mid {X : Nat} {x p : Cur} (h : Keeps X x p) (mc : Arm64ColdMidConfig) (l1 l2 l3 l4 l5 l6 l7 l8 l9 : UInt32) :
+    Keeps X x (emitArm64ColdMidCases p mc l1 l2 l3 l4 l5 l6 l7 l8 l9) := by
+  unfold emitArm64ColdMidCases
+  dsimp (config := {zeta := false}) only
+  extract_lets md dc s1 s2 q1 n1 o1 b1 b2 s3 b3 o3 o4 n2 o5 b5 b6 s4 b7 o7 o8 s5 s6 s7 s8 b9 o9 n3 o10
+  haveI hdc : ∀ (a b : CodeBuf) [Grew a b], Grew a (dc b) := fun a b _ => by dsimp only [dc]; infer_instance
+  have k2 : Keeps X x s2 := keeps_case (keeps_case h _ _ _) _ _ _
+  clear_value dc
+  have k3 : Keeps X x ((emitArm64ColdJccDispatch (b1, n1) false l1 l2).1, b2) :=
+    keeps_label k2 (J := fun p => emitArm64ColdJccDispatch p false l1 l2) (fun p => keeps_jcc (.refl _ _) _ _ _) (grew_bcond _ _ _ _ _) _
+  have k5 : Keeps X x o5 :=
+    keeps_label k3 (J := fun p => emitArm64ColdJccDispatch p true l1 l2) (fun p => keeps_jcc (.refl _ _) _ _ _) (grew_bcond _ _ _ _ _) _
+  have k6 : Keeps X x b5 := keeps_case (hf := fun b => by (try dsimp only); infer_instance) k5 _ _ _
+  have k7 : Keeps X x b6 := by
+    dsimp only [b6]
+    split
+    · exact keeps_case (hf := fun b => by (try dsimp only); infer_instance) k6 _ _ _
+    · exact k6
+  have k8 : Keeps X x s4 := keeps_case (hf := fun b => by (try dsimp only); infer_instance) k7 _ _ _
+  refine ⟨k8.buf.trans ?_, KeepsO.label k8.offs _⟩
+  dsimp only [b9, s8, s7, s6, s5, o8]
+  infer_instance
+
+set_option maxHeartbeats 3000000 in
+attribute [local irreducible] emitArm64ColdMidCases emitArm64ColdMemAndEndianCases emitArm64ColdAlu32Cases emitArm64ColdAlu64Cases Array.set! Array.push in
+/-- **The cold stepper with its mid-block half binds only its own labels.** -/
+theorem keeps_core_mid (X : Nat) (b : CodeBuf) (o : Array UInt32) (t1 t2 t3 t4 t5 t6 : UInt32) (mc : Arm64ColdMidConfig) (n : Nat) (f : Bool) :
+    Keeps X (b, o) (emitArm64ColdStepperCore b o t1 t2 t3 t4 t5 t6 (some mc) n f) := by
+  unfold emitArm64ColdStepperCore
+  dsimp only
+  simp only [Option.isSome_some, ite_true]
+  haveI gm : ∀ (a : CodeBuf) (p : Cur) (l1 l2 l3 l4 l5 l6 l7 l8 l9 : UInt32) [Grew a p.1], Grew a (emitArm64ColdMidCases p mc l1 l2 l3 l4 l5 l6 l7 l8 l9).1 :=
+    fun a p l1 l2 l3 l4 l5 l6 l7 l8 l9 g => g.trans (keeps_mid (X := 0) (.refl _ _) mc l1 l2 l3 l4 l5 l6 l7 l8 l9).buf
+  constructor
+  · dsimp only
+    infer_instance
+  have hM : ∀ (p : Cur) (l1 l2 l3 l4 l5 l6 l7 l8 l9 : UInt32), Fresh X 28 o p.2 → Fresh X 28 o (emitArm64ColdMidCases p mc l1 l2 l3 l4 l5 l6 l7 l8 l9).2 :=
+    fun p l1 l2 l3 l4 l5 l6 l7 l8 l9 h => h.keeps (fun _ h => keeps_mid h mc l1 l2 l3 l4 l5 l6 l7 l8 l9)
+  dsimp only
+  generalize hA : emitArm64ColdMidCases _ mc _ _ _ _ _ _ _ _ _ = M
+  have hF : Fresh X 28 o M.2 := by
+    rw [← hA]
+    refine hM _ _ _ _ _ _ _ _ _ _ ?_
+    simp only [Array.size_push]
+    refine Fresh.keeps ?_ (fun _ h => keeps_mem h _ _ _ _ _ _)
+    refine Fresh.keeps ?_ (fun _ h => keeps_alu32 h _ _ _)
+    refine Fresh.keeps ?_ (fun _ h => keeps_alu64 h _ _ _)
+    dsimp only
+    iterate 8 (refine Fresh.set ?_ _ (by omega) (by omega))
+    refine ⟨?_, by simp only [Array.size_push]; omega⟩
+    iterate 28 (refine KeepsO.push (h := ?_) _)
+    exact .refl _ _
+  clear hA hM
+  have hr := hF.room
+  replace hF := hF.toKeepsO
+  generalize M.2 = oM at *
+  simp only [Array.size_push, set_size]
+  repeat first
+    | exact hF
+    | (refine KeepsO.fresh ?_ _ (by omega) (by (try simp only [Array.size_push, set_size]); omega))
+    | (refine KeepsO.push (h := ?_) _)
+
+theorem keeps_core_any (X : Nat) (b : CodeBuf) (o : Array UInt32) (t1 t2 t3 t4 t5 t6 : UInt32) (mc : Option Arm64ColdMidConfig) (n : Nat) (f : Bool) :
+    Keeps X (b, o) (emitArm64ColdStepperCore b o t1 t2 t3 t4 t5 t6 mc n f) := by
+  cases mc with
+  | none => exact keeps_core X b o t1 t2 t3 t4 t5 t6 n f
+  | some mc => exact keeps_core_mid X b o t1 t2 t3 t4 t5 t6 mc n f
+
 #trjitt_verify_axioms keeps_block
-#trjitt_verify_axioms keeps_core
+#trjitt_verify_axioms keeps_core_any
 
 end Trjitt.Backend.Arm64Driver

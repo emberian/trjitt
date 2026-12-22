@@ -75,30 +75,32 @@ section
 variable (F : Fits ir plan) {X : Nat}
 include F
 
-theorem Fits.fromStep (h : Free plan X [25, 26]) : Ends X (tStep ir plan) (fin ir plan) := ends_stepper ir plan h _ _ _
+theorem Fits.fromStep (h : Free plan X [25, 26, 27, 12, 28, 13]) : Ends X (tStep ir plan) (fin ir plan) :=
+  (ends_stepper ir plan (fun k hk => h k (List.mem_append_left [27, 12, 28, 13] hk)) _ _ _).trans
+    (keeps_callxTail ir plan (fun k hk => h k (List.mem_append_right [25, 26] hk)) _ _ _).ends
 
-theorem Fits.fromPure (h : Free plan X [21, 22, 25, 26]) : Ends X (tPure ir plan) (fin ir plan) :=
-  (keeps_stepTable plan (fun k hk => h k (List.mem_append_left [25, 26] hk)) _ _ F.coldGood.step _).ends.trans
+theorem Fits.fromPure (h : Free plan X [21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tPure ir plan) (fin ir plan) :=
+  (keeps_stepTable plan (fun k hk => h k (List.mem_append_left [25, 26, 27, 12, 28, 13] hk)) _ _ F.coldGood.step _).ends.trans
     (F.fromStep (fun k hk => h k (List.mem_append_right [21, 22] hk)))
 
-theorem Fits.fromFault (h : Free plan X [19, 20, 21, 22, 25, 26]) : Ends X (tFault ir plan) (fin ir plan) :=
-  (keeps_pureTable plan (fun k hk => h k (List.mem_append_left [21, 22, 25, 26] hk)) _ _ (by rw [F.coldGood.pure]; omega) _).ends.trans
+theorem Fits.fromFault (h : Free plan X [19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tFault ir plan) (fin ir plan) :=
+  (keeps_pureTable plan (fun k hk => h k (List.mem_append_left [21, 22, 25, 26, 27, 12, 28, 13] hk)) _ _ (by rw [F.coldGood.pure]; omega) _).ends.trans
     (F.fromPure (fun k hk => h k (List.mem_append_right [19, 20] hk)))
 
-theorem Fits.fromRet (h : Free plan X [17, 18, 19, 20, 21, 22, 25, 26]) : Ends X (tRet ir plan) (fin ir plan) :=
-  (keeps_faultTable plan (fun k hk => h k (List.mem_append_left [19, 20, 21, 22, 25, 26] hk)) _ _ (by rw [F.coldGood.table]; omega) _).ends.trans
+theorem Fits.fromRet (h : Free plan X [17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tRet ir plan) (fin ir plan) :=
+  (keeps_faultTable plan (fun k hk => h k (List.mem_append_left [19, 20, 21, 22, 25, 26, 27, 12, 28, 13] hk)) _ _ (by rw [F.coldGood.table]; omega) _).ends.trans
     (F.fromFault (fun k hk => h k (List.mem_append_right [17, 18] hk)))
 
-theorem Fits.fromSys (h : Free plan X [11, 17, 18, 19, 20, 21, 22, 25, 26]) : Ends X (tSys ir plan) (fin ir plan) :=
+theorem Fits.fromSys (h : Free plan X [11, 17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tSys ir plan) (fin ir plan) :=
   (keeps_return plan (h _ (List.mem_cons_self ..)) _).ends.trans (F.fromRet (fun k hk => h k (List.mem_cons_of_mem _ hk)))
 
-theorem Fits.fromStore (h : Free plan X [10, 11, 17, 18, 19, 20, 21, 22, 25, 26]) : Ends X (tStore ir plan) (fin ir plan) :=
+theorem Fits.fromStore (h : Free plan X [10, 11, 17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tStore ir plan) (fin ir plan) :=
   (keeps_syscall plan (h _ (List.mem_cons_self ..)) _).ends.trans (F.fromSys (fun k hk => h k (List.mem_cons_of_mem _ hk)))
 
-theorem Fits.fromLoad (h : Free plan X [9, 10, 11, 17, 18, 19, 20, 21, 22, 25, 26]) : Ends X (tLoad ir plan) (fin ir plan) :=
+theorem Fits.fromLoad (h : Free plan X [9, 10, 11, 17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tLoad ir plan) (fin ir plan) :=
   (keeps_store plan (h _ (List.mem_cons_self ..)) _).ends.trans (F.fromStore (fun k hk => h k (List.mem_cons_of_mem _ hk)))
 
-theorem Fits.fromEp (h : Free plan X [8, 9, 10, 11, 17, 18, 19, 20, 21, 22, 25, 26]) : Ends X (tEp ir plan) (fin ir plan) :=
+theorem Fits.fromEp (h : Free plan X [8, 9, 10, 11, 17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tEp ir plan) (fin ir plan) :=
   (keeps_load plan (h _ (List.mem_cons_self ..)) _).ends.trans (F.fromLoad (fun k hk => h k (List.mem_cons_of_mem _ hk)))
 
 omit F in

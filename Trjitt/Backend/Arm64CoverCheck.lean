@@ -25,7 +25,7 @@ open Trjitt.Backend.Arm64OpSimFrame (frameSlot)
 def slotB (F : Nat) (op : IrOpView) : Bool :=
   aluSlot op || divSlot op || branchSlot op || memSlot op || frameSlot F op ||
     match op with
-    | .exit | .empty | .callImm _ | .callSyscall _ => true
+    | .exit | .empty | .callImm _ | .callSyscall _ | .callReg _ => true
     | _ => false
 
 theorem slotB_sound {F : Nat} {op : IrOpView} (h : slotB F op = true) : SlotOk F op := by
@@ -35,11 +35,12 @@ theorem slotB_sound {F : Nat} {op : IrOpView} (h : slotB F op = true) : SlotOk F
   · exact .inr (.inl h)
   · exact .inr (.inr (.inl h))
   · exact .inr (.inr (.inr (.inl h)))
-  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr h)))))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h))))))))
   · cases op <;> simp only [Bool.false_eq_true] at h
     · exact .inr (.inr (.inr (.inr (.inr (.inl rfl)))))
     · exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, rfl⟩))))))
     · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, rfl⟩)))))))
+    · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨_, rfl⟩))))))))
     · exact .inr (.inr (.inr (.inr (.inl rfl))))
 
 /-- The emitter does not pair the access at `pc` with the next one. -/
@@ -64,16 +65,34 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (edges : Array WindowEdges.Entr
   edges[i]!.kind == .plain && !edges[i]!.reuseNext && decide (b.blockMaxCu.toNat < 65536) &&
   walkAll ir (fun _ => slotB ir.cfg.stackFrameSize) b.endPc.toNat (b.endPc.toNat - b.startPc.toNat + 1) b.startPc.toNat
 
+/-- The planner's table has the block of every leader. -/
+def tableB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
+  (List.range ir.numSlots).all fun pc => !ir.isLeader pc || (decide (pc < plan.callxTable.size) &&
+    match plan.callxTable[pc]! with
+    | .directLeader bid => decide (bid.toNat < plan.blocks.size) && plan.blocks[bid.toNat]!.startPc.toNat == pc
+    | _ => false)
+
+theorem tableB_sound {ir : PackedIrProg} {plan : MachPlan} (h : tableB ir plan = true) (hs : (fin ir plan).1.bytes.size < 2 ^ 31) : TableOk ir plan := by
+  refine ⟨fun pc hpc hl => ?_, hs⟩
+  have h := List.all_eq_true.mp h pc (List.mem_range.mpr hpc)
+  rw [hl] at h
+  simp only [Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at h
+  refine ⟨h.1, ?_⟩
+  revert h
+  cases plan.callxTable[pc]! with
+  | directLeader bid => exact fun h => by simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h; exact ⟨bid, rfl, h.2⟩
+  | _ => exact fun h => absurd h.2 Bool.false_ne_true
+
 /-- The check of the program and its plan. -/
 def planB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
-  !(ir.getSlot ir.entryPc == .empty) && !plan.hasCallReg && (List.range ir.numSlots).all (pairFree ir (fixedFrame4K plan.version plan.cfg)) &&
+  !(ir.getSlot ir.entryPc == .empty) && (!plan.hasCallReg || tableB ir plan) && (List.range ir.numSlots).all (pairFree ir (fixedFrame4K plan.version plan.cfg)) &&
   (let edges := WindowEdges.plan ir plan.blocks
    (List.range plan.blocks.size).all (blockB ir plan edges))
 
 /-- The check of the compiler's output, over the buffer and target table `out`. -/
 def outputOk (ir : PackedIrProg) (plan : MachPlan) (out : CodeBuf × Array UInt32) : Bool :=
   let e := plan.entryBlockId.toNat
-  decide (out.1.bytes.size < 2 ^ 32) && decide (out.2.size < 2 ^ 32) && relocOk out.1 out.2 &&
+  decide (out.1.bytes.size < 2 ^ 31) && decide (out.2.size < 2 ^ 32) && relocOk out.1 out.2 &&
   decide (e < plan.blocks.size) && plan.blocks[e]!.startPc.toNat == ir.entryPc
 
 def outputB (ir : PackedIrProg) (plan : MachPlan) : Bool := outputOk ir plan (compileArm64Body ir plan)
@@ -103,12 +122,12 @@ theorem blockB_sound {ir : PackedIrProg} {plan : MachPlan} {i : Nat} (h : blockB
 
 theorem planB_plain {ir : PackedIrProg} {plan : MachPlan} (canon : CanonicalPlanWf packedSemantics ir plan) (h : planB ir plan = true) : Plain ir plan := by
   simp only [planB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true'] at h
-  obtain ⟨⟨⟨-, h2⟩, h3⟩, h4⟩ := h
+  obtain ⟨⟨-, h3⟩, h4⟩ := h
   have B := fun i hi => blockB_sound (h4 i hi)
   exact ⟨fun i hi => (B i hi).1, fun i hi => (B i hi).2.1, fun i hi pc hpc => pairFree_sound (h3 pc (by
     have hc := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
     rw [← getElem!_pos _ i hi] at hc
-    omega)), h2⟩
+    omega))⟩
 
 /-- What the production driver writes is what the phases write. -/
 theorem output_eq {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) : outputB ir plan = outputOk ir plan (fin ir plan) := by
@@ -118,15 +137,16 @@ theorem output_eq {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) : ou
 theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
     (frames : HasFrames ir → Trjitt.Ir.FrameSafe ir) (hp : planB ir plan = true) (ho : outputOk ir plan (fin ir plan) = true) : Covered ir plan := by
   have P := planB_plain canon hp
-  simp only [planB, outputOk, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true'] at hp ho
-  obtain ⟨⟨⟨h1, -⟩, -⟩, h4⟩ := hp
+  simp only [planB, outputOk, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true', Bool.or_eq_true] at hp ho
+  obtain ⟨⟨⟨h1, h2⟩, -⟩, h4⟩ := hp
   obtain ⟨⟨⟨⟨h5, h6⟩, h7⟩, h8⟩, h9⟩ := ho
   have B := fun i hi => blockB_sound (h4 i hi)
   exact {
     wf, canon, frames
     start := h1
     plain := P
-    fits := ⟨h5, h6⟩
+    fits := ⟨Nat.lt_trans h5 (by decide), h6⟩
+    table := fun hc => tableB_sound (h2.resolve_left (by rw [hc]; decide)) h5
     reloc := h7
     slots := fun i hi => (B i hi).2.2.2
     small := fun i hi => (B i hi).2.2.1

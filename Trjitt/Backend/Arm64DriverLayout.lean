@@ -197,12 +197,26 @@ theorem ends_stepper (hn : Free plan X [25, 26]) (n : UInt32) (pool : ColdOp.Col
   split
   · have h1 : Keeps X p (p.1, p.2.set! (fid plan 25).toNat p.1.bytes.size.toUInt32) := ⟨.refl _, (KeepsO.refl _ _).set _ (hn _ (by decide))⟩
     dsimp only
-    have h2 := (h1.trans (keeps_core X _ _ (fid plan 26) (fid plan 8) (fid plan 9) (fid plan 1) (fid plan 2) (fid plan 3) pool.words.size
+    have h2 := (h1.trans (keeps_core_any X _ _ (fid plan 26) (fid plan 8) (fid plan 9) (fid plan 1) (fid plan 2) (fid plan 3) (midCfg ir plan) pool.words.size
       (fixedFrame4K ir.version plan.cfg))).ends
     split
     · exact h2.trans (key _ (fun b => ((app _ _).trans (app _ _)).trans (.of_appendBytes (CodeBuf.isPrefix_emitU16LE _ _) rfl)) _)
     · exact h2.trans (key _ (fun b => (app _ _).trans (app _ _)) _)
   · exact ⟨Nat.le_refl _, fun _ => .refl _, .refl _ _⟩
+
+theorem grew_words (f : Nat → UInt32) (n : Nat) : ∀ (k : Nat) (b : CodeBuf), Grew b (loop (fun pc b => b.emitU32LE (f pc)) k n b) := by
+  induction n with
+  | zero => exact fun _ b => .refl b
+  | succ n ih => exact fun k b => Grew.trans (inferInstanceAs (Grew b (b.emitU32LE (f k)))) (ih _ _)
+
+theorem keeps_callxTail (hn : Free plan X [27, 12, 28, 13]) (e : UInt32) (m : Array UInt32) (p : Cur) : Keeps X p (callxTail ir plan e m p) := by
+  unfold callxTail
+  split
+  · dsimp only
+    refine Keeps.trans ?_ ⟨grew_words _ _ _ _, (KeepsO.refl _ _).set _ (hn 13 (by decide))⟩
+    refine keeps_put (keeps_put (keeps_put (.refl _ _) _ (emitArm64ColdMidEntry · _) (hn 27 (by decide))) _ (emitCallxHelperToBuf · _ _ _ _ _) (hn 12 (by decide))) _
+      (emitResolvePcHelperToBuf · _ _ _) (hn 28 (by decide))
+  · exact .refl _ _
 
 /-- **The tail binds only fixed ids.** -/
 theorem ends_finish (hn : ∀ k : UInt32, k.toNat < 29 → (fid plan k).toNat ≠ X) (t : ColdSt) (h1 : t.table.size % 4 = 0)
@@ -213,7 +227,8 @@ theorem ends_finish (hn : ∀ k : UInt32, k.toNat < 29 → (fid plan k).toNat �
   have h1 := keeps_faultTable plan (sub [17, 18] (by decide)) t.count t.table h1 (helpers ir plan (t.buf, t.offs))
   have h2 := fun p => keeps_pureTable plan (sub [19, 20] (by decide)) t.pureN t.pure h2 p
   have h3 := fun p => keeps_stepTable plan (sub [21, 22] (by decide)) t.stepN t.step h3 p
-  have h4 := fun p => ends_stepper ir plan (sub [25, 26] (by decide)) t.stepN t.pool p
+  have h4 := fun p => (ends_stepper ir plan (sub [25, 26] (by decide)) t.stepN (midPool ir plan t.pool).1 p).trans
+    (keeps_callxTail ir plan (sub [27, 12, 28, 13] (by decide)) (midPool ir plan t.pool).2.1 (midPool ir plan t.pool).2.2 _).ends
   unfold finish
   exact (((h0.trans h1).trans (h2 _)).trans (h3 _)).ends.trans (h4 _)
 
@@ -243,7 +258,8 @@ theorem finish_le (t : ColdSt) : t.buf.bytes.size ≤ (finish ir plan t).1.bytes
       p.1.bytes.size ≤ r.1.bytes.size ∧ p.2.size ≤ r.2.size := fun h h' => ⟨Nat.le_trans h.1 h'.1, Nat.le_trans h.2 h'.2⟩
   have far : ∀ k : UInt32, (fid plan k).toNat ≠ 2 ^ 32 := fun k h => by have := (fid plan k).toNat_lt; omega
   have h0 := keeps_helpers ir plan (fun k _ => far k) (t.buf, t.offs)
-  have h4 := fun p => ends_stepper ir plan (fun k _ => far k) t.stepN t.pool p
+  have h4 := fun p => (ends_stepper ir plan (fun k _ => far k) t.stepN (midPool ir plan t.pool).1 p).trans
+    (keeps_callxTail ir plan (fun k _ => far k) (midPool ir plan t.pool).2.1 (midPool ir plan t.pool).2.2 _).ends
   have h1 : ∀ p : Cur, p.1.bytes.size ≤ (faultTable plan t.count t.table p).1.bytes.size ∧ p.2.size ≤ (faultTable plan t.count t.table p).2.size := fun p => by
     unfold faultTable
     split

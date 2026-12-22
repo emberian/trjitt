@@ -7,7 +7,7 @@ import Trjitt.Tactics.OpenPrivate
 `compileArm64Body` is one function of 450 lines. Here every phase is a definition of its own and every loop
 a recursion, so the cursor in front of each block, slot, stub and helper has a name. `body_phases` says that
 the phases compose to the driver, for `Plain` programs: each block is one plain slice, no window is carried
-over a block edge, no two accesses are paired, and there are no indirect calls.
+over a block edge, and no two accesses are paired.
 -/
 
 namespace Trjitt.Backend.Arm64Driver
@@ -372,22 +372,55 @@ def pureTable (n : UInt32) (t : ByteArray) (p : Cur) : Cur :=
 def stepTable (n : UInt32) (t : ByteArray) (p : Cur) : Cur :=
   if n > 0 then put (fid plan 22) (·.emitByteArray t) (put (fid plan 21) (emitArm64ColdOocEntry · (fid plan 22) (fid plan 25)) p) else p
 
+/-- The cold pool with the runs an indirect call can enter in the middle of a block, the index of the entry for
+    empty slots, and those of the runs. -/
+def midPool (pool : ColdPool) : ColdPool × UInt32 × Array UInt32 :=
+  if plan.hasCallReg then pool.addMidEntries ir plan.callxTable else (pool, 0, #[])
+
+/-- What the cold stepper needs to go on from the middle of a block. -/
+def midCfg : Option Arm64ColdMidConfig :=
+  if plan.hasCallReg then some {
+    ver := plan.version, cfg := plan.cfg, numSlots := ir.numSlots, hasSyscalls := plan.hasSyscalls, helperResolvePc := fid plan 28
+    helperCalleeRet := fid plan 11, helperSyscall := fid plan 10, epOk := fid plan 0, epCallDepth := fid plan 4, epInvalidCall := fid plan 5
+    epOverrun := fid plan 6, epSyscallAbort := fid plan 7 }
+  else none
+
 /-- The cold stepper and its pool. -/
 def stepper (n : UInt32) (pool : ColdPool) (p : Cur) : Cur :=
-  if n > 0 then
+  if n > 0 || plan.hasCallReg then
     let q := emitArm64ColdStepperCore p.1 (p.2.set! (fid plan 25).toNat p.1.bytes.size.toUInt32) (fid plan 26) (fid plan 8) (fid plan 9)
-      (fid plan 1) (fid plan 2) (fid plan 3) none pool.words.size (fixedFrame4K ir.version plan.cfg)
+      (fid plan 1) (fid plan 2) (fid plan 3) (midCfg ir plan) pool.words.size (fixedFrame4K ir.version plan.cfg)
     -- the next instruction must be word aligned
     if pool.refs.size % 4 == 2 then
       put (fid plan 26) (fun b => ((b.emitByteArray pool.words).emitByteArray pool.refs).emitU16LE 0) q
     else put (fid plan 26) (fun b => (b.emitByteArray pool.words).emitByteArray pool.refs) q
   else p
 
+/-- The pc table's word for slot `pc`: the offset of the block that starts there, or a tagged index of the cold pool. -/
+def pcWord (offs : Array UInt32) (empty : UInt32) (runs : Array UInt32) (pc : Nat) : UInt32 :=
+  if pc < plan.callxTable.size then
+    match plan.callxTable[pc]! with
+    | .directLeader bid => if bid.toNat < offs.size then offs[bid.toNat]! else 0x80000000 ||| empty
+    | .invalidTarget => 0x80000000 ||| empty
+    | .coldMidBlock midPc _ => 0x80000000 ||| (if midPc.toNat < runs.size then runs[midPc.toNat]! else empty)
+  else 0x80000000 ||| empty
+
+/-- The resolvers of indirect calls and the pc table. -/
+def callxTail (empty : UInt32) (runs : Array UInt32) (p : Cur) : Cur :=
+  if plan.hasCallReg then
+    let q := put (fid plan 27) (emitArm64ColdMidEntry · (fid plan 25)) p
+    let off := (q.1.bytes.size + 4 * measureCallxHelperWords plan.cfg ir.numSlots + 4 * measureResolvePcHelperWords).toUInt64
+    let r := put (fid plan 28) (emitResolvePcHelperToBuf · (fid plan 13) (fid plan 27) off)
+      (put (fid plan 12) (emitCallxHelperToBuf · plan.cfg ir.numSlots (fid plan 13) (fid plan 27) off) q)
+    let o := r.2.set! (fid plan 13).toNat r.1.bytes.size.toUInt32
+    (loop (fun pc b => b.emitU32LE (pcWord plan o empty runs pc)) 0 (ir.numSlots - 0) r.1, o)
+  else p
+
 def helpers (p : Cur) : Cur :=
   returnHelper plan (syscallHelper plan (storeHelper plan (loadHelper plan (epilogues ir plan p))))
 
 def finish (t : ColdSt) : Cur :=
-  stepper ir plan t.stepN t.pool (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure
+  callxTail ir plan (midPool ir plan t.pool).2.1 (midPool ir plan t.pool).2.2 <| stepper ir plan t.stepN (midPool ir plan t.pool).1 (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure
     (faultTable plan t.count t.table (helpers ir plan (t.buf, t.offs)))))
 
 /-- **The programs this file follows.** -/
@@ -396,7 +429,6 @@ structure Plain : Prop where
   edge  : ∀ i, i < plan.blocks.size → (WindowEdges.plan ir plan.blocks)[i]!.kind = .plain ∧ (WindowEdges.plan ir plan.blocks)[i]!.reuseNext = false
   pair  : ∀ i, i < plan.blocks.size → ∀ pc, pc < plan.blocks[i]!.endPc.toNat →
     selectPair64 ir (fixedFrame4K plan.version plan.cfg) pc plan.blocks[i]!.endPc.toNat (ir.getSlot pc) = none
-  callx : plan.hasCallReg = false
 
 end Phases
 
@@ -422,6 +454,12 @@ abbrev oocView (t : ColdSt) := (t.offs, t.buf, t.table, t.count, t.pure, t.pureN
 
 abbrev coldView (t : ColdSt) :=
   (t.offs, t.buf, false, false, t.table, t.count, t.pure, t.pureN, t.step, t.stepN, ByteArray.emptyWithCapacity 256, (0 : UInt32), t.pool)
+
+/-- The loop that writes the pc table. -/
+theorem pc_loop (ir : PackedIrProg) (plan : MachPlan) (o : Array UInt32) (e : UInt32) (m : Array UInt32) (b0 : CodeBuf) {f : Nat → CodeBuf → Id (ForInStep CodeBuf)}
+    (hf : ∀ pc b, f pc b = pure (.yield (b.emitU32LE (pcWord plan o e m pc)))) :
+    (forIn (IdxRange.mk 0 ir.numSlots) b0 f : Id CodeBuf) = pure (loop (fun pc b => b.emitU32LE (pcWord plan o e m pc)) 0 (ir.numSlots - 0) b0) :=
+  forIn_loop (abs := id) _ _ rfl (fun i t _ _ => hf i t)
 
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 4000 in
@@ -486,56 +524,65 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) :
     exact hHot isl h b o
   clear_value emitHot
   rw [forIn_array coldView (islandNext ir plan) (start ir plan) ?_ ?_]
-  · have hcx := P.callx
-    rw [show Array.foldl (islandNext ir plan) (start ir plan) ((parts ir plan).1, (parts ir plan).2.1, (parts ir plan).2.2).1 = cold ir plan from rfl]
+  · rw [show Array.foldl (islandNext ir plan) (start ir plan) ((parts ir plan).1, (parts ir plan).2.1, (parts ir plan).2.2).1 = cold ir plan from rfl]
     generalize cold ir plan = t
     rw [Id.run_bind, Id.run_pure]
     dsimp (config := {zeta := false}) only [coldView]
     extract_lets o1 s1 b0 s2 g1 s3 g2 s4 tb1 s5 fc1 s6 pb1 s7 pn1 s8 sb1 s9 sn1 s10 db1 s11 dn1 pool1
       b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 jp
     have h1 : (b15, (b14.recordTarget (b13.recordTarget (b12.recordTarget (b11.recordTarget (b6.recordTarget (b5.recordTarget (b4.recordTarget (b3.recordTarget (b2.recordTarget (b1.recordTarget (b0.recordTarget o1 epOk).2 epOoc).2 epDiv).2 epAv).2 epCallDepth).2 epInvalid).2 epOverrun).2 epSys).2 epCommon).2 hLoad).2 hStore).2) = storeHelper plan (loadHelper plan (epilogues ir plan (t.buf, t.offs))) := by kernel_rfl
-    rw [ite_eq_right (by rw [hcx]; decide)]
-    unfold finish helpers
+    have key : ∀ pool e m, (jp () pool e m).run = (callxTail ir plan e m (stepper ir plan t.stepN pool (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure (faultTable plan t.count t.table (helpers ir plan (t.buf, t.offs))))))) := ?_
+    · unfold finish midPool
+      by_cases hcr : plan.hasCallReg = true
+      · simp only [ite_eq_left hcr]; exact key _ _ _
+      · simp only [ite_eq_right hcr]; exact key _ _ _
+    intro pool e m
+    unfold helpers
     rw [← h1]
     clear h1
     dsimp (config := {zeta := false}) only [jp, b16]
     generalize (b14.recordTarget (b13.recordTarget (b12.recordTarget (b11.recordTarget (b6.recordTarget (b5.recordTarget (b4.recordTarget (b3.recordTarget (b2.recordTarget (b1.recordTarget (b0.recordTarget o1 epOk).2 epOoc).2 epDiv).2 epAv).2 epCallDepth).2 epInvalid).2 epOverrun).2 epSys).2 epCommon).2 hLoad).2 hStore).2 = o
     clear_value b15
     generalize b15 = b
-    have hm : midCfg = none := ite_eq_right (by rw [hcx]; decide)
+    have hm : midCfg = Arm64Driver.midCfg ir plan := rfl
     clear_value midCfg
     subst hm
     extract_lets j0 j1 j2 j3 j4 j5 j6 j7 j8
-    have e0 : ∀ o b, j0 () o b = pure (b, o) := fun o b => ite_eq_right (by rw [hcx]; decide)
+    have e0 : ∀ o b, j0 () o b = pure (callxTail ir plan e m (b, o)) := fun o b => by
+      unfold callxTail put
+      by_cases hcr : plan.hasCallReg = true
+      · refine (ite_eq_left hcr).trans (Eq.trans ?_ (congrArg pure (ite_eq_left hcr).symm))
+        exact congrArg (fun z : Id CodeBuf => (z >>= fun s => (pure (s, _) : Id (CodeBuf × Array UInt32)))) (pc_loop ir plan _ e m _ (fun pc b => rfl))
+      · exact (ite_eq_right hcr).trans (congrArg pure (ite_eq_right hcr).symm)
     clear_value j0
-    have e1 : ∀ o b, j1 () o b = pure (stepper ir plan t.stepN t.pool (b, o)) := fun o b => by
+    have e1 : ∀ o b, j1 () o b = pure (callxTail ir plan e m <| stepper ir plan t.stepN pool (b, o)) := fun o b => by
       dsimp only [j1]
       simp only [e0]
-      have hc : (decide (sn1 > 0) || decide (dn1 > 0) || plan.hasCallReg) = decide (t.stepN > 0) := by
-        rw [hcx]; show (decide (t.stepN > 0) || false || false) = _; simp
+      have hc : (decide (sn1 > 0) || decide (dn1 > 0) || plan.hasCallReg) = (decide (t.stepN > 0) || plan.hasCallReg) := by
+        show (decide (t.stepN > 0) || false || _) = _; rw [Bool.or_false]
       rw [hc]
       unfold stepper put fid
-      simp only [CodeBuf.recordTarget_eq, show pool1 = t.pool from rfl]
-      by_cases h : t.stepN > 0
-      · simp only [h, decide_true, ↓reduceIte]
-        by_cases h' : (t.pool.refs.size % 4 == 2) = true <;> simp only [h', ↓reduceIte, Bool.false_eq_true] <;> rfl
-      · simp only [h, decide_false, ↓reduceIte, Bool.false_eq_true]
+      simp only [CodeBuf.recordTarget_eq]
+      by_cases h : (decide (t.stepN > 0) || plan.hasCallReg) = true
+      · simp only [h, ↓reduceIte]
+        by_cases h' : (pool.refs.size % 4 == 2) = true <;> simp only [h', ↓reduceIte, Bool.false_eq_true] <;> rfl
+      · simp only [h, ↓reduceIte, Bool.false_eq_true]
     clear_value j1
-    have e2 : ∀ o b, j2 () o b = pure (stepper ir plan t.stepN t.pool (b, o)) := fun o b => (ite_eq_right (show ¬ ((0 : UInt32) > 0) by decide)).trans (e1 o b)
+    have e2 : ∀ o b, j2 () o b = pure (callxTail ir plan e m <| stepper ir plan t.stepN pool (b, o)) := fun o b => (ite_eq_right (show ¬ ((0 : UInt32) > 0) by decide)).trans (e1 o b)
     clear_value j2
-    have e3 : ∀ o b, j3 () o b = pure (stepper ir plan t.stepN t.pool (stepTable plan t.stepN t.step (b, o))) := fun o b => by
+    have e3 : ∀ o b, j3 () o b = pure (callxTail ir plan e m <| stepper ir plan t.stepN pool (stepTable plan t.stepN t.step (b, o))) := fun o b => by
       unfold stepTable
       by_cases h : t.stepN > 0
       · rw [ite_eq_left h]; exact (ite_eq_left h).trans (e2 _ _)
       · rw [ite_eq_right h]; exact (ite_eq_right h).trans (e2 _ _)
     clear_value j3
-    have e4 : ∀ o b, j4 () o b = pure (stepper ir plan t.stepN t.pool (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure (b, o)))) := fun o b => by
+    have e4 : ∀ o b, j4 () o b = pure (callxTail ir plan e m <| stepper ir plan t.stepN pool (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure (b, o)))) := fun o b => by
       unfold pureTable
       by_cases h : t.pureN > 0
       · rw [ite_eq_left h]; exact (ite_eq_left h).trans (e3 _ _)
       · rw [ite_eq_right h]; exact (ite_eq_right h).trans (e3 _ _)
     clear_value j4
-    have e5 : ∀ o b, j5 () o b = pure (stepper ir plan t.stepN t.pool (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure
+    have e5 : ∀ o b, j5 () o b = pure (callxTail ir plan e m <| stepper ir plan t.stepN pool (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure
         (faultTable plan t.count t.table (b, o))))) := fun o b => by
       unfold faultTable
       by_cases h : t.count > 0
@@ -546,7 +593,7 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) :
     clear_value j6
     have e7 : ∀ o b, j7 () o b = _ := fun o b => (ite_eq_right (show ¬ (false = true) by decide)).trans (e6 o b)
     clear_value j7
-    have e8 : ∀ o b, j8 () o b = pure (stepper ir plan t.stepN t.pool (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure
+    have e8 : ∀ o b, j8 () o b = pure (callxTail ir plan e m <| stepper ir plan t.stepN pool (stepTable plan t.stepN t.step (pureTable plan t.pureN t.pure
         (faultTable plan t.count t.table (returnHelper plan (b, o)))))) := fun o b => by
       unfold returnHelper
       by_cases h : (plan.hasInternalCalls || plan.hasCallReg) = true

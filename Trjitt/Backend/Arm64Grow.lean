@@ -131,6 +131,10 @@ instance (i t : UInt32) : Grew a (emitArm64CompactIdxJump b i t) := by unfold em
 instance (i t : UInt32) : Grew a (emitArm64FaultTableHelper b i t) := by unfold emitArm64FaultTableHelper; grow
 instance (i t : UInt32) : Grew a (emitArm64OocPureHelper b i t) := by unfold emitArm64OocPureHelper; grow
 instance (i t : UInt32) : Grew a (emitArm64ColdOocEntry b i t) := by unfold emitArm64ColdOocEntry; grow
+instance (t : UInt32) : Grew a (emitArm64ColdMidEntry b t) := by unfold emitArm64ColdMidEntry; grow
+instance (c : AgaveConfig) (n : Nat) (t k : UInt32) (o : UInt64) : Grew a (emitCallxHelperToBuf b c n t k o) := by unfold emitCallxHelperToBuf; grow
+instance (t k : UInt32) (o : UInt64) : Grew a (emitResolvePcHelperToBuf b t k o) := by unfold emitResolvePcHelperToBuf; grow
+instance (v : UInt32) : Grew a (b.emitU32LE v) := g.trans (grew_word b v.toBitVec)
 instance : Grew a (emitArm64ReloadGuestRegs b) := by unfold emitArm64ReloadGuestRegs; grow
 end Inst
 

@@ -6,7 +6,7 @@ import Trjitt.Backend.Arm64CoverCheck
 /-!
 # Compiled ARM64 programs on an existing host
 
-`checked_run`: any covered program whose underfunded entries `brokeB` accepts runs as the guest does, on a host
+`checked_run`: any covered program without a `callx` whose underfunded entries `brokeB` accepts runs as the guest does, on a host
 that exists (`registerHost`), from a C call that exists (`callState_call`), for every register-only syscall
 handler.
 
@@ -53,6 +53,7 @@ def Runs (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : Re
 
 /-- **Every checked program with a small image.** -/
 theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB : ∀ i, i < plan.blocks.size → brokeB ir plan i = true)
+    (hcr : plan.hasCallReg = false)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) (hD : ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 32)
     {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (hk : plan.hasSyscalls = true → ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
@@ -67,8 +68,9 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan)
   have X : Setting ir plan (registerHost ir.version (callEnv D img) hw hsys) codeAt (frameBase D) :=
     { cov := hC, serves := registerHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.plain]; exact call_image hs, wf := hw, room := C.room.2
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 176 + 64 * D ≤ _; omega
+      place := fun _ => ⟨by decide, by decide⟩
       sysWf := hwf, sysRegs := hk }
-  exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X (fun i hi => broke_of_check X hi (hB i hi)) fuel (m := (callState D img ra vm, .of vm))
+  exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X ⟨fun i hi => broke_of_check X hi (hB i hi), fun h => absurd h (by rw [hcr]; decide)⟩ fuel (m := (callState D img ra vm, .of vm))
     S.entry S.regs rfl hF C.sp (by rw [← compiled_image hC.plain]; exact call_at hs) C hrun
 
 theorem image_small {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) (h : (fin ir plan).1.bytes.size < 2 ^ 20) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
@@ -95,7 +97,7 @@ theorem unbroken : ∀ i, i < plan.blocks.size → brokeB ir plan i = true := by
 /-- **The compiled program runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem arm64_witness_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run covered unbroken (image_small covered.plain output_size) (by decide +kernel) hsys hwf
+  checked_run covered unbroken (by decide +kernel) (image_small covered.plain output_size) (by decide +kernel) hsys hwf
     (fun h => absurd h (by decide +kernel)) fuel ra S (fun h => absurd h frameless) hrun
 
 /-! ## Calls and a syscall -/
@@ -118,7 +120,7 @@ theorem arm64_calls_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hw
     (hk : ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
     (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run covered unbroken (image_small covered.plain output_size) (by decide +kernel) hsys hwf (fun _ => hk) fuel ra S (fun h => absurd h frameless) hrun
+  checked_run covered unbroken (by decide +kernel) (image_small covered.plain output_size) (by decide +kernel) hsys hwf (fun _ => hk) fuel ra S (fun h => absurd h frameless) hrun
 
 /-- `arm64_calls_run` with a handler that charges one unit and goes on: no hypothesis is left but the start state
     and the guest's run. -/

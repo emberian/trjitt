@@ -58,7 +58,7 @@ theorem checked_tx_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     ⟨hC.1, memoryHost_serves _ _ _ hsys, hwf, hk, hA.wf, hA.room, hA.pre.env.imgFits⟩
   have h10 : (vm.getReg 10).toNat = 0x200001000 := by rw [hr10, f3]; decide
   have hsz : vm.mem.stack.data.size = 262144 := by rw [hs, f2, f3]
-  exact program_whole_run X (brokes X hC.2) (ridesAll X) fuel (m := ((_, pos), .of vm)) he
+  exact program_whole_run X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) he
     (by unfold R10InStackBand; rw [h10]; decide)
     (fun _ => ⟨hw, by rw [hsz]; decide, by
       have eb : FrameGuest.stackBase.toNat = 0x200000000 := by decide

@@ -92,6 +92,27 @@ theorem mark_tasksLe (t : EmitState) (id : UInt32) : TasksLe t (t.markTargetHere
 section Place
 variable {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {fast : Bool}
 
+/-- Binding the private label is a step of the emission. -/
+theorem walk_bodyMark {s : EmitState} (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) (sl : MachSlice) :
+    Walk (fixedIds ir (drvInp plan)) s (bodyMark s (slBody ir plan i sl)) := by
+  have hb := body_at ir plan i w sl
+  cases e : slBody ir plan i sl with
+  | none => exact .refl _ _
+  | some id =>
+    haveI := (⟨hb id e⟩ : DynAt (fixedIds ir (drvInp plan)) s id).all
+    exact (inferInstance : Walk (fixedIds ir (drvInp plan)) s (s.markTargetHere id))
+
+theorem leaves_bodyMark (s : EmitState) (sl : MachSlice) :
+    Leaves (bodyIds ir plan i) s (bodyMark s (slBody ir plan i sl)) := by
+  cases e : slBody ir plan i sl with
+  | none => exact .refl _ _
+  | some id =>
+    haveI : ∀ t, Binds (bodyIds ir plan i) s t id := fun _ => ⟨fun _ _ => .inl (slBody_mem ir plan i e)⟩
+    exact (inferInstance : Leaves (bodyIds ir plan i) s (s.markTargetHere id))
+
+instance tidy_bodyMark {s0 : EmitState} (s : EmitState) (b : Option UInt32) [Tidy s0 s] : Tidy s0 (bodyMark s b) := by
+  unfold bodyMark; split <;> infer_instance
+
 theorem push_mem (s : EmitState) (d : ColdDeoptTask) : d ∈ (s.pushColdDeopt d).coldDeopts := by
   rcases s with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact Array.mem_push_self
 
@@ -118,7 +139,7 @@ structure GuardPlace (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (s : EmitSt
   dt     : InImage ir plan s.allocTarget.2
   miss   : InImage ir plan (fpMiss (armed s))
   after  : InImage ir plan (fpAfter (armed s)) ∧ finalAt ir plan (fpAfter (armed s)).toNat = offAt ir plan (fpMark (armed s) g0)
-  rejoin : finalAt ir plan s.allocTarget.1.allocTarget.2.toNat = offAt ir plan (bodyOut ir plan i s sl g0 g1 w0 w1)
+  rejoin : finalAt ir plan s.allocTarget.1.allocTarget.2.toNat = offAt ir plan (edgeOut ir plan i s sl g0 g1 w0 w1)
   stub   : (sMid ir (drvInp plan)).1.sharedStubs[SharedStub.external g0.winSlot g0.writable g0.span]? = some (fpStub (armed s) g0).2
   flag   : flagOf (sSyscall ir (drvInp plan)) g0.writable = true
   probe  : ∀ g, g1 = some g → (sMid ir (drvInp plan)).1.sharedStubs[SharedStub.window g.winSlot g.writable g.span]? =
@@ -126,22 +147,23 @@ structure GuardPlace (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (s : EmitSt
              flagOf (sSyscall ir (drvInp plan)) g.writable = true
 
 theorem guard_place (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hi : i < (drvInp plan).headers.size)
-    (hh : handsNone ir plan i) {s : EmitState} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} {w0 w1 : Bool}
+    {s : EmitState} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} {w0 w1 : Bool}
     (h0 : 0 < g0.span.toNat) (h31 : g0.span.toNat < 2 ^ 31)
     (hw : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) (G : Good (fixedIds ir (drvInp plan)) s)
-    (A : After ir plan i (((bodyOut ir plan i s sl g0 g1 w0 w1).markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt
+    (A : After ir plan i (((edgeOut ir plan i s sl g0 g1 w0 w1).markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt
       (replayOf ir plan i s sl g0 w0 w1))) : GuardPlace ir plan i s sl g0 g1 w0 w1 := by
   have eF := firstProbe_parts (armed s) g0 (spillOf w0 w1 g0) s.allocTarget.2 h0 h31
   have hS1 : Small (hot ir (drvInp plan) (i + 1)).1 := small_hot h hi
   have hdyn := (hot_to_fault ir plan (i := i + 1) hi).2
   obtain ⟨I1, -, I3⟩ := compiled_dynIds h
   -- the states
-  generalize hB : bodyOut ir plan i s sl g0 g1 w0 w1 = B at A ⊢
+  generalize hB : edgeOut ir plan i s sl g0 g1 w0 w1 = B at A ⊢
   generalize hD : replayOf ir plan i s sl g0 w0 w1 = d at A ⊢
-  have eB : B = emitX64SliceBody ir (hotPlan (drvInp plan)) (secondOut (fpEnd (armed s) g0 (spillOf w0 w1 g0)) g1 w0 w1 s.allocTarget.2)
+  let q0 := secondOut (fpEnd (armed s) g0 (spillOf w0 w1 g0)) g1 w0 w1 s.allocTarget.2
+  have eB : B = emitCoveredEdge ir (hotPlan (drvInp plan)) (emitX64SliceBody ir (hotPlan (drvInp plan)) (bodyMark q0 (slBody ir plan i sl))
       sl.startPc.toNat sl.endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat sl.cuConsumedBefore.toNat w0 w1 false
-      (drvXmm ir (drvInp plan)) := by
-    rw [← hB]; unfold bodyOut; rw [probesOut_eq h0 h31]
+      (drvXmm ir (drvInp plan))) sl.endPc.toNat (slRoute ir plan i sl) := by
+    rw [← hB]; unfold edgeOut bodyOut; rw [probesOut_eq h0 h31]
   -- sizes and numbers
   have hsk : s.targets.skip = 0 := G.skip
   obtain ⟨a1, a2, a3, -⟩ := allocTarget_facts s
@@ -158,7 +180,11 @@ theorem guard_place (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (h
   have k4 : (armed s).allocTarget.1.allocTarget.1.targets.skip = 0 := by rw [d2]; exact k3
   have T4 : Tidy (armed s).allocTarget.1.allocTarget.1 (fpEnd (armed s) g0 (spillOf w0 w1 g0)) := inferInstance
   have TB : Tidy (fpEnd (armed s) g0 (spillOf w0 w1 g0)) B := by rw [eB]; infer_instance
-  have WB : Walk 0 (fpEnd (armed s) g0 (spillOf w0 w1 g0)) B := by rw [eB]; infer_instance
+  have wE : Walk (fixedIds ir (drvInp plan)) s (fpEnd (armed s) g0 (spillOf w0 w1 g0)) := inferInstance
+  have wEq : Walk (fixedIds ir (drvInp plan)) (fpEnd (armed s) g0 (spillOf w0 w1 g0)) q0 := inferInstance
+  have WB : Walk (fixedIds ir (drvInp plan)) (fpEnd (armed s) g0 (spillOf w0 w1 g0)) B := by
+    haveI := wEq.trans (walk_bodyMark ((hw.trans wE).trans wEq) sl)
+    rw [eB]; infer_instance
   have sB : B.targetOffs.size ≤ (hot ir (drvInp plan) (i + 1)).1.targetOffs.size := by
     have := A.tidy.size
     have e : ((B.markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt d).targetOffs.size = B.targetOffs.size := by
@@ -205,9 +231,7 @@ theorem guard_place (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (h
       · exact l3 e
       · exact l4 e
   -- walks
-  have wE : Walk (fixedIds ir (drvInp plan)) s (fpEnd (armed s) g0 (spillOf w0 w1 g0)) := inferInstance
-  have wEB : Walk (fixedIds ir (drvInp plan)) (fpEnd (armed s) g0 (spillOf w0 w1 g0)) B := by rw [eB]; infer_instance
-  have wSB := wE.trans wEB
+  have wSB := wE.trans WB
   have gB' : Grew B.cb ((B.markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt d).cb := by
     rw [pushColdDeopt_cb, markTargetHere_cb]; exact .refl _
   have hSB : Small B := ⟨by omega, by
@@ -231,15 +255,35 @@ theorem guard_place (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (h
   have hSM : Small (fpMark (armed s) g0) := ⟨by have := hSB.1; omega, by have := gMB.le; have := hSB.2; omega⟩
   have GM := wM.good hSM G
   -- the labels
-  have LA := label_lands h hs hi hh (x := fpMark (armed s) g0) (id := fpAfter (armed s)) (L := [s.allocTarget.1.allocTarget.2.toNat])
-    (by rw [n4]; omega) (by rw [n4]; omega) GM.skip GM.wf (by rw [List.mem_singleton, n4, n2]; omega) (by
-      haveI hr : ∀ t, Binds [s.allocTarget.1.allocTarget.2.toNat] ((fpMark (armed s) g0).markTargetHere (fpAfter (armed s))) t
-          s.allocTarget.1.allocTarget.2 := fun _ => ⟨fun _ _ => .inl (List.mem_singleton_self _)⟩
-      have lE : Leaves [s.allocTarget.1.allocTarget.2.toNat] ((fpMark (armed s) g0).markTargetHere (fpAfter (armed s)))
+  have eS0 : (est ir (drvInp plan) i).targetOffs.size ≤ s.targetOffs.size := by
+    have w1 : Walk (fixedIds ir (drvInp plan)) (est ir (drvInp plan) i) (labelSt ir (drvInp plan) i) := walk_blockHead _ _
+    have := hw.size; rw [mark_size] at this; exact Nat.le_trans w1.size this
+  have bodyLt : ∀ x ∈ bodyIds ir plan i, x < s.targetOffs.size := fun x hx => by
+    unfold bodyIds at hx
+    cases hb : (hot ir (drvInp plan) i).2 with
+    | none => rw [hb] at hx; simp at hx
+    | some r =>
+      rw [hb] at hx; simp at hx
+      have z1 := ((hot_ok ir (drvInp plan) i).body r hb (small_hot h (Nat.le_of_lt hi))).2
+      have w : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1 (est ir (drvInp plan) i) := walk_blockIn ir _ _ i _
+      have z2 := w.size
+      omega
+  have LA := label_lands h hs hi (x := fpMark (armed s) g0) (id := fpAfter (armed s))
+    (L := s.allocTarget.1.allocTarget.2.toNat :: bodyIds ir plan i)
+    (by rw [n4]; omega) (by rw [n4]; omega) GM.skip GM.wf (fun hx => by
+      rcases List.mem_cons.mp hx with hx | hx
+      · rw [n4, n2] at hx; omega
+      · have := bodyLt _ hx; omega) (by
+      haveI hr : ∀ t, Binds (s.allocTarget.1.allocTarget.2.toNat :: bodyIds ir plan i) ((fpMark (armed s) g0).markTargetHere (fpAfter (armed s))) t
+          s.allocTarget.1.allocTarget.2 := fun _ => ⟨fun _ _ => .inl List.mem_cons_self⟩
+      have lE : Leaves (s.allocTarget.1.allocTarget.2.toNat :: bodyIds ir plan i) ((fpMark (armed s) g0).markTargetHere (fpAfter (armed s)))
           (fpEnd (armed s) g0 (spillOf w0 w1 g0)) := by unfold fpEnd; split <;> infer_instance
       haveI := lE
+      haveI : Leaves (s.allocTarget.1.allocTarget.2.toNat :: bodyIds ir plan i) ((fpMark (armed s) g0).markTargetHere (fpAfter (armed s)))
+          (bodyMark q0 (slBody ir plan i sl)) :=
+        (inferInstance : Leaves _ _ q0).trans ((leaves_bodyMark q0 sl).mono fun _ h => List.mem_cons_of_mem _ h)
       rw [eB]; infer_instance) (gMB.trans gB') (free' _ (by omega) (by omega) (by omega) (by omega)) A
-  have LR := label_lands h hs hi hh (x := B) (id := s.allocTarget.1.allocTarget.2) (L := []) (by rw [n2]; omega) (by rw [n2]; omega)
+  have LR := label_lands h hs hi (x := B) (id := s.allocTarget.1.allocTarget.2) (L := []) (by rw [n2]; omega) (by rw [n2]; omega)
     GB.skip GB.wf List.not_mem_nil inferInstance gB' (free' _ (by omega) (by omega) (by omega) (by omega)) A
   -- the stubs
   have tB : TasksLe B (hot ir (drvInp plan) (i + 1)).1 := by
@@ -266,9 +310,12 @@ theorem guard_place (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (h
   · rw [hD]; exact (A.flags.trans (steps_hot .refl (fun h h' => h.trans h') ir (drvInp plan) (flags_next ir (drvInp plan)) hi)).tasks _ (push_mem _ _)
   · subst hg
     have := known (t := ((fpEnd (armed s) g0 (spillOf w0 w1 g0)).stubFor (.window g.winSlot g.writable g.span)).1)
-      (by rw [eB]
-          exact (by unfold secondOut emitProbeSite; dsimp only; infer_instance : Walk 0 ((fpEnd (armed s) g0 (spillOf w0 w1 g0)).stubFor
-            (.window g.winSlot g.writable g.span)).1 _).tasks) (X64ProgramSim.stub_known _ _)
+      (by have t1 : TasksLe ((fpEnd (armed s) g0 (spillOf w0 w1 g0)).stubFor (.window g.winSlot g.writable g.span)).1 q0 :=
+            (by unfold q0 secondOut emitProbeSite; dsimp only; infer_instance : Walk 0 _ q0).tasks
+          have t2 : TasksLe q0 B := by
+            haveI := walk_bodyMark ((hw.trans wE).trans wEq) sl
+            exact (by rw [eB]; infer_instance : Walk (fixedIds ir (drvInp plan)) q0 B).tasks
+          exact t1.trans t2) (X64ProgramSim.stub_known _ _)
     exact ⟨this.1, this.2 _ (by simp [asks])⟩
 
 end Place

@@ -1118,7 +1118,7 @@ theorem hotMask_ne_cu (reg : X64Reg) (h : ((hotMask &&& regBit reg.val) == 0) = 
 /-- **The block debit.** `sub r15, cost; jl ooc` from the block-entry boundary: the whole
     block is debited and the host continues at the first slot iff the guest can pay; otherwise
     it stands at the image offset `j` of the out-of-compute target. In both cases the meter
-    holds the guest's units less `cost`. The `jl` may have been relaxed to either width. -/
+    holds the guest's units less `cost`, and no other register moves. The `jl` may have been relaxed to either width. -/
 theorem sim_header (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
     {tid ooc : UInt32} {j : Nat} {st : PackedIrState} {ms : X64Arch.MachineState}
     (cost : UInt32) (hcost : cost.toNat < 2 ^ 31)
@@ -1141,7 +1141,7 @@ theorem sim_header (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
          else x64RemapOff cb offs
            (emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) .l ooc).bytes.size)
         mt.1 ∧
-      X64Frame a.profile.feat defaultZoneMap hotMask 0 ms.1 mt.1 := by
+      (X64Frame a.profile.feat defaultZoneMap hotMask 0 ms.1 mt.1 ∧ ∀ r, r ≠ x64Cu → mt.1.cpu.gpr.get r = ms.1.cpu.gpr.get r) := by
   generalize hb1 : emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost) = b1 at ext site ⊢
   generalize hb2 : emitJccRelaxFixup b1 .l ooc = b2 at ext site ⊢
   have hpure : b1.fixups = b.fixups ∧ b.bytes.size ≤ b1.bytes.size := by
@@ -1217,7 +1217,8 @@ theorem sim_header (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
   · rw [h2.rip_eq, htaken]
     by_cases hlt : st.vm.cu.toInt < cost.toNat <;> simp [hlt]
   · exact loadedX64_of_same_mem_pkru hat.2 (by rw [hproc]) hpk
-  · refine X64Frame.of_proc_eq h2.tf_false hpk hproc (h2.vec_eq.trans h1.base.vec_eq)
+  · refine ⟨?_, fun r hr => by rw [hgpr, gprs_get_set_ne _ hr.symm]⟩
+    refine X64Frame.of_proc_eq h2.tf_false hpk hproc (h2.vec_eq.trans h1.base.vec_eq)
       (h2.thread_eq.trans h1.base.thread_eq) (h2.acdf_eq.trans h1.base.acdf_eq) (fun reg hreg => ?_)
       (fun h0 => absurd h0 (by decide))
     rw [hgpr, gprs_get_set_ne _ (hotMask_ne_cu reg hreg)]
@@ -1259,7 +1260,7 @@ theorem sim_block (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.St
       StepN a.machine k ms mt ∧ X64Boundary mt.1 st' n ∧
       X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
         (x64RemapOff cb offs offEnd) mt.1 ∧ I st' mt.1 := by
-  obtain ⟨m0, hrun0, hrel0, hat0, hq0⟩ :=
+  obtain ⟨m0, hrun0, hrel0, hat0, hq0, -⟩ :=
     sim_header a base cost hcost31 hw wf ext hsize site hj himg hrel hat
   rw [ite_eq_right (by omega)] at hat0
   rw [hcost] at hrel0 hfund

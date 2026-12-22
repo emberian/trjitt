@@ -51,8 +51,7 @@ theorem shape : plan.blocks.size = 1 ∧ plan.blocks[0]!.startPc.toNat = 0 ∧ p
     ir.getSlot 3 = .exit ∧ ir.entryPc = 0 ∧ plan.hasInternalCalls = false ∧ plan.coldOocDescs.size = 1 := by decide +kernel
 
 theorem front1 : (sDeopt ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20 := by decide +kernel
-theorem front2 : (sDeopt ir (drvInp plan)).hasWinExtLoad = false ∧ (sDeopt ir (drvInp plan)).hasWinExtStore = false := by decide +kernel
-theorem front3 : (sDeopt ir (drvInp plan)).sharedStubs.isEmpty = true := by decide +kernel
+theorem front3 : (sDeopt ir (drvInp plan)).sharedStubs.size ≤ 2 ^ 8 := by decide +kernel
 theorem front4 : (sDeopt ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16 ∧ (sDeopt ir (drvInp plan)).faultStubs.size ≤ 2 ^ 16 ∧
     (sDeopt ir (drvInp plan)).faultDescs.size ≤ 2 ^ 16 := by decide +kernel
 theorem front5 : (sDeopt ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20 ∧ (sDeopt ir (drvInp plan)).coldRawPool.refs.size ≤ 2 ^ 20 := by decide +kernel
@@ -61,7 +60,7 @@ theorem takes : coldTakes ir 0 4 4 = true ∧ isPureFixedSlotOocBlock ir 0 4 = f
 
 theorem front : ColdFront ir plan := by
   obtain ⟨n, -, -, -, s, a, b, -, -, -, -, -, -, d⟩ := shape
-  refine ⟨a, b, front1, front2.1, front2.2, front3, front4.1, front4.2.1, front4.2.2, front5.1, front5.2, fun j hj => ?_, front6.2,
+  refine ⟨a, b, front1, front3, front4.1, front4.2.1, front4.2.2, front5.1, front5.2, fun j hj => ?_, front6.2,
     by rw [d]; decide, by rw [n, s, d]; decide⟩
   rw [d] at hj
   obtain rfl : j = 0 := by omega

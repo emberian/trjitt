@@ -74,10 +74,10 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   generalize hbm : ((drvInp plan).block i).blockMaxCu.toNat = bmax at *
   generalize hcu0 : sl.cuConsumedBefore.toNat = cu at *
   have wt : Walk (fixedIds ir (drvInp plan)) e (hot ir (drvInp plan) (i + 1)).1 := by rw [ht]; unfold blockTail; infer_instance
-  have w1 := hr.walk.trans wt
   have wL : Walk (fixedIds ir (drvInp plan)) s (loneIn ir plan i s sl g) := inferInstance
   have wO : Walk (fixedIds ir (drvInp plan)) (loneIn ir plan i s sl g) (slotOut ir (hotPlan (drvInp plan)) bmax false false
       sl.startPc.toNat cu (loneIn ir plan i s sl g)) := inferInstance
+  have w1 := (hr.walk (w0.trans (wL.trans wO))).trans wt
   have P := placed_block hF X.starts hi'
   have ext := P.ext_at (w0.trans (wL.trans wO)) w1
   have hwb := (P.good_at w0 ((wL.trans wO).trans w1)).wf

@@ -32,9 +32,7 @@ structure ColdFront (ir : PackedIrProg) (plan : MachPlan) : Prop where
   noCallReg  : plan.hasCallReg = false
   noSyscalls : plan.hasSyscalls = false
   code   : (sDeopt ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20
-  load   : (sDeopt ir (drvInp plan)).hasWinExtLoad = false
-  store  : (sDeopt ir (drvInp plan)).hasWinExtStore = false
-  shared : (sDeopt ir (drvInp plan)).sharedStubs.isEmpty = true
+  shared : (sDeopt ir (drvInp plan)).sharedStubs.size ≤ 2 ^ 8
   exits  : (sDeopt ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16
   faults : (sDeopt ir (drvInp plan)).faultStubs.size ≤ 2 ^ 16
   descs  : (sDeopt ir (drvInp plan)).faultDescs.size ≤ 2 ^ 16
@@ -84,14 +82,14 @@ theorem front_grown : Grown (2 ^ 24) (sDeopt ir (drvInp plan)) (sFault ir (drvIn
     unfold sMid midPhase
     rw [show (drvInp plan).info.hasCallReg = false from F.noCallReg]
     rfl
-  have hshared : (sMid ir (drvInp plan)).1.sharedStubs.toList = [] := by
-    rw [eM, g1.shared]; exact List.isEmpty_iff.mp (by rw [Std.HashMap.isEmpty_toList]; exact F.shared)
-  obtain ⟨s1, s2⟩ : Grown 64 (sMid ir (drvInp plan)).1 (sShared ir (drvInp plan)) ∧
+  have hshared : (sMid ir (drvInp plan)).1.sharedStubs.toList.length ≤ 2 ^ 8 := by
+    rw [Std.HashMap.length_toList, eM, g1.shared]; exact F.shared
+  obtain ⟨s1, s2⟩ : Grown (2 ^ 19) (sMid ir (drvInp plan)).1 (sShared ir (drvInp plan)) ∧
       (sShared ir (drvInp plan)).coldRawPool = (sMid ir (drvInp plan)).1.coldRawPool := by
     rw [shared_eq]
-    unfold sStubs
-    rw [hshared]
-    exact grown_pad _ _ _
+    have h1 := grown_foldl (fun s (kt : SharedStub × UInt32) => sharedNext ir (drvInp plan) kt.1 kt.2 s) (fun s kt => grown_stub ir (drvInp plan) s kt.1 kt.2)
+      (sMid ir (drvInp plan)).1.sharedStubs.toList (sMid ir (drvInp plan)).1
+    exact (pooled h1 (grown_pad _ _ _)).imp (fun h => h.mono (by omega)) id
   obtain ⟨e1, e2⟩ := grown_foldl (fun s e => exitNext ir (drvInp plan) e s) (fun s e => grown_exit ir (drvInp plan) s e)
     (sShared ir (drvInp plan)).exitStubs.toList (sShared ir (drvInp plan))
   rw [← exit_fold] at e1 e2
@@ -121,10 +119,9 @@ theorem size_of_cold : (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 27 := by
   have k1 := ((((((F0.trans a1).trans b1).trans c1).trans d1).trans e1).trans f1).trans g1
   have h1 : sSyscall ir (drvInp plan) = sStore ir (drvInp plan) := by
     unfold sSyscall syscallPhase; rw [show (drvInp plan).info.hasSyscalls = false from F.noSyscalls]; rfl
-  have h2 : sExtLoad ir (drvInp plan) = sStore ir (drvInp plan) := by
-    unfold sExtLoad extLoadPhase; rw [h1, k1.load, F.load]; rfl
-  have h3 : sExtStore ir (drvInp plan) = sStore ir (drvInp plan) := by
-    unfold sExtStore extStorePhase; rw [h2, k1.store, F.store]; rfl
+  have h2 : Grown 24576 (sSyscall ir (drvInp plan)) (sExtLoad ir (drvInp plan)) := by unfold sExtLoad; exact grown_extLoad ..
+  have h3 : Grown 24576 (sExtLoad ir (drvInp plan)) (sExtStore ir (drvInp plan)) := by unfold sExtStore; exact grown_extStore ..
+  rw [h1] at h2
   have r1 : Grown 1024 (sExtStore ir (drvInp plan)) (sRunEntry ir (drvInp plan)) := by unfold sRunEntry; exact grown_runEntry ..
   have r2 : sMidEntry ir (drvInp plan) = sRunEntry ir (drvInp plan) := by
     unfold sMidEntry midEntryPhase; rw [show (drvInp plan).info.hasCallReg = false from F.noCallReg]; rfl
@@ -145,7 +142,7 @@ theorem size_of_cold : (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 27 := by
     rw [hp]
   have t3 : sEnd ir (drvInp plan) = (sPool ir (drvInp plan)).markTargetHere (drvTargets ir (drvInp plan)).pcTable := by
     unfold sEnd pcTablePhase; dsimp only; rw [show (drvInp plan).info.hasCallReg = false from F.noCallReg]; rfl
-  have k2 := (k1.trans (h3 ▸ r1))
+  have k2 := ((k1.trans h2).trans h3).trans r1
   have hd := k2.descs
   have hb := k2.cb
   have hc := F.code
@@ -161,6 +158,26 @@ theorem fits_of_cold : DriverFits ir plan := .of_bytes (Nat.lt_trans (size_of_co
 
 end
 
+/-- **The same from the state behind the hot code**: the queued replays are checked one by one. -/
+theorem front_of_hot {ir : PackedIrProg} {plan : MachPlan} (noCallReg : plan.hasCallReg = false) (noSyscalls : plan.hasSyscalls = false)
+    (code : (sHot ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 19) (shared : (sHot ir (drvInp plan)).sharedStubs.size ≤ 2 ^ 8)
+    (stubs : (sHot ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16 ∧ (sHot ir (drvInp plan)).faultStubs.size ≤ 2 ^ 16 ∧
+      (sHot ir (drvInp plan)).faultDescs.size ≤ 2 ^ 16)
+    (pool : (sHot ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 19 ∧ (sHot ir (drvInp plan)).coldRawPool.refs.size ≤ 2 ^ 19)
+    (tasks : ((sHot ir (drvInp plan)).coldDeopts.toList.all fun t => taskOk ir (drvInp plan) t) = true)
+    (count : (sHot ir (drvInp plan)).coldDeopts.toList.length ≤ 2 ^ 10 ∧ taskSpan (sHot ir (drvInp plan)).coldDeopts.toList ≤ 2 ^ 14)
+    (takes : ∀ j, j < plan.coldOocDescs.size → descOk ir plan.coldOocDescs[j]! = true)
+    (span : descSpan plan.coldOocDescs plan.coldOocDescs.size ≤ 2 ^ 20) (descs : plan.coldOocDescs.size ≤ 2 ^ 16)
+    (slots : ir.numSlots + plan.blocks.size + plan.coldOocDescs.size < 2 ^ 30) : ColdFront ir plan := by
+  obtain ⟨g1, g2, g3⟩ := deopts_grown ir (drvInp plan) _ (sHot ir (drvInp plan)) tasks
+  have e : (sHot ir (drvInp plan)).coldDeopts.toList.foldl (fun s t => deoptNext ir (drvInp plan) t s) (sHot ir (drvInp plan)) =
+      sDeopt ir (drvInp plan) := by unfold sDeopt deoptPhase; rw [Array.foldl_toList]
+  rw [e] at g1 g2 g3
+  have hc := g1.cb
+  exact ⟨noCallReg, noSyscalls, by omega, by rw [g1.shared]; exact shared, by rw [g1.exits]; exact stubs.1, by rw [g1.faults]; exact stubs.2.1,
+    by rw [g1.descs]; exact stubs.2.2, by omega, by omega, takes, span, descs, slots⟩
+
+#trjitt_verify_axioms front_of_hot
 #trjitt_verify_axioms size_of_cold
 #trjitt_verify_axioms fits_of_cold
 

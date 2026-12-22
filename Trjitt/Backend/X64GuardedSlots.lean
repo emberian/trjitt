@@ -395,27 +395,28 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp fast F xmm 
       (mem na.1 na.2)
 
 /-- **The body of a guarded slice.** From behind the guards the guest takes every operation of the slice and the host is behind
-    the last one. Only that one may write a window's base register. -/
+    the last one. Only that one may write a window's base register. The windows `ks` whose base no operation writes are still held. -/
 theorem guarded_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Placed cb offs tid T B N S0 S1)
     (X : BlockCtx ver ir L T bmax) (wf : X64RelaxFixupsWf cb) (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)
     (hslot : ∀ g ∈ gs, g.winSlot = 0 ∨ g.winSlot = 1) {E : Nat} {s e : EmitState} {pc cu pcE cuE len : Nat}
     (h : Slots ir plan bmax w0 w1 (fun q op => q < E ∧ GuardedOp fast F xmm gs q op) s pc cu e pcE cuE len) (hp : pcE = E)
-    (hE : cuE ≤ bmax) :
+    (hE : cuE ≤ bmax) {ks : List WindowGuardPlan} (hks : ∀ g ∈ ks, g ∈ gs) :
     Walk B S0 s → Walk B e S1 →
     (∀ q, Strides ir pc q → q < E → ∀ g ∈ gs, scratches (ir.getSlot q) g = true → spillOf w0 w1 g = true) →
     (∀ q, Strides ir pc q → q + (ir.getSlot q).slotStride < E → ∀ g ∈ gs,
       (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
+    (∀ q, Strides ir pc q → q < E → ∀ g ∈ ks, (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
     ∀ (st : PackedIrState) (ms : X64Arch.MachineState),
     InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs s.cb.bytes.size) (bmax - cu) pc st ms.1 → pc < E →
     ∃ (c m : Nat) (st1 st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st1 ∧ GPath ir sys m st1 st' ∧
       m + c + cu = cuE ∧
-      StepN a.machine k ms mt ∧ InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 [] (finalizeX64CodeBuf cb offs tid).1
+      StepN a.machine k ms mt ∧ InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 ks (finalizeX64CodeBuf cb offs tid).1
         (x64RemapOff cb offs e.cb.bytes.size) (bmax - cuE) E st' mt.1 := by
   induction h with
-  | nil => subst hp; intro _ _ _ _ _ _ _ hlt; omega
+  | nil => subst hp; intro _ _ _ _ _ _ _ _ hlt; omega
   | @cons s e pc cu pcE cuE len hq hlt hr ih =>
-    intro h0 h1 hsc hbase st ms A _
+    intro h0 h1 hsc hbase hkeep st ms A _
     obtain ⟨hqE, hop⟩ := hq
     obtain ⟨m1, m2, -⟩ := hop.meta
     have hle := hr.cu_le
@@ -454,12 +455,12 @@ theorem guarded_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Plac
       ⟨t3, t4, hv, by rw [t5]; omega, t6, t7, t8, hF, fun g hg => (A.wins g (h' g hg).1).step (hslot g (h' g hg).1)
         (hsc _ (.refl _) hqE g (h' g hg).1) t9 hl (h' g hg).2⟩
     cases hr with
-    | nil => subst hp; exact ⟨c, 0, st', st', mt, k, t1, .refl _, by omega, t2, B' [] (fun _ h => by cases h)⟩
+    | nil => subst hp; exact ⟨c, 0, st', st', mt, k, t1, .refl _, by omega, t2, B' ks fun g hg => ⟨hks g hg, hkeep _ (.refl _) hqE g hg⟩⟩
     | cons hq' hlt' hr' =>
       have hstep : ∀ {q : Nat}, Strides ir (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) q → Strides ir st.vm.pc q := fun h =>
         .step (m1 ▸ h)
       obtain ⟨c', m', st1, st'', mt', k', u1, u2, u5, u3, u4⟩ := ih hp hE (h0.trans ws) h1 (fun q hq => hsc q (hstep hq))
-        (fun q hq => hbase q (hstep hq)) st' mt (B' gs fun g hg => ⟨hg, hbase _ (.refl _) (by rw [m1]; exact hq'.1) g hg⟩) hq'.1
+        (fun q hq => hbase q (hstep hq)) (fun q hq => hkeep q (hstep hq)) st' mt (B' gs fun g hg => ⟨hg, hbase _ (.refl _) (by rw [m1]; exact hq'.1) g hg⟩) hq'.1
       exact ⟨c, _, st', st'', mt', _, t1, .step u1 u2, by omega, t2.trans u3, u4⟩
 
 end Step

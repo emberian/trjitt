@@ -397,6 +397,7 @@ import Trjitt.Backend.X64BlockChain
 import Trjitt.Backend.X64GuardParts
 import Trjitt.Backend.X64ClearWindowsSim
 import Trjitt.Backend.X64GuardPlace
+import Trjitt.Backend.X64WindowEdgeSim
 import Trjitt.Backend.X64WindowGuard
 import Trjitt.Backend.X64StubBind
 import Trjitt.Backend.X64ExitLabels

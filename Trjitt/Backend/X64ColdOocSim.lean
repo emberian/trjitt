@@ -828,7 +828,7 @@ theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
   have hwd := (gJ.ext (Nat.lt_of_le_of_lt hG.le h32) hwm).2
   have hext := (hG.ext h32 hwd).1.trans LB.ext
   -- the debit takes the out-of-compute edge
-  obtain ⟨mt, hsteps, hbd, hat, hfr⟩ := X64BranchSites.sim_header_emitted arch a.codeBase
+  obtain ⟨mt, hsteps, hbd, hat, hfr, -⟩ := X64BranchSites.sim_header_emitted arch a.codeBase
     (ptid := (mkFixedTargets ir.numSlots).pcTable) _ hc31 hwm (wf_compiled h) hext h.bytes LO.lt
     LO.valid LO.inside h.image hb.rel.1 ⟨hb.rip, hb.loaded⟩
   rw [ite_eq_left hunder] at hat

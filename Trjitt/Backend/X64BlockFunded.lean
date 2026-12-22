@@ -113,8 +113,8 @@ theorem debit_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Ar
     (hc31 : ((drvInp p).block i).blockMaxCu.toNat < 2 ^ 31)
     (w1 : Walk (fixedIds ir (drvInp p)) (blockDebit ir p i (oocId ir (drvInp p) j)) (hot ir (drvInp p) (i + 1)).1)
     {st : PackedIrState} {ms : X64Arch.MachineState}
-    (C : Cursor ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
-      (doorAt ir p i) 0 ((drvInp p).block i).startPc.toNat st ms.1) :
+    (hpc : st.vm.pc = ((drvInp p).block i).startPc.toNat) (hcold : st.coldMidBlock = false)
+    (C : HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code (doorAt ir p i) 0 st ms.1) :
     ∃ mt, StepN a.machine 2 ms mt ∧ RunInv ver cfg a.profile.feat env L top fast F st mt.1 ∧
       ((st.vm.cu.toInt < ((drvInp p).block i).blockMaxCu.toNat ∧
           X64Boundary mt.1 st ((drvInp p).block i).blockMaxCu.toNat ∧
@@ -135,7 +135,7 @@ theorem debit_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Ar
     unfold blockDebit; rw [withCb_cb]
   have hat : X64At a.profile.feat env.code.base (compileX64 ir p).code
       (x64RemapOff (compileX64CodeBuf ir p).1 (compileX64CodeBuf ir p).2 (doorSt ir (drvInp p) i).cb.bytes.size) ms.1 := C.at_
-  obtain ⟨m0, hrun0, hrel0, hat0, hq0⟩ := sim_header_emitted a env.code.base (cb := (compileX64CodeBuf ir p).1)
+  obtain ⟨m0, hrun0, hrel0, hat0, hq0, -⟩ := sim_header_emitted a env.code.base (cb := (compileX64CodeBuf ir p).1)
     (offs := (compileX64CodeBuf ir p).2) (ptid := (mkFixedTargets ir.numSlots).pcTable) (ooc := oocId ir (drvInp p) j)
     ((drvInp p).block i).blockMaxCu hc31 hwm (wf_compiled h) (by rw [← ed]; exact ext) h.bytes LO.lt LO.valid
     LO.inside h.image C.rel hat
@@ -147,7 +147,7 @@ theorem debit_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Ar
   · rw [ite_eq_left hu] at hat0
     exact .inl ⟨hu, hrel0, hat0⟩
   · rw [ite_eq_right hu, ← ed] at hat0
-    exact .inr ⟨C.pc, C.cold, by omega, hrel0, hat0, hI0⟩
+    exact .inr ⟨hpc, hcold, by omega, hrel0, hat0, hI0⟩
 
 /-- The trap stubs of a block are still listed when the stubs are written. -/
 theorem hot_tasks_exit (ir : PackedIrProg) (p : MachPlan) {i : Nat} (hi : i < (drvInp p).headers.size) :

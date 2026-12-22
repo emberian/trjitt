@@ -109,52 +109,32 @@ theorem fated_of_replay (hop : OperandWf ir) (hgap : ir.cfg.enableStackFrameGaps
     | contSpan => intro _ _ hm; exact hm.elim
     | haltSpan => intro _ _ hm; exact hm.elim
 
-/-- A step that only computes in registers keeps the joint state. -/
-theorem live_of_frame {vmE : VmState} {bias k k' n n' : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {img : ByteArray}
-    {ver : Version} {cfg : AgaveConfig} {st : PackedIrState} {s t : State}
-    (h : Live arch.profile a img ver cfg vmE bias ret thunk k st n s)
-    (hf : X64Frame arch.profile.feat defaultZoneMap hotMask 0 s t) (hb : X64Boundary t st n')
-    (hat : X64At arch.profile.feat a.codeBase img k' t) : Live arch.profile a img ver cfg vmE bias ret thunk k' st n' t := by
-  obtain ⟨-, -, HL, hI⟩ := h
-  exact ⟨hb, hat, HL, X64RunSlots.memInv_quiet ⟨hf, rfl, rfl, rfl⟩ hI⟩
-
-/-- **An underfunded entry into a block of one-unit slots.** The guest halts where the run over the block's words does, and the
-    host reports that halt to the C caller. The program need not be covered; a block with window accesses needs a guest whose
-    window cache is right. -/
-theorem cold_block_ooc (cfgS : CfgSummary) (hir : PackedIrWf ir) (h : DriverFits ir (buildMachPlan ir cfgS))
-    (hserv : X64StoreFault.ServesFaults H) (hgap : ir.cfg.enableStackFrameGaps = false) (hop : OperandWf ir) (hwf : AbiWf a)
-    (himg : (compileX64 ir (buildMachPlan ir cfgS)).code.size ≤ a.codeLen) (hcfg : (buildMachPlan ir cfgS).cfg = ir.cfg)
-    {i : Nat} (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i) (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
-      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
-        else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
-    (hnp : ¬ PureDesc ir (X64Stream.header (buildMachPlan ir cfgS).blocks[i]!))
-    (hunit : ∀ pc, (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat ≤ pc → pc < (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat →
-      unitSlot (ir.getSlot pc) = true)
-    (htake : coldTakes ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat
-      (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat = true)
-    (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31) {vmE : VmState} {ret : Nat → Addr → Prop}
-    {thunk : CallKind → Addr → Prop} {st : PackedIrState} (m : X64Arch.MachineState × HostSide)
-    (hpc : st.vm.pc = (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) (hcold : st.coldMidBlock = false)
+/-- **An underfunded entry into a block of one-unit slots.** The host stands at the block's cold descriptor `j` with the debit taken.
+    The guest halts where the run over the block's words does, and the host reports that halt to the C caller. The program need not be
+    covered; a block with window accesses needs a guest whose window cache is right. -/
+theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFaults H) (hgap : ir.cfg.enableStackFrameGaps = false)
+    (hop : OperandWf ir) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hcfg : plan.cfg = ir.cfg) {i j : Nat}
+    (hj : j < plan.coldOocDescs.size) (eD : plan.coldOocDescs[j]! = X64Stream.header plan.blocks[i]!)
+    (hnp : ¬ PureDesc ir (X64Stream.header plan.blocks[i]!))
+    (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → unitSlot (ir.getSlot pc) = true)
+    (htake : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true)
+    {vmE : VmState} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {st : PackedIrState} (m : X64Arch.MachineState × HostSide)
+    (hpc : st.vm.pc = plan.blocks[i]!.startPc.toNat) (hcold : st.coldMidBlock = false)
     (hv : (∀ q, readsWin (ir.getSlot q) = false) ∨ PackedIrStateValid st)
-    (hu : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
-    (hL : Live arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version ir.cfg vmE
-      (x64FrameBias ir (buildMachPlan ir cfgS).cfg) ret thunk
-      (doorAt ir (buildMachPlan ir cfgS) i) st 0 m.1.1) :
-    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧ Observed a code vm t.1.1 := by
-  have hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat := by
-    rcases Nat.eq_zero_or_pos (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat with h0 | h0
-    · exact absurd (Or.inl (by show (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat ≤ 1; omega)) hnp
+    (hu : st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat)
+    (hL : Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE (x64FrameBias ir plan.cfg) ret thunk
+      (finalAt ir plan (oocId ir (drvInp plan) j).toNat) st plan.blocks[i]!.blockMaxCu.toNat m.1.1) :
+    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, StepN (arch.oracleMachine H) k m t ∧ Observed a code vm t.1.1 := by
+  have hpos : 0 < plan.blocks[i]!.blockMaxCu.toNat := by
+    rcases Nat.eq_zero_or_pos plan.blocks[i]!.blockMaxCu.toNat with h0 | h0
+    · exact absurd (Or.inl (by show plan.blocks[i]!.blockMaxCu.toNat ≤ 1; omega)) hnp
     · exact h0
-  obtain ⟨j, mt, hj, eD, hsteps, hfr, hbd, hat⟩ := ooc_debit cfgS hir h hi hord hpos hc31 hu (hL.between hwf)
   obtain ⟨toks, hlin, hlen, hrun⟩ := compiled_ooc_run (j := j) h hserv hcfg hgap hop hwf himg hj (by rw [eD]; exact hnp)
-    (takes_any _ (by rw [eD]; exact htake)) (by rw [eD]; exact hunit) (by rw [eD]; exact hpc)
-    (by rw [eD]; exact live_of_frame hL hfr hbd hat)
+    (takes_any _ (by rw [eD]; exact htake)) (by rw [eD]; exact hunit) (by rw [eD]; exact hpc) (by rw [eD]; exact hL)
   rw [eD] at hlin hlen
-  have hlen' : toks.length + 1 = (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat := hlen
-  obtain ⟨k, t, hk, ⟨code, vm, hr, hh⟩, -⟩ := hrun m.2 mt.2
-  exact ⟨code, vm, fated_of_replay hop hgap hlin ⟨rfl, hcold, hcold⟩ hpc (by omega) hv hr, 2 + k, t, by omega,
-    (X64Arch.stepN_oracle_of_machine arch H m.2 hsteps).trans hk, Observed.of_haltRel hh⟩
+  have hlen' : toks.length + 1 = plan.blocks[i]!.blockMaxCu.toNat := hlen
+  obtain ⟨k, t, hk, ⟨code, vm, hr, hh⟩, -⟩ := hrun m.2 m.1.2
+  exact ⟨code, vm, fated_of_replay hop hgap hlin ⟨rfl, hcold, hcold⟩ hpc (by omega) hv hr, k, t, hk, Observed.of_haltRel hh⟩
 
 /-- **A block of a covered program that needs the cold stepper**: loads, stores, divisions, `lddw` and calls in any
     order. -/
@@ -164,16 +144,9 @@ theorem broke_cold (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.
     (htake : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) :
     Broke arch a ir plan fast H i := by
   intro vmE st m A hu
-  have B := X.cov.blocks i hi
-  have hle := (X.cost_pos hi).2.1
-  have hcfg := X.cfg_eq
-  have h := X.cov.fits
-  have himg := X.img
-  have hpc := A.pc
-  have hL := A.live
-  obtain ⟨cfgS, -, rfl⟩ := X.plan_eq
-  exact cold_block_ooc cfgS X.cov.wf.toPackedIrWf h X.serves X.cov.wf.noGaps X.cov.wf.operands X.abi himg hcfg hi B.loop hnp
-    hunit htake hle m hpc A.cold (.inr A.valid) hu hL
+  obtain ⟨j, hj, eD, hL⟩ := A.live
+  exact cold_block_ooc X.cov.fits X.serves X.cov.wf.noGaps X.cov.wf.operands X.abi X.img X.cfg_eq hj eD hnp hunit htake m A.pc A.cold
+    (.inr A.valid) hu hL
 
 /-- What a block needs for its underfunded entry: a shared stub serves it, or it has only one-unit slots and the
     pool takes it. Both are computations on the program. -/

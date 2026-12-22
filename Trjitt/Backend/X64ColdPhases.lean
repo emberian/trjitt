@@ -248,6 +248,182 @@ theorem core_grown (r : Bool) (hc : midConfig ir inp = none) : (corePhase ir inp
     exact ⟨(costs_core _ _ _ _ _ _ _ _).le, hd⟩
   · exact ⟨by omega, rfl⟩
 
+/-! ### Stubs and resolvers -/
+
+theorem grown_alloc (s : EmitState) : Grown 0 s s.allocTarget.1 ∧ s.allocTarget.1.coldRawPool = s.coldRawPool := by
+  rcases s with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+  exact ⟨⟨Nat.le_refl _, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
+
+theorem pooled {c k : Nat} {s t u : EmitState} (h1 : Grown c s t ∧ t.coldRawPool = s.coldRawPool)
+    (h2 : Grown k t u ∧ u.coldRawPool = t.coldRawPool) : Grown (c + k) s u ∧ u.coldRawPool = s.coldRawPool :=
+  ⟨h1.1.trans h2.1, h2.2.trans h1.2⟩
+
+theorem grown_codeP (s : EmitState) (f : CodeBuf → CodeBuf) {c : Nat} (h : Costs s.cb (f s.cb) c) :
+    Grown c s (s.withCb f) ∧ (s.withCb f).coldRawPool = s.coldRawPool := ⟨grown_code s f h, by rw [withCb_tasks]⟩
+
+local instance costs_jccRelax {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (cc : X64Cond) (id : UInt32) [h : Costs b₀ b n] :
+    Costs b₀ (emitJccRelaxFixup b cc id) (n + 16) :=
+  h.step (by unfold emitJccRelaxFixup; rw [emitRel32Fixup_size, u8_size, u8_size]; omega)
+
+local instance costs_jmpRelax {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (id : UInt32) [h : Costs b₀ b n] :
+    Costs b₀ (emitJmpRelaxFixup b id) (n + 16) :=
+  h.step (by unfold emitJmpRelaxFixup; rw [emitRel32Fixup_size, u8_size]; omega)
+
+local instance costs_add64rm {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (d base : X64Reg) (disp : Int32) [h : Costs b₀ b n] :
+    Costs b₀ (emitAdd64rm b d base disp) (n + 16) :=
+  h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitAdd64rm; byte_cost)
+
+/-- The span subtraction is one to three steps. -/
+theorem costs_chunks {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (span miss : UInt32) [h : Costs b₀ b n] :
+    Costs b₀ (emitX64SubSpanChunks b (x64SpanSubChunks span) miss) (n + 96) := by
+  have key : Costs b (emitX64SubSpanChunks b (x64SpanSubChunks span) miss) 96 := by
+    unfold x64SpanSubChunks
+    dsimp only
+    split
+    · simp only [emitX64SubSpanChunks]; exact Costs.mono inferInstance (by decide)
+    · split <;> (simp only [emitX64SubSpanChunks]; exact Costs.mono inferInstance (by decide))
+  exact .mk (by have := key.le; have := h.le; omega)
+
+attribute [local instance] costs_chunks
+
+/-- One shared stub, whatever it is for. -/
+theorem grown_stub (key : SharedStub) (tid : UInt32) :
+    Grown 1024 st (sharedNext ir inp key tid st) ∧ (sharedNext ir inp key tid st).coldRawPool = st.coldRawPool := by
+  unfold sharedNext
+  have hm : Grown 0 st (st.markTargetHere tid) ∧ (st.markTargetHere tid).coldRawPool = st.coldRawPool :=
+    ⟨grown_mark st tid, (mark_tasks st tid).2.2.2.2.2⟩
+  dsimp only
+  generalize st.markTargetHere tid = s at hm
+  cases key with
+  | singleton wr span =>
+    unfold emitSingleton
+    dsimp only
+    exact (pooled (pooled (pooled hm (grown_alloc s)) (grown_alloc s.allocTarget.1)) (pooled (grown_codeP _ _ (Costs.mono (m := 384) inferInstance (by decide)))
+      (pooled (grown_label _ _ _ (Costs.mono (m := 320) inferInstance (by decide)))
+        (grown_label _ _ _ (Costs.mono (m := 256) inferInstance (by decide)))))).imp (fun h => h.mono (by decide)) id
+  | window slot wr span =>
+    unfold emitProbe resolveExternal
+    dsimp only
+    exact (pooled (pooled hm (grown_alloc s)) (pooled (grown_codeP _ _ (Costs.mono (m := 384) inferInstance (by decide)))
+      (grown_label _ _ _ (Costs.mono (m := 256) inferInstance (by decide))))).imp (fun h => h.mono (by decide)) id
+  | external slot wr span =>
+    unfold resolveExternal
+    exact (pooled hm (pooled (grown_codeP _ _ (Costs.mono (m := 64) inferInstance (by decide))) (grown_codeP _ _ (Costs.mono (m := 256) inferInstance
+      (by decide))))).imp (fun h => h.mono (by decide)) id
+  | direct callee =>
+    refine (pooled hm (grown_codeP _ _ (c := 640) (.mk ?_))).imp (fun h => h.mono (by decide)) id
+    unfold emitX64RsbCallSeq
+    dsimp only
+    cases hz : callFrameStep ir.version inp.info.cfg == 0 <;>
+      simp only [Bool.false_eq_true, ↓reduceIte] <;> exact (Costs.mono (m := 640) inferInstance (by decide)).le
+
+local instance sameSize_patchI32 {x y : ByteArray} (k : Nat) (v : Int32) [h : SameSize x y] : SameSize x (CodeBuf.patchI32LE y k v) :=
+  ⟨by unfold CodeBuf.patchI32LE; rw [CodeBuf.patchU32LE_size]; exact h.eq⟩
+
+theorem costs_resolve (wr : Bool) (b : CodeBuf) : Costs b (emitX64ResolveWindowExtHelper wr b) 4096 := by
+  unfold emitX64ResolveWindowExtHelper
+  cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> exact Costs.mono inferInstance (by decide)
+
+theorem grown_extLoad : Grown 24576 st (extLoadPhase ir inp st) := by
+  unfold extLoadPhase
+  split
+  · have h1 := (costs_extFast false st.cb (frameOffCtx + 24)).le
+    have h2 := (costs_resolve false (emitX64ExtFast false st.cb (frameOffCtx + 24))).le
+    exact (grown_label st (drvTargets ir inp).winExtLoad (fun b => emitX64ResolveWindowExtHelper false (emitX64ExtFast false b (frameOffCtx + 24)))
+      (c := 24576) ⟨Nat.le_trans h2 (by omega)⟩).1
+  · exact (Grown.refl _).mono (by decide)
+
+theorem grown_extStore : Grown 24576 st (extStorePhase ir inp st) := by
+  unfold extStorePhase
+  split
+  · have h1 := (costs_extFast true st.cb (frameOffCtx + 24)).le
+    have h2 := (costs_resolve true (emitX64ExtFast true st.cb (frameOffCtx + 24))).le
+    exact (grown_label st (drvTargets ir inp).winExtStore (fun b => emitX64ResolveWindowExtHelper true (emitX64ExtFast true b (frameOffCtx + 24)))
+      (c := 24576) ⟨Nat.le_trans h2 (by omega)⟩).1
+  · exact (Grown.refl _).mono (by decide)
+
+/-! ### Queued replays -/
+
+/-- A replay the driver writes as one transfer: an ordinary slice the pool takes to its end, with no vector register to restore. -/
+def taskOk (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) : Bool :=
+  t.loopOoc.isNone && (linearDeoptEnd ir t.startPc.toNat t.endPc.toNat == t.endPc.toNat && (coldTakes ir t.startPc.toNat t.endPc.toNat 0 &&
+    ((X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).repair.isEmpty)))
+
+theorem deopt_grown (t : ColdDeoptTask) (h : taskOk ir inp t = true) :
+    Grown 256 st (deoptNext ir inp t st) ∧
+      (deoptNext ir inp t st).coldRawPool.words.size ≤ st.coldRawPool.words.size + 16 * (t.endPc.toNat - t.startPc.toNat + 1) ∧
+      (deoptNext ir inp t st).coldRawPool.refs.size ≤ st.coldRawPool.refs.size + 6 * (t.endPc.toNat - t.startPc.toNat + 1) := by
+  simp only [taskOk, Bool.and_eq_true, Option.isNone_iff_eq_none, beq_iff_eq, List.isEmpty_iff] at h
+  obtain ⟨h1, h2, h3, h4, h5⟩ := h
+  have hrep : ∀ s : EmitState, repairReplay s (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat) = s := fun s => by
+    unfold repairReplay clearWindows; rw [h4, h5]; rfl
+  -- the way in: the miss label of the first window, and the label of the replay
+  have front : ∀ x : Option (UInt32 × UInt32 × UInt32), ∃ m : EmitState, Grown 64 st m ∧ m.coldRawPool = st.coldRawPool ∧
+      ((match x with
+        | some (miss, after, helper) => (st.markTargetHere miss).withCb fun b => emitJccRelaxFixup (emitCallFixup b helper) .ne after
+        | none => st).markTargetHere t.targetId) = m := by
+    intro x
+    refine ⟨_, ?_, ?_, rfl⟩
+    · cases x with
+      | none => exact (grown_mark _ _).mono (by decide)
+      | some e => exact ((grown_label st e.1 _ (Costs.mono (m := 64) inferInstance (by decide))).1.trans (grown_mark _ _)).mono (by decide)
+    · cases x with
+      | none => exact (mark_tasks _ _).2.2.2.2.2
+      | some e => exact (mark_tasks _ _).2.2.2.2.2.trans (grown_label st e.1 _ (Costs.mono (m := 64) inferInstance (by decide))).2
+  obtain ⟨m, g1, g2, em⟩ := front t.external
+  have eN : deoptNext ir inp t st = ((m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).1.withCb fun b =>
+      emitColdTransfer (emitMov32ri b rax (m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).2.1) t.startPc
+        (if t.blockMaxCu.toNat ≥ t.cuConsumedBefore.toNat then UInt32.ofNat (t.blockMaxCu.toNat - t.cuConsumedBefore.toNat) else 0)
+        (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true).withCb fun b => emitJmpRelaxFixup b t.rejoinTgt := by
+    have hc : (m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).2.2 = true := by
+      rcases m with ⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩
+      exact takes_any crp h3
+    unfold deoptNext
+    cases hx : t.external with
+    | none =>
+      rw [hx] at em
+      simp only [h1, h2, hrep, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Nat.lt_irrefl, Id.run, em, hc]
+      rfl
+    | some e =>
+      rw [hx] at em
+      simp only [h1, h2, hrep, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Nat.lt_irrefl, Id.run, em, hc]
+      rfl
+  rw [eN]
+  clear eN em
+  rw [← g2]
+  rcases m with ⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩
+  obtain ⟨r1, r2⟩ := run_sizes ir t.endPc.toNat 0 (t.endPc.toNat - t.startPc.toNat + 1) crp t.startPc.toNat 0
+  refine ⟨?_, r1, r2⟩
+  have hcall : ∀ (b : CodeBuf) (pc cu x y : UInt32), Costs b (emitColdTransfer b pc cu x y true) 64 := fun b pc cu x y => by
+    unfold emitColdTransfer; simp only [↓reduceIte]; exact Costs.mono inferInstance (by decide)
+  have k0 : Grown 0 (⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩ : EmitState)
+      ⟨⟨T, o, fd, f, x, cd, ss, (crp.appendRun ir t.startPc.toNat t.endPc.toNat 0).1, wl, ws⟩, cb⟩ := ⟨Nat.le_refl _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have k1 : ∀ (s : EmitState) (r cu : UInt32), Grown 128 s (s.withCb fun b => emitColdTransfer (emitMov32ri b rax r) t.startPc cu
+      (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true) := fun s r cu => grown_code _ _ (.mk (by
+    have c1 : Costs s.cb (emitMov32ri s.cb rax r) _ := inferInstance
+    have := c1.le
+    have := (hcall (emitMov32ri s.cb rax r) t.startPc cu (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore).le
+    omega))
+  have k2 : ∀ (s : EmitState), Grown 16 s (s.withCb fun b => emitJmpRelaxFixup b t.rejoinTgt) := fun s => grown_code _ _ inferInstance
+  exact ((g1.trans k0).trans ((k1 _ _ _).trans (k2 _))).mono (by decide)
+
+/-- The slots queued replays run over, one more for each. -/
+def taskSpan : List ColdDeoptTask → Nat
+  | [] => 0
+  | t :: l => (t.endPc.toNat - t.startPc.toNat + 1) + taskSpan l
+
+theorem deopts_grown : ∀ (l : List ColdDeoptTask) (s : EmitState), (l.all fun t => taskOk ir inp t) = true →
+    Grown (256 * l.length) s (l.foldl (fun s t => deoptNext ir inp t s) s) ∧
+      (l.foldl (fun s t => deoptNext ir inp t s) s).coldRawPool.words.size ≤ s.coldRawPool.words.size + 16 * taskSpan l ∧
+      (l.foldl (fun s t => deoptNext ir inp t s) s).coldRawPool.refs.size ≤ s.coldRawPool.refs.size + 6 * taskSpan l
+  | [], s, _ => ⟨.refl s, Nat.le_refl _, Nat.le_refl _⟩
+  | t :: l, s, h => by
+    rw [List.all_cons, Bool.and_eq_true] at h
+    obtain ⟨a1, a2, a3⟩ := deopt_grown ir inp s t h.1
+    obtain ⟨b1, b2, b3⟩ := deopts_grown l (deoptNext ir inp t s) h.2
+    rw [List.foldl_cons, List.length_cons, taskSpan, Nat.mul_add, Nat.mul_add, Nat.mul_add]
+    exact ⟨(a1.trans b1).mono (by omega), by omega, by omega⟩
+
 end Phases
 
 end Trjitt.Backend.X64ColdFits

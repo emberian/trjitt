@@ -990,7 +990,7 @@ theorem sim_header_emitted (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : 
          else x64RemapOff cb offs
            (emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) .l ooc).bytes.size)
         mt.1 ∧
-      X64Frame a.profile.feat defaultZoneMap hotMask 0 ms.1 mt.1 := by
+      (X64Frame a.profile.feat defaultZoneMap hotMask 0 ms.1 mt.1 ∧ ∀ r, r ≠ x64Cu → mt.1.cpu.gpr.get r = ms.1.cpu.gpr.get r) := by
   have hpure := pure_alu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)
   have hw1 : CodeBufFixupsWf (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) :=
     hw.of_appendBytes hpure.1 hpure.2

@@ -43,21 +43,35 @@ abbrev loneHead : PackedIrProg → Nat → Nat → Bool := emit_const% singleton
 section Items
 variable (ir : PackedIrProg) (plan : MachPlan) (i : Nat)
 
-/-- The block hands no window check to the block behind it. -/
-def handsNone : Prop := routedAt ir (drvInp plan) i = false
+/-- The private label slice `sl` binds behind its checks: the first slice of a block takes the one the block in front jumps to. -/
+def slBody (sl : MachSlice) : Option UInt32 :=
+  if sl.startPc == ((drvInp plan).block i).startPc then (hot ir (drvInp plan) i).2 else none
 
-/-- The previous block hands this one no window check. -/
-def takesNone : Prop := ∀ k, k + 1 = i → routedAt ir (drvInp plan) k = false
+/-- Where slice `sl` sends a guest whose windows are held: the first slice of a block may hand its checks to the next block. -/
+def slRoute (sl : MachSlice) : Option (UInt32 × UInt32 × UInt32) :=
+  if sl.startPc == ((drvInp plan).block i).startPc then routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1 else none
 
-theorem route_none {s : EmitState} (h : handsNone ir plan i) : routeAt ir (drvInp plan) i s = none := by
-  unfold routeAt; rw [h]; rfl
+/-- The labels of other blocks block `i` binds: its private one. -/
+def bodyIds : List Nat := ((hot ir (drvInp plan) i).2.map UInt32.toNat).toList
 
-theorem body_none (h : takesNone ir plan i) : (hot ir (drvInp plan) i).2 = none := by
-  cases i with
-  | zero => rfl
-  | succ k =>
-    show (routeAt ir (drvInp plan) k _).map Prod.fst = none
-    rw [route_none ir plan k (h k rfl)]; rfl
+theorem slBody_mem {sl : MachSlice} {id : UInt32} (h : slBody ir plan i sl = some id) : id.toNat ∈ bodyIds ir plan i := by
+  unfold slBody at h
+  split at h
+  · unfold bodyIds; rw [h]; simp
+  · cases h
+
+/-- The private label of a block was allocated in the block in front. -/
+theorem body_at {s : EmitState} (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) (sl : MachSlice) :
+    BodyAt (fixedIds ir (drvInp plan)) s (slBody ir plan i sl) := by
+  intro id hid hS _
+  unfold slBody at hid
+  split at hid
+  · have w1 : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1 (labelSt ir (drvInp plan) i) :=
+      (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+    have hz := w.size
+    rw [mark_size] at hz
+    exact ((hot_ok ir (drvInp plan) i).body id hid (w1.small (small_mark (w.small hS)))).mono (Nat.le_trans w1.size hz)
+  · cases hid
 
 /-- The kind slice `sl` of block `i` is emitted with. -/
 def slKind (sl : MachSlice) : SliceKind :=
@@ -70,22 +84,17 @@ def emitSl (s : EmitState) (sl : MachSlice) : EmitState :=
       (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
   else emitX64Slice ir (hotPlan (drvInp plan)) s ((drvInp plan).block i) sl (xmm := drvXmm ir (drvInp plan))
 
-/-- Without checks shared between blocks both arms are one. -/
-theorem emitSl_plain (hh : handsNone ir plan i) (ht : takesNone ir plan i) (s : EmitState) (sl : MachSlice) :
+/-- Both arms are one. -/
+theorem emitSl_eq (s : EmitState) (sl : MachSlice) :
     emitSl ir plan i s sl = emitX64Slice ir (hotPlan (drvInp plan)) s ((drvInp plan).block i)
-      { sl with kind := slKind ir plan i sl } none none (drvXmm ir (drvInp plan)) := by
-  unfold emitSl slKind
-  split
-  · rw [body_none ir plan i ht, route_none ir plan i hh]
-  · rfl
+      { sl with kind := slKind ir plan i sl } (slBody ir plan i sl) (slRoute ir plan i sl) (drvXmm ir (drvInp plan)) := by
+  unfold emitSl slKind slBody slRoute
+  split <;> rfl
 
-theorem walk_emitSl {s : EmitState} (h : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
-    (hb : BodyAt (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (hot ir (drvInp plan) i).2) (sl : MachSlice) :
-    Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (emitSl ir plan i s sl) := by
-  unfold emitSl
-  split
-  · exact walk_emitX64Slice ir _ _ _ _ _ _ _ h hb
-  · exact walk_emitX64Slice ir _ _ _ _ none none _ h (fun _ h => by cases h)
+theorem walk_emitSl {s : EmitState} (h : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) (sl : MachSlice) :
+    Walk (fixedIds ir (drvInp plan)) s (emitSl ir plan i s sl) := by
+  rw [emitSl_eq]
+  exact walk_emitX64Slice ir _ _ _ _ _ _ _ (.refl _ _) (body_at ir plan i h sl)
 
 /-- The state behind the stub call and the pointer save of a lone access. -/
 def loneIn (s : EmitState) (sl : MachSlice) (g : WindowGuardPlan) : EmitState :=
@@ -96,8 +105,9 @@ def loneIn (s : EmitState) (sl : MachSlice) (g : WindowGuardPlan) : EmitState :=
 
 /-- **A lone-access slice.** -/
 structure LoneOk (sl : MachSlice) (g : WindowGuardPlan) : Prop where
-  hands : handsNone ir plan i
-  takes : takesNone ir plan i
+  /-- It shares its check with no other block. -/
+  body  : slBody ir plan i sl = none
+  route : slRoute ir plan i sl = none
   kind  : slKind ir plan i sl = .guarded1 g
   fresh : (X64Xmm.hint (drvXmm ir (drvInp plan)) sl.startPc.toNat).first.xmm = 0
   save0 : (X64Xmm.hint (drvXmm ir (drvInp plan)) sl.startPc.toNat).save0.toNat < 16
@@ -107,10 +117,35 @@ structure LoneOk (sl : MachSlice) (g : WindowGuardPlan) : Prop where
   fits  : X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g = true
   op    : ∃ out, LoneOp g (ir.getSlot sl.startPc.toNat) out
 
-/-- **A guarded slice** whose guards nothing outside the slice prepares or reuses. `gs` lists the guards. -/
+/-- The guards of a slice kind. -/
+def guardsOf : SliceKind → List WindowGuardPlan
+  | .plain => []
+  | .guarded1 g => [g]
+  | .guarded2 g h => [g, h]
+
+/-- Whether the emitter keeps the window of guard `g` in a vector register over the slice `sl`. -/
+def spills (sl : MachSlice) (g : WindowGuardPlan) : Bool :=
+  g.clobbersHostReg || (if g.winSlot == 0 then (sliceClobbersWinRegs ir sl.startPc.toNat sl.endPc.toNat).1
+    else (sliceClobbersWinRegs ir sl.startPc.toNat sl.endPc.toNat).2)
+
+/-- **A slice that hands its checks to the next block.** It ends in front of the conditional branch that ends its block. The guards `gs`
+    outlive it, and cover those of the first slice of the next block, which keeps no window in a vector register. -/
+structure EdgeOk (sl : MachSlice) (gs : List WindowGuardPlan) : Prop where
+  jcc   : ∃ off, JccOp (ir.getSlot sl.endPc.toNat) off
+  last  : sl.endPc.toNat + 1 = ((drvInp plan).block i).endPc.toNat
+  cost  : sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat + 1 = ((drvInp plan).block i).blockMaxCu.toNat
+  keeps : ∀ g ∈ gs, ∀ q, Strides ir sl.startPc.toNat q → q < sl.endPc.toNat → (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0
+  next  : ((drvInp plan).block (i + 1)).startPc.toNat = ((drvInp plan).block i).endPc.toNat
+  some  : ((drvInp plan).block (i + 1)).slices.isEmpty = false
+  kind  : kindAt ir (drvInp plan) (i + 1) ≠ .plain
+  covers : ∀ g ∈ guardsOf (kindAt ir (drvInp plan) (i + 1)), ∃ f ∈ gs, f.winSlot = g.winSlot ∧ f.baseReg = g.baseReg ∧
+    f.minOff = g.minOff ∧ f.writable = g.writable ∧ g.span.toNat ≤ f.span.toNat
+  light : ∀ g ∈ guardsOf (kindAt ir (drvInp plan) (i + 1)), spills ir ((drvInp plan).block (i + 1)).slices[0]! g = false
+
+/-- **A guarded slice.** `gs` lists the guards. -/
 structure GuardOk (fast : Bool) (sl : MachSlice) (gs : List WindowGuardPlan) : Prop where
-  hands  : handsNone ir plan i
-  takes  : takesNone ir plan i
+  /-- What it needs to hand its checks to the next block. -/
+  edge   : slRoute ir plan i sl ≠ none → EdgeOk ir plan i sl gs
   kind   : (∃ g, slKind ir plan i sl = .guarded1 g ∧ gs = [g]) ∨ ∃ g h, slKind ir plan i sl = .guarded2 g h ∧ gs = [g, h] ∧
              g.winSlot ≠ h.winSlot
   /-- The vector plan moves no window and no frame slot over the slice's border. -/
@@ -120,8 +155,8 @@ structure GuardOk (fast : Bool) (sl : MachSlice) (gs : List WindowGuardPlan) : P
   save1  : (X64Xmm.hint (drvXmm ir (drvInp plan)) sl.startPc.toNat).save1 = 0
   repair : (X64Xmm.hint (drvXmm ir (drvInp plan)) sl.startPc.toNat).repair = []
   /-- It is not emitted as a lone access. -/
-  notLone : loneHead ir sl.startPc.toNat sl.endPc.toNat = false
-  notOne  : ∀ g, gs = [g] → sl.startPc.toNat + 1 = sl.endPc.toNat →
+  notLone : slBody ir plan i sl = none → slRoute ir plan i sl = none → loneHead ir sl.startPc.toNat sl.endPc.toNat = false
+  notOne  : slBody ir plan i sl = none → slRoute ir plan i sl = none → ∀ g, gs = [g] → sl.startPc.toNat + 1 = sl.endPc.toNat →
     X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g = false
   slot   : ∀ g ∈ gs, g.winSlot = 0 ∨ g.winSlot = 1
   base   : ∀ g ∈ gs, g.baseReg.toNat < 11
@@ -168,20 +203,11 @@ instance walk_loneIn {B : Nat} {s0 : EmitState} (s : EmitState) (sl : MachSlice)
   unfold loneIn loneSite; infer_instance
 
 /-- An item extends the emission. -/
-theorem WinItem.walk (h : WinItem ir plan i fast s pc cu s' pc' cu')
-    (hb : BodyAt (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (hot ir (drvInp plan) i).2)
-    (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) :
-    Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s' := by
+theorem WinItem.from (h : WinItem ir plan i fast s pc cu s' pc' cu')
+    (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) : Walk (fixedIds ir (drvInp plan)) s s' := by
   cases h with
   | lone sl g h => infer_instance
-  | guarded sl gs h => exact walk_emitSl ir plan i w hb sl
-
-theorem WinItem.from (h : WinItem ir plan i fast s pc cu s' pc' cu') : Walk (fixedIds ir (drvInp plan)) s s' := by
-  cases h with
-  | lone sl g h => infer_instance
-  | guarded sl gs h =>
-    rw [emitSl_plain ir plan i h.hands h.takes]
-    exact walk_emitX64Slice ir _ _ _ _ none none _ (.refl _ _) (fun _ h => by cases h)
+  | guarded sl gs h => exact walk_emitSl ir plan i w sl
 
 /-- The last operation of a walk. -/
 theorem last_of {a b : Nat} (h : Strides ir a b) (hlt : a < b) : ∃ q, Strides ir a q ∧ q < b ∧ b = q + (ir.getSlot q).slotStride := by
@@ -240,11 +266,12 @@ theorem Chain.append (h : Chain ir plan i fast Q s pc cu e pcE cuE) :
   | slot hE hq hlt _ ih => exact fun h => .slot hE hq hlt (ih h)
   | item hE hi _ ih => exact fun h => .item hE hi (ih h)
 
-theorem Chain.walk (h : Chain ir plan i fast Q s pc cu e pcE cuE) : Walk (fixedIds ir (drvInp plan)) s e := by
+theorem Chain.walk (h : Chain ir plan i fast Q s pc cu e pcE cuE) (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) :
+    Walk (fixedIds ir (drvInp plan)) s e := by
   induction h with
   | nil => exact Walk.refl _ _
-  | slot _ _ _ _ ih => exact (inferInstance : Walk _ _ (slotOut _ _ _ _ _ _ _ _)).trans ih
-  | item _ hi _ ih => exact hi.from.trans ih
+  | slot _ _ _ _ ih => exact (inferInstance : Walk _ _ (slotOut _ _ _ _ _ _ _ _)).trans (ih inferInstance)
+  | item _ hi _ ih => exact (hi.from w).trans (ih (w.trans (hi.from w)))
 
 theorem Chain.cu_le (h : Chain ir plan i fast Q s pc cu e pcE cuE) : cu ≤ cuE := by
   induction h with
@@ -277,7 +304,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {fast : Bool}
 
 /-- What a slice has to be for its emission to be a chain. `G` is the class of ordinary slots. -/
 inductive SliceOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (fast : Bool) (Q : Nat → IrOpView → Prop) (sl : MachSlice) : Prop
-  | plain (hh : handsNone ir plan i) (ht : takesNone ir plan i) (hk : slKind ir plan i sl = .plain)
+  | plain (hk : slKind ir plan i sl = .plain)
       (hq : ∀ q, Strides ir sl.startPc.toNat q → q < sl.endPc.toNat → Q q (ir.getSlot q))
   | lone (g : WindowGuardPlan) (h : LoneOk ir plan i sl g)
       (hq : ∀ q, Strides ir (sl.startPc.toNat + 1) q → q < sl.endPc.toNat → Q q (ir.getSlot q))
@@ -328,8 +355,8 @@ theorem slice_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     Chain ir plan i fast Q s sl.startPc.toNat sl.cuConsumedBefore.toNat (emitSl ir plan i s sl) sl.endPc.toNat
       (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat) := by
   cases h with
-  | plain hh ht hk hq =>
-    rw [emitSl_plain ir plan i hh ht, hk]
+  | plain hk hq =>
+    rw [emitSl_eq ir plan i, hk]
     exact body_chain (Nat.le_trans hE hn) hE (hG _) hmeta hs hq (Nat.lt_succ_self _) s
   | guarded gs h => exact .item hE (.guarded s sl gs h) (.nil _ _ _)
   | lone g h hq =>
@@ -338,7 +365,7 @@ theorem slice_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     have e1 : opCuMax (ir.getSlot sl.startPc.toNat) = 1 := m3
     have es : emitSl ir plan i s sl = goE ir (loneEnv ir plan i sl.endPc.toNat) sl.startPc.toNat sl.cuConsumedBefore.toNat
         (sl.endPc.toNat - sl.startPc.toNat + 1) (loneIn ir plan i s sl g).toEmitTasks (loneIn ir plan i s sl g).cb := by
-      rw [emitSl_plain ir plan i h.hands h.takes, h.kind]
+      rw [emitSl_eq ir plan i, h.kind, h.body, h.route]
       have hf := h.fits
       have hform := h.form
       unfold emitX64Slice
@@ -380,10 +407,12 @@ theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
       (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none)
     (hs : ((drvInp plan).block i).slices.isEmpty = false) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
     (h : SlicesOk ir plan i fast Q ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0) :
-    ∃ e, Chain ir plan i fast Q (blockDebit ir plan i ooc) ((drvInp plan).block i).startPc.toNat 0 e
+    Chain ir plan i fast Q (blockDebit ir plan i ooc) ((drvInp plan).block i).startPc.toNat 0
+        (((drvInp plan).block i).slices.toList.foldl (emitSl ir plan i) (blockDebit ir plan i ooc))
         ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat ∧
-      (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e := by
-  refine ⟨_, slices_chain hn hG hmeta h _, ?_⟩
+      (hot ir (drvInp plan) (i + 1)).1 =
+        blockTail ir plan i (((drvInp plan).block i).slices.toList.foldl (emitSl ir plan i) (blockDebit ir plan i ooc)) := by
+  refine ⟨slices_chain hn hG hmeta h _, ?_⟩
   have hb : emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i)
       ((drvInp plan).block i) (some ooc) (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2
       (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan)) =
@@ -397,7 +426,7 @@ theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
 
 end Layout
 
-#trjitt_verify_axioms WinItem.walk
+#trjitt_verify_axioms WinItem.from
 #trjitt_verify_axioms WinItem.span
 #trjitt_verify_axioms Chain.walk
 #trjitt_verify_axioms Chain.done

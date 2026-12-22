@@ -81,9 +81,9 @@ theorem door_of_label (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
   · unfold doorAt; rw [door_eq hc, markTargetHere_cb, ← er, ← eimg]; exact q3
   · rw [W.xmm]; rfl
 
-/-- **From the block in front.** `hh`: a block that clears vector registers hands no window check on. -/
+/-- **From the block in front.** -/
 theorem door_of_front (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hi : i < (drvInp plan).headers.size)
-    (hh : clearAt ir (drvInp plan) i ≠ 0 → handsNone ir plan i) (A : After ir plan i (doorSt ir (drvInp plan) i))
+    (A : After ir plan i (doorSt ir (drvInp plan) i))
     (H : Stands ver cfg env HL L top n a ir plan st
       (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (est ir (drvInp plan) i).cb.bytes.size) ms.1) :
     ∃ k mt, StepN a.machine k ms mt ∧ Stands ver cfg env HL L top n a ir plan st (doorAt ir plan i) mt.1 ∧
@@ -134,7 +134,7 @@ theorem door_of_front (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
     · have := pending_lt GE ((pending_alloc _ _).mp hp); omega
     · rw [alloc_size] at hp; omega
   rw [eD] at A
-  have LL := label_lands h hs hi (hh hc) (x := x) (id := id) (L := []) (by rw [en]; exact Nat.le_trans hok.base w1.size) (by omega) skX GX
+  have LL := label_lands h hs hi (x := x) (id := id) (L := []) (by rw [en]; exact Nat.le_refl _) (by omega) skX GX
     List.not_mem_nil (.refl _ _) (by rw [markTargetHere_cb]; exact .refl _) free A
   have eimg := (compileX64_code ir plan).symm
   have gL : Grew (labelSt ir (drvInp plan) i).cb (hot ir (drvInp plan) (i + 1)).1.cb := by

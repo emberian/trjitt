@@ -713,7 +713,7 @@ theorem block_trace (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.
   have hat' : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs (est.cb.markPc blk.startPc.toNat).bytes.size) ms.1 := by
     rw [markPc_bytes]; exact hat
-  obtain ⟨m0, hrun0, hrel0, hat0, hq0⟩ := sim_header_emitted a base blk.blockMaxCu hcost31 hwH wf
+  obtain ⟨m0, hrun0, hrel0, hat0, hq0, -⟩ := sim_header_emitted a base blk.blockMaxCu hcost31 hwH wf
     (hextD.trans ext) hsize hooc hvooc hjooc himg hrel hat'
   rw [ite_eq_right (by omega)] at hat0
   have hn : blk.blockMaxCu.toNat = (blk.blockMaxCu.toNat - len) + len := by omega

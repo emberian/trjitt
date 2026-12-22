@@ -152,24 +152,25 @@ theorem leaves_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : 
         · exact ord
   infer_instance
 
-/-- **The blocks from `i` on rebind only guest pcs**, when block `i` takes no body label from the block in front of it. -/
+/-- **The blocks from `i` on rebind only guest pcs** and the private label block `i` takes from the block in front of it. -/
 theorem leaves_hot {ir : PackedIrProg} {inp : X64Stream.Input} (hs : StartsWf ir inp) {i : Nat} (hi : i ≤ inp.headers.size)
-    (h0 : (hot ir inp i).2 = none) (hS : (sHot ir inp).targetOffs.size < 2 ^ 32) (hk : (hot ir inp i).1.targets.skip = 0) :
-    ∀ x, ir.numSlots ≤ x → x < (hot ir inp i).1.targetOffs.size →
+    (hS : (sHot ir inp).targetOffs.size < 2 ^ 32) (hk : (hot ir inp i).1.targets.skip = 0) :
+    ∀ x, ir.numSlots ≤ x → x < (hot ir inp i).1.targetOffs.size → (∀ id, (hot ir inp i).2 = some id → id.toNat ≠ x) →
       (sHot ir inp).targetOffs[x]! = (hot ir inp i).1.targetOffs[x]! := by
   have size : ∀ d, i + d ≤ inp.headers.size → (hot ir inp (i + d)).1.targetOffs.size ≤ (sHot ir inp).targetOffs.size := fun d hd => by
     have := (hotW ir inp (i + d) (inp.headers.size - (i + d))).size
     rw [Nat.add_sub_cancel' hd] at this; exact this
   have key : ∀ d, i + d ≤ inp.headers.size → ∀ x, ir.numSlots ≤ x → x < (hot ir inp i).1.targetOffs.size →
+      (∀ id, (hot ir inp i).2 = some id → id.toNat ≠ x) →
       (hot ir inp (i + d)).1.targetOffs[x]! = (hot ir inp i).1.targetOffs[x]! ∧
       (hot ir inp i).1.targetOffs.size ≤ (hot ir inp (i + d)).1.targetOffs.size ∧ (hot ir inp (i + d)).1.targets.skip = 0 ∧
-      ∀ id, (hot ir inp (i + d)).2 = some id → (hot ir inp i).1.targetOffs.size ≤ id.toNat := by
+      ∀ id, (hot ir inp (i + d)).2 = some id → id.toNat ≠ x := by
     intro d
     induction d with
-    | zero => exact fun _ x _ _ => ⟨rfl, Nat.le_refl _, hk, fun id he => by rw [Nat.add_zero, h0] at he; cases he⟩
+    | zero => exact fun _ x _ _ h0 => ⟨rfl, Nat.le_refl _, hk, h0⟩
     | succ d ih =>
-      intro hd x hx hlt
-      obtain ⟨e1, e2, e3, e4⟩ := ih (by omega) x hx hlt
+      intro hd x hx hlt h0
+      obtain ⟨e1, e2, e3, e4⟩ := ih (by omega) x hx hlt h0
       have hsz := size (d + 1) hd
       have hj : i + d < inp.headers.size := by omega
       have wI : Leaves [] (hot ir inp (i + d)).1 (blockIn ir inp (i + d) (hot ir inp (i + d)).1) := by
@@ -201,10 +202,10 @@ theorem leaves_hot {ir : PackedIrProg} {inp : X64Stream.Input} (hs : StartsWf ir
         have en : (hot ir inp (i + d)).1.allocTarget.2.toNat = (hot ir inp (i + d)).1.targetOffs.size := by
           rw [(allocTarget_facts _).2.2.1, e3, alloc_id (by omega)]
         rw [en]
-        exact e2
+        omega
       · cases he
-  intro x hx hlt
-  have := (key (inp.headers.size - i) (by omega) x hx hlt).1
+  intro x hx hlt h0
+  have := (key (inp.headers.size - i) (by omega) x hx hlt h0).1
   rw [Nat.add_sub_cancel' hi] at this
   exact this
 

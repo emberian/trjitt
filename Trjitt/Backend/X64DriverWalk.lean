@@ -1027,6 +1027,10 @@ instance grew_emitX64Prologue {b₀ : CodeBuf} (b : CodeBuf) (e r : UInt32) (f :
     [Grew b₀ b] : Grew b₀ (emitX64Prologue b e r f bias) := by
   unfold emitX64Prologue; dsimp only; infer_instance
 
+instance grew_emitX64Entry {b₀ : CodeBuf} (ir : PackedIrProg) (t : FixedTargets) (e : UInt32) (f : Bool)
+    (b : CodeBuf) [Grew b₀ b] : Grew b₀ (emitX64Entry ir t e f b) := by
+  unfold emitX64Entry emitX64EmptyEntry; dsimp only; split <;> infer_instance
+
 instance grew_emitX64EpilogueCommon {b₀ : CodeBuf} (b : CodeBuf) [Grew b₀ b] :
     Grew b₀ (emitX64EpilogueCommon b) := by
   unfold emitX64EpilogueCommon; dsimp only; infer_instance
@@ -1113,6 +1117,7 @@ instance grew_emitX64ColdMidEntry {b₀ : CodeBuf} (b : CodeBuf) (t : UInt32) [G
 #trjitt_verify_axioms grew_emitX64SlowStoreReg
 #trjitt_verify_axioms grew_emitX64SlowStoreImm
 #trjitt_verify_axioms grew_emitX64Prologue
+#trjitt_verify_axioms grew_emitX64Entry
 #trjitt_verify_axioms grew_emitX64EpilogueCommon
 #trjitt_verify_axioms grew_emitX64FaultShared
 #trjitt_verify_axioms grew_emitX64OocPureShared

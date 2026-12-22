@@ -226,8 +226,8 @@ theorem ofInsn_meta (i : Insn) : (IrOpView.ofInsn i).slotStride = (IrOpView.ofIn
 
 /-- **Every unoptimized program is covered**, blocks the guest cannot pay for included. -/
 theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir (buildMachPlan ir cfg))
-    (P : Plain ir) (entry : (ir.getSlot ir.entryPc == .empty) = false) (fits : DriverFits ir (buildMachPlan ir cfg)) (safe : Trjitt.Ir.FrameSafe ir)
-    (mid : CallxLive ir (buildMachPlan ir cfg) → MidOk ir (buildMachPlan ir cfg)) (fast : Bool) :
+    (P : Plain ir) (entry : (ir.getSlot ir.entryPc == .empty) = false) (fits : DriverFits ir (buildMachPlan ir cfg)) {fast : Bool}
+    (safe : fast = true → Trjitt.Ir.FrameSafe ir) (mid : CallxLive ir (buildMachPlan ir cfg) → MidOk ir (buildMachPlan ir cfg)) :
     X64ProgramSim.Covered ir (buildMachPlan ir cfg) fast ∧
       ∀ i, i < (buildMachPlan ir cfg).blocks.size → ColdOk ir (buildMachPlan ir cfg) i := by
   have F := wf.heads entry
@@ -260,8 +260,12 @@ theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf
       cases x with
       | alu64Imm op d imm =>
         have hw : (wregOk d || (d == 10 && op == .add && ir.version.manualStackFrameBump)) = true := hw
-        rw [safe.fixed, Bool.and_false, Bool.or_false] at hw
-        exact hw
+        show (wregOk d || (!fast && (op == .add && d == 10))) = true
+        cases hf : fast with
+        | true => rw [(safe hf).fixed, Bool.and_false, Bool.or_false] at hw; rw [hw]; rfl
+        | false =>
+          simp only [Bool.or_eq_true, Bool.and_eq_true, Bool.not_false, Bool.true_and] at hw ⊢
+          exact hw.imp id fun h => ⟨h.1.2, h.1.1⟩
       | _ => rfl
     refine ⟨⟨?_, ?_, fun c hc => (by rw [P.certs wf0 cfg] at hc; cases hc), fun q h1 h2 => ?_⟩, .inr (.inl ⟨fun pc h1 h2 => ?_, ?_⟩)⟩
     · have hr : ∀ k, routedAt ir (drvInp (buildMachPlan ir cfg)) k = false := fun k => by
@@ -293,7 +297,7 @@ theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf
         obtain ⟨x, e⟩ := insn q h1 h2
         obtain ⟨-, m2, m3, m4, -⟩ := ofInsn_meta x
         rw [e]; exact ⟨m3, m4, m2⟩
-  exact ⟨⟨wf, canon, entry, fits, by unfold clearAt; rw [P.hint wf0 cfg], fun _ => safe, fun i hi => (key i hi).1, mid⟩, fun i hi => (key i hi).2⟩
+  exact ⟨⟨wf, canon, entry, fits, by unfold clearAt; rw [P.hint wf0 cfg], safe, fun i hi => (key i hi).1, mid⟩, fun i hi => (key i hi).2⟩
 
 #trjitt_verify_axioms xmm_plain
 #trjitt_verify_axioms covered_of_plain

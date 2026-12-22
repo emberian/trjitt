@@ -199,7 +199,7 @@ theorem broke_all (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
       have hst := pure_strides hpure
       have hle := hB.le
       refine broke_pure X hi hpure ?_ (inner_of_pure hpure (fun pc h1 h2 => ?_) (fun pc aop h1 h2 h => ?_))
-        (fun hf pc h1 h2 w dst off he => ?_) (fun hf => X.cov.fixed (.inl hf))
+        (fun hf pc h1 h2 w dst off he => ?_) (fun hf => X.cov.fixed hf)
       · have hn := X.cov.wf.numSlots_lt
         have hwf := X.cov.wf.toPackedIrWf
         obtain ⟨cfgS, -, rfl⟩ := X.plan_eq

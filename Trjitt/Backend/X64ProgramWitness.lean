@@ -37,10 +37,16 @@ open Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64CoverCheck
 
 /-! ## Any checked program -/
 
-/-- The stack `canonicalStackGuestMem` gives a program: 64 frames of 4 KiB, with frames laid out one after the other
-    or not at all. -/
+/-- The stack `canonicalStackGuestMem` gives a program: 64 frames of 4 KiB, laid out one after the other unless the
+    program moves the frame pointer itself. -/
 abbrev StackFacts (ir : PackedIrProg) : Prop :=
-  ir.cfg.maxCallDepth = 64 ∧ ir.cfg.stackFrameSize = 4096 ∧ callFrameBump ir.version ir.cfg = 4096 ∧ maxFrameIdx ir.cfg = 63
+  ir.cfg.maxCallDepth = 64 ∧ ir.cfg.stackFrameSize = 4096 ∧ (callFrameBump ir.version ir.cfg).toNat ≤ 4096 ∧ maxFrameIdx ir.cfg = 63
+
+/-- The default configuration has them, in every version. -/
+theorem stackFacts_forVersion {ir : PackedIrProg} {ver : Version} (e1 : ir.cfg = .forVersion ver) (e2 : ir.version = ver) : StackFacts ir := by
+  unfold StackFacts
+  rw [e1, e2]
+  exact ⟨rfl, rfl, by cases ver <;> decide, rfl⟩
 
 /-- The start states: a zeroed stack of the configured size, `r10` on top of the first frame. -/
 structure Begins (ir : PackedIrProg) (vm : VmState) : Prop where
@@ -74,12 +80,11 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
   have h10 : (vm.getReg 10).toNat = 0x200001000 := by rw [hr10, f3]; decide
   have hsz : vm.mem.stack.data.size = 262144 := by rw [hm, canonicalStackGuestMem_stack_size, f2, f3]
   exact program_whole_run X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) he
-    (by unfold R10InStackBand; rw [h10]; decide)
     (fun _ => ⟨by rw [hm]; rfl, by rw [hsz]; decide, by
       have eb : FrameGuest.stackBase.toNat = 0x200000000 := by decide
       constructor <;> rw [eb] <;> first
         | (rw [h10, f3]; decide)
-        | (rw [h10, f4, f5, hsz]; decide)
+        | (rw [h10, f5, hsz]; omega)
         | (rw [hsz]; decide)⟩) rfl hA hrun
 
 /-- A lifted program keeps its frame accesses in the frame, unless its version moves the frame pointer by hand. -/
@@ -118,11 +123,7 @@ theorem lifted_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : Veri
   have F : StackFacts (liftVerifiedProgramWithRaw prog text) := by
     have e1 : (liftVerifiedProgramWithRaw prog text).cfg = .forVersion ver := h2
     have e2 : (liftVerifiedProgramWithRaw prog text).version = ver := h1
-    unfold StackFacts
-    rw [e1, e2]
-    refine ⟨rfl, rfl, ?_, rfl⟩
-    unfold callFrameBump
-    rw [hv]; rfl
+    exact stackFacts_forVersion e1 e2
   exact checked_run (covered_of_check wf canon (.of_code hcode hids) (fun _ => lifted_frameSafe verified wf hv) checked) (by omega) F arch hsys hwf
     fuel S pos hrun
 
@@ -156,12 +157,7 @@ theorem pass_covered (opt : VerifiedPackedPass packedSemantics.runFuel) {ver : V
   obtain ⟨h1, h2, -⟩ := verifyProgramWithConfig_raw_operandOk verified
   have e1 : (opt.run (liftVerifiedProgramWithRaw prog text)).cfg = .forVersion ver := hcfg.trans h2
   have e2 : (opt.run (liftVerifiedProgramWithRaw prog text)).version = ver := hver.trans h1
-  refine ⟨covered_of_check wf canon (.of_code hcode hids) (fun _ => safe) checked, ?_⟩
-  unfold StackFacts
-  rw [e1, e2]
-  refine ⟨rfl, rfl, ?_, rfl⟩
-  unfold callFrameBump
-  rw [hv]; rfl
+  refine ⟨covered_of_check wf canon (.of_code hcode hids) (fun _ => safe) checked, stackFacts_forVersion e1 e2⟩
 
 /-- **A verified program through an optimizer pass.** Once `coverB` accepts the optimized program and its image is small, a C call of
     the image returns what the run of the program as verified returns. The pass has to keep the target contract, the program's
@@ -246,10 +242,7 @@ theorem canon : CanonicalPlanWf packedSemantics ir plan := buildMachPlan_canonic
 theorem checked : coverB ir plan false = true := by decide +kernel
 
 theorem covered : X64ProgramSim.Covered ir plan false ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
-  covered_of_check wf canon fits (fun h => by
-    rcases h with h | h
-    · cases h
-    · rw [shape.2.2.2.2.2.2.1] at h; cases h) checked
+  covered_of_check wf canon fits (fun h => nomatch h) checked
 
 theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
   obtain ⟨_, _, _, _, _, h1, h2, _⟩ := shape

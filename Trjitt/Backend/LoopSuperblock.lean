@@ -39,7 +39,9 @@ def supported (allowMemory : Bool) : IrOpView → Bool
   | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. => allowMemory
   | .nop .. | .endian .. | .lddw .. | .fastFrameLoad .. | .fastFrameStoreReg ..
   | .fastFrameStoreImm .. => true
-  | .alu64Imm a .. | .alu32Imm a .. | .alu64Reg a .. | .alu32Reg a .. => safeAlu a
+  -- A loop that moves the frame pointer keeps the scalar code.
+  | .alu64Imm a dst _ => safeAlu a && dst != 10
+  | .alu32Imm a .. | .alu64Reg a .. | .alu32Reg a .. => safeAlu a
   | _ => false
 
 def dest? (pc : Nat) : IrOpView → Option Nat

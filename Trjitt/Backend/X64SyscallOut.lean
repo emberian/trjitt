@@ -123,11 +123,11 @@ theorem sysResume_run {q K bias kR : Nat} {s0 : State} {refresh epi : UInt32} {v
     ExecReach prof s0 (fun s => if ec = 0#32 then
       CS a q (q + 24) true s0 kR
         { rax := ec.setWidth 64, rcx := spv, rdx := a.ctx, rbx := v 0, rsp := a.stackBase.add (q + 24),
-          rbp := (r10v.setWidth 32).setWidth 64 + spv - BitVec.ofNat 64 bias, rsi := v 2, rdi := v 1,
+          rbp := 0xFFFFFFFE00000000#64 + r10v + spv - BitVec.ofNat 64 bias, rsi := v 2, rdi := v 1,
           r8 := v 3, r9 := v 4, r10 := v 5, r11 := v 6, r12 := v 7, r13 := v 8, r14 := v 9, r15 := cu } [] s
       else CS a q (q + 24) true s0 (off epi)
         { rax := ec.setWidth 64, rcx := pcv, rdx := a.ctx, rbx := v 0, rsp := a.stackBase.add (q + 24),
-          rbp := (r10v.setWidth 32).setWidth 64 + spv - BitVec.ofNat 64 bias, rsi := v 2, rdi := v 1,
+          rbp := 0xFFFFFFFE00000000#64 + r10v + spv - BitVec.ofNat 64 bias, rsi := v 2, rdi := v 1,
           r8 := v 3, r9 := v 4, r10 := v 5, r11 := v 6, r12 := v 7, r13 := v 8, r14 := v 9, r15 := cu } [] s) := by
   have hbnd := htr.bound
   have hre := htr.resume
@@ -141,7 +141,7 @@ theorem sysResume_run {q K bias kR : Nat} {s0 : State} {refresh epi : UInt32} {v
   subst hrdi hsp
   unfold resumeFacts at h0
   simp only [trResume, ItemsAt] at hre
-  obtain ⟨f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, -⟩ := hre
+  obtain ⟨f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f14', f15, f16, f17, f18, -⟩ := hre
   krun h0.mov64rr z rdx rdi f1 => s1 h1
   krun h1.load z rbx rdx 0 (.ctx 0) (v 0) (by kmem) (ea_ctxt rfl (by decide +kernel)) f2 => s2 h2
   krun h2.load z rdi rdx 8 (.ctx 8) (v 1) (by kmem) (ea_ctxt rfl (by decide +kernel)) f3 => s3 h3
@@ -155,7 +155,8 @@ theorem sysResume_run {q K bias kR : Nat} {s0 : State} {refresh epi : UInt32} {v
   krun h10.load z r14 rdx 72 (.ctx 72) (v 9) (by kmem) (ea_ctxt rfl (by decide +kernel)) f11 => s11 h11
   krun h11.load z r15 rdx 0x58 (.ctx 0x58) cu (by kmem) (ea_ctxt rfl (by decide +kernel)) f12 => s12 h12
   krun h12.load z rax rsp 48 (.stk (q + 56)) r10v (by kmem) (eas 48) f13 => s13 h13
-  krun h13.mov32rr z rbp rax f14 => s14 h14
+  krun h13.movabs z rbp _ f14 => s14' h14'
+  krun h14'.addrr z rbp rax f14' => s14 h14
   krun h14.load z rcx rdx 0x78 (.ctx 0x78) spv (by kmem) (ea_ctxt rfl (by decide +kernel)) f15 => s15 h15
   krun pinFrame_step z h15 hbias f16 => s16 h16
   krun h16.loadW z rax rdx 0x60 (.ctx 0x60) ec (by kmem) (ea_ctxt rfl (by decide +kernel)) f17 => s17 h17

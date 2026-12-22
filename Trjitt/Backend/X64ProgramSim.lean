@@ -65,6 +65,8 @@ inductive SlotOk (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (pc : Nat) : IrOpVi
       SlotOk fast F xmm pc (.checkedWindow ws wr base mo span)
   /-- Only programs without unchecked frame accesses move the frame pointer themselves. -/
   | bump (delta : Int32) (hf : fast = false) : SlotOk fast F xmm pc (.frameBump delta)
+  /-- The same as the program wrote it. -/
+  | addFrame (delta : Int32) (hf : fast = false) : SlotOk fast F xmm pc (.alu64Imm .add 10 delta)
   /-- A macro that writes one register for a fixed price. -/
   | fusedOp {op : IrOpView} (h : MacroSlot op) : SlotOk fast F xmm pc op
   /-- A quotient by a constant. -/
@@ -169,13 +171,13 @@ structure Covered (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Prop whe
   fits   : DriverFits ir plan
   /-- Nothing comes in front of the first block, so it clears nothing. -/
   front  : clearAt ir (drvInp plan) 0 = 0
-  /-- Unchecked frame accesses, and the frame pointer a syscall leaves, count on fixed frames. -/
-  fixed  : fast = true ∨ plan.hasSyscalls = true → Trjitt.Ir.FrameSafe ir
+  /-- Unchecked frame accesses count on fixed frames. -/
+  fixed  : fast = true → Trjitt.Ir.FrameSafe ir
   blocks : ∀ i, i < plan.blocks.size → BlockOk ir plan fast i
   /-- What indirect calls ask of the program's text and of the call targets, unless they are all dead code. -/
   mid    : CallxLive ir plan → MidOk ir plan
 
-/-- The guest stack a program with unchecked frame accesses or syscalls is entered with. -/
+/-- The guest stack a program with unchecked frame accesses is entered with. -/
 structure StackOk (ver : Version) (cfg : AgaveConfig) (vm : VmState) : Prop where
   writable : vm.mem.stack.writable = true
   small    : vm.mem.stack.data.size < 2 ^ 32
@@ -225,7 +227,7 @@ theorem Fated.of_doomed {st : PackedIrState} {vm : VmState} (h : Doomed ir sys s
 structure Guest (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (sys : SyscallHandler) (vm0 vmE : VmState)
     (st : PackedIrState) (g : HostSide) : Prop where
   entry : EntryState ir vm0
-  cover : fast = true ∨ plan.hasSyscalls = true → StackOk ir.version ir.cfg vm0
+  cover : fast = true → StackOk ir.version ir.cfg vm0
   reach : PackedReach ir sys { vm := vm0 } st
   side  : g = .of st.vm
   leaf  : plan.hasInternalCalls = false → st.vm.frames = #[]
@@ -298,8 +300,8 @@ inductive At (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan)
     (H : HostCallContract ir.version arch.profile (oracleEnv a) sys) (st : PackedIrState)
     (m : X64Arch.MachineState × HostSide) : Prop
   /-- The C caller has just called the image. -/
-  | start (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hr : R10InStackBand vm)
-      (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
+  | start (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm)
+      (hF : fast = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
       (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1)
   /-- The guest is `n` units short of a state `st'` the host stands for. -/
   | run (a' : X64Abi) (vm0 vmE : VmState) (n : Nat) (st' : PackedIrState) (mv : Moved a a') (hwf : AbiWf a')
@@ -763,7 +765,7 @@ theorem Guest.step {vm0 vmE : VmState} {st st' : PackedIrState} {g : HostSide} {
 /-- Where `r10` stands, when the program counts on it. -/
 theorem Guest.framePos (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {st : PackedIrState} {g : HostSide}
     {off n : Nat} {s : State} (G : Guest ir plan fast sys vm0 vmE st g) (hL : LiveIn arch a ir plan vmE off st n s)
-    (hq : fast = true ∨ plan.hasSyscalls = true) : FramePos ir.cfg.stackFrameSize st :=
+    (hq : fast = true) : FramePos ir.cfg.stackFrameSize st :=
   framePos_of_live (X.cov.fixed hq) X.sysWf G.entry (G.cover hq).writable (G.cover hq).covers G.reach G.stack hL
 
 /-- The stack region is where the placement has it. -/
@@ -773,19 +775,6 @@ theorem stack_of_live {vmE : VmState} {st : PackedIrState} {off n : Nat} {s : St
   obtain ⟨-, -, HL, hI⟩ := hL
   obtain ⟨_, _, _, g4, g5, _⟩ := hI.inv.gmem
   exact ⟨g4, g5⟩
-
-theorem Guest.band (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {st : PackedIrState} {g : HostSide}
-    {off n : Nat} {s : State} (G : Guest ir plan fast sys vm0 vmE st g) (hL : LiveIn arch a ir plan vmE off st n s)
-    (hq : plan.hasSyscalls = true) : R10InStackBand st.vm := by
-  have hF := G.framePos X hL (.inr hq)
-  have hS := G.cover (.inr hq)
-  have h1 := (stack_of_live hL).1.trans G.stack.1
-  have h2 := hF.lo
-  have h3 := hF.hi
-  have h4 := hS.small
-  have e : FrameGuest.stackBase.toNat = 0x200000000 := by decide
-  rw [e] at h2 h3
-  exact ⟨by omega, by omega⟩
 
 /-! ## 5. Arriving at a label -/
 
@@ -852,7 +841,7 @@ theorem behind_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i 
   have hi : i < plan.blocks.size := by have := B.lt; rwa [ofPlan_headers_size] at this
   obtain ⟨eS, eE, eC⟩ := X.start_eq hi
   obtain ⟨mu, k', s1, hT⟩ := tail_front (fast := fast) (F := ir.cfg.stackFrameSize) X.cov.fits X.starts B.lt B.ends B.walk B.tail
-    ⟨hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL (.inl hq)⟩
+    ⟨hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL hq⟩
   rcases hT with C2 | ⟨rfl, ⟨hk, hs⟩, C2⟩
   case inr =>
     have hk' : i + 1 < plan.blocks.size := by rwa [ofPlan_headers_size] at hk
@@ -1081,8 +1070,38 @@ theorem slot_plain (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
       unfold slotOut; rw [hop]; unfold emitX64Op; dsimp only; rw [X64LayoutProofs.withCb_cb]; rfl
     have hext := P.ext_at (w0.trans ws) hw1
     rw [eO] at hext
-    obtain ⟨st', mt, k, g1, g2, g3, -, g4, g5, g6, g7, gM, -⟩ := X64OpSimMem.sim_frameBump (sys := sys)
-      (by rw [hpc]; exact hop) hM hcu (by rw [hpc]; exact hlt) C.cold hrel (P.good_at w0 (ws.trans hw1)).wf
+    obtain ⟨st', mt, k, g1, g2, g3, -, g4, g5, g6, g7, gM, -⟩ := X64OpSimMem.sim_bump (sys := sys)
+      (FrameGuest.guest_frameBump hcu (by rw [hpc]; exact hlt) C.cold (by rw [hpc]; exact hop)) hM hrel (P.good_at w0 (ws.trans hw1)).wf
+      (wf_compiled X.cov.fits) X.img hext C.at_
+    refine .inl ⟨1, st', mt, k, .inl ⟨g1, rfl⟩, X64Arch.stepN_oracle_of_machine arch H m.2 g5, by rw [hop]; trivial,
+      ⟨by rw [g2, hpc]; rfl, g4, ?_, g6, by unfold offAt; rw [eO]; exact g7, ⟨HL, gM⟩, fun hq => by rw [hf] at hq; cases hq⟩, nb⟩
+    rw [g3, Arm64SliceSim.cu_pred_toInt (by omega)]; omega
+  | addFrame delta hf =>
+    have nb : ∀ {P : Prop}, Branchy (ir.getSlot pc) → P := fun hb => by
+      rw [hop] at hb; cases hb with | jcc hj => cases hj
+    have hc : opCuMax (.alu64Imm .add 10 delta) = 1 := rfl
+    rw [hc] at hcost ⊢
+    have hn : ((drvInp plan).block i).blockMaxCu.toNat - cu = (((drvInp plan).block i).blockMaxCu.toNat - (cu + 1)) + 1 := by omega
+    have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
+    have hrel := C.rel
+    rw [hn] at hrel
+    obtain ⟨HL, hM⟩ := C.inv.mem
+    have P := placed_block X.cov.fits X.starts hi'
+    have ws : Walk (fixedIds ir (drvInp plan)) s (slotOut ir (hotPlan (drvInp plan))
+      ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s) := inferInstance
+    have eO : (slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s).cb =
+        X64OpSimMem.emitBump s.cb delta := by
+      have hv : ir.version.manualStackFrameBump = true := by
+        have := X.cov.wf.operands pc hlt
+        rw [hop] at this
+        exact (by simpa [IrOpView.operandOk, wregOk] using this : _ ∧ _).2
+      unfold slotOut; rw [hop]; unfold emitX64Op emitAluAt; dsimp only; rw [X64LayoutProofs.withCb_cb]
+      simp only [Bool.false_eq_true, ↓reduceIte, emitX64Alu64ImmToBuf, emitX64Alu64Imm, hv]
+      rfl
+    have hext := P.ext_at (w0.trans ws) hw1
+    rw [eO] at hext
+    obtain ⟨st', mt, k, g1, g2, g3, -, g4, g5, g6, g7, gM, -⟩ := X64OpSimMem.sim_bump (sys := sys)
+      (FrameGuest.guest_addFrame hcu (by rw [hpc]; exact hlt) C.cold (by rw [hpc]; exact hop)) hM hrel (P.good_at w0 (ws.trans hw1)).wf
       (wf_compiled X.cov.fits) X.img hext C.at_
     refine .inl ⟨1, st', mt, k, .inl ⟨g1, rfl⟩, X64Arch.stepN_oracle_of_machine arch H m.2 g5, by rw [hop]; trivial,
       ⟨by rw [g2, hpc]; rfl, g4, ?_, g6, by unfold offAt; rw [eO]; exact g7, ⟨HL, gM⟩, fun hq => by rw [hf] at hq; cases hq⟩, nb⟩
@@ -1354,7 +1373,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
         | jcc h => cases h)
     | nop c => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
     | window => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
-    | bump => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
+    | bump | addFrame => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
     | fusedOp h => cases h <;> exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
     | fork h => cases h <;> exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
     | udiv => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
@@ -1398,7 +1417,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
       rw [show ((drvInp plan).block i).blockMaxCu.toNat - cu = 1 by omega] at hL1
       subst hpc
       obtain ⟨g1, g2⟩ := syscall_run (H := H) h X.cfg_eq X.cov.wf hsc X.abi X.room X.img l3 hop (X.sysWf.keeps)
-        (G.band X hL hsc) hcu hlt C.cold hT hwb hext (by rw [l1]; exact hBe.inside h X.starts) hL1
+        hcu hlt C.cold hT hwb hext (by rw [l1]; exact hBe.inside h X.starts) hL1
       obtain ⟨k, mt, r1, r2⟩ := g2 m.1.2
       have em : ((m.1.1, m.1.2), HostSide.of st.vm) = m := by rw [← G.side]
       rw [em] at r1
@@ -1485,7 +1504,7 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) 
     (hA : AtMid arch a ir plan vmE st m.1.1) : Moves arch a ir plan fast H vm0 st m := by
   have h := X.cov.fits
   obtain ⟨k, mt, r1, r2⟩ := mid_step_run h hcr X.cfg_eq X.cov.wf (X.cov.mid hcr) X.starts (X.stepper hcr) X.abi X.room X.img (fun _ => X.sysWf.keeps)
-    (fun hsc _ _ hL => G.band X hL hsc) (G.back hcr) hc hA m.1.2
+    (G.back hcr) hc hA m.1.2
   rw [show ((m.1.1, m.1.2), HostSide.of st.vm) = m by rw [← G.side]] at r1
   have hne := mid_rsp X.abi hA
   -- where the host stands for a guest that went on, in the placement it went on in
@@ -1561,7 +1580,7 @@ theorem spin_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
   obtain ⟨S, t, j, ⟨hj, hd⟩, B⟩ := X.spin hi hloop
   obtain ⟨n, k, st', mt, p, r, q⟩ := loop_run (H := H) (m := m) h X.starts hi' hj X.image (X.ctx vmE (X.debit_lt hi)) B
-    ⟨hpc.trans (congrArg UInt32.toNat eS), hcold, hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL (.inl hq)⟩
+    ⟨hpc.trans (congrArg UInt32.toNat eS), hcold, hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL hq⟩
   have G' := G.path p
   rcases q with ⟨h0, C⟩ | ⟨h0, C⟩ | ⟨h1, hu, C⟩ | hh
   · obtain ⟨c, hg⟩ := p.goes h0
@@ -1609,11 +1628,11 @@ theorem block_moves (X : Setting arch a ir plan fast H)
   have wt : Walk (fixedIds ir (drvInp plan)) e
       (hot ir (drvInp plan) (i + 1)).1 := by rw [htail]; unfold blockTail; infer_instance
   obtain ⟨m0, r0, I0, hc, C0⟩ := debit_run (fast := fast) (F := ir.cfg.stackFrameSize) h X.starts hi' hj hb ((hsl.walk inferInstance).trans wt)
-    (hpc.trans (congrArg UInt32.toNat eS)) hcold ⟨hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL (.inl hq)⟩
+    (hpc.trans (congrArg UInt32.toNat eS)) hcold ⟨hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL hq⟩
   rcases C0 with ⟨hu, h1, h2⟩ | C0
   · rw [← eC] at hu h1
     exact hbroke i hi vm0 vmE st m (m0, m.2) 2 (by decide) (X64Arch.stepN_oracle_of_machine arch H m.2 r0) G
-      ⟨hi, hpc, hcold, G.valid, G.cacheless, fun hq => G.framePos X hL (.inl hq), j, hj, hd, h1, h2, I0.mem⟩ hu
+      ⟨hi, hpc, hcold, G.valid, G.cacheless, fun hq => G.framePos X hL hq, j, hj, hd, h1, h2, I0.mem⟩ hu
   · exact Moves.trans (m1 := (m0, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 r0)
       (slot_moves X (hride i hi) hi inferInstance hsl hse htail (.refl _) hb G C0 (hK.calm hc))
 
@@ -1623,7 +1642,7 @@ theorem block_moves (X : Setting arch a ir plan fast H)
 theorem start_moves (X : Setting arch a ir plan fast H)
     (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i)
     (hride : ∀ i, i < plan.blocks.size → Rides arch a ir plan fast H i) {vm : VmState} (he : EntryState ir vm)
-    (hr : R10InStackBand vm) (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir.version ir.cfg vm)
+    (hF : fast = true → StackOk ir.version ir.cfg vm)
     {m : X64Arch.MachineState × HostSide} (hg : m.2 = .of vm)
     (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1) :
     Moves arch a ir plan fast H vm { vm := vm } m := by
@@ -1641,7 +1660,7 @@ theorem start_moves (X : Setting arch a ir plan fast H)
     rw [eA, (X.start_eq hi).1]
     exact (compiled_block h X.starts (by rw [ofPlan_headers_size]; exact hi)).inside
   obtain ⟨k, t, run, hL⟩ := of_execReach arch (compiled_entry_live (ret := RetAt ir plan a.codeBase)
-    (thunk := ThunkAt ir plan a.codeBase) h X.cfg_eq C (fun _ => hin) he.regsWf he.frames hr) m.1.2
+    (thunk := ThunkAt ir plan a.codeBase) h X.cov.entry X.cfg_eq C (fun _ => hin) he.regsWf he.frames) m.1.2
   have G : Guest ir plan fast sys vm vm { vm := vm } m.2 := ⟨he, hF, .refl, hg, fun _ => he.frames, ⟨rfl, rfl⟩,
     fun _ f hf => (by rw [show ({ vm := vm } : PackedIrState).vm.frames = #[] from he.frames] at hf; exact absurd hf (Array.not_mem_empty f)),
     fun f hf => (by rw [show ({ vm := vm } : PackedIrState).vm.frames = #[] from he.frames] at hf; exact absurd hf (Array.not_mem_empty f))⟩
@@ -1707,7 +1726,7 @@ theorem moves_match (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a 
       | now h => exact .inr ⟨_, _, k, t, h, hk, run, ho⟩
       | later h h' => exact .inl ⟨_, _, 0, m, h, .zero _, .ends ⟨code, vm, h', k, t, hk, run, ho⟩⟩
   cases h with
-  | start vm hst he hr hF hg C => subst hst; exact key (start_moves X hbroke.1 hride.1 he hr hF hg C)
+  | start vm hst he hF hg C => subst hst; exact key (start_moves X hbroke.1 hride.1 he hF hg C)
   | ends h => exact key (vm0 := st.vm) (.inr h)
   | run a' vm0 vmE n st' mv hwf p G h =>
     cases p with
@@ -1752,13 +1771,13 @@ def programSim (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir pl
     of the guest's run, unless the guest's own fuel ran out first. -/
 theorem program_whole_run (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir plan fast H)
     (hride : RidesAll arch a ir plan fast H) (fuel : Nat)
-    {vm vmF : VmState} {code : ExitCode} {m : X64Arch.MachineState × HostSide} (he : EntryState ir vm) (hr : R10InStackBand vm)
-    (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
+    {vm vmF : VmState} {code : ExitCode} {m : X64Arch.MachineState × HostSide} (he : EntryState ir vm)
+    (hF : fast = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
     (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧
       Observed a code vmF m'.1.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
-  packedSegmentSim_whole_run (programSim X hbroke hride) fuel vm m (At.start vm rfl he hr hF hg C) hrun
+  packedSegmentSim_whole_run (programSim X hbroke hride) fuel vm m (At.start vm rfl he hF hg C) hrun
 
 /-! ## 9. Blocks the guest cannot pay for -/
 

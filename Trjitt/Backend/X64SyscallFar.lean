@@ -196,7 +196,6 @@ theorem between_of_farSide {q kS kR refund : Nat} {s0 t s : State} {HL' : HostLa
     {vm' : VmState} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hP : q + 24 + 264 ≤ a.stackDepth)
-    (hband : R10InStackBand st.vm)
     (hfar : FarSide arch a img ver HL' vm' q t s)
     (hkeep : ∀ x : Addr, a.stackBase.toNat + (q + 24) ≤ x.toNat →
       x.toNat < a.stackBase.toNat + (a.stackDepth + 8) → ¬ tblW a x →
@@ -206,7 +205,7 @@ theorem between_of_farSide {q kS kR refund : Nat} {s0 t s : State} {HL' : HostLa
     (hrip : s.cpu.rip = a.codeBase.add kR)
     (hregs : ∀ i : Fin 10, s.cpu.gpr.get (hostReg i) = (vm'.getReg i.val.toUInt8).toBitVec)
     (hcu : s.cpu.gpr.get x64Cu = vm'.cu.toBitVec)
-    (hrbp : s.cpu.gpr.get x64FrameTop = ((st.vm.getReg 10).toBitVec.setWidth 32).setWidth 64 +
+    (hrbp : s.cpu.gpr.get x64FrameTop = 0xFFFFFFFE00000000#64 + (st.vm.getReg 10).toBitVec +
       HL'.flatPtr .stack - BitVec.ofNat 64 bias)
     (hrsp : s.cpu.gpr.get rsp = a.stackBase.add (q + 24))
     (hdf : t.cpu.rflags.df = false)
@@ -247,7 +246,7 @@ theorem between_of_farSide {q kS kR refund : Nat} {s0 t s : State} {HL' : HostLa
     refine ⟨?_, ?_, p1, p2, p3, hfar.env.ac, hfar.env.shstk, hfar.env.noAlias⟩
     · rw [hrbp]
       unfold x64HostFrameTop
-      rw [zext32_of_stackBand _ hband.1 hband.2]
+      rw [stackOff_eq]
       exact congrArg (· - BitVec.ofNat 64 bias) (BitVec.add_comm _ _)
     · rw [hrsp]
       have hf := hi.frames

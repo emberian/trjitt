@@ -173,14 +173,14 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
       have q1 : LiveIn arch a ir plan vmE (offAt ir plan (edgePart ir plan i s sl g0 g1)) t1
           (((drvInp plan).block i).blockMaxCu.toNat - (sl.cuConsumedBefore.toNat + cost)) mt'.1.1 := by
         rw [hn, ← GP.rejoin]; exact q1
-      refine ⟨c, t1, _, mt', go, run2, by rw [eg]; exact G', ⟨p1, p2, ?_, q1.1, q1.2.1, q1.2.2, fun hq => G'.framePos X q1 (.inl hq)⟩, ?_⟩
+      refine ⟨c, t1, _, mt', go, run2, by rw [eg]; exact G', ⟨p1, p2, ?_, q1.1, q1.2.1, q1.2.2, fun hq => G'.framePos X q1 hq⟩, ?_⟩
       · rw [hn]; exact pf
       · obtain ⟨r1, r2, HL', hI'⟩ := q1
         refine ⟨HL', hI', fun c hc => ?_⟩
         rw [p1] at hc
         obtain ⟨c1, c2⟩ := h.mend c hc
         refine mended_holds qv c1 c2 fun f hf => ?_
-        obtain ⟨o, ho, -, -⟩ := frame_access (a := arch) (ms := mt'.1) hI' (G'.framePos X ⟨r1, r2, HL', hI'⟩ (.inl (hfast f hf)))
+        obtain ⟨o, ho, -, -⟩ := frame_access (a := arch) (ms := mt'.1) hI' (G'.framePos X ⟨r1, r2, HL', hI'⟩ (hfast f hf))
           (x64FrameBias_bound _ _) (h.repair f hf).2.2
         exact ⟨_, FrameGuest.load_stack (cfg := ir.cfg) X.cov.wf.noGaps ho⟩
     · exact .inr (.inr (ends_of_run X hf al hL0 run2 hh))
@@ -396,7 +396,7 @@ theorem ride_mirror (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
   have G' := G.step hcu hlt C.cold (guarded_local hop) T
   have L' : LiveIn arch a ir plan vmE (offAt ir plan (mirrorOut (drvXmm ir (drvInp plan)) st.vm.pc (ir.getSlot st.vm.pc) s)) st' _ mt.1 := ⟨t6, t7, HL, t8⟩
   refine .inl ⟨1, st', k, (mt, m.2), T.goes, X64Arch.stepN_oracle_of_machine arch H m.2 t2, G', ⟨t3, t4, by rw [t5]; omega, t6, t7, ⟨HL, t8⟩,
-    fun hq => G'.framePos X L' (.inl hq)⟩, HL, t8, fun c hc => ?_⟩
+    fun hq => G'.framePos X L' hq⟩, HL, t8, fun c hc => ?_⟩
   rw [show st'.vm.pc = st.vm.pc + 1 from t3] at hc
   rcases hp c hc with ⟨p1, p2, p3⟩ | p
   · refine (hA c p1).step p2 (t11 _ fun d hd e => p3 d hd ?_) hl

@@ -485,6 +485,13 @@ theorem CS.mov32ri (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (d
       (g.set dst (imm.toBitVec.setWidth 64)) F) :=
   h.reg fun _ _ _ _ is => (KX.mov32ri is dst imm _ (h.code z hc) rfl).mono fun _ h' => ⟨_, _, _, h'⟩
 
+theorem CS.movabs (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (dst : X64Reg)
+    (imm : UInt64)
+    (hc : CodeBuf.SliceAt img k ((Trjitt.Emit.X64Encoder.mov64ri dst imm).map byteToU8)) :
+    ExecSteps prof 1 s (CS a lo hi c s0 (k + (Trjitt.Emit.X64Encoder.mov64ri dst imm).length)
+      (g.set dst imm.toBitVec) F) :=
+  h.reg fun _ _ _ _ is => (KX.mov64ri is dst imm _ (h.code z hc) rfl).mono fun _ h' => ⟨_, _, _, h'⟩
+
 theorem CS.mov64rr (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (dst src : X64Reg)
     (hc : CodeBuf.SliceAt img k ((Trjitt.Emit.X64Encoder.mov64rr dst src).map byteToU8)) :
     ExecSteps prof 1 s (CS a lo hi c s0 (k + (Trjitt.Emit.X64Encoder.mov64rr dst src).length)

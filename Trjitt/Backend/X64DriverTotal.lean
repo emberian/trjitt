@@ -476,12 +476,10 @@ theorem inside_first (h : DriverFits ir plan) {b b₁ : CodeBuf} (hw : CodeBufFi
 
 theorem hotStart_pos (ir : PackedIrProg) (inp : X64Stream.Input) :
     0 < (hotStart ir inp).cb.bytes.size := by
-  have hg : ∀ b : CodeBuf, Grew (emitPush64 b rbx) (emitX64Prologue b
+  have hg : ∀ b : CodeBuf, Grew (emitPush64 b rbx) (emitX64Entry ir (drvTargets ir inp)
       (resolveJumpTarget (drvTargets ir inp) inp.info.entryPc.toNat)
-      (drvTargets ir inp).refreshWinTables
-      (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc else false)
-      (drvTargets ir inp).frameBias) := by
-    intro b; unfold emitX64Prologue; dsimp only; infer_instance
+      (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc else false) b) := by
+    intro b; unfold emitX64Entry emitX64EmptyEntry emitX64Prologue; dsimp only; split <;> infer_instance
   refine Nat.lt_of_lt_of_le ?_ (hg _).le
   change 0 < (ByteArray.push _ _).size
   rw [ByteArray.size_push]; omega

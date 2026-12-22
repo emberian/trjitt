@@ -1,11 +1,11 @@
-import Trjitt.Backend.X64LiftedRun
+import Trjitt.Backend.X64TxRun
 
 /-!
 # What the C caller of a compiled x86-64 image can rely on
 
 The fields of `TargetAdequacyBundle`, for one covered program: a host exists, the C caller can enter on every start state, the simulation
 accepts that entry, every state of the simulation has the image loaded, and every halt shows the caller the guest's result
-(`AdequateFor`, `adequateFor`). `lifted_adequate` is the instance for every verified program that `fitsB` accepts.
+(`AdequateFor`, `adequateFor`).
 
 A `Site` is a machine and a placement, because `VerifiedTarget` reads the exit code and the meter through its `Arch`. The host knows the
 configuration, so the caller's entry says that the guest stack covers the configured frames (`Entered.stack`).
@@ -20,8 +20,6 @@ open Trjitt.Backend.X64HostOracle (HostCallContract HostSide registerHost regist
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64EntryLive Trjitt.Backend.X64MemBetween
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64WholeSim Trjitt.Backend.X64ColdBroke
-open Trjitt.Backend.X64PlannerCover
-open Trjitt.Backend.X64Adequacy (R10InStackBand r10InStackBand_of_entry)
 open Trjitt.Backend.X64ProgramSim (ridesAll)
 
 /-! ## 1. Machines, placements and hosts -/
@@ -86,7 +84,6 @@ theorem codeFits_of_small (s : Site) (art : CompiledArtifact) (h : art.code.size
 structure Entered {s : Site} {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {sys : SyscallHandler} (_ : Host s art ver cfg sys) (vm : VmState) (m : HostedState) : Prop where
   call : AbiCall s.arch.profile s.abi art.code ver cfg vm m.1.1
   side : m.2 = .of vm
-  r10  : R10InStackBand vm
   /-- The guest stack covers the configured frames, from the frame `r10` points to. -/
   stack : StackOk ver cfg vm
 
@@ -131,7 +128,7 @@ theorem linked_match (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a
         | now h => exact .inr ⟨_, _, k, t, h, hk, run, ho⟩
         | later h h' => exact .inl ⟨_, _, 0, m, h, .zero _, .ends ⟨code, vm, h', k, t, hk, run, ho⟩, hl⟩
   cases h with
-  | start vm hst he hr hF hg C => subst hst; exact key (start_moves X hbroke.1 hride.1 he hr hF hg C)
+  | start vm hst he hF hg C => subst hst; exact key (start_moves X hbroke.1 hride.1 he hF hg C)
   | ends h => exact key (vm0 := st.vm) (.inr h)
   | run a' vm0 vmE n st' mv hwf p G h =>
     cases p with
@@ -227,7 +224,7 @@ theorem host_entered {s : Site} (hs : SiteWf s) {art : CompiledArtifact} (hsz : 
   have hc := hs.code
   have hst := stackOk_canonical hG hD hF hS hm hr
   refine ⟨⟨registerHost ver s.arch.profile (oracleEnv s.abi) hsys, registerHost_serves _ _ _ hsys, hs.wf, hs.room _ hL, by omega⟩,
-    ((abiEntry s.abi art.code 0 vm, 0), .of vm), ⟨?_, rfl, r10InStackBand_of_entry vm _ (by omega) hr, hst⟩⟩
+    ((abiEntry s.abi art.code 0 vm, 0), .of vm), ⟨?_, rfl, hst⟩⟩
   clear hst
   generalize cfg.maxCallDepth * cfg.stackFrameSize = S at hm hS
   have hst : vm.mem.stack.data.size = S := by rw [hm]; exact canonicalStackGuestMem_stack_size ver S
@@ -250,23 +247,14 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
   { sim := fun s _ host hsys => linkedSim (set s host hsys) (brokes (set s host hsys) C.2) (ridesAll (set s host hsys) (brokes (set s host hsys) C.2))
     nonvacuous := fun _ _ _ hs hsys hm hr hS hsz =>
       host_entered hs hsz hsys hm hr C.1.wf.noGaps C.1.wf.callDepth_pos C.1.wf.callDepth_lt C.1.wf.frameSize_lt hS
-    accepts := fun _ _ _ _ _ _ he e => ⟨.start _ rfl he e.r10 (fun _ => e.stack) e.side e.call, e.loaded⟩
+    accepts := fun _ _ _ _ _ _ he e => ⟨.start _ rfl he (fun _ => e.stack) e.side e.call, e.loaded⟩
     loads := fun _ _ _ _ _ _ h => h.2
     observes := fun _ _ _ _ _ _ _ h => ⟨h.clean, h.exit, h.abort, h.cu, h.haltPc, h.r0⟩ }
-
-/-- **Every verified program without the optimizer is adequate.** -/
-def lifted_adequate {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
-    (hv : ver.manualStackFrameBump = false) (hfits : fitsB (liftVerifiedProgramWithRaw prog text) = true) {s : Site}
-    (hcode : codeFits s (compileX64 (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)))) :
-    AdequateFor (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) :=
-  adequateFor (lifted_covered verified hsz hv hfits hcode)
 
 #trjitt_verify_axioms siteWf_inhabited
 #trjitt_verify_axioms linked_match
 #trjitt_verify_axioms host_entered
 #trjitt_verify_axioms stackOk_canonical
 #trjitt_verify_axioms adequateFor
-#trjitt_verify_axioms lifted_adequate
 
 end Trjitt.Backend.X64AdequacyBundle

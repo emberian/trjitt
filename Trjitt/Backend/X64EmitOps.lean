@@ -428,14 +428,10 @@ def emitX64Endian (b : CodeBuf) (kind : EndianKind) (dst : Reg) : CodeBuf :=
     (divZeroTgt divOvfTgt : UInt32) : CodeBuf × Bool × Bool :=
   if dst.toNat ≥ 10 then
     if dst.toNat == 10 && ver.manualStackFrameBump && op == .add then
-      let b :=
-        if imm == 0 then b
-        else
-          let b := emitAlu64ri32 b .add x64FrameTop imm
-          let b := emitMov64rm b rax rsp frameOffGuestR10
-          let b := emitAlu64ri32 b .add rax imm
-          emitMov64mr b rsp frameOffGuestR10 rax
-      (b, false, false)
+      let b := emitAlu64ri32 b .add x64FrameTop imm
+      let b := emitMov64rm b rax rsp frameOffGuestR10
+      let b := emitAlu64ri32 b .add rax imm
+      (emitMov64mr b rsp frameOffGuestR10 rax, false, false)
     else (b, false, false)
   else
     let hDst := hostRegOf dst

@@ -184,7 +184,7 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
           (X64Xmm.hint (drvXmm ir (drvInp plan)) sl.startPc.toNat).save0)).bytes.size := by
       unfold offAt; rw [eO, eL]
     rw [eoff]
-    refine ⟨by rw [g2, hpc], g4, ?_, g6.1, g6.2.1, ⟨g6.2.2, fun hq => G'.framePos X g6 (.inl hq)⟩⟩
+    refine ⟨by rw [g2, hpc], g4, ?_, g6.1, g6.2.1, ⟨g6.2.2, fun hq => G'.framePos X g6 hq⟩⟩
     rw [g3, Arm64SliceSim.cu_pred_toInt (by omega)]; omega
   · exact .inr (halts_of_run X g1 hL g2 g3)
 

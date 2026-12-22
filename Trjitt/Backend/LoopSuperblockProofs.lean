@@ -351,7 +351,7 @@ theorem supported_step {ir : PackedIrProg} {sys : SyscallHandler} {s : PackedIrS
     simp only [stepOpView, Bool.false_and] at h
     split at h
     · rename_i bad
-      exact absurd bad (evalAlu64_ne_none ok _ _ _ _)
+      exact absurd bad (evalAlu64_ne_none (Bool.and_eq_true _ _ |>.mp ok).1 _ _ _ _)
     · exact .inl ⟨_, Hop.unit here rfl pos h rfl rfl rfl (memLayoutEq_refl _)
         (fun r lt clear => getReg_setReg_clear lt clear), rfl⟩
   | alu64Reg a dst src =>

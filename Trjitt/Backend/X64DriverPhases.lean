@@ -69,11 +69,8 @@ def hotStart : EmitState :=
     exitStubs    := #[]
     coldDeopts   := #[]
   }
-  init.withCb fun b =>
-    emitX64Prologue b (resolveJumpTarget (drvTargets ir inp) inp.info.entryPc.toNat)
-      (drvTargets ir inp).refreshWinTables
-      (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc else false)
-      (drvTargets ir inp).frameBias
+  init.withCb (emitX64Entry ir (drvTargets ir inp) (resolveJumpTarget (drvTargets ir inp) inp.info.entryPc.toNat)
+    (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc else false))
 
 /-- The plan hot emission sees: descriptors and tables stripped. -/
 def hotPlan : MachPlan :=

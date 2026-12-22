@@ -61,12 +61,11 @@ theorem checked_tx_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
   have h10 : (vm.getReg 10).toNat = 0x200001000 := by rw [hr10, f3]; decide
   have hsz : vm.mem.stack.data.size = 262144 := by rw [hs, f2, f3]
   exact program_whole_run X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) he
-    (by unfold R10InStackBand; rw [h10]; decide)
     (fun _ => ⟨hw, by rw [hsz]; decide, by
       have eb : FrameGuest.stackBase.toNat = 0x200000000 := by decide
       constructor <;> rw [eb] <;> first
         | (rw [h10, f3]; decide)
-        | (rw [h10, f4, f5, hsz]; decide)
+        | (rw [h10, f5, hsz]; omega)
         | (rw [hsz]; decide)⟩) rfl hA hrun
 
 section
@@ -90,11 +89,7 @@ theorem lifted_tx_run (verified : verifyProgramWithConfig ver text entry (.forVe
   have e1 : (liftVerifiedProgramWithRaw prog text).cfg = .forVersion ver := h2
   have e2 : (liftVerifiedProgramWithRaw prog text).version = ver := h1
   have F : StackFacts (liftVerifiedProgramWithRaw prog text) := by
-    unfold StackFacts
-    rw [e1, e2]
-    refine ⟨rfl, rfl, ?_, rfl⟩
-    unfold callFrameBump
-    rw [hv]; rfl
+    exact stackFacts_forVersion e1 e2
   exact checked_tx_run (covered_of_check wf canon (.of_code hcode hids) (fun _ => lifted_frameSafe verified wf hv) checked) (by omega) F arch hsys hwf
     cow fuel S pos hrun
 

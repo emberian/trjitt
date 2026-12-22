@@ -9,7 +9,8 @@ What the contract keeps out, each with a witness that the clause is needed:
 * `gapped_excluded`: a program whose indirect call returns to a slot that starts no block. No `Covered` describes it.
 * `depth_gap`: a configuration of call depth 0, whose stack does not hold its first frame.
 
-`dead_fits` and `witness_fits` are programs the universal theorem applies to. All indirect calls of the first are dead code.
+Programs the universal theorem applies to: `dead_verified`, whose indirect calls are all dead code, `half_verified`, entered in the middle of
+an `lddw`, and `dipped_verified`, whose frame pointer is outside the stack across a syscall.
 -/
 
 namespace Trjitt.Backend.X64ContractGaps
@@ -91,17 +92,45 @@ theorem dead_pruned : (planOf dead).hasCallReg = true ∧ ¬ CallxLive dead (pla
   rw [hs] at this; cases this
 
 /-- **An indirect call in dead code** is no obstacle: the guest never comes to it. -/
-theorem dead_fits : verifyProgramWithConfig .v3 deadText 0 (.forVersion .v3) = .ok deadProg ∧ fitsB dead = true :=
-  ⟨toOption_some _ dead_ok, by decide +kernel⟩
+theorem dead_verified : verifyProgramWithConfig .v3 deadText 0 (.forVersion .v3) = .ok deadProg := toOption_some _ dead_ok
 
-/-- The program of `X64ProgramWitness` (a call, a store, a load, a syscall) passes what is left to evaluate. -/
-theorem witness_fits : fitsB X64ProgramWitness.ir = true := by decide +kernel
+/-- `lddw r0, 7; exit`, entered at slot 1, the second half of the `lddw`. -/
+def halfText : ByteArray := ⟨#[0x18, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0]⟩
+
+theorem half_ok : (verifyProgramWithConfig .v0 halfText 1 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
+def halfProg : VerifiedProgram := (verifyProgramWithConfig .v0 halfText 1 (.forVersion .v0)).toOption.get half_ok
+def half : PackedIrProg := liftVerifiedProgramWithRaw halfProg halfText
+
+/-- **An entry at an empty slot passes the verifier.** `lifted_universal_run` holds for it by way of `X64EmptyEntry`. -/
+theorem half_verified : verifyProgramWithConfig .v0 halfText 1 (.forVersion .v0) = .ok halfProg ∧ (half.getSlot half.entryPc == .empty) = true :=
+  ⟨toOption_some _ half_ok, by decide +kernel⟩
+
+/-- A v1 program that takes `r10` below the stack, calls a syscall there, and uses its frame when it is back:
+
+      0: add64 r10, -8192   2: add64 r10, 8192    4: ldxdw r0, [r10-8]
+      1: syscall 0xabcd     3: stxdw [r10-8], r1  5: exit -/
+def dippedText : ByteArray := ⟨#[
+  0x07, 0x0a, 0, 0, 0x00, 0xe0, 0xff, 0xff, 0x85, 0, 0, 0, 0xcd, 0xab, 0, 0, 0x07, 0x0a, 0, 0, 0x00, 0x20, 0, 0,
+  0x7b, 0x1a, 0xf8, 0xff, 0, 0, 0, 0, 0x79, 0xa0, 0xf8, 0xff, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0]⟩
+
+theorem dipped_ok : (verifyProgramWithConfig .v1 dippedText 0 (.forVersion .v1)).toOption.isSome = true := by decide +kernel
+def dippedProg : VerifiedProgram := (verifyProgramWithConfig .v1 dippedText 0 (.forVersion .v1)).toOption.get dipped_ok
+def dipped : PackedIrProg := liftVerifiedProgramWithRaw dippedProg dippedText
+
+/-- **It passes the verifier**, moves `r10` in front of a syscall, and is not `FrameSafe`. `lifted_universal_run` holds for it. -/
+theorem dipped_verified : verifyProgramWithConfig .v1 dippedText 0 (.forVersion .v1) = .ok dippedProg ∧
+    dipped.getSlot 0 = .alu64Imm .add 10 (-8192) ∧ dipped.getSlot 1 = .callSyscall 0xabcd ∧ ¬ Trjitt.Ir.FrameSafe dipped :=
+  ⟨toOption_some _ dipped_ok, by decide +kernel, by decide +kernel, fun h => by
+    have h1 := h.fixed
+    rw [show dipped.version = .v1 by decide +kernel] at h1
+    cases h1⟩
 
 #trjitt_verify_axioms scribble_excluded
 #trjitt_verify_axioms gapped_excluded
 #trjitt_verify_axioms depth_gap
 #trjitt_verify_axioms dead_pruned
-#trjitt_verify_axioms dead_fits
-#trjitt_verify_axioms witness_fits
+#trjitt_verify_axioms dead_verified
+#trjitt_verify_axioms half_verified
+#trjitt_verify_axioms dipped_verified
 
 end Trjitt.Backend.X64ContractGaps

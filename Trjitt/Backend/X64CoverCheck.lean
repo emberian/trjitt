@@ -51,7 +51,7 @@ def forkB : IrOpView → Bool
 
 /-- `SlotOk`, given that the operands are admissible. -/
 def slotB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → Bool
-  | .alu64Imm _ d _ => wregOk d
+  | .alu64Imm op d _ => wregOk d || (!fast && (op == .add && d == 10))
   | .alu64Reg .. | .alu32Imm .. | .alu32Reg .. | .endian .. | .lddw .. | .ldx .. | .stx .. | .stImm .. | .ja ..
   | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fusedCmpBranch .. | .nop _ | .checkedWindow ..
   | .empty | .callImm _ | .callSyscall _ | .callReg _ | .exit => true
@@ -123,6 +123,11 @@ theorem slotB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {ver : Version} 
   have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
   cases op with
   | alu64Imm op d imm =>
+    rcases Bool.or_eq_true _ _ |>.mp h with h | h
+    case inr =>
+      simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h
+      obtain ⟨hf, ho, rfl⟩ := h
+      cases op <;> first | exact .addFrame imm hf | cases ho
     obtain ⟨f, rfl⟩ := fin_reg h
     rcases aluView_cases (w32 := false) (isImm := true) (op := op) rfl f 0 imm with ⟨_, r⟩ | ⟨_, r⟩
     · exact .op (.run (.alu r (fun _ h => by cases h)) trivial)
@@ -1038,7 +1043,7 @@ def coverB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Bool :=
 /-- **A program that passes the check is covered**, underfunded entries included. -/
 theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf : TargetIrWf ir)
     (canon : CanonicalPlanWf packedSemantics ir plan) (fits : DriverFits ir plan)
-    (fixed : fast = true ∨ plan.hasSyscalls = true → Trjitt.Ir.FrameSafe ir) (h : coverB ir plan fast = true) :
+    (fixed : fast = true → Trjitt.Ir.FrameSafe ir) (h : coverB ir plan fast = true) :
     Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i := by
   simp only [coverB, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, List.mem_range, beq_iff_eq] at h
   have key : ∀ i, i < plan.blocks.size → BlockOk ir plan fast i ∧ ColdOk ir plan i := by

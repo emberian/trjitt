@@ -433,6 +433,7 @@ import Trjitt.Backend.X64LiftedText
 import Trjitt.Backend.X64LiftedRun
 import Trjitt.Backend.X64LoopSuperblockWitness
 import Trjitt.Backend.X64AdequacyBundle
+import Trjitt.Backend.X64EmptyEntry
 import Trjitt.Backend.X64ContractGaps
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun

@@ -80,7 +80,7 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
-    (hkeeps : SyscallKeeps sys) (hband : R10InStackBand st.vm)
+    (hkeeps : SyscallKeeps sys)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
@@ -267,7 +267,7 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     replace h4 := (ite_eq_left (show (oracleEnv a).exitCode t.proc.mm.mem = 0#32 from hec)).mp h4
     have hf := far h4
     have hstk' : HL'.flatPtr .stack = a.stackPtr := hstk.trans hHL.2.1
-    refine X64Arch.OReachSide.refl ⟨hside _ hs, HL', between_of_farSide hwf hroom h hsp hp1 hband hf (keep0 hf) hstk'
+    refine X64Arch.OReachSide.refl ⟨hside _ hs, HL', between_of_farSide hwf hroom h hsp hp1 hf (keep0 hf) hstk'
       ⟨k1, k3, k4⟩ h4.rip (fun i => ?_) (by rw [h4.gpr]; rfl) (by rw [h4.gpr]; rfl)
       (by rw [h4.gpr]; rfl) hdf2 ?_, hwf', placed_of_mapped hwf hgmN, hf.mapped,
       fun hsv => hf.serve (hfix (hsv.frame w1.pkru w1.frame.check (fun _ => rfl) rfl)), hstk',
@@ -365,7 +365,7 @@ theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sy
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
-    (hkeeps : SyscallKeeps sys) (hband : R10InStackBand st.vm)
+    (hkeeps : SyscallKeeps sys)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
@@ -381,7 +381,7 @@ theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sy
     arch.OReachSide H s0 (.of st.vm)
       (SyscallDone arch a img ver cfg bias ret thunk HL st
         (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) (sys hash (syscallVm st)) s0) :=
-  syscall_cycle (kS := kS) hwf hroom himg hrefund hbias hpc hkeeps hband h hHL hgm hsv htr
+  syscall_cycle (kS := kS) hwf hroom himg hrefund hbias hpc hkeeps h hHL hgm hsv htr
     (fun z hsp hH hne hcan hX => ⟨_, rfl, rfl, sysIn_run z h.rip hsp hH hsite htramp hne hcan hX⟩) htramp hkR hrf hepi hemR hemE
 
 end

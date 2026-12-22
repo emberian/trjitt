@@ -216,7 +216,7 @@ theorem edge_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan
     have hM2 := memInv_quiet (st' := st') ⟨f2.1, rfl, rfl, rfl⟩ hM'
     have hstart : st'.vm.pc = ((drvInp plan).block (i + 1)).startPc.toNat := by rw [g2, E.next, ← E.last]
     have frame' : fast = true → FramePos ir.cfg.stackFrameSize st' := fun hq =>
-      G'.framePos (off := offAt ir plan x) (n := 0) X ⟨g7, g8, HL, hM'⟩ (.inl hq)
+      G'.framePos (off := offAt ir plan x) (n := 0) X ⟨g7, g8, HL, hM'⟩ hq
     rw [eimg] at a2
     by_cases hu : st'.vm.cu.toInt < ((drvInp plan).block (i + 1)).blockMaxCu.toNat
     · rw [ite_eq_left hu] at a2
@@ -358,7 +358,7 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
     unfold bodyPart; rw [emitX64SliceBody_eq]
   rw [eB] at hbd
   obtain ⟨hI, hR, hA⟩ := hin
-  have hframe : fast = true → FramePos ir.cfg.stackFrameSize st := fun hq => G.framePos X ⟨hR, hA, HL, hI⟩ (.inl hq)
+  have hframe : fast = true → FramePos ir.cfg.stackFrameSize st := fun hq => G.framePos X ⟨hR, hA, HL, hI⟩ hq
   have hA' : X64At arch.profile.feat a.codeBase (compileX64 ir plan).code (offAt ir plan r) m.1.1 := by
     have : offAt ir plan r = offAt ir plan (guardsPart ir plan i s sl g0 g1) := by unfold offAt; rw [bodyMark_cb]
     rw [this]; exact hA

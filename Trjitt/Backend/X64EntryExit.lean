@@ -61,6 +61,19 @@ theorem next_mov64rr (prof : Profile) (s : State) (dst src : X64Reg)
   refine ⟨_, rfl, ⟨rfl, ?_, rfl, rfl, htf, hac, rfl⟩⟩
   simp
 
+theorem next_mov64ri (prof : Profile) (s : State) (dst : X64Reg) (imm : UInt64)
+    (htf : s.cpu.rflags.tf = false) (hac : s.cpu.rflags.ac = false)
+    (hcode : BytesAt prof.feat s s.cpu.rip (Trjitt.Emit.X64Encoder.mov64ri dst imm)) :
+    ExecSteps prof 1 s (fun s' =>
+      Next s s' (s.cpu.rip.add (Trjitt.Emit.X64Encoder.mov64ri dst imm).length)
+        (s.cpu.gpr.set dst imm.toBitVec) s.proc.mm.mem) := by
+  refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov64ri prof.feat f dst imm) ?_
+  trjitt_x86_req
+  refine ⟨_, rfl, ⟨rfl, ?_, rfl, rfl, htf, hac, rfl⟩⟩
+  have himm : BitVec.ofNat 64 imm.toNat = imm.toBitVec := by
+    apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt imm.toBitVec.isLt]
+  simp [himm, setWidth_64_self]
+
 theorem next_mov32rr (prof : Profile) (s : State) (dst src : X64Reg)
     (htf : s.cpu.rflags.tf = false) (hac : s.cpu.rflags.ac = false)
     (hcode : BytesAt prof.feat s s.cpu.rip (mov32rr dst src)) :
@@ -980,12 +993,13 @@ def prologueHead (b : CodeBuf) : CodeBuf :=
   let b := emitMov64mr b rsp frameOffEntryRsp rsp
   emitMov64rr b rsi rsp
 
-/-- The 16 instructions of `emitX64Prologue` after its call: cache guest `r10`, pin `rbp` and
+/-- The 17 instructions of `emitX64Prologue` after its call: cache guest `r10`, pin `rbp` and
     `r15`, and load guest `r0..r9`. -/
 def prologueTail (b : CodeBuf) (bias : Nat) : CodeBuf :=
   let b := emitMov64rm b rax rdi 80
   let b := emitMov64mr b rsp frameOffGuestR10 rax
-  let b := emitMov32rr b rbp rax
+  let b := emitMov64ri b rbp 0xFFFFFFFE00000000
+  let b := emitAlu64rr b .add rbp rax
   let b := emitMov64rm b rcx rdi ctxOffStackPtr
   let b := emitX64PinFrame b rcx bias
   let b := emitMov64rm b r15 rdi ctxOffCu
@@ -1053,7 +1067,8 @@ theorem emitX64PinFrame_bytes (b : CodeBuf) (bias : Nat) :
   · exact emitLea64Sib_bytes ..
 
 def prologueTailInsns (bias : Nat) : List (List Byte) :=
-  [ mov64rm rax rdi 80, mov64mr rsp frameOffGuestR10 rax, mov32rr rbp rax,
+  [ mov64rm rax rdi 80, mov64mr rsp frameOffGuestR10 rax,
+    Trjitt.Emit.X64Encoder.mov64ri rbp 0xFFFFFFFE00000000, alu64rr .add rbp rax,
     mov64rm rcx rdi ctxOffStackPtr, pinFrameInsn bias, mov64rm r15 rdi ctxOffCu,
     mov64rm rbx rdi 0, mov64rm rsi rdi 16, mov64rm r8 rdi 24, mov64rm r9 rdi 32,
     mov64rm r10 rdi 40, mov64rm r11 rdi 48, mov64rm r12 rdi 56, mov64rm r13 rdi 64,
@@ -1063,7 +1078,7 @@ theorem prologueTail_bytes (b : CodeBuf) (bias : Nat) :
     (prologueTail b bias).bytes =
       CodeBuf.pushBytes b.bytes ((prologueTailInsns bias).flatten.map byteToU8) := by
   simp only [prologueTail, prologueTailInsns, emitMov64rm_bytes, emitMov64mr_bytes,
-    emitMov32rr_bytes, emitX64PinFrame_bytes,
+    emitMov64ri_bytes, emitAlu64rr_bytes, emitX64PinFrame_bytes,
     List.flatten_cons, List.flatten_nil, List.append_nil, List.map_append,
     CodeBuf.pushBytes_append]
 
@@ -1122,6 +1137,24 @@ theorem Inv.mov64rr (h : Inv prof a img M G off s) (dst src : X64Reg)
   have hc := h.code hs
   obtain ⟨henv, hrip, rfl, hmem⟩ := h
   exact (next_mov64rr prof s dst src henv.tf henv.ac hc).mono fun s' hn =>
+    ⟨henv.next_same hn, by rw [hn.rip, hrip, addr_add_add], hn.gpr, by rw [hn.mem]; exact hmem⟩
+
+theorem Inv.mov64ri (h : Inv prof a img M G off s) (dst : X64Reg) (imm : UInt64)
+    (hs : CodeBuf.SliceAt img off ((Trjitt.Emit.X64Encoder.mov64ri dst imm).map byteToU8)) :
+    ExecSteps prof 1 s
+      (Inv prof a img M (G.set dst imm.toBitVec) (off + (Trjitt.Emit.X64Encoder.mov64ri dst imm).length)) := by
+  have hc := h.code hs
+  obtain ⟨henv, hrip, rfl, hmem⟩ := h
+  exact (next_mov64ri prof s dst imm henv.tf henv.ac hc).mono fun s' hn =>
+    ⟨henv.next_same hn, by rw [hn.rip, hrip, addr_add_add], hn.gpr, by rw [hn.mem]; exact hmem⟩
+
+theorem Inv.add64rr (h : Inv prof a img M G off s) (dst src : X64Reg)
+    (hs : CodeBuf.SliceAt img off ((alu64rr .add dst src).map byteToU8)) :
+    ExecSteps prof 1 s
+      (Inv prof a img M (G.set dst (G.get dst + G.get src)) (off + (alu64rr .add dst src).length)) := by
+  have hc := h.code hs
+  obtain ⟨henv, hrip, rfl, hmem⟩ := h
+  exact (next_alu64rr prof s .add (by decide) dst src henv.tf henv.ac hc).mono fun s' hn =>
     ⟨henv.next_same hn, by rw [hn.rip, hrip, addr_add_add], hn.gpr, by rw [hn.mem]; exact hmem⟩
 
 theorem Inv.mov32rr (h : Inv prof a img M G off s) (dst src : X64Reg)
@@ -1359,10 +1392,10 @@ def RefreshSpec (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState) (
   ∀ (retIp : Addr) (s : State), s.cpu.rip = entry → RefreshPre prof a img vm retIp s →
     ExecReach prof s (RefreshPost prof a img retIp s)
 
-/-- `rbp` as `emitX64PinFrame` leaves it: the guest stack's host pointer plus the low 32 bits
-    of guest `r10`, less the frame bias. -/
+/-- `rbp` as `emitX64PinFrame` leaves it: the guest stack's host pointer plus the distance of
+    guest `r10` from the stack's guest address, less the frame bias, all modulo `2^64`. -/
 def pinnedFrame (a : X64Abi) (vm : VmState) (bias : Nat) : BitVec 64 :=
-  ((vm.getReg 10).toBitVec.setWidth 32).setWidth 64 + a.stackPtr - BitVec.ofNat 64 bias
+  0xFFFFFFFE00000000#64 + (vm.getReg 10).toBitVec + a.stackPtr - BitVec.ofNat 64 bias
 
 /-- The state the prologue hands to the entry block at image offset `entry`: guest `r0..r9`
     in their host registers, the meter in `r15`, `rbp` pinned, `rsp` at the entry frame whose
@@ -1411,7 +1444,7 @@ theorem prologue_frameReady (prof : Profile) (a : X64Abi) (img : ByteArray) (b :
   have hslT := slicesAt_of_flatten img (prologueTailInsns bias) (off + 46)
     (hemTail.to_sliceAt (prologueTail_bytes _ bias)).1
   simp only [prologueTailInsns, SlicesAt] at hslT
-  obtain ⟨d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15, d16, -⟩ := hslT
+  obtain ⟨d1, d2, d3, d3', d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15, d16, -⟩ := hslT
   have hD := hwf.stackRoom
   obtain ⟨F, hF⟩ : ∃ F : Addr, F = a.stackBase.add (a.stackDepth - 264) := ⟨_, rfl⟩
   have hfa : ∀ (d : Int32) (k o : Nat), d.toBitVec.signExtend 64 = BitVec.ofNat 64 k →
@@ -1560,7 +1593,8 @@ theorem prologue_frameReady (prof : Profile) (a : X64Abi) (img : ByteArray) (b :
       (ProMem a vm s.proc.mm.mem [29, 27, 28, 33, 32, 6, 5, 4, 3, 2, 1, 0])
       (ProMem.store hwf 29 (by decide) (by decide) _ rfl _ rfl) d2
       (hsp15 frameOffGuestR10 32 _ (by decide) (by omega)) (by omega)) fun s17 t17 => ?_
-  refine ExecReach.step (t17.mov32rr rbp rax d3) fun s18 t18 => ?_
+  refine ExecReach.step (t17.mov64ri rbp _ d3) fun s18' t18' => ?_
+  refine ExecReach.step (t18'.add64rr rbp rax d3') fun s18 t18 => ?_
   refine ExecReach.step
     (t18.loadCtx rcx rdi ctxOffStackPtr (8 * 15) (ctxWord a vm 15) (hcw _ 15 (by decide)) d4
       (hci ctxOffStackPtr (8 * 15) (by decide)) (by decide)) fun s19 t19 => ?_

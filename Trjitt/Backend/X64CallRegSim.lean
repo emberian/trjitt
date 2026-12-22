@@ -447,7 +447,7 @@ set_option maxHeartbeats 1000000 in
 theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir) (M : MidOk ir plan)
     (hs : StartsWf ir (drvInp plan)) (X : Stepper arch ir plan H) (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hkeeps : plan.hasSyscalls = true → SyscallKeeps sys)
-    (hband : plan.hasSyscalls = true → ∀ {k t}, LiveIn arch a ir plan vmE k st 1 t → R10InStackBand st.vm) (hback : ∀ f ∈ st.vm.frames, BackOk ir plan f) (hc : st.coldMidBlock = true) {s : State}
+    (hback : ∀ f ∈ st.vm.frames, BackOk ir plan f) (hc : st.coldMidBlock = true) {s : State}
     (hA : AtMid arch a ir plan vmE st s) :
     arch.OReachSide H s (.of st.vm) (fun t g => match stepPackedIr ir sys st with
       | .cont st' => g = .of st'.vm ∧ TextStep ir plan st st' ∧ Followed arch a ir plan sys vmE st st' t
@@ -602,7 +602,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     have hR := X64CompiledHelpers.compiled_refresh_emitted h
     rw [← land_fixed h (by decide), hcfg] at hR
     refine X64Arch.OReachSide.trans (X64ColdSim.sys_out hwf hroom himg (Nat.lt_of_le_of_lt (x64FrameBias_bound ir plan.cfg) (by decide)) (by have := hin.1; omega)
-      (hkeeps hsc) (hband hsc hu.live) hu D.in21 (compiled_trampAt h hsc)
+      (hkeeps hsc) hu D.in21 (compiled_trampAt h hsc)
       (show land ir plan _ < _ by rw [land_fixed h (by decide)]; exact (compiled_refresh h).inside) (epi_inside h) hR (epilogueAt_compiled h)) fun v g hv => ?_
     have es : stepOpView ir sys (IrOpView.ofInsn (.callSyscall hash)) st true = (match sys hash (syscallVm st) with
         | .cont vm' => .cont (PackedIrState.clearWins vm' (!ir.isLeader vm'.pc))

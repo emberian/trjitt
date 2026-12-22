@@ -106,6 +106,10 @@ theorem Emits.patchJcc {b b' : CodeBuf} {xs ys : List Item} {cc : X64Cond} {pos 
 
 /-! ## The emitter, block by block -/
 
+instance em_movabs {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r : X64Reg) (i : UInt64) :
+    Em b (emitMov64ri b1 r i) (xs ++ [.ins (Trjitt.Emit.X64Encoder.mov64ri r i)]) :=
+  ⟨h.out.ins (emitMov64ri_bytes b1 r i) (by rcases b1 with ⟨_, _, _⟩; rfl)⟩
+
 instance em_pinFrame {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (bias : Nat) :
     Em b (emitX64PinFrame b1 rcx bias) (xs ++ [.ins (pinFrameInsn bias)]) :=
   ⟨h.out.ins (emitX64PinFrame_bytes b1 bias) (by unfold emitX64PinFrame; split <;> rfl)⟩
@@ -156,7 +160,8 @@ def bResume (bias : Nat) (b : CodeBuf) : CodeBuf :=
   let b := emitMov64rm b r14 rdx 72
   let b := emitMov64rm b r15 rdx ctxOffCu
   let b := emitMov64rm b rax rsp (frameOffGuestR10 + 16)
-  let b := emitMov32rr b rbp rax
+  let b := emitMov64ri b rbp 0xFFFFFFFE00000000
+  let b := emitAlu64rr b .add rbp rax
   let b := emitMov64rm b rcx rdx ctxOffStackPtr
   let b := emitX64PinFrame b rcx bias
   let b := emitMov32rm b rax rdx ctxOffExitCode

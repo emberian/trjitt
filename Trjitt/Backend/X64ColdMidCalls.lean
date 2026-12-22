@@ -438,7 +438,7 @@ theorem sys_word (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
 /-- **A syscall out of the middle of a block**: the handler's answer in the C caller, or at label 21 with the slot behind the call,
     in the placement the host left guest memory in. -/
 theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc < 2 ^ 32)
-    (hkeeps : SyscallKeeps sys) (hband : R10InStackBand st.vm) {tramp refresh : UInt32} {hash : UInt32} {k : Nat}
+    (hkeeps : SyscallKeeps sys) {tramp refresh : UInt32} {hash : UInt32} {k : Nat}
     (h : AtSys arch ver cfg a img off n tramp vmE bias ret thunk st hash k s) (h21 : off (lid n 21) < img.size)
     (htramp : TrampAt img off (off tramp) bias refresh epi) (hrf : off refresh < img.size) (hepi : off epi < img.size) {bR bE : CodeBuf}
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
@@ -458,7 +458,7 @@ theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a
     have h0 : 0 < (mov64rm rdx rsp frameOffWin0Spill).length := by decide
     omega
   have cyc := syscall_cycle (sys := sys) (H := H) (kS := k) (kR := k + 5) (refund := 0) (hash := hash) (pc32 := st.vm.pc.toUInt32) (tramp := tramp) hwf hroom himg
-    (by decide) hbias (toUInt32_toNat_of_lt hpc).symm hkeeps hband hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.serv hI.tramp
+    (by decide) hbias (toUInt32_toNat_of_lt hpc).symm hkeeps hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.serv hI.tramp
     (fun {q T X} z hsp hH hne hcan hX => ⟨_, rfl, rfl, by
       have r := sysCall_run (tramp := tramp) z rfl (CS.start (lo := q) (c := true) z hB.rip hH) hax hcx hsp c1 htramp hne hcan hX
       rw [e0, BitVec.add_zero]

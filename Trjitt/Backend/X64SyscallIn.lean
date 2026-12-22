@@ -82,7 +82,8 @@ def trResume (bias : Nat) : List Item :=
    .ins (mov64rm r12 rdx 56),
    .ins (mov64rm r13 rdx 64),
    .ins (mov64rm r14 rdx 72),
-   .ins (mov64rm r15 rdx 0x58), .ins (mov64rm rax rsp 48), .ins (mov32rr rbp rax),
+   .ins (mov64rm r15 rdx 0x58), .ins (mov64rm rax rsp 48), 
+   .ins (Trjitt.Emit.X64Encoder.mov64ri rbp 0xFFFFFFFE00000000), .ins (alu64rr .add rbp rax),
    .ins (mov64rm rcx rdx 0x78), .ins (pinFrameInsn bias), .ins (mov32rm rax rdx 0x60),
    .ins (test32rr rax rax)]
 

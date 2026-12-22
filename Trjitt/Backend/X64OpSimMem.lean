@@ -1049,11 +1049,11 @@ def emitBump (b : CodeBuf) (delta : Int32) : CodeBuf :=
     Trjitt.Emit.X64Encoder.rsp frameOffGuestR10) .add rax delta)
     Trjitt.Emit.X64Encoder.rsp frameOffGuestR10 rax
 
-/-- **`frameBump`**: the pinned register and the `r10` word of the frame header move together.
+/-- **`r10` moved by a constant**: the pinned register and the `r10` word of the frame header move together.
     The bounds of `FramePos` are not among the conclusions: nothing bounds a manual bump. -/
-theorem sim_frameBump {delta : Int32} (hop : ir.getSlot st.vm.pc = .frameBump delta)
+theorem sim_bump {delta : Int32}
+    (hguest : stepPackedIr ir sys st = .cont (wrote st 10 (st.vm.getReg 10 + sext32To64 delta) (st.vm.pc + 1)))
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1)
-    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)
     (ext : X64Ext (emitBump b delta) cb)
@@ -1158,7 +1158,7 @@ theorem sim_frameBump {delta : Int32} (hop : ir.getSlot st.vm.pc = .frameBump de
     (fun i h1 h2 => hother _ (by rw [span_add_toNat hcs (by omega)]; omega)) hI.tables hI.tramp
   have hsp' : mt.1.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp =
       ms.1.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp := hg _ (by decide) (by decide)
-  refine ⟨_, mt, _, guest_frameBump hcu hpc hcold hop, rfl, rfl,
+  refine ⟨_, mt, _, hguest, rfl, rfl,
     by simp [wrote, PackedIrState.setReg, VmState.setReg], rfl, hstep, ⟨⟨hs.tf, ?_, fun i => ?_⟩, ?_⟩,
     ⟨?_, ?_⟩, ⟨⟨?_, ?_, hgm, ctxMeta_of_mapped hI.ctx hf hm' hgm,
       perms_of_mapped hI.ctx hI.stack henv' hf hm' hgm, hs.ac, hs.shstk, henv'.noalias⟩, hI.ctx,
@@ -1574,7 +1574,7 @@ end WinSlots
 #trjitt_verify_axioms sim_fastFrameStoreImm
 #trjitt_verify_axioms stack_add_nat
 #trjitt_verify_axioms framesMapped_setR10
-#trjitt_verify_axioms sim_frameBump
+#trjitt_verify_axioms sim_bump
 #trjitt_verify_axioms WinPtr.layout
 #trjitt_verify_axioms WinPtr.load
 #trjitt_verify_axioms WinPtr.store

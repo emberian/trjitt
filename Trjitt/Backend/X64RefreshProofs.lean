@@ -1564,7 +1564,7 @@ theorem prologue_ready (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef :
   have hslT := slicesAt_of_flatten img (prologueTailInsns bias) (off + 46)
     (hemTail.to_sliceAt (prologueTail_bytes _ bias)).1
   simp only [prologueTailInsns, SlicesAt] at hslT
-  obtain ⟨d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15, d16, -⟩ := hslT
+  obtain ⟨d1, d2, d3, d3', d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15, d16, -⟩ := hslT
   have hD := hwf.stackRoom
   have hb := hwf.stack_lt
   have e_rdi := hpre.rdi
@@ -1714,7 +1714,10 @@ theorem prologue_ready (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef :
   refine ExecReach.step (t16.storeSlot hwf hX2 S15 frameOffGuestR10 rax 29 (by decide) (by decide)
     (by decide) rfl (r10W_slot hwf) d2 hrsp15) ?_
   rintro s17 ⟨m17, t17, S17⟩
-  refine ExecReach.step (t17.reg (K.mov32rr t17.is rbp rax _ (t17.code (hX2.code hwf d3)) rfl))
+  refine ExecReach.step (t17.reg (KX.mov64ri t17.is rbp _ _ (t17.code (hX2.code hwf d3)) rfl))
+    fun s18' t18' => ?_
+  kit_norm at t18'
+  refine ExecReach.step (t18'.reg (K.add64rr t18'.is rbp rax _ (t18'.code (hX2.code hwf d3')) rfl))
     fun s18 t18 => ?_
   kit_norm at t18
   refine ExecReach.step (t18.loadCtxWord hwf hX2 hctx15 rcx rdi ctxOffStackPtr 15 (by decide)
@@ -1909,35 +1912,10 @@ theorem guestMem_of_wrote {a : X64Abi} {vm : VmState} {s0 s : State}
   · exact (hw.frame.read _ (region_outside_stack hpl .heap i hi)).trans (g9 i hi)
   · exact (hw.frame.read _ (region_outside_stack hpl .input i hi)).trans (g12 i hi)
 
-/-- In the guest stack band `[0x2_0000_0000, 0x3_0000_0000)` the low 32 bits of an address are
-    its offset from the band's base. -/
-theorem zext32_of_stackBand (x : BitVec 64) (h1 : 0x200000000 ≤ x.toNat)
-    (h2 : x.toNat < 0x300000000) : (x.setWidth 32).setWidth 64 = x - 0x200000000#64 := by
+/-- What the prologue adds to guest `r10` is the distance from the stack's guest address. -/
+theorem stackOff_eq (x : BitVec 64) : 0xFFFFFFFE00000000#64 + x = x - 0x200000000#64 := by
   apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_setWidth, BitVec.toNat_sub, BitVec.toNat_ofNat]
-  omega
-
-/-- Guest `r10` lies in the stack band. The prologue pins `rbp` from the low 32 bits of `r10`,
-    which is the linear `x64HostFrameTop` only inside the band. -/
-def R10InStackBand (vm : VmState) : Prop :=
-  0x200000000 ≤ (vm.getReg 10).toNat ∧ (vm.getReg 10).toNat < 0x300000000
-
-/-- The entry `r10` of `abi_entry_nonvacuous` is in the band when the frame size is below
-    `2^32`. -/
-theorem r10InStackBand_of_entry (vm : VmState) (n : Nat) (hn : n < 2 ^ 32)
-    (h : vm.getReg 10 = 0x200000000 + n.toUInt64) : R10InStackBand vm := by
-  unfold R10InStackBand
-  rw [h]
-  have e : (0x200000000 + n.toUInt64 : UInt64).toNat = 0x200000000 + n := by
-    rw [UInt64.toNat_add]
-    have : n.toUInt64.toNat = n := by
-      show n % 2 ^ 64 = n
-      omega
-    rw [this]
-    show (8589934592 + n) % 18446744073709551616 = _
-    omega
-  rw [e]
-  omega
+  simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]
 
 /-- A relaxed `jmp` out of a `FrameReady` state moves only `rip`. -/
 theorem FrameReady.jmp {prof : Profile} {a : X64Abi} {img : ByteArray} {vm : VmState}
@@ -1972,13 +1950,12 @@ theorem FrameReady.jmp {prof : Profile} {a : X64Abi} {img : ByteArray} {vm : VmS
     writes to the prologue's stack bytes only, satisfies the block-boundary relation `X64Rel` at
     call depth 0 with nothing of a block debit outstanding, for the site built from the
     placement; it also satisfies `X64ProcInv` and is at image offset `entry` of the loaded
-    image. Needs of the guest state: eleven registers, an empty call stack, and `r10` in the
-    stack band. -/
+    image. Needs of the guest state: eleven registers and an empty call stack. -/
 theorem entry_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
     (bias entry : Nat) (ret : Nat → Addr → Prop) (thunk : X64Rel.CallKind → Addr → Prop)
     (s0 s : State)
     (hpl : Placed a (.ofMem vm.mem)) (hregs : 11 ≤ vm.regs.size) (hfr : vm.frames = #[])
-    (hr10 : R10InStackBand vm) (hreg : EntryRegions prof a vm s0) (hw : Wrote (stkW a) s0 s)
+    (hreg : EntryRegions prof a vm s0) (hw : Wrote (stkW a) s0 s)
     (hready : FrameReady prof a img vm bias entry s) :
     X64Rel.X64Rel prof.feat (a.site vm bias ret thunk) s { vm := vm } 0 ∧ X64Rel.X64ProcInv s ∧
       (s.cpu.rip = a.codeBase.add entry ∧ CodeBuf.LoadedX64 prof.feat s a.codeBase img) := by
@@ -2006,7 +1983,7 @@ theorem entry_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
     · show s.cpu.gpr.get rbp = X64Rel.x64HostFrameTop (a.arena vm.mem) bias (vm.getReg 10)
       rw [hready.frameTop]
       unfold pinnedFrame X64Rel.x64HostFrameTop
-      rw [zext32_of_stackBand _ hr10.1 hr10.2]
+      rw [stackOff_eq]
       show _ + a.stackPtr - _ = a.stackPtr + _ - _
       rw [BitVec.add_comm]
     · exact (congrArg (load64 _) (hslot _)).trans hready.slotCtx
@@ -2040,7 +2017,7 @@ theorem prologue_enters (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef 
       frameOffRoWinTbl frameOffWrWinTbl rsi)) img refreshOff)
     (hpre : AbiEntryPre prof a img off vm s)
     (hpl : Placed a (.ofMem vm.mem)) (hregs : 11 ≤ vm.regs.size) (hfr : vm.frames = #[])
-    (hr10 : R10InStackBand vm) (hreg : EntryRegions prof a vm s)
+    (hreg : EntryRegions prof a vm s)
     (hentry : entry = off + 46 + (prologueTailInsns bias).flatten.length ∨
       (X64RelaxedJmpAt img (off + 46 + (prologueTailInsns bias).flatten.length) fall entry ∧
         entry < img.size)) :
@@ -2054,13 +2031,13 @@ theorem prologue_enters (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef 
     rel vm s hwf hbias hemHead hcall hemTail hrel hroff hemRef hpre) ?_
   rintro s1 ⟨hfr1, hw1, hwin1, hdf1⟩
   rcases hentry with rfl | ⟨site, htgt⟩
-  · obtain ⟨h1, h2, h3⟩ := entry_rel prof a img vm bias _ ret thunk s s1 hpl hregs hfr hr10 hreg
+  · obtain ⟨h1, h2, h3⟩ := entry_rel prof a img vm bias _ ret thunk s s1 hpl hregs hfr hreg
       hw1 hfr1
     exact ExecReach.refl ⟨h1, h2, h3, hfr1, hwin1, hw1, hdf1⟩
   · refine ExecReach.of_steps ((hfr1.jmp hwf site htgt).mono ?_)
     rintro s2 ⟨hfr2, hw2, hm2, hdf2⟩
     have hw12 := hw1.trans hw2
-    obtain ⟨h1, h2, h3⟩ := entry_rel prof a img vm bias entry ret thunk s s2 hpl hregs hfr hr10
+    obtain ⟨h1, h2, h3⟩ := entry_rel prof a img vm bias entry ret thunk s s2 hpl hregs hfr
       hreg hw12 hfr2
     exact ⟨h1, h2, h3, hfr2, by rw [hm2]; exact hwin1, hw12, hdf2.trans hdf1⟩
 

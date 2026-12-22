@@ -80,20 +80,19 @@ theorem small_of {ir : PackedIrProg} {plan : MachPlan} (F : ColdFront ir plan) :
 
 theorem image_small : 3 * (compileX64 ir (planOf ir)).code.size < 2 ^ 31 := small_of (plan := planOf ir) front
 
-/-- **The universal theorem applies to it.** -/
-theorem fits : fitsB ir = true := by decide +kernel
+theorem entered : (ir.getSlot ir.entryPc == .empty) = false := by decide +kernel
 
 /-- The same bound as `checked_run` asks for it. -/
 theorem under_of {n : Nat} (h : 3 * n < 2 ^ 31) : n < 2 ^ 31 - 4096 := by omega
 
 /-- `lifted_covered` for a program under another name, so that the kernel compares no sizes of images. -/
-theorem covered_of {q : PackedIrProg} (e : q = liftVerifiedProgramWithRaw prog text) (h : fitsB q = true)
+theorem covered_of {q : PackedIrProg} (e : q = liftVerifiedProgramWithRaw prog text) (h : (q.getSlot q.entryPc == .empty) = false)
     (hs : 3 * (compileX64 q (planOf q)).code.size < 2 ^ 31) :
     X64ProgramSim.Covered q (planOf q) true ∧ ∀ i, i < (planOf q).blocks.size → X64ColdBroke.ColdOk q (planOf q) i := by
-  subst e; exact lifted_covered verified (by decide +kernel) rfl h hs
+  subst e; exact lifted_covered verified (by decide +kernel) h hs
 
 theorem covered : X64ProgramSim.Covered ir (planOf ir) true ∧ ∀ i, i < (planOf ir).blocks.size → X64ColdBroke.ColdOk ir (planOf ir) i :=
-  covered_of rfl fits image_small
+  covered_of rfl entered image_small
 
 /-! ## The guest -/
 
@@ -213,7 +212,7 @@ theorem spin_loop_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSy
   have hn1 : 1 ≤ n.toNat := Nat.pos_of_ne_zero fun h => hn (UInt64.toNat_inj.mp h)
   obtain ⟨fuel, code, vmF, h1, h2⟩ := guest_run sys n.toNat hn1 cu.toInt.toNat (start n cu) (Nat.le_refl 11) rfl rfl
     (by show cu.toInt = _; omega) rfl
-  have R : Runs arch ir plan hsys (start n cu) code vmF pos := checked_run covered (under_of image_small) (lifted_stack verified rfl) arch hsys hwf
+  have R : Runs arch ir plan hsys (start n cu) code vmF pos := checked_run covered (under_of image_small) (lifted_stack verified) arch hsys hwf
     fuel (begins n cu) pos h1
   rcases R with ⟨k, m', r1, r2, r3⟩ | ⟨hc, hp⟩
   · refine ⟨code, vmF, k, m', r1, r2, r3, ?_⟩

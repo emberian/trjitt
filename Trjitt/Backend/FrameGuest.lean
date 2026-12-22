@@ -146,8 +146,19 @@ theorem guest_frameBump {delta : Int32}
   simp only [stepOpView, IrOpView.slotSpan, Bool.false_and]
   rfl
 
+/-- `add64 r10, imm` of a program that moves its frame pointer. -/
+theorem guest_addFrame {delta : Int32}
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hop : ir.getSlot st.vm.pc = .alu64Imm .add 10 delta) :
+    stepPackedIr ir sys st =
+      .cont (wrote st 10 (st.vm.getReg 10 + sext32To64 delta) (st.vm.pc + 1)) := by
+  rw [stepPackedIr_hot hcu hpc hcold hop]
+  simp only [stepOpView, IrOpView.slotSpan, Bool.false_and, evalAlu64]
+  rfl
+
 end Guest
 
+#trjitt_verify_axioms guest_addFrame
 #trjitt_verify_axioms offsetOf_frame
 #trjitt_verify_axioms guest_frameLoad
 #trjitt_verify_axioms guest_frameStoreReg

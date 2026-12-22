@@ -327,10 +327,12 @@ def emitX64Prologue (b : CodeBuf) (entryTgt refreshWinTablesTgt : UInt32)
   -- Populate 5-entry indexed region tables `[rsp + 56..216)` (`rdi = ctx`, `rsi = entry_rsp`)!
   let b := emitMov64rr b rsi rsp
   let b := emitCallFixup b refreshWinTablesTgt
-  -- Load guest `r10` from `[rdi + 80]`, cache in `[rsp + 32]`, and pin `rbp := stack_ptr + r10.toUInt32 - frame bias`.
+  -- Load guest `r10` from `[rdi + 80]`, cache in `[rsp + 32]`, and pin `rbp := stack_ptr + (r10 - 0x200000000) - frame bias`
+  -- in 64 bits: programs that move `r10` themselves may point it outside the stack.
   let b := emitMov64rm b rax rdi 80
   let b := emitMov64mr b rsp frameOffGuestR10 rax
-  let b := emitMov32rr b rbp rax
+  let b := emitMov64ri b rbp 0xFFFFFFFE00000000
+  let b := emitAlu64rr b .add rbp rax
   let b := emitMov64rm b rcx rdi ctxOffStackPtr
   let b := emitX64PinFrame b rcx bias
   -- Pin `r15 := ctx.cu` (`+0x58`).
@@ -347,6 +349,29 @@ def emitX64Prologue (b : CodeBuf) (entryTgt refreshWinTablesTgt : UInt32)
   let b := emitMov64rm b r14 rdi 72
   let b := emitMov64rm b rdi rdi 8
   if fallthroughEntry then b else emitJmpRelaxFixup b entryTgt
+
+/-- What follows the prologue of a program entered at an empty slot, the second one of an `lddw`. The guest halts in
+    its first step, out of compute or at the slot, so the code reports that and enters no block. -/
+def emitX64EmptyEntry (b : CodeBuf) (pc epilogueCommon : UInt32) : CodeBuf :=
+  let b := emitMov32ri b rcx pc
+  let b := emitTest64rr b x64Cu x64Cu
+  let b := emitJccRel8 b .g 10                            -- over the next two instructions
+  let b := emitMov32ri b rax ExitCode.outOfCompute.toUInt32
+  let b := emitJmpFixup b epilogueCommon
+  let b := emitAlu64ri32 b .sub x64Cu 1
+  let b := emitMov64rm b rdx rsp frameOffCtx
+  let b := emitMov32mi b rdx ctxOffFaultLen 0
+  let b := emitMov32mi b rdx ctxOffFaultKind faultKindUnsupported.toUInt32
+  let b := emitMov32ri b rax ExitCode.invalidCallTarget.toUInt32
+  emitJmpFixup b epilogueCommon
+
+/-- The prologue and the way to the first operation. -/
+def emitX64Entry (ir : PackedIrProg) (targets : FixedTargets) (entryTgt : UInt32) (fallthroughEntry : Bool)
+    (b : CodeBuf) : CodeBuf :=
+  if ir.getSlot ir.entryPc == .empty then
+    emitX64EmptyEntry (emitX64Prologue b entryTgt targets.refreshWinTables true targets.frameBias)
+      ir.entryPc.toUInt32 targets.epilogueCommon
+  else emitX64Prologue b entryTgt targets.refreshWinTables fallthroughEntry targets.frameBias
 
 /-- Emit shared epilogue (`tgtEpilogueCommon`):
     Entry: `eax = exit_code`, `rcx = halt_pc`, `r15 = final cu`, guest regs live, `[rsp+8] = ctx`,
@@ -525,7 +550,7 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   let b := emitJccRel32 b .ne 0
   let b := emitMov32mi b rdi ctxOffFaultKind 0
   let resumeOff := b.bytes.size
-  -- Reload `ctx` into `rdx`, refresh `regs[0..9]`, `r15 = ctx.cu`, and `rbp = stack_ptr + r10.toUInt32 - frame bias`.
+  -- Reload `ctx` into `rdx`, refresh `regs[0..9]`, `r15 = ctx.cu`, and `rbp = stack_ptr + (r10 - 0x200000000) - frame bias`.
   let b := emitMov64rr b rdx rdi
   let b := emitMov64rm b rbx rdx 0
   let b := emitMov64rm b rdi rdx 8
@@ -539,7 +564,8 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   let b := emitMov64rm b r14 rdx 72
   let b := emitMov64rm b r15 rdx ctxOffCu
   let b := emitMov64rm b rax rsp r10Off
-  let b := emitMov32rr b rbp rax
+  let b := emitMov64ri b rbp 0xFFFFFFFE00000000
+  let b := emitAlu64rr b .add rbp rax
   let b := emitMov64rm b rcx rdx ctxOffStackPtr
   let b := emitX64PinFrame b rcx targets.frameBias
   -- Check `ctx.exit_code != 0`.
@@ -2127,8 +2153,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
   let entryTgt := resolveJumpTarget targets plan.entryPc.toNat
   let fallthroughEntry :=
     if n > 0 then headers[0]!.startPc == plan.entryPc else false
-  let st := initState.withCb fun b =>
-    emitX64Prologue b entryTgt targets.refreshWinTables fallthroughEntry targets.frameBias
+  let st := initState.withCb (emitX64Entry ir targets entryTgt fallthroughEntry)
   let edges := streamEdges ir headers getBlock
   let xmm := X64Xmm.plan ir n getBlock edges
   -- 2. Emit all hot `MachBlock`s in layout order.

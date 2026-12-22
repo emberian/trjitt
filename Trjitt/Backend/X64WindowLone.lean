@@ -186,7 +186,8 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
     rw [eoff]
     refine ⟨by rw [g2, hpc], g4, ?_, g6.1, g6.2.1, ⟨g6.2.2, fun hq => G'.framePos X g6 hq⟩⟩
     rw [g3, Arm64SliceSim.cu_pred_toInt (by omega)]; omega
-  · exact .inr (halts_of_run X g1 hL g2 g3)
+  · have hl := lone_local ho
+    exact .inr (halts_of_run X g1 (fun e => absurd e (stepPackedIr_slot_not_ok C.cold (by rw [C.pc]; exact hl.2.2.2) (by rw [C.pc]; exact hl.2.1) g1)) hL g2 g3)
 
 #trjitt_verify_axioms ride_lone
 

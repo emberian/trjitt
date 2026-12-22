@@ -1,5 +1,6 @@
 import Trjitt.Backend.X64NativeRun
 import Trjitt.Backend.X64ColdTakes
+import Trjitt.Backend.X64PairSlots
 
 /-!
 # From the cold descriptor through the copy
@@ -13,7 +14,7 @@ namespace Trjitt.Backend.X64Native
 open Trjitt.Backend.X64OpSimRegMacro
 open Trjitt.Backend.X64OpSimMacro (udiv64Clob sliceOp_macro sim_emitX64Op_constUdiv64)
 open Trjitt.Emit.ConstDiv (Udiv64Magic chooseUdiv64Magic)
-open Trjitt.Backend.X64ColdMacro (HaltsAt Alike Cacheless)
+open Trjitt.Backend.X64ColdMacro (HaltsAt Alike Cacheless PairAt pairInsns storePairInsns)
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -45,6 +46,49 @@ theorem Upto.of_go {p : MachPlan} {e pc f : Nat} {T : FixedTargets} (U : Upto ir
 theorem steps_slow {B : Nat} (p : MachPlan) (s : EmitState) (pc : Nat) :
     Leaves L s (slowOp ir p s pc) ∧ Tidy s (slowOp ir p s pc) ∧ Walk B s (slowOp ir p s pc) := ⟨inferInstance, inferInstance, inferInstance⟩
 
+/-- A pair in the copy: each access behind a check and a debit of its own. -/
+theorem go_pair {p : MachPlan} {e pc f : Nat} {T : FixedTargets} (h : pc < e) {i : Insn} {t : ColdOp.Token × ColdOp.Token} (hp : PairAt ir pc i t) :
+    emitX64ColdOocDesc.go ir p e T pc (f + 1) s = emitX64ColdOocDesc.go ir p e T (pc + 2) f
+      (slowOp ir p (tick (emitX64Op ir p (tick s pc) pc (IrOpView.ofInsn i) 1 0 false false false none) (pc + 1)) (pc + 1)) := by
+  obtain ⟨j, hp, -, -⟩ := hp
+  have h1 : ∀ {k : MacroKind} {ws r1 r2 r3 : UInt8} {a0 a1 : UInt32}, ¬ opCuMax (.macroOp k 2 2 2 ws r1 r2 r3 a0 a1) ≤ 1 := fun {k ws r1 r2 r3 a0 a1} => by
+    show ¬ 2 ≤ 1; decide
+  rw [emitX64ColdOocDesc.go, ite_eq_right (Nat.not_le.mpr h)]
+  unfold slowOp
+  rcases hp with hp | hp
+  · unfold pairInsns at hp
+    split at hp
+    case h_2 => cases hp
+    rename_i hs
+    split at hp
+    case h_2 => cases hp
+    rename_i ht
+    split at hp
+    case isFalse => cases hp
+    rename_i hq
+    simp only [Bool.and_eq_true, beq_iff_eq] at hq
+    obtain ⟨rfl, -⟩ := hq
+    cases hp
+    simp only [hs, ht, h1, show ∀ {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32}, (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1 == .empty) = false from rfl,
+      Bool.false_eq_true, ↓reduceIte]
+    rfl
+  · unfold storePairInsns at hp
+    split at hp
+    case h_2 => cases hp
+    rename_i hs
+    split at hp
+    case h_2 => cases hp
+    rename_i ht
+    split at hp
+    case isFalse => cases hp
+    rename_i hq
+    simp only [Bool.and_eq_true, beq_iff_eq] at hq
+    obtain ⟨rfl, -⟩ := hq
+    cases hp
+    simp only [hs, ht, h1, show ∀ {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32}, (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1 == .empty) = false from rfl,
+      Bool.false_eq_true, ↓reduceIte]
+    rfl
+
 /-- The price of a macro is taken. -/
 theorem pay_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {n : Nat} (hn : n < 2 ^ 31) {ms : X64Arch.MachineState}
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (s.withCb fun b => pay b n))
@@ -71,7 +115,7 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s)
     (U : Upto ir plan j [] (emitX64ColdOocDesc.go ir (drvInp plan).info plan.blocks[i]!.endPc.toNat T st.vm.pc (f + 1) s))
     (hd : Strides ir plan.blocks[i]!.startPc.toNat st.vm.pc) (hE : st.vm.pc < plan.blocks[i]!.endPc.toNat)
-    (hs : NativeSlot (ir.getSlot st.vm.pc)) (hle : st.vm.pc + (ir.getSlot st.vm.pc).slotSpan ≤ plan.blocks[i]!.endPc.toNat)
+    (hs : NativeSlot (ir.getSlot st.vm.pc) ∨ ∃ i t, PairAt ir st.vm.pc i t) (hle : st.vm.pc + (ir.getSlot st.vm.pc).slotSpan ≤ plan.blocks[i]!.endPc.toNat)
     (hcold : st.coldMidBlock = false) (G : Guest ir plan fast sys vm0 vmE st m.2) (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st m.1.1) :
     ∃ s', emitX64ColdOocDesc.go ir (drvInp plan).info plan.blocks[i]!.endPc.toNat T st.vm.pc (f + 1) s =
         emitX64ColdOocDesc.go ir (drvInp plan).info plan.blocks[i]!.endPc.toNat T (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) f s' ∧
@@ -91,6 +135,51 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
       stepPackedIr ir sys st = stepMacroCond { st with coldMidBlock := false } cost f next →
       Spent arch a ir plan fast vmE j (st.vm.pc + q) q st mt.1 → Goes1 H plan fast vm0 vmE e pcN st m := fun r h1 h2 h3 h4 h5 h6 h7 h =>
     .after r (.inr (spent_moves X hj (m := (_, m.2)) h4 h (cond_short h1 h2 h5 h7) rfl (h6 _) (rung_zero h5 (by omega))))
+  rcases hs with hs | ⟨i', t, hp⟩
+  rotate_left
+  · have h2 := hp.halves X.cov.wf.toPackedIrWf X.cov.wf.operands hlt
+    obtain ⟨-, -, lt2, -, -⟩ := (hp.macro X.cov.wf.toPackedIrWf X.cov.wf.operands hlt).words
+    rw [h2.span.1]
+    rw [go_pair hE hp] at U ⊢
+    obtain ⟨x, hx⟩ : ∃ x, x = emitX64Op ir (drvInp plan).info (tick s st.vm.pc) st.vm.pc (IrOpView.ofInsn i') 1 0 false false false none := ⟨_, rfl⟩
+    rw [← hx] at U ⊢
+    have U3 := U.of_go
+    have o3 := steps_slow (ir := ir) (L := []) (B := fixedIds ir (drvInp plan)) (drvInp plan).info (tick x (st.vm.pc + 1)) (st.vm.pc + 1)
+    have U2 := U3.back o3.1 o3.2.1 o3.2.2
+    have o2 := steps_tick (L := []) (B := fixedIds ir (drvInp plan)) x (st.vm.pc + 1)
+    have U1 := U2.back o2.1 o2.2.1 o2.2.2
+    have o1 : Leaves [] (tick s st.vm.pc) x ∧ Tidy (tick s st.vm.pc) x ∧ Walk (fixedIds ir (drvInp plan)) (tick s st.vm.pc) x := by
+      rw [hx]; exact ⟨inferInstance, inferInstance, inferInstance⟩
+    have w1 := w.trans (steps_tick (L := []) s st.vm.pc).2.2
+    have wx := w1.trans o1.2.2
+    refine ⟨_, rfl, (wx.trans o2.2.2).trans o3.2.2, ?_⟩
+    have live : LiveIn arch a ir plan vmE _ st 0 m.1.1 := ⟨C.rel, C.at_, C.inv.mem⟩
+    obtain ⟨k, mt, r1, r2⟩ := tick_run X hj w (U1.back o1.1 o1.2.1 o1.2.2) C
+    rcases r2 with ⟨h0, r2⟩ | ⟨h0, r2⟩
+    · exact dry r1 h0 r2
+    have run := X64Arch.stepN_oracle_of_machine arch H m.2 r1
+    have pos := posOf h0
+    have ends : ∀ {code : ExitCode} {vm vm' : VmState} {mu : X64Arch.MachineState} {K : Nat}, HaltsAt ir sys code vm' st → Alike code vm vm' → code ≠ .ok →
+        StepN (arch.oracleMachine H) K m (mu, m.2) → HaltRel a code vm mu.1 → Goes1 H plan fast vm0 vmE
+          (slowOp ir (drvInp plan).info (tick x (st.vm.pc + 1)) (st.vm.pc + 1)) (st.vm.pc + 2) st m := fun q1 q2 q3 q4 q5 =>
+      .inr (.inr (ends_of_run X (.now q1) q2 q3 live q4 q5))
+    rcases pair_first (m := (mt, m.2)) (cu := 0) (bmax := 1) X G.valid G.cacheless (placed_ooc hF X.starts hj) (copy_tasks hj) w1 (by decide) (Nat.le_refl 1) hp hx
+      U1.walk hlt hcold (by omega) r2 with ⟨st1, m1, k1, q1, hv1, q2, C1⟩ | ⟨code, vm, vm', m1, k1, q1, q2, q3, q4, q5⟩
+    case inr => exact ends q1 q2 q3 (run.trans q4) q5
+    obtain ⟨k2, m2, p1, p2⟩ := tick_run (st := st1) (ms := m1) X hj wx U2 (Cursor.host C1)
+    have run2 := (run.trans q2).trans (X64Arch.stepN_oracle_of_machine arch H m.2 p1)
+    have hsz : 11 ≤ st.vm.regs.size := C.rel.1.2.1
+    rcases p2 with ⟨g0, p2⟩ | ⟨g0, p2⟩
+    · obtain ⟨vm', q3, q4⟩ := pair_dry X G.cacheless hp hlt hcold hsz q1 g0
+      obtain ⟨mu, k3, q5, q6⟩ := spent_halts (vm' := st1.vm) X hj lt2 p2 rfl C1.pc zero_sub
+      exact ends q3 q4 (by decide) (run2.trans (X64Arch.stepN_oracle_of_machine arch H m.2 q5)) q6
+    · have hp1 := C1.pc
+      have E := op_end (m := (m2, m.2)) (st := st1) X hj hv1 (wx.trans o2.2.2) (by rw [hp1]; exact U3) rfl (by rw [hp1]; exact h2.copy2) (by rw [hp1]; exact lt2) C1.cold g0 p2
+      rcases pair_join (m := (m2, m.2)) X G.cacheless hp hlt hcold hsz (copy_tasks hj) q1 hp1 C1.cold hv1 E with
+        ⟨st', mu, k', t1, t2, t3⟩ | ⟨code, vm, vm', mu, k', t1, t2, t3, t4, t5⟩
+      · rw [hp1] at t3
+        exact .inl ⟨2, st', _, mu, t1, run2.trans t2, G.step h0 hlt hcold h2.loc t1, t3⟩
+      · exact ends t1 t2 t3 (run2.trans t4) t5
   generalize hop : ir.getSlot st.vm.pc = op at hs hle ⊢
   cases hs with
   | op h =>
@@ -133,7 +222,7 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     have hL : LiveIn arch a ir plan vmE (offAt ir plan (tick s st.vm.pc)) st 1 mt.1 := ⟨r2.rel, r2.at_, r2.inv.mem⟩
     rcases exit_run (sys := sys) (b0 := false) (b1 := false) (bmax := 1) (cu := 0) hF X.starts X.cov.wf X.abi X.room X.img (Nat.le_refl 1) (by decide) hop G.leaf h0 hlt hcold
       (w1.targets.trans P.targets) St.good.wf ext tk hL with ⟨g1, g2⟩ | ⟨g0, g1, g2⟩
-    · exact halts_of_exec (m := (mt, m.2)) X g1 hL g2
+    · exact halts_of_exec (m := (mt, m.2)) X g1 hL (g2.mono fun _ ht => ⟨ht.1, fun _ => ht.2⟩)
     · obtain ⟨k, mu, r1, r2⟩ := of_execReach arch g2 mt.2
       have G' : Guest ir plan fast sys vm0 vmE { vm := returnedVm st st.vm.frames.back! } m.2 :=
         ⟨G.entry, G.cover, .cont G.reach g1, G.side, fun hc => by rw [G.leaf hc] at g0; exact absurd g0 (by decide), G.stack,
@@ -326,7 +415,7 @@ theorem strides_next {x y : Nat} (h : Strides ir x y) (hlt : x < y) : Strides ir
 
 /-- **The slots of the copy, one after the other.** -/
 theorem copy_run (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size) (hj : j < plan.coldOocDescs.size) {T : FixedTargets}
-    (slots : ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → NativeSlot (ir.getSlot q)) :
+    (slots : ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → NativeSlot (ir.getSlot q) ∨ ∃ i t, PairAt ir q i t) :
     ∀ (f : Nat) (s : EmitState) (st : PackedIrState) (m : X64Arch.MachineState × HostSide),
     Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s →
     copyS1 ir plan j = (emitX64ColdOocDesc.go ir (drvInp plan).info plan.blocks[i]!.endPc.toNat T st.vm.pc f s).withCb
@@ -341,7 +430,11 @@ theorem copy_run (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
   | succ f ih =>
     intro s st m w hS hd hl hE hf hcold G C
     have hs := slots _ hd hE
-    have hst := hs.stride
+    have hst : (ir.getSlot st.vm.pc).slotStride = (ir.getSlot st.vm.pc).slotSpan := by
+      rcases hs with hs | ⟨i', t, hp⟩
+      · exact hs.stride
+      · have h2 := (hp.halves X.cov.wf.toPackedIrWf X.cov.wf.operands (Nat.lt_of_lt_of_le hE (X.bounds hi).le)).span
+        rw [h2.1, h2.2.1]
     have hl' : Strides ir (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) plan.blocks[i]!.endPc.toNat := by
       rw [← hst]; exact strides_next hl hE
     have hd' : Strides ir plan.blocks[i]!.startPc.toNat (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) := by rw [← hst]; exact hd.snoc
@@ -393,7 +486,7 @@ theorem native_desc {d : ColdOocBlockDesc} (hd : plan.coldOocDescs[j]! = d) (hnp
 theorem native_moves (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size) (hnp : ¬ PureDesc ir (X64Stream.header plan.blocks[i]!))
     (hno : X64ColdBroke.coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = false)
     (hl : Strides ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat)
-    (slots : ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → NativeSlot (ir.getSlot q))
+    (slots : ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → NativeSlot (ir.getSlot q) ∨ ∃ i t, PairAt ir q i t)
     (G : Guest ir plan fast sys vm0 vmE st m.2) (A : AtCold arch a ir plan fast vmE i st m.1.1) : Moves arch a ir plan fast H vm0 st m := by
   have hF := X.cov.fits
   obtain ⟨j, hj, eD, hL⟩ := A.live

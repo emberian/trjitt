@@ -123,16 +123,16 @@ theorem nop_view (p : PackedIrProg) (sys : SyscallHandler) {st : PackedIrState} 
 /-- The outcomes a word of a run can have. -/
 def WordOut (st : PackedIrState) : PackedStepOutcome → Prop
   | .cont st' => ¬ st.vm.cu ≤ 0 ∧ Straightened st st'
-  | .halt _ _ => True
+  | .halt code _ => code ≠ .ok
   | _ => False
 
 theorem wordOut_cont {st st' : PackedIrState} (h : ¬ st.vm.cu ≤ 0) (h' : Straightened st st') : WordOut st (.cont st') := ⟨h, h'⟩
-theorem wordOut_halt {st : PackedIrState} {code : ExitCode} {vm : VmState} : WordOut st (.halt code vm) := trivial
+theorem wordOut_halt {st : PackedIrState} {code : ExitCode} {vm : VmState} (h : code ≠ .ok) : WordOut st (.halt code vm) := h
 
 theorem ColdTok.step {p : PackedIrProg} {tok : Token} (h : ColdTok p.version tok) (sys : SyscallHandler)
     (st : PackedIrState) : WordOut st (stepToken p sys tok st false) := by
   by_cases hz : st.vm.cu ≤ 0
-  · rw [stepToken, ite_eq_left hz]; exact wordOut_halt
+  · rw [stepToken, ite_eq_left hz]; exact wordOut_halt (by decide)
   rw [stepToken, ite_eq_right hz]
   cases h with
   | nop =>
@@ -148,7 +148,7 @@ theorem ColdTok.step {p : PackedIrProg} {tok : Token} (h : ColdTok p.version tok
       first
         | exact wordOut_cont hz ⟨rfl, size_set! _ _ _, rfl, rfl, extMemLayoutEq_refl _⟩
         | (split <;> rename_i heq <;> first
-            | exact wordOut_halt
+            | exact wordOut_halt (by decide)
             | exact wordOut_cont hz ⟨rfl, size_set! _ _ _, rfl, rfl, extMemLayoutEq_refl _⟩
             | exact wordOut_cont hz ⟨rfl, rfl, rfl, rfl, extMemLayoutEq_guestMem_storeWithCfg heq⟩)
 
@@ -159,6 +159,37 @@ structure Ran (st st' : PackedIrState) (k : Nat) : Prop where
   frames : st'.vm.frames = st.vm.frames
   cold   : st.coldMidBlock = false → st'.coldMidBlock = false
   layout : ExtMemLayoutEq st.vm.mem st'.vm.mem
+
+/-- No word of a run is an `exit`, so none ends it with `ok`. -/
+theorem runToks_not_ok {p : PackedIrProg} (sys : SyscallHandler) : ∀ {toks : List Token} {st : PackedIrState} {code : ExitCode} {vm : VmState},
+    (∀ t ∈ toks, ColdTok p.version t) → runToks p sys toks st = .halt code vm → code ≠ .ok := by
+  intro toks
+  induction toks with
+  | nil => intro _ _ _ _ h; cases h
+  | cons tok rest ih =>
+    intro st code vm ht h
+    have hg := (ht tok List.mem_cons_self).step sys st
+    rw [runToks] at h
+    cases ho : stepToken p sys tok st false with
+    | cont st1 => rw [ho] at h; exact ih (fun t h' => ht t (List.mem_cons_of_mem _ h')) h
+    | halt c v => rw [ho] at h hg; cases h; exact hg
+    | contSpan => rw [ho] at h; cases h
+    | haltSpan => rw [ho] at h; cases h
+
+theorem replay_not_ok {p : PackedIrProg} (sys : SyscallHandler) : ∀ {toks : List Token} {st : PackedIrState} {code : ExitCode} {vm : VmState},
+    (∀ t ∈ toks, ColdTok p.version t) → replay p sys toks st = .halt code vm → code ≠ .ok := by
+  intro toks
+  induction toks with
+  | nil => intro _ _ _ _ h; cases h; decide
+  | cons tok rest ih =>
+    intro st code vm ht h
+    have hg := (ht tok List.mem_cons_self).step sys st
+    rw [replay] at h
+    cases ho : stepToken p sys tok st false with
+    | cont st1 => rw [ho] at h; exact ih (fun t h' => ht t (List.mem_cons_of_mem _ h')) h
+    | halt c v => rw [ho] at h hg; cases h; exact hg
+    | contSpan => rw [ho] at h; cases h; decide
+    | haltSpan => rw [ho] at h; cases h; decide
 
 theorem runToks_ran {p : PackedIrProg} (sys : SyscallHandler) : ∀ {toks : List Token} {st st' : PackedIrState},
     (∀ t ∈ toks, ColdTok p.version t) → runToks p sys toks st = .cont st' → Ran st st' toks.length := by

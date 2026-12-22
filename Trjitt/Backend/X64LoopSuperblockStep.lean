@@ -165,7 +165,7 @@ theorem copy_body {xmm : X64Xmm.Plan} {ePc pc cu pcE cuE len : Nat} {s e : EmitS
       ∃ (j : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), LPath ir sys j st st' ∧ StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
         ((j + cu = cuE ∧ Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
             (x64RemapOff cb offs e.cb.bytes.size) (bmax - cuE) pcE st' mt.1) ∨
-          RunHalt a H ir.cfg L top S1 cb offs tid ir st' mt g) := by
+          LoopOp (ir.getSlot st'.vm.pc) ∧ st'.coldMidBlock = false ∧ RunHalt a H ir.cfg L top S1 cb offs tid ir st' mt g) := by
   induction h with
   | nil s pc cu => exact fun _ _ st ms C => ⟨0, st, ms, 0, .refl _, .zero _, .inl ⟨Nat.zero_add _, C⟩⟩
   | @cons s e pc cu pcE cuE len hq hlt hr ih =>
@@ -208,7 +208,7 @@ theorem copy_body {xmm : X64Xmm.Plan} {ePc pc cu pcE cuE len : Nat} {s e : EmitS
       obtain ⟨j, st'', mu, k', p1, p2, p3⟩ := ih hcost (h0.trans hw1) h1 st' mt C'
       exact ⟨j + c, st'', mu, k + k', .step hcu (by rw [hpc]; exact hlt) C.cold hop t1 d2 (by omega) p1, t2.trans p2,
         p3.imp_left fun ⟨e1, C2⟩ => ⟨by omega, C2⟩⟩
-    · exact ⟨0, st, ms, 0, .refl _, .zero _, .inr hh⟩
+    · exact ⟨0, st, ms, 0, .refl _, .zero _, .inr ⟨by rw [hpc]; exact .inl hsup, C.cold, hh⟩⟩
 
 /-! ## The latch -/
 
@@ -304,7 +304,7 @@ theorem iter_run {t : LoopSuperblock.Tail} {blk : MachBlock} {s : EmitState} {id
           (if (tkn != inv) then x64RemapOff cb offs offs[id.toNat]!.toNat
            else x64RemapOff cb offs (emitIteration ir plan s blk t (some (id, inv))).cb.bytes.size) 0
           (if tkn then t.target else blk.endPc.toNat) st' mt.1) ∨
-        RunHalt a H ir.cfg L top S1 cb offs tid ir st' mt g) := by
+        LoopOp (ir.getSlot st'.vm.pc) ∧ st'.coldMidBlock = false ∧ RunHalt a H ir.cfg L top S1 cb offs tid ir st' mt g) := by
   obtain ⟨hT1, hT2, hT3⟩ := hch.tail_end
   obtain ⟨w1, w2, w3⟩ := chain_walk hch
   have hle := hch.le_tail

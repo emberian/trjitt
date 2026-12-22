@@ -447,7 +447,7 @@ theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a
       | .cont vm' => g = .of vm' ∧ ∃ HL', AbiWf (movedAbi a HL') ∧
           Live arch.profile (movedAbi a HL') img ver cfg vm' bias ret thunk (off (lid n 21)) { vm := vm' } 0 t ∧
           t.cpu.gpr.rdx = BitVec.ofNat 64 (st.vm.pc + 1)
-      | .halt ec vm' => HaltRel a ec { vm' with pc := st.vm.pc } t) := by
+      | .halt ec vm' => ec ≠ .ok ∧ HaltRel a ec { vm' with pc := st.vm.pc } t) := by
   obtain ⟨hL, hax, hcx, h16, c1, c2, c3, -⟩ := h
   have hB := hL.between hwf
   obtain ⟨hb0, ha0, HL, hI⟩ := hL

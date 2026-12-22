@@ -216,7 +216,7 @@ theorem goes_end (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
       (.inr ⟨hb1.2.2, hBd.lands X.heads hd hE hb1.1 hb1.2.1 hb1.2.2⟩) ⟨C'.rel, C'.at_, C'.inv.mem⟩
   · right
     obtain ⟨code, vm', mt, k, r1, r2, r3⟩ := runHalt_haltRel hF X.abi X.room X.img (copy_tasks hj) hh
-    exact halts_of_run X r1 ⟨C.rel, C.at_, C.inv.mem⟩ r2 r3
+    exact halts_of_run X r1 (fun e => absurd e (stepPackedIr_slot_not_ok hcold hloc.2.2.2 hloc.2.1 r1)) ⟨C.rel, C.at_, C.inv.mem⟩ r2 r3
 
 /-- A macro step that computes in registers, whatever the guest has beyond its price. -/
 theorem goes_span (X : Setting arch a ir plan fast H) {e : EmitState} {n c pcN : Nat} (hloc : Local (ir.getSlot st.vm.pc))

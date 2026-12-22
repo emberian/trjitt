@@ -456,11 +456,16 @@ def throughB (g : WindowGuardPlan) (ws : UInt8) (w : MemWidth) (base : Sbpf.Reg)
   g.winSlot == ws && g.baseReg == base && decide (g.minOff.toInt + (delta.toNat : Int) = off.toInt) &&
     decide (delta.toNat + w.bytes.toNat ≤ g.span.toNat) && (!wr || g.writable)
 
-/-- A paired load through one of the guards `gs`. -/
+/-- A paired access through one of the guards `gs`. -/
 def pairB (ir : PackedIrProg) (gs : List WindowGuardPlan) (pc : Nat) : IrOpView → Bool
   | .macroOp .winLoadPair64 2 2 2 ws _ _ _ a0 _ => match ir.getSlot (pc + 1) with
     | .fastWinLoad _ .b8 _ base off _ => decide (a0.toNat < 2 ^ 16) && ((gs.any fun g => g.winSlot == ws && (g.baseReg == base &&
         (decide (g.minOff.toInt + (a0.toNat : Int) + 8 = off.toInt) && decide (a0.toNat + 16 ≤ g.span.toNat)))) && X64ColdMacro.windowlessB ir)
+    | _ => false
+  | .macroOp .winStorePair64 2 2 2 ws _ _ _ a0 _ => match ir.getSlot (pc + 1) with
+    | .fastWinStoreReg _ .b8 base _ off _ => (decide (a0.toNat < 2 ^ 16) && decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8)) &&
+        ((gs.any fun g => g.winSlot == ws && (g.baseReg == base && (g.writable &&
+          (decide (g.minOff.toInt + (a0.toNat : Int) + 8 = off.toInt) && decide (a0.toNat + 16 ≤ g.span.toNat))))) && X64ColdMacro.windowlessB ir)
     | _ => false
   | _ => false
 
@@ -476,6 +481,13 @@ theorem pairB_sound {ir : PackedIrProg} {fast : Bool} {F : Nat} {xmm : X64Xmm.Pl
       obtain ⟨d1, rfl⟩ := fin_reg hw.1.1.1.1.2
       obtain ⟨d2, rfl⟩ := fin_reg hw.1.1.1.2
       exact .pair (X64ColdMacro.windowlessB_sound wf hn) g hg d1 d2 _ _ _ _ _ _ _ hin ho hs hd
+    · cases h
+  · split at h
+    · rename_i hin
+      simp only [Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true, beq_iff_eq] at h
+      obtain ⟨⟨hd, hlow⟩, ⟨g, hg, rfl, rfl, hwr, ho, hs⟩, hn⟩ := h
+      simp only [IrOpView.operandOk, macroOperandOk, rregOk, Bool.and_eq_true, decide_eq_true_eq] at hw
+      exact .storePair (X64ColdMacro.windowlessB_sound wf hn) g hg _ _ hw.1.1.1.1.2 hw.1.1.1.2 _ _ _ _ _ _ _ hin ho hs hd hlow hwr
     · cases h
   · cases h
 
@@ -699,11 +711,11 @@ def guardSlotB (ir : PackedIrProg) (fast : Bool) (xmm : X64Xmm.Plan) (K : Array 
 /-- The replay of the slots `[s, e)`: on the shared stepper if it takes them, else as an unguarded copy. -/
 def replayB (ir : PackedIrProg) (s e : Nat) : Bool :=
   if coldTakes ir s e 0 then wholeAll ir e (e - s) s
-  else walkAll ir (fun _ op => match op with | .macroOp .winLoadPair64 .. => false | _ => true) e (e - s + 1) s
+  else walkAll ir (fun q op => match op with | .macroOp .winLoadPair64 .. | .macroOp .winStorePair64 .. => X64ColdMacro.pairAtB ir q | _ => true) e (e - s + 1) s
 
 theorem replayB_sound {ir : PackedIrProg} (hw : PackedIrWf ir) (wf : OperandWf ir) {s e : Nat} (hn : e ≤ ir.numSlots) (h : replayB ir s e = true) :
     (coldTakes ir s e 0 = true ∧ ∀ q, s ≤ q → q < e → X64ColdMacro.MacroIn ir e q) ∨
-      (coldTakes ir s e 0 = false ∧ ∀ q, Strides ir s q → q < e → Pairless (ir.getSlot q)) := by
+      (coldTakes ir s e 0 = false ∧ ∀ q, Strides ir s q → q < e → Pairless (ir.getSlot q) ∨ ∃ i t, X64ColdMacro.PairAt ir q i t) := by
   unfold replayB at h
   split at h
   · rename_i ht
@@ -711,11 +723,19 @@ theorem replayB_sound {ir : PackedIrProg} (hw : PackedIrWf ir) (wf : OperandWf i
   · rename_i ht
     refine .inr ⟨by simpa using ht, fun q hq hlt => ?_⟩
     have := walkAll_sound _ _ h q hq hlt
-    generalize ir.getSlot q = op at this ⊢
-    unfold Pairless
-    split
-    · cases this
-    · trivial
+    revert this
+    generalize ir.getSlot q = op
+    intro this
+    split at this
+    · exact .inr (X64ColdMacro.pairAtB_sound this)
+    · exact .inr (X64ColdMacro.pairAtB_sound this)
+    · rename_i h1 h2
+      left
+      unfold Pairless
+      split
+      · exact h1 _ _ _ _ _ _ _ _ _ rfl
+      · exact h2 _ _ _ _ _ _ _ _ _ rfl
+      · trivial
 
 /-- Block `i` takes window checks from the block in front of it. -/
 def takesB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool := i != 0 && routedAt ir (drvInp plan) (i - 1)
@@ -989,7 +1009,7 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast :
   entryB (clearAt ir (drvInp plan) i) (K.getD s []) &&
   walkAll ir (fun _ => opB fast) e (e - s + 1) s &&
   (decide (c ≤ 1) || isPureFixedSlotOocBlock ir s e || (coldAll ir (e - s) s && coldTakes ir s e c) ||
-    (!coldTakes ir s e c && walkTo ir (fun _ => nativeB) e (e - s + 1) s))
+    (!coldTakes ir s e c && walkTo ir (fun q op => nativeB op || X64ColdMacro.pairAtB ir q) e (e - s + 1) s))
 
 /-! ## Indirect calls -/
 
@@ -1078,7 +1098,8 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
       · exact .inl (.inr h5)
       · exact .inr (.inl ⟨fun pc a b => coldAll_sound wf.toPackedIrWf wf.operands hv.2.1 _ _ h5 pc a ⟨by omega, b⟩, h6⟩)
       · obtain ⟨w1, w2⟩ := walkTo_sound _ _ h6
-        exact .inr (.inr ⟨by simpa using h5, w1, fun q hq hlt => nativeB_sound (wf.operands q (by omega)) (w2 q hq hlt)⟩)
+        exact .inr (.inr ⟨by simpa using h5, w1, fun q hq hlt =>
+          (Bool.or_eq_true _ _ ▸ w2 q hq hlt : _ ∨ _).imp (nativeB_sound (wf.operands q (by omega))) X64ColdMacro.pairAtB_sound⟩)
   exact ⟨⟨wf, canon, h.1, fits, h.2.1, fixed, fun i hi => (key i hi).1, midB_sound h.2.2.2⟩, fun i hi => (key i hi).2⟩
 
 #trjitt_verify_axioms midB_sound

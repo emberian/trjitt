@@ -29,23 +29,12 @@ open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64EntryLive Trjitt.Backend.X64Wh
 open Trjitt.Backend.X64ReturnSites Trjitt.Backend.PlanFlow Trjitt.Backend.X64XmmProofs
 open Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.X64OpSimWinGuard Trjitt.Backend.X64WinProbeSite
 open Trjitt.Backend.X64ColdSlice Trjitt.Backend.X64ColdBroke
+open Trjitt.Backend.X64Native (ends_of_run)
 
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
 
 /-! ## The slice -/
-
-/-- The guest halts some steps on, and the host reports it. -/
-theorem ends_of_run (X : Setting arch a ir plan fast H) {vmE vm : VmState} {off n k : Nat} {st : PackedIrState}
-    {vm' : VmState} {code : ExitCode} {m m' : X64Arch.MachineState × HostSide} (hf : Fated ir sys code vm' st) (al : X64ColdMacro.Alike code vm vm')
-    (hL : LiveIn arch a ir plan vmE off st n m.1.1) (run : StepN (arch.oracleMachine H) k m m')
-    (hh : HaltRel a code vm m'.1.1) : Ends arch a ir H st m := by
-  obtain ⟨a1, a2, a3⟩ := al
-  have o := X64WholeSim.Observed.of_haltRel hh
-  refine ⟨code, vm', hf, k, m', ?_, run, o.clean, o.exit, o.abort, by rw [a2]; exact o.cu, by rw [a1]; exact o.haltPc, fun e => by rw [a3 e]; exact o.r0 e⟩
-  cases run with
-  | zero => exact absurd hh (live_not_halted X.abi X.room hL)
-  | succ _ _ => omega
 
 /-- **A guarded slice.** -/
 theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i) {i : Nat}
@@ -165,7 +154,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
     have run2 := run.trans run'
     unfold SliceEnd at r
     rw [estop] at r
-    rcases r with ⟨t1, p, p2, pf, ⟨q1, v, qv⟩⟩ | ⟨code, vm, vm', hf, al, hh⟩
+    rcases r with ⟨t1, p, p2, pf, ⟨q1, v, qv⟩⟩ | ⟨code, vm, vm', hf, al, hc, hh⟩
     · left
       have p1 := p.pc
       rw [show blockCuSum ir (replayOf ir plan i s sl g0 g1).startPc.toNat (guardStop ir plan i g1 sl) = cost from hcost] at pf q1
@@ -183,7 +172,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
         obtain ⟨o, ho, -, -⟩ := frame_access (a := arch) (ms := mt'.1) hI' (G'.framePos X ⟨r1, r2, HL', hI'⟩ (hfast f hf))
           (x64FrameBias_bound _ _) (h.repair f hf).2.2
         exact ⟨_, FrameGuest.load_stack (cfg := ir.cfg) X.cov.wf.noGaps ho⟩
-    · exact .inr (.inr (ends_of_run X hf al hL0 run2 hh))
+    · exact .inr (.inr (ends_of_run X hf al hc hL0 run2 hh))
   -- behind the guards: the copies, and the body
   have rest : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout} {x : EmitState}, StepN (arch.oracleMachine H) k m (mt, m.2) →
       guardsPart ir plan i s sl g0 g1 = saveWindows x (hintAt ir plan sl.startPc.toNat) → Walk (fixedIds ir (drvInp plan)) s x →

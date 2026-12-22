@@ -138,14 +138,15 @@ theorem jmp_haltRel (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size �
     (hcx : t.cpu.gpr.rcx = BitVec.ofNat 64 st.vm.pc) (he : off epi < img.size)
     (hc : CodeBuf.SliceAt img k ((jmpRel32 (rel32Disp (k + 5) (off epi))).map byteToU8)) {bE : CodeBuf}
     (hem : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    ExecReach arch.profile t (HaltRel a ec { st.vm with cu := st.vm.cu - 1 }) := by
+    ExecReach arch.profile t (fun u => HaltRel a ec { st.vm with cu := st.vm.cu - 1 } u ∧ X64ProgramMem.HostReads a st.vm.mem u) := by
   have hB := h.between hwf
   obtain ⟨p, p1, p2, x⟩ := Between.exitSite (refund := 0) hwf hroom himg hB
   have z : RunIn arch.profile a img 0 t := ⟨hwf, x.env, by omega⟩
   have h0 := CS.start (lo := 0) (c := false) (F := []) z hB.rip (fun _ hf => nomatch hf)
   refine ExecReach.step (h0.jmp z _ he hc) fun s1 h1 => ?_
-  exact ExecReach.of_steps (epilogue_haltRel arch.profile a _ _ _ _ _ p s1 hwf hem h1.rip
-    (epilogueEntry_of_run hwf x (Nat.zero_le _) h1 (fun _ => rfl) (by simp) rfl hax hcx))
+  exact ExecReach.of_steps ((epilogue_run arch.profile a _ _ _ _ _ p s1 hwf hem h1.rip
+    (epilogueEntry_of_run hwf x (Nat.zero_le _) h1 (fun _ => rfl) (by simp) rfl hax hcx)).mono fun u hu =>
+      ⟨hu.1, h.reads hwf (EndKept.of_run h1.wrote (Nat.zero_le _) hu.2)⟩)
 
 /-! ## The dispatch, for the last cases -/
 
@@ -226,7 +227,7 @@ theorem exit_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
     (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hsites : RetSites a img off ret thunk)
     (hm : mid.isSome = true) (hcu : ¬ st.vm.cu ≤ 0) {w : Nat} (hW : WordAt img w ⟨coldOpcExit, 0, 0, 0, 0⟩)
     (h : AtWord arch.profile ver cfg a img vmE bias ret thunk (off (lid n 26)) w st s) :
-    ExecReach arch.profile s (fun t => (st.vm.frames.size = 0 ∧ HaltRel a .ok { st.vm with cu := st.vm.cu - 1 } t) ∨
+    ExecReach arch.profile s (fun t => (st.vm.frames.size = 0 ∧ HaltRel a .ok { st.vm with cu := st.vm.cu - 1 } t ∧ X64ProgramMem.HostReads a st.vm.mem t) ∨
       (st.vm.frames.size > 0 ∧ ∃ kR, Back a ret thunk st.vm.frames.back!.returnPc kR t ∧
         Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := returnedVm st st.vm.frames.back! } 0 t)) := by
   refine ExecReach.trans (to_tail I hMC hm hcu hW (show 25 < (coldOpcExit &&& coldOpcMask).toNat by decide)

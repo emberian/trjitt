@@ -354,7 +354,7 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir 
     (htk : TasksLe (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s) (sMid ir (drvInp plan)).1)
     (hL : LiveIn arch a ir plan vmE (offAt ir plan s) st (bmax - cu) ms.1) :
     (stepPackedIr ir sys st = .halt .ok { st.vm with cu := st.vm.cu - 1 } ∧
-      ExecReach arch.profile ms.1 (HaltRel a .ok { st.vm with cu := st.vm.cu - 1 })) ∨
+      ExecReach arch.profile ms.1 (fun t => HaltRel a .ok { st.vm with cu := st.vm.cu - 1 } t ∧ X64ProgramMem.HostReads a st.vm.mem t)) ∨
     (st.vm.frames.size > 0 ∧
       stepPackedIr ir sys st = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)) ∧
       ExecReach arch.profile ms.1 (CameBack arch a ir plan vmE { vm := returnedVm st st.vm.frames.back! })) := by
@@ -389,9 +389,9 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir 
         rw [e']; exact fixed_target h (by decide))
     obtain ⟨p, p1, p2, x⟩ := Between.exitSite hwf hroom himg (hL.between hwf)
     have z : RunIn arch.profile a (compileX64 ir plan).code 0 ms.1 := ⟨hwf, x.env, by omega⟩
-    exact exitTail_haltRel (F := []) hwf z x (Nat.zero_le _) (by omega) hpc32
+    refine ExecReach.mono (exitTail_haltRel (F := []) hwf z x (Nat.zero_le _) (by omega) hpc32
       (CS.start (lo := 0) (c := false) z hL.2.1.1 (fun _ h => nomatch h)) (fun _ => rfl) rfl rfl I (epi_inside h)
-      (epilogueAt_compiled h)
+      (epilogueAt_compiled h)) fun t ht => ⟨ht.1, hL.reads hwf ht.2⟩
   | true =>
     have E := exit_emits (ir := ir) (plan := hotPlan (drvInp plan)) (st := s) (pc := st.vm.pc) (bmax := bmax)
       (cuB := cu) (w0 := b0) (w1 := b1) (slow := false) (redirect := none) hcalls
@@ -455,7 +455,7 @@ theorem syscall_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : T
       | .cont vm' => g = .of vm' ∧ ∃ HL', AbiWf (movedAbi a HL') ∧
           LiveIn arch (movedAbi a HL') ir plan vm'
             (offAt ir plan (slotOut ir (hotPlan (drvInp plan)) bmax false false st.vm.pc cu s)) { vm := vm' } 0 t
-      | .halt ec vm' => HaltRel a ec { vm' with pc := st.vm.pc } t) := by
+      | .halt ec vm' => ec ≠ .ok ∧ HaltRel a ec { vm' with pc := st.vm.pc } t) := by
   have hn : ir.numSlots < 2 ^ 32 := hir.numSlots_lt
   have hrf : refundOf bmax cu = 0 := by unfold refundOf; omega
   have E := callSyscall_emits (ir := ir) (plan := hotPlan (drvInp plan)) (st := s) (pc := st.vm.pc) (bmax := bmax)

@@ -408,23 +408,41 @@ def exitTopItems (pc32 : UInt32) (refund : Nat) (epi : UInt32) : List Item :=
   optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund)) ++
     [.ins (mov32ri rcx pc32), .ins (alu32rr .xor rax rax), .rel [0xE9#8] epi]
 
+/-- From `s` to `t` memory changed only on the host stack and where the epilogue stores its results. -/
+def EndKept (a : X64Abi) (s t : State) : Prop :=
+  ∀ x : Addr, ¬ (a.stackBase.toNat ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + (a.stackDepth + 8)) →
+    ¬ (a.ctx.toNat ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 104) → ¬ (a.ctx.toNat + 192 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 200) →
+    t.proc.mm.mem.readByte x = s.proc.mm.mem.readByte x
+
+/-- A run on the host stack, and the epilogue behind it. -/
+theorem EndKept.of_run {lo hi : Nat} {s0 s t : State} (hw : Wrote (Zone a lo hi false) s0 s) (hhi : hi ≤ a.stackDepth + 8)
+    (h : CtxOnly a s.proc.mm.mem t.proc.mm.mem) : EndKept a s0 t := by
+  intro x h1 h2 h3
+  refine (h x h2 h3).trans (hw.frame.read x ?_)
+  rintro (hz | ⟨hz, -⟩)
+  · omega
+  · cases hz
+
 /-- **The last instructions of an `exit` at depth 0**: return the refund, load the halt pc and `ok`, and leave
     through the epilogue. -/
-theorem exitTail_haltRel {off : UInt32 → Nat} {vm : VmState} {kX refund p lo hi : Nat} {c : Bool} {s0 s : State}
+theorem exitTail_haltRel {off : UInt32 → Nat} {vm : VmState} {kX refund p lo hi : Nat} {s0 s : State}
     {g : Gprs} {F : List Fact} {pc32 epi : UInt32} {bE : CodeBuf} (hwf : AbiWf a) (z : RunIn prof a img hi s0)
     (x : ExitSite prof a img vm refund p s0) (hhi : hi ≤ p) (hrefund : refund < 2 ^ 31) (hpc : vm.pc = pc32.toNat)
-    (h : CS a lo hi c s0 kX g F s) (hregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
+    (h : CS a lo hi false s0 kX g F s) (hregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
     (hcu : g.r15 = s0.cpu.gpr.r15) (hsp : g.rsp = s0.cpu.gpr.rsp)
     (hcode : ItemsAt img off kX (exitTopItems pc32 refund epi)) (hepi : off epi < img.size)
-    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) : ExecReach prof s (HaltRel a .ok vm) := by
+    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
+    ExecReach prof s (fun t => HaltRel a .ok vm t ∧ EndKept a s0 t) := by
   obtain ⟨d1, d2⟩ := itemsAt_append.mp hcode
   obtain ⟨d2, d3, d4, -⟩ := d2
   kruns h.optAdd z _ x64Cu _ (optRefund_zero refund) d1 => s3 h3
   krun h3.mov32ri z rcx pc32 d2 => s4 h4
   krun h4.xorSelf z rax d3 => s5 h5
   krun h5.jmp z (off epi) hepi d4 => s6 h6
-  refine ExecReach.of_steps (epilogue_haltRel prof a img bE (off epi) _ _ p s6 hwf hemE
-    h6.rip (epilogueEntry_of_run hwf x hhi h6 (fun i => ?_) ?_ hsp ?_ ?_))
+  have hfit := x.spFits
+  refine ExecReach.of_steps ((epilogue_run prof a img bE (off epi) _ _ p s6 hwf hemE
+    h6.rip (epilogueEntry_of_run hwf x hhi h6 (fun i => ?_) ?_ hsp ?_ ?_)).mono fun t ht =>
+      ⟨ht.1, EndKept.of_run h6.wrote (by omega) ht.2⟩)
   · rw [← hregs i]
     match i with
     | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
@@ -438,7 +456,7 @@ theorem exitTail_haltRel {off : UInt32 → Nat} {vm : VmState} {kX refund p lo h
     rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
     rfl
 
-/-- **`exit` at depth 0 in a program with internal calls**: the C caller sees `ok`. -/
+/-- **`exit` at depth 0 in a program with internal calls**: the C caller sees `ok`, and guest memory where it was. -/
 theorem exit_top_haltRel {off : UInt32 → Nat} {kX refund : Nat} {s0 : State}
     {pc32 exitTop epi : UInt32} {bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
@@ -449,7 +467,7 @@ theorem exit_top_haltRel {off : UInt32 → Nat} {kX refund : Nat} {s0 : State}
     (hstub : ItemsAt img off (off exitTop) (exitTopItems pc32 refund epi))
     (htop : off exitTop < img.size) (hepi : off epi < img.size)
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    ExecReach prof s0 (HaltRel a .ok { st.vm with cu := st.vm.cu - 1 }) := by
+    ExecReach prof s0 (fun t => HaltRel a .ok { st.vm with cu := st.vm.cu - 1 } t ∧ EndKept a s0 t) := by
   obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
   have hdep : load64 s0.proc.mm.mem (a.stackBase.add (p + 40)) = 0#64 := by
     have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames

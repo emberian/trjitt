@@ -100,7 +100,7 @@ theorem exit_slot {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
     (st.vm.frames.size = 0 ∧
       stepPackedIr ir sys st = .halt .ok { st.vm with cu := st.vm.cu - 1 } ∧
-      ExecReach arch.profile s0 (HaltRel a .ok { st.vm with cu := st.vm.cu - 1 })) ∨
+      ExecReach arch.profile s0 (fun t => HaltRel a .ok { st.vm with cu := st.vm.cu - 1 } t ∧ EndKept a s0 t)) ∨
     (st.vm.frames.size > 0 ∧
       stepPackedIr ir sys st = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)) ∧
       ExecReach arch.profile s0 (fun s => ∃ kR,

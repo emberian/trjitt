@@ -827,15 +827,184 @@ theorem pair_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots
             refine ⟨_, .inr ⟨_, hstep, by decide⟩, ⟨?_, rfl, hc2⟩, rfl⟩
             simp only [PackedIrState.setReg, PackedIrState.setReg2, VmState.setReg, cu_two]
 
+/-! ## The paired store -/
+
+/-- The two stores of a `winStorePair64` in a program that caches no window. -/
+def storePairInsns (p : PackedIrProg) (pc : Nat) : Option (Insn × Insn) :=
+  match p.getSlot pc with
+  | .macroOp .winStorePair64 2 2 2 _ r1 r2 _ _ _ => match p.getSlot (pc + 1) with
+    | .fastWinStoreReg _ .b8 base t off _ =>
+      if t == r2 && (decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) && windowlessB p) then
+        some (.stx .b8 base r1 (Int16.ofInt (off.toInt - 8)), .stx .b8 base r2 off) else none
+    | _ => none
+  | _ => none
+
+/-- Their words. -/
+def storePairToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
+  match storePairInsns p pc with
+  | some (i, j) => [i, j].mapM (encodeColdInsn p.version)
+  | none => none
+
+/-- A store word, on a state with units. -/
+theorem stx_word (sys : SyscallHandler) {w : MemWidth} {b r : Reg} {off : Int16} {tok : Token} (hb : b.toNat < 11) (hr : r.toNat < 11)
+    (he : encodeColdInsn p.version (.stx w b r off) = some tok) {s : PackedIrState} (hc : s.coldMidBlock = false) (hz : ¬ s.vm.cu ≤ 0) :
+    stepToken p sys tok s false = match s.vm.mem.storeWithCfg p.cfg w (s.vm.getReg b + sextInt64 off.toInt) (s.vm.getReg r) with
+      | none => .halt .accessViolation (storeFaultVm p.cfg { s.vm with cu := s.vm.cu - 1 } w (s.vm.getReg b + sextInt64 off.toInt))
+      | some m => .cont { s with vm := { s.vm with cu := s.vm.cu - 1, mem := m, pc := s.vm.pc + 1 }, coldMidBlock := false } := by
+  have hf : FitsNibbles (.stx w b r off) := RegsIn.fits (i := .stx w b r off) ⟨hb, hr⟩ he
+  rw [token_step p sys tok hc hz, decode_encodeColdInsn _ _ hf he]
+  rfl
+
+/-- **A paired store is its two stores.** A fault of the second leaves the first in memory. -/
+theorem storePair_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots) {toks : List Token} (h : storePairToks p pc = some toks) :
+    MacroAt p pc toks := by
+  have ho := hop pc lt
+  unfold storePairToks at h
+  cases hl : storePairInsns p pc with
+  | none => rw [hl] at h; cases h
+  | some ij =>
+  obtain ⟨i, j⟩ := ij
+  rw [hl] at h
+  obtain ⟨t1, t2, rfl, e1, e2⟩ := toks2 h
+  clear h
+  unfold storePairInsns at hl
+  split at hl
+  case h_2 => cases hl
+  rename_i ws r1 r2 r3 a0 a1 hs
+  split at hl
+  case h_2 => cases hl
+  rename_i ws' base t off dt ht
+  split at hl
+  case isFalse => cases hl
+  rename_i hq
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hq
+  obtain ⟨rfl, hoff, hwl⟩ := hq
+  have hn := windowlessB_sound hw hwl
+  simp only [Option.some.injEq, Prod.mk.injEq] at hl
+  obtain ⟨rfl, rfl⟩ := hl
+  have lt2 := slot_ne_lt hw (k := pc + 1) (by rw [ht]; simp)
+  have ho2 := hop _ lt2
+  rw [hs] at ho; rw [ht] at ho2
+  have rg : r1.toNat < 11 ∧ t.toNat < 11 ∧ base.toNat < 11 := by
+    simp only [IrOpView.operandOk, macroOperandOk, wregOk, rregOk, winSlotOk, Bool.and_eq_true, decide_eq_true_eq] at ho ho2
+    omega
+  obtain ⟨g1, g2, g3⟩ := rg
+  have w1 : decodeColdIrSlot p pc false = .ok (1, some t1) := by
+    unfold decodeColdIrSlot
+    rw [ite_eq_right (Nat.not_le.mpr lt), hs]
+    dsimp only
+    have e0 : Int16.ofInt off.toInt = off := Int16.ofInt_toInt _
+    have ec : ((Int16.ofInt (off.toInt - 8)).toInt == off.toInt - 8 && (Int16.ofInt off.toInt).toInt == off.toInt) = true := by
+      simp only [Bool.and_eq_true, beq_iff_eq]; exact ⟨hoff, by rw [e0]⟩
+    show (match p.getSlot (pc + 1) with
+      | .fastWinStoreReg _ .b8 base _ off _ => if ((Int16.ofInt (off.toInt - 8)).toInt == off.toInt - 8 && (Int16.ofInt off.toInt).toInt == off.toInt) then
+          (if false = true then _ else Except.ok (1, some (packColdWord (coldOpcSt8 ||| coldFlagReg) base r1 (Int16.ofInt (off.toInt - 8)) 0, none))) else _
+      | _ => _) = _
+    rw [ht]
+    dsimp only
+    rw [ite_eq_left ec, ite_eq_right (by decide), ← e1]; rfl
+  have w2 : decodeColdIrSlot p (pc + 1) false = .ok (1, some t2) := by
+    unfold decodeColdIrSlot
+    rw [ite_eq_right (Nat.not_le.mpr lt2), ht]
+    dsimp only
+    have e0 : Int16.ofInt off.toInt = off := Int16.ofInt_toInt _
+    rw [e0, ite_eq_left (by simp), e2]; rfl
+  have mv : ∀ {r : Reg} {o : Int16} {tok : Token}, r.toNat < 11 → encodeColdInsn p.version (.stx .b8 base r o) = some tok →
+      ∀ (sys : SyscallHandler) (s : PackedIrState), s.coldMidBlock = false → Moved s.vm.pc 1 s (stepToken p sys tok s false) := fun hr he sys s hc => by
+    by_cases hz : s.vm.cu ≤ 0
+    · unfold stepToken; rw [ite_eq_left hz]; exact moved_halt
+    · rw [stx_word sys g3 hr he hc hz]
+      split
+      · exact moved_halt
+      · exact moved_cont hz rfl rfl
+  refine ⟨by simp, ⟨lt, w1, lt2, w2, trivial⟩, fun t ht => ?_, fun t ht => ?_, by rw [hs]; rfl, by rw [hs]; rfl, fun sys {s t'} hsm hpc hsz hca => ?_⟩
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl
+    · exact .insn (i := .stx .b8 _ _ _) ⟨g3, g1⟩ e1
+    · exact .insn (i := .stx .b8 _ _ _) ⟨g3, g2⟩ e2
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl
+    · exact mv g1 e1
+    · exact mv g2 e2
+  · subst hpc
+    obtain ⟨hv, hc1, hc2⟩ := hsm
+    show Matches p sys 2 t' (runToks p sys [t1, t2] s)
+    by_cases hz : t'.vm.cu ≤ 0
+    · rw [runToks]; unfold stepToken; rw [hv, ite_eq_left hz]
+      exact ⟨t'.vm, .now (stepPackedIr_cu_le_zero p sys t' hz), rfl, rfl, fun _ => rfl⟩
+    · have hstep := (packed_step p sys hc2 hz lt).trans ((congrArg (fun op => stepOpView p sys op t' false) hs).trans (storePair_plain (hca.getWin hn ws) ht sys))
+      obtain ⟨cu1, cup⟩ := cu_step hz
+      rw [runToks, stx_word sys g3 g1 e1 hc1 (by rw [hv]; exact hz), hv, hoff]
+      unfold storePairOut at hstep
+      cases hl1 : t'.vm.mem.storeWithCfg p.cfg .b8 (t'.vm.getReg base + sextInt64 (off.toInt - 8)) (t'.vm.getReg r1) with
+      | none =>
+        rw [hl1] at hstep
+        exact ⟨_, .now hstep, rfl, rfl, fun h => by cases h⟩
+      | some m1 =>
+        rw [hl1] at hstep
+        dsimp only at hstep ⊢
+        by_cases h2 : t'.vm.cu.toInt < 2
+        · rw [ite_eq_left h2] at hstep
+          have h0 : t'.vm.cu - 1 = 0 := Int64.toInt_inj.mp (by rw [cu1, Int64.toInt_zero]; omega)
+          rw [runToks]; unfold stepToken
+          rw [ite_eq_left (by show t'.vm.cu - 1 ≤ 0; rw [h0]; decide)]
+          exact ⟨_, .now hstep, rfl, h0.symm, fun h => by cases h⟩
+        · rw [ite_eq_right h2] at hstep
+          have hz1 : ¬ t'.vm.cu - 1 ≤ 0 := by rw [Int64.le_iff_toInt_le, cu1]; show ¬ _ ≤ (0 : Int); omega
+          rw [runToks, stx_word sys g3 g2 e2 rfl (by exact hz1)]
+          dsimp only
+          show Matches p sys 2 t' (match (match m1.storeWithCfg p.cfg .b8 (t'.vm.getReg base + sextInt64 off.toInt) (t'.vm.getReg t) with
+            | none => _ | some m => _ : PackedStepOutcome) with | .cont u => runToks p sys [] u | o => o)
+          cases hl2 : m1.storeWithCfg p.cfg .b8 (t'.vm.getReg base + sextInt64 off.toInt) (t'.vm.getReg t) with
+          | none =>
+            rw [hl2] at hstep; dsimp only at hstep
+            unfold stepMacroFaultAt at hstep
+            rw [ite_eq_right (by show ¬ t'.vm.cu.toInt < _; omega), ite_eq_right (by decide)] at hstep
+            exact ⟨_, .span _ _ hstep, rfl, (cu_two _).symm, fun h => by cases h⟩
+          | some m2 =>
+            rw [hl2] at hstep; dsimp only at hstep
+            refine ⟨_, .inr ⟨_, hstep, by decide⟩, ⟨?_, rfl, hc2⟩, rfl⟩
+            simp only [cu_two]
+
+/-- **A pair that is its two accesses**, the first of them `i`: no window is cached, both offsets fit, and a load does not write the base
+    register of the second. -/
+def PairAt (p : PackedIrProg) (pc : Nat) (i : Insn) (toks : Token × Token) : Prop :=
+  ∃ j, (pairInsns p pc = some (i, j) ∨ storePairInsns p pc = some (i, j)) ∧ encodeColdInsn p.version i = some toks.1 ∧
+    encodeColdInsn p.version j = some toks.2
+
+/-- Whether slot `pc` is such a pair. -/
+def pairAtB (p : PackedIrProg) (pc : Nat) : Bool := (pairInsns p pc).isSome || (storePairInsns p pc).isSome
+
+theorem pairAtB_sound {pc : Nat} (h : pairAtB p pc = true) : ∃ i t, PairAt p pc i t := by
+  unfold pairAtB at h
+  cases h1 : pairInsns p pc with
+  | some ij =>
+    obtain ⟨i, j⟩ := ij
+    have hx := h1
+    unfold pairInsns at hx
+    (repeat' split at hx) <;> cases hx
+    exact ⟨_, (_, _), _, .inl h1, rfl, rfl⟩
+  | none =>
+    cases h2 : storePairInsns p pc with
+    | none => rw [h1, h2] at h; cases h
+    | some ij =>
+      obtain ⟨i, j⟩ := ij
+      have hx := h2
+      unfold storePairInsns at hx
+      (repeat' split at hx) <;> cases hx
+      exact ⟨_, (_, _), _, .inr h2, rfl, rfl⟩
+
 /-- The words of a macro. -/
-def macroToks (p : PackedIrProg) (pc : Nat) : Option (List Token) := (fixedToks p pc).or (pairToks p pc)
+def macroToks (p : PackedIrProg) (pc : Nat) : Option (List Token) := (fixedToks p pc).or ((pairToks p pc).or (storePairToks p pc))
 
 /-- **The check is sound.** -/
 theorem macro_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots) {toks : List Token} (h : macroToks p pc = some toks) :
     MacroAt p pc toks := by
   rcases Option.or_eq_some_iff.mp h with h | ⟨-, h⟩
   · exact fixed_sound hw hop lt h
+  rcases Option.or_eq_some_iff.mp h with h | ⟨-, h⟩
   · exact pair_sound hw hop lt h
+  · exact storePair_sound hw hop lt h
 
 end Kinds
 

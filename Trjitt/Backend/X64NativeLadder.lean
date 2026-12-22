@@ -102,23 +102,41 @@ def Spent (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (f
   ∃ u : EmitState, TasksLe (u.allocFaultStub q.toUInt32 0 .outOfCompute).1 (copyS1 ir plan j) ∧
     Host arch a ir plan fast vmE (finalAt ir plan (u.allocFaultStub q.toUInt32 0 .outOfCompute).2.toNat) n st t
 
+/-- The guest halts some steps on, and the host reports it. -/
+theorem ends_of_run (X : Setting arch a ir plan fast H) {vmE vm : VmState} {off n k : Nat} {st : PackedIrState}
+    {vm' : VmState} {code : ExitCode} {m m' : X64Arch.MachineState × HostSide} (hf : Fated ir sys code vm' st) (al : X64ColdMacro.Alike code vm vm') (hc : code ≠ .ok)
+    (hL : LiveIn arch a ir plan vmE off st n m.1.1) (run : StepN (arch.oracleMachine H) k m m')
+    (hh : HaltRel a code vm m'.1.1) : Ends arch a ir H st m := by
+  obtain ⟨a1, a2, -⟩ := al
+  have o := X64WholeSim.Observed.of_haltRel hh
+  refine ⟨code, vm', hf, k, m', ?_, run,
+    .failed hc ⟨o.clean, o.exit, o.abort, by rw [a2]; exact o.cu, by rw [a1]; exact o.haltPc, fun e => absurd e hc⟩⟩
+  cases run with
+  | zero => exact absurd hh (live_not_halted X.abi X.room hL)
+  | succ _ _ => omega
+
 /-- **From the stub to the C caller.** -/
-theorem spent_moves (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q n : Nat} {m : X64Arch.MachineState × HostSide}
-    {vm' : VmState} (hq : q < ir.numSlots) (h : Spent arch a ir plan fast vmE j q n st m.1.1) (hg : HaltsAt ir sys .outOfCompute vm' st)
+theorem spent_halts (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q n : Nat} {ms : X64Arch.MachineState}
+    {vm' : VmState} (hq : q < ir.numSlots) (h : Spent arch a ir plan fast vmE j q n st ms.1)
     (v1 : vm'.regs = st.vm.regs) (v2 : vm'.pc = q) (v3 : st.vm.cu.toBitVec - BitVec.ofNat 64 n = vm'.cu.toBitVec) :
-    Moves arch a ir plan fast H vm0 st m := by
+    ∃ (mt : X64Arch.MachineState) (k : Nat), StepN arch.machine k ms mt ∧ HaltRel a .outOfCompute vm' mt.1 := by
   obtain ⟨u, hu, C⟩ := h
   have C' := recount (st' := { st with vm := { st.vm with cu := vm'.cu + 1 } }) (n' := 1) C rfl rfl rfl (by
     rw [v3]
     show (vm'.cu + 1).toBitVec - 1#64 = _
     rw [Int64.toBitVec_add]; exact BitVec.add_sub_cancel _ _)
   obtain ⟨HL, hI⟩ := C'.inv.mem
-  obtain ⟨mt, k, r1, r2⟩ := trap_haltRel (st := { st with vm := { st.vm with cu := vm'.cu + 1 } }) (E := copyS1 ir plan j) (vm' := vm') X.cov.fits X.abi X.room X.img (copy_tasks hj) (refund := 0)
+  exact trap_haltRel (st := { st with vm := { st.vm with cu := vm'.cu + 1 } }) (E := copyS1 ir plan j) (vm' := vm') X.cov.fits X.abi X.room X.img (copy_tasks hj) (refund := 0)
     ⟨u, _, _, rfl, hu⟩ (by decide) (by decide) hq v1 v2 (by show vm'.cu = vm'.cu + 1 - 1; rw [Int64.add_sub_cancel]) C'.rel C'.at_ hI
-  refine .inr ⟨_, vm', .now hg, k, (mt, m.2), ?_, X64Arch.stepN_oracle_of_machine arch H m.2 r1, .of_haltRel r2⟩
-  cases r1 with
-  | zero => exact absurd r2 (live_not_halted X.abi X.room ⟨C.rel, C.at_, C.inv.mem⟩)
-  | succ _ _ => omega
+
+/-- So the guest that stands there is matched. -/
+theorem spent_moves (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q n : Nat} {m : X64Arch.MachineState × HostSide}
+    {vm' : VmState} (hq : q < ir.numSlots) (h : Spent arch a ir plan fast vmE j q n st m.1.1) (hg : HaltsAt ir sys .outOfCompute vm' st)
+    (v1 : vm'.regs = st.vm.regs) (v2 : vm'.pc = q) (v3 : st.vm.cu.toBitVec - BitVec.ofNat 64 n = vm'.cu.toBitVec) :
+    Moves arch a ir plan fast H vm0 st m := by
+  obtain ⟨mt, k, r1, r2⟩ := spent_halts X hj hq h v1 v2 v3
+  obtain ⟨u, -, C⟩ := h
+  exact .inr (ends_of_run X (.now hg) (.refl _ _) (by decide) ⟨C.rel, C.at_, C.inv.mem⟩ (m' := (mt, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 r1) r2)
 
 /-! ## The site of a state -/
 

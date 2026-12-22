@@ -280,7 +280,7 @@ structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Op
   replay : (((ColdOp.ColdPool.init 0).appendRun ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0).2 = true ∧
       ∀ q, sl.startPc.toNat ≤ q → q < guardStop ir plan i g1 sl → X64ColdMacro.MacroIn ir (guardStop ir plan i g1 sl) q) ∨
     (((ColdOp.ColdPool.init 0).appendRun ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0).2 = false ∧
-      ∀ q, Strides ir sl.startPc.toNat q → q < guardStop ir plan i g1 sl → Pairless (ir.getSlot q))
+      ∀ q, Strides ir sl.startPc.toNat q → q < guardStop ir plan i g1 sl → Pairless (ir.getSlot q) ∨ ∃ i t, X64ColdMacro.PairAt ir q i t)
 
 /-- **A window item of block `i`**: what is emitted from `s` in front of slot `pc` with `cu` units of the block's debit used,
     up to the state, slot and use behind it. -/

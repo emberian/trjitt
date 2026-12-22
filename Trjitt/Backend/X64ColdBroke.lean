@@ -137,7 +137,7 @@ theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFau
     (hu : st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat)
     (hL : Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE (x64FrameBias ir plan.cfg) ret thunk
       (finalAt ir plan (oocId ir (drvInp plan) j).toNat) st plan.blocks[i]!.blockMaxCu.toNat m.1.1) :
-    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, StepN (arch.oracleMachine H) k m t ∧ Observed a code vm t.1.1 := by
+    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, StepN (arch.oracleMachine H) k m t ∧ ObservedMem a code vm t.1.1 := by
   have hpos : 0 < plan.blocks[i]!.blockMaxCu.toNat := by
     rcases Nat.eq_zero_or_pos plan.blocks[i]!.blockMaxCu.toNat with h0 | h0
     · exact absurd (Or.inl (by show plan.blocks[i]!.blockMaxCu.toNat ≤ 1; omega)) hnp
@@ -149,7 +149,8 @@ theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFau
   obtain ⟨k, t, hk, ⟨code, vm, hr, hh⟩, -⟩ := hrun m.2 m.1.2
   obtain ⟨vm', f, a1, a2, a3⟩ := fated_of_replay hop hgap _ (Nat.le_refl _) hlin hunit ⟨rfl, hcold, hcold⟩ hpc (by omega) hL.1.1.2.1 hv hca hr
   have o := Observed.of_haltRel hh
-  exact ⟨code, vm', f, k, t, hk, o.clean, o.exit, o.abort, by rw [a2]; exact o.cu, by rw [a1]; exact o.haltPc, fun e => by rw [a3 e]; exact o.r0 e⟩
+  have hne := X64ColdSim.replay_not_ok sys (X64ColdCompiled.path_toks hir hop hlin hunit) hr
+  exact ⟨code, vm', f, k, t, hk, .failed hne ⟨o.clean, o.exit, o.abort, by rw [a2]; exact o.cu, by rw [a1]; exact o.haltPc, fun e => absurd e hne⟩⟩
 
 /-- **A block of a covered program that needs the cold stepper**: loads, stores, divisions, `lddw` and calls in any
     order. -/
@@ -171,7 +172,7 @@ def ColdOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop :=
     coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) ∨
   (coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = false ∧
     Strides ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat ∧
-    ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → X64Native.NativeSlot (ir.getSlot q))
+    ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → X64Native.NativeSlot (ir.getSlot q) ∨ ∃ i t, X64ColdMacro.PairAt ir q i t)
 
 /-- A pure block is a walk of single slots. -/
 theorem pure_strides {ir : PackedIrProg} {s e : Nat} (h : isPureFixedSlotOocBlock ir s e = true) :

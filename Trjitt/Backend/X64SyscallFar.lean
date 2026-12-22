@@ -94,7 +94,7 @@ def SyscallDone (arch : X64Arch) (a : X64Abi) (img : ByteArray) (ver : Version) 
       TrampOk arch.profile.feat (oracleEnv a) s.proc.mm.mem ∧
       ∀ d, d + 8 ≤ 56 → load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) d) =
         load64 s0.proc.mm.mem (Addr.add (s0.cpu.gpr.get rsp) d)
-  | .halt ec vm' => HaltRel a ec { vm' with pc := st.vm.pc } s
+  | .halt ec vm' => ec ≠ .ok ∧ HaltRel a ec { vm' with pc := st.vm.pc } s
 
 /-- What holds at the resume block's exit, on the way to either end. `t` is the state after the
     callback. -/

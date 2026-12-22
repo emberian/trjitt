@@ -5,8 +5,8 @@ import Trjitt.Ir.FrameBounds
 /-!
 # The guest's window cache
 
-Only `checkedWindow` fills it. A run of a program without one never has a window cached (`Cacheless.reach`), so its paired accesses are
-two ordinary ones.
+Only `checkedWindow` fills it. A run of a program without one never has a window cached (`Cacheless.reach`), so its paired loads and
+stores are two ordinary accesses (`pair_plain`, `storePair_plain`).
 -/
 
 namespace Trjitt.Backend.X64ColdMacro
@@ -179,6 +179,95 @@ theorem pair_took {p : PackedIrProg} {sys : SyscallHandler} {st st' : PackedIrSt
       · injection h with e1 e2 e3
         exact ⟨v1, v2, e2.symm, _, by rw [← e2]⟩
 
+/-! ## The paired store -/
+
+/-- What a paired store does at the guest addresses `a1` and `a2`. -/
+def storePairOut (cfg : AgaveConfig) (st : PackedIrState) (r1 r2 : UInt8) (a1 a2 : UInt64) : PackedStepOutcome :=
+  match st.vm.mem.storeWithCfg cfg .b8 a1 (st.vm.getReg r1) with
+  | none => .halt .accessViolation (storeFaultVm cfg { st.vm with cu := st.vm.cu - 1 } .b8 a1)
+  | some m1 =>
+    if st.vm.cu.toInt < 2 then .halt .outOfCompute { st.vm with cu := 0, pc := st.vm.pc + 1, mem := m1 } else
+    match m1.storeWithCfg cfg .b8 a2 (st.vm.getReg r2) with
+    | none => stepMacroFaultAt st 1 .accessViolation (storeFaultVm cfg { st.vm with cu := st.vm.cu - 2, pc := st.vm.pc + 1, mem := m1 } .b8 a2) fun _ => m1
+    | some m2 => .contSpan 1 { st with vm := { st.vm with cu := st.vm.cu - 2, pc := st.vm.pc + 2, mem := m2 } }
+        fun _ => { st.vm with cu := st.vm.cu - 1, pc := st.vm.pc + 1, mem := m1 }
+
+theorem storePairCold_eq {p : PackedIrProg} {st : PackedIrState} {r1 r2 ws' t base : UInt8} {off : Int16} {dt : UInt16}
+    (ht : p.getSlot (st.vm.pc + 1) = .fastWinStoreReg ws' .b8 base t off dt) :
+    stepWinStorePairCold p st r1 r2 (st.vm.pc + 2) = storePairOut p.cfg st r1 r2
+      (st.vm.getReg base + sextInt64 (off.toInt - 8)) (st.vm.getReg base + sextInt64 off.toInt) := by
+  unfold stepWinStorePairCold
+  rw [ht]
+  rfl
+
+/-- Without a cached window the two words are written at their guest addresses. -/
+theorem storePair_plain {p : PackedIrProg} {st : PackedIrState} {ws r1 r2 r3 ws' t base : UInt8} {a0 a1 : UInt32} {off : Int16} {dt : UInt16}
+    (hw : st.getWin ws = none) (ht : p.getSlot (st.vm.pc + 1) = .fastWinStoreReg ws' .b8 base t off dt) (sys : SyscallHandler) :
+    stepOpView p sys (.macroOp .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1) st false = storePairOut p.cfg st r1 r2
+      (st.vm.getReg base + sextInt64 (off.toInt - 8)) (st.vm.getReg base + sextInt64 off.toInt) := by
+  rw [← storePairCold_eq ht]
+  show stepMacroOp p st .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1 = _
+  unfold stepMacroOp
+  simp only [hw, ite_self]
+  rfl
+
+/-- A pair that goes on wrote memory without moving a region, and charged two units. -/
+theorem storePair_took {p : PackedIrProg} {sys : SyscallHandler} {st st' : PackedIrState} {ws r1 r2 r3 : UInt8} {a0 a1 : UInt32}
+    (h : stepOpView p sys (.macroOp .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1) st false = .cont st' ∨
+      ∃ d sh, stepOpView p sys (.macroOp .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1) st false = .contSpan d st' sh) :
+    ∃ m', ExtMemLayoutEq st.vm.mem m' ∧ st' = { st with vm := { st.vm with cu := st.vm.cu - 2, pc := st.vm.pc + 2, mem := m' } } ∧
+      ∃ sh, stepOpView p sys (.macroOp .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1) st false = .contSpan 1 st' sh := by
+  have two : ¬ st.vm.cu.toInt < 2 → ¬ st.vm.cu.toInt < ((1 + 1 : Nat) : Int) := fun h => by omega
+  have cold : ∀ o, o = stepWinStorePairCold p st r1 r2 (st.vm.pc + 2) → (o = .cont st' ∨ ∃ d sh, o = .contSpan d st' sh) →
+      ∃ m', ExtMemLayoutEq st.vm.mem m' ∧ st' = { st with vm := { st.vm with cu := st.vm.cu - 2, pc := st.vm.pc + 2, mem := m' } } ∧
+        ∃ sh, o = .contSpan 1 st' sh := by
+    rintro o rfl h
+    unfold stepWinStorePairCold at h ⊢
+    split at h
+    · dsimp only at h ⊢
+      split at h
+      · rcases h with h | ⟨_, _, h⟩ <;> cases h
+      · rename_i m1 h1
+        split at h
+        · rcases h with h | ⟨_, _, h⟩ <;> cases h
+        · rename_i hf
+          split at h
+          · unfold stepMacroFaultAt at h
+            rw [ite_eq_right (two hf), ite_eq_right (by decide)] at h
+            rcases h with h | ⟨_, _, h⟩ <;> cases h
+          · rename_i m2 h2
+            rcases h with h | ⟨_, _, h⟩
+            · cases h
+            · injection h with e1 e2 e3
+              refine ⟨m2, extMemLayoutEq_trans (extMemLayoutEq_guestMem_storeWithCfg h1) (extMemLayoutEq_guestMem_storeWithCfg h2), e2.symm, ?_⟩
+              rw [ite_eq_right hf, ← e2]
+              exact ⟨_, rfl⟩
+    · rcases h with h | ⟨_, _, h⟩ <;> cases h
+  change stepMacroOp p st .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1 = .cont st' ∨
+    ∃ d sh, stepMacroOp p st .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1 = .contSpan d st' sh at h
+  show ∃ m', _ ∧ _ ∧ ∃ sh, stepMacroOp p st .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1 = .contSpan 1 st' sh
+  unfold stepMacroOp at h ⊢
+  dsimp only at h ⊢
+  cases hw : (if p.cfg.enableStackFrameGaps = true then none else st.getWin ws) with
+  | none => rw [hw] at h; exact cold _ rfl h
+  | some lw =>
+    rw [hw] at h
+    dsimp only at h ⊢
+    by_cases hs : (lw.writable && decide (a0.toNat + 16 ≤ lw.span)) = true
+    · rw [ite_eq_left hs] at h ⊢
+      by_cases hf : st.vm.cu.toInt < 2
+      · rw [ite_eq_left hf] at h; rcases h with h | ⟨_, _, h⟩ <;> cases h
+      · rw [ite_eq_right hf] at h ⊢
+        rcases h with h | ⟨_, _, h⟩
+        · cases h
+        · injection h with e1 e2 e3
+          refine ⟨_, ?_, e2.symm, _, by rw [← e2]⟩
+          exact extMemLayoutEq_trans (extMemLayoutEq_writeRegionBytes _ _ _ .b8 _) (extMemLayoutEq_writeRegionBytes _ _ _ .b8 _)
+    · rw [ite_eq_right hs] at h ⊢
+      exact cold _ rfl h
+
+#trjitt_verify_axioms storePair_plain
+#trjitt_verify_axioms storePair_took
 #trjitt_verify_axioms Cacheless.reach
 #trjitt_verify_axioms pair_plain
 #trjitt_verify_axioms pair_took

@@ -4,7 +4,7 @@ import Trjitt.Backend.X64EmptyEntry
 /-!
 # Every verified program, compiled without the optimizer
 
-`lifted_universal_run` and `lifted_universal_tx_run`: the image `compileX64` writes for a verified program runs as the guest does, for
+`lifted_universal_run` and `lifted_universal_tx_run_mem`: the image `compileX64` writes for a verified program runs as the guest does, for
 every version and every entry. Nothing about the program is evaluated. The image has to be smaller than 2 GiB / 3.
 
 Programs of the versions with fixed frames may read the frame unchecked. The others move `r10` themselves, and their frame accesses are
@@ -36,12 +36,13 @@ theorem empty_checked_run (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).co
   let host : Host ⟨arch, callAbi ir.cfg.maxCallDepth⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
     ⟨registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys, registerHost_serves _ _ _ hsys, hA.wf, hA.room,
       hA.pre.env.imgFits⟩
-  exact packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨he.pc, he.regsWf, he.frames, rfl, hA⟩ hrun
+  exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨he.pc, he.regsWf, he.frames, rfl, hA⟩ hrun).imp_left
+    fun ⟨k, m', h1, h2, h3⟩ => ⟨k, m', h1, h2, h3.1⟩
 
-theorem empty_checked_tx_run (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096) (F : StackFacts ir)
+theorem empty_checked_tx_run_mem (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096) (F : StackFacts ir)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : TxBegins ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
-    TxRuns arch ir plan hsys cow vm code vmF pos := by
+    TxRunsMem arch ir plan hsys cow vm code vmF pos := by
   obtain ⟨he, hm, -, -, -⟩ := S
   obtain ⟨f2, -, -, -⟩ := F
   have hA := txEntry_call (prof := arch.profile) (cfg := ir.cfg) (cow := cow) (by rw [f2]; decide) hm hsize
@@ -102,15 +103,15 @@ theorem lifted_universal_run (verified : verifyProgramWithConfig ver text entry 
   | true => exact empty_checked_run (lifted_empty verified hsz hentry hcode) (by omega) (lifted_stack verified) arch hsys fuel S pos hrun
 
 /-- **The same on a transaction**: accounts, heap, input and syscalls that write them. -/
-theorem lifted_universal_tx_run (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
+theorem lifted_universal_tx_run_mem (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     (hcode : 3 * (compileX64 (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text))).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
-    TxRuns arch (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) hsys cow vm code vmF pos := by
+    TxRunsMem arch (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) hsys cow vm code vmF pos := by
   cases hentry : (liftVerifiedProgramWithRaw prog text).getSlot (liftVerifiedProgramWithRaw prog text).entryPc == .empty with
-  | false => exact checked_tx_run (lifted_covered verified hsz hentry hcode) (by omega) (lifted_stack verified) arch hsys hwf cow fuel S pos hrun
-  | true => exact empty_checked_tx_run (lifted_empty verified hsz hentry hcode) (by omega) (lifted_stack verified) arch hsys cow fuel S pos hrun
+  | false => exact checked_tx_run_mem (lifted_covered verified hsz hentry hcode) (by omega) (lifted_stack verified) arch hsys hwf cow fuel S pos hrun
+  | true => exact empty_checked_tx_run_mem (lifted_empty verified hsz hentry hcode) (by omega) (lifted_stack verified) arch hsys cow fuel S pos hrun
 
 /-- **Every verified program without the optimizer is adequate.** -/
 def lifted_adequate (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23) {s : Site}
@@ -124,10 +125,10 @@ def lifted_adequate (verified : verifyProgramWithConfig ver text entry (.forVers
 end
 
 #trjitt_verify_axioms empty_checked_run
-#trjitt_verify_axioms empty_checked_tx_run
+#trjitt_verify_axioms empty_checked_tx_run_mem
 #trjitt_verify_axioms lifted_covered
 #trjitt_verify_axioms lifted_universal_run
-#trjitt_verify_axioms lifted_universal_tx_run
+#trjitt_verify_axioms lifted_universal_tx_run_mem
 #trjitt_verify_axioms lifted_adequate
 
 end Trjitt.Backend.X64PlannerCover

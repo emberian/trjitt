@@ -19,8 +19,8 @@ namespace Trjitt.Backend.X64BlockRun
 
 open Trjitt.Backend.X64OpSimRegMacro
 open Trjitt.Backend.X64OpSimMacro (sliceOp_macro ForkSlot fork_took fork_emitX64Op)
-open Trjitt.Backend.X64OpSimWinMacro (sim_winLoadPair)
-open Trjitt.Backend.X64ColdMacro (Windowless Cacheless pair_took)
+open Trjitt.Backend.X64OpSimWinMacro (sim_winLoadPair sim_winStorePair)
+open Trjitt.Backend.X64ColdMacro (Windowless Cacheless pair_took storePair_took)
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -69,10 +69,16 @@ inductive GuardedOp (ir : PackedIrProg) (fast : Bool) (F : Nat) (xmm : X64Xmm.Pl
       (delta : UInt16) (hin : ir.getSlot (pc + 1) = .fastWinLoad ws .b8 t g.baseReg off delta)
       (ho : g.minOff.toInt + (a0.toNat : Int) + 8 = off.toInt) (hs : a0.toNat + 16 ≤ g.span.toNat) (hd : a0.toNat < 2 ^ 16) :
       GuardedOp ir fast F xmm gs pc (.macroOp .winLoadPair64 2 2 2 g.winSlot d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1)
+  /-- Two stores of neighbouring words, in such a program. -/
+  | storePair (hn : Windowless ir) (g : WindowGuardPlan) (hg : g ∈ gs) (r1 r2 : Sbpf.Reg) (h1 : r1.toNat < 11) (h2 : r2.toNat < 11) (r3 ws t : UInt8)
+      (a0 a1 : UInt32) (off : Int16) (delta : UInt16) (hin : ir.getSlot (pc + 1) = .fastWinStoreReg ws .b8 g.baseReg t off delta)
+      (ho : g.minOff.toInt + (a0.toNat : Int) + 8 = off.toInt) (hs : a0.toNat + 16 ≤ g.span.toNat) (hd : a0.toNat < 2 ^ 16)
+      (hlow : (Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) (hw : g.writable = true) :
+      GuardedOp ir fast F xmm gs pc (.macroOp .winStorePair64 2 2 2 g.winSlot r1 r2 r3 a0 a1)
 
-/-- No pair of loads, which an unguarded copy would have to take apart. -/
+/-- No pair, which an unguarded copy has to take apart. -/
 def Pairless : IrOpView → Prop
-  | .macroOp .winLoadPair64 .. => False
+  | .macroOp .winLoadPair64 .. | .macroOp .winStorePair64 .. => False
   | _ => True
 
 section Ops
@@ -91,7 +97,7 @@ theorem GuardedOp.meta (h : GuardedOp ir fast F xmm gs pc op) : op.slotStride = 
     · rename_i h
       have : c.toNat ≠ 0 := fun e => h (beq_iff_eq.mpr (UInt8.toNat_inj.mp e))
       omega
-  | pair => exact ⟨rfl, Nat.le_of_ble_eq_true rfl, trivial⟩
+  | pair | storePair => exact ⟨rfl, Nat.le_of_ble_eq_true rfl, trivial⟩
   | _ => exact ⟨rfl, Nat.le_refl 1, trivial⟩
 
 /-- Such an operation is emitted by `emitX64Op`, whichever arm of the slice loop it takes. -/
@@ -112,7 +118,7 @@ theorem sliceOp_guarded {env : SliceEnv} {pc cu : Nat} (s : EmitState) (hlt : pc
     clear block
     rcases s with ⟨tk, b⟩
     cases h <;> rw [sliceOp_macro hlt hop, hslow]
-  | pair =>
+  | pair | storePair =>
     clear block
     rcases s with ⟨tk, b⟩
     rw [sliceOp_macro hlt hop, hslow]
@@ -195,6 +201,9 @@ theorem guarded_spares {sys : SyscallHandler} {st st' : PackedIrState}
     have h1 : IrOpView.regBit d1.val.toUInt8 &&& IrOpView.regBit r = 0 ∧ IrOpView.regBit d2.val.toUInt8 &&& IrOpView.regBit r = 0 := or_and_zero hr
     show (((st.vm.setReg _ v1).setReg _ v2)).getReg r = _
     rw [vmState_getReg_setReg_ne _ _ _ _ (Ne.symm (regBit_ne (hd d2) h1.2)), vmState_getReg_setReg_ne _ _ _ _ (Ne.symm (regBit_ne (hd d1) h1.1))]
+  | storePair =>
+    obtain ⟨m', hm, rfl, -⟩ := storePair_took h
+    exact ⟨hm, fun _ _ => rfl⟩
   | nop c =>
     simp only [stepOpView, stepMacroFixed, stepMacroCond] at h
     rcases h with h | ⟨_, _, h⟩ <;> (repeat' split at h) <;>
@@ -260,6 +269,9 @@ theorem guarded_next {sys : SyscallHandler} {st st' : PackedIrState} {c : Nat}
     exact ⟨rfl, rfl⟩
   | pair hn g hg' d1 d2 r3 ws t a0 a1 off delta hin =>
     obtain ⟨v1, v2, rfl, -⟩ := pair_took (h.imp (fun h => h.1) fun ⟨sh, h, _⟩ => ⟨_, sh, h⟩)
+    exact ⟨rfl, rfl⟩
+  | storePair =>
+    obtain ⟨m', -, rfl, -⟩ := storePair_took (h.imp (fun h => h.1) fun ⟨sh, h, _⟩ => ⟨_, sh, h⟩)
     exact ⟨rfl, rfl⟩
   | nop k =>
     simp only [stepOpView, stepMacroFixed, stepMacroCond] at h
@@ -420,6 +432,16 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
       simp only [List.mem_cons, List.not_mem_nil, or_false, not_or]
       exact ⟨⟨(k0 d1).1, (k0 d2).1⟩, (k0 d1).2, (k0 d2).2⟩
     obtain ⟨m1, m2⟩ := mem k1.1 k1.2 _ _ g9
+    refine ⟨_, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, m1, m2⟩
+    rw [g3]; exact Int.le_of_eq (int64_sub_nat_toInt_exact _ _ (by omega)).symm
+  | storePair hn g hg' r1 r2 h1 h2 r3 ws t a0 a1 off delta hin ho hs hd hlow hwr =>
+    have hc : opCuMax (.macroOp .winStorePair64 2 2 2 g.winSlot r1 r2 r3 a0 a1) = 2 := rfl
+    rw [hc] at hfund hrel ⊢
+    obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9⟩ := sim_winStorePair (sys := sys) (plan := plan) (tk := tk) (bmax := bmax) (cuB := cuB) (w0 := w0) (w1 := w1)
+      (redirect := none) (a := a) (wf := ⟨g.baseReg, g.minOff, g.span, g.writable⟩) (off1 := Int16.ofInt (off.toInt - 8)) h1 h2 hopv hin hg hv
+      ⟨fun lw e => (by rw [hca.getWin hn] at e; cases e), hwr ▸ (hW g hg').ptr⟩ hwr (by rw [hlow]; omega) (by rw [hlow]; show g.minOff.toInt + _ = _; omega) hs hd hM hcu hpc hcold
+      (by omega) hrel hw wf hlen ext hat
+    obtain ⟨m1, m2⟩ := mem na.1 na.2 _ _ g9
     refine ⟨_, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, m1, m2⟩
     rw [g3]; exact Int.le_of_eq (int64_sub_nat_toInt_exact _ _ (by omega)).symm
   | nop c =>

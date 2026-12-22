@@ -84,18 +84,20 @@ theorem begins (cu : Int64) : TxBegins ir (start cu) := by
   · rw [hz]; decide +kernel
   · show (0x200001000 : UInt64) = _; decide +kernel
 
-/-- The program returned the input's eight bytes as a word, for 17 units. -/
+/-- The program returned the input's eight bytes as a word, for 17 units, and left them in the account. -/
 def Copied : StepOutcome → Bool
-  | .halt .ok vm => vm.getReg 0 == 0x0807060504030201 && vm.cu == 983
+  | .halt .ok vm => vm.getReg 0 == 0x0807060504030201 && vm.cu == 983 && vm.mem.extRegions.size == 1 && vm.mem.extRegions[0]!.data.data == #[1, 2, 3, 4, 5, 6, 7, 8]
   | _ => false
 
 /-- What the guest computes: the input, read back from the account. -/
 theorem guest_run : Copied (Sbpf.runFuel prog (solanaBuiltinSyscallHandler { vm := .forVersion .v0 }) 10 (start 1000)) = true := by decide +kernel
 
-/-- **The image copies the input into the account**, which was copy-on-write, and returns what it reads there. -/
+/-- **The image copies the input into the account**, which was copy-on-write, and returns what it reads there. The C caller finds the
+    eight bytes behind the pointer the account table holds after the run. -/
 theorem copy_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32) (arch : X64Arch) (pos : Nat) :
-    ∃ vmF : VmState, vmF.getReg 0 = 0x0807060504030201 ∧ vmF.cu = 983 ∧
-      TxRuns arch ir plan (solanaBuiltin_memorySyscalls { vm := .forVersion .v0 }) (fun _ => true) (start 1000) .ok vmF pos := by
+    ∃ vmF : VmState, vmF.getReg 0 = 0x0807060504030201 ∧ vmF.cu = 983 ∧ vmF.mem.extRegions.size = 1 ∧
+      vmF.mem.extRegions[0]!.data.data = #[1, 2, 3, 4, 5, 6, 7, 8] ∧
+      TxRunsMem arch ir plan (solanaBuiltin_memorySyscalls { vm := .forVersion .v0 }) (fun _ => true) (start 1000) .ok vmF pos := by
   have g := guest_run
   cases h : Sbpf.runFuel prog (solanaBuiltinSyscallHandler { vm := .forVersion .v0 }) 10 (start 1000) with
   | cont vm => rw [h] at g; cases g
@@ -104,7 +106,7 @@ theorem copy_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (
     cases code <;> first
       | cases g
       | (simp only [Copied, Bool.and_eq_true, beq_iff_eq] at g
-         exact ⟨vmF, g.1, g.2, solana_tx_run verified (by decide +kernel) rfl rfl checked hcode hids arch _ _ 10 (begins 1000) pos h⟩)
+         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, solana_tx_run_mem verified (by decide +kernel) rfl rfl checked hcode hids arch _ _ 10 (begins 1000) pos h⟩)
 
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms copy_run

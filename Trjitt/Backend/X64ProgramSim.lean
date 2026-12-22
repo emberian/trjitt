@@ -2,6 +2,7 @@ import Trjitt.Backend.X64Overrun
 import Trjitt.Backend.X64CallRegSim
 import Trjitt.Backend.PlanFlow
 import Trjitt.Backend.X64WholeSim
+import Trjitt.Ir.OkHalt
 import Trjitt.Backend.X64ClearWindowsSim
 import Trjitt.Backend.X64LoopSuperblockSim
 import Trjitt.Backend.X64ColdPath
@@ -32,6 +33,8 @@ guest catches up the host waits there, and so it does once the guest cannot pay,
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64ProgramSim
+
+open Trjitt.Backend.X64ProgramMem (HostReads)
 
 open Trjitt.Backend.X64OpSimRegMacro
 open Trjitt.Backend.X64OpSimMacro (udiv64Clob sliceOp_macro sim_emitX64Op_constUdiv64 ForkSlot fork_emitX64Op)
@@ -289,11 +292,19 @@ inductive Here (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPla
   /-- An indirect call went to a slot in the middle of a block, and the guest runs the program's text. -/
   | mid (hcr : CallxLive ir plan) (cold : st.coldMidBlock = true) (at_ : AtMid arch a ir plan vmE st s)
 
+/-- What the C caller reads after a run: exit code, meter, halt pc, and after `ok` the result and the guest's memory, the mapped
+    accounts included. -/
+def ObservedMem (a : X64Abi) (code : ExitCode) (vm : VmState) (s : State) : Prop :=
+  Observed a code vm s ∧ (code = .ok → HostReads a vm.mem s)
+
+theorem ObservedMem.failed {code : ExitCode} {vm : VmState} {s : State} (h : code ≠ .ok) (o : Observed a code vm s) : ObservedMem a code vm s :=
+  ⟨o, fun e => absurd e h⟩
+
 /-- The guest halts some steps from here, and the host reports that halt to the C caller. -/
 def Ends (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) {sys : SyscallHandler}
     (H : HostCallContract ir.version arch.profile (oracleEnv a) sys) (st : PackedIrState)
     (m : X64Arch.MachineState × HostSide) : Prop :=
-  ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧ Observed a code vm t.1.1
+  ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧ ObservedMem a code vm t.1.1
 
 /-- **The simulation relation**, for a program entered in placement `a`. -/
 inductive At (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) {sys : SyscallHandler}
@@ -350,14 +361,14 @@ theorem Ends.trans {st : PackedIrState} {m m1 : X64Arch.MachineState × HostSide
   obtain ⟨code, vm, hd, k', t, h2, h3, h4⟩ := h1
   exact ⟨code, vm, hd, _, t, by omega, h.trans h3, h4⟩
 
-theorem Observed.unmoved {L : HostLayout} {code : ExitCode} {vm : VmState} {s : State}
-    (h : Observed (movedAbi a L) code vm s) : Observed a code vm s :=
-  ⟨h.clean, h.exit, h.abort, h.cu, h.haltPc, h.r0⟩
+theorem ObservedMem.unmoved {L : HostLayout} {code : ExitCode} {vm : VmState} {s : State}
+    (h : ObservedMem (movedAbi a L) code vm s) : ObservedMem a code vm s :=
+  ⟨⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩, fun e => ⟨(h.2 e).size, (h.2 e).bytes, (h.2 e).count, (h.2 e).account⟩⟩
 
 theorem Ends.unmoved {L : HostLayout} {st : PackedIrState} {m : X64Arch.MachineState × HostSide}
     (h : Ends arch (movedAbi a L) ir (sys := sys) H st m) : Ends arch a ir H st m := by
   obtain ⟨code, vm, hd, k', t, h2, h3, h4⟩ := h
-  exact ⟨code, vm, hd, k', t, h2, h3, Observed.unmoved h4⟩
+  exact ⟨code, vm, hd, k', t, h2, h3, h4.unmoved⟩
 
 theorem Moves.trans {vm0 : VmState} {st : PackedIrState} {m m1 : X64Arch.MachineState × HostSide} {k : Nat}
     (h : StepN (arch.oracleMachine H) k m m1) (h1 : Moves arch a ir plan fast H vm0 st m1) :
@@ -404,7 +415,7 @@ def Broke (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (f
 /-- A block in which such a guest always halts. -/
 theorem Broke.of_halts {i : Nat} (h : ∀ (vmE : VmState) (st : PackedIrState) (m : X64Arch.MachineState × HostSide),
     AtCold arch a ir plan fast vmE i st m.1.1 → st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat →
-    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, StepN (arch.oracleMachine H) k m t ∧ Observed a code vm t.1.1) : Broke arch a ir plan fast H i :=
+    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, StepN (arch.oracleMachine H) k m t ∧ ObservedMem a code vm t.1.1) : Broke arch a ir plan fast H i :=
   fun vm0 vmE st m0 m k hk run _ A hu => by
     obtain ⟨code, vm, hf, k', t, run', ho⟩ := h vmE st m A hu
     exact .inr ⟨code, vm, hf, k + k', t, by omega, run.trans run', ho⟩
@@ -790,7 +801,8 @@ theorem arrive (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {st : Pac
     rw [e] at hL
     obtain ⟨code, vm, h1, h2⟩ := overrun_run (sys := sys) X.cov.fits X.cov.wf.numSlots_lt X.abi X.room X.img hpc hL
     obtain ⟨k, t, ht, hh⟩ := of_execReach arch h2 m.1.2
-    refine ⟨code, vm, .now (.now h1), k, (t, m.2), ?_, X64Arch.stepN_oracle_of_machine arch H m.2 ht, .of_haltRel hh⟩
+    refine ⟨code, vm, .now (.now h1), k, (t, m.2), ?_, X64Arch.stepN_oracle_of_machine arch H m.2 ht,
+      .failed (stepPackedIr_past_not_ok (Nat.le_of_eq hpc.symm) h1) (.of_haltRel hh)⟩
     cases ht with
     | zero => exact absurd hh (live_not_halted X.abi X.room hL)
     | succ _ _ => omega
@@ -816,9 +828,10 @@ theorem Moves.arrive (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {st
 /-- The host halts from a live state in at least one step. -/
 theorem halts_of_run (X : Setting arch a ir plan fast H) {vm0 vmE vm : VmState} {off n k : Nat} {st : PackedIrState}
     {code : ExitCode} {m m' : X64Arch.MachineState × HostSide} (hstep : stepPackedIr ir sys st = .halt code vm)
+    (hmem : code = .ok → HostReads a vm.mem m'.1.1)
     (hL : LiveIn arch a ir plan vmE off st n m.1.1) (run : StepN (arch.oracleMachine H) k m m')
     (hh : HaltRel a code vm m'.1.1) : Moves arch a ir plan fast H vm0 st m := by
-  refine .inr ⟨code, vm, .now (.now hstep), k, m', ?_, run, .of_haltRel hh⟩
+  refine .inr ⟨code, vm, .now (.now hstep), k, m', ?_, run, .of_haltRel hh, hmem⟩
   cases run with
   | zero => exact absurd hh (live_not_halted X.abi X.room hL)
   | succ _ _ => omega
@@ -826,10 +839,17 @@ theorem halts_of_run (X : Setting arch a ir plan fast H) {vm0 vmE vm : VmState} 
 /-- The same for a run without host calls. -/
 theorem halts_of_exec (X : Setting arch a ir plan fast H) {vm0 vmE vm : VmState} {off n : Nat} {st : PackedIrState}
     {code : ExitCode} {m : X64Arch.MachineState × HostSide} (hstep : stepPackedIr ir sys st = .halt code vm)
-    (hL : LiveIn arch a ir plan vmE off st n m.1.1) (h : ExecReach arch.profile m.1.1 (HaltRel a code vm)) :
+    (hL : LiveIn arch a ir plan vmE off st n m.1.1) (h : ExecReach arch.profile m.1.1 (fun t => HaltRel a code vm t ∧ (code = .ok → HostReads a vm.mem t))) :
     Moves arch a ir plan fast H vm0 st m := by
   obtain ⟨k, t, ht, hh⟩ := of_execReach arch h m.1.2
-  exact halts_of_run X hstep hL (X64Arch.stepN_oracle_of_machine arch H m.2 ht) hh
+  exact halts_of_run X hstep hh.2 hL (X64Arch.stepN_oracle_of_machine arch H m.2 ht) hh.1
+
+/-- The same for a halt that is not `ok`. -/
+theorem fails_of_exec (X : Setting arch a ir plan fast H) {vm0 vmE vm : VmState} {off n : Nat} {st : PackedIrState}
+    {code : ExitCode} {m : X64Arch.MachineState × HostSide} (hstep : stepPackedIr ir sys st = .halt code vm) (hc : code ≠ .ok)
+    (hL : LiveIn arch a ir plan vmE off st n m.1.1) (h : ExecReach arch.profile m.1.1 (HaltRel a code vm)) :
+    Moves arch a ir plan fast H vm0 st m :=
+  halts_of_exec X hstep hL (h.mono fun _ ht => ⟨ht, fun e => absurd e hc⟩)
 
 /-- **Behind the last slot of a block**, on to the label of the block's end. -/
 theorem behind_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : Nat} {st st' : PackedIrState} {c k : Nat}
@@ -894,7 +914,7 @@ theorem left_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {st s
     rw [jumpId, ite_eq_right (Nat.lt_irrefl _)]
     have e9 : land ir plan (ir.numSlots + 9).toUInt32 = finalAt ir plan (ir.numSlots + 9) := land_fixed h (by decide)
     rw [← e9]; exact h3
-  · refine .inr ⟨_, _, ht.fated (.now (.now (stepPackedIr_cu_le_zero ir sys st' h2))), k, m', ?_, hr, .of_haltRel h3⟩
+  · refine .inr ⟨_, _, ht.fated (.now (.now (stepPackedIr_cu_le_zero ir sys st' h2))), k, m', ?_, hr, .failed (by decide) (.of_haltRel h3)⟩
     cases hr with
     | zero => exact absurd h3.rsp hne
     | succ _ _ => omega
@@ -1318,7 +1338,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
         vm'.regs = st.vm.regs ∧ vm'.pc = st.vm.pc ∧ vm'.cu = st.vm.cu - 1 →
         Moves arch a ir plan fast H vm0 st m := fun hout hg hvm => by
       subst hpc
-      exact halts_of_exec X hg hL (trap_run h hnn X.abi X.room X.img (by omega) hb hout hvm hlt hwb hext
+      exact fails_of_exec X hg (by decide) hL (trap_run h hnn X.abi X.room X.img (by omega) hb hout hvm hlt hwb hext
         (h1.tasks.trans (hot_tasks_exit ir plan hi')) hL)
     -- the slots that stay in the activation
     have stays : Local (ir.getSlot pc) → ir.getSlot pc ≠ .empty → Moves arch a ir plan fast H vm0 st m := fun hloc hne => by
@@ -1350,7 +1370,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
         exact Moves.arrive X (m' := (mt, m.2)) t1.goes t2 (G' t1) C'.pc (fun _ => C'.cold)
           (.inr ⟨hb1.2.2, hBd.lands X.heads hd hqE hb1.1 hb1.2.1 hb1.2.2⟩) ⟨C'.rel, C'.at_, C'.inv.mem⟩
       · obtain ⟨code, vm', mt, k, r1, r2, r3⟩ := runHalt_haltRel h X.abi X.room X.img (hot_tasks_exit ir _ hi') hh
-        exact halts_of_run X r1 hL r2 r3
+        exact halts_of_run X r1 (fun e => absurd e (stepPackedIr_slot_not_ok C.cold (hpc ▸ hloc.2.2.2) (hpc ▸ hloc.2.1) r1)) hL r2 r3
     -- the call record a call leaves
     have pushed : ((∃ t, ir.getSlot pc = .callImm t) ∨ ∃ r, ir.getSlot pc = .callReg r) → CallxLive ir plan →
         ∀ f ∈ st.vm.frames.push (guestFrame st), BackOk ir plan f := fun hq hcr f hf => by
@@ -1398,7 +1418,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
         subst hpc
         rcases call_run (sys := sys) (b0 := false) (b1 := false) h X.cfg_eq X.cov.wf X.abi X.room X.img l3 hop hv' hcu hlt C.cold hT hwb hext htk
           ⟨i, e, hBe, l2, by rw [l1]⟩ hL1 with ⟨g1, g2⟩ | ⟨g1, g2⟩
-        · exact halts_of_exec X g1 hL g2
+        · exact fails_of_exec X g1 (by decide) hL g2
         · obtain ⟨k, mt, r1, r2⟩ := of_execReach arch g2 m.1.2
           have G' : Guest ir plan fast sys vm0 vmE { vm := calledVm ir st t.toNat } m.2 :=
             ⟨G.entry, G.cover, .cont G.reach g1, G.side, fun hc => (by rw [hcalls] at hc; cases hc), G.stack, pushed (.inl ⟨t, hop⟩),
@@ -1424,7 +1444,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
       cases hans : sys hash (syscallVm st) with
       | halt ec vm' =>
         rw [hans] at g1 r2
-        exact halts_of_run X g1 hL r1 r2
+        exact halts_of_run X g1 (fun e => absurd e r2.1) hL r1 r2.2
       | cont vm' =>
         rw [hans] at g1 r2
         obtain ⟨q1, HL', q2, q3⟩ := r2
@@ -1448,7 +1468,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
       subst hpc
       rcases exit_run (sys := sys) (b0 := false) (b1 := false) h X.starts X.cov.wf X.abi X.room X.img (by omega) hb hop G.leaf hcu hlt C.cold hT hwb hext htk
         hL with ⟨g1, g2⟩ | ⟨g0, g1, g2⟩
-      · exact halts_of_exec X g1 hL g2
+      · exact halts_of_exec X g1 hL (g2.mono fun _ ht => ⟨ht.1, fun _ => ht.2⟩)
       · obtain ⟨k, mt, r1, r2⟩ := of_execReach arch g2 m.1.2
         have G' : Guest ir plan fast sys vm0 vmE { vm := returnedVm st st.vm.frames.back! } m.2 :=
           ⟨G.entry, G.cover, .cont G.reach g1, G.side, fun hc => by rw [G.leaf hc] at g0; exact absurd g0 (by decide), G.stack,
@@ -1469,7 +1489,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
       have hcr := X.live (runs_of_reach G.entry G.reach) hlt hop
       rcases callReg_run (sys := sys) (H := H) h hcr.1 X.cfg_eq X.cov.canon.toMachPlanWf.numSlots_eq X.cov.wf (X.stepper hcr) X.abi X.room X.img l3 hop hcu hlt C.cold
         hT hwb hext (h1.tasks.trans (hot_tasks_exit ir plan hi')) ⟨i, e, hBe, l2, by rw [l1]⟩ hL1 with ⟨code, vm, g1, g2⟩ | ⟨tgt, htn, g1, g2⟩
-      · exact halts_of_exec X g1 hL g2
+      · exact fails_of_exec X g1 (stepPackedIr_slot_not_ok C.cold (by rw [hop]; simp) (by rw [hop]; simp) g1) hL g2
       · obtain ⟨k, mt, r1, r2⟩ := of_execReach arch g2 m.1.2
         have G' : Guest ir plan fast sys vm0 vmE (PackedIrState.clearWins (calledVm ir st tgt) (!ir.isLeader tgt)) m.2 :=
           ⟨G.entry, G.cover, .cont G.reach g1, G.side, fun hc => (by rw [X.regCalls hcr.1] at hc; cases hc), G.stack, pushed (.inr ⟨r, hop⟩),
@@ -1521,9 +1541,9 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) 
   cases hs : stepPackedIr ir sys st with
   | halt code vm =>
     intro hh
-    refine .inr ⟨code, vm, .now (.now hs), k, mt, ?_, r1, .of_haltRel hh⟩
+    refine .inr ⟨code, vm, .now (.now hs), k, mt, ?_, r1, .of_haltRel hh.1, hh.2⟩
     cases r1 with
-    | zero => exact absurd hh.rsp hne
+    | zero => exact absurd hh.1.rsp hne
     | succ _ _ => omega
   | contSpan => exact fun hx => hx.elim
   | haltSpan => exact fun hx => hx.elim
@@ -1582,7 +1602,7 @@ theorem spin_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan
   obtain ⟨n, k, st', mt, p, r, q⟩ := loop_run (H := H) (m := m) h X.starts hi' hj X.image (X.ctx vmE (X.debit_lt hi)) B
     ⟨hpc.trans (congrArg UInt32.toNat eS), hcold, hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL hq⟩
   have G' := G.path p
-  rcases q with ⟨h0, C⟩ | ⟨h0, C⟩ | ⟨h1, hu, C⟩ | hh
+  rcases q with ⟨h0, C⟩ | ⟨h0, C⟩ | ⟨h1, hu, C⟩ | ⟨hop, hc0, hh⟩
   · obtain ⟨c, hg⟩ := p.goes h0
     have hL' : LiveIn arch a ir plan vmE (doorAt ir plan i) st' 0 mt.1 := ⟨C.host.rel, C.host.at_, C.host.inv.mem⟩
     have hp : st'.vm.pc = plan.blocks[i]!.startPc.toNat := C.pc.trans (congrArg UInt32.toNat eS.symm)
@@ -1603,13 +1623,15 @@ theorem spin_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan
     exact Moves.path p.gpath (.zero _) (hbroke i hi vm0 vmE st' m (mt, m.2) k (by omega) r G'
       ⟨hi, C.pc.trans (congrArg UInt32.toNat eS.symm), C.cold, G'.valid, G'.cacheless, C.host.inv.frame, j, hj, hd, by rw [eC]; exact C.host.rel, C.host.at_, C.host.inv.mem⟩ hu)
   · obtain ⟨code, vm', mt', k', r1, r2, r3⟩ := runHalt_haltRel h X.abi X.room X.img (hot_tasks_exit ir _ hi') hh
+    have hq := loop_local hop
     have run := r.trans r2
     have pos : ∀ {K : Nat} {m' : X64Arch.MachineState × HostSide}, StepN (arch.oracleMachine H) K m m' → HaltRel a code vm' m'.1.1 → 1 ≤ K := by
       intro K m' run hr
       cases run with
       | zero => exact absurd hr (live_not_halted X.abi X.room hL)
       | succ _ _ => omega
-    exact .inr ⟨code, vm', p.fated (.now (.now r1)), _, _, pos run r3, run, .of_haltRel r3⟩
+    exact .inr ⟨code, vm', p.fated (.now (.now r1)), _, _, pos run r3, run,
+      .failed (stepPackedIr_slot_not_ok hc0 hq.2.2.2 hq.2.1 r1) (.of_haltRel r3)⟩
 
 /-- **At a block's door.** -/
 theorem block_moves (X : Setting arch a ir plan fast H)
@@ -1715,11 +1737,11 @@ theorem moves_match (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a 
     {m : X64Arch.MachineState × HostSide} (h : At arch a ir plan fast H st m) :
     (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ At arch a ir plan fast H st' m') ∨
     ∃ code vm' k m', HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧
-      Observed a code vm' m'.1.1 := by
+      ObservedMem a code vm' m'.1.1 := by
   have key : ∀ {vm0 : VmState}, Moves arch a ir plan fast H vm0 st m →
       (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ At arch a ir plan fast H st' m') ∨
       ∃ code vm' k m', HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧
-        Observed a code vm' m'.1.1 := fun {vm0} hm => by
+        ObservedMem a code vm' m'.1.1 := fun {vm0} hm => by
     rcases hm with ⟨c, st', k, m', a', vmE, ⟨st1, n, t, p⟩, w2, w3, w4, w5, w6⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
     · exact .inl ⟨c, st1, k, m', t, w2, .run a' vm0 vmE n st' w3 w4 p w5 w6⟩
     · cases hd with
@@ -1740,7 +1762,7 @@ def programSim (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir pl
     PackedSegmentSimSpec (arch.oracleMachine H) packedSemantics ir sys where
   endsUnit := fun _ => true
   entryRel := At arch a ir plan fast H
-  haltRel := fun code vm m => Observed a code vm m.1.1
+  haltRel := fun code vm m => ObservedMem a code vm m.1.1
   step_valid := fun hv => stepPackedIr_preserves_valid ir sys hv
   unit_cont := fun st0 m st st' h _ hp _ hs => by
     have hs : stepPackedIr ir sys st0 = .cont st' := path_refl hp ▸ hs
@@ -1767,8 +1789,19 @@ def programSim (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir pl
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
     · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
 
-/-- **Whole runs.** A C call of a covered program's image returns with the exit code, meter, halt pc and result
-    of the guest's run, unless the guest's own fuel ran out first. -/
+/-- **Whole runs, with the final memory.** A C call of a covered program's image returns with the exit code, meter, halt pc, result and
+    final memory of the guest's run, unless the guest's own fuel ran out first. -/
+theorem program_run_mem (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir plan fast H)
+    (hride : RidesAll arch a ir plan fast H) (fuel : Nat)
+    {vm vmF : VmState} {code : ExitCode} {m : X64Arch.MachineState × HostSide} (he : EntryState ir vm)
+    (hF : fast = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
+    (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1)
+    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
+    (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧
+      ObservedMem a code vmF m'.1.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
+  packedSegmentSim_whole_run (programSim X hbroke hride) fuel vm m (At.start vm rfl he hF hg C) hrun
+
+/-- The same without the memory. -/
 theorem program_whole_run (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir plan fast H)
     (hride : RidesAll arch a ir plan fast H) (fuel : Nat)
     {vm vmF : VmState} {code : ExitCode} {m : X64Arch.MachineState × HostSide} (he : EntryState ir vm)
@@ -1777,7 +1810,7 @@ theorem program_whole_run (X : Setting arch a ir plan fast H) (hbroke : Brokes a
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧
       Observed a code vmF m'.1.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
-  packedSegmentSim_whole_run (programSim X hbroke hride) fuel vm m (At.start vm rfl he hF hg C) hrun
+  (program_run_mem X hbroke hride fuel he hF hg C hrun).imp_left fun ⟨k, m', h1, h2, h3⟩ => ⟨k, m', h1, h2, h3.1⟩
 
 /-! ## 9. Blocks the guest cannot pay for -/
 
@@ -1790,7 +1823,7 @@ theorem broke_unit (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.
   obtain ⟨k, t, -, run, hh⟩ := ooc_edge X.cov.fits X.abi X.room X.img hj (by rw [eD]; exact .inl (Nat.le_of_eq h1))
     (by rw [eD]; exact A.pc) (by rw [eD]; show 0 < plan.blocks[i]!.blockMaxCu.toNat; omega) (by rw [eD]; exact hL.between X.abi)
   refine ⟨_, st.vm, .now (.now (stepPackedIr_cu_le_zero ir sys st hle)), k, (t, m.2),
-    X64Arch.stepN_oracle_of_machine arch H m.2 run, observed_of_same hh ?_ ?_⟩ <;> simp [oocVm, hle]
+    X64Arch.stepN_oracle_of_machine arch H m.2 run, .failed (by decide) (observed_of_same hh ?_ ?_)⟩ <;> simp [oocVm, hle]
 
 /-- **A pure block**: arithmetic, frame loads and a branch, with no memory access that could trap or be missed.
     `fast` says that frame loads occur; they stay in the frame. -/
@@ -1818,7 +1851,7 @@ theorem broke_pure (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.
     (fun pc h1 h2 => hinner pc (by omega) h2) hsafe
   obtain ⟨k, t, -, run, hh⟩ := ooc_edge X.cov.fits X.abi X.room X.img hj (by rw [eD]; exact .inr hpure) (by rw [eD]; exact hpc)
     (by rw [eD]; show 0 < plan.blocks[i]!.blockMaxCu.toNat; omega) (by rw [eD]; exact hL.between X.abi)
-  exact ⟨_, vm, .of_doomed hd, k, (t, m.2), X64Arch.stepN_oracle_of_machine arch H m.2 run, observed_of_same hh hvp hvc⟩
+  exact ⟨_, vm, .of_doomed hd, k, (t, m.2), X64Arch.stepN_oracle_of_machine arch H m.2 run, .failed (by decide) (observed_of_same hh hvp hvc)⟩
 
 end Sim
 
@@ -1827,6 +1860,7 @@ end Sim
 #trjitt_verify_axioms broke_pure
 #trjitt_verify_axioms mid_moves
 #trjitt_verify_axioms programSim
+#trjitt_verify_axioms program_run_mem
 #trjitt_verify_axioms program_whole_run
 #trjitt_verify_axioms broke_unit
 

@@ -64,7 +64,7 @@ def flowOp (xmm : X64Xmm.Plan) (pc : Nat) (op : IrOpView) (cs : List Cert) : Lis
     | some d => cs.filter (fun c => c.keptBy op && c.reg != d.reg) ++ [d]
     | none => cs.filter (·.keptBy op)
   | .endian .. | .lddw .. | .nop _ | .checkedWindow .. | .fastFrameLoad .. | .fastFrameStoreImm .. | .fastWinLoad .. | .fastWinStoreReg ..
-  | .macroOp .leaImm64 .. | .macroOp .zextShift64 .. | .macroOp .sextShift64 .. | .macroOp .ubfx64 .. | .macroOp .winLoadPair64 ..
+  | .macroOp .leaImm64 .. | .macroOp .zextShift64 .. | .macroOp .sextShift64 .. | .macroOp .ubfx64 .. | .macroOp .winLoadPair64 .. | .macroOp .winStorePair64 ..
   | .fastWinStoreImm .. | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fusedCmpBranch .. => cs.filter (·.keptBy op)
   | _ => []
 

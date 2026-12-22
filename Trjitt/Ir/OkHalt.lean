@@ -40,7 +40,8 @@ theorem stepWinStorePairCold_not_ok {p : PackedIrProg} {st : PackedIrState} {a b
     cases h
   · cases h
 
-theorem stepOpView_ok {p : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} {st : PackedIrState} {c : Bool} {vm : VmState} (hsys : SyscallsNotOk sys) (hr : st.vm.regs.size = 11)
+theorem stepOpView_ok {p : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} {st : PackedIrState} {c : Bool} {vm : VmState}
+    (hsys : (∀ hash, op ≠ .callSyscall hash) ∨ SyscallsNotOk sys ∧ st.vm.regs.size = 11)
     (h : stepOpView p sys op st c = .halt .ok vm) : op = .exit ∧ st.vm.frames.size = 0 ∧ vm = { st.vm with cu := st.vm.cu - 1 } := by
   cases op
   case exit =>
@@ -58,7 +59,9 @@ theorem stepOpView_ok {p : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} 
     · rename_i hs
       injection h with h1 h2
       subst h1
-      exact hsys _ _ _ (by exact hr) hs
+      rcases hsys with hn | ⟨hsys, hr⟩
+      · exact hn _ rfl
+      · exact hsys _ _ _ (by exact hr) hs
   case nop => exact absurd h stepMacroCond_not_ok
   case macroOp kind _ _ _ _ _ _ _ _ _ =>
     exfalso
@@ -91,19 +94,39 @@ theorem stepPackedIr_ok {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIr
     split at h; · cases h
     split at h
     · rename_i i hd
-      obtain ⟨h1, h2, h3⟩ := stepOpView_ok hsys hr h
+      obtain ⟨h1, h2, h3⟩ := stepOpView_ok (.inr ⟨hsys, hr⟩) h
       refine ⟨h2, h3, ?_⟩
       unfold AtExit
       rw [hc, hd]
       cases i <;> first | rfl | cases h1
     · cases h
   · rename_i hc
-    obtain ⟨h1, h2, h3⟩ := stepOpView_ok (st := { st with coldMidBlock := false }) hsys hr h
+    obtain ⟨h1, h2, h3⟩ := stepOpView_ok (st := { st with coldMidBlock := false }) (.inr ⟨hsys, hr⟩) h
     refine ⟨h2, h3, ?_⟩
     unfold AtExit
     rw [Bool.not_eq_true] at hc
     rw [hc]; exact h1
 
+/-- A slot that is neither an `exit` nor a syscall does not halt with `ok`. -/
+theorem stepPackedIr_slot_not_ok {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {code : ExitCode} {vm : VmState} (hc : st.coldMidBlock = false)
+    (h1 : p.getSlot st.vm.pc ≠ .exit) (h2 : ∀ hash, p.getSlot st.vm.pc ≠ .callSyscall hash) (h : stepPackedIr p sys st = .halt code vm) : code ≠ .ok := by
+  rintro rfl
+  unfold stepPackedIr at h
+  split at h; · cases h
+  split at h; · cases h
+  rw [hc] at h
+  exact h1 (stepOpView_ok (.inl h2) h).1
+
+/-- Behind the last slot nothing ends with `ok`. -/
+theorem stepPackedIr_past_not_ok {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {code : ExitCode} {vm : VmState} (hp : p.numSlots ≤ st.vm.pc)
+    (h : stepPackedIr p sys st = .halt code vm) : code ≠ .ok := by
+  rintro rfl
+  unfold stepPackedIr at h
+  rw [ite_eq_left (show st.vm.pc ≥ p.numSlots from hp)] at h
+  split at h <;> cases h
+
 #trjitt_verify_axioms stepPackedIr_ok
+#trjitt_verify_axioms stepPackedIr_slot_not_ok
+#trjitt_verify_axioms stepPackedIr_past_not_ok
 
 end Trjitt.Ir

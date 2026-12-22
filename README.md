@@ -38,9 +38,9 @@ It ships as a single drop-in shared library (`libleansvm_jit.{so,dylib}`) and CL
 
 These theorems are about the bytes the production emitters write, run from the C call to the return under `ZellicX86` and `LNSym`. If the reference interpreter halts, the native image returns with the same exit code, remaining compute units, halt pc and result; the one exception is a guest that ran out of the model's step bound first.
 
-- **Transactions, with Solana's syscalls.** `solana_tx_run` ([x86-64](Trjitt/Backend/X64TxRun.lean), [ARM64](Trjitt/Backend/Arm64TxRun.lean)) starts from read-only data, stack, heap and an input buffer with contents, plus up to 2,048 mapped accounts, each read-only, writable or copy-on-write. It covers the built-in memory, log, SHA-256, return-data, sysvar and derived-address syscalls. CPI is not among them.
-- **Every verified program, unoptimized, on x86-64.** [`lifted_universal_run` and `lifted_universal_tx_run`](Trjitt/Backend/X64LiftedRun.lean) need no block-by-block check. They hold for every sBPF version and every entry the verifier accepts, and ask only for an image under 2 GiB / 3. v1 and v2 programs may move `r10` out of the stack and make syscalls there. A program entered at the second slot of an `lddw` halts right behind the prologue ([`X64EmptyEntry`](Trjitt/Backend/X64EmptyEntry.lean)). Short loops that the emitter unrolls are included: [`spin_loop_run`](Trjitt/Backend/X64LoopSuperblockWitness.lean) runs one for every nonzero counter and every meter from 0 up.
-- **Optimized programs, through a coverage check.** On x86-64, `quick_solana_run` and `full_solana_run` apply to any program that `coverB` accepts. The ARM64 transaction theorems take the matching ARM64 check, and exclude programs with `callx`. Blocks of mainnet's SPL Token accepted today:
+- **Transactions, with Solana's syscalls.** `solana_tx_run_mem` ([x86-64](Trjitt/Backend/X64TxRun.lean), [ARM64](Trjitt/Backend/Arm64TxRun.lean)) starts from read-only data, stack, heap and an input buffer with contents, plus up to 2,048 mapped accounts, each read-only, writable or copy-on-write. It covers the built-in memory, log, SHA-256, return-data, sysvar and derived-address syscalls. CPI is not among them.
+- **Every verified program, unoptimized, on x86-64.** [`lifted_universal_run` and `lifted_universal_tx_run_mem`](Trjitt/Backend/X64LiftedRun.lean) need no block-by-block check. They hold for every sBPF version and every entry the verifier accepts, and ask only for an image under 2 GiB / 3. v1 and v2 programs may move `r10` out of the stack and make syscalls there. A program entered at the second slot of an `lddw` halts right behind the prologue ([`X64EmptyEntry`](Trjitt/Backend/X64EmptyEntry.lean)). Short loops that the emitter unrolls are included: [`spin_loop_run`](Trjitt/Backend/X64LoopSuperblockWitness.lean) runs one for every nonzero counter and every meter from 0 up.
+- **Optimized programs, through a coverage check.** On x86-64, `quick_solana_run_mem` and `full_solana_run_mem` apply to any program that `coverB` accepts. The ARM64 transaction theorems take the matching ARM64 check, and exclude programs with `callx`. Blocks of mainnet's SPL Token accepted today:
 
 | Compiled as | x86-64 | ARM64 |
 | :--- | :---: | :---: |
@@ -48,9 +48,9 @@ These theorems are about the bytes the production emitters write, run from the C
 | `Quick` (`optimizePackedQuick`) | **`3,546 / 3,546`** | `1,810 / 3,546` |
 | `Full` (`optimizePackedFusedFull`) | **`3,644 / 3,644`** | `1,909 / 3,644` |
 
-  The check is all or nothing for a program. On x86-64 SPL Token passes it in all three rows, so `quick_solana_run` and `full_solana_run` apply to its optimized images. The counts are native evaluations of a check that is proved sound. They are not themselves kernel theorems.
+  The check is all or nothing for a program. On x86-64 SPL Token passes it in all three rows, so `quick_solana_run_mem` and `full_solana_run_mem` apply to its optimized images. The counts are native evaluations of a check that is proved sound. They are not themselves kernel theorems.
 - **Nothing left to assume, for a small program.** [`windowed_run`](Trjitt/Backend/X64WindowWitness.lean) takes a seven-slot program whose blocks share a window check, and proves the image right for every meter and every register value. The kernel evaluates the compiler and the check.
-- **Final memory, on ARM64.** `solana_tx_run_mem` adds that the C caller finds the guest's final bytes in every region and account, privatized copy-on-write accounts included. It covers programs without `callx`. x86-64 has no such theorem yet.
+- **Final memory.** After `ok`, the `_mem` theorems also say what the C caller finds in memory: the guest's final bytes in every region and every mapped account. An account that a store made private is read through the pointer the table holds after the run. On x86-64 every transaction theorem says this. [`pair_run`](Trjitt/Backend/X64PairWitness.lean) is a concrete run: a fully optimized program stores two words into a copy-on-write account, and the caller finds them there. The ARM64 theorems exclude programs with `callx`.
 
 **What the proofs caught.** Each of these was a real defect in shipped code generation, found while working on these proofs, and fixed with a regression test or theorem:
 
@@ -320,11 +320,10 @@ Because `scripts/check_no_sins.py` forbids `bv_decide` and `native_decide` (`Lea
 
 1. **No global `VerifiedTarget` instance on either target.** `EndToEnd.lean` still takes one as a parameter. The contract states what compiled code relies on, and [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside it. The verifier and both optimizer pipelines establish the clauses on programs. On x86-64 the optimized blocks `coverB` rejects are what is left.
 2. **x86-64, optimized programs in general:** `coverB` has to accept each one. Mainnet's SPL Token passes under `Quick` and `Full`; no theorem says that everything the optimizers write does.
-3. **x86-64, final memory:** no theorem says yet what the caller finds in the accounts.
-4. **ARM64, windows:** guarded window slices and the resolver loop over the account table are not simulated. That is every missing `Full` block but none of the unoptimized program. The NEON public-key compare uses instructions `LNSym` does not have.
-5. **Some loop superblocks, and v1/v2 programs on AArch64** (manual frame bumps), at machine level. On x86-64 plain loops are proved, loops behind window guards and two-block loops are not. On AArch64 none are.
-6. **`Lazy`, `Compact` and the 8-lane JIT, end to end.** Tested against the interpreter and mainnet recordings; no whole-program theorem.
-7. **Trusted, not proved:** the C runtime (`ffi/*.c`, W^X pages, threads, syscall trampolines), the simulation and split-execution engines in `sim/`, the Rust adapters, Mesa and the GPU drivers, and the GLSL in `gpu/`. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
+3. **ARM64, windows:** guarded window slices and the resolver loop over the account table are not simulated. That is every missing `Full` block but none of the unoptimized program. The NEON public-key compare uses instructions `LNSym` does not have.
+4. **Some loop superblocks, and v1/v2 programs on AArch64** (manual frame bumps), at machine level. On x86-64 plain loops are proved, loops behind window guards and two-block loops are not. On AArch64 none are.
+5. **`Lazy`, `Compact` and the 8-lane JIT, end to end.** Tested against the interpreter and mainnet recordings; no whole-program theorem.
+6. **Trusted, not proved:** the C runtime (`ffi/*.c`, W^X pages, threads, syscall trampolines), the simulation and split-execution engines in `sim/`, the Rust adapters, Mesa and the GPU drivers, and the GLSL in `gpu/`. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
 
 ---
 

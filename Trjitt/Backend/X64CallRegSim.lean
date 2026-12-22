@@ -1,3 +1,4 @@
+import Trjitt.Ir.OkHalt
 import Trjitt.Backend.X64CertFlow
 import Trjitt.Backend.X64ColdMidTable
 import Trjitt.Backend.PlanFlow
@@ -451,46 +452,45 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     (hA : AtMid arch a ir plan vmE st s) :
     arch.OReachSide H s (.of st.vm) (fun t g => match stepPackedIr ir sys st with
       | .cont st' => g = .of st'.vm ∧ TextStep ir plan st st' ∧ Followed arch a ir plan sys vmE st st' t
-      | .halt code vm => HaltRel a code vm t
+      | .halt code vm => HaltRel a code vm t ∧ (code = .ok → X64ProgramMem.HostReads a vm.mem t)
       | _ => False) := by
   have hin : Interior ir st := hA.1
   -- the steps `mid_step` covers
-  have easy : Plain ir st.vm.pc → (∀ st', stepPackedIr ir sys st = .cont st' → TextStep ir plan st st' ∧ HostSide.of st'.vm = .of st.vm) →
+  have easy : Plain ir st.vm.pc → (∀ vm, stepPackedIr ir sys st ≠ .halt .ok vm) → (∀ st', stepPackedIr ir sys st = .cont st' → TextStep ir plan st st' ∧ HostSide.of st'.vm = .of st.vm) →
       arch.OReachSide H s (.of st.vm) (fun t g => match stepPackedIr ir sys st with
         | .cont st' => g = .of st'.vm ∧ TextStep ir plan st st' ∧ Followed arch a ir plan sys vmE st st' t
-        | .halt code vm => HaltRel a code vm t
-        | _ => False) := fun hp hk => by
+        | .halt code vm => HaltRel a code vm t ∧ (code = .ok → X64ProgramMem.HostReads a vm.mem t)
+        | _ => False) := fun hp hno hk => by
     refine (X64ColdSim.mid_step X hp hc hA (.of st.vm)).mono fun t g ⟨hd, hg⟩ => ?_
-    revert hd hk
+    revert hd hk hno
     cases stepPackedIr ir sys st with
     | cont st' =>
-      intro hk hd
+      intro _ hk hd
       obtain ⟨k1, k2⟩ := hk st' rfl
       exact ⟨hg.trans k2.symm, k1, .inl (hd.2.elim .inl fun hl => .inr (.inl hl))⟩
-    | halt => exact fun _ hd => hd
-    | contSpan => exact fun _ hd => hd
-    | haltSpan => exact fun _ hd => hd
+    | halt c v => exact fun hno _ hd => ⟨hd, fun e => absurd (by rw [e]) (hno v)⟩
+    | contSpan => exact fun _ _ hd => hd
+    | haltSpan => exact fun _ _ hd => hd
   by_cases hcu : st.vm.cu ≤ 0
   · obtain ⟨_, e, -, htok, hblank, hw⟩ := hA
     have hstep := stepPackedIr_cu_le_zero ir sys st hcu
     rw [hstep]
     by_cases hb : Blank ir st.vm.pc
-    · exact (oreach_of_execReach H (X64ColdSim.word_ooc X.image (hblank hb).word.opc rfl hcu hw) _).mono fun t g hd => hd.1
+    · exact (oreach_of_execReach H (X64ColdSim.word_ooc X.image (hblank hb).word.opc rfl hcu hw) _).mono fun t g hd => ⟨hd.1, fun e => nomatch e⟩
     · simp only [Blank, not_or, Bool.not_eq_true, Classical.not_forall, Decidable.not_not] at hb
       obtain ⟨b1, i, b2⟩ := hb
-      exact (oreach_of_execReach H (X64ColdSim.word_ooc X.image (htok i b1 (Classical.not_not.mp b2)).word.opc rfl hcu hw) _).mono fun t g hd => hd.1
+      exact (oreach_of_execReach H (X64ColdSim.word_ooc X.image (htok i b1 (Classical.not_not.mp b2)).word.opc rfl hcu hw) _).mono fun t g hd => ⟨hd.1, fun e => nomatch e⟩
   by_cases hb : Blank ir st.vm.pc
-  · refine easy (.inl hb) fun st' hst => ?_
-    exfalso
-    revert hst
+  · suffices hb' : stepPackedIr ir sys st = .halt .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN } by
+      exact easy (.inl hb) (fun vm => by rw [hb']; exact fun h => nomatch h) fun st' hst => by rw [hb'] at hst; cases hst
     unfold stepPackedIr
     simp only [hcu, Nat.not_le.mpr hin.1, hc, hin.2, Bool.not_false, Bool.and_self, ↓reduceIte]
     split
-    · intro h; cases h
+    · rfl
     · rename_i hne
       split
       · rename_i i hi; exact absurd hi (hb.resolve_left hne i)
-      · intro h; cases h
+      · rfl
   simp only [Blank, not_or, Bool.not_eq_true, Classical.not_forall, Decidable.not_not] at hb
   obtain ⟨hne, i, hd⟩ := hb
   replace hd := Classical.not_not.mp hd
@@ -498,7 +498,10 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
   have hstep := text_step (sys := sys) hcu hin hc hne hd
   have hops : (IrOpView.ofInsn i).operandOk ir.version ir.numSlots st.vm.pc = true := (Bool.and_eq_true_iff.mp hword).1
   by_cases hst : Stays ir i
-  · exact easy (.inr ⟨hne, i, hd, easy_of hword hst⟩) fun st' he => stays_step (sys := sys) hst hops hin.1 (hstep ▸ he)
+  · exact easy (.inr ⟨hne, i, hd, easy_of hword hst⟩) (fun vm he => by
+      rw [hstep] at he
+      have := (stepOpView_ok (.inl fun hash e => by cases i <;> first | exact hst | cases e) he).1
+      cases i <;> first | exact hst | cases this) fun st' he => stays_step (sys := sys) hst hops hin.1 (hstep ▸ he)
   obtain ⟨_, e, -, htok, -, hw⟩ := hA
   have hT := htok i hne hd
   have hN : ir.numSlots < 2 ^ 31 := X.small
@@ -527,7 +530,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     · have e1 : stepOpView ir sys (IrOpView.ofInsn .exit) st true = .halt .ok { st.vm with cu := st.vm.cu - 1 } := by
         simp only [IrOpView.ofInsn, stepOpView, h0, gt_iff_lt, Nat.lt_irrefl, ↓reduceIte]
       rw [e1]
-      exact X64Arch.OReachSide.refl ht
+      exact X64Arch.OReachSide.refl ⟨ht.1, fun _ => ht.2⟩
     · have e1 : stepOpView ir sys (IrOpView.ofInsn .exit) st true = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)
           (!ir.isLeader st.vm.frames.back!.returnPc)) := by
         simp only [IrOpView.ofInsn, stepOpView, h0, ↓reduceIte, Bool.true_and]; rfl
@@ -557,7 +560,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     rcases hu with ⟨h0, hu⟩ | ⟨h0, hu⟩
     · have e1 : stepOpView ir sys (IrOpView.ofInsn (.callImm t)) st true = .halt .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } := by
         simp only [IrOpView.ofInsn, stepOpView, hv', h0, Bool.false_eq_true, ↓reduceIte]
-      rw [e1]; exact X64Arch.OReachSide.refl hu
+      rw [e1]; exact X64Arch.OReachSide.refl ⟨hu, fun e => nomatch e⟩
     · have e1 : stepOpView ir sys (IrOpView.ofInsn (.callImm t)) st true = .cont (PackedIrState.clearWins (calledVm ir st t) (!ir.isLeader t)) := by
         simp only [IrOpView.ofInsn, stepOpView, e32, hv, h0, Bool.false_eq_true, ↓reduceIte, Bool.true_and]; rfl
       rw [e1]
@@ -575,14 +578,14 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     rcases hu with ⟨h0, hu⟩ | ⟨h0, h1, hu⟩ | ⟨h0, h1, h2, hu⟩
     · have e1 : stepOpView ir sys (IrOpView.ofInsn (.callReg r)) st true = .halt .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } := by
         simp only [IrOpView.ofInsn, stepOpView, h0, ↓reduceIte]
-      rw [e1]; exact X64Arch.OReachSide.refl hu
+      rw [e1]; exact X64Arch.OReachSide.refl ⟨hu, fun e => nomatch e⟩
     · have e1 : stepOpView ir sys (IrOpView.ofInsn (.callReg r)) st true = .halt .invalidCallTarget { st.vm with cu := st.vm.cu - 1 } := by
         simp only [IrOpView.ofInsn, stepOpView, h0, ↓reduceIte, hg0]
         by_cases hlo : st.vm.getReg r < ir.cfg.textVaddr
         · simp only [hlo, ↓reduceIte]
         · have hh : ir.numSlots ≤ _ := h1.resolve_left hlo
           simp only [hlo, ↓reduceIte, ge_iff_le, hh]
-      rw [e1]; exact X64Arch.OReachSide.refl hu
+      rw [e1]; exact X64Arch.OReachSide.refl ⟨hu, fun e => nomatch e⟩
     · have h2' : ¬ ir.numSlots ≤ (st.vm.getReg r - ir.cfg.textVaddr).toNat / 8 := Nat.not_le.mpr h2
       have e1 : stepOpView ir sys (IrOpView.ofInsn (.callReg r)) st true =
           .cont (PackedIrState.clearWins (calledVm ir st ((st.vm.getReg r - ir.cfg.textVaddr).toNat / 8)) (!ir.isLeader ((st.vm.getReg r - ir.cfg.textVaddr).toNat / 8))) := by
@@ -611,7 +614,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     rw [es]
     have hregs : RegsWf (syscallVm st) := hu.live.1.1.2.1
     cases hans : sys hash (syscallVm st) with
-    | halt ec vm' => rw [hans] at hv; exact X64Arch.OReachSide.refl hv
+    | halt ec vm' => rw [hans] at hv; exact X64Arch.OReachSide.refl ⟨hv.2, fun e => absurd e hv.1⟩
     | cont vm' =>
       rw [hans] at hv
       obtain ⟨q1, HL', q2, q3, q4⟩ := hv

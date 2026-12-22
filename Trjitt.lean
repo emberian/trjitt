@@ -207,6 +207,7 @@ import Trjitt.Backend.X64NativeEmit
 import Trjitt.Backend.X64NativePlace
 import Trjitt.Backend.X64NativeLadder
 import Trjitt.Backend.X64NativeSlots
+import Trjitt.Backend.X64PairSlots
 import Trjitt.Backend.X64NativeRun
 import Trjitt.Backend.X64NativeBlock
 import Trjitt.Backend.X64WindowLone
@@ -256,6 +257,7 @@ import Trjitt.Backend.X64LoopSuperblockSim
 import Trjitt.Backend.X64OpSim
 import Trjitt.Backend.X64OpSimAlu32
 import Trjitt.Backend.X64OpSimCall
+import Trjitt.Backend.X64ProgramMem
 import Trjitt.Backend.X64RunKit
 import Trjitt.Backend.X64ConstDivSeq
 import Trjitt.Backend.X64OpSimDivMacro
@@ -426,6 +428,7 @@ import Trjitt.Backend.X64EntryLive
 import Trjitt.Backend.X64ProgramWitness
 import Trjitt.Backend.X64TxRun
 import Trjitt.Backend.X64TxWitness
+import Trjitt.Backend.X64PairWitness
 import Trjitt.Backend.X64PlannerCover
 import Trjitt.VerifierPasses
 import Trjitt.Backend.X64PlainCover

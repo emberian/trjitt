@@ -3,6 +3,7 @@ import Trjitt.Backend.X64OpSimCall
 import Trjitt.Backend.X64CallImage
 import Trjitt.Backend.X64DriverStubs
 import Trjitt.Backend.X64CompiledHelpers
+import Trjitt.Backend.X64ProgramMem
 
 /-!
 # One invariant for memory slots, calls and returns
@@ -23,6 +24,7 @@ set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64MemBetween
 
+open Trjitt.Backend.X64ProgramMem (HostReads hostReads_of_mapped)
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -248,6 +250,10 @@ theorem Live.between (hwf : AbiWf a) (h : Live prof a img ver cfg vmE bias ret t
     Between prof a img ver cfg st.vm bias ret thunk k st n s :=
   let ⟨h1, h2, _, h3⟩ := h; (between_of_memInv hwf h3 h1 h2).2
 
+/-- Back in the C caller the host still holds the guest's memory. -/
+theorem Live.reads {t : State} (hwf : AbiWf a) (h : Live prof a img ver cfg vmE bias ret thunk k st n s) (kept : EndKept a s t) : HostReads a st.vm.mem t :=
+  let ⟨_, _, _, h3⟩ := h; hostReads_of_mapped hwf h3.mapped h3.serv.fixed kept
+
 /-- Guest memory lies in the placement. -/
 theorem Live.placed (hwf : AbiWf a) (h : Live prof a img ver cfg vmE bias ret thunk k st n s) :
     Placed a (.ofMem st.vm.mem) := by
@@ -380,7 +386,7 @@ theorem exit_live {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE
     (htop : off exitTop < img.size) (hepi : off epi < img.size)
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
     (st.vm.frames.size = 0 ∧ stepPackedIr ir sys st = .halt .ok { st.vm with cu := st.vm.cu - 1 } ∧
-      ExecReach arch.profile s0 (HaltRel a .ok { st.vm with cu := st.vm.cu - 1 })) ∨
+      ExecReach arch.profile s0 (fun t => HaltRel a .ok { st.vm with cu := st.vm.cu - 1 } t ∧ HostReads a st.vm.mem t)) ∨
     (st.vm.frames.size > 0 ∧
       stepPackedIr ir sys st = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)) ∧
       ExecReach arch.profile s0 (fun s => ∃ kR,
@@ -388,7 +394,7 @@ theorem exit_live {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE
         Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := returnedVm st st.vm.frames.back! } 0 s)) := by
   rcases exit_slot (sys := sys) hwf hroom (h.placed hwf) himg hrefund hsites hcu hpc hcold hop hpc32 (h.between hwf)
     hcode hstub htop hepi hemE with h1 | ⟨h1, h2, h3⟩
-  · exact Or.inl h1
+  · exact Or.inl ⟨h1.1, h1.2.1, h1.2.2.mono fun t ht => ⟨ht.1, h.reads hwf ht.2⟩⟩
   · refine Or.inr ⟨h1, h2, h3.mono ?_⟩
     rintro s ⟨kR, r1, hB, hw⟩
     exact ⟨kR, r1, Live.of_wrote hwf hroom himg h hB rfl (Nat.zero_le _) hw⟩
@@ -428,7 +434,7 @@ theorem callSyscall_live {H : HostCallContract ver arch.profile (oracleEnv a) sy
           AbiWf (movedAbi a HL') ∧
           Live arch.profile (movedAbi a HL') img ver cfg vm' bias ret thunk
             (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) { vm := vm' } 0 s
-      | .halt ec vm' => HaltRel a ec { vm' with pc := st.vm.pc } s) := by
+      | .halt ec vm' => ec ≠ .ok ∧ HaltRel a ec { vm' with pc := st.vm.pc } s) := by
   have hB := h.between hwf
   obtain ⟨hb0, ha0, HL, hI⟩ := h
   obtain ⟨g1, g2⟩ := callSyscall_slot (sys := sys) (H := H) hwf hroom himg hrefund hbias hcu hpc hcold hop hpc32
@@ -481,16 +487,17 @@ theorem trap_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackRoom
 /-- **From a halting slot of a compiled program to the C caller.** Whatever the slot was, a memory access
     that faults after a host callback included, the guest halts and the host returns to its caller with
     the caller's registers and stack pointer restored, and the guest's exit code, pc and meter
-    (`HaltRel`). Nothing about the image is assumed beyond `DriverFits`. -/
+    (`HaltRel`). Nothing about the image is assumed beyond `DriverFits`. The guest may run a program `ir1` of the same length that has
+    another operation in the slot. -/
 theorem runHalt_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackRoom a cfg)
-    (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hE : TasksLe E (sExit ir (drvInp plan)))
+    (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hE : TasksLe E (sExit ir (drvInp plan))) {ir1 : PackedIrProg}
     (hh : RunHalt arch H cfg (a.site vmE bias ret thunk) (entryTop a) E (compileX64CodeBuf ir plan).1
-      (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable ir st ms g) :
+      (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable ir1 st ms g) (hn : ir1.numSlots = ir.numSlots := by rfl) :
     ∃ (code : ExitCode) (vm' : VmState) (mt : X64Arch.MachineState) (k : Nat),
-      stepPackedIr ir sys st = .halt code vm' ∧ StepN (arch.oracleMachine H) k (ms, g) (mt, g) ∧
+      stepPackedIr ir1 sys st = .halt code vm' ∧ StepN (arch.oracleMachine H) k (ms, g) (mt, g) ∧
       HaltRel a code vm' mt.1 := by
   obtain ⟨code, vm', refund, id, m1, k, hg, hrun, ⟨hT, hrf, hec⟩, hpc, ⟨v1, v2, v3⟩, hb, hat, HL, hI⟩ := hh
-  obtain ⟨t, j, ht, hhalt⟩ := trap_haltRel h hwf hroom himg hE hT hrf hec hpc v1 v2 v3 hb hat hI
+  obtain ⟨t, j, ht, hhalt⟩ := trap_haltRel h hwf hroom himg hE hT hrf hec (hn ▸ hpc) v1 v2 v3 hb hat hI
   exact ⟨code, vm', t, k + j, hg, hrun.trans (X64Arch.stepN_oracle_of_machine arch H g ht), hhalt⟩
 
 /-- **A run of straight-line slots of a compiled program, from joint state to joint state.** Either the guest

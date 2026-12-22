@@ -60,7 +60,7 @@ def LoopOut (H : HostCallContract ver a.profile env sys) (L : X64Site) (top : Na
         ((drvInp plan).block i).endPc.toNat st' mt.1) ∨
      (1 ≤ k ∧ st'.vm.cu.toInt < ((drvInp plan).block i).blockMaxCu.toNat ∧ Rest0 ver ir plan a env L top fast (finalAt ir plan ooc.toNat)
         ((drvInp plan).block i).blockMaxCu.toNat ((drvInp plan).block i).startPc.toNat st' mt.1) ∨
-     RunHalt a H ir.cfg L top (hot ir (drvInp plan) (i + 1)).1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
+     LoopOp (ir.getSlot st'.vm.pc) ∧ st'.coldMidBlock = false ∧ RunHalt a H ir.cfg L top (hot ir (drvInp plan) (i + 1)).1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
         (mkFixedTargets ir.numSlots).pcTable ir st' mt m.2)
 
 theorem LoopOut.before {ooc : UInt32} {st st1 : PackedIrState} {g : HostSide} {ms m1 : X64Arch.MachineState} {n k : Nat} (p : LPath ir sys n st st1)
@@ -218,7 +218,7 @@ theorem loop_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hi :
             (if (tkn != inv) then offAt ir plan x
              else offAt ir plan (emitIteration ir (hotPlan (drvInp plan)) s ((drvInp plan).block i) t (some (id, inv)))) 0
             (if tkn then ((drvInp plan).block i).startPc.toNat else ((drvInp plan).block i).endPc.toNat) st' mt.1) ∨
-          RunHalt a H ir.cfg L top (hot ir (drvInp plan) (i + 1)).1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
+          LoopOp (ir.getSlot st'.vm.pc) ∧ st'.coldMidBlock = false ∧ RunHalt a H ir.cfg L top (hot ir (drvInp plan) (i + 1)).1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
             (mkFixedTargets ir.numSlots).pcTable ir st' mt g) := by
     intro s id inv x w0 w1 lab st ms C
     obtain ⟨n, st', mt, k, p, r, q⟩ := iter_run (g := g) X I P S.inside S.chain S.slots w0 w1 lab.lt lab.valid lab.inside C
@@ -263,7 +263,7 @@ theorem loop_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hi :
             (if (tkn != inv) then offAt ir plan x
              else offAt ir plan (copySt ir (hotPlan (drvInp plan)) ((drvInp plan).block i) t id inv s)) 0
             (if tkn then ((drvInp plan).block i).startPc.toNat else ((drvInp plan).block i).endPc.toNat) st' mt.1) ∨
-          RunHalt a H ir.cfg L top (hot ir (drvInp plan) (i + 1)).1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
+          LoopOp (ir.getSlot st'.vm.pc) ∧ st'.coldMidBlock = false ∧ RunHalt a H ir.cfg L top (hot ir (drvInp plan) (i + 1)).1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
             (mkFixedTargets ir.numSlots).pcTable ir st' mt g) := by
     intro s id inv x w0 w1 lab st ms hf C
     obtain ⟨m1, r1, C1⟩ := paid_run h hs hi w0 (blk := (drvInp plan).block i) hc (Walk.trans (by unfold copySt; infer_instance) w1) hf C

@@ -556,7 +556,7 @@ theorem sim_winStorePair {ws ws' cuT cuA r1 r2 r3 t : UInt8} {a0 a1 : UInt32} {o
       a0 a1) bmax cuB w0 w1 false redirect).cb cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (WinEff ver ir.cfg a.profile.feat env HL L top [rax]) env.code.base
+    SpanStep a (MemEff ver ir.cfg a.profile.feat env HL L top [rax]) env.code.base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms 2 n (st.vm.pc + 2)
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .winStorePair64 2 cuT cuA ws
         r1 r2 r3 a0 a1) bmax cuB w0 w1 false redirect).cb.bytes.size) := by
@@ -589,9 +589,7 @@ theorem sim_winStorePair {ws ws' cuT cuA r1 r2 r3 t : UInt8} {a0 a1 : UInt32} {o
     rfl
   rw [e] at guest
   exact ⟨_, s2, j1 + j2, Or.inr ⟨short, guest, by decide⟩, rfl, cu_two _, rfl, rfl, run1.trans run2,
-    bd2, at2, eff2.1, eff1.2.1.trans eff2.2.1, by
-      rw [eff2.2.2, eff1.2.2]
-      exact VecKeep.refl _⟩
+    bd2, at2, eff2.1, eff1.2.1.trans eff2.2.1, eff2.2.2.trans eff1.2.2⟩
 
 /-! ## `pubkeyEqBranch` in a guarded slice -/
 

@@ -657,20 +657,33 @@ def finalWord (vm : VmState) (k : Nat) : BitVec 64 :=
 def CtxWords (a : X64Abi) (m : ZellicX86.Memory) (n : Nat) (W : Nat → BitVec 64) : Prop :=
   ∀ i, i < n → load64 m (a.ctx.add (8 * i)) = W i
 
-/-- `m` agrees with `m0` on every byte of the host stack. -/
-def StackSame (a : X64Abi) (m0 m : ZellicX86.Memory) : Prop :=
-  ∀ i, i < a.stackDepth + 8 → m.readByte (a.stackBase.add i) = m0.readByte (a.stackBase.add i)
+/-- From `m0` to `m` only the context words the epilogue stores changed: `r0..r10`, the meter and the exit code
+    (`+0 .. +104`), and the halt pc (`+192 .. +200`). -/
+def CtxOnly (a : X64Abi) (m0 m : ZellicX86.Memory) : Prop :=
+  ∀ x : Addr, ¬ (a.ctx.toNat ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 104) →
+    ¬ (a.ctx.toNat + 192 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 200) → m.readByte x = m0.readByte x
 
-theorem StackSame.load {a : X64Abi} {m0 m : ZellicX86.Memory} (h : StackSame a m0 m) (o : Nat)
+/-- The host stack is as it was. -/
+theorem CtxOnly.load {a : X64Abi} {m0 m : ZellicX86.Memory} (hwf : AbiWf a) (h : CtxOnly a m0 m) (o : Nat)
     (ho : o + 8 ≤ a.stackDepth + 8) :
-    load64 m (a.stackBase.add o) = load64 m0 (a.stackBase.add o) :=
-  load64_congr fun k hk => by rw [addr_add_add]; exact h (o + k) (by omega)
+    load64 m (a.stackBase.add o) = load64 m0 (a.stackBase.add o) := by
+  have h1 := hwf.stack_lt
+  have h2 := hwf.ctx_stack_nat
+  refine load64_congr fun k hk => ?_
+  rw [addr_add_add]
+  have e : (a.stackBase.add (o + k)).toNat = a.stackBase.toNat + (o + k) := addr_add_toNat _ _ (by omega)
+  exact h _ (by omega) (by omega)
 
-theorem StackSame.ctx_write {a : X64Abi} {m0 m : ZellicX86.Memory} (hwf : AbiWf a)
-    (h : StackSame a m0 m) (hna : X86PrivNoAlias m) (d : Nat) (bs : List Byte)
-    (hd : d + bs.length ≤ 280) : StackSame a m0 (writeBytes m (a.ctx.add d) bs) := fun i hi =>
-  (x86_writeBytes_preserves_disjoint_span m a.ctxSpan a.stackSpan d bs hna hwf.ctxCanon
-    hwf.stackCanon hwf.ctx_stack hd i hi).trans (h i hi)
+theorem CtxOnly.write {a : X64Abi} {m0 m : ZellicX86.Memory} (hwf : AbiWf a)
+    (h : CtxOnly a m0 m) (hna : X86PrivNoAlias m) (d : Nat) (bs : List Byte)
+    (hd : d + bs.length ≤ 104 ∨ 192 ≤ d ∧ d + bs.length ≤ 200) : CtxOnly a m0 (writeBytes m (a.ctx.add d) bs) := by
+  intro x h1 h2
+  have hb := hwf.ctx_lt
+  refine (x86_readByte_writeBytes_other m _ x bs hna fun i hi hx => ?_).trans (h x h1 h2)
+  rw [addr_add_add] at hx
+  have e := congrArg BitVec.toNat hx
+  rw [addr_add_toNat _ _ (by omega)] at e
+  omega
 
 theorem CtxWords.store {a : X64Abi} {m : ZellicX86.Memory} {n : Nat} {W : Nat → BitVec 64}
     (hwf : AbiWf a) (h : CtxWords a m n W) (hna : X86PrivNoAlias m)
@@ -701,18 +714,18 @@ theorem CtxWords.write_above {a : X64Abi} {m : ZellicX86.Memory} {n : Nat} {W : 
     (by rw [addr_add_toNat _ _ (by omega), addr_add_toNat _ _ (by omega)]; omega)]
   exact h i hi
 
-/-- Memory while the epilogue stores the context: `n` words written, host stack as at entry. -/
+/-- Memory while the epilogue stores the context: `n` words written, everything else as at entry. -/
 def EpiMem (a : X64Abi) (m0 : ZellicX86.Memory) (W : Nat → BitVec 64) (n : Nat)
     (m : ZellicX86.Memory) : Prop :=
-  CtxWords a m n W ∧ StackSame a m0 m
+  CtxWords a m n W ∧ CtxOnly a m0 m
 
 theorem EpiMem.storeWord {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → BitVec 64} {n : Nat}
-    (hwf : AbiWf a) (hn : n < 35) (v : BitVec 64) (hv : v = W n) (m : ZellicX86.Memory)
+    (hwf : AbiWf a) (hn : n < 13) (v : BitVec 64) (hv : v = W n) (m : ZellicX86.Memory)
     (h : EpiMem a m0 W n m) (hna : X86PrivNoAlias m)
     (hmap : ∀ i, i < 280 → (m.map (pageOf (a.ctx.add i))).isSome = true) :
     EpiMem a m0 W (n + 1) (writeBytes m (a.ctx.add (8 * n)) (toBytesLE v 8)) :=
-  ⟨h.1.store hwf hna hmap hn v hv,
-   h.2.ctx_write hwf hna (8 * n) _ (by rw [zellicX86_toBytesLE_length]; omega)⟩
+  ⟨h.1.store hwf hna hmap (by omega) v hv,
+   h.2.write hwf hna (8 * n) _ (by rw [zellicX86_toBytesLE_length]; omega)⟩
 
 #trjitt_verify_axioms HostEnv.next_same
 #trjitt_verify_axioms HostEnv.next_write
@@ -765,12 +778,12 @@ theorem Inv.storeCtx32 {prof : Profile} {a : X64Abi} {img : ByteArray}
 /-- Memory once the exit code is stored. -/
 def EpiExit (a : X64Abi) (m0 : ZellicX86.Memory) (W : Nat → BitVec 64) (e : BitVec 32)
     (m : ZellicX86.Memory) : Prop :=
-  CtxWords a m 12 W ∧ StackSame a m0 m ∧ load32 m (a.ctx.add 96) = e
+  CtxWords a m 12 W ∧ CtxOnly a m0 m ∧ load32 m (a.ctx.add 96) = e
 
 /-- Memory once the halt pc is stored: the epilogue writes nothing after this. -/
 def EpiDone (a : X64Abi) (m0 : ZellicX86.Memory) (W : Nat → BitVec 64) (e : BitVec 32)
     (v : BitVec 64) (m : ZellicX86.Memory) : Prop :=
-  CtxWords a m 12 W ∧ StackSame a m0 m ∧ load32 m (a.ctx.add 96) = e ∧
+  CtxWords a m 12 W ∧ CtxOnly a m0 m ∧ load32 m (a.ctx.add 96) = e ∧
   load64 m (a.ctx.add 192) = v
 
 theorem EpiMem.storeExit {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → BitVec 64}
@@ -780,7 +793,7 @@ theorem EpiMem.storeExit {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → BitVe
     EpiExit a m0 W e (writeBytes m (a.ctx.add 96) (toBytesLE e 4)) := by
   have hb := hwf.ctx_lt
   refine ⟨h.1.write_above hwf hna 96 _ (by decide) (by rw [zellicX86_toBytesLE_length]; decide),
-    h.2.ctx_write hwf hna 96 _ (by rw [zellicX86_toBytesLE_length]; decide), ?_⟩
+    h.2.write hwf hna 96 _ (by rw [zellicX86_toBytesLE_length]; decide), ?_⟩
   exact load32_write32_same m _ e hna (by rw [addr_add_toNat _ _ (by omega)]; omega)
     (fun k hk => by rw [addr_add_add]; exact hmap _ (by omega))
 
@@ -791,7 +804,7 @@ theorem EpiExit.storeHaltPc {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → Bi
     EpiDone a m0 W e v (writeBytes m (a.ctx.add 192) (toBytesLE v 8)) := by
   have hb := hwf.ctx_lt
   refine ⟨h.1.write_above hwf hna 192 _ (by decide) (by rw [zellicX86_toBytesLE_length]; decide),
-    h.2.1.ctx_write hwf hna 192 _ (by rw [zellicX86_toBytesLE_length]; decide), ?_, ?_⟩
+    h.2.1.write hwf hna 192 _ (by rw [zellicX86_toBytesLE_length]; decide), ?_, ?_⟩
   · rw [load32_writeBytes_disjoint m _ _ _ hna (by rw [addr_add_toNat _ _ (by omega)]; omega)
       (by rw [zellicX86_toBytesLE_length, addr_add_toNat _ _ (by omega)]; omega)
       (by rw [zellicX86_toBytesLE_length, addr_add_toNat _ _ (by omega),
@@ -802,14 +815,15 @@ theorem EpiExit.storeHaltPc {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → Bi
 
 /-- **Universal epilogue.** Wherever the bytes of `emitX64EpilogueCommon b` sit in a loaded
     image, 25 steps from any state satisfying `EpilogueEntry` return to the C caller in
-    `HaltRel`: for every image, exit code, guest state, call depth and quiet oracle. -/
-theorem epilogue_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b : CodeBuf)
+    `HaltRel`: for every image, exit code, guest state, call depth and quiet oracle.
+    Of memory they write the results in the context and nothing else. -/
+theorem epilogue_run (prof : Profile) (a : X64Abi) (img : ByteArray) (b : CodeBuf)
     (off : Nat) (ec : ExitCode) (vm : VmState) (spOff : Nat) (s : State)
     (hwf : AbiWf a)
     (hem : EmittedAt b (emitX64EpilogueCommon b) img off)
     (hrip : s.cpu.rip = a.codeBase.add off)
     (hpre : EpilogueEntry prof a img ec vm spOff s) :
-    ExecSteps prof 25 s (HaltRel a ec vm) := by
+    ExecSteps prof 25 s (fun t => HaltRel a ec vm t ∧ CtxOnly a s.proc.mm.mem t.proc.mm.mem) := by
   have hsl := slicesAt_of_flatten img epilogueInsns off
     (hem.to_sliceAt (emitX64EpilogueCommon_bytes b)).1
   simp only [epilogueInsns, SlicesAt] at hsl
@@ -833,10 +847,10 @@ theorem epilogue_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b : Co
       s.cpu.gpr.get rsp + d.toBitVec.signExtend 64 = a.stackBase.add (spOff + k) := fun d k hd => by
     rw [hpre.sp]; exact addr_add_sext _ _ d k hd
   have h0 : Inv prof a img (EpiMem a s.proc.mm.mem (finalWord vm) 0) s.cpu.gpr off s :=
-    ⟨hpre.env, hrip, rfl, fun i hi => absurd hi (Nat.not_lt_zero i), fun i hi => rfl⟩
+    ⟨hpre.env, hrip, rfl, fun i hi => absurd hi (Nat.not_lt_zero i), fun _ _ _ => rfl⟩
   refine ExecSteps.trans (n1 := 1) (n2 := 24)
     (h0.loadStack rdx frameOffCtx (spOff + 8) a.ctx
-      (fun m hm => (hm.2.load _ (by omega)).trans hpre.slotCtx) c1
+      (fun m hm => (hm.2.load hwf _ (by omega)).trans hpre.slotCtx) c1
       (hsp frameOffCtx 8 (by decide)) (by omega)) fun s1 h1 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 23)
     (h1.storeCtx hwf rdx 0 rbx (8 * 0) (EpiMem a s.proc.mm.mem (finalWord vm) 1)
@@ -880,7 +894,7 @@ theorem epilogue_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b : Co
       (ctx_ea a.ctx 72 (8 * 9) (by decide)) (by decide)) fun s11 h11 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 13)
     (h11.loadStack r8 frameOffGuestR10 (spOff + 32) (vm.getReg 10).toBitVec
-      (fun m hm => (hm.2.load _ (by omega)).trans hpre.slotR10) c12
+      (fun m hm => (hm.2.load hwf _ (by omega)).trans hpre.slotR10) c12
       (hsp frameOffGuestR10 32 (by decide)) (by omega)) fun s12 h12 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 12)
     (h12.storeCtx hwf rdx 80 r8 (8 * 10) (EpiMem a s.proc.mm.mem (finalWord vm) 11)
@@ -903,7 +917,7 @@ theorem epilogue_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b : Co
       (ctx_ea a.ctx ctxOffHaltPc 192 (by decide)) (by decide)) fun s16 h16 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 8)
     (h16.loadStack rsp frameOffEntryRsp (spOff + 48) (a.stackBase.add (a.stackDepth - 264))
-      (fun m hm => (hm.2.1.load _ (by omega)).trans hpre.slotEntry) c17
+      (fun m hm => (hm.2.1.load hwf _ (by omega)).trans hpre.slotEntry) c17
       (hsp frameOffEntryRsp 48 (by decide)) (by omega)) fun s17 h17 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 7)
     (h17.alu64ri32 .add (by decide) rsp entryFrameBytes (a.stackBase.add (a.stackDepth - 48))
@@ -911,37 +925,38 @@ theorem epilogue_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b : Co
         (congrArg (Addr.add a.stackBase) (by omega))) c18) fun s18 h18 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 6)
     (h18.pop r15 (a.stackDepth - 48) a.saved.r15
-      (fun m hm => (hm.2.1.load _ (by omega)).trans hpre.saved.r15) c19
+      (fun m hm => (hm.2.1.load hwf _ (by omega)).trans hpre.saved.r15) c19
       rfl (by omega)) fun s19 h19 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 5)
     (h19.pop r14 (a.stackDepth - 40) a.saved.r14
-      (fun m hm => (hm.2.1.load _ (by omega)).trans hpre.saved.r14) c20
+      (fun m hm => (hm.2.1.load hwf _ (by omega)).trans hpre.saved.r14) c20
       (congrArg (Addr.add a.stackBase) (by omega : a.stackDepth - 48 + 8 = a.stackDepth - 40)) (by omega)) fun s20 h20 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 4)
     (h20.pop r13 (a.stackDepth - 32) a.saved.r13
-      (fun m hm => (hm.2.1.load _ (by omega)).trans hpre.saved.r13) c21
+      (fun m hm => (hm.2.1.load hwf _ (by omega)).trans hpre.saved.r13) c21
       (congrArg (Addr.add a.stackBase) (by omega : a.stackDepth - 40 + 8 = a.stackDepth - 32)) (by omega)) fun s21 h21 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 3)
     (h21.pop r12 (a.stackDepth - 24) a.saved.r12
-      (fun m hm => (hm.2.1.load _ (by omega)).trans hpre.saved.r12) c22
+      (fun m hm => (hm.2.1.load hwf _ (by omega)).trans hpre.saved.r12) c22
       (congrArg (Addr.add a.stackBase) (by omega : a.stackDepth - 32 + 8 = a.stackDepth - 24)) (by omega)) fun s22 h22 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 2)
     (h22.pop rbp (a.stackDepth - 16) a.saved.rbp
-      (fun m hm => (hm.2.1.load _ (by omega)).trans hpre.saved.rbp) c23
+      (fun m hm => (hm.2.1.load hwf _ (by omega)).trans hpre.saved.rbp) c23
       (congrArg (Addr.add a.stackBase) (by omega : a.stackDepth - 24 + 8 = a.stackDepth - 16)) (by omega)) fun s23 h23 => ?_
   refine ExecSteps.trans (n1 := 1) (n2 := 1)
     (h23.pop rbx (a.stackDepth - 8) a.saved.rbx
-      (fun m hm => (hm.2.1.load _ (by omega)).trans hpre.saved.rbx) c24
+      (fun m hm => (hm.2.1.load hwf _ (by omega)).trans hpre.saved.rbx) c24
       (congrArg (Addr.add a.stackBase) (by omega : a.stackDepth - 16 + 8 = a.stackDepth - 8)) (by omega)) fun s24 h24 => ?_
   obtain ⟨henv, hrip24, hgpr, hmem⟩ := h24
   have hret : ofBytesLE 64 (readBytes s24.proc.mm.mem (Addr.add a.stackSpan.base a.stackDepth) 8) =
-      a.retAddr := (hmem.2.1.load _ (by omega)).trans hpre.saved.ret
+      a.retAddr := (hmem.2.1.load hwf _ (by omega)).trans hpre.saved.ret
   refine (step_ret prof s24 a.stackSpan a.stackDepth henv.tf henv.ac henv.shstk henv.stackR
     (Nat.le_refl _)
     (by rw [hgpr]; exact congrArg (Addr.add a.stackBase) (by omega : a.stackDepth - 8 + 8 = a.stackDepth))
     (by rw [hret]; exact canonical_of_lt _ _ hwf.retCanon)
     (by rw [hrip24]; exact bytesAt_of_sliceAt_x64 henv.loaded c25)).mono fun s25 hst => ?_
   have hm25 : s25.proc.mm.mem = s24.proc.mm.mem := by rw [hst.proc_eq]
+  refine ⟨?_, by rw [hm25]; exact hmem.2.1⟩
   exact {
     rip := hst.rip_eq.trans hret
     rsp := by
@@ -959,6 +974,17 @@ theorem epilogue_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b : Co
     exit := by rw [hm25, hmem.2.2.1]; exact hpre.exit
     haltPc := by rw [hm25]; exact hmem.2.2.2.trans hpre.haltPc }
 
+/-- What the C caller finds in registers and results. -/
+theorem epilogue_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b : CodeBuf)
+    (off : Nat) (ec : ExitCode) (vm : VmState) (spOff : Nat) (s : State)
+    (hwf : AbiWf a)
+    (hem : EmittedAt b (emitX64EpilogueCommon b) img off)
+    (hrip : s.cpu.rip = a.codeBase.add off)
+    (hpre : EpilogueEntry prof a img ec vm spOff s) :
+    ExecSteps prof 25 s (HaltRel a ec vm) :=
+  (epilogue_run prof a img b off ec vm spOff s hwf hem hrip hpre).mono fun _ h => h.1
+
+#trjitt_verify_axioms epilogue_run
 #trjitt_verify_axioms epilogue_haltRel
 
 

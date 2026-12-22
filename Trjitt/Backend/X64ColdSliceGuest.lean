@@ -163,7 +163,7 @@ def SliceEnd (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan)
   (∃ t1, Within ir sys d.endPc.toNat t t1 ∧ t1.coldMidBlock = false ∧
     ((d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - blockCuSum ir d.startPc.toNat d.endPc.toNat : Nat) : Int) ≤ t1.vm.cu.toInt ∧
     Rejoined arch a ir plan vmE ret thunk d t1 (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - blockCuSum ir d.startPc.toNat d.endPc.toNat) s) ∨
-  ∃ code vm vm', Fated ir sys code vm' t ∧ Alike code vm vm' ∧ HaltRel a code vm s
+  ∃ code vm vm', Fated ir sys code vm' t ∧ Alike code vm vm' ∧ code ≠ .ok ∧ HaltRel a code vm s
 
 /-- **The cold replay of a slice, in the program's own steps.** -/
 theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
@@ -201,7 +201,7 @@ theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.
     rw [hlen] at h1 hcu hpaid
     rw [he] at g1
     exact .inl ⟨t1, g1, g3, by rw [← g2]; omega, rejoined_congr g2 h1⟩
-  | halt code vm => exact fun ⟨vm', o, al⟩ h1 => .inr ⟨code, vm, vm', o, al, h1⟩
+  | halt code vm => exact fun ⟨vm', o, al⟩ h1 => .inr ⟨code, vm, vm', o, al, X64ColdSim.runToks_not_ok sys htoks hrt, h1⟩
   | contSpan => exact fun _ h1 => h1.elim
   | haltSpan => exact fun _ h1 => h1.elim
 

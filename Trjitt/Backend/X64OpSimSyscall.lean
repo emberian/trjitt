@@ -351,7 +351,7 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
       (by rw [h4.gpr]; exact hbandpc)
     exact X64Arch.OReachSide.mono (oreach_of_execReach H (ExecReach.of_steps
       (epilogue_haltRel arch.profile a img bE (off epi) ec _ _ s4 hwf hemE h4.rip hent4)) _)
-      fun _ _ hx => hx.1
+      fun _ _ hx => ⟨fun e => hec ((hcode (by rw [e]; decide)).trans (by rw [e]; rfl)), hx.1⟩
 
 
 /-- **`callSyscall`, the whole cycle over the oracle machine.** From between slots at a syscall

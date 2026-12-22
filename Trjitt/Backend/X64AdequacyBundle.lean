@@ -114,11 +114,11 @@ def Linked (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (
 theorem linked_match (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir plan fast H) (hride : RidesAll arch a ir plan fast H)
     {st : PackedIrState} {m : HostedState} (h : Linked arch a ir plan fast H st m) :
     (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ Linked arch a ir plan fast H st' m') ∨
-    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ Observed a code vm' m'.1.1 := by
+    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedMem a code vm' m'.1.1 := by
   obtain ⟨h, hl⟩ := h
   have key : ∀ {vm0 : VmState}, Moves arch a ir plan fast H vm0 st m →
       (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ Linked arch a ir plan fast H st' m') ∨
-      ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ Observed a code vm' m'.1.1 :=
+      ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedMem a code vm' m'.1.1 :=
     fun {vm0} hm => by
       rcases hm with ⟨c, st', k, m', a', vmE, ⟨st1, n, t, p⟩, w2, w3, w4, w5, w6⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
       · refine .inl ⟨c, st1, k, m', t, w2, .run a' vm0 vmE n st' w3 w4 p w5 w6, ?_⟩
@@ -140,7 +140,7 @@ def linkedSim (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir pla
     PackedSegmentSimSpec (arch.oracleMachine H) packedSemantics ir sys where
   endsUnit := fun _ => true
   entryRel := Linked arch a ir plan fast H
-  haltRel := fun code vm m => Observed a code vm m.1.1
+  haltRel := fun code vm m => ObservedMem a code vm m.1.1
   step_valid := fun hv => stepPackedIr_preserves_valid ir sys hv
   unit_cont := fun st0 m st st' h _ hp _ hs => by
     have hs : stepPackedIr ir sys st0 = .cont st' := path_refl hp ▸ hs
@@ -249,7 +249,7 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
       host_entered hs hsz hsys hm hr C.1.wf.noGaps C.1.wf.callDepth_pos C.1.wf.callDepth_lt C.1.wf.frameSize_lt hS
     accepts := fun _ _ _ _ _ _ he e => ⟨.start _ rfl he (fun _ => e.stack) e.side e.call, e.loaded⟩
     loads := fun _ _ _ _ _ _ h => h.2
-    observes := fun _ _ _ _ _ _ _ h => ⟨h.clean, h.exit, h.abort, h.cu, h.haltPc, h.r0⟩ }
+    observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩ }
 
 #trjitt_verify_axioms siteWf_inhabited
 #trjitt_verify_axioms linked_match

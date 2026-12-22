@@ -62,6 +62,12 @@ theorem JccOp.any {op : IrOpView} {off : Int16} (h : JccOp op off) (vm : VmState
   | reg64 c l r _ hl hr => exact ⟨_, _, _, _, .reg64 c l r off (regOk_of_lt hl) (regOk_of_lt hr), cmpRho_lt hl hr⟩
   | reg32 c l r _ hl hr => exact ⟨_, _, _, _, .reg32 c l r off (regOk_of_lt hl) (regOk_of_lt hr), cmpRho_lt hl hr⟩
 
+/-- The conditional branches: they fall through with nothing changed but what a fused one computes. -/
+inductive Branchy : IrOpView → Prop
+  | jcc {op : IrOpView} {off : Int16} (h : JccOp op off) : Branchy op
+  | fused (w32 isImm : Bool) (op : AluOp) (cond : JmpCond) (d : Fin 10) (src : Sbpf.Reg) (off : Int16) (a c : Int32) :
+      Branchy (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src off a c)
+
 /-- An eight-byte frame access that the vector plan does not keep in a register. -/
 def FrameHome (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → Prop
   | .fastFrameLoad .b8 .. | .fastFrameStoreReg .b8 .. => (X64Xmm.hint xmm pc).frame = 0
@@ -93,6 +99,12 @@ theorem RunOp.falls {fast : Bool} {F : Nat} {op : IrOpView} (h : RunOp fast F op
   | alu h _ => cases h <;> trivial
   | div h _ => cases h <;> trivial
   | _ => trivial
+
+theorem RunOp.not_branchy {fast : Bool} {F : Nat} {op : IrOpView} (h : RunOp fast F op) : ¬ Branchy op := by
+  intro hb
+  cases hb with
+  | jcc hj => cases hj <;> cases h <;> rename_i h _ <;> cases h
+  | fused => cases h <;> rename_i h _ <;> cases h
 
 theorem RunOp.cost {fast : Bool} {F : Nat} {op : IrOpView} (h : RunOp fast F op) : opCuMax op = 1 := by
   cases h with
@@ -379,19 +391,25 @@ variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler}
   {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} {L : X64Site} {top F : Nat} {fast : Bool}
   {st : PackedIrState} {ms : X64Arch.MachineState} {g : HostSide} {n off : Nat}
 
+/-- The step moved nothing in guest memory, under any layout, and kept the vector registers. -/
+def Calmly (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
+    (st : PackedIrState) (s : State) (st' : PackedIrState) (t : State) : Prop :=
+  st'.vm.mem = st.vm.mem ∧ t.cpu.vec = s.cpu.vec ∧ ∀ HL, MemInv ver cfg feat env HL L top st s → MemInv ver cfg feat env HL L top st' t
+
 /-- A register-only step moves the cursor. -/
 theorem cursor_of_span {img : ByteArray} {c n' next off' : Nat} (hn : n' + c ≤ n)
     (C : Cursor ver ir.cfg a.profile.feat env L top fast F img off n pc st ms.1)
     (h : SpanStep a (Quiet a.profile.feat) env.code.base img ir sys st ms c n' next off') :
     ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧
       StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
-      Cursor ver ir.cfg a.profile.feat env L top fast F img off' n' next st' mt.1 := by
+      Cursor ver ir.cfg a.profile.feat env L top fast F img off' n' next st' mt.1 ∧
+      Calmly ver ir.cfg a.profile.feat env L top st ms.1 st' mt.1 := by
   obtain ⟨st', mt, k, h1, h2, h3, _, h5, h6, h7, h8, hq⟩ := h
   obtain ⟨HL, hM⟩ := C.inv.mem
   have hM' := memInv_quiet hq hM
   have hf := C.fund
-  refine ⟨st', mt, k, h1, X64Arch.stepN_oracle_of_machine a H g h6, h2, h5, ?_, h7, h8, ⟨HL, hM'⟩,
-    fun hfast => framePos_of hM hM' hq.2.2.2 (C.inv.frame hfast)⟩
+  refine ⟨st', mt, k, h1, X64Arch.stepN_oracle_of_machine a H g h6, ⟨h2, h5, ?_, h7, h8, ⟨HL, hM'⟩,
+    fun hfast => framePos_of hM hM' hq.2.2.2 (C.inv.frame hfast)⟩, hq.2.1, hq.vec, fun _ h => memInv_quiet hq h⟩
   rw [h3, int64_sub_nat_toInt_exact _ c (by omega)]
   omega
 
@@ -401,7 +419,8 @@ def SlotEnd (H : HostCallContract ver a.profile env sys) (L : X64Site) (top : Na
     (offN nN pcN pc : Nat) (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) : Prop :=
   (∃ (c : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧
     StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧ Falls (ir.getSlot pc) ∧
-    Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 offN nN pcN st' mt.1) ∨
+    Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 offN nN pcN st' mt.1 ∧
+    (Branchy (ir.getSlot pc) → Calmly ver ir.cfg a.profile.feat env L top st ms.1 st' mt.1)) ∨
   (∃ (c tgt : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧
     StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧ BranchTo pc tgt (ir.getSlot pc) ∧
     Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
@@ -505,7 +524,8 @@ theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
       (by rw [hopv]; exact ext) C.at_
     rw [hopv] at R
     rcases R with ⟨st', mt, k, r1, r2, r3, _, r5, r6, r7, r8, r9⟩ | h
-    · refine .inl ⟨1, st', mt, k, .inl ⟨r1, rfl⟩, r6, by rw [hopv]; exact RunOp.falls hr, r2, r5, ?_, r7, r8, r9⟩
+    · refine .inl ⟨1, st', mt, k, .inl ⟨r1, rfl⟩, r6, by rw [hopv]; exact RunOp.falls hr, ⟨r2, r5, ?_, r7, r8, r9⟩,
+        fun hb => absurd hb (by rw [hopv]; exact RunOp.not_branchy hr)⟩
       rw [r3, cu_pred_toInt (by omega)]; omega
     · exact .inr (.inr h)
   | ja off =>
@@ -529,7 +549,7 @@ theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
       t.inImg I.size C.at_
     obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (n' := 0) (c := 1) (by omega) C
       (X64OpSim.SlotStep.toSpan h)
-    exact .inr (.inl ⟨1, _, st', mt, k, r.1, r.2.1, by rw [hopv]; rfl, r.2.2⟩)
+    exact .inr (.inl ⟨1, _, st', mt, k, r.1, r.2.1, by rw [hopv]; rfl, r.2.2.1⟩)
   | jcc hj =>
     rename_i off
     have hc : opCuMax op = 1 := by cases hj <;> rfl
@@ -546,11 +566,11 @@ theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
     cases tkn with
     | true =>
       obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [↓reduceIte]; omega) C h
-      exact .inr (.inl ⟨1, _, st', mt, k, r.1, r.2.1, by rw [hopv]; exact hj.branchTo _, r.2.2⟩)
+      exact .inr (.inl ⟨1, _, st', mt, k, r.1, r.2.1, by rw [hopv]; exact hj.branchTo _, r.2.2.1⟩)
     | false =>
       have e : bmax - (cu + 1) = bmax - min bmax (cu + 1) := by omega
       obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [Bool.false_eq_true, ↓reduceIte]; omega) C h
-      exact .inl ⟨1, st', mt, k, r.1, r.2.1, by rw [hopv]; cases hj <;> trivial, by rw [e]; exact r.2.2⟩
+      exact .inl ⟨1, st', mt, k, r.1, r.2.1, by rw [hopv]; cases hj <;> trivial, by rw [e]; exact r.2.2.1, fun _ => r.2.2.2⟩
   | fused w32 isImm op cond d src off aluImm cmpImm hok hs =>
     have hc : opCuMax (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src off aluImm cmpImm) = 2 := rfl
     rw [hc] at hcost ⊢
@@ -590,11 +610,11 @@ theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
     · cases tkn with
       | true =>
         obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [↓reduceIte]; omega) C h
-        exact .inr (.inl ⟨2, _, st', mt, k, r.1, r.2.1, by rw [hopv]; rfl, r.2.2⟩)
+        exact .inr (.inl ⟨2, _, st', mt, k, r.1, r.2.1, by rw [hopv]; rfl, r.2.2.1⟩)
       | false =>
         have e : bmax - (cu + 2) = bmax - min bmax (cu + 2) := by omega
         obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [Bool.false_eq_true, ↓reduceIte]; omega) C h
-        exact .inl ⟨2, st', mt, k, r.1, r.2.1, by rw [hopv]; trivial, by rw [e]; exact r.2.2⟩
+        exact .inl ⟨2, st', mt, k, r.1, r.2.1, by rw [hopv]; trivial, by rw [e]; exact r.2.2.1, fun _ => r.2.2.2⟩
     · have hr := fused_traps (bmax := bmax) (cu := cu) (E := S1) (n := bmax - min bmax (cu + 2) + 1) hok hcu hlt C.cold hopv (by omega)
         (by omega) (by have e := h1.tasks; rwa [hopv] at e) h
       rcases h with h | h
@@ -635,7 +655,7 @@ theorem run_block {xmm : X64Xmm.Plan} {ePc : Nat} (X : BlockCtx ver ir L T bmax)
     have hw2 := (hr.walk B).trans h1
     have hle := hr.cu_le
     rcases slot_step (g := g) X I P h0 hw2 hq.2 hlt (by omega) C with
-      ⟨c, st', mt, k, t1, t2, tf, C'⟩ | ⟨c, tgt, st', mt, k, t1, t2, t3, C'⟩ | hh
+      ⟨c, st', mt, k, t1, t2, tf, C', -⟩ | ⟨c, tgt, st', mt, k, t1, t2, t3, C'⟩ | hh
     · obtain ⟨j, st'', mu, k', p1, p2, p3⟩ := ih hcost hend (h0.trans hw1) h1 st' mt C'
       refine ⟨j + c, st'', mu, k + k', .step t1 p1, t2.trans p2, p3.imp_left fun ⟨C2, hl⟩ => ⟨C2, fun l fuel _ hf => ?_⟩⟩
       have hp := slotSpan_pos (ir.getSlot pc)

@@ -257,7 +257,7 @@ theorem stop_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hgap : ir.cfg
   rw [hn] at C
   cases tkn with
   | true =>
-    obtain ⟨st2, mt, k, r1, r2, r3⟩ := cursor_of_span (H := H) (g := g) (by simp only [↓reduceIte]; omega) C H2
+    obtain ⟨st2, mt, k, r1, r2, r3, -⟩ := cursor_of_span (H := H) (g := g) (by simp only [↓reduceIte]; omega) C H2
     refine ⟨k, (mt, g), r2, ⟨st2, ?_, r3.inv.frame, .inr ?_⟩, rfl⟩
     · rcases r1 with ⟨r1, -⟩ | ⟨_, _, hc⟩
       · exact r1
@@ -267,7 +267,7 @@ theorem stop_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hgap : ir.cfg
       rw [eimg] at r4
       exact ⟨r3.rel, by unfold finalAt; rw [← e]; exact r4, r3.inv.mem⟩
   | false =>
-    obtain ⟨st2, mt, k, r1, r2, r3⟩ := cursor_of_span (H := H) (g := g) (by simp only [Bool.false_eq_true, ↓reduceIte]; omega) C H2
+    obtain ⟨st2, mt, k, r1, r2, r3, -⟩ := cursor_of_span (H := H) (g := g) (by simp only [Bool.false_eq_true, ↓reduceIte]; omega) C H2
     refine ⟨k, (mt, g), r2, ⟨st2, ?_, r3.inv.frame, .inl ?_⟩, rfl⟩
     · rcases r1 with ⟨r1, -⟩ | ⟨_, _, hc⟩
       · exact r1

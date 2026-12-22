@@ -46,7 +46,7 @@ def HelperAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler
     Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
       HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
       GuestMapped ver a.profile.feat env HL' m s' ∧ TablesHold ver cfg env top s'.proc.mm.mem ∧
-      (vk → s'.cpu.vec = s.cpu.vec) ∧ Q HL' m va res s')
+      (vk → s'.cpu.vec = s.cpu.vec ∧ HL' = HL) ∧ Q HL' m va res s')
 
 section Helper
 
@@ -62,7 +62,7 @@ theorem helper_load (h : LoadsAt a.profile ver cfg env img T) (w : MemWidth) :
   refine oreach_of_exec ((h HL m s hi env.stack.len w va hE (by have := hE.top; omega) hrip hax hload hm
     hsv.fixed).mono ?_)
   rintro s' ⟨res, R, hvec, hchk, LT⟩
-  refine ⟨HL, res, returned_anyTop R, rfl, hsv.frame R.pkru hchk (fun _ => rfl) rfl, LT.mapped, ?_, fun _ => hvec, LT⟩
+  refine ⟨HL, res, returned_anyTop R, rfl, hsv.frame R.pkru hchk (fun _ => rfl) rfl, LT.mapped, ?_, fun _ => ⟨hvec, rfl⟩, LT⟩
   exact TablesHold.of_bytes hE.env htop hm LT.mapped rfl (fun x hx => by
     unfold TableBytes at hx
     exact R.frames x (by omega) (by omega) (by unfold TableBytes; omega)) htab
@@ -125,7 +125,8 @@ structure After (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : Hos
   loaded : CodeBuf.LoadedX64 feat t env.code.base img
   frames : ∀ x : Addr, env.stack.base.toNat + hp ≤ x.toNat → x.toNat < env.stack.base.toNat + top + 272 →
              ¬ TableBytes env top x → t.proc.mm.mem.readByte x = s.proc.mm.mem.readByte x
-  vec    : vk → ∀ y : Fin 16, y ≠ 6 → xmmLo t y = xmmLo s y
+  /-- Under `vk` nothing moved, and the vector registers are kept. -/
+  vec    : vk → HL' = HL ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo t y = xmmLo s y
 
 /-- The block refund in the packed argument. -/
 def packedRefund (pk : BitVec 64) : BitVec 64 := ((pk.setWidth 32) >>> 22).setWidth 64
@@ -195,7 +196,7 @@ theorem after_of_fast {hi : Nat} {t : State} (hE : ProbeEntry ver cfg a.profile.
       codeR := spanPerm_frame hpk hf.check
       loaded := loaded_of_frame henv (by omega) hlen hpk hf hload
       frames := fun x h1 h2 _ => hf.read x (by unfold FastW StackBelow; omega)
-      vec := fun _ y _ => by unfold xmmLo; rw [hv] }
+      vec := fun _ => ⟨rfl, fun y _ => by unfold xmmLo; rw [hv]⟩ }
 
 /-- The same behind the helper, which returned in `u`: `t` has the memory of `u`. -/
 theorem after_of_returned {HL' : HostLayout} {res : BitVec 64} {s5 u t : State}
@@ -209,7 +210,7 @@ theorem after_of_returned {HL' : HostLayout} {res : BitVec 64} {s5 u t : State}
     (htf : t.cpu.rflags.tf = false) (hac : t.cpu.rflags.ac = false)
     (hdf : t.cpu.rflags.df = false) (hss : t.thread.shstk = none)
     (hsp : t.cpu.gpr.get rsp = Addr.add env.stack.base (hp + 8)) (hpk : t.cpu.pkru = u.cpu.pkru)
-    (hmem : t.proc.mm.mem = u.proc.mm.mem) (hv : t.cpu.vec = u.cpu.vec) (hvu : vk → u.cpu.vec = s5.cpu.vec)
+    (hmem : t.proc.mm.mem = u.proc.mm.mem) (hv : t.cpu.vec = u.cpu.vec) (hvu : vk → u.cpu.vec = s5.cpu.vec ∧ HL' = HL)
     (hv5 : s5.cpu.vec = vecSetXmmLo s.cpu.vec 6 (s.cpu.gpr.get rcx)) :
     After ver cfg a.profile.feat env HL HL' m hp top img vk s t := by
   have henv := hE.env_ok
@@ -249,10 +250,10 @@ theorem after_of_returned {HL' : HostLayout} {res : BitVec 64} {s5 u t : State}
       frames := fun x h1 h2 h3 => by
         rw [hmem]
         exact (R.frames x (by omega) (by omega) h3).trans (hf.read x (by unfold FastW StackBelow; omega))
-      vec := fun h y hy => by
+      vec := fun h => ⟨(hvu h).2, fun y hy => by
         unfold xmmLo
-        rw [hv, hvu h, hv5]
-        rw [vecSetXmmLo_ne _ hy] }
+        rw [hv, (hvu h).1, hv5]
+        rw [vecSetXmmLo_ne _ hy]⟩ }
 
 /-- Where the helper returns to. -/
 def askRet (M : Nat) (span : UInt32) : Nat :=

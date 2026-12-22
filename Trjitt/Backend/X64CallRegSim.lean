@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64ReturnSites
+import Trjitt.Backend.X64CertFlow
 import Trjitt.Backend.X64ColdMidTable
 import Trjitt.Backend.PlanFlow
 
@@ -42,14 +42,17 @@ attribute [local irreducible] X64ColdSim.LAt
 /-- The slot `q` behind a call starts a block or lies behind the last slot. -/
 def afterB (ir : PackedIrProg) (q : Nat) : Bool := decide (q = ir.numSlots) || ir.isLeader q
 
+/-- The slot `q` behind a call: no register is counted on when the callee returns there. `K` is the table of certificates. -/
+def backB (ir : PackedIrProg) (K : Array (List Cert)) (q : Nat) : Bool := afterB ir q && (K.getD q []).isEmpty
+
 /-- An instruction of the program's text the stepper simulation covers, at slot `pc`. -/
-def wordB (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) (i : Insn) : Bool :=
+def wordB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (pc : Nat) (i : Insn) : Bool :=
   (IrOpView.ofInsn i).operandOk ir.version ir.numSlots pc &&
   match i with
   | .ja d | .jcc64Imm _ _ d _ | .jcc64Reg _ _ _ d | .jcc32Imm _ _ d _ | .jcc32Reg _ _ _ d => decide (0 ≤ (pc : Int) + 1 + d.toInt)
   | .exit => true
-  | .callImm t => decide (t < 2 ^ 32) && afterB ir (pc + 1)
-  | .callReg _ => afterB ir (pc + 1)
+  | .callImm t => decide (t < 2 ^ 32) && backB ir K (pc + 1)
+  | .callReg _ => backB ir K (pc + 1)
   | .callSyscall _ => plan.hasSyscalls && afterB ir (pc + 1)
   | i => (encodeColdInsn ir.version i).isSome
 
@@ -58,15 +61,19 @@ structure MidOk (ir : PackedIrProg) (plan : MachPlan) : Prop where
   targets : TargetsOk ir plan
   small   : ir.numSlots < 2 ^ 30
   /-- A callee returns to a slot that starts a block. -/
-  calls   : ∀ pc, pc < ir.numSlots → ((∃ t, ir.getSlot pc = .callImm t) ∨ ∃ r, ir.getSlot pc = .callReg r) → afterB ir (pc + 1) = true
+  calls   : ∀ pc, pc < ir.numSlots → ((∃ t, ir.getSlot pc = .callImm t) ∨ ∃ r, ir.getSlot pc = .callReg r) → backB ir (certTable ir plan) (pc + 1) = true
   words   : ∀ pc, pc < ir.numSlots → ir.isLeader pc = false → (ir.getSlot pc == .empty) = false → ∀ i,
-    decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok i → wordB ir plan pc i = true
+    decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok i → wordB ir plan (certTable ir plan) pc i = true
 
 theorem after_le {ir : PackedIrProg} {q : Nat} (h : afterB ir (q + 1) = true) (hq : q < ir.numSlots) :
     q + 1 ≤ ir.numSlots ∧ (q + 1 < ir.numSlots → ir.isLeader (q + 1) = true) := by
   refine ⟨hq, fun hlt => ?_⟩
   simp only [afterB, Bool.or_eq_true, decide_eq_true_eq] at h
   exact h.resolve_left (by omega)
+
+theorem back_split {ir : PackedIrProg} {plan : MachPlan} {q : Nat} (h : backB ir (certTable ir plan) q = true) :
+    afterB ir q = true ∧ certsAt ir plan q = [] := by
+  simpa [backB, certsAt] using h
 
 /-! ## 2. The stepper in the image -/
 
@@ -301,13 +308,14 @@ theorem call_out_run (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hc
     ⟨_, rfl, popItems_inside D.pop, D.pop, fun _ => ⟨hcr, rfl⟩⟩) fun u hu => h3 rfl hu
 
 /-- The return slot of a call record starts a block or lies behind the last slot. -/
-def BackOk (ir : PackedIrProg) (f : CallFrame) : Prop := f.returnPc ≤ ir.numSlots ∧ (f.returnPc < ir.numSlots → ir.isLeader f.returnPc = true)
+def BackOk (ir : PackedIrProg) (plan : MachPlan) (f : CallFrame) : Prop :=
+  f.returnPc ≤ ir.numSlots ∧ (f.returnPc < ir.numSlots → ir.isLeader f.returnPc = true) ∧ certsAt ir plan f.returnPc = []
 
 /-- What a step in the program's text keeps of the guest. -/
-structure TextStep (ir : PackedIrProg) (st st' : PackedIrState) : Prop where
+structure TextStep (ir : PackedIrProg) (plan : MachPlan) (st st' : PackedIrState) : Prop where
   cold : st'.coldMidBlock = !ir.isLeader st'.vm.pc
   le   : st'.vm.pc ≤ ir.numSlots
-  back : (∀ f ∈ st.vm.frames, BackOk ir f) → ∀ f ∈ st'.vm.frames, BackOk ir f
+  back : (∀ f ∈ st.vm.frames, BackOk ir plan f) → ∀ f ∈ st'.vm.frames, BackOk ir plan f
 
 /-- A step in the text runs the instruction at the slot. -/
 theorem text_step {i : Insn} (hcu : ¬ st.vm.cu ≤ 0) (hi : Interior ir st) (hc : st.coldMidBlock = true) (hne : (ir.getSlot st.vm.pc == .empty) = false)
@@ -324,12 +332,12 @@ def Stays (ir : PackedIrProg) : Insn → Prop
 
 theorem stays_step {i : Insn} (hs : Stays ir i) (hw : (IrOpView.ofInsn i).operandOk ir.version ir.numSlots st.vm.pc = true)
     (hpc : st.vm.pc < ir.numSlots) {st' : PackedIrState} (h : stepOpView ir sys (IrOpView.ofInsn i) st true = .cont st') :
-    TextStep ir st st' ∧ HostSide.of st'.vm = .of st.vm := by
+    TextStep ir plan st st' ∧ HostSide.of st'.vm = .of st.vm := by
   have hside := (stepOpView_sideAt ir sys (IrOpView.ofInsn i) (st := st) (st' := st') (c := true) (by
     intro x hx; cases i <;> first | exact hs | cases hx)).1 h
   refine ⟨?_, hside⟩
   clear hside
-  have keep : ∀ {t : PackedIrState}, t.coldMidBlock = (!ir.isLeader t.vm.pc) → t.vm.pc ≤ ir.numSlots → t.vm.frames = st.vm.frames → TextStep ir st t :=
+  have keep : ∀ {t : PackedIrState}, t.coldMidBlock = (!ir.isLeader t.vm.pc) → t.vm.pc ≤ ir.numSlots → t.vm.frames = st.vm.frames → TextStep ir plan st t :=
     fun h1 h2 h3 => ⟨h1, h2, fun hb => by rw [h3]; exact hb⟩
   revert h hw hs
   cases i with
@@ -371,7 +379,7 @@ theorem stays_step {i : Insn} (hs : Stays ir i) (hw : (IrOpView.ofInsn i).operan
           | (rintro ⟨⟩; exact keep rfl hpc rfl))
 
 /-- `wordB` for an instruction that stays: `mid_step` covers it. -/
-theorem easy_of {i : Insn} {pc : Nat} (hw : wordB ir plan pc i = true) (hs : Stays ir i) : Easy ir pc i := by
+theorem easy_of {i : Insn} {pc : Nat} (hw : wordB ir plan (certTable ir plan) pc i = true) (hs : Stays ir i) : Easy ir pc i := by
   have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
   have lt10 : ∀ {r : Sbpf.Reg}, wregOk r = true → r.toNat < 11 := fun {r} h => by
     exact Nat.lt_succ_of_lt (by simpa [wregOk] using h)
@@ -414,7 +422,7 @@ theorem easy_of {i : Insn} {pc : Nat} (hw : wordB ir plan pc i = true) (hs : Sta
 def Lands (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (t : State) : Prop :=
   AtMid arch a ir plan vmE st t ∨ LeftMid arch a ir plan vmE st t ∨
   ∃ i e, Behind ir plan i e ∧ st.vm.pc = ((drvInp plan).block i).endPc.toNat ∧ (st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true) ∧
-    LiveIn arch a ir plan vmE (offAt ir plan e) st 0 t
+    certsAt ir plan st.vm.pc = [] ∧ LiveIn arch a ir plan vmE (offAt ir plan e) st 0 t
 
 theorem Called.lands {vm : VmState} {tgt : Nat} {t : State} (hhi : tgt < ir.numSlots) (hpc : vm.pc = tgt) (h : Called arch a ir plan vmE vm tgt t) :
     Lands arch a ir plan vmE (PackedIrState.clearWins vm (!ir.isLeader tgt)) t := by
@@ -442,17 +450,17 @@ set_option maxHeartbeats 1000000 in
 theorem mid_step_run (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir) (M : MidOk ir plan)
     (hs : StartsWf ir (drvInp plan)) (X : Stepper arch ir plan H) (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hkeeps : plan.hasSyscalls = true → SyscallKeeps sys)
-    (hband : plan.hasSyscalls = true → ∀ {k t}, LiveIn arch a ir plan vmE k st 1 t → R10InStackBand st.vm) (hback : ∀ f ∈ st.vm.frames, BackOk ir f) (hc : st.coldMidBlock = true) {s : State}
+    (hband : plan.hasSyscalls = true → ∀ {k t}, LiveIn arch a ir plan vmE k st 1 t → R10InStackBand st.vm) (hback : ∀ f ∈ st.vm.frames, BackOk ir plan f) (hc : st.coldMidBlock = true) {s : State}
     (hA : AtMid arch a ir plan vmE st s) :
     arch.OReachSide H s (.of st.vm) (fun t g => match stepPackedIr ir sys st with
-      | .cont st' => g = .of st'.vm ∧ TextStep ir st st' ∧ Followed arch a ir plan sys vmE st st' t
+      | .cont st' => g = .of st'.vm ∧ TextStep ir plan st st' ∧ Followed arch a ir plan sys vmE st st' t
       | .halt code vm => HaltRel a code vm t
       | _ => False) := by
   have hin : Interior ir st := hA.1
   -- the steps `mid_step` covers
-  have easy : Plain ir st.vm.pc → (∀ st', stepPackedIr ir sys st = .cont st' → TextStep ir st st' ∧ HostSide.of st'.vm = .of st.vm) →
+  have easy : Plain ir st.vm.pc → (∀ st', stepPackedIr ir sys st = .cont st' → TextStep ir plan st st' ∧ HostSide.of st'.vm = .of st.vm) →
       arch.OReachSide H s (.of st.vm) (fun t g => match stepPackedIr ir sys st with
-        | .cont st' => g = .of st'.vm ∧ TextStep ir st st' ∧ Followed arch a ir plan sys vmE st st' t
+        | .cont st' => g = .of st'.vm ∧ TextStep ir plan st st' ∧ Followed arch a ir plan sys vmE st st' t
         | .halt code vm => HaltRel a code vm t
         | _ => False) := fun hp hk => by
     refine (X64ColdSim.mid_step X hp hc hA (.of st.vm)).mono fun t g ⟨hd, hg⟩ => ?_
@@ -502,12 +510,13 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hc
   have hbig := hir.callDepth_lt
   have lift : ∀ {P : State → Prop}, ExecReach arch.profile s P → arch.OReachSide H s (.of st.vm) (fun t g => P t ∧ g = .of st.vm) :=
     fun hx => oreach_of_execReach H hx _
-  have pushed : ∀ {tgt : Nat}, tgt < ir.numSlots → afterB ir (st.vm.pc + 1) = true →
-      TextStep ir st (PackedIrState.clearWins (calledVm ir st tgt) (!ir.isLeader tgt)) := fun {tgt} h1 h2 => by
+  have pushed : ∀ {tgt : Nat}, tgt < ir.numSlots → backB ir (certTable ir plan) (st.vm.pc + 1) = true →
+      TextStep ir plan st (PackedIrState.clearWins (calledVm ir st tgt) (!ir.isLeader tgt)) := fun {tgt} h1 h2 => by
     refine ⟨rfl, Nat.le_of_lt h1, fun hb f hf => ?_⟩
     rcases Array.mem_push.mp (show f ∈ st.vm.frames.push (guestFrame st) from hf) with hf | rfl
     · exact hb f hf
-    · exact after_le h2 hin.1
+    · obtain ⟨h3, h4⟩ := back_split h2
+      exact ⟨(after_le h3 hin.1).1, (after_le h3 hin.1).2, h4⟩
   rw [hstep]
   have hafter := (Bool.and_eq_true_iff.mp hword).2
   cases i with
@@ -527,12 +536,12 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hc
         simp only [IrOpView.ofInsn, stepOpView, h0, ↓reduceIte, Bool.true_and]; rfl
       rw [e1]
       have hbk := hback _ (back_mem h0)
-      have hts : TextStep ir st (PackedIrState.clearWins (returnedVm st st.vm.frames.back!) (!ir.isLeader st.vm.frames.back!.returnPc)) :=
+      have hts : TextStep ir plan st (PackedIrState.clearWins (returnedVm st st.vm.frames.back!) (!ir.isLeader st.vm.frames.back!.returnPc)) :=
         ⟨rfl, hbk.1, fun hb f hf => hb f (pop_mem (show f ∈ st.vm.frames.pop from hf))⟩
       rcases cameBack_of (st := { vm := returnedVm st st.vm.frames.back! }) hB hL with ⟨i, e, B, r1, r2⟩ | ⟨-, r1, r2⟩
-      · exact X64Arch.OReachSide.refl ⟨rfl, hts, .inl (.inr (.inr ⟨i, e, B, r1, hbk.2, X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r2⟩))⟩
+      · exact X64Arch.OReachSide.refl ⟨rfl, hts, .inl (.inr (.inr ⟨i, e, B, r1, hbk.2.1, hbk.2.2, X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r2⟩))⟩
       · refine (oreach_of_execReach H (mid_return (st := PackedIrState.clearWins (returnedVm st st.vm.frames.back!) (!ir.isLeader st.vm.frames.back!.returnPc))
-          h X hwf hroom himg hcr (X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r1) r2 hbk.1 hbk.2) _).mono fun u g ⟨hu, hg⟩ => ?_
+          h X hwf hroom himg hcr (X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r1) r2 hbk.1 hbk.2.1) _).mono fun u g ⟨hu, hg⟩ => ?_
         exact ⟨hg, hts, .inl (.inr (.inl hu))⟩
   | callImm t =>
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hafter

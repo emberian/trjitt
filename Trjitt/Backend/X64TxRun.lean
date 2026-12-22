@@ -12,6 +12,8 @@ write that memory (`MemorySyscalls`). The host exists (`memoryHost`), and so doe
 * `lifted_tx_run`: a verified program compiled without the optimizer.
 * `solana_tx_run`: the same against the reference sBPF interpreter, with `solanaBuiltinSyscallHandler`: every
   built-in Solana syscall, for every configuration.
+* `quick_tx_run`, `full_tx_run`: the image of the optimized program, against the run of the program as verified;
+  `quick_solana_run`, `full_solana_run` against the reference interpreter.
 -/
 
 namespace Trjitt.Backend.X64ProgramWitness
@@ -118,11 +120,122 @@ theorem solana_tx_run (verified : verifyProgramWithConfig ver text entry (.forVe
   lifted_tx_run verified hsz hv hp checked hcode hids arch _ (solanaBuiltin_targetWf c) (solanaBuiltin_syscallKeeps c) cow fuel S pos
     ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
 
+/-! ## Through the optimizer -/
+
+theorem txRuns_congr {arch : X64Arch} {ir : PackedIrProg} {plan : MachPlan} {sys : SyscallHandler} {hsys : MemorySyscalls sys} {cow : Nat → Bool}
+    {vm vmF vmF' : VmState} {code : ExitCode} {pos : Nat} (h : TxRuns arch ir plan hsys cow vm code vmF pos) (hpc : vmF'.pc = vmF.pc)
+    (hcu : vmF'.cu = vmF.cu) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) : TxRuns arch ir plan hsys cow vm code vmF' pos := by
+  rcases h with ⟨k, m', h1, h2, h3⟩ | ⟨h1, h2⟩
+  · exact .inl ⟨k, m', h1, h2, h3.clean, h3.exit, h3.abort, by rw [hcu]; exact h3.cu, by rw [hpc]; exact h3.haltPc, fun e => by rw [hr e]; exact h3.r0 e⟩
+  · exact .inr ⟨h1, by rw [hcu]; exact h2⟩
+
+/-- **A verified program through an optimizer pass, on a transaction**: a C call of the image returns what the run of the program as
+    verified returns. -/
+theorem pass_tx_run (opt : VerifiedPackedPass packedSemantics.runFuel)
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog)
+    (hv : ver.manualStackFrameBump = false)
+    (wf : TargetIrWf (opt.run (liftVerifiedProgramWithRaw prog text)))
+    (safe : Trjitt.Ir.FrameSafe (opt.run (liftVerifiedProgramWithRaw prog text)))
+    (hver : (opt.run (liftVerifiedProgramWithRaw prog text)).version = (liftVerifiedProgramWithRaw prog text).version)
+    (hcfg : (opt.run (liftVerifiedProgramWithRaw prog text)).cfg = (liftVerifiedProgramWithRaw prog text).cfg) {plan : MachPlan}
+    (hp : plan = buildMachPlan (opt.run (liftVerifiedProgramWithRaw prog text))
+      (FastFrontend.buildBlockBoundsCfg (opt.run (liftVerifiedProgramWithRaw prog text))))
+    (checked : coverB (opt.run (liftVerifiedProgramWithRaw prog text)) plan true = true)
+    (hcode : 3 * (compileX64 (opt.run (liftVerifiedProgramWithRaw prog text)) plan).code.size < 2 ^ 31)
+    (hids : (compileX64CodeBuf (opt.run (liftVerifiedProgramWithRaw prog text)) plan).2.size < 2 ^ 32)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hk : SyscallKeeps sys)
+    (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
+    (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
+    TxRuns arch (opt.run (liftVerifiedProgramWithRaw prog text)) plan hsys cow vm code vmF pos := by
+  obtain ⟨hC, F⟩ := pass_covered opt verified hv wf safe hver hcfg hp checked hcode hids
+  obtain ⟨he, hm, hs, hw, hr⟩ := S
+  have S' : TxBegins (opt.run (liftVerifiedProgramWithRaw prog text)) vm :=
+    ⟨⟨he.regsWf, he.pc.trans (opt.entryPc_eq _).symm, he.frames⟩, by rw [hver]; exact hm, by rw [hcfg]; exact hs, hw, by rw [hcfg]; exact hr⟩
+  have hs := opt.sound (liftVerifiedProgramWithRaw prog text) sys hwf.pcWf fuel vm he
+  rw [hrun] at hs
+  revert hs
+  cases ho : packedSemantics.runFuel (opt.run (liftVerifiedProgramWithRaw prog text)) sys fuel vm with
+  | cont => intro hs; exact hs.elim
+  | halt code' vmF' =>
+    intro hs
+    obtain ⟨rfl, q1, q2, q3, q4, q5⟩ := hs
+    exact txRuns_congr (checked_tx_run hC (by omega) F arch hsys hwf (fun _ => hk) cow fuel S' pos ho) q1.symm q2.symm fun e => (q5 e).symm
+
+/-- **The Quick pipeline on a transaction.** Mainnet's SPL Token passes the evaluations. -/
+theorem quick_tx_run
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
+    (hv : ver.manualStackFrameBump = false) {ir : PackedIrProg}
+    (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text))
+    {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) (checked : coverB ir plan true = true)
+    (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hk : SyscallKeeps sys)
+    (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
+    (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
+    TxRuns arch ir plan hsys cow vm code vmF pos := by
+  subst hir
+  have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
+  have hh := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
+  exact pass_tx_run _ verified hv (optimizePackedQuick_targetIrWf _ wf0) (optimizedQuick_frameSafe verified hv) hh.1 hh.2.1 hp checked hcode hids
+    arch hsys hwf hk cow fuel S pos hrun
+
+/-- **The full pipeline on a transaction**, for the programs whose blocks are all covered. -/
+theorem full_tx_run
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
+    (hv : ver.manualStackFrameBump = false) {ir : PackedIrProg}
+    (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text))
+    {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) (checked : coverB ir plan true = true)
+    (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hk : SyscallKeeps sys)
+    (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
+    (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
+    TxRuns arch ir plan hsys cow vm code vmF pos := by
+  have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
+  have h1 := optimizePackedFusedFull_targetIrWf _ wf0
+  have h2 := optimizedFull_frameSafe verified hv
+  obtain ⟨h3, h4, -⟩ := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
+  generalize FusedPipeline.optimizePackedFusedFull = opt at *
+  subst hir
+  exact pass_tx_run opt verified hv h1 h2 h3 h4 hp checked hcode hids arch hsys hwf hk cow fuel S pos hrun
+
+/-- **A Solana program through the Quick pipeline, on a transaction**: what the reference interpreter computes with the built-in
+    syscalls, the image computes. -/
+theorem quick_solana_run
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
+    (hv : ver.manualStackFrameBump = false) {ir : PackedIrProg}
+    (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text))
+    {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) (checked : coverB ir plan true = true)
+    (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
+    (arch : X64Arch) (c : SyscallCfg) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
+    (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
+    TxRuns arch ir plan (solanaBuiltin_memorySyscalls c) cow vm code vmF pos :=
+  quick_tx_run verified hsz hv hir hp checked hcode hids arch _ (solanaBuiltin_targetWf c) (solanaBuiltin_syscallKeeps c) cow fuel S pos
+    ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
+
+/-- The same through the full pipeline. -/
+theorem full_solana_run
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
+    (hv : ver.manualStackFrameBump = false) {ir : PackedIrProg}
+    (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text))
+    {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) (checked : coverB ir plan true = true)
+    (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
+    (arch : X64Arch) (c : SyscallCfg) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
+    (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
+    TxRuns arch ir plan (solanaBuiltin_memorySyscalls c) cow vm code vmF pos :=
+  full_tx_run verified hsz hv hir hp checked hcode hids arch _ (solanaBuiltin_targetWf c) (solanaBuiltin_syscallKeeps c) cow fuel S pos
+    ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
+
 end
 
 #trjitt_verify_axioms checked_tx_run
 #trjitt_verify_axioms lifted_tx_run
 #trjitt_verify_axioms solanaBuiltin_syscallKeeps
 #trjitt_verify_axioms solana_tx_run
+#trjitt_verify_axioms pass_tx_run
+#trjitt_verify_axioms quick_tx_run
+#trjitt_verify_axioms full_tx_run
+#trjitt_verify_axioms quick_solana_run
+#trjitt_verify_axioms full_solana_run
 
 end Trjitt.Backend.X64ProgramWitness

@@ -25,7 +25,7 @@ open Trjitt.Backend.X64OpSimSlow Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64R
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ColdOoc Trjitt.Backend.X64MemBetween
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64EntryLive Trjitt.Backend.X64WholeSim
 open Trjitt.Backend.X64ReturnSites Trjitt.Backend.PlanFlow
-open Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.X64SingletonSim Trjitt.Backend.X64SingletonExit
+open Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.X64SingletonSim Trjitt.Backend.X64SingletonExit Trjitt.Backend.X64XmmProofs
 
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
@@ -50,6 +50,22 @@ theorem stub_known (s : EmitState) (key : SharedStub) :
 theorem lone_local {gd : WindowGuardPlan} {op : IrOpView} {out : CodeBuf → CodeBuf} (h : LoneOp gd op out) : Local op := by
   cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
 
+/-- A lone load is an operation behind its own guard. -/
+theorem lone_load {gd : WindowGuardPlan} {op : IrOpView} {out : CodeBuf → CodeBuf} (h : LoneOp gd op out) (hw : gd.writable = false)
+    (hs : gd.winSlot = 0) {F pc : Nat} : GuardedOp fast F #[] [gd] pc op := by
+  cases h with
+  | load w d base off hbase G =>
+    have e : (0 : UInt8) = gd.winSlot := hs.symm
+    rw [e, ← G.base]
+    refine .load gd (List.mem_singleton_self _) w d off 0 ?_ ?_
+    · rw [G.min]
+      have h1 := off.toInt_lt
+      have h2 := off.le_toInt
+      rw [Int32.toInt_ofInt_of_le (by simp; omega) (by simp; omega)]; simp
+    · rw [G.span, width32]; simp
+  | storeReg w base src off _ _ G => rw [G.wr] at hw; cases hw
+  | storeImm w base off imm _ G => rw [G.wr] at hw; cases hw
+
 /-- **A lone access.** -/
 theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState}
     {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s e : EmitState} {sl : MachSlice} {g : WindowGuardPlan}
@@ -59,12 +75,13 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
       (sl.cuConsumedBefore.toNat + 1) e)
     (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) (G : Guest ir plan fast sys vm0 vmE st m.2)
     (C : Cur arch a ir plan fast vmE (offAt ir plan s) (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat)
-      sl.startPc.toNat st m.1.1) :
+      sl.startPc.toNat st m.1.1) (hK : Certified arch a ir plan vmE st m.1.1) :
     (∃ (c : Nat) (st' : PackedIrState) (k : Nat) (m' : X64Arch.MachineState × HostSide), Goes ir sys c st st' ∧
       StepN (arch.oracleMachine H) k m m' ∧ Guest ir plan fast sys vm0 vmE st' m'.2 ∧
       Cur arch a ir plan fast vmE (offAt ir plan (slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat
         false false sl.startPc.toNat sl.cuConsumedBefore.toNat (loneIn ir plan i s sl g)))
-        (((drvInp plan).block i).blockMaxCu.toNat - (sl.cuConsumedBefore.toNat + 1)) (sl.startPc.toNat + 1) st' m'.1.1) ∨
+        (((drvInp plan).block i).blockMaxCu.toNat - (sl.cuConsumedBefore.toNat + 1)) (sl.startPc.toNat + 1) st' m'.1.1 ∧
+      Certified arch a ir plan vmE st' m'.1.1) ∨
     Moves arch a ir plan fast H vm0 st m := by
   obtain ⟨out, ho⟩ := h.op
   have hF := X.cov.fits
@@ -85,7 +102,10 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   have hf := h.fits
   unfold X64Xmm.singletonHeadFits at hf
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hf
-  obtain ⟨⟨hp, hc⟩, -⟩ := hf
+  obtain ⟨⟨hp, hc⟩, hf0⟩ := hf
+  have hslot : g.winSlot = 0 := by
+    revert hf0
+    cases ir.getSlot sl.startPc.toNat <;> simp <;> intros <;> assumption
   rw [hbm, hcu0] at hc
   have href : (bmax - (cu + 1)).toUInt32.toNat = bmax - (cu + 1) := toUInt32_toNat_of_lt (by omega)
   have eL : (loneIn ir plan i s sl g).cb = saveBuf (loneSite s.cb g sl.startPc (bmax - (cu + 1)).toUInt32
@@ -114,18 +134,50 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   have hfund := C.fund
   have hlt : sl.startPc.toNat < ir.numSlots := by have := X.block_end hi; omega
   have hcuS : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
+  obtain ⟨HL, hI, hA⟩ := hK
   have hL : LiveIn arch a ir plan vmE (offAt ir plan s) st ((bmax - (cu + 1)).toUInt32.toNat + 1) m.1.1 := by
     rw [href, show bmax - (cu + 1) + 1 = bmax - cu by omega]
-    exact ⟨C.rel, C.at_, C.inv.mem⟩
+    exact ⟨C.rel, C.at_, HL, hI⟩
   rcases compiled_lone_live (H := H) (ms := m.1) (g := m.2) hF X.serves X.cfg_eq X.cov.wf.noGaps X.abi X.room X.img ho hp
     (by rw [UInt32.lt_iff_toNat_lt, href]; exact hc)
-    h.save0 hwb hk ext hfront hpc (by rw [hpc]) G.valid hcuS (by rw [hpc]; exact hlt) C.cold hL with
-    ⟨st', mt, k, g1, g2, g3, g4, g5, g6⟩ | ⟨vm', mt, k, g1, g2, g3⟩
+    h.save0 hwb hk ext hfront hpc (by rw [hpc]) G.valid hcuS (by rw [hpc]; exact hlt) C.cold hL.1 hL.2.1 hI with
+    ⟨st', mt, k, g1, g2, g3, g4, g5, g6a, g6b, HL', gM, gK⟩ | ⟨vm', mt, k, g1, g2, g3⟩
   · have T : Took ir sys 1 st st' := .inl ⟨g1, rfl⟩
     have G' : Guest ir plan fast sys vm0 vmE st' m.2 :=
       G.step hcuS (by rw [hpc]; exact hlt) C.cold (by rw [hpc]; exact lone_local ho) T
-    refine .inl ⟨1, st', k, (mt, m.2), T.goes, g5, G', ?_⟩
-    rw [href] at g6
+    rw [href] at g6a
+    have g6 : LiveIn arch a ir plan vmE _ st' _ mt.1 := ⟨g6a, g6b, HL', gM⟩
+    refine .inl ⟨1, st', k, (mt, m.2), T.goes, g5, G', ?_, HL', gM, fun c hc => ?_⟩
+    rotate_left
+    · -- a load kept the layout and the registers, and the saved pointer is the window's
+      rw [show st'.vm.pc = sl.startPc.toNat + 1 by rw [g2, hpc]] at hc
+      obtain ⟨c1, c2, c3, c4⟩ := h.certs c hc
+      obtain ⟨rfl, v1, v2⟩ := gK c1
+      have hl := leaves_took (fast := fast) (F := ir.cfg.stackFrameSize) (gs := [g]) (sys := sys)
+        (by rw [hpc]; exact lone_load ho c1 hslot) X.cov.wf.noGaps G.valid hcuS (by rw [hpc]; exact hlt) C.cold T
+      rw [hpc] at hl
+      rcases List.mem_append.mp c3 with c3 | c3
+      · obtain ⟨c3, c5⟩ := List.mem_filter.mp c3
+        simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at c5
+        have r := (hA c (by rw [hpc]; exact c3)).range
+        refine (hA c (by rw [hpc]; exact c3)).step c2 (v1 _ (fun e => ?_) fun _ e => c5.1 (xreg_inj r.2 h.save0 e)) hl
+        have := congrArg Fin.val e
+        rw [show (xreg c.reg).val = c.reg.toNat from Nat.mod_eq_of_lt r.2] at this
+        have : c.reg.toNat = 6 := this
+        omega
+      · rw [List.flatMap_singleton] at c3
+        unfold savedCert saveOf at c3
+        rw [hslot] at c3
+        simp only [beq_self_eq_true, ↓reduceIte] at c3
+        split at c3
+        · cases c3
+        · rename_i hx
+          rw [List.mem_singleton] at c3
+          subst c3
+          have hw := v2 (by simpa using hx)
+          have hh : (Cert.win (hintAt ir plan sl.startPc.toNat).save0 g.baseReg g.minOff g.span g.writable).Holds ir.cfg HL' st mt.1 :=
+            ⟨⟨c4, h.save0⟩, .inr ⟨X64WinProbeSite.winPtr_nowrap hI.mapped hw, by rw [c1]; exact hw⟩⟩
+          exact hh.step c2 rfl hl
     have eoff : offAt ir plan (slotOut ir (hotPlan (drvInp plan)) bmax false false sl.startPc.toNat cu (loneIn ir plan i s sl g)) =
         x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (out (saveBuf (loneSite s.cb g sl.startPc
           (bmax - (cu + 1)).toUInt32 (s.stubFor (.singleton g.writable g.span)).2)

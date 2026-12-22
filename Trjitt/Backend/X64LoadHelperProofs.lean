@@ -509,7 +509,7 @@ theorem loadTranslated_flat (hm : GuestMapped ver feat env L m s)
   have hg := X64StoreFaultGuest.load_flat hm hcfg hin
   have hb := hin.2
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
-  refine ⟨hm, fun h => (by rw [hg] at h; cases h), fun v h => ?_⟩
+  refine ⟨hm, fun h => (by rw [hg] at h; cases h), fun v h => ?_, fun _ => .flat rid hin.1 hin.2 (fun h => by cases h) rfl⟩
   rw [hg] at h
   obtain rfl := Option.some.inj h
   refine ⟨span_add_ne_zero (hm.owned_canon _ (.flat rid))
@@ -541,7 +541,7 @@ theorem loadTranslated_ext (hm : GuestMapped ver feat env L m s)
   have hg := X64StoreFaultGuest.load_ext hm hcfg hi hin
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
   rw [toBitVec_sub_eq hle]
-  refine ⟨hm, fun h => (by rw [hg] at h; cases h), fun v h => ?_⟩
+  refine ⟨hm, fun h => (by rw [hg] at h; cases h), fun v h => ?_, fun _ => .ext i hi hle hb (fun h => by cases h) rfl⟩
   rw [hg, ← hvm] at h
   obtain rfl := Option.some.inj h
   refine ⟨span_add_ne_zero (hm.owned_canon _ (.ext i hi))
@@ -567,7 +567,7 @@ theorem loadTranslated_of_out (hm : GuestMapped ver feat env L m s) (hfix : L.Fi
         refine hext i hi ⟨?_, ?_⟩
         · rw [ext_vm hm hi]; exact hin.1
         · rw [ext_vm hm hi, fixed_len hm hfix hi]; exact hin.2
-    exact ⟨hm, fun _ => rfl, fun v h => by rw [hg] at h; cases h⟩
+    exact ⟨hm, fun _ => rfl, (fun v h => by rw [hg] at h; cases h), fun h => absurd rfl h⟩
 
 end Guest
 

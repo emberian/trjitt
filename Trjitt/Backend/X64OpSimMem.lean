@@ -1207,19 +1207,6 @@ end FrameSlots
 
 open Trjitt.Backend.X64StoreFaultGuest (Within)
 
-/-- The host pointer `p` stands for the `span` guest bytes at `va`: they lie in one flat region,
-    or in the host bytes of one ext-region entry, and `p` is where the first of them is. With
-    `wr`, the region is writable and, for an entry, no copy-on-write is pending. -/
-inductive WinPtr (HL : HostLayout) (m : GuestMem) (va span : Nat) (wr : Bool) (p : Addr) : Prop
-  | flat (rid : MemRegionId) (lo : (getRegion m rid).vaddr.toNat ≤ va)
-      (hi : va - (getRegion m rid).vaddr.toNat + span ≤ (getRegion m rid).data.size)
-      (hwr : wr = true → (getRegion m rid).writable = true)
-      (hp : p = Addr.add (HL.flatPtr rid) (va - (getRegion m rid).vaddr.toNat))
-  | ext (i : Nat) (hi : i < m.extRegions.size) (lo : (HL.ext i).vmAddr.toNat ≤ va)
-      (hb : va - (HL.ext i).vmAddr.toNat + span ≤ (HL.ext i).len.toNat)
-      (hwr : wr = true → (HL.ext i).flags &&& 3 = 1)
-      (hp : p = Addr.add (HL.ext i).hostPtr (va - (HL.ext i).vmAddr.toNat))
-
 /-- A guest store keeps every window pointer: it changes bytes, not places. -/
 theorem WinPtr.layout {HL : HostLayout} {m m' : GuestMem} {va span : Nat} {wr : Bool} {p : Addr}
     (h : WinPtr HL m va span wr p) (hl : ExtMemLayoutEq m m') : WinPtr HL m' va span wr p := by
@@ -1229,6 +1216,21 @@ theorem WinPtr.layout {HL : HostLayout} {m m' : GuestMem} {va span : Nat} {wr : 
     exact .flat rid (by rw [e1]; exact lo) (by rw [e1, e2]; exact hi)
       (fun h => by rw [e3]; exact hwr h) (by rw [e1]; exact hp)
   | ext i hi lo hb hwr hp => exact .ext i (by rw [← hl.2.1]; exact hi) lo hb hwr hp
+
+/-- A part of a window has its pointer at the same distance. -/
+theorem WinPtr.sub {HL : HostLayout} {m : GuestMem} {va span : Nat} {wr : Bool} {p : Addr} (h : WinPtr HL m va span wr p)
+    {δ span' : Nat} {wr' : Bool} {q : Addr} (hs : δ + span' ≤ span) (hw : wr' = true → wr = true) (hq : Addr.add p δ = q) :
+    WinPtr HL m (va + δ) span' wr' q := by
+  subst hq
+  cases h with
+  | flat rid lo hi hwr hp =>
+    subst hp
+    exact .flat rid (by omega) (by omega) (fun h => hwr (hw h)) (by
+      rw [addr_add_add, show va + δ - (getRegion m rid).vaddr.toNat = va - (getRegion m rid).vaddr.toNat + δ by omega])
+  | ext i hi lo hb hwr hp =>
+    subst hp
+    exact .ext i hi (by omega) (by omega) (fun h => hwr (hw h)) (by
+      rw [addr_add_add, show va + δ - (HL.ext i).vmAddr.toNat = va - (HL.ext i).vmAddr.toNat + δ by omega])
 
 section Win
 

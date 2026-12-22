@@ -13,6 +13,7 @@ namespace Trjitt.Backend.X64ColdMidWitness
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.CAbiExports
 open Trjitt.Backend Trjitt.Backend.X64SliceSim Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64CoverCheck
+open Trjitt.Backend.X64BlockRun (certTable)
 
 set_option maxRecDepth 8192
 
@@ -49,7 +50,7 @@ theorem shape : ir.numSlots = 7 ∧ plan.hasCallReg = true ∧ (drvInp plan).tar
     (List.range 4).map (fun i => (((drvInp plan).block i).startPc.toNat, (drvInp plan).headers[i]!.startPc.toNat)) =
       [(0, 0), (1, 1), (2, 2), (4, 4)] := by decide +kernel
 
-theorem checkedMid : midB ir plan = true := by decide +kernel
+theorem checkedMid : midB ir plan (certTable ir plan) = true := by decide +kernel
 
 /-- **What indirect calls ask of a program** holds of a planned one. -/
 theorem midOk : MidOk ir plan := midB_sound checkedMid shape.2.1

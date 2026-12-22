@@ -37,7 +37,7 @@ theorem tail_front {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64A
       st ms.1) :
     ∃ mt k, StepN a.machine k ms mt ∧ (HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
       (finalAt ir p (jumpId ir ((drvInp p).block i).endPc.toNat)) 0 st mt.1 ∨
-      ((i + 1 < (drvInp p).headers.size ∧ ((drvInp p).block (i + 1)).startPc.toNat = ((drvInp p).block i).endPc.toNat) ∧
+      (mt = ms ∧ (i + 1 < (drvInp p).headers.size ∧ ((drvInp p).block (i + 1)).startPc.toNat = ((drvInp p).block i).endPc.toNat) ∧
         HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code (x64RemapOff (compileX64CodeBuf ir p).1
           (compileX64CodeBuf ir p).2 (est ir (drvInp p) (i + 1)).cb.bytes.size) 0 st mt.1)) := by
   have P := placed_block h hsw hi
@@ -62,7 +62,7 @@ theorem tail_front {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64A
         split
         · rw [allocTarget_cb, htail]
         · rw [htail]
-      exact ⟨ms, 0, .zero _, .inr ⟨⟨hk, hstart⟩, by rw [hcb]; exact C⟩⟩
+      exact ⟨ms, 0, .zero _, .inr ⟨rfl, ⟨hk, hstart⟩, by rw [hcb]; exact C⟩⟩
     · cases hnx'
   · have hT := P.target w0 wt ((drvInp p).block i).endPc.toNat
     have hext := P.ext
@@ -87,7 +87,7 @@ theorem tail_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arc
       st ms.1) :
     ∃ mt k, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
       (finalAt ir p (jumpId ir ((drvInp p).block i).endPc.toNat)) 0 st mt.1 := by
-  obtain ⟨mt, k, s1, C1 | ⟨⟨hk, hstart⟩, C1⟩⟩ := tail_front h hsw hi hfall w0 htail C
+  obtain ⟨mt, k, s1, C1 | ⟨-, ⟨hk, hstart⟩, C1⟩⟩ := tail_front h hsw hi hfall w0 htail C
   · exact ⟨mt, k, s1, C1⟩
   · refine ⟨mt, k, s1, ?_⟩
     have hlt := hsw.lt (i + 1) hk
@@ -116,6 +116,7 @@ theorem debit_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Ar
     (hpc : st.vm.pc = ((drvInp p).block i).startPc.toNat) (hcold : st.coldMidBlock = false)
     (C : HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code (doorAt ir p i) 0 st ms.1) :
     ∃ mt, StepN a.machine 2 ms mt ∧ RunInv ver cfg a.profile.feat env L top fast F st mt.1 ∧
+      Calmly ver cfg a.profile.feat env L top st ms.1 st mt.1 ∧
       ((st.vm.cu.toInt < ((drvInp p).block i).blockMaxCu.toNat ∧
           X64Boundary mt.1 st ((drvInp p).block i).blockMaxCu.toNat ∧
           X64At a.profile.feat env.code.base (compileX64 ir p).code
@@ -142,7 +143,7 @@ theorem debit_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Ar
   obtain ⟨HL, hM⟩ := C.inv.mem
   have hI0 : RunInv ver cfg a.profile.feat env L top fast F st m0.1 :=
     ⟨⟨HL, memInv_quiet (st' := st) ⟨hq0, rfl, rfl, rfl⟩ hM⟩, C.inv.frame⟩
-  refine ⟨m0, hrun0, hI0, ?_⟩
+  refine ⟨m0, hrun0, hI0, ⟨rfl, Quiet.vec (st := st) (st' := st) ⟨hq0, rfl, rfl, rfl⟩, fun _ h => memInv_quiet (st' := st) ⟨hq0, rfl, rfl, rfl⟩ h⟩, ?_⟩
   by_cases hu : st.vm.cu.toInt < ((drvInp p).block i).blockMaxCu.toNat
   · rw [ite_eq_left hu] at hat0
     exact .inl ⟨hu, hrel0, hat0⟩

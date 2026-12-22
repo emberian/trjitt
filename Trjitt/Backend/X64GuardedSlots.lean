@@ -6,7 +6,7 @@ import Trjitt.Backend.X64OpSimWinGuard
 
 Behind the guards every window register holds the host pointer of its window (`Holds`). `guarded_host` simulates one operation of
 the slice: arithmetic, frame accesses and the accesses through the windows. The windows stay held, as long as the operation
-does not write their base register. `guarded_run` is the whole slice. Nothing in it can halt.
+does not write their base register. Nothing in it can halt. `body_run` (`X64CertRun`) is the whole slice.
 -/
 
 set_option linter.unusedSimpArgs false
@@ -268,20 +268,6 @@ theorem Holds.step {HL : HostLayout} {w0 w1 : Bool} {g : WindowGuardPlan} {st st
       · exact r1 (Bool.eq_false_iff.mpr hc)
   exact ⟨hp.keep key (hl.2 _ hb) hl.1, fun hs => by rw [key, hx]; exact hh hs⟩
 
-/-- Between two operations behind the guards `gs`, at slot `pc` and image offset `off`, with `n` units outstanding and funded. -/
-structure InGuard (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout) (L : X64Site)
-    (top : Nat) (fast : Bool) (F : Nat) (w0 w1 : Bool) (gs : List WindowGuardPlan) (img : ByteArray) (off n pc : Nat)
-    (st : PackedIrState) (s : State) : Prop where
-  pc    : st.vm.pc = pc
-  cold  : st.coldMidBlock = false
-  valid : PackedIrStateValid st
-  fund  : (n : Int) ≤ st.vm.cu.toInt
-  rel   : X64Boundary s st n
-  at_   : X64At feat env.code.base img off s
-  mem   : MemInv ver cfg feat env HL L top st s
-  frame : fast = true → FramePos F st
-  wins  : ∀ g ∈ gs, Holds HL w0 w1 g st s
-
 section Step
 variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler} {cb : CodeBuf} {offs : Array UInt32}
   {tid : UInt32} {L : X64Site} {top F : Nat} {fast : Bool} {st : PackedIrState} {ms : X64Arch.MachineState}
@@ -394,75 +380,6 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp fast F xmm 
     exact one rfl (.inl rfl) (sim_fastWinStoreImm hopv hg hv (hwr ▸ (hW g hg').ptr) ho hs hM hcu hpc hcold hrel hw wf hlen ext hat)
       (mem na.1 na.2)
 
-/-- **The body of a guarded slice.** From behind the guards the guest takes every operation of the slice and the host is behind
-    the last one. Only that one may write a window's base register. The windows `ks` whose base no operation writes are still held. -/
-theorem guarded_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Placed cb offs tid T B N S0 S1)
-    (X : BlockCtx ver ir L T bmax) (wf : X64RelaxFixupsWf cb) (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)
-    (hslot : ∀ g ∈ gs, g.winSlot = 0 ∨ g.winSlot = 1) {E : Nat} {s e : EmitState} {pc cu pcE cuE len : Nat}
-    (h : Slots ir plan bmax w0 w1 (fun q op => q < E ∧ GuardedOp fast F xmm gs q op) s pc cu e pcE cuE len) (hp : pcE = E)
-    (hE : cuE ≤ bmax) {ks : List WindowGuardPlan} (hks : ∀ g ∈ ks, g ∈ gs) :
-    Walk B S0 s → Walk B e S1 →
-    (∀ q, Strides ir pc q → q < E → ∀ g ∈ gs, scratches (ir.getSlot q) g = true → spillOf w0 w1 g = true) →
-    (∀ q, Strides ir pc q → q + (ir.getSlot q).slotStride < E → ∀ g ∈ gs,
-      (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
-    (∀ q, Strides ir pc q → q < E → ∀ g ∈ ks, (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
-    ∀ (st : PackedIrState) (ms : X64Arch.MachineState),
-    InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs (finalizeX64CodeBuf cb offs tid).1
-      (x64RemapOff cb offs s.cb.bytes.size) (bmax - cu) pc st ms.1 → pc < E →
-    ∃ (c m : Nat) (st1 st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st1 ∧ GPath ir sys m st1 st' ∧
-      m + c + cu = cuE ∧
-      StepN a.machine k ms mt ∧ InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 ks (finalizeX64CodeBuf cb offs tid).1
-        (x64RemapOff cb offs e.cb.bytes.size) (bmax - cuE) E st' mt.1 := by
-  induction h with
-  | nil => subst hp; intro _ _ _ _ _ _ _ _ hlt; omega
-  | @cons s e pc cu pcE cuE len hq hlt hr ih =>
-    intro h0 h1 hsc hbase hkeep st ms A _
-    obtain ⟨hqE, hop⟩ := hq
-    obtain ⟨m1, m2, -⟩ := hop.meta
-    have hle := hr.cu_le
-    have hc : opCuMax (ir.getSlot pc) = (ir.getSlot pc).maxCu := rfl
-    have ws : Walk B s (slotOut ir plan bmax w0 w1 pc cu s) := inferInstance
-    have wr := (hr.walk B).trans h1
-    have G := P.good_at h0 (ws.trans wr)
-    have ext := P.ext_at (h0.trans ws) wr
-    have hpc := A.pc
-    subst hpc
-    have hf := A.fund
-    have hrel := A.rel
-    have en : bmax - cu = bmax - (cu + opCuMax (ir.getSlot st.vm.pc)) + opCuMax (ir.getSlot st.vm.pc) := by omega
-    rw [en] at hf hrel
-    obtain ⟨c, st', mt, k, t1, t2, t3, t4, t5, t6, t7, t8, t9⟩ := guarded_host (sys := sys) (plan := plan) (bmax := bmax) (cuB := cu)
-      (tk := s.toEmitTasks) (b := s.cb) hop X.gaps X.ver (by
-        have : s.targets = T := h0.targets.trans P.targets
-        show s.targets.frameBias = _; rw [this]; exact X.bias) X.le hlen A.valid A.cold hlt hf hrel A.mem A.frame A.wins G.wf wf ext A.at_
-    have hcu0 : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
-    have hcost := (guarded_next hop X.gaps hcu0 hlt A.cold t1).2.1
-    have hcont : stepPackedIr ir sys st = .cont st' ∨ ∃ d sh, stepPackedIr ir sys st = .contSpan d st' sh :=
-      t1.imp (fun h => h.1) fun ⟨sh, h, _⟩ => ⟨_, sh, h⟩
-    have hl := guarded_spares (sys := sys) hop X.gaps A.valid (by
-      rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega) hlt A.cold hcont
-    have hv : PackedIrStateValid st' := by
-      have hp := stepPackedIr_preserves_valid ir sys (st' := st') A.valid
-      rcases hcont with h | ⟨_, _, h⟩
-      · exact hp.1 h
-      · exact (hp.2.1 _ _ h).1
-    have hF : fast = true → FramePos F st' := fun hq =>
-      framePos_of A.mem t8 (stepPackedIr_r10 X.wf A.cold (guarded_r10 hop) hcont) (A.frame hq)
-    have B' : ∀ gs' : List WindowGuardPlan, (∀ g ∈ gs', g ∈ gs ∧ (ir.getSlot st.vm.pc).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
-        InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs' (finalizeX64CodeBuf cb offs tid).1
-          (x64RemapOff cb offs (slotOut ir plan bmax w0 w1 st.vm.pc cu s).cb.bytes.size)
-          (bmax - (cu + opCuMax (ir.getSlot st.vm.pc))) (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st' mt.1 := fun gs' h' =>
-      ⟨t3, t4, hv, by rw [t5]; omega, t6, t7, t8, hF, fun g hg => (A.wins g (h' g hg).1).step (hslot g (h' g hg).1)
-        (hsc _ (.refl _) hqE g (h' g hg).1) t9 hl (h' g hg).2⟩
-    cases hr with
-    | nil => subst hp; exact ⟨c, 0, st', st', mt, k, t1, .refl _, by omega, t2, B' ks fun g hg => ⟨hks g hg, hkeep _ (.refl _) hqE g hg⟩⟩
-    | cons hq' hlt' hr' =>
-      have hstep : ∀ {q : Nat}, Strides ir (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) q → Strides ir st.vm.pc q := fun h =>
-        .step (m1 ▸ h)
-      obtain ⟨c', m', st1, st'', mt', k', u1, u2, u5, u3, u4⟩ := ih hp hE (h0.trans ws) h1 (fun q hq => hsc q (hstep hq))
-        (fun q hq => hbase q (hstep hq)) (fun q hq => hkeep q (hstep hq)) st' mt (B' gs fun g hg => ⟨hg, hbase _ (.refl _) (by rw [m1]; exact hq'.1) g hg⟩) hq'.1
-      exact ⟨c, _, st', st'', mt', _, t1, .step u1 u2, by omega, t2.trans u3, u4⟩
-
 end Step
 
 #trjitt_verify_axioms sliceOp_guarded
@@ -470,6 +387,5 @@ end Step
 #trjitt_verify_axioms guarded_next
 #trjitt_verify_axioms Holds.step
 #trjitt_verify_axioms guarded_host
-#trjitt_verify_axioms guarded_run
 
 end Trjitt.Backend.X64BlockRun

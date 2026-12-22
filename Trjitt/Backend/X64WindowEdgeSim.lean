@@ -1,5 +1,4 @@
-import Trjitt.Backend.X64GuardPlace
-import Trjitt.Backend.X64ColdSliceGuest
+import Trjitt.Backend.X64GuardStages
 
 /-!
 # Window checks shared by two blocks
@@ -33,6 +32,8 @@ open Trjitt.Backend.X64ColdSlice Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64O
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
 
+/-! ## The guest over a slice -/
+
 theorem guarded_local {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {pc : Nat} {op : IrOpView}
     (h : GuardedOp fast F xmm gs pc op) : Local op := by
   cases h with
@@ -40,14 +41,14 @@ theorem guarded_local {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} 
   | _ => exact ⟨by simp, by simp, by simp, by simp⟩
 
 /-- **Over the operations of a slice** the guest keeps what the relation knows of it, and pays what they cost. -/
-theorem Guest.slice (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {g : HostSide} {F s0 e : Nat} {xmm : X64Xmm.Plan}
+theorem Guest.slice (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {g : HostSide} {F s0 e : Nat}
     {gs : List WindowGuardPlan} (he : e ≤ ir.numSlots) (lands : Strides ir s0 e)
-    (ops : ∀ q, Strides ir s0 q → q < e → GuardedOp fast F xmm gs q (ir.getSlot q)) {n : Nat} {st st' : PackedIrState}
+    (ops : ∀ q, Strides ir s0 q → q < e → ∃ xm, GuardedOp fast F xm gs q (ir.getSlot q)) {n : Nat} {st st' : PackedIrState}
     (h : GPath ir sys n st st') : ∀ p, st.vm.pc = p → Strides ir s0 p → p ≤ e → n = blockCuSum ir p e →
     st.coldMidBlock = false → (n : Int) ≤ st.vm.cu.toInt → Guest ir plan fast sys vm0 vmE st g →
-    Guest ir plan fast sys vm0 vmE st' g ∧ st'.vm.cu.toInt = st.vm.cu.toInt - n := by
+    Guest ir plan fast sys vm0 vmE st' g ∧ st'.vm.cu.toInt = st.vm.cu.toInt - n ∧ ∀ F', FramePos F' st → FramePos F' st' := by
   induction h with
-  | refl => exact fun _ _ _ _ _ _ _ G => ⟨G, by simp⟩
+  | refl => exact fun _ _ _ _ _ _ _ G => ⟨G, by simp, fun _ h => h⟩
   | @step c n st st1 st2 t _ ih =>
     intro p hp hs hle hn hcold hfund G
     have hc : 1 ≤ c := by rcases t with ⟨-, rfl⟩ | ⟨_, -, h⟩ <;> omega
@@ -55,7 +56,7 @@ theorem Guest.slice (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {g :
       refine Classical.byContradiction fun hge => ?_
       rw [blockCuSum_of_ge ir (Nat.le_of_not_lt hge)] at hn; omega
     subst hp
-    have hop := ops _ hs hlt
+    obtain ⟨xm, hop⟩ := ops _ hs hlt
     have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
     obtain ⟨n1, n2, n3, n4⟩ := guarded_next hop X.cov.wf.noGaps hcu (by omega) hcold t
     have m1 := hop.meta.1
@@ -69,20 +70,14 @@ theorem Guest.slice (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {g :
     rw [blockCuSum_of_lt ir hlt] at hn
     have ec : opCuMax (ir.getSlot st.vm.pc) = (ir.getSlot st.vm.pc).maxCu := rfl
     have hcu1 : st1.vm.cu.toInt = st.vm.cu.toInt - c := by rw [n3]; exact int64_sub_nat_toInt_exact _ _ (by omega)
-    obtain ⟨g1, g2⟩ := ih _ n1 hs1 hle1 (by rw [← m1]; omega) n4 (by omega)
+    have hfr : ∀ F', FramePos F' st → FramePos F' st1 := fun F' hP => by
+      obtain ⟨e1, e2, e3⟩ := X64OpSimMem.extLayout_flat (leaves_took (sys := sys) hop X.cov.wf.noGaps G.valid hcu (by omega) hcold t).1.1 .stack
+      have h10 := stepPackedIr_r10 (sys := sys) X.cov.wf.operands hcold (guarded_r10 hop) (cont_of_took t)
+      exact ⟨by rw [show st1.vm.mem.stack.writable = _ from e3]; exact hP.writable, by rw [h10]; exact hP.lo,
+        by rw [h10, show st1.vm.mem.stack.data.size = _ from e2]; exact hP.hi⟩
+    obtain ⟨g1, g2, g3⟩ := ih _ n1 hs1 hle1 (by rw [← m1]; omega) n4 (by omega)
       (G.step hcu (by omega) hcold (guarded_local hop) t)
-    exact ⟨g1, by omega⟩
-
-/-- What the host holds between the checks: the invariant under one layout of guest memory. -/
-abbrev Inside (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (HL : HostLayout) (st : PackedIrState)
-    (n k : Nat) (t : State) : Prop :=
-  MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
-    (ThunkAt ir plan a.codeBase)) (entryTop a) st t ∧ X64Boundary t st n ∧
-  X64At arch.profile.feat a.codeBase (compileX64 ir plan).code k t
-
-theorem image_eq (ir : PackedIrProg) (plan : MachPlan) :
-    (finalizeX64CodeBuf (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable).1 =
-      (compileX64 ir plan).code := (compileX64_code ir plan).symm
+    exact ⟨g1, by omega, fun F' hP => g3 F' (hfr F' hP)⟩
 
 /-! ## Behind the checks -/
 
@@ -138,10 +133,10 @@ theorem edge_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan
     (P : Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) (blockS0 ir plan i) S1)
     (wA : Walk (fixedIds ir (drvInp plan)) (emitCoveredEdge ir (hotPlan (drvInp plan)) B sl.endPc.toNat (some (body, cu, ooc))) S1) (hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.endPc.toNat)
-    {vm0 vmE : VmState} {HL : HostLayout} {w0 w1 : Bool} {st : PackedIrState} {m : X64Arch.MachineState × HostSide}
+    {vm0 vmE : VmState} {HL : HostLayout} {w0 w1 : Bool} {cs : List Cert} {st : PackedIrState} {m : X64Arch.MachineState × HostSide}
     (G : Guest ir plan fast sys vm0 vmE st m.2)
     (A : InGuard ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
-      (ThunkAt ir plan a.codeBase)) (entryTop a) fast ir.cfg.stackFrameSize w0 w1 gs (compileX64 ir plan).code (offAt ir plan B) 1
+      (ThunkAt ir plan a.codeBase)) (entryTop a) fast ir.cfg.stackFrameSize w0 w1 gs cs (compileX64 ir plan).code (offAt ir plan B) 1
       sl.endPc.toNat st m.1.1) : Moves arch a ir plan fast H vm0 st m := by
   have h := X.cov.fits
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
@@ -271,118 +266,154 @@ theorem edge_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan
 
 /-! ## A slice from behind its checks -/
 
-/-- **A guarded slice whose windows are held.** The host is behind the checks. It ends behind the slice with the guest behind the slice's
-    operations, or it is over the edge to the next block. -/
+/-- A slice another block jumps into, or that hands its checks on, is served by its guards to its end. -/
+theorem stop_shared {sl : MachSlice} {g1 : Option WindowGuardPlan} (h : slRoute ir plan i sl ≠ none ∨ slBody ir plan i sl ≠ none) :
+    headOnly ir plan i sl = false ∧ guardStop ir plan i g1 sl = sl.endPc.toNat := by
+  have e : headOnly ir plan i sl = false := by
+    unfold headOnly
+    rcases h with h | h
+    · rw [Option.isNone_eq_false_iff.mpr (Option.isSome_iff_ne_none.mpr h)]; simp only [Bool.false_and]
+    · rw [Option.isNone_eq_false_iff.mpr (Option.isSome_iff_ne_none.mpr h)]; simp only [Bool.and_false, Bool.false_and]
+  refine ⟨e, ?_⟩
+  unfold guardStop; rw [e, Bool.and_false]; rfl
+
+/-- Which windows such a slice copies does not depend on the shape of the slice. -/
+theorem spill_shared {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} (h : GuardOk ir plan i fast sl g0 g1)
+    (hb : slRoute ir plan i sl ≠ none ∨ slBody ir plan i sl ≠ none) : ∀ g ∈ guardPair g0 g1,
+    spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g = spills ir sl g := by
+  intro g hg
+  obtain ⟨e1, e2⟩ := stop_shared (g1 := g1) hb
+  have hs0 := h.slot g0 List.mem_cons_self
+  unfold spillsOf
+  rw [e1, e2]
+  cases g1 with
+  | none =>
+    obtain rfl : g = g0 := by simpa [guardPair] using hg
+    unfold spillPair spills
+    simp only [Bool.not_false, Bool.true_and]
+    rcases hs0 with e | e <;> simp [spillOf, e]
+  | some g' =>
+    have hd := h.differ g' rfl
+    have hs1 := h.slot g' (List.mem_cons_of_mem _ List.mem_cons_self)
+    unfold spillPair spills
+    dsimp only
+    rcases List.mem_cons.mp hg with rfl | hg
+    · rcases hs0 with e | e <;> rcases hs1 with e' | e' <;> (try exact absurd (e.trans e'.symm) hd) <;> simp [spillOf, e, e']
+    · obtain rfl : g = g' := by simpa using hg
+      rcases hs0 with e | e <;> rcases hs1 with e' | e' <;> (try exact absurd (e.trans e'.symm) hd) <;> simp [spillOf, e, e']
+
+/-- **A guarded slice whose windows are held.** The host is behind the checks and the copies of their pointers. It ends behind the slots
+    the guards serve with the guest behind their operations, or it is over the edge to the next block. -/
 theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i) {i : Nat}
     (hi : i < plan.blocks.size) (hh : HeldMoves arch a ir plan fast H (i + 1)) {vm0 vmE : VmState}
-    {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s e : EmitState} {sl : MachSlice} {gs : List WindowGuardPlan}
-    (h : GuardOk ir plan i fast sl gs) (hE : sl.endPc.toNat ≤ ((drvInp plan).block i).endPc.toNat)
+    {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s e : EmitState} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan}
+    (h : GuardOk ir plan i fast sl g0 g1) (hE : guardStop ir plan i g1 sl ≤ ((drvInp plan).block i).endPc.toNat)
     (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
-    (hr : Rest ir plan fast i (emitSl ir plan i s sl) sl.endPc.toNat
-      (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat) e)
+    (hr : Rest ir plan fast i (guardOut ir plan i s sl g0 g1) (guardStop ir plan i g1 sl)
+      (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl)) e)
     (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) (hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat)
-    {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} {w0 w1 : Bool} (hgs : gs = g0 :: g1.toList)
-    (hscan : ∀ g ∈ gs, ∀ q, Strides ir sl.startPc.toNat q → q < sl.endPc.toNat → scratches (ir.getSlot q) g = true → spillOf w0 w1 g = true)
-    (hem : emitSl ir plan i s sl = ((edgeOut ir plan i s sl g0 g1 w0 w1).markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt
-        (replayOf ir plan i s sl g0 w0 w1)) (G : Guest ir plan fast sys vm0 vmE st m.2) (hpc : st.vm.pc = sl.startPc.toNat)
-    (hcold : st.coldMidBlock = false)
+    (G : Guest ir plan fast sys vm0 vmE st m.2) (hpc : st.vm.pc = sl.startPc.toNat) (hcold : st.coldMidBlock = false)
     (hfund : ((((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat : Nat) : Int) ≤ st.vm.cu.toInt) {HL : HostLayout}
     (hin : Inside arch a ir plan vmE HL st (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat)
-      (offAt ir plan (secondOut (fpEnd (armed s) g0 (spillOf w0 w1 g0)) g1 w0 w1 s.allocTarget.2)) m.1.1)
-    (hH : ∀ g ∈ gs, Holds HL w0 w1 g st m.1.1) :
+      (offAt ir plan (guardsPart ir plan i s sl g0 g1)) m.1.1)
+    (hH : ∀ g ∈ guardPair g0 g1, Holds HL (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g st m.1.1)
+    (hC : AllHold ir.cfg HL (innerCerts ir plan sl (guardPair g0 g1) sl.startPc.toNat) st m.1.1) :
     (∃ (c : Nat) (st' : PackedIrState) (k : Nat) (m' : X64Arch.MachineState × HostSide), Goes ir sys c st st' ∧
       StepN (arch.oracleMachine H) k m m' ∧ Guest ir plan fast sys vm0 vmE st' m'.2 ∧
-      Cur arch a ir plan fast vmE (offAt ir plan (edgeOut ir plan i s sl g0 g1 w0 w1)) (((drvInp plan).block i).blockMaxCu.toNat -
-        (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat)) sl.endPc.toNat st' m'.1.1) ∨
+      Cur arch a ir plan fast vmE (offAt ir plan (edgePart ir plan i s sl g0 g1)) (((drvInp plan).block i).blockMaxCu.toNat -
+        (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl))) (guardStop ir plan i g1 sl) st' m'.1.1 ∧
+      Certified arch a ir plan vmE st' m'.1.1) ∨
     Moves arch a ir plan fast H vm0 st m := by
   have hF := X.cov.fits
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
   obtain ⟨-, -, -, -, -, -, hb⟩ := X.layout hi
   have hend := X.block_end hi
   have hcle := hr.cu_le
-  obtain ⟨sp0, sp1⟩ := h.span g0 (by rw [hgs]; exact List.mem_cons_self)
-  have wsT := walk_emitSl ir plan i hw0 sl
+  have wsT := walk_guardOut hw0 sl g0 g1
   have A := after_of_rest hr (hw0.trans wsT) ht
   have P := placed_block hF X.starts hi'
   have GS := P.good_at hw0 (wsT.trans A.walk)
   have gT := A.walk.cb
   have zT := A.tidy.size
-  rw [hem] at gT zT
+  unfold guardOut at gT zT
   rw [pushColdDeopt_cb, markTargetHere_cb] at gT
   have I := X.image
   have eimg := image_eq ir plan
   -- the emission from the checks on
-  let q := secondOut (fpEnd (armed s) g0 (spillOf w0 w1 g0)) g1 w0 w1 s.allocTarget.2
-  let r := bodyMark q (slBody ir plan i sl)
-  have wq : Walk (fixedIds ir (drvInp plan)) s q := inferInstance
-  have wr : Walk (fixedIds ir (drvInp plan)) q r := walk_bodyMark (hw0.trans wq) sl
-  have eB : bodyOut ir plan i s sl g0 g1 w0 w1 = emitX64SliceBody ir (hotPlan (drvInp plan)) r sl.startPc.toNat sl.endPc.toNat
-      ((drvInp plan).block i).blockMaxCu.toNat sl.cuConsumedBefore.toNat w0 w1 false (drvXmm ir (drvInp plan)) := by
-    unfold bodyOut; rw [probesOut_eq sp0 sp1]
-  have wB : Walk (fixedIds ir (drvInp plan)) r (bodyOut ir plan i s sl g0 g1 w0 w1) := by rw [eB]; infer_instance
-  have wO : Walk (fixedIds ir (drvInp plan)) (bodyOut ir plan i s sl g0 g1 w0 w1) (edgeOut ir plan i s sl g0 g1 w0 w1) := by
-    unfold edgeOut; infer_instance
+  let r := bodyMark (guardsPart ir plan i s sl g0 g1) (slBody ir plan i sl)
+  have wq : Walk (fixedIds ir (drvInp plan)) s (guardsPart ir plan i s sl g0 g1) := inferInstance
+  have wr : Walk (fixedIds ir (drvInp plan)) (guardsPart ir plan i s sl g0 g1) r := walk_bodyMark (hw0.trans wq) sl
+  have wB : Walk (fixedIds ir (drvInp plan)) r (bodyPart ir plan i s sl g0 g1) := by unfold bodyPart; infer_instance
+  have wO : Walk (fixedIds ir (drvInp plan)) (bodyPart ir plan i s sl g0 g1) (edgePart ir plan i s sl g0 g1) := walk_edgePart s sl g0 g1
   have w0r := (hw0.trans wq).trans wr
   have wsO := ((wq.trans wr).trans wB).trans wO
   have hSh : Small (hot ir (drvInp plan) (i + 1)).1 := small_hot hF hi'
-  have zO : (edgeOut ir plan i s sl g0 g1 w0 w1).targetOffs.size ≤ (hot ir (drvInp plan) (i + 1)).1.targetOffs.size := by
-    have := mark_size (edgeOut ir plan i s sl g0 g1 w0 w1) s.allocTarget.1.allocTarget.2
-    rcases hq : (edgeOut ir plan i s sl g0 g1 w0 w1).markTargetHere s.allocTarget.1.allocTarget.2 with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+  have zO : (edgePart ir plan i s sl g0 g1).targetOffs.size ≤ (hot ir (drvInp plan) (i + 1)).1.targetOffs.size := by
+    have := mark_size (edgePart ir plan i s sl g0 g1) s.allocTarget.1.allocTarget.2
+    rcases hq : (edgePart ir plan i s sl g0 g1).markTargetHere s.allocTarget.1.allocTarget.2 with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     rw [hq] at this zT
     rw [← this]; exact zT
-  have hSO : Small (edgeOut ir plan i s sl g0 g1 w0 w1) := ⟨Nat.lt_of_le_of_lt zO hSh.1, Nat.lt_of_le_of_lt gT.le hSh.2⟩
+  have hSO : Small (edgePart ir plan i s sl g0 g1) := ⟨Nat.lt_of_le_of_lt zO hSh.1, Nat.lt_of_le_of_lt gT.le hSh.2⟩
   have P' : Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) (blockS0 ir plan i)
-      (edgeOut ir plan i s sl g0 g1 w0 w1) :=
+      (edgePart ir plan i s sl g0 g1) :=
     ⟨P.good, P.targets, hSO, ext_compiled hF (wsO.good hSO GS).wf (gT.trans (grew_hot hF hi')), Nat.le_trans zO P.ids, P.buf, P.jump,
       fun x x0 x1 => inside_before hF (x0.good (x1.small hSO) P.good).wf
         (((x1.cb.trans gT).trans (hot_to_fault ir plan (i := i + 1) hi').1).trans (fault_to_ooc hF))⟩
   -- the operations
-  let env : SliceEnv := ⟨hotPlan (drvInp plan), sl.endPc.toNat, ((drvInp plan).block i).blockMaxCu.toNat, w0, w1, false, drvXmm ir (drvInp plan)⟩
-  let frag : Frag := fun _ env q op => GuardedOp fast ir.cfg.stackFrameSize env.xmm gs q op
-  obtain ⟨len, hrun, -⟩ := run_of_covered (G := frag) (env := env) (by show sl.endPc.toNat ≤ _; omega)
-    (fun _ _ h => ⟨h.meta.1, h.meta.2.1⟩) _ sl.startPc.toNat sl.cuConsumedBefore.toNat (Nat.le_refl _) h.lands h.ops
-  have hsl := slots_of_run (G := frag) (env := env) (fun s pc cu hlt h => sliceOp_guarded s hlt rfl h) hrun (Nat.le_refl _)
-    (sl.endPc.toNat - sl.startPc.toNat + 1) r (Nat.lt_succ_self _)
-  have eg : goE ir env sl.startPc.toNat sl.cuConsumedBefore.toNat (sl.endPc.toNat - sl.startPc.toNat + 1) r.toEmitTasks r.cb =
-      bodyOut ir plan i s sl g0 g1 w0 w1 := by rw [eB, emitX64SliceBody_eq]
-  rw [eg] at hsl
+  have hbd := body_of_go (plan := hotPlan (drvInp plan)) (bmax := ((drvInp plan).block i).blockMaxCu.toNat) (w0 := (spillsOf ir plan i sl g0 g1).1)
+    (w1 := (spillsOf ir plan i sl g0 g1).2) (K := innerCerts ir plan sl (guardPair g0 g1)) (show guardStop ir plan i g1 sl ≤ ir.numSlots by omega)
+    (guardStop ir plan i g1 sl - sl.startPc.toNat + 1) sl.startPc.toNat sl.cuConsumedBefore.toNat r (Nat.lt_succ_self _) h.lands h.ops
+  have eB : goE ir ⟨hotPlan (drvInp plan), guardStop ir plan i g1 sl, ((drvInp plan).block i).blockMaxCu.toNat, (spillsOf ir plan i sl g0 g1).1,
+      (spillsOf ir plan i sl g0 g1).2, false, drvXmm ir (drvInp plan)⟩ sl.startPc.toNat sl.cuConsumedBefore.toNat
+      (guardStop ir plan i g1 sl - sl.startPc.toNat + 1) r.toEmitTasks r.cb = bodyPart ir plan i s sl g0 g1 := by
+    unfold bodyPart; rw [emitX64SliceBody_eq]
+  rw [eB] at hbd
   obtain ⟨hI, hR, hA⟩ := hin
-  have eqr : offAt ir plan q = offAt ir plan r := by unfold offAt; rw [bodyMark_cb]
-  have hA' : X64At arch.profile.feat a.codeBase (compileX64 ir plan).code (offAt ir plan r) m.1.1 := by rw [← eqr]; exact hA
-  have hframe : fast = true → FramePos ir.cfg.stackFrameSize st := fun hq => G.framePos X (off := offAt ir plan q) ⟨hR, hA, HL, hI⟩ (.inl hq)
-  have body : ∀ {ks : List WindowGuardPlan}, (∀ g ∈ ks, g ∈ gs) →
-      (∀ x, Strides ir sl.startPc.toNat x → x < sl.endPc.toNat → ∀ g ∈ ks, (ir.getSlot x).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
+  have hframe : fast = true → FramePos ir.cfg.stackFrameSize st := fun hq => G.framePos X ⟨hR, hA, HL, hI⟩ (.inl hq)
+  have hA' : X64At arch.profile.feat a.codeBase (compileX64 ir plan).code (offAt ir plan r) m.1.1 := by
+    have : offAt ir plan r = offAt ir plan (guardsPart ir plan i s sl g0 g1) := by unfold offAt; rw [bodyMark_cb]
+    rw [this]; exact hA
+  have body : ∀ {ks : List WindowGuardPlan}, (∀ g ∈ ks, g ∈ guardPair g0 g1) →
+      (∀ x, Strides ir sl.startPc.toNat x → x < guardStop ir plan i g1 sl → ∀ g ∈ ks, (ir.getSlot x).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
       ∃ (c k : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState), Goes ir sys c st st' ∧ StepN (arch.oracleMachine H) k m (mt, m.2) ∧
         Guest ir plan fast sys vm0 vmE st' m.2 ∧ InGuard ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE (x64FrameBias ir plan.cfg)
-          (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) fast ir.cfg.stackFrameSize w0 w1 ks (compileX64 ir plan).code
-          (offAt ir plan (bodyOut ir plan i s sl g0 g1 w0 w1)) (((drvInp plan).block i).blockMaxCu.toNat -
-            (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat)) sl.endPc.toNat st' mt.1 := fun {ks} k1 k2 => by
-    obtain ⟨c, n', st1, st', mt', k', t1, t2, t5, t3, t4⟩ := guarded_run (sys := sys) (HL := HL) (a := arch) (env := oracleEnv a) P'
-      (X.ctx vmE hb) I.wf I.len h.slot hsl rfl hcle k1 w0r wO (fun x hx hlt g hg => hscan g hg x hx hlt)
-      (fun x hx hlt g hg => h.bases g hg x hx hlt) k2 st m.1
-      ⟨hpc, hcold, G.valid, hfund, hR, by rw [eimg]; exact hA', hI, hframe, hH⟩ h.lt
+          (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) fast ir.cfg.stackFrameSize (spillsOf ir plan i sl g0 g1).1
+          (spillsOf ir plan i sl g0 g1).2 ks (certsAt ir plan (guardStop ir plan i g1 sl)) (compileX64 ir plan).code
+          (offAt ir plan (bodyPart ir plan i s sl g0 g1)) (((drvInp plan).block i).blockMaxCu.toNat -
+            (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl))) (guardStop ir plan i g1 sl) st' mt.1 :=
+      fun {ks} k1 k2 => by
+    obtain ⟨c, n', st1, st', mt', k', t1, t2, t5, t3, t4⟩ := body_run (sys := sys) (HL := HL) (a := arch) (env := oracleEnv a) P'
+      (X.ctx vmE hb) I.wf I.len h.slot hbd hcle k1 w0r wO (fun x hx hlt g hg => guard_scratch h g hg x hx hlt)
+      (fun x hx hlt g hg => h.bases g hg x hx hlt) k2 h.passes st m.1
+      ⟨hpc, hcold, G.valid, hfund, hR, by rw [eimg]; exact hA', hI, hframe, hH, hC⟩ h.lt
     rw [eimg] at t4
-    have t5 : n' + c + sl.cuConsumedBefore.toNat = sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat := t5
-    have path : GPath ir sys (blockCuSum ir sl.startPc.toNat sl.endPc.toNat) st st' := by
-      rw [show blockCuSum ir sl.startPc.toNat sl.endPc.toNat = n' + c by omega]; exact .step t1 t2
+    rw [show innerCerts ir plan sl (guardPair g0 g1) (guardStop ir plan i g1 sl) = certsAt ir plan (guardStop ir plan i g1 sl) from
+      ite_eq_right (by have := h.lt; omega)] at t4
+    have path : GPath ir sys (blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl)) st st' := by
+      rw [show blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl) = n' + c by omega]; exact .step t1 t2
     exact ⟨c, k', st', mt', ⟨st1, n', t1, t2⟩, X64Arch.stepN_oracle_of_machine arch H m.2 t3,
-      (Guest.slice X (by omega) h.lands h.ops path _ hpc (.refl _) (Nat.le_of_lt h.lt) rfl hcold (by omega) G).1, t4⟩
+      (Guest.slice X (by omega) h.lands (fun q h1 h2 => slice_plain (h.ops q h1 h2)) path _ hpc (.refl _) (Nat.le_of_lt h.lt) rfl hcold (by omega) G).1, t4⟩
   cases hR' : slRoute ir plan i sl with
   | none =>
     obtain ⟨c, k, st', mt, t1, t2, G', t4⟩ := body (ks := []) (fun _ h => by cases h) (fun _ _ _ _ h => by cases h)
-    have eO : edgeOut ir plan i s sl g0 g1 w0 w1 = bodyOut ir plan i s sl g0 g1 w0 w1 := by unfold edgeOut; rw [hR']; rfl
+    have eO : edgePart ir plan i s sl g0 g1 = bodyPart ir plan i s sl g0 g1 := by unfold edgePart; rw [hR']; rfl
     rw [eO]
-    exact .inl ⟨c, st', k, (mt, m.2), t1, t2, G', t4.pc, t4.cold, t4.fund, t4.rel, t4.at_, ⟨HL, t4.mem⟩, t4.frame⟩
+    exact .inl ⟨c, st', k, (mt, m.2), t1, t2, G', ⟨t4.pc, t4.cold, t4.fund, t4.rel, t4.at_, ⟨HL, t4.mem⟩, t4.frame⟩, HL, t4.mem,
+      by rw [t4.pc]; exact t4.certs⟩
   | some rt =>
     obtain ⟨body', cu, ooc⟩ := rt
-    have E := h.edge (by rw [hR']; simp)
-    obtain ⟨c, k, st', mt, t1, t2, G', t4⟩ := body (ks := gs) (fun _ h => h) (fun x hx hlt g hg => E.keeps g hg x hx hlt)
+    have hne : slRoute ir plan i sl ≠ none := by rw [hR']; simp
+    have E := h.edge hne
+    obtain ⟨-, est⟩ := stop_shared (g1 := g1) (.inl hne)
+    obtain ⟨c, k, st', mt, t1, t2, G', t4⟩ := body (ks := guardPair g0 g1) (fun _ h => h) (fun x hx hlt g hg => E.keeps g hg x hx (est ▸ hlt))
+    have hlands := h.lands
+    rw [est] at t4 hlands
     rw [show ((drvInp plan).block i).blockMaxCu.toNat - (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat) = 1 by
       have := E.cost; omega] at t4
-    have wA : Walk (fixedIds ir (drvInp plan)) (emitCoveredEdge ir (hotPlan (drvInp plan)) (bodyOut ir plan i s sl g0 g1 w0 w1)
-        sl.endPc.toNat (some (body', cu, ooc))) (edgeOut ir plan i s sl g0 g1 w0 w1) := by unfold edgeOut; rw [hR']; exact .refl _ _
-    exact .inr (Moves.before t1 t2 (edge_moves X hbroke hi hh E h.slot hR' (w0r.trans wB) P' wA (hd.trans h.lands) G' t4))
+    have wA : Walk (fixedIds ir (drvInp plan)) (emitCoveredEdge ir (hotPlan (drvInp plan)) (bodyPart ir plan i s sl g0 g1)
+        sl.endPc.toNat (some (body', cu, ooc))) (edgePart ir plan i s sl g0 g1) := by unfold edgePart; rw [hR']; exact .refl _ _
+    exact .inr (Moves.before t1 t2 (edge_moves X hbroke hi hh E h.slot hR' (w0r.trans wB) P' wA (hd.trans hlands) G' t4))
 
 /-! ## In at the private label -/
 
@@ -390,16 +421,12 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
 theorem body_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i : Nat} (hi : i < (drvInp plan).headers.size) {id : UInt32}
     (hb : (hot ir (drvInp plan) i).2 = some id) {ooc : UInt32} {sl : MachSlice} (hsl : sl.startPc = ((drvInp plan).block i).startPc)
     {Q : Nat → IrOpView → Prop} {pc cu pcE cuE : Nat} {e : EmitState}
-    (hr : Chain ir plan i fast Q (emitSl ir plan i (blockDebit ir plan i ooc) sl) pc cu e pcE cuE)
-    (hpc : ((drvInp plan).block i).startPc.toNat < pc) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
-    {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} {w0 w1 : Bool} (h0 : 0 < g0.span.toNat) (h1 : g0.span.toNat < 2 ^ 31)
-    (hem : emitSl ir plan i (blockDebit ir plan i ooc) sl = ((edgeOut ir plan i (blockDebit ir plan i ooc) sl g0 g1 w0 w1).markTargetHere
-      (blockDebit ir plan i ooc).allocTarget.1.allocTarget.2).pushColdDeopt (replayOf ir plan i (blockDebit ir plan i ooc) sl g0 w0 w1)) :
-    finalAt ir plan id.toNat = offAt ir plan (secondOut (fpEnd (armed (blockDebit ir plan i ooc)) g0 (spillOf w0 w1 g0)) g1 w0 w1
-      (blockDebit ir plan i ooc).allocTarget.2) := by
+    {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} (hr : Chain ir plan i fast Q (guardOut ir plan i (blockDebit ir plan i ooc) sl g0 g1) pc cu e pcE cuE)
+    (hpc : ((drvInp plan).block i).startPc.toNat < pc) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) :
+    finalAt ir plan id.toNat = offAt ir plan (guardsPart ir plan i (blockDebit ir plan i ooc) sl g0 g1) := by
   have hSb : slBody ir plan i sl = some id := by unfold slBody; rw [hsl, beq_self_eq_true, ite_eq_left rfl]; exact hb
   have wD : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (blockDebit ir plan i ooc) := inferInstance
-  have wT := walk_emitSl ir plan i wD sl
+  have wT := walk_guardOut wD sl g0 g1
   have A := after_of_rest hr (wD.trans wT) ht
   have hSh : Small (hot ir (drvInp plan) (i + 1)).1 := small_hot h hi
   have P := placed_block h hs hi
@@ -410,15 +437,15 @@ theorem body_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i 
   have zD : (hot ir (drvInp plan) i).1.targetOffs.size ≤ (blockDebit ir plan i ooc).targetOffs.size := by
     have := wD.size; rw [mark_size] at this; exact Nat.le_trans wL.size this
   -- nothing waits for the label
-  have tE : Tidy (hot ir (drvInp plan) i).1 (emitSl ir plan i (blockDebit ir plan i ooc) sl) := by
+  have tE : Tidy (hot ir (drvInp plan) i).1 (guardOut ir plan i (blockDebit ir plan i ooc) sl g0 g1) := by
     have t1 : Tidy (hot ir (drvInp plan) i).1 (est ir (drvInp plan) i) := by
       unfold est blockIn; split
       · exact tidy_alloc _
       · exact .refl _
     have t2 : Tidy (est ir (drvInp plan) i) (doorSt ir (drvInp plan) i) := tidy_open _ _ _
     refine (t1.trans t2).trans ((inferInstance : Tidy _ (blockDebit ir plan i ooc)).trans ?_)
-    rw [emitSl_eq]; exact tidy_slice ..
-  have free : ¬ Pending (emitSl ir plan i (blockDebit ir plan i ooc) sl) id.toNat := fun hp => by
+    exact tidy_guardOut _ _ _ _
+  have free : ¬ Pending (guardOut ir plan i (blockDebit ir plan i ooc) sl g0 g1) id.toNat := fun hp => by
     cases i with
     | zero => cases hb
     | succ k =>
@@ -433,24 +460,29 @@ theorem body_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i 
       · rw [e2, alloc_size] at hp; omega
   generalize hD : blockDebit ir plan i ooc = s at *
   -- the state the label is bound in
-  generalize hq : secondOut (fpEnd (armed s) g0 (spillOf w0 w1 g0)) g1 w0 w1 s.allocTarget.2 = q at *
-  have wq : Walk (fixedIds ir (drvInp plan)) s q := by rw [← hq]; infer_instance
-  have tq : Tidy (armed s).allocTarget.1.allocTarget.1 q := by rw [← hq]; infer_instance
-  have eB : edgeOut ir plan i s sl g0 g1 w0 w1 = emitCoveredEdge ir (hotPlan (drvInp plan)) (emitX64SliceBody ir (hotPlan (drvInp plan))
-      (q.markTargetHere id) sl.startPc.toNat sl.endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat sl.cuConsumedBefore.toNat w0 w1 false
-      (drvXmm ir (drvInp plan))) sl.endPc.toNat (slRoute ir plan i sl) := by
-    unfold edgeOut bodyOut; rw [probesOut_eq h0 h1, hq, hSb]; rfl
-  have gE : Grew q.cb (emitSl ir plan i s sl).cb := by
-    rw [hem, pushColdDeopt_cb, markTargetHere_cb, eB]
+  have wq : Walk (fixedIds ir (drvInp plan)) s (guardsPart ir plan i s sl g0 g1) := inferInstance
+  have tq : Tidy (armed s) (guardsPart ir plan i s sl g0 g1) := by
+    unfold guardsPart firstPart firstOut secondOut
+    cases g1 <;> dsimp only <;> cases hx : ((hintAt ir plan sl.startPc.toNat).first.xmm == 0) <;>
+      simp only [Bool.false_eq_true, ↓reduceIte] <;> (try split) <;> infer_instance
+  have eG : guardOut ir plan i s sl g0 g1 = ((emitCoveredEdge ir (hotPlan (drvInp plan)) (emitX64SliceBody ir (hotPlan (drvInp plan))
+      ((guardsPart ir plan i s sl g0 g1).markTargetHere id) sl.startPc.toNat (guardStop ir plan i g1 sl) ((drvInp plan).block i).blockMaxCu.toNat
+      sl.cuConsumedBefore.toNat (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 false (drvXmm ir (drvInp plan)))
+      sl.endPc.toNat (slRoute ir plan i sl)).markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt (replayOf ir plan i s sl g0 g1) := by
+    unfold guardOut edgePart bodyPart; rw [hSb]; rfl
+  generalize guardsPart ir plan i s sl g0 g1 = q at *
+  generalize replayOf ir plan i s sl g0 g1 = d at eG
+  have gE : Grew q.cb (guardOut ir plan i s sl g0 g1).cb := by
+    rw [eG, pushColdDeopt_cb, markTargetHere_cb]
     have : Grew q.cb (q.markTargetHere id).cb := by rw [markTargetHere_cb]; exact .refl _
-    haveI := this
     exact this.trans (inferInstance : Walk 0 (q.markTargetHere id) (emitCoveredEdge ir (hotPlan (drvInp plan)) (emitX64SliceBody ir
       (hotPlan (drvInp plan)) (q.markTargetHere id) _ _ _ _ _ _ _ _) _ _)).cb
-  have zE : q.targetOffs.size ≤ (emitSl ir plan i s sl).targetOffs.size := by
-    have t : Tidy q ((edgeOut ir plan i s sl g0 g1 w0 w1).markTargetHere s.allocTarget.1.allocTarget.2) := by rw [eB]; infer_instance
+  have zE : q.targetOffs.size ≤ (guardOut ir plan i s sl g0 g1).targetOffs.size := by
+    rw [eG]
+    generalize hx : (emitCoveredEdge ir (hotPlan (drvInp plan)) _ _ _).markTargetHere _ = x
+    have t : Tidy q x := by rw [← hx]; infer_instance
     refine Nat.le_trans t.size ?_
-    rw [hem]
-    rcases (edgeOut ir plan i s sl g0 g1 w0 w1).markTargetHere s.allocTarget.1.allocTarget.2 with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+    rcases x with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     exact Nat.le_refl _
   have zq := tq.size
   simp only [alloc_size] at zq
@@ -464,8 +496,78 @@ theorem body_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i 
     (by rw [List.mem_singleton, rj]; have := hid.2; omega) List.not_mem_nil (by
       haveI : ∀ t, Binds [s.allocTarget.1.allocTarget.2.toNat] (q.markTargetHere id) t s.allocTarget.1.allocTarget.2 :=
         fun _ => ⟨fun _ _ => .inl (List.mem_singleton_self _)⟩
-      rw [hem, eB]; infer_instance) gE free (leaves_behind hr ht hpc) A.tidy A.walk).2.1
+      rw [eG]; infer_instance) gE free (leaves_behind hr ht hpc) A.tidy A.walk).2.1
 
+/-- **A block entered behind its checks**, given the blocks behind it. -/
+theorem held_step (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i) {i : Nat}
+    (hh : HeldMoves arch a ir plan fast H (i + 1)) : HeldMoves arch a ir plan fast H i := by
+  intro vm0 vmE HL st m id hi hid hne hkind hlight G hpc hcold hfund hin hW
+  have hF := X.cov.fits
+  have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
+  obtain ⟨eS, eE, eC⟩ := X.start_eq hi
+  obtain ⟨c0, -, j, -, hoj⟩ := X.cost_pos hi
+  rw [eC] at c0
+  have hn := X.block_end hi
+  rcases (X.cov.blocks i hi).body with ⟨hp, -⟩ | ⟨-, hl⟩
+  · rw [hne] at hp; cases hp
+  generalize hL : ((drvInp plan).block i).slices.toList = l at hl
+  generalize hP : ((drvInp plan).block i).startPc.toNat = p at hl
+  generalize hC : 0 = cu at hl
+  cases hl with
+  | nil => have := (X.bounds hi).lt; rw [eS, eE, hP] at this; exact absurd this (Nat.lt_irrefl _)
+  | cons sl l hs hlt hE hstr hr =>
+    have hsl : sl.startPc = ((drvInp plan).block i).startPc := UInt32.toNat_inj.mp hP.symm
+    have hk : slKind ir plan i sl = kindAt ir (drvInp plan) i := by unfold slKind; rw [hsl, beq_self_eq_true, ite_eq_left rfl]
+    have hb : slBody ir plan i sl = some id := by unfold slBody; rw [hsl, beq_self_eq_true, ite_eq_left rfl]; exact hid
+    have h0 : ((drvInp plan).block i).slices[0]! = sl := by
+      have : ((drvInp plan).block i).slices.toList[0]? = some sl := by rw [hL]; rfl
+      rw [Array.getElem?_toList] at this
+      rw [Array.getElem!_eq_getD, Array.getD_eq_getD_getElem?, this]; rfl
+    rw [h0] at hlight
+    cases hs with
+    | plain hk' => exact absurd (hk.symm.trans hk') hkind
+    | lone g h => rw [h.body] at hb; cases hb
+    | guarded g0 g1 h hq =>
+      have hsh : slRoute ir plan i sl ≠ none ∨ slBody ir plan i sl ≠ none := .inr (by rw [hb]; simp)
+      obtain ⟨-, est⟩ := stop_shared (g1 := g1) hsh
+      have hgs' : guardsOf (kindAt ir (drvInp plan) i) = guardPair g0 g1 := by
+        rw [← hk, h.kind]; cases g1 <;> rfl
+      rw [hgs'] at hW hlight
+      -- the emission of the block
+      have wD : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (blockDebit ir plan i (oocId ir (drvInp plan) j)) := inferInstance
+      have hall : SlicesOk ir plan i fast (SlotQ ir plan fast)
+          ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0 := by
+        rw [hL, hP, hC]; exact .cons sl l (.guarded g0 g1 h hq) hlt hE hstr hr
+      obtain ⟨-, ht⟩ := block_chain hn (fun _ => slotQ_emitted rfl rfl)
+        (fun _ _ h => SlotOk.meta h.1) hoj (X.cov.blocks i hi).loop hne c0 hall
+      have eS : emitSl ir plan i (blockDebit ir plan i (oocId ir (drvInp plan) j)) sl =
+          guardOut ir plan i (blockDebit ir plan i (oocId ir (drvInp plan) j)) sl g0 g1 := by
+        rw [emitSl_guarded h, est, go_done ir _ _ _ _ _ _ (Nat.le_refl _)]
+      rw [hL, List.foldl_cons, eS] at ht
+      have hrest := slices_chain hn (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hr
+        (guardOut ir plan i (blockDebit ir plan i (oocId ir (drvInp plan) j)) sl g0 g1)
+      have LB := body_lands hF X.starts hi' hid hsl hrest (by rw [hP]; exact hlt) ht
+      rw [LB, show ((drvInp plan).block i).blockMaxCu.toNat = ((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat by omega] at hin
+      have hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat := by rw [hP]; exact .refl _
+      rw [← est] at hrest hE
+      rcases guarded_tail X hbroke hi hh h hE wD hrest ht hd G (hpc.trans hP) hcold (by omega) hin
+        (fun g hg => ⟨hW g hg, fun hq => by rw [spill_shared h hsh g hg, hlight g hg] at hq; cases hq⟩)
+        (by rw [h.bare (by rw [hb]; simp)]; exact fun _ hc => absurd hc List.not_mem_nil) with ⟨c, st', k, m', t1, t2, G', C', hK'⟩ | hm
+      · refine item_moves X hi (.guarded _ sl g0 g1 h) wD hE hrest ht hd t1 t2 G' ?_ hK'
+        unfold guardOut; unfold offAt at C' ⊢; rw [pushColdDeopt_cb, markTargetHere_cb]; exact C'
+      · exact hm
+
+/-- **Every block a window check is handed to.** -/
+theorem held_all (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i) :
+    ∀ i, HeldMoves arch a ir plan fast H i := by
+  have key : ∀ d i, plan.blocks.size ≤ i + d → HeldMoves arch a ir plan fast H i := by
+    intro d
+    induction d with
+    | zero => intro i hd vm0 vmE HL st m id hi; omega
+    | succ d ih => intro i hd; exact held_step X hbroke (ih (i + 1) (by omega))
+  exact fun i => key plan.blocks.size i (by omega)
+
+#trjitt_verify_axioms held_all
 #trjitt_verify_axioms edge_moves
 #trjitt_verify_axioms guarded_tail
 #trjitt_verify_axioms body_lands

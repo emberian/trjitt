@@ -141,35 +141,38 @@ theorem stub_old {t : EmitState} {id : UInt32} (h : t.sharedStubs = ({} : Std.Ha
   unfold EmitState.stubFor
   rw [h, Std.HashMap.getElem?_insert_self]
 
-/-- A guarded slice, with its stub singled out. -/
-theorem slice_eq {i : Nat} (h : guardB ir plan false i (sl0 i) [g i] = true) (hk : slKind ir plan i (sl0 i) = .guarded1 (g i))
-    (hn : (sl0 i).endPc.toNat ≤ ir.numSlots) (h0 : (g i).winSlot = 0) (h1 : (g i).writable = false) (hs : spills ir (sl0 i) (g i) = false) :
+/-- What block `i` asks of the vector registers, and what the check says of its first slice. -/
+def sliceFacts (i : Nat) : Bool :=
+  guardB ir plan (certTable ir plan) false i (sl0 i) (g i) none && (decide ((sl0 i).endPc.toNat ≤ ir.numSlots) &&
+    (!spills ir (sl0 i) (g i) && ((hintAt ir plan (sl0 i).startPc.toNat).first.xmm == 0 &&
+      ((hintAt ir plan (sl0 i).startPc.toNat).save0 == 0 && (hintAt ir plan (sl0 i).startPc.toNat).save1 == 0))))
+
+/-- A guarded slice that shares its check, with its stub singled out. -/
+theorem slice_eq {i : Nat} (h : sliceFacts i = true) (hk : slKind ir plan i (sl0 i) = .guarded1 (g i)) (h0 : (g i).winSlot = 0)
+    (h1 : (g i).writable = false) (hsh : slRoute ir plan i (sl0 i) ≠ none ∨ slBody ir plan i (sl0 i) ≠ none) :
     ∃ w1, ∀ D, emitSl ir plan i D (sl0 i) = sliceWith i w1 (slBody ir plan i (sl0 i)) (slRoute ir plan i (sl0 i)) D
       ((asking D).stubFor (.external (g i).winSlot (g i).writable (g i).span)) := by
-  have G := guardB_sound wf.operands hn (.inl ⟨g i, hk, rfl⟩) h
-  obtain ⟨g0, g1, w0, w1, hgs, -, -, hsp, hem⟩ := guard_parts G
-  obtain ⟨sp0, sp1⟩ := G.span (g i) (List.mem_singleton_self _)
-  have hsp := (hsp _ (List.mem_singleton_self _)).trans hs
-  generalize hgi : g i = gi at *
-  cases g1 with
-  | some x => simp at hgs
-  | none =>
-    simp only [Option.toList_none, List.cons.injEq, and_true] at hgs
-    subst hgs
-    have e0 : w0 = false := by unfold spillOf at hsp; rw [h0] at hsp; exact hsp
-    subst e0
-    refine ⟨w1, fun D => ?_⟩
-    rw [hem D]
-    unfold edgeOut bodyOut replayOf
-    rw [probesOut_eq sp0 sp1, firstProbe_parts _ _ _ _ sp0 sp1, hsp]
-    unfold secondOut fpEnd fpMark fpStub sliceWith asking
-    rw [hgi, h1]
-    simp only [Bool.false_eq_true, ↓reduceIte, h1]
+  simp only [sliceFacts, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', beq_iff_eq] at h
+  obtain ⟨h, hn, hs, x1, x2, x3⟩ := h
+  have G := guardB_sound wf.operands hn hk h
+  obtain ⟨-, est⟩ := stop_shared (g1 := none) hsh
+  obtain ⟨sp0, sp1⟩ := G.span (g i) List.mem_cons_self
+  have hsp := (spill_shared G hsh (g i) List.mem_cons_self).trans hs
+  have e0 : (spillsOf ir plan i (sl0 i) (g i) none).1 = false := by unfold spillOf at hsp; rw [h0] at hsp; exact hsp
+  refine ⟨(spillsOf ir plan i (sl0 i) (g i) none).2, fun D => ?_⟩
+  have FP : firstPart ir plan i D (sl0 i) (g i) none = (fpEnd (armed D) (g i) false, some (fpMiss (armed D), fpAfter (armed D), (fpStub (armed D) (g i)).2)) := by
+    unfold firstPart firstOut
+    rw [x1, hsp, beq_self_eq_true, ite_eq_left rfl, firstProbe_parts _ _ _ _ sp0 sp1]
+  rw [emitSl_guarded G, est, go_done ir _ _ _ _ _ _ (Nat.le_refl _)]
+  unfold guardOut edgePart bodyPart guardsPart replayOf secondOut saveWindows
+  rw [FP, est, e0, x2, x3]
+  unfold fpEnd fpMark fpStub sliceWith asking
+  simp only [Bool.false_eq_true, ↓reduceIte, h1, beq_self_eq_true, UInt32.ofNat_toNat, Bool.and_self]
 
-theorem parts0 : guardB ir plan false 0 (sl0 0) [g 0] = true ∧ (sl0 0).endPc.toNat ≤ ir.numSlots ∧ g 0 = guard ∧
-    spills ir (sl0 0) (g 0) = false ∧ (sl0 0).startPc = (inp.block 0).startPc ∧ (sl1 0).startPc ≠ (inp.block 0).startPc := by decide +kernel
-theorem parts1 : guardB ir plan false 1 (sl0 1) [g 1] = true ∧ (sl0 1).endPc.toNat ≤ ir.numSlots ∧ g 1 = guard ∧
-    spills ir (sl0 1) (g 1) = false ∧ (sl0 1).startPc = (inp.block 1).startPc ∧ (sl1 1).startPc ≠ (inp.block 1).startPc := by decide +kernel
+theorem parts0 : sliceFacts 0 = true ∧ g 0 = guard ∧
+    (sl0 0).startPc = (inp.block 0).startPc ∧ (sl1 0).startPc ≠ (inp.block 0).startPc := by decide +kernel
+theorem parts1 : sliceFacts 1 = true ∧ g 1 = guard ∧
+    (sl0 1).startPc = (inp.block 1).startPc ∧ (sl1 1).startPc ≠ (inp.block 1).startPc := by decide +kernel
 theorem kind0 : slKind ir plan 0 (sl0 0) = .guarded1 (g 0) := by kernel_rfl
 theorem kind1 : slKind ir plan 1 (sl0 1) = .guarded1 (g 1) := by kernel_rfl
 theorem rest0 : (sl1 0).kind = .plain := by kernel_rfl
@@ -183,7 +186,7 @@ def blockFacts (i : Nat) : Bool :=
   decide ((inp.block i).endPc.toNat ≤ ir.numSlots) && (oocTgtAt ir inp i == some (ooc i) &&
     ((LoopSuperblock.select? ir (inp.block i) (kindAt ir inp i) (if childOocAt ir inp i == 0xffffffff then none else childAt inp i)).isNone &&
     (!(inp.block i).slices.isEmpty && (decide (0 < (inp.block i).blockMaxCu.toNat) &&
-    slicesB ir plan false i (inp.block i).slices.toList (inp.block i).startPc.toNat 0))))
+    slicesB ir plan (certTable ir plan) false i (inp.block i).slices.toList (inp.block i).startPc.toNat 0))))
 
 theorem facts : blockFacts 0 = true ∧ blockFacts 1 = true := by decide +kernel
 
@@ -197,7 +200,7 @@ theorem block_eq {i : Nat} (h : blockFacts i = true) : (hot ir inp (i + 1)).1 =
   obtain ⟨h1, h2, h3, h4, h5, h6⟩ := h
   have h3' : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
       (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none := by simpa using h3
-  exact (block_chain h1 (fun _ => slotFrag_emitted (fast := false) (F := ir.cfg.stackFrameSize) rfl) (fun _ _ h => SlotOk.meta h) h2 h3' h4 h5
+  exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h2 h3' h4 h5
     (slicesB_sound wf.operands h1 _ _ _ h6)).2
 
 /-- A plain slice binds no label and goes nowhere of its own. -/
@@ -218,13 +221,11 @@ theorem keeps : ∀ (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32), (X3 w1 w
 
 /-- **The hot code of the program**, with the stub looked up. -/
 theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
-  obtain ⟨p1, p2, p3, p4, p5, p6⟩ := parts0
-  obtain ⟨q1, q2, q3, q4, q5, q6⟩ := parts1
+  obtain ⟨p1, p3, p5, p6⟩ := parts0
+  obtain ⟨q1, q3, q5, q6⟩ := parts1
   obtain ⟨f0, f1⟩ := facts
   obtain ⟨c2, o2, d2⟩ := facts2
   obtain ⟨r0, r1, -⟩ := shares
-  obtain ⟨w1, e0⟩ := slice_eq p1 kind0 p2 (by rw [p3]; rfl) (by rw [p3]; rfl) p4
-  obtain ⟨w2, e1⟩ := slice_eq q1 kind1 q2 (by rw [q3]; rfl) (by rw [q3]; rfl) q4
   have key0 : SharedStub.external (g 0).winSlot (g 0).writable (g 0).span = key := by rw [p3]; rfl
   have key1 : SharedStub.external (g 1).winSlot (g 1).writable (g 1).span = key := by rw [q3]; rfl
   have b0 : slBody ir plan 0 (sl0 0) = none ∧ slRoute ir plan 0 (sl0 0) = routeAt ir inp 0 (hot ir inp 0).1 := by
@@ -232,6 +233,8 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   have b1 : slBody ir plan 1 (sl0 1) = (routeAt ir inp 0 (hot ir inp 0).1).map Prod.fst ∧ slRoute ir plan 1 (sl0 1) = none := by
     unfold slBody slRoute; rw [q5, beq_self_eq_true, ite_eq_left rfl, ite_eq_left rfl]
     exact ⟨rfl, by unfold routeAt; rw [r1]; rfl⟩
+  obtain ⟨w1, e0⟩ := slice_eq p1 kind0 (by rw [p3]; rfl) (by rw [p3]; rfl) (.inl (by rw [b0.2]; unfold routeAt; rw [r0]; simp))
+  obtain ⟨w2, e1⟩ := slice_eq q1 kind1 (by rw [q3]; rfl) (by rw [q3]; rfl) (.inr (by rw [b1.1]; unfold routeAt; rw [r0]; simp))
   have h1 : (hot ir inp 1).1 = X1 w1 table := by
     rw [block_eq f0, list0]
     simp only [List.foldl_cons, List.foldl_nil]

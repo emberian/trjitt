@@ -132,7 +132,8 @@ theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.
     (hu : ∀ q, d.startPc.toNat ≤ q → q < d.endPc.toNat → unitSlot (ir.getSlot q) = true) {t : PackedIrState} {s : State}
     (hpc : t.vm.pc = d.startPc.toNat) (hcold : t.coldMidBlock = false) (hv : (∀ q, readsWin (ir.getSlot q) = false) ∨ PackedIrStateValid t)
     (hfund : ((d.blockMaxCu.toNat - d.cuConsumedBefore.toNat : Nat) : Int) ≤ t.vm.cu.toInt)
-    (hF : (hintOf ir plan d).repair ≠ [] → ∀ n t1, GPath ir sys n t t1 → t1.vm.pc = d.endPc.toNat → FramePos F t1)
+    (hF : (hintOf ir plan d).repair ≠ [] → ∀ t1, GPath ir sys (blockCuSum ir d.startPc.toNat d.endPc.toNat) t t1 → t1.vm.pc = d.endPc.toNat →
+      FramePos F t1)
     (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) t (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat) s) :
     X64Arch.OReach arch H s (SliceEnd arch a ir plan sys vmE ret thunk d t) := by
   have hov := fun toks (hr : RunOver ir (stopOf ir d) d.startPc.toNat toks) =>
@@ -141,7 +142,10 @@ theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.
     have o := hov toks h1
     rw [h2] at o
     obtain ⟨t1, g1, g2, -, g4, -⟩ := o
-    have P := hF hf _ t1 g1 (by rw [g4, he])
+    have e1 := run_sum h1 (by rw [he]; exact hu)
+    rw [he] at e1
+    rw [e1] at g1
+    have P := hF hf t1 g1 (by rw [g4, he])
     exact ⟨by rw [g2]; exact P.writable, by rw [g2]; exact P.lo, by rw [g2]; exact P.hi⟩) hL
   have o := hov toks hrun
   have hlen := run_sum hrun (by rw [he]; exact hu)
@@ -176,7 +180,8 @@ theorem external_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : p
     {t : PackedIrState} {s : State}
     (hpc : t.vm.pc = d.startPc.toNat) (hcold : t.coldMidBlock = false) (hv : (∀ q, readsWin (ir.getSlot q) = false) ∨ PackedIrStateValid t)
     (hfund : ((d.blockMaxCu.toNat - d.cuConsumedBefore.toNat : Nat) : Int) ≤ t.vm.cu.toInt)
-    (hF : (hintOf ir plan d).repair ≠ [] → ∀ n t1, GPath ir sys n t t1 → t1.vm.pc = d.endPc.toNat → FramePos F t1)
+    (hF : (hintOf ir plan d).repair ≠ [] → ∀ t1, GPath ir sys (blockCuSum ir d.startPc.toNat d.endPc.toNat) t t1 → t1.vm.pc = d.endPc.toNat →
+      FramePos F t1)
     (hva : s.cpu.gpr.get (winHostReg g.winSlot) = (t.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toBitVec)
     (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan miss.toNat) t (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat) s) :
     X64Arch.OReach arch H s (fun s' =>

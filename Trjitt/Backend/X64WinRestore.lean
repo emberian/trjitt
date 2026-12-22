@@ -80,8 +80,8 @@ theorem sim_restoreWindow {g : WindowGuardPlan} {u : X64Xmm.Use} {spill : Bool}
       x64RemapOff cb offs offs[miss.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hnw : (st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toNat + g.span.toNat ≤ 2 ^ 64)
     (hptr : (u.nullable = true → xmmLo ms.1 ⟨u.xmm.toNat, hx⟩ ≠ 0) →
+      (st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toNat + g.span.toNat ≤ 2 ^ 64 ∧
       WinPtr HL st.vm.mem (st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toNat g.span.toNat
         g.writable (xmmLo ms.1 ⟨u.xmm.toNat, hx⟩ + u.delta.toBitVec.signExtend 64)) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
@@ -196,7 +196,7 @@ theorem sim_restoreWindow {g : WindowGuardPlan} {u : X64Xmm.Use} {spill : Bool}
   rcases hres with ⟨hnz, A2⟩ | ⟨hn, hz, A2⟩
   rotate_left
   · exact ⟨_, m2, s1.trans s2, I2, B2, hkeep2, fun y _ => hxm2 y, M2.trans M1, Or.inr ⟨hn, hz, A2⟩⟩
-  have hW := hptr hnz
+  obtain ⟨hnw, hW⟩ := hptr hnz
   -- the distance
   have move : ∃ (k : Nat) (m3 : X64Arch.MachineState), StepN a.machine k m2 m3 ∧
       MemInv ver cfg a.profile.feat env HL L top st m3.1 ∧ X64Boundary m3.1 st n ∧

@@ -327,12 +327,129 @@ theorem guardOpB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {gs : List Wi
     exact .storeImm g hg w off delta imm h3 h4 (h5 rfl)
   | _ => cases h
 
-/-- What the walk over a guarded slice `[s, e)` checks at one slot: the operation, that only the last one writes a window's base,
-    and that the emitter's scan saw its scratch registers. -/
-def guardSlotB (ir : PackedIrProg) (fast : Bool) (xmm : X64Xmm.Plan) (gs : List WindowGuardPlan) (s e pc : Nat) (op : IrOpView) : Bool :=
-  guardOpB fast ir.cfg.stackFrameSize xmm gs pc op &&
+/-! ## Certificates -/
+
+/-- `Passes`. -/
+def passesB (xmm : X64Xmm.Plan) (pc : Nat) (op : IrOpView) (cs cs' : List Cert) : Bool :=
+  cs'.all fun c => (cs.contains c && (c.keptBy op && (madeAt xmm pc op).all fun d => c.reg != d.reg)) || madeAt xmm pc op == some c
+
+theorem passesB_sound {xmm : X64Xmm.Plan} {pc : Nat} {op : IrOpView} {cs cs' : List Cert} (h : passesB xmm pc op cs cs' = true) :
+    Passes xmm pc op cs cs' := fun c hc => by
+  have := List.all_eq_true.mp h c hc
+  simp only [Bool.or_eq_true, Bool.and_eq_true, List.contains_iff_mem, beq_iff_eq, Option.all_eq_true, bne_iff_ne, ne_eq] at this
+  exact this.imp (fun ⟨h1, h2, h3⟩ => ⟨h1, h2, h3⟩) id
+
+/-- A slot that falls through as it branches. -/
+def branchyB : IrOpView → Bool
+  | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fusedCmpBranch .. => true
+  | _ => false
+
+theorem branchyB_sound {ver : Version} {n pc : Nat} {op : IrOpView} (hw : op.operandOk ver n pc = true) (h : branchyB op = true) : Branchy op := by
+  have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
+  cases op with
+  | jcc64Imm c d off imm => simp only [IrOpView.operandOk, Bool.and_eq_true] at hw; exact .jcc (.imm64 c d off imm (lt11 hw.1))
+  | jcc32Imm c d off imm => simp only [IrOpView.operandOk, Bool.and_eq_true] at hw; exact .jcc (.imm32 c d off imm (lt11 hw.1))
+  | jcc64Reg c d src off => simp only [IrOpView.operandOk, Bool.and_eq_true] at hw; exact .jcc (.reg64 c d src off (lt11 hw.1.1) (lt11 hw.1.2))
+  | jcc32Reg c d src off => simp only [IrOpView.operandOk, Bool.and_eq_true] at hw; exact .jcc (.reg32 c d src off (lt11 hw.1.1) (lt11 hw.1.2))
+  | fusedCmpBranch w32 isImm op cond d src off a c =>
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg hw.1.1.1.1
+    exact .fused w32 isImm op cond f src off a c
+  | _ => cases h
+
+/-- `SlotCert`, over the table `K`. -/
+def slotCertB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (K : Array (List Cert)) (pc : Nat) (op : IrOpView) : Bool :=
+  (K.getD (pc + op.slotStride) []).isEmpty ||
+    ((guardOpB fast F xmm [] pc op || branchyB op) && passesB xmm pc op (K.getD pc []) (K.getD (pc + op.slotStride) []))
+
+/-- `MirrorOp`. -/
+def mirrorB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (cs : List Cert) (pc : Nat) : IrOpView → Bool
+  | .fastFrameStoreReg .b8 r off => fast && (frameFits F .b8 off && (wregOk r && (decide (7 ≤ (X64Xmm.hint xmm pc).frame.toNat) &&
+      decide ((X64Xmm.hint xmm pc).frame.toNat < 16))))
+  | .fastFrameLoad .b8 d off => fast && (frameFits F .b8 off && (wregOk d && ((X64Xmm.hint xmm pc).frame != 0 &&
+      cs.contains (.slot (X64Xmm.hint xmm pc).frame off))))
+  | _ => false
+
+theorem mirrorB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {cs : List Cert} {pc : Nat} {op : IrOpView}
+    (h : mirrorB fast F xmm cs pc op = true) : MirrorOp fast F xmm cs pc op := by
+  unfold mirrorB at h
+  split at h
+  · simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨h1, h2, h3, h4⟩ := h
+    obtain ⟨f, rfl⟩ := fin_reg h3
+    exact .store f _ h1 h2 h4
+  · simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, List.contains_iff_mem] at h
+    obtain ⟨h1, h2, h3, h4, h5⟩ := h
+    obtain ⟨f, rfl⟩ := fin_reg h3
+    exact .load f _ h1 h2 h4 h5
+  · cases h
+
+/-- An ordinary slot of a covered block, or a frame access with a vector register (`Simple`). -/
+def simpleB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (K : Array (List Cert)) (pc : Nat) (op : IrOpView) : Bool :=
+  (slotB fast F xmm pc op && slotCertB fast F xmm K pc op) ||
+    (mirrorB fast F xmm (K.getD pc []) pc op && passesB xmm pc op (K.getD pc []) (K.getD (pc + 1) []))
+
+theorem slotQ_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {q : Nat} (wf : OperandWf ir) (hq : q < ir.numSlots)
+    (h : (slotB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) q (ir.getSlot q) &&
+      slotCertB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certTable ir plan) q (ir.getSlot q)) = true) :
+    SlotQ ir plan fast q (ir.getSlot q) := by
+  rw [Bool.and_eq_true] at h
+  refine ⟨slotB_sound (wf q hq) h.1, ?_⟩
+  have h2 := h.2
+  unfold slotCertB at h2
+  simp only [Bool.or_eq_true, List.isEmpty_iff, Bool.and_eq_true] at h2
+  exact h2.imp id fun ⟨h3, h4⟩ => ⟨h3.imp (guardOpB_sound (wf q hq)) (branchyB_sound (wf q hq)), passesB_sound h4⟩
+
+theorem simpleB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {q : Nat} (wf : OperandWf ir) (hq : q < ir.numSlots)
+    (h : simpleB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certTable ir plan) q (ir.getSlot q) = true) :
+    Simple ir plan fast (SlotQ ir plan fast) q := by
+  rcases Bool.or_eq_true _ _ |>.mp h with h | h
+  · exact .inl (slotQ_sound wf hq h)
+  · rw [Bool.and_eq_true] at h
+    exact .inr ⟨mirrorB_sound h.1, passesB_sound h.2⟩
+
+/-! ## Guarded slices -/
+
+/-- `Serves`. -/
+def servesB (cs : List Cert) (u : X64Xmm.Use) (g : WindowGuardPlan) : Bool :=
+  u.nullable && cs.any fun c => match c with
+    | .win x base mo span wr => x == u.xmm && (base == g.baseReg && ((!g.writable || wr) && (decide (mo.toInt ≤ g.minOff.toInt) &&
+        (decide (u.delta.toInt = g.minOff.toInt - mo.toInt) && decide ((g.minOff.toInt - mo.toInt).toNat + g.span.toNat ≤ span.toNat)))))
+    | .slot .. => false
+
+theorem servesB_sound {cs : List Cert} {u : X64Xmm.Use} {g : WindowGuardPlan} (h : servesB cs u g = true) : Serves cs u g := by
+  unfold servesB at h
+  rw [Bool.and_eq_true, List.any_eq_true] at h
+  obtain ⟨h1, c, hc, h2⟩ := h
+  cases c with
+  | slot => cases h2
+  | win x base mo span wr =>
+    simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h2
+    obtain ⟨rfl, rfl, h3, h4, h5, h6⟩ := h2
+    exact ⟨h1, mo, span, wr, hc, fun hw => h3.resolve_left (by rw [hw]; decide), (g.minOff.toInt - mo.toInt).toNat, by omega, by omega, h6⟩
+
+/-- A copy of a pointer goes to a register of its own, and one of the guards has the window. -/
+def saveB (x : UInt8) (ws : UInt8) (gs : List WindowGuardPlan) : Bool :=
+  x == 0 || (decide (7 ≤ x.toNat) && (decide (x.toNat < 16) && gs.any fun g => g.winSlot == ws))
+
+theorem saveB_sound {x ws : UInt8} {gs : List WindowGuardPlan} (h : saveB x ws gs = true) :
+    x = 0 ∨ (7 ≤ x.toNat ∧ x.toNat < 16) ∧ ∃ g ∈ gs, g.winSlot = ws := by
+  unfold saveB at h
+  simp only [Bool.or_eq_true, beq_iff_eq, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at h
+  exact h.imp id fun ⟨h1, h2, h3⟩ => ⟨⟨h1, h2⟩, h3⟩
+
+/-- `innerCerts`, over the table `K`. -/
+def innerB (K : Array (List Cert)) (h : X64Xmm.Hint) (s : Nat) (gs : List WindowGuardPlan) (q : Nat) : List Cert :=
+  if q = s then behindGuards h gs (K.getD q []) else K.getD q []
+
+/-- What the walk over a guarded slice `[s, stop)` checks at one slot: the operation, that only the last one writes a window's base,
+    that the emitter's scan saw its scratch registers, and what it does to the certificates. -/
+def guardSlotB (ir : PackedIrProg) (fast : Bool) (xmm : X64Xmm.Plan) (K : Array (List Cert)) (h : X64Xmm.Hint) (gs : List WindowGuardPlan)
+    (s e pc : Nat) (op : IrOpView) : Bool :=
+  (guardOpB fast ir.cfg.stackFrameSize xmm gs pc op || mirrorB fast ir.cfg.stackFrameSize xmm (innerB K h s gs pc) pc op) &&
     ((decide (e ≤ pc + op.slotStride) || gs.all fun g => op.defRegMask &&& IrOpView.regBit g.baseReg == 0) &&
-    ((!(opClobbersWinRegs op).1 || (sliceClobbersWinRegs ir s e).1) && (!(opClobbersWinRegs op).2 || (sliceClobbersWinRegs ir s e).2)))
+    (((!(opClobbersWinRegs op).1 || (sliceClobbersWinRegs ir s e).1) && (!(opClobbersWinRegs op).2 || (sliceClobbersWinRegs ir s e).2)) &&
+      passesB xmm pc op (innerB K h s gs pc) (innerB K h s gs (pc + op.slotStride))))
 
 /-- Block `i` takes window checks from the block in front of it. -/
 def takesB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool := i != 0 && routedAt ir (drvInp plan) (i - 1)
@@ -359,8 +476,8 @@ theorem route_none {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {sl : MachSli
   unfold slRoute opensB routeAt
   cases sl.startPc == ((drvInp plan).block i).startPc <;> cases routedAt ir (drvInp plan) i <;> simp
 
-/-- Guard `f` serves an access guard `g` asks for, from the same address. -/
-def servesB (f g : WindowGuardPlan) : Bool :=
+/-- Guard `f` covers what guard `g` asks for, from the same address. -/
+def coversB (f g : WindowGuardPlan) : Bool :=
   f.winSlot == g.winSlot && (f.baseReg == g.baseReg && (f.minOff == g.minOff && (f.writable == g.writable &&
     decide (g.span.toNat ≤ f.span.toNat))))
 
@@ -375,7 +492,7 @@ def edgeB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (sl : MachSlice) (gs :
     (sl.cuConsumedBefore.toNat + costTo ir e (e - s + 1) s + 1 == b.blockMaxCu.toNat &&
     (walkAll ir (fun _ op => gs.all fun g => op.defRegMask &&& IrOpView.regBit g.baseReg == 0) e (e - s + 1) s &&
     (c.startPc.toNat == b.endPc.toNat && (!c.slices.isEmpty && (!(guardsOf k).isEmpty &&
-    (guardsOf k).all fun g => gs.any (fun f => servesB f g) && !spills ir c.slices[0]! g))))))
+    (guardsOf k).all fun g => gs.any (fun f => coversB f g) && !spills ir c.slices[0]! g))))))
 
 theorem edgeB_sound {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {sl : MachSlice} {gs : List WindowGuardPlan} (wf : OperandWf ir)
     (hn : sl.endPc.toNat < ir.numSlots) (h : edgeB ir plan i sl gs = true) : EdgeOk ir plan i sl gs := by
@@ -398,93 +515,131 @@ theorem edgeB_sound {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {sl : MachSl
     simp only [List.all_eq_true, beq_iff_eq] at this
     exact this g hg
   · obtain ⟨f, hf, h⟩ := List.any_eq_true.mp (h8 g hg).1
-    simp only [servesB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    simp only [coversB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
     exact ⟨f, hf, h⟩
 
-/-- A guarded slice of block `i` behind the guards `gs`. -/
-def guardB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) (sl : MachSlice) (gs : List WindowGuardPlan) : Bool :=
-  let s := sl.startPc.toNat
-  let e := sl.endPc.toNat
-  let h := X64Xmm.hint (drvXmm ir (drvInp plan)) s
-  let hands := opensB plan i sl && routedAt ir (drvInp plan) i
-  let shares := hands || (opensB plan i sl && takesB ir plan i)
-  h.first.xmm == 0 && (h.second.xmm == 0 && (h.save0 == 0 && (h.save1 == 0 && (h.repair.isEmpty && ((shares || !loneHead ir s e) &&
-    ((shares || !(s + 1 == e && gs.length == 1 && gs.all fun g => X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g)) &&
-    (gs.all (fun g => (g.winSlot == 0 || g.winSlot == 1) && rregOk g.baseReg && decide (0 < g.span.toNat) && decide (g.span.toNat < 2 ^ 31)) &&
-    (decide (s < e) && (walkTo ir (guardSlotB ir fast (drvXmm ir (drvInp plan)) gs s e) e (e - s + 1) s &&
-    (linearDeoptEnd ir s e == e && (coldTakes ir s e 0 && (rangeAll ir unitSlot (e - s) s &&
-    (!hands || (decide (e < ir.numSlots) && edgeB ir plan i sl gs))))))))))))))
+/-- `headOnly`. -/
+def headB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (sl : MachSlice) : Bool :=
+  !(opensB plan i sl && routedAt ir (drvInp plan) i) && (!(opensB plan i sl && takesB ir plan i) &&
+    ((X64Xmm.hint (drvXmm ir (drvInp plan)) sl.startPc.toNat).repair.isEmpty && loneHead ir sl.startPc.toNat sl.endPc.toNat))
 
-theorem guardB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} {sl : MachSlice} {gs : List WindowGuardPlan}
-    (wf : OperandWf ir) (hn : sl.endPc.toNat ≤ ir.numSlots)
-    (hk : (∃ g, slKind ir plan i sl = .guarded1 g ∧ gs = [g]) ∨ ∃ g h, slKind ir plan i sl = .guarded2 g h ∧ gs = [g, h] ∧
-      g.winSlot ≠ h.winSlot) (h : guardB ir plan fast i sl gs = true) : GuardOk ir plan i fast sl gs := by
-  simp only [guardB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true', List.isEmpty_iff, List.all_eq_true,
-    Bool.or_eq_true] at h
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14⟩ := h
-  have alone : slBody ir plan i sl = none → slRoute ir plan i sl = none →
-      ((opensB plan i sl && routedAt ir (drvInp plan) i) || (opensB plan i sl && takesB ir plan i)) = false := fun a b => by
-    rw [route_none.mp b, body_none.mp a]; rfl
-  obtain ⟨w1, w2⟩ := walkTo_sound _ _ h10
-  have at_ : ∀ q, Strides ir sl.startPc.toNat q → q < sl.endPc.toNat → _ := fun q hq hlt => by
+theorem headB_eq (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (sl : MachSlice) : headB ir plan i sl = headOnly ir plan i sl := by
+  have h1 : (slRoute ir plan i sl).isNone = !(opensB plan i sl && routedAt ir (drvInp plan) i) := by
+    rw [Bool.eq_iff_iff, Option.isNone_iff_eq_none, route_none, Bool.not_eq_true']
+  have h2 : (slBody ir plan i sl).isNone = !(opensB plan i sl && takesB ir plan i) := by
+    rw [Bool.eq_iff_iff, Option.isNone_iff_eq_none, body_none, Bool.not_eq_true']
+  unfold headB headOnly
+  rw [h1, h2, Bool.and_assoc, Bool.and_assoc]
+
+/-- `guardStop`. -/
+def stopB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (g1 : Option WindowGuardPlan) (sl : MachSlice) : Nat :=
+  if g1.isNone && headB ir plan i sl then sl.startPc.toNat + 1 else sl.endPc.toNat
+
+theorem stopB_eq (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (g1 : Option WindowGuardPlan) (sl : MachSlice) :
+    stopB ir plan i g1 sl = guardStop ir plan i g1 sl := by
+  unfold stopB guardStop; rw [headB_eq]
+
+/-- A guarded slice of block `i` behind the guards `g0` and `g1`. -/
+def guardB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast : Bool) (i : Nat) (sl : MachSlice) (g0 : WindowGuardPlan)
+    (g1 : Option WindowGuardPlan) : Bool :=
+  let s := sl.startPc.toNat
+  let h := X64Xmm.hint (drvXmm ir (drvInp plan)) s
+  let e := stopB ir plan i g1 sl
+  let gs := guardPair g0 g1
+  let hands := opensB plan i sl && routedAt ir (drvInp plan) i
+  let takes := opensB plan i sl && takesB ir plan i
+  g1.all (fun g => g0.winSlot != g.winSlot) && ((h.first.xmm == 0 || servesB (K.getD s []) h.first g0) &&
+    (g1.all (fun g => h.second.xmm == 0 || servesB (K.getD s []) h.second g) && (saveB h.save0 0 gs && (saveB h.save1 1 gs &&
+    ((h.save0 == 0 || h.save0 != h.save1) && ((!(g1.isNone && headB ir plan i sl) || (ir.getSlot s).maxCu == 1) &&
+    ((hands || (takes || !(g1.isNone && (h.first.xmm == 0 && (e == s + 1 && X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g0))))) &&
+    (gs.all (fun g => (g.winSlot == 0 || g.winSlot == 1) && rregOk g.baseReg && decide (0 < g.span.toNat) && decide (g.span.toNat < 2 ^ 31)) &&
+    (decide (s < e) && (decide (e ≤ sl.endPc.toNat) &&
+    (walkTo ir (guardSlotB ir fast (drvXmm ir (drvInp plan)) K h gs s e) e (e - s + 1) s &&
+    ((K.getD e []).all (fun c => mended h c && (decide (7 ≤ c.reg.toNat) && decide (c.reg.toNat < 16))) &&
+    (h.repair.all (fun f => fast && (decide (f.xmm.toNat < 16) && frameFits ir.cfg.stackFrameSize .b8 f.off)) &&
+    (linearDeoptEnd ir s e == e && (coldTakes ir s e 0 && (rangeAll ir unitSlot (e - s) s &&
+    ((!hands || (decide (sl.endPc.toNat < ir.numSlots) && edgeB ir plan i sl gs)) &&
+    (!takes || (innerB K h s gs s).isEmpty))))))))))))))))))
+
+theorem guardB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} {sl : MachSlice} {g0 : WindowGuardPlan}
+    {g1 : Option WindowGuardPlan} (wf : OperandWf ir) (hn : sl.endPc.toNat ≤ ir.numSlots)
+    (hk : slKind ir plan i sl = match g1 with
+      | none => .guarded1 g0
+      | some g => .guarded2 g0 g) (h : guardB ir plan (certTable ir plan) fast i sl g0 g1 = true) : GuardOk ir plan i fast sl g0 g1 := by
+  unfold guardB at h
+  dsimp only at h
+  rw [stopB_eq, headB_eq] at h
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true', List.all_eq_true, Bool.or_eq_true, Option.all_eq_true,
+    bne_iff_ne, ne_eq] at h
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19⟩ := h
+  obtain ⟨w1, w2⟩ := walkTo_sound _ _ h12
+  have at_ : ∀ q, Strides ir sl.startPc.toNat q → q < guardStop ir plan i g1 sl → _ := fun q hq hlt => by
     have := w2 q hq hlt
     simp only [guardSlotB, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq, Bool.not_eq_true'] at this
     exact this
   exact
     { edge := fun hr => by
-        rcases h14 with h14 | h14
-        · exact absurd (route_none.mpr h14) hr
-        · exact edgeB_sound wf h14.1 h14.2
-      kind := hk, first := h1, second := h2, save0 := h3, save1 := h4, repair := h5
-      notLone := fun a b => h6.resolve_left (fun hx => by
-        have := alone a b
-        rcases hx with ⟨p, q⟩ | ⟨p, q⟩ <;> rw [p, q] at this <;> simp at this)
-      notOne := fun a b g hg hs => by
+        rcases h18 with h18 | h18
+        · exact absurd (route_none.mpr h18) hr
+        · exact edgeB_sound wf h18.1 h18.2
+      bare := fun hb => by
+        rcases h19 with h19 | h19
+        · exact absurd (body_none.mpr h19) hb
+        · exact List.isEmpty_iff.mp h19
+      kind := by cases g1 <;> exact hk
+      differ := h1, first := h2.imp id servesB_sound
+      second := fun g hg => (h3 g hg).imp id servesB_sound, save0 := saveB_sound h4, save1 := saveB_sound h5, apart := h6
+      head := fun hg hs => h7.resolve_left (by rw [hg]; simp only [Option.isNone_none, Bool.true_and]; rw [hs]; decide)
+      notFit := fun hg hb hr hx hs => by
+        have h8 := (h8.resolve_left (by rw [← Bool.and_eq_true, route_none.mp hr]; decide)).resolve_left
+          (by rw [← Bool.and_eq_true, body_none.mp hb]; decide)
         subst hg
-        replace h7 := h7.resolve_left (fun hx => by
-        have := alone a b
-        rcases hx with ⟨p, q⟩ | ⟨p, q⟩ <;> rw [p, q] at this <;> simp at this)
-        simp only [hs, beq_self_eq_true, List.length_singleton, List.all_cons, List.all_nil, Bool.and_true, Bool.true_and] at h7
-        exact h7
-      slot := fun g hg => (h8 g hg).1.1.1
-      base := fun g hg => by have := (h8 g hg).1.1.2; simpa [rregOk] using this
-      span := fun g hg => ⟨(h8 g hg).1.2, (h8 g hg).2⟩
-      lt := h9, lands := w1
-      ops := fun q hq hlt => guardOpB_sound (wf q (by omega)) (at_ q hq hlt).1
+        simp only [Option.isNone_none, Bool.true_and, hx, beq_self_eq_true, hs] at h8
+        exact h8
+      slot := fun g hg => (h9 g hg).1.1.1
+      base := fun g hg => by have := (h9 g hg).1.1.2; simpa [rregOk] using this
+      span := fun g hg => ⟨(h9 g hg).1.2, (h9 g hg).2⟩
+      lt := h10, le := h11, lands := w1
+      ops := fun q hq hlt => (at_ q hq hlt).1.imp (guardOpB_sound (wf q (by omega))) mirrorB_sound
       bases := fun g hg q hq hlt => ((at_ q hq (by omega)).2.1.resolve_left (by omega)) g hg
-      scan := fun q hq hlt => ⟨fun hc => (at_ q hq hlt).2.2.1.resolve_left (by rw [hc]; decide),
-        fun hc => (at_ q hq hlt).2.2.2.resolve_left (by rw [hc]; decide)⟩
-      linear := h11, takesP := h12
-      unit := fun q h1 h2 => rangeAll_sound _ _ h13 q h1 (by omega) }
+      scan := fun q hq hlt => ⟨fun hc => (at_ q hq hlt).2.2.1.1.resolve_left (by rw [hc]; decide),
+        fun hc => (at_ q hq hlt).2.2.1.2.resolve_left (by rw [hc]; decide)⟩
+      passes := fun q hq hlt => passesB_sound (at_ q hq hlt).2.2.2
+      mend := fun c hc => h13 c hc
+      repair := fun f hf => h14 f hf
+      linear := h15, takesP := h16
+      unit := fun q h1 h2 => rangeAll_sound _ _ h17 q h1 (by omega) }
 
 /-- One slice of a covered block. -/
-def sliceB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) (sl : MachSlice) : Bool :=
+def sliceB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast : Bool) (i : Nat) (sl : MachSlice) : Bool :=
   let s := sl.startPc.toNat
   let e := sl.endPc.toNat
   let h := X64Xmm.hint (drvXmm ir (drvInp plan)) s
-  let P := slotB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan))
+  let P := simpleB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) K
   match slKind ir plan i sl with
   | .plain => walkAll ir P e (e - s + 1) s
   | .guarded1 g => (!(opensB plan i sl && (takesB ir plan i || routedAt ir (drvInp plan) i)) && (h.first.xmm == 0 && (decide (h.save0.toNat < 16) && (h.save1 == 0 &&
       (((h.repair.isEmpty && loneHead ir s e) || s + 1 == e) &&
         (X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g && (loneOpB g (ir.getSlot s) &&
-          walkAll ir P e (e - s + 1) (s + 1)))))))) || guardB ir plan fast i sl [g]
-  | .guarded2 g g' => !(g.winSlot == g'.winSlot) && guardB ir plan fast i sl [g, g']
+          ((K.getD (s + 1) []).all (fun c => !g.writable && (c.keptBy (ir.getSlot s) && ((behindGuards h [g] (K.getD s [])).contains c &&
+            decide (7 ≤ c.reg.toNat)))) && walkAll ir P e (e - s + 1) (s + 1))))))))) ||
+      (guardB ir plan K fast i sl g none && walkAll ir P e (e - stopB ir plan i none sl + 1) (stopB ir plan i none sl))
+  | .guarded2 g g' => guardB ir plan K fast i sl g (some g')
 
 /-- The slices `l` follow one another from slot `pc` with `cu` units used to the end of the block. -/
-def slicesB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) : List MachSlice → Nat → Nat → Bool
+def slicesB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast : Bool) (i : Nat) : List MachSlice → Nat → Nat → Bool
   | [], pc, cu => pc == ((drvInp plan).block i).endPc.toNat && cu == ((drvInp plan).block i).blockMaxCu.toNat
   | sl :: l, pc, cu =>
     let s := sl.startPc.toNat
     let e := sl.endPc.toNat
     pc == s && (cu == sl.cuConsumedBefore.toNat && (decide (s < e) && (decide (e ≤ ((drvInp plan).block i).endPc.toNat) &&
-      (walkTo ir (fun _ _ => true) e (e - s + 1) s && (sliceB ir plan fast i sl &&
-        slicesB ir plan fast i l e (cu + costTo ir e (e - s + 1) s))))))
+      (walkTo ir (fun _ _ => true) e (e - s + 1) s && (sliceB ir plan K fast i sl &&
+        slicesB ir plan K fast i l e (cu + costTo ir e (e - s + 1) s))))))
 
 theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} (wf : OperandWf ir)
     (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots) :
-    ∀ (l : List MachSlice) (pc cu : Nat), slicesB ir plan fast i l pc cu = true →
-      SlicesOk ir plan i fast (SlotOk fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan))) l pc cu
+    ∀ (l : List MachSlice) (pc cu : Nat), slicesB ir plan (certTable ir plan) fast i l pc cu = true →
+      SlicesOk ir plan i fast (SlotQ ir plan fast) l pc cu
   | [], pc, cu, h => by
     simp only [slicesB, Bool.and_eq_true, beq_iff_eq] at h
     rw [h.1, h.2]; exact .nil
@@ -494,9 +649,9 @@ theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : N
     rw [costTo_eq _ _ (Nat.lt_succ_self _)] at h7
     have ih := slicesB_sound wf hn l _ _ h7
     refine .cons sl l ?_ h3 h4 (walkTo_sound _ _ h5).1 ih
-    have slots : ∀ {n q0 : Nat}, walkAll ir (slotB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan))) sl.endPc.toNat n q0 = true →
-        ∀ q, Strides ir q0 q → q < sl.endPc.toNat → SlotOk fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) q (ir.getSlot q) :=
-      fun h q hq hlt => slotB_sound (wf q (by omega)) (walkAll_sound _ _ h q hq hlt)
+    have slots : ∀ {n q0 : Nat}, walkAll ir (simpleB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certTable ir plan)) sl.endPc.toNat n q0 = true →
+        ∀ q, Strides ir q0 q → q < sl.endPc.toNat → Simple ir plan fast (SlotQ ir plan fast) q :=
+      fun h q hq hlt => simpleB_sound wf (by omega) (walkAll_sound _ _ h q hq hlt)
     unfold sliceB at h6
     dsimp only at h6
     cases hk : slKind ir plan i sl with
@@ -505,54 +660,70 @@ theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : N
       rw [hk] at h6
       rcases Bool.or_eq_true _ _ |>.mp h6 with h6 | h6
       · simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true'] at h6
-        obtain ⟨g0, g1, g2, g3, g4, g5, g6, g7⟩ := h6
-        exact .lone g ⟨body_none.mpr (by cases ho : opensB plan i sl <;> simp_all), route_none.mpr (by cases ho : opensB plan i sl <;> simp_all), hk, g1, g2, g3, g4, g5, loneOpB_sound g6⟩ (slots g7)
-      · exact .guarded [g] (guardB_sound wf (by omega) (.inl ⟨g, hk, rfl⟩) h6)
+        obtain ⟨g0, g1, g2, g3, g4, g5, g6, gc, g7⟩ := h6
+        refine .lone g ⟨body_none.mpr (by cases ho : opensB plan i sl <;> simp_all), route_none.mpr (by cases ho : opensB plan i sl <;> simp_all),
+          hk, g1, g2, g3, g4, g5, loneOpB_sound g6, fun c hc => ?_⟩ (slots g7)
+        have := List.all_eq_true.mp gc c hc
+        simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_iff_mem, decide_eq_true_eq] at this
+        exact this
+      · rw [Bool.and_eq_true, stopB_eq] at h6
+        exact .guarded g none (guardB_sound wf (by omega) hk h6.1) (slots h6.2)
     | guarded2 g g' =>
       rw [hk] at h6
-      simp only [Bool.and_eq_true, Bool.not_eq_true', beq_eq_false_iff_ne] at h6
-      exact .guarded [g, g'] (guardB_sound wf (by omega) (.inr ⟨g, g', hk, rfl, h6.1⟩) h6.2)
+      have G := guardB_sound (g1 := some g') wf (by omega) hk h6
+      exact .guarded g (some g') G fun q hq hlt => by
+        have := hq.le
+        have e : guardStop ir plan i (some g') sl = sl.endPc.toNat := rfl
+        omega
 
 /-- A slot the emitter and the planner walk alike; an unchecked frame load needs fixed frames. -/
 def opB (fast : Bool) (op : IrOpView) : Bool :=
   op.slotStride == op.slotSpan && (fast || match op with | .fastFrameLoad .. => false | _ => true)
 
+/-- `EntryCert`: `mask` names the registers the block clears. -/
+def entryB (mask : UInt16) (cs : List Cert) : Bool :=
+  cs.all fun c => match c with
+    | .win x .. => decide (7 ≤ x.toNat) && (decide (x.toNat < 16) && X64ColdRepair.cleared mask [7, 8, 9, 10, 11, 12] (X64XmmProofs.xreg x))
+    | .slot .. => false
+
 /-- One block of a covered program. -/
-def blockB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) : Bool :=
+def blockB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast : Bool) (i : Nat) : Bool :=
   let s := plan.blocks[i]!.startPc.toNat
   let e := plan.blocks[i]!.endPc.toNat
   let c := plan.blocks[i]!.blockMaxCu.toNat
   (LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
     (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i)).isNone &&
   (if ((drvInp plan).block i).slices.isEmpty then
-      walkAll ir (slotB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan))) e (e - s + 1) s
-    else slicesB ir plan fast i ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0) &&
+      walkAll ir (fun q op => slotB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) q op &&
+        slotCertB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) K q op) e (e - s + 1) s
+    else slicesB ir plan K fast i ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0) &&
+  entryB (clearAt ir (drvInp plan) i) (K.getD s []) &&
   walkAll ir (fun _ => opB fast) e (e - s + 1) s &&
   (decide (c ≤ 1) || isPureFixedSlotOocBlock ir s e || (rangeAll ir unitSlot (e - s) s && coldTakes ir s e c))
 
 /-! ## Indirect calls -/
 
 /-- The planner's call target of slot `pc`, and what the slot asks of the text (`MidOk`). -/
-def midSlotB (ir : PackedIrProg) (plan : MachPlan) (tg : Array Nat) (pc : Nat) : Bool :=
+def midSlotB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (tg : Array Nat) (pc : Nat) : Bool :=
   let inp := drvInp plan
   let t := tg[pc]!
   (match ir.getSlot pc with
-    | .callImm _ | .callReg _ => afterB ir (pc + 1)
+    | .callImm _ | .callReg _ => backB ir K (pc + 1)
     | _ => true) &&
   if ir.isLeader pc then
     decide (1 ≤ t) && (decide (t - 1 < inp.headers.size) && (decide (t < X64Stream.midBase) &&
       ((inp.block (t - 1)).startPc.toNat == pc && inp.headers[t - 1]!.startPc.toNat == pc)))
   else if ir.getSlot pc == .empty then t == 0
   else t == X64Stream.midBase + pc && match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
-    | .ok i => wordB ir plan pc i
+    | .ok i => wordB ir plan K pc i
     | .error _ => true
 
 /-- `MidOk`, for a program with indirect calls. -/
-def midB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
+def midB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) : Bool :=
   !plan.hasCallReg || (decide (ir.numSlots < 2 ^ 30) && ((drvInp plan).targets.size == ir.numSlots &&
-    (List.range ir.numSlots).all (midSlotB ir plan (drvInp plan).targets)))
+    (List.range ir.numSlots).all (midSlotB ir plan K (drvInp plan).targets)))
 
-theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan = true) (hcr : plan.hasCallReg = true) : MidOk ir plan := by
+theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan (certTable ir plan) = true) (hcr : plan.hasCallReg = true) : MidOk ir plan := by
   simp only [midB, hcr, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true, List.mem_range] at h
   obtain ⟨h1, h2, h3⟩ := h
   have key : ∀ pc, pc < ir.numSlots → _ := fun pc hpc => Bool.and_eq_true_iff.mp (h3 pc hpc)
@@ -575,8 +746,9 @@ theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan = tru
 
 /-- **The check.** -/
 def coverB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Bool :=
+  let K := certTable ir plan
   !(ir.getSlot ir.entryPc == .empty) && (clearAt ir (drvInp plan) 0 == 0 &&
-    ((List.range plan.blocks.size).all (blockB ir plan fast) && midB ir plan))
+    ((List.range plan.blocks.size).all (blockB ir plan K fast) && midB ir plan K))
 
 /-- **A program that passes the check is covered**, underfunded entries included. -/
 theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf : TargetIrWf ir)
@@ -588,16 +760,24 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
     intro i hi
     have hb := h.2.2.1 i hi
     simp only [blockB, Bool.and_eq_true] at hb
-    obtain ⟨⟨⟨h2, h3⟩, h4⟩, h5⟩ := hb
-    have hc := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
-    rw [← getElem!_pos _ i hi] at hc
+    obtain ⟨⟨⟨⟨h2, h3⟩, hc⟩, h4⟩, h5⟩ := hb
+    have hv := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
+    rw [← getElem!_pos _ i hi] at hv
     have eE : plan.blocks[i]!.endPc = ((drvInp plan).block i).endPc := by rw [ofPlan_block plan i hi]; rfl
-    refine ⟨⟨Option.isNone_iff_eq_none.mp h2, ?_, fun q hq hlt => ?_⟩, ?_⟩
+    refine ⟨⟨Option.isNone_iff_eq_none.mp h2, ?_, fun c hx => ?_, fun q hq hlt => ?_⟩, ?_⟩
     · split at h3
       · rename_i hs
-        exact .inl ⟨hs, fun q hq hlt => slotB_sound (wf.operands q (by omega)) (walkAll_sound _ _ h3 q hq hlt)⟩
+        exact .inl ⟨hs, fun q hq hlt => slotQ_sound wf.operands (by omega) (walkAll_sound _ _ h3 q hq hlt)⟩
       · rename_i hs
-        exact .inr ⟨Bool.eq_false_iff.mpr hs, slicesB_sound wf.operands (by rw [← eE]; exact hc.2.1) _ _ _ h3⟩
+        exact .inr ⟨Bool.eq_false_iff.mpr hs, slicesB_sound wf.operands (by rw [← eE]; exact hv.2.1) _ _ _ h3⟩
+    · have eS : plan.blocks[i]!.startPc = ((drvInp plan).block i).startPc := by rw [ofPlan_block plan i hi]; rfl
+      rw [← eS] at hx
+      have := List.all_eq_true.mp hc c hx
+      cases c with
+      | slot => cases this
+      | win x base mo span wr =>
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at this
+        exact ⟨x, base, mo, span, wr, rfl, ⟨this.1, this.2.1⟩, this.2.2⟩
     · have ho := walkAll_sound _ _ h4 q hq hlt
       simp only [opB, Bool.and_eq_true, beq_iff_eq] at ho
       refine ⟨ho.1, fun hf w dst off he => ?_⟩

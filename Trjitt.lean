@@ -391,12 +391,16 @@ import Trjitt.Backend.X64TxWitness
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64BlockCompiled
+import Trjitt.Backend.X64Certs
+import Trjitt.Backend.X64CertRun
+import Trjitt.Backend.X64CertFlow
 import Trjitt.Backend.X64BlockFunded
 import Trjitt.Backend.X64BlockEntry
 import Trjitt.Backend.X64BlockChain
 import Trjitt.Backend.X64GuardParts
 import Trjitt.Backend.X64ClearWindowsSim
 import Trjitt.Backend.X64GuardPlace
+import Trjitt.Backend.X64GuardStages
 import Trjitt.Backend.X64WindowEdgeSim
 import Trjitt.Backend.X64WindowGuard
 import Trjitt.Backend.X64WindowWitness

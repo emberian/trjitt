@@ -146,7 +146,7 @@ theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
   have wt : Walk (fixedIds ir (drvInp (buildMachPlan ir cfgS))) e
       (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1 := by rw [htail]; unfold blockTail; infer_instance
   rw [← door_label h hsw hi' hclear] at C
-  obtain ⟨m0, r0, hI, hd⟩ := debit_run h hsw hi' hj X.bmax ((hslots.walk _).trans wt) C.pc C.cold C.host
+  obtain ⟨m0, r0, hI, -, hd⟩ := debit_run h hsw hi' hj X.bmax ((hslots.walk _).trans wt) C.pc C.cold C.host
   rcases hd with ⟨hu, d1, d2⟩ | C0
   · exact .inl ⟨hu, j, m0, hj, hdesc, r0, d1, d2, hI⟩
   · obtain ⟨n, st', mt, k, p1, p2, p3⟩ := funded_run (g := g) h hsw hi' hnext X I hl0 hslots inferInstance htail C0

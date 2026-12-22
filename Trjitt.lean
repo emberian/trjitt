@@ -389,6 +389,13 @@ import Trjitt.Backend.X64EntryLive
 import Trjitt.Backend.X64ProgramWitness
 import Trjitt.Backend.X64TxRun
 import Trjitt.Backend.X64TxWitness
+import Trjitt.Backend.X64PlannerCover
+import Trjitt.VerifierPasses
+import Trjitt.Backend.X64PlainCover
+import Trjitt.Backend.X64LiftedText
+import Trjitt.Backend.X64LiftedRun
+import Trjitt.Backend.X64AdequacyBundle
+import Trjitt.Backend.X64ContractGaps
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64BlockCompiled

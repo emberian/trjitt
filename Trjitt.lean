@@ -166,6 +166,7 @@ import Trjitt.Backend.X64LayoutProofs
 import Trjitt.Backend.X64LoopGuardSim
 import Trjitt.Backend.X64OpSim
 import Trjitt.Backend.X64OpSimAlu32
+import Trjitt.Backend.X64OpSimCall
 import Trjitt.Backend.X64RunKit
 import Trjitt.Backend.X64ConstDivSeq
 import Trjitt.Backend.X64OpSimDivMacro

@@ -47,6 +47,92 @@ private abbrev encAdr := Arm64Emit.encodeAdr
 
 /-! ## 1. Shared `ext_regions` Window Resolver (`helperResolveWindowExt`) -/
 
+/-- Exact word count of `emitArm64ExtFast` (`49` load / `53` store). -/
+@[inline] def measureArm64ExtFastWords (writable : Bool) : Nat :=
+  49 + (if writable then 4 else 0)
+
+/-- Fast path in front of a region lookup helper (`emitSlowMemHelperToBuf` or
+    `emitArm64ResolveWindowExtHelper`), as `X64EmitOps.emitX64ExtFast`: resolves an access that lies
+    inside one `ext_regions` entry and falls through into the helper for everything else.
+    - Entry as for the helpers: `xTmp1 = vaddr`, `xTmp2 = len`, `xCtx = ctx`.
+    - An address below the first entry (every flat region) leaves after one comparison. Otherwise
+      the entry the previous lookup resolved is tried, then a binary search over the sorted table.
+      An entry is taken only when `[vaddr, vaddr + len)` lies inside it, and for a store only when
+      `(flags & 3) == 1`.
+    - The remembered index lives in `ctx->exit_code`: emitted code clears it before every host
+      call, reads it only directly after one and writes it on every halt. Any value is only a hint.
+    - Hit: `xTmp1 := host_ptr + (vaddr - vm_addr)` and `RET`. Fall-through: `xTmp1`, `xTmp2` and SP
+      as at entry. Clobbers only `xTmp3` and flags. -/
+def emitArm64ExtFast (b : CodeBuf) (writable : Bool) : CodeBuf :=
+  let hitIdx : Nat := 42
+  let outIdx : Nat := hitIdx + (if writable then 4 else 0) + 5
+  let to := fun (tgt idx : Nat) => BitVec.ofInt 19 ((tgt : Int) - (idx : Int))
+  let b := b.emitArm64Word (encodeLdr64 xTmp3 xCtx 34#12)                          -- `count`
+  let b := b.emitArm64Word (encodeCbz64 xTmp3 (to (outIdx + 2) 1))
+  let b := b.emitArm64Word (encodeLdr64 xTmp3 xCtx 33#12)                          -- `table`
+  let b := b.emitArm64Word (encodeCbz64 xTmp3 (to (outIdx + 2) 3))
+  let b := b.emitArm64Word (encodeStp64Pre xCallDepth xFrameTop 31#5 (BitVec.ofInt 7 (-4)))
+  let b := b.emitArm64Word (encodeLdr64 xCallDepth xTmp3 0#12)
+  let b := b.emitArm64Word (encodeCmpReg64 xTmp1 xCallDepth)                       -- below `table[0]`
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to (outIdx + 1) 7))
+  let b := b.emitArm64Word (encodeStp64Signed xWin0 xWin1 31#5 2#7)
+  -- Remembered entry (idx 9..20)
+  let b := b.emitArm64Word (encodeLdr32 xCallDepth xCtx 24#12)
+  let b := b.emitArm64Word (encodeLdr64 xFrameTop xCtx 34#12)
+  let b := b.emitArm64Word (encodeCmpReg64 xCallDepth xFrameTop)
+  let b := b.emitArm64Word (encodeBcond Cond.cs (to 21 12))
+  let b := b.emitArm64Word (encodeAddReg64 xCallDepth xTmp3 xCallDepth 0#2 5#6)
+  let b := b.emitArm64Word (encodeLdp64Signed xWin0 xWin1 xCallDepth 0#7)          -- `vm_addr, len`
+  let b := b.emitArm64Word (encodeSubsReg64 xWin0 xTmp1 xWin0)                     -- `off`
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to 21 16))
+  let b := b.emitArm64Word (encodeSubsReg64 xWin1 xWin1 xWin0)                     -- `len - off`
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to 21 18))
+  let b := b.emitArm64Word (encodeCmpReg64 xWin1 xTmp2)
+  let b := b.emitArm64Word (encodeBcond Cond.cs (to hitIdx 20))
+  -- Last entry at or below `vaddr` (idx 21..31): `lo = xCallDepth`, `size = xFrameTop`
+  let b := b.emitArm64Word (encodeMovz64 xCallDepth 0#16 0#2)
+  let b := b.emitArm64Word (encCmpImm64 xFrameTop 1#12)
+  let b := b.emitArm64Word (encodeBcond Cond.ls (to 32 23))
+  let b := b.emitArm64Word (encodeLsrImm64 xWin0 xFrameTop 1#6)                    -- `half`
+  let b := b.emitArm64Word (encodeAddReg64 xWin1 xCallDepth xWin0)                 -- `mid`
+  let b := b.emitArm64Word (encodeSubReg64 xFrameTop xFrameTop xWin0)
+  let b := b.emitArm64Word (encodeAddReg64 xWin0 xTmp3 xWin1 0#2 5#6)
+  let b := b.emitArm64Word (encodeLdr64 xWin0 xWin0 0#12)
+  let b := b.emitArm64Word (encodeCmpReg64 xTmp1 xWin0)
+  let b := b.emitArm64Word (encodeCsel64 xCallDepth xWin1 xCallDepth Cond.cs)
+  let b := b.emitArm64Word (encodeB (BitVec.ofInt 26 (-9)))
+  -- Range check, then remember the index (idx 32..41)
+  let b := b.emitArm64Word (encodeAddReg64 xFrameTop xTmp3 xCallDepth 0#2 5#6)
+  let b := b.emitArm64Word (encodeLdp64Signed xWin0 xWin1 xFrameTop 0#7)
+  let b := b.emitArm64Word (encodeSubsReg64 xWin0 xTmp1 xWin0)
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to outIdx 35))
+  let b := b.emitArm64Word (encodeSubsReg64 xWin1 xWin1 xWin0)
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to outIdx 37))
+  let b := b.emitArm64Word (encodeCmpReg64 xWin1 xTmp2)
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to outIdx 39))
+  let b := b.emitArm64Word (encodeStr32 xCallDepth xCtx 24#12)
+  let b := b.emitArm64Word (encodeMovReg64 xCallDepth xFrameTop)
+  -- Hit: `xCallDepth = &entry`, `xWin0 = off`
+  let b :=
+    if writable then
+      let b := b.emitArm64Word (encodeLdr32 xWin1 xCallDepth 6#12)                 -- `flags`
+      let b := b.emitArm64Word (encodeUbfx64 xWin1 xWin1 0 2)
+      let b := b.emitArm64Word (encCmpImm64 xWin1 1#12)
+      b.emitArm64Word (encodeBcond Cond.ne (to outIdx (hitIdx + 3)))
+    else b
+  let b := b.emitArm64Word (encodeLdr64 xWin1 xCallDepth 2#12)                     -- `host_ptr`
+  let b := b.emitArm64Word (encodeAddReg64 xTmp1 xWin1 xWin0)
+  let b := b.emitArm64Word (encodeLdp64Signed xWin0 xWin1 31#5 2#7)
+  let b := b.emitArm64Word (encodeLdp64Post xCallDepth xFrameTop 31#5 4#7)
+  let b := b.emitArm64Word (encodeRet 30#5)
+  let b := b.emitArm64Word (encodeLdp64Signed xWin0 xWin1 31#5 2#7)
+  b.emitArm64Word (encodeLdp64Post xCallDepth xFrameTop 31#5 4#7)
+
+@[simp] theorem emitArm64ExtFast_size (b : CodeBuf) (writable : Bool) :
+    (emitArm64ExtFast b writable).bytes.size =
+      b.bytes.size + 4 * measureArm64ExtFastWords writable := by
+  cases writable <;> simp [emitArm64ExtFast, measureArm64ExtFastWords]
+
 /-- Exact closed-form word count of `emitArm64ResolveWindowExtHelper` (`33` load / `37` store). -/
 @[inline] def measureArm64ResolveWindowExtWords (writable : Bool) : Nat :=
   33 + (if writable then 4 else 0)
@@ -834,6 +920,7 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitBToTarget buf mc.epInvalidCall
     (buf, o)
 
+#trjitt_verify_axioms emitArm64ExtFast_size
 #trjitt_verify_axioms emitArm64ResolveWindowExtHelper_size
 #trjitt_verify_axioms emitArm64FaultTableHelper_size
 #trjitt_verify_axioms emitArm64OocPureHelper_size

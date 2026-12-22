@@ -2189,9 +2189,9 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
     buf := emitCommonEpilogueToBuf buf
     -- Shared runtime helpers
     (buf, targetOffs) := buf.recordTarget targetOffs helperLoadId
-    buf := emitSlowMemHelperToBuf buf plan.version plan.cfg false
+    buf := emitSlowMemHelperToBuf (emitArm64ExtFast buf false) plan.version plan.cfg false
     (buf, targetOffs) := buf.recordTarget targetOffs helperStoreId
-    buf := emitSlowMemHelperToBuf buf plan.version plan.cfg true
+    buf := emitSlowMemHelperToBuf (emitArm64ExtFast buf true) plan.version plan.cfg true
     if plan.hasSyscalls then
       (buf, targetOffs) := buf.recordTarget targetOffs helperSyscallId
       buf := emitSyscallHelperToBuf buf plan.version plan.cfg
@@ -2200,10 +2200,10 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
       buf := emitCalleeRetHelperToBuf buf
     if hasGuardedLoad then
       (buf, targetOffs) := buf.recordTarget targetOffs helperWinExtLoadId
-      buf := emitArm64ResolveWindowExtHelper buf false
+      buf := emitArm64ResolveWindowExtHelper (emitArm64ExtFast buf false) false
     if hasGuardedStore then
       (buf, targetOffs) := buf.recordTarget targetOffs helperWinExtStoreId
-      buf := emitArm64ResolveWindowExtHelper buf true
+      buf := emitArm64ResolveWindowExtHelper (emitArm64ExtFast buf true) true
     -- Compact shared cold dispatchers + data tables (each table IMMEDIATELY follows its helper so `ADR < 1.5 KiB`!)
     if faultCount > 0 then
       (buf, targetOffs) := buf.recordTarget targetOffs helperFaultTableId

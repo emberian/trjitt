@@ -48,14 +48,30 @@ theorem patchRel8At_pushBytes (buf : ByteArray) (L : List UInt8) (j t : Nat) :
   unfold patchRel8At
   rw [hd, Nat.add_assoc, set!_pushBytes]
 
-/-- The bytes `emitX64ExtFast writable b 24` appends. -/
-def extFastBytes : Bool → List UInt8
+/-- The two places the fast path reads the context pointer from, as offsets from `rsp`: after its
+    first push and after all five. In front of the window resolver (`q`) the frame is one word
+    deeper, for the window register the probe saved. -/
+def ctxDisp1 (q : Bool) : Int32 := if q then 40 else 32
+
+def ctxDisp2 (q : Bool) : Int32 := if q then 72 else 64
+
+/-- Offset of the context slot from `rsp` after the five pushes. -/
+def ctxSlot (q : Bool) : Nat := if q then 72 else 64
+
+theorem ctxSlot_ge (q : Bool) : 64 ≤ ctxSlot q ∧ ctxSlot q ≤ 72 := by cases q <;> decide
+
+/-- The bytes `emitX64ExtFast writable b` appends, in front of a translation helper or, with `q`, of
+    the window resolver. -/
+def extFastBytes (w : Bool) (q : Bool := false) : List UInt8 :=
+  let d1 : UInt8 := if q then 0x28 else 0x20
+  let d2 : UInt8 := if q then 0x48 else 0x40
+  match w with
   | true => [
-    0x41, 0x53, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x4D, 0x8B, 0x9B, 0x10, 0x01, 0x00, 0x00, 0x4D, 0x85,
-    0xDB, 0x0F, 0x84, 0xF4, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x4D, 0x8B, 0x9B, 0x08,
+    0x41, 0x53, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x10, 0x01, 0x00, 0x00, 0x4D, 0x85,
+    0xDB, 0x0F, 0x84, 0xF4, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x08,
     0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0xDF, 0x00, 0x00, 0x00, 0x49, 0x3B, 0x03, 0x0F,
     0x82, 0xD6, 0x00, 0x00, 0x00, 0x41, 0x52, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x4C, 0x8B, 0x64,
-    0x24, 0x40, 0x45, 0x8B, 0x6C, 0x24, 0x60, 0x4D, 0x8B, 0xA4, 0x24, 0x10, 0x01, 0x00, 0x00, 0x4D,
+    0x24, d2, 0x45, 0x8B, 0x6C, 0x24, 0x60, 0x4D, 0x8B, 0xA4, 0x24, 0x10, 0x01, 0x00, 0x00, 0x4D,
     0x39, 0xE5, 0x73, 0x26, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xDD, 0x49, 0x89, 0xC2, 0x4D, 0x8B,
     0x75, 0x00, 0x4D, 0x29, 0xF2, 0x72, 0x13, 0x4D, 0x8B, 0x75, 0x08, 0x49, 0x29, 0xCE, 0x72, 0x0A,
     0x4D, 0x39, 0xF2, 0x77, 0x05, 0xE9, 0x69, 0x00, 0x00, 0x00, 0x45, 0x31, 0xED, 0x4D, 0x39, 0xE5,
@@ -64,16 +80,16 @@ def extFastBytes : Bool → List UInt8
     0x0F, 0x42, 0xE6, 0x4D, 0x8D, 0x76, 0x01, 0x4D, 0x0F, 0x43, 0xEE, 0xEB, 0xD0, 0x4D, 0x85, 0xED,
     0x74, 0x51, 0x49, 0x83, 0xED, 0x01, 0x4D, 0x89, 0xEC, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xDD,
     0x49, 0x89, 0xC2, 0x4D, 0x8B, 0x75, 0x00, 0x4D, 0x29, 0xF2, 0x72, 0x37, 0x4D, 0x8B, 0x75, 0x08,
-    0x49, 0x29, 0xCE, 0x72, 0x2E, 0x4D, 0x39, 0xF2, 0x77, 0x29, 0x4C, 0x8B, 0x74, 0x24, 0x40, 0x45,
+    0x49, 0x29, 0xCE, 0x72, 0x2E, 0x4D, 0x39, 0xF2, 0x77, 0x29, 0x4C, 0x8B, 0x74, 0x24, d2, 0x45,
     0x89, 0x66, 0x60, 0x45, 0x8B, 0x75, 0x18, 0x41, 0x83, 0xE6, 0x03, 0x41, 0x83, 0xFE, 0x01, 0x75,
     0x12, 0x49, 0x8B, 0x45, 0x10, 0x4C, 0x01, 0xD0, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A,
     0x41, 0x5B, 0xC3, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B]
   | false => [
-    0x41, 0x53, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x4D, 0x8B, 0x9B, 0x10, 0x01, 0x00, 0x00, 0x4D, 0x85,
-    0xDB, 0x0F, 0x84, 0xE6, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x4D, 0x8B, 0x9B, 0x08,
+    0x41, 0x53, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x10, 0x01, 0x00, 0x00, 0x4D, 0x85,
+    0xDB, 0x0F, 0x84, 0xE6, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x08,
     0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0xD1, 0x00, 0x00, 0x00, 0x49, 0x3B, 0x03, 0x0F,
     0x82, 0xC8, 0x00, 0x00, 0x00, 0x41, 0x52, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x4C, 0x8B, 0x64,
-    0x24, 0x40, 0x45, 0x8B, 0x6C, 0x24, 0x60, 0x4D, 0x8B, 0xA4, 0x24, 0x10, 0x01, 0x00, 0x00, 0x4D,
+    0x24, d2, 0x45, 0x8B, 0x6C, 0x24, 0x60, 0x4D, 0x8B, 0xA4, 0x24, 0x10, 0x01, 0x00, 0x00, 0x4D,
     0x39, 0xE5, 0x73, 0x26, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xDD, 0x49, 0x89, 0xC2, 0x4D, 0x8B,
     0x75, 0x00, 0x4D, 0x29, 0xF2, 0x72, 0x13, 0x4D, 0x8B, 0x75, 0x08, 0x49, 0x29, 0xCE, 0x72, 0x0A,
     0x4D, 0x39, 0xF2, 0x77, 0x05, 0xE9, 0x69, 0x00, 0x00, 0x00, 0x45, 0x31, 0xED, 0x4D, 0x39, 0xE5,
@@ -82,23 +98,23 @@ def extFastBytes : Bool → List UInt8
     0x0F, 0x42, 0xE6, 0x4D, 0x8D, 0x76, 0x01, 0x4D, 0x0F, 0x43, 0xEE, 0xEB, 0xD0, 0x4D, 0x85, 0xED,
     0x74, 0x43, 0x49, 0x83, 0xED, 0x01, 0x4D, 0x89, 0xEC, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xDD,
     0x49, 0x89, 0xC2, 0x4D, 0x8B, 0x75, 0x00, 0x4D, 0x29, 0xF2, 0x72, 0x29, 0x4D, 0x8B, 0x75, 0x08,
-    0x49, 0x29, 0xCE, 0x72, 0x20, 0x4D, 0x39, 0xF2, 0x77, 0x1B, 0x4C, 0x8B, 0x74, 0x24, 0x40, 0x45,
+    0x49, 0x29, 0xCE, 0x72, 0x20, 0x4D, 0x39, 0xF2, 0x77, 0x1B, 0x4C, 0x8B, 0x74, 0x24, d2, 0x45,
     0x89, 0x66, 0x60, 0x49, 0x8B, 0x45, 0x10, 0x4C, 0x01, 0xD0, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,
     0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B]
 
 /-- Offset of the hit return in the fast path; what precedes it depends on the permission test. -/
 def extFastTail (w : Bool) : Nat := if w then 241 else 227
 
-theorem extFastBytes_length (w : Bool) : (extFastBytes w).length = extFastTail w + 28 := by
-  cases w <;> decide +kernel
+theorem extFastBytes_length (w q : Bool) : (extFastBytes w q).length = extFastTail w + 28 := by
+  cases w <;> cases q <;> decide +kernel
 
 set_option maxRecDepth 100000 in
 set_option maxHeartbeats 0 in
 /-- The fast path as a buffer triple: `extFastBytes` appended, no fixup, `pcOffs` unchanged. -/
-theorem extFast_eq (w : Bool) (b : CodeBuf) :
-    emitX64ExtFast w b (frameOffCtx + 16) =
-      ⟨CodeBuf.pushBytes b.bytes (extFastBytes w), b.pcOffs, b.fixupData⟩ := by
-  cases w <;> (
+theorem extFast_eq (w : Bool) (b : CodeBuf) (q : Bool := false) :
+    emitX64ExtFast w b (if q then frameOffCtx + 24 else frameOffCtx + 16) =
+      ⟨CodeBuf.pushBytes b.bytes (extFastBytes w q), b.pcOffs, b.fixupData⟩ := by
+  cases w <;> cases q <;> (
     unfold emitX64ExtFast
     simp only [
       emitPush64_eq, emitPop64_eq, emitTest64rr_eq, emitJccRel8_eq, emitJccRel32_eq,
@@ -114,8 +130,8 @@ theorem extFast_eq (w : Bool) (b : CodeBuf) :
 
 /-- The fast path sits at offset `off` of the image `buf`. It has no relocated field, so these
     are the emitted bytes themselves. -/
-def ExtFastAt (w : Bool) (buf : ByteArray) (off : Nat) : Prop :=
-  CodeBuf.SliceAt buf off (extFastBytes w)
+def ExtFastAt (w : Bool) (buf : ByteArray) (off : Nat) (q : Bool := false) : Prop :=
+  CodeBuf.SliceAt buf off (extFastBytes w q)
 
 /-- The bytes an emission appended, wherever the emission sits. -/
 theorem sliceAt_of_emittedAt {b b' : CodeBuf} {buf : ByteArray} {off : Nat} {bs : List UInt8}
@@ -132,7 +148,12 @@ theorem sliceAt_of_emittedAt {b b' : CodeBuf} {buf : ByteArray} {off : Nat} {bs 
 /-- Placement from the emission's bytes in any image, the relaxed one included. -/
 theorem ExtFastAt.of_emittedAt {w : Bool} {b : CodeBuf} {buf : ByteArray} {off : Nat}
     (h : EmittedAt b (emitX64ExtFast w b (frameOffCtx + 16)) buf off) : ExtFastAt w buf off :=
-  sliceAt_of_emittedAt (by rw [extFast_eq]) h
+  sliceAt_of_emittedAt (congrArg CodeBuf.bytes (extFast_eq w b)) h
+
+/-- The same in front of the window resolver. -/
+theorem ExtFastAt.of_emittedAt_win {w : Bool} {b : CodeBuf} {buf : ByteArray} {off : Nat}
+    (h : EmittedAt b (emitX64ExtFast w b (frameOffCtx + 24)) buf off) : ExtFastAt w buf off true :=
+  sliceAt_of_emittedAt (congrArg CodeBuf.bytes (extFast_eq w b true)) h
 
 /-- Placement in the unrelaxed image: the pre-fixup buffer `cb` holds the emission at `off` and
     no fixup slot of `cb` meets it. -/
@@ -240,13 +261,13 @@ theorem CheckCode.imp {P Q : Nat → List Byte → Prop} {k kt : Nat} (hi : ∀ 
 
 /-- Every instruction of the fast path, at its offset. The hit return starts at
     `extFastTail w`, the two restore entries of the fall-through at `+ 18` and `+ 26`. -/
-structure ExtFastCode (P : Nat → List Byte → Prop) (w : Bool) : Prop where
+structure ExtFastCode (P : Nat → List Byte → Prop) (w : Bool) (q : Bool := false) : Prop where
   push11   : P 0 (Trjitt.Emit.X64Encoder.push64 r11)
-  ctx1     : P 2 (Trjitt.Emit.X64Encoder.mov64rm r11 rsp 32)
+  ctx1     : P 2 (Trjitt.Emit.X64Encoder.mov64rm r11 rsp (ctxDisp1 q))
   count1   : P 7 (Trjitt.Emit.X64Encoder.mov64rm r11 r11 0x110)
   test_cnt : P 14 (Trjitt.Emit.X64Encoder.test64rr r11 r11)
   je_cnt   : JccP P 17 .e 23 (extFastTail w + 26)
-  ctx2     : P 23 (Trjitt.Emit.X64Encoder.mov64rm r11 rsp 32)
+  ctx2     : P 23 (Trjitt.Emit.X64Encoder.mov64rm r11 rsp (ctxDisp1 q))
   ptr      : P 28 (Trjitt.Emit.X64Encoder.mov64rm r11 r11 0x108)
   test_ptr : P 35 (Trjitt.Emit.X64Encoder.test64rr r11 r11)
   je_ptr   : JccP P 38 .e 44 (extFastTail w + 26)
@@ -256,7 +277,7 @@ structure ExtFastCode (P : Nat → List Byte → Prop) (w : Bool) : Prop where
   push12   : P 55 (Trjitt.Emit.X64Encoder.push64 r12)
   push13   : P 57 (Trjitt.Emit.X64Encoder.push64 r13)
   push14   : P 59 (Trjitt.Emit.X64Encoder.push64 r14)
-  ctx3     : P 61 (Trjitt.Emit.X64Encoder.mov64rm r12 rsp 64)
+  ctx3     : P 61 (Trjitt.Emit.X64Encoder.mov64rm r12 rsp (ctxDisp2 q))
   last     : P 66 (Trjitt.Emit.X64Encoder.mov32rm r13 r12 0x60)
   count2   : P 71 (Trjitt.Emit.X64Encoder.mov64rm r12 r12 0x110)
   cmp_last : P 79 (alu64rr .cmp r13 r12)
@@ -274,7 +295,7 @@ structure ExtFastCode (P : Nat → List Byte → Prop) (w : Bool) : Prop where
   shl_ix   : P 185 (Trjitt.Emit.X64Encoder.shift64imm .shl r13 5)
   add_ix   : P 189 (alu64rr .add r13 r11)
   check2   : CheckCode P 192 (extFastTail w + 18)
-  ctx4     : P 218 (Trjitt.Emit.X64Encoder.mov64rm r14 rsp 64)
+  ctx4     : P 218 (Trjitt.Emit.X64Encoder.mov64rm r14 rsp (ctxDisp2 q))
   remember : P 223 (Trjitt.Emit.X64Encoder.mov32mr r14 0x60 r12)
   load_fl  : w = true → P 227 (Trjitt.Emit.X64Encoder.mov32rm r14 r13 24)
   and3     : w = true → P 231 (alu32ri32 .and r14 3)
@@ -294,8 +315,8 @@ structure ExtFastCode (P : Nat → List Byte → Prop) (w : Bool) : Prop where
   fpop10   : P (extFastTail w + 24) (Trjitt.Emit.X64Encoder.pop64 r10)
   fpop11   : P (extFastTail w + 26) (Trjitt.Emit.X64Encoder.pop64 r11)
 
-theorem ExtFastCode.imp {P Q : Nat → List Byte → Prop} {w : Bool} (hi : ∀ k bs, P k bs → Q k bs)
-    (c : ExtFastCode P w) : ExtFastCode Q w := by
+theorem ExtFastCode.imp {P Q : Nat → List Byte → Prop} {w q : Bool} (hi : ∀ k bs, P k bs → Q k bs)
+    (c : ExtFastCode P w q) : ExtFastCode Q w q := by
   cases c
   constructor <;> first
     | (apply hi; assumption)
@@ -327,12 +348,12 @@ theorem jmp32P {P : Nat → List Byte → Prop} {k kt : Nat} (off : Int32) (c : 
 
 /-- Every instruction of the fast path is in place where its bytes are loaded. -/
 theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : ByteArray}
-    {off : Nat} {w : Bool} (hload : CodeBuf.LoadedX64 feat s env.code.base buf)
-    (hlen : buf.size ≤ env.code.len) (h : ExtFastAt w buf off) :
-    ExtFastCode (InsnAt feat s env off) w := by
+    {off : Nat} {w q : Bool} (hload : CodeBuf.LoadedX64 feat s env.code.base buf)
+    (hlen : buf.size ≤ env.code.len) (h : ExtFastAt w buf off q) :
+    ExtFastCode (InsnAt feat s env off) w q := by
   have P := insnAt_of_sliceAt hload hlen h
   have loop : LoopCode (InsnAt feat s env off) 125 130 173 := by
-    cases w <;> exact
+    cases w <;> cases q <;> exact
       { cmp_lh := P _ _ (by decide +kernel) (by decide +kernel)
         jae := jcc8P 43 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
         mov_mid := P _ _ (by decide +kernel) (by decide +kernel)
@@ -349,7 +370,7 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
         cmovae := P _ _ (by decide +kernel) (by decide +kernel)
         jmp := jmp8P (-48) (P _ _ (by decide +kernel) (by decide +kernel)) (by decide +kernel) }
   have check1 : CheckCode (InsnAt feat s env off) 91 122 := by
-    cases w <;> exact
+    cases w <;> cases q <;> exact
       { mov_off := P _ _ (by decide +kernel) (by decide +kernel)
         load_vm := P _ _ (by decide +kernel) (by decide +kernel)
         sub_off := P _ _ (by decide +kernel) (by decide +kernel)
@@ -360,7 +381,7 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
         cmp_off := P _ _ (by decide +kernel) (by decide +kernel)
         ja_off := jcc8P 5 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) }
   cases w
-  · exact
+  · cases q <;> exact
         { push11 := P _ _ (by decide +kernel) (by decide +kernel)
           ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
           count1 := P _ _ (by decide +kernel) (by decide +kernel)
@@ -422,7 +443,7 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
           and3 := fun h => by cases h
           cmp1 := fun h => by cases h
           jne_fl := fun h => by cases h }
-  · exact
+  · cases q <;> exact
         { push11 := P _ _ (by decide +kernel) (by decide +kernel)
           ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
           count1 := P _ _ (by decide +kernel) (by decide +kernel)
@@ -793,11 +814,11 @@ end Search
 /-! ## 4. The paths of the fast path -/
 
 /-- What the fast path needs of its surroundings, entered with `rsp = stack.base + (lo + 40)`:
-    the word at `stack.base + (lo + 64)` is the context pointer, the return address is at
+    the word at `stack.base + (lo + ctxSlot q)` is the context pointer, the return address is at
     `stack.base + (lo + 40)`, the context holds the table pointer and the entry count, and only
     the native stack below the entry `rsp` and the four bytes at `ctx + 0x60` may be written. -/
 structure FastFrame (feat : Features) (X : Act) (ctx : Addr) (lo n : Nat) (tab : Addr)
-    (ext : Nat → ExtEntry) : Prop where
+    (ext : Nat → ExtEntry) (q : Bool) : Prop where
   act      : ActOk feat X
   ctxR     : X86SpanPerm feat X.s0 ⟨ctx, 0x118⟩ .read
   ctxW     : X86SpanPerm feat X.s0 ⟨ctx, 0x118⟩ .write
@@ -805,9 +826,9 @@ structure FastFrame (feat : Features) (X : Act) (ctx : Addr) (lo n : Nat) (tab :
                ∀ i, i < k → ¬ X.W (Addr.add (Addr.add ctx off) i)
   lastW    : ∀ i, i < 4 → X.W (Addr.add (Addr.add ctx 0x60) i)
   lastSep  : ∀ o, o + 8 ≤ X.stack.len → Sep (Addr.add X.stack.base o) 8 (Addr.add ctx 0x60) 4
-  slot     : rd64 X.s0.proc.mm.mem (Addr.add X.stack.base (lo + 64)) = ctx
-  slotK    : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add X.stack.base (lo + 64)) i)
-  slotIn   : lo + 72 ≤ X.stack.len
+  slot     : rd64 X.s0.proc.mm.mem (Addr.add X.stack.base (lo + ctxSlot q)) = ctx
+  slotK    : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add X.stack.base (lo + ctxSlot q)) i)
+  slotIn   : lo + ctxSlot q + 8 ≤ X.stack.len
   pushW    : ∀ o, lo ≤ o → o + 8 ≤ lo + 40 →
                ∀ i, i < 8 → X.W (Addr.add (Addr.add X.stack.base o) i)
   retK     : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add X.stack.base (lo + 40)) i)
@@ -816,6 +837,19 @@ structure FastFrame (feat : Features) (X : Act) (ctx : Addr) (lo n : Nat) (tab :
   count    : rd64 X.s0.proc.mm.mem (Addr.add ctx 0x110) = BitVec.ofNat 64 n
   ptr      : rd64 X.s0.proc.mm.mem (Addr.add ctx 0x108) = tab
   table    : TabFrame feat X n tab ext
+
+theorem ea_ctx1 (q : Bool) {g : Gprs} {b : Addr} {lo : Nat}
+    (h : g.get rsp = Addr.add b (lo + 32)) :
+    g.get rsp + (ctxDisp1 q).toBitVec.signExtend 64 = Addr.add b (lo + ctxSlot q) := by
+  cases q
+  · exact ea_off (sp := ⟨b, 0⟩) (d := 32) h (by decide +kernel)
+  · exact ea_off (sp := ⟨b, 0⟩) (d := 40) h (by decide +kernel)
+
+theorem ea_ctx2 (q : Bool) {g : Gprs} {b : Addr} {lo : Nat} (h : g.get rsp = Addr.add b lo) :
+    g.get rsp + (ctxDisp2 q).toBitVec.signExtend 64 = Addr.add b (lo + ctxSlot q) := by
+  cases q
+  · exact ea_off (sp := ⟨b, 0⟩) (d := 64) h (by decide +kernel)
+  · exact ea_off (sp := ⟨b, 0⟩) (d := 72) h (by decide +kernel)
 
 /-- `[rax, rax + rcx)` lies inside entry `x`, in the arithmetic of the bounds test. -/
 def InEntry (g : Gprs) (x : ExtEntry) : Prop :=
@@ -844,11 +878,11 @@ section Fast
 
 variable {prof : Profile} {X : Act} {s : State} {e : Addr} {ctx : Addr} {lo n : Nat} {tab : Addr}
   {ext : Nat → ExtEntry} {g : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}
-  {w : Bool}
+  {w q : Bool}
 
 /-- The last pop of the fall-through restores `r11`. -/
-theorem fast_out1 (F : FastFrame prof.feat X ctx lo n tab ext)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w) {r11v : BitVec 64}
+theorem fast_out1 (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q) {r11v : BitVec 64}
     (hsp : g.get rsp = Addr.add X.stack.base (lo + 40))
     (h : Run X s ⟨Addr.add e (extFastTail w + 26),
       (g.set rsp (Addr.add X.stack.base (lo + 32))).set r11 r11v, mem, vec, cf, zf⟩ (lo + 32)
@@ -860,8 +894,8 @@ theorem fast_out1 (F : FastFrame prof.feat X ctx lo n tab ext)
   exact ⟨_, _, _, h1.congr_g (by kit_gext hsp)⟩
 
 /-- The five pops of the fall-through restore every register. -/
-theorem fast_out5 (F : FastFrame prof.feat X ctx lo n tab ext)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w)
+theorem fast_out5 (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     {r10v r11v r12v r13v r14v : BitVec 64}
     (hsp : g.get rsp = Addr.add X.stack.base (lo + 40))
     (h : Run X s ⟨Addr.add e (extFastTail w + 18),
@@ -882,8 +916,8 @@ theorem fast_out5 (F : FastFrame prof.feat X ctx lo n tab ext)
 
 /-- From the first instruction to the four extra pushes: with no table, or an address below its
     first entry, control is at the last pop. -/
-theorem fast_enter (F : FastFrame prof.feat X ctx lo n tab ext)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w)
+theorem fast_enter (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     (h : Run X s ⟨Addr.add e 0, g, mem, vec, cf, zf⟩ (lo + 40) []) :
     ExecReach prof s (fun s' =>
       (∃ r11v mem' cf' zf', Run X s' ⟨Addr.add e (extFastTail w + 26),
@@ -894,6 +928,7 @@ theorem fast_enter (F : FastFrame prof.feat X ctx lo n tab ext)
         [g.get r11])) := by
   have hX := F.act
   have hin := F.slotIn
+  have hq := ctxSlot_ge q
   have hn := table_bound F.table.canon
   have hout : Addr.canonical prof.feat.la57 (Addr.add e (extFastTail w + 26)) = true :=
     C.fpop11.canon (by decide +kernel)
@@ -901,8 +936,8 @@ theorem fast_enter (F : FastFrame prof.feat X ctx lo n tab ext)
       (g.set rsp (Addr.add X.stack.base (lo + 32))).set r11 (BitVec.ofNat 64 n), mem', vec,
       false, BitVec.ofNat 64 n &&& BitVec.ofNat 64 n == 0⟩ (lo + 32) [g.get r11]) := by
     kstep (Run.push hX h r11 2 C.push11 (F.pushW (lo + 32) (by omega) (by omega))) => s1 h1
-    kstep (Run.load64 h1 r11 rsp 32 7 X.stack (lo + 64) ctx C.ctx1 hX.read (by omega)
-      (ea_off (o := lo + 32) (d := 32) rfl sext_i32_32) ((h1.kept64 F.slotK).trans F.slot)) => s2 h2
+    kstep (Run.load64 h1 r11 rsp (ctxDisp1 q) 7 X.stack (lo + ctxSlot q) ctx C.ctx1 hX.read (by omega)
+      (ea_ctx1 q rfl) ((h1.kept64 F.slotK).trans F.slot) (by cases q <;> decide +kernel)) => s2 h2
     kstep (Run.load64 h2 r11 r11 0x110 14 ⟨ctx, 0x118⟩ 0x110 (BitVec.ofNat 64 n) C.count1 F.ctxR
       (show 0x110 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x110)
       ((h2.kept64 (F.ctxK 0x110 8 (by decide) (by decide))).trans F.count)) => s3 h3
@@ -922,8 +957,8 @@ theorem fast_enter (F : FastFrame prof.feat X ctx lo n tab ext)
       false, tab &&& tab == 0⟩ (lo + 32) [g.get r11]) := by
     kit_norm at h4
     kstep (Run.jcc_fall h4 C.je_cnt rfl (cc_e_f hz)) => s5 h5
-    kstep (Run.load64 h5 r11 rsp 32 28 X.stack (lo + 64) ctx C.ctx2 hX.read (by omega)
-      (ea_off (o := lo + 32) (d := 32) rfl sext_i32_32) ((h5.kept64 F.slotK).trans F.slot)) => s6 h6
+    kstep (Run.load64 h5 r11 rsp (ctxDisp1 q) 28 X.stack (lo + ctxSlot q) ctx C.ctx2 hX.read (by omega)
+      (ea_ctx1 q rfl) ((h5.kept64 F.slotK).trans F.slot) (by cases q <;> decide +kernel)) => s6 h6
     kstep (Run.load64 h6 r11 r11 0x108 35 ⟨ctx, 0x118⟩ 0x108 tab C.ptr F.ctxR
       (show 0x108 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x108)
       ((h6.kept64 (F.ctxK 0x108 8 (by decide) (by decide))).trans F.ptr)) => s7 h7
@@ -1053,8 +1088,8 @@ theorem fast_check (F : TabFrame prof.feat X n tab ext) {k kt o : Nat} {vs : Lis
 
 /-- The remembered index, any 32-bit value: when it names an entry that holds the access,
     control is at the hit; otherwise at the search. -/
-theorem fast_hint (F : FastFrame prof.feat X ctx lo n tab ext)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w)
+theorem fast_hint (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     {vs : List (BitVec 64)} {r12v r13v r14v r10v : BitVec 64}
     (h : Run X s ⟨Addr.add e 61,
       searchRegs g (Addr.add X.stack.base lo) r10v tab r12v r13v r14v, mem, vec, cf, zf⟩ lo vs) :
@@ -1067,6 +1102,7 @@ theorem fast_hint (F : FastFrame prof.feat X ctx lo n tab ext)
           (Addr.add tab (32 * i)) r14v', mem, vec, cf', zf'⟩ lo vs)) := by
   have hX := F.act
   have hin := F.slotIn
+  have hq := ctxSlot_ge q
   have hn := table_bound F.table.canon
   have hsearch : Addr.canonical prof.feat.la57 (Addr.add e 122) = true :=
     C.zero_lo.canon (by decide +kernel)
@@ -1084,8 +1120,8 @@ theorem fast_hint (F : FastFrame prof.feat X ctx lo n tab ext)
         r14v, mem, vec,
       decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 n).toNat), zf'⟩ lo vs) := by
     dsimp only [searchRegs] at h
-    kstep (Run.load64 h r12 rsp 64 66 X.stack (lo + 64) ctx C.ctx3 hX.read (by omega)
-      (ea_off rfl sext_i32_64) ((h.kept64 F.slotK).trans F.slot)) => s1 h1
+    kstep (Run.load64 h r12 rsp (ctxDisp2 q) 66 X.stack (lo + ctxSlot q) ctx C.ctx3 hX.read (by omega)
+      (ea_ctx2 q rfl) ((h.kept64 F.slotK).trans F.slot) (by cases q <;> decide +kernel)) => s1 h1
     kstep (Run.load32 h1 r13 r12 0x60 71 ⟨ctx, 0x118⟩ 0x60 _ C.last F.ctxR
       (show 0x60 + 4 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x60) rfl) => s2 h2
     rw [hhint] at h2
@@ -1130,8 +1166,8 @@ theorem fast_hint (F : FastFrame prof.feat X ctx lo n tab ext)
 
 /-- The table search and the bounds test of its candidate: control is at the restore sequence or,
     with the candidate's index remembered, at the hit. -/
-theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w)
+theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     (hmono : ∀ i j, i ≤ j → j < n → (ext i).vmAddr.toNat ≤ (ext j).vmAddr.toNat)
     {v14 v13 v12 v10 v11 : BitVec 64} {r13v r14v r10v : BitVec 64}
     (h : Run X s ⟨Addr.add e 122,
@@ -1147,6 +1183,7 @@ theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext)
           (Addr.add tab (32 * i)) r14v', mem', vec, cf', zf'⟩ lo [v14, v13, v12, v10, v11])) := by
   have hX := F.act
   have hin := F.slotIn
+  have hq := ctxSlot_ge q
   have hn := table_bound F.table.canon
   have hout : Addr.canonical prof.feat.la57 (Addr.add e (extFastTail w + 18)) = true :=
     C.fpop14.canon (by decide +kernel)
@@ -1201,8 +1238,8 @@ theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext)
   · refine ExecReach.of_steps (n := 2) ?_
     dsimp only [searchRegs] at h9
     have hfit := h9.fit
-    kstep (Run.load64 h9 r14 rsp 64 223 X.stack (lo + 64) ctx C.ctx4 hX.read (by omega)
-      (ea_off rfl sext_i32_64) ((h9.kept64 F.slotK).trans F.slot)) => s10 h10
+    kstep (Run.load64 h9 r14 rsp (ctxDisp2 q) 223 X.stack (lo + ctxSlot q) ctx C.ctx4 hX.read (by omega)
+      (ea_ctx2 q rfl) ((h9.kept64 F.slotK).trans F.slot) (by cases q <;> decide +kernel)) => s10 h10
     refine (Run.store32 h10 r14 0x60 r12 227 ⟨ctx, 0x118⟩ 0x60 C.remember F.ctxW
       (show 0x60 + 4 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x60) F.lastW
       (fun q hq => F.lastSep _ (by simp only [List.length_cons, List.length_nil] at hq; omega))).mono ?_
@@ -1210,8 +1247,8 @@ theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext)
     exact Or.inr ⟨i, _, _, _, _, _, hi, hb, by dsimp only [searchRegs]; exact h11⟩
 
 /-- The hit return from its first instruction. -/
-theorem fast_ret (F : FastFrame prof.feat X ctx lo n tab ext)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w)
+theorem fast_ret (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     {i : Nat} (hi : i < n) (hb : InEntry g (ext i)) (hfl : w = true → (ext i).flags &&& 3 = 1)
     {r12v r14v : BitVec 64}
     (h : Run X s ⟨Addr.add e (extFastTail w),
@@ -1221,6 +1258,7 @@ theorem fast_ret (F : FastFrame prof.feat X ctx lo n tab ext)
     ExecReach prof s (FastRet X lo n ext w g vec) := by
   have hX := F.act
   have hin := F.slotIn
+  have hq := ctxSlot_ge q
   dsimp only [searchRegs] at h
   refine ExecReach.of_steps (n := 8) ?_
   kstep (Run.load64 h rax r13 16 (extFastTail w + 4) ⟨tab, 32 * n⟩ (32 * i + 16) (ext i).hostPtr
@@ -1238,8 +1276,8 @@ theorem fast_ret (F : FastFrame prof.feat X ctx lo n tab ext)
   exact ⟨i, _, _, _, hi, hb, hfl, by kit_norm_goal; exact h8, hf⟩
 
 /-- The hit: a store also needs `flags & 3 = 1`, else it goes to the restore sequence. -/
-theorem fast_hit (F : FastFrame prof.feat X ctx lo n tab ext)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w)
+theorem fast_hit (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     (hsp : g.get rsp = Addr.add X.stack.base (lo + 40))
     {i : Nat} (hi : i < n) (hb : InEntry g (ext i)) {r12v r14v : BitVec 64}
     (h : Run X s ⟨Addr.add e 227,
@@ -1279,8 +1317,8 @@ theorem fast_hit (F : FastFrame prof.feat X ctx lo n tab ext)
       exact (fast_out5 F C hsp h4).mono fun _ h => Or.inl h
 
 /-- The whole fast path, over its surroundings. -/
-theorem fast_run (F : FastFrame prof.feat X ctx lo n tab ext)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w)
+theorem fast_run (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     (hmono : ∀ i j, i ≤ j → j < n → (ext i).vmAddr.toNat ≤ (ext j).vmAddr.toNat)
     (h : Run X s ⟨Addr.add e 0, g, mem, vec, cf, zf⟩ (lo + 40) []) :
     ExecReach prof s (fun s' => FastMiss X e lo w g vec s' ∨ FastRet X lo n ext w g vec s') := by
@@ -1344,6 +1382,32 @@ structure FastFall (env : HostEnv) (hi off' : Nat) (s s' : State) : Prop where
   shstk : s'.thread.shstk = none
   frame : MemFrame (FastW env hi) s.proc.mm.mem s'.proc.mm.mem
 
+/-- The entry conditions of the fast path: those of a translation helper (`Entry`), with the context
+    pointer one word further up in front of the window resolver (`q`). -/
+structure FastEntry (feat : Features) (env : HostEnv) (s : State) (hi width : Nat) (q : Bool) :
+    Prop where
+  tf    : s.cpu.rflags.tf = false
+  ac    : s.cpu.rflags.ac = false
+  df    : s.cpu.rflags.df = false
+  shstk : s.thread.shstk = none
+  rsp   : s.cpu.gpr.get rsp = Addr.add env.stack.base hi
+  room  : 120 ≤ hi
+  top   : hi + 72 ≤ env.stack.len
+  ctx   : rd64 s.proc.mm.mem (Addr.add env.stack.base (hi + (if q then 32 else 24))) = env.ctx
+  rcx   : s.cpu.gpr.get rcx = BitVec.ofNat 64 width
+  wpos  : 1 ≤ width
+  wlt   : width < 2 ^ 32
+  ret   : Addr.canonical feat.la57 (rd64 s.proc.mm.mem (Addr.add env.stack.base hi)) = true
+  env   : EnvOk feat env s
+
+theorem Entry.fast {feat : Features} {env : HostEnv} {s : State} {hi width : Nat}
+    (h : Entry feat env s hi width) : FastEntry feat env s hi width false :=
+  ⟨h.tf, h.ac, h.df, h.shstk, h.rsp, h.room, h.top, h.ctx, h.rcx, h.wpos, h.wlt, h.ret, h.env⟩
+
+theorem FastEntry.entry {feat : Features} {env : HostEnv} {s : State} {hi width : Nat}
+    (h : FastEntry feat env s hi width false) : Entry feat env s hi width :=
+  ⟨h.tf, h.ac, h.df, h.shstk, h.rsp, h.room, h.top, h.ctx, h.rcx, h.wpos, h.wlt, h.ret, h.env⟩
+
 theorem envOk_of_frame {feat : Features} {env : HostEnv} {s s' : State} {W : Addr → Prop}
     (henv : EnvOk feat env s) (hpk : s'.cpu.pkru = s.cpu.pkru)
     (hf : MemFrame W s.proc.mm.mem s'.proc.mm.mem) : EnvOk feat env s' :=
@@ -1362,7 +1426,7 @@ theorem envOk_of_frame {feat : Features} {env : HostEnv} {s s' : State} {W : Add
 section Wrap
 
 variable {feat : Features} {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem}
-  {s s1 s' : State} {hi width off' : Nat} {res : BitVec 64}
+  {s s1 s' : State} {hi width off' : Nat} {res : BitVec 64} {q : Bool}
 
 /-- `FastW` misses the native stack from `rsp` up. -/
 theorem fastW_above (henv : EnvOk feat env s) {o n : Nat} (ho : hi ≤ o)
@@ -1401,8 +1465,8 @@ theorem mapped_of_frame (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat
   omega
 
 /-- A fall-through leaves the helper's entry conditions in place. -/
-theorem FastFall.entry (h : FastFall env hi off' s s') (hE : Entry feat env s hi width) :
-    Entry feat env s' hi width := by
+theorem FastFall.entry (h : FastFall env hi off' s s') (hE : FastEntry feat env s hi width q) :
+    FastEntry feat env s' hi width q := by
   have htop := hE.top
   have hk : ∀ o, hi ≤ o → o + 8 ≤ env.stack.len →
       rd64 s'.proc.mm.mem (Addr.add env.stack.base o) =
@@ -1416,19 +1480,19 @@ theorem FastFall.entry (h : FastFall env hi off' s s') (hE : Entry feat env s hi
       rsp := by rw [h.gpr]; exact hE.rsp
       room := hE.room
       top := hE.top
-      ctx := (hk _ (by omega) (by omega)).trans hE.ctx
+      ctx := (hk _ (by split <;> omega) (by split <;> omega)).trans hE.ctx
       rcx := by rw [h.gpr]; exact hE.rcx
       wpos := hE.wpos
       wlt := hE.wlt
       ret := by rw [hk _ (Nat.le_refl _) (by omega)]; exact hE.ret
       env := envOk_of_frame hE.env h.pkru h.frame }
 
-theorem FastFall.mapped (h : FastFall env hi off' s s') (hE : Entry feat env s hi width)
+theorem FastFall.mapped (h : FastFall env hi off' s s') (hE : FastEntry feat env s hi width q)
     (hm : GuestMapped ver feat env L m s) : GuestMapped ver feat env L m s' :=
   mapped_of_frame hm hE.env (by have := hE.top; omega) h.pkru h.frame
 
 /-- The code image is as it was: a loaded image stays loaded. -/
-theorem FastFall.loaded (h : FastFall env hi off' s s') (hE : Entry feat env s hi width)
+theorem FastFall.loaded (h : FastFall env hi off' s s') (hE : FastEntry feat env s hi width q)
     {buf : ByteArray} (hlen : buf.size ≤ env.code.len)
     (hload : CodeBuf.LoadedX64 feat s env.code.base buf) :
     CodeBuf.LoadedX64 feat s' env.code.base buf := by
@@ -1444,7 +1508,7 @@ theorem FastFall.loaded (h : FastFall env hi off' s s') (hE : Entry feat env s h
   exact h3
 
 /-- A helper that returns after a fall-through returns to the fast path's caller. -/
-theorem FastFall.exit (h : FastFall env hi off' s s1) (hE : Entry feat env s hi width)
+theorem FastFall.exit (h : FastFall env hi off' s s1) (hE : FastEntry feat env s hi width q)
     (hx : Exit env hi s1 res s') : FastExit env hi s res s' := by
   have htop := hE.top
   obtain ⟨g', mem', cf', zf', his, hr, hsp, hk, hf⟩ := hx
@@ -1516,10 +1580,10 @@ theorem FastExit.returned (hx : FastExit env hi s res s') (hE : Entry feat env s
 
 /-- The surroundings of the fast path entered at `rsp = stack.base + lo + 40` over a mapped
     guest memory. -/
-theorem fastFrame_of_entry {lo : Nat} (hE : Entry feat env s (lo + 40) width)
+theorem fastFrame_of_entry {lo : Nat} (hE : FastEntry feat env s (lo + 40) width q)
     (hm : GuestMapped ver feat env L m s) :
     FastFrame feat ⟨s, FastW env (lo + 40), env.stack⟩ env.ctx lo m.extRegions.size
-      L.extPtr L.ext := by
+      L.extPtr L.ext q := by
   have henv := hE.env
   have htop := hE.top
   have hsep := hm.owned_sep _ .table
@@ -1546,9 +1610,10 @@ theorem fastFrame_of_entry {lo : Nat} (hE : Entry feat env s (lo + 40) width)
       lastSep := fun o ho =>
         sep_spans (sp2 := env.ctxSpan) henv.stack_canon henv.ctx_canon
           (HostSpan.disjoint_symm henv.ctx_stack) ho (show 0x60 + 4 ≤ 0x118 by decide)
-      slot := hE.ctx
-      slotK := fastW_above henv (by omega) (show lo + 64 + 8 ≤ env.stack.len by omega)
-      slotIn := show lo + 72 ≤ env.stack.len by omega
+      slot := by have := hE.ctx; cases q <;> exact this
+      slotK := fastW_above henv (by have := ctxSlot_ge q; omega)
+        (show lo + ctxSlot q + 8 ≤ env.stack.len by have := ctxSlot_ge q; omega)
+      slotIn := show lo + ctxSlot q + 8 ≤ env.stack.len by have := ctxSlot_ge q; omega
       pushW := fun o _ h2 i hi' => Or.inl (stackBelow_push henv (by omega) (by omega) i hi')
       retK := fastW_above henv (Nat.le_refl _) (show lo + 40 + 8 ≤ env.stack.len by omega)
       retCanon := hE.ret
@@ -1581,19 +1646,19 @@ end Wrap
     not copy-on-write when `writable`), or falls through to the byte after it with the helper's
     precondition intact. The remembered index read from the context is unconstrained. -/
 theorem ext_fast (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
-    (s : State) (off hi width : Nat) (addr : UInt64) (writable : Bool)
-    (hE : Entry prof.feat env s hi width)
+    (s : State) (off hi width : Nat) (addr : UInt64) (writable : Bool) {q : Bool}
+    (hE : FastEntry prof.feat env s hi width q)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
-    (hC : ExtFastCode (InsnAt prof.feat s env off) writable)
+    (hC : ExtFastCode (InsnAt prof.feat s env off) writable q)
     (hm : GuestMapped ver prof.feat env L m s) :
     ExecReach prof s (fun s' =>
       (∃ i, i < m.extRegions.size ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
         addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat ∧
         (writable = true → (L.ext i).flags &&& 3 = 1) ∧
         FastExit env hi s ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s') ∨
-      (FastFall env hi (off + (extFastBytes writable).length) s s' ∧
-        Entry prof.feat env s' hi width ∧ GuestMapped ver prof.feat env L m s')) := by
+      (FastFall env hi (off + (extFastBytes writable q).length) s s' ∧
+        FastEntry prof.feat env s' hi width q ∧ GuestMapped ver prof.feat env L m s')) := by
   obtain ⟨lo, rfl⟩ : ∃ lo, hi = lo + 40 := ⟨hi - 40, by have := hE.room; omega⟩
   have henv := hE.env
   have htop := hE.top
@@ -1604,7 +1669,7 @@ theorem ext_fast (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayou
     henv.noalias hrip hE.rsp (by omega)
   refine (fast_run F C (ext_mono hm) h0).mono ?_
   rintro s' (⟨mem', cf', zf', h⟩ | ⟨i, mem', cf', zf', hi, ⟨h1, h2⟩, hfl, his, hf⟩)
-  · have hfall : FastFall env (lo + 40) (off + (extFastBytes writable).length) s s' :=
+  · have hfall : FastFall env (lo + 40) (off + (extFastBytes writable q).length) s s' :=
       { rip := by rw [extFastBytes_length, ← addr_add_add]; exact h.is.rip
         gpr := h.is.gpr
         vec := h.is.vec
@@ -1628,10 +1693,10 @@ theorem ext_fast (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayou
 /-- `ext_fast` where the fast path's bytes are loaded. -/
 theorem ext_fast_loaded (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (s : State) (buf : ByteArray) (off hi width : Nat) (addr : UInt64)
-    (writable : Bool)
+    (writable : Bool) {q : Bool}
     (hload : CodeBuf.LoadedX64 prof.feat s env.code.base buf) (hlen : buf.size ≤ env.code.len)
-    (hat : ExtFastAt writable buf off)
-    (hE : Entry prof.feat env s hi width)
+    (hat : ExtFastAt writable buf off q)
+    (hE : FastEntry prof.feat env s hi width q)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hm : GuestMapped ver prof.feat env L m s) :
@@ -1640,8 +1705,8 @@ theorem ext_fast_loaded (prof : Profile) (ver : Version) (env : HostEnv) (L : Ho
         addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat ∧
         (writable = true → (L.ext i).flags &&& 3 = 1) ∧
         FastExit env hi s ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s') ∨
-      (FastFall env hi (off + (extFastBytes writable).length) s s' ∧
-        Entry prof.feat env s' hi width ∧ GuestMapped ver prof.feat env L m s')) :=
+      (FastFall env hi (off + (extFastBytes writable q).length) s s' ∧
+        FastEntry prof.feat env s' hi width q ∧ GuestMapped ver prof.feat env L m s')) :=
   ext_fast prof ver env L m s off hi width addr writable hE hrip hrax
     (extFastCode_of_at hload hlen hat) hm
 

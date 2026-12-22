@@ -1,4 +1,5 @@
-import Trjitt.Backend.X64ExtFastProofs
+import Trjitt.Backend.X64LoadHelperCode
+import Trjitt.Backend.X64TablePick
 import Trjitt.Backend.X64LoadGuest
 
 /-!
@@ -10,7 +11,9 @@ the stack, input and heap regions against their load views, then `rodata` (by re
 version lowers `rodata` to address 0, by subtracting `ctx.rodata_vaddr` otherwise), then searches
 the ext-region table without a permission test.
 
-* Section 1: the bytes and their placement (`loadHelper_eq`, `LoadHelperAt`).
+The bytes and their placement (`loadHelper_eq`, `LoadHelperAt`) are in `X64LoadHelperCode`, the
+table lookup it shares with the window resolver in `X64TablePick`.
+
 * Sections 2 to 4: the paths through one region attempt, the `rodata` block and the table.
 * Section 5: `load_helper`, the helper on every load, by what the guest regions hold.
 * Section 6: `load_target_translate`, the `translateLoad` label (fast path, then helper), and
@@ -27,566 +30,6 @@ open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step
 open Trjitt.Backend.X64IsaLemmas Trjitt.Backend.X64HostOracle Trjitt.Backend.X64XmmProofs
 open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
 open Trjitt.Backend.X64Proofs Trjitt.Backend.X64StoreFaultLayout
-
-/-! ## 1. Bytes and placement -/
-
-/-- The bytes the load helper appends when the stack-gap check is off; the argument is
-    `ver.lowerRodataVaddr`. -/
-def loadHelperBytes : Bool → List UInt8
-  | true => [
-    0x41, 0x53, 0x48, 0x85, 0xC9, 0x74, 0x0E, 0x4C, 0x8D, 0x59, 0xFF, 0x49, 0x01, 0xC3, 0x73, 0x05,
-    0x41, 0x5B, 0x31, 0xC0, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48,
-    0x83, 0xF8, 0x02, 0x58, 0x75, 0x32, 0x50, 0x89, 0xC0, 0x4C, 0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B,
-    0x9B, 0x80, 0x00, 0x00, 0x00, 0x49, 0x29, 0xCB, 0x72, 0x18, 0x4C, 0x39, 0xD8, 0x77, 0x13, 0x4C,
-    0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x5B, 0x78, 0x4C, 0x01, 0xD8, 0x48, 0x83, 0xC4, 0x08, 0x41,
-    0x5B, 0xC3, 0x58, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48, 0x83, 0xF8,
-    0x04, 0x58, 0x75, 0x35, 0x50, 0x89, 0xC0, 0x4C, 0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x9B, 0xA0,
-    0x00, 0x00, 0x00, 0x49, 0x29, 0xCB, 0x72, 0x1B, 0x4C, 0x39, 0xD8, 0x77, 0x16, 0x4C, 0x8B, 0x5C,
-    0x24, 0x28, 0x4D, 0x8B, 0x9B, 0x98, 0x00, 0x00, 0x00, 0x4C, 0x01, 0xD8, 0x48, 0x83, 0xC4, 0x08,
-    0x41, 0x5B, 0xC3, 0x58, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48, 0x83,
-    0xF8, 0x03, 0x58, 0x75, 0x35, 0x50, 0x89, 0xC0, 0x4C, 0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x9B,
-    0x90, 0x00, 0x00, 0x00, 0x49, 0x29, 0xCB, 0x72, 0x1B, 0x4C, 0x39, 0xD8, 0x77, 0x16, 0x4C, 0x8B,
-    0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x9B, 0x88, 0x00, 0x00, 0x00, 0x4C, 0x01, 0xD8, 0x48, 0x83, 0xC4,
-    0x08, 0x41, 0x5B, 0xC3, 0x58, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48,
-    0x85, 0xC0, 0x58, 0x75, 0x2F, 0x50, 0x89, 0xC0, 0x4C, 0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x5B,
-    0x70, 0x49, 0x29, 0xCB, 0x72, 0x18, 0x4C, 0x39, 0xD8, 0x77, 0x13, 0x4C, 0x8B, 0x5C, 0x24, 0x28,
-    0x4D, 0x8B, 0x5B, 0x68, 0x4C, 0x01, 0xD8, 0x48, 0x83, 0xC4, 0x08, 0x41, 0x5B, 0xC3, 0x58, 0x4C,
-    0x8B, 0x5C, 0x24, 0x20, 0x41, 0x52, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x4C, 0x8B, 0x5C, 0x24,
-    0x40, 0x4D, 0x8B, 0xA3, 0x10, 0x01, 0x00, 0x00, 0x4D, 0x85, 0xE4, 0x0F, 0x84, 0x95, 0x00, 0x00,
-    0x00, 0x4D, 0x8B, 0x9B, 0x08, 0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0x85, 0x00, 0x00,
-    0x00, 0x45, 0x31, 0xED, 0x4D, 0x39, 0xE5, 0x0F, 0x83, 0x2E, 0x00, 0x00, 0x00, 0x4D, 0x89, 0xE6,
-    0x4D, 0x29, 0xEE, 0x49, 0xC1, 0xEE, 0x01, 0x4D, 0x01, 0xEE, 0x4D, 0x89, 0xF2, 0x49, 0xC1, 0xE2,
-    0x05, 0x4D, 0x01, 0xDA, 0x4D, 0x8B, 0x12, 0x4C, 0x39, 0xD0, 0x4D, 0x0F, 0x42, 0xE6, 0x4D, 0x8D,
-    0x76, 0x01, 0x4D, 0x0F, 0x43, 0xEE, 0xE9, 0xC9, 0xFF, 0xFF, 0xFF, 0x4D, 0x85, 0xED, 0x0F, 0x84,
-    0x42, 0x00, 0x00, 0x00, 0x49, 0x83, 0xED, 0x01, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xEB, 0x49,
-    0x89, 0xC4, 0x4D, 0x8B, 0x2B, 0x4D, 0x29, 0xEC, 0x0F, 0x82, 0x28, 0x00, 0x00, 0x00, 0x4D, 0x8B,
-    0x6B, 0x08, 0x49, 0x29, 0xCD, 0x0F, 0x82, 0x1B, 0x00, 0x00, 0x00, 0x4D, 0x39, 0xEC, 0x0F, 0x87,
-    0x12, 0x00, 0x00, 0x00, 0x49, 0x8B, 0x43, 0x10, 0x4C, 0x01, 0xE0, 0x41, 0x5E, 0x41, 0x5D, 0x41,
-    0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B,
-    0x31, 0xC0, 0xC3]
-  | false => [
-    0x41, 0x53, 0x48, 0x85, 0xC9, 0x74, 0x0E, 0x4C, 0x8D, 0x59, 0xFF, 0x49, 0x01, 0xC3, 0x73, 0x05,
-    0x41, 0x5B, 0x31, 0xC0, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48,
-    0x83, 0xF8, 0x02, 0x58, 0x75, 0x32, 0x50, 0x89, 0xC0, 0x4C, 0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B,
-    0x9B, 0x80, 0x00, 0x00, 0x00, 0x49, 0x29, 0xCB, 0x72, 0x18, 0x4C, 0x39, 0xD8, 0x77, 0x13, 0x4C,
-    0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x5B, 0x78, 0x4C, 0x01, 0xD8, 0x48, 0x83, 0xC4, 0x08, 0x41,
-    0x5B, 0xC3, 0x58, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48, 0x83, 0xF8,
-    0x04, 0x58, 0x75, 0x35, 0x50, 0x89, 0xC0, 0x4C, 0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x9B, 0xA0,
-    0x00, 0x00, 0x00, 0x49, 0x29, 0xCB, 0x72, 0x1B, 0x4C, 0x39, 0xD8, 0x77, 0x16, 0x4C, 0x8B, 0x5C,
-    0x24, 0x28, 0x4D, 0x8B, 0x9B, 0x98, 0x00, 0x00, 0x00, 0x4C, 0x01, 0xD8, 0x48, 0x83, 0xC4, 0x08,
-    0x41, 0x5B, 0xC3, 0x58, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48, 0x83,
-    0xF8, 0x03, 0x58, 0x75, 0x35, 0x50, 0x89, 0xC0, 0x4C, 0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x9B,
-    0x90, 0x00, 0x00, 0x00, 0x49, 0x29, 0xCB, 0x72, 0x1B, 0x4C, 0x39, 0xD8, 0x77, 0x16, 0x4C, 0x8B,
-    0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x9B, 0x88, 0x00, 0x00, 0x00, 0x4C, 0x01, 0xD8, 0x48, 0x83, 0xC4,
-    0x08, 0x41, 0x5B, 0xC3, 0x58, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x4C, 0x8B, 0x5C, 0x24, 0x28,
-    0x4D, 0x8B, 0x9B, 0xA8, 0x00, 0x00, 0x00, 0x4C, 0x29, 0xD8, 0x72, 0x26, 0x4C, 0x8B, 0x5C, 0x24,
-    0x28, 0x4D, 0x8B, 0x5B, 0x70, 0x49, 0x29, 0xCB, 0x72, 0x18, 0x4C, 0x39, 0xD8, 0x77, 0x13, 0x4C,
-    0x8B, 0x5C, 0x24, 0x28, 0x4D, 0x8B, 0x5B, 0x68, 0x4C, 0x01, 0xD8, 0x48, 0x83, 0xC4, 0x08, 0x41,
-    0x5B, 0xC3, 0x58, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x41, 0x52, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56,
-    0x4C, 0x8B, 0x5C, 0x24, 0x40, 0x4D, 0x8B, 0xA3, 0x10, 0x01, 0x00, 0x00, 0x4D, 0x85, 0xE4, 0x0F,
-    0x84, 0x95, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0x9B, 0x08, 0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F,
-    0x84, 0x85, 0x00, 0x00, 0x00, 0x45, 0x31, 0xED, 0x4D, 0x39, 0xE5, 0x0F, 0x83, 0x2E, 0x00, 0x00,
-    0x00, 0x4D, 0x89, 0xE6, 0x4D, 0x29, 0xEE, 0x49, 0xC1, 0xEE, 0x01, 0x4D, 0x01, 0xEE, 0x4D, 0x89,
-    0xF2, 0x49, 0xC1, 0xE2, 0x05, 0x4D, 0x01, 0xDA, 0x4D, 0x8B, 0x12, 0x4C, 0x39, 0xD0, 0x4D, 0x0F,
-    0x42, 0xE6, 0x4D, 0x8D, 0x76, 0x01, 0x4D, 0x0F, 0x43, 0xEE, 0xE9, 0xC9, 0xFF, 0xFF, 0xFF, 0x4D,
-    0x85, 0xED, 0x0F, 0x84, 0x42, 0x00, 0x00, 0x00, 0x49, 0x83, 0xED, 0x01, 0x49, 0xC1, 0xE5, 0x05,
-    0x4D, 0x01, 0xEB, 0x49, 0x89, 0xC4, 0x4D, 0x8B, 0x2B, 0x4D, 0x29, 0xEC, 0x0F, 0x82, 0x28, 0x00,
-    0x00, 0x00, 0x4D, 0x8B, 0x6B, 0x08, 0x49, 0x29, 0xCD, 0x0F, 0x82, 0x1B, 0x00, 0x00, 0x00, 0x4D,
-    0x39, 0xEC, 0x0F, 0x87, 0x12, 0x00, 0x00, 0x00, 0x49, 0x8B, 0x43, 0x10, 0x4C, 0x01, 0xE0, 0x41,
-    0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,
-    0x41, 0x5A, 0x41, 0x5B, 0x31, 0xC0, 0xC3]
-
-set_option maxRecDepth 100000 in
-set_option maxHeartbeats 0 in
-/-- The load helper as a buffer triple: `loadHelperBytes` appended, no fixup, `pcOffs`
-    unchanged. -/
-theorem loadHelper_eq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
-    (hgap : cfg.enableStackFrameGaps = false) :
-    emitX64TranslateHelper ver cfg false b none =
-      ⟨CodeBuf.pushBytes b.bytes (loadHelperBytes ver.lowerRodataVaddr), b.pcOffs,
-        b.fixupData⟩ := by
-  cases hv : ver.lowerRodataVaddr <;> (
-    unfold emitX64TranslateHelper
-    simp only [hv,
-      emitPush64_eq, emitPop64_eq, emitTest64rr_eq, emitJccRel8_eq, emitJccRel32_eq,
-      emitJmpRel32_eq, emitLea64Disp_eq, emitAlu64rr_eq, emitAlu32rr_eq, emitAlu64ri32_eq,
-      emitAlu32ri32_eq, emitRet_eq, emitMov64rm_eq, emitMov32rm_eq, emitMov64rr_eq,
-      emitMov32rr_eq, emitShift64imm_eq, emitCmovcc64rr_eq,
-      CodeBuf.withBytes, pushBytes_pushBytes, CodeBuf.pushBytes_size, Nat.add_assoc,
-      set!_pushBytes, patchRel32At_pushBytes, natCast_add_sub, evalMapBytes, evalAppendBytes,
-      evalSetBytes, evalLengthBytes, evalSetLE32, Nat.reduceAdd, hgap, Bool.false_and,
-      Bool.false_eq_true, eq_self, ↓reduceIte, (by decide : ((2 : Int32) == 0) = false),
-      (by decide : ((4 : Int32) == 0) = false), (by decide : ((3 : Int32) == 0) = false),
-      (by decide : ((0 : Int32) == 0) = true)]
-    rfl)
-
-#trjitt_verify_axioms loadHelper_eq
-
-/-- The load helper sits at offset `off` of the image `buf`. It has no relocated field. -/
-def LoadHelperAt (lower : Bool) (buf : ByteArray) (off : Nat) : Prop :=
-  CodeBuf.SliceAt buf off (loadHelperBytes lower)
-
-theorem LoadHelperAt.of_emittedAt {ver : Version} {cfg : AgaveConfig} {b : CodeBuf}
-    {buf : ByteArray} {off : Nat} (hgap : cfg.enableStackFrameGaps = false)
-    (h : EmittedAt b (emitX64TranslateHelper ver cfg false b none) buf off) :
-    LoadHelperAt ver.lowerRodataVaddr buf off :=
-  sliceAt_of_emittedAt (by rw [loadHelper_eq ver cfg b hgap]) h
-
-/-- The two parts of the code at the `translateLoad` label: the fast path, then the helper. -/
-def LoadTargetAt (lower : Bool) (buf : ByteArray) (off : Nat) : Prop :=
-  ExtFastAt false buf off ∧ LoadHelperAt lower buf (off + (extFastBytes false).length)
-
-theorem sliceAt_append {buf : ByteArray} {off : Nat} {xs ys : List UInt8}
-    (h : CodeBuf.SliceAt buf off (xs ++ ys)) :
-    CodeBuf.SliceAt buf off xs ∧ CodeBuf.SliceAt buf (off + xs.length) ys := by
-  obtain ⟨hb, hg⟩ := h
-  rw [List.length_append] at hb
-  refine ⟨⟨by omega, fun i hi => ?_⟩, ⟨by omega, fun i hi => ?_⟩⟩
-  · rw [hg i (by rw [List.length_append]; omega), List.getElem_append_left hi]
-  · rw [Nat.add_assoc, hg (xs.length + i) (by rw [List.length_append]; omega),
-      List.getElem_append_right (by omega)]
-    simp
-
-/-- What the driver emits after marking `translateLoad`. -/
-def emitLoadTarget (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) : CodeBuf :=
-  emitX64TranslateHelper ver cfg false (emitX64ExtFast false b (frameOffCtx + 16)) none
-
-theorem emitLoadTarget_eq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
-    (hgap : cfg.enableStackFrameGaps = false) :
-    emitLoadTarget ver cfg b =
-      ⟨CodeBuf.pushBytes b.bytes (extFastBytes false ++ loadHelperBytes ver.lowerRodataVaddr),
-        b.pcOffs, b.fixupData⟩ := by
-  unfold emitLoadTarget
-  rw [loadHelper_eq ver cfg _ hgap, extFast_eq]
-  simp only [pushBytes_pushBytes]
-
-/-- Placement from the emission's bytes in any image, the relaxed one included. -/
-theorem LoadTargetAt.of_emittedAt {ver : Version} {cfg : AgaveConfig} {b : CodeBuf}
-    {buf : ByteArray} {off : Nat} (hgap : cfg.enableStackFrameGaps = false)
-    (h : EmittedAt b (emitLoadTarget ver cfg b) buf off) :
-    LoadTargetAt ver.lowerRodataVaddr buf off :=
-  sliceAt_append (sliceAt_of_emittedAt (by rw [emitLoadTarget_eq ver cfg b hgap]) h)
-
-/-- Placement in the unrelaxed image. -/
-theorem LoadTargetAt.of_applyX64Rel32Fixups {ver : Version} {cfg : AgaveConfig} {b cb : CodeBuf}
-    {off : Nat} (targetOffs : Array UInt32) (pcTableId : UInt32)
-    (hgap : cfg.enableStackFrameGaps = false)
-    (hem : EmittedAt b (emitLoadTarget ver cfg b) cb.bytes off)
-    (hdisj : ∀ f ∈ cb.fixups.toList, f.1.toNat + 4 ≤ off ∨
-      off + (extFastBytes false ++ loadHelperBytes ver.lowerRodataVaddr).length ≤ f.1.toNat) :
-    LoadTargetAt ver.lowerRodataVaddr (applyX64Rel32Fixups cb targetOffs pcTableId) off :=
-  sliceAt_append (sliceAt_applyX64Rel32Fixups_disjoint cb targetOffs pcTableId off _
-    (sliceAt_of_emittedAt (by rw [emitLoadTarget_eq ver cfg b hgap]) hem) hdisj)
-
-/-- The code of the label emitted into an empty buffer and resolved. -/
-theorem loadTargetAt_standalone (ver : Version) (cfg : AgaveConfig)
-    (hgap : cfg.enableStackFrameGaps = false) :
-    LoadTargetAt ver.lowerRodataVaddr
-      (applyX64Rel32Fixups (emitLoadTarget ver cfg {}) #[] 0) 0 := by
-  refine LoadTargetAt.of_applyX64Rel32Fixups (b := {}) #[] 0 hgap
-    (EmittedAt.of_isPrefix (Nat.zero_le _) (CodeBuf.IsPrefix.refl _)) ?_
-  intro f hf
-  have hemp : (emitLoadTarget ver cfg {}).fixups = #[] := by
-    rw [emitLoadTarget_eq ver cfg {} hgap]
-    exact (by decide : ({} : CodeBuf).fixups = #[])
-  rw [hemp] at hf
-  simp at hf
-
-#trjitt_verify_axioms loadTargetAt_standalone
-#trjitt_verify_axioms LoadTargetAt.of_emittedAt
-#trjitt_verify_axioms LoadTargetAt.of_applyX64Rel32Fixups
-
-/-- The test of `rax` against region tag `t`: `cmp rax, t`, or `test rax, rax` for tag 0. -/
-def TagP (P : Nat → List Byte → Prop) (k t k' : Nat) : Prop :=
-  (∃ imm : Int32, P k (alu64ri32 .cmp rax imm) ∧ k + (alu64ri32 .cmp rax imm).length = k' ∧
-    imm.toBitVec.signExtend 64 = BitVec.ofNat 64 t) ∨
-  (t = 0 ∧ P k (Trjitt.Emit.X64Encoder.test64rr rax rax) ∧ k + 3 = k')
-
-theorem TagP.imp {P Q : Nat → List Byte → Prop} {k t k' : Nat} (h : ∀ k bs, P k bs → Q k bs) :
-    TagP P k t k' → TagP Q k t k'
-  | .inl ⟨imm, c, r⟩ => .inl ⟨imm, h _ _ c, r⟩
-  | .inr ⟨h0, c, r⟩ => .inr ⟨h0, h _ _ c, r⟩
-
-/-- The bounds test and the two outcomes of a region attempt, from the offset in `rax` with the
-    address on the stack: `a` is the first instruction, `u` the subtraction of the width, `v` the
-    addition of the host pointer, `v + 10` the miss landing. -/
-structure TailCode (P : Nat → List Byte → Prop) (a u v : Nat) (ptrOff lenOff : Int32) : Prop where
-  ctx1 : P a (Trjitt.Emit.X64Encoder.mov64rm r11 rsp 40)
-  len  : P (a + 5) (Trjitt.Emit.X64Encoder.mov64rm r11 r11 lenOff)
-  sub  : P u (alu64rr .sub r11 rcx)
-  jb   : JccP P (u + 3) .b (u + 5) (v + 10)
-  cmpb : P (u + 5) (alu64rr .cmp rax r11)
-  ja   : JccP P (u + 8) .a (u + 10) (v + 10)
-  ctx2 : P (u + 10) (Trjitt.Emit.X64Encoder.mov64rm r11 rsp 40)
-  ptr  : P (u + 15) (Trjitt.Emit.X64Encoder.mov64rm r11 r11 ptrOff)
-  add  : P v (alu64rr .add rax r11)
-  drop : P (v + 3) (alu64ri32 .add rsp 8)
-  pop2 : P (v + 7) (Trjitt.Emit.X64Encoder.pop64 r11)
-  ret  : P (v + 9) Trjitt.Emit.X64Encoder.ret
-  pop3 : P (v + 10) (Trjitt.Emit.X64Encoder.pop64 rax)
-  ctx3 : P (v + 11) (Trjitt.Emit.X64Encoder.mov64rm r11 rsp 32)
-
-theorem TailCode.imp {P Q : Nat → List Byte → Prop} {a u v : Nat} {ptrOff lenOff : Int32}
-    (hi : ∀ k bs, P k bs → Q k bs) (c : TailCode P a u v ptrOff lenOff) :
-    TailCode Q a u v ptrOff lenOff := by
-  cases c
-  constructor <;> first | (apply hi; assumption) | (apply JccP.imp hi; assumption)
-
-/-- One region attempt by tag `t` at `k0`; the instruction after the tag test is at `p`. -/
-structure LRegionCode (P : Nat → List Byte → Prop) (k0 p u v t : Nat) (ptrOff lenOff : Int32) :
-    Prop where
-  push1 : P k0 (Trjitt.Emit.X64Encoder.push64 rax)
-  shr   : P (k0 + 1) (Trjitt.Emit.X64Encoder.shift64imm .shr rax 32)
-  tag   : TagP P (k0 + 5) t p
-  pop1  : P p (Trjitt.Emit.X64Encoder.pop64 rax)
-  jne   : JccP P (p + 1) .ne (p + 3) (v + 16)
-  push2 : P (p + 3) (Trjitt.Emit.X64Encoder.push64 rax)
-  zext  : P (p + 4) (Trjitt.Emit.X64Encoder.mov32rr rax rax)
-  tail  : TailCode P (p + 6) u v ptrOff lenOff
-
-theorem LRegionCode.imp {P Q : Nat → List Byte → Prop} {k0 p u v t : Nat} {ptrOff lenOff : Int32}
-    (hi : ∀ k bs, P k bs → Q k bs) (c : LRegionCode P k0 p u v t ptrOff lenOff) :
-    LRegionCode Q k0 p u v t ptrOff lenOff := by
-  cases c
-  constructor <;> first
-    | (apply hi; assumption) | (apply JccP.imp hi; assumption)
-    | (apply TagP.imp hi; assumption) | (apply TailCode.imp hi; assumption)
-
-/-- The attempt on `rodata` at the address `ctx.rodata_vaddr`. -/
-structure RodataCode (P : Nat → List Byte → Prop) (k0 u v : Nat) : Prop where
-  push : P k0 (Trjitt.Emit.X64Encoder.push64 rax)
-  ctx0 : P (k0 + 1) (Trjitt.Emit.X64Encoder.mov64rm r11 rsp 40)
-  base : P (k0 + 6) (Trjitt.Emit.X64Encoder.mov64rm r11 r11 0xA8)
-  sub0 : P (k0 + 13) (alu64rr .sub rax r11)
-  jb0  : JccP P (k0 + 16) .b (k0 + 18) (v + 10)
-  tail : TailCode P (k0 + 18) u v 0x68 0x70
-
-theorem RodataCode.imp {P Q : Nat → List Byte → Prop} {k0 u v : Nat}
-    (hi : ∀ k bs, P k bs → Q k bs) (c : RodataCode P k0 u v) : RodataCode Q k0 u v := by
-  cases c
-  constructor <;> first
-    | (apply hi; assumption) | (apply JccP.imp hi; assumption) | (apply TailCode.imp hi; assumption)
-
-/-- The table part of the load helper, at `K`. -/
-structure LExtCode (P : Nat → List Byte → Prop) (K : Nat) : Prop where
-  push10   : P K (Trjitt.Emit.X64Encoder.push64 r10)
-  push12   : P (K + 2) (Trjitt.Emit.X64Encoder.push64 r12)
-  push13   : P (K + 4) (Trjitt.Emit.X64Encoder.push64 r13)
-  push14   : P (K + 6) (Trjitt.Emit.X64Encoder.push64 r14)
-  ctx      : P (K + 8) (Trjitt.Emit.X64Encoder.mov64rm r11 rsp 64)
-  count    : P (K + 13) (Trjitt.Emit.X64Encoder.mov64rm r12 r11 0x110)
-  test_cnt : P (K + 20) (Trjitt.Emit.X64Encoder.test64rr r12 r12)
-  je_cnt   : JccP P (K + 23) .e (K + 29) (K + 178)
-  ptr      : P (K + 29) (Trjitt.Emit.X64Encoder.mov64rm r11 r11 0x108)
-  test_ptr : P (K + 36) (Trjitt.Emit.X64Encoder.test64rr r11 r11)
-  je_ptr   : JccP P (K + 39) .e (K + 45) (K + 178)
-  zero_lo  : P (K + 45) (alu32rr .xor r13 r13)
-  loop     : LoopCode P (K + 48) (K + 57) (K + 103)
-  test_lo  : P (K + 103) (Trjitt.Emit.X64Encoder.test64rr r13 r13)
-  je_lo    : JccP P (K + 106) .e (K + 112) (K + 178)
-  dec      : P (K + 112) (alu64ri32 .sub r13 1)
-  shl_ix   : P (K + 116) (Trjitt.Emit.X64Encoder.shift64imm .shl r13 5)
-  add_ix   : P (K + 120) (alu64rr .add r11 r13)
-  mov_off  : P (K + 123) (Trjitt.Emit.X64Encoder.mov64rr r12 rax)
-  load_vm  : P (K + 126) (Trjitt.Emit.X64Encoder.mov64rm r13 r11 0)
-  sub_off  : P (K + 129) (alu64rr .sub r12 r13)
-  jb_low   : JccP P (K + 132) .b (K + 138) (K + 178)
-  load_ln  : P (K + 138) (Trjitt.Emit.X64Encoder.mov64rm r13 r11 8)
-  sub_ln   : P (K + 142) (alu64rr .sub r13 rcx)
-  jb_ln    : JccP P (K + 145) .b (K + 151) (K + 178)
-  cmp_off  : P (K + 151) (alu64rr .cmp r12 r13)
-  ja_off   : JccP P (K + 154) .a (K + 160) (K + 178)
-  load_hp  : P (K + 160) (Trjitt.Emit.X64Encoder.mov64rm rax r11 16)
-  add_hp   : P (K + 164) (alu64rr .add rax r12)
-  hpop14   : P (K + 167) (Trjitt.Emit.X64Encoder.pop64 r14)
-  hpop13   : P (K + 169) (Trjitt.Emit.X64Encoder.pop64 r13)
-  hpop12   : P (K + 171) (Trjitt.Emit.X64Encoder.pop64 r12)
-  hpop10   : P (K + 173) (Trjitt.Emit.X64Encoder.pop64 r10)
-  hpop11   : P (K + 175) (Trjitt.Emit.X64Encoder.pop64 r11)
-  hret     : P (K + 177) Trjitt.Emit.X64Encoder.ret
-  fpop14   : P (K + 178) (Trjitt.Emit.X64Encoder.pop64 r14)
-  fpop13   : P (K + 180) (Trjitt.Emit.X64Encoder.pop64 r13)
-  fpop12   : P (K + 182) (Trjitt.Emit.X64Encoder.pop64 r12)
-  fpop10   : P (K + 184) (Trjitt.Emit.X64Encoder.pop64 r10)
-  fpop11   : P (K + 186) (Trjitt.Emit.X64Encoder.pop64 r11)
-  fxor     : P (K + 188) (alu32rr .xor rax rax)
-  fret     : P (K + 190) Trjitt.Emit.X64Encoder.ret
-
-theorem LExtCode.imp {P Q : Nat → List Byte → Prop} {K : Nat}
-    (hi : ∀ k bs, P k bs → Q k bs) (c : LExtCode P K) : LExtCode Q K := by
-  cases c
-  constructor <;> first
-    | (apply hi; assumption) | (apply JccP.imp hi; assumption) | (apply LoopCode.imp hi; assumption)
-
-/-- Offset of the table part. -/
-def loadExtOff (lower : Bool) : Nat := if lower then 276 else 280
-
-/-- The load helper, block by block. -/
-structure LoadHelperCode (P : Nat → List Byte → Prop) (lower : Bool) : Prop where
-  wrap  : WrapCode P
-  stack : LRegionCode P 26 35 53 72 2 0x78 0x80
-  input : LRegionCode P 88 97 115 137 4 0x98 0xA0
-  heap  : LRegionCode P 153 162 180 202 3 0x88 0x90
-  ro0   : lower = true → LRegionCode P 218 226 241 260 0 0x68 0x70
-  roV   : lower = false → RodataCode P 218 245 264
-  ext   : LExtCode P (loadExtOff lower)
-
-theorem LoadHelperCode.imp {P Q : Nat → List Byte → Prop} {lower : Bool}
-    (hi : ∀ k bs, P k bs → Q k bs) (c : LoadHelperCode P lower) : LoadHelperCode Q lower :=
-  ⟨c.wrap.imp hi, c.stack.imp hi, c.input.imp hi, c.heap.imp hi, fun h => (c.ro0 h).imp hi,
-    fun h => (c.roV h).imp hi, c.ext.imp hi⟩
-
-/-- The wrap guard and the regions both versions share. -/
-theorem loadHelperCode_shared {feat : Features} {s : State} {env : HostEnv} {off : Nat}
-    {lower : Bool}
-    (P : ∀ (k : Nat) (enc : List Byte),
-      ((loadHelperBytes lower).drop k).take enc.length = enc.map byteToU8 →
-      k + enc.length ≤ (loadHelperBytes lower).length → InsnAt feat s env off k enc) :
-    WrapCode (InsnAt feat s env off) ∧
-    LRegionCode (InsnAt feat s env off) 26 35 53 72 2 0x78 0x80 ∧
-    LRegionCode (InsnAt feat s env off) 88 97 115 137 4 0x98 0xA0 ∧
-    LRegionCode (InsnAt feat s env off) 153 162 180 202 3 0x88 0x90 := by
-  cases lower <;> exact
-    ⟨by constructor <;> exact P _ _ (by decide +kernel) (by decide +kernel),
-     { push1 := P _ _ (by decide +kernel) (by decide +kernel)
-       shr := P _ _ (by decide +kernel) (by decide +kernel)
-       pop1 := P _ _ (by decide +kernel) (by decide +kernel)
-       push2 := P _ _ (by decide +kernel) (by decide +kernel)
-       zext := P _ _ (by decide +kernel) (by decide +kernel)
-       tag := .inl ⟨2, (P _ _ (by decide +kernel) (by decide +kernel)), by decide +kernel, by decide +kernel⟩
-       jne := jcc8P 50 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-       tail := by exact
-         { ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
-           len := P _ _ (by decide +kernel) (by decide +kernel)
-           sub := P _ _ (by decide +kernel) (by decide +kernel)
-           cmpb := P _ _ (by decide +kernel) (by decide +kernel)
-           ctx2 := P _ _ (by decide +kernel) (by decide +kernel)
-           ptr := P _ _ (by decide +kernel) (by decide +kernel)
-           add := P _ _ (by decide +kernel) (by decide +kernel)
-           drop := P _ _ (by decide +kernel) (by decide +kernel)
-           pop2 := P _ _ (by decide +kernel) (by decide +kernel)
-           ret := P _ _ (by decide +kernel) (by decide +kernel)
-           pop3 := P _ _ (by decide +kernel) (by decide +kernel)
-           ctx3 := P _ _ (by decide +kernel) (by decide +kernel)
-           jb := jcc8P 24 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-           ja := jcc8P 19 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) } },
-     { push1 := P _ _ (by decide +kernel) (by decide +kernel)
-       shr := P _ _ (by decide +kernel) (by decide +kernel)
-       pop1 := P _ _ (by decide +kernel) (by decide +kernel)
-       push2 := P _ _ (by decide +kernel) (by decide +kernel)
-       zext := P _ _ (by decide +kernel) (by decide +kernel)
-       tag := .inl ⟨4, (P _ _ (by decide +kernel) (by decide +kernel)), by decide +kernel, by decide +kernel⟩
-       jne := jcc8P 53 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-       tail := by exact
-         { ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
-           len := P _ _ (by decide +kernel) (by decide +kernel)
-           sub := P _ _ (by decide +kernel) (by decide +kernel)
-           cmpb := P _ _ (by decide +kernel) (by decide +kernel)
-           ctx2 := P _ _ (by decide +kernel) (by decide +kernel)
-           ptr := P _ _ (by decide +kernel) (by decide +kernel)
-           add := P _ _ (by decide +kernel) (by decide +kernel)
-           drop := P _ _ (by decide +kernel) (by decide +kernel)
-           pop2 := P _ _ (by decide +kernel) (by decide +kernel)
-           ret := P _ _ (by decide +kernel) (by decide +kernel)
-           pop3 := P _ _ (by decide +kernel) (by decide +kernel)
-           ctx3 := P _ _ (by decide +kernel) (by decide +kernel)
-           jb := jcc8P 27 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-           ja := jcc8P 22 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) } },
-     { push1 := P _ _ (by decide +kernel) (by decide +kernel)
-       shr := P _ _ (by decide +kernel) (by decide +kernel)
-       pop1 := P _ _ (by decide +kernel) (by decide +kernel)
-       push2 := P _ _ (by decide +kernel) (by decide +kernel)
-       zext := P _ _ (by decide +kernel) (by decide +kernel)
-       tag := .inl ⟨3, (P _ _ (by decide +kernel) (by decide +kernel)), by decide +kernel, by decide +kernel⟩
-       jne := jcc8P 53 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-       tail := by exact
-         { ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
-           len := P _ _ (by decide +kernel) (by decide +kernel)
-           sub := P _ _ (by decide +kernel) (by decide +kernel)
-           cmpb := P _ _ (by decide +kernel) (by decide +kernel)
-           ctx2 := P _ _ (by decide +kernel) (by decide +kernel)
-           ptr := P _ _ (by decide +kernel) (by decide +kernel)
-           add := P _ _ (by decide +kernel) (by decide +kernel)
-           drop := P _ _ (by decide +kernel) (by decide +kernel)
-           pop2 := P _ _ (by decide +kernel) (by decide +kernel)
-           ret := P _ _ (by decide +kernel) (by decide +kernel)
-           pop3 := P _ _ (by decide +kernel) (by decide +kernel)
-           ctx3 := P _ _ (by decide +kernel) (by decide +kernel)
-           jb := jcc8P 27 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-           ja := jcc8P 22 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) } }⟩
-
-/-- Every instruction of the load helper is in place where its bytes are loaded. -/
-theorem loadHelperCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : ByteArray}
-    {off : Nat} {lower : Bool} (hload : CodeBuf.LoadedX64 feat s env.code.base buf)
-    (hlen : buf.size ≤ env.code.len) (h : LoadHelperAt lower buf off) :
-    LoadHelperCode (InsnAt feat s env off) lower := by
-  have P := insnAt_of_sliceAt hload hlen h
-  obtain ⟨h1, h2, h3, h4⟩ := loadHelperCode_shared P
-  cases lower
-  · refine ⟨h1, h2, h3, h4, fun h => (by cases h), fun _ => ?_, ?_⟩
-    · exact
-        { push := P _ _ (by decide +kernel) (by decide +kernel)
-          ctx0 := P _ _ (by decide +kernel) (by decide +kernel)
-          base := P _ _ (by decide +kernel) (by decide +kernel)
-          sub0 := P _ _ (by decide +kernel) (by decide +kernel)
-          jb0 := jcc8P 38 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          tail := by exact
-            { ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
-              len := P _ _ (by decide +kernel) (by decide +kernel)
-              sub := P _ _ (by decide +kernel) (by decide +kernel)
-              cmpb := P _ _ (by decide +kernel) (by decide +kernel)
-              ctx2 := P _ _ (by decide +kernel) (by decide +kernel)
-              ptr := P _ _ (by decide +kernel) (by decide +kernel)
-              add := P _ _ (by decide +kernel) (by decide +kernel)
-              drop := P _ _ (by decide +kernel) (by decide +kernel)
-              pop2 := P _ _ (by decide +kernel) (by decide +kernel)
-              ret := P _ _ (by decide +kernel) (by decide +kernel)
-              pop3 := P _ _ (by decide +kernel) (by decide +kernel)
-              ctx3 := P _ _ (by decide +kernel) (by decide +kernel)
-              jb := jcc8P 24 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-              ja := jcc8P 19 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) } }
-    · exact
-        { push10 := P _ _ (by decide +kernel) (by decide +kernel)
-          push12 := P _ _ (by decide +kernel) (by decide +kernel)
-          push13 := P _ _ (by decide +kernel) (by decide +kernel)
-          push14 := P _ _ (by decide +kernel) (by decide +kernel)
-          ctx := P _ _ (by decide +kernel) (by decide +kernel)
-          count := P _ _ (by decide +kernel) (by decide +kernel)
-          test_cnt := P _ _ (by decide +kernel) (by decide +kernel)
-          ptr := P _ _ (by decide +kernel) (by decide +kernel)
-          test_ptr := P _ _ (by decide +kernel) (by decide +kernel)
-          zero_lo := P _ _ (by decide +kernel) (by decide +kernel)
-          test_lo := P _ _ (by decide +kernel) (by decide +kernel)
-          dec := P _ _ (by decide +kernel) (by decide +kernel)
-          shl_ix := P _ _ (by decide +kernel) (by decide +kernel)
-          add_ix := P _ _ (by decide +kernel) (by decide +kernel)
-          mov_off := P _ _ (by decide +kernel) (by decide +kernel)
-          load_vm := P _ _ (by decide +kernel) (by decide +kernel)
-          sub_off := P _ _ (by decide +kernel) (by decide +kernel)
-          load_ln := P _ _ (by decide +kernel) (by decide +kernel)
-          sub_ln := P _ _ (by decide +kernel) (by decide +kernel)
-          cmp_off := P _ _ (by decide +kernel) (by decide +kernel)
-          load_hp := P _ _ (by decide +kernel) (by decide +kernel)
-          add_hp := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop14 := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop13 := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop12 := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop10 := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop11 := P _ _ (by decide +kernel) (by decide +kernel)
-          hret := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop14 := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop13 := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop12 := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop10 := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop11 := P _ _ (by decide +kernel) (by decide +kernel)
-          fxor := P _ _ (by decide +kernel) (by decide +kernel)
-          fret := P _ _ (by decide +kernel) (by decide +kernel)
-          je_cnt := jcc32P 149 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          je_ptr := jcc32P 133 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          je_lo := jcc32P 66 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          jb_low := jcc32P 40 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          jb_ln := jcc32P 27 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          ja_off := jcc32P 18 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          loop := by exact
-            { cmp_lh := P _ _ (by decide +kernel) (by decide +kernel)
-              mov_mid := P _ _ (by decide +kernel) (by decide +kernel)
-              sub_mid := P _ _ (by decide +kernel) (by decide +kernel)
-              shr_mid := P _ _ (by decide +kernel) (by decide +kernel)
-              add_mid := P _ _ (by decide +kernel) (by decide +kernel)
-              mov_ix := P _ _ (by decide +kernel) (by decide +kernel)
-              shl_ix := P _ _ (by decide +kernel) (by decide +kernel)
-              add_ix := P _ _ (by decide +kernel) (by decide +kernel)
-              load_vm := P _ _ (by decide +kernel) (by decide +kernel)
-              cmp_vm := P _ _ (by decide +kernel) (by decide +kernel)
-              cmovb := P _ _ (by decide +kernel) (by decide +kernel)
-              lea_inc := P _ _ (by decide +kernel) (by decide +kernel)
-              cmovae := P _ _ (by decide +kernel) (by decide +kernel)
-              jae := jcc32P 46 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-              jmp := jmp32P (-55) (P _ _ (by decide +kernel) (by decide +kernel)) (by decide +kernel) } }
-  · refine ⟨h1, h2, h3, h4, fun _ => ?_, fun h => (by cases h), ?_⟩
-    · exact
-        { push1 := P _ _ (by decide +kernel) (by decide +kernel)
-          shr := P _ _ (by decide +kernel) (by decide +kernel)
-          pop1 := P _ _ (by decide +kernel) (by decide +kernel)
-          push2 := P _ _ (by decide +kernel) (by decide +kernel)
-          zext := P _ _ (by decide +kernel) (by decide +kernel)
-          tag := .inr ⟨rfl, (P _ _ (by decide +kernel) (by decide +kernel)), rfl⟩
-          jne := jcc8P 47 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          tail := by exact
-            { ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
-              len := P _ _ (by decide +kernel) (by decide +kernel)
-              sub := P _ _ (by decide +kernel) (by decide +kernel)
-              cmpb := P _ _ (by decide +kernel) (by decide +kernel)
-              ctx2 := P _ _ (by decide +kernel) (by decide +kernel)
-              ptr := P _ _ (by decide +kernel) (by decide +kernel)
-              add := P _ _ (by decide +kernel) (by decide +kernel)
-              drop := P _ _ (by decide +kernel) (by decide +kernel)
-              pop2 := P _ _ (by decide +kernel) (by decide +kernel)
-              ret := P _ _ (by decide +kernel) (by decide +kernel)
-              pop3 := P _ _ (by decide +kernel) (by decide +kernel)
-              ctx3 := P _ _ (by decide +kernel) (by decide +kernel)
-              jb := jcc8P 24 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-              ja := jcc8P 19 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) } }
-    · exact
-        { push10 := P _ _ (by decide +kernel) (by decide +kernel)
-          push12 := P _ _ (by decide +kernel) (by decide +kernel)
-          push13 := P _ _ (by decide +kernel) (by decide +kernel)
-          push14 := P _ _ (by decide +kernel) (by decide +kernel)
-          ctx := P _ _ (by decide +kernel) (by decide +kernel)
-          count := P _ _ (by decide +kernel) (by decide +kernel)
-          test_cnt := P _ _ (by decide +kernel) (by decide +kernel)
-          ptr := P _ _ (by decide +kernel) (by decide +kernel)
-          test_ptr := P _ _ (by decide +kernel) (by decide +kernel)
-          zero_lo := P _ _ (by decide +kernel) (by decide +kernel)
-          test_lo := P _ _ (by decide +kernel) (by decide +kernel)
-          dec := P _ _ (by decide +kernel) (by decide +kernel)
-          shl_ix := P _ _ (by decide +kernel) (by decide +kernel)
-          add_ix := P _ _ (by decide +kernel) (by decide +kernel)
-          mov_off := P _ _ (by decide +kernel) (by decide +kernel)
-          load_vm := P _ _ (by decide +kernel) (by decide +kernel)
-          sub_off := P _ _ (by decide +kernel) (by decide +kernel)
-          load_ln := P _ _ (by decide +kernel) (by decide +kernel)
-          sub_ln := P _ _ (by decide +kernel) (by decide +kernel)
-          cmp_off := P _ _ (by decide +kernel) (by decide +kernel)
-          load_hp := P _ _ (by decide +kernel) (by decide +kernel)
-          add_hp := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop14 := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop13 := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop12 := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop10 := P _ _ (by decide +kernel) (by decide +kernel)
-          hpop11 := P _ _ (by decide +kernel) (by decide +kernel)
-          hret := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop14 := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop13 := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop12 := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop10 := P _ _ (by decide +kernel) (by decide +kernel)
-          fpop11 := P _ _ (by decide +kernel) (by decide +kernel)
-          fxor := P _ _ (by decide +kernel) (by decide +kernel)
-          fret := P _ _ (by decide +kernel) (by decide +kernel)
-          je_cnt := jcc32P 149 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          je_ptr := jcc32P 133 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          je_lo := jcc32P 66 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          jb_low := jcc32P 40 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          jb_ln := jcc32P 27 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          ja_off := jcc32P 18 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          loop := by exact
-            { cmp_lh := P _ _ (by decide +kernel) (by decide +kernel)
-              mov_mid := P _ _ (by decide +kernel) (by decide +kernel)
-              sub_mid := P _ _ (by decide +kernel) (by decide +kernel)
-              shr_mid := P _ _ (by decide +kernel) (by decide +kernel)
-              add_mid := P _ _ (by decide +kernel) (by decide +kernel)
-              mov_ix := P _ _ (by decide +kernel) (by decide +kernel)
-              shl_ix := P _ _ (by decide +kernel) (by decide +kernel)
-              add_ix := P _ _ (by decide +kernel) (by decide +kernel)
-              load_vm := P _ _ (by decide +kernel) (by decide +kernel)
-              cmp_vm := P _ _ (by decide +kernel) (by decide +kernel)
-              cmovb := P _ _ (by decide +kernel) (by decide +kernel)
-              lea_inc := P _ _ (by decide +kernel) (by decide +kernel)
-              cmovae := P _ _ (by decide +kernel) (by decide +kernel)
-              jae := jcc32P 46 (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-              jmp := jmp32P (-55) (P _ _ (by decide +kernel) (by decide +kernel)) (by decide +kernel) } }
-
-#trjitt_verify_axioms loadHelperCode_of_at
 
 /-! ## 2. One region attempt -/
 
@@ -924,62 +367,34 @@ theorem lext_hit (F : ExtFrame prof.feat X ctx lo n tab ext)
   kit_norm at h8
   exact ⟨_, _, _, by kit_norm_goal; exact h8, hf⟩
 
-/-- Entering the table part: with no entries the helper fails, otherwise control is at the head
-    of the search with `lo = 0` and `hi = n`. -/
-theorem lext_enter (F : ExtFrame prof.feat X ctx lo n tab ext)
-    (C : LExtCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) k0) {v11 : BitVec 64}
-    (h : Run X s ⟨Addr.add e k0, g, mem, vec, cf, zf⟩ (lo + 32) [v11]) :
-    ExecReach prof s (fun s' =>
-      (n = 0 ∧ ExtExit X lo g vec v11 0 s') ∨
-      (n ≠ 0 ∧ ∃ r14v mem' cf' zf',
-        Run X s' ⟨Addr.add e (k0 + 48),
-          searchRegs g (Addr.add X.stack.base lo) (g.get r10) tab (BitVec.ofNat 64 n)
-            (BitVec.ofNat 64 0) r14v,
-          mem', vec, cf', zf'⟩ lo [g.get r14, g.get r13, g.get r12, g.get r10, v11])) := by
-  have hX := F.act
-  have hin := F.slotIn
-  have hn := table_bound F.tabCanon
-  have hpre : ExecSteps prof 7 s (fun s' => ∃ mem', Run X s' ⟨Addr.add e (k0 + 23),
-      searchRegs g (Addr.add X.stack.base lo) (g.get r10) ctx (BitVec.ofNat 64 n) (g.get r13)
-        (g.get r14),
-      mem', vec, false, BitVec.ofNat 64 n &&& BitVec.ofNat 64 n == 0⟩ lo
-      [g.get r14, g.get r13, g.get r12, g.get r10, v11]) := by
-    kstep (Run.push hX h r10 (k0 + 2) C.push10 (F.pushW (lo + 24) (by omega) (by omega))) => s1 h1
-    kstep (Run.push hX h1 r12 (k0 + 4) C.push12 (F.pushW (lo + 16) (by omega) (by omega))) => s2 h2
-    kstep (Run.push hX h2 r13 (k0 + 6) C.push13 (F.pushW (lo + 8) (by omega) (by omega))) => s3 h3
-    kstep (Run.push hX h3 r14 (k0 + 8) C.push14 (F.pushW lo (by omega) (by omega))) => s4 h4
-    kstep (Run.load64 h4 r11 rsp 64 (k0 + 13) X.stack (lo + 64) ctx C.ctx hX.read (by omega)
-      (ea_off rfl sext_i32_64) ((h4.kept64 F.slotK).trans F.slot)) => s5 h5
-    kstep (Run.load64 h5 r12 r11 0x110 (k0 + 20) ⟨ctx, 0x118⟩ 0x110 (BitVec.ofNat 64 n) C.count
-      F.ctxR (show 0x110 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x110)
-      ((h5.kept64 (F.ctxK 0x110 8 (by decide))).trans F.count)) => s6 h6
-    refine (Run.reg h6 (K.test64rr h6.is r12 r12 (k0 + 23) (h6.code C.test_cnt)) rfl).mono ?_
-    intro s7 h7
-    exact ⟨_, by dsimp only [searchRegs]; kit_norm_goal; exact h7⟩
-  refine ExecReach.trans (ExecReach.of_steps hpre) ?_
-  rintro s7 ⟨m7, h7⟩
-  by_cases hn0 : n = 0
-  · have hz : (BitVec.ofNat 64 n &&& BitVec.ofNat 64 n == 0) = true := by subst hn0; rfl
-    refine ExecReach.trans (ExecReach.of_steps (Run.jcc_taken h7 C.je_cnt rfl (cc_e_t hz)
-      (C.fpop14.canon (by decide +kernel)))) ?_
-    intro s8 h8
-    exact (lext_fail F C h8).mono fun s' hs => Or.inl ⟨hn0, hs⟩
-  · have hz := ofNat_and_self_ne hn0 (by omega)
-    have htz := and_self_ne (F.tab_ne hn0)
-    dsimp only [searchRegs] at h7
-    refine ExecReach.of_steps (n := 5) ?_
-    kstep (Run.jcc_fall h7 C.je_cnt rfl (cc_e_f hz)) => s8 h8
-    kstep (Run.load64 h8 r11 r11 0x108 (k0 + 36) ⟨ctx, 0x118⟩ 0x108 tab C.ptr F.ctxR
-      (show 0x108 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x108)
-      ((h8.kept64 (F.ctxK 0x108 8 (by decide))).trans F.ptr)) => s9 h9
-    kreg h9 (K.test64rr h9.is r11 r11 (k0 + 39) (h9.code C.test_ptr)) => s10 h10
-    kstep (Run.jcc_fall h10 C.je_ptr rfl (cc_e_f htz)) => s11 h11
-    refine (Run.reg h11 (K.xor32rr h11.is r13 r13 (k0 + 48) (h11.code C.zero_lo))
-      (by kit_rsp)).mono ?_
-    intro s12 h12
-    kit_norm at h12
-    rw [xor_self_zext] at h12
-    exact Or.inr ⟨hn0, _, _, _, _, by dsimp only [searchRegs]; kit_norm_goal; exact h12⟩
+theorem LExtCode.pick {P : Nat → List Byte → Prop} {K : Nat} (C : LExtCode P K) :
+    PickCode P (K + 13) (K + 160) (K + 178) where
+  count := C.count
+  test_cnt := C.test_cnt
+  je_cnt := C.je_cnt
+  ptr := C.ptr
+  test_ptr := C.test_ptr
+  je_ptr := C.je_ptr
+  zero_lo := C.zero_lo
+  loop := C.loop
+  test_lo := C.test_lo
+  je_lo := C.je_lo
+  dec := C.dec
+  shl_ix := C.shl_ix
+  add_ix := C.add_ix
+  mov_off := C.mov_off
+  load_vm := C.load_vm
+  sub_off := C.sub_off
+  jb_low := C.jb_low
+  load_ln := C.load_ln
+  sub_ln := C.sub_ln
+  jb_ln := C.jb_ln
+  cmp_off := C.cmp_off
+  ja_off := C.ja_off
+
+theorem ExtFrame.pick (F : ExtFrame prof.feat X ctx lo n tab ext) :
+    PickFrame prof.feat X ctx n tab ext :=
+  ⟨F.ctxR, F.ctxK 0x110 8 (by decide), F.ctxK 0x108 8 (by decide), F.count, F.ptr, F.table, F.tab_ne⟩
 
 /-- The table part of the load helper: the host address in the entry that holds the access, or
     `0` when no entry does. -/
@@ -990,115 +405,27 @@ theorem lext_run (F : ExtFrame prof.feat X ctx lo n tab ext)
     ExecReach prof s (fun s' =>
       (∃ i, i < n ∧ InEntry g (ext i) ∧
         ExtExit X lo g vec v11 ((ext i).hostPtr + (g.get rax - (ext i).vmAddr)) s') ∨
-      ((∀ i, i < n → (∀ j, i < j → j < n → (g.get rax).toNat < (ext j).vmAddr.toNat) →
-          ¬ InEntry g (ext i)) ∧ ExtExit X lo g vec v11 0 s')) := by
-  have hn := table_bound F.tabCanon
-  have hfail : Addr.canonical prof.feat.la57 (Addr.add e (k0 + 178)) = true :=
-    C.fpop14.canon (by decide +kernel)
-  refine ExecReach.trans (lext_enter F C h) ?_
-  rintro s1 (⟨hn0, hx⟩ | ⟨hn0, r14v, m1, cf1, zf1, h1⟩)
-  · exact ExecReach.refl (Or.inr ⟨fun i hi => absurd hi (by omega), hx⟩)
-  refine ExecReach.trans (table_loop F.table C.loop (C.test_lo.canon (by decide +kernel)) hmono
-    n 0 n (by omega) (Nat.zero_le _) (Nat.le_refl _) (fun j hj => absurd hj (Nat.not_lt_zero _))
-    (fun j hj hjn => absurd hjn (by omega)) s1 _ _ m1 _ _ h1) ?_
-  rintro s2 ⟨c, r10v, r12v, r14v', cf2, zf2, hcn, hbelow, habove, h2⟩
-  rcases Nat.eq_zero_or_pos c with hc0 | hcpos
-  · subst hc0
-    dsimp only [searchRegs] at h2
-    refine ExecReach.trans (ExecReach.of_steps
-      (Run.reg h2 (K.test64rr h2.is r13 r13 (k0 + 106) (h2.code C.test_lo)) rfl)) ?_
-    intro s3 h3
-    refine ExecReach.trans (ExecReach.of_steps (Run.jcc_taken h3 C.je_lo rfl
-      (cc_e_t (show (BitVec.ofNat 64 0 &&& BitVec.ofNat 64 0 == 0) = true from rfl)) hfail)) ?_
-    intro s4 h4
-    refine (lext_fail F C h4).mono fun s' hs => Or.inr ⟨fun i hi _ hin => ?_, hs⟩
-    have := habove i (Nat.zero_le _) hi
-    have := hin.1
-    omega
-  obtain ⟨i, rfl⟩ : ∃ i, c = i + 1 := ⟨c - 1, by omega⟩
-  have hi : i < n := by omega
-  have hle : (ext i).vmAddr.toNat ≤ (g.get rax).toNat := hbelow i (Nat.lt_succ_self i)
-  have huniq : ¬ InEntry g (ext i) → ∀ j, j < n →
-      (∀ q, j < q → q < n → (g.get rax).toNat < (ext q).vmAddr.toNat) → ¬ InEntry g (ext j) := by
-    intro hno j hj hlast hin
-    rcases Nat.lt_trichotomy j i with hlt | heq | hgt
-    · have := hlast i hlt hi; omega
-    · subst heq; exact hno hin
-    · have := habove j (by omega) hj
-      have := hin.1
-      omega
-  have hz := ofNat_and_self_ne (x := i + 1) (by omega) (by omega)
-  have hpre : ExecSteps prof 11 s2 (fun s' => Run X s' ⟨Addr.add e (k0 + 145),
-      searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i))
-        (g.get rax - (ext i).vmAddr) ((ext i).len - g.get rcx) r14v', m1, vec,
-      decide ((ext i).len.toNat < (g.get rcx).toNat), (ext i).len == g.get rcx⟩ lo
-      [g.get r14, g.get r13, g.get r12, g.get r10, v11]) := by
-    dsimp only [searchRegs] at h2
-    kit_norm at hle
-    kreg h2 (K.test64rr h2.is r13 r13 (k0 + 106) (h2.code C.test_lo)) => s3 h3
-    kstep (Run.jcc_fall h3 C.je_lo rfl (cc_e_f hz)) => s4 h4
-    kreg h4 (K.sub64ri h4.is r13 1 (k0 + 116) (h4.code C.dec)) => s5 h5
-    rw [sext_i32_1, ofNat_sub_ofNat (by omega) (by omega), show i + 1 - 1 = i by omega] at h5
-    kregx h5 (K.shift64imm h5.is .shl r13 5 (k0 + 120) (h5.code C.shl_ix)) => s6 h6
-    rw [evalShl5, ofNat_shl5] at h6
-    kreg h6 (K.add64rr h6.is r11 r13 (k0 + 123) (h6.code C.add_ix)) => s7 h7
-    kreg h7 (K.mov64rr h7.is r12 rax (k0 + 126) (h7.code C.mov_off)) => s8 h8
-    kstep (Run.load64 h8 r13 r11 0 (k0 + 129) ⟨tab, 32 * n⟩ (32 * i) (ext i).vmAddr C.load_vm F.tabR
-      (show 32 * i + 8 ≤ 32 * n by omega) (ea_tab' tab _) (F.table.load_vm h8 hi)) => s9 h9
-    kreg h9 (K.sub64rr h9.is r12 r13 (k0 + 132) (h9.code C.sub_off)) => s10 h10
-    kstep (Run.jcc_fall h10 C.jb_low rfl (cc_b_f (decide_eq_false (by omega)))) => s11 h11
-    kstep (Run.load64 h11 r13 r11 8 (k0 + 142) ⟨tab, 32 * n⟩ (32 * i + 8) (ext i).len C.load_ln
-      F.tabR (show 32 * i + 8 + 8 ≤ 32 * n by omega) (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_8)
-      (F.table.load_len h11 hi)) => s12 h12
-    refine (Run.reg h12 (K.sub64rr h12.is r13 rcx (k0 + 145) (h12.code C.sub_ln))
-      (by kit_rsp)).mono ?_
-    intro s13 h13
-    dsimp only [searchRegs]
-    kit_norm_goal
-    exact h13
+      (NoEntry g n ext ∧ ExtExit X lo g vec v11 0 s')) := by
+  have hX := F.act
+  have hin := F.slotIn
+  have hpre : ExecSteps prof 5 s (fun s' => ∃ mem', Run X s' ⟨Addr.add e (k0 + 13),
+      searchRegs g (Addr.add X.stack.base lo) (g.get r10) ctx (g.get r12) (g.get r13) (g.get r14),
+      mem', vec, cf, zf⟩ lo [g.get r14, g.get r13, g.get r12, g.get r10, v11]) := by
+    kstep (Run.push hX h r10 (k0 + 2) C.push10 (F.pushW (lo + 24) (by omega) (by omega))) => s1 h1
+    kstep (Run.push hX h1 r12 (k0 + 4) C.push12 (F.pushW (lo + 16) (by omega) (by omega))) => s2 h2
+    kstep (Run.push hX h2 r13 (k0 + 6) C.push13 (F.pushW (lo + 8) (by omega) (by omega))) => s3 h3
+    kstep (Run.push hX h3 r14 (k0 + 8) C.push14 (F.pushW lo (by omega) (by omega))) => s4 h4
+    refine (Run.load64 h4 r11 rsp 64 (k0 + 13) X.stack (lo + 64) ctx C.ctx hX.read (by omega)
+      (ea_off rfl sext_i32_64) ((h4.kept64 F.slotK).trans F.slot)).mono ?_
+    intro s5 h5
+    kit_norm at h5
+    exact ⟨_, by dsimp only [searchRegs]; kit_norm_goal; exact h5⟩
   refine ExecReach.trans (ExecReach.of_steps hpre) ?_
-  intro s3 h3
-  by_cases hb : (ext i).len.toNat < (g.get rcx).toNat
-  · refine ExecReach.trans (ExecReach.of_steps
-      (Run.jcc_taken h3 C.jb_ln rfl (cc_b_t (decide_eq_true hb)) hfail)) ?_
-    intro s4 h4
-    exact (lext_fail F C h4).mono fun s' hs =>
-      Or.inr ⟨huniq (fun hin => absurd hin.2.1 (Nat.not_le_of_lt hb)), hs⟩
-  have hpre2 : ExecSteps prof 2 s3 (fun s' => Run X s' ⟨Addr.add e (k0 + 154),
-      searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i))
-        (g.get rax - (ext i).vmAddr) ((ext i).len - g.get rcx) r14v', m1, vec,
-      decide ((g.get rax - (ext i).vmAddr).toNat < ((ext i).len - g.get rcx).toNat),
-      g.get rax - (ext i).vmAddr == (ext i).len - g.get rcx⟩ lo
-      [g.get r14, g.get r13, g.get r12, g.get r10, v11]) := by
-    dsimp only [searchRegs] at h3
-    kstep (Run.jcc_fall h3 C.jb_ln rfl (cc_b_f (decide_eq_false hb))) => s4 h4
-    exact (Run.reg h4 (K.cmp64rr h4.is r12 r13 (k0 + 154) (h4.code C.cmp_off)) rfl).mono
-      fun s5 h5 => h5
-  refine ExecReach.trans (ExecReach.of_steps hpre2) ?_
-  intro s5 h5
-  by_cases ha : ((ext i).len - g.get rcx).toNat < (g.get rax - (ext i).vmAddr).toNat
-  · have hcf : decide ((g.get rax - (ext i).vmAddr).toNat <
-        ((ext i).len - g.get rcx).toNat) = false := decide_eq_false (by omega)
-    have hzf : (g.get rax - (ext i).vmAddr == (ext i).len - g.get rcx) = false := by
-      apply beq_eq_false_iff_ne.mpr
-      intro heq
-      rw [heq] at ha
-      exact Nat.lt_irrefl _ ha
-    refine ExecReach.trans (ExecReach.of_steps
-      (Run.jcc_taken h5 C.ja_off rfl (cc_a_t hcf hzf) hfail)) ?_
-    intro s6 h6
-    exact (lext_fail F C h6).mono fun s' hs =>
-      Or.inr ⟨huniq (fun hin => absurd hin.2.2 (Nat.not_le_of_lt ha)), hs⟩
-  · have hbe : decide ((g.get rax - (ext i).vmAddr).toNat <
-        ((ext i).len - g.get rcx).toNat) = true ∨
-        (g.get rax - (ext i).vmAddr == (ext i).len - g.get rcx) = true := by
-      by_cases hlt : (g.get rax - (ext i).vmAddr).toNat < ((ext i).len - g.get rcx).toNat
-      · exact Or.inl (decide_eq_true hlt)
-      · exact Or.inr (beq_iff_eq.mpr (BitVec.eq_of_toNat_eq (by omega)))
-    refine ExecReach.trans (ExecReach.of_steps (Run.jcc_fall h5 C.ja_off rfl (cc_a_f hbe))) ?_
-    intro s6 h6
-    exact (lext_hit F C hi h6).mono fun s' hs =>
-      Or.inl ⟨i, hi, ⟨hle, by omega, by omega⟩, hs⟩
+  rintro s1 ⟨m1, h1⟩
+  refine ExecReach.trans (pick_run F.pick C.pick (C.fpop14.canon (by decide +kernel)) hmono h1) ?_
+  rintro s2 (⟨i, _, _, _, _, _, hi, hb, h2⟩ | ⟨hno, _, _, _, _, _, _, _, h2⟩)
+  · exact (lext_hit F C hi h2).mono fun s' hs => Or.inl ⟨i, hi, hb, hs⟩
+  · exact (lext_fail F C h2).mono fun s' hs => Or.inr ⟨hno, hs⟩
 
 end Ext
 
@@ -1487,14 +814,14 @@ theorem load_target_translate (prof : Profile) (ver : Version) (cfg : AgaveConfi
     exact ⟨res, hx.returned hE, hx.vec, hf.check,
       loadTranslated_of_out (mapped_of_frame hm hE.env hhi hpk hf) hfix hcfg hout⟩
   refine ExecReach.trans (ext_fast_loaded prof ver env L m s buf off hi _ addr false hload hlen
-    hat.1 hE hrip hrax hm) ?_
+    hat.1 hE.fast hrip hrax hm) ?_
   rintro s1 (⟨i, hi', hle, hb, _, hx⟩ | ⟨hfall, hE1, hm1⟩)
   · exact ExecReach.refl (done hx (Or.inr (Or.inl ⟨i, hi', hle, hb, rfl⟩)))
-  · refine (load_helper prof ver env L m s1 _ hi _ addr hE1 hfall.rip
+  · refine (load_helper prof ver env L m s1 _ hi _ addr hE1.entry hfall.rip
       (by rw [hfall.gpr]; exact hrax)
-      (loadHelperCode_of_at (hfall.loaded hE hlen hload) hlen hat.2) hm1).mono ?_
+      (loadHelperCode_of_at (hfall.loaded hE.fast hlen hload) hlen hat.2) hm1).mono ?_
     rintro s' ⟨res, hx, hout⟩
-    exact done (hfall.exit hE hx) hout
+    exact done (hfall.exit hE.fast hx) hout
 
 #trjitt_verify_axioms load_target_translate
 
@@ -1520,7 +847,7 @@ theorem store_prefix (prof : Profile) (ver : Version) (cfg : AgaveConfig)
         (∀ (feat : Features) (pk : BitVec 32) (acc : Access) (a : Addr),
         s'.proc.mm.mem.check feat pk acc a = s.proc.mm.mem.check feat pk acc a))) := by
   have hhi : hi ≤ env.stack.len := by have := hE.top; omega
-  refine (ext_fast_loaded prof ver env L m s buf off hi _ addr true hload hlen hat hE hrip hrax
+  refine (ext_fast_loaded prof ver env L m s buf off hi _ addr true hload hlen hat hE.fast hrip hrax
     hm).mono ?_
   rintro s' (⟨i, hi', hle, hb, hfl, hx⟩ | ⟨hfall, hE1, hm1⟩)
   · obtain ⟨hpk, hf⟩ := hx.frame
@@ -1550,7 +877,7 @@ theorem store_prefix (prof : Profile) (ver : Version) (cfg : AgaveConfig)
         ⟨_, _, .ext i hi', rfl, hb⟩, ?_⟩
       intro s'' hmem hpk'
       exact X64StoreFaultGuest.guestMapped_store_ext hm' henv' hi' v hb hmem hpk'
-  · exact Or.inr ⟨hfall, hE1, hm1, hfall.loaded hE hlen hload, hfall.pkru, hfall.frame.check⟩
+  · exact Or.inr ⟨hfall, hE1.entry, hm1, hfall.loaded hE.fast hlen hload, hfall.pkru, hfall.frame.check⟩
 
 #trjitt_verify_axioms store_prefix
 

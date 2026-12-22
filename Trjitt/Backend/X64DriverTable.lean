@@ -271,10 +271,11 @@ class Dyn (B : Nat) (s t : EmitState) (tid : UInt32) : Prop where
   dyn : Small t → Good B s → DynId B t tid
 
 /-- An id parameter known to be dynamic in the state the emitter starts from. -/
-class DynAt (B : Nat) (s : EmitState) (tid : UInt32) : Prop where
+structure DynAt (B : Nat) (s : EmitState) (tid : UInt32) : Prop where
   dyn : Small s → Good B s → DynId B s tid
 
-instance dyn_of_at {B : Nat} {s t : EmitState} {tid : UInt32} [h : DynAt B s tid]
+/-- It stays dynamic in every state reached from there. As a local instance this lets the walk find it. -/
+theorem DynAt.all {B : Nat} {s : EmitState} {tid : UInt32} (h : DynAt B s tid) (t : EmitState)
     [w : Walk B s t] : Dyn B s t tid :=
   ⟨fun hS hg => (h.dyn (w.small hS) hg).mono w.size⟩
 

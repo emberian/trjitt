@@ -81,7 +81,7 @@ theorem walk_faultList {B : Nat} (s : EmitState) (l : List FaultStubTask) (hl : 
     Walk B s (l.foldl (fun s f => faultNext ir inp f s) s) := by
   refine walk_list_foldl_mem _ _ (fun u f hf hu => ?_) _ (Walk.refl B s)
   haveI := hu
-  haveI : DynAt B s f.targetId := ⟨fun _ hg => hg.ids.fault f (hl f hf)⟩
+  haveI := (⟨fun _ hg => hg.ids.fault f (hl f hf)⟩ : DynAt B s f.targetId).all
   unfold faultNext; dsimp only; infer_instance
 
 end Stubs

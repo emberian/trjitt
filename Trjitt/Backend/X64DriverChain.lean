@@ -159,7 +159,7 @@ theorem walk_block (i : Nat) (h : HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
     | true => simp only [↓reduceIte, labelSt]; infer_instance
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
-      haveI : DynAt (fixedIds ir inp)
+      have hd : DynAt (fixedIds ir inp)
           ((labelSt ir inp i).markTargetHere (inp.block i).startPc)
           (est ir inp i).allocTarget.2 := by
         refine ⟨fun hS _ => ?_⟩
@@ -168,6 +168,7 @@ theorem walk_block (i : Nat) (h : HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
         unfold labelSt blockHead
         simp only [hc, Bool.false_eq_true, ↓reduceIte]
         rw [withCb_tasks, alloc_size]; omega
+      haveI := hd.all
       change Walk _ _ ((clearWindows (((labelSt ir inp i).markTargetHere _).withCb _) _).markTargetHere _)
       infer_instance
   exact walk_blockRest (h := hopen) ir _ _ _ _ _ _ _ _ _ _ _ hbody

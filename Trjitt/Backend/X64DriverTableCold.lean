@@ -54,9 +54,11 @@ theorem walk_array_foldl_mem {B : Nat} {s : EmitState} {α : Type}
 /-! ## Deopt slices -/
 
 theorem walk_deoptNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64Stream.Input)
-    (t : ColdDeoptTask) (st : EmitState) [h : Walk B s st] [DynAt B s t.targetId]
-    [DynAt B s t.rejoinTgt] (hext : ∀ x, t.external = some x → DynAt B s x.1) :
+    (t : ColdDeoptTask) (st : EmitState) [h : Walk B s st] (ht : DynAt B s t.targetId)
+    (hr : DynAt B s t.rejoinTgt) (hext : ∀ x, t.external = some x → DynAt B s x.1) :
     Walk B s (deoptNext ir inp t st) := by
+  haveI := ht.all
+  haveI := hr.all
   unfold deoptNext
   cases h2 : t.external with
   | none =>
@@ -66,7 +68,7 @@ theorem walk_deoptNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64S
       (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
   | some x =>
     obtain ⟨miss, after, helper⟩ := x
-    haveI : DynAt B s miss := hext _ h2
+    haveI := (show DynAt B s miss from hext _ h2).all
     cases h1 : t.loopOoc <;>
       simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte,
         Id.run_pure, Id.run_bind] <;>
@@ -77,9 +79,7 @@ theorem walk_deoptPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (s
   unfold deoptPhase
   refine walk_array_foldl_mem _ _ (fun u t ht hu => ?_) _ (Walk.refl B st)
   haveI := hu
-  haveI : DynAt B st t.targetId := ⟨fun _ hg => (hg.ids.deopt t ht).1⟩
-  haveI : DynAt B st t.rejoinTgt := ⟨fun _ hg => (hg.ids.deopt t ht).2.1⟩
-  exact walk_deoptNext ir inp t u fun x hx => ⟨fun _ hg => (hg.ids.deopt t ht).2.2 x hx⟩
+  exact walk_deoptNext ir inp t u ⟨fun _ hg => (hg.ids.deopt t ht).1⟩ ⟨fun _ hg => (hg.ids.deopt t ht).2.1⟩ fun x hx => ⟨fun _ hg => (hg.ids.deopt t ht).2.2 x hx⟩
 
 /-! ## Out-of-compute descriptors -/
 
@@ -151,8 +151,9 @@ theorem walk_midPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st 
   · exact Walk.refl B st
 
 theorem walk_sharedNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64Stream.Input)
-    (key : SharedStub) (tid : UInt32) (st : EmitState) [h : Walk B s st] [DynAt B s tid] :
+    (key : SharedStub) (tid : UInt32) (st : EmitState) [h : Walk B s st] (hd : DynAt B s tid) :
     Walk B s (sharedNext ir inp key tid st) := by
+  haveI := hd.all
   unfold sharedNext
   cases key <;> dsimp only <;> infer_instance
 
@@ -161,16 +162,15 @@ theorem walk_sharedStubs (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (
     Walk B st (st.sharedStubs.toList.foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st) := by
   refine walk_list_foldl_mem _ _ (fun u kt hkt hu => ?_) _ (Walk.refl B st)
   haveI := hu
-  haveI : DynAt B st kt.2 := ⟨fun _ hg =>
+  exact walk_sharedNext ir inp kt.1 kt.2 u ⟨fun _ hg =>
     hg.ids.shared kt.1 kt.2 (Std.HashMap.mem_toList_iff_getElem?_eq_some.mp hkt)⟩
-  exact walk_sharedNext ir inp kt.1 kt.2 u
 
 theorem walk_exitPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
     Walk B st (exitPhase ir inp st) := by
   unfold exitPhase
   refine walk_array_foldl_mem _ _ (fun u e he hu => ?_) _ (Walk.refl B st)
   haveI := hu
-  haveI : DynAt B st e.targetId := ⟨fun _ hg => hg.ids.exit e he⟩
+  haveI := (⟨fun _ hg => hg.ids.exit e he⟩ : DynAt B st e.targetId).all
   unfold exitNext; dsimp only; infer_instance
 
 theorem walk_faultPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
@@ -178,7 +178,7 @@ theorem walk_faultPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (s
   unfold faultPhase
   refine walk_array_foldl_mem _ _ (fun u f hf hu => ?_) _ (Walk.refl B st)
   haveI := hu
-  haveI : DynAt B st f.targetId := ⟨fun _ hg => hg.ids.fault f hf⟩
+  haveI := (⟨fun _ hg => hg.ids.fault f hf⟩ : DynAt B st f.targetId).all
   unfold faultNext; dsimp only; infer_instance
 
 #trjitt_verify_axioms walk_deoptPhase

@@ -236,7 +236,7 @@ theorem walk_emitX64Slice {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : 
     cases hx : ((X64Xmm.hint xmm sl.startPc.toNat).first.xmm == 0) <;>
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split <;> infer_instance
   | some id =>
-    haveI : DynAt B s id := ⟨hb id rfl⟩
+    haveI := (⟨hb id rfl⟩ : DynAt B s id).all
     dsimp only
     cases hx : ((X64Xmm.hint xmm sl.startPc.toNat).first.xmm == 0) <;>
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split <;> infer_instance

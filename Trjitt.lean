@@ -260,6 +260,8 @@ import Trjitt.Backend.Arm64StoreCall
 import Trjitt.Backend.Arm64ServingHost
 import Trjitt.Backend.Arm64StxSlot
 import Trjitt.Backend.Arm64MemInv
+import Trjitt.Backend.Arm64DivHost
+import Trjitt.Backend.Arm64OpSimDiv
 import Trjitt.Backend.X64TotalSim
 import Trjitt.Backend.X64SysKit
 import Trjitt.Backend.X64SyscallHost

@@ -58,7 +58,8 @@ typedef struct {
   uint64_t  tag;                /* first 8 bytes of instruction data */
   int       is_root;
   uint32_t  img;                /* word offset of its ZONE_PRIV image */
-  uint32_t  transfer;           /* callee layouts: word offset of the in-place transfer's description, 0: none */
+  uint32_t  transfer;           /* callee layouts: word offset of the in-place call's description, 0: none */
+  int       event_open;         /* may be an event call once the memo has the addresses it derives */
 } pattern_t;
 
 typedef struct {
@@ -1230,6 +1231,286 @@ static uint32_t token_transfer(trjitt_gpu_quote_t *q, const pattern_t *parent, c
   return at;
 }
 
+/* ---------------------------------------------------------------- calls that only announce something */
+
+/* Anchor's emit_cpi! ends an instruction with a call into its own program that checks who signed and
+   returns: the event is the instruction data itself. This runs such a call here once, with every byte
+   that can differ between lanes marked: instruction data behind the 8-byte tag, lamports, account data
+   from the caller. If it returns 0 and no branch, address, length or call target on the way depended
+   on a marked byte, and nothing was written outside its own stack, heap and the serializer's scratch
+   word of an account, then every call with this layout and tag does exactly the same and costs the
+   same. Whatever this does not know (most syscalls, faults, other sBPF versions) is a no. */
+static const uint32_t *memo_find(trjitt_gpu_quote_t *q, const uint32_t *key, uint32_t kw);
+typedef struct {
+  uint8_t *b, *mark;
+  uint64_t base;
+  uint32_t len;
+} span_t;
+typedef struct {
+  span_t   s[4];            /* program, stack, heap, input */
+  trjitt_gpu_quote_t *q;
+  const pattern_t *p;
+  int      ask_later;       /* it derives an address the memo does not have yet */
+  uint64_t r[11];
+  uint8_t  m[11];
+} dry_t;
+enum { DRY_STEPS = 20000, DRY_STACK = 64 * 4096 };
+static const uint8_t k_event_tag[8] = {0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d};
+
+static int dry_find(const dry_t *d, uint64_t a, uint64_t n, int write, const span_t **s, uint32_t *at) {
+  for (int k = 0; k < 4; k++) {
+    if (a < d->s[k].base || a - d->s[k].base > d->s[k].len || n > d->s[k].len - (a - d->s[k].base)) continue;
+    *s = &d->s[k];
+    *at = (uint32_t)(a - d->s[k].base);
+    if (write && k == 0) return 0;
+    if (k == 3 && n) {
+      /* inside one mapped range; stores only to the four bytes an account header has to spare */
+      int in = 0;
+      for (uint32_t i = 0; i < d->p->n_regions && !in; i++) in = *at >= d->p->regions[i].off && *at + n <= (uint64_t)d->p->regions[i].off + d->p->regions[i].len;
+      if (in && write) {
+        in = 0;
+        for (uint32_t i = 0; i < d->p->n_accts && !in; i++) in = *at >= d->p->accts[i].v_off + 4u && *at + n <= d->p->accts[i].v_off + 8u;
+      }
+      return in;
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static int dry_syscall(dry_t *d, uint32_t id, uint64_t *cost) {
+  const uint64_t *r = d->r;
+  const span_t *x, *y, *z;
+  uint32_t a, b, c;
+  if (id == ACO_SYS_MEMCPY || id == ACO_SYS_MEMSET || id == ACO_SYS_MEMCMP) {
+    if (d->m[1] || d->m[2] || d->m[3] || r[3] > 4096u) return 0;
+    uint32_t n = (uint32_t)r[3];
+    *cost += n / 250u > 10u ? n / 250u : 10u;
+    if (id == ACO_SYS_MEMSET) {
+      if (!dry_find(d, r[1], n, 1, &x, &a)) return 0;
+      memset(x->b + a, (int)(r[2] & 255u), n);
+      memset(x->mark + a, 0, n);
+    } else if (id == ACO_SYS_MEMCPY) {
+      if (!dry_find(d, r[1], n, 1, &x, &a) || !dry_find(d, r[2], n, 0, &y, &b) || (r[1] < r[2] + n && r[2] < r[1] + n)) return 0;
+      memcpy(x->b + a, y->b + b, n);
+      memcpy(x->mark + a, y->mark + b, n);
+    } else {
+      if (d->m[4] || !dry_find(d, r[1], n, 0, &x, &a) || !dry_find(d, r[2], n, 0, &y, &b) || !dry_find(d, r[4], 4, 1, &z, &c)) return 0;
+      uint8_t any = 0;
+      int32_t diff = 0;
+      for (uint32_t i = 0; i < n; i++) {
+        any |= x->mark[a + i] | y->mark[b + i];
+        if (!diff) diff = (int32_t)x->b[a + i] - (int32_t)y->b[b + i];
+      }
+      memcpy(z->b + c, &diff, 4);
+      memset(z->mark + c, any, 4);
+    }
+  } else if (id == ACO_SYS_TRY_FIND_PROGRAM_ADDRESS) {
+    /* From the program-address memo, under the key pdaKey() in aco_runtime.glsl builds */
+    uint32_t key[ACO_MEMO_RECORD_WORDS] = {0}, kw = 13;
+    if (d->m[1] || d->m[2] || d->m[3] || d->m[4] || d->m[5] || r[2] > 15u || !dry_find(d, r[1], r[2] * 16u, 0, &x, &a) ||
+        !dry_find(d, r[3], 32, 0, &y, &b)) return 0;
+    for (uint32_t i = 0; i < 32u; i++) if (y->mark[b + i]) return 0;
+    memcpy(key + 5, y->b + b, 32);
+    for (uint32_t i = 0; i < (uint32_t)r[2]; i++) {
+      uint64_t v[2];
+      memcpy(v, x->b + a + 16u * i, 16);
+      for (uint32_t j = 0; j < 16u; j++) if (x->mark[a + 16u * i + j]) return 0;
+      if (v[1] > 32u || !dry_find(d, v[0], v[1], 0, &z, &c)) return 0;
+      for (uint32_t j = 0; j < (uint32_t)v[1]; j++) if (z->mark[c + j]) return 0;
+      ((uint8_t *)(key + 1))[i] = (uint8_t)v[1];
+      memcpy(key + kw, z->b + c, v[1]);
+      kw += (((uint32_t)v[1] + 7u) >> 3) * 2u;
+    }
+    key[0] = 1u | (uint32_t)r[2] << 8 | kw << 16;
+    const uint32_t *e = memo_find(d->q, key, kw);
+    if (!e) { d->ask_later = 1; return 0; }
+    uint8_t bump = (uint8_t)e[1u + kw + 8u];
+    if (!dry_find(d, r[4], 32, 1, &x, &a) || !dry_find(d, r[5], 1, 1, &y, &b)) return 0;
+    memcpy(x->b + a, e + 1u + kw, 32);
+    memset(x->mark + a, 0, 32);
+    y->b[b] = bump;
+    y->mark[b] = 0;
+    *cost += 1500u * (256u - bump);
+  } else if (id == ACO_SYS_LOG) {
+    if (d->m[1] || d->m[2] || r[2] > 4096u || !dry_find(d, r[1], r[2], 0, &x, &a)) return 0;
+    *cost += r[2] > 100u ? r[2] : 100u;
+  } else {
+    return 0;
+  }
+  d->r[0] = 0;
+  d->m[0] = 0;
+  return 1;
+}
+
+/* Units of the call when it is as described above, else 0 */
+static uint64_t dry_run(dry_t *d, const aco_program_image_t *im) {
+  struct { uint64_t r[4]; uint8_t m[4]; uint32_t pc; } fr[64];
+  uint32_t pc = im->entry_pc, depth = 0;
+  uint64_t cost = 0;
+  d->r[1] = 0x400000000ull;
+  d->r[2] = 0x400000000ull + d->p->ix_off;
+  d->r[10] = 0x200000000ull + 4096u;
+  for (uint32_t step = 0; step < DRY_STEPS && pc < im->slot_count; step++) {
+    aco_sbpf_slot_t s = im->text[pc];
+    uint32_t op = s.op, cls = op & 7u, k = op >> 4, dr = s.regs & 15u, sr = s.regs >> 4;
+    uint64_t imm = (uint64_t)(int64_t)s.imm;
+    cost++;
+    if (op == 0x18u) {
+      if (pc + 1u >= im->slot_count || dr > 9u) return 0;
+      d->r[dr] = (uint32_t)s.imm | (uint64_t)(uint32_t)im->text[pc + 1u].imm << 32;
+      d->m[dr] = 0;
+      pc += 2u;
+      continue;
+    }
+    pc++;
+    if (op == 0x95u) {
+      if (!depth) return d->r[0] == 0 && !d->m[0] ? cost : 0;
+      depth--;
+      memcpy(d->r + 6, fr[depth].r, 32);
+      memcpy(d->m + 6, fr[depth].m, 4);
+      d->r[10] -= 4096u;
+      pc = fr[depth].pc;
+    } else if (op == 0x85u && s.regs == 0xf0) {
+      if (!dry_syscall(d, aco_jit_syscall_id((uint32_t)s.imm), &cost)) return 0;
+    } else if (op == 0x85u || op == 0x8du) {
+      uint64_t to = (uint64_t)((int64_t)pc + s.imm);
+      if (op == 0x8du) {
+        uint32_t reg = (uint32_t)s.imm & 15u;
+        if (reg > 10u || d->m[reg]) return 0;
+        to = d->r[reg] - 0x100000000ull - im->text_vaddr;
+        if (to & 7u) return 0;
+        to >>= 3;
+      }
+      if (to >= im->slot_count || depth >= 62u) return 0;
+      memcpy(fr[depth].r, d->r + 6, 32);
+      memcpy(fr[depth].m, d->m + 6, 4);
+      fr[depth++].pc = pc;
+      d->r[10] += 4096u;
+      pc = (uint32_t)to;
+    } else if (cls >= 1u && cls <= 3u) {
+      static const uint8_t size[4] = {4, 2, 1, 8};
+      uint32_t n = size[(op >> 3) & 3u], base = cls == 1u ? sr : dr, at;
+      const span_t *x;
+      if ((op & 0xe0u) != 0x60u || base > 10u || dr > 10u || sr > 10u || d->m[base]) return 0;
+      if (!dry_find(d, d->r[base] + (uint64_t)(int64_t)s.off, n, cls != 1u, &x, &at)) return 0;
+      if (cls == 1u) {
+        uint64_t v = 0;
+        uint8_t any = 0;
+        if (dr > 9u) return 0;
+        memcpy(&v, x->b + at, n);
+        for (uint32_t i = 0; i < n; i++) any |= x->mark[at + i];
+        d->r[dr] = v;
+        d->m[dr] = any;
+      } else {
+        uint64_t v = cls == 3u ? d->r[sr] : imm;
+        memcpy(x->b + at, &v, n);
+        memset(x->mark + at, cls == 3u ? d->m[sr] : 0, n);
+      }
+    } else if (cls == 5u) {
+      int rr = (op & 8u) != 0, take;
+      if (dr > 10u || (rr && sr > 10u)) return 0;
+      if (k && (d->m[dr] || (rr && d->m[sr]))) return 0;
+      uint64_t a = d->r[dr], b = rr ? d->r[sr] : imm;
+      int64_t sa = (int64_t)a, sb = (int64_t)b;
+      switch (k) {
+        case 0:  take = 1; break;
+        case 1:  take = a == b; break;
+        case 2:  take = a > b; break;
+        case 3:  take = a >= b; break;
+        case 4:  take = (a & b) != 0; break;
+        case 5:  take = a != b; break;
+        case 6:  take = sa > sb; break;
+        case 7:  take = sa >= sb; break;
+        case 10: take = a < b; break;
+        case 11: take = a <= b; break;
+        case 12: take = sa < sb; break;
+        case 13: take = sa <= sb; break;
+        default: return 0;
+      }
+      if (take) {
+        int64_t to = (int64_t)pc + s.off;
+        if (to < 0) return 0;
+        pc = (uint32_t)to;
+      }
+    } else if (cls == 7u || cls == 4u) {
+      int rr = (op & 8u) != 0;
+      if (dr > 9u || (rr && sr > 10u) || k == 13u) return 0; /* byte swaps do not occur on these paths */
+      uint64_t a = d->r[dr], b = rr ? d->r[sr] : imm, v;
+      uint8_t any = (k == 11u ? 0u : d->m[dr]) | (rr ? d->m[sr] : 0u);
+      if (cls == 4u) { a = (uint32_t)a; b = (uint32_t)b; }
+      uint32_t sh = (uint32_t)b & (cls == 4u ? 31u : 63u);
+      switch (k) {
+        case 0:  v = a + b; break;
+        case 1:  v = a - b; break;
+        case 2:  v = a * b; break;
+        case 3:  if (!b || d->m[dr] || (rr && d->m[sr])) return 0; v = a / b; break;
+        case 4:  v = a | b; break;
+        case 5:  v = a & b; break;
+        case 6:  v = a << sh; break;
+        case 7:  v = a >> sh; break;
+        case 8:  v = 0 - a; break;
+        case 9:  if (!b || d->m[dr] || (rr && d->m[sr])) return 0; v = a % b; break;
+        case 10: v = a ^ b; break;
+        case 11: v = b; break;
+        case 12: v = cls == 4u ? (uint64_t)(int64_t)((int32_t)(uint32_t)a >> sh) : (uint64_t)((int64_t)a >> sh); break;
+        default: return 0;
+      }
+      if (cls == 4u) v = k <= 2u ? (uint64_t)(int64_t)(int32_t)(uint32_t)v : (uint32_t)v; /* v0 sign-extends add, sub, mul */
+      d->r[dr] = v;
+      d->m[dr] = any;
+    } else {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/* Description of callee layout `p` for tokenTransfer() in aco_cpi.glsl when it is a call as above, else 0 */
+static uint32_t event_call(trjitt_gpu_quote_t *q, pattern_t *p) {
+  const aco_program_image_t *im = &q->progs[p->prog].img;
+  p->event_open = 0;
+  const region_t *last = &p->regions[p->n_regions - 1u];
+  uint32_t len[4] = {im->ro_len, DRY_STACK, p->heap_bytes, last->off + last->len}, at = 0;
+  dry_t d = {.q = q, .p = p};
+  uint8_t *mem = NULL;
+  size_t total = 0;
+  for (int k = 0; k < 4; k++) total += (k ? 2u : 1u) * (size_t)len[k];
+  if (len[3] > (16u << 20) || !(mem = (uint8_t *)calloc(1, total))) return 0;
+  uint8_t *w = mem;
+  for (int k = 0; k < 4; k++) {
+    d.s[k] = (span_t){.b = k ? w : im->ro_data /* never written: dry_find */, .mark = k ? w + len[k] : w, .base = (uint64_t)(k + 1) << 32, .len = len[k]};
+    w += (k ? 2u : 1u) * (size_t)len[k];
+  }
+  for (uint32_t i = 0; i < p->n_regions; i++) {
+    const region_t *r = &p->regions[i];
+    if (!r->len) continue;
+    if (r->kind == KIND_COW) { free(mem); return 0; }
+    memcpy(d.s[3].b + r->off, (uint8_t *)tw(q, r->kind == KIND_PRIV ? p->img + r->priv_word : r->shared_word) + (r->off & 3u), r->len);
+  }
+  for (uint32_t i = 0; i < p->n_accts; i++) {
+    const acct_t *c = &p->accts[i];
+    if (c->first != i) continue;
+    memset(d.s[3].mark + c->v_off + 72u, 1, 8);
+    if (c->len && !c->shared_word) memset(d.s[3].mark + c->v_off + 88u, 1, c->len);
+  }
+  memcpy(d.s[3].b + p->ix_off, k_event_tag, 8);
+  memset(d.s[3].mark + p->ix_off + 8u, 1, p->ix_len - 8u);
+  uint64_t cost = dry_run(&d, im);
+  free(mem);
+  p->event_open = d.ask_later;
+  if (!cost || cost > 1000000u || !(at = tmpl_alloc(q, 20u))) return 0;
+  uint32_t t[20] = {4u};
+  t[18] = (uint32_t)cost; /* what the device has to find too */
+  memcpy(tw(q, at), t, sizeof(t));
+  return at;
+}
+
+static void try_event(trjitt_gpu_quote_t *q, pattern_t *p) {
+  uint32_t vec = (p->transfer = event_call(q, p)) / 4u;
+  if (vec) poke(q, 4u * p->vec + 20u, &vec, 1);
+}
+
 /* The input layout of a call `sig` (program, data length, metas) on accounts of pattern `parent`: a
    CPI, or with its instruction data given, a later top-level call */
 static int layout_for(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *sig, const uint8_t *ix, uint32_t *out) {
@@ -1296,6 +1577,10 @@ static int layout_for(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *si
   rc = emit_pattern(q, &p, &x, &idx);
   free(bytes);
   if (rc != TRJITT_GPU_OK) { free(p.regions); free(p.accts); return rc; }
+  int event = !ix && !p.transfer && !q->o.no_inline_transfers && prog == q->pats[parent].prog && len >= 8u &&
+              q->progs[prog].img.sbpf_version == 0u;
+  for (uint32_t i = 0; i < n; i++) event &= !(sig[3 + i] >> 25 & 1u); /* writes no account */
+  if (event) try_event(q, &q->pats[idx]);
   *out = idx;
   return TRJITT_GPU_OK;
 }
@@ -1360,6 +1645,17 @@ static uint32_t memo_hash(const uint32_t *key, uint32_t kw) {
   return h | 1u;
 }
 
+/* The entry with this key, or NULL */
+static const uint32_t *memo_find(trjitt_gpu_quote_t *q, const uint32_t *key, uint32_t kw) {
+  uint32_t h = memo_hash(key, kw), *tab = tw(q, q->memo_tab);
+  for (uint32_t p = 0; p < ACO_MEMO_PROBES; p++) {
+    uint32_t e = tab[(h + p) & (MEMO_SLOTS - 1u)];
+    if (!e) return NULL;
+    if (tw(q, e)[0] == h && memcmp(tw(q, e) + 1, key, kw * 4u) == 0) return tw(q, e);
+  }
+  return NULL;
+}
+
 /* Add what the crypto service posted (ACO_MEMO_* in aco_jit.h) to the table; returns entries added.
    A record is the device's own result for its key, so nothing is recomputed here; a malformed one
    is dropped. The table is only written between command buffers. */
@@ -1410,6 +1706,9 @@ static void costs_harvest(trjitt_gpu_quote_t *q, const uint32_t *post) {
     if (i == q->n_pats || !q->pats[i].transfer) continue;
     uint32_t at = q->pats[i].transfer + 12u + cls, was = *tw(q, at);
     uint32_t now = most == 0xffffffffu || most - 1u != least || (was && was != most) ? 0xffffffffu : most;
+    const uint32_t *t = tw(q, q->pats[i].transfer);
+    if (t[0] == 4u && least != t[18]) now = 0xffffffffu;
+    plan_forget(q); /* calls are about to take fewer rounds */
     poke(q, at, &now, 1);
   }
 }
@@ -1705,8 +2004,9 @@ static void plan_missed(trjitt_gpu_quote_t *q) {
 
 static void plan_forget(trjitt_gpu_quote_t *q) { q->plan_rounds = q->plan_pause = q->plan_misses = 0; }
 
-/* Run lanes [0, n) of `a`, whose arguments are in q->up, to their final status */
-static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile, trjitt_gpu_stats_t *st) {
+/* Run lanes [0, n) of `a`, whose arguments are in q->up, to their final status; the receipt of lane i
+   goes to out[order[i]] */
+static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile, trjitt_gpu_receipt_t *out, const uint32_t *order, trjitt_gpu_stats_t *st) {
   const shape_t h = shape_of(q, a, n, profile);
   const uint32_t S = h.S, K = h.K, block = h.block;
   const VkDeviceSize rcpt_bytes = h.rcpt_bytes, ctrl_bytes = h.ctrl_bytes, req_bytes = h.req_bytes;
@@ -1768,7 +2068,9 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
         TRY(build_layout(q, parent, w + 1));
         built++;
       }
-      st->memo_added += memo_harvest(q, memo);
+      uint32_t learned = memo_harvest(q, memo);
+      st->memo_added += learned;
+      for (uint32_t i = 0; learned && i < q->n_pats; i++) if (q->pats[i].event_open) try_event(q, &q->pats[i]);
       costs_harvest(q, costs);
     }
     if (q->o.round_timing) q->n_round_log += R;
@@ -1781,6 +2083,7 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
     uint64_t progress = 0;
     for (uint32_t i = 0; i < n; i++) {
       uint32_t s = res[i].status;
+      if (out) memcpy(&out[order[i]], &res[i], sizeof(*out)); /* q->down is read once; a batch that goes on writes them again */
       open += (s >= ACO_STATUS_YIELD_SYSCALL && s != ACO_STATUS_NEEDS_CPU) ? 1u : 0u;
     }
     if (fresh && plan && open) plan_missed(q);
@@ -1835,6 +2138,11 @@ static int order_quotes(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *req
   }
   int sorted = 1;
   uint32_t last = 0;
+  if (q->n_roots == 1u) { /* nothing to sort by */
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < n; i++) { bad |= reqs[i].tmpl; q->order[i] = i; }
+    return bad ? fail(q, TRJITT_GPU_ERR_ARGS, "a quote names no known template") : TRJITT_GPU_OK;
+  }
   for (uint32_t i = 0; i < n; i++) {
     if (reqs[i].tmpl >= q->n_roots) return fail(q, TRJITT_GPU_ERR_ARGS, "quote %u: no such template", i);
     uint32_t k = q->rank[reqs[i].tmpl];
@@ -1985,11 +2293,9 @@ int trjitt_gpu_quote_submit(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t 
     }
     TRY(stage_args(q, reqs, q->order + done, m));
     q->last_lanes = 0;
-    int rc = run_batch(q, &q->arena, m, 0, &st);
+    int rc = run_batch(q, &q->arena, m, 0, out, q->order + done, &st);
     if (rc == 1) continue;
     if (rc != TRJITT_GPU_OK) { q->arena.zeroed = 0; return rc; }
-    const trjitt_gpu_receipt_t *res = (const trjitt_gpu_receipt_t *)(const void *)q->down.map;
-    for (uint32_t i = 0; i < m; i++) out[q->order[done + i]] = res[i];
     q->last_lanes = m;
     done += m;
     st.dispatches++;
@@ -2195,6 +2501,15 @@ static void clear_tags(trjitt_gpu_quote_t *q) {
   }
 }
 
+/* Point callee layouts at their in-place descriptions, or away from them */
+static void show_short_cuts(trjitt_gpu_quote_t *q, int on) {
+  for (uint32_t i = 0; i < q->n_pats; i++) {
+    uint32_t vec = on ? q->pats[i].transfer / 4u : 0u;
+    if (q->pats[i].transfer) poke(q, 4u * q->pats[i].vec + 20u, &vec, 1);
+  }
+  plan_forget(q);
+}
+
 static int compile_all(trjitt_gpu_quote_t *q, compile_t *c, const trjitt_gpu_quote_req_t *reqs, uint32_t n,
                        trjitt_gpu_compile_info_t *info) {
   /* 1. Record what the quotes execute, on the interpreter, in an arena of their own */
@@ -2203,13 +2518,15 @@ static int compile_all(trjitt_gpu_quote_t *q, compile_t *c, const trjitt_gpu_quo
   clear_tags(q);
   trjitt_gpu_stats_t st;
   int rc;
+  /* Without short cuts: a call that cannot take one runs the callee, and that has to be compiled too */
+  show_short_cuts(q, 0);
   do {
     memset(&st, 0, sizeof(st));
     TRY(size_arena(q, &c->arena, PROFILE_LANES, 1));
     bind_buf(q, 0, 2, &c->arena.buf[0]);
     TRY(order_quotes(q, reqs, n));
     TRY(stage_args(q, reqs, q->order, n));
-    rc = run_batch(q, &c->arena, n, 1, &st);
+    rc = run_batch(q, &c->arena, n, 1, NULL, NULL, &st);
   } while (rc == 1);
   if (rc != TRJITT_GPU_OK) return rc;
   uint32_t lanes = c->arena.per * c->arena.levels;
@@ -2270,6 +2587,7 @@ static int compile_all(trjitt_gpu_quote_t *q, compile_t *c, const trjitt_gpu_quo
         pf->pc_hit_counts[pc]++;
         pf->addr_phase_mask[pc] |= (uint8_t)ACO_TRACE_PHASE(w[t]);
         pf->exact_mem[pc] |= (uint8_t)ACO_TRACE_EXACT(w[t]);
+        if (ACO_TRACE_REGION(w[t])) pf->regions[pc] |= (uint8_t)(1u << ACO_TRACE_REGION(w[t]));
         if (im->text[pc].op == 0x8du && t + 1u < len) aco_jit_profile_record_callx(pf, pc, ACO_TRACE_PC(w[t + 1u]));
         t++;
       }
@@ -2376,6 +2694,7 @@ int trjitt_gpu_quote_compile(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t
   trjitt_gpu_compile_info_t info;
   memset(&info, 0, sizeof(info));
   int rc = compile_all(q, c, reqs, n, &info);
+  show_short_cuts(q, 1);
   for (uint32_t i = 0; i < ACO_MAX_STAGES; i++) {
     if (c->jobs[i].b.pipe) vkDestroyPipeline(q->device, c->jobs[i].b.pipe, NULL);
     free(c->jobs[i].entries);

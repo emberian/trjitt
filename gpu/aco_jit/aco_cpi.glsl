@@ -67,7 +67,7 @@ bool systemTransfer(uint table, uint n, uint64_t data, uint len) {
 // The host writes a description into a callee layout when the callee is one of the two token programs
 // by the SHA-256 of its ELF, and the layout's accounts, privileges and extensions leave the program
 // one thing to do (token_transfer in trjitt_gpu_quote.c). uvec4s from `d`:
-//   0: 1 fee | 2 native (lamports move too), conditions, amount words of source and destination
+//   0: 1 fee | 2 native (lamports move too) | 4 no transfer, see below; conditions, amount words of source and destination
 //   1: source's lamports and their snapshot, the destination's
 //   2: byte of the destination's withheld fee, basis points, maximum fee (u64)
 //   3: 1 + units of a transfer whose fee is below the maximum, at the maximum; 0 not known yet,
@@ -86,10 +86,18 @@ bool systemTransfer(uint table, uint n, uint64_t data, uint len) {
 //
 // `ix` holds the first three words of the instruction data. Returns 1 + units after applying the
 // transfer, or 0 with nothing changed; with `learn`, 1 for applied. `cls` is the class of its cost.
-const uint TF_FEE = 1u, TF_NATIVE = 2u;
+//
+// Bit 4 describes a call that changes nothing: Anchor's emit_cpi!, whose instruction data is the
+// event. The host has shown that all calls through the layout that begin with the tag do the same
+// (event_call in trjitt_gpu_quote.c); only the tag and the units are left to check.
+const uint TF_FEE = 1u, TF_NATIVE = 2u, TF_EVENT = 4u;
 uint tokenTransfer(uint d, uvec3 ix, bool learn, out uint cls) {
     uvec4 t0 = shared_arena[d], t1 = shared_arena[d + 1u], t2 = shared_arena[d + 2u], t3 = shared_arena[d + 3u], t4 = shared_arena[d + 4u];
     cls = 0u;
+    if (t0.x == TF_EVENT) {
+        if (ix.x != 0x2ea545e4u || ix.y != 0x1d9acb51u) return 0u;
+        return learn ? uint(t3.x == 0u) : ((t3.x == 0u || t3.x == 0xffffffffu || cu <= int64_t(t3.x)) ? 0u : t3.x);
+    }
     uint64_t amount = pair64((ix.x >> 8) | (ix.y << 24), (ix.y >> 8) | (ix.z << 24)), fee = 0ul;
     // 2^48 keeps the fee's product in 64 bits, where the program divides in constant time
     if ((((ix.x & 255u) | (ix.z & 0xff00u)) & t4.y) != t4.x || amount == 0ul || amount >= (1ul << 48)) return 0u;

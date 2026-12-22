@@ -428,6 +428,7 @@ void aco_program_view_from_image(const aco_program_image_t *img,
     out->pc_hit_counts    = prof->pc_hit_counts;
     out->addr_phase_mask  = prof->addr_phase_mask;
     out->exact_mem        = prof->exact_mem;
+    out->regions          = prof->regions;
     out->callx_pairs      = prof->callx_pairs;
     out->callx_pair_count = prof->callx_pair_count;
   }
@@ -441,8 +442,10 @@ int aco_jit_profile_init(aco_profile_t *prof, uint32_t slot_count) {
   prof->pc_hit_counts   = (uint32_t *)calloc(slot_count, sizeof(uint32_t));
   prof->addr_phase_mask = (uint8_t *)calloc(slot_count, 1);
   prof->exact_mem       = (uint8_t *)calloc(slot_count, 1);
-  if (!prof->hot_pc_bitmap || !prof->pc_hit_counts || !prof->addr_phase_mask || !prof->exact_mem) {
+  prof->regions         = (uint8_t *)calloc(slot_count, 1);
+  if (!prof->hot_pc_bitmap || !prof->pc_hit_counts || !prof->addr_phase_mask || !prof->exact_mem || !prof->regions) {
     free(prof->exact_mem);
+    free(prof->regions);
     free(prof->hot_pc_bitmap);
     free(prof->pc_hit_counts);
     free(prof->addr_phase_mask);
@@ -475,6 +478,7 @@ void aco_jit_profile_record_callx(aco_profile_t *prof,
 void aco_jit_profile_free(aco_profile_t *prof) {
   if (!prof) return;
   free(prof->exact_mem);
+  free(prof->regions);
   free(prof->hot_pc_bitmap);
   free(prof->pc_hit_counts);
   free(prof->addr_phase_mask);
@@ -517,6 +521,10 @@ static uint32_t return_hint(uint32_t stage, uint32_t fn, uint32_t lb) {
   if (fn >= 2048u || lb >= 8192u) return 0xffffffffu;
   return (stage << 24) | (fn << 13) | lb;
 }
+
+/* Where a window's loads come from */
+enum { FROM_LANE, FROM_ANY, FROM_SHARED, FROM_PROGRAM };
+static const char *const k_load32[] = {"L_LD32(_wb%u + %s)", "fastRoLoad32(_wb%u, %s)", "sharedLoad32(_wb%u + %s)", "progWordLoad32(_wb%u + %s)"};
 
 static int is_ext_syscall(aco_sbpf_slot_t s, uint32_t ver) {
   return s.op == 0x85u && (ver == 3u ? s.regs < 16 : s.regs == 0xf0);
@@ -767,15 +775,11 @@ static void emit_window_access(aco_strbuf_t *out,
                                const char   *val_expr) {
   uint32_t wd = rel >> 2, k = rel & 3u, sh = k * 8u, rs = 32u - sh;
   char w0[64], w1[64], w2[64];
-  if (ro) {
-    snprintf(w0, sizeof(w0), "fastRoLoad32(_wb%u, %uu)", gid, wd);
-    snprintf(w1, sizeof(w1), "fastRoLoad32(_wb%u, %uu)", gid, wd + 1u);
-    snprintf(w2, sizeof(w2), "fastRoLoad32(_wb%u, %uu)", gid, wd + 2u);
-  } else {
-    snprintf(w0, sizeof(w0), "L_LD32(_wb%u + %uu)", gid, wd);
-    snprintf(w1, sizeof(w1), "L_LD32(_wb%u + %uu)", gid, wd + 1u);
-    snprintf(w2, sizeof(w2), "L_LD32(_wb%u + %uu)", gid, wd + 2u);
-  }
+  char at[3][16];
+  for (uint32_t i = 0; i < 3u; i++) snprintf(at[i], sizeof(at[i]), "%uu", wd + i);
+  snprintf(w0, sizeof(w0), k_load32[ro], gid, at[0]);
+  snprintf(w1, sizeof(w1), k_load32[ro], gid, at[1]);
+  snprintf(w2, sizeof(w2), k_load32[ro], gid, at[2]);
   if (is_load) {
     if (sz == 1u) {
       sb_printf(out, "%sr%u = uint64_t((%s >> %uu) & 0xffu);\n", bi, d, w0, sh);
@@ -787,8 +791,8 @@ static void emit_window_access(aco_strbuf_t *out,
       else         sb_printf(out, "%sr%u = uint64_t((%s >> %uu) | (%s << %uu));\n", bi, d, w0, sh, w1, rs);
     } else {
       if (k == 0u) {
-        if (ro) sb_printf(out, "%sr%u = fastRoLoad64(_wb%u, %uu);\n", bi, d, gid, wd);
-        else    sb_printf(out, "%sr%u = L_LD64(_wb%u + %uu);\n", bi, d, gid, wd);
+        if (ro == FROM_ANY) sb_printf(out, "%sr%u = fastRoLoad64(_wb%u, %uu);\n", bi, d, gid, wd);
+        else                sb_printf(out, "%sr%u = pair64(%s, %s);\n", bi, d, w0, w1);
       } else {
         sb_printf(out, "%s{ uint _m = %s; r%u = pair64((%s >> %uu) | (_m << %uu), (_m >> %uu) | (%s << %uu)); }\n",
                   bi, w1, d, w0, sh, rs, sh, w2, rs);
@@ -847,13 +851,11 @@ static void emit_window_access_dyn(aco_strbuf_t *out,
                                    uint32_t      rel,
                                    uint32_t      d,
                                    const char   *val_expr) {
-  char wfmt[48];
-  snprintf(wfmt, sizeof(wfmt), ro ? "fastRoLoad32(_wb%u, _i%%s)" : "L_LD32(_wb%u + _i%%s)", gid);
   char w0[64], w1n[64], w1[64], w2n[64];
-  snprintf(w0,  sizeof(w0),  wfmt, "");
-  snprintf(w1n, sizeof(w1n), wfmt, " + _n");
-  snprintf(w1,  sizeof(w1),  wfmt, " + 1u");
-  snprintf(w2n, sizeof(w2n), wfmt, " + 1u + _n");
+  snprintf(w0,  sizeof(w0),  k_load32[ro], gid, "_i");
+  snprintf(w1n, sizeof(w1n), k_load32[ro], gid, "_i + _n");
+  snprintf(w1,  sizeof(w1),  k_load32[ro], gid, "_i + 1u");
+  snprintf(w2n, sizeof(w2n), k_load32[ro], gid, "_i + 1u + _n");
 
   sb_printf(out, "%s{ uint _p = _ph%u + %uu, _i = _p >> 2, _s = (_p & 3u) * 8u; ", bi, gid, rel);
   if (is_load) {
@@ -1818,6 +1820,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           uint8_t  sz;
           uint8_t  is_load;
           uint8_t  phases;     /* profile: bit (address & 3) per address this access used */
+          uint8_t  regions;    /* profile: bit per region they were in */
           uint16_t vid;
           uint32_t udisp;      /* for MPLAN_FAST_STACK or group relative byte delta */
           int64_t  tot_off;
@@ -1831,6 +1834,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           uint8_t  known_hi;
           uint8_t  use_ro_helper;
           uint8_t  dyn_phase;  /* base's position inside a word is taken at run time */
+          uint8_t  region;     /* the one region the profile saw, or 0 */
           uint32_t span_bytes;
           int64_t  anchor_off;
         } grps[64];
@@ -1882,6 +1886,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             mp[idx].sz         = (uint8_t)sz;
             mp[idx].is_load    = (uint8_t)is_load;
             mp[idx].phases     = prog->addr_phase_mask ? prog->addr_phase_mask[ipc] : 0u;
+            mp[idx].regions    = prog->regions && opts->stage != 0u ? prog->regions[ipc] : 0u;
 
             if (!r10_mut && rval[base_reg].kind == 1) {
               int64_t tdisp = rval[base_reg].off + (int64_t)disp;
@@ -1978,6 +1983,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
              cannot hold or buys nothing: every access is 1 or 2 bytes wide (byte scans index by a
              computed offset), or the profile saw a member at an address the assumption excludes
              (keys and integers inside packed account data). */
+          uint32_t seen = 0;
           int has_st = 0, all_hi4 = 1, narrow = 1, off_phase = 0;
           int64_t min_off = mp[h].tot_off;
           for (uint32_t j = h; j < sb->insn_count; j++) {
@@ -1992,6 +1998,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             if (!member[j]) continue;
             if (!mp[j].is_load) has_st = 1;
             if (mp[j].known_hi != 4u) all_hi4 = 0;
+            seen |= mp[j].regions;
             mp[j].grp_id = gid;
             mp[j].udisp  = (uint32_t)(mp[j].tot_off - lo);
             mp[j].mode   = (j == h) ? MPLAN_GROUP_HEAD : MPLAN_GROUP_MEM;
@@ -1999,6 +2006,9 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           }
           grps[gid].dyn_phase     = (uint8_t)dyn;
           grps[gid].active        = 1;
+          for (uint32_t r = ACO_REGION_RODATA; r <= ACO_REGION_INPUT_SHARED; r++) if (seen == 1u << r) grps[gid].region = (uint8_t)r;
+          if (has_st && (grps[gid].region == ACO_REGION_RODATA || grps[gid].region == ACO_REGION_INPUT_SHARED)) grps[gid].region = 0;
+          if (grps[gid].region == ACO_REGION_INPUT_SHARED && !opts->enable_cow_slabs) grps[gid].region = 0;
           grps[gid].head_idx      = (uint8_t)h;
           grps[gid].has_store     = (uint8_t)has_st;
           grps[gid].known_hi      = all_hi4 ? 4u : 0u;
@@ -2252,9 +2262,12 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
               }
             } else {
               uint8_t gid = mp[idx].grp_id;
-              int use_ro = grps[gid].use_ro_helper;
+              const int region = grps[gid].region;
+              int use_ro = region == 0 ? (grps[gid].use_ro_helper ? FROM_ANY : FROM_LANE)
+                         : region == ACO_REGION_RODATA ? FROM_PROGRAM : region == ACO_REGION_INPUT_SHARED ? FROM_SHARED : FROM_LANE;
               if (mp[idx].mode == MPLAN_GROUP_HEAD) {
-                const char *fn = use_ro ? "fastResolveRoWord"
+                static const char *const k_known[] = {NULL, "rodataWindow", "stackWindow", "heapWindow", "fastResolveInputWord", "sharedWindow"};
+                const char *fn = region ? k_known[region] : use_ro ? "fastResolveRoWord"
                                         : ((grps[gid].known_hi == 4u && !opts->enable_cow_slabs)
                                                ? "fastResolveInputWord" : "fastResolveRwWord");
                 char base_expr[64];
@@ -2265,7 +2278,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
                            (uint64_t)(grps[gid].anchor_off - mp[idx].bv_off));
                 }
                 unsigned amask = grps[gid].dyn_phase ? 0u : 3u;
-                if (use_ro) {
+                if (use_ro != FROM_LANE) {
                   sb_printf(&out, "%s_wb%u = %s(%s, %uu, %uu);\n",
                             bi, (unsigned)gid, fn, base_expr, grps[gid].span_bytes, amask);
                 } else {

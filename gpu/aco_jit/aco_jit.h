@@ -276,6 +276,8 @@ typedef struct {
   /* Optional: exact_mem[pc] != 0 marks a load or store that windows were seen to miss (a store to
      data in overlay lines, for one). It gets the exact resolver, inside the shader. */
   const uint8_t         *exact_mem;
+  /* Optional: bit r of regions[pc] is set when the load or store was seen to go to region r (ACO_REGION_*) */
+  const uint8_t         *regions;
   /* Optional: extra slots to begin a superblock at, because another stage jumps to them */
   const uint8_t         *leaders;
 } aco_program_view_t;
@@ -287,6 +289,7 @@ typedef struct {
   uint32_t *pc_hit_counts;
   uint8_t  *addr_phase_mask;  /* per slot: bit (address & 3) for each load/store address seen */
   uint8_t  *exact_mem;        /* per slot: windows cannot serve this load or store */
+  uint8_t  *regions;          /* per slot: 1 << ACO_REGION_* of each address seen */
   uint32_t *callx_pairs;      /* (site_pc, target_pc) pairs */
   uint32_t  callx_pair_count;
   uint32_t  callx_pair_cap;
@@ -397,6 +400,8 @@ aco_jit_emit_glsl( const aco_program_view_t * prog,
 #define ACO_TRACE_PROG(w)      (((w) >> 20) & 15u)
 #define ACO_TRACE_PHASE(w)     (((w) >> 24) & 15u)
 #define ACO_TRACE_EXACT(w)     (((w) >> 28) & 1u)
+#define ACO_TRACE_REGION(w)    ((w) >> 29) /* 0 none, or: */
+enum { ACO_REGION_RODATA = 1, ACO_REGION_STACK, ACO_REGION_HEAP, ACO_REGION_INPUT_LANE, ACO_REGION_INPUT_SHARED };
 
 /* One run of consecutive slots a lane executed in one program */
 typedef struct {

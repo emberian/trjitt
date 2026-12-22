@@ -188,8 +188,11 @@ void clearChunks(uint zone, uint zoneWords, uint mask, uint sh) {
     [[dont_unroll]] while (mask != 0u) {
         uint b = uint(findLSB(mask));
         mask &= mask - 1u;
+        // zones and chunks are whole multiples of eight words
         uint end = min((b + 1u) << sh, zoneWords);
-        [[dont_unroll]] for (uint w = b << sh; w < end; w++) L_ST32(zone + w, 0u);
+        [[dont_unroll]] for (uint w = b << sh; w < end; w += 8u) {
+            [[unroll]] for (uint j = 0u; j < 8u; j++) L_ST32(zone + w + j, 0u);
+        }
     }
 }
 // Zero what the lane's last call wrote, by the masks in its header
@@ -483,6 +486,44 @@ uint fastResolveRoWord(uint64_t a, uint spanBytes, uint alignMask) {
 #endif
     return (ok != 0u) ? res : 0xffffffffu;
 }
+
+// Resolvers for an access whose region the profile knows: nearly every load or store of a program only
+// ever sees one. A few instructions each instead of a choice between all regions, and what they
+// return is a plain word index of the lane, the shared arena or the program arena. An address
+// elsewhere is a miss like any other.
+#ifdef ACO_COMPILED_STAGE
+uint stackWindow(uint64_t a, uint spanBytes, uint alignMask, bool needWrite) {
+    uint lo = uint(a);
+    bool ok = uint(a >> 32) == 2u && lo <= STACK_WORDS * 4u - spanBytes && (lo & alignMask) == 0u;
+    if (needWrite) {
+        uint c0 = (lo >> (2u + STK_SHIFT)) & 255u, c1 = ((lo + spanBytes - 1u) >> (2u + STK_SHIFT)) & 255u;
+        uint64_t b0 = ok ? 1ul << (c0 & 63u) : 0ul, b1 = ok ? 1ul << (c1 & 63u) : 0ul;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) stkTouch[k] |= ((c0 >> 6) == k ? b0 : 0ul) | ((c1 >> 6) == k ? b1 : 0ul);
+    }
+    return ok ? ZONE_STACK + (lo >> 2) : 0xffffffffu;
+}
+uint heapWindow(uint64_t a, uint spanBytes, uint alignMask, bool needWrite) {
+    uint lo = uint(a);
+    bool ok = uint(a >> 32) == 3u && lo <= HEAP_WORDS * 4u - spanBytes && (lo & alignMask) == 0u;
+    if (needWrite && ok) heapTouch |= (1u << (lo >> (2u + HEAP_SHIFT))) | (1u << ((lo + spanBytes - 1u) >> (2u + HEAP_SHIFT)));
+    return ok ? ZONE_HEAP + (lo >> 2) : 0xffffffffu;
+}
+uint rodataWindow(uint64_t a, uint spanBytes, uint alignMask) {
+    uint lo = uint(a);
+    bool ok = uint(a >> 32) == (sbpfVer == 3u ? 0u : 1u) && spanBytes <= roLen && lo <= roLen - spanBytes && (lo & alignMask) == 0u;
+    return ok ? roWordOff + (lo >> 2) : 0xffffffffu;
+}
+#ifdef ACO_HAS_COW
+uint sharedWindow(uint64_t a, uint spanBytes, uint alignMask) {
+    uint lo = uint(a);
+    uvec4 s = inputSeg(lo, uint(a >> 32) == 4u);
+    uint rel = lo - s.x, l0 = rel >> 6, l1 = (rel + spanBytes - 1u) >> 6;
+    bool ok = uint(a >> 32) == 4u && (lo >> 11) < 512u && s.z >= 0x80000000u && spanBytes <= s.y && rel <= s.y - spanBytes && (lo & alignMask) == 0u;
+    bool overlaid = s.w >= 0x80000000u && cowBloom != 0u && (l0 != l1 || (cowBloom & cowBloomBit((s.w & 0x7f000000u) | l0)) != 0u);
+    return (ok && !overlaid) ? (s.z & 0x7fffffffu) + ((lo - (s.x & ~3u)) >> 2) : 0xffffffffu;
+}
+#endif
+#endif
 
 uint fastRoLoad32(uint wb, uint dw) {
     uint idx = (wb & 0x3fffffffu) + dw, src = wb >> 30;
@@ -1523,21 +1564,24 @@ uint coldRun = 0u;
 #ifdef ACO_PROFILE
 // Profiling Tier-0: one word per executed instruction, natural layout, TRACE_CAP words per lane
 // after the last lane block. Bits 0..19 slot, 20..23 program,
-// 24..27 bit (address & 3) for a load or store, 28 a load or store that no window can serve.
+// 24..27 bit (address & 3) for a load or store, 28 a load or store that no window can serve, 29..31
+// where it went (ACO_TRACE_REGION in aco_jit.h).
 const uint TRACE_CAP = 262144u;
 uint traceN = 0u;
 void tracePc(uint tag) {
-    uint op = tag & 255u, cls = op & 7u, ph = 0u, ex = 0u;
+    uint op = tag & 255u, cls = op & 7u, ph = 0u, ex = 0u, rg = 0u;
     if (cls >= 1u && cls <= 3u) {
         uint base = (tag >> (cls == 1u ? 12u : 8u)) & 15u;
         int off = int(prog_arena[prog_arena[4u + 4u * progIdx].x + pc].y << 16) >> 16;
         uint64_t a = getReg(base) + uint64_t(int64_t(off));
         uint sz = 1u << ((0xc6u >> ((op >> 2) & 6u)) & 3u);
         ph = 1u << (uint(a) & 3u);
-        ex = uint((cls == 1u ? fastResolveRoWord(a, sz, 0u) : fastResolveRwWord(a, sz, 0u, true)) == 0xffffffffu);
+        uint wb = cls == 1u ? fastResolveRoWord(a, sz, 0u) : fastResolveRwWord(a, sz, 0u, true), hi = uint(a >> 32);
+        ex = uint(wb == 0xffffffffu);
+        rg = ex != 0u ? 0u : (hi == 4u ? (cls == 1u && (wb >> 30) == 2u ? 5u : 4u) : (hi == 2u || hi == 3u ? hi : 1u));
     }
     uint base0 = cfg.laneCount * (ZONE_COW + COW_LINES * 17u) + laneId() * TRACE_CAP;
-    if (traceN < TRACE_CAP) lane_w[base0 + traceN] = pc | (progIdx << 20) | (ph << 24) | (ex << 28);
+    if (traceN < TRACE_CAP) lane_w[base0 + traceN] = pc | (progIdx << 20) | (ph << 24) | (ex << 28) | (rg << 29);
     traceN++;
 }
 #endif

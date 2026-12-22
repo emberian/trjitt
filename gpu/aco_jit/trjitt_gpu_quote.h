@@ -62,7 +62,7 @@ typedef struct {
   uint64_t    lane_bytes;       /* cap on lane state, all buffers together; lanes per dispatch shrink to fit [3.5 GiB] */
   uint8_t     clock[40];        /* Clock sysvar as sol_get_clock_sysvar writes it */
   uint8_t     rent[24];         /* Rent sysvar as sol_get_rent_sysvar writes it */
-  uint32_t    no_inline_transfers; /* 1: run the token program for every transfer, even one the CPI service can do itself [0] */
+  uint32_t    no_inline_transfers; /* 1: run the callee for every CPI, even a transfer or event the CPI service can do itself [0] */
   uint32_t    round_timing;     /* 1: a device timestamp per scheduler round, for trjitt_gpu_quote_round [0] */
   const char *trace_dump;       /* file trjitt_gpu_quote_compile writes the recorded execution to, for analysis [none] */
 } trjitt_gpu_quote_options_t;

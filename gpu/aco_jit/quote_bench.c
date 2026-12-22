@@ -640,10 +640,17 @@ static void suite_fixture(const char *name, const char *file, const char *ref, u
   trjitt_gpu_receipt_t *rc = calloc(batch, sizeof(*rc));
   uint8_t *b = malloc(11u << 20);
   CK(rc && b);
-  Q(trjitt_gpu_quote_submit(g_q, rq, batch, rc, NULL));
+  trjitt_gpu_stats_t ds;
+  Q(trjitt_gpu_quote_submit(g_q, rq, batch, rc, &ds));
   uint64_t bytes = 0;
+  /* Accounts can be read for the lanes of the last dispatch: a batch that took several goes again in pieces of one */
+  uint32_t room = ds.dispatches > 1u ? ds.lanes_per_dispatch : batch, from = 0;
   for (uint32_t d = 0; d < deep; d++) {
     uint32_t i = d * stride;
+    if (room < batch && (d == 0 || i >= from + room)) {
+      if (d) from += room;
+      Q(trjitt_gpu_quote_submit(g_q, rq + from, batch - from < room ? batch - from : room, rc + from, NULL));
+    }
     uint64_t units;
     const uint8_t *row = fx_row(&c, i, &units);
     CK(row && check_fx(i, &rc[i], &c));
@@ -651,9 +658,9 @@ static void suite_fixture(const char *name, const char *file, const char *ref, u
       uint32_t k = which[j], at_j = trjitt_gpu_quote_account_offset(g_q, tm, j);
       const uint8_t *e = row + row_at[k];
       CK(r64(e + 40) == a[k].len);
-      Q(trjitt_gpu_quote_read_input(g_q, i, at_j - 48u, 48u, b)); /* owner, lamports, length */
+      Q(trjitt_gpu_quote_read_input(g_q, i - from, at_j - 48u, 48u, b)); /* owner, lamports, length */
       if (memcmp(b, e, 48)) DIE("%s: quote %u account %u: owner, balance or length differs", name, i, j);
-      if (a[k].len) Q(trjitt_gpu_quote_read_input(g_q, i, at_j, a[k].len, b));
+      if (a[k].len) Q(trjitt_gpu_quote_read_input(g_q, i - from, at_j, a[k].len, b));
       if (a[k].len && memcmp(b, e + 48, a[k].len)) DIE("%s: quote %u account %u: data differs", name, i, j);
       bytes += 48u + a[k].len;
     }

@@ -115,6 +115,17 @@ theorem call_image (hs : img.size < 2 ^ 31) : ImageAt (callEnv D img) codeAt img
   unfold imageMem
   rw [e, ite_eq_left (by omega), Nat.add_sub_cancel_left]
 
+/-- The canonical guest stack is the zeroed slab. -/
+theorem canonicalStackGuestMem_stack_data (ver : Version) (S : Nat) :
+    (canonicalStackGuestMem ver S).stack.data = zeroByteArray S := by
+  have hs : (canonicalStackGuestMem ver S).stack.data.data.size = (zeroByteArray S).data.size :=
+    (canonicalStackGuestMem_stack_size ver S).trans (zeroByteArray_size S).symm
+  refine ByteArray.ext (Array.ext hs fun i h h' => ?_)
+  have hz : (zeroByteArray S).data[i]! = 0 := ArenaSlabs.zeroByteArray_get! S i
+  rw [getElem!_pos _ i h'] at hz
+  rw [hz]
+  simp [canonicalStackGuestMem]
+
 theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size < 2 ^ 31) (hS : S ≤ 2 ^ 32) (hm : vm.mem = canonicalStackGuestMem ver S) :
     GuestMapped ver (callEnv D img) callLayout vm.mem (callState D img ra vm) := by
   have e1 : ctxAt.toNat = 0x200000000 := rfl
@@ -190,11 +201,9 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
     rw [ite_eq_right (by omega)]
     cases rid with
     | stack =>
-      have hi' : i < S := by rw [← hz]; exact hi
       rw [hm]
-      show 0#8 = ((ByteArray.mk (Array.replicate S 0)).get! i).toBitVec
-      show 0#8 = ((Array.replicate S (0 : UInt8))[i]!).toBitVec
-      rw [getElem!_pos _ i (by simpa using hi'), Array.getElem_replicate]; rfl
+      show 0#8 = ((canonicalStackGuestMem ver S).stack.data.get! i).toBitVec
+      rw [canonicalStackGuestMem_stack_data, ArenaSlabs.zeroByteArray_get!]; rfl
     | rodata => rw [hm] at hi; exact absurd hi (Nat.not_lt_zero _)
     | heap => rw [hm] at hi; exact absurd hi (Nat.not_lt_zero _)
     | input => rw [hm] at hi; exact absurd hi (Nat.not_lt_zero _)

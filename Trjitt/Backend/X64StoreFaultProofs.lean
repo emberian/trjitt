@@ -2001,7 +2001,7 @@ theorem storeCode_of_helperAt {feat : Features} {s : State} {env : HostEnv} {buf
 /-- What the helper's result `res` means for the guest store of the `w` low bytes of `v` at
     `addr`, in the state `s'` the helper returns in. The same guest memory is still mapped. If
     the guest store faults, `res = 0`. If it yields `m'`, `res` is a non-null host address the
-    caller may write `w` bytes at, and any state whose memory is `s'`'s after that write holds
+    caller may write `w` bytes at, inside one host span that holds guest data, and any state whose memory is `s'`'s after that write holds
     `m'`. -/
 structure Translated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env : HostEnv)
     (L : HostLayout) (m : GuestMem) (w : MemWidth) (addr v : UInt64) (res : BitVec 64)
@@ -2011,6 +2011,7 @@ structure Translated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env 
   fault  : m.storeWithCfg cfg w addr v = none → res = 0
   hit    : ∀ m', m.storeWithCfg cfg w addr v = some m' →
              res ≠ 0 ∧ X86SpanPerm feat s' ⟨res, w.bytes.toNat⟩ .write ∧
+             (∃ sp o, L.Owns m sp ∧ res = Addr.add sp.base o ∧ o + w.bytes.toNat ≤ sp.len) ∧
              ∀ s'' : State,
                s''.proc.mm.mem =
                  writeBytes s'.proc.mm.mem res (toBytesLE v.toBitVec w.bytes.toNat) →
@@ -2136,7 +2137,7 @@ theorem translated_flat {rid : MemRegionId} (hE : Entry prof.feat env s hi width
   · rw [hguest] at h
     obtain rfl := Option.some.inj h
     refine ⟨span_add_ne_zero hcan hnn (by show _ ≤ (getRegion m rid).data.size; omega),
-      subspan_perm (hm'.flat_write rid hw) hb, ?_⟩
+      subspan_perm (hm'.flat_write rid hw) hb, ⟨_, _, .flat rid, rfl, hb⟩, ?_⟩
     intro s'' hmem hpk
     exact X64StoreFaultGuest.guestMapped_store_flat hm' henv' hrid v hb hmem hpk
 
@@ -2160,7 +2161,7 @@ theorem translated_ext {c : Nat} (hE : Entry prof.feat env s hi width)
   · rw [hguest] at h
     obtain rfl := Option.some.inj h
     refine ⟨span_add_ne_zero hcan hnn (by show _ ≤ (L.ext c).len.toNat; omega),
-      subspan_perm ((hm'.ext_rel c hc.lt).write hfl) hbd, ?_⟩
+      subspan_perm ((hm'.ext_rel c hc.lt).write hfl) hbd, ⟨_, _, .ext c hc.lt, rfl, hbd⟩, ?_⟩
     intro s'' hmem hpk
     exact X64StoreFaultGuest.guestMapped_store_ext hm' henv' hc.lt v hbd hmem hpk
 

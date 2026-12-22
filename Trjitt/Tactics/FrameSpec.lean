@@ -1538,7 +1538,7 @@ open ZellicX86
     - Every memory byte at `addr` with `(zoneMod &&& zones addr) == 0` is preserved
       (in particular, code bytes tagged `zoneCode = 0` are NEVER modified).
     - If `(regMod &&& vecBit) == 0`, the vector and opmask registers are preserved.
-    - The alignment-check flag `AC` and the kernel's per-thread record (which holds the shadow
+    - The alignment-check flag `AC`, the direction flag `DF` and the kernel's per-thread record (which holds the shadow
       stack) are preserved, whatever the footprint.
     - With `zoneMod = 0` the whole process state is preserved. Otherwise the address space
       changed by byte stores only (`stored`) and nothing else of the process changed (`rest`). -/
@@ -1555,11 +1555,20 @@ structure X64Frame (feat : Features) (zones : ZoneMap) (regMod : UInt32) (zoneMo
   mem    : ∀ addr : Addr, ((zoneMod &&& zones addr) == 0) = true →
              s'.proc.mm.mem.readByte addr = s.proc.mm.mem.readByte addr
   vec    : ((regMod &&& vecBit) == 0) = true → s'.cpu.vec = s.cpu.vec
-  ac     : s'.cpu.rflags.ac = s.cpu.rflags.ac
+  acdf   : (s'.cpu.rflags.ac, s'.cpu.rflags.df) = (s.cpu.rflags.ac, s.cpu.rflags.df)
   thread : s'.thread = s.thread
   proc   : zoneMod = 0 → s'.proc = s.proc
   rest   : (s'.withMem s.proc.mm.mem).proc = s.proc
   stored : X86Stored s.proc.mm.mem s'.proc.mm.mem
+
+theorem X64Frame.ac {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (h : X64Frame feat zones regMod zoneMod s s') :
+    s'.cpu.rflags.ac = s.cpu.rflags.ac := congrArg Prod.fst h.acdf
+
+/-- No emitted instruction changes the direction flag. -/
+theorem X64Frame.df {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (h : X64Frame feat zones regMod zoneMod s s') :
+    s'.cpu.rflags.df = s.cpu.rflags.df := congrArg Prod.snd h.acdf
 
 theorem X64Frame.refl (feat : Features) (zones : ZoneMap) (s : ZellicX86.State)
     (htf : s.cpu.rflags.tf = false) :
@@ -1590,7 +1599,7 @@ theorem X64Frame.trans {feat : Features} {zones : ZoneMap} {m₁ m₂ : UInt32} 
     (h₂.mem addr (u8_and_or_eq_zero_right h0)).trans (h₁.mem addr (u8_and_or_eq_zero_left h0))
   vec    := fun h0 =>
     (h₂.vec (u32_and_or_eq_zero_right h0)).trans (h₁.vec (u32_and_or_eq_zero_left h0))
-  ac     := h₂.ac.trans h₁.ac
+  acdf   := h₂.acdf.trans h₁.acdf
   thread := h₂.thread.trans h₁.thread
   proc   := fun h0 =>
     (h₂.proc (u8_or_eq_zero_right h0)).trans (h₁.proc (u8_or_eq_zero_left h0))
@@ -1610,7 +1619,7 @@ theorem X64Frame.weaken {feat : Features} {zones : ZoneMap} {m₁ m₂ : UInt32}
   flags  := fun h0 => h.flags (u32_and_subset_zero hm h0)
   mem    := fun addr h0 => h.mem addr (u8_and_subset_zero hz h0)
   vec    := fun h0 => h.vec (u32_and_subset_zero hm h0)
-  ac     := h.ac
+  acdf   := h.acdf
   thread := h.thread
   proc   := fun h0 => h.proc (u8_subset_zero (by rw [h0] at hz; exact hz))
   rest   := h.rest
@@ -1627,7 +1636,7 @@ theorem X64Frame.rezone {feat : Features} {zones zones' : ZoneMap} {regMod : UIn
   flags  := h.flags
   mem    := fun addr _ => by rw [h.proc rfl]
   vec    := h.vec
-  ac     := h.ac
+  acdf   := h.acdf
   thread := h.thread
   proc   := h.proc
   rest   := h.rest
@@ -1642,7 +1651,7 @@ theorem X64Frame.of_proc_eq {feat : Features} {zones : ZoneMap} {regMod : UInt32
     (hproc : s'.proc = s.proc)
     (hvec : s'.cpu.vec = s.cpu.vec)
     (hthr : s'.thread = s.thread)
-    (hac : s'.cpu.rflags.ac = s.cpu.rflags.ac)
+    (hac : (s'.cpu.rflags.ac, s'.cpu.rflags.df) = (s.cpu.rflags.ac, s.cpu.rflags.df))
     (hgpr : ∀ reg : ZellicX86.Reg, ((regMod &&& regBit reg.val) == 0) = true →
       s'.cpu.gpr.get reg = s.cpu.gpr.get reg)
     (hflg : ((regMod &&& flagsBit) == 0) = true → s'.cpu.rflags = s.cpu.rflags) :
@@ -1654,7 +1663,7 @@ theorem X64Frame.of_proc_eq {feat : Features} {zones : ZoneMap} {regMod : UInt32
   flags  := hflg
   mem    := fun addr _ => by rw [hproc]
   vec    := fun _ => hvec
-  ac     := hac
+  acdf   := hac
   thread := hthr
   proc   := fun _ => hproc
   rest   := by rw [← hproc]; rfl
@@ -1669,7 +1678,7 @@ theorem X64Frame.of_proc_eq_vec {feat : Features} {zones : ZoneMap} {regMod : UI
     (hproc : s'.proc = s.proc)
     (hvec : ((regMod &&& vecBit) == 0) = true → s'.cpu.vec = s.cpu.vec)
     (hthr : s'.thread = s.thread)
-    (hac : s'.cpu.rflags.ac = s.cpu.rflags.ac)
+    (hac : (s'.cpu.rflags.ac, s'.cpu.rflags.df) = (s.cpu.rflags.ac, s.cpu.rflags.df))
     (hgpr : ∀ reg : ZellicX86.Reg, ((regMod &&& regBit reg.val) == 0) = true →
       s'.cpu.gpr.get reg = s.cpu.gpr.get reg)
     (hflg : ((regMod &&& flagsBit) == 0) = true → s'.cpu.rflags = s.cpu.rflags) :
@@ -1681,7 +1690,7 @@ theorem X64Frame.of_proc_eq_vec {feat : Features} {zones : ZoneMap} {regMod : UI
   flags  := hflg
   mem    := fun addr _ => by rw [hproc]
   vec    := hvec
-  ac     := hac
+  acdf   := hac
   thread := hthr
   proc   := fun _ => hproc
   rest   := by rw [← hproc]; rfl
@@ -1700,7 +1709,7 @@ theorem X64Frame.of_writeBytes {feat : Features} {zones : ZoneMap} {regMod : UIn
     (hzone : ∀ i, i < bs.length → ((zoneMod &&& zones (a.add i)) == 0) = false)
     (hvec : ((regMod &&& vecBit) == 0) = true → s'.cpu.vec = s.cpu.vec)
     (hthr : s'.thread = s.thread)
-    (hac : s'.cpu.rflags.ac = s.cpu.rflags.ac)
+    (hac : (s'.cpu.rflags.ac, s'.cpu.rflags.df) = (s.cpu.rflags.ac, s.cpu.rflags.df))
     (hgpr : ∀ reg : ZellicX86.Reg, ((regMod &&& regBit reg.val) == 0) = true →
       s'.cpu.gpr.get reg = s.cpu.gpr.get reg)
     (hflg : ((regMod &&& flagsBit) == 0) = true → s'.cpu.rflags = s.cpu.rflags) :

@@ -2133,7 +2133,7 @@ private theorem exec_x64WinStart (prof : Profile) (arena : NativeArena) (vm : Vm
           (off + ((emitLea64Disp b1 wReg wReg minOff).bytes.size - b.bytes.size)) := by
         rw [hst2.rip_eq, hrip1, addr_add_add, hszAll, Nat.add_assoc]
       have hac2 : s2.cpu.rflags.ac = false := by rw [hfl2, hfl1]; exact hac
-      exact ⟨⟨hst2.proc_eq.trans hst1.proc_eq, hst2.pkru_eq.trans hst1.pkru_eq, hrip2, hst2.tf_false, hgpr2, hst2.vec_eq.trans hst1.vec_eq, hst2.thread_eq.trans hst1.thread_eq, hst2.ac_eq.trans hst1.ac_eq⟩, hac2⟩
+      exact ⟨⟨hst2.proc_eq.trans hst1.proc_eq, hst2.pkru_eq.trans hst1.pkru_eq, hrip2, hst2.tf_false, hgpr2, hst2.vec_eq.trans hst1.vec_eq, hst2.thread_eq.trans hst1.thread_eq, hst2.acdf_eq.trans hst1.acdf_eq⟩, hac2⟩
 
 /-- Exact step count executed by `emitX64SubSpanChunks` starting with `rax = cur`. -/
 def x64SubSpanSteps : List Int32 → Nat → Nat
@@ -2221,7 +2221,7 @@ private theorem exec_x64SubSpanChunks (prof : Profile) (buf : ByteArray) (base :
           rw [hfl2, hfl1]; simp [Rflags.arith, hac]
         have hgpr2 : s2.cpu.gpr = s.cpu.gpr.set rax (s2.cpu.gpr.get rax) := by
           rw [hst2.gprs_eq, hst1.gprs_eq, gprs_get_set_self]
-        exact ⟨⟨hst2.proc_eq.trans hst1.proc_eq, hst2.pkru_eq.trans hst1.pkru_eq, hrip2, hst2.tf_false, hgpr2, hst2.vec_eq.trans hst1.vec_eq, hst2.thread_eq.trans hst1.thread_eq, hst2.ac_eq.trans hst1.ac_eq⟩, hac2⟩
+        exact ⟨⟨hst2.proc_eq.trans hst1.proc_eq, hst2.pkru_eq.trans hst1.pkru_eq, hrip2, hst2.tf_false, hgpr2, hst2.vec_eq.trans hst1.vec_eq, hst2.thread_eq.trans hst1.thread_eq, hst2.acdf_eq.trans hst1.acdf_eq⟩, hac2⟩
       · -- No borrow on chunk `c` -> fall through `JB` and recurse on `cs`!
         simp only [hltC, ↓reduceIte]
         have hgeC : c.toInt.toNat ≤ (s.cpu.gpr.get rax).toNat := by omega
@@ -2267,7 +2267,7 @@ private theorem exec_x64SubSpanChunks (prof : Profile) (buf : ByteArray) (base :
             conv => lhs; rw [hst3.gprs_eq, hst2.gprs_eq, hst1.gprs_eq, gprs_set_set_self]
           exact ⟨⟨hst3.proc_eq.trans (hst2.proc_eq.trans hst1.proc_eq),
                   hst3.pkru_eq.trans (hst2.pkru_eq.trans hst1.pkru_eq),
-                  hst3.rip_eq, hst3.tf_false, hgpr3, hst3.vec_eq.trans (hst2.vec_eq.trans hst1.vec_eq), hst3.thread_eq.trans (hst2.thread_eq.trans hst1.thread_eq), hst3.ac_eq.trans (hst2.ac_eq.trans hst1.ac_eq)⟩, hfl3⟩
+                  hst3.rip_eq, hst3.tf_false, hgpr3, hst3.vec_eq.trans (hst2.vec_eq.trans hst1.vec_eq), hst3.thread_eq.trans (hst2.thread_eq.trans hst1.thread_eq), hst3.acdf_eq.trans (hst2.acdf_eq.trans hst1.acdf_eq)⟩, hfl3⟩
         · have hgeTot : ¬ ((s.cpu.gpr.get rax).toNat < (c :: cs).foldl (fun acc x => acc + x.toInt.toNat) 0) := by
             rw [htot]; omega
           simp only [hltRest, ↓reduceIte] at h3
@@ -2279,7 +2279,7 @@ private theorem exec_x64SubSpanChunks (prof : Profile) (buf : ByteArray) (base :
                 BitVec.ofNat_add, BitVec.sub_sub]
           exact ⟨⟨hst3.proc_eq.trans (hst2.proc_eq.trans hst1.proc_eq),
                   hst3.pkru_eq.trans (hst2.pkru_eq.trans hst1.pkru_eq),
-                  hst3.rip_eq, hst3.tf_false, hgpr3, hst3.vec_eq.trans (hst2.vec_eq.trans hst1.vec_eq), hst3.thread_eq.trans (hst2.thread_eq.trans hst1.thread_eq), hst3.ac_eq.trans (hst2.ac_eq.trans hst1.ac_eq)⟩, hfl3⟩
+                  hst3.rip_eq, hst3.tf_false, hgpr3, hst3.vec_eq.trans (hst2.vec_eq.trans hst1.vec_eq), hst3.thread_eq.trans (hst2.thread_eq.trans hst1.thread_eq), hst3.acdf_eq.trans (hst2.acdf_eq.trans hst1.acdf_eq)⟩, hfl3⟩
 
 /-- Helper: Step 3 (`mov rax, [tblBase + tag*16 + tblLenOff]`) across BOTH leaf and call modes. -/
 private theorem exec_x64LoadLen (prof : Profile) (arena : NativeArena) (buf : ByteArray)
@@ -2376,7 +2376,7 @@ private theorem exec_x64LoadLen (prof : Profile) (arena : NativeArena) (buf : By
         (off + ((emitMov64rm b6a rax rax (tblAdjOff + 8)).bytes.size - b6.bytes.size)) := by
       rw [hst2.rip_eq, hrip1, addr_add_add, hszAll, Nat.add_assoc]
     have hac2 : s2.cpu.rflags.ac = false := by rw [hfl2]; exact hfl1
-    exact ⟨⟨hst2.proc_eq.trans hst1.proc_eq, hst2.pkru_eq.trans hst1.pkru_eq, hrip2, hst2.tf_false, hgpr2, hst2.vec_eq.trans hst1.vec_eq, hst2.thread_eq.trans hst1.thread_eq, hst2.ac_eq.trans hst1.ac_eq⟩, hac2⟩
+    exact ⟨⟨hst2.proc_eq.trans hst1.proc_eq, hst2.pkru_eq.trans hst1.pkru_eq, hrip2, hst2.tf_false, hgpr2, hst2.vec_eq.trans hst1.vec_eq, hst2.thread_eq.trans hst1.thread_eq, hst2.acdf_eq.trans hst1.acdf_eq⟩, hac2⟩
 
 /-- Helper: Step 6 (`add wReg, [tblBase + tag*16 + tblAdjOff]`) across BOTH leaf and call modes. -/
 private theorem exec_x64AddAdj (prof : Profile) (arena : NativeArena) (buf : ByteArray)
@@ -2439,7 +2439,7 @@ private theorem exec_x64AddAdj (prof : Profile) (arena : NativeArena) (buf : Byt
         · subst ha; rw [gprs_get_set_ne _ (Ne.symm hw), gprs_get_set_ne _ (Ne.symm hw), gprs_get_set_self]
         · rw [gprs_get_set_ne _ (Ne.symm hw), gprs_get_set_ne _ (Ne.symm hw), gprs_get_set_ne _ (Ne.symm ha)]
     exact ⟨⟨hst.proc_eq, hst.pkru_eq, by simpa only [hrip, addr_add_add, hsz] using hst.rip_eq,
-            hst.tf_false, hgpr', hst.vec_eq, hst.thread_eq, hst.ac_eq⟩, hfl⟩
+            hst.tf_false, hgpr', hst.vec_eq, hst.thread_eq, hst.acdf_eq⟩, hfl⟩
   | true =>
     simp only [↓reduceIte] at hcallBase hem ⊢
     obtain ⟨hsp56, hentry⟩ := hcallBase
@@ -2489,7 +2489,7 @@ private theorem exec_x64AddAdj (prof : Profile) (arena : NativeArena) (buf : Byt
     have hrip2 : s2.cpu.rip = Addr.add arena.codeSpan.base
         (off + ((emitAdd64rm b13a wReg rax tblAdjOff).bytes.size - b13.bytes.size)) := by
       rw [hst2.rip_eq, hrip1, addr_add_add, hszAll, Nat.add_assoc]
-    exact ⟨⟨hst2.proc_eq.trans hst1.proc_eq, hst2.pkru_eq.trans hst1.pkru_eq, hrip2, hst2.tf_false, hgpr2, hst2.vec_eq.trans hst1.vec_eq, hst2.thread_eq.trans hst1.thread_eq, hst2.ac_eq.trans hst1.ac_eq⟩, hfl2⟩
+    exact ⟨⟨hst2.proc_eq.trans hst1.proc_eq, hst2.pkru_eq.trans hst1.pkru_eq, hrip2, hst2.tf_false, hgpr2, hst2.vec_eq.trans hst1.vec_eq, hst2.thread_eq.trans hst1.thread_eq, hst2.acdf_eq.trans hst1.acdf_eq⟩, hfl2⟩
 
 /-! ### 3.7 Master Theorem: Full `ZellicX86` Specification `emitX64IndexedWinGuard_spec` -/
 

@@ -137,6 +137,40 @@ structure Trk (X : Act) (s : State) (σ : St) : Prop where
   is    : Is X.s0.cpu.pkru X.s0.cpu.rflags.df s σ
   frame : MemFrame X.W X.s0.proc.mm.mem σ.mem
 
+/-- What the window-table helper needs of a placement: code, context and stack spans that are
+    canonical, the stack disjoint from the other two, and room for the entry frame. Every
+    `AbiWf` placement has it; so has a call of the helper from deeper in the native stack. -/
+structure RefreshWf (a : X64Abi) : Prop where
+  codeCanon  : a.codeSpan.canonicalLa48
+  ctxCanon   : a.ctxSpan.canonicalLa48
+  stackCanon : a.stackSpan.canonicalLa48
+  stack_code : a.stackSpan.disjoint a.codeSpan
+  ctx_stack  : a.ctxSpan.disjoint a.stackSpan
+  stackRoom  : 272 ≤ a.stackDepth
+
+theorem AbiWf.refresh {a : X64Abi} (h : AbiWf a) : RefreshWf a :=
+  ⟨h.codeCanon, h.ctxCanon, h.stackCanon, h.stack_code, h.ctx_stack, h.stackRoom⟩
+
+instance {a : X64Abi} : Coe (AbiWf a) (RefreshWf a) := ⟨AbiWf.refresh⟩
+
+theorem RefreshWf.ctx_lt {a : X64Abi} (h : RefreshWf a) : a.ctx.toNat + 280 < 2 ^ 47 := h.ctxCanon
+theorem RefreshWf.stack_lt {a : X64Abi} (h : RefreshWf a) :
+    a.stackBase.toNat + (a.stackDepth + 8) < 2 ^ 47 := h.stackCanon
+theorem RefreshWf.ctx_stack_nat {a : X64Abi} (h : RefreshWf a) :
+    a.ctx.toNat + 280 ≤ a.stackBase.toNat ∨ a.stackBase.toNat + (a.stackDepth + 8) ≤ a.ctx.toNat :=
+  h.ctx_stack
+
+theorem RefreshWf.frameBase_toNat {a : X64Abi} (hwf : RefreshWf a) :
+    a.frameBase.toNat = a.stackBase.toNat + (a.stackDepth - 264) := by
+  have hb := hwf.stack_lt
+  exact addr_add_toNat _ _ (by omega)
+
+theorem EntryCtx.words {a : X64Abi} {vm : VmState} {m : ZellicX86.Memory} (h : EntryCtx a vm m) :
+    CtxWords a m 35 (ctxWord a vm) := h.word
+
+instance {a : X64Abi} {vm : VmState} {m : ZellicX86.Memory} :
+    Coe (EntryCtx a vm m) (CtxWords a m 35 (ctxWord a vm)) := ⟨EntryCtx.words⟩
+
 /-- The entry state of `X` is an activation state and `X` writes host stack bytes only. -/
 structure ActIn (prof : Profile) (a : X64Abi) (img : ByteArray) (X : Act) : Prop where
   env     : HostEnv prof a img X.s0
@@ -208,7 +242,7 @@ theorem Trk.wr64 {σ' : St} (h : Trk X s σ)
   hstep.mono fun _ hs => ⟨hs, hmem ▸ h.frame.wr64 x v hW⟩
 
 /-- An instruction slice of the image is code of `X`. -/
-theorem ActIn.code (hwf : AbiWf a) (hX : ActIn prof a img X) {off : Nat} {bs : List Byte}
+theorem ActIn.code (hwf : RefreshWf a) (hX : ActIn prof a img X) {off : Nat} {bs : List Byte}
     (hs : CodeBuf.SliceAt img off (bs.map byteToU8)) :
     CodeK prof.feat X (a.codeBase.add off) bs := by
   refine ⟨bytesAt_of_sliceAt_x64 hX.env.loaded hs, fun i hi hw => ?_⟩
@@ -231,7 +265,7 @@ theorem ActIn.code (hwf : AbiWf a) (hX : ActIn prof a img X) {off : Nat} {bs : L
   omega
 
 /-- The activation invariant holds along a tracked path. -/
-theorem Trk.env (hwf : AbiWf a) (hX : ActIn prof a img X) (h : Trk X s σ) :
+theorem Trk.env (hwf : RefreshWf a) (hX : ActIn prof a img X) (h : Trk X s σ) :
     HostEnv prof a img s where
   imgFits := hX.env.imgFits
   loaded := by
@@ -265,14 +299,14 @@ theorem Trk.env (hwf : AbiWf a) (hX : ActIn prof a img X) (h : Trk X s σ) :
   shstk := h.is.shstk
 
 /-- The context is outside the write set: its words are the entry words. -/
-theorem Trk.ctxAt (hwf : AbiWf a) (hX : ActIn prof a img X) {vm : VmState}
-    (hctx : EntryCtx a vm X.s0.proc.mm.mem) (h : Trk X s σ) (k : Nat) (hk : k < 35) :
-    rd64 σ.mem (a.ctx.add (8 * k)) = ctxWord a vm k := by
+theorem Trk.ctxAt (hwf : RefreshWf a) (hX : ActIn prof a img X) {cw : Nat → BitVec 64}
+    (hctx : CtxWords a X.s0.proc.mm.mem 35 cw) (h : Trk X s σ) (k : Nat) (hk : k < 35) :
+    rd64 σ.mem (a.ctx.add (8 * k)) = cw k := by
   have hb := hwf.ctx_lt
   have hs := hwf.stack_lt
   have hd := hwf.ctx_stack_nat
   rw [h.frame.rd64 (fun i hi hw => ?_)]
-  · exact hctx.word k hk
+  · exact hctx k hk
   · have hst := hX.inStack _ hw
     rw [addr_add_add, addr_add_toNat _ _ (by omega)] at hst
     omega
@@ -332,22 +366,22 @@ def Tbl (a : X64Abi) (f : Nat → BitVec 64) (m : ZellicX86.Memory) : Prop :=
 def upd (f : Nat → BitVec 64) (j : Nat) (v : BitVec 64) : Nat → BitVec 64 :=
   fun i => if i = j then v else f i
 
-theorem tblW_word {a : X64Abi} (hwf : AbiWf a) (j : Nat) (hj : j < 20) (i : Nat) (hi : i < 8) :
+theorem tblW_word {a : X64Abi} (hwf : RefreshWf a) (j : Nat) (hj : j < 20) (i : Nat) (hi : i < 8) :
     tblW a ((tblWord a j).add i) := by
   have hD := hwf.stackRoom
   have hb := hwf.stack_lt
   unfold tblW tblWord
-  rw [addr_add_add, addr_add_toNat _ _ (by omega), X64Abi.frameBase_toNat hwf]
+  rw [addr_add_add, addr_add_toNat _ _ (by omega), hwf.frameBase_toNat]
   omega
 
-theorem tblW_inStack {a : X64Abi} (hwf : AbiWf a) (x : Addr) (hx : tblW a x) :
+theorem tblW_inStack {a : X64Abi} (hwf : RefreshWf a) (x : Addr) (hx : tblW a x) :
     a.stackBase.toNat ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + (a.stackDepth + 8) := by
   have hD := hwf.stackRoom
   unfold tblW at hx
-  rw [X64Abi.frameBase_toNat hwf] at hx
+  rw [hwf.frameBase_toNat] at hx
   omega
 
-theorem Tbl.write {a : X64Abi} {f : Nat → BitVec 64} {m : ZellicX86.Memory} (hwf : AbiWf a)
+theorem Tbl.write {a : X64Abi} {f : Nat → BitVec 64} {m : ZellicX86.Memory} (hwf : RefreshWf a)
     (h : Tbl a f m) (hna : X86PrivNoAlias m)
     (hmap : ∀ i, i < a.stackDepth + 8 → (m.map (pageOf (a.stackBase.add i))).isSome = true)
     (j : Nat) (hj : j < 20) (v : BitVec 64) : Tbl a (upd f j v) (wr64 m (tblWord a j) v) := by
@@ -472,14 +506,14 @@ theorem ea_frame {x : BitVec 64} {a : X64Abi} {d : Int32} {o : Nat} (hx : x = a.
 
 section Slot
 
-variable {prof : Profile} {a : X64Abi} {img : ByteArray} {vm : VmState} {X : Act} {s : State}
+variable {prof : Profile} {a : X64Abi} {img : ByteArray} {cw : Nat → BitVec 64} {X : Act} {s : State}
   {k : Nat} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}
 
 theorem Trk.cast {x y : Addr} {g : Gprs} (e : x = y)
     (h : Trk X s ⟨x, g, mem, vec, cf, zf⟩) : Trk X s ⟨y, g, mem, vec, cf, zf⟩ := e ▸ h
 
 /-- Load pointer and length and clamp the length: `rax := ptr`, `rdx := eff_len`. -/
-theorem six_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm X.s0.proc.mm.mem)
+theorem six_run (hwf : RefreshWf a) (hX : ActIn prof a img X) (hctx : CtxWords a X.s0.proc.mm.mem 35 cw)
     {g : Gprs} (ptrOff lenOff : Int32) (kp kl : Nat) (hkp : kp < 35) (hkl : kl < 35)
     (hpo : ptrOff.toBitVec.signExtend 64 = BitVec.ofNat 64 (8 * kp))
     (hlo : lenOff.toBitVec.signExtend 64 = BitVec.ofNat 64 (8 * kl))
@@ -487,16 +521,16 @@ theorem six_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm 
     (hrdi : g.get rdi = a.ctx)
     (h : Trk X s ⟨a.codeBase.add k, g, mem, vec, cf, zf⟩) :
     ExecReach prof s (fun s' => ∃ g' cf' zf', Keep [rax, rcx, rdx] g g' ∧
-      g'.get rax = ctxWord a vm kp ∧ g'.get rdx = effLenWord (ctxWord a vm kl) ∧
+      g'.get rax = cw kp ∧ g'.get rdx = effLenWord (cw kl) ∧
       Trk X s' ⟨a.codeBase.add (k + (sixInsns ptrOff lenOff).flatten.length), g', mem, vec,
         cf', zf'⟩) := by
   obtain ⟨c1, c2, c3, c4, c5, c6, -⟩ := hsl
   obtain ⟨v_rax, v_rcx, v_rdx, v_rbx, v_rsp, v_rbp, v_rsi, v_rdi, v_r8, v_r9, v_r10, v_r11,
     v_r12, v_r13, v_r14, v_r15⟩ := g
   change v_rdi = a.ctx at hrdi
-  have hp : rd64 mem (Addr.add a.ctxSpan.base (8 * kp)) = ctxWord a vm kp :=
+  have hp : rd64 mem (Addr.add a.ctxSpan.base (8 * kp)) = cw kp :=
     h.ctxAt hwf hX hctx kp hkp
-  have hl : rd64 mem (Addr.add a.ctxSpan.base (8 * kl)) = ctxWord a vm kl :=
+  have hl : rd64 mem (Addr.add a.ctxSpan.base (8 * kl)) = cw kl :=
     h.ctxAt hwf hX hctx kl hkl
   have st1 := K.mov64rm h.is rax rdi ptrOff _ a.ctxSpan (8 * kp) (h.code (hX.code hwf c1))
     (h.perm hX.env.ctxR) (by show 8 * kp + 8 ≤ 280; omega) (ea_ctx hrdi hpo) rfl
@@ -528,20 +562,20 @@ theorem six_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm 
 
 /-- The canonical-address check of the `.rodata` slot: `rdx := 0` unless
     `ctx.rodata_vaddr` is the tag's base. -/
-theorem chk_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm X.s0.proc.mm.mem)
+theorem chk_run (hwf : RefreshWf a) (hX : ActIn prof a img X) (hctx : CtxWords a X.s0.proc.mm.mem 35 cw)
     {g : Gprs} (T : UInt64)
     (hsl : SlicesAt img k (chkInsns T))
     (hrdi : g.get rdi = a.ctx)
     (h : Trk X s ⟨a.codeBase.add k, g, mem, vec, cf, zf⟩) :
     ExecReach prof s (fun s' => ∃ g' cf' zf', Keep [rcx, rdx] g g' ∧
-      g'.get rdx = (if T.toBitVec ^^^ ctxWord a vm 21 = 0 then g.get rdx
+      g'.get rdx = (if T.toBitVec ^^^ cw 21 = 0 then g.get rdx
         else 0) ∧
       Trk X s' ⟨a.codeBase.add (k + (chkInsns T).flatten.length), g', mem, vec, cf', zf'⟩) := by
   obtain ⟨c1, c2, c3, c4, -⟩ := hsl
   obtain ⟨v_rax, v_rcx, v_rdx, v_rbx, v_rsp, v_rbp, v_rsi, v_rdi, v_r8, v_r9, v_r10, v_r11,
     v_r12, v_r13, v_r14, v_r15⟩ := g
   change v_rdi = a.ctx at hrdi
-  have hv : rd64 mem (Addr.add a.ctxSpan.base (8 * 21)) = ctxWord a vm 21 :=
+  have hv : rd64 mem (Addr.add a.ctxSpan.base (8 * 21)) = cw 21 :=
     h.ctxAt hwf hX hctx 21 (by decide)
   refine ExecReach.step (h.reg (KX.mov64ri h.is rcx T _
     (h.code (hX.code hwf c1)) rfl)) fun s1 h1 => ?_
@@ -561,19 +595,19 @@ theorem chk_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm 
   kit_norm at h4
   refine ExecReach.refl ⟨_, _, _, ?_, ?_, h4.cast (by rw [← endOff_eq]; rfl)⟩
   · kit_keep
-  · show (if ccVal .ne false (T.toBitVec ^^^ ctxWord a vm 21 == 0) = true
+  · show (if ccVal .ne false (T.toBitVec ^^^ cw 21 == 0) = true
         then ((0 : UInt32).toBitVec.setWidth 64) else v_rdx) = _
-    by_cases hz : T.toBitVec ^^^ ctxWord a vm 21 = 0
-    · have hb : (T.toBitVec ^^^ ctxWord a vm 21 == 0) = true := by simpa using hz
+    by_cases hz : T.toBitVec ^^^ cw 21 = 0
+    · have hb : (T.toBitVec ^^^ cw 21 == 0) = true := by simpa using hz
       rw [ite_eq_left hz, hb]
       rfl
-    · have hb : (T.toBitVec ^^^ ctxWord a vm 21 == 0) = false := by simpa using hz
+    · have hb : (T.toBitVec ^^^ cw 21 == 0) = false := by simpa using hz
       rw [ite_eq_right hz, hb]
       rfl
 
 /-- `rax := rax - T`. The base `T` is a variable here: the kernel must never unfold
     `canonicalTagVaddr` of a symbolic tag (a product with the literal `2^32`). -/
-theorem sub_run (hwf : AbiWf a) (hX : ActIn prof a img X) {g : Gprs} (T : UInt64)
+theorem sub_run (hwf : RefreshWf a) (hX : ActIn prof a img X) {g : Gprs} (T : UInt64)
     (hsl : SlicesAt img k (subInsns T))
     (h : Trk X s ⟨a.codeBase.add k, g, mem, vec, cf, zf⟩) :
     ExecReach prof s (fun s' => ∃ g' cf' zf', Keep [rax, rcx] g g' ∧
@@ -592,7 +626,7 @@ theorem sub_run (hwf : AbiWf a) (hX : ActIn prof a img X) {g : Gprs} (T : UInt64
   kit_keep
 
 /-- Store `r1` and `r2` into table words `w` and `w + 1`. -/
-theorem stores_run (hwf : AbiWf a) (hX : ActIn prof a img X) {g : Gprs} (d1 d2 : Int32)
+theorem stores_run (hwf : RefreshWf a) (hX : ActIn prof a img X) {g : Gprs} (d1 d2 : Int32)
     (r1 r2 : X64Reg) (w : Nat)
     (hw : w + 1 < 20)
     (hd1 : d1.toBitVec.signExtend 64 = BitVec.ofNat 64 (56 + 8 * w))
@@ -645,16 +679,16 @@ theorem wrDisp8_sext : ∀ tag : Nat, tag < 5 →
 
 section Helper
 
-variable {prof : Profile} {a : X64Abi} {img : ByteArray} {vm : VmState} {X : Act} {s : State}
+variable {prof : Profile} {a : X64Abi} {img : ByteArray} {cw : Nat → BitVec 64} {X : Act} {s : State}
   {k : Nat} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}
 
-theorem chk_opt_run (hwf : AbiWf a) (hX : ActIn prof a img X)
-    (hctx : EntryCtx a vm X.s0.proc.mm.mem) {g : Gprs} (check : Bool) (T : UInt64)
+theorem chk_opt_run (hwf : RefreshWf a) (hX : ActIn prof a img X)
+    (hctx : CtxWords a X.s0.proc.mm.mem 35 cw) {g : Gprs} (check : Bool) (T : UInt64)
     (hsl : SlicesAt img k (if check then chkInsns T else []))
     (hrdi : g.get rdi = a.ctx)
     (h : Trk X s ⟨a.codeBase.add k, g, mem, vec, cf, zf⟩) :
     ExecReach prof s (fun s' => ∃ g' cf' zf', Keep [rcx, rdx] g g' ∧
-      g'.get rdx = (if check = true ∧ ¬ (T.toBitVec ^^^ ctxWord a vm 21 = 0) then 0
+      g'.get rdx = (if check = true ∧ ¬ (T.toBitVec ^^^ cw 21 = 0) then 0
         else g.get rdx) ∧
       Trk X s' ⟨a.codeBase.add (k + (if check then chkInsns T else []).flatten.length), g', mem,
         vec, cf', zf'⟩) := by
@@ -665,10 +699,10 @@ theorem chk_opt_run (hwf : AbiWf a) (hX : ActIn prof a img X)
     rintro s1 ⟨g1, cf1, zf1, hk1, hrdx1, h1⟩
     refine ⟨g1, cf1, zf1, hk1, ?_, h1⟩
     rw [hrdx1]
-    by_cases hz : T.toBitVec ^^^ ctxWord a vm 21 = 0 <;> simp [hz]
+    by_cases hz : T.toBitVec ^^^ cw 21 = 0 <;> simp [hz]
 
 /-- One table slot: words `w`, `w + 1` receive `adj_base` and `eff_len`. -/
-theorem slot_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm X.s0.proc.mm.mem)
+theorem slot_run (hwf : RefreshWf a) (hX : ActIn prof a img X) (hctx : CtxWords a X.s0.proc.mm.mem 35 cw)
     {g : Gprs} (tblOff : Int32) (tag : Nat) (ptrOff lenOff : Int32) (check : Bool)
     (w kp kl : Nat) (hkp : kp < 35) (hkl : kl < 35)
     (hpo : ptrOff.toBitVec.signExtend 64 = BitVec.ofNat 64 (8 * kp))
@@ -684,8 +718,8 @@ theorem slot_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm
     ExecReach prof s (fun s' => ∃ g' mem' cf' zf', Keep [rax, rcx, rdx] g g' ∧
       Trk X s' ⟨a.codeBase.add (k + (slotInsns tblOff tag ptrOff lenOff check).flatten.length),
         g', mem', vec, cf', zf'⟩ ∧
-      ∀ f, Tbl a f mem → Tbl a (upd (upd f w (slotAdj tag (ctxWord a vm kp))) (w + 1)
-        (slotEff tag check (ctxWord a vm kl) (ctxWord a vm 21))) mem') := by
+      ∀ f, Tbl a f mem → Tbl a (upd (upd f w (slotAdj tag (cw kp))) (w + 1)
+        (slotEff tag check (cw kl) (cw 21))) mem') := by
   unfold slotInsns at hsl ⊢
   obtain ⟨hs6, hr1⟩ := slicesAt_append _ _ _ _ hsl
   obtain ⟨hsc, hr2⟩ := slicesAt_append _ _ _ _ hr1
@@ -696,12 +730,12 @@ theorem slot_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm
   refine ExecReach.trans (chk_opt_run hwf hX hctx check (canonicalTagVaddr tag) hsc hrdi1 h1) ?_
   rintro s2 ⟨g2, cf2, zf2, hk2, hrdx2, h2⟩
   have hk12 : Keep [rax, rcx, rdx] g g2 := hk1.trans (hk2.mono (by decide))
-  have hrax2 : g2.get rax = ctxWord a vm kp := (hk2 rax (by decide)).trans hrax1
-  have hrdx2' : g2.get rdx = slotEff tag check (ctxWord a vm kl) (ctxWord a vm 21) := by
+  have hrax2 : g2.get rax = cw kp := (hk2 rax (by decide)).trans hrax1
+  have hrdx2' : g2.get rdx = slotEff tag check (cw kl) (cw 21) := by
     rw [hrdx2, hrdx1]; rfl
   have fin : ∀ (s3 : State) (g3 : Gprs) (cf3 zf3 : Bool), Keep [rax, rcx, rdx] g g3 →
-      g3.get rax = slotAdj tag (ctxWord a vm kp) →
-      g3.get rdx = slotEff tag check (ctxWord a vm kl) (ctxWord a vm 21) →
+      g3.get rax = slotAdj tag (cw kp) →
+      g3.get rdx = slotEff tag check (cw kl) (cw 21) →
       Trk X s3 ⟨a.codeBase.add (k + (sixInsns ptrOff lenOff).flatten.length +
         (if check then chkInsns (canonicalTagVaddr tag) else []).flatten.length +
         (if tag = 0 then [] else subInsns (canonicalTagVaddr tag)).flatten.length), g3, mem, vec,
@@ -712,8 +746,8 @@ theorem slot_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm
             ((if tag = 0 then [] else subInsns (canonicalTagVaddr tag)) ++
               storeInsns (tblOff + Int32.ofInt (tag * 16)) (tblOff + Int32.ofInt (tag * 16) + 8)
                 rax rdx))).flatten.length), g', mem', vec, cf', zf'⟩ ∧
-        ∀ f, Tbl a f mem → Tbl a (upd (upd f w (slotAdj tag (ctxWord a vm kp))) (w + 1)
-          (slotEff tag check (ctxWord a vm kl) (ctxWord a vm 21))) mem') := by
+        ∀ f, Tbl a f mem → Tbl a (upd (upd f w (slotAdj tag (cw kp))) (w + 1)
+          (slotEff tag check (cw kl) (cw 21))) mem') := by
     intro s3 g3 cf3 zf3 hk3 hrax3 hrdx3 h3
     have hrsi3 : g3.get rsi = a.frameBase := (hk3 rsi (by decide)).trans hrsi
     refine (stores_run hwf hX _ _ rax rdx w hw hd1 hd2 hWt hst hrsi3 h3).mono ?_
@@ -735,8 +769,8 @@ theorem slot_run (hwf : AbiWf a) (hX : ActIn prof a img X) (hctx : EntryCtx a vm
     rw [ite_eq_right ht]
 
 /-- A slot that is left out when `skip` is set. -/
-theorem slot_opt_run (hwf : AbiWf a) (hX : ActIn prof a img X)
-    (hctx : EntryCtx a vm X.s0.proc.mm.mem)
+theorem slot_opt_run (hwf : RefreshWf a) (hX : ActIn prof a img X)
+    (hctx : CtxWords a X.s0.proc.mm.mem 35 cw)
     {g : Gprs} (skip : Bool) (tblOff : Int32) (tag : Nat) (ptrOff lenOff : Int32) (check : Bool)
     (w kp kl : Nat) (hkp : kp < 35) (hkl : kl < 35)
     (hpo : ptrOff.toBitVec.signExtend 64 = BitVec.ofNat 64 (8 * kp))
@@ -754,8 +788,8 @@ theorem slot_opt_run (hwf : AbiWf a) (hX : ActIn prof a img X)
         (if skip then [] else slotInsns tblOff tag ptrOff lenOff check).flatten.length),
         g', mem', vec, cf', zf'⟩ ∧
       ∀ f, Tbl a f mem → Tbl a (if skip then f else
-        upd (upd f w (slotAdj tag (ctxWord a vm kp))) (w + 1)
-          (slotEff tag check (ctxWord a vm kl) (ctxWord a vm 21))) mem') := by
+        upd (upd f w (slotAdj tag (cw kp))) (w + 1)
+          (slotEff tag check (cw kl) (cw 21))) mem') := by
   cases skip with
   | true => exact ExecReach.refl ⟨g, mem, cf, zf, Keep.refl _ _, h.cast (by simp), fun f ht => ht⟩
   | false =>
@@ -769,7 +803,7 @@ def zeroTagInsns (tag : Nat) : List (List Byte) :=
     storeInsns (frameOffWrWinTbl + Int32.ofInt (tag * 16))
       (frameOffWrWinTbl + Int32.ofInt (tag * 16) + 8) rax rax
 
-theorem zeroTag_run (hwf : AbiWf a) (hX : ActIn prof a img X) {g : Gprs} (tag : Nat)
+theorem zeroTag_run (hwf : RefreshWf a) (hX : ActIn prof a img X) {g : Gprs} (tag : Nat)
     (htag : tag < 5)
     (hWt : ∀ j, j < 20 → ∀ i, i < 8 → X.W ((tblWord a j).add i))
     (hsl : SlicesAt img k (zeroTagInsns tag))
@@ -797,7 +831,7 @@ def zeroInsns : List (List Byte) :=
     (zeroTagInsns 3 ++ zeroTagInsns 4))))
 
 /-- The zeroing pass: all twenty table words become zero, `rax := 0`. -/
-theorem zero_run (hwf : AbiWf a) (hX : ActIn prof a img X) {g : Gprs}
+theorem zero_run (hwf : RefreshWf a) (hX : ActIn prof a img X) {g : Gprs}
     (hWt : ∀ j, j < 20 → ∀ i, i < 8 → X.W ((tblWord a j).add i))
     (hsl : SlicesAt img k zeroInsns)
     (hrsi : g.get rsi = a.frameBase)
@@ -956,26 +990,30 @@ structure WinTables (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmSta
     load64 m (a.frameBase.add (136 + 16 * tag)) = (wrEntry a cfg vm tag).1 ∧
     load64 m (a.frameBase.add (136 + 16 * tag + 8)) = (wrEntry a cfg vm tag).2
 
-/-- The table words the helper leaves, in store order. -/
-def tblFinal (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmState) : Nat → BitVec 64 :=
+/-- The table words the helper leaves when the context words are `cw`, in store order. -/
+def tblWords (ver : Version) (cfg : AgaveConfig) (cw : Nat → BitVec 64) : Nat → BitVec 64 :=
   let f0 : Nat → BitVec 64 := fun _ => 0
-  let f1 := upd (upd f0 (2 * rodataTagOf ver) (slotAdj (rodataTagOf ver) (ctxWord a vm 13)))
+  let f1 := upd (upd f0 (2 * rodataTagOf ver) (slotAdj (rodataTagOf ver) (cw 13)))
     (2 * rodataTagOf ver + 1)
-    (slotEff (rodataTagOf ver) (!ver.lowerRodataVaddr) (ctxWord a vm 14) (ctxWord a vm 21))
+    (slotEff (rodataTagOf ver) (!ver.lowerRodataVaddr) (cw 14) (cw 21))
   let f2 := if cfg.enableStackFrameGaps then f1 else
-    upd (upd f1 (2 * 2) (slotAdj 2 (ctxWord a vm 15))) (2 * 2 + 1)
-      (slotEff 2 false (ctxWord a vm 16) (ctxWord a vm 21))
-  let f3 := upd (upd f2 (2 * 3) (slotAdj 3 (ctxWord a vm 17))) (2 * 3 + 1)
-    (slotEff 3 false (ctxWord a vm 18) (ctxWord a vm 21))
-  let f4 := upd (upd f3 (2 * 4) (slotAdj 4 (ctxWord a vm 19))) (2 * 4 + 1)
-    (slotEff 4 false (ctxWord a vm 20) (ctxWord a vm 21))
+    upd (upd f1 (2 * 2) (slotAdj 2 (cw 15))) (2 * 2 + 1)
+      (slotEff 2 false (cw 16) (cw 21))
+  let f3 := upd (upd f2 (2 * 3) (slotAdj 3 (cw 17))) (2 * 3 + 1)
+    (slotEff 3 false (cw 18) (cw 21))
+  let f4 := upd (upd f3 (2 * 4) (slotAdj 4 (cw 19))) (2 * 4 + 1)
+    (slotEff 4 false (cw 20) (cw 21))
   let f5 := if cfg.enableStackFrameGaps then f4 else
-    upd (upd f4 (10 + 2 * 2) (slotAdj 2 (ctxWord a vm 25))) (10 + 2 * 2 + 1)
-      (slotEff 2 false (ctxWord a vm 26) (ctxWord a vm 21))
-  let f6 := upd (upd f5 (10 + 2 * 3) (slotAdj 3 (ctxWord a vm 27))) (10 + 2 * 3 + 1)
-    (slotEff 3 false (ctxWord a vm 28) (ctxWord a vm 21))
-  upd (upd f6 (10 + 2 * 4) (slotAdj 4 (ctxWord a vm 29))) (10 + 2 * 4 + 1)
-    (slotEff 4 false (ctxWord a vm 30) (ctxWord a vm 21))
+    upd (upd f4 (10 + 2 * 2) (slotAdj 2 (cw 25))) (10 + 2 * 2 + 1)
+      (slotEff 2 false (cw 26) (cw 21))
+  let f6 := upd (upd f5 (10 + 2 * 3) (slotAdj 3 (cw 27))) (10 + 2 * 3 + 1)
+    (slotEff 3 false (cw 28) (cw 21))
+  upd (upd f6 (10 + 2 * 4) (slotAdj 4 (cw 29))) (10 + 2 * 4 + 1)
+    (slotEff 4 false (cw 30) (cw 21))
+
+/-- The table words the helper leaves for guest state `vm`. -/
+def tblFinal (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmState) : Nat → BitVec 64 :=
+  tblWords ver cfg (ctxWord a vm)
 
 theorem winTables_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
     {m : ZellicX86.Memory} (hwf : AbiWf a) (h : Tbl a (tblFinal a ver cfg vm) m) :
@@ -992,7 +1030,7 @@ theorem winTables_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : 
       exact congrArg _ (by omega)
     rw [e1, e2, ← rd64_eq_load64, ← rd64_eq_load64, h _ (by omega), h _ (by omega)]
     have hc : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
-    unfold tblFinal roEntry
+    unfold tblFinal tblWords roEntry
     cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
       rcases hc with rfl | rfl | rfl | rfl | rfl <;>
       simp [upd, rodataTagOf, hl, hg, ctxWord]
@@ -1006,7 +1044,7 @@ theorem winTables_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : 
       exact congrArg _ (by omega)
     rw [e1, e2, ← rd64_eq_load64, ← rd64_eq_load64, h _ (by omega), h _ (by omega)]
     have hc : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
-    unfold tblFinal wrEntry
+    unfold tblFinal tblWords wrEntry
     cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
       rcases hc with rfl | rfl | rfl | rfl | rfl <;>
       simp [upd, rodataTagOf, hl, hg, ctxWord]
@@ -1015,22 +1053,29 @@ theorem winTables_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : 
 
 /-! ## The helper -/
 
-/-- **The production window-table helper.** Wherever `emitRet (emitX64InitRegionTables ...)`
-    sits in a loaded image, calling it with `rdi = ctx` and `rsi = frameBase` returns to the
-    caller having changed only `rax`, `rcx`, `rdx`, `rsp` and the 160 table bytes, and leaves
-    the two tables holding the region metadata of `vm`: for every placement, guest state,
-    version and configuration. -/
-theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
-    (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (off : Nat) (hwf : AbiWf a)
+/-- The window-table helper called from any depth of the native stack: with `rdi = ctx`,
+    `rsi = frameBase` and the return address `retIp` at `rsp = stackBase + o` below the tables,
+    it returns having changed only `rax`, `rcx`, `rdx`, `rsp` and the 160 table bytes, and the
+    tables hold `tblWords` of the 35 context words `cw`. -/
+theorem refreshHelper_words (prof : Profile) (a : X64Abi) (img : ByteArray)
+    (cw : Nat → BitVec 64) (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (off o : Nat)
+    (hwf : RefreshWf a)
     (hem : EmittedAt b (emitRet (emitX64InitRegionTables ver cfg b rdi
       frameOffRoWinTbl frameOffWrWinTbl rsi)) img off)
     (retIp : Addr) (s : State) (hrip : s.cpu.rip = a.codeBase.add off)
-    (hpre : RefreshPre prof a img vm retIp s) :
-    ExecReach prof s (fun s' => RefreshPost prof a img retIp s s' ∧ Wrote (tblW a) s s' ∧
-      WinTables a ver cfg vm s'.proc.mm.mem) := by
+    (henv : HostEnv prof a img s) (hctx : CtxWords a s.proc.mm.mem 35 cw)
+    (hrdi : s.cpu.gpr.get rdi = a.ctx) (hrsi : s.cpu.gpr.get rsi = a.frameBase)
+    (ho : o + 8 ≤ a.stackDepth - 264 + 56)
+    (hrsp : s.cpu.gpr.get rsp = a.stackBase.add o)
+    (hretw : rd64 s.proc.mm.mem (a.stackBase.add o) = retIp)
+    (hcan : Addr.canonical prof.feat.la57 retIp = true) :
+    ExecReach prof s (fun s' => ∃ g' m' cf' zf',
+      Trk ⟨s, tblW a, a.stackSpan⟩ s' ⟨retIp, g', m', s.cpu.vec, cf', zf'⟩ ∧
+      Keep [rax, rcx, rdx, rsp] s.cpu.gpr g' ∧ g'.get rsp = a.stackBase.add (o + 8) ∧
+      Tbl a (tblWords ver cfg cw) m') := by
   have hD := hwf.stackRoom
   have hb := hwf.stack_lt
-  have hF := X64Abi.frameBase_toNat hwf
+  have hF := hwf.frameBase_toNat
   have hsl := slicesAt_of_flatten img (tableInsns ver cfg) off
     (hem.to_sliceAt (refreshHelper_bytes ver cfg b)).1
   unfold tableInsns at hsl
@@ -1042,16 +1087,13 @@ theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : 
   obtain ⟨q5, r6⟩ := slicesAt_append _ _ _ _ r5
   obtain ⟨q6, r7⟩ := slicesAt_append _ _ _ _ r6
   obtain ⟨q7, ⟨cret, -⟩⟩ := slicesAt_append _ _ _ _ r7
-  have hX : ActIn prof a img ⟨s, tblW a, a.stackSpan⟩ := ⟨hpre.env, tblW_inStack hwf⟩
-  have hctx : EntryCtx a vm (Act.s0 ⟨s, tblW a, a.stackSpan⟩).proc.mm.mem := hpre.ctx
+  have hX : ActIn prof a img ⟨s, tblW a, a.stackSpan⟩ := ⟨henv, tblW_inStack hwf⟩
   have hWt : ∀ j, j < 20 → ∀ i, i < 8 → (Act.W ⟨s, tblW a, a.stackSpan⟩) ((tblWord a j).add i) :=
     tblW_word hwf
   have h0 : Trk ⟨s, tblW a, a.stackSpan⟩ s
       ⟨a.codeBase.add off, s.cpu.gpr, s.proc.mm.mem, s.cpu.vec, s.cpu.rflags.cf,
         s.cpu.rflags.zf⟩ :=
-    Trk.start hpre.env.tf hpre.env.ac hpre.env.shstk hpre.env.noAlias hrip
-  have hrdi : s.cpu.gpr.get rdi = a.ctx := hpre.ctxReg
-  have hrsi : s.cpu.gpr.get rsi = a.frameBase := hpre.frameReg
+    Trk.start henv.tf henv.ac henv.shstk henv.noAlias hrip
   refine ExecReach.trans (zero_run hwf hX hWt hz hrsi h0) ?_
   rintro s1 ⟨g1, m1, cf1, zf1, k1, h1, t1⟩
   have k1' : Keep [rax, rcx, rdx] s.cpu.gpr g1 := k1.mono (by decide)
@@ -1098,40 +1140,57 @@ theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : 
     ((k7' rdi (by decide)).trans hrdi) ((k7' rsi (by decide)).trans hrsi) h7) ?_
   rintro s8 ⟨g8, m8, cf8, zf8, k8, h8, t8⟩
   have k8' := k7'.trans k8
-  have hT : Tbl a (tblFinal a ver cfg vm) m8 := t8 _ (t7 _ (t6 _ (t5 _ (t4 _ (t3 _ (t2 _ t1))))))
-  have hsp : g8.get rsp = Addr.add a.stackSpan.base (a.stackDepth - 272) :=
-    (k8' rsp (by decide)).trans hpre.sp
-  have hret : rd64 m8 (Addr.add a.stackSpan.base (a.stackDepth - 272)) = retIp := by
-    refine (h8.frame.rd64 (fun i hi hw => ?_)).trans hpre.ret
-    have hw' : a.frameBase.toNat + 56 ≤ ((a.stackBase.add (a.stackDepth - 272)).add i).toNat ∧
-        ((a.stackBase.add (a.stackDepth - 272)).add i).toNat < a.frameBase.toNat + 216 := hw
+  have hT : Tbl a (tblWords ver cfg cw) m8 := t8 _ (t7 _ (t6 _ (t5 _ (t4 _ (t3 _ (t2 _ t1))))))
+  have hsp : g8.get rsp = Addr.add a.stackSpan.base o := (k8' rsp (by decide)).trans hrsp
+  have hret : rd64 m8 (Addr.add a.stackSpan.base o) = retIp := by
+    refine (h8.frame.rd64 (fun i hi hw => ?_)).trans hretw
+    have hw' : a.frameBase.toNat + 56 ≤ ((a.stackBase.add o).add i).toNat ∧
+        ((a.stackBase.add o).add i).toNat < a.frameBase.toNat + 216 := hw
     rw [addr_add_add, addr_add_toNat _ _ (by omega), hF] at hw'
     omega
-  have st := K.ret h8.is a.stackSpan (a.stackDepth - 272) (h8.code (hX.code hwf cret))
-    (h8.perm hX.env.stackR) (by show _ ≤ a.stackDepth + 8; omega) hsp
-    (by rw [hret]; exact hpre.retCanon)
+  have st := K.ret h8.is a.stackSpan o (h8.code (hX.code hwf cret))
+    (h8.perm hX.env.stackR) (by show _ ≤ a.stackDepth + 8; omega) hsp (by rw [hret]; exact hcan)
   rw [hret] at st
   refine ExecReach.of_steps (st.mono fun s9 h9 => ?_)
-  have t9 : Trk ⟨s, tblW a, a.stackSpan⟩ s9
-      ⟨retIp, g8.set rsp (Addr.add a.stackSpan.base (a.stackDepth - 272 + 8)), m8, s.cpu.vec,
-        cf8, zf8⟩ := ⟨h9, h8.frame⟩
-  refine ⟨⟨t9.env hwf hX, h9.rip, ?_, ?_, ?_⟩, t9.wrote, ?_⟩
-  · have e9 : s9.cpu.gpr = g8.set rsp (Addr.add a.stackSpan.base (a.stackDepth - 272 + 8)) :=
-      h9.gpr
-    rw [e9, gprs_get_set_self]
+  refine ⟨_, _, _, _, ⟨h9, h8.frame⟩, ?_, gprs_get_set_self _ _ _, hT⟩
+  intro r hr
+  rw [gprs_get_set_ne _ (fun e => hr (by rw [← e]; decide))]
+  exact k8' r (fun h => hr (by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at h ⊢
+    rcases h with h | h | h <;> simp [h]))
+
+/-- **The production window-table helper.** Wherever `emitRet (emitX64InitRegionTables ...)`
+    sits in a loaded image, calling it with `rdi = ctx` and `rsi = frameBase` returns to the
+    caller having changed only `rax`, `rcx`, `rdx`, `rsp` and the 160 table bytes, and leaves
+    the two tables holding the region metadata of `vm`: for every placement, guest state,
+    version and configuration. -/
+theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
+    (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (off : Nat) (hwf : AbiWf a)
+    (hem : EmittedAt b (emitRet (emitX64InitRegionTables ver cfg b rdi
+      frameOffRoWinTbl frameOffWrWinTbl rsi)) img off)
+    (retIp : Addr) (s : State) (hrip : s.cpu.rip = a.codeBase.add off)
+    (hpre : RefreshPre prof a img vm retIp s) :
+    ExecReach prof s (fun s' => RefreshPost prof a img retIp s s' ∧ Wrote (tblW a) s s' ∧
+      WinTables a ver cfg vm s'.proc.mm.mem) := by
+  have hD := hwf.stackRoom
+  refine (refreshHelper_words prof a img (ctxWord a vm) b ver cfg off (a.stackDepth - 272)
+    hwf.refresh hem retIp s hrip hpre.env hpre.ctx.words hpre.ctxReg hpre.frameReg (by omega)
+    hpre.sp hpre.ret hpre.retCanon).mono ?_
+  rintro s9 ⟨g9, m9, cf9, zf9, t9, k9, hsp9, hT⟩
+  have hX : ActIn prof a img ⟨s, tblW a, a.stackSpan⟩ := ⟨hpre.env, tblW_inStack hwf.refresh⟩
+  have eg : s9.cpu.gpr = g9 := t9.is.gpr
+  have em : s9.proc.mm.mem = m9 := t9.is.mem
+  refine ⟨⟨t9.env hwf.refresh hX, t9.is.rip, ?_, ?_, ?_⟩, t9.wrote, ?_⟩
+  · rw [eg, hsp9]
     show Addr.add a.stackBase (a.stackDepth - 272 + 8) = Addr.add a.stackBase (a.stackDepth - 264)
     rw [show a.stackDepth - 272 + 8 = a.stackDepth - 264 by omega]
   · intro r hr1 hr2 hr3 hr4
-    have e9 : s9.cpu.gpr = g8.set rsp (Addr.add a.stackSpan.base (a.stackDepth - 272 + 8)) :=
-      h9.gpr
-    rw [e9, gprs_get_set_ne _ (Ne.symm hr4)]
-    exact k8' r (by simp [hr1, hr2, hr3])
+    rw [eg]
+    exact k9 r (by simp [hr1, hr2, hr3, hr4])
   · intro x hx
-    have e9 : s9.proc.mm.mem = m8 := h9.mem
-    rw [e9]
-    exact h8.frame.read x hx
-  · have e9 : s9.proc.mm.mem = m8 := h9.mem
-    rw [e9]
+    rw [em]
+    exact t9.frame.read x hx
+  · rw [em]
     exact winTables_of_tbl hwf hT
 
 /-- `RefreshSpec` holds of the production helper. -/
@@ -1142,6 +1201,7 @@ theorem refreshHelper_spec (prof : Profile) (a : X64Abi) (img : ByteArray) (vm :
     RefreshSpec prof a img vm (a.codeBase.add off) := fun retIp s hrip hpre =>
   (refreshHelper_run prof a img vm b ver cfg off hwf hem retIp s hrip hpre).mono fun _ h => h.1
 
+#trjitt_verify_axioms refreshHelper_words
 #trjitt_verify_axioms refreshHelper_run
 #trjitt_verify_axioms refreshHelper_spec
 

@@ -1065,6 +1065,38 @@ theorem step_mov64rm (prof : Profile) (s : State) (dst base : X64Reg) (disp : In
 /-- `MOV [base + disp], r64` over `ZellicX86.step` when `[ea, ea+8)` lies inside a writable `HostSpan`.
     Besides the stored bytes and `rip`, nothing changes: general and vector registers and the
     thread record are kept. -/
+theorem step_mov64mr_df (prof : Profile) (s : State) (base : X64Reg) (disp : Int32) (src : X64Reg)
+    (sp : HostSpan) (off : Nat)
+    (htf : s.cpu.rflags.tf = false) (hac : s.cpu.rflags.ac = false)
+    (hperm : X86SpanPerm prof.feat s sp .write)
+    (hin : off + 8 ≤ sp.len)
+    (hea : s.cpu.gpr.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off)
+    (hcode : BytesAt prof.feat s s.cpu.rip (mov64mr base disp src)) :
+    ExecSteps prof 1 s (fun s' =>
+      s'.proc = (s.withMem (writeBytes s.proc.mm.mem (Addr.add sp.base off)
+        (ZellicX86.toBytesLE (s.cpu.gpr.get src) 8))).proc ∧
+      s'.cpu.pkru = s.cpu.pkru ∧
+      s'.cpu.rip = s.cpu.rip.add (mov64mr base disp src).length ∧
+      s'.cpu.rflags.tf = false ∧
+      s'.cpu.rflags.ac = false ∧
+      s'.cpu.gpr = s.cpu.gpr ∧
+      s'.cpu.vec = s.cpu.vec ∧
+      s'.thread = s.thread ∧
+      s'.cpu.rflags.df = s.cpu.rflags.df) := by
+  refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov64mr prof.feat f base disp src) ?_
+  have hsext := decode_sext32_64_toNat disp.toUInt32
+  have heq : disp.toUInt32.toBitVec = disp.toBitVec := rfl
+  dsimp only [exec, Sem.mov, readOp, writeOp, memRef, effOffset, Prog.write]
+  trjitt_x86_req
+  have haddr : s.cpu.gpr.get base + 0 * BitVec.ofNat 64 1 + BitVec.ofNat 64 (Decode.sext 32 64 disp.toUInt32.toNat) =
+      Addr.add sp.base off := by
+    simpa [hsext, heq] using hea
+  rw [haddr, show (64 / 8 : Nat) = 8 by decide,
+      x86_checkAccess_rip_rf prof.feat s sp .write _ off 8 _ false hac hperm hin]
+  trjitt_x86_req
+  refine ⟨_, rfl, ⟨by simp [setWidth_64_self, State.withMem], rfl, rfl, htf, hac, rfl, rfl, rfl, rfl⟩⟩
+
+/-- `step_mov64mr_df` without the direction flag. -/
 theorem step_mov64mr (prof : Profile) (s : State) (base : X64Reg) (disp : Int32) (src : X64Reg)
     (sp : HostSpan) (off : Nat)
     (htf : s.cpu.rflags.tf = false) (hac : s.cpu.rflags.ac = false)
@@ -1081,19 +1113,9 @@ theorem step_mov64mr (prof : Profile) (s : State) (base : X64Reg) (disp : Int32)
       s'.cpu.rflags.ac = false ∧
       s'.cpu.gpr = s.cpu.gpr ∧
       s'.cpu.vec = s.cpu.vec ∧
-      s'.thread = s.thread) := by
-  refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov64mr prof.feat f base disp src) ?_
-  have hsext := decode_sext32_64_toNat disp.toUInt32
-  have heq : disp.toUInt32.toBitVec = disp.toBitVec := rfl
-  dsimp only [exec, Sem.mov, readOp, writeOp, memRef, effOffset, Prog.write]
-  trjitt_x86_req
-  have haddr : s.cpu.gpr.get base + 0 * BitVec.ofNat 64 1 + BitVec.ofNat 64 (Decode.sext 32 64 disp.toUInt32.toNat) =
-      Addr.add sp.base off := by
-    simpa [hsext, heq] using hea
-  rw [haddr, show (64 / 8 : Nat) = 8 by decide,
-      x86_checkAccess_rip_rf prof.feat s sp .write _ off 8 _ false hac hperm hin]
-  trjitt_x86_req
-  refine ⟨_, rfl, ⟨by simp [setWidth_64_self, State.withMem], rfl, rfl, htf, hac, rfl, rfl, rfl⟩⟩
+      s'.thread = s.thread) :=
+  (step_mov64mr_df prof s base disp src sp off htf hac hperm hin hea hcode).mono
+    fun _ ⟨h1, h2, h3, h4, h5, h6, h7, h8, _⟩ => ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩
 
 /-- `XOR r64, [base + disp]` over `ZellicX86.step` (used by 13-insn branchless `pubkeyEqBranch`). -/
 theorem step_xor64rm (prof : Profile) (s : State) (dst base : X64Reg) (disp : Int32)
@@ -1201,7 +1223,7 @@ theorem x64StepSpec_of_stateAt_reg {prof : Profile} {zones : ZoneMap} {k : Nat}
     X64StepSpec prof zones k (regBit dst.val ||| flagsBit) 0 Pre
       (fun s s' => s'.cpu.rip = ripFn s ∧ s'.cpu.gpr.get dst = valFn s) := by
   refine ⟨fun s htf hpre => (h s htf hpre).mono fun s' hst => ?_⟩
-  refine ⟨X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.ac_eq ?_
+  refine ⟨X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.acdf_eq ?_
             (fun h0 => absurd (u32_and_or_eq_zero_right h0) flagsBit_self_ne_zero),
           hst.rip_eq, by rw [hst.gprs_eq, gprs_get_set_self]⟩
   intro r hclear
@@ -1232,7 +1254,7 @@ theorem x64StepSpec_of_stateAt_noReg {prof : Profile} {zones : ZoneMap} {k : Nat
     X64StepSpec prof zones k flagsBit 0 Pre
       (fun s s' => s'.cpu.rip = ripFn s ∧ Post s s') := by
   refine ⟨fun s htf hpre => (h s htf hpre).mono fun s' ⟨hst, hpo⟩ => ?_⟩
-  refine ⟨X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.ac_eq
+  refine ⟨X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.acdf_eq
             (fun r _ => by rw [hst.gprs_eq]) (fun h0 => absurd h0 (by decide)),
           hst.rip_eq, hpo⟩
 

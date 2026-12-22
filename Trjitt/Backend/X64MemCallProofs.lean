@@ -682,10 +682,10 @@ theorem x64Spec_emitX64FastFrameStore64 (prof : Profile) (arena : NativeArena)
   have hea' : s.cpu.gpr.get x64FrameTop + (Int32.ofInt disp.toInt).toBitVec.signExtend 64 =
       Addr.add (arena.regionSpan .stack).base stackOff := by
     rw [int32_ofInt16_sext64]; exact hea
-  refine (step_mov64mr prof s x64FrameTop (Int32.ofInt disp.toInt) (hostReg src)
+  refine (step_mov64mr_df prof s x64FrameTop (Int32.ofInt disp.toInt) (hostReg src)
     (arena.regionSpan .stack) stackOff hrel.1 hac hperm (by dsimp only [NativeArena.regionSpan]; omega)
     hea' (by rw [hrip]; exact hb)).mono
-    fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr', hvec', hthr'⟩ => ?_
+    fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr', hvec', hthr', hdf'⟩ => ?_
   have hmem' : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add arena.stackPtr stackOff)
       (ZellicX86.toBytesLE (vm.getReg src.val.toUInt8).toBitVec 8) := by
     rw [hproc]; dsimp only [State.withMem]; rw [hrel.2.2 src]; rfl
@@ -697,7 +697,7 @@ theorem x64Spec_emitX64FastFrameStore64 (prof : Profile) (arena : NativeArena)
     exact x86_mapped_of_check_none hchk
   have hfr : X64Frame prof.feat (arenaZoneMap arena) flagsBit zoneGuestData s s' := by
     refine X64Frame.of_writeBytes htf' hpkru hproc hna (fun i hi => ?_) (fun _ => hvec') hthr'
-      (hac'.trans hac.symm) (fun r _ => by rw [hgpr']) (fun h0 => absurd h0 (by decide))
+      (Prod.ext (hac'.trans hac.symm) hdf') (fun r _ => by rw [hgpr']) (fun h0 => absurd h0 (by decide))
     rw [zellicX86_toBytesLE_length] at hi
     rw [addr_add_add]
     have hz := arenaZoneMap_regionSpan hdisj .stack (i := stackOff + i) (by omega)
@@ -1237,7 +1237,7 @@ private theorem x64_pubkey_lane_steps (prof : Profile) (arena : NativeArena)
            by rw [hst3.gprs_eq, hr11_2, hrax_2, hg2],
            hst3.vec_eq.trans (hst2.vec_eq.trans hst1.vec_eq),
            hst3.thread_eq.trans (hst2.thread_eq.trans hst1.thread_eq),
-           hst3.ac_eq.trans (hst2.ac_eq.trans hst1.ac_eq)⟩,
+           hst3.acdf_eq.trans (hst2.acdf_eq.trans hst1.acdf_eq)⟩,
           by rw [hr11_2, hrax_2] at hfl3; exact hfl3⟩
 
 /-- **MacroKind 19 of 19 (`pubkeyEqBranch` — 13-Instruction Branchless 256-Bit `Pubkey` Comparison):**

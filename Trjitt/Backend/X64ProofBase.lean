@@ -507,7 +507,7 @@ theorem x64Spec_reg_of_bytes {prof : Profile} {zones : ZoneMap} {k : Nat}
     rw [hrip]; exact bytesAt_of_sliceAt_x64 hload hslice
   refine (hstep s htf hbytes).mono fun s' hst => ?_
   have hfr : X64Frame prof.feat zones (regBit dst.val ||| flagsBit) 0 s s' := by
-    refine X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.ac_eq ?_
+    refine X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.acdf_eq ?_
       (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
     intro r hclear
     rw [hst.gprs_eq]
@@ -1141,7 +1141,7 @@ theorem x64Spec_emitX64Alu64RegPure (prof : Profile) (zones : ZoneMap)
     refine (step_mov64rr prof s2 (hostReg dst) rdx hst2.tf_false hb3).mono fun s3 hst3 => ?_
     have hst13 := (hst1.trans hst2).trans hst3
     have hfr : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s s3 := by
-      refine X64Frame.of_proc_eq hst3.tf_false hst13.pkru_eq hst13.proc_eq hst13.vec_eq hst13.thread_eq hst13.ac_eq ?_
+      refine X64Frame.of_proc_eq hst3.tf_false hst13.pkru_eq hst13.proc_eq hst13.vec_eq hst13.thread_eq hst13.acdf_eq ?_
         (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
       intro r hclear
       have hneDst : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear
@@ -1194,7 +1194,7 @@ theorem x64Spec_emitX64Alu64RegPure (prof : Profile) (zones : ZoneMap)
     refine (step_mov64rr prof s2 (hostReg dst) rdx hst2.tf_false hb3).mono fun s3 hst3 => ?_
     have hst13 := (hst1.trans hst2).trans hst3
     have hfr : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s s3 := by
-      refine X64Frame.of_proc_eq hst3.tf_false hst13.pkru_eq hst13.proc_eq hst13.vec_eq hst13.thread_eq hst13.ac_eq ?_
+      refine X64Frame.of_proc_eq hst3.tf_false hst13.pkru_eq hst13.proc_eq hst13.vec_eq hst13.thread_eq hst13.acdf_eq ?_
         (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
       intro r hclear
       have hneDst : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear

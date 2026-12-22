@@ -663,7 +663,10 @@ def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
                   g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1)
             (fun _ =>
               let defJ := rawDefMaskOf lo
-              if machMaskHasReg defJ g0Base || (hasG1 && machMaskHasReg defJ g1Base) then
+              -- A raw store (`.stx`, `.stImm`) may ask the host to privatize an account, which
+              -- moves its buffer. A window resolved before it can point into the old buffer.
+              if tag == 8 || tag == 9 ||
+                  machMaskHasReg defJ g0Base || (hasG1 && machMaskHasReg defJ g1Base) then
                 finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
                   g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
               else

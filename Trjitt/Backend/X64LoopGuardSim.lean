@@ -143,7 +143,7 @@ theorem sim_loopGuard (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array
     by_cases hlt : st.vm.cu.toInt < (threshold cost).toNat <;> simp [hlt]
   · exact loadedX64_of_same_mem_pkru hat.2 (by rw [hproc]) hpk
   · refine X64Frame.of_proc_eq h2.tf_false hpk hproc (h2.vec_eq.trans h1.base.vec_eq)
-      (h2.thread_eq.trans h1.base.thread_eq) (h2.ac_eq.trans h1.base.ac_eq) (fun reg _ => ?_)
+      (h2.thread_eq.trans h1.base.thread_eq) (h2.acdf_eq.trans h1.base.acdf_eq) (fun reg _ => ?_)
       (fun h0 => absurd h0 (by decide))
     rw [hgpr]
 
@@ -190,7 +190,7 @@ theorem sim_copyDebit (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array
   · rw [h1.base.rip_eq, hat.1, addr_add_add, hoff, hsz]
   · exact loadedX64_of_same_mem_pkru hat.2 (by rw [hproc]) hpk
   · refine X64Frame.of_proc_eq h1.base.tf_false hpk hproc h1.base.vec_eq h1.base.thread_eq
-      h1.base.ac_eq (fun reg hreg => ?_)
+      h1.base.acdf_eq (fun reg hreg => ?_)
       (fun h0 => absurd h0 (by decide))
     rw [hgpr, gprs_get_set_ne _ (hotMask_ne_cu reg hreg)]
 

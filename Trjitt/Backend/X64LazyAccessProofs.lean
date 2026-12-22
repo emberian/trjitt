@@ -400,7 +400,7 @@ theorem sext32Compact_step (prof : Profile) (s : State) (b : CodeBuf) (buf : Byt
     simp only [beq_self_eq_true, ↓reduceIte] at hem ⊢
     obtain ⟨hb, hsz⟩ := hem.to_bytesAt hload (emitAlu32rr_bytes b .xor dst dst)
     refine (step_xor32rr_ac prof s dst htf hac (by rw [hrip]; exact hb)).mono fun s' ⟨hst, hfl⟩ => ?_
-    refine ⟨⟨hst.proc_eq, hst.pkru_eq, by rw [hst.rip_eq, hrip, addr_add_add, hsz], hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.ac_eq⟩, hfl⟩
+    refine ⟨⟨hst.proc_eq, hst.pkru_eq, by rw [hst.rip_eq, hrip, addr_add_add, hsz], hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.acdf_eq⟩, hfl⟩
     rw [hst.gprs_eq]; rfl
   · simp only [hi0, Bool.false_eq_true, ↓reduceIte] at hem ⊢
     by_cases hnn : imm.toInt ≥ 0
@@ -418,7 +418,7 @@ theorem sext32Compact_step (prof : Profile) (s : State) (b : CodeBuf) (buf : Byt
         rfl
       refine (step_mov32ri_flags prof s dst imm.toUInt32 htf (by rw [hrip]; exact hb)).mono
         fun s' ⟨hst, hfl⟩ => ?_
-      refine ⟨⟨hst.proc_eq, hst.pkru_eq, by rw [hst.rip_eq, hrip, addr_add_add, hsz], hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.ac_eq⟩,
+      refine ⟨⟨hst.proc_eq, hst.pkru_eq, by rw [hst.rip_eq, hrip, addr_add_add, hsz], hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.acdf_eq⟩,
         by rw [hfl]; exact hac⟩
       rw [hst.gprs_eq, hsext_eq]
     · simp only [hnn, ↓reduceIte] at hem ⊢
@@ -426,7 +426,7 @@ theorem sext32Compact_step (prof : Profile) (s : State) (b : CodeBuf) (buf : Byt
       have hlen7 : (mov64ri32 dst imm).length = 7 := rfl
       refine (step_mov64ri32_flags prof s dst imm htf (by rw [hrip]; exact hb)).mono
         fun s' ⟨hst, hfl⟩ => ?_
-      refine ⟨⟨hst.proc_eq, hst.pkru_eq, by rw [hst.rip_eq, hrip, addr_add_add, hsz, hlen7], hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.ac_eq⟩,
+      refine ⟨⟨hst.proc_eq, hst.pkru_eq, by rw [hst.rip_eq, hrip, addr_add_add, hsz, hlen7], hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.acdf_eq⟩,
         by rw [hfl]; exact hac⟩
       rw [hst.gprs_eq, sext32To64_toBitVec]
 
@@ -1372,7 +1372,7 @@ theorem winStart_step (prof : Profile) (s : State) (b : CodeBuf) (buf : ByteArra
       fun s' ⟨⟨hst, hfl⟩, hth⟩ => ?_
     refine ⟨⟨⟨hst.proc_eq, hst.pkru_eq,
       by rw [hst.rip_eq, hrip, addr_add_add, hsz, show (mov64rr rdx (hostReg reg)).length = 3 from rfl],
-      hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.ac_eq⟩, hfl⟩, hth⟩
+      hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.acdf_eq⟩, hfl⟩, hth⟩
     have hz : sext32To64 0 = 0 := by decide
     rw [hst.gprs_eq, hrel.2.2 reg, hz, UInt64.add_zero]
   · simp only [h0, Bool.false_eq_true, ↓reduceIte] at hem ⊢
@@ -1380,7 +1380,7 @@ theorem winStart_step (prof : Profile) (s : State) (b : CodeBuf) (buf : ByteArra
     refine (step_lea64Disp_thread prof s rdx (hostReg reg) minOff hrel.1 (by rw [hrip]; exact hb)).mono
       fun s' ⟨⟨hst, hfl⟩, hth⟩ => ?_
     refine ⟨⟨⟨hst.proc_eq, hst.pkru_eq, by rw [hst.rip_eq, hrip, addr_add_add, hsz],
-      hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.ac_eq⟩, hfl⟩, hth⟩
+      hst.tf_false, ?_, hst.vec_eq, hst.thread_eq, hst.acdf_eq⟩, hfl⟩, hth⟩
     rw [hst.gprs_eq, hrel.2.2 reg, ← sext32To64_toBitVec]
     rfl
 

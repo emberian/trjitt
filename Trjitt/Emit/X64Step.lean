@@ -34,7 +34,13 @@ structure StateAt (s s' : State) (targetRip : Addr) (newGprs : Gprs) : Prop wher
   gprs_eq   : s'.cpu.gpr = newGprs
   vec_eq    : s'.cpu.vec = s.cpu.vec
   thread_eq : s'.thread = s.thread
-  ac_eq     : s'.cpu.rflags.ac = s.cpu.rflags.ac
+  acdf_eq   : (s'.cpu.rflags.ac, s'.cpu.rflags.df) = (s.cpu.rflags.ac, s.cpu.rflags.df)
+
+theorem StateAt.ac_eq {s s' : State} {rip : Addr} {g : Gprs} (h : StateAt s s' rip g) :
+    s'.cpu.rflags.ac = s.cpu.rflags.ac := congrArg Prod.fst h.acdf_eq
+
+theorem StateAt.df_eq {s s' : State} {rip : Addr} {g : Gprs} (h : StateAt s s' rip g) :
+    s'.cpu.rflags.df = s.cpu.rflags.df := congrArg Prod.snd h.acdf_eq
 
 theorem StateAt.bytesAt {feat : Features} {s s' : State} {targetRip base : Addr}
     {newGprs : Gprs} {bs : List Byte}
@@ -46,7 +52,7 @@ theorem StateAt.trans {s s1 s2 : State} {rip1 rip2 : Addr} {g1 g2 : Gprs}
     (h1 : StateAt s s1 rip1 g1) (h2 : StateAt s1 s2 rip2 g2) :
     StateAt s s2 rip2 g2 :=
   ⟨h2.proc_eq.trans h1.proc_eq, h2.pkru_eq.trans h1.pkru_eq, h2.rip_eq, h2.tf_false, h2.gprs_eq,
-    h2.vec_eq.trans h1.vec_eq, h2.thread_eq.trans h1.thread_eq, h2.ac_eq.trans h1.ac_eq⟩
+    h2.vec_eq.trans h1.vec_eq, h2.thread_eq.trans h1.thread_eq, h2.acdf_eq.trans h1.acdf_eq⟩
 
 /-- Extension of `StateAt` recording a predicate on post-instruction `Rflags` (used for `CMP`/`TEST`). -/
 structure StateAtFlags (s s' : State) (targetRip : Addr) (newGprs : Gprs)

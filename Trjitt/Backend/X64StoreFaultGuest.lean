@@ -497,7 +497,9 @@ theorem candidate_oob_fixed (hm : GuestMapped ver feat env L m s)
   intro i hi hin
   have := candidate_within hm hc (memWidth_bytes_pos w) hi hin
   subst this
-  have hlen := (hm.ext_rel i hi).len_eq hf
+  have hlen := (hm.ext_rel i hi).len_eq (by
+    have h4 : (4 : BitVec 32) = 6 &&& 4 := by decide
+    rw [h4, ← BitVec.and_assoc, hf]; decide)
   rw [ext_vmAddr hm hi] at hnb
   have := hin.2
   omega
@@ -886,6 +888,11 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
       rodata_vaddr := ?_
       rodata_ro := (hflatL .rodata).2.2.trans hm.rodata_ro
       rodata_nowrap := ?_
+      rodata_low := by
+        have hvv : m'.rodata.vaddr = m.rodata.vaddr := (hflatL .rodata).1
+        have hss : m'.rodata.data.size = m.rodata.data.size := (hflatL .rodata).2.1
+        rw [hvv, hss]; exact hm.rodata_low
+      rodata_size := Nat.le_trans (Nat.le_of_eq (hflatL .rodata).2.1) hm.rodata_size
       flat_ptr := fun rid => (hf _ (by cases rid <;> decide)).trans (hm.flat_ptr rid)
       flat_len := fun rid => by
         rw [hf _ (by cases rid <;> decide), (hflatL rid).2.1]; exact hm.flat_len rid

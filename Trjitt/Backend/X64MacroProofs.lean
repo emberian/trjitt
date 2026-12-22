@@ -244,7 +244,7 @@ theorem x64Frame_of_stateAt_mask {feat : Features} {zones : ZoneMap} {m : UInt32
     (hreg : ∀ r : X64Reg, ((m &&& regBit r.val) == 0) = true → g'.get r = s.cpu.gpr.get r)
     (hflg : ((m &&& flagsBit) == 0) = false) :
     X64Frame feat zones m 0 s s' :=
-  X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.ac_eq
+  X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.acdf_eq
     (fun r hr => by rw [hst.gprs_eq]; exact hreg r hr)
     (fun h0 => by rw [h0] at hflg; cases hflg)
 

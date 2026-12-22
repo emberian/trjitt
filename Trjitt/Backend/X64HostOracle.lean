@@ -200,14 +200,14 @@ def guestDisjoint (a b : MemRegion) : Prop :=
     * `flags &&& 3 = 2` (`COW`): the guest region is writable, but the host entry is not yet; the
       first store asks the host to privatize it.
     * any other value of `flags &&& 3`: the guest region is read-only.
-    * `flags &&& 6 ≠ 0` (`COW` or `GROWABLE`): the guest region may be longer than the host entry.
-      The guest bytes past `len` are zero, and a store past `len` asks the host to grow the entry.
-      Without either bit the two lengths agree. -/
+    * `flags &&& 4 ≠ 0` (`GROWABLE`): the guest region may be longer than the host entry. The
+      guest bytes past `len` are zero, and a store past `len` asks the host to grow the entry.
+      Without the bit the two lengths agree, whether or not a copy-on-write is pending. -/
 structure ExtMapped (feat : Features) (s : State) (g : MemRegion) (e : ExtEntry) : Prop where
   vaddr_eq     : e.vmAddr = g.vaddr.toBitVec
   writable_iff : g.writable = true ↔ (e.flags &&& 3 = 1 ∨ e.flags &&& 3 = 2)
   len_le       : e.len.toNat ≤ g.data.size
-  len_eq       : e.flags &&& 6 = 0 → e.len.toNat = g.data.size
+  len_eq       : e.flags &&& 4 = 0 → e.len.toNat = g.data.size
   synced       : ∀ i, i < e.len.toNat →
                    s.proc.mm.mem.readByte (e.hostPtr.add i) = (g.data.get! i).toBitVec
   tail_zero    : ∀ i, e.len.toNat ≤ i → i < g.data.size → g.data.get! i = 0
@@ -220,7 +220,8 @@ def MappedBytes (env : HostEnv) (L : HostLayout) (m : GuestMem) (a : Addr) : Pro
   (env.ctx.toNat + 0x68 ≤ a.toNat ∧ a.toNat < env.ctx.toNat + 0xF8) ∨
   (env.ctx.toNat + 0x108 ≤ a.toNat ∧ a.toNat < env.ctx.toNat + 0x118)
 
-/-- The guest memory `m` is what the host state `s` holds under layout `L`. -/
+/-- The guest memory `m` is what the host state `s` holds under layout `L`. The rodata region
+    lies below the stack, heap and input regions. -/
 structure GuestMapped (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (s : State) : Prop where
   flat_vaddr    : ∀ rid, rid ≠ .rodata → (getRegion m rid).vaddr = flatBase rid
@@ -229,6 +230,8 @@ structure GuestMapped (ver : Version) (feat : Features) (env : HostEnv) (L : Hos
                   else env.field64 s.proc.mm.mem 0xA8 = m.rodata.vaddr.toBitVec
   rodata_ro     : m.rodata.writable = false
   rodata_nowrap : m.rodata.vaddr.toNat + m.rodata.data.size ≤ 2 ^ 64
+  rodata_low    : m.rodata.vaddr.toNat + m.rodata.data.size ≤ 2 * 2 ^ 32
+  rodata_size   : m.rodata.data.size ≤ 2 ^ 32
   flat_ptr      : ∀ rid, env.field64 s.proc.mm.mem (flatPtrOff rid) = L.flatPtr rid
   flat_len      : ∀ rid, env.field64 s.proc.mm.mem (flatLenOff rid) =
                     BitVec.ofNat 64 (getRegion m rid).data.size
@@ -320,6 +323,8 @@ theorem GuestMapped.frame {ver : Version} {feat : Features} {env : HostEnv} {L :
       rodata_vaddr := ?_
       rodata_ro := h.rodata_ro
       rodata_nowrap := h.rodata_nowrap
+      rodata_low := h.rodata_low
+      rodata_size := h.rodata_size
       flat_ptr := fun rid => (hf _ (by cases rid <;> decide)).trans (h.flat_ptr rid)
       flat_len := fun rid => (hf _ (by cases rid <;> decide)).trans (h.flat_len rid)
       flat_wptr := fun rid hr => (hf _ (by cases rid <;> decide)).trans (h.flat_wptr rid hr)
@@ -381,12 +386,21 @@ structure CallAbi (env : HostEnv) (s : State) : Prop where
              s.cpu.gpr.rsp.toNat + 8 ≤ env.stack.base.toNat + env.stack.len
   df       : s.cpu.rflags.df = false
 
+/-- The context's trampoline is set, canonical and outside the code image, so the emitted
+    `call [ctx.syscall_trampoline]` leaves the image for the host. -/
+structure TrampOk (feat : Features) (env : HostEnv) (mem : ZellicX86.Memory) : Prop where
+  ne    : env.tramp mem ≠ 0
+  canon : Addr.canonical feat.la57 (env.tramp mem) = true
+  out   : ¬ (env.code.base.toNat ≤ (env.tramp mem).toNat ∧
+            (env.tramp mem).toNat < env.code.base.toNat + env.code.len)
+
 /-- What every call preserves. `s` is the state at the callee's first instruction and `t` the
     state after its `ret`.
 
     The callee returns to the address at `[rsp]` with `rsp + 8`, keeps `rbx`, `rbp`, `r12 .. r15`,
     leaves the code image and every stack byte at or above the caller's `rsp` alone, keeps the
-    context and the native stack mapped, leaves the thread's shadow-stack state alone, and
+    context and the native stack mapped, leaves a usable trampoline in the context (it may
+    install another one), leaves the thread's shadow-stack state alone, and
     returns with `TF`, `AC` and `DF` clear. It may
     change `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8 .. r11`, the arithmetic flags and every vector
     register: the emitted code saves the low halves of `xmm5` and `xmm6` itself. -/
@@ -409,6 +423,7 @@ structure SysVReturn (feat : Features) (env : HostEnv) (s t : State) : Prop wher
              a.toNat < env.stack.base.toNat + env.stack.len →
              t.proc.mm.mem.readByte a = s.proc.mm.mem.readByte a
   env_ok : EnvOk feat env s → EnvOk feat env t
+  tramp  : TrampOk feat env s.proc.mm.mem → TrampOk feat env t.proc.mm.mem
 
 /-- The guest semantics accepts a `width`-byte store at `vaddr` into one of its ext regions. -/
 def GuestExtStoreOk (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
@@ -423,6 +438,55 @@ def HostLayout.StoreHit (L : HostLayout) (m : GuestMem) (vaddr : UInt64) (width 
     (L.ext i).vmAddr.toNat ≤ vaddr.toNat ∧
     vaddr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat
 
+/-- No entry of the table is `GROWABLE`: every host entry is as long as its guest region. A load
+    past the current length of a growable entry faults natively, while the guest region already
+    has its full size there, so loads are only related under this condition. -/
+def HostLayout.Fixed (L : HostLayout) (m : GuestMem) : Prop :=
+  ∀ i, i < m.extRegions.size → (L.ext i).flags &&& 4 = 0
+
+/-- `spare i` is mapped memory the host can move the pending copy-on-write entry `i` into: as long
+    as the entry, readable and writable, and apart from everything else that is in use. -/
+structure SpareFor (feat : Features) (env : HostEnv) (L : HostLayout) (m : GuestMem) (s : State)
+    (i : Nat) (sp : HostSpan) : Prop where
+  len     : sp.len = (L.ext i).len.toNat
+  canon   : sp.canonicalLa48
+  nonnull : sp.base ≠ 0
+  read    : X86SpanPerm feat s sp .read
+  write   : X86SpanPerm feat s sp .write
+  sep     : sp.disjoint env.ctxSpan ∧ sp.disjoint env.stack ∧ sp.disjoint env.code
+  owned   : ∀ sp', L.Owns m sp' → sp.disjoint sp'
+
+/-- The host can serve every store fault under this layout: no entry is growable, and each pending
+    copy-on-write entry has spare memory of its own. -/
+structure HostLayout.Servable (feat : Features) (env : HostEnv) (L : HostLayout) (m : GuestMem)
+    (s : State) : Prop where
+  fixed : L.Fixed m
+  room  : ∃ spare : Nat → HostSpan,
+            (∀ i, i < m.extRegions.size → (L.ext i).flags &&& 3 = 2 →
+              SpareFor feat env L m s i (spare i)) ∧
+            (∀ i j, i < m.extRegions.size → j < m.extRegions.size → i ≠ j →
+              (L.ext i).flags &&& 3 = 2 → (L.ext j).flags &&& 3 = 2 →
+              (spare i).disjoint (spare j))
+
+/-- Spare memory depends on the layout of guest memory and on access rights only. -/
+theorem HostLayout.Servable.frame {feat : Features} {env : HostEnv} {L : HostLayout}
+    {m m' : GuestMem} {s s' : State} (h : L.Servable feat env m s)
+    (hpk : s'.cpu.pkru = s.cpu.pkru)
+    (hchk : ∀ (feat : Features) (pkru : BitVec 32) (acc : Access) (a : Addr),
+      s'.proc.mm.mem.check feat pkru acc a = s.proc.mm.mem.check feat pkru acc a)
+    (hflat : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size)
+    (hext : m'.extRegions.size = m.extRegions.size) : L.Servable feat env m' s' := by
+  obtain ⟨hfix, spare, h1, h2⟩ := h
+  refine ⟨fun i hi => hfix i (by omega), spare, fun i hi hf => ?_,
+    fun i j hi hj => h2 i j (by omega) (by omega)⟩
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7⟩ := h1 i (by omega) hf
+  refine ⟨a1, a2, a3, spanPerm_frame hpk hchk a4, spanPerm_frame hpk hchk a5, a6, fun sp' ho => ?_⟩
+  refine a7 sp' ?_
+  cases ho with
+  | flat rid => rw [hflat rid]; exact .flat rid
+  | table => rw [hext]; exact .table
+  | ext j hj => exact .ext j (by omega)
+
 /-- State at the first instruction of a `FAULT_STORE_AV` callback for a `width`-byte guest store
     at `vaddr`, with `cu` the compute meter the emitted code wrote to `ctx.cu`. -/
 structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
@@ -432,20 +496,24 @@ structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Host
   kind   : env.faultKind s.proc.mm.mem = 2
   fvaddr : env.faultVaddr s.proc.mm.mem = vaddr.toBitVec
   flen   : env.faultLen s.proc.mm.mem = BitVec.ofNat 32 width
+  width_lt : width < 2 ^ 32
   exit0  : env.exitCode s.proc.mm.mem = 0
   cu     : env.cu s.proc.mm.mem = cu
   mapped : GuestMapped ver feat env L m s
 
-/-- State after a `FAULT_STORE_AV` callback returned.
+/-- State `t` after a `FAULT_STORE_AV` callback entered in state `s` returned.
 
     `ctx.cu` is unchanged and the same guest memory is still mapped, with the flat regions where
     they were. If the callback reports success (`ctx.exit_code = 0`) the faulting bytes now lie in
     a writable, non-`COW` entry (privatized, grown, or both; `host_ptr` and the table may have
-    moved), and `fault_vaddr`, `fault_len`, `fault_kind` are zero again. -/
+    moved), and `fault_vaddr`, `fault_len`, `fault_kind` are zero again. Success therefore makes
+    the retried store hit. Spare memory for every pending entry before the call leaves spare
+    memory for every entry still pending after it. -/
 structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
-    (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (t : State) : Prop where
+    (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : State) : Prop where
   cu    : env.cu t.proc.mm.mem = cu
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L' m t ∧
+            (L.Servable feat env m s → L'.Servable feat env m t) ∧
             (env.exitCode t.proc.mm.mem = 0 →
               L'.StoreHit m vaddr width ∧ env.faultVaddr t.proc.mm.mem = 0 ∧
               env.faultLen t.proc.mm.mem = 0 ∧ env.faultKind t.proc.mm.mem = 0)
@@ -474,14 +542,20 @@ structure SyscallEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Ho
     `.cont vm'` leaves `exit_code = 0`. `fault_kind` is then `0`, or the hint
     `TRJITT_HOST_REGIONS_UNCHANGED` (`0x80000000`), which promises the flat regions did not move.
     `.halt code vm'` is signalled by a non-zero `exit_code`, equal to `code` unless
-    `code = .syscallAbort`. No `exit_code` can signal `.halt .ok`. -/
+    `code = .syscallAbort`. No `exit_code` can signal `.halt .ok`.
+
+    A host with spare memory for every pending entry has it again after a syscall that continues.
+    The guest stack stays where it is: the call records of outer frames hold host addresses into
+    it. -/
 def SyscallResult (ver : Version) (feat : Features) (env : HostEnv) (sys : SyscallHandler)
-    (L : HostLayout) (vm : VmState) (hash : UInt32) (t : State) : Prop :=
+    (L : HostLayout) (vm : VmState) (hash : UInt32) (s t : State) : Prop :=
   match sys hash vm with
   | .cont vm' =>
     env.exitCode t.proc.mm.mem = 0 ∧ CtxHolds env vm' t.proc.mm.mem ∧
     (env.faultKind t.proc.mm.mem = 0 ∨ env.faultKind t.proc.mm.mem = 0x80000000) ∧
     ∃ L' : HostLayout, GuestMapped ver feat env L' vm'.mem t ∧
+      (L.Servable feat env vm.mem s → L'.Servable feat env vm'.mem t) ∧
+      L'.flatPtr .stack = L.flatPtr .stack ∧
       (env.faultKind t.proc.mm.mem = 0x80000000 →
         L'.flatPtr = L.flatPtr ∧
         ∀ rid, (getRegion vm'.mem rid).data.size = (getRegion vm.mem rid).data.size ∧
@@ -492,31 +566,45 @@ def SyscallResult (ver : Version) (feat : Features) (env : HostEnv) (sys : Sysca
     CtxHolds env vm' t.proc.mm.mem ∧
     ∃ L' : HostLayout, GuestMapped ver feat env L' vm'.mem t
 
-/-- What one call of `ctx.syscall_trampoline(ctx)` may do, as a relation between the state at the
-    callee's first instruction and the state after its `ret`. -/
+/-- Guest state the host keeps for itself: the context and the mapped regions do not show it, and
+    compiled code never touches it. Without it a contract would have to answer two guests that
+    differ only in return data from the same machine state. -/
+structure HostSide where
+  returnData      : ByteArray
+  returnProgramId : ByteArray
+
+/-- The host-side part of a guest state. -/
+def HostSide.of (vm : VmState) : HostSide := ⟨vm.returnData, vm.returnProgramId⟩
+
+/-- The host side after guest syscall `hash`: that of the continuing guest state. -/
+def SideResult (sys : SyscallHandler) (vm : VmState) (hash : UInt32) (g' : HostSide) : Prop :=
+  ∀ vm', sys hash vm = .cont vm' → g' = .of vm'
+
+/-- What one call of `ctx.syscall_trampoline(ctx)` may do: `call s g t g'` relates the machine
+    state and host side at the callee's first instruction to those after its `ret`. -/
 structure HostCallContract (ver : Version) (prof : Profile) (env : HostEnv)
     (sys : SyscallHandler) where
   /-- The call relation. -/
-  call : State → State → Prop
+  call : State → HostSide → State → HostSide → Prop
   /-- Fault states the host promises to serve (it has the memory to privatize or grow). -/
   canServe : State → Prop
-  sysv : ∀ {s t}, call s t → SysVReturn prof.feat env s t
-  fault_sound : ∀ {s t L m vaddr width cu}, call s t →
+  sysv : ∀ {s g t g'}, call s g t g' → SysVReturn prof.feat env s t
+  fault_sound : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver prof.feat env L m vaddr width cu s →
-    FaultResult ver prof.feat env L m vaddr width cu t
+    FaultResult ver prof.feat env L m vaddr width cu s t ∧ g' = g
   /-- A store the guest semantics accepts is not refused. -/
-  fault_live : ∀ {s t L m vaddr width cu}, call s t →
+  fault_live : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver prof.feat env L m vaddr width cu s →
     GuestExtStoreOk m vaddr width → canServe s →
     env.exitCode t.proc.mm.mem = 0
-  sys_sound : ∀ {s t L vm hash}, call s t →
+  sys_sound : ∀ {s t g' L vm hash}, call s (.of vm) t g' →
     SyscallEntry ver prof.feat env L vm hash s →
-    SyscallResult ver prof.feat env sys L vm hash t
+    SyscallResult ver prof.feat env sys L vm hash s t ∧ SideResult sys vm hash g'
   /-- The callee returns. -/
-  returns : ∀ {s},
+  returns : ∀ {s g},
     ((∃ L m vaddr width cu, FaultEntry ver prof.feat env L m vaddr width cu s) ∨
-     (∃ L vm hash, SyscallEntry ver prof.feat env L vm hash s)) →
-    ∃ t, call s t
+     (∃ L vm hash, SyscallEntry ver prof.feat env L vm hash s ∧ g = .of vm)) →
+    ∃ t g', call s g t g'
 
 /-! ## 5. A host that returns from every call -/
 
@@ -634,7 +722,11 @@ theorem refuseState_sysv {feat : Features} {env : HostEnv} {s : State}
       r15 := rfl, tf := rfl, ac := rfl, df := rfl, pkru := rfl, shstk := rfl
       code := ?_
       frames := ?_
-      env_ok := fun _ => refuseState_envOk henv }
+      env_ok := fun _ => refuseState_envOk henv
+      tramp := fun h => by
+        have e : env.tramp (refuseState env s).proc.mm.mem = env.tramp s.proc.mm.mem :=
+          refuseState_field64 henv 0xB0 (by decide)
+        exact ⟨by rw [e]; exact h.ne, by rw [e]; exact h.canon, by rw [e]; exact h.out⟩ }
   · intro i hi
     have hnat := span_add_toNat henv.code_canon (Nat.le_of_lt hi)
     exact ⟨refuseState_readByte henv _ (by rw [hnat]; omega),
@@ -652,12 +744,12 @@ theorem refuseState_mapped {ver : Version} {feat : Features} {env : HostEnv} {L 
 
 /-- The largest call relation of a host that serves no fault. -/
 def specCall (ver : Version) (prof : Profile) (env : HostEnv) (sys : SyscallHandler)
-    (s t : State) : Prop :=
+    (s : State) (g : HostSide) (t : State) (g' : HostSide) : Prop :=
   SysVReturn prof.feat env s t ∧
   (∀ L m vaddr width cu, FaultEntry ver prof.feat env L m vaddr width cu s →
-    FaultResult ver prof.feat env L m vaddr width cu t) ∧
-  (∀ L vm hash, SyscallEntry ver prof.feat env L vm hash s →
-    SyscallResult ver prof.feat env sys L vm hash t)
+    FaultResult ver prof.feat env L m vaddr width cu s t ∧ g' = g) ∧
+  (∀ L vm hash, SyscallEntry ver prof.feat env L vm hash s → g = .of vm →
+    SyscallResult ver prof.feat env sys L vm hash s t ∧ SideResult sys vm hash g')
 
 /-- A host for the default syscall handler. It promises to serve no fault, reports failure from
     every fault callback and aborts every syscall, and returns from every call. -/
@@ -668,24 +760,26 @@ def refusingHost (ver : Version) (prof : Profile) (env : HostEnv) :
   sysv := fun h => h.1
   fault_sound := fun h he => h.2.1 _ _ _ _ _ he
   fault_live := fun _ _ _ hf => hf.elim
-  sys_sound := fun h he => h.2.2 _ _ _ he
+  sys_sound := fun h he => h.2.2 _ _ _ he rfl
   returns := by
-    intro s h
+    intro s g h
     have hpre : EnvOk prof.feat env s ∧ CallAbi env s := by
-      rcases h with ⟨_, _, _, _, _, he⟩ | ⟨_, _, _, he⟩
+      rcases h with ⟨_, _, _, _, _, he⟩ | ⟨_, _, _, he, _⟩
       · exact ⟨he.env_ok, he.abi⟩
       · exact ⟨he.env_ok, he.abi⟩
     obtain ⟨henv, habi⟩ := hpre
     have hexit := refuseState_exitCode henv
-    refine ⟨refuseState env s, refuseState_sysv henv habi, ?_, ?_⟩
+    refine ⟨refuseState env s, g, refuseState_sysv henv habi, ?_, ?_⟩
     · intro L m vaddr width cu he
-      refine ⟨?_, L, rfl, refuseState_mapped henv he.mapped, ?_⟩
+      refine ⟨⟨?_, L, rfl, refuseState_mapped henv he.mapped,
+        fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl, ?_⟩, rfl⟩
       · exact (refuseState_field64 henv 0x58 (by decide)).trans he.cu
       · intro h0
         rw [hexit] at h0
         exact absurd h0 (by decide)
-    · intro L vm hash he
-      show SyscallResult ver prof.feat env defaultSyscallHandler L vm hash (refuseState env s)
+    · intro L vm hash he _
+      refine ⟨?_, fun _ h => nomatch h⟩
+      show SyscallResult ver prof.feat env defaultSyscallHandler L vm hash s (refuseState env s)
       unfold SyscallResult defaultSyscallHandler
       refine ⟨?_, fun hne => absurd rfl hne, ⟨?_, ?_⟩, L, refuseState_mapped henv he.mapped⟩
       · rw [hexit]; decide
@@ -709,72 +803,119 @@ namespace Trjitt.Backend.X64Arch
 
 open ZellicX86 Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Backend.X64HostOracle
 
-/-- The ISA machine, plus one contract transition whenever the processor is at the callback. -/
+/-- A machine state together with the host's private guest state. -/
+abbrev HostedState := MachineState × HostSide
+
+/-- The ISA machine, plus one contract transition whenever the processor is at the callback. ISA
+    steps leave the host side alone. -/
 def oracleMachine (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) : HostMachine MachineState where
-  step s t := a.machine.step s t ∨ (AtCallback env s.1 ∧ H.call s.1 t.1 ∧ t.2 = s.2)
+    (H : HostCallContract ver a.profile env sys) : HostMachine HostedState where
+  step s t := (a.machine.step s.1 t.1 ∧ t.2 = s.2) ∨
+    (AtCallback env s.1.1 ∧ H.call s.1.1 s.2 t.1.1 t.2 ∧ t.1.2 = s.1.2)
 
 theorem machine_le_oracle (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (s t : MachineState)
-    (h : a.machine.step s t) : (a.oracleMachine H).step s t :=
-  Or.inl h
+    (H : HostCallContract ver a.profile env sys) (s t : MachineState) (g : HostSide)
+    (h : a.machine.step s t) : (a.oracleMachine H).step (s, g) (t, g) :=
+  Or.inl ⟨h, rfl⟩
 
 /-- Every pure-ISA run is a run of the oracle machine. -/
 theorem stepN_oracle_of_machine (a : X64Arch) {ver : Version} {env : HostEnv}
     {sys : SyscallHandler} (H : HostCallContract ver a.profile env sys)
-    {k : Nat} {s t : MachineState} (h : StepN a.machine k s t) :
-    StepN (a.oracleMachine H) k s t :=
-  StepN.mono (machine_le_oracle a H) h
+    {k : Nat} {s t : MachineState} (g : HostSide) (h : StepN a.machine k s t) :
+    StepN (a.oracleMachine H) k (s, g) (t, g) := by
+  induction h with
+  | zero => exact .zero _
+  | succ hs _ ih => exact .succ (machine_le_oracle a H _ _ g hs) ih
 
 /-- Inside the code image the oracle machine is the ISA machine. -/
 theorem oracle_step_in_image (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (s t : MachineState)
-    (hin : env.code.base.toNat ≤ s.1.cpu.rip.toNat ∧
-           s.1.cpu.rip.toNat < env.code.base.toNat + env.code.len) :
-    (a.oracleMachine H).step s t ↔ a.machine.step s t := by
+    (H : HostCallContract ver a.profile env sys) (s t : HostedState)
+    (hin : env.code.base.toNat ≤ s.1.1.cpu.rip.toNat ∧
+           s.1.1.cpu.rip.toNat < env.code.base.toNat + env.code.len) :
+    (a.oracleMachine H).step s t ↔ a.machine.step s.1 t.1 ∧ t.2 = s.2 := by
   constructor
   · rintro (h | ⟨⟨_, _, hout⟩, _⟩)
     · exact h
     · exact absurd hin hout
   · exact Or.inl
 
-/-- From `s`, the oracle machine reaches a state satisfying `P`, whatever the oracle cursor. -/
+/-- From `s` with host side `g`, the oracle machine reaches a state and host side satisfying `P`,
+    whatever the oracle cursor. -/
+def OReachSide (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    (H : HostCallContract ver a.profile env sys) (s : State) (g : HostSide)
+    (P : State → HostSide → Prop) : Prop :=
+  ∀ pos : Nat, ∃ k t, StepN (a.oracleMachine H) k ((s, pos), g) t ∧ P t.1.1 t.2
+
+/-- From `s`, the oracle machine reaches a state satisfying `P` with the host side it started
+    with, whatever that is and whatever the oracle cursor. -/
 def OReach (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (s : State) (P : State → Prop) : Prop :=
-  ∀ pos : Nat, ∃ k t, StepN (a.oracleMachine H) k (s, pos) t ∧ P t.1
+  ∀ g : HostSide, OReachSide a H s g (fun t g' => P t ∧ g' = g)
+
+theorem OReachSide.refl {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    {H : HostCallContract ver a.profile env sys} {s : State} {g : HostSide}
+    {P : State → HostSide → Prop} (h : P s g) : OReachSide a H s g P :=
+  fun pos => ⟨0, ((s, pos), g), .zero _, h⟩
+
+theorem OReachSide.mono {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    {H : HostCallContract ver a.profile env sys} {s : State} {g : HostSide}
+    {P Q : State → HostSide → Prop} (h : OReachSide a H s g P) (hpq : ∀ t g', P t g' → Q t g') :
+    OReachSide a H s g Q := by
+  intro pos
+  obtain ⟨k, t, hs, hp⟩ := h pos
+  exact ⟨k, t, hs, hpq _ _ hp⟩
+
+theorem OReachSide.trans {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    {H : HostCallContract ver a.profile env sys} {s : State} {g : HostSide}
+    {P Q : State → HostSide → Prop} (h1 : OReachSide a H s g P)
+    (h2 : ∀ t g', P t g' → OReachSide a H t g' Q) : OReachSide a H s g Q := by
+  intro pos
+  obtain ⟨k1, ⟨⟨t1, p1⟩, g1⟩, hs1, hp⟩ := h1 pos
+  obtain ⟨k2, t2, hs2, hq⟩ := h2 t1 g1 hp p1
+  exact ⟨k1 + k2, t2, hs1.trans hs2, hq⟩
+
+/-- One contract transition. -/
+theorem OReachSide.call {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    {H : HostCallContract ver a.profile env sys} {s t : State} {g g' : HostSide}
+    (hat : AtCallback env s) (hc : H.call s g t g') :
+    OReachSide a H s g (fun u gu => u = t ∧ gu = g') :=
+  fun pos => ⟨1, ((t, pos), g'), .succ (ms₁ := ((t, pos), g')) (Or.inr ⟨hat, hc, rfl⟩) (.zero _),
+    rfl, rfl⟩
+
+/-- A run that keeps the host side, as a run from a given one. -/
+theorem OReach.side {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    {H : HostCallContract ver a.profile env sys} {s : State} {P : State → Prop}
+    (h : OReach a H s P) (g : HostSide) : OReachSide a H s g (fun t g' => P t ∧ g' = g) := h g
 
 theorem OReach.of_execSteps {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     {H : HostCallContract ver a.profile env sys} {s : State} {n : Nat} {P : State → Prop}
     (h : ExecSteps a.profile n s P) : OReach a H s P := by
-  intro pos
+  intro g pos
   obtain ⟨t, ht, hp⟩ := a.of_execSteps h pos
-  exact ⟨n, t, stepN_oracle_of_machine a H ht, hp⟩
+  exact ⟨n, (t, g), stepN_oracle_of_machine a H g ht, hp, rfl⟩
 
 theorem OReach.refl {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     {H : HostCallContract ver a.profile env sys} {s : State} {P : State → Prop} (h : P s) :
     OReach a H s P :=
-  fun pos => ⟨0, (s, pos), .zero _, h⟩
+  fun _ => .refl ⟨h, rfl⟩
 
 theorem OReach.mono {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     {H : HostCallContract ver a.profile env sys} {s : State} {P Q : State → Prop}
-    (h : OReach a H s P) (hpq : ∀ t, P t → Q t) : OReach a H s Q := by
-  intro pos
-  obtain ⟨k, t, hs, hp⟩ := h pos
-  exact ⟨k, t, hs, hpq _ hp⟩
+    (h : OReach a H s P) (hpq : ∀ t, P t → Q t) : OReach a H s Q :=
+  fun g => (h g).mono fun t _ ⟨hp, hg⟩ => ⟨hpq t hp, hg⟩
 
 theorem OReach.trans {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     {H : HostCallContract ver a.profile env sys} {s : State} {P Q : State → Prop}
-    (h1 : OReach a H s P) (h2 : ∀ t, P t → OReach a H t Q) : OReach a H s Q := by
-  intro pos
-  obtain ⟨k1, t1, hs1, hp⟩ := h1 pos
-  obtain ⟨k2, t2, hs2, hq⟩ := h2 t1.1 hp t1.2
-  exact ⟨k1 + k2, t2, hs1.trans hs2, hq⟩
+    (h1 : OReach a H s P) (h2 : ∀ t, P t → OReach a H t Q) : OReach a H s Q :=
+  fun g => (h1 g).trans fun t g' ⟨hp, hg⟩ => by subst hg; exact h2 t hp g'
 
-/-- One contract transition. -/
+/-- One contract transition of a call that keeps the host side, such as a store-fault callback. -/
 theorem OReach.call {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    {H : HostCallContract ver a.profile env sys} {s t : State}
-    (hat : AtCallback env s) (hc : H.call s t) : OReach a H s (fun t' => t' = t) :=
-  fun pos => ⟨1, (t, pos), .succ (ms₁ := (t, pos)) (Or.inr ⟨hat, hc, rfl⟩) (.zero _), rfl⟩
+    {H : HostCallContract ver a.profile env sys} {s : State} {P : State → Prop}
+    (hat : AtCallback env s) (hc : ∀ g, ∃ t, H.call s g t g ∧ P t) : OReach a H s P := by
+  intro g
+  obtain ⟨t, h, hp⟩ := hc g
+  exact (OReachSide.call hat h).mono fun u g' ⟨hu, hg⟩ => ⟨hu ▸ hp, hg⟩
 
 #trjitt_verify_axioms machine_le_oracle
 #trjitt_verify_axioms stepN_oracle_of_machine
@@ -782,5 +923,7 @@ theorem OReach.call {a : X64Arch} {ver : Version} {env : HostEnv} {sys : Syscall
 #trjitt_verify_axioms OReach.of_execSteps
 #trjitt_verify_axioms OReach.trans
 #trjitt_verify_axioms OReach.call
+#trjitt_verify_axioms OReachSide.trans
+#trjitt_verify_axioms OReachSide.call
 
 end Trjitt.Backend.X64Arch

@@ -1218,7 +1218,7 @@ theorem sim_header (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
     by_cases hlt : st.vm.cu.toInt < cost.toNat <;> simp [hlt]
   · exact loadedX64_of_same_mem_pkru hat.2 (by rw [hproc]) hpk
   · refine X64Frame.of_proc_eq h2.tf_false hpk hproc (h2.vec_eq.trans h1.base.vec_eq)
-      (h2.thread_eq.trans h1.base.thread_eq) (h2.ac_eq.trans h1.base.ac_eq) (fun reg hreg => ?_)
+      (h2.thread_eq.trans h1.base.thread_eq) (h2.acdf_eq.trans h1.base.acdf_eq) (fun reg hreg => ?_)
       (fun h0 => absurd h0 (by decide))
     rw [hgpr, gprs_get_set_ne _ (hotMask_ne_cu reg hreg)]
 
@@ -1349,7 +1349,7 @@ theorem sim_ja (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32
       ⟨x64SimRel_of_regs hsim rfl, hmeter⟩,
       ⟨h2.rip_eq, loadedX64_of_same_mem_pkru hat.2 (by rw [hproc]) hpk⟩, ?_, rfl, rfl, rfl⟩
     refine X64Frame.of_proc_eq h2.tf_false hpk hproc (h2.vec_eq.trans h1.vec_eq)
-      (h2.thread_eq.trans h1.thread_eq) (h2.ac_eq.trans h1.ac_eq) (fun reg hreg => ?_)
+      (h2.thread_eq.trans h1.thread_eq) (h2.acdf_eq.trans h1.acdf_eq) (fun reg hreg => ?_)
       (fun h0 => absurd h0 (by decide))
     rw [hgpr, gprs_get_set_ne _ (hotMask_ne_cu reg hreg)]
 

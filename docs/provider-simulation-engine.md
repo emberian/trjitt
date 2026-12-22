@@ -62,14 +62,13 @@ instruction of their own are run twice with an explicit `SetComputeUnitLimit`: `
 and `cu_cap` (half the units the transaction needs, so it fails part-way).
 
 Result, 14 cases: `err` 14/14, `unitsConsumed` 14/14, logs 14/14 (3 to 62 lines), `returnData`
-14/14, `innerInstructions` 13/14. The one difference is the lamport amount in a System
-`CreateAccount` CPI of `tx40`, where the program funds a 165-byte account to rent exemption:
-754,475 here, which is 293 bytes at the Rent captured with the slot (2,575 lamports per
-byte-year, threshold 1.0), and 1,488,440 in LiteSVM, which is 293 bytes at 5,080. The oracle
-files were produced with LiteSVM's own Rent sysvar, not the captured one, and the engine's
-post-state for this transaction matches the mainnet capture byte for byte. `litesvm_bench.rs`
-now loads the captured Rent and EpochSchedule; the oracle files have not been regenerated with
-that change yet, so 14/14 on this field is expected but not observed.
+14/14, `innerInstructions` 14/14.
+
+The oracle side has to be given the slot's own sysvars for that. `litesvm_bench.rs` loads the
+Rent and EpochSchedule captured with the slot (Rent: 2,575 lamports per byte-year, threshold
+1.0). With LiteSVM's own Rent, one inner instruction of `tx40` differed: the program funds a
+165-byte account to rent exemption through a System `CreateAccount` CPI, 754,475 lamports
+(293 bytes at the captured rate) on mainnet and here, 1,488,440 in LiteSVM.
 
 Making this comparison real found three engine defects, all fixed:
 

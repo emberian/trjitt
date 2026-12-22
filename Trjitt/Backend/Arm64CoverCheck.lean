@@ -16,7 +16,7 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSliceProofs
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation Trjitt.Backend.Arm64ProgramSim
 open Trjitt.Backend.Arm64OpSimAlu Trjitt.Backend.Arm64OpSimBranch Trjitt.Backend.Arm64OpSimDiv
-open Trjitt.Backend.X64CoverCheck (headsB headsB_sound walkAll walkAll_sound rangeAll rangeAll_sound)
+open Trjitt.Backend.X64CoverCheck (walkAll walkAll_sound rangeAll rangeAll_sound)
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.X64ColdOoc
 
 /-! ## Slots -/
@@ -64,7 +64,7 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (edges : Array WindowEdges.Entr
 
 /-- The check of the program and its plan. -/
 def planB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
-  headsB ir && !plan.hasCallReg && rangeAll ir pairFree ir.numSlots 0 &&
+  !(ir.getSlot ir.entryPc == .empty) && !plan.hasCallReg && rangeAll ir pairFree ir.numSlots 0 &&
   (let edges := WindowEdges.plan ir plan.blocks
    (List.range plan.blocks.size).all (blockB ir plan edges))
 
@@ -122,7 +122,7 @@ theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf
   have B := fun i hi => blockB_sound (h4 i hi)
   exact {
     wf, canon
-    heads := headsB_sound h1
+    heads := wf.heads (by simpa using h1)
     plain := P
     fits := ⟨h5, h6⟩
     reloc := h7

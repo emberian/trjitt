@@ -157,31 +157,119 @@ theorem cold_block_ooc (cfgS : CfgSummary) (hir : PackedIrWf ir) (h : DriverFits
   exact ⟨code, vm, fated_of_replay hop hgap hlin ⟨rfl, hcold, hcold⟩ hpc (by omega) hv hr, 2 + k, t, by omega,
     (X64Arch.stepN_oracle_of_machine arch H m.2 hsteps).trans hk, Observed.of_haltRel hh⟩
 
-/-- **A block of a covered program that needs the cold stepper**: loads, stores, divisions and `lddw` in any order. -/
+/-- **A block of a covered program that needs the cold stepper**: loads, stores, divisions, `lddw` and calls in any
+    order. -/
 theorem broke_cold (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size)
     (hnp : ¬ PureDesc ir (X64Stream.header plan.blocks[i]!))
     (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → unitSlot (ir.getSlot pc) = true)
-    (hnowin : ∀ q, readsWin (ir.getSlot q) = false)
     (htake : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) :
     Broke arch a ir plan fast H i := by
   intro vmE st m A hu
   have B := X.cov.blocks i hi
-  have hslots := X.cov.wf.slots_lt
   obtain ⟨-, -, -, -, -, -, -, hle⟩ := X.layout hi
   rw [← (X.start_eq hi).2.2] at hle
-  have hcfg := X.planWf.cfg_eq
+  have hcfg := X.cfg_eq
   have h := X.cov.fits
   have himg := X.img
   have hpc := A.pc
   have hL := A.live
-  obtain ⟨cfgS, rfl⟩ := X.cov.canon
+  obtain ⟨cfgS, -, rfl⟩ := X.plan_eq
   exact cold_block_ooc cfgS X.cov.wf.toPackedIrWf h X.serves X.cov.wf.noGaps X.cov.wf.operands X.abi himg hcfg hi B.clear B.loop hnp
-    hunit htake (by omega) m hpc A.cold (.inl hnowin) hu hL
+    hunit htake hle m hpc A.cold (.inr A.valid) hu hL
+
+/-- What a block needs for its underfunded entry: a shared stub serves it, or it has only one-unit slots and the
+    pool takes it. Both are computations on the program. -/
+def ColdOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop :=
+  PureDesc ir (X64Stream.header plan.blocks[i]!) ∨
+  ((∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → unitSlot (ir.getSlot pc) = true) ∧
+    coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true)
+
+/-- A pure block is a walk of single slots. -/
+theorem pure_strides {ir : PackedIrProg} {s e : Nat} (h : isPureFixedSlotOocBlock ir s e = true) :
+    ∀ q, s ≤ q → q ≤ e → Strides ir s q := by
+  intro q
+  induction q with
+  | zero => intro h1 _; rw [Nat.le_zero.mp h1]; exact .refl _
+  | succ q ih =>
+    intro h1 h2
+    by_cases hq : s ≤ q
+    · refine (ih hq (by omega)).trans (.one ?_ (.refl _))
+      exact (pure_unit (pure_slots h q hq (by omega))).1
+    · rw [show s = q + 1 by omega]; exact .refl _
+
+/-- A run of at least one slot costs something. -/
+theorem slots_cost {ir : PackedIrProg} {plan : MachPlan} {bmax : Nat} {w0 w1 : Bool} {Q : Nat → IrOpView → Prop}
+    (hQ : ∀ pc op, Q pc op → 1 ≤ op.maxCu) {s e : EmitState} {pc cu pcE cuE len : Nat}
+    (h : X64BlockRun.Slots ir plan bmax w0 w1 Q s pc cu e pcE cuE len) (hl : 0 < len) : cu + 1 ≤ cuE := by
+  cases h with
+  | nil => cases hl
+  | cons hq _ hr =>
+    have h1 : 1 ≤ opCuMax (ir.getSlot pc) := hQ _ _ hq
+    have h2 := hr.cu_le
+    omega
+
+/-- **Every block of a covered program whose guest cannot pay** ends where the guest does. -/
+theorem broke_all (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) (hc : ColdOk ir plan i) :
+    Broke arch a ir plan fast H i := by
+  by_cases hp : PureDesc ir (X64Stream.header plan.blocks[i]!)
+  · have hB := X.bounds hi
+    have B := X.cov.blocks i hi
+    rcases hp with h1 | hpure
+    · replace h1 : plan.blocks[i]!.blockMaxCu.toNat ≤ 1 := h1
+      refine broke_unit X hi (Nat.le_antisymm h1 ?_)
+      obtain ⟨_, _, _, _, hl, hs, _, _⟩ := X.layout hi
+      rw [(X.start_eq hi).2.2]
+      exact slots_cost (fun _ _ hq => (SlotOk.meta hq.2).2) hs hl
+    · replace hpure : isPureFixedSlotOocBlock ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = true := hpure
+      have hst := pure_strides hpure
+      have hle := hB.le
+      refine broke_pure X hi hpure ?_ (inner_of_pure hpure (fun pc h1 h2 => ?_) (fun pc aop h1 h2 h => ?_))
+        (fun hf pc h1 h2 w dst off he => ?_) (fun hf => X.cov.fixed (.inl hf))
+      · have hn := X.cov.wf.numSlots_lt
+        have hwf := X.cov.wf.toPackedIrWf
+        obtain ⟨cfgS, -, rfl⟩ := X.plan_eq
+        exact pure_cost cfgS hwf hn hi hpure
+      · cases ht : TargetCfgSim.isUnitTerminator (ir.getSlot pc) with
+        | false => rfl
+        | true =>
+          have h3 := hB.ends X.cov.heads X.cov.wf.operands (hst pc h1 (by omega)) (by omega)
+            (by
+              have hok := pure_slots hpure pc h1 (by omega)
+              revert ht hok
+              cases ir.getSlot pc <;> simp [TargetCfgSim.isUnitTerminator, IrOpView.isBlockTerminator, pureOk])
+          rw [(pure_unit (pure_slots hpure pc h1 (by omega))).1] at h3
+          omega
+      · have hw := X.cov.wf.operands pc (by omega)
+        rcases h with ⟨d, imm, h⟩ | ⟨d, r, h⟩ <;> rw [h] at hw <;>
+          simp only [IrOpView.operandOk, Bool.and_eq_true] at hw <;> (have hw := hw.2; revert hw; cases aop <;> simp [alu32OpOk])
+      · have hs := B.slots pc (hst pc h1 (by omega)) (by omega)
+        rw [he] at hs
+        cases hs with
+        | op hs => cases hs with
+          | run hs _ => cases hs with
+            | alu h _ => cases h
+            | div h _ => cases h
+            | frameLoad _ _ _ h => rw [hf] at h; cases h
+          | jcc h => cases h
+  · rcases hc with hc | ⟨h1, h2⟩
+    · exact absurd hc hp
+    · exact broke_cold X hi hp h1 h2
+
+/-- The same in every placement a syscall can leave. -/
+theorem brokes (X : Setting arch a ir plan fast H) (hc : ∀ i, i < plan.blocks.size → ColdOk ir plan i) :
+    Brokes arch a ir plan fast H :=
+  ⟨fun i hi => broke_all X hi (hc i hi), fun L hL i hi => broke_all (X.moved L hL) hi (hc i hi)⟩
+
+/-- **The compiled image simulates the program**, from the C call to the return to the C caller. -/
+def compiledSim (X : Setting arch a ir plan fast H) (hc : ∀ i, i < plan.blocks.size → ColdOk ir plan i) :
+    PackedSegmentSimSpec (arch.oracleMachine H) packedSemantics ir sys := programSim X (brokes X hc)
 
 #trjitt_verify_axioms takes_any
 #trjitt_verify_axioms fated_of_replay
 #trjitt_verify_axioms cold_block_ooc
 #trjitt_verify_axioms broke_cold
+#trjitt_verify_axioms broke_all
+#trjitt_verify_axioms compiledSim
 
 end
 

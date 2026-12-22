@@ -299,7 +299,7 @@ variable {arch : X64Arch} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
 theorem callImm_live {kS refund : Nat} {s0 : State} {t pc32 stub fault callee epi : UInt32}
     {bE : CodeBuf} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (himg : img.size ≤ a.codeLen) (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
-    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : 2 * cfg.stackFrameSize < 2 ^ 31)
+    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
     (hrefund : refund < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .callImm t) (hpc32 : st.vm.pc = pc32.toNat)
@@ -333,7 +333,7 @@ theorem callReg_live {kS refund tgt K : Nat} {s0 : State}
     {reg : Sbpf.Reg} {depth inv table coldMid : UInt32} {e : BitVec 32}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
-    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : 2 * cfg.stackFrameSize < 2 ^ 31)
+    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
     (hrefund : refund < 2 ^ 31) (hslots : ir.numSlots < 2 ^ 31) (hreg : reg.toNat < 11)
     (h : Live arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hdepth : ¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth)

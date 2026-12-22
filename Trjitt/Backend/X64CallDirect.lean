@@ -484,14 +484,14 @@ theorem Between.called {ir : PackedIrProg} {kd : CallKind} {q kS kT tgt refund :
     rw [Array.size_push]; omega
 
 /-- `x64CallFrameStep` is the guest's frame bump, as a 32-bit immediate. -/
-theorem callStep_sext (ver : Version) (cfg : AgaveConfig) (h : 2 * cfg.stackFrameSize < 2 ^ 31) :
+theorem callStep_sext (ver : Version) (cfg : AgaveConfig) (h : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31) :
     (x64CallFrameStep ver cfg).toBitVec.signExtend 64 = (callFrameBump ver cfg).toBitVec := by
   unfold x64CallFrameStep callFrameBump
   split
   · decide +kernel
   · split
-    · exact sext_ofInt_nat _ h
-    · exact sext_ofInt_nat _ (by omega)
+    · rename_i hg; rw [ite_eq_left hg] at h; exact sext_ofInt_nat _ h
+    · rename_i hg; rw [ite_eq_right hg] at h; exact sext_ofInt_nat _ h
 
 /-! ## Direct calls -/
 
@@ -508,7 +508,7 @@ theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {kS tgt refund
     {pc32 stub fault callee : UInt32} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
-    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : 2 * cfg.stackFrameSize < 2 ^ 31)
+    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
     (hrefund : refund < 2 ^ 31)
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hdepth : ¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth)

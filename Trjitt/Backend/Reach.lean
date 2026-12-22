@@ -23,6 +23,12 @@ def successors (pc : Nat) : IrOpView → List Nat
     [((pc : Int) + (stride : Int) + off.toInt).toNat, pc + stride]
   | op => [pc + op.slotStride]
 
+/-- The block starts a control transfer at `pc` creates. A direct call to an empty slot is a trap, so its
+    target is none: it can be the second slot of an `lddw`, where a cut would lose the way behind it. -/
+def starts (p : PackedIrProg) (pc : Nat) : IrOpView → List Nat
+  | .callImm tgt => if p.getSlot tgt.toNat == .empty then [pc + 1] else [tgt.toNat, pc + 1]
+  | op => successors pc op
+
 /-- Rebuild direct destinations from executable heads only. A branch retained
     in a macro tail describes its raw replay, not a new native boundary. -/
 def markDirect (p : PackedIrProg) : Nat → Nat → BitSet → BitSet
@@ -32,9 +38,13 @@ def markDirect (p : PackedIrProg) : Nat → Nat → BitSet → BitSet
     let op := p.getSlot pc
     let next := pc + op.slotStride
     let bs := if op.isBlockTerminator then
-      (successors pc op).foldl BitSet.set (bs.set next)
+      (starts p pc op).foldl BitSet.set (bs.set next)
     else bs
     markDirect p n next bs
+
+/-- Whether slot `pc` is empty, from its raw tag. -/
+@[inline] def emptySlotFast (p : PackedIrProg) (pc : Nat) : Bool :=
+  if 16 * pc + 16 ≤ p.slots.size then IrOpView.byte0 (FastByteSlab.baReadU64LE p.slots (16 * pc)) == 0 else true
 
 /-- Zero-allocation raw-tag fast path for `markDirect` (`0` `IrOpView` boxes, `0` `List Nat`). -/
 def markDirectFast (p : PackedIrProg) : Nat → Nat → BitSet → BitSet
@@ -80,7 +90,8 @@ def markDirectFast (p : PackedIrProg) : Nat → Nat → BitSet → BitSet
           let hi := FastByteSlab.baReadU64LE p.slots (base + 8)
           let tgt := (IrOpView.word0 hi).toNat
           let next := pc + 1
-          markDirectFast p n next (((bs.set next).set tgt).set (pc + 1))
+          let bs := bs.set next
+          markDirectFast p n next ((if emptySlotFast p tgt then bs else bs.set tgt).set (pc + 1))
         | 16 =>
           let next := pc + 1
           markDirectFast p n next ((bs.set next).set (pc + 1))
@@ -132,6 +143,28 @@ private theorem getSlot_eq_decode_baRead (p : PackedIrProg) (pc : Nat) :
   · simp only [h, ↓reduceIte]
   · simp only [h, ↓reduceIte]; rfl
 
+private theorem emptySlotFast_eq (p : PackedIrProg) (pc : Nat) :
+    emptySlotFast p pc = (p.getSlot pc == .empty) := by
+  unfold emptySlotFast
+  rw [getSlot_eq_decode_baRead]
+  split
+  · generalize FastByteSlab.baReadU64LE p.slots (16 * pc) = lo
+    generalize FastByteSlab.baReadU64LE p.slots (16 * pc + 8) = hi
+    unfold IrOpView.decodeSlot
+    split
+    all_goals first
+      | (rename_i h; rw [h]; rfl)
+      | (rename_i h _; exact (beq_eq_false_iff_ne.mpr h).trans rfl)
+      | (rename_i h _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _; exact (beq_eq_false_iff_ne.mpr h).trans rfl)
+  · rfl
+
+private theorem starts_callImm_fold (p : PackedIrProg) (pc : Nat) (tgt : UInt32) (bs : BitSet) :
+    (starts p pc (.callImm tgt)).foldl BitSet.set (bs.set (pc + 1)) =
+      (if emptySlotFast p tgt.toNat then bs.set (pc + 1) else (bs.set (pc + 1)).set tgt.toNat).set (pc + 1) := by
+  rw [emptySlotFast_eq]
+  show (if p.getSlot tgt.toNat == .empty then [pc + 1] else [tgt.toNat, pc + 1]).foldl BitSet.set _ = _
+  split <;> rfl
+
 @[csimp] theorem markDirect_eq_fast : @markDirect = @markDirectFast := by
   funext p n pc bs
   induction n generalizing pc bs with
@@ -149,6 +182,7 @@ private theorem getSlot_eq_decode_baRead (p : PackedIrProg) (pc : Nat) :
         generalize IrOpView.byte0 lo = tag
         split
         all_goals try exact ih _ _
+        all_goals try exact (congrArg (markDirect p n (pc + 1)) (starts_callImm_fold p pc _ bs)).trans (ih _ _)
         symm
         split
         all_goals try contradiction

@@ -117,7 +117,7 @@ theorem exit_slot {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE
 theorem callImm_slot {kS refund : Nat} {s0 : State} {t pc32 stub fault callee epi : UInt32}
     {bE : CodeBuf} (hwf : AbiWf a) (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem))
     (himg : img.size ≤ a.codeLen) (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
-    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : 2 * cfg.stackFrameSize < 2 ^ 31)
+    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
     (hrefund : refund < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .callImm t) (hpc32 : st.vm.pc = pc32.toNat)

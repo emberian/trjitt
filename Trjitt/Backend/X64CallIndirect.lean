@@ -122,7 +122,7 @@ theorem callReg_called {ir : PackedIrProg} {kS refund tgt K : Nat} {s0 : State}
     (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
-    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : 2 * cfg.stackFrameSize < 2 ^ 31)
+    (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
     (hrefund : refund < 2 ^ 31) (hslots : ir.numSlots < 2 ^ 31) (hreg : reg.toNat < 11)
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hdepth : ¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth)

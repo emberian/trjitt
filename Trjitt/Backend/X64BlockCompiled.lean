@@ -42,11 +42,11 @@ theorem BlockOp.meta {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {pc : Nat} {op 
 /-- The walk over the slots of `[pc, e)`, when it lands on `e` and each slot it meets is covered, is a run
     that charges the block's sum. -/
 theorem run_of_covered {G : Frag} {ir : PackedIrProg} {env : SliceEnv} (hnum : env.endPc ≤ ir.numSlots)
-    (hmeta : ∀ q op, G ir env q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu ∧ op.maxCu ≤ op.slotSpan) :
+    (hmeta : ∀ q op, G ir env q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu) :
     ∀ (n pc cu : Nat), env.endPc - pc ≤ n → Strides ir pc env.endPc →
       (∀ q, Strides ir pc q → q < env.endPc → G ir env q (ir.getSlot q)) →
       ∃ len, Run G ir env pc cu env.endPc (cu + blockCuSum ir pc env.endPc) len ∧
-        blockCuSum ir pc env.endPc + pc ≤ env.endPc ∧ (pc < env.endPc → 0 < blockCuSum ir pc env.endPc ∧ 0 < len) := by
+        (pc < env.endPc → 0 < blockCuSum ir pc env.endPc ∧ 0 < len) := by
   intro n
   induction n with
   | zero =>
@@ -54,12 +54,12 @@ theorem run_of_covered {G : Frag} {ir : PackedIrProg} {env : SliceEnv} (hnum : e
     have hle := ha.le
     have e : pc = env.endPc := by omega
     rw [blockCuSum_of_ge ir (by omega)]
-    exact ⟨0, by rw [← e]; exact .nil _ _, by omega, fun h => by omega⟩
+    exact ⟨0, by rw [← e]; exact .nil _ _, fun h => by omega⟩
   | succ n ih =>
     intro pc cu hn ha hc
     by_cases hlt : pc < env.endPc
     · have h := hc pc (.refl _) hlt
-      obtain ⟨h1, h2, h3⟩ := hmeta _ _ h
+      obtain ⟨h1, h2⟩ := hmeta _ _ h
       have hp := slotSpan_pos (ir.getSlot pc)
       have ha' : Strides ir (pc + (ir.getSlot pc).slotSpan) env.endPc := by
         rw [← h1]
@@ -67,29 +67,41 @@ theorem run_of_covered {G : Frag} {ir : PackedIrProg} {env : SliceEnv} (hnum : e
         cases ha with
         | refl => omega
         | step h => exact h
-      obtain ⟨len, r, r1, _⟩ := ih (pc + (ir.getSlot pc).slotSpan) (cu + opCuMax (ir.getSlot pc)) (by omega) ha'
+      obtain ⟨len, r, _⟩ := ih (pc + (ir.getSlot pc).slotSpan) (cu + opCuMax (ir.getSlot pc)) (by omega) ha'
         (fun q hq => hc q (.step (h1 ▸ hq)))
       rw [blockCuSum_of_lt ir hlt, h1]
-      refine ⟨len + 1, .cons hlt (by omega) h ?_, by omega, fun _ => ⟨by omega, by omega⟩⟩
+      refine ⟨len + 1, .cons hlt (by omega) h ?_, fun _ => ⟨by omega, by omega⟩⟩
       have e : opCuMax (ir.getSlot pc) = (ir.getSlot pc).maxCu := rfl
       rw [← Nat.add_assoc, ← e]; exact r
     · have hle := ha.le
       have e : pc = env.endPc := by omega
       rw [blockCuSum_of_ge ir (by omega)]
-      exact ⟨0, by rw [← e]; exact .nil _ _, by omega, fun h => by omega⟩
+      exact ⟨0, by rw [← e]; exact .nil _ _, fun h => by omega⟩
+
+/-- The host's side of a `Cursor`: it stands at `off` with `n` units outstanding, whatever the meter holds. -/
+structure HostAt (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
+    (fast : Bool) (F : Nat) (img : ByteArray) (off n : Nat) (st : PackedIrState) (s : State) : Prop where
+  rel : X64Boundary s st n
+  at_ : X64At feat env.code.base img off s
+  inv : RunInv ver cfg feat env L top fast F st s
+
+theorem Cursor.host {ver : Version} {cfg : AgaveConfig} {feat : Features} {env : HostEnv} {L : X64Site} {top F : Nat}
+    {fast : Bool} {img : ByteArray} {off n pc : Nat} {st : PackedIrState} {s : State}
+    (C : Cursor ver cfg feat env L top fast F img off n pc st s) : HostAt ver cfg feat env L top fast F img off n st s :=
+  ⟨C.rel, C.at_, C.inv⟩
 
 /-- A jump that is no guest slot moves the host alone. -/
-theorem Cursor.jump {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arch} {L : X64Site}
-    {top F n pc : Nat} {fast : Bool} {b cb : CodeBuf} {offs : Array UInt32} {ptid id target : UInt32}
+theorem HostAt.jump {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arch} {L : X64Site}
+    {top F n : Nat} {fast : Bool} {b cb : CodeBuf} {offs : Array UInt32} {ptid id target : UInt32}
     {st : PackedIrState} {ms : X64Arch.MachineState}
-    (C : Cursor ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs ptid).1
-      (x64RemapOff cb offs b.bytes.size) n pc st ms.1)
+    (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs ptid).1
+      (x64RemapOff cb offs b.bytes.size) n st ms.1)
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
     (himg : (finalizeX64CodeBuf cb offs ptid).1.size < 2 ^ 31)
     (ext : X64Ext (emitLocalBranch b none id target) cb) (ht : X64CondBranch.TargetOk cb offs ptid id target) :
     ∃ mt, StepN a.machine 1 ms mt ∧
-      Cursor ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs ptid).1
-        (x64RemapOff cb offs offs[id.toNat]!.toNat) n pc st mt.1 := by
+      HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs ptid).1
+        (x64RemapOff cb offs offs[id.toNat]!.toNat) n st mt.1 := by
   have site := jmpSite_local (ptid := ptid) hw wf ext ht.lt ht.valid (ht.bound _)
   have hle := ext.bytes.1
   have hrel := C.rel
@@ -101,7 +113,7 @@ theorem Cursor.jump {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64
     quietFrame (zones := defaultZoneMap) (m := flagsBit)
       (x64Frame_of_stateAt_mask h2 (fun _ _ => rfl) (by decide)) (by decide)
   obtain ⟨HL, hM⟩ := C.inv.mem
-  exact ⟨mt, hstep, C.pc, C.cold, C.fund,
+  exact ⟨mt, hstep,
     ⟨⟨h2.tf_false, hrel.1.2.1, fun i => by rw [h2.gprs_eq]; exact hrel.1.2.2 i⟩, by rw [h2.gprs_eq]; exact hrel.2⟩,
     ⟨h2.rip_eq, loadedX64_of_same_mem_pkru C.at_.2 (by rw [h2.proc_eq]) h2.pkru_eq⟩,
     ⟨HL, memInv_quiet (st' := st) ⟨hfr, rfl, rfl, rfl⟩ hM⟩, C.inv.frame⟩

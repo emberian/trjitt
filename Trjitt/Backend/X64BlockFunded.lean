@@ -35,11 +35,11 @@ theorem tail_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arc
     (hfall : blockEndsUnconditional ir ((drvInp p).block i) = false)
     (w0 : Walk (fixedIds ir (drvInp p)) (blockS0 ir p i) e)
     (htail : (hot ir (drvInp p) (i + 1)).1 = blockTail ir p i e) {st : PackedIrState} {ms : X64Arch.MachineState}
-    (C : Cursor ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
+    (C : HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
       (x64RemapOff (compileX64CodeBuf ir p).1 (compileX64CodeBuf ir p).2 e.cb.bytes.size) 0
-      ((drvInp p).block i).endPc.toNat st ms.1) :
-    ∃ mt k, StepN a.machine k ms mt ∧ Cursor ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
-      (finalAt ir p (jumpId ir ((drvInp p).block i).endPc.toNat)) 0 ((drvInp p).block i).endPc.toNat st mt.1 := by
+      st ms.1) :
+    ∃ mt k, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
+      (finalAt ir p (jumpId ir ((drvInp p).block i).endPc.toNat)) 0 st mt.1 := by
   have P := placed_block h hsw hi
   have wt : Walk (fixedIds ir (drvInp p)) e (hot ir (drvInp p) (i + 1)).1 := by
     rw [htail]; unfold blockTail; infer_instance
@@ -175,8 +175,9 @@ theorem funded_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallH
   · rw [Nat.sub_self] at C1
     have hfl := falls_not_unconditional (ir := ir) (blk := (drvInp p).block i)
       (hfall _ _ (fun h0 => by omega) (Nat.lt_succ_self _))
-    obtain ⟨mu, k', s1, C2⟩ := tail_run h hsw hi hnext hfl (w0.trans (hslots.walk _)) htail C1
-    exact ⟨n, st', mu, _, p1, p2.trans (X64Arch.stepN_oracle_of_machine a H g s1), .inl ⟨_, .inr rfl, C2⟩⟩
+    obtain ⟨mu, k', s1, C2⟩ := tail_run h hsw hi hnext hfl (w0.trans (hslots.walk _)) htail C1.host
+    exact ⟨n, st', mu, _, p1, p2.trans (X64Arch.stepN_oracle_of_machine a H g s1),
+      .inl ⟨_, .inr rfl, C1.pc, C1.cold, C1.fund, C2.rel, C2.at_, C2.inv⟩⟩
   · refine ⟨n, st', mt, _, p1, p2, .inl ⟨tgt, .inl ⟨q, hbr⟩, ?_⟩⟩
     rw [jumpId_eq h rfl] at C1
     exact C1

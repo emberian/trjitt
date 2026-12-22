@@ -1,16 +1,26 @@
-import Trjitt.Backend.X64ProgramSim
+import Trjitt.Backend.X64CoverCheck
 import Trjitt.Backend.X64AbiCall
-import Trjitt.Backend.X64BlockWitness
 import Trjitt.Backend.X64OracleHost
 import Trjitt.Ir.TargetIrWfPasses
 
 /-!
-# A compiled program with nothing left to assume
+# Compiled programs on an existing host
 
-The verified program of `X64DriverInstance` (`mov64 r0, 7; add64 r0, r1; ja +1; exit; exit`) is `Covered`,
-its underfunded blocks are `Broke`, a host that serves store faults exists, and so does the C call. So
-`witness_run` has no hypothesis about the machine: the image `compileX64` writes for this program, called on
-the state `abiEntry` builds, returns to its caller with the guest's exit code, meter, halt pc and result.
+`checked_run`: any program that passes `coverB` runs as the guest does, on a host that exists
+(`registerHost`), from a C call that exists (`callAbi_call`), for every register-only syscall handler.
+
+* `small_run`: the program of `X64DriverInstance`, `mov64 r0, 7; add64 r0, r1; ja +1; exit; exit`. Nothing is
+  assumed.
+* `witness_run`: a function call, a store and a load in the callee's frame, a syscall and `exit`:
+
+      0: mov64 r1, 21     2: mov64 r1, r0     5: stxdw [r10-8], r1
+      1: call 5           3: syscall 0xabcd   6: ldxdw r0, [r10-8]
+                          4: exit             7: exit
+
+  Its two hypotheses say that the image is small. The emitter keys its shared stubs and cold words by a hash
+  map, whose index is a machine word of unknown width, so the kernel cannot compute the size.
+
+Every meter is allowed. Low ones run through the cold stepper.
 -/
 
 namespace Trjitt.Backend.X64ProgramWitness
@@ -21,139 +31,186 @@ open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.X64SliceSim Trjitt.Bac
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64HostOracle Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64RunSlots Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64EntryLive Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64WholeSim
-open Trjitt.Backend.X64ColdOoc Trjitt.Backend.MachPlanSliceProofs
-open Trjitt.Backend.X64DriverTotal.Covered (ir plan cfg)
+open Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64CoverCheck
 
-/-! ## The program is covered -/
+/-! ## Any checked program -/
 
-theorem shape1 : plan.blocks[1]!.startPc.toNat = 4 ∧ plan.blocks[1]!.endPc.toNat = 5 ∧
-    plan.blocks[1]!.blockMaxCu.toNat = 1 ∧ ir.getSlot 4 = .exit ∧ ir.entryPc = 0 ∧
-    plan.hasInternalCalls = false := by decide +kernel
+/-- The stack `canonicalStackGuestMem` gives a program: 64 frames of 4 KiB, with frames laid out one after the other
+    or not at all. -/
+abbrev StackFacts (ir : PackedIrProg) : Prop :=
+  ir.cfg.maxCallDepth = 64 ∧ ir.cfg.stackFrameSize = 4096 ∧ callFrameBump ir.version ir.cfg = 4096 ∧ maxFrameIdx ir.cfg = 63
 
-theorem block1 : clearAt ir (drvInp plan) 1 = 0 ∧
-    (LoopSuperblock.select? ir ((drvInp plan).block 1) (kindAt ir (drvInp plan) 1)
-      (if childOocAt ir (drvInp plan) 1 == 0xffffffff then none
-        else childAt (drvInp plan) 1)).isNone = true ∧
-    ((drvInp plan).block 1).slices.isEmpty = true ∧
-    blockEndsUnconditional ir ((drvInp plan).block 0) = true ∧
-    blockEndsUnconditional ir ((drvInp plan).block 1) = true := by decide +kernel
+/-- The start states: a zeroed stack of the configured size, `r10` on top of the first frame. -/
+structure Begins (ir : PackedIrProg) (vm : VmState) : Prop where
+  entry : EntryState ir vm
+  mem   : vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize)
+  r10   : vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64
 
-theorem strides1 : Strides ir 4 5 := by
-  exact .one (by rw [shape1.2.2.2.1]; rfl) (.refl 5)
+/-- **The image runs as the guest does.** `abiEntry` is a C call of the image. It returns to the C caller with the exit
+    code, meter, halt pc and result of the guest's run, or the guest's fuel ran out first. -/
+def Runs (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : RegisterSyscalls sys)
+    (vm : VmState) (code : ExitCode) (vmF : VmState) (pos : Nat) : Prop :=
+  (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧
+    StepN (arch.oracleMachine (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys)) k
+      ((abiEntry (callAbi ir.cfg.maxCallDepth) (compileX64 ir plan).code 0 vm, pos), .of vm) m' ∧
+    Observed (callAbi ir.cfg.maxCallDepth) code vmF m'.1.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
-theorem start4 : IsStart plan 4 := ⟨1, by rw [Covered.shape.1]; decide, shape1.1⟩
-theorem start0 : IsStart plan 0 := ⟨0, by rw [Covered.shape.1]; decide, Covered.shape.2.1⟩
+/-- **Every checked program with a small image**, on every x86-64 machine of the model. -/
+theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
+    (hC : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i)
+    (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096) (F : StackFacts ir)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
+    (hk : plan.hasSyscalls = true → SyscallKeeps sys) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (S : Begins ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
+    Runs arch ir plan hsys vm code vmF pos := by
+  obtain ⟨he, hm, hr10⟩ := S
+  obtain ⟨f2, f3, f4, f5⟩ := F
+  have hA := callAbi_call (prof := arch.profile) (cfg := ir.cfg) (by rw [f2]; decide) (by rw [f2, f3]; decide) hm hsize
+  have X : Setting arch (callAbi ir.cfg.maxCallDepth) ir plan fast
+      (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys) :=
+    ⟨hC.1, registerHost_serves _ _ _ hsys, hwf, hk, hA.wf, hA.room, hA.pre.env.imgFits⟩
+  have h10 : (vm.getReg 10).toNat = 0x200001000 := by rw [hr10, f3]; decide
+  have hsz : vm.mem.stack.data.size = 262144 := by rw [hm, canonicalStackGuestMem_stack_size, f2, f3]
+  exact program_whole_run X (brokes X hC.2) fuel (m := ((_, pos), .of vm)) he
+    (by unfold R10InStackBand; rw [h10]; decide)
+    (fun _ => ⟨by rw [hm]; rfl, by rw [hsz]; decide, by
+      have eb : FrameGuest.stackBase.toNat = 0x200000000 := by decide
+      constructor <;> rw [eb] <;> first
+        | (rw [h10, f3]; decide)
+        | (rw [h10, f4, f5, hsz]; decide)
+        | (rw [hsz]; decide)⟩) rfl hA hrun
 
-theorem targetWf : TargetIrWf ir :=
-  optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _
-    (targetConfigWf_forVersion .v3) _ Covered.verified (by decide +kernel))
+/-! ## A small program, nothing assumed -/
 
-theorem blockOk0 : BlockOk ir plan false 0 := by
-  obtain ⟨_, h1, h2, h3, h4, _, h6⟩ := Covered.ready0
-  obtain ⟨_, s0, e0, _, _, _, _, op0, op1, op2⟩ := Covered.shape
-  rw [s0, e0] at h6
-  refine ⟨h1, h2, h3, by rw [s0, e0]; exact Covered.strides0, ?_, ?_, fun h => absurd (block1.2.2.2.1.symm.trans h) (by decide)⟩
-  · rw [s0, e0]; exact fun q _ hq => .inl (Covered.covered0 _ q hq)
-  · rw [s0, e0]
-    intro q tgt _ hq hb
-    rcases (by omega : q = 0 ∨ q = 1 ∨ q = 2) with rfl | rfl | rfl
-    · rw [op0] at hb; exact hb.elim
-    · rw [op1] at hb; exact hb.elim
-    · rw [op2] at hb
-      have e : tgt = 4 := hb
-      rw [e]; exact start4
+namespace Small
 
-theorem blockOk1 : BlockOk ir plan false 1 := by
-  obtain ⟨s1, e1, c1, op4, _, _⟩ := shape1
-  obtain ⟨b1, b2, b3, _, b5⟩ := block1
-  refine ⟨b1, Option.isNone_iff_eq_none.mp b2, b3, by rw [s1, e1]; exact strides1, ?_, ?_, fun h => absurd (b5.symm.trans h) (by decide)⟩
-  · rw [s1, e1]
-    intro q hs hq
-    have := hs.le
-    have e : q = 4 := by omega
-    subst e
-    exact .inr op4
-  · rw [s1, e1]
-    intro q tgt hs hq hb
-    have := hs.le
-    have e : q = 4 := by omega
-    subst e
-    rw [op4] at hb; exact hb.elim
+open Trjitt.Backend.X64DriverTotal.Covered (ir plan cfg fits verified shape front)
 
-/-- **The program is covered.** -/
-theorem covered : X64ProgramSim.Covered ir plan false where
-  wf := targetWf
-  canon := ⟨cfg, rfl⟩
-  fits := Covered.fits
-  leaf := shape1.2.2.2.2.2
-  blocks := fun i hi => by
-    rw [Covered.shape.1] at hi
-    rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
-    · exact blockOk0
-    · exact blockOk1
-  entry := by rw [shape1.2.2.2.2.1]; exact start0
+theorem wf : TargetIrWf ir :=
+  optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v3) _
+    verified (by decide +kernel))
 
-theorem pure0 : isPureFixedSlotOocBlock ir 0 3 = true := by decide +kernel
+theorem canon : CanonicalPlanWf packedSemantics ir plan := buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt
 
-/-- Neither block needs the cold stepper. -/
-theorem broke {arch : X64Arch} {a : X64Abi} {sys : SyscallHandler}
-    {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} (X : Setting arch a ir plan false H) :
-    ∀ i, i < plan.blocks.size → Broke arch a ir plan false H i := by
-  intro i hi
-  have hi' := hi
-  obtain ⟨n2, s0, e0, c0, _, _, _, op0, op1, op2⟩ := Covered.shape
-  rw [n2] at hi'
-  rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
-  · have hops : ∀ pc, pc < 2 → (ir.getSlot pc = .alu64Imm .mov 0 7 ∨ ir.getSlot pc = .alu64Reg .add 0 1) := by
-      intro pc h
-      rcases (by omega : pc = 0 ∨ pc = 1) with rfl | rfl
-      · exact .inl op0
-      · exact .inr op1
-    refine broke_pure X hi (by rw [s0, e0]; exact pure0) (by rw [s0, e0, c0]) ?_ ?_ (fun h => nomatch h)
-    · rw [s0, e0]
-      intro pc _ h
-      rcases hops pc (by omega) with e | e <;> rw [e]
-      · exact (by decide : AluOp.mov ≠ .div ∧ AluOp.mov ≠ .mod ∧ AluOp.mov ≠ .sdiv ∧ AluOp.mov ≠ .smod)
-      · exact (by decide : AluOp.add ≠ .div ∧ AluOp.add ≠ .mod ∧ AluOp.add ≠ .sdiv ∧ AluOp.add ≠ .smod)
-    · rw [s0, e0]
-      intro _ pc _ h w d o
-      rcases hops pc (by omega) with e | e <;> rw [e] <;> exact fun h => nomatch h
-  · exact broke_unit X hi shape1.2.2.1
+theorem checked : coverB ir plan false = true := by decide +kernel
 
-/-! ## The image runs it -/
+theorem covered : X64ProgramSim.Covered ir plan false ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
+  covered_of_check wf canon fits (fun h => by
+    rcases h with h | h
+    · cases h
+    · rw [shape.2.2.2.2.2.2.1] at h; cases h) checked
 
-/-- The image fits the placement's code span. -/
 theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
-  obtain ⟨_, _, _, _, _, h1, h2, _⟩ := Covered.shape
-  obtain ⟨a, b, c, d, e, f, g⟩ := Covered.front
+  obtain ⟨_, _, _, _, _, h1, h2, _⟩ := shape
+  obtain ⟨a, b, c, d, e, f, g⟩ := front
   have h := (size_of_small ir plan h1 h2 a b c d e f g).1
   rw [Trjitt.Backend.X64LayoutProofs.compileX64_code]
-  have h' := finalize_size_le (wf_compiled Covered.fits) (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
+  have h' := finalize_size_le (wf_compiled fits) (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
   omega
 
-/-- **The compiled program runs as the guest does.** On every x86-64 machine of the model, for every meter and
-    every value of `r0..r9`: `abiEntry` is a C call of the image, and it returns to the C caller with the exit
-    code, meter, halt pc and result of the guest's run, or the guest's fuel ran out first. -/
-theorem witness_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (fuel : Nat)
-    {vm vmF : VmState} {code : ExitCode} (he : EntryState ir vm)
-    (hm : vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize))
-    (hr10 : vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64) (pos : Nat) (g : HostSide)
-    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
-    (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧
-      StepN (arch.oracleMachine (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys)) k
-        ((abiEntry (callAbi ir.cfg.maxCallDepth) (compileX64 ir plan).code 0 vm, pos), g) m' ∧
-      Observed (callAbi ir.cfg.maxCallDepth) code vmF m'.1.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
-  have hcfg : ir.cfg.maxCallDepth = 64 ∧ ir.cfg.stackFrameSize = 4096 := by decide +kernel
-  have hC := callAbi_call (prof := arch.profile) (cfg := ir.cfg) (by rw [hcfg.1]; decide)
-    (by rw [hcfg.1, hcfg.2]; decide) hm image_small
-  have X : Setting arch (callAbi ir.cfg.maxCallDepth) ir plan false
-      (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys) :=
-    ⟨covered, registerHost_serves _ _ _ hsys, hC.wf, hC.room, hC.pre.env.imgFits⟩
-  exact covered_whole_run X (broke X) fuel (m := ((_, pos), g)) he (by
-    unfold R10InStackBand; rw [hr10, hcfg.2]; decide) (fun h => nomatch h) hC hrun
+theorem small_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
+    (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (pos : Nat)
+    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs arch ir plan hsys vm code vmF pos :=
+  checked_run covered image_small (by decide +kernel) arch hsys hwf
+    (fun h => by rw [shape.2.2.2.2.2.2.1] at h; cases h) fuel S pos hrun
 
+end Small
+
+/-! ## Calls, memory and a syscall -/
+
+def text : ByteArray := ByteArray.mk #[
+  0xb7, 0x01, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00,
+  0x85, 0x10, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+  0xbf, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x85, 0x00, 0x00, 0x00, 0xcd, 0xab, 0x00, 0x00,
+  0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x7b, 0x1a, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00,
+  0x79, 0xa0, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00,
+  0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+theorem accepted : (verifyProgramWithConfig .v0 text 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
+
+def prog : VerifiedProgram := (verifyProgramWithConfig .v0 text 0 (.forVersion .v0)).toOption.get accepted
+
+theorem verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok prog := by
+  have key : ∀ (x : Except VerifyError VerifiedProgram) (h : x.toOption.isSome = true), x = .ok (x.toOption.get h) := by
+    intro x h; cases x with
+    | ok p => rfl
+    | error e => cases h
+  exact key _ accepted
+
+def ir : PackedIrProg := liftVerifiedProgramWithRaw prog text
+def plan : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
+
+/-- Four blocks; the call, the accesses and the syscall are where the comment says. -/
+theorem shape : plan.blocks.map (fun b => (b.startPc, b.endPc)) = #[(0, 2), (2, 4), (4, 5), (5, 8)] ∧
+    ir.getSlot 1 = .callImm 5 ∧ ir.getSlot 3 = .callSyscall 0xabcd ∧ ir.getSlot 5 = .stx .b8 10 1 (-8) ∧
+    ir.getSlot 6 = .ldx .b8 0 10 (-8) ∧ plan.hasInternalCalls = true ∧ plan.hasSyscalls = true := by decide +kernel
+
+theorem checked : coverB ir plan false = true := by decide +kernel
+
+theorem wf : TargetIrWf ir :=
+  verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ verified (by decide +kernel)
+
+theorem canon : CanonicalPlanWf packedSemantics ir plan := buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt
+
+theorem facts : ir.version = .v0 ∧ StackFacts ir := ⟨by decide +kernel, by decide +kernel⟩
+
+theorem frameSafe : Trjitt.Ir.FrameSafe ir where
+  fixed := by rw [facts.1]; rfl
+  operands := wf.operands
+  frameOps := wf.frames
+  raw := fun q insn hq hd => by
+    obtain ⟨hv, hc, hn, hraw⟩ := verifyProgramWithConfig_raw_operandOk verified
+    have e1 : ir.version = prog.version := rfl
+    have e2 : ir.numSlots = prog.numSlots := rfl
+    rw [e1, hv, e2, hn]
+    rw [e1, hv] at hd
+    exact hraw q insn (by rw [← hn, ← e2]; exact hq) hd
+
+/-- **The program is covered**, blocks the guest cannot pay for included. -/
+theorem covered (fits : DriverFits ir plan) :
+    X64ProgramSim.Covered ir plan false ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
+  covered_of_check wf canon fits (fun _ => frameSafe) checked
+
+/-- **Calls, memory, a syscall and `exit`, compiled and run.** -/
+theorem witness_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
+    (hk : SyscallKeeps sys) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (pos : Nat)
+    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs arch ir plan hsys vm code vmF pos :=
+  checked_run (covered (.of_code hcode hids)) (by omega) facts.2 arch hsys hwf (fun _ => hk) fuel S pos hrun
+
+/-! ## A handler -/
+
+/-- A syscall that costs 100 units and goes on. It can leave the meter below zero. -/
+def charge : SyscallHandler := fun _ vm => .cont { vm with cu := vm.cu - 100 }
+
+theorem charge_register : RegisterSyscalls charge where
+  quiet := fun _ _ => ⟨rfl, rfl, rfl⟩
+  visible := fun _ _ _ h hc => ⟨h, congrArg (· - 100) hc⟩
+
+theorem charge_wf : TargetSyscallWf charge where
+  pcWf := by
+    intro hash vm vm' hr h
+    cases h
+    exact ⟨hr, rfl, rfl⟩
+  fp := fun h => by cases h; rfl
+  stack := fun h => by cases h; exact ⟨rfl, rfl, rfl⟩
+
+theorem charge_keeps : SyscallKeeps charge where
+  cont := fun hr h => by cases h; exact ⟨hr, rfl, rfl, rfl, rfl⟩
+  halt := fun _ h => by cases h
+
+/-- `witness_run` with that handler. -/
+theorem charged_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
+    (arch : X64Arch) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (pos : Nat)
+    (hrun : packedSemantics.runFuel ir charge fuel vm = .halt code vmF) : Runs arch ir plan charge_register vm code vmF pos :=
+  witness_run hcode hids arch charge_register charge_wf charge_keeps fuel S pos hrun
+
+#trjitt_verify_axioms checked_run
+#trjitt_verify_axioms Small.small_run
+#trjitt_verify_axioms charged_run
 #trjitt_verify_axioms covered
-#trjitt_verify_axioms broke
 #trjitt_verify_axioms witness_run
 
 end Trjitt.Backend.X64ProgramWitness

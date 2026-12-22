@@ -30,7 +30,8 @@ theorem planned_layout {ir : PackedIrProg} {G : Frag} (cfgS : CfgSummary) (hir :
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat} (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hG : EmittedByOp G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))))
     (hmeta : ∀ q op, G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) q op →
-      op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu ∧ op.maxCu ≤ op.slotSpan)
+      op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
+    (hslots : ir.numSlots < 2 ^ 23)
     (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i) (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
       (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
@@ -43,7 +44,7 @@ theorem planned_layout {ir : PackedIrProg} {G : Frag} (cfgS : CfgSummary) (hir :
       Slots ir (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat false false
         (fun q op => q < ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat ∧ G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) q op)
         (blockDebit ir (buildMachPlan ir cfgS) i (oocId ir (drvInp (buildMachPlan ir cfgS)) j)) ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat 0 e ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat len ∧
-      (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1 = blockTail ir (buildMachPlan ir cfgS) i e ∧ ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat ≤ ir.numSlots := by
+      (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1 = blockTail ir (buildMachPlan ir cfgS) i e ∧ ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu.toNat < 2 ^ 31 := by
   have hf := fixedIds_lt h
   have hn : ir.numSlots < 2 ^ 32 := by unfold fixedIds at hf; omega
   have hblk := ofPlan_block (buildMachPlan ir cfgS) i hi
@@ -61,13 +62,12 @@ theorem planned_layout {ir : PackedIrProg} {G : Frag} (cfgS : CfgSummary) (hir :
   have hooc := planned_ooc ir cfgS hir h hi
   rw [eS, eE] at hal hcov hcv c1
   rw [eC] at c1 hooc
-  obtain ⟨len, hr, hle, hpos⟩ := run_of_covered (G := G)
+  obtain ⟨len, hr, hpos⟩ := run_of_covered (G := G)
     (env := blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i)
       (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) hcv.2.1
       hmeta _ _ 0 (Nat.le_refl _) hal hcov
-  replace hle : blockCuSum ir ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat
-      ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat + ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat ≤
-      ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat := hle
+  have hle := blockCuSum_le_255 ir ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat
+    ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat
   replace hpos : 0 < blockCuSum ir ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat
       ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat ∧ 0 < len := hpos hcv.1
   obtain ⟨hp0, hl0⟩ := hpos
@@ -90,7 +90,8 @@ theorem planned_layout {ir : PackedIrProg} {G : Frag} (cfgS : CfgSummary) (hir :
     follows without a jump. -/
 theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler}
     {H : HostCallContract ver a.profile env sys} {L : X64Site} {top F : Nat} {fast : Bool} {ir : PackedIrProg}
-    (cfgS : CfgSummary) (hir : PackedIrWf ir) (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
+    (cfgS : CfgSummary) (hir : PackedIrWf ir) (hns : ir.numSlots < 2 ^ 23)
+    (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
@@ -138,7 +139,7 @@ theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
   have eE : (buildMachPlan ir cfgS).blocks[i]!.endPc = ((drvInp (buildMachPlan ir cfgS)).block i).endPc := by rw [hblk]; rfl
   have eC : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu = ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu := by rw [hblk]; rfl
   obtain ⟨j, e, len, hj, hdesc, hl0, hslots, htail, -⟩ := planned_layout (G := blockFrag fast F) cfgS hir h hi
-    (blockFrag_emitted rfl) (fun _ _ h => BlockOp.meta h) hclear hord hs hal hcov
+    (blockFrag_emitted rfl) (fun _ _ h => ⟨(BlockOp.meta h).1, (BlockOp.meta h).2.1⟩) hns hclear hord hs hal hcov
   rw [eE] at hnext
   rw [eS] at C
   rw [eC] at X

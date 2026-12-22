@@ -184,6 +184,8 @@ import Trjitt.Backend.X64ColdEmit
 import Trjitt.Backend.X64ColdDeoptSim
 import Trjitt.Backend.X64ColdPool
 import Trjitt.Backend.X64ColdBroke
+import Trjitt.Backend.X64CoverCheck
+import Trjitt.Backend.PlanFlow
 import Trjitt.Backend.X64ColdMidDefs
 import Trjitt.Backend.X64ColdMidCode
 import Trjitt.Backend.X64ColdMidEntry

@@ -2,17 +2,21 @@
  *
  *     gpu_venues ELF_DIR THREADS QUOTES REPS COMPILE FIXTURE.bin...
  *
- * For each fixture two batches of QUOTES quotes vary the last instruction that runs a venue or
+ * For each fixture up to three batches of QUOTES quotes vary the last instruction that runs a venue or
  * router program (not a token, memo or address-derivation helper): "same" repeats the captured
  * instruction, "sweep" gives every quote its own u64 at data offset 8, the captured value scaled
- * down in equal steps. Where a System transfer (a tip) follows, "payer" repeats the sweep, 64
+ * down in equal steps, and "open" is the sweep with the u64 at offset 16 zeroed as well: in the swap
+ * layouts of these venues that is the least the trader accepts, which a smaller amount cannot meet. Where a System transfer (a tip) follows, "payer" repeats the sweep, 64
  * quotes at a time, on snapshots whose payer holds less and less, so that the transfer comes to
  * fail; its row counts the quotes that failed there in place of the mean units. Each quote's whole result is compared with Gear 2's. With COMPILE = 1 the
  * GPU pipelines for the fixture are built first, from the captured instruction and 31 quotes spread
  * over the sweep. TRJITT_GPU_QUOTE_LIB and the GPU_SHADERS and
  * GPU_CACHE environment variables locate the library, its shaders and the pipeline cache;
- * GPU_LEVELS sets the call levels (1 + the deepest CPI, at least 2 when instructions follow) and
+ * GPU_LANES caps the quotes per dispatch [QUOTES]; GPU_LEVELS sets the call levels (1 + the deepest CPI, at least 2 when instructions follow) and
  * GPU_LANE_GIB the memory for running quotes. CPU_ONLY=1 times Gear 2 alone, and its GPU columns repeat it.
+ *
+ * A second row per batch, `hybrid`, has the GPU and THREADS - 1 CPU threads share it
+ * (TRJITT_SIM_GEAR_HYBRID), every batch checked the same way.
  *
  *     gear3,<fixture>,<batch>,<quotes>,<answered on the GPU>,<succeeded>,<mismatches>,<mean units>,<cpu ms>,<gpu ms>,<cpu k/s>,<gpu k/s>
  */
@@ -36,6 +40,8 @@ static int by_value(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
     return (x > y) - (x < y);
 }
+
+static const char *const k_batch[3] = { "same", "sweep", "open" };
 
 static int is_helper(const uint8_t key[32]) {
     static const char *const ids[] = {
@@ -119,11 +125,11 @@ int main(int argc, char **argv) {
     if (reps < 1U) reps = 1U;
     if (reps > 32U) reps = 32U;
     TrjittSimQuotePatch *p   = calloc(n, sizeof(*p));
-    TrjittSimQuoteOut   *cpu = calloc(n, sizeof(*cpu)), *gpu = calloc(n, sizeof(*gpu));
+    TrjittSimQuoteOut   *cpu = calloc(n, sizeof(*cpu)), *gpu = calloc(n, sizeof(*gpu)), *both = calloc(n, sizeof(*both));
     TrjittSimEngine     *eng = NULL;
     TrjittSimLoadedFixture prev;
     memset(&prev, 0, sizeof(prev));
-    if (!p || !cpu || !gpu) return 2;
+    if (!p || !cpu || !gpu || !both) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
     uint64_t wrong = 0;
 
@@ -139,7 +145,7 @@ int main(int argc, char **argv) {
         /* One engine for all fixtures, as a host keeps one across slots */
         if (!eng) {
             const TrjittSimGpuOptions o = {
-                .shader_dir = getenv("GPU_SHADERS"), .pipeline_cache = getenv("GPU_CACHE"), .max_lanes = n,
+                .shader_dir = getenv("GPU_SHADERS"), .pipeline_cache = getenv("GPU_CACHE"), .max_lanes = getenv("GPU_LANES") ? (uint32_t)atoi(getenv("GPU_LANES")) : n,
                 .call_levels = getenv("GPU_LEVELS") ? (uint32_t)atoi(getenv("GPU_LEVELS")) : 0U,
                 .lane_bytes = getenv("GPU_LANE_GIB") ? (uint64_t)atoi(getenv("GPU_LANE_GIB")) << 30 : 0ULL
             };
@@ -166,9 +172,9 @@ int main(int argc, char **argv) {
                 if (ci->accounts[j] == c->accounts[0]) closed = c->accounts[0];
             }
         }
-        for (int sweep = 0; sweep < 2; sweep++) {
+        for (int sweep = 0; sweep < 3; sweep++) {
             uint64_t amount = 0ULL;
-            if (sweep && ci->data_len < 16U) continue;
+            if (sweep && ci->data_len < (sweep == 2 ? 24U : 16U)) continue;
             if (sweep) memcpy(&amount, ci->data + 8, 8U);
             for (uint32_t i = 0U; i < n; i++) {
                 p[i] = (TrjittSimQuotePatch){ .ix_index = ix, .probe_src_acct = 0xFF, .probe_dst_acct = 0xFF };
@@ -180,7 +186,7 @@ int main(int argc, char **argv) {
                 if (!sweep) continue;
                 const uint64_t v = amount - (amount / (2ULL * n)) * i - (amount < 2ULL * n ? i % 7U : 0U);
                 p[i].data_offset = 8U;
-                p[i].data_len    = 8U;
+                p[i].data_len    = sweep == 2 ? 16U : 8U;
                 memcpy(p[i].bytes, &v, 8U);
             }
             const TrjittSimTx *tx = &fix.tx;
@@ -195,13 +201,15 @@ int main(int argc, char **argv) {
                     memcpy(&v, ci->data + 8, 8U);
                     v -= v / 64ULL * i;
                     samples[i].data_offset = 8U;
-                    samples[i].data_len    = 8U;
+                    samples[i].data_len    = (i & 1U) && ci->data_len >= 24U ? 16U : 8U;
                     memcpy(samples[i].bytes, &v, 8U);
                 }
                 if (trjitt_sim_engine_compile_gpu(eng, txs, samples, 32U) != 0) fprintf(stderr, "%s: not compiled\n", base);
             }
-            double tc[32], tg[32];
-            TrjittSimBatchStats sc, sg;
+            double tc[32], tg[32], th[32];
+            TrjittSimBatchStats sc, sg, sh;
+            uint32_t bad_both = 0U, good_both = 0U;
+            uint64_t units_both = 0ULL;
             for (uint32_t r = 0U; r < reps; r++) {
                 memset(cpu, 0xAA, n * sizeof(*cpu));
                 memset(gpu, 0x55, n * sizeof(*gpu));
@@ -211,6 +219,13 @@ int main(int argc, char **argv) {
                 (void)trjitt_sim_quote_batch(eng, tx, p, n, TRJITT_SIM_GEAR_3_GPU, gpu, &sg);
                 tc[r] = t1 - t0;
                 tg[r] = now_ms() - t1;
+                if (getenv("CPU_ONLY")) continue;
+                memset(both, 0x33, n * sizeof(*both));
+                t0 = now_ms();
+                (void)trjitt_sim_quote_batch(eng, tx, p, n, TRJITT_SIM_GEAR_HYBRID, both, &sh);
+                th[r] = now_ms() - t0;
+                bad_both += compare(base, cpu, both, n, &good_both, &units_both);
+                bad_both += sc.total_units_consumed != sh.total_units_consumed;
             }
             qsort(tc, reps, sizeof(double), by_value);
             qsort(tg, reps, sizeof(double), by_value);
@@ -220,8 +235,14 @@ int main(int argc, char **argv) {
             if (sc.total_units_consumed != sg.total_units_consumed) bad++;
             wrong += bad;
             const double c = tc[reps / 2U], g = tg[reps / 2U];
-            printf("gear3,%s,%s,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",%.3f,%.3f,%.1f,%.1f\n", base, sweep ? "sweep" : "same", n,
+            printf("gear3,%s,%s,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",%.3f,%.3f,%.1f,%.1f\n", base, k_batch[sweep], n,
                    sg.gpu_quotes, good, bad, units / n, c, g, n / c, n / g);
+            if (getenv("CPU_ONLY")) continue;
+            qsort(th, reps, sizeof(double), by_value);
+            wrong += bad_both;
+            const double h = th[reps / 2U];
+            printf("hybrid,%s,%s,%u,%" PRIu64 ",%u,%u,%" PRIu64 ",%.3f,%.3f,%.1f,%.1f\n", base, k_batch[sweep], n,
+                   sh.gpu_quotes, good_both / reps, bad_both, units_both / reps / n, c, h, n / c, n / h);
         }
         if (!getenv("CPU_ONLY")) wrong += poor_payer(eng, &fix, base, ix, p, n, cpu, gpu);
     }

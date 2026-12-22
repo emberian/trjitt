@@ -60,6 +60,7 @@ measures on one machine next to stock LiteSVM, and where it falls short.
     only after it has measured cheaper than Gear 2 on that engine, which does not happen today.
   - *Gear 3*: a Vulkan GPU, through [libtrjitt_gpu_quote](gpu-quote-library.md). See
     [below](#gear-3-the-gpu).
+  - *Hybrid* (`TRJITT_SIM_GEAR_HYBRID`): Gears 2 and 3 on one batch at once.
 
 ### Gear 3: the GPU
 
@@ -84,6 +85,26 @@ GPU from 2,048 quotes, and stops for a call when more than a quarter of its quot
 
 `trjitt_sim_engine_compile_gpu` builds pipelines for what sample quotes execute. It blocks for as
 long as the driver compiles; until it is called the GPU interprets, with the same results.
+
+### Both at once
+
+With `TRJITT_SIM_GEAR_HYBRID` the calling thread feeds the GPU from the front of a batch while the
+other workers run Gear 2 from its back, until they meet. The GPU's slices follow the cost per quote
+each side showed before, in whole device batches while there are that many. What the GPU declines
+goes to the worker pool afterwards. Without a GPU, or with one worker, it is Gear 2.
+`TRJITT_SIM_GEAR_AUTO` does not choose it, since it takes every core.
+
+It adds little to a fast GPU. 65,536 quotes, 16 threads, thousands of quotes per second; the CPU
+was shared with other work (load average 120 on 24 threads), so an idle one would add more:
+
+| Transaction | Gear 2 | Gear 3 | Hybrid |
+|---|---:|---:|---:|
+| Raydium CLMM swap, distinct amounts | 203 | 1,301 | 1,320 |
+| Meteora DAMM v2 swap, distinct amounts | 100 | 922 | 952 |
+| Meteora DLMM swap, distinct amounts, no minimum output | 93 | 323 | 364 |
+
+Every quote of every batch equalled Gear 2's, and ThreadSanitizer reports nothing on a batch the
+GPU and seven helpers shared.
 
 ## What was checked
 
@@ -365,8 +386,8 @@ Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
   not hold it.
 - **System instructions 5, 6, 7 and 12** (withdraw from, initialize, authorize and upgrade a nonce
   account) are rejected.
-- **A GPU batch is one transaction.** Different transactions in one batch are not mixed on the GPU,
-  and the CPU pool waits while the GPU runs.
+- **A GPU batch is one transaction.** Different transactions in one batch are not mixed on the GPU.
+  Under Gear 3 the CPU pool waits while the GPU runs; the hybrid gear uses both.
 - `lean_svm_jit_run_elf` (the drop-in entry point of `include/lean_svm_jit.h`, not used by this
   engine) hashes the whole ELF, compares it with the cached program's and takes a process-wide
   read lock on every call, by contract.

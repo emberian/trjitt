@@ -6195,7 +6195,8 @@ typedef enum SimPoolJobKind {
     SIM_JOB_TX_BATCH    = 1,
     SIM_JOB_QUOTE_GEAR1 = 2,
     SIM_JOB_QUOTE_GEAR2 = 3,
-    SIM_JOB_STOP        = 4
+    SIM_JOB_QUOTE_HYBRID = 4, /* Gear 2 from the back of a batch the GPU takes from the front */
+    SIM_JOB_STOP        = 5
 } SimPoolJobKind;
 
 /* What a helper needs to decide whether it takes part in a job, in one word: generation, thread
@@ -6237,7 +6238,8 @@ struct TrjittSimEngine {
     uint64_t                  job_word;         /* atomic: `SIM_JOB_WORD` of the latest job */
     uint32_t                  sleepers;         /* helpers parked on `cv_start` (under `mu`) */
     uint32_t                  started_helpers;
-    uint64_t                  item_ns_kind[5];  /* per-item cost of recent batches, by job kind */
+    uint64_t                  gpu_item_ns;      /* the same for a quote of a hybrid batch's GPU share */
+    uint64_t                  item_ns_kind[6];  /* per-item cost of recent batches, by job kind */
 
     size_t                    job_chunk;
     size_t                    job_count;
@@ -6258,6 +6260,7 @@ struct TrjittSimEngine {
 
     /* Written by every participating thread: kept off the read-mostly lines above. */
     size_t                    job_cursor     __attribute__((aligned(64)));
+    uint64_t                  job_span       __attribute__((aligned(64))); /* hybrid: unclaimed quotes [low half, high half) */
     uint32_t                  active_helpers __attribute__((aligned(64)));
     uint8_t                   tail_pad[60];
 };
@@ -6509,6 +6512,21 @@ again:
     }
 }
 
+/* Claim up to `want` quotes of a hybrid batch from its front or its back; 0 when none are left. */
+static size_t sim_span_take(TrjittSimEngine *eng, size_t want, int front, size_t *base) {
+    uint64_t span = __atomic_load_n(&eng->job_span, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint32_t lo = (uint32_t)span, hi = (uint32_t)(span >> 32);
+        if (lo >= hi || want == 0U) return 0U;
+        const uint32_t n = (want < hi - lo) ? (uint32_t)want : hi - lo;
+        const uint64_t next = front ? (((uint64_t)hi << 32) | (lo + n)) : (((uint64_t)(hi - n) << 32) | lo);
+        if (__atomic_compare_exchange_n(&eng->job_span, &span, next, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            *base = front ? lo : hi - n;
+            return n;
+        }
+    }
+}
+
 static void sim_worker_exec_job(TrjittSimEngine *eng, uint32_t tid, SimPoolJobKind kind) {
     eng->thr[tid].cu        = 0ULL;
     eng->thr[tid].cow_lines = 0ULL;
@@ -6548,6 +6566,11 @@ static void sim_worker_exec_job(TrjittSimEngine *eng, uint32_t tid, SimPoolJobKi
             for (size_t i = base; i < lim; i++) {
                 sim_run_gear2_cow_item(eng, tid, eng->job_index ? eng->job_index[i] : i);
             }
+        }
+    } else if (kind == SIM_JOB_QUOTE_HYBRID) {
+        size_t base = 0U, n;
+        while ((n = sim_span_take(eng, chunk, 0, &base)) != 0U) {
+            for (size_t i = base; i < base + n; i++) sim_run_gear2_cow_item(eng, tid, i);
         }
     }
     eng->thr[tid].busy_ns = sim_monotonic_ns() - t_busy0;
@@ -6787,6 +6810,29 @@ TRJITT_SIM_API int trjitt_sim_engine_compile_gpu(TrjittSimEngine *eng, const Trj
     return g->api.compile(g->q, reqs, n, NULL) == TRJITT_GPU_OK ? 0 : -1;
 }
 
+/* Hand the job to helpers 1 .. use_threads - 1 */
+static void sim_pool_start(TrjittSimEngine *eng, SimPoolJobKind kind, uint32_t use_threads) {
+    pthread_mutex_lock(&eng->mu);
+    __atomic_store_n(&eng->active_helpers, use_threads - 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&eng->job_word,
+                     SIM_JOB_WORD(SIM_JOB_GEN(eng->job_word) + 1ULL, use_threads, kind), __ATOMIC_RELEASE);
+    if (eng->sleepers > 0U) pthread_cond_broadcast(&eng->cv_start);
+    pthread_mutex_unlock(&eng->mu);
+}
+
+/* Wait for every helper of the job */
+static void sim_pool_join(TrjittSimEngine *eng) {
+    for (uint32_t spin = 0U; spin < SIM_POOL_SPIN_ITERS; spin++) {
+        if (__atomic_load_n(&eng->active_helpers, __ATOMIC_ACQUIRE) == 0U) return;
+        SIM_CPU_RELAX();
+    }
+    pthread_mutex_lock(&eng->mu);
+    while (__atomic_load_n(&eng->active_helpers, __ATOMIC_ACQUIRE) != 0U) {
+        pthread_cond_wait(&eng->cv_done, &eng->mu);
+    }
+    pthread_mutex_unlock(&eng->mu);
+}
+
 /* Run `eng->job_count` items of `kind`. A helper is only woken when its share of the batch is
  * worth more than the wake itself, judged from the per-item cost of earlier batches of this
  * kind; `max_threads` caps the fan-out. Returns the number of threads that took part. */
@@ -6811,26 +6857,9 @@ static uint32_t sim_dispatch_pool(TrjittSimEngine *eng, SimPoolJobKind kind, uin
     if (use_threads == 1U) {
         sim_worker_exec_job(eng, 0U, kind);
     } else {
-        pthread_mutex_lock(&eng->mu);
-        __atomic_store_n(&eng->active_helpers, use_threads - 1U, __ATOMIC_RELEASE);
-        __atomic_store_n(&eng->job_word,
-                         SIM_JOB_WORD(SIM_JOB_GEN(eng->job_word) + 1ULL, use_threads, kind), __ATOMIC_RELEASE);
-        if (eng->sleepers > 0U) pthread_cond_broadcast(&eng->cv_start);
-        pthread_mutex_unlock(&eng->mu);
-
+        sim_pool_start(eng, kind, use_threads);
         sim_worker_exec_job(eng, 0U, kind);
-
-        for (uint32_t spin = 0U; spin < SIM_POOL_SPIN_ITERS; spin++) {
-            if (__atomic_load_n(&eng->active_helpers, __ATOMIC_ACQUIRE) == 0U) break;
-            SIM_CPU_RELAX();
-        }
-        if (__atomic_load_n(&eng->active_helpers, __ATOMIC_ACQUIRE) != 0U) {
-            pthread_mutex_lock(&eng->mu);
-            while (__atomic_load_n(&eng->active_helpers, __ATOMIC_ACQUIRE) != 0U) {
-                pthread_cond_wait(&eng->cv_done, &eng->mu);
-            }
-            pthread_mutex_unlock(&eng->mu);
-        }
+        sim_pool_join(eng);
     }
 
     uint64_t busy = 0ULL;
@@ -6872,6 +6901,50 @@ TRJITT_SIM_API int trjitt_sim_batch_transactions(TrjittSimEngine *eng,
         }
     }
     return 0;
+}
+
+/* The calling thread feeds the GPU slices from the front of the batch while the helpers run Gear 2
+ * from its back, until the two meet. A slice is the GPU's share of what is left, by the cost per quote
+ * each side showed last time, in whole device batches while there are that many. Fills `left` with the
+ * quotes the GPU handed back and returns how many; `*on_gpu` counts the ones it answered. */
+static size_t sim_hybrid_quotes(TrjittSimEngine *eng, size_t count, size_t *left, uint64_t *on_gpu, uint64_t *units) {
+    SimGpu *g = eng->gpu;
+    const size_t lanes = g->opts.max_lanes ? g->opts.max_lanes : 16384U;
+    size_t n_left = 0U, base = 0U, n;
+    eng->job_chunk = 16U;
+    __atomic_store_n(&eng->job_span, (uint64_t)count << 32, __ATOMIC_RELAXED);
+    sim_pool_start(eng, SIM_JOB_QUOTE_HYBRID, eng->num_workers);
+    for (;;) {
+        const uint64_t span = __atomic_load_n(&eng->job_span, __ATOMIC_RELAXED);
+        const uint64_t rest = (span >> 32) > (uint32_t)span ? (span >> 32) - (uint32_t)span : 0ULL;
+        const uint64_t cpu_ns = eng->item_ns_kind[SIM_JOB_QUOTE_GEAR2] / (eng->num_workers - 1U);
+        uint64_t want = lanes;
+        if (eng->gpu_item_ns != 0ULL && cpu_ns != 0ULL) {
+            want = rest * cpu_ns / (cpu_ns + eng->gpu_item_ns);
+            if (want > lanes) want -= want % lanes;
+            if (want < lanes / 8U) break; /* not worth a round trip: finish on the CPU */
+        }
+        if ((n = sim_span_take(eng, (size_t)want, 1, &base)) == 0U) break;
+        const uint64_t t0 = sim_monotonic_ns();
+        const size_t back = sim_gpu_quotes(g, eng, eng->job_base_tx, &eng->job_parsed, eng->job_patches + base, n,
+                                           eng->job_quote_outs + base, units);
+        for (size_t k = 0U; k < back; k++) left[n_left++] = base + (back < n ? g->pending[k] : k);
+        *on_gpu += n - back;
+        if (back > n / 4U) break; /* the GPU is no help with this one */
+        const uint64_t ns = (sim_monotonic_ns() - t0) / n + 1ULL;
+        eng->gpu_item_ns = eng->gpu_item_ns ? (eng->gpu_item_ns + ns) / 2ULL : ns;
+    }
+    sim_worker_exec_job(eng, 0U, SIM_JOB_QUOTE_HYBRID);
+    sim_pool_join(eng);
+
+    const uint64_t on_cpu = (uint64_t)count - *on_gpu - n_left;
+    uint64_t busy = 0ULL;
+    for (uint32_t i = 0U; i < eng->num_workers; i++) busy += eng->thr[i].busy_ns;
+    if (on_cpu >= 64ULL) {
+        const uint64_t seen = busy / on_cpu + 1ULL, was = eng->item_ns_kind[SIM_JOB_QUOTE_GEAR2];
+        eng->item_ns_kind[SIM_JOB_QUOTE_GEAR2] = was ? (was * 3ULL + seen) / 4ULL : seen;
+    }
+    return n_left;
 }
 
 /* Gear 1 takes one sBPF instruction followed by ComputeBudget instructions only. */
@@ -6935,6 +7008,48 @@ TRJITT_SIM_API int trjitt_sim_quote_batch(TrjittSimEngine *eng,
     size_t   to_run    = count;
     uint64_t gpu_units = 0ULL;
     eng->job_index = NULL;
+    if (gear == TRJITT_SIM_GEAR_HYBRID) {
+        size_t *left = NULL;
+        if (eng->job_parse_err.kind == TRJITT_SIM_OK && eng->gpu && eng->gpu->q && eng->num_workers > 1U &&
+            count <= UINT32_MAX) {
+            left = (size_t *)malloc(count * sizeof(*left));
+        }
+        gear = TRJITT_SIM_GEAR_2_MULTICORE_COW;
+        if (left) {
+            uint64_t on_gpu = 0ULL, units = 0ULL, cow = 0ULL;
+            eng->job_count      = count;
+            eng->job_base_tx    = base_tx;
+            eng->job_patches    = patches;
+            eng->job_quote_outs = out_quotes;
+            const size_t n_left = sim_hybrid_quotes(eng, count, left, &on_gpu, &units);
+            for (uint32_t i = 0U; i < eng->num_workers; i++) {
+                units += eng->thr[i].cu;
+                cow   += eng->thr[i].cow_lines;
+            }
+            uint32_t used = eng->num_workers;
+            if (n_left != 0U) {
+                eng->job_count = n_left;
+                eng->job_index = left;
+                const uint32_t t = sim_dispatch_pool(eng, SIM_JOB_QUOTE_GEAR2, eng->num_workers, 1U);
+                for (uint32_t i = 0U; i < t; i++) {
+                    units += eng->thr[i].cu;
+                    cow   += eng->thr[i].cow_lines;
+                }
+                eng->job_index = NULL;
+            }
+            free(left);
+            if (out_stats) {
+                out_stats->selected_gear           = on_gpu ? TRJITT_SIM_GEAR_HYBRID : gear;
+                out_stats->worker_threads_used     = used;
+                out_stats->simd_vector_width       = 1U;
+                out_stats->elapsed_ns              = sim_monotonic_ns() - t0;
+                out_stats->gpu_quotes              = on_gpu;
+                out_stats->total_units_consumed    = units;
+                out_stats->total_cow_lines_dirtied = cow;
+            }
+            return 0;
+        }
+    }
     if (gear == TRJITT_SIM_GEAR_3_GPU) {
         /* What the GPU leaves, up to the whole batch, is Gear 2's. */
         if (eng->job_parse_err.kind == TRJITT_SIM_OK) {

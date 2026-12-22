@@ -127,7 +127,7 @@ static SimGpu *sim_gpu_new(const TrjittSimGpuOptions *o) {
     g->opts.stack_bytes    = o->stack_bytes;
     g->opts.heap_bytes     = o->heap_bytes;
     g->opts.cow_lines      = o->cow_lines;
-    g->opts.lane_bytes     = o->lane_bytes;
+    g->opts.lane_bytes     = o->lane_bytes ? o->lane_bytes : 7ULL << 30;
     g->min_auto            = o->min_auto_quotes ? o->min_auto_quotes : 2048U;
 
     const char *path = o->library ? o->library : getenv("TRJITT_GPU_QUOTE_LIB");

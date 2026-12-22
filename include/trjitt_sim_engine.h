@@ -64,6 +64,7 @@ extern "C" {
 #define TRJITT_SIM_GEAR_2_MULTICORE_COW 2U /* Multi-core Zero-Clone 64B-CoW native `trjitt` */
 #define TRJITT_SIM_GEAR_3_GPU           3U /* Vulkan real-ELF GPU quote engine (CPU fallback) */
 #define TRJITT_SIM_GEAR_1_LOCKSTEP      4U /* Gear 1 on the lockstep interpreter, never the native image */
+#define TRJITT_SIM_GEAR_HYBRID          5U /* Gears 2 and 3 on one batch at once; Gear 2 without a GPU */
 
 /* Canonical Solana RPC `TransactionError` / `InstructionError` classifications */
 typedef enum TrjittSimErrKind {
@@ -367,7 +368,7 @@ typedef struct TrjittSimGpuOptions {
     uint32_t    stack_bytes;    /* per call level [65536] */
     uint32_t    heap_bytes;     /* per call level [32768] */
     uint32_t    cow_lines;      /* 64-byte lines a quote may write in accounts above 16 KiB [32] */
-    uint64_t    lane_bytes;     /* cap on GPU memory for running quotes [3.5 GiB] */
+    uint64_t    lane_bytes;     /* cap on GPU memory for running quotes; halved until it fits the card [7 GiB] */
     uint32_t    min_auto_quotes;/* smallest batch `TRJITT_SIM_GEAR_AUTO` sends to the GPU [2048] */
 } TrjittSimGpuOptions;
 

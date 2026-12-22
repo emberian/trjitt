@@ -298,6 +298,16 @@ import Trjitt.Backend.X64BlockEntry
 import Trjitt.Backend.X64StubBind
 import Trjitt.Backend.X64ExitLabels
 import Trjitt.Backend.X64FrameSafe
+import Trjitt.Backend.X64PcTableLabel
+import Trjitt.Backend.X64IdBig
+import Trjitt.Backend.X64IdPay
+import Trjitt.Backend.X64IdSlice
+import Trjitt.Backend.X64IdBlock
+import Trjitt.Backend.X64IdCore
+import Trjitt.Backend.X64IdFront
+import Trjitt.Backend.X64IdFlat
+import Trjitt.Backend.X64IdCount
+import Trjitt.Backend.X64BlockWitness
 import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd

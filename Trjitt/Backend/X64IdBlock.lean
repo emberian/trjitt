@@ -1,0 +1,221 @@
+import Trjitt.Backend.X64IdSlice
+
+/-!
+# Blocks and cold phases pay for their ids
+
+A block allocates at most one id it does not pay for, the private body label it hands to the next block.
+The deopt slices, the out-of-compute descriptors and the shared stubs pay for all of theirs.
+-/
+
+namespace Trjitt.Backend.X64DriverTotal
+
+open Trjitt.Sbpf Trjitt.Ir
+open Trjitt.Tactics.FrameSpec
+open Trjitt.Emit.X64Encoder
+open Trjitt.Backend Trjitt.Backend.X64IsaLemmas Trjitt.Backend.X64CodeBuf
+open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit Trjitt.Backend.X64ColdStepper
+open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64LayoutProofs
+open Trjitt.Backend.X64DriverWalk
+
+set_option synthInstance.maxSize 4000000
+set_option synthInstance.maxHeartbeats 2000000
+set_option maxHeartbeats 2000000
+set_option maxRecDepth 8192
+set_option linter.unusedSimpArgs false
+
+/-! ## Loops -/
+
+instance owes_debit {k : Nat} {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Owes 5 s st] :
+    Owes k s (debit st cost ooc) := by unfold debit; infer_instance
+
+theorem owes_loopGuards (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32) :
+    Owes 0 st (loopGuards st blk kind ooc) := by
+  unfold loopGuards
+  cases kind with
+  | plain => exact owes_refl 0 st
+  | guarded1 a => dsimp only; infer_instance
+  | guarded2 a b => dsimp only; infer_instance
+
+instance owes_guards {k : Nat} {s : EmitState} (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32)
+    [h : Owes k s st] : Owes k s (loopGuards st blk kind ooc) := h.after (owes_loopGuards ..)
+
+instance owes_iteration {k : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) [Owes k s st] :
+    Owes k s (emitIteration ir plan st blk tail redirect) := by
+  unfold emitIteration; dsimp only; infer_instance
+
+theorem owes_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (kind : SliceKind)
+    (loop : LoopSuperblock.Plan) (ooc : UInt32) (child : Option (MachBlock × UInt32)) :
+    Owes 0 st (emitLoop ir plan st blk kind loop ooc child) := by
+  unfold emitLoop
+  simp only [LoopSuperblock.copies, List.foldl]
+  rcases child with _ | ⟨c, cold⟩ <;> dsimp only <;> split <;> infer_instance
+
+/-! ## Blocks -/
+
+theorem owes_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
+    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
+    Owes 0 st (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm) := by
+  have fold : ∀ t, Owes 0 st t → Owes 0 st (blk.slices.foldl (fun acc sl =>
+      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route xmm
+      else emitX64Slice ir plan acc blk sl (xmm := xmm)) t) := by
+    intro t ht
+    rw [← Array.foldl_toList]
+    exact ht.after (owes_foldl _ (fun u sl => by
+      split
+      · exact owes_slice ..
+      · exact owes_slice ..) _ _)
+  unfold emitOrdinaryBlock
+  cases ooc? with
+  | none =>
+    dsimp only
+    split
+    · infer_instance
+    · exact fold _ (by infer_instance)
+  | some ooc =>
+    dsimp only
+    split
+    · infer_instance
+    · exact fold _ (by infer_instance)
+
+theorem owes_open (st : EmitState) (inc : UInt16) (pc : UInt32) : Owes 0 st (blockOpen st inc pc) := by
+  unfold blockOpen blockHead
+  dsimp only
+  split <;> infer_instance
+
+theorem owes_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
+    (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock) :
+    Owes 0 st (emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock) := by
+  rw [emitX64Block_split]
+  refine (owes_open st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc).after ?_
+  generalize blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc = t
+  have ord := owes_ordinary ir plan t blk ooc? kind body route xmm
+  unfold blockRest
+  dsimp only
+  generalize hX : (if (body.isSome || route.isSome) = true then _ else _ : EmitState) = X
+  haveI : Owes 0 t X := by
+    rw [← hX]
+    split
+    · exact ord
+    · cases ooc? with
+      | none => exact ord
+      | some ooc =>
+        dsimp only
+        split
+        · exact owes_loop_block ..
+        · exact ord
+  infer_instance
+
+/-- The hot loop: one id for each block at most. -/
+theorem owes_hot (ir : PackedIrProg) (inp : X64Stream.Input) : ∀ i, Owes i (hotStart ir inp) (hot ir inp i).1
+  | 0 => owes_refl 0 _
+  | i + 1 => by
+    refine (owes_hot ir inp i).trans (k := 1) ?_
+    have h1 : Owes 1 (hot ir inp i).1 (blockIn ir inp i (hot ir inp i).1) := by
+      unfold blockIn
+      split
+      · exact owes_alloc (k := 0) _
+      · exact owes_refl 1 _
+    exact h1.after (owes_block (i := i) ..)
+
+/-! ## Cold phases -/
+
+theorem owes_deoptNext (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (st : EmitState) :
+    Owes 0 st (deoptNext ir inp t st) := by
+  unfold deoptNext
+  have replay : ∀ {u : EmitState} (h : X64Xmm.Hint), Owes 0 st u → Owes 0 st (repairReplay u h) :=
+    fun h hu => hu.after (owes_repairReplay _ h)
+  cases h2 : t.external <;> cases h1 : t.loopOoc <;>
+    simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte, Id.run_pure, Id.run_bind] <;>
+    (repeat' split) <;> (simp only [Id.run_pure]) <;>
+    (refine Owes.after (replay _ ?_) (owes_code (h := owes_refl 0 _) _ _)
+     infer_instance)
+
+theorem owes_deopt (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (deoptPhase ir inp st) := by
+  unfold deoptPhase
+  rw [← Array.foldl_toList]
+  exact owes_foldl _ (fun u t => owes_deoptNext ir inp t u) _ _
+
+theorem owes_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
+    ∀ (fuel pc : Nat) (st : EmitState), Owes 0 s st → Owes 0 s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
+  | 0, pc, st, h => by rw [emitX64ColdOocDesc.go]; exact h
+  | fuel + 1, pc, st, h => by
+    haveI := h
+    haveI ih : ∀ (pc' : Nat) (st' : EmitState) [Owes 0 s st'],
+        Owes 0 s (emitX64ColdOocDesc.go ir plan ePc targets pc' fuel st') :=
+      fun pc' st' h' => owes_coldGo ir plan ePc targets fuel pc' st' h'
+    haveI : ∀ k, Owes k s st := fun k => ⟨by have := h.le; omega⟩
+    rw [emitX64ColdOocDesc.go]
+    dsimp only
+    by_cases h1 : pc ≥ ePc
+    · simp only [h1, ↓reduceIte]; exact h
+    simp only [h1, ↓reduceIte]
+    by_cases h2 : (ir.getSlot pc == IrOpView.empty) = true
+    · simp only [h2, ↓reduceIte]; infer_instance
+    simp only [h2, Bool.false_eq_true, ↓reduceIte]
+    by_cases h3 : opCuMax (ir.getSlot pc) ≤ 1
+    · simp only [h3, ↓reduceIte]; infer_instance
+    simp only [h3, ↓reduceIte]
+    generalize ir.getSlot pc = op
+    simp only [Id.run_bind, Id.run_pure]
+    cases op <;> (try dsimp only) <;> first
+      | infer_instance
+      | (repeat' split) <;> first
+          | infer_instance
+          | (generalize hX : (Id.run _ : EmitState) = X
+             have hG : ∀ k, Owes k s X := by
+               intro k
+               rw [← hX]
+               refine owes_loop _ _ _ inferInstance fun k t => ⟨?_⟩
+               simp only [Id.run_pure, stepVal]
+               split <;> infer_instance
+             infer_instance)
+
+theorem owes_desc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (desc : ColdOocBlockDesc) (tgt : UInt32) :
+    Owes 0 st (emitX64ColdOocDesc ir plan st desc tgt) := by
+  unfold emitX64ColdOocDesc
+  dsimp only
+  split
+  · infer_instance
+  · split
+    · infer_instance
+    · haveI := owes_coldGo (s := st) ir plan desc.endPc.toNat st.targets (desc.endPc.toNat - desc.startPc.toNat + 1)
+        desc.startPc.toNat _ (inferInstance : Owes 0 st (((st.markTargetHere tgt).appendColdRun ir desc.startPc.toNat
+          desc.endPc.toNat desc.blockMaxCu.toNat).1.withCb fun b =>
+            emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 desc.blockMaxCu)))
+      exact owes_code _ _
+
+theorem owes_ooc (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : ∀ i, Owes 0 st (oocState ir inp st i)
+  | 0 => owes_refl 0 _
+  | i + 1 => (owes_ooc ir inp st i).after (owes_desc ..)
+
+theorem owes_mid (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (midPhase ir inp st).1 := by
+  unfold midPhase
+  split
+  · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+    exact (owes_refl 0 _).quiet (n := 0) (Nat.le_refl _) rfl rfl rfl
+  · exact owes_refl 0 _
+
+theorem owes_sharedNext (ir : PackedIrProg) (inp : X64Stream.Input) (key : SharedStub) (tid : UInt32) (st : EmitState) :
+    Owes 0 st (sharedNext ir inp key tid st) := by
+  unfold sharedNext
+  cases key <;> dsimp only
+  · exact (inferInstance : Owes 0 st (st.markTargetHere tid)).after (owes_singleton ..)
+  · exact (inferInstance : Owes 0 st (st.markTargetHere tid)).after (owes_emitProbe ..)
+  · infer_instance
+  · infer_instance
+
+theorem owes_shared (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (sharedPhase ir inp st) := by
+  unfold sharedPhase
+  dsimp only
+  haveI := owes_foldl (fun s (kt : SharedStub × UInt32) => sharedNext ir inp kt.1 kt.2 s)
+    (fun t kt => owes_sharedNext ir inp kt.1 kt.2 t) st.sharedStubs.toList st
+  exact owes_code _ _
+
+#trjitt_verify_axioms owes_hot
+#trjitt_verify_axioms owes_deopt
+#trjitt_verify_axioms owes_ooc
+#trjitt_verify_axioms owes_shared
+
+end Trjitt.Backend.X64DriverTotal

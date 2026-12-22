@@ -170,6 +170,7 @@ import Trjitt.Ir.LowerPair
 import Trjitt.Ir.LowerIr
 import Trjitt.Ir.LowerWf
 import Trjitt.Backend.LowerSim
+import Trjitt.Backend.MachPlanFlat
 import Trjitt.Backend.CfgTraceSim
 import Trjitt.Backend.LoopSuperblockInstance
 import Trjitt.Backend.LoopSuperblockProofs
@@ -437,6 +438,7 @@ import Trjitt.Backend.X64LiftedRun
 import Trjitt.Backend.X64LoopSuperblockWitness
 import Trjitt.Backend.X64AdequacyBundle
 import Trjitt.Backend.X64EmptyEntry
+import Trjitt.Backend.X64MacroTotal
 import Trjitt.Backend.X64ContractGaps
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun

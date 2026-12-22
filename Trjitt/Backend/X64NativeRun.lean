@@ -33,6 +33,7 @@ open Trjitt.Backend.X64ColdRepair (cleared)
 open Trjitt.Backend.MachPlanSliceProofs
 open Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64OpSimLatch Trjitt.Backend.X64OpSimMacro Trjitt.Backend.X64OpSimFused
 open Trjitt.Backend.X64OpSim (SpanStep)
+open Trjitt.Backend.X64SymRun Trjitt.Backend.X64RunKit
 
 /-! ## The slots the copy is simulated for -/
 
@@ -40,11 +41,15 @@ open Trjitt.Backend.X64OpSim (SpanStep)
 inductive NativeSlot : IrOpView → Prop
   | op {op : IrOpView} (h : CopyOp op) : NativeSlot op
   | exit : NativeSlot .exit
-  | test (w32 isImm : Bool) (op : AluOp) (cond : JmpCond) (d : Fin 10) (src : Sbpf.Reg) (off : Int16) (a c : Int32)
-      (hok : fusedOpOk w32 isImm op = true) (hs : isImm = false → src.toNat < 11) (hw : fusedWritesDst op = false) :
+  | nop (c : UInt8) (h : opCuMax (.nop c) = 1) : NativeSlot (.nop c)
+  | bump (delta : Int32) : NativeSlot (.frameBump delta)
+  /-- The same as the program wrote it. -/
+  | addFrame (delta : Int32) : NativeSlot (.alu64Imm .add 10 delta)
+  | window (ws : UInt8) (wr : Bool) (base : Sbpf.Reg) (mo : Int32) (span : UInt32) (hws : ws = 0 ∨ ws = 1) : NativeSlot (.checkedWindow ws wr base mo span)
+  | fused (w32 isImm : Bool) (op : AluOp) (cond : JmpCond) (d : Fin 10) (src : Sbpf.Reg) (off : Int16) (a c : Int32)
+      (hok : fusedOpOk w32 isImm op = true) (hs : isImm = false → src.toNat < 11) :
       NativeSlot (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src off a c)
-  | fixed {op : IrOpView} (h : MacroSlot op) (h1 : 1 < opCuMax op) (h2 : opCuMax op ≤ op.slotSpan) : NativeSlot op
-  | fork {op : IrOpView} (h : ForkSlot op) (h1 : 1 < opCuMax op) (h2 : opCuMax op ≤ op.slotSpan) (h4 : op.slotSpan ≠ 4) : NativeSlot op
+  | regs {op : IrOpView} (h : RegMacro.Ok op) (hs : opCuMax op ≤ op.slotSpan) : NativeSlot op
 
 theorem copyOp_unit {op : IrOpView} (h : CopyOp op) : opCuMax op = 1 ∧ op ≠ .empty ∧ op.slotStride = op.slotSpan := by
   cases h with
@@ -71,16 +76,11 @@ theorem copyOp_local {op : IrOpView} (h : CopyOp op) : Local op := by
 theorem NativeSlot.stride {op : IrOpView} (h : NativeSlot op) : op.slotStride = op.slotSpan := by
   cases h with
   | op h => exact (copyOp_unit h).2.2
-  | fixed h => cases h <;> rfl
-  | fork h => cases h <;> rfl
+  | regs h => exact h.meta.1
   | _ => rfl
 
-theorem fork_shape {op : IrOpView} (h : ForkSlot op) : ∃ (k : MacroKind) (sp ct ca r0 r1 r2 r3 : UInt8) (a0 a1 : UInt32),
-    op = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1 ∧ ForkKind k := by
-  cases h <;> exact ⟨_, _, _, _, _, _, _, _, _, _, rfl, trivial⟩
-
-theorem grew_forkCmp (r1 r2 : UInt8) (a0 a1 : UInt32) (k : MacroKind) (b : CodeBuf) : Grew b (forkCmp r1 r2 a0 a1 k b) := by
-  unfold forkCmp
+theorem grew_forkCmp (r0 r1 r2 : UInt8) (a0 a1 : UInt32) (k : MacroKind) (b : CodeBuf) : Grew b (forkCmp r0 r1 r2 a0 a1 k b) := by
+  unfold forkCmp macroCmp
   split <;> (try split) <;> infer_instance
 
 /-! ## The guest at a macro -/
@@ -100,70 +100,41 @@ theorem cond_short {cost i : Nat} {f : Nat → Nat} {next : PackedIrState} (h1 :
   · exact .now hg
   · exact .span _ _ hg
 
-/-- **A conditional macro.** `tkn` is the verdict its copy branches on; the guest pays by it. -/
-theorem fork_guest {op : IrOpView} (h : ForkSlot op) (hop : ir.getSlot st.vm.pc = op) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
-    (hcold : st.coldMidBlock = false) (h4 : op.slotSpan ≠ 4) (prof : ZellicX86.Profile) :
-    ∃ (k : MacroKind) (sp ct ca r0 r1 r2 r3 : UInt8) (a0 a1 : UInt32) (tkn : Bool) (rho : Sbpf.Reg) (f : Nat → Nat) (next : PackedIrState),
-      op = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1 ∧ ForkKind k ∧ rho.toNat < 11 ∧
-      (∀ b, CondBuf prof st.vm b (forkCmp r1 r2 a0 a1 k b) rho (forkCc a0 k) tkn) ∧
-      stepPackedIr ir sys st = stepMacroCond { st with coldMidBlock := false } (if tkn then decodeMacroCu ct else decodeMacroCu ca) f next ∧
-      (∀ i, f i = st.vm.pc + i) ∧
-      ∀ (a : X64Arch) (base : Addr) (b cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (tk : EmitTasks) (p : MachPlan)
-        (ms : X64Arch.MachineState), ((if tkn then decodeMacroCu ct else decodeMacroCu ca : Nat) : Int) ≤ st.vm.cu.toInt →
-        X64Boundary ms.1 st (opCuMax op) → CodeBufFixupsWf b → X64RelaxFixupsWf cb →
-        X64Ext (emitX64Op ir p ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) 0 0 false false true none).cb cb →
-        X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1 →
-        SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms (if tkn then decodeMacroCu ct else decodeMacroCu ca) 0
-          (st.vm.pc + op.slotSpan) (x64RemapOff cb offs (emitX64Op ir p ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) 0 0 false false true none).cb.bytes.size) := by
-  have step := Arm64SliceSim.stepPackedIr_hot (sys := sys) hcu hpc hcold hop
-  have lt : ∀ d : Fin 10, (d.val.toUInt8 : UInt8).toNat < 11 := by decide
-  have ok : ∀ d : Fin 10, RegOk d.val.toUInt8 := fun d => .inl (fin10_lt10 d)
-  have rhoLt : ∀ {l r : Sbpf.Reg}, l.toNat < 11 → r.toNat < 11 → (cmpRho l r).toNat < 11 := fun h1 h2 => by unfold cmpRho; split <;> assumption
-  have pcs : ∀ (sp : UInt8) (x : Bool), (if sp == 0 then 1 else sp.toNat) ≠ 4 → ∀ i, (if ((if sp == 0 then 1 else sp.toNat) == 4 && x) = true then st.vm.pc + 3 else st.vm.pc + i) = st.vm.pc + i :=
-    fun sp x h i => by rw [beq_eq_false_iff_ne.mpr h]; rfl
-  cases h with
-  | csel sp ct ca d l t f a0 a1 hr =>
-    refine ⟨.csel64, sp, ct, ca, _, _, _, _, a0, a1, cselTaken st.vm l.val.toUInt8 a0 a1, if ((a0 >>> 8) &&& 1) == 1 then l.val.toUInt8 else cmpRho l.val.toUInt8 (a0 >>> 16).toUInt8,
-      _, _, rfl, trivial, ?_, fun b => ?_, step.trans rfl, pcs sp _ h4, fun a base b cb offs tid tk p ms hf hrel hw wf ext hat => ?_⟩
-    · split
-      · exact lt l
-      · rename_i h; exact rhoLt (lt l) (by have := hr.resolve_left (by simpa using h); omega)
-    · unfold forkCmp forkCc
-      dsimp only
-      rw [cselTaken_eq]
-      by_cases h : (((a0 >>> 8) &&& 1) == 1) = true
-      · simp only [h, ↓reduceIte]; exact condBuf_cmp64Imm prof st.vm b _ _ _
-      · simp only [h, Bool.false_eq_true, ↓reduceIte]; exact condBuf_cmp64Reg prof st.vm b _ (ok l) (.inl (hr.resolve_left (by simpa using h)))
-    · exact SpanStep.weaken (fun _ _ _ _ h => h.1) (sim_emitX64Op_csel64 a base (n := 0) hcu hpc hcold hop hr hf (by rw [Nat.zero_add]; exact hrel) hw wf ext hat)
-  | cset sp ct ca d l r r3 a0 a1 =>
-    refine ⟨.boolCset64, sp, ct, ca, _, _, _, _, a0, a1, csetTaken st.vm l.val.toUInt8 r.val.toUInt8 a0 a1, if ((a0 >>> 8) &&& 1) == 1 then l.val.toUInt8 else cmpRho l.val.toUInt8 r.val.toUInt8,
-      _, _, rfl, trivial, ?_, fun b => ?_, step.trans rfl, pcs sp _ h4, fun a base b cb offs tid tk p ms hf hrel hw wf ext hat => ?_⟩
-    · split
-      · exact lt l
-      · exact rhoLt (lt l) (lt r)
-    · unfold forkCmp forkCc
-      dsimp only
-      rw [csetTaken_eq]
-      by_cases h : (((a0 >>> 8) &&& 1) == 1) = true
-      · simp only [h, ↓reduceIte]; exact condBuf_cmp64Imm prof st.vm b _ _ _
-      · simp only [h, Bool.false_eq_true, ↓reduceIte]; exact condBuf_cmp64Reg prof st.vm b _ (ok l) (ok r)
-    · exact SpanStep.weaken (fun _ _ _ _ h => h.1) (sim_emitX64Op_boolCset64 a base (n := 0) hcu hpc hcold hop hf (by rw [Nat.zero_add]; exact hrel) hw wf ext hat)
-  | min sp ct ca d l r r3 a0 a1 =>
-    have h0 := step.trans (rfl : _ = stepMacroCond { st with coldMidBlock := false }
-      (if st.vm.getReg l.val.toUInt8 < st.vm.getReg r.val.toUInt8 then decodeMacroCu ct else decodeMacroCu ca) _ _)
-    rw [← ite_decide] at h0
-    refine ⟨.uMin64, sp, ct, ca, _, _, _, _, a0, a1, decide (st.vm.getReg l.val.toUInt8 < st.vm.getReg r.val.toUInt8), cmpRho l.val.toUInt8 r.val.toUInt8,
-      _, _, rfl, trivial, rhoLt (lt l) (lt r), fun b => condBuf_cmp64Reg prof st.vm b .lt (ok l) (ok r), h0, pcs sp _ h4,
-      fun a base b cb offs tid tk p ms hf hrel hw wf ext hat => ?_⟩
-    exact SpanStep.weaken (fun _ _ _ _ h => h.1) (sim_emitX64Op_uMin64 a base (n := 0) hcu hpc hcold hop hf (by rw [Nat.zero_add]; exact hrel) hw wf ext hat)
-  | max sp ct ca d l r r3 a0 a1 =>
-    have h0 := step.trans (rfl : _ = stepMacroCond { st with coldMidBlock := false }
-      (if st.vm.getReg l.val.toUInt8 > st.vm.getReg r.val.toUInt8 then decodeMacroCu ct else decodeMacroCu ca) _ _)
-    rw [← ite_decide] at h0
-    refine ⟨.uMax64, sp, ct, ca, _, _, _, _, a0, a1, decide (st.vm.getReg l.val.toUInt8 > st.vm.getReg r.val.toUInt8), cmpRho l.val.toUInt8 r.val.toUInt8,
-      _, _, rfl, trivial, rhoLt (lt l) (lt r), fun b => condBuf_cmp64Reg prof st.vm b .gt (ok l) (ok r), h0, pcs sp _ h4,
-      fun a base b cb offs tid tk p ms hf hrel hw wf ext hat => ?_⟩
-    exact SpanStep.weaken (fun _ _ _ _ h => h.1) (sim_emitX64Op_uMax64 a base (n := 0) hcu hpc hcold hop hf (by rw [Nat.zero_add]; exact hrel) hw wf ext hat)
+/-- **The comparison of the copy** decides the outcome the price follows. -/
+theorem fork_decides (prof : ZellicX86.Profile) (vm : VmState) {k : MacroKind} {ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32} (hk : ForkKind k)
+    (h : macroOperandOk k ct ca r0 r1 r2 r3 a0 = true) (b : CodeBuf) :
+    Decides prof vm b (forkCmp r0 r1 r2 a0 a1 k b) (forkCc a0 k) (RegMacro.verdict vm k r0 r1 r2 a0 a1) := fun G0 H => by
+  have reg : ∀ {c : JmpCond} {l r : Sbpf.Reg}, l.toNat < 11 → r.toNat < 11 → ∃ G, Sym prof (vm.getReg 10) G0 b (emitX64Cmp64Reg b c l r) G
+      (Verdict (jmpCondToX64 c) (evalJcc64 c (vm.getReg l) (vm.getReg r))) ∧ ∀ q, q ≠ rax → q ≠ rcx → G.get q = G0.get q := fun {c l r} hl hr => by
+    obtain ⟨G, S, k⟩ := Sym.cond (prof := prof) (b := b) .start true_stable H (by unfold cmpRho; split <;> assumption) (condBuf_cmp64Reg prof vm b c (regOk hl) (regOk hr))
+    exact ⟨G, S, fun q hq _ => k q hq⟩
+  have imm : ∀ {l r : Sbpf.Reg}, l.toNat < 11 → ((a0 >>> 8) &&& 1) = 1 ∨ r.toNat < 11 → ∃ G, Sym prof (vm.getReg 10) G0 b (macroCmp b l r a0 a1) G
+      (Verdict (jmpCondToX64 (jmpCondOfU8 a0.toUInt8)) (csetTaken vm l r a0 a1)) ∧ ∀ q, q ≠ rax → q ≠ rcx → G.get q = G0.get q := fun hl hr => by
+    obtain ⟨G, S, k⟩ := macroCmp_run prof vm a0 a1 b H hl hr
+    exact ⟨G, S, fun q hq _ => k q hq⟩
+  cases k <;> first | exact hk.elim | skip
+  all_goals simp only [macroOperandOk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+  case csel64 =>
+    have := imm (r := (a0 >>> 16).toUInt8) (RegMacro.lt_of h.1.1.1.2) (h.2.imp id fun h => by rw [u32_and_ff_toUInt8] at h; exact RegMacro.lt_of h)
+    rwa [show csetTaken vm r1 (a0 >>> 16).toUInt8 a0 a1 = cselTaken vm r1 a0 a1 by rw [csetTaken_eq, cselTaken_eq]] at this
+  case boolCset64 => exact imm (RegMacro.lt_of h.1.2) (h.2.imp id RegMacro.lt_of)
+  case satSub64 => exact reg (c := .ge) (RegMacro.lt_of h.1.2) (RegMacro.lt_of h.2)
+  case uMin64 => exact reg (c := .lt) (RegMacro.lt_of h.1.2) (RegMacro.lt_of h.2)
+  case uMax64 => exact reg (c := .gt) (RegMacro.lt_of h.1.2) (RegMacro.lt_of h.2)
+  case u128Sub => exact reg (c := .ge) (by obtain ⟨d, rfl⟩ := RegMacro.fin_of h.1.1.1.1; exact fin_lt11 d) (RegMacro.lt_of h.1.2)
+  case u128Add =>
+    obtain ⟨d, rfl⟩ := RegMacro.fin_of h.1.1.1.1
+    obtain ⟨G1, S1, j1⟩ := start_load (prof := prof) b H (fin_lt11 d) hot_rax
+    obtain ⟨G2, S2, k1, k2, -⟩ := S1.src true_stable (r := r2) (fun h => by rw [j1, ite_eq_right (Ne.symm (hostReg_ne_rax _)), H.at h]) (RegMacro.lt_of h.1.2) hot_rcx
+    have S3 := S2.add (S := (resolveGuestSrc (emitLoadGuestReg b rax d.val.toUInt8) r2 rcx).2) hot_rax (by rw [k2 _ (by decide), j1, ite_eq_left rfl]) k1
+    have hne : rax ≠ (resolveGuestSrc (emitLoadGuestReg b rax d.val.toUInt8) r2 rcx).2 := by
+      unfold resolveGuestSrc
+      split
+      · rename_i h; rw [X64RunKit.hostRegOf_lt h]; exact Ne.symm (hostReg_ne_rax _)
+      · show rax ≠ rcx; decide
+    have S4 := S3.cmp (y := vm.getReg r2) (A := rax) (B := (resolveGuestSrc (emitLoadGuestReg b rax d.val.toUInt8) r2 rcx).2) (gprs_get_set_self _ _ _) (by rw [gprs_get_set_ne _ hne]; exact k1)
+    refine ⟨_, S4.mono fun f hf => hf .ge (by decide), fun q q1 q2 => ?_⟩
+    rw [gprs_get_set_ne _ (Ne.symm q1), k2 q q2, j1, ite_eq_right (Ne.symm q1)]
 
 end Guest
 
@@ -184,6 +155,12 @@ def Goes1 (H : HostCallContract ir.version arch.profile (oracleEnv a) sys) (plan
 theorem Goes1.after {e : EmitState} {pcN k : Nat} {mt : X64Arch.MachineState} (h : StepN arch.machine k m.1 mt)
     (h1 : Goes1 H plan fast vm0 vmE e pcN st (mt, m.2)) : Goes1 H plan fast vm0 vmE e pcN st m := by
   have h := X64Arch.stepN_oracle_of_machine arch H m.2 h
+  rcases h1 with ⟨c, st', k', mu, t1, t2, t3⟩ | h1
+  · exact .inl ⟨c, st', _, mu, t1, h.trans t2, t3⟩
+  · exact .inr (Moves.trans (m1 := (mt, m.2)) h h1)
+
+theorem Goes1.oracle {e : EmitState} {pcN k : Nat} {mt : X64Arch.MachineState} (h : StepN (arch.oracleMachine H) k m (mt, m.2))
+    (h1 : Goes1 H plan fast vm0 vmE e pcN st (mt, m.2)) : Goes1 H plan fast vm0 vmE e pcN st m := by
   rcases h1 with ⟨c, st', k', mu, t1, t2, t3⟩ | h1
   · exact .inl ⟨c, st', _, mu, t1, h.trans t2, t3⟩
   · exact .inr (Moves.trans (m1 := (mt, m.2)) h h1)
@@ -233,6 +210,6 @@ theorem goes_span (X : Setting arch a ir plan fast H) {e : EmitState} {n c pcN :
 
 end Sim
 
-#trjitt_verify_axioms fork_guest
+#trjitt_verify_axioms fork_decides
 
 end Trjitt.Backend.X64Native

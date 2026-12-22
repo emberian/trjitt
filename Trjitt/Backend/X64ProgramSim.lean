@@ -6,7 +6,7 @@ import Trjitt.Ir.OkHalt
 import Trjitt.Backend.X64ClearWindowsSim
 import Trjitt.Backend.X64LoopSuperblockSim
 import Trjitt.Backend.X64ColdPath
-import Trjitt.Backend.X64ForkSlots
+import Trjitt.Backend.X64RegMacro
 
 /-!
 # Whole programs on x86-64
@@ -37,8 +37,7 @@ namespace Trjitt.Backend.X64ProgramSim
 open Trjitt.Backend.X64ProgramMem (HostReads)
 
 open Trjitt.Backend.X64OpSimRegMacro
-open Trjitt.Backend.X64OpSimMacro (udiv64Clob sliceOp_macro sim_emitX64Op_constUdiv64 ForkSlot fork_emitX64Op)
-open Trjitt.Emit.ConstDiv (Udiv64Magic chooseUdiv64Magic)
+open Trjitt.Backend.X64OpSimMacro (sliceOp_macro)
 open Trjitt.Backend.X64ColdMacro (HaltsAt Alike Cacheless)
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -70,14 +69,8 @@ inductive SlotOk (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (pc : Nat) : IrOpVi
   | bump (delta : Int32) (hf : fast = false) : SlotOk fast F xmm pc (.frameBump delta)
   /-- The same as the program wrote it. -/
   | addFrame (delta : Int32) (hf : fast = false) : SlotOk fast F xmm pc (.alu64Imm .add 10 delta)
-  /-- A macro that writes one register for a fixed price. -/
-  | fusedOp {op : IrOpView} (h : MacroSlot op) : SlotOk fast F xmm pc op
-  /-- A quotient by a constant. -/
-  | udiv (sp ct ca : UInt8) (d : Fin 10) (r1 r2 r3 : UInt8) (a0 a1 : UInt32) (pl : Udiv64Magic) (h : (a0 &&& 1) = 0)
-      (hp : chooseUdiv64Magic (if ((a0 >>> 1) &&& 1) == 1 then a1.toUInt64 else sext32To64 (Int32.ofUInt32 a1)) = some pl)
-      (hc : decodeMacroCu ca ≤ decodeMacroCu ct) : SlotOk fast F xmm pc (.macroOp .constUdiv64 sp ct ca d.val.toUInt8 r1 r2 r3 a0 a1)
-  /-- A macro whose price depends on its outcome. -/
-  | fork {op : IrOpView} (h : ForkSlot op) : SlotOk fast F xmm pc op
+  /-- A macro that computes in registers. -/
+  | regs {op : IrOpView} (h : RegMacro.Ok op) : SlotOk fast F xmm pc op
   | empty : SlotOk fast F xmm pc .empty
   | call (t : UInt32) : SlotOk fast F xmm pc (.callImm t)
   | syscall (hash : UInt32) : SlotOk fast F xmm pc (.callSyscall hash)
@@ -92,9 +85,7 @@ theorem slotFrag_emitted {fast : Bool} {F : Nat} {ir : PackedIrProg} {env : Slic
   generalize hop : ir.getSlot pc = op at h
   cases h with
   | op h => rw [← hop] at h ⊢; exact sliceOp_block s hlt hslow h
-  | fusedOp h => rcases s with ⟨tk, b⟩; cases h <;> rw [sliceOp_macro hlt hop, hslow]
-  | udiv => rcases s with ⟨tk, b⟩; rw [sliceOp_macro hlt hop, hslow]
-  | fork h => rcases s with ⟨tk, b⟩; cases h <;> rw [sliceOp_macro hlt hop, hslow]
+  | regs h => rcases s with ⟨tk, b⟩; cases h; rw [sliceOp_macro hlt hop, hslow]
   | _ =>
     rcases s with ⟨tk, b⟩
     unfold sliceOp
@@ -106,9 +97,7 @@ theorem SlotOk.meta {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {pc : Nat} {op :
     (h : SlotOk fast F xmm pc op) : op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu := by
   cases h with
   | op h => exact ⟨h.meta.1, h.meta.2.1⟩
-  | fusedOp h => exact ⟨by cases h <;> rfl, macro_cost h⟩
-  | fork h => exact h.meta
-  | udiv _ ct => exact ⟨rfl, Nat.le_trans (X64OpSim.decodeMacroCu_pos ct) (Nat.le_max_left _ _)⟩
+  | regs h => exact ⟨h.meta.1, h.meta.2.1⟩
   | nop c =>
     refine ⟨rfl, ?_⟩
     show 1 ≤ if c == 0 then 1 else c.toNat
@@ -634,8 +623,7 @@ theorem SlotOk.loop {xmm : X64Xmm.Plan} {F q : Nat} {op : IrOpView} (h : SlotOk 
   cases h with
   | op h => exact .inl h.bare
   | nop c => exact .inr ⟨c, rfl⟩
-  | fusedOp h => cases h <;> (rcases hl with h | ⟨_, h⟩ <;> cases h)
-  | fork h => cases h <;> (rcases hl with h | ⟨_, h⟩ <;> cases h)
+  | regs h => cases h; rcases hl with h | ⟨_, h⟩ <;> cases h
   | _ => rcases hl with h | ⟨_, h⟩ <;> cases h
 
 /-- What the emitter selects of a block that starts with a plain slice. -/
@@ -969,11 +957,11 @@ theorem slot_plain (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
     rw [← hop] at hok hcost
     have := slot_step (g := m.2) (ms := m.1) (X.ctx vmE hb) X.image (placed_block X.cov.fits X.starts hi') w0 hw1 hok hlt hcost C
     rwa [hop] at this
-  | fusedOp hm =>
+  | regs hm =>
     have hcost' := hcost
     have nb : ∀ {P : Prop}, Branchy (ir.getSlot pc) → P := fun hb => by
-      rw [hop] at hb; cases hm <;> (cases hb with | jcc hj => cases hj)
-    have h1 := macro_cost hm
+      rw [hop] at hb; cases hm; cases hb with | jcc hj => cases hj
+    have h1 := hm.meta.2.1
     have hn : ((drvInp plan).block i).blockMaxCu.toNat - cu = (((drvInp plan).block i).blockMaxCu.toNat - (cu + opCuMax op)) + opCuMax op := by omega
     have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
     have hrel := C.rel
@@ -984,51 +972,15 @@ theorem slot_plain (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
       ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s) := inferInstance
     have hext := P.ext_at (w0.trans ws) hw1
     subst hpc
-    have hs := macro_emitX64Op arch a.codeBase (sys := sys) (tk := s.toEmitTasks) (b := s.cb) (ir := ir) (st := st) (by rw [hop]; exact hm) hcu hlt C.cold
-      (srcOk_of hM (by decide)) (by rw [hop]; omega) (by rw [hop]; exact hrel) (P.good_at w0 (ws.trans hw1)).wf (wf_compiled X.cov.fits) hext C.at_
-    rw [hop] at hs
-    obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := m.2) (by omega) C (X64OpSimMacro.SpanStep.weaken (fun _ _ _ _ h => h.1) hs)
-    refine .inl ⟨_, st', mt, k, r.1, r.2.1, by rw [hop]; cases hm <;> trivial, ?_, nb⟩
-    unfold offAt slotOut; rw [hop]; exact r.2.2.1
-  | fork hm =>
-    have hcost' := hcost
-    have nb : ∀ {P : Prop}, Branchy (ir.getSlot pc) → P := fun hb => by
-      rw [hop] at hb; cases hm <;> (cases hb with | jcc hj => cases hj)
-    have h1 := hm.meta.2
-    have hn : ((drvInp plan).block i).blockMaxCu.toNat - cu = (((drvInp plan).block i).blockMaxCu.toNat - (cu + opCuMax op)) + opCuMax op := by omega
-    have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
-    have hrel := C.rel
-    rw [hn] at hrel
-    have P := placed_block X.cov.fits X.starts hi'
-    have ws : Walk (fixedIds ir (drvInp plan)) s (slotOut ir (hotPlan (drvInp plan))
-      ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s) := inferInstance
-    have hext := P.ext_at (w0.trans ws) hw1
-    subst hpc
-    obtain ⟨c, hc, hs⟩ := fork_emitX64Op arch a.codeBase (sys := sys) (tk := s.toEmitTasks) (b := s.cb) (ir := ir) (st := st) (by rw [hop]; exact hm) hcu hlt C.cold
-      (by rw [hop]; omega) (by rw [hop]; exact hrel) (P.good_at w0 (ws.trans hw1)).wf (wf_compiled X.cov.fits) hext C.at_
-    rw [hop] at hs hc
-    obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := m.2) (by omega) C (X64OpSimMacro.SpanStep.weaken (fun _ _ _ _ h => h.1) hs)
-    refine .inl ⟨_, st', mt, k, r.1, r.2.1, by rw [hop]; cases hm <;> trivial, ?_, nb⟩
-    unfold offAt slotOut; rw [hop]; exact r.2.2.1
-  | udiv sp ct ca d r1 r2 r3 a0 a1 pl h0 hp hc =>
-    have e1 : opCuMax (.macroOp .constUdiv64 sp ct ca d.val.toUInt8 r1 r2 r3 a0 a1) = decodeMacroCu ct := Nat.max_eq_left hc
-    rw [e1] at hcost ⊢
-    have nb : ∀ {P : Prop}, Branchy (ir.getSlot pc) → P := fun hb => by
-      rw [hop] at hb; cases hb with | jcc hj => cases hj
-    have hpos := X64OpSim.decodeMacroCu_pos ct
-    have hn : ((drvInp plan).block i).blockMaxCu.toNat - cu = (((drvInp plan).block i).blockMaxCu.toNat - (cu + decodeMacroCu ct)) + decodeMacroCu ct := by omega
-    have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
-    have hrel := C.rel
-    rw [hn] at hrel
-    have P := placed_block X.cov.fits X.starts hi'
-    have ws : Walk (fixedIds ir (drvInp plan)) s (slotOut ir (hotPlan (drvInp plan))
-      ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s) := inferInstance
-    have hext := P.ext_at (w0.trans ws) hw1
-    subst hpc
-    have hs := sim_emitX64Op_constUdiv64 arch a.codeBase (sys := sys) (tk := s.toEmitTasks) (b := s.cb) hcu hlt C.cold hop h0 hp (by omega) hrel
-      (P.good_at w0 (ws.trans hw1)).wf (wf_compiled X.cov.fits) hext C.at_
-    obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := m.2) (by omega) C (X64OpSimMacro.SpanStep.weaken (fun _ _ _ _ h => h.1) hs)
-    exact .inl ⟨_, st', mt, k, r.1, r.2.1, by rw [hop]; trivial, r.2.2.1, nb⟩
+    cases hm with
+    | mk k sp ct ca r0 r1 r2 r3 a0 a1 o1 o2 =>
+      have hle : RegMacro.price ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) ≤ opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1) := RegMacro.price_le _ _ _
+      have hs := RegMacro.macro_span arch a.codeBase o1 o2 (sys := sys) (tk := s.toEmitTasks) (b := s.cb) (ir := ir) (st := st) hop hcu hlt C.cold
+        (srcOk_of hM (by decide)) (by omega) (by rw [hop]; exact hrel) (P.good_at w0 (ws.trans hw1)).wf (wf_compiled X.cov.fits) hext C.at_
+      rw [hop] at hs
+      obtain ⟨st', mt, k', r⟩ := cursor_of_span (H := H) (g := m.2) (by omega) C hs
+      refine .inl ⟨_, st', mt, k', r.1, r.2.1, by rw [hop]; trivial, ?_, nb⟩
+      unfold offAt slotOut; rw [hop]; exact r.2.2.1
   | nop c =>
     have nb : ∀ {P : Prop}, Branchy (ir.getSlot pc) → P := fun hb => by
       rw [hop] at hb; cases hb with | jcc hj => cases hj
@@ -1394,9 +1346,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
     | nop c => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
     | window => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
     | bump | addFrame => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
-    | fusedOp h => cases h <;> exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
-    | fork h => cases h <;> exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
-    | udiv => exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
+    | regs h => cases h; exact stays (hop ▸ ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; simp)
     | empty =>
       refine trap (vm' := { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN })
         (by unfold slotOut; rw [hpc, hop]; rfl) ?_ ⟨rfl, rfl, rfl⟩

@@ -465,7 +465,7 @@ variable {arch : X64Arch} {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vmE 
 theorem trap_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hE : TasksLe E (sExit ir (drvInp plan))) {id : UInt32} {refund pc : Nat}
     {code : ExitCode} {vm' : VmState} (hT : TrapOf E id pc.toUInt32 refund code) (hrf : refund < 2 ^ 31) (hec : code ≠ .syscallAbort)
-    (hpc : pc < ir.numSlots) (v1 : vm'.regs = st.vm.regs) (v2 : vm'.pc = pc) (v3 : vm'.cu = st.vm.cu - 1)
+    (hpc : pc ≤ ir.numSlots) (v1 : vm'.regs = st.vm.regs) (v2 : vm'.pc = pc) (v3 : vm'.cu = st.vm.cu - 1)
     (hb : X64Boundary ms.1 st (refund + 1))
     (hat : X64At arch.profile.feat (oracleEnv a).code.base (compileX64 ir plan).code (finalAt ir plan id.toNat) ms.1) {HL : HostLayout}
     (hI : MemInv ver cfg arch.profile.feat (oracleEnv a) HL (a.site vmE bias ret thunk) (entryTop a) st ms.1) :
@@ -497,7 +497,7 @@ theorem runHalt_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackR
       stepPackedIr ir1 sys st = .halt code vm' ∧ StepN (arch.oracleMachine H) k (ms, g) (mt, g) ∧
       HaltRel a code vm' mt.1 := by
   obtain ⟨code, vm', refund, id, m1, k, hg, hrun, ⟨hT, hrf, hec⟩, hpc, ⟨v1, v2, v3⟩, hb, hat, HL, hI⟩ := hh
-  obtain ⟨t, j, ht, hhalt⟩ := trap_haltRel h hwf hroom himg hE hT hrf hec (hn ▸ hpc) v1 v2 v3 hb hat hI
+  obtain ⟨t, j, ht, hhalt⟩ := trap_haltRel h hwf hroom himg hE hT hrf hec (Nat.le_of_lt (hn ▸ hpc)) v1 v2 v3 hb hat hI
   exact ⟨code, vm', t, k + j, hg, hrun.trans (X64Arch.stepN_oracle_of_machine arch H g ht), hhalt⟩
 
 /-- **A run of straight-line slots of a compiled program, from joint state to joint state.** Either the guest

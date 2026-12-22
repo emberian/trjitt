@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64NativeRun
+import Trjitt.Backend.X64NativePair
 import Trjitt.Backend.X64ColdTakes
 import Trjitt.Backend.X64PairSlots
 
@@ -128,13 +128,45 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
   -- out of compute in front of the slot
   have dry : ∀ {mt : X64Arch.MachineState} {k : Nat} {e : EmitState} {pcN : Nat}, StepN arch.machine k m.1 mt → st.vm.cu ≤ 0 →
       Spent arch a ir plan fast vmE j st.vm.pc 0 st mt.1 → Goes1 H plan fast vm0 vmE e pcN st m := fun r h0 h =>
-    .after r (.inr (spent_moves X hj (m := (_, m.2)) hlt h (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl zero_sub))
+    .after r (.inr (spent_moves X hj (m := (_, m.2)) (Nat.le_of_lt hlt) h (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl zero_sub))
   -- out of compute inside a macro
-  have short : ∀ {mt : X64Arch.MachineState} {k cost q : Nat} {f : Nat → Nat} {next : PackedIrState} {e : EmitState} {pcN : Nat}, StepN arch.machine k m.1 mt →
-      1 ≤ q → q < cost → cost ≤ 256 → st.vm.pc + q < ir.numSlots → st.vm.cu.toInt = q → (∀ i, f i = st.vm.pc + i) →
+  have short : ∀ {mt : X64Arch.MachineState} {k cost i q : Nat} {f : Nat → Nat} {next : PackedIrState} {e : EmitState} {pcN : Nat}, StepN arch.machine k m.1 mt →
+      1 ≤ i → i < cost → cost ≤ 256 → q ≤ ir.numSlots → st.vm.cu.toInt = i → f i = q →
       stepPackedIr ir sys st = stepMacroCond { st with coldMidBlock := false } cost f next →
-      Spent arch a ir plan fast vmE j (st.vm.pc + q) q st mt.1 → Goes1 H plan fast vm0 vmE e pcN st m := fun r h1 h2 h3 h4 h5 h6 h7 h =>
-    .after r (.inr (spent_moves X hj (m := (_, m.2)) h4 h (cond_short h1 h2 h5 h7) rfl (h6 _) (rung_zero h5 (by omega))))
+      Spent arch a ir plan fast vmE j q i st mt.1 → Goes1 H plan fast vm0 vmE e pcN st m := fun r h1 h2 h3 h4 h5 h6 h7 h =>
+    .after r (.inr (spent_moves X hj (m := (_, m.2)) h4 h (cond_short h1 h2 h5 h7) rfl h6 (rung_zero h5 (by omega))))
+  -- a slot of one unit
+  have unit : ir.getSlot st.vm.pc ≠ .empty → opCuMax (ir.getSlot st.vm.pc) = 1 → Local (ir.getSlot st.vm.pc) →
+      (∀ {mt : X64Arch.MachineState}, ¬ st.vm.cu ≤ 0 → Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) (tick s st.vm.pc) →
+        Site ir plan (tick s st.vm.pc) → X64Ext (slowOp ir (drvInp plan).info (tick s st.vm.pc) st.vm.pc).cb (compileX64CodeBuf ir plan).1 →
+        Host arch a ir plan fast vmE (offAt ir plan (tick s st.vm.pc)) 1 st mt.1 →
+        Goes1 H plan fast vm0 vmE (slowOp ir (drvInp plan).info (tick s st.vm.pc) st.vm.pc) (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st (mt, m.2)) →
+      ∃ s', emitX64ColdOocDesc.go ir (drvInp plan).info plan.blocks[i]!.endPc.toNat T st.vm.pc (f + 1) s =
+          emitX64ColdOocDesc.go ir (drvInp plan).info plan.blocks[i]!.endPc.toNat T (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) f s' ∧
+        Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s' ∧ Goes1 H plan fast vm0 vmE s' (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st m := fun n1 n2 _ next => by
+    have e := go_unit (ir := ir) (p := (drvInp plan).info) (T := T) (fuel := f) s hE n1 (by rw [n2]; exact Nat.le_refl _)
+    rw [e] at U ⊢
+    have U1 := U.of_go
+    have o := steps_slow (ir := ir) (L := []) (B := fixedIds ir (drvInp plan)) (drvInp plan).info (tick s st.vm.pc) st.vm.pc
+    have w1 := w.trans (steps_tick (L := []) s st.vm.pc).2.2
+    refine ⟨_, rfl, w1.trans o.2.2, ?_⟩
+    obtain ⟨k, mt, r1, r2⟩ := tick_run X hj w (U1.back o.1 o.2.1 o.2.2) C
+    rcases r2 with ⟨h0, r2⟩ | ⟨h0, r2⟩
+    · exact dry r1 h0 r2
+    · exact .after r1 (next h0 w1 (site_of X hj w1 (U1.back o.1 o.2.1 o.2.2)) (site_of X hj (w1.trans o.2.2) U1).ext r2)
+  -- a move of the frame pointer; fixed frames have none
+  have moved : ∀ {mt : X64Arch.MachineState} {delta : Int32}, ¬ st.vm.cu ≤ 0 → (fast = true → False) → Local (ir.getSlot st.vm.pc) → (ir.getSlot st.vm.pc).slotSpan = 1 →
+      stepPackedIr ir sys st = .cont (Arm64SliceSim.wrote st 10 (st.vm.getReg 10 + sext32To64 delta) (st.vm.pc + 1)) → Site ir plan (tick s st.vm.pc) → X64Ext (slowOp ir (drvInp plan).info (tick s st.vm.pc) st.vm.pc).cb (compileX64CodeBuf ir plan).1 →
+      (slowOp ir (drvInp plan).info (tick s st.vm.pc) st.vm.pc).cb = X64OpSimMem.emitBump (tick s st.vm.pc).cb delta →
+      Host arch a ir plan fast vmE (offAt ir plan (tick s st.vm.pc)) 1 st mt.1 →
+      Goes1 H plan fast vm0 vmE (slowOp ir (drvInp plan).info (tick s st.vm.pc) st.vm.pc) (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st (mt, m.2) := fun {mt delta} h0 hq loc hsp hg S1 ext eO r2 => by
+    obtain ⟨HL, hM⟩ := r2.inv.mem
+    rw [eO] at ext
+    obtain ⟨st', mu, k, g1, g2, g3, -, g4, g5, g6, g7, gM, -⟩ := X64OpSimMem.sim_bump (sys := sys) (n := 0) hg hM r2.rel S1.good.wf (wf_compiled hF) X.img ext r2.at_
+    have T1 : Took ir sys 1 st st' := .inl ⟨g1, rfl⟩
+    refine .inl ⟨1, st', k, mu, T1, X64Arch.stepN_oracle_of_machine arch H m.2 g5, G.step h0 hlt hcold loc T1,
+      ⟨by rw [hsp]; exact g2, g4, ?_, g6, by unfold offAt; rw [eO]; exact g7, ⟨HL, gM⟩, fun h => (hq h).elim⟩⟩
+    rw [g3, Arm64SliceSim.cu_pred_toInt (by have := posOf h0; omega)]; have := posOf h0; omega
   rcases hs with hs | ⟨i', t, hp⟩
   rotate_left
   · have h2 := hp.halves X.cov.wf.toPackedIrWf X.cov.wf.operands hlt
@@ -171,7 +203,7 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     have hsz : 11 ≤ st.vm.regs.size := C.rel.1.2.1
     rcases p2 with ⟨g0, p2⟩ | ⟨g0, p2⟩
     · obtain ⟨vm', q3, q4⟩ := pair_dry X G.cacheless hp hlt hcold hsz q1 g0
-      obtain ⟨mu, k3, q5, q6⟩ := spent_halts (vm' := st1.vm) X hj lt2 p2 rfl C1.pc zero_sub
+      obtain ⟨mu, k3, q5, q6⟩ := spent_halts (vm' := st1.vm) X hj (Nat.le_of_lt lt2) p2 rfl C1.pc zero_sub
       exact ends q3 q4 (by decide) (run2.trans (X64Arch.stepN_oracle_of_machine arch H m.2 q5)) q6
     · have hp1 := C1.pc
       have E := op_end (m := (m2, m.2)) (st := st1) X hj hv1 (wx.trans o2.2.2) (by rw [hp1]; exact U3) rfl (by rw [hp1]; exact h2.copy2) (by rw [hp1]; exact lt2) C1.cold g0 p2
@@ -234,150 +266,208 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
         obtain ⟨k', mt', r4, r5⟩ := of_execReach arch (mid_return hF (X.stepper hcr) X.abi X.room X.img hcr.1 r2 r3 hbk.1 hbk.2.1) mu.2
         exact left_moves X (m := (mt, m.2)) (m' := (mt', m.2)) (Took.goes (.inl ⟨g1, rfl⟩)) (run.trans (X64Arch.stepN_oracle_of_machine arch H m.2 r4)) G' (fun _ => rfl) hbk.1
           (live_rsp X.abi X.room hL) r5
-  | test w32 isImm aop cond d src off x c hok hsr hw =>
-    have e := go_test (ir := ir) (p := (drvInp plan).info) (T := T) (fuel := f) s hE hop hw
-    have e2 : (IrOpView.fusedCmpBranch w32 isImm aop cond d.val.toUInt8 src off x c).slotSpan = 2 := rfl
-    rw [e2] at hle ⊢
-    rw [e] at U ⊢
-    have U1 := U.of_go
-    have o := steps_slow (ir := ir) (L := []) (B := fixedIds ir (drvInp plan)) (drvInp plan).info (tick (tick s st.vm.pc) (st.vm.pc + 1)) st.vm.pc
-    have t1 := steps_tick (L := []) (B := fixedIds ir (drvInp plan)) s st.vm.pc
-    have t2 := steps_tick (L := []) (B := fixedIds ir (drvInp plan)) (tick s st.vm.pc) (st.vm.pc + 1)
-    have w1 := w.trans t1.2.2
-    have w2 := w1.trans t2.2.2
-    have U2 := U1.back o.1 o.2.1 o.2.2
-    refine ⟨_, rfl, w2.trans o.2.2, ?_⟩
-    obtain ⟨k, mt, r1, r2⟩ := tick_run X hj w (U2.back t2.1 t2.2.1 t2.2.2) C
-    rcases r2 with ⟨h0, r2⟩ | ⟨h0, r2⟩
-    · exact dry r1 h0 r2
-    have hpos := posOf h0
-    -- the guest with one unit taken
-    have hcu1 := Arm64SliceSim.cu_pred_toInt (cu := st.vm.cu) (by omega)
-    have C1 := recount (st' := { st with vm := { st.vm with cu := st.vm.cu - 1 } }) (n' := 0) r2 rfl rfl rfl (by
-      show (st.vm.cu - 1).toBitVec - _ = _; rw [zero_sub, Int64.toBitVec_sub]; rfl)
-    obtain ⟨k', mu, q1, q2⟩ := tick_run X hj w1 U2 C1
-    rcases q2 with ⟨h1, q2⟩ | ⟨h1, q2⟩
-    · -- it runs out between the test and the branch
-      refine .after (r1.trans q1) (.inr ?_)
-      have hand : aop = .and := by cases aop <;> first | rfl | (cases hw; done)
-      have hv : ∃ vm', stepPackedIr ir sys st = .halt .outOfCompute vm' ∧ vm'.regs = st.vm.regs ∧ vm'.pc = st.vm.pc + 1 ∧ vm'.cu = st.vm.cu - 1 := by
-        rw [Arm64SliceSim.stepPackedIr_hot h0 hlt hcold hop]
-        subst hand
-        have h1' : st.vm.cu - 1 ≤ 0 := h1
-        cases w32 <;> cases isImm <;>
-          simp only [stepOpView, evalAlu32, evalAlu64, fusedWritesDst, h1', Bool.false_eq_true, ↓reduceIte] <;> exact ⟨_, rfl, rfl, rfl, rfl⟩
-      obtain ⟨vm', g1, g2, g3, g4⟩ := hv
-      obtain ⟨u, hu, Cu⟩ := q2
-      have Cs := recount (st' := st) (n' := 1) Cu rfl rfl rfl (by
-        show st.vm.cu.toBitVec - _ = (st.vm.cu - 1).toBitVec - _; rw [zero_sub, Int64.toBitVec_sub]; rfl)
-      exact spent_moves X hj (m := (mu, m.2)) (by have := hBd.le; omega) ⟨u, hu, Cs⟩ (.now g1) g2 g3 (by rw [g4, Int64.toBitVec_sub]; rfl)
-    · have h1' : ¬ (st.vm.cu - 1) ≤ 0 := h1
-      have hcu2 : (2 : Int) ≤ st.vm.cu.toInt := by
-        rw [Int64.le_iff_toInt_le, hcu1] at h1'; have : ¬ (st.vm.cu.toInt - 1 ≤ 0) := h1'; omega
-      have C2 := recount (st' := st) (n' := 2) q2 rfl rfl rfl (by
-        show st.vm.cu.toBitVec - 2#64 = (st.vm.cu - 1).toBitVec - 1#64; rw [Int64.toBitVec_sub]; show _ = _ - 1#64 - 1#64; bv_omega)
-      have P := placed_ooc hF X.starts hj
-      have ee : slowOp ir (drvInp plan).info (tick (tick s st.vm.pc) (st.vm.pc + 1)) st.vm.pc =
-          slotOut ir (drvInp plan).info 2 false false st.vm.pc 0 (tick (tick s st.vm.pc) (st.vm.pc + 1)) := by
-        unfold slowOp slotOut; rw [hop]; cases aop <;> first | rfl | (cases hw; done)
-      have ctx : BlockCtx ir.version ir (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase))
-          (drvTargets ir (drvInp plan)) 2 := ⟨X.cov.wf.operands, X.cov.wf.noGaps, rfl, rfl, x64FrameBias_bound _ _, by decide⟩
-      have E := slot_step (g := m.2) (ms := mu) (cu := 0) (xmm := #[]) ctx X.image P w2 (by rw [← ee]; exact U1.walk)
-        (by rw [hop]; exact .fused w32 isImm aop cond d src off x c hok hsr) hlt (by rw [hop]; exact Nat.le_refl 2) ⟨rfl, hcold, hcu2, C2.rel, C2.at_, C2.inv⟩
-      rw [← ee] at E
-      have e3 : opCuMax (ir.getSlot st.vm.pc) = 2 ∧ (ir.getSlot st.vm.pc).slotSpan = 2 := by rw [hop]; exact ⟨rfl, rfl⟩
-      rw [e3.1, e3.2] at E
-      exact .after (r1.trans q1) (goes_end (m := (mu, m.2)) X hi hj hd hE (by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩) h0 hlt hcold G C2 E)
-  | fixed h h1 hcs =>
-    have hk : ∃ k sp ct ca r0 r1 r2 r3 a0 a1, op = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1 ∧ FixedKind k ∧ opCuMax op ≤ 256 := by
-      have small : ∀ x y : UInt8, max (decodeMacroCu x) (decodeMacroCu y) ≤ 256 := fun x y => by
-        have := X64OpSimWinMacro.macroCu_lt x; have := X64OpSimWinMacro.macroCu_lt y; omega
-      cases h <;> exact ⟨_, _, _, _, _, _, _, _, _, _, rfl, trivial, small _ _⟩
-    obtain ⟨k, sp, ct, ca, r0, r1, r2, r3, a0, a1, ho, hk, h256⟩ := hk
-    have e := go_fixed (ir := ir) (p := (drvInp plan).info) (T := T) (fuel := f) s hE (hop.trans ho) hk (by rw [hop]; omega)
-    rw [hop] at e
-    rw [e] at U ⊢
-    have U1 := U.of_go
-    have t1 := steps_enter (L := []) (B := fixedIds ir (drvInp plan)) s st.vm.pc
-    have t2 := steps_ladder (L := []) (B := fixedIds ir (drvInp plan)) (enter s st.vm.pc) st.vm.pc (opCuMax op - 1)
-    have t3 : ∀ x : EmitState, Leaves [] x (x.withCb fun b => pay b (opCuMax op)) ∧ Tidy x (x.withCb fun b => pay b (opCuMax op)) ∧
-        Walk (fixedIds ir (drvInp plan)) x (x.withCb fun b => pay b (opCuMax op)) := fun x => ⟨inferInstance, inferInstance, inferInstance⟩
-    have o := steps_slow (ir := ir) (L := []) (B := fixedIds ir (drvInp plan)) (drvInp plan).info
-      ((ladder (enter s st.vm.pc) st.vm.pc (opCuMax op - 1)).withCb fun b => pay b (opCuMax op)) st.vm.pc
-    have U2 := U1.back o.1 o.2.1 o.2.2
-    have U3 := U2.back (t3 _).1 (t3 _).2.1 (t3 _).2.2
-    have w1 := w.trans t1.2.2
-    have w2 := w1.trans t2.2.2
-    have w3 := w2.trans (t3 _).2.2
-    refine ⟨_, rfl, w3.trans o.2.2, ?_⟩
-    obtain ⟨k1, m1, p1, p2⟩ := enter_run X hj w (U3.back t2.1 t2.2.1 t2.2.2) C
-    rcases p2 with ⟨h0, p2⟩ | ⟨h0, p2⟩
-    · exact dry p1 h0 p2
-    have hg : ∃ next, stepPackedIr ir sys st = stepMacroCond { st with coldMidBlock := false } (opCuMax op) (fun k => st.vm.pc + k) next := by
-      obtain ⟨d, v, -, g⟩ := macro_guest h ir sys { st with coldMidBlock := false }
-      exact ⟨_, (Arm64SliceSim.stepPackedIr_hot h0 hlt hcold hop).trans g⟩
-    obtain ⟨next, hg⟩ := hg
-    obtain ⟨k2, m2, q1, q2⟩ := ladder_run (pc := st.vm.pc) X hj (opCuMax op - 1) (by omega) w1 U3 (fun _ h => absurd h List.not_mem_nil) (posOf h0) p2
-    rcases q2 with ⟨q, a1', a2, a3, a4⟩ | ⟨a1', a2⟩
-    · have hq : q < op.slotSpan := Nat.lt_of_lt_of_le (by omega : q < opCuMax op) hcs
-      exact short (p1.trans q1) a1' (by omega) h256 (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le (Nat.add_lt_add_left hq _) hle) hBd.le) a3 (fun _ => rfl) hg a4
-    obtain ⟨k3, m3, b1, b2⟩ := pay_run X hj (by omega) w2 U2 a2
-    obtain ⟨HL, hM⟩ := b2.inv.mem
-    have S3 := site_of X hj w3 U2
-    have S4 := site_of X hj (w3.trans o.2.2) U1
-    have R := macro_emitX64Op arch a.codeBase (sys := sys) (tk := ((ladder (enter s st.vm.pc) st.vm.pc (opCuMax op - 1)).withCb fun b => pay b (opCuMax op)).toEmitTasks)
-      (b := ((ladder (enter s st.vm.pc) st.vm.pc (opCuMax op - 1)).withCb fun b => pay b (opCuMax op)).cb) (n := 0)
-      (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable) (plan := (drvInp plan).info) (bmax := 0) (cuB := 0) (w0 := false) (w1 := false) (slow := true)
-      (redirect := none) (ir := ir) (st := st) (by rw [hop]; exact h) h0 hlt hcold (srcOk_of hM (by decide)) (by rw [hop]; omega)
-      (by rw [hop, Nat.zero_add]; exact b2.rel) S3.good.wf (wf_compiled hF) S4.ext b2.at_
-    have R := X64OpSimMacro.SpanStep.weaken (fun _ _ _ _ h => h.1) R
-    rw [hop] at R
-    refine .after ((p1.trans q1).trans b1) (goes_span (c := opCuMax op) (m := (m3, m.2)) X (by rw [hop, ho]; exact ⟨by simp, by simp, by simp, by simp⟩) h0 hlt hcold (by omega) G b2 (by
-      unfold offAt slowOp; rw [hop]; exact R))
-  | fork h h1 hcs h4 =>
-    obtain ⟨k, sp, ct, ca, r0, r1, r2, r3, a0, a1, ho, hk⟩ := fork_shape h
-    have hmax : opCuMax op = max (decodeMacroCu ct) (decodeMacroCu ca) := by rw [ho]; rfl
+  | nop c hc =>
+    have loc : Local (ir.getSlot st.vm.pc) := by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩
+    rw [← hop]
+    refine unit (by rw [hop]; simp) (by rw [hop]; exact hc) loc fun {mt} h0 _ _ _ r2 => ?_
+    have hm : Nat.max 1 c.toNat = 1 := by
+      have hc : (if c == 0 then 1 else c.toNat) = 1 := hc
+      split at hc
+      · rename_i h; rw [beq_iff_eq.mp h]; rfl
+      · rw [hc]; rfl
+    have R := X64OpSim.sim_nop arch a.codeBase (sys := sys) (n := 0) h0 hlt hcold hop (by rw [hm]; exact posOf h0) (by rw [hm]; exact r2.rel) r2.at_
+    rw [hm] at R
+    have eO : slowOp ir (drvInp plan).info (tick s st.vm.pc) st.vm.pc = tick s st.vm.pc := by unfold slowOp; rw [hop]; rfl
+    rw [eO, hop]
+    exact goes_span (c := 1) (m := (mt, m.2)) X loc h0 hlt hcold (posOf h0) G r2 R
+  | window ws wr base mo span hws =>
+    have loc : Local (ir.getSlot st.vm.pc) := by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩
+    rw [← hop]
+    refine unit (by rw [hop]; simp) (by rw [hop]; rfl) loc fun {mt} h0 _ _ _ r2 => ?_
+    obtain ⟨HL, hM⟩ := r2.inv.mem
+    obtain ⟨st', mu, k, g1, g2, g3, -, g4, g5, g6, g7, ⟨gM, -, -, gR, -⟩, -⟩ := X64OpSimWinGuard.sim_checkedWindow (sys := sys) (n := 0) hws hop h0 hlt hcold hM r2.rel r2.at_
+    have eO : slowOp ir (drvInp plan).info (tick s st.vm.pc) st.vm.pc = tick s st.vm.pc := by unfold slowOp; rw [hop]; rfl
+    rw [eO, hop]
+    have T1 : Took ir sys 1 st st' := .inl ⟨g1, rfl⟩
+    refine .inl ⟨1, st', k, mu, T1, X64Arch.stepN_oracle_of_machine arch H m.2 g5, G.step h0 hlt hcold loc T1,
+      ⟨g2, g4, ?_, g6, g7, ⟨HL, gM⟩, fun hq => framePos_of hM gM (by simp only [VmState.getReg, gR]) (r2.inv.frame hq)⟩⟩
+    rw [g3, Arm64SliceSim.cu_pred_toInt (by have := posOf h0; omega)]; have := posOf h0; omega
+  | bump delta =>
+    rw [← hop]
+    refine unit (by rw [hop]; simp) (by rw [hop]; rfl) (by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩) fun {mt} h0 _ S1 ext r2 => ?_
+    refine moved (delta := delta) h0 (fun hq => ?_) (by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; rfl) (FrameGuest.guest_frameBump h0 hlt hcold hop) S1 ext
+      (by unfold slowOp; rw [hop]; unfold emitX64Op; dsimp only; rw [X64LayoutProofs.withCb_cb]; rfl) r2
+    have b1 := (X.cov.fixed hq).frameOps _ hlt
+    rw [hop] at b1
+    exact absurd ((X.cov.fixed hq).fixed.symm.trans (b1 : ir.version.manualStackFrameBump = true)) (by decide)
+  | addFrame delta =>
+    have hv : ir.version.manualStackFrameBump = true := by
+      have := X.cov.wf.operands _ hlt
+      rw [hop] at this
+      exact (by simpa [IrOpView.operandOk, wregOk] using this : _ ∧ _).2
+    rw [← hop]
+    refine unit (by rw [hop]; simp) (by rw [hop]; rfl) (by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩) fun {mt} h0 _ S1 ext r2 => ?_
+    refine moved (delta := delta) h0 (fun hq => absurd ((X.cov.fixed hq).fixed.symm.trans hv) (by decide)) (by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩) (by rw [hop]; rfl)
+      (FrameGuest.guest_addFrame h0 hlt hcold hop) S1 ext ?_ r2
+    unfold slowOp; rw [hop]; unfold emitX64Op emitAluAt; dsimp only; rw [X64LayoutProofs.withCb_cb]
+    simp only [Bool.false_eq_true, ↓reduceIte, emitX64Alu64ImmToBuf, emitX64Alu64Imm, hv]
+    rfl
+  | fused w32 isImm aop cond d src off x c hok hsr =>
+    cases hw : fusedWritesDst aop with
+    | true =>
+      have e := go_halves (ir := ir) (p := (drvInp plan).info) (T := T) (fuel := f) (s := s) hE hop hw
+      have e2 : (IrOpView.fusedCmpBranch w32 isImm aop cond d.val.toUInt8 src off x c).slotSpan = 2 := rfl
+      rw [e2] at hle ⊢
+      rw [e] at U ⊢
+      refine ⟨_, rfl, ?_, pair_out X hi hj w hok hsr hw hop U.of_go hd hE hcold G C⟩
+      exact w.trans (walk_pair _ _ _ _ _)
+    | false =>
+      have e := go_test (ir := ir) (p := (drvInp plan).info) (T := T) (fuel := f) s hE hop hw
+      have e2 : (IrOpView.fusedCmpBranch w32 isImm aop cond d.val.toUInt8 src off x c).slotSpan = 2 := rfl
+      rw [e2] at hle ⊢
+      rw [e] at U ⊢
+      have U1 := U.of_go
+      have o := steps_slow (ir := ir) (L := []) (B := fixedIds ir (drvInp plan)) (drvInp plan).info (tick (tick s st.vm.pc) (st.vm.pc + 1)) st.vm.pc
+      have t1 := steps_tick (L := []) (B := fixedIds ir (drvInp plan)) s st.vm.pc
+      have t2 := steps_tick (L := []) (B := fixedIds ir (drvInp plan)) (tick s st.vm.pc) (st.vm.pc + 1)
+      have w1 := w.trans t1.2.2
+      have w2 := w1.trans t2.2.2
+      have U2 := U1.back o.1 o.2.1 o.2.2
+      refine ⟨_, rfl, w2.trans o.2.2, ?_⟩
+      obtain ⟨k, mt, r1, r2⟩ := tick_run X hj w (U2.back t2.1 t2.2.1 t2.2.2) C
+      rcases r2 with ⟨h0, r2⟩ | ⟨h0, r2⟩
+      · exact dry r1 h0 r2
+      have hpos := posOf h0
+      -- the guest with one unit taken
+      have hcu1 := Arm64SliceSim.cu_pred_toInt (cu := st.vm.cu) (by omega)
+      have C1 := recount (st' := { st with vm := { st.vm with cu := st.vm.cu - 1 } }) (n' := 0) r2 rfl rfl rfl (by
+        show (st.vm.cu - 1).toBitVec - _ = _; rw [zero_sub, Int64.toBitVec_sub]; rfl)
+      obtain ⟨k', mu, q1, q2⟩ := tick_run X hj w1 U2 C1
+      rcases q2 with ⟨h1, q2⟩ | ⟨h1, q2⟩
+      · -- it runs out between the test and the branch
+        refine .after (r1.trans q1) (.inr ?_)
+        have hand : aop = .and := by cases aop <;> first | rfl | (cases hw; done)
+        have hv : ∃ vm', stepPackedIr ir sys st = .halt .outOfCompute vm' ∧ vm'.regs = st.vm.regs ∧ vm'.pc = st.vm.pc + 1 ∧ vm'.cu = st.vm.cu - 1 := by
+          rw [Arm64SliceSim.stepPackedIr_hot h0 hlt hcold hop]
+          subst hand
+          have h1' : st.vm.cu - 1 ≤ 0 := h1
+          cases w32 <;> cases isImm <;>
+            simp only [stepOpView, evalAlu32, evalAlu64, fusedWritesDst, h1', Bool.false_eq_true, ↓reduceIte] <;> exact ⟨_, rfl, rfl, rfl, rfl⟩
+        obtain ⟨vm', g1, g2, g3, g4⟩ := hv
+        obtain ⟨u, hu, Cu⟩ := q2
+        have Cs := recount (st' := st) (n' := 1) Cu rfl rfl rfl (by
+          show st.vm.cu.toBitVec - _ = (st.vm.cu - 1).toBitVec - _; rw [zero_sub, Int64.toBitVec_sub]; rfl)
+        exact spent_moves X hj (m := (mu, m.2)) (by have := hBd.le; omega) ⟨u, hu, Cs⟩ (.now g1) g2 g3 (by rw [g4, Int64.toBitVec_sub]; rfl)
+      · have h1' : ¬ (st.vm.cu - 1) ≤ 0 := h1
+        have hcu2 : (2 : Int) ≤ st.vm.cu.toInt := by
+          rw [Int64.le_iff_toInt_le, hcu1] at h1'; have : ¬ (st.vm.cu.toInt - 1 ≤ 0) := h1'; omega
+        have C2 := recount (st' := st) (n' := 2) q2 rfl rfl rfl (by
+          show st.vm.cu.toBitVec - 2#64 = (st.vm.cu - 1).toBitVec - 1#64; rw [Int64.toBitVec_sub]; show _ = _ - 1#64 - 1#64; bv_omega)
+        have P := placed_ooc hF X.starts hj
+        have ee : slowOp ir (drvInp plan).info (tick (tick s st.vm.pc) (st.vm.pc + 1)) st.vm.pc =
+            slotOut ir (drvInp plan).info 2 false false st.vm.pc 0 (tick (tick s st.vm.pc) (st.vm.pc + 1)) := by
+          unfold slowOp slotOut; rw [hop]; cases aop <;> first | rfl | (cases hw; done)
+        have ctx : BlockCtx ir.version ir (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase))
+            (drvTargets ir (drvInp plan)) 2 := ⟨X.cov.wf.operands, X.cov.wf.noGaps, rfl, rfl, x64FrameBias_bound _ _, by decide⟩
+        have E := slot_step (g := m.2) (ms := mu) (cu := 0) (xmm := #[]) ctx X.image P w2 (by rw [← ee]; exact U1.walk)
+          (by rw [hop]; exact .fused w32 isImm aop cond d src off x c hok hsr) hlt (by rw [hop]; exact Nat.le_refl 2) ⟨rfl, hcold, hcu2, C2.rel, C2.at_, C2.inv⟩
+        rw [← ee] at E
+        have e3 : opCuMax (ir.getSlot st.vm.pc) = 2 ∧ (ir.getSlot st.vm.pc).slotSpan = 2 := by rw [hop]; exact ⟨rfl, rfl⟩
+        rw [e3.1, e3.2] at E
+        exact .after (r1.trans q1) (goes_end (m := (mu, m.2)) X hi hj hd hE (by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩) h0 hlt hcold G C2 E)
+  | regs h hcs =>
+    have hh := h
+    cases h with
+    | mk k sp ct ca r0 r1 r2 r3 a0 a1 o1 o2 =>
+    have loc : Local (ir.getSlot st.vm.pc) := by rw [hop]; exact ⟨by simp, by simp, by simp, by simp⟩
+    have hsize := C.rel.1.2.1
     have hct := X64OpSimWinMacro.macroCu_lt ct
     have hca := X64OpSimWinMacro.macroCu_lt ca
     have pct := X64OpSim.decodeMacroCu_pos ct
     have pca := X64OpSim.decodeMacroCu_pos ca
-    have hsp : (if sp.toNat == 0 then 1 else sp.toNat) ≠ 4 := by rw [span_eq k sp ct ca r0 r1 r2 r3 a0 a1, ← ho]; exact h4
-    have e := go_cond (ir := ir) (p := (drvInp plan).info) (T := T) (fuel := f) s hE (hop.trans ho) hk (by rw [hop]; omega) hsp
-    rw [hop] at e
-    rw [e] at U ⊢
-    have U1 := U.of_go
-    have hgr := grew_forkCmp r1 r2 a0 a1 k
+    have hmax : opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1) = max (decodeMacroCu ct) (decodeMacroCu ca) := rfl
+    have hple := RegMacro.price_le ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1)
+    have hpos := RegMacro.price_pos ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1)
+    -- the macro itself, behind the debit of its dearer price
+    have fire : ∀ {x : EmitState} {mt : X64Arch.MachineState}, ¬ st.vm.cu ≤ 0 → ((RegMacro.price ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) : Nat) : Int) ≤ st.vm.cu.toInt →
+        Site ir plan x → X64Ext (slowOp ir (drvInp plan).info x st.vm.pc).cb (compileX64CodeBuf ir plan).1 →
+        Host arch a ir plan fast vmE (offAt ir plan x) (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1)) st mt.1 →
+        Goes1 H plan fast vm0 vmE (slowOp ir (drvInp plan).info x st.vm.pc) (st.vm.pc + (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1).slotSpan) st (mt, m.2) := fun {x mt} h0 hf S ext r2 => by
+      obtain ⟨HL, hM⟩ := r2.inv.mem
+      have R := RegMacro.macro_span arch a.codeBase o1 o2 (sys := sys) (tk := x.toEmitTasks) (b := x.cb) (n := 0) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
+        (plan := (drvInp plan).info) (bmax := 0) (cuB := 0) (w0 := false) (w1 := false) (slow := true) (redirect := none) hop h0 hlt hcold (srcOk_of hM (by decide)) hf
+        (by rw [hop, Nat.zero_add]; exact r2.rel) S.good.wf (wf_compiled hF) ext r2.at_
+      rw [hop] at R
+      refine goes_span (m := (mt, m.2)) X loc h0 hlt hcold hf G r2 ?_
+      unfold offAt slowOp; rw [hop]; exact R
+    by_cases h1 : opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1) = 1
+    · have := unit (by rw [hop]; simp) (by rw [hop]; exact h1) loc fun {mt} h0 _ S ext r2 => by
+        rw [hop]; exact fire h0 (by have := posOf h0; omega) S ext (by rw [h1]; exact r2)
+      rwa [hop] at this
+    have hgt : ¬ opCuMax (ir.getSlot st.vm.pc) ≤ 1 := by rw [hop]; omega
+    -- the stops lie in the program
+    have stops : ∀ {t : Bool} {i : Nat}, i < opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1) →
+        RegMacro.stopAt k (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1).slotSpan (decodeMacroCu ct) (RegMacro.nextJcc ir st.vm.pc) t st.vm.pc i ≤ ir.numSlots := fun hi =>
+      Nat.le_trans (RegMacro.stopAt_le (Nat.lt_of_lt_of_le hi hcs)) (Nat.le_trans hle hBd.le)
     have t1 := steps_enter (L := []) (B := fixedIds ir (drvInp plan)) s st.vm.pc
-    have t2 := steps_forked (B := fixedIds ir (drvInp plan)) (enter s st.vm.pc) st.vm.pc (forkCmp r1 r2 a0 a1 k) hgr (forkCc a0 k) (decodeMacroCu ca) (decodeMacroCu ct)
-    obtain ⟨x, hx⟩ : ∃ x, x = forked (enter s st.vm.pc) (forkCmp r1 r2 a0 a1 k) (forkCc a0 k) st.vm.pc (decodeMacroCu ca) (decodeMacroCu ct) := ⟨_, rfl⟩
-    rw [← hx] at U1 t2 ⊢
-    have t3 : Leaves [] x (x.withCb fun b => pay b (opCuMax op)) ∧ Tidy x (x.withCb fun b => pay b (opCuMax op)) ∧
-        Walk (fixedIds ir (drvInp plan)) x (x.withCb fun b => pay b (opCuMax op)) := ⟨inferInstance, inferInstance, inferInstance⟩
-    have o := steps_slow (ir := ir) (L := []) (B := fixedIds ir (drvInp plan)) (drvInp plan).info (x.withCb fun b => pay b (opCuMax op)) st.vm.pc
-    have U2 := U1.back o.1 o.2.1 o.2.2
-    have U3 := U2.back t3.1 t3.2.1 t3.2.2
+    have t3 : ∀ x : EmitState, Leaves [] x (x.withCb fun b => pay b (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1))) ∧ Tidy x (x.withCb fun b => pay b (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1))) ∧
+        Walk (fixedIds ir (drvInp plan)) x (x.withCb fun b => pay b (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1))) := fun x => ⟨inferInstance, inferInstance, inferInstance⟩
     have w1 := w.trans t1.2.2
-    have w2 := w1.trans t2.2.2
-    have w3 := w2.trans t3.2.2
-    refine ⟨_, rfl, w3.trans o.2.2, ?_⟩
-    obtain ⟨k1, m1, p1, p2⟩ := enter_run X hj w (U3.back t2.1 t2.2.1 t2.2.2) C
-    rcases p2 with ⟨h0, p2⟩ | ⟨h0, p2⟩
-    · exact dry p1 h0 p2
-    obtain ⟨k', sp', ct', ca', r0', r1', r2', r3', a0', a1', tkn, rho, g, next, ho', -, hrho, hc, hg, hf, sim⟩ := fork_guest (sys := sys) h hop h0 hlt hcold h4 arch.profile
-    cases ho.symm.trans ho'
-    obtain ⟨k2, m2, q1, q2⟩ := forked_run (tkn := tkn) X hj pca pct (by omega) (by omega) hrho (hc _) hgr w1 (by rw [← hx]; exact U3) (posOf h0) p2
-    rw [← hx] at q2
-    have hcost : (if tkn then decodeMacroCu ct else decodeMacroCu ca) ≤ opCuMax op ∧ 1 ≤ (if tkn then decodeMacroCu ct else decodeMacroCu ca) := by
-      cases tkn <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> omega
-    rcases q2 with ⟨q, b1, b2, b3, b4⟩ | ⟨b1, b2⟩
-    · exact short (p1.trans q1) b1 b2 (by omega)
-        (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le (Nat.add_lt_add_left (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le b2 hcost.1) hcs) _) hle) hBd.le) b3 hf hg b4
-    obtain ⟨k3, m3, c1, c2⟩ := pay_run X hj (by omega) w2 U2 b2
-    have S3 := site_of X hj w3 U2
-    have S4 := site_of X hj (w3.trans o.2.2) U1
-    have R := sim arch a.codeBase _ (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
-      (x.withCb fun b => pay b (opCuMax op)).toEmitTasks (drvInp plan).info m3 b1 c2.rel S3.good.wf (wf_compiled hF) S4.ext c2.at_
-    exact .after ((p1.trans q1).trans c1) (goes_span (m := (m3, m.2)) X (by rw [hop, ho]; exact ⟨by simp, by simp, by simp, by simp⟩) h0 hlt hcold b1 G c2 R)
+    -- the rungs `y`, whatever they are, between the door and the debit
+    have mid : ∀ {y : EmitState}, Leaves [] (enter s st.vm.pc) y ∧ Tidy (enter s st.vm.pc) y ∧ Walk (fixedIds ir (drvInp plan)) (enter s st.vm.pc) y →
+        Upto ir plan j [] (slowOp ir (drvInp plan).info (y.withCb fun b => pay b (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1))) st.vm.pc) →
+        (∀ {m1 : X64Arch.MachineState}, ¬ st.vm.cu ≤ 0 → Upto ir plan j [] y → Host arch a ir plan fast vmE (offAt ir plan (enter s st.vm.pc)) 0 st m1.1 →
+          ∃ (k' : Nat) (mt : X64Arch.MachineState), StepN arch.machine k' m1 mt ∧
+            ((∃ i, 1 ≤ i ∧ i < RegMacro.price ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) ∧ st.vm.cu.toInt = i ∧
+                Spent arch a ir plan fast vmE j (RegMacro.stopAt k (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1).slotSpan (decodeMacroCu ct) (RegMacro.nextJcc ir st.vm.pc)
+                  (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) st.vm.pc i) i st mt.1) ∨
+              (((RegMacro.price ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) : Nat) : Int) ≤ st.vm.cu.toInt ∧ Host arch a ir plan fast vmE (offAt ir plan y) 0 st mt.1))) →
+        Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) (slowOp ir (drvInp plan).info (y.withCb fun b => pay b (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1))) st.vm.pc) ∧
+        Goes1 H plan fast vm0 vmE (slowOp ir (drvInp plan).info (y.withCb fun b => pay b (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1))) st.vm.pc)
+          (st.vm.pc + (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1).slotSpan) st m := fun {y} t2 U1 rungs => by
+      have o := steps_slow (ir := ir) (L := []) (B := fixedIds ir (drvInp plan)) (drvInp plan).info (y.withCb fun b => pay b (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1))) st.vm.pc
+      have U2 := U1.back o.1 o.2.1 o.2.2
+      have U3 := U2.back (t3 _).1 (t3 _).2.1 (t3 _).2.2
+      have w2 := w1.trans t2.2.2
+      have w3 := w2.trans (t3 _).2.2
+      refine ⟨w3.trans o.2.2, ?_⟩
+      obtain ⟨k1, m1, p1, p2⟩ := enter_run X hj w (U3.back t2.1 t2.2.1 t2.2.2) C
+      rcases p2 with ⟨h0, p2⟩ | ⟨h0, p2⟩
+      · exact dry p1 h0 p2
+      obtain ⟨fs, next, vmR, g1, g2, -, -, -⟩ := RegMacro.macro_guest arch.profile o1 o2 (sys := sys) hop h0 hlt hcold hsize
+      obtain ⟨k2, m2, q1, q2⟩ := rungs h0 U3 p2
+      rcases q2 with ⟨q, b1, b2, b3, b4⟩ | ⟨b1, b2⟩
+      · exact short (p1.trans q1) b1 b2 (by omega) (stops (by omega)) b3 (g2 q) g1 b4
+      obtain ⟨k3, m3, c1, c2⟩ := pay_run X hj (by omega) w2 U2 b2
+      exact .after ((p1.trans q1).trans c1) (fire h0 b1 (site_of X hj w3 U2) (site_of X hj (w3.trans o.2.2) U1).ext c2)
+    have kinds : FixedKind k ∨ ForkKind k := by cases k <;> first | exact .inl trivial | exact .inr trivial | cases o2
+    rcases kinds with hk | hk
+    · have e := go_fixed (ir := ir) (p := (drvInp plan).info) (T := T) (fuel := f) s hE hop hk hgt
+      rw [hop] at e
+      rw [e] at U ⊢
+      have hv : RegMacro.verdict st.vm k r0 r1 r2 a0 a1 = true := by cases k <;> first | rfl | exact hk.elim
+      have hp : opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1) = RegMacro.price ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) := by
+        rw [hv]
+        have : decodeMacroCu ca ≤ decodeMacroCu ct := by
+          cases k <;> first
+            | exact hk.elim
+            | (simp only [macroOperandOk, Bool.and_eq_true, decide_eq_true_eq] at o1; first | exact o1.2 | exact o1.1.2)
+        exact Nat.max_eq_left this
+      obtain ⟨g1, g2⟩ := mid (steps_ladder (L := []) (B := fixedIds ir (drvInp plan)) (enter s st.vm.pc) (st.vm.pc + ·) (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1) - 1)) U.of_go
+        fun {m1} h0 U3 p2 => by
+          obtain ⟨k2, m2, q1, q2⟩ := ladder_run X hj (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1) - 1) (by omega) w1 U3 (fun _ h => absurd h List.not_mem_nil) (posOf h0) p2
+          refine ⟨k2, m2, q1, q2.imp (fun ⟨i, c1, c2, c3, c4⟩ => ⟨i, c1, by omega, c3, ?_⟩) fun ⟨c1, c2⟩ => ⟨by omega, c2⟩⟩
+          have : RegMacro.stopAt k (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1).slotSpan (decodeMacroCu ct) (RegMacro.nextJcc ir st.vm.pc)
+              (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) st.vm.pc i = st.vm.pc + i := by cases k <;> first | rfl | exact hk.elim
+          rw [this]; exact c4
+      exact ⟨_, rfl, g1, g2⟩
+    · have e := go_cond (ir := ir) (p := (drvInp plan).info) (T := T) (fuel := f) s hE hop hk hgt
+      rw [hop] at e
+      rw [e] at U ⊢
+      have hgr := grew_forkCmp r0 r1 r2 a0 a1 k
+      obtain ⟨g1, g2⟩ := mid (steps_forked (B := fixedIds ir (drvInp plan)) (enter s st.vm.pc) (forkCmp r0 r1 r2 a0 a1 k) hgr (forkCc a0 k) _ (decodeMacroCu ca) (decodeMacroCu ct)) U.of_go
+        fun {m1} h0 U3 p2 => forked_run X hj pca pct (by omega) (by omega) (fork_decides arch.profile st.vm hk o1 _) hgr w1 U3 (posOf h0) p2
+      exact ⟨_, rfl, g1, g2⟩
 
 /-! ## The block -/
 

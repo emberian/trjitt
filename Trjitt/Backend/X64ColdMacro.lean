@@ -82,6 +82,17 @@ theorem sets_imm {p : PackedIrProg} {op : AluOp} {d : Reg} {imm : Int32} {f : UI
   rw [e]
   exact ⟨_, rfl, rfl, rfl⟩
 
+theorem sets_imm32 {p : PackedIrProg} {op : AluOp} {d : Reg} {imm : Int32} {f : UInt64 → UInt64} {tok : Token} (hd : d.toNat < 11)
+    (he : encodeColdInsn p.version (.alu32Imm op d imm) = some tok) (hf : ∀ a, evalAlu32 p.version op true a (sext32To64 imm) = some (f a)) :
+    Sets p d tok fun vm => f (vm.getReg d) := by
+  intro sys s hc hz
+  have hr : FitsNibbles (.alu32Imm op d imm) := RegsIn.fits (i := .alu32Imm op d imm) hd he
+  rw [token_step p sys tok hc hz, decode_encodeColdInsn _ _ hr he]
+  simp only [IrOpView.ofInsn, stepOpView]
+  have e : evalAlu32 p.version op true (({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg d) (sext32To64 imm) = some (f (s.vm.getReg d)) := hf _
+  rw [e]
+  exact ⟨_, rfl, rfl, rfl⟩
+
 theorem sets_mov {p : PackedIrProg} {d r : Reg} {tok : Token} (hd : d.toNat < 11) (hr : r.toNat < 11)
     (he : encodeColdInsn p.version (.alu64Reg .mov d r) = some tok) : Sets p d tok fun vm => vm.getReg r := by
   intro sys s hc hz
@@ -246,8 +257,12 @@ def macroInsns (p : PackedIrProg) (pc : Nat) : List Insn :=
     if decide (a.toNat < 64) && (decide (w.toNat < 32) && (isImm p (pc + 1) .rsh d (Int32.ofUInt32 a) &&
         isImm p (pc + 2) .and d (Int32.ofUInt32 ((1 <<< w) - 1)))) then
       [.alu64Reg .mov d s, .alu64Imm .rsh d (Int32.ofUInt32 a), .alu64Imm .and d (Int32.ofUInt32 ((1 <<< w) - 1))] else []
+  | .macroOp .ubfx64 2 2 2 d s _ _ a w =>
+    if d == s && (decide (a.toNat < 64) && (decide (w.toNat < 32) && isImm p (pc + 1) .and d (Int32.ofUInt32 ((1 <<< w) - 1)))) then
+      [.alu64Imm .rsh d (Int32.ofUInt32 a), .alu64Imm .and d (Int32.ofUInt32 ((1 <<< w) - 1))] else []
   | .macroOp .constUdiv64 1 1 1 d _ _ _ a b =>
-    if a &&& 1 == 0 && ((a &&& 2 != 0) == p.version.enablePqr && b != 0) then [.alu64Imm .div d (Int32.ofUInt32 b)] else []
+    if (a &&& 2 != 0) == p.version.enablePqr && b != 0 then [.alu64Imm (if a &&& 1 == 1 then .mod else .div) d (Int32.ofUInt32 b)] else []
+  | .macroOp .constUdiv32 1 1 1 d _ _ _ a b => if b != 0 then [.alu32Imm (if a &&& 1 == 1 then .mod else .div) d (Int32.ofUInt32 b)] else []
   | _ => []
 
 theorem step_macro {p : PackedIrProg} (sys : SyscallHandler) {t : PackedIrState} {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32}
@@ -369,9 +384,11 @@ theorem dec_sext3 (hs : p.getSlot pc = .macroOp .sextShift64 3 3 3 d s r2 r3 a a
     decodeColdIrSlot p pc false = .ok (1, encodeColdInsn p.version (.alu64Reg .mov d s)) := by head_dec hs lt hn
 theorem dec_ubfx (hs : p.getSlot pc = .macroOp .ubfx64 3 3 3 d s r2 r3 a a1) (lt : pc < p.numSlots) (hn : pc + 3 ≤ p.numSlots) :
     decodeColdIrSlot p pc false = .ok (1, encodeColdInsn p.version (.alu64Reg .mov d s)) := by head_dec hs lt hn
-theorem dec_udiv (hs : p.getSlot pc = .macroOp .constUdiv64 1 1 1 d s r2 r3 a a1) (lt : pc < p.numSlots) (ha : a &&& 1 = 0)
+theorem dec_ubfx2 (hs : p.getSlot pc = .macroOp .ubfx64 2 2 2 d s r2 r3 a a1) (lt : pc < p.numSlots) (hn : pc + 2 ≤ p.numSlots) :
+    decodeColdIrSlot p pc false = .ok (1, encodeColdInsn p.version (.alu64Imm .rsh d (Int32.ofUInt32 a))) := by head_dec hs lt hn
+theorem dec_udiv (hs : p.getSlot pc = .macroOp .constUdiv64 1 1 1 d s r2 r3 a a1) (lt : pc < p.numSlots)
     (hv : ((a &&& 2) != 0) = p.version.enablePqr) :
-    decodeColdIrSlot p pc false = .ok (1, encodeColdInsn p.version (.alu64Imm .div d (Int32.ofUInt32 a1))) := by
+    decodeColdIrSlot p pc false = .ok (1, encodeColdInsn p.version (.alu64Imm (if a &&& 1 == 1 then .mod else .div) d (Int32.ofUInt32 a1))) := by
   unfold decodeColdIrSlot
   rw [ite_eq_right (Nat.not_le.mpr lt), hs]
   refine (ite_eq_left (by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨⟨by decide, by decide⟩, lt⟩)).trans ?_
@@ -379,7 +396,12 @@ theorem dec_udiv (hs : p.getSlot pc = .macroOp .constUdiv64 1 1 1 d s r2 r3 a a1
       some (Insn.alu64Imm (if a &&& 1 == 1 then .mod else .div) d (Int32.ofUInt32 a1)) else none) with
     | some insn => Except.ok (1, encodeColdInsn p.version insn)
     | none => .ok (1, none)) = _
-  rw [hv, beq_self_eq_true, ite_eq_left rfl, ha]; rfl
+  rw [hv, beq_self_eq_true, ite_eq_left rfl]
+theorem dec_udiv32 (hs : p.getSlot pc = .macroOp .constUdiv32 1 1 1 d s r2 r3 a a1) (lt : pc < p.numSlots) :
+    decodeColdIrSlot p pc false = .ok (1, encodeColdInsn p.version (.alu32Imm (if a &&& 1 == 1 then .mod else .div) d (Int32.ofUInt32 a1))) := by
+  unfold decodeColdIrSlot
+  rw [ite_eq_right (Nat.not_le.mpr lt), hs]
+  exact ite_eq_left (by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨⟨by decide, by decide⟩, lt⟩)
 
 theorem sets_moves {l : List (Token × (VmState → UInt64))} (sets : ∀ x ∈ l, Sets p d x.1 x.2) : ∀ t ∈ l.map Prod.fst,
     ∀ (sys : SyscallHandler) (s : PackedIrState), s.coldMidBlock = false → Moved s.vm.pc 1 s (stepToken p sys t s false) := by
@@ -643,7 +665,38 @@ theorem fixed_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlot
       simp only [List.map_cons, List.map_nil, final]
       rw [wrote1_get _ (by show _ < (wrote1 _ _ _).regs.size; simpa [wrote1, VmState.setReg] using hsz), wrote1_get _ hsz]
       exact (ubfx_val ha hb _).symm
-  · -- a constant quotient
+  · -- `ubfx`, in place
+    rename_i d s r2 r3 a w hs
+    split at hl
+    case isFalse => exact no hl
+    rename_i h1
+    subst hl
+    replace h := (ite_eq_right (by simp)).symm.trans h
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h1
+    obtain ⟨rfl, ha, hb, h1⟩ := h1
+    replace h1 := isImm_sound h1
+    rw [hs] at ho
+    obtain ⟨hd, -, -⟩ := operands (.inr (.inr (.inr rfl))) ho
+    obtain ⟨t1, t2, rfl, e1, e2⟩ := toks2 h
+    obtain ⟨l1, w1⟩ := tail_word hw h1 ⟨_, _, _, rfl⟩ e2
+    refine MacroAt.of (d := d) [(t1, fun vm => vm.getReg d >>> (sext32To64 (Int32.ofUInt32 a) &&& 63)), (t2, fun vm => vm.getReg d &&& sext32To64 (Int32.ofUInt32 ((1 <<< w) - 1)))] (by simp) hd lt
+      ⟨lt, by rw [dec_ubfx2 hs lt l1, e1], l1, w1, trivial⟩ ?_ ?_ ?_ ?_
+    · intro t ht; simp only [List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false] at ht
+      rcases ht with rfl | rfl
+      · exact .insn (i := .alu64Imm .rsh d _) hd e1
+      · exact .insn (i := .alu64Imm .and d _) hd e2
+    · rw [hs]; exact ⟨rfl, rfl⟩
+    · intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      rcases hx with rfl | rfl
+      · exact sets_imm (f := fun x => x >>> (sext32To64 (Int32.ofUInt32 a) &&& 63)) hd e1 fun _ => rfl
+      · exact sets_imm (f := fun x => x &&& sext32To64 (Int32.ofUInt32 ((1 <<< w) - 1))) hd e2 fun _ => rfl
+    · intro sys t hpc hc hsz hz
+      subst hpc
+      refine ⟨_, ?_, step_macro sys hs lt hc hz⟩
+      simp only [List.map_cons, List.map_nil, final]
+      rw [wrote1_get _ hsz]
+      exact (ubfx_val ha hb _).symm
+  · -- a constant quotient or remainder
     rename_i d r1 r2 r3 a b hs
     split at hl
     case isFalse => exact no hl
@@ -651,7 +704,7 @@ theorem fixed_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlot
     subst hl
     replace h := (ite_eq_right (by simp)).symm.trans h
     simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq] at h1
-    obtain ⟨h1, h2, h3⟩ := h1
+    obtain ⟨h2, h3⟩ := h1
     rw [hs] at ho
     have hd : d.toNat < 11 := by
       simp only [IrOpView.operandOk, macroOperandOk, wregOk, Bool.and_eq_true, decide_eq_true_eq] at ho; omega
@@ -662,21 +715,49 @@ theorem fixed_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlot
       split
       · exact (zext_imm_ne h3).1
       · exact (zext_imm_ne h3).2
-    refine MacroAt.of (d := d) [(t1, fun vm => vm.getReg d / k)] (by simp) hd lt ⟨lt, by rw [dec_udiv hs lt h1 h2, e1], trivial⟩ ?_ ?_ ?_ ?_
+    refine MacroAt.of (d := d) [(t1, fun vm => if a &&& 1 == 1 then vm.getReg d % k else vm.getReg d / k)] (by simp) hd lt ⟨lt, by rw [dec_udiv hs lt h2, e1], trivial⟩ ?_ ?_ ?_ ?_
     · intro t ht; simp only [List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false] at ht
-      subst ht; exact .insn (i := .alu64Imm .div d _) hd e1
+      subst ht; exact .insn (i := .alu64Imm _ d _) hd e1
     · rw [hs]; exact ⟨rfl, rfl⟩
     · intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
       subst hx
-      refine sets_imm (f := fun x => x / k) hd e1 fun x => ?_
-      show (if (if true && p.version.enablePqr then zext32 _ else _) == 0 then none else some (x / (if true && p.version.enablePqr then zext32 _ else _))) = _
-      rw [Bool.true_and, ← h2, zext_imm, ← flag_bit]
-      exact ite_eq_right (by rw [beq_iff_eq]; exact hk)
+      refine sets_imm (f := fun x => if a &&& 1 == 1 then x % k else x / k) hd e1 fun x => ?_
+      have ek : (if (true && p.version.enablePqr) = true then zext32 (sext32To64 (Int32.ofUInt32 b)) else sext32To64 (Int32.ofUInt32 b)) = k := by
+        rw [Bool.true_and, ← h2, zext_imm, ← flag_bit]
+      have ez : (k == 0) = false := beq_eq_false_iff_ne.mpr hk
+      cases a &&& 1 == 1 <;> simp only [Bool.false_eq_true, ↓reduceIte, evalAlu64] <;> rw [ek, ez] <;> rfl
     · intro sys t hpc hc hsz hz
       subst hpc
       refine ⟨_, rfl, (step_macro sys hs lt hc hz).trans ?_⟩
-      show (if (k == 0) = true then _ else stepMacroFixed _ 1 (PackedIrState.setReg _ d (if (a &&& 1 == 1) = true then _ else t.vm.getReg d / k) _)) = _
-      rw [ite_eq_right (by rw [beq_iff_eq]; exact hk), h1]; rfl
+      show (if (k == 0) = true then _ else stepMacroFixed _ 1 (PackedIrState.setReg _ d (if (a &&& 1 == 1) = true then t.vm.getReg d % k else t.vm.getReg d / k) _)) = _
+      rw [ite_eq_right (by rw [beq_iff_eq]; exact hk)]; rfl
+  · -- the same in 32 bits
+    rename_i d r1 r2 r3 a b hs
+    split at hl
+    case isFalse => exact no hl
+    rename_i h3
+    subst hl
+    replace h := (ite_eq_right (by simp)).symm.trans h
+    rw [bne_iff_ne] at h3
+    rw [hs] at ho
+    have hd : d.toNat < 11 := by
+      simp only [IrOpView.operandOk, macroOperandOk, wregOk, Bool.and_eq_true, decide_eq_true_eq] at ho; omega
+    obtain ⟨t1, rfl, e1⟩ := toks1 h
+    have eb : (sext32To64 (Int32.ofUInt32 b)).toUInt32 = b := X64OpSimAlu32.sext32_toUInt32 _
+    have ez : (b == 0) = false := beq_eq_false_iff_ne.mpr h3
+    refine MacroAt.of (d := d) [(t1, fun vm => (if a &&& 1 == 1 then (vm.getReg d).toUInt32 % b else (vm.getReg d).toUInt32 / b).toUInt64)] (by simp) hd lt ⟨lt, by rw [dec_udiv32 hs lt, e1], trivial⟩ ?_ ?_ ?_ ?_
+    · intro t ht; simp only [List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false] at ht
+      subst ht; exact .insn (i := .alu32Imm _ d _) hd e1
+    · rw [hs]; exact ⟨rfl, rfl⟩
+    · intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      subst hx
+      refine sets_imm32 (f := fun x => (if a &&& 1 == 1 then x.toUInt32 % b else x.toUInt32 / b).toUInt64) hd e1 fun x => ?_
+      cases a &&& 1 == 1 <;> simp only [Bool.false_eq_true, ↓reduceIte, evalAlu32, eb, ez]
+    · intro sys t hpc hc hsz hz
+      subst hpc
+      refine ⟨_, rfl, (step_macro sys hs lt hc hz).trans ?_⟩
+      show (if (b == 0) = true then _ else stepMacroFixed _ 1 (PackedIrState.setReg _ d (UInt32.toUInt64 (if (a &&& 1 == 1) = true then _ else _)) _)) = _
+      rw [ez]; rfl
 
 /-! ## The paired load -/
 

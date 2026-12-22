@@ -1,5 +1,6 @@
 import Trjitt.Backend.X64NativeSteps
 import Trjitt.Backend.X64GuardParts
+import Trjitt.Backend.X64RegMacro
 
 /-!
 # What the emitter writes for a block copied slot by slot
@@ -19,6 +20,7 @@ open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep
 open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64SliceSim Trjitt.Backend.X64IsaLemmas
+open Trjitt.Backend.X64SymRun (macroCmp)
 
 /-! ## The pieces, with their stubs -/
 
@@ -36,38 +38,39 @@ def rungAt (s : EmitState) (k pc : Nat) : EmitState :=
   let s2 := s1.1.allocTarget
   (s2.1.withCb fun b => rung b k s1.2 s2.2).markTargetHere s2.2
 
-/-- The rungs `1 .. n` for the slots behind `pc`. -/
-def ladder (s : EmitState) (pc : Nat) : Nat → EmitState
+/-- The rungs `1 .. n`: with `i` units left the guest stops at slot `f i`. -/
+def ladder (s : EmitState) (f : Nat → Nat) : Nat → EmitState
   | 0 => s
-  | n + 1 => rungAt (ladder s pc n) (n + 1) (pc + (n + 1))
+  | n + 1 => rungAt (ladder s f n) (n + 1) (f (n + 1))
 
 /-- The emitter's loop over the rungs. -/
-theorem ladder_eq (s : EmitState) (pc cost : Nat) (f : Nat → EmitState → Id (ForInStep EmitState))
-    (hf : ∀ k t, f k t = pure (.yield (rungAt t k (pc + k)))) :
-    (forIn [1:cost] s f : Id EmitState).run = ladder s pc (cost - 1) := by
+theorem ladder_eq (s : EmitState) (f : Nat → Nat) (cost : Nat) (g : Nat → EmitState → Id (ForInStep EmitState))
+    (hg : ∀ k t, g k t = pure (.yield (rungAt t k (f k)))) :
+    (forIn [1:cost] s g : Id EmitState).run = ladder s f (cost - 1) := by
   rw [Std.Legacy.Range.forIn_eq_forIn_range']
   have e : Std.Legacy.Range.size [1:cost] = cost - 1 := by simp [Std.Legacy.Range.size]
   rw [e]
-  have key : ∀ m k, (forIn (List.range' (k + 1) m 1) (ladder s pc k) f : Id EmitState).run = ladder s pc (k + m) := by
+  have key : ∀ m k, (forIn (List.range' (k + 1) m 1) (ladder s f k) g : Id EmitState).run = ladder s f (k + m) := by
     intro m
     induction m with
     | zero => intro k; rfl
     | succ m ih =>
       intro k
-      rw [List.range'_succ, List.forIn_cons, hf]
-      show (forIn (List.range' (k + 1 + 1) m 1) (ladder s pc (k + 1)) f : Id EmitState).run = _
+      rw [List.range'_succ, List.forIn_cons, hg]
+      show (forIn (List.range' (k + 1 + 1) m 1) (ladder s f (k + 1)) g : Id EmitState).run = _
       rw [ih (k + 1), show k + 1 + m = k + (m + 1) by omega]
   have := key (cost - 1) 0
   rw [Nat.zero_add, Nat.zero_add] at this
   exact this
 
-/-- Behind a comparison and branch written by `cmp` on condition `cc`: the rungs of either outcome, then the whole price is taken. -/
-def forked (s : EmitState) (cmp : CodeBuf → CodeBuf) (cc : X64Cond) (pc ca ct : Nat) : EmitState :=
+/-- Behind a comparison and branch written by `cmp` on condition `cc`: the rungs of either outcome `t`, to the slots `f t`, then the whole price
+    is taken. -/
+def forked (s : EmitState) (cmp : CodeBuf → CodeBuf) (cc : X64Cond) (f : Bool → Nat → Nat) (ca ct : Nat) : EmitState :=
   let t := s.allocTarget
   let r := t.1.allocTarget
-  let s1 := ladder (r.1.withCb fun b => emitJccFixup (cmp b) cc t.2) pc (ca - 1)
+  let s1 := ladder (r.1.withCb fun b => emitJccFixup (cmp b) cc t.2) (f false) (ca - 1)
   let s2 := (s1.withCb fun b => emitJmpFixup b r.2).markTargetHere t.2
-  (ladder s2 pc (ct - 1)).markTargetHere r.2
+  (ladder s2 (f true) (ct - 1)).markTargetHere r.2
 
 /-! ## The loop, slot by slot -/
 
@@ -115,14 +118,14 @@ theorem span_eq (k : MacroKind) (sp ct ca r0 r1 r2 r3 : UInt8) (a0 a1 : UInt32) 
 
 /-- The macros of a fixed price that the copy expands. -/
 def FixedKind : MacroKind → Prop
-  | .leaImm64 | .zextShift64 | .sextShift64 | .ubfx64 => True
+  | .rot64Imm | .rot32Imm | .leaImm64 | .zextShift64 | .sextShift64 | .ubfx64 | .shiftAdd64 | .constUdiv64 | .constUdiv32 => True
   | _ => False
 
 theorem go_fixed (h : pc < e) {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32}
     (hs : ir.getSlot pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1) (hk : FixedKind k) (h1 : ¬ opCuMax (ir.getSlot pc) ≤ 1) :
     emitX64ColdOocDesc.go ir p e T pc (fuel + 1) s =
       emitX64ColdOocDesc.go ir p e T (pc + (ir.getSlot pc).slotSpan) fuel
-        (slowOp ir p ((ladder (enter s pc) pc (opCuMax (ir.getSlot pc) - 1)).withCb fun b => pay b (opCuMax (ir.getSlot pc))) pc) := by
+        (slowOp ir p ((ladder (enter s pc) (pc + ·) (opCuMax (ir.getSlot pc) - 1)).withCb fun b => pay b (opCuMax (ir.getSlot pc))) pc) := by
   rw [hs] at h1 ⊢
   rw [emitX64ColdOocDesc.go, ite_eq_right (Nat.not_le.mpr h)]
   unfold slowOp
@@ -132,49 +135,61 @@ theorem go_fixed (h : pc < e) {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0
   cases k <;> first
     | exact hk.elim
     | (simp only [hs, h2, h1, Bool.false_eq_true, ↓reduceIte]
-       rw [← ladder_eq (enter s pc) pc _ _ (fun k t => rfl)]
+       rw [← ladder_eq (enter s pc) (pc + ·) _ _ (fun k t => rfl)]
        rfl)
 
 /-- The comparison a conditional macro's copy makes, and its condition. -/
-def forkCmp (r1 r2 : UInt8) (a0 a1 : UInt32) : MacroKind → CodeBuf → CodeBuf
-  | .csel64, b => if ((a0 >>> 8) &&& 1) == 1 then emitX64Cmp64Imm b (jmpCondOfU8 a0.toUInt8) r1 (Int32.ofUInt32 a1)
-      else emitX64Cmp64Reg b (jmpCondOfU8 a0.toUInt8) r1 (a0 >>> 16).toUInt8
-  | .boolCset64, b => if ((a0 >>> 8) &&& 1) == 1 then emitX64Cmp64Imm b (jmpCondOfU8 a0.toUInt8) r1 (Int32.ofUInt32 a1)
-      else emitX64Cmp64Reg b (jmpCondOfU8 a0.toUInt8) r1 r2
+def forkCmp (r0 r1 r2 : UInt8) (a0 a1 : UInt32) : MacroKind → CodeBuf → CodeBuf
+  | .csel64, b => macroCmp b r1 (a0 >>> 16).toUInt8 a0 a1
+  | .boolCset64, b => macroCmp b r1 r2 a0 a1
+  | .satSub64, b => emitX64Cmp64Reg b .ge r1 r2
+  | .uMin64, b => emitX64Cmp64Reg b .lt r1 r2
   | .uMax64, b => emitX64Cmp64Reg b .gt r1 r2
-  | _, b => emitX64Cmp64Reg b .lt r1 r2
+  | .u128Add, b =>
+    let s := resolveGuestSrc (emitLoadGuestReg b rax r0) r2 rcx
+    emitAlu64rr (emitAlu64rr s.1 .add rax s.2) .cmp rax s.2
+  | _, b => emitX64Cmp64Reg b .ge r0 r2
 
 def forkCc (a0 : UInt32) : MacroKind → X64Cond
   | .csel64 | .boolCset64 => jmpCondToX64 (jmpCondOfU8 a0.toUInt8)
+  | .uMin64 => .b
   | .uMax64 => .a
-  | _ => .b
+  | _ => .ae
 
 /-- The macros whose price depends on a comparison. -/
 def ForkKind : MacroKind → Prop
-  | .csel64 | .boolCset64 | .uMin64 | .uMax64 => True
+  | .csel64 | .boolCset64 | .satSub64 | .uMin64 | .uMax64 | .u128Add | .u128Sub => True
   | _ => False
 
 theorem go_cond (h : pc < e) {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32}
-    (hs : ir.getSlot pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1) (hk : ForkKind k) (h1 : ¬ opCuMax (ir.getSlot pc) ≤ 1)
-    (hsp : (if sp.toNat == 0 then 1 else sp.toNat) ≠ 4) :
+    (hs : ir.getSlot pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1) (hk : ForkKind k) (h1 : ¬ opCuMax (ir.getSlot pc) ≤ 1) :
     emitX64ColdOocDesc.go ir p e T pc (fuel + 1) s =
       emitX64ColdOocDesc.go ir p e T (pc + (ir.getSlot pc).slotSpan) fuel
-        (slowOp ir p ((forked (enter s pc) (forkCmp r1 r2 a0 a1 k) (forkCc a0 k) pc (decodeMacroCu ca) (decodeMacroCu ct)).withCb
+        (slowOp ir p ((forked (enter s pc) (forkCmp r0 r1 r2 a0 a1 k) (forkCc a0 k)
+          (fun t => RegMacro.stopAt k (ir.getSlot pc).slotSpan (decodeMacroCu ct) (RegMacro.nextJcc ir pc) t pc) (decodeMacroCu ca) (decodeMacroCu ct)).withCb
           fun b => pay b (opCuMax (ir.getSlot pc))) pc) := by
   rw [hs] at h1 ⊢
   rw [emitX64ColdOocDesc.go, ite_eq_right (Nat.not_le.mpr h)]
   unfold slowOp
   have h2 : (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1 == .empty) = false := rfl
-  have e1 := span_eq k sp ct ca r0 r1 r2 r3 a0 a1
-  have h4 : ((if sp.toNat == 0 then 1 else sp.toNat) == 4) = false := beq_eq_false_iff_ne.mpr hsp
-  rw [← e1]
+  have h3 : (k == .pubkeyEqBranch) = false := by cases k <;> first | rfl | exact hk.elim
+  have hd : ∀ c, decodeMacroCuX64 c = decodeMacroCu c := fun _ => rfl
+  rw [← span_eq k sp ct ca r0 r1 r2 r3 a0 a1]
   unfold forked
   dsimp only
-  cases k <;> first
+  cases k
+  all_goals first
     | exact hk.elim
-    | (simp only [hs, h2, h1, h4, Bool.false_eq_true, ↓reduceIte]
-       rw [← ladder_eq _ pc (decodeMacroCu ca) _ (fun k t => rfl), ← ladder_eq _ pc (decodeMacroCu ct) _ (fun k t => rfl)]
-       rfl)
+    | (simp only [hs, h2, h1, h3, Bool.false_eq_true, ↓reduceIte]
+       rw [← ladder_eq _ (RegMacro.stopAt _ (if sp.toNat == 0 then 1 else sp.toNat) (decodeMacroCu ct) (RegMacro.nextJcc ir pc) false pc) (decodeMacroCu ca) _
+           (fun _ _ => rfl),
+         ← ladder_eq _ (RegMacro.stopAt _ (if sp.toNat == 0 then 1 else sp.toNat) (decodeMacroCu ct) (RegMacro.nextJcc ir pc) true pc) (decodeMacroCu ct) _
+           (fun _ _ => rfl)]
+       unfold forkCmp forkCc
+       simp only [bind_pure, hd, enter, rungAt, door, rung, pay, RegMacro.stopAt, RegMacro.nextJcc, Bool.and_true, Bool.and_false, Bool.false_and,
+         Bool.false_eq_true, ↓reduceIte])
+  case u128Sub => generalize ir.getSlot (pc + 1) = next; cases next <;> rfl
+  all_goals rfl
 
 end Go
 

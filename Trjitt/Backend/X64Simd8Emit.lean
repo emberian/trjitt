@@ -111,11 +111,6 @@ def R15 : Nat := 15
 
 /-- `zmm` holding the compute meter. -/
 def zCu : Nat := 11
-/-- Scratch vectors beyond the two the lane-operation selection uses (`zT0`, `zT1`). -/
-def zT2 : Nat := 18
-def zT3 : Nat := 19
-def zT4 : Nat := 20
-def zT5 : Nat := 21
 
 /-! ## Emission state -/
 
@@ -256,7 +251,7 @@ def binEvex : LBin → EvexOp
 
 /-- Encode one lane operation of `Simd8Select`. A masked operation is merge-masked with the
     current-lane opmask in split mode and unmasked in unified mode, where every running lane is
-    current. `bswap` goes through `zT2`, which the selection never names. -/
+    current. `bswap` goes through `zT2`, which no selection containing it names. -/
 def emitLOp (m : Mode) : LOp → M Unit
   | .bin op dst a b masked => vop (binEvex op) dst a b (if masked then m.k else 0)
   | .sh op dst a n masked =>
@@ -322,37 +317,20 @@ def tileCheck (m : Mode) (mem : Mem) (l : UInt32) : M Unit := do
   raw (vexRR Op.kortestb · 2 0 2)
   jccL .ne l
 
-/-- Constant vector with the low `w` bytes set in every lane (`w < 8`). -/
-def widthMask (w : Nat) : Nat := if w == 1 then zM8 else if w == 2 then zM16 else zM32
+/-- Encode one operation of a memory-access selection on the line at `line`. -/
+def emitMOp (m : Mode) (line : Mem) : MOp → M Unit
+  | .load dst masked => raw (evexRM Op.vmovdqa64Ld · dst 0 line (if masked then m.k else 0))
+  | .loadAnd dst msk masked => raw (evexRM Op.vpandq · dst msk line (if masked then m.k else 0))
+  | .loadShr dst n masked =>
+    raw (evexRMI Op.vpshiftqImm · Op.extSrl dst line n (if masked then m.k else 0))
+  | .store src masked => raw (evexRM Op.vmovdqa64St · src 0 line (if masked then m.k else 0))
+  | .blend dst v msk masked =>
+    raw (evexRRI Op.vpternlogq · dst v msk 0xD8 (if masked then m.k else 0))
+  | .cntShl dst a => raw (evexRR Op.vpsllqX · dst a zT3)
+  | .cntShr dst a => raw (evexRR Op.vpsrlqX · dst a zT3)
+  | .lane op => emitLOp m op
 
-/-- Load `w` bytes from the line at `line`, starting `byteOff` bytes into each lane, into guest
-    register `d`. `byteOff + w ≤ 8`. -/
-def loadLine (m : Mode) (w : Nat) (d : Nat) (line : Mem) (byteOff : Nat) : M Unit := do
-  if w == 8 then
-    raw (evexRM Op.vmovdqa64Ld · d 0 line m.k)
-  else if byteOff == 0 then
-    raw (evexRM Op.vpandq · d (widthMask w) line m.k)
-  else if byteOff + w == 8 then
-    raw (evexRMI Op.vpshiftqImm · Op.extSrl d line (8 * byteOff) m.k)
-  else
-    raw (evexRMI Op.vpshiftqImm · Op.extSrl zT2 line (8 * byteOff))
-    vrr Op.vpandq d zT2 (widthMask w) m.k
-
-/-- Store the low `w` bytes of `src` into the line at `line`, `byteOff` bytes into each lane. -/
-def storeLine (m : Mode) (w : Nat) (src : Nat) (line : Mem) (byteOff : Nat) : M Unit := do
-  if w == 8 then
-    raw (evexRM Op.vmovdqa64St · src 0 line m.k)
-  else
-    let (v, msk) ← (do
-      if byteOff == 0 then pure (src, widthMask w)
-      else
-        vshiftI Op.vpshiftqImm Op.extSll zT3 src (8 * byteOff)
-        vshiftI Op.vpshiftqImm Op.extSll zT4 (widthMask w) (8 * byteOff)
-        pure (zT3, zT4) : M (Nat × Nat))
-    raw (evexRM Op.vmovdqa64Ld · zT2 0 line)
-    -- zT2 := msk ? v : zT2
-    raw (evexRRI Op.vpternlogq · zT2 v msk 0xD8 m.k)
-    raw (evexRM Op.vmovdqa64St · zT2 0 line)
+def emitMOps (m : Mode) (line : Mem) (ops : List MOp) : M Unit := ops.forM (emitMOp m line)
 
 /-- Value stored by a store instruction. -/
 inductive StoreSrc where
@@ -407,23 +385,16 @@ def memDynamic (m : Mode) (w : Nat) (base : Nat) (off : Int) (isStore : Bool)
   if w == 8 then
     if isStore then
       let s ← storeSrcReg src
-      storeLine m 8 s line 0
-    else loadLine m 8 d line 0
+      emitMOps m line (storeSel 8 s 0)
+    else emitMOps m line (loadSel 8 d 0)
   else
     -- shift count := 8 * (address mod 8), in the low quadword of an xmm
     shlI32 RDX 3
     raw (evexRR Op.vmovqFromGpr · zT3 0 RDX)
     if isStore then
       let s ← storeSrcReg src
-      raw (evexRR Op.vpsllqX · zT4 s zT3)
-      raw (evexRR Op.vpsllqX · zT1 (widthMask w) zT3)
-      raw (evexRM Op.vmovdqa64Ld · zT2 0 line)
-      raw (evexRRI Op.vpternlogq · zT2 zT4 zT1 0xD8 m.k)
-      raw (evexRM Op.vmovdqa64St · zT2 0 line)
-    else
-      raw (evexRM Op.vmovdqa64Ld · zT2 0 line)
-      raw (evexRR Op.vpsrlqX · zT2 zT2 zT3)
-      vrr Op.vpandq d zT2 (widthMask w) m.k
+      emitMOps m line (storeDynSel w s)
+    else emitMOps m line (loadDynSel w d)
 
 /-- Establish `rbp` (arena offset of `r10`) and `r13` (its tile) for this block, or jump to
     `deopt`, when the lanes' frame pointers differ or are not a 64-byte-aligned stack address. -/
@@ -457,8 +428,8 @@ def memFrame (m : Mode) (w : Nat) (off : Int) (isStore : Bool) (d : Nat) (src : 
     let line : Mem := { base := R12, index := some RBP, scale := 3, disp := 64 * (off / 8) }
     if isStore then
       let s ← storeSrcReg src
-      storeLine m w s line byteOff
-    else loadLine m w d line byteOff
+      emitMOps m line (storeSel w s byteOff)
+    else emitMOps m line (loadSel w d byteOff)
 
 /-! ## Block emission -/
 

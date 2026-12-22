@@ -92,6 +92,7 @@ import Trjitt.Backend.X64Emit
 import Trjitt.Emit.X64Avx512Encoder
 import Trjitt.Backend.Simd8Select
 import Trjitt.Backend.Simd8SelectSound
+import Trjitt.Backend.Simd8MemCtrlProofs
 import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Backend.X64ProofBase
@@ -105,6 +106,7 @@ import Trjitt.Backend.X64LazySound
 import Trjitt.Backend.X64LazyLinked
 import Trjitt.Backend.X64LazyEmitProofs
 import Trjitt.Backend.X64LazyBlockProofs
+import Trjitt.Backend.X64LazyBlockFormProofs
 import Trjitt.Backend.X64LazySteps
 import Trjitt.Backend.X64LazyMeterProofs
 import Trjitt.Backend.X64LazyStackProofs
@@ -116,6 +118,11 @@ import Trjitt.Backend.X64LazyAccessProofs
 import Trjitt.Backend.X64LazyLinkProofs
 import Trjitt.Backend.X64LazyAppends
 import Trjitt.Backend.X64LazyLayoutProofs
+import Trjitt.Backend.X64LazyPatchProofs
+import Trjitt.Backend.X64LazyStageProofs
+import Trjitt.Backend.X64LazyProbeTable
+import Trjitt.Backend.X64LazyProbeProofs
+import Trjitt.Backend.X64LazyRuntimePlacement
 import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.TargetAdequacy
 import Trjitt.Backend.ColdStepperProofs

@@ -755,7 +755,7 @@ instance appends_emitX64InitRegionTables {b₀ : CodeBuf} (ver : Version) (cfg :
 
 /-- The three shared runtime helpers that back-patch their own rel8/rel32 fields in place
     (`ByteArray.set!` / `patchI32LE` at offsets inside their own code). They only ever touch
-    bytes they emitted, but that is not proved here; results that need it take this record. -/
+    bytes they emitted: `patchingHelpersAppend` in `X64LazyPatchProofs`. -/
 structure PatchingHelpersAppend : Prop where
   syscallTramp : ∀ (b : CodeBuf) (t : FixedTargets), Appends AnyId b (emitX64SyscallTramp b t)
   translate : ∀ (ver : Version) (cfg : AgaveConfig) (wr : Bool) (b : CodeBuf) (r? : Option UInt32),

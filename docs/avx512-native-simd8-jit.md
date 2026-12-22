@@ -111,24 +111,28 @@ displacement.
 ## What is proved, and what is tested
 
 `Trjitt/Backend/Simd8Select.lean` is the choice of AVX-512 instructions for each ALU
-instruction and branch predicate, as data; the emitter encodes exactly those lists.
-`Trjitt/Backend/Simd8SelectSound.lean` proves, against a per-lane model of the instructions
+instruction, branch predicate and access to an arena line, as data; the emitter encodes exactly
+those lists. Two modules prove things about it, against a per-lane model of the instructions
 written from the Intel SDM:
 
 | Theorem | Statement |
 | --- | --- |
 | `alu64Sel_active`, `alu64Sel_frame` | in a lane whose mask bit is set, the selected operations leave `evalAlu64` in the destination and change no other guest register |
 | `alu64Sel_inactive` | in a lane whose mask bit is clear they change no guest register |
-| `alu32Sel_active` | the same for `evalAlu32`, for `add`, `sub`, `or`, `and`, `xor`, `neg`, `mov` |
+| `alu32Sel_active`, `alu32Sel_frame`, `alu32Sel_inactive` | the same for `evalAlu32`, for every operation the selection covers |
 | `endianSel_active`, `endianSel_frame`, `endianSel_inactive` | the same for `evalEndian` |
-| `jccSel_eval64`, `jccSel_eval32_eq` | the selected predicate is `evalJcc64` (all eleven conditions) and `evalJcc32` for equality |
-| `alu64_lanes8` | eight lanes under an opmask are eight independent machines |
+| `jccSel_eval64`, `jccSel_eval32` | the selected predicate is `evalJcc64` / `evalJcc32`, for all eleven conditions |
+| `loadSel_sound`, `storeSel_sound`, `loadDynSel_sound`, `storeDynSel_sound` | an access to one line reads or writes exactly the addressed bytes of the lanes in the mask |
+| `LaneMem.load`, `LaneMem.store_sound` | on a present (storable) column that is the scalar `GuestMem.load` (`store`), and the arena still describes every lane's memory afterwards |
+| `tileCheck_sound`, `uniformBase_sound`, `allTaken_sound`, `rejoin_sound`, `cuShort_sound` | what each opmask test in the emitted code establishes |
+| `bodyStep_sound`, `debit_lane`, `terminator_sound` | a body instruction, the block debit and a branch are, in each lane, the scalar steps of that lane's machine |
+| `native_block_sound`, `native_run_sound` | any sequence of native blocks, unified or split, takes each running lane along its own `Sbpf.runFuel` trace |
 
-Not proved: the remaining 32-bit selections (`mul`, shifts, the other 32-bit predicates), that
-the processor behaves as the per-lane model says, that the bytes are those instructions (the
-`llvm-mc` comparison covers that), and everything outside ALU and branch predicates: memory,
-control transfer, metering and the runtime. There is no machine-checked statement about a
-whole execution; that part rests on the tests below.
+Not proved: that the processor behaves as the per-lane model says; that the bytes are those
+instructions (the `llvm-mc` comparison covers that); that the emitted block code performs the
+steps the `NativeBlock` relation lists, which was written by reading the emitter; and the
+runtime: tile fills, lanes finished instruction by instruction, calls and returns, and everything
+else it executes. Those parts rest on the tests below.
 
 `tests/simd8_conformance.c` runs every case on the 8-lane backend and on two references:
 
@@ -161,6 +165,7 @@ block, syscalls that write cached memory, a copy-on-write external region, and r
 | --- | --- |
 | `Trjitt/Emit/X64Avx512Encoder.lean` | `EVEX` / opmask encoder and its theorems |
 | `Trjitt/Backend/Simd8Select.lean`, `Simd8SelectSound.lean` | instruction selection, per-lane model, soundness |
+| `Trjitt/Backend/Simd8MemCtrlProofs.lean` | arena accesses, metering, split and rejoin, whole runs |
 | `Trjitt/Backend/X64Simd8Emit.lean` | the compiler: blocks, memory, dispatcher, image format |
 | `Trjitt/Simd8Image.lean` | `lake exe trjitt-simd8-image`: ELF to image file |
 | `ffi/trjitt_simd8.c`, `ffi/trjitt_simd8.h` | runtime: image loader, arena, scalar step, entry points |

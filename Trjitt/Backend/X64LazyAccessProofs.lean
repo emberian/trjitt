@@ -1470,6 +1470,24 @@ def probeRetOff (b : CodeBuf) (reg : Fin 10) (minOff : Int32) (spanArg : Option 
   o + ((emitProbeArgs (emitX64WinStart b rdx reg.val.toUInt8 minOff) spanArg args).bytes.size -
     b.bytes.size) + 5
 
+/-- An address below `2^47` is canonical in either paging mode. -/
+theorem canonical_of_lt (la57 : Bool) (a : Addr) (h : a.toNat < 2 ^ 47) :
+    Addr.canonical la57 a = true := by
+  unfold Addr.canonical
+  cases la57 with
+  | false =>
+    have htop : a >>> 47 = 0#64 := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow]
+      exact Nat.div_eq_of_lt h
+    simp [htop]
+  | true =>
+    have htop : a >>> 56 = 0#64 := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow]
+      exact Nat.div_eq_of_lt (by omega)
+    simp [htop]
+
 /-- The state a probe helper is entered in. -/
 structure ProbeEntry (prof : Profile) (arena : NativeArena) (buf : ByteArray) (vm : VmState)
     (s : State) (probeAddr retAddr : Addr) (vaddr : UInt64) (spanArg : Option UInt32)
@@ -1487,6 +1505,9 @@ structure ProbeEntry (prof : Profile) (arena : NativeArena) (buf : ByteArray) (v
   ret     : ZellicX86.ofBytesLE 64
     (readBytes s.proc.mm.mem (Addr.add arena.hostSpSpan.base (spOff - 8)) 8) = retAddr
   shstk   : s.thread.shstk = none
+  spLo    : 8 ≤ spOff
+  spHi    : spOff ≤ arena.hostSpSpan.len
+  retCan  : Addr.canonical prof.feat.la57 retAddr = true
 
 /-- **A probe call site reaches the probe.** From a state related to `vm`, the address
     computation, argument loads and linked call arrive at the helper with the guest address in
@@ -1518,6 +1539,18 @@ theorem probeCall_reaches_entry (prof : Profile) (arena : NativeArena) (buf : By
   have hleW : b.bytes.size ≤ (emitX64WinStart b rdx reg.val.toUInt8 minOff).bytes.size :=
     hcode.start.1
   have hleA := (isPrefix_emitProbeArgs (emitX64WinStart b rdx reg.val.toUInt8 minOff) spanArg args).1
+  have hretCan : Addr.canonical prof.feat.la57
+      (Addr.add arena.codeSpan.base (probeRetOff b reg minOff spanArg args o)) = true := by
+    obtain ⟨d, hsl, -, -⟩ := hcode.call
+    have h5 : ((callRel32 d).map byteToU8).length = 5 := rfl
+    have hle := hsl.1
+    rw [h5] at hle
+    have hcc := hdisj.code_canonical
+    unfold HostSpan.canonicalLa48 la48UserLimit at hcc
+    apply canonical_of_lt
+    unfold probeRetOff
+    simp only [Addr.add, BitVec.toNat_add, BitVec.toNat_ofNat]
+    omega
   have h2 : ExecSteps prof (1 + probeArgSteps spanArg) s (fun sA => ∃ sW : State,
       (StateAtFlags s sW
         (Addr.add arena.codeSpan.base
@@ -1576,7 +1609,7 @@ theorem probeCall_reaches_entry (prof : Profile) (arena : NativeArena) (buf : By
     generalize ZellicX86.toBytesLE
       (Addr.add arena.codeSpan.base (probeRetOff b reg minOff spanArg args o)) 8 = bs at hmem1 hblen
     have hinT : (spOff - 8) + bs.length ≤ arena.hostSpSpan.len := by rw [hblen]; omega
-    refine ⟨⟨hrip1, ?_, ⟨htf1, hrel.2.1, fun i => ?_⟩, hac1, ?_, ?_, ?_, ?_, ?_, ?_, hret, ?_⟩,
+    refine ⟨⟨hrip1, ?_, ⟨htf1, hrel.2.1, fun i => ?_⟩, hac1, ?_, ?_, ?_, ?_, ?_, ?_, hret, ?_, hsp_lo, hsp_hi, hretCan⟩,
       hpk1.trans hpkA, hkeepAll, ?_⟩
     · exact loadedX64_writeBytes_disjoint_span (targetSpan := arena.hostSpSpan)
         (codeSpan := arena.codeSpan) (off := spOff - 8) (bs := bs) hmem1 hpk1 hnaA

@@ -570,6 +570,248 @@ theorem scanRun_bounds (ir : PackedIrProg) (pc refund : Nat) (first : MemAccess)
     ⟨Int.le_refl _, Int.le_refl _, hw, Nat.le_refl _, Nat.lt_succ_self _⟩
   exact ⟨key.1, key.2.1, key.2.2.1, key.2.2.2.1⟩
 
+/-- A loop invariant `I` kept by every `yield`, and a postcondition `Q` every `done` establishes
+    and `I` implies: `Q` holds of the result of a `for` loop in `Id`. -/
+theorem list_forIn_id_post {α β : Type} (I Q : β → Prop) (f : α → β → Id (ForInStep β))
+    (hIQ : ∀ b, I b → Q b)
+    (hstep : ∀ a b, I b → (match f a b with | .done x => Q x | .yield x => I x)) :
+    ∀ (l : List α) (init : β), I init → Q (forIn (m := Id) l init f)
+  | [], init, h => hIQ init h
+  | a :: l, init, h => by
+    rw [List.forIn_cons]
+    have hs := hstep a init h
+    cases hfa : f a init with
+    | done x => rw [hfa] at hs; exact hs
+    | yield x => rw [hfa] at hs; exact list_forIn_id_post I Q f hIQ hstep l x hs
+
+/-- The slot `k` instructions after `pc` on the fall-through path: the slots `emitRunLoop`
+    visits. -/
+def slotAfter (ir : PackedIrProg) (pc : Nat) : Nat → Nat
+  | 0 => pc
+  | k + 1 => slotAfter ir pc k + opSlotAdvance (decoded ir (slotAfter ir pc k))
+
+theorem opSlotAdvance_pos (op : IrOpView) : 0 < opSlotAdvance op := by
+  cases op <;> simp only [opSlotAdvance] <;> first | omega | (split <;> simp_all <;> omega)
+
+theorem slotAfter_lt_succ (ir : PackedIrProg) (pc k : Nat) :
+    slotAfter ir pc k < slotAfter ir pc (k + 1) := by
+  have := opSlotAdvance_pos (decoded ir (slotAfter ir pc k))
+  simp only [slotAfter]; omega
+
+theorem slotAfter_mono (ir : PackedIrProg) (pc : Nat) {j k : Nat} (h : j ≤ k) :
+    slotAfter ir pc j ≤ slotAfter ir pc k := by
+  induction h with
+  | refl => exact Nat.le_refl _
+  | step _ ih => exact Nat.le_trans ih (Nat.le_of_lt (slotAfter_lt_succ ir pc _))
+
+/-- What the run `r` guarantees about the instruction at slot `q`, for accesses through the base
+    register of `first`. -/
+structure RunCovers (ir : PackedIrProg) (first : MemAccess) (r : AccessRun) (q : Nat) : Prop where
+  /-- An access uses the probed base, lies in the probed span, and its mode was probed. -/
+  access : ∀ m, access? (decoded ir q) = some m →
+    m.base = first.base ∧ r.lo ≤ m.off ∧ m.stop ≤ r.hi ∧ r.mode ||| m.mode = r.mode
+  /-- Before the last access nothing redefines the base. -/
+  keep : q < r.last → written (decoded ir q) ≠ first.base
+  /-- An instruction that is not an access leaves the window registers alone. -/
+  clean : access? (decoded ir q) = none → (opClobbersWinRegs (decoded ir q)).1 = false
+
+/-- The scan's loop invariant: it has passed the first `k` slots, all covered, and stands at
+    slot `k`. -/
+def ScanInv (ir : PackedIrProg) (pc : Nat) (first : MemAccess) (s : AccessRun × Nat) : Prop :=
+  ∃ k, s.2 = slotAfter ir (pc + 1) k ∧ s.1.last < s.2 ∧
+    (s.1.last = pc ∨ ∃ j, j < k ∧ s.1.last = slotAfter ir (pc + 1) j) ∧
+    s.1.lo ≤ first.off ∧ first.stop ≤ s.1.hi ∧ s.1.mode ||| first.mode = s.1.mode ∧
+    ∀ j, j < k → RunCovers ir first s.1 (slotAfter ir (pc + 1) j) ∧
+      written (decoded ir (slotAfter ir (pc + 1) j)) ≠ first.base
+
+/-- What holds of the run the scan returns. -/
+def ScanPost (ir : PackedIrProg) (pc : Nat) (first : MemAccess) (s : AccessRun × Nat) : Prop :=
+  (s.1.last = pc ∨ ∃ j, s.1.last = slotAfter ir (pc + 1) j) ∧
+    s.1.lo ≤ first.off ∧ first.stop ≤ s.1.hi ∧ s.1.mode ||| first.mode = s.1.mode ∧
+    ∀ j, slotAfter ir (pc + 1) j ≤ s.1.last → RunCovers ir first s.1 (slotAfter ir (pc + 1) j)
+
+theorem lt_of_slotAfter_lt {ir : PackedIrProg} {pc j k : Nat}
+    (h : slotAfter ir pc j < slotAfter ir pc k) : j < k := by
+  rcases Nat.lt_or_ge j k with h1 | h1
+  · exact h1
+  · have := slotAfter_mono ir pc (j := k) (k := j) h1; omega
+
+theorem ScanInv.post {ir : PackedIrProg} {pc : Nat} {first : MemAccess} {s : AccessRun × Nat}
+    (h : ScanInv ir pc first s) : ScanPost ir pc first s := by
+  obtain ⟨k, hcur, hlt, hlast, hlo, hhi, hm, hall⟩ := h
+  refine ⟨hlast.imp id fun ⟨j, _, hj⟩ => ⟨j, hj⟩, hlo, hhi, hm, fun j hj => ?_⟩
+  exact (hall j (lt_of_slotAfter_lt (ir := ir) (pc := pc + 1) (by omega))).1
+
+theorem mode_or_or (a b c : UInt8) (h : a ||| c = a) : (a ||| b) ||| c = a ||| b := by
+  rw [UInt8.or_assoc, UInt8.or_comm b c, ← UInt8.or_assoc, h]
+
+theorem mode_or_self (a b : UInt8) : (a ||| b) ||| b = a ||| b := by
+  rw [UInt8.or_assoc, UInt8.or_self]
+
+/-- Widening a run keeps what it covers; only a slot before the new last access also needs its
+    destination to differ from the base. -/
+theorem RunCovers.widen {ir : PackedIrProg} {first m : MemAccess} {r : AccessRun} {q cur : Nat}
+    (h : RunCovers ir first r q) (hw : written (decoded ir q) ≠ first.base) :
+    RunCovers ir first ⟨cur, min r.lo m.off, max r.hi m.stop, r.mode ||| m.mode⟩ q where
+  access m' hm' := by
+    obtain ⟨h1, h2, h3, h4⟩ := h.access m' hm'
+    exact ⟨h1, by dsimp only; omega, by dsimp only; omega, mode_or_or _ _ _ h4⟩
+  keep _ := hw
+  clean := h.clean
+
+/-- The widened run covers the access it was widened by. -/
+theorem runCovers_new {ir : PackedIrProg} {first m : MemAccess} {r : AccessRun} {cur : Nat}
+    (hacc : access? (decoded ir cur) = some m) (hb : m.base = first.base) :
+    RunCovers ir first ⟨cur, min r.lo m.off, max r.hi m.stop, r.mode ||| m.mode⟩ cur where
+  access m' hm' := by
+    rw [hacc] at hm'; cases hm'
+    exact ⟨hb, by dsimp only; omega, by dsimp only; omega, mode_or_self _ _⟩
+  keep h := absurd h (Nat.lt_irrefl _)
+  clean h := by rw [hacc] at h; cases h
+
+theorem scanRun_post (ir : PackedIrProg) (pc refund : Nat) (first : MemAccess) :
+    ∃ cur, ScanPost ir pc first (scanRun ir pc refund first, cur) := by
+  unfold scanRun
+  simp only [Id.run, bind, pure]
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  have key := list_forIn_id_post (α := Nat) (β := AccessRun × Nat)
+    (ScanInv ir pc first) (ScanPost ir pc first)
+    (fun x __s =>
+      match access? (decoded ir __s.snd) with
+      | some m =>
+        if (m.base != first.base) = true then ForInStep.done (__s.fst, __s.snd)
+        else
+          if max __s.fst.hi m.stop - min __s.fst.lo m.off > 4096 then ForInStep.done (__s.fst, __s.snd)
+          else
+            if (written (decoded ir __s.snd) == first.base) = true then
+              ForInStep.done
+                ({ last := __s.snd, lo := min __s.fst.lo m.off, hi := max __s.fst.hi m.stop,
+                    mode := __s.fst.mode ||| m.mode },
+                  __s.snd)
+            else
+              ForInStep.yield
+                ({ last := __s.snd, lo := min __s.fst.lo m.off, hi := max __s.fst.hi m.stop,
+                    mode := __s.fst.mode ||| m.mode },
+                  __s.snd + opSlotAdvance (decoded ir __s.snd))
+      | x =>
+        if (opClobbersWinRegs (decoded ir __s.snd)).fst = true then ForInStep.done (__s.fst, __s.snd)
+        else
+          if (written (decoded ir __s.snd) == first.base) = true then ForInStep.done (__s.fst, __s.snd)
+          else ForInStep.yield (__s.fst, __s.snd + opSlotAdvance (decoded ir __s.snd)))
+    (fun _ h => h.post)
+    (by
+      intro a b hb
+      have hpost := hb.post
+      obtain ⟨k, hcur, hlt, hlast, hlo, hhi, hm, hall⟩ := hb
+      have hadv := opSlotAdvance_pos (decoded ir b.snd)
+      cases hacc : access? (decoded ir b.snd) with
+      | some m =>
+        dsimp only
+        by_cases c1 : (m.base != first.base) = true
+        · simp only [c1, ↓reduceIte]; exact hpost
+        · simp only [c1, ↓reduceIte, Bool.false_eq_true]
+          have hbase : m.base = first.base := by simpa using c1
+          by_cases c2 : max b.fst.hi m.stop - min b.fst.lo m.off > 4096
+          · simp only [c2, ↓reduceIte]; exact hpost
+          · simp only [c2, ↓reduceIte]
+            have hnew := runCovers_new (r := b.fst) hacc hbase
+            by_cases c3 : (written (decoded ir b.snd) == first.base) = true
+            · simp only [c3, ↓reduceIte]
+              refine ⟨Or.inr ⟨k, hcur⟩, by dsimp only; omega, by dsimp only; omega,
+                mode_or_or _ _ _ hm, fun j hj => ?_⟩
+              dsimp only at hj ⊢
+              rcases Nat.lt_or_ge j k with hjk | hjk
+              · exact (hall j hjk).1.widen (hall j hjk).2
+              · have := slotAfter_mono ir (pc + 1) hjk
+                have hje : slotAfter ir (pc + 1) j = b.snd := by omega
+                rw [hje]; exact hnew
+            · simp only [c3, ↓reduceIte, Bool.false_eq_true]
+              refine ⟨k + 1, by simp only [slotAfter, ← hcur], by dsimp only; omega,
+                Or.inr ⟨k, Nat.lt_succ_self k, hcur⟩, by dsimp only; omega, by dsimp only; omega,
+                mode_or_or _ _ _ hm, fun j hj => ?_⟩
+              rcases Nat.lt_or_ge j k with hjk | hjk
+              · exact ⟨(hall j hjk).1.widen (hall j hjk).2, (hall j hjk).2⟩
+              · obtain rfl : j = k := by omega
+                rw [← hcur]
+                exact ⟨hnew, by simpa using c3⟩
+      | none =>
+        dsimp only
+        by_cases c1 : (opClobbersWinRegs (decoded ir b.snd)).fst = true
+        · simp only [c1, ↓reduceIte]; exact hpost
+        · simp only [c1, ↓reduceIte, Bool.false_eq_true]
+          by_cases c3 : (written (decoded ir b.snd) == first.base) = true
+          · simp only [c3, ↓reduceIte]; exact hpost
+          · simp only [c3, ↓reduceIte, Bool.false_eq_true]
+            refine ⟨k + 1, by simp only [slotAfter, ← hcur], by dsimp only; omega,
+              hlast.imp id fun ⟨j, h1, h2⟩ => ⟨j, by omega, h2⟩, hlo, hhi, hm, fun j hj => ?_⟩
+            rcases Nat.lt_or_ge j k with hjk | hjk
+            · exact hall j hjk
+            · obtain rfl : j = k := by omega
+              rw [← hcur]
+              have hw : written (decoded ir b.snd) ≠ first.base := by simpa using c3
+              exact ⟨⟨fun m hm => (by rw [hacc] at hm; cases hm), fun _ => hw,
+                fun _ => (by simpa using c1)⟩, hw⟩)
+    (List.range' ([:refund] : Std.Legacy.Range).start ([:refund] : Std.Legacy.Range).size
+      ([:refund] : Std.Legacy.Range).step)
+    ({ last := pc, lo := first.off, hi := first.stop, mode := first.mode }, pc + 1)
+    ⟨0, rfl, Nat.lt_succ_self _, Or.inl rfl, Int.le_refl _, Int.le_refl _, UInt8.or_self,
+      fun j hj => absurd hj (Nat.not_lt_zero j)⟩
+  exact ⟨_, key⟩
+
+/-- **Every access inside a coalesced run is covered by its probe.** Let `r` be the run
+    `scanRun` returns for the access `first` at `pc`. For `first` itself and for every slot the
+    emitter visits from `pc` up to `r.last`: an access there goes through the probed base, lies in
+    `[r.lo, r.hi)`, and has a mode the probe checked; no instruction before `r.last` redefines the
+    base; and every other instruction leaves the window registers alone. `r.last` is itself a
+    visited slot. -/
+theorem scanRun_covers_all (ir : PackedIrProg) (pc refund : Nat) (first : MemAccess)
+    (hfirst : access? (decoded ir pc) = some first)
+    (hkeep : written (decoded ir pc) ≠ first.base) :
+    (∃ j, (scanRun ir pc refund first).last = slotAfter ir pc j) ∧
+    ∀ j, slotAfter ir pc j ≤ (scanRun ir pc refund first).last →
+      RunCovers ir first (scanRun ir pc refund first) (slotAfter ir pc j) := by
+  obtain ⟨cur, hlast, hlo, hhi, hm, hall⟩ := scanRun_post ir pc refund first
+  dsimp only at hlast hlo hhi hm hall
+  have hadv : opSlotAdvance (decoded ir pc) = 1 := by
+    cases hd : decoded ir pc <;> rw [hd] at hfirst <;> simp_all [access?, opSlotAdvance]
+  have hsh : ∀ j, slotAfter ir pc (j + 1) = slotAfter ir (pc + 1) j := by
+    intro j
+    induction j with
+    | zero => simp only [slotAfter, hadv]
+    | succ j ih => rw [slotAfter, ih]; rfl
+  refine ⟨?_, fun j hj => ?_⟩
+  · rcases hlast with h | ⟨j, h⟩
+    · exact ⟨0, h⟩
+    · exact ⟨j + 1, by rw [hsh]; exact h⟩
+  · cases j with
+    | zero =>
+      refine ⟨fun m hm' => ?_, fun _ => hkeep, fun h => ?_⟩
+      · change access? (decoded ir pc) = some m at hm'
+        rw [hfirst] at hm'; cases hm'
+        exact ⟨rfl, hlo, hhi, hm⟩
+      · change access? (decoded ir pc) = none at h
+        rw [hfirst] at h; cases h
+    | succ j => rw [hsh] at hj ⊢; exact hall j hj
+
+/-- Where the window form of a covered access lands: its offset from the probed start fits the
+    16-bit window displacement exactly, and the access ends inside the probed span. -/
+theorem scanRun_window (ir : PackedIrProg) (pc refund : Nat) (first m : MemAccess) (j : Nat)
+    (hfirst : access? (decoded ir pc) = some first) (hw : first.stop - first.off ≤ 4096)
+    (hkeep : written (decoded ir pc) ≠ first.base)
+    (hj : slotAfter ir pc j ≤ (scanRun ir pc refund first).last)
+    (hm : access? (decoded ir (slotAfter ir pc j)) = some m) (hle : m.off ≤ m.stop) :
+    ((m.off - (scanRun ir pc refund first).lo).toNat.toUInt16.toNat : Int) =
+        m.off - (scanRun ir pc refund first).lo ∧
+      m.stop - (scanRun ir pc refund first).lo ≤
+        (scanRun ir pc refund first).hi - (scanRun ir pc refund first).lo ∧
+      (scanRun ir pc refund first).hi - (scanRun ir pc refund first).lo ≤ 4096 := by
+  obtain ⟨-, h2, h3, -⟩ :=
+    ((scanRun_covers_all ir pc refund first hfirst hkeep).2 j hj).access m hm
+  have h4 := (scanRun_bounds ir pc refund first hw).2.2.1
+  refine ⟨?_, by omega, h4⟩
+  rw [Nat.toUInt16_eq, UInt16.toNat_ofNat']
+  omega
+
 /-! ## Block formation -/
 
 /-- A measure that each loop body result raises by at most one grows by at most the number of
@@ -625,6 +867,8 @@ theorem nextBlock_startPc (ir : PackedIrProg) (pc : Nat) : (nextBlock ir pc).sta
 #trjitt_verify_axioms verified_leader_after
 #trjitt_verify_axioms verified_interior_linear
 #trjitt_verify_axioms scanRun_bounds
+#trjitt_verify_axioms scanRun_covers_all
+#trjitt_verify_axioms scanRun_window
 #trjitt_verify_axioms nextBlock_insnCount_le
 
 end Trjitt.Backend.X64Lazy

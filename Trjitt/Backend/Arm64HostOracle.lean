@@ -324,15 +324,18 @@ structure FaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
 def CtxHolds (env : HostEnv) (vm : VmState) (s : ArmState) : Prop :=
   (∀ i, i < 11 → env.field64 s (8 * i) = (vm.regs[i]!).toBitVec) ∧ env.cu s = vm.cu.toBitVec
 
-/-- State at the first instruction of the callback for guest syscall `hash`. -/
+/-- State at the first instruction of the callback for guest syscall `hash`. No region is growable, so the
+    host sees every length the guest does. -/
 structure SyscallEntry (ver : Version) (env : HostEnv) (L : HostLayout) (vm : VmState)
     (hash : UInt32) (s : ArmState) : Prop where
   abi    : CallAbi env s
   kind   : env.faultKind s = 0
   id     : env.syscallId s = hash.toBitVec
   exit0  : env.exitCode s = 0
+  regs   : RegsWf vm
   holds  : CtxHolds env vm s
   mapped : GuestMapped ver env L vm.mem s
+  fixed  : L.Fixed vm.mem
 
 /-- State after the callback for guest syscall `hash`: the context holds `sys hash vm`. ARM64
     code rebuilds its region tables after every syscall, so the other regions may move. The guest

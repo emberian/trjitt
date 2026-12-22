@@ -432,7 +432,7 @@ theorem callSyscall_live {H : HostCallContract ver arch.profile (oracleEnv a) sy
   have hB := h.between hwf
   obtain ⟨hb0, ha0, HL, hI⟩ := h
   obtain ⟨g1, g2⟩ := callSyscall_slot (sys := sys) (H := H) hwf hroom himg hrefund hbias hcu hpc hcold hop hpc32
-    hkeeps hband hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.tramp hsite htramp hkR hrf hepi hemR hemE
+    hkeeps hband hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.serv hI.tramp hsite htramp hkR hrf hepi hemR hemE
   refine ⟨g1, g2.mono fun s g hd => ?_⟩
   unfold SyscallDone at hd
   cases hs : sys hash (syscallVm st) with

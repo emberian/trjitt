@@ -556,7 +556,11 @@ def CtxHolds (env : HostEnv) (vm : VmState) (mem : ZellicX86.Memory) : Prop :=
 
 /-- State at the first instruction of the callback for guest syscall `hash` in guest state `vm`:
     the emitted trampoline stored `syscall_id`, cleared `exit_code` and `fault_kind`, and synced
-    the registers and the meter. -/
+    the registers and the meter.
+
+    `room` makes the guest's memory readable from the host's: the length of a growable region is not
+    in the table, so without it one state would stand for guests a memory syscall answers
+    differently. It also gives the host the spare memory to privatize an account it writes. -/
 structure SyscallEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (vm : VmState) (hash : UInt32) (s : State) : Prop where
   abi    : CallAbi env s
@@ -564,8 +568,10 @@ structure SyscallEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Ho
   kind   : env.faultKind s.proc.mm.mem = 0
   id     : env.syscallId s.proc.mm.mem = hash.toBitVec
   exit0  : env.exitCode s.proc.mm.mem = 0
+  regs   : RegsWf vm
   holds  : CtxHolds env vm s.proc.mm.mem
   mapped : GuestMapped ver feat env L vm.mem s
+  room   : L.Servable feat env vm.mem s
 
 /-- State after the callback for guest syscall `hash` returned: the context holds the image of
     `sys hash vm`.

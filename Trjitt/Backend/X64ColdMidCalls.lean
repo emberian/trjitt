@@ -458,7 +458,7 @@ theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a
     have h0 : 0 < (mov64rm rdx rsp frameOffWin0Spill).length := by decide
     omega
   have cyc := syscall_cycle (sys := sys) (H := H) (kS := k) (kR := k + 5) (refund := 0) (hash := hash) (pc32 := st.vm.pc.toUInt32) (tramp := tramp) hwf hroom himg
-    (by decide) hbias (toUInt32_toNat_of_lt hpc).symm hkeeps hband hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.tramp
+    (by decide) hbias (toUInt32_toNat_of_lt hpc).symm hkeeps hband hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.serv hI.tramp
     (fun {q T X} z hsp hH hne hcan hX => ⟨_, rfl, rfl, by
       have r := sysCall_run (tramp := tramp) z rfl (CS.start (lo := q) (c := true) z hB.rip hH) hax hcx hsp c1 htramp hne hcan hX
       rw [e0, BitVec.add_zero]

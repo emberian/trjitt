@@ -82,6 +82,7 @@ theorem sysEntry_of_in {q kR kH refund : Nat} {s0 s : State} {hash : UInt32} {T 
     (hal : (a.stackBase.toNat + (q + 24)) % 16 = 0)
     (hrefund : refund < 2 ^ 31)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
+    (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hT : T = load64 s0.proc.mm.mem (a.ctx.add 0xB0))
     (hc : CS a q (q + 24) true s0 (T - a.codeBase).toNat g'
@@ -121,7 +122,9 @@ theorem sysEntry_of_in {q kR kH refund : Nat} {s0 s : State} {hash : UInt32} {T 
     kind := fact (.w32 (.ctx 0x104) 0#32) (by kmem)
     id := fact (.w32 (.ctx 0x64) hash.toBitVec) (by kmem)
     exit0 := fact (.w32 (.ctx 0x60) 0#32) (by kmem)
+    regs := h.rel.1.1.2.1
     holds := ⟨fun i hi => ?_, ?_⟩
+    room := hsv.frame hw.pkru hw.frame.check (fun _ => rfl) rfl
     mapped := hgm.frame (envOk_of_hostEnv hwf henv) hw.pkru hw.frame.check fun x hx => ?_ }, ?_, ?_, ?_⟩
   · have hi' : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10 := by
       omega

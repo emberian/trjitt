@@ -226,7 +226,7 @@ structure SysBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
 theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F : Nat) (fixed : Bool) (s : ArmState)
     {vm : VmState} {hash : UInt32} (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) (hsp : CheckSPAlignment s)
     (hw : HasWords base j s (syscallWords ver fixed)) (hwf : EnvWf env) (hm : GuestMapped ver env L vm.mem s)
-    (htr : HostReady env s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
+    (hL : L.Fixed vm.mem) (hrw : RegsWf vm) (htr : HostReady env s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
     (hlo : env.stack.base.toNat + 16 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
     (hregs : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.regs[k.val]!).toBitVec) (hcu : r (.GPR xCu) s = vm.cu.toBitVec)
@@ -354,7 +354,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F
     unfold HostEnv.field64
     rw [BitVec.ofNat_add, ← BitVec.add_assoc]; exact h2
   have entry : SyscallEntry ver env L vm hash q := by
-    refine ⟨⟨(qr _ (by decide)).trans ((o7 _ (by decide)).trans x6), ?_, by rw [spq, n16]; omega, qerr⟩, ?_, ?_, ?_, ⟨fun i hi => ?_, ?_⟩, ?_⟩
+    refine ⟨⟨(qr _ (by decide)).trans ((o7 _ (by decide)).trans x6), ?_, by rw [spq, n16]; omega, qerr⟩, ?_, ?_, ?_, hrw, ⟨fun i hi => ?_, ?_⟩, ?_, hL⟩
     · have ha : Aligned (r (.GPR 31#5) t7) 4 := by
         have := aligned_sub s hsp t7 (-1) (sp7.trans (sub_ofInt 1 (by decide)))
         simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using this

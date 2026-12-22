@@ -13,6 +13,7 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.SbpfLeaders
 import Trjitt.SvmSyscalls
+import Trjitt.SolanaMemorySyscalls
 import Trjitt.SimdBatch
 import Trjitt.SimdContracts
 import Trjitt.DiscreteExtRegions
@@ -152,6 +153,7 @@ import Trjitt.Ir.R10Frozen
 import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.Ir.OperandWf
 import Trjitt.Ir.TargetIrWf
+import Trjitt.Ir.MemorySyscalls
 import Trjitt.Backend.OpHeads
 import Trjitt.Ir.OpHeadsPasses
 import Trjitt.Ir.OpHeadsRules
@@ -264,6 +266,8 @@ import Trjitt.Backend.X64TranslateSpec
 import Trjitt.Backend.X64StoreCallback
 import Trjitt.Backend.X64ServingHost
 import Trjitt.Backend.X64OracleHost
+import Trjitt.Backend.X64TxHost
+import Trjitt.Backend.X64TxEntry
 import Trjitt.Backend.X64OpSimMem
 import Trjitt.Backend.X64SlowSite
 import Trjitt.Backend.X64SlowExec
@@ -352,9 +356,11 @@ import Trjitt.Backend.Arm64PrologueSim
 import Trjitt.Backend.Arm64CallLinks
 import Trjitt.Backend.Arm64ImageData
 import Trjitt.Backend.Arm64OracleHost
+import Trjitt.Backend.Arm64TxHost
 import Trjitt.Backend.Arm64DriverLayout
 import Trjitt.Backend.Arm64ProgramSim
 import Trjitt.Backend.Arm64ProgramWitness
+import Trjitt.Backend.Arm64TxRun
 import Trjitt.Backend.Arm64ColdAlu32
 import Trjitt.Backend.X64TotalSim
 import Trjitt.Backend.X64SysKit
@@ -378,6 +384,8 @@ import Trjitt.Backend.X64MemBetween
 import Trjitt.Backend.X64SingletonExit
 import Trjitt.Backend.X64EntryLive
 import Trjitt.Backend.X64ProgramWitness
+import Trjitt.Backend.X64TxRun
+import Trjitt.Backend.X64TxWitness
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64BlockCompiled

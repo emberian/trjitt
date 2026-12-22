@@ -229,7 +229,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     unfold VmState.getReg
     rw [n4]; rfl
   obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base jh fb.toNat fixed t3 p3 f3.err a3
-    (fun k hk => fetch_prog pr3 (hh k hk)) I.site.wf hg3
+    (fun k hk => fetch_prog pr3 (hh k hk)) I.site.wf hg3 hL (Nat.le_of_eq hsize.symm)
     (htr.congr I.site.wf (fun x hx => mem3 x (by have := I.site.wf.ready_apart hx; omega)))
     ((o3 _ (by decide) (by decide) (by decide)).trans hx)
     (congrArg BitVec.toNat ((o3 _ (by decide) (by decide) (by decide)).trans I.inv.fp))

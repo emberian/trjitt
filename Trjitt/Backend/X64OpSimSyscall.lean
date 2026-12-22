@@ -84,6 +84,7 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
+    (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hin : ∀ {q : Nat} {T X : BitVec 64}, RunIn arch.profile a img (q + 24) s0 → s0.cpu.gpr.get rsp = a.stackBase.add (q + 24) →
       Held a s0.proc.mm.mem (callerHeader (q + 24) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase ++
@@ -148,7 +149,7 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
   obtain ⟨gC, gC1, gC2, hrun⟩ := hin z hsp hH' hne hcan hX
   refine X64Arch.OReachSide.trans ((oreach_of_execReach H hrun) _) ?_
   rintro s1 _ ⟨h1, rfl⟩
-  obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hsp hp1 hal hrefund hgm htr rfl h1 gC1 gC2
+  obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hsp hp1 hal hrefund hgm hsv htr rfl h1 gC1 gC2
   obtain ⟨t, g', hcall⟩ := H.returns (s := s1) (g := .of (syscallVm st))
     (Or.inr ⟨HL, syscallVm st, hash, hent, rfl⟩)
   refine X64Arch.OReachSide.trans (X64Arch.OReachSide.call hat hcall) ?_
@@ -368,6 +369,7 @@ theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sy
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
+    (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
     (htramp : TrampAt img off (off tramp) bias refresh epi)
@@ -379,7 +381,7 @@ theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sy
     arch.OReachSide H s0 (.of st.vm)
       (SyscallDone arch a img ver cfg bias ret thunk HL st
         (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) (sys hash (syscallVm st)) s0) :=
-  syscall_cycle (kS := kS) hwf hroom himg hrefund hbias hpc hkeeps hband h hHL hgm htr
+  syscall_cycle (kS := kS) hwf hroom himg hrefund hbias hpc hkeeps hband h hHL hgm hsv htr
     (fun z hsp hH hne hcan hX => ⟨_, rfl, rfl, sysIn_run z h.rip hsp hH hsite htramp hne hcan hX⟩) htramp hkR hrf hepi hemR hemE
 
 end

@@ -191,6 +191,7 @@ theorem callSyscall_slot {H : HostCallContract ver arch.profile (oracleEnv a) sy
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
+    (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
     (htramp : TrampAt img off (off tramp) bias refresh epi)
@@ -205,7 +206,7 @@ theorem callSyscall_slot {H : HostCallContract ver arch.profile (oracleEnv a) sy
     arch.OReachSide H s0 (.of st.vm)
       (SyscallDone arch a img ver cfg bias ret thunk HL st
         (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) (sys hash (syscallVm st)) s0) := by
-  refine ⟨?_, callSyscall_done hwf hroom himg hrefund hbias hpc32 hkeeps hband h hHL hgm htr hsite
+  refine ⟨?_, callSyscall_done hwf hroom himg hrefund hbias hpc32 hkeeps hband h hHL hgm hsv htr hsite
     htramp hkR hrf hepi hemR hemE⟩
   cases hs : sys hash (syscallVm st) with
   | cont vm' => exact guest_syscall_cont hcu hpc hcold hop hs

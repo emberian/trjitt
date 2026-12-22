@@ -47,7 +47,8 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
     (hsz : img.size < a.codeLen)
     (hptr : ∀ rid, (plainLayout a).flatPtr rid ≠ 0)
     (ht : a.syscallTramp ≠ 0) (hc : ∀ la57, Addr.canonical la57 a.syscallTramp = true)
-    (ho : ¬ (a.codeBase.toNat ≤ a.syscallTramp.toNat ∧ a.syscallTramp.toNat < a.codeBase.toNat + a.codeLen)) :
+    (ho : ¬ (a.codeBase.toNat ≤ a.syscallTramp.toNat ∧ a.syscallTramp.toNat < a.codeBase.toNat + a.codeLen))
+    (hx : a.extPtr = 0) (hn0 : a.extCount = 0) :
     AbiCall prof a img ver cfg vm (abiEntry a img 0 vm) := by
   have hpre := abiEntry_pre prof a img 0 vm hwf hpl hsz
   have hreg := abiEntry_regions prof a img 0 vm hwf hpl hm.ro
@@ -153,8 +154,8 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
           | stack => exact hw
           | heap => exact hw
           | input => exact hw
-        ext_count := by rw [hm.noExt]; exact w (k := 34) (by decide)
-        ext_ptr := w (k := 33) (by decide)
+        ext_count := by rw [hm.noExt]; exact (w (k := 34) (by decide)).trans (congrArg (BitVec.ofNat 64) hn0)
+        ext_ptr := (w (k := 33) (by decide)).trans hx
         ext_ptr_ne := fun h => absurd (by rw [hm.noExt]; rfl) h
         ext_at := fun i hi => absurd hi (hn i)
         ext_rel := fun i hi => absurd hi (hn i)
@@ -214,7 +215,7 @@ theorem callAbi_call {prof : Profile} {img : ByteArray} {ver : Version} {cfg : A
     unfold RegionLens.ofMem; rw [hst, hm]; rfl
   refine abiCall_of_placed (callAbi_wf _ hD) ?_ (by rw [hlens]; exact callAbi_placed _ S hD (by omega)) ?_ hsz ?_
     (show (0x500000#64 : BitVec 64) ≠ 0 by decide)
-    (fun la57 => show Addr.canonical la57 0x500000#64 = true by cases la57 <;> decide) ?_
+    (fun la57 => show Addr.canonical la57 0x500000#64 = true by cases la57 <;> decide) ?_ rfl rfl
   · show 264 + 112 * cfg.maxCallDepth + 304 ≤ 112 * cfg.maxCallDepth + 4088; omega
   · refine ⟨by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, fun rid => ?_, by rw [hm]; rfl⟩
     cases rid with

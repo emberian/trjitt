@@ -986,7 +986,7 @@ def logDataValidateSlices (cfg : AgaveConfig) (m : GuestMem) (descs : ByteArray)
 
 /-- Stream `rem` guest byte-slice descriptors through FIPS 180-4 SHA-256 with Agave per-slice CU
     charging (`max(10, slen / 2)` per slice). -/
-private def sha256FeedSlices (cfg : AgaveConfig) (descs : ByteArray) (dOff : Nat) :
+def sha256FeedSlices (cfg : AgaveConfig) (descs : ByteArray) (dOff : Nat) :
     Nat → Nat → VmState → Sha256State → Except (ExitCode × VmState) (VmState × Sha256State)
   | 0, _, stCur, sha => .ok (stCur, sha)
   | k + 1, idx, stCur, sha =>

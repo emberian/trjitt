@@ -1033,16 +1033,16 @@ theorem pre_alu32Reg (ver : Version) (op : AluOp) (D S : X64Reg) (g : Gprs) :
       | (refine ⟨trivial, ?_⟩; split <;> first | trivial | exact pre_ext32 prof ver _ _)
 
 /-- **The instructions of `alu32RegSeq` compute `evalAlu32`** on the destination register,
-    with the extension the version asks for. The count of a variable shift is the source's
-    low five bits, as in the guest. -/
-theorem alu32RegSeq_val (ver : Version) {op : AluOp} (hok : Alu32Pure op) (d s : Fin 10)
+    with the extension the version asks for, for a source operand in any host register `S`. The
+    count of a variable shift is the source's low five bits, as in the guest. -/
+theorem alu32RegSeq_val (ver : Version) {op : AluOp} (hok : Alu32Pure op) (d : Fin 10) (S : X64Reg)
     (x y v : UInt64) (hv : evalAlu32 ver op false x y = some v) (g : Gprs)
-    (hgd : g.get (hostReg d) = x.toBitVec) (hgs : g.get (hostReg s) = y.toBitVec) :
-    (RegInsn.run (alu32RegSeq prof ver op (hostReg d) (hostReg s)) g).get (hostReg d) =
+    (hgd : g.get (hostReg d) = x.toBitVec) (hgs : g.get S = y.toBitVec) :
+    (RegInsn.run (alu32RegSeq prof ver op (hostReg d) S) g).get (hostReg d) =
       v.toBitVec := by
   have hx32 : (g.get (hostReg d)).setWidth 32 = x.toUInt32.toBitVec := by
     rw [hgd, UInt64.toBitVec_toUInt32]
-  have hy32 : (g.get (hostReg s)).setWidth 32 = y.toUInt32.toBitVec := by
+  have hy32 : (g.get S).setWidth 32 = y.toUInt32.toBitVec := by
     rw [hgs, UInt64.toBitVec_toUInt32]
   have hrcx : ∀ w : BitVec 64, (g.set rcx w).get (hostReg d) = g.get (hostReg d) :=
     fun w => gprs_get_set_ne g (hostReg_ne_rcx d).symm w
@@ -1054,22 +1054,22 @@ theorem alu32RegSeq_val (ver : Version) {op : AluOp} (hok : Alu32Pure op) (d s :
     cases hv
     refine ext32_run prof ver _ _ _ ?_
     show ((g.set (hostReg d) (((g.get (hostReg d)).setWidth 32 +
-      (g.get (hostReg s)).setWidth 32).setWidth 64)).get (hostReg d)) = _
+      (g.get S).setWidth 32).setWidth 64)).get (hostReg d)) = _
     rw [gprs_get_set_self, hx32, hy32, ← UInt32.toBitVec_add]
   case sub =>
     rw [eval32_sub] at hv
     cases hv
     refine ext32_run prof ver _ _ _ ?_
     show ((g.set (hostReg d) (((g.get (hostReg d)).setWidth 32 -
-      (g.get (hostReg s)).setWidth 32).setWidth 64)).get (hostReg d)) = _
+      (g.get S).setWidth 32).setWidth 64)).get (hostReg d)) = _
     rw [gprs_get_set_self, hx32, hy32, ← UInt32.toBitVec_sub]
     rfl
   case mul =>
     rw [eval32_mul] at hv
-    have h1 : ((iImul32rr prof (hostReg d) (hostReg s)).upd g).get (hostReg d) =
+    have h1 : ((iImul32rr prof (hostReg d) S).upd g).get (hostReg d) =
         (x.toUInt32 * y.toUInt32).toBitVec.setWidth 64 := by
       show ((g.set (hostReg d) (((g.get (hostReg d)).setWidth 32 *
-        (g.get (hostReg s)).setWidth 32).setWidth 64)).get (hostReg d)) = _
+        (g.get S).setWidth 32).setWidth 64)).get (hostReg d)) = _
       rw [gprs_get_set_self, hx32, hy32, ← UInt32.toBitVec_mul]
     simp only [alu32RegSeq, RegInsn.run]
     split at hv
@@ -1085,19 +1085,19 @@ theorem alu32RegSeq_val (ver : Version) {op : AluOp} (hok : Alu32Pure op) (d s :
     rw [eval32_or] at hv
     cases hv
     show ((g.set (hostReg d) (((g.get (hostReg d)).setWidth 32 |||
-      (g.get (hostReg s)).setWidth 32).setWidth 64)).get (hostReg d)) = _
+      (g.get S).setWidth 32).setWidth 64)).get (hostReg d)) = _
     rw [gprs_get_set_self, hx32, hy32, ← UInt32.toBitVec_or, uint32_toUInt64_toBitVec]
   case and =>
     rw [eval32_and] at hv
     cases hv
     show ((g.set (hostReg d) (((g.get (hostReg d)).setWidth 32 &&&
-      (g.get (hostReg s)).setWidth 32).setWidth 64)).get (hostReg d)) = _
+      (g.get S).setWidth 32).setWidth 64)).get (hostReg d)) = _
     rw [gprs_get_set_self, hx32, hy32, ← UInt32.toBitVec_and, uint32_toUInt64_toBitVec]
   case xor =>
     rw [eval32_xor] at hv
     cases hv
     show ((g.set (hostReg d) (((g.get (hostReg d)).setWidth 32 ^^^
-      (g.get (hostReg s)).setWidth 32).setWidth 64)).get (hostReg d)) = _
+      (g.get S).setWidth 32).setWidth 64)).get (hostReg d)) = _
     rw [gprs_get_set_self, hx32, hy32, ← UInt32.toBitVec_xor, uint32_toUInt64_toBitVec]
   case mov =>
     rw [eval32_mov] at hv
@@ -1107,13 +1107,13 @@ theorem alu32RegSeq_val (ver : Version) {op : AluOp} (hok : Alu32Pure op) (d s :
     · cases hv
       rename_i he
       simp only [he, ↓reduceIte]
-      show ((g.set (hostReg d) (((g.get (hostReg s)).setWidth 32).signExtend 64)).get
+      show ((g.set (hostReg d) (((g.get S).setWidth 32).signExtend 64)).get
         (hostReg d)) = _
       rw [gprs_get_set_self, hy32, sext32_ofUInt32_toBitVec]
     · cases hv
       rename_i he
       simp only [he]
-      show ((g.set (hostReg d) (((g.get (hostReg s)).setWidth 32).setWidth 64)).get
+      show ((g.set (hostReg d) (((g.get S).setWidth 32).setWidth 64)).get
         (hostReg d)) = _
       rw [gprs_get_set_self, hy32, uint32_toUInt64_toBitVec]
   case neg =>
@@ -1126,27 +1126,27 @@ theorem alu32RegSeq_val (ver : Version) {op : AluOp} (hok : Alu32Pure op) (d s :
   case lsh =>
     rw [eval32_lsh] at hv
     cases hv
-    show (((g.set rcx (g.get (hostReg s))).set (hostReg d)
-      ((evalX64Shift .shl (((g.set rcx (g.get (hostReg s))).get (hostReg d)).setWidth 32)
-        ((((g.set rcx (g.get (hostReg s))).get rcx).setWidth 8).toNat % 32)).setWidth 64)).get
+    show (((g.set rcx (g.get S)).set (hostReg d)
+      ((evalX64Shift .shl (((g.set rcx (g.get S)).get (hostReg d)).setWidth 32)
+        ((((g.set rcx (g.get S)).get rcx).setWidth 8).toNat % 32)).setWidth 64)).get
       (hostReg d)) = _
     rw [gprs_get_set_self, gprs_get_set_self, hrcx, hgd, hgs, uint32_shl_and31_toBitVec]
     rfl
   case rsh =>
     rw [eval32_rsh] at hv
     cases hv
-    show (((g.set rcx (g.get (hostReg s))).set (hostReg d)
-      ((evalX64Shift .shr (((g.set rcx (g.get (hostReg s))).get (hostReg d)).setWidth 32)
-        ((((g.set rcx (g.get (hostReg s))).get rcx).setWidth 8).toNat % 32)).setWidth 64)).get
+    show (((g.set rcx (g.get S)).set (hostReg d)
+      ((evalX64Shift .shr (((g.set rcx (g.get S)).get (hostReg d)).setWidth 32)
+        ((((g.set rcx (g.get S)).get rcx).setWidth 8).toNat % 32)).setWidth 64)).get
       (hostReg d)) = _
     rw [gprs_get_set_self, gprs_get_set_self, hrcx, hgd, hgs, uint32_shr_and31_toBitVec]
     rfl
   case arsh =>
     rw [eval32_arsh] at hv
     cases hv
-    show (((g.set rcx (g.get (hostReg s))).set (hostReg d)
-      ((evalX64Shift .sar (((g.set rcx (g.get (hostReg s))).get (hostReg d)).setWidth 32)
-        ((((g.set rcx (g.get (hostReg s))).get rcx).setWidth 8).toNat % 32)).setWidth 64)).get
+    show (((g.set rcx (g.get S)).set (hostReg d)
+      ((evalX64Shift .sar (((g.set rcx (g.get S)).get (hostReg d)).setWidth 32)
+        ((((g.set rcx (g.get S)).get rcx).setWidth 8).toNat % 32)).setWidth 64)).get
       (hostReg d)) = _
     rw [gprs_get_set_self, gprs_get_set_self, hrcx, hgd, hgs, arsh32_toBitVec]
     rfl
@@ -1305,7 +1305,7 @@ theorem sim_emitX64Op_alu32Reg (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     (guest_alu32Reg hcu hpc hcold hop hv) hemit
     (within_alu32Reg a.profile ir.version aop d _)
     (fun s' _ => pre_alu32Reg a.profile ir.version aop _ _ s'.cpu.gpr)
-    (fun s' hrel' => alu32RegSeq_val a.profile ir.version hok d s _ _ v hv s'.cpu.gpr
+    (fun s' hrel' => alu32RegSeq_val a.profile ir.version hok d _ _ _ v hv s'.cpu.gpr
       (hrel'.2.2 d) (hrel'.2.2 s)) hw wf ext hat
 
 /-- The 32-bit slots simulated at `Quiet`: every `Alu32Pure` operation on guest `r0..r9`, in

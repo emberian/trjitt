@@ -806,6 +806,17 @@ def emitSsePubkey (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) : CodeBuf :=
     emit st zero overflow
   | _ => emit st 0 0
 
+/-- Whether the flags the ALU half of a fused compare-and-branch leaves already decide its
+    branch, so that no compare follows. The half must end in an instruction that sets them: the
+    64-bit `add`, `sub`, `or` and `xor` with immediate `0` emit nothing, and the flags are then
+    those of some earlier instruction. -/
+@[inline] def fusedFlagsExact (ver : Version) (is32 isImm : Bool) (aluOp : AluOp) (cond : JmpCond)
+    (dst : Reg) (aluImm cmpImm : Int32) : Bool :=
+  cmpImm == 0 && cond != .set && dst.toNat < 10 &&
+  (aluOp == .or || aluOp == .xor ||
+   ((aluOp == .add || aluOp == .sub) && (cond == .eq || cond == .ne))) &&
+  (!is32 || ver.explicitSignExt) && (is32 || !isImm || aluImm != 0)
+
 /-- Emit one `IrOpView` at slot `pc` inside a hot slice (or deopt/cold slice when `forceSlowWin = true`).
     `cuBefore` = CUs consumed before `pc` inside the enclosing block (`blockMaxCu` pre-deducted at entry). -/
 def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView)
@@ -959,14 +970,9 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
       -- Emit the fused ALU op, eliding redundant `TEST` when flags are already exact for `cmpImm == 0`!
       let st := emitAluAt st ver pcU32 trapRefund win0Spilled win1Spilled
         is32 isImm aluOp dst src aluImm
-      let flagsAlreadyExact :=
-        cmpImm == 0 && cond != .set && dst.toNat < 10 &&
-        (aluOp == .or || aluOp == .xor ||
-         ((aluOp == .add || aluOp == .sub) && (cond == .eq || cond == .ne))) &&
-        (!is32 || ver.explicitSignExt)
       st.withCb fun b =>
         let b :=
-          if flagsAlreadyExact then b
+          if fusedFlagsExact ver is32 isImm aluOp cond dst aluImm cmpImm then b
           else if is32 then emitX64Cmp32Imm b cond dst cmpImm
           else emitX64Cmp64Imm b cond dst cmpImm
         conditional b cond tgtId exitRefund target

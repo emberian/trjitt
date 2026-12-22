@@ -181,6 +181,10 @@ import Trjitt.Backend.X64OpSimCall
 import Trjitt.Backend.X64RunKit
 import Trjitt.Backend.X64ConstDivSeq
 import Trjitt.Backend.X64OpSimDivMacro
+import Trjitt.Backend.X64OpSimAluAll
+import Trjitt.Backend.X64CondBranch
+import Trjitt.Backend.X64OpSimLatch
+import Trjitt.Backend.X64OpSimFused
 import Trjitt.Backend.X64OpSimFault
 import Trjitt.Backend.X64OpSimMacro
 import Trjitt.Backend.X64OpSimTrap

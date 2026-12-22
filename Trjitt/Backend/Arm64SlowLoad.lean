@@ -1,4 +1,5 @@
 import Trjitt.Backend.Arm64GuestTables
+import Trjitt.Backend.Arm64FastEntry
 
 /-!
 # The ARM64 slow load
@@ -107,7 +108,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
     (w5 : fetch_inst (wordAddr base (i + 5)) s = some (encodeLoadWidth w dst xTmp1 0#12))
     (hH : -(2 ^ 25 : Int) ≤ (H : Int) - (i + 2 : Nat) ∧ (H : Int) - (i + 2 : Nat) < 2 ^ 25)
     (hF : -(2 ^ 18 : Int) ≤ (F : Int) - (i + 4 : Nat) ∧ (F : Int) - (i + 4 : Nat) < 2 ^ 18)
-    (hw : HasWords base H s (loadHelperWords ver))
+    (hw : HelperAt false base H s (loadHelperWords ver) m.extRegions.size)
     (hm : GuestMapped ver env L m s) (hwf : EnvWf env) (hL : L.Fixed m)
     (hx : r (.GPR xCtx) s = env.ctx)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
@@ -169,8 +170,8 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
   have a3 : CheckSPAlignment t3 := aligned_sub s hsp t3 (-1) (sp3.trans (by
     rw [show (16 : Int) * (-1) = -16 by decide, show BitVec.ofInt 64 (-16) = -16#64 by decide,
       ← BitVec.sub_eq_add_neg]))
-  obtain ⟨kh, t4, r4, ret, ans⟩ := loadHelper ver base H t3 p3 f3.err a3 (by rw [sp3, n16]; omega)
-    (fun k hk => fetch_of pr3 (hw k hk))
+  obtain ⟨kh, t4, r4, ret, ans⟩ := loadHelperAt ver base H t3 p3 f3.err a3 (by rw [sp3, n16]; omega)
+    (hw.of_program pr3) (by rw [x3]; exact hm3.ext_count)
     (tables_after hm3 hwf hL x3 (sp := r (.GPR 31#5) t3) (by rw [sp3, n16]; omega))
   rw [v3, k3 xTmp2 (by decide) (by decide), n1, ← placed_entries] at ans
   have pr4 : t4.program = s.program := ret.program.trans pr3

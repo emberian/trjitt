@@ -156,9 +156,9 @@ variable {base : BitVec 64} {b cb : CodeBuf} {offs : Array UInt32} {i n : Nat} {
   {L : HostLayout} {w : MemWidth} {dst src : Reg} {off : Int16}
 
 /-- **The `ldx` slot in the relocated image.** The helper and the stub are where their targets
-    resolve to. `helper` asks for the lookup helper itself at the call's target; the driver puts
-    `emitArm64ExtFast` in front of it, so a compiled image does not meet that hypothesis until the
-    prefix is proved to fall through or to answer the same. The two store slots are alike. -/
+    resolve to. `helper` admits what the driver lays out,
+    `emitArm64ExtFast` and then the lookup helper, for programs without ext regions. The two store
+    slots are alike. -/
 theorem ldx_slot_linked (R : relocOk cb offs = true)
     (hop : ir.getSlot st.vm.pc = .ldx w dst src off) (hd : dst.toNat < 10) (hs : src.toNat < 11)
     (hg : ir.cfg.enableStackFrameGaps = false)
@@ -167,7 +167,8 @@ theorem ldx_slot_linked (R : relocOk cb offs = true)
     (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.ldx w dst src off)) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s)
-    (helper : HasWords base (wordOf offs emv.helperLoadSlow) s (loadHelperWords ir.version))
+    (helper : HelperAt false base (wordOf offs emv.helperLoadSlow) s (loadHelperWords ir.version)
+      st.vm.mem.extRegions.size)
     (hm : GuestMapped ir.version env L st.vm.mem s) (hwf : EnvWf env) (hL : L.Fixed st.vm.mem)
     (hx : r (.GPR xCtx) s = env.ctx) (hsp : CheckSPAlignment s)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧

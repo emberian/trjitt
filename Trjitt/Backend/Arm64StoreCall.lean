@@ -1,4 +1,5 @@
 import Trjitt.Backend.Arm64StoreHelper
+import Trjitt.Backend.Arm64FastEntry
 
 /-!
 # One call of the ARM64 store helper
@@ -239,6 +240,32 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
         (by rw [hu3]; exact found)
       exact ⟨_, t', run2.trans (stepN_oracle H g (rl3.trans hk)), out⟩
 
+/-- **The store helper from a slot's call target.** -/
+theorem storeHelperAt (H : HostCallContract ver env sys) (hserve : ServesFaults H) (base : BitVec 64) (j F : Nat)
+    (s : ArmState) (g : HostSide) (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None)
+    (hsp : CheckSPAlignment s) (hw : HelperAt true base j s (storeHelperWords ver) m.extRegions.size)
+    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (hL : L.Fixed m) (htr : TrampOk env s)
+    (htab : RegionTables ver L m F s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
+    (hlo : env.stack.base.toNat + 160 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
+    (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
+    (v : UInt64) (w : MemWidth) (hv : r (.GPR xTmp1) s = v.toBitVec)
+    (hn : r (.GPR xTmp2) s = BitVec.ofNat 64 w.bytes.toNat) :
+    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ StoreOut ver env L m F v w s t := by
+  obtain ⟨J, u, c, wu⟩ := hw.through hpc herr (by rw [hx]; exact hm.ext_count)
+  have hmem : u.mem = s.mem := c.frame.mem_eq_of_pure
+  have sp : r (.GPR 31#5) u = r (.GPR 31#5) s := c.frame.sp
+  obtain ⟨k0, r0⟩ := c.run
+  obtain ⟨k, t, hk, out⟩ := storeHelper H hserve base J F u g c.pc c.frame.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
+    (hm.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _)) hL (htr.congr hwf (fun x _ _ => congrFun hmem x))
+    (htab.congr (fun x _ _ => congrFun hmem x)) ((c.frame.gpr _ (by decide)).trans hx)
+    ((congrArg BitVec.toNat (c.frame.gpr 29#5 (by decide))).trans hF) (by rw [sp]; exact hlo) (by rw [sp]; exact hSF) hhi v w
+    ((c.frame.gpr _ (by decide)).trans hv) ((c.frame.gpr _ (by decide)).trans hn)
+  refine ⟨_, t, (stepN_oracle H g r0).trans hk, ⟨⟨out.ret.pc.trans (c.frame.gpr _ (by decide)), out.ret.err,
+    out.ret.program.trans c.frame.prog, fun rn h1 h2 h3 h4 => (out.ret.gpr rn h1 h2 h3 h4).trans
+      (c.frame.gpr rn (regBit_disj_of_ne (a := xTmp3) (b := rn) (Ne.symm h3))),
+    fun x h1 h2 h3 => (out.ret.above x (by rw [sp]; exact h1) h2 h3).trans (congrFun hmem x)⟩, out.tramp, out.mapped⟩⟩
+
+#trjitt_verify_axioms storeHelperAt
 #trjitt_verify_axioms storeHelper
 
 end Trjitt.Backend.Arm64SlowMem

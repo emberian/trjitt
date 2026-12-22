@@ -353,7 +353,7 @@ theorem cmp_ne (x : BitVec 64) (imm : BitVec 12) :
   rw [← cmp_eq]; rfl
 
 /-- **A trap reaches the C caller.** From the first word of the dispatcher, with the slot's index in
-    `xTmp1`, for every exit code but `syscallAbort`, which the syscall itself records. -/
+    `xTmp1`, for every exit code but `syscallAbort`, which `abort_halt` covers. -/
 theorem fault_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {aux : BitVec 8}
     {code : ExitCode} {vm : VmState} (Ep : Epilogue bCom cb iCom)
     (h : Here base img b i s) (ext : CodeBufExtends (emitArm64FaultTableHelper b ft ep) cb)
@@ -547,6 +547,100 @@ theorem fault_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {aux : B
       rw [ite_eq_right hne]
       exact fun _ => (hkeep 0x104 4 (by omega) (by omega)).trans (read_same (by omega) (by omega))
 
+/-- **An aborted syscall reaches the C caller.** Its stub's table entry says `syscallAbort`, and the
+    dispatcher keeps the exit code the syscall left in the context, whichever it is. -/
+theorem abort_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {code : ExitCode} {vm : VmState}
+    (Ep : Epilogue bCom cb iCom) (h : Here base img b i s) (ext : CodeBufExtends (emitArm64FaultTableHelper b ft ep) cb)
+    (site : BranchSite b cb offs ft i jt 18) (L : Link cb offs ep i 22 iCom 25) (hpc32 : vm.pc < 2 ^ 32)
+    (hb : Boundary s { vm := vm } refund.toNat) (hc : r (.GPR xCtx) s = ctx) (hf : r (.GPR 29#5) s = fb)
+    (C : Caller ctx sp ret fb s.mem) (hidx : r (.GPR xTmp1) s = BitVec.ofNat 64 idx)
+    (hcode : Memory.read_bytes 4 (ctx + 96#64) s.mem = code.toUInt32.toBitVec)
+    (E : EntryAt s.mem (wordAddr base jt + BitVec.ofNat 64 (8 * idx)) (BitVec.ofNat 32 vm.pc) refund 7#8 0#8)
+    (hi : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ 2 ^ 64)
+    (apart : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ ctx.toNat ∨
+      ctx.toNat + 0x118 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat) :
+    ∃ k t, StepN arm64HostMachine k s t ∧ haltRel ctx sp ret code vm t := by
+  have h1 := C.ctxHi
+  rw [helper_eq] at ext
+  have small : ∀ b' : CodeBuf, CodeBufExtends b' cb → b'.bytes.size < 2 ^ 32 :=
+    fun b' e => Nat.lt_of_le_of_lt e.bytesPrefix.1 L.small
+  unfold dispatchTail at ext
+  dsimp only at ext
+  have pre : ∀ b' : CodeBuf, CodeBufExtends (emitBToTarget b' ep) cb → CodeBufExtends b' cb := fun b' e =>
+    (CodeBufExtends.emitFixupWord b' (encodeB 0#26) ep fixupB26 (Nat.lt_of_le_of_lt (by
+      rw [emitBToTarget_size]; omega) (small _ e))).trans e
+  generalize hH : dispatchHead b ft = H at ext
+  have e13 := pre _ ext
+  have e12 := (CodeBufExtends.emitArm64Word _ _).trans e13
+  have e11 := (CodeBufExtends.emitArm64Word _ _).trans e12
+  have eB := (CodeBufExtends.emitArm64Word _ _).trans e11
+  have e9 := pre _ eB
+  have e8 := (CodeBufExtends.emitArm64Word _ _).trans e9
+  have e7 := (CodeBufExtends.emitArm64Word _ _).trans e8
+  have e6 := (CodeBufExtends.emitArm64Word _ _).trans e7
+  have e5 := (CodeBufExtends.emitArm64Word _ _).trans e6
+  have e4 := (CodeBufExtends.emitArm64Word _ _).trans e5
+  have e3 := (CodeBufExtends.emitArm64Word _ _).trans e4
+  have e2 := (CodeBufExtends.emitArm64Word _ _).trans e3
+  have e1 := (CodeBufExtends.emitArm64Word _ _).trans e2
+  have e0 := (CodeBufExtends.emitArm64Word _ _).trans e1
+  obtain ⟨t0, w0, cu0, x0, y0⟩ := dispatch_head h (hH ▸ e0) site hc hidx E hi h1 apart
+  rw [hH] at w0
+  -- `exitCode = 7`: over the store of the exit code
+  obtain ⟨t1, h1', q1⟩ := run_flag (flag_cmpImm64 (rn := xTmp1) 7#12 (cond := .eq) (by decide)) w0.here e1
+  rw [cmp_eq, x0] at q1
+  have w1 := w0.pure h1'
+  have p1 := w1.here.pos
+  obtain ⟨t2, h2'⟩ := Arm64OpSimDiv.fall ((Arm64OpSimDiv.run_skip 2 (by decide) w1.here e2).1 (q1.trans (by decide)))
+    ((w1.here.wf.emitArm64Word (encodeBcond Cond.eq 2#19)).emitArm64Word (encodeStr32 xTmp1 xCtx 24#12))
+    (by simp only [emitArm64Word_size] at p1 ⊢; omega)
+  have w2 := w1.pure h2'
+  -- not an access violation
+  obtain ⟨t4, h4', q4⟩ := run_flag (flag_cmpImm64 (rn := xTmp1) 3#12 (cond := .ne) (by decide)) w2.here e4
+  have w4 := w2.pure h4'
+  have same : ∀ rn, rn ≠ 31#5 → r (.GPR rn) t4 = r (.GPR rn) t0 := fun rn hn =>
+    (h4'.frame.gpr rn (spares_flags hn)).trans ((h2'.frame.gpr rn (by simp)).trans (h1'.frame.gpr rn (spares_flags hn)))
+  rw [cmp_ne, h2'.frame.gpr _ (by simp), h1'.frame.gpr _ (spares_flags (by decide)), x0] at q4
+  have p4 := w4.here.pos
+  have wfB := (((((w4.here.wf.emitArm64Word (encodeBcond Cond.ne 6#19)).emitArm64Word (encodeStr64 xTmp3 xCtx 31#12)).emitArm64Word
+    (encodeUbfx64 xWin1 xWin1 0 4)).emitArm64Word (encodeStr32 xWin1 xCtx 64#12)).emitArm64Word
+    (encodeStr32 xTmp2 xCtx 65#12)).emitFixupWord (encodeB 0#26) ep fixupB26 (small _ e9)
+  obtain ⟨t5, h5'⟩ := Arm64OpSimDiv.fall ((Arm64OpSimDiv.run_skip 6 (by decide) w4.here e5).1 (q4.trans (by decide))) wfB
+    (by simp only [emitArm64Word_size, emitFixupWord_size] at p4 ⊢; omega)
+  have w5 := w4.pure h5'
+  -- no fault kind
+  obtain ⟨t6, w6, v6, o6⟩ := w5.word (.of_step fun a => stepSpec_ubfx64 _ a xWin1 xWin1 4 4 (by decide) (by decide)
+    (by decide) (by decide) (by decide)) e11
+  rw [h5'.frame.gpr _ (by simp), same _ (by decide), y0] at v6
+  have p6 := w6.here.pos
+  obtain ⟨t7, h7'⟩ := Arm64OpSimDiv.fall ((run_cbzSkip (rt := xWin1) (by decide) 2 (by decide) w6.here e12).1
+      (v6.trans (by decide))) ((w6.here.wf.emitArm64Word (encodeCbz64 xWin1 2#19)).emitArm64Word (encodeStr32 xWin1 xCtx 65#12))
+    (by simp only [emitArm64Word_size] at p6 ⊢; omega)
+  have w7 := w6.pure h7'
+  obtain ⟨k7, r7⟩ := w7.run
+  obtain ⟨kb, u, rb, fb', ha⟩ := run_b w7.here ext (L.sub (by omega) (by omega))
+  have all : ∀ rn, r (.GPR rn) u = r (.GPR rn) t7 := fun rn => fb'.gpr rn (by simp)
+  have hm : u.mem = _ := fb'.mem_eq_of_pure.trans w7.mem
+  have s96 : (ctx + 96#64).toNat = ctx.toNat + 96 := add_nat (i := 96) (by omega)
+  have s192 : (ctx + 192#64).toNat = ctx.toNat + 192 := add_nat (i := 192) (by omega)
+  obtain ⟨k', t, hk', hh, _⟩ := common_halt Ep (code := code) (vm := vm) ha
+    ⟨fb'.err, by
+      rw [all, h7'.frame.gpr _ (by simp), o6 _ (by decide), h5'.frame.gpr _ (by simp), same _ (by decide), cu0, hb.2.1]
+      simp only [BitVec.sub_zero]
+      rw [show BitVec.ofNat 64 refund.toNat = refund.setWidth 64 from
+        BitVec.eq_of_toNat_eq (by simp only [BitVec.toNat_ofNat, BitVec.toNat_setWidth])]
+      exact BitVec.sub_add_cancel _ _,
+      fun j => (all _).trans ((w7.gpr _ (by revert j; unfold Spares; decide)).trans (hb.2.2 j))⟩
+    ((all _).trans ((w7.gpr _ (by unfold Spares; decide)).trans hc))
+    ((all _).trans ((w7.gpr _ (by unfold Spares; decide)).trans hf))
+    (by rw [hm]; exact C.write (d := 192) (by omega) _)
+    (by rw [hm, read_apart (by omega) (by omega) (by omega)]; exact hcode)
+    (by rw [hm, read_same (by omega) (by omega)]
+        apply BitVec.eq_of_toNat_eq
+        simp only [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+        omega)
+  exact ⟨_, t, (r7.trans rb).trans hk', hh⟩
+
 /-- The slot's own two words: the entry's index, and the jump to the dispatcher. -/
 theorem stub_jump {idx : UInt32} {helper : UInt32} {j : Nat} (h : Here base img b i s)
     (ext : CodeBufExtends (emitArm64CompactIdxJump b idx helper) cb)
@@ -623,6 +717,7 @@ end
 #trjitt_verify_axioms run_adr
 #trjitt_verify_axioms dispatch_head
 #trjitt_verify_axioms fault_halt
+#trjitt_verify_axioms abort_halt
 #trjitt_verify_axioms stub_jump
 #trjitt_verify_axioms trap_halt
 

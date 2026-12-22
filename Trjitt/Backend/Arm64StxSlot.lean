@@ -65,7 +65,7 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
       some (patchArm64Word (UInt32.ofBitVec (encodeCbz64 xTmp1 0#19)) fixupCbz64 (4 * (i + 4)) (4 * F)).toBitVec)
     (hJ : -(2 ^ 25 : Int) ≤ (J : Int) - (i + 2 : Nat) ∧ (J : Int) - (i + 2 : Nat) < 2 ^ 25)
     (hF : -(2 ^ 18 : Int) ≤ (F : Int) - (i + 4 : Nat) ∧ (F : Int) - (i + 4 : Nat) < 2 ^ 18)
-    (hw : HasWords base J s (storeHelperWords ver)) (hwf : EnvWf env) (hm : HostMem ver env L m T s)
+    (hw : HelperAt true base J s (storeHelperWords ver) m.extRegions.size) (hwf : EnvWf env) (hm : HostMem ver env L m T s)
     (hx : r (.GPR xCtx) s = env.ctx) (hT : (r (.GPR 29#5) s).toNat = T)
     (hlo : env.stack.base.toNat + 176 ≤ (r (.GPR 31#5) s).toNat) (hST : (r (.GPR 31#5) s).toNat ≤ T)
     (hhi : T + 160 ≤ env.stack.base.toNat + env.stack.len)
@@ -109,8 +109,8 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
   have hm3 : GuestMapped ver env L m t3 :=
     mapped_below48 (sp := r (.GPR 31#5) s) hm.mapped hwf ⟨by omega, by omega⟩ (fun a ha => mem3 a (by unfold Below48 at ha; omega))
   have a3 : CheckSPAlignment t3 := aligned_sub s hsp t3 (-1) (sp3.trans (sub_ofInt 1 (by decide)))
-  obtain ⟨kh, t4, r4, out⟩ := storeHelper H hserve base J T t3 g p3 f3.err a3
-    (fun k hk => fetch_prog pr3 (hw k hk)) hwf hm3 hm.fixed
+  obtain ⟨kh, t4, r4, out⟩ := storeHelperAt H hserve base J T t3 g p3 f3.err a3
+    (hw.of_program pr3) hwf hm3 hm.fixed
     (hm.tramp.congr hwf (fun (x : BitVec 64) (h1 : _ ≤ x.toNat) (h2 : x.toNat < _) => mem3 x (by omega)))
     (hm.tables.congr (fun x h1 h2 => mem3 x (.inr (by omega))))
     ((k3 _ (by decide) (by decide)).trans ((g1.gpr _ (by decide)).trans hx))
@@ -255,7 +255,7 @@ structure StoreHere (H : HostCallContract ver env sys) (L : HostLayout) (T : Nat
   serve  : ServesFaults H
   wf     : EnvWf env
   mem    : HostMem ver env L m T s
-  helper : HasWords base J s (storeHelperWords ver)
+  helper : HelperAt true base J s (storeHelperWords ver) m.extRegions.size
   ctx    : r (.GPR xCtx) s = env.ctx
   align  : CheckSPAlignment s
   tables : (r (.GPR 29#5) s).toNat = T
@@ -361,7 +361,7 @@ theorem storeHead {b cb : CodeBuf} {offs : Array UInt32} {i J F T : Nat} {s : Ar
     (fetch_emitted_word wf1 z1 (hb2 ▸ x2) hl) (fetch_emitted_word wf2 z2 (hb3 ▸ x3) hl)
     (fetch_fixup sc (hb4 ▸ x4) hl) (fetch_emitted_word wf4 z4 (hb5 ▸ x5) hl)
     (fetch_fixup st5 ext hl) ⟨sc.lo, sc.hi⟩ ⟨st5.lo, st5.hi⟩
-    (fun k hk => fetch_prog f1.prog (P.helper k hk)) P.wf (P.mem.congr P.wf mem1) ((f1.gpr _ (by decide)).trans P.ctx)
+    (P.helper.of_program f1.prog) P.wf (P.mem.congr P.wf mem1) ((f1.gpr _ (by decide)).trans P.ctx)
     ((congrArg BitVec.toNat (f1.gpr _ (by decide))).trans P.tables) (by rw [sp1]; exact P.lo) (by rw [sp1]; exact P.below)
     P.hi _ v1'
   obtain ⟨k1, r1⟩ := h1.run

@@ -246,7 +246,7 @@ theorem memInv_stored {L : HostLayout} (hL : ∀ rid, L.flatPtr rid = arena.regi
 /-- The invariant gives a store slot everything but the host's promise and the helper's code. -/
 theorem MemInv.storeHere {sys : SyscallHandler} {H : HostCallContract ver env sys} {base : BitVec 64} {J : Nat}
     (h : MemInv ver arena env fixed calls fb ret st s) (hs : ServesFaults H)
-    (hw : HasWords base J s (storeHelperWords ver)) :
+    (hw : HelperAt true base J s (storeHelperWords ver) st.vm.mem.extRegions.size) :
     ∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧ StoreHere H L fb.toNat base J st.vm.mem s := by
   obtain ⟨L, hp, hm⟩ := h.mapped
   exact ⟨L, hp, hs, h.site.wf, hm, hw, h.inv.ctx.1.trans h.site.ctx, h.spAligned, congrArg BitVec.toNat h.inv.fp,

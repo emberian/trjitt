@@ -153,7 +153,7 @@ theorem ldx_slot {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
       BranchSite b3 cb offs emv.helperLoadSlow (i + measureSlowLoadWords src off - 4) H 25)
     (trap : ∀ b5 : CodeBuf, b5.bytes.size = 4 * (i + measureSlowLoadWords src off - 2) →
       BranchSite b5 cb offs (emv.avLoadStubOf st.vm.pc) (i + measureSlowLoadWords src off - 2) F 18)
-    (helper : HasWords base H s (loadHelperWords ir.version))
+    (helper : HelperAt false base H s (loadHelperWords ir.version) st.vm.mem.extRegions.size)
     (hm : GuestMapped ir.version env L st.vm.mem s) (hwf : EnvWf env) (hL : L.Fixed st.vm.mem)
     (hx : r (.GPR xCtx) s = env.ctx) (hsp : CheckSPAlignment s)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
@@ -219,10 +219,7 @@ theorem ldx_slot {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
   have wf6 := wf5.emitFixupWord (encodeCbz64 xTmp1 0#19) (emv.avLoadStubOf st.vm.pc) fixupCbz64 st5.fits
   have hl := h1.here.at'.1
   have mem1 : s1.mem = s.mem := f1.mem_eq_of_pure
-  have hlp : HasWords base H s1 (loadHelperWords ir.version) := fun k hk => by
-    have hf := helper k hk
-    unfold fetch_inst at hf ⊢
-    rw [f1.prog]; exact hf
+  have hlp := helper.of_program f1.prog
   have hm1 : GuestMapped ir.version env L st.vm.mem s1 := by
     refine hm.frame (fun _ _ a _ _ => congrFun mem1 a) (fun _ _ => congrFun mem1 _)
   have run := slowLoad base (i + A) H F w (gprOf dst) hd31 h1.here.at'.2 f1.err

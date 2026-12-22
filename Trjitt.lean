@@ -293,6 +293,7 @@ import Trjitt.Backend.Arm64FaultPath
 import Trjitt.Backend.Arm64CallPush
 import Trjitt.Backend.Arm64CallSlot
 import Trjitt.Backend.Arm64CallDivDriver
+import Trjitt.Backend.Arm64FastEntry
 import Trjitt.Backend.X64TotalSim
 import Trjitt.Backend.X64SysKit
 import Trjitt.Backend.X64SyscallHost

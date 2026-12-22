@@ -201,7 +201,7 @@ TRJITT_GPU_API int trjitt_gpu_quote_submit(trjitt_gpu_quote_t *q, const trjitt_g
    submission, empty ones included. TRJITT_GPU_ERR_ARGS past the last round. */
 TRJITT_GPU_API int trjitt_gpu_quote_round(const trjitt_gpu_quote_t *q, uint32_t round, double *out_ms, uint32_t out_groups[64]);
 
-/* What lane 0 of a call level holds after the last submission, for sizing: the reset masks, and
+/* What lane 0 of a call level holds after the last submission, for sizing: the reset masks (stack: its first 64 chunks), and
    where its stack and heap are non-zero (words, bytes in 256-byte chunks, extent). Slow. */
 typedef struct {
   uint64_t stack_mask;

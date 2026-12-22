@@ -185,7 +185,7 @@ void armCallee(uint cb, uint child, uint prog, uint level, uint lid) {
     X_ST32(cb, 26u, pr.z);
     X_ST32(cb, 27u, (prog << 16) | (level << 24));
     X_ST32(cb, 28u, 0u); X_ST32(cb, 29u, 0u); X_ST32(cb, 30u, 0u); X_ST32(cb, 31u, 1u);
-    X_ST32(cb, HDR_STK_TOUCH, 0u); X_ST32(cb, HDR_STK_TOUCH_HI, 0u); X_ST32(cb, HDR_STK_TOUCH2, 0u); X_ST32(cb, HDR_STK_TOUCH2 + 1u, 0u); X_ST32(cb, HDR_HEAP_TOUCH, 0u);
+    [[unroll]] for (uint k = 0u; k < 8u; k++) X_ST32(cb, HDR_STK_TOUCH + k, 0u); X_ST32(cb, HDR_HEAP_TOUCH, 0u);
     X_ST32(cb, HDR_PARENT, lid + 1u);
     X_ST32(cb, HDR_NEXT, 0u); X_ST32(cb, HDR_CHAIN, 0u);
     X_ST32(cb, 1u, laneWord(ACO_STATUS_YIELD_COLD, stageOf(prog, pr.z)));

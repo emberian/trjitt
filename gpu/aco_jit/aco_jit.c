@@ -1882,16 +1882,17 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           if (grps[g].dyn_phase) sb_printf(&out, "%suint _ph%u = 0u;\n", bi, (unsigned)g);
         }
 
-        /* Mark the stack chunks this superblock's r10-relative stores can write, as one range */
-        uint32_t st_far = 0, st_near = 4096;
+        /* Mark the stack chunks this superblock's r10-relative stores write */
+        uint32_t st_far = 0, st_near = 4096, st_chunks = 0; /* bit c: a store hits [r10 - 4096 + 256 c, + 256) */
         for (uint32_t idx = 0; idx < sb->insn_count; idx++) {
           if (mp[idx].mode != MPLAN_FAST_STACK || mp[idx].is_load) continue;
           if (mp[idx].udisp > st_far) st_far = mp[idx].udisp;
           if (mp[idx].udisp - mp[idx].sz < st_near) st_near = mp[idx].udisp - mp[idx].sz;
+          uint32_t at = 4096u - mp[idx].udisp;
+          st_chunks |= (1u << (at >> 8)) | (1u << ((at + mp[idx].sz - 1u) >> 8));
         }
         if (st_far) {
-          sb_printf(&out, "%smarkStack((uint(r10) - %uu) >> 2, (uint(r10) - %uu) >> 2);\n",
-                    bi, st_far, st_near + 1u);
+          sb_printf(&out, "%smarkFrame(0x%xu, %uu, %uu);\n", bi, st_chunks, st_far, st_near + 1u);
         }
 
         int terminated_explicitly = 0;

@@ -153,16 +153,15 @@ typedef struct {
   uint32_t heap_top;        /* word 29: current bump-allocator cursor */
   uint32_t cow_count;       /* word 30: dirty 64B COW slab cache lines allocated */
   uint32_t vm_calls;        /* word 31: number of VM entries executed */
-  uint32_t stack_touch;     /* word 32 (high half: word 37): chunks of the lane stack written since they were last zero */
+  uint32_t unused;          /* word 32 */
   uint32_t heap_touch;      /* word 33: the same for the lane heap */
   uint32_t reserved;        /* word 34 */
   uint32_t trace_len;       /* word 35: slots recorded by a profiling Tier-0 */
   uint32_t parent;          /* word 36: 1 + index of the lane whose CPI this lane runs (0: a root call) */
-  uint32_t stack_touch_hi;  /* word 37 */
+  uint32_t unused2;         /* word 37 */
   uint32_t next;            /* word 38: a root lane's next top-level call (pattern), 0 after the last */
   uint32_t chained;         /* word 39: waiting for that call, not for a CPI */
-  uint32_t stack_touch2[2]; /* words 40..41: the mask's upper 64 bits */
-  uint32_t pad[6];          /* keeps the header a multiple of eight words */
+  uint32_t stack_touch[8];  /* words 40..47: chunks of the lane stack written since they were last zero */
 } aco_continuation_t;
 
 #define ACO_LANE_HDR_WORDS 48u

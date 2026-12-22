@@ -1838,15 +1838,12 @@ int trjitt_gpu_quote_check_reset(trjitt_gpu_quote_t *q, uint32_t *out_dirty, uin
   if (out_touched) {
     /* Chunk size of a zone as in touchShift() */
     uint32_t chunk[2] = {64u, 64u}, sum = 0, m = n < 32u ? n : 32u;
-    while (chunk[0] * 128u < words_stk) chunk[0] *= 2u;
+    while (chunk[0] * 256u < words_stk) chunk[0] *= 2u;
     while (chunk[1] * 32u < words_heap) chunk[1] *= 2u;
-    TRY(fetch(q, 0, 32u * 32u, 10u * 32u));
+    TRY(fetch(q, 0, 32u * 32u, 16u * 32u));
     const uint32_t *w = (const uint32_t *)(const void *)q->down.map;
     for (uint32_t l = 0; l < m; l++) {
-      for (uint32_t v = w[l]; v; v &= v - 1u) sum += chunk[0] * 4u;
-      for (uint32_t v = w[5u * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
-      for (uint32_t v = w[8u * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
-      for (uint32_t v = w[9u * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
+      for (uint32_t k = 8; k < 16u; k++) for (uint32_t v = w[k * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
       for (uint32_t v = w[32u + l]; v; v &= v - 1u) sum += chunk[1] * 4u;
     }
     *out_touched = sum / m;
@@ -1889,7 +1886,7 @@ int trjitt_gpu_quote_footprint(trjitt_gpu_quote_t *q, uint32_t level, trjitt_gpu
   TRY(fetch(q, 0, (uint64_t)level * a->per * a->stride, (uint64_t)a->stride * 32u));
   q->down_group = 0;
   const uint32_t *w = (const uint32_t *)(const void *)q->down.map;
-  out->stack_mask = (uint64_t)w[32u * 32u] | ((uint64_t)w[37u * 32u] << 32);
+  out->stack_mask = (uint64_t)w[40u * 32u] | ((uint64_t)w[41u * 32u] << 32);
   out->heap_mask = w[33u * 32u];
   out->heap_low = q->o.heap_bytes;
   for (uint32_t i = 0, run = 0; i < ws; i++) {

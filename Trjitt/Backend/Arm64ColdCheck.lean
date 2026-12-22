@@ -30,15 +30,18 @@ def servedB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool := brokeB ir 
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
 
 /-- **Every underfunded block that the check accepts.** -/
-theorem broke_all (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h : servedB ir plan i = true) : Broke ir plan H base sp ra fb i := by
+theorem failed_all (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h : servedB ir plan i = true) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
   rcases Bool.or_eq_true _ _ ▸ h with h | h
-  · exact broke_of_check X hi h
+  · exact failed_of_check X hi h
   · simp only [coldB, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
     obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
     refine cold_block_ooc X hi h1 h2 (fun pc a b => ?_) h4
     have := rangeAll_sound _ _ h3 pc a (by omega)
     simpa only [Bool.and_eq_true, Bool.not_eq_true'] using this
 
-#trjitt_verify_axioms broke_all
+theorem broke_all (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h : servedB ir plan i = true) : Broke ir plan H base sp ra fb i :=
+  (failed_all X hi h).mono fun h => h.2
+
+#trjitt_verify_axioms failed_all
 
 end Trjitt.Backend.Arm64Cold

@@ -154,6 +154,7 @@ import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.Ir.OperandWf
 import Trjitt.Ir.TargetIrWf
 import Trjitt.Ir.MemorySyscalls
+import Trjitt.Ir.OkHalt
 import Trjitt.Backend.OpHeads
 import Trjitt.Ir.OpHeadsPasses
 import Trjitt.Ir.OpHeadsRules
@@ -361,6 +362,7 @@ import Trjitt.Backend.Arm64OracleHost
 import Trjitt.Backend.Arm64TxHost
 import Trjitt.Backend.Arm64DriverLayout
 import Trjitt.Backend.Arm64ProgramSim
+import Trjitt.Backend.Arm64ProgramMem
 import Trjitt.Backend.Arm64ProgramWitness
 import Trjitt.Backend.Arm64TxRun
 import Trjitt.Backend.Arm64ColdAlu32

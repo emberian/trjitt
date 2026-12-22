@@ -189,7 +189,7 @@ theorem enter_run (X : Setting ir plan H base fb) (hS : HasStepper ir plan) {st 
 theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : 1 < plan.blocks[i]!.blockMaxCu.toNat)
     (h2 : isPureSingleSlotBlock ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = false)
     (hu : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → unitSlot (ir.getSlot pc) = true ∧ readsWin (ir.getSlot pc) = false)
-    (ht : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) : Broke ir plan H base sp ra fb i := by
+    (ht : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
   intro st m A hcu
   have F := X.cov.fits
   have R := X.cov.reloc
@@ -266,7 +266,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
   obtain ⟨CL, -, -⟩ := Fits.stepper F R hS base
   obtain ⟨-, -, core, halts, -⟩ := core_parts CL
   have hcold : ∀ t ∈ toks, X64ColdSim.ColdTok ir.version t := X64ColdCompiled.path_toks hW.operands hq.path
-  have go : OGo H m.2 s' (fun u => ∃ code vm, replay ir sys toks st = .halt code vm ∧ Observed env.ctx sp ra code vm u) := by
+  have go : OGo H m.2 s' (fun u => ∃ code vm, replay ir sys toks st = .halt code vm ∧ Failed env sp ra code vm u) := by
     refine OGo.trans start.lift fun u hu => ?_
     refine OGo.trans (cold_run X.serves core X.img g0 (Setting.helps X) rfl hW.noGaps (rp := 4 * fidWord ir plan 26 + ((thePool ir plan).words.size + cs.pool.refs.size))
       (by rw [← Nat.add_assoc]; exact stream) hcold (by rw [L.size]; exact Nat.le_refl _) hu) fun u2 ⟨code, vm, HL', m', rd', j, hr, hj, hc⟩ => ?_
@@ -277,14 +277,14 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
       · exact .inr (.inr a)
       · exact .inr (.inl a)
     obtain ⟨n', u4, r4, ho⟩ := Leaving.halts X hcode L.caller g0 h3
-    exact (show Go u3 _ from ⟨n', u4, r4, code, vm, hr, ho⟩).lift
+    exact (show Go u3 _ from ⟨n', u4, r4, code, vm, hr, by rcases hcode with rfl | rfl | rfl <;> decide, ho⟩).lift
   obtain ⟨k2, u, r2', code, vm, hr, ho⟩ := go
   refine ⟨code, vm, fated_of_quiet hW.operands hW.noGaps hq ⟨rfl, L.cold, L.cold⟩ hpc (by omega) hr, k + k2, (u, m.2), ?_, (stepN_oracle H m.2 run).trans r2', ho⟩
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := (stepN_oracle H m.2 run).trans r2'
     rw [h0] at this
     cases this
-    exact absurd ho (live_not_halted A.live)
+    exact absurd ho.2 (live_not_halted A.live)
   · exact h0
 
 end

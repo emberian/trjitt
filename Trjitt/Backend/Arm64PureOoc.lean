@@ -292,8 +292,11 @@ theorem observed_ooc {ctx : BitVec 64} {vm vm' : VmState} {t : ArmState} (h : ha
   have o := Observed.of_haltRel h
   exact ⟨o.err, o.pc, o.sp, o.exit, o.abort, by rw [hc]; exact o.cu, by rw [hp]; exact o.halt, fun e => nomatch e⟩
 
+/-- The C caller sees a run that did not end with `ok`. -/
+abbrev Failed (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop := code ≠ .ok ∧ Observed env.ctx sp ra code vm t
+
 /-- **A block of cost one**: the guest is out of compute where it stands. -/
-theorem broke_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : plan.blocks[i]!.blockMaxCu.toNat = 1) : Broke ir plan H base sp ra fb i := by
+theorem failed_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : plan.blocks[i]!.blockMaxCu.toNat = 1) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
   intro st m A hu
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hu
   obtain ⟨d1, d2, d3⟩ := X.cov.desc hi
@@ -309,7 +312,7 @@ theorem broke_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
   have St : Stopped ir plan env base sp ra fb st.vm 1 (oocWord ir plan t) s' := ⟨h1 ▸ L.rel, L.at', L.ctx, L.fp, L.ready, L.caller⟩
   rw [← hpc] at S
   obtain ⟨k2, u, r2, hh⟩ := St.halts X.wf (by decide) (by decide) (by omega) E S
-  refine ⟨_, st.vm, .now (stepPackedIr_cu_le_zero ir sys st hle), _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r2), Observed.of_haltRel hh⟩
+  refine ⟨_, st.vm, .now (stepPackedIr_cu_le_zero ir sys st hle), _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r2), by decide, Observed.of_haltRel hh⟩
   have hO := Observed.of_haltRel hh
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := run.trans r2
@@ -317,6 +320,9 @@ theorem broke_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
     cases this
     exact absurd hO (live_not_halted A.live)
   · exact h0
+
+theorem broke_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : plan.blocks[i]!.blockMaxCu.toNat = 1) : Broke ir plan H base sp ra fb i :=
+  (failed_unit X hi h1).mono fun h => h.2
 
 /-- `isPureSingleSlotBlock` holds, the block costs one unit a slot, and its slots before the last fall through. -/
 structure PureBlock (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop where
@@ -331,8 +337,8 @@ theorem doomed_fated {st : PackedIrState} {vm : VmState} (h : Doomed ir sys st v
   | later h _ ih => exact .later (.inl ⟨h, rfl⟩) ih
 
 /-- **A pure block.** -/
-theorem broke_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (P : PureBlock ir plan i) (h2 : 1 < plan.blocks[i]!.blockMaxCu.toNat) :
-    Broke ir plan H base sp ra fb i := by
+theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (P : PureBlock ir plan i) (h2 : 1 < plan.blocks[i]!.blockMaxCu.toNat) :
+    BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
   intro st m A hu
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hu
   obtain ⟨d1, d2, d3⟩ := X.cov.desc hi
@@ -396,7 +402,7 @@ theorem broke_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
           rw [hz1, BitVec.add_assoc, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, ← BitVec.ofNat_add, Nat.add_assoc], r2, u32])
     (by rw [hA', hcode]; dsimp only; omega) (by rw [hA', hcode]; dsimp only; omega)
   have hO := observed_ooc hh e1 e2
-  refine ⟨_, vm, doomed_fated hd, _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r3), hO⟩
+  refine ⟨_, vm, doomed_fated hd, _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r3), by decide, hO⟩
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := run.trans r3
     rw [h0] at this
@@ -404,10 +410,13 @@ theorem broke_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
     exact absurd hO (live_not_halted A.live)
   · exact h0
 
+theorem broke_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (P : PureBlock ir plan i) (h2 : 1 < plan.blocks[i]!.blockMaxCu.toNat) :
+    Broke ir plan H base sp ra fb i := (failed_pure X hi P h2).mono fun h => h.2
+
 end
 
 #trjitt_verify_axioms pure_exit
-#trjitt_verify_axioms broke_unit
-#trjitt_verify_axioms broke_pure
+#trjitt_verify_axioms failed_unit
+#trjitt_verify_axioms failed_pure
 
 end Trjitt.Backend.Arm64ProgramSim

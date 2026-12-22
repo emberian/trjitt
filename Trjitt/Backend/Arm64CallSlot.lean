@@ -714,8 +714,8 @@ theorem return_slot {j R : Nat} {bh : CodeBuf} (hop : ir.getSlot st.vm.pc = .exi
     · rw [rest _ (by decide) (by decide), utop, q10]; exact Fs.top
     · rw [l4, sp3, (halves _ _).1, read_mem_bytes_of_mem_eq m3]
 
-/-- **A top-level `exit`** ends at the C caller with exit code `ok`. -/
-theorem exit_slot {ctx sp ra : BitVec 64} {bCom bOk : CodeBuf} {iOk iCom : Nat} {epCommon : UInt32}
+/-- **A top-level `exit`** ends at the C caller with exit code `ok`, and memory outside the context as the guest left it. -/
+theorem exit_ends {ctx sp ra : BitVec 64} {bCom bOk : CodeBuf} {iOk iCom : Nat} {epCommon : UInt32}
     (hop : ir.getSlot st.vm.pc = .exit) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st 1) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc .exit) cb) (hat : AtWord base img i s)
@@ -725,7 +725,7 @@ theorem exit_slot {ctx sp ra : BitVec 64} {bCom bOk : CodeBuf} {iOk iCom : Nat} 
     (Lc : Link cb offs epCommon iOk 3 iCom 25) (E : Arm64FaultPath.Epilogue bCom cb iCom)
     (hc : r (.GPR xCtx) s = ctx) (hf : r (.GPR 29#5) s = fb) (C : Arm64FaultPath.Caller ctx sp ra fb s.mem) :
     stepPackedIr ir sys st = .halt .ok { st.vm with cu := st.vm.cu - 1 } ∧ ∃ k t, StepN arm64HostMachine k s t ∧
-      haltRel ctx sp ra .ok { st.vm with cu := st.vm.cu - 1 } t := by
+      haltRel ctx sp ra .ok { st.vm with cu := st.vm.cu - 1 } t ∧ Arm64FaultPath.EndKept ctx s.mem t := by
   have hg := guest_exit (sys := sys) hop hcu hpc hcold
   rw [ite_eq_right (by omega)] at hg
   refine ⟨hg, ?_⟩
@@ -761,14 +761,30 @@ theorem exit_slot {ctx sp ra : BitVec 64} {bCom bOk : CodeBuf} {iOk iCom : Nat} 
   obtain ⟨u, ⟨k, hk⟩, ha, he, hgpr, hm⟩ := w2.jumps (run_b w2.here e0 (Lok.sub (by omega) (by omega)))
   have key : ∀ j : Fin 11, Spares (0 ||| 0 ||| regBit xTmp1.toNat ||| 0) (sbpfGpr j.val) := by unfold Spares; decide
   have s192 : (ctx + 192#64).toNat = ctx.toNat + 192 := add_nat (i := 192) (by omega)
-  obtain ⟨k', t, hk', hh⟩ := Arm64FaultPath.entry_halt (vm := { st.vm with cu := st.vm.cu - 1 }) E
+  obtain ⟨k', t, hk', hh, kept⟩ := Arm64FaultPath.entry_ends (vm := { st.vm with cu := st.vm.cu - 1 }) E
     (⟨he, wok, pok, ha⟩ : Here base img bOk iOk u) xok Lc
     ⟨he, by rw [hgpr xCu (by unfold Spares; decide), hrel.2.1]; exact cu_refund_step st.vm.cu 0,
       fun j => (hgpr _ (key j)).trans (hrel.2.2 j)⟩
     ((hgpr _ (by unfold Spares; decide)).trans hc) ((hgpr _ (by unfold Spares; decide)).trans hf)
     (by rw [hm]; exact C.write (d := 192) (by omega) _)
     (by rw [hm]; exact read_same (by omega) (by omega))
-  exact ⟨_, t, hk.trans hk', hh⟩
+  refine ⟨_, t, hk.trans hk', hh, fun a n ha h => ?_⟩
+  rw [kept a n ha h, hm]
+  exact read_apart ha (by omega) (by omega)
+
+theorem exit_slot {ctx sp ra : BitVec 64} {bCom bOk : CodeBuf} {iOk iCom : Nat} {epCommon : UInt32}
+    (hop : ir.getSlot st.vm.pc = .exit) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hcold : st.coldMidBlock = false) (hrel : Boundary s st 1) (hw : CodeBufFixupsWf b)
+    (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc .exit) cb) (hat : AtWord base img i s)
+    (htop : st.vm.frames.size = 0) (hdep : emv.hasInternalCalls = true → r (.GPR xCallDepth) s = 0#64)
+    (Lok : Link cb offs emv.epOk i (measureOpWords emv st.vm.pc .exit) iOk 25)
+    (wok : CodeBufFixupsWf bOk) (pok : bOk.bytes.size = 4 * iOk) (xok : CodeBufExtends (emitEpEntry epCommon bOk .ok) cb)
+    (Lc : Link cb offs epCommon iOk 3 iCom 25) (E : Arm64FaultPath.Epilogue bCom cb iCom)
+    (hc : r (.GPR xCtx) s = ctx) (hf : r (.GPR 29#5) s = fb) (C : Arm64FaultPath.Caller ctx sp ra fb s.mem) :
+    stepPackedIr ir sys st = .halt .ok { st.vm with cu := st.vm.cu - 1 } ∧ ∃ k t, StepN arm64HostMachine k s t ∧
+      haltRel ctx sp ra .ok { st.vm with cu := st.vm.cu - 1 } t := by
+  obtain ⟨h0, k, t, h1, h2, -⟩ := exit_ends (sys := sys) hop hcu hpc hcold hrel hw hsz ext hat htop hdep Lok wok pok xok Lc E hc hf C
+  exact ⟨h0, k, t, h1, h2⟩
 
 end Slot
 
@@ -781,6 +797,6 @@ end Slot
 #trjitt_verify_axioms popzr
 #trjitt_verify_axioms calleeRet_host
 #trjitt_verify_axioms return_slot
-#trjitt_verify_axioms exit_slot
+#trjitt_verify_axioms exit_ends
 
 end Trjitt.Backend.Arm64Call

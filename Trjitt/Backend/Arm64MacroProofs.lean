@@ -1169,7 +1169,7 @@ theorem emitMacroToBuf_constUdiv64_spec (base : BitVec 64) (finalBuf : ByteArray
     r .PC s' = wordAddr base (wOff + n) ∧
     r (.GPR (gprOf r0)) s' = (if (arg0 &&& 1) == 1 then (a % d).toBitVec else (a / d).toBitVec) ∧
     (∀ reg, reg ≠ gprOf r0 → reg ≠ xTmp1 → reg ≠ xTmp2 → reg ≠ xTmp3 → r (.GPR reg) s' = r (.GPR reg) s) ∧
-    s'.mem = s.mem := by
+    s'.mem = s.mem ∧ s'.program = s.program := by
   let d : UInt64 := if ((arg0 >>> 1) &&& 1) == 1 then arg1.toUInt64 else sext32To64 (Int32.ofUInt32 arg1)
   have hval := chooseUdiv64Magic_valid d plan hplan
   have hrd31 := sbpfGpr_ne_31 hr0
@@ -1218,7 +1218,7 @@ theorem emitMacroToBuf_constUdiv64_spec (base : BitVec 64) (finalBuf : ByteArray
       hrd31 (by decide) (by decide) hrd1 hrd2 s (wordAddr base wOff) herr hpc ha_eq hprog
     rw [hrun]
     refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_,
-            fun reg h0 h1 h2 _ => hsnd.2.2.2.1 reg h0 h1 h2, hsnd.2.2.2.2.2⟩
+            fun reg h0 h1 h2 _ => hsnd.2.2.2.1 reg h0 h1 h2, hsnd.2.2.2.2.2, hsnd.2.2.2.2.1⟩
     · rw [hsnd.2.1]; unfold wordAddr; rw [BitVec.add_assoc]; congr 1
       apply BitVec.eq_of_toNat_eq; simp [Nat.mul_add]
     · rw [hsnd.2.2.1]; apply BitVec.eq_of_toNat_eq
@@ -1268,7 +1268,7 @@ theorem emitMacroToBuf_constUdiv64_spec (base : BitVec 64) (finalBuf : ByteArray
       hrd31 (by decide) (by decide) (by decide) hrd1 hrd2 hrd3 (by decide) (by decide)
       s (wordAddr base wOff) herr hpc ha_eq hprog
     rw [hrun]
-    refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_, hsnd.2.2.2.1, hsnd.2.2.2.2.2⟩
+    refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_, hsnd.2.2.2.1, hsnd.2.2.2.2.2, hsnd.2.2.2.2.1⟩
     · rw [hsnd.2.1]; unfold wordAddr; rw [BitVec.add_assoc]; congr 1
       apply BitVec.eq_of_toNat_eq; simp [Nat.mul_add]
     · rw [hsnd.2.2.1]; apply BitVec.eq_of_toNat_eq
@@ -1292,7 +1292,7 @@ theorem emitMacroToBuf_constUdiv32_spec (base : BitVec 64) (finalBuf : ByteArray
     r (.GPR (gprOf r0)) s' =
       (if (arg0 &&& 1) == 1 then (a.toUInt32 % arg1).toUInt64.toBitVec else (a.toUInt32 / arg1).toUInt64.toBitVec) ∧
     (∀ reg, reg ≠ gprOf r0 → reg ≠ xTmp1 → reg ≠ xTmp2 → reg ≠ xTmp3 → r (.GPR reg) s' = r (.GPR reg) s) ∧
-    s'.mem = s.mem := by
+    s'.mem = s.mem ∧ s'.program = s.program := by
   have hval := chooseUdiv32Magic_valid arg1 plan hplan
   have hrd31 := sbpfGpr_ne_31 hr0
   have hrd1 := sbpfGpr_ne_tmp1 hr0
@@ -1329,7 +1329,7 @@ theorem emitMacroToBuf_constUdiv32_spec (base : BitVec 64) (finalBuf : ByteArray
       hrd31 (by decide) (by decide) (by decide) s (wordAddr base wOff) herr hpc ha_eq hprog
     rw [hrun]
     refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_,
-            fun reg h0 h1 h2 _ => hsnd.2.2.2.1 reg h0 h1 h2, hsnd.2.2.2.2.2⟩
+            fun reg h0 h1 h2 _ => hsnd.2.2.2.1 reg h0 h1 h2, hsnd.2.2.2.2.2, hsnd.2.2.2.2.1⟩
     · rw [hsnd.2.1]; unfold wordAddr; rw [BitVec.add_assoc]; congr 1
       apply BitVec.eq_of_toNat_eq; simp [Nat.mul_add]
     · rw [hsnd.2.2.1]; apply BitVec.eq_of_toNat_eq
@@ -1365,7 +1365,7 @@ theorem emitMacroToBuf_constUdiv32_spec (base : BitVec 64) (finalBuf : ByteArray
       hrd31 (by decide) (by decide) (by decide) hrd1 hrd2 hrd3 (by decide) (by decide)
       s (wordAddr base wOff) herr hpc ha_eq hprog
     rw [hrun]
-    refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_, hsnd.2.2.2.1, hsnd.2.2.2.2.2⟩
+    refine ⟨hsnd.1, loadedArm64_of_program_eq hload hsnd.2.2.2.2.1, ?_, ?_, hsnd.2.2.2.1, hsnd.2.2.2.2.2, hsnd.2.2.2.2.1⟩
     · rw [hsnd.2.1]; unfold wordAddr; rw [BitVec.add_assoc]; congr 1
       apply BitVec.eq_of_toNat_eq; simp [Nat.mul_add]
     · rw [hsnd.2.2.1]; apply BitVec.eq_of_toNat_eq

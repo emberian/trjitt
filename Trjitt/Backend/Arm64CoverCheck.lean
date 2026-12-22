@@ -195,17 +195,20 @@ def brokeB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool :=
 section
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
 
-theorem broke_of_check (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h : brokeB ir plan i = true) : Broke ir plan H base sp ra fb i := by
+theorem failed_of_check (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h : brokeB ir plan i = true) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
   simp only [brokeB, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
   rcases h with h | ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
-  · exact broke_unit X hi h
+  · exact failed_unit X hi h
   · have I := fun pc (a : plan.blocks[i]!.startPc.toNat ≤ pc) (b : pc + 1 < plan.blocks[i]!.endPc.toNat) =>
       innerB_sound (rangeAll_sound _ _ h3 pc a (by omega))
-    exact broke_pure X hi ⟨h1, h2, fun pc a b => (I pc a b).1, fun pc a b => (I pc a (by omega)).2⟩ h4
+    exact failed_pure X hi ⟨h1, h2, fun pc a b => (I pc a b).1, fun pc a b => (I pc a (by omega)).2⟩ h4
+
+theorem broke_of_check (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h : brokeB ir plan i = true) : Broke ir plan H base sp ra fb i :=
+  (failed_of_check X hi h).mono fun h => h.2
 
 end
 
 #trjitt_verify_axioms covered_of_check
-#trjitt_verify_axioms broke_of_check
+#trjitt_verify_axioms failed_of_check
 
 end Trjitt.Backend.Arm64CoverCheck

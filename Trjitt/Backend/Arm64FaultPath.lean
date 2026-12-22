@@ -90,7 +90,37 @@ structure Epilogue (bCom cb : CodeBuf) (iCom : Nat) : Prop where
   pos : bCom.bytes.size = 4 * iCom
   ext : CodeBufExtends (emitCommonEpilogueToBuf bCom) cb
 
-/-- **The common epilogue.** -/
+/-- Memory away from `r0..r10`, the meter and the exit code at the front of the context, and from the halt pc. -/
+def EndKept (ctx : BitVec 64) (M : Memory) (t : ArmState) : Prop :=
+  ∀ (a : BitVec 64) (n : Nat), a.toNat + n ≤ 2 ^ 64 →
+    a.toNat + n ≤ ctx.toNat ∨ ctx.toNat + 104 ≤ a.toNat ∧ (a.toNat + n ≤ ctx.toNat + 192 ∨ ctx.toNat + 200 ≤ a.toNat) →
+    read_mem_bytes n a t = Memory.read_bytes n a M
+
+/-- **The common epilogue.** It writes the first 96 bytes of the context and nothing else. -/
+theorem common_ends (E : Epilogue bCom cb iCom) {ec : BitVec 32} {vm : VmState}
+    (hat : AtWord base img iCom s) (hb : Boundary s { vm := vm } 0) (hc : r (.GPR xCtx) s = ctx)
+    (hf : r (.GPR 29#5) s = fb) (C : Caller ctx sp ret fb s.mem)
+    (hcode : Memory.read_bytes 4 (ctx + 96#64) s.mem = ec)
+    (hpc : Memory.read_bytes 8 (ctx + 192#64) s.mem = BitVec.ofNat 64 vm.pc) :
+    ∃ k t, StepN arm64HostMachine k s t ∧ HaltWord ctx sp ret ec vm t ∧
+      ∀ (a : BitVec 64) (n : Nat), a.toNat + n ≤ 2 ^ 64 → (a.toNat + n ≤ ctx.toNat ∨ ctx.toNat + 96 ≤ a.toNat) →
+        read_mem_bytes n a t = Memory.read_bytes n a s.mem := by
+  have h1 := C.ctxHi
+  have h2 := C.fbHi
+  have h3 := C.apart
+  obtain ⟨t, hr, he, _, hm, hsp, hp⟩ := emitCommonEpilogueToBuf_spec E.wf E.pos E.ext hat hb.1 (by rw [hf]; exact C.align)
+  have kept : ∀ (a : BitVec 64) (n : Nat), a.toNat + n ≤ 2 ^ 64 → (a.toNat + n ≤ ctx.toNat ∨ ctx.toNat + 96 ≤ a.toNat) →
+      read_mem_bytes n a t = Memory.read_bytes n a s.mem := fun a n ha h => by
+    rw [read_state, hm]
+    exact saved_apart (by rw [hc]; omega) ha (by rw [hc]; exact h)
+  have e2 : (fb + 176#64).toNat = fb.toNat + 176 := add_nat (i := 176) (by omega)
+  have e3 : (ctx + 96#64).toNat = ctx.toNat + 96 := add_nat (i := 96) (by omega)
+  have e4 : (ctx + 192#64).toNat = ctx.toNat + 192 := add_nat (i := 192) (by omega)
+  refine ⟨11, t, hr, ⟨he, ?_, by rw [hsp, hf, C.top], savedContext_contextRegs hb hc (by omega) hm,
+    (kept _ 4 (by omega) (by omega)).trans hcode, (kept _ 8 (by omega) (by omega)).trans hpc⟩, kept⟩
+  rw [hp, hf, kept _ _ (by omega) (by omega)]
+  exact C.link
+
 theorem common_halt (E : Epilogue bCom cb iCom) {ec : BitVec 32} {vm : VmState}
     (hat : AtWord base img iCom s) (hb : Boundary s { vm := vm } 0) (hc : r (.GPR xCtx) s = ctx)
     (hf : r (.GPR 29#5) s = fb) (C : Caller ctx sp ret fb s.mem)
@@ -98,21 +128,12 @@ theorem common_halt (E : Epilogue bCom cb iCom) {ec : BitVec 32} {vm : VmState}
     (hpc : Memory.read_bytes 8 (ctx + 192#64) s.mem = BitVec.ofNat 64 vm.pc) :
     ∃ k t, StepN arm64HostMachine k s t ∧ HaltWord ctx sp ret ec vm t ∧ CtxKept ctx s.mem t := by
   have h1 := C.ctxHi
-  have h2 := C.fbHi
-  have h3 := C.apart
-  obtain ⟨t, hr, he, _, hm, hsp, hp⟩ := emitCommonEpilogueToBuf_spec E.wf E.pos E.ext hat hb.1 (by rw [hf]; exact C.align)
-  have kept : CtxKept ctx s.mem t := by
-    intro d n hd hn
-    by_cases h0 : n = 0
-    · subst h0; exact BitVec.eq_of_getLsbD_eq (fun j hj => absurd hj (by omega))
-    have e1 : (ctx + BitVec.ofNat 64 d).toNat = ctx.toNat + d := add_nat (by omega)
-    rw [read_state, hm]
-    exact saved_apart (by rw [hc]; omega) (by omega) (by rw [hc]; omega)
-  have e2 : (fb + 176#64).toNat = fb.toNat + 176 := add_nat (i := 176) (by omega)
-  refine ⟨11, t, hr, ⟨he, ?_, by rw [hsp, hf, C.top], savedContext_contextRegs hb hc (by omega) hm,
-    (kept 96 4 (by omega) (by omega)).trans hcode, (kept 192 8 (by omega) (by omega)).trans hpc⟩, kept⟩
-  rw [hp, hf, read_state, hm, saved_apart (by rw [hc]; omega) (by omega) (by rw [hc]; omega)]
-  exact C.link
+  obtain ⟨k, t, hr, hh, kept⟩ := common_ends E hat hb hc hf C hcode hpc
+  refine ⟨k, t, hr, hh, fun d n hd hn => ?_⟩
+  by_cases h0 : n = 0
+  · subst h0; exact BitVec.eq_of_getLsbD_eq (fun j hj => absurd hj (by omega))
+  have e1 : (ctx + BitVec.ofNat 64 d).toNat = ctx.toNat + d := add_nat (by omega)
+  exact kept _ n (by omega) (by omega)
 
 /-! ## A top-level `exit` -/
 
@@ -121,12 +142,12 @@ theorem code_word (code : ExitCode) : BitVec.setWidth 32
     code.toUInt32.toBitVec := by cases code <;> decide
 
 /-- `emitEpEntry`: record the exit code, then the common epilogue. -/
-theorem entry_halt (E : Epilogue bCom cb iCom) {code : ExitCode} {vm : VmState} {epCommon : UInt32}
+theorem entry_ends (E : Epilogue bCom cb iCom) {code : ExitCode} {vm : VmState} {epCommon : UInt32}
     (h : Here base img b i s) (ext : CodeBufExtends (emitEpEntry epCommon b code) cb)
     (L : Link cb offs epCommon i 3 iCom 25) (hb : Boundary s { vm := vm } 0) (hc : r (.GPR xCtx) s = ctx)
     (hf : r (.GPR 29#5) s = fb) (C : Caller ctx sp ret fb s.mem)
     (hpc : Memory.read_bytes 8 (ctx + 192#64) s.mem = BitVec.ofNat 64 vm.pc) :
-    ∃ k t, StepN arm64HostMachine k s t ∧ haltRel ctx sp ret code vm t := by
+    ∃ k t, StepN arm64HostMachine k s t ∧ haltRel ctx sp ret code vm t ∧ EndKept ctx s.mem t := by
   have h1 := C.ctxHi
   unfold emitEpEntry at ext
   dsimp only at ext
@@ -147,13 +168,23 @@ theorem entry_halt (E : Epilogue bCom cb iCom) {code : ExitCode} {vm : VmState} 
     unfold Spares; decide
   have other : ∀ rn ∈ ([xCtx, 29#5, xCu] : List (BitVec 5)), Spares (0 ||| regBit xTmp1.toNat ||| 0) rn := by
     unfold Spares; decide
-  obtain ⟨k', t, hk', hh, _⟩ := common_halt E (ec := code.toUInt32.toBitVec) (vm := vm) at3
+  obtain ⟨k', t, hk', hh, kept⟩ := common_ends E (ec := code.toUInt32.toBitVec) (vm := vm) at3
     ⟨er3, (g3 _ (other _ (by simp))).trans hb.2.1, fun j => (g3 _ (key j)).trans (hb.2.2 j)⟩
     ((g3 _ (other _ (by simp))).trans hc) ((g3 _ (other _ (by simp))).trans hf)
     (by rw [m3]; exact C.write (d := 96) (by omega) _)
     (by rw [m3, read_same (by omega) (by omega)])
     (by rw [m3, read_apart (by omega) (by omega) (by omega)]; exact hpc)
-  exact ⟨_, t, hk.trans hk', hh⟩
+  refine ⟨_, t, hk.trans hk', hh, fun a n ha h => ?_⟩
+  rw [kept a n ha (by omega), m3, read_apart ha (by omega) (by omega)]
+
+theorem entry_halt (E : Epilogue bCom cb iCom) {code : ExitCode} {vm : VmState} {epCommon : UInt32}
+    (h : Here base img b i s) (ext : CodeBufExtends (emitEpEntry epCommon b code) cb)
+    (L : Link cb offs epCommon i 3 iCom 25) (hb : Boundary s { vm := vm } 0) (hc : r (.GPR xCtx) s = ctx)
+    (hf : r (.GPR 29#5) s = fb) (C : Caller ctx sp ret fb s.mem)
+    (hpc : Memory.read_bytes 8 (ctx + 192#64) s.mem = BitVec.ofNat 64 vm.pc) :
+    ∃ k t, StepN arm64HostMachine k s t ∧ haltRel ctx sp ret code vm t := by
+  obtain ⟨k, t, h1, h2, -⟩ := entry_ends E h ext L hb hc hf C hpc
+  exact ⟨k, t, h1, h2⟩
 
 /-! ## The fault table -/
 

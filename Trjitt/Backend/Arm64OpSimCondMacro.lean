@@ -6,9 +6,6 @@ import Trjitt.Backend.Arm64OpSimMacro
 `condSlot` lists the macros whose price depends on the data: `csel64`, `boolCset64`, `satSub64`, `uMin64` and
 `uMax64`. The block header debits the larger price, and the macro's last words give the difference back.
 `sim_condMacro` runs each of them from its place in the relocated image.
-
-`Appends.rebase` takes a specification of an emitter over an unpatched buffer to the relocated image: such an
-emitter appends the same bytes to every buffer, so it may as well have started from a prefix of the image.
 -/
 
 namespace Trjitt.Backend.Arm64OpSimMacro
@@ -38,98 +35,7 @@ open Trjitt.Backend.X64OpSimMacro (MacroCond guest_macroCond cselTaken csetTaken
 open Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64IsaLemmas (sbpfGpr xCu xTmp1 xTmp2 sbpfGpr_ne_31 sbpfGpr_ne_xTmp1 sbpfGpr_ne_xTmp2 sbpfGpr_ne_xCu sbpfGpr_inj)
 
-/-! ## 1. Emitters that only append -/
-
-/-- `f` appends the same bytes to every buffer and records no fixup. -/
-def Appends (f : CodeBuf → CodeBuf) : Prop :=
-  ∃ ws : List UInt8, ∀ b, (f b).bytes = CodeBuf.pushBytes b.bytes ws ∧ (f b).fixups = b.fixups
-
-theorem Appends.id : Appends fun b => b := ⟨[], fun _ => ⟨rfl, rfl⟩⟩
-
-theorem Appends.word {f : CodeBuf → CodeBuf} (h : Appends f) (w : BitVec 32) : Appends fun b => (f b).emitArm64Word w := by
-  obtain ⟨ws, h⟩ := h
-  refine ⟨ws ++ CodeBuf.u32LEBytes (UInt32.ofBitVec w), fun b => ⟨?_, (h b).2⟩⟩
-  rw [CodeBuf.pushBytes_append, ← (h b).1]
-  show CodeBuf.appendWord _ _ = _
-  rw [CodeBuf.appendWord_eq_pushWord]
-  rfl
-
-theorem Appends.ite {f g : CodeBuf → CodeBuf} {p : Prop} [Decidable p] (hf : Appends f) (hg : Appends g) : Appends fun b => if p then f b else g b := by
-  by_cases h : p
-  · simpa only [h, ↓reduceIte] using hf
-  · simpa only [h, ↓reduceIte] using hg
-
-theorem Appends.comp {f g : CodeBuf → CodeBuf} (hf : Appends f) (hg : Appends g) : Appends fun b => g (f b) := by
-  obtain ⟨u, hu⟩ := hf
-  obtain ⟨v, hv⟩ := hg
-  exact ⟨u ++ v, fun b => ⟨by rw [(hv _).1, (hu b).1, CodeBuf.pushBytes_append], (hv _).2.trans (hu b).2⟩⟩
-
-theorem appends_mov (rd : BitVec 5) (u : UInt64) : Appends fun b => emitMovImm64ToBuf b rd u := by
-  unfold emitMovImm64ToBuf
-  dsimp only
-  repeat' first
-    | exact .id
-    | refine Appends.ite ?_ ?_
-    | refine Appends.word ?_ _
-
-theorem appends_cmp (cond : JmpCond) (lhs : BitVec 5) (isImm : Bool) (rhs : BitVec 5) (imm : Int32) :
-    Appends fun b => (emitCmp64FlagsToBuf b cond lhs isImm rhs imm).1 := by
-  unfold emitCmp64FlagsToBuf
-  dsimp only
-  cases isImm <;> simp only [Bool.false_eq_true, ↓reduceIte]
-  · by_cases h : (cond == .set) = true
-    · simp only [h, ↓reduceIte]; exact Appends.id.word _
-    · simp only [h, ↓reduceIte, Bool.false_eq_true]; exact Appends.id.word _
-  · by_cases h : (cond == .set) = true
-    · simp only [h, ↓reduceIte]; exact (appends_mov _ _).word _
-    · simp only [h, ↓reduceIte, Bool.false_eq_true]
-      by_cases h2 : (decide (0 ≤ imm.toInt) && decide (imm.toInt < 4096)) = true
-      · simp only [h2, ↓reduceIte]; exact Appends.id.word _
-      · simp only [h2, ↓reduceIte, Bool.false_eq_true]; exact (appends_mov _ _).word _
-
-theorem appends_cu (c : BitVec 4) (cT cA : UInt8) : Appends fun b => emitCuDeltaToBuf b c cT cA := by
-  unfold emitCuDeltaToBuf
-  dsimp only
-  repeat' first
-    | exact .id
-    | refine Appends.ite ?_ ?_
-    | refine Appends.word ?_ _
-
-/-- **The words of such an emitter in the relocated image** follow a prefix of the image. -/
-theorem Appends.rebase {f : CodeBuf → CodeBuf} (hf : Appends f) {b cb : CodeBuf} {offs : Array UInt32} {i : Nat} (hw : CodeBufFixupsWf b)
-    (hs : b.bytes.size = 4 * i) (ext : CodeBufExtends (f b) cb) :
-    ∃ b0 : CodeBuf, b0.bytes.size = 4 * i ∧ CodeBuf.IsPrefix (f b0).bytes (applyArm64Fixups cb offs) := by
-  obtain ⟨ws, h⟩ := hf
-  have hsz : (f b).bytes.size = b.bytes.size + ws.length := by rw [(h b).1, CodeBuf.pushBytes_size]
-  obtain ⟨-, e2, e3⟩ := emittedAt_final (offs := offs) hw hs (h b).2 (by omega) ext
-  have hle : 4 * i + ws.length ≤ (applyArm64Fixups cb offs).size := by omega
-  generalize applyArm64Fixups cb offs = img at *
-  let p : ByteArray := ⟨img.data.extract 0 (4 * i)⟩
-  have hsi : 4 * i ≤ img.data.size := by have : img.data.size = img.size := rfl; omega
-  have hp : p.size = 4 * i := by show (img.data.extract 0 (4 * i)).size = _; rw [Array.size_extract, Nat.min_eq_left hsi, Nat.sub_zero]
-  have hget : ∀ k, k < 4 * i → p.get! k = img.get! k := by
-    intro k hk
-    have h1 : k < (img.data.extract 0 (4 * i)).size := by show k < p.size; omega
-    show (img.data.extract 0 (4 * i))[k]! = img.data[k]!
-    rw [getElem!_pos _ k h1, getElem!_pos _ k (by omega), Array.getElem_extract]
-    simp
-  refine ⟨{ bytes := p, pcOffs := #[] }, hp, ?_⟩
-  rw [(h _).1]
-  refine ⟨by rw [CodeBuf.pushBytes_size]; show p.size + _ ≤ _; omega, fun k hk => ?_⟩
-  rw [CodeBuf.pushBytes_size] at hk
-  have hk : k < 4 * i + ws.length := by have : k < p.size + ws.length := hk; omega
-  by_cases hlt : k < 4 * i
-  · rw [(CodeBuf.isPrefix_pushBytes p ws).2 k (by omega)]
-    exact (hget k hlt).symm
-  · have q1 := (CodeBuf.sliceAt_pushBytes p ws).2 (k - 4 * i) (by omega)
-    have q2 := (CodeBuf.sliceAt_pushBytes b.bytes ws).2 (k - 4 * i) (by omega)
-    have q3 := e3 (k - 4 * i) (by omega)
-    rw [(h b).1] at q3
-    rw [hp, show 4 * i + (k - 4 * i) = k by omega] at q1
-    rw [show 4 * i + (k - 4 * i) = k by omega] at q3
-    exact q3.trans (q2.trans q1.symm)
-
-/-! ## 2. The operations -/
+/-! ## 1. The operations -/
 
 /-- The selecting macros. A price of 16 is encoded as 0, which the words that settle the price do not read. -/
 def condSlot : IrOpView → Bool
@@ -170,7 +76,7 @@ theorem refund_eq {cT cA : UInt8} (h1 : cT ≠ 0) (h2 : cA ≠ 0) (t : Bool) :
       rw [if_neg hl, UInt8.toNat_sub_of_le _ _ (UInt8.le_iff_toNat_le.mpr (by omega)), Nat.max_eq_left (by omega)]
       cases t <;> simp
 
-/-! ## 3. A slot -/
+/-! ## 2. A slot -/
 
 /-- One guest step whose price is at most the debit the block holds for it. -/
 def ShortStep (base : BitVec 64) (img : ByteArray) (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (s : ArmState) (M n next j : Nat) : Prop :=
@@ -357,7 +263,6 @@ theorem sim_condMacro (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} 
         rfl
   | _ => simp only [condSlot, Bool.false_eq_true] at hm
 
-#trjitt_verify_axioms Appends.rebase
 #trjitt_verify_axioms sim_condMacro
 
 end Trjitt.Backend.Arm64OpSimMacro

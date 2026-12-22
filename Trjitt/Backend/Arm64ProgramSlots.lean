@@ -1034,6 +1034,50 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
 
 /-! ### Exit -/
 
+/-- **`exit` in the outermost activation** ends at the C caller, and memory outside the context is as the guest left it. -/
+theorem At.exit_ends (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hop : ir.getSlot u.pc = .exit)
+    (hz : st.vm.frames.size = 0) :
+    stepPackedIr ir sys st = .halt .ok { st.vm with cu := st.vm.cu - 1 } ∧ ∃ k t', StepN (oracleMachine H) k (s, g) (t', g) ∧
+      Observed env.ctx sp ra .ok { st.vm with cu := st.vm.cu - 1 } t' ∧ Arm64FaultPath.EndKept env.ctx s.mem t' := by
+  obtain ⟨-, hn⟩ := A.last X (by rw [hop]; rfl)
+  subst hn
+  have H' := A.blk.here X.cov.fits A.lt
+  have rel := A.live.rel
+  have ext := H'.ext
+  have hcu := A.funded (by rw [hop]; exact Nat.le_refl 1)
+  have hop' : ir.getSlot st.vm.pc = .exit := by rw [A.pc]; exact hop
+  rw [hop] at rel ext
+  rw [← A.pc] at ext
+  obtain ⟨arena, I⟩ := A.live.inv
+  have R := X.cov.reloc
+  obtain ⟨bOk, w1, z1, x1⟩ := X.cov.fits.epilogue.1.word X.cov.fits
+  obtain ⟨bCom, E⟩ := X.epilogue
+  have hz' := emitOpToBuf_size u.buf (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit
+  have hm := mov_le (UInt64.ofNat st.vm.pc)
+  have hW : measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit =
+      (if plan.hasInternalCalls then 2 else 0) + measureMovImm64Words (UInt64.ofNat st.vm.pc) + 2 := rfl
+  have hW' : measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit ≤ 8 := by
+    rw [hW]; split <;> omega
+  have hW1 : 2 ≤ measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit := by rw [hW]; omega
+  have Lok : Link (fin ir plan).1 (fin ir plan).2 (fid plan 0) (word u) (measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit)
+      (fidWord ir plan 0) 25 := by
+    have ext' := ext
+    rw [emitOpToBuf] at ext' hz'
+    refine relocOk_link (op := encodeB 0#26) (kind := fixupB26)
+      (q := word u + measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit - 1) R ext' rfl ?_ (by omega) (by omega) (by unfold slack; omega)
+    dsimp only at hz'
+    rw [emitBToTarget_size, H'.size] at hz'
+    dsimp only
+    omega
+  have Lc : Link (fin ir plan).1 (fin ir plan).2 (fid plan 14) (fidWord ir plan 0) 3 (fidWord ir plan 14) 25 := by
+    have x1' := x1
+    unfold emitEpEntry at x1'
+    refine relocOk_link (op := encodeB 0#26) (kind := fixupB26) (q := fidWord ir plan 0 + 2) R x1' rfl ?_ (by omega) (by omega) (by decide)
+    simp only [emitArm64Word_size, z1]; omega
+  obtain ⟨hs, k, t', hk, hh, kept⟩ := Arm64Call.exit_ends (sys := sys) hop' hcu (A.num X) A.live.cold rel A.blk.wf H'.size ext A.live.at'
+    hz (fun hcalls => by rw [I.inv.depth hcalls, hz]) Lok w1 z1 x1 Lc E A.live.ctx A.live.fp A.live.caller
+  exact ⟨hs, k, t', stepN_oracle H g hk, .of_haltRel hh, kept⟩
+
 /-- **`exit`** returns to the C caller from the outermost activation, and behind the call otherwise. -/
 theorem At.exit (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hop : ir.getSlot u.pc = .exit) {next j : Nat} :
     StepRes ir plan H base sp ra fb st g s (n + (ir.getSlot u.pc).maxCu) next j := by
@@ -1078,33 +1122,8 @@ theorem At.exit (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
     simp only [VmState.setReg, Array.size_set!]
     exact A.live.size
   have hz : st.vm.frames.size = 0 := by omega
-  obtain ⟨bOk, w1, z1, x1⟩ := X.cov.fits.epilogue.1.word X.cov.fits
-  obtain ⟨bCom, E⟩ := X.epilogue
-  have hz' := emitOpToBuf_size u.buf (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit
-  have hm := mov_le (UInt64.ofNat st.vm.pc)
-  have hW : measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit =
-      (if plan.hasInternalCalls then 2 else 0) + measureMovImm64Words (UInt64.ofNat st.vm.pc) + 2 := rfl
-  have hW' : measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit ≤ 8 := by
-    rw [hW]; split <;> omega
-  have hW1 : 2 ≤ measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit := by rw [hW]; omega
-  have Lok : Link (fin ir plan).1 (fin ir plan).2 (fid plan 0) (word u) (measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit)
-      (fidWord ir plan 0) 25 := by
-    have ext' := ext
-    rw [emitOpToBuf] at ext' hz'
-    refine relocOk_link (op := encodeB 0#26) (kind := fixupB26)
-      (q := word u + measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc .exit - 1) R ext' rfl ?_ (by omega) (by omega) (by unfold slack; omega)
-    dsimp only at hz'
-    rw [emitBToTarget_size, H'.size] at hz'
-    dsimp only
-    omega
-  have Lc : Link (fin ir plan).1 (fin ir plan).2 (fid plan 14) (fidWord ir plan 0) 3 (fidWord ir plan 14) 25 := by
-    have x1' := x1
-    unfold emitEpEntry at x1'
-    refine relocOk_link (op := encodeB 0#26) (kind := fixupB26) (q := fidWord ir plan 0 + 2) R x1' rfl ?_ (by omega) (by omega) (by decide)
-    simp only [emitArm64Word_size, z1]; omega
-  obtain ⟨hs, k, t', hk, hh⟩ := Arm64Call.exit_slot (sys := sys) hop' hcu (A.num X) A.live.cold rel A.blk.wf H'.size ext A.live.at'
-    hz (fun hcalls => by rw [I.inv.depth hcalls, hz]) Lok w1 z1 x1 Lc E A.live.ctx A.live.fp A.live.caller
-  exact .halt hs (stepN_oracle H g hk) (.of_haltRel hh)
+  obtain ⟨hs, k, t', hk, ho, -⟩ := A.exit_ends X g hop hz
+  exact .halt hs hk ho
 
 /-- **One slot of a covered block** that asks nothing of the host's syscalls. -/
 theorem At.step (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hok : SlotOk ir.cfg.stackFrameSize (ir.getSlot u.pc))
@@ -1186,6 +1205,7 @@ end Slot
 end
 
 #trjitt_verify_axioms InBlock.here
+#trjitt_verify_axioms At.exit_ends
 #trjitt_verify_axioms InBlock.next
 #trjitt_verify_axioms inBlock_first
 #trjitt_verify_axioms At.step

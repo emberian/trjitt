@@ -31,8 +31,8 @@ def analyzeShapeCAbi (elf : ByteArray) (regsLe : ByteArray) (stackLen heapLen : 
         let hdr := readU64LE acctTable (16 * i)
         if hdr == 0xFFFFFFFFFFFFFFFF then none
         else some ({ hdr := hdr.toNat, dataLen := (readU64LE acctTable (16 * i + 8)).toNat } : AcctSlot)
-      let steps := if budget == 0 then 2000000 else budget.toNat
+      let steps := if budget == 0 then defaultBudget else budget.toNat
       let sh := mkEntryShape l regs stackLen.toNat heapLen.toNat input mask
-      (summarize (analyze l.prog sh steps steps) accts).toBytes
+      (summarize (analyze l.prog sh steps (exploreFuel steps)) accts).toBytes
 
 end Trjitt.Analysis

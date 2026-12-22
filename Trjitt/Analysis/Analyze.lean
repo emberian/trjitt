@@ -1,4 +1,5 @@
 import Trjitt.Analysis.MemCalls
+import Trjitt.Ir.SlotSpecJoin
 
 /-!
 # Path-sensitive abstract interpreter (`Trjitt.Analysis`)
@@ -11,7 +12,7 @@ fault behaviour depends on an unknown value, and at a host call outside the mode
 `sol_memmove_`, `sol_memset_`, `sol_memcmp_`). A conditional branch on an unknown value forks.
 
 `explore` follows every path from the entry state to a top-level `exit` or a host call that
-never returns, accumulating
+never returns, merging paths where they meet again (`JoinExplore`), and accumulates
 * a compute-unit bound for the most expensive path (one unit per instruction plus the declared
   cost of each modeled host call),
 * the set of input bytes any path may read (host calls included),
@@ -23,7 +24,7 @@ It answers only when no path is stuck. Its soundness is `Trjitt.Analysis.explore
 
 namespace Trjitt.Analysis
 
-open Trjitt.Sbpf Trjitt.Ir.SlotSpec
+open Trjitt.Sbpf Trjitt.Ir Trjitt.Ir.SlotSpec
 
 /-- Sign-extended 16-bit memory displacement, as `stepInsn` computes it. -/
 @[inline] def sextOff (off : Int16) : UInt64 := Int64.toUInt64 (Int64.ofInt off.toInt)
@@ -207,6 +208,8 @@ structure Summary where
   exits    : Nat := 0
   forks    : Nat := 0
   hostCalls : Nat := 0
+  /-- Paths merged where they met again. -/
+  joins    : Nat := 0
   deriving Inhabited
 
 def Summary.empty (inputSize : Nat) : Summary :=
@@ -242,15 +245,15 @@ def Summary.recordSys (sum : Summary) (reads : List (Nat × Nat)) (write : Optio
     Option Summary :=
   -- taken apart so that uniquely referenced footprint arrays are marked in place
   match sum with
-  | ⟨maxCu, rd, wr, steps, exits, forks, hostCalls⟩ =>
+  | ⟨maxCu, rd, wr, steps, exits, forks, hostCalls, joins⟩ =>
     match markRanges rd reads with
     | none => none
     | some rd' =>
       match write with
-      | none => some ⟨maxCu, rd', wr, steps, exits, forks, hostCalls⟩
+      | none => some ⟨maxCu, rd', wr, steps, exits, forks, hostCalls, joins⟩
       | some (o, n) =>
         if o + n ≤ wr.size then
-          some ⟨maxCu, rd', markRange wr o n, steps, exits, forks, hostCalls⟩
+          some ⟨maxCu, rd', markRange wr o n, steps, exits, forks, hostCalls, joins⟩
         else none
 
 /-! ## One abstract step -/
@@ -294,8 +297,8 @@ def memRefuses (prog : VerifiedProgram) (h : UInt32) (t : VmState) : Bool :=
 
 /-- Conditional branch: decided when no operand is marked, a fork otherwise. -/
 def ajcc (A : AState) (marked taken : Bool) (tgt nextPc : Nat) : AOut :=
-  if marked then .fork (A.jump tgt) (A.jump nextPc)
-  else .next (A.jump (if taken then tgt else nextPc))
+  if marked then .fork (AState.jump A tgt) (AState.jump A nextPc)
+  else .next (AState.jump A (if taken then tgt else nextPc))
 
 /-- Push a frame and enter `tgt`. Saved `r6..r9` keep their markers in the frame. -/
 def acall (prog : VerifiedProgram) (A : AState) (tgt nextPc : Nat) : AState :=
@@ -305,8 +308,7 @@ def acall (prog : VerifiedProgram) (A : AState) (tgt nextPc : Nat) : AState :=
     savedR10 := t.getReg 10, returnPc := nextPc }
   { t := { t.setReg 10 (t.getReg 10 + callFrameBump prog.version prog.cfg) with
              frames := t.frames.push frame, pc := tgt },
-    T := A.T.setReg 10 false,
-    fm := A.fm.push ⟨A.T.reg 6, A.T.reg 7, A.T.reg 8, A.T.reg 9⟩ }
+    T := A.T.call }
 
 def astepInsn (prog : VerifiedProgram) (A : AState) (insn : Insn) : AOut :=
   let t := A.t
@@ -318,7 +320,7 @@ def astepInsn (prog : VerifiedProgram) (A : AState) (insn : Insn) : AOut :=
       match evalAlu64 prog.version op true (t.getReg dst) (sext32To64 imm) with
       | none => .stuck .aluFault
       | some v =>
-        if ((((!(isMovOp op)) && T.reg dst) || false) && !aluTotal64 op) then
+        if ((((!(isMovOp op)) && T.reg dst) || false) && !(aluTotal64 op || (isDivOp op && !false))) then
           .stuck .aluUnknownFault
         else .next { A with t := { t.setReg dst v with pc := nextPc },
                             T := T.setReg dst (((!(isMovOp op)) && T.reg dst) || false) }
@@ -328,7 +330,8 @@ def astepInsn (prog : VerifiedProgram) (A : AState) (insn : Insn) : AOut :=
       match evalAlu64 prog.version op false (t.getReg dst) (t.getReg src) with
       | none => .stuck .aluFault
       | some v =>
-        if ((((!(isMovOp op)) && T.reg dst) || T.reg src) && !aluTotal64 op) then
+        if ((((!(isMovOp op)) && T.reg dst) || T.reg src) &&
+            !(aluTotal64 op || (isDivOp op && !T.reg src))) then
           .stuck .aluUnknownFault
         else .next { A with t := { t.setReg dst v with pc := nextPc },
                             T := T.setReg dst (((!(isMovOp op)) && T.reg dst) || T.reg src) }
@@ -338,7 +341,7 @@ def astepInsn (prog : VerifiedProgram) (A : AState) (insn : Insn) : AOut :=
       match evalAlu32 prog.version op true (t.getReg dst) (sext32To64 imm) with
       | none => .stuck .aluFault
       | some v =>
-        if ((((!(isMovOp op)) && T.reg dst) || false) && !aluTotal32 op) then
+        if ((((!(isMovOp op)) && T.reg dst) || false) && !(aluTotal32 op || (isDivOp op && !false))) then
           .stuck .aluUnknownFault
         else .next { A with t := { t.setReg dst v with pc := nextPc },
                             T := T.setReg dst (((!(isMovOp op)) && T.reg dst) || false) }
@@ -348,7 +351,8 @@ def astepInsn (prog : VerifiedProgram) (A : AState) (insn : Insn) : AOut :=
       match evalAlu32 prog.version op false (t.getReg dst) (t.getReg src) with
       | none => .stuck .aluFault
       | some v =>
-        if ((((!(isMovOp op)) && T.reg dst) || T.reg src) && !aluTotal32 op) then
+        if ((((!(isMovOp op)) && T.reg dst) || T.reg src) &&
+            !(aluTotal32 op || (isDivOp op && !T.reg src))) then
           .stuck .aluUnknownFault
         else .next { A with t := { t.setReg dst v with pc := nextPc },
                             T := T.setReg dst (((!(isMovOp op)) && T.reg dst) || T.reg src) }
@@ -395,7 +399,7 @@ def astepInsn (prog : VerifiedProgram) (A : AState) (insn : Insn) : AOut :=
         | some m' =>
           .next { A with t := { t with mem := m', pc := nextPc },
                          T := T.markRegion rid o w false }
-  | .ja off => .next (A.jump (jumpTargetPc t.pc off))
+  | .ja off => .next (AState.jump A (jumpTargetPc t.pc off))
   | .jcc64Imm c dst off imm =>
     ajcc A (T.reg dst) (evalJcc64 c (t.getReg dst) (sext32To64 imm)) (jumpTargetPc t.pc off) nextPc
   | .jcc64Reg c dst src off =>
@@ -440,12 +444,10 @@ def astepInsn (prog : VerifiedProgram) (A : AState) (insn : Insn) : AOut :=
   | .exit =>
     if t.frames.size > 0 then
       let f := t.frames.back!
-      let m := A.fm.back!
       .next {
         t := { ((((t.setReg 6 f.savedR6).setReg 7 f.savedR7).setReg 8 f.savedR8).setReg 9
                   f.savedR9).setReg 10 f.savedR10 with frames := t.frames.pop, pc := f.returnPc },
-        T := ((((T.setReg 6 m.m6).setReg 7 m.m7).setReg 8 m.m8).setReg 9 m.m9).setReg 10 false,
-        fm := A.fm.pop }
+        T := T.ret }
     else .exit
 
 /-- One abstract step at the template's pc. -/
@@ -466,36 +468,83 @@ inductive Refusal where
   | stuck (pc spent : Nat) (why : Why)
   deriving Repr, Inhabited
 
-/-- Follow every path from `A`. `fuel` bounds the length of one path, `budget` the total number
-    of abstract steps. `spent` bounds the compute units already consumed on this path. -/
-def explore (prog : VerifiedProgram) (budget : Nat) :
-    Nat → AState → Nat → Summary → Except Refusal Summary
-  | 0, A, spent, _ => .error (.fuel A.t.pc spent)
-  | fuel + 1, A, spent, sum =>
-    if sum.steps ≥ budget then .error (.budget A.t.pc spent)
+/-- An abstract state with a bound on the compute units spent on the way to it. -/
+structure ANode where
+  A     : AState
+  spent : Nat
+  deriving Inhabited
+
+/-- One step of the exploration: record the accesses of the instruction, then follow it.
+    `budget` bounds the number of abstract steps. -/
+def exploreStep (prog : VerifiedProgram) (budget : Nat) (x : ANode) (sum : Summary) :
+    Except Refusal (JoinExplore.Out ANode × Summary) :=
+  match x with
+  | ⟨A, spent⟩ =>
+    let pc := A.t.pc
+    if sum.steps ≥ budget then .error (.budget pc spent)
     else
       match sum.record (accessOf prog A.t) with
-      | none => .error (.footprint A.t.pc spent)
+      | none => .error (.footprint pc spent)
       | some sum =>
         match sum.recordSys (sysReadOf prog A.t) (sysWriteOf prog A.t) with
-        | none => .error (.footprint A.t.pc spent)
+        | none => .error (.footprint pc spent)
         | some sum =>
           let sum := { sum with steps := sum.steps + 1 }
           match astep prog A with
-          | .stuck why => .error (.stuck A.t.pc spent why)
+          | .stuck why => .error (.stuck pc spent why)
           | .exit =>
-            .ok { sum with maxCu := max sum.maxCu (spent + 1), exits := sum.exits + 1 }
+            .ok (.done, { sum with maxCu := max sum.maxCu (spent + 1), exits := sum.exits + 1 })
           | .sysHalt =>
-            .ok { sum with maxCu := max sum.maxCu (spent + 1), exits := sum.exits + 1,
-                           hostCalls := sum.hostCalls + 1 }
-          | .next A' => explore prog budget fuel A' (spent + 1) sum
+            .ok (.done, { sum with maxCu := max sum.maxCu (spent + 1), exits := sum.exits + 1,
+                                   hostCalls := sum.hostCalls + 1 })
+          | .next A' => .ok (.one ⟨A', spent + 1⟩, sum)
           | .sys A' cost =>
-            explore prog budget fuel A' (spent + 1 + cost)
-              { sum with hostCalls := sum.hostCalls + 1 }
+            .ok (.one ⟨A', spent + 1 + cost⟩, { sum with hostCalls := sum.hostCalls + 1 })
           | .fork A1 A2 =>
-            match explore prog budget fuel A1 (spent + 1) { sum with forks := sum.forks + 1 } with
-            | .error e => .error e
-            | .ok sum1 => explore prog budget fuel A2 (spent + 1) sum1
+            .ok (.two ⟨A1, spent + 1⟩ ⟨A2, spent + 1⟩, { sum with forks := sum.forks + 1 })
+
+/-- Control flow of the program, for the order in which paths are followed. -/
+def flowGraph (prog : VerifiedProgram) : JoinExplore.FlowGraph :=
+  { size := prog.numSlots
+    entry := prog.entryPc
+    callee := fun pc => match prog.insns[pc]! with | some (.callImm t) => some t | _ => none
+    succs := fun pc =>
+      match prog.insns[pc]! with
+      | none => []
+      | some i => opSuccs pc (IrOpView.ofInsn i)
+    uses := fun pc =>
+      match prog.insns[pc]! with
+      | none => 0
+      | some i => opUses (IrOpView.ofInsn i)
+    defs := fun pc =>
+      match prog.insns[pc]! with
+      | none => 0
+      | some i => opDefs (IrOpView.ofInsn i) }
+
+/-- Two states merge into `joinState` with the larger number of units spent: the summary's bound
+    is over all paths, so it stays one. -/
+def joinNode (x y : ANode) : Option ANode :=
+  match joinState x.A.t x.A.T y.A.t y.A.T with
+  | none => none
+  | some (t, T) => some ⟨⟨t, T⟩, max x.spent y.spent⟩
+
+def machine (prog : VerifiedProgram) (budget : Nat) : JoinExplore.Machine ANode Summary Refusal :=
+  { graph := flowGraph prog
+    pc := fun x => x.A.t.pc
+    depth := fun x => x.A.t.frames.size
+    sites := fun x => x.A.t.frames.toList.map (·.returnPc - 1)
+    step := exploreStep prog budget
+    join := joinNode
+    score := fun live x y lim => joinCost live x.A.t x.A.T y.A.t y.A.T lim
+    joined := fun sum => { sum with joins := sum.joins + 1 }
+    outOfFuel := fun x => .fuel x.A.t.pc x.spent }
+
+/-- Follow every path from `A`, merging paths where they meet again as `pol` says. `spent` bounds
+    the compute units already consumed, `budget` the number of abstract steps, `fuel` steps,
+    merges and switches between paths together. -/
+def explore (prog : VerifiedProgram) (pol : JoinExplore.Policy) (budget fuel : Nat) (A : AState)
+    (spent : Nat) (sum : Summary) : Except Refusal Summary :=
+  JoinExplore.explore (machine prog budget) pol fuel ⟨A, spent⟩ sum
 
 /-! ## Entry preconditions -/
 
@@ -505,7 +554,7 @@ structure EntryShape where
   marks : Marks
   deriving Inhabited
 
-def EntryShape.init (sh : EntryShape) : AState := { t := sh.tmpl, T := sh.marks, fm := #[] }
+def EntryShape.init (sh : EntryShape) : AState := { t := sh.tmpl, T := sh.marks }
 
 /-- A concrete entry state satisfies the precondition: same pc, same region layout and
     permissions, no external regions, identical `.rodata`, an empty call stack of the
@@ -513,9 +562,38 @@ def EntryShape.init (sh : EntryShape) : AState := { t := sh.tmpl, T := sh.marks,
     wherever unmarked. Compute units are free. -/
 def EntryShape.Holds (sh : EntryShape) (s : VmState) : Prop := ARel sh.init s
 
-/-- Analyze `prog` from the entry shape. -/
+/-- Merge policies in the order they are tried, each with its limit on abstract steps. A merge
+    can lose precision, so paths are first kept apart; then only paths that differ in nothing a
+    later instruction can use are merged; then others too, once many or a few wait at the same
+    place. -/
+def policyLadder : List (JoinExplore.Policy × Nat) :=
+  [({ soft := 0, hard := 0, late := 1000000000 }, 2000),
+   ({ soft := 1000000000, hard := 1000000000, late := 0 }, 5000),
+   ({ soft := 32, hard := 64, late := 0 }, 10000),
+   ({ soft := 4, hard := 32, late := 0 }, 30000)]
+
+/-- Whether another policy may do better: more merging helps when there were too many paths, and
+    a step refused after a merge may be due to what that merge lost. A step refused with no path
+    merged is refused under every policy. -/
+def worthRetrying (pol : JoinExplore.Policy) : Refusal → Bool
+  | .budget _ _ | .fuel _ _ => true
+  | .stuck _ _ _ | .footprint _ _ => pol.late < 1000000000
+
+/-- Explore under each policy until one answers or trying further is pointless; the refusal
+    reported is the last one. -/
+def analyzeWith (prog : VerifiedProgram) (sh : EntryShape) (budget fuel : Nat) :
+    List (JoinExplore.Policy × Nat) → Refusal → Except Refusal Summary
+  | [], e => .error e
+  | (pol, cap) :: rest, _ =>
+    match explore prog pol (min budget cap) fuel sh.init 0
+        (Summary.empty sh.tmpl.mem.input.data.size) with
+    | .ok r => .ok r
+    | .error e => if worthRetrying pol e then analyzeWith prog sh budget fuel rest e else .error e
+
+/-- Analyze `prog` from the entry shape. `budget` bounds the abstract steps of one exploration,
+    `fuel` its steps, merges and switches between paths together. -/
 def analyze (prog : VerifiedProgram) (sh : EntryShape) (budget fuel : Nat) :
     Except Refusal Summary :=
-  explore prog budget fuel sh.init 0 (Summary.empty sh.tmpl.mem.input.data.size)
+  analyzeWith prog sh budget fuel policyLadder (.budget sh.tmpl.pc 0)
 
 end Trjitt.Analysis

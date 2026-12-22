@@ -25,11 +25,13 @@ open Trjitt.Sbpf Trjitt.Backend
 
 /-! ## 1. Clean marks -/
 
-/-- No register and no stack or heap byte is marked. Input marks are unconstrained. -/
+/-- No register, no saved register and no stack or heap byte is marked. Input marks are
+    unconstrained. -/
 structure Marks.Clean (T : Marks) : Prop where
   regs  : ∀ i, T.regs.get! i = 0
   stack : ∀ i, T.stack.get! i = 0
   heap  : ∀ i, T.heap.get! i = 0
+  fm    : ∀ i : Nat, T.fm[i]! = (⟨false, false, false, false⟩ : FMark)
 
 theorem Marks.Clean.reg {T : Marks} (h : T.Clean) (r : Reg) : T.reg r = false := by
   show (T.regs.get! r.toNat != 0) = false
@@ -44,6 +46,47 @@ theorem Marks.Clean.setReg {T : Marks} (h : T.Clean) (r : Reg) : (T.setReg r fal
     · exact h.regs i
   stack := h.stack
   heap := h.heap
+  fm := h.fm
+
+theorem Marks.Clean.call {T : Marks} (h : T.Clean) : T.call.Clean where
+  regs := (h.setReg 10).regs
+  stack := h.stack
+  heap := h.heap
+  fm := fun i => by
+    show (T.fm.push _)[i]! = _
+    rw [h.reg, h.reg, h.reg, h.reg]
+    by_cases h1 : i < T.fm.size
+    · rw [getElem!_push_lt _ _ _ h1]; exact h.fm i
+    · by_cases h2 : i = T.fm.size
+      · subst h2; exact getElem!_push_eq _ _
+      · rw [getElem!_neg _ i (by rw [Array.size_push]; omega)]; rfl
+
+theorem Marks.Clean.ret {T : Marks} (h : T.Clean) : T.ret.Clean := by
+  have hb : T.fm.back! = (⟨false, false, false, false⟩ : FMark) := by rw [back!_eq]; exact h.fm _
+  have hr := ((((h.setReg 6).setReg 7).setReg 8).setReg 9).setReg 10
+  refine ⟨?_, h.stack, h.heap, fun i => ?_⟩
+  · unfold Marks.ret
+    rw [hb]
+    exact hr.regs
+  · show (T.fm.pop)[i]! = _
+    by_cases h1 : i < T.fm.size - 1
+    · rw [getElem!_pop _ _ h1]; exact h.fm i
+    · rw [getElem!_neg _ i (by rw [Array.size_pop]; exact h1)]; rfl
+
+/-- Call stacks related under clear markers are equal. -/
+theorem FramesRel.eq_of_clean {fm : Array FMark} {sf tf : Array CallFrame}
+    (h : FramesRel fm sf tf) (hc : ∀ i : Nat, fm[i]! = (⟨false, false, false, false⟩ : FMark)) : sf = tf := by
+  apply Array.ext
+  · exact h.size
+  · intro i h1 h2
+    have hr := h.rel i h2
+    rw [getElem!_pos sf i h1, getElem!_pos tf i h2, hc i] at hr
+    obtain ⟨r1, r2, r3, r4, r5, r6⟩ := hr
+    cases ha : sf[i]
+    cases hb : tf[i]
+    rw [ha, hb] at r1 r2 r3 r4 r5 r6
+    simp only [CallFrame.mk.injEq]
+    exact ⟨r3 rfl, r4 rfl, r5 rfl, r6 rfl, r2, r1⟩
 
 theorem markBytes_zero (b : ByteArray) (off : Nat) (w : MemWidth) (h : ∀ i, b.get! i = 0)
     (i : Nat) : (markBytes b off w 0).get! i = 0 := by
@@ -56,9 +99,9 @@ theorem markBytes_zero (b : ByteArray) (off : Nat) (w : MemWidth) (h : ∀ i, b.
 theorem Marks.Clean.markRegion {T : Marks} (h : T.Clean) (rid : MemRegionId) (o : Nat)
     (w : MemWidth) : (T.markRegion rid o w false).Clean := by
   cases rid with
-  | stack => exact ⟨h.regs, markBytes_zero _ _ _ h.stack, h.heap⟩
-  | input => exact ⟨h.regs, h.stack, h.heap⟩
-  | heap => exact ⟨h.regs, h.stack, markBytes_zero _ _ _ h.heap⟩
+  | stack => exact ⟨h.regs, markBytes_zero _ _ _ h.stack, h.heap, h.fm⟩
+  | input => exact ⟨h.regs, h.stack, h.heap, h.fm⟩
+  | heap => exact ⟨h.regs, h.stack, markBytes_zero _ _ _ h.heap, h.fm⟩
   | rodata => exact h
 
 /-! ## 2. Clean steps -/
@@ -180,13 +223,13 @@ theorem cstepOp_clean (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmS
       · cases h
       · split at h
         · injection h with h; injection h with h1 h2; subst h1; subst h2
-          exact hc.setReg 10
+          exact hc.call
         · cases h
   | exit =>
     simp only [cstepOp] at h
     split at h
     · injection h with h; injection h with h1 h2; subst h1; subst h2
-      exact ((((hc.setReg 6).setReg 7).setReg 8).setReg 9).setReg 10
+      exact hc.ret
     · cases h
   | _ => simp only [cleanStep, plainOp, Bool.false_and, Bool.false_eq_true] at hcs
 
@@ -416,7 +459,7 @@ theorem ResumeInv.state_eq {st : VmState} {i : Nat} {s : PackedIrState} {t : VmS
   obtain ⟨⟨regs, pc, cu, frames, ⟨ro, stk, hp, inp, ext⟩, fv, fl, fk, rd, rp⟩, w0, w1, cold⟩ := s
   have e1 : regs = t.regs := h.rel.regs.eq_of_clean h.clean hsz
   have e2 : pc = t.pc := h.rel.pc
-  have e3 : frames = t.frames := h.rel.frames
+  have e3 : frames = t.frames := h.rel.frames.eq_of_clean h.clean.fm
   have e4 : stk = t.mem.stack := h.rel.mem.stack.eq_of_clean h.clean.stack
   have e5 : hp = t.mem.heap := h.rel.mem.heap.eq_of_clean h.clean.heap
   have e6 : cu = subOnes i st.cu := h.cu

@@ -12,7 +12,7 @@ that holds for every call of that shape:
 * the set of input bytes any path can read, hence which balances the execution cannot observe.
 
 **Status.** The analysis, its proofs, a C-ABI entry point, a command-line driver and a scheduler
-benchmark exist and run on the 106 programs invoked in mainnet slot 482,653,434. On the slot's 2,960 recorded calls it certifies 420 (14%), including 344 of the 483 SPL Token calls, at a median 0.5 ms per certified shape; every certified summary was checked against the recorded execution of the calls it covers, with no mismatch. A scheduler benchmark that uses the summary to turn a falsely write-locked mint into a read lock runs 65,536 transfers 2.22× faster on three cores with identical final accounts.
+benchmark exist and run on the 106 programs invoked in mainnet slot 482,653,434. On the slot's 2,960 recorded calls it certifies 436 (15%), including 344 of the 483 SPL Token calls; every certified summary was checked against the recorded execution of the calls it covers, with no mismatch. A scheduler benchmark that uses the summary to turn a falsely write-locked mint into a read lock runs 65,536 transfers 2.22× faster on three cores with identical final accounts.
 Guard-specialized native code generation from a summary is **not implemented**; see
 [What is not done](#what-is-not-done).
 
@@ -133,15 +133,23 @@ at a fork).
 recording the most expensive path's compute cost and every located input access, those of
 modeled host calls included. The memory calls are stepped with the per-slot evaluator's
 proved models (`SlotSpec.builtinModel_sound`): a copy moves bytes and markers, a fill clears
-markers, a comparison over unknown bytes yields an unknown result. There is no join and
-no widening: loops are unrolled as far as their bounds are fixed by the shape, which is what
-makes an account loop over a fixed number of accounts, or a bump allocator, exact. The price is
-that a program with many data-dependent branches that rejoin exhausts the step budget and is
-refused.
+markers, a comparison over unknown bytes yields an unknown result. Loops
+are unrolled as far as their bounds are fixed by the shape, which is what makes an account loop
+over a fixed number of accounts, or a bump allocator, exact; there is no widening.
+
+Paths that meet again can be merged (`JoinExplore`, shared with the per-slot evaluator). The
+merged state is `SlotSpec.joinState`: a register, saved register or byte that is marked in either
+state or differs between them is marked. Its spent-compute counter is the larger of the two, so
+`max_cu` stays a bound over all paths; the counter itself is not part of the state relation.
+A merge can turn a known address into an unknown one, so `analyze` tries four policies and keeps
+the first answer (`policyLadder`): every path on its own (2,000 steps); merging only paths that
+differ in nothing a later instruction can use, such as dead registers and stack above the frame
+(5,000); merging others once 32 wait at one place (10,000); and once 4 do (30,000). A step
+refused with no path merged ends the search.
 
 The proofs:
 
-* `explore_trace` (induction over the exploration): a denoted state runs along a *certified
+* `explore_trace` (from `JoinExplore.explore_good`, for any order of paths and any merge policy): a denoted state runs along a *certified
   trace*, each step charging at least one compute unit and writing input bytes only through its
   located store.
 * `Trace.run`: a certified trace is a halting `runFuel` run with the unwritten bytes preserved.
@@ -168,21 +176,21 @@ one byte did.
 | | Shapes | Calls | Programs |
 |---|---:|---:|---:|
 | Analyzed | 447 | 2,960 | 106 |
-| Certified | 48 | 420 (14.2%) | 11 (7 on every recorded shape) |
-| certified with no host call on any path | 24 | 66 | |
-| with at least one never-written account | 42 | 346 | 9 |
-| with at least one account whose lamports are unobserved | 42 | 346 | 9 |
-| with unobserved data bytes `[64, 72)` on some account | 25 | 285 | |
+| Certified | 54 | 436 (14.7%) | 12 (7 on every recorded shape) |
+| certified with no host call on any path | 25 | 67 | |
+| with at least one never-written account | 48 | 362 | 10 |
+| with at least one account whose lamports are unobserved | 48 | 362 | 10 |
+| with unobserved data bytes `[64, 72)` on some account | 26 | 286 | |
 
-Every certified shape has a compute bound (median `max_cu` 208, largest 344) and a write
-footprint. 30 of the 221 (program, discriminator) pairs in the capture are certified on at
-least one shape. For the 24 shapes without host calls `pure_no_syscall_run` applies: the
+Every certified shape has a compute bound (median `max_cu` over shapes 218, largest 1,332) and a write
+footprint. For the 25 shapes without host calls `pure_no_syscall_run` applies: the
 guarantees hold under any syscall handler.
 
 | Program | Calls certified | Shapes certified | Discriminators certified | Calls with a never-written account | Calls with unobserved lamports | Largest `max_cu` |
 |---|---:|---:|---:|---:|---:|---:|
 | `TokenkegQfeZ…` (SPL Token) | 344 / 483 | 23 / 26 | 5 / 8 | 282 | 282 | 344 |
 | `HADRoNbLovyq…` | 21 / 21 | 2 / 2 | 2 / 2 | 21 | 21 | 273 |
+| `JUP6LkbZbjS1…` | 15 / 26 | 5 / 16 | 1 | 15 | 15 | 667 |
 | `HBVw6bZtcCae…` | 15 / 19 | 2 / 6 | 2 / 3 | 15 | 15 | 136 |
 | `dijkbkCAKfFT…` | 11 / 11 | 11 / 11 | 11 / 11 | 11 | 11 | 24 |
 | `DZNTS5ujuiyx…` | 6 / 6 | 2 / 2 | 2 / 2 | 6 | 6 | 155 |
@@ -190,7 +198,7 @@ guarantees hold under any syscall handler.
 | `mnoopTCrg4p8…` | 6 / 6 | 2 / 2 | 2 / 2 | 0 | 0 | 36 |
 | `W1LDCARDa67S…` | 5 / 5 | 1 / 1 | 1 / 1 | 5 | 5 | 22 |
 | `9H6tua7jkLhd…` | 2 / 2 | 2 / 2 | 2 / 2 | 2 | 2 | 58 |
-| `BiSoNHVpsVZW…` | 2 / 7 | 1 / 4 | 1 / 4 | 2 | 2 | 96 |
+| `BiSoNHVpsVZW…` | 3 / 7 | 2 / 4 | 2 / 4 | 3 | 3 | 1,332 |
 | `ora9cnKGkXTp…` | 2 / 2 | 1 / 1 | 1 / 1 | 2 | 2 | 43 |
 
 For SPL Token `TransferChecked` (181 calls on two shapes) the summary reports the mint and the
@@ -199,41 +207,50 @@ accounts are reported as observed: with `is_native` unknown, the wrapped-SOL pat
 lamports is reachable. The shape recorded most often in this slot is in fact a wrapped-SOL
 transfer.
 
-**Why the other 2,540 calls are refused.** The first instruction the analysis cannot follow:
+**Why the other 2,524 calls are refused.** The first instruction the analysis cannot follow, before
+paths were merged and now:
 
-| First refusal | Shapes | Calls |
-|---|---:|---:|
-| memory address (or a memory call's pointer or length) depends on per-call data | 178 | 1,159 |
-| step budget (400,000 abstract steps) | 11 | 787 |
-| division whose fault depends on per-call data | 88 | 156 |
-| `sol_get_sysvar`, `sol_get_clock_sysvar`, `sol_get_rent_sysvar` | 50 | 213 |
-| `sol_try_find_program_address`, `sol_create_program_address` | 40 | 113 |
-| `sol_set_return_data` | 2 | 55 |
-| access outside every region, or a store the region rejects | 16 | 34 |
-| `sol_sha256`, `sol_log_data`, `sol_get_stack_height` | 7 | 15 |
-| `sol_invoke_signed_rust`, `sol_invoke_signed_c` | 6 | 7 |
-| call depth | 1 | 1 |
+| First refusal | Shapes before | Calls before | Shapes now | Calls now |
+|---|---:|---:|---:|---:|
+| memory address (or a memory call's pointer or length) depends on per-call data | 178 | 1,159 | 275 | 2,098 |
+| step budget | 11 | 787 | 3 | 5 |
+| division whose fault depends on per-call data | 88 | 156 | 5 | 6 |
+| `sol_get_sysvar`, `sol_get_clock_sysvar`, `sol_get_rent_sysvar` | 50 | 213 | 46 | 209 |
+| `sol_try_find_program_address`, `sol_create_program_address` | 40 | 113 | 35 | 107 |
+| `sol_set_return_data` | 2 | 55 | 2 | 55 |
+| access outside every region, or a store the region rejects | 16 | 34 | 13 | 21 |
+| `sol_sha256`, `sol_log_data`, `sol_get_stack_height` | 7 | 15 | 5 | 13 |
+| `sol_invoke_signed_rust`, `sol_invoke_signed_c` | 6 | 7 | 9 | 10 |
+| call depth | 1 | 1 | 0 | 0 |
 
-Before the memory calls were modeled, `sol_memcpy_` alone stopped 1,933 calls; modeling the four
-memory calls moved 63 calls to certified and the rest to the rows above. One program,
-`dammHkt7jm…`, accounts for 1,526 of the calls and 61% of the slot's compute: its shapes now
-end in the step budget or at an address computed from account data, and it later makes
-cross-program invocations.
+Merging removed the step budget as an obstacle, and recognizing a division by a known non-zero
+divisor removed most division refusals. Nearly all of those calls then stop at an address
+computed from per-call data, so the certified count moves only from 420 to 436. The addresses
+are mostly small bounded offsets (a digit-pair table indexed by `x % 100` in the number
+formatting of an error path, an extension walk bounded by the account length), which a domain
+of intervals on unknown values would accept.
+
+Host calls set a second ceiling. Of the 2,960 recorded calls only 706 execute no host call
+outside the modeled set, so no improvement in precision alone can certify more than those; 1,735
+others execute only the sysvar getters in addition. One program, `dammHkt7jm…`, accounts for 1,526
+of these and 61% of the slot's compute.
 
 **Cost.** Loading and verifying an ELF takes a median 6.0 ms (largest 93 ms, 1.73 s for all
-106). A certified shape takes a median 0.51 ms to analyze (largest 4.7 ms), explores a median
-2,118 abstract steps and forks 86 times. Over all shapes the median is 2.3 ms and the largest,
-a budget exhaustion, 408 ms; all 447 shapes take 6.6 s in total. The summary
+106). Analysis time depends
+on the load of the box more than on the merging: measured one after the other on the same busy
+build host, all 447 shapes took 32.5 s before merging existed and 31.5 s with it (medians 11.2 ms
+and 14.6 ms, largest 3.2 s and 6.5 s). On a quiet machine the earlier version took 6.6 s in total
+with a median of 2.3 ms; the current one has not been timed there. The summary
 itself is a 624-byte record; reading a mask from it takes under a nanosecond.
 
 **Checked against the recorded executions.** `validate.py` in the census tooling replays no
 code; it compares each certified summary with what the validator recorded for every call the
-shape covers. Of the 420 covered calls, 414 ran with a budget of at least `max_cu`, and all
-414 exited normally. On all 420, no call consumed more than `max_cu` (the smallest slack is 0,
-the median 151), none made a syscall outside the modeled set, and no byte changed outside the
-write footprint. Six calls had a budget below the bound, which the no-fault claim does not
-cover: five still completed and one, with 60 compute units against a bound of 273, ran out of
-compute. For every certified shape the footprint also stays
+shape covers. Of the 436 covered calls, 429 ran with a budget of at least `max_cu`, and all
+429 exited normally. On all 436, no call consumed more than `max_cu` (the smallest slack is 0,
+the median 151, the largest 926), none made a syscall outside the modeled set, and no byte
+changed outside the write footprint. Seven calls had a budget below the bound, which the no-fault
+claim does not cover: six still completed and one, with 60 compute units against a bound of 273,
+ran out of compute. For every certified shape the footprint also stays
 inside the bytes the validator had mapped, and inside the writable ones for writes.
 
 ## Scheduler benchmark
@@ -327,11 +344,11 @@ whether a call is covered by a cached summary must check exactly the bytes the s
 * **ABI differences.** The recorded mainnet inputs carry a trailing table of account pointers
   that `serializeSolanaInput` does not produce. The census analyzes the recorded bytes; the
   serializer theorems are about the repository's model.
-* **Path explosion and unknown addresses.** Exploration has no join, and a value is either
-  fixed by the shape or unknown: there is no interval or symbolic-offset domain. Shapes that
-  exceed the step budget (787 calls here), index memory by per-call data (1,159 calls) or
-  divide by per-call data (156 calls) are refused. These three, not syscalls, are now what
-  separates the certified 14% from the rest.
+* **Unknown addresses.** A value is either fixed by the shape or unknown: there is no interval or
+  symbolic-offset domain, so a bounded data-dependent index is refused. This now accounts for
+  2,098 of the 2,524 refused calls.
+* **Merging loses correlations.** A flag and the pointer it guards become unknown separately when
+  two paths merge, so an address known on each path can be refused after the merge.
 
 ## Reproduce
 

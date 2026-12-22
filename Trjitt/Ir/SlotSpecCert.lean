@@ -1,7 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.PassBase
 import Trjitt.Ir.FastFrontend
-import Trjitt.Ir.SlotSpecPrefix
+import Trjitt.Ir.SlotSpecJoin
 
 /-!
 # Certified residual programs (`Trjitt.Ir.SlotSpec`)
@@ -17,9 +17,12 @@ The certificate has an environment-independent part (`Certified`):
   the base on `S`;
 * the only landing point for indirect calls is the designated entry `e`;
 
-and a per-environment part (`certTree`): replaying the marker-tracking template prefix, the
+and a per-environment part (`certPrefix`): replaying the marker-tracking template prefix, the
 residual slot at every visited pc acts like the base slot (identical, or a conditional branch
-replaced by the jump it is known to take), and the prefix ends inside `S`.
+replaced by the jump it is known to take), and every path of the prefix ends inside `S`. The
+prefix forks at branches on per-call data and its paths are merged where they meet again
+(`JoinExplore`, `joinState`), so the certificate holds no record of it: replaying it is the
+check.
 
 `certified_sim` then shows the residual and the base run in lockstep, with identical states,
 from every state related to the template, provided the run never comes back to `e`.
@@ -103,45 +106,89 @@ def condOff : IrOpView → Option Int16
   | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off => some off
   | _ => none
 
-/-- Shape of an evaluated prefix: `run n k` is `n` template steps followed by `k`; `fork a b`
-    is a conditional branch on per-call data, explored on both arms; `leaf` ends a path. -/
-inductive PTree where
-  | leaf
-  | run (n : Nat) (k : PTree)
-  | fork (taken fall : PTree)
+/-- Offset of a conditional branch on a marked operand. -/
+def forkOff (T : Marks) : IrOpView → Option Int16
+  | .jcc64Imm _ dst off _ | .jcc32Imm _ dst off _ => if T.reg dst then some off else none
+  | .jcc64Reg _ dst src off | .jcc32Reg _ dst src off =>
+    if T.reg dst || T.reg src then some off else none
+  | _ => none
+
+theorem forkOff_condOff {T : Marks} {op : IrOpView} {off : Int16} (h : forkOff T op = some off) :
+    condOff op = some off := by
+  cases op <;> simp only [forkOff] at h <;> first
+    | (cases h; done)
+    | (split at h
+       · exact h
+       · cases h)
+
+/-- What is left of the limits on template steps and on forks. -/
+structure PrefixBudget where
+  steps : Nat
+  forks : Nat
   deriving Inhabited
 
-/-- `n` checked template steps, then `k`. -/
-def certSteps (M : SysModel) (B R : PackedIrProg) :
-    Nat → VmState → Marks → (VmState → Marks → Bool) → Bool
-  | 0, t, T, k => k t T
-  | n + 1, t, T, k =>
-    if t.pc < B.numSlots then
-      if opAgrees B R t T then
-        match cstepOp M B (B.getSlot t.pc) t T with
-        | none => false
-        | some (t', T') => certSteps M B R n t' T' k
-      else false
-    else false
+def flowGraph (P : PackedIrProg) : JoinExplore.FlowGraph :=
+  { size := P.numSlots, entry := P.entryPc, succs := fun pc => opSuccs pc (P.getSlot pc),
+    callee := fun pc => match P.getSlot pc with | .callImm t => some t.toNat | _ => none,
+    uses := fun pc => opUses (P.getSlot pc), defs := fun pc => opDefs (P.getSlot pc) }
 
-/-- Replay a prefix tree on the template, checking the residual at every visited pc. Every
-    path must end at a kept pc with a kept call stack. At a fork the slot must be an
-    unmodified conditional branch; both arms continue from the template with only the pc
-    changed, which is sound because the relation to an actual state ignores marked values. -/
-def certTree (M : SysModel) (B R : PackedIrProg) (S : BitSet) : PTree → VmState → Marks → Bool
-  | .leaf, t, _ =>
-    inS S B.numSlots t.pc && t.frames.all (fun f => inS S B.numSlots f.returnPc)
-  | .run n k, t, T => certSteps M B R n t T (fun t' T' => certTree M B R S k t' T')
-  | .fork a b, t, T =>
-    decide (t.pc < B.numSlots) && decide (R.getSlot t.pc = B.getSlot t.pc) &&
-    match condOff (B.getSlot t.pc) with
-    | some off =>
-      certTree M B R S a { t with pc := jumpTargetPc t.pc off } T &&
-      certTree M B R S b { t with pc := t.pc + 1 } T
-    | none => false
+/-- When prefix paths are merged. Only precision depends on it. -/
+def prefixPolicy : JoinExplore.Policy := { soft := 4, hard := 32 }
 
-/-- The property `certTree` establishes: from `(t, T)` the residual follows the base along
-    every path of some prefix tree. -/
+/-- Merges of a prefix exploration: `joinState`, whatever the accumulator. -/
+def prefixMachine {α ε : Type} (P : PackedIrProg) (step : PrefixState → α → Except ε (JoinExplore.Out PrefixState × α))
+    (outOfFuel : PrefixState → ε) : JoinExplore.Machine PrefixState α ε :=
+  { graph := flowGraph P
+    pc := fun x => x.t.pc
+    depth := fun x => x.t.frames.size
+    sites := fun x => x.t.frames.toList.map (·.returnPc - 1)
+    step
+    join := fun x y => (joinState x.t x.T y.t y.T).map fun p => ⟨p.1, p.2⟩
+    score := fun live x y lim => joinCost live x.t x.T y.t y.T lim
+    joined := id
+    outOfFuel }
+
+/-- One checked template step. A path ends where the evaluator refuses to step or a limit is
+    reached, and must then be at a kept pc with a kept call stack. At a branch on per-call data
+    the slot must be unmodified; both arms continue from the template with only the pc changed,
+    which is sound because the relation to an actual state ignores marked values. -/
+def certStep (M : SysModel) (B R : PackedIrProg) (S : BitSet) (x : PrefixState) (b : PrefixBudget) :
+    Except Unit (JoinExplore.Out PrefixState × PrefixBudget) :=
+  match x with
+  | ⟨t, T⟩ =>
+    let pc := t.pc
+    let fr := t.frames
+    let leaf : Except Unit (JoinExplore.Out PrefixState × PrefixBudget) :=
+      if inS S B.numSlots pc && fr.all (fun f => inS S B.numSlots f.returnPc) then .ok (.done, b)
+      else .error ()
+    if ¬ pc < B.numSlots ∨ b.steps = 0 then leaf
+    else
+      match forkOff T (B.getSlot pc) with
+      | some off =>
+        if b.forks = 0 then leaf
+        else if R.getSlot pc = B.getSlot pc then
+          .ok (.two ⟨{ t with pc := jumpTargetPc pc off }, T⟩ ⟨{ t with pc := pc + 1 }, T⟩,
+            ⟨b.steps - 1, b.forks - 1⟩)
+        else .error ()
+      | none =>
+        let ag := opAgrees B R t T
+        match cstepOp M B (B.getSlot pc) t T with
+        | none => leaf
+        | some (t', T') => if ag then .ok (.one ⟨t', T'⟩, ⟨b.steps - 1, b.forks⟩) else .error ()
+
+/-- Explorer fuel for `steps` template steps: each step may be followed by joins and switches. -/
+def prefixFuel (steps : Nat) : Nat := 64 * steps + 64
+
+/-- Replay the template prefix, checking the residual at every visited pc. -/
+def certPrefix (M : SysModel) (B R : PackedIrProg) (S : BitSet) (lim : PrefixBudget) (t : VmState)
+    (T : Marks) : Bool :=
+  match JoinExplore.explore (prefixMachine B (certStep M B R S) (fun _ => ())) prefixPolicy
+      (prefixFuel lim.steps) ⟨t, T⟩ lim with
+  | .ok _ => true
+  | .error _ => false
+
+/-- The property `certPrefix` establishes: from `(t, T)` the residual follows the base along
+    every path of a finite prefix. `widen` moves to a template that covers more states. -/
 inductive Pre (M : SysModel) (B R : PackedIrProg) (S : BitSet) : VmState → Marks → Prop where
   | leaf (t : VmState) (T : Marks) :
       inS S B.numSlots t.pc = true →
@@ -154,43 +201,87 @@ inductive Pre (M : SysModel) (B R : PackedIrProg) (S : BitSet) : VmState → Mar
       condOff (B.getSlot t.pc) = some off →
       Pre M B R S { t with pc := jumpTargetPc t.pc off } T →
       Pre M B R S { t with pc := t.pc + 1 } T → Pre M B R S t T
+  | widen (t : VmState) (T : Marks) (t' : VmState) (T' : Marks) :
+      (∀ s, PrefixRel T s t → PrefixRel T' s t') → Pre M B R S t' T' → Pre M B R S t T
 
-theorem certSteps_pre (M : SysModel) (B R : PackedIrProg) (S : BitSet)
-    (k : VmState → Marks → Bool) (hk : ∀ t T, k t T = true → Pre M B R S t T) :
-    ∀ (n : Nat) (t : VmState) (T : Marks), certSteps M B R n t T k = true → Pre M B R S t T
-  | 0, t, T, h => hk t T h
-  | n + 1, t, T, h => by
-    simp only [certSteps] at h
-    split at h
-    rotate_left
-    · cases h
-    rename_i hlt
-    split at h
-    rotate_left
-    · cases h
-    rename_i hag
-    split at h
-    · cases h
-    rename_i t' T' hstep
-    exact Pre.step t T t' T' hlt hag hstep (certSteps_pre M B R S k hk n t' T' h)
+/-- `Pre` at a template that ends, steps or forks. -/
+inductive PreHead (M : SysModel) (B R : PackedIrProg) (S : BitSet) : VmState → Marks → Prop where
+  | leaf (t : VmState) (T : Marks) :
+      inS S B.numSlots t.pc = true →
+      t.frames.all (fun f => inS S B.numSlots f.returnPc) = true → PreHead M B R S t T
+  | step (t : VmState) (T : Marks) (t' : VmState) (T' : Marks) :
+      t.pc < B.numSlots → opAgrees B R t T = true →
+      cstepOp M B (B.getSlot t.pc) t T = some (t', T') → Pre M B R S t' T' → PreHead M B R S t T
+  | fork (t : VmState) (T : Marks) (off : Int16) :
+      t.pc < B.numSlots → R.getSlot t.pc = B.getSlot t.pc →
+      condOff (B.getSlot t.pc) = some off →
+      Pre M B R S { t with pc := jumpTargetPc t.pc off } T →
+      Pre M B R S { t with pc := t.pc + 1 } T → PreHead M B R S t T
 
-theorem certTree_pre (M : SysModel) (B R : PackedIrProg) (S : BitSet) :
-    ∀ (tr : PTree) (t : VmState) (T : Marks), certTree M B R S tr t T = true → Pre M B R S t T
-  | .leaf, t, T, h => by
-    simp only [certTree, Bool.and_eq_true] at h
-    exact Pre.leaf t T h.1 h.2
-  | .run n k, t, T, h => by
-    simp only [certTree] at h
-    exact certSteps_pre M B R S _ (fun t' T' h' => certTree_pre M B R S k t' T' h') n t T h
-  | .fork a b, t, T, h => by
-    simp only [certTree, Bool.and_eq_true, decide_eq_true_eq] at h
-    obtain ⟨⟨hlt, hsame⟩, hm⟩ := h
-    split at hm
-    · rename_i off hoff
-      simp only [Bool.and_eq_true] at hm
-      exact Pre.fork t T off hlt hsame hoff (certTree_pre M B R S a _ T hm.1)
-        (certTree_pre M B R S b _ T hm.2)
-    · cases hm
+/-- A state covered by a template of a certified prefix is covered by one that ends, steps or
+    forks. -/
+theorem Pre.head {M : SysModel} {B R : PackedIrProg} {S : BitSet} {t : VmState} {T : Marks}
+    (h : Pre M B R S t T) : ∀ {s : VmState}, PrefixRel T s t →
+    ∃ t' T', PreHead M B R S t' T' ∧ PrefixRel T' s t' := by
+  induction h with
+  | leaf t T h1 h2 => exact fun hr => ⟨t, T, .leaf t T h1 h2, hr⟩
+  | step t T t' T' h1 h2 h3 h4 _ => exact fun hr => ⟨t, T, .step t T t' T' h1 h2 h3 h4, hr⟩
+  | fork t T off h1 h2 h3 h4 h5 _ _ => exact fun hr => ⟨t, T, .fork t T off h1 h2 h3 h4 h5, hr⟩
+  | widen t T t' T' hw _ ih => exact fun hr => ih (hw _ hr)
+
+theorem certStep_pre (M : SysModel) (B R : PackedIrProg) (S : BitSet) (x : PrefixState)
+    (b b' : PrefixBudget) (o : JoinExplore.Out PrefixState) (h : certStep M B R S x b = .ok (o, b'))
+    (hs : ∀ y ∈ o.succs, Pre M B R S y.t y.T) : Pre M B R S x.t x.T := by
+  obtain ⟨t, T⟩ := x
+  have hleaf : (if inS S B.numSlots t.pc && t.frames.all (fun f => inS S B.numSlots f.returnPc)
+        then (.ok (.done, b) : Except Unit (JoinExplore.Out PrefixState × PrefixBudget))
+        else .error ()) = .ok (o, b') → Pre M B R S t T := by
+    intro h
+    split at h
+    · rename_i hc
+      simp only [Bool.and_eq_true] at hc
+      exact .leaf t T hc.1 hc.2
+    · cases h
+  simp only [certStep] at h
+  split at h
+  · exact hleaf h
+  rename_i hg
+  simp only [not_or, Decidable.not_not] at hg
+  split at h
+  · rename_i off hoff
+    split at h
+    · exact hleaf h
+    · split at h
+      · rename_i hsame
+        injection h with h; injection h with h1 h2; subst h1
+        exact .fork t T off hg.1 hsame (forkOff_condOff hoff) (hs _ List.mem_cons_self)
+          (hs _ (List.mem_cons_of_mem _ List.mem_cons_self))
+      · cases h
+  · split at h
+    · exact hleaf h
+    · rename_i t' T' hstep
+      split at h
+      · rename_i hag
+        injection h with h; injection h with h1 h2; subst h1
+        exact .step t T t' T' hg.1 hag hstep (hs _ List.mem_cons_self)
+      · cases h
+
+theorem certPrefix_pre (M : SysModel) (B R : PackedIrProg) (S : BitSet) (lim : PrefixBudget)
+    (t : VmState) (T : Marks) (h : certPrefix M B R S lim t T = true) : Pre M B R S t T := by
+  unfold certPrefix at h
+  split at h
+  rotate_left
+  · cases h
+  rename_i r hr
+  refine (JoinExplore.explore_good _ prefixPolicy (fun _ _ => True)
+    (fun _ (x : PrefixState) => Pre M B R S x.t x.T) (fun _ => trivial) (fun _ _ _ _ _ => trivial)
+    (fun _ => trivial) (fun _ _ _ _ _ => trivial)
+    (fun x a o a' hs _ _ hg => certStep_pre M B R S x a a' o hs hg) ?_ _ ⟨t, T⟩ lim r hr).2
+  intro x y z hj _ hz
+  simp only [prefixMachine, Option.map_eq_some_iff] at hj
+  obtain ⟨⟨t', T'⟩, hj, rfl⟩ := hj
+  obtain ⟨h1, h2⟩ := joinState_sound hj
+  exact ⟨.widen _ _ _ _ h1 hz, .widen _ _ _ _ h2 hz⟩
 
 /-- A conditional branch steps to one of its two successors and changes nothing else. -/
 theorem fork_step (P : PackedIrProg) (sys : SyscallHandler) (op : IrOpView) (s : PackedIrState)
@@ -453,6 +544,16 @@ theorem framesIn_of_all {S : BitSet} {n : Nat} {fr : Array CallFrame}
   rw [Array.all_eq_true] at h
   exact h i hi
 
+theorem framesIn_of_rel {S : BitSet} {n : Nat} {fm : Array FMark} {sf tf : Array CallFrame}
+    (hr : FramesRel fm sf tf) (h : tf.all (fun f => inS S n f.returnPc) = true) :
+    FramesIn S n sf := by
+  intro i hi
+  have hi' : i < tf.size := by rw [← hr.size]; exact hi
+  have hret := (hr.rel i hi').ret
+  rw [getElem!_pos sf i hi, getElem!_pos tf i hi'] at hret
+  rw [hret]
+  exact framesIn_of_all h i hi'
+
 /-- **One lockstep step.** From a state satisfying the invariant, the residual and the base
     take the same step, and a continuing step re-establishes the invariant. -/
 theorem certified_step (M : SysModel) (B R : PackedIrProg) (S : BitSet) (e : Nat)
@@ -576,11 +677,12 @@ theorem certified_step (M : SysModel) (B R : PackedIrProg) (S : BitSet) (e : Nat
           exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).1 ex s' sv)
         | haltSpan ex c vm sv =>
           exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).2 ex c vm sv)
-    rcases hinv.phase with ⟨_, t, T, hpre, hrel⟩ | hcoldp | ⟨hin, hfr⟩
-    · cases hpre with
-      | leaf _ _ hin hall =>
-        exact hkept (by rw [hrel.pc]; exact hin) (by rw [hrel.frames]; exact framesIn_of_all hall)
-      | fork _ _ off hlt' hsame hoff hpa hpb =>
+    rcases hinv.phase with ⟨_, t0, T0, hpre0, hrel0⟩ | hcoldp | ⟨hin, hfr⟩
+    · obtain ⟨t, T, hpre, hrel⟩ := hpre0.head hrel0
+      cases hpre with
+      | leaf hin hall =>
+        exact hkept (by rw [hrel.pc]; exact hin) (framesIn_of_rel hrel.frames hall)
+      | fork off hlt' hsame hoff hpa hpb =>
         have hsl : R.getSlot s.vm.pc = B.getSlot s.vm.pc := by rw [hrel.pc]; exact hsame
         have hoff' : condOff (B.getSlot s.vm.pc) = some off := by rw [hrel.pc]; exact hoff
         have hcong : stepOpView R sys (B.getSlot s.vm.pc) { s with coldMidBlock := false } false =
@@ -603,7 +705,7 @@ theorem certified_step (M : SysModel) (B R : PackedIrProg) (S : BitSet) (e : Nat
               | false =>
                 exact ⟨_, T, hpb, hrel.jump (s.vm.cu - 1) _ _
                   (by simp only [Bool.false_eq_true, ↓reduceIte]; rw [hrel.pc])⟩⟩ }
-      | step _ _ t' T' hlt' hag hstep hcert =>
+      | step t' T' hlt' hag hstep hcert =>
         have hrel0 : PrefixRel T ({ s with coldMidBlock := false } : PackedIrState).vm t := hrel
         have hsound := cstepOp_sound M B sys hM (B.getSlot t.pc) { s with coldMidBlock := false }
           t T t' T' hrel0 hstep
@@ -729,11 +831,12 @@ theorem certified_step_warm (M : SysModel) (B R : PackedIrProg) (S : BitSet)
         exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).1 ex s' sv)
       | haltSpan ex c vm sv =>
         exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).2 ex c vm sv)
-  rcases hinv.phase with ⟨t, T, hpre, hrel⟩ | ⟨hin, hfr⟩
-  · cases hpre with
-    | leaf _ _ hin hall =>
-      exact hkept (by rw [hrel.pc]; exact hin) (by rw [hrel.frames]; exact framesIn_of_all hall)
-    | fork _ _ off hlt' hsame hoff hpa hpb =>
+  rcases hinv.phase with ⟨t0, T0, hpre0, hrel0⟩ | ⟨hin, hfr⟩
+  · obtain ⟨t, T, hpre, hrel⟩ := hpre0.head hrel0
+    cases hpre with
+    | leaf hin hall =>
+      exact hkept (by rw [hrel.pc]; exact hin) (framesIn_of_rel hrel.frames hall)
+    | fork off hlt' hsame hoff hpa hpb =>
       have hsl : R.getSlot s.vm.pc = B.getSlot s.vm.pc := by rw [hrel.pc]; exact hsame
       have hoff' : condOff (B.getSlot s.vm.pc) = some off := by rw [hrel.pc]; exact hoff
       have hcong : stepOpView R sys (B.getSlot s.vm.pc) { s with coldMidBlock := false } false =
@@ -755,7 +858,7 @@ theorem certified_step_warm (M : SysModel) (B R : PackedIrProg) (S : BitSet)
             | false =>
               exact ⟨_, T, hpb, hrel.jump (s.vm.cu - 1) _ _
                 (by simp only [Bool.false_eq_true, ↓reduceIte]; rw [hrel.pc])⟩) }
-    | step _ _ t' T' hlt' hag hstep hcert =>
+    | step t' T' hlt' hag hstep hcert =>
       have hrel0 : PrefixRel T ({ s with coldMidBlock := false } : PackedIrState).vm t := hrel
       have hsound := cstepOp_sound M B sys hM (B.getSlot t.pc) { s with coldMidBlock := false }
         t T t' T' hrel0 hstep

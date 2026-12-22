@@ -79,14 +79,7 @@ def callState (prog : VerifiedProgram) (st : VmState) (tgt nextPc : Nat) : VmSta
 theorem acall_rel (prog : VerifiedProgram) {A : AState} {s : VmState} (hrel : ARel A s)
     (h10 : A.T.reg 10 = false) (tgt nS nT : Nat) (hn : nS = nT) (c : Int64) :
     ARel (acall prog A tgt nT) (callState prog { s with cu := c } tgt nS) := by
-  have e10 : s.getReg 10 = A.t.getReg 10 := hrel.getReg_eq 10 h10
-  refine ⟨rfl, ?_, ?_, hrel.mem.setReg 10 false⟩
-  · exact hrel.frames.push _ _ _
-      ⟨hn, e10, fun h => hrel.getReg_eq 6 h, fun h => hrel.getReg_eq 7 h,
-       fun h => hrel.getReg_eq 8 h, fun h => hrel.getReg_eq 9 h⟩
-  · exact hrel.regs.set 10 (by decide)
-      (s.getReg 10 + callFrameBump prog.version prog.cfg)
-      (A.t.getReg 10 + callFrameBump prog.version prog.cfg) false (fun _ => by rw [e10])
+  exact PrefixRel.call_next (hrel.jump c s.pc A.t.pc hrel.pc) h10 _ tgt tgt nS nT rfl hn
 
 theorem ajcc_spec (prog : VerifiedProgram) (sys : SyscallHandler) {A : AState} {s : VmState}
     (hrel : ARel A s) (marked takenS takenT : Bool) (ht : marked = false → takenS = takenT)
@@ -145,11 +138,11 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
         · trivial
         · rename_i hok
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu64 prog.version op true) (isMovOp op)
-            (aluTotal64 op)
+            (aluTotal64 op) (isDivOp op)
             (fun hm a a' b => by
               have : op = .mov := isMovOp_eq hm
               subst this; exact evalAlu64_mov _ _ a a' b)
-            (fun ht a b => evalAlu64_total _ _ _ a b ht)
+            (fun ht a b => evalAlu64_total _ _ _ a b ht) (evalAlu64_div prog.version op _)
             (s.getReg dst) (A.t.getReg dst) (sext32To64 imm) (sext32To64 imm)
             (A.T.reg dst) false (fun hr => hrel.getReg_eq dst hr) (fun _ => rfl) v hT
             (by simpa using hok)
@@ -172,11 +165,11 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
         · trivial
         · rename_i hok
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu64 prog.version op false) (isMovOp op)
-            (aluTotal64 op)
+            (aluTotal64 op) (isDivOp op)
             (fun hm a a' b => by
               have : op = .mov := isMovOp_eq hm
               subst this; exact evalAlu64_mov _ _ a a' b)
-            (fun ht a b => evalAlu64_total _ _ _ a b ht)
+            (fun ht a b => evalAlu64_total _ _ _ a b ht) (evalAlu64_div prog.version op _)
             (s.getReg dst) (A.t.getReg dst) (s.getReg src) (A.t.getReg src)
             (A.T.reg dst) (A.T.reg src) (fun hr => hrel.getReg_eq dst hr)
             (fun hr => hrel.getReg_eq src hr) v hT (by simpa using hok)
@@ -200,11 +193,11 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
         · trivial
         · rename_i hok
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu32 prog.version op true) (isMovOp op)
-            (aluTotal32 op)
+            (aluTotal32 op) (isDivOp op)
             (fun hm a a' b => by
               have : op = .mov := isMovOp_eq hm
               subst this; exact evalAlu32_mov _ _ a a' b)
-            (fun ht a b => evalAlu32_total _ _ _ a b ht)
+            (fun ht a b => evalAlu32_total _ _ _ a b ht) (evalAlu32_div prog.version op _)
             (s.getReg dst) (A.t.getReg dst) (sext32To64 imm) (sext32To64 imm)
             (A.T.reg dst) false (fun hr => hrel.getReg_eq dst hr) (fun _ => rfl) v hT
             (by simpa using hok)
@@ -227,11 +220,11 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
         · trivial
         · rename_i hok
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu32 prog.version op false) (isMovOp op)
-            (aluTotal32 op)
+            (aluTotal32 op) (isDivOp op)
             (fun hm a a' b => by
               have : op = .mov := isMovOp_eq hm
               subst this; exact evalAlu32_mov _ _ a a' b)
-            (fun ht a b => evalAlu32_total _ _ _ a b ht)
+            (fun ht a b => evalAlu32_total _ _ _ a b ht) (evalAlu32_div prog.version op _)
             (s.getReg dst) (A.t.getReg dst) (s.getReg src) (A.t.getReg src)
             (A.T.reg dst) (A.T.reg src) (fun hr => hrel.getReg_eq dst hr)
             (fun hr => hrel.getReg_eq src hr) v hT (by simpa using hok)
@@ -326,7 +319,7 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
           have hacc : accessOf prog s = some ⟨true, rid, o, w⟩ := by
             simp only [accessOf, hpc, hi, ↓reduceIte, accessInsn, hlS, Option.map]
           refine StepSpec.next_intro _ hstep ?_ rfl ?_
-          · exact hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _) ma' m' hmrel _ _ _
+          · exact hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _) (Marks.markRegion_fm _ _ _ _ _) ma' m' hmrel _ _ _
               (congrArg (· + 1) hpcT)
           · exact storeAt_inputFrame _ hstS (fun hr => by
               subst hr; simp only [writeOf, hacc])
@@ -364,7 +357,7 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
           have hacc : accessOf prog s = some ⟨true, rid, o, w⟩ := by
             simp only [accessOf, hpc, hi, ↓reduceIte, accessInsn, hlS, Option.map]
           refine StepSpec.next_intro _ hstep ?_ rfl ?_
-          · exact hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _) ma' m' hmrel _ _ _
+          · exact hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _) (Marks.markRegion_fm _ _ _ _ _) ma' m' hmrel _ _ _
               (congrArg (· + 1) hpcT)
           · exact storeAt_inputFrame _ hstS (fun hr => by
               subst hr; simp only [writeOf, hacc])
@@ -476,10 +469,9 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
                       VmState).cu.toInt = s.cu.toInt - 1 := hpred
                   rw [← this]; exact hcuE
                 refine ⟨?_, by omega, by omega, ?_⟩
-                · exact memCall_rel _ h hmh A.fm A.T
-                    { ({ s with cu := s.cu - 1 } : VmState) with pc := s.pc + 1 }
-                    { A.t with pc := A.t.pc + 1 }
-                    (congrArg (· + 1) hpcT) hrel.frames hrel.regs hrel.mem t' T' hmodel st' hb
+                · exact memModel_sound _ h _ { A.t with pc := A.t.pc + 1 } A.T t' T'
+                    (hrel.jump (s.cu - 1) (s.pc + 1) (A.t.pc + 1) (congrArg (· + 1) hpcT))
+                    hmodel st' hb
                 · obtain ⟨st1, m', _, he, rfl⟩ := memCall_cont hb'
                   have hw : writeOf prog s = memWriteOf prog.cfg h (s.getReg 1) (s.getReg 3)
                       (s.getReg 4) s.mem := by
@@ -563,7 +555,6 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
     split
     · rename_i hfr
       have hfrS : s.frames.size > 0 := by rw [hrel.frames.size]; exact hfr
-      have hback := hrel.frames.back hfr
       have hstep : stepInsn prog sys s =
           .cont { (((((({ s with cu := s.cu - 1 } : VmState).setReg 6 s.frames.back!.savedR6).setReg 7
                     s.frames.back!.savedR7).setReg 8 s.frames.back!.savedR8).setReg 9
@@ -571,18 +562,7 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
                   frames := s.frames.pop, pc := s.frames.back!.returnPc } := by
         simp only [stepInsn, hcu, hpc, hi, ↓reduceIte, hfrS] <;> rfl
       refine StepSpec.next_intro _ hstep ?_ rfl (InputFrame.refl _ _)
-      have r6 := hrel.regs.set 6 (by decide) s.frames.back!.savedR6 A.t.frames.back!.savedR6
-        A.fm.back!.m6 hback.r6
-      have r7 := r6.set 7 (by decide) s.frames.back!.savedR7 A.t.frames.back!.savedR7
-        A.fm.back!.m7 hback.r7
-      have r8 := r7.set 8 (by decide) s.frames.back!.savedR8 A.t.frames.back!.savedR8
-        A.fm.back!.m8 hback.r8
-      have r9 := r8.set 9 (by decide) s.frames.back!.savedR9 A.t.frames.back!.savedR9
-        A.fm.back!.m9 hback.r9
-      have r10 := r9.set 10 (by decide) s.frames.back!.savedR10 A.t.frames.back!.savedR10
-        false (fun _ => hback.r10)
-      exact ⟨hback.ret, hrel.frames.pop, r10,
-        ((((hrel.mem.setReg 6 _).setReg 7 _).setReg 8 _).setReg 9 _).setReg 10 _⟩
+      exact PrefixRel.exit_next (hrel.jump (s.cu - 1) s.pc A.t.pc hrel.pc) hfr
     · rename_i hfr
       have hfrS : ¬ s.frames.size > 0 := by rw [hrel.frames.size]; exact hfr
       show stepInsn prog sys s = .halt .ok { s with cu := s.cu - 1 }

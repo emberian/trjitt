@@ -11,7 +11,7 @@ analysis consumes:
 
 * `builtin_mem_eq`: such a call charges `memOpCuCost r3` and then applies `memEffect`, a
   function of the four argument registers and guest memory alone;
-* `memModel` / `memCall_rel`: the abstract successor (template and markers) of a call that
+* `memModel` / `memModel_sound`: the abstract successor (template and markers) of a call that
   returns, built on `Trjitt.Ir.SlotSpec.builtinModel`; `sol_memcmp_` over marked bytes marks its
   four result bytes;
 * `memEffect_frame`: a call writes input bytes only inside `memWriteOf`;
@@ -385,7 +385,7 @@ theorem modelCmpMarked_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : 
       (t.getReg 3).toNat).toUInt32).size = 4 := rfl
   rw [h4c, blitGuestSliceFrom_some c.vm s.mem _ _ _ 4 (by decide) d od hlwA hwA] at hw
   injection hw with hw; subst hw
-  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
+  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
   have hbD4 : od + 4 ≤ (d.region t.mem).data.size := hbD
   have hmkD : (T.dst d).size = (d.region t.mem).data.size := hD.mkSize
   refine hD.blit od 0 4 _ _ _ (Nat.le_refl 4) (Nat.le_refl 4) hbD4 (fillBytes_size _ _ _ _)
@@ -420,26 +420,6 @@ theorem memModel_sound (c : SyscallCfg) :
   · split at hm
     · exact builtinModel_sound c h s t T t' T' hrel hm s' hs
     · cases hm
-
-/-- **A memory call that returns lands in the abstract successor.** The call stacks need only
-    be related frame by frame: the call does not look at them. -/
-theorem memCall_rel (c : SyscallCfg) (h : UInt32) (hh : isMemHash h = true) (fm : Array FMark)
-    (T : Marks) (st tt : VmState) (hpc : st.pc = tt.pc)
-    (hfr : FramesRel fm st.frames tt.frames) (hregs : RegsRel T st.regs tt.regs)
-    (hmem : MemRel T st.mem tt.mem) (t' : VmState) (T' : Marks)
-    (hm : memModel c h tt T = some (t', T')) (s' : VmState)
-    (hs : solanaBuiltinSyscallHandler c h st = .cont s') :
-    ARel { t := t', T := T', fm := fm } s' := by
-  have hrel0 : PrefixRel T { st with frames := tt.frames } tt := ⟨hpc, rfl, hregs, hmem⟩
-  rw [builtin_mem_eq c h hh] at hs
-  have hs0 : solanaBuiltinSyscallHandler c h { st with frames := tt.frames } =
-      .cont { s' with frames := tt.frames } := by
-    rw [builtin_mem_eq c h hh, memCall_frames, hs]; rfl
-  have hP := memModel_sound c h _ tt T t' T' hrel0 hm _ hs0
-  have hfs : s'.frames = st.frames := memCall_cont_frames hs
-  have hft : tt.frames = t'.frames := hP.frames
-  exact ⟨hP.pc, by show FramesRel fm s'.frames t'.frames; rw [hfs, ← hft]; exact hfr,
-    hP.regs, hP.mem⟩
 
 /-! ## Input bytes a call writes -/
 
@@ -1009,7 +989,6 @@ theorem memCall_withInput (c : SyscallCfg) (h : UInt32) (st : VmState) (d : Byte
 
 #trjitt_verify_axioms builtin_mem_eq
 #trjitt_verify_axioms memModel_sound
-#trjitt_verify_axioms memCall_rel
 #trjitt_verify_axioms memEffect_frame
 #trjitt_verify_axioms memCall_withInput
 

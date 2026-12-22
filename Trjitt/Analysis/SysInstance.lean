@@ -464,6 +464,28 @@ theorem run_halts (cu : Int64) (hcu : 32 ≤ cu.toInt) (n : Nat) (hn : 32 ≤ n)
 
 end MemCallExample
 
+/-! ## Two paths of different cost that merge -/
+
+namespace JoinExample
+
+/-- Branch on an unknown input byte; one arm sets `r2 := 5` on the way to the common `exit`. -/
+def prog : VerifiedProgram :=
+  { version := .v0, entryPc := 0, numSlots := 6,
+    insns := #[some (.lddw 1 0x400000000), none, some (.ldx .b1 3 1 0), some (.jcc64Imm .eq 3 1 0),
+      some (.alu64Imm .mov 2 5), some .exit],
+    isLeader := #[], blocks := #[], pcToBlock := #[] }
+
+/-- The arms (4 and 5 instructions) meet at the `exit`: one merge, one exit, and the bound is that
+    of the longer arm. -/
+theorem merges :
+    (match explore prog { soft := 4, hard := 32, late := 0 } 100 100 MemCallExample.shape.init 0
+        (Summary.empty 32) with
+      | .ok s => s.maxCu == 5 && s.forks == 1 && s.joins == 1 && s.exits == 1
+      | .error _ => false) = true := by
+  decide +kernel
+
+end JoinExample
+
 /-! ## Why the contract states reads through `inputReadAt` -/
 
 private def isCont : StepOutcome → Bool
@@ -503,6 +525,7 @@ theorem locate_misses_syscall_read :
 #trjitt_verify_axioms unread_input_invariant_builtin
 #trjitt_verify_axioms MemCallExample.analyze_expected
 #trjitt_verify_axioms MemCallExample.run_halts
+#trjitt_verify_axioms JoinExample.merges
 #trjitt_verify_axioms locate_misses_syscall_read
 
 end Trjitt.Analysis

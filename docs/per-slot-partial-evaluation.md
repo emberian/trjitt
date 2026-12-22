@@ -16,9 +16,12 @@ Status. Three things were added in the second pass and each moved a measured num
 | Anchor programs (synthetic input): reachable slots pruned | 0–0.3% | 92.9–98.6% |
 | SPL Token `TransferChecked`, native ns/call vs unspecialized | 1.15–1.30× slower | prune-only 0.99–1.00×; snapshot resume 1.24–1.27× faster |
 
-What is still not solved is listed under "What limits it today"; the largest items are the
-fee-bearing Token-2022 path (the fork limit is reached) and resolving the callee of a transfer
-hook.
+A third pass merges prefix paths where they meet again. The Token-2022 `TransferFeeConfig`
+envelope goes from 47.6% to 96.8% of its reachable slots pruned, every path reaches program exit,
+no indirect call is kept and `cpiFree` holds.
+
+What is still not solved is listed under "What limits it today"; the largest item is resolving the
+callee of a transfer hook.
 
 ## The guarantee
 
@@ -111,17 +114,23 @@ the residual as untrusted input and is checked by output parity.
    carries the source marks to the destination, so per-call bytes can flow through `memcpy`
    without stopping the prefix. Adding an intrinsic means writing its model and its `Sound`
    proof; the certificate and the theorems above do not change.
-3. **Forking at per-call branches.** The relation between a call and the template ignores
-   marked values, so at a conditional branch on per-call data both arms can be explored from
-   the same template state with only the pc changed. The prefix is a tree (`PTree`), checked
-   by `certTree`; a matching call follows one path of it. This is what lets the evaluator run
-   past "is the amount zero", "is the balance sufficient" and similar checks, and reach the
-   frozen-data decisions behind them (does the mint have a transfer hook).
+3. **Forking at per-call branches, merging where paths meet.** The relation between a call and
+   the template ignores marked values, so at a conditional branch on per-call data both arms can
+   be explored from the same template state with only the pc changed. This lets the evaluator run
+   past "is the amount zero" and similar checks to the frozen-data decisions behind them. Paths
+   are followed depth first while few are pending. From eight on they are ordered by program
+   position (`JoinExplore`: call sites, loop iterations, reverse postorder), so that all paths
+   into a point arrive before one leaves it, and paths waiting at one point are merged:
+   `joinState` marks everything that is marked in either state or differs between them, and
+   `joinState_sound` says the result covers every call either state covered. The order and the
+   choice of pairs are heuristics; `JoinExplore.run_good` holds for any. Saved call frames carry
+   marks too, so a call with per-call callee-saved registers no longer ends a path, and a division
+   by a known non-zero divisor no longer counts as a possible fault.
 4. **Kept set and residual.** The kept set is what is reachable from the leaves of the tree
    (pc plus return addresses). The residual has the layout of the input; slots on the prefix
    paths and in the kept set are unchanged, every other slot is `exit`. Branches are not
    rewritten (rewriting broke compare-and-branch fusion; `rewriteBranches` turns it back on).
-5. **Certificate.** The analysis is untrusted. `certifyStatic` and `certTree` check its output
+5. **Certificate.** The analysis is untrusted. `certifyStatic` and `certPrefix` check its output
    and the theorems are about what they accept; a rejected candidate returns the input
    program.
 6. **Snapshot resume.** While the template has touched no per-call value, every matching call
@@ -152,7 +161,7 @@ no way to pass the slot's sysvar table yet, so the sysvar model is inactive ther
 
 ## Measurements
 
-x86-64 build host (i9-12900, loaded), `trjitt-slot-spec --iters 1000 --forks 64`. "Generic"
+x86-64 build host (i9-12900, loaded), `trjitt-slot-spec --iters 1000`. "Generic"
 is what is statically reachable from the entry. Slots are instruction slots. An input byte is
 unknown if it differs between two calls of the envelope, if a call writes it, or if it is a
 lamports field.
@@ -164,8 +173,8 @@ lamports field.
 | SPL Token `Transfer` | 11,928 | 413 | 413 | 146 (98.8% pruned) | 3× program exit | no | 0 → 0 |
 | SPL Token `TransferChecked` | 11,928 | 449 | 449 | 149 (98.8%) | 2× program exit | no | 0 → 0 |
 | Token-2022 `TransferChecked`, plain mint | 62,070 | 62,070 | 32,541 | 1,047 (98.3%) | 4× program exit | no | 1 → 0 |
-| Token-2022 `TransferChecked`, `TransferFeeConfig` mint | 62,070 | 62,070 | 32,549 | 32,506 (47.6%) | fork limit reached (65 leaves) | yes | 1 → 1 |
-| Token-2022 `TransferChecked`, `TransferHook` mint | 62,070 | 62,070 | 32,549 | 6,240 (89.9%) | 3× exit, 1× call with per-call saved registers | yes | 1 → 1 |
+| Token-2022 `TransferChecked`, `TransferFeeConfig` mint | 62,070 | 62,070 | 32,549 | 1,958 (96.8%) | 6× program exit | no | 1 → 0 |
+| Token-2022 `TransferChecked`, `TransferHook` mint | 62,070 | 62,070 | 32,549 | 6,240 (89.9%) | 3× exit, 1× `sol_try_find_program_address` | yes | 1 → 1 |
 | Orca Whirlpool (synthetic 1-account input) | 144,151 | 143,705 | | 2,055 (98.6%) | indirect call | yes | 2 → 0 |
 | Raydium CPMM (synthetic) | 77,789 | 77,789 | | 2,071 (97.3%) | indirect call | yes | 1 → 0 |
 | Pump.fun (synthetic) | 214,299 | 214,299 | | 5,253 (97.5%) | indirect call | yes | 1 → 0 |
@@ -181,7 +190,10 @@ Reading it.
   (the transfer-hook CPI) is pruned, and `cpiFree = true`, so `envelope_independent` applies.
 - On the `TransferHook` mint the CPI site stays live, which is the correct answer; the callee
   is not resolved (see limits).
-- On the fee mint the prefix forks 64 times in the fee arithmetic and stops at the limit.
+- On the fee mint the prefix forks 88 times and merges 83 times in 4,893 template steps. With
+  64 forks and no merging it gave 27,200 steps, 65 leaves and a 32,506-slot residual. This is the
+  driver's result, with the slot's sysvars given. Through the C ABI this envelope still returns
+  `ok = 0`: the fee path calls `sol_get_clock_sysvar`, and the C path has no sysvar table.
 - The six Anchor rows use a synthetic one-account input that the programs reject. They show
   that the evaluator now runs through the entrypoint's `memcpy`/`memcmp` calls; they are not
   swap measurements. Four of them stop at an indirect call, so their residual is not
@@ -292,13 +304,11 @@ experiment, not a transpiler option.
 
 ## What limits it today
 
-1. **Fork explosion.** Paths are not merged where they rejoin, so a run of per-call branches
-   doubles the tree each time. The fee-mint envelope reaches the 64-fork limit inside the fee
-   arithmetic. Merging states at join points (they differ only in marks) is the fix.
-2. **Calls with per-call callee-saved registers end a path.** The relation requires equal
-   call frames. This is where the `TransferHook` path stops, short of the CPI, so the hook
-   program id is not resolved and no `(callee, readonly mask)` fact is exported for an active
-   hook. Marks on saved frames would lift it.
+1. **A merge can lose a value a later step needs.** Two paths that hold different known values
+   leave an unknown one; if it is then used as an address, the path ends there.
+2. **The `TransferHook` path stops at a PDA derivation**, short of the CPI, so the hook program id
+   is not resolved and no `(callee, readonly mask)` fact is exported for an active hook. This
+   needs a model of `sol_try_find_program_address` (item 5).
 3. **Snapshot resume covers only the syscall-free prefix at call depth 0** (3 steps on
    programs built with the standard Rust entrypoint). Extending it through modelled syscalls
    needs their exact compute-unit cost in the skipped total, and a native entry with a
@@ -312,13 +322,15 @@ experiment, not a transpiler option.
    read-only account masks and unobserved-balance masks are not computed.
 7. **The Anchor envelopes are synthetic.** Real swap inputs were not available to the driver.
 8. **`specialize` is linear in program size** (10–40 ms on 60k–250k slots), and `recertify`
-   replays the whole prefix tree (3.5 ms on the 65-leaf fee tree).
+   replays the whole prefix: 47 ms on the fee mint against 6.9 ms before merging (loaded host), of
+   which most is comparing states. Prefixes with few forks do not pay for it (62 µs and 38 µs on SPL
+   Token `Transfer`, two runs on the same loaded host).
 
 ## Reproduce
 
 ```sh
 lake build trjitt-slot-spec libleansvm_jit
-.lake/build/bin/trjitt-slot-spec --dir corpus/mainnet --iters 1000 --forks 64
+.lake/build/bin/trjitt-slot-spec --dir corpus/mainnet --iters 1000
 .lake/build/bin/trjitt-slot-spec --only spl_token_2022.so --dump out/   # .trjspec / .trjresume
 cc -std=c11 -O2 -Wall -Wextra -Iinclude tests/slot_spec_conformance.c -L.lake/build/lib \
    -Wl,-rpath,$PWD/.lake/build/lib -lleansvm_jit -o slot_spec_conformance && ./slot_spec_conformance
@@ -331,7 +343,9 @@ cc -std=c11 -O2 -Wall -Wextra -Iinclude tests/slot_spec_conformance.c -L.lake/bu
 | `Trjitt/Ir/SlotSpecMem.lean` | `locate`, byte-level lemmas, `RegionRel` |
 | `Trjitt/Ir/SlotSpecPrefix.lean` | `Marks`, `PrefixRel`, `SysModel`, `cstepOp`, `cstepOp_sound` |
 | `Trjitt/Ir/SlotSpecSys.lean` | `builtinModel` and `builtinModel_sound` |
-| `Trjitt/Ir/SlotSpecCert.lean` | `Certified`, `PTree`, `certTree`, `certified_sim`, `certified_sim_warm` |
+| `Trjitt/Ir/JoinExplore.lean` | ordered worklist with merges, `run_good`, `explore_good` |
+| `Trjitt/Ir/SlotSpecJoin.lean` | `joinState`, `joinState_sound` |
+| `Trjitt/Ir/SlotSpecCert.lean` | `Certified`, `certPrefix`, `certified_sim`, `certified_sim_warm` |
 | `Trjitt/Ir/SlotSpecFacts.lean` | `factScan`, `syscall_independent` |
 | `Trjitt/Ir/SlotSpecResume.lean` | `cleanRun`, `resumeState`, `snapshotResume_sound` |
 | `Trjitt/Ir/SlotSpecialize.lean` | `specialize`, `specializeResume`, `recertify`, the theorems above |

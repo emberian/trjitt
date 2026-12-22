@@ -19,7 +19,7 @@ summary counts no host-call node: such a run never reaches a `callSyscall` instr
 
 namespace Trjitt.Analysis
 
-open Trjitt.Sbpf Trjitt.Ir.SlotSpec
+open Trjitt.Sbpf Trjitt.Ir Trjitt.Ir.SlotSpec
 
 /-! ## Footprints -/
 
@@ -180,7 +180,7 @@ theorem markRanges_spec : ∀ (l : List (Nat × Nat)) (b b' : ByteArray), markRa
 theorem recordSys_spec {sum sum' : Summary} {rd : List (Nat × Nat)} {wr : Option (Nat × Nat)}
     (h : sum.recordSys rd wr = some sum') :
     sum.Le sum' ∧ SysCovers sum' rd ∧ SysWCovers sum' wr := by
-  obtain ⟨maxCu, rd0, wr0, steps, exits, forks, hostCalls⟩ := sum
+  obtain ⟨maxCu, rd0, wr0, steps, exits, forks, hostCalls, joins⟩ := sum
   unfold Summary.recordSys at h
   dsimp only at h
   cases hm : markRanges rd0 rd with
@@ -246,50 +246,6 @@ theorem Trace.mono {prog : VerifiedProgram} {sys : SyscallHandler} {Ok Ok' : VmS
 
 /-! ## From `explore` to traces -/
 
-theorem explore_le (prog : VerifiedProgram) (budget : Nat) :
-    ∀ (fuel : Nat) (A : AState) (spent : Nat) (sum res : Summary),
-      explore prog budget fuel A spent sum = .ok res → sum.Le res ∧ spent + 1 ≤ res.maxCu := by
-  intro fuel
-  induction fuel with
-  | zero => intro A spent sum res h; simp only [explore] at h; cases h
-  | succ fuel ih =>
-    intro A spent sum res h
-    simp only [explore] at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · rename_i sum0 hrec
-        split at h
-        · cases h
-        · rename_i sum1 hrec1
-          have hle0 : sum.Le sum1 := (record_le hrec).trans (recordSys_spec hrec1).1
-          have hle1 : sum.Le { sum1 with steps := sum1.steps + 1 } :=
-            ⟨hle0.steps, hle0.reads, hle0.writes, hle0.hostCalls⟩
-          split at h
-          · cases h
-          · injection h with h; subst h
-            exact ⟨⟨Nat.le_trans hle0.steps (Nat.le_max_left _ _), hle0.reads, hle0.writes,
-              hle0.hostCalls⟩, Nat.le_max_right _ _⟩
-          · injection h with h; subst h
-            exact ⟨⟨Nat.le_trans hle0.steps (Nat.le_max_left _ _), hle0.reads, hle0.writes,
-              Nat.le_succ_of_le hle0.hostCalls⟩, Nat.le_max_right _ _⟩
-          · have := ih _ _ _ _ h
-            exact ⟨hle1.trans this.1, by omega⟩
-          · have := ih _ _ _ _ h
-            have hle2 : sum.Le { sum1 with steps := sum1.steps + 1,
-                                           hostCalls := sum1.hostCalls + 1 } :=
-              ⟨hle0.steps, hle0.reads, hle0.writes, Nat.le_succ_of_le hle0.hostCalls⟩
-            exact ⟨hle2.trans this.1, by omega⟩
-          · split at h
-            · cases h
-            · rename_i sum2 h1
-              have r1 := ih _ _ _ _ h1
-              have r2 := ih _ _ _ _ h
-              have hle2 : sum.Le { sum1 with steps := sum1.steps + 1, forks := sum1.forks + 1 } :=
-                ⟨hle0.steps, hle0.reads, hle0.writes, hle0.hostCalls⟩
-              exact ⟨(hle2.trans r1.1).trans r2.1, by have := r2.2; omega⟩
-
 theorem stepOk_of (prog : VerifiedProgram) {A : AState} {s : VmState}
     {sum sum0 sum1 res : Summary} (hrel : ARel A s) (hns : (astep prog A).isStuck = false)
     (hrec : sum.record (accessOf prog A.t) = some sum0)
@@ -311,151 +267,247 @@ theorem stepOk_of (prog : VerifiedProgram) {A : AState} {s : VmState}
     | false => exact not_syscall_of_not_sys prog A hns hs
     | true => have := hcalls hs; omega
 
-/-- **Soundness of the exploration.** The handler's contract is needed only when the summary
-    counts a host-call node. -/
-theorem explore_trace_gen (prog : VerifiedProgram) (sys : SyscallHandler) (budget : Nat) :
-    ∀ (fuel : Nat) (A : AState) (spent : Nat) (sum res : Summary) (s : VmState),
-      explore prog budget fuel A spent sum = .ok res → ARel A s →
-      (res.maxCu : Int) - spent ≤ s.cu.toInt →
-      (0 < res.hostCalls → SysContract prog sys) →
-      Trace prog sys (StepOk prog res) (res.maxCu - spent) s := by
-  intro fuel
-  induction fuel with
-  | zero => intro A spent sum res s h; simp only [explore] at h; cases h
-  | succ fuel ih =>
-    intro A spent sum res s h hrel hcu hsys
-    have hbound := (explore_le prog budget _ _ _ _ _ h).2
+/-- What the exploration establishes about a node: every concrete state it denotes, given the
+    units the summary allows from there on, runs along a certified trace. -/
+def NodeGood (prog : VerifiedProgram) (sys : SyscallHandler) (res : Summary) (x : ANode) : Prop :=
+  x.spent + 1 ≤ res.maxCu ∧
+  ∀ s, ARel x.A s → (res.maxCu : Int) - x.spent ≤ s.cu.toInt →
+    (0 < res.hostCalls → SysContract prog sys) →
+    Trace prog sys (StepOk prog res) (res.maxCu - x.spent) s
+
+/-- One step of the exploration extends the summary. -/
+theorem exploreStep_le (prog : VerifiedProgram) (budget : Nat) (x : ANode) (sum sum' : Summary)
+    (o : JoinExplore.Out ANode) (h : exploreStep prog budget x sum = .ok (o, sum')) :
+    sum.Le sum' := by
+  obtain ⟨A, spent⟩ := x
+  simp only [exploreStep] at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  rename_i sum0 hrec
+  split at h
+  · cases h
+  rename_i sum1 hrec1
+  have hle0 : sum.Le sum1 := (record_le hrec).trans (recordSys_spec hrec1).1
+  split at h
+  · cases h
+  all_goals
+    injection h with h; injection h with _ h; subst h
+    exact ⟨by first | exact hle0.steps | exact Nat.le_trans hle0.steps (Nat.le_max_left _ _),
+      hle0.reads, hle0.writes,
+      by first | exact hle0.hostCalls | exact Nat.le_succ_of_le hle0.hostCalls⟩
+
+/-- A node is good when its successors are. -/
+theorem exploreStep_good (prog : VerifiedProgram) (sys : SyscallHandler) (budget : Nat)
+    (x : ANode) (sum sum' res : Summary) (o : JoinExplore.Out ANode)
+    (h : exploreStep prog budget x sum = .ok (o, sum')) (hres : sum'.Le res)
+    (hsucc : ∀ y ∈ o.succs, NodeGood prog sys res y) : NodeGood prog sys res x := by
+  obtain ⟨A, spent⟩ := x
+  simp only [exploreStep] at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  rename_i sum0 hrec
+  split at h
+  · cases h
+  rename_i sum1 hrec1
+  split at h
+  · cases h
+  · -- top-level exit
+    rename_i hstep
+    injection h with h; injection h with h1 h2; subst h1; subst h2
+    have hmax : spent + 1 ≤ res.maxCu := Nat.le_trans (Nat.le_max_right _ _) hres.steps
+    refine ⟨hmax, fun s hrel hcu hsys => ?_⟩
+    dsimp only at hrel hcu ⊢
     obtain ⟨k, hk⟩ : ∃ k, res.maxCu - spent = k + 1 := ⟨res.maxCu - spent - 1, by omega⟩
     have hcu1 : 1 ≤ s.cu.toInt := by omega
     have hpos : ¬ s.cu ≤ 0 := cu_pos _ hcu1
+    have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls := by
+      intro hs; rw [hstep] at hs; cases hs
+    have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
+    rw [hstep] at hsound
+    have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
+    have hle : sum1.Le res :=
+      ⟨Nat.le_trans (Nat.le_max_left _ _) hres.steps, hres.reads, hres.writes, hres.hostCalls⟩
     rw [hk]
-    simp only [explore] at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · rename_i sum0 hrec
-        split at h
-        · cases h
-        · rename_i sum1 hrec1
-          have hle01 : ∀ (st fk ex hc : Nat) (mc : Nat), sum1.maxCu ≤ mc → sum1.hostCalls ≤ hc →
-              sum1.Le { sum1 with maxCu := mc, steps := st, forks := fk, exits := ex,
-                                  hostCalls := hc } :=
-            fun _ _ _ _ _ hmc hhc => ⟨hmc, fun _ hh => hh, fun _ hh => hh, hhc⟩
-          split at h
-          · cases h
-          · -- top-level exit
-            rename_i hstep
-            have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls := by
-              intro hs; rw [hstep] at hs; cases hs
-            have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
-            rw [hstep] at hsound
-            have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
-            injection h with h
-            have hle : sum1.Le res := by
-              subst h
-              exact ⟨Nat.le_max_left _ _, fun _ hh => hh, fun _ hh => hh, Nat.le_refl _⟩
-            refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
-            have hs : stepInsn prog sys s = .halt .ok { s with cu := s.cu - 1 } := hsound
-            simp only [hs, and_self, true_or]
-          · -- host call that never returns
-            rename_i hstep
-            injection h with h
-            have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls := by
-              intro _; rw [← h]; exact Nat.succ_pos _
-            have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
-            rw [hstep] at hsound
-            have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
-            have hle : sum1.Le res := by
-              subst h
-              exact ⟨Nat.le_max_left _ _, fun _ hh => hh, fun _ hh => hh, Nat.le_succ _⟩
-            refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
-            obtain ⟨hat, c, s', hs⟩ := hsound
-            simp only [hs, hat, or_true]
-          · -- single successor
-            rename_i A' hstep
-            have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls := by
-              intro hs; rw [hstep] at hs; cases hs
-            have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
-            rw [hstep] at hsound
-            have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
-            obtain ⟨s', hs, hrel', hcu', hframe⟩ := hsound
-            have hres := explore_le prog budget _ _ _ _ _ h
-            have hle : sum1.Le res :=
-              Summary.Le.trans (hle01 _ _ _ _ _ (Nat.le_refl _) (Nat.le_refl _)) hres.1
-            refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
-            simp only [hs]
-            have hcuInt : s'.cu.toInt = s.cu.toInt - 1 := by rw [hcu']; exact cu_pred_toInt _ hcu1
-            refine ⟨by omega, hframe, ?_⟩
-            have := ih A' (spent + 1) _ res s' h hrel' (by omega) hsys
-            have hkk : res.maxCu - (spent + 1) = k := by omega
-            rw [hkk] at this
-            exact this
-          · -- modeled host call
-            rename_i A' cost hstep
-            have hres := explore_le prog budget _ _ _ _ _ h
-            have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls := by
-              intro _
-              have := hres.1.hostCalls
-              exact Nat.lt_of_lt_of_le (Nat.succ_pos _) this
-            have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
-            rw [hstep] at hsound
-            have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
-            obtain ⟨hat, hsound⟩ := hsound
-            have hle : sum1.Le res :=
-              Summary.Le.trans (hle01 _ _ _ _ _ (Nat.le_refl _) (Nat.le_succ _)) hres.1
-            refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
-            cases hs : stepInsn prog sys s with
-            | halt c s' => simp only [hat, or_true]
-            | cont s' =>
-              rw [hs] at hsound
-              obtain ⟨hrel', hlo, hhi, hframe⟩ := hsound
-              refine ⟨hhi, hframe, ?_⟩
-              have t := ih A' (spent + 1 + cost) _ res s' h hrel' (by omega) hsys
-              exact Trace.mono (fun _ hx => hx) _ k s' (by omega) t
-          · -- fork
-            rename_i A1 A2 hstep
-            have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls := by
-              intro hs; rw [hstep] at hs; cases hs
-            have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
-            rw [hstep] at hsound
-            have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
-            obtain ⟨s', hs, hrel', hcu', hframe⟩ := hsound
-            have hcuInt : s'.cu.toInt = s.cu.toInt - 1 := by rw [hcu']; exact cu_pred_toInt _ hcu1
-            split at h
-            · cases h
-            · rename_i sum2 h1
-              have r1 := explore_le prog budget _ _ _ _ _ h1
-              have r2 := explore_le prog budget _ _ _ _ _ h
-              have hle : sum1.Le res :=
-                ((hle01 _ _ _ _ _ (Nat.le_refl _) (Nat.le_refl _)).trans r1.1).trans r2.1
-              refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
-              simp only [hs]
-              refine ⟨by omega, hframe, ?_⟩
-              have hkk : res.maxCu - (spent + 1) = k := by omega
-              rcases hrel' with hrel' | hrel'
-              · have hsteps := r2.1.steps
-                have t1 := ih A1 (spent + 1) _ sum2 s' h1 hrel' (by omega)
-                  (fun hp => hsys (Nat.lt_of_lt_of_le hp r2.1.hostCalls))
-                exact Trace.mono (prog := prog) (sys := sys)
-                  (Ok := StepOk prog sum2) (Ok' := StepOk prog res)
-                  (fun x hx => ⟨Covers.mono r2.1 _ hx.1, SysCovers.mono r2.1 _ hx.2.1, hx.2.2.1,
-                    SysWCovers.mono r2.1 _ hx.2.2.2.1,
-                    fun h0 => hx.2.2.2.2 (by have := r2.1.hostCalls; omega)⟩)
-                  (sum2.maxCu - (spent + 1)) k s' (by omega) t1
-              · have t2 := ih A2 (spent + 1) _ res s' h hrel' (by omega) hsys
-                rw [hkk] at t2
-                exact t2
+    refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
+    have hs : stepInsn prog sys s = .halt .ok { s with cu := s.cu - 1 } := hsound
+    simp only [hs, and_self, true_or]
+  · -- host call that never returns
+    rename_i hstep
+    injection h with h; injection h with h1 h2; subst h1; subst h2
+    have hmax : spent + 1 ≤ res.maxCu := Nat.le_trans (Nat.le_max_right _ _) hres.steps
+    refine ⟨hmax, fun s hrel hcu hsys => ?_⟩
+    dsimp only at hrel hcu ⊢
+    obtain ⟨k, hk⟩ : ∃ k, res.maxCu - spent = k + 1 := ⟨res.maxCu - spent - 1, by omega⟩
+    have hcu1 : 1 ≤ s.cu.toInt := by omega
+    have hpos : ¬ s.cu ≤ 0 := cu_pos _ hcu1
+    have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls :=
+      fun _ => Nat.lt_of_lt_of_le (Nat.succ_pos _) hres.hostCalls
+    have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
+    rw [hstep] at hsound
+    have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
+    have hle : sum1.Le res :=
+      ⟨Nat.le_trans (Nat.le_max_left _ _) hres.steps, hres.reads, hres.writes,
+       Nat.le_trans (Nat.le_succ _) hres.hostCalls⟩
+    rw [hk]
+    refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
+    obtain ⟨hat, c, s', hs⟩ := hsound
+    simp only [hs, hat, or_true]
+  · -- single successor
+    rename_i A' hstep
+    injection h with h; injection h with h1 h2; subst h1; subst h2
+    obtain ⟨hb, hg⟩ := hsucc _ List.mem_cons_self
+    dsimp only at hb hg
+    refine ⟨show spent + 1 ≤ res.maxCu by omega, fun s hrel hcu hsys => ?_⟩
+    dsimp only at hrel hcu ⊢
+    obtain ⟨k, hk⟩ : ∃ k, res.maxCu - spent = k + 1 := ⟨res.maxCu - spent - 1, by omega⟩
+    have hcu1 : 1 ≤ s.cu.toInt := by omega
+    have hpos : ¬ s.cu ≤ 0 := cu_pos _ hcu1
+    have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls := by
+      intro hs; rw [hstep] at hs; cases hs
+    have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
+    rw [hstep] at hsound
+    have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
+    obtain ⟨s', hs, hrel', hcu', hframe⟩ := hsound
+    have hle : sum1.Le res := ⟨hres.steps, hres.reads, hres.writes, hres.hostCalls⟩
+    rw [hk]
+    refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
+    simp only [hs]
+    have hcuInt : s'.cu.toInt = s.cu.toInt - 1 := by rw [hcu']; exact cu_pred_toInt _ hcu1
+    refine ⟨by omega, hframe, ?_⟩
+    have := hg s' hrel' (by omega) hsys
+    have hkk : res.maxCu - (spent + 1) = k := by omega
+    rw [hkk] at this
+    exact this
+  · -- modeled host call
+    rename_i A' cost hstep
+    injection h with h; injection h with h1 h2; subst h1; subst h2
+    obtain ⟨hb, hg⟩ := hsucc _ List.mem_cons_self
+    dsimp only at hb hg
+    refine ⟨show spent + 1 ≤ res.maxCu by omega, fun s hrel hcu hsys => ?_⟩
+    dsimp only at hrel hcu ⊢
+    obtain ⟨k, hk⟩ : ∃ k, res.maxCu - spent = k + 1 := ⟨res.maxCu - spent - 1, by omega⟩
+    have hcu1 : 1 ≤ s.cu.toInt := by omega
+    have hpos : ¬ s.cu ≤ 0 := cu_pos _ hcu1
+    have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls :=
+      fun _ => Nat.lt_of_lt_of_le (Nat.succ_pos _) hres.hostCalls
+    have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
+    rw [hstep] at hsound
+    have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
+    obtain ⟨hat, hsound⟩ := hsound
+    have hle : sum1.Le res :=
+      ⟨hres.steps, hres.reads, hres.writes, Nat.le_trans (Nat.le_succ _) hres.hostCalls⟩
+    rw [hk]
+    refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
+    cases hs : stepInsn prog sys s with
+    | halt c s' => simp only [hat, or_true]
+    | cont s' =>
+      rw [hs] at hsound
+      obtain ⟨hrel', hlo, hhi, hframe⟩ := hsound
+      refine ⟨hhi, hframe, ?_⟩
+      exact Trace.mono (fun _ hx => hx) _ k s' (by omega) (hg s' hrel' (by omega) hsys)
+  · -- fork
+    rename_i A1 A2 hstep
+    injection h with h; injection h with h1 h2; subst h1; subst h2
+    obtain ⟨hb1, hg1⟩ := hsucc _ List.mem_cons_self
+    obtain ⟨hb2, hg2⟩ := hsucc _ (List.mem_cons_of_mem _ List.mem_cons_self)
+    dsimp only at hb1 hg1 hb2 hg2
+    refine ⟨show spent + 1 ≤ res.maxCu by omega, fun s hrel hcu hsys => ?_⟩
+    dsimp only at hrel hcu ⊢
+    obtain ⟨k, hk⟩ : ∃ k, res.maxCu - spent = k + 1 := ⟨res.maxCu - spent - 1, by omega⟩
+    have hcu1 : 1 ≤ s.cu.toInt := by omega
+    have hpos : ¬ s.cu ≤ 0 := cu_pos _ hcu1
+    have hcalls : (astep prog A).isSys = true → 0 < res.hostCalls := by
+      intro hs; rw [hstep] at hs; cases hs
+    have hsound := astep_sound prog sys A s hrel hpos (fun hs => hsys (hcalls hs))
+    rw [hstep] at hsound
+    have hns : (astep prog A).isStuck = false := by rw [hstep]; rfl
+    obtain ⟨s', hs, hrel', hcu', hframe⟩ := hsound
+    have hcuInt : s'.cu.toInt = s.cu.toInt - 1 := by rw [hcu']; exact cu_pred_toInt _ hcu1
+    have hle : sum1.Le res := ⟨hres.steps, hres.reads, hres.writes, hres.hostCalls⟩
+    rw [hk]
+    refine ⟨stepOk_of prog hrel hns hrec hrec1 hle hcalls, hpos, ?_⟩
+    simp only [hs]
+    refine ⟨by omega, hframe, ?_⟩
+    have hkk : res.maxCu - (spent + 1) = k := by omega
+    rcases hrel' with hrel' | hrel'
+    · have := hg1 s' hrel' (by omega) hsys
+      rw [hkk] at this; exact this
+    · have := hg2 s' hrel' (by omega) hsys
+      rw [hkk] at this; exact this
+
+/-- Two nodes are good when their merge is: the merge denotes every state either denotes, and
+    has spent at least as much as either. -/
+theorem joinNode_good (prog : VerifiedProgram) (sys : SyscallHandler) (res : Summary)
+    (x y z : ANode) (h : joinNode x y = some z) (hz : NodeGood prog sys res z) :
+    NodeGood prog sys res x ∧ NodeGood prog sys res y := by
+  unfold joinNode at h
+  split at h
+  · cases h
+  rename_i t T hj
+  injection h with h; subst h
+  obtain ⟨hb, hg⟩ := hz
+  dsimp only at hb hg
+  obtain ⟨h1, h2⟩ := joinState_sound hj
+  have hx : x.spent ≤ max x.spent y.spent := Nat.le_max_left _ _
+  have hy : y.spent ≤ max x.spent y.spent := Nat.le_max_right _ _
+  exact ⟨⟨by omega, fun s hrel hcu hsys => Trace.mono (fun _ hh => hh) _ _ s (by omega)
+      (hg s (h1 s hrel) (by omega) hsys)⟩,
+    ⟨by omega, fun s hrel hcu hsys => Trace.mono (fun _ hh => hh) _ _ s (by omega)
+      (hg s (h2 s hrel) (by omega) hsys)⟩⟩
+
+/-- **Soundness of the exploration.** The handler's contract is needed only when the summary
+    counts a host-call node. -/
+theorem explore_trace_gen (prog : VerifiedProgram) (sys : SyscallHandler)
+    (pol : JoinExplore.Policy) (budget : Nat) (fuel : Nat) (A : AState) (spent : Nat)
+    (sum res : Summary) (s : VmState) (h : explore prog pol budget fuel A spent sum = .ok res)
+    (hrel : ARel A s) (hcu : (res.maxCu : Int) - spent ≤ s.cu.toInt)
+    (hsys : 0 < res.hostCalls → SysContract prog sys) :
+    Trace prog sys (StepOk prog res) (res.maxCu - spent) s :=
+  (JoinExplore.explore_good (machine prog budget) pol Summary.Le (NodeGood prog sys)
+    Summary.Le.refl (fun _ _ _ => Summary.Le.trans)
+    (fun _ => ⟨Nat.le_refl _, fun _ h => h, fun _ h => h, Nat.le_refl _⟩)
+    (fun x a o a' hs => exploreStep_le prog budget x a a' o hs)
+    (fun x a o a' hs r hr hg => exploreStep_good prog sys budget x a a' r o hs hr hg)
+    (fun x y z hj r hz => joinNode_good prog sys r x y z hj hz) fuel ⟨A, spent⟩ sum res h).2.2
+    s hrel hcu hsys
 
 /-- **Soundness of the exploration**, for a handler meeting `SysContract`. -/
 theorem explore_trace (prog : VerifiedProgram) (sys : SyscallHandler)
-    (hsys : SysContract prog sys) (budget : Nat) :
+    (hsys : SysContract prog sys) (pol : JoinExplore.Policy) (budget : Nat) :
     ∀ (fuel : Nat) (A : AState) (spent : Nat) (sum res : Summary) (s : VmState),
-      explore prog budget fuel A spent sum = .ok res → ARel A s →
+      explore prog pol budget fuel A spent sum = .ok res → ARel A s →
       (res.maxCu : Int) - spent ≤ s.cu.toInt →
       Trace prog sys (StepOk prog res) (res.maxCu - spent) s :=
   fun fuel A spent sum res s h hrel hcu =>
-    explore_trace_gen prog sys budget fuel A spent sum res s h hrel hcu (fun _ => hsys)
+    explore_trace_gen prog sys pol budget fuel A spent sum res s h hrel hcu (fun _ => hsys)
+
+/-- The certified trace behind an answer of `analyze`. -/
+theorem analyze_trace (prog : VerifiedProgram) (sys : SyscallHandler) (sh : EntryShape)
+    (budget fuel : Nat) (res : Summary) (h : analyze prog sh budget fuel = .ok res)
+    (hsys : 0 < res.hostCalls → SysContract prog sys) (s : VmState) (hs : sh.Holds s)
+    (hcu : (res.maxCu : Int) ≤ s.cu.toInt) :
+    Trace prog sys (StepOk prog res) res.maxCu s := by
+  unfold analyze at h
+  revert h
+  generalize policyLadder = l
+  generalize Refusal.budget sh.tmpl.pc 0 = e
+  induction l generalizing e with
+  | nil => intro h; cases h
+  | cons p rest ih =>
+    intro h
+    obtain ⟨pol, cap⟩ := p
+    simp only [analyzeWith] at h
+    split at h
+    · rename_i r hr
+      injection h with h; subst h
+      exact explore_trace_gen prog sys _ _ _ sh.init 0 _ r s hr hs (by simpa using hcu) hsys
+    · split at h
+      · exact ih _ h
+      · cases h
 
 /-! ## From traces to `runFuel` -/
 
@@ -620,7 +672,7 @@ theorem analyze_run (prog : VerifiedProgram) (sys : SyscallHandler)
         s'.cu.toInt ≤ s.cu.toInt - 1 ∧
         s'.mem.input.data.size = s.mem.input.data.size ∧
         ∀ i, res.writes.get! i = 0 → s'.mem.input.data.get! i = s.mem.input.data.get! i) := by
-  have htr := explore_trace prog sys hsys budget fuel sh.init 0 _ res s h hs (by simpa using hcu)
+  have htr := analyze_trace prog sys sh budget fuel res h (fun _ => hsys) s hs hcu
   exact Trace.run prog sys hsys res _ s htr n (by simpa using hn)
 
 /-- **A summary without host-call nodes needs no assumption on the handler.**
@@ -640,8 +692,7 @@ theorem pure_no_syscall_run (prog : VerifiedProgram) (sys : SyscallHandler) (sh 
       s'.mem.input.data.size = s.mem.input.data.size ∧
       ∀ i, res.writes.get! i = 0 → s'.mem.input.data.get! i = s.mem.input.data.get! i := by
   have hsys : 0 < res.hostCalls → SysContract prog sys := fun hp => by omega
-  have htr := explore_trace_gen prog sys budget fuel sh.init 0 _ res s h hs
-    (by simpa using hcu) hsys
+  have htr := analyze_trace prog sys sh budget fuel res h hsys s hs hcu
   obtain ⟨c, s', hr, _, hp, hok⟩ :=
     Trace.run_gen prog sys res hsys _ s htr n (by simpa using hn)
   have hc : c = .ok := hp hpure

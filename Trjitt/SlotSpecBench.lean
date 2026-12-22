@@ -217,7 +217,7 @@ def benchCfg (prog : VerifiedProgram) : SyscallCfg :=
   let clock := ByteArray.mk #[1] ++ zeroByteArray 39
   { SyscallCfg.ofProgram prog with sysvars := [(SYSVAR_RENT_ID, rent), (SYSVAR_CLOCK_ID, clock)] }
 
-/-- Where the paths of a prefix tree end, as a histogram over the operation at each leaf. -/
+/-- Where the paths of a prefix end, as a histogram over the operation at each leaf. -/
 def leafSummary (p : PackedIrProg) (leaves : Array Nat) : String := Id.run do
   let mut kinds : Array (String × Nat) := #[]
   for pc in leaves do
@@ -265,7 +265,7 @@ def encodeResume (rs : ResumeSpec) : ByteArray := Id.run do
     u32le rs.state.mem.heap.data.size ++ rs.state.mem.heap.data ++ hot
 
 def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (ir0 : PackedIrProg)
-    (env : Envelope) (dumpDir? : Option System.FilePath) (iters : Nat) (forks : Nat := 64) :
+    (env : Envelope) (dumpDir? : Option System.FilePath) (iters : Nat) (forks : Nat := 1024) :
     IO (Array String) := do
   let arch ← hostArch
   let cuLimit : Int64 := 1400000
@@ -313,7 +313,7 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
   let live (r : SpecResult) (pc : Nat) : Bool := r.keep.test pc || r.path.test pc
   let (rSlots, rBlocks, _) := shape res.prog (live res)
   let facts := residualFacts res 0
-  out := out.push s!"{tag}: + forking (up to {forks} forks): {res.forks} forks, {res.leaves.size} leaves, {res.steps} steps, residual {rSlots} slots ({pct (gSlots - rSlots) gSlots} pruned), {rBlocks} blocks; specialize {usOf specNs} us; mode {if res.callxFree then "call-free" else "indirect call kept"}; leaves: {leafSummary irD res.leaves}"
+  out := out.push s!"{tag}: + forking (up to {forks} forks): {res.forks} forks, {res.joins} merges, {res.leaves.size} leaves, {res.steps} steps, residual {rSlots} slots ({pct (gSlots - rSlots) gSlots} pruned), {rBlocks} blocks; specialize {usOf specNs} us; mode {if res.callxFree then "call-free" else "indirect call kept"}; leaves: {leafSummary irD res.leaves}"
   out := out.push s!"{tag}: facts: cpiFree={facts.cpiFree} syscallFree={facts.syscallFree} CPI call sites {gCpi} -> {countCpiSlots res.prog (live res)}; live syscalls: {", ".intercalate (facts.liveSyscalls.toList.map syscallName)}"
   -- Snapshot resume.
   let (rs, rsNs) ← bestOf 3 (fun _ => specializeResume M senv irD) (fun r => r.steps + r.spec.prog.slots.size)
@@ -322,7 +322,7 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
   if h : 1 < env.calls.size then
     let b := env.calls[1]
     let senvB : SlotEnv := { senv with template := scenarioVm loaded prog b cuLimit }
-    let (okA, reNs) ← bestOf 5 (fun _ => recertify M senvB irD res.prog res.keep res.tree res.callxFree)
+    let (okA, reNs) ← bestOf 5 (fun _ => recertify M senvB irD res.prog res.keep res.callxFree)
       (fun r => if r then 1 else 2)
     let (okR, rrNs) ← bestOf 5 (fun _ => recertifyResume M senvB irD rs)
       (fun r => match r with | some t => t.pc + 1 | none => 0)
@@ -451,7 +451,7 @@ def main (args : List String) : IO UInt32 := do
     | "--forks" :: n :: tl => parse tl dir only dump iters (n.toNat?.getD forks)
     | _ :: tl => parse tl dir only dump iters forks
     | [] => (dir, only, dump, iters, forks)
-  let (dir, only, dump, iters, forks) := parse args "corpus/mainnet" [] none 2000 64
+  let (dir, only, dump, iters, forks) := parse args "corpus/mainnet" [] none 2000 1024
   let entries ← System.FilePath.readDir dir
   let files := (entries.filter fun e => e.fileName.endsWith ".so" &&
       (only.isEmpty || only.contains e.fileName)).qsort (fun a b => a.fileName < b.fileName)

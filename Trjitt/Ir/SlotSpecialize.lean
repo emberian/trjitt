@@ -16,13 +16,14 @@ per call.
 
 `specialize env P` partially evaluates `P` on the template:
 
-1. it executes the template with marker tracking for as long as control flow, access
-   addresses and faults depend on frozen values only (`SlotSpec.cstepOp`);
+1. it executes the template with marker tracking for as long as access addresses and faults
+   depend on frozen values only (`SlotSpec.cstepOp`), forking at branches on per-call data and
+   merging the paths where they meet again (`JoinExplore`);
 2. it computes the set of slots reachable from the end of that prefix;
 3. it writes a residual program of identical layout in which every slot reachable neither by
    the prefix nor after it is an `exit` (and, on request, every conditional branch the prefix
    always resolved the same way is an unconditional jump);
-4. it certifies the residual (`SlotSpec.Certified`, `SlotSpec.certTree`) and returns the
+4. it certifies the residual (`SlotSpec.Certified`, `SlotSpec.certPrefix`) and returns the
    original program if certification fails.
 
 Compute-unit accounting is preserved step for step: every rewritten slot is a single slot that
@@ -111,41 +112,46 @@ structure Acc where
   forksLeft : Nat
   steps  : Nat
   forks  : Nat
+  joins  : Nat
   deriving Inhabited
 
-@[inline] def Acc.leaf (acc : Acc) (t : VmState) : Acc :=
+@[inline] def Acc.leaf (acc : Acc) (pc : Nat) (frames : Array CallFrame) : Acc :=
   { acc with
-    seeds := t.frames.foldl (fun s f => s.push f.returnPc) (acc.seeds.push t.pc)
-    leaves := acc.leaves.push t.pc }
+    seeds := frames.foldl (fun s f => s.push f.returnPc) (acc.seeds.push pc)
+    leaves := acc.leaves.push pc }
 
-/-- Explore the template prefix as a tree. A plain step extends the current run. A conditional
-    branch on per-call data forks: both arms are explored from the template with only the pc
-    changed. Anything else the evaluator refuses, an exhausted budget and the fork limit end
-    the path in a leaf. `n` is the length of the current run. -/
-def exploreGo (M : SysModel) (B : PackedIrProg) : Nat → VmState → Marks → Nat → Acc → PTree × Acc
-  | 0, t, _, n, acc => (.run n .leaf, acc.leaf t)
-  | fuel + 1, t, T, n, acc =>
-    if acc.budget = 0 ∨ ¬ t.pc < B.numSlots then (.run n .leaf, acc.leaf t)
+/-- One template step of the exploration. A path ends where the evaluator refuses to step, when
+    the step budget is used up, and at a branch on per-call data once the fork limit is reached.
+    `SlotSpec.certStep` takes the same decisions while checking. -/
+def exploreStep (M : SysModel) (B : PackedIrProg) (x : PrefixState) (acc : Acc) :
+    Except Unit (JoinExplore.Out PrefixState × Acc) :=
+  match x with
+  | ⟨t, T⟩ =>
+    let pc := t.pc
+    let fr := t.frames
+    if ¬ pc < B.numSlots ∨ acc.budget = 0 then .ok (.done, acc.leaf pc fr)
     else
-      let pc := t.pc
       let op := B.getSlot pc
-      match cstepOp M B op t T with
-      | some (t', T') =>
-        exploreGo M B fuel t' T' (n + 1)
-          { acc with path := acc.path.set pc, dec := mergeDec acc.dec pc (branchOutcome op t),
-                     budget := acc.budget - 1, steps := acc.steps + 1 }
+      match forkOff T op with
+      | some off =>
+        if acc.forksLeft = 0 then .ok (.done, acc.leaf pc fr)
+        else
+          .ok (.two ⟨{ t with pc := jumpTargetPc pc off }, T⟩ ⟨{ t with pc := pc + 1 }, T⟩,
+            { acc with path := acc.path.set pc, dec := acc.dec.set! pc 3, budget := acc.budget - 1,
+                       forksLeft := acc.forksLeft - 1, steps := acc.steps + 1,
+                       forks := acc.forks + 1 })
       | none =>
-        match condOff op with
-        | some off =>
-          if acc.forksLeft = 0 then (.run n .leaf, acc.leaf t)
-          else
-            let acc := { acc with path := acc.path.set pc, dec := acc.dec.set! pc 3,
-                                  budget := acc.budget - 1, forksLeft := acc.forksLeft - 1,
-                                  forks := acc.forks + 1 }
-            let (ta, acc) := exploreGo M B fuel { t with pc := jumpTargetPc pc off } T 0 acc
-            let (tb, acc) := exploreGo M B fuel { t with pc := pc + 1 } T 0 acc
-            (.run n (.fork ta tb), acc)
-        | none => (.run n .leaf, acc.leaf t)
+        let o := branchOutcome op t
+        match cstepOp M B op t T with
+        | some (t', T') =>
+          .ok (.one ⟨t', T'⟩,
+            { acc with path := acc.path.set pc, dec := mergeDec acc.dec pc o,
+                       budget := acc.budget - 1, steps := acc.steps + 1 })
+        | none => .ok (.done, acc.leaf pc fr)
+
+def exploreMachine (M : SysModel) (B : PackedIrProg) : JoinExplore.Machine PrefixState Acc Unit :=
+  { prefixMachine B (exploreStep M B) (fun _ => ()) with
+    joined := fun acc => { acc with joins := acc.joins + 1 } }
 
 /-- Worklist closure of the kept set under the static successors of `B`. -/
 def closureLoop (B : PackedIrProg) : Nat → Array Nat → BitSet → BitSet
@@ -290,68 +296,73 @@ structure SpecResult where
       of the input and its guarantee has no premise on the run. Otherwise the residual lands
       indirect calls only at the template pc and executes every other target from raw text. -/
   callxFree : Bool
-  /-- Template steps evaluated, over all paths of the prefix tree. -/
+  /-- Template steps evaluated, over all paths of the prefix. -/
   steps     : Nat
   /-- Kept set: slots reachable after the prefix. -/
   keep      : BitSet
   /-- Slots executed by the prefix. -/
   path      : BitSet
-  /-- The certified prefix tree. -/
-  tree      : PTree
   /-- Forks at branches on per-call data. -/
   forks     : Nat
+  /-- Merges of paths that met again. -/
+  joins     : Nat
   /-- Pcs at which the paths of the prefix end. -/
   leaves    : Array Nat
   deriving Inhabited
 
 def specialize (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : SpecResult :=
-  let unspec : SpecResult := ⟨P, false, false, 0, BitSet.empty 0, BitSet.empty 0, .leaf, 0, #[]⟩
-  let (tree, acc) := exploreGo M P env.maxSteps env.template env.marks 0
+  let unspec : SpecResult := ⟨P, false, false, 0, BitSet.empty 0, BitSet.empty 0, 0, 0, #[]⟩
+  let lim : PrefixBudget := ⟨env.maxSteps, env.maxForks⟩
+  let start : Acc :=
     { path := BitSet.empty P.numSlots, dec := zeroByteArray P.numSlots, seeds := #[], leaves := #[],
-      budget := env.maxSteps, forksLeft := env.maxForks, steps := 0, forks := 0 }
+      budget := env.maxSteps, forksLeft := env.maxForks, steps := 0, forks := 0, joins := 0 }
+  match JoinExplore.explore (exploreMachine M P) prefixPolicy (prefixFuel env.maxSteps)
+      ⟨env.template, env.marks⟩ start with
+  | .error _ => unspec
+  | .ok acc =>
   let S := closureLoop P (2 * P.numSlots + acc.seeds.size + 1) acc.seeds (BitSet.empty P.numSlots)
   let ns := (buildLoop P S acc.path acc.dec env.rewriteBranches P.numSlots 0 P).slots
   if noKeptCallx P S then
-    if certifyStatic P ns S && certTree M P { P with slots := ns } S tree env.template env.marks
-    then ⟨{ P with slots := ns }, true, true, acc.steps, S, acc.path, tree, acc.forks, acc.leaves⟩
+    if certifyStatic P ns S && certPrefix M P { P with slots := ns } S lim env.template env.marks
+    then ⟨{ P with slots := ns }, true, true, acc.steps, S, acc.path, acc.forks, acc.joins, acc.leaves⟩
     else unspec
   else
     let B := baseOf P env.template.pc
-    if certifyStatic B ns S && certTree M B { B with slots := ns } S tree env.template env.marks
-    then ⟨{ B with slots := ns }, true, false, acc.steps, S, acc.path, tree, acc.forks, acc.leaves⟩
+    if certifyStatic B ns S && certPrefix M B { B with slots := ns } S lim env.template env.marks
+    then ⟨{ B with slots := ns }, true, false, acc.steps, S, acc.path, acc.forks, acc.joins, acc.leaves⟩
     else unspec
 
 /-- The residual program of `P` for the slot environment `env`. -/
 def specializeProg (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : PackedIrProg :=
   (specialize M env P).prog
 
-/-- Re-validate an existing residual `R` with kept set `S` and prefix tree `tree` for a new
-    environment of the same program: only the prefix is replayed. `callxFree` is the mode `R`
-    was produced in. -/
-def recertify (M : SysModel) (env : SlotEnv) (P R : PackedIrProg) (S : BitSet) (tree : PTree)
-    (callxFree : Bool) : Bool :=
-  certTree M (if callxFree then P else baseOf P env.template.pc) R S tree env.template env.marks
+/-- Re-validate an existing residual `R` with kept set `S` for a new environment of the same
+    program: only the prefix is replayed. `callxFree` is the mode `R` was produced in. -/
+def recertify (M : SysModel) (env : SlotEnv) (P R : PackedIrProg) (S : BitSet) (callxFree : Bool) :
+    Bool :=
+  certPrefix M (if callxFree then P else baseOf P env.template.pc) R S ⟨env.maxSteps, env.maxForks⟩
+    env.template env.marks
 
 /-! ## 6. Soundness -/
 
 /-- Residual with no kept indirect call: exchangeable for `P` on every matching state. -/
 theorem residual_sound_callxFree (M : SysModel) (P : PackedIrProg) (ns : ByteArray) (S : BitSet)
     (hstatic : certifyStatic P ns S = true) (hfree : noKeptCallx P S = true)
-    (tr : PTree) (t : VmState) (T : Marks)
-    (hprefix : certTree M P { P with slots := ns } S tr t T = true)
+    (lim : PrefixBudget) (t : VmState) (T : Marks)
+    (hprefix : certPrefix M P { P with slots := ns } S lim t T = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
     (hm : PrefixRel T st t) (fuel : Nat) :
     OutcomeObsEq (packedSemantics.runFuel { P with slots := ns } sys fuel st)
       (packedSemantics.runFuel P sys fuel st) :=
   certified_sim_warm M P _ S (certifyStatic_sound P ns S hstatic) (noKeptCallx_spec P S hfree)
-    sys hM hsys t T (certTree_pre M P _ S tr t T hprefix) st hm fuel
+    sys hM hsys t T (certPrefix_pre M P _ S lim t T hprefix) st hm fuel
 
 /-- Residual that lands indirect calls only at `e`: exchangeable for `P` on every matching
     state whose run enters `e` once. -/
 theorem residual_sound (M : SysModel) (P : PackedIrProg) (e : Nat) (ns : ByteArray) (S : BitSet)
     (hstatic : certifyStatic (baseOf P e) ns S = true)
-    (tr : PTree) (t : VmState) (T : Marks)
-    (hprefix : certTree M (baseOf P e) { baseOf P e with slots := ns } S tr t T = true)
+    (lim : PrefixBudget) (t : VmState) (T : Marks)
+    (hprefix : certPrefix M (baseOf P e) { baseOf P e with slots := ns } S lim t T = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
     (hm : PrefixRel T st t) (honce : EntryOnce P sys st e) (fuel : Nat) :
     OutcomeObsEq
@@ -379,7 +390,7 @@ theorem residual_sound (M : SysModel) (P : PackedIrProg) (e : Nat) (ns : ByteArr
       exact honce n vm2 hp
   exact OutcomeObsEq.trans
     (certified_sim M (baseOf P e) _ S e hc (baseOf_landing P e) sys hM hsys t T
-      (certTree_pre M (baseOf P e) _ S tr t T hprefix) st hm hnb fuel)
+      (certPrefix_pre M (baseOf P e) _ S lim t T hprefix) st hm hnb fuel)
     (hbase fuel)
 
 /-- **Soundness of per-slot partial evaluation.** For every state `st` matching the slot
@@ -394,6 +405,8 @@ theorem specializeProg_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
       (packedSemantics.runFuel P sys fuel st) := by
   unfold specializeProg specialize
   dsimp only
+  split
+  · exact OutcomeObsEq.refl _
   split
   · rename_i hfree
     split
@@ -420,6 +433,8 @@ theorem specialize_callxFree (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
   revert hfree
   unfold specialize
   dsimp only
+  split
+  · intro hf; exact absurd hf (by simp)
   split
   · rename_i hno
     split
@@ -449,27 +464,27 @@ theorem specializeProg_sound_callxFree (M : SysModel) (env : SlotEnv) (P : Packe
 /-- Re-certification transfers the guarantee of a certified call-free residual to a new
     environment. -/
 theorem recertify_sound_callxFree (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
-    (ns : ByteArray) (S : BitSet) (tree : PTree) (hstatic : certifyStatic P ns S = true)
+    (ns : ByteArray) (S : BitSet) (hstatic : certifyStatic P ns S = true)
     (hfree : noKeptCallx P S = true)
-    (hre : recertify M env P { P with slots := ns } S tree true = true)
+    (hre : recertify M env P { P with slots := ns } S true = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
     (hm : env.Matches st) (fuel : Nat) :
     OutcomeObsEq (packedSemantics.runFuel { P with slots := ns } sys fuel st)
       (packedSemantics.runFuel P sys fuel st) :=
-  residual_sound_callxFree M P ns S hstatic hfree tree env.template env.marks hre sys hM hsys st
+  residual_sound_callxFree M P ns S hstatic hfree _ env.template env.marks hre sys hM hsys st
     hm fuel
 
 /-- Re-certification for a residual that lands indirect calls only at the template pc. -/
 theorem recertify_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (ns : ByteArray)
-    (S : BitSet) (tree : PTree)
+    (S : BitSet)
     (hstatic : certifyStatic (baseOf P env.template.pc) ns S = true)
-    (hre : recertify M env P { baseOf P env.template.pc with slots := ns } S tree false = true)
+    (hre : recertify M env P { baseOf P env.template.pc with slots := ns } S false = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
     (hm : env.Matches st) (honce : EntryOnce P sys st env.template.pc) (fuel : Nat) :
     OutcomeObsEq
       (packedSemantics.runFuel { baseOf P env.template.pc with slots := ns } sys fuel st)
       (packedSemantics.runFuel P sys fuel st) :=
-  residual_sound M P env.template.pc ns S hstatic tree env.template env.marks hre sys hM hsys st
+  residual_sound M P env.template.pc ns S hstatic _ env.template env.marks hre sys hM hsys st
     hm honce fuel
 
 /-- The specialized program keeps the layout of the original. -/
@@ -477,6 +492,8 @@ theorem specializeProg_numSlots (M : SysModel) (env : SlotEnv) (P : PackedIrProg
     (specializeProg M env P).numSlots = P.numSlots := by
   unfold specializeProg specialize
   dsimp only
+  split
+  · rfl
   split
   · split <;> rfl
   · split <;> rfl
@@ -552,7 +569,7 @@ def recertifyResume (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (old : Res
   | some (tj, Tj) =>
     if tj.pc = old.state.pc ∧ tj.regs.size ≤ 256 ∧
         recertify M (resumeEnv env tj Tj) (resumeBase P tj.pc) old.spec.prog old.spec.keep
-          old.spec.tree true = true
+          true = true
     then some tj else none
 
 theorem subOnes_pos (c : Int64) : ∀ (j k : Nat), (j : Int) ≤ c.toInt → k < j →

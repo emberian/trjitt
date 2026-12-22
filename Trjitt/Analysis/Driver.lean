@@ -57,6 +57,12 @@ def mkEntryShape (l : Loaded) (regs : Array UInt64) (stackSize heapSize : Nat)
       heap := zeroByteArray heapSize
       input := mask } }
 
+/-- Default limit on abstract steps. -/
+def defaultBudget : Nat := 100000
+
+/-- Explorer fuel for `steps` abstract steps: each may be followed by merges and switches. -/
+def exploreFuel (steps : Nat) : Nat := 64 * steps + 64
+
 /-- Accounts the per-account masks cover. -/
 def maxSummaryAccounts : Nat := 64
 

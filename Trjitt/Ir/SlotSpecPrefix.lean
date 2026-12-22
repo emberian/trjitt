@@ -21,13 +21,23 @@ open Trjitt.Sbpf
 
 /-! ## 1. Marks and the relation between an actual and the template state -/
 
-/-- One marker byte per register (16 entries) and per stack, heap and input byte.
-    `0` means the actual value is known to equal the template value. -/
+/-- Which callee-saved registers of one saved frame may differ from the template. -/
+structure FMark where
+  m6 : Bool
+  m7 : Bool
+  m8 : Bool
+  m9 : Bool
+  deriving Inhabited, BEq, DecidableEq, Repr
+
+/-- One marker byte per register (16 entries) and per stack, heap and input byte (`0` means the
+    actual value is known to equal the template value), and one marker set per saved call
+    frame. -/
 structure Marks where
   regs  : ByteArray
   stack : ByteArray
   heap  : ByteArray
   input : ByteArray
+  fm    : Array FMark := #[]
   deriving Inhabited
 
 namespace Marks
@@ -40,7 +50,7 @@ def setReg (T : Marks) (r : Reg) (x : Bool) : Marks :=
 /-- In-place twin of `setReg`. -/
 def setRegFast (T : Marks) (r : Reg) (x : Bool) : Marks :=
   match T with
-  | ⟨regs, st, hp, inp⟩ => ⟨regs.set! r.toNat (if x then 1 else 0), st, hp, inp⟩
+  | ⟨regs, st, hp, inp, fm⟩ => ⟨regs.set! r.toNat (if x then 1 else 0), st, hp, inp, fm⟩
 
 @[csimp] theorem setReg_eq_fast : @setReg = @setRegFast := by
   funext T r x; cases T; rfl
@@ -63,15 +73,26 @@ def markRegion (T : Marks) (rid : MemRegionId) (off : Nat) (w : MemWidth) (x : B
 def markRegionFast (T : Marks) (rid : MemRegionId) (off : Nat) (w : MemWidth) (x : Bool) :
     Marks :=
   match T with
-  | ⟨regs, st, hp, inp⟩ =>
+  | ⟨regs, st, hp, inp, fm⟩ =>
     match rid with
-    | .stack  => ⟨regs, markBytes st off w (if x then 1 else 0), hp, inp⟩
-    | .input  => ⟨regs, st, hp, markBytes inp off w (if x then 1 else 0)⟩
-    | .heap   => ⟨regs, st, markBytes hp off w (if x then 1 else 0), inp⟩
-    | .rodata => ⟨regs, st, hp, inp⟩
+    | .stack  => ⟨regs, markBytes st off w (if x then 1 else 0), hp, inp, fm⟩
+    | .input  => ⟨regs, st, hp, markBytes inp off w (if x then 1 else 0), fm⟩
+    | .heap   => ⟨regs, st, markBytes hp off w (if x then 1 else 0), inp, fm⟩
+    | .rodata => ⟨regs, st, hp, inp, fm⟩
 
 @[csimp] theorem markRegion_eq_fast : @markRegion = @markRegionFast := by
   funext T rid off w x; cases T; cases rid <;> rfl
+
+/-- Markers after an internal call: the callee-saved registers keep their markers in the pushed
+    frame, and the new frame pointer is known. -/
+def call (T : Marks) : Marks :=
+  { T.setReg 10 false with fm := T.fm.push ⟨T.reg 6, T.reg 7, T.reg 8, T.reg 9⟩ }
+
+/-- Markers after returning into the caller: `r6..r9` take the markers of the popped frame. -/
+def ret (T : Marks) : Marks :=
+  let m := T.fm.back!
+  { ((((T.setReg 6 m.m6).setReg 7 m.m7).setReg 8 m.m8).setReg 9 m.m9).setReg 10 false with
+    fm := T.fm.pop }
 
 theorem reg_setReg_self (T : Marks) (r : Reg) (x : Bool) (h : r.toNat < T.regs.size) :
     (T.setReg r x).reg r = x := by
@@ -114,6 +135,75 @@ theorem RegsRel.set {T : Marks} {sr tr : Array UInt64} (h : RegsRel T sr tr) (ds
           getElem_bang_set_bang_ne tr dst.toNat r.toNat vt hn]
       exact h.vals r hr
 
+/-! ### Call stacks with per-frame markers -/
+
+/-- Same return pc and frame pointer; saved `r6..r9` equal unless marked. -/
+structure FrameRel (m : FMark) (a t : CallFrame) : Prop where
+  ret : a.returnPc = t.returnPc
+  r10 : a.savedR10 = t.savedR10
+  r6  : m.m6 = false → a.savedR6 = t.savedR6
+  r7  : m.m7 = false → a.savedR7 = t.savedR7
+  r8  : m.m8 = false → a.savedR8 = t.savedR8
+  r9  : m.m9 = false → a.savedR9 = t.savedR9
+
+/-- Call stacks of equal depth, related frame by frame. -/
+structure FramesRel (fm : Array FMark) (sf tf : Array CallFrame) : Prop where
+  size  : sf.size = tf.size
+  msize : fm.size = tf.size
+  rel   : ∀ i, i < tf.size → FrameRel fm[i]! sf[i]! tf[i]!
+
+theorem getElem!_push_lt {α : Type} [Inhabited α] (xs : Array α) (x : α) (i : Nat)
+    (h : i < xs.size) : (xs.push x)[i]! = xs[i]! := by
+  rw [getElem!_pos (xs.push x) i (by rw [Array.size_push]; omega), getElem!_pos xs i h]
+  exact Array.getElem_push_lt h
+
+theorem getElem!_push_eq {α : Type} [Inhabited α] (xs : Array α) (x : α) :
+    (xs.push x)[xs.size]! = x := by
+  rw [getElem!_pos (xs.push x) xs.size (by rw [Array.size_push]; omega)]
+  exact Array.getElem_push_eq
+
+theorem getElem!_pop {α : Type} [Inhabited α] (xs : Array α) (i : Nat) (h : i < xs.size - 1) :
+    (xs.pop)[i]! = xs[i]! := by
+  rw [getElem!_pos xs.pop i (by rw [Array.size_pop]; exact h), getElem!_pos xs i (by omega)]
+  exact Array.getElem_pop _
+
+theorem back!_eq {α : Type} [Inhabited α] (xs : Array α) : xs.back! = xs[xs.size - 1]! := rfl
+
+theorem FramesRel.push {fm : Array FMark} {sf tf : Array CallFrame} (h : FramesRel fm sf tf)
+    (m : FMark) (a t : CallFrame) (hf : FrameRel m a t) :
+    FramesRel (fm.push m) (sf.push a) (tf.push t) where
+  size := by rw [Array.size_push, Array.size_push, h.size]
+  msize := by rw [Array.size_push, Array.size_push, h.msize]
+  rel := by
+    intro i hi
+    rw [Array.size_push] at hi
+    by_cases hlt : i < tf.size
+    · rw [getElem!_push_lt fm m i (by rw [h.msize]; exact hlt),
+          getElem!_push_lt sf a i (by rw [h.size]; exact hlt), getElem!_push_lt tf t i hlt]
+      exact h.rel i hlt
+    · have hi' : i = tf.size := by omega
+      subst hi'
+      have e1 : (fm.push m)[tf.size]! = m := by rw [← h.msize]; exact getElem!_push_eq fm m
+      have e2 : (sf.push a)[tf.size]! = a := by rw [← h.size]; exact getElem!_push_eq sf a
+      rw [e1, e2, getElem!_push_eq tf t]
+      exact hf
+
+theorem FramesRel.back {fm : Array FMark} {sf tf : Array CallFrame} (h : FramesRel fm sf tf)
+    (hpos : 0 < tf.size) : FrameRel fm.back! sf.back! tf.back! := by
+  rw [back!_eq, back!_eq, back!_eq, h.msize, h.size]
+  exact h.rel (tf.size - 1) (by omega)
+
+theorem FramesRel.pop {fm : Array FMark} {sf tf : Array CallFrame} (h : FramesRel fm sf tf) :
+    FramesRel fm.pop sf.pop tf.pop where
+  size := by rw [Array.size_pop, Array.size_pop, h.size]
+  msize := by rw [Array.size_pop, Array.size_pop, h.msize]
+  rel := by
+    intro i hi
+    rw [Array.size_pop] at hi
+    rw [getElem!_pop fm i (by rw [h.msize]; exact hi), getElem!_pop sf i (by rw [h.size]; exact hi),
+        getElem!_pop tf i hi]
+    exact h.rel i (by omega)
+
 /-- Memories of the same shape agreeing off the marked bytes; `rodata` is identical and there
     are no external subregions. -/
 structure MemRel (T : Marks) (a t : GuestMem) : Prop where
@@ -124,13 +214,27 @@ structure MemRel (T : Marks) (a t : GuestMem) : Prop where
   extA   : a.extRegions = #[]
   extT   : t.extRegions = #[]
 
-/-- The actual state `s` follows the template `t`: same pc and call stack, registers and
-    memory equal off the marks. Compute units are deliberately unconstrained. -/
+/-- The actual state `s` follows the template `t`: same pc, call stacks related frame by frame,
+    registers and memory equal off the marks. Compute units are deliberately unconstrained. -/
 structure PrefixRel (T : Marks) (s t : VmState) : Prop where
   pc     : s.pc = t.pc
-  frames : s.frames = t.frames
+  frames : FramesRel T.fm s.frames t.frames
   regs   : RegsRel T s.regs t.regs
   mem    : MemRel T s.mem t.mem
+
+theorem RegsRel.setFm {T : Marks} {sr tr : Array UInt64} (h : RegsRel T sr tr)
+    (fm : Array FMark) : RegsRel { T with fm := fm } sr tr :=
+  ⟨h.size, h.wf, h.mkSize, h.vals⟩
+
+theorem MemRel.setFm {T : Marks} {a t : GuestMem} (h : MemRel T a t) (fm : Array FMark) :
+    MemRel { T with fm := fm } a t :=
+  ⟨h.stack, h.input, h.heap, h.rodata, h.extA, h.extT⟩
+
+/-- A template state with its marks: an abstract state of the evaluators built on `PrefixRel`. -/
+structure PrefixState where
+  t : VmState
+  T : Marks
+  deriving Inhabited
 
 theorem MemRel.setReg {T : Marks} {a t : GuestMem} (h : MemRel T a t) (r : Reg) (x : Bool) :
     MemRel (T.setReg r x) a t :=
@@ -248,15 +352,50 @@ def isMovOp : AluOp → Bool
 theorem isMovOp_eq {op : AluOp} (h : isMovOp op = true) : op = .mov := by
   cases op <;> first | rfl | cases h
 
+/-- Unsigned division and remainder: whether they fault depends on the divisor alone. -/
+def isDivOp : AluOp → Bool
+  | .div | .mod => true
+  | _ => false
+
+theorem evalAlu64_div (ver : Version) (op : AluOp) (isImm : Bool) (h : isDivOp op = true)
+    (a a' b v : UInt64) (hv : evalAlu64 ver op isImm a b = some v) :
+    ∃ v', evalAlu64 ver op isImm a' b = some v' := by
+  have key : ∀ (d : UInt64) (f : UInt64 → UInt64), (if d == 0 then none else some (f a)) = some v →
+      ∃ v', (if d == 0 then none else some (f a')) = some v' := by
+    intro d f hf
+    split at hf
+    · cases hf
+    · exact ⟨_, by rename_i hd; simp only [hd]; rfl⟩
+  cases op <;> first
+    | (simp only [isDivOp, Bool.false_eq_true] at h; done)
+    | exact key (if isImm && ver.enablePqr then zext32 b else b) (· / (if isImm && ver.enablePqr then zext32 b else b)) hv
+    | exact key (if isImm && ver.enablePqr then zext32 b else b) (· % (if isImm && ver.enablePqr then zext32 b else b)) hv
+
+theorem evalAlu32_div (ver : Version) (op : AluOp) (isImm : Bool) (h : isDivOp op = true)
+    (a a' b v : UInt64) (hv : evalAlu32 ver op isImm a b = some v) :
+    ∃ v', evalAlu32 ver op isImm a' b = some v' := by
+  have key : ∀ (d : UInt32) (f : UInt64 → UInt64), (if d == 0 then none else some (f a)) = some v →
+      ∃ v', (if d == 0 then none else some (f a')) = some v' := by
+    intro d f hf
+    split at hf
+    · cases hf
+    · exact ⟨_, by rename_i hd; simp only [hd]; rfl⟩
+  cases op <;> first
+    | (simp only [isDivOp, Bool.false_eq_true] at h; done)
+    | exact key b.toUInt32 (fun x => (x.toUInt32 / b.toUInt32).toUInt64) hv
+    | exact key b.toUInt32 (fun x => (x.toUInt32 % b.toUInt32).toUInt64) hv
+
 /-- Shared ALU step: with `tin` the "result may differ" flag, the actual evaluation succeeds
-    and agrees with the template whenever `tin` is clear. -/
-theorem alu_ni (eval : UInt64 → UInt64 → Option UInt64) (isMov total : Bool)
+    and agrees with the template whenever `tin` is clear. An operation whose operands may
+    differ must be total, or fault on its divisor alone (`divOnly`) with that divisor known. -/
+theorem alu_ni (eval : UInt64 → UInt64 → Option UInt64) (isMov total divOnly : Bool)
     (hmov : isMov = true → ∀ a a' b, eval a b = eval a' b)
     (htot : total = true → ∀ a b, ∃ v, eval a b = some v)
+    (hdiv : divOnly = true → ∀ a a' b v, eval a b = some v → ∃ v', eval a' b = some v')
     (aS aT bS bT : UInt64) (tA tB : Bool)
     (ha : tA = false → aS = aT) (hb : tB = false → bS = bT)
     (v : UInt64) (hT : eval aT bT = some v)
-    (hok : ((((!isMov) && tA) || tB) && !total) = false) :
+    (hok : ((((!isMov) && tA) || tB) && !(total || (divOnly && !tB))) = false) :
     ∃ va, eval aS bS = some va ∧ ((((!isMov) && tA) || tB) = false → va = v) := by
   cases htin : (((!isMov) && tA) || tB) with
   | false =>
@@ -269,9 +408,13 @@ theorem alu_ni (eval : UInt64 → UInt64 → Option UInt64) (isMov total : Bool)
     · rw [ha hA]; exact hT
   | true =>
     rw [htin] at hok
-    simp only [Bool.true_and, Bool.not_eq_false'] at hok
-    obtain ⟨va, hva⟩ := htot hok aS bS
-    exact ⟨va, hva, fun h => by cases h⟩
+    simp only [Bool.true_and, Bool.not_eq_false', Bool.or_eq_true, Bool.and_eq_true,
+      Bool.not_eq_true'] at hok
+    rcases hok with hok | ⟨hd, hB⟩
+    · obtain ⟨va, hva⟩ := htot hok aS bS
+      exact ⟨va, hva, fun h => by cases h⟩
+    · obtain ⟨va, hva⟩ := hdiv hd aT aS bT v hT
+      exact ⟨va, by rw [hb hB]; exact hva, fun h => by cases h⟩
 
 /-! ## 3. Syscall models -/
 
@@ -305,7 +448,7 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
       match evalAlu64 P.version aop true (t.getReg dst) (sext32To64 imm) with
       | none => none
       | some v =>
-        if ((((!(isMovOp aop)) && T.reg dst) || false) && !aluTotal64 aop) then none
+        if ((((!(isMovOp aop)) && T.reg dst) || false) && !(aluTotal64 aop || (isDivOp aop && !false))) then none
         else some ({ t.setReg dst v with pc := t.pc + 1 },
                    T.setReg dst (((!(isMovOp aop)) && T.reg dst) || false))
     else none
@@ -314,7 +457,8 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
       match evalAlu64 P.version aop false (t.getReg dst) (t.getReg src) with
       | none => none
       | some v =>
-        if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) && !aluTotal64 aop) then none
+        if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) &&
+            !(aluTotal64 aop || (isDivOp aop && !T.reg src))) then none
         else some ({ t.setReg dst v with pc := t.pc + 1 },
                    T.setReg dst (((!(isMovOp aop)) && T.reg dst) || T.reg src))
     else none
@@ -323,7 +467,7 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
       match evalAlu32 P.version aop true (t.getReg dst) (sext32To64 imm) with
       | none => none
       | some v =>
-        if ((((!(isMovOp aop)) && T.reg dst) || false) && !aluTotal32 aop) then none
+        if ((((!(isMovOp aop)) && T.reg dst) || false) && !(aluTotal32 aop || (isDivOp aop && !false))) then none
         else some ({ t.setReg dst v with pc := t.pc + 1 },
                    T.setReg dst (((!(isMovOp aop)) && T.reg dst) || false))
     else none
@@ -332,7 +476,8 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
       match evalAlu32 P.version aop false (t.getReg dst) (t.getReg src) with
       | none => none
       | some v =>
-        if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) && !aluTotal32 aop) then none
+        if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) &&
+            !(aluTotal32 aop || (isDivOp aop && !T.reg src))) then none
         else some ({ t.setReg dst v with pc := t.pc + 1 },
                    T.setReg dst (((!(isMovOp aop)) && T.reg dst) || T.reg src))
     else none
@@ -395,14 +540,13 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
   | .callImm tgtU32 =>
     if tgtU32.toNat ≥ P.numSlots || P.getSlot tgtU32.toNat == .empty then none
     else if t.frames.size + 1 ≥ P.cfg.maxCallDepth then none
-    else if T.reg 6 = false ∧ T.reg 7 = false ∧ T.reg 8 = false ∧ T.reg 9 = false ∧
-            T.reg 10 = false then
+    else if T.reg 10 = false then
       let frame : CallFrame := {
         savedR6 := t.getReg 6, savedR7 := t.getReg 7, savedR8 := t.getReg 8,
         savedR9 := t.getReg 9, savedR10 := t.getReg 10, returnPc := t.pc + 1 }
       some ({ t.setReg 10 (t.getReg 10 + callFrameBump P.version P.cfg) with
                 frames := t.frames.push frame, pc := tgtU32.toNat },
-            T.setReg 10 false)
+            T.call)
     else none
   | .callSyscall h => M h { t with pc := t.pc + 1 } T
   | .exit =>
@@ -414,7 +558,7 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
         |>.setReg 9 frame.savedR9
         |>.setReg 10 frame.savedR10
       some ({ vm' with frames := t.frames.pop, pc := frame.returnPc },
-            ((((T.setReg 6 false).setReg 7 false).setReg 8 false).setReg 9 false).setReg 10 false)
+            T.ret)
     else none
   | _ => none
 
@@ -430,7 +574,7 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
         match evalAlu64 P.version aop true (regs[dst.toNat]!) (sext32To64 imm) with
         | none => none
         | some v =>
-          if ((((!(isMovOp aop)) && T.reg dst) || false) && !aluTotal64 aop) then none
+          if ((((!(isMovOp aop)) && T.reg dst) || false) && !(aluTotal64 aop || (isDivOp aop && !false))) then none
           else some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                      T.setReg dst (((!(isMovOp aop)) && T.reg dst) || false))
       else none
@@ -439,7 +583,8 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
         match evalAlu64 P.version aop false (regs[dst.toNat]!) (regs[src.toNat]!) with
         | none => none
         | some v =>
-          if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) && !aluTotal64 aop) then none
+          if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) &&
+            !(aluTotal64 aop || (isDivOp aop && !T.reg src))) then none
           else some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                      T.setReg dst (((!(isMovOp aop)) && T.reg dst) || T.reg src))
       else none
@@ -448,7 +593,7 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
         match evalAlu32 P.version aop true (regs[dst.toNat]!) (sext32To64 imm) with
         | none => none
         | some v =>
-          if ((((!(isMovOp aop)) && T.reg dst) || false) && !aluTotal32 aop) then none
+          if ((((!(isMovOp aop)) && T.reg dst) || false) && !(aluTotal32 aop || (isDivOp aop && !false))) then none
           else some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                      T.setReg dst (((!(isMovOp aop)) && T.reg dst) || false))
       else none
@@ -457,7 +602,8 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
         match evalAlu32 P.version aop false (regs[dst.toNat]!) (regs[src.toNat]!) with
         | none => none
         | some v =>
-          if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) && !aluTotal32 aop) then none
+          if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) &&
+            !(aluTotal32 aop || (isDivOp aop && !T.reg src))) then none
           else some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                      T.setReg dst (((!(isMovOp aop)) && T.reg dst) || T.reg src))
       else none
@@ -516,15 +662,14 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
     | .callImm tgtU32 =>
       if tgtU32.toNat ≥ P.numSlots || P.getSlot tgtU32.toNat == .empty then none
       else if frames.size + 1 ≥ P.cfg.maxCallDepth then none
-      else if T.reg 6 = false ∧ T.reg 7 = false ∧ T.reg 8 = false ∧ T.reg 9 = false ∧
-              T.reg 10 = false then
+      else if T.reg 10 = false then
         let frame : CallFrame := {
           savedR6 := regs[(6 : Reg).toNat]!, savedR7 := regs[(7 : Reg).toNat]!,
           savedR8 := regs[(8 : Reg).toNat]!, savedR9 := regs[(9 : Reg).toNat]!,
           savedR10 := regs[(10 : Reg).toNat]!, returnPc := pc + 1 }
         some (⟨regs.set! (10 : Reg).toNat (regs[(10 : Reg).toNat]! + callFrameBump P.version P.cfg),
                 tgtU32.toNat, cu, frames.push frame, mem, fv, fl, fk, rd, rp⟩,
-              T.setReg 10 false)
+              T.call)
       else none
     | .callSyscall h => M h ⟨regs, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩ T
     | .exit =>
@@ -534,7 +679,7 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
                   (8 : Reg).toNat frame.savedR8).set! (9 : Reg).toNat frame.savedR9).set!
                   (10 : Reg).toNat frame.savedR10,
                 frame.returnPc, cu, frames.pop, mem, fv, fl, fk, rd, rp⟩,
-              ((((T.setReg 6 false).setReg 7 false).setReg 8 false).setReg 9 false).setReg 10 false)
+              T.ret)
       else none
     | _ => none
 
@@ -570,12 +715,12 @@ theorem PrefixRel.jump {T : Marks} {s t : VmState} (h : PrefixRel T s t)
   mem := h.mem
 
 theorem PrefixRel.store_next {T : Marks} {s t : VmState} (h : PrefixRel T s t)
-    (T' : Marks) (hregs : T'.regs = T.regs) (ma mt : GuestMem) (hm : MemRel T' ma mt)
-    (c : Int64) (pcS pcT : Nat) (hpc : pcS = pcT) :
+    (T' : Marks) (hregs : T'.regs = T.regs) (hfm : T'.fm = T.fm) (ma mt : GuestMem)
+    (hm : MemRel T' ma mt) (c : Int64) (pcS pcT : Nat) (hpc : pcS = pcT) :
     PrefixRel T' { ({ s with cu := c } : VmState) with mem := ma, pc := pcS }
       { t with mem := mt, pc := pcT } where
   pc := hpc
-  frames := h.frames
+  frames := by rw [hfm]; exact h.frames
   regs := ⟨h.regs.size, h.regs.wf, by rw [hregs]; exact h.regs.mkSize,
     fun r hr => h.regs.vals r (by simpa only [Marks.reg, hregs] using hr)⟩
   mem := hm
@@ -584,52 +729,65 @@ theorem Marks.markRegion_regs (T : Marks) (rid : MemRegionId) (off : Nat) (w : M
     (x : Bool) : (T.markRegion rid off w x).regs = T.regs := by
   cases rid <;> rfl
 
-/-- Relation after an internal call from related states with unmarked callee-saved registers. -/
+theorem Marks.markRegion_fm (T : Marks) (rid : MemRegionId) (off : Nat) (w : MemWidth)
+    (x : Bool) : (T.markRegion rid off w x).fm = T.fm := by
+  cases rid <;> rfl
+
+/-- Relation after an internal call from related states. -/
 theorem PrefixRel.call_next {T : Marks} {vm1 t : VmState} (h : PrefixRel T vm1 t)
-    (h6 : T.reg 6 = false) (h7 : T.reg 7 = false) (h8 : T.reg 8 = false) (h9 : T.reg 9 = false)
-    (h10 : T.reg 10 = false) (bump : UInt64) (tgt retS retT : Nat) (hret : retS = retT) :
-    PrefixRel (T.setReg 10 false)
+    (h10 : T.reg 10 = false) (bump : UInt64) (tgtS tgtT retS retT : Nat) (htgt : tgtS = tgtT)
+    (hret : retS = retT) :
+    PrefixRel T.call
       { vm1.setReg 10 (vm1.getReg 10 + bump) with
           frames := vm1.frames.push
             { savedR6 := vm1.getReg 6, savedR7 := vm1.getReg 7, savedR8 := vm1.getReg 8,
               savedR9 := vm1.getReg 9, savedR10 := vm1.getReg 10, returnPc := retS },
-          pc := tgt }
+          pc := tgtS }
       { t.setReg 10 (t.getReg 10 + bump) with
           frames := t.frames.push
             { savedR6 := t.getReg 6, savedR7 := t.getReg 7, savedR8 := t.getReg 8,
               savedR9 := t.getReg 9, savedR10 := t.getReg 10, returnPc := retT },
-          pc := tgt } := by
-  have e6 : vm1.getReg 6 = t.getReg 6 := h.regs.vals 6 h6
-  have e7 : vm1.getReg 7 = t.getReg 7 := h.regs.vals 7 h7
-  have e8 : vm1.getReg 8 = t.getReg 8 := h.regs.vals 8 h8
-  have e9 : vm1.getReg 9 = t.getReg 9 := h.regs.vals 9 h9
+          pc := tgtT } := by
   have e10 : vm1.getReg 10 = t.getReg 10 := h.regs.vals 10 h10
-  rw [e6, e7, e8, e9, e10, h.frames, hret]
+  have hr := h.regs.set 10 (by decide) (vm1.getReg 10 + bump) (t.getReg 10 + bump) false
+    (fun _ => by rw [e10])
   exact
-    { pc := rfl
-      frames := rfl
-      regs := h.regs.set 10 (by decide) _ _ false (fun _ => rfl)
-      mem := h.mem.setReg 10 false }
+    { pc := htgt
+      frames := h.frames.push _ _ _ ⟨hret, e10, h.regs.vals 6, h.regs.vals 7, h.regs.vals 8,
+        h.regs.vals 9⟩
+      regs := ⟨hr.size, hr.wf, hr.mkSize, hr.vals⟩
+      mem := ⟨h.mem.stack, h.mem.input, h.mem.heap, h.mem.rodata, h.mem.extA, h.mem.extT⟩ }
+
+theorem PrefixRel.setReg_rel {T : Marks} {s t : VmState} (h : PrefixRel T s t) (r : Reg)
+    (hr : r.toNat < 11) (va vt : UInt64) (x : Bool) (hv : x = false → va = vt) :
+    PrefixRel (T.setReg r x) (s.setReg r va) (t.setReg r vt) :=
+  ⟨h.pc, h.frames, h.regs.set r hr va vt x hv, h.mem.setReg r x⟩
 
 theorem PrefixRel.setReg_same {T : Marks} {s t : VmState} (h : PrefixRel T s t) (r : Reg)
     (hr : r.toNat < 11) (v : UInt64) :
     PrefixRel (T.setReg r false) (s.setReg r v) (t.setReg r v) :=
   ⟨h.pc, h.frames, h.regs.set r hr v v false (fun _ => rfl), h.mem.setReg r false⟩
 
-/-- Relation after returning into a caller frame `f` shared by both states. -/
+/-- Relation after returning into the caller. -/
 theorem PrefixRel.exit_next {T : Marks} {vm1 t : VmState} (h : PrefixRel T vm1 t)
-    (f : CallFrame) (fr : Array CallFrame) :
-    PrefixRel (((((T.setReg 6 false).setReg 7 false).setReg 8 false).setReg 9 false).setReg 10 false)
-      { ((((vm1.setReg 6 f.savedR6).setReg 7 f.savedR7).setReg 8 f.savedR8).setReg 9
-            f.savedR9).setReg 10 f.savedR10 with frames := fr, pc := f.returnPc }
-      { ((((t.setReg 6 f.savedR6).setReg 7 f.savedR7).setReg 8 f.savedR8).setReg 9
-            f.savedR9).setReg 10 f.savedR10 with frames := fr, pc := f.returnPc } := by
-  have h6 := h.setReg_same 6 (by decide) f.savedR6
-  have h7 := h6.setReg_same 7 (by decide) f.savedR7
-  have h8 := h7.setReg_same 8 (by decide) f.savedR8
-  have h9 := h8.setReg_same 9 (by decide) f.savedR9
-  have h10 := h9.setReg_same 10 (by decide) f.savedR10
-  exact ⟨rfl, rfl, h10.regs, h10.mem⟩
+    (hpos : 0 < t.frames.size) :
+    PrefixRel T.ret
+      { ((((vm1.setReg 6 vm1.frames.back!.savedR6).setReg 7 vm1.frames.back!.savedR7).setReg 8
+            vm1.frames.back!.savedR8).setReg 9 vm1.frames.back!.savedR9).setReg 10
+            vm1.frames.back!.savedR10 with
+          frames := vm1.frames.pop, pc := vm1.frames.back!.returnPc }
+      { ((((t.setReg 6 t.frames.back!.savedR6).setReg 7 t.frames.back!.savedR7).setReg 8
+            t.frames.back!.savedR8).setReg 9 t.frames.back!.savedR9).setReg 10
+            t.frames.back!.savedR10 with
+          frames := t.frames.pop, pc := t.frames.back!.returnPc } := by
+  have hb := h.frames.back hpos
+  have h6 := h.setReg_rel 6 (by decide) vm1.frames.back!.savedR6 t.frames.back!.savedR6 _ hb.r6
+  have h7 := h6.setReg_rel 7 (by decide) vm1.frames.back!.savedR7 t.frames.back!.savedR7 _ hb.r7
+  have h8 := h7.setReg_rel 8 (by decide) vm1.frames.back!.savedR8 t.frames.back!.savedR8 _ hb.r8
+  have h9 := h8.setReg_rel 9 (by decide) vm1.frames.back!.savedR9 t.frames.back!.savedR9 _ hb.r9
+  have h10 := h9.setReg_rel 10 (by decide) vm1.frames.back!.savedR10 t.frames.back!.savedR10 false
+    (fun _ => hb.r10)
+  exact ⟨hb.ret, h.frames.pop, h10.regs.setFm _, h10.mem.setFm _⟩
 
 /-- **Non-interference of the prefix step.** If the template steps under `cstepOp`, every
     related warm actual state takes a continuing `stepOpView` step to a related warm state. -/
@@ -653,11 +811,11 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
         · rename_i hok
           injection h with h; injection h with h1 h2; subst h1; subst h2
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu64 P.version aop true) (isMovOp aop)
-            (aluTotal64 aop)
+            (aluTotal64 aop) (isDivOp aop)
             (fun hm a a' b => by
               have : aop = .mov := isMovOp_eq hm
               subst this; exact evalAlu64_mov _ _ a a' b)
-            (fun ht a b => evalAlu64_total _ _ _ a b ht)
+            (fun ht a b => evalAlu64_total _ _ _ a b ht) (evalAlu64_div P.version aop _)
             (s.vm.getReg dst) (t.getReg dst) (sext32To64 imm) (sext32To64 imm)
             (T.reg dst) false (fun hr => hrel.regs.vals dst hr) (fun _ => rfl) v hT
             (by simpa using hok)
@@ -678,11 +836,11 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
         · rename_i hok
           injection h with h; injection h with h1 h2; subst h1; subst h2
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu64 P.version aop false) (isMovOp aop)
-            (aluTotal64 aop)
+            (aluTotal64 aop) (isDivOp aop)
             (fun hm a a' b => by
               have : aop = .mov := isMovOp_eq hm
               subst this; exact evalAlu64_mov _ _ a a' b)
-            (fun ht a b => evalAlu64_total _ _ _ a b ht)
+            (fun ht a b => evalAlu64_total _ _ _ a b ht) (evalAlu64_div P.version aop _)
             (s.vm.getReg dst) (t.getReg dst) (s.vm.getReg src) (t.getReg src)
             (T.reg dst) (T.reg src) (fun hr => hrel.regs.vals dst hr)
             (fun hr => hrel.regs.vals src hr) v hT (by simpa using hok)
@@ -704,11 +862,11 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
         · rename_i hok
           injection h with h; injection h with h1 h2; subst h1; subst h2
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu32 P.version aop true) (isMovOp aop)
-            (aluTotal32 aop)
+            (aluTotal32 aop) (isDivOp aop)
             (fun hm a a' b => by
               have : aop = .mov := isMovOp_eq hm
               subst this; exact evalAlu32_mov _ _ a a' b)
-            (fun ht a b => evalAlu32_total _ _ _ a b ht)
+            (fun ht a b => evalAlu32_total _ _ _ a b ht) (evalAlu32_div P.version aop _)
             (s.vm.getReg dst) (t.getReg dst) (sext32To64 imm) (sext32To64 imm)
             (T.reg dst) false (fun hr => hrel.regs.vals dst hr) (fun _ => rfl) v hT
             (by simpa using hok)
@@ -729,11 +887,11 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
         · rename_i hok
           injection h with h; injection h with h1 h2; subst h1; subst h2
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu32 P.version aop false) (isMovOp aop)
-            (aluTotal32 aop)
+            (aluTotal32 aop) (isDivOp aop)
             (fun hm a a' b => by
               have : aop = .mov := isMovOp_eq hm
               subst this; exact evalAlu32_mov _ _ a a' b)
-            (fun ht a b => evalAlu32_total _ _ _ a b ht)
+            (fun ht a b => evalAlu32_total _ _ _ a b ht) (evalAlu32_div P.version aop _)
             (s.vm.getReg dst) (t.getReg dst) (s.vm.getReg src) (t.getReg src)
             (T.reg dst) (T.reg src) (fun hr => hrel.regs.vals dst hr)
             (fun hr => hrel.regs.vals src hr) v hT (by simpa using hok)
@@ -801,7 +959,8 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
               (({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg src) = some ma := by
             rw [haddr]; exact hma
           simp only [stepOpView, hma']
-          exact ⟨_, rfl, hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _) ma m' hmrel (s.vm.cu - 1) _ _
+          exact ⟨_, rfl, hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _)
+            (Marks.markRegion_fm _ _ _ _ _) ma m' hmrel (s.vm.cu - 1) _ _
             (congrArg (· + 1) hpc), rfl⟩
     · cases h
   | stImm w dst off imm =>
@@ -825,7 +984,8 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
               (sext32To64 imm) = some ma := by
             rw [haddr]; exact hma
           simp only [stepOpView, hma']
-          exact ⟨_, rfl, hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _) ma m' hmrel (s.vm.cu - 1) _ _
+          exact ⟨_, rfl, hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _)
+            (Marks.markRegion_fm _ _ _ _ _) ma m' hmrel (s.vm.cu - 1) _ _
             (congrArg (· + 1) hpc), rfl⟩
     · cases h
   | ja off =>
@@ -879,14 +1039,13 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
       · rename_i hdepth
         split at h
         · rename_i hg
-          obtain ⟨h6, h7, h8, h9, h10⟩ := hg
           injection h with h; injection h with h1 h2; subst h1; subst h2
           have hrel1 : PrefixRel T ({ s.vm with cu := s.vm.cu - 1 } : VmState) t :=
             ⟨hrel.pc, hrel.frames, hrel.regs, hrel.mem⟩
           have hdepth' : ¬ s.vm.frames.size + 1 ≥ P.cfg.maxCallDepth := by
-            rw [hrel.frames]; exact hdepth
+            rw [hrel.frames.size]; exact hdepth
           simp only [stepOpView, hno, hdepth', Bool.false_eq_true, ↓reduceIte]
-          exact ⟨_, rfl, hrel1.call_next h6 h7 h8 h9 h10 _ _ _ _ (congrArg (· + 1) hpc), rfl⟩
+          exact ⟨_, rfl, hrel1.call_next hg _ _ _ _ _ rfl (congrArg (· + 1) hpc), rfl⟩
         · cases h
   | exit =>
     simp only [cstepOp] at h
@@ -895,12 +1054,10 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
       injection h with h; injection h with h1 h2; subst h1; subst h2
       have hrel1 : PrefixRel T ({ s.vm with cu := s.vm.cu - 1 } : VmState) t :=
         ⟨hrel.pc, hrel.frames, hrel.regs, hrel.mem⟩
-      have hsz' : s.vm.frames.size > 0 := by rw [hrel.frames]; exact hsz
+      have hsz' : s.vm.frames.size > 0 := by rw [hrel.frames.size]; exact hsz
       simp only [stepOpView, hsz', ↓reduceIte]
       refine ⟨_, rfl, ?_, rfl⟩
-      have hfr : s.vm.frames = t.frames := hrel.frames
-      rw [hfr]
-      exact hrel1.exit_next t.frames.back! t.frames.pop
+      exact hrel1.exit_next hsz
     · cases h
   | callSyscall hash => exact absurd rfl (hns hash)
   | _ => simp only [cstepOp] at h; cases h

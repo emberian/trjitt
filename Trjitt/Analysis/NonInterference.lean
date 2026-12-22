@@ -558,7 +558,7 @@ theorem unread_input_invariant (prog : VerifiedProgram) (sys : SyscallHandler)
         (∀ i, res.reads.get! i ≠ 0 → d'.get! i = s'.mem.input.data.get! i) ∧
         (∀ i, d'.get! i = s'.mem.input.data.get! i ∨
           (d'.get! i = d.get! i ∧ s'.mem.input.data.get! i = s.mem.input.data.get! i))) := by
-  have htr := explore_trace prog sys hsys budget fuel sh.init 0 _ res s h hs (by simpa using hcu)
+  have htr := analyze_trace prog sys sh budget fuel res h (fun _ => hsys) s hs hcu
   have hext : s.mem.extRegions = #[] := hs.mem.extA
   exact Trace.ni prog sys hsys res d s.mem.input.data _ s htr hext d hsz hag
     (fun _ => Or.inr ⟨rfl, rfl⟩) n (by simpa using hn)

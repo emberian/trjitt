@@ -104,7 +104,7 @@ def main (args : List String) : IO UInt32 := do
     | "--footprints" :: d :: rest => opts rest budget fuel (some d) files
     | f :: rest => opts rest budget fuel foot (files ++ [f])
     | [] => (budget, fuel, foot, files)
-  let (budget, fuel, footDir, files) := opts args 2000000 1000000 none []
+  let (budget, fuel, footDir, files) := opts args defaultBudget 0 none []
   match files with
   | [] =>
     IO.eprintln "usage: trjitt-analyze <program.so> [--budget N] [--fuel N] [--footprints DIR] <shape>..."
@@ -117,7 +117,7 @@ def main (args : List String) : IO UInt32 := do
     | .ok l =>
       let t1 ← IO.monoNanosNow
       IO.println s!"#program\t{elfPath}\tslots={l.prog.numSlots}\tentry={l.prog.entryPc}\tload_us={(t1 - t0) / 1000}"
-      IO.println "#shape\tstatus\tmax_cu\tsteps\tforks\texits\tread_bytes\twritten_bytes\tread_unmapped\twritten_unmapped\twritten_readonly\tnever_written_mask\tunread_lamports_mask\tunread_amount_mask\tanalysis_us\thost_calls\tdetail_pc\tdetail_depth\tdetail_insn"
+      IO.println "#shape\tstatus\tmax_cu\tsteps\tforks\texits\tread_bytes\twritten_bytes\tread_unmapped\twritten_unmapped\twritten_readonly\tnever_written_mask\tunread_lamports_mask\tunread_amount_mask\tanalysis_us\thost_calls\tjoins\tdetail_pc\tdetail_depth\tdetail_insn"
       for path in shapes do
         let bytes ← IO.FS.readBinFile path
         match parseShape bytes with
@@ -125,14 +125,14 @@ def main (args : List String) : IO UInt32 := do
         | .ok sf =>
           let sh := mkEntryShape l sf.regs sf.stackSize sf.heapSize sf.input sf.mask
           let a0 ← IO.monoNanosNow
-          let r := analyze l.prog sh budget fuel
+          let r := analyze l.prog sh budget (if fuel == 0 then exploreFuel budget else fuel)
           -- force the result before stopping the clock
           let tag := match r with | .ok s => s.maxCu | .error _ => 0
           let a1 ← IO.monoNanosNow
           let us := (a1 - a0 + tag - tag) / 1000
           match r with
           | .error e =>
-            IO.println s!"{path}\trefused\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{us}\t-\t{refusalLine l.prog e}"
+            IO.println s!"{path}\trefused\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{us}\t-\t-\t{refusalLine l.prog e}"
           | .ok s =>
             let slots : Array (Option AcctSlot) := sf.accts.map fun a =>
               if a.dup == 0xFF then some { hdr := a.hdr, dataLen := a.dataLen } else none
@@ -140,7 +140,7 @@ def main (args : List String) : IO UInt32 := do
             if let some d := footDir then
               let name := (System.FilePath.mk path).fileName.getD "shape"
               IO.FS.writeBinFile (System.FilePath.mk d / (name ++ ".foot")) (s.writes ++ s.reads)
-            IO.println s!"{path}\tcertified\t{s.maxCu}\t{s.steps}\t{s.forks}\t{s.exits}\t{c.readBytes}\t{c.writtenBytes}\t{countOutside s.reads sf.mapped}\t{countOutside s.writes sf.mapped}\t{countOutside s.writes sf.writable}\t{hex64 c.neverWritesMask}\t{hex64 c.unobservedLamportsMask}\t{hex64 c.unobservedSplAmountMask}\t{us}\t{s.hostCalls}\t-\t-\t-"
+            IO.println s!"{path}\tcertified\t{s.maxCu}\t{s.steps}\t{s.forks}\t{s.exits}\t{c.readBytes}\t{c.writtenBytes}\t{countOutside s.reads sf.mapped}\t{countOutside s.writes sf.mapped}\t{countOutside s.writes sf.writable}\t{hex64 c.neverWritesMask}\t{hex64 c.unobservedLamportsMask}\t{hex64 c.unobservedSplAmountMask}\t{us}\t{s.hostCalls}\t{s.joins}\t-\t-\t-"
       return 0
 
 end Trjitt.Analysis.Cli

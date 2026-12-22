@@ -248,6 +248,9 @@ def setDst (T : Marks) : SliceDst → ByteArray → Marks
 theorem setDst_regs (T : Marks) (d : SliceDst) (bs : ByteArray) : (T.setDst d bs).regs = T.regs := by
   cases d <;> rfl
 
+theorem setDst_fm (T : Marks) (d : SliceDst) (bs : ByteArray) : (T.setDst d bs).fm = T.fm := by
+  cases d <;> rfl
+
 end Marks
 
 theorem RegsRel.of_regs_eq {T T' : Marks} {sr tr : Array UInt64} (h : RegsRel T sr tr)
@@ -349,11 +352,11 @@ theorem PrefixRel.ret0 {T : Marks} {s t : VmState} (h : PrefixRel T s t) (c : In
 
 /-- As `ret0`, with related replacement memories. -/
 theorem PrefixRel.ret0_mem {T : Marks} {s t : VmState} (h : PrefixRel T s t) (c : Int64)
-    (T' : Marks) (hregs : T'.regs = T.regs) (ma mt : GuestMem) (hm : MemRel T' ma mt) :
-    PrefixRel (T'.setReg 0 false) (({ s with cu := c, mem := ma } : VmState).setReg 0 0)
+    (T' : Marks) (hregs : T'.regs = T.regs) (hfm : T'.fm = T.fm) (ma mt : GuestMem)
+    (hm : MemRel T' ma mt) : PrefixRel (T'.setReg 0 false) (({ s with cu := c, mem := ma } : VmState).setReg 0 0)
       (({ t with mem := mt } : VmState).setReg 0 0) :=
   PrefixRel.setReg_same (s := { s with cu := c, mem := ma }) (t := { t with mem := mt })
-    ⟨h.pc, h.frames, h.regs.of_regs_eq hregs, hm⟩ 0 (by decide) 0
+    ⟨h.pc, by rw [hfm]; exact h.frames, h.regs.of_regs_eq hregs, hm⟩ 0 (by decide) 0
 
 /-! ## 4. Shape of a continuing builtin call -/
 
@@ -704,7 +707,7 @@ theorem modelCopy_sound (c : SyscallCfg) (h : UInt32)
         injection hb with hb; subst hb
         have hbS := locR_bound c.vm t.mem _ _ rs os hlr
         obtain ⟨hSsz, hSag⟩ := hrel.mem.srcAgree rs
-        refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
+        refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
         have hmkD : (T.dst d).size = (d.region t.mem).data.size := hD.mkSize
         cases rs with
         | rodata =>
@@ -803,7 +806,7 @@ theorem modelSet_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : VmStat
       have hwA : (d.region s.mem).writable = true := hD.writable.trans hw
       simp only [hz', Bool.false_eq_true, ↓reduceIte, hrel.mem.locateWrite_eq, hlw, hwA] at hf
       injection hf with hf; subst hf
-      refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
+      refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
       exact hD.fill od _ _ _ (fillBytes_size _ _ _ _) (fun i _ hr' => fill_marks_out _ _ _ _ hr')
 
 theorem le32Bytes_size (v : UInt32) : (le32Bytes v).size = 4 := rfl
@@ -875,7 +878,7 @@ theorem modelCmp_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : VmStat
       (getRegion t.mem r2).data o2 (t.getReg 3).toNat).toUInt32).size = 4 := rfl
   rw [h4c, blitGuestSliceFrom_some c.vm s.mem _ _ _ 4 (by decide) d od hlwA hwA] at hw
   injection hw with hw; subst hw
-  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
+  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
   have hbD4 : od + 4 ≤ (d.region t.mem).data.size := hbD
   exact hD.blit od 0 4 _ _ _ (Nat.le_refl 4) (Nat.le_refl 4) hbD4
     (fillBytes_size _ _ _ _) (fun _ _ _ => rfl) (fun i _ hr' => fill_marks_out _ _ _ _ hr')
@@ -937,7 +940,7 @@ theorem modelSysvar_sound (c : SyscallCfg) (id : ByteArray) (size n : Nat) (cost
   simp only [h0, Bool.false_eq_true, ↓reduceIte, hbig] at hw
   rw [blitGuestSliceFrom_some c.vm s.mem _ _ _ _ hz dd od hlwA hwA] at hw
   injection hw with hw; subst hw
-  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) _ _ (hrel.mem.setSlice dd hd _ _ _ ?_)
+  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice dd hd _ _ _ ?_)
   exact hD.blit od 0 _ _ _ _ (by rw [hlen]; omega) (by rw [hlen]; omega) hbD
     (fillBytes_size _ _ _ _) (fun _ _ _ => rfl) (fun i _ hr' => fill_marks_out _ _ _ _ hr')
 

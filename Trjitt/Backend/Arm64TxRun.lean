@@ -1,6 +1,7 @@
 import Trjitt.Backend.Arm64TxHost
 import Trjitt.Backend.Arm64ProgramWitness
 import Trjitt.Backend.X64TxEntry
+import Trjitt.Backend.X64ProgramWitness
 import Trjitt.SolanaMemorySyscalls
 
 /-!
@@ -11,7 +12,9 @@ regions and with mapped accounts, some of them copy-on-write (`TxMem`, the memor
 `txState_call`: it is an `AbiCall`. `whole_tx_run` runs any covered program on it, with a host that exists
 (`memoryHost`), for syscalls that write guest memory. The cold stepper stays a hypothesis there (`Cold`);
 `checked_tx_run` discharges it for programs without `callx` whose underfunded blocks `brokeB` accepts.
-`solana_tx_run` is the instance for the built-in Solana syscalls.
+`solana_tx_run` is the instance for the built-in Solana syscalls. `lifted_tx_run` is the statement for a verified program
+compiled without the optimizer, against the reference sBPF interpreter: `arm64CoverB` accepts it, and `Cold` is all
+that is left to show.
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
@@ -406,7 +409,29 @@ theorem solana_tx_run (hC : Covered ir plan) (hB : ∀ i, i < plan.blocks.size �
   checked_tx_run hC hB hcr hs _ (solanaBuiltin_targetWf c)
     (fun _ {_ _ _} hr h => (solanaBuiltin_keeps (Nat.le_of_eq hr.symm) (.inl h)).2.2.2.1.trans hr) ra cow fuel S hF hrun
 
+/-- **A verified program without the optimizer**, once `arm64CoverB` accepts it and the cold stepper serves it. What the
+    reference interpreter computes with the built-in syscalls, the image computes. -/
+theorem lifted_tx_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
+    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23) (hv : ver.manualStackFrameBump = false)
+    {plan : MachPlan} (hp : plan = buildMachPlan (liftVerifiedProgramWithRaw prog text) (FastFrontend.buildBlockBoundsCfg (liftVerifiedProgramWithRaw prog text)))
+    (checked : arm64CoverB (liftVerifiedProgramWithRaw prog text) plan = true) (hs : (compileArm64 (liftVerifiedProgramWithRaw prog text) plan).code.size < 2 ^ 31)
+    (c : SyscallCfg) (ra : BitVec 64)
+    (cold : ∀ hw : EnvWf (callEnv (liftVerifiedProgramWithRaw prog text).cfg.maxCallDepth (compileArm64 (liftVerifiedProgramWithRaw prog text) plan).code),
+      Cold (liftVerifiedProgramWithRaw prog text) plan (memoryHost _ _ hw (solanaBuiltin_memorySyscalls c)) codeAt
+        (frameBase (liftVerifiedProgramWithRaw prog text).cfg.maxCallDepth + 192#64) ra (frameBase (liftVerifiedProgramWithRaw prog text).cfg.maxCallDepth))
+    (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm)
+    (hF : HasFrames (liftVerifiedProgramWithRaw prog text) → StackIn (liftVerifiedProgramWithRaw prog text) vm)
+    (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
+    TxRuns (liftVerifiedProgramWithRaw prog text) plan (solanaBuiltin_memorySyscalls c) cow ra vm code vmF := by
+  have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
+  have canon : CanonicalPlanWf packedSemantics (liftVerifiedProgramWithRaw prog text) plan := by
+    rw [hp]; exact buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
+  exact whole_tx_run (covered_of_check wf canon (fun _ => X64ProgramWitness.lifted_frameSafe verified wf hv) checked) hs _ (solanaBuiltin_targetWf c)
+    (fun _ {_ _ _} hr h => (solanaBuiltin_keeps (Nat.le_of_eq hr.symm) (.inl h)).2.2.2.1.trans hr) ra cold cow fuel S hF
+    ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
+
 #trjitt_verify_axioms whole_tx_run
+#trjitt_verify_axioms lifted_tx_run
 #trjitt_verify_axioms checked_tx_run
 #trjitt_verify_axioms solana_tx_run
 

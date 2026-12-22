@@ -375,7 +375,7 @@ theorem sim_winLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 : 
       d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) bmax cuB w0 w1 false redirect).cb cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (WinEff ver cfg a.profile.feat env HL L top [hostReg d1, hostReg d2]) env.code.base
+    SpanStep a (MemEff ver cfg a.profile.feat env HL L top [hostReg d1, hostReg d2]) env.code.base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms 2 n (st.vm.pc + 2)
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .winLoadPair64 2 cuT cuA ws
         d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) bmax cuB w0 w1 false redirect).cb.bytes.size) := by
@@ -454,8 +454,7 @@ theorem sim_winLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 : 
         (vmState_getReg_setReg_ne _ _ 10 v1 (fun h => fin10_ne10 d1 (by rw [← h]; rfl))))
   · intro r hr
     exact keep r (fun h => hr (by simp [h])) (fun h => hr (by simp [h]))
-  · rw [s2.vec]
-    exact VecKeep.refl _
+  · exact s2.vec
 
 /-! ## `winStorePair64` in a guarded slice -/
 

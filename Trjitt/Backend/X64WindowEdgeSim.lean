@@ -35,7 +35,7 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 /-! ## The guest over a slice -/
 
 theorem guarded_local {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {pc : Nat} {op : IrOpView}
-    (h : GuardedOp fast F xmm gs pc op) : Local op := by
+    (h : GuardedOp ir fast F xmm gs pc op) : Local op := by
   cases h with
   | alu h _ => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
   | fusedOp h => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
@@ -44,7 +44,7 @@ theorem guarded_local {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} 
 /-- **Over the operations of a slice** the guest keeps what the relation knows of it, and pays what they cost. -/
 theorem Guest.slice (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {g : HostSide} {F s0 e : Nat}
     {gs : List WindowGuardPlan} (he : e ≤ ir.numSlots) (lands : Strides ir s0 e)
-    (ops : ∀ q, Strides ir s0 q → q < e → ∃ xm, GuardedOp fast F xm gs q (ir.getSlot q)) {n : Nat} {st st' : PackedIrState}
+    (ops : ∀ q, Strides ir s0 q → q < e → ∃ xm, GuardedOp ir fast F xm gs q (ir.getSlot q)) {n : Nat} {st st' : PackedIrState}
     (h : GPath ir sys n st st') : ∀ p, st.vm.pc = p → Strides ir s0 p → p ≤ e → n = blockCuSum ir p e →
     st.coldMidBlock = false → (n : Int) ≤ st.vm.cu.toInt → Guest ir plan fast sys vm0 vmE st g →
     Guest ir plan fast sys vm0 vmE st' g ∧ st'.vm.cu.toInt = st.vm.cu.toInt - n ∧ ∀ F', FramePos F' st → FramePos F' st' := by
@@ -386,7 +386,7 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
       fun {ks} k1 k2 => by
     obtain ⟨c, n', st1, st', mt', k', t1, t2, t5, t3, t4⟩ := body_run (sys := sys) (HL := HL) (a := arch) (env := oracleEnv a) P'
       (X.ctx vmE hb) I.wf I.len h.slot hbd hcle k1 w0r wO (fun x hx hlt g hg => guard_scratch h g hg x hx hlt)
-      (fun x hx hlt g hg => h.bases g hg x hx hlt) k2 h.passes st m.1
+      (fun x hx hlt g hg => h.bases g hg x hx hlt) k2 h.passes st m.1 G.cacheless
       ⟨hpc, hcold, G.valid, hfund, hR, by rw [eimg]; exact hA', hI, hframe, hH, hC⟩ h.lt
     rw [eimg] at t4
     rw [show innerCerts ir plan sl (guardPair g0 g1) (guardStop ir plan i g1 sl) = certsAt ir plan (guardStop ir plan i g1 sl) from

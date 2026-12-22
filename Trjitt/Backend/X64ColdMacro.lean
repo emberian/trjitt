@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64ColdSim
-import Trjitt.Backend.X64BlockRun
+import Trjitt.Backend.X64WindowCache
 import Trjitt.Backend.ColdPath
 import Trjitt.Ir.FrameBounds
 
@@ -31,84 +31,6 @@ def Alike (code : ExitCode) (vm vm' : VmState) : Prop :=
   vm'.pc = vm.pc ∧ vm'.cu = vm.cu ∧ (code = .ok → vm'.getReg 0 = vm.getReg 0)
 
 theorem Alike.refl (code : ExitCode) (vm : VmState) : Alike code vm vm := ⟨rfl, rfl, fun _ => rfl⟩
-
-/-! ## The window cache -/
-
-/-- A program that never checks a window never has one cached. -/
-def Cacheless (p : PackedIrProg) (st : PackedIrState) : Prop :=
-  (∀ q ws wr b o n, p.getSlot q ≠ .checkedWindow ws wr b o n) → st.win0 = none ∧ st.win1 = none
-
-def outEmpty : PackedStepOutcome → Prop
-  | .cont st | .contSpan _ st _ => st.win0 = none ∧ st.win1 = none
-  | _ => True
-
-theorem macroCond_empty {st next : PackedIrState} {c : Nat} {f : Nat → Nat} (h : next.win0 = none ∧ next.win1 = none) :
-    outEmpty (stepMacroCond st c f next) := by
-  unfold stepMacroCond; dsimp only
-  repeat' split
-  all_goals first | exact trivial | exact h
-
-theorem macroFault_empty {st : PackedIrState} {k : Nat} {c : ExitCode} {v : VmState} {m : Nat → GuestMem} : outEmpty (stepMacroFaultAt st k c v m) := by
-  unfold stepMacroFaultAt; dsimp only
-  repeat' split
-  all_goals exact trivial
-
-theorem pairCold_empty {p : PackedIrProg} {st : PackedIrState} {r1 r2 : UInt8} {n : Nat} (h : st.win0 = none ∧ st.win1 = none) :
-    outEmpty (stepWinStorePairCold p st r1 r2 n) := by
-  unfold stepWinStorePairCold
-  split
-  · dsimp only
-    split
-    · exact trivial
-    · split
-      · exact trivial
-      · split
-        · exact macroFault_empty
-        · exact h
-  · exact trivial
-
-theorem op_empty (p : PackedIrProg) (sys : SyscallHandler) {op : IrOpView} (ho : ∀ ws wr b o n, op ≠ .checkedWindow ws wr b o n) {st : PackedIrState}
-    {k : Bool} (h : st.win0 = none ∧ st.win1 = none) : outEmpty (stepOpView p sys op st k) := by
-  obtain ⟨vm, w0, w1, cold⟩ := st
-  obtain ⟨rfl, rfl⟩ : w0 = none ∧ w1 = none := h
-  cases op with
-  | checkedWindow ws wr b o n => exact absurd rfl (ho ws wr b o n)
-  | macroOp kind sp ct ca r0 r1 r2 r3 a0 a1 =>
-    show outEmpty (stepMacroOp p _ kind sp ct ca r0 r1 r2 r3 a0 a1)
-    cases kind <;> unfold stepMacroOp <;> dsimp only <;> (try unfold stepMacroFixed) <;> (repeat' split) <;>
-      first
-        | exact macroCond_empty ⟨rfl, rfl⟩
-        | exact macroFault_empty
-        | exact trivial
-        | exact ⟨rfl, rfl⟩
-        | exact pairCold_empty ⟨rfl, rfl⟩
-  | nop c => exact macroCond_empty ⟨rfl, rfl⟩
-  | _ =>
-    simp only [stepOpView]
-    (repeat' split) <;> first
-      | exact trivial
-      | exact ⟨rfl, rfl⟩
-
-theorem step_empty {p : PackedIrProg} (sys : SyscallHandler) (hp : ∀ q ws wr b o n, p.getSlot q ≠ .checkedWindow ws wr b o n) {st : PackedIrState}
-    (h : st.win0 = none ∧ st.win1 = none) : outEmpty (stepPackedIr p sys st) := by
-  unfold stepPackedIr
-  repeat' split
-  all_goals first
-    | exact trivial
-    | exact op_empty p sys (by rename_i i _; cases i <;> simp [IrOpView.ofInsn]) h
-    | exact op_empty p sys (hp _) h
-
-theorem Cacheless.took {p : PackedIrProg} {sys : SyscallHandler} {st st' : PackedIrState} {c : Nat} (h : Cacheless p st) (t : Took p sys c st st') :
-    Cacheless p st' := fun hp => by
-  have := step_empty sys hp (h hp)
-  rcases t with ⟨e, -⟩ | ⟨_, e, -⟩ <;> rw [e] at this <;> exact this
-
-theorem Cacheless.reach {p : PackedIrProg} {sys : SyscallHandler} {vm : VmState} {st : PackedIrState} (h : PackedReach p sys { vm := vm } st) :
-    Cacheless p st := fun hp => by
-  induction h with
-  | refl => exact ⟨rfl, rfl⟩
-  | cont _ e ih => have := step_empty sys hp ih; rw [e] at this; exact this
-  | contSpan _ e ih => have := step_empty sys hp ih; rw [e] at this; exact this
 
 /-! ## Words -/
 
@@ -409,7 +331,7 @@ theorem zext_imm_ne {b : UInt32} (h : b ≠ 0) : b.toUInt64 ≠ 0 ∧ sext32To64
     exact h (by have := congrArg UInt64.toUInt32 this; simpa using this.symm)
 
 /-- The words of such a macro, when its instructions have words. -/
-def macroToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
+def fixedToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
   if (macroInsns p pc).isEmpty then none else (macroInsns p pc).mapM (encodeColdInsn p.version)
 
 section Kinds
@@ -421,12 +343,7 @@ theorem tail_word {i : Insn} {tok : Token} {k : Nat} (hw : PackedIrWf p) (hs : p
   obtain ⟨op, d, imm, rfl⟩ := ha
   have lt : k < p.numSlots := by
     refine Classical.byContradiction fun hn => ?_
-    have hr : p.getSlotRaw k = (0, 0) := by
-      unfold PackedIrProg.getSlotRaw
-      dsimp only
-      rw [ite_eq_right (by have := hw.slotsSize; omega)]
-    have : p.getSlot k = .empty := by unfold PackedIrProg.getSlot; rw [hr]; decide +kernel
-    rw [this] at hs; cases hs
+    rw [slot_beyond hw (Nat.le_of_not_lt hn)] at hs; cases hs
   refine ⟨lt, ?_⟩
   unfold decodeColdIrSlot
   rw [ite_eq_right (by omega), hs]
@@ -519,10 +436,10 @@ theorem operands {n : Nat} {v : Version} {k : MacroKind} {sp ct ca : UInt8} (hk 
   · exact ⟨by omega, by omega, fun h => by cases h⟩
 
 /-- **The check is sound.** -/
-theorem macro_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots) {toks : List Token} (h : macroToks p pc = some toks) :
+theorem fixed_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots) {toks : List Token} (h : fixedToks p pc = some toks) :
     MacroAt p pc toks := by
   have ho := hop pc lt
-  unfold macroToks at h
+  unfold fixedToks at h
   generalize hl : macroInsns p pc = l at h
   unfold macroInsns at hl
   have no : ∀ {P : Prop}, [] = l → P := fun e => by subst e; cases h
@@ -761,6 +678,167 @@ theorem macro_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlot
       show (if (k == 0) = true then _ else stepMacroFixed _ 1 (PackedIrState.setReg _ d (if (a &&& 1 == 1) = true then _ else t.vm.getReg d / k) _)) = _
       rw [ite_eq_right (by rw [beq_iff_eq]; exact hk), h1]; rfl
 
+/-! ## The paired load -/
+
+/-- The two loads of a `winLoadPair64` in a program that caches no window. The first must not write the base of the second. -/
+def pairInsns (p : PackedIrProg) (pc : Nat) : Option (Insn × Insn) :=
+  match p.getSlot pc with
+  | .macroOp .winLoadPair64 2 2 2 _ r1 r2 _ _ _ => match p.getSlot (pc + 1) with
+    | .fastWinLoad _ .b8 t base off _ =>
+      if t == r2 && (r1 != base && (decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) && windowlessB p)) then
+        some (.ldx .b8 r1 base (Int16.ofInt (off.toInt - 8)), .ldx .b8 r2 base off) else none
+    | _ => none
+  | _ => none
+
+/-- Their words. -/
+def pairToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
+  match pairInsns p pc with
+  | some (i, j) => [i, j].mapM (encodeColdInsn p.version)
+  | none => none
+
+theorem slot_ne_lt (hw : PackedIrWf p) {k : Nat} (h : p.getSlot k ≠ .empty) : k < p.numSlots :=
+  Classical.byContradiction fun hn => h (slot_beyond hw (Nat.le_of_not_lt hn))
+
+/-- A load word, on a state with units. -/
+theorem ldx_word (sys : SyscallHandler) {w : MemWidth} {d b : Reg} {off : Int16} {tok : Token} (hd : d.toNat < 11) (hb : b.toNat < 11)
+    (he : encodeColdInsn p.version (.ldx w d b off) = some tok) {s : PackedIrState} (hc : s.coldMidBlock = false) (hz : ¬ s.vm.cu ≤ 0) :
+    stepToken p sys tok s false = match s.vm.mem.loadWithCfg p.cfg w (s.vm.getReg b + sextInt64 off.toInt) with
+      | none => .halt .accessViolation (loadFaultVm p.cfg { s.vm with cu := s.vm.cu - 1 } w (s.vm.getReg b + sextInt64 off.toInt))
+      | some v => .cont (PackedIrState.setReg { s with vm := { s.vm with cu := s.vm.cu - 1 }, coldMidBlock := false } d v (s.vm.pc + 1)) := by
+  have hr : FitsNibbles (.ldx w d b off) := RegsIn.fits (i := .ldx w d b off) ⟨hd, hb⟩ he
+  rw [token_step p sys tok hc hz, decode_encodeColdInsn _ _ hr he]
+  rfl
+
+theorem cu_two (cu : Int64) : cu - 1 - 1 = cu - 2 := by
+  apply Int64.toBitVec_inj.mp
+  show cu.toBitVec - 1#64 - 1#64 = cu.toBitVec - 2#64
+  bv_omega
+
+/-- **A paired load is its two loads.** -/
+theorem pair_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots) {toks : List Token} (h : pairToks p pc = some toks) :
+    MacroAt p pc toks := by
+  have ho := hop pc lt
+  unfold pairToks at h
+  cases hl : pairInsns p pc with
+  | none => rw [hl] at h; cases h
+  | some ij =>
+  obtain ⟨i, j⟩ := ij
+  rw [hl] at h
+  obtain ⟨t1, t2, rfl, e1, e2⟩ := toks2 h
+  clear h
+  unfold pairInsns at hl
+  split at hl
+  case h_2 => cases hl
+  rename_i ws r1 r2 r3 a0 a1 hs
+  split at hl
+  case h_2 => cases hl
+  rename_i ws' t base off dt ht
+  split at hl
+  case isFalse => cases hl
+  rename_i hq
+  simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq, decide_eq_true_eq] at hq
+  obtain ⟨rfl, hne, hoff, hwl⟩ := hq
+  have hn := windowlessB_sound hw hwl
+  simp only [Option.some.injEq, Prod.mk.injEq] at hl
+  obtain ⟨rfl, rfl⟩ := hl
+  have lt2 := slot_ne_lt hw (k := pc + 1) (by rw [ht]; simp)
+  have ho2 := hop _ lt2
+  rw [hs] at ho; rw [ht] at ho2
+  have rg : r1.toNat < 11 ∧ t.toNat < 11 ∧ base.toNat < 11 := by
+    simp only [IrOpView.operandOk, macroOperandOk, wregOk, rregOk, winSlotOk, Bool.and_eq_true, decide_eq_true_eq] at ho ho2
+    omega
+  obtain ⟨g1, g2, g3⟩ := rg
+  have w1 : decodeColdIrSlot p pc false = .ok (1, some t1) := by
+    unfold decodeColdIrSlot
+    rw [ite_eq_right (Nat.not_le.mpr lt), hs]
+    dsimp only
+    have e0 : Int16.ofInt off.toInt = off := Int16.ofInt_toInt _
+    have ec : ((Int16.ofInt (off.toInt - 8)).toInt == off.toInt - 8 && (Int16.ofInt off.toInt).toInt == off.toInt) = true := by
+      simp only [Bool.and_eq_true, beq_iff_eq]; exact ⟨hoff, by rw [e0]⟩
+    show (match p.getSlot (pc + 1) with
+      | .fastWinLoad _ .b8 _ base off _ => if ((Int16.ofInt (off.toInt - 8)).toInt == off.toInt - 8 && (Int16.ofInt off.toInt).toInt == off.toInt) then
+          (if false = true then _ else Except.ok (1, some (packColdWord (coldOpcLdx8 ||| coldFlagReg) r1 base (Int16.ofInt (off.toInt - 8)) 0, none))) else _
+      | _ => _) = _
+    rw [ht]
+    dsimp only
+    rw [ite_eq_left ec, ite_eq_right (by decide), ← e1]; rfl
+  have w2 : decodeColdIrSlot p (pc + 1) false = .ok (1, some t2) := by
+    unfold decodeColdIrSlot
+    rw [ite_eq_right (Nat.not_le.mpr lt2), ht]
+    dsimp only
+    have e0 : Int16.ofInt off.toInt = off := Int16.ofInt_toInt _
+    rw [e0, ite_eq_left (by simp), e2]; rfl
+  have mv : ∀ {d b : Reg} {o : Int16} {tok : Token}, d.toNat < 11 → b.toNat < 11 → encodeColdInsn p.version (.ldx .b8 d b o) = some tok →
+      ∀ (sys : SyscallHandler) (s : PackedIrState), s.coldMidBlock = false → Moved s.vm.pc 1 s (stepToken p sys tok s false) := fun hd hb he sys s hc => by
+    by_cases hz : s.vm.cu ≤ 0
+    · unfold stepToken; rw [ite_eq_left hz]; exact moved_halt
+    · rw [ldx_word sys hd hb he hc hz]
+      split
+      · exact moved_halt
+      · exact moved_cont hz rfl rfl
+  refine ⟨by simp, ⟨lt, w1, lt2, w2, trivial⟩, fun t ht => ?_, fun t ht => ?_, by rw [hs]; rfl, by rw [hs]; rfl, fun sys {s t'} hsm hpc hsz hca => ?_⟩
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl
+    · exact .insn (i := .ldx .b8 _ _ _) ⟨g1, g3⟩ e1
+    · exact .insn (i := .ldx .b8 _ _ _) ⟨g2, g3⟩ e2
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl
+    · exact mv g1 g3 e1
+    · exact mv g2 g3 e2
+  · subst hpc
+    obtain ⟨hv, hc1, hc2⟩ := hsm
+    show Matches p sys 2 t' (runToks p sys [t1, t2] s)
+    by_cases hz : t'.vm.cu ≤ 0
+    · rw [runToks]; unfold stepToken; rw [hv, ite_eq_left hz]
+      exact ⟨t'.vm, .now (stepPackedIr_cu_le_zero p sys t' hz), rfl, rfl, fun _ => rfl⟩
+    · have hstep := (packed_step p sys hc2 hz lt).trans ((congrArg (fun op => stepOpView p sys op t' false) hs).trans (pair_plain (hca.getWin hn ws) ht sys))
+      obtain ⟨cu1, cup⟩ := cu_step hz
+      rw [runToks, ldx_word sys g1 g3 e1 hc1 (by rw [hv]; exact hz), hv, hoff]
+      cases hl1 : t'.vm.mem.loadWithCfg p.cfg .b8 (t'.vm.getReg base + sextInt64 (off.toInt - 8)) with
+      | none =>
+        rw [hl1] at hstep
+        exact ⟨_, .now hstep, rfl, rfl, fun h => by cases h⟩
+      | some v1 =>
+        rw [hl1] at hstep
+        unfold pairOut at hstep
+        dsimp only at hstep ⊢
+        by_cases h2 : t'.vm.cu.toInt < 2
+        · rw [ite_eq_left h2] at hstep
+          have h0 : t'.vm.cu - 1 = 0 := Int64.toInt_inj.mp (by rw [cu1, Int64.toInt_zero]; omega)
+          rw [runToks]; unfold stepToken
+          rw [ite_eq_left (by show t'.vm.cu - 1 ≤ 0; rw [h0]; decide)]
+          exact ⟨_, .now hstep, rfl, h0.symm, fun h => by cases h⟩
+        · rw [ite_eq_right h2] at hstep
+          have hz1 : ¬ t'.vm.cu - 1 ≤ 0 := by rw [Int64.le_iff_toInt_le, cu1]; show ¬ _ ≤ (0 : Int); omega
+          have hb : (t'.vm.setReg r1 v1).getReg base = t'.vm.getReg base := vmState_getReg_setReg_ne _ _ _ _ (Ne.symm hne)
+          rw [runToks, ldx_word sys g2 g3 e2 rfl (by exact hz1)]
+          have hb' : VmState.getReg (PackedIrState.setReg { s with vm := { t'.vm with cu := t'.vm.cu - 1 }, coldMidBlock := false } r1 v1 (t'.vm.pc + 1)).vm base =
+            t'.vm.getReg base := hb
+          have hm' : (PackedIrState.setReg { s with vm := { t'.vm with cu := t'.vm.cu - 1 }, coldMidBlock := false } r1 v1 (t'.vm.pc + 1)).vm.mem = t'.vm.mem := rfl
+          rw [hb', hm']
+          cases hl2 : t'.vm.mem.loadWithCfg p.cfg .b8 (t'.vm.getReg base + sextInt64 off.toInt) with
+          | none =>
+            rw [hl2] at hstep; dsimp only at hstep
+            unfold stepMacroFaultAt at hstep
+            rw [ite_eq_right (by show ¬ t'.vm.cu.toInt < _; omega), ite_eq_right (by decide)] at hstep
+            exact ⟨_, .span _ _ hstep, rfl, (cu_two _).symm, fun h => by cases h⟩
+          | some v2 =>
+            rw [hl2] at hstep; dsimp only at hstep
+            refine ⟨_, .inr ⟨_, hstep, by decide⟩, ⟨?_, rfl, hc2⟩, rfl⟩
+            simp only [PackedIrState.setReg, PackedIrState.setReg2, VmState.setReg, cu_two]
+
+/-- The words of a macro. -/
+def macroToks (p : PackedIrProg) (pc : Nat) : Option (List Token) := (fixedToks p pc).or (pairToks p pc)
+
+/-- **The check is sound.** -/
+theorem macro_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots) {toks : List Token} (h : macroToks p pc = some toks) :
+    MacroAt p pc toks := by
+  rcases Option.or_eq_some_iff.mp h with h | ⟨-, h⟩
+  · exact fixed_sound hw hop lt h
+  · exact pair_sound hw hop lt h
+
 end Kinds
+
+#trjitt_verify_axioms macro_sound
 
 end Trjitt.Backend.X64ColdMacro

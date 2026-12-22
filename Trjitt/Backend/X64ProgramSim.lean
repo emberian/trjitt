@@ -1085,6 +1085,7 @@ theorem local_step (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
     (hok : SlotQ ir plan fast pc (ir.getSlot pc)) (hloc : Local (ir.getSlot pc))
     (hne : ir.getSlot pc ≠ .empty) (hlt : pc < ir.numSlots) (hb : ((drvInp plan).block i).blockMaxCu.toNat < 2 ^ 31)
     (hcost : cu + opCuMax (ir.getSlot pc) ≤ ((drvInp plan).block i).blockMaxCu.toNat) (hv : PackedIrStateValid st)
+    (hca : Cacheless ir st)
     (C : Cur arch a ir plan fast vmE (offAt ir plan s) (((drvInp plan).block i).blockMaxCu.toNat - cu) pc st m.1.1)
     (hK : Certified arch a ir plan vmE st m.1.1) :
     (∃ (c : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧
@@ -1124,7 +1125,7 @@ theorem local_step (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
       (bmax := ((drvInp plan).block i).blockMaxCu.toNat) (cuB := cu) (tk := s.toEmitTasks) (b := s.cb) (w0 := false) (w1 := false) hg
       X.cov.wf.noGaps rfl (by
         have : s.targets = drvTargets ir (drvInp plan) := w0.targets.trans P.targets
-        show s.targets.frameBias = _; rw [this]; rfl) (x64FrameBias_bound _ _) X.image.len hv C.cold hlt hfund hrel hI C.inv.frame
+        show s.targets.frameBias = _; rw [this]; rfl) (x64FrameBias_bound _ _) X.image.len hv hca C.cold hlt hfund hrel hI C.inv.frame
       (fun _ h => absurd h List.not_mem_nil) G.wf X.image.wf hext C.at_
     have hl := leaves_took (sys := sys) hg X.cov.wf.noGaps hv hcu hlt C.cold t1
     refine ⟨c, st', mt, k, t1, X64Arch.stepN_oracle_of_machine arch H m.2 t2, hg.meta.2.2, ⟨t3, t4, by rw [t5]; omega, t6, t7, ⟨HL, t8⟩,
@@ -1141,7 +1142,7 @@ theorem local_step (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
 
 /-- Nothing is claimed behind a slot that is no operation of a slice and no conditional branch. -/
 theorem SlotCert.last {pc : Nat} {op : IrOpView} (h : SlotCert ir plan fast pc op) (h1 : op.slotStride = 1)
-    (hn : ∀ gs xm, ¬ GuardedOp fast ir.cfg.stackFrameSize xm gs pc op) (hb : ¬ Branchy op) : certsAt ir plan (pc + 1) = [] := by
+    (hn : ∀ gs xm, ¬ GuardedOp ir fast ir.cfg.stackFrameSize xm gs pc op) (hb : ¬ Branchy op) : certsAt ir plan (pc + 1) = [] := by
   rcases h with h | ⟨h | h, -⟩
   · rw [h1] at h; exact h
   · exact absurd h (hn _ _)
@@ -1254,7 +1255,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
         (h1.tasks.trans (hot_tasks_exit ir plan hi')) hL)
     -- the slots that stay in the activation
     have stays : Local (ir.getSlot pc) → ir.getSlot pc ≠ .empty → Moves arch a ir plan fast H vm0 st m := fun hloc hne => by
-      have S := local_step X hi' w0 h1 hok hloc hne hlt hb hcle G.valid C hK
+      have S := local_step X hi' w0 h1 hok hloc hne hlt hb hcle G.valid G.cacheless C hK
       have G' : ∀ {c : Nat} {st' : PackedIrState}, Took ir sys c st st' → Guest ir plan fast sys vm0 vmE st' m.2 :=
         fun t => G.step hcu (hpc ▸ hlt) C.cold (hpc ▸ hloc) t
       rcases S with ⟨c, st', mt, k, t1, t2, t3, C', hK'⟩ | ⟨c, tgt, st', mt, k, t1, t2, t3, C'⟩ | hh

@@ -258,7 +258,7 @@ structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Op
   le     : guardStop ir plan i g1 sl ≤ sl.endPc.toNat
   lands  : Strides ir sl.startPc.toNat (guardStop ir plan i g1 sl)
   ops    : ∀ q, Strides ir sl.startPc.toNat q → q < guardStop ir plan i g1 sl →
-    GuardedOp fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (guardPair g0 g1) q (ir.getSlot q) ∨
+    GuardedOp ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (guardPair g0 g1) q (ir.getSlot q) ∨
     MirrorOp fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (innerCerts ir plan sl (guardPair g0 g1) q) q (ir.getSlot q)
   /-- Only the last operation may write a window's base register. -/
   bases  : ∀ g ∈ guardPair g0 g1, ∀ q, Strides ir sl.startPc.toNat q → q + (ir.getSlot q).slotStride < guardStop ir plan i g1 sl →
@@ -361,8 +361,8 @@ theorem WinItem.from (h : WinItem ir plan i fast s pc cu s' pc' cu')
 
 /-- Both kinds of slot of a guarded slice are ordinary to the guest. -/
 theorem slice_plain {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {cs : List Cert} {pc : Nat} {op : IrOpView}
-    (h : GuardedOp fast F xmm gs pc op ∨ MirrorOp fast F xmm cs pc op) : ∃ xm, GuardedOp fast F xm gs pc op :=
-  h.elim (fun h => ⟨_, h⟩) fun h => ⟨_, h.plain gs⟩
+    (h : GuardedOp ir fast F xmm gs pc op ∨ MirrorOp fast F xmm cs pc op) : ∃ xm, GuardedOp ir fast F xm gs pc op :=
+  h.elim (fun h => ⟨_, h⟩) fun h => ⟨_, h.plain (ir := ir) gs⟩
 
 /-- The last operation of a walk. -/
 theorem last_of {a b : Nat} (h : Strides ir a b) (hlt : a < b) : ∃ q, Strides ir a q ∧ q < b ∧ b = q + (ir.getSlot q).slotStride := by

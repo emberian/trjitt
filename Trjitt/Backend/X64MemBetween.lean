@@ -454,6 +454,30 @@ variable {arch : X64Arch} {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vmE 
   {sys : SyscallHandler} {H : HostCallContract ver arch.profile (oracleEnv a) sys} {st : PackedIrState}
   {ms : X64Arch.MachineState} {g : HostSide} {E : EmitState}
 
+/-- **From a trap stub to the C caller.** The host stands at the stub of a halt at `pc` with `code`, in the registers and the memory of
+    `st` and with `refund + 1` units outstanding. It returns with that code, pc and meter. -/
+theorem trap_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackRoom a cfg)
+    (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hE : TasksLe E (sExit ir (drvInp plan))) {id : UInt32} {refund pc : Nat}
+    {code : ExitCode} {vm' : VmState} (hT : TrapOf E id pc.toUInt32 refund code) (hrf : refund < 2 ^ 31) (hec : code ≠ .syscallAbort)
+    (hpc : pc < ir.numSlots) (v1 : vm'.regs = st.vm.regs) (v2 : vm'.pc = pc) (v3 : vm'.cu = st.vm.cu - 1)
+    (hb : X64Boundary ms.1 st (refund + 1))
+    (hat : X64At arch.profile.feat (oracleEnv a).code.base (compileX64 ir plan).code (finalAt ir plan id.toNat) ms.1) {HL : HostLayout}
+    (hI : MemInv ver cfg arch.profile.feat (oracleEnv a) HL (a.site vmE bias ret thunk) (entryTop a) st ms.1) :
+    ∃ (mt : X64Arch.MachineState) (k : Nat), StepN arch.machine k ms mt ∧ HaltRel a code vm' mt.1 := by
+  obtain ⟨s0, len, kind, rfl, hle⟩ := hT
+  obtain ⟨hi, idx, lo, aux, T⟩ := trapAt_of_alloc h s0 pc.toUInt32 refund code len kind (by omega) (hle.trans hE)
+  have hB := (between_of_memInv (n := refund + 1) hwf hI hb hat).2
+  obtain ⟨p, hp1, hp2, x⟩ := hB.exitSite hwf hroom himg
+  have h3 := (compiled_faultShared h).inside
+  have h0 := (compiled_epilogue h).inside
+  have hn : ir.numSlots < 2 ^ 32 := by have := fixedIds_lt h; unfold fixedIds at this; omega
+  obtain ⟨j, t, ht, hhalt⟩ := of_execReach arch (faultStub_haltRel (idx := idx) (aux := aux) (vm := vm') hwf hB.codeR
+    (exitSite_congr x v1 v3) (by omega) (by omega) hat.1 hrf T.sum hec
+    (by rw [v2]; exact (toUInt32_toNat_of_lt (by omega)).symm) T.stub (compiled_faultShared_items h) T.desc
+    (by rw [land_fixed h (by decide)]; exact h3) T.table (by rw [land_fixed h (by decide)]; exact h0)
+    (epilogueAt_compiled h)) ms.2
+  exact ⟨t, j, ht, hhalt⟩
+
 /-- **From a halting slot of a compiled program to the C caller.** Whatever the slot was, a memory access
     that faults after a host callback included, the guest halts and the host returns to its caller with
     the caller's registers and stack pointer restored, and the guest's exit code, pc and meter
@@ -466,18 +490,7 @@ theorem runHalt_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackR
       stepPackedIr ir sys st = .halt code vm' ∧ StepN (arch.oracleMachine H) k (ms, g) (mt, g) ∧
       HaltRel a code vm' mt.1 := by
   obtain ⟨code, vm', refund, id, m1, k, hg, hrun, ⟨hT, hrf, hec⟩, hpc, ⟨v1, v2, v3⟩, hb, hat, HL, hI⟩ := hh
-  obtain ⟨s0, len, kind, rfl, hle⟩ := hT
-  obtain ⟨hi, idx, lo, aux, T⟩ := trapAt_of_alloc h s0 st.vm.pc.toUInt32 refund code len kind (by omega) (hle.trans hE)
-  have hB := (between_of_memInv (n := refund + 1) hwf hI hb hat).2
-  obtain ⟨p, hp1, hp2, x⟩ := hB.exitSite hwf hroom himg
-  have h3 := (compiled_faultShared h).inside
-  have h0 := (compiled_epilogue h).inside
-  have hn : ir.numSlots < 2 ^ 32 := by have := fixedIds_lt h; unfold fixedIds at this; omega
-  obtain ⟨j, t, ht, hhalt⟩ := of_execReach arch (faultStub_haltRel (idx := idx) (aux := aux) (vm := vm') hwf hB.codeR
-    (exitSite_congr x v1 v3) (by omega) (by omega) hat.1 hrf T.sum hec
-    (by rw [v2]; exact (toUInt32_toNat_of_lt (by omega)).symm) T.stub (compiled_faultShared_items h) T.desc
-    (by rw [land_fixed h (by decide)]; exact h3) T.table (by rw [land_fixed h (by decide)]; exact h0)
-    (epilogueAt_compiled h)) m1.2
+  obtain ⟨t, j, ht, hhalt⟩ := trap_haltRel h hwf hroom himg hE hT hrf hec hpc v1 v2 v3 hb hat hI
   exact ⟨code, vm', t, k + j, hg, hrun.trans (X64Arch.stepN_oracle_of_machine arch H g ht), hhalt⟩
 
 /-- **A run of straight-line slots of a compiled program, from joint state to joint state.** Either the guest
@@ -525,6 +538,7 @@ end Halt
 #trjitt_verify_axioms exit_live
 #trjitt_verify_axioms debit_live
 #trjitt_verify_axioms callSyscall_live
+#trjitt_verify_axioms trap_haltRel
 #trjitt_verify_axioms runHalt_haltRel
 #trjitt_verify_axioms compiled_run
 

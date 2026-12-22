@@ -52,7 +52,7 @@ theorem lone_local {gd : WindowGuardPlan} {op : IrOpView} {out : CodeBuf → Cod
 
 /-- A lone load is an operation behind its own guard. -/
 theorem lone_load {gd : WindowGuardPlan} {op : IrOpView} {out : CodeBuf → CodeBuf} (h : LoneOp gd op out) (hw : gd.writable = false)
-    (hs : gd.winSlot = 0) {F pc : Nat} : GuardedOp fast F #[] [gd] pc op := by
+    (hs : gd.winSlot = 0) {F pc : Nat} : GuardedOp ir fast F #[] [gd] pc op := by
   cases h with
   | load w d base off hbase G =>
     have e : (0 : UInt8) = gd.winSlot := hs.symm

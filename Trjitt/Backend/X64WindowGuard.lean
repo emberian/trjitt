@@ -384,7 +384,7 @@ theorem ride_mirror (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
   rw [eimg] at t7
   have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
   have T : Took ir sys 1 st st' := .inl ⟨t1, rfl⟩
-  have hop := h.plain []
+  have hop := h.plain (ir := ir) []
   have hl := leaves_took (sys := sys) hop X.cov.wf.noGaps G.valid hcu hlt C.cold T
   have G' := G.step hcu hlt C.cold (guarded_local hop) T
   have L' : LiveIn arch a ir plan vmE (offAt ir plan (mirrorOut (drvXmm ir (drvInp plan)) st.vm.pc (ir.getSlot st.vm.pc) s)) st' _ mt.1 := ⟨t6, t7, HL, t8⟩

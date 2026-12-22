@@ -169,7 +169,7 @@ instance walk_mirrorOut {B : Nat} {s0 : EmitState} (s : EmitState) [Walk B s0 s]
   unfold mirrorOut; split <;> infer_instance
 
 /-- To the guest it is an ordinary frame access. -/
-theorem MirrorOp.plain (h : MirrorOp fast F xmm cs pc op) (gs : List WindowGuardPlan) : GuardedOp fast F #[] gs pc op := by
+theorem MirrorOp.plain {ir : PackedIrProg} (h : MirrorOp fast F xmm cs pc op) (gs : List WindowGuardPlan) : GuardedOp ir fast F #[] gs pc op := by
   cases h with
   | store d off hf hfit hx => exact .frameStoreReg .b8 _ off (by revert d; decide) hf hfit rfl
   | load d off hf hfit hx hc => exact .frameLoad .b8 d off hf hfit rfl

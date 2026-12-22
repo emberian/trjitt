@@ -64,6 +64,7 @@ def flowOp (xmm : X64Xmm.Plan) (pc : Nat) (op : IrOpView) (cs : List Cert) : Lis
     | some d => cs.filter (fun c => c.keptBy op && c.reg != d.reg) ++ [d]
     | none => cs.filter (·.keptBy op)
   | .endian .. | .lddw .. | .nop _ | .checkedWindow .. | .fastFrameLoad .. | .fastFrameStoreImm .. | .fastWinLoad .. | .fastWinStoreReg ..
+  | .macroOp .leaImm64 .. | .macroOp .zextShift64 .. | .macroOp .sextShift64 .. | .macroOp .ubfx64 .. | .macroOp .winLoadPair64 ..
   | .fastWinStoreImm .. | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fusedCmpBranch .. => cs.filter (·.keptBy op)
   | _ => []
 
@@ -122,7 +123,7 @@ def certsAt (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : List Cert := (cer
 /-- **At an ordinary slot**: nothing is claimed behind it, or it is one the certificates pass. -/
 def SlotCert (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (pc : Nat) (op : IrOpView) : Prop :=
   certsAt ir plan (pc + op.slotStride) = [] ∨
-    ((GuardedOp fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) [] pc op ∨ Branchy op) ∧
+    ((GuardedOp ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) [] pc op ∨ Branchy op) ∧
       Passes (drvXmm ir (drvInp plan)) pc op (certsAt ir plan pc) (certsAt ir plan (pc + op.slotStride)))
 
 /-- **At the door of a block**: every certificate is about a window register the block clears behind its label. -/

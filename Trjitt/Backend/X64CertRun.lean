@@ -49,7 +49,7 @@ structure InGuard (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : H
 inductive Body (ir : PackedIrProg) (plan : MachPlan) (bmax : Nat) (w0 w1 fast : Bool) (F : Nat) (xmm : X64Xmm.Plan)
     (gs : List WindowGuardPlan) (K : Nat → List Cert) (E : Nat) : EmitState → Nat → Nat → EmitState → Nat → Prop
   | nil (s : EmitState) (cu : Nat) : Body ir plan bmax w0 w1 fast F xmm gs K E s E cu s cu
-  | op {s e : EmitState} {pc cu cuE : Nat} (hE : pc < E) (h : GuardedOp fast F xmm gs pc (ir.getSlot pc)) (hlt : pc < ir.numSlots)
+  | op {s e : EmitState} {pc cu cuE : Nat} (hE : pc < E) (h : GuardedOp ir fast F xmm gs pc (ir.getSlot pc)) (hlt : pc < ir.numSlots)
       (hr : Body ir plan bmax w0 w1 fast F xmm gs K E (slotOut ir plan bmax w0 w1 pc cu s) (pc + (ir.getSlot pc).slotSpan)
         (cu + opCuMax (ir.getSlot pc)) e cuE) : Body ir plan bmax w0 w1 fast F xmm gs K E s pc cu e cuE
   | mirror {s e : EmitState} {pc cu cuE : Nat} (hE : pc < E) (h : MirrorOp fast F xmm (K pc) pc (ir.getSlot pc)) (hlt : pc < ir.numSlots)
@@ -75,7 +75,7 @@ theorem Body.cu_le {s e : EmitState} {pc cu cuE : Nat} (h : Body ir plan bmax w0
 
 /-- **The slice loop emits a body**, when every slot it meets is one of the two kinds. -/
 theorem body_of_go (hn : E ≤ ir.numSlots) : ∀ (fuel pc cu : Nat) (s : EmitState), E - pc < fuel → Strides ir pc E →
-    (∀ q, Strides ir pc q → q < E → GuardedOp fast F xmm gs q (ir.getSlot q) ∨ MirrorOp fast F xmm (K q) q (ir.getSlot q)) →
+    (∀ q, Strides ir pc q → q < E → GuardedOp ir fast F xmm gs q (ir.getSlot q) ∨ MirrorOp fast F xmm (K q) q (ir.getSlot q)) →
     Body ir plan bmax w0 w1 fast F xmm gs K E s pc cu (goE ir ⟨plan, E, bmax, w0, w1, false, xmm⟩ pc cu fuel s.toEmitTasks s.cb)
       (cu + blockCuSum ir pc E)
   | 0, _, _, _, h, _, _ => by omega
@@ -109,7 +109,7 @@ theorem body_of_go (hn : E ≤ ir.numSlots) : ∀ (fuel pc cu : Nat) (s : EmitSt
       rw [go_done ir _ _ _ _ _ _ (Nat.le_refl _), blockCuSum_of_ge ir (Nat.le_refl _)]
       exact .nil _ _
 
-theorem guarded_made {pc : Nat} {op : IrOpView} (h : GuardedOp fast F xmm gs pc op) : madeAt xmm pc op = none := by
+theorem guarded_made {pc : Nat} {op : IrOpView} (h : GuardedOp ir fast F xmm gs pc op) : madeAt xmm pc op = none := by
   cases h with
   | alu h _ => cases h <;> rfl
   | fusedOp h => cases h <;> rfl
@@ -135,7 +135,7 @@ theorem valid_took {sys : SyscallHandler} {st st' : PackedIrState} {c : Nat} (hv
 
 /-- What an operation of a slice leaves alone. -/
 theorem leaves_took {sys : SyscallHandler} {xm : X64Xmm.Plan} {st st' : PackedIrState} {c : Nat}
-    (hop : GuardedOp fast F xm gs st.vm.pc (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false) (hv : PackedIrStateValid st)
+    (hop : GuardedOp ir fast F xm gs st.vm.pc (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false) (hv : PackedIrStateValid st)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (h : Took ir sys c st st') :
     Leaves1 ir.cfg (ir.getSlot st.vm.pc) st st' :=
   ⟨guarded_spares (sys := sys) hop hg hv hcu hpc hcold (cont_of_took h), fun _ hk => frame_kept hcu hpc hcold h hk⟩
@@ -184,7 +184,7 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Placed 
       (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
     (∀ q, Strides ir pc q → q < E → ∀ g ∈ ks, (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
     (∀ q, Strides ir pc q → q < E → Passes xmm q (ir.getSlot q) (K q) (K (q + (ir.getSlot q).slotStride))) →
-    ∀ (st : PackedIrState) (ms : X64Arch.MachineState),
+    ∀ (st : PackedIrState) (ms : X64Arch.MachineState), X64ColdMacro.Cacheless ir st →
     InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs (K pc) (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs s.cb.bytes.size) (bmax - cu) pc st ms.1 → pc < E →
     ∃ (c m : Nat) (st1 st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st1 ∧ GPath ir sys m st1 st' ∧
@@ -192,9 +192,9 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Placed 
       StepN a.machine k ms mt ∧ InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 ks (K E) (finalizeX64CodeBuf cb offs tid).1
         (x64RemapOff cb offs e.cb.bytes.size) (bmax - cuE) E st' mt.1 := by
   induction h with
-  | nil => intro _ _ _ _ _ _ _ _ _ hlt; omega
+  | nil => intro _ _ _ _ _ _ _ _ _ _ hlt; omega
   | @op s e pc cu cuE hqE hop hlt hr ih =>
-    intro h0 h1 hsc hbase hkeep hpass st ms A _
+    intro h0 h1 hsc hbase hkeep hpass st ms hca A _
     have hle := hr.cu_le
     have ws : Walk B s (slotOut ir plan bmax w0 w1 pc cu s) := inferInstance
     have wr := (hr.walk B).trans h1
@@ -209,7 +209,7 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Placed 
     obtain ⟨c, st', mt, k, t1, t2, t3, t4, t5, t6, t7, t8, t9⟩ := guarded_host (sys := sys) (plan := plan) (bmax := bmax) (cuB := cu)
       (tk := s.toEmitTasks) (b := s.cb) hop X.gaps X.ver (by
         have : s.targets = T := h0.targets.trans P.targets
-        show s.targets.frameBias = _; rw [this]; exact X.bias) X.le hlen A.valid A.cold hlt hf hrel A.mem A.frame A.wins G.wf wf ext A.at_
+        show s.targets.frameBias = _; rw [this]; exact X.bias) X.le hlen A.valid hca A.cold hlt hf hrel A.mem A.frame A.wins G.wf wf ext A.at_
     obtain ⟨m1, m2, -⟩ := hop.meta
     have hcu0 : ¬ st.vm.cu ≤ 0 := by
       rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0
@@ -232,9 +232,9 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Placed 
     exact step_on (K := K) hr t1 t2 hcost B' (fun g hg hlt' => hbase _ (.refl _) (by rw [m1]; exact hlt') g hg)
       (fun g hg => ⟨hks g hg, hkeep _ (.refl _) hqE g hg⟩)
       (fun h => ih hE (h0.trans ws) h1 (fun q hq => hsc q (more hq)) (fun q hq => hbase q (more hq)) (fun q hq => hkeep q (more hq))
-        (fun q hq => hpass q (more hq)) st' mt h)
+        (fun q hq => hpass q (more hq)) st' mt (hca.took t1) h)
   | @mirror s e pc cu cuE hqE hop hlt hr ih =>
-    intro h0 h1 hsc hbase hkeep hpass st ms A _
+    intro h0 h1 hsc hbase hkeep hpass st ms hca A _
     have hle := hr.cu_le
     have ws : Walk B s (mirrorOut xmm pc (ir.getSlot pc) s) := inferInstance
     have wr := (hr.walk B).trans h1
@@ -249,7 +249,7 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Placed 
         have : s.targets = T := h0.targets.trans P.targets
         rw [this]; exact X.bias) X.le hlen A.cold hlt hf hrel A.mem A.frame A.certs G.wf wf ext A.at_
     obtain ⟨m1, m2, m3, -⟩ := hop.meta
-    have hop' := hop.plain gs
+    have hop' := hop.plain (ir := ir) gs
     have hcu0 : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
     have T1 : Took ir sys 1 st st' := .inl ⟨t1, rfl⟩
     have hl := leaves_took (sys := sys) hop' X.gaps A.valid hcu0 hlt A.cold T1
@@ -276,7 +276,7 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} (P : Placed 
     exact step_on (K := K) hr T1 t2 rfl B' (fun g hg hlt' => hbase _ (.refl _) (by rw [m1]; exact hlt') g hg)
       (fun g hg => ⟨hks g hg, hkeep _ (.refl _) hqE g hg⟩)
       (fun h => ih hE (h0.trans ws) h1 (fun q hq => hsc q (more hq)) (fun q hq => hbase q (more hq)) (fun q hq => hkeep q (more hq))
-        (fun q hq => hpass q (more hq)) st' mt h)
+        (fun q hq => hpass q (more hq)) st' mt (hca.took T1) h)
 
 end Body
 

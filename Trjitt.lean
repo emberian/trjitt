@@ -418,6 +418,7 @@ import Trjitt.Backend.X64AdequacyBundle
 import Trjitt.Backend.X64ContractGaps
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun
+import Trjitt.Backend.X64WindowCache
 import Trjitt.Backend.X64BlockCompiled
 import Trjitt.Backend.X64ColdMacro
 import Trjitt.Backend.X64ColdPath

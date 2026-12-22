@@ -1,6 +1,8 @@
 import Trjitt.Backend.X64OpSimRegMacro
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64OpSimWinGuard
+import Trjitt.Backend.X64OpSimWinMacro
+import Trjitt.Backend.X64WindowCache
 
 /-!
 # The operations behind a slice's window guards
@@ -16,6 +18,8 @@ namespace Trjitt.Backend.X64BlockRun
 
 open Trjitt.Backend.X64OpSimRegMacro
 open Trjitt.Backend.X64OpSimMacro (sliceOp_macro)
+open Trjitt.Backend.X64OpSimWinMacro (sim_winLoadPair)
+open Trjitt.Backend.X64ColdMacro (Windowless Cacheless pair_took)
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -33,36 +37,41 @@ open Trjitt.Backend.FrameGuest (stackBase frameFits)
 open Trjitt.Backend.Arm64SliceSim (cu_pos_of_funded cu_pred_toInt stepPackedIr_hot wrote)
 
 /-- An operation inside a guarded slice, given the slice's guards `gs`. -/
-inductive GuardedOp (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (gs : List WindowGuardPlan) (pc : Nat) : IrOpView → Prop
+inductive GuardedOp (ir : PackedIrProg) (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (gs : List WindowGuardPlan) (pc : Nat) : IrOpView → Prop
   | alu {op : IrOpView} (h : AluSlot op) (hs : ∀ src, aluSrc op = some src → src.toNat < 11) :
-      GuardedOp fast F xmm gs pc op
-  | nop (c : UInt8) : GuardedOp fast F xmm gs pc (.nop c)
-  | fusedOp {op : IrOpView} (h : MacroSlot op) : GuardedOp fast F xmm gs pc op
+      GuardedOp ir fast F xmm gs pc op
+  | nop (c : UInt8) : GuardedOp ir fast F xmm gs pc (.nop c)
+  | fusedOp {op : IrOpView} (h : MacroSlot op) : GuardedOp ir fast F xmm gs pc op
   | window (ws : UInt8) (wr : Bool) (base : Sbpf.Reg) (mo : Int32) (span : UInt32) (hws : ws = 0 ∨ ws = 1) :
-      GuardedOp fast F xmm gs pc (.checkedWindow ws wr base mo span)
+      GuardedOp ir fast F xmm gs pc (.checkedWindow ws wr base mo span)
   | frameLoad (w : MemWidth) (d : Fin 10) (off : Int16) (hf : fast = true) (hfit : frameFits F w off = true)
       (hx : FrameHome xmm pc (.fastFrameLoad w d.val.toUInt8 off)) :
-      GuardedOp fast F xmm gs pc (.fastFrameLoad w d.val.toUInt8 off)
+      GuardedOp ir fast F xmm gs pc (.fastFrameLoad w d.val.toUInt8 off)
   | frameStoreReg (w : MemWidth) (r : Sbpf.Reg) (off : Int16) (hr : r.toNat < 11) (hf : fast = true)
       (hfit : frameFits F w off = true) (hx : FrameHome xmm pc (.fastFrameStoreReg w r off)) :
-      GuardedOp fast F xmm gs pc (.fastFrameStoreReg w r off)
+      GuardedOp ir fast F xmm gs pc (.fastFrameStoreReg w r off)
   | frameStoreImm (w : MemWidth) (off : Int16) (imm : Int32) (hf : fast = true) (hfit : frameFits F w off = true) :
-      GuardedOp fast F xmm gs pc (.fastFrameStoreImm w off imm)
+      GuardedOp ir fast F xmm gs pc (.fastFrameStoreImm w off imm)
   | load (g : WindowGuardPlan) (hg : g ∈ gs) (w : MemWidth) (d : Fin 10) (off : Int16) (delta : UInt16)
       (ho : g.minOff.toInt + (delta.toNat : Int) = off.toInt) (hs : delta.toNat + w.bytes.toNat ≤ g.span.toNat) :
-      GuardedOp fast F xmm gs pc (.fastWinLoad g.winSlot w d.val.toUInt8 g.baseReg off delta)
+      GuardedOp ir fast F xmm gs pc (.fastWinLoad g.winSlot w d.val.toUInt8 g.baseReg off delta)
   | storeReg (g : WindowGuardPlan) (hg : g ∈ gs) (w : MemWidth) (r : Sbpf.Reg) (hr : r.toNat < 11) (off : Int16)
       (delta : UInt16) (ho : g.minOff.toInt + (delta.toNat : Int) = off.toInt)
       (hs : delta.toNat + w.bytes.toNat ≤ g.span.toNat) (hw : g.writable = true) :
-      GuardedOp fast F xmm gs pc (.fastWinStoreReg g.winSlot w g.baseReg r off delta)
+      GuardedOp ir fast F xmm gs pc (.fastWinStoreReg g.winSlot w g.baseReg r off delta)
   | storeImm (g : WindowGuardPlan) (hg : g ∈ gs) (w : MemWidth) (off : Int16) (delta : UInt16) (imm : Int32)
       (ho : g.minOff.toInt + (delta.toNat : Int) = off.toInt) (hs : delta.toNat + w.bytes.toNat ≤ g.span.toNat)
-      (hw : g.writable = true) : GuardedOp fast F xmm gs pc (.fastWinStoreImm g.winSlot w g.baseReg off delta imm)
+      (hw : g.writable = true) : GuardedOp ir fast F xmm gs pc (.fastWinStoreImm g.winSlot w g.baseReg off delta imm)
+  /-- Two loads of neighbouring words, in a program that caches no window: base and offset are in the slot behind. -/
+  | pair (hn : Windowless ir) (g : WindowGuardPlan) (hg : g ∈ gs) (d1 d2 : Fin 10) (r3 ws t : UInt8) (a0 a1 : UInt32) (off : Int16)
+      (delta : UInt16) (hin : ir.getSlot (pc + 1) = .fastWinLoad ws .b8 t g.baseReg off delta)
+      (ho : g.minOff.toInt + (a0.toNat : Int) + 8 = off.toInt) (hs : a0.toNat + 16 ≤ g.span.toNat) (hd : a0.toNat < 2 ^ 16) :
+      GuardedOp ir fast F xmm gs pc (.macroOp .winLoadPair64 2 2 2 g.winSlot d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1)
 
 section Ops
-variable {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {pc : Nat} {op : IrOpView}
+variable {ir : PackedIrProg} {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {pc : Nat} {op : IrOpView}
 
-theorem GuardedOp.meta (h : GuardedOp fast F xmm gs pc op) : op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu ∧ Falls op := by
+theorem GuardedOp.meta (h : GuardedOp ir fast F xmm gs pc op) : op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu ∧ Falls op := by
   cases h with
   | alu h _ => cases h <;> exact ⟨rfl, Nat.le_of_ble_eq_true rfl, trivial⟩
   | fusedOp h => exact ⟨by cases h <;> rfl, macro_cost h, by cases h <;> trivial⟩
@@ -74,11 +83,12 @@ theorem GuardedOp.meta (h : GuardedOp fast F xmm gs pc op) : op.slotStride = op.
     · rename_i h
       have : c.toNat ≠ 0 := fun e => h (beq_iff_eq.mpr (UInt8.toNat_inj.mp e))
       omega
+  | pair => exact ⟨rfl, Nat.le_of_ble_eq_true rfl, trivial⟩
   | _ => exact ⟨rfl, Nat.le_refl 1, trivial⟩
 
 /-- Such an operation is emitted by `emitX64Op`, whichever arm of the slice loop it takes. -/
-theorem sliceOp_guarded {ir : PackedIrProg} {env : SliceEnv} {pc cu : Nat} (s : EmitState) (hlt : pc < env.endPc)
-    (hslow : env.forceSlowWin = false) (h : GuardedOp fast F env.xmm gs pc (ir.getSlot pc)) :
+theorem sliceOp_guarded {env : SliceEnv} {pc cu : Nat} (s : EmitState) (hlt : pc < env.endPc)
+    (hslow : env.forceSlowWin = false) (h : GuardedOp ir fast F env.xmm gs pc (ir.getSlot pc)) :
     sliceOp ir env pc cu s.toEmitTasks s.cb =
       emitX64Op ir env.plan s pc (ir.getSlot pc) env.blockMaxCu cu env.win0Spilled env.win1Spilled false none := by
   generalize hop : ir.getSlot pc = op at h
@@ -94,6 +104,10 @@ theorem sliceOp_guarded {ir : PackedIrProg} {env : SliceEnv} {pc cu : Nat} (s : 
     clear block
     rcases s with ⟨tk, b⟩
     cases h <;> rw [sliceOp_macro hlt hop, hslow]
+  | pair =>
+    clear block
+    rcases s with ⟨tk, b⟩
+    rw [sliceOp_macro hlt hop, hslow]
   | _ =>
     clear block
     rcases s with ⟨tk, b⟩
@@ -112,6 +126,13 @@ theorem regBit_ne {d r : Sbpf.Reg} (hd : d.toNat < 11) (h : IrOpView.regBit d &&
   rw [e] at h
   exact key _ h
 
+theorem or_and_zero {a b c : UInt16} (h : (a ||| b) &&& c = 0) : a &&& c = 0 ∧ b &&& c = 0 := by
+  have h' : (a.toBitVec ||| b.toBitVec) &&& c.toBitVec = 0#16 := congrArg UInt16.toBitVec h
+  constructor <;> apply UInt16.toBitVec_inj.mp <;> apply BitVec.eq_of_getLsbD_eq <;> intro i hi <;>
+    have k := congrArg (fun x => x.getLsbD i) h' <;>
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, UInt16.toBitVec_and] at k ⊢ <;>
+    revert k <;> cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> simp
+
 /-- What an operation of a guarded slice leaves alone: the regions, and every register it does not write. -/
 def Spares (op : IrOpView) (st st' : PackedIrState) : Prop :=
   ExtMemLayoutEq st.vm.mem st'.vm.mem ∧
@@ -126,8 +147,8 @@ theorem spares_wrote {st : PackedIrState} {d : Fin 10} {v : UInt64} {next : Nat}
   exact vmState_getReg_setReg_ne { st.vm with cu := cu } _ _ v (Ne.symm (regBit_ne hd hr))
 
 /-- **The guest's side of an operation.** -/
-theorem guarded_spares {ir : PackedIrProg} {sys : SyscallHandler} {st st' : PackedIrState}
-    (hop : GuardedOp fast F xmm gs st.vm.pc (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false)
+theorem guarded_spares {sys : SyscallHandler} {st st' : PackedIrState}
+    (hop : GuardedOp ir fast F xmm gs st.vm.pc (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false)
     (hv : PackedIrStateValid st) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (h : stepPackedIr ir sys st = .cont st' ∨ ∃ d sh, stepPackedIr ir sys st = .contSpan d st' sh) :
     Spares (ir.getSlot st.vm.pc) st st' := by
@@ -156,6 +177,13 @@ theorem guarded_spares {ir : PackedIrProg} {sys : SyscallHandler} {st st' : Pack
     obtain ⟨-, d, v, h1, rfl⟩ := macro_took hm hc
     have := spares_wrote (st := st) (d := d) (v := v) (next := st.vm.pc + op.slotSpan) (c := st.coldMidBlock) (cu := st.vm.cu - Int64.ofInt (opCuMax op : Int)) h1
     exact this
+  | pair hn g hg' d1 d2 r3 ws t a0 a1 off delta hin =>
+    obtain ⟨v1, v2, rfl, -⟩ := pair_took h
+    refine ⟨extMemLayoutEq_refl _, fun r hr => ?_⟩
+    have hd := (by decide : ∀ d : Fin 10, (d.val.toUInt8 : Sbpf.Reg).toNat < 11)
+    have h1 : IrOpView.regBit d1.val.toUInt8 &&& IrOpView.regBit r = 0 ∧ IrOpView.regBit d2.val.toUInt8 &&& IrOpView.regBit r = 0 := or_and_zero hr
+    show (((st.vm.setReg _ v1).setReg _ v2)).getReg r = _
+    rw [vmState_getReg_setReg_ne _ _ _ _ (Ne.symm (regBit_ne (hd d2) h1.2)), vmState_getReg_setReg_ne _ _ _ _ (Ne.symm (regBit_ne (hd d1) h1.1))]
   | nop c =>
     simp only [stepOpView, stepMacroFixed, stepMacroCond] at h
     rcases h with h | ⟨_, _, h⟩ <;> (repeat' split at h) <;>
@@ -198,8 +226,8 @@ theorem guarded_spares {ir : PackedIrProg} {sys : SyscallHandler} {st st' : Pack
         | cases h
 
 /-- Such an operation goes on to the slot behind it and charges its own cost. -/
-theorem guarded_next {ir : PackedIrProg} {sys : SyscallHandler} {st st' : PackedIrState} {c : Nat}
-    (hop : GuardedOp fast F xmm gs st.vm.pc (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false)
+theorem guarded_next {sys : SyscallHandler} {st st' : PackedIrState} {c : Nat}
+    (hop : GuardedOp ir fast F xmm gs st.vm.pc (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (h : Took ir sys c st st') :
     st'.vm.pc = st.vm.pc + (ir.getSlot st.vm.pc).slotSpan ∧ c = opCuMax (ir.getSlot st.vm.pc) ∧
       st'.vm.cu = st.vm.cu - Int64.ofInt (c : Int) ∧ st'.coldMidBlock = false := by
@@ -217,6 +245,14 @@ theorem guarded_next {ir : PackedIrProg} {sys : SyscallHandler} {st st' : Packed
     rw [eq] at h
     obtain ⟨rfl, d, v, -, rfl⟩ := macro_took hm h
     exact ⟨rfl, rfl, rfl, hcold⟩
+  | pair hn g hg' d1 d2 r3 ws t a0 a1 off delta hin =>
+    obtain ⟨v1, v2, e, sh, e2⟩ := pair_took (h.imp (fun h => h.1) fun ⟨sh, h, _⟩ => ⟨_, sh, h⟩)
+    obtain rfl : c = 2 := by
+      rcases h with ⟨h, -⟩ | ⟨_, h, hlt⟩ <;> rw [e2] at h
+      · cases h
+      · injection h with e1; omega
+    subst e
+    exact ⟨rfl, rfl, rfl, rfl⟩
   | nop k =>
     have hc : opCuMax (.nop k) = Nat.max 1 k.toNat := by
       show (if k == 0 then 1 else k.toNat) = _
@@ -302,17 +338,17 @@ variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler} {c
   {ir : PackedIrProg} {plan : MachPlan} {bmax cuB n : Nat} {w0 w1 : Bool} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan}
   {HL : HostLayout}
 
-theorem guarded_r10 {pc : Nat} {op : IrOpView} (h : GuardedOp fast F xmm gs pc op) : movesR10 op = false := by
+theorem guarded_r10 {pc : Nat} {op : IrOpView} (h : GuardedOp ir fast F xmm gs pc op) : movesR10 op = false := by
   cases h with
   | alu h hs => exact (RunOp.alu (fast := fast) (F := F) h hs).r10
   | fusedOp h => cases h <;> rfl
   | _ => rfl
 
 /-- **One operation on the host.** It needs no host call and cannot fail: the windows were checked. -/
-theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp fast F xmm gs st.vm.pc (ir.getSlot st.vm.pc))
+theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F xmm gs st.vm.pc (ir.getSlot st.vm.pc))
     (hg : ir.cfg.enableStackFrameGaps = false) (hver : ir.version = ver) (hbias : tk.targets.frameBias = L.bias)
     (hb : L.bias ≤ 3968) (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)
-    (hv : PackedIrStateValid st) (hcold : st.coldMidBlock = false) (hpc : st.vm.pc < ir.numSlots)
+    (hv : PackedIrStateValid st) (hca : Cacheless ir st) (hcold : st.coldMidBlock = false) (hpc : st.vm.pc < ir.numSlots)
     (hfund : ((n + opCuMax (ir.getSlot st.vm.pc) : Nat) : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + opCuMax (ir.getSlot st.vm.pc)))
     (hM : MemInv ver ir.cfg a.profile.feat env HL L top st ms.1) (hF : fast = true → FramePos F st)
@@ -364,6 +400,19 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp fast F xmm 
     · rw [g3]; exact int64_sub_nat_toInt_exact _ _ (by omega)
     · rw [g10, h]; unfold xmmLo; rw [g9.vec]
     · rw [g11, h]; unfold xmmLo; rw [g9.vec]
+  | pair hn g hg' d1 d2 r3 ws t a0 a1 off delta hin ho hs hd =>
+    have hc : opCuMax (.macroOp .winLoadPair64 2 2 2 g.winSlot d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) = 2 := rfl
+    rw [hc] at hfund hrel ⊢
+    obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9⟩ := sim_winLoadPair (sys := sys) (plan := plan) (tk := tk) (bmax := bmax) (cuB := cuB) (w0 := w0) (w1 := w1)
+      (redirect := none) (a := a) (wf := ⟨g.baseReg, g.minOff, g.span, g.writable⟩) (wr := g.writable) hopv hin hg hv
+      ⟨fun lw e => (by rw [hca.getWin hn] at e; cases e), (hW g hg').ptr⟩ ho hs hd hM hcu hpc hcold (by omega) hrel hw wf ext hat
+    have k0 : ∀ d : Fin 10, rdx ≠ hostReg d ∧ rcx ≠ hostReg d := by decide
+    have k1 : rdx ∉ [hostReg d1, hostReg d2] ∧ rcx ∉ [hostReg d1, hostReg d2] := by
+      simp only [List.mem_cons, List.not_mem_nil, or_false, not_or]
+      exact ⟨⟨(k0 d1).1, (k0 d2).1⟩, (k0 d1).2, (k0 d2).2⟩
+    obtain ⟨m1, m2⟩ := mem k1.1 k1.2 _ _ g9
+    refine ⟨_, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, m1, m2⟩
+    rw [g3]; exact int64_sub_nat_toInt_exact _ _ (by omega)
   | nop c =>
     have hc : opCuMax (.nop c) = Nat.max 1 c.toNat := by
       show (if c == 0 then 1 else c.toNat) = _

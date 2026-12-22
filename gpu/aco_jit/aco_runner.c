@@ -147,6 +147,11 @@ typedef struct {
   uint32_t    n_segs;
   host_seg_t *segs;
 
+  /* Quote mode: where a quote's 64-bit output sits after the call: 1 + segment index (0: the
+     pattern has none) and the byte offset inside that segment. */
+  uint32_t    quote_out_seg1;
+  uint32_t    quote_out_off;
+
   uint32_t    exp_status;
   uint64_t    exp_r0;
   int64_t     exp_cu_left;
@@ -492,6 +497,7 @@ static void host_vm_execute(const aco_program_image_t *prog,
       uint8_t *ptr = host_translate(prog, stack, pat->stack_bytes, heap, pat->heap_bytes,
                                     wsegs, pat->n_segs, addr, sz, !is_load);
       if (!ptr) { code = ACO_STATUS_ACCESS_VIOL; break; }
+      if (opt_prof) opt_prof->addr_phase_mask[cur_pc] |= (uint8_t)(1u << (addr & 3u));
       if (is_load) {
         uint64_t v = 0;
         memcpy(&v, ptr, sz);
@@ -1142,10 +1148,106 @@ static VkPipeline vk_create_wave32_pipeline(const uint32_t *spv, size_t spv_byte
   return pipe;
 }
 
+/* Driver-reported static cost of one pipeline (RADV_DEBUG=shaderstats); `have` is 0 when the
+   driver printed nothing (variable unset, or another vendor's driver). */
+typedef struct {
+  int      have;
+  uint32_t code_bytes;
+  uint32_t vgprs;
+  uint32_t presched_vgprs;
+  uint32_t spilled_vgprs;
+  uint32_t scratch_bytes;
+  uint32_t subgroups_per_simd;
+  uint32_t instructions;
+} pipe_stats_t;
+
+static uint32_t pipe_stat_field(const char *txt, const char *key) {
+  size_t kl = strlen(key);
+  for (const char *p = txt; p && *p; ) {
+    if (strncmp(p, key, kl) == 0 && p[kl] == ':') return (uint32_t)strtoul(p + kl + 1, NULL, 10);
+    p = strchr(p, '\n');
+    if (p) p++;
+  }
+  return 0;
+}
+
+/* vk_create_wave32_pipeline plus whatever the driver wrote to stderr while compiling it. The
+   text is parsed and then written back to stderr unchanged, so logs keep the full block. */
+static VkPipeline vk_create_wave32_pipeline_stats(const uint32_t *spv, size_t spv_bytes,
+                                                  double *out_aco_ms, pipe_stats_t *out_ps) {
+  memset(out_ps, 0, sizeof(*out_ps));
+  fflush(stderr);
+  FILE *cap = tmpfile();
+  int saved = dup(2);
+  CHECK(cap && saved >= 0 && dup2(fileno(cap), 2) >= 0);
+  VkPipeline pipe = vk_create_wave32_pipeline(spv, spv_bytes, out_aco_ms);
+  fflush(stderr);
+  CHECK(dup2(saved, 2) >= 0);
+  close(saved);
+  CHECK(fseek(cap, 0, SEEK_END) == 0);
+  long len = ftell(cap);
+  CHECK(len >= 0);
+  rewind(cap);
+  char *txt = (char *)calloc((size_t)len + 1u, 1);
+  CHECK(txt && fread(txt, 1, (size_t)len, cap) == (size_t)len);
+  fclose(cap);
+  if (len > 0) fputs(txt, stderr);
+  if (strstr(txt, "SHADER STATS")) {
+    out_ps->have               = 1;
+    out_ps->code_bytes         = pipe_stat_field(txt, "Code size");
+    out_ps->vgprs              = pipe_stat_field(txt, "VGPRs");
+    out_ps->presched_vgprs     = pipe_stat_field(txt, "Pre-Sched VGPRs");
+    out_ps->spilled_vgprs      = pipe_stat_field(txt, "Spilled VGPRs");
+    out_ps->scratch_bytes      = pipe_stat_field(txt, "Scratch size");
+    out_ps->subgroups_per_simd = pipe_stat_field(txt, "Subgroups per SIMD");
+    out_ps->instructions       = pipe_stat_field(txt, "Instructions");
+  }
+  free(txt);
+  return pipe;
+}
+
+static void print_pipe_stats(const pipe_stats_t *ps, uint32_t hot_insns) {
+  if (!ps->have) { printf("\n"); return; }
+  printf(" | code=%6u B", ps->code_bytes);
+  if (hot_insns) printf(" (%5.1f B/hot-insn)", (double)ps->code_bytes / (double)hot_insns);
+  printf(" | vgprs=%3u (pre-sched %3u) spilled=%u scratch=%u | waves/simd=%2u\n",
+         ps->vgprs, ps->presched_vgprs, ps->spilled_vgprs, ps->scratch_bytes, ps->subgroups_per_simd);
+}
+
+/* The crypto service pipeline: one per device, shared by every contract */
+static VkPipeline compile_crypto_service_pipeline(const char *inc_dir) {
+  char *glsl = NULL;
+  size_t glsl_len = 0;
+  double t0 = now_ms();
+  CHECK(aco_jit_emit_crypto_service_glsl(1, &glsl, &glsl_len) == ACO_JIT_SUCCESS);
+  double emit_ms = now_ms() - t0;
+  uint32_t *spv = NULL;
+  size_t spv_bytes = 0;
+  double spv_ms = 0;
+  CHECK(aco_jit_compile_spirv(glsl, glsl_len, inc_dir, "glslangValidator",
+                              &spv, &spv_bytes, &spv_ms) == ACO_JIT_SUCCESS);
+  if (g_dump_spv_dir) {
+    char spath[512];
+    snprintf(spath, sizeof(spath), "%s/%02u_crypto_service.spv", g_dump_spv_dir, g_dump_spv_seq++);
+    FILE *sf = fopen(spath, "wb");
+    if (sf) { CHECK(fwrite(spv, 1, spv_bytes, sf) == spv_bytes); fclose(sf); }
+  }
+  double aco_ms = 0;
+  pipe_stats_t ps;
+  VkPipeline pipe = vk_create_wave32_pipeline_stats(spv, spv_bytes, &aco_ms, &ps);
+  printf("[COMPILE] %-24s | mode=Lane-Serial  | emit=%.2f ms | spv=%.2f ms | aco=%.2f ms | total=%.2f ms",
+         "crypto_service", emit_ms, spv_ms, aco_ms, emit_ms + spv_ms + aco_ms);
+  print_pipe_stats(&ps, 0);
+  free(spv);
+  free(glsl);
+  return pipe;
+}
+
 static VkPipeline compile_aco_pipeline(const aco_program_image_t *img,
                                        const aco_profile_t       *prof,
                                        aco_emit_mode_t            mode,
                                        uint32_t                   max_hot_insns,
+                                       int                        inline_cold,
                                        int                        enable_cow,
                                        int                        force_pda,
                                        const char                *inc_dir,
@@ -1159,7 +1261,7 @@ static VkPipeline compile_aco_pipeline(const aco_program_image_t *img,
       .mode               = mode,
       .max_static_insns   = max_hot_insns,
       .max_sb_insns       = 48,
-      .inline_cold_interp = 1,
+      .inline_cold_interp = (mode == ACO_EMIT_TIER0_INTERP) ? 1 : inline_cold,
       .force_pda_support  = force_pda,
       .enable_cow_slabs   = enable_cow,
       .prog_table_index   = 0,
@@ -1189,16 +1291,28 @@ static VkPipeline compile_aco_pipeline(const aco_program_image_t *img,
       CHECK(fwrite(spv, 1, spv_bytes, sf) == spv_bytes);
       fclose(sf);
     }
+    /* The GLSL the module was built from, next to it */
+    size_t pl = strlen(spath);
+    memcpy(spath + pl - 3, "comp", 5);
+    sf = fopen(spath, "wb");
+    if (sf) {
+      CHECK(fwrite(glsl, 1, glsl_len, sf) == glsl_len);
+      fclose(sf);
+    }
   }
   double aco_ms = 0;
-  VkPipeline pipe = vk_create_wave32_pipeline(spv, spv_bytes, &aco_ms);
+  pipe_stats_t ps;
+  VkPipeline pipe = vk_create_wave32_pipeline_stats(spv, spv_bytes, &aco_ms, &ps);
   if (label) {
     printf("[COMPILE] %-24s | mode=%s | slots=%6u | hot_fns=%3u | hot_sbs=%3u | hot_insns=%4u | "
-           "fast_stk=%3u | emit=%.2f ms | spv=%.2f ms | aco=%.2f ms | total=%.2f ms\n",
-           label, mode == ACO_EMIT_TIER0_INTERP ? "Tier0-Interp" : "Tier1-ACO   ",
+           "stk=%3u+%2u ro=%2u coal=%3u | emit=%.2f ms | spv=%.2f ms | aco=%.2f ms | total=%.2f ms",
+           label,
+           mode == ACO_EMIT_TIER0_INTERP ? "Tier0-Interp" : (inline_cold ? "Tier1-Hybrid" : "Tier1-Slim  "),
            st.total_slots, st.hot_functions, st.hot_superblocks, st.hot_insns,
-           st.fast_stack_ops, st.transpile_ms, spv_ms, aco_ms,
+           st.fast_stack_ops, st.alias_stack_ops, st.folded_rodata_loads, st.coalesced_mem_ops,
+           st.transpile_ms, spv_ms, aco_ms,
            st.transpile_ms + spv_ms + aco_ms);
+    print_pipe_stats(&ps, st.hot_insns);
   }
   if (out_st) *out_st = st;
   if (out_spv_ms) *out_spv_ms = spv_ms;
@@ -1214,6 +1328,31 @@ static VkPipeline compile_aco_pipeline(const aco_program_image_t *img,
 
 static uint32_t lane_idx_host(uint32_t lid, uint32_t stride, uint32_t w) {
   return (lid & ~31u) * stride + w * 32u + (lid & 31u);
+}
+
+/* Segment backing is phase-aligned (see aco_runtime.glsl): backing word 0 holds the absolute
+   input-region bytes [v_off & ~3, (v_off & ~3) + 4), so a segment that starts at an odd offset
+   begins part-way into its first word. These three helpers are the host's view of that layout. */
+static uint32_t seg_backing_words(uint32_t v_off, uint32_t len) {
+  return ((v_off & 3u) + len + 3u) >> 2;
+}
+/* Backing word `w` of a segment holding `bytes[0..len)`; bytes outside the segment read as 0 */
+static uint32_t seg_backing_word(uint32_t v_off, const uint8_t *bytes, uint32_t len, uint32_t w) {
+  uint32_t ph = v_off & 3u, v = 0;
+  for (uint32_t k = 0; k < 4u; k++) {
+    uint32_t pos = w * 4u + k;
+    if (pos >= ph && pos - ph < len) v |= (uint32_t)bytes[pos - ph] << (k * 8u);
+  }
+  return v;
+}
+/* Which bits of backing word `w` belong to the segment */
+static uint32_t seg_backing_mask(uint32_t v_off, uint32_t len, uint32_t w) {
+  uint32_t ph = v_off & 3u, m = 0;
+  for (uint32_t k = 0; k < 4u; k++) {
+    uint32_t pos = w * 4u + k;
+    if (pos >= ph && pos - ph < len) m |= 0xffu << (k * 8u);
+  }
+  return m;
 }
 
 /* Pack 1..K programs + sysvars into ProgArena buffer */
@@ -1278,7 +1417,16 @@ typedef struct {
   uint32_t  max_segs;
   uint32_t  max_priv_words;
   int       uses_cow;
+  uint32_t *priv_img;           /* [n_pats * max_priv_words] each pattern's initial ZONE_PRIV words */
 } packed_shared_t;
+
+static void free_packed_shared(packed_shared_t *sh) {
+  free(sh->pat_vec_offs);
+  free(sh->seg_priv_word_offs);
+  free(sh->priv_img);
+  vk_free_buf(&sh->buf);
+  memset(sh, 0, sizeof(*sh));
+}
 
 static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n_pats) {
   packed_shared_t out;
@@ -1302,11 +1450,16 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
       uint32_t end = pats[p].segs[s].v_off + pats[p].segs[s].len;
       if (end > max_end) max_end = end;
       if (!pats[p].segs[s].is_lane_priv) {
-        cap_words += ((pats[p].segs[s].len + 15u) / 4u) + 4u;
+        cap_words += ((pats[p].segs[s].len + 3u + 15u) / 4u) + 4u;
       }
     }
     uint32_t chunks = (max_end + 63u) >> 6;
-    cap_words += 8u + pats[p].n_segs * 4u + 512u * 4u + ((chunks + 15u) / 4u) + 8u;
+    cap_words += 12u + pats[p].n_segs * 4u + 1024u * 4u + ((chunks + 15u) / 4u) + 8u;
+    /* + the quote template: the pattern's ZONE_PRIV image */
+    for (uint32_t s = 0; s < pats[p].n_segs; s++) {
+      if (pats[p].segs[s].is_lane_priv) cap_words += seg_backing_words(pats[p].segs[s].v_off, pats[p].segs[s].len);
+    }
+    cap_words += 8u;
   }
 
   uint32_t *words = (uint32_t *)calloc(cap_words, sizeof(uint32_t));
@@ -1317,14 +1470,15 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
     const host_pattern_t *pat = &pats[p];
     uint32_t pat_vec = cur_vec;
     out.pat_vec_offs[p] = pat_vec;
-    cur_vec += 2u;
+    cur_vec += 3u; /* header: ph0, ph1, quote template (image word offset, words, output byte offset, 0) */
 
     uint32_t seg_vec = cur_vec;
     cur_vec += pat->n_segs;
 
-    /* 512-entry 2 KiB-page Direct Scalar Translation LUT (1 MiB) right at seg_vec + pat->n_segs! */
+    /* 2 KiB-page translation table over the first 1 MiB of the input region, two descriptors per
+       page, right at seg_vec + pat->n_segs (the shaders address it as lutVecOff + 2 * page) */
     uint32_t lut_vec = cur_vec;
-    cur_vec += 512u;
+    cur_vec += 1024u;
 
     uint32_t max_end = 0;
     for (uint32_t s = 0; s < pat->n_segs; s++) {
@@ -1362,15 +1516,17 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
       if (sg->is_lane_priv) {
         flags |= ACO_SEG_FLAG_LANE_PRIV | (priv_cursor & ACO_SEG_PRIV_WORD_MASK);
         out.seg_priv_word_offs[p * out.max_segs + s] = priv_cursor;
-        priv_cursor += (sg->len + 3u) >> 2;
+        priv_cursor += seg_backing_words(sg->v_off, sg->len);
       } else {
         if (sg->is_cow_slab) {
+          /* COW lines are 64-byte runs of the segment copied word for word: the slab must start on a word */
+          CHECK((sg->v_off & 3u) == 0u);
           flags |= ACO_SEG_FLAG_COW_SLAB;
           out.uses_cow = 1;
         }
         sh_word = cur_vec * 4u;
-        if (sg->len) memcpy(words + sh_word, sg->init_bytes, sg->len);
-        cur_vec += (sg->len + 15u) / 16u + 1u;
+        if (sg->len) memcpy((uint8_t *)(words + sh_word) + (sg->v_off & 3u), sg->init_bytes, sg->len);
+        cur_vec += ((sg->v_off & 3u) + sg->len + 15u) / 16u + 1u;
       }
       uint32_t *sd = words + (seg_vec + s) * 4u;
       sd[0] = sg->v_off;
@@ -1380,32 +1536,29 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
     }
     if (priv_cursor > out.max_priv_words) out.max_priv_words = priv_cursor;
 
-    /* Populate 512-entry 2 KiB-page LUT (1 MiB): unique SEG_LANE_PRIV & clean COW/Shared pages resolve in 1 SMEM hit! */
+    /* Each page gets the first two non-empty segments that overlap it, in address order: the
+       loader places an account's writable header and its data side by side, so two per page is
+       the common case. A third segment in one page is reached through the exact resolver only. */
     for (uint32_t pg = 0; pg < 512u; pg++) {
       uint32_t pg_lo = pg << 11, pg_hi = pg_lo + 2048u;
-      int hit_seg = -1, hit_cnt = 0;
-      for (uint32_t s = 0; s < pat->n_segs; s++) {
-        uint32_t s_lo = pat->segs[s].v_off, s_hi = s_lo + pat->segs[s].len;
-        if (s_hi > pg_lo && s_lo < pg_hi) {
-          hit_seg = (int)s;
-          hit_cnt++;
+      uint32_t filled = 0;
+      for (uint32_t s = 0; s < pat->n_segs && filled < 2u; s++) {
+        const host_seg_t *sg = &pat->segs[s];
+        uint32_t s_lo = sg->v_off, s_hi = s_lo + sg->len;
+        if (sg->len == 0u || s_hi <= pg_lo || s_lo >= pg_hi) continue;
+        uint32_t *le = words + (lut_vec + 2u * pg + filled) * 4u;
+        le[0] = sg->v_off;
+        le[1] = sg->len;
+        if (sg->is_lane_priv) {
+          le[2] = out.seg_priv_word_offs[p * out.max_segs + s];
+          le[3] = sg->writable ? 1u : 0u;
+        } else {
+          uint32_t sh_w = words[(seg_vec + s) * 4u + 2u];
+          CHECK(s + 1u < 128u && sh_w < 0x80000000u);
+          le[2] = 0x80000000u | sh_w;
+          le[3] = sg->is_cow_slab ? (0x80000000u | ((s + 1u) << 24)) : 0u;
         }
-      }
-      uint32_t *le = words + (lut_vec + pg) * 4u;
-      if (hit_cnt == 1 && pat->segs[hit_seg].is_lane_priv) {
-        le[0] = pat->segs[hit_seg].v_off;
-        le[1] = pat->segs[hit_seg].len;
-        le[2] = out.seg_priv_word_offs[p * out.max_segs + (uint32_t)hit_seg];
-        le[3] = pat->segs[hit_seg].writable ? 1u : 0u;
-      } else if (hit_cnt == 1 && out.uses_cow) {
-        uint32_t sh_w = words[(seg_vec + (uint32_t)hit_seg) * 4u + 2u];
-        CHECK((uint32_t)hit_seg + 1u < 128u && sh_w < 0x80000000u);
-        le[0] = pat->segs[hit_seg].v_off;
-        le[1] = pat->segs[hit_seg].len;
-        le[2] = 0x80000000u | sh_w;
-        le[3] = pat->segs[hit_seg].is_cow_slab ? (0x80000000u | (((uint32_t)hit_seg + 1u) << 24)) : 0u;
-      } else {
-        le[0] = le[1] = le[2] = le[3] = 0u;
+        filled++;
       }
     }
 
@@ -1419,6 +1572,40 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
     ph[5] = dir_word;
     ph[6] = (uint32_t)(uint64_t)pat->initial_cu;
     ph[7] = (uint32_t)((uint64_t)pat->initial_cu >> 32);
+
+    /* Quote template: the lane-private image the quote I/O kernel copies into ZONE_PRIV */
+    uint32_t tmpl_word = cur_vec * 4u;
+    for (uint32_t s = 0; s < pat->n_segs; s++) {
+      const host_seg_t *sg = &pat->segs[s];
+      if (!sg->is_lane_priv || sg->len == 0) continue;
+      uint32_t poff = out.seg_priv_word_offs[p * out.max_segs + s];
+      memcpy((uint8_t *)(words + tmpl_word + poff) + (sg->v_off & 3u), sg->init_bytes, sg->len);
+    }
+    cur_vec += (priv_cursor + 3u) / 4u + 1u;
+    ph[8]  = tmpl_word;
+    ph[9]  = priv_cursor;
+    ph[10] = 0xffffffffu;
+    if (pat->quote_out_seg1 != 0u) {
+      uint32_t os = pat->quote_out_seg1 - 1u;
+      CHECK(os < pat->n_segs);
+      const host_seg_t *og = &pat->segs[os];
+      CHECK(og->is_lane_priv && pat->quote_out_off + 8u <= og->len);
+      ph[10] = out.seg_priv_word_offs[p * out.max_segs + os] * 4u + (og->v_off & 3u) + pat->quote_out_off;
+    }
+    ph[11] = 0u;
+  }
+
+  /* Each pattern's initial lane-private image, as the words a lane's ZONE_PRIV starts from */
+  out.priv_img = (uint32_t *)calloc((size_t)n_pats * (out.max_priv_words ? out.max_priv_words : 1u), sizeof(uint32_t));
+  CHECK(out.priv_img);
+  for (uint32_t p = 0; p < n_pats; p++) {
+    uint32_t *img = out.priv_img + (size_t)p * out.max_priv_words;
+    for (uint32_t s = 0; s < pats[p].n_segs; s++) {
+      const host_seg_t *sg = &pats[p].segs[s];
+      if (!sg->is_lane_priv || sg->len == 0) continue;
+      uint32_t poff = out.seg_priv_word_offs[p * out.max_segs + s];
+      memcpy((uint8_t *)(img + poff) + (sg->v_off & 3u), sg->init_bytes, sg->len);
+    }
   }
 
   CHECK((size_t)cur_vec * 4u <= cap_words);
@@ -1449,17 +1636,15 @@ static void populate_lane_input(uint32_t              *lane_map,
   lane_map[lane_idx_host(lid, stride, 2u)] = (uint32_t)cu64;
   lane_map[lane_idx_host(lid, stride, 3u)] = (uint32_t)(cu64 >> 32);
 
+  /* Transpose the pattern's ZONE_PRIV image into this lane's column */
+  const uint32_t *img = sh->priv_img + (size_t)pat_idx * sh->max_priv_words;
+  uint32_t *col = lane_map + lane_idx_host(lid, stride, zone_priv);
   for (uint32_t s = 0; s < pat->n_segs; s++) {
     const host_seg_t *sg = &pat->segs[s];
     if (!sg->is_lane_priv || sg->len == 0) continue;
     uint32_t poff  = sh->seg_priv_word_offs[pat_idx * sh->max_segs + s];
-    uint32_t nword = (sg->len + 3u) >> 2;
-    for (uint32_t w = 0; w < nword; w++) {
-      uint32_t val = 0;
-      size_t rem = sg->len - w * 4u;
-      memcpy(&val, sg->init_bytes + w * 4u, rem < 4 ? rem : 4);
-      lane_map[lane_idx_host(lid, stride, zone_priv + poff + w)] = val;
-    }
+    uint32_t nword = seg_backing_words(sg->v_off, sg->len);
+    for (uint32_t w = 0; w < nword; w++) col[(size_t)(poff + w) * 32u] = img[poff + w];
   }
 }
 
@@ -1524,17 +1709,11 @@ static void verify_lane_output(const uint32_t        *lane_map,
     if (!sg->writable || sg->len == 0) continue;
     if (sg->is_lane_priv) {
       uint32_t poff  = sh->seg_priv_word_offs[pat_idx * sh->max_segs + s];
-      uint32_t nword = (sg->len + 3u) >> 2;
+      uint32_t nword = seg_backing_words(sg->v_off, sg->len);
       for (uint32_t w = 0; w < nword; w++) {
-        uint32_t got_w = lane_map[lane_idx_host(lid, stride, zone_priv + poff + w)];
-        uint32_t exp_w = 0;
-        size_t rem = sg->len - w * 4u;
-        memcpy(&exp_w, sg->exp_bytes + w * 4u, rem < 4 ? rem : 4);
-        if (rem < 4) {
-          uint32_t mask = (1u << (rem * 8u)) - 1u;
-          got_w &= mask;
-          exp_w &= mask;
-        }
+        uint32_t mask  = seg_backing_mask(sg->v_off, sg->len, w);
+        uint32_t got_w = lane_map[lane_idx_host(lid, stride, zone_priv + poff + w)] & mask;
+        uint32_t exp_w = seg_backing_word(sg->v_off, sg->exp_bytes, sg->len, w);
         if (got_w != exp_w) {
           fprintf(stderr, "ACCOUNT BYTE MISMATCH lane=%u pat=%u seg=%u word=%u: got 0x%08x exp 0x%08x\n",
                   global_lane, pat_idx, s, w, got_w, exp_w);
@@ -1605,13 +1784,75 @@ static void verify_lane_output(const uint32_t        *lane_map,
 typedef struct {
   double kernel_med_ms;
   double kernel_best_ms;
-  double wall_med_ms;
+  double wall_med_ms;   /* vkQueueSubmit..vkQueueWaitIdle: staging copies + kernel chain + readback copy */
+  double pack_ms;       /* host: zero + transpose every lane's inputs into the staging buffer */
+  double scan_ms;       /* host: read (status, cu, r0) of every lane out of the transposed readback */
+  double e2e_ms;        /* pack + wall + scan: what one batch costs a caller that starts from its own inputs */
   double mtx_s;
   double gcu_s;
   double peak_gcu_s;
+  uint32_t drain_rounds; /* extra service/resume submissions the static chain did not cover (max over reps) */
+  uint32_t lane_bytes;   /* per-lane arena bytes copied host->device and device->host each batch */
+  uint32_t parked_cold;  /* lanes the primary pipeline alone left at ACO_STATUS_YIELD_COLD (first chunk) */
+  uint32_t parked_crypto;/* ... and at ACO_STATUS_YIELD_CRYPTO */
+  uint32_t cold_pc[8];   /* the PCs those cold-parked lanes stopped at, with lane counts */
+  uint32_t cold_pc_n[8];
 } gpu_bench_res_t;
 
+/* Records the dispatch chain that takes every lane of one chunk to a final status inside one
+   command buffer (no host round-trip):
+     fresh:   pipe
+     crypto:  crypto service -> pipe (resume)        lanes that yielded a crypto syscall continue
+     cold:    cold_pipe (resume)                     lanes a slim Tier-1 could not run finish in Tier-0
+     both:    crypto service -> cold_pipe (resume)   a crypto syscall reached inside Tier-0
+   Each resume dispatch touches only lanes parked at ACO_STATUS_YIELD_COLD and the service only
+   lanes at ACO_STATUS_YIELD_CRYPTO, so a stage with nothing to do costs one status load per lane.
+   A lane that needs more rounds than this stays parked; the caller sees it in the readback and
+   submits `fresh = 0` chains until none remain. */
+static void record_exec_chain(VkPipeline               pipe,
+                              VkPipeline               crypto_pipe,
+                              VkPipeline               cold_pipe,
+                              const aco_push_config_t *cfg,
+                              uint32_t                 cnt,
+                              int                      fresh) {
+  VkMemoryBarrier mb = {
+      .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+  };
+  aco_push_config_t cfg_res = *cfg;
+  cfg_res.flags_and_prog |= ACO_DISPATCH_FLAG_RESUME;
+  uint32_t groups = (cnt + 31u) / 32u;
+  int first = 1;
+  #define CHAIN_STAGE(p, c) do {                                                              \
+    if (!first) vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,           \
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); \
+    first = 0;                                                                                \
+    vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, (p));                         \
+    vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*(c)), (c)); \
+    vkCmdDispatch(g_vk.cmd, groups, 1, 1);                                                    \
+  } while (0)
+  int has_cold = (cold_pipe != VK_NULL_HANDLE && cold_pipe != pipe);
+  if (fresh) {
+    CHAIN_STAGE(pipe, cfg);
+    if (crypto_pipe != VK_NULL_HANDLE) {
+      CHAIN_STAGE(crypto_pipe, &cfg_res);
+      CHAIN_STAGE(pipe, &cfg_res);
+    }
+    if (has_cold) CHAIN_STAGE(cold_pipe, &cfg_res);
+  }
+  if (crypto_pipe != VK_NULL_HANDLE && (has_cold || !fresh)) {
+    CHAIN_STAGE(crypto_pipe, &cfg_res);
+    CHAIN_STAGE(has_cold ? cold_pipe : pipe, &cfg_res);
+  } else if (!fresh) {
+    CHAIN_STAGE(has_cold ? cold_pipe : pipe, &cfg_res);
+  }
+  #undef CHAIN_STAGE
+}
+
 static gpu_bench_res_t run_gpu_batch_bench(VkPipeline             pipe,
+                                           VkPipeline             crypto_service_pipe,
+                                           VkPipeline             cold_fallback_pipe,
                                            vk_buf_t               prog_buf,
                                            const packed_shared_t *sh,
                                            const host_pattern_t  *pats,
@@ -1663,26 +1904,31 @@ static gpu_bench_res_t run_gpu_batch_bench(VkPipeline             pipe,
   double kernel_times[32], wall_times[32];
   CHECK(reps >= 1 && reps <= 31);
 
-  /* Pre-stage upload buffer once outside timing loop whenever chunks repeat mod n_pats! */
   uint32_t n_chunks = (total_lanes + chunk_lanes - 1u) / chunk_lanes;
   int uniform_chunks = (n_chunks == 1u) || ((chunk_lanes % n_pats) == 0u);
-  if (uniform_chunks) {
-    memset(upload.map, 0, lane_bytes);
-    for (uint32_t i = 0; i < chunk_lanes; i++) {
-      populate_lane_input(upload.map, i, stride, zone_priv, pats, i % n_pats, sh);
-    }
-  }
+  double scan_times[32];
+  double pack_best_ms = 0.0;
+  uint32_t max_drain = 0, parked_cold = 0, parked_crypto = 0;
+  uint32_t cold_pc[8] = {0}, cold_pc_n[8] = {0};
+  volatile uint64_t scan_sink = 0;
+  int can_drain = (crypto_service_pipe != VK_NULL_HANDLE) ||
+                  (cold_fallback_pipe != VK_NULL_HANDLE && cold_fallback_pipe != pipe);
 
   for (unsigned r = 0; r <= reps; r++) {
-    double k_sum_ms = 0.0, w_sum_ms = 0.0;
+    double k_sum_ms = 0.0, w_sum_ms = 0.0, pack_ms = 0.0, scan_ms = 0.0;
+    /* Every rep runs the same inputs, so the staging buffer is repacked (and the packing timed)
+       on the first and last rep only; chunks that differ are repacked every time. */
+    int repack = !uniform_chunks || r == 0 || r == reps;
     for (uint32_t c = 0; c < n_chunks; c++) {
       uint32_t base = c * chunk_lanes;
       uint32_t cnt  = (total_lanes - base < chunk_lanes) ? (total_lanes - base) : chunk_lanes;
-      if (!uniform_chunks) {
+      if (repack) {
+        double tp0 = now_ms();
         memset(upload.map, 0, (size_t)((cnt + 31u) & ~31u) * stride * 4u);
         for (uint32_t i = 0; i < cnt; i++) {
           populate_lane_input(upload.map, i, stride, zone_priv, pats, (base + i) % n_pats, sh);
         }
+        pack_ms += now_ms() - tp0;
       }
       VkDeviceSize active_bytes = (VkDeviceSize)((cnt + 31u) & ~31u) * (VkDeviceSize)stride * 4ull;
       aco_push_config_t cfg = {
@@ -1695,58 +1941,119 @@ static gpu_bench_res_t run_gpu_batch_bench(VkPipeline             pipe,
           .cow_lines      = cow_lines,
           .flags_and_prog = dispatch_flags,
       };
-
-      VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-      VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
-      vkCmdResetQueryPool(g_vk.cmd, g_vk.queries, 0, 4);
       VkBufferCopy cp = {0, 0, active_bytes};
-      vkCmdCopyBuffer(g_vk.cmd, upload.handle, lane_dev.handle, 1, &cp);
       VkMemoryBarrier mb1 = {
           .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
           .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
       };
-      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb1, 0, NULL, 0, NULL);
-      vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-      vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout,
-                              0, 1, &g_vk.dset, 0, NULL);
-      vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg), &cfg);
-      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 0);
-      vkCmdDispatch(g_vk.cmd, (cnt + 31u) / 32u, 1, 1);
-      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 1);
       VkMemoryBarrier mb2 = {
           .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
           .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
           .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
       };
-      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
-      vkCmdCopyBuffer(g_vk.cmd, lane_dev.handle, readback.handle, 1, &cp);
       VkMemoryBarrier mb3 = {
           .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
           .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
       };
-      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb3, 0, NULL, 0, NULL);
-      VK(vkEndCommandBuffer(g_vk.cmd));
-
       VkSubmitInfo si = {
           .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
           .commandBufferCount = 1,
           .pCommandBuffers    = &g_vk.cmd,
       };
-      double tw0 = now_ms();
-      VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
-      VK(vkQueueWaitIdle(g_vk.queue));
-      w_sum_ms += now_ms() - tw0;
 
-      uint64_t stamps[2];
-      VK(vkGetQueryPoolResults(g_vk.device, g_vk.queries, 0, 2, sizeof(stamps), stamps, 8,
-                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-      k_sum_ms += ((stamps[1] - stamps[0]) & g_vk.stamp_mask) * 1e-6 *
-                  (double)g_vk.props.limits.timestampPeriod;
+      /* How much of the batch the primary pipeline finishes on its own: one untimed pass of the
+         first chunk with no service or fallback stage, counting the lanes it parks. */
+      if (r == 0 && c == 0 && can_drain) {
+        VkCommandBufferBeginInfo pbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VK(vkBeginCommandBuffer(g_vk.cmd, &pbi));
+        vkCmdCopyBuffer(g_vk.cmd, upload.handle, lane_dev.handle, 1, &cp);
+        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb1, 0, NULL, 0, NULL);
+        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout,
+                                0, 1, &g_vk.dset, 0, NULL);
+        record_exec_chain(pipe, VK_NULL_HANDLE, VK_NULL_HANDLE, &cfg, cnt, 1);
+        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
+        vkCmdCopyBuffer(g_vk.cmd, lane_dev.handle, readback.handle, 1, &cp);
+        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb3, 0, NULL, 0, NULL);
+        VK(vkEndCommandBuffer(g_vk.cmd));
+        VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
+        VK(vkQueueWaitIdle(g_vk.queue));
+        for (uint32_t i = 0; i < cnt; i++) {
+          uint32_t st = readback.map[lane_idx_host(i, stride, 1u)];
+          parked_crypto += (st == ACO_STATUS_YIELD_CRYPTO) ? 1u : 0u;
+          if (st != ACO_STATUS_YIELD_COLD) continue;
+          parked_cold++;
+          /* Tally the PCs at which lanes left the hot path (8 most common kept) */
+          uint32_t ypc = readback.map[lane_idx_host(i, stride, 26u)];
+          uint32_t k = 0;
+          while (k < 8u && cold_pc_n[k] != 0u && cold_pc[k] != ypc) k++;
+          if (k < 8u) { cold_pc[k] = ypc; cold_pc_n[k]++; }
+        }
+      }
+
+      /* Submission 0 uploads and runs the full chain; any further submission only drains lanes
+         the static chain left parked (a program with more crypto syscalls per call than the
+         chain has rounds). Its kernel and wall time count toward this rep. */
+      uint32_t parked = 0, rounds = 0;
+      for (;;) {
+        int fresh = (rounds == 0u);
+        VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
+        vkCmdResetQueryPool(g_vk.cmd, g_vk.queries, 0, 4);
+        if (fresh) {
+          vkCmdCopyBuffer(g_vk.cmd, upload.handle, lane_dev.handle, 1, &cp);
+          vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb1, 0, NULL, 0, NULL);
+        }
+        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout,
+                                0, 1, &g_vk.dset, 0, NULL);
+        vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 0);
+        record_exec_chain(pipe, crypto_service_pipe, cold_fallback_pipe, &cfg, cnt, fresh);
+        vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 1);
+        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
+        vkCmdCopyBuffer(g_vk.cmd, lane_dev.handle, readback.handle, 1, &cp);
+        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb3, 0, NULL, 0, NULL);
+        VK(vkEndCommandBuffer(g_vk.cmd));
+
+        double tw0 = now_ms();
+        VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
+        VK(vkQueueWaitIdle(g_vk.queue));
+        w_sum_ms += now_ms() - tw0;
+
+        uint64_t stamps[2];
+        VK(vkGetQueryPoolResults(g_vk.device, g_vk.queries, 0, 2, sizeof(stamps), stamps, 8,
+                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        k_sum_ms += ((stamps[1] - stamps[0]) & g_vk.stamp_mask) * 1e-6 *
+                    (double)g_vk.props.limits.timestampPeriod;
+
+        /* What a caller reads per lane: final status, remaining CU, r0. */
+        double ts0 = now_ms();
+        uint64_t fold = 0;
+        parked = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+          uint32_t st = readback.map[lane_idx_host(i, stride, 1u)];
+          fold += (uint64_t)st + readback.map[lane_idx_host(i, stride, 2u)] +
+                  readback.map[lane_idx_host(i, stride, 3u)] +
+                  readback.map[lane_idx_host(i, stride, 4u)] +
+                  readback.map[lane_idx_host(i, stride, 5u)];
+          parked += (st == ACO_STATUS_YIELD_COLD || st == ACO_STATUS_YIELD_CRYPTO) ? 1u : 0u;
+        }
+        scan_sink += fold;
+        scan_ms += now_ms() - ts0;
+        if (parked == 0u || !can_drain) break;
+        rounds++;
+        if (rounds > 16u) {
+          fprintf(stderr, "DRAIN DID NOT CONVERGE: %u lanes still parked after 16 service rounds\n", parked);
+          exit(2);
+        }
+      }
+      if (rounds > max_drain) max_drain = rounds;
 
       /* Verify 100% bit-exact output on warmup and final pass! */
       if (r == 0 || r == reps) {
@@ -1756,9 +2063,11 @@ static gpu_bench_res_t run_gpu_batch_bench(VkPipeline             pipe,
         }
       }
     }
+    if (repack && (pack_best_ms == 0.0 || pack_ms < pack_best_ms)) pack_best_ms = pack_ms;
     if (r > 0) {
       kernel_times[r - 1] = k_sum_ms;
       wall_times[r - 1]   = w_sum_ms;
+      scan_times[r - 1]   = scan_ms;
     }
   }
 
@@ -1771,14 +2080,319 @@ static gpu_bench_res_t run_gpu_batch_bench(VkPipeline             pipe,
   vk_free_buf(&readback);
   vk_free_buf(&upload);
 
-  return (gpu_bench_res_t){
+  double scan_med = median_ms(scan_times, reps);
+  gpu_bench_res_t res = {
       .kernel_med_ms  = k_med,
       .kernel_best_ms = k_best,
       .wall_med_ms    = w_med,
+      .pack_ms        = pack_best_ms,
+      .scan_ms        = scan_med,
+      .e2e_ms         = pack_best_ms + w_med + scan_med,
+      .drain_rounds   = max_drain,
+      .lane_bytes     = stride * 4u,
+      .parked_cold    = parked_cold,
+      .parked_crypto  = parked_crypto,
       .mtx_s          = (double)total_lanes / (k_med * 1000.0),
       .gcu_s          = (double)total_cu / (k_med * 1e6),
       .peak_gcu_s     = (double)total_cu / (k_best * 1e6),
   };
+  memcpy(res.cold_pc, cold_pc, sizeof(cold_pc));
+  memcpy(res.cold_pc_n, cold_pc_n, sizeof(cold_pc_n));
+  return res;
+}
+
+/* =========================================================================
+   Shared-Base Quote Batches: 32 B/lane in, 32 B/lane out
+   ========================================================================= */
+
+static VkPipeline compile_quote_io_pipeline(const char *inc_dir) {
+  char *glsl = NULL;
+  size_t glsl_len = 0;
+  CHECK(aco_jit_emit_quote_io_glsl(&glsl, &glsl_len) == ACO_JIT_SUCCESS);
+  uint32_t *spv = NULL;
+  size_t spv_bytes = 0;
+  double spv_ms = 0, aco_ms = 0;
+  CHECK(aco_jit_compile_spirv(glsl, glsl_len, inc_dir, "glslangValidator",
+                              &spv, &spv_bytes, &spv_ms) == ACO_JIT_SUCCESS);
+  if (g_dump_spv_dir) {
+    char spath[512];
+    snprintf(spath, sizeof(spath), "%s/%02u_quote_io.spv", g_dump_spv_dir, g_dump_spv_seq++);
+    FILE *sf = fopen(spath, "wb");
+    if (sf) { CHECK(fwrite(spv, 1, spv_bytes, sf) == spv_bytes); fclose(sf); }
+  }
+  pipe_stats_t ps;
+  VkPipeline pipe = vk_create_wave32_pipeline_stats(spv, spv_bytes, &aco_ms, &ps);
+  printf("[COMPILE] %-24s | mode=Quote-IO     | spv=%.2f ms | aco=%.2f ms", "quote_io", spv_ms, aco_ms);
+  print_pipe_stats(&ps, 0);
+  free(spv);
+  free(glsl);
+  return pipe;
+}
+
+/* One quote the batch cycles through: which pattern is its template, what to patch, and which
+   pattern (same layout, patched inputs, run on the host reference VM) holds the expected result. */
+typedef struct {
+  uint32_t tmpl_pat;
+  uint32_t expect_pat;
+  uint32_t patch_info;
+  uint64_t arg0;
+  uint64_t arg1;
+} quote_case_t;
+
+typedef struct {
+  double e2e_med_ms;     /* host records in -> submit -> idle -> every receipt checked, per batch */
+  double e2e_best_ms;
+  double kernel_med_ms;  /* device: zero-fill + init + execution chain + receipts */
+  double init_med_ms;    /* device: zero-fill + init kernel */
+  double exec_med_ms;    /* device: execution chain */
+  double host_in_ms;     /* host: writing the records */
+  double host_out_ms;    /* host: checking the receipts */
+  uint32_t lane_bytes;
+} quote_bench_res_t;
+
+/* Runs `total_lanes` quotes per batch. Every lane of every batch has its receipt checked against
+   the host reference VM; the first and last batch additionally read the whole lane arena back
+   (outside the timed section) and check every writable byte, the way the full-arena path does. */
+static quote_bench_res_t run_gpu_quote_bench(VkPipeline             pipe,
+                                             VkPipeline             crypto_pipe,
+                                             VkPipeline             cold_pipe,
+                                             VkPipeline             quote_io_pipe,
+                                             vk_buf_t               prog_buf,
+                                             const packed_shared_t *sh,
+                                             const host_pattern_t  *pats,
+                                             const quote_case_t    *cases,
+                                             uint32_t               n_cases,
+                                             uint32_t               total_lanes,
+                                             uint32_t               stack_words,
+                                             uint32_t               heap_words,
+                                             uint32_t               frame_words,
+                                             uint32_t               cow_lines,
+                                             unsigned               reps) {
+  uint32_t priv_words  = (sh->max_priv_words + 7u) & ~7u;
+  uint32_t zone_frames = 32u + stack_words;
+  uint32_t zone_priv   = zone_frames + frame_words;
+  uint32_t zone_heap   = zone_priv + priv_words;
+  uint32_t zone_cow    = zone_heap + heap_words;
+  uint32_t stride      = zone_cow + cow_lines * 17u;
+  uint32_t padded      = (total_lanes + 31u) & ~31u;
+  VkDeviceSize lanes_bytes = (VkDeviceSize)padded * stride * 4ull;
+  VkDeviceSize rec_bytes   = (VkDeviceSize)total_lanes * 32ull;
+  CHECK(lanes_bytes + rec_bytes <= (3800ull << 20));
+  uint32_t rec_word = (uint32_t)(lanes_bytes / 4ull);
+  CHECK(reps >= 1 && reps <= 31);
+
+  const VkMemoryPropertyFlags host_cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  vk_buf_t rec_up   = vk_alloc_buf(rec_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_cached);
+  vk_buf_t rec_down = vk_alloc_buf(rec_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached);
+  vk_buf_t full_rb  = vk_alloc_buf(lanes_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached);
+  vk_buf_t lane_dev = vk_alloc_buf(lanes_bytes + rec_bytes,
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  vk_bind_buf(0, prog_buf);
+  vk_bind_buf(1, sh->buf);
+  vk_bind_buf(2, lane_dev);
+
+  aco_push_config_t cfg = {
+      .lane_count     = total_lanes,
+      .lane_base      = rec_word,
+      .stack_words    = stack_words,
+      .priv_words     = priv_words,
+      .heap_words     = heap_words,
+      .frame_words    = frame_words,
+      .cow_lines      = cow_lines,
+      .flags_and_prog = 0u,
+  };
+  aco_push_config_t cfg_init = cfg, cfg_rcpt = cfg;
+  cfg_init.flags_and_prog = ACO_DISPATCH_FLAG_QUOTE_INIT;
+  cfg_rcpt.flags_and_prog = ACO_DISPATCH_FLAG_QUOTE_RECEIPT;
+  uint32_t groups = (total_lanes + 31u) / 32u;
+  /* The zero-fill goes out in pieces: `ACO_FILL_CHUNK_MIB` (default 256) sets the piece size */
+  const char *fc_env = getenv("ACO_FILL_CHUNK_MIB");
+  VkDeviceSize fill_chunk = (VkDeviceSize)(fc_env ? strtoull(fc_env, NULL, 10) : 256ull) << 20;
+  CHECK(fill_chunk >= (1ull << 20));
+
+  VkMemoryBarrier mb_xfer_cs = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+  VkMemoryBarrier mb_cs_cs   = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+  VkMemoryBarrier mb_cs_xfer = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+  VkMemoryBarrier mb_xfer_h  = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+  VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_vk.cmd};
+  VkBufferCopy cp_up   = {0, lanes_bytes, rec_bytes};
+  VkBufferCopy cp_down = {lanes_bytes, 0, rec_bytes};
+  VkBufferCopy cp_full = {0, 0, lanes_bytes};
+
+  double e2e[32], kern[32], init[32], exec[32], hin[32], hout[32];
+  for (unsigned r = 0; r <= reps; r++) {
+    double t_start = now_ms();
+
+    /* Host in: one 32-byte record per quote */
+    aco_quote_arg_t *args = (aco_quote_arg_t *)rec_up.map;
+    for (uint32_t i = 0; i < total_lanes; i++) {
+      const quote_case_t *qc = &cases[i % n_cases];
+      args[i] = (aco_quote_arg_t){
+          .arg0         = qc->arg0,
+          .arg1         = qc->arg1,
+          .template_vec = sh->pat_vec_offs[qc->tmpl_pat],
+          .patch_info   = qc->patch_info,
+          .initial_cu   = -1,
+      };
+    }
+    double t_in = now_ms();
+
+    double k_ms = 0.0, i_ms = 0.0, x_ms = 0.0;
+    uint32_t rounds = 0;
+    for (;;) {
+      int fresh = (rounds == 0u);
+      VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
+      vkCmdResetQueryPool(g_vk.cmd, g_vk.queries, 0, 4);
+      vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &g_vk.dset, 0, NULL);
+      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 0);
+      if (fresh) {
+        /* Records in; every lane's stack, heap and overlay zones back to zero; lanes built on-device */
+        vkCmdCopyBuffer(g_vk.cmd, rec_up.handle, lane_dev.handle, 1, &cp_up);
+        for (VkDeviceSize o = 0; o < lanes_bytes; o += fill_chunk) {
+          VkDeviceSize len = (lanes_bytes - o < fill_chunk) ? (lanes_bytes - o) : fill_chunk;
+          vkCmdFillBuffer(g_vk.cmd, lane_dev.handle, o, len, 0);
+        }
+        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb_xfer_cs, 0, NULL, 0, NULL);
+        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, quote_io_pipe);
+        vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg_init), &cfg_init);
+        vkCmdDispatch(g_vk.cmd, groups, 1, 1);
+        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb_cs_cs, 0, NULL, 0, NULL);
+      }
+      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 1);
+      record_exec_chain(pipe, crypto_pipe, cold_pipe, &cfg, total_lanes, fresh);
+      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 2);
+      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb_cs_cs, 0, NULL, 0, NULL);
+      vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, quote_io_pipe);
+      vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg_rcpt), &cfg_rcpt);
+      vkCmdDispatch(g_vk.cmd, groups, 1, 1);
+      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 3);
+      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb_cs_xfer, 0, NULL, 0, NULL);
+      vkCmdCopyBuffer(g_vk.cmd, lane_dev.handle, rec_down.handle, 1, &cp_down);
+      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb_xfer_h, 0, NULL, 0, NULL);
+      VK(vkEndCommandBuffer(g_vk.cmd));
+      VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
+      VK(vkQueueWaitIdle(g_vk.queue));
+
+      uint64_t stamps[4];
+      VK(vkGetQueryPoolResults(g_vk.device, g_vk.queries, 0, 4, sizeof(stamps), stamps, 8,
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      double tick = 1e-6 * (double)g_vk.props.limits.timestampPeriod;
+      k_ms += ((stamps[3] - stamps[0]) & g_vk.stamp_mask) * tick;
+      i_ms += ((stamps[1] - stamps[0]) & g_vk.stamp_mask) * tick;
+      x_ms += ((stamps[2] - stamps[1]) & g_vk.stamp_mask) * tick;
+
+      /* A lane still parked needs another service round before its receipt is final */
+      const aco_quote_result_t *res = (const aco_quote_result_t *)rec_down.map;
+      uint32_t parked = 0;
+      for (uint32_t i = 0; i < total_lanes; i++) {
+        parked += (res[i].status == ACO_STATUS_YIELD_COLD || res[i].status == ACO_STATUS_YIELD_CRYPTO) ? 1u : 0u;
+      }
+      if (parked == 0u) break;
+      rounds++;
+      if (rounds > 16u) {
+        fprintf(stderr, "QUOTE DRAIN DID NOT CONVERGE: %u lanes still parked after 16 service rounds\n", parked);
+        exit(2);
+      }
+    }
+    double t_idle = now_ms();
+
+    /* Host out: every receipt of every batch against the host reference VM */
+    const aco_quote_result_t *res = (const aco_quote_result_t *)rec_down.map;
+    for (uint32_t i = 0; i < total_lanes; i++) {
+      const quote_case_t *qc = &cases[i % n_cases];
+      const host_pattern_t *ep = &pats[qc->expect_pat];
+      uint64_t exp_out = 0;
+      if (ep->quote_out_seg1 != 0u && ep->exp_status == ACO_STATUS_OK) {
+        exp_out = read_u64_le(ep->segs[ep->quote_out_seg1 - 1u].exp_bytes + ep->quote_out_off);
+      }
+      int ok = res[i].status == ep->exp_status && res[i].cu_left == ep->exp_cu_left;
+      if (ok && ep->exp_status == ACO_STATUS_OK) {
+        ok = res[i].r0 == ep->exp_r0 && res[i].ret_data_len == ep->exp_ret_len && res[i].quoted_out == exp_out;
+      }
+      if (!ok) {
+        fprintf(stderr,
+                "QUOTE RECEIPT MISMATCH lane=%u case=%u: got (status=%u cu=%" PRId64 " r0=0x%" PRIx64 " ret_len=%u out=%" PRIu64 ") "
+                "expected (status=%u cu=%" PRId64 " r0=0x%" PRIx64 " ret_len=%u out=%" PRIu64 ")\n",
+                i, i % n_cases, res[i].status, res[i].cu_left, res[i].r0, res[i].ret_data_len, res[i].quoted_out,
+                ep->exp_status, ep->exp_cu_left, ep->exp_r0, ep->exp_ret_len, exp_out);
+        exit(2);
+      }
+    }
+    double t_end = now_ms();
+
+    if (r > 0) {
+      e2e[r - 1]  = t_end - t_start;
+      kern[r - 1] = k_ms;
+      init[r - 1] = i_ms;
+      exec[r - 1] = x_ms;
+      hin[r - 1]  = t_in - t_start;
+      hout[r - 1] = t_end - t_idle;
+    }
+
+    /* Untimed: the device-built lanes hold exactly the state the full-arena path would produce */
+    if (r == 0 || r == reps) {
+      VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
+      vkCmdCopyBuffer(g_vk.cmd, lane_dev.handle, full_rb.handle, 1, &cp_full);
+      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb_xfer_h, 0, NULL, 0, NULL);
+      VK(vkEndCommandBuffer(g_vk.cmd));
+      VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
+      VK(vkQueueWaitIdle(g_vk.queue));
+      for (uint32_t i = 0; i < total_lanes; i++) {
+        verify_lane_output(full_rb.map, i, i, stride, zone_priv, zone_cow, pats,
+                           cases[i % n_cases].expect_pat, sh);
+      }
+    }
+  }
+
+  quote_bench_res_t out = {
+      .e2e_med_ms    = median_ms(e2e, reps),
+      .kernel_med_ms = median_ms(kern, reps),
+      .init_med_ms   = median_ms(init, reps),
+      .exec_med_ms   = median_ms(exec, reps),
+      .host_in_ms    = median_ms(hin, reps),
+      .host_out_ms   = median_ms(hout, reps),
+      .lane_bytes    = stride * 4u,
+  };
+  out.e2e_best_ms = e2e[0];
+  for (unsigned i = 1; i < reps; i++) if (e2e[i] < out.e2e_best_ms) out.e2e_best_ms = e2e[i];
+
+  vk_free_buf(&lane_dev);
+  vk_free_buf(&full_rb);
+  vk_free_buf(&rec_down);
+  vk_free_buf(&rec_up);
+  return out;
+}
+
+static void print_quote_line(const char *name, uint32_t n, const char *tier, const quote_bench_res_t *q,
+                             const gpu_bench_res_t *full) {
+  printf("[QUOTE] %-22s n=%6u | %s shared-base path: 32 B/lane up+down (lane state %u B stays on device) | "
+         "records=%6.3f ms + device=%8.3f ms (zero+init %7.3f, exec %8.3f) + receipts=%6.3f ms | "
+         "e2e=%8.3f ms (best %8.3f) -> %10.1f k quotes/s host-to-host",
+         name, n, tier, q->lane_bytes, q->host_in_ms, q->kernel_med_ms, q->init_med_ms, q->exec_med_ms,
+         q->host_out_ms, q->e2e_med_ms, q->e2e_best_ms, (double)n / q->e2e_med_ms);
+  if (full) printf(" | full-arena path %9.3f ms -> %.2fx", full->e2e_ms, full->e2e_ms / q->e2e_med_ms);
+  printf(" | mismatches=0\n");
 }
 
 /* =========================================================================
@@ -1900,11 +2514,19 @@ static void free_patterns(host_pattern_t *pats, uint32_t n) {
   free(pats);
 }
 
+/* `grid_amts` = 0: pattern i has its own accounts and its own amount. `grid_amts` = A: patterns
+   come in rows of A that share one set of accounts and differ only in the instruction's amount
+   (row t = patterns t*A .. t*A+A-1), which is what a quote batch varies. */
+static uint64_t token_pattern_amount(uint32_t amt_idx) {
+  return 1000ull + ((uint64_t)amt_idx * 137ull) % 750000ull;
+}
+
 static host_pattern_t *build_token_transfer_patterns(const aco_program_image_t *img,
                                                      const host_sys_env_t      *env,
                                                      int                        is_2022_fee,
                                                      uint32_t                   n_pats,
-                                                     aco_profile_t             *out_prof) {
+                                                     aco_profile_t             *out_prof,
+                                                     uint32_t                   grid_amts) {
   host_pattern_t *pats = (host_pattern_t *)calloc(n_pats, sizeof(host_pattern_t));
   CHECK(pats);
   if (out_prof) CHECK(aco_jit_profile_init(out_prof, img->slot_count) == ACO_JIT_SUCCESS);
@@ -1936,17 +2558,19 @@ static host_pattern_t *build_token_transfer_patterns(const aco_program_image_t *
   uint32_t mint_len       = is_2022_fee ? 278u : 82u;
 
   for (uint32_t i = 0; i < n_pats; i++) {
+    uint32_t ai = grid_amts ? (i / grid_amts) : i; /* which accounts */
+    uint32_t mi = grid_amts ? (i % grid_amts) : i; /* which amount */
     uint8_t src_key[32], dst_key[32], auth_key[32];
-    make_det_pubkey(src_key,  0x3000u + (uint32_t)is_2022_fee, i);
-    make_det_pubkey(dst_key,  0x4000u + (uint32_t)is_2022_fee, i);
-    make_det_pubkey(auth_key, 0x5000u + (uint32_t)is_2022_fee, i);
+    make_det_pubkey(src_key,  0x3000u + (uint32_t)is_2022_fee, ai);
+    make_det_pubkey(dst_key,  0x4000u + (uint32_t)is_2022_fee, ai);
+    make_det_pubkey(auth_key, 0x5000u + (uint32_t)is_2022_fee, ai);
 
     uint8_t src_data[182], dst_data[182];
     memset(src_data, 0, sizeof(src_data));
     memset(dst_data, 0, sizeof(dst_data));
-    uint64_t init_src = 5000000ull + (uint64_t)i * 1000ull;
-    uint64_t init_dst = 1000000ull + (uint64_t)i * 500ull;
-    uint64_t init_wh  = is_2022_fee ? (uint64_t)(i * 7u) : 0ull;
+    uint64_t init_src = 5000000ull + (uint64_t)ai * 1000ull;
+    uint64_t init_dst = 1000000ull + (uint64_t)ai * 500ull;
+    uint64_t init_wh  = is_2022_fee ? (uint64_t)(ai * 7u) : 0ull;
 
     memcpy(src_data, mint_key, 32); memcpy(src_data + 32, auth_key, 32);
     write_u64_le(src_data + 64, init_src); src_data[108] = 1;
@@ -1960,7 +2584,7 @@ static host_pattern_t *build_token_transfer_patterns(const aco_program_image_t *
       write_u64_le(dst_data + 174, init_wh);
     }
 
-    uint64_t amt = 1000ull + ((uint64_t)i * 137ull) % 750000ull;
+    uint64_t amt = token_pattern_amount(mi);
     uint8_t ix[10];
     ix[0] = 12; /* TransferChecked */
     write_u64_le(ix + 1, amt);
@@ -1979,6 +2603,10 @@ static host_pattern_t *build_token_transfer_patterns(const aco_program_image_t *
 
     serialize_solana_pattern(&pats[i], 0, 200000, is_2022_fee ? 32768u : 12288u,
                              is_2022_fee ? 32768u : 0u, accts, 4, ix, 10, prog_key);
+    /* A quote's output is the destination balance: segment 2, after the 8-byte prefix and the
+       88-byte account header, at offset 64 of the token account */
+    pats[i].quote_out_seg1 = 3u;
+    pats[i].quote_out_off  = 8u + 88u + 64u;
     /* Seed profile on ONLY the first 2 patterns to simulate realistic 2-call trace seeding! */
     host_vm_execute(img, env, &pats[i], (out_prof && i < 2u) ? out_prof : NULL, 1);
 
@@ -2315,6 +2943,7 @@ static const char *k_cpi_bridge_glsl =
     "        rtr_w[rIdx(lid, 4u)] = chd_w[cIdx(lid, 4u)];\n"
     "        rtr_w[rIdx(lid, 5u)] = chd_w[cIdx(lid, 5u)];\n"
     "        rtr_w[rIdx(lid, 31u)] += 1u; // vmCalls++\n"
+    "        rtr_w[rIdx(lid, 1u)] = 242u;  // CPI effects committed: caller is runnable (ACO_STATUS_YIELD_COLD)\n"
     "        bool hop2 = (bc.phase == 3u);\n"
     "        uint rSrc0 = bc.rtrPrivBase + (hop2 ? 177u : 0u),  cSrc0 = bc.childPrivBase;\n"
     "        uint rDst0 = bc.rtrPrivBase + (hop2 ? 341u : 111u), cDst0 = bc.childPrivBase + (hop2 ? 164u : 111u);\n"
@@ -2335,6 +2964,7 @@ static void run_two_hop_cpi_suite(const aco_program_image_t *img_spl,
                                   VkPipeline                 t1_2022,
                                   VkPipeline                 t0_rtr,
                                   VkPipeline                 t1_rtr,
+                                  int                        slim_tier1,
                                   const host_sys_env_t      *env,
                                   const char                *inc_dir) {
   printf("\n=== Suite 2: Multi-Contract Two-Hop CPI Continuation Yield & Resume "
@@ -2396,8 +3026,8 @@ static void run_two_hop_cpi_suite(const aco_program_image_t *img_spl,
   host_pattern_t *all_pats = (host_pattern_t *)calloc(n_rpats + 2u, sizeof(host_pattern_t));
   CHECK(all_pats);
 
-  host_pattern_t *spl_tmpl  = build_token_transfer_patterns(img_spl,  env, 0, 1, NULL);
-  host_pattern_t *t22_tmpl  = build_token_transfer_patterns(img_2022, env, 1, 1, NULL);
+  host_pattern_t *spl_tmpl  = build_token_transfer_patterns(img_spl,  env, 0, 1, NULL, 0u);
+  host_pattern_t *t22_tmpl  = build_token_transfer_patterns(img_2022, env, 1, 1, NULL, 0u);
   all_pats[n_rpats + 0u]    = spl_tmpl[0]; all_pats[n_rpats + 0u].prog_idx = 0u;
   all_pats[n_rpats + 1u]    = t22_tmpl[0]; all_pats[n_rpats + 1u].prog_idx = 1u;
   free(spl_tmpl);
@@ -2543,6 +3173,10 @@ static void run_two_hop_cpi_suite(const aco_program_image_t *img_spl,
       VkPipeline p_rtr  = tier ? t1_rtr  : t0_rtr;
       VkPipeline p_spl  = tier ? t1_spl  : t0_spl;
       VkPipeline p_2022 = tier ? t1_2022 : t0_2022;
+      /* Cold fallback of each stage: its own Tier-0 for a slim Tier-1, itself otherwise */
+      VkPipeline c_rtr  = (tier && slim_tier1) ? t0_rtr  : p_rtr;
+      VkPipeline c_spl  = (tier && slim_tier1) ? t0_spl  : p_spl;
+      VkPipeline c_2022 = (tier && slim_tier1) ? t0_2022 : p_2022;
       double samples[11];
 
       for (unsigned rep = 0; rep <= 11; rep++) {
@@ -2572,63 +3206,53 @@ static void run_two_hop_cpi_suite(const aco_program_image_t *img_spl,
 
         #define STEP_BARRIER() vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL)
 
+        /* One VM stage: the tier under test, then (for a slim Tier-1) its Tier-0 resuming whatever
+           the hot shader parked at ACO_STATUS_YIELD_COLD, so every lane reaches its CPI yield or exit. */
+        #define VM_STAGE(pipe_, cold_, dset_, cfg_) do {                                              \
+          vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, (pipe_));                       \
+          vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, (dset_), 0, NULL); \
+          vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, (cfg_));      \
+          vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);                                             \
+          if ((cold_) != (pipe_)) {                                                                   \
+            aco_push_config_t cres_ = *(cfg_);                                                        \
+            cres_.flags_and_prog |= ACO_DISPATCH_FLAG_RESUME;                                         \
+            STEP_BARRIER();                                                                           \
+            vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, (cold_));                     \
+            vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &cres_);    \
+            vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);                                           \
+          }                                                                                           \
+        } while (0)
+        #define BRIDGE_STAGE(pc_) do {                                                                \
+          vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bpipe);                         \
+          vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blayout, 0, 1, &bdsets[0], 0, NULL); \
+          vkCmdPushConstants(g_vk.cmd, blayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, (pc_));           \
+          vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);                                             \
+        } while (0)
+
         /* 1. Router entry -> yields at Hop 1 CPI */
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_rtr);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &vdsets[0], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &rcfg_start);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        VM_STAGE(p_rtr, c_rtr, &vdsets[0], &rcfg_start);
         STEP_BARRIER();
-
         /* 2. Bridge marshal Hop 1 -> spl_token.so -> Bridge commit Hop 1 */
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bpipe);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blayout, 0, 1, &bdsets[0], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, blayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, b_p0);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        BRIDGE_STAGE(b_p0);
         STEP_BARRIER();
-
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_spl);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &vdsets[1], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &ccfg_spl);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        VM_STAGE(p_spl, c_spl, &vdsets[1], &ccfg_spl);
         STEP_BARRIER();
-
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bpipe);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blayout, 0, 1, &bdsets[0], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, blayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, b_p1);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        BRIDGE_STAGE(b_p1);
         STEP_BARRIER();
-
         /* 3. Router RESUME #1 -> prepares Hop 2 & yields at Hop 2 CPI */
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_rtr);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &vdsets[0], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &rcfg_resume);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        VM_STAGE(p_rtr, c_rtr, &vdsets[0], &rcfg_resume);
         STEP_BARRIER();
-
         /* 4. Bridge marshal Hop 2 -> spl_token_2022.so -> Bridge commit Hop 2 */
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bpipe);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blayout, 0, 1, &bdsets[0], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, blayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, b_p2);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        BRIDGE_STAGE(b_p2);
         STEP_BARRIER();
-
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_2022);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &vdsets[1], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &ccfg_2022);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        VM_STAGE(p_2022, c_2022, &vdsets[1], &ccfg_2022);
         STEP_BARRIER();
-
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bpipe);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blayout, 0, 1, &bdsets[0], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, blayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, b_p3);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        BRIDGE_STAGE(b_p3);
         STEP_BARRIER();
-
         /* 5. Router RESUME #2 -> returns r0=0 & commits! */
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_rtr);
-        vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &vdsets[0], 0, NULL);
-        vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &rcfg_resume);
-        vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);
+        VM_STAGE(p_rtr, c_rtr, &vdsets[0], &rcfg_resume);
+        #undef VM_STAGE
+        #undef BRIDGE_STAGE
 
         vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 1);
 
@@ -2715,9 +3339,7 @@ static void run_two_hop_cpi_suite(const aco_program_image_t *img_spl,
     vk_free_buf(&up_buf);
   }
 
-  free(sh.pat_vec_offs);
-  free(sh.seg_priv_word_offs);
-  vk_free_buf(&sh.buf);
+  free_packed_shared(&sh);
   vk_free_buf(&prog_buf);
   free_patterns(all_pats, n_rpats + 2u);
   vkDestroyDescriptorPool(g_vk.device, bdpool, NULL);
@@ -2831,15 +3453,15 @@ static void run_cold_fallback_and_yield_suite(const aco_program_image_t *img_202
   vk_buf_t pbuf = build_prog_arena(p1, 1, env);
   packed_shared_t sh = build_shared_arena(pats, n_cases);
 
-  /* 1. In-Shader Tier-0 Cold-Fallback Verification across 4,096 mixed lanes */
-  gpu_bench_res_t res = run_gpu_batch_bench(t1_2022_fee_only, pbuf, &sh, pats, n_cases,
+  /* 1. Tier-1 with its Tier-0 as chained cold fallback across 4,096 mixed lanes */
+  VkPipeline t0_2022 = compile_aco_pipeline(img_2022, NULL, ACO_EMIT_TIER0_INTERP, 0, 1, 0, 0, ".", NULL, NULL, NULL, NULL);
+  gpu_bench_res_t res = run_gpu_batch_bench(t1_2022_fee_only, VK_NULL_HANDLE, t0_2022, pbuf, &sh, pats, n_cases,
                                             4096u, 8192u, 8192u, 192u, 0u, 0u, 5u);
   printf("[COLD FALLBACK] 4,096 mixed hot+cold+error+mid-block-OOC lanes (patterns: ok=%u, prog_err=%u, ooc=%u) | "
          "kernel=%.4f ms | mismatches=0/4096 PASS\n",
          ok_cnt, prog_err_cnt, ooc_cnt, res.kernel_med_ms);
 
   /* 2. Explicit Host Yield-on-Cold + Resume Verification (`ACO_DISPATCH_FLAG_YIELD_ON_COLD`) */
-  VkPipeline t0_2022 = compile_aco_pipeline(img_2022, NULL, ACO_EMIT_TIER0_INTERP, 0, 0, 0, ".", NULL, NULL, NULL, NULL);
   uint32_t N = 256u, stk_w = 8192u, hp_w = 8192u, frm_w = 192u;
   uint32_t priv_w = (sh.max_priv_words + 7u) & ~7u;
   uint32_t stride = 32u + stk_w + frm_w + priv_w + hp_w;
@@ -2983,20 +3605,18 @@ static void run_cold_fallback_and_yield_suite(const aco_program_image_t *img_202
     CHECK(rd_pats[6].exp_status == ACO_STATUS_ABORT);
     CHECK(rd_pats[7].exp_status == ACO_STATUS_ACCESS_VIOL);
 
-    VkPipeline rd_t0 = compile_aco_pipeline(&rd_img, NULL, ACO_EMIT_TIER0_INTERP,  0,  0, 0, ".", NULL, NULL, NULL, NULL);
-    VkPipeline rd_t1 = compile_aco_pipeline(&rd_img, NULL, ACO_EMIT_TIER1_ACO_HOT, 64, 0, 0, ".", NULL, NULL, NULL, NULL);
+    VkPipeline rd_t0 = compile_aco_pipeline(&rd_img, NULL, ACO_EMIT_TIER0_INTERP,  0,  1, 0, 0, ".", NULL, NULL, NULL, NULL);
+    VkPipeline rd_t1 = compile_aco_pipeline(&rd_img, NULL, ACO_EMIT_TIER1_ACO_HOT, 64, 0, 0, 0, ".", NULL, NULL, NULL, NULL);
     const aco_program_image_t *rd_p1[1] = {&rd_img};
     vk_buf_t rd_pbuf = build_prog_arena(rd_p1, 1, env);
     packed_shared_t rd_sh = build_shared_arena(rd_pats, n_rd);
 
-    run_gpu_batch_bench(rd_t0, rd_pbuf, &rd_sh, rd_pats, n_rd, 4096u, 1024u, 0u, 384u, 0u, 0u, 1u);
-    run_gpu_batch_bench(rd_t1, rd_pbuf, &rd_sh, rd_pats, n_rd, 4096u, 1024u, 0u, 384u, 0u, 0u, 1u);
+    run_gpu_batch_bench(rd_t0, VK_NULL_HANDLE, VK_NULL_HANDLE, rd_pbuf, &rd_sh, rd_pats, n_rd, 4096u, 1024u, 0u, 384u, 0u, 0u, 1u);
+    run_gpu_batch_bench(rd_t1, VK_NULL_HANDLE, rd_t0,          rd_pbuf, &rd_sh, rd_pats, n_rd, 4096u, 1024u, 0u, 384u, 0u, 0u, 1u);
     printf("[RETURN DATA] 4,096-lane sol_set_return_data -> sol_get_return_data + host pubkey/bytes readback "
            "(Tier-0 & Tier-1 ACO: 1024B max, truncation, 0-cap, >1024B abort, overlap AV, exact 100+len/250 CU) PASS\n");
 
-    free(rd_sh.pat_vec_offs);
-    free(rd_sh.seg_priv_word_offs);
-    vk_free_buf(&rd_sh.buf);
+    free_packed_shared(&rd_sh);
     vk_free_buf(&rd_pbuf);
     vkDestroyPipeline(g_vk.device, rd_t0, NULL);
     vkDestroyPipeline(g_vk.device, rd_t1, NULL);
@@ -3006,9 +3626,7 @@ static void run_cold_fallback_and_yield_suite(const aco_program_image_t *img_202
   free(saved_done);
   vk_free_buf(&lbuf);
   vkDestroyPipeline(g_vk.device, t0_2022, NULL);
-  free(sh.pat_vec_offs);
-  free(sh.seg_priv_word_offs);
-  vk_free_buf(&sh.buf);
+  free_packed_shared(&sh);
   vk_free_buf(&pbuf);
   free_patterns(pats, n_cases);
 }
@@ -3022,6 +3640,7 @@ typedef struct {
   const aco_program_image_t *img;
   const aco_profile_t       *prof;
   uint32_t                   max_hot_insns;
+  int                        inline_cold;
   int                        enable_cow;
   int                        force_pda;
   const char                *inc_dir;
@@ -3034,7 +3653,7 @@ static void *async_tier1_worker(void *arg) {
   async_tier1_job_t *j = (async_tier1_job_t *)arg;
   double t0 = now_ms();
   VkPipeline p = compile_aco_pipeline(j->img, j->prof, ACO_EMIT_TIER1_ACO_HOT,
-                                      j->max_hot_insns, j->enable_cow, j->force_pda,
+                                      j->max_hot_insns, j->inline_cold, j->enable_cow, j->force_pda,
                                       j->inc_dir, NULL, NULL, NULL, NULL);
   j->compile_ms = now_ms() - t0;
   atomic_store_explicit(&j->ready_pipe, p, memory_order_release);
@@ -3048,8 +3667,10 @@ typedef struct {
   const aco_profile_t       *prof;
   VkPipeline                 tier0_pipe;
   VkPipeline                 warm_tier1_pipe;
+  VkPipeline                 pda_pipe;
   uint32_t                   deploy_block; /* 0 = genesis, >0 = newly deployed mid-span! */
   uint32_t                   max_hot_insns;
+  int                        inline_cold;
   int                        enable_cow;
   int                        force_pda;
   uint32_t                   stack_words;
@@ -3105,6 +3726,7 @@ static void run_24_block_span_suite(span_contract_t *contracts,
               .img           = sc->img,
               .prof          = sc->prof,
               .max_hot_insns = sc->max_hot_insns,
+              .inline_cold   = sc->inline_cold,
               .enable_cow    = sc->enable_cow,
               .force_pda     = sc->force_pda,
               .inc_dir       = inc_dir,
@@ -3144,7 +3766,8 @@ static void run_24_block_span_suite(span_contract_t *contracts,
         }
         calls = (calls + 31u) & ~31u;
 
-        gpu_bench_res_t r = run_gpu_batch_bench(active_pipe, sc->pbuf, &sc->sh,
+        VkPipeline fb_pipe = (active_pipe != sc->tier0_pipe && !sc->inline_cold) ? sc->tier0_pipe : VK_NULL_HANDLE;
+        gpu_bench_res_t r = run_gpu_batch_bench(active_pipe, sc->pda_pipe, fb_pipe, sc->pbuf, &sc->sh,
                                                 sc->pats, sc->n_pats, calls,
                                                 sc->stack_words, sc->heap_words,
                                                 sc->frame_words, sc->cow_lines,
@@ -3193,8 +3816,1161 @@ static void run_24_block_span_suite(span_contract_t *contracts,
 }
 
 /* =========================================================================
+   Suite 5 (opt-in, `--spec-elf`): Per-Slot Partial-Evaluation Residual Bench
+
+   Consumes one `.trjspec` (residual-program patch list + hot-slot bitmap that a
+   per-slot partial evaluator derived for one frozen slot environment) plus the
+   Solana-serialized call inputs of that envelope, and measures on the SAME lanes:
+
+     base-static   original text, hot_pc_bitmap = NULL (static reachability)
+     base-profile  original text, host seed profile of the first 2 inputs
+                   (what Suites 1..4 compile today)
+     spec          residual text (patch list applied + Tier-0 table re-decoded),
+                   hot_pc_bitmap = the spec's hot[] bitmap
+     spec-profile  residual text, host seed profile taken on the residual text
+     spec-hotonly  original text (NO patches), hot_pc_bitmap = the spec's hot[] bitmap
+                   (separates the effect of pruning from the effect of the patches)
+     ctl-allhot    (--spec-controls) original text, hot bitmap all ones
+     ctl-entry     (--spec-controls) original text, hot bitmap = entry slot only
+
+   Per configuration: emit stats, GLSL / SPIR-V bytes, glslang ms, pipeline-create
+   wall ms, driver shader statistics (parsed from the driver's stderr when it
+   prints a `SHADER STATS` block, e.g. RADV_DEBUG=shaderstats), lane-exact parity
+   (vs the host reference VM run on the ORIGINAL text, and vs base-static), and
+   round-interleaved throughput through run_gpu_batch_bench.
+
+   Flags:
+     --spec-elf <program.so>          required; selects this mode
+     --spec-inputs <dir | glob>       required; `<dir>` means `<dir>/` + `*.input*.bin`
+     --trjspec <file.trjspec>         optional (omit to run baselines / controls only)
+     --spec-controls                  add ctl-allhot and ctl-entry
+     --spec-only a,b,c                keep only the named configurations (the first kept one
+                                      is the parity / speedup reference)
+     --spec-write-trace-spec <out>    write a `.trjspec` derived from the host trace of
+                                      ALL inputs (hot = executed slots; one-way branches
+                                      patched to `ja`); sound for exactly these inputs
+     --spec-lanes a,b,c | none        batch sizes (default 4096,16384,65536,262144)
+     --spec-rounds N / --spec-reps N  interleaved rounds x timed reps per round (5 x 7),
+                                      after one discarded warm-up call per configuration
+     --spec-paired-reps N             paired timing: per round ONE lane-buffer allocation on
+                                      which the configurations alternate dispatch by dispatch
+                                      (default 15 per configuration per round; 0 disables)
+     --spec-max-hot N                 Tier-1 hot instruction budget (default 2048)
+     --spec-inline-cold 0|1           0 (default): slim Tier-1 + chained Tier-0 resume pass;
+                                      1 (same as --hybrid): in-shader cold interpreter
+     --spec-stack-bytes / --spec-heap-bytes / --spec-frame-words / --spec-cu
+     --spec-parity-lanes N            lanes of the captured parity pass (default 4096)
+     --spec-max-inputs N              cap on loaded input files (default 1024)
+   Environment: ACO_SPEC_TRACE=1 prints one stamped line per timed call.
+   ========================================================================= */
+
+#include <glob.h>
+#include <sys/stat.h>
+
+enum { SPEC_HOT_STATIC = 0, SPEC_HOT_PROFILE = 1, SPEC_HOT_TRJSPEC = 2, SPEC_HOT_ALL = 3, SPEC_HOT_ENTRY = 4 };
+enum { SPEC_REC_HDR = 34, SPEC_MAX_CFG = 8, SPEC_MAX_SIZES = 8, SPEC_MAX_ROUNDS = 16, SPEC_MAX_DRV = 24 };
+
+typedef struct {
+  uint32_t  num_slots;
+  uint32_t  entry_pc;
+  uint32_t  prefix_steps;
+  uint32_t  n_patches;
+  uint32_t *patch_pc;  /* [n_patches] */
+  uint8_t  *patch_raw; /* [n_patches * 8] replacement sBPF slots */
+  uint8_t  *hot;       /* [num_slots] */
+} trjspec_t;
+
+typedef struct {
+  char               name[40];
+  unsigned long long value;
+} spec_drv_stat_t;
+
+typedef struct {
+  const char      *name;
+  int              patched; /* 0 = original text, 1 = residual (patched) text */
+  int              hot_src; /* SPEC_HOT_* */
+  VkPipeline       pipe;
+  aco_emit_stats_t st;
+  uint32_t         raw_hot;
+  size_t           glsl_bytes, spv_bytes;
+  uint64_t         glsl_fnv, spv_fnv;
+  double           spv_ms, pipe_ms;
+  spec_drv_stat_t  drv[SPEC_MAX_DRV];
+  uint32_t         n_drv;
+  uint32_t        *rec;
+  uint32_t         host_bad, base_bad, state_diff, cold_lanes, cold_pc;
+  double           best_ms[SPEC_MAX_SIZES], med_ms[SPEC_MAX_SIZES], pair_ms[SPEC_MAX_SIZES];
+} spec_cfg_t;
+
+static uint32_t spec_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+static uint64_t spec_fnv1a(const void *data, size_t n) {
+  const uint8_t *p = (const uint8_t *)data;
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+  return h;
+}
+
+static void trjspec_free(trjspec_t *s) {
+  free(s->patch_pc);
+  free(s->patch_raw);
+  free(s->hot);
+  memset(s, 0, sizeof(*s));
+}
+
+static int trjspec_load(const char *path, trjspec_t *out) {
+  memset(out, 0, sizeof(*out));
+  size_t sz = 0;
+  uint8_t *b = read_binary_file(path, &sz);
+  if (!b) { fprintf(stderr, "[SPEC] cannot read %s\n", path); return -1; }
+  if (sz < 24u || memcmp(b, "TRJSPEC1", 8) != 0) {
+    fprintf(stderr, "[SPEC] %s: bad magic or truncated header (%zu bytes)\n", path, sz);
+    free(b);
+    return -1;
+  }
+  out->num_slots    = spec_rd32(b + 8);
+  out->entry_pc     = spec_rd32(b + 12);
+  out->prefix_steps = spec_rd32(b + 16);
+  out->n_patches    = spec_rd32(b + 20);
+  uint64_t need = 24ull + 12ull * out->n_patches + out->num_slots;
+  if (need != (uint64_t)sz) {
+    fprintf(stderr, "[SPEC] %s: size %zu != 24 + 12*%u patches + %u slots = %" PRIu64 "\n",
+            path, sz, out->n_patches, out->num_slots, need);
+    free(b);
+    return -1;
+  }
+  out->patch_pc  = (uint32_t *)calloc(out->n_patches ? out->n_patches : 1u, sizeof(uint32_t));
+  out->patch_raw = (uint8_t *)calloc(out->n_patches ? out->n_patches : 1u, 8);
+  out->hot       = (uint8_t *)calloc(out->num_slots ? out->num_slots : 1u, 1);
+  CHECK(out->patch_pc && out->patch_raw && out->hot);
+  for (uint32_t k = 0; k < out->n_patches; k++) {
+    out->patch_pc[k] = spec_rd32(b + 24u + 12u * (size_t)k);
+    memcpy(out->patch_raw + 8u * (size_t)k, b + 24u + 12u * (size_t)k + 4u, 8);
+  }
+  memcpy(out->hot, b + 24u + 12u * (size_t)out->n_patches, out->num_slots);
+  free(b);
+  return 0;
+}
+
+static int trjspec_write(const char *path, const trjspec_t *s) {
+  FILE *f = fopen(path, "wb");
+  if (!f) return -1;
+  uint32_t hdr[4] = {s->num_slots, s->entry_pc, s->prefix_steps, s->n_patches};
+  int ok = fwrite("TRJSPEC1", 1, 8, f) == 8 && fwrite(hdr, 4, 4, f) == 4;
+  for (uint32_t k = 0; ok && k < s->n_patches; k++) {
+    ok = fwrite(&s->patch_pc[k], 4, 1, f) == 1 && fwrite(s->patch_raw + 8u * (size_t)k, 1, 8, f) == 8;
+  }
+  ok = ok && fwrite(s->hot, 1, s->num_slots, f) == s->num_slots;
+  return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
+/* Trace-derived specialization: hot = slots the host VM executed on the profiled inputs;
+   a conditional jump whose fall-through (resp. target) slot was never executed resolved
+   one way on every profiled call and is rewritten to `ja target` (resp. `ja +0`). */
+static void spec_derive_trace_spec(const aco_program_image_t *img, const aco_profile_t *prof, trjspec_t *out) {
+  uint32_t N = img->slot_count;
+  memset(out, 0, sizeof(*out));
+  out->num_slots = N;
+  out->entry_pc  = img->entry_pc;
+  out->hot       = (uint8_t *)calloc(N, 1);
+  out->patch_pc  = (uint32_t *)calloc(N, sizeof(uint32_t));
+  out->patch_raw = (uint8_t *)calloc(N, 8);
+  CHECK(out->hot && out->patch_pc && out->patch_raw);
+  for (uint32_t pc = 0; pc < N; pc++) {
+    if (!prof->hot_pc_bitmap[pc]) continue;
+    out->hot[pc] = 1;
+    aco_sbpf_slot_t s = img->text[pc];
+    if (s.op == 0x18u) {
+      if (pc + 1u < N) out->hot[pc + 1u] = 1;
+      pc++;
+      continue;
+    }
+    uint32_t cls = s.op & 7u, k = s.op >> 4;
+    int is_cond = (cls == 5u || (cls == 6u && img->sbpf_version != 2u)) &&
+                  ((k >= 1u && k <= 7u) || (k >= 10u && k <= 13u));
+    int64_t tgt = (int64_t)pc + 1 + s.off;
+    if (!is_cond || pc + 1u >= N || tgt < 0 || tgt >= (int64_t)N || tgt == (int64_t)pc + 1) continue;
+    int16_t new_off;
+    if (prof->pc_hit_counts[pc + 1u] == 0u)      new_off = s.off; /* always taken */
+    else if (prof->pc_hit_counts[tgt] == 0u)     new_off = 0;     /* never taken  */
+    else continue;
+    uint8_t *raw = out->patch_raw + 8u * (size_t)out->n_patches;
+    memset(raw, 0, 8);
+    raw[0] = 0x05u;
+    memcpy(raw + 2, &new_off, 2);
+    out->patch_pc[out->n_patches++] = pc;
+  }
+}
+
+/* Split one Solana-serialized (aligned ABI) instruction input buffer into the runner's
+   lane-private segments: everything except each account's 10 KiB realloc padding is
+   mapped, exactly like serialize_solana_pattern lays its patterns out. */
+static int spec_pattern_from_input(host_pattern_t *pat,
+                                   const uint8_t  *buf,
+                                   size_t          len,
+                                   int64_t         budget_cu,
+                                   uint32_t        stack_bytes,
+                                   uint32_t        heap_bytes,
+                                   uint8_t         out_program_id[32]) {
+  memset(pat, 0, sizeof(*pat));
+  if (len < 16u || len >= ((size_t)4u << 20)) return -1;
+  uint64_t n_accts = read_u64_le(buf);
+  if (n_accts > 255u) return -1;
+  size_t cut_lo[256], cut_hi[256];
+  uint32_t n_cut = 0;
+  size_t off = 8u;
+  for (uint64_t a = 0; a < n_accts; a++) {
+    if (off + 8u > len) return -1;
+    if (buf[off] != 0xffu) { off += 8u; continue; } /* duplicate-account marker + 7 pad */
+    if (off + 88u > len) return -1;
+    uint64_t dlen = read_u64_le(buf + off + 80u);
+    if (dlen > len) return -1;
+    size_t data_end = off + 88u + (size_t)dlen;
+    size_t next     = (data_end + 10240u + 7u) & ~(size_t)7u;
+    if (next + 8u > len) return -1;
+    cut_lo[n_cut] = data_end;
+    cut_hi[n_cut] = next;
+    n_cut++;
+    off = next + 8u; /* rent_epoch */
+  }
+  if (off + 8u > len) return -1;
+  uint64_t ix_len = read_u64_le(buf + off);
+  if (ix_len > len || off + 8u + (size_t)ix_len + 32u != len) return -1;
+  memcpy(out_program_id, buf + off + 8u + (size_t)ix_len, 32);
+
+  pat->prog_idx    = 0;
+  pat->initial_cu  = budget_cu;
+  pat->stack_bytes = stack_bytes;
+  pat->heap_bytes  = heap_bytes;
+  pat->r2_voff     = off + 8u;
+  pat->n_segs      = n_cut + 1u;
+  pat->segs        = (host_seg_t *)calloc(pat->n_segs, sizeof(host_seg_t));
+  CHECK(pat->segs);
+  size_t lo = 0;
+  for (uint32_t k = 0; k <= n_cut; k++) {
+    size_t hi = (k < n_cut) ? cut_lo[k] : len;
+    uint8_t *copy = (uint8_t *)malloc(hi - lo ? hi - lo : 1u);
+    CHECK(copy);
+    memcpy(copy, buf + lo, hi - lo);
+    pat->segs[k] = (host_seg_t){
+        .v_off        = (uint32_t)lo,
+        .len          = (uint32_t)(hi - lo),
+        .writable     = (k < n_cut) ? 1 : 0,
+        .is_lane_priv = 1,
+        .is_cow_slab  = 0,
+        .init_bytes   = copy,
+        .exp_bytes    = NULL,
+    };
+    lo = (k < n_cut) ? cut_hi[k] : len;
+  }
+  return 0;
+}
+
+/* Run the host reference VM on `img` for one pattern WITHOUT touching the pattern's
+   expectations, and report whether the outcome equals those expectations. */
+static int spec_host_matches_expected(const aco_program_image_t *img,
+                                      const host_sys_env_t      *env,
+                                      const host_pattern_t      *pat,
+                                      aco_profile_t             *opt_prof) {
+  host_pattern_t tmp = *pat;
+  tmp.segs = (host_seg_t *)malloc(pat->n_segs * sizeof(host_seg_t));
+  CHECK(tmp.segs);
+  memcpy(tmp.segs, pat->segs, pat->n_segs * sizeof(host_seg_t));
+  for (uint32_t s = 0; s < pat->n_segs; s++) tmp.segs[s].exp_bytes = NULL;
+  host_vm_execute(img, env, &tmp, opt_prof, 1);
+  int same = tmp.exp_status == pat->exp_status && tmp.exp_cu_left == pat->exp_cu_left &&
+             tmp.exp_r0 == pat->exp_r0 && tmp.exp_ret_len == pat->exp_ret_len &&
+             memcmp(tmp.exp_ret_data, pat->exp_ret_data, pat->exp_ret_len) == 0;
+  for (uint32_t s = 0; s < pat->n_segs; s++) {
+    if (memcmp(tmp.segs[s].exp_bytes, pat->segs[s].exp_bytes, pat->segs[s].len) != 0) same = 0;
+    free(tmp.segs[s].exp_bytes);
+  }
+  free(tmp.segs);
+  return same;
+}
+
+static void spec_parse_driver_stats(const char *txt, spec_cfg_t *c) {
+  c->n_drv = 0;
+  const char *p = strstr(txt, "SHADER STATS");
+  if (!p) return;
+  p = strchr(p, '\n');
+  while (p && *++p && c->n_drv < SPEC_MAX_DRV) {
+    const char *eol = strchr(p, '\n');
+    size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+    if (ll >= 4u && memcmp(p, "****", 4) == 0) break;
+    const char *colon = (const char *)memchr(p, ':', ll);
+    if (colon && colon > p && (size_t)(colon - p) < sizeof(c->drv[0].name)) {
+      const char *v = colon + 1;
+      while (v < p + ll && *v == ' ') v++;
+      if (v < p + ll && *v >= '0' && *v <= '9') {
+        memcpy(c->drv[c->n_drv].name, p, (size_t)(colon - p));
+        c->drv[c->n_drv].name[colon - p] = '\0';
+        c->drv[c->n_drv].value = strtoull(v, NULL, 10);
+        c->n_drv++;
+      }
+    }
+    p = eol;
+  }
+}
+
+/* Tier-1 compile with the same emit options compile_aco_pipeline uses, keeping the
+   intermediate artifacts measurable (GLSL / SPIR-V bytes, driver stderr statistics). */
+static void spec_compile_tier1(const aco_program_image_t *img,
+                               const aco_profile_t       *prof,
+                               const uint8_t             *hot_bitmap,
+                               uint32_t                   max_hot_insns,
+                               int                        inline_cold,
+                               const char                *inc_dir,
+                               spec_cfg_t                *c) {
+  aco_program_view_t view;
+  aco_program_view_from_image(img, prof, &view);
+  if (hot_bitmap) view.hot_pc_bitmap = hot_bitmap;
+  c->raw_hot = 0;
+  if (view.hot_pc_bitmap) {
+    for (uint32_t i = 0; i < img->slot_count; i++) c->raw_hot += view.hot_pc_bitmap[i] ? 1u : 0u;
+  }
+  aco_emit_opts_t opts = {
+      .mode               = ACO_EMIT_TIER1_ACO_HOT,
+      .max_static_insns   = max_hot_insns,
+      .max_sb_insns       = 48,
+      .inline_cold_interp = inline_cold,
+      .force_pda_support  = 0,
+      .enable_cow_slabs   = 0,
+      .prog_table_index   = 0,
+  };
+  char *glsl = NULL;
+  size_t glsl_len = 0;
+  CHECK(aco_jit_emit_glsl(&view, &opts, &glsl, &glsl_len, &c->st) == ACO_JIT_SUCCESS);
+  uint32_t *spv = NULL;
+  size_t spv_bytes = 0;
+  CHECK(aco_jit_compile_spirv(glsl, glsl_len, inc_dir, "glslangValidator",
+                              &spv, &spv_bytes, &c->spv_ms) == ACO_JIT_SUCCESS);
+  c->glsl_bytes = glsl_len;
+  c->spv_bytes  = spv_bytes;
+  c->glsl_fnv   = spec_fnv1a(glsl, glsl_len);
+  c->spv_fnv    = spec_fnv1a(spv, spv_bytes);
+  if (g_dump_spv_dir) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/spec_%s.comp", g_dump_spv_dir, c->name);
+    FILE *f = fopen(path, "wb");
+    if (f) { CHECK(fwrite(glsl, 1, glsl_len, f) == glsl_len); fclose(f); }
+    snprintf(path, sizeof(path), "%s/spec_%s.spv", g_dump_spv_dir, c->name);
+    f = fopen(path, "wb");
+    if (f) { CHECK(fwrite(spv, 1, spv_bytes, f) == spv_bytes); fclose(f); }
+  }
+
+  /* Capture whatever the driver prints while it compiles this one pipeline */
+  fflush(stderr);
+  FILE *cap = tmpfile();
+  int saved = dup(2);
+  CHECK(cap && saved >= 0 && dup2(fileno(cap), 2) >= 0);
+  c->pipe = vk_create_wave32_pipeline(spv, spv_bytes, &c->pipe_ms);
+  fflush(stderr);
+  CHECK(dup2(saved, 2) >= 0);
+  close(saved);
+  CHECK(fseek(cap, 0, SEEK_END) == 0);
+  long cap_len = ftell(cap);
+  CHECK(cap_len >= 0);
+  rewind(cap);
+  char *txt = (char *)calloc((size_t)cap_len + 1u, 1);
+  CHECK(txt && fread(txt, 1, (size_t)cap_len, cap) == (size_t)cap_len);
+  fclose(cap);
+  if (cap_len > 0) fprintf(stderr, "[SPEC][DRIVER-STDERR cfg=%s]\n%s[SPEC][/DRIVER-STDERR]\n", c->name, txt);
+  spec_parse_driver_stats(txt, c);
+  free(txt);
+  free(spv);
+  free(glsl);
+}
+
+/* One untimed dispatch whose complete per-lane result is copied out:
+   rec[lane] = 32 continuation words | 2-word FNV of every other lane word | ZONE_PRIV words. */
+static void spec_capture_run(VkPipeline             pipe,
+                             VkPipeline             cold_pipe,
+                             vk_buf_t               prog_buf,
+                             const packed_shared_t *sh,
+                             const host_pattern_t  *pats,
+                             uint32_t               n_pats,
+                             uint32_t               n_lanes,
+                             uint32_t               stack_words,
+                             uint32_t               heap_words,
+                             uint32_t               frame_words,
+                             uint32_t               flags,
+                             uint32_t              *rec) {
+  uint32_t priv_words = (sh->max_priv_words + 7u) & ~7u;
+  uint32_t zone_priv  = 32u + stack_words + frame_words;
+  uint32_t stride     = zone_priv + priv_words + heap_words;
+  uint32_t rec_words  = SPEC_REC_HDR + priv_words;
+  uint32_t padded     = (n_lanes + 31u) & ~31u;
+  VkDeviceSize lbytes = (VkDeviceSize)padded * stride * 4ull;
+  vk_buf_t lbuf = vk_alloc_buf(lbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+  vk_bind_buf(0, prog_buf);
+  vk_bind_buf(1, sh->buf);
+  vk_bind_buf(2, lbuf);
+  memset(lbuf.map, 0, lbytes);
+  for (uint32_t i = 0; i < n_lanes; i++) {
+    populate_lane_input(lbuf.map, i, stride, zone_priv, pats, i % n_pats, sh);
+  }
+
+  aco_push_config_t cfg = {n_lanes, 0, stack_words, priv_words, heap_words, frame_words, 0, flags};
+  VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
+  vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+  vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &g_vk.dset, 0, NULL);
+  vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg), &cfg);
+  vkCmdDispatch(g_vk.cmd, (n_lanes + 31u) / 32u, 1, 1);
+  if (cold_pipe != VK_NULL_HANDLE) {
+    VkMemoryBarrier mb = {
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    aco_push_config_t cfg_res = cfg;
+    cfg_res.flags_and_prog = flags | ACO_DISPATCH_FLAG_RESUME;
+    vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cold_pipe);
+    vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg_res), &cfg_res);
+    vkCmdDispatch(g_vk.cmd, (n_lanes + 31u) / 32u, 1, 1);
+  }
+  VK(vkEndCommandBuffer(g_vk.cmd));
+  VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_vk.cmd};
+  VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
+  VK(vkQueueWaitIdle(g_vk.queue));
+
+  for (uint32_t i = 0; i < n_lanes; i++) {
+    uint32_t *r = rec + (size_t)i * rec_words;
+    for (uint32_t w = 0; w < 32u; w++) r[w] = lbuf.map[lane_idx_host(i, stride, w)];
+    /* Everything else the lane owns (stack, frames, private segments, heap) + heapTop/retLen word */
+    uint64_t h = 0xcbf29ce484222325ull ^ r[29];
+    for (uint32_t w = 32u; w < stride; w++) {
+      h = (h ^ lbuf.map[lane_idx_host(i, stride, w)]) * 0x100000001b3ull;
+    }
+    r[32] = (uint32_t)h;
+    r[33] = (uint32_t)(h >> 32);
+    for (uint32_t w = 0; w < priv_words; w++) {
+      r[SPEC_REC_HDR + w] = lbuf.map[lane_idx_host(i, stride, zone_priv + w)];
+    }
+  }
+  vk_free_buf(&lbuf);
+}
+
+/* Lane-exact parity of a captured pass against the host reference expectations. */
+static uint32_t spec_parity_vs_host(const uint32_t        *rec,
+                                    uint32_t               rec_words,
+                                    uint32_t               n_lanes,
+                                    const host_pattern_t  *pats,
+                                    uint32_t               n_pats,
+                                    const packed_shared_t *sh,
+                                    char                  *first,
+                                    size_t                 first_sz) {
+  uint32_t bad = 0;
+  for (uint32_t i = 0; i < n_lanes; i++) {
+    const uint32_t *r = rec + (size_t)i * rec_words;
+    uint32_t pi = i % n_pats;
+    const host_pattern_t *p = &pats[pi];
+    uint32_t st = r[1];
+    int64_t  cu = (int64_t)((uint64_t)r[2] | ((uint64_t)r[3] << 32));
+    uint64_t r0 = (uint64_t)r[4] | ((uint64_t)r[5] << 32);
+    const char *why = NULL;
+    uint32_t seg = 0, word = 0, got_w = 0, exp_w = 0;
+    if (st != p->exp_status) why = "status";
+    else if (cu != p->exp_cu_left) why = "cu";
+    else if (st == ACO_STATUS_OK) {
+      if (r0 != p->exp_r0) why = "r0";
+      else if ((r[29] >> 16) != p->exp_ret_len) why = "ret_len";
+      for (uint32_t s = 0; !why && s < p->n_segs; s++) {
+        const host_seg_t *sg = &p->segs[s];
+        if (!sg->writable || sg->len == 0) continue;
+        uint32_t poff = sh->seg_priv_word_offs[pi * sh->max_segs + s];
+        for (uint32_t w = 0; w < seg_backing_words(sg->v_off, sg->len); w++) {
+          uint32_t mask = seg_backing_mask(sg->v_off, sg->len, w);
+          uint32_t e = seg_backing_word(sg->v_off, sg->exp_bytes, sg->len, w);
+          uint32_t g = r[SPEC_REC_HDR + poff + w];
+          if ((g & mask) != (e & mask)) {
+            why = "account-bytes"; seg = s; word = w; got_w = g; exp_w = e;
+            break;
+          }
+        }
+      }
+    }
+    if (why) {
+      if (!bad) {
+        snprintf(first, first_sz,
+                 "lane=%u input=%u field=%s got(status=%u cu=%" PRId64 " r0=0x%" PRIx64 ") "
+                 "host(status=%u cu=%" PRId64 " r0=0x%" PRIx64 ") seg=%u word=%u got=0x%08x exp=0x%08x "
+                 "resume_pc=%u yield_info=%u",
+                 i, pi, why, st, cu, r0, p->exp_status, p->exp_cu_left, p->exp_r0,
+                 seg, word, got_w, exp_w, r[26], r[28]);
+      }
+      bad++;
+    }
+  }
+  return bad;
+}
+
+/* Lane-exact parity between two captured passes: exit status, remaining CU, r0,
+   return-data length, and every lane-private segment word (all account bytes). */
+static uint32_t spec_parity_cfg(const uint32_t *a,
+                                const uint32_t *b,
+                                uint32_t        rec_words,
+                                uint32_t        n_lanes,
+                                uint32_t       *out_state_diff,
+                                char           *first,
+                                size_t          first_sz) {
+  uint32_t bad = 0, state_diff = 0;
+  for (uint32_t i = 0; i < n_lanes; i++) {
+    const uint32_t *x = a + (size_t)i * rec_words, *y = b + (size_t)i * rec_words;
+    if (x[32] != y[32] || x[33] != y[33]) state_diff++;
+    const char *why = NULL;
+    uint32_t word = 0;
+    if (x[1] != y[1]) why = "status";
+    else if (x[2] != y[2] || x[3] != y[3]) why = "cu";
+    else if (x[4] != y[4] || x[5] != y[5]) why = "r0";
+    else if ((x[29] >> 16) != (y[29] >> 16)) why = "ret_len";
+    for (uint32_t w = SPEC_REC_HDR; !why && w < rec_words; w++) {
+      if (x[w] != y[w]) { why = "private-segment-word"; word = w - SPEC_REC_HDR; }
+    }
+    if (why) {
+      if (!bad) {
+        snprintf(first, first_sz,
+                 "lane=%u field=%s word=%u this(status=%u cu=%" PRId64 " r0=0x%" PRIx64 ") "
+                 "ref(status=%u cu=%" PRId64 " r0=0x%" PRIx64 ")",
+                 i, why, word,
+                 x[1], (int64_t)((uint64_t)x[2] | ((uint64_t)x[3] << 32)), (uint64_t)x[4] | ((uint64_t)x[5] << 32),
+                 y[1], (int64_t)((uint64_t)y[2] | ((uint64_t)y[3] << 32)), (uint64_t)y[4] | ((uint64_t)y[5] << 32));
+      }
+      bad++;
+    }
+  }
+  *out_state_diff = state_diff;
+  return bad;
+}
+
+/* Paired timing round: ONE upload / device / readback allocation, on which the configurations
+   alternate dispatch by dispatch (rotating order), each dispatch re-initialised from the same
+   staged inputs and bracketed by GPU timestamps exactly like run_gpu_batch_bench. Whatever a
+   particular allocation costs is then common to every configuration of the round.
+   out_med[c] = median kernel ms of configuration c over `reps` dispatches (after one warm-up). */
+static void spec_paired_round(spec_cfg_t            *cfgs,
+                              uint32_t               n_cfg,
+                              VkPipeline             cold_pipe,
+                              vk_buf_t               pbuf_orig,
+                              vk_buf_t               pbuf_res,
+                              const packed_shared_t *sh,
+                              const host_pattern_t  *pats,
+                              uint32_t               n_pats,
+                              uint32_t               n_lanes,
+                              uint32_t               stack_words,
+                              uint32_t               heap_words,
+                              uint32_t               frame_words,
+                              unsigned               reps,
+                              uint32_t               round,
+                              double                *out_med) {
+  uint32_t priv_words = (sh->max_priv_words + 7u) & ~7u;
+  uint32_t zone_priv  = 32u + stack_words + frame_words;
+  uint32_t stride     = zone_priv + priv_words + heap_words;
+  uint32_t padded     = (n_lanes + 31u) & ~31u;
+  VkDeviceSize lbytes = (VkDeviceSize)padded * stride * 4ull;
+  CHECK(reps >= 1u && reps <= 31u && lbytes <= (3800ull << 20));
+  const VkMemoryPropertyFlags host_cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  vk_buf_t upload   = vk_alloc_buf(lbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_cached);
+  vk_buf_t readback = vk_alloc_buf(lbytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached);
+  vk_buf_t lane_dev = vk_alloc_buf(lbytes,
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  vk_bind_buf(1, sh->buf);
+  vk_bind_buf(2, lane_dev);
+  memset(upload.map, 0, lbytes);
+  for (uint32_t i = 0; i < n_lanes; i++) {
+    populate_lane_input(upload.map, i, stride, zone_priv, pats, i % n_pats, sh);
+  }
+
+  double times[SPEC_MAX_CFG][32];
+  memset(times, 0, sizeof(times));
+  for (unsigned r = 0; r <= reps; r++) {
+    for (uint32_t k = 0; k < n_cfg; k++) {
+      uint32_t c = (k + r + round) % n_cfg;
+      spec_cfg_t *cf = &cfgs[c];
+      if (cf->host_bad) continue;
+      vk_bind_buf(0, cf->patched ? pbuf_res : pbuf_orig);
+      aco_push_config_t cfg = {n_lanes, 0, stack_words, priv_words, heap_words, frame_words, 0, 0};
+      VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
+      vkCmdResetQueryPool(g_vk.cmd, g_vk.queries, 0, 4);
+      VkBufferCopy cp = {0, 0, lbytes};
+      vkCmdCopyBuffer(g_vk.cmd, upload.handle, lane_dev.handle, 1, &cp);
+      VkMemoryBarrier mb1 = {
+          .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+          .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      };
+      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb1, 0, NULL, 0, NULL);
+      vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cf->pipe);
+      vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &g_vk.dset, 0, NULL);
+      vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg), &cfg);
+      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 0);
+      vkCmdDispatch(g_vk.cmd, (n_lanes + 31u) / 32u, 1, 1);
+      if (cold_pipe != VK_NULL_HANDLE) {
+        VkMemoryBarrier mb_cs = {
+            .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        aco_push_config_t cfg_res = cfg;
+        cfg_res.flags_and_prog = ACO_DISPATCH_FLAG_RESUME;
+        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb_cs, 0, NULL, 0, NULL);
+        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cold_pipe);
+        vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg_res), &cfg_res);
+        vkCmdDispatch(g_vk.cmd, (n_lanes + 31u) / 32u, 1, 1);
+      }
+      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 1);
+      VkMemoryBarrier mb2 = {
+          .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+          .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+      };
+      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
+      vkCmdCopyBuffer(g_vk.cmd, lane_dev.handle, readback.handle, 1, &cp);
+      VkMemoryBarrier mb3 = {
+          .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+          .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      };
+      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb3, 0, NULL, 0, NULL);
+      VK(vkEndCommandBuffer(g_vk.cmd));
+      VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_vk.cmd};
+      VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
+      VK(vkQueueWaitIdle(g_vk.queue));
+      uint64_t stamps[2];
+      VK(vkGetQueryPoolResults(g_vk.device, g_vk.queries, 0, 2, sizeof(stamps), stamps, 8,
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      if (r > 0) {
+        times[c][r - 1] = ((stamps[1] - stamps[0]) & g_vk.stamp_mask) * 1e-6 *
+                          (double)g_vk.props.limits.timestampPeriod;
+      }
+      if (r == reps) { /* every lane of the last timed dispatch is re-verified against the host */
+        for (uint32_t i = 0; i < n_lanes; i++) {
+          verify_lane_output(readback.map, i, i, stride, zone_priv, zone_priv + priv_words + heap_words,
+                             pats, i % n_pats, sh);
+        }
+      }
+    }
+  }
+  for (uint32_t c = 0; c < n_cfg; c++) out_med[c] = cfgs[c].host_bad ? 0.0 : median_ms(times[c], reps);
+  vk_free_buf(&lane_dev);
+  vk_free_buf(&readback);
+  vk_free_buf(&upload);
+}
+
+static int spec_bench_requested(int argc, char **argv) {
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--spec-elf") == 0) return 1;
+  }
+  return 0;
+}
+
+static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
+  const char *elf_path = NULL, *spec_path = NULL, *inputs_arg = NULL, *trace_out = NULL, *only = NULL;
+  int controls = 0, inline_cold = 0;
+  uint32_t max_hot = 2048u, rounds = 5u, reps = 7u, stack_bytes = 32768u, heap_bytes = 32768u;
+  uint32_t frame_words = 192u, max_inputs = 1024u, parity_lanes = 4096u, paired_reps = 15u;
+  int64_t budget_cu = 200000;
+  uint32_t sizes[SPEC_MAX_SIZES] = {4096u, 16384u, 65536u, 262144u};
+  uint32_t n_sizes = 4u;
+
+  for (int i = 1; i < argc; i++) {
+    const char *a = argv[i], *v = (i + 1 < argc) ? argv[i + 1] : NULL;
+    if (strcmp(a, "--spec-controls") == 0) { controls = 1; continue; }
+    if (strcmp(a, "--hybrid") == 0) { inline_cold = 1; continue; }
+    if (!v) continue;
+    if (strcmp(a, "--spec-elf") == 0)                   { elf_path = v; i++; }
+    else if (strcmp(a, "--trjspec") == 0)               { spec_path = v; i++; }
+    else if (strcmp(a, "--spec-inputs") == 0)           { inputs_arg = v; i++; }
+    else if (strcmp(a, "--spec-write-trace-spec") == 0) { trace_out = v; i++; }
+    else if (strcmp(a, "--spec-only") == 0)             { only = v; i++; }
+    else if (strcmp(a, "--spec-rounds") == 0)           { rounds = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-reps") == 0)             { reps = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-paired-reps") == 0)      { paired_reps = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-max-hot") == 0)          { max_hot = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-inline-cold") == 0)      { inline_cold = atoi(v) != 0; i++; }
+    else if (strcmp(a, "--spec-stack-bytes") == 0)      { stack_bytes = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-heap-bytes") == 0)       { heap_bytes = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-frame-words") == 0)      { frame_words = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-cu") == 0)               { budget_cu = (int64_t)strtoll(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-parity-lanes") == 0)     { parity_lanes = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-max-inputs") == 0)       { max_inputs = (uint32_t)strtoul(v, NULL, 10); i++; }
+    else if (strcmp(a, "--spec-lanes") == 0) {
+      n_sizes = 0;
+      for (const char *q = v; *q >= '0' && *q <= '9' && n_sizes < SPEC_MAX_SIZES;) {
+        char *end = NULL;
+        sizes[n_sizes++] = (uint32_t)strtoul(q, &end, 10);
+        q = (*end == ',') ? end + 1 : end;
+      }
+      i++;
+    }
+  }
+  if (!elf_path || !inputs_arg) {
+    fprintf(stderr, "[SPEC] --spec-elf <program.so> and --spec-inputs <dir|glob> are both required\n");
+    return 64;
+  }
+  CHECK(rounds >= 1u && rounds <= SPEC_MAX_ROUNDS && reps >= 1u && reps <= 31u && paired_reps <= 31u);
+  CHECK(parity_lanes >= 32u && max_inputs >= 1u && (stack_bytes & 3u) == 0u && (heap_bytes & 3u) == 0u);
+
+  printf("\n=== Suite 5: Per-Slot Partial-Evaluation Residual Bench ===\n");
+  printf("[SPEC] elf=%s trjspec=%s inputs=%s\n", elf_path, spec_path ? spec_path : "(none)", inputs_arg);
+  printf("[SPEC] max_hot=%u inline_cold=%d stack_bytes=%u heap_bytes=%u frame_words=%u cu_budget=%" PRId64
+         " parity_lanes=%u rounds=%u reps=%u\n",
+         max_hot, inline_cold, stack_bytes, heap_bytes, frame_words, budget_cu, parity_lanes, rounds, reps);
+
+  /* 1. Inputs -> lane patterns */
+  char pattern[1024];
+  struct stat sb;
+  if (stat(inputs_arg, &sb) == 0 && S_ISDIR(sb.st_mode)) snprintf(pattern, sizeof(pattern), "%s/*.input*.bin", inputs_arg);
+  else                                                   snprintf(pattern, sizeof(pattern), "%s", inputs_arg);
+  glob_t gl;
+  memset(&gl, 0, sizeof(gl));
+  if (glob(pattern, 0, NULL, &gl) != 0 || gl.gl_pathc == 0) {
+    fprintf(stderr, "[SPEC] no input files match %s\n", pattern);
+    return 65;
+  }
+  uint32_t n_pats = gl.gl_pathc > max_inputs ? max_inputs : (uint32_t)gl.gl_pathc;
+  printf("[SPEC] inputs: %zu files match, using %u (first=%s)\n", gl.gl_pathc, n_pats, gl.gl_pathv[0]);
+  host_pattern_t *pats = (host_pattern_t *)calloc(n_pats, sizeof(host_pattern_t));
+  CHECK(pats);
+  uint8_t program_id[32] = {0};
+  for (uint32_t i = 0; i < n_pats; i++) {
+    size_t in_len = 0;
+    uint8_t *in = read_binary_file(gl.gl_pathv[i], &in_len);
+    uint8_t pid[32];
+    if (!in || spec_pattern_from_input(&pats[i], in, in_len, budget_cu, stack_bytes, heap_bytes, pid) != 0) {
+      fprintf(stderr, "[SPEC] %s: not a Solana aligned-ABI serialized instruction input (%zu bytes)\n",
+              gl.gl_pathv[i], in_len);
+      return 65;
+    }
+    if (i == 0) memcpy(program_id, pid, 32);
+    else if (memcmp(program_id, pid, 32) != 0) {
+      fprintf(stderr, "[SPEC] %s: program_id differs from the first input\n", gl.gl_pathv[i]);
+      return 65;
+    }
+    free(in);
+  }
+  globfree(&gl);
+
+  /* 2. Program images: original + residual (patched) */
+  size_t elf_sz = 0;
+  uint8_t *elf = read_binary_file(elf_path, &elf_sz);
+  CHECK(elf);
+  aco_program_image_t img, img_res;
+  CHECK(aco_jit_load_elf(elf, elf_sz, program_id, &img) == ACO_JIT_SUCCESS);
+  CHECK(aco_jit_load_elf(elf, elf_sz, program_id, &img_res) == ACO_JIT_SUCCESS);
+  uint32_t N = img.slot_count;
+  printf("[SPEC] program: slots=%u entry_pc=%u sbpf_version=%u ro_len=%u has_pda_imports=%u has_cpi_imports=%u\n",
+         N, img.entry_pc, img.sbpf_version, img.ro_len, img.has_pda_imports, img.has_cpi_imports);
+
+  host_sys_env_t env = {
+      .clock_words   = {0x1cc4b4faULL, 0x6b23a1d3ULL, 0x045dULL, 0x045eULL, 0x6b23fd86ULL},
+      .rent_words    = {3480ULL, 0x4000000000000000ULL, 50ULL},
+      .yield_ext_sys = 0,
+  };
+
+  /* 3. Host reference on the ORIGINAL text: expectations + full trace + 2-call seed profile */
+  aco_profile_t prof_all, prof_seed, prof_res_all, prof_res_seed;
+  CHECK(aco_jit_profile_init(&prof_all, N) == ACO_JIT_SUCCESS);
+  CHECK(aco_jit_profile_init(&prof_seed, N) == ACO_JIT_SUCCESS);
+  CHECK(aco_jit_profile_init(&prof_res_all, N) == ACO_JIT_SUCCESS);
+  CHECK(aco_jit_profile_init(&prof_res_seed, N) == ACO_JIT_SUCCESS);
+  uint32_t n_ok = 0, n_ok_r0_zero = 0;
+  int64_t cu_min = INT64_MAX, cu_max = 0, cu_sum = 0;
+  for (uint32_t i = 0; i < n_pats; i++) {
+    host_vm_execute(&img, &env, &pats[i], &prof_all, 1);
+    if (i < 2u) host_vm_execute(&img, &env, &pats[i], &prof_seed, 0);
+    int64_t used = pats[i].initial_cu - pats[i].exp_cu_left;
+    if (used < cu_min) cu_min = used;
+    if (used > cu_max) cu_max = used;
+    cu_sum += used;
+    if (pats[i].exp_status == ACO_STATUS_OK) { n_ok++; if (pats[i].exp_r0 == 0ull) n_ok_r0_zero++; }
+  }
+  uint32_t traced = 0;
+  for (uint32_t pc = 0; pc < N; pc++) traced += prof_all.hot_pc_bitmap[pc] ? 1u : 0u;
+  printf("[SPEC][HOST] original text: %u inputs | status OK=%u (r0==0: %u) other=%u | first: status=%u r0=0x%" PRIx64
+         " | CU used min=%" PRId64 " max=%" PRId64 " mean=%.1f | executed slots=%u | callx pairs=%u\n",
+         n_pats, n_ok, n_ok_r0_zero, n_pats - n_ok, pats[0].exp_status, pats[0].exp_r0,
+         cu_min, cu_max, (double)cu_sum / n_pats, traced, prof_all.callx_pair_count);
+
+  if (trace_out) {
+    trjspec_t ts;
+    spec_derive_trace_spec(&img, &prof_all, &ts);
+    uint32_t th = 0;
+    for (uint32_t pc = 0; pc < N; pc++) th += ts.hot[pc];
+    CHECK(trjspec_write(trace_out, &ts) == 0);
+    printf("[SPEC] wrote trace-derived spec %s: patches=%u hot=%u/%u (sound only for these %u inputs)\n",
+           trace_out, ts.n_patches, th, N, n_pats);
+    trjspec_free(&ts);
+  }
+
+  /* 4. Residual program: apply the patch list to hot slots, re-decode the Tier-0 table,
+        and re-run the host reference on it (a CPU-only check of the spec itself). */
+  trjspec_t spec;
+  memset(&spec, 0, sizeof(spec));
+  int have_spec = 0, any_bad = 0;
+  if (spec_path) {
+    if (trjspec_load(spec_path, &spec) != 0) return 66;
+    if (spec.num_slots != N || spec.entry_pc != img.entry_pc) {
+      fprintf(stderr, "[SPEC] %s is for a different program: numSlots=%u entryPc=%u, ELF has slots=%u entry_pc=%u\n",
+              spec_path, spec.num_slots, spec.entry_pc, N, img.entry_pc);
+      return 66;
+    }
+    uint32_t applied = 0, skipped_pruned = 0, not_ja = 0, same_as_text = 0, spec_hot = 0;
+    for (uint32_t pc = 0; pc < N; pc++) spec_hot += spec.hot[pc] ? 1u : 0u;
+    for (uint32_t k = 0; k < spec.n_patches; k++) {
+      uint32_t pc = spec.patch_pc[k];
+      const uint8_t *raw = spec.patch_raw + 8u * (size_t)k;
+      if (pc >= N) { fprintf(stderr, "[SPEC] patch %u: pc %u out of range\n", k, pc); return 66; }
+      if (raw[0] != 0x05u) not_ja++;
+      if (!spec.hot[pc]) { skipped_pruned++; continue; } /* pruned slots keep their original text */
+      if (memcmp(&img_res.text[pc], raw, 8) == 0) same_as_text++;
+      memcpy(&img_res.text[pc], raw, 8);
+      applied++;
+    }
+    CHECK(aco_jit_predecode_slots(img_res.text, N, img_res.entry_pc, img_res.sbpf_version,
+                                  img_res.decoded) == ACO_JIT_SUCCESS);
+    uint32_t off_hot = 0, first_off_hot = 0;
+    for (uint32_t pc = N; pc-- > 0;) {
+      if (prof_all.hot_pc_bitmap[pc] && !spec.hot[pc]) { off_hot++; first_off_hot = pc; }
+    }
+    uint32_t res_bad = 0, res_first = 0;
+    for (uint32_t i = n_pats; i-- > 0;) {
+      if (!spec_host_matches_expected(&img_res, &env, &pats[i], &prof_res_all)) { res_bad++; res_first = i; }
+    }
+    for (uint32_t i = 0; i < n_pats && i < 2u; i++) host_vm_execute(&img_res, &env, &pats[i], &prof_res_seed, 0);
+    printf("[SPEC][SPEC-FILE] numSlots=%u entryPc=%u prefixSteps=%u patches=%u (applied=%u, skipped-on-pruned-slot=%u, "
+           "non-ja=%u, identical-to-text=%u) hot=%u/%u\n",
+           spec.num_slots, spec.entry_pc, spec.prefix_steps, spec.n_patches, applied, skipped_pruned,
+           not_ja, same_as_text, spec_hot, N);
+    printf("[SPEC][HOST] residual text vs original on the host VM: %u/%u inputs differ%s | "
+           "slots executed by these inputs but pruned by the spec: %u",
+           res_bad, n_pats, res_bad ? " (SPEC DOES NOT PRESERVE THESE INPUTS)" : "", off_hot);
+    if (res_bad) printf(" | first differing input index=%u", res_first);
+    if (off_hot) printf(" | first such pc=%u", first_off_hot);
+    printf("\n");
+    if (res_bad) any_bad = 1;
+    have_spec = 1;
+  }
+
+  /* 5. Configurations */
+  uint8_t *hot_all = (uint8_t *)malloc(N), *hot_entry = (uint8_t *)calloc(N, 1);
+  CHECK(hot_all && hot_entry);
+  memset(hot_all, 1, N);
+  hot_entry[img.entry_pc] = 1;
+
+  spec_cfg_t cfgs[SPEC_MAX_CFG];
+  memset(cfgs, 0, sizeof(cfgs));
+  uint32_t n_cfg = 0;
+  cfgs[n_cfg++] = (spec_cfg_t){.name = "base-static",  .patched = 0, .hot_src = SPEC_HOT_STATIC};
+  cfgs[n_cfg++] = (spec_cfg_t){.name = "base-profile", .patched = 0, .hot_src = SPEC_HOT_PROFILE};
+  if (have_spec) {
+    cfgs[n_cfg++] = (spec_cfg_t){.name = "spec-hotonly", .patched = 0, .hot_src = SPEC_HOT_TRJSPEC};
+    cfgs[n_cfg++] = (spec_cfg_t){.name = "spec",         .patched = 1, .hot_src = SPEC_HOT_TRJSPEC};
+    cfgs[n_cfg++] = (spec_cfg_t){.name = "spec-profile", .patched = 1, .hot_src = SPEC_HOT_PROFILE};
+  }
+  if (controls) {
+    cfgs[n_cfg++] = (spec_cfg_t){.name = "ctl-allhot", .patched = 0, .hot_src = SPEC_HOT_ALL};
+    cfgs[n_cfg++] = (spec_cfg_t){.name = "ctl-entry",  .patched = 0, .hot_src = SPEC_HOT_ENTRY};
+  }
+  if (only) {
+    uint32_t kept = 0;
+    for (uint32_t c = 0; c < n_cfg; c++) {
+      size_t nl = strlen(cfgs[c].name);
+      int keep = 0;
+      for (const char *q = only; q && *q; q = strchr(q, ',') ? strchr(q, ',') + 1 : NULL) {
+        if (strncmp(q, cfgs[c].name, nl) == 0 && (q[nl] == ',' || q[nl] == '\0')) keep = 1;
+      }
+      if (keep) cfgs[kept++] = cfgs[c];
+    }
+    n_cfg = kept;
+    if (n_cfg == 0) { fprintf(stderr, "[SPEC] --spec-only %s selects no configuration\n", only); return 64; }
+  }
+
+  vk_init();
+  static const char *hot_names[] = {"static(NULL)", "seed-profile", "trjspec-hot", "all-ones", "entry-only"};
+  for (uint32_t c = 0; c < n_cfg; c++) {
+    spec_cfg_t *cf = &cfgs[c];
+    const aco_program_image_t *im = cf->patched ? &img_res : &img;
+    const aco_profile_t *pr = (cf->hot_src == SPEC_HOT_PROFILE) ? (cf->patched ? &prof_res_seed : &prof_seed) : NULL;
+    const uint8_t *bm = (cf->hot_src == SPEC_HOT_TRJSPEC) ? spec.hot
+                      : (cf->hot_src == SPEC_HOT_ALL)     ? hot_all
+                      : (cf->hot_src == SPEC_HOT_ENTRY)   ? hot_entry : NULL;
+    spec_compile_tier1(im, pr, bm, max_hot, inline_cold, inc_dir, cf);
+    printf("[SPEC][COMPILE] cfg=%-12s text=%-8s hot=%-12s bitmap_slots=%5u | hot_fns=%3u hot_sbs=%4u hot_sccs=%4u "
+           "hot_loop_sccs=%3u hot_insns=%5u | transpile=%8.2f ms | glsl=%8zu B fnv=%016" PRIx64
+           " | spv=%8zu B fnv=%016" PRIx64 " glslang=%9.2f ms | pipeline_create=%9.2f ms\n",
+           cf->name, cf->patched ? "residual" : "original", hot_names[cf->hot_src], cf->raw_hot,
+           cf->st.hot_functions, cf->st.hot_superblocks, cf->st.hot_sccs, cf->st.hot_loop_sccs, cf->st.hot_insns,
+           cf->st.transpile_ms, cf->glsl_bytes, cf->glsl_fnv, cf->spv_bytes, cf->spv_fnv, cf->spv_ms, cf->pipe_ms);
+    printf("[SPEC][DRIVER]  cfg=%-12s", cf->name);
+    if (cf->n_drv == 0) printf(" (driver printed no SHADER STATS block; run with RADV_DEBUG=shaderstats)");
+    for (uint32_t k = 0; k < cf->n_drv; k++) printf(" | %s=%llu", cf->drv[k].name, cf->drv[k].value);
+    printf("\n");
+  }
+
+  /* Shared Tier-0 pipeline: chained cold-resume pass for slim Tier-1 (reads the bound Tier-0 table) */
+  VkPipeline t0 = VK_NULL_HANDLE;
+  if (!inline_cold) {
+    t0 = compile_aco_pipeline(&img, NULL, ACO_EMIT_TIER0_INTERP, 0, 1, 0, 0, inc_dir, "spec:tier0-cold-resume",
+                              NULL, NULL, NULL);
+  }
+  const aco_program_image_t *p_orig[1] = {&img}, *p_res[1] = {&img_res};
+  vk_buf_t pbuf_orig = build_prog_arena(p_orig, 1, &env);
+  vk_buf_t pbuf_res  = build_prog_arena(p_res, 1, &env);
+  packed_shared_t sh = build_shared_arena(pats, n_pats);
+  uint32_t stack_words = stack_bytes / 4u, heap_words = heap_bytes / 4u;
+  uint32_t priv_words = (sh.max_priv_words + 7u) & ~7u;
+  uint32_t rec_words = SPEC_REC_HDR + priv_words;
+  printf("[SPEC] lane layout: stack_words=%u frame_words=%u priv_words=%u heap_words=%u stride=%u words (%u B/lane)\n",
+         stack_words, frame_words, priv_words, heap_words, 32u + stack_words + frame_words + priv_words + heap_words,
+         4u * (32u + stack_words + frame_words + priv_words + heap_words));
+
+  /* 6. Parity: every configuration vs the host reference and vs base-static, lane by lane */
+  uint32_t *census = (uint32_t *)malloc((size_t)parity_lanes * rec_words * sizeof(uint32_t));
+  CHECK(census);
+  char first[512];
+  for (uint32_t c = 0; c < n_cfg; c++) {
+    spec_cfg_t *cf = &cfgs[c];
+    vk_buf_t pb = cf->patched ? pbuf_res : pbuf_orig;
+    cf->rec = (uint32_t *)malloc((size_t)parity_lanes * rec_words * sizeof(uint32_t));
+    CHECK(cf->rec);
+
+    /* Tier-1 pass alone: which lanes leave the compiled hot set? */
+    spec_capture_run(cf->pipe, VK_NULL_HANDLE, pb, &sh, pats, n_pats, parity_lanes, stack_words, heap_words,
+                     frame_words, inline_cold ? ACO_DISPATCH_FLAG_YIELD_ON_COLD : 0u, census);
+    cf->cold_lanes = 0;
+    cf->cold_pc    = 0;
+    for (uint32_t i = parity_lanes; i-- > 0;) {
+      const uint32_t *r = census + (size_t)i * rec_words;
+      if (r[1] == ACO_STATUS_YIELD_COLD) { cf->cold_lanes++; cf->cold_pc = r[28]; }
+    }
+
+    /* Full pass (Tier-1 + chained Tier-0 resume when slim) */
+    spec_capture_run(cf->pipe, t0, pb, &sh, pats, n_pats, parity_lanes, stack_words, heap_words,
+                     frame_words, 0u, cf->rec);
+    first[0] = '\0';
+    cf->host_bad = spec_parity_vs_host(cf->rec, rec_words, parity_lanes, pats, n_pats, &sh, first, sizeof(first));
+    printf("[SPEC][PARITY]  cfg=%-12s lanes=%u | vs host reference: %u mismatching lanes%s%s",
+           cf->name, parity_lanes, cf->host_bad, cf->host_bad ? " FIRST: " : "", cf->host_bad ? first : "");
+    if (c > 0) {
+      first[0] = '\0';
+      cf->base_bad = spec_parity_cfg(cf->rec, cfgs[0].rec, rec_words, parity_lanes, &cf->state_diff, first, sizeof(first));
+      printf(" | vs %s (status, CU, r0, ret_len, all private-segment bytes): %u mismatching lanes%s%s"
+             " | lanes whose stack/frames/heap scratch differs: %u",
+             cfgs[0].name, cf->base_bad, cf->base_bad ? " FIRST: " : "", cf->base_bad ? first : "", cf->state_diff);
+    }
+    printf(" | Tier-1 pass left %u/%u lanes at ACO_STATUS_YIELD_COLD", cf->cold_lanes, parity_lanes);
+    if (cf->cold_lanes) {
+      printf(" (first at pc=%u, in-spec-hot=%s)", cf->cold_pc,
+             have_spec && cf->cold_pc < N ? (spec.hot[cf->cold_pc] ? "yes" : "no") : "n/a");
+    }
+    printf("\n");
+    if (cf->host_bad || cf->base_bad) any_bad = 1;
+  }
+  free(census);
+
+  /* 7. Throughput: rounds interleave the configurations (rotating the start); best-of-all-reps and
+        median-of-round-medians are both reported, with every round's median shown.
+        run_gpu_batch_bench re-verifies every lane against the host reference and exits on a
+        mismatch, so configurations that already failed host parity are not timed. */
+  for (uint32_t si = 0; si < n_sizes; si++) {
+    uint32_t n = sizes[si];
+    if (n == 0u) continue;
+    double meds[SPEC_MAX_CFG][SPEC_MAX_ROUNDS];
+    memset(meds, 0, sizeof(meds));
+    uint64_t total_cu = 0;
+    for (uint32_t i = 0; i < n; i++) total_cu += (uint64_t)(pats[i % n_pats].initial_cu - pats[i % n_pats].exp_cu_left);
+    for (uint32_t c = 0; c < n_cfg; c++) cfgs[c].best_ms[si] = 0.0;
+    /* One untimed warm-up call per configuration: the first calls at a new batch size have been
+       measured 2-3x slow irrespective of the shader, so they are kept out of the statistics. */
+    for (uint32_t c = 0; c < n_cfg; c++) {
+      if (cfgs[c].host_bad) continue;
+      run_gpu_batch_bench(cfgs[c].pipe, VK_NULL_HANDLE, t0, cfgs[c].patched ? pbuf_res : pbuf_orig,
+                          &sh, pats, n_pats, n, stack_words, heap_words, frame_words, 0u, 0u, reps);
+    }
+    for (uint32_t rd = 0; rd < rounds; rd++) {
+      for (uint32_t k = 0; k < n_cfg; k++) {
+        uint32_t c = (k + rd) % n_cfg;
+        spec_cfg_t *cf = &cfgs[c];
+        if (cf->host_bad) continue;
+        gpu_bench_res_t r = run_gpu_batch_bench(cf->pipe, VK_NULL_HANDLE, t0, cf->patched ? pbuf_res : pbuf_orig,
+                                                &sh, pats, n_pats, n, stack_words, heap_words, frame_words,
+                                                0u, 0u, reps);
+        meds[c][rd] = r.kernel_med_ms;
+        if (getenv("ACO_SPEC_TRACE")) { /* per-call line with a wall-clock stamp, for correlating noise */
+          struct timespec ts;
+          clock_gettime(CLOCK_REALTIME, &ts);
+          printf("[SPEC][CALL]    t=%.3f cfg=%-12s n=%6u round=%u | kernel median=%.4f ms best=%.4f ms | wall median=%.4f ms\n",
+                 (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec, cf->name, n, rd, r.kernel_med_ms, r.kernel_best_ms,
+                 r.wall_med_ms);
+        }
+        if (rd == 0u || r.kernel_best_ms < cf->best_ms[si]) cf->best_ms[si] = r.kernel_best_ms;
+      }
+    }
+    for (uint32_t c = 0; c < n_cfg; c++) {
+      if (!cfgs[c].host_bad) cfgs[c].med_ms[si] = median_ms(meds[c], rounds);
+    }
+    for (uint32_t c = 0; c < n_cfg; c++) {
+      spec_cfg_t *cf = &cfgs[c];
+      if (cf->host_bad) {
+        printf("[SPEC][BENCH]   cfg=%-12s n=%6u | not timed (host parity failed)\n", cf->name, n);
+        continue;
+      }
+      printf("[SPEC][BENCH]   cfg=%-12s n=%6u | kernel best=%9.4f ms median=%9.4f ms | best: %8.3f Mtx/s %7.2f GCU/s | "
+             "median: %8.3f Mtx/s %7.2f GCU/s",
+             cf->name, n, cf->best_ms[si], cf->med_ms[si],
+             (double)n / (cf->best_ms[si] * 1000.0), (double)total_cu / (cf->best_ms[si] * 1e6),
+             (double)n / (cf->med_ms[si] * 1000.0), (double)total_cu / (cf->med_ms[si] * 1e6));
+      double lo = meds[c][0], hi = meds[c][0];
+      printf(" | per-round medians ms:");
+      for (uint32_t rd = 0; rd < rounds; rd++) {
+        printf(" %.4f", meds[c][rd]);
+        if (meds[c][rd] < lo) lo = meds[c][rd];
+        if (meds[c][rd] > hi) hi = meds[c][rd];
+      }
+      printf(" (max/min %.3f)", hi / lo);
+      for (uint32_t ref = 0; ref < n_cfg; ref++) {
+        if (ref == c || cfgs[ref].host_bad || cfgs[ref].patched) continue;
+        printf(" | speedup vs %s: best %.3fx median %.3fx", cfgs[ref].name,
+               cfgs[ref].best_ms[si] / cf->best_ms[si], cfgs[ref].med_ms[si] / cf->med_ms[si]);
+      }
+      printf("\n");
+    }
+
+    /* Paired timing: per round one allocation shared by all configurations */
+    if (paired_reps > 0u) {
+      double pm[SPEC_MAX_ROUNDS][SPEC_MAX_CFG];
+      memset(pm, 0, sizeof(pm));
+      for (uint32_t rd = 0; rd < rounds; rd++) {
+        spec_paired_round(cfgs, n_cfg, t0, pbuf_orig, pbuf_res, &sh, pats, n_pats, n, stack_words, heap_words,
+                          frame_words, paired_reps, rd, pm[rd]);
+      }
+      double col[SPEC_MAX_ROUNDS];
+      for (uint32_t c = 0; c < n_cfg; c++) {
+        if (cfgs[c].host_bad) continue;
+        for (uint32_t rd = 0; rd < rounds; rd++) col[rd] = pm[rd][c];
+        cfgs[c].pair_ms[si] = median_ms(col, rounds);
+      }
+      for (uint32_t c = 0; c < n_cfg; c++) {
+        spec_cfg_t *cf = &cfgs[c];
+        if (cf->host_bad) continue;
+        printf("[SPEC][PAIRED]  cfg=%-12s n=%6u | kernel median-of-rounds=%9.4f ms | %8.3f Mtx/s %7.2f GCU/s | "
+               "per-round medians ms:",
+               cf->name, n, cf->pair_ms[si], (double)n / (cf->pair_ms[si] * 1000.0),
+               (double)total_cu / (cf->pair_ms[si] * 1e6));
+        for (uint32_t rd = 0; rd < rounds; rd++) printf(" %.4f", pm[rd][c]);
+        for (uint32_t ref = 0; ref < n_cfg; ref++) {
+          if (ref == c || cfgs[ref].host_bad || cfgs[ref].patched) continue;
+          /* same-allocation statistics: per-round ratio and difference, then the median over rounds */
+          double ratio[SPEC_MAX_ROUNDS], diff[SPEC_MAX_ROUNDS];
+          for (uint32_t rd = 0; rd < rounds; rd++) {
+            ratio[rd] = pm[rd][ref] / pm[rd][c];
+            diff[rd]  = pm[rd][c] - pm[rd][ref];
+          }
+          printf(" | vs %s: speedup %.3fx, delta %+.4f ms", cfgs[ref].name,
+                 median_ms(ratio, rounds), median_ms(diff, rounds));
+        }
+        printf("\n");
+      }
+    }
+  }
+
+  printf("[SPEC] RESULT: %s\n", any_bad ? "PARITY FAILURES REPORTED ABOVE" : "all configurations lane-exact");
+
+  for (uint32_t c = 0; c < n_cfg; c++) {
+    vkDestroyPipeline(g_vk.device, cfgs[c].pipe, NULL);
+    free(cfgs[c].rec);
+  }
+  if (t0 != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.device, t0, NULL);
+  vk_free_buf(&pbuf_orig);
+  vk_free_buf(&pbuf_res);
+  free_packed_shared(&sh);
+  free_patterns(pats, n_pats);
+  aco_jit_profile_free(&prof_all);
+  aco_jit_profile_free(&prof_seed);
+  aco_jit_profile_free(&prof_res_all);
+  aco_jit_profile_free(&prof_res_seed);
+  trjspec_free(&spec);
+  free(hot_all);
+  free(hot_entry);
+  aco_jit_free_image(&img);
+  aco_jit_free_image(&img_res);
+  free(elf);
+  vkDestroyDescriptorPool(g_vk.device, g_vk.dpool, NULL);
+  vkDestroyPipelineLayout(g_vk.device, g_vk.layout, NULL);
+  vkDestroyDescriptorSetLayout(g_vk.device, g_vk.dsl, NULL);
+  vkDestroyQueryPool(g_vk.device, g_vk.queries, NULL);
+  vkDestroyCommandPool(g_vk.device, g_vk.pool, NULL);
+  vkDestroyDevice(g_vk.device, NULL);
+  vkDestroyInstance(g_vk.instance, NULL);
+  return any_bad ? 3 : 0;
+}
+
+/* =========================================================================
    Main Orchestrator
    ========================================================================= */
+
+/* Suite selection: `--suites <letters>` (default: all that their inputs allow).
+     t spl_token   f spl_token_2022 (fee)   d dammHkt7jm   p raydium_cpmm (crypto service)
+     c two-hop CPI k cold fallback / yield / return data   s 24-block span
+     q shared-base quote batches */
+static const char *g_suites = NULL;
+static int g_compile_only = 0; /* `--compile-only`: build every pipeline the inputs allow, run nothing */
+static int want_suite(char ch) { return !g_compile_only && (!g_suites || strchr(g_suites, ch) != NULL); }
+
+/* One contract's two timed runs: kernel-only figures, then what a batch costs a caller that
+   starts from its own inputs and ends with every lane's (status, cu, r0) in host memory. */
+static void print_bench_pair(const char            *name,
+                             uint32_t               n,
+                             const gpu_bench_res_t *r0,
+                             const gpu_bench_res_t *r1,
+                             double                 c1,
+                             double                 c8,
+                             int                    in_swaps) {
+  double rate1 = in_swaps ? (double)n / r1->kernel_med_ms : r1->mtx_s;
+  printf("[BENCH] %-22s n=%6u | Tier0=%8.4f ms (%6.2f GCU/s) | Tier1=%8.4f ms (%6.2f GCU/s, peak %6.2f, %8.2f %s) | "
+         "T1_vs_T0=%5.2fx | CPU1T=%.3f ms (%.1fx) CPU8T=%.3f ms (%.1fx) | mismatches=0\n",
+         name, n, r0->kernel_med_ms, r0->gcu_s, r1->kernel_med_ms, r1->gcu_s, r1->peak_gcu_s,
+         rate1, in_swaps ? "k calls/s" : "Mtx/s",
+         r0->kernel_med_ms / r1->kernel_med_ms,
+         c1, c1 > 0 ? c1 / r1->kernel_med_ms : 0.0,
+         c8, c8 > 0 ? c8 / r1->kernel_med_ms : 0.0);
+  for (int t = 0; t < 2; t++) {
+    const gpu_bench_res_t *r = t ? r1 : r0;
+    printf("[E2E]   %-22s n=%6u | Tier%d full-arena path: %6u B/lane up+down | pack=%9.3f ms + submit..idle=%9.3f ms "
+           "+ scan=%7.3f ms = %9.3f ms -> %10.1f k calls/s host-to-host (kernel alone %10.1f k/s, %5.1fx) | drain=%u\n",
+           name, n, t, r->lane_bytes, r->pack_ms, r->wall_med_ms, r->scan_ms, r->e2e_ms,
+           (double)n / r->e2e_ms, (double)n / r->kernel_med_ms, r->e2e_ms / r->kernel_med_ms,
+           r->drain_rounds);
+  }
+  if (r1->parked_cold || r1->parked_crypto || r0->parked_crypto) {
+    /* Counted over the first chunk, which is the whole batch unless the arena had to be split */
+    printf("[COVER] %-22s n=%6u | Tier1 alone left %u lanes cold-parked and %u crypto-parked; "
+           "Tier0 alone left %u crypto-parked\n",
+           name, n, r1->parked_cold, r1->parked_crypto, r0->parked_crypto);
+    if (r1->parked_cold) {
+      printf("[COVER] %-22s          cold exits by pc:", name);
+      for (int k = 0; k < 8 && r1->cold_pc_n[k]; k++) printf(" pc=%u x%u", r1->cold_pc[k], r1->cold_pc_n[k]);
+      printf("\n");
+    }
+  }
+}
 
 int main(int argc, char **argv) {
   setbuf(stdout, NULL);
@@ -3203,8 +4979,11 @@ int main(int argc, char **argv) {
   const char *router_elf  = NULL;
   const char *trjitt_lib  = NULL;
   const char *inc_dir     = ".";
+  int         hybrid      = 0;       /* Tier-1 with the in-shader cold interpreter instead of slim + chained Tier-0 */
+  uint32_t    max_lanes   = 262144u; /* cap on batch sizes (quick checks) */
+  const char *stat_comp   = NULL;
+  uint32_t    hot_budget  = 0;       /* `--hot-budget N`: Tier-1 instruction budget for every contract (0: per-contract defaults) */
 
-  int only_cpi = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--corpus") == 0 && i + 1 < argc)         corpus_dir     = argv[++i];
     else if (strcmp(argv[i], "--records") == 0 && i + 1 < argc)   records_dir    = argv[++i];
@@ -3212,11 +4991,39 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[i], "--trjitt") == 0 && i + 1 < argc)    trjitt_lib     = argv[++i];
     else if (strcmp(argv[i], "--include") == 0 && i + 1 < argc)   inc_dir        = argv[++i];
     else if (strcmp(argv[i], "--dump-spv") == 0 && i + 1 < argc)  g_dump_spv_dir = argv[++i];
-    else if (strcmp(argv[i], "--only-cpi") == 0)                  only_cpi       = 1;
+    else if (strcmp(argv[i], "--suites") == 0 && i + 1 < argc)    g_suites       = argv[++i];
+    else if (strcmp(argv[i], "--max-lanes") == 0 && i + 1 < argc) max_lanes      = (uint32_t)strtoul(argv[++i], NULL, 10);
+    else if (strcmp(argv[i], "--hybrid") == 0)                    hybrid         = 1;
+    else if (strcmp(argv[i], "--compile-only") == 0)              g_compile_only = 1;
+    else if (strcmp(argv[i], "--stat-comp") == 0 && i + 1 < argc) stat_comp      = argv[++i];
+    else if (strcmp(argv[i], "--hot-budget") == 0 && i + 1 < argc) hot_budget    = (uint32_t)strtoul(argv[++i], NULL, 10);
   }
+  if (spec_bench_requested(argc, argv)) return run_trjspec_bench(argc, argv, inc_dir);
 
   try_load_trjitt_lib(trjitt_lib);
   vk_init();
+  const int slim = !hybrid;
+
+  /* `--stat-comp <file.comp>`: build one GLSL compute shader as a Wave32 pipeline and print the
+     driver's static cost for it (run with RADV_DEBUG=shaderstats). For tuning emitted code. */
+  if (stat_comp) {
+    size_t gl = 0;
+    uint8_t *g = read_binary_file(stat_comp, &gl);
+    CHECK(g);
+    uint32_t *spv = NULL;
+    size_t spv_bytes = 0;
+    double spv_ms = 0, aco_ms = 0;
+    CHECK(aco_jit_compile_spirv((const char *)g, gl, inc_dir, "glslangValidator",
+                                &spv, &spv_bytes, &spv_ms) == ACO_JIT_SUCCESS);
+    pipe_stats_t ps;
+    VkPipeline sp = vk_create_wave32_pipeline_stats(spv, spv_bytes, &aco_ms, &ps);
+    printf("[STAT] %s | glsl=%zu B | spv=%zu B (%.2f ms) | aco=%.2f ms", stat_comp, gl, spv_bytes, spv_ms, aco_ms);
+    print_pipe_stats(&ps, 0);
+    vkDestroyPipeline(g_vk.device, sp, NULL);
+    free(spv);
+    free(g);
+    return 0;
+  }
 
   /* Mainnet slot 482,653,434 exact Clock & standard Rent sysvars */
   host_sys_env_t env = {
@@ -3239,14 +5046,18 @@ int main(int argc, char **argv) {
   CHECK(aco_jit_load_elf(b_2022, sz_2022, k_token_2022_id, &img_2022) == ACO_JIT_SUCCESS);
 
   aco_profile_t prof_spl, prof_2022;
-  host_pattern_t *pats_spl  = build_token_transfer_patterns(&img_spl,  &env, 0, 256u, &prof_spl);
-  host_pattern_t *pats_2022 = build_token_transfer_patterns(&img_2022, &env, 1, 256u, &prof_2022);
+  host_pattern_t *pats_spl  = build_token_transfer_patterns(&img_spl,  &env, 0, 256u, &prof_spl, 0u);
+  host_pattern_t *pats_2022 = build_token_transfer_patterns(&img_2022, &env, 1, 256u, &prof_2022, 0u);
 
-  printf("\n=== Suite 1: Shader Compilation & High-Occupancy Mainnet Contract Throughput ===\n");
-  VkPipeline t0_spl  = compile_aco_pipeline(&img_spl,  NULL,       ACO_EMIT_TIER0_INTERP,  0,    0, 0, inc_dir, "spl_token.so",      NULL, NULL, NULL);
-  VkPipeline t1_spl  = compile_aco_pipeline(&img_spl,  &prof_spl,  ACO_EMIT_TIER1_ACO_HOT, 2048, 0, 0, inc_dir, "spl_token.so",      NULL, NULL, NULL);
-  VkPipeline t0_2022 = compile_aco_pipeline(&img_2022, NULL,       ACO_EMIT_TIER0_INTERP,  0,    0, 0, inc_dir, "spl_token_2022.so", NULL, NULL, NULL);
-  VkPipeline t1_2022 = compile_aco_pipeline(&img_2022, &prof_2022, ACO_EMIT_TIER1_ACO_HOT, 2048, 0, 0, inc_dir, "spl_token_2022.so", NULL, NULL, NULL);
+  printf("\n=== Suite 1: Shader Compilation & High-Occupancy Mainnet Contract Throughput (Tier-1 %s) ===\n",
+         slim ? "slim hot + chained Tier-0 cold fallback" : "hybrid with in-shader cold interpreter");
+  VkPipeline t0_spl  = compile_aco_pipeline(&img_spl,  NULL,       ACO_EMIT_TIER0_INTERP,  0,    1,      0, 0, inc_dir, "spl_token.so",      NULL, NULL, NULL);
+  VkPipeline t1_spl  = compile_aco_pipeline(&img_spl,  &prof_spl,  ACO_EMIT_TIER1_ACO_HOT, hot_budget ? hot_budget : 2048, hybrid, 0, 0, inc_dir, "spl_token.so",      NULL, NULL, NULL);
+  VkPipeline t0_2022 = compile_aco_pipeline(&img_2022, NULL,       ACO_EMIT_TIER0_INTERP,  0,    1,      0, 0, inc_dir, "spl_token_2022.so", NULL, NULL, NULL);
+  VkPipeline t1_2022 = compile_aco_pipeline(&img_2022, &prof_2022, ACO_EMIT_TIER1_ACO_HOT, hot_budget ? hot_budget : 2048, hybrid, 0, 0, inc_dir, "spl_token_2022.so", NULL, NULL, NULL);
+  /* Cold fallback handed to a Tier-1 run: its Tier-0 when slim, none when the interpreter is inlined */
+  VkPipeline fb_spl  = slim ? t0_spl  : VK_NULL_HANDLE;
+  VkPipeline fb_2022 = slim ? t0_2022 : VK_NULL_HANDLE;
 
   const aco_program_image_t *p1_spl[1]  = {&img_spl};
   const aco_program_image_t *p1_2022[1] = {&img_2022};
@@ -3262,161 +5073,226 @@ int main(int argc, char **argv) {
   }
 
   const uint32_t batch_sizes[] = {4096u, 16384u, 65536u, 262144u};
-  for (size_t bi = 0; !only_cpi && bi < 4; bi++) {
+  for (size_t bi = 0; want_suite('t') && bi < 4; bi++) {
     uint32_t n = batch_sizes[bi];
-    gpu_bench_res_t r0 = run_gpu_batch_bench(t0_spl, pbuf_spl, &sh_spl, pats_spl, 256u, n, 3072u, 0u, 96u, 0u, 0u, 11u);
-    gpu_bench_res_t r1 = run_gpu_batch_bench(t1_spl, pbuf_spl, &sh_spl, pats_spl, 256u, n, 3072u, 0u, 96u, 0u, 0u, 11u);
+    if (n > max_lanes) break;
+    gpu_bench_res_t r0 = run_gpu_batch_bench(t0_spl, VK_NULL_HANDLE, VK_NULL_HANDLE, pbuf_spl, &sh_spl, pats_spl, 256u, n, 3072u, 0u, 96u, 0u, 0u, 11u);
+    gpu_bench_res_t r1 = run_gpu_batch_bench(t1_spl, VK_NULL_HANDLE, fb_spl,         pbuf_spl, &sh_spl, pats_spl, 256u, n, 3072u, 0u, 96u, 0u, 0u, 11u);
     double c1 = 0.0, c8 = 0.0;
     if (jit_spl && n <= 65536u) {
       c1 = bench_cpu_threads(jit_spl, &img_spl, &env, pats_spl, 256u, n, 1, 5);
       c8 = bench_cpu_threads(jit_spl, &img_spl, &env, pats_spl, 256u, n, 8, 5);
     }
-    printf("[BENCH] %-22s n=%6u | Tier0=%7.4f ms (%6.2f GCU/s) | Tier1-ACO=%7.4f ms (%6.2f GCU/s, peak %6.2f, %7.2f Mtx/s) | "
-           "ACO_vs_T0=%5.2fx | CPU1T=%.3f ms (%.1fx) CPU8T=%.3f ms (%.1fx) | mismatches=0\n",
-           "spl_token.so", n, r0.kernel_med_ms, r0.gcu_s, r1.kernel_med_ms, r1.gcu_s, r1.peak_gcu_s, r1.mtx_s,
-           r0.kernel_med_ms / r1.kernel_med_ms,
-           c1, c1 > 0 ? c1 / r1.kernel_med_ms : 0.0,
-           c8, c8 > 0 ? c8 / r1.kernel_med_ms : 0.0);
+    print_bench_pair("spl_token.so", n, &r0, &r1, c1, c8, 0);
   }
 
-  for (size_t bi = 0; !only_cpi && bi < 4; bi++) {
+  for (size_t bi = 0; want_suite('f') && bi < 4; bi++) {
     uint32_t n = batch_sizes[bi];
-    gpu_bench_res_t r0 = run_gpu_batch_bench(t0_2022, pbuf_2022, &sh_2022, pats_2022, 256u, n, 8192u, 8192u, 192u, 0u, 0u, 11u);
-    gpu_bench_res_t r1 = run_gpu_batch_bench(t1_2022, pbuf_2022, &sh_2022, pats_2022, 256u, n, 8192u, 8192u, 192u, 0u, 0u, 11u);
+    if (n > max_lanes) break;
+    gpu_bench_res_t r0 = run_gpu_batch_bench(t0_2022, VK_NULL_HANDLE, VK_NULL_HANDLE, pbuf_2022, &sh_2022, pats_2022, 256u, n, 8192u, 8192u, 192u, 0u, 0u, 11u);
+    gpu_bench_res_t r1 = run_gpu_batch_bench(t1_2022, VK_NULL_HANDLE, fb_2022,        pbuf_2022, &sh_2022, pats_2022, 256u, n, 8192u, 8192u, 192u, 0u, 0u, 11u);
     double c1 = 0.0, c8 = 0.0;
     if (jit_2022 && n <= 65536u) {
       c1 = bench_cpu_threads(jit_2022, &img_2022, &env, pats_2022, 256u, n, 1, 5);
       c8 = bench_cpu_threads(jit_2022, &img_2022, &env, pats_2022, 256u, n, 8, 5);
     }
-    printf("[BENCH] %-22s n=%6u | Tier0=%7.4f ms (%6.2f GCU/s) | Tier1-ACO=%7.4f ms (%6.2f GCU/s, peak %6.2f, %7.3f Mtx/s) | "
-           "ACO_vs_T0=%5.2fx | CPU1T=%.3f ms (%.1fx) CPU8T=%.3f ms (%.1fx) | mismatches=0\n",
-           "spl_token_2022.so(fee)", n, r0.kernel_med_ms, r0.gcu_s, r1.kernel_med_ms, r1.gcu_s, r1.peak_gcu_s, r1.mtx_s,
-           r0.kernel_med_ms / r1.kernel_med_ms,
-           c1, c1 > 0 ? c1 / r1.kernel_med_ms : 0.0,
-           c8, c8 > 0 ? c8 / r1.kernel_med_ms : 0.0);
+    print_bench_pair("spl_token_2022.so(fee)", n, &r0, &r1, c1, c8, 0);
   }
 
   /* Optional Mainnet SVMRUN04 DeFi AMM Contracts: dammHkt7jm (Meteora) & raydium_cpmm.so */
-  int has_svmr = 0;
+  int has_damm = 0, has_cpmm = 0;
   aco_program_image_t img_damm = {0}, img_cpmm = {0};
   aco_profile_t       prof_damm = {0}, prof_cpmm = {0};
   host_pattern_t     *pats_damm = NULL, *pats_cpmm = NULL;
   uint32_t            n_damm = 0, n_cpmm = 0;
   VkPipeline          t0_damm = VK_NULL_HANDLE, t1_damm = VK_NULL_HANDLE;
   VkPipeline          t0_cpmm = VK_NULL_HANDLE, t1_cpmm = VK_NULL_HANDLE;
+  VkPipeline          crypto_pipe = VK_NULL_HANDLE;
   vk_buf_t            pbuf_damm = {0}, pbuf_cpmm = {0};
   packed_shared_t     sh_damm = {0}, sh_cpmm = {0};
+  int                 have_records = (records_dir && *records_dir);
 
-  if (!only_cpi && records_dir && *records_dir) {
-    char p_damm[512], p_cpmm[512];
+  if (have_records && (g_compile_only || want_suite('d') || want_suite('s') || want_suite('q'))) {
+    char p_damm[512];
     snprintf(p_damm, sizeof(p_damm), "%s/elf/dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN.so", records_dir);
-    snprintf(p_cpmm, sizeof(p_cpmm), "%s/elf/CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C.so", records_dir);
-    size_t sz_damm = 0, sz_cpmm = 0;
+    size_t sz_damm = 0;
     uint8_t *b_damm = read_binary_file(p_damm, &sz_damm);
-    uint8_t *b_cpmm = read_binary_file(p_cpmm, &sz_cpmm);
-    CHECK(b_damm && b_cpmm);
-
+    CHECK(b_damm);
     CHECK(aco_jit_load_elf(b_damm, sz_damm, NULL, &img_damm) == ACO_JIT_SUCCESS);
-    CHECK(aco_jit_load_elf(b_cpmm, sz_cpmm, NULL, &img_cpmm) == ACO_JIT_SUCCESS);
 
-    /* Load ALL 1,526 real mainnet Meteora DAMM swaps + all 8 non-CPI Raydium CPMM swaps! */
+    /* Every CPI-free dammHkt7jm invocation captured in the slot (1,526 of them) */
     pats_damm = load_svmrun04_patterns(records_dir, "dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN",
                                        &img_damm, &env, 1526u, &n_damm, &prof_damm);
+    CHECK(n_damm == 1526u);
+    has_damm = 1;
+
+    t0_damm = compile_aco_pipeline(&img_damm, NULL,       ACO_EMIT_TIER0_INTERP,  0,    1,      1, 0, inc_dir, "dammHkt7jm(Meteora)", NULL, NULL, NULL);
+    t1_damm = compile_aco_pipeline(&img_damm, &prof_damm, ACO_EMIT_TIER1_ACO_HOT, hot_budget ? hot_budget : 1024, hybrid, 1, 0, inc_dir, "dammHkt7jm(Meteora)", NULL, NULL, NULL);
+    VkPipeline fb_damm = slim ? t0_damm : VK_NULL_HANDLE;
+    const aco_program_image_t *p1_damm[1] = {&img_damm};
+    pbuf_damm = build_prog_arena(p1_damm, 1, &env);
+    sh_damm   = build_shared_arena(pats_damm, 64u);
+
+    if (want_suite('d')) {
+      void *jit_damm = NULL;
+      if (g_trjitt.handle) CHECK(g_trjitt.compile_mode(b_damm, sz_damm, 2u /* QUICK */, &jit_damm) == 0);
+
+      /* A. The slot's batch as captured: all 1,526 distinct invocations */
+      if (1526u <= max_lanes) {
+        packed_shared_t sh_damm_full = build_shared_arena(pats_damm, 1526u);
+        uint32_t n = 1526u;
+        gpu_bench_res_t r0 = run_gpu_batch_bench(t0_damm, VK_NULL_HANDLE, VK_NULL_HANDLE, pbuf_damm, &sh_damm_full, pats_damm, 1526u, n, 24576u, 8192u, 384u, 32u, 0u, 11u);
+        gpu_bench_res_t r1 = run_gpu_batch_bench(t1_damm, VK_NULL_HANDLE, fb_damm,        pbuf_damm, &sh_damm_full, pats_damm, 1526u, n, 24576u, 8192u, 384u, 32u, 0u, 11u);
+        double c1 = jit_damm ? bench_cpu_threads(jit_damm, &img_damm, &env, pats_damm, 1526u, n, 1, 5) : 0.0;
+        double c8 = jit_damm ? bench_cpu_threads(jit_damm, &img_damm, &env, pats_damm, 1526u, n, 8, 5) : 0.0;
+        print_bench_pair("dammHkt7jm(slot-exact)", n, &r0, &r1, c1, c8, 1);
+        free_packed_shared(&sh_damm_full);
+      }
+
+      /* B. Scaled batches over a 64-pattern working set */
+      const uint32_t damm_sizes[] = {4096u, 16384u, 65536u};
+      for (size_t bi = 0; bi < 3; bi++) {
+        uint32_t n = damm_sizes[bi];
+        if (n > max_lanes) break;
+        gpu_bench_res_t r0 = run_gpu_batch_bench(t0_damm, VK_NULL_HANDLE, VK_NULL_HANDLE, pbuf_damm, &sh_damm, pats_damm, 64u, n, 24576u, 8192u, 384u, 32u, 0u, 7u);
+        gpu_bench_res_t r1 = run_gpu_batch_bench(t1_damm, VK_NULL_HANDLE, fb_damm,        pbuf_damm, &sh_damm, pats_damm, 64u, n, 24576u, 8192u, 384u, 32u, 0u, 7u);
+        double c1 = (jit_damm && n <= 16384u) ? bench_cpu_threads(jit_damm, &img_damm, &env, pats_damm, 64u, n, 1, 3) : 0.0;
+        double c8 = (jit_damm && n <= 16384u) ? bench_cpu_threads(jit_damm, &img_damm, &env, pats_damm, 64u, n, 8, 3) : 0.0;
+        print_bench_pair("dammHkt7jm(Meteora)", n, &r0, &r1, c1, c8, 1);
+      }
+      if (jit_damm) g_trjitt.free_prog(jit_damm);
+    }
+    free(b_damm);
+  }
+
+  if (have_records && (g_compile_only || want_suite('p') || want_suite('s') || want_suite('q'))) {
+    char p_cpmm[512];
+    snprintf(p_cpmm, sizeof(p_cpmm), "%s/elf/CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C.so", records_dir);
+    size_t sz_cpmm = 0;
+    uint8_t *b_cpmm = read_binary_file(p_cpmm, &sz_cpmm);
+    CHECK(b_cpmm);
+    CHECK(aco_jit_load_elf(b_cpmm, sz_cpmm, NULL, &img_cpmm) == ACO_JIT_SUCCESS);
     pats_cpmm = load_svmrun04_patterns(records_dir, "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
                                        &img_cpmm, &env, 16u, &n_cpmm, &prof_cpmm);
-    CHECK(n_damm == 1526u && n_cpmm == 8u);
-    has_svmr = 1;
+    CHECK(n_cpmm == 8u);
+    has_cpmm = 1;
 
-    /* Use a compact 128-pattern subset for high-lane tiled dispatches so SharedArena stays L3-resident,
-       AND also verify & benchmark the FULL 1,526-call native mainnet block! */
-    t0_damm = compile_aco_pipeline(&img_damm, NULL,       ACO_EMIT_TIER0_INTERP,  0,    1, 0, inc_dir, "dammHkt7jm(Meteora)", NULL, NULL, NULL);
-    t1_damm = compile_aco_pipeline(&img_damm, &prof_damm, ACO_EMIT_TIER1_ACO_HOT, 1024, 1, 0, inc_dir, "dammHkt7jm(Meteora)", NULL, NULL, NULL);
-
-    t0_cpmm = compile_aco_pipeline(&img_cpmm, NULL,       ACO_EMIT_TIER0_INTERP,  0,    0, 1, inc_dir, "raydium_cpmm.so", NULL, NULL, NULL);
-    t1_cpmm = compile_aco_pipeline(&img_cpmm, &prof_cpmm, ACO_EMIT_TIER1_ACO_HOT, 1024, 0, 1, inc_dir, "raydium_cpmm.so", NULL, NULL, NULL);
-
-    const aco_program_image_t *p1_damm[1] = {&img_damm};
+    /* Neither tier carries SHA-256 / Ed25519 code: sol_try_find_program_address parks the lane at
+       ACO_STATUS_YIELD_CRYPTO and the shared crypto service pipeline runs it in the same command buffer. */
+    crypto_pipe = compile_crypto_service_pipeline(inc_dir);
+    t0_cpmm = compile_aco_pipeline(&img_cpmm, NULL,       ACO_EMIT_TIER0_INTERP,  0,    1,      0, 0, inc_dir, "raydium_cpmm.so", NULL, NULL, NULL);
+    t1_cpmm = compile_aco_pipeline(&img_cpmm, &prof_cpmm, ACO_EMIT_TIER1_ACO_HOT, hot_budget ? hot_budget : 1024, hybrid, 0, 0, inc_dir, "raydium_cpmm.so", NULL, NULL, NULL);
+    VkPipeline fb_cpmm = slim ? t0_cpmm : VK_NULL_HANDLE;
     const aco_program_image_t *p1_cpmm[1] = {&img_cpmm};
-    pbuf_damm = build_prog_arena(p1_damm, 1, &env);
     pbuf_cpmm = build_prog_arena(p1_cpmm, 1, &env);
+    sh_cpmm   = build_shared_arena(pats_cpmm, n_cpmm);
 
-    /* A. Exact Full Mainnet Slot 482,653,434 Batch: ALL 1,526 distinct real mainnet Meteora invocations! */
-    packed_shared_t sh_damm_full = build_shared_arena(pats_damm, 1526u);
-    void *jit_damm = NULL, *jit_cpmm = NULL;
-    if (g_trjitt.handle) {
-      CHECK(g_trjitt.compile_mode(b_damm, sz_damm, 2u /* QUICK */, &jit_damm) == 0);
-      CHECK(g_trjitt.compile_mode(b_cpmm, sz_cpmm, 2u /* QUICK */, &jit_cpmm) == 0);
+    if (want_suite('p')) {
+      void *jit_cpmm = NULL;
+      if (g_trjitt.handle) CHECK(g_trjitt.compile_mode(b_cpmm, sz_cpmm, 2u /* QUICK */, &jit_cpmm) == 0);
+      const uint32_t cpmm_sizes[] = {4096u, 16384u};
+      for (size_t bi = 0; bi < 2; bi++) {
+        uint32_t n = cpmm_sizes[bi];
+        if (n > max_lanes) break;
+        gpu_bench_res_t r0 = run_gpu_batch_bench(t0_cpmm, crypto_pipe, VK_NULL_HANDLE, pbuf_cpmm, &sh_cpmm, pats_cpmm, n_cpmm, n, 24576u, 8192u, 460u, 0u, 0u, 7u);
+        gpu_bench_res_t r1 = run_gpu_batch_bench(t1_cpmm, crypto_pipe, fb_cpmm,        pbuf_cpmm, &sh_cpmm, pats_cpmm, n_cpmm, n, 24576u, 8192u, 460u, 0u, 0u, 7u);
+        double c1 = (jit_cpmm && n <= 4096u) ? bench_cpu_threads(jit_cpmm, &img_cpmm, &env, pats_cpmm, n_cpmm, n, 1, 3) : 0.0;
+        double c8 = (jit_cpmm && n <= 4096u) ? bench_cpu_threads(jit_cpmm, &img_cpmm, &env, pats_cpmm, n_cpmm, n, 8, 3) : 0.0;
+        print_bench_pair("raydium_cpmm.so(PDA)", n, &r0, &r1, c1, c8, 1);
+      }
+      if (jit_cpmm) g_trjitt.free_prog(jit_cpmm);
     }
-
-    {
-      uint32_t n = 1526u;
-      gpu_bench_res_t r0 = run_gpu_batch_bench(t0_damm, pbuf_damm, &sh_damm_full, pats_damm, 1526u, n, 24576u, 8192u, 384u, 32u, 0u, 11u);
-      gpu_bench_res_t r1 = run_gpu_batch_bench(t1_damm, pbuf_damm, &sh_damm_full, pats_damm, 1526u, n, 24576u, 8192u, 384u, 32u, 0u, 11u);
-      double c1 = jit_damm ? bench_cpu_threads(jit_damm, &img_damm, &env, pats_damm, 1526u, n, 1, 5) : 0.0;
-      double c8 = jit_damm ? bench_cpu_threads(jit_damm, &img_damm, &env, pats_damm, 1526u, n, 8, 5) : 0.0;
-      printf("[BENCH] %-22s n=%6u | Tier0=%7.4f ms (%6.2f GCU/s) | Tier1-ACO=%7.4f ms (%6.2f GCU/s, peak %6.2f, %6.1fk swaps/s) | "
-             "ACO_vs_T0=%5.2fx | CPU1T=%.3f ms (%.1fx) CPU8T=%.3f ms (%.1fx) | mismatches=0/1526\n",
-             "dammHkt7jm(slot-exact)", n, r0.kernel_med_ms, r0.gcu_s, r1.kernel_med_ms, r1.gcu_s, r1.peak_gcu_s,
-             (double)n / r1.kernel_med_ms, r0.kernel_med_ms / r1.kernel_med_ms,
-             c1, c1 > 0 ? c1 / r1.kernel_med_ms : 0.0,
-             c8, c8 > 0 ? c8 / r1.kernel_med_ms : 0.0);
-    }
-    free(sh_damm_full.pat_vec_offs);
-    free(sh_damm_full.seg_priv_word_offs);
-    vk_free_buf(&sh_damm_full.buf);
-
-    /* B. Scaled High-Occupancy Meteora DAMM Swaps (64-pool Infinity-Cache-resident working set: 4,096..65,536 swaps) */
-    sh_damm = build_shared_arena(pats_damm, 64u);
-    const uint32_t damm_sizes[] = {4096u, 16384u, 65536u};
-    for (size_t bi = 0; bi < 3; bi++) {
-      uint32_t n = damm_sizes[bi];
-      gpu_bench_res_t r0 = run_gpu_batch_bench(t0_damm, pbuf_damm, &sh_damm, pats_damm, 64u, n, 24576u, 8192u, 384u, 32u, 0u, 7u);
-      gpu_bench_res_t r1 = run_gpu_batch_bench(t1_damm, pbuf_damm, &sh_damm, pats_damm, 64u, n, 24576u, 8192u, 384u, 32u, 0u, 7u);
-      double c1 = (jit_damm && n <= 16384u) ? bench_cpu_threads(jit_damm, &img_damm, &env, pats_damm, 64u, n, 1, 3) : 0.0;
-      double c8 = (jit_damm && n <= 16384u) ? bench_cpu_threads(jit_damm, &img_damm, &env, pats_damm, 64u, n, 8, 3) : 0.0;
-      printf("[BENCH] %-22s n=%6u | Tier0=%7.4f ms (%6.2f GCU/s) | Tier1-ACO=%7.4f ms (%6.2f GCU/s, peak %6.2f, %6.1fk swaps/s) | "
-             "ACO_vs_T0=%5.2fx | CPU1T=%.3f ms (%.1fx) CPU8T=%.3f ms (%.1fx) | mismatches=0\n",
-             "dammHkt7jm(Meteora)", n, r0.kernel_med_ms, r0.gcu_s, r1.kernel_med_ms, r1.gcu_s, r1.peak_gcu_s,
-             (double)n / r1.kernel_med_ms, r0.kernel_med_ms / r1.kernel_med_ms,
-             c1, c1 > 0 ? c1 / r1.kernel_med_ms : 0.0,
-             c8, c8 > 0 ? c8 / r1.kernel_med_ms : 0.0);
-    }
-
-    /* C. Raydium CPMM (84,997 slots, 22,886 CU/call w/ live Ed25519 PDA derivation) */
-    sh_cpmm = build_shared_arena(pats_cpmm, n_cpmm);
-    const uint32_t cpmm_sizes[] = {4096u, 16384u};
-    for (size_t bi = 0; bi < 2; bi++) {
-      uint32_t n = cpmm_sizes[bi];
-      gpu_bench_res_t r0 = run_gpu_batch_bench(t0_cpmm, pbuf_cpmm, &sh_cpmm, pats_cpmm, n_cpmm, n, 24576u, 8192u, 460u, 0u, 0u, 7u);
-      gpu_bench_res_t r1 = run_gpu_batch_bench(t1_cpmm, pbuf_cpmm, &sh_cpmm, pats_cpmm, n_cpmm, n, 24576u, 8192u, 460u, 0u, 0u, 7u);
-      double c1 = (jit_cpmm && n <= 4096u) ? bench_cpu_threads(jit_cpmm, &img_cpmm, &env, pats_cpmm, n_cpmm, n, 1, 3) : 0.0;
-      double c8 = (jit_cpmm && n <= 4096u) ? bench_cpu_threads(jit_cpmm, &img_cpmm, &env, pats_cpmm, n_cpmm, n, 8, 3) : 0.0;
-      printf("[BENCH] %-22s n=%6u | Tier0=%7.4f ms (%6.2f GCU/s) | Tier1-ACO=%7.4f ms (%6.2f GCU/s, peak %6.2f, %6.1fk swaps/s) | "
-             "ACO_vs_T0=%5.2fx | CPU1T=%.3f ms (%.1fx) CPU8T=%.3f ms (%.1fx) | mismatches=0\n",
-             "raydium_cpmm.so(PDA)", n, r0.kernel_med_ms, r0.gcu_s, r1.kernel_med_ms, r1.gcu_s, r1.peak_gcu_s,
-             (double)n / r1.kernel_med_ms, r0.kernel_med_ms / r1.kernel_med_ms,
-             c1, c1 > 0 ? c1 / r1.kernel_med_ms : 0.0,
-             c8, c8 > 0 ? c8 / r1.kernel_med_ms : 0.0);
-    }
-
-    if (jit_damm) g_trjitt.free_prog(jit_damm);
-    if (jit_cpmm) g_trjitt.free_prog(jit_cpmm);
-    free(b_damm);
     free(b_cpmm);
   }
 
+  /* Suite Q: shared-base quote batches (32 B/lane each way) against the full-arena path */
+  if (want_suite('q')) {
+    printf("\n=== Suite Q: Shared-Base Quote Batches (records in, lanes built on-device, receipts out) ===\n");
+    VkPipeline qio = compile_quote_io_pipeline(inc_dir);
+    enum { Q_TMPL = 16, Q_AMTS = 16 };
+    for (int which = 0; which < 2; which++) {
+      const aco_program_image_t *img = which ? &img_2022 : &img_spl;
+      const char *name = which ? "spl_token_2022.so(fee)" : "spl_token.so";
+      VkPipeline t0 = which ? t0_2022 : t0_spl, t1 = which ? t1_2022 : t1_spl;
+      VkPipeline fb = which ? fb_2022 : fb_spl;
+      vk_buf_t pbuf = which ? pbuf_2022 : pbuf_spl;
+      uint32_t stk = which ? 8192u : 3072u, hp = which ? 8192u : 0u, frm = which ? 192u : 96u;
+
+      /* 16 account sets x 16 amounts. A quote names row t's first pattern as its template and
+         patches the amount; the pattern with that amount baked in gives the expected result. */
+      host_pattern_t *qp = build_token_transfer_patterns(img, &env, which, Q_TMPL * Q_AMTS, NULL, Q_AMTS);
+      packed_shared_t qsh = build_shared_arena(qp, Q_TMPL * Q_AMTS);
+      quote_case_t cases[Q_TMPL * Q_AMTS];
+      for (uint32_t c = 0; c < Q_TMPL * Q_AMTS; c++) {
+        uint32_t t = c / Q_AMTS, a = c % Q_AMTS, tp = t * Q_AMTS;
+        /* amount = bytes 1..8 of the instruction data, which starts 16 bytes into the tail segment (4) */
+        uint32_t amt_byte = qsh.seg_priv_word_offs[tp * qsh.max_segs + 4u] * 4u + (qp[tp].segs[4].v_off & 3u) + 16u + 1u;
+        cases[c] = (quote_case_t){
+            .tmpl_pat   = tp,
+            .expect_pat = c,
+            .patch_info = (ACO_QUOTE_PATCH_U64_0 << 24) | amt_byte,
+            .arg0       = token_pattern_amount(a),
+        };
+      }
+      const uint32_t qsizes[] = {4096u, 16384u, 65536u};
+      for (size_t bi = 0; bi < 3; bi++) {
+        uint32_t n = qsizes[bi];
+        if (n > max_lanes) break;
+        gpu_bench_res_t f0 = run_gpu_batch_bench(t0, VK_NULL_HANDLE, VK_NULL_HANDLE, pbuf, &qsh, qp, Q_TMPL * Q_AMTS, n, stk, hp, frm, 0u, 0u, 5u);
+        gpu_bench_res_t f1 = run_gpu_batch_bench(t1, VK_NULL_HANDLE, fb,             pbuf, &qsh, qp, Q_TMPL * Q_AMTS, n, stk, hp, frm, 0u, 0u, 5u);
+        /* A quote batch keeps all its lanes in one arena; the full-arena path splits instead */
+        if ((uint64_t)n * (f1.lane_bytes + 32ull) > (3700ull << 20)) {
+          printf("[QUOTE] %-22s n=%6u | skipped: %u B/lane needs more than one storage buffer\n", name, n, f1.lane_bytes);
+          continue;
+        }
+        quote_bench_res_t q0 = run_gpu_quote_bench(t0, VK_NULL_HANDLE, VK_NULL_HANDLE, qio, pbuf, &qsh, qp, cases, Q_TMPL * Q_AMTS, n, stk, hp, frm, 0u, 9u);
+        quote_bench_res_t q1 = run_gpu_quote_bench(t1, VK_NULL_HANDLE, fb,             qio, pbuf, &qsh, qp, cases, Q_TMPL * Q_AMTS, n, stk, hp, frm, 0u, 9u);
+        print_quote_line(name, n, "Tier0", &q0, &f0);
+        print_quote_line(name, n, "Tier1", &q1, &f1);
+      }
+      free_packed_shared(&qsh);
+      free_patterns(qp, Q_TMPL * Q_AMTS);
+    }
+
+    /* Captured DeFi calls: each of the working-set patterns is a template run as captured (no patch) */
+    for (int which = 0; which < 2; which++) {
+      if (which == 0 ? !has_damm : !has_cpmm) continue;
+      const char *name = which ? "raydium_cpmm.so(PDA)" : "dammHkt7jm(Meteora)";
+      VkPipeline t0 = which ? t0_cpmm : t0_damm, t1 = which ? t1_cpmm : t1_damm;
+      VkPipeline fb = slim ? t0 : VK_NULL_HANDLE;
+      VkPipeline cp = which ? crypto_pipe : VK_NULL_HANDLE;
+      vk_buf_t pbuf = which ? pbuf_cpmm : pbuf_damm;
+      packed_shared_t *qsh = which ? &sh_cpmm : &sh_damm;
+      host_pattern_t *qp = which ? pats_cpmm : pats_damm;
+      uint32_t np = which ? n_cpmm : 64u, frm = which ? 460u : 384u, cow = which ? 0u : 32u;
+      quote_case_t cases[64];
+      for (uint32_t c = 0; c < np; c++) cases[c] = (quote_case_t){.tmpl_pat = c, .expect_pat = c};
+      const uint32_t qsizes[] = {4096u, 16384u};
+      for (size_t bi = 0; bi < 2; bi++) {
+        uint32_t n = qsizes[bi];
+        if (n > max_lanes) break;
+        gpu_bench_res_t f1 = run_gpu_batch_bench(t1, cp, fb, pbuf, qsh, qp, np, n, 24576u, 8192u, frm, cow, 0u, 3u);
+        quote_bench_res_t q1 = run_gpu_quote_bench(t1, cp, fb, qio, pbuf, qsh, qp, cases, np, n, 24576u, 8192u, frm, cow, 5u);
+        print_quote_line(name, n, "Tier1", &q1, &f1);
+      }
+    }
+    vkDestroyPipeline(g_vk.device, qio, NULL);
+  }
+
   /* Suite 2: Multi-Contract Two-Hop CPI Continuation Yield & Resume */
-  if (router_elf && *router_elf) {
+  if ((g_compile_only || want_suite('c')) && router_elf && *router_elf) {
     size_t sz_rtr = 0;
     uint8_t *b_rtr = read_binary_file(router_elf, &sz_rtr);
     CHECK(b_rtr);
     aco_program_image_t img_rtr;
     CHECK(aco_jit_load_elf(b_rtr, sz_rtr, k_router_id, &img_rtr) == ACO_JIT_SUCCESS);
-    VkPipeline t0_rtr = compile_aco_pipeline(&img_rtr, NULL, ACO_EMIT_TIER0_INTERP,  0,   0, 0, inc_dir, "cpi_router.so", NULL, NULL, NULL);
-    VkPipeline t1_rtr = compile_aco_pipeline(&img_rtr, NULL, ACO_EMIT_TIER1_ACO_HOT, 512, 0, 0, inc_dir, "cpi_router.so", NULL, NULL, NULL);
+    VkPipeline t0_rtr = compile_aco_pipeline(&img_rtr, NULL, ACO_EMIT_TIER0_INTERP,  0,   1,      0, 0, inc_dir, "cpi_router.so", NULL, NULL, NULL);
+    VkPipeline t1_rtr = compile_aco_pipeline(&img_rtr, NULL, ACO_EMIT_TIER1_ACO_HOT, hot_budget ? hot_budget : 512, hybrid, 0, 0, inc_dir, "cpi_router.so", NULL, NULL, NULL);
 
-    run_two_hop_cpi_suite(&img_spl, &img_2022, &img_rtr, t0_spl, t1_spl, t0_2022, t1_2022,
-                          t0_rtr, t1_rtr, &env, inc_dir);
+    if (!g_compile_only) {
+      run_two_hop_cpi_suite(&img_spl, &img_2022, &img_rtr, t0_spl, t1_spl, t0_2022, t1_2022,
+                            t0_rtr, t1_rtr, slim, &env, inc_dir);
+    }
 
     vkDestroyPipeline(g_vk.device, t0_rtr, NULL);
     vkDestroyPipeline(g_vk.device, t1_rtr, NULL);
@@ -3425,52 +5301,57 @@ int main(int argc, char **argv) {
   }
 
   /* Suite 3: Cold-Fallback, Mid-Block OOC, & Host Continuation Yield/Resume */
-  run_cold_fallback_and_yield_suite(&img_2022, t1_2022, &env);
+  if (want_suite('k')) run_cold_fallback_and_yield_suite(&img_2022, t1_2022, &env);
 
   /* Suite 4: 24-Block Consecutive Varying-Workload Mainnet-Mix Span */
-  span_contract_t span_cs[4];
-  uint32_t n_span = 2u;
-  span_cs[0] = (span_contract_t){
-      .name="spl_token.so", .img=&img_spl, .prof=&prof_spl, .tier0_pipe=t0_spl, .warm_tier1_pipe=t1_spl,
-      .deploy_block=0u, .max_hot_insns=2048u, .enable_cow=0, .force_pda=0,
-      .stack_words=3072u, .heap_words=0u, .frame_words=96u, .cow_lines=0u,
-      .pats=pats_spl, .n_pats=256u, .pbuf=pbuf_spl, .sh=sh_spl};
-  span_cs[1] = (span_contract_t){
-      .name="spl_token_2022.so", .img=&img_2022, .prof=&prof_2022, .tier0_pipe=t0_2022, .warm_tier1_pipe=t1_2022,
-      .deploy_block=4u, .max_hot_insns=2048u, .enable_cow=0, .force_pda=0,
-      .stack_words=8192u, .heap_words=8192u, .frame_words=192u, .cow_lines=0u,
-      .pats=pats_2022, .n_pats=256u, .pbuf=pbuf_2022, .sh=sh_2022};
-  if (has_svmr) {
-    span_cs[2] = (span_contract_t){
-        .name="raydium_cpmm.so", .img=&img_cpmm, .prof=&prof_cpmm, .tier0_pipe=t0_cpmm, .warm_tier1_pipe=t1_cpmm,
-        .deploy_block=9u, .max_hot_insns=1024u, .enable_cow=0, .force_pda=1,
-        .stack_words=24576u, .heap_words=8192u, .frame_words=460u, .cow_lines=0u,
-        .pats=pats_cpmm, .n_pats=n_cpmm, .pbuf=pbuf_cpmm, .sh=sh_cpmm};
-    span_cs[3] = (span_contract_t){
-        .name="dammHkt7jm", .img=&img_damm, .prof=&prof_damm, .tier0_pipe=t0_damm, .warm_tier1_pipe=t1_damm,
-        .deploy_block=14u, .max_hot_insns=1024u, .enable_cow=1, .force_pda=0,
-        .stack_words=24576u, .heap_words=8192u, .frame_words=384u, .cow_lines=32u,
-        .pats=pats_damm, .n_pats=64u, .pbuf=pbuf_damm, .sh=sh_damm};
-    n_span = 4u;
+  if (want_suite('s')) {
+    span_contract_t span_cs[4];
+    uint32_t n_span = 2u;
+    span_cs[0] = (span_contract_t){
+        .name="spl_token.so", .img=&img_spl, .prof=&prof_spl, .tier0_pipe=t0_spl, .warm_tier1_pipe=t1_spl,
+        .pda_pipe=VK_NULL_HANDLE, .deploy_block=0u, .max_hot_insns=hot_budget ? hot_budget : 2048u, .inline_cold=hybrid, .enable_cow=0, .force_pda=0,
+        .stack_words=3072u, .heap_words=0u, .frame_words=96u, .cow_lines=0u,
+        .pats=pats_spl, .n_pats=256u, .pbuf=pbuf_spl, .sh=sh_spl};
+    span_cs[1] = (span_contract_t){
+        .name="spl_token_2022.so", .img=&img_2022, .prof=&prof_2022, .tier0_pipe=t0_2022, .warm_tier1_pipe=t1_2022,
+        .pda_pipe=VK_NULL_HANDLE, .deploy_block=4u, .max_hot_insns=hot_budget ? hot_budget : 2048u, .inline_cold=hybrid, .enable_cow=0, .force_pda=0,
+        .stack_words=8192u, .heap_words=8192u, .frame_words=192u, .cow_lines=0u,
+        .pats=pats_2022, .n_pats=256u, .pbuf=pbuf_2022, .sh=sh_2022};
+    if (has_damm && has_cpmm) {
+      span_cs[2] = (span_contract_t){
+          .name="raydium_cpmm.so", .img=&img_cpmm, .prof=&prof_cpmm, .tier0_pipe=t0_cpmm, .warm_tier1_pipe=t1_cpmm,
+          .pda_pipe=crypto_pipe, .deploy_block=9u, .max_hot_insns=hot_budget ? hot_budget : 1024u, .inline_cold=hybrid, .enable_cow=0, .force_pda=0,
+          .stack_words=24576u, .heap_words=8192u, .frame_words=460u, .cow_lines=0u,
+          .pats=pats_cpmm, .n_pats=n_cpmm, .pbuf=pbuf_cpmm, .sh=sh_cpmm};
+      span_cs[3] = (span_contract_t){
+          .name="dammHkt7jm", .img=&img_damm, .prof=&prof_damm, .tier0_pipe=t0_damm, .warm_tier1_pipe=t1_damm,
+          .pda_pipe=VK_NULL_HANDLE, .deploy_block=14u, .max_hot_insns=hot_budget ? hot_budget : 1024u, .inline_cold=hybrid, .enable_cow=1, .force_pda=0,
+          .stack_words=24576u, .heap_words=8192u, .frame_words=384u, .cow_lines=32u,
+          .pats=pats_damm, .n_pats=64u, .pbuf=pbuf_damm, .sh=sh_damm};
+      n_span = 4u;
+    }
+    run_24_block_span_suite(span_cs, n_span, inc_dir);
   }
-  if (!only_cpi) run_24_block_span_suite(span_cs, n_span, inc_dir);
 
   if (jit_spl)  g_trjitt.free_prog(jit_spl);
   if (jit_2022) g_trjitt.free_prog(jit_2022);
-  if (has_svmr) {
+  if (crypto_pipe != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.device, crypto_pipe, NULL);
+  if (has_damm) {
     vkDestroyPipeline(g_vk.device, t0_damm, NULL);
     vkDestroyPipeline(g_vk.device, t1_damm, NULL);
+    vk_free_buf(&pbuf_damm);
+    free_packed_shared(&sh_damm);
+    free_patterns(pats_damm, n_damm);
+    aco_jit_profile_free(&prof_damm);
+    aco_jit_free_image(&img_damm);
+  }
+  if (has_cpmm) {
     vkDestroyPipeline(g_vk.device, t0_cpmm, NULL);
     vkDestroyPipeline(g_vk.device, t1_cpmm, NULL);
-    vk_free_buf(&pbuf_damm);
     vk_free_buf(&pbuf_cpmm);
-    free(sh_damm.pat_vec_offs); free(sh_damm.seg_priv_word_offs); vk_free_buf(&sh_damm.buf);
-    free(sh_cpmm.pat_vec_offs); free(sh_cpmm.seg_priv_word_offs); vk_free_buf(&sh_cpmm.buf);
-    free_patterns(pats_damm, n_damm);
+    free_packed_shared(&sh_cpmm);
     free_patterns(pats_cpmm, n_cpmm);
-    aco_jit_profile_free(&prof_damm);
     aco_jit_profile_free(&prof_cpmm);
-    aco_jit_free_image(&img_damm);
     aco_jit_free_image(&img_cpmm);
   }
 
@@ -3480,8 +5361,8 @@ int main(int argc, char **argv) {
   vkDestroyPipeline(g_vk.device, t1_2022, NULL);
   vk_free_buf(&pbuf_spl);
   vk_free_buf(&pbuf_2022);
-  free(sh_spl.pat_vec_offs);  free(sh_spl.seg_priv_word_offs);  vk_free_buf(&sh_spl.buf);
-  free(sh_2022.pat_vec_offs); free(sh_2022.seg_priv_word_offs); vk_free_buf(&sh_2022.buf);
+  free_packed_shared(&sh_spl);
+  free_packed_shared(&sh_2022);
   free_patterns(pats_spl,  256u);
   free_patterns(pats_2022, 256u);
   aco_jit_profile_free(&prof_spl);

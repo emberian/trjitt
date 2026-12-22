@@ -1,30 +1,27 @@
 #ifndef TRJITT_GPU_ACO_JIT_H
 #define TRJITT_GPU_ACO_JIT_H
 
-/* Self-contained C17 2-Tier sBPF (v0..v3) -> GLSL 460 / SPIR-V Mesa-ACO
-   Hot-Contract GPU JIT Transpiler.
+/* Self-contained C17 two-tier sBPF (v0..v3) -> GLSL 460 / SPIR-V emitter for Mesa RADV ACO.
+   No Rust, Lean or Python at call time; usable from a standalone batch runner or from a
+   validator co-processor's background compile thread.
 
-   Zero Rust, Lean, or Python runtime dependencies at call time.
-   Designed for both standalone GPU execution batches and background
-   Tier-1 pthread pipeline compilation inside validator GPU co-processors.
-
-   Architecture:
-     - Tier 0: Compact pre-decoded Wave32 GPU sBPF interpreter (0 ms compile,
-       instant cold-deploy execution).
-     - Tier 1: Function-scoped Superblock + Tarjan-SCC Topological SIMT-
-       reconvergent GLSL/SPIR-V emitter targeting Mesa RADV ACO:
-         * Direct SSA uint64_t r0..r10 allocation in RDNA 2 VGPRs,
-         * Coalesced per-superblock compute-unit debit (cu -= SB_COST) with
-           exact constant-folded suffix refunds on cold exits, traps, and
-           post-syscall low-fuel boundaries,
-         * Zero-branch aligned r10 stack-frame loads/stores in Wave32 planes,
-         * Word-coalesced inline memory syscalls (sol_memcpy_, sol_memmove_,
-           sol_memset_, sol_memcmp_) + sysvars (Clock, Rent) + optional
-           SHA-256 / GF(2^255-19) PDA derivation,
-         * Automatic in-shader fallback to Tier-0 Cold Interpreter on unseen
-           cold blocks or low-fuel block tails, PLUS full continuation
-           yield & resume (aco_continuation_t) on CPIs, external host
-           syscalls, or optional cold-block host yields. */
+   Shaders it emits (all include aco_runtime.glsl and share one pipeline layout):
+     - Tier-0: a pre-decoded Wave32 interpreter. Program-independent, so a newly deployed
+       contract runs at once.
+     - Tier-1: the profiled (or statically reachable) hot CFG as superblocks, emitted per
+       function in Tarjan-SCC / reverse-post-order so diverged lanes reconverge:
+         * r0..r10 as SSA values in VGPRs, one compute-unit debit per superblock with exact
+           refunds on every mid-superblock exit;
+         * r10-relative stack slots as direct lane words, constant rodata loads folded;
+         * every other access through a per-superblock window resolved once per base pointer;
+         * memory and sysvar syscalls inline.
+       With inline_cold_interp = 0 it is slim: code outside the hot set parks the lane at
+       ACO_STATUS_YIELD_COLD for a chained Tier-0 dispatch. With 1 (what NULL options
+       select, since it needs no chain) the interpreter is compiled in.
+     - The crypto service: SHA-256 and program-address derivation for lanes parked at
+       ACO_STATUS_YIELD_CRYPTO, so no execution tier carries that code.
+     - The quote I/O kernel: builds lanes from shared templates and writes compact receipts.
+   CPIs and unknown syscalls yield an aco_continuation_t the caller resumes. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -54,16 +51,25 @@ extern "C" {
 #define ACO_STATUS_PROG_ERR        ( 10u)
 #define ACO_STATUS_RUNNING         (255u)
 
-/* Resumable continuation yield codes (re-dispatch with ACO_DISPATCH_FLAG_RESUME) */
+/* Continuation yield codes. A dispatch with ACO_DISPATCH_FLAG_RESUME runs exactly the lanes
+   parked at ACO_STATUS_YIELD_COLD: runnable at `pc` by any tier that can execute it. The
+   other three wait on a service, which applies the syscall's effects and then moves the
+   lane to ACO_STATUS_YIELD_COLD (or to a final error status):
+     YIELD_SYSCALL  host syscall handler      YIELD_CPI     CPI bridge
+     YIELD_CRYPTO   crypto service pipeline (aco_jit_emit_crypto_service_glsl) */
 #define ACO_STATUS_YIELD_SYSCALL   (240u)
 #define ACO_STATUS_YIELD_CPI       (241u)
 #define ACO_STATUS_YIELD_COLD      (242u)
+#define ACO_STATUS_YIELD_CRYPTO    (243u)
 
 /* Dispatch flags in aco_push_config_t.flags */
 #define ACO_DISPATCH_FLAG_RESUME         (1u << 0)
 #define ACO_DISPATCH_FLAG_YIELD_ON_COLD  (1u << 1)
 #define ACO_DISPATCH_FLAG_YIELD_EXT_SYS  (1u << 2)
 #define ACO_DISPATCH_FLAG_YIELD_ON_CPI   (1u << 3)
+/* Phases of the quote I/O kernel (aco_jit_emit_quote_io_glsl); execution tiers ignore them */
+#define ACO_DISPATCH_FLAG_QUOTE_INIT     (1u << 4)
+#define ACO_DISPATCH_FLAG_QUOTE_RECEIPT  (1u << 5)
 
 /* Segment flags in aco_segment_desc_t.flags_priv_off */
 #define ACO_SEG_FLAG_WRITABLE      (0x80000000u)
@@ -150,6 +156,36 @@ typedef struct {
 
 _Static_assert(sizeof(aco_push_config_t) == 32, "32-byte push constants");
 
+/* Shared-base quote records. A quote runs one call against a template (a pattern in the
+   SharedArena, uploaded once) with up to two 64-bit values patched into its lane-private input.
+   The host uploads one 32-byte aco_quote_arg_t per lane and reads back one 32-byte
+   aco_quote_result_t per lane from the same slot; the quote I/O kernel builds each lane's input
+   on the device from the template and writes the receipt there, so no per-lane arena crosses
+   the bus. The records sit in the LaneArena buffer after the last lane block, at the word offset
+   passed in aco_push_config_t.lane_base for the I/O kernel's two dispatches. */
+#define ACO_QUOTE_PATCH_U64_0  (1u << 0) /* write arg0 (8 bytes LE) at the patch offset */
+#define ACO_QUOTE_PATCH_U64_1  (1u << 1) /* write arg1 (8 bytes LE) 8 bytes after it */
+
+typedef struct {
+  uint64_t arg0;           /* e.g. amount_in */
+  uint64_t arg1;           /* e.g. min_amount_out */
+  uint32_t template_vec;   /* SharedArena uvec4 offset of the template's pattern header */
+  uint32_t patch_info;     /* bits 0..23: byte offset in ZONE_PRIV, bits 24..31: ACO_QUOTE_PATCH_* */
+  int64_t  initial_cu;     /* compute budget; -1 takes the template's */
+} aco_quote_arg_t;
+
+_Static_assert(sizeof(aco_quote_arg_t) == 32, "32-byte quote argument");
+
+typedef struct {
+  uint32_t status;         /* final ACO_STATUS_* */
+  uint32_t ret_data_len;   /* published return_data length (bytes) */
+  int64_t  cu_left;        /* signed remaining CU */
+  uint64_t r0;
+  uint64_t quoted_out;     /* 8 bytes LE at the template's output offset in ZONE_PRIV after the call (0 if none) */
+} aco_quote_result_t;
+
+_Static_assert(sizeof(aco_quote_result_t) == 32, "32-byte quote receipt");
+
 /* Virtual memory segment descriptor (16 bytes = uvec4 in SharedArena) */
 typedef struct {
   uint32_t v_off;          /* Offset above 0x400000000 */
@@ -200,6 +236,11 @@ typedef struct {
   const uint32_t        *pc_hit_counts;
   const uint32_t        *callx_pairs;
   uint32_t               callx_pair_count;
+
+  /* Optional: addr_phase_mask[pc] has bit (address & 3) set for every address a load or store
+     at slot `pc` was seen to use. The emitter assumes pointers are word-aligned unless this says
+     otherwise for an access, and then resolves that access's window at any byte position. */
+  const uint8_t         *addr_phase_mask;
 } aco_program_view_t;
 
 /* Hot-CFG seed profile accumulator */
@@ -207,6 +248,7 @@ typedef struct {
   uint32_t  slot_count;
   uint8_t  *hot_pc_bitmap;
   uint32_t *pc_hit_counts;
+  uint8_t  *addr_phase_mask;  /* per slot: bit (address & 3) for each load/store address seen */
   uint32_t *callx_pairs;      /* (site_pc, target_pc) pairs */
   uint32_t  callx_pair_count;
   uint32_t  callx_pair_cap;
@@ -221,9 +263,9 @@ typedef struct {
   aco_emit_mode_t mode;
   uint32_t        max_static_insns;  /* Max hot instructions in static-reachability mode (0 => 16384) */
   uint32_t        max_sb_insns;      /* Max instructions coalesced per superblock (0 => 64) */
-  int             inline_cold_interp;/* 1 (default): include in-shader Tier-0 fallback; 0: always yield ACO_STATUS_YIELD_COLD */
-  int             force_pda_support; /* 1: force SHA-256 + Ed25519 offCurve helpers even if unreferenced */
-  int             enable_cow_slabs;  /* 1: compile 64B COW slab overlay path (for >16 KiB writable DeFi slabs) */
+  int             inline_cold_interp;/* Tier-1 only. 0: slim, cold code parks the lane at ACO_STATUS_YIELD_COLD; 1: interpreter compiled in */
+  int             force_pda_support; /* 1: compile SHA-256 + the on-curve test into this shader instead of yielding to the crypto service */
+  int             enable_cow_slabs;  /* 1: the patterns map shared-backed segments (COW slabs, large read-only accounts) */
   uint32_t        prog_table_index;  /* Default ProgArena slot index for single-program pipelines */
 } aco_emit_opts_t;
 
@@ -239,6 +281,9 @@ typedef struct {
   int      has_pda;
   int      has_cpi;
   double   transpile_ms;
+  uint32_t alias_stack_ops;
+  uint32_t folded_rodata_loads;
+  uint32_t coalesced_mem_ops;
 } aco_emit_stats_t;
 
 /* Murmur3-32 Solana syscall / symbol hash */
@@ -296,6 +341,29 @@ aco_jit_emit_glsl( const aco_program_view_t * prog,
                    char                    ** out_glsl,
                    size_t                   * out_glsl_len,
                    aco_emit_stats_t         * out_stats );
+
+/* Emit the shared crypto service shader: one lane per Wave32 thread, same dispatch shape as
+   the execution tiers. It picks up lanes parked at ACO_STATUS_YIELD_CRYPTO, runs the yielded
+   sol_sha256 / sol_create_program_address / sol_try_find_program_address with exact CU
+   accounting, and parks each lane at ACO_STATUS_YIELD_COLD (or its final error status).
+   Program-independent: one pipeline serves every contract. Caller owns *out_glsl (free()). */
+int
+aco_jit_emit_crypto_service_glsl( int      enable_cow_slabs,
+                                  char  ** out_glsl,
+                                  size_t * out_glsl_len );
+
+/* Emit the quote I/O kernel, a program-independent shader dispatched twice around the execution
+   chain of a quote batch:
+     ACO_DISPATCH_FLAG_QUOTE_INIT     builds each lane from its aco_quote_arg_t: copies the
+                                      template's ZONE_PRIV image out of the SharedArena, applies
+                                      the patches, writes the continuation header;
+     ACO_DISPATCH_FLAG_QUOTE_RECEIPT  overwrites the record with the lane's aco_quote_result_t.
+   The template header's third uvec4 is (image word offset, image words, output byte offset in
+   ZONE_PRIV or 0xffffffff, 0). The lanes' stack and heap must read as zero when INIT runs.
+   Caller owns *out_glsl (free()). */
+int
+aco_jit_emit_quote_io_glsl( char  ** out_glsl,
+                            size_t * out_glsl_len );
 
 /* Thread-safe GLSL -> SPIR-V compiler helper (invokes glslangValidator or glslc
    against memory-backed /dev/shm temporary files on Linux so background tiering

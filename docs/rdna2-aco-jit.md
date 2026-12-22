@@ -1,154 +1,194 @@
 # Two-Tier sBPF Hot-Contract Compilation on RDNA 2 via Mesa RADV ACO
 
-Compiling hot sBPF control-flow graphs through GLSL 460 and SPIR-V into Mesa RADV's **ACO** SSA backend (`Spilled VGPRs = 0` across every tested contract) reaches **324.82 Mtx/s** (**34.11 GCU/s** median, **34.80 GCU/s** peak) on `spl_token.so`, **56.66–62.41 GCU/s** median (**64.16 GCU/s** peak, **2.80×–3.63×** over the Tier-0 GPU interpreter) on `spl_token_2022.so` with `182 B` `ImmutableOwner + TransferFeeAmount` extension accounts, and **9.34–9.39 Mtx/s** (**28.0–28.2 million VM calls/s**, **57.56–57.90 GCU/s**, **1.86×–2.58×** over Tier-0) across **65,536** two-hop multi-contract CPI transactions (`cpi_router.so -> spl_token.so + spl_token_2022.so`) in one on-device Vulkan command buffer. Across all **1,526** captured mainnet invocations of Meteora DAMM (`dammHkt7jm`, `191,617` slots, `1.73 MB` v0 ELF, `#1` CU consumer on slot `482,653,434` at `12,250.5` CU/call) and scaled **65,536**-swap sweeps, both tiers execute live in-shader syscalls with **0 mismatches** against Agave's recorded post-states, reaching **461.7k swaps/s** (**5.66 GCU/s**) in Tier-1 and **587.5k swaps/s** (**7.19 GCU/s**) in Tier-0.
+`gpu/aco_jit/` compiles the hot control-flow graph of an sBPF program to GLSL 460 / SPIR-V and lets Mesa RADV's ACO backend turn it into RDNA 2 machine code (Tier-1), next to a pre-decoded Wave32 interpreter (Tier-0) that runs anything immediately. This document describes the current design and measures it against the first committed version (`0b14ebd`), re-measured on the same card in the same session.
 
-All ten emitted SPIR-V compute modules passed `spirv-val --target-env vulkan1.2`. Every lane of every benchmark and adversarial dispatch matched the reference VM and Agave `SVMRUN04` post-states on exit status, 64-bit `r0`, signed remaining `cu`, published transaction `return_data` (`program_id` and byte slice), and every writable account and Copy-On-Write slab byte (**0 mismatches**).
+What changed since `0b14ebd`, in one table (16,384 lanes unless noted, every lane checked against the host reference VM and Agave's recorded post-states, 0 mismatches):
 
-## Hardware and Measurement Boundary
+| | `0b14ebd` | now |
+|---|---:|---:|
+| Tier-0 interpreter code | 47,728 B | 22,528 B |
+| Tier-1 `spl_token.so` code / VGPRs / waves per SIMD | 72,748 B / 112 / 9 | 20,976 B / 64 / 16 |
+| Tier-1 `spl_token_2022.so` code / VGPRs / waves per SIMD | 310,328 B / 112 / 9 | 194,704 B / 80 / 12 |
+| Tier-1 `raydium_cpmm.so` code / VGPRs / waves per SIMD | 217,888 B / 256 / 4 | 129,152 B / 80 / 12 |
+| `spl_token.so` kernel, 4,096 lanes | 0.0278 ms | 0.0176 ms |
+| `spl_token_2022.so` (fee) kernel, 4,096 lanes | 0.634 ms | 0.442 ms |
+| `raydium_cpmm.so` kernel | 103.7 ms | 23.8 ms (17.9 ms with a 4,096-instruction budget) |
+| `dammHkt7jm` kernel, Tier-1 vs Tier-0 | 36.6 ms vs 29.1 ms (Tier-1 loses) | 23.4 ms vs 24.6 ms |
+| Two-hop CPI, 65,536 transactions | 6.97 ms (9.4 M tx/s) | 4.74 ms (13.8 M tx/s) |
+| 24-block mixed span, all-warm Tier-1, GPU sum | 890 ms (as documented at `0b14ebd`) | 350 ms |
+| `spl_token.so` host-to-host, caller's inputs to results | 47 to 116 ms (141 to 345 k calls/s) on the full-arena path, the only one there was | 1.09 to 1.37 ms (12 to 15 M quotes/s) on the quote path |
 
-All GPU measurements ran on an **AMD Radeon RX 6750 XT** (`RDNA 2 gfx1031`, NAVI22, 40 CUs / 20 WGPs / 2,560 stream processors, 32 KiB L1 instruction cache per WGP, 128 MiB Infinity Cache, 12 GiB GDDR6 with Resizable BAR enabled, `COMPUTE` power profile) under **Mesa RADV 24.2.8**, Vulkan 1.3, GLSL 460, `local_size_x = 32`, and `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` pinned to **Wave32** (`requiredSubgroupSize = 32`). Host CPU comparisons ran on the same **Intel Core i9-12900** Linux workstation via `dlopen` of `libleansvm_jit.so` (`Quick`-mode native x86-64 JIT) across 1 and 8 `pthread` worker threads on identical per-call input regions.
+The last row is the one that matters to a caller. The kernel-only figures the first version led with (hundreds of millions of transfers per second) are real device times, but a batch on that path also packs, uploads and reads back every lane's whole arena, which made the end-to-end rate about 1,600 times lower than the kernel rate. The shared-base quote path below removes that traffic.
 
-* **Kernel time (`ms`)** measures device execution using hardware 64-bit Vulkan timestamp queries (`VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT`) immediately bracketing `vkCmdDispatch`. Kernel `Mtx/s` (`swaps/s`) and `GCU/s` divide completed invocations and total consumed guest CU by median kernel time (`11` timed iterations after warmup for token and CPI suites; `7` timed iterations for large-slab AMM sweeps).
-* **Wall time (`ms`)** spans `vkQueueSubmit` through `vkQueueWaitIdle`, including host-to-device staging copies, compute barriers, kernel execution, and device-to-host readback.
-* **Scope**: These benchmarks measure post-admission sBPF VM execution, virtual memory translation, Copy-On-Write slab overlays, live in-shader syscalls, and multi-contract CPI continuation yield/resume. Signature verification, address-lookup-table resolution, fee-payer debit, block-wide conflict scheduling, and bank-hash accumulation are outside this layer.
+## Hardware and measurement boundary
 
----
+AMD Radeon RX 6750 XT (RDNA 2 `gfx1031`, 40 CUs, 12 GiB), Mesa RADV 24.2.8, Vulkan 1.3, `local_size_x = 32` with the subgroup size pinned to 32 (Wave32). Shader statistics are RADV's own (`RADV_DEBUG=shaderstats`, shader cache disabled). Host comparisons use the same machine's Core i9-12900 through `libleansvm_jit.so` (`Quick` mode).
 
-## Two-Tier C17 Transpiler and Wave32 Runtime Architecture
+The machine was shared and under load (15 to 30 runnable threads) for every run, with nothing else on the GPU. Three different times appear below and they are not interchangeable:
 
-The transpiler and runtime live in four self-contained files under [`gpu/aco_jit/`](../gpu/aco_jit/) with zero Rust, Lean, or Python runtime dependencies at compile or dispatch time:
+* **Kernel ms**: GPU timestamps around the dispatch chain, median of 11 timed reps after a warm-up (7 for the large DeFi batches). On the full-arena path at 16,384 lanes and above, medians of the larger-arena contracts were bimodal: `spl_token_2022.so` Tier-1 measured 1.5 to 1.7 ms median with a best rep of 0.73 ms, while the same pipelines on the same inputs measured 0.49 ms after an on-device lane build (quote path). The interval follows a staging copy of the whole arena (1.1 GB here), and the slow reps grow with arena size and host load, so the likely cause is that copy overlapping the measured interval; this was not isolated further. The 4,096-lane rows and the quote-path execution times are the stable ones.
+* **End-to-end ms, full-arena path**: host packs every lane's inputs into the transposed staging buffer, submits, waits for idle, and reads each lane's `(status, cu, r0)` out of the transposed readback.
+* **End-to-end ms, shared-base quote path**: host writes one 32-byte record per quote, submits, waits for idle, and checks every 32-byte receipt.
 
-* [`aco_jit.h`](../gpu/aco_jit/aco_jit.h): Public C17 API exposing `aco_program_image_t`, zero-copy `aco_program_view_t` (for direct embedding into a C validator tile's background hot-contract compiler), `aco_continuation_t` (`128 B` resumable lane state), `aco_jit_load_elf`, `aco_jit_predecode_slots`, `aco_jit_emit_glsl`, and memory-backed `/dev/shm` `aco_jit_compile_spirv`.
-* [`aco_jit.c`](../gpu/aco_jit/aco_jit.c): ELF64 sBPF v0..v3 loader/relocator (`R_BPF_64_64`, `R_BPF_64_RELATIVE`, `R_BPF_64_32`, Murmur3-32 syscalls `1..23`), frequency-ranked hot-CFG superblock builder, and Tarjan-SCC topological GLSL 460 emitter.
-* [`aco_runtime.glsl`](../gpu/aco_jit/aco_runtime.glsl): Unified 3-SSBO Wave32 runtime (`ProgArena = 0`, `SharedArena = 1`, `LaneArena = 2`) providing in-shader Tier-0 cold execution, 64-byte Copy-On-Write (`ACO_HAS_COW`) slab overlays, SHA-256 + single-`fmul` GF($2^{255}-19$) Ed25519 `pdaOffCurve` (`ACO_HAS_PDA`), and continuation save/restore.
-* [`aco_runner.c`](../gpu/aco_jit/aco_runner.c) and [`build_and_bench.sh`](../gpu/aco_jit/build_and_bench.sh): Differential verification harness, `SVMRUN04` mainnet capture loader, multi-contract CPI bridge, 24-block async background-tiering simulator, and 1T/8T native CPU comparator.
+Scope: post-admission sBPF execution with live in-shader syscalls and CPI continuation yield/resume. Signature verification, address-lookup-table resolution, fee-payer debit, scheduling and bank-hash accumulation are outside this layer.
 
-### Why Naive Monolithic AOT Fails on Mainnet Solana ELFs — and How Hybrid Hot-CFG + Tier-0 Solves It
+The captured DeFi inputs deserve a precise name. The 1,526 `dammHkt7jm…` records are every CPI-free invocation of that program in slot 482,653,434: two instruction kinds, 763 each (discriminators `33c29baf6d82606a` and `686f1f50b14f6dbc`, neither is Anchor's `swap`), about 12,250 CU each. They are called "calls" here, not swaps. The eight `raydium_cpmm.so` records are `swap_base_input` invocations captured without CPI events.
 
-Mainnet Solana contracts contain tens to hundreds of thousands of sBPF slots (`spl_token_2022.so`: `66,455` slots; `raydium_cpmm.so`: `84,997` slots; `dammHkt7jm` Meteora DAMM: `191,617` slots / `1.73 MB`), yet empirical profiling across all `1,526` Meteora runs in mainnet slot `482,653,434` shows that **only `4.00%` of the ELF (`7,660` slots across `87` functions)** is ever reached. Emitting an entire `66k–191k`-slot ELF into one monolithic `switch(pc)` compute shader exhausts SPIR-V / NIR compile time and thrashes RDNA 2's `32 KiB` per-WGP L1 instruction cache.
+## Design
 
-`aco_jit` instead pairs **Tier-1 Mesa-ACO straight-line compilation of hot functions and loops** with an **exact in-shader Tier-0 Wave32 interpreter (`MODE_COLD`)**:
+Four files under [`gpu/aco_jit/`](../gpu/aco_jit/), no Rust, Lean or Python at compile or dispatch time:
 
-1. **Frequency-Ranked Hot-CFG Superblocks & Coalesced CU Metering**: Given either static reachability from `entry_pc` or a lightweight seed profile (`hot_pc_bitmap` + `pc_hit_counts`), `aco_jit_emit_glsl` selects the highest-frequency functions and loop bodies up to `max_static_insns` and fuses straight-line instructions across untaken cold error guards into superblocks. Each superblock debits `cu -= SB_COST` **once** at entry (falling back to `MODE_COLD` when `cu < SB_COST` so mid-block out-of-CU traps occur at the exact instruction) and folds constant `cu += SUFF_REM` refunds into mid-superblock fault, cold-guard, and syscall exits.
-2. **Tarjan-SCC + RPO Topological SIMT Reconvergence**: Each hot function's superblocks are partitioned into Strongly Connected Components via Tarjan's algorithm and emitted in Reverse Post-Order. Acyclic diamonds (`|SCC| = 1`, no self-loop) emit as forward-only straight-line code without loop headers so divergent Wave32 lanes reconverge naturally at join superblocks; natural loops emit as tight `while (lb >= LO && lb <= HI)` regions.
-3. **Mesa NIR / ACO Scaling Invariants (`Spilled VGPRs = 0`)**:
-   * *Bounded-Fanin ($P \le 16$) Hierarchical Merges*: Unbounded `break;` edges into a single SPIR-V `OpSelectionMerge` ($P > 1,500$) trigger $O(P^2)$ SSA phi blowup in Mesa RADV. Wrapping every superblock and function in `do { ... } while (false)` and routing function dispatch through a two-level 16-way tree (`switch (fn_id >> 4)` -> `switch (fn_id & 15u)`) bounds every merge block in the module to fan-in $\le 16$.
-   * *Zero-Call Inline Memory Macros*: Mesa NIR (`nir_inline_functions`) unconditionally inlines helper calls. Centralizing `execSyscall`, `memoryOpCold`, and `tryLookupHotPc` to **one call site each** in `main()` and lowering Wave32-transposed stack and `ZONE_PRIV` memory operations as zero-call `L_LD64` / `L_ST64` macros against a single `LaneArena` descriptor eliminates all VGPR spilling (`0` bytes scratch across all 10 pipelines).
-   * *512-Entry `2 KiB`-Page Direct Scalar LUT & Return Hints*: Multi-account `0x400000000` `AccountInfo` accesses (`src`, `mint`, `dst`, `authority`, instruction data, `10,240 B` apart) thrash single-window MRU caches. A per-pattern 512-entry `2 KiB`-page scalar lookup table (`1 MiB` span) plus direct `r10`-relative stack lowering and `(ret_fn << 16) | ret_lb` hints stored in word `11` of saved call frames resolves hot stack, heap, account, and `EXIT` transitions without binary searches or `MODE_WIN_MISS` exits.
-4. **Exact Syscalls, `return_data` Publication, and Resumable Continuations**:
-   * `sol_set_return_data` (ID 20) charges Firedancer/Agave's exact `100 + len / 250` CU (`FD_VM_SYSCALL_BASE_COST = 100`), enforces `len <= 1,024` (`FD_VM_RETURN_DATA_MAX`, aborting after debiting CU on `> 1,024`), and writes `(program_id[32], len, bytes[0..len-1])` into the transaction's `LaneArena` return-data slot for subsequent `sol_get_return_data` (ID 23) calls and host readback.
-   * On `sol_invoke_signed_{c,rust}`, external host syscalls, or `ACO_DISPATCH_FLAG_YIELD_ON_COLD`, lanes serialize `(pc, r0..r10, cu, depth, cpi_level, heap_top, ret_data_len, cow_count)` into `LaneArena` words `0..31` and resume seamlessly under `ACO_DISPATCH_FLAG_RESUME`.
+* [`aco_jit.h`](../gpu/aco_jit/aco_jit.h), [`aco_jit.c`](../gpu/aco_jit/aco_jit.c): ELF loader/relocator for sBPF v0..v3, the hot-CFG superblock builder (Tarjan SCCs emitted in reverse post-order so diverged lanes reconverge), and the emitters: Tier-0, Tier-1, the crypto service, the quote I/O kernel.
+* [`aco_runtime.glsl`](../gpu/aco_jit/aco_runtime.glsl): the Wave32 runtime every shader includes (three SSBOs: program arena, shared arena, lane arena).
+* [`aco_runner.c`](../gpu/aco_jit/aco_runner.c): differential harness and benchmarks. `--suites <letters>` selects suites, `--hybrid` switches Tier-1 to the in-shader cold interpreter, `--hot-budget N` sets the Tier-1 instruction budget, `--compile-only` and `--stat-comp <file.comp>` print the driver's static cost of pipelines without running them.
 
----
+### Tiers and the dispatch chain
 
-## Compilation Latency and `RADV_DEBUG=shaderstats`
+A Tier-1 shader is **slim** by default: it holds only the compiled superblocks and the syscall engine. It has no interpreter and no SHA-256 or curve code. A lane that reaches code outside the compiled set parks at `ACO_STATUS_YIELD_COLD`; one that reaches `sol_sha256`, `sol_create_program_address` or `sol_try_find_program_address` parks at `ACO_STATUS_YIELD_CRYPTO`. The batch's command buffer then runs, with no host round-trip:
 
-Table 1 reports uncached (`MESA_DISK_CACHE_DISABLE=1`) compilation stages alongside warm Mesa disk-cache pipeline reload and static hardware resource allocation reported by `RADV_DEBUG=shaderstats` on the RX 6750 XT. Every Tier-0 and Tier-1 pipeline achieved **`Spilled VGPRs = 0`** and **`Scratch size = 0`**.
+```
+Tier-1  ->  crypto service  ->  Tier-1 (resume)  ->  Tier-0 (resume)  ->  crypto service  ->  Tier-0 (resume)
+```
 
-| Contract | Mode | ELF Slots | Hot Fns / SBs / Insns | C17 Emit ms | SPIR-V ms | Cold ACO ms | Warm ACO Cache ms | VGPRs (Pre-Sched) | SGPRs | Spilled VGPRs | Code Bytes | Wave32 / SIMD |
-|---|---|---:|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
-| `spl_token.so` | Tier-0 Interp | 12,826 | 0 / 0 / 0 | 0.04 | 64.79 | 683.13 | 3.61 | 96 (91) | 128 | **0** | 47,508 | 10 |
-| `spl_token.so` | Tier-1 ACO | 12,826 | 1 / 5 / 105 | 0.15 | 77.77 | 467.67 | 0.40 | 112 (96) | 128 | **0** | 71,792 | 9 |
-| `spl_token_2022.so` | Tier-0 Interp | 66,455 | 0 / 0 / 0 | 0.22 | 67.16 | 683.13 | 0.04 | 96 (91) | 128 | **0** | 47,508 | 10 |
-| `spl_token_2022.so` | Tier-1 ACO | 66,455 | 40 / 278 / 1,648 | 1.09 | 195.64 | 6,228.01 | 1.65 | 112 (96) | 128 | **0** | 307,192 | 9 |
-| `dammHkt7jm` (Meteora) | Tier-0 COW | 191,617 | 0 / 0 / 0 | 0.43 | 67.55 | 368.25 | 2.25 | 96 (92) | 128 | **0** | 64,232 | 10 |
-| `dammHkt7jm` (Meteora) | Tier-1 ACO | 191,617 | 30 / 158 / 1,024 | 2.06 | 133.16 | 2,634.27 | 1.35 | 112 (97) | 128 | **0** | 259,196 | 9 |
-| `raydium_cpmm.so` | Tier-0 PDA | 84,997 | 0 / 0 / 0 | 0.32 | 57.68 | 528.12 | 0.24 | 256 (226) | 128 | **0** | 96,624 | 4 |
-| `raydium_cpmm.so` | Tier-1 ACO | 84,997 | 27 / 116 / 1,024 | 1.12 | 92.18 | 1,677.72 | 0.80 | 256 (231) | 128 | **0** | 218,404 | 4 |
-| `cpi_router.so` | Tier-1 ACO (W1) | 1,635 | 3 / 98 / 512 | 0.18 | 86.61 | 1,801.04 | 1.73 | 256 (231)* | 128 | **0** | 296,212* | 4* |
+with the crypto stages only for programs that import those syscalls. A resume dispatch runs exactly the lanes parked at `YIELD_COLD`; a service picks up the lanes parked at its own code and moves them to `YIELD_COLD` when its effects are applied. (In `0b14ebd` a resume dispatch ran every lane with any yield code, so chaining dispatches would have resumed a lane past a syscall nobody had serviced.) A stage with nothing to do costs one status load per lane. If a program needs more rounds than the static chain has, the lanes stay parked, the host sees them in the readback and submits drain rounds until none remain; the harness counts those in the timing.
 
-*\*`shaderstats` row for `cpi_router.so` reflects full static-BFS compilation (`9` fns, `262` sbs, `1,622` insns including its `ACO_HAS_PDA` vault-derivation helper); contracts without `sol_try_find_program_address` / `sol_create_program_address` imports omit `#define ACO_HAS_PDA`, holding occupancy at **112 VGPRs / 9 Wave32 subgroups per SIMD**.*
+`--hybrid` compiles the interpreter into the Tier-1 shader instead (`inline_cold_interp = 1`). It costs 22 KB of code and takes the shader from 64 to 80 VGPRs up to 96, and it is the better choice only for kernels so short that one extra dispatch shows: `spl_token.so` at 4,096 lanes ran 0.0152 ms hybrid against 0.0176 ms slim. On the DeFi contracts slim was faster (`dammHkt7jm` 23.4 against 28.0 ms, `raydium_cpmm.so` 23.8 against 26.9 ms at 16,384 lanes).
 
----
+The **crypto service** is one program-independent pipeline with the same dispatch shape as the tiers (one lane per thread). It is the only shader that carries SHA-256 and the Ed25519 on-curve test, so the 192 VGPRs they need (5 waves per SIMD) no longer set the occupancy of every shader of a program that derives one PDA.
 
-## Mainnet Contract Throughput: Tier-0 vs. Tier-1 Mesa-ACO vs. 1-Core / 8-Core CPU
+### Memory in the hot tier
 
-Table 2 compares Tier-0 GPU Interpreter and Tier-1 Mesa-ACO GPU JIT against 1-core and 8-core native `trjitt` (`Quick` x86-64 JIT) across four real mainnet contracts:
+A superblock resolves each base pointer it uses once, for the byte span its accesses through that pointer cover (a *window*, at most 96 bytes), and then reads and writes words of the lane arena directly. Everything the fast path cannot prove leaves through the exact resolver in Tier-0.
 
-1. **`spl_token.so` (`12,826` slots, `105` CU/call)**: `TransferChecked` across 4-account `0x400000000` `AccountInfo` buffers (`src`, `mint`, `dst`, `authority`).
-2. **`spl_token_2022.so` (`66,455` slots, `~3,541` CU/call)**: `TransferChecked` on `182 B` `ImmutableOwner + TransferFeeAmount` token accounts against a `278 B` `TransferFeeConfig` mint (`100 bps`, `5,000` cap), executing the real TLV extension scan and 128-bit `__multi3` ceiling-fee calculation.
-3. **`dammHkt7jm` Meteora DAMM (`191,617` slots, `12,250.5` CU/call)**: First across **all `1,526` distinct mainnet invocations** from slot `482,653,434` (`18,694,277` CU total, `188 KB` + `516 KB` writable COW pool/bin-array slabs, live `sol_memcpy_`, `sol_memset_`, `sol_memmove_`, `sol_log_`, and `sol_get_clock_sysvar`), then across `4,096..65,536` parallel swaps over a 64-pool working set.
-4. **`raydium_cpmm.so` (`84,997` slots, `22,886` CU/call)**: Captured non-CPI mainnet swaps executing live in-shader `sol_try_find_program_address` (bump `253`, `4,500` CU across three SHA-256 + GF($2^{255}-19$) curve checks), memory syscalls, and `sol_get_clock_sysvar`.
+* **Straight-line resolvers.** The resolver is descriptor loads, a mask of range/alignment/permission tests and one select, with no branches. The branchy version it replaces, inlined at every access, was what took `cpi_router.so` from 94 to 166 VGPRs and `spl_token_2022.so` to 192.
+* **Two descriptors per 2 KiB page.** The loader lays an account's writable 96-byte header next to its data. With one descriptor per page (as in `0b14ebd`) every page holding both was unmapped in the fast path, which is every read-only account in the captured records.
+* **Phase-aligned backing.** Word 0 of a segment's backing holds absolute bytes `[start & ~3, (start & ~3) + 4)`, so the low two bits of a guest address are its byte position inside a word wherever the segment starts. Captured segments start at offsets such as 11,462 while the program's fields are aligned in absolute terms; with alignment judged relative to the segment start, aligned 8-byte reads missed.
+* **Unaligned members.** A window starts on a word and assumes its base value is word-aligned, so each member has a compile-time position: word-aligned members are direct loads, the others shift and merge the two or three words they touch (the instruction's amount at `ix_data + 1` is read this way). When the seed profile saw a member at an address that assumption excludes, or when all members are 1 or 2 bytes wide, the window takes the base's position at run time instead. `aco_profile_t.addr_phase_mask` carries that observation.
+* **Bounds.** Range tests are written as `span <= len && rel <= len - span`. The `0b14ebd` fast path tested `rel + size > len` in 32 bits, which wraps for an address just below a segment or above the stack and then indexes outside the lane.
 
-| Contract | Lanes | Tier-0 ms | Tier-0 GCU/s | Tier-1 ACO ms | Tier-1 GCU/s (Peak) | Tier-1 Rate | ACO vs. Tier-0 | 1T CPU ms (ACO ×) | 8T CPU ms (ACO ×) | Mismatches |
-|---|---:|---:|---:|---:|---|---:|---:|---|---|---:|
-| `spl_token.so` | 4,096 | 0.0948 | 4.54 | **0.0282** | **15.27** (15.58) | 145.45 Mtx/s | **3.37×** | 3.867 (137.3×) | 0.909 (32.3×) | 0 |
-| `spl_token.so` | 16,384 | 0.1408 | 12.22 | **0.0504** | **34.11** (34.80) | **324.82 Mtx/s** | **2.79×** | 14.594 (289.3×) | 3.672 (72.8×) | 0 |
-| `spl_token.so` | 65,536 | 0.4303 | 15.99 | **0.2246** | **30.64** (31.83) | 291.84 Mtx/s | **1.92×** | 73.206 (326.0×) | 17.528 (78.1×) | 0 |
-| `spl_token.so` | 262,144 | 3.0542 | 9.01 | **0.8962** | **30.71** (31.81) | 292.49 Mtx/s | **3.41×** | — | — | 0 |
-| `spl_token_2022.so` (fee) | 4,096 | 2.2973 | 6.31 | **0.6336** | **22.88** (22.94) | 6.464 Mtx/s | **3.63×** | 11.507 (18.2×) | 3.051 (4.8×) | 0 |
-| `spl_token_2022.so` (fee) | 16,384* | 3.2012 | 18.12 | **0.9294** | **62.41** (64.16) | **17.629 Mtx/s** | **3.44×** | 44.373 (47.7×) | 11.068 (11.9×) | 0 |
-| `spl_token_2022.so` (fee) | 65,536 | 11.5590 | 20.07 | **4.1314** | **56.15** (60.96) | 15.863 Mtx/s | **2.80×** | 178.529 (43.2×) | 38.218 (9.3×) | 0 |
-| `spl_token_2022.so` (fee) | 262,144 | 46.2310 | 20.07 | **16.3782** | **56.66** (63.54) | 16.006 Mtx/s | **2.82×** | — | — | 0 |
-| `dammHkt7jm` (slot-exact) | 1,526 | **19.7513** | **0.95** | 24.5098 | 0.76 (0.77) | 62.3k swaps/s | 0.81× | 61.817 (2.5×) | 36.777 (1.5×) | **0 / 1,526** |
-| `dammHkt7jm` (Meteora) | 4,096 | **21.3016** | **2.36** | 26.2658 | 1.91 (1.92) | 155.9k swaps/s | 0.81× | 180.330 (6.9×) | 43.476 (1.7×) | 0 |
-| `dammHkt7jm` (Meteora) | 16,384 | **27.9160** | **7.19** | 35.4841 | 5.66 (5.66) | **461.7k swaps/s** | 0.79× | 504.919 (14.2×) | 108.082 (3.0×) | 0 |
-| `dammHkt7jm` (Meteora) | 65,536 | **111.6690** | **7.19** | 142.2680 | 5.64 (5.66) | 460.7k swaps/s | 0.78× | — | — | 0 |
-| `raydium_cpmm.so` (PDA) | 4,096 | **45.0264** | **2.08** | 46.0822 | 2.03 (2.03) | 88.9k swaps/s | 0.98× | 192.185 (4.2×) | 198.661 (4.3×) | 0 |
-| `raydium_cpmm.so` (PDA) | 16,384 | **100.8306** | **3.72** | 103.1328 | 3.64 (3.64) | **158.9k swaps/s** | 0.98× | — | — | 0 |
+Stack slots at a constant offset from `r10` (and from registers tracked as `r10 + k` inside a superblock) are lowered to direct lane words; loads of constant addresses in program rodata are folded at emit time.
 
-*\*`16,384`-lane `spl_token_2022.so` row measured at host load `9.8` where the `128 MiB` Infinity Cache holds the active lane working set; under heavier host load (`17.9`), the `16,384`-lane run measured `1.9031 ms` (`30.48 GCU/s`, `2.18×` Tier-0, `68.0×` 1T CPU) while `65,536` and `262,144` sustained `56.15` and `56.66 GCU/s` (`60.96–63.54 GCU/s` peak).*
+### Syscall engine
 
-### Microarchitectural Crossover Analysis (`gfx1031` 32 KiB WGP L1 I-Cache & PDA Occupancy)
+One streaming loop serves `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_`, logging, the Clock and Rent sysvars and return data, with a single call site of the exact resolver. Each of its 1 to 3 steps derives its parameters from `(syscall id, step, r1..r4)` when it starts. Holding three steps' descriptors in registers across the loop made the engine the peak register demand of every shader that includes it (28 of Tier-0's 106 VGPRs).
 
-The four mainnet workloads expose three distinct hardware regimes on RDNA 2:
+### Crypto service arithmetic
 
-1. **Hot-Path-Resident Multi-Function Contracts (`spl_token.so`, `spl_token_2022.so`, `cpi_router.so`)**: When the active execution path (`105` to `1,648` sBPF instructions across `1` to `40` functions) compiles completely into Tier-1 superblocks with zero `MODE_COLD` transitions, eliminating per-instruction SSBO fetch, opcode decode, dynamic register indexing, and per-instruction CU updates delivers **2.80×–3.63×** higher GPU throughput than the Tier-0 interpreter, peaking at **64.16 GCU/s** on Token-2022 fee transfers and **324.82 Mtx/s** on SPL Token transfers.
-2. **Ultra-Wide `1.73 MB` CLMM Bin-Walk Contracts (`dammHkt7jm` Meteora DAMM)**: A single Meteora swap traverses `~3,800` distinct sBPF instructions (`7,660` PCs across the 1,526-call block) while reading `188 KB` and `516 KB` `SharedArena` COW pool/bin-array slabs. Tier-0's fetch-decode loop fits entirely inside RDNA 2's **`32 KiB` per-WGP L1 instruction cache** (`64 KB` total module including cold helpers) at `10` subgroups/SIMD, sustaining **7.19 GCU/s (`587.5k swaps/s`)**. Compiling `1,024`–`1,800` hot instructions expands native machine code to `259–307+ KB` (`8×–10×` L1 I-cache capacity) and incurs `MODE_HOT <-> MODE_COLD` boundary transitions on cold bin/account loads (`5.66 GCU/s` at `1,024` hot insns vs. `5.17 GCU/s` at `1,800` hot insns). For monolithic contracts whose single-call footprint exceeds L1 I-cache capacity, keeping Tier-0 or restricting Tier-1 strictly to inner arithmetic loops maximizes throughput.
-3. **Cryptographic Syscall-Dominated Contracts (`raydium_cpmm.so`)**: Each swap invokes `sol_try_find_program_address` (`3` bump iterations of SHA-256 + 255-bit GF($2^{255}-19$) modular exponentiation `pdaOffCurve`), pinning `256` VGPRs (`4` Wave32 subgroups/SIMD) and spending roughly half of device cycles inside `execSyscall`. Both tiers run at parity (**3.64–3.72 GCU/s**, **158.9k swaps/s**, **4.2×** host CPU).
+The on-curve test computes the Legendre symbol of `(y^2 - 1)(d y^2 + 1)` as a power `2^254 - 10`. It now uses the standard `2^252 - 3` addition chain followed by two squarings and one multiply (269 field multiplications instead of about 507), and the field multiply is 225 fixed 32x32->64 partial products instead of a loop that indexed both operands at run time. Both were checked on the host against big-integer arithmetic before use, and on the device through the captured `sol_try_find_program_address` results.
 
----
+### Shared-base quote path
 
-## Multi-Contract Two-Hop CPI Continuation Yield/Resume and Differential Torture Suite
+A quote is one call against a *template*: a pattern uploaded once in the shared arena, with up to two 64-bit values patched into its input. Per batch the host uploads a 32-byte `aco_quote_arg_t` per lane and reads back a 32-byte `aco_quote_result_t` per lane (status, return-data length, remaining CU, `r0`, and 8 bytes at the template's output offset, e.g. the destination balance). The records live in the lane buffer after the last lane block. Around the dispatch chain the command buffer zero-fills the lane arena on the device and runs the quote I/O kernel (872 B of code) twice: once to copy each template's lane-private image out of the shared arena, apply the patches and write the continuation headers, once to write the receipts.
 
-Suite 2 executes **two-hop multi-contract CPI transactions** (`cpi_router.so` -> Hop 1 `sol_invoke_signed_c` into `spl_token.so` `TransferChecked` -> router resume #1 -> Hop 2 `sol_invoke_signed_c` into `spl_token_2022.so` `182 B` fee-withholding `TransferChecked` -> router resume #2, **3 VM invocations and `6,163–6,164` CU per transaction**) end-to-end inside a single Vulkan command buffer using `ACO_STATUS_YIELD_CPI` (`241`) and `ACO_DISPATCH_FLAG_RESUME`. Every lane verifies all four SPL Token and Token-2022 source/destination balances, exact `100 bps` ceiling fee withholding, `vm_calls == 3`, `r0 == 0`, and remaining `cu`.
+The zero-fill is issued in 256 MiB pieces: a single `vkCmdFillBuffer` over a 2.4 GB lane arena left part of it unfilled on this driver, which the harness caught as a 1-CU difference on a `dammHkt7jm` lane.
 
-| Transactions | Total VM Invocations | CU / Tx | Tier-0 Kernel ms | Tier-0 GCU/s | Tier-1 ACO Kernel ms | Tier-1 GCU/s | Tier-1 Tx Rate | Tier-1 VM Call Rate | ACO vs. Tier-0 | Mismatches |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 4,096 | 12,288 | 6,163 | 2.9213 | 8.64 | **1.1379** | **22.18** | **3.60 Mtx/s** | 10.80 Mcalls/s | **2.57×** | 0 / 4,096 |
-| 16,384 | 49,152 | 6,163 | 4.2466 | 23.78 | **2.0502** | **49.25** | **7.99 Mtx/s** | 23.97 Mcalls/s | **2.07×** | 0 / 16,384 |
-| 65,536 | 196,608 | 6,164 | 13.0193 | 31.03 | **7.0177** | **57.56** | **9.34 Mtx/s** | **28.02 Mcalls/s** | **1.86×** | 0 / 65,536 |
+## Code size and register demand
 
-Suite 3 validates soundness on unseen control-flow edges, mid-superblock fuel exhaustion, host continuation round-trips, and transaction return-data publication:
+`RADV_DEBUG=shaderstats`, shader cache disabled, same card. "Cold ACO ms" is the fastest of the session's uncached pipeline builds (they varied up to 4x with host load). Spilled VGPRs and scratch size are 0 for every pipeline in both columns.
 
-* **Cold-Fallback & Mid-Superblock Out-Of-CU (`4,096` lanes against `spl_token_2022.so` compiled solely on `TransferChecked` fee profiles)**: Mixes hot `182 B` fee transfers (`ok = 24`), uncompiled legacy `Transfer` instruction tag `3` (seamlessly falling back to in-shader Tier-0 `MODE_COLD` and committing exact balances!), uncompiled invalid tag `0xfe`, wrong-decimals and insufficient-funds mid-superblock cold error branches (`prog_err = 24`), and exact CU cutoffs landing mid-superblock (`ooc = 16`). Completed in `1.4691 ms` with **`0 / 4,096` mismatches**.
-* **Explicit Host Continuation Yield & Resume (`ACO_DISPATCH_FLAG_YIELD_ON_COLD`)**: Compiled with `inline_cold_interp = 0`; all `256 / 256` cold and low-fuel lanes yielded `ACO_STATUS_YIELD_COLD` (`242`) at the exact transition PC and resumed on a Tier-0 pipeline (`ACO_DISPATCH_FLAG_RESUME`) to bit-exact completion (**`0` mismatches**).
-* **Differential `sol_set_return_data -> sol_get_return_data` & Host Readback (`4,096` lanes, Tier-0 & Tier-1 ACO)**: Exercises `77 B`, `300 B`, and `1,024 B` (`FD_VM_RETURN_DATA_MAX`) round-trips, truncated `dst_max < ret_len`, `0`-byte capacity with invalid destination pointers (`100` CU base only), `0`-byte clear, `1,025 B` overflow (`104` CU charged before `ACO_STATUS_ABORT`), and overlapping destination/program-ID slices (`ACO_STATUS_ACCESS_VIOL`), verifying exact `100 + len / 250` CU accounting and host readback of `(program_id[32], len, bytes)` (**`0 / 4,096` mismatches**).
+| Pipeline | Hot fns / sbs / insns | Code B before -> now | B per hot insn | VGPRs (pre-sched) before -> now | Waves / SIMD | Cold ACO ms before -> now |
+|---|---|---:|---:|---|---:|---:|
+| Tier-0 interpreter | — | 47,728 -> 22,528 | — | 96 (91) -> 96 (88) | 10 -> 10 | 233 -> 83 |
+| Tier-0 with COW slabs | — | 64,516 -> 24,192 | — | 96 (92) -> 96 (89) | 10 -> 10 | 412 -> 92 |
+| Tier-0 for `raydium_cpmm.so` | — | 96,844 -> 22,528 (shared Tier-0) | — | 256 (226) -> 96 (88) | 4 -> 10 | 673 -> shared |
+| `spl_token.so` Tier-1 | 1 / 5 / 105 | 72,748 -> 20,976 | 693 -> 200 | 112 (96) -> 64 (62) | 9 -> 16 | 342 -> 86 |
+| `spl_token_2022.so` Tier-1 | 40 / 278 / 1,648 | 310,328 -> 194,704 | 188 -> 118 | 112 (96) -> 80 (77) | 9 -> 12 | 3,600 -> 1,880 |
+| `dammHkt7jm` Tier-1 | 30 / 158 / 1,024 -> 22 / 186 / 1,024 | 262,008 -> 162,500 | 256 -> 159 | 112 (97) -> 80 (78) | 9 -> 12 | 5,214 -> 1,303 |
+| `raydium_cpmm.so` Tier-1 | 27 / 116 / 1,024 -> 23 / 192 / 1,024 | 217,888 -> 129,152 | 213 -> 126 | 256 (231) -> 80 (77) | 4 -> 12 | 10,184 -> 1,036 |
+| `raydium_cpmm.so` Tier-1, budget 4,096 | 68 / 551 / 4,096 | — -> 464,344 | 113 | — -> 96 (81) | 10 | — -> 21,025 |
+| `cpi_router.so` Tier-1 | 3 / 98 / 512 | 177,376 -> 81,852 | 346 -> 160 | 256 (231) -> 80 (77) | 4 -> 12 | 1,414 -> 442 |
+| Crypto service | — | (inlined) -> 50,020 | — | — -> 192 (178) | 5 | — -> 220 |
+| Quote I/O kernel | — | — -> 872 | — | — -> 16 (14) | 16 | — -> 2.4 |
 
----
+Hybrid Tier-1 for comparison: `spl_token.so` 43,220 B / 96 VGPRs / 10 waves, `spl_token_2022.so` 239,236 B / 96 / 10, `dammHkt7jm` 186,612 B / 112 / 9, `raydium_cpmm.so` 110,868 B / 96 / 10.
 
-## 24-Block Consecutive Varying-Workload Span with Zero-Stall Background Promotion
+Only `spl_token.so`'s Tier-1 and the service kernels are under the 32 KiB L1 instruction cache of a work-group processor; the larger hot sets are 118 to 159 bytes per hot instruction. Compile time is superlinear in the size of the one hot function: 1,024 instructions build in 1.0 to 1.3 s, 4,096 in 21 to 61 s.
 
-Suite 4 simulates a **24-block consecutive mainnet-mix span (`78,464` contract invocations, `400,305,792` total CU)** with varying per-block call volumes and **three mid-span cold contract deployments**:
+## Kernel throughput
 
-* **Blocks `0..3`**: Payment burst (`spl_token.so`, pre-warmed at genesis).
-* **Block `4`**: Cold deployment of `spl_token_2022.so` (`66,455` slots) + Token-2022 fee surge.
-* **Block `9`**: Cold deployment of `raydium_cpmm.so` (`84,997` slots, PDA) + DeFi quote surge.
-* **Block `14`**: Cold deployment of `dammHkt7jm` Meteora DAMM (`191,617` slots, `1.73 MB`) + AMM volatility spike through Block `23`.
+Full-arena path, Tier-1 slim with its chained Tier-0 fallback. "Before" is `0b14ebd` re-measured in the same session. GCU/s is consumed guest compute units per second of median kernel time.
 
-In **Zero-Stall Async 2-Tier** mode, newly deployed contracts execute immediately on the universal Tier-0 interpreter pipeline (`0.00 ms` foreground compilation stall) while a detached `pthread` runs `aco_jit_emit_glsl` + `/dev/shm` `aco_jit_compile_spirv` + `vkCreateComputePipelines` in the background and atomically publishes the `VkPipeline` handle for subsequent blocks:
+| Contract | Lanes | Tier-0 ms before -> now | Tier-1 ms before -> now | Tier-1 GCU/s now (best rep) | Tier-1 rate now | 1T CPU ms | 8T CPU ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `spl_token.so` | 4,096 | 0.0944 -> 0.1007 | 0.0278 -> 0.0176 | 24.4 (25.1) | 232 Mtx/s | 3.81 | 1.03 |
+| `spl_token.so` | 16,384 | 0.1367 -> 0.1416 | 0.0496 -> 0.0438 | 39.2 (40.0) | 374 Mtx/s | 15.6 | 3.75 |
+| `spl_token.so` | 65,536 | 0.4148 -> 0.4766 | 0.2228 -> 0.1823 | 37.8 (39.5) | 360 Mtx/s | 61.0 | 16.0 |
+| `spl_token.so` | 262,144 | 3.1012 -> 1.8480 | 2.1626 -> 1.7159 | 16.0 (45.7) | 153 Mtx/s | — | — |
+| `spl_token_2022.so` (fee) | 4,096 | 2.2899 -> 2.3182 | 0.6342 -> 0.4416 | 32.8 (33.1) | 9.28 Mtx/s | 12.8 | 3.61 |
+| `spl_token_2022.so` (fee) | 16,384 | 3.2074 -> 4.3548 | 1.0271 -> 1.7068 | 34.0 (79.0) | 9.60 Mtx/s | 56.2 | 15.7 |
+| `spl_token_2022.so` (fee) | 65,536 | 11.5500 -> 12.7662 | 4.2496 -> 5.6797 | 40.9 (83.4) | 11.5 Mtx/s | 257 | 61.9 |
+| `spl_token_2022.so` (fee) | 262,144 | 46.2691 -> 53.5397 | 14.1949 -> 23.3922 | 39.7 (42.3) | 11.2 Mtx/s | — | — |
+| `dammHkt7jm` (slot as captured) | 1,526 | 19.73 -> 17.65 | 24.32 -> 16.56 | 1.13 (1.13) | 92.1 k calls/s | 103 | 47.0 |
+| `dammHkt7jm` | 4,096 | 21.03 -> 19.07 | 25.77 -> 18.83 | 2.67 (2.79) | 218 k calls/s | 274 | 78.5 |
+| `dammHkt7jm` | 16,384 | 29.06 -> 24.64 | 36.56 -> 23.43 | 8.57 (8.58) | 699 k calls/s | 800 | 226 |
+| `dammHkt7jm` | 65,536 | 116.57 -> 98.61 | 147.06 -> 93.82 | 8.56 (8.58) | 699 k calls/s | — | — |
+| `raydium_cpmm.so` | 4,096 | 46.07 -> 15.60 | 46.64 -> 13.41 | 6.99 (6.99) | 305 k calls/s | 256 | 352 |
+| `raydium_cpmm.so` | 16,384 | 101.25 -> 26.60 | 103.66 -> 23.76 | 15.8 (15.8) | 690 k calls/s | — | — |
+| `raydium_cpmm.so`, budget 4,096 | 16,384 | — | — -> 17.85 | 21.0 (21.2) | 918 k calls/s | — | — |
 
-| 24-Block Execution Policy | Total Calls | Total CU | GPU Kernel Sum ms | Block GPU p50 ms | Span Wall ms (Block p50) | Mismatches |
-|---|---:|---:|---:|---:|---|---:|
-| Pure Tier-0 GPU Interpreter | 78,464 | 400,305,792 | 863.64 | 44.06 | 7,019.45 (284.20 ms) | 0 |
-| **Zero-Stall Async 2-Tier (`Tier-0 -> bg pthread ACO`)** | 78,464 | 400,305,792 | 885.66 | **43.25** | 7,123.60 (**271.30 ms**) | 0 |
-| All-Warm Tier-1 Mesa-ACO | 78,464 | 400,305,792 | 890.00 | 43.36 | **6,783.27** (358.05 ms) | 0 |
+Reading the table:
 
-* **Zero foreground stall & live `4.8×` per-block drop on Token-2022 promotion**:
-  * Blocks `0..3` (`spl_token.so` Tier-1): `0.02 ms` GPU kernel time per block.
-  * Block `4` (`spl_token_2022.so` cold deploy): `0.00 ms` stall; ran Tier-0 immediately at `2.46 ms` (block 4) and `2.44 ms` (block 5) while background compilation completed and promoted live at **block 6**, dropping combined `spl_token + spl_token_2022` per-block GPU kernel time **4.8× from `2.44 ms` down to `0.51 ms` (`0.50 ms` at block 8)**.
-  * Block `9` (`raydium_cpmm.so` cold deploy) and Block `14` (`dammHkt7jm` cold deploy) likewise incurred `0.00 ms` foreground stall and promoted atomically on the next block (`block 10` and `block 15`). Notice that in blocks `15..23` (dominated by `1,024`–`1,536` `dammHkt7jm` swaps per block plus PCIe staging/readback of `139 KB/lane` stacks and COW overlays), `dammHkt7jm`'s `32 KiB` L1 I-cache crossover accounts for the slight `GPU_sum` edge of Tier-0 on `dammHkt7jm` (`863.64 ms` vs. `885.66 ms`), motivating an L1-code-size-aware promotion gate (`hot_insns <= 1,648` with `< 5%` cold-reentry rate) in a production coprocessor tile.
+* **Where it is slower.** `spl_token_2022.so` medians at 16,384 lanes and above are worse than `0b14ebd`'s on both tiers (Tier-1 1.71 against 1.03 ms, 5.68 against 4.25, 23.4 against 14.2; Tier-0 4.35 against 3.21) while the best Tier-1 reps are better (0.73 ms, 2.78 ms). These are the bimodal rows described under the measurement boundary. On the quote path the same Tier-1 chain executes 16,384 of these calls in 0.49 ms (118 GCU/s), and hybrid Tier-1 measured 0.60 and 0.75 ms on the full-arena path in two runs. The CPU columns were taken under the same load and are indicative only (the 8-thread `raydium_cpmm.so` figure is slower than the 1-thread one).
+* **`spl_token.so` and `spl_token_2022.so`** now complete entirely in the hot shader: with the Tier-1 pipeline alone, no lane parks. In the first working build of the slim design every lane of both programs left the hot path at one instruction, an unaligned 8-byte load of the instruction's amount.
+* **`raydium_cpmm.so`** is 4.4x faster at 16,384 lanes with the default budget and 5.8x with 4,096 instructions compiled, almost all of it from the crypto service arithmetic. With the default budget every lane still leaves the 1,024-instruction hot set once (at slot 5,947, a function outside the budget); with 4,096 instructions no lane parks cold.
+* **`dammHkt7jm`**: Tier-1 no longer loses to Tier-0, and is 1.56x faster than the old Tier-1, but it is only 5% ahead of Tier-0. Every lane leaves the hot set at one of two function entries (slots 88,377 and 91,622, one per instruction kind) and finishes in the interpreter; a 4,096-instruction budget did not include them either and took 61 s to build. Covering this program needs the hot set split across pipelines so compile time stays linear, which is not done.
 
-### When RX 6750 XT 2-Tier Mesa-ACO Wins vs. Multi-Core CPU `trjitt`
+## End to end
 
-* **Where RX 6750 XT 2-Tier Mesa-ACO wins decisively**: High-concurrency independent execution — wide payment and Token-2022 frontiers, multi-hop CPI payment batches, counterfactual DeFi quote/routing sweeps, RPC `simulateTransaction` batches, and catch-up replay — delivering **30–62+ GCU/s** (**290–325 Mtx/s** on SPL Token, **16.0–17.6 Mtx/s** on Token-2022 fee transfers, **9.34 Mtx/s** on 2-hop CPI, and **460k–587k swaps/s** on Meteora DAMM), **14×–326×** faster than 1-core CPU `trjitt` and **3×–78×** faster than 8-core CPU `trjitt`.
-* **Where 8-Core CPU `trjitt` wins**: Narrow serial hot-account conflict chains (e.g., 64 contended pairs with `< 4` active subgroups per DAG level) and sub-millisecond single-transaction latency where PCIe/BAR staging and `vkQueueWaitIdle` synchronization exceed native sub-microsecond CPU JIT dispatch.
+Same batches, Tier-1, measured from the caller's inputs to the caller's results. Every receipt of every quote batch is checked against the host reference VM, and the first and last batch of each run also read the whole lane arena back (outside the timed section) and check every writable byte.
 
----
+| Contract | Lanes | Lane state | Full-arena path ms (rate) | Quote path ms (rate) | Speedup | Quote path: device ms (zero + init / execute) |
+|---|---:|---:|---:|---:|---:|---|
+| `spl_token.so` | 4,096 | 13,664 B | 13.8 to 33.9 (121 to 296 k/s) | 0.19 to 0.48 (8.5 to 21.8 M/s) | 71x to 96x | 0.106 to 0.117 (0.09 to 0.10 / 0.015 to 0.018) |
+| `spl_token.so` | 16,384 | 13,664 B | 47.5 to 116 (141 to 345 k/s) | 1.09 to 1.37 (12.0 to 15.1 M/s) | 44x to 91x | 0.75 to 0.80 (0.73 to 0.78 / 0.020) |
+| `spl_token.so` | 65,536 | 13,664 B | 220 to 476 (138 to 298 k/s) | 4.30 to 5.07 (12.9 to 15.2 M/s) | 86x to 94x | 3.17 to 3.27 (3.1 to 3.2 / 0.05) |
+| `spl_token_2022.so` (fee) | 4,096 | 67,552 B | 76.8 to 123 (33 to 53 k/s) | 1.47 to 1.57 (2.6 to 2.8 M/s) | 51x to 79x | 1.22 (0.86 / 0.36) |
+| `spl_token_2022.so` (fee) | 16,384 | 67,552 B | 310 to 469 (35 to 53 k/s) | 4.66 to 4.88 (3.4 to 3.5 M/s) | 67x to 98x | 4.15 (3.65 / 0.49) |
+| `dammHkt7jm` | 4,096 | 145,920 B | 247 to 305 (13.4 to 16.6 k/s) | 19.4 (211 k/s) | 14x to 16x | 19.0 (2.13 / 16.9) |
+| `dammHkt7jm` | 16,384 | 145,920 B | 653 to 1,319 (12.4 to 25.1 k/s) | 31.7 to 32.0 (511 to 517 k/s) | 29x to 42x | 31.1 (8.37 / 22.7) |
+| `raydium_cpmm.so` | 4,096 | 140,720 B | 162 to 275 (14.9 to 25.3 k/s) | 15.4 (265 k/s) | 17.8x | 15.0 (1.90 / 13.1) |
+| `raydium_cpmm.so` | 16,384 | 140,720 B | 746 to 1,130 (14.5 to 22.0 k/s) | 31.4 (522 k/s) | 36.0x | 30.5 (7.54 / 23.0) |
+
+Ranges are the spread over two or three runs under different host load; single values were run once; speedups pair a full-arena run with the quote run that followed it. The token quotes patch the transfer amount into one of 16 account-set templates (256 template/amount pairs, each with its own host-computed expected receipt); the DeFi quotes run captured calls as templates with no patch.
+
+On the full-arena path a batch moves 13.7 to 146 KB per lane in each direction; for `spl_token.so` at 16,384 lanes that is 12.7 ms of packing and 57.8 ms of submit-to-idle around a 0.044 ms kernel. On the quote path the remaining cost for the token programs is the device-side zero-fill of each lane's stack and heap: 0.73 of 0.75 ms for `spl_token.so`, 3.65 of 4.15 ms for `spl_token_2022.so`. A reset that clears only what the previous call touched is the next step and is not implemented. `spl_token_2022.so` at 65,536 lanes does not fit one storage buffer (4.4 GB of lane state) and is skipped on the quote path.
+
+## CPI, cold paths and the 24-block span
+
+**Two-hop CPI** (`cpi_router.so` calls `spl_token.so`, then `spl_token_2022.so` with fee withholding; three VM invocations and 6,163 CU per transaction, all inside one command buffer, every lane's four balances and the withheld fee checked):
+
+| Transactions | Tier-0 ms before -> now | Tier-1 ms before -> now | Tier-1 now |
+|---:|---:|---:|---|
+| 4,096 | 2.93 -> 2.97 | 1.139 -> 0.818 | 5.0 M tx/s, 30.9 GCU/s |
+| 16,384 | 4.28 -> 4.21 | 2.086 -> 1.317 | 12.4 M tx/s, 76.7 GCU/s |
+| 65,536 | 13.03 -> 12.96 | 6.973 -> 4.739 | 13.8 M tx/s, 85.3 GCU/s |
+
+The bridge shader that marshals the callee's accounts in this suite is written for this router's account layout and takes the CPI's CU cost as a constant. It demonstrates yield/resume across programs on the device; it is not a general `sol_invoke_signed` implementation.
+
+**Cold paths** (4,096 lanes against a `spl_token_2022.so` shader compiled only from fee-transfer profiles: uncompiled instruction tags, error branches taken mid-superblock, CU budgets that run out mid-superblock): 0 mismatches. The batch takes 1.98 ms slim (the cold lanes finish in the chained Tier-0) and 1.47 ms hybrid, against 1.60 ms at `0b14ebd`. Host yield/resume (`ACO_DISPATCH_FLAG_YIELD_ON_COLD`, 224 of 256 lanes yield and resume on Tier-0 bit-exact) and the return-data suite (1,024-byte maximum, truncation, zero capacity, overflow abort, overlap fault, `100 + len / 250` CU) pass on both tiers.
+
+**24-block span** (78,464 calls, 400,305,792 CU, `spl_token_2022.so`, `raydium_cpmm.so` and `dammHkt7jm` deployed cold at blocks 4, 9 and 14):
+
+| Policy | GPU kernel sum ms, at `0b14ebd` -> now | Block p50 ms now |
+|---|---:|---:|
+| Tier-0 only | 864 -> 455 | 18.5 |
+| Tier-0, promoted to Tier-1 by a background thread | 886 -> 368 | 14.2 |
+| Tier-1 warm from the start | 890 -> 350 | 12.6 |
+
+The "before" column is the figure documented at `0b14ebd`. Tier-0's own gain is the crypto service; the tiered policies were slower than Tier-0 before and are faster now. Newly deployed programs run on Tier-0 in their first block with no foreground compile and were promoted one or two blocks later (background builds of 180 to 330 ms in this run).
+
+## Limits
+
+* Coverage is whatever the seed profile and the instruction budget select. A lane that leaves the hot set in slim mode finishes in the interpreter; there is no return to the hot shader after a cold excursion, and no feedback from the parked PCs the device already reports (`[COVER]` lines) into the next compile.
+* One hot function per program: ACO build time grows faster than linearly with it, and no hot set above about 130 instructions fits the L1 instruction cache.
+* Windows are capped at 96 bytes and resolved per superblock. A window that spans two mapped segments misses as a whole.
+* Writes to COW slab accounts always leave the hot tier.
+* The quote path zero-fills every lane's stack and heap each batch, and one batch must fit one storage buffer.
+* Tests run sBPF v0 programs; the v1..v3 lowering paths are not exercised by this harness.
 
 ## Reproduction
 
-Requires a Linux Vulkan 1.3 host with Mesa RADV, `glslangValidator`, `spirv-val`, OpenSSL (`libcrypto`), and C17 `gcc`/`clang`:
+Linux, Vulkan 1.3 with Mesa RADV, `glslangValidator`, `spirv-val`, OpenSSL, a C17 compiler:
 
 ```bash
 cd gpu/aco_jit
@@ -158,4 +198,10 @@ ROUTER_ELF=/path/to/cpi_router.so \
 TRJITT_LIB=/path/to/libleansvm_jit.so \
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
 ./build_and_bench.sh
+
+# one suite, with the driver's per-pipeline statistics in the [COMPILE] lines
+RADV_DEBUG=shaderstats MESA_SHADER_CACHE_DISABLE=true \
+  ./build/aco_runner --include . --corpus ... --records ... --suites q --max-lanes 16384
 ```
+
+Suite letters: `t` spl_token, `f` spl_token_2022 fee transfers, `d` dammHkt7jm, `p` raydium_cpmm, `c` two-hop CPI, `k` cold paths / yield / return data, `s` 24-block span, `q` shared-base quotes. All twelve emitted SPIR-V modules (five contracts on two tiers, the crypto service, the quote I/O kernel) pass `spirv-val --target-env vulkan1.2`.

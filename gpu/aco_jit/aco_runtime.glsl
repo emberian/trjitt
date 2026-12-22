@@ -1,12 +1,14 @@
-// Ultra-Compact Unified-Arena Wave32 GPU sBPF Runtime for Tier-0 & Tier-1 Mesa-ACO.
-//
-// Engineered specifically around Mesa NIR + ACO's SSA & register-allocation invariants:
-//   1. Single flat LaneArena SSBO (`lane_w[]`, binding = 2) with precomputed `laneBaseIdx`
-//      so every Wave32-transposed load/store is `lane_w[laneBaseIdx + (w << 5)]` (0 calls, 0 branches).
-//   2. Inline Tier-1 memory ops check ONLY single-buffer `rdWin0` / `wrWin0` in `lane_w[]`
-//      with size-specialized 1-branch arithmetic (1 VMEM load/store pair instead of 3-buffer switch!).
-//   3. `resolveSpan` and `memoryOpSlow` are unified so `resolveSpan` is inlined AT MOST TWICE
-//      in the entire SPIR-V module, keeping Tier-0 + cold fallback under ~8 KB with 0 SGPR/VGPR spills.
+// Unified-arena Wave32 sBPF runtime shared by every emitted shader (Tier-0, Tier-1, the crypto
+// service, the quote I/O kernel). Mesa inlines every GLSL call, and the costliest instruction
+// site in a shader sets its register demand and so how many waves a SIMD can hold, which shapes
+// the code below:
+//   - the exact address resolver `resolveSpan` has one call site in the syscall engine and one in
+//     `memoryOpCold`; the hot tier uses the straight-line window resolvers instead;
+//   - `ACO_SLIM_HOT` drops the interpreter (`runColdLoop`, `evalAlu`, `evalJump`) from a Tier-1
+//     shader: lanes that need it park at ACO_STATUS_YIELD_COLD for a chained Tier-0 dispatch;
+//   - SHA-256 and the Ed25519 on-curve test exist only under `ACO_HAS_PDA`, which only the crypto
+//     service defines: other shaders park such syscalls at ACO_STATUS_YIELD_CRYPTO;
+//   - call frames are pushed and popped at one site in the emitted `runHot()`.
 
 layout(local_size_x = 32) in;
 
@@ -38,11 +40,14 @@ const uint ACO_STATUS_CPI_ERR       = 9u;
 const uint ACO_STATUS_YIELD_SYSCALL = 240u;
 const uint ACO_STATUS_YIELD_CPI     = 241u;
 const uint ACO_STATUS_YIELD_COLD    = 242u;
+const uint ACO_STATUS_YIELD_CRYPTO  = 243u;
 
 const uint ACO_FLAG_RESUME          = 1u;
 const uint ACO_FLAG_YIELD_ON_COLD   = 2u;
 const uint ACO_FLAG_YIELD_EXT_SYS   = 4u;
 const uint ACO_FLAG_YIELD_ON_CPI    = 8u;
+const uint ACO_FLAG_QUOTE_INIT      = 16u;
+const uint ACO_FLAG_QUOTE_RECEIPT   = 32u;
 
 const uint SEG_WRITABLE             = 0x80000000u;
 const uint SEG_COW_SLAB             = 0x40000000u;
@@ -61,7 +66,6 @@ const uint MODE_SYSCALL             = 3u;
 const uint MODE_WIN_MISS            = 4u;
 const uint EXIT_FN                  = 0xffffffffu;
 
-// Zero-call Wave32-transposed LaneArena access macros (ZONE_STACK is compile-time constant 32u!)
 const uint ZONE_STACK = 32u;
 #define ZONE_FRAMES   (32u + cfg.stackWords)
 #define ZONE_PRIV     (32u + cfg.stackWords + cfg.frameWords)
@@ -73,13 +77,12 @@ const uint ZONE_STACK = 32u;
 #define L_LD64(w)     (uint64_t(L_LD32(w)) | (uint64_t(L_LD32((w) + 1u)) << 32))
 #define L_ST64(w, v)  do { uint _w = (w); uint64_t _v = (v); L_ST32(_w, uint(_v)); L_ST32(_w + 1u, uint(_v >> 32)); } while (false)
 
-// Architectural registers & compact live VM state (minimizes pinned SGPRs/VGPRs across runHot!)
 uint64_t r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10;
 int64_t  cu;
 uint     pc, depth, code, mode, fn_id, next_lb;
 uint     pendingSysId, pendingSysHash, pendingNextMode;
 uint     heapTop, retDataLen, cowCount, cowBloom, vmCalls, yieldInfo, cpiLevel;
-uint     progIdx, sbpfVer, patVecOff, lutVecOff, laneBaseIdx;
+uint     progIdx, sbpfVer, patVecOff, lutVecOff, laneBaseIdx, roWordOff, roLen;
 
 uint64_t pair64(uint lo, uint hi) { return uint64_t(lo) | (uint64_t(hi) << 32); }
 uint64_t sext32(uint x)           { return uint64_t(int64_t(int(x))); }
@@ -90,6 +93,15 @@ uint64_t bswap16(uint64_t a) { uint x = uint(a); return uint64_t(((x & 0xffu) <<
 uint64_t bswap32(uint64_t a) { return uint64_t(swap32(uint(a))); }
 uint64_t bswap64(uint64_t a) { return pair64(swap32(uint(a >> 32)), swap32(uint(a))); }
 
+uint sharedLoad32(uint w)   { return shared_arena[w >> 2][w & 3u]; }
+uint progWordLoad32(uint w) { return prog_arena[w >> 2][w & 3u]; }
+uint cowBaseWord(uint slot) { return ZONE_COW + slot * 17u; }
+uint cowBloomBit(uint tag)  { return 1u << ((tag * 0x9e3779b1u) >> 27); }
+
+// The quote I/O kernel (ACO_QUOTE_IO) uses only the arena layout above; the VM follows.
+#ifndef ACO_QUOTE_IO
+
+#if !defined(ACO_SLIM_HOT) || defined(ACO_NEED_DIV64) || defined(ACO_NEED_EVAL_ALU)
 uint64_t udiv64(uint64_t a, uint64_t b) {
     if ((a >> 32) == 0ul && (b >> 32) == 0ul) return uint64_t(uint(a) / uint(b));
     uint64_t rem = 0ul, q = 0ul;
@@ -108,6 +120,9 @@ uint64_t umod64(uint64_t a, uint64_t b) {
     }
     return rem;
 }
+#endif
+
+#if !defined(ACO_SLIM_HOT) || defined(ACO_NEED_EVAL_ALU)
 uint64_t highProduct(uint64_t a, uint64_t b, bool signedOp) {
     uint64_t al = uint(a), bl = uint(b), ah = a >> 32, bh = b >> 32;
     uint64_t carry = ((al * bl) >> 32) + uint(al * bh) + uint(ah * bl);
@@ -115,9 +130,7 @@ uint64_t highProduct(uint64_t a, uint64_t b, bool signedOp) {
     if (signedOp) hi -= (int64_t(a) < 0 ? b : 0ul) + (int64_t(b) < 0 ? a : 0ul);
     return hi;
 }
-
-uint sharedLoad32(uint w)   { return shared_arena[w >> 2][w & 3u]; }
-uint progWordLoad32(uint w) { return prog_arena[w >> 2][w & 3u]; }
+#endif
 
 bool pushCallFrame(uint retPc, uint hotHint) {
     uint maxFrameW = (cfg.frameWords > 264u) ? (cfg.frameWords - 264u) : cfg.frameWords;
@@ -155,12 +168,104 @@ uint popCallFrame() {
     return L_LD32(base + 11u);
 }
 
-// =========================================================================
-// Unified Single-Call-Site Virtual Memory Resolver & Byte/Word Accessor
-// =========================================================================
+#ifndef ACO_TIER0_ONLY
+// Window resolvers for the hot tier. A superblock resolves each base pointer it uses once, for
+// the byte span [a, a + spanBytes) all its accesses through that pointer cover, and then reads
+// and writes words of the resulting window directly. Straight-line code: descriptor loads,
+// range/alignment/permission tests folded into one mask, one select. A miss (0xffffffff) hands
+// the access to the exact resolver in the cold tier.
+//
+// Segment backing is phase-aligned: word 0 of a segment's backing holds the absolute bytes
+// [x & ~3, (x & ~3) + 4), so the low two bits of a guest address are its byte position inside a
+// backing word whatever offset the segment starts at. Alignment tests are therefore on the
+// address itself, which is what the program's own layout guarantees.
+//
+// The input region (ZONE 4) is described per 2 KiB page by two descriptors, because the loader
+// lays an account's writable 96-byte header and its data side by side: [2*page] is the first
+// segment that overlaps the page and [2*page + 1] the second (length 0 when there is none).
+// x = segment start, y = byte length, z = ZONE_PRIV word offset (bit 31: backed by the shared
+// arena at word z & 0x7fffffff instead), w = bit 0 writable, bit 31 COW slab with the segment
+// tag in bits 24..30. The page index is clamped so both loads are unconditional.
+uvec4 inputSeg(uint lo) {
+    uint e = lutVecOff + 2u * min(lo >> 11, 511u);
+    uvec4 a = shared_arena[e], b = shared_arena[e + 1u];
+    return mix(a, b, bvec4(b.y != 0u && lo >= b.x));
+}
 
-uint cowBaseWord(uint slot) { return ZONE_COW + slot * 17u; }
-uint cowBloomBit(uint tag)  { return 1u << ((tag * 0x9e3779b1u) >> 27); }
+// With alignMask 3 the window starts on a word, so every access through it has a compile-time
+// byte position inside its words; with alignMask 0 the caller adds (address & 3) itself.
+uint fastResolveInputWord(uint64_t a, uint spanBytes, uint alignMask, bool needWrite) {
+    uint lo = uint(a);
+    uvec4 s = inputSeg(lo);
+    uint rel = lo - s.x;
+    uint ok = uint((a >> 32) == 4ul) & uint((lo >> 11) < 512u) & uint(s.z < 0x80000000u) &
+              uint(spanBytes <= s.y) & uint(rel <= s.y - spanBytes) & uint((lo & alignMask) == 0u) &
+              (needWrite ? (s.w & 1u) : 1u);
+    return (ok != 0u) ? (ZONE_PRIV + s.z + ((lo - (s.x & ~3u)) >> 2)) : 0xffffffffu;
+}
+
+uint fastResolveRwWord(uint64_t a, uint spanBytes, uint alignMask, bool needWrite) {
+    uint hi = uint(a >> 32), lo = uint(a);
+    uvec4 s = inputSeg(lo);
+    bool inLut = (hi == 4u), isStk = (hi == 2u), isHp = (hi == 3u);
+    uint segLo  = inLut ? s.x : 0u;
+    uint segLen = inLut ? s.y : (isStk ? cfg.stackWords * 4u : (isHp ? cfg.heapWords * 4u : 0u));
+    uint base   = inLut ? (ZONE_PRIV + s.z) : (isStk ? ZONE_STACK : ZONE_HEAP);
+    uint rel = lo - segLo;
+    uint ok = uint(spanBytes <= segLen) & uint(rel <= segLen - spanBytes) & uint((lo & alignMask) == 0u) &
+              (inLut ? (uint((lo >> 11) < 512u) & uint(s.z < 0x80000000u) & (needWrite ? (s.w & 1u) : 1u)) : 1u);
+    return (ok != 0u) ? (base + ((lo - (segLo & ~3u)) >> 2)) : 0xffffffffu;
+}
+
+// Read-only resolve: bits 30..31 of the result name the source (0 lane, 1 program rodata,
+// 2 shared arena); the rest is the word index in that source.
+uint fastResolveRoWord(uint64_t a, uint spanBytes, uint alignMask) {
+    uint hi = uint(a >> 32), lo = uint(a);
+    uvec4 s = inputSeg(lo);
+    bool inLut = (hi == 4u), isStk = (hi == 2u), isHp = (hi == 3u);
+    bool isRo  = (hi == ((sbpfVer == 3u) ? 0u : 1u));
+    uint segLo  = inLut ? s.x : 0u;
+    uint segLen = inLut ? s.y : (isRo ? roLen : (isStk ? cfg.stackWords * 4u : (isHp ? cfg.heapWords * 4u : 0u)));
+    uint rel = lo - segLo, wd = (lo - (segLo & ~3u)) >> 2;
+    uint ok = uint(spanBytes <= segLen) & uint(rel <= segLen - spanBytes) & uint((lo & alignMask) == 0u) &
+              (inLut ? uint((lo >> 11) < 512u) : 1u);
+    uint res = isRo ? (0x40000000u | (roWordOff + wd))
+                    : ((inLut ? (ZONE_PRIV + s.z) : (isStk ? ZONE_STACK : ZONE_HEAP)) + wd);
+    bool sharedBacked = inLut && (s.z >= 0x80000000u);
+#ifdef ACO_HAS_COW
+    // A shared-backed page reads the base image unless this lane may have overlaid the lines
+    uint l0 = rel >> 6, l1 = (rel + spanBytes - 1u) >> 6;
+    uint dirty = uint(s.w >= 0x80000000u) & uint(cowBloom != 0u) &
+                 (uint(l0 != l1) | uint((cowBloom & cowBloomBit((s.w & 0x7f000000u) | l0)) != 0u));
+    res = sharedBacked ? (0x80000000u | ((s.z & 0x7fffffffu) + wd)) : res;
+    ok &= sharedBacked ? (1u - dirty) : 1u;
+#else
+    ok &= sharedBacked ? 0u : 1u;
+#endif
+    return (ok != 0u) ? res : 0xffffffffu;
+}
+
+uint fastRoLoad32(uint wb, uint dw) {
+    uint idx = (wb & 0x3fffffffu) + dw, src = wb >> 30;
+    if (src == 0u) return L_LD32(idx);
+#ifdef ACO_HAS_COW
+    if (src == 2u) return sharedLoad32(idx);
+#endif
+    return progWordLoad32(idx);
+}
+uint64_t fastRoLoad64(uint wb, uint dw) {
+    uint idx = (wb & 0x3fffffffu) + dw, src = wb >> 30;
+    if (src == 0u) return pair64(L_LD32(idx), L_LD32(idx + 1u));
+#ifdef ACO_HAS_COW
+    if (src == 2u) return pair64(sharedLoad32(idx), sharedLoad32(idx + 1u));
+#endif
+    return pair64(progWordLoad32(idx), progWordLoad32(idx + 1u));
+}
+#endif
+
+// =========================================================================
+// Single-Instance Virtual Memory Resolver
+// =========================================================================
 
 bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out uint outRel, out uint outSpan) {
     uint reg = uint(addr >> 32), off = uint(addr);
@@ -179,9 +284,8 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
         return true;
     }
     if (!isWrite && reg == (sbpfVer == 3u ? 0u : 1u)) {
-        uvec4 p1 = prog_arena[4u + 4u * progIdx + 1u];
-        if (sz > p1.y || off > p1.y - sz) { code = ACO_STATUS_ACCESS_VIOL; return false; }
-        outWinOff = WIN_SRC_PROG | p1.x; outRel = off; outSpan = p1.y - off;
+        if (sz > roLen || off > roLen - sz) { code = ACO_STATUS_ACCESS_VIOL; return false; }
+        outWinOff = WIN_SRC_PROG | roWordOff; outRel = off; outSpan = roLen - off;
         return true;
     }
     if (reg == 4u) {
@@ -205,10 +309,12 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
             code = ACO_STATUS_ACCESS_VIOL;
             return false;
         }
-        uint rel = off - seg.x;
+        // outRel is a byte offset into the segment's backing, which starts at the word that holds
+        // absolute byte (seg.x & ~3): see the phase note above the window resolvers.
+        uint rel = off - seg.x, ph = seg.x & 3u;
         if ((seg.w & SEG_LANE_PRIV) != 0u) {
-            uint lOff = ZONE_PRIV + (seg.w & SEG_PRIV_MASK);
-            outWinOff = lOff; outRel = rel; outSpan = seg.y - rel;
+            outWinOff = ZONE_PRIV + (seg.w & SEG_PRIV_MASK);
+            outRel = rel + ph; outSpan = seg.y - rel;
             return true;
         }
 #ifdef ACO_HAS_COW
@@ -232,8 +338,8 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
                 foundSlot = int(slot);
             }
             if (foundSlot >= 0) {
-                uint cOff = cowBaseWord(uint(foundSlot)) + 1u;
-                outWinOff = cOff; outRel = lineRel; outSpan = lineLen - lineRel;
+                outWinOff = cowBaseWord(uint(foundSlot)) + 1u;
+                outRel = lineRel; outSpan = lineLen - lineRel;
                 return true;
             }
             outWinOff = WIN_SRC_SHARED | (seg.z + (lineIdx << 4));
@@ -241,7 +347,7 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
             return true;
         }
 #endif
-        outWinOff = WIN_SRC_SHARED | seg.z; outRel = rel; outSpan = seg.y - rel;
+        outWinOff = WIN_SRC_SHARED | seg.z; outRel = rel + ph; outSpan = seg.y - rel;
         return true;
     }
     code = ACO_STATUS_ACCESS_VIOL;
@@ -256,38 +362,41 @@ uint readWinWord(uint winOff, uint w) {
     return progWordLoad32(idx);
 }
 
-// Unified cold memory op (handles both load & store across 1..8 bytes with ONE resolveSpan call!)
+#if !defined(ACO_SLIM_HOT) || defined(ACO_HAS_PDA)
+// Single-call-site cold memory op (contains EXACTLY ONE lexical resolveSpan call!)
 uint64_t memoryOpCold(uint64_t addr, uint sz, bool isStore, uint64_t val) {
-    uint wOff, rel, span;
-    if (!resolveSpan(addr, sz, isStore, wOff, rel, span)) return 0ul;
-    if (sz <= span && (rel & 3u) == 0u && sz >= 4u) {
-        uint w = rel >> 2;
-        if (isStore) {
-            uint lw = (wOff & WIN_OFF_MASK) + w;
-            L_ST32(lw, uint(val));
-            if (sz == 8u) L_ST32(lw + 1u, uint(val >> 32));
-            return 0ul;
-        }
-        uint lo = readWinWord(wOff, w);
-        return sz == 8u ? pair64(lo, readWinWord(wOff, w + 1u)) : uint64_t(lo);
-    }
     uint64_t res = 0ul;
-    [[dont_unroll]] for (uint i = 0u; i < sz; i++) {
-        if (i >= span) {
-            if (!resolveSpan(addr + uint64_t(i), 1u, isStore, wOff, rel, span)) return 0ul;
+    uint done = 0u;
+    [[dont_unroll]] for (;;) {
+        uint rem = sz - done, wOff, rel, span;
+        if (!resolveSpan(addr + uint64_t(done), rem, isStore, wOff, rel, span)) return 0ul;
+        if (done == 0u && sz <= span && (rel & 3u) == 0u && sz >= 4u) {
+            uint w = rel >> 2;
+            if (isStore) {
+                uint lw = (wOff & WIN_OFF_MASK) + w;
+                L_ST32(lw, uint(val));
+                if (sz == 8u) L_ST32(lw + 1u, uint(val >> 32));
+                return 0ul;
+            }
+            uint lo = readWinWord(wOff, w);
+            return sz == 8u ? pair64(lo, readWinWord(wOff, w + 1u)) : uint64_t(lo);
         }
-        uint curRel = rel + (i < span ? i : 0u);
-        if (i >= span) { rel = curRel; span = 64u; } // refreshed above
-        uint w = curRel >> 2, sh = (curRel & 3u) * 8u;
-        if (isStore) {
-            uint lw = (wOff & WIN_OFF_MASK) + w;
-            L_ST32(lw, (L_LD32(lw) & ~(255u << sh)) | ((uint(val >> (i * 8u)) & 255u) << sh));
-        } else {
-            res |= uint64_t((readWinWord(wOff, w) >> sh) & 255u) << (i * 8u);
+        uint step = min(rem, max(span, 1u));
+        [[dont_unroll]] for (uint k = 0u; k < step; k++) {
+            uint curRel = rel + k, w = curRel >> 2, sh = (curRel & 3u) * 8u;
+            if (isStore) {
+                uint lw = (wOff & WIN_OFF_MASK) + w;
+                L_ST32(lw, (L_LD32(lw) & ~(255u << sh)) | ((uint(val >> ((done + k) * 8u)) & 255u) << sh));
+            } else {
+                res |= uint64_t((readWinWord(wOff, w) >> sh) & 255u) << ((done + k) * 8u);
+            }
         }
+        done += step;
+        if (done >= sz) break;
     }
     return res;
 }
+#endif
 
 #ifdef ACO_HAS_PDA
 const uint SHA_K[64] = uint[](
@@ -301,23 +410,42 @@ const uint SHA_K[64] = uint[](
     0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
 );
 uint rotr32(uint a, uint n) { return (a >> n) | (a << (32u - n)); }
-
+// GF(2^255 - 19) in fifteen 17-bit limbs. Limbs may be lazily un-normalised by up to one extra
+// multiple of the limb mask on input (the 64-bit column sums below have the headroom).
 struct Field25519 { uint x[15]; };
 const uint F_MASK = 131071u;
 
+// Column i of the product is sum_j a[j] * b[i - j], where a limb index that wraps past 14 picks up
+// the factor 19 (2^255 = 19 mod p). The 225 partial products are written out: every operand is a
+// fixed limb, so the multiply is straight-line 32x32->64 products and adds with nothing indexed
+// at run time.
+#define FM(j, k) umulExtended(a.x[j], b.x[k], _h, _l);  c += pair64(_l, _h);
+#define FN(j, k) umulExtended(a.x[j], b19[k], _h, _l);  c += pair64(_l, _h);
+#define FC(i)    z.x[i] = uint(c) & F_MASK; c >>= 17;
 Field25519 fmul(Field25519 a, Field25519 b) {
     Field25519 z;
+    uint b19[15];
+    [[unroll]] for (int k = 0; k < 15; k++) b19[k] = b.x[k] * 19u;
     uint64_t c = 0ul;
-    [[dont_unroll]] for (int i = 0; i < 15; i++) {
-        [[dont_unroll]] for (int j = 0; j < 15; j++) {
-            c += uint64_t(a.x[j]) * uint64_t(b.x[(i + 15 - j) % 15] * (j > i ? 19u : 1u));
-        }
-        z.x[i] = uint(c) & F_MASK;
-        c >>= 17;
-    }
-    [[dont_unroll]] for (int k = 0; k < 2; k++) {
+    uint _h, _l;
+    FM(0,0) FN(1,14) FN(2,13) FN(3,12) FN(4,11) FN(5,10) FN(6,9) FN(7,8) FN(8,7) FN(9,6) FN(10,5) FN(11,4) FN(12,3) FN(13,2) FN(14,1) FC(0)
+    FM(0,1) FM(1,0) FN(2,14) FN(3,13) FN(4,12) FN(5,11) FN(6,10) FN(7,9) FN(8,8) FN(9,7) FN(10,6) FN(11,5) FN(12,4) FN(13,3) FN(14,2) FC(1)
+    FM(0,2) FM(1,1) FM(2,0) FN(3,14) FN(4,13) FN(5,12) FN(6,11) FN(7,10) FN(8,9) FN(9,8) FN(10,7) FN(11,6) FN(12,5) FN(13,4) FN(14,3) FC(2)
+    FM(0,3) FM(1,2) FM(2,1) FM(3,0) FN(4,14) FN(5,13) FN(6,12) FN(7,11) FN(8,10) FN(9,9) FN(10,8) FN(11,7) FN(12,6) FN(13,5) FN(14,4) FC(3)
+    FM(0,4) FM(1,3) FM(2,2) FM(3,1) FM(4,0) FN(5,14) FN(6,13) FN(7,12) FN(8,11) FN(9,10) FN(10,9) FN(11,8) FN(12,7) FN(13,6) FN(14,5) FC(4)
+    FM(0,5) FM(1,4) FM(2,3) FM(3,2) FM(4,1) FM(5,0) FN(6,14) FN(7,13) FN(8,12) FN(9,11) FN(10,10) FN(11,9) FN(12,8) FN(13,7) FN(14,6) FC(5)
+    FM(0,6) FM(1,5) FM(2,4) FM(3,3) FM(4,2) FM(5,1) FM(6,0) FN(7,14) FN(8,13) FN(9,12) FN(10,11) FN(11,10) FN(12,9) FN(13,8) FN(14,7) FC(6)
+    FM(0,7) FM(1,6) FM(2,5) FM(3,4) FM(4,3) FM(5,2) FM(6,1) FM(7,0) FN(8,14) FN(9,13) FN(10,12) FN(11,11) FN(12,10) FN(13,9) FN(14,8) FC(7)
+    FM(0,8) FM(1,7) FM(2,6) FM(3,5) FM(4,4) FM(5,3) FM(6,2) FM(7,1) FM(8,0) FN(9,14) FN(10,13) FN(11,12) FN(12,11) FN(13,10) FN(14,9) FC(8)
+    FM(0,9) FM(1,8) FM(2,7) FM(3,6) FM(4,5) FM(5,4) FM(6,3) FM(7,2) FM(8,1) FM(9,0) FN(10,14) FN(11,13) FN(12,12) FN(13,11) FN(14,10) FC(9)
+    FM(0,10) FM(1,9) FM(2,8) FM(3,7) FM(4,6) FM(5,5) FM(6,4) FM(7,3) FM(8,2) FM(9,1) FM(10,0) FN(11,14) FN(12,13) FN(13,12) FN(14,11) FC(10)
+    FM(0,11) FM(1,10) FM(2,9) FM(3,8) FM(4,7) FM(5,6) FM(6,5) FM(7,4) FM(8,3) FM(9,2) FM(10,1) FM(11,0) FN(12,14) FN(13,13) FN(14,12) FC(11)
+    FM(0,12) FM(1,11) FM(2,10) FM(3,9) FM(4,8) FM(5,7) FM(6,6) FM(7,5) FM(8,4) FM(9,3) FM(10,2) FM(11,1) FM(12,0) FN(13,14) FN(14,13) FC(12)
+    FM(0,13) FM(1,12) FM(2,11) FM(3,10) FM(4,9) FM(5,8) FM(6,7) FM(7,6) FM(8,5) FM(9,4) FM(10,3) FM(11,2) FM(12,1) FM(13,0) FN(14,14) FC(13)
+    FM(0,14) FM(1,13) FM(2,12) FM(3,11) FM(4,10) FM(5,9) FM(6,8) FM(7,7) FM(8,6) FM(9,5) FM(10,4) FM(11,3) FM(12,2) FM(13,1) FM(14,0) FC(14)
+    [[unroll]] for (int k = 0; k < 2; k++) {
         c *= 19ul;
-        [[dont_unroll]] for (int i = 0; i < 15; i++) {
+        [[unroll]] for (int i = 0; i < 15; i++) {
             c += uint64_t(z.x[i]);
             z.x[i] = uint(c) & F_MASK;
             c >>= 17;
@@ -325,51 +453,62 @@ Field25519 fmul(Field25519 a, Field25519 b) {
     }
     return z;
 }
+#undef FM
+#undef FN
+#undef FC
 
-bool pdaOffCurve(uint z[8]) {
-    Field25519 y;
-    [[dont_unroll]] for (int i = 0; i < 15; i++) {
+// Whether the 255-bit value `zw` is NOT the y coordinate of an Ed25519 point, i.e. whether
+// (y^2 - 1) / (d y^2 + 1) is a non-residue: the Legendre symbol of w = (y^2 - 1)(d y^2 + 1) is -1.
+// w^((p-1)/2) = w^(2^254 - 10) is computed with the standard 2^252 - 3 addition chain followed by
+// two squarings and a multiply by w^2: 269 field multiplies through the one fmul below.
+// Each entry is dst | a << 2 | b << 4 | n << 6 over the registers T0..T3: T[dst] = T[a] * T[b],
+// then T[dst] squared n - 1 more times. T3 starts as y and T2 as d; the first three entries
+// build y^2, d y^2 and w (with the -1 / +1 applied before the third).
+const uint PDA_CHAIN[28] = uint[](124u, 73u, 83u, 124u, 129u, 93u, 80u, 64u, 68u, 321u, 68u, 641u, 69u, 1302u,
+                                  89u, 661u, 68u, 3201u, 69u, 6422u, 89u, 3221u, 68u, 128u, 112u, 128u, 125u, 80u);
+bool pdaOffCurve(uint zw[8]) {
+    Field25519 T0, T1, T2, T3;
+    [[unroll]] for (int i = 0; i < 15; i++) {
         int j = (i * 17) / 32;
-        y.x[i] = uint((uint64_t(z[j]) | (uint64_t(z[min(j + 1, 7)]) << 32)) >> uint((i * 17) % 32)) & F_MASK;
+        T3.x[i] = uint((uint64_t(zw[j]) | (uint64_t(zw[min(j + 1, 7)]) << 32)) >> uint((i * 17) % 32)) & F_MASK;
+        T0.x[i] = 0u; T1.x[i] = 0u;
     }
-    Field25519 d = Field25519(uint[](96419u,68012u,54130u,93885u,7562u,27146u,114729u,77824u,
-                                     96744u,15547u,78288u,118385u,46847u,92017u,83981u));
-    Field25519 u = y, v = d, x = y, r = y;
-    [[dont_unroll]] for (int step = 0; step < 509; step++) {
-        Field25519 lhs, rhs;
-        if (step == 0)      { lhs = y; rhs = y; }
-        else if (step == 1) { lhs = d; rhs = u; }
-        else if (step == 2) {
-            v.x[0]++;
-            u.x[0] += F_MASK - 19u;
-            [[dont_unroll]] for (int k = 1; k < 15; k++) u.x[k] += F_MASK;
-            lhs = u; rhs = v;
+    T2 = Field25519(uint[](96419u,68012u,54130u,93885u,7562u,27146u,114729u,77824u,
+                           96744u,15547u,78288u,118385u,46847u,92017u,83981u));
+    uint e = 0u, rem = 0u, dst = 0u, ia = 0u, ib = 0u;
+    [[dont_unroll]] for (;;) {
+        if (rem == 0u) {
+            if (e == 28u) break;
+            if (e == 2u) {
+                // T1 = d y^2 + 1;  T0 = y^2 - 1 (as y^2 + p - 1, limb-wise)
+                T1.x[0]++;
+                T0.x[0] += F_MASK - 19u;
+                [[unroll]] for (int k = 1; k < 15; k++) T0.x[k] += F_MASK;
+            }
+            uint c = PDA_CHAIN[e];
+            e++;
+            dst = c & 3u; ia = (c >> 2) & 3u; ib = (c >> 4) & 3u; rem = c >> 6;
         } else {
-            int bit = 252 - ((step - 3) >> 1);
-            bool sq = ((step - 3) & 1) == 0;
-            if (!sq && (bit == 3 || bit == 0)) continue;
-            lhs = r; rhs = sq ? r : x;
+            ia = dst; ib = dst;
         }
+        Field25519 lhs, rhs;
+        if (ia == 0u) lhs = T0; else if (ia == 1u) lhs = T1; else if (ia == 2u) lhs = T2; else lhs = T3;
+        if (ib == 0u) rhs = T0; else if (ib == 1u) rhs = T1; else if (ib == 2u) rhs = T2; else rhs = T3;
         Field25519 prod = fmul(lhs, rhs);
-        if (step == 0)      u = prod;
-        else if (step == 1) v = prod;
-        else if (step == 2) { x = prod; r = prod; }
-        else                r = prod;
+        if (dst == 0u) T0 = prod; else if (dst == 1u) T1 = prod; else if (dst == 2u) T2 = prod; else T3 = prod;
+        rem--;
     }
-    bool minusOne = (r.x[0] == F_MASK - 19u);
-    [[dont_unroll]] for (int i = 1; i < 15; i++) minusOne = minusOne && (r.x[i] == F_MASK);
+    bool minusOne = (T0.x[0] == F_MASK - 19u);
+    [[unroll]] for (int i = 1; i < 15; i++) minusOne = minusOne && (T0.x[i] == F_MASK);
     return minusOne;
 }
-
 const uint PDA_MARKER[21] = uint[](80u,114u,111u,103u,114u,97u,109u,68u,101u,114u,105u,118u,101u,100u,65u,100u,100u,114u,101u,115u,115u);
-
 void shaPutByte(uint scratchBase, inout uint n, uint b) {
     uint pos = scratchBase + (n >> 2), sh = 8u * (3u - (n & 3u));
     uint old = (n & 3u) == 0u ? 0u : L_LD32(pos);
     L_ST32(pos, (old & ~(255u << sh)) | ((b & 255u) << sh));
     n++;
 }
-
 void shaDigest(uint scratchBase, uint n, out uint z[8]) {
     uint bits = n * 8u;
     shaPutByte(scratchBase, n, 128u);
@@ -397,147 +536,14 @@ void shaDigest(uint scratchBase, uint n, out uint z[8]) {
 }
 #endif
 
-// Ultra-lean Syscall Handler (minimizes memoryOpCold / resolveSpan call sites!)
+// =========================================================================
+// Single-`resolveSpan` Unified Syscall Engine (1 Lexical `resolveSpan` Copy!)
+// =========================================================================
 int execSyscall(uint sysId, uint rawHash, uint nextPc) {
     if (sysId == 1u || sysId == 21u) {
         pc = nextPc; yieldInfo = rawHash; code = ACO_STATUS_YIELD_CPI; return 2;
     }
-    if (sysId >= 2u && sysId <= 5u) {
-        if (r3 > 262144ul) { code = ACO_STATUS_ACCESS_VIOL; return 2; }
-        uint n = uint(r3);
-        int64_t cost = int64_t(max(10u, n / 250u));
-        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-        cu -= cost;
-        if (sysId == 2u && r1 < r2 + uint64_t(n) && r2 < r1 + uint64_t(n)) {
-            code = ACO_STATUS_ACCESS_VIOL; return 2;
-        }
-        uint dstWin = 0u, dstRel = 0u, dstSpan = 0u;
-        uint srcWin = 0u, srcRel = 0u, srcSpan = 0u;
-        if (!resolveSpan(r1, n, sysId != 5u, dstWin, dstRel, dstSpan)) return 2;
-        if (sysId != 4u && !resolveSpan(r2, n, false, srcWin, srcRel, srcSpan)) return 2;
-
-        uint done = 0u;
-        int diff = 0;
-        bool back = (sysId == 3u && r1 > r2 && r1 < r2 + uint64_t(n));
-        // Fast 32-bit word blast when spans are 4-byte aligned and non-COW-boundary
-        if (!back && sysId != 5u && n <= dstSpan && (dstRel & 3u) == 0u &&
-            (sysId == 4u || (n <= srcSpan && (srcRel & 3u) == 0u))) {
-            uint dw = (dstWin & WIN_OFF_MASK) + (dstRel >> 2), sw = srcRel >> 2;
-            uint rep32 = (uint(r2) & 255u) * 0x01010101u, words = n >> 2;
-            [[dont_unroll]] for (uint i = 0u; i < words; i++) {
-                L_ST32(dw + i, sysId == 4u ? rep32 : readWinWord(srcWin, sw + i));
-            }
-            done = words * 4u;
-        }
-        [[dont_unroll]] for (uint i = done; i < n; i++) {
-            uint j = back ? (n - 1u - i) : i;
-            uint v = (sysId == 4u) ? (uint(r2) & 255u) : uint(memoryOpCold(r2 + uint64_t(j), 1u, false, 0ul));
-            if (code != ACO_STATUS_OK) return 2;
-            if (sysId == 5u) {
-                int a = int(uint(memoryOpCold(r1 + uint64_t(j), 1u, false, 0ul)));
-                if (code != ACO_STATUS_OK) return 2;
-                diff = a - int(v);
-                if (diff != 0) break;
-            } else {
-                memoryOpCold(r1 + uint64_t(j), 1u, true, uint64_t(v));
-                if (code != ACO_STATUS_OK) return 2;
-            }
-        }
-        if (sysId == 5u) memoryOpCold(r4, 4u, true, uint64_t(uint(diff)));
-        if (code != ACO_STATUS_OK) return 2;
-        r0 = 0ul;
-        return 0;
-    }
-    if (sysId >= 6u && sysId <= 9u) {
-        if (sysId == 6u && r2 > 262144ul) { code = ACO_STATUS_ACCESS_VIOL; return 2; }
-        int64_t cost = int64_t(sysId == 6u ? max(100u, uint(r2)) : 100u);
-        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-        cu -= cost;
-        uint checkLen = (sysId == 6u) ? uint(r2) : (sysId == 8u ? 32u : 0u);
-        if (checkLen != 0u || sysId == 6u) {
-            uint w, rl, sp;
-            if (!resolveSpan(r1, checkLen, false, w, rl, sp)) return 2;
-        }
-        r0 = 0ul;
-        return 0;
-    }
-    // sol_set_return_data (ID 20): exact Agave/Firedancer semantics (100 + len/250 CU, <=1024B, publishes program_id + bytes)
-    if (sysId == 20u) {
-        uint64_t divCost = r2 / 250ul;
-        int64_t cost = (divCost > 0x7fffffffffffff00ul) ? 0x7fffffffffffffffl : int64_t(100ul + divCost);
-        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-        cu -= cost;
-        if (r2 > 1024ul) { code = ACO_STATUS_ABORT; return 2; }
-        uint sz = uint(r2);
-        if (sz != 0u) {
-            uint w, rl, sp;
-            if (!resolveSpan(r1, sz, false, w, rl, sp)) return 2;
-        }
-        if (cfg.frameWords >= 264u) {
-            uint retBase = ZONE_FRAMES + cfg.frameWords - 264u;
-            uint nWords = (sz + 3u) >> 2;
-            [[dont_unroll]] for (uint i = 0u; i < nWords; i++) L_ST32(retBase + 8u + i, 0u);
-            [[dont_unroll]] for (uint i = 0u; i < sz; i++) {
-                uint b = uint(memoryOpCold(r1 + uint64_t(i), 1u, false, 0ul));
-                if (code != ACO_STATUS_OK) return 2;
-                uint dw = retBase + 8u + (i >> 2), sh = (i & 3u) * 8u;
-                L_ST32(dw, L_LD32(dw) | ((b & 255u) << sh));
-            }
-            uvec4 pk0 = prog_arena[4u + 4u * progIdx + 2u];
-            uvec4 pk1 = prog_arena[4u + 4u * progIdx + 3u];
-            L_ST32(retBase + 0u, pk0.x); L_ST32(retBase + 1u, pk0.y);
-            L_ST32(retBase + 2u, pk0.z); L_ST32(retBase + 3u, pk0.w);
-            L_ST32(retBase + 4u, pk1.x); L_ST32(retBase + 5u, pk1.y);
-            L_ST32(retBase + 6u, pk1.z); L_ST32(retBase + 7u, pk1.w);
-        }
-        retDataLen = sz;
-        r0 = 0ul;
-        return 0;
-    }
-    // sol_get_return_data (ID 23): exact Agave/Firedancer semantics (100 CU base + (min(len,sz)+32)/250 when >0, non-overlap)
-    if (sysId == 23u) {
-        if (cu < 100) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-        cu -= 100;
-        uint length = uint(min(uint64_t(retDataLen), r2));
-        if (length != 0u) {
-            int64_t copyCost = int64_t((length + 32u) / 250u);
-            if (cu < copyCost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-            cu -= copyCost;
-            if (r1 < r3 + 32ul && r3 < r1 + uint64_t(length)) {
-                code = ACO_STATUS_ACCESS_VIOL; return 2;
-            }
-            uint w1, rl1, sp1, w3, rl3, sp3;
-            if (!resolveSpan(r1, length, true, w1, rl1, sp1) ||
-                !resolveSpan(r3, 32u, true, w3, rl3, sp3)) return 2;
-            if (cfg.frameWords >= 264u) {
-                uint retBase = ZONE_FRAMES + cfg.frameWords - 264u;
-                [[dont_unroll]] for (uint i = 0u; i < length; i++) {
-                    uint b = (L_LD32(retBase + 8u + (i >> 2)) >> ((i & 3u) * 8u)) & 255u;
-                    memoryOpCold(r1 + uint64_t(i), 1u, true, uint64_t(b));
-                    if (code != ACO_STATUS_OK) return 2;
-                }
-                [[dont_unroll]] for (uint i = 0u; i < 8u; i++) {
-                    memoryOpCold(r3 + uint64_t(i * 4u), 4u, true, uint64_t(L_LD32(retBase + i)));
-                    if (code != ACO_STATUS_OK) return 2;
-                }
-            }
-        }
-        r0 = uint64_t(retDataLen);
-        return 0;
-    }
-    if (sysId == 12u || sysId == 13u) {
-        uint len = (sysId == 12u) ? 40u : 24u;
-        int64_t cost = int64_t(100u + len);
-        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-        cu -= cost;
-        uint baseWord = (sysId == 12u) ? 0u : 10u;
-        [[dont_unroll]] for (uint j = 0u; j < (len >> 2); j++) {
-            memoryOpCold(r1 + uint64_t(j * 4u), 4u, true, uint64_t(progWordLoad32(baseWord + j)));
-            if (code != ACO_STATUS_OK) return 2;
-        }
-        r0 = 0ul;
-        return 0;
-    }
+    if (sysId == 14u || sysId == 15u) { code = ACO_STATUS_ABORT; return 2; }
     if (sysId == 16u) {
         if (cu < 100) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
         cu -= 100; r0 = uint64_t(cpiLevel + 1u); return 0;
@@ -551,8 +557,12 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
         }
         return 0;
     }
-#ifdef ACO_HAS_PDA
+    if (sysId == 7u || sysId == 9u) {
+        if (cu < 100) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= 100; r0 = 0ul; return 0;
+    }
     if (sysId == 10u || sysId == 11u || sysId == 18u) {
+#ifdef ACO_HAS_PDA
         bool isPda = (sysId != 10u), isSearch = (sysId == 11u);
         uint maxSlices = isSearch ? 15u : (isPda ? 16u : 64u);
         uint wOff, rel, span;
@@ -607,53 +617,204 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
             if (!isSearch || b == 0) { r0 = 1ul; break; }
         }
         return (code == ACO_STATUS_OK) ? 0 : 2;
-    }
+#else
+        pc = nextPc; yieldInfo = sysId; code = ACO_STATUS_YIELD_CRYPTO; return 2;
 #endif
-    if (sysId == 14u || sysId == 15u) { code = ACO_STATUS_ABORT; return 2; }
-    pc = nextPc;
-    if ((cfg.flagsAndProg & ACO_FLAG_YIELD_EXT_SYS) != 0u) {
-        yieldInfo = rawHash; code = ACO_STATUS_YIELD_SYSCALL;
+    }
+
+    // Memory-streaming syscalls: 2..5 (memcpy/memmove/memset/memcmp), 6/8 (log), 12/13 (sysvars),
+    // 20/23 (return_data). Each is 1..3 streaming steps over guest spans. A step's parameters are
+    // derived from (sysId, step, r1..r4, retDataLen) when the step starts rather than held in
+    // registers across the loop: r1..r5 stay live through a syscall anyway, and descriptors for
+    // three steps would otherwise set this engine up as the peak register demand of every shader
+    // that includes it.
+    uint nSteps = 1u;
+    uint retBase = ZONE_FRAMES + cfg.frameWords - 264u;
+    bool hasRetSlot = (cfg.frameWords >= 264u);
+
+    if (sysId >= 2u && sysId <= 5u) {
+        if (r3 > 262144ul) { code = ACO_STATUS_ACCESS_VIOL; return 2; }
+        uint n = uint(r3);
+        int64_t cost = int64_t(max(10u, n / 250u));
+        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= cost;
+        if (sysId == 2u && r1 < r2 + uint64_t(n) && r2 < r1 + uint64_t(n)) {
+            code = ACO_STATUS_ACCESS_VIOL; return 2;
+        }
+        if (sysId == 5u) nSteps = 2u;
+    } else if (sysId == 6u || sysId == 8u) {
+        if (sysId == 6u && r2 > 262144ul) { code = ACO_STATUS_ACCESS_VIOL; return 2; }
+        uint n = (sysId == 6u) ? uint(r2) : 32u;
+        int64_t cost = int64_t(sysId == 6u ? max(100u, n) : 100u);
+        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= cost;
+    } else if (sysId == 12u || sysId == 13u) {
+        int64_t cost = (sysId == 12u) ? 140 : 124;
+        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= cost;
+    } else if (sysId == 20u) {
+        uint64_t divCost = r2 / 250ul;
+        int64_t cost = (divCost > 0x7fffffffffffff00ul) ? 0x7fffffffffffffffl : int64_t(100ul + divCost);
+        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= cost;
+        if (r2 > 1024ul) { code = ACO_STATUS_ABORT; return 2; }
+        uint sz = uint(r2);
+        if (hasRetSlot) {
+            uint nWords = (sz + 3u) >> 2;
+            [[dont_unroll]] for (uint i = 0u; i < nWords; i++) L_ST32(retBase + 8u + i, 0u);
+            uvec4 pk0 = prog_arena[4u + 4u * progIdx + 2u];
+            uvec4 pk1 = prog_arena[4u + 4u * progIdx + 3u];
+            L_ST32(retBase + 0u, pk0.x); L_ST32(retBase + 1u, pk0.y);
+            L_ST32(retBase + 2u, pk0.z); L_ST32(retBase + 3u, pk0.w);
+            L_ST32(retBase + 4u, pk1.x); L_ST32(retBase + 5u, pk1.y);
+            L_ST32(retBase + 6u, pk1.z); L_ST32(retBase + 7u, pk1.w);
+        }
+        if (sz == 0u) { retDataLen = 0u; r0 = 0ul; return 0; }
+    } else if (sysId == 23u) {
+        if (cu < 100) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= 100;
+        uint length = uint(min(uint64_t(retDataLen), r2));
+        if (length == 0u) { r0 = uint64_t(retDataLen); return 0; }
+        int64_t copyCost = int64_t((length + 32u) / 250u);
+        if (cu < copyCost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= copyCost;
+        if (r1 < r3 + 32ul && r3 < r1 + uint64_t(length)) { code = ACO_STATUS_ACCESS_VIOL; return 2; }
+        nSteps = 3u;
     } else {
-        code = ACO_STATUS_ABORT;
+        pc = nextPc;
+        if ((cfg.flagsAndProg & ACO_FLAG_YIELD_EXT_SYS) != 0u) {
+            yieldInfo = rawHash; code = ACO_STATUS_YIELD_SYSCALL;
+        } else {
+            code = ACO_STATUS_ABORT;
+        }
+        return 2;
     }
-    return 2;
+
+    // Step ops: 0 validate the span, 1 copy va1 -> va0, 2 fill va0, 3 copy window aWin -> va0,
+    // 4 copy va0 -> lane words at aWin, 5 compare va0 with va1, 6 store the compare result at va0.
+    int cmpDiff = 0;
+    [[dont_unroll]] for (uint stp = 0u; stp < nSteps; stp++) {
+        uint stepOp = 0u, stepLen = 0u, aWin = 0u;
+        uint64_t va0 = r1, va1 = r2;
+        bool wr0 = true, hasVa1 = false, stepBack = false;
+        uint fillRep32 = (uint(r2) & 255u) * 0x01010101u;
+        if (sysId <= 5u) {
+            if (stp == 0u) {
+                stepLen  = uint(r3);
+                stepOp   = (sysId == 4u) ? 2u : ((sysId == 5u) ? 5u : 1u);
+                wr0      = (sysId != 5u);
+                hasVa1   = (sysId != 4u);
+                stepBack = (sysId == 3u && r1 > r2 && r1 < r2 + uint64_t(stepLen));
+            } else {
+                va0 = r4; stepLen = 4u; stepOp = 6u;
+            }
+        } else if (sysId == 6u || sysId == 8u) {
+            stepLen = (sysId == 6u) ? uint(r2) : 32u;
+            wr0 = false;
+        } else if (sysId == 12u || sysId == 13u) {
+            stepLen = (sysId == 12u) ? 40u : 24u;
+            stepOp  = 3u;
+            aWin    = WIN_SRC_PROG | ((sysId == 12u) ? 0u : 10u);
+        } else if (sysId == 20u) {
+            stepLen = uint(r2);
+            stepOp  = hasRetSlot ? 4u : 0u;
+            wr0     = false;
+            aWin    = retBase + 8u;
+        } else {
+            // sol_get_return_data: validate the program-id slot, copy the data, copy the program id
+            stepOp = (stp != 0u && hasRetSlot) ? 3u : 0u;
+            if (stp == 1u) {
+                stepLen = uint(min(uint64_t(retDataLen), r2));
+                aWin    = WIN_SRC_LANE | (retBase + 8u);
+            } else {
+                va0 = r3; stepLen = 32u;
+                aWin = WIN_SRC_LANE | retBase;
+            }
+        }
+
+        uint pos = 0u, rem0 = 0u, rem1 = 0u, w0 = 0u, rel0 = 0u, w1 = 0u, rel1 = 0u;
+        bool checked0 = false, checked1 = !hasVa1;
+        [[dont_unroll]] for (;;) {
+            bool needResolve = false, ask1 = false, qWr = false;
+            uint64_t qVa = 0ul; uint qSz = 0u;
+            if (!checked1)      { ask1 = true; qVa = va1; qSz = stepLen; qWr = false; needResolve = true; }
+            else if (!checked0) { qVa = va0; qSz = stepLen; qWr = wr0;   needResolve = true; }
+            else if (pos >= stepLen || stepOp == 0u) break;
+            else if (rem0 == 0u) {
+                uint idx0 = stepBack ? (stepLen - 1u - pos) : pos;
+                qVa = va0 + uint64_t(idx0); qSz = stepBack ? 1u : (stepLen - pos); qWr = wr0; needResolve = true;
+            } else if (hasVa1 && rem1 == 0u) {
+                ask1 = true;
+                uint idx1 = stepBack ? (stepLen - 1u - pos) : pos;
+                qVa = va1 + uint64_t(idx1); qSz = stepBack ? 1u : (stepLen - pos); qWr = false; needResolve = true;
+            }
+            if (needResolve) {
+                uint qw, qr, qs;
+                if (!resolveSpan(qVa, qSz, qWr, qw, qr, qs)) return 2;
+                if (ask1) {
+                    checked1 = true;
+                    if (!stepBack) { w1 = qw; rel1 = qr; rem1 = qs; }
+                    else if (pos < stepLen && qSz == 1u) { w1 = qw; rel1 = qr; rem1 = 1u; }
+                } else {
+                    checked0 = true;
+                    if (!stepBack) { w0 = qw; rel0 = qr; rem0 = qs; }
+                    else if (pos < stepLen && qSz == 1u) { w0 = qw; rel0 = qr; rem0 = 1u; }
+                }
+                continue;
+            }
+
+            uint chunk = min(stepLen - pos, hasVa1 ? min(rem0, rem1) : rem0);
+            uint done = 0u;
+            if (!stepBack && stepOp != 5u && chunk >= 4u && (rel0 & 3u) == 0u &&
+                (stepOp == 2u || stepOp == 6u ||
+                 (stepOp == 1u && (rel1 & 3u) == 0u) ||
+                 ((stepOp == 3u || stepOp == 4u) && (pos & 3u) == 0u))) {
+                uint nw = chunk >> 2, dw0 = (w0 & WIN_OFF_MASK) + (rel0 >> 2);
+                [[dont_unroll]] for (uint k = 0u; k < nw; k++) {
+                    if (stepOp == 4u) {
+                        L_ST32(aWin + (pos >> 2) + k, readWinWord(w0, (rel0 >> 2) + k));
+                    } else {
+                        uint v32 = (stepOp == 2u) ? fillRep32
+                                 : ((stepOp == 6u) ? uint(cmpDiff)
+                                 : ((stepOp == 3u) ? readWinWord(aWin, (pos >> 2) + k)
+                                                   : readWinWord(w1, (rel1 >> 2) + k)));
+                        L_ST32(dw0 + k, v32);
+                    }
+                }
+                done = nw * 4u;
+            }
+            [[dont_unroll]] for (uint k = done; k < chunk; k++) {
+                uint r0b = rel0 + k, p = pos + k;
+                if (stepOp == 4u) {
+                    uint b = (readWinWord(w0, r0b >> 2) >> ((r0b & 3u) * 8u)) & 255u;
+                    uint rw = aWin + (p >> 2), rsh = (p & 3u) * 8u;
+                    L_ST32(rw, (L_LD32(rw) & ~(255u << rsh)) | (b << rsh));
+                } else if (stepOp == 5u) {
+                    uint r1b = rel1 + k;
+                    uint a = (readWinWord(w0, r0b >> 2) >> ((r0b & 3u) * 8u)) & 255u;
+                    uint b = (readWinWord(w1, r1b >> 2) >> ((r1b & 3u) * 8u)) & 255u;
+                    if (a != b) { cmpDiff = int(a) - int(b); pos = stepLen; chunk = 0u; break; }
+                } else {
+                    uint b = (stepOp == 2u) ? (fillRep32 & 255u)
+                           : ((stepOp == 6u) ? ((uint(cmpDiff) >> ((p & 3u) * 8u)) & 255u)
+                           : ((stepOp == 3u) ? ((readWinWord(aWin, p >> 2) >> ((p & 3u) * 8u)) & 255u)
+                                             : ((readWinWord(w1, (rel1 + k) >> 2) >> (((rel1 + k) & 3u) * 8u)) & 255u)));
+                    uint lw = (w0 & WIN_OFF_MASK) + (r0b >> 2), sh = (r0b & 3u) * 8u;
+                    L_ST32(lw, (L_LD32(lw) & ~(255u << sh)) | (b << sh));
+                }
+            }
+            if (pos >= stepLen) break;
+            pos += chunk;
+            rel0 += chunk; rem0 -= chunk;
+            if (hasVa1) { rel1 += chunk; rem1 -= chunk; }
+        }
+    }
+    if (sysId == 20u) retDataLen = uint(r2);
+    r0 = (sysId == 23u) ? uint64_t(retDataLen) : 0ul;
+    return 0;
 }
 
-uint64_t getReg(uint i) {
-    switch (i) {
-        case 0u: return r0; case 1u: return r1; case 2u: return r2;
-        case 3u: return r3; case 4u: return r4; case 5u: return r5;
-        case 6u: return r6; case 7u: return r7; case 8u: return r8;
-        case 9u: return r9; default: return r10;
-    }
-}
-void setReg(uint i, uint64_t x) {
-    switch (i) {
-        case 0u: r0=x; break; case 1u: r1=x; break; case 2u: r2=x; break;
-        case 3u: r3=x; break; case 4u: r4=x; break; case 5u: r5=x; break;
-        case 6u: r6=x; break; case 7u: r7=x; break; case 8u: r8=x; break;
-        case 9u: r9=x; break; case 10u: r10=x; break;
-    }
-}
-
-bool evalJump(uint k, uint64_t a, uint64_t b, bool narrow) {
-    if (narrow) { a = sext32(uint(a)); b = sext32(uint(b)); }
-    switch (k) {
-        case 0u:  return true;
-        case 1u:  return a == b;
-        case 2u:  return a > b;
-        case 3u:  return a >= b;
-        case 4u:  return (a & b) != 0ul;
-        case 5u:  return a != b;
-        case 6u:  return int64_t(a) > int64_t(b);
-        case 7u:  return int64_t(a) >= int64_t(b);
-        case 10u: return a < b;
-        case 11u: return a <= b;
-        case 12u: return int64_t(a) < int64_t(b);
-        default:  return int64_t(a) <= int64_t(b);
-    }
-}
-
+#if !defined(ACO_SLIM_HOT) || defined(ACO_NEED_EVAL_ALU)
 uint64_t evalAlu(uint cls, uint k, bool rr, uint64_t a, uint64_t b) {
     bool v2 = (sbpfVer == 2u);
     if (cls == 4u && k == 13u) {
@@ -708,8 +869,45 @@ uint64_t evalAlu(uint cls, uint k, bool rr, uint64_t a, uint64_t b) {
     if ((!v2 && k <= 2u) || (v2 && k == 11u && rr)) return sext32(uint(x));
     return uint64_t(uint(x));
 }
+#endif
 
 bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb);
+
+#ifndef ACO_SLIM_HOT
+uint64_t getReg(uint i) {
+    switch (i) {
+        case 0u: return r0; case 1u: return r1; case 2u: return r2;
+        case 3u: return r3; case 4u: return r4; case 5u: return r5;
+        case 6u: return r6; case 7u: return r7; case 8u: return r8;
+        case 9u: return r9; default: return r10;
+    }
+}
+void setReg(uint i, uint64_t x) {
+    switch (i) {
+        case 0u: r0=x; break; case 1u: r1=x; break; case 2u: r2=x; break;
+        case 3u: r3=x; break; case 4u: r4=x; break; case 5u: r5=x; break;
+        case 6u: r6=x; break; case 7u: r7=x; break; case 8u: r8=x; break;
+        case 9u: r9=x; break; case 10u: r10=x; break;
+    }
+}
+
+bool evalJump(uint k, uint64_t a, uint64_t b, bool narrow) {
+    if (narrow) { a = sext32(uint(a)); b = sext32(uint(b)); }
+    switch (k) {
+        case 0u:  return true;
+        case 1u:  return a == b;
+        case 2u:  return a > b;
+        case 3u:  return a >= b;
+        case 4u:  return (a & b) != 0ul;
+        case 5u:  return a != b;
+        case 6u:  return int64_t(a) > int64_t(b);
+        case 7u:  return int64_t(a) >= int64_t(b);
+        case 10u: return a < b;
+        case 11u: return a <= b;
+        case 12u: return int64_t(a) < int64_t(b);
+        default:  return int64_t(a) <= int64_t(b);
+    }
+}
 
 void runColdLoop(bool checkHotReentry, bool skipFirstHotCheck) {
     uint cFlags = cfg.flagsAndProg & 65535u;
@@ -788,14 +986,22 @@ void runColdLoop(bool checkHotReentry, bool skipFirstHotCheck) {
         }
     }
 }
+#endif
 
-void initLaneState() {
+// `resume` loads a parked continuation instead of starting the lane at its entry point, and
+// runs only lanes parked at exactly `resumeStatus`. Execution tiers resume
+// ACO_STATUS_YIELD_COLD (runnable at `pc`); a service resumes the yield code it serves
+// (the crypto service: ACO_STATUS_YIELD_CRYPTO) and parks the lane at YIELD_COLD once its
+// effects are applied. Lanes waiting on another service stay untouched, so resume
+// dispatches can be chained in one command buffer without ever skipping a syscall.
+bool initLaneState(bool resume, uint resumeStatus) {
     uint lid    = gl_GlobalInvocationID.x;
     uint stride = ZONE_COW + cfg.cowLines * 17u;
     laneBaseIdx = (lid & ~31u) * stride + (lid & 31u);
 
-    uint cFlags = cfg.flagsAndProg & 65535u;
     uint cProg  = cfg.flagsAndProg >> 16;
+
+    if (resume && L_LD32(1u) != resumeStatus) return false;
 
     patVecOff   = L_LD32(0u);
     uvec4 ph0   = shared_arena[patVecOff];
@@ -805,26 +1011,16 @@ void initLaneState() {
     lutVecOff   = ph1.x + ph0.y;
 
     uvec4 p0    = prog_arena[4u + 4u * progIdx];
+    uvec4 p1    = prog_arena[4u + 4u * progIdx + 1u];
     uint entPc  = p0.z;
     sbpfVer     = p0.w;
+    roWordOff   = p1.x;
+    roLen       = p1.y;
 
     code = ACO_STATUS_OK;
     yieldInfo = 0u;
 
-    if ((cFlags & ACO_FLAG_RESUME) != 0u) {
-        uint prevCode = L_LD32(1u);
-        if (prevCode < ACO_STATUS_YIELD_SYSCALL) {
-            code      = prevCode;
-            cu        = int64_t(L_LD64(2u));
-            r0        = L_LD64(4u);
-            uint htr0 = L_LD32(29u);
-            heapTop   = htr0 & 65535u;
-            retDataLen= htr0 >> 16;
-            cowCount  = L_LD32(30u);
-            vmCalls   = L_LD32(31u);
-            mode      = MODE_DONE;
-            return;
-        }
+    if (resume) {
         cu         = int64_t(L_LD64(2u));
         r0         = L_LD64( 4u); r1  = L_LD64( 6u); r2  = L_LD64( 8u); r3  = L_LD64(10u);
         r4         = L_LD64(12u); r5  = L_LD64(14u); r6  = L_LD64(16u); r7  = L_LD64(18u);
@@ -858,6 +1054,7 @@ void initLaneState() {
         cowBloom   = 0u;
         vmCalls    = 1u;
     }
+    return true;
 }
 
 void saveContinuation() {
@@ -865,7 +1062,7 @@ void saveContinuation() {
     L_ST64(2u, uint64_t(cu));
     L_ST64(4u, r0);
     L_ST32(29u, (heapTop & 65535u) | (retDataLen << 16));
-    if (code >= ACO_STATUS_YIELD_SYSCALL && code <= ACO_STATUS_YIELD_COLD) {
+    if (code >= ACO_STATUS_YIELD_SYSCALL && code <= ACO_STATUS_YIELD_CRYPTO) {
         L_ST64( 6u, r1); L_ST64( 8u, r2); L_ST64(10u, r3); L_ST64(12u, r4); L_ST64(14u, r5);
         L_ST64(16u, r6); L_ST64(18u, r7); L_ST64(20u, r8); L_ST64(22u, r9); L_ST64(24u, r10);
         L_ST32(26u, pc);
@@ -875,3 +1072,4 @@ void saveContinuation() {
     L_ST32(30u, cowCount);
     L_ST32(31u, vmCalls);
 }
+#endif // ACO_QUOTE_IO

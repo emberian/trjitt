@@ -446,6 +446,7 @@ void aco_program_view_from_image(const aco_program_image_t *img,
   if (prof) {
     out->hot_pc_bitmap    = prof->hot_pc_bitmap;
     out->pc_hit_counts    = prof->pc_hit_counts;
+    out->addr_phase_mask  = prof->addr_phase_mask;
     out->callx_pairs      = prof->callx_pairs;
     out->callx_pair_count = prof->callx_pair_count;
   }
@@ -455,11 +456,13 @@ int aco_jit_profile_init(aco_profile_t *prof, uint32_t slot_count) {
   if (!prof || slot_count == 0) return ACO_JIT_ERR_ARGS;
   memset(prof, 0, sizeof(*prof));
   prof->slot_count = slot_count;
-  prof->hot_pc_bitmap = (uint8_t *)calloc(slot_count, 1);
-  prof->pc_hit_counts = (uint32_t *)calloc(slot_count, sizeof(uint32_t));
-  if (!prof->hot_pc_bitmap || !prof->pc_hit_counts) {
+  prof->hot_pc_bitmap   = (uint8_t *)calloc(slot_count, 1);
+  prof->pc_hit_counts   = (uint32_t *)calloc(slot_count, sizeof(uint32_t));
+  prof->addr_phase_mask = (uint8_t *)calloc(slot_count, 1);
+  if (!prof->hot_pc_bitmap || !prof->pc_hit_counts || !prof->addr_phase_mask) {
     free(prof->hot_pc_bitmap);
     free(prof->pc_hit_counts);
+    free(prof->addr_phase_mask);
     return ACO_JIT_ERR_NOMEM;
   }
   return ACO_JIT_SUCCESS;
@@ -490,6 +493,7 @@ void aco_jit_profile_free(aco_profile_t *prof) {
   if (!prof) return;
   free(prof->hot_pc_bitmap);
   free(prof->pc_hit_counts);
+  free(prof->addr_phase_mask);
   free(prof->callx_pairs);
   memset(prof, 0, sizeof(*prof));
 }
@@ -695,6 +699,150 @@ static void format_jump_cond(char           *buf,
   }
 }
 
+/* One load or store of `sz` bytes at byte `rel` of window `_wb<gid>`. The window base is
+   word-aligned relative to its segment, so the access has a fixed position inside its words:
+   word-aligned ones are direct loads/stores, the rest shift and merge the two or three words they
+   touch (packed instruction data and unpadded account fields are read this way). `ro` windows
+   may be backed by program rodata or the shared arena and go through fastRoLoad32/64. */
+static void emit_window_access(aco_strbuf_t *out,
+                               const char   *bi,
+                               unsigned      gid,
+                               int           ro,
+                               int           is_load,
+                               uint32_t      sz,
+                               uint32_t      rel,
+                               uint32_t      d,
+                               const char   *val_expr) {
+  uint32_t wd = rel >> 2, k = rel & 3u, sh = k * 8u, rs = 32u - sh;
+  char w0[64], w1[64], w2[64];
+  if (ro) {
+    snprintf(w0, sizeof(w0), "fastRoLoad32(_wb%u, %uu)", gid, wd);
+    snprintf(w1, sizeof(w1), "fastRoLoad32(_wb%u, %uu)", gid, wd + 1u);
+    snprintf(w2, sizeof(w2), "fastRoLoad32(_wb%u, %uu)", gid, wd + 2u);
+  } else {
+    snprintf(w0, sizeof(w0), "L_LD32(_wb%u + %uu)", gid, wd);
+    snprintf(w1, sizeof(w1), "L_LD32(_wb%u + %uu)", gid, wd + 1u);
+    snprintf(w2, sizeof(w2), "L_LD32(_wb%u + %uu)", gid, wd + 2u);
+  }
+  if (is_load) {
+    if (sz == 1u) {
+      sb_printf(out, "%sr%u = uint64_t((%s >> %uu) & 0xffu);\n", bi, d, w0, sh);
+    } else if (sz == 2u) {
+      if (k <= 2u) sb_printf(out, "%sr%u = uint64_t((%s >> %uu) & 0xffffu);\n", bi, d, w0, sh);
+      else         sb_printf(out, "%sr%u = uint64_t(((%s >> 24u) | (%s << 8u)) & 0xffffu);\n", bi, d, w0, w1);
+    } else if (sz == 4u) {
+      if (k == 0u) sb_printf(out, "%sr%u = uint64_t(%s);\n", bi, d, w0);
+      else         sb_printf(out, "%sr%u = uint64_t((%s >> %uu) | (%s << %uu));\n", bi, d, w0, sh, w1, rs);
+    } else {
+      if (k == 0u) {
+        if (ro) sb_printf(out, "%sr%u = fastRoLoad64(_wb%u, %uu);\n", bi, d, gid, wd);
+        else    sb_printf(out, "%sr%u = L_LD64(_wb%u + %uu);\n", bi, d, gid, wd);
+      } else {
+        sb_printf(out, "%s{ uint _m = %s; r%u = pair64((%s >> %uu) | (_m << %uu), (_m >> %uu) | (%s << %uu)); }\n",
+                  bi, w1, d, w0, sh, rs, sh, w2, rs);
+      }
+    }
+    return;
+  }
+  /* Stores: windows with a store are lane-backed */
+  uint32_t lowmask = (k == 0u) ? 0u : ((1u << sh) - 1u);
+  if (sz == 1u) {
+    sb_printf(out, "%s{ uint _w = _wb%u + %uu; L_ST32(_w, (L_LD32(_w) & 0x%08xu) | ((uint(%s) & 0xffu) << %uu)); }\n",
+              bi, gid, wd, ~(0xffu << sh), val_expr, sh);
+  } else if (sz == 2u) {
+    if (k <= 2u) {
+      sb_printf(out, "%s{ uint _w = _wb%u + %uu; L_ST32(_w, (L_LD32(_w) & 0x%08xu) | ((uint(%s) & 0xffffu) << %uu)); }\n",
+                bi, gid, wd, ~(0xffffu << sh), val_expr, sh);
+    } else {
+      sb_printf(out, "%s{ uint _w = _wb%u + %uu, _v = uint(%s) & 0xffffu; "
+                     "L_ST32(_w, (L_LD32(_w) & 0x00ffffffu) | (_v << 24u)); "
+                     "L_ST32(_w + 1u, (L_LD32(_w + 1u) & 0xffffff00u) | (_v >> 8u)); }\n",
+                bi, gid, wd, val_expr);
+    }
+  } else if (sz == 4u) {
+    if (k == 0u) {
+      sb_printf(out, "%sL_ST32(_wb%u + %uu, uint(%s));\n", bi, gid, wd, val_expr);
+    } else {
+      sb_printf(out, "%s{ uint _w = _wb%u + %uu, _v = uint(%s); "
+                     "L_ST32(_w, (L_LD32(_w) & 0x%08xu) | (_v << %uu)); "
+                     "L_ST32(_w + 1u, (L_LD32(_w + 1u) & 0x%08xu) | (_v >> %uu)); }\n",
+                bi, gid, wd, val_expr, lowmask, sh, ~lowmask, rs);
+    }
+  } else {
+    if (k == 0u) {
+      sb_printf(out, "%sL_ST64(_wb%u + %uu, %s);\n", bi, gid, wd, val_expr);
+    } else {
+      sb_printf(out, "%s{ uint _w = _wb%u + %uu; uint64_t _v = %s; uint _l = uint(_v), _h = uint(_v >> 32); "
+                     "L_ST32(_w, (L_LD32(_w) & 0x%08xu) | (_l << %uu)); "
+                     "L_ST32(_w + 1u, (_l >> %uu) | (_h << %uu)); "
+                     "L_ST32(_w + 2u, (L_LD32(_w + 2u) & 0x%08xu) | (_h >> %uu)); }\n",
+                bi, gid, wd, val_expr, lowmask, sh, rs, sh, ~lowmask, rs);
+    }
+  }
+}
+
+/* One access through a window whose start may sit anywhere inside a word (`_ph<gid>` = start
+   address & 3, known only at run time). The access begins `_s` bits into word `_p >> 2` and
+   continues into the next one or two words when `_s` is not 0; those words are read (or written)
+   only in that case, so the access never leaves the resolved span. `_n` is 1 when it continues,
+   `_c` the complementary shift. */
+static void emit_window_access_dyn(aco_strbuf_t *out,
+                                   const char   *bi,
+                                   unsigned      gid,
+                                   int           ro,
+                                   int           is_load,
+                                   uint32_t      sz,
+                                   uint32_t      rel,
+                                   uint32_t      d,
+                                   const char   *val_expr) {
+  char wfmt[48];
+  snprintf(wfmt, sizeof(wfmt), ro ? "fastRoLoad32(_wb%u, _i%%s)" : "L_LD32(_wb%u + _i%%s)", gid);
+  char w0[64], w1n[64], w1[64], w2n[64];
+  snprintf(w0,  sizeof(w0),  wfmt, "");
+  snprintf(w1n, sizeof(w1n), wfmt, " + _n");
+  snprintf(w1,  sizeof(w1),  wfmt, " + 1u");
+  snprintf(w2n, sizeof(w2n), wfmt, " + 1u + _n");
+
+  sb_printf(out, "%s{ uint _p = _ph%u + %uu, _i = _p >> 2, _s = (_p & 3u) * 8u; ", bi, gid, rel);
+  if (is_load) {
+    if (sz == 1u) {
+      sb_printf(out, "r%u = uint64_t((%s >> _s) & 0xffu); }\n", d, w0);
+    } else if (sz == 2u) {
+      sb_printf(out, "uint _n = uint(_s == 24u); r%u = uint64_t(((%s >> _s) | ((%s << 8u) * _n)) & 0xffffu); }\n",
+                d, w0, w1n);
+    } else if (sz == 4u) {
+      sb_printf(out, "uint _n = uint(_s != 0u), _c = (32u - _s) & 31u; "
+                     "r%u = uint64_t((%s >> _s) | ((%s << _c) * _n)); }\n", d, w0, w1n);
+    } else {
+      sb_printf(out, "uint _n = uint(_s != 0u), _c = (32u - _s) & 31u, _m = %s; "
+                     "r%u = pair64((%s >> _s) | ((_m << _c) * _n), (_m >> _s) | ((%s << _c) * _n)); }\n",
+                w1, d, w0, w2n);
+    }
+    return;
+  }
+  /* Stores: windows with a store are lane-backed */
+  sb_printf(out, "uint _w = _wb%u + _i; ", gid);
+  if (sz == 1u) {
+    sb_printf(out, "L_ST32(_w, (L_LD32(_w) & ~(0xffu << _s)) | ((uint(%s) & 0xffu) << _s)); }\n", val_expr);
+  } else if (sz == 2u) {
+    sb_printf(out, "uint _v = uint(%s) & 0xffffu; "
+                   "L_ST32(_w, (L_LD32(_w) & ~(0xffffu << _s)) | (_v << _s)); "
+                   "if (_s == 24u) L_ST32(_w + 1u, (L_LD32(_w + 1u) & 0xffffff00u) | (_v >> 8u)); }\n",
+              val_expr);
+  } else if (sz == 4u) {
+    sb_printf(out, "uint _v = uint(%s), _c = (32u - _s) & 31u; "
+                   "L_ST32(_w, (L_LD32(_w) & ~(0xffffffffu << _s)) | (_v << _s)); "
+                   "if (_s != 0u) L_ST32(_w + 1u, (L_LD32(_w + 1u) & (0xffffffffu << _s)) | (_v >> _c)); }\n",
+              val_expr);
+  } else {
+    sb_printf(out, "uint64_t _v = %s; uint _l = uint(_v), _h = uint(_v >> 32), _c = (32u - _s) & 31u, _n = uint(_s != 0u); "
+                   "L_ST32(_w, (L_LD32(_w) & ~(0xffffffffu << _s)) | (_l << _s)); "
+                   "L_ST32(_w + 1u, ((_l >> _c) * _n) | (_h << _s)); "
+                   "if (_s != 0u) L_ST32(_w + 2u, (L_LD32(_w + 2u) & (0xffffffffu << _s)) | (_h >> _c)); }\n",
+              val_expr);
+  }
+}
+
 int aco_jit_emit_glsl(const aco_program_view_t *prog,
                       const aco_emit_opts_t    *opts,
                       char                    **out_glsl,
@@ -717,6 +865,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   if (!opts) opts = &default_opts;
   uint32_t max_static = opts->max_static_insns ? opts->max_static_insns : 16384u;
   uint32_t max_sb     = opts->max_sb_insns ? opts->max_sb_insns : 64u;
+  if (max_sb > 64u) max_sb = 64u;
 
   aco_emit_stats_t st;
   memset(&st, 0, sizeof(st));
@@ -753,7 +902,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   st.has_pda = has_pda;
   st.has_cpi = has_cpi;
 
-  /* Pure Tier-0 Pre-Decoded Interpreter Shader */
+  /* Tier-0: the pre-decoded interpreter alone */
   if (opts->mode == ACO_EMIT_TIER0_INTERP) {
     aco_strbuf_t sb;
     sb_init(&sb, 4096);
@@ -761,15 +910,16 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
     sb_printf(&sb, "#extension GL_GOOGLE_include_directive : require\n");
     sb_printf(&sb, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
     sb_printf(&sb, "#extension GL_EXT_control_flow_attributes : require\n");
+    sb_printf(&sb, "#define ACO_TIER0_ONLY 1\n");
     if (opts->force_pda_support) sb_printf(&sb, "#define ACO_HAS_PDA 1\n");
     if (opts->enable_cow_slabs) sb_printf(&sb, "#define ACO_HAS_COW 1\n");
-    st.has_pda = opts->force_pda_support ? 1 : 0;
+    st.has_pda = has_pda;
     sb_printf(&sb, "#include \"aco_runtime.glsl\"\n\n");
     sb_printf(&sb, "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n");
     sb_printf(&sb, "    outFn = 0u; outLb = 0u; return false;\n}\n\n");
     sb_printf(&sb, "void main() {\n");
     sb_printf(&sb, "    if (gl_GlobalInvocationID.x >= cfg.laneCount) return;\n");
-    sb_printf(&sb, "    initLaneState();\n");
+    sb_printf(&sb, "    if (!initLaneState((cfg.flagsAndProg & ACO_FLAG_RESUME) != 0u, ACO_STATUS_YIELD_COLD)) return;\n");
     sb_printf(&sb, "    mode = MODE_COLD;\n");
     sb_printf(&sb, "    [[dont_unroll]] while (mode != MODE_DONE && code == ACO_STATUS_OK) {\n");
     sb_printf(&sb, "        if (mode == MODE_COLD) runColdLoop(false, false);\n");
@@ -812,7 +962,76 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
       }
       if (text[i].op == 0x18u) i++;
     }
-    if (prog->pc_hit_counts && raw_cnt > max_static && max_hits > 1u) {
+    if (!opts->inline_cold_interp && raw_cnt > max_static) {
+      /* Slim Tier-1 (`ACO_SLIM_HOT`, no in-shader cold bridge): select up to max_static
+         profile-hot PCs via Best-First Connected Expansion from entry_pc (+ callx targets)
+         so 100% of selected superblocks are reachable from entry_pc without a cold bridge! */
+      memset(hot_pc, 0, N);
+      uint32_t *fq   = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+      uint8_t  *in_f = (uint8_t *)calloc(N, 1);
+      if (!fq || !in_f) {
+        free(fq); free(in_f);
+        free(hot_pc); free(is_fn_entry); free(is_sb_start); free(is_resume); free(sb_of_pc);
+        return ACO_JIT_ERR_NOMEM;
+      }
+      uint32_t fn_len = 0, kept = 0;
+      #define PUSH_HOT_FRONT(p) do { \
+        uint32_t _p = (uint32_t)(p); \
+        if (_p < N && !in_f[_p] && prog->hot_pc_bitmap[_p]) { in_f[_p] = 1; fq[fn_len++] = _p; } \
+      } while (0)
+      PUSH_HOT_FRONT(prog->entry_pc);
+      if (fn_len == 0) { in_f[prog->entry_pc] = 1; fq[fn_len++] = prog->entry_pc; }
+      while (fn_len > 0 && kept < max_static) {
+        /* Pick highest-frequency frontier PC (tie-break: earliest enqueued) */
+        uint32_t best_idx = 0, best_h = prog->pc_hit_counts ? prog->pc_hit_counts[fq[0]] : 1u;
+        if (prog->pc_hit_counts) {
+          uint32_t scan_lim = fn_len < 256u ? fn_len : 256u;
+          for (uint32_t j = 1; j < scan_lim; j++) {
+            uint32_t hj = prog->pc_hit_counts[fq[j]];
+            if (hj > best_h) { best_h = hj; best_idx = j; }
+          }
+        }
+        uint32_t pc = fq[best_idx];
+        fq[best_idx] = fq[--fn_len];
+        if (pc >= N || hot_pc[pc]) continue;
+        aco_sbpf_slot_t s = text[pc];
+        if (s.op == 0u) continue;
+        hot_pc[pc] = 1;
+        kept++;
+        uint32_t step = (s.op == 0x18u) ? 2u : 1u;
+        uint32_t next_pc = pc + step;
+        uint8_t cls = s.op & 7u;
+        if (s.op == 0x95u) {
+          continue;
+        } else if (s.op == 0x05u) {
+          int64_t tgt = (int64_t)pc + 1 + s.off;
+          if (tgt >= 0 && tgt < (int64_t)N) PUSH_HOT_FRONT(tgt);
+        } else if (s.op == 0x85u) {
+          if (!is_ext_syscall(s, ver)) {
+            int64_t tgt = (int64_t)pc + 1 + s.imm;
+            if (tgt >= 0 && tgt < (int64_t)N) PUSH_HOT_FRONT(tgt);
+          } else {
+            uint32_t sid = aco_jit_syscall_id((uint32_t)s.imm);
+            if (sid == ACO_SYS_ABORT || sid == ACO_SYS_PANIC) continue;
+          }
+          PUSH_HOT_FRONT(next_pc);
+        } else if (s.op == 0x8du) {
+          for (uint32_t k = 0; k < prog->callx_pair_count; k++) {
+            if (prog->callx_pairs[2 * k] == pc) PUSH_HOT_FRONT(prog->callx_pairs[2 * k + 1]);
+          }
+          PUSH_HOT_FRONT(next_pc);
+        } else if (cls == 5u || (cls == 6u && ver != 2u)) {
+          int64_t tgt = (int64_t)pc + 1 + s.off;
+          if (tgt >= 0 && tgt < (int64_t)N) PUSH_HOT_FRONT(tgt);
+          PUSH_HOT_FRONT(next_pc);
+        } else {
+          PUSH_HOT_FRONT(next_pc);
+        }
+      }
+      #undef PUSH_HOT_FRONT
+      free(in_f);
+      free(fq);
+    } else if (prog->pc_hit_counts && raw_cnt > max_static && max_hits > 1u) {
       /* Binary search minimum execution-frequency threshold so <= max_static hot loop/fn insns remain */
       uint32_t lo = 1u, hi = max_hits + 1u;
       while (hi - lo > 1u) {
@@ -1294,42 +1513,73 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
 
   /* Step 6: Emit GLSL 460 Shader */
   aco_strbuf_t out;
-  sb_init(&out, (size_t)n_hot_insns * 96u + 16384u);
+  sb_init(&out, (size_t)n_hot_insns * 64u + 12288u);
 
-  /* Check if PDA/SHA-256 syscalls are actually reached in hot_pc (avoids dead GF(2^255-19) codegen) */
-  int hot_has_pda = opts->force_pda_support ? 1 : 0;
-  for (uint32_t i = 0; i < N && !hot_has_pda; i++) {
-    if (!hot_pc[i]) continue;
+  int hot_has_pda   = opts->force_pda_support ? 1 : 0;
+  int need_div64    = 0;
+  int need_eval_alu = (ver == 2u) ? 1 : 0;
+  for (uint32_t i = 0; i < N; i++) {
+    if (!hot_pc[i]) {
+      if (text[i].op == 0x18u) i++;
+      continue;
+    }
     aco_sbpf_slot_t s = text[i];
+    if (s.op == 0x18u) { i++; continue; }
     if (is_ext_syscall(s, ver)) {
       uint32_t sid = aco_jit_syscall_id((uint32_t)s.imm);
       if (sid == ACO_SYS_SHA256 || sid == ACO_SYS_TRY_FIND_PROGRAM_ADDRESS ||
           sid == ACO_SYS_CREATE_PROGRAM_ADDRESS) {
         hot_has_pda = 1;
       }
+      continue;
+    }
+    uint32_t cls = s.op & 7u, k = s.op >> 4;
+    int rr = (s.op & 8u) != 0;
+    if (cls == 7u && ver != 2u && (k == 3u || k == 9u)) {
+      uint64_t imm64 = (uint64_t)(int64_t)s.imm;
+      if (rr || (imm64 != 0ull && (imm64 & (imm64 - 1ull)) != 0ull)) need_div64 = 1;
     }
   }
   st.has_pda = hot_has_pda;
+
+  int slim_hot = !opts->inline_cold_interp;
+  uint32_t ro_hi = (ver == 3u) ? 0u : 1u;
+
+  int entry_has_pred = 0;
+  for (uint32_t i = 0; i < n_sb && !entry_has_pred; i++) {
+    for (uint32_t k = 0; k < sbs[i].n_succ; k++) {
+      if (sbs[i].succ[k] >= 0 && sbs[sbs[i].succ[k]].start_pc == prog->entry_pc) {
+        entry_has_pred = 1;
+        break;
+      }
+    }
+  }
 
   sb_printf(&out, "#version 460\n");
   sb_printf(&out, "#extension GL_GOOGLE_include_directive : require\n");
   sb_printf(&out, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
   sb_printf(&out, "#extension GL_EXT_control_flow_attributes : require\n");
-  if (hot_has_pda) sb_printf(&out, "#define ACO_HAS_PDA 1\n");
+  if (slim_hot) sb_printf(&out, "#define ACO_SLIM_HOT 1\n");
+  if (need_div64) sb_printf(&out, "#define ACO_NEED_DIV64 1\n");
+  if (need_eval_alu) sb_printf(&out, "#define ACO_NEED_EVAL_ALU 1\n");
+  if (opts->force_pda_support) sb_printf(&out, "#define ACO_HAS_PDA 1\n");
   if (opts->enable_cow_slabs) sb_printf(&out, "#define ACO_HAS_COW 1\n");
   sb_printf(&out, "#include \"aco_runtime.glsl\"\n\n");
 
-  /* Emit 16-bucketed tryLookupHotPc so every SPIR-V OpSelectionMerge has bounded fan-in! */
+  /* Emit 16-bucketed tryLookupHotPc (in ACO_SLIM_HOT, only entry & post-yield resume PCs are needed!) */
   sb_printf(&out, "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n");
   sb_printf(&out, "    switch (targetPc & 15u) {\n");
   for (uint32_t b = 0; b < 16u; b++) {
     int any_b = 0;
-    for (uint32_t i = 0; i < n_sb; i++) if ((sbs[i].start_pc & 15u) == b) { any_b = 1; break; }
+    for (uint32_t i = 0; i < n_sb; i++) {
+      uint32_t spc = sbs[i].start_pc;
+      if ((spc & 15u) == b && (!slim_hot || is_resume[spc])) { any_b = 1; break; }
+    }
     if (!any_b) continue;
     sb_printf(&out, "    case %uu:\n        switch (targetPc) {\n", b);
     for (uint32_t i = 0; i < n_sb; i++) {
       uint32_t spc = sbs[i].start_pc;
-      if ((spc & 15u) != b) continue;
+      if ((spc & 15u) != b || (slim_hot && !is_resume[spc])) continue;
       sb_printf(&out, "            case %uu: if (availCu >= %u) { outFn = %uu; outLb = %uu; return true; } break;\n",
                 spc, sbs[i].insn_count, (uint32_t)sbs[i].owner_fn, sbs[i].local_lb);
     }
@@ -1340,8 +1590,9 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "    return false;\n");
   sb_printf(&out, "}\n\n");
 
-  /* Emit Tier-1 Mesa-ACO Hot Function & Superblock Executor with Bounded-Fanin (<=16) Hierarchical Merges */
+  /* Emit Tier-1 Mesa-ACO Hot Function & Superblock Executor with Single-Site Call/Return Frames */
   sb_printf(&out, "void runHot() {\n");
+  sb_printf(&out, "    uint callAct = 0u, callRetPc = 0u, callRetHint = 0u, callColdPc = 0u, callSuffRem = 0u;\n");
   sb_printf(&out, "    [[dont_unroll]] for (;;) {\n");
   sb_printf(&out, "        if (mode != MODE_HOT || code != ACO_STATUS_OK) return;\n");
   sb_printf(&out, "        uint lb = next_lb;\n");
@@ -1386,6 +1637,224 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
         sb_printf(&out, "%s}\n", bi);
         sb_printf(&out, "%scu -= %u;\n", bi, sb->insn_count);
 
+        /* Pre-scan superblock for r10-frame aliases, immutable .rodata constant folding,
+           known 0x400000000 input pointers, and same-base <= 1,024 B window coalescing! */
+        enum {
+          MPLAN_NONE         = 0,
+          MPLAN_FAST_STACK   = 1,
+          MPLAN_CONST_RODATA = 2,
+          MPLAN_GROUP_HEAD   = 3, /* first access of a window: resolves it */
+          MPLAN_GROUP_MEM    = 4, /* later access through an already resolved window */
+          MPLAN_WINDOWED     = 5  /* pre-scan result: needs a window, not yet assigned to one */
+        };
+        enum { WIN_CAP_BYTES = 96, VID_CONST = 0xffff };
+        struct {
+          uint8_t  kind;       /* 0=base_vid, 1=r10_stack, 2=const64 */
+          uint8_t  known_hi;   /* 0=any, 4=0x400000000 */
+          uint16_t vid;
+          int64_t  off;
+          uint64_t cval;
+        } rval[11];
+        struct {
+          uint8_t  mode;
+          uint8_t  known_hi;
+          uint8_t  grp_id;
+          uint8_t  sz;
+          uint8_t  is_load;
+          uint8_t  phases;     /* profile: bit (address & 3) per address this access used */
+          uint16_t vid;
+          uint32_t udisp;      /* for MPLAN_FAST_STACK or group relative byte delta */
+          int64_t  tot_off;
+          int64_t  bv_off;
+          uint64_t ro_lit;
+        } mp[64];
+        struct {
+          uint8_t  active;
+          uint8_t  head_idx;
+          uint8_t  has_store;
+          uint8_t  known_hi;
+          uint8_t  use_ro_helper;
+          uint8_t  dyn_phase;  /* base's position inside a word is taken at run time */
+          uint32_t span_bytes;
+          int64_t  anchor_off;
+        } grps[64];
+        memset(mp, 0, sizeof(mp));
+        memset(grps, 0, sizeof(grps));
+
+        int is_clean_entry = (sb->start_pc == prog->entry_pc && prog->entry_pc == 0u && !entry_has_pred);
+        /* vid names an SSA value a register holds (plus rval.off); 1..11 are r0..r10 at superblock
+           entry, VID_CONST is a compile-time address. */
+        for (uint32_t r = 0; r < 10u; r++) {
+          rval[r].kind     = 0;
+          rval[r].known_hi = (is_clean_entry && r == 1u) ? 4u : 0u;
+          rval[r].vid      = (uint16_t)(r + 1u);
+          rval[r].off      = 0;
+          rval[r].cval     = 0;
+        }
+        if (!r10_mut) {
+          rval[10].kind = 1; rval[10].known_hi = 2; rval[10].vid = 11; rval[10].off = 0; rval[10].cval = 0;
+        } else {
+          rval[10].kind = 0; rval[10].known_hi = 0; rval[10].vid = 11; rval[10].off = 0; rval[10].cval = 0;
+        }
+        uint16_t next_vid = 12u;
+
+        for (uint32_t idx = 0; idx < sb->insn_count; idx++) {
+          uint32_t ipc = insn_pcs[sb->insn_first + idx];
+          aco_sbpf_slot_t s = text[ipc];
+          uint32_t op = s.op, cls = op & 7u, k = op >> 4;
+          uint32_t d = s.regs & 15u, sr = (s.regs >> 4) & 15u;
+          int rr = (op & 8u) != 0, v2 = (ver == 2u);
+
+          if (op == 0x18u) {
+            uint64_t lit = (uint64_t)(uint32_t)s.imm | ((uint64_t)(uint32_t)text[ipc + 1u].imm << 32);
+            rval[d].kind = 2;
+            rval[d].known_hi = ((lit >> 32) == 4ull) ? 4u : 0u;
+            rval[d].cval = lit;
+            rval[d].off = 0;
+            continue;
+          }
+          int moved = v2 && (cls == 7u || (cls == 4u && rr)) && (k == 2u || k == 3u || k == 8u || k == 9u);
+          if (moved || (cls >= 1u && cls <= 3u)) {
+            int is_load = moved ? (cls == 4u) : (cls == 1u);
+            uint32_t log_sz = moved ? ((k & 1u) + ((k & 8u) >> 2)) : ((0xc6u >> ((op >> 2) & 6u)) & 3u);
+            uint32_t sz = 1u << log_sz;
+            uint32_t base_reg = is_load ? sr : d;
+            int disp = (int)s.off;
+            uint32_t align_mask = (sz >= 4u) ? 3u : (sz == 2u ? 1u : 0u);
+
+            mp[idx].sz         = (uint8_t)sz;
+            mp[idx].is_load    = (uint8_t)is_load;
+            mp[idx].phases     = prog->addr_phase_mask ? prog->addr_phase_mask[ipc] : 0u;
+
+            if (!r10_mut && rval[base_reg].kind == 1) {
+              int64_t tdisp = rval[base_reg].off + (int64_t)disp;
+              if (tdisp >= -4096 && tdisp <= -(int64_t)sz && (((uint32_t)(-tdisp)) & align_mask) == 0u) {
+                mp[idx].mode  = MPLAN_FAST_STACK;
+                mp[idx].udisp = (uint32_t)(-tdisp);
+                if (base_reg == 10u) st.fast_stack_ops++;
+                else                 st.alias_stack_ops++;
+              } else {
+                mp[idx].mode    = MPLAN_WINDOWED;
+                mp[idx].vid     = rval[base_reg].vid;
+                mp[idx].bv_off  = rval[base_reg].off;
+                mp[idx].tot_off = tdisp;
+              }
+            } else if (rval[base_reg].kind == 2) {
+              uint64_t addr = rval[base_reg].cval + (uint64_t)(int64_t)disp;
+              uint32_t hi = (uint32_t)(addr >> 32), lo = (uint32_t)addr;
+              if (is_load && prog->ro_data && hi == ro_hi && sz <= prog->ro_len && lo <= prog->ro_len - sz) {
+                uint64_t lit = 0;
+                for (uint32_t b = 0; b < sz; b++) lit |= (uint64_t)prog->ro_data[lo + b] << (b * 8u);
+                mp[idx].mode   = MPLAN_CONST_RODATA;
+                mp[idx].ro_lit = lit;
+                st.folded_rodata_loads++;
+                rval[d].kind = 2; rval[d].known_hi = ((lit >> 32) == 4ull) ? 4u : 0u;
+                rval[d].cval = lit; rval[d].off = 0;
+                continue;
+              }
+              mp[idx].mode     = MPLAN_WINDOWED;
+              mp[idx].vid      = VID_CONST;
+              mp[idx].tot_off  = (int64_t)addr;
+              mp[idx].known_hi = (hi == 4u) ? 4u : 0u;
+            } else {
+              mp[idx].mode     = MPLAN_WINDOWED;
+              mp[idx].vid      = rval[base_reg].vid;
+              mp[idx].bv_off   = rval[base_reg].off;
+              mp[idx].tot_off  = rval[base_reg].off + (int64_t)disp;
+              mp[idx].known_hi = (rval[base_reg].known_hi == 4u && mp[idx].tot_off >= 0 &&
+                                  mp[idx].tot_off <= 0x3fffffffll) ? 4u : 0u;
+            }
+            if (is_load) {
+              rval[d].kind = 0; rval[d].known_hi = 0; rval[d].vid = next_vid++; rval[d].off = 0;
+            }
+            continue;
+          }
+          if (!v2 && op == 0xb7u) {
+            uint64_t lit = (uint64_t)(int64_t)s.imm;
+            rval[d].kind = 2; rval[d].known_hi = 0; rval[d].cval = lit; rval[d].off = 0;
+          } else if (!v2 && op == 0xbfu) {
+            rval[d] = rval[sr];
+          } else if (!v2 && (op == 0x07u || op == 0x17u)) {
+            int64_t delta = (op == 0x07u) ? (int64_t)s.imm : -(int64_t)s.imm;
+            if (rval[d].kind == 1 && rval[d].off + delta >= -65536 && rval[d].off + delta <= 65536) {
+              rval[d].off += delta;
+            } else if (rval[d].kind == 2) {
+              rval[d].cval += (uint64_t)delta;
+              rval[d].known_hi = ((rval[d].cval >> 32) == 4ull) ? 4u : 0u;
+            } else if (rval[d].kind == 0 && rval[d].off + delta >= -1048576 && rval[d].off + delta <= 1048576) {
+              rval[d].off += delta;
+              if (rval[d].off < 0) rval[d].known_hi = 0;
+            } else {
+              rval[d].kind = 0; rval[d].known_hi = 0; rval[d].vid = next_vid++; rval[d].off = 0;
+            }
+          } else if ((cls == 4u || cls == 7u || (cls == 6u && v2)) && d <= 10u) {
+            rval[d].kind = 0; rval[d].known_hi = 0; rval[d].vid = next_vid++; rval[d].off = 0;
+          }
+        }
+
+        /* Assign every remaining access to a window. A window is the byte span, at most
+           WIN_CAP_BYTES wide and starting word-aligned, that one base value's accesses cover in
+           this superblock; its first access in program order resolves it and the rest reuse the
+           result. The cap keeps a window inside one mapped segment in practice (an account header
+           is 96 bytes): a window that does not fit one segment misses as a whole. */
+        uint8_t n_grps = 0;
+        for (uint32_t h = 0; h < sb->insn_count; h++) {
+          if (mp[h].mode != MPLAN_WINDOWED) continue;
+          uint8_t gid = n_grps++;
+          uint8_t member[64];
+          memset(member, 0, sizeof(member));
+          member[h] = 1;
+          int64_t lo = mp[h].tot_off & ~(int64_t)3, hi = mp[h].tot_off + (int64_t)mp[h].sz;
+          for (int grew = 1; grew; ) {
+            grew = 0;
+            for (uint32_t j = h + 1u; j < sb->insn_count; j++) {
+              if (member[j] || mp[j].mode != MPLAN_WINDOWED || mp[j].vid != mp[h].vid) continue;
+              int64_t jl = mp[j].tot_off & ~(int64_t)3, je = mp[j].tot_off + (int64_t)mp[j].sz;
+              int64_t nlo = jl < lo ? jl : lo, nhi = je > hi ? je : hi;
+              if (nhi - nlo > WIN_CAP_BYTES) continue;
+              member[j] = 1; lo = nlo; hi = nhi; grew = 1;
+            }
+          }
+          /* A window normally starts on a word and requires its base value to be word-aligned,
+             which gives every member a compile-time position inside its words. It instead starts
+             at its lowest byte and takes the base's position at run time when that assumption
+             cannot hold or buys nothing: every access is 1 or 2 bytes wide (byte scans index by a
+             computed offset), or the profile saw a member at an address the assumption excludes
+             (keys and integers inside packed account data). */
+          int has_st = 0, all_hi4 = 1, narrow = 1, off_phase = 0;
+          int64_t min_off = mp[h].tot_off;
+          for (uint32_t j = h; j < sb->insn_count; j++) {
+            if (!member[j]) continue;
+            if (mp[j].sz > 2u) narrow = 0;
+            if (mp[j].phases & ~(1u << ((uint64_t)mp[j].tot_off & 3u))) off_phase = 1;
+            if (mp[j].tot_off < min_off) min_off = mp[j].tot_off;
+          }
+          int dyn = narrow || off_phase;
+          if (dyn) lo = min_off;
+          for (uint32_t j = h; j < sb->insn_count; j++) {
+            if (!member[j]) continue;
+            if (!mp[j].is_load) has_st = 1;
+            if (mp[j].known_hi != 4u) all_hi4 = 0;
+            mp[j].grp_id = gid;
+            mp[j].udisp  = (uint32_t)(mp[j].tot_off - lo);
+            mp[j].mode   = (j == h) ? MPLAN_GROUP_HEAD : MPLAN_GROUP_MEM;
+            if (j != h) st.coalesced_mem_ops++;
+          }
+          grps[gid].dyn_phase     = (uint8_t)dyn;
+          grps[gid].active        = 1;
+          grps[gid].head_idx      = (uint8_t)h;
+          grps[gid].has_store     = (uint8_t)has_st;
+          grps[gid].known_hi      = all_hi4 ? 4u : 0u;
+          grps[gid].use_ro_helper = (!has_st && !(all_hi4 && !opts->enable_cow_slabs)) ? 1u : 0u;
+          grps[gid].span_bytes    = (uint32_t)(hi - lo);
+          grps[gid].anchor_off    = lo;
+        }
+
+        for (uint8_t g = 0; g < n_grps; g++) {
+          sb_printf(&out, "%suint _wb%u = 0u;\n", bi, (unsigned)g);
+          if (grps[g].dyn_phase) sb_printf(&out, "%suint _ph%u = 0u;\n", bi, (unsigned)g);
+        }
+
         int terminated_explicitly = 0;
 
         for (uint32_t idx = 0; idx < sb->insn_count; idx++) {
@@ -1409,11 +1878,8 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
 
           if (op == 0x95u) {
             terminated_explicitly = 1;
-            sb_printf(&out, "%sif (depth == 0u) { mode = MODE_DONE; ", bi);
+            sb_printf(&out, "%scallAct = 3u; ", bi);
             emit_exit_fn_stmt(&out, "", in_loop);
-            sb_printf(&out, "%s}\n", bi);
-            sb_printf(&out, "%s{ uint hint = popCallFrame(); if (hint != 0xffffffffu) { fn_id = hint >> 16; next_lb = hint & 65535u; } else { mode = MODE_COLD; } }\n", bi);
-            emit_exit_fn_stmt(&out, bi, in_loop);
             continue;
           }
 
@@ -1440,7 +1906,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           }
 
           if (op == 0x85u) {
-            /* Internal direct CALL */
+            /* CALL: hand the frame push to the one site after the function switch (pushCallFrame inlined per call site is twelve lane stores each) */
             terminated_explicitly = 1;
             int64_t tgt = (int64_t)ipc + 1 + s.imm;
             uint32_t ret_hint = 0xffffffffu;
@@ -1448,24 +1914,22 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
               int32_t csb = sb_of_pc[next_pc];
               ret_hint = ((uint32_t)sbs[csb].owner_fn << 16) | (sbs[csb].local_lb & 65535u);
             }
-            sb_printf(&out, "%sif (!pushCallFrame(%uu, 0x%08xu)) { cu += %u; mode = MODE_DONE; ",
+            sb_printf(&out, "%scallRetPc = %uu; callRetHint = 0x%08xu; callSuffRem = %uu;\n",
                       bi, next_pc, ret_hint, suff_rem);
-            emit_exit_fn_stmt(&out, "", in_loop);
-            sb_printf(&out, "%s}\n", bi);
             if (tgt >= 0 && tgt < (int64_t)N && sb_of_pc[tgt] >= 0) {
               int32_t tsb = sb_of_pc[tgt];
-              sb_printf(&out, "%sfn_id = %uu; next_lb = %uu;\n",
+              sb_printf(&out, "%sfn_id = %uu; next_lb = %uu; callAct = 1u; ",
                         bi, (uint32_t)sbs[tsb].owner_fn, sbs[tsb].local_lb);
             } else {
-              sb_printf(&out, "%spc = %uu; mode = MODE_COLD;\n",
+              sb_printf(&out, "%scallColdPc = %uu; callAct = 2u; ",
                         bi, (uint32_t)(tgt < 0 ? N : tgt));
             }
-            emit_exit_fn_stmt(&out, bi, in_loop);
+            emit_exit_fn_stmt(&out, "", in_loop);
             continue;
           }
 
           if (op == 0x8du) {
-            /* Indirect CALLX (lowered via if/else ladder so break/continue stay lexically bound!) */
+            /* Single-site CALLX dispatch */
             terminated_explicitly = 1;
             uint32_t reg_idx = v2 ? sr : (ver == 3u ? d : ((uint32_t)s.imm & 15u));
             uint64_t base_va = (ver == 3u ? (uint64_t)0 : (uint64_t)0x100000000u) + (uint64_t)prog->text_vaddr;
@@ -1480,26 +1944,26 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             sb_printf(&out, "%s    if ((rel & 7ul) != 0ul || (rel >> 3) >= %uul || (prog_arena[iVec + uint(rel >> 3)].x & 255u) == 0u) {\n",
                       bi, N);
             sb_printf(&out, "%s        code = ACO_STATUS_INVALID_INSN; cu += %u; mode = MODE_DONE;\n", bi, suff_rem);
-            sb_printf(&out, "%s    } else if (!pushCallFrame(%uu, 0x%08xu)) {\n", bi, next_pc, ret_hint);
-            sb_printf(&out, "%s        cu += %u; mode = MODE_DONE;\n", bi, suff_rem);
             sb_printf(&out, "%s    } else {\n", bi);
             sb_printf(&out, "%s        uint ctgt = uint(rel >> 3);\n", bi);
+            sb_printf(&out, "%s        callRetPc = %uu; callRetHint = 0x%08xu; callSuffRem = %uu;\n",
+                      bi, next_pc, ret_hint, suff_rem);
             int emitted_any = 0;
             for (uint32_t cp = 0; cp < prog->callx_pair_count; cp++) {
               if (prog->callx_pairs[2 * cp] != ipc) continue;
               uint32_t tp = prog->callx_pairs[2 * cp + 1];
               if (tp < N && sb_of_pc[tp] >= 0) {
                 int32_t tsb = sb_of_pc[tp];
-                sb_printf(&out, "%s        %sif (ctgt == %uu) { fn_id = %uu; next_lb = %uu; }\n",
+                sb_printf(&out, "%s        %sif (ctgt == %uu) { fn_id = %uu; next_lb = %uu; callAct = 1u; }\n",
                           bi, emitted_any ? "else " : "", tp,
                           (uint32_t)sbs[tsb].owner_fn, sbs[tsb].local_lb);
                 emitted_any = 1;
               }
             }
             if (emitted_any) {
-              sb_printf(&out, "%s        else { pc = ctgt; mode = MODE_COLD; }\n", bi);
+              sb_printf(&out, "%s        else { callColdPc = ctgt; callAct = 2u; }\n", bi);
             } else {
-              sb_printf(&out, "%s        pc = ctgt; mode = MODE_COLD;\n", bi);
+              sb_printf(&out, "%s        callColdPc = ctgt; callAct = 2u;\n", bi);
             }
             sb_printf(&out, "%s    }\n", bi);
             sb_printf(&out, "%s}\n", bi);
@@ -1550,20 +2014,17 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
                                     : ((0xc6u >> ((op >> 2) & 6u)) & 3u);
             uint32_t sz = 1u << log_sz;
             uint32_t base_reg = is_load ? sr : d;
-            int disp = (int)s.off;
 
-            /* Fast Zero-Branch / Single-Branch Macro Lowering (0 OpFunctionCalls in SPIR-V!) */
-            uint32_t align_mask = (sz >= 4u) ? 3u : (sz == 2u ? 1u : 0u);
             char val_expr[48];
             if (!is_load) {
               if (from_reg) snprintf(val_expr, sizeof(val_expr), "r%u", sr);
               else          snprintf(val_expr, sizeof(val_expr), "0x%016" PRIx64 "ul", (uint64_t)(int64_t)s.imm);
             }
 
-            if (!r10_mut && base_reg == 10u && disp >= -4096 && disp <= -(int)sz &&
-                (((uint32_t)(-disp)) & align_mask) == 0u) {
-              st.fast_stack_ops++;
-              uint32_t udisp = (uint32_t)(-disp);
+            if (mp[idx].mode == MPLAN_CONST_RODATA) {
+              sb_printf(&out, "%sr%u = 0x%016" PRIx64 "ul;\n", bi, d, mp[idx].ro_lit);
+            } else if (mp[idx].mode == MPLAN_FAST_STACK) {
+              uint32_t udisp = mp[idx].udisp;
               uint32_t woff  = udisp >> 2;
               if (sz == 8u) {
                 if (is_load) sb_printf(&out, "%sr%u = L_LD64(ZONE_STACK + (uint(r10) >> 2) - %uu);\n", bi, d, woff);
@@ -1593,41 +2054,40 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
                 }
               }
             } else {
-              /* Direct 2 KiB-page Scalar LUT (0x400000000, 512 pages = 1 MiB) + Stack + Heap Fast Path:
-                 Single-buffer LaneArena lowering avoids multi-descriptor NIR branch expansion! */
-              uint64_t off64 = (uint64_t)(int64_t)disp;
-              sb_printf(&out, "%s{ uint64_t _a = r%u + 0x%016" PRIx64 "ul; uint _hi = uint(_a >> 32), _lo = uint(_a);\n",
-                        bi, base_reg, off64);
-              sb_printf(&out, "%s  uvec4 _s = (_hi == 2u) ? uvec4(0u, cfg.stackWords * 4u, 0u, 1u)\n", bi);
-              sb_printf(&out, "%s           : (_hi == 3u) ? uvec4(0u, cfg.heapWords * 4u, 0u, 1u)\n", bi);
-              sb_printf(&out, "%s           : ((_hi == 4u && (_lo >> 11) < 512u) ? shared_arena[lutVecOff + (_lo >> 11)] : uvec4(0u));\n", bi);
-              sb_printf(&out, "%s  uint _rel = _lo - _s.x;\n", bi);
-              if (is_load) {
-                if (align_mask != 0u) {
-                  sb_printf(&out, "%s  if (_s.z >= 0x80000000u || _rel + %uu > _s.y || (_rel & %uu) != 0u) { cu += %u; pc = %uu; mode = MODE_WIN_MISS; lb = EXIT_FN; break; }\n",
-                            bi, sz, align_mask, suff_rem + 1u, ipc);
+              uint8_t gid = mp[idx].grp_id;
+              int use_ro = grps[gid].use_ro_helper;
+              if (mp[idx].mode == MPLAN_GROUP_HEAD) {
+                const char *fn = use_ro ? "fastResolveRoWord"
+                                        : ((grps[gid].known_hi == 4u && !opts->enable_cow_slabs)
+                                               ? "fastResolveInputWord" : "fastResolveRwWord");
+                char base_expr[64];
+                if (mp[idx].vid == VID_CONST) {
+                  snprintf(base_expr, sizeof(base_expr), "0x%016" PRIx64 "ul", (uint64_t)grps[gid].anchor_off);
                 } else {
-                  sb_printf(&out, "%s  if (_s.z >= 0x80000000u || _rel >= _s.y) { cu += %u; pc = %uu; mode = MODE_WIN_MISS; lb = EXIT_FN; break; }\n",
-                            bi, suff_rem + 1u, ipc);
+                  snprintf(base_expr, sizeof(base_expr), "r%u + 0x%016" PRIx64 "ul", base_reg,
+                           (uint64_t)(grps[gid].anchor_off - mp[idx].bv_off));
                 }
-                sb_printf(&out, "%s  uint _w = ((_hi == 2u) ? ZONE_STACK : (_hi == 3u ? ZONE_HEAP : (ZONE_PRIV + _s.z))) + (_rel >> 2);\n", bi);
-                if (sz == 8u)      sb_printf(&out, "%s  r%u = L_LD64(_w); }\n", bi, d);
-                else if (sz == 4u) sb_printf(&out, "%s  r%u = uint64_t(L_LD32(_w)); }\n", bi, d);
-                else if (sz == 2u) sb_printf(&out, "%s  r%u = uint64_t((L_LD32(_w) >> ((_rel & 2u) * 8u)) & 0xffffu); }\n", bi, d);
-                else               sb_printf(&out, "%s  r%u = uint64_t((L_LD32(_w) >> ((_rel & 3u) * 8u)) & 0xffu); }\n", bi, d);
+                unsigned amask = grps[gid].dyn_phase ? 0u : 3u;
+                if (use_ro) {
+                  sb_printf(&out, "%s_wb%u = %s(%s, %uu, %uu);\n",
+                            bi, (unsigned)gid, fn, base_expr, grps[gid].span_bytes, amask);
+                } else {
+                  sb_printf(&out, "%s_wb%u = %s(%s, %uu, %uu, %s);\n",
+                            bi, (unsigned)gid, fn, base_expr, grps[gid].span_bytes, amask,
+                            grps[gid].has_store ? "true" : "false");
+                }
+                if (grps[gid].dyn_phase) {
+                  sb_printf(&out, "%s_ph%u = uint(%s) & 3u;\n", bi, (unsigned)gid, base_expr);
+                }
+                sb_printf(&out, "%sif (_wb%u == 0xffffffffu) { cu += %u; pc = %uu; mode = MODE_WIN_MISS; lb = EXIT_FN; break; }\n",
+                          bi, (unsigned)gid, suff_rem + 1u, ipc);
+              }
+              if (grps[gid].dyn_phase) {
+                emit_window_access_dyn(&out, bi, (unsigned)gid, use_ro, is_load, sz, mp[idx].udisp, d,
+                                       is_load ? "" : val_expr);
               } else {
-                if (align_mask != 0u) {
-                  sb_printf(&out, "%s  if ((_s.w & 1u) == 0u || _rel + %uu > _s.y || (_rel & %uu) != 0u) { cu += %u; pc = %uu; mode = MODE_WIN_MISS; lb = EXIT_FN; break; }\n",
-                            bi, sz, align_mask, suff_rem + 1u, ipc);
-                } else {
-                  sb_printf(&out, "%s  if ((_s.w & 1u) == 0u || _rel >= _s.y) { cu += %u; pc = %uu; mode = MODE_WIN_MISS; lb = EXIT_FN; break; }\n",
-                            bi, suff_rem + 1u, ipc);
-                }
-                sb_printf(&out, "%s  uint _w = ((_hi == 2u) ? ZONE_STACK : (_hi == 3u ? ZONE_HEAP : (ZONE_PRIV + _s.z))) + (_rel >> 2);\n", bi);
-                if (sz == 8u)      sb_printf(&out, "%s  L_ST64(_w, %s); }\n", bi, val_expr);
-                else if (sz == 4u) sb_printf(&out, "%s  L_ST32(_w, uint(%s)); }\n", bi, val_expr);
-                else if (sz == 2u) sb_printf(&out, "%s  uint _sh = (_rel & 2u) * 8u; L_ST32(_w, (L_LD32(_w) & ~(0xffffu << _sh)) | ((uint(%s) & 0xffffu) << _sh)); }\n", bi, val_expr);
-                else               sb_printf(&out, "%s  uint _sh = (_rel & 3u) * 8u; L_ST32(_w, (L_LD32(_w) & ~(0xffu << _sh)) | ((uint(%s) & 0xffu) << _sh)); }\n", bi, val_expr);
+                emit_window_access(&out, bi, (unsigned)gid, use_ro, is_load, sz, mp[idx].udisp, d,
+                                   is_load ? "" : val_expr);
               }
             }
             continue;
@@ -1823,13 +2283,25 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
 
   sb_printf(&out, "        default: mode = MODE_COLD; return;\n");
   sb_printf(&out, "        }\n");
+  sb_printf(&out, "        if (callAct != 0u) {\n");
+  sb_printf(&out, "            uint act = callAct; callAct = 0u;\n");
+  sb_printf(&out, "            if (act == 3u) {\n");
+  sb_printf(&out, "                if (depth == 0u) { mode = MODE_DONE; return; }\n");
+  sb_printf(&out, "                uint hint = popCallFrame();\n");
+  sb_printf(&out, "                if (hint != 0xffffffffu) { fn_id = hint >> 16; next_lb = hint & 65535u; }\n");
+  sb_printf(&out, "                else { mode = MODE_COLD; return; }\n");
+  sb_printf(&out, "            } else {\n");
+  sb_printf(&out, "                if (!pushCallFrame(callRetPc, callRetHint)) { cu += int64_t(callSuffRem); mode = MODE_DONE; return; }\n");
+  sb_printf(&out, "                if (act == 2u) { pc = callColdPc; mode = MODE_COLD; return; }\n");
+  sb_printf(&out, "            }\n");
+  sb_printf(&out, "        }\n");
   sb_printf(&out, "    }\n");
   sb_printf(&out, "}\n\n");
 
-  /* Top-level main(): alternates between Tier-1 Mesa-ACO runHot() and Tier-0 runColdLoop() */
+  /* main(): a slim Tier-1 parks cold edges for the chained Tier-0 dispatch; a hybrid one runs them in place */
   sb_printf(&out, "void main() {\n");
   sb_printf(&out, "    if (gl_GlobalInvocationID.x >= cfg.laneCount) return;\n");
-  sb_printf(&out, "    initLaneState();\n");
+  sb_printf(&out, "    if (!initLaneState((cfg.flagsAndProg & ACO_FLAG_RESUME) != 0u, ACO_STATUS_YIELD_COLD)) return;\n");
   sb_printf(&out, "    uint hFn, hLb;\n");
   sb_printf(&out, "    if (tryLookupHotPc(pc, cu, hFn, hLb)) {\n");
   sb_printf(&out, "        fn_id = hFn; next_lb = hLb; mode = MODE_HOT;\n");
@@ -1845,8 +2317,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   if (opts->inline_cold_interp) {
     sb_printf(&out, "        else if (mode == MODE_COLD || mode == MODE_WIN_MISS) runColdLoop(true, mode == MODE_WIN_MISS);\n");
   } else {
-    sb_printf(&out, "        else if (mode == MODE_WIN_MISS) runColdLoop(true, true);\n");
-    sb_printf(&out, "        else if (mode == MODE_COLD) { yieldInfo = pc; code = ACO_STATUS_YIELD_COLD; mode = MODE_DONE; }\n");
+    sb_printf(&out, "        else if (mode == MODE_COLD || mode == MODE_WIN_MISS) { yieldInfo = pc; code = ACO_STATUS_YIELD_COLD; mode = MODE_DONE; }\n");
   }
   sb_printf(&out, "    }\n");
   sb_printf(&out, "    saveContinuation();\n");
@@ -1951,5 +2422,92 @@ int aco_jit_compile_spirv(const char  *glsl_source,
   *out_spv_words = words;
   *out_spv_bytes = (size_t)sz;
   if (out_compile_ms) *out_compile_ms = elapsed;
+  return ACO_JIT_SUCCESS;
+}
+
+int aco_jit_emit_crypto_service_glsl(int enable_cow_slabs, char **out_glsl, size_t *out_glsl_len) {
+  if (!out_glsl || !out_glsl_len) return ACO_JIT_ERR_ARGS;
+  aco_strbuf_t sb;
+  sb_init(&sb, 2048);
+  sb_printf(&sb, "#version 460\n");
+  sb_printf(&sb, "#extension GL_GOOGLE_include_directive : require\n");
+  sb_printf(&sb, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
+  sb_printf(&sb, "#extension GL_EXT_control_flow_attributes : require\n");
+  sb_printf(&sb, "#define ACO_SLIM_HOT 1\n");
+  sb_printf(&sb, "#define ACO_TIER0_ONLY 1\n");
+  sb_printf(&sb, "#define ACO_HAS_PDA 1\n");
+  if (enable_cow_slabs) sb_printf(&sb, "#define ACO_HAS_COW 1\n");
+  sb_printf(&sb, "#include \"aco_runtime.glsl\"\n\n");
+  sb_printf(&sb, "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n");
+  sb_printf(&sb, "    outFn = 0u; outLb = 0u; return false;\n}\n\n");
+  sb_printf(&sb, "void main() {\n");
+  sb_printf(&sb, "    if (gl_GlobalInvocationID.x >= cfg.laneCount) return;\n");
+  sb_printf(&sb, "    if (!initLaneState(true, ACO_STATUS_YIELD_CRYPTO)) return;\n");
+  sb_printf(&sb, "    int sr = execSyscall(L_LD32(28u), 0u, pc);\n");
+  sb_printf(&sb, "    if (sr == 0 && code == ACO_STATUS_OK) code = ACO_STATUS_YIELD_COLD;\n");
+  sb_printf(&sb, "    saveContinuation();\n");
+  sb_printf(&sb, "}\n");
+  if (sb.oom) { free(sb.buf); return ACO_JIT_ERR_NOMEM; }
+  *out_glsl = sb.buf;
+  *out_glsl_len = sb.len;
+  return ACO_JIT_SUCCESS;
+}
+
+int aco_jit_emit_quote_io_glsl(char **out_glsl, size_t *out_glsl_len) {
+  if (!out_glsl || !out_glsl_len) return ACO_JIT_ERR_ARGS;
+  aco_strbuf_t sb;
+  sb_init(&sb, 4096);
+  sb_printf(&sb,
+    "#version 460\n"
+    "#extension GL_GOOGLE_include_directive : require\n"
+    "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+    "#extension GL_EXT_control_flow_attributes : require\n"
+    "#define ACO_QUOTE_IO 1\n"
+    "#include \"aco_runtime.glsl\"\n\n"
+    "void main() {\n"
+    "    uint lid = gl_GlobalInvocationID.x;\n"
+    "    if (lid >= cfg.laneCount) return;\n"
+    "    uint stride = ZONE_COW + cfg.cowLines * 17u;\n"
+    "    laneBaseIdx = (lid & ~31u) * stride + (lid & 31u);\n"
+    "    uint q = cfg.laneBase + lid * 8u;   // this lane's record, natural (untransposed) layout\n"
+    "    if ((cfg.flagsAndProg & ACO_FLAG_QUOTE_INIT) != 0u) {\n"
+    "        uint tmpl = lane_w[q + 4u], pinfo = lane_w[q + 5u];\n"
+    "        uvec4 th = shared_arena[tmpl + 2u];\n"
+    "        [[dont_unroll]] for (uint w = 0u; w < th.y; w++) L_ST32(ZONE_PRIV + w, sharedLoad32(th.x + w));\n"
+    "        uint off = pinfo & 0x00ffffffu;\n"
+    "        [[dont_unroll]] for (uint k = 0u; k < 2u; k++) {\n"
+    "            if ((pinfo & (0x01000000u << k)) == 0u) continue;\n"
+    "            uint lo = lane_w[q + 2u * k], hi = lane_w[q + 2u * k + 1u];\n"
+    "            [[dont_unroll]] for (uint b = 0u; b < 8u; b++) {\n"
+    "                uint p = off + 8u * k + b, w = ZONE_PRIV + (p >> 2), sh = (p & 3u) * 8u;\n"
+    "                uint v = ((b < 4u ? lo : hi) >> ((b & 3u) * 8u)) & 255u;\n"
+    "                L_ST32(w, (L_LD32(w) & ~(255u << sh)) | (v << sh));\n"
+    "            }\n"
+    "        }\n"
+    "        L_ST32(0u, tmpl);\n"
+    "        L_ST32(1u, 255u);\n"
+    "        L_ST32(2u, lane_w[q + 6u]);\n"
+    "        L_ST32(3u, lane_w[q + 7u]);\n"
+    "    } else {\n"
+    "        uvec4 th = shared_arena[L_LD32(0u) + 2u];\n"
+    "        uint outLo = 0u, outHi = 0u;\n"
+    "        if (th.z != 0xffffffffu) {\n"
+    "            [[dont_unroll]] for (uint b = 0u; b < 8u; b++) {\n"
+    "                uint p = th.z + b;\n"
+    "                uint v = (L_LD32(ZONE_PRIV + (p >> 2)) >> ((p & 3u) * 8u)) & 255u;\n"
+    "                if (b < 4u) outLo |= v << (b * 8u); else outHi |= v << ((b - 4u) * 8u);\n"
+    "            }\n"
+    "        }\n"
+    "        uint st = L_LD32(1u), rl = L_LD32(29u) >> 16;\n"
+    "        uint c0 = L_LD32(2u), c1 = L_LD32(3u), a0 = L_LD32(4u), a1 = L_LD32(5u);\n"
+    "        lane_w[q + 0u] = st;   lane_w[q + 1u] = rl;\n"
+    "        lane_w[q + 2u] = c0;   lane_w[q + 3u] = c1;\n"
+    "        lane_w[q + 4u] = a0;   lane_w[q + 5u] = a1;\n"
+    "        lane_w[q + 6u] = outLo; lane_w[q + 7u] = outHi;\n"
+    "    }\n"
+    "}\n");
+  if (sb.oom) { free(sb.buf); return ACO_JIT_ERR_NOMEM; }
+  *out_glsl = sb.buf;
+  *out_glsl_len = sb.len;
   return ACO_JIT_SUCCESS;
 }

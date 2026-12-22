@@ -224,6 +224,13 @@ import Trjitt.Backend.X64OpSimRaw
 import Trjitt.Backend.X64ExtFastProofs
 import Trjitt.Backend.X64LoadHelperProofs
 import Trjitt.Backend.X64OpSimWinGuard
+import Trjitt.Backend.X64ScratchRun
+import Trjitt.Backend.X64JumpRun
+import Trjitt.Backend.X64PubkeySlowGuest
+import Trjitt.Backend.X64PubkeySlowPieces
+import Trjitt.Backend.X64PubkeySlowRounds
+import Trjitt.Backend.X64PubkeySlowEmit
+import Trjitt.Backend.X64PubkeySlow
 import Trjitt.Backend.X64OpSimMemWitness
 import Trjitt.Backend.GuestSearch
 import Trjitt.Backend.GuestStore

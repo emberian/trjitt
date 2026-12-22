@@ -182,6 +182,7 @@ import Trjitt.Backend.X64ColdOocSim
 import Trjitt.Backend.X64ColdOocPlan
 import Trjitt.Backend.X64ColdEmit
 import Trjitt.Backend.X64ColdDeoptSim
+import Trjitt.Backend.X64ColdPool
 import Trjitt.Backend.X64EntryExit
 import Trjitt.Backend.X64ExitPaths
 import Trjitt.Backend.X64FusedTest
@@ -319,6 +320,7 @@ import Trjitt.Backend.X64RunSlots
 import Trjitt.Backend.X64CompiledHelpers
 import Trjitt.Backend.X64MemBetween
 import Trjitt.Backend.X64SingletonExit
+import Trjitt.Backend.X64EntryLive
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64BlockCompiled

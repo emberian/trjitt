@@ -109,7 +109,7 @@ theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {r
     (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
         Boundary t (called ir st tgt.toNat) n ∧
         AtWord base (applyArm64Fixups cb offs) (wordOf offs (emv.pcToBlockId tgt.toNat)) t ∧
-        MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t) ∨
+        MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t ∧ ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
       TrapStep base (applyArm64Fixups cb offs) ir sys st s .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } n
         (wordOf offs (emv.callDepthStubOf st.vm.pc)) := by
   obtain ⟨Ld, Lt⟩ := call_links (st := st) R hinv hver hcfg hsz ext hlen

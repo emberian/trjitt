@@ -13,6 +13,8 @@ namespace Trjitt.Backend.Arm64Driver
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim
+open Trjitt.Emit.Arm64Encoder
+open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xCtx xCu)
 
 variable {ir : PackedIrProg} {plan : MachPlan}
 
@@ -171,6 +173,35 @@ theorem Fits.epilogue : Placed ir plan 0 (fun b => emitEpEntry (fid plan 14) b .
     iterate 8 (refine keeps_put ?_ _ _ (n _))
     exact .refl _ _
 
+/-- The entry for a guest past its last slot: `outOfCompute` if the meter is used up, else one unit and
+    `executionOverrun`. -/
+def overrunEntry (ir : PackedIrProg) (plan : MachPlan) (b : CodeBuf) : CodeBuf :=
+  emitEpEntry (fid plan 14) ((emitBcondToTarget (((emitMovImm64ToBuf b xTmp1 (UInt64.ofNat ir.numSlots)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)).emitArm64Word
+    (Arm64Emit.encodeCmpImm64 xCu 0#12)) Cond.le (fid plan 1) true).emitArm64Word (encodeSubImm64 xCu xCu 1#12)) .executionOverrun
+
+instance (b : CodeBuf) : Grew b (overrunEntry ir plan b) := by unfold overrunEntry; infer_instance
+
+/-- **The overrun entry.** -/
+theorem Fits.overrun : Placed ir plan 6 (overrunEntry ir plan) := by
+  have n := fun k : UInt32 => free_big (plan := plan) [k] k (List.mem_singleton.mpr rfl)
+  have f6 := F.free 6 [7, 14] (by decide)
+  have k1 : Keeps (2 ^ 32) (Arm64Driver.put (fid plan 5) (fun b => emitEpEntry (fid plan 14) b .invalidCallTarget) <|
+      Arm64Driver.put (fid plan 4) (fun b => emitEpEntry (fid plan 14) b .callDepthExceeded) <| Arm64Driver.put (fid plan 3) (fun b => emitEpEntry (fid plan 14) b .accessViolation) <|
+      Arm64Driver.put (fid plan 2) (fun b => emitEpEntry (fid plan 14) b .divByZeroOrOverflow) <| Arm64Driver.put (fid plan 1) (fun b => emitEpEntry (fid plan 14) b .outOfCompute) <|
+      Arm64Driver.put (fid plan 0) (fun b => emitEpEntry (fid plan 14) b .ok) (cur (cold ir plan))) (tEp ir plan) := by
+    unfold tEp epilogues
+    dsimp only
+    iterate 3 (refine keeps_put ?_ _ _ (n _))
+    exact .refl _ _
+  refine F.put (by decide) (F.tail0.next ?_ (Nat.lt_of_le_of_lt (Nat.le_trans k1.buf.le (F.fromEp (free_big _)).le) F.code)) (Ends.trans ?_ (F.fromEp (F.free 6 _ (by decide))))
+  · iterate 6 (refine keeps_put ?_ _ _ (n _))
+    exact .refl _ _
+  · refine Keeps.ends ?_
+    unfold tEp epilogues
+    dsimp only
+    iterate 2 (refine keeps_put ?_ _ _ (f6 _ (by decide)))
+    exact .refl _ _
+
 /-- **The fault table and its dispatcher.** -/
 theorem Fits.faults (h : (cold ir plan).count > 0) : Placed ir plan 17 (emitArm64FaultTableHelper · (fid plan 18) (fid plan 14)) ∧
     Placed ir plan 18 (·.emitByteArray (cold ir plan).table) := by
@@ -213,6 +244,7 @@ end
 #trjitt_verify_axioms Fits.syscall
 #trjitt_verify_axioms Fits.ret
 #trjitt_verify_axioms Fits.epilogue
+#trjitt_verify_axioms Fits.overrun
 #trjitt_verify_axioms Fits.faults
 #trjitt_verify_axioms Fits.pures
 #trjitt_verify_axioms Fits.prologue

@@ -135,7 +135,8 @@ def SyscallOutcome (H : HostCallContract ver env sys) (base : BitVec 64) (im : B
     stepPackedIr ir sys st = .cont (PackedIrState.clearWins vm' false) ∧ vm'.pc = st.vm.pc + 1 ∧ RegsWf vm' ∧
     ∃ k t L, StepN (oracleMachine H) k (s, .of st.vm) (t, .of vm') ∧
       Boundary t (PackedIrState.clearWins vm' false) 0 ∧ AtWord base im next t ∧ L.flatPtr .stack = arena.stackPtr ∧
-      MemInv ver (arenaOf arena L vm'.mem) env fixed calls fb ret (PackedIrState.clearWins vm' false) t
+      MemInv ver (arenaOf arena L vm'.mem) env fixed calls fb ret (PackedIrState.clearWins vm' false) t ∧ vm'.frames = st.vm.frames ∧
+      ∀ x : BitVec 64, fb.toNat + 160 ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x
   | .halt code vm' =>
     stepPackedIr ir sys st = .halt code { vm' with pc := st.vm.pc } ∧
     ∃ k t g', StepN (oracleMachine H) k (s, .of st.vm) (t, g') ∧
@@ -313,7 +314,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     have hstk' : L'.flatPtr .stack = arena.stackPtr := hstk.trans (hp .stack)
     have p6' : r .PC t6 = wordAddr base (i + (M + 4)) := by
       rw [p6, hec, ite_eq_right (by decide), show i + (M + 4) = i + 1 + M + 2 + 1 by omega]
-    refine ⟨guest, hpc', hwf', _, t6, L', run, boundary (pc' := vm'.pc) hholds, ⟨loaded6, p6'⟩, hstk', ?_⟩
+    refine ⟨guest, hpc', hwf', _, t6, L', run, boundary (pc' := vm'.pc) hholds, ⟨loaded6, p6'⟩, hstk', ?_, hfr, fun x h1 h2 => above6 x (by omega) h2 (.inr h1)⟩
     refine memInv_rehost (st' := PackedIrState.clearWins vm' false) I
       ⟨hfix hL, hmap.frame (fun _ _ a _ _ => congrFun m6 a) (fun _ _ => congrFun m6 _),
         (B.tables hmap).congr (fun x _ _ => congrFun m6 x), B.ready.congr I.site.wf (fun x _ => congrFun m6 x)⟩

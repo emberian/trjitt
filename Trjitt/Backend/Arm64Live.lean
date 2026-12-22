@@ -1,5 +1,4 @@
-import Trjitt.Backend.Arm64DriverTables
-import Trjitt.Backend.Arm64DriverTargets
+import Trjitt.Backend.Arm64ReturnSites
 import Trjitt.Backend.Arm64OracleHost
 
 /-!
@@ -80,11 +79,11 @@ theorem Stopped.halts {vm : VmState} {n q : Nat} {t : ArmState} (h : Stopped ir 
 structure Live (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (n i : Nat) (s : ArmState) : Prop where
   rel    : Boundary s st n
   at'    : AtWord base (image ir plan) i s
-  inv    : ∃ arena, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (fun _ => 0#64) st s
+  inv    : ∃ arena, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (retAt ir plan base) st s
   caller : Caller env.ctx sp ra fb s.mem
   size   : st.vm.regs.size = 11
   cold   : st.coldMidBlock = false
-  frames : st.vm.frames = #[]
+  frames : FramesOk ir plan st.vm.frames
 
 theorem Caller.congr {ctx : BitVec 64} {M M' : Memory} (C : Caller ctx sp ra fb M)
     (h : ∀ x : BitVec 64, fb.toNat + 176 ≤ x.toNat → x.toNat < fb.toNat + 192 → M' x = M x) : Caller ctx sp ra fb M' := by
@@ -113,7 +112,7 @@ theorem Live.quiet {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} (h
     (hq : Quiet st s st' t) (hb : Boundary t st' n') (ha : AtWord base (image ir plan) j t) (hz : st'.vm.regs.size = st.vm.regs.size)
     (hc : st'.coldMidBlock = false) : Live ir plan env base sp ra fb st' n' j t := by
   obtain ⟨a, I⟩ := h.inv
-  exact ⟨hb, ha, ⟨a, memInv_quiet hq I⟩, by rw [hq.1.mem_eq_of_pure]; exact h.caller, hz.trans h.size, hc, hq.2.2.1.trans h.frames⟩
+  exact ⟨hb, ha, ⟨a, memInv_quiet hq I⟩, by rw [hq.1.mem_eq_of_pure]; exact h.caller, hz.trans h.size, hc, by rw [hq.2.2.1]; exact h.frames⟩
 
 /-- The native stack from the saved return address on is out of reach of a slot's scratch space. -/
 theorem Live.above {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) {x : BitVec 64}
@@ -132,18 +131,18 @@ theorem Live.loaded {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {
     (hc : st'.coldMidBlock = false) : Live ir plan env base sp ra fb st' n' j t := by
   obtain ⟨a, I⟩ := h.inv
   exact ⟨hb, ha, ⟨a, memInv_slowLoaded hd hq I⟩, Caller.congr h.caller (fun x h1 h2 => hq.1.mem x (h.above h1 h2).1 (h.above h1 h2).2),
-    hz.trans h.size, hc, hq.2.2.1.trans h.frames⟩
+    hz.trans h.size, hc, by rw [hq.2.2.1]; exact h.frames⟩
 
 /-- A slow store. -/
 theorem Live.stored {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {arena : NativeArena} {L : HostLayout}
-    (h : Live ir plan env base sp ra fb st n i s) (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (fun _ => 0#64) st s)
+    (h : Live ir plan env base sp ra fb st n i s) (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (retAt ir plan base) st s)
     (hroom : fb.toNat + 192 ≤ env.stack.base.toNat + env.stack.len)
     (hL : ∀ rid, L.flatPtr rid = arena.regionPtr rid) (hq : StoreEff ir.version env L fb.toNat st s st' t) (hb : Boundary t st' n')
     (ha : AtWord base (image ir plan) j t) (hz : st'.vm.regs.size = st.vm.regs.size) (hc : st'.coldMidBlock = false) :
     Live ir plan env base sp ra fb st' n' j t := by
   have hr := I.stackRoom
   exact ⟨hb, ha, ⟨arena, memInv_stored hL hq I⟩, Caller.congr h.caller (fun x h1 h2 => hq.kept.above x (by omega) (by omega) (by omega)),
-    hz.trans h.size, hc, hq.frames.trans h.frames⟩
+    hz.trans h.size, hc, by rw [hq.frames]; exact h.frames⟩
 
 /-! ## Traps -/
 

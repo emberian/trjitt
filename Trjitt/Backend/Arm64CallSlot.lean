@@ -366,7 +366,7 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (hret : ret (st.vm.pc + 1) = wordAddr base (i + measureCallPushWords ir.version ir.cfg + 1)) :
     (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
         Boundary t (called ir st tgt.toNat) n ∧ AtWord base img jt t ∧
-        MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t) ∨
+        MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t ∧ ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
       TrapStep base img ir sys st s .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } n jd := by
   have here : Here base img b i s := ⟨hrel.1, hw, hsz, hat⟩
   have hg := guest_call (sys := sys) hop hvalid hcu hpc hcold
@@ -400,7 +400,8 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
   generalize runSteps stepi_arm64_ext 1 u = t4 at f4 p4 l4 st4
   obtain ⟨hb4, I4⟩ := called_inv (tgt := tgt.toNat) (cold := false) I rfl hrel hsize (by omega) E f4.err f4.mem_eq_of_pure
     (fun rn hn => f4.gpr rn (regBit_disj_of_ne (a := 30#5) (b := rn) (Ne.symm hn))) (l4.trans hret.symm)
-  exact ⟨_, t4, r1.trans st4, hb4, ⟨loadedArm64_of_program_eq hu.at'.1 f4.prog, p4⟩, I4⟩
+  exact ⟨_, t4, r1.trans st4, hb4, ⟨loadedArm64_of_program_eq hu.at'.1 f4.prog, p4⟩, I4,
+    fun x hx => (congrFun f4.mem_eq_of_pure x).trans (E.pushed.mem x (.inr hx))⟩
 
 /-! ## The return -/
 
@@ -621,7 +622,7 @@ theorem return_slot {j R : Nat} {bh : CodeBuf} (hop : ir.getSlot st.vm.pc = .exi
     (hpop : fetch_inst (wordAddr base R) s = some (encodeLdp64Post 30#5 31#5 31#5 2#7)) :
     stepPackedIr ir sys st = .cont (returned st st.vm.frames.back!) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
       Boundary t (returned st st.vm.frames.back!) n ∧ AtWord base img (R + 1) t ∧
-      MemInv ir.version arena env fixed true fb ret (returned st st.vm.frames.back!) t := by
+      MemInv ir.version arena env fixed true fb ret (returned st st.vm.frames.back!) t ∧ t.mem = s.mem := by
   have hg := guest_exit (sys := sys) hop hcu hpc hcold
   rw [ite_eq_left hdeep] at hg
   refine ⟨hg, ?_⟩
@@ -682,7 +683,7 @@ theorem return_slot {j R : Nat} {bh : CodeBuf} (hop : ir.getSlot st.vm.pc = .exi
   have u6 := U.r6; have u7 := U.r7; have u8 := U.r8; have u9 := U.r9; have u10 := U.r10; have utop := U.top
   rw [spF, rd2] at u6 u7 u8 u9 u10 utop
   refine ⟨_, t4, ((r1.trans r2).trans r3).trans (.succ s4 (.zero _)), ⟨e4, ?_, fun k => ?_⟩,
-    ⟨loadedArm64_of_program_eq hat.1 (g4.trans pr3), p4⟩, ?_⟩
+    ⟨loadedArm64_of_program_eq hat.1 (g4.trans pr3), p4⟩, ?_, m4.trans m3⟩
   · rw [keep xCu (by decide) (by decide) (by decide), hrel.2.1]
     exact cu_refund_step st.vm.cu n
   · have cases11 : k.val < 6 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 := by revert k; decide

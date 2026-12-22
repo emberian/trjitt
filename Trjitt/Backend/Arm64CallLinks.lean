@@ -169,7 +169,7 @@ theorem callReg_slot_linked (R : relocOk cb offs = true) (H : HostCallContract i
         stepPackedIr ir sys st = .cont (called ir st tgt (!ir.isLeader tgt)) ∧
         ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Boundary t (called ir st tgt (!ir.isLeader tgt)) n ∧
           CodeBuf.LoadedArm64 t base img ∧ Landing base (wordOf offs cold) (entry tgt) tgt t ∧
-          MemInv ir.version arena env fixed true fb ret (called ir st tgt (!ir.isLeader tgt)) t) ∨
+          MemInv ir.version arena env fixed true fb ret (called ir st tgt (!ir.isLeader tgt)) t ∧ ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
       CallTrap base img ir sys st s .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } n (wordOf offs (emv.callDepthStubOf st.vm.pc)) ∨
       CallTrap base img ir sys st s .invalidCallTarget { st.vm with cu := st.vm.cu - 1 } n (wordOf offs (emv.invalidCallOf st.vm.pc)) := by
   obtain ⟨em, mm⟩ := callReg_emit b emv st.vm.pc reg

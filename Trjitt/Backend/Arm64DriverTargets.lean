@@ -75,6 +75,13 @@ theorem pcToBlk_spec (hB : plan.blocks.size < 2 ^ 32 - 1) {tgt : Nat} (ht : tgt 
     have : j = 4294967295 := this
     omega
 
+/-- The map has an entry for every slot. -/
+theorem pcMap_size : (pcMap ir plan).size = ir.numSlots := by
+  have := loop_ind (b := plan.blocks.size) (fun _ (arr : Array UInt32) => arr.size = ir.numSlots)
+    (g := fun i arr => if plan.blocks[i]!.startPc.toNat < ir.numSlots then arr.set! plan.blocks[i]!.startPc.toNat i.toUInt32 else arr)
+    (fun i arr _ h => by split <;> simp [h]) (plan.blocks.size - 0) 0 (Array.replicate ir.numSlots 0xFFFFFFFF) (by omega) Array.size_replicate
+  exact this
+
 theorem buildMachBlocksLoop_descs_le (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
     ∀ rem i blks oocs faults d, oocs.size ≤ blks.size →
       (buildMachBlocksLoop ir cfg live rem i blks oocs faults d).2.1.size ≤ (buildMachBlocksLoop ir cfg live rem i blks oocs faults d).1.size

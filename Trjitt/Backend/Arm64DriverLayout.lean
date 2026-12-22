@@ -282,6 +282,7 @@ theorem loop_split {τ : Type} (g : Nat → τ → τ) : ∀ (m n i : Nat) (t : 
 /-- Block `i`, as emitted from `t`. -/
 structure BlockAt (isl : Arm64Island) (i : Nat) (t : HotSt) : Prop where
   inside : i < isl.endBlk
+  stop : isl.endBlk ≤ plan.blocks.size
   wf   : CodeBufFixupsWf t.buf
   al   : t.buf.bytes.size % 4 = 0
   /-- Its id is bound to its first word. -/
@@ -524,7 +525,7 @@ theorem block_at {i : Nat} (hi : i < plan.blocks.size) : ∃ isl t, BlockAt ir p
     Nat.lt_of_le_of_lt b2.keeps.offs.size (Nat.lt_of_le_of_lt b1.keeps.offs.size hids)⟩
   have hsz : s.offs.size ≤ (islandNext ir plan s isl).offs.size := Nat.le_trans b3.keeps.offs.size b2.keeps.offs.size
   obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := F.inIsland M a1 a2 a5 (a4 i (.inl a2) (.inl (by omega)))
-  refine ⟨isl, Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i, a2, h1, h2, h3, h4, h5, h6, fun hn => ?_, h7⟩
+  refine ⟨isl, Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i, a2, a5, h1, h2, h3, h4, h5, h6, fun hn => ?_, h7⟩
   obtain ⟨-, -, h8, -⟩ := F.inIsland M (show isl.startBlk ≤ i + 1 by omega) hn a5 (a4 (i + 1) (.inl hn) (.inl (by omega)))
   rw [h8]
   unfold Arm64Driver.inIsland

@@ -267,21 +267,24 @@ theorem pure_exit (X : Setting ir plan H base fb) {st : PackedIrState} {n q idx 
 theorem to_ooc (X : Setting ir plan H base fb) {i : Nat} {st : PackedIrState} {s : ArmState} (A : AtBlock ir plan env base sp ra fb i st s)
     (hu : st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat) : ∃ isl t k s', StepN arm64HostMachine k s s' ∧
       Live ir plan env base sp ra fb st plan.blocks[i]!.blockMaxCu.toNat (oocWord ir plan t) s' ∧ OocAt ir plan isl (t.offs.size.toUInt32, descOf plan i) := by
-  obtain ⟨isl, t, B⟩ := block_at X.cov.fits A.lt
-  obtain ⟨k, s', run, L⟩ := header X A.lt B A.live
+  have B := Arm64ProgramSim.Fits.pick X.cov.fits A.lt
+  generalize hq : pickAt ir plan i = q at B
+  obtain ⟨isl, t⟩ := q
+  dsimp only at B
+  obtain ⟨k, s', run, L⟩ := header X A.lt B hq.symm A.live
   rw [ite_eq_left hu] at L
   have hb := X.cov.bounds A.lt
   have pos : plan.blocks[i]!.blockMaxCu > 0 := by
     show (0 : UInt32) < _
     rw [UInt32.lt_iff_toNat_lt, X.cov.cost A.lt, blockCuSum_of_lt ir hb.1]
-    have := ((X.cov.blocks i A.lt).slots _ (.refl _) hb.1).meta.2.2
+    have := (X.cov.slots i A.lt _ (.refl _) hb.1).meta.2.2
     show 0 < _
     omega
   exact ⟨isl.islandId, t, k, s', run, L, B.ooc pos⟩
 
 theorem Covered.desc (C : Covered ir plan) {i : Nat} (hi : i < plan.blocks.size) :
     (descOf plan i).startPc = plan.blocks[i]!.startPc ∧ (descOf plan i).endPc = plan.blocks[i]!.endPc ∧ (descOf plan i).blockMaxCu = plan.blocks[i]!.blockMaxCu := by
-  obtain ⟨cfgS, h⟩ := C.canon
+  obtain ⟨cfgS, -, h⟩ := C.plan_eq
   exact descOf_spec h (by have := C.fits.blocks; omega) hi
 
 theorem observed_ooc {ctx : BitVec 64} {vm vm' : VmState} {t : ArmState} (h : haltRel ctx sp ra .outOfCompute vm t) (hp : vm'.pc = vm.pc) (hc : vm'.cu = vm.cu) :

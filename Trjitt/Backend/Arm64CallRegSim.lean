@@ -180,7 +180,7 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
         stepPackedIr ir sys st = .cont (called ir st tgt (!ir.isLeader tgt)) ∧
         ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Boundary t (called ir st tgt (!ir.isLeader tgt)) n ∧
           CodeBuf.LoadedArm64 t base img ∧ Landing base jc (entry tgt) tgt t ∧
-          MemInv ir.version arena env fixed true fb ret (called ir st tgt (!ir.isLeader tgt)) t) ∨
+          MemInv ir.version arena env fixed true fb ret (called ir st tgt (!ir.isLeader tgt)) t ∧ ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
       CallTrap base img ir sys st s .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } n jd ∨
       CallTrap base img ir sys st s .invalidCallTarget { st.vm with cu := st.vm.cu - 1 } n jv := by
   have here : Here base img b i s := ⟨hrel.1, hw, hsz, hat⟩
@@ -395,7 +395,8 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
       · rw [rt _ (by decide), E.other _ (by decide) (by decide) (by decide) (by decide) (by decide), from5 _ (by decide) (by decide)]
     exact .inl ⟨tgt, rfl, hg, _, t, (stepN_oracle H g (run7.trans r8)).trans (.succ step9 (.zero _)), hb9,
       loadedArm64_of_program_eq hu.at'.1 prog9, ⟨fun hm => pc9.trans (hot hm), fun hm => ⟨pc9.trans (coldA hm).1,
-        (win _ (by simp)).trans (coldA hm).2.1, (win _ (by simp)).trans (coldA hm).2.2⟩⟩, I9⟩
+        (win _ (by simp)).trans (coldA hm).2.1, (win _ (by simp)).trans (coldA hm).2.2⟩⟩, I9,
+      fun x hx => (congrFun mem9 x).trans ((E.pushed.mem x (.inr (by rw [sp7]; exact hx))).trans (mem7 x (.inr hx)))⟩
 
 /-- **A `callx` that traps ends at the C caller.** The stub's table entry must survive scratch writes below the
     stack pointer. -/

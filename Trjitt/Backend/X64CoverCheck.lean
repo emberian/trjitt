@@ -451,7 +451,7 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) : Bool 
   let s := plan.blocks[i]!.startPc.toNat
   let e := plan.blocks[i]!.endPc.toNat
   let c := plan.blocks[i]!.blockMaxCu.toNat
-  clearAt ir (drvInp plan) i == 0 &&
+  (clearAt ir (drvInp plan) i == 0 || !routedAt ir (drvInp plan) i) &&
   (LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
     (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i)).isNone &&
   (if ((drvInp plan).block i).slices.isEmpty then
@@ -506,23 +506,26 @@ theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan = tru
 
 /-- **The check.** -/
 def coverB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Bool :=
-  !(ir.getSlot ir.entryPc == .empty) && ((List.range plan.blocks.size).all (blockB ir plan fast) && midB ir plan)
+  !(ir.getSlot ir.entryPc == .empty) && (clearAt ir (drvInp plan) 0 == 0 &&
+    ((List.range plan.blocks.size).all (blockB ir plan fast) && midB ir plan))
 
 /-- **A program that passes the check is covered**, underfunded entries included. -/
 theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf : TargetIrWf ir)
     (canon : CanonicalPlanWf packedSemantics ir plan) (fits : DriverFits ir plan)
     (fixed : fast = true ∨ plan.hasSyscalls = true → Trjitt.Ir.FrameSafe ir) (h : coverB ir plan fast = true) :
     Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i := by
-  simp only [coverB, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, List.mem_range] at h
+  simp only [coverB, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, List.mem_range, beq_iff_eq] at h
   have key : ∀ i, i < plan.blocks.size → BlockOk ir plan fast i ∧ ColdOk ir plan i := by
     intro i hi
-    have hb := h.2.1 i hi
+    have hb := h.2.2.1 i hi
     simp only [blockB, Bool.and_eq_true] at hb
     obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := hb
     have hc := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
     rw [← getElem!_pos _ i hi] at hc
     have eE : plan.blocks[i]!.endPc = ((drvInp plan).block i).endPc := by rw [ofPlan_block plan i hi]; rfl
-    refine ⟨⟨beq_iff_eq.mp h1, Option.isNone_iff_eq_none.mp h2, ?_, fun q hq hlt => ?_⟩, ?_⟩
+    refine ⟨⟨fun hc => by
+        simp only [Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at h1
+        exact h1.resolve_left hc, Option.isNone_iff_eq_none.mp h2, ?_, fun q hq hlt => ?_⟩, ?_⟩
     · split at h3
       · rename_i hs
         exact .inl ⟨hs, fun q hq hlt => slotB_sound (wf.operands q (by omega)) (walkAll_sound _ _ h3 q hq hlt)⟩
@@ -538,7 +541,7 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
       · exact .inl (.inl h5)
       · exact .inl (.inr h5)
       · exact .inr ⟨fun pc a b => rangeAll_sound _ _ h5 pc a (by omega), h6⟩
-  exact ⟨⟨wf, canon, h.1, fits, fixed, fun i hi => (key i hi).1, midB_sound h.2.2⟩, fun i hi => (key i hi).2⟩
+  exact ⟨⟨wf, canon, h.1, fits, h.2.1, fixed, fun i hi => (key i hi).1, midB_sound h.2.2.2⟩, fun i hi => (key i hi).2⟩
 
 #trjitt_verify_axioms midB_sound
 #trjitt_verify_axioms guardB_sound

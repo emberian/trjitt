@@ -125,7 +125,6 @@ theorem cold_block_ooc (cfgS : CfgSummary) (hir : PackedIrWf ir) (h : DriverFits
     (hserv : X64StoreFault.ServesFaults H) (hgap : ir.cfg.enableStackFrameGaps = false) (hop : OperandWf ir) (hwf : AbiWf a)
     (himg : (compileX64 ir (buildMachPlan ir cfgS)).code.size ≤ a.codeLen) (hcfg : (buildMachPlan ir cfgS).cfg = ir.cfg)
     {i : Nat} (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i) (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
       (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
         else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
@@ -141,13 +140,13 @@ theorem cold_block_ooc (cfgS : CfgSummary) (hir : PackedIrWf ir) (h : DriverFits
     (hu : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hL : Live arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version ir.cfg vmE
       (x64FrameBias ir (buildMachPlan ir cfgS).cfg) ret thunk
-      (finalAt ir (buildMachPlan ir cfgS) (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) st 0 m.1.1) :
+      (doorAt ir (buildMachPlan ir cfgS) i) st 0 m.1.1) :
     ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧ Observed a code vm t.1.1 := by
   have hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat := by
     rcases Nat.eq_zero_or_pos (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat with h0 | h0
     · exact absurd (Or.inl (by show (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat ≤ 1; omega)) hnp
     · exact h0
-  obtain ⟨j, mt, hj, eD, hsteps, hfr, hbd, hat⟩ := ooc_debit cfgS hir h hi hclear hord hpos hc31 hu (hL.between hwf)
+  obtain ⟨j, mt, hj, eD, hsteps, hfr, hbd, hat⟩ := ooc_debit cfgS hir h hi hord hpos hc31 hu (hL.between hwf)
   obtain ⟨toks, hlin, hlen, hrun⟩ := compiled_ooc_run (j := j) h hserv hcfg hgap hop hwf himg hj (by rw [eD]; exact hnp)
     (takes_any _ (by rw [eD]; exact htake)) (by rw [eD]; exact hunit) (by rw [eD]; exact hpc)
     (by rw [eD]; exact live_of_frame hL hfr hbd hat)
@@ -173,7 +172,7 @@ theorem broke_cold (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.
   have hpc := A.pc
   have hL := A.live
   obtain ⟨cfgS, -, rfl⟩ := X.plan_eq
-  exact cold_block_ooc cfgS X.cov.wf.toPackedIrWf h X.serves X.cov.wf.noGaps X.cov.wf.operands X.abi himg hcfg hi B.clear B.loop hnp
+  exact cold_block_ooc cfgS X.cov.wf.toPackedIrWf h X.serves X.cov.wf.noGaps X.cov.wf.operands X.abi himg hcfg hi B.loop hnp
     hunit htake hle m hpc A.cold (.inr A.valid) hu hL
 
 /-- What a block needs for its underfunded entry: a shared stub serves it, or it has only one-unit slots and the

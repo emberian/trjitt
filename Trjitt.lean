@@ -180,6 +180,7 @@ import Trjitt.Backend.X64DriverBind
 import Trjitt.Backend.X64DriverTotal
 import Trjitt.Backend.X64DriverHelpers
 import Trjitt.Backend.X64DriverPlan
+import Trjitt.Backend.X64BlockDoor
 import Trjitt.Backend.X64DriverInstance
 import Trjitt.Backend.X64DriverItems
 import Trjitt.Backend.X64ColdOoc
@@ -384,6 +385,7 @@ import Trjitt.Backend.X64BlockFunded
 import Trjitt.Backend.X64BlockEntry
 import Trjitt.Backend.X64BlockChain
 import Trjitt.Backend.X64GuardParts
+import Trjitt.Backend.X64ClearWindowsSim
 import Trjitt.Backend.X64GuardPlace
 import Trjitt.Backend.X64WindowGuard
 import Trjitt.Backend.X64StubBind

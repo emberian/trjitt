@@ -375,7 +375,6 @@ theorem slices_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
 theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
-    (hclear : clearAt ir (drvInp plan) i = 0)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
     (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
       (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none)
@@ -385,9 +384,7 @@ theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
         ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat ∧
       (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e := by
   refine ⟨_, slices_chain hn hG hmeta h _, ?_⟩
-  have hl := labelSt_eq ir (drvInp plan) hclear
-  have hb : emitOrdinaryBlock ir (hotPlan (drvInp plan))
-      ((blockS0 ir plan i).withCb fun b => b.markPc ((drvInp plan).block i).startPc.toNat)
+  have hb : emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i)
       ((drvInp plan).block i) (some ooc) (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2
       (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan)) =
       ((drvInp plan).block i).slices.toList.foldl (emitSl ir plan i) (blockDebit ir plan i ooc) := by
@@ -395,13 +392,7 @@ theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
     simp only [hs, gt_iff_lt, hcost, ↓reduceIte, Bool.false_eq_true]
     rw [← Array.foldl_toList]
     rfl
-  change (hotNext ir (drvInp plan) i (hot ir (drvInp plan) i)).1 = _
-  unfold hotNext
-  dsimp only
-  rw [hooc, emitX64Block_ordinary ir _ _ _ _ _ _ _ _ _ _ _ _ hclear (fun _ _ _ => hord)]
-  rw [blockS0, hl] at hb
-  unfold est at hb
-  rw [hb]
+  rw [hot_door hord, hooc, hb]
   rfl
 
 end Layout

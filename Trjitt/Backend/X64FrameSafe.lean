@@ -87,7 +87,6 @@ theorem frameSafe_of_runInv {ver : Version} {cfg : AgaveConfig} {feat : ZellicX8
 theorem pure_block_ooc_framed {a : X64Abi} {ir : PackedIrProg} {arch : X64Arch} (cfgS : CfgSummary)
     (hir : PackedIrWf ir) (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
       (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
       (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
@@ -109,14 +108,13 @@ theorem pure_block_ooc_framed {a : X64Abi} {ir : PackedIrProg} {arch : X64Arch} 
     (hp : Ir.FrameSafe ir) (hg : ir.cfg.enableStackFrameGaps = false)
     (hv : st.vm.mem.stack.vaddr = stackBase) (hF : FramePos ir.cfg.stackFrameSize st)
     (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
-      bias ret thunk (finalAt ir (buildMachPlan ir cfgS)
-        (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) st 0 ms.1) :
+      bias ret thunk (doorAt ir (buildMachPlan ir cfgS) i) st 0 ms.1) :
     ∃ vm, Doomed ir sys st vm ∧
       ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧ X64WholeSim.Observed a .outOfCompute vm t.1 := by
   have hf := fixedIds_lt h
   have hcov := (buildMachPlan_wf ir cfgS hir (by unfold fixedIds at hf; omega)).blocks_cov _ (Array.getElem_mem_toList hi)
   rw [← getElem!_pos _ i hi] at hcov
-  exact pure_block_ooc cfgS hir h hi hclear hord hpure hcost hinner hc31 sys hwf hroom himg hpc hcold hunder
+  exact pure_block_ooc cfgS hir h hi hord hpure hcost hinner hc31 sys hwf hroom himg hpc hcold hunder
     (frameSafe_of_pos hp hg hv hF (by omega)) hb
 
 #trjitt_verify_axioms framePos_of_reach

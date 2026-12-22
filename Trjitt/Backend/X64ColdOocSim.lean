@@ -2,6 +2,7 @@ import Trjitt.Backend.X64DriverItems
 import Trjitt.Backend.X64CallHalt
 import Trjitt.Backend.X64ColdOoc
 import Trjitt.Backend.X64WholeSim
+import Trjitt.Backend.X64BlockDoor
 
 /-!
 # The pure out-of-compute path, from the block header to the C caller
@@ -729,35 +730,28 @@ section Header
 
 open Trjitt.Backend.X64DriverWalk
 
-/-- Everything an ordinary block emits is behind its debit. -/
-theorem grew_debit_block (planE : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan)
-    (nextBlock : Option MachBlock) (hpos : blk.blockMaxCu.toNat > 0)
-    (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind (if childOoc == 0xffffffff then none else nextBlock) =
-        none) :
-    Grew (emitJccRelaxFixup (emitAlu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-      (Int32.ofUInt32 blk.blockMaxCu)) .l ooc)
-      (emitX64Block ir planE st i blk next? (some ooc) kind body route childOoc xmm nextBlock).cb := by
-  have hO : Grew (emitJccRelaxFixup (emitAlu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-      (Int32.ofUInt32 blk.blockMaxCu)) .l ooc)
-      (emitOrdinaryBlock ir planE ((st.markTargetHere blk.startPc).withCb fun b =>
-        b.markPc blk.startPc.toNat) blk (some ooc) kind body route xmm).cb := by
+/-- The debit of a block, behind its door, is in front of the rest of the block. -/
+theorem grew_door_debit {plan : MachPlan} {i : Nat} {ooc : UInt32} (hpos : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
+    (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
+    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
+      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none) :
+    Grew (emitJccRelaxFixup (emitAlu64ri32 (doorSt ir (drvInp plan) i).cb .sub x64Cu
+      (Int32.ofUInt32 ((drvInp plan).block i).blockMaxCu)) .l ooc) (hot ir (drvInp plan) (i + 1)).1.cb := by
+  rw [hot_door hord, hooc]
+  generalize doorSt ir (drvInp plan) i = st
+  have hO : Grew (emitJccRelaxFixup (emitAlu64ri32 st.cb .sub x64Cu (Int32.ofUInt32 ((drvInp plan).block i).blockMaxCu)) .l ooc)
+      (emitOrdinaryBlock ir (hotPlan (drvInp plan)) st ((drvInp plan).block i) (some ooc) (kindAt ir (drvInp plan) i)
+        (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))).cb := by
     unfold emitOrdinaryBlock
     dsimp only
     rw [ite_eq_left hpos]
     generalize hD : EmitState.withCb _ _ = D
-    have hDg : Grew (emitJccRelaxFixup (emitAlu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-        (Int32.ofUInt32 blk.blockMaxCu)) .l ooc) D.cb := by
-      rw [← hD, withCb_cb, withCb_cb, markTargetHere_cb]; exact Grew.refl _
+    have hDg : Grew (emitJccRelaxFixup (emitAlu64ri32 st.cb .sub x64Cu (Int32.ofUInt32 ((drvInp plan).block i).blockMaxCu)) .l ooc) D.cb := by
+      rw [← hD, withCb_cb]; exact Grew.refl _
     haveI := hDg
     split
     · infer_instance
     · exact grew_array_foldl _ (fun s a hs => by haveI := hs; infer_instance) _ _ hDg
-  rw [emitX64Block_ordinary ir planE st i blk next? (some ooc) kind body route childOoc xmm
-    nextBlock hin (fun _ _ => hord)]
   haveI := hO
   split
   · exact hO
@@ -791,7 +785,6 @@ theorem between_of_frame {prof : Profile} {img : ByteArray} {ver : Version} {cfg
 theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
       (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
       (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
@@ -802,8 +795,7 @@ theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     {thunk : CallKind → Addr → Prop} {st : PackedIrState}
     {ms : X64Arch.MachineState} (hunder : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
-      bias ret thunk (finalAt ir (buildMachPlan ir cfgS)
-        (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) st 0 ms.1) :
+      bias ret thunk (doorAt ir (buildMachPlan ir cfgS) i) st 0 ms.1) :
     ∃ (j : Nat) (mt : X64Arch.MachineState), j < (buildMachPlan ir cfgS).coldOocDescs.size ∧
       (buildMachPlan ir cfgS).coldOocDescs[j]! = X64Stream.header (buildMachPlan ir cfgS).blocks[i]! ∧
       StepN arch.machine 2 ms mt ∧ X64Frame arch.profile.feat defaultZoneMap hotMask 0 ms.1 mt.1 ∧
@@ -823,32 +815,22 @@ theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
       (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu := by rw [hblk]; rfl
   have LB := compiled_block h (planned_starts ir cfgS hir hn) hi'
   have LO := compiled_ooc h (i := j) hj
-  rw [labelSt_eq ir (drvInp (buildMachPlan ir cfgS)) hclear, eS] at LB
-  have hG := grew_debit_block (ir := ir) (hotPlan (drvInp (buildMachPlan ir cfgS)))
-    (est ir (drvInp (buildMachPlan ir cfgS)) i) i ((drvInp (buildMachPlan ir cfgS)).block i)
-    (nextPcAt (drvInp (buildMachPlan ir cfgS)) i) (oocId ir (drvInp (buildMachPlan ir cfgS)) j)
-    (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) (hot ir (drvInp (buildMachPlan ir cfgS)) i).2
-    (routeAt ir (drvInp (buildMachPlan ir cfgS)) i (hot ir (drvInp (buildMachPlan ir cfgS)) i).1)
-    (childOocAt ir (drvInp (buildMachPlan ir cfgS)) i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))
-    (childAt (drvInp (buildMachPlan ir cfgS)) i) (by rw [eC]; exact hpos) hclear (fun _ => hord)
-  rw [← hooc] at hG
-  change Grew _ (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1.cb at hG
+  have hG := grew_door_debit (ir := ir) (plan := buildMachPlan ir cfgS) (i := i) (by rw [eC]; exact hpos) hooc hord
   rw [eC] at hG
   have h32 : (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1.cb.bytes.size < 2 ^ 32 :=
     Nat.lt_of_le_of_lt LB.ext.bytes.1 (Nat.lt_trans h.bytes (by decide))
-  have hwm : CodeBufFixupsWf ((est ir (drvInp (buildMachPlan ir cfgS)) i).cb.markPc
-      ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat) :=
-    LB.wf.of_appendBytes (markPc_fixups _ _) (by rw [markPc_bytes]; exact Nat.le_refl _)
-  have hwd := ((inferInstance : Grew ((est ir (drvInp (buildMachPlan ir cfgS)) i).cb.markPc
-      ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat) _).ext
-      (Nat.lt_of_le_of_lt hG.le h32) hwm).2
+  have gD := (walk_door ir (drvInp (buildMachPlan ir cfgS)) i).cb
+  rw [markTargetHere_cb] at gD
+  have gJ : Grew (doorSt ir (drvInp (buildMachPlan ir cfgS)) i).cb (emitJccRelaxFixup (emitAlu64ri32
+      (doorSt ir (drvInp (buildMachPlan ir cfgS)) i).cb .sub x64Cu
+      (Int32.ofUInt32 (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu)) .l (oocId ir (drvInp (buildMachPlan ir cfgS)) j)) := inferInstance
+  have hwm := (gD.ext (Nat.lt_of_le_of_lt (gJ.trans hG).le h32) LB.wf).2
+  have hwd := (gJ.ext (Nat.lt_of_le_of_lt hG.le h32) hwm).2
   have hext := (hG.ext h32 hwd).1.trans LB.ext
   -- the debit takes the out-of-compute edge
   obtain ⟨mt, hsteps, hbd, hat, hfr⟩ := X64BranchSites.sim_header_emitted arch a.codeBase
     (ptid := (mkFixedTargets ir.numSlots).pcTable) _ hc31 hwm (wf_compiled h) hext h.bytes LO.lt
-    LO.valid LO.inside h.image hb.rel.1 (by
-      rw [markPc_bytes, ← LB.offset]
-      exact ⟨hb.rip, hb.loaded⟩)
+    LO.valid LO.inside h.image hb.rel.1 ⟨hb.rip, hb.loaded⟩
   rw [ite_eq_left hunder] at hat
   exact ⟨j, mt, hj, hjd, hsteps, hfr, hbd, hat⟩
 
@@ -858,7 +840,6 @@ theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
 theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
       (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
       (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
@@ -873,10 +854,9 @@ theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (hpc : st.vm.pc = (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat)
     (hunder : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
-      bias ret thunk (finalAt ir (buildMachPlan ir cfgS)
-        (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) st 0 ms.1) :
+      bias ret thunk (doorAt ir (buildMachPlan ir cfgS) i) st 0 ms.1) :
     ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧ HaltRel a .outOfCompute (oocVm st.vm) t.1 := by
-  obtain ⟨j, mt, hj, eD, hsteps, hfr, hbd, hat⟩ := ooc_debit cfgS hir h hi hclear hord hpos hc31 hunder hb
+  obtain ⟨j, mt, hj, eD, hsteps, hfr, hbd, hat⟩ := ooc_debit cfgS hir h hi hord hpos hc31 hunder hb
   obtain ⟨k, t, hk, hst, hh⟩ := ooc_edge (plan := buildMachPlan ir cfgS) h (arch := arch)
     (st := st) (ms := mt) (j := j) hwf hroom himg hj (by rw [eD]; exact hdesc)
     (by rw [eD]; exact hpc) (by rw [eD]; exact hpos)
@@ -892,7 +872,6 @@ theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
 theorem pure_block_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
       (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
       (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
@@ -914,8 +893,7 @@ theorem pure_block_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir
     (hunder : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hframe : FrameSafe ir st.vm st.vm.pc ((buildMachPlan ir cfgS).blocks[i]!.endPc.toNat - 1))
     (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
-      bias ret thunk (finalAt ir (buildMachPlan ir cfgS)
-        (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) st 0 ms.1) :
+      bias ret thunk (doorAt ir (buildMachPlan ir cfgS) i) st 0 ms.1) :
     ∃ vm, Doomed ir sys st vm ∧
       ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧
         X64WholeSim.Observed a .outOfCompute vm t.1 := by
@@ -927,7 +905,7 @@ theorem pure_block_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir
   -- the guest
   obtain ⟨vm, hd, hvp, hvc⟩ := pure_doomed sys hcov.2.1 st.vm.cu.toInt.toNat st rfl hcold
     (by omega) (fun pc h1 h2 => hinner pc (by omega) h2) hframe
-  obtain ⟨k, t, hk, hst, hh⟩ := pure_desc_ooc cfgS hir h hi hclear hord (.inr hpure) hpos hc31 hwf hroom himg hpc hunder hb
+  obtain ⟨k, t, hk, hst, hh⟩ := pure_desc_ooc cfgS hir h hi hord (.inr hpure) hpos hc31 hwf hroom himg hpc hunder hb
   exact ⟨vm, hd, k, t, hk, hst, observed_of_same hh hvp hvc⟩
 
 end Header

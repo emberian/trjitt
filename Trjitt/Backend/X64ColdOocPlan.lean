@@ -160,8 +160,16 @@ theorem ooc {arch : X64Arch} {a : X64Abi} {vmE : VmState} {acfg : AgaveConfig} {
   obtain ⟨s1, s2, s3, s4, s5, _, _, o0, o1, o2⟩ := shape
   obtain ⟨b1, b2, _, _, _, _⟩ := block0
   have hslot : ∀ pc, pc + 1 < 3 → pc = 0 ∨ pc = 1 := fun pc h => by omega
+  have hz : 0 < (drvInp plan).headers.size := by
+    rw [MachPlanSliceProofs.ofPlan_headers_size, s1]; decide
+  have hs0 : ((drvInp plan).block 0).startPc.toNat = 0 := by
+    rw [MachPlanSliceProofs.ofPlan_block plan 0 (by rw [s1]; decide)]; exact s2
+  have hd : doorAt ir plan 0 = finalAt ir plan 0 := by
+    have := door_label fits (planned_starts ir cfg wf (by rw [s5]; decide)) hz b1
+    rwa [hs0] at this
+  rw [← hd] at hb
   have h := pure_block_ooc (arch := arch) (a := a) cfg wf fits (i := 0)
-    (by change 0 < plan.blocks.size; rw [s1]; decide) b1 (Option.isNone_iff_eq_none.mp b2)
+    (by change 0 < plan.blocks.size; rw [s1]; decide) (Option.isNone_iff_eq_none.mp b2)
     (by
       change isPureFixedSlotOocBlock ir plan.blocks[0]!.startPc.toNat
         plan.blocks[0]!.endPc.toNat = true
@@ -187,11 +195,7 @@ theorem ooc {arch : X64Arch} {a : X64Abi} {vmE : VmState} {acfg : AgaveConfig} {
       refine Or.inl fun pc _ hlt w d off he => ?_
       rcases hslot pc (by omega) with e | e
       · subst e; rw [o0] at he; cases he
-      · subst e; rw [o1] at he; cases he)
-    (by
-      change Between _ _ (compileX64 ir plan).code _ _ _ _ _ _
-        (finalAt ir plan plan.blocks[0]!.startPc.toNat) _ _ _
-      rw [s2]; exact hb)
+      · subst e; rw [o1] at he; cases he) hb
   exact h
 
 #trjitt_verify_axioms ooc

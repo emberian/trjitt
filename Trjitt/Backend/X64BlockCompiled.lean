@@ -1,6 +1,7 @@
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64DriverStubs
 import Trjitt.Backend.X64ColdOocPlan
+import Trjitt.Backend.X64BlockDoor
 
 /-!
 # A block of a compiled x86-64 program in the final buffer
@@ -211,8 +212,13 @@ theorem placed_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {
 
 /-- The emitter state behind the debit of block `i`. -/
 abbrev blockDebit (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (ooc : UInt32) : EmitState :=
-  ((blockS0 ir plan i).withCb fun b => b.markPc ((drvInp plan).block i).startPc.toNat).withCb fun b =>
+  (doorSt ir (drvInp plan) i).withCb fun b =>
     emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 ((drvInp plan).block i).blockMaxCu)) .l ooc
+
+instance walk_debitOf (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (ooc : UInt32) :
+    Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (blockDebit ir plan i ooc) := by
+  haveI := walk_door ir (drvInp plan) i
+  infer_instance
 
 /-- What follows the slots of block `i`: nothing, or a jump to the lexical successor. -/
 def blockTail (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (e : EmitState) : EmitState :=
@@ -227,7 +233,6 @@ def blockTail (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (e : EmitState) : 
     passed the block over. -/
 theorem block_slots {G : Frag} {i pcE cuE len : Nat} {ooc : UInt32}
     (hG : EmittedByOp G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan))))
-    (hclear : clearAt ir (drvInp plan) i = 0)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
     (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
       (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none)
@@ -243,15 +248,7 @@ theorem block_slots {G : Frag} {i pcE cuE len : Nat} {ooc : UInt32}
   refine ⟨_, slots_of_run (env := blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan)))
     hG hr hend (((drvInp plan).block i).endPc.toNat - ((drvInp plan).block i).startPc.toNat + 1)
     (blockDebit ir plan i ooc) (Nat.lt_succ_self _), ?_⟩
-  have hl := labelSt_eq ir (drvInp plan) hclear
-  change (hotNext ir (drvInp plan) i (hot ir (drvInp plan) i)).1 = _
-  unfold hotNext
-  dsimp only
-  rw [hooc, emitX64Block_ordinary ir _ _ _ _ _ _ _ _ _ _ _ _ hclear (fun _ _ _ => hord),
-    emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs hcost]
-  unfold blockTail blockDebit blockS0
-  rw [hl]
-  simp only [withCb_cb, withCb_tasks]
+  rw [hot_door hord, hooc, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs hcost]
   rfl
 
 end Compiled

@@ -1,5 +1,4 @@
 import Trjitt.Backend.X64HotLabels
-import Trjitt.Backend.X64WindowLone
 import Trjitt.Backend.X64WinProbeSite
 
 /-!

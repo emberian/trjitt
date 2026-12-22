@@ -32,7 +32,6 @@ theorem planned_layout {ir : PackedIrProg} {G : Frag} (cfgS : CfgSummary) (hir :
     (hmeta : ∀ q op, G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) q op →
       op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hslots : ir.numSlots < 2 ^ 23)
-    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i) (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
       (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hs : ((drvInp (buildMachPlan ir cfgS)).block i).slices.isEmpty = true)
@@ -75,7 +74,7 @@ theorem planned_layout {ir : PackedIrProg} {G : Frag} (cfgS : CfgSummary) (hir :
       ((drvInp (buildMachPlan ir cfgS)).block i).startPc.toNat ((drvInp (buildMachPlan ir cfgS)).block i).endPc.toNat := by
     rw [c1]; exact toUInt32_toNat_of_lt (by have h1 := hcv.2.1; omega)
   obtain ⟨j, hj, hoj, hdesc⟩ := hooc (by omega)
-  obtain ⟨e, hslots, htail⟩ := block_slots hG hclear hoj hord hs (by omega) hr (Nat.le_refl _)
+  obtain ⟨e, hslots, htail⟩ := block_slots hG hoj hord hs (by omega) hr (Nat.le_refl _)
   rw [Nat.zero_add, ← hcost] at hslots
   exact ⟨j, e, len, hj, hdesc, hl0, hslots, htail, by have h1 := hcv.2.1; omega⟩
 
@@ -139,13 +138,14 @@ theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
   have eE : (buildMachPlan ir cfgS).blocks[i]!.endPc = ((drvInp (buildMachPlan ir cfgS)).block i).endPc := by rw [hblk]; rfl
   have eC : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu = ((drvInp (buildMachPlan ir cfgS)).block i).blockMaxCu := by rw [hblk]; rfl
   obtain ⟨j, e, len, hj, hdesc, hl0, hslots, htail, -⟩ := planned_layout (G := blockFrag fast F) cfgS hir h hi
-    (blockFrag_emitted rfl) (fun _ _ h => ⟨(BlockOp.meta h).1, (BlockOp.meta h).2.1⟩) hns hclear hord hs hal hcov
+    (blockFrag_emitted rfl) (fun _ _ h => ⟨(BlockOp.meta h).1, (BlockOp.meta h).2.1⟩) hns hord hs hal hcov
   rw [eE] at hnext
   rw [eS] at C
   rw [eC] at X
   rw [eC, eE]
   have wt : Walk (fixedIds ir (drvInp (buildMachPlan ir cfgS))) e
       (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1 := by rw [htail]; unfold blockTail; infer_instance
+  rw [← door_label h hsw hi' hclear] at C
   obtain ⟨m0, r0, hI, hd⟩ := debit_run h hsw hi' hj X.bmax ((hslots.walk _).trans wt) C
   rcases hd with ⟨hu, d1, d2⟩ | C0
   · exact .inl ⟨hu, j, m0, hj, hdesc, r0, d1, d2, hI⟩

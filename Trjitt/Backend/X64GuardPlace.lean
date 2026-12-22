@@ -1,5 +1,6 @@
 import Trjitt.Backend.X64GuardParts
 import Trjitt.Backend.X64WinStubs
+import Trjitt.Backend.X64WindowLone
 
 /-!
 # The labels and stubs of a guarded slice in a compiled program
@@ -87,28 +88,6 @@ theorem mark_tasksLe (t : EmitState) (id : UInt32) : TasksLe t (t.markTargetHere
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
   simp only [EmitState.markTargetHere, EmitState.setTargetOff]
   split <;> exact .of_eq rfl rfl rfl rfl
-
-/-- An id something is waiting for was allocated. -/
-theorem pending_lt {B : Nat} {s : EmitState} (G : Good B s) {i : Nat} (h : Pending s i) : i < s.targetOffs.size := by
-  rcases h with (⟨f, hf, rfl⟩ | ⟨f, hf, rfl⟩ | ⟨k, v, hk, rfl⟩) | ⟨d, hd, hi⟩
-  · exact (G.ids.fault f hf).2
-  · exact (G.ids.exit f hf).2
-  · exact (G.ids.shared k v hk).2
-  · obtain ⟨a1, a2, a3⟩ := G.ids.deopt d hd
-    unfold taskIds at hi
-    rw [List.mem_cons, List.mem_append] at hi
-    rcases hi with rfl | hi | hi
-    · exact a1.2
-    · cases hx : d.external with
-      | none => rw [hx] at hi; simp at hi
-      | some e => rw [hx] at hi; simp at hi; rw [hi]; exact (a3 e hx).2
-    · split at hi
-      · rw [List.mem_singleton] at hi; rw [hi]; exact a2.2
-      · cases hi
-
-theorem pending_alloc (s : EmitState) (i : Nat) : Pending s.allocTarget.1 i ↔ Pending s i := by
-  obtain ⟨_, _, _, h4, h5, h6, h7, _⟩ := allocTarget_facts s
-  unfold Pending StubId; rw [h4, h5, h6, h7]
 
 section Place
 variable {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {fast : Bool}

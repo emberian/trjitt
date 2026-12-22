@@ -146,7 +146,7 @@ theorem callReg_called {ir : PackedIrProg} {kS refund tgt K : Nat} {s0 : State}
     ExecReach prof s0 (fun s =>
       IndirectLanding prof a img ver cfg vmE bias ret thunk (off table) tgt (off coldMid) e
         { vm := calledVm ir st tgt } s ∧
-      ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ Wrote (Zone a 0 p false) s0 s) := by
+      ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧ Wrote (Zone a 0 p false) s0 s) := by
   obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hwf hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
@@ -235,8 +235,8 @@ theorem callReg_called {ir : PackedIrProg} {kS refund tgt K : Nat} {s0 : State}
       rw [hq0]
       exact (congrArg (ret (st.vm.pc + 1)) (addr_add_add a.codeBase _ _)).mpr hret
   have wz : ∀ {s6 : State}, Wrote (Zone a q (q + 96) false) s0 s6 →
-      ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ Wrote (Zone a 0 p false) s0 s6 :=
-    fun hw => ⟨q + 96, hsp, hw.mono fun x hx => hx.imp (fun hx => ⟨by omega, hx.2⟩) id⟩
+      ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧ Wrote (Zone a 0 p false) s0 s6 :=
+    fun hw => ⟨q + 96, hsp, hp1, hw.mono fun x hx => hx.imp (fun hx => ⟨by omega, hx.2⟩) id⟩
   have hgr : ∀ (x y t b u v : BitVec 64) (i : Fin 10),
       ({ s0.cpu.gpr with rax := x, rcx := y, rdx := t, rbp := b, rsp := u, r15 := v } : Gprs).get
         (hostReg i) = s0.cpu.gpr.get (hostReg i) := by

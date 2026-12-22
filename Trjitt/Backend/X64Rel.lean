@@ -108,11 +108,14 @@ def popTail : CallKind → List (List Byte)
 /-- Where one activation of a compiled image lives. `entryRsp` is `rsp` after the prologue.
     `ret pc x`: at host address `x` the caller goes on once a callee whose guest return pc is
     `pc` has returned and the saved registers are back. `thunk k x`: `popTail k` sits at `x`.
-    Both are predicates because one slot can be emitted at several places. -/
+    Both are predicates because one slot can be emitted at several places. `caller i` is word `i`
+    of what the prologue left above its frame, from `[entryRsp + 216]`: the C caller's `r15`,
+    `r14`, `r13`, `r12`, `rbp`, `rbx`, and the return address. -/
 structure X64Site where
   arena    : NativeArena
   bias     : Nat
   entryRsp : Addr
+  caller   : Nat → BitVec 64
   ret      : Nat → Addr → Prop
   thunk    : CallKind → Addr → Prop
 
@@ -460,7 +463,7 @@ def demoArena : NativeArena :=
     inputPtr := 0, inputLen := 0 }
 
 def demoSite : X64Site :=
-  { arena := demoArena, bias := 0, entryRsp := 0x400000#64, ret := fun _ _ => True, thunk := fun _ _ => True }
+  { arena := demoArena, bias := 0, entryRsp := 0x400000#64, caller := fun _ => 0, ret := fun _ _ => True, thunk := fun _ _ => True }
 
 def demoVm : VmState :=
   { regs := #[0, 0x200000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200000000], pc := 0, cu := 0, frames := #[],

@@ -212,9 +212,10 @@ theorem callDirect_run {prof : Profile} {a : X64Abi} {img : ByteArray} {q : Nat}
 /-! ## The state between two slots, with everything a call or a return needs -/
 
 /-- Host stack for `maxCallDepth` activations: the saved registers and entry frame, 112 bytes per
-    call, and room below the innermost frame for the runtime helpers. -/
+    call, and room below the innermost frame for the runtime helpers and the host callback of the
+    store helper. -/
 def StackRoom (a : X64Abi) (cfg : AgaveConfig) : Prop :=
-  264 + 112 * cfg.maxCallDepth + 264 ≤ a.stackDepth
+  264 + 112 * cfg.maxCallDepth + 304 ≤ a.stackDepth
 
 /-- **Between two slots.** The host stands at image offset `k` in the block-boundary relation
     with `n` units of the block's debit outstanding, the image is loaded, the saved registers of
@@ -522,7 +523,7 @@ theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {kS tgt refund
       fault callee)))) :
     ExecReach prof s0 (fun s =>
       Between prof a img ver cfg vmE bias ret thunk (off callee) { vm := calledVm ir st tgt } 0 s ∧
-      ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ Wrote (Zone a 0 p false) s0 s) := by
+      ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧ Wrote (Zone a 0 p false) s0 s) := by
   obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hwf hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
@@ -556,7 +557,7 @@ theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {kS tgt refund
   have hr6 : s0.cpu.gpr.r11 = (st.vm.getReg 6).toBitVec :=
     (get_r11 _).symm.trans (hr ⟨6, by decide⟩)
   refine ⟨h.called (kd := .direct) (q := q) (refund := refund) hwf hroom hpl himg hsp
-    (by show q + 112 + 264 ≤ _; omega) (by omega) hc (fun i => ?_) rfl ?_ rfl ?_ ?_, q + 112, hsp,
+    (by show q + 112 + 264 ≤ _; omega) (by omega) hc (fun i => ?_) rfl ?_ rfl ?_ ?_, q + 112, hsp, hp1,
     hc.wrote.mono fun x hx => ?_⟩
   · match i with
     | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl

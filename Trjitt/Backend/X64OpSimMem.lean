@@ -177,7 +177,9 @@ abbrev helperRoom : Nat := 304
 /-- What a memory slot relies on and keeps. `env` is the host's view of the same activation as
     the site `L`; the entry frame's `rsp` is `stack.base + top`, the block's `stack.base + hi`.
     `HL` is the layout in force, whose flat regions are the arena's. The two window tables of the
-    entry frame hold what the refresh helper computes from the context for `cfg`. -/
+    entry frame hold what the refresh helper computes from the context for `cfg`. `saved`, `codeR`
+    and `calls` are what a return to the C caller and the next call need of the state: the registers
+    the prologue saved, the image readable as data, and a call depth the guest can reach. -/
 structure MemInv (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
     (HL : HostLayout) (L : X64Site) (top : Nat) (st : PackedIrState) (s : State) : Prop where
   inv    : X64Rel.Inv feat L st s
@@ -196,6 +198,10 @@ structure MemInv (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : Ho
   mapped : GuestMapped ver feat env HL st.vm.mem s
   tables : X64StoreFault.TablesHold ver cfg env top s.proc.mm.mem
   tramp  : TrampOk feat env s.proc.mm.mem
+  saved  : ∀ i, i < 7 →
+             rd64 s.proc.mm.mem (Addr.add env.stack.base (top + (216 + 8 * i))) = L.caller i
+  codeR  : X86SpanPerm feat s env.code .read
+  calls  : st.vm.frames.size ≤ cfg.maxCallDepth
 
 section Inv
 
@@ -255,8 +261,8 @@ theorem perms_of_mapped {m : GuestMem} (hctx : env.ctx = L.arena.ctxBase)
     hst ▸ henv.stack_read, hst ▸ henv.stack_write, hcs ▸ henv.ctx_read, hcs ▸ henv.ctx_write⟩
 
 /-- **How the invariant survives a memory change.** The new state has the same `rsp`, `rbp` and
-    native-stack bytes from `rsp` up to the end of the entry frame's header, and holds a guest
-    memory of the same flat layout under some layout with the same flat regions. -/
+    native-stack bytes from `rsp` up to the return address, the window tables excepted, and holds a
+    guest memory of the same flat layout under some layout with the same flat regions. -/
 theorem MemInv.rebuild (hI : MemInv ver cfg feat env HL L top st s)
     (hrsp : t.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp = s.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp)
     (hrbp : t.cpu.gpr.get Trjitt.Emit.X64Encoder.rbp = s.cpu.gpr.get Trjitt.Emit.X64Encoder.rbp)
@@ -264,8 +270,9 @@ theorem MemInv.rebuild (hI : MemInv ver cfg feat env HL L top st s)
     (hss : t.thread.shstk = none) (henv : EnvOk feat env t)
     (hfr : st'.vm.frames = st.vm.frames) (h10 : st'.vm.getReg 10 = st.vm.getReg 10)
     (hstk : ∀ a : Addr, (s.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp).toNat ≤ a.toNat →
-      a.toNat < env.stack.base.toNat + top + 56 →
+      a.toNat < env.stack.base.toNat + top + 272 → ¬ X64StoreFault.TableBytes env top a →
       t.proc.mm.mem.readByte a = s.proc.mm.mem.readByte a)
+    (hcode : X86SpanPerm feat t env.code .read)
     (hlay : ∀ rid, (getRegion st'.vm.mem rid).data.size = (getRegion st.vm.mem rid).data.size ∧
       (getRegion st'.vm.mem rid).writable = (getRegion st.vm.mem rid).writable)
     {HL' : HostLayout} (hf : HL'.flatPtr = L.arena.regionPtr) (hserv : HL'.Servable feat env st'.vm.mem t)
@@ -274,7 +281,7 @@ theorem MemInv.rebuild (hI : MemInv ver cfg feat env HL L top st s)
     (htr : TrampOk feat env t.proc.mm.mem) : MemInv ver cfg feat env HL' L top st' t := by
   have hg := gmem_of_mapped hf hm hI.inv.gmem hlay
   refine ⟨?_, hI.ctx, hI.code, hI.stack, henv, hdf, hI.entry, hI.topIn, ?_,
-    by rw [hfr]; exact hI.depth, hf, hserv, hm, htab, htr⟩
+    by rw [hfr]; exact hI.depth, hf, hserv, hm, htab, htr, fun i hi => ?_, hcode, by rw [hfr]; exact hI.calls⟩
   · unfold X64Rel.Inv
     rw [hfr, h10]
     have hc := hI.env_ok.stack_canon
@@ -286,9 +293,20 @@ theorem MemInv.rebuild (hI : MemInv ver cfg feat env HL L top st s)
     refine ⟨hrbp.trans hI.inv.top, ?_, hg, ctxMeta_of_mapped hI.ctx hf hm hg,
       perms_of_mapped hI.ctx hI.stack henv hf hm hg, hac, hss, henv.noalias⟩
     rw [hrsp]
-    exact hI.inv.frames.congr (by omega) (by omega) (fun a h1 h2 => hstk a h1 (by omega))
+    exact hI.inv.frames.congr (by omega) (by omega) (fun a h1 h2 => hstk a h1 (by omega)
+      (by unfold X64StoreFault.TableBytes; omega))
   · obtain ⟨hi, h1, h2⟩ := hI.rsp
     exact ⟨hi, hrsp.trans h1, h2⟩
+  · rw [← hI.saved i hi]
+    obtain ⟨o, h1, _, h3, _⟩ := hI.rsp
+    have hc := hI.env_ok.stack_canon
+    have hin := hI.topIn
+    refine rd64_congr fun j hj => ?_
+    rw [addr_add_add]
+    have e := span_add_toNat hc (i := top + (216 + 8 * i) + j) (by omega)
+    have eo := span_add_toNat hc (i := o) (by omega)
+    exact hstk _ (by rw [h1, e, eo]; omega) (by rw [e]; omega)
+      (by unfold X64StoreFault.TableBytes; rw [e]; omega)
 
 /-- `EnvOk` reads the host state through memory and `PKRU` only. -/
 theorem envOk_of_sameMem (h : EnvOk feat env s) (hm : t.proc.mm.mem = s.proc.mm.mem)
@@ -317,7 +335,7 @@ theorem MemInv.sameMem (hI : MemInv ver cfg feat env HL L top st s)
     hI.serv.frame hpk (fun _ _ _ _ => by rw [hmem]) (fun _ => rfl) rfl
   have h3 := hI.mapped
   refine hI.rebuild hrsp hrbp hac hdf hss (envOk_of_sameMem hI.env_ok hmem hpk) hfr h10
-    (fun a _ _ => by rw [hmem]) (fun rid => by rw [hm]; exact ⟨rfl, rfl⟩) h1 (by rw [hm]; exact h2)
+    (fun a _ _ _ => by rw [hmem]) (spanPerm_frame hpk (fun _ _ _ _ => by rw [hmem]) hI.codeR) (fun rid => by rw [hm]; exact ⟨rfl, rfl⟩) h1 (by rw [hm]; exact h2)
     (by rw [hm]; exact h3.frame hI.env_ok hpk (fun _ _ _ _ => by rw [hmem]) (fun _ _ => by rw [hmem]))
     (by rw [hmem]; exact hI.tables) (by rw [hmem]; exact hI.tramp)
 
@@ -382,7 +400,8 @@ theorem MemInv.stored {sp : HostSpan} {o : Nat} {bs : List Byte}
   obtain ⟨ht1, ht2⟩ := slow_of_wrote henv hw hcan hdc
     (fun i _ h2 => hw.other henv.noalias hcan henv.stack_canon hds i (by have := hI.topIn; omega))
     hI.tables hI.tramp
-  refine hI.rebuild hrsp hrbp hac hdf hss (hw.envOk henv) hfr h10 (fun a h1 h2 => ?_) hlay hf
+  refine hI.rebuild hrsp hrbp hac hdf hss (hw.envOk henv) hfr h10 (fun a h1 h2 _ => ?_)
+    (spanPerm_frame hw.pkru (hw.check henv.noalias) hI.codeR) hlay hf
     (hI.serv.frame hw.pkru (hw.check henv.noalias) (fun rid => (hlay rid).1) hexts)
     hm' ht1 ht2
   obtain ⟨hi, hr, _, hle, _⟩ := hI.rsp
@@ -1145,7 +1164,10 @@ theorem sim_frameBump {delta : Int32} (hop : ir.getSlot st.vm.pc = .frameBump de
       perms_of_mapped hI.ctx hI.stack henv' hf hm' hgm, hs.ac, hs.shstk, henv'.noalias⟩, hI.ctx,
       hI.code, hI.stack, henv', hs.df.trans hI.df, hI.entry, htop, ⟨hi, hsp'.trans hr, hroom, hle, hal⟩,
       hI.depth, hf,
-      hI.serv.frame hs.pkru (hw'.check henv.noalias) (fun _ => rfl) rfl, hm', ht1, ht2⟩, ?_, hs.vec⟩
+      hI.serv.frame hs.pkru (hw'.check henv.noalias) (fun _ => rfl) rfl, hm', ht1, ht2,
+      fun i hi' => (rd64_congr fun j hj => by
+        rw [addr_add_add]; exact hother _ (by rw [span_add_toNat hcs (by omega)]; omega)).trans (hI.saved i hi'),
+      spanPerm_frame hs.pkru (hw'.check henv.noalias) hI.codeR, hI.calls⟩, ?_, hs.vec⟩
   · exact setReg_preserves_regsWf _ _ _ hrel.1.2.1
   · rw [hg _ (hostReg_ne_rax i) (X64IsaLemmas.hostReg_ne_rbp i), hrel.1.2.2 i]
     exact congrArg UInt64.toBitVec (vmState_getReg_setReg_ne _ 10 _ _ (by

@@ -132,6 +132,15 @@ theorem debit_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Ar
   · rw [ite_eq_right hu, ← ed] at hat0
     exact .inr ⟨C.pc, C.cold, by omega, hrel0, hat0, hI0⟩
 
+/-- The trap stubs of a block are still listed when the stubs are written. -/
+theorem hot_tasks_exit (ir : PackedIrProg) (p : MachPlan) {i : Nat} (hi : i < (drvInp p).headers.size) :
+    TasksLe (hot ir (drvInp p) (i + 1)).1 (sExit ir (drvInp p)) := by
+  have h1 := (hotW ir (drvInp p) (i + 1) ((drvInp p).headers.size - (i + 1))).tasks
+  rw [Nat.add_sub_cancel' hi] at h1
+  have h3 := (oocW ir (drvInp p) 0 (drvInp p).info.coldOocDescs.size).tasks
+  rw [Nat.zero_add] at h3
+  exact ((h1.trans (deoptW ir (drvInp p)).tasks).trans h3).trans (exitW ir (drvInp p)).tasks
+
 /-- The slots of a funded block and what follows them, over any plan with the block's facts. -/
 theorem funded_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler}
     {H : HostCallContract ver a.profile env sys} {L : X64Site} {top F : Nat} {fast : Bool} {ir : PackedIrProg}
@@ -156,7 +165,8 @@ theorem funded_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallH
       ((∃ pc', ((∃ q, BranchTo q pc' (ir.getSlot q)) ∨ pc' = ((drvInp p).block i).endPc.toNat) ∧
           Cursor ver ir.cfg a.profile.feat env L top fast F (compileX64 ir p).code
             (finalAt ir p (jumpId ir pc')) 0 pc' st' mt.1) ∨
-        RunHalt a H ir.cfg L top (compileX64 ir p).code ir st' mt g) := by
+        RunHalt a H ir.cfg L top (sExit ir (drvInp p)) (compileX64CodeBuf ir p).1
+          (compileX64CodeBuf ir p).2 (mkFixedTargets ir.numSlots).pcTable ir st' mt g) := by
   have P := placed_block h hsw hi
   have wt : Walk (fixedIds ir (drvInp p)) e (hot ir (drvInp p) (i + 1)).1 := by
     rw [htail]; unfold blockTail; infer_instance
@@ -170,10 +180,11 @@ theorem funded_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallH
   · refine ⟨n, st', mt, _, p1, p2, .inl ⟨tgt, .inl ⟨q, hbr⟩, ?_⟩⟩
     rw [jumpId_eq h rfl] at C1
     exact C1
-  · exact ⟨n, st', mt, _, p1, p2, .inr hh⟩
+  · exact ⟨n, st', mt, _, p1, p2, .inr (hh.mono (hot_tasks_exit ir p hi))⟩
 
 #trjitt_verify_axioms tail_run
 #trjitt_verify_axioms debit_run
 #trjitt_verify_axioms funded_run
+#trjitt_verify_axioms hot_tasks_exit
 
 end Trjitt.Backend.X64BlockRun

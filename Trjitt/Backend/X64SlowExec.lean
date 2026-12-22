@@ -295,7 +295,7 @@ structure Back (feat : Features) (ver : Version) (cfg : AgaveConfig) (env : Host
   keep   : Keep [rax, rcx, rsp] s.cpu.gpr s'.cpu.gpr
   saved  : rd64 s'.proc.mm.mem (Addr.add env.stack.base (hi - 8)) = va.toBitVec
   frames : ∀ a : Addr, env.stack.base.toNat + hi ≤ a.toNat →
-             a.toNat < env.stack.base.toNat + top + 56 →
+             a.toNat < env.stack.base.toNat + top + 272 → ¬ TableBytes env top a →
              s'.proc.mm.mem.readByte a = s.proc.mm.mem.readByte a
   loaded : CodeBuf.LoadedX64 feat s' env.code.base img
   env_ok : EnvOk feat env s'
@@ -304,6 +304,7 @@ structure Back (feat : Features) (ver : Version) (cfg : AgaveConfig) (env : Host
   mapped : GuestMapped ver feat env HL' st.vm.mem s'
   tables : TablesHold ver cfg env top s'.proc.mm.mem
   tramp  : TrampOk feat env s'.proc.mm.mem
+  codeR  : X86SpanPerm feat s' env.code .read
 
 theorem back_of_returned {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : UInt64}
     {res : BitVec 64} {s1 s' : State}
@@ -320,9 +321,9 @@ theorem back_of_returned {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : U
   have hcs := henv.stack_canon
   unfold helperRoom at hroom
   have hbyte : ∀ a : Addr, env.stack.base.toNat + (hi - 16) ≤ a.toNat →
-      a.toNat < env.stack.base.toNat + top + 56 →
-      s'.proc.mm.mem.readByte a = s1.proc.mm.mem.readByte a := fun a h1 h2 =>
-    R.frames a h1 (by omega) (by unfold TableBytes; omega)
+      a.toNat < env.stack.base.toNat + top + 272 → ¬ TableBytes env top a →
+      s'.proc.mm.mem.readByte a = s1.proc.mm.mem.readByte a := fun a h1 h2 h3 =>
+    R.frames a h1 (by omega) h3
   refine
     { is := ⟨R.rip.trans A.retA, rfl, rfl, rfl, rfl, rfl, R.tf, R.ac, R.df,
         R.pkru.trans A.pkru, R.shstk⟩
@@ -331,7 +332,7 @@ theorem back_of_returned {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : U
       keep := (A.keep.trans (R.keep.mono (fun r h => by
         simp only [List.mem_cons, List.not_mem_nil, or_false] at h ⊢; exact h.elim Or.inl (fun h => Or.inr (Or.inr h)))))
       saved := ?_
-      frames := fun a h1 h2 => (hbyte a (by omega) h2).trans (A.frame.read a (by
+      frames := fun a h1 h2 h3 => (hbyte a (by omega) h2 h3).trans (A.frame.read a (by
         unfold StackBelow; omega))
       loaded := fun i hi => ?_
       env_ok := R.env_ok
@@ -339,10 +340,11 @@ theorem back_of_returned {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : U
       serv := hserv
       mapped := hm
       tables := htab
-      tramp := R.tramp ?_ }
+      tramp := R.tramp ?_
+      codeR := fun i hi => ?_ }
   · rw [← A.saved]
-    refine rd64_congr fun i hi' => hbyte _ ?_ ?_ <;>
-      rw [addr_add_add, span_add_toNat hcs (by omega)] <;> omega
+    refine rd64_congr fun i hi' => hbyte _ ?_ ?_ ?_ <;>
+      (try unfold TableBytes) <;> rw [addr_add_add, span_add_toNat hcs (by omega)] <;> omega
   · obtain ⟨g1, g2, g3⟩ := A.loaded i hi
     obtain ⟨k1, k2⟩ := R.code i (by omega)
     exact ⟨g1, by rw [R.pkru, k2]; exact g2, k1.trans g3⟩
@@ -353,6 +355,8 @@ theorem back_of_returned {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : U
         (hi := hi) (o := 0xB0) (n := 8) (by omega) (by show 0xB0 + 8 ≤ 0x118; omega) i hi'
       exact this
     exact ⟨by rw [e]; exact ht.ne, by rw [e]; exact ht.canon, by rw [e]; exact ht.out⟩
+  · obtain ⟨g1, g2⟩ := spanPerm_frame A.pkru A.frame.check hI.codeR i hi
+    exact ⟨g1, by rw [R.pkru, (R.code i hi).2]; exact g2⟩
 
 /-- The block invariant holds again once `rsp` is back. -/
 theorem Back.memInv {HL' : HostLayout} {off' : Nat} {va : UInt64} {res : BitVec 64} {s' t : State}
@@ -367,7 +371,7 @@ theorem Back.memInv {HL' : HostLayout} {off' : Nat} {va : UInt64} {res : BitVec 
     (hchk : ∀ (feat : Features) (pk : BitVec 32) (acc : Access) (a : Addr),
       t.proc.mm.mem.check feat pk acc a = s'.proc.mm.mem.check feat pk acc a)
     (hread : ∀ a : Addr, env.stack.base.toNat + hi ≤ a.toNat →
-      a.toNat < env.stack.base.toNat + top + 56 →
+      a.toNat < env.stack.base.toNat + top + 272 →
       t.proc.mm.mem.readByte a = s'.proc.mm.mem.readByte a)
     (hm : GuestMapped ver prof.feat env HL' st.vm.mem t)
     (htab : TablesHold ver cfg env top t.proc.mm.mem)
@@ -376,10 +380,10 @@ theorem Back.memInv {HL' : HostLayout} {off' : Nat} {va : UInt64} {res : BitVec 
   have hcs := hI.env_ok.stack_canon
   have htop := hI.topIn
   refine hI.rebuild (hrsp.trans hhi.symm) (hrbp.trans (B.keep rbp (by decide))) hac hdf hss henv rfl
-    rfl (fun a h1 h2 => ?_) (fun _ => ⟨rfl, rfl⟩) B.flat
+    rfl (fun a h1 h2 h3 => ?_) (spanPerm_frame hpk hchk B.codeR) (fun _ => ⟨rfl, rfl⟩) B.flat
     (B.serv.frame hpk hchk (fun _ => rfl) rfl) hm htab htr
   rw [hhi, span_add_toNat hcs (by omega)] at h1
-  exact (hread a h1 h2).trans (B.frames a h1 h2)
+  exact (hread a h1 h2).trans (B.frames a h1 h2 h3)
 
 /-- **Landing of a translated access**: `test; jne; add rsp, 8`. The block state is back, with the
     pointer in `rax`. -/
@@ -493,6 +497,7 @@ theorem site_miss {HL' : HostLayout} {off H T F n : Nat} {hd tail : List Byte} {
         rw [addr_add_add]
         exact B.frames _ (by rw [span_add_toNat hcs (by omega)]; omega)
           (by rw [span_add_toNat hcs (by omega)]; omega)
+          (by unfold TableBytes; rw [span_add_toNat hcs (by omega)]; omega)
     rw [e, ← addr_add_add, ← hhi, hI.ctx]; exact hI.inv.header.ctx
   have perm : ∀ {t : State} {sp : HostSpan} {acc : Access}, t.proc.mm.mem = s'.proc.mm.mem →
       t.cpu.pkru = s.cpu.pkru → X86SpanPerm prof.feat s' sp acc → X86SpanPerm prof.feat t sp acc :=

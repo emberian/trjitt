@@ -1802,12 +1802,23 @@ theorem prologue_ready (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef :
 
 /-! ## From the prologue to the block-boundary relation -/
 
+/-- What the prologue saved above its frame, from the lowest word up. -/
+def X64Abi.callerWord (a : X64Abi) : Nat → BitVec 64
+  | 0 => a.saved.r15
+  | 1 => a.saved.r14
+  | 2 => a.saved.r13
+  | 3 => a.saved.r12
+  | 4 => a.saved.rbp
+  | 5 => a.saved.rbx
+  | _ => a.retAddr
+
 /-- The activation site of placement `a` for the guest memory of `vm`: the arena view of the
     placement, with the post-prologue `rsp` as entry `rsp`. -/
 def X64Abi.site (a : X64Abi) (vm : VmState) (bias : Nat) (ret : Nat → Addr → Prop)
     (thunk : X64Rel.CallKind → Addr → Prop) :
     X64Rel.X64Site :=
-  { arena := a.arena vm.mem, bias := bias, entryRsp := a.frameBase, ret := ret, thunk := thunk }
+  { arena := a.arena vm.mem, bias := bias, entryRsp := a.frameBase, caller := a.callerWord, ret := ret,
+    thunk := thunk }
 
 /-- What `AbiEntryPre` leaves unsaid about the guest regions at entry: they are readable, the
     writable ones are writable, and their bytes are the guest's. -/

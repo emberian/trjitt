@@ -38,15 +38,15 @@ def witPage : ByteArray :=
       0, 0, 0, 0, adj 2 0, 0, adj 3 0x400800, 16, adj 4 0, 0,
       0, 0, 0, 0, adj 2 0, 0, adj 3 0x400800, 16, adj 4 0, 0] : List Nat).flatMap bytes8).toArray⟩
 
-def witEnv : HostEnv := ⟨0x200000, ⟨0x100000, 16⟩, ⟨0x400000, 576⟩⟩
+def witEnv : HostEnv := ⟨0x200000, ⟨0x100000, 4096⟩, ⟨0x400000, 576⟩⟩
 
 def witArena : NativeArena :=
-  { codeBase := 0x100000, codeBytes := 16, ctxBase := 0x200000, spBase := 0x400000, spSize := 576,
+  { codeBase := 0x100000, codeBytes := 4096, ctxBase := 0x200000, spBase := 0x400000, spSize := 576,
     rodataPtr := 0, rodataLen := 0, stackPtr := 0, stackLen := 0, heapPtr := 0x400800,
     heapLen := 16, inputPtr := 0, inputLen := 0 }
 
 def witSite : X64Site :=
-  { arena := witArena, bias := 0, entryRsp := 0x400130#64, ret := fun _ _ => True,
+  { arena := witArena, bias := 0, entryRsp := 0x400130#64, caller := fun _ => 0, ret := fun _ _ => True,
     thunk := fun _ _ => True }
 
 def witMem : GuestMem :=
@@ -179,6 +179,9 @@ theorem wit_memInv (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     rw [hg]
     decide +kernel
   tramp := ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩
+  saved := by decide +kernel
+  codeR := by unfold X86SpanPerm; decide +kernel
+  calls := Nat.zero_le _
 
 /-- The first window register points at the 16 heap bytes at guest `r2`, writable. -/
 theorem wit_win : WinAt witLayout witSt witHost (X64EmitOps.winHostReg 0) 2 0 16 true := by

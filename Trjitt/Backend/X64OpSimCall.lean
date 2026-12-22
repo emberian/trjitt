@@ -144,7 +144,7 @@ theorem callImm_slot {kS refund : Nat} {s0 : State} {t pc32 stub fault callee ep
       ExecReach arch.profile s0 (fun s =>
         Between arch.profile a img ver cfg vmE bias ret thunk (off callee)
           { vm := calledVm ir st t.toNat } 0 s ∧
-        ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ Wrote (Zone a 0 p false) s0 s)) := by
+        ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧ Wrote (Zone a 0 p false) s0 s)) := by
   by_cases hd : st.vm.frames.size + 1 ≥ cfg.maxCallDepth
   · exact Or.inl ⟨hd, guest_callImm_depth hcu hpc hcold hop htgt (by rw [hcfg]; exact hd),
       callImm_depth_haltRel hwf hroom himg hmax hrefund hpc32 h hd hsite hthunk hpad hstub hfault hepi

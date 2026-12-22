@@ -2,6 +2,7 @@ import Trjitt.Backend.X64OpSimRaw
 import Trjitt.Backend.X64OpSimAluAll
 import Trjitt.Backend.X64OpSimDivMacro
 import Trjitt.Ir.R10Frozen
+import Trjitt.Backend.X64DriverTable
 
 /-!
 # Straight-line x86-64 slots of every kind, under one invariant
@@ -9,8 +10,9 @@ import Trjitt.Ir.R10Frozen
 `run_slot` dispatches over the op families that stay inside a block outside a window slice: every ALU
 op, division, general loads and stores with the copy-on-write callback, and frame accesses. All of
 them keep `RunInv`. `run_slots` chains them along the bytes `emitX64Op` appends: the guest takes the
-whole run and the host is behind it, or the guest halts at one slot and the host is at that slot's
-trap stub.
+whole run and the host is behind it, or the guest halts at one slot and the host stands at that
+slot's trap stub with the invariant intact (`RunHalt`). The invariant holds the C caller's saved
+registers, so a halt goes on to the caller (`X64MemBetween.runHalt_haltRel`).
 -/
 
 namespace Trjitt.Backend.X64RunSlots
@@ -29,6 +31,7 @@ open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64SlowSite Trjitt.Backend.X64O
 open Trjitt.Backend.X64SlowExec Trjitt.Backend.X64OpSimSlow Trjitt.Backend.X64OpSimRaw
 open Trjitt.Backend.FrameGuest (stackBase frameFits)
 open Trjitt.Backend.Arm64SliceSim (ContPath cu_pos_of_funded cu_pred_toInt)
+open Trjitt.Backend.X64DriverTotal (TasksLe)
 
 /-! ## The invariant -/
 
@@ -131,21 +134,52 @@ structure ImageOk (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHa
   stores : StoresAt a H cfg (finalizeX64CodeBuf cb offs tid).1
              (x64RemapOff cb offs offs[T.translateStore.toNat]!.toNat)
 
-/-- The guest halts at this slot, and the host is at the first byte of a trap stub with `refund` units
-    of the block debit outstanding. -/
+/-- Trap stub `id`, for a halt at `haltPc` with `code` and `refund` units of the block debit to
+    return, was allocated by an emission whose task lists `E` extends. -/
+def TrapOf (E : EmitState) (id haltPc : UInt32) (refund : Nat) (code : ExitCode) : Prop :=
+  ∃ (st : EmitState) (len kind : UInt8), id = (st.allocFaultStub haltPc refund code len kind).2 ∧
+    TasksLe (st.allocFaultStub haltPc refund code len kind).1 E
+
+/-- An allocation only appends to the task lists. -/
+theorem tasksLe_alloc (st : EmitState) (haltPc : UInt32) (refund : Nat) (code : ExitCode) (len kind : UInt8) :
+    TasksLe st (st.allocFaultStub haltPc refund code len kind).1 := by
+  rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+  exact ⟨by simp [EmitState.allocFaultStub], by simp [EmitState.allocFaultStub], List.prefix_refl _, fun _ _ h => h⟩
+
+/-- **The guest halts at this slot, and the host stands at the slot's trap stub.** The registers, the
+    meter with `refund + 1` units of the block debit outstanding and the memory invariant there are
+    those of the state before the slot. -/
 def RunHalt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : X64Site) (top : Nat) (img : ByteArray)
-    (ir : PackedIrProg) (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) : Prop :=
-  ∃ (code : ExitCode) (vm' : VmState) (refund stub : Nat) (mt : X64Arch.MachineState) (k : Nat),
+    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : X64Site) (top : Nat) (E : EmitState)
+    (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (ir : PackedIrProg) (st : PackedIrState)
+    (ms : X64Arch.MachineState) (g : HostSide) : Prop :=
+  ∃ (code : ExitCode) (vm' : VmState) (refund : Nat) (id : UInt32) (mt : X64Arch.MachineState) (k : Nat),
     stepPackedIr ir sys st = .halt code vm' ∧ StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
-    FaultStubEntry a.profile.feat env.code.base img stub refund vm' mt.1 ∧
+    (TrapOf E id st.vm.pc.toUInt32 refund code ∧ refund < 2 ^ 31 ∧ code ≠ .syscallAbort) ∧
+    st.vm.pc < ir.numSlots ∧ (vm'.regs = st.vm.regs ∧ vm'.pc = st.vm.pc ∧ vm'.cu = st.vm.cu - 1) ∧
+    X64Boundary mt.1 st (refund + 1) ∧
+    X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs offs[id.toNat]!.toNat)
+      mt.1 ∧
     ∃ HL', MemInv ver cfg a.profile.feat env HL' L top st mt.1
+
+/-- Later states of an emission know the same stubs. -/
+theorem TrapOf.mono {E E' : EmitState} {id haltPc : UInt32} {refund : Nat} {code : ExitCode} (hE : TasksLe E E')
+    (h : TrapOf E id haltPc refund code) : TrapOf E' id haltPc refund code := by
+  obtain ⟨st, len, kind, h1, h2⟩ := h
+  exact ⟨st, len, kind, h1, h2.trans hE⟩
+
+theorem RunHalt.mono {a : X64Arch} {env : HostEnv} {sys : SyscallHandler} {H : HostCallContract ver a.profile env sys}
+    {L : X64Site} {E E' : EmitState} {cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {ir : PackedIrProg}
+    {ms : X64Arch.MachineState} {g : HostSide} (hE : TasksLe E E')
+    (h : RunHalt a H cfg L top E cb offs tid ir st ms g) : RunHalt a H cfg L top E' cb offs tid ir st ms g := by
+  obtain ⟨code, vm', refund, id, mt, k, h1, h2, ⟨h3, h4⟩, h5⟩ := h
+  exact ⟨code, vm', refund, id, mt, k, h1, h2, ⟨h3.mono hE, h4⟩, h5⟩
 
 section Slot
 
 variable {a : X64Arch} {sys : SyscallHandler} {H : HostCallContract ver a.profile env sys}
   {ir : PackedIrProg} {plan : MachPlan} {ms : X64Arch.MachineState} {g : HostSide} {b cb : CodeBuf}
-  {tk : EmitTasks} {offs : Array UInt32} {tid : UInt32} {n bmax cuB B N : Nat} {w0 w1 : Bool}
+  {tk : EmitTasks} {offs : Array UInt32} {tid : UInt32} {n bmax cuB B N : Nat} {w0 w1 : Bool} {E : EmitState}
 
 /-- The effect of a run on the invariant. -/
 def Keeps (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
@@ -164,18 +198,43 @@ theorem keeps_of {E : Effect} {next off' : Nat} {img : ByteArray} (hwf : Operand
   exact ⟨st', mt, k, h1, h2, h3, h4, h5, h6, h7, h8, ⟨HL', hM'⟩, fun hf =>
     framePos_of hM hM' (stepPackedIr_r10 hwf hcold hm (.inl h1)) (hI.frame hf)⟩
 
-theorem halt_of_trap {img : ByteArray} {code : ExitCode} {vm' : VmState} {refund stub : Nat}
-    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1)
-    (h : TrapStep a env.code.base img ir sys st ms code vm' refund stub) :
-    RunHalt a H cfg L top img ir st ms g := by
-  obtain ⟨mt, k, h1, h2, h3, h4⟩ := h
-  exact ⟨code, vm', refund, stub, mt, k + 1, h1, X64Arch.stepN_oracle_of_machine a H g h2, h3, HL,
-    memInv_quiet (st' := st) ⟨h4, rfl, rfl, rfl⟩ hI⟩
+/-- The meter and the registers at a trap stub are those before the slot. -/
+theorem boundary_of_stub {base : ZellicX86.Addr} {img : ByteArray} {off refund : Nat} {vm' : VmState}
+    (h : FaultStubEntry a.profile.feat base img off refund vm' s) (hr : vm'.regs = st.vm.regs)
+    (hcu : vm'.cu = st.vm.cu - 1) : X64Boundary s st (refund + 1) :=
+  ⟨x64SimRel_of_regs h.regs hr.symm, by
+    rw [h.meter, hcu]; exact (Trjitt.Backend.Arm64OpSim.cu_refund_step st.vm.cu refund).symm⟩
 
-theorem halt_of_mem {img : ByteArray} {vm' : VmState} {addr : UInt64} {refund stub : Nat}
-    (h : MemTrap a H cfg L top img ir st ms g vm' addr refund stub) : RunHalt a H cfg L top img ir st ms g := by
+theorem halt_of_trap {code : ExitCode} {vm' : VmState} {refund : Nat} {id : UInt32}
+    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1)
+    (T : TrapOf E id st.vm.pc.toUInt32 refund code) (hrf : refund < 2 ^ 31) (hec : code ≠ .syscallAbort)
+    (h : TrapStep a env.code.base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms code vm' refund
+      (x64RemapOff cb offs offs[id.toNat]!.toNat))
+    (hpc : st.vm.pc < ir.numSlots) (hvm : vm'.regs = st.vm.regs ∧ vm'.pc = st.vm.pc ∧ vm'.cu = st.vm.cu - 1) :
+    RunHalt a H cfg L top E cb offs tid ir st ms g := by
+  obtain ⟨mt, k, h1, h2, h3, h4⟩ := h
+  exact ⟨code, vm', refund, id, mt, k + 1, h1, X64Arch.stepN_oracle_of_machine a H g h2, ⟨T, hrf, hec⟩, hpc, hvm,
+    boundary_of_stub h3 hvm.1 hvm.2.2, h3.host, HL, memInv_quiet (st' := st) ⟨h4, rfl, rfl, rfl⟩ hI⟩
+
+theorem halt_of_mem {vm' : VmState} {addr : UInt64} {refund : Nat} {id : UInt32}
+    (T : TrapOf E id st.vm.pc.toUInt32 refund .accessViolation) (hrf : refund < 2 ^ 31)
+    (h : MemTrap a H cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g vm' addr refund
+      (x64RemapOff cb offs offs[id.toNat]!.toNat))
+    (hpc : st.vm.pc < ir.numSlots) (hvm : vm'.regs = st.vm.regs ∧ vm'.pc = st.vm.pc ∧ vm'.cu = st.vm.cu - 1) : RunHalt a H cfg L top E cb offs tid ir st ms g := by
   obtain ⟨mt, k, h1, h2, h3, h4, _⟩ := h
-  exact ⟨_, vm', refund, stub, mt, k, h1, h2, h3, h4⟩
+  exact ⟨_, vm', refund, id, mt, k, h1, h2, ⟨T, hrf, by decide⟩, hpc, hvm, boundary_of_stub h3 hvm.1 hvm.2.2, h3.host, h4⟩
+
+/-- The two stubs of a division, allocated first thing. -/
+theorem traps_of_div {pc : UInt32} {refund : Nat} {is32 isImm : Bool} {op : AluOp} {d src : Sbpf.Reg} {imm : Int32}
+    (ht : trapsOnDiv op = true)
+    (hE : TasksLe (emitAluAt ⟨tk, b⟩ ir.version pc refund w0 w1 is32 isImm op d src imm) E) :
+    TrapOf E (stubZero tk) pc refund .divByZeroOrOverflow ∧ TrapOf E (stubOvf tk) pc refund .divByZeroOrOverflow := by
+  let z := (EmitState.mk tk b).allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivZero
+  let o := z.1.allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivOverflow
+  have ho : TasksLe o.1 E := by
+    refine TasksLe.trans ?_ hE
+    cases op <;> first | exact absurd ht (by decide) | exact .of_eq rfl rfl rfl rfl
+  exact ⟨⟨_, _, _, rfl, (tasksLe_alloc z.1 _ _ _ _ _).trans ho⟩, ⟨z.1, _, _, rfl, ho⟩⟩
 
 /-- The ids a slot allocates for its trap stubs: two for a division, one for a general access. -/
 def slotIds : IrOpView → Nat
@@ -188,7 +247,9 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : Oper
     (hop : RunOp fast F (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false)
     (hver : ir.version = ver) (hbias : tk.targets.frameBias = L.bias) (hb : L.bias ≤ 3968)
     (hB : B ≤ tk.targetOffs.size)
-    (hid : tk.targetOffs.size + slotIds (ir.getSlot st.vm.pc) + tk.targets.skip ≤ N) (hn : n = restCu bmax cuB) (hn31 : n < 2 ^ 31)
+    (hid : tk.targetOffs.size + slotIds (ir.getSlot st.vm.pc) + tk.targets.skip ≤ N) 
+    (hE : TasksLe (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 false none) E)
+    (hn : n = restCu bmax cuB) (hn31 : n < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hI : RunInv ver ir.cfg a.profile.feat env L top fast F st ms.1) (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b)
@@ -199,7 +260,7 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : Oper
         (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
         (x64RemapOff cb offs
           (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 false none).cb.bytes.size) ∨
-      RunHalt a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g := by
+      RunHalt a H ir.cfg L top E cb offs tid ir st ms g := by
   subst hver
   obtain ⟨HL, hM⟩ := hI.mem
   have wf := P.wf
@@ -215,7 +276,7 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : Oper
       Targets env cb offs tid tl (tk.targetOffs.size + tk.targets.skip).toUInt32 := fun h1 h =>
     have i0 := fresh (tk.targetOffs.size + tk.targets.skip) (by omega) (by omega)
     ⟨h.1, h.2.1, i0.1, i0.2.1, P.len, P.size, h.2.2, i0.2.2⟩
-  generalize hopv : ir.getSlot st.vm.pc = op at hop ext hm hid T ⊢
+  generalize hopv : ir.getSlot st.vm.pc = op at hop ext hm hid T hE ⊢
   have hm' : movesR10 (ir.getSlot st.vm.pc) = false := by rw [hopv]; exact hm
   cases hop with
   | alu h hs =>
@@ -232,28 +293,41 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : Oper
       have e : stubOvf tk = (tk.targetOffs.size + 1 + tk.targets.skip).toUInt32 := by
         unfold stubOvf; rw [Array.size_push]
       exact ⟨i0.1, i0.2.1, i0.2.2, by rw [e]; exact i1.1, by rw [e]; exact i1.2.1, by rw [e]; exact i1.2.2, P.buf⟩
+    have tr : TrapOf E (stubZero tk) st.vm.pc.toUInt32 n .divByZeroOrOverflow ∧
+        TrapOf E (stubOvf tk) st.vm.pc.toUInt32 n .divByZeroOrOverflow := by
+      rw [hn]
+      cases h <;> rename_i sg q _ _ <;> exact traps_of_div (by cases sg <;> cases q <;> rfl) hE
     rcases div_emitX64Op a env.code.base (sys := sys) h hcu hpc hcold hopv (fun src he => srcOk_of hM (hs src he)) hrel hw wf
       ext S hat with h | h | h
     · exact .inl (keeps_of hwf hcold hm' hI (fun st' t e => ⟨HL, memInv_quiet e.quiet hM⟩) (.of_slotStep h))
-    · exact .inr (halt_of_trap hM h)
-    · exact .inr (halt_of_trap hM h)
+    · exact .inr (halt_of_trap hM tr.1 hn31 (by decide) h hpc ⟨rfl, rfl, rfl⟩)
+    · exact .inr (halt_of_trap hM tr.2 hn31 (by decide) h hpc ⟨rfl, rfl, rfl⟩)
   | ldx w d src off hs =>
+    have tr : TrapOf E (tk.targetOffs.size + tk.targets.skip).toUInt32 st.vm.pc.toUInt32 (restCu bmax cuB)
+        .accessViolation := ⟨⟨tk, b⟩, w.bytes.toUInt8, faultKindLoadAv, rfl, by
+          refine TasksLe.trans ?_ hE; exact .of_eq rfl rfl rfl rfl⟩
     rw [emitX64Op_ldx] at ext ⊢
     rcases sim_ldx (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hs hcu hpc hcold hM hrel hw wf ext (T rfl P.loadId) hat P.loads with h | h
     · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => e.1.1) h)
-    · exact .inr (halt_of_mem h)
+    · exact .inr (halt_of_mem (hn ▸ tr) hn31 h hpc ⟨rfl, rfl, rfl⟩)
   | stx w dst src off hd hs =>
     subst hn
+    have tr : TrapOf E (tk.targetOffs.size + tk.targets.skip).toUInt32 st.vm.pc.toUInt32 0
+        .accessViolation := ⟨⟨tk, b⟩, w.bytes.toUInt8, faultKindStoreAv, rfl, by
+          refine TasksLe.trans ?_ hE; exact .of_eq rfl rfl rfl rfl⟩
     rw [emitX64Op_stx] at ext ⊢
     rcases sim_stx (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hd hs hn31 hcu hpc hcold hM hrel hw wf ext (T rfl P.storeId) hat P.stores with h | h
     · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => e.1.1) h)
-    · exact .inr (halt_of_mem h)
+    · exact .inr (halt_of_mem tr (by decide) h hpc ⟨rfl, rfl, rfl⟩)
   | stImm w dst off imm hd =>
     subst hn
+    have tr : TrapOf E (tk.targetOffs.size + tk.targets.skip).toUInt32 st.vm.pc.toUInt32 0
+        .accessViolation := ⟨⟨tk, b⟩, w.bytes.toUInt8, faultKindStoreAv, rfl, by
+          refine TasksLe.trans ?_ hE; exact .of_eq rfl rfl rfl rfl⟩
     rw [emitX64Op_stImm] at ext ⊢
     rcases sim_stImm (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hd hn31 hcu hpc hcold hM hrel hw wf ext (T rfl P.storeId) hat P.stores with h | h
     · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => e.1.1) h)
-    · exact .inr (halt_of_mem h)
+    · exact .inr (halt_of_mem tr (by decide) h hpc ⟨rfl, rfl, rfl⟩)
   | frameLoad w d off hf hfit =>
     have e : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fastFrameLoad w d.val.toUInt8 off) bmax cuB w0 w1 false none).cb =
         emitX64FastFrameLoad b w d.val.toUInt8 (x64FrameDisp L.bias off) := by rw [← hbias]; rfl
@@ -277,18 +351,20 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : Oper
 
 /-- `len` slots from `pc` to `pcEnd`, each a `RunOp`, each emitted by `emitX64Op` where the previous
     one ended. `cuB` counts the units of the block debit `bmax` consumed before the slot. The helper
-    ids `T` are the same along the run, and the slots allocate their ids in `[B, N)`. -/
+    ids `T` are the same along the run, the slots allocate their ids in `[B, N)`,
+    and `E` is a later state of the emission. -/
 inductive Straight (fast : Bool) (F : Nat) (ir : PackedIrProg) (plan : MachPlan) (cb : CodeBuf) (offs : Array UInt32)
-    (T : FixedTargets) (B N : Nat) (bmax : Nat) (w0 w1 : Bool) : Nat → Nat → Nat → Nat → Nat → Nat → Prop
-  | nil (pc cuB off : Nat) : Straight fast F ir plan cb offs T B N bmax w0 w1 pc cuB off pc off 0
+    (T : FixedTargets) (B N : Nat) (E : EmitState) (bmax : Nat) (w0 w1 : Bool) : Nat → Nat → Nat → Nat → Nat → Nat → Prop
+  | nil (pc cuB off : Nat) : Straight fast F ir plan cb offs T B N E bmax w0 w1 pc cuB off pc off 0
   | cons {b : CodeBuf} {tk : EmitTasks} {pc cuB pcEnd offEnd len : Nat} :
       RunOp fast F (ir.getSlot pc) → pc < ir.numSlots → CodeBufFixupsWf b →
       tk.targets = T → B ≤ tk.targetOffs.size →
       tk.targetOffs.size + slotIds (ir.getSlot pc) + tk.targets.skip ≤ N →
+      TasksLe (emitX64Op ir plan ⟨tk, b⟩ pc (ir.getSlot pc) bmax cuB w0 w1 false none) E →
       X64Ext (emitX64Op ir plan ⟨tk, b⟩ pc (ir.getSlot pc) bmax cuB w0 w1 false none).cb cb →
-      Straight fast F ir plan cb offs T B N bmax w0 w1 (pc + (ir.getSlot pc).slotSpan) (cuB + 1)
+      Straight fast F ir plan cb offs T B N E bmax w0 w1 (pc + (ir.getSlot pc).slotSpan) (cuB + 1)
         (emitX64Op ir plan ⟨tk, b⟩ pc (ir.getSlot pc) bmax cuB w0 w1 false none).cb.bytes.size pcEnd offEnd len →
-      Straight fast F ir plan cb offs T B N bmax w0 w1 pc cuB b.bytes.size pcEnd offEnd (len + 1)
+      Straight fast F ir plan cb offs T B N E bmax w0 w1 pc cuB b.bytes.size pcEnd offEnd (len + 1)
 
 /-- **A straight run.** From a funded boundary with `n` units of the block debit to spare behind the run,
     either the guest takes all `len` slots and the host stands behind them, or after fewer slots the
@@ -296,7 +372,7 @@ inductive Straight (fast : Bool) (F : Nat) (ir : PackedIrProg) (plan : MachPlan)
 theorem run_slots {T : FixedTargets} (P : ImageOk a H ir.cfg cb offs tid T B N) (hwf : OperandWf ir)
     (hg : ir.cfg.enableStackFrameGaps = false) (hver : ir.version = ver) (hbias : T.frameBias = L.bias)
     (hb : L.bias ≤ 3968) (hbmax : bmax < 2 ^ 31) {pc off pcEnd offEnd len : Nat}
-    (lay : Straight fast F ir plan cb offs T B N bmax w0 w1 pc cuB off pcEnd offEnd len) :
+    (lay : Straight fast F ir plan cb offs T B N E bmax w0 w1 pc cuB off pcEnd offEnd len) :
     ∀ (n : Nat) (st : PackedIrState) (ms : X64Arch.MachineState), cuB + len + n = bmax →
       st.vm.pc = pc → st.coldMidBlock = false → ((n + len : Nat) : Int) ≤ st.vm.cu.toInt →
       X64Boundary ms.1 st (n + len) →
@@ -308,16 +384,16 @@ theorem run_slots {T : FixedTargets} (P : ImageOk a H ir.cfg cb offs tid T B N) 
             X64Boundary mt.1 st' n ∧
             X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs offEnd) mt.1 ∧
             RunInv ver ir.cfg a.profile.feat env L top fast F st' mt.1) ∨
-          (j < len ∧ RunHalt a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st' mt g)) := by
+          (j < len ∧ RunHalt a H ir.cfg L top E cb offs tid ir st' mt g)) := by
   induction lay with
   | nil pc cuB off =>
     intro n st ms _ hpc hcold _ hrel hat hI
     exact ⟨0, st, ms, 0, .refl st, .zero _, .inl ⟨rfl, hpc, hcold, by simp, hrel, hat, hI⟩⟩
-  | @cons b tk pc cuB pcEnd offEnd len hop hlt hw hT hB hid ext _ ih =>
+  | @cons b tk pc cuB pcEnd offEnd len hop hlt hw hT hB hid hE ext _ ih =>
     intro n st ms hsum hpc hcold hfund hrel hat hI
     subst hpc hT
     have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded (m := n + len) hfund
-    rcases run_slot (g := g) P hwf hop hg hver hbias hb hB hid (n := n + len) (by unfold restCu; omega) (by omega) hcu hlt hcold hI hrel hw
+    rcases run_slot (g := g) P hwf hop hg hver hbias hb hB hid hE (n := n + len) (by unfold restCu; omega) (by omega) hcu hlt hcold hI hrel hw
       ext hat with h | h
     · obtain ⟨st1, m1, k1, hstep, hpc1, hcu1, _, hcold1, hrun1, hrel1, hat1, hI1⟩ := h
       have hcuInt : st1.vm.cu.toInt = st.vm.cu.toInt - 1 := by
@@ -332,6 +408,10 @@ theorem run_slots {T : FixedTargets} (P : ImageOk a H ir.cfg cb offs tid T B N) 
 end Slot
 
 #trjitt_verify_axioms run_slots
+#trjitt_verify_axioms RunHalt.mono
+#trjitt_verify_axioms halt_of_trap
+#trjitt_verify_axioms halt_of_mem
+#trjitt_verify_axioms traps_of_div
 #trjitt_verify_axioms memInv_quiet
 #trjitt_verify_axioms run_slot
 

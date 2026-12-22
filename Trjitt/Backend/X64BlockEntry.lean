@@ -71,7 +71,8 @@ theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
       ((∃ pc', ((∃ q, BranchTo q pc' (ir.getSlot q)) ∨ pc' = (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat) ∧
           Cursor ver ir.cfg a.profile.feat env L top fast F (compileX64 ir (buildMachPlan ir cfgS)).code
             (finalAt ir (buildMachPlan ir cfgS) (jumpId ir pc')) 0 pc' st' mt.1) ∨
-        RunHalt a H ir.cfg L top (compileX64 ir (buildMachPlan ir cfgS)).code ir st' mt g) := by
+        RunHalt a H ir.cfg L top (sExit ir (drvInp (buildMachPlan ir cfgS))) (compileX64CodeBuf ir (buildMachPlan ir cfgS)).1
+          (compileX64CodeBuf ir (buildMachPlan ir cfgS)).2 (mkFixedTargets ir.numSlots).pcTable ir st' mt g) := by
   have hf := fixedIds_lt h
   have hn : ir.numSlots < 2 ^ 32 := by unfold fixedIds at hf; omega
   have hsw := planned_starts ir cfgS hir hn

@@ -298,7 +298,7 @@ theorem slotIds_le {fast : Bool} {F : Nat} {op : IrOpView} (h : RunOp fast F op)
 theorem Slots.straight {fast : Bool} {F : Nat} (P : Placed cb offs tid T B N S0 S1)
     (h : Slots ir plan bmax w0 w1 (fun _ op => RunOp fast F op) s pc cu e pcE cuE len) :
     Walk B S0 s → Walk B e S1 →
-      Straight fast F ir plan cb offs T B N bmax w0 w1 pc cu s.cb.bytes.size pcE e.cb.bytes.size len := by
+      Straight fast F ir plan cb offs T B N S1 bmax w0 w1 pc cu s.cb.bytes.size pcE e.cb.bytes.size len := by
   induction h with
   | nil => exact fun _ _ => .nil _ _ _
   | @cons s e pc cu pcE cuE len hq hlt hr ih =>
@@ -309,7 +309,7 @@ theorem Slots.straight {fast : Bool} {F : Nat} (P : Placed cb offs tid T B N S0 
     have hc := RunOp.cost hq
     have i := ih (h0.trans hw1) h1
     rw [hc] at i
-    refine .cons (b := s.cb) (tk := s.toEmitTasks) hq hlt G.wf (h0.targets.trans P.targets) G.base ?_
+    refine .cons (b := s.cb) (tk := s.toEmitTasks) hq hlt G.wf (h0.targets.trans P.targets) G.base ?_ hw2.tasks
       (P.ext_at (h0.trans hw1) hw2) i
     have h2 : s.targetOffs.size + slotIds (ir.getSlot pc) ≤ (slotOut ir plan bmax w0 w1 pc cu s).targetOffs.size :=
       slotIds_le (ir := ir) (plan := plan) (bmax := bmax) (w0 := w0) (w1 := w1) hq s pc cu
@@ -388,7 +388,7 @@ theorem cursor_of_span {img : ByteArray} {c n' next off' : Nat} (hn : n' + c ≤
 
 /-- The three ways out of a slot: on to the next one (never behind a `ja`), off to a branch target, or a halt at a stub. -/
 def SlotEnd (H : HostCallContract ver a.profile env sys) (L : X64Site) (top : Nat) (fast : Bool) (F : Nat)
-    (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (T : FixedTargets) (ir : PackedIrProg)
+    (E : EmitState) (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (T : FixedTargets) (ir : PackedIrProg)
     (offN nN pcN pc : Nat) (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) : Prop :=
   (∃ (c : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧
     StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧ Falls (ir.getSlot pc) ∧
@@ -397,7 +397,7 @@ def SlotEnd (H : HostCallContract ver a.profile env sys) (L : X64Site) (top : Na
     StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧ BranchTo pc tgt (ir.getSlot pc) ∧
     Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[(resolveJumpTarget T tgt).toNat]!.toNat) 0 tgt st' mt.1) ∨
-  RunHalt a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
+  RunHalt a H ir.cfg L top E cb offs tid ir st ms g
 
 /-- The ALU half of a fused branch is a prefix of the slot. -/
 theorem fused_half_grew (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) (op : AluOp) (cond : JmpCond)
@@ -420,6 +420,35 @@ theorem fused_ids (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) {op : AluOp} 
     | (show offs.size + 2 ≤ ((offs.push 0).push 0).size
        rw [Array.size_push, Array.size_push]; omega)
 
+/-- A fused branch halts only at a dividing half, whose two stubs its emission allocated. -/
+theorem fused_traps {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10} {src : Sbpf.Reg} {brOff : Int16}
+    {aluImm cmpImm : Int32} {tk : EmitTasks} {b : CodeBuf} {E : EmitState} (hok : fusedOpOk w32 isImm op = true)
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hop : ir.getSlot st.vm.pc = .fusedCmpBranch w32 isImm op cond d.val.toUInt8 src brOff aluImm cmpImm)
+    (hfund : (2 : Int) ≤ st.vm.cu.toInt) (hn : n = bmax - min bmax (cu + 1))
+    (hE : TasksLe (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src brOff
+      aluImm cmpImm) bmax cu w0 w1 false none) E)
+    (h : FusedTraps a env.code.base cb offs tid tk ir sys st ms n) :
+    TrapOf E (stubZero tk) st.vm.pc.toUInt32 n .divByZeroOrOverflow ∧
+      TrapOf E (stubOvf tk) st.vm.pc.toUInt32 n .divByZeroOrOverflow := by
+  have ht : trapsOnDiv op = true := by
+    have hhalt : ∃ vm', stepPackedIr ir sys st = .halt .divByZeroOrOverflow vm' := by
+      rcases h with ⟨_, _, h, _⟩ | ⟨_, _, h, _⟩ <;> exact ⟨_, h⟩
+    obtain ⟨vm', hhalt⟩ := hhalt
+    have hno : ¬ NoTrap op := fun hn' => by
+      obtain ⟨v, hv⟩ := noTrap_val (ver := ir.version) (vm := st.vm) hok hn' d.val.toUInt8 src aluImm
+      obtain ⟨short, h2⟩ := guest_fused_cont (sys := sys) hcu hpc hcold hop hv hfund
+      rw [h2] at hhalt
+      cases hhalt
+    cases op <;> first | rfl | exact absurd trivial hno
+  subst hn
+  refine traps_of_div (tk := tk) (b := b) (ir := ir) (w0 := w0) (w1 := w1) (is32 := w32) (isImm := isImm) (op := op)
+    (d := d.val.toUInt8) (src := src) (imm := aluImm) ht (TasksLe.trans ?_ hE)
+  have hd : fusedWritesDst op = true := by cases op <;> first | rfl | exact absurd ht (by decide)
+  unfold emitX64Op
+  simp only [hd, ↓reduceIte]
+  exact .of_eq rfl rfl rfl rfl
+
 /-- **One slot of a block**, wherever it stands in the emission. -/
 theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
     (I : ImageOk a H ir.cfg cb offs tid T B N) (P : Placed cb offs tid T B N S0 S1)
@@ -428,7 +457,7 @@ theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
     (hcost : cu + opCuMax (ir.getSlot pc) ≤ bmax)
     (C : Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs s.cb.bytes.size) (bmax - cu) pc st ms.1) :
-    SlotEnd H L top fast F cb offs tid T ir
+    SlotEnd H L top fast F S1 cb offs tid T ir
       (x64RemapOff cb offs (slotOut ir plan bmax w0 w1 pc cu s).cb.bytes.size)
       (bmax - (cu + opCuMax (ir.getSlot pc))) (pc + (ir.getSlot pc).slotSpan) pc st ms g := by
   have hws : Walk B s (slotOut ir plan bmax w0 w1 pc cu s) := inferInstance
@@ -463,7 +492,7 @@ theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
     have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded hfund
     have R := run_slot (H := H) (g := g) (plan := plan) (cuB := cu) (bmax := bmax) (w0 := w0) (w1 := w1)
       (n := bmax - (cu + 1)) (fast := fast) (F := F) (tk := tk) (b := b) I X.wf (by rw [hopv]; exact hr) X.gaps X.ver
-      X.bias X.le hBs (by rw [hopv, hsk']; exact Nat.le_trans hids hsz) (by unfold X64OpSimRaw.restCu; omega) (by omega) hcu hlt C.cold C.inv hrel G.wf
+      X.bias X.le hBs (by rw [hopv, hsk']; exact Nat.le_trans hids hsz) h1.tasks (by unfold X64OpSimRaw.restCu; omega) (by omega) hcu hlt C.cold C.inv hrel G.wf
       (by rw [hopv]; exact ext) C.at_
     rw [hopv] at R
     rcases R with ⟨st', mt, k, r1, r2, r3, _, r5, r6, r7, r8, r9⟩ | h
@@ -557,9 +586,11 @@ theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
         have e : bmax - (cu + 2) = bmax - min bmax (cu + 2) := by omega
         obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [Bool.false_eq_true, ↓reduceIte]; omega) C h
         exact .inl ⟨2, st', mt, k, r.1, r.2.1, by rw [hopv]; trivial, by rw [e]; exact r.2.2⟩
-    · rcases h with h | h
-      · exact .inr (.inr (halt_of_trap hM h))
-      · exact .inr (.inr (halt_of_trap hM h))
+    · have hr := fused_traps (bmax := bmax) (cu := cu) (E := S1) (n := bmax - min bmax (cu + 2) + 1) hok hcu hlt C.cold hopv (by omega)
+        (by omega) (by have e := h1.tasks; rwa [hopv] at e) h
+      rcases h with h | h
+      · exact .inr (.inr (halt_of_trap hM hr.1 (by omega) (by decide) h hlt ⟨rfl, rfl, rfl⟩))
+      · exact .inr (.inr (halt_of_trap hM hr.2 (by omega) (by decide) h hlt ⟨rfl, rfl, rfl⟩))
 
 /-! ## A run of slots -/
 
@@ -582,7 +613,7 @@ theorem run_block {xmm : X64Xmm.Plan} {ePc : Nat} (X : BlockCtx ver ir L T bmax)
           (∃ q tgt, BranchTo q tgt (ir.getSlot q) ∧
             Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
               (x64RemapOff cb offs offs[(resolveJumpTarget T tgt).toNat]!.toNat) 0 tgt st' mt.1) ∨
-          RunHalt a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st' mt g) := by
+          RunHalt a H ir.cfg L top S1 cb offs tid ir st' mt g) := by
   induction h with
   | nil s pc cu =>
     refine fun _ _ st ms C => ⟨0, st, ms, 0, .refl _, .zero _, .inl ⟨C, fun l fuel hl hf => ?_⟩⟩

@@ -111,8 +111,8 @@ theorem memInv_of_fastFrame (hI : MemInv ver cfg feat env HL L top st s)
     intro a h1 h2
     unfold FastW StackBelow
     omega
-  refine hI.rebuild hrsp hrbp hac hdf hss (envOk_of_frame henv hpk hf) rfl rfl (fun a h1 h2 => ?_)
-    (fun _ => ⟨rfl, rfl⟩) hI.flat (hI.serv.frame hpk hf.check (fun _ => rfl) rfl) hm ?_ ?_
+  refine hI.rebuild hrsp hrbp hac hdf hss (envOk_of_frame henv hpk hf) rfl rfl (fun a h1 h2 _ => ?_)
+    (spanPerm_frame hpk hf.check hI.codeR) (fun _ => ⟨rfl, rfl⟩) hI.flat (hI.serv.frame hpk hf.check (fun _ => rfl) rfl) hm ?_ ?_
   · rw [hhi, span_add_toNat hcs (by omega)] at h1
     exact hf.read a (hout a h1 (by omega))
   · exact tables_of_fastFrame henv hle htop hI.mapped hpk hf hI.tables

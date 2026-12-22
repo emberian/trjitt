@@ -101,6 +101,8 @@ import Trjitt.Backend.Simd8Select
 import Trjitt.Backend.Simd8SelectSound
 import Trjitt.Backend.Simd8MemCtrlProofs
 import Trjitt.Backend.X64Simd8Emit
+import Trjitt.Avx512CodecSound
+import Trjitt.Avx512EmitSound
 import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Backend.X64ProofBase
 import Trjitt.Backend.X64ConstDivProofs
@@ -482,6 +484,7 @@ import Trjitt.Decompile.PoolFission
 import Trjitt.Decompile.PoolFissionSlice
 import Trjitt.Decompile.PoolFissionGpu
 import Trjitt.Decompile.PoolFissionWitness
+import Trjitt.PoolFissionClmm
 import Trjitt.Gpu.SimtMasked
 import Trjitt.Gpu.BlockMegakernel
 import Trjitt.Gpu.Rdna2.Cert

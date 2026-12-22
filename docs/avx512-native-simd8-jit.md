@@ -128,8 +128,21 @@ written from the Intel SDM:
 | `bodyStep_sound`, `debit_lane`, `terminator_sound` | a body instruction, the block debit and a branch are, in each lane, the scalar steps of that lane's machine |
 | `native_block_sound`, `native_run_sound` | any sequence of native blocks, unified or split, takes each running lane along its own `Sbpf.runFuel` trace |
 
+`Trjitt/Avx512CodecSound.lean` has a decoder for the `EVEX` and `VEX` opmask bytes, written from the
+SDM's instruction format: 70 `EVEX` and 23 opmask instructions and `vzeroupper`, with every register,
+mask, zeroing, broadcast, addressing form and `disp8*N` scale the encoder has.
+
+| Theorem | Statement |
+| --- | --- |
+| `decode_encode`, `decode_encode_append` | an encodable instruction's bytes decode to it and its length, whatever bytes follow |
+| `encode_injective`, `encode_prefix_free` | no two instructions share their bytes, and none begins with another |
+| `decodeStream_encodeStream` | a sequence of instructions is recovered from its bytes |
+| `emitLOps_decodes`, `emitMOps_decodes` (`Avx512EmitSound.lean`) | the bytes the emitter appends for a list of lane or arena operations decode to one instruction per operation, and it is that operation; byte swaps are not covered |
+| `emitLOps_run` | the decoded instructions take each active lane where the selected list does |
+
 Not proved: that the processor behaves as the per-lane model says; that the bytes are those
-instructions (the `llvm-mc` comparison covers that); that the emitted block code performs the
+instructions where the table below does not say so (the `llvm-mc` comparison covers the encoder
+as a whole); that the emitted block code performs the
 steps the `NativeBlock` relation lists, which was written by reading the emitter; and the
 runtime: tile fills, lanes finished instruction by instruction, calls and returns, and everything
 else it executes. Those parts rest on the tests below.
@@ -164,6 +177,7 @@ block, syscalls that write cached memory, a copy-on-write external region, and r
 | File | Contents |
 | --- | --- |
 | `Trjitt/Emit/X64Avx512Encoder.lean` | `EVEX` / opmask encoder and its theorems |
+| `Trjitt/Avx512CodecSound.lean`, `Trjitt/Avx512EmitSound.lean` | decoder, round trip, emitted operations |
 | `Trjitt/Backend/Simd8Select.lean`, `Simd8SelectSound.lean` | instruction selection, per-lane model, soundness |
 | `Trjitt/Backend/Simd8MemCtrlProofs.lean` | arena accesses, metering, split and rejoin, whole runs |
 | `Trjitt/Backend/X64Simd8Emit.lean` | the compiler: blocks, memory, dispatcher, image format |

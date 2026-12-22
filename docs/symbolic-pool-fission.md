@@ -194,6 +194,21 @@ Not recorded: a transaction that creates, resizes or closes an account, and what
 
 A recorded path is the execution of one family member with the shared bytes, the addresses and the varying words of own accounts left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, a comparison of addresses, what a syscall or the engine did with it) is either followed as an expression, recorded as a derivation to be repeated, or pinned by a guard, or there is no path. What is concrete is equal in every member, because the grouping compares it. So for any member and any shared bytes on which guards and derivations hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the path's expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that changes one stops the use of the folds that relied on it. Two steps are probabilistic: hashes are taken to be free of collisions, as everywhere on chain, and a batch of curve-point claims passes with a wrong one with probability 2^-64. In Lean, `Trjitt/Decompile/PoolFission.lean` proves the batch theorem (`split_fission_batch_sound`: pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right) and `Trjitt/Decompile/PoolFissionSlice.lean` proves, for the extractor defined there over `Sbpf.runFuel`, that a digest whose guards hold reproduces the run (`concolic_fission_extract_sound`). That this C slicer is that extractor is not mechanized, and neither are the code generator and what the slicer adds (CPI, choices for short branches, summarized calls, table lookups, the lamport sums, families, address queries and the windows of kept paths): those rest on the argument above and on the tests.
 
+## Concentrated liquidity
+
+Between two initialized ticks a Whirlpool or a Raydium CLMM pool has one liquidity, and an exact-input swap reads and writes a few words of it. `sim/pool_fission_clmm.h` reduces a run of such swaps: it moves the Q64.64 price once per swap, books the fee, the fee growth and the vaults, and returns at the first swap that reaches a tick, which the caller executes in full before calling again. A swap that fails its minimum or whose price limit the price has passed leaves the pool as it is; one that stops at its limit before the tick is a partial fill.
+
+[`Trjitt/PoolFissionClmm.lean`](../Trjitt/PoolFissionClmm.lean) proves the reducer equal to the walk that divides at every step for the amount that reaches the next tick: `boundaryA` and `boundaryB` show that the moved price decides the same thing. `clmm_split_batch_sound` puts it into the three phases on a bank, `step_conserves` and `runSwaps_conserves` say that no tokens appear or vanish, over any mix of fills, failures and crossings, and `tick_guard_needed` and `rounding_drift` show what happens without the comparison with the tick and when amounts are added up first.
+
+`tests/pool_fission_clmm.c` compares the C code with a walk that has its own 512-bit arithmetic: 10,000 runs of 24 swaps, 53% filled, 6% through a tick, prices from 2^40 to 2^90, no difference; each of ten builds with one thing broken is noticed. `tests/ClmmVectors.lean` recomputes runs with the definitions the theorems are about. A swap takes about 30 ns on one core of an i9-12900 (`--bench`; the machine was busy).
+
+The engine above does not call it. Its arithmetic comes from the program that ran, this one's from the venue's source, so it is for callers who know that a program computes this. Exact-output swaps, the fee growth a tick records when crossed, reward growth and mint transfer fees are not in it.
+
+```
+cc -std=gnu17 -O3 tests/pool_fission_clmm.c -lm -o pool_fission_clmm && ./pool_fission_clmm
+./pool_fission_clmm --emit runs.txt 1000 24 5 && lake env lean --run tests/ClmmVectors.lean runs.txt
+```
+
 ## Running it
 
 ```

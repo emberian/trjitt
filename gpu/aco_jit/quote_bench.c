@@ -604,7 +604,10 @@ static void suite_fixture(const char *name, const char *file, const char *ref, u
     w64(rq[i].patch, r64(tx + 192 + at) + (uint64_t)((int64_t)i * step));
   }
   double t0 = bench(name, "interp", rq, g_max, check_fx, &c);
-  compile(name, rq, 32);
+  /* The sample spans the batch: a path only the larger amounts take belongs in the same stages */
+  trjitt_gpu_quote_req_t sample[32];
+  for (uint32_t i = 0; i < 32; i++) sample[i] = rq[(uint64_t)i * (g_max - 1u) / 31u];
+  compile(name, sample, 32);
   double t1 = bench(name, "compiled", rq, g_max, check_fx, &c);
 
   if (g_cu_sweep) {
@@ -744,6 +747,244 @@ static void router_refusals(void) {
     printf("[LIMIT] cpi_router | %-45s -> status %u\n", k[i].name, rc.status);
     trjitt_gpu_quote_close(g_q);
   }
+}
+
+/* ------------------------------------------------------------------ i: transfers the CPI service does itself */
+
+/* The router's two transfers (SPL Token, then Token-2022 with a fee) with one thing changed. Each case
+   runs with the short cut and without it, several batches each since the first ones only learn; every
+   receipt and every account byte has to be the same. */
+enum { M_NONE, M_OWNER, M_SRC_MINT, M_DST_MINT, M_AUTHORITY, M_NO_SIGNER, M_DECIMALS, M_SRC_FROZEN, M_DST_FROZEN, M_DELEGATE,
+       M_DST_EMPTY, M_NATIVE, M_READONLY, M_MULTISIG, M_ELF, M_ID, M_MINT_DELEGATE, M_MINT_HOOK, M_DST_MEMO, M_NO_WITHHELD };
+static uint32_t transfer_case(int m, int half, int off, trjitt_gpu_quote_req_t *rq, const uint64_t (*amt)[2], uint32_t n,
+                              trjitt_gpu_receipt_t *rc, uint8_t *bytes, uint32_t *n_bytes) {
+  trjitt_gpu_quote_options_t o = {.shader_dir = g_inc, .pipeline_cache = g_cache, .max_lanes = n, .call_levels = 2, .stack_bytes = 32768,
+                                  .heap_bytes = 32768, .cow_lines = 1, .no_inline_transfers = (uint32_t)off};
+  if (trjitt_gpu_quote_open(&o, &g_q)) DIE("open: %s", trjitt_gpu_quote_error(NULL));
+  uint8_t id[3][32], d[6][400] = {{0}}, ix[18] = {0};
+  unb58(TOKEN, id[0]); unb58(T22, id[1]); memset(id[2], 0x52, 32);
+  if (m == M_ID) id[half][31] ^= 1; /* the known build under another address */
+  uint32_t p[3], at = half ? 3u : 0u;
+  const char *so[2] = {"spl_token.so", "spl_token_2022.so"};
+  for (int f = 0; f < 2; f++) {
+    size_t en;
+    uint8_t *elf = slurpf(&en, g_corpus, so[f]), *own = malloc(en + 1);
+    CK(own);
+    memcpy(own, elf, en);
+    own[en] = 0;
+    Q(trjitt_gpu_quote_add_program(g_q, own, en + (m == M_ELF && f == half), id[f], &p[f])); /* one byte more: the same code, not the same file */
+    free(elf); free(own);
+  }
+  size_t en;
+  uint8_t *elf = slurp(g_router, &en);
+  Q(trjitt_gpu_quote_add_program(g_q, elf, en, id[2], &p[2])); free(elf);
+  trjitt_gpu_account_t a[9];
+  memset(a, 0, sizeof(a));
+  for (int k = 0; k < 9; k++) { memset(a[k].key, 0x60 + k, 32); a[k].lamports = 3000000; }
+  memcpy(a[7].key, id[0], 32); memcpy(a[8].key, id[1], 32);
+  a[7].executable = a[8].executable = 1; a[6].is_signer = m != M_NO_SIGNER;
+  for (int f = 0; f < 2; f++) {
+    fill_mint(d[3 * f + 1], f);
+    fill_token(d[3 * f], a[3 * f + 1].key, a[6].key, 10000000u, f);
+    fill_token(d[3 * f + 2], a[3 * f + 1].key, a[6].key, 2000000u, f);
+    for (int k = 0; k < 3; k++) {
+      trjitt_gpu_account_t *x = &a[3 * f + k];
+      memcpy(x->owner, id[f], 32);
+      x->data = d[3 * f + k];
+      x->data_len = k == 1 ? (f ? 278 : 82) : (f ? 182 : 165);
+      x->is_writable = k != 1;
+    }
+  }
+  uint8_t *src = d[at], *mint = d[at + 1], *dst = d[at + 2];
+  static const uint8_t multisig[355] = {1, 1, 1};
+  w64(ix, 1000); w64(ix + 8, 2500); ix[16] = ix[17] = 6;
+  switch (m) {
+    case M_OWNER:         memset(a[at].owner, 0x33, 32); break;
+    case M_SRC_MINT:      src[3] ^= 1; break;
+    case M_DST_MINT:      dst[31] ^= 0x80; break;
+    case M_AUTHORITY:     src[63] ^= 1; break;
+    case M_DECIMALS:      ix[16 + half] = 7; break;
+    case M_SRC_FROZEN:    src[108] = 2; break;
+    case M_DST_FROZEN:    dst[108] = 2; break;
+    case M_DST_EMPTY:     dst[108] = 0; break;
+    case M_DELEGATE:      src[72] = 1; memset(src + 76, 0x44, 32); w64(src + 121, 50); break;
+    case M_NATIVE:        src[109] = dst[109] = 1; w64(src + 113, 890880); w64(dst + 113, 890880); break;
+    case M_READONLY:      a[at + 2].is_writable = 0; break;
+    case M_MULTISIG:      a[6].data = multisig; a[6].data_len = 355; memcpy(a[6].owner, id[half], 32); break;
+    case M_MINT_DELEGATE: w16(mint + 278, 12); w16(mint + 280, 32); memset(mint + 282, 0x45, 32); a[at + 1].data_len = 314; break;
+    case M_MINT_HOOK:     w16(mint + 278, 14); w16(mint + 280, 64); a[at + 1].data_len = 346; break;
+    case M_DST_MEMO:      w16(dst + 182, 8); w16(dst + 184, 1); dst[186] = 1; a[at + 2].data_len = 187; break;
+    case M_NO_WITHHELD:   a[at + 2].data_len = 170; w16(dst + 170, 0); w16(dst + 172, 0); break;
+    default: break;
+  }
+  trjitt_gpu_template_t t = {.program = p[2], .compute_units = 200000, .accounts = a, .n_accounts = 9, .data = ix, .data_len = 18};
+  uint32_t tm;
+  trjitt_gpu_stats_t st;
+  Q(trjitt_gpu_quote_prepare_template(g_q, &t, &tm));
+  for (uint32_t i = 0; i < n; i++) {
+    rq[i] = (trjitt_gpu_quote_req_t){.tmpl = tm, .patch_len = 16, .patch_offset = trjitt_gpu_quote_data_offset(g_q, tm)};
+    w64(rq[i].patch, amt[i][0]);
+    w64(rq[i].patch + 8, amt[i][1]);
+  }
+  for (int r = 0; r < 4; r++) Q(trjitt_gpu_quote_submit(g_q, rq, n, rc + (size_t)r * n, &st));
+  *n_bytes = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    for (int k = 0; k < 9; k++) {
+      uint32_t o_k = trjitt_gpu_quote_account_offset(g_q, tm, (uint32_t)k), len = 48u + a[k].data_len;
+      Q(trjitt_gpu_quote_read_input(g_q, i, o_k - 48u, len, bytes + *n_bytes));
+      *n_bytes += len;
+    }
+  }
+  /* One group of plain amounts: the CPI service sees it once per short transfer, twice per callee */
+  trjitt_gpu_receipt_t plain[32];
+  Q(trjitt_gpu_quote_submit(g_q, rq, 32, plain, &st));
+  CK(memcmp(plain, rc, sizeof(plain)) == 0);
+  uint32_t cpi = (uint32_t)st.stage_groups[st.n_stages - 1];
+  trjitt_gpu_quote_close(g_q);
+  return cpi;
+}
+
+static void suite_transfers(int half) {
+  static const struct { const char *name; int m, half, runs; } k[] = {
+      /* runs: visits to the CPI service: 2 both transfers are short, 3 the changed one runs its callee; 0: the call fails */
+      {"both as they should be", M_NONE, 0, 2},
+      {"SPL: native accounts, lamports move too", M_NATIVE, 0, 2},
+      {"SPL: source owned by another program", M_OWNER, 0, 0},
+      {"SPL: source of another mint", M_SRC_MINT, 0, 0},
+      {"SPL: destination of another mint", M_DST_MINT, 0, 0},
+      {"SPL: authority does not own the source", M_AUTHORITY, 0, 0},
+      {"SPL: authority did not sign", M_NO_SIGNER, 0, 0},
+      {"SPL: wrong decimals", M_DECIMALS, 0, 0},
+      {"SPL: source frozen", M_SRC_FROZEN, 0, 0},
+      {"SPL: destination frozen", M_DST_FROZEN, 0, 0},
+      {"SPL: destination not initialized", M_DST_EMPTY, 0, 0},
+      {"SPL: source has a delegate", M_DELEGATE, 0, 3},
+      {"SPL: destination read-only", M_READONLY, 0, 0},
+      {"SPL: ELF with another SHA-256", M_ELF, 0, 3},
+      {"SPL: known ELF under another address", M_ID, 0, 3},
+      {"Token-2022: ELF with another SHA-256", M_ELF, 1, 3},
+      {"Token-2022: source owned by another program", M_OWNER, 1, 0},
+      {"Token-2022: source of another mint", M_SRC_MINT, 1, 0},
+      {"Token-2022: destination of another mint", M_DST_MINT, 1, 0},
+      {"Token-2022: authority does not own the source", M_AUTHORITY, 1, 0},
+      {"Token-2022: wrong decimals", M_DECIMALS, 1, 0},
+      {"Token-2022: source frozen", M_SRC_FROZEN, 1, 0},
+      {"Token-2022: source has a delegate", M_DELEGATE, 1, 3},
+      {"Token-2022: mint with a permanent delegate", M_MINT_DELEGATE, 1, 3},
+      {"Token-2022: mint with a transfer hook field", M_MINT_HOOK, 1, 3},
+      {"Token-2022: destination wants a memo", M_DST_MEMO, 1, 0},
+      {"Token-2022: destination without a withheld fee", M_NO_WITHHELD, 1, 0},
+      {"authority is a multisig account", M_MULTISIG, 0, 0},
+  };
+  /* Amounts at every edge of the transfer and of its fee (1 %, at most 5,000), each beside a plain one,
+     and one lane group of plain ones, whose path decides `runs` */
+  static const uint64_t edge[] = {0, 1, 2, 99, 100, 101, 9999, 499900, 499901, 499999, 500000, 500001, 1999999, 9999999, 10000000, 10000001,
+                                  (1ull << 48) - 1, 1ull << 48, 1ull << 63, UINT64_MAX - 2000000, UINT64_MAX - 1999999, UINT64_MAX};
+  enum { E = sizeof(edge) / sizeof(edge[0]), N = 96 };
+  uint64_t amt[N][2];
+  for (uint32_t i = 0; i < N; i++) {
+    amt[i][0] = i >= 32 && i < 32 + E ? edge[i - 32] : 1000 + 977 * i;
+    amt[i][1] = i >= 64 && i < 64 + E ? edge[i - 64] : 2500 + 1013 * i;
+  }
+  trjitt_gpu_quote_req_t *rq = calloc(N, sizeof(*rq));
+  trjitt_gpu_receipt_t *rc[2] = {calloc(4 * N, sizeof(**rc)), calloc(4 * N, sizeof(**rc))};
+  uint8_t *by[2] = {malloc(N * 4096u), malloc(N * 4096u)};
+  CK(rq && rc[0] && rc[1] && by[0] && by[1]);
+  for (size_t c = 0; c < sizeof(k) / sizeof(k[0]); c++) {
+    if (c && k[c].half != half) continue;
+    uint32_t nb[2], runs[2], ok = 0;
+    for (int off = 0; off < 2; off++) runs[off] = transfer_case(k[c].m, k[c].half, off, rq, amt, N, rc[off], by[off], &nb[off]);
+    for (uint32_t i = 0; i < 4 * N; i++) {
+      const trjitt_gpu_receipt_t *x = &rc[0][i], *y = &rc[1][i % N];
+      if (memcmp(x, y, sizeof(*x)) || memcmp(&rc[1][i], y, sizeof(*y))) {
+        DIE("transfers, %s: quote %u (%" PRIu64 ", %" PRIu64 ") batch %u: status %u units %" PRId64 " with the short cut, %u and %" PRId64 " without",
+            k[c].name, i % N, amt[i % N][0], amt[i % N][1], i / N, x->status, x->units_left, y->status, y->units_left);
+      }
+      ok += i < N && x->status == 0;
+    }
+    /* A failed call's accounts are nobody's, but both ways leave the same bytes on the successful ones */
+    for (uint32_t i = 0; i < N; i++) {
+      uint32_t w = nb[0] / N;
+      if (rc[1][i].status == 0 && memcmp(by[0] + i * w, by[1] + i * w, w)) DIE("transfers, %s: quote %u: account bytes differ", k[c].name, i);
+    }
+    CK(nb[0] == nb[1]);
+    printf("[INLINE] %-48s | %2u of %u succeed | CPI service visits %2u, without the short cut %2u\n", k[c].name, ok, (unsigned)N, runs[0], runs[1]);
+    if (k[c].runs && (runs[0] != (uint32_t)k[c].runs || runs[1] != 4u)) DIE("transfers, %s: %u visits to the CPI service", k[c].name, runs[0]);
+    if ((k[c].runs != 0) != (rc[1][0].status == 0)) DIE("transfers, %s: unexpected status %u", k[c].name, rc[1][0].status);
+  }
+  free(rq); for (int i = 0; i < 2; i++) { free(rc[i]); free(by[i]); }
+}
+
+/* ------------------------------------------------------------------ k: what a transfer's units depend on */
+
+/* The CPI service charges a transfer it does itself what the program charged for others of its class
+   (tokenTransfer in aco_cpi.glsl). Amounts of every magnitude it accepts, against several fees: within
+   a class every one has to cost the same. */
+static void suite_costs(void) {
+  static const struct { uint32_t bps; uint64_t most; } k[] = {
+      {0, 0} /* SPL Token */, {1, UINT64_MAX}, {25, 1000000}, {100, 5000}, {100, UINT64_MAX}, {1000, 1000000000}, {9999, UINT64_MAX}, {10000, UINT64_MAX}};
+  enum { K = sizeof(k) / sizeof(k[0]), PER = 4096 };
+  open_q(1, 65536, 32768, 1, K * PER);
+  uint32_t prog[2], tm[K];
+  uint8_t id[2][32];
+  unb58(TOKEN, id[0]); unb58(T22, id[1]);
+  for (int f = 0; f < 2; f++) {
+    size_t en;
+    uint8_t *elf = slurpf(&en, g_corpus, f ? "spl_token_2022.so" : "spl_token.so");
+    Q(trjitt_gpu_quote_add_program(g_q, elf, en, id[f], &prog[f]));
+    free(elf);
+  }
+  trjitt_gpu_quote_req_t *rq = calloc(K * PER, sizeof(*rq));
+  trjitt_gpu_receipt_t *rc = calloc(K * PER, sizeof(*rc));
+  uint64_t *amt = calloc(K * PER, 8), rnd = 88172645463325252ull;
+  CK(rq && rc && amt);
+  for (uint32_t c = 0; c < K; c++) {
+    int f = c != 0;
+    uint8_t d[3][278] = {{0}}, ix[10] = {12};
+    ix[9] = 6;
+    trjitt_gpu_account_t a[4];
+    memset(a, 0, sizeof(a));
+    for (int i = 0; i < 4; i++) { memset(a[i].key, 0x60 + i, 32); a[i].lamports = 3000000; }
+    fill_mint(d[1], f);
+    if (f) { w64(d[1] + 250, k[c].most); w16(d[1] + 258, (uint16_t)k[c].bps); w64(d[1] + 268, k[c].most); w16(d[1] + 276, (uint16_t)k[c].bps); }
+    fill_token(d[0], a[1].key, a[3].key, 1ull << 60, f);
+    fill_token(d[2], a[1].key, a[3].key, 5, f);
+    for (int i = 0; i < 3; i++) {
+      memcpy(a[i].owner, id[f], 32);
+      a[i].data = d[i];
+      a[i].data_len = i == 1 ? (f ? 278 : 82) : (f ? 182 : 165);
+      a[i].is_writable = i != 1;
+    }
+    a[3].is_signer = 1;
+    trjitt_gpu_template_t t = {.program = prog[f], .compute_units = 200000, .accounts = a, .n_accounts = 4, .data = ix, .data_len = 10};
+    Q(trjitt_gpu_quote_prepare_template(g_q, &t, &tm[c]));
+    for (uint32_t i = 0; i < PER; i++) {
+      rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17;
+      /* Both ends of every power of two, then random ones of random length */
+      uint64_t v = i < 96 ? (1ull << (i / 2)) - (i & 1u) : ((rnd >> 16) | (1ull << 47)) >> (rnd % 48u);
+      v &= (1ull << 48) - 1u;
+      amt[c * PER + i] = v ? v : 1u;
+      rq[c * PER + i] = (trjitt_gpu_quote_req_t){.tmpl = tm[c], .patch_len = 8, .patch_offset = trjitt_gpu_quote_data_offset(g_q, tm[c]) + 1u};
+      w64(rq[c * PER + i].patch, amt[c * PER + i]);
+    }
+  }
+  Q(trjitt_gpu_quote_submit(g_q, rq, K * PER, rc, NULL));
+  for (uint32_t c = 0; c < K; c++) {
+    int64_t cost[4] = {0};
+    uint32_t seen[4] = {0};
+    for (uint32_t i = c * PER; i < (c + 1u) * PER; i++) {
+      uint64_t top = amt[i] * k[c].bps + 9999u, raw = top / 10000u;
+      int cls = !c ? 0 : top < 16384u ? 3 : raw == k[c].most ? 2 : raw > k[c].most; /* 0, 1: accepted; 2, 3: always run the program */
+      int64_t used = 200000 - rc[i].units_left;
+      if (rc[i].status) DIE("costs: %" PRIu64 " at %u bps: status %u", amt[i], k[c].bps, rc[i].status);
+      if (seen[cls]++ && cls < 2 && cost[cls] != used) DIE("costs: %" PRIu64 " at %u bps takes %" PRId64 " units, others of its class %" PRId64, amt[i], k[c].bps, used, cost[cls]);
+      cost[cls] = used;
+    }
+    printf("[COSTS] %-10s %5u bps, at most %20" PRIu64 " | %4u amounts below the maximum: %" PRId64 " units | %4u above: %" PRId64 " | %u at it, %u tiny (left to the program)\n",
+           c ? "Token-2022" : "SPL Token", k[c].bps, k[c].most, seen[0], cost[0], seen[1], cost[1], seen[2], seen[3]);
+  }
+  free(rq); free(rc); free(amt);
+  trjitt_gpu_quote_close(g_q);
 }
 
 static void suite_router(void) {
@@ -1061,6 +1302,8 @@ static void suite_latency(void) {
       {"pointer loaded from the stack, then followed", 8, 0, {LD(3, -8), {0x79, R(2, 3), 0, 0}, ADD(4, 2), LD(5, -8), {0x79, R(2, 5), 8, 0}, XOR(4, 2), ADDI(4, 1), ADD(2, 4)}, {{0}}},
       {"8 ALU in 4 blocks", 12, 0, {ADD(2, 3), XOR(3, 2), JA0, ADDI(4, 3), ADD(4, 2), JA0, XOR(2, 4), ADDI(3, 7), JA0, ADD(5, 3), XOR(4, 5), JA0}, {{0}}},
       {"call and return around 2 ALU", 4, 3, {{0x85, R(0, 1), 0, 6}, ADD(2, 0), XOR(3, 2), ADDI(4, 1)}, {ADD(0, 2), XOR(0, 3), {0x95, 0, 0, 0}}},
+      {"8 ALU, unrolled to 1,920", 8, 0, {ADD(2, 3), XOR(3, 2), ADDI(4, 3), ADD(4, 2), XOR(2, 4), ADDI(3, 7), ADD(5, 3), XOR(4, 5)}, {{0}}},
+      {"2 loads through a pointer, unrolled to 1,920", 8, 0, {{0x79, R(2, 7), 0, 0}, ADD(3, 2), {0x79, R(4, 7), 0, 0}, XOR(3, 4), ADDI(3, 1), ADD(5, 3), XOR(4, 5), ADDI(5, 1)}, {{0}}},
       {"sol_memcmp_ of 32 equal bytes", 8, 0, {MOV(1, 8), MOV(2, 8), ADDI(2, 64), MOVI(3, 32), MOV(4, 10), ADDI(4, -24), SYS("sol_memcmp_"), ADD(5, 0)}, {{0}}},
       {"sol_memcmp_ of 32 bytes, one side off a word", 9, 0, {MOV(1, 8), ADDI(1, 1), MOV(2, 8), ADDI(2, 64), MOVI(3, 32), MOV(4, 10), ADDI(4, -24), SYS("sol_memcmp_"), ADD(5, 0)}, {{0}}},
       {"sol_memcpy_ of 32 bytes to an odd address", 7, 0, {MOV(1, 8), ADDI(1, 3), MOV(2, 8), ADDI(2, 65), MOVI(3, 32), SYS("sol_memcpy_"), ADD(5, 0)}, {{0}}},
@@ -1068,11 +1311,12 @@ static void suite_latency(void) {
       {"sol_memcpy_ of 256 bytes", 6, 0, {MOV(1, 8), MOV(2, 8), ADDI(2, 256), MOVI(3, 256), SYS("sol_memcpy_"), ADD(5, 0)}, {{0}}},
       {"sol_memcpy_ of 32 bytes from the input", 6, 0, {MOV(1, 8), MOV(2, 7), ADDI(2, 8), MOVI(3, 32), SYS("sol_memcpy_"), ADD(5, 0)}, {{0}}},
   };
-  const uint32_t iters = 1000, lanes = g_max < 2048 ? g_max : 2048;
+  const uint32_t lanes = g_max < 2048 ? g_max : 2048;
   double base = 0;
   for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
     open_q(1, 65536, 32768, 1, lanes);
-    ins_t code[64];
+    static ins_t code[2048];
+    const uint32_t unroll = strstr(k[i].name, "unrolled") ? 240u : 1u, iters = unroll > 1u ? 25u : 1000u;
     uint32_t n = 0;
     code[n++] = (ins_t)MOV(7, 2);
     code[n++] = (ins_t)MOV(8, 10);
@@ -1080,16 +1324,16 @@ static void suite_latency(void) {
     code[n++] = (ins_t)ST(-8, 8);
     code[n++] = (ins_t)MOVI(6, (int32_t)iters);
     code[n++] = (ins_t)JA0; /* the loop is a block of its own */
-    memcpy(code + n, k[i].body, k[i].n * sizeof(ins_t));
-    n += k[i].n;
+    for (uint32_t u = 0; u < unroll; u++, n += k[i].n) memcpy(code + n, k[i].body, k[i].n * sizeof(ins_t));
     code[n++] = (ins_t){0x17, R(6, 0), 0, 1};
-    code[n] = (ins_t){0x55, R(6, 0), (int16_t)-(int)(k[i].n + 2), 0};
+    code[n] = (ins_t){0x55, R(6, 0), (int16_t)-(int)(k[i].n * unroll + 2), 0};
     n++;
     code[n++] = (ins_t)MOVI(0, 0);
     code[n++] = (ins_t){0x95, 0, 0, 0};
     memcpy(code + n, k[i].tail, k[i].nt * sizeof(ins_t));
     n += k[i].nt;
-    uint8_t elf[4096], id[32] = {5, (uint8_t)i}, ix[64] = {1, 2, 3};
+    static uint8_t elf[32768];
+    uint8_t id[32] = {5, (uint8_t)i}, ix[64] = {1, 2, 3};
     uint32_t p, tm;
     Q(trjitt_gpu_quote_add_program(g_q, elf, tiny_elf(elf, code, n), id, &p));
     trjitt_gpu_template_t tt = {.program = p, .compute_units = 1000000, .data = ix, .data_len = 64};
@@ -1108,7 +1352,7 @@ static void suite_latency(void) {
       for (uint32_t j = 0; j < lanes; j++) CK(all[j].status == 0 && all[j].units_left == rc.units_left && all[j].r0 == rc.r0);
       if (r && st.device_ms < best) { best = st.device_ms; reset = st.reset_ms; }
     }
-    double per = (best - reset) * 1e6 / iters;
+    double per = (best - reset) * 1e6 / (iters * unroll);
     if (i == 0) base = per;
     printf("[LATENCY] %-44s | %u lanes, %u rounds, interp groups %" PRIu64 " | device %7.3f ms (reset %5.3f) | %7.1f ns per iteration, %+8.1f over 8 ALU\n",
            k[i].name, lanes, st.rounds, st.stage_groups[0], best, reset, per, per - base);
@@ -1119,7 +1363,7 @@ static void suite_latency(void) {
 
 int main(int argc, char **argv) {
   setbuf(stdout, NULL);
-  const char *suites = "htfdDpPcwxa";
+  const char *suites = "htfdDpPkijcwxab";
   for (int i = 1; i + 1 < argc; i += 2) {
     const char *k = argv[i], *v = argv[i + 1];
     if (!strcmp(k, "--include")) g_inc = v;
@@ -1150,6 +1394,9 @@ int main(int argc, char **argv) {
   if (g_records && strchr(suites, 'D')) suite_capture("dammHkt7jm", "dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN", 1526, 32, 65536, 1);
   if (g_records && strchr(suites, 'p')) suite_capture("raydium_cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", 16, 1, 98304, 0);
   if (g_records && strchr(suites, 'P')) suite_capture("raydium_cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", 16, 1, 98304, 1);
+  if (strchr(suites, 'k')) suite_costs();
+  if (g_router && strchr(suites, 'i')) suite_transfers(0);
+  if (g_router && strchr(suites, 'j')) suite_transfers(1);
   if (g_router && strchr(suites, 'c')) suite_router();
   if (g_records && g_fixtures && strchr(suites, 'w')) suite_fixture("whirlpool", "285.bin", "285", 8, 1);
   if (g_records && g_fixtures && strchr(suites, 'x')) suite_fixture("whirlpool+fee", "fee.bin", "fee", 8, 1);

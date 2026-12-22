@@ -153,12 +153,12 @@ typedef struct {
   uint32_t heap_top;        /* word 29: current bump-allocator cursor */
   uint32_t cow_count;       /* word 30: dirty 64B COW slab cache lines allocated */
   uint32_t vm_calls;        /* word 31: number of VM entries executed */
-  uint32_t unused;          /* word 32 */
+  uint32_t acct_touch;      /* word 32 (high half: word 37): accounts whose header the lane may have written since it was verified */
   uint32_t heap_touch;      /* word 33: the same for the lane heap */
   uint32_t reserved;        /* word 34 */
   uint32_t trace_len;       /* word 35: slots recorded by a profiling Tier-0 */
   uint32_t parent;          /* word 36: 1 + index of the lane whose CPI this lane runs (0: a root call) */
-  uint32_t unused2;         /* word 37 */
+  uint32_t acct_touch_hi;   /* word 37 */
   uint32_t next;            /* word 38: a root lane's next top-level call (pattern), 0 after the last */
   uint32_t chained;         /* word 39: waiting for that call, not for a CPI */
   uint32_t stack_touch[8];  /* words 40..47: chunks of the lane stack written since they were last zero */
@@ -174,8 +174,9 @@ _Static_assert(sizeof(aco_continuation_t) == ACO_LANE_HDR_WORDS * 4u, "lane head
      3: account table (word index), accounts, callee layout list (word index), its capacity
      4: root pattern: 4 probe byte offsets in ZONE_PRIV (0xffffffff: none)
         callee layout: word runs (word index), run count, instruction data word in ZONE_PRIV,
-        signature (word index) */
-#define ACO_PATTERN_VECS 5u
+        signature (word index)
+     5: callee layout: in-place token transfer (uvec4 index of its description, see aco_cpi.glsl) or 0 */
+#define ACO_PATTERN_VECS 6u
 
 /* Push constants structure (32 bytes) matching PushCfg in aco_runtime.glsl */
 typedef struct {
@@ -304,6 +305,8 @@ typedef struct {
   int             force_pda_support; /* 1: compile SHA-256 + the on-curve test into this shader instead of yielding to the crypto service */
   int             enable_cow_slabs;  /* 1: the patterns map shared-backed segments (COW slabs, large read-only accounts) */
   uint32_t        prog_table_index;  /* Default ProgArena slot index for single-program pipelines */
+  uint32_t        zones[4];          /* with `stage`: stack, heap and frame words and overlay lines of a lane, compiled in; 0: push constants */
+  uint32_t        ro_word;           /* with `stage`: ProgArena word of this program's read-only image, compiled in like its index */
   uint32_t        stage;             /* Tier-1 only. 1..254: this shader is one of several over a program. It takes
                                         prog->hot_pc_bitmap exactly as given and can be entered at every superblock;
                                         call records it pushes name it, so a return under another stage parks. */
@@ -421,7 +424,9 @@ aco_jit_partition_spans( uint32_t                 slot_count,
      word 0        groups listed (all stages); zeroed by the caller
      word 1        word offset L of the group lists: stage s has G = lane_count / 32 words at L + s G,
                    and callee layout requests (see aco_cpi.glsl) follow the last list
-     word 4 + 4 s  VkDispatchIndirectCommand of stage s, set to (0, 1, 1) by the caller
+     word 2        workgroups done, zeroed by the caller; word 3: 0 in the first round of a command buffer
+     word 4 + 4 s  VkDispatchIndirectCommand of stage s, set to (0, 1, 1) by the caller; word 7 is the
+                   scheduler's own, and read from the block of the round before, 4 + 4 S words back
    Stage 0 is Tier-0, 1..S-3 the Tier-1 pipelines, S-2 the crypto service, S-1 the CPI service.
    flags_and_prog bits 16..31 = S. A group can be on several lists; its lanes are not. */
 #define ACO_MAX_STAGES 64u
@@ -437,6 +442,15 @@ aco_jit_partition_spans( uint32_t                 slot_count,
 #define ACO_MEMO_RECORD_WORDS  152u
 #define ACO_MEMO_QUEUE_WORDS   (ACO_MEMO_QUEUE_SLOTS * (1u + ACO_MEMO_RECORD_WORDS))
 #define ACO_MEMO_PROBES        8u
+
+/* What in-place token transfers cost, posted by the CPI service behind the program addresses:
+   ACO_COST_SLOTS claim words (1 + (callee layout << 1 | class), 0 when free), then per slot the
+   largest value of 1 + units and of ~units. 0xffffffff in the first says that the transfer changed
+   something the description does not account for. */
+#define ACO_COST_SLOTS         64u
+#define ACO_COST_WORDS         (3u * ACO_COST_SLOTS)
+/* Everything the services post behind the group lists */
+#define ACO_POST_WORDS         (ACO_CTRL_REQUEST_WORDS + ACO_MEMO_QUEUE_WORDS + ACO_COST_WORDS)
 /* Service shader flags (the `flags` argument of the two service emitters) */
 #define ACO_SERVICE_COW        1
 #define ACO_SERVICE_PDA_MEMO   2

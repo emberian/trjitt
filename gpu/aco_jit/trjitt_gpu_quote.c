@@ -34,6 +34,7 @@ typedef struct {
   const uint8_t *data;        /* NULL: zeros, or already in the arena (shared_word set) */
   uint32_t       shared_word; /* 0: not placed yet */
   uint32_t       priv_word;
+  uint32_t       header;      /* lane state that holds an account header: see markHeader() in aco_runtime.glsl */
 } region_t;
 
 typedef struct {
@@ -56,12 +57,16 @@ typedef struct {
   uint32_t  child_list, n_children;
   uint64_t  tag;                /* first 8 bytes of instruction data */
   int       is_root;
+  uint32_t  img;                /* word offset of its ZONE_PRIV image */
+  uint32_t  transfer;           /* callee layouts: word offset of the in-place transfer's description, 0: none */
 } pattern_t;
 
 typedef struct {
   aco_program_image_t img;
   uint32_t            insn_vec;
+  int                 token;   /* TOKEN_* */
 } program_t;
+enum { TOKEN_NONE, TOKEN_SPL, TOKEN_2022 };
 
 /* Lane state and the control block, arguments and receipts behind it. A batch larger than one
    storage buffer can hold is spread over several buffers of the same layout: lane L of a batch is
@@ -134,6 +139,14 @@ struct trjitt_gpu_quote {
 
   arena_t  arena;
   uint32_t rounds_hint;
+  /* Which stages had work in each round of recent batches. Offering a round to a stage with nothing to
+     do costs the device about 4 us, and a call visits one stage per round, so once a batch has run
+     with every stage in every round the next ones record only what it used. A lane that wants a
+     stage its round leaves out waits, and the batch ends with another command buffer. */
+  uint64_t plan[MAX_ROUNDS];
+  uint32_t plan_rounds;        /* 0: record everything */
+  uint32_t plan_pause;         /* batches to record in full before the plan is used again */
+  uint32_t plan_misses;
   uint32_t round;              /* 1..255 in turn, over all submissions */
   uint32_t last_lanes;
   uint32_t *order;             /* lane -> quote of the submission in progress or last run */
@@ -450,6 +463,7 @@ static int open_device(trjitt_gpu_quote_t *q) {
 }
 
 static uint32_t tmpl_alloc(trjitt_gpu_quote_t *q, uint64_t words);
+static void plan_forget(trjitt_gpu_quote_t *q);
 
 static int open_all(trjitt_gpu_quote_t *q) {
   TRY(open_device(q));
@@ -491,7 +505,7 @@ int trjitt_gpu_quote_open(const trjitt_gpu_quote_options_t *opts, trjitt_gpu_quo
   *o = *opts;
 #define DEF(f, v) if (!o->f) o->f = (v)
   DEF(max_lanes, 16384u); DEF(call_levels, 1u); DEF(stack_bytes, 65536u); DEF(heap_bytes, 32768u);
-  DEF(cow_lines, 32u); DEF(stage_insns, 512u); DEF(max_stages, 48u); DEF(compile_threads, 4u);
+  DEF(cow_lines, 32u); DEF(stage_insns, 2048u); DEF(max_stages, 48u); DEF(compile_threads, 4u);
   DEF(program_bytes, 256ull << 20); DEF(template_bytes, 512ull << 20); DEF(lane_bytes, 3584ull << 20);
 #undef DEF
   snprintf(q->shader_dir, sizeof(q->shader_dir), "%s", o->shader_dir ? o->shader_dir : ".");
@@ -574,6 +588,61 @@ const char *trjitt_gpu_quote_device(const trjitt_gpu_quote_t *q) { return q ? q-
 
 /* ---------------------------------------------------------------- programs */
 
+static void sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+  static const uint32_t K[64] = {
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+      0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+      0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+      0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+  uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+  for (size_t at = 0, blocks = (len + 72u) / 64u; at < blocks * 64u; at += 64u) {
+    uint8_t b[64] = {0};
+    size_t left = at < len ? len - at : 0u, n = left < 64u ? left : 64u;
+    if (n) memcpy(b, data + at, n);
+    if (at <= len && n < 64u) b[n] = 0x80;
+    if (at + 64u == blocks * 64u) for (int i = 0; i < 8; i++) b[56 + i] = (uint8_t)(((uint64_t)len * 8u) >> (56 - 8 * i));
+    uint32_t w[64], v[8];
+    for (int i = 0; i < 16; i++) w[i] = (uint32_t)b[4 * i] << 24 | (uint32_t)b[4 * i + 1] << 16 | (uint32_t)b[4 * i + 2] << 8 | b[4 * i + 3];
+    for (int i = 16; i < 64; i++) {
+      w[i] = w[i - 16] + (ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3)) + w[i - 7] +
+             (ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10));
+    }
+    memcpy(v, h, 32);
+    for (int i = 0; i < 64; i++) {
+      uint32_t a = v[7] + (ROR(v[4], 6) ^ ROR(v[4], 11) ^ ROR(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + K[i] + w[i];
+      uint32_t c = (ROR(v[0], 2) ^ ROR(v[0], 13) ^ ROR(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+      memmove(v + 1, v, 28);
+      v[4] += a;
+      v[0] = a + c;
+    }
+    for (int i = 0; i < 8; i++) h[i] += v[i];
+  }
+#undef ROR
+  for (int i = 0; i < 32; i++) out[i] = (uint8_t)(h[i / 4] >> (24 - 8 * (i & 3)));
+}
+
+/* The token programs whose transfers the CPI service may do itself: the exact mainnet builds the
+   short cut was tested on, under their own addresses. Any other ELF, however similar, runs. */
+static int token_program(const uint8_t *elf, size_t len, const uint8_t id[32]) {
+  static const struct { int kind; uint8_t id[32], sha[32]; } k[] = {
+      {TOKEN_SPL, /* TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA */
+       {0x06,0xdd,0xf6,0xe1,0xd7,0x65,0xa1,0x93,0xd9,0xcb,0xe1,0x46,0xce,0xeb,0x79,0xac,0x1c,0xb4,0x85,0xed,0x5f,0x5b,0x37,0x91,0x3a,0x8c,0xf5,0x85,0x7e,0xff,0x00,0xa9},
+       {0x81,0x90,0xd3,0xf7,0xce,0xb6,0xcb,0x7a,0x7a,0x8d,0x89,0x24,0xbf,0xf8,0x9f,0x9f,0x61,0x1e,0x15,0xce,0x1f,0x80,0x6f,0x2b,0x62,0x37,0xf3,0x31,0x1a,0x98,0xf6,0x97}},
+      {TOKEN_2022, /* TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb */
+       {0x06,0xdd,0xf6,0xe1,0xee,0x75,0x8f,0xde,0x18,0x42,0x5d,0xbc,0xe4,0x6c,0xcd,0xda,0xb6,0x1a,0xfc,0x4d,0x83,0xb9,0x0d,0x27,0xfe,0xbd,0xf9,0x28,0xd8,0xa1,0x8b,0xfc},
+       {0x15,0xa2,0xe6,0x15,0xa4,0x2e,0x20,0xf3,0x17,0x14,0xbb,0xaa,0xee,0x43,0x00,0x2a,0xe6,0xf1,0xcd,0xa2,0xe8,0xd7,0x11,0x82,0x43,0x11,0x7a,0xb3,0xc1,0x34,0x2e,0x2d}}};
+  uint8_t h[32];
+  for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+    if (memcmp(id, k[i].id, 32)) continue;
+    sha256(elf, len, h);
+    return memcmp(h, k[i].sha, 32) == 0 ? k[i].kind : TOKEN_NONE;
+  }
+  return TOKEN_NONE;
+}
+
 int trjitt_gpu_quote_add_program(trjitt_gpu_quote_t *q, const uint8_t *elf, size_t elf_len,
                                  const uint8_t program_id[32], uint32_t *out_program) {
   if (!q || !elf || !program_id || !out_program) return TRJITT_GPU_ERR_ARGS;
@@ -593,7 +662,7 @@ int trjitt_gpu_quote_add_program(trjitt_gpu_quote_t *q, const uint8_t *elf, size
   memcpy(h + 8, program_id, 32);
   memcpy(q->prog_buf.map + (4u + 4u * p) * 16u, h, sizeof(h));
   q->prog_vecs = (uint32_t)need;
-  q->progs[p] = (program_t){.img = im, .insn_vec = insn};
+  q->progs[p] = (program_t){.img = im, .insn_vec = insn, .token = q->o.no_inline_transfers ? TOKEN_NONE : token_program(elf, elf_len, program_id)};
   q->n_progs++;
   *out_program = p;
   return TRJITT_GPU_OK;
@@ -700,6 +769,10 @@ static int emit_pattern(trjitt_gpu_quote_t *q, pattern_t *p, const pattern_extra
     }
     c->snap_word = priv;
     priv += 2u;
+    for (uint32_t i = 0; i < p->n_regions; i++) {
+      region_t *r = &p->regions[i];
+      if (r->kind == KIND_PRIV && c->v_off >= r->off && c->v_off < r->off + r->len) r->header = ((a < 63u ? a : 63u) + 1u) << 8 | (c->v_off + 88u - r->off) << 16;
+    }
   }
   /* Lane words no input region maps: the later calls copy these accounts from here */
   for (uint32_t h = 0; h < p->n_hidden; h++) {
@@ -746,7 +819,7 @@ static int emit_pattern(trjitt_gpu_quote_t *q, pattern_t *p, const pattern_extra
     uint32_t fl = (r->writable ? ACO_SEG_FLAG_WRITABLE : 0u) | (r->elsewhere ? ACO_SEG_FLAG_ELSEWHERE : 0u);
     if (r->kind == KIND_PRIV) fl |= ACO_SEG_FLAG_LANE_PRIV | r->priv_word;
     if (r->kind == KIND_COW) fl |= ACO_SEG_FLAG_COW_SLAB;
-    uint32_t s[4] = {r->off, r->len, r->shared_word, fl};
+    uint32_t s[4] = {r->off, r->len, r->kind == KIND_PRIV ? r->header : r->shared_word, fl};
     memcpy(tw(q, seg + 4u * i), s, 16);
     if (r->kind == KIND_PRIV && r->data) memcpy((uint8_t *)tw(q, img + r->priv_word) + (r->off & 3u), r->data, r->len);
     if (!r->len) continue;
@@ -758,7 +831,7 @@ static int emit_pattern(trjitt_gpu_quote_t *q, pattern_t *p, const pattern_extra
       e[0] = r->off;
       e[1] = r->len;
       e[2] = r->kind == KIND_PRIV ? r->priv_word : (0x80000000u | r->shared_word);
-      e[3] = r->kind == KIND_PRIV ? r->writable : (r->kind == KIND_COW ? (0x80000000u | ((i + 1u) << 24)) : 0u);
+      e[3] = r->kind == KIND_PRIV ? r->writable | r->header : (r->kind == KIND_COW ? (0x80000000u | ((i + 1u) << 24)) : 0u);
     }
   }
   /* The region to start looking from for each 64-byte chunk */
@@ -795,8 +868,10 @@ static int emit_pattern(trjitt_gpu_quote_t *q, pattern_t *p, const pattern_extra
       seg / 4u, dir, (uint32_t)x->cu, (uint32_t)(x->cu >> 32),
       img, priv, 0, p->heap_bytes,
       tab, p->n_accts, kids, CHILD_LIST,
-      runs, x->n_runs, x->ix_word, sig + 1u};
+      runs, x->n_runs, x->ix_word, sig + 1u, 0, 0, 0, 0};
   if (p->is_root) memset(ph + 16, 0xff, 16);
+  ph[20] = p->transfer / 4u;
+  p->img = img;
   memcpy(tw(q, head), ph, sizeof(ph));
   p->vec = head / 4u;
   p->child_list = kids;
@@ -1047,7 +1122,112 @@ int trjitt_gpu_quote_new_slot(trjitt_gpu_quote_t *q, const uint8_t clock[40], co
   q->tmpl_words = q->tmpl_base;
   if (q->tmpl_flushed > q->tmpl_base) q->tmpl_flushed = q->tmpl_base; /* what precedes it may not be uploaded yet */
   q->last_lanes = 0;
+  plan_forget(q);
   return TRJITT_GPU_OK;
+}
+
+/* Conditions of an in-place transfer: caller words, and the bits of them that have to be as given */
+typedef struct { uint32_t n, k[80][4]; } conds_t;
+static void need(conds_t *c, uint32_t word, uint32_t mask, uint32_t value) {
+  for (uint32_t i = 0; i < c->n; i++) if (c->k[i][0] == word) { c->k[i][1] |= mask; c->k[i][2] |= value & mask; return; }
+  uint32_t v[4] = {word, mask, value & mask, 0};
+  memcpy(c->k[c->n++], v, 16);
+}
+static void need_bytes(conds_t *c, uint32_t word, uint32_t at, const uint8_t *v, uint32_t n) {
+  for (uint32_t i = 0; i < n; i++) need(c, word + (at + i) / 4u, 255u << (8u * ((at + i) & 3u)), (uint32_t)v[i] << (8u * ((at + i) & 3u)));
+}
+
+/* Whether a call `sig` into a token program can only be a plain transfer once its instruction data and
+   the caller's lane pass the conditions written here; if so, its description for tokenTransfer() in
+   aco_cpi.glsl, else 0. What decides it: the program is one of the two known builds; source, mint and
+   destination belong to it; source and destination are different writable accounts; the authority
+   signs, and is not a multisig; the mint is read-only here, so that its contents are known; and no
+   account has an extension with a say in transfers other than the transfer fee. Conditions keep the
+   token accounts as they have to be: initialized, not frozen, of this mint, owned by the authority,
+   without a delegate, extensions as in the template. */
+static uint32_t token_transfer(trjitt_gpu_quote_t *q, const pattern_t *parent, const uint32_t *sig) {
+  const int kind = q->progs[sig[0]].token;
+  const uint32_t n = sig[2], checked = sig[1] == 10u;
+  if (kind == TOKEN_NONE || !parent->is_root || !(checked ? n == 4u : sig[1] == 9u && n == 3u && kind == TOKEN_SPL)) return 0;
+  const uint32_t SIGNER = 1u << 24, WRITABLE = 1u << 25, m_src = sig[3], m_dst = sig[3u + n - 2u], m_auth = sig[3u + n - 1u];
+  for (uint32_t i = 0; i < n; i++) if ((sig[3 + i] & 0xffffffu) >= parent->n_accts) return 0;
+  const acct_t *src = &parent->accts[m_src & 0xffffffu], *dst = &parent->accts[m_dst & 0xffffffu], *auth = &parent->accts[m_auth & 0xffffffu];
+  const uint8_t *pid = q->progs[sig[0]].img.program_id;
+  if (src == dst || !(m_src & WRITABLE) || !(m_dst & WRITABLE) || !(m_auth & SIGNER) || auth->len == 355u ||
+      src->data_word == 0xffffffffu || dst->data_word == 0xffffffffu || memcmp(src->owner, pid, 32) || memcmp(dst->owner, pid, 32)) return 0;
+  const uint8_t *sd = (const uint8_t *)tw(q, parent->img + src->data_word), *dd = (const uint8_t *)tw(q, parent->img + dst->data_word);
+  uint32_t t[20] = {0, 0, src->data_word + 16u, dst->data_word + 16u,
+                    src->hdr_word + 18u, src->snap_word, dst->hdr_word + 18u, dst->snap_word};
+  if (src->len < 165u || dst->len < 165u || memcmp(sd, dd, 32)) return 0;
+  t[16] = 3u; t[17] = 255u;
+  int fee = 0;
+  if (checked) {
+    const acct_t *mint = &parent->accts[sig[4] & 0xffffffu];
+    if (mint == src || mint == dst || mint->writable || !mint->shared_word || memcmp(mint->owner, pid, 32) || memcmp(mint->key, sd, 32) || mint->len < 82u) return 0;
+    const uint8_t *m = (const uint8_t *)tw(q, mint->shared_word); /* account data starts on a word */
+    if (m[45] != 1u) return 0;
+    t[16] = 12u | (uint32_t)m[44] << 8;
+    t[17] = 0xffffu;
+    if (mint->len != 82u) {
+      if (kind != TOKEN_2022 || mint->len < 170u || m[165] != 1u) return 0;
+      for (uint32_t at = 166; at + 4u <= mint->len;) {
+        uint32_t type = m[at] | (uint32_t)m[at + 1] << 8, len = m[at + 2] | (uint32_t)m[at + 3] << 8;
+        if (type == 0u) break;
+        if (at + 4u + len > mint->len) return 0;
+        if (type == 1u && len == 108u && !fee) { /* TransferFeeConfig: what is in force this epoch */
+          uint64_t epoch, from, most;
+          uint16_t bps;
+          memcpy(&epoch, q->prog_buf.map + 16, 8);
+          memcpy(&from, m + at + 4u + 90u, 8);
+          const uint8_t *f = m + at + 4u + (epoch >= from ? 90u : 72u);
+          memcpy(&most, f + 8, 8);
+          memcpy(&bps, f + 16, 2);
+          if (bps == 0u || bps > 10000u) return 0;
+          fee = 1;
+          t[9] = bps;
+          memcpy(t + 10, &most, 8);
+        } else if (type != 3u && type != 18u && type != 19u) { /* close authority, metadata pointer, metadata */
+          return 0;
+        }
+        at += 4u + len;
+      }
+    }
+  }
+  conds_t c = {0};
+  static const uint8_t zero4[4], one = 1;
+  uint32_t native[2];
+  for (int k = 0; k < 2; k++) {
+    const acct_t *a = k ? dst : src;
+    const uint8_t *d = k ? dd : sd;
+    uint32_t w = a->data_word, held = 0;
+    memcpy(&native[k], d + 109, 4);
+    if (native[k] > 1u) return 0;
+    need_bytes(&c, w, 0, sd, 32);
+    need_bytes(&c, w, 108, &one, 1);
+    need_bytes(&c, w, 109, d + 109, 4);
+    if (!k) { need_bytes(&c, w, 32, auth->key, 32); need_bytes(&c, w, 72, zero4, 4); }
+    if (a->len != 165u) {
+      if (kind != TOKEN_2022 || a->len < 170u || a->len > 220u || d[165] != 2u) return 0;
+      for (uint32_t at = 166; at + 4u <= a->len;) {
+        uint32_t type = d[at] | (uint32_t)d[at + 1] << 8, len = d[at + 2] | (uint32_t)d[at + 3] << 8;
+        if (type == 0u) break;
+        if (at + 4u + len > a->len || !((type == 7u && len == 0u) || (type == 2u && len == 8u && !held))) return 0;
+        if (type == 2u) held = at + 4u; /* ImmutableOwner has no value; TransferFeeAmount's is a balance */
+        at += 4u + len;
+      }
+      for (uint32_t b = 165; b < a->len; b++) if (!held || b < held || b >= held + 8u) need_bytes(&c, w, b, d + b, 1);
+    }
+    if (fee && (!held || (held & 3u) == 0u)) return 0; /* the program fails without it */
+    if (k) t[8] = w * 4u + held;
+  }
+  if (native[0] != native[1]) return 0;
+  t[0] = (fee ? 1u : 0u) | (native[0] ? 2u : 0u);
+  t[1] = c.n;
+  uint32_t at = tmpl_alloc(q, 20u + 4u * c.n);
+  if (!at) return 0;
+  memcpy(tw(q, at), t, sizeof(t));
+  memcpy(tw(q, at + 20u), c.k, c.n * 16u);
+  return at;
 }
 
 /* The input layout of a call `sig` (program, data length, metas) on accounts of pattern `parent`: a
@@ -1078,7 +1258,7 @@ static int layout_for(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *si
       break;
     }
   }
-  pattern_t p = {.prog = prog, .heap_bytes = q->pats[parent].heap_bytes};
+  pattern_t p = {.prog = prog, .heap_bytes = q->pats[parent].heap_bytes, .transfer = ix ? 0u : token_transfer(q, &q->pats[parent], sig)};
   uint8_t *bytes = NULL;
   int rc = serialize(q, &p, in, n, ix, len, &bytes);
   if (rc != TRJITT_GPU_OK) return rc;
@@ -1175,8 +1355,8 @@ int trjitt_gpu_quote_set_probes(trjitt_gpu_quote_t *q, uint32_t tmpl, const uint
 /* ---------------------------------------------------------------- program-address memo */
 
 static uint32_t memo_hash(const uint32_t *key, uint32_t kw) {
-  uint32_t h = 0x811c9dc5u;
-  for (uint32_t k = 0; k < kw; k++) { h = (h ^ key[k]) * 0x01000193u; h ^= h >> 15; }
+  uint32_t h = 0x811c9dc5u; /* memoMix() in aco_runtime.glsl: a sum, so that words may come in any order */
+  for (uint32_t k = 0; k < kw; k++) { uint32_t v = (key[k] + k * 0x9e3779b1u) * 0x85ebca6bu; h += (v ^ (v >> 15)) * 0xc2b2ae35u; }
   return h | 1u;
 }
 
@@ -1217,6 +1397,29 @@ static uint32_t memo_harvest(trjitt_gpu_quote_t *q, const uint32_t *queue) {
   return added;
 }
 
+/* ---------------------------------------------------------------- transfer costs */
+
+/* Take over what finishCpi() posted about transfers it compared (ACO_COST_* in aco_jit.h). One
+   disagreement, about the units or about anything written, and the class always runs the callee. */
+static void costs_harvest(trjitt_gpu_quote_t *q, const uint32_t *post) {
+  for (uint32_t s = 0; s < ACO_COST_SLOTS; s++) {
+    if (!post[s]) continue;
+    uint32_t vec = (post[s] - 1u) >> 1, cls = (post[s] - 1u) & 1u, i = 0;
+    uint32_t most = post[ACO_COST_SLOTS + 2u * s], least = ~post[ACO_COST_SLOTS + 2u * s + 1u];
+    while (i < q->n_pats && q->pats[i].vec != vec) i++;
+    if (i == q->n_pats || !q->pats[i].transfer) continue;
+    uint32_t at = q->pats[i].transfer + 12u + cls, was = *tw(q, at);
+    uint32_t now = most == 0xffffffffu || most - 1u != least || (was && was != most) ? 0xffffffffu : most;
+    poke(q, at, &now, 1);
+  }
+}
+
+static int any_word(const uint32_t *w, uint32_t n) {
+  uint32_t any = 0;
+  for (uint32_t i = 0; i < n; i++) any |= w[i];
+  return any != 0u;
+}
+
 /* ---------------------------------------------------------------- running */
 
 static uint32_t frame_words(const trjitt_gpu_quote_t *q) {
@@ -1242,7 +1445,7 @@ static int size_arena(trjitt_gpu_quote_t *q, arena_t *a, uint32_t max_lanes, int
     uint64_t lanes = (uint64_t)per * a->levels;
     uint64_t ctrl = lanes * ((uint64_t)stride + a->trace_words);
     uint64_t lists = ctrl + (uint64_t)MAX_ROUNDS * (4u + 4u * S);
-    uint64_t args = (lists + (uint64_t)S * (lanes / 32u) + ACO_CTRL_REQUEST_WORDS + ACO_MEMO_QUEUE_WORDS + 3u) & ~3ull;
+    uint64_t args = (lists + (uint64_t)S * (lanes / 32u) + ACO_POST_WORDS + 3u) & ~3ull;
     uint64_t total = (args + (uint64_t)per * 24u) * 4u;
     if (total > cap && bufs < MAX_ARENAS && !trace && (uint64_t)bufs * total <= q->o.lane_bytes) {
       /* too many lanes for one buffer, but not for lane_bytes: the same lanes over one buffer more */
@@ -1357,12 +1560,6 @@ static int has_layout(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *si
   return 0;
 }
 
-static int queued_memo(const uint32_t *queue) {
-  uint32_t any = 0;
-  for (uint32_t i = 0; i < ACO_MEMO_QUEUE_SLOTS; i++) any |= queue[i];
-  return any != 0u;
-}
-
 /* Sizes and offsets of a batch of n lanes over K lane buffers, all full but the last. What comes back
    in q->down: every receipt, then per buffer its control blocks and its requests. */
 typedef struct {
@@ -1378,13 +1575,13 @@ static shape_t shape_of(const trjitt_gpu_quote_t *q, const arena_t *a, uint32_t 
   h.G = h.lanes / 32u;
   h.rcpt_bytes = (VkDeviceSize)n * 64u;
   h.ctrl_bytes = (VkDeviceSize)MAX_ROUNDS * h.block * 4u;
-  h.req_bytes  = (ACO_CTRL_REQUEST_WORDS + ACO_MEMO_QUEUE_WORDS) * 4u;
+  h.req_bytes  = ACO_POST_WORDS * 4u;
   h.req_word   = a->lists + h.S * h.G;
   return h;
 }
 
 /* Record R rounds over lanes [0, n) of `a`, building them from the arguments in q->up when `fresh` */
-static int record_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile, int fresh, uint32_t R) {
+static int record_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile, int fresh, uint32_t R, const uint64_t *plan) {
   const shape_t h = shape_of(q, a, n, profile);
   const uint32_t S = h.S, K = h.K, lanes = h.lanes, G = h.G, block = h.block, req_word = h.req_word;
   const VkDeviceSize rcpt_bytes = h.rcpt_bytes, ctrl_bytes = h.ctrl_bytes, req_bytes = h.req_bytes;
@@ -1411,10 +1608,12 @@ static int record_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profi
       vkCmdCopyBuffer(q->cmd, q->up.handle, a->buf[k].handle, 1, &cp);
     }
     for (uint32_t r = 0; r < R; r++) {
+      ctrl_init[3] = r;
       vkCmdUpdateBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)(a->ctrl + r * block) * 4u, block * 4u, ctrl_init);
     }
     vkCmdFillBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)req_word * 4u, 4, 0);
     vkCmdFillBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)(req_word + ACO_CTRL_REQUEST_WORDS) * 4u, ACO_MEMO_QUEUE_SLOTS * 4u, 0);
+    vkCmdFillBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)(req_word + ACO_CTRL_REQUEST_WORDS + ACO_MEMO_QUEUE_WORDS) * 4u, ACO_COST_WORDS * 4u, 0);
   }
   barrier(q, XFER, VK_ACCESS_TRANSFER_WRITE_BIT, CS, CS_RW);
   if (fresh) {
@@ -1443,6 +1642,7 @@ static int record_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profi
     barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, CS_RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     q->round = q->round % 255u + 1u;
     for (uint32_t s = 0; s < S; s++) {
+      if (plan && !((plan[r] >> s) & 1u)) continue;
       VkPipeline p = s == 0 ? (profile ? q->profile_tier0 : q->fixed[P_TIER0])
                    : s == S - 1u ? q->fixed[P_CPI] : s == S - 2u ? q->fixed[P_CRYPTO] : q->stage[s];
       c.lane_base = a->lists + s * G;
@@ -1481,6 +1681,30 @@ static int record_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profi
 #undef IN_BUF
 }
 
+/* Rounds for the next fresh batch, and its plan if it gets one */
+static uint32_t plan_batch(trjitt_gpu_quote_t *q, int profile, const uint64_t **plan) {
+  *plan = NULL;
+  if (profile) return MAX_ROUNDS;
+  if (q->plan_rounds && !q->plan_pause) { *plan = q->plan; return q->plan_rounds; }
+  if (q->plan_pause) q->plan_pause--;
+  return q->rounds_hint < 2u ? 2u : q->rounds_hint > MAX_ROUNDS ? MAX_ROUNDS : q->rounds_hint;
+}
+
+/* A batch recorded in full finished in its one command buffer: add what its rounds used */
+static void plan_learn(trjitt_gpu_quote_t *q, const uint64_t *used, uint32_t rounds) {
+  for (uint32_t r = q->plan_rounds; r < rounds; r++) q->plan[r] = 0;
+  for (uint32_t r = 0; r < rounds; r++) q->plan[r] |= used[r];
+  if (rounds > q->plan_rounds) q->plan_rounds = rounds;
+}
+
+/* A planned batch did not finish: learn from full ones again, for longer each time */
+static void plan_missed(trjitt_gpu_quote_t *q) {
+  if (q->plan_misses < 8u) q->plan_misses++;
+  q->plan_pause = 1u << q->plan_misses;
+}
+
+static void plan_forget(trjitt_gpu_quote_t *q) { q->plan_rounds = q->plan_pause = q->plan_misses = 0; }
+
 /* Run lanes [0, n) of `a`, whose arguments are in q->up, to their final status */
 static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile, trjitt_gpu_stats_t *st) {
   const shape_t h = shape_of(q, a, n, profile);
@@ -1490,9 +1714,10 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
   uint32_t total_rounds = 0, idle_submits = 0;
   uint64_t last_progress = UINT64_MAX;
   for (int fresh = 1;; fresh = 0) {
-    uint32_t R = q->rounds_hint < 2u ? 2u : q->rounds_hint > MAX_ROUNDS ? MAX_ROUNDS : q->rounds_hint;
-    if (profile) R = MAX_ROUNDS;
-    TRY(record_batch(q, a, n, profile, fresh, R));
+    const uint64_t *plan = NULL;
+    uint64_t used[MAX_ROUNDS] = {0};
+    uint32_t R = fresh ? plan_batch(q, profile, &plan) : MAX_ROUNDS;
+    TRY(record_batch(q, a, n, profile, fresh, R, plan));
     TRY(finish(q));
 
     uint64_t t[3];
@@ -1526,9 +1751,13 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
         if (q->o.round_timing) for (uint32_t s = 0; s < S; s++) q->round_log[q->n_round_log + r].groups[s] += ctrl[r * block + 4u + 4u * s];
         if (ctrl[r * block] == 0u) continue;
         if (r + 1u > ran) ran = r + 1u;
-        for (uint32_t s = 0; s < S && s < 64u; s++) st->stage_groups[s] += ctrl[r * block + 4u + 4u * s];
+        for (uint32_t s = 0; s < S && s < 64u; s++) {
+          st->stage_groups[s] += ctrl[r * block + 4u + 4u * s];
+          if (ctrl[r * block + 4u + 4u * s]) used[r] |= 1ull << s;
+        }
       }
-      quiet &= !req[0] && !queued_memo(req + ACO_CTRL_REQUEST_WORDS);
+      const uint32_t *memo = req + ACO_CTRL_REQUEST_WORDS, *costs = memo + ACO_MEMO_QUEUE_WORDS;
+      quiet &= !req[0] && !any_word(memo, ACO_MEMO_QUEUE_SLOTS) && !any_word(costs, ACO_COST_SLOTS);
       uint32_t asked = req[0] < 8u ? req[0] : 8u;
       for (uint32_t i = 0; i < asked; i++) {
         const uint32_t *w = req + 1u + 68u * i;
@@ -1539,7 +1768,8 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
         TRY(build_layout(q, parent, w + 1));
         built++;
       }
-      st->memo_added += memo_harvest(q, req + ACO_CTRL_REQUEST_WORDS);
+      st->memo_added += memo_harvest(q, memo);
+      costs_harvest(q, costs);
     }
     if (q->o.round_timing) q->n_round_log += R;
     total_rounds += ran;
@@ -1553,7 +1783,9 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
       uint32_t s = res[i].status;
       open += (s >= ACO_STATUS_YIELD_SYSCALL && s != ACO_STATUS_NEEDS_CPU) ? 1u : 0u;
     }
+    if (fresh && plan && open) plan_missed(q);
     if (!open) {
+      if (fresh && !profile && !plan) plan_learn(q, used, ran);
       if (fresh && !profile) q->rounds_hint = ran + 1u;
       else if (!profile) q->rounds_hint = total_rounds + 1u;
       if (total_rounds > st->rounds) st->rounds = total_rounds;
@@ -1661,7 +1893,8 @@ static int read_clean(trjitt_gpu_quote_t *q, uint32_t n, uint32_t R, trjitt_gpu_
       if (r + 1u > ran) ran = r + 1u;
       for (uint32_t s = 0; s < h.S && s < 64u; s++) st->stage_groups[s] += ctrl[r * h.block + 4u + 4u * s];
     }
-    quiet &= !req[0] && !queued_memo(req + ACO_CTRL_REQUEST_WORDS);
+    const uint32_t *memo = req + ACO_CTRL_REQUEST_WORDS;
+    quiet &= !req[0] && !any_word(memo, ACO_MEMO_QUEUE_SLOTS) && !any_word(memo + ACO_MEMO_QUEUE_WORDS, ACO_COST_SLOTS);
   }
   const aco_quote_result_t *res = (const aco_quote_result_t *)(const void *)q->down.map;
   for (uint32_t i = 0; i < n; i++) open |= res[i].status >= ACO_STATUS_YIELD_SYSCALL && res[i].status != ACO_STATUS_NEEDS_CPU;
@@ -1684,7 +1917,7 @@ static void deliver(const trjitt_gpu_quote_t *q, uint32_t at, uint32_t n, trjitt
    whatever was queued behind it, again is exact. */
 static int submit_stream(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *reqs, uint32_t n, trjitt_gpu_receipt_t *out,
                          trjitt_gpu_stats_t *st, uint32_t *done) {
-  struct { uint32_t at, n, R; } fly[2]; /* fly[0] is the older one */
+  struct { uint32_t at, n, R; int planned; } fly[2]; /* fly[0] is the older one */
   uint32_t in = 0, next = *done;
   int rc = TRJITT_GPU_OK, clean = 1;
   uint64_t first = 0, last = 0, span[2];
@@ -1692,14 +1925,15 @@ static int submit_stream(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *re
   while (in || (clean && next < n)) {
     while (rc == TRJITT_GPU_OK && clean && in < 2u && next < n) {
       uint32_t m = n - next < room ? n - next : room;
-      uint32_t R = q->rounds_hint < 2u ? 2u : q->rounds_hint > MAX_ROUNDS ? MAX_ROUNDS : q->rounds_hint;
+      const uint64_t *plan = NULL;
+      uint32_t R = plan_batch(q, 0, &plan);
       if (in) swap_slots(q); /* the older batch becomes the spare; record into the free slot */
       rc = stage_args(q, reqs, q->order + next, m);
-      if (rc == TRJITT_GPU_OK) rc = record_batch(q, &q->arena, m, 0, 1, R);
+      if (rc == TRJITT_GPU_OK) rc = record_batch(q, &q->arena, m, 0, 1, R, plan);
       if (rc == TRJITT_GPU_OK) rc = launch(q);
       if (in) swap_slots(q); /* the current slot is always the older batch */
       if (rc != TRJITT_GPU_OK) break;
-      fly[in].at = next; fly[in].n = m; fly[in].R = R;
+      fly[in].at = next; fly[in].n = m; fly[in].R = R; fly[in].planned = plan != NULL;
       in++;
       next += m;
     }
@@ -1715,6 +1949,8 @@ static int submit_stream(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *re
         *done = fly[0].at + fly[0].n;
         st->dispatches++;
         deliver(q, fly[0].at, fly[0].n, out);
+      } else if (fly[0].planned) {
+        plan_missed(q);
       }
     }
     q->last_lanes = fly[0].n;
@@ -2090,7 +2326,9 @@ static int compile_all(trjitt_gpu_quote_t *q, compile_t *c, const trjitt_gpu_quo
       j->view.hot_pc_bitmap = j->bitmap;
       j->view.leaders = lead;
       j->opts = (aco_emit_opts_t){.mode = ACO_EMIT_TIER1_ACO_HOT, .max_sb_insns = 48, .enable_cow_slabs = 1, .enable_pda_memo = 1,
-                                  .stage = j->stage, .out_entries = j->entries};
+                                  .stage = j->stage, .out_entries = j->entries, .prog_table_index = p,
+                                  .zones = {q->o.stack_bytes / 4u, q->o.heap_bytes / 4u, frame_words(q), q->o.cow_lines},
+                                  .ro_word = (q->progs[p].insn_vec + slots) * 4u};
       j->b.q = q;
     }
     /* parts are numbered per program; stages are global */
@@ -2149,6 +2387,7 @@ int trjitt_gpu_quote_compile(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t
   free_arena(q, &c->arena);
   free(c);
   q->rounds_hint = MAX_ROUNDS;
+  plan_forget(q);
   if (rc == TRJITT_GPU_OK) save_cache(q);
   if (out_info) *out_info = info;
   return rc;

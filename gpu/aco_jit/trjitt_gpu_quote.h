@@ -54,7 +54,7 @@ typedef struct {
   uint32_t    stack_bytes;      /* per call level, up to 256 KiB [65536] */
   uint32_t    heap_bytes;       /* per call level [32768] */
   uint32_t    cow_lines;        /* 64-byte overlay lines per lane for writable accounts above 16 KiB [32] */
-  uint32_t    stage_insns;      /* compiled instructions per pipeline; driver build time grows faster than linearly [512] */
+  uint32_t    stage_insns;      /* compiled instructions per pipeline; driver build time grows faster than linearly [2048] */
   uint32_t    max_stages;       /* pipelines over all programs, up to 60 [48] */
   uint32_t    compile_threads;  /* [4] */
   uint64_t    program_bytes;    /* device memory for programs [256 MiB] */
@@ -62,6 +62,7 @@ typedef struct {
   uint64_t    lane_bytes;       /* cap on lane state, all buffers together; lanes per dispatch shrink to fit [3.5 GiB] */
   uint8_t     clock[40];        /* Clock sysvar as sol_get_clock_sysvar writes it */
   uint8_t     rent[24];         /* Rent sysvar as sol_get_rent_sysvar writes it */
+  uint32_t    no_inline_transfers; /* 1: run the token program for every transfer, even one the CPI service can do itself [0] */
   uint32_t    round_timing;     /* 1: a device timestamp per scheduler round, for trjitt_gpu_quote_round [0] */
   const char *trace_dump;       /* file trjitt_gpu_quote_compile writes the recorded execution to, for analysis [none] */
 } trjitt_gpu_quote_options_t;

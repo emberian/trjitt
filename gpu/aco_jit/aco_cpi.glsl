@@ -62,6 +62,88 @@ bool systemTransfer(uint table, uint n, uint64_t data, uint len) {
     return true;
 }
 
+// A plain token transfer between two of the caller's accounts, without running the callee.
+//
+// The host writes a description into a callee layout when the callee is one of the two token programs
+// by the SHA-256 of its ELF, and the layout's accounts, privileges and extensions leave the program
+// one thing to do (token_transfer in trjitt_gpu_quote.c). uvec4s from `d`:
+//   0: 1 fee | 2 native (lamports move too), conditions, amount words of source and destination
+//   1: source's lamports and their snapshot, the destination's
+//   2: byte of the destination's withheld fee, basis points, maximum fee (u64)
+//   3: 1 + units of a transfer whose fee is below the maximum, at the maximum; 0 not known yet,
+//      0xffffffff never use
+//   4: instruction tag | decimals << 8, mask of the two
+//   5..: conditions (word, mask, value): the lane has to hold these for the transfer to succeed the
+//      usual way
+// All words are the caller's, relative to ZONE_PRIV. What is not a plain successful transfer runs in
+// the callee as before.
+//
+// What a transfer costs depends on its amount only in the ways excluded or told apart here (0, a
+// product no longer than the divisor, the fee at, below or above the maximum): quote_bench --suites k
+// sweeps the amounts. The units themselves are not written down anywhere: the first calls through a layout run the callee, and
+// finishCpi compares each with what this function makes of the same call (`learn`), to the last
+// word the callee could write. The host allows the short cut once all of them agree.
+//
+// `ix` holds the first three words of the instruction data. Returns 1 + units after applying the
+// transfer, or 0 with nothing changed; with `learn`, 1 for applied. `cls` is the class of its cost.
+const uint TF_FEE = 1u, TF_NATIVE = 2u;
+uint tokenTransfer(uint d, uvec3 ix, bool learn, out uint cls) {
+    uvec4 t0 = shared_arena[d], t1 = shared_arena[d + 1u], t2 = shared_arena[d + 2u], t3 = shared_arena[d + 3u], t4 = shared_arena[d + 4u];
+    cls = 0u;
+    uint64_t amount = pair64((ix.x >> 8) | (ix.y << 24), (ix.y >> 8) | (ix.z << 24)), fee = 0ul;
+    // 2^48 keeps the fee's product in 64 bits, where the program divides in constant time
+    if ((((ix.x & 255u) | (ix.z & 0xff00u)) & t4.y) != t4.x || amount == 0ul || amount >= (1ul << 48)) return 0u;
+    if ((t0.x & TF_FEE) != 0u) {
+        uint64_t most = pair64(t2.z, t2.w), top = amount * uint64_t(t2.y) + 9999ul;
+        if (top < 16384ul) return 0u; // no longer than the divisor in bits: the program's division goes another way
+        fee = top / 10000ul;
+        if (fee == most) return 0u;
+        if (fee > most) { fee = most; cls = 1u; }
+    }
+    uint cost = t3[cls];
+    if (learn ? cost != 0u : (cost == 0u || cost == 0xffffffffu || cu <= int64_t(cost))) return 0u;
+    uint diff = 0u;
+    [[dont_unroll]] for (uint c = 0u; c < t0.y; c += 4u) {
+        uvec4 k[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) k[j] = shared_arena[d + 5u + min(c + j, t0.y - 1u)];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) diff |= (L_LD32(ZONE_PRIV + k[j].x) & k[j].y) ^ k[j].z;
+    }
+    uint s = ZONE_PRIV + t0.z, r = ZONE_PRIV + t0.w, sl = ZONE_PRIV + t1.x, rl = ZONE_PRIV + t1.z;
+    uint64_t sb = L_LD64(s), rb = L_LD64(r), sn = L_LD64(sl), rn = L_LD64(rl), held = 0ul;
+    bool native = (t0.x & TF_NATIVE) != 0u;
+    if (diff != 0u || sb < amount || ~rb < amount || (native && (sn < amount || ~rn < amount))) return 0u;
+    if ((t0.x & TF_FEE) != 0u) {
+        uint w = ZONE_PRIV + (t2.x >> 2), sh = (t2.x & 3u) * 8u; // extensions are packed: never on a word
+        uint a = L_LD32(w), b = L_LD32(w + 1u), c = L_LD32(w + 2u);
+        held = pair64((a >> sh) | (b << (32u - sh)), (b >> sh) | (c << (32u - sh)));
+        if (~held < fee) return 0u;
+        held += fee;
+        uint lo = uint(held), hi = uint(held >> 32), keep = (1u << sh) - 1u;
+        L_ST32(w, (a & keep) | (lo << sh)); L_ST32(w + 1u, (lo >> (32u - sh)) | (hi << sh)); L_ST32(w + 2u, (c & ~keep) | (hi >> (32u - sh)));
+    }
+    L_ST64(s, sb - amount); L_ST64(r, rb + (amount - fee));
+    if (native) {
+        L_ST64(sl, sn - amount); L_ST64(ZONE_PRIV + t1.y, sn - amount);
+        L_ST64(rl, rn + amount); L_ST64(ZONE_PRIV + t1.w, rn + amount);
+    }
+    return learn ? 1u : cost;
+}
+
+// Tell the host what the callee really charged for a transfer tokenTransfer() has described
+const uint COST_SLOTS = 64u;
+void postCost(uint child, uint cls, uint units, bool wrong) {
+    uint q = cfg.laneBase + ((cfg.laneCount + 31u) >> 5) + MEMO_REQ_WORDS + MEMO_Q * (1u + MEMO_REC);
+    uint key = 1u + ((child << 1) | cls);
+    [[dont_unroll]] for (uint p = 0u; p < 8u; p++) {
+        uint slot = (((key * 0x9e3779b1u) >> 26) + p) & (COST_SLOTS - 1u);
+        uint was = atomicCompSwap(lane_w[q + slot], 0u, key);
+        if (was != 0u && was != key) continue;
+        atomicMax(lane_w[q + COST_SLOTS + 2u * slot], wrong ? 0xffffffffu : units + 1u);
+        atomicMax(lane_w[q + COST_SLOTS + 2u * slot + 1u], ~units);
+        return;
+    }
+}
+
 #ifdef ACO_PDA_MEMO
 // The signer addresses of this call, from the memo. False sends the lane to the crypto service,
 // which derives them (or refuses the call) and posts what it derived.
@@ -187,6 +269,7 @@ void armCallee(uint cb, uint child, uint prog, uint level, uint lid) {
     X_ST32(cb, 28u, 0u); X_ST32(cb, 29u, 0u); X_ST32(cb, 30u, 0u); X_ST32(cb, 31u, 1u);
     [[unroll]] for (uint k = 0u; k < 8u; k++) X_ST32(cb, HDR_STK_TOUCH + k, 0u); X_ST32(cb, HDR_HEAP_TOUCH, 0u);
     X_ST32(cb, HDR_PARENT, lid + 1u);
+    X_ST32(cb, HDR_ACCT_TOUCH, 0u); X_ST32(cb, HDR_ACCT_TOUCH_HI, 0u);
     X_ST32(cb, HDR_NEXT, 0u); X_ST32(cb, HDR_CHAIN, 0u);
     X_ST32(cb, 1u, laneWord(ACO_STATUS_YIELD_COLD, stageOf(prog, pr.z)));
 }
@@ -198,9 +281,15 @@ bool invokeCpi(uint lid) {
     uint table = ph3.x >> 2, nAcc = ph3.y, img = shared_arena[patVecOff + 2u].x;
     if (nAcc == 0u || cfg.frameWords < 512u) return decline();
     if (!charge(946u)) return false;
-    uint64_t list = rd64(r1 + (rust ? 0ul : 8ul)), n64 = rd64(r1 + 16ul), data = rd64(r1 + 24ul);
-    uint64_t len64 = rd64(r1 + (rust ? 40ul : 32ul)), key = rust ? r1 + 48ul : rd64(r1);
-    if (code != ACO_STATUS_OK || n64 > uint64_t(SIG_MAX_METAS) || len64 > 1024ul || r3 > 128ul) return decline();
+    // The instruction: Rust { accounts: ptr, cap, len; data: ptr, cap, len; program_id: [u8; 32] },
+    // C { program_id: ptr; accounts: ptr, len; data: ptr, len }
+    uint sWin, sRel, sSpan, sLen = rust ? 80u : 40u, h[10];
+    if (!resolveSpan(r1, sLen, false, sWin, sRel, sSpan) || sSpan < sLen || (sRel & 3u) != 0u) return decline();
+    winWords10(sWin, sRel >> 2, (sRel + sLen - 1u) >> 2, h);
+    uint64_t list = rust ? pair64(h[0], h[1]) : pair64(h[2], h[3]), n64 = pair64(h[4], h[5]), data = pair64(h[6], h[7]);
+    uint64_t len64 = pair64(h[8], h[9]), key = rust ? r1 + 48ul : pair64(h[0], h[1]);
+    if (rust) len64 = pair64(readWinWord(sWin, (sRel >> 2) + 10u), readWinWord(sWin, (sRel >> 2) + 11u));
+    if (n64 > uint64_t(SIG_MAX_METAS) || len64 > 1024ul || r3 > 128ul) return decline();
     uint n = uint(n64), len = uint(len64), nInfo = uint(r3);
     if (!charge(len / 250u + n * 34u / 250u + nInfo * 80u / 250u)) return false;
     if (!verifyAccounts()) return decline();
@@ -287,8 +376,14 @@ bool invokeCpi(uint lid) {
             winWords10(iWin, (iRel >> 2) + j * (iSize >> 2), iLast, v);
             uint64_t lam = pair64(v[2], v[3]), slice = pair64(v[4], v[5]), third = pair64(v[6], v[7]);
             if (rust) {
-                found = rd64(lam + 24ul) == at + 72ul && rd64(slice + 24ul) == at + 88ul &&
-                        rd64(slice + 32ul) == uint64_t(e.w) && third == at + 40ul;
+                // Rc<RefCell<&mut u64>> and Rc<RefCell<&mut [u8]>>: counts and borrow flag, then the reference
+                uint lw, lr, ls, dw, dr, ds;
+                if (!resolveSpan(lam + 24ul, 8u, false, lw, lr, ls) || !resolveSpan(slice + 24ul, 16u, false, dw, dr, ds) ||
+                    ls < 8u || ds < 16u || ((lr | dr) & 3u) != 0u) return decline();
+                uint q0 = readWinWord(lw, lr >> 2), q1 = readWinWord(lw, (lr >> 2) + 1u);
+                uint q2 = readWinWord(dw, dr >> 2), q3 = readWinWord(dw, (dr >> 2) + 1u);
+                uint q4 = readWinWord(dw, (dr >> 2) + 2u), q5 = readWinWord(dw, (dr >> 2) + 3u);
+                found = pair64(q0, q1) == at + 72ul && pair64(q2, q3) == at + 88ul && pair64(q4, q5) == uint64_t(e.w) && third == at + 40ul;
             } else {
                 found = lam == at + 72ul && slice == uint64_t(e.w) && third == at + 88ul && pair64(v[8], v[9]) == at + 40ul;
             }
@@ -333,10 +428,24 @@ bool invokeCpi(uint lid) {
     }
 
     uint cb = laneIdxOf(lid + per);
-    uvec4 c4 = shared_arena[child + 4u];
-    loadCallee(cb, child);
+    uvec4 c4 = shared_arena[child + 4u], c5 = shared_arena[child + 5u];
     uint dWin, dRel, dSpan, ixw = ZONE_PRIV + c4.z;
-    if (len != 0u && resolveSpan(data, len, false, dWin, dRel, dSpan) && dSpan >= len && (dRel & 3u) == 0u) {
+    bool whole = len != 0u && resolveSpan(data, len, false, dWin, dRel, dSpan) && dSpan >= len;
+    if (c5.x != 0u && whole) {
+        uint v[8], cls;
+        winWords8(dWin, dRel, (dRel + len - 1u) >> 2, v);
+        uint cost = tokenTransfer(c5.x, uvec3(v[0], v[1], v[2]), false, cls);
+        if (cost != 0u) {
+            cu -= int64_t(cost - 1u);
+            r0 = 0ul;
+            retDataLen = 0u;
+            L_ST32(31u, L_LD32(31u) + 1u);
+            code = ACO_STATUS_YIELD_COLD;
+            return true;
+        }
+    }
+    loadCallee(cb, child);
+    if (whole && (dRel & 3u) == 0u) {
         uint nw = len >> 2, dLast = (dRel + len - 1u) >> 2;
         [[dont_unroll]] for (uint j = 0u; j < nw; j += 8u) {
             uint v[8];
@@ -420,6 +529,7 @@ void finishCpi(uint lid, uint parentLid) {
     uint r0any = L_LD32(4u) | L_LD32(5u);
     L_ST32(HDR_PARENT, 0u);
     L_ST32(1u, laneWord(ACO_STATUS_RUNNING, 0u));
+    uint spent = X_LD32(pb, 2u) - L_LD32(2u); // of a budget that fits 32 bits whenever it is used
     X_ST32(pb, 2u, L_LD32(2u)); X_ST32(pb, 3u, L_LD32(3u));
     X_ST32(pb, 31u, X_LD32(pb, 31u) + L_LD32(31u));
     if (st == ACO_STATUS_OK && r0any != 0u) st = ACO_STATUS_PROG_ERR;
@@ -431,7 +541,25 @@ void finishCpi(uint lid, uint parentLid) {
         X_ST32(pb, 1u, laneWord(st, 0u));
         return;
     }
-    uvec4 c4 = shared_arena[patVecOff + 4u];
+    uvec4 c4 = shared_arena[patVecOff + 4u], c5 = shared_arena[patVecOff + 5u];
+    uint cls = 0u, ixw = ZONE_PRIV + c4.z;
+    if (c5.x != 0u && !chained) {
+        // Would tokenTransfer() have done the same? Let it, on the caller, and compare every word the
+        // callee may have written; the copy below then puts the callee's own results there.
+        uvec3 ix = uvec3(L_LD32(ixw), L_LD32(ixw + 1u), L_LD32(ixw + 2u));
+        laneBaseIdx = pb;
+        bool same = tokenTransfer(c5.x, ix, true, cls) != 0u;
+        laneBaseIdx = cb;
+        if (same) {
+            uint diff = L_LD32(29u) >> 16; // a transfer returns no data
+            [[dont_unroll]] for (uint e = 0u; e < c4.y; e++) {
+                uint t = c4.x + 3u * e, dst = ZONE_PRIV + sharedLoad32(t), src = ZONE_PRIV + sharedLoad32(t + 1u), c = sharedLoad32(t + 2u);
+                if ((c & RUN_BACK) == 0u) continue;
+                [[dont_unroll]] for (uint w = 0u; w < (c & RUN_LEN); w++) diff |= L_LD32(dst + w) ^ X_LD32(pb, src + w);
+            }
+            postCost(patVecOff, cls, spent, diff != 0u);
+        }
+    }
     [[dont_unroll]] for (uint e = 0u; e < c4.y; e++) {
         uint t = c4.x + 3u * e, dst = ZONE_PRIV + sharedLoad32(t), src = ZONE_PRIV + sharedLoad32(t + 1u), c = sharedLoad32(t + 2u);
         if ((c & RUN_BACK) == 0u) continue;

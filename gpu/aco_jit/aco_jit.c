@@ -490,7 +490,7 @@ typedef struct {
   uint32_t start_pc;
   uint32_t insn_first; /* index into flat insn_pcs[] */
   uint32_t insn_count; /* == coalesced CU cost of this superblock */
-  int32_t  succ[2];    /* hot intraprocedural jump/fallthrough successor sb_ids */
+  int32_t  succ[64];   /* hot intraprocedural successor sb_ids: side exits, then where its end leads, likeliest last */
   uint32_t n_succ;
   int32_t  call_cont_sb; /* same-function post-CALL/post-YIELD continuation sb_id (-1 if none) */
   int32_t  owner_fn;
@@ -610,6 +610,61 @@ static void scc_rpo_dfs(const aco_sb_t *all_sbs,
     }
   }
   post[(*post_len)++] = (int32_t)u;
+}
+
+/* Blocks of a function, or of a loop in it, stand in an order every edge follows forward, each under
+   `if (lb == its number)`. Tested one after the other, going from one block to a far one costs a
+   compare and a branch per block between them, which was most of the time of a real program. So the
+   sequence is halved again and again: `if (lb < middle) { first half } if (lb <= last) { second }`.
+   pre[i] and post[i] are the braces around item i; lo[] and hi[] its block numbers. */
+typedef struct { char *pre; uint8_t post; } nest_t;
+static int nest_items(nest_t *n, const uint32_t *lo, const uint32_t *hi, uint32_t a, uint32_t b) {
+  if (b - a <= 2u) return 1;
+  uint32_t m = (a + b) / 2u;
+  for (int k = 0; k < 2; k++) {
+    nest_t *at = &n[k ? m : a];
+    size_t len = at->pre ? strlen(at->pre) : 0u;
+    char *s = (char *)realloc(at->pre, len + 40u);
+    if (!s) return 0;
+    at->pre = s;
+    if (k) snprintf(s + len, 40u, "if (lb <= %uu) {\n", hi[b - 1u]);
+    else   snprintf(s + len, 40u, "if (lb < %uu) {\n", lo[m]);
+  }
+  n[m - 1u].post++;
+  n[b - 1u].post++;
+  return nest_items(n, lo, hi, a, m) && nest_items(n, lo, hi, m, b);
+}
+static nest_t *nest_make(aco_strbuf_t *out, const uint32_t *lo, const uint32_t *hi, uint32_t n) {
+  nest_t *t = (nest_t *)calloc(n ? n : 1u, sizeof(*t));
+  if (!t || !nest_items(t, lo, hi, 0, n)) out->oom = 1;
+  return t;
+}
+static void nest_open(aco_strbuf_t *out, const nest_t *t, uint32_t i) {
+  if (t && t[i].pre) sb_printf(out, "%s", t[i].pre);
+}
+static void nest_close(aco_strbuf_t *out, const nest_t *t, uint32_t i) {
+  for (uint32_t k = 0; t && k < t[i].post; k++) sb_printf(out, "}\n");
+}
+static void nest_free(nest_t *t, uint32_t n) {
+  for (uint32_t i = 0; t && i < n; i++) free(t[i].pre);
+  free(t);
+}
+
+/* Functions [a, b) under a tree of `if (fn_id < middle) ... else ...`: what precedes function f */
+static void fn_tree_open(aco_strbuf_t *out, uint32_t a, uint32_t b, uint32_t f) {
+  while (b - a > 1u) {
+    uint32_t m = (a + b) / 2u;
+    if (f == a) sb_printf(out, "        if (fn_id < %uu) {\n", m);
+    if (f == m) sb_printf(out, "        } else {\n");
+    if (f < m) b = m; else a = m;
+  }
+}
+static void fn_tree_close(aco_strbuf_t *out, uint32_t a, uint32_t b, uint32_t f) {
+  while (b - a > 1u) {
+    uint32_t m = (a + b) / 2u;
+    if (f == b - 1u) sb_printf(out, "        }\n");
+    if (f < m) b = m; else a = m;
+  }
 }
 
 static void emit_exit_fn_stmt(aco_strbuf_t *out, const char *ind, int in_loop) {
@@ -1240,7 +1295,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
 
   /* Step 3: Materialize superblocks & flat instruction PC array */
   uint32_t sb_cap = 0;
-  for (uint32_t i = 0; i < N; i++) if (hot_pc[i] && is_sb_start[i]) sb_cap++;
+  for (uint32_t i = 0; i < N; i++) if (hot_pc[i]) sb_cap++;
   aco_sb_t *sbs = (aco_sb_t *)calloc(sb_cap ? sb_cap : 1, sizeof(aco_sb_t));
   uint32_t *insn_pcs = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
   if (!sbs || !insn_pcs) {
@@ -1249,25 +1304,56 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
     return ACO_JIT_ERR_NOMEM;
   }
 
+  /* A superblock of a stage runs on through a jump: a branch continues into the successor taken more
+     often and leaves for the other by a side exit. That needs a successor nothing else leads to, so
+     that it is in one superblock only and no longer a place to enter. Every change of block costs a
+     search for the next one and, since blocks are far apart, instruction fetches; and accesses share
+     address windows only within a superblock. */
+  uint8_t *joins = (uint8_t *)calloc(N, 1); /* 1 reached by one jump only, 2 already in a superblock */
   uint32_t n_sb = 0, n_hot_insns = 0;
+  if (joins && opts->stage != 0u) {
+    uint8_t *preds = (uint8_t *)calloc(N, 1);
+#define PRED(p) do { int64_t _p = (p); if (preds && _p >= 0 && _p < (int64_t)N && preds[_p] < 2u) preds[_p]++; } while (0)
+    for (uint32_t pc = 0; pc < N; pc++) {
+      aco_sbpf_slot_t s = text[pc];
+      uint32_t step = s.op == 0x18u ? 2u : 1u, cls = s.op & 7u;
+      if (hot_pc[pc]) {
+        int branch = (cls == 5u || (cls == 6u && ver != 2u)) && s.op != 0x85u && s.op != 0x8du && s.op != 0x95u;
+        if (branch) PRED((int64_t)pc + 1 + s.off);
+        if (s.op != 0x05u && s.op != 0x95u) PRED((int64_t)pc + step);
+      }
+      if (s.op == 0x18u) pc++;
+    }
+#undef PRED
+    for (uint32_t pc = 0; preds && pc < N; pc++) {
+      joins[pc] = hot_pc[pc] && is_sb_start[pc] && preds[pc] == 1u && !is_resume[pc] && !is_fn_entry[pc] && !(prog->leaders && prog->leaders[pc]);
+    }
+    free(preds);
+  }
+  /* First what other code enters, then what no superblock ran on into; cutting one at max_sb can
+     leave a start behind the scan, so until there is none */
+  uint32_t pass = 0, before = 0;
+  if (joins) do {
+  before = n_sb;
   for (uint32_t pc = 0; pc < N; ) {
-    if (!hot_pc[pc] || !is_sb_start[pc]) {
+    if (!hot_pc[pc] || !is_sb_start[pc] || joins[pc] != (pass ? 1u : 0u)) {
       pc += (text[pc].op == 0x18u && pc + 1 < N) ? 2u : 1u;
       continue;
     }
+    if (pass) joins[pc] = 2u;
     uint32_t id = n_sb++;
     sb_of_pc[pc] = (int32_t)id;
     sbs[id].start_pc     = pc;
     sbs[id].insn_first   = n_hot_insns;
-    sbs[id].succ[0]      = -1;
-    sbs[id].succ[1]      = -1;
     sbs[id].n_succ       = 0;
     sbs[id].call_cont_sb = -1;
     sbs[id].owner_fn     = -1;
 
-    uint32_t cur = pc;
+    uint32_t cur = pc, joined = 1u;
     while (cur < N && hot_pc[cur]) {
-      if (cur != pc && is_sb_start[cur]) break;
+      if (!joined && is_sb_start[cur]) break;
+      if (n_hot_insns - sbs[id].insn_first == max_sb) { is_sb_start[cur] = 1; joins[cur] = joins[cur] == 2u ? 2u : 1u; break; }
+      joined = 0;
       insn_pcs[n_hot_insns++] = cur;
       aco_sbpf_slot_t s = text[cur];
       uint32_t step = (s.op == 0x18u && cur + 1 < N) ? 2u : 1u;
@@ -1277,15 +1363,42 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
         int64_t tgt = (int64_t)cur + 1 + s.off;
         if (tgt >= 0 && tgt < (int64_t)N && hot_pc[tgt]) term = 1;
       }
+      uint32_t at = cur;
       cur += step;
-      if (term) break;
+      if (!term) continue;
+      if (s.op == 0x95u || s.op == 0x85u || s.op == 0x8du || n_hot_insns - sbs[id].insn_first == max_sb) break;
+      int64_t tgt = (int64_t)at + 1 + s.off;
+      const uint32_t *hits = prog->pc_hit_counts;
+      int64_t next = cur < N && s.op != 0x05u ? (int64_t)cur : -1, go = -1;
+      if (tgt < 0 || tgt >= (int64_t)N) tgt = -1;
+      if (next >= 0 && joins[next] == 1u) go = next;
+      if (tgt >= 0 && tgt != next && joins[tgt] == 1u && (go < 0 || (hits && hits[tgt] > hits[next]))) go = tgt;
+      int64_t other = go == tgt ? next : tgt;
+      if (go < 0 || (other >= 0 && hot_pc[other] && hits && hits[other] > hits[go])) break;
+      joins[go] = 2u;
+      cur = (uint32_t)go;
+      joined = 1u;
     }
     sbs[id].insn_count = n_hot_insns - sbs[id].insn_first;
-    pc = cur;
+    pc += (text[pc].op == 0x18u && pc + 1 < N) ? 2u : 1u;
   }
+  } while (pass++ == 0u || n_sb != before);
+  if (!joins) {
+    free(hot_pc); free(is_fn_entry); free(is_sb_start); free(is_resume); free(sb_of_pc); free(sbs); free(insn_pcs);
+    return ACO_JIT_ERR_NOMEM;
+  }
+  free(joins);
 
   /* Populate intraprocedural successors & post-call continuation edges */
   for (uint32_t i = 0; i < n_sb; i++) {
+    for (uint32_t k = 0; k + 1u < sbs[i].insn_count; k++) { /* side exits */
+      uint32_t at = insn_pcs[sbs[i].insn_first + k], then = insn_pcs[sbs[i].insn_first + k + 1u];
+      aco_sbpf_slot_t s = text[at];
+      uint32_t cls = s.op & 7u;
+      if (!(cls == 5u || (cls == 6u && ver != 2u)) || s.op == 0x05u) continue;
+      int64_t out_pc = then == at + 1u ? (int64_t)at + 1 + s.off : (int64_t)at + 1;
+      if (out_pc >= 0 && out_pc < (int64_t)N && sb_of_pc[out_pc] >= 0 && sbs[i].n_succ < 62u) sbs[i].succ[sbs[i].n_succ++] = sb_of_pc[out_pc];
+    }
     uint32_t last_pc = insn_pcs[sbs[i].insn_first + sbs[i].insn_count - 1];
     aco_sbpf_slot_t s = text[last_pc];
     uint32_t step = (s.op == 0x18u) ? 2u : 1u;
@@ -1320,9 +1433,15 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
       if (tgt >= 0 && tgt < (int64_t)N && sb_of_pc[tgt] >= 0) {
         sbs[i].succ[sbs[i].n_succ++] = sb_of_pc[tgt];
       }
+      int taken = tgt >= 0 && tgt < (int64_t)N && sb_of_pc[tgt] >= 0;
       if (next_pc < N && sb_of_pc[next_pc] >= 0 &&
-          (sbs[i].n_succ == 0 || sbs[i].succ[0] != sb_of_pc[next_pc])) {
+          (!taken || sb_of_pc[tgt] != sb_of_pc[next_pc])) {
         sbs[i].succ[sbs[i].n_succ++] = sb_of_pc[next_pc];
+        /* Both orders below put what is visited last right behind this block */
+        if (taken && opts->stage != 0u && prog->pc_hit_counts && prog->pc_hit_counts[tgt] > prog->pc_hit_counts[next_pc]) {
+          sbs[i].succ[sbs[i].n_succ - 1u] = sb_of_pc[tgt];
+          sbs[i].succ[sbs[i].n_succ - 2u] = sb_of_pc[next_pc];
+        }
       }
     } else {
       if (next_pc < N && sb_of_pc[next_pc] >= 0) {
@@ -1578,7 +1697,14 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
   sb_printf(&out, "#extension GL_EXT_control_flow_attributes : require\n");
   if (slim_hot) sb_printf(&out, "#define ACO_SLIM_HOT 1\n");
-  if (opts->stage) sb_printf(&out, "#define ACO_STAGE %uu\n", opts->stage);
+  if (opts->stage) sb_printf(&out, "#define ACO_COMPILED_STAGE 1\n#define ACO_STAGE %uu\n#define ACO_PROG_IDX %uu\n#define ACO_SBPF_VER %uu\n"
+                                        "#define ACO_RO_WORD %uu\n#define ACO_RO_LEN %uu\n",
+                              opts->stage, opts->prog_table_index, ver, opts->ro_word, prog->ro_len);
+  if (opts->stage && opts->zones[0]) {
+    sb_printf(&out, "#define ACO_ZONES uvec4(%uu, %uu, %uu, %uu)\n", opts->zones[0], opts->zones[1], opts->zones[2], opts->zones[3]);
+  }
+  /* v0 and v3 programs that never write r10: frame pointers are 4 KiB apart */
+  if (opts->stage && !r10_mut) sb_printf(&out, "#define ACO_R10_BY_DEPTH 1\n");
   if (need_div64) sb_printf(&out, "#define ACO_NEED_DIV64 1\n");
   if (need_eval_alu) sb_printf(&out, "#define ACO_NEED_EVAL_ALU 1\n");
   int any_exact = 0;
@@ -1622,18 +1748,21 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "    [[dont_unroll]] for (;;) {\n");
   sb_printf(&out, "        if (mode != MODE_HOT || code != ACO_STATUS_OK) return;\n");
   sb_printf(&out, "        uint lb = next_lb;\n");
-  uint32_t n_fgroups = (n_fn + 15u) >> 4;
-  sb_printf(&out, "        switch (fn_id >> 4) {\n");
-
-  for (uint32_t fg = 0; fg < n_fgroups; fg++) {
-    sb_printf(&out, "        case %uu: {\n", fg);
-    sb_printf(&out, "            switch (fn_id & 15u) {\n");
-    uint32_t f_end = (fg * 16u + 16u < n_fn) ? (fg * 16u + 16u) : n_fn;
-    for (uint32_t f = fg * 16u; f < f_end; f++) {
-      sb_printf(&out, "            case %uu: {\n", f & 15u);
+  {
+    for (uint32_t f = 0; f < n_fn; f++) {
+      fn_tree_open(&out, 0, n_fn, f);
       sb_printf(&out, "                do {\n");
-      for (uint32_t sc = 0; sc < fns[f].n_sccs; sc++) {
+      uint32_t n_scc = fns[f].n_sccs, *scc_lo = (uint32_t *)malloc(2u * (fns[f].n_sbs + 1u) * sizeof(uint32_t));
+      if (!scc_lo) { out.oom = 1; break; }
+      uint32_t *scc_hi = scc_lo + fns[f].n_sbs + 1u;
+      for (uint32_t i = 0; i < n_scc; i++) { scc_lo[i] = fns[f].sccs[i].lb_lo; scc_hi[i] = fns[f].sccs[i].lb_hi; }
+      nest_t *outer = nest_make(&out, scc_lo, scc_hi, n_scc);
+      for (uint32_t sc = 0; sc < n_scc; sc++) {
         aco_scc_span_t span = fns[f].sccs[sc];
+        uint32_t n_in = span.lb_hi - span.lb_lo + 1u;
+        for (uint32_t i = 0; i < n_in; i++) scc_lo[i] = scc_hi[i] = span.lb_lo + i;
+        nest_t *inner = n_in > 1u ? nest_make(&out, scc_lo, scc_hi, n_in) : NULL;
+        nest_open(&out, outer, sc);
         int in_loop = span.is_loop;
         int single_loop = (in_loop && span.lb_lo == span.lb_hi);
 
@@ -1650,6 +1779,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           const aco_sb_t *sb = &sbs[sb_id];
           const char *bi = in_loop ? (single_loop ? "                        " : "                            ")
                                    : "                    ";
+          nest_open(&out, inner, l - span.lb_lo);
           if (!single_loop) {
             if (in_loop) sb_printf(&out, "                    if (lb == %uu) {\n", l);
             else         sb_printf(&out, "            if (lb == %uu) {\n", l);
@@ -2036,6 +2166,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             continue;
           }
 
+          if (op == 0x05u && !is_last) continue; /* the superblock goes on at the target */
           if (op == 0x05u) {
             terminated_explicitly = 1;
             int64_t tgt = (int64_t)ipc + 1 + s.off;
@@ -2049,11 +2180,12 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             char cond[128];
             format_jump_cond(cond, sizeof(cond), s, ver);
             if (!is_last) {
-              /* Fused cold-exit guard inside a superblock! */
-              sb_printf(&out, "%sif %s { cu += %u; pc = %uu; mode = MODE_COLD; ",
-                        bi, cond, suff_rem, (uint32_t)(tgt < 0 ? N : tgt));
-              emit_exit_fn_stmt(&out, "", in_loop);
-              sb_printf(&out, "%s}\n", bi);
+              /* A side exit, to wherever the superblock does not go on */
+              int falls = insn_pcs[sb->insn_first + idx + 1u] == next_pc;
+              sb_printf(&out, "%sif (%s%s) { cu += %u; ", bi, falls ? "" : "!", cond, suff_rem);
+              emit_edge_transition(&out, "", sbs, sb_of_pc, N, (int32_t)f, l,
+                                   span.lb_lo, span.lb_hi, in_loop, falls ? tgt : (int64_t)next_pc);
+              sb_printf(&out, "%sbreak; }\n", bi);
             } else {
               terminated_explicitly = 1;
               sb_printf(&out, "%sif %s {\n", bi, cond);
@@ -2323,7 +2455,9 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           sb_printf(&out, "%sif (lb == EXIT_FN) break;\n", bi);
           sb_printf(&out, "            }\n");
         }
+        nest_close(&out, inner, l - span.lb_lo);
       }
+      nest_free(inner, n_in);
 
       if (single_loop) {
         sb_printf(&out, "                }\n");
@@ -2335,19 +2469,14 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
         sb_printf(&out, "                if (lb == EXIT_FN) break;\n");
         sb_printf(&out, "            }\n");
       }
+      nest_close(&out, outer, sc);
     }
+      nest_free(outer, n_scc);
+      free(scc_lo);
       sb_printf(&out, "                } while (false);\n");
-      sb_printf(&out, "                break;\n");
-      sb_printf(&out, "            }\n");
+      fn_tree_close(&out, 0, n_fn, f);
     }
-    sb_printf(&out, "            default: mode = MODE_COLD; return;\n");
-    sb_printf(&out, "            }\n");
-    sb_printf(&out, "            break;\n");
-    sb_printf(&out, "        }\n");
   }
-
-  sb_printf(&out, "        default: mode = MODE_COLD; return;\n");
-  sb_printf(&out, "        }\n");
   sb_printf(&out, "        if (callAct != 0u) {\n");
   sb_printf(&out, "            uint act = callAct; callAct = 0u;\n");
   if (hot_fast_mem) {
@@ -2582,6 +2711,7 @@ int aco_jit_emit_quote_io_glsl(char **out_glsl, size_t *out_glsl_len) {
     "        L_ST32(2u, own ? ph1.z : c0);\n"
     "        L_ST32(3u, own ? ph1.w : c1);\n"
     "        [[dont_unroll]] for (uint w = 4u; w < HDR; w++) L_ST32(w, 0u);\n"
+    "        L_ST32(HDR_ACCT_TOUCH, 0xffffffffu); L_ST32(HDR_ACCT_TOUCH_HI, 0xffffffffu); // the patch may have changed a header\n"
     "        L_ST32(HDR_NEXT, ph2.z);\n"
     "        L_ST32(7u, 4u);\n"
     "        L_ST32(8u, ph0.z); L_ST32(9u, 4u + ph0.w);\n"
@@ -2636,8 +2766,7 @@ int aco_jit_emit_scheduler_glsl(char **out_glsl, size_t *out_glsl_len) {
     "    else if (st == ACO_STATUS_OK && L_LD32(HDR_NEXT) != 0u) s = stages - 1u;\n"
     "    if (lid < cfg.laneCount && s < 64u) atomicOr(wanted[s >> 5], 1u << (s & 31u));\n"
     "    barrier();\n"
-    "    if (li >= 2u) return;\n"
-    "    uint m = wanted[li];\n"
+    "    uint m = li < 2u ? wanted[li] : 0u;\n"
     "    [[dont_unroll]] while (m != 0u) {\n"
     "        uint t = li * 32u + uint(findLSB(m));\n"
     "        m &= m - 1u;\n"
@@ -2645,6 +2774,23 @@ int aco_jit_emit_scheduler_glsl(char **out_glsl, size_t *out_glsl_len) {
     "        lane_w[lane_w[cfg.laneBase + 1u] + t * groups + at] = gl_WorkGroupID.x;\n"
     "        atomicAdd(lane_w[cfg.laneBase], 1u);\n"
     "    }\n"
+    "    memoryBarrierBuffer();\n"
+    "    barrier();\n"
+    "    if (li != 0u || atomicAdd(lane_w[cfg.laneBase + 2u], 1u) != groups - 1u) return;\n"
+    "    // The last group. A round lasts as long as its slowest stage, so a few groups that fell one stage\n"
+    "    // behind all the others make every later round pay for two stages. When at least 15 of 16 groups\n"
+    "    // wait for one stage and the rest for others, that one stage sits this round out, and usually they\n"
+    "    // all meet there in the next. Once per split: word 7 says it was tried, until all are together.\n"
+    "    memoryBarrierBuffer();\n"
+    "    uint total = atomicAdd(lane_w[cfg.laneBase], 0u), most = 0u, at = 0u;\n"
+    "    [[dont_unroll]] for (uint t = 0u; t < stages; t++) {\n"
+    "        uint c = atomicAdd(lane_w[cfg.laneBase + 4u + 4u * t], 0u);\n"
+    "        if (c > most) { most = c; at = t; }\n"
+    "    }\n"
+    "    if (most == total) return;\n"
+    "    uint tried = lane_w[cfg.laneBase + 3u] != 0u ? lane_w[cfg.laneBase - (4u + 4u * stages) + 7u] : 0u;\n"
+    "    if (tried == 0u && most * 16u >= total * 15u) lane_w[cfg.laneBase + 4u + 4u * at] = 0u;\n"
+    "    lane_w[cfg.laneBase + 7u] = 1u;\n"
     "}\n", out_glsl, out_glsl_len);
 }
 

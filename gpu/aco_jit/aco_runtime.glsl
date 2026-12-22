@@ -24,6 +24,20 @@ layout(push_constant) uniform PushCfg {
     uint flagsAndProg;
 } cfg;
 
+// Fixed for the life of a context, so compiled stages have them as constants
+#ifdef ACO_ZONES
+const uvec4 k_zones = ACO_ZONES;
+#define STACK_WORDS k_zones.x
+#define HEAP_WORDS  k_zones.y
+#define FRAME_WORDS k_zones.z
+#define COW_LINES   k_zones.w
+#else
+#define STACK_WORDS cfg.stackWords
+#define HEAP_WORDS  cfg.heapWords
+#define FRAME_WORDS cfg.frameWords
+#define COW_LINES   cfg.cowLines
+#endif
+
 layout(std430, binding = 0) readonly buffer ProgArena   { uvec4 prog_arena[]; };
 layout(std430, binding = 1) readonly buffer SharedArena { uvec4 shared_arena[]; };
 layout(std430, binding = 2) buffer          LaneArena   { uint  lane_w[]; };
@@ -82,16 +96,17 @@ const uint EXIT_FN                  = 0xffffffffu;
 const uint HDR = 48u; // lane header words (aco_continuation_t)
 const uint HDR_STK_TOUCH = 40u /* 8 words */, HDR_HEAP_TOUCH = 33u, HDR_TRACE = 35u,
            HDR_PARENT = 36u; // 1 + the lane waiting on this one (0: a root call)
+const uint HDR_ACCT_TOUCH = 32u, HDR_ACCT_TOUCH_HI = 37u; // see markHeader
 const uint HDR_NEXT = 38u, HDR_CHAIN = 39u; // the transaction's next top-level call; waiting for it
 const uint GUEST_STACK_BYTES = 262144u;
 const uint ZONE_STACK = HDR;
 #ifndef ACO_STAGE
 #define ACO_STAGE 0u // the scheduler stage this shader is; 0 is Tier-0
 #endif
-#define ZONE_FRAMES   (HDR + cfg.stackWords)
-#define ZONE_PRIV     (HDR + cfg.stackWords + cfg.frameWords)
-#define ZONE_HEAP     (HDR + cfg.stackWords + cfg.frameWords + cfg.privWords)
-#define ZONE_COW      (HDR + cfg.stackWords + cfg.frameWords + cfg.privWords + cfg.heapWords)
+#define ZONE_FRAMES   (HDR + STACK_WORDS)
+#define ZONE_PRIV     (HDR + STACK_WORDS + FRAME_WORDS)
+#define ZONE_HEAP     (HDR + STACK_WORDS + FRAME_WORDS + cfg.privWords)
+#define ZONE_COW      (HDR + STACK_WORDS + FRAME_WORDS + cfg.privWords + HEAP_WORDS)
 #define L_IDX(w)      (laneBaseIdx + ((w) << 5))
 #define L_LD32(w)     (lane_w[L_IDX(w)])
 #define L_ST32(w, v)  (lane_w[L_IDX(w)] = (v))
@@ -106,16 +121,35 @@ const uint ZONE_STACK = HDR;
 uint laneWord(uint status, uint stage) { return status | (stage << 8) | (ROUND << 16); }
 bool thisRound(uint word)              { return ROUND != 0u && ((word >> 16) & 255u) == ROUND; }
 
-uint64_t r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10;
+// Registers decide how many waves a SIMD can hold, and a batch slows down by half once its groups no
+// longer all fit (16,384 lanes are 6.4 waves per SIMD on a Radeon RX 6750 XT). A compiled stage runs
+// one program, so what depends on the program alone is a constant there, r10 follows from the call
+// depth unless the program can change it, and what a stage never changes stays in the lane header.
+uint64_t r0, r1, r2, r3, r4, r5, r6, r7, r8, r9;
+#ifdef ACO_R10_BY_DEPTH
+#define r10 (0x200000000ul + (uint64_t(depth + 1u) << 12))
+#else
+uint64_t r10;
+#endif
 int64_t  cu;
 uint     pc, depth, code, mode, fn_id, next_lb;
 uint     pendingSysId, pendingSysHash, pendingNextMode;
 uint64_t memAddr, memVal;     // MODE_MEM: one load (into register memReg) or store (memReg == 16) of
 uint     memSize, memReg;     // memSize bytes that the window resolvers cannot serve
-uint     heapTop, retDataLen, cowCount, cowBloom, vmCalls, yieldInfo, cpiLevel;
-uint     progIdx, sbpfVer, patVecOff, lutVecOff, laneBaseIdx, roWordOff, roLen;
+uint     heapTop, retDataLen, cowCount, cowBloom, yieldInfo;
+uint     patVecOff, lutVecOff, laneBaseIdx;
+#ifdef ACO_COMPILED_STAGE
+#define progIdx   ACO_PROG_IDX
+#define sbpfVer   ACO_SBPF_VER
+#define roWordOff ACO_RO_WORD
+#define roLen     ACO_RO_LEN
+#define cpiLevel  (L_LD32(27u) >> 24)
+#else
+uint     progIdx, sbpfVer, roWordOff, roLen, vmCalls, cpiLevel;
+#endif
 uint64_t stkTouch[4];         // chunks of the lane's stack written since they were last zero
 uint     heapTouch;           // the same for the heap
+uint64_t acctTouch;           // see markHeader
 bool     coldOnly;            // this lane's next step belongs to Tier-0 even if `pc` is a hot entry
 
 // The lane this invocation runs: its own index, or a member of a listed 32-lane group.
@@ -128,8 +162,8 @@ uint laneId() {
 // smallest power of two >= 64 words that covers the zone in that many bits. Every store into the
 // stack or heap marks its chunks, and a lane's next call clears exactly the marked ones.
 uint touchShift(uint zoneWords, int logBits) { return uint(max(6, findMSB(max(zoneWords, 2u) - 1u) + 1 - logBits)); }
-#define STK_SHIFT  touchShift(cfg.stackWords, 8)
-#define HEAP_SHIFT touchShift(cfg.heapWords, 5)
+#define STK_SHIFT  touchShift(STACK_WORDS, 8)
+#define HEAP_SHIFT touchShift(HEAP_WORDS, 5)
 uint touchRange(uint firstWord, uint lastWord, uint sh) {
     uint a = firstWord >> sh;
     return ((2u << ((lastWord >> sh) - a)) - 1u) << a;
@@ -162,9 +196,9 @@ void clearChunks(uint zone, uint zoneWords, uint mask, uint sh) {
 void clearTouched() {
     [[unroll]] for (uint k = 0u; k < 8u; k++) {
         uint m = L_LD32(HDR_STK_TOUCH + k), at = (32u * k) << STK_SHIFT;
-        if (m != 0u) clearChunks(ZONE_STACK + at, cfg.stackWords - at, m, STK_SHIFT);
+        if (m != 0u) clearChunks(ZONE_STACK + at, STACK_WORDS - at, m, STK_SHIFT);
     }
-    clearChunks(ZONE_HEAP, cfg.heapWords, L_LD32(HDR_HEAP_TOUCH), HEAP_SHIFT);
+    clearChunks(ZONE_HEAP, HEAP_WORDS, L_LD32(HDR_HEAP_TOUCH), HEAP_SHIFT);
 }
 
 uint64_t pair64(uint lo, uint hi) { return uint64_t(lo) | (uint64_t(hi) << 32); }
@@ -197,11 +231,22 @@ void copyFromShared(uint dst, uint src, uint n) {
 // balance. Account table entry a: (input offset, header word, bit 0 signer | 1 writable |
 // 2 executable | 3 owned | 4 data in overlay lines | first index << 8, data length), (snapshot word, and the
 // first three words of the key for the CPI service's search), header and snapshot words relative to ZONE_PRIV.
+//
+// Only accounts whose header a store may have reached since the last look (markHeader) can fail, or
+// count towards the balance: the others hold what their snapshot says. An account that passed is
+// taken off the mask unless its lamports moved. The lane is parked, so the mask is in its header.
 bool verifyAccounts() {
     uvec4 ph3 = shared_arena[patVecOff + 3u];
     uint img = shared_arena[patVecOff + 2u].x;
+    uint mask[2] = uint[](L_LD32(HDR_ACCT_TOUCH), L_LD32(HDR_ACCT_TOUCH_HI)), left[2] = uint[](0u, mask[1] & 0x80000000u);
     uint64_t net = 0ul;
     [[dont_unroll]] for (uint a = 0u; a < ph3.y; a++) {
+        if (a < 63u) { // on to the next marked account; bit 63 stands for all from 63 on
+            uint rest = mask[a >> 5] >> (a & 31u);
+            if (rest == 0u) { a |= 31u; continue; }
+            a += uint(findLSB(rest));
+        }
+        if (a >= ph3.y || (a >= 63u && (mask[1] >> 31) == 0u)) break;
         uvec4 e = shared_arena[(ph3.x >> 2) + 2u * a];
         if ((e.z >> 8) != a) continue;
         // unrolled: the 36 loads of an account are in flight together
@@ -212,9 +257,12 @@ bool verifyAccounts() {
         if (diff != 0u) return false;
         uint64_t was = L_LD64(ZONE_PRIV + shared_arena[(ph3.x >> 2) + 2u * a + 1u].x), now = L_LD64(ZONE_PRIV + e.y + 18u);
         if (was != now && ((e.z & 2u) == 0u || (now < was && (e.z & 8u) == 0u))) return false;
+        if (was != now && a < 63u) left[a >> 5] |= 1u << (a & 31u);
         net += now - was;
     }
-    return net == 0ul;
+    if (net != 0ul) return false;
+    L_ST32(HDR_ACCT_TOUCH, left[0]); L_ST32(HDR_ACCT_TOUCH_HI, left[1]);
+    return true;
 }
 
 // The quote I/O kernel (ACO_QUOTE_IO) uses only the arena layout above; the VM follows.
@@ -254,41 +302,89 @@ uint64_t highProduct(uint64_t a, uint64_t b, bool signedOp) {
 // The end of ZONE_FRAMES holds, from the top down: published return data (program id + 1,024
 // bytes, 264 words), the hash message buffer (144 words) and the signers a CPI derived (32 words).
 // Smaller zones leave the later parts out; call records stay below whatever is there.
-#define FRAME_RESERVE (cfg.frameWords >= 512u ? 440u : (cfg.frameWords >= 264u ? 264u : 0u))
-#define HASH_SCRATCH  (ZONE_FRAMES + cfg.frameWords - ((cfg.frameWords >= 408u) ? 408u : 144u))
-#define SIGNER_BASE   (ZONE_FRAMES + cfg.frameWords - 440u)
+#define FRAME_RESERVE (FRAME_WORDS >= 512u ? 440u : (FRAME_WORDS >= 264u ? 264u : 0u))
+#define HASH_SCRATCH  (ZONE_FRAMES + FRAME_WORDS - ((FRAME_WORDS >= 408u) ? 408u : 144u))
+#define SIGNER_BASE   (ZONE_FRAMES + FRAME_WORDS - 440u)
+
+#ifdef ACO_COMPILED_STAGE
+// The innermost call record of a compiled stage stays in registers until another call needs the
+// place: most calls return before that and need no load. spillFrame() writes the registers where a
+// record belongs, for the next call and before the lane leaves the shader.
+uint64_t top6, top7, top8, top9;
+uint     topHint;
+bool     topHeld;
+void spillFrame() {
+    if (!topHeld) return;
+    topHeld = false;
+    uint base = ZONE_FRAMES + (depth - 1u) * 12u;
+    L_ST64(base + 0u, top6);
+    L_ST64(base + 2u, top7);
+    L_ST64(base + 4u, top8);
+    L_ST64(base + 6u, top9);
+}
+#endif
 
 bool pushCallFrame(uint retPc, uint hotHint) {
     if (depth >= 63u) { code = ACO_STATUS_CALL_DEPTH; return false; }
     bool bump = (sbpfVer == 0u || sbpfVer == 3u);
-    if ((depth + 1u) * 12u > cfg.frameWords - FRAME_RESERVE ||
-        (bump && (depth + 2u) * 1024u > cfg.stackWords)) {
+    if ((depth + 1u) * 12u > FRAME_WORDS - FRAME_RESERVE ||
+        (bump && (depth + 2u) * 1024u > STACK_WORDS)) {
         code = ACO_STATUS_NEEDS_CPU;
         return false;
     }
+#ifdef ACO_COMPILED_STAGE
+    spillFrame();
+    top6 = r6; top7 = r7; top8 = r8; top9 = r9;
+    topHint = hotHint;
+    topHeld = true;
+#else
     uint base = ZONE_FRAMES + depth * 12u;
     L_ST64(base + 0u, r6);
     L_ST64(base + 2u, r7);
     L_ST64(base + 4u, r8);
     L_ST64(base + 6u, r9);
-    L_ST64(base + 8u, r10);
-    L_ST32(base + 10u, retPc);
-    L_ST32(base + 11u, hotHint);
+#endif
+    L_ST64(ZONE_FRAMES + depth * 12u + 8u, r10);
+    L_ST32(ZONE_FRAMES + depth * 12u + 10u, retPc);
+    L_ST32(ZONE_FRAMES + depth * 12u + 11u, hotHint);
     depth++;
+#ifndef ACO_R10_BY_DEPTH
     if (bump) r10 += 4096ul;
+#endif
     return true;
 }
 
 uint popCallFrame() {
     depth--;
+#ifdef ACO_COMPILED_STAGE
+    if (topHeld) {
+        topHeld = false;
+        r6 = top6; r7 = top7; r8 = top8; r9 = top9;
+#ifndef ACO_R10_BY_DEPTH
+        r10 = L_LD64(ZONE_FRAMES + depth * 12u + 8u);
+#endif
+        if ((topHint >> 24) != ACO_STAGE) pc = L_LD32(ZONE_FRAMES + depth * 12u + 10u); // else it goes on by the hint
+        return topHint;
+    }
+#endif
     uint base = ZONE_FRAMES + depth * 12u;
     r6  = L_LD64(base + 0u);
     r7  = L_LD64(base + 2u);
     r8  = L_LD64(base + 4u);
     r9  = L_LD64(base + 6u);
+#ifndef ACO_R10_BY_DEPTH
     r10 = L_LD64(base + 8u);
+#endif
     pc  = L_LD32(base + 10u);
     return L_LD32(base + 11u);
+}
+
+// A store that starts `rel` bytes into an input segment. `info` of a lane-private segment: bits 8..15
+// are 1 + the account whose header it holds (at most 63, which then means "63 or later"; 0: none),
+// bits 16..29 the offset at which that header ends.
+void markHeader(bool isInput, uint rel, uint info) {
+    uint k = (info >> 8) & 255u;
+    acctTouch |= (isInput && k != 0u && rel < ((info >> 16) & 0x3fffu)) ? (1ul << ((k - 1u) & 63u)) : 0ul;
 }
 
 #if !defined(ACO_TIER0_ONLY) || defined(ACO_PROFILE)
@@ -307,32 +403,41 @@ uint popCallFrame() {
 // lays an account's writable 96-byte header and its data side by side: [2*page] is the first
 // segment that overlaps the page and [2*page + 1] the second (length 0 when there is none).
 // x = segment start, y = byte length, z = ZONE_PRIV word offset (bit 31: backed by the shared
-// arena at word z & 0x7fffffff instead), w = bit 0 writable, bit 31 COW slab with the segment
-// tag in bits 24..30. The page index is clamped so both loads are unconditional.
-uvec4 inputSeg(uint lo) {
-    uint e = lutVecOff + 2u * min(lo >> 11, 511u);
-    uvec4 a = shared_arena[e], b = shared_arena[e + 1u];
-    return mix(a, b, bvec4(b.y != 0u && lo >= b.x));
+// arena at word z & 0x7fffffff instead), w = bit 0 writable, bits 8..29 see markHeader, bit 31 COW
+// slab with the segment tag in bits 24..30. The page index is clamped so both loads are unconditional.
+//
+// Consecutive accesses mostly stay in one segment (an account's header, its data), so the last one
+// found is kept: an address inside it needs no descriptor load, and one outside the input region
+// (`isInput` false) none either. A load costs a memory round trip that everything after it waits for.
+uvec4 segHit; // y == 0: none yet
+uvec4 inputSeg(uint lo, bool isInput) {
+    if (isInput && lo - segHit.x >= segHit.y) {
+        uint e = lutVecOff + 2u * min(lo >> 11, 511u);
+        uvec4 a = shared_arena[e], b = shared_arena[e + 1u];
+        segHit = mix(a, b, bvec4(b.y != 0u && lo >= b.x));
+    }
+    return segHit;
 }
 
 // With alignMask 3 the window starts on a word, so every access through it has a compile-time
 // byte position inside its words; with alignMask 0 the caller adds (address & 3) itself.
 uint fastResolveInputWord(uint64_t a, uint spanBytes, uint alignMask, bool needWrite) {
     uint lo = uint(a);
-    uvec4 s = inputSeg(lo);
+    uvec4 s = inputSeg(lo, uint(a >> 32) == 4u);
     uint rel = lo - s.x;
     uint ok = uint((a >> 32) == 4ul) & uint((lo >> 11) < 512u) & uint(s.z < 0x80000000u) &
               uint(spanBytes <= s.y) & uint(rel <= s.y - spanBytes) & uint((lo & alignMask) == 0u) &
               (needWrite ? (s.w & 1u) : 1u);
+    if (needWrite) markHeader(ok != 0u, rel, s.w);
     return (ok != 0u) ? (ZONE_PRIV + s.z + ((lo - (s.x & ~3u)) >> 2)) : 0xffffffffu;
 }
 
 uint fastResolveRwWord(uint64_t a, uint spanBytes, uint alignMask, bool needWrite) {
     uint hi = uint(a >> 32), lo = uint(a);
-    uvec4 s = inputSeg(lo);
+    uvec4 s = inputSeg(lo, hi == 4u);
     bool inLut = (hi == 4u), isStk = (hi == 2u), isHp = (hi == 3u);
     uint segLo  = inLut ? s.x : 0u;
-    uint segLen = inLut ? s.y : (isStk ? cfg.stackWords * 4u : (isHp ? cfg.heapWords * 4u : 0u));
+    uint segLen = inLut ? s.y : (isStk ? STACK_WORDS * 4u : (isHp ? HEAP_WORDS * 4u : 0u));
     uint base   = inLut ? (ZONE_PRIV + s.z) : (isStk ? ZONE_STACK : ZONE_HEAP);
     uint rel = lo - segLo;
     uint ok = uint(spanBytes <= segLen) & uint(rel <= segLen - spanBytes) & uint((lo & alignMask) == 0u) &
@@ -346,6 +451,7 @@ uint fastResolveRwWord(uint64_t a, uint spanBytes, uint alignMask, bool needWrit
             stkTouch[k] |= (st && (c0 >> 6) == k ? b0 : 0ul) | (st && (c1 >> 6) == k ? b1 : 0ul);
         }
         heapTouch |= (isHp  && ok != 0u) ? uint(b0 | b1) : 0u;
+        markHeader(inLut && ok != 0u, rel, s.w);
     }
     return (ok != 0u) ? (base + ((lo - (segLo & ~3u)) >> 2)) : 0xffffffffu;
 }
@@ -354,11 +460,11 @@ uint fastResolveRwWord(uint64_t a, uint spanBytes, uint alignMask, bool needWrit
 // 2 shared arena); the rest is the word index in that source.
 uint fastResolveRoWord(uint64_t a, uint spanBytes, uint alignMask) {
     uint hi = uint(a >> 32), lo = uint(a);
-    uvec4 s = inputSeg(lo);
+    uvec4 s = inputSeg(lo, hi == 4u);
     bool inLut = (hi == 4u), isStk = (hi == 2u), isHp = (hi == 3u);
     bool isRo  = (hi == ((sbpfVer == 3u) ? 0u : 1u));
     uint segLo  = inLut ? s.x : 0u;
-    uint segLen = inLut ? s.y : (isRo ? roLen : (isStk ? cfg.stackWords * 4u : (isHp ? cfg.heapWords * 4u : 0u)));
+    uint segLen = inLut ? s.y : (isRo ? roLen : (isStk ? STACK_WORDS * 4u : (isHp ? HEAP_WORDS * 4u : 0u)));
     uint rel = lo - segLo, wd = (lo - (segLo & ~3u)) >> 2;
     uint ok = uint(spanBytes <= segLen) & uint(rel <= segLen - spanBytes) & uint((lo & alignMask) == 0u) &
               (inLut ? uint((lo >> 11) < 512u) : 1u);
@@ -406,7 +512,7 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
     if (sz == 0u) return true; // an empty slice may dangle
 
     if (reg == 2u) {
-        uint lim = cfg.stackWords * 4u;
+        uint lim = STACK_WORDS * 4u;
         if (sz > lim || off > lim - sz) {
             code = (sz <= GUEST_STACK_BYTES && off <= GUEST_STACK_BYTES - sz) ? ACO_STATUS_NEEDS_CPU : ACO_STATUS_ACCESS_VIOL;
             return false;
@@ -416,7 +522,7 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
         return true;
     }
     if (reg == 3u) {
-        uint lim = cfg.heapWords * 4u, guest = shared_arena[patVecOff + 2u].w;
+        uint lim = HEAP_WORDS * 4u, guest = shared_arena[patVecOff + 2u].w;
         if (sz > lim || off > lim - sz) {
             code = (sz <= guest && off <= guest - sz) ? ACO_STATUS_NEEDS_CPU : ACO_STATUS_ACCESS_VIOL;
             return false;
@@ -459,6 +565,7 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
         // absolute byte (seg.x & ~3): see the phase note above the window resolvers.
         uint rel = off - seg.x, ph = seg.x & 3u;
         if ((seg.w & SEG_LANE_PRIV) != 0u) {
+            if (isWrite) markHeader(true, rel, seg.z);
             outWinOff = ZONE_PRIV + (seg.w & SEG_PRIV_MASK);
             outRel = rel + ph; outSpan = seg.y - rel;
             return true;
@@ -475,7 +582,7 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
                 }
             }
             if (foundSlot < 0 && isWrite) {
-                if (cowCount >= cfg.cowLines) { code = ACO_STATUS_NEEDS_CPU; return false; }
+                if (cowCount >= COW_LINES) { code = ACO_STATUS_NEEDS_CPU; return false; }
                 uint slot = cowCount++;
                 cowBloom |= bit;
                 uint cb = cowBaseWord(slot), srcBase = seg.z + (lineIdx << 4);
@@ -544,6 +651,22 @@ uint64_t memoryOpCold(uint64_t addr, uint sz, bool isStore, uint64_t val) {
 }
 #endif
 
+// The 32 bytes at byte `b` of a window as eight words, at any alignment. Word indices are held at
+// `last`, the word of the last byte the caller resolved, so every load is inside that span. One
+// branch on the window's source, then nine loads nothing separates.
+void winWords8(uint winOff, uint b, uint last, out uint v[8]) {
+    uint base = winOff & WIN_OFF_MASK, tag = winOff & 0xc0000000u, w = b >> 2, x[9];
+    if (tag == WIN_SRC_LANE) {
+        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = L_LD32(base + min(w + j, last));
+    } else if (tag == WIN_SRC_SHARED) {
+        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = sharedLoad32(base + min(w + j, last));
+    } else {
+        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = progWordLoad32(base + min(w + j, last));
+    }
+    uint s = (b & 3u) * 8u, c = (32u - s) & 31u;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = (s == 0u) ? x[j] : ((x[j] >> s) | (x[j + 1u] << c));
+}
+
 #ifdef ACO_PDA_MEMO
 // Program-address memo. A derived address is a pure function of the deriving program's id and the
 // seeds, so one that the crypto service has computed is kept by its exact key and later calls with
@@ -559,74 +682,65 @@ uint64_t memoryOpCold(uint64_t addr, uint sz, bool isStore, uint64_t val) {
 // table between command buffers.
 const uint MEMO_Q = 64u, MEMO_REC = 152u, MEMO_PROBES = 8u, MEMO_REQ_WORDS = 1u + 8u * 68u;
 
-// Returns the key's length in words, or 0 when only the exact path can decide: the list, a seed or
-// the program id is not readable as one span, or there are too many or too long seeds. Reads only.
+uint memoHash; // of the key pdaKey built
+void memoMix(uint i, uint v) { v = (v + i * 0x9e3779b1u) * 0x85ebca6bu; memoHash += (v ^ (v >> 15)) * 0xc2b2ae35u; }
+
+// Builds the key in the hash scratch and returns its length in words, or 0 when only the exact path
+// can decide: the list, a seed or the program id is not readable as one span, or there are too many
+// or too long seeds. A seed is read whole, and the hash is taken from registers on the way.
 uint pdaKey(uint kind, uint64_t list, uint64_t count, uint64_t progPtr, bool ownProg) {
     if (count > ((kind == 1u) ? 15ul : 16ul)) return 0u;
-    uint n = uint(count), kw = 13u, i = 0u, st = 0u, off = 0u;
-    uint64_t sp = 0ul, sl = 0ul;
-    [[dont_unroll]] for (uint k = 1u; k < 5u; k++) L_ST32(HASH_SCRATCH + k, 0u);
+    uint n = uint(count), kw = 13u, lWin = 0u, lRel = 0u, lens[4] = uint[](0u, 0u, 0u, 0u), v[8];
+    memoHash = 0x811c9dc5u;
     if (ownProg) {
         uvec4 a = prog_arena[4u + 4u * progIdx + 2u], b = prog_arena[4u + 4u * progIdx + 3u];
-        L_ST32(HASH_SCRATCH + 5u, a.x); L_ST32(HASH_SCRATCH + 6u, a.y); L_ST32(HASH_SCRATCH + 7u, a.z); L_ST32(HASH_SCRATCH + 8u, a.w);
-        L_ST32(HASH_SCRATCH + 9u, b.x); L_ST32(HASH_SCRATCH + 10u, b.y); L_ST32(HASH_SCRATCH + 11u, b.z); L_ST32(HASH_SCRATCH + 12u, b.w);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) { v[j] = a[j]; v[j + 4u] = b[j]; }
+        [[unroll]] for (uint j = 0u; j < 8u; j++) { L_ST32(HASH_SCRATCH + 5u + j, v[j]); memoMix(5u + j, v[j]); }
     }
-    // One loop over every read, so the resolver is inlined once: st 0 a seed's pointer, 1 its
-    // length, 2 its bytes, 3 the program id. A slice is checked as a whole before its first read.
-    [[dont_unroll]] for (;;) {
-        if (st == 0u && i == n) { if (ownProg) break; st = 3u; off = 0u; }
-        uint64_t a;
-        uint sz = 8u, whole = 0u;
-        if (st == 0u)      { a = list + uint64_t(i * 16u); whole = (i == 0u) ? n * 16u : 0u; }
-        else if (st == 1u) { a = list + uint64_t(i * 16u + 8u); }
-        else if (st == 2u) {
-            uint rem = uint(sl) - off;
-            a = sp + uint64_t(off); sz = (rem >= 8u) ? 8u : ((rem >= 4u) ? 4u : 1u); whole = (off == 0u) ? uint(sl) : 0u;
+    // Step 0 resolves the list, step k <= n reads seed k - 1, step n + 1 the program id
+    [[dont_unroll]] for (uint k = 0u; k <= (ownProg ? n : n + 1u); k++) {
+        uint64_t a = list;
+        uint sz = n * 16u, w, rel, span;
+        if (k > n) { a = progPtr; sz = 32u; }
+        else if (k != 0u) {
+            winWords8(lWin, lRel + 16u * (k - 1u), (lRel + 16u * n - 1u) >> 2, v);
+            if ((v[3] | uint(v[2] > 32u)) != 0u) return 0u;
+            a = pair64(v[0], v[1]); sz = v[2];
+            lens[(k - 1u) >> 2] |= sz << (((k - 1u) & 3u) * 8u);
         }
-        else               { a = progPtr + uint64_t(off); whole = (off == 0u) ? 32u : 0u; }
-        uint wOff, rel, span;
-        if (whole != 0u && !resolveSpan(a, whole, false, wOff, rel, span)) { code = ACO_STATUS_OK; return 0u; }
-        uint64_t v = memoryOpCold(a, sz, false, 0ul);
-        if (code != ACO_STATUS_OK) { code = ACO_STATUS_OK; return 0u; }
-        if (st == 0u) { sp = v; st = 1u; }
-        else if (st == 1u) {
-            if (v > 32ul) return 0u;
-            sl = v; off = 0u;
-            uint lw = HASH_SCRATCH + 1u + (i >> 2);
-            L_ST32(lw, L_LD32(lw) | (uint(v) << ((i & 3u) * 8u)));
-            if (v == 0ul) { i++; st = 0u; } else st = 2u;
-        } else if (st == 2u) {
-            // `kw` stays at the seed's first word until the seed is complete
-            uint w = HASH_SCRATCH + kw + (off >> 2);
-            if ((off & 7u) == 0u) { L_ST32(w, 0u); L_ST32(w + 1u, 0u); }
-            if (sz == 1u) L_ST32(w, L_LD32(w) | (uint(v) << ((off & 3u) * 8u)));
-            else { L_ST32(w, uint(v)); if (sz == 8u) L_ST32(w + 1u, uint(v >> 32)); }
-            off += sz;
-            if (off >= uint(sl)) { kw += ((uint(sl) + 7u) >> 3) * 2u; i++; st = 0u; }
-        } else {
-            L_ST32(HASH_SCRATCH + 5u + (off >> 2), uint(v)); L_ST32(HASH_SCRATCH + 6u + (off >> 2), uint(v >> 32));
-            off += 8u;
-            if (off == 32u) break;
+        if (sz == 0u) continue;
+        if (!resolveSpan(a, sz, false, w, rel, span) || span < sz) { code = ACO_STATUS_OK; return 0u; }
+        if (k == 0u) { lWin = w; lRel = rel; continue; }
+        winWords8(w, rel, (rel + sz - 1u) >> 2, v);
+        uint at = (k > n) ? 5u : kw, nw = ((sz + 7u) >> 3) * 2u;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint left = sz - min(sz, 4u * j), x = (left >= 4u) ? v[j] : (v[j] & ((1u << (8u * left)) - 1u));
+            if (j < nw) { L_ST32(HASH_SCRATCH + at + j, x); memoMix(at + j, x); }
         }
+        if (k <= n) kw += nw;
     }
-    L_ST32(HASH_SCRATCH, kind | (n << 8) | (kw << 16));
+    L_ST32(HASH_SCRATCH, kind | (n << 8) | (kw << 16)); memoMix(0u, kind | (n << 8) | (kw << 16));
+    [[unroll]] for (uint j = 0u; j < 4u; j++) { L_ST32(HASH_SCRATCH + 1u + j, lens[j]); memoMix(1u + j, lens[j]); }
     return kw;
 }
 
-// The table entry whose key equals the one in the hash scratch, or 0. `h` is the key's hash.
+// The table entry whose key equals the one pdaKey just built, or 0. `h` is the key's hash.
 uint pdaMemoFind(uint kw, out uint h) {
-    h = 0x811c9dc5u;
-    [[dont_unroll]] for (uint k = 0u; k < kw; k++) { h = (h ^ L_LD32(HASH_SCRATCH + k)) * 0x01000193u; h ^= h >> 15; }
-    h |= 1u;
+    h = memoHash | 1u;
     uvec4 hd = shared_arena[0];
     if (hd.x == 0u) return 0u;
     [[dont_unroll]] for (uint p = 0u; p < MEMO_PROBES; p++) {
         uint e = sharedLoad32(hd.x + ((h + p) & hd.y));
         if (e == 0u) return 0u;
         if (sharedLoad32(e) != h) continue;
-        uint k = 0u;
-        [[dont_unroll]] while (k < kw && sharedLoad32(e + 1u + k) == L_LD32(HASH_SCRATCH + k)) k++;
-        if (k == kw) return e;
+        uint diff = 0u;
+        [[dont_unroll]] for (uint k = 0u; k < kw && diff == 0u; k += 8u) {
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                uint c = min(k + j, kw - 1u);
+                diff |= sharedLoad32(e + 1u + c) ^ L_LD32(HASH_SCRATCH + c);
+            }
+        }
+        if (diff == 0u) return e;
     }
     return 0u;
 }
@@ -795,22 +909,6 @@ void shaDigest(uint scratchBase, uint n, out uint z[8]) {
 }
 #endif
 
-// The 32 bytes at byte `b` of a window as eight words, at any alignment. Word indices are held at
-// `last`, the word of the last byte the caller resolved, so every load is inside that span. One
-// branch on the window's source, then nine loads nothing separates.
-void winWords8(uint winOff, uint b, uint last, out uint v[8]) {
-    uint base = winOff & WIN_OFF_MASK, tag = winOff & 0xc0000000u, w = b >> 2, x[9];
-    if (tag == WIN_SRC_LANE) {
-        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = L_LD32(base + min(w + j, last));
-    } else if (tag == WIN_SRC_SHARED) {
-        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = sharedLoad32(base + min(w + j, last));
-    } else {
-        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = progWordLoad32(base + min(w + j, last));
-    }
-    uint s = (b & 3u) * 8u, c = (32u - s) & 31u;
-    [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = (s == 0u) ? x[j] : ((x[j] >> s) | (x[j + 1u] << c));
-}
-
 // =========================================================================
 // Single-`resolveSpan` Unified Syscall Engine (1 Lexical `resolveSpan` Copy!)
 // =========================================================================
@@ -896,7 +994,7 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
         uint maxSlices = isSearch ? 15u : (isPda ? 16u : 64u), jobs = isSigner ? uint(r5) : 1u;
         uint wOff, rel, span;
         // Four signers fit beside the call records; malformed signer seeds are the CPU's to judge
-        if (isSigner && (r5 > 4ul || cfg.frameWords < 512u ||
+        if (isSigner && (r5 > 4ul || FRAME_WORDS < 512u ||
                          (r5 != 0ul && !resolveSpan(r4, uint(r5) * 16u, false, wOff, rel, span)))) {
             code = ACO_STATUS_NEEDS_CPU; return 2;
         }
@@ -1005,7 +1103,9 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
             if (ok && (relA & 3u) == 0u && spanA >= 32u) {
                 cu -= cost;
                 uint aw = (wA & WIN_OFF_MASK) + (relA >> 2);
-                [[dont_unroll]] for (uint k = 0u; k < 8u; k++) L_ST32(aw + k, sharedLoad32(e + 1u + kw + k));
+                uint z[8];
+                [[unroll]] for (uint k = 0u; k < 8u; k++) z[k] = sharedLoad32(e + 1u + kw + k);
+                [[unroll]] for (uint k = 0u; k < 8u; k++) L_ST32(aw + k, z[k]);
                 if (search) {
                     uint bw = (wB & WIN_OFF_MASK) + (relB >> 2), sh = (relB & 3u) * 8u;
                     L_ST32(bw, (L_LD32(bw) & ~(255u << sh)) | (bump << sh));
@@ -1028,8 +1128,8 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
     // three steps would otherwise set this engine up as the peak register demand of every shader
     // that includes it.
     uint nSteps = 1u;
-    uint retBase = ZONE_FRAMES + cfg.frameWords - 264u;
-    bool hasRetSlot = (cfg.frameWords >= 264u);
+    uint retBase = ZONE_FRAMES + FRAME_WORDS - 264u;
+    bool hasRetSlot = (FRAME_WORDS >= 264u);
 
     if (sysId >= 2u && sysId <= 5u) {
         if (r3 > 262144ul) { code = ACO_STATUS_ACCESS_VIOL; return 2; }
@@ -1250,16 +1350,17 @@ const uint FAST_MEM_MAX = 4096u;
 // lane-private input segment), marking the stack and heap chunks it covers; else 0xffffffff
 uint spanForWrite(uint64_t a, uint n) {
     uint hi = uint(a >> 32), lo = uint(a);
-    uvec4 s = inputSeg(lo);
+    uvec4 s = inputSeg(lo, hi == 4u);
     bool inLut = (hi == 4u), isStk = (hi == 2u), isHp = (hi == 3u);
     uint segLo  = inLut ? s.x : 0u;
-    uint segLen = inLut ? s.y : (isStk ? cfg.stackWords * 4u : (isHp ? cfg.heapWords * 4u : 0u));
+    uint segLen = inLut ? s.y : (isStk ? STACK_WORDS * 4u : (isHp ? HEAP_WORDS * 4u : 0u));
     uint rel = lo - segLo;
     bool ok = n <= segLen && rel <= segLen - n &&
               (!inLut || ((lo >> 11) < 512u && s.z < 0x80000000u && (s.w & 1u) != 0u));
     if (!ok) return 0xffffffffu;
     if (isStk) markStack(lo >> 2, (lo + n - 1u) >> 2);
     if (isHp)  heapTouch |= touchRange(lo >> 2, (lo + n - 1u) >> 2, HEAP_SHIFT);
+    markHeader(inLut, rel, s.w);
     return (inLut ? (ZONE_PRIV + s.z) : (isStk ? ZONE_STACK : ZONE_HEAP)) + ((lo - (segLo & ~3u)) >> 2);
 }
 
@@ -1435,7 +1536,7 @@ void tracePc(uint tag) {
         ph = 1u << (uint(a) & 3u);
         ex = uint((cls == 1u ? fastResolveRoWord(a, sz, 0u) : fastResolveRwWord(a, sz, 0u, true)) == 0xffffffffu);
     }
-    uint base0 = cfg.laneCount * (ZONE_COW + cfg.cowLines * 17u) + laneId() * TRACE_CAP;
+    uint base0 = cfg.laneCount * (ZONE_COW + COW_LINES * 17u) + laneId() * TRACE_CAP;
     if (traceN < TRACE_CAP) lane_w[base0 + traceN] = pc | (progIdx << 20) | (ph << 24) | (ex << 28);
     traceN++;
 }
@@ -1539,7 +1640,7 @@ void runColdLoop(bool checkHotReentry, bool skipFirstHotCheck) {
 // dispatches can be chained in one command buffer without ever skipping a syscall.
 bool initLaneState(bool resume, uint resumeStatus) {
     uint lid    = laneId();
-    uint stride = ZONE_COW + cfg.cowLines * 17u;
+    uint stride = ZONE_COW + COW_LINES * 17u;
     laneBaseIdx = (lid & ~31u) * stride + (lid & 31u);
 
     uint cProg  = cfg.flagsAndProg >> 16;
@@ -1554,36 +1655,52 @@ bool initLaneState(bool resume, uint resumeStatus) {
     uvec4 ph0   = shared_arena[patVecOff];
     uvec4 ph1   = shared_arena[patVecOff + 1u];
 
+#ifndef ACO_COMPILED_STAGE
     progIdx     = (ph0.x != 0xffffffffu) ? (ph0.x & 65535u) : cProg;
+#endif
     lutVecOff   = ph1.x + ph0.y;
 
     uvec4 p0    = prog_arena[4u + 4u * progIdx];
     uvec4 p1    = prog_arena[4u + 4u * progIdx + 1u];
     uint entPc  = p0.z;
+#ifndef ACO_COMPILED_STAGE
     sbpfVer     = p0.w;
     roWordOff   = p1.x;
     roLen       = p1.y;
+#endif
 
     code = ACO_STATUS_OK;
     yieldInfo = 0u;
     coldOnly = false;
+#if !defined(ACO_TIER0_ONLY) || defined(ACO_PROFILE)
+    segHit = uvec4(0u);
+#endif
+#ifdef ACO_COMPILED_STAGE
+    topHeld = false;
+#endif
 
     if (resume) {
         cu         = int64_t(L_LD64(2u));
         r0         = L_LD64( 4u); r1  = L_LD64( 6u); r2  = L_LD64( 8u); r3  = L_LD64(10u);
         r4         = L_LD64(12u); r5  = L_LD64(14u); r6  = L_LD64(16u); r7  = L_LD64(18u);
-        r8         = L_LD64(20u); r9  = L_LD64(22u); r10 = L_LD64(24u);
+        r8         = L_LD64(20u); r9  = L_LD64(22u);
+#ifndef ACO_R10_BY_DEPTH
+        r10        = L_LD64(24u);
+#endif
         pc         = L_LD32(26u);
         uint cs    = L_LD32(27u);
         depth      = cs & 65535u;
+#ifndef ACO_COMPILED_STAGE
         cpiLevel   = (cs >> 24) & 255u;
+        vmCalls    = L_LD32(31u);
+#endif
         uint htr   = L_LD32(29u);
         heapTop    = htr & 65535u;
         retDataLen = htr >> 16;
         cowCount   = L_LD32(30u);
-        vmCalls    = L_LD32(31u);
         [[unroll]] for (uint k = 0u; k < 4u; k++) stkTouch[k] = L_LD64(HDR_STK_TOUCH + 2u * k);
         heapTouch  = L_LD32(HDR_HEAP_TOUCH);
+        acctTouch  = pair64(L_LD32(HDR_ACCT_TOUCH), L_LD32(HDR_ACCT_TOUCH_HI));
 #ifdef ACO_PROFILE
         traceN     = L_LD32(HDR_TRACE);
 #endif
@@ -1597,23 +1714,31 @@ bool initLaneState(bool resume, uint resumeStatus) {
         r0 = r3 = r4 = r5 = r6 = r7 = r8 = r9 = 0ul;
         r1         = 0x400000000ul;
         r2         = 0x400000000ul + pair64(ph0.z, ph0.w);
-        r10        = 0x200000000ul + ((sbpfVer == 1u || sbpfVer == 2u) ? uint64_t(cfg.stackWords * 4u) : 4096ul);
+#ifndef ACO_R10_BY_DEPTH
+        r10        = 0x200000000ul + ((sbpfVer == 1u || sbpfVer == 2u) ? uint64_t(STACK_WORDS * 4u) : 4096ul);
+#endif
         pc         = entPc;
         depth      = 0u;
+#ifndef ACO_COMPILED_STAGE
         cpiLevel   = 0u;
+        vmCalls    = 1u;
+#endif
         heapTop    = 0u;
         retDataLen = 0u;
         cowCount   = 0u;
         cowBloom   = 0u;
-        vmCalls    = 1u;
         stkTouch   = uint64_t[4](0ul, 0ul, 0ul, 0ul);
         heapTouch  = 0u;
+        acctTouch  = 0ul;
     }
     return true;
 }
 
 void saveContinuation() {
     uint next = 0u;
+#ifdef ACO_COMPILED_STAGE
+    spillFrame();
+#endif
     L_ST64(2u, uint64_t(cu));
     L_ST64(4u, r0);
     L_ST32(29u, (heapTop & 65535u) | (retDataLen << 16));
@@ -1621,13 +1746,17 @@ void saveContinuation() {
         L_ST64( 6u, r1); L_ST64( 8u, r2); L_ST64(10u, r3); L_ST64(12u, r4); L_ST64(14u, r5);
         L_ST64(16u, r6); L_ST64(18u, r7); L_ST64(20u, r8); L_ST64(22u, r9); L_ST64(24u, r10);
         L_ST32(26u, pc);
-        L_ST32(27u, (depth & 65535u) | ((progIdx & 255u) << 16) | ((cpiLevel & 255u) << 24));
+        uint level = cpiLevel;
+        L_ST32(27u, (depth & 65535u) | ((progIdx & 255u) << 16) | ((level & 255u) << 24));
         L_ST32(28u, yieldInfo);
     }
     L_ST32(30u, cowCount);
+#ifndef ACO_COMPILED_STAGE
     L_ST32(31u, vmCalls);
+#endif
     [[unroll]] for (uint k = 0u; k < 4u; k++) L_ST64(HDR_STK_TOUCH + 2u * k, stkTouch[k]);
     L_ST32(HDR_HEAP_TOUCH, heapTouch);
+    L_ST32(HDR_ACCT_TOUCH, uint(acctTouch)); L_ST32(HDR_ACCT_TOUCH_HI, uint(acctTouch >> 32));
 #ifdef ACO_PROFILE
     L_ST32(HDR_TRACE, traceN);
 #endif

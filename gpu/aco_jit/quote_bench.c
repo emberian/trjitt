@@ -101,6 +101,30 @@ static void open_q(uint32_t levels, uint32_t stack, uint32_t heap, uint32_t cow,
 
 typedef int (*check_fn)(uint32_t lane, const trjitt_gpu_receipt_t *r, void *ctx);
 
+/* `total` quotes in one submission, the first n of them repeated: batches of max_lanes, two in flight */
+static uint32_t g_stream, g_stack; /* 0: the suite's own */
+static void stream(const char *name, const trjitt_gpu_quote_req_t *rq, uint32_t n, uint32_t total, check_fn check, void *ctx) {
+  trjitt_gpu_quote_req_t *all = malloc(total * sizeof(*all));
+  trjitt_gpu_receipt_t *rc = calloc(total, sizeof(*rc));
+  double host[64], dev[64];
+  trjitt_gpu_stats_t st;
+  CK(all && rc && g_reps < 64);
+  for (uint32_t i = 0; i < total; i++) all[i] = rq[i % n];
+  for (uint32_t r = 0; r <= g_reps; r++) {
+    memset(rc, 0xee, total * sizeof(*rc));
+    Q(trjitt_gpu_quote_submit(g_q, all, total, rc, &st));
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < total; i++) bad += !check(i % n, &rc[i], ctx);
+    if (bad) DIE("%s stream: %u of %u receipts wrong in submission %u", name, bad, total, r);
+    if (r) { host[r - 1] = st.host_ms; dev[r - 1] = st.device_ms; }
+  }
+  qsort(host, g_reps, 8, by_value); qsort(dev, g_reps, 8, by_value);
+  double h = host[g_reps / 2];
+  printf("[STREAM] %-19s n=%7u | host %8.3f ms (best %8.3f) | device span %8.3f ms | %10.1f k/s host-to-host | submits=%u dispatches=%u | mismatches=0\n",
+         name, total, h, host[0], dev[g_reps / 2], total / h, st.submits, st.dispatches);
+  free(all); free(rc);
+}
+
 /* Submit `n` quotes g_reps + 1 times; every receipt of every batch goes through `check`. */
 static double bench(const char *name, const char *tier, const trjitt_gpu_quote_req_t *rq, uint32_t n, check_fn check, void *ctx) {
   trjitt_gpu_receipt_t *rc = calloc(n, sizeof(*rc));
@@ -148,6 +172,7 @@ static double bench(const char *name, const char *tier, const trjitt_gpu_quote_r
     printf("        rounds sum %.3f ms\n", sum);
   }
   free(rc);
+  if (g_stream > n && strcmp(tier, "compiled") == 0) stream(name, rq, n, g_stream, check, ctx);
   return dev[g_reps / 2];
 }
 
@@ -389,7 +414,7 @@ static void check_bytes(const char *name, const cap_t *c, uint32_t n) {
 }
 
 static void suite_capture(const char *name, const char *id58, uint32_t want, uint32_t cow, uint32_t stack, int bytes) {
-  open_q(1, stack, 32768, cow, g_max);
+  open_q(1, g_stack ? g_stack : stack, 32768, cow, g_max);
   uint8_t pid[32];
   unb58(id58, pid);
   char rel[128];
@@ -1109,6 +1134,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(k, "--stage-insns")) g_stage_insns = (uint32_t)atoi(v);
     else if (!strcmp(k, "--rounds")) g_rounds = (uint32_t)atoi(v);
     else if (!strcmp(k, "--trace")) g_trace = v;
+    else if (!strcmp(k, "--stack")) g_stack = (uint32_t)atoi(v);
+    else if (!strcmp(k, "--stream")) g_stream = (uint32_t)atoi(v);
     else if (!strcmp(k, "--cu-sweep")) g_cu_sweep = (uint32_t)atoi(v);
     else if (!strcmp(k, "--stack-bytes")) g_stack = (uint32_t)atoi(v);     /* fixture suites: lane stack per call level */
     else if (!strcmp(k, "--heap-bytes")) g_heap = (uint32_t)atoi(v);       /* fixture suites: lane heap per call level */
@@ -1119,8 +1146,8 @@ int main(int argc, char **argv) {
   if (strchr(suites, 'h')) suite_limits();
   if (strchr(suites, 't')) suite_token(0);
   if (strchr(suites, 'f')) suite_token(1);
-  if (g_records && strchr(suites, 'd')) suite_capture("dammHkt7jm", "dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN", 1526, 32, 98304, 0);
-  if (g_records && strchr(suites, 'D')) suite_capture("dammHkt7jm", "dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN", 1526, 32, 98304, 1);
+  if (g_records && strchr(suites, 'd')) suite_capture("dammHkt7jm", "dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN", 1526, 32, 65536, 0);
+  if (g_records && strchr(suites, 'D')) suite_capture("dammHkt7jm", "dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN", 1526, 32, 65536, 1);
   if (g_records && strchr(suites, 'p')) suite_capture("raydium_cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", 16, 1, 98304, 0);
   if (g_records && strchr(suites, 'P')) suite_capture("raydium_cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", 16, 1, 98304, 1);
   if (g_router && strchr(suites, 'c')) suite_router();

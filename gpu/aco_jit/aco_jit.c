@@ -427,6 +427,7 @@ void aco_program_view_from_image(const aco_program_image_t *img,
     out->hot_pc_bitmap    = prof->hot_pc_bitmap;
     out->pc_hit_counts    = prof->pc_hit_counts;
     out->addr_phase_mask  = prof->addr_phase_mask;
+    out->exact_mem        = prof->exact_mem;
     out->callx_pairs      = prof->callx_pairs;
     out->callx_pair_count = prof->callx_pair_count;
   }
@@ -439,7 +440,9 @@ int aco_jit_profile_init(aco_profile_t *prof, uint32_t slot_count) {
   prof->hot_pc_bitmap   = (uint8_t *)calloc(slot_count, 1);
   prof->pc_hit_counts   = (uint32_t *)calloc(slot_count, sizeof(uint32_t));
   prof->addr_phase_mask = (uint8_t *)calloc(slot_count, 1);
-  if (!prof->hot_pc_bitmap || !prof->pc_hit_counts || !prof->addr_phase_mask) {
+  prof->exact_mem       = (uint8_t *)calloc(slot_count, 1);
+  if (!prof->hot_pc_bitmap || !prof->pc_hit_counts || !prof->addr_phase_mask || !prof->exact_mem) {
+    free(prof->exact_mem);
     free(prof->hot_pc_bitmap);
     free(prof->pc_hit_counts);
     free(prof->addr_phase_mask);
@@ -471,6 +474,7 @@ void aco_jit_profile_record_callx(aco_profile_t *prof,
 
 void aco_jit_profile_free(aco_profile_t *prof) {
   if (!prof) return;
+  free(prof->exact_mem);
   free(prof->hot_pc_bitmap);
   free(prof->pc_hit_counts);
   free(prof->addr_phase_mask);
@@ -516,6 +520,12 @@ static uint32_t return_hint(uint32_t stage, uint32_t fn, uint32_t lb) {
 
 static int is_ext_syscall(aco_sbpf_slot_t s, uint32_t ver) {
   return s.op == 0x85u && (ver == 3u ? s.regs < 16 : s.regs == 0xf0);
+}
+
+/* A load or store the profile says windows cannot serve */
+static int is_exact_mem(const aco_program_view_t *p, aco_sbpf_slot_t s, uint32_t pc) {
+  uint32_t cls = s.op & 7u;
+  return p->exact_mem && p->exact_mem[pc] && cls >= 1u && cls <= 3u && p->sbpf_version != 2u;
 }
 
 /* Tarjan SCC state over a single function's superblocks [0 .. m-1] */
@@ -1136,6 +1146,8 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
     uint32_t step = (s.op == 0x18u) ? 2u : 1u;
     uint32_t next_pc = pc + step;
     uint8_t cls = s.op & 7u;
+    if (prog->leaders && prog->leaders[pc]) is_sb_start[pc] = 1;
+    if (is_exact_mem(prog, s, pc) && next_pc < N && hot_pc[next_pc]) is_sb_start[next_pc] = 1;
 
     if (s.op == 0x85u) {
       if (is_ext_syscall(s, ver)) {
@@ -1280,7 +1292,9 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
     uint32_t next_pc = last_pc + step;
     uint8_t cls = s.op & 7u;
 
-    if (s.op == 0x95u) {
+    if (is_exact_mem(prog, s, last_pc)) {
+      if (next_pc < N && sb_of_pc[next_pc] >= 0) sbs[i].call_cont_sb = sb_of_pc[next_pc];
+    } else if (s.op == 0x95u) {
       /* EXIT: no intraprocedural successors */
     } else if (s.op == 0x85u) {
       int is_ext = is_ext_syscall(s, ver);
@@ -1565,6 +1579,9 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   if (opts->stage) sb_printf(&out, "#define ACO_STAGE %uu\n", opts->stage);
   if (need_div64) sb_printf(&out, "#define ACO_NEED_DIV64 1\n");
   if (need_eval_alu) sb_printf(&out, "#define ACO_NEED_EVAL_ALU 1\n");
+  int any_exact = 0;
+  for (uint32_t pc = 0; pc < N && !any_exact; pc++) any_exact = hot_pc[pc] && is_exact_mem(prog, text[pc], pc);
+  if (any_exact) sb_printf(&out, "#define ACO_NEED_MEMOP 1\n");
   if (opts->force_pda_support) sb_printf(&out, "#define ACO_HAS_PDA 1\n");
   if (opts->enable_cow_slabs) sb_printf(&out, "#define ACO_HAS_COW 1\n");
   if (opts->enable_pda_memo) sb_printf(&out, "#define ACO_SIGNER_MEMO 1\n");
@@ -1726,6 +1743,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             uint32_t base_reg = is_load ? sr : d;
             int disp = (int)s.off;
             uint32_t align_mask = (sz >= 4u) ? 3u : (sz == 2u ? 1u : 0u);
+            if (is_exact_mem(prog, s, ipc)) continue; /* needs no window, and ends the superblock */
 
             mp[idx].sz         = (uint8_t)sz;
             mp[idx].is_load    = (uint8_t)is_load;
@@ -1868,7 +1886,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           if (mp[idx].udisp - mp[idx].sz < st_near) st_near = mp[idx].udisp - mp[idx].sz;
         }
         if (st_far) {
-          sb_printf(&out, "%sstkTouch |= touchStack((uint(r10) - %uu) >> 2, (uint(r10) - %uu) >> 2);\n",
+          sb_printf(&out, "%smarkStack((uint(r10) - %uu) >> 2, (uint(r10) - %uu) >> 2);\n",
                     bi, st_far, st_near + 1u);
         }
 
@@ -1897,6 +1915,27 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             terminated_explicitly = 1;
             sb_printf(&out, "%scallAct = 3u; ", bi);
             emit_exit_fn_stmt(&out, "", in_loop);
+            continue;
+          }
+
+          if (is_exact_mem(prog, s, ipc)) {
+            /* The next slot begins a superblock: leave this one to do the access at the one exact
+               site after the function switch, and go on there */
+            terminated_explicitly = 1;
+            int load = cls == 1u;
+            sb_printf(&out, "%scu += %u; memAddr = r%u + 0x%016" PRIx64 "ul; memSize = %uu; memReg = %uu; ", bi, suff_rem,
+                      load ? sr : d, (uint64_t)(int64_t)s.off, 1u << ((0xc6u >> ((op >> 2) & 6u)) & 3u), load ? d : 16u);
+            if (cls == 3u)      sb_printf(&out, "memVal = r%u; ", sr);
+            else if (cls == 2u) sb_printf(&out, "memVal = 0x%016" PRIx64 "ul; ", (uint64_t)(int64_t)s.imm);
+            sb_printf(&out, "pc = %uu;\n", next_pc);
+            if (next_pc < N && sb_of_pc[next_pc] >= 0) {
+              int32_t csb = sb_of_pc[next_pc];
+              sb_printf(&out, "%sfn_id = %uu; next_lb = %uu; pendingNextMode = MODE_HOT; mode = MODE_MEM;\n",
+                        bi, (uint32_t)sbs[csb].owner_fn, sbs[csb].local_lb);
+            } else {
+              sb_printf(&out, "%spendingNextMode = MODE_COLD; mode = MODE_MEM;\n", bi);
+            }
+            emit_exit_fn_stmt(&out, bi, in_loop);
             continue;
           }
 
@@ -2334,6 +2373,15 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "            int sr = execSyscall(pendingSysId, pendingSysHash, pc);\n");
   sb_printf(&out, "            mode = (sr == 0) ? pendingNextMode : MODE_DONE;\n");
   sb_printf(&out, "        }\n");
+  if (any_exact) {
+    sb_printf(&out, "        else if (mode == MODE_MEM) {\n");
+    sb_printf(&out, "            uint64_t v = memoryOpCold(memAddr, memSize, memReg == 16u, memVal);\n");
+    sb_printf(&out, "            if (code == ACO_STATUS_OK) switch (memReg) {\n");
+    for (uint32_t r = 0; r < 10u; r++) sb_printf(&out, "            case %uu: r%u = v; break;\n", r, r);
+    sb_printf(&out, "            default: break;\n            }\n");
+    sb_printf(&out, "            mode = (code == ACO_STATUS_OK) ? pendingNextMode : MODE_DONE;\n");
+    sb_printf(&out, "        }\n");
+  }
   if (opts->stage != 0u) {
     /* A return to a frame another stage pushed can still land in this one */
     sb_printf(&out, "        else if (mode == MODE_COLD && tryLookupHotPc(pc, cu, hFn, hLb)) { fn_id = hFn; next_lb = hLb; mode = MODE_HOT; }\n");

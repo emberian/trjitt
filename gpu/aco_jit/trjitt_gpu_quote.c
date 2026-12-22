@@ -76,6 +76,15 @@ typedef struct {
   int      zeroed;
 } arena_t;
 
+/* What one command buffer in flight owns. The context's own copy is the slot being recorded or read;
+   `spare` is the other one (see submit_stream). */
+typedef struct {
+  VkCommandBuffer cmd;
+  VkFence         fence;
+  VkQueryPool     queries;
+  buf_t           up, down;
+} slot_t;
+
 struct trjitt_gpu_quote {
   trjitt_gpu_quote_options_t o;
   char  shader_dir[1024], compiler[256], cache_path[1024], trace_path[1024];
@@ -94,6 +103,8 @@ struct trjitt_gpu_quote {
   VkCommandBuffer       cmd;
   VkFence               fence;
   VkQueryPool           queries;
+  slot_t                spare;
+  int                   steady;      /* the last batch finished in one command buffer and asked for nothing */
   VkDescriptorSetLayout dsl;
   VkDescriptorPool      dpool;
   VkDescriptorSet       dset[MAX_ARENAS]; /* bindings 0 and 1 the same in all; 2 = lane buffer k */
@@ -407,10 +418,13 @@ static int open_device(trjitt_gpu_quote_t *q) {
   VKT(vkCreateCommandPool(q->device, &pi, NULL, &q->pool));
   VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = q->pool, .commandBufferCount = 1};
   VKT(vkAllocateCommandBuffers(q->device, &ca, &q->cmd));
+  VKT(vkAllocateCommandBuffers(q->device, &ca, &q->spare.cmd));
   VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   VKT(vkCreateFence(q->device, &fi, NULL, &q->fence));
+  VKT(vkCreateFence(q->device, &fi, NULL, &q->spare.fence));
   VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 3 + MAX_ROUNDS};
   VKT(vkCreateQueryPool(q->device, &qi, NULL, &q->queries));
+  VKT(vkCreateQueryPool(q->device, &qi, NULL, &q->spare.queries));
 
   VkDescriptorSetLayoutBinding binds[3];
   for (uint32_t i = 0; i < 3; i++) {
@@ -529,12 +543,16 @@ void trjitt_gpu_quote_close(trjitt_gpu_quote_t *q) {
     free_buf(q, &q->tmpl_buf);
     free_buf(q, &q->up);
     free_buf(q, &q->down);
+    free_buf(q, &q->spare.up);
+    free_buf(q, &q->spare.down);
     if (q->cache) vkDestroyPipelineCache(q->device, q->cache, NULL);
     if (q->layout) vkDestroyPipelineLayout(q->device, q->layout, NULL);
     if (q->dpool) vkDestroyDescriptorPool(q->device, q->dpool, NULL);
     if (q->dsl) vkDestroyDescriptorSetLayout(q->device, q->dsl, NULL);
     if (q->queries) vkDestroyQueryPool(q->device, q->queries, NULL);
     if (q->fence) vkDestroyFence(q->device, q->fence, NULL);
+    if (q->spare.queries) vkDestroyQueryPool(q->device, q->spare.queries, NULL);
+    if (q->spare.fence) vkDestroyFence(q->device, q->spare.fence, NULL);
     if (q->pool) vkDestroyCommandPool(q->device, q->pool, NULL);
     vkDestroyDevice(q->device, NULL);
   }
@@ -1279,13 +1297,29 @@ static void on_buf(trjitt_gpu_quote_t *q, uint32_t k) {
   vkCmdBindDescriptorSets(q->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, q->layout, 0, 1, &q->dset[k], 0, NULL);
 }
 
-static int finish(trjitt_gpu_quote_t *q) {
+static int launch(trjitt_gpu_quote_t *q) {
   VKT(vkEndCommandBuffer(q->cmd));
   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &q->cmd};
   VKT(vkResetFences(q->device, 1, &q->fence));
   VKT(vkQueueSubmit(q->queue, 1, &si, q->fence));
+  return TRJITT_GPU_OK;
+}
+
+static int await(trjitt_gpu_quote_t *q) {
   VKT(vkWaitForFences(q->device, 1, &q->fence, VK_TRUE, UINT64_MAX));
   return TRJITT_GPU_OK;
+}
+
+static int finish(trjitt_gpu_quote_t *q) {
+  TRY(launch(q));
+  return await(q);
+}
+
+static void swap_slots(trjitt_gpu_quote_t *q) {
+  slot_t s = {q->cmd, q->fence, q->queries, q->up, q->down};
+  q->cmd = q->spare.cmd; q->fence = q->spare.fence; q->queries = q->spare.queries;
+  q->up = q->spare.up; q->down = q->spare.down;
+  q->spare = s;
 }
 
 static void use(trjitt_gpu_quote_t *q, VkPipeline p, const aco_push_config_t *c) {
@@ -1322,16 +1356,37 @@ static int has_layout(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *si
   return 0;
 }
 
-/* Run lanes [0, n) of `a`, whose arguments are in q->up, to their final status */
-static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile, trjitt_gpu_stats_t *st) {
-  uint32_t S = profile ? 3u : q->n_tier1 + 3u, lanes = a->per * a->levels, G = lanes / 32u, block = 4u + 4u * S;
-  uint32_t K = (n + a->per - 1u) / a->per; /* lane buffers in use: all full but the last */
+static int queued_memo(const uint32_t *queue) {
+  uint32_t any = 0;
+  for (uint32_t i = 0; i < ACO_MEMO_QUEUE_SLOTS; i++) any |= queue[i];
+  return any != 0u;
+}
+
+/* Sizes and offsets of a batch of n lanes over K lane buffers, all full but the last. What comes back
+   in q->down: every receipt, then per buffer its control blocks and its requests. */
+typedef struct {
+  uint32_t S, K, lanes, G, block, req_word;
+  VkDeviceSize rcpt_bytes, ctrl_bytes, req_bytes;
+} shape_t;
+
+static shape_t shape_of(const trjitt_gpu_quote_t *q, const arena_t *a, uint32_t n, int profile) {
+  shape_t h = {.S = profile ? 3u : q->n_tier1 + 3u, .K = (n + a->per - 1u) / a->per, .lanes = a->per * a->levels};
+  h.block = 4u + 4u * h.S;
   /* Groups of the unused tail stay idle: give the scheduler only the groups in use when flat */
-  if (a->levels == 1u && K == 1u && !profile) { lanes = (n + 31u) & ~31u; G = lanes / 32u; }
-  VkDeviceSize rcpt_bytes = (VkDeviceSize)n * 64u;
-  VkDeviceSize ctrl_bytes = (VkDeviceSize)MAX_ROUNDS * block * 4u, req_bytes = (ACO_CTRL_REQUEST_WORDS + ACO_MEMO_QUEUE_WORDS) * 4u;
-  uint32_t req_word = a->lists + (S - 1u) * G + G;
-  /* What comes back: every receipt, then per buffer its control blocks and its requests */
+  if (a->levels == 1u && h.K == 1u && !profile) h.lanes = (n + 31u) & ~31u;
+  h.G = h.lanes / 32u;
+  h.rcpt_bytes = (VkDeviceSize)n * 64u;
+  h.ctrl_bytes = (VkDeviceSize)MAX_ROUNDS * h.block * 4u;
+  h.req_bytes  = (ACO_CTRL_REQUEST_WORDS + ACO_MEMO_QUEUE_WORDS) * 4u;
+  h.req_word   = a->lists + h.S * h.G;
+  return h;
+}
+
+/* Record R rounds over lanes [0, n) of `a`, building them from the arguments in q->up when `fresh` */
+static int record_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile, int fresh, uint32_t R) {
+  const shape_t h = shape_of(q, a, n, profile);
+  const uint32_t S = h.S, K = h.K, lanes = h.lanes, G = h.G, block = h.block, req_word = h.req_word;
+  const VkDeviceSize rcpt_bytes = h.rcpt_bytes, ctrl_bytes = h.ctrl_bytes, req_bytes = h.req_bytes;
   TRY(size_transfer(q, &q->down, rcpt_bytes + K * (ctrl_bytes + req_bytes)));
   aco_push_config_t base = base_cfg(q);
 #define IN_BUF(k) ((k) + 1u < K ? a->per : n - (k) * a->per) /* quotes in lane buffer k */
@@ -1341,88 +1396,102 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
   ctrl_init[1] = a->lists;
   for (uint32_t s = 0; s < S; s++) ctrl_init[4u + 4u * s + 1u] = ctrl_init[4u + 4u * s + 2u] = 1u;
 
+  flush_templates(q);
+  TRY(begin(q));
+  /* The batch queued before this one, if any, is done with the arena */
+  barrier(q, CS | XFER, CS_RW | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, CS | XFER | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+          CS_RW | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+  vkCmdResetQueryPool(q->cmd, q->queries, 0, 3 + MAX_ROUNDS);
+  if (!a->zeroed) zero_arena(q, a);
+  vkCmdWriteTimestamp(q->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->queries, 0);
+  for (uint32_t k = 0; k < K; k++) {
+    if (fresh) {
+      VkBufferCopy cp = {(VkDeviceSize)k * a->per * 32u, (VkDeviceSize)a->args * 4u, (VkDeviceSize)IN_BUF(k) * 32u};
+      vkCmdCopyBuffer(q->cmd, q->up.handle, a->buf[k].handle, 1, &cp);
+    }
+    for (uint32_t r = 0; r < R; r++) {
+      vkCmdUpdateBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)(a->ctrl + r * block) * 4u, block * 4u, ctrl_init);
+    }
+    vkCmdFillBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)req_word * 4u, 4, 0);
+    vkCmdFillBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)(req_word + ACO_CTRL_REQUEST_WORDS) * 4u, ACO_MEMO_QUEUE_SLOTS * 4u, 0);
+  }
+  barrier(q, XFER, VK_ACCESS_TRANSFER_WRITE_BIT, CS, CS_RW);
+  if (fresh) {
+    for (uint32_t k = 0; k < K; k++) {
+      aco_push_config_t c = base;
+      c.lane_count = IN_BUF(k);
+      c.lane_base = a->args;
+      c.flags_and_prog = ACO_DISPATCH_FLAG_QUOTE_INIT | ((a->per / 32u) << 16);
+      use(q, q->fixed[P_IO], &c);
+      if (K > 1u) on_buf(q, k);
+      vkCmdDispatch(q->cmd, G, 1, 1);
+    }
+    barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, CS, CS_RW);
+  }
+  vkCmdWriteTimestamp(q->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->queries, 1);
+  for (uint32_t r = 0; r < R; r++) {
+    aco_push_config_t c = base;
+    c.lane_count = lanes;
+    c.lane_base = a->ctrl + r * block;
+    c.flags_and_prog = S << 16;
+    use(q, q->fixed[P_SCHED], &c);
+    for (uint32_t k = 0; k < K; k++) {
+      if (K > 1u) on_buf(q, k);
+      vkCmdDispatch(q->cmd, G, 1, 1);
+    }
+    barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, CS_RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+    q->round = q->round % 255u + 1u;
+    for (uint32_t s = 0; s < S; s++) {
+      VkPipeline p = s == 0 ? (profile ? q->profile_tier0 : q->fixed[P_TIER0])
+                   : s == S - 1u ? q->fixed[P_CPI] : s == S - 2u ? q->fixed[P_CRYPTO] : q->stage[s];
+      c.lane_base = a->lists + s * G;
+      c.flags_and_prog = ACO_DISPATCH_FLAG_LISTED | ACO_DISPATCH_FLAG_RESUME | (q->round << ACO_DISPATCH_ROUND_SHIFT);
+      if (s == 0 && !profile && q->n_tier1) c.flags_and_prog |= ACO_DISPATCH_FLAG_REENTER;
+      if (s == S - 1u) c.flags_and_prog |= (a->per / 32u) << 16;
+      use(q, p, &c);
+      for (uint32_t k = 0; k < K; k++) {
+        if (K > 1u) on_buf(q, k);
+        vkCmdDispatchIndirect(q->cmd, a->buf[k].handle, (VkDeviceSize)(a->ctrl + r * block + 4u + 4u * s) * 4u);
+      }
+    }
+    barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, CS, CS_RW);
+    if (q->o.round_timing) vkCmdWriteTimestamp(q->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->queries, 3u + r);
+  }
+  for (uint32_t k = 0; k < K; k++) {
+    aco_push_config_t c = base;
+    c.lane_count = IN_BUF(k);
+    c.lane_base = a->args;
+    c.flags_and_prog = ACO_DISPATCH_FLAG_QUOTE_RECEIPT | ((a->per / 32u) << 16);
+    use(q, q->fixed[P_IO], &c);
+    if (K > 1u) on_buf(q, k);
+    vkCmdDispatch(q->cmd, (IN_BUF(k) + 31u) / 32u, 1, 1);
+  }
+  vkCmdWriteTimestamp(q->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->queries, 2);
+  barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
+  for (uint32_t k = 0; k < K; k++) {
+    VkDeviceSize side = rcpt_bytes + k * (ctrl_bytes + req_bytes);
+    VkBufferCopy cps[3] = {{((VkDeviceSize)a->args + (VkDeviceSize)IN_BUF(k) * 8u) * 4u, (VkDeviceSize)k * a->per * 64u, (VkDeviceSize)IN_BUF(k) * 64u},
+                           {(VkDeviceSize)a->ctrl * 4u, side, (VkDeviceSize)R * block * 4u},
+                           {(VkDeviceSize)req_word * 4u, side + ctrl_bytes, req_bytes}};
+    vkCmdCopyBuffer(q->cmd, a->buf[k].handle, q->down.handle, 3, cps);
+  }
+  barrier(q, XFER, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+  return TRJITT_GPU_OK;
+#undef IN_BUF
+}
+
+/* Run lanes [0, n) of `a`, whose arguments are in q->up, to their final status */
+static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile, trjitt_gpu_stats_t *st) {
+  const shape_t h = shape_of(q, a, n, profile);
+  const uint32_t S = h.S, K = h.K, block = h.block;
+  const VkDeviceSize rcpt_bytes = h.rcpt_bytes, ctrl_bytes = h.ctrl_bytes, req_bytes = h.req_bytes;
+  const uint32_t priv_was = (q->max_priv_words + 7u) & ~7u;
   uint32_t total_rounds = 0, idle_submits = 0;
   uint64_t last_progress = UINT64_MAX;
   for (int fresh = 1;; fresh = 0) {
     uint32_t R = q->rounds_hint < 2u ? 2u : q->rounds_hint > MAX_ROUNDS ? MAX_ROUNDS : q->rounds_hint;
     if (profile) R = MAX_ROUNDS;
-    flush_templates(q);
-    TRY(begin(q));
-    vkCmdResetQueryPool(q->cmd, q->queries, 0, 3 + MAX_ROUNDS);
-    if (!a->zeroed) zero_arena(q, a);
-    vkCmdWriteTimestamp(q->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->queries, 0);
-    for (uint32_t k = 0; k < K; k++) {
-      if (fresh) {
-        VkBufferCopy cp = {(VkDeviceSize)k * a->per * 32u, (VkDeviceSize)a->args * 4u, (VkDeviceSize)IN_BUF(k) * 32u};
-        vkCmdCopyBuffer(q->cmd, q->up.handle, a->buf[k].handle, 1, &cp);
-      }
-      for (uint32_t r = 0; r < R; r++) {
-        vkCmdUpdateBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)(a->ctrl + r * block) * 4u, block * 4u, ctrl_init);
-      }
-      vkCmdFillBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)req_word * 4u, 4, 0);
-      vkCmdFillBuffer(q->cmd, a->buf[k].handle, (VkDeviceSize)(req_word + ACO_CTRL_REQUEST_WORDS) * 4u, ACO_MEMO_QUEUE_SLOTS * 4u, 0);
-    }
-    barrier(q, XFER, VK_ACCESS_TRANSFER_WRITE_BIT, CS, CS_RW);
-    if (fresh) {
-      for (uint32_t k = 0; k < K; k++) {
-        aco_push_config_t c = base;
-        c.lane_count = IN_BUF(k);
-        c.lane_base = a->args;
-        c.flags_and_prog = ACO_DISPATCH_FLAG_QUOTE_INIT | ((a->per / 32u) << 16);
-        use(q, q->fixed[P_IO], &c);
-        if (K > 1u) on_buf(q, k);
-        vkCmdDispatch(q->cmd, G, 1, 1);
-      }
-      barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, CS, CS_RW);
-    }
-    vkCmdWriteTimestamp(q->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->queries, 1);
-    for (uint32_t r = 0; r < R; r++) {
-      aco_push_config_t c = base;
-      c.lane_count = lanes;
-      c.lane_base = a->ctrl + r * block;
-      c.flags_and_prog = S << 16;
-      use(q, q->fixed[P_SCHED], &c);
-      for (uint32_t k = 0; k < K; k++) {
-        if (K > 1u) on_buf(q, k);
-        vkCmdDispatch(q->cmd, G, 1, 1);
-      }
-      barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, CS_RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
-      q->round = q->round % 255u + 1u;
-      for (uint32_t s = 0; s < S; s++) {
-        VkPipeline p = s == 0 ? (profile ? q->profile_tier0 : q->fixed[P_TIER0])
-                     : s == S - 1u ? q->fixed[P_CPI] : s == S - 2u ? q->fixed[P_CRYPTO] : q->stage[s];
-        c.lane_base = a->lists + s * G;
-        c.flags_and_prog = ACO_DISPATCH_FLAG_LISTED | ACO_DISPATCH_FLAG_RESUME | (q->round << ACO_DISPATCH_ROUND_SHIFT);
-        if (s == 0 && !profile && q->n_tier1) c.flags_and_prog |= ACO_DISPATCH_FLAG_REENTER;
-        if (s == S - 1u) c.flags_and_prog |= (a->per / 32u) << 16;
-        use(q, p, &c);
-        for (uint32_t k = 0; k < K; k++) {
-          if (K > 1u) on_buf(q, k);
-          vkCmdDispatchIndirect(q->cmd, a->buf[k].handle, (VkDeviceSize)(a->ctrl + r * block + 4u + 4u * s) * 4u);
-        }
-      }
-      barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, CS, CS_RW);
-      if (q->o.round_timing) vkCmdWriteTimestamp(q->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->queries, 3u + r);
-    }
-    for (uint32_t k = 0; k < K; k++) {
-      aco_push_config_t c = base;
-      c.lane_count = IN_BUF(k);
-      c.lane_base = a->args;
-      c.flags_and_prog = ACO_DISPATCH_FLAG_QUOTE_RECEIPT | ((a->per / 32u) << 16);
-      use(q, q->fixed[P_IO], &c);
-      if (K > 1u) on_buf(q, k);
-      vkCmdDispatch(q->cmd, (IN_BUF(k) + 31u) / 32u, 1, 1);
-    }
-    vkCmdWriteTimestamp(q->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q->queries, 2);
-    barrier(q, CS, VK_ACCESS_SHADER_WRITE_BIT, XFER, VK_ACCESS_TRANSFER_READ_BIT);
-    for (uint32_t k = 0; k < K; k++) {
-      VkDeviceSize side = rcpt_bytes + k * (ctrl_bytes + req_bytes);
-      VkBufferCopy cps[3] = {{((VkDeviceSize)a->args + (VkDeviceSize)IN_BUF(k) * 8u) * 4u, (VkDeviceSize)k * a->per * 64u, (VkDeviceSize)IN_BUF(k) * 64u},
-                             {(VkDeviceSize)a->ctrl * 4u, side, (VkDeviceSize)R * block * 4u},
-                             {(VkDeviceSize)req_word * 4u, side + ctrl_bytes, req_bytes}};
-      vkCmdCopyBuffer(q->cmd, a->buf[k].handle, q->down.handle, 3, cps);
-    }
-    barrier(q, XFER, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    TRY(record_batch(q, a, n, profile, fresh, R));
     TRY(finish(q));
 
     uint64_t t[3];
@@ -1433,6 +1502,7 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
     st->submits++;
 
     uint32_t ran = 0, built = 0;
+    int quiet = 1; /* no layout asked for, no program address posted */
     uint64_t rt[MAX_ROUNDS];
     if (q->o.round_timing) {
       VKT(vkGetQueryPoolResults(q->device, q->queries, 3, R, sizeof(rt), rt, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
@@ -1457,6 +1527,7 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
         if (r + 1u > ran) ran = r + 1u;
         for (uint32_t s = 0; s < S && s < 64u; s++) st->stage_groups[s] += ctrl[r * block + 4u + 4u * s];
       }
+      quiet &= !req[0] && !queued_memo(req + ACO_CTRL_REQUEST_WORDS);
       uint32_t asked = req[0] < 8u ? req[0] : 8u;
       for (uint32_t i = 0; i < asked; i++) {
         const uint32_t *w = req + 1u + 68u * i;
@@ -1472,7 +1543,7 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
     if (q->o.round_timing) q->n_round_log += R;
     total_rounds += ran;
     st->layouts_built += built;
-    if (built && ((q->max_priv_words + 7u) & ~7u) != base.priv_words) return 1; /* the lane layout grew: start over */
+    if (built && ((q->max_priv_words + 7u) & ~7u) != priv_was) return 1; /* the lane layout grew: start over */
 
     const aco_quote_result_t *res = (const aco_quote_result_t *)(const void *)q->down.map;
     uint32_t open = 0;
@@ -1485,6 +1556,7 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
       if (fresh && !profile) q->rounds_hint = ran + 1u;
       else if (!profile) q->rounds_hint = total_rounds + 1u;
       if (total_rounds > st->rounds) st->rounds = total_rounds;
+      q->steady = !profile && fresh && quiet;
       return TRJITT_GPU_OK;
     }
     /* Lanes still open: keep going while rounds keep finding work that is not a layout wait */
@@ -1494,7 +1566,6 @@ static int run_batch(trjitt_gpu_quote_t *q, arena_t *a, uint32_t n, int profile,
     if (idle_submits) return fail(q, TRJITT_GPU_ERR_STUCK, "%u lanes stopped making progress", open);
     if (!profile) q->rounds_hint = MAX_ROUNDS;
   }
-#undef IN_BUF
 }
 
 /* Lanes run in groups of 32 that share every instruction fetch, so quotes that take the same path
@@ -1570,6 +1641,92 @@ static int stage_args(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *reqs,
   return TRJITT_GPU_OK;
 }
 
+/* Whether the batch in q->down finished in its one command buffer and asked the host for nothing */
+static int read_clean(trjitt_gpu_quote_t *q, uint32_t n, uint32_t R, trjitt_gpu_stats_t *st, uint64_t span[2], int *clean) {
+  const shape_t h = shape_of(q, &q->arena, n, 0);
+  uint64_t t[3];
+  VKT(vkGetQueryPoolResults(q->device, q->queries, 0, 3, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+  st->reset_ms += (double)((t[1] - t[0]) & q->stamp_mask) * 1e-6 * (double)q->props.limits.timestampPeriod;
+  span[0] = t[0];
+  span[1] = t[2];
+  st->submits++;
+  uint32_t ran = 0, open = 0;
+  int quiet = 1;
+  for (uint32_t k = 0; k < h.K; k++) {
+    const uint32_t *ctrl = (const uint32_t *)(const void *)(q->down.map + h.rcpt_bytes + k * (h.ctrl_bytes + h.req_bytes));
+    const uint32_t *req  = ctrl + h.ctrl_bytes / 4u;
+    for (uint32_t r = 0; r < R; r++) {
+      if (ctrl[r * h.block] == 0u) continue;
+      if (r + 1u > ran) ran = r + 1u;
+      for (uint32_t s = 0; s < h.S && s < 64u; s++) st->stage_groups[s] += ctrl[r * h.block + 4u + 4u * s];
+    }
+    quiet &= !req[0] && !queued_memo(req + ACO_CTRL_REQUEST_WORDS);
+  }
+  const aco_quote_result_t *res = (const aco_quote_result_t *)(const void *)q->down.map;
+  for (uint32_t i = 0; i < n; i++) open |= res[i].status >= ACO_STATUS_YIELD_SYSCALL && res[i].status != ACO_STATUS_NEEDS_CPU;
+  *clean = !open && quiet;
+  if (ran > st->rounds) st->rounds = ran;
+  if (ran + 1u > q->rounds_hint) q->rounds_hint = ran + 1u;
+  return TRJITT_GPU_OK;
+}
+
+static void deliver(const trjitt_gpu_quote_t *q, uint32_t at, uint32_t n, trjitt_gpu_receipt_t *out) {
+  const trjitt_gpu_receipt_t *res = (const trjitt_gpu_receipt_t *)(const void *)q->down.map;
+  for (uint32_t i = 0; i < n; i++) out[q->order[at + i]] = res[i];
+}
+
+/* Batches from quote *done on, two command buffers in flight: while the device runs one, the host
+   delivers the receipts of the one before and stages the one after. They share the lane arena, so the
+   device still runs them one after the other. A batch that is not clean leaves work only the
+   synchronous path does, on tables no queued batch may be reading: the stream then stops queueing,
+   lets what is in flight end and returns with *done at that batch. Quotes are pure, so running it, and
+   whatever was queued behind it, again is exact. */
+static int submit_stream(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *reqs, uint32_t n, trjitt_gpu_receipt_t *out,
+                         trjitt_gpu_stats_t *st, uint32_t *done) {
+  struct { uint32_t at, n, R; } fly[2]; /* fly[0] is the older one */
+  uint32_t in = 0, next = *done;
+  int rc = TRJITT_GPU_OK, clean = 1;
+  uint64_t first = 0, last = 0, span[2];
+  const uint32_t room = q->arena.per * q->arena.n_bufs;
+  while (in || (clean && next < n)) {
+    while (rc == TRJITT_GPU_OK && clean && in < 2u && next < n) {
+      uint32_t m = n - next < room ? n - next : room;
+      uint32_t R = q->rounds_hint < 2u ? 2u : q->rounds_hint > MAX_ROUNDS ? MAX_ROUNDS : q->rounds_hint;
+      if (in) swap_slots(q); /* the older batch becomes the spare; record into the free slot */
+      rc = stage_args(q, reqs, q->order + next, m);
+      if (rc == TRJITT_GPU_OK) rc = record_batch(q, &q->arena, m, 0, 1, R);
+      if (rc == TRJITT_GPU_OK) rc = launch(q);
+      if (in) swap_slots(q); /* the current slot is always the older batch */
+      if (rc != TRJITT_GPU_OK) break;
+      fly[in].at = next; fly[in].n = m; fly[in].R = R;
+      in++;
+      next += m;
+    }
+    if (rc != TRJITT_GPU_OK) break;
+    if (!in) break;
+    if ((rc = await(q)) != TRJITT_GPU_OK) break;
+    if (clean) {
+      if ((rc = read_clean(q, fly[0].n, fly[0].R, st, span, &clean)) != TRJITT_GPU_OK) break;
+      if (!last) first = span[0];
+      last = span[1];
+      if (clean) {
+        /* The other batch in flight keeps the device busy meanwhile */
+        *done = fly[0].at + fly[0].n;
+        st->dispatches++;
+        deliver(q, fly[0].at, fly[0].n, out);
+      }
+    }
+    q->last_lanes = fly[0].n;
+    in--;
+    fly[0] = fly[1];
+    if (in) swap_slots(q);
+  }
+  if (rc != TRJITT_GPU_OK) { vkDeviceWaitIdle(q->device); return rc; }
+  st->device_ms += (double)((last - first) & q->stamp_mask) * 1e-6 * (double)q->props.limits.timestampPeriod;
+  q->steady = clean;
+  return TRJITT_GPU_OK;
+}
+
 int trjitt_gpu_quote_submit(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *reqs, uint32_t n,
                             trjitt_gpu_receipt_t *out, trjitt_gpu_stats_t *out_stats) {
   if (!q || !reqs || !out || !n) return TRJITT_GPU_ERR_ARGS;
@@ -1583,6 +1740,12 @@ int trjitt_gpu_quote_submit(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t 
     TRY(size_arena(q, &q->arena, q->o.max_lanes, 0));
     for (uint32_t k = 0; k < q->arena.n_bufs; k++) bind_buf(q, k, 2, &q->arena.buf[k]);
     uint32_t room = q->arena.per * q->arena.n_bufs, m = n - done < room ? n - done : room;
+    if (q->steady && n - done > m && q->arena.zeroed && !q->o.round_timing) {
+      uint32_t was = done;
+      int src = submit_stream(q, reqs, n, out, &st, &done);
+      if (src != TRJITT_GPU_OK) { q->arena.zeroed = 0; return src; }
+      if (done > was) continue;
+    }
     TRY(stage_args(q, reqs, q->order + done, m));
     q->last_lanes = 0;
     int rc = run_batch(q, &q->arena, m, 0, &st);
@@ -1674,13 +1837,15 @@ int trjitt_gpu_quote_check_reset(trjitt_gpu_quote_t *q, uint32_t *out_dirty, uin
   if (out_touched) {
     /* Chunk size of a zone as in touchShift() */
     uint32_t chunk[2] = {64u, 64u}, sum = 0, m = n < 32u ? n : 32u;
-    while (chunk[0] * 64u < words_stk) chunk[0] *= 2u;
+    while (chunk[0] * 128u < words_stk) chunk[0] *= 2u;
     while (chunk[1] * 32u < words_heap) chunk[1] *= 2u;
-    TRY(fetch(q, 0, 32u * 32u, 6u * 32u));
+    TRY(fetch(q, 0, 32u * 32u, 10u * 32u));
     const uint32_t *w = (const uint32_t *)(const void *)q->down.map;
     for (uint32_t l = 0; l < m; l++) {
       for (uint32_t v = w[l]; v; v &= v - 1u) sum += chunk[0] * 4u;
       for (uint32_t v = w[5u * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
+      for (uint32_t v = w[8u * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
+      for (uint32_t v = w[9u * 32u + l]; v; v &= v - 1u) sum += chunk[0] * 4u;
       for (uint32_t v = w[32u + l]; v; v &= v - 1u) sum += chunk[1] * 4u;
     }
     *out_touched = sum / m;
@@ -1784,6 +1949,7 @@ typedef struct {
   aco_trace_span_t *spans;
   aco_profile_t     prof[MAX_PROGRAMS];
   uint8_t          *part[MAX_PROGRAMS];
+  uint8_t    *leaders[MAX_PROGRAMS]; /* slots other stages jump to */
   uint8_t          *maps[ACO_MAX_STAGES];
   job_t             jobs[ACO_MAX_STAGES];
 } compile_t;
@@ -1841,6 +2007,11 @@ static int compile_all(trjitt_gpu_quote_t *q, compile_t *c, const trjitt_gpu_quo
     }
   }
 
+  /* The driver may take minutes: hold no lane memory meanwhile. The next submission allocates its own. */
+  free_arena(q, &c->arena);
+  free_arena(q, &q->arena);
+  q->last_lanes = 0;
+
   /* 2. Profiles and spans per program. A lane's trace changes program between callees. */
   double t1 = now_ms();
   for (uint32_t p = 0; p < q->n_progs; p++) {
@@ -1864,6 +2035,7 @@ static int compile_all(trjitt_gpu_quote_t *q, compile_t *c, const trjitt_gpu_quo
         pf->hot_pc_bitmap[pc] = 1;
         pf->pc_hit_counts[pc]++;
         pf->addr_phase_mask[pc] |= (uint8_t)ACO_TRACE_PHASE(w[t]);
+        pf->exact_mem[pc] |= (uint8_t)ACO_TRACE_EXACT(w[t]);
         if (im->text[pc].op == 0x8du && t + 1u < len) aco_jit_profile_record_callx(pf, pc, ACO_TRACE_PC(w[t + 1u]));
         t++;
       }
@@ -1898,6 +2070,15 @@ static int compile_all(trjitt_gpu_quote_t *q, compile_t *c, const trjitt_gpu_quo
     if (k < 0) { free(mine); free(span_prog); return fail(q, TRJITT_GPU_ERR_NOMEM, "partitioning failed (%d)", k); }
     for (uint32_t i = (uint32_t)k; i < room; i++) { free(maps[i]); c->maps[n_jobs + i] = NULL; }
     info->set_switches += sw;
+    /* Where a traced step leaves a stage, its target has to be enterable in the stage it belongs to */
+    uint8_t *lead = c->leaders[p] = (uint8_t *)calloc(slots, 1);
+    if (!lead) { free(mine); free(span_prog); return fail(q, TRJITT_GPU_ERR_NOMEM, "out of memory"); }
+    for (uint32_t s = 0; s < m; s++) {
+      for (uint32_t t = 1; t < mine[s].len; t++) {
+        uint32_t from = ACO_TRACE_PC(mine[s].words[t - 1u]), to = ACO_TRACE_PC(mine[s].words[t]);
+        for (int i = 0; i < k && !lead[to]; i++) lead[to] = maps[i][from] && !maps[i][to];
+      }
+    }
     for (int i = 0; i < k; i++) {
       job_t *j = &c->jobs[n_jobs + (uint32_t)i];
       j->prog = p;
@@ -1909,6 +2090,7 @@ static int compile_all(trjitt_gpu_quote_t *q, compile_t *c, const trjitt_gpu_quo
       info->compiled_insns += j->insns;
       aco_program_view_from_image(&q->progs[p].img, &c->prof[p], &j->view);
       j->view.hot_pc_bitmap = j->bitmap;
+      j->view.leaders = lead;
       j->opts = (aco_emit_opts_t){.mode = ACO_EMIT_TIER1_ACO_HOT, .max_sb_insns = 48, .enable_cow_slabs = 1, .enable_pda_memo = 1,
                                   .stage = j->stage, .out_entries = j->entries};
       j->b.q = q;
@@ -1963,7 +2145,7 @@ int trjitt_gpu_quote_compile(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t
     free(c->jobs[i].entries);
     free(c->maps[i]);
   }
-  for (uint32_t p = 0; p < MAX_PROGRAMS; p++) { aco_jit_profile_free(&c->prof[p]); free(c->part[p]); }
+  for (uint32_t p = 0; p < MAX_PROGRAMS; p++) { aco_jit_profile_free(&c->prof[p]); free(c->part[p]); free(c->leaders[p]); }
   free(c->spans);
   free(c->trace);
   free_arena(q, &c->arena);

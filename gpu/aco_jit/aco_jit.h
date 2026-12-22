@@ -161,9 +161,11 @@ typedef struct {
   uint32_t stack_touch_hi;  /* word 37 */
   uint32_t next;            /* word 38: a root lane's next top-level call (pattern), 0 after the last */
   uint32_t chained;         /* word 39: waiting for that call, not for a CPI */
+  uint32_t stack_touch2[2]; /* words 40..41: the mask's upper 64 bits */
+  uint32_t pad[6];          /* keeps the header a multiple of eight words */
 } aco_continuation_t;
 
-#define ACO_LANE_HDR_WORDS 40u
+#define ACO_LANE_HDR_WORDS 48u
 _Static_assert(sizeof(aco_continuation_t) == ACO_LANE_HDR_WORDS * 4u, "lane header");
 
 /* Pattern header: ACO_PATTERN_VECS uvec4 in the SharedArena.
@@ -270,6 +272,12 @@ typedef struct {
      at slot `pc` was seen to use. The emitter assumes pointers are word-aligned unless this says
      otherwise for an access, and then resolves that access's window at any byte position. */
   const uint8_t         *addr_phase_mask;
+
+  /* Optional: exact_mem[pc] != 0 marks a load or store that windows were seen to miss (a store to
+     data in overlay lines, for one). It gets the exact resolver, inside the shader. */
+  const uint8_t         *exact_mem;
+  /* Optional: extra slots to begin a superblock at, because another stage jumps to them */
+  const uint8_t         *leaders;
 } aco_program_view_t;
 
 /* Hot-CFG seed profile accumulator */
@@ -278,6 +286,7 @@ typedef struct {
   uint8_t  *hot_pc_bitmap;
   uint32_t *pc_hit_counts;
   uint8_t  *addr_phase_mask;  /* per slot: bit (address & 3) for each load/store address seen */
+  uint8_t  *exact_mem;        /* per slot: windows cannot serve this load or store */
   uint32_t *callx_pairs;      /* (site_pc, target_pc) pairs */
   uint32_t  callx_pair_count;
   uint32_t  callx_pair_cap;
@@ -385,6 +394,7 @@ aco_jit_emit_glsl( const aco_program_view_t * prog,
 #define ACO_TRACE_PC(w)        ((w) & 0xfffffu)
 #define ACO_TRACE_PROG(w)      (((w) >> 20) & 15u)
 #define ACO_TRACE_PHASE(w)     (((w) >> 24) & 15u)
+#define ACO_TRACE_EXACT(w)     (((w) >> 28) & 1u)
 
 /* One run of consecutive slots a lane executed in one program */
 typedef struct {

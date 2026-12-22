@@ -76,11 +76,13 @@ const uint MODE_COLD                = 1u;
 const uint MODE_DONE                = 2u;
 const uint MODE_SYSCALL             = 3u;
 const uint MODE_WIN_MISS            = 4u;
+const uint MODE_MEM                 = 5u;
 const uint EXIT_FN                  = 0xffffffffu;
 
-const uint HDR = 40u; // lane header words (aco_continuation_t)
+const uint HDR = 48u; // lane header words (aco_continuation_t)
 const uint HDR_STK_TOUCH = 32u, HDR_HEAP_TOUCH = 33u, HDR_TRACE = 35u,
            HDR_STK_TOUCH_HI = 37u, HDR_PARENT = 36u; // 1 + the lane waiting on this one (0: a root call)
+const uint HDR_STK_TOUCH2 = 40u; // the upper 64 bits of the stack mask (words 40, 41)
 const uint HDR_NEXT = 38u, HDR_CHAIN = 39u; // the transaction's next top-level call; waiting for it
 const uint GUEST_STACK_BYTES = 262144u;
 const uint ZONE_STACK = HDR;
@@ -109,9 +111,11 @@ uint64_t r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10;
 int64_t  cu;
 uint     pc, depth, code, mode, fn_id, next_lb;
 uint     pendingSysId, pendingSysHash, pendingNextMode;
+uint64_t memAddr, memVal;     // MODE_MEM: one load (into register memReg) or store (memReg == 16) of
+uint     memSize, memReg;     // memSize bytes that the window resolvers cannot serve
 uint     heapTop, retDataLen, cowCount, cowBloom, vmCalls, yieldInfo, cpiLevel;
 uint     progIdx, sbpfVer, patVecOff, lutVecOff, laneBaseIdx, roWordOff, roLen;
-uint64_t stkTouch;            // chunks of the lane's stack written since they were last zero
+uint64_t stkTouch, stkTouch2; // chunks of the lane's stack written since they were last zero (low, high half)
 uint     heapTouch;           // the same for the heap
 bool     coldOnly;            // this lane's next step belongs to Tier-0 even if `pc` is a hot entry
 
@@ -121,19 +125,21 @@ uint laneId() {
     return lane_w[cfg.laneBase + gl_WorkGroupID.x] * 32u + gl_LocalInvocationID.x;
 }
 
-// Touch masks: one bit per chunk of a zone, 64 bits for the stack and 32 for the heap, chunk = the
+// Touch masks: one bit per chunk of a zone, 128 bits for the stack and 32 for the heap, chunk = the
 // smallest power of two >= 64 words that covers the zone in that many bits. Every store into the
 // stack or heap marks its chunks, and a lane's next call clears exactly the marked ones.
 uint touchShift(uint zoneWords, int logBits) { return uint(max(6, findMSB(max(zoneWords, 2u) - 1u) + 1 - logBits)); }
-#define STK_SHIFT  touchShift(cfg.stackWords, 6)
+#define STK_SHIFT  touchShift(cfg.stackWords, 7)
 #define HEAP_SHIFT touchShift(cfg.heapWords, 5)
 uint touchRange(uint firstWord, uint lastWord, uint sh) {
     uint a = firstWord >> sh;
     return ((2u << ((lastWord >> sh) - a)) - 1u) << a;
 }
-uint64_t touchStack(uint firstWord, uint lastWord) {
-    uint sh = STK_SHIFT, a = firstWord >> sh;
-    return ((2ul << ((lastWord >> sh) - a)) - 1ul) << a;
+// Bits [a, b] of a 128-bit mask
+void markStack(uint firstWord, uint lastWord) {
+    uint sh = STK_SHIFT, a = firstWord >> sh, b = lastWord >> sh;
+    if (a < 64u) stkTouch |= ((2ul << (min(b, 63u) - a)) - 1ul) << a;
+    if (b >= 64u) { uint c = max(a, 64u) - 64u; stkTouch2 |= ((2ul << (b - 64u - c)) - 1ul) << c; }
 }
 void clearChunks(uint zone, uint zoneWords, uint mask, uint sh) {
     [[dont_unroll]] while (mask != 0u) {
@@ -145,9 +151,10 @@ void clearChunks(uint zone, uint zoneWords, uint mask, uint sh) {
 }
 // Zero what the lane's last call wrote, by the masks in its header
 void clearTouched() {
-    clearChunks(ZONE_STACK, cfg.stackWords, L_LD32(HDR_STK_TOUCH), STK_SHIFT);
-    uint hi = L_LD32(HDR_STK_TOUCH_HI);
-    if (hi != 0u) clearChunks(ZONE_STACK + (32u << STK_SHIFT), cfg.stackWords - (32u << STK_SHIFT), hi, STK_SHIFT);
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        uint m = L_LD32(k == 0u ? HDR_STK_TOUCH : k == 1u ? HDR_STK_TOUCH_HI : HDR_STK_TOUCH2 + k - 2u), at = (32u * k) << STK_SHIFT;
+        if (m != 0u) clearChunks(ZONE_STACK + at, cfg.stackWords - at, m, STK_SHIFT);
+    }
     clearChunks(ZONE_HEAP, cfg.heapWords, L_LD32(HDR_HEAP_TOUCH), HEAP_SHIFT);
 }
 
@@ -275,7 +282,7 @@ uint popCallFrame() {
     return L_LD32(base + 11u);
 }
 
-#ifndef ACO_TIER0_ONLY
+#if !defined(ACO_TIER0_ONLY) || defined(ACO_PROFILE)
 // Window resolvers for the hot tier. A superblock resolves each base pointer it uses once, for
 // the byte span [a, a + spanBytes) all its accesses through that pointer cover, and then reads
 // and writes words of the resulting window directly. Straight-line code: descriptor loads,
@@ -323,10 +330,12 @@ uint fastResolveRwWord(uint64_t a, uint spanBytes, uint alignMask, bool needWrit
               (inLut ? (uint((lo >> 11) < 512u) & uint(s.z < 0x80000000u) & (needWrite ? (s.w & 1u) : 1u)) : 1u);
     if (needWrite) {
         // A window is at most 96 bytes, so it marks one or two chunks
-        uint ts = 2u + (isStk ? STK_SHIFT : HEAP_SHIFT);
-        uint64_t bits = (1ul << ((lo >> ts) & 63u)) | (1ul << (((lo + spanBytes - 1u) >> ts) & 63u));
-        stkTouch  |= (isStk && ok != 0u) ? bits : 0ul;
-        heapTouch |= (isHp  && ok != 0u) ? uint(bits) : 0u;
+        uint ts = 2u + (isStk ? STK_SHIFT : HEAP_SHIFT), c0 = (lo >> ts) & 127u, c1 = ((lo + spanBytes - 1u) >> ts) & 127u;
+        uint64_t b0 = 1ul << (c0 & 63u), b1 = 1ul << (c1 & 63u);
+        bool st = isStk && ok != 0u;
+        stkTouch  |= (st && c0 < 64u ? b0 : 0ul) | (st && c1 < 64u ? b1 : 0ul);
+        stkTouch2 |= (st && c0 >= 64u ? b0 : 0ul) | (st && c1 >= 64u ? b1 : 0ul);
+        heapTouch |= (isHp  && ok != 0u) ? uint(b0 | b1) : 0u;
     }
     return (ok != 0u) ? (base + ((lo - (segLo & ~3u)) >> 2)) : 0xffffffffu;
 }
@@ -392,7 +401,7 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
             code = (sz <= GUEST_STACK_BYTES && off <= GUEST_STACK_BYTES - sz) ? ACO_STATUS_NEEDS_CPU : ACO_STATUS_ACCESS_VIOL;
             return false;
         }
-        if (isWrite && sz != 0u) stkTouch |= touchStack(off >> 2, (off + sz - 1u) >> 2);
+        if (isWrite && sz != 0u) markStack(off >> 2, (off + sz - 1u) >> 2);
         outWinOff = ZONE_STACK; outRel = off; outSpan = lim - off;
         return true;
     }
@@ -489,7 +498,7 @@ uint readWinWord(uint winOff, uint w) {
     return progWordLoad32(idx);
 }
 
-#if !defined(ACO_SLIM_HOT) || defined(ACO_HAS_PDA) || defined(ACO_HAS_CPI) || defined(ACO_PDA_MEMO)
+#if !defined(ACO_SLIM_HOT) || defined(ACO_HAS_PDA) || defined(ACO_HAS_CPI) || defined(ACO_PDA_MEMO) || defined(ACO_NEED_MEMOP)
 // Single-call-site cold memory op (contains EXACTLY ONE lexical resolveSpan call!)
 uint64_t memoryOpCold(uint64_t addr, uint sz, bool isStore, uint64_t val) {
     uint64_t res = 0ul;
@@ -1319,17 +1328,21 @@ uint coldRun = 0u;
 #ifdef ACO_PROFILE
 // Profiling Tier-0: one word per executed instruction, natural layout, TRACE_CAP words per lane
 // after the last lane block. Bits 0..19 slot, 20..23 program,
-// 24..27 bit (address & 3) for a load or store.
+// 24..27 bit (address & 3) for a load or store, 28 a load or store that no window can serve.
 const uint TRACE_CAP = 262144u;
 uint traceN = 0u;
 void tracePc(uint tag) {
-    uint op = tag & 255u, cls = op & 7u, ph = 0u;
+    uint op = tag & 255u, cls = op & 7u, ph = 0u, ex = 0u;
     if (cls >= 1u && cls <= 3u) {
         uint base = (tag >> (cls == 1u ? 12u : 8u)) & 15u;
-        ph = 1u << ((uint(getReg(base)) + (prog_arena[prog_arena[4u + 4u * progIdx].x + pc].y & 65535u)) & 3u);
+        int off = int(prog_arena[prog_arena[4u + 4u * progIdx].x + pc].y << 16) >> 16;
+        uint64_t a = getReg(base) + uint64_t(int64_t(off));
+        uint sz = 1u << ((0xc6u >> ((op >> 2) & 6u)) & 3u);
+        ph = 1u << (uint(a) & 3u);
+        ex = uint((cls == 1u ? fastResolveRoWord(a, sz, 0u) : fastResolveRwWord(a, sz, 0u, true)) == 0xffffffffu);
     }
     uint base0 = cfg.laneCount * (ZONE_COW + cfg.cowLines * 17u) + laneId() * TRACE_CAP;
-    if (traceN < TRACE_CAP) lane_w[base0 + traceN] = pc | (progIdx << 20) | (ph << 24);
+    if (traceN < TRACE_CAP) lane_w[base0 + traceN] = pc | (progIdx << 20) | (ph << 24) | (ex << 28);
     traceN++;
 }
 #endif
@@ -1476,6 +1489,7 @@ bool initLaneState(bool resume, uint resumeStatus) {
         cowCount   = L_LD32(30u);
         vmCalls    = L_LD32(31u);
         stkTouch   = pair64(L_LD32(HDR_STK_TOUCH), L_LD32(HDR_STK_TOUCH_HI));
+        stkTouch2  = pair64(L_LD32(HDR_STK_TOUCH2), L_LD32(HDR_STK_TOUCH2 + 1u));
         heapTouch  = L_LD32(HDR_HEAP_TOUCH);
 #ifdef ACO_PROFILE
         traceN     = L_LD32(HDR_TRACE);
@@ -1499,7 +1513,7 @@ bool initLaneState(bool resume, uint resumeStatus) {
         cowCount   = 0u;
         cowBloom   = 0u;
         vmCalls    = 1u;
-        stkTouch   = 0ul;
+        stkTouch   = stkTouch2 = 0ul;
         heapTouch  = 0u;
     }
     return true;
@@ -1521,6 +1535,7 @@ void saveContinuation() {
     L_ST32(31u, vmCalls);
     L_ST32(HDR_STK_TOUCH, uint(stkTouch));
     L_ST32(HDR_STK_TOUCH_HI, uint(stkTouch >> 32));
+    L_ST64(HDR_STK_TOUCH2, stkTouch2);
     L_ST32(HDR_HEAP_TOUCH, heapTouch);
 #ifdef ACO_PROFILE
     L_ST32(HDR_TRACE, traceN);

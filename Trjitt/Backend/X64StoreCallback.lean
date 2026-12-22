@@ -1233,7 +1233,7 @@ theorem cow_failed
     (hE : Entry prof.feat env s (q + 120) width)
     (hA : AtCallee env q (Addr.add (Addr.add env.code.base off) 527) s s1)
     (hV : SysVReturn prof.feat env s1 t) (henv : EnvOk prof.feat env t)
-    (hcu : env.cu t.proc.mm.mem = s.cpu.gpr.get r15)
+    (hcu : env.cu t.proc.mm.mem = s.cpu.gpr.get r15) (hregs : RegsKept env s.proc.mm.mem t.proc.mm.mem)
     (hec : env.exitCode t.proc.mm.mem ≠ 0) :
     ExecReach prof t (fun s' => Returned prof.feat env (q + 120) top s 0 s' ∧
       s'.cpu.pkru = t.cpu.pkru ∧
@@ -1284,6 +1284,7 @@ theorem cow_failed
       env_ok := MemFrame.envOk henv hf h9.pkru
       tramp := fun h => TrampOk.of_stackFrame henv
         (fun a ha => hf.read a (by unfold StackBelow; omega)) (hV.tramp (TrampOk.of_eq hA.tramp h))
+      regs := hregs.trans (regsKept_of_stack henv fun a ha => hf.read a (by unfold StackBelow; omega))
       code := fun i hi => by
         have hn : ¬ StackBelow env (q + 24) (Addr.add env.code.base i) := fun h =>
           callbackW_code henv (hi := q + 24) (by omega) hi (Or.inl h)
@@ -1673,6 +1674,7 @@ theorem Resumed.entry (hr : Resumed prof.feat env hi top s s')
 theorem Resumed.returned (hr : Resumed prof.feat env hi top s s')
     (hE : Entry prof.feat env s hi width)
     (hbelow : hi + 16 ≤ top) (hroom : top + 272 ≤ env.stack.len)
+    (hregs : RegsKept env s.proc.mm.mem s'.proc.mm.mem)
     (hx : Exit env hi s' res s'') : Returned prof.feat env hi top s res s'' := by
   have hE' := hr.entry hE hbelow hroom
   have henv' := exit_envOk hE' hx
@@ -1693,6 +1695,7 @@ theorem Resumed.returned (hr : Resumed prof.feat env hi top s s')
       env_ok := henv'
       tramp := fun h => TrampOk.of_stackFrame hE.env
         (fun a ha => hrd a (by unfold StackBelow; omega)) (hr.tramp h)
+      regs := hregs.trans (regsKept_of_stack hE.env fun a ha => hrd a (by have := hE.top; unfold StackBelow; omega))
       code := fun i hi' => by
         obtain ⟨k1, k2⟩ := hr.code i hi'
         have hn : ¬ StackBelow env hi (Addr.add env.code.base i) := fun h =>
@@ -1789,7 +1792,14 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       exact ⟨t, ht, H.sysv ht, hr, fun hok => H.fault_live ht hF hok (hS hF hserv1 hok)⟩
     rintro t ⟨hV, hFR, hlive⟩
     have henvt := hV.env_ok hF.env_ok
-    obtain ⟨hcu, L', hflat, hmt, hsv, hserved⟩ := hFR
+    obtain ⟨hcu, hregs, L', hflat, hmt, hsv, hserved⟩ := hFR
+    have hkeep : RegsKept env s.proc.mm.mem t.proc.mm.mem :=
+      (regsKept_of_read henv fun a h1 h2 => hA.frame.read a fun hb => by
+        have hd := henv.ctx_stack
+        unfold HostSpan.disjoint HostEnv.ctxSpan at hd
+        unfold CallbackW StackBelow at hb
+        dsimp only at hd
+        omega).trans hregs
     have hservt := hsv hserv1
     by_cases hec : env.exitCode t.proc.mm.mem = 0
     · -- served: refresh, retry, and the second pass hits
@@ -1808,7 +1818,8 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       have hT5 : TablesHold ver cfg env top s5.proc.mm.mem :=
         hT4.of_bytes hr.env_ok hroom hm4 htr.mapped rfl fun b hb =>
           (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
-      exact ⟨L', res, hr.returned hE hbelow hroom hx, ⟨hflat, fun _ => (hservt.frame
+      exact ⟨L', res, hr.returned hE hbelow hroom (hkeep.trans (regsKept_of_stack henvt fun a ha =>
+          hf4.read a fun hb => ha (hstkT a hb))) hx, ⟨hflat, fun _ => (hservt.frame
           hpk4 hf4.check (fun _ => rfl) rfl).frame (exit_frame hx).1 (exit_frame hx).2.1
           (fun _ => rfl) rfl, htr⟩,
         fun hT => ⟨hT5, hT.bytes_eq henv hroom hm htr.mapped hflat hT5⟩⟩
@@ -1825,7 +1836,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
             exact absurd hin (X64StoreFaultGuest.offsetOf_eq_none_iff.mp hno)
           · exact absurd (hlive hok) hec
       refine X64Arch.OReach.mono (lift (cow_failed (top := top) hload hlen hat hE hA hV henvt hcu
-        hec)) ?_
+        hkeep hec)) ?_
       rintro s5 ⟨hret, hpk5, hf5⟩
       have hm5 := mapped_of_stackFrame hmt henvt hpk5 hf5 (fun b hb => hstkT b (Or.inl hb))
       have hbytes : ∀ b, TableBytes env top b →
@@ -1843,7 +1854,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
     have hbytes : ∀ b, TableBytes env top b →
         s5.proc.mm.mem.readByte b = s.proc.mm.mem.readByte b := fun b hb =>
       (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
-    exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom hx, ⟨rfl, fun h => h.frame
+    exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx, ⟨rfl, fun h => h.frame
       (exit_frame hx).1 (exit_frame hx).2.1 (fun _ => rfl) rfl, htr⟩,
       fun hT => ⟨hT.of_bytes henv hroom hm htr.mapped rfl hbytes, hbytes⟩⟩
 

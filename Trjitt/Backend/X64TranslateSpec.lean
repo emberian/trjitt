@@ -25,7 +25,8 @@ def TableBytes (env : HostEnv) (top : Nat) (a : Addr) : Prop :=
     state `s'`. Control is at the return address with `rsp` popped and `rax = res`; every other
     general register is that of `s`. The code image, the context and stack mappings and every
     native-stack byte from `rsp` up are kept, the window tables of the entry frame at `top`
-    excepted: a host callback refreshes those. -/
+    excepted: a host callback refreshes those. `ctx.regs` is kept too: the cold stepper holds the
+    guest registers there. -/
 structure Returned (feat : Features) (env : HostEnv) (hi top : Nat) (s : State) (res : BitVec 64)
     (s' : State) : Prop where
   rip    : s'.cpu.rip = rd64 s.proc.mm.mem (Addr.add env.stack.base hi)
@@ -41,6 +42,7 @@ structure Returned (feat : Features) (env : HostEnv) (hi top : Nat) (s : State) 
   shstk  : s'.thread.shstk = none
   env_ok : EnvOk feat env s'
   tramp  : TrampOk feat env s.proc.mm.mem → TrampOk feat env s'.proc.mm.mem
+  regs   : RegsKept env s.proc.mm.mem s'.proc.mm.mem
   code   : SpanKept env.code s.proc.mm.mem s'.proc.mm.mem
   frames : ∀ a : Addr, env.stack.base.toNat + hi ≤ a.toNat →
              a.toNat < env.stack.base.toNat + env.stack.len → ¬ TableBytes env top a →

@@ -1,0 +1,298 @@
+import Trjitt.Backend.X64ColdHalt
+import Trjitt.Backend.X64OpSimSlow
+
+/-!
+# Guest memory in the cold stepper
+
+A load or store calls the shared translation helper, whose contract (`LoadsAt`, `StoresAt`) keeps the
+native frame, every register but `rax` and `ctx.regs`. `Cold.back` rebuilds the loop invariant from it.
+`load_step` and `store_step` then do the access, or go to the access-violation label.
+-/
+
+namespace Trjitt.Backend.X64ColdSim
+
+open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
+open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
+open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step Trjitt.Emit.X64Stepper
+open Trjitt.Emit.MemAndCallSim
+open Trjitt.Backend Trjitt.Backend.BitVecBridges Trjitt.Backend.X64IsaLemmas
+open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
+open Trjitt.Backend.X64Proofs Trjitt.Backend.X64ColdStepper Trjitt.Backend.ColdOp
+open Trjitt.Backend.X64HostOracle
+open Trjitt.Backend.X64StoreFault
+open Trjitt.Backend.X64Adequacy hiding HostEnv
+open Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimCall
+open Trjitt.Backend.X64OpSimAlu32 Trjitt.Backend.X64OpSimAlu32.RegInsn
+open Trjitt.Backend.X64OpSimSlow (LoadsAt StoresAt)
+open Trjitt.Backend.X64Lazy (memLoadWidth memStoreWidth)
+open Trjitt.Backend.X64RunKit (FlagInsn)
+
+set_option maxHeartbeats 1000000
+set_option maxRecDepth 8192
+
+section
+
+variable {ver : Version} {cfg : AgaveConfig} {prof : Profile} {a : X64Abi} {img : ByteArray} {p : Nat} {G : List Fact}
+  {E : State} {HL HL' : HostLayout} {m : GuestMem} {R : Nat → UInt64} {pc : Nat} {md rf cu rd : BitVec 64} {s s1 s2 : State}
+  {off : UInt32 → Nat} {n k0 kD k : Nat} {pool tl ts epi : UInt32} {mid : Option X64ColdMidConfig} {dict bias : Nat}
+
+/-! ## Around the helper call -/
+
+/-- The guest address of an access. -/
+def coldAddr (R : Nat → UInt64) (b : Nat) (o : Int16) : UInt64 := R b + sextInt64 o.toInt
+
+theorem coldAddr_bv (R : Nat → UInt64) (b : Nat) (o : Int16) :
+    (coldAddr R b o).toBitVec = (R b).toBitVec + o.toBitVec.signExtend 64 := by
+  unfold coldAddr
+  rw [UInt64.toBitVec_add]
+  rfl
+
+/-- At the helper's first instruction, one return address below the mode word. -/
+structure AtCall (ver : Version) (cfg : AgaveConfig) (prof : Profile) (a : X64Abi) (img : ByteArray) (p : Nat)
+    (E : State) (HL : HostLayout) (m : GuestMem) (kr : Nat) (w : MemWidth) (va : UInt64) (s1 : State) : Prop where
+  entry  : Entry prof.feat (oracleEnv a) s1 (p - 16) w.bytes.toNat
+  ready  : CallbackReady prof.feat (oracleEnv a) (p - 16) (topOff a) s1
+  raxV   : s1.cpu.gpr.get rax = va.toBitVec
+  retA   : rd64 s1.proc.mm.mem (Addr.add a.stackBase (p - 16)) = Addr.add a.codeBase kr
+  loaded : CodeBuf.LoadedX64 prof.feat s1 a.codeBase img
+  mem    : ColdMem ver cfg prof a HL m s1
+
+/-- **The invariant behind the helper.** `Cold` with the registers of the call site: the helper returned
+    `res`, moved `rsp` back and kept the rest. -/
+theorem Cold.back (P : ColdPlace a p) (hG : StackFacts p G)
+    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {g : Gprs} {F : List Fact} {k1 kr : Nat}
+    (hc : CS a 0 (p + 40) true s k1 g F s1) (hF : Stable (coldF HL G R) F) (hR : RegFacts R F) {md' rf' cu' rd' : BitVec 64}
+    {pc' : Nat} (L : LoopRegs a (p - 16) g pc' md' rf' cu' rd')
+    (hret : rd64 s1.proc.mm.mem (Addr.add a.stackBase (p - 16)) = Addr.add a.codeBase kr) {res : BitVec 64}
+    (hr : Returned prof.feat (oracleEnv a) (p - 16) (topOff a) s1 res s2) (hfl : HL'.flatPtr = HL.flatPtr)
+    (hm : ColdMem ver cfg prof a HL' m s2) :
+    Cold ver cfg prof a img p G E HL' m R pc' md' rf' cu' rd' kr s2 ∧
+      s2.cpu.gpr.get rax = res ∧ Keep [rax, rsp] g s2.cpu.gpr := by
+  have z := P.runIn h.env
+  have hwf := P.wf
+  have htop := P.top
+  have hroom := P.room
+  have hst := hwf.stack_lt
+  have hcl := hwf.codeCanon
+  have hpk : s2.cpu.pkru = s1.cpu.pkru := hr.pkru
+  have h1 := hc.env z
+  have hg := hc.gpr
+  have hk : Keep [rax, rsp] g s2.cpu.gpr := by rw [← hg]; exact hr.keep
+  -- a stack byte from the return address up
+  have stk : ∀ o, p - 16 ≤ o → o < a.stackDepth + 8 → (o < topOff a + 56 ∨ topOff a + 216 ≤ o) →
+      s2.proc.mm.mem.readByte (a.stackBase.add o) = s1.proc.mm.mem.readByte (a.stackBase.add o) := by
+    intro o o1 o2 o3
+    have e : (a.stackBase.add o).toNat = a.stackBase.toNat + o := addr_add_toNat _ _ (by omega)
+    refine hr.frames _ (by show a.stackBase.toNat + (p - 16) ≤ _; rw [e]; omega)
+      (by show _ < a.stackBase.toNat + (a.stackDepth + 8); rw [e]; omega) fun ht => ?_
+    have t1 : a.stackBase.toNat + topOff a + 56 ≤ (a.stackBase.add o).toNat := ht.1
+    have t2 : (a.stackBase.add o).toNat < a.stackBase.toNat + topOff a + 216 := ht.2
+    rw [e] at t1 t2
+    omega
+  refine ⟨⟨⟨h1.imgFits, fun i hi => ?_, hr.env_ok.noalias, hr.env_ok.ctx_read, hr.env_ok.ctx_write, hr.env_ok.stack_read,
+    hr.env_ok.stack_write, hr.tf, hr.ac, hr.shstk⟩, fun i hi => ?_, hr.df, hr.rip.trans hret, ?_, ?_, hm, ?_⟩, hr.rax, hk⟩
+  · obtain ⟨b1, b2, b3⟩ := h1.loaded i hi
+    obtain ⟨c1, c2⟩ := hr.code i (by show i < a.codeLen; have := h1.imgFits; omega)
+    exact ⟨b1, by rw [hpk]; exact (congrArg Option.isNone (c2 _ _ _)).trans b2, c1.trans b3⟩
+  · obtain ⟨b1, b2⟩ := (hc.wrote.perm h.codeR) i hi
+    obtain ⟨c1, c2⟩ := hr.code i hi
+    exact ⟨b1, by rw [hpk]; exact (c2 _ _ _).trans b2⟩
+  · have hsp : s2.cpu.gpr.get rsp = a.stackBase.add (p - 8) := by
+      refine hr.rsp.trans ?_
+      show a.stackBase.add (p - 16 + 8) = _
+      rw [show p - 16 + 8 = p - 8 by omega]
+    obtain ⟨l1, l2, l3, l4, l5, l6, l7⟩ := L
+    exact ⟨(hk Trjitt.Emit.X64Encoder.rbx (by decide)).trans l1, hsp, (hk Trjitt.Emit.X64Encoder.rsi (by decide)).trans l3,
+      (hk Trjitt.Emit.X64Encoder.r8 (by decide)).trans l4, (hk Trjitt.Emit.X64Encoder.r9 (by decide)).trans l5,
+      (hk Trjitt.Emit.X64Encoder.r15 (by decide)).trans l6, (hk Trjitt.Emit.X64Encoder.rdi (by decide)).trans l7⟩
+  · intro f hf
+    have hheld := hc.held
+    rcases List.mem_cons.mp hf with rfl | hf
+    · exact ⟨by show 0x78 + 8 ≤ 280; omega, hm.mapped.flat_ptr .stack⟩
+    rcases List.mem_append.mp hf with hf | hf
+    · obtain ⟨o, v, rfl, o1, o2⟩ := hG f hf
+      obtain ⟨f1, f2⟩ := hheld _ (hF _ (List.mem_cons_of_mem _ (List.mem_append_left _ hf)) fun o ho => by cases ho)
+      refine ⟨f1, Eq.trans ?_ f2⟩
+      refine X64HostOracle.rd64_congr fun i hi => ?_
+      show s2.proc.mm.mem.readByte ((a.stackBase.add o).add i) = s1.proc.mm.mem.readByte ((a.stackBase.add o).add i)
+      rw [addr_add_add]
+      exact stk _ (by omega) (by omega) (Or.inl (by show _ < a.stackDepth - 264 + 56; omega))
+    · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hf
+      have hi' := List.mem_range.mp hi
+      obtain ⟨f1, f2⟩ := hheld _ (hR i hi')
+      exact ⟨f1, (hr.regs i hi').trans f2⟩
+  · intro x x1 x2 x3
+    have hcs := hwf.ctx_stack_nat
+    refine Eq.trans (hr.frames x (by show a.stackBase.toNat + (p - 16) ≤ _; omega) x2 x3) ?_
+    refine (hc.wrote.frame.read x fun hz => ?_).trans (h.keep x x1 x2 x3)
+    unfold Zone at hz
+    omega
+
+
+theorem coldF_low (hp : 16 ≤ p) (hG : StackFacts p G) : Clear 8 (.stk (p - 16)) (coldF HL G R) := by
+  intro f hf
+  rcases List.mem_cons.mp hf with rfl | hf
+  · trivial
+  rcases List.mem_append.mp hf with hf | hf
+  · obtain ⟨o', v, rfl, h1, _⟩ := hG f hf
+    exact Or.inr (by show p - 16 + 8 ≤ o'; omega)
+  · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hf; trivial
+
+/-- The entry of a translation helper, from a tracked run that has just called it. -/
+theorem Cold.atCall (P : ColdPlace a p) (hE : EntryFrame a p E) (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G)
+    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {g : Gprs} {F : List Fact} {k1 kr : Nat} {w : MemWidth}
+    {va : UInt64} (hc : CS a 0 (p + 40) true s k1 g (.w64 (.stk (p - 16)) (a.codeBase.add kr) :: F) s1) (hF : Stable (coldF HL G R) F)
+    (hkr : kr < img.size) (hrsp : g.rsp = a.stackBase.add (p - 16)) (hrax : g.rax = va.toBitVec)
+    (hrcx : g.rcx = BitVec.ofNat 64 w.bytes.toNat) : AtCall ver cfg prof a img p E HL m kr w va s1 := by
+  have z := P.runIn h.env
+  have hwf := P.wf
+  have htop := P.top
+  have hroom := P.room
+  have h1 := hc.env z
+  have ho := envOk_of_hostEnv hwf h1
+  have hg := hc.gpr
+  have hret : rd64 s1.proc.mm.mem (Addr.add a.stackBase (p - 16)) = a.codeBase.add kr := (hc.held _ List.mem_cons_self).2
+  have hmem := h.mem.of_wrote P h.env hc.wrote
+  have hctx := (hc.held _ (List.mem_cons_of_mem _ (hF _ (List.mem_cons_of_mem _ (List.mem_append_left _ hGc))
+    fun o ho => by cases ho))).2
+  have hent : load64 s1.proc.mm.mem (a.stackBase.add (p + 48)) = a.frameBase :=
+    (zone_stack hwf hc.wrote (by omega) (by omega)).trans ((h.word P (by omega) (by omega) (by omega)).trans hE.entry)
+  refine ⟨⟨h1.tf, h1.ac, hc.df.trans h.df, h1.shstk, by rw [hg]; exact hrsp, by omega, by show p - 16 + 72 ≤ a.stackDepth + 8; omega,
+    ?_, by rw [hg]; exact hrcx, by cases w <;> decide, by cases w <;> decide, ?_, ho⟩, ⟨?_, by show p - 16 + 16 ≤ a.stackDepth - 264; omega,
+    by show a.stackDepth - 264 + 272 ≤ a.stackDepth + 8; omega, ?_, hmem.tramp⟩, by rw [hg]; exact hrax, hret, h1.loaded, hmem⟩
+  · show rd64 s1.proc.mm.mem (a.stackBase.add (p - 16 + 24)) = a.ctx
+    rw [show p - 16 + 24 = p + 8 by omega]; exact hctx
+  · show Addr.canonical prof.feat.la57 (rd64 s1.proc.mm.mem (Addr.add a.stackBase (p - 16))) = true
+    rw [hret]; exact code_canon z hkr
+  · show (a.stackBase.toNat + (p - 16)) % 16 = 0
+    have := P.align; omega
+  · show rd64 s1.proc.mm.mem (a.stackBase.add (p - 16 + 64)) = a.stackBase.add (a.stackDepth - 264)
+    rw [show p - 16 + 64 = p + 48 by omega]; exact hent
+
+/-- A run that wrote nothing is a run with any zone. -/
+theorem _root_.Trjitt.Backend.X64CallKit.CS.widen {lo hi : Nat} {c : Bool} {s0 : State} {g : Gprs} {F : List Fact}
+    (h : CS a 0 0 false s0 k g F s) : CS a lo hi c s0 k g F s ∧
+      ∀ x : Addr, s.proc.mm.mem.readByte x = s0.proc.mm.mem.readByte x := by
+  have hz : ∀ x, ¬ Zone a 0 0 false x := fun x hx => by
+    unfold Zone at hx
+    rcases hx with hx | hx
+    · omega
+    · exact absurd hx.1 (by decide)
+  have hw := h.wrote
+  obtain ⟨mem, vec, cf, zf, is, fr, hF⟩ := h
+  exact ⟨⟨mem, vec, cf, zf, is, fr.mono fun x hx => absurd hx (hz x), hF⟩, fun x => hw.frame.read x (hz x)⟩
+
+/-- A load of guest data into `r12`. -/
+theorem _root_.Trjitt.Backend.X64CallKit.CS.loadGuest {lo hi : Nat} {c : Bool} {s0 : State} {g : Gprs} {F : List Fact}
+    (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (w : MemWidth) {res : Addr}
+    (hperm : X86SpanPerm prof.feat s ⟨res, w.bytes.toNat⟩ .read) (hrax : g.rax = res)
+    (hc : CodeBuf.SliceAt img k ((memLoadWidth w r12 rax 0).map byteToU8)) :
+    ExecSteps prof 1 s (CS a lo hi c s0 (k + (memLoadWidth w r12 rax 0).length)
+      (g.set r12 ((ofBytesLE (8 * w.bytes.toNat) (readBytes s.proc.mm.mem res w.bytes.toNat)).setWidth 64)) F) := by
+  refine h.reg fun mem _ _ _ is => (X64OpSimMem.step_loadW is w r12 rax 0 ⟨res, w.bytes.toNat⟩ 0 (h.code z hc) hperm
+    (Nat.le_of_eq (Nat.zero_add _)) (by rw [add0]; exact hrax.trans (addr_add_zero _).symm)).mono fun s' ⟨_, h'⟩ => ?_
+  have hm : mem = s.proc.mm.mem := is.mem.symm
+  subst hm
+  have e : (Addr.add (⟨res, w.bytes.toNat⟩ : HostSpan).base 0) = res := addr_add_zero _
+  rw [e, addr_add_add] at h'
+  exact ⟨_, _, _, h'⟩
+
+/-- **A guest load.** -/
+theorem load_step (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p G) (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G)
+    (C : CoreAt img off n pool tl ts epi mid dict bias k0 kD) (htl : off tl < img.size)
+    (hT : LoadsAt prof ver cfg (oracleEnv a) img (off tl)) {rd rd' : BitVec 64}
+    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {d b : UInt8} {o : Int16} {w : MemWidth} {q : Nat}
+    (hW : WordAt img q ⟨ldxTag w ||| coldFlagReg, d, b, o, 0⟩) (hd : d.toNat < 11) (hb : b.toNat < 11)
+    (hdec : AtDecode a p s off n (coldF HL G R) pc md rf cu rd' q (ldxTag w ||| coldFlagReg) s1) :
+    ExecReach prof s1 (fun s' => match m.loadWithCfg cfg w (coldAddr R b.toNat o) with
+      | some v => Cold ver cfg prof a img p G E HL m (upd R d.toNat v) (pc + 1) md (payRf md rf) (payCu md cu) rd'
+          (off (lid n 28)) s'
+      | none => Cold ver cfg prof a img p G E HL m R pc md (payRf md rf) (payCu md cu) rd' (off (lid n 14)) s') := by
+  obtain ⟨g0, hc, L, hrdx, h10⟩ := hdec
+  have z := P.runIn h.env
+  have hroom := P.room
+  have ht : (ldxTag w ||| coldFlagReg) &&& coldOpcMask = ldxTag w ∧ 48 < (ldxTag w).toNat ∧
+      ((ldxTag w ||| coldFlagReg) &&& coldFlagReg) ≠ 0 := by cases w <;> decide
+  refine ExecReach.trans (mem_body z h.codeR C hW hc L (coldF_regs HL G R) hrdx h10 hd (fun _ => hb)
+    (Or.inl (by show 48 < ((ldxTag w ||| coldFlagReg) &&& coldOpcMask).toNat; rw [ht.1]; exact ht.2.1))
+    (x := (ldxItems w (lid n 14) tl, lid n 7)) (by
+      show memFind _ _ _ _ _ _ _ ((ldxTag w ||| coldFlagReg) &&& coldOpcMask) = _
+      rw [ht.1]; cases w <;> rfl)) ?_
+  rintro s2 ⟨⟨kb, h2, hbody⟩, L2⟩
+  obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9, c10⟩ := hbody
+  have h13 : (decoded g0 R ⟨ldxTag w ||| coldFlagReg, d, b, o, 0⟩).r13 = (R b.toNat).toBitVec := by
+    show (rhsOf R _).toBitVec = _
+    unfold rhsOf
+    rw [ite_eq_right (by simpa using ht.2.2)]
+  have hva := coldAddr_bv R b.toNat o
+  generalize hg2 : decoded g0 R ⟨ldxTag w ||| coldFlagReg, d, b, o, 0⟩ = g2 at h2 L2 h13
+  have h11 : g2.r11 = BitVec.ofNat 64 d.toNat := by rw [← hg2]; rfl
+  have hbp : g2.rbp = o.toBitVec.signExtend 64 := by rw [← hg2]; rfl
+  krun h2.mov64rr z rax r13 c1 => s3 h3
+  krun h3.addrr z rax rbp c2 => s4 h4
+  rw [h13, hbp, ← hva] at h4
+  krun h4.mov64rr z rdx rax c3 => s5 h5
+  krun h5.mov32ri z rcx _ c4 => s6 h6
+  krun h6.mov32ri z r14 _ c5 => s7 h7
+  have hw : w.bytes.toUInt32.toBitVec.setWidth 64 = BitVec.ofNat 64 w.bytes.toNat := by cases w <;> decide
+  rw [hw] at h7
+  krun h7.call z (off tl) (p - 16) (L2.rsp.trans (by rw [show p - 16 + 8 = p - 8 by omega])) (Nat.zero_le _) (by omega)
+    (coldF_low (by omega) hG) htl c6 => s8 h8
+  have e4 : ∀ x : Nat, x + [0xE8#8].length + 4 = x + 5 := fun x => rfl
+  rw [e4] at c7 c8 c9 c10
+  generalize hkr : kb + (mov64rr rax r13).length + (alu64rr .add rax rbp).length + (mov64rr rdx rax).length +
+    (Trjitt.Emit.X64Encoder.mov32ri rcx w.bytes.toUInt32).length + (Trjitt.Emit.X64Encoder.mov32ri r14 w.bytes.toUInt32).length + 5 = kr
+    at h8 c7 c8 c9 c10
+  have hkin : kr < img.size := by
+    have := c7.1; rw [List.length_map] at this
+    have h3 : (test64rr rax rax).length = 3 := rfl
+    omega
+  have A := h.atCall (w := w) (va := coldAddr R b.toNat o) P hE hGc h8 (fun _ hf _ => hf) hkin rfl rfl rfl
+  -- the load helper writes no window table: read its contract with the tables out of the way
+  refine ExecReach.trans (hT HL m s8 (p - 16) (oracleEnv a).stack.len w _ A.entry (by
+    have := P.top; show p - 16 + 8 ≤ a.stackDepth + 8; omega) h8.rip A.raxV A.loaded A.mem.mapped A.mem.serv.fixed) ?_
+  rintro s9 ⟨res, hr', -, hchk, LT⟩
+  have hr : Returned prof.feat (oracleEnv a) (p - 16) (topOff a) s8 res s9 := X64OpSimSlow.returned_anyTop hr'
+  have hbytes : ∀ x, TableBytes (oracleEnv a) (topOff a) x → s9.proc.mm.mem.readByte x = s8.proc.mm.mem.readByte x := by
+    intro x hx
+    have x1 : a.stackBase.toNat + (a.stackDepth - 264) + 56 ≤ x.toNat := hx.1
+    have x2 : x.toNat < a.stackBase.toNat + (a.stackDepth - 264) + 216 := hx.2
+    have := P.top
+    refine hr'.frames x (by show a.stackBase.toNat + (p - 16) ≤ _; omega)
+      (by show _ < a.stackBase.toNat + (a.stackDepth + 8); omega) fun ht => ?_
+    have t1 : a.stackBase.toNat + (a.stackDepth + 8) + 56 ≤ x.toNat := ht.1
+    omega
+  have hm9 : ColdMem ver cfg prof a HL m s9 := ⟨LT.mapped, A.mem.serv.frame hr.pkru hchk (fun _ => rfl) rfl,
+    TablesHold.of_bytes A.entry.env A.ready.room A.mem.mapped LT.mapped rfl hbytes A.mem.tables, hr.tramp A.mem.tramp⟩
+  obtain ⟨h9, hrax, hk⟩ := h.back (HL' := HL) P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)
+    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) (pc' := pc) (md' := md) (rf' := payRf md rf) (cu' := payCu md cu)
+    (rd' := rd') ⟨L2.rbx, rfl, L2.rsi, L2.r8, L2.r9, L2.r15, L2.rdi⟩ A.retA hr rfl hm9
+  have z9 := P.runIn h9.env
+  have h14 := C.inside 14 (by decide) (by decide)
+  have h7' := C.inside 7 (by decide) (by decide)
+  cases hv : m.loadWithCfg cfg w (coldAddr R b.toNat o) with
+  | none =>
+    have h0 := LT.fault hv
+    refine ExecReach.of_steps (((h9.run P).testJe_t z9 rax _ h14 c7 c8 (hrax.trans h0)).mono fun s10 h10' => ?_)
+    exact h9.of_cs P hG h10' h9.regs (coldF_regs HL G R) fun _ hf _ => hf
+  | some v =>
+    obtain ⟨hne, hperm, hval⟩ := LT.hit v hv
+    have z0 : RunIn prof a img 0 s9 := ⟨P.wf, h9.env, Nat.zero_le _⟩
+    refine ExecReach.trans (ExecReach.of_steps ((CS.start (lo := 0) (c := false) z0 h9.rip h9.held).testJe_f z0 rax _ h14 c7 c8
+      (by rw [hrax]; exact hne))) fun s10 hq => ?_
+    obtain ⟨h10', hsame⟩ := hq.widen (lo := 0) (hi := p + 40) (c := true)
+    have hrd : readBytes s10.proc.mm.mem res w.bytes.toNat = readBytes s9.proc.mm.mem res w.bytes.toNat :=
+      X64HostOracle.readBytes_congr fun i _ => hsame _
+    refine ExecReach.step (h10'.loadGuest z9 w (res := res) (h10'.wrote.perm hperm) hrax c9) fun s11 h11' => ?_
+    rw [hrd, hval] at h11'
+    refine ExecReach.trans (ExecReach.of_steps (h11'.goto z9 h7' c10)) fun s12 h12 => ?_
+    have h11'' : s9.cpu.gpr.r11 = BitVec.ofNat 64 d.toNat := (hk Trjitt.Emit.X64Encoder.r11 (by decide)).trans h11
+    refine (finish_run z9 rfl C.next hd h12 ⟨h9.regs.rbx, h9.regs.rsp, h9.regs.rsi, h9.regs.r8, h9.regs.r9, h9.regs.r15,
+      h9.regs.rdi⟩ h11'' rfl (coldF_regs HL G R)).mono fun s13 h13' => h9.of_next P hG h13'
+
+#trjitt_verify_axioms Cold.back
+#trjitt_verify_axioms load_step
+
+end
+
+end Trjitt.Backend.X64ColdSim

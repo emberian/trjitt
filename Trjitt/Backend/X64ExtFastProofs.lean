@@ -1564,6 +1564,12 @@ theorem FastExit.returned (hx : FastExit env hi s res s') (hE : Entry feat env s
       env_ok := envOk_of_frame henv hpk hfr
       tramp := fun h => ⟨by rw [htr]; exact h.ne, by rw [htr]; exact h.canon,
         by rw [htr]; exact h.out⟩
+      regs := regsKept_of_read henv fun a h1 h2 => hfr.read a fun hb => by
+        have hd := henv.ctx_stack
+        unfold HostSpan.disjoint HostEnv.ctxSpan at hd
+        unfold FastW StackBelow at hb
+        dsimp only at hd
+        omega
       code := fun i hi' => by
         have := fastW_other (hi := hi) henv.code_canon (HostSpan.disjoint_symm henv.stack_code)
           (HostSpan.disjoint_symm henv.ctx_code) (o := i) (n := 1) (by omega) (by omega) 0

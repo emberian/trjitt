@@ -143,6 +143,7 @@ theorem returned_of_fall {feat : Features} {env : HostEnv} {hi top off' : Nat} {
       shstk := hR.shstk
       env_ok := hR.env_ok
       tramp := fun ht => hR.tramp (TrampOk.of_eq htr ht)
+      regs := (regsKept_of_read henv fun a h1 h2 => h.frame.read a (by unfold FastW StackBelow; omega)).trans hR.regs
       code := fun i hi' => by
         have hn := fastW_other (hi := hi) henv.code_canon (HostSpan.disjoint_symm henv.stack_code)
           (HostSpan.disjoint_symm henv.ctx_code) (o := i) (n := 1) (by omega) (by omega) 0 (by omega)

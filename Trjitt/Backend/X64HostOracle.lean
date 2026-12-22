@@ -487,6 +487,35 @@ theorem HostLayout.Servable.frame {feat : Features} {env : HostEnv} {L : HostLay
   | table => rw [hext]; exact .table
   | ext j hj => exact .ext j (by omega)
 
+/-- `ctx.regs[0..10]` are as they were. -/
+def RegsKept (env : HostEnv) (mem mem' : ZellicX86.Memory) : Prop :=
+  ∀ i, i < 11 → env.field64 mem' (8 * i) = env.field64 mem (8 * i)
+
+theorem RegsKept.trans {env : HostEnv} {m m' m'' : ZellicX86.Memory} (h : RegsKept env m m')
+    (h' : RegsKept env m' m'') : RegsKept env m m'' := fun i hi => (h' i hi).trans (h i hi)
+
+/-- Memory that reads the same on `ctx.regs`. -/
+theorem regsKept_of_read {feat : Features} {env : HostEnv} {s : State} (henv : EnvOk feat env s)
+    {m m' : ZellicX86.Memory} (h : ∀ a : Addr, env.ctx.toNat ≤ a.toNat → a.toNat < env.ctx.toNat + 0x58 →
+      m'.readByte a = m.readByte a) : RegsKept env m m' := by
+  intro i hi
+  refine rd64_congr fun k hk => ?_
+  rw [addr_add_add]
+  have hn := span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (i := 8 * i + k)
+    (by show 8 * i + k ≤ 0x118; omega)
+  dsimp only [HostEnv.ctxSpan] at hn
+  exact h _ (by omega) (by omega)
+
+/-- Memory that reads the same outside the native stack. -/
+theorem regsKept_of_stack {feat : Features} {env : HostEnv} {s : State} (henv : EnvOk feat env s)
+    {m m' : ZellicX86.Memory} (h : ∀ a : Addr, ¬ (env.stack.base.toNat ≤ a.toNat ∧
+      a.toNat < env.stack.base.toNat + env.stack.len) → m'.readByte a = m.readByte a) : RegsKept env m m' :=
+  regsKept_of_read henv fun a h1 h2 => h a (by
+    have hd := henv.ctx_stack
+    unfold HostSpan.disjoint HostEnv.ctxSpan at hd
+    dsimp only at hd
+    omega)
+
 /-- State at the first instruction of a `FAULT_STORE_AV` callback for a `width`-byte guest store
     at `vaddr`, with `cu` the compute meter the emitted code wrote to `ctx.cu`. -/
 structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
@@ -503,7 +532,8 @@ structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Host
 
 /-- State `t` after a `FAULT_STORE_AV` callback entered in state `s` returned.
 
-    `ctx.cu` is unchanged and the same guest memory is still mapped, with the flat regions where
+    `ctx.regs` and `ctx.cu` are unchanged (the cold stepper keeps the guest registers in the
+    context while it calls the store helper) and the same guest memory is still mapped, with the flat regions where
     they were. If the callback reports success (`ctx.exit_code = 0`) the faulting bytes now lie in
     a writable, non-`COW` entry (privatized, grown, or both; `host_ptr` and the table may have
     moved), and `fault_vaddr`, `fault_len`, `fault_kind` are zero again. Success therefore makes
@@ -512,6 +542,7 @@ structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Host
 structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : State) : Prop where
   cu    : env.cu t.proc.mm.mem = cu
+  regs  : RegsKept env s.proc.mm.mem t.proc.mm.mem
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L' m t ∧
             (L.Servable feat env m s → L'.Servable feat env m t) ∧
             (env.exitCode t.proc.mm.mem = 0 →
@@ -771,7 +802,7 @@ def refusingHost (ver : Version) (prof : Profile) (env : HostEnv) :
     have hexit := refuseState_exitCode henv
     refine ⟨refuseState env s, g, refuseState_sysv henv habi, ?_, ?_⟩
     · intro L m vaddr width cu he
-      refine ⟨⟨?_, L, rfl, refuseState_mapped henv he.mapped,
+      refine ⟨⟨?_, fun i hi => refuseState_field64 henv (8 * i) (by omega), L, rfl, refuseState_mapped henv he.mapped,
         fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl, ?_⟩, rfl⟩
       · exact (refuseState_field64 henv 0x58 (by decide)).trans he.cu
       · intro h0

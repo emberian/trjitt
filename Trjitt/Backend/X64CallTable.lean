@@ -30,12 +30,12 @@ open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 def tailLoadLen : Nat :=
   (lea64Sib rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00)).length + (mov32rm rax rax 0).length
 
-/-- `lookupCallPc _ rdx table`: `eax` becomes the table entry of slot `rdx`, `rcx` the table. -/
-def lookupItems (table : UInt32) : List Item :=
+/-- `lookupCallPc _ pc table`: `eax` becomes the table entry of slot `pc`, `rcx` the table. -/
+def lookupItems (table : UInt32) (pc : X64Reg := rdx) : List Item :=
   [.ins (Trjitt.Emit.X64Encoder.push64 r11), .rel [0x48#8, 0x8D#8, 0x0D#8] table,
-   .ins (mov32rr rax rdx), .ins (shift32imm .shr rax 8),
+   .ins (mov32rr rax pc), .ins (shift32imm .shr rax 8),
    .ins (lea64Sib rax rcx rax ⟨2, by decide⟩ 0), .ins (mov32rm r11 rax 0),
-   .ins (alu64rr .add r11 rcx), .ins (mov32rr rax rdx), .ins (alu32ri32 .and rax 255),
+   .ins (alu64rr .add r11 rcx), .ins (mov32rr rax pc), .ins (alu32ri32 .and rax 255),
    .ins (lea64Sib rax r11 rax ⟨1, by decide⟩ 0), .ins (movzx16rm rax rax 0),
    .ins (alu32ri32 .cmp rax 0xff00), .ins (jccRel8 .b (Int8.ofInt (tailLoadLen : Int))),
    .ins (lea64Sib rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00)), .ins (mov32rm rax rax 0),
@@ -87,115 +87,128 @@ variable {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
 
 /-- **The pc-table lookup.** -/
 theorem lookup_run (z : RunIn prof a img hi s0) (hR : X86SpanPerm prof.feat s0 a.codeSpan .read)
-    (h : CS a lo hi c s0 k g F s) {table : UInt32} {pc o : Nat} {e : BitVec 32}
-    (hcode : ItemsAt img off k (lookupItems table)) (ht : off table < img.size)
-    (hpc : pc < 2 ^ 31) (hrdx : g.rdx = BitVec.ofNat 64 pc) (he : PcEntry img (off table) pc e)
+    (h : CS a lo hi c s0 k g F s) {table : UInt32} {r : X64Reg} {pc o : Nat} {e : BitVec 32}
+    (hr : r = rdx ∨ r = rsi)
+    (hcode : ItemsAt img off k (lookupItems table r)) (ht : off table < img.size)
+    (hpc : pc < 2 ^ 31) (hrdx : g.get r = BitVec.ofNat 64 pc) (he : PcEntry img (off table) pc e)
     (hsp : g.rsp = a.stackBase.add (o + 8)) (hlo : lo ≤ o) (ho : o + 8 ≤ hi)
     (hcl : Clear 8 (.stk o) F) :
-    ExecReach prof s (CS a lo hi c s0 (k + itemsLen (lookupItems table))
+    ExecReach prof s (CS a lo hi c s0 (k + itemsLen (lookupItems table r))
       { g with rax := e.setWidth 64, rcx := a.codeBase.add (off table) } F) := by
   obtain ⟨grp, x, hgrp, hG, hX, hE⟩ := he.ex
-  have hlen : k + itemsLen (lookupItems table) ≤ img.size := by
-    have hx := hcode
-    simp only [lookupItems, ItemsAt] at hx
-    have hl := hx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1.1
-    rw [List.length_map] at hl
-    refine Nat.le_trans (Nat.le_of_eq ?_) hl
-    unfold lookupItems; klen
-  simp only [lookupItems, ItemsAt] at hcode
-  obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, -⟩ := hcode
-  have z0 : (0 : Int32).toBitVec.signExtend 64 = 0#64 := by decide +kernel
-  have a0 : ∀ y : Addr, y + (0 : Int32).toBitVec.signExtend 64 = y := fun y => by
-    rw [z0, BitVec.add_zero]
-  krun h.push z r11 o hsp hlo ho hcl c1 => s1 h1
-  krun h1.leaRip z rcx (Or.inr rfl) (off table) ht c2 => s2 h2
-  krun h2.mov32rr z rax rdx c3 => s3 h3
-  krun h3.shr32 z rax 8 (by decide) (by decide) c4 => s4 h4
-  rw [hrdx, index_shr8 pc hpc] at h4
-  krun h4.leaSib z rax rcx rax ⟨2, by decide⟩ 0 (by decide) c5 => s5 h5
-  rw [addr_index _ _ _ _ _ z0] at h5
-  krun h5.loadImg32 z hR r11 rax 0 _ _ hG (a0 _) c6 => s6 h6
-  krun h6.addrr z r11 rcx c7 => s7 h7
-  have eg : (BitVec.ofNat 32 grp).setWidth 64 + a.codeBase.add (off table) =
-      a.codeBase.add (off table + grp) := by
-    have e1 : (BitVec.ofNat 32 grp).setWidth 64 = BitVec.ofNat 64 grp := by
-      apply BitVec.eq_of_toNat_eq
-      rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_ofNat]; omega
-    rw [e1, BitVec.add_comm]; exact addr_add_add _ _ _
-  rw [eg] at h7
-  krun h7.mov32rr z rax rdx c8 => s8 h8
-  krun h8.and32 z rax 255 c9 => s9 h9
-  rw [index_and255 pc hpc] at h9
-  krun h9.leaSib z rax r11 rax ⟨1, by decide⟩ 0 (by decide) c10 => s10 h10
-  rw [addr_index _ _ _ _ _ z0] at h10
-  krun h10.loadImg16 z hR rax rax 0 _ _ hX (a0 _) c11 => s11 h11
-  have hxw : ((x.setWidth 64).setWidth 32).toNat = x.toNat := by
-    rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth]
-    have := x.isLt
-    omega
-  have hff : (0xff00 : Int32).toBitVec.toNat = 0xff00 := by decide
-  have hskip : (k + itemsLen (lookupItems table)) =
-      k + (Trjitt.Emit.X64Encoder.push64 r11).length + 3 + 4 + (mov32rr rax rdx).length +
-        (shift32imm .shr rax 8).length + (lea64Sib rax rcx rax ⟨2, by decide⟩ 0).length +
-        (mov32rm r11 rax 0).length + (alu64rr .add r11 rcx).length + (mov32rr rax rdx).length +
-        (alu32ri32 .and rax 255).length + (lea64Sib rax r11 rax ⟨1, by decide⟩ 0).length +
-        (movzx16rm rax rax 0).length + (alu32ri32 .cmp rax 0xff00).length + 2 + tailLoadLen +
-        (Trjitt.Emit.X64Encoder.pop64 r11).length := by
-    have hj : (jccRel8 .b (Int8.ofInt (tailLoadLen : Int))).length = 2 := rfl
-    unfold lookupItems
-    simp only [itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, hj,
-      List.length_cons, List.length_nil]
-    unfold tailLoadLen
-    omega
-  have hpop : 0 < (Trjitt.Emit.X64Encoder.pop64 r11).length := by decide
-  have fin : ∀ s', CS a lo hi c s0
-      (k + (Trjitt.Emit.X64Encoder.push64 r11).length + 3 + 4 + (mov32rr rax rdx).length +
-        (shift32imm .shr rax 8).length + (lea64Sib rax rcx rax ⟨2, by decide⟩ 0).length +
-        (mov32rm r11 rax 0).length + (alu64rr .add r11 rcx).length + (mov32rr rax rdx).length +
-        (alu32ri32 .and rax 255).length + (lea64Sib rax r11 rax ⟨1, by decide⟩ 0).length +
-        (movzx16rm rax rax 0).length + (alu32ri32 .cmp rax 0xff00).length + 2 + tailLoadLen)
-      { g with rax := e.setWidth 64, rcx := a.codeBase.add (off table), rdx := BitVec.ofNat 64 pc,
-               r11 := a.codeBase.add (off table + grp), rsp := a.stackBase.add o }
-      (.w64 (.stk o) g.r11 :: F) s' →
-      ExecReach prof s' (CS a lo hi c s0 (k + itemsLen (lookupItems table))
-        { g with rax := e.setWidth 64, rcx := a.codeBase.add (off table) } F) := by
-    intro s' hs
-    have c16' := c16
-    have hj : (jccRel8 .b (Int8.ofInt (tailLoadLen : Int))).length = 2 := rfl
-    rw [hj, Nat.add_assoc _ (lea64Sib rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00)).length] at c16'
-    krun hs.pop z r11 o _ (by kmem) rfl c16' => s'' h''
-    refine ExecReach.refl (h''.cast hskip.symm ?_ (fun f hf => List.mem_cons_of_mem _ hf))
-    rw [← hsp, ← hrdx]
-  rcases hE with ⟨hlt, rfl⟩ | ⟨hge, hT⟩
-  · kruns ExecReach.of_steps (h11.cmpJb8_t z rax 0xff00 tailLoadLen (by decide) (by omega) c12 c13
-      (by show ((x.setWidth 64).setWidth 32).toNat < _; rw [hxw, hff]; exact hlt)) => s12 h12
-    refine fin s12 (h12.cast rfl ?_ (fun _ hf => hf))
-    have : (x.setWidth 32).setWidth 64 = x.setWidth 64 := by
-      apply BitVec.eq_of_toNat_eq
-      rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+  have i8 := index_shr8 pc hpc
+  have i255 := index_and255 pc hpc
+  have hl0 : (mov32rr rax rsi).length = (mov32rr rax rdx).length := rfl
+  obtain ⟨T, hT⟩ : ∃ T, T = lookupItems table r := ⟨_, rfl⟩
+  rw [← hT] at hcode ⊢
+  rcases hr with rfl | rfl
+  all_goals
+    first
+      | rw [← show g.rdx = BitVec.ofNat 64 pc from hrdx] at i8 i255
+      | rw [← show g.rsi = BitVec.ofNat 64 pc from hrdx] at i8 i255
+    have hlen : k + itemsLen T ≤ img.size := by
+      have hx := hcode
+      rw [hT] at hx
+      simp only [lookupItems, ItemsAt] at hx
+      have hl := hx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1.1
+      rw [List.length_map] at hl
+      refine Nat.le_trans (Nat.le_of_eq ?_) hl
+      rw [hT]; unfold lookupItems; klen
+    rw [hT] at hcode
+    simp only [lookupItems, ItemsAt] at hcode
+    obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, -⟩ := hcode
+    have z0 : (0 : Int32).toBitVec.signExtend 64 = 0#64 := by decide +kernel
+    have a0 : ∀ y : Addr, y + (0 : Int32).toBitVec.signExtend 64 = y := fun y => by
+      rw [z0, BitVec.add_zero]
+    krun h.push z r11 o hsp hlo ho hcl c1 => s1 h1
+    krun h1.leaRip z rcx (Or.inr rfl) (off table) ht c2 => s2 h2
+    krun h2.mov32rr z rax _ c3 => s3 h3
+    krun h3.shr32 z rax 8 (by decide) (by decide) c4 => s4 h4
+    rw [i8] at h4
+    krun h4.leaSib z rax rcx rax ⟨2, by decide⟩ 0 (by decide) c5 => s5 h5
+    rw [addr_index _ _ _ _ _ z0] at h5
+    krun h5.loadImg32 z hR r11 rax 0 _ _ hG (a0 _) c6 => s6 h6
+    krun h6.addrr z r11 rcx c7 => s7 h7
+    have eg : (BitVec.ofNat 32 grp).setWidth 64 + a.codeBase.add (off table) =
+        a.codeBase.add (off table + grp) := by
+      have e1 : (BitVec.ofNat 32 grp).setWidth 64 = BitVec.ofNat 64 grp := by
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_ofNat]; omega
+      rw [e1, BitVec.add_comm]; exact addr_add_add _ _ _
+    rw [eg] at h7
+    krun h7.mov32rr z rax _ c8 => s8 h8
+    krun h8.and32 z rax 255 c9 => s9 h9
+    rw [i255] at h9
+    krun h9.leaSib z rax r11 rax ⟨1, by decide⟩ 0 (by decide) c10 => s10 h10
+    rw [addr_index _ _ _ _ _ z0] at h10
+    krun h10.loadImg16 z hR rax rax 0 _ _ hX (a0 _) c11 => s11 h11
+    have hxw : ((x.setWidth 64).setWidth 32).toNat = x.toNat := by
+      rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth]
       have := x.isLt
       omega
-    rw [this]
-  · kruns ExecReach.of_steps (h11.cmpJb8_f z rax 0xff00 tailLoadLen (by decide) (by omega) c12 c13
-      (by show ¬ ((x.setWidth 64).setWidth 32).toNat < _; rw [hxw, hff]; omega)) => s12 h12
-    krun h12.leaSib z rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00) (by decide) c14 => s13 h13
-    have et : a.codeBase.add (off table + grp) + x.setWidth 64 * BitVec.ofNat 64 (2 ^ 2) +
-        (512 - 4 * 0xff00 : Int32).toBitVec.signExtend 64 =
-        a.codeBase.add (off table + grp + 512 + 4 * (x.toNat - 0xff00)) := by
-      have e1 : x.setWidth 64 = BitVec.ofNat 64 x.toNat := by
-        apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
-      have e2 : (512 - 4 * 0xff00 : Int32).toBitVec.signExtend 64 =
-          BitVec.ofNat 64 512 - BitVec.ofNat 64 (4 * 0xff00) := by decide +kernel
-      have e3 : x.toNat * 2 ^ 2 = 4 * (x.toNat - 0xff00) + 4 * 0xff00 := by omega
-      rw [e1, e2, ← BitVec.ofNat_mul, e3]
-      simp only [Addr.add, BitVec.ofNat_add, BitVec.sub_eq_add_neg]
-      have : ∀ p q r t u v : BitVec 64, p + (q + r) + (u + v) + (t + -v) = p + (q + r) + t + u + (v + -v) := by
-        intros; ac_rfl
-      rw [this, BitVec.add_right_neg, BitVec.add_zero]
-      simp only [BitVec.add_assoc]
-    rw [et] at h13
-    krun h13.loadImg32 z hR rax rax 0 _ _ hT (a0 _) c15 => s14 h14
-    exact fin s14 (h14.cast (by unfold tailLoadLen; omega) rfl (fun _ hf => hf))
+    have hff : (0xff00 : Int32).toBitVec.toNat = 0xff00 := by decide
+    have hskip : (k + itemsLen T) =
+        k + (Trjitt.Emit.X64Encoder.push64 r11).length + 3 + 4 + (mov32rr rax rdx).length +
+          (shift32imm .shr rax 8).length + (lea64Sib rax rcx rax ⟨2, by decide⟩ 0).length +
+          (mov32rm r11 rax 0).length + (alu64rr .add r11 rcx).length + (mov32rr rax rdx).length +
+          (alu32ri32 .and rax 255).length + (lea64Sib rax r11 rax ⟨1, by decide⟩ 0).length +
+          (movzx16rm rax rax 0).length + (alu32ri32 .cmp rax 0xff00).length + 2 + tailLoadLen +
+          (Trjitt.Emit.X64Encoder.pop64 r11).length := by
+      have hj : (jccRel8 .b (Int8.ofInt (tailLoadLen : Int))).length = 2 := rfl
+      rw [hT]
+      unfold lookupItems
+      simp only [itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, hj,
+        List.length_cons, List.length_nil]
+      unfold tailLoadLen
+      omega
+    have hpop : 0 < (Trjitt.Emit.X64Encoder.pop64 r11).length := by decide
+    have fin : ∀ s', CS a lo hi c s0
+        (k + (Trjitt.Emit.X64Encoder.push64 r11).length + 3 + 4 + (mov32rr rax rdx).length +
+          (shift32imm .shr rax 8).length + (lea64Sib rax rcx rax ⟨2, by decide⟩ 0).length +
+          (mov32rm r11 rax 0).length + (alu64rr .add r11 rcx).length + (mov32rr rax rdx).length +
+          (alu32ri32 .and rax 255).length + (lea64Sib rax r11 rax ⟨1, by decide⟩ 0).length +
+          (movzx16rm rax rax 0).length + (alu32ri32 .cmp rax 0xff00).length + 2 + tailLoadLen)
+        { g with rax := e.setWidth 64, rcx := a.codeBase.add (off table), r11 := a.codeBase.add (off table + grp), rsp := a.stackBase.add o }
+        (.w64 (.stk o) g.r11 :: F) s' →
+        ExecReach prof s' (CS a lo hi c s0 (k + itemsLen T)
+          { g with rax := e.setWidth 64, rcx := a.codeBase.add (off table) } F) := by
+      intro s' hs
+      have c16' := c16
+      have hj : (jccRel8 .b (Int8.ofInt (tailLoadLen : Int))).length = 2 := rfl
+      rw [hj, Nat.add_assoc _ (lea64Sib rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00)).length] at c16'
+      krun hs.pop z r11 o _ (by kmem) rfl c16' => s'' h''
+      refine ExecReach.refl (h''.cast hskip.symm ?_ (fun f hf => List.mem_cons_of_mem _ hf))
+      rw [← hsp]
+    rcases hE with ⟨hlt, rfl⟩ | ⟨hge, hT⟩
+    · kruns ExecReach.of_steps (h11.cmpJb8_t z rax 0xff00 tailLoadLen (by decide) (by omega) c12 c13
+        (by show ((x.setWidth 64).setWidth 32).toNat < _; rw [hxw, hff]; exact hlt)) => s12 h12
+      refine fin s12 (h12.cast rfl ?_ (fun _ hf => hf))
+      have : (x.setWidth 32).setWidth 64 = x.setWidth 64 := by
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+        have := x.isLt
+        omega
+      rw [this]
+    · kruns ExecReach.of_steps (h11.cmpJb8_f z rax 0xff00 tailLoadLen (by decide) (by omega) c12 c13
+        (by show ¬ ((x.setWidth 64).setWidth 32).toNat < _; rw [hxw, hff]; omega)) => s12 h12
+      krun h12.leaSib z rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00) (by decide) c14 => s13 h13
+      have et : a.codeBase.add (off table + grp) + x.setWidth 64 * BitVec.ofNat 64 (2 ^ 2) +
+          (512 - 4 * 0xff00 : Int32).toBitVec.signExtend 64 =
+          a.codeBase.add (off table + grp + 512 + 4 * (x.toNat - 0xff00)) := by
+        have e1 : x.setWidth 64 = BitVec.ofNat 64 x.toNat := by
+          apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+        have e2 : (512 - 4 * 0xff00 : Int32).toBitVec.signExtend 64 =
+            BitVec.ofNat 64 512 - BitVec.ofNat 64 (4 * 0xff00) := by decide +kernel
+        have e3 : x.toNat * 2 ^ 2 = 4 * (x.toNat - 0xff00) + 4 * 0xff00 := by omega
+        rw [e1, e2, ← BitVec.ofNat_mul, e3]
+        simp only [Addr.add, BitVec.ofNat_add, BitVec.sub_eq_add_neg]
+        have : ∀ p q r t u v : BitVec 64, p + (q + r) + (u + v) + (t + -v) = p + (q + r) + t + u + (v + -v) := by
+          intros; ac_rfl
+        rw [this, BitVec.add_right_neg, BitVec.add_zero]
+        simp only [BitVec.add_assoc]
+      rw [et] at h13
+      krun h13.loadImg32 z hR rax rax 0 _ _ hT (a0 _) c15 => s14 h14
+      exact fin s14 (h14.cast (by unfold tailLoadLen; omega) rfl (fun _ hf => hf))
 
 /-! ## `callReg`: dispatch and frame -/
 

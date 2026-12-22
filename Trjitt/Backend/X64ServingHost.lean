@@ -696,7 +696,8 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
     intro L' m' vaddr' width' cu' he'
     obtain ⟨rfl, rfl, rfl⟩ := hargs he'
     have ha := agree_of_mapped hm he'.mapped
-    refine ⟨(done_field64 henv hq 0x58 (by decide)).trans he'.cu, L', rfl,
+    refine ⟨(done_field64 henv hq 0x58 (by decide)).trans he'.cu,
+      fun i hi => done_field64 henv hq (8 * i) (by omega), L', rfl,
       done_mapped henv hq.same he'.mapped,
       fun h => h.frame rfl (done_same hq.same).check (fun _ => rfl) rfl,
       fun _ => ⟨⟨i, by rw [ha.size]; exact hi, ?_⟩, done_fields henv hq.same⟩⟩
@@ -727,6 +728,7 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
         (L'.extPtr.add (32 * i)) (L'.ext i) (spare i).base := by
       rw [ha.extPtr, ha.ext i hi]; exact hmv
     refine ⟨(done_field64 henv hq 0x58 (by decide)).trans he'.cu,
+      fun i hi => done_field64 henv hq (8 * i) (by omega),
       moveEntry L' i (spare i).base, rfl, ?_, fun _ => ?_,
       fun _ => ⟨⟨i, hi', ?_⟩, done_fields henv hq.same⟩⟩
     · exact done_mapped henv hq.same

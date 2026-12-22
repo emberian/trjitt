@@ -50,15 +50,15 @@ theorem Emits.patch8 {b b' : CodeBuf} {xs ys : List Item} {o z v : Byte} {pos : 
 
 /-! ## The pc-table lookup -/
 
-def lkHead (table : UInt32) (b : CodeBuf) : CodeBuf :=
+def lkHead (table : UInt32) (pc : X64Reg) (b : CodeBuf) : CodeBuf :=
   let b := emitPush64 b r11
   let b := emitLeaRipFixup b rcx table
-  let b := emitMov32rr b rax rdx
+  let b := emitMov32rr b rax pc
   let b := emitShift32imm b .shr rax 8
   let b := emitLea64Sib b rax rcx rax ⟨2, by decide⟩ 0
   let b := emitMov32rm b r11 rax 0
   let b := emitAlu64rr b .add r11 rcx
-  let b := emitMov32rr b rax rdx
+  let b := emitMov32rr b rax pc
   let b := emitAlu32ri32 b .and rax 255
   let b := emitLea64Sib b rax r11 rax ⟨1, by decide⟩ 0
   let b := emitMovzx16rm b rax rax 0
@@ -67,25 +67,26 @@ def lkHead (table : UInt32) (b : CodeBuf) : CodeBuf :=
 def lkTail (b : CodeBuf) : CodeBuf :=
   emitMov32rm (emitLea64Sib b rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00)) rax rax 0
 
-theorem lookupCallPc_eq (b : CodeBuf) (table : UInt32) :
-    lookupCallPc b rdx table =
-      (let b1 := lkHead table b
+theorem lookupCallPc_eq (b : CodeBuf) (pc : X64Reg) (table : UInt32) :
+    lookupCallPc b pc table =
+      (let b1 := lkHead table pc b
        let b2 := lkTail (emitJccRel8 b1 .b 0)
        emitPop64 (b2.withBytes fun bytes => bytes.set! (b1.bytes.size + 1)
          (b2.bytes.size - (b1.bytes.size + 1) - 1).toUInt8) r11) := rfl
 
-def lkHeadItems (table : UInt32) : List Item :=
+def lkHeadItems (table : UInt32) (pc : X64Reg) : List Item :=
   [.ins (Trjitt.Emit.X64Encoder.push64 r11), .rel [0x48#8, 0x8D#8, 0x0D#8] table,
-   .ins (mov32rr rax rdx), .ins (shift32imm .shr rax 8),
+   .ins (mov32rr rax pc), .ins (shift32imm .shr rax 8),
    .ins (lea64Sib rax rcx rax ⟨2, by decide⟩ 0), .ins (mov32rm r11 rax 0),
-   .ins (alu64rr .add r11 rcx), .ins (mov32rr rax rdx), .ins (alu32ri32 .and rax 255),
+   .ins (alu64rr .add r11 rcx), .ins (mov32rr rax pc), .ins (alu32ri32 .and rax 255),
    .ins (lea64Sib rax r11 rax ⟨1, by decide⟩ 0), .ins (movzx16rm rax rax 0),
    .ins (alu32ri32 .cmp rax 0xff00)]
 
 def lkTailItems : List Item :=
   [.ins (lea64Sib rax r11 rax ⟨2, by decide⟩ (512 - 4 * 0xff00)), .ins (mov32rm rax rax 0)]
 
-theorem lkHead_emits (b : CodeBuf) (table : UInt32) : Emits b (lkHead table b) (lkHeadItems table) := by
+theorem lkHead_emits (b : CodeBuf) (table : UInt32) (pc : X64Reg) :
+    Emits b (lkHead table pc b) (lkHeadItems table pc) := by
   unfold lkHead; dsimp only; apply Emits.via; unfold lkHeadItems; eitems
 
 theorem lkTail_emits (b : CodeBuf) : Emits b (lkTail b) lkTailItems := by
@@ -104,13 +105,13 @@ theorem jcc8_size (b : CodeBuf) (cc : X64Cond) (o : Int8) :
 theorem jmp8_size (b : CodeBuf) (o : Int8) : (emitJmpRel8 b o).bytes.size = b.bytes.size + 2 :=
   (Emits.ins (Emits.refl b) (emitJmpRel8_bytes b o) rfl).size
 
-theorem lookup_emits (b : CodeBuf) (table : UInt32) :
-    Emits b (lookupCallPc b rdx table) (lookupItems table) := by
+theorem lookup_emits (b : CodeBuf) (table : UInt32) (pc : X64Reg) :
+    Emits b (lookupCallPc b pc table) (lookupItems table pc) := by
   rw [lookupCallPc_eq]
   dsimp only
-  have e1 := lkHead_emits b table
+  have e1 := lkHead_emits b table pc
   have s1 := e1.size
-  generalize lkHead table b = b1 at e1 s1 ⊢
+  generalize lkHead table pc b = b1 at e1 s1 ⊢
   have e2 := e1.ins (emitJccRel8_bytes b1 .b 0) rfl
   have st := (lkTail_emits (emitJccRel8 b1 .b 0)).size
   have e3 := e2.trans (lkTail_emits (emitJccRel8 b1 .b 0))
@@ -121,7 +122,7 @@ theorem lookup_emits (b : CodeBuf) (table : UInt32) :
   have hv : tailLoadLen.toUInt8 =
       byteToU8 (BitVec.ofNat 8 (Int8.ofInt (tailLoadLen : Int)).toUInt8.toNat) := by decide
   rw [hd, hv]
-  have e4 : Emits b b2 (lkHeadItems table ++ .ins [0x72#8, 0#8] :: lkTailItems) := by
+  have e4 : Emits b b2 (lkHeadItems table pc ++ .ins [0x72#8, 0#8] :: lkTailItems) := by
     have := e3
     rw [List.append_assoc] at this
     exact this
@@ -157,8 +158,8 @@ instance em_imm64 {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r : X64Reg
       · exact h.out.ins (emitMov64ri32_bytes b1 r _) rfl
       · exact h.out.ins (emitMov64ri_bytes b1 r v) rfl
 
-instance em_lookup {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (t : UInt32) :
-    Em b (lookupCallPc b1 rdx t) (xs ++ lookupItems t) := ⟨h.out.trans (lookup_emits b1 t)⟩
+instance em_lookup {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (t : UInt32) (r : X64Reg) :
+    Em b (lookupCallPc b1 r t) (xs ++ lookupItems t r) := ⟨h.out.trans (lookup_emits b1 t r)⟩
 
 def ixFrame (step : Int32) (b : CodeBuf) : CodeBuf :=
   let b := emitPush64 b r11
@@ -245,7 +246,7 @@ theorem rsbPcTable_emits (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (tabl
         (dispatchItems cold ++ popItems .indirect))) := by
   rw [rsbPcTable_eq]
   dsimp only
-  have e1 := ((ixFrame_emits b (x64CallFrameStep ver cfg)).trans (lookup_emits _ table)).trans
+  have e1 := ((ixFrame_emits b (x64CallFrameStep ver cfg)).trans (lookup_emits _ table rdx)).trans
     (test32_emits _)
   generalize emitTest32rr (lookupCallPc (ixFrame (x64CallFrameStep ver cfg) b) rdx table) rax rax =
     b1 at e1 ⊢

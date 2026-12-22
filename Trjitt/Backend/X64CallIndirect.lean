@@ -190,7 +190,7 @@ theorem callReg_called {ir : PackedIrProg} {kS refund tgt K : Nat} {s0 : State}
   kruns h2.optAdd z _ x64Cu _ (optRefund_zero refund) c2 => s3 h3
   refine ExecReach.trans (indirectFrame_run z h3 c3 rfl hsp') fun s4 h4 => ?_
   unfold indirectFrame at h4
-  refine ExecReach.trans (lookup_run (o := q) z h.codeR h4 c4 htt (by omega) rfl hentry rfl (by omega)
+  refine ExecReach.trans (lookup_run (o := q) z h.codeR h4 (Or.inl rfl) c4 htt (by omega) rfl hentry rfl (by omega)
     (by omega) (by kclear)) fun s5 h5 => ?_
   -- the header and the record of the callee, from the words the frame left
   have hr := h.rel.1.1.2.2

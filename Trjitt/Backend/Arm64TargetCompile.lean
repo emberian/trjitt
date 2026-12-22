@@ -1,0 +1,259 @@
+import Trjitt.Backend.Arm64AdequacyBundle
+import Trjitt.Backend.RunTransfer
+import Trjitt.CAbiExports
+
+/-!
+# An ARM64 compiler that is adequate for every program of both pipelines
+
+`compileArm64Target` writes the bytes of `compileArm64` when the program passes the coverage check (`fastB`). When it does not, the text the
+program came from is compiled without the optimizer. That the program came from its text is computed and not assumed: `recover` verifies the
+text again, and compares the program with what the pipelines make of it.
+
+`targetAdequate`: what the C caller of such an image can rely on, for every program that passes or comes from its text.
+`pipeline_adequate`: every verified text, of every version, without the optimizer or through either pipeline.
+
+A program that is neither covered nor made from its text gets the image of `compileArm64`, about which nothing is said here.
+-/
+
+namespace Trjitt.Backend.Arm64TargetCompile
+
+open Trjitt.Sbpf Trjitt.Ir
+open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
+open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64CoverCheck Trjitt.Backend.Arm64AdequacyBundle
+open Trjitt.Backend.Arm64Cold (stepperB)
+open Trjitt.Backend.Arm64PlainCover (planB_of_plain stepperB_of_plain one_slice edges_plain)
+open Trjitt.Backend.X64PlannerCover (planOf Plain lifted_plain midOk_of_plan)
+open Trjitt.Backend.RunTransfer
+
+set_option autoImplicit false
+
+/-! ## 1. Programs the optimizer has not touched -/
+
+theorem plain_frameless {ir : PackedIrProg} (P : Plain ir) : ¬ HasFrames ir := fun ⟨pc, hpc, h⟩ => by
+  rcases P.slots pc hpc with e | ⟨i, e⟩ <;> rw [e] at h
+  · cases h
+  · cases i <;> cases h
+
+theorem plain_noShare {ir : PackedIrProg} (P : Plain ir) (wf : TargetIrWf ir) : NoShare ir (planOf ir) := fun i hi => by
+  rw [edges_plain _ _ (fun j hj => one_slice P wf.toPackedIrWf _ (by rw [getElem!_pos _ j hj]; exact Array.getElem_mem_toList hj)) hi]
+
+/-- **Every such program is adequate**, for every configuration. -/
+def plainAdequate {ir : PackedIrProg} (wf : TargetIrWf ir) (P : Plain ir) {s : Arm64Site} (hcode : codeFits s (compileArm64 ir (planOf ir))) :
+    AdequateFor ir (planOf ir) :=
+  have canon : CanonicalPlanWf packedSemantics ir (planOf ir) := buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
+  have N := plain_noShare P wf
+  have fits : outputB ir (planOf ir) = true := hcode.2.elim (outputB_of_small wf canon N) fun h => h _ _ rfl
+  if he : (ir.getSlot ir.entryPc == .empty) = true then
+    have F : Fits ir (planOf ir) ∧ relocOk (fin ir (planOf ir)).1 (fin ir (planOf ir)).2 = true := by
+      unfold outputB at fits
+      rw [body_phases N] at fits
+      simp only [outputOk, Bool.and_eq_true, decide_eq_true_eq] at fits
+      exact ⟨⟨Nat.lt_trans fits.1.1.1.1 (by decide), fits.1.1.1.2⟩, fits.1.1.2⟩
+    emptyAdequate wf canon.toMachPlanWf he N F.1 F.2
+  else
+    have entry := Bool.eq_false_iff.mpr he
+    have mid : CallxLive ir (planOf ir) → X64ReturnSites.MidOk ir (planOf ir) := fun hc =>
+      midOk_of_plan wf (buildBlockBoundsCfg_callFlagsWf _) entry hc fun pc _ _ => P.certs wf.toPackedIrWf _ _
+    adequateFor (covered_of_check wf canon (fun h => absurd h (plain_frameless P))
+      (by unfold arm64CoverB; rw [planB_of_plain wf P entry (fun hc => (mid hc).targets), fits]; rfl)) (stepperB_of_plain wf P entry mid)
+
+/-! ## 2. Where a program came from -/
+
+/-- The programs agree in every field. -/
+def sameB (p q : PackedIrProg) : Bool :=
+  decide (p.version = q.version) && decide (p.cfg = q.cfg) && decide (p.entryPc = q.entryPc) && decide (p.numSlots = q.numSlots) &&
+    decide (p.slots = q.slots) && decide (p.leaders.numBits = q.leaders.numBits) && decide (p.leaders.bytes = q.leaders.bytes) && decide (p.rawText = q.rawText)
+
+theorem sameB_iff {p q : PackedIrProg} : sameB p q = true ↔ p = q := by
+  constructor
+  · intro h
+    simp only [sameB, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩ := h
+    obtain ⟨v, c, e, n, s, ⟨b, l⟩, r⟩ := p
+    obtain ⟨v', c', e', n', s', ⟨b', l'⟩, r'⟩ := q
+    dsimp only at *
+    subst h1 h2 h3 h4 h5 h6 h7 h8; rfl
+  · rintro rfl; simp [sameB]
+
+/-- `ir` is `b`, or what one of the pipelines makes of it. -/
+def madeB (ir b : PackedIrProg) : Bool := sameB ir b || (sameB ir (CAbiExports.OptPreset.quick.pass.run b) || sameB ir (CAbiExports.OptPreset.full.pass.run b))
+
+/-- **The program `ir` was made from**: its text, verified again and lifted, if `ir` is what a pipeline makes of that. -/
+def recover (ir : PackedIrProg) : Option PackedIrProg :=
+  match verifyProgramWithConfig ir.version ir.rawText ir.entryPc ir.cfg with
+  | .error _ => none
+  | .ok prog => if madeB ir (liftVerifiedProgramWithRaw prog ir.rawText) then some (liftVerifiedProgramWithRaw prog ir.rawText) else none
+
+/-- What `recover` finds. -/
+structure Source (ir b : PackedIrProg) : Prop where
+  version : ir.version = b.version
+  cfg     : ir.cfg = b.cfg
+  entry   : ir.entryPc = b.entryPc
+  wf      : TargetIrWf b
+  plain   : Plain b
+  runs    : ∀ sys, SyscallPcWf sys → RunsAs ir b sys
+
+theorem recover_source {ir b : PackedIrProg} (wf : TargetIrWf ir) (h : recover ir = some b) : Source ir b := by
+  unfold recover at h
+  cases hv : verifyProgramWithConfig ir.version ir.rawText ir.entryPc ir.cfg with
+  | error e => rw [hv] at h; cases h
+  | ok prog =>
+    rw [hv] at h
+    dsimp only at h
+    split at h
+    · rename_i hm
+      cases h
+      obtain ⟨h1, h2, h3, -⟩ := verifyProgramWithConfig_raw_operandOk hv
+      have hn : ir.rawText.size / 8 < 2 ^ 23 := by
+        have := wf.slots_lt
+        rw [wf.toPackedIrWf.rawSize, Nat.mul_div_cancel_left _ (by decide)]; exact this
+      have hw := verifyProgramWithConfig_targetIrWf _ _ _ _ ⟨wf.noGaps, wf.callDepth_pos, wf.callDepth_lt, wf.frameSize_lt⟩ _ hv hn
+      have hr : ∀ sys, SyscallPcWf sys → RunsAs ir (liftVerifiedProgramWithRaw prog ir.rawText) sys := fun sys hs fuel vm he => by
+        generalize liftVerifiedProgramWithRaw prog ir.rawText = b at hm he
+        simp only [madeB, Bool.or_eq_true, sameB_iff] at hm
+        rcases hm with e | e | e <;> rw [e]
+        · exact OutcomeObsEq.refl _
+        · exact CAbiExports.OptPreset.quick.pass.sound b sys hs fuel vm he
+        · exact CAbiExports.OptPreset.full.pass.sound b sys hs fuel vm he
+      exact ⟨h1.symm, h2.symm, by
+        generalize liftVerifiedProgramWithRaw prog ir.rawText = b at hm
+        simp only [madeB, Bool.or_eq_true, sameB_iff] at hm
+        rcases hm with e | e | e
+        · exact congrArg _ e
+        · exact (congrArg _ e).trans (CAbiExports.OptPreset.quick.pass.entryPc_eq b)
+        · exact (congrArg _ e).trans (CAbiExports.OptPreset.full.pass.entryPc_eq b), hw, lifted_plain hv, hr⟩
+    · cases h
+
+/-! ## 3. The compiler -/
+
+/-- **The program is covered as it is.** -/
+def fastB (ir : PackedIrProg) (plan : MachPlan) : Bool := arm64CoverB ir plan && stepperB ir plan
+
+/-- **The compiler.** A program that passes the check keeps the bytes of `compileArm64`. -/
+def compileArm64Target (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
+  if fastB ir plan then compileArm64 ir plan else
+    match recover ir with
+    | some b => compileArm64 b (planOf b)
+    | none => compileArm64 ir plan
+
+theorem compile_fast {ir : PackedIrProg} {plan : MachPlan} (h : fastB ir plan = true) : compileArm64Target ir plan = compileArm64 ir plan := by
+  unfold compileArm64Target; rw [ite_eq_left h]
+
+theorem compile_source {ir b : PackedIrProg} {plan : MachPlan} (h : fastB ir plan = false) (hr : recover ir = some b) : compileArm64Target ir plan = compileArm64 b (planOf b) := by
+  unfold compileArm64Target; rw [ite_eq_right (by rw [h]; decide), hr]
+
+theorem fast_covered {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan) (h : fastB ir plan = true) :
+    Covered ir plan ∧ stepperB ir plan = true := by
+  simp only [fastB, Bool.and_eq_true] at h
+  exact ⟨covered_of_check wf canon (fun hF => ⟨hF.fixed wf, wf.operands, wf.frames, wf.rawOps⟩) h.1, h.2⟩
+
+/-! ## 4. The bundle, for an image -/
+
+/-- **An adequate simulation of `ir` by the image `art`**: the fields of `TargetAdequacyBundle` that speak of a program, for a host of version `ver`
+    and configuration `cfg`. -/
+structure AdequateImage (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (ir : PackedIrProg) : Type where
+  sim : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys), TargetSyscallWf sys → PackedSegmentSimSpec host.machine packedSemantics ir sys
+  accepts : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys) {vm : VmState}
+    {m : ArmHostedState}, EntryState ir vm → Entered host vm m → (sim s host hsys).entryRel { vm := vm } m
+  loads : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
+    {st : PackedIrState} {m : ArmHostedState}, (sim s host hsys).entryRel st m → codeLoaded s m art
+  observes : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
+    {code : ExitCode} {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel code vm m →
+    atCleanReturn s m ∧ (code ≠ .syscallAbort → readExitCode s m = code.toUInt32) ∧ (code = .syscallAbort → readExitCode s m ≠ 0) ∧ readRemCu s m = vm.cu ∧
+    readHaltPc s m = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s m = vm.getReg 0)
+
+def ofFor {ir : PackedIrProg} {plan : MachPlan} (A : AdequateFor ir plan) : AdequateImage (compileArm64 ir plan) ir.version ir.cfg ir :=
+  ⟨fun s => A.sim s, fun s => A.accepts s, fun s => A.loads s, fun s => A.observes s⟩
+
+/-- **The image of the program `ir` was made from is an image of `ir`.** -/
+def ofSource {ir b : PackedIrProg} (R : Source ir b) {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} (A : AdequateImage art ver cfg b) :
+    AdequateImage art ver cfg ir where
+  sim := fun s _ host hsys => transfer (A.sim s host hsys) (flat_of_plain R.plain R.wf.toPackedIrWf hsys.pcWf) (R.runs _ hsys.pcWf)
+  accepts := fun s _ host hsys vm _ he e =>
+    have he : EntryState b vm := he.transport R.entry.symm
+    ⟨vm, 0, he, A.accepts s host hsys he e, fun K => by rw [Nat.zero_add]⟩
+  loads := fun s _ host hsys _ _ ⟨_, _, _, h, _⟩ => A.loads s host hsys h
+  observes := fun s _ host hsys _ _ _ ⟨_, h, o⟩ => by
+    obtain ⟨a1, a2, a3, a4, a5, a6⟩ := A.observes s host hsys h
+    obtain ⟨-, o1, o2, -, -, o3⟩ := o
+    exact ⟨a1, a2, a3, a4.trans o2.symm, by rw [o1]; exact a5, fun e => (a6 e).trans (o3 e).symm⟩
+
+/-- **Every program that is covered, or comes from its text, is adequate.** -/
+def targetAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
+    (h : fastB ir plan = true ∨ (recover ir).isSome = true) {s : Arm64Site} (hcode : codeFits s (compileArm64Target ir plan)) :
+    AdequateImage (compileArm64Target ir plan) ir.version ir.cfg ir :=
+  match hf : fastB ir plan with
+  | true => compile_fast hf ▸ ofFor (adequateFor (fast_covered wf canon hf).1 (fast_covered wf canon hf).2)
+  | false =>
+    match hr : recover ir with
+    | none => absurd h (by rw [hf, hr]; decide)
+    | some b =>
+      have R := recover_source wf hr
+      have e := compile_source (plan := plan) hf hr
+      have A := ofFor (plainAdequate R.wf R.plain (e ▸ hcode))
+      e ▸ (ofSource R (R.version ▸ R.cfg ▸ A))
+
+/-! ## 5. Both pipelines -/
+
+/-- The compiled program: the text as it is, or through a pipeline. -/
+def runPreset : Option CAbiExports.OptPreset → PackedIrProg → PackedIrProg
+  | none, p => p
+  | some o, p => o.pass.run p
+
+section
+variable {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}
+
+theorem runPreset_header (o : Option CAbiExports.OptPreset) (p : PackedIrProg) : SameHeader (runPreset o p) p ∧ (runPreset o p).entryPc = p.entryPc := by
+  rcases o with _ | _ | _
+  · exact ⟨⟨rfl, rfl, rfl, rfl⟩, rfl⟩
+  · exact ⟨optimizePackedFusedFull_header p, FusedPipeline.optimizePackedFusedFull.entryPc_eq p⟩
+  · exact ⟨.of_hdr (FusedPipeline.optimizePackedQuick_hdr p), FusedPipeline.optimizePackedQuick.entryPc_eq p⟩
+
+theorem verified_entry (h : verifyProgramWithConfig ver text entry cfg = .ok prog) : prog.entryPc = entry := by
+  dsimp only [verifyProgramWithConfig, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  repeat' split at h
+  all_goals first | (cases h; done) | (cases h; rfl)
+
+/-- **`recover` finds the text of every program both pipelines make.** -/
+theorem recover_pipeline (h : verifyProgramWithConfig ver text entry cfg = .ok prog) (o : Option CAbiExports.OptPreset) :
+    recover (runPreset o (liftVerifiedProgramWithRaw prog text)) = some (liftVerifiedProgramWithRaw prog text) := by
+  obtain ⟨⟨e1, e2, e3, e4⟩, e5⟩ := runPreset_header o (liftVerifiedProgramWithRaw prog text)
+  obtain ⟨h1, h2, h3, -⟩ := verifyProgramWithConfig_raw_operandOk h
+  have h5 : prog.entryPc = entry := verified_entry h
+  have hm : madeB (runPreset o (liftVerifiedProgramWithRaw prog text)) (liftVerifiedProgramWithRaw prog text) = true := by
+    simp only [madeB, Bool.or_eq_true, sameB_iff]
+    rcases o with _ | _ | _
+    · exact .inl rfl
+    · exact .inr (.inr rfl)
+    · exact .inr (.inl rfl)
+  unfold recover
+  rw [e1, e2, e4, e5]
+  rw [show (liftVerifiedProgramWithRaw prog text).version = ver from h1, show (liftVerifiedProgramWithRaw prog text).cfg = cfg from h2,
+    show (liftVerifiedProgramWithRaw prog text).entryPc = entry from h5, show (liftVerifiedProgramWithRaw prog text).rawText = text from rfl, h]
+  dsimp only
+  rw [ite_eq_left hm]
+
+/-- **Every program of either pipeline is adequate**, and every verified text without the optimizer: of every version, entered anywhere, with every
+    block the optimizer makes. No coverage check is left as a hypothesis. -/
+def pipeline_adequate (hcfg : TargetConfigWf cfg) (h : verifyProgramWithConfig ver text entry cfg = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
+    (o : Option CAbiExports.OptPreset) {plan : MachPlan} (canon : CanonicalPlanWf packedSemantics (runPreset o (liftVerifiedProgramWithRaw prog text)) plan)
+    {s : Arm64Site} (hcode : codeFits s (compileArm64Target (runPreset o (liftVerifiedProgramWithRaw prog text)) plan)) :
+    AdequateImage (compileArm64Target (runPreset o (liftVerifiedProgramWithRaw prog text)) plan) (runPreset o (liftVerifiedProgramWithRaw prog text)).version
+      (runPreset o (liftVerifiedProgramWithRaw prog text)).cfg (runPreset o (liftVerifiedProgramWithRaw prog text)) :=
+  have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ h hsz
+  have wf : TargetIrWf (runPreset o (liftVerifiedProgramWithRaw prog text)) := by
+    rcases o with _ | _ | _
+    · exact wf0
+    · exact optimizePackedFusedFull_targetIrWf _ wf0 (fresh_lifted prog text)
+    · exact optimizePackedQuick_targetIrWf _ wf0 (fresh_lifted prog text)
+  targetAdequate wf canon (.inr (by rw [recover_pipeline h o]; rfl)) hcode
+
+end
+
+#trjitt_verify_axioms plainAdequate
+#trjitt_verify_axioms recover_source
+#trjitt_verify_axioms targetAdequate
+#trjitt_verify_axioms recover_pipeline
+#trjitt_verify_axioms pipeline_adequate
+
+end Trjitt.Backend.Arm64TargetCompile

@@ -64,6 +64,7 @@ import Trjitt.Compile.WethProgram
 import Trjitt.Lcnf.CicSound
 import Trjitt.Lcnf.ReflectDef
 import Trjitt.Emit.ConstDiv
+import Trjitt.Emit.ConstDivTotal
 import Trjitt.Emit.Arm64Encoder
 import Trjitt.Emit.Arm64Stepper
 import Trjitt.Emit.Arm64BranchFrames
@@ -147,6 +148,9 @@ import Trjitt.Backend.Arm64OpSimWide
 import Trjitt.Backend.Arm64WideStub
 import Trjitt.Backend.Arm64EmptyEntry
 import Trjitt.Backend.Arm64AdequacyBundle
+import Trjitt.Backend.RunTransfer
+import Trjitt.Backend.Arm64MacroTotal
+import Trjitt.Backend.Arm64TargetCompile
 import Trjitt.Backend.CallxLive
 import Trjitt.Backend.Arm64RelocIds
 import Trjitt.Backend.Arm64ImageFits

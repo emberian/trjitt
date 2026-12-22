@@ -4,6 +4,7 @@ import Trjitt.ElfReloc
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.LegacyRegistry
+import Trjitt.FrameUse
 import Trjitt.ExecSemHost
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.PackedSem
@@ -393,7 +394,8 @@ def prepareLazy (bytes : ByteArray) (elf : UInt8) (entry : UInt64) (version : UI
     | .error e => fail (verifyErrorToCode e)
     | .ok ir =>
       if ir.numSlots >= 0xffffff00 then fail (-8)
-      else (#[0, versionToUInt64 ver, pc.toUInt64, va, ir.numSlots.toUInt64],
+      else (#[0, versionToUInt64 ver, pc.toUInt64, va, ir.numSlots.toUInt64,
+          (Trjitt.FrameUse.frameUse ver code).toUInt64],
         ir, ro)
   if elf == 0 then
     match Version.ofFlags version with
@@ -430,7 +432,8 @@ private def compileElfUsing
           (#[((-7 : Int64)).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
         else
           let roVaddr := if ver.lowerRodataVaddr then 0 else rel.rodataVaddr
-          (#[0, versionToUInt64 ver, rel.entryPc.toUInt64, roVaddr], (bytes, rel.rodata))
+          (#[0, versionToUInt64 ver, rel.entryPc.toUInt64, roVaddr,
+             (Trjitt.FrameUse.frameUse ver rel.text).toUInt64], (bytes, rel.rodata))
 
 /-- `lean_svm_jit_compile_elf()` backing export.
     Parses + relocates ELF64 `.so`, verifies `.text` under `verifyProgramWithConfig`, optimizes
@@ -545,7 +548,8 @@ def prepareLazyHost
     | .error e => fail (verifyErrorToCode e)
     | .ok ir =>
       if ir.numSlots >= 0xffffff00 then fail (-8)
-      else (#[0, versionToUInt64 ver, startPc, 0, ir.numSlots.toUInt64],
+      else (#[0, versionToUInt64 ver, startPc, 0, ir.numSlots.toUInt64,
+          (Trjitt.FrameUse.frameUse ver resolved).toUInt64],
         ir, ByteArray.empty)
 
 abbrev ElfResult := Array UInt64 × ByteArray × ByteArray

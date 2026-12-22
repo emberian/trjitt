@@ -98,6 +98,18 @@ typedef struct TrjittHostConfig {
     uint64_t reserved;                 /* 0x18: reserved (must be 0) */
 } TrjittHostConfig;
 
+/* Stack and frame pointer. Native code for v0 and v3 reaches `[r10 + off]` without a bounds
+ * check, because those versions fix `r10` per call depth. Every exec entry point therefore
+ * returns -10 before running a v0 or v3 program that names `r10` unless, with
+ * `f = stack_frame_size` and `d = (max_call_depth - 1) * f` (twice that with frame gaps, 0 for a
+ * program without internal calls):
+ *     0x200000000 + f <= regs[10]   and   regs[10] + d <= 0x200000000 + stack_len,
+ * and `stack_wptr == stack_ptr` (or `stack_wlen == 0`). Frame-relative stores write through
+ * `stack_ptr` anywhere in those frames, also past `stack_wlen`. The defaults (64 frames
+ * of 4096 bytes, `regs[10] = 0x200001000`) need a 262144-byte stack; to run on less, lower
+ * `max_call_depth`. A host that calls `trjitt_host_fn_ptr` directly must check this itself.
+ * v1 and v2 programs move `r10` themselves; all their stack accesses are checked. */
+
 typedef struct TrjittNativeCtx TrjittNativeCtx;
 typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
 typedef int64_t (*trjitt_host_syscall_cb_t)(TrjittNativeCtx *);

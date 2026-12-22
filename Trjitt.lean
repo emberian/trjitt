@@ -20,6 +20,7 @@ import Trjitt.Decompile.CheckedInput
 import Trjitt.Decompile.Tlv
 import Trjitt.Decompile.Hook
 import Trjitt.LegacyRegistry
+import Trjitt.FrameUse
 import Trjitt.CostedIsa
 import Trjitt.NativeExec
 import Trjitt.ExecSemHost
@@ -35,6 +36,7 @@ import Trjitt.Ir.PackedIr
 import Trjitt.Ir.OpMeta
 import Trjitt.Ir.PackedCodec
 import Trjitt.Ir.PackedSem
+import Trjitt.Ir.FrameOps
 import Trjitt.Ir.PackedStats
 import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.PassBase
@@ -46,6 +48,8 @@ import Trjitt.Ir.DeadStoreAndCopyDce
 import Trjitt.Ir.SymbolicMacroRule
 import Trjitt.Ir.MacroRules
 import Trjitt.Ir.FusedPipeline
+import Trjitt.Ir.FrameBounds
+import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Lcnf.ParallelMoves
 import Trjitt.Lcnf.Syntax
 import Trjitt.Lcnf.Sem

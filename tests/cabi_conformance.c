@@ -9,10 +9,13 @@
 #include <dlfcn.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 
 /* Verify exact ABI struct sizes and offsets at compile time */
@@ -1008,9 +1011,258 @@ static void test_presets(void) {
     puts("[presets] zero-stall bg promotion, async Tier-0 API, registry lifetime and ELF cross-ABI heat PASS");
 }
 
+/* ---- Frame-relative accesses never leave the guest stack ----
+ *
+ * The stack sits between two inaccessible mappings, so an access that native code should have
+ * refused raises SIGSEGV instead of silently reaching host memory. Every program runs under each
+ * compilation mode and must halt exactly as the formal semantics does. */
+#define FB_STACK 0x40000ULL
+#define FB_GUARD 0x100000ULL
+#define FB_BASE  LEAN_SVM_MM_STACK_START
+
+static uint8_t *g_fb_stack;
+static sigjmp_buf g_fb_jmp;
+static volatile sig_atomic_t g_fb_armed;
+
+static void fb_on_segv(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (g_fb_armed) {
+        g_fb_armed = 0;
+        fprintf(stderr, "[frame bounds] host access at stack%+lld\n",
+                (long long)((intptr_t)si->si_addr - (intptr_t)g_fb_stack));
+        siglongjmp(g_fb_jmp, 1);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+typedef struct {
+    const char *name;
+    uint32_t flags;
+} FbMode;
+
+static const FbMode g_fb_modes[] = {
+    {"full", 0U}, {"quick", TRJITT_HOST_FLAG_QUICK}, {"tiered", TRJITT_HOST_FLAG_TIERED},
+#if defined(__x86_64__)
+    {"lazy", TRJITT_HOST_FLAG_LAZY}, {"compact", TRJITT_HOST_FLAG_COMPACT},
+#endif
+};
+
+static void fb_ctx(TrjittNativeCtx *c, uint64_t r10, uint64_t stack_len) {
+    memset(c, 0, sizeof(*c));
+    c->regs[10] = r10;
+    c->cu = 5000;
+    c->stack_ptr = c->stack_wptr = g_fb_stack;
+    c->stack_len = c->stack_wlen = stack_len;
+    memset(g_fb_stack, 0, FB_STACK);
+}
+
+static int fb_same_halt(const TrjittNativeCtx *a, const TrjittNativeCtx *b) {
+    return a->exit_code == b->exit_code && a->halt_pc == b->halt_pc && a->cu == b->cu &&
+           a->fault_kind == b->fault_kind && a->fault_vaddr == b->fault_vaddr &&
+           a->fault_len == b->fault_len && (a->exit_code != 0U || a->regs[0] == b->regs[0]);
+}
+
+/* Every callee below is at pc 2: v3 names it by displacement, v0..v2 by a registered key. */
+#define FB_KEY 0x1111
+static SbpfWord fb_call(uint32_t ver, int32_t rel) {
+    return sbpf(0x85, 0, 1, 0, ver == 3U ? rel : FB_KEY);
+}
+
+static const uint32_t g_fb_funcs[2] = {FB_KEY, 2U};
+
+static TrjittHostProgram *fb_compile(const char *name, const SbpfWord *code, size_t bytes, uint32_t ver,
+                                     const TrjittHostConfig *cfg) {
+    TrjittHostProgram *p = NULL;
+    CHECK(trjitt_host_compile_with_registries((const uint8_t *)code, bytes, 0, ver, cfg, NULL, 0,
+                                              g_fb_funcs, 1, &p) == 0, name);
+    return p;
+}
+
+/* Run `code` everywhere against the semantics; returns the number of modes that disagree. */
+static int fb_differential(const char *name, const SbpfWord *code, size_t bytes, uint32_t ver,
+                           uint64_t r10, uint32_t want_exit, uint64_t want_pc) {
+    static uint8_t want_stack[FB_STACK];
+    TrjittNativeCtx want, got;
+    TrjittHostConfig cfg = {.text_vaddr = ver == 3U ? 0ULL : 0x100000000ULL, .max_call_depth = 64U,
+                            .flags = TRJITT_HOST_FLAG_EXEC_SEMANTICS};
+    int bad = 0;
+    TrjittHostProgram *p = fb_compile(name, code, bytes, ver, &cfg);
+    fb_ctx(&want, r10, FB_STACK);
+    (void)trjitt_host_exec(p, &want);
+    if (want.exit_code != want_exit || want.halt_pc != want_pc) {
+        fprintf(stderr, "[frame bounds] %s v%u: semantics exit %u pc %" PRIu64 ", expected %u at %" PRIu64 "\n",
+                name, ver, want.exit_code, want.halt_pc, want_exit, want_pc);
+        bad++;
+    }
+    trjitt_host_free(p);
+    memcpy(want_stack, g_fb_stack, FB_STACK);
+    for (size_t m = 0; m < sizeof(g_fb_modes) / sizeof(g_fb_modes[0]); m++) {
+        cfg.flags = g_fb_modes[m].flags;
+        p = fb_compile(name, code, bytes, ver, &cfg);
+        /* Tiered: before, across and after both promotions. */
+        for (int run = 0; run < (cfg.flags == TRJITT_HOST_FLAG_TIERED ? 70 : 1); run++) {
+            fb_ctx(&got, r10, FB_STACK);
+            g_fb_armed = 1;
+            int escaped = sigsetjmp(g_fb_jmp, 1);
+            if (!escaped) (void)trjitt_host_exec(p, &got);
+            g_fb_armed = 0;
+            if (escaped || !fb_same_halt(&got, &want) || memcmp(g_fb_stack, want_stack, FB_STACK) != 0) {
+                fprintf(stderr, "[frame bounds] %s v%u %s run %d: %s exit %u pc %" PRIu64 " fault %" PRIx64
+                        ", semantics exit %u pc %" PRIu64 " fault %" PRIx64 "\n", name, ver,
+                        g_fb_modes[m].name, run, escaped ? "SIGSEGV" : "halted", got.exit_code, got.halt_pc,
+                        got.fault_vaddr, want.exit_code, want.halt_pc, want.fault_vaddr);
+                bad++;
+                break;
+            }
+            if ((run & 31) == 1) lean_svm_jit_flush_promotions();
+        }
+        trjitt_host_free(p);
+    }
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq")) {
+        TrjittSimd8Program *s8 = NULL;
+        TrjittNativeCtx lane[8], *lanes[8];
+        cfg.flags = 0U;
+        CHECK(trjitt_host_compile_simd8((const uint8_t *)code, bytes, 0, ver, &cfg, NULL, 0,
+                                       g_fb_funcs, 1, &s8) == 0, name);
+        /* All lanes hold the same state; each has its own stack, lane 0 the guarded one. */
+        uint8_t *other = (uint8_t *)calloc(7, FB_STACK);
+        CHECK(other != NULL, name);
+        for (int i = 0; i < 8; i++) {
+            fb_ctx(&lane[i], r10, FB_STACK);
+            if (i) lane[i].stack_ptr = lane[i].stack_wptr = other + (size_t)(i - 1) * FB_STACK;
+            lanes[i] = &lane[i];
+        }
+        g_fb_armed = 1;
+        int escaped = sigsetjmp(g_fb_jmp, 1);
+        int64_t rc = escaped ? 0 : trjitt_host_exec_simd8(s8, lanes, 8, NULL);
+        g_fb_armed = 0;
+        for (int i = 0; i < 8 && !bad; i++) {
+            if (escaped || rc != 0 || !fb_same_halt(&lane[i], &want) ||
+                memcmp(lane[i].stack_ptr, want_stack, FB_STACK) != 0) {
+                fprintf(stderr, "[frame bounds] %s v%u simd8 lane %d: exit %u pc %" PRIu64 "\n",
+                        name, ver, i, lane[i].exit_code, lane[i].halt_pc);
+                bad++;
+            }
+        }
+        free(other);
+        trjitt_host_free_simd8(s8);
+    }
+#endif
+    return bad;
+}
+
+static int fb_expect_refused(const char *name, const SbpfWord *code, size_t bytes, uint32_t ver,
+                             uint32_t depth, uint64_t r10, uint64_t len, uint64_t wlen, int refused) {
+    int bad = 0;
+    for (size_t m = 0; m < sizeof(g_fb_modes) / sizeof(g_fb_modes[0]); m++) {
+        TrjittNativeCtx c;
+        TrjittHostConfig cfg = {.text_vaddr = ver == 3U ? 0ULL : 0x100000000ULL, .max_call_depth = depth,
+                                .flags = g_fb_modes[m].flags};
+        TrjittHostProgram *p = fb_compile(name, code, bytes, ver, &cfg);
+        fb_ctx(&c, r10, len);
+        c.stack_wlen = wlen;
+        g_fb_armed = 1;
+        int escaped = sigsetjmp(g_fb_jmp, 1);
+        int64_t rc = escaped ? 0 : trjitt_host_exec(p, &c);
+        g_fb_armed = 0;
+        if (escaped || (rc == -10) != (refused != 0)) {
+            fprintf(stderr, "[frame bounds] %s v%u %s: %s rc %" PRId64 ", expected %s\n", name, ver,
+                    g_fb_modes[m].name, escaped ? "SIGSEGV" : "returned", rc, refused ? "refusal" : "a run");
+            bad++;
+        }
+        trjitt_host_free(p);
+    }
+    return bad;
+}
+
+static void test_frame_bounds(void) {
+    uint8_t *map = (uint8_t *)mmap(NULL, 2 * FB_GUARD + FB_STACK, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(map != MAP_FAILED, "map guarded stack");
+    g_fb_stack = map + FB_GUARD;
+    CHECK(mprotect(g_fb_stack, FB_STACK, PROT_READ | PROT_WRITE) == 0, "open guarded stack");
+    struct sigaction sa, old_segv, old_bus;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = fb_on_segv;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, &old_segv);
+    sigaction(SIGBUS, &sa, &old_bus);
+
+    /* v1 and v2 move r10 themselves. Each loop passes the end of the stack after a few rounds:
+     *   mov r1, n; L: add r10, d; access [r10 + off]; add r10, d2; add r1, -1; jne r1, 0, L; exit */
+    static const struct { uint8_t opc, dst, src; const char *what; } acc[3] = {
+        {0x7B, 10, 1, "store"}, {0x79, 0, 10, "load"}, {0x7A, 10, 0, "store imm"}};
+    int bad = 0;
+    for (uint32_t ver = 1U; ver <= 2U; ver++) {
+        for (int a = 0; a < 3; a++) {
+            /* v2 moved the 8-byte memory opcodes. */
+            uint8_t opc = acc[a].opc;
+            if (ver == 2U) opc = a == 0 ? 0x9F : a == 1 ? 0x9C : 0x97;
+            const SbpfWord down[6] = {
+                sbpf(0xB7, 1, 0, 0, 3), sbpf(0x07, 10, 0, 0, -4096),
+                sbpf(opc, acc[a].dst, acc[a].src, 0, 0x5A), sbpf(0x07, 1, 0, 0, -1),
+                sbpf(0x55, 1, 0, -4, 0), sbpf(0x95, 0, 0, 0, 0)};
+            bad += fb_differential(acc[a].what, down, sizeof(down), ver, FB_BASE + 4096, 3U, 2U);
+            const SbpfWord up[7] = {
+                sbpf(0xB7, 1, 0, 0, 3), sbpf(0x07, 10, 0, 0, -4096),
+                sbpf(opc, acc[a].dst, acc[a].src, 0, 0x5A), sbpf(0x07, 10, 0, 0, 8192),
+                sbpf(0x07, 1, 0, 0, -1), sbpf(0x55, 1, 0, -5, 0), sbpf(0x95, 0, 0, 0, 0)};
+            bad += fb_differential(acc[a].what, up, sizeof(up), ver, FB_BASE + FB_STACK, 3U, 2U);
+            const SbpfWord plus[6] = {
+                sbpf(0xB7, 1, 0, 0, 3), sbpf(0x07, 10, 0, 0, 4096),
+                sbpf(opc, acc[a].dst, acc[a].src, -8, 0x5A), sbpf(0x07, 1, 0, 0, -1),
+                sbpf(0x55, 1, 0, -4, 0), sbpf(0x95, 0, 0, 0, 0)};
+            bad += fb_differential(acc[a].what, plus, sizeof(plus), ver, FB_BASE + FB_STACK - 4096, 3U, 2U);
+        }
+        /* Recursion instead of a loop: each callee opens a 16 KiB frame. */
+        const uint8_t st = ver == 2U ? 0x9F : 0x7B;
+        const SbpfWord rec[6] = {
+            fb_call(ver, 1), sbpf(0x95, 0, 0, 0, 0), sbpf(0x07, 10, 0, 0, -16384),
+            sbpf(st, 10, 1, 0, 0), fb_call(ver, -3), sbpf(0x95, 0, 0, 0, 0)};
+        bad += fb_differential("recursion", rec, sizeof(rec), ver, FB_BASE + FB_STACK, 3U, 3U);
+        /* An ordinary frame still works. */
+        const SbpfWord fine[6] = {
+            sbpf(0x07, 10, 0, 0, -8192), sbpf(0xB7, 1, 0, 0, 777), sbpf(st, 10, 1, 8, 0),
+            sbpf(ver == 2U ? 0x9C : 0x79, 0, 10, 8, 0), sbpf(0x07, 10, 0, 0, 8192), sbpf(0x95, 0, 0, 0, 0)};
+        bad += fb_differential("8 KiB frame", fine, sizeof(fine), ver, FB_BASE + FB_STACK, 0U, 5U);
+    }
+
+    /* v0 and v3: 4 KiB per call down to the depth limit, storing at both ends of each frame. */
+    const SbpfWord leaf[3] = {
+        sbpf(0x7B, 10, 1, -4096, 0), sbpf(0x79, 0, 10, -8, 0), sbpf(0x95, 0, 0, 0, 0)};
+    const SbpfWord plain[2] = {sbpf(0xB7, 0, 0, 0, 7), sbpf(0x95, 0, 0, 0, 0)};
+    static const uint32_t fixed[2] = {0U, 3U};
+    for (int v = 0; v < 2; v++) {
+        uint32_t ver = fixed[v];
+        const uint64_t top = FB_BASE + 4096;
+        const SbpfWord deep[7] = {
+            fb_call(ver, 1), sbpf(0x95, 0, 0, 0, 0), sbpf(0x7B, 10, 1, -8, 0), sbpf(0x7B, 10, 1, -4096, 0),
+            sbpf(0x79, 2, 10, -8, 0), fb_call(ver, -4), sbpf(0x95, 0, 0, 0, 0)};
+        bad += fb_differential("64 frames", deep, sizeof(deep), ver, top, 4U, 5U);
+        /* A stack that cannot hold every frame, or an r10 outside it, is refused before entry. */
+        bad += fb_expect_refused("short stack", deep, sizeof(deep), ver, 64U, top, 0x10000, 0x10000, 1);
+        bad += fb_expect_refused("one byte short", deep, sizeof(deep), ver, 64U, top, FB_STACK - 1, FB_STACK - 1, 1);
+        bad += fb_expect_refused("short store view", deep, sizeof(deep), ver, 64U, top, FB_STACK, 0x10000, 0);
+        bad += fb_expect_refused("matching depth", deep, sizeof(deep), ver, 16U, top, 0x10000, 0x10000, 0);
+        bad += fb_expect_refused("high r10", deep, sizeof(deep), ver, 64U, top + 4096, FB_STACK, FB_STACK, 1);
+        bad += fb_expect_refused("leaf", leaf, sizeof(leaf), ver, 64U, top, 4096, 4096, 0);
+        bad += fb_expect_refused("leaf, low r10", leaf, sizeof(leaf), ver, 64U, top - 64, 4096, 4096, 1);
+        bad += fb_expect_refused("leaf, no r10", leaf, sizeof(leaf), ver, 64U, 0, 4096, 4096, 1);
+        bad += fb_expect_refused("no frame access", plain, sizeof(plain), ver, 64U, 0, 0, 0, 0);
+    }
+    sigaction(SIGSEGV, &old_segv, NULL);
+    sigaction(SIGBUS, &old_bus, NULL);
+    munmap(map, 2 * FB_GUARD + FB_STACK);
+    CHECK(bad == 0, "frame-relative accesses stay inside the guest stack");
+    puts("[frame bounds] v0..v3 frame accesses match the semantics between guard pages PASS");
+}
+
 int main(int argc, char **argv) {
     test_abi_version_parse_and_verify();
     test_host_entry();
+    test_frame_bounds();
     test_presets();
     test_dispatch(LEAN_SVM_MODE_ON_THE_FLY);
     test_dispatch(LEAN_SVM_MODE_COMPACT);

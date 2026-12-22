@@ -42,6 +42,11 @@ lean_exe «trjitt-simd8-image» where
 lean_exe «trjitt-analyze» where
   root := `Trjitt.Analysis.Cli
 
+/-- ARM64 check of v1/v2 stack accesses in the LNSym model. -/
+lean_exe «trjitt-frame-escape» where
+  srcDir := "tests"
+  root := `FrameEscape
+
 target trjitt_ffi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_ffi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"

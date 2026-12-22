@@ -101,7 +101,7 @@ Input layout at `r1` (`0x4_0000_0000`, 40 bytes):
 - `[r1 + 32]`: `receipt_status` (`u64`: written `1` on commit, `0` on abort)
 
 Returns `r0 = 0` on committed transfer, `r0 = 1` on insolvency, rent-floor breach, or `u64` overflow.
-Uses sBPF v1 (`manualStackFrameBump = true`) so frame hoisting, windowed RCE, and fusion all fire. -/
+Uses sBPF v1 (`manualStackFrameBump = true`), so `r10` accesses stay checked while windowed RCE and fusion fire. -/
 
 def vaultSolventTransferProg : VerifiedProgram where
   version  := .v1
@@ -113,8 +113,8 @@ def vaultSolventTransferProg : VerifiedProgram where
     some (.ldx .b8 3 1 8),              -- PC 2:  r3 := [r1 + 8]  (dst_balance -> `fastWinLoad`)
     some (.ldx .b8 4 1 16),             -- PC 3:  r4 := [r1 + 16] (amount -> `fastWinLoad`)
     some (.ldx .b8 8 1 24),             -- PC 4:  r8 := [r1 + 24] (min_reserve -> `fastWinLoad`)
-    some (.stx .b8 10 2 (-8)),          -- PC 5:  [r10 - 8]  := src_balance (`fastFrameStoreReg`)
-    some (.stx .b8 10 3 (-16)),         -- PC 6:  [r10 - 16] := dst_balance (`fastFrameStoreReg`)
+    some (.stx .b8 10 2 (-8)),          -- PC 5:  [r10 - 8]  := src_balance (checked)
+    some (.stx .b8 10 3 (-16)),         -- PC 6:  [r10 - 16] := dst_balance (checked)
     some (.endian .le64 4),             -- PC 7:  le64 r4 (identity -> `nop 1`)
     some (.alu64Reg .mov 6 2),          -- PC 8:  r6 := src_balance (dead temp -> `fusedCmpBranch`)
     some (.jcc64Reg .lt 6 4 12),        -- PC 9:  if r6 < amount goto PC 22 (abort)

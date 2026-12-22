@@ -105,6 +105,7 @@ extern lean_object *initialize_trjitt_Trjitt_CAbiExports(uint8_t builtin);
 
 extern uint64_t trjitt_cabi_abi_version(uint32_t unused);
 extern lean_obj_res trjitt_cabi_parse_elf(lean_obj_arg elf);
+extern uint32_t trjitt_frame_use(uint32_t sbpf_ver, lean_obj_arg text, uint8_t any_call);
 extern uint64_t trjitt_cabi_verify_sbpf(lean_obj_arg code, uint32_t sbpf_ver);
 extern lean_obj_res trjitt_cabi_compile_code_preset_workers(
     uint32_t workers, uint8_t quick,
@@ -954,6 +955,8 @@ typedef struct CabiCodeObj {
     uint64_t     rodata_len;
     lean_object *ro_owner;   /* keeps borrowed Lean rodata ByteArray alive across Lazy retirement */
     uint8_t     *cache_key;  /* the bytes this object was compiled from, when it is in a cache */
+    uint64_t     frame_size; /* see `cabi_stack_covers`; 0 when the stack is never reached unchecked */
+    uint64_t     frame_span; /* distance from the entry frame to the deepest one */
     uint32_t     refcnt;     /* manipulated exclusively via __atomic_* */
     uint8_t      abandoned;  /* set to 1 on handle free / cache eviction to skip queued bg work */
 } CabiCodeObj;
@@ -969,6 +972,36 @@ static uint64_t g_stat_bg_compile_errors   = 0ULL;
 static uint64_t g_stat_reclaimed_lazy_gens = 0ULL;
 static uint64_t g_stat_reclaimed_quick_gens = 0ULL;
 static uint64_t g_stat_reclaimed_rx_bytes  = 0ULL;
+
+static uint32_t cabi_frame_use(uint32_t ver, lean_object *text, int any_call) {
+    lean_inc_ref(text);
+    return trjitt_frame_use(ver, text, any_call ? 1U : 0U);
+}
+
+/* Record how much stack `obj` reaches through r10 without a bounds check. v0 and v3 fix r10 per
+ * call depth, and their native code relies on that. `use` comes from `Trjitt.FrameUse.frameUse`,
+ * which is 0 for v1 and v2. Called while the object is private to its compiling thread. */
+static void cabi_set_frame_need(CabiCodeObj *obj, uint32_t use, const TrjittHostConfig *cfg) {
+    if ((use & 1U) == 0U) return;
+    uint64_t size  = (cfg != NULL && cfg->stack_frame_size != 0U) ? cfg->stack_frame_size : 4096ULL;
+    uint64_t depth = (cfg != NULL) ? cfg->max_call_depth : 64ULL;
+    uint64_t step  = (cfg != NULL && cfg->enable_stack_frame_gaps != 0U) ? 2ULL * size : size;
+    obj->frame_size = size;
+    obj->frame_span = ((use & 2U) != 0U && depth > 1ULL) ? (depth - 1ULL) * step : 0ULL;
+}
+
+/* `Trjitt.Ir.StackCovers`: the stack holds every frame from the one below the entry r10 to the
+ * deepest one the call depth limit allows. Frame stores go through `stack_ptr` whatever
+ * `stack_wlen` says (hosts use a short store view to learn how much stack a program dirties), so
+ * a store view elsewhere cannot be honored. */
+static inline int cabi_stack_covers(const CabiCodeObj *obj, const TrjittNativeCtx *ctx) {
+    if (obj->frame_size == 0ULL) return 1;
+    uint64_t top = ctx->regs[10] - LEAN_SVM_MM_STACK_START;
+    uint64_t len = ctx->stack_len;
+    return ctx->regs[10] >= LEAN_SVM_MM_STACK_START &&
+           (ctx->stack_wptr == ctx->stack_ptr || ctx->stack_wlen == 0ULL) &&
+           top >= obj->frame_size && obj->frame_span <= len && top <= len - obj->frame_span;
+}
 
 static inline void cabi_code_obj_retain(CabiCodeObj *obj) {
     __atomic_fetch_add(&obj->refcnt, 1U, __ATOMIC_RELAXED);
@@ -1386,6 +1419,10 @@ static int64_t cabi_materialize_gen(
     }
     size_t ro_len = 0;
     uint8_t *ro_copy = NULL;
+    if (elf && __atomic_load_n(&owner->active_gen, __ATOMIC_ACQUIRE) == NULL &&
+        lean_array_size(status_obj) > 4U) {
+        cabi_set_frame_need(owner, (uint32_t)lean_unbox_uint64(lean_array_get_core(status_obj, 4)), NULL);
+    }
     if (elf && meta) {
         meta->version = (uint32_t)lean_unbox_uint64(lean_array_get_core(status_obj, 1));
         meta->entry_pc = lean_unbox_uint64(lean_array_get_core(status_obj, 2));
@@ -1421,6 +1458,10 @@ static int64_t cabi_compile_to_gen(
 ) {
     uint32_t w = (workers < 1U) ? 1U : workers;
     lean_object *res;
+    if (!in.elf && __atomic_load_n(&owner->active_gen, __ATOMIC_ACQUIRE) == NULL) {
+        cabi_set_frame_need(owner, cabi_frame_use(in.sbpf_ver, in.bytes, in.functions != NULL),
+                            (in.configured || in.syscalls) ? &in.cfg : NULL);
+    }
     if (in.elf) {
         res = trjitt_cabi_compile_elf_preset_workers(w, quick, in.bytes, in.arch);
     } else if (in.syscalls) {
@@ -1736,7 +1777,8 @@ static int64_t cabi_exec_fn(
         !trjitt_wx_ptr_below_la48(nctx.rodata_ptr, (size_t)nctx.rodata_len) ||
         !trjitt_wx_ptr_below_la48(nctx.stack_ptr,  (size_t)nctx.stack_len) ||
         !trjitt_wx_ptr_below_la48(nctx.heap_ptr,   (size_t)nctx.heap_len) ||
-        !trjitt_wx_ptr_below_la48(nctx.input_ptr,  (size_t)nctx.input_len)) {
+        !trjitt_wx_ptr_below_la48(nctx.input_ptr,  (size_t)nctx.input_len) ||
+        !cabi_stack_covers(obj, &nctx)) {
         ctx->exit_code = LEAN_SVM_EXIT_MEM_VIOLATION;
         return -10;
     }
@@ -1879,6 +1921,8 @@ static int64_t lazy_prepare(
     obj->ro_owner   = ro;
     obj->rodata_buf = lean_sarray_cptr(ro);
     obj->rodata_len = lean_sarray_size(ro);
+    cabi_set_frame_need(obj, (uint32_t)lean_unbox_uint64(lean_array_get_core(m, 5)),
+                        (!in.elf && (in.configured || in.syscalls)) ? &in.cfg : NULL);
     __atomic_store_n(&obj->refcnt, 1U, __ATOMIC_RELAXED);
 
     gen->kind     = compact ? CABI_GEN_COMPACT : CABI_GEN_LAZY;
@@ -3170,8 +3214,10 @@ TRJITT_CABI_API int64_t trjitt_host_specialize_for_slot(
     for (int i = 0; i < 11; i++) {
         for (int b = 0; b < 8; b++) regs_le[8 * i + b] = (uint8_t)(t->regs[i] >> (8 * b));
     }
+    lean_object *text = trjitt_mk_lean_byte_array(code, (size_t)code_len);
+    uint32_t frame_use = cabi_frame_use(sbpf_ver, text, 0);
     lean_object *res = trjitt_cabi_specialize_for_slot(
-        trjitt_mk_lean_byte_array(code, (size_t)code_len), entry_pc, sbpf_ver, arch,
+        text, entry_pc, sbpf_ver, arch,
         text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
         trjitt_mk_lean_byte_array(regs_le, sizeof(regs_le)),
         trjitt_mk_lean_byte_array(t->rodata_ptr, (size_t)t->rodata_len),
@@ -3202,6 +3248,7 @@ TRJITT_CABI_API int64_t trjitt_host_specialize_for_slot(
     CabiGen *gen = NULL;
     uint8_t *ro_buf = NULL;
     uint64_t ro_len = 0ULL;
+    cabi_set_frame_need(obj, frame_use, cfg);
     int64_t rc = cabi_materialize_gen(pair, /*elf=*/0, /*quick=*/0U, /*is_final=*/1U, obj, &gen,
                                       &ro_buf, &ro_len, NULL);
     if (rc != 0) {
@@ -3263,8 +3310,10 @@ TRJITT_CABI_API int64_t trjitt_host_specialize_resume(
     for (int i = 0; i < 11; i++) {
         for (int b = 0; b < 8; b++) regs_le[8 * i + b] = (uint8_t)(t->regs[i] >> (8 * b));
     }
+    lean_object *text = trjitt_mk_lean_byte_array(code, (size_t)code_len);
+    uint32_t frame_use = cabi_frame_use(sbpf_ver, text, 0);
     lean_object *res = trjitt_cabi_specialize_resume(
-        trjitt_mk_lean_byte_array(code, (size_t)code_len), entry_pc, sbpf_ver, arch,
+        text, entry_pc, sbpf_ver, arch,
         text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
         trjitt_mk_lean_byte_array(regs_le, sizeof(regs_le)),
         trjitt_mk_lean_byte_array(t->rodata_ptr, (size_t)t->rodata_len),
@@ -3315,6 +3364,7 @@ TRJITT_CABI_API int64_t trjitt_host_specialize_resume(
     CabiGen *gen = NULL;
     uint8_t *ro_buf = NULL;
     uint64_t ro_len = 0ULL;
+    cabi_set_frame_need(obj, frame_use, cfg);
     int64_t rc = cabi_materialize_gen(pair, /*elf=*/0, /*quick=*/0U, /*is_final=*/1U, obj, &gen,
                                       &ro_buf, &ro_len, NULL);
     if (rc != 0) {
@@ -3495,7 +3545,8 @@ TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNa
         !trjitt_wx_ptr_below_la48(ctx->rodata_ptr, (size_t)ctx->rodata_len) ||
         !trjitt_wx_ptr_below_la48(ctx->stack_ptr,  (size_t)ctx->stack_len) ||
         !trjitt_wx_ptr_below_la48(ctx->heap_ptr,   (size_t)ctx->heap_len) ||
-        !trjitt_wx_ptr_below_la48(ctx->input_ptr,  (size_t)ctx->input_len)) {
+        !trjitt_wx_ptr_below_la48(ctx->input_ptr,  (size_t)ctx->input_len) ||
+        !cabi_stack_covers(prog->obj, ctx)) {
         return -10;
     }
     if (ctx->ext_regions_count > 0ULL) {

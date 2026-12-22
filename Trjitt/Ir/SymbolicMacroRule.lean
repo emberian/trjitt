@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
+import Trjitt.Ir.FrameOps
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.PackedCodec
 import Trjitt.Ir.PackedSem
@@ -719,6 +720,7 @@ structure CertifiedSpanRule (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UIn
   pc_end_le          : pc + span ≤ p1.numSlots
   op2_wf             : op2.WellFormed
   op2_nonEmpty       : (op2 == .empty) = false
+  op2_notFrame       : op2.isFrameOp = false := by rfl
   p1_nonEmpty        : (p1.getSlot pc == .empty) = false
   clr_noCallReg      : clrInteriorLeaders = true → fl.hasCallReg = false
   local_sim :
@@ -1787,7 +1789,8 @@ def mkCertPureMacro1 {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
         SymExec p1 (oocPcFn rf)
           (fun w => w = dst ∨ (getSlotLive live p1.numSlots (pc + span) &&& regBit w) = 0)
           (pc + span) 0 (costFn rf) pc rf rfFin ∧
-        rfFin dst = valFn rf) :
+        rfFin dst = valFn rf)
+    (hOpFr : op2.isFrameOp = false := by rfl) :
     CertifiedSpanRule p1 fl exitMask live pc where
   op2 := op2
   span := span
@@ -1796,6 +1799,7 @@ def mkCertPureMacro1 {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
   pc_end_le := hEndLe
   op2_wf := hOpWf
   op2_nonEmpty := hOpNE
+  op2_notFrame := hOpFr
   p1_nonEmpty := hP1NE
   clr_noCallReg := hClrGuard
   local_sim := fun {p2 sys s2 s1} hhdr hlive hR hcu hpc hcold hget2 htails => by
@@ -1905,7 +1909,8 @@ def mkCertPureChain {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
         SymExec p1 (fun k => pc + k)
           (fun w => w = dst ∨ (getSlotLive live p1.numSlots (pc + span) &&& regBit w) = 0)
           (pc + span) 0 span pc rf rfFin ∧
-        rfFin dst = valFn rf) :
+        rfFin dst = valFn rf)
+    (hOpFr : op2.isFrameOp = false := by rfl) :
     CertifiedSpanRule p1 fl exitMask live pc :=
   mkCertPureMacro1 op2 span false dst (fun _ => span) (fun _ k => pc + k) valFn
     hSpanPos hEndLe hOpWf hOpNE hP1NE (fun h => by cases h) hDstLt (fun _ => hSpanPos)
@@ -1913,7 +1918,7 @@ def mkCertPureChain {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     (fun {p2 sys s2} hV hPc _ => by
       have hs := hStep2 (p2 := p2) (sys := sys) (s2 := s2) hV hPc
       simpa [stepMacroFixed, hPc] using hs)
-    hSym
+    hSym hOpFr
 
 private theorem symExec_widen_writeOk {p1 : PackedIrProg} {oocPc : Nat → Nat}
     {w1 w2 : Reg → Prop} {endPc : Nat} (himp : ∀ r, w1 r → w2 r) :
@@ -1947,7 +1952,8 @@ def mkCertPureDiamond {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     (hSym : ∀ rf : Reg → UInt64,
       ∃ rfFin,
         SymExec p1 (oocPcFn rf) (fun w => w = dst) (pc + span) 0 (costFn rf) pc rf rfFin ∧
-        rfFin dst = valFn rf) :
+        rfFin dst = valFn rf)
+    (hOpFr : op2.isFrameOp = false := by rfl) :
     CertifiedSpanRule p1 fl exitMask live pc :=
   mkCertPureMacro1 op2 span (!fl.hasCallReg) dst costFn oocPcFn valFn
     hSpanPos hEndLe hOpWf hOpNE hP1NE (fun h => by simpa using h) hDstLt hCostPos
@@ -1955,7 +1961,7 @@ def mkCertPureDiamond {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
      winExpect_le_trans (winExpect_afterWrite_le _ dst) hWin.2⟩ hStep2
     (fun rf => by
       obtain ⟨rfFin, hs, hv⟩ := hSym rf
-      exact ⟨rfFin, symExec_widen_writeOk (fun _ h => Or.inl h) hs, hv⟩)
+      exact ⟨rfFin, symExec_widen_writeOk (fun _ h => Or.inl h) hs, hv⟩) hOpFr
 
 /-- **Master Combinator 2 (`mkCertPure2Out`):**
     Universal 2-output diamond macro combinator (`u128Add`, `u128Sub`, writing `d1 ≠ d2`)! -/
@@ -1981,7 +1987,8 @@ def mkCertPure2Out {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     (hSym : ∀ rf : Reg → UInt64,
       ∃ rfFin,
         SymExec p1 (oocPcFn rf) (fun w => w = d1 ∨ w = d2) (pc + span) 0 (costFn rf) pc rf rfFin ∧
-        rfFin d1 = val1Fn rf ∧ rfFin d2 = val2Fn rf) :
+        rfFin d1 = val1Fn rf ∧ rfFin d2 = val2Fn rf)
+    (hOpFr : op2.isFrameOp = false := by rfl) :
     CertifiedSpanRule p1 fl exitMask live pc where
   op2 := op2
   span := span
@@ -1990,6 +1997,7 @@ def mkCertPure2Out {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
   pc_end_le := hEndLe
   op2_wf := hOpWf
   op2_nonEmpty := hOpNE
+  op2_notFrame := hOpFr
   p1_nonEmpty := hP1NE
   clr_noCallReg := fun h => by simpa using h
   local_sim := fun {p2 sys s2 s1} hhdr hlive hR hcu hpc hcold hget2 htails => by

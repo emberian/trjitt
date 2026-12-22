@@ -184,6 +184,14 @@ import Trjitt.Backend.X64ColdEmit
 import Trjitt.Backend.X64ColdDeoptSim
 import Trjitt.Backend.X64ColdPool
 import Trjitt.Backend.X64ColdBroke
+import Trjitt.Backend.X64ColdDeoptIds
+import Trjitt.Backend.X64ColdDeoptLabel
+import Trjitt.Backend.X64ColdDeoptAt
+import Trjitt.Backend.X64ColdRepair
+import Trjitt.Backend.X64ColdSliceWords
+import Trjitt.Backend.X64ColdSliceLayout
+import Trjitt.Backend.X64ColdSliceReplay
+import Trjitt.Backend.X64ColdSliceGuest
 import Trjitt.Backend.X64EntryExit
 import Trjitt.Backend.X64ExitPaths
 import Trjitt.Backend.X64FusedTest

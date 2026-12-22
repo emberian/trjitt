@@ -237,7 +237,8 @@ def registerHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : Syscall
       have hexit := refuseState_exitCode henv
       refine ⟨refuseState env s, g, ⟨refuseState_sysv henv he0.abi, ?_, ?_⟩, fun h => absurd h hserve⟩
       · intro L m vaddr width cu he
-        refine ⟨⟨(refuseState_field64 henv 0x58 (by decide)).trans he.cu, L, rfl,
+        refine ⟨⟨(refuseState_field64 henv 0x58 (by decide)).trans he.cu,
+          fun i hi => refuseState_field64 henv (8 * i) (by omega), L, rfl,
           refuseState_mapped henv he.mapped,
           fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl, fun h0 => ?_⟩, rfl⟩
         rw [hexit] at h0

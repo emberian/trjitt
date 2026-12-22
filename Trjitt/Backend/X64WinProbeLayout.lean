@@ -22,7 +22,7 @@ open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64
 open Trjitt.Backend.X64OpSimTrap Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64HostOracle
 open Trjitt.Backend.X64CallKit (Item itemsLen ItemsAt)
-open Trjitt.Backend.X64StoreFault (Pair ProbeCode MissCode ChunkCode JccP CodeK Act FastW fastW_other)
+open Trjitt.Backend.X64StoreFault (Pair LookCode ProbeCode MissCode ChunkCode JccP CodeK Act FastW fastW_other)
 open Trjitt.Backend.X64DriverWalk (grew_emitX64SubSpanChunks)
 
 instance em_emitAdd64rm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (d s : X64Reg) (o : Int32) :
@@ -41,7 +41,9 @@ def tagPart : CodeBuf :=
 def rowPart : CodeBuf :=
   emitMov64rm (emitAdd64rm (emitShift32imm b .shl o 4) o rsp (frameOffEntryRsp + 16)) rax o (d + 8)
 
-def hitPart : CodeBuf := emitRet (emitTest64rr (emitPop64 (emitAdd64rm b w o d) o) w w)
+def foundPart : CodeBuf := emitPop64 (emitAdd64rm b w o d) o
+
+def hitPart : CodeBuf := emitRet (emitTest64rr b w w)
 
 def missPart : CodeBuf :=
   emitRet (emitTest64rr (emitMov64rr (emitPop64 (emitCallFixup (emitMov32ri (emitMov64rr b rax w) rcx
@@ -55,19 +57,24 @@ theorem rowPart_emits : Emits b (rowPart b o d) [.ins (Trjitt.Emit.X64Encoder.sh
 
 theorem cmpPart_emits : Emits b (emitAlu32rr b .cmp w rax) [.ins (alu32rr .cmp w rax)] := Emits.via rfl
 
-theorem hitPart_emits : Emits b (hitPart b w o d) [.ins (add64rm w o d), .ins (Trjitt.Emit.X64Encoder.pop64 o),
-    .ins (Trjitt.Emit.X64Encoder.test64rr w w), .ins Trjitt.Emit.X64Encoder.ret] := by unfold hitPart; exact Emits.via rfl
+theorem foundPart_emits : Emits b (foundPart b w o d) [.ins (add64rm w o d),
+    .ins (Trjitt.Emit.X64Encoder.pop64 o)] := by unfold foundPart; exact Emits.via rfl
+
+theorem hitPart_emits : Emits b (hitPart b w) [.ins (Trjitt.Emit.X64Encoder.test64rr w w),
+    .ins Trjitt.Emit.X64Encoder.ret] := by unfold hitPart; exact Emits.via rfl
 
 theorem missPart_emits : Emits b (missPart b w o span res) [.ins (Trjitt.Emit.X64Encoder.mov64rr rax w), .ins (Trjitt.Emit.X64Encoder.mov32ri rcx span),
     .rel [0xE8#8] res, .ins (Trjitt.Emit.X64Encoder.pop64 o), .ins (Trjitt.Emit.X64Encoder.mov64rr w rax), .ins (Trjitt.Emit.X64Encoder.test64rr rax rax), .ins Trjitt.Emit.X64Encoder.ret] := by
   unfold missPart; exact Emits.via rfl
 
-/-- The stub up to the end of the table path. -/
-def probeHead : CodeBuf :=
-  hitPart (emitJccRelaxFixup (emitAlu32rr (emitX64SubSpanChunks (rowPart (emitJccRelaxFixup
+/-- The table lookup, up to the restored sibling. -/
+def lookStub : CodeBuf :=
+  foundPart (emitJccRelaxFixup (emitAlu32rr (emitX64SubSpanChunks (rowPart (emitJccRelaxFixup
     (tagPart b w o) .a miss) o d) (x64SpanSubChunks span) miss) .cmp w rax) .a miss) w o d
 
-/-- The whole stub: `miss` is bound at the end of `probeHead`. -/
+/-- The stub up to the end of the table path. -/
+def probeHead : CodeBuf := hitPart (lookStub b w o d span miss) w
+
 def probeStub : CodeBuf := missPart (probeHead b w o d span miss) w o span res
 
 end Pieces
@@ -198,21 +205,20 @@ theorem missCode_final {w o : X64Reg} {span res : UInt32} (hw : CodeBufFixupsWf 
   exact ⟨i8.1, i8.2.1, ⟨_, i8.2.2.1, fun e => rel32_target_exact e _ _ hcallEnd hTlt⟩,
     i8.2.2.2.1, i8.2.2.2.2.1, i8.2.2.2.2.2.1, i8.2.2.2.2.2.2.1⟩
 
-/-- **The stub in the relaxed image.** -/
-theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
+/-- **The table lookup in the relaxed image.** -/
+theorem lookCode_final {w o : X64Reg} {d : Int32} {span miss : UInt32}
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
-    (ext : X64Ext (probeStub b w o d span miss res) cb)
+    (ext : X64Ext (lookStub b w o d span miss) cb)
     (hid : miss.toNat < offs.size)
-    (hmiss : offs[miss.toNat]!.toNat = (probeHead b w o d span miss).bytes.size)
-    (hres : res.toNat < offs.size) (hresB : offs[res.toNat]!.toNat ≤ cb.bytes.size) :
-    ∃ B D F, ProbeCode (At (finalizeX64CodeBuf cb offs ptid).1) w o d span
-      (x64RemapOff cb offs offs[res.toNat]!.toNat) (x64RemapOff cb offs b.bytes.size) B D F
-      (x64RemapOff cb offs offs[miss.toNat]!.toNat) := by
+    (hv : ValidX64TargetOff cb offs[miss.toNat]!.toNat) :
+    ∃ B D F, LookCode (At (finalizeX64CodeBuf cb offs ptid).1) w o d span
+      (x64RemapOff cb offs b.bytes.size) B D F (x64RemapOff cb offs offs[miss.toNat]!.toNat) ∧
+      x64RemapOff cb offs (lookStub b w o d span miss).bytes.size = F + (add64rm w o d).length +
+        (Trjitt.Emit.X64Encoder.pop64 o).length := by
   have small : ∀ x, x64RemapOff cb offs x ≤ x := fun x => x64RemapOff_le_self _ _ _
   have hsz := ext.bytes.1
-  unfold probeStub at ext hsz
-  generalize hHead : probeHead b w o d span miss = b7 at *
-  unfold probeHead at hHead
+  generalize hHead : lookStub b w o d span miss = b7 at *
+  unfold lookStub at hHead
   generalize hb1 : tagPart b w o = b1 at hHead
   generalize hb2 : emitJccRelaxFixup b1 .a miss = b2 at hHead
   generalize hb3 : rowPart b2 o d = b3 at hHead
@@ -225,7 +231,7 @@ theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
   rw [hb3] at e3
   have e5 := cmpPart_emits b4 w
   rw [hb5] at e5
-  have e7 := hitPart_emits b6 w o d
+  have e7 := foundPart_emits b6 w o d
   rw [hHead] at e7
   have g1 : X64DriverWalk.Grew b b1 := by rw [← hb1]; unfold tagPart; infer_instance
   have g2 : X64DriverWalk.Grew b1 b2 := by rw [← hb2]; infer_instance
@@ -233,26 +239,23 @@ theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
   have g4 : X64DriverWalk.Grew b3 b4 := by rw [← hb4]; infer_instance
   have g5 : X64DriverWalk.Grew b4 b5 := by rw [← hb5]; infer_instance
   have g6 : X64DriverWalk.Grew b5 b6 := by rw [← hb6]; infer_instance
-  have g7 : X64DriverWalk.Grew b6 b7 := by rw [← hHead]; unfold hitPart; infer_instance
-  have g8 : X64DriverWalk.Grew b7 (missPart b7 w o span res) := by unfold missPart; infer_instance
+  have g7 : X64DriverWalk.Grew b6 b7 := by rw [← hHead]; unfold foundPart; infer_instance
   have l1 := g1.le; have l2 := g2.le; have l3 := g3.le; have l4 := g4.le
-  have l5 := g5.le; have l6 := g6.le; have l7 := g7.le; have l8 := g8.le
+  have l5 := g5.le; have l6 := g6.le; have l7 := g7.le
   have w1 := (g1.ext (by omega) hw).2
   obtain ⟨x2, w2⟩ := g2.ext (by omega) w1
   obtain ⟨x3, w3⟩ := g3.ext (by omega) w2
   obtain ⟨x4, w4⟩ := g4.ext (by omega) w3
   obtain ⟨x5, w5⟩ := g5.ext (by omega) w4
   obtain ⟨x6, w6⟩ := g6.ext (by omega) w5
-  obtain ⟨x7, w7⟩ := g7.ext (by omega) w6
-  obtain ⟨x8, -⟩ := g8.ext (by omega) w7
-  have y7 := x8.trans ext
+  obtain ⟨x7, -⟩ := g7.ext (by omega) w6
+  have y7 := ext
   have y6 := x7.trans y7
   have y5 := x6.trans y6
   have y4 := x5.trans y5
   have y3 := x4.trans y4
   have y2 := x3.trans y3
   have y1 := x2.trans y2
-  have hv : ValidX64TargetOff cb offs[miss.toNat]!.toNat := by rw [hmiss]; exact valid_of_cursor w7 y7
   have none1 : ∀ (l : List (List Byte)) opc t, Item.rel opc t ∈ l.map Item.ins → t.toNat < offs.size ∧
       offs[t.toNat]!.toNat ≤ cb.bytes.size := by
     intro l opc t h
@@ -261,9 +264,7 @@ theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
   obtain ⟨i1, o1⟩ := seg (offs := offs) (ptid := ptid) e1 hw wf y1 (none1 [_, _, _, _])
   obtain ⟨i3, o3⟩ := seg (offs := offs) (ptid := ptid) e3 w2 wf y3 (none1 [_, _, _])
   obtain ⟨i5, o5⟩ := seg (offs := offs) (ptid := ptid) e5 w4 wf y5 (none1 [_])
-  obtain ⟨i7, o7⟩ := seg (offs := offs) (ptid := ptid) e7 w6 wf y7 (none1 [_, _, _, _])
-  have hmc := missCode_final (offs := offs) (ptid := ptid) w7 wf hsize ext hres hresB
-  rw [← hmiss] at hmc
+  obtain ⟨i7, o7⟩ := seg (offs := offs) (ptid := ptid) e7 w6 wf y7 (none1 [_, _])
   have hc := chunks_final (ptid := ptid) wf hsize hid hv.1 (x64SpanSubChunks span) b3 w3
     (by rw [hb4]; exact y4)
   have j2 := jccSite (offs := offs) (ptid := ptid) .a w1 wf (by rw [hb2]; exact y2) hid hv
@@ -286,13 +287,47 @@ theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
   have z6 := y6.bytes.1
   have zm := hv.1
   refine ⟨_, _, _, ⟨i1.1, i1.2.1, i1.2.2.1, i1.2.2.2.1, jccP_of_relaxed j2 (by omega) (by omega), i3.1,
-    i3.2.1, i3.2.2.1, hc, i5.1, jccP_of_relaxed j6 (by omega) (by omega), i7.1, i7.2.1, i7.2.2.1,
-    i7.2.2.2.1, hmc⟩⟩
+    i3.2.1, i3.2.2.1, hc, i5.1, jccP_of_relaxed j6 (by omega) (by omega), i7.1, i7.2.1⟩, ?_⟩
+  rw [o7]
+  simp only [itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, Nat.add_zero,
+    Nat.add_assoc]
+
+/-- **The stub in the relaxed image.** -/
+theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
+    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
+    (ext : X64Ext (probeStub b w o d span miss res) cb)
+    (hid : miss.toNat < offs.size)
+    (hmiss : offs[miss.toNat]!.toNat = (probeHead b w o d span miss).bytes.size)
+    (hres : res.toNat < offs.size) (hresB : offs[res.toNat]!.toNat ≤ cb.bytes.size) :
+    ∃ B D F, ProbeCode (At (finalizeX64CodeBuf cb offs ptid).1) w o d span
+      (x64RemapOff cb offs offs[res.toNat]!.toNat) (x64RemapOff cb offs b.bytes.size) B D F
+      (x64RemapOff cb offs offs[miss.toNat]!.toNat) := by
+  have hsz := ext.bytes.1
+  have h32 := wf.sizeLt
+  have g1 : X64DriverWalk.Grew b (lookStub b w o d span miss) := by
+    unfold lookStub foundPart rowPart tagPart; infer_instance
+  have g2 : X64DriverWalk.Grew (lookStub b w o d span miss) (probeHead b w o d span miss) := by
+    unfold probeHead hitPart; infer_instance
+  have g3 : X64DriverWalk.Grew (probeHead b w o d span miss) (probeStub b w o d span miss res) := by
+    unfold probeStub missPart; infer_instance
+  have l1 := g1.le; have l2 := g2.le; have l3 := g3.le
+  have w1 := (g1.ext (by omega) hw).2
+  obtain ⟨x2, w2⟩ := g2.ext (by omega) w1
+  have y2 := (g3.ext (by omega) w2).1.trans ext
+  have hv : ValidX64TargetOff cb offs[miss.toNat]!.toNat := by rw [hmiss]; exact valid_of_cursor w2 y2
+  obtain ⟨B, D, F, L, hF⟩ := lookCode_final (offs := offs) (ptid := ptid) hw wf hsize (x2.trans y2) hid hv
+  obtain ⟨i, -⟩ := seg (offs := offs) (ptid := ptid) (hitPart_emits (lookStub b w o d span miss) w) w1 wf y2
+    (fun opc t h => by simp at h)
+  have hmc := missCode_final (offs := offs) (ptid := ptid) w2 wf hsize ext hres hresB
+  rw [← hmiss] at hmc
+  rw [hF] at i
+  exact ⟨B, D, F, L, i.1, i.2.1, hmc⟩
 
 end Final
 
 #trjitt_verify_axioms emitProbe_cb
 #trjitt_verify_axioms missCode_final
+#trjitt_verify_axioms lookCode_final
 #trjitt_verify_axioms probeCode_final
 
 end Trjitt.Backend.X64WinProbeLayout

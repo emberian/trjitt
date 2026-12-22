@@ -52,10 +52,10 @@ structure MissCode (P : Nat → List Byte → Prop) (w o : X64Reg) (span : UInt3
   mret  : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 +
             (Trjitt.Emit.X64Encoder.pop64 o).length + 3 + 3) Trjitt.Emit.X64Encoder.ret
 
-/-- Every instruction of the stub: entry at `A`, table lookup at `B`, span test from `C` to `D`, hit at
-    `F`, and the call of the resolver at `T` from the miss path `M`. -/
-structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (span : UInt32)
-    (T A B D F M : Nat) : Prop where
+/-- The table lookup of a stub: entry at `A`, table row at `B`, span test from the row to `D`, hit at
+    `F` up to the restored sibling, and every miss at `M`. -/
+structure LookCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (span : UInt32)
+    (A B D F M : Nat) : Prop where
   push  : P A (Trjitt.Emit.X64Encoder.push64 o)
   mov   : P (A + (Trjitt.Emit.X64Encoder.push64 o).length) (Trjitt.Emit.X64Encoder.mov64rr o w)
   shr   : P (A + (Trjitt.Emit.X64Encoder.push64 o).length + 3) (Trjitt.Emit.X64Encoder.shift64imm .shr o 32)
@@ -73,6 +73,12 @@ structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) 
   ja2   : JccP P (D + (alu32rr .cmp w rax).length) .a F M
   adj   : P F (add64rm w o d)
   hpop  : P (F + (add64rm w o d).length) (Trjitt.Emit.X64Encoder.pop64 o)
+
+/-- Every instruction of the window probe: the lookup, the test and return of a hit, and the call of the
+    resolver at `T` from the miss path `M`. -/
+structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (span : UInt32)
+    (T A B D F M : Nat) : Prop where
+  look  : LookCode P w o d span A B D F M
   htest : P (F + (add64rm w o d).length + (Trjitt.Emit.X64Encoder.pop64 o).length)
             (Trjitt.Emit.X64Encoder.test64rr w w)
   hret  : P (F + (add64rm w o d).length + (Trjitt.Emit.X64Encoder.pop64 o).length + 3)

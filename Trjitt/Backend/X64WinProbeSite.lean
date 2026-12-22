@@ -168,10 +168,10 @@ theorem missCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {span : U
   mtest := hi _ _ c.mtest
   mret := hi _ _ c.mret
 
-theorem probeCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int32} {span : UInt32}
-    {T A B D F M : Nat} (hi : ∀ k bs, P k bs → Q k bs)
-    (c : X64StoreFault.ProbeCode P w o d span T A B D F M) :
-    X64StoreFault.ProbeCode Q w o d span T A B D F M where
+theorem lookCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int32} {span : UInt32}
+    {A B D F M : Nat} (hi : ∀ k bs, P k bs → Q k bs)
+    (c : X64StoreFault.LookCode P w o d span A B D F M) :
+    X64StoreFault.LookCode Q w o d span A B D F M where
   push := hi _ _ c.push
   mov := hi _ _ c.mov
   shr := hi _ _ c.shr
@@ -185,6 +185,12 @@ theorem probeCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int
   ja2 := c.ja2.imp hi
   adj := hi _ _ c.adj
   hpop := hi _ _ c.hpop
+
+theorem probeCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int32} {span : UInt32}
+    {T A B D F M : Nat} (hi : ∀ k bs, P k bs → Q k bs)
+    (c : X64StoreFault.ProbeCode P w o d span T A B D F M) :
+    X64StoreFault.ProbeCode Q w o d span T A B D F M where
+  look := lookCode_imp hi c.look
   htest := hi _ _ c.htest
   hret := hi _ _ c.hret
   miss := missCode_imp hi c.miss
@@ -210,9 +216,9 @@ def StubAt (prof : Profile) (ver : Version) (cfg : AgaveConfig) (env : HostEnv) 
     ExecReach prof s (fun s' => ∃ res, ProbeRet env hp w s res s' ∧
       (res ≠ 0 → WinPtr HL m va.toNat span wr res))
 
-/-- **The call of a window stub** from a block, to the instruction after it. -/
-theorem call_stub {m1 : X64Arch.MachineState} {c1 c2 : CodeBuf} {w : X64Reg} {span : Nat} {wr : Bool}
-    {va : UInt64} (hwin : w = rdx ∨ w = rcx)
+/-- **The call of a shared stub** from a block, to the stub's first instruction. `hi` is where the block's
+    `rsp` stands in the native stack. -/
+theorem enter_stub {m1 : X64Arch.MachineState} {c1 c2 : CodeBuf}
     (hI1 : MemInv ver cfg a.profile.feat env HL L top st m1.1) (hrel : X64Boundary m1.1 st n)
     (ec : X64OpSimCall.Emits c1 c2 [.rel [0xE8#8] tid]) (w1 : CodeBufFixupsWf c1)
     (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (y2 : X64Ext c2 cb)
@@ -220,26 +226,26 @@ theorem call_stub {m1 : X64Arch.MachineState} {c1 c2 : CodeBuf} {w : X64Reg} {sp
     (hc2in : x64RemapOff cb offs c2.bytes.size < (finalizeX64CodeBuf cb offs ptid).1.size)
     (hid : tid.toNat < offs.size) (hbsLe : offs[tid.toNat]!.toNat ≤ cb.bytes.size)
     (hin : x64RemapOff cb offs offs[tid.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size)
-    (hS : StubAt a.profile ver cfg env (finalizeX64CodeBuf cb offs ptid).1
-      (x64RemapOff cb offs offs[tid.toNat]!.toNat) w span wr)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
-      (x64RemapOff cb offs c1.bytes.size) m1.1) (hva : m1.1.cpu.gpr.get w = va.toBitVec) :
-    ∃ (k : Nat) (m3 : X64Arch.MachineState) (res' : BitVec 64), StepN a.machine k m1 m3 ∧
-      MemInv ver cfg a.profile.feat env HL L top st m3.1 ∧ X64Boundary m3.1 st n ∧
-      X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
-        (x64RemapOff cb offs c2.bytes.size) m3.1 ∧
-      Keep [rax, w] m1.1.cpu.gpr m3.1.cpu.gpr ∧ m3.1.cpu.vec = m1.1.cpu.vec ∧
-      m3.1.cpu.gpr.get w = res' ∧ m3.1.cpu.rflags.zf = (res' == 0) ∧
-      (res' ≠ 0 → WinPtr HL st.vm.mem va.toNat span wr res') := by
-  have wsp : w ≠ rsp := by rcases hwin with rfl | rfl <;> decide
-  have wb : w ≠ rbp := by rcases hwin with rfl | rfl <;> decide
-  have wc : w ≠ x64Cu := by rcases hwin with rfl | rfl <;> decide
-  have wg : ∀ i : Fin 10, w ≠ hostReg i := by rcases hwin with rfl | rfl <;> decide
+      (x64RemapOff cb offs c1.bytes.size) m1.1) :
+    ∃ (hi : Nat) (m2 : X64Arch.MachineState), StepN a.machine 1 m1 m2 ∧
+      m1.1.cpu.gpr.get rsp = Addr.add env.stack.base hi ∧ helperRoom ≤ hi ∧ hi ≤ top ∧
+      (env.stack.base.toNat + hi) % 16 = 0 ∧
+      ProbeEntry ver cfg a.profile.feat env HL st.vm.mem m2.1 (hi - 8) top ∧
+      CodeBuf.LoadedX64 a.profile.feat m2.1 env.code.base (finalizeX64CodeBuf cb offs ptid).1 ∧
+      m2.1.cpu.rip = Addr.add env.code.base (x64RemapOff cb offs offs[tid.toNat]!.toNat) ∧
+      m2.1.cpu.gpr = m1.1.cpu.gpr.set rsp (Addr.add env.stack.base (hi - 8)) ∧
+      m2.1.cpu.vec = m1.1.cpu.vec ∧ m2.1.cpu.pkru = m1.1.cpu.pkru ∧
+      m2.1.cpu.rflags.df = m1.1.cpu.rflags.df ∧
+      MemFrame (FastW env hi) m1.1.proc.mm.mem m2.1.proc.mm.mem ∧
+      rd64 m2.1.proc.mm.mem (Addr.add env.stack.base (hi - 8)) =
+        Addr.add env.code.base (x64RemapOff cb offs c2.bytes.size) := by
   have hl1 := hat.2
   have hp1 := hI1.inv.proc
-  obtain ⟨hi, hhi, hroom, hle, -⟩ := hI1.rsp
+  obtain ⟨hi, hhi, hroom, hle, hal⟩ := hI1.rsp
   have henv := hI1.env_ok
   have htop := hI1.topIn
+  have hroom' := hroom
   unfold helperRoom at hroom
   -- the call
   obtain ⟨icall, ocall⟩ := seg (offs := offs) (ptid := ptid) ec w1 wf y2 (fun opc t h => by
@@ -298,15 +304,49 @@ theorem call_stub {m1 : X64Arch.MachineState} {c1 c2 : CodeBuf} {w : X64Reg} {sp
       env_ok := envOk_of_frame henv h2.is.pkru hf2
       mapped := mapped_of_frame hI1.mapped henv (by omega) h2.is.pkru hf2
       tables := tables_of_fastFrame henv hle htop hI1.mapped h2.is.pkru hf2 hI1.tables }
-  have hl2 := loaded_of_frame henv (by omega) himg h2.is.pkru hf2 hl1
+  exact ⟨hi, m2, run2, hhi, hroom', hle, hal, hE2, loaded_of_frame henv (by omega) himg h2.is.pkru hf2 hl1,
+    h2.is.rip, h2.is.gpr, h2.is.vec, h2.is.pkru, h2.is.df, hf2, hret⟩
+
+/-- **The call of a window stub** from a block, to the instruction after it. -/
+theorem call_stub {m1 : X64Arch.MachineState} {c1 c2 : CodeBuf} {w : X64Reg} {span : Nat} {wr : Bool}
+    {va : UInt64} (hwin : w = rdx ∨ w = rcx)
+    (hI1 : MemInv ver cfg a.profile.feat env HL L top st m1.1) (hrel : X64Boundary m1.1 st n)
+    (ec : X64OpSimCall.Emits c1 c2 [.rel [0xE8#8] tid]) (w1 : CodeBufFixupsWf c1)
+    (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (y2 : X64Ext c2 cb)
+    (himg : (finalizeX64CodeBuf cb offs ptid).1.size ≤ env.code.len)
+    (hc2in : x64RemapOff cb offs c2.bytes.size < (finalizeX64CodeBuf cb offs ptid).1.size)
+    (hid : tid.toNat < offs.size) (hbsLe : offs[tid.toNat]!.toNat ≤ cb.bytes.size)
+    (hin : x64RemapOff cb offs offs[tid.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size)
+    (hS : StubAt a.profile ver cfg env (finalizeX64CodeBuf cb offs ptid).1
+      (x64RemapOff cb offs offs[tid.toNat]!.toNat) w span wr)
+    (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
+      (x64RemapOff cb offs c1.bytes.size) m1.1) (hva : m1.1.cpu.gpr.get w = va.toBitVec) :
+    ∃ (k : Nat) (m3 : X64Arch.MachineState) (res' : BitVec 64), StepN a.machine k m1 m3 ∧
+      MemInv ver cfg a.profile.feat env HL L top st m3.1 ∧ X64Boundary m3.1 st n ∧
+      X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
+        (x64RemapOff cb offs c2.bytes.size) m3.1 ∧
+      Keep [rax, w] m1.1.cpu.gpr m3.1.cpu.gpr ∧ m3.1.cpu.vec = m1.1.cpu.vec ∧
+      m3.1.cpu.gpr.get w = res' ∧ m3.1.cpu.rflags.zf = (res' == 0) ∧
+      (res' ≠ 0 → WinPtr HL st.vm.mem va.toNat span wr res') := by
+  have wsp : w ≠ rsp := by rcases hwin with rfl | rfl <;> decide
+  have wb : w ≠ rbp := by rcases hwin with rfl | rfl <;> decide
+  have wc : w ≠ x64Cu := by rcases hwin with rfl | rfl <;> decide
+  have wg : ∀ i : Fin 10, w ≠ hostReg i := by rcases hwin with rfl | rfl <;> decide
+  have hl1 := hat.2
+  have hp1 := hI1.inv.proc
+  have henv := hI1.env_ok
+  have htop := hI1.topIn
+  obtain ⟨hi, m2, run2, hhi, hroom, hle, -, hE2, hl2, hrip2, hg2, hv2, hpk2, hdf2, hf2, hret⟩ :=
+    enter_stub hI1 hrel ec w1 wf hsize y2 himg hc2in hid hbsLe hin hat
+  unfold helperRoom at hroom
   -- the stub
   have hw2 : m2.1.cpu.gpr.get w = va.toBitVec := by
-    rw [h2.is.gpr]
+    rw [hg2]
     refine (gprs_get_set_ne _ (Ne.symm wsp) _).trans ?_
     exact hva
   obtain ⟨k3, m3, run3, res', ⟨g3, mem3, cf3, his, hgw, hgsp, hgk, hgf⟩, hwin⟩ :=
-    X64Adequacy.X64Arch.of_execReach a (hS HL st.vm.mem m2.1 (hi - 8) top va hE2 hl2 h2.is.rip hw2) m2.2
-  rw [hret, h2.is.vec, h2.is.pkru, h2.is.df] at his
+    X64Adequacy.X64Arch.of_execReach a (hS HL st.vm.mem m2.1 (hi - 8) top va hE2 hl2 hrip2 hw2) m2.2
+  rw [hret, hv2, hpk2, hdf2] at his
   have hf3 : MemFrame (FastW env hi) m1.1.proc.mm.mem m3.1.proc.mm.mem := by
     rw [his.mem]
     exact hf2.trans (hgf.mono (X64StoreFault.fastW_mono (by omega)))
@@ -317,7 +357,7 @@ theorem call_stub {m1 : X64Arch.MachineState} {c1 c2 : CodeBuf} {w : X64Reg} {sp
       refine hgsp.trans ?_
       rw [hhi, show hi - 8 + 8 = hi by omega]
     · refine (hgk r (by simp [n1, n2, hs])).trans ?_
-      rw [h2.is.gpr]; exact gprs_get_set_ne _ (Ne.symm hs) _
+      rw [hg2]; exact gprs_get_set_ne _ (Ne.symm hs) _
   have hI3 := memInv_of_fastFrame hI1 hhi hle (hr3 _ (by decide) (Ne.symm wsp))
     (hr3 _ (by decide) (Ne.symm wb)) his.ac (his.df.trans hI1.df) his.shstk his.pkru hf3
   have hl3 := loaded_of_frame henv (by omega) himg his.pkru hf3 hl1
@@ -346,7 +386,7 @@ theorem ProbeBound.tidLe {prof : Profile} (hP : ProbeBound prof ver env cb bs of
     offs[tid.toNat]!.toNat ≤ cb.bytes.size := by
   have h2 : X64DriverWalk.Grew bs (probeStub bs (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable)
       g.span miss res) := by
-    unfold probeStub missPart probeHead hitPart rowPart tagPart; infer_instance
+    unfold probeStub missPart probeHead hitPart lookStub foundPart rowPart tagPart; infer_instance
   have h3 := h2.le
   have h4 := hP.ext.bytes.1
   rw [hP.tidAt]
@@ -642,6 +682,7 @@ theorem sim_externalMiss {after : UInt32} (hslot : g.winSlot = 0 ∨ g.winSlot =
 end Site
 
 #trjitt_verify_axioms emitProbeSite_cb
+#trjitt_verify_axioms enter_stub
 #trjitt_verify_axioms call_stub
 #trjitt_verify_axioms sim_probeSite
 #trjitt_verify_axioms sim_externalMiss

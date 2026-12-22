@@ -237,6 +237,9 @@ import Trjitt.Backend.X64WinProbeMiss
 import Trjitt.Backend.X64WinProbe
 import Trjitt.Backend.X64WinProbeLayout
 import Trjitt.Backend.X64WinProbeSite
+import Trjitt.Backend.X64SingletonRun
+import Trjitt.Backend.X64SingletonLayout
+import Trjitt.Backend.X64SingletonSim
 import Trjitt.Backend.X64TablePick
 import Trjitt.Backend.X64LoadHelperCode
 import Trjitt.Backend.X64WinResolver

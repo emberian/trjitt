@@ -261,6 +261,8 @@ structure FaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : Guest
   kind   : env.faultKind s = 2
   fvaddr : env.faultVaddr s = vaddr.toBitVec
   flen   : env.faultLen s = BitVec.ofNat 32 width
+  -- the context holds the low 32 bits only, so without this one state would be a fault of many widths
+  width_lt : width < 2 ^ 32
   exit0  : env.exitCode s = 0
   cu     : env.cu s = cu
   mapped : GuestMapped ver env L m s

@@ -201,7 +201,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
       cu.pc lu.inside.err (fun k hk => fetch_prog lu.inside.program (wcow k hk))
       (aligned_sub s hsp u (-3) (lu.inside.sp.trans (sub_ofInt 3 (by decide)))) (lu.inside.ctx.trans hx) spu
       ((congrArg BitVec.toNat (lu.inside.high _ (by decide) (by decide))).trans hF) (by omega) (by omega) hhi hwf
-      lu.mapped lu.tramp (by rw [cnt]; decide) lu.addr ((cu.frame.gpr _ (by decide)).trans n1)
+      lu.mapped lu.tramp (by rw [cnt]; decide) (by cases w <;> decide) lu.addr ((cu.frame.gpr _ (by decide)).trans n1)
     rw [show j + 83 - 74 = j + 9 by omega] at ok
     have run2 := (stepN_oracle H g (run1.trans rl)).trans rc
     have flatEq : ∀ rid, (getRegion m rid).vaddr = (getRegion m rid).vaddr ∧

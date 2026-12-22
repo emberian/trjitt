@@ -178,6 +178,7 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
     (hF : (r (.GPR 29#5) s).toNat = F) (hlo : env.stack.base.toNat + 112 ≤ S) (hSF : S ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
     (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (htr : TrampOk env s) (hk : (r (.GPR 21#5) s).toNat < 2)
+    (hwd : width < 2 ^ 32)
     (hv : r (.GPR xWin0) s = v.toBitVec) (hn : r (.GPR xWin1) s = BitVec.ofNat 64 width) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ CowResult ver env L m base i s S F v width t ∧
       (GuestExtStoreOk m v width → (∀ cu u, FaultEntry ver env L m v width cu u → H.canServe u) →
@@ -196,7 +197,7 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
   obtain ⟨k2, t2, r2, back, live⟩ := hostFault H base (i + 4) s1 g S v width c1.pc c1.frame.err (w1.keep c1)
     ((w2.keep c1) 0 (by decide)) (CheckSPAlignment_of_r_sp_eq c1.frame.sp hsp) ((f1 _ (by decide)).trans hx)
     (by rw [c1.frame.sp]; exact hS) hlo (by omega) hwf hm1 ⟨by rw [tr1]; exact htr.nonnull, by rw [tr1]; exact htr.outside⟩
-    (by rw [t1, tr1]) ((f1 _ (by decide)).trans hv) ((f1 _ (by decide)).trans hn)
+    (by rw [t1, tr1]) hwd ((f1 _ (by decide)).trans hv) ((f1 _ (by decide)).trans hn)
   have hSlt : S < 2 ^ 64 := by rw [← hS]; exact (r (.GPR 31#5) s).isLt
   obtain ⟨k3, u, r3, rs⟩ := restore back ((f1 _ (by decide)).trans hx) (by omega) hSlt (w3.keep c1)
   have pu : u.program = s.program := rs.prog.trans c1.frame.prog

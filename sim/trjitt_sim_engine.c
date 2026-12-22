@@ -460,11 +460,17 @@ static void sim_measure_program(TrjittSimProgram *p);
 
 /* Compile into the shell `p` (nobody else reads it yet). Returns 0, -1, -2 (JIT) or -3 (SIMD). */
 static int sim_program_build(TrjittSimProgram *p, const uint8_t *elf, uint64_t elf_len) {
+    p->stack_win = SIM_STACK_WIN_START;
+    if (p->jit_mode == TRJITT_SIM_MODE_INTERPRET) {
+        p->simd8_state = 1U;        /* nothing will be compiled later either: no copy of the ELF */
+        if (trjitt_simd_compile_elf(elf, elf_len, NULL, &p->simd_prog) != 0 || !p->simd_prog) return -3;
+        p->sbpf_ver = trjitt_simd_program_version(p->simd_prog);
+        return 0;
+    }
     p->elf = (uint8_t *)malloc((size_t)elf_len);
     if (!p->elf) return -1;
     memcpy(p->elf, elf, (size_t)elf_len);
     p->elf_len   = elf_len;
-    p->stack_win = SIM_STACK_WIN_START;
     if (lean_svm_jit_compile_program_with_mode(p->elf, elf_len, p->jit_mode, &p->jit_prog) != 0 ||
         !p->jit_prog) {
         return -2;
@@ -5444,6 +5450,7 @@ static void sim_frame_info(const TrjittSimWorker *w, SimCallFrame *f, uint32_t i
     fi->ix_data        = f->trailer_buf + 8U;
     fi->ctx            = &f->host.native;
     fi->accts          = accts;
+    fi->no_native      = (f->prog && !f->prog->jit_prog) ? 1U : 0U;
     for (uint32_t i = 0U; i < f->n_accts; i++) {
         const SimIxAcctSlot *s = &f->accts[i];
         TrjittSimFrameAcct *a = &accts[i];
@@ -5573,7 +5580,7 @@ static int sim_exec_frame(TrjittSimWorker *w,
         w->stack_win_miss = 0U;
         w->heap_win_miss  = 0U;
         if (w->hooks.run && f->prog->simd_prog && sim_run_hooked_frame(w, f, ix_len)) break;
-        if (sim_exec_native(f) < 0) {
+        if (!f->prog->jit_prog || sim_exec_native(f) < 0) {
             /* Not a guest outcome: the code did not run, or stopped for want of memory for more
              * code. `exit_code` and the registers mean nothing. */
             w->engine_fail    = 1U;
@@ -5691,6 +5698,7 @@ static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, co
             non_cb_ixs++;
             continue;
         }
+        if (tx->host_rules & TRJITT_SIM_HOST_LIMITS) continue;
         const uint32_t tag = (ci->data_len > 0U) ? ci->data[0] : 0U;
         if (tag < 1U || tag > 4U || ci->data_len < ((tag == 3U) ? 9U : 5U) /* more is ignored */) {
             SIM_REJECT(TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, ix);
@@ -5714,6 +5722,11 @@ static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, co
         cu_limit = default_cu_limit ? default_cu_limit
                  : (non_cb_ixs == 0U) ? 200000U
                  : (non_cb_ixs >= 7U) ? 1400000U : non_cb_ixs * 200000U;
+    }
+    if (tx->host_rules & TRJITT_SIM_HOST_LIMITS) {
+        if (tx->heap_bytes < 32768U || tx->heap_bytes > SIM_HEAP_BYTES || (tx->heap_bytes % 1024U) != 0U) SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, 0U);
+        cu_limit       = tx->cu_limit;
+        pt->heap_bytes = tx->heap_bytes;
     }
     pt->cu_limit = (cu_limit > 1400000U) ? 1400000U : cu_limit;
     return 0;
@@ -5779,7 +5792,7 @@ static int sim_exec_parsed(TrjittSimWorker *w,
 
     /* Fee payer validation & fee debit (account 0) */
     uint64_t total_fee = 0ULL;
-    if (opts->lamports_per_signature != UINT64_MAX) {
+    if (opts->lamports_per_signature != UINT64_MAX && !(tx->host_rules & TRJITT_SIM_HOST_FEE)) {
         uint64_t per_sig = opts->lamports_per_signature ? opts->lamports_per_signature : 5000ULL;
         /* ceil(limit x price / 10^6), with whole lamports per unit split off so that only a price
          * no balance could pay overflows; that saturates. */

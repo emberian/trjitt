@@ -189,6 +189,12 @@ typedef struct TrjittSimCompiledIx {
 } TrjittSimCompiledIx;
 
 /* Transaction descriptor (supports both Legacy and v0 ALT messages) */
+/* What the host has worked out for a transaction, so that its ComputeBudget instructions are not
+ * asked. They still run, as instructions that do nothing. A v1 message has no other way to say it:
+ * it carries its limits and its fee in the header. */
+#define TRJITT_SIM_HOST_LIMITS 1U       /* `cu_limit` and `heap_bytes` are the limits */
+#define TRJITT_SIM_HOST_FEE    2U       /* the fee payer has paid already: nothing is charged or reported */
+
 typedef struct TrjittSimTx {
     /* Static message header */
     uint8_t                     num_required_signatures;
@@ -200,12 +206,15 @@ typedef struct TrjittSimTx {
     /* Compiled top-level instructions */
     const TrjittSimCompiledIx  *instructions;
     uint32_t                    instructions_len;
+    uint32_t                    host_rules;     /* TRJITT_SIM_HOST_*, else 0 */
     /* Optional v0 Address Lookup Table lookups (NULL / 0 for legacy messages) */
     const TrjittSimAltLookup   *address_table_lookups;
     uint32_t                    address_table_lookups_len;
+    uint32_t                    cu_limit;       /* with TRJITT_SIM_HOST_LIMITS */
     /* Optional Ed25519 signatures + signed message bytes for `sig_verify = 1` */
     const uint8_t             (*signatures)[64];
     uint32_t                    signatures_len;
+    uint32_t                    heap_bytes;     /* with TRJITT_SIM_HOST_LIMITS */
     const uint8_t              *message_bytes;
     uint32_t                    message_bytes_len;
 } TrjittSimTx;
@@ -383,6 +392,12 @@ typedef struct TrjittSimGpuOptions {
  * the two may be freed in either order. */
 TrjittSimProgramStore *trjitt_sim_program_store_new(void);
 void                   trjitt_sim_program_store_free(TrjittSimProgramStore *store);
+
+/* A `jit_mode` beside the LEAN_SVM_MODE_* ones: decode the program and compile nothing, which takes a
+ * few milliseconds for the largest ones and neither maps memory executable nor starts a thread. Only
+ * a `run` hook (`TrjittSimExecHooks`) can run such a program; without one a transaction that calls it
+ * ends in TRJITT_SIM_ERR_ENGINE. Recording paths (`trjitt_path_record`) needs no more than this. */
+#define TRJITT_SIM_MODE_INTERPRET 0x100U
 
 /* The program for `elf`, compiled if the store does not have it. `*out` is the caller's reference
  * (`trjitt_sim_program_release`). Returns 0, -1 (arguments or memory), -2 (rejected by the native
@@ -601,6 +616,7 @@ typedef struct TrjittSimFrameInfo {
     /* Written by `run`: bytes from the start of the stack and of the heap it may have stored to. */
     uint32_t                  stack_dirty;
     uint32_t                  heap_dirty;
+    uint8_t                   no_native;        /* TRJITT_SIM_MODE_INTERPRET: if `run` declines, the engine gives up */
 } TrjittSimFrameInfo;
 
 typedef struct TrjittSimExecHooks {

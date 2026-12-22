@@ -420,11 +420,13 @@ typedef struct TrjittPathStats {
     uint64_t windows;
 } TrjittPathStats;
 
-#define TRJITT_PATH_BAIL_ADDRESS 100U   /* it derives an address from what can vary */
 #define TRJITT_PATH_BAIL_KNOWN   101U   /* it recorded a path the store has, and which did not hold */
 #define TRJITT_PATH_BAIL_FULL    102U   /* the store has no room: start another */
 
-/* `sim`: fee and compute-unit settings, as in `TrjittFissionOptions`. */
+/* `sim`: fee and compute-unit settings, as in `TrjittFissionOptions`. A transaction with TRJITT_SIM_HOST_*
+ * rules is of another structure than one without, and than one with other limits. With both rules a
+ * structure does not depend on what its ComputeBudget instructions say, and its fee is not in the
+ * accounts: they are given, and left, as if it had been paid before. */
 TrjittPathStore *trjitt_path_store_new(const TrjittSimOptions *sim, uint32_t keep_rent_exempt, uint32_t max_paths);
 void             trjitt_path_store_free(TrjittPathStore *s);
 

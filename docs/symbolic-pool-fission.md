@@ -178,11 +178,17 @@ An address that is anything else is pinned to its value, as before.
 | One run, accounts in cache | 1.6 us, for 98,102 compute units |
 | Its tape | 3,656 operations, of 89,964 instructions executed |
 
-`tests/path_store_conformance.c` runs captured transactions again and again, each on what the last left, with bytes of accounts, instruction data, balances, the clock and addresses changed at random before some of the runs, and executes every run in full as well. Over four seeds and all five venues: no difference, also in the runs with changes that still succeed. In a validator's block executor 24,183 mainnet transactions on kept paths were executed in full as well, without a difference. Each of the following makes that test or the validator's own fail: a seventh of the guards dropped, windows allowed to overlap, to leave the account or to move apart, the clock taken as constant, compute units not corrected for short branches, programs not compared.
+`tests/path_store_conformance.c` runs captured transactions again and again, each on what the last left, with bytes of accounts, instruction data, balances, the clock and addresses changed at random before some of the runs, and executes every run in full as well. Over four seeds and all five venues: no difference, also in the runs with changes that still succeed. In a validator's block executor 24,183 mainnet transactions on kept paths were executed in full as well, without a difference. Each of the following makes that test or the validator's own fail: a seventh of the guards dropped, windows allowed to overlap, to leave the account or to move apart, the clock taken as constant, compute units not corrected for short branches, programs not compared, seeds not compared, limits not compared.
 
 **A store for several processes.** `trjitt_path_store_new_shared` puts a store of kept paths, and their code, in memory that several processes map at the same addresses: one records, the others run, without a system call. Code that has to be good in all of them may not name what lies elsewhere in each: it calls through a small table that every process fills in for itself, and read-only data of programs is copied into the shared memory first. Nor is there an interpreter to fall back on, so a path whose callees have no native code is not kept, and one that needs the interpreter for some arguments does not hold for them. With `PATHS_SHARED=1` the same test runs on such a store and then looks through all constants in the code for addresses of its own process.
 
-Not recorded: a transaction that derives an address from anything that varies (which rules out most swaps on Pump.fun, PumpSwap and Meteora), that creates, resizes or closes an account, and what a batch cannot record either.
+**Derived addresses.** Most swaps on Pump.fun, PumpSwap and Meteora derive addresses from the mints and wallets they name. A path does not repeat a derivation. It holds for the seeds it was recorded with, whatever else changes, which suits a bot that comes back to the same pools with the same token accounts. On the captured transactions, changed at random as above, that takes PumpSwap from 14 to 378 of 480 runs on a path and Meteora from 3 to 104 of 163.
+
+**Limits and fees.** A version 1 message has its compute unit limit, heap size and fee in the header, where the engine does not look. A host can give the limits with the transaction and take the fee itself (`TRJITT_SIM_HOST_LIMITS`, `TRJITT_SIM_HOST_FEE`). Then two transactions that differ only in what they pay are on the same paths.
+
+**Loading a program.** Recording interprets. With the mode `TRJITT_SIM_MODE_INTERPRET` a program is decoded and not compiled: 0.2 to 6 ms for the programs of the five venues, instead of 2 to 55 ms with the fastest compiler.
+
+Not recorded: a transaction that creates, resizes or closes an account, and what a batch cannot record either.
 
 ## Soundness, in one paragraph
 

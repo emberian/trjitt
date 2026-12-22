@@ -1242,9 +1242,11 @@ static void fx_pda_bytes(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t len, uin
 }
 
 /* The derivation over the slices `(ptr, len)[0 .. cnt)` at `arr`. 1 when a parameter enters it, 0
- * when it is a constant of the path. */
+ * when it is a constant of the path. A kept path derives nothing when it runs: it is for the seeds
+ * it was recorded with, whatever else changes. */
 static int fx_pda_gather(FxSlicer *S, FxFrame *F, uint64_t arr, uint64_t cnt, uint8_t kind, FxPda *q) {
     if (cnt > 16ULL) return 0;
+    if (S->keep) { fx_conc_slices(S, F, arr, cnt); return 0; }
     fx_conc_range(S, F, arr, cnt * 16ULL);
     uint32_t n = 0U, any = 0U;
     for (uint64_t i = 0ULL; i < cnt; i++) {
@@ -1696,6 +1698,7 @@ static void fx_sys_pre(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *r, 
             FxPda *q = S->pda_cur;
             q->n = 0U;
             S->pda_live = (uint32_t)fx_pda_gather(S, F, r[1], r[2], (id == SYS_CREATE_PDA) ? FX_PDA_CREATE : FX_PDA_FIND, q);
+            if (S->keep) { fx_conc_range(S, F, r[3], 32ULL); break; }
             fx_pda_bytes(S, F, r[3], 32U, q->e + q->n, q->lit + q->n);
             for (uint32_t k = q->n; k < q->n + 32U; k++) if (q->e[k]) { q->lit[k] = 0U; S->pda_live = 1U; }
             if (r[2] > 16ULL) S->pda_live = 0U;
@@ -2452,7 +2455,7 @@ static int fx_frame_tainted(FxSlicer *S, const TrjittSimFrameInfo *fi) {
 
 static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
     FxSlicer *S = (FxSlicer *)user;
-    if (S->bail || (fx_debug & 32) || !fx_frame_tainted(S, fi)) { S->native_frames++; S->pend_ix_any = 0U; return -1; }
+    if (S->bail || (!fi->no_native && ((fx_debug & 32) || !fx_frame_tainted(S, fi)))) { S->native_frames++; S->pend_ix_any = 0U; return -1; }
     FxFrame *F = fx_frame(S, fi->depth);
     if (!F) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return -1; }
     S->cu_limit = fi->cu_limit;

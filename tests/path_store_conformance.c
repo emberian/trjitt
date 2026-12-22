@@ -16,6 +16,11 @@
  *   PATHS_BREAK (0; 1: change one byte of what the paths leave, which the test has to notice)
  *   PATHS_SHARED (0; 1: the store for several processes (`trjitt_path_store_new_shared`). At the end its
  *                 code is searched for addresses that only this process has.)
+ *   PATHS_INTERPRET (0; 1: paths are recorded from programs that were decoded and not compiled
+ *                 (`TRJITT_SIM_MODE_INTERPRET`), which a transaction without hooks cannot run)
+ *   PATHS_HOST (0; 1: limits are given and the fee is taken by the host (`TRJITT_SIM_HOST_*`). They are
+ *                 the ones the transaction asks for, which has to make no difference; then the limit
+ *                 and the ComputeBudget instructions change as well)
  */
 #define _GNU_SOURCE
 #include "../sim/pool_fission.h"
@@ -83,6 +88,7 @@ typedef struct Prog { uint8_t key[32]; TrjittSimProgram *p; } Prog;
 static Prog progs[512];
 static uint32_t n_progs;
 
+static uint32_t prog_mode = LEAN_SVM_MODE_QUICK;
 static TrjittSimProgram *prog_of(TrjittSimProgramStore *st, const char *dir, const uint8_t key[32]) {
     for (uint32_t i = 0U; i < n_progs; i++) if (memcmp(progs[i].key, key, 32U) == 0) return progs[i].p;
     char b58[45], path[1024];
@@ -95,7 +101,7 @@ static TrjittSimProgram *prog_of(TrjittSimProgramStore *st, const char *dir, con
         const long n = ftell(f);
         rewind(f);
         uint8_t *b = (uint8_t *)malloc((size_t)n);
-        if (b && fread(b, 1, (size_t)n, f) == (size_t)n) (void)trjitt_sim_program_store_get(st, b, (uint64_t)n, LEAN_SVM_MODE_QUICK, &p);
+        if (b && fread(b, 1, (size_t)n, f) == (size_t)n) (void)trjitt_sim_program_store_get(st, b, (uint64_t)n, prog_mode, &p);
         free(b);
         fclose(f);
     }
@@ -114,6 +120,8 @@ int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: path_store_conformance ELF_DIR ROUNDS FIXTURE.bin...\n"); return 2; }
     const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 10), mutate = env_u("PATHS_MUTATE", 60U), brk = env_u("PATHS_BREAK", 0U), spin = env_u("PATHS_SPIN", 0U), shared = env_u("PATHS_SHARED", 0U);
     rs = env_u("PATHS_SEED", 1U);
+    const uint32_t interpret = env_u("PATHS_INTERPRET", 0U), host = env_u("PATHS_HOST", 0U);
+    if (interpret) prog_mode = TRJITT_SIM_MODE_INTERPRET;
     TrjittSimProgramStore *st = trjitt_sim_program_store_new();
     TrjittSimOptions o;
     memset(&o, 0, sizeof(o));
@@ -123,6 +131,7 @@ int main(int argc, char **argv) {
     uint32_t cu_limit = 0U;
     static TrjittSimResult res;
     uint64_t runs = 0ULL, held = 0ULL, held_changed = 0ULL, bad = 0ULL, fresh = 0ULL, failed_held = 0ULL, path_ns = 0ULL, full_ns = 0ULL, bails[128] = { 0 }, uncovered = 0ULL;
+    int refused = 0;
     for (int f = 3; f < argc; f++) {
         TrjittSimLoadedFixture fix;
         if (trjitt_sim_load_live_fixture(argv[f], argv[1], LEAN_SVM_MODE_QUICK, &fix) != 0) { printf("cannot load %s\n", argv[f]); return 2; }
@@ -133,6 +142,7 @@ int main(int argc, char **argv) {
             if (!ps) { printf("no store\n"); return 2; }
         }
         const uint32_t n = fix.tx.static_accounts_len;
+        static const uint8_t CB[4] = { 3, 6, 70, 111 };
         TrjittSimClock clock;
         { uint8_t h[64]; FILE *x = fopen(argv[f], "rb"); if (!x || fread(h, 1, 64, x) != 64U) return 2; fclose(x); memcpy(&clock, h + 20, 40U); }
         uint8_t (*keys)[32] = (uint8_t (*)[32])malloc((size_t)n * 32U);
@@ -147,6 +157,21 @@ int main(int argc, char **argv) {
             ix[k].data = d;
         }
         tx.instructions = ix;
+        uint32_t own_limit = 0U;
+        uint64_t last_units = 32ULL;
+        if (host) {
+            uint32_t others = 0U;
+            tx.heap_bytes = 32768U;
+            for (uint32_t k = 0U; k < tx.instructions_len; k++) {
+                if (memcmp(tx.static_accounts[ix[k].program_id_index], CB, 4U) != 0) { others++; continue; }
+                if (ix[k].data_len >= 5U && ix[k].data[0] == 2U) memcpy(&own_limit, ix[k].data + 1, 4U);
+                if (ix[k].data_len >= 5U && ix[k].data[0] == 1U) memcpy(&tx.heap_bytes, ix[k].data + 1, 4U);
+            }
+            if (!own_limit) own_limit = cu_limit ? cu_limit : 200000U * others;
+            if (own_limit > 1400000U) own_limit = 1400000U;
+            tx.cu_limit = own_limit;
+            tx.host_rules = TRJITT_SIM_HOST_LIMITS | TRJITT_SIM_HOST_FEE;
+        }
         TrjittPathAccount ac[TRJITT_SIM_MAX_TX_ACCOUNTS], cp[TRJITT_SIM_MAX_TX_ACCOUNTS];
         uint8_t owners[TRJITT_SIM_MAX_TX_ACCOUNTS][32], *was[TRJITT_SIM_MAX_TX_ACCOUNTS];
         uint8_t (*was_keys)[32] = (uint8_t (*)[32])malloc((size_t)n * 32U), *was_ix[TRJITT_SIM_MAX_TX_ACCOUNTS];
@@ -174,11 +199,14 @@ int main(int argc, char **argv) {
                 for (uint32_t a = 0U; a < n; a++) memcpy(was[a], ac[a].mem, 8U + (size_t)ac[a].data_len);
                 memcpy(was_keys, keys, (size_t)n * 32U);
                 for (uint32_t k = 0U; k < tx.instructions_len; k++) { was_ix[k] = (uint8_t *)malloc(ix[k].data_len + 1U); memcpy(was_ix[k], ix[k].data, ix[k].data_len); }
+                if (host && rnd() % 4U == 0U) {     /* just enough, or not quite */
+                    tx.cu_limit = (uint32_t)last_units + (uint32_t)(rnd() % 64U) - 32U;
+                    if (tx.cu_limit > own_limit) tx.cu_limit = own_limit;
+                }
                 for (uint32_t m = 1U + (uint32_t)(rnd() % 3U); m; m--) switch (rnd() % 8U) {
                     case 0: case 1: case 2: {
                         TrjittSimCompiledIx *c = &ix[rnd() % tx.instructions_len];
-                        static const uint8_t CB[4] = { 3, 6, 70, 111 };
-                        if (c->data_len && memcmp(keys[c->program_id_index], CB, 4U) != 0) ((uint8_t *)(uintptr_t)c->data)[rnd() % c->data_len] ^= (uint8_t)(1U << (rnd() % 8U));
+                        if (c->data_len && (host || memcmp(keys[c->program_id_index], CB, 4U) != 0)) ((uint8_t *)(uintptr_t)c->data)[rnd() % c->data_len] ^= (uint8_t)(1U << (rnd() % 8U));
                         break;
                     }
                     case 3: case 4: case 5: {
@@ -223,6 +251,16 @@ int main(int argc, char **argv) {
             uint64_t t0 = now_ns();
             if (trjitt_sim_transaction(wk, &tx, &oo, &res) != 0) { printf("engine\n"); return 2; }
             full_ns += now_ns() - t0;
+            if (res.units_consumed > 32ULL && tx.cu_limit == own_limit) last_units = res.units_consumed;
+            if (host && r == 0U) {      /* as its own instructions have it */
+                static TrjittSimResult own;
+                TrjittSimTx t = tx;
+                t.host_rules = 0U;
+                trjitt_sim_result_clear(&own);
+                TrjittSimWorker *w3 = trjitt_sim_worker_new(snap);
+                if (trjitt_sim_transaction(w3, &t, &oo, &own) != 0 || own.err.kind != res.err.kind || own.units_consumed != res.units_consumed) { bad++; printf("%s: not what its own limits give\n", argv[f]); }
+                trjitt_sim_worker_free(w3);
+            }
             TrjittPathOutcome out;
             int is_new = 0;
             t0 = now_ns();
@@ -231,7 +269,23 @@ int main(int argc, char **argv) {
             runs++;
             if (h) { held++; held_changed += (uint64_t)changed; failed_held += res.err.kind != TRJITT_SIM_OK; }
             else {
-                const int64_t id = trjitt_path_record(ps, snap, &tx, cp);
+                TrjittSimSnapshot *from = snap;
+                if (interpret) {
+                    from = trjitt_sim_snapshot_derive_delta(fix.snapshot, up, n);
+                    if (!from || trjitt_sim_snapshot_set_clock(from, &clock) != 0) { printf("no snapshot\n"); return 2; }
+                    for (uint32_t a = 0U; a < n; a++) if (cp[a].program && trjitt_sim_snapshot_add_program_ref(from, keys[a], cp[a].program) != 0) { printf("no program\n"); return 2; }
+                    if (trjitt_sim_snapshot_seal(from) != 0) { printf("no snapshot\n"); return 2; }
+                    if (!refused) {     /* nothing but a hook can run it */
+                        static TrjittSimResult no;
+                        TrjittSimWorker *w2 = trjitt_sim_worker_new(from);
+                        trjitt_sim_result_clear(&no);
+                        if (trjitt_sim_transaction(w2, &tx, &oo, &no) != 0 || no.err.kind != TRJITT_SIM_ERR_ENGINE) { bad++; printf("%s run %u: ran a program that was not compiled (%u)\n", argv[f], r, no.err.kind); }
+                        trjitt_sim_worker_free(w2);
+                        refused = 1;
+                    }
+                }
+                const int64_t id = trjitt_path_record(ps, from, &tx, cp);
+                if (interpret) trjitt_sim_snapshot_free(from);
                 if (id < 0) bails[(-id) & 127]++;
                 else {
                     fresh++; is_new = 1;
@@ -265,6 +319,7 @@ int main(int argc, char **argv) {
             if (changed) {
                 for (uint32_t a = 0U; a < n; a++) memcpy(ac[a].mem, was[a], 8U + (size_t)ac[a].data_len);
                 memcpy(keys, was_keys, (size_t)n * 32U);
+                if (host) tx.cu_limit = own_limit;
                 for (uint32_t k = 0U; k < tx.instructions_len; k++) { memcpy((uint8_t *)(uintptr_t)ix[k].data, was_ix[k], ix[k].data_len); free(was_ix[k]); }
             } else if (shape_changed) break;
         }

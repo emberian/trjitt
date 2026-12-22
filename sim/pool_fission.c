@@ -588,8 +588,11 @@ static void fx_param_range(const TrjittSimTx *tx, uint32_t ix, uint32_t *lo, uin
 static int fx_same_header(const TrjittSimTx *a, const TrjittSimTx *b) {
     return a->num_required_signatures == b->num_required_signatures && a->num_readonly_signed == b->num_readonly_signed &&
            a->num_readonly_unsigned == b->num_readonly_unsigned && a->static_accounts_len == b->static_accounts_len &&
-           a->instructions_len == b->instructions_len;
+           a->instructions_len == b->instructions_len && a->host_rules == b->host_rules &&
+           (!(a->host_rules & TRJITT_SIM_HOST_LIMITS) || (a->cu_limit == b->cu_limit && a->heap_bytes == b->heap_bytes));
 }
+/* With both rules nothing depends on what a ComputeBudget instruction says. */
+#define FX_HOST_RULES (TRJITT_SIM_HOST_LIMITS | TRJITT_SIM_HOST_FEE)
 /* The same instructions over the same positions, up to bytes that may be parameters. The programs
  * are compared by the caller: `fx_param_range` is asked about `a` only. */
 static int fx_same_ixs(const TrjittSimTx *a, const TrjittSimTx *b) {
@@ -599,6 +602,8 @@ static int fx_same_ixs(const TrjittSimTx *a, const TrjittSimTx *b) {
         if (x->program_id_index != y->program_id_index || x->accounts_len != y->accounts_len || x->data_len != y->data_len) return 0;
         if (x->accounts != y->accounts && x->accounts_len && memcmp(x->accounts, y->accounts, x->accounts_len) != 0) return 0;
         if (x->data == y->data) continue;
+        if ((a->host_rules & FX_HOST_RULES) == FX_HOST_RULES && x->program_id_index < a->static_accounts_len &&
+            memcmp(a->static_accounts[x->program_id_index], FX_COMPUTE_BUDGET, 32U) == 0) continue;
         fx_param_range(a, i, &lo, &hi);
         if (lo && memcmp(x->data, y->data, lo) != 0) return 0;
         if (hi < x->data_len && memcmp(x->data + hi, y->data + hi, x->data_len - hi) != 0) return 0;
@@ -4149,6 +4154,8 @@ static int fx_is_fixed(const TrjittSimTx *tx, const TrjittPathAccount *ac, uint3
 static uint64_t fx_kin_hash(const TrjittSimTx *tx, const TrjittPathAccount *ac) {
     uint64_t h = fx_mix(0x9E37ULL, ((uint64_t)tx->num_required_signatures << 32) | ((uint64_t)tx->num_readonly_signed << 24) |
                                    ((uint64_t)tx->num_readonly_unsigned << 16) | ((uint64_t)tx->static_accounts_len << 8) | tx->instructions_len);
+    h = fx_mix(h, tx->host_rules);
+    if (tx->host_rules & TRJITT_SIM_HOST_LIMITS) h = fx_mix(h, ((uint64_t)tx->cu_limit << 32) | tx->heap_bytes);
     for (uint32_t k = 0U; k < tx->instructions_len; k++) {
         const TrjittSimCompiledIx *c = &tx->instructions[k];
         h = fx_mix(h, ((uint64_t)c->program_id_index << 40) | ((uint64_t)c->accounts_len << 20) | c->data_len);
@@ -4405,7 +4412,6 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     if (fx_slice_tx(s->slicer, tx, &s->b.sim, NULL, 0U, (const uint8_t (*)[32])req, fx_requested(tx, req), &all, &rp) != 0) goto done;
     why = rp.bail;
     if (why) goto done;
-    if (rp.n_pda) { why = TRJITT_PATH_BAIL_ADDRESS; goto done; }
     for (uint32_t a = 0U, q = 0U; a < n; a++) {
         if (!fx_tx_writable(tx, a)) continue;
         const uint32_t pi = q++;
@@ -4528,7 +4534,7 @@ void trjitt_path_stats(TrjittPathStore *s, TrjittPathStats *out) {
 }
 
 uint64_t trjitt_path_abi(void) {
-    uint64_t h = 1ULL;      /* version */
+    uint64_t h = 2ULL;      /* version */
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathAccount));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathOutcome));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathStats));

@@ -110,8 +110,7 @@ static inline uint64_t sim_rd64_le(const uint8_t *p) {
     return v;
 }
 
-static void sim_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
-    static const uint32_t K256[64] = {
+static const uint32_t SIM_K256[64] = {
         0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
         0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
         0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
@@ -120,7 +119,41 @@ static void sim_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
         0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
         0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
         0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
-    };
+};
+
+#if defined(__x86_64__)
+#include <immintrin.h>
+/* `n` blocks with the SHA extensions */
+__attribute__((target("sha,sse4.1,ssse3")))
+static void sim_sha256_blocks_ni(uint32_t st[8], const uint8_t *p, size_t n) {
+    const __m128i swap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i t  = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)&st[0]), 0xB1);   /* CDAB */
+    __m128i s1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)&st[4]), 0x1B);   /* EFGH */
+    __m128i s0 = _mm_alignr_epi8(t, s1, 8);         /* ABEF */
+    s1 = _mm_blend_epi16(s1, t, 0xF0);              /* CDGH */
+    for (; n > 0U; n--, p += 64) {
+        const __m128i a = s0, c = s1;
+        __m128i w[4];
+        for (int i = 0; i < 4; i++) w[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + 16 * i)), swap);
+        for (int i = 0; i < 16; i++) {
+            const __m128i k = _mm_add_epi32(w[i & 3], _mm_loadu_si128((const __m128i *)(const void *)&SIM_K256[4 * i]));
+            s1 = _mm_sha256rnds2_epu32(s1, s0, k);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, _mm_shuffle_epi32(k, 0x0E));
+            /* the four words of round group i + 4 take the place of those just used */
+            const __m128i w1 = w[(i + 1) & 3], w2 = w[(i + 2) & 3], w3 = w[(i + 3) & 3];
+            w[i & 3] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(w[i & 3], w1), _mm_alignr_epi8(w3, w2, 4)), w3);
+        }
+        s0 = _mm_add_epi32(s0, a);
+        s1 = _mm_add_epi32(s1, c);
+    }
+    t  = _mm_shuffle_epi32(s0, 0x1B);               /* FEBA */
+    s1 = _mm_shuffle_epi32(s1, 0xB1);               /* DCHG */
+    _mm_storeu_si128((__m128i *)(void *)&st[0], _mm_blend_epi16(t, s1, 0xF0));
+    _mm_storeu_si128((__m128i *)(void *)&st[4], _mm_alignr_epi8(s1, t, 8));
+}
+#endif
+
+static void sim_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) w[i] = sim_rd32_be(blk + i * 4);
     for (int i = 16; i < 64; i++) {
@@ -133,7 +166,7 @@ static void sim_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     for (int i = 0; i < 64; i++) {
         uint32_t S1 = sim_rotr32(e, 6) ^ sim_rotr32(e, 11) ^ sim_rotr32(e, 25);
         uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + K256[i] + w[i];
+        uint32_t t1 = h + S1 + ch + SIM_K256[i] + w[i];
         uint32_t S0 = sim_rotr32(a, 2) ^ sim_rotr32(a, 13) ^ sim_rotr32(a, 22);
         uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t t2 = S0 + mj;
@@ -142,6 +175,13 @@ static void sim_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     }
     st[0] += a; st[1] += b; st[2] += c; st[3] += d;
     st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+static void sim_sha256_blocks(uint32_t st[8], const uint8_t *p, size_t n) {
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("sha")) { sim_sha256_blocks_ni(st, p, n); return; }
+#endif
+    for (; n > 0U; n--, p += 64) sim_sha256_block(st, p);
 }
 
 static void sim_sha256_init(SimSha256 *ctx) {
@@ -164,14 +204,12 @@ static void sim_sha256_update(SimSha256 *ctx, const uint8_t *data, size_t len) {
         ctx->buf_used += take;
         off += take;
         if (ctx->buf_used == 64U) {
-            sim_sha256_block(ctx->state, ctx->buf);
+            sim_sha256_blocks(ctx->state, ctx->buf, 1U);
             ctx->buf_used = 0U;
         }
     }
-    while (off + 64U <= len) {
-        sim_sha256_block(ctx->state, data + off);
-        off += 64U;
-    }
+    sim_sha256_blocks(ctx->state, data + off, (len - off) / 64U);
+    off += (len - off) / 64U * 64U;
     if (off < len) {
         memcpy(ctx->buf, data + off, len - off);
         ctx->buf_used = len - off;
@@ -183,14 +221,14 @@ static void sim_sha256_final(SimSha256 *ctx, uint8_t out[32]) {
     ctx->buf[ctx->buf_used++] = 0x80U;
     if (ctx->buf_used > 56U) {
         memset(ctx->buf + ctx->buf_used, 0, 64U - ctx->buf_used);
-        sim_sha256_block(ctx->state, ctx->buf);
+        sim_sha256_blocks(ctx->state, ctx->buf, 1U);
         ctx->buf_used = 0U;
     }
     memset(ctx->buf + ctx->buf_used, 0, 56U - ctx->buf_used);
     for (int i = 0; i < 8; i++) {
         ctx->buf[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
     }
-    sim_sha256_block(ctx->state, ctx->buf);
+    sim_sha256_blocks(ctx->state, ctx->buf, 1U);
     for (int i = 0; i < 8; i++) {
         out[i * 4 + 0] = (uint8_t)(ctx->state[i] >> 24);
         out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);

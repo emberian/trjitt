@@ -38,10 +38,10 @@ def drvPar (ir : PackedIrProg) (plan : MachPlan) : Par where
   fixed := fixedFrame4K ir.version plan.cfg
 
 /-- The stepper's own ids start here. -/
-abbrev coreN (ir : PackedIrProg) (plan : MachPlan) : Nat := (tStep ir plan).2.size
+abbrev coreN (ir : PackedIrProg) (plan : MachPlan) : Nat := (tReplay ir plan).2.size
 
 /-- The image holds the stepper and its pool. -/
-def HasStepper (ir : PackedIrProg) (plan : MachPlan) : Prop := (decide ((cold ir plan).stepN > 0) || plan.hasCallReg) = true
+def HasStepper (ir : PackedIrProg) (plan : MachPlan) : Prop := (decide (coldUses (cold ir plan) > 0) || plan.hasCallReg) = true
 
 theorem sits_of_table {b cb : CodeBuf} {offs : Array UInt32} {t : ByteArray} (w : CodeBufFixupsWf b) (x : CodeBufExtends (b.emitByteArray t) cb) :
     Sits (applyArm64Fixups cb offs) b.bytes.size t := by
@@ -52,11 +52,6 @@ theorem sits_of_table {b cb : CodeBuf} {offs : Array UInt32} {t : ByteArray} (w 
   show _ = t.data[i]!
   rw [getElem!_pos t.data i hi, Array.getElem_toList]
 
-/-- The state of the tail in front of the stepper. -/
-theorem Fits.tailStep (F : Fits ir plan) : InTail (plan := plan) (tStep ir plan) :=
-  F.tailFault.next ((keeps_pureTable plan (free_big _) _ _ (by rw [F.coldGood.pure]; omega) _).trans (keeps_stepTable plan (free_big _) _ _ F.coldGood.step _))
-    (Nat.lt_of_le_of_lt (F.fromStep (free_big _)).le F.code)
-
 /-- **The stepper and its pool in the image.** -/
 theorem Fits.stepper (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (h : HasStepper ir plan) (base : BitVec 64) :
     LAt base (image ir plan) (wordOf (fin ir plan).2) (coreN ir plan) (fidWord ir plan 25) (coreL (coreN ir plan) (drvPar ir plan)) ∧
@@ -66,10 +61,10 @@ theorem Fits.stepper (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir pla
   have hB := F.blocks
   have code := F.code
   have ids := F.ids
-  have I := Fits.tailStep F
+  have I := F.tailReplay
   have hz : plan.blocks.size + 29 ≤ coreN ir plan := I.sz
   have idk : ∀ k : UInt32, k.toNat < 29 → (fid plan k).toNat = plan.blocks.size + k.toNat := fun k hk => fid_toNat plan (by omega)
-  let p := tStep ir plan
+  let p := tReplay ir plan
   let o1 := p.2.set! (fid plan 25).toNat p.1.bytes.size.toUInt32
   have ho1 : o1.size = coreN ir plan := set!_size _ _ _
   let q := emitArm64ColdStepperCore p.1 o1 (fid plan 26) (fid plan 8) (fid plan 9) (fid plan 1) (fid plan 2) (fid plan 3) (midCfg ir plan) (thePool ir plan).words.size (fixedFrame4K ir.version plan.cfg)
@@ -83,7 +78,7 @@ theorem Fits.stepper (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir pla
   have eP : tPool ir plan = put (fid plan 26) f q := by
     show Arm64Driver.stepper ir plan _ _ _ = _
     unfold Arm64Driver.stepper
-    rw [ite_eq_left (show (decide ((cold ir plan).stepN > 0) || plan.hasCallReg) = true from h)]
+    rw [ite_eq_left (show (decide (coldUses (cold ir plan) > 0) || plan.hasCallReg) = true from h)]
     dsimp only
     by_cases h2 : ((thePool ir plan).refs.size % 4 == 2) = true
     · rw [ite_eq_left h2]; unfold f; simp only [h2, ↓reduceIte]; rfl

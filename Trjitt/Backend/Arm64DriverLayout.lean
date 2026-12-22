@@ -26,41 +26,84 @@ abbrev cur (t : ColdSt) : Cur := (t.buf, t.offs)
 
 /-- In front of an island's footer. -/
 def footer (t : ColdSt) (isl : Arm64Island) : ColdSt :=
-  { t with buf := (hot ir plan isl t.buf t.offs).buf, offs := (hot ir plan isl t.buf t.offs).offs }
+  { t with buf := (hot ir plan isl t.buf t.offs).buf, offs := (hot ir plan isl t.buf t.offs).offs
+           ld := t.ld || (hot ir plan isl t.buf t.offs).ld, wr := t.wr || (hot ir plan isl t.buf t.offs).wr }
+
+/-- Behind the fault stubs, the out-of-compute stubs, and the miss stubs of an island. -/
+abbrev behindFaults (t : ColdSt) (isl : Arm64Island) : ColdSt := (hot ir plan isl t.buf t.offs).faults.toList.foldl (faultStep ir plan isl.islandId) (footer ir plan t isl)
+abbrev behindOoc (t : ColdSt) (isl : Arm64Island) : ColdSt := (hot ir plan isl t.buf t.offs).ooc.toList.foldl (oocNext ir plan isl.islandId) (behindFaults ir plan t isl)
+abbrev behindMisses (t : ColdSt) (isl : Arm64Island) : ColdSt := (hot ir plan isl t.buf t.offs).misses.toList.foldl (missNext plan) (behindOoc ir plan t isl)
 
 theorem islandNext_eq (t : ColdSt) (isl : Arm64Island) : islandNext ir plan t isl =
-    (hot ir plan isl t.buf t.offs).ooc.toList.foldl (oocNext ir plan isl.islandId)
-      ((hot ir plan isl t.buf t.offs).faults.toList.foldl (faultStep ir plan isl.islandId) (footer ir plan t isl)) := by
-  unfold islandNext
+    (hot ir plan isl t.buf t.offs).deopts.toList.foldl (deoptNext ir plan isl.islandId) (behindMisses ir plan t isl) := by
+  unfold islandNext behindMisses behindOoc behindFaults
   dsimp only
-  rw [faultStep_fold, faultStubs_eq, ← Array.foldl_toList]
+  rw [faultStep_fold, faultStubs_eq, ← Array.foldl_toList, ← Array.foldl_toList, ← Array.foldl_toList]
   rfl
 
 theorem goes_hot {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : isl.startBlk ≤ isl.endBlk) (hX : X < isl.startBlk ∨ isl.endBlk ≤ X) :
     Goes X t (footer ir plan t isl) := by
-  have k := keeps_hot ir plan (X := X) isl.islandId isl.endBlk (isl.endBlk - isl.startBlk) isl.startBlk ⟨t.buf, t.offs, #[], #[]⟩ (by omega)
-  exact ⟨k, .refl _, .refl _, .refl _, .refl _, fun hs g => ⟨k.buf.wf hs g.wf, k.buf.al g.al, g.table, g.pure, Nat.le_trans g.room k.buf.le, g.steps, g.dict⟩⟩
+  have k := keeps_hot ir plan (X := X) isl.islandId isl.endBlk (isl.endBlk - isl.startBlk) isl.startBlk ⟨t.buf, t.offs, #[], #[], #[], #[], false, false⟩ (by omega)
+  exact ⟨k, .refl _, .refl _, .refl _, .refl _, .refl _, fun hs g => ⟨k.buf.wf hs g.wf, k.buf.al g.al, g.table, g.pure, Nat.le_trans g.room k.buf.le, g.steps, g.replays, g.dict⟩⟩
 
 theorem hot_queued (t : ColdSt) (isl : Arm64Island) : Queued t.offs.size (hot ir plan isl t.buf t.offs) :=
   hot_queue ir plan _ _ _ _ _ ⟨Nat.le_refl _, fun _ => .nil _ _⟩
 
+theorem goes_faults {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : ∀ x ∈ (hot ir plan isl t.buf t.offs).faults.toList, x.targetId.toNat ≠ X) :
+    Goes X (footer ir plan t isl) (behindFaults ir plan t isl) :=
+  goes_fold (id := fun x : QueuedFaultStub => x.targetId.toNat) _ (fun s x _ h => goes_fault ir plan isl.islandId X s x h) h _
+
+theorem goes_oocs {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : ∀ x ∈ (hot ir plan isl t.buf t.offs).ooc.toList, x.1.toNat ≠ X) :
+    Goes X (behindFaults ir plan t isl) (behindOoc ir plan t isl) :=
+  goes_fold (id := fun x : UInt32 × ColdOocBlockDesc => x.1.toNat) _ (fun s x _ h => goes_ooc ir plan isl.islandId X s x h) h _
+
+theorem goes_misses {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : ∀ x ∈ (hot ir plan isl t.buf t.offs).misses.toList, x.targetId.toNat ≠ X) :
+    Goes X (behindOoc ir plan t isl) (behindMisses ir plan t isl) :=
+  goes_fold (id := fun x : QueuedWinMiss => x.targetId.toNat) _ (fun s x _ h => goes_miss plan X s x h) h _
+
+theorem goes_deopts {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : ∀ x ∈ (hot ir plan isl t.buf t.offs).deopts.toList, x.targetId.toNat ≠ X) :
+    Goes X (behindMisses ir plan t isl) (islandNext ir plan t isl) := by
+  rw [islandNext_eq]
+  exact goes_fold (id := fun x : QueuedDeoptSlice => x.targetId.toNat) _ (fun s x _ h => goes_deopt ir plan isl.islandId X s x h) h _
+
 /-- The footer binds the ids the island queued. -/
 theorem goes_footer {X : Nat} (t : ColdSt) (isl : Arm64Island)
     (h1 : ∀ x ∈ (hot ir plan isl t.buf t.offs).faults.toList, x.targetId.toNat ≠ X)
-    (h2 : ∀ x ∈ (hot ir plan isl t.buf t.offs).ooc.toList, x.1.toNat ≠ X) : Goes X (footer ir plan t isl) (islandNext ir plan t isl) := by
-  rw [islandNext_eq]
-  exact (goes_fold (id := fun x : QueuedFaultStub => x.targetId.toNat) _ (fun s x _ h => goes_fault ir plan isl.islandId X s x h) h1 _).trans
-    (goes_fold (id := fun x : UInt32 × ColdOocBlockDesc => x.1.toNat) _ (fun s x _ h => goes_ooc ir plan isl.islandId X s x h) h2 _)
+    (h2 : ∀ x ∈ (hot ir plan isl t.buf t.offs).ooc.toList, x.1.toNat ≠ X)
+    (h3 : ∀ x ∈ (hot ir plan isl t.buf t.offs).misses.toList, x.targetId.toNat ≠ X)
+    (h4 : ∀ x ∈ (hot ir plan isl t.buf t.offs).deopts.toList, x.targetId.toNat ≠ X) : Goes X (footer ir plan t isl) (islandNext ir plan t isl) :=
+  (((goes_faults ir plan t isl h1).trans (goes_oocs ir plan t isl h2)).trans (goes_misses ir plan t isl h3)).trans (goes_deopts ir plan t isl h4)
 
 theorem goes_footer_big {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : 2 ^ 32 ≤ X) : Goes X (footer ir plan t isl) (islandNext ir plan t isl) :=
   goes_footer ir plan t isl (fun x _ e => by have := x.targetId.toNat_lt; omega) (fun x _ e => by have := x.1.toNat_lt; omega)
+    (fun x _ e => by have := x.targetId.toNat_lt; omega) (fun x _ e => by have := x.targetId.toNat_lt; omega)
+
+omit ir plan in
+theorem mem_ids {h : HotSt} : (∀ x ∈ h.faults.toList, x.targetId ∈ h.ids) ∧ (∀ x ∈ h.ooc.toList, x.1 ∈ h.ids) ∧ (∀ x ∈ h.misses.toList, x.targetId ∈ h.ids ∧ x.resumeAfterGuard ∈ h.ids) ∧
+    ∀ x ∈ h.deopts.toList, x.targetId ∈ h.ids ∧ x.resumeTarget ∈ h.ids := by
+  unfold HotSt.ids
+  simp only [List.mem_append]
+  exact ⟨fun x hx => .inl (.inl (List.mem_map_of_mem hx)), fun x hx => .inr (List.mem_map_of_mem hx),
+    fun x hx => ⟨.inl (.inr (.inl (List.mem_map_of_mem hx))), .inl (.inr (.inr (.inl (List.mem_map_of_mem (f := (·.resumeAfterGuard)) hx))))⟩,
+    fun x hx => ⟨.inl (.inr (.inr (.inr (.inl (List.mem_map_of_mem hx))))), .inl (.inr (.inr (.inr (.inr (List.mem_map_of_mem (f := (·.resumeTarget)) hx)))))⟩⟩
 
 theorem goes_footer_old {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : X < t.offs.size) (hs : (hot ir plan isl t.buf t.offs).offs.size < 2 ^ 32) :
     Goes X (footer ir plan t isl) (islandNext ir plan t isl) := by
   have q := (hot_queued ir plan t isl).2 hs
+  obtain ⟨m1, m2, m3, m4⟩ := mem_ids (h := hot ir plan isl t.buf t.offs)
+  exact goes_footer ir plan t isl (fun x hx e => by have := (q.range _ (m1 x hx)).1; omega) (fun x hx e => by have := (q.range _ (m2 x hx)).1; omega)
+    (fun x hx e => by have := (q.range _ (m3 x hx).1).1; omega) (fun x hx e => by have := (q.range _ (m4 x hx).1).1; omega)
+
+/-- A label a stub goes back to is no stub's id. -/
+theorem goes_footer_label {X : UInt32} (t : ColdSt) (isl : Arm64Island) (hs : (hot ir plan isl t.buf t.offs).offs.size < 2 ^ 32)
+    (hX : X ∈ (hot ir plan isl t.buf t.offs).misses.toList.map (·.resumeAfterGuard) ++ (hot ir plan isl t.buf t.offs).deopts.toList.map (·.resumeTarget)) :
+    Goes X.toNat (footer ir plan t isl) (islandNext ir plan t isl) := by
+  have q := (hot_queued ir plan t isl).2 hs
   exact goes_footer ir plan t isl
-    (fun x hx h => by have := (q.range _ (List.mem_append_left _ (List.mem_map_of_mem hx))).1; omega)
-    (fun x hx h => by have := (q.range _ (List.mem_append_right _ (List.mem_map_of_mem hx))).1; omega)
+    (fun x hx => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hx) _ hX)
+    (fun x hx => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.1)) hx) _ hX)
+    (fun x hx => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hx) _ hX)
+    (fun x hx => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hx) _ hX)
 
 /-- An island binds its own blocks and fresh ids. -/
 theorem goes_island {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : isl.startBlk ≤ isl.endBlk) (hX : X < isl.startBlk ∨ isl.endBlk ≤ X)
@@ -68,7 +111,7 @@ theorem goes_island {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : isl.startBlk
   have g0 := goes_hot ir plan t isl h hX
   have k0 := goes_footer_big ir plan t isl (Nat.le_refl _)
   refine ⟨⟨g0.keeps.buf.trans k0.keeps.buf, Nat.le_trans g0.keeps.offs.size k0.keeps.offs.size, fun hs hx => ?_⟩, g0.table.trans k0.table,
-    g0.pure.trans k0.pure, g0.step.trans k0.step, g0.pool.trans k0.pool, fun hs g => k0.good hs (g0.good (Nat.lt_of_le_of_lt k0.keeps.buf.le hs) g)⟩
+    g0.pure.trans k0.pure, g0.step.trans k0.step, g0.pool.trans k0.pool, g0.deopt.trans k0.deopt, fun hs g => k0.good hs (g0.good (Nat.lt_of_le_of_lt k0.keeps.buf.le hs) g)⟩
   have k1 := goes_footer_old ir plan t isl hx (Nat.lt_of_le_of_lt k0.keeps.offs.size hs)
   exact (g0.keeps.offs.trans k1.keeps.offs).keep hs hx
 
@@ -188,6 +231,24 @@ theorem keeps_stepTable (hn : Free plan X [21, 22]) (n : UInt32) (t : ByteArray)
   · exact (keeps_put (.refl _ _) _ (emitArm64ColdOocEntry · _ _) (hn _ (by decide))).trans (keeps_table plan 22 (hn _ (by decide)) t ht)
   · exact .refl _ _
 
+theorem keeps_winLoad (hn : (fid plan 15).toNat ≠ X) (h : Bool) (p : Cur) : Keeps X p (winLoadHelper plan h p) := by
+  unfold winLoadHelper
+  split
+  · exact keeps_put (.refl _ _) _ (fun b => emitArm64ResolveWindowExtHelper (emitArm64ExtFast b false) false) hn
+  · exact .refl _ _
+
+theorem keeps_winStore (hn : (fid plan 16).toNat ≠ X) (h : Bool) (p : Cur) : Keeps X p (winStoreHelper plan h p) := by
+  unfold winStoreHelper
+  split
+  · exact keeps_put (.refl _ _) _ (fun b => emitArm64ResolveWindowExtHelper (emitArm64ExtFast b true) true) hn
+  · exact .refl _ _
+
+theorem keeps_deoptTable (hn : Free plan X [23, 24]) (n : UInt32) (t : ByteArray) (ht : t.size % 4 = 0) (p : Cur) : Keeps X p (deoptTable plan n t p) := by
+  unfold deoptTable
+  split
+  · exact (keeps_put (.refl _ _) _ (emitArm64ColdDeoptEntry · _ _) (hn 23 (by decide))).trans (keeps_table plan 24 (hn 24 (by decide)) t ht)
+  · exact .refl _ _
+
 theorem ends_stepper (hn : Free plan X [25, 26]) (n : UInt32) (pool : ColdOp.ColdPool) (p : Cur) : Ends X p (stepper ir plan n pool p) := by
   have app : ∀ (b : CodeBuf) (t : ByteArray), CodeBufExtends b (b.emitByteArray t) := fun b t =>
     .of_appendBytes (isPrefix_byteArray_append _ _) rfl
@@ -220,17 +281,20 @@ theorem keeps_callxTail (hn : Free plan X [27, 12, 28, 13]) (e : UInt32) (m : Ar
 
 /-- **The tail binds only fixed ids.** -/
 theorem ends_finish (hn : ∀ k : UInt32, k.toNat < 29 → (fid plan k).toNat ≠ X) (t : ColdSt) (h1 : t.table.size % 4 = 0)
-    (h2 : t.pure.size % 4 = 0) (h3 : t.step.size % 4 = 0) : Ends X (cur t) (finish ir plan t) := by
+    (h2 : t.pure.size % 4 = 0) (h3 : t.step.size % 4 = 0) (h5 : t.deopt.size % 4 = 0) : Ends X (cur t) (finish ir plan t) := by
   have sub : ∀ S : List UInt32, (S.all (·.toNat < 29)) = true → Free plan X S := fun S h k hk =>
     hn k (of_decide_eq_true (List.all_eq_true.mp h k hk))
   have h0 := keeps_helpers ir plan (sub [0, 1, 2, 3, 4, 5, 6, 7, 14, 8, 9, 10, 11] (by decide)) (t.buf, t.offs)
-  have h1 := keeps_faultTable plan (sub [17, 18] (by decide)) t.count t.table h1 (helpers ir plan (t.buf, t.offs))
+  have hl := fun p => keeps_winLoad plan (sub [15] (by decide) 15 (by decide)) t.ld p
+  have hw := fun p => keeps_winStore plan (sub [16] (by decide) 16 (by decide)) t.wr p
+  have h1 := fun p => keeps_faultTable plan (sub [17, 18] (by decide)) t.count t.table h1 p
+  have h5 := fun p => keeps_deoptTable plan (sub [23, 24] (by decide)) t.deoptN t.deopt h5 p
   have h2 := fun p => keeps_pureTable plan (sub [19, 20] (by decide)) t.pureN t.pure h2 p
   have h3 := fun p => keeps_stepTable plan (sub [21, 22] (by decide)) t.stepN t.step h3 p
-  have h4 := fun p => (ends_stepper ir plan (sub [25, 26] (by decide)) t.stepN (midPool ir plan t.pool).1 p).trans
+  have h4 := fun p => (ends_stepper ir plan (sub [25, 26] (by decide)) (coldUses t) (midPool ir plan t.pool).1 p).trans
     (keeps_callxTail ir plan (sub [27, 12, 28, 13] (by decide)) (midPool ir plan t.pool).2.1 (midPool ir plan t.pool).2.2 _).ends
   unfold finish
-  exact (((h0.trans h1).trans (h2 _)).trans (h3 _)).ends.trans (h4 _)
+  exact ((((((h0.trans (hl _)).trans (hw _)).trans (h1 _)).trans (h2 _)).trans (h3 _)).trans (h5 _)).ends.trans (h4 _)
 
 end Tail
 
@@ -239,7 +303,7 @@ end Tail
 theorem start_good (h : (start ir plan).buf.bytes.size < 2 ^ 32) : Good (start ir plan) := by
   have g : Grew (buf0 ir plan) (start ir plan).buf := by unfold start; infer_instance
   have w : CodeBufFixupsWf (buf0 ir plan) := CodeBufFixupsWf.emptyWithCapacity (ir.numSlots * 16 + 1024) 0 (plan.blocks.size * 3 + 64)
-  exact ⟨g.wf h w, g.al rfl, rfl, rfl, Nat.zero_le _, rfl, fun _ => ColdOp.dict_init _⟩
+  exact ⟨g.wf h w, g.al rfl, rfl, rfl, Nat.zero_le _, rfl, rfl, fun _ => ColdOp.dict_init _⟩
 
 theorem cold_goes (hB : plan.blocks.size ≤ 2 ^ 32) : Goes (2 ^ 32) (start ir plan) (cold ir plan) := by
   unfold cold
@@ -258,7 +322,7 @@ theorem finish_le (t : ColdSt) : t.buf.bytes.size ≤ (finish ir plan t).1.bytes
       p.1.bytes.size ≤ r.1.bytes.size ∧ p.2.size ≤ r.2.size := fun h h' => ⟨Nat.le_trans h.1 h'.1, Nat.le_trans h.2 h'.2⟩
   have far : ∀ k : UInt32, (fid plan k).toNat ≠ 2 ^ 32 := fun k h => by have := (fid plan k).toNat_lt; omega
   have h0 := keeps_helpers ir plan (fun k _ => far k) (t.buf, t.offs)
-  have h4 := fun p => (ends_stepper ir plan (fun k _ => far k) t.stepN (midPool ir plan t.pool).1 p).trans
+  have h4 := fun p => (ends_stepper ir plan (fun k _ => far k) (coldUses t) (midPool ir plan t.pool).1 p).trans
     (keeps_callxTail ir plan (fun k _ => far k) (midPool ir plan t.pool).2.1 (midPool ir plan t.pool).2.2 _).ends
   have h1 : ∀ p : Cur, p.1.bytes.size ≤ (faultTable plan t.count t.table p).1.bytes.size ∧ p.2.size ≤ (faultTable plan t.count t.table p).2.size := fun p => by
     unfold faultTable
@@ -275,19 +339,33 @@ theorem finish_le (t : ColdSt) : t.buf.bytes.size ≤ (finish ir plan t).1.bytes
     split
     · exact tr (hp 21 (emitArm64ColdOocEntry · _ _) (fun _ => inferInstance) _) (hb 22 _ _)
     · exact ⟨Nat.le_refl _, Nat.le_refl _⟩
-  exact tr (tr (tr (tr ⟨h0.buf.le, h0.offs.size⟩ (h1 _)) (h2 _)) (h3 _)) ⟨(h4 _).le, (h4 _).offs.size⟩
+  have h5 : ∀ p : Cur, p.1.bytes.size ≤ (deoptTable plan t.deoptN t.deopt p).1.bytes.size ∧ p.2.size ≤ (deoptTable plan t.deoptN t.deopt p).2.size := fun p => by
+    unfold deoptTable
+    split
+    · exact tr (hp 23 (emitArm64ColdDeoptEntry · _ _) (fun _ => inferInstance) _) (hb 24 _ _)
+    · exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  have hl := fun p => keeps_winLoad plan (far 15) t.ld p
+  have hw := fun p => keeps_winStore plan (far 16) t.wr p
+  exact tr (tr (tr (tr (tr (tr (tr ⟨h0.buf.le, h0.offs.size⟩ ⟨(hl _).buf.le, (hl _).offs.size⟩) ⟨(hw _).buf.le, (hw _).offs.size⟩) (h1 _)) (h2 _)) (h3 _)) (h5 _)) ⟨(h4 _).le, (h4 _).offs.size⟩
 
 /-- The run passes through a state at which `g` emits what `id` is bound to. -/
 def Thru (g : ColdSt → ColdSt) (id : Nat) : Prop :=
   ∃ s, Good s ∧ (fin ir plan).2[id]! = s.buf.bytes.size.toUInt32 ∧ CodeBufExtends (g s).buf (fin ir plan).1 ∧
     CodeBuf.IsPrefix (g s).table (cold ir plan).table ∧ CodeBuf.IsPrefix (g s).pure (cold ir plan).pure ∧
-    CodeBuf.IsPrefix (g s).step (cold ir plan).step ∧ ColdOp.PoolLe (g s).pool (cold ir plan).pool
+    CodeBuf.IsPrefix (g s).step (cold ir plan).step ∧ ColdOp.PoolLe (g s).pool (cold ir plan).pool ∧
+    CodeBuf.IsPrefix (g s).deopt (cold ir plan).deopt
 
 /-- The stub of a queued fault is where its id is bound. -/
 abbrev FaultAt (isl : UInt32) (x : QueuedFaultStub) : Prop := Thru ir plan (faultStep ir plan isl · x) x.targetId.toNat
 
 /-- The out-of-compute stub of a block is where its id is bound. -/
 abbrev OocAt (isl : UInt32) (x : UInt32 × ColdOocBlockDesc) : Prop := Thru ir plan (oocNext ir plan isl · x) x.1.toNat
+
+/-- The miss stub of a window check is where its id is bound. -/
+abbrev MissAt (x : QueuedWinMiss) : Prop := Thru ir plan (missNext plan · x) x.targetId.toNat
+
+/-- So is the cold replay of a slice. -/
+abbrev DeoptAt (isl : UInt32) (x : QueuedDeoptSlice) : Prop := Thru ir plan (deoptNext ir plan isl · x) x.targetId.toNat
 
 theorem loop_split {τ : Type} (g : Nat → τ → τ) : ∀ (m n i : Nat) (t : τ), loop g i (m + n) t = loop g (i + m) n (loop g i m t)
   | 0, n, i, t => by rw [Nat.zero_add]; rfl
@@ -308,10 +386,33 @@ structure BlockAt (isl : Arm64Island) (i : Nat) (t : HotSt) : Prop where
   ids  : (blockNext ir plan isl.islandId isl.endBlk i t).offs.size < 2 ^ 32
   /-- The stubs of the faults its slots can take are in place. -/
   faults : ∀ x ∈ (blockSlots ir plan isl.islandId i t).faults.toList, FaultAt ir plan isl.islandId x
+  /-- So are the miss stubs of its window checks and the cold replays of its slices, and the labels they go back to. -/
+  misses : ∀ x ∈ (blockSlots ir plan isl.islandId i t).misses.toList, MissAt ir plan x ∧
+    (fin ir plan).2[x.resumeAfterGuard.toNat]! = (blockSlots ir plan isl.islandId i t).offs[x.resumeAfterGuard.toNat]!
+  deopts : ∀ x ∈ (blockSlots ir plan isl.islandId i t).deopts.toList, DeoptAt ir plan isl.islandId x ∧
+    (fin ir plan).2[x.resumeTarget.toNat]! = (blockSlots ir plan isl.islandId i t).offs[x.resumeTarget.toNat]!
   /-- The next block of the island follows it. -/
   next : i + 1 < isl.endBlk → (fin ir plan).2[i + 1]! = (blockNext ir plan isl.islandId isl.endBlk i t).buf.bytes.size.toUInt32
   /-- So is its out-of-compute exit. -/
   ooc  : plan.blocks[i]!.blockMaxCu > 0 → OocAt ir plan isl.islandId (t.offs.size.toUInt32, descOf plan i)
+
+/-- A native replay leaves the binding of its own id alone. -/
+theorem native_binds (isl : UInt32) (t : ColdSt) {n : Nat} (h : n < t.offs.size) {c : Array TrapTargets × Array UInt32 × Array QueuedFaultStub}
+    (hE : Extends (t.offs.set! n t.buf.bytes.size.toUInt32) #[] c.2) (b : CodeBuf)
+    (hs : (emitFaultStubs (coldEnv ir plan isl) (fid plan 17) c.2.2 b c.2.1 t.table t.count).2.1.size < 2 ^ 32) :
+    (emitFaultStubs (coldEnv ir plan isl) (fid plan 17) c.2.2 b c.2.1 t.table t.count).2.1[n]! = t.buf.bytes.size.toUInt32 := by
+  obtain ⟨k, new, e1, e2⟩ := hE
+  have e1 : c.2.2.toList = new := e1
+  rw [faultStubs_eq, e1] at hs ⊢
+  have key := fun Y hY => (keeps_faults (X := Y) (coldEnv ir plan isl) (fid plan 17) new hY (b, c.2.1, t.table, t.count)).offs
+  have big := key (2 ^ 32) (fun y _ e => by have := y.targetId.toNat_lt; omega)
+  have hz := (k n).size
+  rw [set_size] at hz e2
+  have := key n (fun y hy => by
+    obtain ⟨m, a, b, h'⟩ := e2 y hy
+    rw [h', small_id (Nat.lt_trans b (Nat.lt_of_le_of_lt big.size hs))]
+    omega)
+  exact ((this.keep hs (Nat.lt_of_lt_of_le h hz)).trans ((k n).keep (Nat.lt_of_le_of_lt big.size hs) (by rw [set_size]; exact h))).trans (set_get _ h)
 
 /-- The stub's id is bound to where it starts. -/
 theorem ooc_binds (isl : UInt32) (t : ColdSt) (x : UInt32 × ColdOocBlockDesc) (h : x.1.toNat < t.offs.size)
@@ -325,42 +426,34 @@ theorem ooc_binds (isl : UInt32) (t : ColdSt) (x : UInt32 × ColdOocBlockDesc) (
   · exact fun _ => set_get _ h
   split
   · exact fun _ => set_get _ h
-  · intro hs
-    generalize hc : allocColdFaults ir (coldEnv ir plan isl) x.2.startPc.toNat x.2.endPc.toNat 0 (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32) = c at hs ⊢
-    have hE : Extends (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32) #[] c.2 := by rw [← hc]; exact coldFaults_extends _ _ _ _ _ _ _ _ _ _
-    obtain ⟨k, new, e1, e2⟩ := hE
-    have e1 : c.2.2.toList = new := e1
-    rw [faultStubs_eq, e1] at hs ⊢
-    have key := fun Y hY => (keeps_faults (X := Y) (coldEnv ir plan isl) (fid plan 17) new hY
-      (emitColdOocBlockToBuf t.buf ir ((coldEnv ir plan isl).withTraps x.2.startPc.toNat c.1) x.2, c.2.1, t.table, t.count)).offs
-    have big := key (2 ^ 32) (fun y _ e => by have := y.targetId.toNat_lt; omega)
-    have hz := (k x.1.toNat).size
-    rw [set_size] at hz e2
-    have := key x.1.toNat (fun y hy => by
-      obtain ⟨n, a, b, h'⟩ := e2 y hy
-      rw [h', small_id (Nat.lt_trans b (Nat.lt_of_le_of_lt big.size hs))]
-      omega)
-    exact ((this.keep hs (Nat.lt_of_lt_of_le h hz)).trans ((k x.1.toNat).keep (Nat.lt_of_le_of_lt big.size hs) (by rw [set_size]; exact h))).trans (set_get _ h)
+  · exact fun hs => native_binds ir plan isl t h (coldFaults_extends _ _ _ _ _ _ _ _ _ _) _ hs
+
+theorem deopt_binds (isl : UInt32) (t : ColdSt) (x : QueuedDeoptSlice) (h : x.targetId.toNat < t.offs.size)
+    (hs : (deoptNext ir plan isl t x).offs.size < 2 ^ 32) : (deoptNext ir plan isl t x).offs[x.targetId.toNat]! = t.buf.bytes.size.toUInt32 := by
+  revert hs
+  unfold deoptNext
+  dsimp only
+  split
+  · exact fun _ => set_get _ h
+  · exact fun hs => native_binds ir plan isl t h (coldFaults_extends _ _ _ _ _ _ _ _ _ _) _ hs
 
 /-- The queues only grow. -/
-theorem hot_mono (isl : UInt32) (stop : Nat) : ∀ (n k : Nat) (t : HotSt),
-    (∀ x ∈ t.faults.toList, x ∈ (loop (blockNext ir plan isl stop) k n t).faults.toList) ∧
-    (∀ x ∈ t.ooc.toList, x ∈ (loop (blockNext ir plan isl stop) k n t).ooc.toList) := by
+theorem hot_mono (isl : UInt32) (stop : Nat) : ∀ (n k : Nat) (t : HotSt), let u := loop (blockNext ir plan isl stop) k n t
+    (∀ x ∈ t.faults.toList, x ∈ u.faults.toList) ∧ (∀ x ∈ t.ooc.toList, x ∈ u.ooc.toList) ∧
+    (∀ x ∈ t.misses.toList, x ∈ u.misses.toList) ∧ (∀ x ∈ t.deopts.toList, x ∈ u.deopts.toList) := by
   intro n
   induction n with
-  | zero => exact fun k t => ⟨fun _ h => h, fun _ h => h⟩
+  | zero => exact fun k t => ⟨fun _ h => h, fun _ h => h, fun _ h => h, fun _ h => h⟩
   | succ n ih =>
     intro k t
-    obtain ⟨a, b⟩ := ih (k + 1) (blockNext ir plan isl stop k t)
-    refine ⟨fun x hx => a x ?_, fun x hx => b x ?_⟩
-    · obtain ⟨-, new, h, -⟩ := (slots_queue ir plan isl k (plan.blocks[k]!.endPc.toNat - plan.blocks[k]!.startPc.toNat - 0) 0 (blockHead plan k t)).1
-      show x ∈ (blockSlots ir plan isl k t).faults.toList
-      exact h ▸ List.mem_append_left _ hx
-    · unfold blockNext
-      dsimp only
-      split
-      · rw [Array.toList_push]; exact List.mem_append_left _ hx
-      · exact hx
+    obtain ⟨a, b, c, d⟩ := ih (k + 1) (blockNext ir plan isl stop k t)
+    have q := queues_block ir plan isl k t
+    refine ⟨fun x hx => a x (q.faults x hx), fun x hx => b x ?_, fun x hx => c x (q.misses x hx), fun x hx => d x (q.deopts x hx)⟩
+    unfold blockNext
+    dsimp only
+    split
+    · rw [Array.toList_push]; exact List.mem_append_left _ hx
+    · exact hx
 
 /-- An island on the way to the end. -/
 structure Mid (s : ColdSt) (isl : Arm64Island) : Prop where
@@ -401,68 +494,83 @@ theorem Fits.coldGood : Good (cold ir plan) := by
 theorem Fits.ends {X : Nat} (hX : X < plan.blocks.size ∨ plan.blocks.size + 29 ≤ X) :
     Ends X (cur (cold ir plan)) (fin ir plan) := by
   have g := F.coldGood
-  exact ends_finish ir plan (fun k hk => fid_ne plan hk F.blocks hX) _ (by rw [g.table]; omega) (by rw [g.pure]; omega) g.step
+  exact ends_finish ir plan (fun k hk => fid_ne plan hk F.blocks hX) _ (by rw [g.table]; omega) (by rw [g.pure]; omega) g.step g.replay
 
 /-- From any state on the way to `cold`, by a step that binds `id` where it stands. -/
 theorem Fits.thru {g : ColdSt → ColdSt} {id : Nat} (hid : id < plan.blocks.size ∨ plan.blocks.size + 29 ≤ id) {s : ColdSt} (hs : Good s)
     (hb : (g s).offs[id]! = s.buf.bytes.size.toUInt32) (hz : id < (g s).offs.size) (h : Goes id (g s) (cold ir plan)) : Thru ir plan g id := by
   have e := h.keeps.ends.trans (F.ends hid)
-  exact ⟨s, hs, (e.offs.keep F.ids hz).trans hb, e.ext F.code, h.table, h.pure, h.step, h.pool⟩
+  exact ⟨s, hs, (e.offs.keep F.ids hz).trans hb, e.ext F.code, h.table, h.pure, h.step, h.pool, h.deopt⟩
+
+/-- One of the four stages of an island's footer, from its first state `s0`. -/
+theorem Fits.stage {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {α : Type} {g : ColdSt → α → ColdSt} {id : α → UInt32}
+    (hg : ∀ X s x, (id x).toNat ≠ X → Goes X s (g s x)) (bind : ∀ p x, (id x).toNat < p.offs.size → (g p x).offs.size < 2 ^ 32 → (g p x).offs[(id x).toNat]! = p.buf.bytes.size.toUInt32)
+    {l : List α} (nd : Ids s.offs.size (hot ir plan isl s.buf s.offs).offs.size (l.map id)) {x : α} (hx : x ∈ l) {s0 : ColdSt}
+    (h0 : Goes (id x).toNat (footer ir plan s isl) s0) (h1 : Goes (id x).toNat (l.foldl g s0) (islandNext ir plan s isl)) : Thru ir plan (g · x) (id x).toNat := by
+  obtain ⟨p, p1, p2⟩ := fold_thru (id := fun x => (id x).toNat) hg l s0 (by have := nd.nodup; rwa [List.map_map] at this) x hx
+  have p1 := h0.trans p1
+  have p4 := p2.trans h1
+  have hr := nd.range _ (List.mem_map_of_mem hx)
+  have hlo := M.lo
+  have z1 : (id x).toNat < p.offs.size := Nat.lt_of_lt_of_le hr.2 p1.keeps.offs.size
+  have hg' := hg (2 ^ 32) p x (fun h => by have := (id x).toNat_lt; omega)
+  have z3 : (id x).toNat < (g p x).offs.size := Nat.lt_of_lt_of_le z1 hg'.keeps.offs.size
+  have p5 := p4.trans (M.next _ (by omega) (Nat.lt_of_lt_of_le z3 p4.keeps.offs.size))
+  have hsz : (g p x).offs.size < 2 ^ 32 := Nat.lt_of_le_of_lt p5.keeps.offs.size (Nat.lt_of_le_of_lt (finish_le ir plan (cold ir plan)).2 F.ids)
+  exact F.thru (.inr (by omega)) (p1.good (Nat.lt_of_le_of_lt (Nat.le_trans hg'.keeps.buf.le p4.keeps.buf.le) M.small) M.foot) (bind p x z1 hsz) z3 p5
 
 theorem Fits.fault {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {x : QueuedFaultStub} (hx : x ∈ (hot ir plan isl s.buf s.offs).faults.toList) :
     FaultAt ir plan isl.islandId x := by
   have q := (hot_queued ir plan s isl).2 M.ids
-  have hn := q.nodup
-  rw [List.map_append, List.nodup_append] at hn
-  obtain ⟨n1, -, n3⟩ := hn
-  obtain ⟨p, p1, p2⟩ := fold_thru (id := fun x : QueuedFaultStub => x.targetId.toNat) (fun X s x h => goes_fault ir plan isl.islandId X s x h)
-    (hot ir plan isl s.buf s.offs).faults.toList (footer ir plan s isl) (by rw [List.map_map] at n1; exact n1) x hx
-  have p3 := goes_fold (id := fun x : UInt32 × ColdOocBlockDesc => x.1.toNat) (X := x.targetId.toNat) (hot ir plan isl s.buf s.offs).ooc.toList
-    (fun s x _ h => goes_ooc ir plan isl.islandId _ s x h)
-    (fun y hy h => n3 _ (List.mem_map_of_mem (List.mem_map_of_mem hx)) _ (List.mem_map_of_mem (List.mem_map_of_mem hy)) h.symm) 
-    ((hot ir plan isl s.buf s.offs).faults.toList.foldl (faultStep ir plan isl.islandId) (footer ir plan s isl))
-  have p4 := p2.trans p3
-  rw [← islandNext_eq] at p4
-  have hr := q.range _ (List.mem_append_left _ (List.mem_map_of_mem hx))
-  have hlo := M.lo
-  have z1 : x.targetId.toNat < p.offs.size := Nat.lt_of_lt_of_le hr.2 p1.keeps.offs.size
-  have z2 : (faultStep ir plan isl.islandId p x).offs = p.offs.set! x.targetId.toNat p.buf.bytes.size.toUInt32 := by
-    unfold faultStep faultNext; split <;> rfl
-  have z3 : x.targetId.toNat < (faultStep ir plan isl.islandId p x).offs.size := by rw [z2, set_size]; exact z1
-  have big := goes_fault ir plan isl.islandId (2 ^ 32) p x (fun h => by have := x.targetId.toNat_lt; omega)
-  exact F.thru (.inr (by omega)) (p1.good (Nat.lt_of_le_of_lt (Nat.le_trans big.keeps.buf.le p4.keeps.buf.le) M.small) M.foot)
-    (by rw [z2]; exact set_get _ z1) z3 (p4.trans (M.next _ (by omega) (Nat.lt_of_lt_of_le z3 p4.keeps.offs.size)))
+  refine F.stage M (id := (·.targetId)) (goes_fault ir plan isl.islandId) (fun p x h _ => ?_) (q.part fun a => by simp only [HotSt.ids, List.count_append]; omega) hx (.refl _ _)
+    (((goes_oocs ir plan s isl ?_).trans (goes_misses ir plan s isl ?_)).trans (goes_deopts ir plan s isl ?_))
+  · rw [show (faultStep ir plan isl.islandId p x).offs = p.offs.set! x.targetId.toNat p.buf.bytes.size.toUInt32 by unfold faultStep faultNext; split <;> rfl]
+    exact set_get _ h
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.1)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
 
 theorem Fits.oocAt {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {x : UInt32 × ColdOocBlockDesc} (hx : x ∈ (hot ir plan isl s.buf s.offs).ooc.toList) :
     OocAt ir plan isl.islandId x := by
   have q := (hot_queued ir plan s isl).2 M.ids
-  have hn := q.nodup
-  rw [List.map_append, List.nodup_append] at hn
-  obtain ⟨-, n2, n3⟩ := hn
-  obtain ⟨p, p1, p2⟩ := fold_thru (id := fun x : UInt32 × ColdOocBlockDesc => x.1.toNat) (fun X s x h => goes_ooc ir plan isl.islandId X s x h)
-    (hot ir plan isl s.buf s.offs).ooc.toList ((hot ir plan isl s.buf s.offs).faults.toList.foldl (faultStep ir plan isl.islandId) (footer ir plan s isl))
-    (by rw [List.map_map] at n2; exact n2) x hx
-  have p0 := goes_fold (id := fun x : QueuedFaultStub => x.targetId.toNat) (X := x.1.toNat) (hot ir plan isl s.buf s.offs).faults.toList
-    (fun s x _ h => goes_fault ir plan isl.islandId _ s x h)
-    (fun y hy h => n3 _ (List.mem_map_of_mem (List.mem_map_of_mem hy)) _ (List.mem_map_of_mem (List.mem_map_of_mem hx)) h)
-    (footer ir plan s isl)
-  have p1 := p0.trans p1
-  have p4 := p2
-  rw [← islandNext_eq] at p4
-  have hr := q.range _ (List.mem_append_right _ (List.mem_map_of_mem hx))
+  refine F.stage M (id := (·.1)) (goes_ooc ir plan isl.islandId) (ooc_binds ir plan isl.islandId) (q.part fun a => by simp only [HotSt.ids, List.count_append]; omega) hx
+    (goes_faults ir plan s isl ?_) ((goes_misses ir plan s isl ?_).trans (goes_deopts ir plan s isl ?_))
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.1)) hx)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.1)) hx)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.1)) hx)
+
+theorem Fits.missAt {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {x : QueuedWinMiss} (hx : x ∈ (hot ir plan isl s.buf s.offs).misses.toList) :
+    MissAt ir plan x := by
+  have q := (hot_queued ir plan s isl).2 M.ids
+  refine F.stage M (id := (·.targetId)) (goes_miss plan) (fun p x h _ => set_get _ h) (q.part fun a => by simp only [HotSt.ids, List.count_append]; omega) hx
+    ((goes_faults ir plan s isl ?_).trans (goes_oocs ir plan s isl ?_)) (goes_deopts ir plan s isl ?_)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.1)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
+
+theorem Fits.deoptAt {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {x : QueuedDeoptSlice} (hx : x ∈ (hot ir plan isl s.buf s.offs).deopts.toList) :
+    DeoptAt ir plan isl.islandId x := by
+  have q := (hot_queued ir plan s isl).2 M.ids
+  refine F.stage M (id := (·.targetId)) (goes_deopt ir plan isl.islandId) (deopt_binds ir plan isl.islandId) (q.part fun a => by simp only [HotSt.ids, List.count_append]; omega) hx
+    (((goes_faults ir plan s isl ?_).trans (goes_oocs ir plan s isl ?_)).trans (goes_misses ir plan s isl ?_)) (by rw [islandNext_eq]; exact .refl _ _)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.1)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
+  · exact fun y hy => q.apart (fun a => by simp only [HotSt.ids, List.count_append]; omega) _ (List.mem_map_of_mem (f := (·.targetId)) hy) _ (List.mem_map_of_mem (f := (·.targetId)) hx)
+
+/-- **A label a stub goes back to** keeps the offset the island gave it. -/
+theorem Fits.label {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {X : UInt32}
+    (hX : X ∈ (hot ir plan isl s.buf s.offs).misses.toList.map (·.resumeAfterGuard) ++ (hot ir plan isl s.buf s.offs).deopts.toList.map (·.resumeTarget)) :
+    (fin ir plan).2[X.toNat]! = (hot ir plan isl s.buf s.offs).offs[X.toNat]! := by
+  have q := (hot_queued ir plan s isl).2 M.ids
+  have hr := q.range X (List.count_pos_iff.mp (Nat.lt_of_lt_of_le (List.count_pos_iff.mpr hX) (by simp only [HotSt.ids, List.count_append]; omega)))
+  have g := goes_footer_label ir plan s isl M.ids hX
   have hlo := M.lo
-  have z1 : x.1.toNat < p.offs.size := Nat.lt_of_lt_of_le hr.2 p1.keeps.offs.size
-  have hg := goes_ooc ir plan isl.islandId (2 ^ 32) p x (fun h => by have := x.1.toNat_lt; omega)
-  have z3 : x.1.toNat < (oocNext ir plan isl.islandId p x).offs.size := Nat.lt_of_lt_of_le z1 hg.keeps.offs.size
-  have p5 := p4.trans (M.next _ (by omega) (Nat.lt_of_lt_of_le z3 p4.keeps.offs.size))
-  have hsz : (oocNext ir plan isl.islandId p x).offs.size < 2 ^ 32 :=
-    Nat.lt_of_le_of_lt p5.keeps.offs.size (Nat.lt_of_le_of_lt (finish_le ir plan (cold ir plan)).2 F.ids)
-  exact F.thru (.inr (by omega)) (p1.good (Nat.lt_of_le_of_lt (Nat.le_trans hg.keeps.buf.le p4.keeps.buf.le) M.small) M.foot)
-    (ooc_binds ir plan isl.islandId p x z1 hsz) z3 p5
+  have h2 := g.trans (M.next _ (by omega) (Nat.lt_of_lt_of_le hr.2 g.keeps.offs.size))
+  exact (h2.keeps.ends.trans (F.ends (.inr (by omega)))).offs.keep F.ids hr.2
 
 /-- In front of block `i` of an island entered at `s`. -/
 def inIsland (s : ColdSt) (isl : Arm64Island) (i : Nat) : HotSt :=
-  loop (blockNext ir plan isl.islandId isl.endBlk) isl.startBlk (i - isl.startBlk) ⟨s.buf, s.offs, #[], #[]⟩
+  loop (blockNext ir plan isl.islandId isl.endBlk) isl.startBlk (i - isl.startBlk) ⟨s.buf, s.offs, #[], #[], #[], #[], false, false⟩
 
 theorem Fits.inIsland {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {i : Nat} (a1 : isl.startBlk ≤ i) (a2 : i < isl.endBlk)
     (a5 : isl.endBlk ≤ plan.blocks.size) (a4 : Goes i (islandNext ir plan s isl) (cold ir plan)) :
@@ -471,6 +579,10 @@ theorem Fits.inIsland {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {
     CodeBufExtends (blockNext ir plan isl.islandId isl.endBlk i t).buf (fin ir plan).1 ∧
     (blockNext ir plan isl.islandId isl.endBlk i t).offs.size < 2 ^ 32 ∧
     (∀ x ∈ (blockSlots ir plan isl.islandId i t).faults.toList, FaultAt ir plan isl.islandId x) ∧
+    (∀ x ∈ (blockSlots ir plan isl.islandId i t).misses.toList, MissAt ir plan x ∧
+      (fin ir plan).2[x.resumeAfterGuard.toNat]! = (blockSlots ir plan isl.islandId i t).offs[x.resumeAfterGuard.toNat]!) ∧
+    (∀ x ∈ (blockSlots ir plan isl.islandId i t).deopts.toList, DeoptAt ir plan isl.islandId x ∧
+      (fin ir plan).2[x.resumeTarget.toNat]! = (blockSlots ir plan isl.islandId i t).offs[x.resumeTarget.toNat]!) ∧
     (plan.blocks[i]!.blockMaxCu > 0 → OocAt ir plan isl.islandId (t.offs.size.toUInt32, descOf plan i)) := by
   intro t
   have hB := F.blocks
@@ -481,7 +593,7 @@ theorem Fits.inIsland {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {
     rw [show isl.endBlk - isl.startBlk = (i - isl.startBlk) + ((isl.endBlk - (i + 1)) + 1) by omega, loop_split,
       show isl.startBlk + (i - isl.startBlk) = i by omega]
     rfl
-  have k1 := keeps_hot ir plan (X := 2 ^ 32) isl.islandId isl.endBlk (i - isl.startBlk) isl.startBlk ⟨s.buf, s.offs, #[], #[]⟩ (.inr (by omega))
+  have k1 := keeps_hot ir plan (X := 2 ^ 32) isl.islandId isl.endBlk (i - isl.startBlk) isl.startBlk ⟨s.buf, s.offs, #[], #[], #[], #[], false, false⟩ (.inr (by omega))
   have k2 := keeps_hot ir plan (X := i) isl.islandId isl.endBlk (isl.endBlk - (i + 1)) (i + 1) (blockNext ir plan isl.islandId isl.endBlk i t) (.inl (by omega))
   have kb := keeps_block ir plan (X := 2 ^ 32) isl.islandId isl.endBlk i t (by omega)
   rw [← hh] at k2
@@ -498,21 +610,31 @@ theorem Fits.inIsland {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {
   rw [← hh] at mono
   have c6 : (blockNext ir plan isl.islandId isl.endBlk i t).offs.size < 2 ^ 32 := Nat.lt_of_le_of_lt k5.offs.size F.ids
   have hit : i < t.offs.size := by omega
-  refine ⟨k1.buf.wf c5 gs.wf, k1.buf.al gs.al, ?_, k5.ext F.code, c6, fun x hx => F.fault M (mono.1 x hx), fun hcu => F.oocAt M (mono.2 _ ?_)⟩
+  -- a label bound in the block keeps its offset
+  have hq0 := block_queue ir plan isl.islandId isl.endBlk i t (hot_queue ir plan isl.islandId isl.endBlk (i - isl.startBlk) isl.startBlk _
+    (⟨Nat.le_refl _, fun _ => .nil _ _⟩ : Queued s.offs.size ⟨s.buf, s.offs, #[], #[], #[], #[], false, false⟩))
+  have hq := hq0.2 c6
+  have label : ∀ X : UInt32, X ∈ (blockNext ir plan isl.islandId isl.endBlk i t).ids →
+      X ∈ (hot ir plan isl s.buf s.offs).misses.toList.map (·.resumeAfterGuard) ++ (hot ir plan isl s.buf s.offs).deopts.toList.map (·.resumeTarget) →
+      (fin ir plan).2[X.toNat]! = (blockSlots ir plan isl.islandId i t).offs[X.toNat]! := fun X h1 h2 => by
+    have hr := hq.range X h1
+    have k := keeps_hot ir plan (X := X.toNat) isl.islandId isl.endBlk (isl.endBlk - (i + 1)) (i + 1) (blockNext ir plan isl.islandId isl.endBlk i t) (.inr (by omega))
+    rw [← hh] at k
+    exact (F.label M h2).trans (k.offs.keep M.ids hr.2)
+  obtain ⟨-, -, i3, i4⟩ := mem_ids (h := blockNext ir plan isl.islandId isl.endBlk i t)
+  refine ⟨k1.buf.wf c5 gs.wf, k1.buf.al gs.al, ?_, k5.ext F.code, c6, fun x hx => F.fault M (mono.1 x hx),
+    fun x hx => ⟨F.missAt M (mono.2.2.1 x hx), label _ (i3 x hx).2 (List.mem_append_left _ (List.mem_map_of_mem (f := (·.resumeAfterGuard)) (mono.2.2.1 x hx)))⟩,
+    fun x hx => ⟨F.deoptAt M (mono.2.2.2 x hx), label _ (i4 x hx).2 (List.mem_append_right _ (List.mem_map_of_mem (f := (·.resumeTarget)) (mono.2.2.2 x hx)))⟩,
+    fun hcu => F.oocAt M (mono.2.1 _ ?_)⟩
   · refine (k5.offs.keep F.ids (Nat.lt_of_lt_of_le hit kb.offs.size)).trans ?_
-    have ks := keeps_slots ir plan i isl.islandId i (plan.blocks[i]!.endPc.toNat - plan.blocks[i]!.startPc.toNat - 0) 0 (blockHead plan i t)
-    have hz : (blockHead plan i t).offs.size = t.offs.size + 2 := by
-      show (((t.offs.set! i _).push 0).push 0).size = _
-      rw [Array.size_push, Array.size_push, set_size]
-    have e : (blockNext ir plan isl.islandId isl.endBlk i t).offs.size = (blockSlots ir plan isl.islandId i t).offs.size := set_size _ _ _
-    have h3 : (blockHead plan i t).offs.size ≤ (blockSlots ir plan isl.islandId i t).offs.size := ks.offs.size
-    have e2 : ((t.offs.set! i t.buf.bytes.size.toUInt32).push 0).size = t.offs.size + 1 := by rw [Array.size_push, set_size]
-    show ((blockSlots ir plan isl.islandId i t).offs.set! _ _)[i]! = _
-    rw [set_get_ne _ (by rw [e2, small_id (by omega)]; omega)]
-    have c7 : (blockSlots ir plan isl.islandId i t).offs.size < 2 ^ 32 := by rw [← e]; exact c6
-    refine (ks.offs.keep c7 (show i < (blockHead plan i t).offs.size by omega)).trans ?_
-    show (((t.offs.set! i t.buf.bytes.size.toUInt32).push 0).push 0)[i]! = _
-    rw [push_get _ (by rw [Array.size_push, set_size]; omega), push_get _ (by rw [set_size]; exact hit)]
+    have ks := keeps_slices ir plan i isl.islandId i (plan.blocks[i]!.slices.size - 0) 0 (blockHead plan i t)
+    have hz : (blockHead plan i t).offs.size = t.offs.size + 1 := by
+      show ((t.offs.set! i _).push 0).size = _
+      rw [Array.size_push, set_size]
+    show (blockSlots ir plan isl.islandId i t).offs[i]! = _
+    refine (ks.offs.keep c6 (show i < (blockHead plan i t).offs.size by omega)).trans ?_
+    show ((t.offs.set! i t.buf.bytes.size.toUInt32).push 0)[i]! = _
+    rw [push_get _ (by rw [set_size]; exact hit)]
     exact set_get _ hit
   · unfold blockNext
     dsimp only
@@ -541,8 +663,8 @@ theorem block_at {i : Nat} (hi : i < plan.blocks.size) : ∃ isl t, BlockAt ir p
   have M : Mid ir plan s isl := ⟨gs, lo, fun X h1 h2 => a4 X (.inr h1) (.inl h2), b3.good c2 gs, c1,
     Nat.lt_of_le_of_lt b2.keeps.offs.size (Nat.lt_of_le_of_lt b1.keeps.offs.size hids)⟩
   have hsz : s.offs.size ≤ (islandNext ir plan s isl).offs.size := Nat.le_trans b3.keeps.offs.size b2.keeps.offs.size
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := F.inIsland M a1 a2 a5 (a4 i (.inl a2) (.inl (by omega)))
-  refine ⟨isl, Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i, a2, a5, h1, h2, h3, h4, h5, h6, fun hn => ?_, h7⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, hm, hd, h7⟩ := F.inIsland M a1 a2 a5 (a4 i (.inl a2) (.inl (by omega)))
+  refine ⟨isl, Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i, a2, a5, h1, h2, h3, h4, h5, h6, hm, hd, fun hn => ?_, h7⟩
   obtain ⟨-, -, h8, -⟩ := F.inIsland M (show isl.startBlk ≤ i + 1 by omega) hn a5 (a4 (i + 1) (.inl hn) (.inl (by omega)))
   rw [h8]
   unfold Arm64Driver.inIsland

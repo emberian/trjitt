@@ -210,7 +210,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
   have hbd := X.cov.bounds hi
   have hlt := X.cov.wf.numSlots_lt
   have hpc := A.pc
-  obtain ⟨cs, G, o1, x1, -, -, ps, pl⟩ := O
+  obtain ⟨cs, G, o1, x1, -, -, ps, pl, -⟩ := O
   have hok := takes_any cs.pool ht
   obtain ⟨e1, e2, e3⟩ := ooc_cold (plan := plan) (isl := isl) (t := cs) (x := (t.offs.size.toUInt32, descOf plan i)) (by dsimp only; rw [d3]; omega) (by dsimp only; rw [d1, d2]; exact h2)
     (by dsimp only; rw [d1, d2, d3]; exact hok)
@@ -232,7 +232,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
     rcases Nat.eq_zero_or_pos (cold ir plan).stepN.toNat with h0 | h0
     · omega
     · exact UInt32.lt_iff_toNat_lt.mpr h0
-  have hS : HasStepper ir plan := by unfold HasStepper; rw [decide_eq_true hsN]; rfl
+  have hS : HasStepper ir plan := by unfold HasStepper coldUses; rw [ite_eq_left hsN, decide_eq_true hsN]; rfl
   obtain ⟨-, sw, sr, -⟩ := Fits.stepper F R hS base
   have small : (image ir plan).size < 2 ^ 32 := by rw [show (image ir plan).size = (fin ir plan).1.bytes.size from applyArm64Fixups_size _ _]; exact F.code
   have hle := pl.trans (midPool_le ir plan)

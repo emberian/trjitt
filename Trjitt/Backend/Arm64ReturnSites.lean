@@ -23,7 +23,7 @@ open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.MachPlanSliceProofs Trjitt.Bac
 
 variable {ir : PackedIrProg} {plan : MachPlan}
 
-instance : Nonempty (Arm64Island × HotSt) := ⟨⟨⟨0, 0, 0⟩, ⟨CodeBuf.emptyWithCapacity 0 0, #[], #[], #[]⟩⟩⟩
+instance : Nonempty (Arm64Island × HotSt) := ⟨⟨⟨0, 0, 0⟩, ⟨CodeBuf.emptyWithCapacity 0 0, #[], #[], #[], #[], #[], false, false⟩⟩⟩
 
 /-- The island of block `i` and the driver's state in front of the block. -/
 noncomputable def pickAt (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Arm64Island × HotSt :=
@@ -76,7 +76,7 @@ theorem RetSite.addr {cfgS : CfgSummary} (hp : plan = buildMachPlan ir cfgS) (hn
 
 /-- The word behind the `blr` of the stepper's shared call sequence, two words in front of label 19. -/
 def stepAt (ir : PackedIrProg) (plan : MachPlan) (base : BitVec 64) : BitVec 64 :=
-  wordAddr base (wordOf (fin ir plan).2 ((tStep ir plan).2.size + 19).toUInt32 - 2)
+  wordAddr base (wordOf (fin ir plan).2 ((tReplay ir plan).2.size + 19).toUInt32 - 2)
 
 /-- The native stack under a guest call chain; `o` tells the frames the stepper pushed. -/
 noncomputable abbrev stk (ir : PackedIrProg) (plan : MachPlan) (base : BitVec 64) (o : Nat → Bool) : Arm64Rel.Stk := ⟨retAt ir plan base, stepAt ir plan base, o⟩

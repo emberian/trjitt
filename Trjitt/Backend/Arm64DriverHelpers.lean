@@ -66,41 +66,54 @@ abbrev tLoad : Cur := loadHelper plan (tEp ir plan)
 abbrev tStore : Cur := storeHelper plan (tLoad ir plan)
 abbrev tSys : Cur := syscallHelper plan (tStore ir plan)
 abbrev tRet : Cur := returnHelper plan (tSys ir plan)
-abbrev tFault : Cur := faultTable plan (cold ir plan).count (cold ir plan).table (tRet ir plan)
+abbrev tWinLoad : Cur := winLoadHelper plan (cold ir plan).ld (tRet ir plan)
+abbrev tWinStore : Cur := winStoreHelper plan (cold ir plan).wr (tWinLoad ir plan)
+abbrev tFault : Cur := faultTable plan (cold ir plan).count (cold ir plan).table (tWinStore ir plan)
 abbrev tPure : Cur := pureTable plan (cold ir plan).pureN (cold ir plan).pure (tFault ir plan)
 abbrev tStep : Cur := stepTable plan (cold ir plan).stepN (cold ir plan).step (tPure ir plan)
+abbrev tReplay : Cur := deoptTable plan (cold ir plan).deoptN (cold ir plan).deopt (tStep ir plan)
 end
 
 section
 variable (F : Fits ir plan) {X : Nat}
 include F
 
-theorem Fits.fromStep (h : Free plan X [25, 26, 27, 12, 28, 13]) : Ends X (tStep ir plan) (fin ir plan) :=
+theorem Fits.fromReplay (h : Free plan X [25, 26, 27, 12, 28, 13]) : Ends X (tReplay ir plan) (fin ir plan) :=
   (ends_stepper ir plan (fun k hk => h k (List.mem_append_left [27, 12, 28, 13] hk)) _ _ _).trans
     (keeps_callxTail ir plan (fun k hk => h k (List.mem_append_right [25, 26] hk)) _ _ _).ends
 
-theorem Fits.fromPure (h : Free plan X [21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tPure ir plan) (fin ir plan) :=
-  (keeps_stepTable plan (fun k hk => h k (List.mem_append_left [25, 26, 27, 12, 28, 13] hk)) _ _ F.coldGood.step _).ends.trans
+theorem Fits.fromStep (h : Free plan X [23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tStep ir plan) (fin ir plan) :=
+  (keeps_deoptTable plan (fun k hk => h k (List.mem_append_left [25, 26, 27, 12, 28, 13] hk)) _ _ F.coldGood.replay _).ends.trans
+    (F.fromReplay (fun k hk => h k (List.mem_append_right [23, 24] hk)))
+
+theorem Fits.fromPure (h : Free plan X [21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tPure ir plan) (fin ir plan) :=
+  (keeps_stepTable plan (fun k hk => h k (List.mem_append_left [23, 24, 25, 26, 27, 12, 28, 13] hk)) _ _ F.coldGood.step _).ends.trans
     (F.fromStep (fun k hk => h k (List.mem_append_right [21, 22] hk)))
 
-theorem Fits.fromFault (h : Free plan X [19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tFault ir plan) (fin ir plan) :=
-  (keeps_pureTable plan (fun k hk => h k (List.mem_append_left [21, 22, 25, 26, 27, 12, 28, 13] hk)) _ _ (by rw [F.coldGood.pure]; omega) _).ends.trans
+theorem Fits.fromFault (h : Free plan X [19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tFault ir plan) (fin ir plan) :=
+  (keeps_pureTable plan (fun k hk => h k (List.mem_append_left [21, 22, 23, 24, 25, 26, 27, 12, 28, 13] hk)) _ _ (by rw [F.coldGood.pure]; omega) _).ends.trans
     (F.fromPure (fun k hk => h k (List.mem_append_right [19, 20] hk)))
 
-theorem Fits.fromRet (h : Free plan X [17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tRet ir plan) (fin ir plan) :=
-  (keeps_faultTable plan (fun k hk => h k (List.mem_append_left [19, 20, 21, 22, 25, 26, 27, 12, 28, 13] hk)) _ _ (by rw [F.coldGood.table]; omega) _).ends.trans
+theorem Fits.fromWinStore (h : Free plan X [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tWinStore ir plan) (fin ir plan) :=
+  (keeps_faultTable plan (fun k hk => h k (List.mem_append_left [19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13] hk)) _ _ (by rw [F.coldGood.table]; omega) _).ends.trans
     (F.fromFault (fun k hk => h k (List.mem_append_right [17, 18] hk)))
 
-theorem Fits.fromSys (h : Free plan X [11, 17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tSys ir plan) (fin ir plan) :=
+theorem Fits.fromWinLoad (h : Free plan X [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tWinLoad ir plan) (fin ir plan) :=
+  (keeps_winStore plan (h _ (List.mem_cons_self ..)) _ _).ends.trans (F.fromWinStore (fun k hk => h k (List.mem_cons_of_mem _ hk)))
+
+theorem Fits.fromRet (h : Free plan X [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tRet ir plan) (fin ir plan) :=
+  (keeps_winLoad plan (h _ (List.mem_cons_self ..)) _ _).ends.trans (F.fromWinLoad (fun k hk => h k (List.mem_cons_of_mem _ hk)))
+
+theorem Fits.fromSys (h : Free plan X [11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tSys ir plan) (fin ir plan) :=
   (keeps_return plan (h _ (List.mem_cons_self ..)) _).ends.trans (F.fromRet (fun k hk => h k (List.mem_cons_of_mem _ hk)))
 
-theorem Fits.fromStore (h : Free plan X [10, 11, 17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tStore ir plan) (fin ir plan) :=
+theorem Fits.fromStore (h : Free plan X [10, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tStore ir plan) (fin ir plan) :=
   (keeps_syscall plan (h _ (List.mem_cons_self ..)) _).ends.trans (F.fromSys (fun k hk => h k (List.mem_cons_of_mem _ hk)))
 
-theorem Fits.fromLoad (h : Free plan X [9, 10, 11, 17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tLoad ir plan) (fin ir plan) :=
+theorem Fits.fromLoad (h : Free plan X [9, 10, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tLoad ir plan) (fin ir plan) :=
   (keeps_store plan (h _ (List.mem_cons_self ..)) _).ends.trans (F.fromStore (fun k hk => h k (List.mem_cons_of_mem _ hk)))
 
-theorem Fits.fromEp (h : Free plan X [8, 9, 10, 11, 17, 18, 19, 20, 21, 22, 25, 26, 27, 12, 28, 13]) : Ends X (tEp ir plan) (fin ir plan) :=
+theorem Fits.fromEp (h : Free plan X [8, 9, 10, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 12, 28, 13]) : Ends X (tEp ir plan) (fin ir plan) :=
   (keeps_load plan (h _ (List.mem_cons_self ..)) _).ends.trans (F.fromLoad (fun k hk => h k (List.mem_cons_of_mem _ hk)))
 
 omit F in
@@ -121,8 +134,19 @@ theorem Fits.tailSys : InTail (plan := plan) (tSys ir plan) :=
   F.tailStore.next (keeps_syscall plan (free_big [10] _ (List.mem_singleton.mpr rfl)) _) (Nat.lt_of_le_of_lt (F.fromSys (free_big _)).le F.code)
 theorem Fits.tailRet : InTail (plan := plan) (tRet ir plan) :=
   F.tailSys.next (keeps_return plan (free_big [11] _ (List.mem_singleton.mpr rfl)) _) (Nat.lt_of_le_of_lt (F.fromRet (free_big _)).le F.code)
+theorem Fits.tailWinLoad : InTail (plan := plan) (tWinLoad ir plan) :=
+  F.tailRet.next (keeps_winLoad plan (free_big [15] _ (List.mem_singleton.mpr rfl)) _ _) (Nat.lt_of_le_of_lt (F.fromWinLoad (free_big _)).le F.code)
+theorem Fits.tailWinStore : InTail (plan := plan) (tWinStore ir plan) :=
+  F.tailWinLoad.next (keeps_winStore plan (free_big [16] _ (List.mem_singleton.mpr rfl)) _ _) (Nat.lt_of_le_of_lt (F.fromWinStore (free_big _)).le F.code)
 theorem Fits.tailFault : InTail (plan := plan) (tFault ir plan) :=
-  F.tailRet.next (keeps_faultTable plan (free_big _) _ _ (by rw [F.coldGood.table]; omega) _) (Nat.lt_of_le_of_lt (F.fromFault (free_big _)).le F.code)
+  F.tailWinStore.next (keeps_faultTable plan (free_big _) _ _ (by rw [F.coldGood.table]; omega) _) (Nat.lt_of_le_of_lt (F.fromFault (free_big _)).le F.code)
+
+theorem Fits.tailPure : InTail (plan := plan) (tPure ir plan) :=
+  F.tailFault.next (keeps_pureTable plan (free_big _) _ _ (by rw [F.coldGood.pure]; omega) _) (Nat.lt_of_le_of_lt (F.fromPure (free_big _)).le F.code)
+theorem Fits.tailStep : InTail (plan := plan) (tStep ir plan) :=
+  F.tailPure.next (keeps_stepTable plan (free_big _) _ _ F.coldGood.step _) (Nat.lt_of_le_of_lt (F.fromStep (free_big _)).le F.code)
+theorem Fits.tailReplay : InTail (plan := plan) (tReplay ir plan) :=
+  F.tailStep.next (keeps_deoptTable plan (free_big _) _ _ F.coldGood.replay _) (Nat.lt_of_le_of_lt (F.fromReplay (free_big _)).le F.code)
 
 /-! ## The helpers -/
 
@@ -215,8 +239,21 @@ theorem Fits.faults (h : (cold ir plan).count > 0) : Placed ir plan 17 (emitArm6
   rw [ite_eq_left h] at e17 e18 big
   have k18 := fun Y (hY : (fid plan 18).toNat ≠ Y) p => keeps_table plan (X := Y) (p := p) 18 hY _ ht
   have n := fun k : UInt32 => free_big (plan := plan) [k] k (List.mem_singleton.mpr rfl)
-  refine ⟨F.put (by decide) F.tailRet ((k18 _ (F.free 17 [18] (by decide) 18 (List.mem_singleton.mpr rfl)) _).ends.trans e17), F.put (by decide) ?_ e18⟩
-  exact F.tailRet.next (keeps_put (.refl _ _) _ (emitArm64FaultTableHelper · _ _) (n 17)) (Nat.lt_of_le_of_lt (Nat.le_trans (k18 _ (n 18) _).buf.le big.le) F.code)
+  refine ⟨F.put (by decide) F.tailWinStore ((k18 _ (F.free 17 [18] (by decide) 18 (List.mem_singleton.mpr rfl)) _).ends.trans e17), F.put (by decide) ?_ e18⟩
+  exact F.tailWinStore.next (keeps_put (.refl _ _) _ (emitArm64FaultTableHelper · _ _) (n 17)) (Nat.lt_of_le_of_lt (Nat.le_trans (k18 _ (n 18) _).buf.le big.le) F.code)
+
+/-- **The window resolvers**, for programs that check a window. -/
+theorem Fits.winLoad (h : (cold ir plan).ld = true) : Placed ir plan 15 (fun b => emitArm64ResolveWindowExtHelper (emitArm64ExtFast b false) false) := by
+  refine F.put (by decide) F.tailRet ?_
+  have e := F.fromWinLoad (F.free 15 _ (by decide))
+  unfold tWinLoad winLoadHelper at e
+  rwa [ite_eq_left h] at e
+
+theorem Fits.winStore (h : (cold ir plan).wr = true) : Placed ir plan 16 (fun b => emitArm64ResolveWindowExtHelper (emitArm64ExtFast b true) true) := by
+  refine F.put (by decide) F.tailWinLoad ?_
+  have e := F.fromWinStore (F.free 16 _ (by decide))
+  unfold tWinStore winStoreHelper at e
+  rwa [ite_eq_left h] at e
 
 /-- **The table of pure out-of-compute exits and its dispatcher.** -/
 theorem Fits.pures (h : (cold ir plan).pureN > 0) : Placed ir plan 19 (emitArm64OocPureHelper · (fid plan 20) (fid plan 1)) ∧
@@ -249,6 +286,8 @@ end
 #trjitt_verify_axioms Fits.overrun
 #trjitt_verify_axioms Fits.faults
 #trjitt_verify_axioms Fits.pures
+#trjitt_verify_axioms Fits.winLoad
+#trjitt_verify_axioms Fits.winStore
 #trjitt_verify_axioms Fits.prologue
 
 end Trjitt.Backend.Arm64Driver

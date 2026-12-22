@@ -13,6 +13,8 @@ kept, and the fault and pure tables only appended to.
 namespace Trjitt.Backend.Arm64Driver
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
+open Trjitt.Emit.Arm64Encoder
+open Trjitt.Backend.Arm64IsaLemmas (xTmp1)
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim
 open_private Trjitt.Backend.Arm64Emit.pushFaultTableEntry Trjitt.Backend.Arm64Emit.pushTableU32LE from Trjitt.Backend.Arm64Emit
 
@@ -44,11 +46,13 @@ structure Good (t : ColdSt) : Prop where
   table : t.table.size = 8 * t.count.toNat
   pure  : t.pure.size = 8 * t.pureN.toNat
   -- each entry has a stub of two words or more
-  room  : t.table.size + t.pure.size + 8 * t.stepN.toNat ≤ t.buf.bytes.size
+  room  : t.table.size + t.pure.size + 8 * t.stepN.toNat + 8 * t.deoptN.toNat ≤ t.buf.bytes.size
   steps : t.step.size = 12 * t.stepN.toNat
+  replays : t.deopt.size = 12 * t.deoptN.toNat
   dict  : t.pool.words.size < 2 ^ 32 → ColdOp.Dict t.pool
 
 theorem Good.step {t : ColdSt} (h : Good t) : t.step.size % 4 = 0 := by rw [h.steps]; omega
+theorem Good.replay {t : ColdSt} (h : Good t) : t.deopt.size % 4 = 0 := by rw [h.replays]; omega
 
 /-- `t` was reached from `s` without binding `X`. -/
 structure Goes (X : Nat) (s t : ColdSt) : Prop where
@@ -57,12 +61,13 @@ structure Goes (X : Nat) (s t : ColdSt) : Prop where
   pure  : CodeBuf.IsPrefix s.pure t.pure
   step  : CodeBuf.IsPrefix s.step t.step
   pool  : ColdOp.PoolLe s.pool t.pool
+  deopt : CodeBuf.IsPrefix s.deopt t.deopt
   good  : t.buf.bytes.size < 2 ^ 32 → Good s → Good t
 
-theorem Goes.refl (X : Nat) (s : ColdSt) : Goes X s s := ⟨.refl _ _, .refl _, .refl _, .refl _, .refl _, fun _ => id⟩
+theorem Goes.refl (X : Nat) (s : ColdSt) : Goes X s s := ⟨.refl _ _, .refl _, .refl _, .refl _, .refl _, .refl _, fun _ => id⟩
 
 theorem Goes.trans {X : Nat} {s t u : ColdSt} (h1 : Goes X s t) (h2 : Goes X t u) : Goes X s u :=
-  ⟨h1.keeps.trans h2.keeps, h1.table.trans h2.table, h1.pure.trans h2.pure, h1.step.trans h2.step, h1.pool.trans h2.pool,
+  ⟨h1.keeps.trans h2.keeps, h1.table.trans h2.table, h1.pure.trans h2.pure, h1.step.trans h2.step, h1.pool.trans h2.pool, h1.deopt.trans h2.deopt,
     fun h g => h2.good h (h1.good (Nat.lt_of_le_of_lt h2.keeps.buf.le h) g)⟩
 
 theorem goes_fold {α : Type} {g : ColdSt → α → ColdSt} {id : α → Nat} {X : Nat} (l : List α)
@@ -123,12 +128,12 @@ theorem faultStep_fold (isl : UInt32) (l : List QueuedFaultStub) : ∀ t : ColdS
 theorem goes_fault (isl : UInt32) (X : Nat) (t : ColdSt) (x : QueuedFaultStub) (hX : x.targetId.toNat ≠ X) :
     Goes X t (faultStep ir plan isl t x) := by
   have k := keeps_fault (coldEnv ir plan isl) (fid plan 17) (t.buf, t.offs, t.table, t.count) x hX
-  refine ⟨k, ?_, .refl _, .refl _, .refl _, fun hs g => ?_⟩
+  refine ⟨k, ?_, .refl _, .refl _, .refl _, .refl _, fun hs g => ?_⟩
   · unfold faultStep faultNext
     split
     · exact entry_prefix _ _ _ _ _ _
     · exact .refl _
-  · refine ⟨k.buf.wf hs g.wf, k.buf.al g.al, ?_, g.pure, ?_, g.steps, g.dict⟩
+  · refine ⟨k.buf.wf hs g.wf, k.buf.al g.al, ?_, g.pure, ?_, g.steps, g.replays, g.dict⟩
     all_goals
       revert hs
       unfold faultStep faultNext
@@ -208,6 +213,25 @@ theorem Ids.append {lo mid hi : Nat} {a b : List UInt32} (h1 : Ids lo mid a) (h2
 theorem Ids.perm {lo hi : Nat} {a b : List UInt32} (h : Ids lo hi a) (p : a.Perm b) : Ids lo hi b :=
   ⟨(p.map _).nodup_iff.mp h.nodup, fun x hx => h.range x (p.mem_iff.mpr hx)⟩
 
+theorem Ids.once {lo hi : Nat} {l : List UInt32} (h : Ids lo hi l) (a : UInt32) : l.count a ≤ 1 :=
+  List.nodup_iff_count.mp ((List.pairwise_map.mp h.nodup).imp fun h e => h (congrArg _ e)) a
+
+/-- Two parts of the ids have none in common. -/
+theorem Ids.apart {lo hi : Nat} {l A B : List UInt32} (h : Ids lo hi l) (hc : ∀ a, A.count a + B.count a ≤ l.count a) : ∀ x ∈ A, ∀ y ∈ B, x.toNat ≠ y.toNat := by
+  intro x hx y hy e
+  obtain rfl := UInt32.toNat_inj.mp e
+  have h1 := List.count_pos_iff.mpr hx
+  have h2 := List.count_pos_iff.mpr hy
+  have h3 := hc x
+  have h4 := h.once x
+  omega
+
+theorem Ids.part {lo hi : Nat} {l A : List UInt32} (h : Ids lo hi l) (hc : ∀ a, A.count a ≤ l.count a) : Ids lo hi A where
+  nodup := by
+    have : A.Nodup := List.nodup_iff_count.mpr fun a => Nat.le_trans (hc a) (h.once a)
+    exact List.pairwise_map.mpr (this.imp fun hn e => hn (UInt32.toNat_inj.mp e))
+  range x hx := h.range x (List.count_pos_iff.mp (Nat.lt_of_lt_of_le (List.count_pos_iff.mpr hx) (hc x)))
+
 /-- `r` extends the table `o` and the queue `q` by fresh ids. -/
 def Extends (o : Array UInt32) (q : Array QueuedFaultStub) (r : Array UInt32 × Array QueuedFaultStub) : Prop :=
   (∀ X, KeepsO X o r.1) ∧ ∃ new : List QueuedFaultStub, r.2.toList = q.toList ++ new ∧
@@ -266,6 +290,39 @@ theorem grew_ooc (b : CodeBuf) (ir : PackedIrProg) (e : EmitEnv) (d : ColdOocBlo
 section Phases
 variable (ir : PackedIrProg) (plan : MachPlan)
 
+/-- A native replay with fault stubs of its own, behind the binding of its id. -/
+theorem goes_native (isl : UInt32) {X : Nat} {t : ColdSt} {o : Array UInt32} (o1 : KeepsO X t.offs o) {c : Array TrapTargets × Array UInt32 × Array QueuedFaultStub}
+    (hE : Extends o #[] c.2) {b : CodeBuf} (gb : Grew t.buf b) {pool : ColdOp.ColdPool} (hp : ColdOp.PoolLe t.pool pool) :
+    let f := emitFaultStubs (coldEnv ir plan isl) (fid plan 17) c.2.2 b c.2.1 t.table t.count
+    Goes X t { t with offs := f.2.1, pool := pool, buf := f.1, table := f.2.2.1, count := f.2.2.2 } := by
+  obtain ⟨k, new, e1, e2⟩ := hE
+  have e1 : c.2.2.toList = new := e1
+  let s1 : ColdSt := { t with offs := c.2.1, buf := b, pool := pool }
+  have key : ∀ Y, (∀ y ∈ new, y.targetId.toNat ≠ Y) → Goes Y s1 (new.foldl (faultStep ir plan isl) s1) := fun Y hY =>
+    goes_fold (id := fun y => y.targetId.toNat) new (fun s y _ h => goes_fault ir plan isl Y s y h) hY s1
+  dsimp only
+  rw [faultStubs_eq, e1]
+  have es := faultStep_fold ir plan isl new s1
+  dsimp only at es
+  obtain ⟨Y, hY⟩ : ∃ Y, ∀ y ∈ new, y.targetId.toNat ≠ Y := by
+    refine ⟨2 ^ 32, fun y _ h => ?_⟩
+    have := y.targetId.toNat_lt; omega
+  have g0 := key Y hY
+  rw [es] at g0
+  refine ⟨⟨gb.trans g0.keeps.buf, Nat.le_trans (o1.trans (k X)).size g0.keeps.offs.size, fun hs hx => ?_⟩, g0.table, g0.pure, g0.step, hp.trans g0.pool, g0.deopt, fun hs g => g0.good hs ?_⟩
+  · have hz := g0.keeps.offs.size
+    have hz' := (k X).size
+    have hz'' := o1.size
+    have hx' : X < t.offs.size := hx
+    have g1 := key X (fun y hy => by
+      obtain ⟨n, a, b, h⟩ := e2 y hy
+      rw [h, small_id (Nat.lt_trans b (Nat.lt_of_le_of_lt hz hs))]
+      omega)
+    rw [es] at g1
+    exact ((o1.trans (k X)).trans g1.keeps.offs).keep hs hx
+  · have h1 : s1.buf.bytes.size < 2 ^ 32 := Nat.lt_of_le_of_lt g0.keeps.buf.le hs
+    exact ⟨gb.wf h1 g.wf, gb.al g.al, g.table, g.pure, Nat.le_trans g.room gb.le, g.steps, g.replays, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
+
 theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlockDesc) (hX : x.1.toNat ≠ X) :
     Goes X t (oocNext ir plan isl t x) := by
   have o1 : KeepsO X t.offs (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32) := (KeepsO.refl _ _).set _ hX
@@ -274,70 +331,97 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
   split
   · -- cost one: an entry of the fault table
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.count (fid plan 17)
-    refine ⟨⟨g1, o1⟩, entry_prefix _ _ _ _ _ _, .refl _, .refl _, .refl _, fun hs g => ?_⟩
+    refine ⟨⟨g1, o1⟩, entry_prefix _ _ _ _ _ _, .refl _, .refl _, .refl _, .refl _, fun hs g => ?_⟩
     have := g.room; have := g.table
     have hs' : (emitArm64CompactIdxJump t.buf t.count (fid plan 17)).bytes.size < 2 ^ 32 := hs
-    refine ⟨g1.wf hs g.wf, g1.al g.al, ?_, g.pure, ?_, g.steps, g.dict⟩
+    refine ⟨g1.wf hs g.wf, g1.al g.al, ?_, g.pure, ?_, g.steps, g.replays, g.dict⟩
     · show (entryOf t.table _ _ _ _ _).size = 8 * (t.count + 1).toNat
       rw [entry_size, next_count (m := 0) (by omega) hs']; omega
-    · show (entryOf t.table _ _ _ _ _).size + t.pure.size + 8 * t.stepN.toNat ≤ (emitArm64CompactIdxJump t.buf t.count (fid plan 17)).bytes.size
+    · show (entryOf t.table _ _ _ _ _).size + t.pure.size + 8 * t.stepN.toNat + 8 * t.deoptN.toNat ≤ (emitArm64CompactIdxJump t.buf t.count (fid plan 17)).bytes.size
       rw [entry_size]; omega
   split
   · -- pure: an entry of the pure table
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.pureN (fid plan 19)
-    refine ⟨⟨g1, o1⟩, .refl _, (word_prefix _ _).trans (word_prefix _ _), .refl _, .refl _, fun hs g => ?_⟩
+    refine ⟨⟨g1, o1⟩, .refl _, (word_prefix _ _).trans (word_prefix _ _), .refl _, .refl _, .refl _, fun hs g => ?_⟩
     have := g.room; have := g.pure
     have hs' : (emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)).bytes.size < 2 ^ 32 := hs
-    refine ⟨g1.wf hs g.wf, g1.al g.al, g.table, ?_, ?_, g.steps, g.dict⟩
+    refine ⟨g1.wf hs g.wf, g1.al g.al, g.table, ?_, ?_, g.steps, g.replays, g.dict⟩
     · show (pushTableU32LE (pushTableU32LE t.pure _) _).size = 8 * (t.pureN + 1).toNat
       rw [word_size, word_size, next_count (m := 0) (by omega) hs']; omega
-    · show t.table.size + (pushTableU32LE (pushTableU32LE t.pure _) _).size + 8 * t.stepN.toNat ≤ (emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)).bytes.size
+    · show t.table.size + (pushTableU32LE (pushTableU32LE t.pure _) _).size + 8 * t.stepN.toNat + 8 * t.deoptN.toNat ≤ (emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)).bytes.size
       rw [word_size, word_size]; omega
   split
   · -- a run of the shared stepper
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.stepN (fid plan 21)
     have hp := ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat
-    refine ⟨⟨g1, o1⟩, .refl _, .refl _, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), hp, fun hs g => ?_⟩
+    refine ⟨⟨g1, o1⟩, .refl _, .refl _, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), hp, .refl _, fun hs g => ?_⟩
     have := g.room; have hst := g.steps
     have hs' : (emitArm64CompactIdxJump t.buf t.stepN (fid plan 21)).bytes.size < 2 ^ 32 := hs
     have hn : (t.stepN + 1).toNat = t.stepN.toNat + 1 := next_count (m := 0) (by omega) hs'
-    refine ⟨g1.wf hs g.wf, g1.al g.al, g.table, g.pure, ?_, ?_, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
-    · show t.table.size + t.pure.size + 8 * (t.stepN + 1).toNat ≤ (emitArm64CompactIdxJump t.buf t.stepN (fid plan 21)).bytes.size
+    refine ⟨g1.wf hs g.wf, g1.al g.al, g.table, g.pure, ?_, ?_, g.replays, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
+    · show t.table.size + t.pure.size + 8 * (t.stepN + 1).toNat + 8 * t.deoptN.toNat ≤ (emitArm64CompactIdxJump t.buf t.stepN (fid plan 21)).bytes.size
       rw [hn]; omega
     · show (pushTableU32LE (pushTableU32LE (pushTableU32LE t.step _) _) _).size = 12 * (t.stepN + 1).toNat
       rw [word_size, word_size, word_size, hn]; omega
   · -- a native replay, with stubs of its own
-    generalize hc : allocColdFaults ir (coldEnv ir plan isl) x.2.startPc.toNat x.2.endPc.toNat 0 (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32) = c
-    have hE : Extends (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32) #[] c.2 := by rw [← hc]; exact coldFaults_extends _ _ _ _ _ _ _ _ _ _
-    obtain ⟨k, new, e1, e2⟩ := hE
-    have e1 : c.2.2.toList = new := e1
-    have hp := ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat
-    have gb := grew_ooc t.buf ir ((coldEnv ir plan isl).withTraps x.2.startPc.toNat c.1) x.2
-    let s1 : ColdSt := { t with offs := c.2.1, buf := emitColdOocBlockToBuf t.buf ir ((coldEnv ir plan isl).withTraps x.2.startPc.toNat c.1) x.2,
-                                pool := (t.pool.appendAt ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat).1 }
-    have key : ∀ Y, (∀ y ∈ new, y.targetId.toNat ≠ Y) → Goes Y s1 (new.foldl (faultStep ir plan isl) s1) := fun Y hY =>
-      goes_fold (id := fun y => y.targetId.toNat) new (fun s y _ h => goes_fault ir plan isl Y s y h) hY s1
-    rw [faultStubs_eq, e1]
-    have es := faultStep_fold ir plan isl new s1
-    dsimp only at es
-    obtain ⟨Y, hY⟩ : ∃ Y, ∀ y ∈ new, y.targetId.toNat ≠ Y := by
-      refine ⟨2 ^ 32, fun y _ h => ?_⟩
-      have := y.targetId.toNat_lt; omega
-    have g0 := key Y hY
-    rw [es] at g0
-    refine ⟨⟨gb.trans g0.keeps.buf, Nat.le_trans (o1.trans (k X)).size g0.keeps.offs.size, fun hs hx => ?_⟩, g0.table, g0.pure, g0.step, hp.trans g0.pool, fun hs g => g0.good hs ?_⟩
-    · have hz := g0.keeps.offs.size
-      have hz' := (k X).size
-      have hz'' := o1.size
-      have hx' : X < t.offs.size := hx
-      have g1 := key X (fun y hy => by
-        obtain ⟨n, a, b, h⟩ := e2 y hy
-        rw [h, small_id (Nat.lt_trans b (Nat.lt_of_le_of_lt hz hs))]
-        omega)
-      rw [es] at g1
-      exact ((o1.trans (k X)).trans g1.keeps.offs).keep hs hx
-    · have h1 : s1.buf.bytes.size < 2 ^ 32 := Nat.lt_of_le_of_lt g0.keeps.buf.le hs
-      exact ⟨gb.wf h1 g.wf, gb.al g.al, g.table, g.pure, Nat.le_trans g.room gb.le, g.steps, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
+    exact goes_native ir plan isl (c := allocColdFaults ir (coldEnv ir plan isl) x.2.startPc.toNat x.2.endPc.toNat 0 (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32))
+      o1 (coldFaults_extends _ _ _ _ _ _ _ _ _ _) (grew_ooc _ _ _ _) (ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat)
+
+/-! ## The stubs of the window checks -/
+
+omit ir in
+theorem goes_miss (X : Nat) (t : ColdSt) (x : QueuedWinMiss) (hX : x.targetId.toNat ≠ X) : Goes X t (missNext plan t x) := by
+  have g1 : Grew t.buf (missNext plan t x).buf := by unfold missNext; dsimp only; infer_instance
+  exact ⟨⟨g1, (KeepsO.refl _ _).set _ hX⟩, .refl _, .refl _, .refl _, .refl _, .refl _,
+    fun hs g => ⟨g1.wf hs g.wf, g1.al g.al, g.table, g.pure, Nat.le_trans g.room g1.le, g.steps, g.replays, g.dict⟩⟩
+
+theorem deoptStub_grows (b : CodeBuf) (i t : UInt32) :
+    Grew b (emitArm64CompactDeoptStub b i t) ∧ b.bytes.size + 8 ≤ (emitArm64CompactDeoptStub b i t).bytes.size := by
+  refine ⟨by unfold emitArm64CompactDeoptStub; infer_instance, ?_⟩
+  unfold emitArm64CompactDeoptStub
+  simp only [emitArm64Word_size, emitBlToTarget, emitFixupWord_size]
+  have : Grew (b.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))) (emitMovImm64ToBuf (b.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))) xTmp1 i.toUInt64) := inferInstance
+  have := this.le
+  rw [emitArm64Word_size] at this
+  omega
+
+theorem grew_deoptGo (ir : PackedIrProg) (e : EmitEnv) (sl : MachSlice) (r : UInt32) :
+    ∀ (fuel : Nat) (b : CodeBuf) (pc : Nat), Grew b (emitColdDeoptSliceToBuf.go ir e sl r b pc fuel) := by
+  intro fuel
+  induction fuel with
+  | zero => intro b pc; unfold emitColdDeoptSliceToBuf.go; infer_instance
+  | succ n ih =>
+    intro b pc
+    unfold emitColdDeoptSliceToBuf.go
+    dsimp only
+    split
+    · infer_instance
+    · exact Grew.trans (by infer_instance) (ih _ _)
+
+theorem goes_deopt (isl : UInt32) (X : Nat) (t : ColdSt) (x : QueuedDeoptSlice) (hX : x.targetId.toNat ≠ X) : Goes X t (deoptNext ir plan isl t x) := by
+  have o1 : KeepsO X t.offs (t.offs.set! x.targetId.toNat t.buf.bytes.size.toUInt32) := (KeepsO.refl _ _).set _ hX
+  have hp := ColdOp.poolLe_appendRun t.pool ir x.slice.startPc.toNat (linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat) 0
+  unfold deoptNext
+  dsimp only
+  split
+  · obtain ⟨g1, g2⟩ := deoptStub_grows t.buf t.deoptN (fid plan 23)
+    have g3 : Grew (emitArm64CompactDeoptStub t.buf t.deoptN (fid plan 23)) (emitBToTarget (if linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat < x.slice.endPc.toNat then
+        emitOpToBuf (emitArm64CompactDeoptStub t.buf t.deoptN (fid plan 23)) (coldEnv ir plan isl) (linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat)
+          (ir.getSlot (linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat)) else emitArm64CompactDeoptStub t.buf t.deoptN (fid plan 23)) x.resumeTarget) := by infer_instance
+    have g4 := g1.trans g3
+    have hle := g3.le
+    refine ⟨⟨g4, o1⟩, .refl _, .refl _, .refl _, hp, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), fun hs g => ?_⟩
+    have := g.room; have hst := g.replays
+    dsimp only at hs
+    have hn : (t.deoptN + 1).toNat = t.deoptN.toNat + 1 := next_count (m := 0) (by omega) hs
+    refine ⟨g4.wf hs g.wf, g4.al g.al, g.table, g.pure, ?_, g.steps, ?_, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
+    · show t.table.size + t.pure.size + 8 * t.stepN.toNat + 8 * (t.deoptN + 1).toNat ≤ _
+      rw [hn]; dsimp only; omega
+    · show (pushTableU32LE (pushTableU32LE (pushTableU32LE t.deopt _) _) _).size = 12 * (t.deoptN + 1).toNat
+      rw [word_size, word_size, word_size, hn]; omega
+  · exact goes_native ir plan isl (c := allocColdFaults ir (coldEnv ir plan isl) x.slice.startPc.toNat x.slice.endPc.toNat (x.blockMaxCu - x.slice.cuConsumedBefore.toNat)
+        (t.offs.set! x.targetId.toNat t.buf.bytes.size.toUInt32)) o1 (coldFaults_extends _ _ _ _ _ _ _ _ _ _)
+      (b := emitColdDeoptSliceToBuf t.buf ir _ x.slice x.resumeTarget) (grew_deoptGo _ _ _ _ _ _ _) hp
 
 end Phases
 
@@ -346,67 +430,121 @@ end Phases
 section Phases
 variable (ir : PackedIrProg) (plan : MachPlan)
 
-/-- The ids a run of blocks has queued: once each, all from `lo` on. -/
-def Queued (lo : Nat) (t : HotSt) : Prop :=
-  lo ≤ t.offs.size ∧
-  (t.offs.size < 2 ^ 32 → Ids lo t.offs.size (t.faults.toList.map (·.targetId) ++ t.ooc.toList.map (·.1)))
+/-- The ids an emitter has queued stubs for, and the labels those stubs go back to. -/
+def SlotSt.ids (t : SlotSt) : List UInt32 :=
+  t.faults.toList.map (·.targetId) ++ (t.misses.toList.map (·.targetId) ++ (t.misses.toList.map (·.resumeAfterGuard) ++
+    (t.deopts.toList.map (·.targetId) ++ t.deopts.toList.map (·.resumeTarget))))
 
-/-- One slot queues fresh ids. -/
-theorem slot_queue (isl : UInt32) (bi k : Nat) (t : SlotSt) :
-    Extends t.offs t.faults ((slotNext ir plan isl bi k t).offs, (slotNext ir plan isl bi k t).faults) ∧
-    ∀ L lo, lo ≤ t.offs.size → ((slotNext ir plan isl bi k t).offs.size < 2 ^ 32 →
-      Ids lo t.offs.size (t.faults.toList.map (·.targetId) ++ L) →
-      Ids lo (slotNext ir plan isl bi k t).offs.size ((slotNext ir plan isl bi k t).faults.toList.map (·.targetId) ++ L)) := by
+def HotSt.ids (t : HotSt) : List UInt32 :=
+  t.faults.toList.map (·.targetId) ++ (t.misses.toList.map (·.targetId) ++ (t.misses.toList.map (·.resumeAfterGuard) ++
+    (t.deopts.toList.map (·.targetId) ++ t.deopts.toList.map (·.resumeTarget)))) ++ t.ooc.toList.map (·.1)
+
+/-- They occur once each, all from `lo` on. -/
+def Queued (lo : Nat) (t : HotSt) : Prop := lo ≤ t.offs.size ∧ (t.offs.size < 2 ^ 32 → Ids lo t.offs.size t.ids)
+
+/-- `u` was reached from `t` by queueing fresh ids. -/
+structure Queues (t u : SlotSt) : Prop where
+  size   : t.offs.size ≤ u.offs.size
+  faults : ∀ x ∈ t.faults.toList, x ∈ u.faults.toList
+  misses : ∀ x ∈ t.misses.toList, x ∈ u.misses.toList
+  deopts : ∀ x ∈ t.deopts.toList, x ∈ u.deopts.toList
+  ids    : ∀ L lo, lo ≤ t.offs.size → u.offs.size < 2 ^ 32 → Ids lo t.offs.size (t.ids ++ L) → Ids lo u.offs.size (u.ids ++ L)
+
+theorem Queues.refl (t : SlotSt) : Queues t t := ⟨Nat.le_refl _, fun _ h => h, fun _ h => h, fun _ h => h, fun _ _ _ _ h => h⟩
+
+theorem Queues.trans {t u v : SlotSt} (h1 : Queues t u) (h2 : Queues u v) : Queues t v where
+  size := Nat.le_trans h1.size h2.size
+  faults x h := h2.faults x (h1.faults x h)
+  misses x h := h2.misses x (h1.misses x h)
+  deopts x h := h2.deopts x (h1.deopts x h)
+  ids L lo hlo hs h := h2.ids L lo (Nat.le_trans hlo h1.size) hs (h1.ids L lo hlo (Nat.lt_of_le_of_lt h2.size hs) h)
+
+/-- Queueing `new` fresh ids, in any order. -/
+theorem Queues.of_perm {t u : SlotSt} {n : Nat} (hz : u.offs.size = t.offs.size + n) (h1 : ∀ x ∈ t.faults.toList, x ∈ u.faults.toList)
+    (h2 : ∀ x ∈ t.misses.toList, x ∈ u.misses.toList) (h3 : ∀ x ∈ t.deopts.toList, x ∈ u.deopts.toList)
+    (h : ∀ a, u.ids.count a = t.ids.count a + ((List.range' t.offs.size n).map (·.toUInt32)).count a) : Queues t u where
+  size := by omega
+  faults := h1
+  misses := h2
+  deopts := h3
+  ids L lo hlo hs hi := by
+    rw [hz] at hs ⊢
+    refine (hi.append (fresh_ids _ _ hs) hlo (Nat.le_add_right _ _)).perm (List.perm_iff_count.mpr fun a => ?_)
+    simp only [List.count_append, h a]
+    omega
+
+theorem loop_queues {g : Nat → SlotSt → SlotSt} (h : ∀ k t, Queues t (g k t)) : ∀ (n k : Nat) (t : SlotSt), Queues t (loop g k n t)
+  | 0, _, _ => .refl _
+  | n + 1, k, t => (h k t).trans (loop_queues h n (k + 1) _)
+
+theorem queues_slot (isl : UInt32) (bi stop k : Nat) (t : SlotSt) : Queues t (slotNext ir plan isl bi stop k t) := by
   unfold slotNext
   split
-  · refine ⟨allocFaults_extends _ _ _ _ _ _, fun L lo hlo hs h => ?_⟩
-    dsimp only at hs ⊢
-    unfold slotTraps at hs ⊢
-    obtain ⟨s1, new, s2, s3⟩ := allocFaults_spec (slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot t.pc)) t.pc
+  · obtain ⟨s1, new, s2, s3⟩ := allocFaults_spec (slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot t.pc)) t.pc
       (if plan.blocks[bi]!.blockMaxCu.toNat ≥ trapUsed (ir.getSlot t.pc) t.cu then plan.blocks[bi]!.blockMaxCu.toNat - trapUsed (ir.getSlot t.pc) t.cu else 0)
       (baseEnv ir plan).sharedTraps t.offs t.faults
-    rw [s1] at hs ⊢
-    rw [s2, List.map_append, s3]
-    have := h.append (fresh_ids _ _ hs) hlo (Nat.le_add_right _ _)
-    refine this.perm ?_
-    rw [List.append_assoc, List.append_assoc]
-    exact List.Perm.append_left _ List.perm_append_comm
-  · exact ⟨.refl _ _, fun _ _ _ _ h => h⟩
+    split <;>
+      exact .of_perm s1 (fun x hx => by dsimp only [slotTraps]; rw [s2]; exact List.mem_append_left _ hx) (fun _ h => h) (fun _ h => h) (fun a => by
+        dsimp only [SlotSt.ids, slotTraps]
+        rw [s2, List.map_append, s3]
+        simp only [List.count_append]
+        omega)
+  · exact .refl _
 
-theorem slots_queue (isl : UInt32) (bi : Nat) : ∀ (n k : Nat) (t : SlotSt),
-    let u := loop (slotNext ir plan isl bi) k n t
-    Extends t.offs t.faults (u.offs, u.faults) ∧
-    ∀ L lo, lo ≤ t.offs.size → (u.offs.size < 2 ^ 32 → Ids lo t.offs.size (t.faults.toList.map (·.targetId) ++ L) →
-      Ids lo u.offs.size (u.faults.toList.map (·.targetId) ++ L)) := by
-  intro n
-  induction n with
-  | zero => intro k t; exact ⟨.refl _ _, fun _ _ _ _ h => h⟩
-  | succ n ih =>
-    intro k t
-    obtain ⟨a1, a2⟩ := slot_queue ir plan isl bi k t
-    obtain ⟨b1, b2⟩ := ih (k + 1) (slotNext ir plan isl bi k t)
-    have h1 := (a1.1 0).size
-    have h2 := (b1.1 0).size
-    refine ⟨a1.trans b1, fun L lo hlo hs h => b2 L lo (Nat.le_trans hlo h1) hs (a2 L lo hlo (Nat.lt_of_le_of_lt h2 hs) h)⟩
+omit ir plan in
+theorem queues_guard (tbl : Nat) (d : UInt32) (t : SlotSt) (g : WindowGuardPlan) : Queues t (guardAt tbl d t g) := by
+  have e : (List.range' t.offs.size 2).map (·.toUInt32) = [t.offs.size.toUInt32, (t.offs.size + 1).toUInt32] := rfl
+  refine .of_perm (n := 2) (by unfold guardAt; dsimp only; rw [set_size, Array.size_push, Array.size_push]) (fun _ h => h)
+    (fun x h => by unfold guardAt; dsimp only; rw [Array.toList_push]; exact List.mem_append_left _ h) (fun _ h => h) (fun a => ?_)
+  rw [e]
+  dsimp only [SlotSt.ids, guardAt]
+  simp only [Array.toList_push, List.map_append, List.map_cons, List.map_nil, List.count_append, List.count_cons, List.count_nil, Array.size_push]
+  omega
+
+omit ir plan in
+theorem queues_guards (d : UInt32) (l : List WindowGuardPlan) : ∀ t : SlotSt, Queues t (l.foldl (guardNext d) t) := by
+  induction l with
+  | nil => exact fun t => .refl _
+  | cons g l ih => exact fun t => (queues_guard _ d t g).trans (ih _)
+
+/-- What a slice queues, but for its resume label when it has no checks. -/
+theorem queues_slice (isl : UInt32) (bi k : Nat) (t : SlotSt) : Queues t (sliceNext ir plan isl bi k t) := by
+  have h1 : Queues t (sliceHead ir plan bi k t) := by
+    cases h : (guardsOf (sliceAt ir plan bi k).kind).isEmpty
+    · rw [sliceHead_checks rfl h]
+      refine Queues.trans (.of_perm (n := 2) (u := checksFrom plan bi (sliceAt ir plan bi k) t) (by unfold checksFrom; dsimp only; rw [Array.size_push, Array.size_push]) (fun _ h => h) (fun _ h => h)
+        (fun x h => by unfold checksFrom; dsimp only; rw [Array.toList_push]; exact List.mem_append_left _ h) (fun a => ?_)) (queues_guards _ _ _)
+      rw [show (List.range' t.offs.size 2).map (·.toUInt32) = [t.offs.size.toUInt32, (t.offs.size + 1).toUInt32] from rfl]
+      dsimp only [SlotSt.ids, checksFrom]
+      simp only [Array.toList_push, List.map_append, List.map_cons, List.map_nil, List.count_append, List.count_cons, List.count_nil, Array.size_push]
+      omega
+    · unfold sliceHead
+      dsimp only
+      rw [ite_eq_left h]
+      exact ⟨by rw [Array.size_push]; omega, fun _ h => h, fun _ h => h, fun _ h => h, fun L lo hlo hs hi => hi.mono (by dsimp only; rw [Array.size_push]; omega)⟩
+  have h2 := h1.trans (loop_queues (queues_slot ir plan isl bi (sliceAt ir plan bi k).endPc.toNat) ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 _)
+  have e : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := set_size _ _ _
+  exact ⟨by rw [e]; exact h2.size, h2.faults, h2.misses, h2.deopts, fun L lo hlo hs hi => by rw [e] at hs ⊢; exact h2.ids L lo hlo hs hi⟩
+
+theorem queues_block (isl : UInt32) (bi : Nat) (t : HotSt) : Queues (blockHead plan bi t) (blockSlots ir plan isl bi t) :=
+  loop_queues (queues_slice ir plan isl bi) _ _ _
 
 theorem block_queue (isl : UInt32) (stop bi : Nat) {lo : Nat} (t : HotSt) (h : Queued lo t) : Queued lo (blockNext ir plan isl stop bi t) := by
   obtain ⟨h1, h2⟩ := h
-  have key := slots_queue ir plan isl bi (plan.blocks[bi]!.endPc.toNat - plan.blocks[bi]!.startPc.toNat - 0) 0 (blockHead plan bi t)
-  obtain ⟨k1, k2⟩ := key
-  have hz : (blockHead plan bi t).offs.size = t.offs.size + 2 := by
-    show (((t.offs.set! bi _).push 0).push 0).size = _
-    rw [Array.size_push, Array.size_push, set_size]
-  have hz1 := (k1.1 0).size
-  have e : (blockNext ir plan isl stop bi t).offs.size = (blockSlots ir plan isl bi t).offs.size := set_size _ _ _
-  have hz2 : (blockHead plan bi t).offs.size ≤ (blockSlots ir plan isl bi t).offs.size := hz1
+  have key := queues_block ir plan isl bi t
+  have hz : (blockHead plan bi t).offs.size = t.offs.size + 1 := by
+    show ((t.offs.set! bi _).push 0).size = _
+    rw [Array.size_push, set_size]
+  have hz2 := key.size
+  have e : (blockNext ir plan isl stop bi t).offs.size = (blockSlots ir plan isl bi t).offs.size := rfl
   refine ⟨by omega, fun hs => ?_⟩
   rw [e] at hs ⊢
   have h3 := h2 (by omega)
-  have h4 : Ids lo (t.offs.size + 2) (t.faults.toList.map (·.targetId) ++ (t.ooc.toList.map (·.1) ++ [t.offs.size.toUInt32])) := by
+  have h4 : Ids lo (t.offs.size + 1) ((blockHead plan bi t).ids ++ (t.ooc.toList.map (·.1) ++ [t.offs.size.toUInt32])) := by
     rw [← List.append_assoc]
-    exact (h3.append (fresh_ids t.offs.size 1 (by omega)) h1 (by omega)).mono (by omega)
-  have h5 := k2 (t.ooc.toList.map (·.1) ++ [t.offs.size.toUInt32]) lo (by omega) hs (by rw [hz]; exact h4)
-  show Ids _ _ ((blockSlots ir plan isl bi t).faults.toList.map _ ++ (blockNext ir plan isl stop bi t).ooc.toList.map _)
+    exact h3.append (fresh_ids t.offs.size 1 (by omega)) h1 (by omega)
+  have h5 := key.ids (t.ooc.toList.map (·.1) ++ [t.offs.size.toUInt32]) lo (by omega) hs (by rw [hz]; exact h4)
+  show Ids _ _ ((blockSlots ir plan isl bi t).ids ++ (blockNext ir plan isl stop bi t).ooc.toList.map _)
   unfold blockNext
   dsimp only
   split
@@ -429,6 +567,7 @@ end Phases
 
 #trjitt_verify_axioms fold_thru
 #trjitt_verify_axioms goes_ooc
+#trjitt_verify_axioms goes_deopt
 #trjitt_verify_axioms hot_queue
 
 end Trjitt.Backend.Arm64Driver

@@ -222,8 +222,8 @@ theorem block_word (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
     (hp : (isl, t) = pickAt ir plan i) : t.buf.bytes.size = 4 * blockWord ir plan i := by
   have hB := X.cov.fits.blocks
   have r := (inBlock_first X.cov hi B hp)
-  have k : Grew t.buf (blockHead plan i t).buf := by unfold blockHead; infer_instance
-  have g := (k.trans ((r.run.keeps 0).buf)).trans (grew_tail (ir := ir) (plan := plan) isl i t)
+  have k : Grew t.buf (bodyHead plan i t).buf := by unfold bodyHead blockHead; infer_instance
+  have g := (k.trans ((r.run.keeps 0).buf)).trans (grew_tail X.cov.plain isl hi t)
   exact word_of_offset B.al (by rw [small_id (by omega)]; exact B.here) (Nat.le_trans g.le B.ext.bytesPrefix.1) X.cov.fits.code
 
 /-- **At a place control goes to**: a block starts there, or it is the end of the program. -/
@@ -258,9 +258,9 @@ theorem last_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   unfold behind at L
   rw [eL] at L
   generalize hu : blockSlots ir plan isl.islandId i t = u at L
-  have gu : Grew (blockHead plan i t).buf u.buf := hu ▸ (I.run.keeps 0).buf
-  have gt := grew_tail (ir := ir) (plan := plan) isl i t
-  rw [hu] at gt
+  have gu : Grew (bodyHead plan i t).buf u.buf := by rw [← hu, (blockSlots_plain X.cov.plain isl.islandId hi t).1]; exact (I.run.keeps 0).buf
+  have gt := grew_tail X.cov.plain isl hi t
+  rw [← (blockSlots_plain X.cov.plain isl.islandId hi t).1, hu] at gt
   have ext := B.ext
   have small := Nat.lt_of_le_of_lt (Nat.le_trans gt.le ext.bytesPrefix.1) X.cov.fits.code
   have al := gu.al I.al
@@ -333,7 +333,7 @@ theorem after_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
     ∃ k m', StepN (oracleMachine H) k (s', g) m' ∧ Rel O ir plan H base sp ra fb W st' m' := by
   have hok := X.cov.slots i A.blk.lt u.pc A.blk.strides A.lt
   have I := A.blk.next X.cov.fits A.lt hok
-  obtain ⟨e1, e2, e3, e4⟩ := after_buf (ir := ir) (plan := plan) (isl := isl) A.lt
+  obtain ⟨e1, e2, e3, e4⟩ := A.blk.after_buf A.lt
   obtain ⟨m1, m2, m3⟩ := hok.meta
   have hcost := I.cost
   have hrest := A.rest
@@ -452,23 +452,23 @@ abbrev oocWord (ir : PackedIrProg) (plan : MachPlan) (t : HotSt) : Nat := wordOf
 theorem header (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t : HotSt} (hi : i < plan.blocks.size) (B : BlockAt ir plan isl i t)
     (hp : (isl, t) = pickAt ir plan i) {st : PackedIrState} {s : ArmState} (L : Live ir plan env base sp ra fb st 0 (blockWord ir plan i) s) :
     ∃ k s', StepN arm64HostMachine k s s' ∧ Live ir plan env base sp ra fb st plan.blocks[i]!.blockMaxCu.toNat
-      (if st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat then oocWord ir plan t else word (blockHead plan i t)) s' := by
+      (if st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat then oocWord ir plan t else word (bodyHead plan i t)) s' := by
   have hb := X.cov.bounds hi
   have I := inBlock_first X.cov hi B hp
-  have g := ((I.run.keeps 0).buf).trans (grew_tail (ir := ir) (plan := plan) isl i t)
+  have g := ((I.run.keeps 0).buf).trans (grew_tail X.cov.plain isl hi t)
   have hw := block_word X hi B hp
   have R := X.cov.reloc
   have ext : CodeBufExtends (emitBlockHeaderToBuf t.buf plan.blocks[i]!.blockMaxCu t.offs.size.toUInt32) (fin ir plan).1 := by
     have := (g.ext (Nat.lt_of_le_of_lt B.ext.bytesPrefix.1 X.cov.fits.code)).trans B.ext
-    unfold blockHead at this
+    unfold bodyHead blockHead at this
     dsimp only at this
     rwa [set_size] at this
-  have hsz : (blockHead plan i t).buf.bytes.size = t.buf.bytes.size + 4 * measureBlockHeaderWords plan.blocks[i]!.blockMaxCu := emitBlockHeaderToBuf_size _ _ _
+  have hsz : (bodyHead plan i t).buf.bytes.size = t.buf.bytes.size + 4 * measureBlockHeaderWords plan.blocks[i]!.blockMaxCu := emitBlockHeaderToBuf_size _ _ _
   have pos : 0 < plan.blocks[i]!.blockMaxCu.toNat := by
     rw [X.cov.cost hi, blockCuSum_of_lt ir hb.1]
     have := (X.cov.slots i hi _ (.refl _) hb.1).meta.2.2
     omega
-  have hword : word (blockHead plan i t) = blockWord ir plan i + measureBlockHeaderWords plan.blocks[i]!.blockMaxCu := by
+  have hword : word (bodyHead plan i t) = blockWord ir plan i + measureBlockHeaderWords plan.blocks[i]!.blockMaxCu := by
     unfold word; rw [hsz, hw]; omega
   have fin' : ∀ {k : Nat} {s' : ArmState} {q : Nat}, StepN arm64HostMachine k s s' → Boundary s' st plan.blocks[i]!.blockMaxCu.toNat →
       AtWord base (image ir plan) q s' → Arm64Frame defaultZoneMap scratchMask 0 s s' → Live ir plan env base sp ra fb st plan.blocks[i]!.blockMaxCu.toNat q s' :=
@@ -520,9 +520,9 @@ theorem block_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
     have hb := X.cov.bounds A.lt
     have hc := X.cov.cost A.lt
     rw [blockCuSum_of_lt ir hb.1] at hc
-    have hpc : (blockHead plan i t).pc = plan.blocks[i]!.startPc.toNat := rfl
-    have hcu : (blockHead plan i t).cu = 0 := rfl
-    refine Moves.trans (m1 := (s', m.2)) (stepN_oracle H m.2 run) (slot_moves X hO hcold (isl := isl) (i := i) (t := t) (u := blockHead plan i t)
+    have hpc : (bodyHead plan i t).pc = plan.blocks[i]!.startPc.toNat := rfl
+    have hcu : (bodyHead plan i t).cu = 0 := rfl
+    refine Moves.trans (m1 := (s', m.2)) (stepN_oracle H m.2 run) (slot_moves X hO hcold (isl := isl) (i := i) (t := t) (u := bodyHead plan i t)
       (G := G) (n := blockCuSum ir (plan.blocks[i]!.startPc.toNat + (ir.getSlot plan.blocks[i]!.startPc.toNat).slotStride) plan.blocks[i]!.endPc.toNat) ⟨I, ?_, ?_, ?_, ?_, ?_⟩)
     · rw [hpc]; exact hb.1
     · rw [hpc, Nat.add_comm, ← hc]; exact L

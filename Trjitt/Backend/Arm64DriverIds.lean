@@ -101,32 +101,69 @@ theorem allocFaults_keeps (X : Nat) (l : List (TrapSite × ExitCode × UInt32 ×
 section Phases
 variable (ir : PackedIrProg) (plan : MachPlan)
 
-theorem keeps_slot (X : Nat) (isl : UInt32) (bi k : Nat) (t : SlotSt) :
-    Keeps X (t.buf, t.offs) ((slotNext ir plan isl bi k t).buf, (slotNext ir plan isl bi k t).offs) := by
+theorem keeps_slot (X : Nat) (isl : UInt32) (bi stop k : Nat) (t : SlotSt) :
+    Keeps X (t.buf, t.offs) ((slotNext ir plan isl bi stop k t).buf, (slotNext ir plan isl bi stop k t).offs) := by
   unfold slotNext
   split
-  · exact ⟨inferInstance, allocFaults_keeps _ _ _ _ _ _ _⟩
+  · split <;> exact ⟨inferInstance, allocFaults_keeps _ _ _ _ _ _ _⟩
   · exact .refl _ _
 
-theorem keeps_slots (X : Nat) (isl : UInt32) (bi n k : Nat) (t : SlotSt) :
-    Keeps X (t.buf, t.offs) ((loop (slotNext ir plan isl bi) k n t).buf, (loop (slotNext ir plan isl bi) k n t).offs) := by
+theorem keeps_slots (X : Nat) (isl : UInt32) (bi stop n k : Nat) (t : SlotSt) :
+    Keeps X (t.buf, t.offs) ((loop (slotNext ir plan isl bi stop) k n t).buf, (loop (slotNext ir plan isl bi stop) k n t).offs) := by
   induction n generalizing k t with
   | zero => exact .refl _ _
-  | succ n ih => exact (keeps_slot ir plan X isl bi k t).trans (ih _ _)
+  | succ n ih => exact (keeps_slot ir plan X isl bi stop k t).trans (ih _ _)
 
-/-- Block `bi` binds its own id and one fresh one. -/
+omit ir plan in
+/-- A window check binds a fresh id. -/
+theorem keeps_guard (X tbl : Nat) (d : UInt32) (t : SlotSt) (g : WindowGuardPlan) :
+    Keeps X (t.buf, t.offs) ((guardAt tbl d t g).buf, (guardAt tbl d t g).offs) := by
+  refine ⟨?_, KeepsO.fresh (n := (t.offs.push 0).size) (.push (h := .push (h := .refl X t.offs) _) _) _ (by rw [Array.size_push]; omega) (by rw [Array.size_push _ (xs := t.offs.push 0)]; omega)⟩
+  show Grew t.buf (emitArm64IndexedWinGuard t.buf g tbl t.offs.size.toUInt32 true)
+  unfold emitArm64IndexedWinGuard emitArm64SubSpanFlagsToBuf
+  dsimp only
+  infer_instance
+
+omit ir plan in
+theorem keeps_guards (X : Nat) (d : UInt32) (l : List WindowGuardPlan) : ∀ t : SlotSt, Keeps X (t.buf, t.offs) ((l.foldl (guardNext d) t).buf, (l.foldl (guardNext d) t).offs) := by
+  induction l with
+  | nil => exact fun t => .refl _ _
+  | cons g l ih => exact fun t => (keeps_guard X _ d t g).trans (ih _)
+
+theorem keeps_sliceHead (X bi k : Nat) (t : SlotSt) : Keeps X (t.buf, t.offs) ((sliceHead ir plan bi k t).buf, (sliceHead ir plan bi k t).offs) := by
+  cases h : (guardsOf (sliceAt ir plan bi k).kind).isEmpty
+  · rw [sliceHead_checks rfl h]
+    exact Keeps.trans (y := (t.buf, (t.offs.push 0).push 0)) ⟨.refl _, .push (h := .push (h := .refl _ _) _) _⟩
+      (keeps_guards X _ _ (checksFrom plan bi (sliceAt ir plan bi k) t))
+  · unfold sliceHead
+    dsimp only
+    rw [ite_eq_left h]
+    exact ⟨.refl _, .push (h := .refl _ _) _⟩
+
+theorem keeps_sliceSlots (X : Nat) (isl : UInt32) (bi k : Nat) (t : SlotSt) :
+    Keeps X (t.buf, t.offs) ((sliceSlots ir plan isl bi k t).buf, (sliceSlots ir plan isl bi k t).offs) :=
+  (keeps_sliceHead ir plan X bi k t).trans (keeps_slots ir plan X isl bi _ _ _ _)
+
+theorem keeps_slice (X : Nat) (isl : UInt32) (bi k : Nat) (t : SlotSt) :
+    Keeps X (t.buf, t.offs) ((sliceNext ir plan isl bi k t).buf, (sliceNext ir plan isl bi k t).offs) := by
+  have h := keeps_sliceSlots ir plan X isl bi k t
+  exact ⟨h.buf, h.offs.fresh _ (Nat.le_refl _) h.offs.size⟩
+
+theorem keeps_slices (X : Nat) (isl : UInt32) (bi n k : Nat) (t : SlotSt) :
+    Keeps X (t.buf, t.offs) ((loop (sliceNext ir plan isl bi) k n t).buf, (loop (sliceNext ir plan isl bi) k n t).offs) := by
+  induction n generalizing k t with
+  | zero => exact .refl _ _
+  | succ n ih => exact (keeps_slice ir plan X isl bi k t).trans (ih _ _)
+
+/-- Block `bi` binds its own id and fresh ones. -/
 theorem keeps_block {X : Nat} (isl : UInt32) (stop bi : Nat) (t : HotSt) (hX : bi ≠ X) :
     Keeps X (t.buf, t.offs) ((blockNext ir plan isl stop bi t).buf, (blockNext ir plan isl stop bi t).offs) := by
-  have hs := keeps_slots ir plan X isl bi (plan.blocks[bi]!.endPc.toNat - plan.blocks[bi]!.startPc.toNat - 0) 0 (blockHead plan bi t)
-  have h0 : KeepsO X t.offs (blockHead plan bi t).offs := .push (h := .push (h := (KeepsO.refl X t.offs).set _ hX) _) _
+  have hs := keeps_slices ir plan X isl bi (plan.blocks[bi]!.slices.size - 0) 0 (blockHead plan bi t)
+  have h0 : KeepsO X t.offs (blockHead plan bi t).offs := .push (h := (KeepsO.refl X t.offs).set _ hX) _
   have h1 : Grew t.buf (blockHead plan bi t).buf := by unfold blockHead; infer_instance
-  have e : ((t.offs.set! bi t.buf.bytes.size.toUInt32).push 0).size = t.offs.size + 1 := by rw [Array.size_push, set_size]
-  refine ⟨h1.trans (hs.buf.trans ?_), ?_⟩
-  · show Grew (blockSlots ir plan isl bi t).buf (islandJump _ _ _ _ _)
-    unfold islandJump; infer_instance
-  · refine KeepsO.fresh (h0.trans hs.offs) _ (by rw [e]; omega) (Nat.le_trans ?_ hs.offs.size)
-    show _ ≤ (((t.offs.set! bi t.buf.bytes.size.toUInt32).push 0).push 0).size
-    simp only [Array.size_push]; omega
+  refine ⟨h1.trans (hs.buf.trans ?_), h0.trans hs.offs⟩
+  show Grew (blockSlots ir plan isl bi t).buf (islandJump _ _ _ _ _)
+  unfold islandJump; infer_instance
 
 theorem keeps_hot {X : Nat} (isl : UInt32) (stop : Nat) (n lo : Nat) (t : HotSt) (hX : X < lo ∨ lo + n ≤ X) :
     Keeps X (t.buf, t.offs) ((loop (blockNext ir plan isl stop) lo n t).buf, (loop (blockNext ir plan isl stop) lo n t).offs) := by

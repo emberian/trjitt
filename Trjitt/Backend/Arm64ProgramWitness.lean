@@ -31,7 +31,7 @@ open Trjitt.Backend.X64HostOracle (HostSide)
 
 /-- The image of the theorems is the compiler's output. -/
 theorem compiled_image {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) : (compileArm64 ir plan).code = image ir plan := by
-  have e := body_phases P
+  have e := body_phases P.noShare
   show applyArm64Fixups (compileArm64Full ir plan).1 (compileArm64Full ir plan).2 = _
   unfold compileArm64Full
   rw [e]

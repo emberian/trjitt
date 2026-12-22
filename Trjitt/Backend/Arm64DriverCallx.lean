@@ -34,7 +34,7 @@ theorem fixup_aligned {b cb : CodeBuf} {offs : Array UInt32} {op : BitVec 32} {t
   exact hf.1.1.1
 
 /-- In front of the resolvers. -/
-abbrev tPool (ir : PackedIrProg) (plan : MachPlan) : Cur := stepper ir plan (cold ir plan).stepN (midPool ir plan (cold ir plan).pool).1 (tStep ir plan)
+abbrev tPool (ir : PackedIrProg) (plan : MachPlan) : Cur := stepper ir plan (coldUses (cold ir plan)) (midPool ir plan (cold ir plan).pool).1 (tReplay ir plan)
 
 theorem stepper_wf {n : UInt32} {pool : ColdOp.ColdPool} {p : Cur} (h : CodeBufFixupsWf p.1) (hs : (stepper ir plan n pool p).1.bytes.size < 2 ^ 32) :
     CodeBufFixupsWf (stepper ir plan n pool p).1 := by
@@ -124,18 +124,12 @@ theorem Fits.callx (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan)
   have code := F.code
   have ids := F.ids
   -- the state in front of the resolvers
-  have w0 : CodeBufFixupsWf (tStep ir plan).1 := by
-    have T := F.tailFault
-    have k := (keeps_pureTable plan (free_big _) (cold ir plan).pureN (cold ir plan).pure (by rw [F.coldGood.pure]; omega) (tFault ir plan)).trans
-      (keeps_stepTable plan (free_big _) (cold ir plan).stepN (cold ir plan).step F.coldGood.step _)
-    exact k.buf.wf (Nat.lt_of_le_of_lt (F.fromStep (free_big _)).le code) T.wf
+  have w0 : CodeBufFixupsWf (tReplay ir plan).1 := F.tailReplay.wf
   have eT := (keeps_callxTail ir plan (free_big _) (midPool ir plan (cold ir plan).pool).2.1 (midPool ir plan (cold ir plan).pool).2.2 (tPool ir plan)).ends
   have wP : CodeBufFixupsWf (tPool ir plan).1 := stepper_wf w0 (Nat.lt_of_le_of_lt eT.le code)
   have hz : plan.blocks.size + 29 ≤ (tPool ir plan).2.size := by
-    have T := F.tailFault.sz
-    have k := ((keeps_pureTable plan (free_big _) (cold ir plan).pureN (cold ir plan).pure (by rw [F.coldGood.pure]; omega) (tFault ir plan)).trans
-      (keeps_stepTable plan (free_big _) (cold ir plan).stepN (cold ir plan).step F.coldGood.step _)).ends.trans (ends_stepper ir plan (free_big _) (cold ir plan).stepN
-        (midPool ir plan (cold ir plan).pool).1 _)
+    have T := F.tailReplay.sz
+    have k := ends_stepper ir plan (free_big _) (coldUses (cold ir plan)) (midPool ir plan (cold ir plan).pool).1 (tReplay ir plan)
     exact Nat.le_trans T k.offs.size
   have e : fin ir plan = callxTail ir plan (midPool ir plan (cold ir plan).pool).2.1 (midPool ir plan (cold ir plan).pool).2.2 (tPool ir plan) := rfl
   have idk : ∀ k : UInt32, k.toNat < 29 → (fid plan k).toNat = plan.blocks.size + k.toNat := fun k hk => fid_toNat plan (by omega)

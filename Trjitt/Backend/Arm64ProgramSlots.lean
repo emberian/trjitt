@@ -149,45 +149,66 @@ theorem Covered.cost (C : Covered ir plan) {i : Nat} (hi : i < plan.blocks.size)
 /-- From `u` over the remaining slots of block `bi` to `e`. -/
 inductive SlotRun (ir : PackedIrProg) (plan : MachPlan) (isl : UInt32) (bi : Nat) : SlotSt → SlotSt → Prop
   | done {e : SlotSt} (h : plan.blocks[bi]!.endPc.toNat ≤ e.pc) : SlotRun ir plan isl bi e e
-  | step {u e : SlotSt} (h : u.pc < plan.blocks[bi]!.endPc.toNat) (r : SlotRun ir plan isl bi (slotNext ir plan isl bi 0 u) e) : SlotRun ir plan isl bi u e
+  | step {u e : SlotSt} (h : u.pc < plan.blocks[bi]!.endPc.toNat) (r : SlotRun ir plan isl bi (slotNext ir plan isl bi plan.blocks[bi]!.endPc.toNat 0 u) e) : SlotRun ir plan isl bi u e
 
-theorem slotRun_loop (isl : UInt32) (bi : Nat) : ∀ (n k : Nat) (u : SlotSt), plan.blocks[bi]!.endPc.toNat ≤ u.pc + n →
-    SlotRun ir plan isl bi u (loop (slotNext ir plan isl bi) k n u)
+theorem slotRun_loop (P : Plain ir plan) (isl : UInt32) {bi : Nat} (hb : bi < plan.blocks.size) : ∀ (n k : Nat) (u : SlotSt), plan.blocks[bi]!.endPc.toNat ≤ u.pc + n →
+    SlotRun ir plan isl bi u (loop (slotNext ir plan isl bi plan.blocks[bi]!.endPc.toNat) k n u)
   | 0, _, _, h => .done h
   | n + 1, k, u, h => by
     by_cases hu : u.pc < plan.blocks[bi]!.endPc.toNat
-    · refine .step hu (slotRun_loop isl bi n (k + 1) _ ?_)
-      have e : (slotNext ir plan isl bi 0 u).pc = u.pc + opSlotStride (ir.getSlot u.pc) := by unfold slotNext; rw [ite_eq_left hu]
+    · refine .step hu (slotRun_loop P isl hb n (k + 1) _ ?_)
+      have e : (slotNext ir plan isl bi plan.blocks[bi]!.endPc.toNat 0 u).pc = u.pc + opSlotStride (ir.getSlot u.pc) := by unfold slotNext; rw [ite_eq_left hu, P.pair bi hb u.pc hu]
       have := opSlotStride_pos (ir.getSlot u.pc)
       rw [e]; omega
-    · have e : ∀ k, slotNext ir plan isl bi k u = u := fun k => by unfold slotNext; rw [ite_eq_right hu]
-      have : ∀ m k, loop (slotNext ir plan isl bi) k m u = u := by
+    · have e : ∀ k, slotNext ir plan isl bi plan.blocks[bi]!.endPc.toNat k u = u := fun k => by unfold slotNext; rw [ite_eq_right hu]
+      have : ∀ m k, loop (slotNext ir plan isl bi plan.blocks[bi]!.endPc.toNat) k m u = u := by
         intro m
         induction m with
         | zero => exact fun _ => rfl
-        | succ m ih => intro k; show loop _ _ m (slotNext _ _ _ _ k u) = u; rw [e]; exact ih _
+        | succ m ih => intro k; show loop _ _ m (slotNext _ _ _ _ _ k u) = u; rw [e]; exact ih _
       rw [this]
       exact .done (by omega)
 
 theorem SlotRun.keeps {isl : UInt32} {bi : Nat} {u e : SlotSt} (h : SlotRun ir plan isl bi u e) (X : Nat) : Keeps X (u.buf, u.offs) (e.buf, e.offs) := by
   induction h with
   | done => exact .refl _ _
-  | step _ _ ih => exact (keeps_slot ir plan X isl bi 0 _).trans ih
+  | step _ _ ih => exact (keeps_slot ir plan X isl bi _ 0 _).trans ih
 
 theorem SlotRun.mono {isl : UInt32} {bi : Nat} {u e : SlotSt} (h : SlotRun ir plan isl bi u e) : ∀ x ∈ u.faults.toList, x ∈ e.faults.toList := by
   induction h with
   | done => exact fun _ h => h
-  | step _ _ ih =>
-    intro x hx
-    obtain ⟨-, new, h, -⟩ := (slot_queue ir plan isl bi 0 _).1
-    exact ih x (h ▸ List.mem_append_left _ hx)
+  | step _ _ ih => exact fun x hx => ih x ((queues_slot ir plan isl bi _ 0 _).faults x hx)
+
+/-- Behind the header of a block with one plain slice, in front of its first slot. -/
+def bodyHead (plan : MachPlan) (i : Nat) (t : HotSt) : SlotSt := { blockHead plan i t with offs := (blockHead plan i t).offs.push 0 }
+
+/-- Behind its last slot. -/
+def bodyEnd (ir : PackedIrProg) (plan : MachPlan) (isl : UInt32) (i : Nat) (t : HotSt) : SlotSt :=
+  loop (slotNext ir plan isl i plan.blocks[i]!.endPc.toNat) 0 (plan.blocks[i]!.endPc.toNat - plan.blocks[i]!.startPc.toNat - 0) (bodyHead plan i t)
+
+/-- **One plain slice** is its slots, and the label behind them. -/
+theorem blockSlots_plain (P : Plain ir plan) (isl : UInt32) {i : Nat} (hi : i < plan.blocks.size) (t : HotSt) :
+    (blockSlots ir plan isl i t).buf = (bodyEnd ir plan isl i t).buf ∧ (blockSlots ir plan isl i t).faults = (bodyEnd ir plan isl i t).faults := by
+  obtain ⟨c, h⟩ := P.slice i hi
+  have e : sliceAt ir plan i 0 = ⟨plan.blocks[i]!.startPc, plan.blocks[i]!.endPc, 0, c, .plain⟩ := by
+    unfold sliceAt
+    rw [h, (P.edge i hi).1]; rfl
+  have hh : sliceHead ir plan i 0 (blockHead plan i t) = bodyHead plan i t := by rw [sliceHead_plain e rfl]; rfl
+  have hz : plan.blocks[i]!.slices.size - 0 = 1 := by rw [h]; rfl
+  unfold blockSlots
+  rw [hz]
+  show (sliceNext ir plan isl i 0 (blockHead plan i t)).buf = _ ∧ (sliceNext ir plan isl i 0 (blockHead plan i t)).faults = _
+  unfold sliceNext sliceSlots
+  rw [e, hh]
+  exact ⟨rfl, rfl⟩
 
 /-- **The driver state in front of a slot of block `i`.** -/
 structure InBlock (ir : PackedIrProg) (plan : MachPlan) (isl : Arm64Island) (i : Nat) (t : HotSt) (u : SlotSt) : Prop where
   lt      : i < plan.blocks.size
   block   : BlockAt ir plan isl i t
   pick    : (isl, t) = pickAt ir plan i
-  run     : SlotRun ir plan isl.islandId i u (blockSlots ir plan isl.islandId i t)
+  plain   : Plain ir plan
+  run     : SlotRun ir plan isl.islandId i u (bodyEnd ir plan isl.islandId i t)
   wf      : CodeBufFixupsWf u.buf
   al      : u.buf.bytes.size % 4 = 0
   strides : Strides ir plan.blocks[i]!.startPc.toNat u.pc
@@ -198,7 +219,7 @@ structure InBlock (ir : PackedIrProg) (plan : MachPlan) (isl : Arm64Island) (i :
 abbrev word (u : SlotSt) : Nat := u.buf.bytes.size / 4
 
 /-- The slot's state after it. -/
-abbrev after (ir : PackedIrProg) (plan : MachPlan) (isl : Arm64Island) (i : Nat) (u : SlotSt) : SlotSt := slotNext ir plan isl.islandId i 0 u
+abbrev after (ir : PackedIrProg) (plan : MachPlan) (isl : Arm64Island) (i : Nat) (u : SlotSt) : SlotSt := slotNext ir plan isl.islandId i plan.blocks[i]!.endPc.toNat 0 u
 
 /-- Everything the layout says about the slot at `u`. -/
 structure Here' (ir : PackedIrProg) (plan : MachPlan) (isl : Arm64Island) (i : Nat) (u : SlotSt) (tr : TrapTargets) : Prop where
@@ -207,28 +228,30 @@ structure Here' (ir : PackedIrProg) (plan : MachPlan) (isl : Arm64Island) (i : N
   next : word (after ir plan isl i u) = word u + measureOpWords (slotEnv ir plan isl.islandId i tr) u.pc (ir.getSlot u.pc)
   stubs : ∀ x ∈ (after ir plan isl i u).faults.toList, FaultAt ir plan isl.islandId x
 
-theorem after_buf {isl : Arm64Island} {i : Nat} {u : SlotSt} (h : u.pc < plan.blocks[i]!.endPc.toNat) :
+theorem InBlock.after_buf {isl : Arm64Island} {i : Nat} {t : HotSt} {u : SlotSt} (hb : InBlock ir plan isl i t u) (h : u.pc < plan.blocks[i]!.endPc.toNat) :
     (after ir plan isl i u).buf = emitOpToBuf u.buf (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) u.pc (ir.getSlot u.pc) ∧
     (after ir plan isl i u).faults = (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).2.2 ∧
     (after ir plan isl i u).pc = u.pc + opSlotStride (ir.getSlot u.pc) ∧ (after ir plan isl i u).cu = u.cu + machOpMaxCu (ir.getSlot u.pc) := by
   unfold after slotNext
-  rw [ite_eq_left h]
+  rw [ite_eq_left h, hb.plain.pair i hb.lt u.pc h]
   exact ⟨rfl, rfl, rfl, rfl⟩
 
-theorem grew_tail (isl : Arm64Island) (i : Nat) (t : HotSt) : Grew (blockSlots ir plan isl.islandId i t).buf (blockNext ir plan isl.islandId isl.endBlk i t).buf := by
+theorem grew_tail (P : Plain ir plan) (isl : Arm64Island) {i : Nat} (hi : i < plan.blocks.size) (t : HotSt) :
+    Grew (bodyEnd ir plan isl.islandId i t).buf (blockNext ir plan isl.islandId isl.endBlk i t).buf := by
+  rw [← (blockSlots_plain P isl.islandId hi t).1]
   show Grew _ (islandJump _ _ _ _ _)
   unfold islandJump; infer_instance
 
 theorem InBlock.here (F : Fits ir plan) {isl : Arm64Island} {i : Nat} {t : HotSt} {u : SlotSt} (h : InBlock ir plan isl i t u) (hlt : u.pc < plan.blocks[i]!.endPc.toNat) :
     Here' ir plan isl i u (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 := by
   have hs : u.buf.bytes.size = 4 * word u := by have := h.al; unfold word; omega
-  obtain ⟨e1, e2, e3, e4⟩ := after_buf (isl := isl) hlt
-  have r : SlotRun ir plan isl.islandId i (after ir plan isl i u) (blockSlots ir plan isl.islandId i t) := by
+  obtain ⟨e1, e2, e3, e4⟩ := h.after_buf hlt
+  have r : SlotRun ir plan isl.islandId i (after ir plan isl i u) (bodyEnd ir plan isl.islandId i t) := by
     cases h.run with
     | done h' => omega
     | step _ r => exact r
-  have g := (r.keeps 0).buf.trans (grew_tail (ir := ir) (plan := plan) isl i t)
-  refine ⟨hs, ?_, ?_, fun x hx => h.block.faults x (r.mono x hx)⟩
+  have g := (r.keeps 0).buf.trans (grew_tail h.plain isl h.lt t)
+  refine ⟨hs, ?_, ?_, fun x hx => h.block.faults x (by rw [(blockSlots_plain h.plain isl.islandId h.lt t).2]; exact r.mono x hx)⟩
   · rw [← e1]
     exact (g.ext (Nat.lt_of_le_of_lt h.block.ext.bytesPrefix.1 F.code)).trans h.block.ext
   · unfold word
@@ -237,15 +260,15 @@ theorem InBlock.here (F : Fits ir plan) {isl : Arm64Island} {i : Nat} {t : HotSt
 
 theorem InBlock.next {isl : Arm64Island} {i : Nat} {t : HotSt} {u : SlotSt} (F : Fits ir plan) (h : InBlock ir plan isl i t u)
     (hlt : u.pc < plan.blocks[i]!.endPc.toNat) (hok : SlotOk ir.cfg.stackFrameSize (ir.getSlot u.pc)) : InBlock ir plan isl i t (after ir plan isl i u) := by
-  obtain ⟨e1, e2, e3, e4⟩ := after_buf (isl := isl) hlt
+  obtain ⟨e1, e2, e3, e4⟩ := h.after_buf hlt
   obtain ⟨m1, m2, m3⟩ := hok.meta
-  have r : SlotRun ir plan isl.islandId i (after ir plan isl i u) (blockSlots ir plan isl.islandId i t) := by
+  have r : SlotRun ir plan isl.islandId i (after ir plan isl i u) (bodyEnd ir plan isl.islandId i t) := by
     cases h.run with
     | done h' => omega
     | step _ r => exact r
-  have g := (r.keeps 0).buf.trans (grew_tail (ir := ir) (plan := plan) isl i t)
-  have k := (keeps_slot ir plan 0 isl.islandId i 0 u).buf
-  refine ⟨h.lt, h.block, h.pick, r, k.wf (Nat.lt_of_le_of_lt (Nat.le_trans g.le h.block.ext.bytesPrefix.1) F.code) h.wf, k.al h.al, ?_, ?_⟩
+  have g := (r.keeps 0).buf.trans (grew_tail h.plain isl h.lt t)
+  have k := (keeps_slot ir plan 0 isl.islandId i plan.blocks[i]!.endPc.toNat 0 u).buf
+  refine ⟨h.lt, h.block, h.pick, h.plain, r, k.wf (Nat.lt_of_le_of_lt (Nat.le_trans g.le h.block.ext.bytesPrefix.1) F.code) h.wf, k.al h.al, ?_, ?_⟩
   · rw [e3, m1, ← m2]
     exact h.strides.trans (.step (.refl _))
   · have := h.cost
@@ -256,12 +279,12 @@ theorem InBlock.next {isl : Arm64Island} {i : Nat} {t : HotSt} {u : SlotSt} (F :
 
 /-- The first slot of a block. -/
 theorem inBlock_first (C : Covered ir plan) {isl : Arm64Island} {i : Nat} {t : HotSt} (hi : i < plan.blocks.size) (B : BlockAt ir plan isl i t)
-    (hp : (isl, t) = pickAt ir plan i) : InBlock ir plan isl i t (blockHead plan i t) := by
-  have r : SlotRun ir plan isl.islandId i (blockHead plan i t) (blockSlots ir plan isl.islandId i t) :=
-    slotRun_loop _ _ _ _ _ (by show _ ≤ plan.blocks[i]!.startPc.toNat + _; omega)
-  have g := (r.keeps 0).buf.trans (grew_tail (ir := ir) (plan := plan) isl i t)
-  have k : Grew t.buf (blockHead plan i t).buf := by unfold blockHead; infer_instance
-  refine ⟨hi, B, hp, r, k.wf (Nat.lt_of_le_of_lt (Nat.le_trans g.le B.ext.bytesPrefix.1) C.fits.code) B.wf, k.al B.al, .refl _, ?_⟩
+    (hp : (isl, t) = pickAt ir plan i) : InBlock ir plan isl i t (bodyHead plan i t) := by
+  have r : SlotRun ir plan isl.islandId i (bodyHead plan i t) (bodyEnd ir plan isl.islandId i t) :=
+    slotRun_loop C.plain _ hi _ _ _ (by show _ ≤ plan.blocks[i]!.startPc.toNat + _; omega)
+  have g := (r.keeps 0).buf.trans (grew_tail C.plain isl hi t)
+  have k : Grew t.buf (bodyHead plan i t).buf := by unfold bodyHead blockHead; infer_instance
+  refine ⟨hi, B, hp, C.plain, r, k.wf (Nat.lt_of_le_of_lt (Nat.le_trans g.le B.ext.bytesPrefix.1) C.fits.code) B.wf, k.al B.al, .refl _, ?_⟩
   rw [C.cost hi]
   exact Nat.zero_add _
 
@@ -484,7 +507,7 @@ theorem At.stub1 (X : Setting ir plan H base fb) (A : At ir plan env base sp ra 
     FaultAt ir plan isl.islandId ⟨siteOf (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 site, u.pc, n, code, kind, len⟩ := by
   have H' := A.blk.here X.cov.fits A.lt
   refine H'.stubs _ ?_
-  rw [(after_buf (isl := isl) A.lt).2.1]
+  rw [(A.blk.after_buf A.lt).2.1]
   unfold slotTraps
   rw [hl, A.refund hu]
   simp only [allocFaults, siteOf_set, ↓reduceIte, Array.toList_push]
@@ -497,7 +520,7 @@ theorem At.stub2 (X : Setting ir plan H base fb) (A : At ir plan env base sp ra 
     FaultAt ir plan isl.islandId ⟨siteOf (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 a, u.pc, n, code, k, l⟩ ∧
     FaultAt ir plan isl.islandId ⟨siteOf (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 b, u.pc, n, code', k', l'⟩ := by
   have H' := A.blk.here X.cov.fits A.lt
-  have e := (after_buf (ir := ir) (plan := plan) (isl := isl) A.lt).2.1
+  have e := (A.blk.after_buf A.lt).2.1
   constructor
   all_goals
     refine H'.stubs _ ?_
@@ -804,20 +827,20 @@ theorem At.last (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
   rw [blockCuSum_of_lt ir A.lt, blockCuSum_of_ge ir (cur := u.pc + (ir.getSlot u.pc).slotStride) (by omega)] at h2
   omega
 
-/-- The state behind the last slot is the block's own. -/
-theorem InBlock.last (h : InBlock ir plan isl i t u) (he : plan.blocks[i]!.endPc.toNat ≤ u.pc) : u = lastAt ir plan i := by
-  have e : u = blockSlots ir plan isl.islandId i t := by
+/-- The code behind the last slot is the block's own. -/
+theorem InBlock.last (h : InBlock ir plan isl i t u) (he : plan.blocks[i]!.endPc.toNat ≤ u.pc) : u.buf = (lastAt ir plan i).buf := by
+  have e : u = bodyEnd ir plan isl.islandId i t := by
     cases h.run with
     | done _ => rfl
     | step h' _ => omega
   unfold lastAt
-  rw [← h.pick]; exact e
+  rw [← h.pick, (blockSlots_plain h.plain isl.islandId h.lt t).1, e]
 
 /-- The word behind a block's last slot. -/
 theorem At.behind_eq (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (hok : SlotOk ir.cfg.stackFrameSize (ir.getSlot u.pc))
     (ht : (ir.getSlot u.pc).isBlockTerminator = true) : behind ir plan i = word (after ir plan isl i u) := by
   have e := (A.last X ht).1
-  have h := (A.blk.next X.cov.fits A.lt hok).last (by rw [(after_buf (isl := isl) A.lt).2.2.1, hok.meta.1, ← hok.meta.2.1]; omega)
+  have h := (A.blk.next X.cov.fits A.lt hok).last (by rw [(A.blk.after_buf A.lt).2.2.1, hok.meta.1, ← hok.meta.2.1]; omega)
   unfold behind word
   rw [← h]
 

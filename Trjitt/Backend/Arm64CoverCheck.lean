@@ -135,7 +135,7 @@ theorem planB_plain {ir : PackedIrProg} {plan : MachPlan} (canon : CanonicalPlan
 /-- What the production driver writes is what the phases write. -/
 theorem output_eq {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) : outputB ir plan = outputOk ir plan (fin ir plan) := by
   unfold outputB
-  rw [body_phases P]
+  rw [body_phases P.noShare]
 
 theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
     (frames : HasFrames ir → Trjitt.Ir.FrameSafe ir) (hp : planB ir plan = true) (ho : outputOk ir plan (fin ir plan) = true) : Covered ir plan := by

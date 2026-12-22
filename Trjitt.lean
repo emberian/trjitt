@@ -212,6 +212,8 @@ import Trjitt.Backend.X64ColdFitsWitness
 import Trjitt.Backend.X64ColdDeoptIds
 import Trjitt.Backend.X64ColdDeoptLabel
 import Trjitt.Backend.X64ColdDeoptAt
+import Trjitt.Backend.X64WinFlags
+import Trjitt.Backend.X64HotLabels
 import Trjitt.Backend.X64ColdRepair
 import Trjitt.Backend.X64ColdSliceWords
 import Trjitt.Backend.X64ColdSliceLayout
@@ -266,11 +268,13 @@ import Trjitt.Backend.X64OpSimRaw
 import Trjitt.Backend.X64ExtFastProofs
 import Trjitt.Backend.X64LoadHelperProofs
 import Trjitt.Backend.X64OpSimWinGuard
+import Trjitt.Backend.X64GuardedSlots
 import Trjitt.Backend.MachPlanWindowProofs
 import Trjitt.Backend.MachPlanWindowCover
 import Trjitt.Backend.X64WinRestore
 import Trjitt.Backend.X64WinProbeKit
 import Trjitt.Backend.X64WinProbeMiss
+import Trjitt.Backend.X64WinStubs
 import Trjitt.Backend.X64WinProbe
 import Trjitt.Backend.X64WinProbeLayout
 import Trjitt.Backend.X64WinProbeSite
@@ -375,6 +379,9 @@ import Trjitt.Backend.X64BlockCompiled
 import Trjitt.Backend.X64BlockFunded
 import Trjitt.Backend.X64BlockEntry
 import Trjitt.Backend.X64BlockChain
+import Trjitt.Backend.X64GuardParts
+import Trjitt.Backend.X64GuardPlace
+import Trjitt.Backend.X64WindowGuard
 import Trjitt.Backend.X64StubBind
 import Trjitt.Backend.X64ExitLabels
 import Trjitt.Backend.X64FrameSafe

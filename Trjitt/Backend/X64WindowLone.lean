@@ -136,17 +136,6 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
     rw [g3, Arm64SliceSim.cu_pred_toInt (by omega)]; omega
   · exact .inr (halts_of_run X g1 hL g2 g3)
 
-/-- **Every window item of a covered program is simulated.** -/
-theorem rides (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) : Rides arch a ir plan fast H i := by
-  intro vm0 vmE st m s s' e pc cu pc' cu' hit hE w0 hr ht _ G C
-  cases hit with
-  | lone sl g h => exact ride_lone X hi h hE w0 hr ht G C
-
-/-- The same in every placement a syscall can leave. -/
-theorem ridesAll (X : Setting arch a ir plan fast H) : RidesAll arch a ir plan fast H :=
-  ⟨fun _ hi => rides X hi, fun L hL _ hi => rides (X.moved L hL) hi⟩
-
 #trjitt_verify_axioms ride_lone
-#trjitt_verify_axioms ridesAll
 
 end Trjitt.Backend.X64ProgramSim

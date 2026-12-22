@@ -9,7 +9,7 @@ import Trjitt.Backend.X64BlockChain
 `programSim`: a `PackedSegmentSimSpec` for the image `compileX64` writes, over the host machine with its
 syscall and store-fault callbacks, from the C call to the return to the C caller. It holds for `Covered`
 programs: arithmetic, memory, branches, direct calls at any depth, syscalls and `exit`. A block may be one plain slice
-or a chain of plain slices and slices that begin with their only window access. It may clear no vector state on entry and be no loop superblock.
+or a chain of plain slices, slices that begin with their only window access, and slices behind window guards. It may clear no vector state on entry and be no loop superblock.
 
 The shape of the blocks is not assumed. That a block is a whole number of operations, that a transfer of
 control ends it, and that control goes to block starts all come from `HeadsWf` (`PlanFlow`).
@@ -99,7 +99,7 @@ structure BlockOk (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) 
   /-- It is not emitted as a loop superblock. -/
   loop    : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
     (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none
-  /-- It is one plain slice, or a chain of plain and lone-access ones. -/
+  /-- It is one plain slice, or a chain of plain, lone-access and guarded ones. -/
   body    : (((drvInp plan).block i).slices.isEmpty = true ∧
       ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat →
         SlotOk fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) q (ir.getSlot q)) ∨

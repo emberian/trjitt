@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64ColdBroke
-import Trjitt.Backend.X64WindowLone
+import Trjitt.Backend.X64WindowGuard
 
 /-!
 # Which programs the simulation covers, as a computation
@@ -230,6 +230,149 @@ theorem loneOpB_sound {g : WindowGuardPlan} {op : IrOpView} (h : loneOpB g op = 
     exact ⟨_, .storeImm w base off imm (lt11 h4) ⟨h5, h6, h7, h8⟩⟩
   | _ => cases h
 
+/-- An access through guard `g`: slot, base, offset, bytes and permission. -/
+def throughB (g : WindowGuardPlan) (ws : UInt8) (w : MemWidth) (base : Sbpf.Reg) (off : Int16) (delta : UInt16) (wr : Bool) : Bool :=
+  g.winSlot == ws && g.baseReg == base && decide (g.minOff.toInt + (delta.toNat : Int) = off.toInt) &&
+    decide (delta.toNat + w.bytes.toNat ≤ g.span.toNat) && (!wr || g.writable)
+
+/-- An operation of a slice behind the guards `gs`, given that its operands are admissible. -/
+def guardOpB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (gs : List WindowGuardPlan) (pc : Nat) : IrOpView → Bool
+  | .alu64Imm op d _ => wregOk d && !trapsOnDiv op
+  | .alu64Reg op _ _ | .alu32Imm op _ _ | .alu32Reg op _ _ => !trapsOnDiv op
+  | .endian .. | .lddw .. | .nop _ | .checkedWindow .. => true
+  | .fastFrameLoad w _ off | .fastFrameStoreReg w _ off => fast && frameFits F w off && frameHomeB xmm pc w
+  | .fastFrameStoreImm w off _ => fast && frameFits F w off
+  | .fastWinLoad ws w d base off delta => wregOk d && gs.any fun g => throughB g ws w base off delta false
+  | .fastWinStoreReg ws w base src off delta => rregOk src && gs.any fun g => throughB g ws w base off delta true
+  | .fastWinStoreImm ws w base off delta _ => gs.any fun g => throughB g ws w base off delta true
+  | _ => false
+
+theorem throughB_sound {gs : List WindowGuardPlan} {ws : UInt8} {w : MemWidth} {base : Sbpf.Reg} {off : Int16} {delta : UInt16}
+    {wr : Bool} (h : (gs.any fun g => throughB g ws w base off delta wr) = true) : ∃ g ∈ gs, g.winSlot = ws ∧ g.baseReg = base ∧
+      g.minOff.toInt + (delta.toNat : Int) = off.toInt ∧ delta.toNat + w.bytes.toNat ≤ g.span.toNat ∧ (wr = true → g.writable = true) := by
+  obtain ⟨g, hg, h⟩ := List.any_eq_true.mp h
+  simp only [throughB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.or_eq_true, Bool.not_eq_true'] at h
+  obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := h
+  exact ⟨g, hg, h1, h2, h3, h4, fun hw => h5.resolve_left (by rw [hw]; decide)⟩
+
+theorem guardOpB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {ver : Version} {n pc : Nat}
+    {op : IrOpView} (hw : op.operandOk ver n pc = true) (h : guardOpB fast F xmm gs pc op = true) : GuardedOp fast F xmm gs pc op := by
+  have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
+  have nt : ∀ {a : AluOp}, trapsOnDiv a = false → NoTrap a := fun {a} h => by cases a <;> first | trivial | cases h
+  cases op with
+  | alu64Imm op d imm =>
+    simp only [guardOpB, Bool.and_eq_true, Bool.not_eq_true'] at h
+    obtain ⟨f, rfl⟩ := fin_reg h.1
+    rcases aluView_cases (w32 := false) (isImm := true) (op := op) rfl f 0 imm with ⟨_, r⟩ | ⟨hn, _⟩
+    · exact .alu r (fun _ h => by cases h)
+    · exact absurd (nt h.2) hn
+  | alu32Imm op d imm =>
+    simp only [guardOpB, Bool.not_eq_true'] at h
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg hw.1
+    rcases aluView_cases (w32 := true) (isImm := true) (op := op) hw.2 f 0 imm with ⟨_, r⟩ | ⟨hn, _⟩
+    · exact .alu r (fun _ h => by cases h)
+    · exact absurd (nt h) hn
+  | alu64Reg op d src =>
+    simp only [guardOpB, Bool.not_eq_true'] at h
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg hw.1.1
+    rcases aluView_cases (w32 := false) (isImm := false) (op := op) hw.2 f src 0 with ⟨_, r⟩ | ⟨hn, _⟩
+    · exact .alu r (fun _ h => by cases h; exact lt11 hw.1.2)
+    · exact absurd (nt h) hn
+  | alu32Reg op d src =>
+    simp only [guardOpB, Bool.not_eq_true'] at h
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg hw.1.1
+    rcases aluView_cases (w32 := true) (isImm := false) (op := op) hw.2 f src 0 with ⟨_, r⟩ | ⟨hn, _⟩
+    · exact .alu r (fun _ h => by cases h; exact lt11 hw.1.2)
+    · exact absurd (nt h) hn
+  | endian k d =>
+    obtain ⟨f, rfl⟩ := fin_reg hw
+    exact .alu (.endian k f) (fun _ h => by cases h)
+  | lddw d imm =>
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg hw.1
+    exact .alu (.lddw f imm) (fun _ h => by cases h)
+  | nop c => exact .nop c
+  | checkedWindow ws wr base mo span =>
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    have h2 : ws.toNat < 2 := by simpa [winSlotOk] using hw.1
+    refine .window ws wr base mo span ?_
+    rcases (by omega : ws.toNat = 0 ∨ ws.toNat = 1) with h | h
+    · exact .inl (UInt8.toNat_inj.mp h)
+    · exact .inr (UInt8.toNat_inj.mp h)
+  | fastFrameLoad w d off =>
+    simp only [guardOpB, Bool.and_eq_true] at h
+    obtain ⟨f, rfl⟩ := fin_reg hw
+    exact .frameLoad w f off h.1.1 h.1.2 (frameHome_of h.2 _ off).1
+  | fastFrameStoreReg w src off =>
+    simp only [guardOpB, Bool.and_eq_true] at h
+    exact .frameStoreReg w src off (lt11 hw) h.1.1 h.1.2 (frameHome_of h.2 _ off).2
+  | fastFrameStoreImm w off imm =>
+    simp only [guardOpB, Bool.and_eq_true] at h
+    exact .frameStoreImm w off imm h.1 h.2
+  | fastWinLoad ws w d base off delta =>
+    simp only [guardOpB, Bool.and_eq_true] at h
+    obtain ⟨f, rfl⟩ := fin_reg h.1
+    obtain ⟨g, hg, rfl, rfl, h3, h4, -⟩ := throughB_sound h.2
+    exact .load g hg w f off delta h3 h4
+  | fastWinStoreReg ws w base src off delta =>
+    simp only [guardOpB, Bool.and_eq_true] at h
+    obtain ⟨g, hg, rfl, rfl, h3, h4, h5⟩ := throughB_sound h.2
+    exact .storeReg g hg w src (lt11 h.1) off delta h3 h4 (h5 rfl)
+  | fastWinStoreImm ws w base off delta imm =>
+    obtain ⟨g, hg, rfl, rfl, h3, h4, h5⟩ := throughB_sound (show (gs.any _) = true from h)
+    exact .storeImm g hg w off delta imm h3 h4 (h5 rfl)
+  | _ => cases h
+
+/-- What the walk over a guarded slice `[s, e)` checks at one slot: the operation, that only the last one writes a window's base,
+    and that the emitter's scan saw its scratch registers. -/
+def guardSlotB (ir : PackedIrProg) (fast : Bool) (xmm : X64Xmm.Plan) (gs : List WindowGuardPlan) (s e pc : Nat) (op : IrOpView) : Bool :=
+  guardOpB fast ir.cfg.stackFrameSize xmm gs pc op &&
+    ((decide (e ≤ pc + op.slotStride) || gs.all fun g => op.defRegMask &&& IrOpView.regBit g.baseReg == 0) &&
+    ((!(opClobbersWinRegs op).1 || (sliceClobbersWinRegs ir s e).1) && (!(opClobbersWinRegs op).2 || (sliceClobbersWinRegs ir s e).2)))
+
+/-- A guarded slice of block `i` behind the guards `gs`. -/
+def guardB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) (sl : MachSlice) (gs : List WindowGuardPlan) : Bool :=
+  let s := sl.startPc.toNat
+  let e := sl.endPc.toNat
+  let h := X64Xmm.hint (drvXmm ir (drvInp plan)) s
+  h.first.xmm == 0 && (h.second.xmm == 0 && (h.save0 == 0 && (h.save1 == 0 && (h.repair.isEmpty && (!loneHead ir s e &&
+    (!(s + 1 == e && gs.length == 1 && gs.all fun g => X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g) &&
+    (gs.all (fun g => (g.winSlot == 0 || g.winSlot == 1) && rregOk g.baseReg && decide (0 < g.span.toNat) && decide (g.span.toNat < 2 ^ 31)) &&
+    (decide (s < e) && (walkTo ir (guardSlotB ir fast (drvXmm ir (drvInp plan)) gs s e) e (e - s + 1) s &&
+    (linearDeoptEnd ir s e == e && (coldTakes ir s e 0 && rangeAll ir unitSlot (e - s) s)))))))))))
+
+theorem guardB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} {sl : MachSlice} {gs : List WindowGuardPlan}
+    (wf : OperandWf ir) (hn : sl.endPc.toNat ≤ ir.numSlots) (ha : handsNone ir plan i ∧ takesNone ir plan i)
+    (hk : (∃ g, slKind ir plan i sl = .guarded1 g ∧ gs = [g]) ∨ ∃ g h, slKind ir plan i sl = .guarded2 g h ∧ gs = [g, h] ∧
+      g.winSlot ≠ h.winSlot) (h : guardB ir plan fast i sl gs = true) : GuardOk ir plan i fast sl gs := by
+  simp only [guardB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true', List.isEmpty_iff, List.all_eq_true,
+    Bool.or_eq_true] at h
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13⟩ := h
+  obtain ⟨w1, w2⟩ := walkTo_sound _ _ h10
+  have at_ : ∀ q, Strides ir sl.startPc.toNat q → q < sl.endPc.toNat → _ := fun q hq hlt => by
+    have := w2 q hq hlt
+    simp only [guardSlotB, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq, Bool.not_eq_true'] at this
+    exact this
+  exact
+    { hands := ha.1, takes := ha.2, kind := hk, first := h1, second := h2, save0 := h3, save1 := h4, repair := h5, notLone := h6
+      notOne := fun g hg hs => by
+        subst hg
+        simp only [hs, beq_self_eq_true, List.length_singleton, List.all_cons, List.all_nil, Bool.and_true, Bool.true_and] at h7
+        exact h7
+      slot := fun g hg => (h8 g hg).1.1.1
+      base := fun g hg => by have := (h8 g hg).1.1.2; simpa [rregOk] using this
+      span := fun g hg => ⟨(h8 g hg).1.2, (h8 g hg).2⟩
+      lt := h9, lands := w1
+      ops := fun q hq hlt => guardOpB_sound (wf q (by omega)) (at_ q hq hlt).1
+      bases := fun g hg q hq hlt => ((at_ q hq (by omega)).2.1.resolve_left (by omega)) g hg
+      scan := fun q hq hlt => ⟨fun hc => (at_ q hq hlt).2.2.1.resolve_left (by rw [hc]; decide),
+        fun hc => (at_ q hq hlt).2.2.2.resolve_left (by rw [hc]; decide)⟩
+      linear := h11, takesP := h12
+      unit := fun q h1 h2 => rangeAll_sound _ _ h13 q h1 (by omega) }
+
 /-- Block `i` shares no window check with its neighbours. -/
 def aloneB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool :=
   !routedAt ir (drvInp plan) i && (i == 0 || !routedAt ir (drvInp plan) (i - 1))
@@ -253,8 +396,8 @@ def sliceB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) (sl : M
   | .guarded1 g => h.first.xmm == 0 && (decide (h.save0.toNat < 16) && (h.save1 == 0 &&
       (((h.repair.isEmpty && loneHead ir s e) || s + 1 == e) &&
         (X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g && (loneOpB g (ir.getSlot s) &&
-          walkAll ir P e (e - s + 1) (s + 1))))))
-  | _ => false
+          walkAll ir P e (e - s + 1) (s + 1)))))) || guardB ir plan fast i sl [g]
+  | .guarded2 g g' => !(g.winSlot == g'.winSlot) && guardB ir plan fast i sl [g, g']
 
 /-- The slices `l` follow one another from slot `pc` with `cu` units used to the end of the block. -/
 def slicesB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) : List MachSlice → Nat → Nat → Bool
@@ -288,10 +431,15 @@ theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : N
     | plain => rw [hk] at h6; exact .plain ha.1 ha.2 hk (slots h6)
     | guarded1 g =>
       rw [hk] at h6
-      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h6
-      obtain ⟨g1, g2, g3, g4, g5, g6, g7⟩ := h6
-      exact .lone g ⟨ha.1, ha.2, hk, g1, g2, g3, g4, g5, loneOpB_sound g6⟩ (slots g7)
-    | guarded2 g g' => rw [hk] at h6; cases h6
+      rcases Bool.or_eq_true _ _ |>.mp h6 with h6 | h6
+      · simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h6
+        obtain ⟨g1, g2, g3, g4, g5, g6, g7⟩ := h6
+        exact .lone g ⟨ha.1, ha.2, hk, g1, g2, g3, g4, g5, loneOpB_sound g6⟩ (slots g7)
+      · exact .guarded [g] (guardB_sound wf (by omega) ha (.inl ⟨g, hk, rfl⟩) h6)
+    | guarded2 g g' =>
+      rw [hk] at h6
+      simp only [Bool.and_eq_true, Bool.not_eq_true', beq_eq_false_iff_ne] at h6
+      exact .guarded [g, g'] (guardB_sound wf (by omega) ha (.inr ⟨g, g', hk, rfl, h6.1⟩) h6.2)
 
 /-- A slot the emitter and the planner walk alike; an unchecked frame load needs fixed frames. -/
 def opB (fast : Bool) (op : IrOpView) : Bool :=
@@ -348,6 +496,7 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
       · exact .inr ⟨fun pc a b => rangeAll_sound _ _ h5 pc a (by omega), h6⟩
   exact ⟨⟨wf, canon, h.1, fits, fixed, fun i hi => (key i hi).1⟩, fun i hi => (key i hi).2⟩
 
+#trjitt_verify_axioms guardB_sound
 #trjitt_verify_axioms slicesB_sound
 #trjitt_verify_axioms slotB_sound
 #trjitt_verify_axioms covered_of_check

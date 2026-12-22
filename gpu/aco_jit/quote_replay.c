@@ -3,7 +3,8 @@
 
      quote_replay SHADER_DIR CACHE_DIR REPS COMPILE RECORDING...
 
-   With COMPILE = 0 recorded compiles are skipped and everything is interpreted. Each submission is
+   With COMPILE = 0 recorded compiles are skipped and everything is interpreted. With 2 each context
+   compiles before its first submission of 256 quotes or more, from 32 spread over it. Each submission is
    timed REPS times after a first one. One line per submission:
 
      replay,<recording>,<submission>,<interp|compiled>,<quotes>,<needs a CPU>,<mismatches>,<host ms>,<device ms>,<k/s host to host> */
@@ -119,6 +120,12 @@ int main(int argc, char **argv) {
         }
         trjitt_gpu_receipt_t *want = rows(&r, n, sizeof(*want)), *got = malloc(n * sizeof(*got) + 1u);
         if (!got) DIE("out of memory");
+        if (compile == 2 && !compiled && n >= 256) {
+          trjitt_gpu_quote_req_t some[32];
+          for (uint32_t i = 0; i < 32; i++) some[i] = rq[(uint64_t)i * (n - 1u) / 31u];
+          Q(trjitt_gpu_quote_compile(q, some, 32, NULL));
+          compiled = 1;
+        }
         double host[32], dev[32];
         uint32_t bad = 0, cpu = 0;
         for (int k = 0; k <= reps; k++) {

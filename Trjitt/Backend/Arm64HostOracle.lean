@@ -66,20 +66,25 @@ theorem mem_write4_other (a x : BitVec 64) (v : BitVec 32) (s : ArmState) (ha : 
 
 /-! ## 2. The native context -/
 
-/-- The context every callback receives, the address range of the image, and the native stack. -/
+/-- The context every callback receives, the address range of the image, and the native stack. `image` is
+    what a load finds in the image: compiled code reads its fault table and pc table from there. -/
 structure HostEnv where
   ctx   : BitVec 64
   code  : HostSpan
   stack : HostSpan
+  image : Memory
 
 /-- `TrjittNativeCtx` is `0x118` bytes. -/
 def HostEnv.ctxSpan (env : HostEnv) : HostSpan := ⟨env.ctx, 0x118⟩
 
-/-- The context and the native stack are canonical and disjoint. -/
+/-- The context and the native stack are canonical, disjoint, and apart from the image. -/
 structure EnvWf (env : HostEnv) : Prop where
   ctx_canon   : env.ctxSpan.canonicalLa48
   stack_canon : env.stack.canonicalLa48
+  code_canon  : env.code.canonicalLa48
   ctx_stack   : env.ctxSpan.disjoint env.stack
+  ctx_code    : env.ctxSpan.disjoint env.code
+  stack_code  : env.stack.disjoint env.code
 
 def HostEnv.field64 (env : HostEnv) (s : ArmState) (off : Nat) : BitVec 64 :=
   read_mem_bytes 8 (env.ctx + BitVec.ofNat 64 off) s
@@ -154,6 +159,7 @@ structure GuestMapped (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
                     guestDisjoint (m.extRegions[i]!) (getRegion m rid)
   owned_canon   : ∀ sp, L.Owns m sp → sp.canonicalLa48
   owned_sep     : ∀ sp, L.Owns m sp → sp.disjoint env.ctxSpan ∧ sp.disjoint env.stack
+  owned_code    : ∀ sp, L.Owns m sp → sp.disjoint env.code
   owned_nonnull : ∀ sp, L.Owns m sp → sp.len ≠ 0 → sp.base ≠ 0
   apart         : Apart L m
 
@@ -226,24 +232,56 @@ structure CallAbi (env : HostEnv) (s : ArmState) : Prop where
           (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len
   err   : r .ERR s = .None
 
-/-- The context's trampoline is a host address outside the image. -/
-structure TrampOk (env : HostEnv) (s : ArmState) : Prop where
+/-- What compiled code finds in memory whenever it runs: the context's trampoline is a host address
+    outside the image, and the image reads as it was written. -/
+structure HostReady (env : HostEnv) (s : ArmState) : Prop where
   nonnull : env.tramp s ≠ 0#64
   outside : ¬ (env.code.base.toNat ≤ (env.tramp s).toNat ∧
     (env.tramp s).toNat < env.code.base.toNat + env.code.len)
+  image   : ∀ x : BitVec 64, env.code.base.toNat ≤ x.toNat → x.toNat < env.code.base.toNat + env.code.len →
+    s.mem x = env.image x
 
-/-- `TrampOk` reads eight bytes of the context. -/
-theorem TrampOk.congr {env : HostEnv} (hw : EnvWf env) {s t : ArmState} (h : TrampOk env s)
-    (hmem : ∀ x : BitVec 64, env.ctx.toNat + 0xB0 ≤ x.toNat → x.toNat < env.ctx.toNat + 0xB8 → t.mem x = s.mem x) :
-    TrampOk env t := by
+/-- The bytes `HostReady` reads: the trampoline's word in the context, and the image. -/
+def ReadyByte (env : HostEnv) (x : BitVec 64) : Prop :=
+  (env.ctx.toNat + 0xB0 ≤ x.toNat ∧ x.toNat < env.ctx.toNat + 0xB8) ∨
+  (env.code.base.toNat ≤ x.toNat ∧ x.toNat < env.code.base.toNat + env.code.len)
+
+/-- They are off the native stack, and the rest of the context. -/
+theorem EnvWf.ready_apart {env : HostEnv} (h : EnvWf env) {x : BitVec 64} (hx : ReadyByte env x) :
+    (x.toNat < env.stack.base.toNat ∨ env.stack.base.toNat + env.stack.len ≤ x.toNat) ∧
+    (x.toNat < env.ctx.toNat ∨ (env.ctx.toNat + 0xB0 ≤ x.toNat ∧ x.toNat < env.ctx.toNat + 0xB8) ∨
+      env.ctx.toNat + 0x118 ≤ x.toNat) := by
+  have h1 := h.ctx_stack
+  have h2 := h.ctx_code
+  have h3 := h.stack_code
+  unfold HostSpan.disjoint HostEnv.ctxSpan at h1 h2
+  unfold HostSpan.disjoint at h3
+  unfold ReadyByte at hx
+  dsimp only at h1 h2
+  omega
+
+/-- They are off everything the guest owns. -/
+theorem GuestMapped.ready_apart {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
+    (h : GuestMapped ver env L m s) {x : BitVec 64} (hx : ReadyByte env x) {sp : HostSpan} (ho : L.Owns m sp) :
+    x.toNat < sp.base.toNat ∨ sp.base.toNat + sp.len ≤ x.toNat := by
+  have h1 := (h.owned_sep sp ho).1
+  have h2 := h.owned_code sp ho
+  unfold HostSpan.disjoint HostEnv.ctxSpan at h1
+  unfold HostSpan.disjoint at h2
+  unfold ReadyByte at hx
+  dsimp only at h1
+  omega
+
+theorem HostReady.congr {env : HostEnv} (hw : EnvWf env) {s t : ArmState} (h : HostReady env s)
+    (hmem : ∀ x : BitVec 64, ReadyByte env x → t.mem x = s.mem x) : HostReady env t := by
   have e : env.tramp t = env.tramp s := by
-    refine read_congr (by decide) (fun k hk => hmem _ ?_ ?_) <;>
+    refine read_congr (by decide) (fun k hk => hmem _ (.inl ⟨?_, ?_⟩)) <;>
       rw [BitVec.add_assoc, ← BitVec.ofNat_add, hw.ctx_add (by omega)] <;> omega
-  exact ⟨by rw [e]; exact h.nonnull, by rw [e]; exact h.outside⟩
+  exact ⟨by rw [e]; exact h.nonnull, by rw [e]; exact h.outside, fun x h1 h2 => (hmem x (.inr ⟨h1, h2⟩)).trans (h.image x h1 h2)⟩
 
 /-- What every call preserves: the callee returns to `x30` with the same stack pointer, keeps
     `x19 .. x29`, the program, and every stack byte at or above the caller's stack pointer, and
-    leaves a usable trampoline in the context (it may install another one). -/
+    leaves a usable trampoline in the context (it may install another one) and the image as it was. -/
 structure AapcsReturn (env : HostEnv) (s t : ArmState) : Prop where
   pc      : r .PC t = r (.GPR 30#5) s
   sp      : r (.GPR 31#5) t = r (.GPR 31#5) s
@@ -252,7 +290,7 @@ structure AapcsReturn (env : HostEnv) (s t : ArmState) : Prop where
   program : t.program = s.program
   frames  : ∀ a : BitVec 64, (r (.GPR 31#5) s).toNat ≤ a.toNat →
               a.toNat < env.stack.base.toNat + env.stack.len → t.mem a = s.mem a
-  tramp   : TrampOk env s → TrampOk env t
+  ready   : HostReady env s → HostReady env t
 
 /-- State at the first instruction of a `FAULT_STORE_AV` callback. -/
 structure FaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
@@ -388,7 +426,7 @@ theorem refuse_aapcs {env : HostEnv} (hw : EnvWf env) {s : ArmState} (habi : Cal
     unfold HostSpan.disjoint HostEnv.ctxSpan at hd
     dsimp only at hd
     exact refuse_mem hw s (by omega)
-  tramp := fun h => h.congr hw (fun x h1 h2 => refuse_mem hw s (by omega))
+  ready := fun h => h.congr hw (fun x hx => refuse_mem hw s (by have := hw.ready_apart hx; omega))
 
 /-- A host for the default syscall handler: it refuses every fault, aborts every syscall, and
     returns from every call. -/

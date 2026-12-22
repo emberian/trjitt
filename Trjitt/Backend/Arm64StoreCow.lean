@@ -50,7 +50,7 @@ theorem back26 (base : BitVec 64) (i d : Nat) (hi : d ≤ i) (hd : d ≤ 2 ^ 25)
 /-- The limit and trampoline checks pass on a first attempt. -/
 theorem cowHead {env : HostEnv} (base : BitVec 64) (i : Nat) (s : ArmState)
     (hpc : r .PC s = wordAddr base i) (herr : r .ERR s = .None) (hw : HasWords base i s cowHeadWords)
-    (hx : r (.GPR xCtx) s = env.ctx) (hk : (r (.GPR 21#5) s).toNat < 2) (htr : TrampOk env s) :
+    (hx : r (.GPR xCtx) s = env.ctx) (hk : (r (.GPR 21#5) s).toNat < 2) (htr : HostReady env s) :
     ∃ t, Cur base probeMask s (i + 4) t ∧ r (.GPR xTmp2) t = env.tramp s := by
   obtain ⟨s1, c1, g1, _, q1⟩ := (Cur.start hpc herr).step (j := i + 1)
     (stepSpec_cmpImm64 _ (wordAddr base i) 21#5 2#12)
@@ -84,7 +84,7 @@ structure CowKept (env : HostEnv) (s : ArmState) (S F : Nat) (v : UInt64) (t : A
   cu    : r (.GPR xCu) t = r (.GPR xCu) s
   high  : ∀ rn : BitVec 5, 22 ≤ rn.toNat → rn.toNat ≤ 29 → r (.GPR rn) t = r (.GPR rn) s
   addr  : r (.GPR xWin0) t = v.toBitVec
-  tramp : TrampOk env t
+  ready : HostReady env t
   /-- The native stack above the frame, except the region tables. -/
   above : ∀ x : BitVec 64, S ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len →
             (x.toNat < F ∨ F + 160 ≤ x.toNat) → t.mem x = s.mem x
@@ -177,7 +177,7 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
     (hsp : CheckSPAlignment s) (hx : r (.GPR xCtx) s = env.ctx) (hS : (r (.GPR 31#5) s).toNat = S)
     (hF : (r (.GPR 29#5) s).toNat = F) (hlo : env.stack.base.toNat + 112 ≤ S) (hSF : S ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
-    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (htr : TrampOk env s) (hk : (r (.GPR 21#5) s).toNat < 2)
+    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (htr : HostReady env s) (hk : (r (.GPR 21#5) s).toNat < 2)
     (hwd : width < 2 ^ 32)
     (hv : r (.GPR xWin0) s = v.toBitVec) (hn : r (.GPR xWin1) s = BitVec.ofNat 64 width) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ CowResult ver env L m base i s S F v width t ∧
@@ -196,7 +196,7 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
   have hm1 : GuestMapped ver env L m s1 := hm.frame (fun _ _ a _ _ => congrFun m1 a) (fun _ _ => congrFun m1 _)
   obtain ⟨k2, t2, r2, back, live⟩ := hostFault H base (i + 4) s1 g S v width c1.pc c1.frame.err (w1.keep c1)
     ((w2.keep c1) 0 (by decide)) (CheckSPAlignment_of_r_sp_eq c1.frame.sp hsp) ((f1 _ (by decide)).trans hx)
-    (by rw [c1.frame.sp]; exact hS) hlo (by omega) hwf hm1 ⟨by rw [tr1]; exact htr.nonnull, by rw [tr1]; exact htr.outside⟩
+    (by rw [c1.frame.sp]; exact hS) hlo (by omega) hwf hm1 (htr.congr hwf (fun x _ => congrFun m1 x))
     (by rw [t1, tr1]) hwd ((f1 _ (by decide)).trans hv) ((f1 _ (by decide)).trans hn)
   have hSlt : S < 2 ^ 64 := by rw [← hS]; exact (r (.GPR 31#5) s).isLt
   obtain ⟨k3, u, r3, rs⟩ := restore back ((f1 _ (by decide)).trans hx) (by omega) hSlt (w3.keep c1)
@@ -230,7 +230,7 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
     have guestMask : ∀ k : Fin 11, ((backMask &&& regBit (sbpfGpr k.val).toNat) == 0) = true := by decide
     have highMask : ∀ y : Fin 32, 22 ≤ y.val → y.val ≤ 29 → ((backMask &&& regBit y.val) == 0) = true := by decide
     refine ⟨hxe, hxp.trans (g4.prog.trans pu), ?_, fun k => ?_, ?_, ?_, ?_, fun rn h1 h2 => ?_, hxw,
-      back.tramp.congr hwf (fun a h1 h2 => (hxm a (by omega)).trans (congrFun mu1 a)), fun a h1 h2 h3 => ?_⟩
+      back.ready.congr hwf (fun a ha => (hxm a (by have := hwf.ready_apart ha; omega)).trans (congrFun mu1 a)), fun a h1 h2 h3 => ?_⟩
     · rw [hxs, g4.sp, rs.sp, ← hS, BitVec.ofNat_toNat, BitVec.setWidth_eq]
     · exact (hxg _ (guestMask k)).trans ((gu1 _).trans ((rs.regs k).trans (old _ (guestMask k))))
     · exact (hxg _ (by decide)).trans ((gu1 _).trans xu)

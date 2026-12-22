@@ -217,7 +217,7 @@ structure SysBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
   result : SyscallResult ver env sys L vm hash t
   side   : SideResult sys vm hash g'
   tables : ∀ {L' : HostLayout} {m : GuestMem}, GuestMapped ver env L' m t → RegionTables ver L' m F t
-  tramp  : TrampOk env t
+  ready  : HostReady env t
   /-- The native stack from the caller's stack pointer up, except the region tables. -/
   above  : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len →
              (x.toNat < F ∨ F + 160 ≤ x.toNat) → t.mem x = s.mem x
@@ -226,7 +226,7 @@ structure SysBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
 theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F : Nat) (fixed : Bool) (s : ArmState)
     {vm : VmState} {hash : UInt32} (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) (hsp : CheckSPAlignment s)
     (hw : HasWords base j s (syscallWords ver fixed)) (hwf : EnvWf env) (hm : GuestMapped ver env L vm.mem s)
-    (htr : TrampOk env s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
+    (htr : HostReady env s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
     (hlo : env.stack.base.toNat + 16 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
     (hregs : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.regs[k.val]!).toBitVec) (hcu : r (.GPR xCu) s = vm.cu.toBitVec)
@@ -337,9 +337,9 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F
     intro d n val hd hn hc
     rw [rdq d n hd hn, ctxAt d (by omega)]
     exact y4.cells.get hc
-  have trq : TrampOk env q := by
-    have e : env.tramp q = env.tramp s := (rdq 0xB0 8 (by decide) (by decide)).trans tr4
-    exact ⟨by rw [e]; exact htr.nonnull, by rw [e]; exact htr.outside⟩
+  have trq : HostReady env q := htr.congr hwf (fun x hx => by
+    have := hwf.ready_apart hx
+    exact (congrFun qm x).trans (mem7 x (by unfold SyncArea; omega) (by omega)))
   have spq : r (.GPR 31#5) q = r (.GPR 31#5) s - 16#64 := (qr _ (by decide)).trans sp7
   have reg3 : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) t3 = (vm.regs[k.val]!).toBitVec := by
     intro k
@@ -478,7 +478,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F
   · refine (g12.gpr _ (by simp)).trans (e11.trans (congrArg _ ?_))
     exact read_congr (by decide) (fun _ _ => (congrFun m12 _).symm)
   · refine regionTables_of_fields hm' (W := fun o => env.field64 t9 o) f12 (h10.cells.keep m12)
-  · refine (ab.tramp trq).congr hwf (fun x h1 h2 => (congrFun m12 x).trans (out10 x (by omega)))
+  · refine (ab.ready trq).congr hwf (fun x hx => (congrFun m12 x).trans (out10 x (hwf.ready_apart hx).1))
   · refine (congrFun m12 x).trans ((h10.mem x h3).trans ((congrFun m9 x).trans ((high x (by omega) h2).trans (mem7 x ?_ (.inr h1)))))
     unfold SyncArea; omega
 

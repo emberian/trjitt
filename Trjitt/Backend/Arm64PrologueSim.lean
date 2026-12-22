@@ -5,7 +5,7 @@ import Trjitt.Backend.Arm64SyscallSim
 
 `AbiCall` is what a C caller owes a compiled program: the AAPCS64 entry state on the guest state in its
 context, the guest memory laid out as the context says, room on the native stack, and a callable
-trampoline. From there `prologue_entry` runs the prologue to the entry block, where `MemInv` holds: the
+trampoline and the image in place. From there `prologue_entry` runs the prologue to the entry block, where `MemInv` holds: the
 state every slot, call and syscall starts from. It also gives `Caller`, the saved return address, from
 which every halt reaches the C caller again.
 
@@ -91,7 +91,7 @@ structure AbiCall (ver : Version) (env : HostEnv) (fb ra : BitVec 64) (vm : VmSt
   room   : env.stack.base.toNat + 176 ≤ fb.toNat ∧ fb.toNat + 192 ≤ env.stack.base.toNat + env.stack.len
   regs   : contextRegs env.ctx s vm
   memory : ∃ L : HostLayout, L.Fixed vm.mem ∧ GuestMapped ver env L vm.mem s
-  tramp  : TrampOk env s
+  ready  : HostReady env s
 
 /-- `SUB SP, SP, #imm`. -/
 theorem subsp {base : BitVec 64} {i : Nat} {s : ArmState} (imm : BitVec 12) (hpc : r .PC s = wordAddr base i)
@@ -257,7 +257,7 @@ theorem prologue_entry {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {fb r
   have len9 : ∀ rid, read_mem_bytes 8 (env.ctx + BitVec.ofNat 64 (flatLenOff rid)) t9 =
       BitVec.ofNat 64 (getRegion vm.mem rid).data.size := hm9.flat_len
   refine ⟨_, t9, L, run, ⟨f9.err, ?_, guest9⟩, a9, ⟨?_, ⟨rfl, A.wf, A.align, by omega⟩, ?_, L,
-    fun rid => (arenaOf_ptr _ L _ rid).symm, hL, hm9, ?_, A.tramp.congr A.wf (fun x h1 h2 => mem9 x (by omega))⟩, ?_⟩
+    fun rid => (arenaOf_ptr _ L _ rid).symm, hL, hm9, ?_, A.ready.congr A.wf (fun x hx => mem9 x (by have := A.wf.ready_apart hx; omega))⟩, ?_⟩
   · refine (all9 _).trans ((c8.frame.gpr _ (by decide)).trans (cu7.trans ?_))
     exact A.regs.2.trans (BitVec.sub_zero _).symm
   · unfold Arm64Rel.Inv

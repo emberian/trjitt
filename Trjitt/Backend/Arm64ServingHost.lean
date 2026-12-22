@@ -193,6 +193,7 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
         ext_rel := fun i hi => ?_
         owned_canon := fun sp h => hm.owned_canon sp (owned_owns h)
         owned_sep := fun sp h => hm.owned_sep sp (owned_owns h)
+        owned_code := fun sp h => hm.owned_code sp (owned_owns h)
         owned_nonnull := fun sp h => hm.owned_nonnull sp (owned_owns h)
         apart := ?_ }
     · have h0 := hm.rodata_vaddr
@@ -277,7 +278,11 @@ theorem served_aapcs (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec
   obtain ⟨_, mem⟩ := served_mem (s := s) (env := env) (tab := L.extPtr) (c := c) (f := (L.ext c).flags)
     (by omega) (by omega) (by omega)
   refine ⟨?_, ?_, fun i _ _ => ?_, ?_, ?_, fun a h1 h2 => mem a (by unfold ServedArea; omega),
-    fun h => h.congr hwf (fun x h1 h2 => mem x (by unfold ServedArea; omega))⟩
+    fun h => h.congr hwf (fun x hx => mem x (by
+      have h1 := hwf.ready_apart hx
+      have h2 := hm.ready_apart hx .table
+      dsimp only at h2
+      unfold ServedArea; omega))⟩
   · unfold servedState; rw [r_of_w_same]
   · unfold servedState; rw [r_of_w_different (by decide)]; simp only [r_of_write_mem_bytes]
   · unfold servedState; rw [r_of_w_different (by simp)]; simp only [r_of_write_mem_bytes]

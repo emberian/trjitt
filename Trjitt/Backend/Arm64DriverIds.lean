@@ -1,0 +1,249 @@
+import Trjitt.Backend.Arm64Grow
+
+/-!
+# Which ids each phase of the ARM64 driver binds
+
+The driver binds every target id once: a block when it is emitted, a stub in the footer of its island, a
+helper or table behind the last island. `Keeps X x y` says that `y` was reached from `x` by emission that does
+not bind `X`, so the offset `X` has in `x` is its offset at the end. The islands are consecutive ranges that
+cover the blocks (`parts_chain`).
+-/
+
+namespace Trjitt.Backend.Arm64Driver
+
+open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
+open Trjitt.Emit.Arm64Encoder
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim
+open_private Trjitt.Backend.Arm64Emit.pushFaultTableEntry Trjitt.Backend.Arm64Emit.pushTableU32LE from Trjitt.Backend.Arm64Emit
+open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Arm64ColdStepper.emitArm64ReloadGuestRegs
+  Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu64Cases Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu32Cases
+  Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMemAndEndianCases Trjitt.Backend.Arm64ColdStepper.emitArm64RefreshFrameTop
+  from Trjitt.Backend.Arm64ColdStepper
+
+set_option synthInstance.maxSize 4000000
+set_option synthInstance.maxHeartbeats 2000000
+set_option maxRecDepth 8192
+
+/-! ## The target table -/
+
+theorem set_get {o : Array UInt32} {i : Nat} (v : UInt32) (h : i < o.size) : (o.set! i v)[i]! = v := by
+  simp [h]
+
+theorem set_get_ne {o : Array UInt32} {i j : Nat} (v : UInt32) (h : i ≠ j) : (o.set! i v)[j]! = o[j]! := by
+  simp only [Array.set!_eq_setIfInBounds, getElem!_def, Array.getElem?_setIfInBounds_ne h]
+
+theorem push_get {o : Array UInt32} {j : Nat} (v : UInt32) (h : j < o.size) : (o.push v)[j]! = o[j]! := by
+  simp only [getElem!_def, Array.getElem?_push_lt h, Array.getElem?_eq_getElem h]
+
+theorem set_size (o : Array UInt32) (i : Nat) (v : UInt32) : (o.set! i v).size = o.size := by simp
+
+theorem small_id {n : Nat} (h : n < 2 ^ 32) : n.toUInt32.toNat = n := UInt32.toNat_ofNat_of_lt h
+
+/-- The table `o'` was reached from `o` by allocation and by binding ids other than `X`. -/
+class KeepsO (X : Nat) (o o' : Array UInt32) : Prop where
+  size : o.size ≤ o'.size
+  keep : o'.size < 2 ^ 32 → X < o.size → o'[X]! = o[X]!
+
+theorem KeepsO.trans {X : Nat} {o p q : Array UInt32} (h1 : KeepsO X o p) (h2 : KeepsO X p q) : KeepsO X o q where
+  size := Nat.le_trans h1.size h2.size
+  keep h hx := (h2.keep h (Nat.lt_of_lt_of_le hx h1.size)).trans (h1.keep (Nat.lt_of_le_of_lt h2.size h) hx)
+
+instance (priority := high) KeepsO.refl (X : Nat) (o : Array UInt32) : KeepsO X o o := ⟨Nat.le_refl _, fun _ _ => rfl⟩
+
+instance KeepsO.push {X : Nat} {o p : Array UInt32} [h : KeepsO X o p] (v : UInt32) : KeepsO X o (p.push v) :=
+  h.trans ⟨by rw [Array.size_push]; omega, fun _ hx => push_get v hx⟩
+
+theorem KeepsO.set {X : Nat} {o p : Array UInt32} (h : KeepsO X o p) {i : Nat} (v : UInt32) (hi : i ≠ X) : KeepsO X o (p.set! i v) :=
+  h.trans ⟨by rw [set_size]; exact Nat.le_refl _, fun _ _ => set_get_ne v hi⟩
+
+/-- A fresh id: binding it keeps every id of the table `o` it was allocated behind. -/
+theorem KeepsO.fresh {X n : Nat} {o p : Array UInt32} (h : KeepsO X o p) (v : UInt32) (h1 : o.size ≤ n) (h2 : n ≤ p.size) :
+    KeepsO X o (p.set! n.toUInt32.toNat v) where
+  size := by rw [set_size]; exact h.size
+  keep hs hx := by
+    rw [set_size] at hs
+    rw [small_id (by omega), set_get_ne v (by omega)]
+    exact h.keep hs hx
+
+/-- `y` was reached from `x` by emission that does not bind `X`. -/
+structure Keeps (X : Nat) (x y : Cur) : Prop where
+  buf  : Grew x.1 y.1
+  offs : KeepsO X x.2 y.2
+
+theorem Keeps.trans {X : Nat} {x y z : Cur} (h1 : Keeps X x y) (h2 : Keeps X y z) : Keeps X x z :=
+  ⟨h1.buf.trans h2.buf, h1.offs.trans h2.offs⟩
+
+theorem Keeps.refl (X : Nat) (x : Cur) : Keeps X x x := ⟨.refl _, .refl _ _⟩
+
+theorem keeps_put {X : Nat} {x p : Cur} (h : Keeps X x p) (id : UInt32) (f : CodeBuf → CodeBuf) [hf : ∀ b, Grew b (f b)] (hi : id.toNat ≠ X) :
+    Keeps X x (put id f p) := ⟨h.buf.trans (hf _), h.offs.set _ hi⟩
+
+/-! ## Loops -/
+
+theorem loop_inv {τ : Type} (P : Nat → τ → Prop) {g : Nat → τ → τ} (h : ∀ i t, P i t → P (i + 1) (g i t)) :
+    ∀ n i t, P i t → P (i + n) (loop g i n t)
+  | 0, _, _, ht => ht
+  | n + 1, i, t, ht => by
+    have := loop_inv P h n (i + 1) (g i t) (h i t ht)
+    rw [show i + (n + 1) = i + 1 + n by omega]
+    exact this
+
+/-! ## Slots and blocks -/
+
+theorem allocFaults_keeps (X : Nat) (l : List (TrapSite × ExitCode × UInt32 × UInt32)) (pc cu : Nat) :
+    ∀ t o q, KeepsO X o (allocFaults l pc cu t o q).2.1 := by
+  induction l with
+  | nil => intro t o q; exact .refl _ _
+  | cons x l ih => intro t o q; exact KeepsO.trans (KeepsO.push (h := .refl _ _) _) (ih _ _ _)
+
+section Phases
+variable (ir : PackedIrProg) (plan : MachPlan)
+
+theorem keeps_slot (X : Nat) (isl : UInt32) (bi k : Nat) (t : SlotSt) :
+    Keeps X (t.buf, t.offs) ((slotNext ir plan isl bi k t).buf, (slotNext ir plan isl bi k t).offs) := by
+  unfold slotNext
+  split
+  · exact ⟨inferInstance, allocFaults_keeps _ _ _ _ _ _ _⟩
+  · exact .refl _ _
+
+theorem keeps_slots (X : Nat) (isl : UInt32) (bi n k : Nat) (t : SlotSt) :
+    Keeps X (t.buf, t.offs) ((loop (slotNext ir plan isl bi) k n t).buf, (loop (slotNext ir plan isl bi) k n t).offs) := by
+  induction n generalizing k t with
+  | zero => exact .refl _ _
+  | succ n ih => exact (keeps_slot ir plan X isl bi k t).trans (ih _ _)
+
+/-- Block `bi` binds its own id and one fresh one. -/
+theorem keeps_block {X : Nat} (isl : UInt32) (stop bi : Nat) (t : HotSt) (hX : bi ≠ X) :
+    Keeps X (t.buf, t.offs) ((blockNext ir plan isl stop bi t).buf, (blockNext ir plan isl stop bi t).offs) := by
+  have hs := keeps_slots ir plan X isl bi (plan.blocks[bi]!.endPc.toNat - plan.blocks[bi]!.startPc.toNat - 0) 0 (blockHead plan bi t)
+  have h0 : KeepsO X t.offs (blockHead plan bi t).offs := .push (h := .push (h := (KeepsO.refl X t.offs).set _ hX) _) _
+  have h1 : Grew t.buf (blockHead plan bi t).buf := by unfold blockHead; infer_instance
+  have e : ((t.offs.set! bi t.buf.bytes.size.toUInt32).push 0).size = t.offs.size + 1 := by rw [Array.size_push, set_size]
+  refine ⟨h1.trans (hs.buf.trans ?_), ?_⟩
+  · show Grew (blockSlots ir plan isl bi t).buf (islandJump _ _ _ _ _)
+    unfold islandJump; infer_instance
+  · refine KeepsO.fresh (h0.trans hs.offs) _ (by rw [e]; omega) (Nat.le_trans ?_ hs.offs.size)
+    show _ ≤ (((t.offs.set! bi t.buf.bytes.size.toUInt32).push 0).push 0).size
+    simp only [Array.size_push]; omega
+
+theorem keeps_hot {X : Nat} (isl : UInt32) (stop : Nat) (n lo : Nat) (t : HotSt) (hX : X < lo ∨ lo + n ≤ X) :
+    Keeps X (t.buf, t.offs) ((loop (blockNext ir plan isl stop) lo n t).buf, (loop (blockNext ir plan isl stop) lo n t).offs) := by
+  induction n generalizing lo t with
+  | zero => exact .refl _ _
+  | succ n ih => exact (keeps_block ir plan isl stop lo t (by omega)).trans (ih _ _ (by omega))
+
+/-! ## Stubs -/
+
+/-- The fault table with one more entry. -/
+def entryOf (t : ByteArray) (pc refund : Nat) (code : ExitCode) (kind len : UInt32) : ByteArray :=
+  pushFaultTableEntry t pc refund code kind len
+
+/-- One fault stub. -/
+def faultNext (e : EmitEnv) (h : UInt32) (q : CodeBuf × Array UInt32 × ByteArray × UInt32) (x : QueuedFaultStub) :
+    CodeBuf × Array UInt32 × ByteArray × UInt32 :=
+  if x.cuRefund < 65536 then
+    (emitArm64CompactIdxJump q.1 q.2.2.2 h, q.2.1.set! x.targetId.toNat q.1.bytes.size.toUInt32,
+      entryOf q.2.2.1 x.haltPc x.cuRefund x.exitCode x.faultKind x.faultLen, q.2.2.2 + 1)
+  else (emitFaultStubToBuf q.1 e x.haltPc x.cuRefund x.exitCode x.faultKind x.faultLen,
+      q.2.1.set! x.targetId.toNat q.1.bytes.size.toUInt32, q.2.2.1, q.2.2.2)
+
+theorem faultStubs_eq (e : EmitEnv) (h : UInt32) (xs : Array QueuedFaultStub) (b : CodeBuf) (o : Array UInt32) (t : ByteArray) (c : UInt32) :
+    emitFaultStubs e h xs b o t c = xs.toList.foldl (faultNext e h) (b, o, t, c) := by
+  unfold emitFaultStubs
+  rw [← Array.foldl_toList]
+  rfl
+
+theorem keeps_fault {X : Nat} (e : EmitEnv) (h : UInt32) (q : CodeBuf × Array UInt32 × ByteArray × UInt32) (x : QueuedFaultStub)
+    (hX : x.targetId.toNat ≠ X) : Keeps X (q.1, q.2.1) ((faultNext e h q x).1, (faultNext e h q x).2.1) := by
+  unfold faultNext
+  split <;> exact ⟨inferInstance, (KeepsO.refl _ _).set _ hX⟩
+
+theorem keeps_faults {X : Nat} (e : EmitEnv) (h : UInt32) (xs : List QueuedFaultStub) (hX : ∀ x ∈ xs, x.targetId.toNat ≠ X) :
+    ∀ q, Keeps X (q.1, q.2.1) ((xs.foldl (faultNext e h) q).1, (xs.foldl (faultNext e h) q).2.1) := by
+  induction xs with
+  | nil => exact fun _ => .refl _ _
+  | cons x l ih =>
+    exact fun q => (keeps_fault e h q x (hX x (List.mem_cons_self ..))).trans (ih (fun y hy => hX y (List.mem_cons_of_mem _ hy)) _)
+
+end Phases
+
+/-! ## The cold stepper -/
+
+theorem grew_b (b : CodeBuf) (t : UInt32) : Grew b (emitBToTarget b t) := inferInstance
+theorem grew_bcond (b : CodeBuf) (w : BitVec 32) (c : BitVec 4) (t : UInt32) (n : Bool) :
+    Grew b (emitBcondToTarget (b.emitArm64Word w) c t n) := inferInstance
+
+theorem keeps_case {X : Nat} {x p : Cur} (h : Keeps X x p) (tag : UInt8) (f : CodeBuf → CodeBuf) (l : UInt32) [hf : ∀ b, Grew b (f b)] :
+    Keeps X x (emitArm64ColdCase p tag f l) := by
+  obtain ⟨b, o⟩ := p
+  unfold emitArm64ColdCase
+  dsimp only at h ⊢
+  refine ⟨h.buf.trans ?_, KeepsO.fresh (.push (h := h.offs) _) _ h.offs.size (by rw [Array.size_push]; exact Nat.le_succ _)⟩
+  refine Grew.trans ?_ (grew_b _ l)
+  exact Grew.trans (b := emitBcondToTarget (b.emitArm64Word _) _ _ _) (grew_bcond _ _ _ _ _) (hf _)
+
+theorem keeps_alu64 {X : Nat} {x p : Cur} (h : Keeps X x p) (a b c : UInt32) : Keeps X x (emitArm64ColdAlu64Cases p a b c) := by
+  unfold emitArm64ColdAlu64Cases
+  dsimp only
+  repeat (refine keeps_case ?_ _ _ _)
+  exact h
+
+theorem keeps_alu32 {X : Nat} {x p : Cur} (h : Keeps X x p) (a b c : UInt32) : Keeps X x (emitArm64ColdAlu32Cases p a b c) := by
+  unfold emitArm64ColdAlu32Cases
+  dsimp only
+  repeat (refine keeps_case ?_ _ _ _)
+  exact h
+
+theorem keeps_mem {X : Nat} {x p : Cur} (h : Keeps X x p) (a b c d e f : UInt32) : Keeps X x (emitArm64ColdMemAndEndianCases p a b c d e f) := by
+  unfold emitArm64ColdMemAndEndianCases
+  dsimp only
+  repeat (refine keeps_case ?_ _ _ _)
+  exact h
+
+section
+variable {a : CodeBuf} {p : Cur} [g : Grew a p.1] (x y z u v w : UInt32)
+include g
+instance : Grew a (emitArm64ColdAlu64Cases p x y z).1 := g.trans (keeps_alu64 (X := 0) (.refl _ _) x y z).buf
+instance : Grew a (emitArm64ColdAlu32Cases p x y z).1 := g.trans (keeps_alu32 (X := 0) (.refl _ _) x y z).buf
+instance : Grew a (emitArm64ColdMemAndEndianCases p x y z u v w).1 := g.trans (keeps_mem (X := 0) (.refl _ _) x y z u v w).buf
+instance (f : Bool) {b : CodeBuf} [Grew a b] : Grew a (emitArm64RefreshFrameTop f b) := by unfold emitArm64RefreshFrameTop; grow
+end
+
+/-- `KeepsO` with room for `m` fresh ids. -/
+structure Fresh (X m : Nat) (o p : Array UInt32) : Prop extends KeepsO X o p where
+  room : o.size + m ≤ p.size
+
+theorem Fresh.set {X m n : Nat} {o p : Array UInt32} (h : Fresh X m o p) (v : UInt32) (h1 : o.size ≤ n) (h2 : n ≤ o.size + m) :
+    Fresh X m o (p.set! n.toUInt32.toNat v) :=
+  ⟨h.toKeepsO.fresh v h1 (Nat.le_trans h2 h.room), by rw [set_size]; exact h.room⟩
+
+theorem Fresh.keeps {X m : Nat} {o : Array UInt32} {p q : Cur} (h : Fresh X m o p.2) (hq : ∀ p', Keeps X p' p → Keeps X p' q) :
+    Fresh X m o q.2 :=
+  have := (hq p (.refl _ _)).offs
+  ⟨h.toKeepsO.trans this, Nat.le_trans h.room this.size⟩
+
+/-- **The cold stepper binds only its own labels.** -/
+theorem keeps_core (X : Nat) (b : CodeBuf) (o : Array UInt32) (t1 t2 t3 t4 t5 t6 : UInt32) (n : Nat) (f : Bool) :
+    Keeps X (b, o) (emitArm64ColdStepperCore b o t1 t2 t3 t4 t5 t6 none n f) := by
+  unfold emitArm64ColdStepperCore
+  dsimp only
+  simp only [Option.isSome_none, Bool.false_eq_true, ite_false]
+  constructor
+  · dsimp only
+    infer_instance
+  refine Fresh.toKeepsO (m := 28) ?_
+  simp only [Array.size_push]
+  iterate 10 (refine Fresh.set ?_ _ (by omega) (by omega))
+  refine Fresh.keeps ?_ (fun _ h => keeps_mem h _ _ _ _ _ _)
+  refine Fresh.keeps ?_ (fun _ h => keeps_alu32 h _ _ _)
+  refine Fresh.keeps ?_ (fun _ h => keeps_alu64 h _ _ _)
+  dsimp only
+  iterate 8 (refine Fresh.set ?_ _ (by omega) (by omega))
+  refine ⟨?_, by simp only [Array.size_push]; omega⟩
+  iterate 28 (refine KeepsO.push (h := ?_) _)
+  exact .refl _ _
+
+#trjitt_verify_axioms keeps_block
+#trjitt_verify_axioms keeps_core
+
+end Trjitt.Backend.Arm64Driver

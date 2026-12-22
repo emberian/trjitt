@@ -38,7 +38,7 @@ inductive StoreAnswer (L : HostLayout) (m : GuestMem) (v : UInt64) (w : MemWidth
 structure StoreOut (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (F : Nat) (v : UInt64)
     (w : MemWidth) (s t : ArmState) : Prop where
   ret    : StoreReturned env F s t
-  tramp  : TrampOk env t
+  ready  : HostReady env t
   mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ L'.Fixed m ∧ GuestMapped ver env L' m t ∧
              RegionTables ver L' m F t ∧ StoreAnswer L' m v w t
 
@@ -50,7 +50,7 @@ structure Live (ver : Version) (env : HostEnv) (L L' : HostLayout) (m : GuestMem
   fixed  : L'.Fixed m
   mapped : GuestMapped ver env L' m u
   tables : RegionTables ver L' m F u
-  tramp  : TrampOk env u
+  ready  : HostReady env u
   addr   : r (.GPR xWin0) u = v.toBitVec
 
 theorem Live.run {base : BitVec 64} {mk : UInt32} {F i : Nat} {v : UInt64} {L' : HostLayout} {s u t : ArmState}
@@ -60,7 +60,7 @@ theorem Live.run {base : BitVec 64} {mk : UInt32} {F i : Nat} {v : UInt64} {L' :
   have hmem : t.mem = u.mem := cw.frame.mem_eq_of_pure
   exact ⟨h.inside.run cw (by decide), h.flat, h.fixed,
     h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
-    h.tables.congr (fun x _ _ => congrFun hmem x), h.tramp.congr hwf (fun x _ _ => congrFun hmem x),
+    h.tables.congr (fun x _ _ => congrFun hmem x), h.ready.congr hwf (fun x _ => congrFun hmem x),
     (cw.frame.gpr _ (by decide)).trans h.addr⟩
 
 /-- From the hit exit. -/
@@ -70,7 +70,7 @@ theorem exitHit {base : BitVec 64} {j F : Nat} {v : UInt64} {w : MemWidth} {L' :
     (hto : WritesTo L' m v w (r (.GPR xTmp1) u)) :
     ∃ k t, StepN arm64HostMachine k u t ∧ StoreOut ver env L m F v w s t := by
   obtain ⟨k, t, hk, ret, hmem, a1, _⟩ := storeLeave base (j + 79) F h.inside hpc hsp hw
-  refine ⟨k, t, hk, ret, h.tramp.congr hwf (fun x _ _ => congrFun hmem x), L', h.flat, h.fixed,
+  refine ⟨k, t, hk, ret, h.ready.congr hwf (fun x _ => congrFun hmem x), L', h.flat, h.fixed,
     h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
     h.tables.congr (fun x _ _ => congrFun hmem x), .hit ?_ (by rw [a1]; exact hto)⟩
   rw [a1]; exact writesTo_ne_zero h.mapped hto
@@ -96,7 +96,7 @@ theorem exitMiss {base : BitVec 64} {j F : Nat} {v : UInt64} {w : MemWidth} {L' 
   have h3 := h.run hwf c3 (by decide)
   obtain ⟨k, t, hk, ret, hmem, a1, a5⟩ := storeLeave base (j + 75) F h3.inside c3.pc hsp wl
   obtain ⟨km, hkm⟩ := c3.run
-  refine ⟨_, t, hkm.trans hk, ret, h3.tramp.congr hwf (fun x _ _ => congrFun hmem x), L', h.flat, h.fixed,
+  refine ⟨_, t, hkm.trans hk, ret, h3.ready.congr hwf (fun x _ => congrFun hmem x), L', h.flat, h.fixed,
     h3.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
     h3.tables.congr (fun x _ _ => congrFun hmem x), .none ?_ ?_ hno⟩
   · rw [a1, g3.gpr _ (by decide), z2]
@@ -114,7 +114,7 @@ theorem far_apart (base : BitVec 64) (j : Nat) : wordAddr base (j + 72) ≠ word
 theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H) (base : BitVec 64) (j F : Nat)
     (s : ArmState) (g : HostSide) (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None)
     (hsp : CheckSPAlignment s) (hw : HasWords base j s (storeHelperWords ver))
-    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (hL : L.Fixed m) (htr : TrampOk env s)
+    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (hL : L.Fixed m) (htr : HostReady env s)
     (htab : RegionTables ver L m F s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
     (hlo : env.stack.base.toNat + 160 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
@@ -152,7 +152,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
   have live1 : Live ver env L L m F v s t1 :=
     ⟨in0.run c1 (by decide), rfl, hL, hm0.frame (fun _ _ a _ _ => congrFun m1 a) (fun _ _ => congrFun m1 _),
       (htab.congr (fun x h1 _ => off0 x (.inr (by omega)))).congr (fun x _ _ => congrFun m1 x),
-      htr.congr hwf (fun x h1 h2 => (congrFun m1 x).trans (mem0 x (by unfold Below48; omega))), v1⟩
+      htr.congr hwf (fun x hx => (congrFun m1 x).trans (mem0 x (by have := hwf.ready_apart hx; unfold Below48; omega))), v1⟩
   obtain ⟨kg, rg⟩ := c1.run
   by_cases hov : 2 ^ 64 ≤ v.toBitVec.toNat + (w.bytes.toNat - 1)
   · obtain ⟨k, t, hk, out⟩ := exitMiss (j := j) live1 hwf (c1.pc.trans (by rw [ite_eq_left hov])) hsp wmiss
@@ -202,7 +202,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
       cu.pc lu.inside.err (fun k hk => fetch_prog lu.inside.program (wcow k hk))
       (aligned_sub s hsp u (-3) (lu.inside.sp.trans (sub_ofInt 3 (by decide)))) (lu.inside.ctx.trans hx) spu
       ((congrArg BitVec.toNat (lu.inside.high _ (by decide) (by decide))).trans hF) (by omega) (by omega) hhi hwf
-      lu.mapped lu.tramp (by rw [cnt]; decide) (by cases w <;> decide) lu.addr ((cu.frame.gpr _ (by decide)).trans n1)
+      lu.mapped lu.ready (by rw [cnt]; decide) (by cases w <;> decide) lu.addr ((cu.frame.gpr _ (by decide)).trans n1)
     rw [show j + 83 - 74 = j + 9 by omega] at ok
     have run2 := (stepN_oracle H g (run1.trans rl)).trans rc
     have flatEq : ∀ rid, (getRegion m rid).vaddr = (getRegion m rid).vaddr ∧
@@ -214,7 +214,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
       rw [show j + 83 - 11 = j + 72 by omega] at pc
       have l2 : Live ver env L L2 m F v s t :=
         ⟨lu.inside.cow rfl (by omega) hSF hhi hx kept, hp2, hf2 hL, hm2,
-          (lu.tables.congr tables).relayout hp2 flatEq, kept.tramp, kept.addr⟩
+          (lu.tables.congr tables).relayout hp2 flatEq, kept.ready, kept.addr⟩
       obtain ⟨k, t', hk, out⟩ := exitMiss (j := j) (w := w) l2 hwf pc hsp wmiss (fun cfg x hg => by
         cases hst : m.storeWithCfg cfg w v x with
         | none => rfl
@@ -228,7 +228,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
       rw [show j + 83 - 74 = j + 9 by omega] at pc
       have l2 : Live ver env L L2 m F v s t :=
         ⟨lu.inside.cow rfl (by omega) hSF hhi hx kept, hp2, hf2 hL, hm2,
-          regionTables_of_fields hm2 hW cells, kept.tramp, kept.addr⟩
+          regionTables_of_fields hm2 hW cells, kept.ready, kept.addr⟩
       have h2 := search l2 pc len
       have found := store_found l2.mapped w v
       obtain ⟨h0, he⟩ := storeAll_of_storeHit l2.mapped hhit
@@ -266,7 +266,7 @@ theorem writesTo_ext {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat} (
 theorem storeHelperAt (H : HostCallContract ver env sys) (hserve : ServesFaults H) (base : BitVec 64) (j F : Nat)
     (s : ArmState) (g : HostSide) (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None)
     (hsp : CheckSPAlignment s) (hw : HelperAt true base j s (storeHelperWords ver))
-    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (hL : L.Fixed m) (htr : TrampOk env s)
+    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (hL : L.Fixed m) (htr : HostReady env s)
     (htab : RegionTables ver L m F s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
     (hlo : env.stack.base.toNat + 160 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
@@ -279,8 +279,10 @@ theorem storeHelperAt (H : HostCallContract ver env sys) (hserve : ServesFaults 
   have room : env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧
       (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len := ⟨by omega, by omega⟩
   -- the fast path writes only below the stack pointer and the remembered index
-  have tramp' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → TrampOk env t := fun h =>
-    htr.congr hwf (fun x h1 h2 => h x (by unfold Below; omega) (by unfold Hint; rw [hx]; omega))
+  have ready' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → HostReady env t := fun h =>
+    htr.congr hwf (fun x hb => by
+      have := hwf.ready_apart hb
+      exact h x (by unfold Below; omega) (by unfold Hint; rw [hx]; omega))
   have tables' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → RegionTables ver L m F t := fun h =>
     htab.congr (fun x h1 h2 => h x (by unfold Below; omega) (by unfold Hint; rw [hx]; omega))
   have above' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → ∀ x : BitVec 64,
@@ -289,18 +291,18 @@ theorem storeHelperAt (H : HostCallContract ver env sys) (hserve : ServesFaults 
   rcases hw.enter hpc herr hsp hm hwf hx room with ⟨k0, u, J, r0, p, wu, h⟩ | ⟨k, t, i, hk, p, hi, hin, hfl, h⟩
   · have sp : r (.GPR 31#5) u = r (.GPR 31#5) s := h.gpr _ (by decide) (by decide)
     obtain ⟨k, t, hk, out⟩ := storeHelper H hserve base J F u g p h.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
-      (mapped_quieted hm hwf room (hx ▸ h.mem)) hL (tramp' h.mem) (tables' h.mem)
+      (mapped_quieted hm hwf room (hx ▸ h.mem)) hL (ready' h.mem) (tables' h.mem)
       ((h.gpr _ (by decide) (by decide)).trans hx) ((congrArg BitVec.toNat (h.gpr 29#5 (by decide) (by decide))).trans hF)
       (by rw [sp]; exact hlo) (by rw [sp]; exact hSF) hhi v w (h.addr.trans hv) ((h.gpr _ (by decide) (by decide)).trans hn)
     exact ⟨_, t, (stepN_oracle H g r0).trans hk, ⟨⟨out.ret.pc.trans (h.gpr _ (by decide) (by decide)), out.ret.err,
       out.ret.program.trans h.program, fun rn h1 h2 h3 h4 => (out.ret.gpr rn h1 h2 h3 h4).trans (h.gpr rn h1 h3),
-      fun x h1 h2 h3 => (out.ret.above x (by rw [sp]; exact h1) h2 h3).trans (above' h.mem x h1 h2)⟩, out.tramp, out.mapped⟩⟩
+      fun x h1 h2 h3 => (out.ret.above x (by rw [sp]; exact h1) h2 h3).trans (above' h.mem x h1 h2)⟩, out.ready, out.mapped⟩⟩
   · rw [hv, hn] at hin
     rw [hv] at h
     have hm' := mapped_quieted hm hwf room (hx ▸ h.mem)
     have to := writesTo_ext hm hi (hfl rfl) hin
     exact ⟨k, t, stepN_oracle H g hk, ⟨p, h.err, h.program, fun rn h1 _ h3 _ => h.gpr rn h1 h3, fun x h1 h2 _ => above' h.mem x h1 h2⟩,
-      tramp' h.mem, L, rfl, hL, hm', tables' h.mem, .hit (by rw [h.addr]; exact writesTo_ne_zero hm to) (by rw [h.addr]; exact to)⟩
+      ready' h.mem, L, rfl, hL, hm', tables' h.mem, .hit (by rw [h.addr]; exact writesTo_ne_zero hm to) (by rw [h.addr]; exact to)⟩
 
 #trjitt_verify_axioms writesTo_ext
 #trjitt_verify_axioms storeHelperAt

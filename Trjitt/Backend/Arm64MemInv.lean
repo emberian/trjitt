@@ -170,7 +170,9 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
   refine ⟨inv', h.site, by rw [hfr]; exact h.room, L, hp, ?_⟩
   rw [hm]
   exact ⟨hL, hg', htab.congr (fun x h1 _ => kept x (by unfold Below48; omega) (by unfold Hint; omega)),
-    htr.congr h.site.wf (fun x h1 h2 => kept x (by unfold Below48; omega) (by unfold Hint; omega))⟩
+    htr.congr h.site.wf (fun x hx => by
+      have := h.site.wf.ready_apart hx
+      exact kept x (by unfold Below48; omega) (by unfold Hint; omega))⟩
 
 /-- **A slow store preserves the invariant.** The host callback may move ext regions, and the helper may
     refill the region tables; saved caller frames and the flat regions stay. -/

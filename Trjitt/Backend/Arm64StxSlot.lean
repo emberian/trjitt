@@ -41,12 +41,12 @@ structure HostMem (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem
   fixed  : L.Fixed m
   mapped : GuestMapped ver env L m t
   tables : RegionTables ver L m T t
-  tramp  : TrampOk env t
+  ready  : HostReady env t
 
 theorem HostMem.congr {T : Nat} {s t : ArmState} (h : HostMem ver env L m T s) (hwf : EnvWf env)
     (hmem : t.mem = s.mem) : HostMem ver env L m T t :=
   ⟨h.fixed, h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
-    h.tables.congr (fun x _ _ => congrFun hmem x), h.tramp.congr hwf (fun x _ _ => congrFun hmem x)⟩
+    h.tables.congr (fun x _ _ => congrFun hmem x), h.ready.congr hwf (fun x _ => congrFun hmem x)⟩
 
 /-- **The slow store up to its `STR`.** Word `i` moves the width into `xTmp2`; the helper is at word `J`
     and the fault stub at word `F`. If the guest accepts the store the host is at word `i + 5` with the
@@ -111,14 +111,14 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
   have a3 : CheckSPAlignment t3 := aligned_sub s hsp t3 (-1) (sp3.trans (sub_ofInt 1 (by decide)))
   obtain ⟨kh, t4, r4, out⟩ := storeHelperAt H hserve base J T t3 g p3 f3.err a3
     (hw.of_program pr3) hwf hm3 hm.fixed
-    (hm.tramp.congr hwf (fun (x : BitVec 64) (h1 : _ ≤ x.toNat) (h2 : x.toNat < _) => mem3 x (by omega)))
+    (hm.ready.congr hwf (fun x hx => mem3 x (by have := hwf.ready_apart hx; omega)))
     (hm.tables.congr (fun x h1 h2 => mem3 x (.inr (by omega))))
     ((k3 _ (by decide) (by decide)).trans ((g1.gpr _ (by decide)).trans hx))
     ((congrArg BitVec.toNat ((k3 _ (by decide) (by decide)).trans (g1.gpr _ (by decide)))).trans hT)
     (by rw [sp3, n16]; omega) (by rw [sp3, n16]; omega) hhi v w
     ((k3 _ (by decide) (by decide)).trans ((g1.gpr _ (by decide)).trans hv))
     ((k3 _ (by decide) (by decide)).trans n1)
-  obtain ⟨ret, tramp4, L', hp', hL', hm4, tab4, ans⟩ := out
+  obtain ⟨ret, ready4, L', hp', hL', hm4, tab4, ans⟩ := out
   have pr4 : t4.program = s.program := ret.program.trans pr3
   have sp4 : r (.GPR 31#5) t4 = r (.GPR 31#5) s - 16#64 :=
     (ret.gpr _ (by decide) (by decide) (by decide) (by decide)).trans sp3
@@ -148,7 +148,7 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
       exact (o5 rn q0 q1 h3).trans ((ret.gpr rn h1 h2 h3 h4).trans ((k3 rn q0 q1).trans
         (g1.gpr rn (regBit_disj_of_ne (a := xTmp2) (b := rn) (Ne.symm h2)))))
     · exact (congrFun m5 a).trans ((ret.above a (by rw [sp3, n16]; omega) ha2 ha3).trans (mem3 a (.inr ha1)))
-  have host5 : HostMem ver env L' m T t5 := HostMem.congr ⟨hL', hm4, tab4, tramp4⟩ hwf m5
+  have host5 : HostMem ver env L' m T t5 := HostMem.congr ⟨hL', hm4, tab4, ready4⟩ hwf m5
   have x5 : r (.GPR xTmp1) t5 = r (.GPR xTmp1) t4 := o5 xTmp1 (by decide) (by decide) (by decide)
   -- the branch on the answer
   obtain ⟨f6, p6⟩ := (stepSpec_cbz64_patched defaultZoneMap base xTmp1 (by decide) (i + 4) F hF.1 hF.2).sound
@@ -183,14 +183,10 @@ theorem HostMem.stored {T : Nat} {m' : GuestMem} {t u : ArmState} (h : HostMem v
     (S : Stored ver env L m m' t u) : HostMem ver env L m' T u := by
   refine ⟨S.fixed h.fixed, S.mapped,
     (h.tables.congr (fun x h1 h2 => S.mem x (fun sp ho => ?_))).relayout rfl (layout_flat S.layout),
-    h.tramp.congr hwf (fun x h1 h2 => S.mem x (fun sp ho => ?_))⟩
-  · have hd := (h.mapped.owned_sep sp ho).2
-    unfold HostSpan.disjoint at hd
-    omega
-  · have hd := (h.mapped.owned_sep sp ho).1
-    unfold HostSpan.disjoint HostEnv.ctxSpan at hd
-    dsimp only at hd
-    omega
+    h.ready.congr hwf (fun x hx => S.mem x (fun sp ho => h.mapped.ready_apart hx ho))⟩
+  have hd := (h.mapped.owned_sep sp ho).2
+  unfold HostSpan.disjoint at hd
+  omega
 
 /-- **The final `STR`.** The guest's store happens, and everything else is kept. -/
 theorem finishStore (hwf : EnvWf env) {base : BitVec 64} {i T : Nat} {mw : MemWidth} {rt : BitVec 5}

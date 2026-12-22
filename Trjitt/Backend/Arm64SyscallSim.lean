@@ -141,7 +141,7 @@ def SyscallOutcome (H : HostCallContract ver env sys) (base : BitVec 64) (im : B
     ∃ k t g', StepN (oracleMachine H) k (s, .of st.vm) (t, g') ∧
       Boundary t { vm := { vm' with pc := st.vm.pc } } 0 ∧ AtWord base im stub t ∧
       r (.GPR xCtx) t = env.ctx ∧ r (.GPR 29#5) t = fb ∧ env.exitCode t ≠ 0 ∧
-      (code ≠ .syscallAbort → env.exitCode t = code.toUInt32.toBitVec) ∧
+      (code ≠ .syscallAbort → env.exitCode t = code.toUInt32.toBitVec) ∧ HostReady env t ∧
       ∀ x : BitVec 64, fb.toNat + 160 ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x
 
 /-- **The `callSyscall` slot.** The syscall is the last slot its block pays for, as the verifier's leaders
@@ -229,7 +229,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     rw [n4]; rfl
   obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base jh fb.toNat fixed t3 p3 f3.err a3
     (fun k hk => fetch_prog pr3 (hh k hk)) I.site.wf hg3
-    (htr.congr I.site.wf (fun x h1 h2 => mem3 x (by omega)))
+    (htr.congr I.site.wf (fun x hx => mem3 x (by have := I.site.wf.ready_apart hx; omega)))
     ((o3 _ (by decide) (by decide) (by decide)).trans hx)
     (congrArg BitVec.toNat ((o3 _ (by decide) (by decide) (by decide)).trans I.inv.fp))
     (by rw [sp3, n16]; omega) (by rw [sp3, n16]; omega) htp guest3
@@ -316,7 +316,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     refine ⟨guest, hpc', hwf', _, t6, L', run, boundary (pc' := vm'.pc) hholds, ⟨loaded6, p6'⟩, hstk', ?_⟩
     refine memInv_rehost (st' := PackedIrState.clearWins vm' false) I
       ⟨hfix hL, hmap.frame (fun _ _ a _ _ => congrFun m6 a) (fun _ _ => congrFun m6 _),
-        (B.tables hmap).congr (fun x _ _ => congrFun m6 x), B.tramp.congr I.site.wf (fun x _ _ => congrFun m6 x)⟩
+        (B.tables hmap).congr (fun x _ _ => congrFun m6 x), B.ready.congr I.site.wf (fun x _ => congrFun m6 x)⟩
       hstk' hfr above6 keep6 ?_
     rw [o6 _ (by decide) (by decide), B.top, show env.field64 t4 0x78 = L'.flatPtr .stack from hmap.flat_ptr .stack,
       show env.field64 t4 80 = (vm'.regs[10]!).toBitVec from hholds.1 10 (by decide)]
@@ -326,6 +326,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     obtain ⟨hec, hcode, hholds, _⟩ := hres
     refine ⟨guest, _, t6, g', run, boundary hholds, ⟨loaded6, ?_⟩, (keep6 _ (by simp)).trans hx,
       (keep6 _ (by simp)).trans I.inv.fp, by rw [ec6]; exact hec, fun hc => ec6.trans (hcode hc),
+      B.ready.congr I.site.wf (fun x _ => congrFun m6 x),
       fun x h1 h2 => above6 x (by omega) h2 (.inr h1)⟩
     rw [p6, ite_eq_left (fun h => hec (zext32_eq_zero.mp h))]
 

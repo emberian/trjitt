@@ -64,7 +64,7 @@ structure Back (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (
   spilled : Cells t ((savedCells s env.ctx.toNat S).take 7)
   above   : ∀ x : BitVec 64, S ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x
   result  : FaultResult ver env L m v width (r (.GPR xCu) s) t
-  tramp   : TrampOk env t
+  ready   : HostReady env t
 
 /-- **The store callback.** -/
 theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat) (s : ArmState) (g : HostSide)
@@ -74,7 +74,7 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
     (hblr : fetch_inst (wordAddr base (i + 16)) s = some (encodeBlr xTmp2))
     (hsp : CheckSPAlignment s) (hx : r (.GPR xCtx) s = env.ctx) (hS : (r (.GPR 31#5) s).toNat = S)
     (hlo : env.stack.base.toNat + 112 ≤ S) (hhi : S ≤ env.stack.base.toNat + env.stack.len)
-    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (htr : TrampOk env s)
+    (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (htr : HostReady env s)
     (ht2 : r (.GPR xTmp2) s = env.tramp s) (hwd : width < 2 ^ 32)
     (hv : r (.GPR xWin0) s = v.toBitVec) (hn : r (.GPR xWin1) s = BitVec.ofNat 64 width) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Back ver env L m base i s v width S t ∧
@@ -112,9 +112,9 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
   have qprog : q.program = u.program := by rw [← hq]; simp only [w_program]
   have rdq : ∀ (n : Nat) (a : BitVec 64), n < 2 ^ 64 → read_mem_bytes n a q = read_mem_bytes n a u :=
     fun n a hn => read_congr hn (fun _ _ => congrFun qm _)
-  have trq : TrampOk env q := by
-    have e : env.tramp q = env.tramp s := (rdq _ _ (by decide)).trans tr1
-    exact ⟨by rw [e]; exact htr.nonnull, by rw [e]; exact htr.outside⟩
+  have trq : HostReady env q := htr.congr hwf (fun x hx => (congrFun qm x).trans (h1.mem x (by
+    have := hwf.ready_apart hx
+    unfold SaveArea; omega)))
   have cell : ∀ (d n : Nat) (val : BitVec (n * 8)), d ≤ 0x118 → n < 2 ^ 64 →
       (⟨BitVec.ofNat 64 (env.ctx.toNat + d), env.ctx.toNat + d, n, val⟩ : Cell) ∈ savedCells s env.ctx.toNat S →
       read_mem_bytes n (env.ctx + BitVec.ofNat 64 d) q = val := by
@@ -158,7 +158,7 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
     (keep _ (by decide) (by decide)).trans (h1.addr.trans hv), (keep _ (by decide) (by decide)).trans (h1.width.trans hn),
     (keep _ (by decide) (by decide)).trans h1.count, fun rn h2 h3 => (keep rn (by omega) h3).trans (h1.gpr rn ?_ ?_ ?_ ?_ ?_),
     ?_, fun x h2 h3 => (high x (by omega) h3).trans (h1.mem x ?_), hres,
-    ab.tramp trq⟩, fun hok hs => H.fault_live hc entry hok (hs q entry)⟩
+    ab.ready trq⟩, fun hok hs => H.fault_live hc entry hok (hs q entry)⟩
   · rw [pc, h1.pc, wordAddr_succ]
   all_goals first
     | (rintro rfl; revert h2 h3; decide)

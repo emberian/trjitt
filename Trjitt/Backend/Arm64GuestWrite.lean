@@ -127,6 +127,7 @@ theorem mapped_of_write {o₀ : Owner} (hm : GuestMapped ver env L m s) (hwf : E
       ext_flat_disj := ?_
       owned_canon := fun sp h => hm.owned_canon sp (hOwns sp h)
       owned_sep := fun sp h => hm.owned_sep sp (hOwns sp h)
+      owned_code := fun sp h => hm.owned_code sp (hOwns sp h)
       owned_nonnull := fun sp h => hm.owned_nonnull sp (hOwns sp h)
       apart := ?_ }
   · have h0 := hm.rodata_vaddr

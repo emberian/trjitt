@@ -73,7 +73,7 @@ theorem kept_reads (h : MemInv ver arena env fixed calls fb ret st s) {lo : Nat}
     unfold HostSpan.disjoint at hdj
     omega
   · exact htab.congr (fun x h1 _ => hmem x (by omega))
-  · exact htr.congr h.site.wf (fun x h1 h2 => hmem x (by omega))
+  · exact htr.congr h.site.wf (fun x hx => hmem x (by have := h.site.wf.ready_apart hx; omega))
 
 theorem frameAt_nat {j : Nat} (hj : 64 * (j + 1) ≤ fb.toNat) :
     (frameAt fb j).toNat = fb.toNat - 64 * (j + 1) := by

@@ -1,0 +1,209 @@
+import Trjitt.Backend.X64WinProbeMiss
+
+/-!
+# The shared window probe on x86-64
+
+`probe_run`: called with a window's guest address in the window register, `emitProbe`'s stub returns
+the window's host pointer (`WinPtr`) or 0 there, with `ZF` telling which. It looks in the region
+table of the entry frame first and asks the window resolver when the table does not hold the window.
+-/
+
+set_option linter.unusedSimpArgs false
+
+namespace Trjitt.Backend.X64StoreFault
+
+open ZellicX86 ZellicX86.Decode
+open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim Trjitt.Tactics.FrameSpec
+open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step
+open Trjitt.Backend.X64IsaLemmas Trjitt.Backend.X64HostOracle Trjitt.Backend.X64XmmProofs
+open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
+open Trjitt.Backend.X64Proofs Trjitt.Backend.X64StoreFaultLayout
+
+open Trjitt.Backend.X64OpSimMem
+
+open Trjitt.Backend.X64OpSimWinGuard (is_of_stateAt table_hit entryWord entryLen_le bv_beq tagOff)
+open Trjitt.Backend.X64Adequacy (tblWords)
+
+section Probe
+
+variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout}
+  {m : GuestMem} {s : State} {hp top : Nat}
+
+theorem low32_toNat (x : BitVec 64) : (x.setWidth 32).toNat = x.toNat % 2 ^ 32 := by
+  rw [BitVec.toNat_setWidth]
+
+theorem probe_run {w o : X64Reg} {d : Int32} {span : UInt32} {T A B D F M : Nat} {img : ByteArray}
+    {va : UInt64} {wr : Bool} (hwo : Pair w o)
+    (hd : d = if wr then frameOffWrWinTbl else frameOffRoWinTbl)
+    (hE : ProbeEntry ver cfg prof.feat env HL m s hp top)
+    (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len)
+    (hload : CodeBuf.LoadedX64 prof.feat s env.code.base img)
+    (C : ProbeCode (fun k bs => CodeK prof.feat ⟨s, FastW env hp, env.stack⟩
+      (Addr.add env.code.base k) bs) w o d span T A B D F M)
+    (hR : ResolvesAt prof ver env img T wr)
+    (hT : Addr.canonical prof.feat.la57 (Addr.add env.code.base T) = true)
+    (hrip : s.cpu.rip = Addr.add env.code.base A) (hw : s.cpu.gpr.get w = va.toBitVec) :
+    ExecReach prof s (fun s' => ∃ res, ProbeRet env hp w s res s' ∧
+      (res ≠ 0 → WinPtr HL m va.toNat span.toNat wr res)) := by
+  have henv := hE.env_ok
+  have hroom := hE.room
+  have hbel := hE.below
+  have htop := hE.topIn
+  have hX : ActOk prof.feat ⟨s, FastW env hp, env.stack⟩ :=
+    ⟨henv.stack_canon, henv.stack_read, henv.stack_write⟩
+  obtain ⟨wa, wsp, -, -, oa, osp, -, -, wo, -, -⟩ := hwo.ne
+  have hM : Addr.canonical prof.feat.la57 (Addr.add env.code.base M) = true :=
+    C.marg.canon (by show 0 < 3; decide)
+  have miss := fun {av ov : BitVec 64} {mem : ZellicX86.Memory} {cf zf : Bool} {s1 : State}
+    (h : Run ⟨s, FastW env hp, env.stack⟩ s1 ⟨Addr.add env.code.base M,
+      pr w o s.cpu.gpr (Addr.add env.stack.base (hp - 8)) ov av va.toBitVec, mem, s.cpu.vec, cf, zf⟩
+      (hp - 8) [s.cpu.gpr.get o]) => probe_miss hwo hE hs0 hlen hload C hR hT h
+  have h0 : Run ⟨s, FastW env hp, env.stack⟩ s ⟨Addr.add env.code.base A, s.cpu.gpr,
+      s.proc.mm.mem, s.cpu.vec, s.cpu.rflags.cf, s.cpu.rflags.zf⟩ (hp - 8 + 8) [] := by
+    refine ⟨⟨hrip, rfl, rfl, rfl, rfl, rfl, hE.tf, hE.ac, rfl, rfl, hE.shstk⟩,
+      MemFrame.refl henv.noalias, ?_, by show hp - 8 + 8 + 8 * 0 ≤ env.stack.len; omega,
+      fun i hi => absurd hi (by simp)⟩
+    rw [show hp - 8 + 8 = hp by omega]; exact hE.rsp
+  -- save the sibling
+  refine ExecReach.trans (ExecReach.of_steps (Run.push hX h0 o _ C.push
+    (fun i hi => Or.inl (stackBelow_push henv (by omega) (by omega) i hi)) rfl)) fun s1 h1 => ?_
+  dsimp only at h1
+  rw [pr_init hwo, hw] at h1
+  generalize wr64 s.proc.mm.mem _ _ = mem at h1
+  have key : ∀ {t : State} {σ : St} {o' : Nat} {vs : List (BitVec 64)} (_ : Run ⟨s, FastW env hp,
+      env.stack⟩ t σ o' vs) (q : Nat), hp ≤ q → q + 8 ≤ env.stack.len →
+      rd64 σ.mem (Addr.add env.stack.base q) = rd64 s.proc.mm.mem (Addr.add env.stack.base q) :=
+    fun ht q h1 h2 => ht.kept64 (fastW_above henv h1 h2)
+  -- the tag
+  have st2 := K.mov64rr h1.is o w _ (h1.code C.mov) rfl
+  rw [pr_w hwo, pr_set_o hwo] at st2
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h1 st2 (by rw [pr_sp hwo, pr_sp hwo])))
+    fun s2 h2 => ?_
+  have st3 := K.shift64imm h2.is .shr o 32 _ (h2.code C.shr) rfl
+  simp only [pr_o hwo, pr_set_o hwo, evalShr32] at st3
+  refine ExecReach.trans (ExecReach.of_steps (Run.regFl h2 st3 (by rw [pr_sp hwo, pr_sp hwo]))) ?_
+  rintro s3 ⟨_, _, h3⟩
+  have htagN : ((va.toBitVec >>> 32).setWidth 32).toNat = va.toNat / 2 ^ 32 := by
+    have h64 : va.toBitVec.toNat < 2 ^ 64 := va.toBitVec.isLt
+    rw [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+    show va.toBitVec.toNat / 2 ^ 32 % 2 ^ 32 = va.toBitVec.toNat / 2 ^ 32
+    omega
+  have st4 := K.cmp32ri h3.is o 4 _ (h3.code C.cmpT) rfl
+  rw [pr_o hwo, htagN, bv_beq, htagN, show (4 : Int32).toBitVec.toNat = 4 from rfl] at st4
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h3 st4 rfl)) fun s4 h4 => ?_
+  by_cases hbig : 4 < va.toNat / 2 ^ 32
+  · refine ExecReach.trans (ExecReach.of_steps (Run.jcc_taken h4 C.ja1 rfl
+      (cc_a_t (decide_eq_false (by omega)) (decide_eq_false (by omega))) hM)) fun s5 h5 => ?_
+    exact miss h5
+  have ht5 : va.toNat / 2 ^ 32 < 5 := by omega
+  refine ExecReach.trans (ExecReach.of_steps (Run.jcc_fall h4 C.ja1 rfl (cc_a_f (by
+    by_cases h : va.toNat / 2 ^ 32 < 4
+    · exact Or.inl (decide_eq_true h)
+    · exact Or.inr (decide_eq_true (by omega)))))) fun s5 h5 => ?_
+  -- the entry's address
+  have st6 := K.shl32imm h5.is o 4 (h5.code C.shl)
+  simp only [pr_o hwo, pr_set_o hwo, tagOff (x := va.toBitVec) ht5] at st6
+  refine ExecReach.trans (ExecReach.of_steps (Run.regFl h5 st6 (by rw [pr_sp hwo, pr_sp hwo]))) ?_
+  rintro s6 ⟨_, _, h6⟩
+  have st7 := K.add64rm h6.is o rsp 64 env.stack (hp - 8 + 64) (h6.code C.ent) (h6.perm hX.read)
+    (by omega) (by rw [pr_sp hwo, sext_i32_64]; exact addr_add_add _ _ _)
+  simp only [pr_o hwo, pr_set_o hwo] at st7
+  have hent := key h6 (hp + 56) (by omega) (by omega)
+  dsimp only at hent
+  rw [show hp - 8 + 64 = hp + 56 by omega, hent, hE.entry,
+    show BitVec.ofNat 64 (16 * (va.toBitVec.toNat / 2 ^ 32)) + Addr.add env.stack.base top =
+      Addr.add env.stack.base (top + 16 * (va.toNat / 2 ^ 32)) by
+        rw [← addr_add_add]; exact BitVec.add_comm _ _] at st7
+  refine ExecReach.trans (ExecReach.of_steps (Run.regFl h6 st7 (by rw [pr_sp hwo, pr_sp hwo]))) ?_
+  rintro s7 ⟨_, _, h7⟩
+  -- the entry's words
+  have hword : ∀ i, i < 2 → rd64 s.proc.mm.mem (Addr.add env.stack.base
+      (top + 16 * (va.toNat / 2 ^ 32) + ((if wr then 136 else 56) + 8 * i))) =
+      tblWords ver cfg (fun k => env.field64 s.proc.mm.mem (8 * k))
+        (entryWord wr (va.toNat / 2 ^ 32) i) := by
+    intro i hi2
+    rw [← hE.tables _ (by unfold entryWord; split <;> omega)]
+    unfold entryWord
+    congr 2
+    split <;> omega
+  generalize hEw : tblWords ver cfg (fun k => env.field64 s.proc.mm.mem (8 * k))
+    (entryWord wr (va.toNat / 2 ^ 32) 1) = E
+  generalize hAw : tblWords ver cfg (fun k => env.field64 s.proc.mm.mem (8 * k))
+    (entryWord wr (va.toNat / 2 ^ 32) 0) = Aw
+  have hEle : E.toNat ≤ 2 ^ 32 := by rw [← hEw]; exact entryLen_le ht5
+  have hd1 : (d + 8).toBitVec.signExtend 64 = BitVec.ofNat 64 ((if wr then 136 else 56) + 8 * 1) := by
+    rw [hd]; cases wr <;> decide
+  have hd0 : d.toBitVec.signExtend 64 = BitVec.ofNat 64 ((if wr then 136 else 56) + 8 * 0) := by
+    rw [hd]; cases wr <;> decide
+  have hdle : (if wr = true then 136 else 56) ≤ 136 := by split <;> omega
+  have hrow : ∀ i, i < 2 → hp ≤ top + 16 * (va.toNat / 2 ^ 32) + ((if wr then 136 else 56) + 8 * i) ∧
+      top + 16 * (va.toNat / 2 ^ 32) + ((if wr then 136 else 56) + 8 * i) + 8 ≤ env.stack.len :=
+    fun i hi => ⟨by omega, by omega⟩
+  have st8 := K.mov64rm h7.is rax o (d + 8) _ env.stack
+    (top + 16 * (va.toNat / 2 ^ 32) + ((if wr then 136 else 56) + 8 * 1)) (h7.code C.len)
+    (h7.perm hX.read) (hrow 1 (by decide)).2 (by rw [pr_o hwo, hd1]; exact addr_add_add _ _ _) rfl
+  have hk8 := key h7 _ (hrow 1 (by decide)).1 (hrow 1 (by decide)).2
+  dsimp only at hk8
+  rw [hk8, hword 1 (by decide), hEw, pr_set_a hwo] at st8
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h7 st8 (by rw [pr_sp hwo, pr_sp hwo])))
+    fun s8 h8 => ?_
+  have hEn : E = BitVec.ofNat 64 E.toNat := by
+    apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat]; exact (Nat.mod_eq_of_lt E.isLt).symm
+  rw [hEn] at h8
+  -- the span
+  refine ExecReach.trans (chunk_run hwo hM _ _ _ _ _ _ E.isLt
+    (Trjitt.Backend.IndexedWinGuard.x64SpanSubChunks_nonneg span) C.chunk h8) ?_
+  rintro s9 (⟨hle, _, _, h9⟩ | ⟨_, _, _, h9⟩)
+  rotate_left
+  · exact miss h9
+  rw [chunks_sum] at hle h9
+  have hlow : ((BitVec.ofNat 64 (E.toNat - span.toNat)).setWidth 32).toNat = E.toNat - span.toNat := by
+    rw [low32_toNat, BitVec.toNat_ofNat]; omega
+  have hlv : (va.toBitVec.setWidth 32).toNat = va.toNat % 2 ^ 32 := low32_toNat _
+  have st10 := K.cmp32rr h9.is w rax (h9.code C.cmpL)
+  rw [pr_w hwo, pr_a hwo, hlow, bv_beq, hlow, hlv] at st10
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h9 st10 rfl)) fun s10 h10 => ?_
+  by_cases hover : E.toNat - span.toNat < va.toNat % 2 ^ 32
+  · refine ExecReach.trans (ExecReach.of_steps (Run.jcc_taken h10 C.ja2 rfl
+      (cc_a_t (decide_eq_false (by omega)) (decide_eq_false (by omega))) hM)) fun s11 h11 => ?_
+    exact miss h11
+  refine ExecReach.trans (ExecReach.of_steps (Run.jcc_fall h10 C.ja2 rfl (cc_a_f (by
+    by_cases h : va.toNat % 2 ^ 32 < E.toNat - span.toNat
+    · exact Or.inl (decide_eq_true h)
+    · exact Or.inr (decide_eq_true (by omega)))))) fun s11 h11 => ?_
+  -- the hit
+  have st12 := K.add64rm h11.is w o d env.stack
+    (top + 16 * (va.toNat / 2 ^ 32) + ((if wr then 136 else 56) + 8 * 0)) (h11.code C.adj)
+    (h11.perm hX.read) (hrow 0 (by decide)).2 (by rw [pr_o hwo, hd0]; exact addr_add_add _ _ _)
+  have hk12 := key h11 _ (hrow 0 (by decide)).1 (hrow 0 (by decide)).2
+  dsimp only at hk12
+  simp only [hk12, hword 0 (by decide), hAw, pr_w hwo, pr_set_w hwo] at st12
+  refine ExecReach.trans (ExecReach.of_steps (Run.regFl h11 st12 (by rw [pr_sp hwo, pr_sp hwo]))) ?_
+  rintro s12 ⟨_, _, h12⟩
+  refine ExecReach.trans (ExecReach.of_steps (Run.pop hX h12 o _ C.hpop osp rfl)) fun s13 h13 => ?_
+  dsimp only at h13
+  rw [pr_set_sp hwo, pr_set_o hwo] at h13
+  have st14 := K.test64rr h13.is w w _ (h13.code C.htest) rfl
+  rw [pr_w hwo, BitVec.and_self] at st14
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h13 st14 rfl)) fun s14 h14 => ?_
+  rw [show hp - 8 + 8 = hp by omega] at h14
+  refine (ExecReach.of_steps (Run.ret hX h14 C.hret (show hp + 8 ≤ env.stack.len by omega)
+    (fastW_above henv (Nat.le_refl _) (by omega)) hE.ret)).mono ?_
+  rintro s15 ⟨h15, hf⟩
+  dsimp only at h15
+  rw [pr_set_sp hwo] at h15
+  refine ⟨va.toBitVec + Aw, ⟨_, _, _, h15, pr_w hwo, pr_sp hwo, pr_keep hwo, hf⟩, fun _ => ?_⟩
+  have hW := table_hit (st := { (default : PackedIrState) with vm := { (default : VmState) with mem := m } })
+    (cfg := cfg) hE.mapped (tag := va.toNat / 2 ^ 32) (lo := va.toNat % 2 ^ 32) (span := span.toNat)
+    (wr := wr) ht5 hs0 (by rw [hEw]; omega)
+  rw [← X64OpSimWinGuard.split_va, hAw] at hW
+  have e : BitVec.ofNat 64 va.toNat = va.toBitVec :=
+    BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt va.toBitVec.isLt)
+  rw [e] at hW
+  exact hW
+
+end Probe
+
+#trjitt_verify_axioms probe_run
+
+end Trjitt.Backend.X64StoreFault

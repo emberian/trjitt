@@ -92,6 +92,29 @@ theorem localJmp_run {refund : Nat} (h : Run prof base s0 k (x64RemapOff cb offs
     (Nat.lt_of_le_of_lt (small _) (by omega))
     (Nat.lt_of_le_of_lt (Nat.le_trans (small _) ht.valid.1) hsize), hG, hcu⟩
 
+/-- A fixed-width conditional branch from a state whose condition is known. -/
+theorem jccFixup_run {cc : X64Cond} {taken : Bool} (htf : s0.cpu.rflags.tf = false)
+    (hc : s0.cpu.rflags.cond cc.code = taken)
+    (hrip : s0.cpu.rip = base.add (x64RemapOff cb offs b.bytes.size))
+    (hload : CodeBuf.LoadedX64 prof.feat s0 base (finalizeX64CodeBuf cb offs ptid).1)
+    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (ext : X64Ext (emitJccFixup b cc tid) cb)
+    (hsize : cb.bytes.size < 2 ^ 31) (hlt : tid.toNat < offs.size)
+    (hb : offs[tid.toNat]!.toNat ≤ cb.bytes.size)
+    (hin : x64RemapOff cb offs offs[tid.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size) :
+    Run prof base s0 1 (if taken then x64RemapOff cb offs offs[tid.toNat]!.toNat
+      else x64RemapOff cb offs (emitJccFixup b cc tid).bytes.size) s0.cpu.gpr := by
+  have small : ∀ o, x64RemapOff cb offs o ≤ o := fun o => x64RemapOff_le_self _ _ _
+  obtain ⟨hJ, he⟩ := lay_jcc offs ptid hw wf ext hlt hb
+  have h1 := Nat.le_trans (small (emitJccFixup b cc tid).bytes.size) ext.bytes.1
+  rw [he] at h1 ⊢
+  refine (jcc_either_rel8_or_rel32_spec prof s0 base _ cc _ _ _ hload hrip htf
+    (fun _ => (hload _ hin).1) (by omega)
+    (Nat.lt_of_le_of_lt (Nat.le_trans (small _) hb) hsize) hJ).mono fun t h2 => ?_
+  have h2' : StateAt s0 t (if ({ s0.cpu.rflags with rf := false } : Rflags).cond cc.code
+    then base.add (x64RemapOff cb offs offs[tid.toNat]!.toNat) else base.add _) s0.cpu.gpr := h2
+  rw [rflags_cond_rf_false, hc] at h2'
+  cases taken <;> exact h2'
+
 /-- `jne rel32` from a state with `ZF = z`. -/
 theorem jneFixup_run {z : Bool} (htf : s0.cpu.rflags.tf = false) (hz : s0.cpu.rflags.zf = z)
     (hrip : s0.cpu.rip = base.add (x64RemapOff cb offs b.bytes.size))
@@ -102,24 +125,30 @@ theorem jneFixup_run {z : Bool} (htf : s0.cpu.rflags.tf = false) (hz : s0.cpu.rf
     (hin : x64RemapOff cb offs offs[tid.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size) :
     Run prof base s0 1 (if z then x64RemapOff cb offs (emitJccFixup b .ne tid).bytes.size
       else x64RemapOff cb offs offs[tid.toNat]!.toNat) s0.cpu.gpr := by
-  have small : ∀ o, x64RemapOff cb offs o ≤ o := fun o => x64RemapOff_le_self _ _ _
-  obtain ⟨hJ, he⟩ := lay_jcc offs ptid hw wf ext hlt hb
-  have h1 := Nat.le_trans (small (emitJccFixup b .ne tid).bytes.size) ext.bytes.1
-  rw [he] at h1 ⊢
-  refine (jcc_either_rel8_or_rel32_spec prof s0 base _ .ne _ _ _ hload hrip htf
-    (fun _ => (hload _ hin).1) (by omega)
-    (Nat.lt_of_le_of_lt (Nat.le_trans (small _) hb) hsize) hJ).mono fun t h2 => ?_
-  have h2' : StateAt s0 t (if ({ s0.cpu.rflags with rf := false } : Rflags).cond X64Cond.ne.code
-    then base.add (x64RemapOff cb offs offs[tid.toNat]!.toNat) else base.add _) s0.cpu.gpr := h2
-  have hc : ({ s0.cpu.rflags with rf := false } : Rflags).cond X64Cond.ne.code = !z := by
-    rw [← hz]; rfl
-  rw [hc] at h2'
-  cases z <;> exact h2'
+  have h := jccFixup_run (cc := .ne) (taken := !z) htf (by rw [← hz]; rfl) hrip hload hw wf ext hsize hlt
+    hb hin
+  cases z <;> exact h
+
+/-- `je rel32` from a state with `ZF = z`. -/
+theorem jeFixup_run {z : Bool} (htf : s0.cpu.rflags.tf = false) (hz : s0.cpu.rflags.zf = z)
+    (hrip : s0.cpu.rip = base.add (x64RemapOff cb offs b.bytes.size))
+    (hload : CodeBuf.LoadedX64 prof.feat s0 base (finalizeX64CodeBuf cb offs ptid).1)
+    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (ext : X64Ext (emitJccFixup b .e tid) cb)
+    (hsize : cb.bytes.size < 2 ^ 31) (hlt : tid.toNat < offs.size)
+    (hb : offs[tid.toNat]!.toNat ≤ cb.bytes.size)
+    (hin : x64RemapOff cb offs offs[tid.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size) :
+    Run prof base s0 1 (if z then x64RemapOff cb offs offs[tid.toNat]!.toNat
+      else x64RemapOff cb offs (emitJccFixup b .e tid).bytes.size) s0.cpu.gpr := by
+  have h := jccFixup_run (cc := .e) (taken := z) htf (by rw [← hz]; rfl) hrip hload hw wf ext hsize hlt
+    hb hin
+  cases z <;> exact h
 
 end Jumps
 
 #trjitt_verify_axioms jmpFixup_run
 #trjitt_verify_axioms localJmp_run
+#trjitt_verify_axioms jccFixup_run
 #trjitt_verify_axioms jneFixup_run
+#trjitt_verify_axioms jeFixup_run
 
 end Trjitt.Backend.X64OpSimWinMacro

@@ -235,7 +235,6 @@ import Trjitt.Backend.Arm64GuestLoad
 import Trjitt.Backend.Arm64GuestTables
 import Trjitt.Backend.Arm64SlowLoad
 import Trjitt.Backend.Arm64LdxSlot
-import Trjitt.Backend.Arm64MemInv
 import Trjitt.Backend.Arm64SpillKit
 import Trjitt.Backend.Arm64StoreWalk
 import Trjitt.Backend.Arm64StoreWalkWitness
@@ -252,6 +251,12 @@ import Trjitt.Backend.Arm64TableFill
 import Trjitt.Backend.Arm64TableFillWitness
 import Trjitt.Backend.Arm64StoreCow
 import Trjitt.Backend.Arm64StoreCowWitness
+import Trjitt.Backend.Arm64GuestWrite
+import Trjitt.Backend.Arm64StoreHelper
+import Trjitt.Backend.Arm64StoreHelperWitness
+import Trjitt.Backend.Arm64StoreCall
+import Trjitt.Backend.Arm64StxSlot
+import Trjitt.Backend.Arm64MemInv
 import Trjitt.Backend.X64TotalSim
 import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault

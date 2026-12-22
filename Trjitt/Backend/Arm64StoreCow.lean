@@ -84,6 +84,7 @@ structure CowKept (env : HostEnv) (s : ArmState) (S F : Nat) (v : UInt64) (t : A
   cu    : r (.GPR xCu) t = r (.GPR xCu) s
   high  : ∀ rn : BitVec 5, 22 ≤ rn.toNat → rn.toNat ≤ 29 → r (.GPR rn) t = r (.GPR rn) s
   addr  : r (.GPR xWin0) t = v.toBitVec
+  tramp : TrampOk env t
   /-- The native stack above the frame, except the region tables. -/
   above : ∀ x : BitVec 64, S ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len →
             (x.toNat < F ∨ F + 160 ≤ x.toNat) → t.mem x = s.mem x
@@ -215,6 +216,9 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
         rwa [show i + 4 + 27 - 42 = i - 11 by omega] at this)
   have mu1 : u1.mem = t2.mem := g4.mem_eq_of_pure.trans rs.mem
   have gu1 : ∀ rn, r (.GPR rn) u1 = r (.GPR rn) u := fun rn => g4.gpr rn (by simp)
+  have hcs' := hwf.ctx_stack
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs'
+  dsimp only at hcs'
   have kept1 : ∀ {x : ArmState}, r .ERR x = .None → x.program = u1.program →
       (∀ rn : BitVec 5, ((backMask &&& regBit rn.toNat) == 0) = true → r (.GPR rn) x = r (.GPR rn) u1) →
       r (.GPR 31#5) x = r (.GPR 31#5) u1 → r (.GPR xWin0) x = v.toBitVec →
@@ -224,7 +228,8 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
       fun rn h => f1 rn (mask_mono h (by decide))
     have guestMask : ∀ k : Fin 11, ((backMask &&& regBit (sbpfGpr k.val).toNat) == 0) = true := by decide
     have highMask : ∀ y : Fin 32, 22 ≤ y.val → y.val ≤ 29 → ((backMask &&& regBit y.val) == 0) = true := by decide
-    refine ⟨hxe, hxp.trans (g4.prog.trans pu), ?_, fun k => ?_, ?_, ?_, ?_, fun rn h1 h2 => ?_, hxw, fun a h1 h2 h3 => ?_⟩
+    refine ⟨hxe, hxp.trans (g4.prog.trans pu), ?_, fun k => ?_, ?_, ?_, ?_, fun rn h1 h2 => ?_, hxw,
+      back.tramp.congr hwf (fun a h1 h2 => (hxm a (by omega)).trans (congrFun mu1 a)), fun a h1 h2 h3 => ?_⟩
     · rw [hxs, g4.sp, rs.sp, ← hS, BitVec.ofNat_toNat, BitVec.setWidth_eq]
     · exact (hxg _ (guestMask k)).trans ((gu1 _).trans ((rs.regs k).trans (old _ (guestMask k))))
     · exact (hxg _ (by decide)).trans ((gu1 _).trans xu)

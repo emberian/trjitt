@@ -226,8 +226,24 @@ structure CallAbi (env : HostEnv) (s : ArmState) : Prop where
           (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len
   err   : r .ERR s = .None
 
+/-- The context's trampoline is a host address outside the image. -/
+structure TrampOk (env : HostEnv) (s : ArmState) : Prop where
+  nonnull : env.tramp s ≠ 0#64
+  outside : ¬ (env.code.base.toNat ≤ (env.tramp s).toNat ∧
+    (env.tramp s).toNat < env.code.base.toNat + env.code.len)
+
+/-- `TrampOk` reads eight bytes of the context. -/
+theorem TrampOk.congr {env : HostEnv} (hw : EnvWf env) {s t : ArmState} (h : TrampOk env s)
+    (hmem : ∀ x : BitVec 64, env.ctx.toNat + 0xB0 ≤ x.toNat → x.toNat < env.ctx.toNat + 0xB8 → t.mem x = s.mem x) :
+    TrampOk env t := by
+  have e : env.tramp t = env.tramp s := by
+    refine read_congr (by decide) (fun k hk => hmem _ ?_ ?_) <;>
+      rw [BitVec.add_assoc, ← BitVec.ofNat_add, hw.ctx_add (by omega)] <;> omega
+  exact ⟨by rw [e]; exact h.nonnull, by rw [e]; exact h.outside⟩
+
 /-- What every call preserves: the callee returns to `x30` with the same stack pointer, keeps
-    `x19 .. x29`, the program, and every stack byte at or above the caller's stack pointer. -/
+    `x19 .. x29`, the program, and every stack byte at or above the caller's stack pointer, and
+    leaves a usable trampoline in the context (it may install another one). -/
 structure AapcsReturn (env : HostEnv) (s t : ArmState) : Prop where
   pc      : r .PC t = r (.GPR 30#5) s
   sp      : r (.GPR 31#5) t = r (.GPR 31#5) s
@@ -236,6 +252,7 @@ structure AapcsReturn (env : HostEnv) (s t : ArmState) : Prop where
   program : t.program = s.program
   frames  : ∀ a : BitVec 64, (r (.GPR 31#5) s).toNat ≤ a.toNat →
               a.toNat < env.stack.base.toNat + env.stack.len → t.mem a = s.mem a
+  tramp   : TrampOk env s → TrampOk env t
 
 /-- State at the first instruction of a `FAULT_STORE_AV` callback. -/
 structure FaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
@@ -369,6 +386,7 @@ theorem refuse_aapcs {env : HostEnv} (hw : EnvWf env) {s : ArmState} (habi : Cal
     unfold HostSpan.disjoint HostEnv.ctxSpan at hd
     dsimp only at hd
     exact refuse_mem hw s (by omega)
+  tramp := fun h => h.congr hw (fun x h1 h2 => refuse_mem hw s (by omega))
 
 /-- A host for the default syscall handler: it refuses every fault, aborts every syscall, and
     returns from every call. -/

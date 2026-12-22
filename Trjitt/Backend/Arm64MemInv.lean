@@ -1,12 +1,13 @@
-import Trjitt.Backend.Arm64LdxSlot
+import Trjitt.Backend.Arm64StxSlot
 
 /-!
 # The ARM64 invariant with general memory
 
 `MemInv` is what every block boundary maintains when slots may touch any guest region:
 `Arm64Rel.Inv` (call depth, frame pointers, saved caller frames), the full guest-memory mapping
-including the ext regions, and the placement of the native stack. `memInv_quiet` and
-`memInv_slowLoaded` show that register-only slots and slow loads preserve it.
+including the ext regions, the region tables, a usable trampoline, and the placement of the native
+stack. `memInv_quiet`, `memInv_slowLoaded` and `memInv_stored` show that register-only slots, slow
+loads and slow stores preserve it.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
@@ -17,7 +18,7 @@ open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64Emit
 open Trjitt.Backend.Arm64SliceSim Trjitt.Backend.Arm64Rel
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide flatPtrOff flatLenOff)
 
 /-- Host facts of one activation that no slot changes: the arena describes the flat regions of the
     layout, and the native stack holds the frame base with room for every active call. -/
@@ -25,17 +26,18 @@ structure Site (arena : NativeArena) (env : HostEnv) (fb : BitVec 64) : Prop whe
   ctx     : arena.ctxBase = env.ctx
   wf      : EnvWf env
   aligned : Aligned fb 4
-  -- the callers' saved registers lie below `fb`, and the frame base itself is inside the stack
-  top     : fb.toNat ≤ env.stack.base.toNat + env.stack.len
+  -- the callers' saved registers lie below `fb`, and the 160 bytes of the region tables above it
+  top     : fb.toNat + 160 ≤ env.stack.base.toNat + env.stack.len
 
 /-- The invariant of a block boundary with general memory. -/
 structure MemInv (ver : Version) (arena : NativeArena) (env : HostEnv) (fixed calls : Bool)
     (fb : BitVec 64) (ret : Nat → BitVec 64) (st : PackedIrState) (s : ArmState) : Prop where
   inv    : Arm64Rel.Inv arena fixed calls fb ret st s
   site   : Site arena env fb
-  room   : env.stack.base.toNat + 48 + 64 * st.vm.frames.size ≤ fb.toNat
+  -- 16 bytes for the slot's own push, 48 for the store helper's and 112 for its host call
+  room   : env.stack.base.toNat + 176 + 64 * st.vm.frames.size ≤ fb.toNat
   mapped : ∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧
-             L.Fixed st.vm.mem ∧ GuestMapped ver env L st.vm.mem s
+             HostMem ver env L st.vm.mem fb.toNat s
 
 variable {ver : Version} {arena : NativeArena} {env : HostEnv} {fixed calls : Bool}
   {fb : BitVec 64} {ret : Nat → BitVec 64} {st st' : PackedIrState} {s t : ArmState}
@@ -49,8 +51,7 @@ theorem MemInv.sp_toNat (h : MemInv ver arena env fixed calls fb ret st s) :
   omega
 
 theorem MemInv.stackRoom (h : MemInv ver arena env fixed calls fb ret st s) :
-    env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
-      (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len := by
+    env.stack.base.toNat + 176 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ fb.toNat := by
   have hr := h.room
   have ht := h.site.top
   rw [h.sp_toNat]
@@ -71,12 +72,12 @@ theorem MemInv.spAligned (h : MemInv ver arena env fixed calls fb ret st s) : Ch
 theorem memInv_quiet (hq : Quiet st s st' t) (h : MemInv ver arena env fixed calls fb ret st s) :
     MemInv ver arena env fixed calls fb ret st' t := by
   obtain ⟨hf, hm, hfr, _⟩ := id hq
-  obtain ⟨L, hp, hL, hg⟩ := h.mapped
+  obtain ⟨L, hp, hg⟩ := h.mapped
   have hmem : t.mem = s.mem := hf.mem_eq_of_pure
   refine ⟨inv_quiet arena fixed calls fb ret st s st' t hq h.inv, h.site, by rw [hfr]; exact h.room,
-    L, hp, by rw [hm]; exact hL, ?_⟩
+    L, hp, ?_⟩
   rw [hm]
-  exact hg.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _)
+  exact hg.congr h.site.wf hmem
 
 /-- **A slow load preserves the invariant**: the 48 stack bytes it writes lie below every saved
     caller frame, and off the context and the guest regions. -/
@@ -84,8 +85,10 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
     (hq : SlowLoaded (gprOf dst) st s st' t) (h : MemInv ver arena env fixed calls fb ret st s) :
     MemInv ver arena env fixed calls fb ret st' t := by
   obtain ⟨hk, hm, hfr, h10⟩ := hq
-  obtain ⟨L, hp, hL, hg⟩ := h.mapped
-  have hg' := mapped_below48 hg h.site.wf h.stackRoom hk.mem
+  obtain ⟨L, hp, hL, hg, htab, htr⟩ := h.mapped
+  have hsr := h.stackRoom
+  have htp := h.site.top
+  have hg' := mapped_below48 hg h.site.wf ⟨by omega, by omega⟩ hk.mem
   have hsp := h.sp_toNat
   have hroom := h.room
   have hfb := fb.isLt
@@ -110,9 +113,11 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
       t.mem a = s.mem a := by
     intro a ha
     refine hk.mem a ?_
-    have := h.stackRoom
     unfold Below48
     omega
+  have hcs := h.site.wf.ctx_stack
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
+  dsimp only at hcs
   have hctx : ∀ d, d + 8 ≤ 0x118 →
       read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 d) t =
         read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 d) s := by
@@ -163,7 +168,98 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
         exact (reg 30#5 (by decide)).trans hl
       · rw [ite_eq_right hlast] at hl ⊢
         exact (slot (j + 1) (by omega) 48 (by omega)).trans hl
-  exact ⟨inv', h.site, by rw [hfr]; exact h.room, L, hp, by rw [hm]; exact hL, by rw [hm]; exact hg'⟩
+  refine ⟨inv', h.site, by rw [hfr]; exact h.room, L, hp, ?_⟩
+  rw [hm]
+  exact ⟨hL, hg', htab.congr (fun x h1 _ => hk.mem x (by unfold Below48; omega)),
+    htr.congr h.site.wf (fun x h1 h2 => off x (by omega))⟩
+
+/-- **A slow store preserves the invariant.** The host callback may move ext regions, and the helper may
+    refill the region tables; saved caller frames and the flat regions stay. -/
+theorem memInv_stored {L : HostLayout} (hL : ∀ rid, L.flatPtr rid = arena.regionPtr rid)
+    (hq : StoreEff ver env L fb.toNat st s st' t) (h : MemInv ver arena env fixed calls fb ret st s) :
+    MemInv ver arena env fixed calls fb ret st' t := by
+  obtain ⟨hk, hfr, h10, hlay, L', hp, hm'⟩ := hq
+  have hsr := h.stackRoom
+  have htp := h.site.top
+  have hsp := h.sp_toNat
+  have hroom := h.room
+  have hfb := fb.isLt
+  have hp' : ∀ rid, L'.flatPtr rid = arena.regionPtr rid := fun rid => by rw [hp]; exact hL rid
+  have hg' := hm'.mapped
+  have reg : ∀ rn : BitVec 5, rn ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)) →
+      r (.GPR rn) t = r (.GPR rn) s := by
+    intro rn hrn
+    have key : ∀ x ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)),
+        x ≠ xTmp1 ∧ x ≠ xTmp2 ∧ x ≠ xTmp3 ∧ x ≠ 18#5 := by decide
+    obtain ⟨n1, n2, n3, n4⟩ := key rn hrn
+    exact hk.gpr rn n1 n2 n3 n4
+  have at_frame : ∀ j, j < st.vm.frames.size → (frameAt fb j).toNat = fb.toNat - 64 * (j + 1) := by
+    intro j hj
+    have hmod : 64 * (j + 1) % 2 ^ 64 = 64 * (j + 1) := Nat.mod_eq_of_lt (by omega)
+    unfold frameAt
+    rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hmod]
+    omega
+  have slot : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ 64 →
+      read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) t =
+        read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) s := by
+    intro j hj d hd8
+    have ha := at_frame j hj
+    refine read_congr (by decide) (fun k hkn => hk.above _ ?_ ?_ ?_) <;>
+      rw [BitVec.add_assoc, ← BitVec.ofNat_add, add_toNat (by omega)] <;> omega
+  obtain ⟨hc, hgm, hdepth, htop, hfp, hsp', hsaved, hlink⟩ := h.inv
+  have lay : ∀ rid, (getRegion st'.vm.mem rid).data.size = arena.regionLen rid := fun rid =>
+    (layout_flat hlay rid).2.1.trans (hgm.region_synced rid).1
+  have ptr : ∀ rid, read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 (flatPtrOff rid)) t = arena.regionPtr rid :=
+    fun rid => by rw [h.site.ctx]; exact (hg'.flat_ptr rid).trans (hp' rid)
+  have len : ∀ rid, read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 (flatLenOff rid)) t =
+      BitVec.ofNat 64 (arena.regionLen rid) := fun rid => by
+    rw [h.site.ctx, ← lay rid]; exact hg'.flat_len rid
+  have hsync : ∀ rid, RegionBytesSynced (arena.regionPtr rid) (getRegion st'.vm.mem rid) t := by
+    intro rid k hkn
+    have := hg'.flat_sync rid k hkn
+    rwa [hp' rid] at this
+  have wr : ∀ rid, (getRegion st'.vm.mem rid).writable = (getRegion st.vm.mem rid).writable :=
+    fun rid => (layout_flat hlay rid).2.2
+  obtain ⟨_, g2, _, _, g5, _, _, g8, _, _, g11, _⟩ := hgm
+  have inv' : Arm64Rel.Inv arena fixed calls fb ret st' t := by
+    unfold Arm64Rel.Inv
+    rw [hfr, h10]
+    refine ⟨⟨(reg 0#5 (by decide)).trans hc.1, ptr .rodata, len .rodata, ptr .stack, len .stack, ptr .heap,
+        len .heap, ptr .input, len .input⟩,
+      ⟨lay .rodata, (wr .rodata).trans g2, hsync .rodata, lay .stack, (wr .stack).trans g5, hsync .stack,
+        lay .heap, (wr .heap).trans g8, hsync .heap, lay .input, (wr .input).trans g11, hsync .input⟩,
+      fun hcl => (reg xCallDepth (by decide)).trans (hdepth hcl), (reg xFrameTop (by decide)).trans htop,
+      (reg 29#5 (by decide)).trans hfp, (reg 31#5 (by decide)).trans hsp', fun j hj => ?_, fun j hj => ?_⟩
+    · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := hsaved j hj
+      have s0 := slot j hj 0 (by omega)
+      simp only [BitVec.add_zero] at s0
+      exact ⟨s0.trans a6, (slot j hj 8 (by omega)).trans a7, (slot j hj 16 (by omega)).trans a8,
+        (slot j hj 24 (by omega)).trans a9, (slot j hj 32 (by omega)).trans a10, (slot j hj 40 (by omega)).trans atop⟩
+    · have hl := hlink j hj
+      by_cases hlast : j + 1 = st.vm.frames.size
+      · rw [ite_eq_left hlast] at hl ⊢
+        exact (reg 30#5 (by decide)).trans hl
+      · rw [ite_eq_right hlast] at hl ⊢
+        exact (slot (j + 1) (by omega) 48 (by omega)).trans hl
+  exact ⟨inv', h.site, by rw [hfr]; exact h.room, L', hp', hm'⟩
+
+/-- The invariant gives a store slot everything but the host's promise and the helper's code. -/
+theorem MemInv.storeHere {sys : SyscallHandler} {H : HostCallContract ver env sys} {base : BitVec 64} {J : Nat}
+    (h : MemInv ver arena env fixed calls fb ret st s) (hs : ServesFaults H)
+    (hw : HasWords base J s (storeHelperWords ver)) :
+    ∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧ StoreHere H L fb.toNat base J st.vm.mem s := by
+  obtain ⟨L, hp, hm⟩ := h.mapped
+  exact ⟨L, hp, hs, h.site.wf, hm, hw, h.inv.ctx.1.trans h.site.ctx, h.spAligned, congrArg BitVec.toNat h.inv.fp,
+    h.stackRoom.1, h.stackRoom.2, h.site.top⟩
+
+/-- A slow store keeps `MemInv`, as an effect on slot steps. -/
+theorem store_step_keeps {sys : SyscallHandler} {H : HostCallContract ver env sys} {base : BitVec 64}
+    {img : ByteArray} {ir : PackedIrProg} {g : HostSide} {L : HostLayout} (hL : ∀ rid, L.flatPtr rid = arena.regionPtr rid)
+    {n next i' : Nat} (h : OSlotStep H (StoreEff ver env L fb.toNat) base img ir st s g n next i')
+    (hi : MemInv ver arena env fixed calls fb ret st s) :
+    OSlotStep H (Keep (MemInv ver arena env fixed calls fb ret)) base img ir st s g n next i' := by
+  obtain ⟨st', t, k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  exact ⟨st', t, k, h1, h2, h3, h4, h5, h6, h7, h8, memInv_stored hL h9 hi⟩
 
 /-- A slow load keeps `MemInv`, as an effect on slot steps. -/
 theorem ldx_step_keeps {base : BitVec 64} {img : ByteArray} {ir : PackedIrProg} {sys : SyscallHandler}
@@ -177,5 +273,8 @@ theorem ldx_step_keeps {base : BitVec 64} {img : ByteArray} {ir : PackedIrProg} 
 #trjitt_verify_axioms ldx_step_keeps
 #trjitt_verify_axioms memInv_quiet
 #trjitt_verify_axioms memInv_slowLoaded
+#trjitt_verify_axioms memInv_stored
+#trjitt_verify_axioms store_step_keeps
+#trjitt_verify_axioms MemInv.storeHere
 
 end Trjitt.Backend.Arm64SlowMem

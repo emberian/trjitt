@@ -46,29 +46,10 @@ instance walk_emitX64Op {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : Ma
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
-    | (split
-       · split <;> infer_instance
-       · split
-         · split <;> infer_instance
-         · split
-           · split
-             · split
-               · generalize hX : Id.run _ = X
-                 have hG : Walk B st.allocTarget.1 X := by
-                   rw [← hX]
-                   show Walk B _ (forIn _ _ _ : Id EmitState).run
-                   refine forIn_range_inv (fun t : EmitState => Walk B _ t) _ _ _ ?_ ?_
-                   · infer_instance
-                   · intro k t ht
-                     haveI := ht
-                     simp only [Id.run_pure, stepVal]
-                     infer_instance
-                 haveI : Walk B s X := (walk_allocTarget (s := s) st).trans hG
-                 haveI : Len st.allocTarget.1 X := hG.len
-                 infer_instance
-               · infer_instance
-             · infer_instance
-           · infer_instance)
+    | ((repeat' split) <;> simp only [Id.run_bind, Id.run_pure] <;> infer_instance)
+    | ((repeat' split) <;> first
+        | infer_instance
+        | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance len_emitX64Op {s : EmitState} (st : EmitState) (ir : PackedIrProg) (plan : MachPlan) (pc : Nat)
     (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) [h : Len s st] :

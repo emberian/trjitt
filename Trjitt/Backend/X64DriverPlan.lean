@@ -340,6 +340,71 @@ theorem finalize_size_le {cb : CodeBuf} (hwf : X64RelaxFixupsWf cb) (offs : Arra
     obtain ⟨h1, h2, _⟩ := h
     omega
 
+theorem appendByteSlice_go_size (src : ByteArray) : ∀ (rem idx : Nat) (acc : ByteArray),
+    (appendByteSlice.go src rem idx acc).size = acc.size + rem
+  | 0, _, _ => rfl
+  | rem + 1, idx, acc => by
+    rw [appendByteSlice.go, appendByteSlice_go_size src rem, ByteArray.size_push]; omega
+
+theorem appendByteSlice_ge (out src : ByteArray) (cursor limit : Nat) :
+    out.size + (limit - cursor) ≤ (appendByteSlice out src cursor limit).size := by
+  unfold appendByteSlice
+  split
+  · split
+    · rename_i hs
+      change out.data.size + _ ≤
+        (src.copySlice cursor out out.size (limit - cursor) false).data.size
+      unfold ByteArray.copySlice
+      dsimp only
+      simp only [Array.size_append, Array.size_extract]
+      have e : out.size = out.data.size := rfl
+      have e' : src.size = src.data.size := rfl
+      omega
+    · rw [appendByteSlice_go_size]; exact Nat.le_refl _
+  · omega
+
+/-- **The pass-one buffer is at most three times the image**: a rewritten branch keeps two of its
+    at most six bytes. This holds for every buffer, so a bound on the image bounds the buffer. -/
+theorem finalize_size_ge (cb : CodeBuf) (offs : Array UInt32) (ptid : UInt32) :
+    cb.bytes.size ≤ 3 * (finalizeX64CodeBuf cb offs ptid).1.size := by
+  unfold finalizeX64CodeBuf
+  dsimp only
+  split
+  · change _ ≤ 3 * (applyX64Rel32Fixups cb offs ptid).size
+    rw [applyX64Rel32Fixups_size (pcTableTargetId := ptid)]; omega
+  · simp only [Id.run_bind, Id.run_pure]
+    generalize (forIn (m := Id) [0:cb.fixupCount]
+      (Array.replicate cb.fixupCount false, _) _).run = F
+    generalize hG : (forIn (m := Id) [0:cb.fixupCount] (ByteArray.emptyWithCapacity _, 0) _).run = G
+    have h : G.2 ≤ 3 * G.1.size := by
+      rw [← hG]
+      refine forIn_range_idx (fun _ (s : ByteArray × Nat) => s.2 ≤ 3 * s.1.size)
+        cb.fixupCount _ _ (Nat.zero_le _) ?_
+      rintro k ⟨out, cur⟩ _ h1
+      dsimp only at h1 ⊢
+      change ∃ s', (if F.1[k]! = true then _ else _) = _ ∧ _
+      split
+      · split
+        · refine ⟨_, rfl, ?_⟩
+          have := appendByteSlice_ge out cb.bytes cur ((cb.fixupAt k).1.toNat - 1)
+          simp only [ByteArray.size_push]; omega
+        · refine ⟨_, rfl, ?_⟩
+          have := appendByteSlice_ge out cb.bytes cur ((cb.fixupAt k).1.toNat - 2)
+          simp only [ByteArray.size_push]; omega
+      · refine ⟨_, rfl, ?_⟩
+        have := appendByteSlice_ge out cb.bytes cur (cb.fixupAt k).1.toNat
+        simp only [ByteArray.size_push]; omega
+    have := appendByteSlice_ge G.1 cb.bytes G.2 cb.bytes.size
+    omega
+
+/-- `DriverFits` from the size of the image alone, given the number of target ids. -/
+theorem DriverFits.of_code {ir : PackedIrProg} {plan : MachPlan}
+    (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31)
+    (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32) : DriverFits ir plan := by
+  refine ⟨Nat.lt_of_le_of_lt ?_ hcode, hids⟩
+  rw [compileX64_code]
+  exact finalize_size_ge _ _ _
+
 /-- The compiled image of a program that fits is below 2 GiB. -/
 theorem DriverFits.image {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits ir plan) :
     (compileX64 ir plan).code.size < 2 ^ 31 := by
@@ -347,6 +412,8 @@ theorem DriverFits.image {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits i
   exact Nat.lt_of_le_of_lt (finalize_size_le (wf_compiled h) _ _) h.bytes
 
 #trjitt_verify_axioms finalize_size_le
+#trjitt_verify_axioms finalize_size_ge
+#trjitt_verify_axioms DriverFits.of_code
 #trjitt_verify_axioms DriverFits.image
 
 /-! ## The covered block, with nothing left to assume about the driver -/

@@ -33,29 +33,7 @@ set_option maxHeartbeats 2000000
 set_option maxRecDepth 8192
 set_option linter.unusedSimpArgs false
 
-/-! ## Loops inside an emitter -/
-
-/-- One loop iteration, as an instance the walk can find. -/
-class WalkStep (B : Nat) (s : EmitState) (m : Id (ForInStep EmitState)) : Prop where
-  walk : Walk B s (stepVal m.run)
-
-instance walkStep_yield {B : Nat} {s : EmitState} (t : EmitState) [h : Walk B s t] :
-    WalkStep B s (pure (ForInStep.yield t)) := ⟨h⟩
-
-theorem walk_forIn_range_from {B : Nat} {s : EmitState} (r : Std.Legacy.Range)
-    (init : EmitState) (f : Nat → EmitState → Id (ForInStep EmitState)) (h : Walk B s init)
-    (hf : ∀ k t, WalkStep B t (f k t)) : Walk B s (forIn r init f : Id EmitState).run :=
-  forIn_range_inv (fun t => Walk B s t) r init f h fun k t ht => ht.trans (hf k t).walk
-
-instance walk_forIn_range {B : Nat} {s : EmitState} (r : Std.Legacy.Range) (init : EmitState)
-    (f : Nat → EmitState → Id (ForInStep EmitState)) [h : Walk B s init]
-    [hf : ∀ k t, WalkStep B t (f k t)] : Walk B s (forIn r init f : Id EmitState).run :=
-  walk_forIn_range_from r init f h hf
-
-instance len_forIn_range {s : EmitState} (r : Std.Legacy.Range) (init : EmitState)
-    (f : Nat → EmitState → Id (ForInStep EmitState)) [h : Len s init]
-    [hf : ∀ k t, WalkStep 0 t (f k t)] : Len s (forIn r init f : Id EmitState).run :=
-  h.walk (walk_forIn_range_from r init f (Walk.refl 0 init) hf)
+/-! ## Folds over a state's own tasks -/
 
 theorem walk_list_foldl_mem {B : Nat} {s : EmitState} {α : Type} (f : EmitState → α → EmitState)
     (l : List α) (hf : ∀ t a, a ∈ l → Walk B s t → Walk B s (f t a)) (t : EmitState)

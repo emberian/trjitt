@@ -168,6 +168,10 @@ import Trjitt.Backend.X64DriverTotal
 import Trjitt.Backend.X64DriverHelpers
 import Trjitt.Backend.X64DriverPlan
 import Trjitt.Backend.X64DriverInstance
+import Trjitt.Backend.X64DriverItems
+import Trjitt.Backend.X64ColdOoc
+import Trjitt.Backend.X64ColdOocSim
+import Trjitt.Backend.X64ColdOocPlan
 import Trjitt.Backend.X64EntryExit
 import Trjitt.Backend.X64ExitPaths
 import Trjitt.Backend.X64FusedTest

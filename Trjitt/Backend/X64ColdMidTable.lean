@@ -150,10 +150,10 @@ theorem compiled_midTable (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
     rw [m1]; exact poolLe_addMid _ _ _ _
   have hw := hle.words.1
   have D : Dict (sOoc ir (drvInp plan) plan.coldOocDescs.size).coldRawPool := hf0.dict (by have := hmid.words.1; omega) (dict_init _)
-  obtain ⟨hO, hE⟩ := midEntries_spec ir (drvInp plan).targets.size (fun pc => decide ((drvInp plan).targets[pc]! ≥ X64Stream.midBase)) D
+  obtain ⟨hO, hE, hZ⟩ := midEntries_spec ir (drvInp plan).targets.size (fun pc => decide ((drvInp plan).targets[pc]! ≥ X64Stream.midBase)) D
     (by omega) (by rw [← m1]; omega)
-  rw [← m2] at hO hE
-  rw [← m1] at hO
+  rw [← m2] at hO hE hZ
+  rw [← m1] at hO hZ
   rw [T.size] at hO
   constructor
   · intro pc hpc hl
@@ -169,7 +169,9 @@ theorem compiled_midTable (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
         rw [en]
         rfl
       obtain ⟨e, h1, h2⟩ := hEntry.1 (by rw [ev, ge_iff_le, UInt32.le_iff_toNat_le, tagged_toNat hE]; show 2 ^ 30 ≤ _; omega)
-      exact ⟨e, h1, (entry_index ev hE h2).1, fun i hi => by cases hi⟩
+      obtain ⟨h3, h4⟩ := entry_index ev hE h2
+      exact ⟨e, h1, h3, (fun i hi => by cases hi), fun _ => by
+        rw [h4]; exact tokAt_of_slice ((pool_sits h).1.slice (slice_mono hZ hle.words))⟩
     | false =>
       have ht := T.interior pc hpc hl hem
       have hlt := hO.lt pc hpc
@@ -182,7 +184,11 @@ theorem compiled_midTable (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
         rw [en, e0, ite_eq_right (by decide), ite_eq_right (by omega), Nat.add_sub_cancel_left, ite_eq_left (by rw [hO.size]; exact hpc)]
       obtain ⟨e, h1, h2⟩ := hEntry.1 (by rw [ev, ge_iff_le, UInt32.le_iff_toNat_le, tagged_toNat hlt]; show 2 ^ 30 ≤ _; omega)
       obtain ⟨h3, h4⟩ := entry_index ev hlt h2
-      refine ⟨e, h1, h3, fun i _ hi => ?_⟩
+      refine ⟨e, h1, h3, fun i _ hi => ?_, fun hno => ?_⟩
+      rotate_left
+      · rw [h4]
+        have hsl := hO.none pc hpc (decide_eq_true (by rw [ht]; omega)) (hno.resolve_left (by rw [hem]; exact Bool.false_ne_true))
+        exact tokAt_of_slice ((pool_sits h).1.slice (slice_mono hsl hle.words))
       rw [h4]
       have hsl := hO.ok pc hpc (decide_eq_true (by rw [ht]; omega)) i hi
       exact tokAt_of_slice ((pool_sits h).1.slice (slice_mono hsl hle.words))

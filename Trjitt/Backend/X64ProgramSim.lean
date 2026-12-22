@@ -107,7 +107,8 @@ structure BlockOk (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) 
 structure Covered (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Prop where
   wf     : TargetIrWf ir
   canon  : CanonicalPlanWf packedSemantics ir plan
-  heads  : HeadsWf ir
+  /-- The program is entered at an instruction. Otherwise it traps at once. -/
+  entry  : (ir.getSlot ir.entryPc == .empty) = false
   fits   : DriverFits ir plan
   /-- Unchecked frame accesses, and the frame pointer a syscall leaves, count on fixed frames. -/
   fixed  : fast = true ∨ plan.hasSyscalls = true → Trjitt.Ir.FrameSafe ir
@@ -284,6 +285,8 @@ theorem Setting.moved (X : Setting arch a ir plan fast H) (L : HostLayout) (h : 
     Setting arch (movedAbi a L) ir plan fast (H := H) :=
   ⟨X.cov, X.serves, X.sysWf, X.keeps, h, X.room, X.img⟩
 
+theorem Setting.heads (X : Setting arch a ir plan fast H) : HeadsWf ir := X.cov.wf.heads X.cov.entry
+
 theorem Setting.plan_eq (X : Setting arch a ir plan fast H) :
     ∃ cfgS, CallFlagsWf ir cfgS ∧ plan = buildMachPlan ir cfgS := X.cov.canon.canonical_eq
 
@@ -348,7 +351,7 @@ theorem Setting.layout (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < p
       (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e ∧
       ((drvInp plan).block i).blockMaxCu.toNat < 2 ^ 31 := by
   have B := X.cov.blocks i hi
-  have S := (X.bounds hi).strides X.cov.heads X.cov.wf.operands
+  have S := (X.bounds hi).strides X.heads X.cov.wf.operands
   obtain ⟨cfgS, -, rfl⟩ := X.plan_eq
   obtain ⟨j, e, len, hj, -, h1, h2, h3, h4⟩ := planned_layout (G := slotFrag fast ir.cfg.stackFrameSize) cfgS
     X.cov.wf.toPackedIrWf X.cov.fits hi (slotFrag_emitted rfl) (fun _ _ h => SlotOk.meta h) X.cov.wf.slots_lt B.clear B.loop
@@ -708,7 +711,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
     have last1 : (ir.getSlot pc).isBlockTerminator = true → (ir.getSlot pc).slotStride = 1 → opCuMax (ir.getSlot pc) = 1 →
         slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s = e ∧
         pc + 1 = ((drvInp plan).block i).endPc.toNat ∧ cu + 1 = ((drvInp plan).block i).blockMaxCu.toNat := fun t1 t2 t3 => by
-      have hen := hBd.ends X.cov.heads X.cov.wf.operands hd hqE t1
+      have hen := hBd.ends X.heads X.cov.wf.operands hd hqE t1
       have h2 : (ir.getSlot pc).slotSpan = 1 := hmc.1.symm.trans t2
       rw [t2] at hen
       rw [h2, t3] at hr
@@ -754,7 +757,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
           | fusedCmpBranch => intro t3 hw; exact ⟨rfl, by rw [t3]; exact List.mem_cons_self, by rw [t3]; simp [IrOpView.operandOk, jumpOk] at hw; exact hw.1.2⟩
           | _ => intro t3; exact t3.elim
         exact Moves.arrive X (m' := (mt, m.2)) t1 t2 (G' t1) C'.pc C'.cold
-          (.inr ⟨hb1.2.2, hBd.lands X.cov.heads hd hqE hb1.1 hb1.2.1 hb1.2.2⟩) ⟨C'.rel, C'.at_, C'.inv.mem⟩
+          (.inr ⟨hb1.2.2, hBd.lands X.heads hd hqE hb1.1 hb1.2.1 hb1.2.2⟩) ⟨C'.rel, C'.at_, C'.inv.mem⟩
       · obtain ⟨code, vm', mt, k, r1, r2, r3⟩ := runHalt_haltRel h X.abi X.room X.img (hot_tasks_exit ir _ hi') hh
         exact halts_of_run X r1 hL r2 r3
     generalize hop : ir.getSlot pc = op at hok
@@ -793,7 +796,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
           have G' : Guest ir plan fast sys vm0 vmE { vm := calledVm ir st t.toNat } m.2 :=
             ⟨G.entry, G.cover, .cont G.reach g1, G.side, fun hc => (by rw [hcalls] at hc; cases hc), G.stack⟩
           refine Moves.arrive X (m' := (mt, m.2)) (.inl ⟨g1, rfl⟩) (X64Arch.stepN_oracle_of_machine arch H m.2 r1) G' rfl rfl
-            (.inr ⟨htn, hBd.lands X.cov.heads hd hqE (by rw [hop]; rfl) (by
+            (.inr ⟨htn, hBd.lands X.heads hd hqE (by rw [hop]; rfl) (by
               rw [hop]; show _ ∈ (if ir.getSlot t.toNat == .empty then _ else _)
               rw [(Bool.or_eq_false_iff.mp hv').2]; exact List.mem_cons_self) htn⟩) ?_
           show LiveIn arch a ir plan vmE (finalAt ir plan (jumpId ir t.toNat)) _ 0 _

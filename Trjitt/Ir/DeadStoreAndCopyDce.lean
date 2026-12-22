@@ -707,9 +707,10 @@ theorem deadDef_structure (p : PackedIrProg) :
   · unfold scanProgFlags
     rw [hn, flags]
 
-/-- Every slot of the swept program is the input slot or `.nop 1`. -/
-theorem runDeadDefElim_slot (p : PackedIrProg) (i : Nat) :
-    (runDeadDefElim p).getSlot i = p.getSlot i ∨ (runDeadDefElim p).getSlot i = .nop 1 := by
+/-- What the sweep does to a slot: nothing, or a pure definition becomes `.nop 1`. -/
+theorem runDeadDefElim_pure (p : PackedIrProg) (i : Nat) :
+    (runDeadDefElim p).getSlot i = p.getSlot i ∨
+      ((runDeadDefElim p).getSlot i = .nop 1 ∧ (pureDefDst (p.getSlot i)).toNat < 10) := by
   unfold runDeadDefElim
   split
   · rename_i h
@@ -721,11 +722,18 @@ theorem runDeadDefElim_slot (p : PackedIrProg) (i : Nat) :
       by_cases hi : i < p.numSlots
       · rw [hs.2.1 (Nat.zero_le i) (by omega)]
         split
-        · exact .inr rfl
+        · rename_i ht
+          exact .inr ⟨rfl, of_decide_eq_true (Bool.and_eq_true_iff.mp ht).1⟩
         · exact .inl rfl
       · exact .inl (hs.2.2 (by omega))
   · exact .inl rfl
 
+/-- Every slot of the swept program is the input slot or `.nop 1`. -/
+theorem runDeadDefElim_slot (p : PackedIrProg) (i : Nat) :
+    (runDeadDefElim p).getSlot i = p.getSlot i ∨ (runDeadDefElim p).getSlot i = .nop 1 :=
+  (runDeadDefElim_pure p i).imp_right And.left
+
+#trjitt_verify_axioms runDeadDefElim_pure
 #trjitt_verify_axioms runDeadDefElim_slot
 
 /-- Execute one sweep against an existing dependency graph. -/

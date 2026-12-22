@@ -1,14 +1,18 @@
 import Trjitt.Lcnf.LowerToSbpf
 import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Ir.TargetIrWf
+import Trjitt.Ir.OpHeadsPasses
 
 /-!
 # Compiled LCNF programs are what the backends assume (`Trjitt.Lcnf.LowerOperandWf`)
 
 `compileLcnfToSbpf` builds a `VerifiedProgram` directly, without the bytecode verifier. Its
 output still has the shape the verifier would accept: registers in range, decodable operations,
-every jump inside the program, and no internal call. `compileLcnfToSbpf_targetIrWf` concludes
-`TargetIrWf` for the lifted program.
+every jump to an instruction of the program, and no internal call. `compileLcnfToSbpf_ir_props`
+concludes `TargetIrWf` for the lifted program.
+
+The proofs carry a set `S` of slots where control may land, all inside the program. The program
+itself takes for `S` the slots where its instructions start.
 -/
 
 namespace Trjitt.Lcnf
@@ -17,31 +21,46 @@ open Trjitt.Sbpf Trjitt.Ir
 
 /-! ## 1. Code whose instructions are admissible where they stand -/
 
-/-- `i` is admissible at slot `pc` of an `n`-slot v3 program, and is not an internal call. -/
-structure InsnOk (n pc : Nat) (i : Insn) : Prop where
+/-- `i` is admissible at slot `pc` of an `n`-slot v3 program, is not an internal call, and jumps
+    only to slots in `S`. -/
+structure InsnOk (S : Nat → Prop) (n pc : Nat) (i : Insn) : Prop where
   operands : (IrOpView.ofInsn i).operandOk .v3 n pc = true
   noCall   : (∀ tgt, i ≠ .callImm tgt) ∧ ∀ r, i ≠ .callReg r
+  lands    : ∀ t, branchTarget pc i = some t → S t
 
 /-- Every instruction of `code`, laid out from slot `pc`, is admissible. -/
-def CodeOk (n : Nat) : Nat → List Insn → Prop
+def CodeOk (S : Nat → Prop) (n : Nat) : Nat → List Insn → Prop
   | _, [] => True
-  | pc, i :: is => InsnOk n pc i ∧ CodeOk n (pc + i.slots) is
+  | pc, i :: is => InsnOk S n pc i ∧ CodeOk S n (pc + i.slots) is
 
-theorem CodeOk.append {n : Nat} : ∀ {a b : List Insn} {pc : Nat},
-    CodeOk n pc a → CodeOk n (pc + slotsLen a) b → CodeOk n pc (a ++ b)
+theorem CodeOk.append {S : Nat → Prop} {n : Nat} : ∀ {a b : List Insn} {pc : Nat},
+    CodeOk S n pc a → CodeOk S n (pc + slotsLen a) b → CodeOk S n pc (a ++ b)
   | [], _, _, _, hb => by simpa using hb
   | i :: is, b, pc, ha, hb =>
     ⟨ha.1, CodeOk.append ha.2 (by rw [slotsLen_cons, ← Nat.add_assoc] at hb; exact hb)⟩
 
-/-- An instruction admissible wherever it fits. -/
-def Plain (i : Insn) : Prop := ∀ n pc, pc + i.slots ≤ n → InsnOk n pc i
+/-- Every instruction of `code`, laid out from slot `pc`, starts at a slot in `S`. -/
+def StartsIn (S : Nat → Prop) : Nat → List Insn → Prop
+  | _, [] => True
+  | pc, i :: is => S pc ∧ StartsIn S (pc + i.slots) is
 
-theorem CodeOk.of_plain {n : Nat} : ∀ {l : List Insn} {pc : Nat},
-    (∀ i ∈ l, Plain i) → pc + slotsLen l ≤ n → CodeOk n pc l
+theorem StartsIn.split {S : Nat → Prop} : ∀ {a b : List Insn} {pc : Nat},
+    StartsIn S pc (a ++ b) → StartsIn S pc a ∧ StartsIn S (pc + slotsLen a) b
+  | [], _, _, h => ⟨trivial, h⟩
+  | i :: is, b, pc, h => by
+    obtain ⟨h1, h2⟩ := StartsIn.split h.2
+    rw [slotsLen_cons, ← Nat.add_assoc]
+    exact ⟨⟨h.1, h1⟩, h2⟩
+
+/-- An instruction admissible wherever it fits. -/
+def Plain (i : Insn) : Prop := ∀ S n pc, pc + i.slots ≤ n → InsnOk S n pc i
+
+theorem CodeOk.of_plain {S : Nat → Prop} {n : Nat} : ∀ {l : List Insn} {pc : Nat},
+    (∀ i ∈ l, Plain i) → pc + slotsLen l ≤ n → CodeOk S n pc l
   | [], _, _, _ => trivial
   | i :: is, pc, h, hle => by
     rw [slotsLen_cons] at hle
-    exact ⟨h i (List.mem_cons_self ..) n pc (by omega),
+    exact ⟨h i (List.mem_cons_self ..) S n pc (by omega),
       CodeOk.of_plain (fun j hj => h j (List.mem_cons_of_mem _ hj)) (by omega)⟩
 
 theorem plain_append {a b : List Insn} (ha : ∀ i ∈ a, Plain i) (hb : ∀ i ∈ b, Plain i) :
@@ -52,47 +71,86 @@ theorem plain_singleton {x : Insn} (hx : Plain x) : ∀ i ∈ [x], Plain i := fu
   rw [List.mem_singleton.mp hi]; exact hx
 
 /-- The slot array of admissible code holds admissible instructions. -/
-theorem CodeOk.at {n : Nat} : ∀ {code : List Insn} {pc0 : Nat}, CodeOk n pc0 code →
-    ∀ (k : Nat) (i : Insn), (flattenInsns code)[k]! = some i → InsnOk n (pc0 + k) i
-  | [], _, _, k, i, h => by simp [flattenInsns] at h
-  | x :: xs, pc0, hc, k, i, h => by
+theorem flattenInsns_head (i : Insn) (is : List Insn) : (flattenInsns (i :: is))[0]! = some i := by
+  have hsz : 0 < (insnSlotsArr i).size := by cases i <;> exact Nat.succ_pos _
+  simp only [flattenInsns]
+  rw [getElem!_pos _ 0 (by rw [Array.size_append]; omega), Array.getElem_append_left hsz]
+  cases i <;> rfl
+
+theorem flattenInsns_tail (i : Insn) (is : List Insn) (k : Nat) :
+    (flattenInsns (i :: is))[i.slots + k]! = (flattenInsns is)[k]! := by
+  have hsz : (insnSlotsArr i).size = i.slots := insnSlotsArr_size i
+  simp only [flattenInsns]
+  by_cases hk : k < (flattenInsns is).size
+  · rw [getElem!_pos _ (i.slots + k) (by rw [Array.size_append]; omega), Array.getElem_append_right (by omega),
+      getElem!_pos _ k hk]
+    simp only [hsz, Nat.add_sub_cancel_left]
+  · rw [getElem!_neg _ (i.slots + k) (by rw [Array.size_append]; omega), getElem!_neg _ k hk]
+
+/-- An occupied slot of flattened code holds the first instruction or belongs to the rest. -/
+theorem flattenInsns_cases {x : Insn} {xs : List Insn} {k : Nat} {i : Insn}
+    (h : (flattenInsns (x :: xs))[k]! = some i) :
+    (k = 0 ∧ i = x) ∨ ∃ m, k = x.slots + m ∧ (flattenInsns xs)[m]! = some i := by
+  by_cases hlt : k < x.slots
+  · left
     have hsz : (insnSlotsArr x).size = x.slots := insnSlotsArr_size x
     simp only [flattenInsns] at h
-    by_cases hlt : k < (insnSlotsArr x).size
-    · rw [getElem!_pos _ k (by rw [Array.size_append]; omega), Array.getElem_append_left hlt] at h
-      have hk : k = 0 ∧ i = x := by
-        cases x <;> simp only [insnSlotsArr] at h hlt <;>
-          (simp only [List.size_toArray, List.length_cons, List.length_nil] at hlt
-           rcases k with _ | _ | k <;> first | omega | simp_all)
-      obtain ⟨rfl, rfl⟩ := hk
-      exact hc.1
-    · by_cases htot : k < (insnSlotsArr x ++ flattenInsns xs).size
-      · have hrest : (flattenInsns xs)[k - (insnSlotsArr x).size]! = some i := by
-          rw [getElem!_pos _ k htot, Array.getElem_append_right (by omega)] at h
-          rw [getElem!_pos _ _ (by rw [Array.size_append] at htot; omega)]
-          exact h
-        have hr := CodeOk.at hc.2 _ i hrest
-        have e : pc0 + x.slots + (k - (insnSlotsArr x).size) = pc0 + k := by omega
-        rwa [e] at hr
-      · rw [getElem!_neg _ k htot] at h
-        cases h
+    rw [getElem!_pos _ k (by rw [Array.size_append]; omega), Array.getElem_append_left (by omega)] at h
+    rw [← hsz] at hlt
+    cases x <;> simp only [insnSlotsArr] at h hlt <;>
+      (simp only [List.size_toArray, List.length_cons, List.length_nil] at hlt
+       rcases k with _ | _ | k <;> first | omega | simp_all)
+  · obtain ⟨m, rfl⟩ : ∃ m, k = x.slots + m := ⟨k - x.slots, by omega⟩
+    exact .inr ⟨m, rfl, by rwa [flattenInsns_tail] at h⟩
+
+theorem CodeOk.at {S : Nat → Prop} {n : Nat} : ∀ {code : List Insn} {pc0 : Nat}, CodeOk S n pc0 code →
+    ∀ (k : Nat) (i : Insn), (flattenInsns code)[k]! = some i → InsnOk S n (pc0 + k) i
+  | [], _, _, k, i, h => by simp [flattenInsns] at h
+  | x :: xs, pc0, hc, k, i, h => by
+    rcases flattenInsns_cases h with ⟨rfl, rfl⟩ | ⟨m, rfl, hm⟩
+    · exact hc.1
+    · rw [← Nat.add_assoc]; exact CodeOk.at hc.2 m i hm
+
+/-- Instructions start at the occupied slots. -/
+theorem StartsIn.of_flatten {S : Nat → Prop} : ∀ {code : List Insn} {pc : Nat},
+    (∀ k, ((flattenInsns code)[k]!).isSome = true → S (pc + k)) → StartsIn S pc code
+  | [], _, _ => trivial
+  | i :: is, pc, h =>
+    ⟨h 0 (by rw [flattenInsns_head]; rfl), StartsIn.of_flatten fun k hk => by
+      rw [Nat.add_assoc]; exact h _ (by rw [flattenInsns_tail]; exact hk)⟩
+
+open Trjitt.Backend.Reach in
+/-- A program that holds `code` from slot `a` on leads from there to every occupied slot. -/
+theorem strides_of_flatten {ir : PackedIrProg} : ∀ {code : List Insn} {a : Nat},
+    (∀ k i, (flattenInsns code)[k]! = some i → (ir.getSlot (a + k)).slotStride = i.slots) →
+    ∀ k, ((flattenInsns code)[k]!).isSome = true → Strides ir a (a + k)
+  | [], _, _, k, h => by rw [getElem!_neg _ k (Nat.not_lt_zero k)] at h; cases h
+  | x :: xs, a, hs, k, h => by
+    obtain ⟨i, hi⟩ := Option.isSome_iff_exists.mp h
+    rcases flattenInsns_cases hi with ⟨rfl, -⟩ | ⟨m, rfl, hm⟩
+    · exact .refl _
+    · refine .step ?_
+      have h0 : (ir.getSlot a).slotStride = x.slots := hs 0 x (flattenInsns_head x xs)
+      rw [h0, ← Nat.add_assoc]
+      exact strides_of_flatten (fun k i h => by
+        rw [Nat.add_assoc]; exact hs _ i (by rw [flattenInsns_tail]; exact h)) m (by rw [hm]; rfl)
 
 /-! ## 2. Straight-line emitters -/
 
 theorem MoveInsn.plain {i : Insn} (h : MoveInsn i) : Plain i := by
-  intro n pc hle
+  intro S n pc hle
   cases h with
   | mov hd hs =>
-    refine ⟨?_, nofun, nofun⟩
+    refine ⟨?_, ⟨nofun, nofun⟩, nofun⟩
     simp only [IrOpView.ofInsn, IrOpView.operandOk, wregOk, rregOk, alu64RegOpOk, Bool.and_eq_true,
       decide_eq_true_eq]
     exact ⟨⟨hd, by omega⟩, trivial⟩
   | imm v hd =>
-    refine ⟨?_, nofun, nofun⟩
+    refine ⟨?_, ⟨nofun, nofun⟩, nofun⟩
     simp only [IrOpView.ofInsn, IrOpView.operandOk, wregOk, Bool.or_eq_true, decide_eq_true_eq]
     exact .inl hd
   | lddw v hd =>
-    refine ⟨?_, nofun, nofun⟩
+    refine ⟨?_, ⟨nofun, nofun⟩, nofun⟩
     simp only [IrOpView.ofInsn, IrOpView.operandOk, wregOk, Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨hd, hle⟩
 
@@ -100,7 +158,7 @@ theorem emitLoadU64_plain {dst : Reg} (v : UInt64) (hd : dst.toNat < 10) :
     ∀ i ∈ emitLoadU64 dst v, Plain i :=
   fun i hi => (emitLoadU64_moveInsn v hd i hi).plain
 
-theorem plain_exit : Plain .exit := fun _ _ _ => ⟨rfl, nofun, nofun⟩
+theorem plain_exit : Plain .exit := fun _ _ _ _ => ⟨rfl, ⟨nofun, nofun⟩, nofun⟩
 
 theorem emitLoadArg_plain {dst : Reg} {regMap : RegMap} {a : LcnfArg} {insns : List Insn}
     (hd : dst.toNat < 10) (hwf : RegMapWf regMap) (h : emitLoadArg dst regMap a = .ok insns) :
@@ -144,13 +202,13 @@ theorem argReg_plain {scratch : Reg} {regMap : RegMap} {a : LcnfArg} {pre : List
 theorem aluInsn_plain {op : LcnfPrimOp} {w : AluWidth} {aop : AluOp} {d s : Reg}
     (hop : primOpAlu? op = some (w, aop)) (hd : d.toNat < 10) (hs : s.toNat < 10) :
     Plain (w.insn aop d s) := by
-  intro n pc _
+  intro S n pc _
   have hd' : wregOk d = true := by simp only [wregOk, decide_eq_true_eq]; exact hd
   have hs' : rregOk s = true := by simp only [rregOk, decide_eq_true_eq]; omega
   cases op <;> simp only [primOpAlu?, primOpToAlu64?, primOpToAlu32?, Option.map_some,
     Option.map_none, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at hop <;>
     (obtain ⟨rfl, rfl⟩ := hop
-     refine ⟨?_, nofun, nofun⟩
+     refine ⟨?_, ⟨nofun, nofun⟩, nofun⟩
      simp only [AluWidth.insn, IrOpView.ofInsn, IrOpView.operandOk, hd', hs', alu64RegOpOk,
        alu32OpOk, Bool.and_self])
 
@@ -224,26 +282,30 @@ theorem emitCmpOperands_plain {regMap : RegMap} {lhs rhs : LcnfArg} {pre : List 
         obtain ⟨rfl, rfl, rfl⟩ := h
         exact ⟨plain_append hl hr, hrL, hrR⟩
 
-theorem jccInsn_ok {n pc : Nat} {cond : JmpCond} {rL : Reg} {off : Int16} {src : CmpSrc}
-    (hL : rL.toNat < 10) (hs : SrcOk src) (ht : jumpTargetPc pc off < n) :
-    InsnOk n pc (jccInsn cond rL off src) := by
+theorem jccInsn_ok {S : Nat → Prop} {n pc : Nat} {cond : JmpCond} {rL : Reg} {off : Int16} {src : CmpSrc}
+    (hS : ∀ q, S q → q < n) (hL : rL.toNat < 10) (hs : SrcOk src) (ht : S (jumpTargetPc pc off)) :
+    InsnOk S n pc (jccInsn cond rL off src) := by
+  have hlt := hS _ ht
   cases src with
   | reg r =>
-    refine ⟨?_, nofun, nofun⟩
+    refine ⟨?_, ⟨nofun, nofun⟩, fun t h => by injection h with h; exact h ▸ ht⟩
     simp only [jccInsn, IrOpView.ofInsn, IrOpView.operandOk, rregOk, jumpOk, Bool.and_eq_true,
       decide_eq_true_eq]
     have hs' : r.toNat < 10 := hs
-    exact ⟨⟨by omega, by omega⟩, ht⟩
+    exact ⟨⟨by omega, by omega⟩, hlt⟩
   | imm i =>
-    refine ⟨?_, nofun, nofun⟩
+    refine ⟨?_, ⟨nofun, nofun⟩, fun t h => by injection h with h; exact h ▸ ht⟩
     simp only [jccInsn, IrOpView.ofInsn, IrOpView.operandOk, rregOk, jumpOk, Bool.and_eq_true,
       decide_eq_true_eq]
-    exact ⟨by omega, ht⟩
+    exact ⟨by omega, hlt⟩
 
-theorem ja_ok {n pc : Nat} {off : Int16} (ht : jumpTargetPc pc off < n) : InsnOk n pc (.ja off) := by
-  refine ⟨?_, nofun, nofun⟩
+theorem ja_ok {S : Nat → Prop} {n pc : Nat} {off : Int16} (hS : ∀ q, S q → q < n)
+    (ht : S (jumpTargetPc pc off)) : InsnOk S n pc (.ja off) := by
+  refine ⟨?_, ⟨nofun, nofun⟩, fun t h => by injection h with h; exact h ▸ ht⟩
   simp only [IrOpView.ofInsn, IrOpView.operandOk, jumpOk, decide_eq_true_eq]
-  exact ht
+  exact hS _ ht
+
+private theorem S_eq {S : Nat → Prop} {a b : Nat} (h : S a) (e : a = b) : S b := e ▸ h
 
 theorem jccInsn_slots (cond : JmpCond) (rL : Reg) (off : Int16) (src : CmpSrc) :
     (jccInsn cond rL off src).slots = 1 := by cases src <;> rfl
@@ -251,11 +313,12 @@ theorem jccInsn_slots (cond : JmpCond) (rL : Reg) (off : Int16) (src : CmpSrc) :
 theorem jumpTargetPc_two (pc : Nat) : jumpTargetPc pc (2 : Int16) = pc + 3 :=
   jumpTargetPc_fwd_of_checked (skip := 2) (by rfl)
 
-/-- A compare used as a value jumps to the slot after itself, so it needs one. -/
+/-- A compare used as a value jumps to the slot after itself, so control may land there. -/
 theorem emitPrimOpReg_ok {regMap : RegMap} {dst : Reg} {op : LcnfPrimOp} {lhs rhs : LcnfArg}
-    {insns : List Insn} {n pc : Nat} (hd : dst.toNat < 10) (hwf : RegMapWf regMap)
-    (h : emitPrimOpReg regMap dst op lhs rhs = .ok insns) (hlt : pc + slotsLen insns < n) :
-    CodeOk n pc insns := by
+    {insns : List Insn} {S : Nat → Prop} {n pc : Nat} (hS : ∀ q, S q → q < n) (hd : dst.toNat < 10)
+    (hwf : RegMapWf regMap) (h : emitPrimOpReg regMap dst op lhs rhs = .ok insns)
+    (hw : StartsIn S pc insns) (hend : S (pc + slotsLen insns)) : CodeOk S n pc insns := by
+  have hlt := hS _ hend
   simp only [emitPrimOpReg] at h
   cases halu : primOpAlu? op with
   | some p =>
@@ -274,22 +337,24 @@ theorem emitPrimOpReg_ok {regMap : RegMap} {dst : Reg} {op : LcnfPrimOp} {lhs rh
         obtain ⟨hpre, hrL, hsrc⟩ := emitCmpOperands_plain hwf hc
         simp only [hc, pure, Except.pure, Except.ok.injEq] at h
         subst h
-        simp only [slotsLen_append, slotsLen_cons, slotsLen_nil, jccInsn_slots] at hlt
-        simp only [Insn.slots] at hlt
-        refine .append (.of_plain hpre (by omega)) ⟨jccInsn_ok hrL hsrc ?_, ?_, ?_, ?_, trivial⟩
-        · rw [jumpTargetPc_two]; omega
+        obtain ⟨-, -, -, h3, -⟩ := hw.split.2
+        simp only [slotsLen_append, slotsLen_cons, slotsLen_nil, jccInsn_slots] at hlt hend h3
+        simp only [Insn.slots] at hlt hend h3
+        refine .append (.of_plain hpre (by omega)) ⟨jccInsn_ok hS hrL hsrc ?_, ?_, ?_, ?_, trivial⟩
+        · rw [jumpTargetPc_two]; exact S_eq h3 (by omega)
         · rw [jccInsn_slots]
-          exact (MoveInsn.imm 0 hd).plain _ _ (by simp only [Insn.slots]; omega)
-        · refine ja_ok ?_
+          exact (MoveInsn.imm 0 hd).plain _ _ _ (by simp only [Insn.slots]; omega)
+        · refine ja_ok hS ?_
           rw [jumpTargetPc_one, jccInsn_slots]
-          simp only [Insn.slots]; omega
+          exact S_eq hend (by simp only [Insn.slots]; omega)
         · rw [jccInsn_slots]
-          exact (MoveInsn.imm 1 hd).plain _ _ (by simp only [Insn.slots]; omega)
+          exact (MoveInsn.imm 1 hd).plain _ _ _ (by simp only [Insn.slots]; omega)
 
 theorem emitManyRhs_ok {regMap : RegMap} {dst : Reg} {rhs : LcnfLetRhs} {insns : List Insn}
-    {n pc : Nat} (hd : dst.toNat < 10) (hwf : RegMapWf regMap)
-    (h : emitManyRhs regMap dst rhs = .ok insns) (hlt : pc + slotsLen insns < n) :
-    CodeOk n pc insns := by
+    {S : Nat → Prop} {n pc : Nat} (hS : ∀ q, S q → q < n) (hd : dst.toNat < 10) (hwf : RegMapWf regMap)
+    (h : emitManyRhs regMap dst rhs = .ok insns) (hw : StartsIn S pc insns)
+    (hend : S (pc + slotsLen insns)) : CodeOk S n pc insns := by
+  have hlt := hS _ hend
   cases rhs with
   | erasedProof => cases h
   | arg a => exact .of_plain (emitLoadArg_plain hd hwf h) (by omega)
@@ -302,8 +367,8 @@ theorem emitManyRhs_ok {regMap : RegMap} {dst : Reg} {rhs : LcnfLetRhs} {insns :
       rw [ha] at h; dsimp only at h
       injection h with h; subst h
       refine .of_plain (plain_append (emitLoadArg_plain hd hwf ha) (plain_singleton ?_)) (by omega)
-      intro n pc _
-      refine ⟨?_, nofun, nofun⟩
+      intro S n pc _
+      refine ⟨?_, ⟨nofun, nofun⟩, nofun⟩
       simp only [IrOpView.ofInsn, IrOpView.operandOk, wregOk, decide_eq_true_eq]
       exact hd
   | primOp op lhs rhs =>
@@ -312,7 +377,7 @@ theorem emitManyRhs_ok {regMap : RegMap} {dst : Reg} {rhs : LcnfLetRhs} {insns :
     | litU64 rv =>
       dsimp only at h
       cases halu : alu64Imm? op rv with
-      | none => rw [halu] at h; exact emitPrimOpReg_ok hd hwf h hlt
+      | none => rw [halu] at h; exact emitPrimOpReg_ok hS hd hwf h hw hend
       | some pr =>
         rw [halu] at h
         dsimp only [bind, Except.bind, pure, Except.pure] at h
@@ -322,29 +387,30 @@ theorem emitManyRhs_ok {regMap : RegMap} {dst : Reg} {rhs : LcnfLetRhs} {insns :
           rw [hl] at h; dsimp only at h
           injection h with h; subst h
           refine .of_plain (plain_append (emitLoadArg_plain hd hwf hl) (plain_singleton ?_)) (by omega)
-          intro n pc _
-          refine ⟨?_, nofun, nofun⟩
+          intro S n pc _
+          refine ⟨?_, ⟨nofun, nofun⟩, nofun⟩
           simp only [IrOpView.ofInsn, IrOpView.operandOk, wregOk, Bool.or_eq_true, decide_eq_true_eq]
           exact .inl hd
-    | var id => exact emitPrimOpReg_ok hd hwf h hlt
-    | erased => exact emitPrimOpReg_ok hd hwf h hlt
+    | var id => exact emitPrimOpReg_ok hS hd hwf h hw hend
+    | erased => exact emitPrimOpReg_ok hS hd hwf h hw hend
 
-theorem emitCasesArmBranch_ok {n pc : Nat} {tagVal : UInt64} {off : Int16} {skip : Nat}
-    (hoff : checkedInt16Off (skip : Int) = .ok off)
-    (ht : pc + casesArmHeaderSlots tagVal + skip < n) :
-    CodeOk n pc (emitCasesArmBranch tagVal off) := by
+theorem emitCasesArmBranch_ok {S : Nat → Prop} {n pc : Nat} {tagVal : UInt64} {off : Int16} {skip : Nat}
+    (hS : ∀ q, S q → q < n) (hoff : checkedInt16Off (skip : Int) = .ok off)
+    (ht : S (pc + casesArmHeaderSlots tagVal + skip)) :
+    CodeOk S n pc (emitCasesArmBranch tagVal off) := by
   unfold emitCasesArmBranch
   unfold casesArmHeaderSlots at ht
   dsimp only at ht ⊢
   split at ht <;> rename_i hc
   · rw [ite_eq_left hc]
-    refine ⟨jccInsn_ok (src := .imm _) (by decide) trivial ?_, trivial⟩
-    rw [jumpTargetPc_fwd_of_checked hoff]; omega
+    refine ⟨jccInsn_ok (src := .imm _) hS (by decide) trivial ?_, trivial⟩
+    rw [jumpTargetPc_fwd_of_checked hoff]; exact ht
   · rw [ite_eq_right hc]
-    refine ⟨(MoveInsn.lddw tagVal (by decide)).plain _ _ (by simp only [Insn.slots]; omega),
-      jccInsn_ok (src := .reg 9) (by decide) (show (9 : Reg).toNat < 10 by decide) ?_, trivial⟩
+    have hlt := hS _ ht
+    refine ⟨(MoveInsn.lddw tagVal (by decide)).plain _ _ _ (by simp only [Insn.slots]; omega),
+      jccInsn_ok (src := .reg 9) hS (by decide) (show (9 : Reg).toNat < 10 by decide) ?_, trivial⟩
     rw [jumpTargetPc_fwd_of_checked hoff]
-    simp only [Insn.slots]; omega
+    exact ht
 
 /-! ## 4. The compiler -/
 
@@ -354,9 +420,9 @@ theorem emitArgParallelMoves_plain {regMap : RegMap} {dstRegs : List Reg}
     (h : emitArgParallelMoves regMap dstRegs manyArgs = .ok insns) : ∀ i ∈ insns, Plain i :=
   fun i hi => (emitArgParallelMoves_moveInsn hwf hnd hlt h i hi).plain
 
-/-- A join point in scope: its code starts inside the program and its registers are allocatable. -/
-structure JpOk (n : Nat) (c : CompiledJp) : Prop where
-  target : c.targetPc < n
+/-- A join point in scope: control may land on its code and its registers are allocatable. -/
+structure JpOk (S : Nat → Prop) (c : CompiledJp) : Prop where
+  target : S c.targetPc
   nodup  : noDupNat (c.paramRegs.map (·.toNat)) = true
   regs   : ∀ r ∈ c.paramRegs, r.toNat < 7
 
@@ -375,41 +441,43 @@ private theorem regMapWf_zip {m : RegMap} (h : RegMapWf m) {ids : List Nat} {rs 
   · exact hr p.2 (List.of_mem_zip hp).2
   · exact h p hp
 
-private theorem jps_cons {n : Nat} {c : CompiledJp} {jpMap : JpMap} (hc : JpOk n c)
-    (h : ∀ c ∈ jpMap, JpOk n c) : ∀ c' ∈ c :: jpMap, JpOk n c' := fun c' hc' => by
+private theorem jps_cons {S : Nat → Prop} {c : CompiledJp} {jpMap : JpMap} (hc : JpOk S c)
+    (h : ∀ c ∈ jpMap, JpOk S c) : ∀ c' ∈ c :: jpMap, JpOk S c' := fun c' hc' => by
   rcases List.mem_cons.mp hc' with rfl | hc'
   · exact hc
   · exact h c' hc'
 
 /-- Where compiled code may end. Code that nothing follows may end the program. Code that falls
-    into a join point has a slot after it. -/
-def EndOk (n : Nat) (fall : Option Nat) (stop : Nat) : Prop :=
-  stop ≤ n ∧ (fall ≠ none → stop < n)
+    into a join point ends where control may land. -/
+def EndOk (S : Nat → Prop) (n : Nat) (fall : Option Nat) (stop : Nat) : Prop :=
+  stop ≤ n ∧ (fall ≠ none → S stop)
 
-private theorem EndOk.fallUnder {n stop jpId : Nat} {fall : Option Nat} (h : EndOk n fall stop) :
-    EndOk n (fallUnder jpId fall) stop :=
+private theorem EndOk.fallUnder {S : Nat → Prop} {n stop jpId : Nat} {fall : Option Nat}
+    (h : EndOk S n fall stop) : EndOk S n (fallUnder jpId fall) stop :=
   ⟨h.1, fun hf => h.2 (fun hn => hf (by rw [hn]; rfl))⟩
 
-/-- Code compiled at `start` with a nonempty or followed body starts inside the program. -/
-private theorem EndOk.start_lt {n start len : Nat} {fall : Option Nat}
-    (h : EndOk n fall (start + len)) (hne : fall = none → 0 < len) : start < n := by
-  cases fall with
-  | none => have := hne rfl; have := h.1; omega
-  | some j => have := h.2 (by simp); omega
+/-- Control may land where nonempty or followed code starts. -/
+private theorem EndOk.start {S : Nat → Prop} {n start : Nat} {fall : Option Nat} {code : List Insn}
+    (h : EndOk S n fall (start + slotsLen code)) (hw : StartsIn S start code)
+    (hne : fall = none → 0 < slotsLen code) : S start := by
+  cases code with
+  | nil => exact h.2 fun hf => absurd (hne hf) (Nat.lt_irrefl 0)
+  | cons i is => exact hw.1
 
 mutual
-theorem compileCode_ok {n : Nat} :
+theorem compileCode_ok {S : Nat → Prop} {n : Nat} (hS : ∀ q, S q → q < n) :
     ∀ (c : LcnfCode) (regMap : RegMap) (jpMap : JpMap) (fall : Option Nat) (pc : Nat)
       (insns : List Insn),
       RegMapWf regMap →
       compileCode regMap jpMap fall pc c = .ok insns →
       (fall = none → 0 < slotsLen insns) ∧
-      ((∀ c ∈ jpMap, JpOk n c) → EndOk n fall (pc + slotsLen insns) → CodeOk n pc insns)
+      ((∀ c ∈ jpMap, JpOk S c) → EndOk S n fall (pc + slotsLen insns) →
+        StartsIn S pc insns → CodeOk S n pc insns)
   | .letVal param rhs body, regMap, jpMap, fall, pc, insns, hwf, h => by
     unfold compileCode at h
     cases hq : param.qty with
-    | zero => rw [hq] at h; exact compileCode_ok body regMap jpMap fall pc insns hwf h
-    | one  => rw [hq] at h; exact compileCode_ok body regMap jpMap fall pc insns hwf h
+    | zero => rw [hq] at h; exact compileCode_ok hS body regMap jpMap fall pc insns hwf h
+    | one  => rw [hq] at h; exact compileCode_ok hS body regMap jpMap fall pc insns hwf h
     | many =>
       rw [hq] at h
       dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
@@ -427,11 +495,12 @@ theorem compileCode_ok {n : Nat} :
         | ok bi =>
           rw [hb] at h; dsimp only at h
           injection h with h; subst h
-          have hbp := compileCode_ok (n := n) body _ jpMap _ _ bi (regMapWf_cons hwf' hd) hb
+          have hbp := compileCode_ok hS body _ jpMap _ _ bi (regMapWf_cons hwf' hd) hb
           rw [slotsLen_append]
-          refine ⟨fun hf => by have := hbp.1 hf; omega, fun hj he => ?_⟩
+          refine ⟨fun hf => by have := hbp.1 hf; omega, fun hj he hw => ?_⟩
           rw [← Nat.add_assoc] at he
-          exact .append (emitManyRhs_ok (by omega) hwf hr (he.start_lt hbp.1)) (hbp.2 hj he)
+          exact .append (emitManyRhs_ok hS (by omega) hwf hr hw.split.1 (he.start hw.split.2 hbp.1))
+            (hbp.2 hj he hw.split.2)
   | .letMemLoad vp tok w addr off _ body, regMap, jpMap, fall, pc, insns, hwf, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
@@ -441,8 +510,8 @@ theorem compileCode_ok {n : Nat} :
     have hd := (allocFreeReg_spec hdst).1
     have hwf' := regMapWf_filter hwf (fun p => p.1 != vp.id &&
       (liveManyVars (jpMapToParams jpMap) body).contains p.1)
-    have hld : ∀ r : Reg, r.toNat < 10 → Plain (.ldx w dst r off) := fun r hr n pc _ => by
-      refine ⟨?_, nofun, nofun⟩
+    have hld : ∀ r : Reg, r.toNat < 10 → Plain (.ldx w dst r off) := fun r hr S n pc _ => by
+      refine ⟨?_, ⟨nofun, nofun⟩, nofun⟩
       simp only [IrOpView.ofInsn, IrOpView.operandOk, wregOk, rregOk, Bool.and_eq_true,
         decide_eq_true_eq]
       omega
@@ -451,14 +520,14 @@ theorem compileCode_ok {n : Nat} :
           (liveManyVars (jpMapToParams jpMap) body).contains p.1)) jpMap fall
           (pc + slotsLen li) body = .ok bi →
         (fall = none → 0 < slotsLen (li ++ bi)) ∧
-        ((∀ c ∈ jpMap, JpOk n c) → EndOk n fall (pc + slotsLen (li ++ bi)) →
-          CodeOk n pc (li ++ bi)) := by
+        ((∀ c ∈ jpMap, JpOk S c) → EndOk S n fall (pc + slotsLen (li ++ bi)) →
+          StartsIn S pc (li ++ bi) → CodeOk S n pc (li ++ bi)) := by
       intro li bi hli hb
-      have hbp := compileCode_ok (n := n) body _ jpMap _ _ bi (regMapWf_cons hwf' hd) hb
+      have hbp := compileCode_ok hS body _ jpMap _ _ bi (regMapWf_cons hwf' hd) hb
       rw [slotsLen_append]
-      refine ⟨fun hf => by have := hbp.1 hf; omega, fun hj he => ?_⟩
+      refine ⟨fun hf => by have := hbp.1 hf; omega, fun hj he hw => ?_⟩
       rw [← Nat.add_assoc] at he
-      exact .append (.of_plain hli (Nat.le_of_lt (he.start_lt hbp.1))) (hbp.2 hj he)
+      exact .append (.of_plain hli (Nat.le_of_lt (hS _ (he.start hw.split.2 hbp.1)))) (hbp.2 hj he hw.split.2)
     cases addr with
     | erased => cases h
     | litU64 v =>
@@ -492,19 +561,20 @@ theorem compileCode_ok {n : Nat} :
         compileCode regMap jpMap fall (pc + slotsLen (ap ++ vp ++ [Insn.stx w rA rV off])) body = .ok bi →
         insns = (ap ++ vp ++ [Insn.stx w rA rV off]) ++ bi →
         (fall = none → 0 < slotsLen insns) ∧
-        ((∀ c ∈ jpMap, JpOk n c) → EndOk n fall (pc + slotsLen insns) → CodeOk n pc insns) := by
+        ((∀ c ∈ jpMap, JpOk S c) → EndOk S n fall (pc + slotsLen insns) →
+        StartsIn S pc insns → CodeOk S n pc insns) := by
       intro ap vp rA rV bi hap hvp hA hV hb heq
       subst heq
-      have hbp := compileCode_ok (n := n) body regMap jpMap _ _ bi hwf hb
-      have hst : Plain (Insn.stx w rA rV off) := fun n pc _ => by
-        refine ⟨?_, nofun, nofun⟩
+      have hbp := compileCode_ok hS body regMap jpMap _ _ bi hwf hb
+      have hst : Plain (Insn.stx w rA rV off) := fun S n pc _ => by
+        refine ⟨?_, ⟨nofun, nofun⟩, nofun⟩
         simp only [IrOpView.ofInsn, IrOpView.operandOk, rregOk, Bool.and_eq_true, decide_eq_true_eq]
         omega
       rw [slotsLen_append]
-      refine ⟨fun hf => by have := hbp.1 hf; omega, fun hj he => ?_⟩
+      refine ⟨fun hf => by have := hbp.1 hf; omega, fun hj he hw => ?_⟩
       rw [← Nat.add_assoc] at he
       exact .append (.of_plain (plain_append (plain_append hap hvp) (plain_singleton hst))
-        (Nat.le_of_lt (he.start_lt hbp.1))) (hbp.2 hj he)
+        (Nat.le_of_lt (hS _ (he.start hw.split.2 hbp.1)))) (hbp.2 hj he hw.split.2)
     have hnil : ∀ i ∈ ([] : List Insn), Plain i := fun _ hi => by cases hi
     cases addr with
     | erased => cases h
@@ -580,19 +650,21 @@ theorem compileCode_ok {n : Nat} :
         | ok bi =>
           rw [hb] at h; dsimp only at h
           injection h with h; subst h
-          have hbp := compileCode_ok (n := n) body regMap jpMap _ _ bi hwf hb
+          have hbp := compileCode_ok hS body regMap jpMap _ _ bi hwf hb
           have habort : ∀ i ∈ emitLoadU64 0 errCode ++ [.exit], Plain i :=
             plain_append (emitLoadU64_plain errCode (by decide)) (plain_singleton plain_exit)
           rw [slotsLen_append]
-          refine ⟨fun hf => by have := hbp.1 hf; omega, fun hj he => ?_⟩
+          refine ⟨fun hf => by have := hbp.1 hf; omega, fun hj he hw => ?_⟩
           rw [← Nat.add_assoc] at he
-          have hs := he.start_lt hbp.1
-          refine .append ?_ (hbp.2 hj he)
+          have hs := he.start hw.split.2 hbp.1
+          refine .append ?_ (hbp.2 hj he hw.split.2)
+          clear hw
           generalize emitLoadU64 0 errCode ++ [Insn.exit] = ab at *
           simp only [slotsLen_append, slotsLen_jccInsn] at hs
-          refine .append (.append (.of_plain hpre (by omega)) ⟨jccInsn_ok hrL hsrc ?_, trivial⟩)
+          have hlt := hS _ hs
+          refine .append (.append (.of_plain hpre (by omega)) ⟨jccInsn_ok hS hrL hsrc ?_, trivial⟩)
             (.of_plain habort ?_)
-          · rw [jumpTargetPc_fwd_of_checked hoff]; omega
+          · rw [jumpTargetPc_fwd_of_checked hoff]; exact S_eq hs (by omega)
           · simp only [slotsLen_append, slotsLen_jccInsn]; omega
   | .jpDecl jpId params jpBody body, regMap, jpMap, fall, pc, insns, hwf, h => by
     unfold compileCode at h
@@ -617,23 +689,28 @@ theorem compileCode_ok {n : Nat} :
           | ok bi =>
             rw [hb] at h; dsimp only at h
             injection h with h; subst h
-            have hjpp := compileCode_ok (n := n) jpBody _ jpMap _ _ ji hwfJ hjp
-            have hbp := compileCode_ok (n := n) body regMap _ _ _ bi hwf hb
+            have hjpp := compileCode_ok hS jpBody _ jpMap _ _ ji hwfJ hjp
+            have hbp := compileCode_ok hS body regMap _ _ _ bi hwf hb
             have hlen : slotsLen ([Insn.ja off] ++ ji ++ bi) = 1 + slotsLen ji + slotsLen bi := by
               simp only [slotsLen_append, slotsLen_cons, slotsLen_nil, Insn.slots]
             rw [hlen]
-            refine ⟨fun _ => by omega, fun hj he => ?_⟩
+            refine ⟨fun _ => by omega, fun hj he hw => ?_⟩
             have hjpos := hjpp.1 rfl
-            have he' : EndOk n (fallUnder jpId fall) (pc + 1 + slotsLen ji + slotsLen bi) := by
+            obtain ⟨hwj, hwb⟩ := hw.split
+            have hwj : StartsIn S (pc + 1) ji := hwj.split.2
+            rw [slotsLen_append, ← Nat.add_assoc] at hwb
+            have hwb : StartsIn S (pc + 1 + slotsLen ji) bi := hwb
+            have he' : EndOk S n (fallUnder jpId fall) (pc + 1 + slotsLen ji + slotsLen bi) := by
               have e : pc + (1 + slotsLen ji + slotsLen bi) = pc + 1 + slotsLen ji + slotsLen bi := by
                 omega
               rw [e] at he
               exact he.fallUnder
-            have hs := he'.start_lt hbp.1
-            refine .append (.append ⟨ja_ok ?_, trivial⟩ (hjpp.2 hj ⟨?_, fun hf => absurd rfl hf⟩)) ?_
+            have hs := he'.start hwb hbp.1
+            have hje : EndOk S n none (pc + 1 + slotsLen ji) :=
+              ⟨Nat.le_of_lt (hS _ hs), fun hf => absurd rfl hf⟩
+            refine .append (.append ⟨ja_ok hS ?_, trivial⟩ (hjpp.2 hj hje hwj)) ?_
             · rw [jumpTargetPc_fwd_of_checked hoff]; exact hs
-            · exact Nat.le_of_lt hs
-            · have hcode := hbp.2 (jps_cons ⟨by show pc + 1 < n; omega, hnd, hreg'⟩ hj) he'
+            · have hcode := hbp.2 (jps_cons ⟨hje.start hwj hjpp.1, hnd, hreg'⟩ hj) he' hwb
               simp only [slotsLen_append, slotsLen_cons, slotsLen_nil, Insn.slots]
               have e : pc + (1 + 0 + slotsLen ji) = pc + 1 + slotsLen ji := by omega
               rw [e]
@@ -655,15 +732,17 @@ theorem compileCode_ok {n : Nat} :
           | ok ji =>
             rw [hjp] at h; dsimp only at h
             injection h with h; subst h
-            have hjpp := compileCode_ok (n := n) jpBody _ jpMap _ _ ji hwfJ hjp
-            have hbp := compileCode_ok (n := n) body regMap _ _ _ bi hwf hb
+            have hjpp := compileCode_ok hS jpBody _ jpMap _ _ ji hwfJ hjp
+            have hbp := compileCode_ok hS body regMap _ _ _ bi hwf hb
             rw [slotsLen_append]
-            refine ⟨fun hf => by have := hjpp.1 hf; omega, fun hj he => ?_⟩
+            refine ⟨fun hf => by have := hjpp.1 hf; omega, fun hj he hw => ?_⟩
             rw [← Nat.add_assoc, hlay'] at he
-            have hs := he.start_lt hjpp.1
-            refine .append (hbp.2 (jps_cons ⟨hs, hnd, hreg'⟩ hj) ?_) ?_
-            · rw [hlay']; exact ⟨Nat.le_of_lt hs, fun _ => hs⟩
-            · rw [hlay']; exact hjpp.2 hj he
+            obtain ⟨hwb, hwj⟩ := hw.split
+            rw [hlay'] at hwj
+            have hs := he.start hwj hjpp.1
+            refine .append (hbp.2 (jps_cons ⟨hs, hnd, hreg'⟩ hj) ?_ hwb) ?_
+            · rw [hlay']; exact ⟨Nat.le_of_lt (hS _ hs), fun _ => hs⟩
+            · rw [hlay']; exact hjpp.2 hj he hwj
   | .jpLoop jpId params initArgs loopBody, regMap, jpMap, fall, pc, insns, hwf, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
@@ -680,15 +759,15 @@ theorem compileCode_ok {n : Nat} :
       | ok bi =>
         rw [hb] at h; dsimp only at h
         injection h with h; subst h
-        have hbp := compileCode_ok (n := n) loopBody _ _ _ _ bi
+        have hbp := compileCode_ok hS loopBody _ _ _ _ bi
           (regMapWf_zip (regMapWf_filter hwf _) hreg') hb
         rw [slotsLen_append]
-        refine ⟨fun hf => by have := hbp.1 (by rw [hf]; rfl); omega, fun hj he => ?_⟩
+        refine ⟨fun hf => by have := hbp.1 (by rw [hf]; rfl); omega, fun hj he hw => ?_⟩
         rw [← Nat.add_assoc] at he
         have he' := he.fallUnder (jpId := jpId)
-        have hs := he'.start_lt hbp.1
-        exact .append (.of_plain (emitArgParallelMoves_plain hwf hnd hreg' hi) (Nat.le_of_lt hs))
-          (hbp.2 (jps_cons ⟨hs, hnd, hreg'⟩ hj) he')
+        have hs := he'.start hw.split.2 hbp.1
+        exact .append (.of_plain (emitArgParallelMoves_plain hwf hnd hreg' hi) (Nat.le_of_lt (hS _ hs)))
+          (hbp.2 (jps_cons ⟨hs, hnd, hreg'⟩ hj) he' hw.split.2)
   | .jmp jpId args, regMap, jpMap, fall, pc, insns, hwf, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
@@ -703,7 +782,7 @@ theorem compileCode_ok {n : Nat} :
       split at h
       · rename_i hf
         injection h with h; subst h
-        refine ⟨fun hn => by subst hn; simp at hf, fun hj he => ?_⟩
+        refine ⟨fun hn => by subst hn; simp at hf, fun hj he hw => ?_⟩
         have hc := hj cjp hmem
         exact .of_plain (emitArgParallelMoves_plain hwf hc.nodup hc.regs hm) he.1
       · cases hoff : checkedInt16Off _ with
@@ -712,11 +791,11 @@ theorem compileCode_ok {n : Nat} :
           rw [hoff] at h; dsimp only at h
           injection h with h; subst h
           simp only [slotsLen_append, slotsLen_cons, slotsLen_nil, Insn.slots]
-          refine ⟨fun _ => by omega, fun hj he => ?_⟩
+          refine ⟨fun _ => by omega, fun hj he hw => ?_⟩
           have hc := hj cjp hmem
           have hle := he.1
           refine .append (.of_plain (emitArgParallelMoves_plain hwf hc.nodup hc.regs hm) (by omega))
-            ⟨ja_ok ?_, trivial⟩
+            ⟨ja_ok hS ?_, trivial⟩
           rw [jumpTargetPc_of_checked hoff]
           exact hc.target
   | .ifCond cond lhs rhs thenBranch elseBranch, regMap, jpMap, fall, pc, insns, hwf, h => by
@@ -741,21 +820,25 @@ theorem compileCode_ok {n : Nat} :
           | ok ti =>
             rw [ht] at h; dsimp only at h
             injection h with h; subst h
-            have hep := compileCode_ok (n := n) elseBranch regMap jpMap _ _ ei hwf he
-            have htp := compileCode_ok (n := n) thenBranch regMap jpMap _ _ ti hwf ht
+            have hep := compileCode_ok hS elseBranch regMap jpMap _ _ ei hwf he
+            have htp := compileCode_ok hS thenBranch regMap jpMap _ _ ti hwf ht
             simp only [slotsLen_append, slotsLen_jccInsn]
-            refine ⟨fun hf => by have := htp.1 hf; omega, fun hj hend => ?_⟩
+            refine ⟨fun hf => by have := htp.1 hf; omega, fun hj hend hw => ?_⟩
             have e : pc + (slotsLen pre + 1 + slotsLen ei + slotsLen ti) =
                 pc + slotsLen pre + 1 + slotsLen ei + slotsLen ti := by omega
             rw [e] at hend
-            have hs := hend.start_lt htp.1
+            obtain ⟨hwe, hwt⟩ := hw.split
+            have hwe := hwe.split.2
+            simp only [slotsLen_append, slotsLen_jccInsn, ← Nat.add_assoc] at hwe hwt
+            have hs := hend.start hwt htp.1
+            have hlt := hS _ hs
             refine .append (.append (.append (.of_plain hpre (by omega))
-              ⟨jccInsn_ok hrL hsrc ?_, trivial⟩) ?_) ?_
+              ⟨jccInsn_ok hS hrL hsrc ?_, trivial⟩) ?_) ?_
             · rw [jumpTargetPc_fwd_of_checked hoff]; exact hs
             · simp only [slotsLen_append, slotsLen_jccInsn, ← Nat.add_assoc]
-              exact hep.2 hj ⟨Nat.le_of_lt hs, fun hf => absurd rfl hf⟩
+              exact hep.2 hj ⟨Nat.le_of_lt hlt, fun hf => absurd rfl hf⟩ hwe
             · simp only [slotsLen_append, slotsLen_jccInsn, ← Nat.add_assoc]
-              exact htp.2 hj hend
+              exact htp.2 hj hend hwt
   | .casesTag scrut arms defaultArm, regMap, jpMap, fall, pc, insns, hwf, h => by
     unfold compileCode at h
     dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
@@ -772,18 +855,18 @@ theorem compileCode_ok {n : Nat} :
         | ok ai =>
           rw [ha] at h; dsimp only at h
           injection h with h; subst h
-          have hdp := compileCode_ok (n := n) defaultArm regMap jpMap _ _ di hwf hd
-          have hap := compileCasesArms_ok (n := n) arms regMap jpMap _ di ai hwf (hdp.1 rfl) ha
+          have hdp := compileCode_ok hS defaultArm regMap jpMap _ _ di hwf hd
+          have hap := compileCasesArms_ok hS arms regMap jpMap _ di ai hwf (hdp.1 rfl) ha
           rw [slotsLen_append]
-          refine ⟨fun _ => by have := hap.1; omega, fun hj he => ?_⟩
+          refine ⟨fun _ => by have := hap.1; omega, fun hj he hw => ?_⟩
           have hle := he.1
           refine .append (.of_plain (emitLoadArg_plain (by decide) hwf hs) (by omega)) ?_
-          exact hap.2.2 hj (by omega) (fun hle' => hdp.2 hj ⟨hle', fun hf => absurd rfl hf⟩)
+          exact hap.2.2 hj (by omega) hw.split.2 (fun hle' => hdp.2 hj ⟨hle', fun hf => absurd rfl hf⟩)
   | .abortWith errCode _, regMap, jpMap, fall, pc, insns, hwf, h => by
     unfold compileCode at h
     dsimp only [pure, Except.pure] at h
     injection h with h; subst h
-    refine ⟨fun _ => by rw [slotsLen_append]; simp [Insn.slots], fun _ he => ?_⟩
+    refine ⟨fun _ => by rw [slotsLen_append]; simp [Insn.slots], fun _ he _ => ?_⟩
     exact .of_plain (plain_append (emitLoadU64_plain errCode (by decide))
       (plain_singleton plain_exit)) he.1
   | .ret retVal _, regMap, jpMap, fall, pc, insns, hwf, h => by
@@ -794,26 +877,27 @@ theorem compileCode_ok {n : Nat} :
     | ok ri =>
       rw [hr] at h; dsimp only at h
       injection h with h; subst h
-      refine ⟨fun _ => by rw [slotsLen_append]; simp [Insn.slots], fun _ he => ?_⟩
+      refine ⟨fun _ => by rw [slotsLen_append]; simp [Insn.slots], fun _ he _ => ?_⟩
       exact .of_plain (plain_append (emitLoadArg_plain (by decide) hwf hr)
         (plain_singleton plain_exit)) he.1
 
-theorem compileCasesArms_ok {n : Nat} :
+theorem compileCasesArms_ok {S : Nat → Prop} {n : Nat} (hS : ∀ q, S q → q < n) :
     ∀ (arms : List (UInt64 × LcnfCode)) (regMap : RegMap) (jpMap : JpMap) (pc : Nat)
       (defInsns insns : List Insn),
       RegMapWf regMap → 0 < slotsLen defInsns →
       compileCasesArms regMap jpMap pc defInsns arms = .ok insns →
       0 < slotsLen insns ∧ casesHeaderSlots arms + slotsLen defInsns ≤ slotsLen insns ∧
-      ((∀ c ∈ jpMap, JpOk n c) → pc + slotsLen insns ≤ n →
+      ((∀ c ∈ jpMap, JpOk S c) → pc + slotsLen insns ≤ n → StartsIn S pc insns →
         (pc + casesHeaderSlots arms + slotsLen defInsns ≤ n →
-          CodeOk n (pc + casesHeaderSlots arms) defInsns) →
-        CodeOk n pc insns)
+          StartsIn S (pc + casesHeaderSlots arms) defInsns →
+          CodeOk S n (pc + casesHeaderSlots arms) defInsns) →
+        CodeOk S n pc insns)
   | [], _, _, pc, defInsns, _, _, hpos, h => by
     unfold compileCasesArms at h
     dsimp only [pure, Except.pure] at h
     injection h with h; subst h
-    refine ⟨hpos, by simp [casesHeaderSlots], fun _ hle hdef => ?_⟩
-    exact hdef hle
+    refine ⟨hpos, by simp [casesHeaderSlots], fun _ hle hw hdef => ?_⟩
+    exact hdef hle hw
   | (tagVal, armCode) :: rest, regMap, jpMap, pc, defInsns, insns, hwf, hpos, h => by
     unfold compileCasesArms at h
     dsimp only [bind, Except.bind, pure, Except.pure] at h
@@ -830,19 +914,23 @@ theorem compileCasesArms_ok {n : Nat} :
         | ok ai =>
           rw [ha] at h; dsimp only at h
           injection h with h; subst h
-          have hrp := compileCasesArms_ok (n := n) rest regMap jpMap _ defInsns ri hwf hpos hr
-          have hap := compileCode_ok (n := n) armCode regMap jpMap _ _ ai hwf ha
+          have hrp := compileCasesArms_ok hS rest regMap jpMap _ defInsns ri hwf hpos hr
+          have hap := compileCode_ok hS armCode regMap jpMap _ _ ai hwf ha
           have hapos := hap.1 rfl
           simp only [slotsLen_append, slotsLen_emitCasesArmBranch, casesHeaderSlots]
-          refine ⟨by omega, by have := hrp.2.1; omega, fun hj hle hdef => ?_⟩
-          refine .append (.append (emitCasesArmBranch_ok hoff (by omega)) ?_) ?_
+          refine ⟨by omega, by have := hrp.2.1; omega, fun hj hle hw hdef => ?_⟩
+          obtain ⟨hwr, hwa⟩ := hw.split
+          have hwr := hwr.split.2
+          simp only [slotsLen_append, slotsLen_emitCasesArmBranch, ← Nat.add_assoc] at hwr hwa
+          have hae : EndOk S n none (pc + casesArmHeaderSlots tagVal + slotsLen ri + slotsLen ai) :=
+            ⟨by omega, fun hf => absurd rfl hf⟩
+          refine .append (.append (emitCasesArmBranch_ok hS hoff (hae.start hwa hap.1)) ?_) ?_
           · rw [slotsLen_emitCasesArmBranch]
-            refine hrp.2.2 hj (by omega) (fun hle' => ?_)
-            have := hdef (by omega)
-            rw [← Nat.add_assoc] at this
-            exact this
+            refine hrp.2.2 hj (by omega) hwr (fun hle' hwd => ?_)
+            rw [← Nat.add_assoc] at hdef
+            exact hdef hle' hwd
           · simp only [slotsLen_append, slotsLen_emitCasesArmBranch, ← Nat.add_assoc]
-            exact hap.2 hj ⟨by omega, fun hf => absurd rfl hf⟩
+            exact hap.2 hj hae hwa
 end
 
 /-! ## 5. The lifted program -/
@@ -866,13 +954,14 @@ private theorem mark_preserves_zero (numSlots : Nat) (a : Array Bool) (p : Nat)
   · exact array_set_bang_true_preserves_true a p h0
   · exact h0
 
-private theorem computeLeaders_go_preserves_zero (insns : Array (Option Insn)) (i : Nat)
-    (init : Array Bool) (h0 : init[0]! = true) :
-    (computeLeaders.go insns i init)[0]! = true := by
-  induction i with
-  | zero => exact h0
-  | succ k ih =>
-    change (
+private theorem mark_cases {numSlots : Nat} {a : Array Bool} {p j : Nat}
+    (h : (if p < numSlots then a.set! p true else a)[j]! = true) : j = p ∨ a[j]! = true := by
+  split at h
+  · exact set_bang_cases h
+  · exact .inr h
+
+private theorem computeLeaders_go_succ (insns : Array (Option Insn)) (k : Nat) (init : Array Bool) :
+    computeLeaders.go insns (k + 1) init =
       let acc := computeLeaders.go insns k init
       if hk : k < insns.size then
         match insns[k] with
@@ -891,7 +980,15 @@ private theorem computeLeaders_go_preserves_zero (insns : Array (Option Insn)) (
           | .callSyscall _ | .callReg _ | .exit =>
             mark acc (k + 1)
           | _ => acc
-      else acc)[0]! = true
+      else acc := rfl
+
+private theorem computeLeaders_go_preserves_zero (insns : Array (Option Insn)) (i : Nat)
+    (init : Array Bool) (h0 : init[0]! = true) :
+    (computeLeaders.go insns i init)[0]! = true := by
+  induction i with
+  | zero => exact h0
+  | succ k ih =>
+    rw [computeLeaders_go_succ]
     dsimp only
     split
     · cases insns[k] with
@@ -903,6 +1000,54 @@ private theorem computeLeaders_go_preserves_zero (insns : Array (Option Insn)) (
           | exact mark_preserves_zero _ _ _ ih
           | exact mark_preserves_zero _ _ _ (mark_preserves_zero _ _ _ ih)
     · exact ih
+
+/-- In a program without internal calls whose branches go to instructions, a leader was one before,
+    is an instruction, or follows an instruction of one slot. -/
+private theorem computeLeaders_go_marked (insns : Array (Option Insn)) (init : Array Bool)
+    (hj : ∀ i insn t, insns[i]! = some insn → branchTarget i insn = some t → (insns[t]!).isSome = true)
+    (hc : ∀ i t : Nat, insns[i]! ≠ some (Insn.callImm t)) (i : Nat) :
+    Marked insns 0 i init (computeLeaders.go insns i init) := by
+  refine ⟨fun i insn t _ _ => hj i insn t, ?_⟩
+  induction i with
+  | zero => exact fun j h => .inl h
+  | succ k ih =>
+    intro j h
+    have old : (computeLeaders.go insns k init)[j]! = true → init[j]! = true ∨ (insns[j]!).isSome = true ∨
+        ∃ i insn, insns[i]! = some insn ∧ insn.slots = 1 ∧ j = i + 1 ∧ i < k + 1 := fun h => by
+      rcases ih j h with h | h | ⟨a, b, h1, h2, h3, h4⟩
+      · exact .inl h
+      · exact .inr (.inl h)
+      · exact .inr (.inr ⟨a, b, h1, h2, h3, by omega⟩)
+    have occupied : (insns[j]!).isSome = true → init[j]! = true ∨ (insns[j]!).isSome = true ∨
+        ∃ i insn, insns[i]! = some insn ∧ insn.slots = 1 ∧ j = i + 1 ∧ i < k + 1 := fun h => .inr (.inl h)
+    have behind : ∀ insn, insns[k]! = some insn → insn.slots = 1 → j = k + 1 → init[j]! = true ∨
+        (insns[j]!).isSome = true ∨
+        ∃ i insn, insns[i]! = some insn ∧ insn.slots = 1 ∧ j = i + 1 ∧ i < k + 1 := fun insn h1 h2 h3 =>
+      .inr (.inr ⟨k, insn, h1, h2, h3, Nat.lt_succ_self k⟩)
+    generalize (init[j]! = true ∨ (insns[j]!).isSome = true ∨
+      ∃ i insn, insns[i]! = some insn ∧ insn.slots = 1 ∧ j = i + 1 ∧ i < k + 1) = P at old occupied behind ⊢
+    rw [computeLeaders_go_succ] at h
+    dsimp only at h
+    split at h
+    · rename_i hk
+      cases hi : insns[k] with
+      | none => rw [hi] at h; exact old h
+      | some insn =>
+        rw [hi] at h
+        have hb : insns[k]! = some insn := by rw [getElem!_pos _ k hk, hi]
+        have next : ∀ {a : Array Bool}, insn.slots = 1 → (a[j]! = true → P) →
+            (if k + 1 < insns.size then a.set! (k + 1) true else a)[j]! = true → P :=
+          fun h1 ha h => (mark_cases h).elim (behind insn hb h1) ha
+        have jump : ∀ {t : Nat}, branchTarget k insn = some t →
+            (if t < insns.size then (computeLeaders.go insns k init).set! t true
+              else computeLeaders.go insns k init)[j]! = true → P :=
+          fun ht h => (mark_cases h).elim (fun e => occupied (e ▸ hj k insn _ hb ht)) old
+        cases insn with
+        | ja | jcc64Imm | jcc64Reg | jcc32Imm | jcc32Reg => exact next rfl (jump rfl) h
+        | callSyscall | callReg | exit => exact next rfl old h
+        | callImm t => exact absurd hb (hc k t)
+        | _ => exact old h
+    · exact old h
 
 private theorem computeLeaders_zero_true (insns : Array (Option Insn)) (hpos : 0 < insns.size) :
     (computeLeaders insns)[0]! = true := by
@@ -924,6 +1069,45 @@ private theorem initParamRegMapAux_wf :
       omega
     · exact initParamRegMapAux_wf (base + 1) rest (by omega) p hp'
 
+/-- **Code whose jumps go to its own instructions starts its blocks at operations.** -/
+theorem buildVerifiedProgram_heads {n : Nat} (code : List Insn)
+    (hok : CodeOk (fun q => ((flattenInsns code)[q]!).isSome = true) n 0 code)
+    (hpos : 0 < (flattenInsns code).size) :
+    Backend.Reach.HeadsWf (liftVerifiedProgram (buildVerifiedProgram code)) := by
+  have hat := hok.at
+  simp only [Nat.zero_add] at hat
+  refine lift_heads_of_walk (buildVerifiedProgram code) _
+    ((Array.replicate (flattenInsns code).size false).set! 0 true) (fun q _ h => ?_) ?_ (fun j h => ?_) fun _ => ?_
+  · have := strides_of_flatten (ir := liftVerifiedProgram (buildVerifiedProgram code)) (code := code) (a := 0)
+      (fun k i h => ?_) q h
+    · rwa [Nat.zero_add] at this
+    · have hk : k < (buildVerifiedProgram code).numSlots := by
+        show k < (flattenInsns code).size
+        by_cases hk : k < (flattenInsns code).size
+        · exact hk
+        · rw [getElem!_neg _ k hk] at h; cases h
+      have hi : (buildVerifiedProgram code).insns[k]! = some i := h
+      rw [Nat.zero_add, liftVerifiedProgram_getSlot _ k hk, hi]
+      exact IrOpView.slotStride_ofInsn i
+  · have := computeLeaders_go_marked (flattenInsns code)
+      ((Array.replicate (flattenInsns code).size false).set! 0 true)
+      (fun i insn t h => (hat i insn h).lands t) (fun i t h => (hat i _ h).noCall.1 t rfl) (flattenInsns code).size
+    have e : (buildVerifiedProgram code).isLeader = computeLeaders.go (flattenInsns code) (flattenInsns code).size
+        ((Array.replicate (flattenInsns code).size false).set! 0 true) := by
+      show computeLeaders (flattenInsns code) = _
+      unfold computeLeaders
+      dsimp only
+      rw [ite_eq_left hpos]
+    rw [e]
+    exact this
+  · rcases set_bang_cases h with h | h
+    · exact .inl h
+    · exact absurd h replicate_false_bang
+  · show ((flattenInsns code)[0]!).isSome = true
+    cases code with
+    | nil => exact absurd hpos (Nat.lt_irrefl 0)
+    | cons i is => rw [flattenInsns_head]; rfl
+
 /-- **Compiled LCNF programs satisfy the backend contract.** The lifted program is `TargetIrWf`,
     and the program has no internal call. -/
 theorem compileLcnfToSbpf_ir_props (f : LcnfFun) (sbpfProg : VerifiedProgram)
@@ -944,13 +1128,17 @@ theorem compileLcnfToSbpf_ir_props (f : LcnfFun) (sbpfProg : VerifiedProgram)
     rename_i hsz
     injection hcomp with hcomp; subst hcomp
     have hsize : (flattenInsns insns).size = slotsLen insns := flattenInsns_size insns
-    have hok := compileCode_ok (n := slotsLen insns) f.body _ [] none 0 insns
+    have hok := compileCode_ok (S := fun q => ((flattenInsns insns)[q]!).isSome = true) (n := slotsLen insns)
+      (fun q h => by
+        by_cases hq : q < (flattenInsns insns).size
+        · omega
+        · rw [getElem!_neg _ q hq] at h; cases h) f.body _ [] none 0 insns
       (initParamRegMapAux_wf 1 _ (by omega)) hc
-    have hcode : CodeOk (slotsLen insns) 0 insns :=
-      hok.2 (fun _ h => by cases h) ⟨by omega, fun h => absurd rfl h⟩
+    have hcode := hok.2 (fun _ h => by cases h) ⟨by omega, fun h => absurd rfl h⟩
+      (.of_flatten fun k h => by rwa [Nat.zero_add])
     have hpos : 0 < (flattenInsns insns).size := by have := hok.1 rfl; omega
     have hat : ∀ pc i, (buildVerifiedProgram insns).insns[pc]! = some i →
-        InsnOk (slotsLen insns) pc i := fun pc i h => by
+        InsnOk (fun q => ((flattenInsns insns)[q]!).isSome = true) (slotsLen insns) pc i := fun pc i h => by
       have := hcode.at pc i h
       rwa [Nat.zero_add] at this
     refine ⟨{
@@ -966,6 +1154,7 @@ theorem compileLcnfToSbpf_ir_props (f : LcnfFun) (sbpfProg : VerifiedProgram)
           have hn := (hat pc i hi).noCall.2
           rw [hi] at h
           cases i <;> first | exact absurd rfl (hn _) | cases h
+      heads := fun _ => buildVerifiedProgram_heads insns hcode hpos
       slots_lt := by show (flattenInsns insns).size < 2 ^ 23; omega
       noGaps := rfl
       callDepth_lt := by show (64 : Nat) < 2 ^ 31; decide
@@ -984,6 +1173,7 @@ theorem compileLcnfToSbpf_ir_props (f : LcnfFun) (sbpfProg : VerifiedProgram)
       exact (hat pc _ h).noCall.2 r rfl
 
 #trjitt_verify_axioms compileCode_ok
+#trjitt_verify_axioms buildVerifiedProgram_heads
 #trjitt_verify_axioms compileLcnfToSbpf_ir_props
 
 end Trjitt.Lcnf

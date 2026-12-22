@@ -143,7 +143,7 @@ private theorem getSlot_eq_decode_baRead (p : PackedIrProg) (pc : Nat) :
   · simp only [h, ↓reduceIte]
   · simp only [h, ↓reduceIte]; rfl
 
-private theorem emptySlotFast_eq (p : PackedIrProg) (pc : Nat) :
+theorem emptySlotFast_eq (p : PackedIrProg) (pc : Nat) :
     emptySlotFast p pc = (p.getSlot pc == .empty) := by
   unfold emptySlotFast
   rw [getSlot_eq_decode_baRead]

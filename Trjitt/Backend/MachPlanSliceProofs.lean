@@ -1,4 +1,5 @@
 import Trjitt.Backend.MachPlan
+import Trjitt.Backend.OpHeads
 
 /-!
 # Blocks and slices of `buildMachPlan`
@@ -16,38 +17,7 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend
 
 /-! ## 1. Operation boundaries -/
 
-/-- Whole operations lead from slot `a` to slot `b`. -/
-inductive Strides (ir : PackedIrProg) : Nat → Nat → Prop
-  | refl (a : Nat) : Strides ir a a
-  | step {a b : Nat} : Strides ir (a + (ir.getSlot a).slotStride) b → Strides ir a b
-
-theorem Strides.le {ir : PackedIrProg} {a b : Nat} (h : Strides ir a b) : a ≤ b := by
-  induction h with
-  | refl => exact Nat.le_refl _
-  | step _ ih => omega
-
-theorem Strides.one {ir : PackedIrProg} {a b : Nat} (h : (ir.getSlot a).slotStride = 1)
-    (r : Strides ir (a + 1) b) : Strides ir a b := .step (h ▸ r)
-
-theorem Strides.trans {ir : PackedIrProg} {a b c : Nat} (h1 : Strides ir a b)
-    (h2 : Strides ir b c) : Strides ir a c := by
-  induction h1 with
-  | refl => exact h2
-  | step _ ih => exact .step (ih h2)
-
-/-- Two boundaries reached from the same slot lie on one path. -/
-theorem Strides.tail {ir : PackedIrProg} {a b c : Nat} (hb : Strides ir a b)
-    (hc : Strides ir a c) (hle : b ≤ c) : Strides ir b c := by
-  induction hb with
-  | refl => exact hc
-  | @step a b hb ih =>
-    have hlt : a < b := by
-      have h1 := hb.le
-      have h2 := (ir.getSlot a).slotStride_pos
-      omega
-    cases hc with
-    | refl => omega
-    | step hc => exact ih hc hle
+export Trjitt.Backend.Reach (Strides)
 
 /-- Slice `si` of a block. A block without slices is one plain slice. -/
 def sliceOf (blk : MachBlock) (si : Nat) : MachSlice :=
@@ -1168,7 +1138,7 @@ theorem ofPlan_first_kind (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat)
   rw [hbs.first] at this
   exact this
 
-#trjitt_verify_axioms Strides.tail
+#trjitt_verify_axioms Reach.Strides.tail
 #trjitt_verify_axioms decodeSlot_meta
 #trjitt_verify_axioms buildGuardedSliceLoop_spec
 #trjitt_verify_axioms buildSlicesOuterLoop_spec

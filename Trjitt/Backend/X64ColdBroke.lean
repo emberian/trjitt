@@ -232,7 +232,7 @@ theorem broke_all (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
       · cases ht : TargetCfgSim.isUnitTerminator (ir.getSlot pc) with
         | false => rfl
         | true =>
-          have h3 := hB.ends X.cov.heads X.cov.wf.operands (hst pc h1 (by omega)) (by omega)
+          have h3 := hB.ends X.heads X.cov.wf.operands (hst pc h1 (by omega)) (by omega)
             (by
               have hok := pure_slots hpure pc h1 (by omega)
               revert ht hok

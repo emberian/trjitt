@@ -1,4 +1,5 @@
 import Trjitt.Ir.FrameBoundsPasses
+import Trjitt.Ir.OpHeadsFusion
 import Trjitt.Ir.TargetIrWf
 
 /-!
@@ -6,7 +7,8 @@ import Trjitt.Ir.TargetIrWf
 
 `TargetIrWf` holds of every lifted verified program of at most 64 MiB, and both pipelines
 preserve it. The operand and frame halves are `OperandWfPasses` and `FrameBoundsPasses`. Here:
-no stage introduces a `callx`, so the condition on `rawText` carries over.
+no stage introduces a `callx`, so the condition on `rawText` carries over. `heads` is `OpHeadsPasses` and
+`OpHeadsFusion`.
 -/
 
 namespace Trjitt.Ir
@@ -326,8 +328,9 @@ theorem optimizePackedFusedFull_keepsCallReg (p : PackedIrProg) :
 theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHeader p' p)
     (hwf : PackedIrWf p') (hop : OperandWf p')
     (hfr : ∀ q, q < p.numSlots → FrameOpOk p.version p.cfg (p'.getSlot q))
-    (hcr : ∀ q, q < p.numSlots → (p'.getSlot q).isCallReg = true → (p.getSlot q).isCallReg = true) :
-    TargetIrWf p' := by
+    (hcr : ∀ q, q < p.numSlots → (p'.getSlot q).isCallReg = true → (p.getSlot q).isCallReg = true)
+    (hent : (p'.getSlot p'.entryPc == .empty) = (p.getSlot p.entryPc == .empty))
+    (hhd : Backend.Reach.HeadsWf p → Backend.Reach.HeadsWf p') : TargetIrWf p' := by
   obtain ⟨hv, hc, hn, hr⟩ := hh
   exact {
     toPackedIrWf := hwf
@@ -340,6 +343,7 @@ theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHe
       cases ho : p.getSlot pc with
       | callReg r' => exact ⟨pc, r', hn ▸ hpc, ho⟩
       | _ => rw [ho] at this; cases this
+    heads := fun he => hhd (h.heads (hent ▸ he))
     slots_lt := hn ▸ h.slots_lt
     noGaps := by rw [hc]; exact h.noGaps
     callDepth_lt := hc ▸ h.callDepth_lt
@@ -352,6 +356,8 @@ theorem optimizePackedQuick_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) :
     (optimizePackedQuick_operandWf p h.operands)
     (fun q hq => optimizePackedQuick_frameOps p q hq (h.frames q hq))
     (by have := optimizePackedQuick_keepsCallReg p; unfold KeepsCallReg at this; exact this)
+    (by rw [optimizePackedQuick.entryPc_eq]; exact (optimizePackedQuick_flow p _ h.entryLt).empty)
+    (optimizePackedQuick_heads p h.toPackedIrWf)
 
 /-- The full pipeline preserves `TargetIrWf`. -/
 theorem optimizePackedFusedFull_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) :
@@ -360,6 +366,8 @@ theorem optimizePackedFusedFull_targetIrWf (p : PackedIrProg) (h : TargetIrWf p)
     (optimizePackedFusedFull_operandWf p h.operands)
     (fun q hq => optimizePackedFusedFull_frameOps p q hq (h.frames q hq))
     (by have := optimizePackedFusedFull_keepsCallReg p; unfold KeepsCallReg at this; exact this)
+    (by rw [optimizePackedFusedFull.entryPc_eq]; exact optimizePackedFusedFull_empty p h.toPackedIrWf h.entryLt)
+    (optimizePackedFusedFull_heads p h.toPackedIrWf h.numSlots_lt)
 
 /-! ## 4. Lifted verified programs -/
 
@@ -380,6 +388,9 @@ theorem verifyProgramWithConfig_targetIrWf (ver : Version) (text : ByteArray) (e
       rw [hv] at hd
       rw [hv, hn]
       exact hraw q insn (hn ▸ hq') hd
+    heads := fun he => verifyProgramWithConfig_heads ver text entryPc cfg prog h fun e => by
+      have he : ((liftVerifiedProgramWithRaw prog text).getSlot prog.entryPc == .empty) = false := he
+      rw [e] at he; cases he
     slots_lt := by show prog.numSlots < _; rw [hn]; exact hsz
     noGaps := by show prog.cfg.enableStackFrameGaps = _; rw [hc]; exact hcfg.noGaps
     callDepth_lt := by show prog.cfg.maxCallDepth < _; rw [hc]; exact hcfg.callDepth_lt
@@ -402,6 +413,7 @@ theorem verifyProgram_targetIrWf (ver : Version) (text : ByteArray) (entryPc : N
       rw [hv] at hd
       rw [hv, hn]
       exact hraw q insn (hn ▸ hq') hd
+    heads := fun _ => verifyProgram_heads ver text entryPc prog h
     slots_lt := by show prog.numSlots < _; rw [hn]; exact hsz
     noGaps := by show prog.cfg.enableStackFrameGaps = _; rw [hc]; exact hcfg.noGaps
     callDepth_lt := by show prog.cfg.maxCallDepth < _; rw [hc]; exact hcfg.callDepth_lt

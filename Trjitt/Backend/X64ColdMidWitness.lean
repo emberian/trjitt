@@ -75,7 +75,7 @@ theorem targetsOk : TargetsOk ir plan := by
 theorem decode3 : decodeAtWithMode ir.version ir.rawText 3 ir.version.staticSyscalls = .ok (.ja 0) := by rfl
 
 theorem plain3 : Plain ir 3 :=
-  ⟨by decide +kernel, .ja 0, decode3, .inr ⟨0, rfl, by decide⟩⟩
+  .inr ⟨by decide +kernel, .ja 0, decode3, .inr (.inl ⟨0, rfl, by decide⟩)⟩
 
 /-- **A run `mid_run` covers**: an indirect call to slot 3 comes out at the block at slot 4. -/
 theorem path3 (sys : SyscallHandler) {vm : VmState} (hpc : vm.pc = 3) (hcu : ¬ vm.cu ≤ 0) :

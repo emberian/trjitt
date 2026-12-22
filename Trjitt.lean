@@ -151,6 +151,10 @@ import Trjitt.Ir.R10Frozen
 import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.Ir.OperandWf
 import Trjitt.Ir.TargetIrWf
+import Trjitt.Backend.OpHeads
+import Trjitt.Ir.OpHeadsPasses
+import Trjitt.Ir.OpHeadsRules
+import Trjitt.Ir.OpHeadsFusion
 import Trjitt.Ir.TargetIrWfPasses
 import Trjitt.Lcnf.LowerOperandWf
 import Trjitt.Ir.OperandWfPasses
@@ -197,6 +201,7 @@ import Trjitt.Backend.X64ColdMidCode
 import Trjitt.Backend.X64ColdMidEntry
 import Trjitt.Backend.X64ColdMidJump
 import Trjitt.Backend.X64ColdMidWords
+import Trjitt.Backend.X64ColdMidBranch
 import Trjitt.Backend.X64ColdMidSim
 import Trjitt.Backend.X64ColdCost
 import Trjitt.Backend.X64ColdPhases

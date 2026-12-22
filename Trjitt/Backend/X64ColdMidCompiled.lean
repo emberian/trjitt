@@ -44,14 +44,15 @@ theorem midEntry_items (b : CodeBuf) (t : UInt32) : emitX64ColdMidEntry b t = em
 
 attribute [local irreducible] LAt
 
-/-- The two placements, for a listed stepper whose configuration is known by an equation. -/
+/-- The placements, for a listed stepper whose configuration is known by an equation. -/
 theorem mid_of_listed {img : ByteArray} {off : UInt32 → Nat} {n k : Nat} {pool tl ts epi : UInt32} {mid : Option X64ColdMidConfig}
     {mc : X64ColdMidConfig} {dict bias : Nat} (hm : mid = some mc) (h : Listed img off n k (coreL n pool tl ts epi mid dict bias))
     (hend : EndsIn img k (coreL n pool tl ts epi mid dict bias)) :
     MidCode img off n bias pool mc (lid n (midEnd (some mc) + 2)) (lid n (midEnd (some mc) + 2 + 1)) ∧
+      MidHalt img off n bias epi ∧
       ∀ kD, kD = off (lid n 5) + (mov32rr rax r10).length + (alu32ri32 .and rax 0x3F).length → MidCases img off n bias mc tl ts kD := by
   subst hm
-  exact ⟨midCode_of h.lat hend, fun kD hkD => midCases_of h.lat hend hkD⟩
+  exact ⟨midCode_of h.lat hend, midHalt_of h.lat hend, fun kD hkD => midCases_of h.lat hend hkD⟩
 
 section
 variable {ir : PackedIrProg} {plan : MachPlan}
@@ -110,7 +111,7 @@ theorem compiled_mid (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg) (
   have hc : HasCore ir plan := by unfold HasCore; rw [show (drvInp plan).info.hasCallReg = true from hcr, Bool.or_true]
   have I := compiled_coldImage (H := H) h hc hS (hcfg ▸ hgap) himg
   obtain ⟨P, Q⟩ := core_placed h hc
-  obtain ⟨c1, c2⟩ := mid_of_listed (midConfig_eq hcr) P Q
+  obtain ⟨c1, c3, c2⟩ := mid_of_listed (midConfig_eq hcr) P Q
   rw [midConfig_eq hcr] at I
   have e : ∀ {k : Nat}, k < 20 → land ir plan (ir.numSlots + k).toUInt32 = finalAt ir plan (ir.numSlots + k) := fun hk' => land_fixed h hk'
   rw [hcfg] at I
@@ -118,6 +119,7 @@ theorem compiled_mid (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg) (
     abi := hwf
     image := by rw [hcfg]; exact I
     code := c1
+    halts := c3
     cases := c2
     slots := rfl
     small := hn

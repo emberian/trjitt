@@ -131,7 +131,8 @@ theorem to_midCases (I : ColdImage arch H cfg img off n core pool tl ts epi mid 
       CS a 0 (q + 16 + 40) true s (kD + codeLen (alu64L n 29 (lid n 7) (lid n 11) (lid n 12)) +
         codeLen (alu32L n 52 (lid n 6) (lid n 11) (lid n 12)) + codeLen (memL n 70 (lid n 28) (lid n 7) (lid n 8) (lid n 14) (lid n 15) tl ts))
         (decoded g (regOf st.vm) f) (coldF HL' (frameG a q 1#64 (wordAt a E q)) (regOf st.vm)) s' ∧
-      LoopRegs a (q + 16 - 8) (decoded g (regOf st.vm) f) st.vm.pc 1#64 0#64 (st.vm.cu.toBitVec - 1#64) rd) := by
+      LoopRegs a (q + 16 - 8) (decoded g (regOf st.vm) f) st.vm.pc 1#64 0#64 (st.vm.cu.toBitVec - 1#64) rd ∧
+      g.r10 = BitVec.ofNat 64 f.opc.toNat) := by
   obtain ⟨⟨E, HL, HL', q, st0, rd, S, hsz, hk, hflat, h⟩, hrdx⟩ := h
   obtain ⟨kD, Rd⟩ := InMid.ready I S
   have P := Rd.place
@@ -156,7 +157,7 @@ theorem to_midCases (I : ColdImage arch H cfg img off n core pool tl ts epi mid 
   refine ExecReach.trans (alu32_pass z h3 (.inr (by omega)) (x := regOf st.vm f.dst.toNat) (y := rhsOf (regOf st.vm) f) rfl rfl hrax C.alu32
     (by omega) i6 i11 i12) fun s4 h4 => ?_
   refine (pass_mem z h4 h1 h2 hrax C.mem (by omega)).mono fun s5 h5 => ?_
-  exact ⟨E, HL, HL', q, st0, rd, g, kD, S, hsz, hk, hflat, h, MC, h5, ⟨L1.rbx, L1.rsp, L1.rsi, L1.r8, L1.r9, L1.r15, L1.rdi⟩⟩
+  exact ⟨E, HL, HL', q, st0, rd, g, kD, S, hsz, hk, hflat, h, MC, h5, ⟨L1.rbx, L1.rsp, L1.rsi, L1.r8, L1.r9, L1.r15, L1.rdi⟩, e3⟩
 
 /-- A branch target in the host's arithmetic. -/
 theorem branch_pc {pc : Nat} {d : Int16} (h : 0 ≤ (pc : Int) + 1 + d.toInt) :
@@ -180,7 +181,7 @@ theorem ja_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict 
   refine ExecReach.trans (to_midCases I hMC hm hcu hW (show 21 < (coldOpcJa &&& coldOpcMask).toNat by decide)
     (show (coldOpcJa &&& coldOpcMask).toNat < 30 by decide) (show (0 : UInt8).toNat < 11 by decide)
     (fun _ => show (0 : UInt8).toNat < 11 by decide) h) fun s1 h1 => ?_
-  obtain ⟨E, HL, HL', q, st0, rd, g, kD, S, hsz, hk, hflat, h, MC, hc, L⟩ := h1
+  obtain ⟨E, HL, HL', q, st0, rd, g, kD, S, hsz, hk, hflat, h, MC, hc, L, -⟩ := h1
   have P := S.place
   have z := P.runIn h.env
   have lat := MC.lat

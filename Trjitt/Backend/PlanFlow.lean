@@ -14,82 +14,9 @@ namespace Trjitt.Backend.PlanFlow
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.TargetCfgSim
 
-/-- Slots the planner starts a block at. -/
-abbrev hotLeader (ir : PackedIrProg) (pc : Nat) : Prop := (Reach.directView ir).isLeader pc = true
+export Trjitt.Backend.Reach (hotLeader HeadsWf)
 
-/-- **Blocks start at operations.** `bits`: the leader set has a bit for every slot. -/
-structure HeadsWf (ir : PackedIrProg) : Prop where
-  bits  : (ir.numSlots + 7) / 8 ≤ ir.leaders.bytes.size
-  heads : ∀ pc, pc < ir.numSlots → hotLeader ir pc → Strides ir 0 pc
-
-/-! ## 1. What the planner's scan marks -/
-
-theorem foldl_set_mono (l : List Nat) (bs : BitSet) {i : Nat} (h : bs.test i = true) :
-    (l.foldl BitSet.set bs).test i = true := by
-  induction l generalizing bs with
-  | nil => exact h
-  | cons a l ih => exact ih _ (BitSet.test_set_mono _ a _ h)
-
-theorem foldl_set_size (l : List Nat) (bs : BitSet) : (l.foldl BitSet.set bs).bytes.size = bs.bytes.size := by
-  induction l generalizing bs with
-  | nil => rfl
-  | cons a l ih => rw [List.foldl_cons, ih, BitSet.size_set]
-
-theorem foldl_set_mem (l : List Nat) (bs : BitSet) {i : Nat} (hi : i ∈ l) (hs : i / 8 < bs.bytes.size) :
-    (l.foldl BitSet.set bs).test i = true := by
-  induction l generalizing bs with
-  | nil => cases hi
-  | cons a l ih =>
-    rcases List.mem_cons.mp hi with rfl | h
-    · exact foldl_set_mono l _ (BitSet.test_set_self bs _ hs)
-    · exact ih _ h (by rw [BitSet.size_set]; exact hs)
-
-theorem markDirect_mono (p : PackedIrProg) : ∀ (n pc : Nat) (bs : BitSet) {i : Nat}, bs.test i = true →
-    (Reach.markDirect p n pc bs).test i = true
-  | 0, _, _, _, h => h
-  | n + 1, pc, bs, i, h => by
-    rw [Reach.markDirect]
-    split
-    · exact h
-    · apply markDirect_mono p n
-      split
-      · exact foldl_set_mono _ _ (BitSet.test_set_mono _ _ _ h)
-      · exact h
-
-/-- The scan from `pc` marks the slot behind every transfer it meets, and where that goes. -/
-theorem markDirect_marks (p : PackedIrProg) : ∀ (n pc : Nat) (bs : BitSet) {q i : Nat}, Strides p pc q →
-    q < p.numSlots → q - pc < n → (p.getSlot q).isBlockTerminator = true →
-    (i = q + (p.getSlot q).slotStride ∨ i ∈ Reach.starts p q (p.getSlot q)) → i / 8 < bs.bytes.size →
-    (Reach.markDirect p n pc bs).test i = true
-  | 0, _, _, _, _, _, _, h, _, _, _ => by omega
-  | n + 1, pc, bs, q, i, hs, hq, hn, ht, hi, hsz => by
-    have hle := hs.le
-    rw [Reach.markDirect]
-    rw [if_neg (by omega)]
-    dsimp only
-    cases hs with
-    | refl =>
-      rw [if_pos ht]
-      apply markDirect_mono
-      rcases hi with rfl | hi
-      · exact foldl_set_mono _ _ (BitSet.test_set_self _ _ hsz)
-      · exact foldl_set_mem _ _ hi (by rw [BitSet.size_set]; exact hsz)
-    | step hs =>
-      have hl := hs.le
-      have hp := (p.getSlot pc).slotStride_pos
-      refine markDirect_marks p n _ _ hs hq (by omega) ht hi ?_
-      split
-      · rw [foldl_set_size, BitSet.size_set]; exact hsz
-      · exact hsz
-
-theorem HeadsWf.marks {ir : PackedIrProg} (F : HeadsWf ir) {q i : Nat} (hq : Strides ir 0 q) (hlt : q < ir.numSlots)
-    (ht : (ir.getSlot q).isBlockTerminator = true)
-    (hi : i = q + (ir.getSlot q).slotStride ∨ i ∈ Reach.starts ir q (ir.getSlot q)) (hn : i < ir.numSlots) :
-    hotLeader ir i := by
-  have hb := F.bits
-  exact markDirect_marks ir ir.numSlots 0 _ hq hlt (by omega) ht hi (by rw [BitSet.size_set]; omega)
-
-/-! ## 2. The bounds of a block -/
+/-! ## 1. The bounds of a block -/
 
 /-- `[s, e)` runs from one leader to the next, or to the end of the program. -/
 structure Bounds (ir : PackedIrProg) (s e : Nat) : Prop where
@@ -216,7 +143,7 @@ theorem planned_bounds (ir : PackedIrProg) (cfg : CfgSummary) (hsize : ir.numSlo
     rw [l1]
     exact ⟨b1, Nat.le_refl _, b2, .inl rfl, fun q h2 h3 => by simp [l2 q h2 h3]⟩
 
-/-! ## 3. Blocks and control flow -/
+/-! ## 2. Blocks and control flow -/
 
 /-- An operation ends inside the program. -/
 theorem stride_fits {ver : Version} {n pc : Nat} {op : IrOpView} (h : op.operandOk ver n pc = true) (hpc : pc < n) :
@@ -305,10 +232,10 @@ theorem reached_block {ir : PackedIrProg} {plan : MachPlan} (hC : CanonicalPlanW
   obtain ⟨i, hi, h2⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hb)
   exact ⟨i, hi, by rw [getElem!_pos _ i hi, h2]; exact h1⟩
 
-/-! ## 4. `HeadsWf` does not follow from `TargetIrWf` -/
+/-! ## 3. What `HeadsWf` rules out -/
 
 /-- `if r0 = 0 goto 2; lddw r0, 5; exit`. The branch goes to the second slot of the `lddw`. No verified program has
-    such a branch, but `TargetIrWf` allows it. -/
+    such a branch, but admissible operands allow it. -/
 def intoWide : PackedIrProg :=
   let ops : List IrOpView := [.jcc64Imm .eq 0 1 0, .lddw 0 5, .empty, .exit]
   { version := .v0, cfg := .forVersion .v0, entryPc := 0, numSlots := 4
@@ -321,23 +248,14 @@ theorem intoWide_facts : (intoWide.slots.size = 64 ∧ intoWide.rawText.size = 3
     (intoWide.getSlot 0 = .jcc64Imm .eq 0 1 0 ∧ intoWide.getSlot 1 = .lddw 0 5 ∧ intoWide.getSlot 2 = .empty ∧
       intoWide.getSlot 3 = .exit) := by decide +kernel
 
-theorem intoWide_targetIrWf : TargetIrWf intoWide := by
-  obtain ⟨⟨h1, h2, h3⟩, h4, s0, s1, s2, s3⟩ := intoWide_facts
-  have hs : ∀ pc, pc < intoWide.numSlots → pc = 0 ∨ pc = 1 ∨ pc = 2 ∨ pc = 3 := fun pc h => by
-    have : pc < 4 := h
-    omega
-  refine { slotsSize := h1, rawSize := h2, entryLt := by decide, entryLead := h3, operands := (operandWfBool_iff _).mp h4,
-           frames := fun pc h => ?_, rawOps := fun ⟨pc, r, h, he⟩ => ?_, slots_lt := by decide, noGaps := rfl,
-           callDepth_lt := by decide, frameSize_lt := by decide }
-  · rcases hs pc h with rfl | rfl | rfl | rfl <;> simp only [s0, s1, s2, s3, FrameOpOk]
-  · rcases hs pc h with rfl | rfl | rfl | rfl <;> simp only [s0, s1, s2, s3] at he <;> cases he
-
 /-- The planner cuts the `lddw` in two: the block that holds it ends at slot 2, and the guest goes on at slot 3. -/
 theorem intoWide_cut : (buildMachPlan intoWide (FastFrontend.buildBlockBoundsCfg intoWide)).blocks.map
     (fun b => (b.startPc, b.endPc)) = #[(0, 1), (1, 2), (2, 4)] := by decide +kernel
 
-theorem headsWf_not_free : TargetIrWf intoWide ∧ ¬ HeadsWf intoWide := by
-  refine ⟨intoWide_targetIrWf, fun F => ?_⟩
+/-- `HeadsWf` is a condition of its own: `OperandWf` checks that a branch stays in the program, not that it goes to
+    an operation. -/
+theorem headsWf_not_free : OperandWf intoWide ∧ ¬ HeadsWf intoWide := by
+  refine ⟨(operandWfBool_iff _).mp intoWide_facts.2.1, fun F => ?_⟩
   have h := F.heads 2 (by decide) (by decide +kernel)
   obtain ⟨-, -, s0, s1, -, -⟩ := intoWide_facts
   cases h with

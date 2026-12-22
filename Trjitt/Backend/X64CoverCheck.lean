@@ -3,8 +3,8 @@ import Trjitt.Backend.X64ColdBroke
 /-!
 # Which programs the simulation covers, as a computation
 
-`coverB` decides, from the program and its plan, everything `compiledSim` asks of the blocks: their
-alignment, their slots, and how their underfunded entries run. `covered_of_check` is its soundness.
+`coverB` decides, from the program and its plan, everything `compiledSim` asks of the blocks: their slots, and
+how their underfunded entries run. `covered_of_check` is its soundness.
 -/
 
 namespace Trjitt.Backend.X64CoverCheck
@@ -129,40 +129,6 @@ theorem slotB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {ver : Version} 
     exact .op (.run (.frameStoreImm w off imm h.1 h.2) trivial)
   | _ => cases h
 
-/-! ## Heads -/
-
-/-- One pass over the slots: a leader stands only where the walk from slot 0 does. -/
-def headsGo (ir : PackedIrProg) : Nat → Nat → Nat → Bool
-  | 0, _, _ => true
-  | n + 1, pc, next =>
-    if pc = next then headsGo ir n (pc + 1) (pc + (ir.getSlot pc).slotStride)
-    else !(Reach.directView ir).isLeader pc && headsGo ir n (pc + 1) next
-
-theorem headsGo_sound (ir : PackedIrProg) : ∀ (n pc next : Nat), headsGo ir n pc next = true → pc ≤ next → Strides ir 0 next →
-    ∀ q, pc ≤ q → q < pc + n → hotLeader ir q → Strides ir 0 q
-  | 0, _, _, _, _, _ => fun q h1 h2 => by omega
-  | n + 1, pc, next, h, hle, hs => fun q h1 h2 hl => by
-    unfold headsGo at h
-    split at h
-    · rename_i e
-      subst e
-      by_cases hq : q = pc
-      · rw [hq]; exact hs
-      · have hp := (ir.getSlot pc).slotStride_pos
-        exact headsGo_sound ir n (pc + 1) _ h (by omega) (hs.trans (.step (.refl _))) q (by omega) (by omega) hl
-    · rename_i e
-      simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
-      by_cases hq : q = pc
-      · rw [hq] at hl; exact absurd hl (by rw [hotLeader, h.1]; decide)
-      · exact headsGo_sound ir n (pc + 1) next h.2 (by omega) hs q (by omega) (by omega) hl
-
-def headsB (ir : PackedIrProg) : Bool :=
-  decide ((ir.numSlots + 7) / 8 ≤ ir.leaders.bytes.size) && headsGo ir ir.numSlots 0 0
-
-theorem headsB_sound {ir : PackedIrProg} (h : headsB ir = true) : HeadsWf ir := by
-  simp only [headsB, Bool.and_eq_true, decide_eq_true_eq] at h
-  exact ⟨h.1, fun pc hpc hl => headsGo_sound ir _ 0 0 h.2 (Nat.le_refl _) (.refl _) pc (Nat.zero_le _) (by omega) hl⟩
-
 /-! ## Blocks -/
 
 /-- Every slot the walk from `pc` meets in front of `e` passes `P`. -/
@@ -210,14 +176,14 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) : Bool 
 
 /-- **The check.** -/
 def coverB (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Bool :=
-  headsB ir && (List.range plan.blocks.size).all (blockB ir plan fast)
+  !(ir.getSlot ir.entryPc == .empty) && (List.range plan.blocks.size).all (blockB ir plan fast)
 
 /-- **A program that passes the check is covered**, underfunded entries included. -/
 theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf : TargetIrWf ir)
     (canon : CanonicalPlanWf packedSemantics ir plan) (fits : DriverFits ir plan)
     (fixed : fast = true ∨ plan.hasSyscalls = true → Trjitt.Ir.FrameSafe ir) (h : coverB ir plan fast = true) :
     Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i := by
-  simp only [coverB, Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
+  simp only [coverB, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, List.mem_range] at h
   have key : ∀ i, i < plan.blocks.size → BlockOk ir plan fast i ∧ ColdOk ir plan i := by
     intro i hi
     have hb := h.2 i hi
@@ -232,10 +198,9 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
     · exact .inl (.inl h5)
     · exact .inl (.inr h5)
     · exact .inr ⟨fun pc a b => rangeAll_sound _ _ h5 pc a (by omega), h6⟩
-  exact ⟨⟨wf, canon, headsB_sound h.1, fits, fixed, fun i hi => (key i hi).1⟩, fun i hi => (key i hi).2⟩
+  exact ⟨⟨wf, canon, h.1, fits, fixed, fun i hi => (key i hi).1⟩, fun i hi => (key i hi).2⟩
 
 #trjitt_verify_axioms slotB_sound
-#trjitt_verify_axioms headsB_sound
 #trjitt_verify_axioms covered_of_check
 
 end Trjitt.Backend.X64CoverCheck

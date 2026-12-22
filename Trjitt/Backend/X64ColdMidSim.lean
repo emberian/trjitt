@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64ColdMidWords
+import Trjitt.Backend.X64ColdMidBranch
 
 /-!
 # An indirect call into the middle of a block
@@ -31,23 +31,36 @@ open Trjitt.Backend.X64OpSimAlu32 Trjitt.Backend.X64OpSimAlu32.RegInsn
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 8192
 
+/-- No instruction can be read at the slot. -/
+def Blank (p : PackedIrProg) (pc : Nat) : Prop :=
+  (p.getSlot pc == .empty) = true ∨ ∀ i, ¬ decodeAtWithMode p.version p.rawText pc p.version.staticSyscalls = .ok i
+
 /-- What the pc table and the pool say about every slot: the word of the slot's own instruction in the middle of a block, and the
     offset `K` of the code of a block at its first slot. -/
 structure MidTable (prog : PackedIrProg) (img : ByteArray) (pool table : Nat) (base : Addr) (K : Nat → Nat) : Prop where
   word : ∀ pc, pc < prog.numSlots → prog.isLeader pc = false → ∃ e, PcEntry img table pc e ∧ e.msb = false ∧
-    ∀ i, (prog.getSlot pc == .empty) = false → decodeAtWithMode prog.version prog.rawText pc prog.version.staticSyscalls = .ok i →
+    (∀ i, (prog.getSlot pc == .empty) = false → decodeAtWithMode prog.version prog.rawText pc prog.version.staticSyscalls = .ok i →
       TokAt img (pool + 8 * (e &&& 0x3FFFFFFF#32).toNat)
-        (encodeColdMidInsn prog.version prog.numSlots (fun q => q < prog.numSlots && prog.getSlot q == .empty) i)
+        (encodeColdMidInsn prog.version prog.numSlots (fun q => q < prog.numSlots && prog.getSlot q == .empty) i)) ∧
+    (Blank prog pc → TokAt img (pool + 8 * (e &&& 0x3FFFFFFF#32).toNat) (packColdWord coldOpcEmpty 0 0 0 0, none))
   hot  : ∀ pc, pc < prog.numSlots → prog.isLeader pc = true → ∃ e, PcEntry img table pc e ∧ e.msb = true ∧ K pc < img.size ∧
     e.signExtend 64 + base.add table = base.add (K pc)
 
 /-- In the middle of a block. -/
 def Interior (p : PackedIrProg) (st : PackedIrState) : Prop := st.vm.pc < p.numSlots ∧ p.isLeader st.vm.pc = false
 
-/-- The slot holds an instruction this file covers: a straight-line one, or an unconditional branch to a slot. -/
+/-- An instruction this file covers: a straight-line one, a branch to a slot, or a direct call to a slot without an
+    instruction. -/
+def Easy (p : PackedIrProg) (pc : Nat) (i : Insn) : Prop :=
+  (RegsIn i ∧ (encodeColdInsn p.version i).isSome = true) ∨
+  (∃ d : Int16, i = .ja d ∧ 0 ≤ (pc : Int) + 1 + d.toInt) ∨
+  ((IrOpView.ofInsn i).operandOk p.version p.numSlots pc = true ∧
+    ∀ vm, ∃ w32 c d x y, jccParts vm i = some (w32, c, d, x, y) ∧ 0 ≤ (pc : Int) + 1 + d.toInt) ∨
+  ∃ t, i = .callImm t ∧ t < 2 ^ 32 ∧ (decide (t ≥ p.numSlots) || p.getSlot t == .empty) = true
+
+/-- The guest's step at the slot is one this file covers. -/
 def Plain (p : PackedIrProg) (pc : Nat) : Prop :=
-  (p.getSlot pc == .empty) = false ∧ ∃ i, decodeAtWithMode p.version p.rawText pc p.version.staticSyscalls = .ok i ∧
-    ((RegsIn i ∧ (encodeColdInsn p.version i).isSome = true) ∨ ∃ d : Int16, i = .ja d ∧ 0 ≤ (pc : Int) + 1 + d.toInt)
+  Blank p pc ∨ (p.getSlot pc == .empty) = false ∧ ∃ i, decodeAtWithMode p.version p.rawText pc p.version.staticSyscalls = .ok i ∧ Easy p pc i
 
 /-- The guest's run through the middle of a block: it ends at a slot that starts a block or lies behind the last one, or halts. -/
 inductive MidPath (p : PackedIrProg) (sys : SyscallHandler) : PackedIrState → PackedStepOutcome → Prop
@@ -70,6 +83,7 @@ structure MidImage (arch : X64Arch) {a : X64Abi} {sys : SyscallHandler} (prog : 
   abi   : AbiWf a
   image : ColdImage arch H prog.cfg img off n core pool tl ts epi (some mc) dict bias
   code  : MidCode img off n bias pool mc j hh
+  halts : MidHalt img off n bias epi
   cases : ∀ kD, kD = off (lid n 5) + (mov32rr rax r10).length + (alu32ri32 .and rax 0x3F).length → MidCases img off n bias mc tl ts kD
   slots : mc.numSlots = prog.numSlots
   small : prog.numSlots < 2 ^ 31
@@ -84,6 +98,7 @@ def AtSlot (arch : X64Arch) (a : X64Abi) (prog : PackedIrProg) (img : ByteArray)
       decodeAtWithMode prog.version prog.rawText st.vm.pc prog.version.staticSyscalls = .ok i →
       TokAt img (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat)
         (encodeColdMidInsn prog.version prog.numSlots (fun q => q < prog.numSlots && prog.getSlot q == .empty) i)) ∧
+    (Blank prog st.vm.pc → TokAt img (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat) (packColdWord coldOpcEmpty 0 0 0 0, none)) ∧
     AtWord arch.profile prog.version prog.cfg a img vmE bias ret thunk (off (lid n 26)) (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat) st s
 
 /-- Out of the middle of a block: at the code of a block, at the overrun stub, or out of compute behind the last slot and back in the
@@ -105,8 +120,8 @@ theorem mid_jump (X : MidImage arch prog H img off n core pool tl ts epi mc dict
   by_cases hlt : st.vm.pc < prog.numSlots
   · cases hl : prog.isLeader st.vm.pc with
     | false =>
-      obtain ⟨e, h1, h2, h3⟩ := X.table.word _ hlt hl
-      exact (jump_word X.image X.code (by omega) (by omega) X.tabIn h1 h2 h).mono fun s' h' => .inl ⟨⟨hlt, hl⟩, e, h1, h3, h'⟩
+      obtain ⟨e, h1, h2, h3, h3'⟩ := X.table.word _ hlt hl
+      exact (jump_word X.image X.code (by omega) (by omega) X.tabIn h1 h2 h).mono fun s' h' => .inl ⟨⟨hlt, hl⟩, e, h1, h3, h3', h'⟩
     | true =>
       obtain ⟨e, h1, h2, h3, h4⟩ := X.table.hot _ hlt hl
       exact (jump_hot X.image X.code X.abi (by omega) (by omega) X.tabIn h1 h2 h3 h4 h).mono fun s' h' => .inr (.inl ⟨hlt, hl, h'⟩)
@@ -122,8 +137,28 @@ theorem mid_step (X : MidImage arch prog H img off n core pool tl ts epi mc dict
           Left arch a prog img off mc vmE bias ret thunk K st' s')
       | .halt code vm => HaltRel a code vm s'
       | _ => False) := by
-  obtain ⟨⟨hlt, hl⟩, e, he, htok, hw⟩ := h
-  obtain ⟨hne, i, hi, hcase⟩ := hp
+  obtain ⟨⟨hlt, hl⟩, e, he, htok, hblank, hw⟩ := h
+  have trap : TokAt img (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat) (packColdWord coldOpcEmpty 0 0 0 0, none) → ¬ st.vm.cu ≤ 0 →
+      X64Arch.OReach arch H s (HaltRel a .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN }) := fun hT hcu => by
+    have hW := hT.word
+    rw [unpack_packColdWord _ _ _ _ _ zero16 zero16] at hW
+    exact lift_exec (empty_mid X.image X.halts X.cases rfl hcu hW hw)
+  rcases hp with hb | ⟨hne, i, hi, hcase⟩
+  · by_cases hcu : st.vm.cu ≤ 0
+    · rw [stepPackedIr_cu_le_zero prog sys st hcu]
+      exact lift_exec (word_ooc X.image (hblank hb).word.opc rfl hcu hw)
+    have hstep : stepPackedIr prog sys st = .halt .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN } := by
+      unfold stepPackedIr
+      simp only [hcu, Nat.not_le.mpr hlt, hc, hl, Bool.not_false, Bool.and_self, ↓reduceIte]
+      split
+      · rfl
+      · rename_i hne
+        split
+        · rename_i i hi
+          exact absurd hi (hb.resolve_left hne i)
+        · rfl
+    rw [hstep]
+    exact trap (hblank hb) hcu
   have hT := htok i hne hi
   by_cases hcu : st.vm.cu ≤ 0
   · rw [stepPackedIr_cu_le_zero prog sys st hcu]
@@ -133,7 +168,7 @@ theorem mid_step (X : MidImage arch prog H img off n core pool tl ts epi mc dict
     simp only [hcu, Nat.not_le.mpr hlt, hc, hl, hne, hi, Bool.not_false, Bool.and_self, Bool.false_eq_true, ↓reduceIte]
   have hsm := X.small
   rw [hstep]
-  rcases hcase with ⟨hr, hsome⟩ | ⟨d, rfl, hd⟩
+  rcases hcase with ⟨hr, hsome⟩ | ⟨d, rfl, hd⟩ | ⟨hr, hjcc⟩ | ⟨t, rfl, ht, hbad⟩
   · obtain ⟨tok, htk⟩ := Option.isSome_iff_exists.mp hsome
     have et : encodeColdMidInsn prog.version prog.numSlots (fun q => q < prog.numSlots && prog.getSlot q == .empty) i = tok := by
       unfold encodeColdMidInsn; rw [htk]
@@ -159,6 +194,36 @@ theorem mid_step (X : MidImage arch prog H img off n core pool tl ts epi mc dict
     unfold jumpTargetPc
     have := d.toInt_lt
     omega
+  · obtain ⟨w32, c, d, x, y, hp, hd⟩ := hjcc st.vm
+    obtain ⟨hw32, h1⟩ := jcc_parts sys hp hr (isE := fun q => q < prog.numSlots && prog.getSlot q == .empty)
+    rw [h1]
+    refine lift_exec (ExecReach.trans (jcc_mid (st' := PackedIrState.clearWins { st.vm with
+      cu := st.vm.cu - 1, pc := if evalJcc w32 c x y then jumpTargetPc st.vm.pc d else st.vm.pc + 1 }
+      (!prog.isLeader (if evalJcc w32 c x y then jumpTargetPc st.vm.pc d else st.vm.pc + 1))) X.image X.code X.cases ?_ rfl hcu hT.word hw32 (fun _ => hd) rfl rfl rfl rfl rfl hw) fun s1 h6 =>
+      (mid_jump X ?_ h6).mono fun s2 h7 => ⟨rfl, h7⟩)
+    · have := X.code.in17
+      have := X.code.l17
+      omega
+    · show (if evalJcc w32 c x y then jumpTargetPc st.vm.pc d else st.vm.pc + 1) < _
+      unfold jumpTargetPc
+      have := d.toInt_lt
+      split <;> omega
+  · have et : encodeColdMidInsn prog.version prog.numSlots (fun q => q < prog.numSlots && prog.getSlot q == .empty) (.callImm t) =
+        (packColdWord coldOpcEmpty 0 0 0 0, none) := by
+      have hb2 : (decide (t ≥ prog.numSlots) || (decide (t < prog.numSlots) && prog.getSlot t == .empty)) = true := by
+        rcases Nat.lt_or_ge t prog.numSlots with h | h
+        · simpa [h, Nat.not_le.mpr h] using hbad
+        · simp [h]
+      show (if (decide (t ≥ prog.numSlots) || (decide (t < prog.numSlots) && prog.getSlot t == .empty)) = true then _ else _) = _
+      rw [ite_eq_left hb2]
+    rw [et] at hT
+    have e32 : t.toUInt32.toNat = t := by simp [Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt ht]
+    have h1 : stepOpView prog sys (IrOpView.ofInsn (.callImm t)) st true =
+        .halt .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN } := by
+      show (if (decide (t.toUInt32.toNat ≥ prog.numSlots) || prog.getSlot t.toUInt32.toNat == .empty) = true then _ else _) = _
+      rw [e32, ite_eq_left hbad]
+    rw [h1]
+    exact trap hT hcu
 
 /-- The host behind a run in the middle of a block, for the guest's outcome. -/
 def MidEnd (arch : X64Arch) (a : X64Abi) (prog : PackedIrProg) (img : ByteArray) (off : UInt32 → Nat) (mc : X64ColdMidConfig) (vmE : VmState)
@@ -202,6 +267,7 @@ theorem mid_enter (X : MidImage arch prog H img off n core pool tl ts epi mc dic
       decodeAtWithMode prog.version prog.rawText st.vm.pc prog.version.staticSyscalls = .ok i →
       TokAt img (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat)
         (encodeColdMidInsn prog.version prog.numSlots (fun q => q < prog.numSlots && prog.getSlot q == .empty) i))
+    (hblank : Blank prog st.vm.pc → TokAt img (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat) (packColdWord coldOpcEmpty 0 0 0 0, none))
     (hL : Live arch.profile a img prog.version prog.cfg vmE bias ret thunk (off coldMid) st 0 s)
     (h16 : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 16) = ((e &&& 0x3FFFFFFF#32).setWidth 64) <<< 3)
     (h24 : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 24) = BitVec.ofNat 64 st.vm.pc) :
@@ -219,7 +285,7 @@ theorem mid_enter (X : MidImage arch prog H img off n core pool tl ts epi mc dic
     exact this
   · rw [show a.stackBase.add (q + 40) = (a.stackBase.add (q + 16)).add 24 by rw [addr_add_add]]
     exact h24
-  · exact ⟨hi, e, he, htok, ⟨s, HL, HL, q, st, _, S, hsz, .refl st, rfl, hs1.1⟩, hs1.2⟩
+  · exact ⟨hi, e, he, htok, hblank, ⟨s, HL, HL, q, st, _, S, hsz, .refl st, rfl, hs1.1⟩, hs1.2⟩
 
 end
 

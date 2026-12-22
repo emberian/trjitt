@@ -44,12 +44,13 @@ theorem step_callReg {st : PackedIrState} {reg : Sbpf.Reg} {tgt : Nat} (hcu : ¬
   rfl
 
 /-- **An indirect call into the middle of a block, up to the next block.** `hcode` is the call site; `hr` is the guest's run through
-    the program's text from slot `tgt`, over straight-line instructions and `ja`. The host follows it: to the code of the block the run
-    comes out at, to the overrun stub, or back to the C caller where the guest halts. -/
+    the program's text from slot `tgt`, over straight-line instructions, branches and slots without an
+    instruction. The host follows it: to the code of the block the run comes out at, to the overrun stub, or back to the C caller where
+    the guest halts. -/
 theorem callReg_mid (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan) (hs : StartsWf ir (drvInp plan))
     (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false) (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hn : ir.numSlots < 2 ^ 30)
-    (hmax : ir.cfg.maxCallDepth < 2 ^ 31) (hfs : 2 * ir.cfg.stackFrameSize < 2 ^ 31) {kS refund tgt : Nat} {st : PackedIrState} {s : State}
+    (hmax : ir.cfg.maxCallDepth < 2 ^ 31) (hfs : ir.cfg.stackFrameSize < 2 ^ 31) {kS refund tgt : Nat} {st : PackedIrState} {s : State}
     {reg : Sbpf.Reg} {depth inv : UInt32} (hrefund : refund < 2 ^ 31) (hreg : reg.toNat < 11)
     (hL : LiveC arch a ir plan vmE ret thunk kS st (refund + 1) s) (hdepth : ¬ st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth)
     (hlo : ¬ st.vm.getReg reg < ir.cfg.textVaddr) (htgt : tgt = (st.vm.getReg reg - ir.cfg.textVaddr).toNat / 8) (hhi : tgt < ir.numSlots)
@@ -73,16 +74,16 @@ theorem callReg_mid (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T :
   have e17 : land ir plan (ir.numSlots + 17).toUInt32 = finalAt ir plan (ir.numSlots + 17) := land_fixed h (by decide)
   have e19 : land ir plan (ir.numSlots + 19).toUInt32 = finalAt ir plan (ir.numSlots + 19) := land_fixed h (by decide)
   obtain ⟨L19, C19⟩ := compiled_coldMid h hcr
-  obtain ⟨e, h1, h2, h3⟩ := MT.word tgt hhi hl
+  obtain ⟨e, h1, h2, h3, h3'⟩ := MT.word tgt hhi hl
   have hi : Interior ir (calledMid ir st tgt) := ⟨hhi, hl⟩
-  refine X64Arch.OReach.trans (lift_exec (callReg_live (K := 0) hwf hroom himg rfl rfl hmax hfs hrefund (by omega) hreg hL hdepth hlo htgt hhi hcode
+  refine X64Arch.OReach.trans (lift_exec (callReg_live (K := 0) hwf hroom himg rfl rfl hmax (by rw [hgap]; exact hfs) hrefund (by omega) hreg hL hdepth hlo htgt hhi hcode
     (by rw [e7]; exact h1) (fun hm => by rw [h2] at hm; cases hm) hdt hit (by rw [e7]; exact (compiled_pcTable h hcr (by omega)).inside)
     (by rw [e19]; exact L19.inside) hret hth)) fun s1 g1 => ?_
   rcases g1 with ⟨g0, -⟩ | ⟨-, g1, g2, g3⟩
   · rw [h2] at g0; cases g0
   · refine X64Arch.OReach.trans (lift_exec (mid_enter X himg (coldMid := (ir.numSlots + 19).toUInt32) (by rw [e19]; exact C19) hi (e := e)
       (by show PcEntry _ (land ir plan (ir.numSlots + 7).toUInt32) _ _; rw [e7]; exact h1)
-      (fun i g4 g5 => by rw [e17]; exact h3 i g4 g5) (live_congr (st := { vm := calledVm ir st tgt }) rfl g1) g2 g3)) fun s2 g4 => ?_
+      (fun i g4 g5 => by rw [e17]; exact h3 i g4 g5) (fun g4 => by rw [e17]; exact h3' g4) (live_congr (st := { vm := calledVm ir st tgt }) rfl g1) g2 g3)) fun s2 g4 => ?_
     exact mid_run X hr (by show true = !ir.isLeader tgt; rw [hl]; rfl) (.inl g4)
 
 end

@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.FrameOps
 import Trjitt.Ir.OperandWf
+import Trjitt.Backend.OpHeads
 
 /-!
 # What a native backend may assume (`Trjitt.Ir.TargetIrWf`)
@@ -28,6 +29,9 @@ structure TargetIrWf (ir : PackedIrProg) : Prop extends PackedIrWf ir where
     ∀ q insn, q < ir.numSlots →
       decodeAtWithMode ir.version ir.rawText q ir.version.staticSyscalls = .ok insn →
       (IrOpView.ofInsn insn).operandOk ir.version ir.numSlots q = true
+  /-- Blocks start at operations: no leader, branch or call leads into the middle of one. A program entered at an
+      empty slot, the second one of an `lddw`, is excepted: it traps before anything else runs. -/
+  heads        : (ir.getSlot ir.entryPc == .empty) = false → Backend.Reach.HeadsWf ir
   /-- At most 64 MiB of text. Block costs then fit a signed 32-bit immediate. -/
   slots_lt     : ir.numSlots < 2 ^ 23
   /-- Native code addresses the guest stack by plain offset. With frame gaps the semantics packs

@@ -1,4 +1,5 @@
 import Trjitt.Ir.PassBase
+import Trjitt.Backend.Reach
 import Trjitt.Ir.MacroLiveness
 
 /-! Separate canonical callx entry points from direct native block starts.
@@ -123,13 +124,28 @@ def agrees (p : PackedIrProg) (pc : Nat) : Bool :=
     | .ok i => decide (p.getSlot pc = IrOpView.ofInsn i)
     | .error _ => false
 
-/-- A constant can point into the continuation word of an LDDW. Such
-    indirect targets are invalid. Making them leaders would split the
-    wide instruction and debit its continuation on normal fallthrough. -/
-@[inline] private def markCandidate (p : PackedIrProg) (bs : BitSet) (tgt : Nat) : BitSet :=
-  let off := 16 * tgt
-  if tgt < p.numSlots && off + 16 ≤ p.slots.size && p.slots.get! off != 0
-  then bs.set tgt else bs
+/-- A constant, or a direct call a v3 verifier lets through, can point into
+    the continuation word of an LDDW. Such targets are invalid. Making them
+    leaders would split the wide instruction and debit its continuation on
+    normal fallthrough. -/
+@[inline] def markCandidate (p : PackedIrProg) (bs : BitSet) (tgt : Nat) : BitSet :=
+  if tgt < p.numSlots && !Backend.Reach.emptySlotFast p tgt then bs.set tgt else bs
+
+theorem markCandidate_cases {p : PackedIrProg} {bs : BitSet} {t i : Nat} (h : (markCandidate p bs t).test i = true) :
+    bs.test i = true ∨ (i = t ∧ t < p.numSlots ∧ (p.getSlot t == .empty) = false) := by
+  unfold markCandidate at h
+  split at h
+  · rename_i hc
+    obtain ⟨h1, h2⟩ := Bool.and_eq_true_iff.mp hc
+    by_cases e : i = t
+    · exact .inr ⟨e, of_decide_eq_true h1, by rw [← Backend.Reach.emptySlotFast_eq]; simpa using h2⟩
+    · rw [BitSet.test_set_ne bs t i (Ne.symm e)] at h; exact .inl h
+  · exact .inl h
+
+theorem markCandidate_size (p : PackedIrProg) (bs : BitSet) (t : Nat) : (markCandidate p bs t).bytes.size = bs.bytes.size := by
+  unfold markCandidate; split
+  · exact BitSet.size_set _ _
+  · rfl
 
 /-- Check the packed source before changing any landing policy. Keep native
     rejoin points at calls, continuations, loop headers and long jumps.
@@ -139,7 +155,7 @@ def scan (p : PackedIrProg) : Nat → Nat → BitSet → Option BitSet
   | n+1, pc, bs =>
     if agrees p pc then
       let next := match p.getSlot pc with
-        | .callImm dst => ((bs.set pc).set dst.toNat).set (pc+1)
+        | .callImm dst => (markCandidate p (bs.set pc) dst.toNat).set (pc+1)
         | .callReg _ | .callSyscall _ => (bs.set pc).set (pc+1)
         | .exit => bs.set (pc+1)
         | .lddw _ imm =>
@@ -735,7 +751,7 @@ private def scanFast (p : PackedIrProg) : Nat → Nat → BitSet → Option BitS
             match tag with
             | 15 =>
               let dst := IrOpView.word0 slotHi
-              ((bs.set pc).set dst.toNat).set (pc + 1)
+              (markCandidate p (bs.set pc) dst.toNat).set (pc + 1)
             | 16 | 17 =>
               (bs.set pc).set (pc + 1)
             | 18 =>

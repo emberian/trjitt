@@ -61,19 +61,24 @@ theorem push_eq (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (stub : UInt32
       measureCallPushWords ver cfg = depthWords cfg + 5 + bumpLen (callStackBumpBytes ver cfg) :=
   ⟨rfl, rfl⟩
 
+/-- A frame within a larger footprint. -/
+theorem within {m m' : UInt32} {s t : ArmState} (hf : Arm64Frame defaultZoneMap m 0 s t) (h : ((m &&& m') == m) = true) :
+    Arm64Frame defaultZoneMap m' 0 s t := hf.weaken h (by decide)
+
 theorem uge (x y : BitVec 64) : evalJcc64 .ge (.ofBitVec x) (.ofBitVec y) = decide (y.toNat ≤ x.toNat) := rfl
 
 theorem depth_host {cfg : AgaveConfig} {d : Nat} (hd : d < 2 ^ 64) (hm : cfg.maxCallDepth < 2 ^ 64)
     (hx : r (.GPR xCallDepth) s = BitVec.ofNat 64 d) (h : Here base img b i s)
     (ext : CodeBufExtends (depthGuard b cfg tgt) cb) (L : Link cb offs tgt i (depthWords cfg) j 18) :
     (maxDepth cfg ≤ d → Leaves base img s j) ∧
-    (d < maxDepth cfg → Passes base img s (depthGuard b cfg tgt) (i + depthWords cfg)) := by
+    (d < maxDepth cfg → ∃ m t, ((m &&& (regBit xTmp2.toNat ||| flagsBit)) == m) = true ∧
+      HostRun base img m s (depthGuard b cfg tgt) (i + depthWords cfg) t) := by
   have hD : maxDepth cfg < 2 ^ 64 := by unfold maxDepth; split <;> omega
   have xd : (r (.GPR xCallDepth) s).toNat = d := by
     rw [hx, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hd
   unfold depthGuard depthWords at *
   have e1 := (ext_bcond _ Cond.cs tgt true (Nat.lt_of_le_of_lt ext.bytesPrefix.1 L.small)).trans ext
-  have fl : ∃ m t, Keeps m (fun _ => True) ∧ HostRun base img m s (if maxDepth cfg < 4096 then
+  have fl : ∃ m t, Keeps m (fun _ => True) ∧ ((m &&& (regBit xTmp2.toNat ||| flagsBit)) == m) = true ∧ HostRun base img m s (if maxDepth cfg < 4096 then
       b.emitArm64Word (Arm64Emit.encodeCmpImm64 xCallDepth (BitVec.ofNat 12 (maxDepth cfg)))
       else (emitMovImm64ToBuf b xTmp2 (UInt64.ofNat (maxDepth cfg))).emitArm64Word (encodeCmpReg64 xCallDepth xTmp2))
       (i + (if maxDepth cfg < 4096 then 1 else measureMovImm64Words (UInt64.ofNat (maxDepth cfg)) + 1)) t ∧
@@ -81,22 +86,32 @@ theorem depth_host {cfg : AgaveConfig} {d : Nat} (hd : d < 2 ^ 64) (hm : cfg.max
     by_cases hs : maxDepth cfg < 4096
     · simp only [hs, ↓reduceIte] at e1 ⊢
       obtain ⟨t, hr, hc⟩ := run_flag (flag_cmpImm64 (rn := xCallDepth) (BitVec.ofNat 12 (maxDepth cfg)) (cond := .ge) (by decide)) h e1
-      refine ⟨_, t, keeps_flags _, hr, hc.trans ?_⟩
+      refine ⟨_, t, keeps_flags _, by decide, hr, hc.trans ?_⟩
       rw [uge, xd]
       congr 2
       simp only [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_ofNat]; omega
     · simp only [hs, ↓reduceIte] at e1 ⊢
       obtain ⟨t, hr, hv⟩ := run_mov (rd := xTmp2) (by decide) (UInt64.ofNat (maxDepth cfg)) h ((CodeBufExtends.emitArm64Word _ _).trans e1)
       obtain ⟨u, hr', hc⟩ := run_flag (flag_cmp64 (rn := xCallDepth) (rm := xTmp2) (by decide) (by decide) (cond := .ge) (by decide)) hr.here e1
-      refine ⟨_, u, (keeps_tmp2 _).or (keeps_flags _), hr.trans hr', hc.trans ?_⟩
+      refine ⟨_, u, (keeps_tmp2 _).or (keeps_flags _), by decide, hr.trans hr', hc.trans ?_⟩
       rw [uge, hv, hr.frame.gpr _ (by decide), xd]
       congr 2
       exact (UInt64.toNat_ofNat').trans (Nat.mod_eq_of_lt hD)
-  obtain ⟨m, t, hk, hr, hc⟩ := fl
-  obtain ⟨g1, g2⟩ := run_bstub (cc := Cond.cs) (by unfold RealCond; decide) hr.here ext (L.sub (by omega) (by omega))
-  rw [hc] at g1 g2
-  exact ⟨fun hle => leaves_after hr hk (g1 (decide_eq_true hle)),
-    fun hlt => passes_after hr hk (g2 (decide_eq_false (by omega)))⟩
+  obtain ⟨m, t, hk, hm2, hr, hc⟩ := fl
+  have site := L.sub (i' := i + (if maxDepth cfg < 4096 then 1 else measureMovImm64Words (UInt64.ofNat (maxDepth cfg)) + 1)) (len' := 1)
+    (by omega) (by omega)
+  obtain ⟨g1, _⟩ := run_bstub (cc := Cond.cs) (by unfold RealCond; decide) hr.here ext site
+  rw [hc] at g1
+  refine ⟨fun hle => leaves_after hr hk (g1 (decide_eq_true hle)), fun hlt => ?_⟩
+  have hj := run_bcond (cond := Cond.cs) true (by decide) (by decide) hr.here ext site
+  rw [hc, decide_eq_false (by omega), ite_eq_right (by decide)] at hj
+  have hle := ext.bytesPrefix.1
+  rw [emitBcondToTarget_size] at hle
+  obtain ⟨u, hu⟩ := fall hj (hr.here.wf.emitFixupWord (encodeBcond Cond.cs 0#19) tgt fixupBcond19 (Nat.lt_of_le_of_lt (by omega) L.small)) (by
+    have := hr.here.pos
+    simp only [emitFixupWord_size, measureBcondWords, ↓reduceIte] at this ⊢; omega)
+  have hf := within (hr.trans hu).frame (mask_or hm2 (by decide))
+  exact ⟨_, u, by decide, (hr.trans hu).run, hf, hu.here⟩
 
 theorem word_addShift {rd : BitVec 5} (hrd : rd ≠ 31#5) (imm : BitVec 12) :
     WordSpec (encodeAddImm64 rd rd imm 1#1) rd (fun s => r (.GPR rd) s + (BitVec.zeroExtend 64 imm <<< 12)) := by
@@ -168,10 +183,6 @@ theorem bump_host {bump : Nat} (hb : bump < 2 ^ 64) (h : Here base img b i s) (e
       c.trans (congrArg (· + _) (h0.frame.gpr _ (by decide))), fun rn n1 n2 n3 =>
         (d rn n1 n2).trans (h0.frame.gpr rn (spares_regBit (Ne.symm n3)))⟩
 
-end Host
-
-/-! ## The call -/
-
 theorem Pushed.congr {s s1 u u1 : ArmState} (h : Pushed s1 u1) (hm : s1.mem = s.mem) (hu : u.mem = u1.mem)
     (hr : ∀ rn ∈ ([sbpfGpr 6, sbpfGpr 7, sbpfGpr 8, sbpfGpr 9, sbpfGpr 10, xFrameTop, 30#5, 31#5] : List (BitVec 5)),
       r (.GPR rn) s1 = r (.GPR rn) s) : Pushed s u := by
@@ -184,6 +195,78 @@ theorem Pushed.congr {s s1 u u1 : ArmState} (h : Pushed s1 u1) (hm : s1.mem = s.
     (rd _ _).trans (a8.trans (hr _ (by simp))), (rd _ _).trans (a9.trans (hr _ (by simp))),
     (rd _ _).trans (a10.trans (hr _ (by simp))), (rd _ _).trans (at'.trans (hr _ (by simp))),
     (rd _ _).trans (al.trans (hr _ (by simp)))⟩
+
+/-- What the pushed frame leaves behind: the caller's frame on the native stack and the callee's depth,
+    `r10` and frame pointer. -/
+structure Entered (bump : Nat) (s t : ArmState) : Prop where
+  err    : r .ERR t = .None
+  pushed : Pushed s t
+  sp     : r (.GPR 31#5) t = r (.GPR 31#5) s - 64#64
+  depth  : r (.GPR xCallDepth) t = r (.GPR xCallDepth) s + 1#64
+  r10    : r (.GPR (sbpfGpr 10)) t = r (.GPR (sbpfGpr 10)) s + BitVec.ofNat 64 bump
+  top    : r (.GPR xFrameTop) t = r (.GPR xFrameTop) s + BitVec.ofNat 64 bump
+  other  : ∀ rn, rn ≠ 31#5 → rn ≠ xCallDepth → rn ≠ sbpfGpr 10 → rn ≠ xFrameTop → rn ≠ xTmp2 → r (.GPR rn) t = r (.GPR rn) s
+
+theorem push_exts {ver : Version} {cfg : AgaveConfig} (e : CodeBufExtends (emitCallPushToBuf b ver cfg tgt) cb) :
+    CodeBufExtends (bumpWords (frameWords (depthGuard b cfg tgt)) (callStackBumpBytes ver cfg)) cb ∧
+      CodeBufExtends (frameWords (depthGuard b cfg tgt)) cb ∧ CodeBufExtends (depthGuard b cfg tgt) cb := by
+  have eb := (push_eq b ver cfg tgt).1 ▸ e
+  have ef : CodeBufExtends (frameWords (depthGuard b cfg tgt)) cb := by
+    refine CodeBufExtends.trans ?_ eb
+    unfold bumpWords
+    split
+    · exact .refl _
+    split
+    · exact (CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)
+    split
+    · exact (CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)
+    · exact (ext_mov _ _ _).trans ((CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _))
+  refine ⟨eb, ef, CodeBufExtends.trans ?_ ef⟩
+  unfold frameWords
+  exact ((((CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)).trans
+    (CodeBufExtends.emitArm64Word _ _)).trans (CodeBufExtends.emitArm64Word _ _)).trans (CodeBufExtends.emitArm64Word _ _)
+
+/-- **The call sequence up to the branch**, below the depth limit. -/
+theorem push_host {ver : Version} {cfg : AgaveConfig} {d : Nat} (hd : d < 2 ^ 64) (hm : cfg.maxCallDepth < 2 ^ 64)
+    (hbump : callStackBumpBytes ver cfg < 2 ^ 64) (hx : r (.GPR xCallDepth) s = BitVec.ofNat 64 d) (hlt : d < maxDepth cfg)
+    (hsp : CheckSPAlignment s) (room : 64 ≤ (r (.GPR 31#5) s).toNat) (h : Here base img b i s)
+    (ext : CodeBufExtends (emitCallPushToBuf b ver cfg tgt) cb) (L : Link cb offs tgt i (measureCallPushWords ver cfg) j 18) :
+    ∃ k t, StepN arm64HostMachine k s t ∧
+      Here base img (emitCallPushToBuf b ver cfg tgt) (i + measureCallPushWords ver cfg) t ∧ Entered (callStackBumpBytes ver cfg) s t := by
+  obtain ⟨pe, pw⟩ := push_eq b ver cfg tgt
+  obtain ⟨eb, ef, eg⟩ := push_exts ext
+  obtain ⟨m1, t1, hk1, h1⟩ := (depth_host hd hm hx h eg (L.sub (Nat.le_refl _) (by omega))).2 hlt
+  have f1 := within h1.frame hk1
+  have r1 : ∀ rn, rn ≠ xTmp2 → rn ≠ 31#5 → r (.GPR rn) t1 = r (.GPR rn) s := by
+    intro rn n1 n2
+    have key : ∀ f : Fin 32, BitVec.ofFin f ≠ xTmp2 → BitVec.ofFin f ≠ 31#5 →
+        (((regBit xTmp2.toNat ||| flagsBit) &&& regBit f.val) == 0) = true := by decide
+    exact f1.gpr rn (key rn.toFin n1 n2)
+  have sp1 : r (.GPR 31#5) t1 = r (.GPR 31#5) s := h1.frame.sp
+  obtain ⟨k2, t2, st2, h2, P2, sp2, dp2, o2⟩ := frame_host h1.here ef (CheckSPAlignment_of_r_sp_eq sp1 hsp) (by rw [sp1]; exact room)
+  obtain ⟨m3, t3, h3, x3, y3, o3⟩ := bump_host hbump h2 eb
+  obtain ⟨k1, rn1⟩ := h1.run
+  obtain ⟨k3, rn3⟩ := h3.run
+  have m3' : t3.mem = t2.mem := h3.frame.mem_eq_of_pure
+  refine ⟨_, t3, (rn1.trans st2).trans rn3, ?_, h3.here.err, P2.congr h1.frame.mem_eq_of_pure m3' ?_, ?_, ?_, ?_, ?_, fun rn a1 a2 a3 a4 a5 => ?_⟩
+  · rw [pe, pw]
+    exact (show i + depthWords cfg + 5 + bumpLen (callStackBumpBytes ver cfg) =
+      i + (depthWords cfg + 5 + bumpLen (callStackBumpBytes ver cfg)) by omega) ▸ h3.here
+  · intro rn hrn
+    have key : ∀ rn ∈ ([sbpfGpr 6, sbpfGpr 7, sbpfGpr 8, sbpfGpr 9, sbpfGpr 10, xFrameTop, 30#5, 31#5] : List (BitVec 5)),
+        rn = 31#5 ∨ (rn ≠ xTmp2 ∧ rn ≠ 31#5) := by decide
+    rcases key rn hrn with rfl | ⟨n1, n2⟩
+    · exact sp1
+    · exact r1 rn n1 n2
+  · rw [h3.frame.sp, sp2, sp1]
+  · rw [o3 _ (by decide) (by decide) (by decide), dp2, r1 _ (by decide) (by decide)]
+  · rw [x3, o2 _ (by decide) (by decide), r1 _ (by decide) (by decide)]
+  · rw [y3, o2 _ (by decide) (by decide), r1 _ (by decide) (by decide)]
+  · rw [o3 rn a3 a4 a5, o2 rn a1 a2, r1 rn a5 a1]
+
+end Host
+
+/-! ## The call -/
 
 theorem bump_bv (ver : Version) (cfg : AgaveConfig) :
     (callFrameBump ver cfg).toBitVec = BitVec.ofNat 64 (callStackBumpBytes ver cfg) := by
@@ -204,11 +287,11 @@ def callerFrame (st : PackedIrState) (retPc : Nat) : CallFrame :=
   { savedR6 := st.vm.getReg 6, savedR7 := st.vm.getReg 7, savedR8 := st.vm.getReg 8,
     savedR9 := st.vm.getReg 9, savedR10 := st.vm.getReg 10, returnPc := retPc }
 
-/-- The guest state at the callee's first slot. -/
-def called (ir : PackedIrProg) (st : PackedIrState) (tgt : Nat) : PackedIrState :=
+/-- The guest state at the callee's first slot. A `callx` into the middle of a block starts `cold`. -/
+def called (ir : PackedIrProg) (st : PackedIrState) (tgt : Nat) (cold : Bool := false) : PackedIrState :=
   PackedIrState.clearWins
     { ({ st.vm with cu := st.vm.cu - 1 } : VmState).setReg 10 (st.vm.getReg 10 + callFrameBump ir.version ir.cfg) with
-      frames := st.vm.frames.push (callerFrame st (st.vm.pc + 1)), pc := tgt } false
+      frames := st.vm.frames.push (callerFrame st (st.vm.pc + 1)), pc := tgt } cold
 
 theorem maxDepth_le {cfg : AgaveConfig} {d : Nat} : maxDepth cfg ≤ d ↔ d + 1 ≥ cfg.maxCallDepth := by
   unfold maxDepth
@@ -222,6 +305,39 @@ variable {base : BitVec 64} {b cb : CodeBuf} {offs : Array UInt32} {i n : Nat} {
   {arena : NativeArena} {env : HostEnv} {fixed : Bool} {fb : BitVec 64} {ret : Nat → BitVec 64}
 
 local notation "img" => applyArm64Fixups cb offs
+
+/-- **The callee's first state**, from the caller's invariant, the pushed frame and a branch that left the
+    return address in `x30`. -/
+theorem called_inv {u t : ArmState} {tgt : Nat} {cold : Bool} (I : MemInv ver arena env fixed true fb ret st s)
+    (hver : ver = ir.version) (hrel : Boundary s st (n + 1)) (hsize : st.vm.regs.size = 11)
+    (room : env.stack.base.toNat + 176 + 64 * (st.vm.frames.size + 1) ≤ fb.toNat)
+    (E : Entered (callStackBumpBytes ir.version ir.cfg) s u) (herr : r .ERR t = .None) (hmem : t.mem = u.mem)
+    (hreg : ∀ rn, rn ≠ 30#5 → r (.GPR rn) t = r (.GPR rn) u) (hlink : r (.GPR 30#5) t = ret (st.vm.pc + 1)) :
+    Boundary t (called ir st tgt cold) n ∧ MemInv ver arena env fixed true fb ret (called ir st tgt cold) t := by
+  subst hver
+  have r10' : r (.GPR (sbpfGpr 10)) t = (st.vm.getReg 10 + callFrameBump ir.version ir.cfg).toBitVec := by
+    have h0 : r (.GPR (sbpfGpr 10)) s = (st.vm.getReg 10).toBitVec := hrel.2.2 10
+    rw [hreg _ (by decide), E.r10, h0, UInt64.toBitVec_add, bump_bv]
+  have get10 : (called ir st tgt cold).vm.getReg 10 = st.vm.getReg 10 + callFrameBump ir.version ir.cfg :=
+    vmState_getReg_setReg_self _ 10 _ (by show 10 < st.vm.regs.size; omega)
+  refine ⟨⟨herr, ?_, fun j => ?_⟩, ?_⟩
+  · rw [hreg _ (by decide), E.other _ (by decide) (by decide) (by decide) (by decide) (by decide), hrel.2.1]
+    exact cu_refund_step st.vm.cu n
+  · by_cases h10 : j = 10
+    · subst h10
+      exact r10'.trans (congrArg _ get10.symm)
+    · have ne : ∀ k : Fin 11, k ≠ 10 → sbpfGpr k.val ≠ 30#5 ∧ sbpfGpr k.val ≠ sbpfGpr 10 ∧ sbpfGpr k.val ≠ xFrameTop ∧
+          sbpfGpr k.val ≠ xTmp2 ∧ sbpfGpr k.val ≠ 31#5 ∧ sbpfGpr k.val ≠ xCallDepth ∧ (10 : UInt8) ≠ k.val.toUInt8 := by decide
+      obtain ⟨a1, a2, a3, a4, a5, a6, a7⟩ := ne j h10
+      rw [hreg _ a1, E.other _ a5 a6 a2 a3 a4, hrel.2.2 j]
+      exact congrArg _ (vmState_getReg_setReg_ne _ 10 _ _ (Ne.symm a7)).symm
+  · refine memInv_push I (cf := callerFrame st (st.vm.pc + 1)) (E.pushed.congr rfl hmem (fun _ _ => rfl)) hrel.2.2
+      ⟨rfl, rfl, rfl, rfl, rfl⟩ rfl rfl room ?_ ?_ ?_ ?_ ?_ hlink
+    · exact (hreg _ (by decide)).trans (E.other _ (by decide) (by decide) (by decide) (by decide) (by decide))
+    · exact (hreg _ (by decide)).trans (E.other _ (by decide) (by decide) (by decide) (by decide) (by decide))
+    · exact (hreg _ (by decide)).trans E.sp
+    · exact (hreg _ (by decide)).trans E.depth
+    · rw [hreg _ (by decide), E.top, I.inv.top, get10, hostFrameTop_add, bump_bv]
 
 theorem guest_call {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (hvalid : (decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) = false)
@@ -264,101 +380,54 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
   have small := Lt.small
   have e1 := (CodeBufExtends.emitFixupWord _ (encodeBl 0#26) (emv.pcToBlockId tgt.toNat) fixupBl26
     (Nat.lt_of_le_of_lt (by have := e2.bytesPrefix.1; rw [emitBlToTarget_size] at this; omega) small)).trans e2
-  obtain ⟨pe, pw⟩ := push_eq b ir.version ir.cfg (emv.callDepthStubOf st.vm.pc)
-  have eb : CodeBufExtends (bumpWords (frameWords (depthGuard b ir.cfg (emv.callDepthStubOf st.vm.pc)))
-      (callStackBumpBytes ir.version ir.cfg)) cb := pe ▸ e1
-  have ef : CodeBufExtends (frameWords (depthGuard b ir.cfg (emv.callDepthStubOf st.vm.pc))) cb := by
-    refine CodeBufExtends.trans ?_ eb
-    unfold bumpWords
-    split
-    · exact .refl _
-    split
-    · exact (CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)
-    split
-    · exact (CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)
-    · exact (ext_mov _ _ _).trans ((CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _))
-  have eg : CodeBufExtends (depthGuard b ir.cfg (emv.callDepthStubOf st.vm.pc)) cb := by
-    refine CodeBufExtends.trans ?_ ef
-    unfold frameWords
-    exact ((((CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)).trans
-      (CodeBufExtends.emitArm64Word _ _)).trans (CodeBufExtends.emitArm64Word _ _)).trans (CodeBufExtends.emitArm64Word _ _)
-  obtain ⟨g1, g2⟩ := depth_host (d := st.vm.frames.size) (by omega) hmax hdep here eg
-    (Ld.sub (Nat.le_refl _) (by omega))
+  have pw := (push_eq b ir.version ir.cfg (emv.callDepthStubOf st.vm.pc)).2
   by_cases hdeep : st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth
   · rw [ite_eq_left hdeep] at hg
-    obtain ⟨m, hk, k, t, hr, hf', ha⟩ := g1 (maxDepth_le.mpr hdeep)
+    obtain ⟨m, hk, k, t, hr, hf', ha⟩ := (depth_host (d := st.vm.frames.size) (by omega) hmax hdep here (push_exts e1).2.2
+      (Ld.sub (Nat.le_refl _) (by omega))).1 (maxDepth_le.mpr hdeep)
     refine .inr ⟨hg, k, t, hr, boundary_of_frame hrel hf' rfl hk.1 (fun j => ?_), ha, quietFrame hf' hk.2.2 rfl⟩
     rw [hf'.gpr (sbpfGpr j.val) (hk.2.1 j.val j.isLt trivial), hrel.2.2 j]; rfl
   rw [ite_eq_right hdeep] at hg
   refine .inl ⟨hg, ?_⟩
-  obtain ⟨m1, t1, hk1, h1⟩ := g2 (by have := (not_congr (maxDepth_le (cfg := ir.cfg) (d := st.vm.frames.size))).mpr hdeep; omega)
-  have hsn := I.sp_toNat
-  have sp1 : r (.GPR 31#5) t1 = r (.GPR 31#5) s := h1.frame.sp
-  have r1 : ∀ rn, Spares scratchMask rn → r (.GPR rn) t1 = r (.GPR rn) s := fun rn hn => h1.frame.gpr rn (hk1.2.2.spares hn)
-  have g1' : ∀ j : Fin 11, r (.GPR (sbpfGpr j.val)) t1 = r (.GPR (sbpfGpr j.val)) s :=
-    fun j => h1.frame.gpr _ (hk1.2.1 j.val j.isLt trivial)
-  obtain ⟨k2, t2, st2, h2, P2, sp2, dp2, o2⟩ := frame_host h1.here ef (CheckSPAlignment_of_r_sp_eq sp1 I.spAligned)
-    (by rw [sp1, hsn]; omega)
-  obtain ⟨m3, t3, h3, x3, y3, o3⟩ := bump_host hbump h2 eb
-  have h3' : Here base img (emitCallPushToBuf b ir.version ir.cfg (emv.callDepthStubOf st.vm.pc))
-      (i + measureCallPushWords ir.version ir.cfg) t3 := by
-    rw [pe, pw]
-    exact (show i + depthWords ir.cfg + 5 + bumpLen (callStackBumpBytes ir.version ir.cfg) =
-      i + (depthWords ir.cfg + 5 + bumpLen (callStackBumpBytes ir.version ir.cfg)) by omega) ▸ h3.here
-  have site := Lt.site h3' (by rw [sz1]; have := e2.bytesPrefix.1; rw [emitBlToTarget_size, sz1] at this; omega)
+  obtain ⟨k1, u, r1, hu, E⟩ := push_host (d := st.vm.frames.size) (by omega) hmax hbump hdep
+    (by have := (not_congr (maxDepth_le (cfg := ir.cfg) (d := st.vm.frames.size))).mpr hdeep; omega) I.spAligned
+    (by have := I.stackRoom; omega) here e1 Ld
+  have site := Lt.site hu (by rw [sz1]; have := e2.bytesPrefix.1; rw [emitBlToTarget_size, sz1] at this; omega)
     (Nat.le_refl _) (by omega)
-  obtain ⟨f4, p4, l4⟩ := (Arm64CoreSpecs.stepSpec_bl_patched defaultZoneMap base _ _ jt site.lo site.hi).sound t3 h3'.err
-    ⟨h3'.at'.2, fetch_fixup site e2 h3'.at'.1⟩
-  generalize ht4 : runSteps stepi_arm64_ext 1 t3 = t4 at f4 p4 l4
-  have st4 : StepN arm64HostMachine 1 t3 t4 := ht4 ▸ stepN_arm64HostMachine_of_runSteps 1 t3
-  obtain ⟨k1, rn1⟩ := h1.run
-  obtain ⟨k3, rn3⟩ := h3.run
-  have o4 : ∀ rn, rn ≠ 30#5 → r (.GPR rn) t4 = r (.GPR rn) t3 := fun rn hn =>
-    f4.gpr rn (regBit_disj_of_ne (a := 30#5) (b := rn) (Ne.symm hn))
-  have low : ∀ rn, rn ≠ 30#5 → rn ≠ sbpfGpr 10 → rn ≠ xFrameTop → rn ≠ xTmp2 → rn ≠ 31#5 → rn ≠ xCallDepth →
-      r (.GPR rn) t4 = r (.GPR rn) t1 := fun rn a1 a2 a3 a4 a5 a6 =>
-    (o4 rn a1).trans ((o3 rn a2 a3 a4).trans (o2 rn a5 a6))
-  have r10' : r (.GPR (sbpfGpr 10)) t4 = (st.vm.getReg 10 + callFrameBump ir.version ir.cfg).toBitVec := by
-    have h0 : r (.GPR (sbpfGpr 10)) t2 = (st.vm.getReg 10).toBitVec :=
-      (o2 _ (by decide) (by decide)).trans ((g1' 10).trans (hrel.2.2 10))
-    rw [o4 _ (by decide), x3, h0, UInt64.toBitVec_add, bump_bv]
-  have get10 : (called ir st tgt.toNat).vm.getReg 10 = st.vm.getReg 10 + callFrameBump ir.version ir.cfg :=
-    vmState_getReg_setReg_self _ 10 _ (by show 10 < st.vm.regs.size; omega)
-  have m4 : t4.mem = t2.mem := f4.mem_eq_of_pure.trans h3.frame.mem_eq_of_pure
-  refine ⟨_, t4, ((rn1.trans st2).trans rn3).trans st4, ⟨f4.err, ?_, fun j => ?_⟩,
-    ⟨loadedArm64_of_program_eq h3'.at'.1 f4.prog, p4⟩, ?_⟩
-  · rw [low xCu (by decide) (by decide) (by decide) (by decide) (by decide) (by decide),
-      h1.frame.gpr _ hk1.1, hrel.2.1]
-    exact cu_refund_step st.vm.cu n
-  · by_cases h10 : j = 10
-    · subst h10
-      exact r10'.trans (congrArg _ get10.symm)
-    · have ne : ∀ k : Fin 11, k ≠ 10 → sbpfGpr k.val ≠ 30#5 ∧ sbpfGpr k.val ≠ sbpfGpr 10 ∧ sbpfGpr k.val ≠ xFrameTop ∧
-          sbpfGpr k.val ≠ xTmp2 ∧ sbpfGpr k.val ≠ 31#5 ∧ sbpfGpr k.val ≠ xCallDepth ∧ (10 : UInt8) ≠ k.val.toUInt8 := by decide
-      obtain ⟨a1, a2, a3, a4, a5, a6, a7⟩ := ne j h10
-      rw [low _ a1 a2 a3 a4 a5 a6, g1' j, hrel.2.2 j]
-      exact congrArg _ (vmState_getReg_setReg_ne _ 10 _ _ (Ne.symm a7)).symm
-  · refine memInv_push I (cf := callerFrame st (st.vm.pc + 1)) (P2.congr h1.frame.mem_eq_of_pure m4 ?_) hrel.2.2
-      ⟨rfl, rfl, rfl, rfl, rfl⟩ rfl rfl (by omega) ?_ ?_ ?_ ?_ ?_ (l4.trans hret.symm)
-    · intro rn hrn
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hrn
-      rcases hrn with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-      · exact g1' 6
-      · exact g1' 7
-      · exact g1' 8
-      · exact g1' 9
-      · exact g1' 10
-      · exact r1 _ (by unfold Spares; decide)
-      · exact r1 _ (by unfold Spares; decide)
-      · exact sp1
-    · exact (low _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).trans (r1 _ (by unfold Spares; decide))
-    · exact (low _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).trans (r1 _ (by unfold Spares; decide))
-    · rw [o4 _ (by decide), h3.frame.sp, sp2, sp1]
-    · rw [o4 _ (by decide), o3 _ (by decide) (by decide) (by decide), dp2, r1 _ (by unfold Spares; decide)]
-    · rw [o4 _ (by decide), y3, o2 _ (by decide) (by decide), r1 _ (by unfold Spares; decide), I.inv.top, get10,
-        hostFrameTop_add, bump_bv]
+  obtain ⟨f4, p4, l4⟩ := (Arm64CoreSpecs.stepSpec_bl_patched defaultZoneMap base _ _ jt site.lo site.hi).sound u hu.err
+    ⟨hu.at'.2, fetch_fixup site e2 hu.at'.1⟩
+  have st4 := stepN_arm64HostMachine_of_runSteps 1 u
+  generalize runSteps stepi_arm64_ext 1 u = t4 at f4 p4 l4 st4
+  obtain ⟨hb4, I4⟩ := called_inv (tgt := tgt.toNat) (cold := false) I rfl hrel hsize (by omega) E f4.err f4.mem_eq_of_pure
+    (fun rn hn => f4.gpr rn (regBit_disj_of_ne (a := 30#5) (b := rn) (Ne.symm hn))) (l4.trans hret.symm)
+  exact ⟨_, t4, r1.trans st4, hb4, ⟨loadedArm64_of_program_eq hu.at'.1 f4.prog, p4⟩, I4⟩
 
 /-! ## The return -/
+
+/-- `STP Xa, XZR, [SP, #-16]!`. -/
+theorem pushzr {a : BitVec 5} {i : Nat} (ha : a ≠ 31#5) (hsp : CheckSPAlignment s)
+    (hpc : r .PC s = wordAddr base i) (herr : r .ERR s = .None)
+    (hf : fetch_inst (wordAddr base i) s = some (encodeStp64Pre a 31#5 31#5 (BitVec.ofInt 7 (-2)))) :
+    ∃ u, arm64HostMachine.step s u ∧ r .PC u = wordAddr base (i + 1) ∧ r .ERR u = .None ∧ u.program = s.program ∧
+      r (.GPR 31#5) u = r (.GPR 31#5) s - 16#64 ∧ (∀ rn, rn ≠ 31#5 → r (.GPR rn) u = r (.GPR rn) s) ∧
+      u.mem = (write_mem_bytes 16 (r (.GPR 31#5) s - 16#64) ((0#64 ++ r (.GPR a) s).cast (by decide)) s).mem := by
+  have himm : r (.GPR 31#5) s + (BitVec.signExtend 64 (BitVec.ofInt 7 (-2)) <<< 3) = r (.GPR 31#5) s - 16#64 := by
+    rw [show (BitVec.signExtend 64 (BitVec.ofInt 7 (-2)) <<< 3 : BitVec 64) = -16#64 by decide, ← BitVec.sub_eq_add_neg]
+  have h : stepi_arm64_ext s = w .PC (wordAddr base i + 4#64) (w (.GPR 31#5) (r (.GPR 31#5) s - 16#64)
+      (write_mem_bytes 16 (r (.GPR 31#5) s - 16#64) ((0#64 ++ r (.GPR a) s).cast (by decide)) s)) := by
+    rw [stepi_arm64_ext_eq_of_fetch_decode s _ _ _ herr hpc hf (decode_encodeStp64Pre a 31#5 31#5 (BitVec.ofInt 7 (-2)))]
+    simp [exec_inst_arm64_ext, exec_inst_arm64_full, exec_inst_arm64, exec_inst,
+      LDST.exec_reg_pair_pre_indexed, LDST.exec_reg_pair_common, LDST.reg_pair_constrain_unpredictable,
+      LDST.reg_pair_operation, ldst_read, read_gpr_zr, read_gpr, write_gpr, ha, hsp, read_pc, hpc, write_pc,
+      show ¬lsb 2#2 0 = 1#1 by decide]
+    rw [← himm]
+    rfl'
+  refine ⟨_, h.symm, r_of_w_same.trans (wordAddr_succ _ _), ?_, ?_, ?_, fun rn hn => ?_, ?_⟩
+  · simp [r_of_w_different, r_of_write_mem_bytes, herr]
+  · simp only [w_program, write_mem_bytes_program]
+  · rw [r_of_w_different (by decide), r_of_w_same]
+  · rw [r_of_w_different (by simp), r_of_w_different (by simp [hn]), r_of_write_mem_bytes]
+  · rw [ArmState.mem_w_eq_mem, ArmState.mem_w_eq_mem]
 
 /-- `LDP Xa, XZR, [SP], #16`. -/
 theorem popzr {a : BitVec 5} {j : Nat} {t : ArmState} (ha : a ≠ 31#5) (hsp : CheckSPAlignment t)
@@ -704,7 +773,10 @@ end Slot
 
 #trjitt_verify_axioms depth_host
 #trjitt_verify_axioms bump_host
+#trjitt_verify_axioms push_host
+#trjitt_verify_axioms called_inv
 #trjitt_verify_axioms call_slot
+#trjitt_verify_axioms pushzr
 #trjitt_verify_axioms popzr
 #trjitt_verify_axioms calleeRet_host
 #trjitt_verify_axioms return_slot

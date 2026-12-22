@@ -117,31 +117,6 @@ theorem guest_syscall {ir : PackedIrProg} {sys : SyscallHandler} {hash : UInt32}
 
 /-! ## The slot -/
 
-/-- `STP Xa, XZR, [SP, #-16]!`. -/
-theorem pushzr {base : BitVec 64} {a : BitVec 5} {i : Nat} (ha : a ≠ 31#5) (hsp : CheckSPAlignment s)
-    (hpc : r .PC s = wordAddr base i) (herr : r .ERR s = .None)
-    (hf : fetch_inst (wordAddr base i) s = some (encodeStp64Pre a 31#5 31#5 (BitVec.ofInt 7 (-2)))) :
-    ∃ u, arm64HostMachine.step s u ∧ r .PC u = wordAddr base (i + 1) ∧ r .ERR u = .None ∧ u.program = s.program ∧
-      r (.GPR 31#5) u = r (.GPR 31#5) s - 16#64 ∧ (∀ rn, rn ≠ 31#5 → r (.GPR rn) u = r (.GPR rn) s) ∧
-      u.mem = (write_mem_bytes 16 (r (.GPR 31#5) s - 16#64) ((0#64 ++ r (.GPR a) s).cast (by decide)) s).mem := by
-  have himm : r (.GPR 31#5) s + (BitVec.signExtend 64 (BitVec.ofInt 7 (-2)) <<< 3) = r (.GPR 31#5) s - 16#64 := by
-    rw [show (BitVec.signExtend 64 (BitVec.ofInt 7 (-2)) <<< 3 : BitVec 64) = -16#64 by decide, ← BitVec.sub_eq_add_neg]
-  have h : stepi_arm64_ext s = w .PC (wordAddr base i + 4#64) (w (.GPR 31#5) (r (.GPR 31#5) s - 16#64)
-      (write_mem_bytes 16 (r (.GPR 31#5) s - 16#64) ((0#64 ++ r (.GPR a) s).cast (by decide)) s)) := by
-    rw [stepi_arm64_ext_eq_of_fetch_decode s _ _ _ herr hpc hf (decode_encodeStp64Pre a 31#5 31#5 (BitVec.ofInt 7 (-2)))]
-    simp [exec_inst_arm64_ext, exec_inst_arm64_full, exec_inst_arm64, exec_inst,
-      LDST.exec_reg_pair_pre_indexed, LDST.exec_reg_pair_common, LDST.reg_pair_constrain_unpredictable,
-      LDST.reg_pair_operation, ldst_read, read_gpr_zr, read_gpr, write_gpr, ha, hsp, read_pc, hpc, write_pc,
-      show ¬lsb 2#2 0 = 1#1 by decide]
-    rw [← himm]
-    rfl'
-  refine ⟨_, h.symm, r_of_w_same.trans (wordAddr_succ _ _), ?_, ?_, ?_, fun rn hn => ?_, ?_⟩
-  · simp [r_of_w_different, r_of_write_mem_bytes, herr]
-  · simp only [w_program, write_mem_bytes_program]
-  · rw [r_of_w_different (by decide), r_of_w_same]
-  · rw [r_of_w_different (by simp), r_of_w_different (by simp [hn]), r_of_write_mem_bytes]
-  · rw [ArmState.mem_w_eq_mem, ArmState.mem_w_eq_mem]
-
 section Slot
 variable {base : BitVec 64} {b cb : CodeBuf} {offs : Array UInt32} {i : Nat}
   {ir : PackedIrProg} {sys : SyscallHandler} {emv : EmitEnv}
@@ -378,7 +353,6 @@ end Slot
 
 #trjitt_verify_axioms memInv_rehost
 #trjitt_verify_axioms guest_syscall
-#trjitt_verify_axioms pushzr
 #trjitt_verify_axioms syscall_slot
 #trjitt_verify_axioms syscall_halt
 

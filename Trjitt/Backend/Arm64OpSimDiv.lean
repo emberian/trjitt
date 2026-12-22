@@ -52,14 +52,6 @@ structure DivHost (base : BitVec 64) (im : ByteArray) (dst : Reg) (s : ArmState)
   ovf : z = false → o = true → Leaves base im s jo
   value : z = false → o = false → AluHost base im dst s b' p v
 
-theorem Link.wider {len bits bits' : Nat} (L : Link cb offs tgt i len j bits) (h : bits ≤ bits') :
-    Link cb offs tgt i len j bits' :=
-  ⟨L.wf, L.small, L.bound, L.dest, fun q h1 h2 => by
-    have hp : (2 : Int) ^ bits ≤ 2 ^ bits' := by
-      exact_mod_cast Nat.pow_le_pow_right (by decide) h
-    have := L.reach q h1 h2
-    omega⟩
-
 /-! ### By a register -/
 
 /-- Leave for `dz` when the divisor `rs` is zero. The 32-bit form tests a zero-extended copy. -/
@@ -252,8 +244,8 @@ theorem divImm_host (w32 sg q m1 zero : Bool) {x y u : UInt64} {dz dov : UInt32}
     (hy : Reads w32 u.toBitVec y) (hz : isZero w32 y = zero) (hm : sg = true → isM1 w32 y = m1)
     (h : Here base img b i s)
     (ext : CodeBufExtends (divImm w32 sg q m1 b (gprOf dst) u zero dz dov) cb)
-    (Lz : Link cb offs dz i (divImmWords w32 sg q m1 u zero) jz 18)
-    (Lo : sg = true → Link cb offs dov i (divImmWords w32 sg q m1 u zero) jo 18) :
+    (Lz : zero = true → Link cb offs dz i (divImmWords w32 sg q m1 u zero) jz 25)
+    (Lo : (sg && m1 && !zero) = true → Link cb offs dov i (divImmWords w32 sg q m1 u zero) jo 18) :
     DivHost base img dst s (divImm w32 sg q m1 b (gprOf dst) u zero dz dov)
       (i + divImmWords w32 sg q m1 u zero) jz jo (isZero w32 y) (sg && isMin w32 x && isM1 w32 y)
       (divVal w32 sg q x y) := by
@@ -261,12 +253,13 @@ theorem divImm_host (w32 sg q m1 zero : Bool) {x y u : UInt64} {dz dov : UInt32}
   rw [hz]
   cases zero
   case true =>
+    have Lz := Lz rfl
     simp only [divImm, divImmWords, ↓reduceIte] at ext Lz ⊢
     refine ⟨fun _ => ⟨0, keeps_zero _, ?_⟩, fun h => absurd h (by decide), fun h => absurd h (by decide)⟩
     have hle := ext.bytesPrefix.1
     rw [emitBToTarget_size] at hle
     exact Jumps.of_step (f := fun _ => jz) (emitBToTarget_spec defaultZoneMap base
-      ((Link.wider Lz (by decide)).site h (by omega) (Nat.le_refl _) (by omega)) ext) h.err h.at'
+      (Lz.site h (by omega) (Nat.le_refl _) (by omega)) ext) h.err h.at'
   refine ⟨fun h => absurd h (by decide), fun _ ho => ?_, fun _ ho => ?_⟩
   · -- the overflow needs a signed division by `-1`
     simp only [Bool.and_eq_true] at ho
@@ -424,6 +417,23 @@ theorem divOp_of {aop : AluOp} (h : trapFree aop = false) :
 theorem fin_of {dst : Reg} (h : dst.toNat < 10) : ∃ d : Fin 10, dst = d.val.toUInt8 :=
   ⟨⟨dst.toNat, h⟩, by simp⟩
 
+/-- The words of the slot contain a branch to the zero-divisor stub. -/
+def zeroSite (ver : Version) : IrOpView → Bool
+  | .alu64Imm aop _ imm => immDivisor ver (aop == .sdiv || aop == .smod) imm == 0
+  | .alu32Imm _ _ imm => imm.toUInt32 == 0
+  | _ => true
+
+/-- Its reach: an immediate zero leaves by `B`, a register by `CBZ`. -/
+def zeroBits : IrOpView → Nat
+  | .alu64Imm _ _ _ | .alu32Imm _ _ _ => 25
+  | _ => 18
+
+/-- The words of the slot contain a branch to the overflow stub. -/
+def ovfSite (ver : Version) (op : IrOpView) : Bool :=
+  signedSlot op && match op with
+  | .alu64Imm _ _ imm | .alu32Imm _ _ imm => imm == -1 && !zeroSite ver op
+  | _ => true
+
 /-- **Every dividing slot** of an operand-well-formed program, wherever its words sit in the relocated
     image: 64- and 32-bit `div`, `mod`, `sdiv`, `smod`, by a register or an immediate. The two stubs
     are any words the slot's fault targets resolve to. -/
@@ -433,8 +443,10 @@ theorem sim_div (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env :
     (hdiv : divSlot (ir.getSlot st.vm.pc) = true) (hsize : st.vm.regs.size = 11)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
-    (Lz : Link cb offs (env.divZeroStubOf st.vm.pc) i (measureOpWords env st.vm.pc (ir.getSlot st.vm.pc)) jz 18)
-    (Lo : signedSlot (ir.getSlot st.vm.pc) = true →
+    (Lz : zeroSite ir.version (ir.getSlot st.vm.pc) = true →
+      Link cb offs (env.divZeroStubOf st.vm.pc) i (measureOpWords env st.vm.pc (ir.getSlot st.vm.pc)) jz
+        (zeroBits (ir.getSlot st.vm.pc)))
+    (Lo : ovfSite ir.version (ir.getSlot st.vm.pc) = true →
       Link cb offs (env.divOvfStubOf st.vm.pc) i (measureOpWords env st.vm.pc (ir.getSlot st.vm.pc)) jo 18)
     (ext : CodeBufExtends (emitOpToBuf b env st.vm.pc (ir.getSlot st.vm.pc)) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s) :
@@ -449,7 +461,7 @@ theorem sim_div (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env :
     simp only [IrOpView.operandOk, wregOk, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hok
     have hd : dst.toNat < 10 := hok.elim id fun h => absurd h.1.2 (by cases sg <;> cases q <;> decide)
     obtain ⟨d, rfl⟩ := fin_of hd
-    simp only [signedSlot, hsg] at Lo
+    simp only [ovfSite, zeroSite, zeroBits, signedSlot, hsg, ← Bool.and_assoc] at Lo Lz
     simp only [emitOpToBuf, measureOpWords, hver, (emitAlu64Imm_div _ _ _ _ _ _ _ _).1,
       (emitAlu64Imm_div b ir.version sg q d.val.toUInt8 imm 0 0).2] at ext Lz Lo ⊢
     refine outcome hsize hrel (guest_imm64 hcu hpc hcold hop) (divImm_host false sg q _ _ hd
@@ -461,7 +473,7 @@ theorem sim_div (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env :
     simp only [IrOpView.operandOk, wregOk, Bool.and_eq_true, decide_eq_true_eq] at hok
     have hd : dst.toNat < 10 := hok.1
     obtain ⟨d, rfl⟩ := fin_of hd
-    simp only [signedSlot, hsg] at Lo
+    simp only [ovfSite, zeroSite, zeroBits, signedSlot, hsg, ← Bool.and_assoc] at Lo Lz
     simp only [emitOpToBuf, measureOpWords, hver, (emitAlu32Imm_div _ _ _ _ _ _ _ _).1,
       (emitAlu32Imm_div b ir.version sg q d.val.toUInt8 imm 0 0).2] at ext Lz Lo ⊢
     refine outcome hsize hrel (X64OpSimDivMacro.DivGuest.imm (w32 := true) rfl hcu hpc hcold hop)
@@ -478,7 +490,7 @@ theorem sim_div (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env :
     simp only [IrOpView.operandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq] at hok
     have hd : dst.toNat < 10 := hok.1.1
     obtain ⟨d, rfl⟩ := fin_of hd
-    simp only [signedSlot, hsg] at Lo
+    simp only [ovfSite, zeroSite, zeroBits, signedSlot, hsg, Bool.and_true, forall_const] at Lo Lz
     simp only [emitOpToBuf, measureOpWords, (emitAlu64Reg_div _ _ _ _ _ _ _).1,
       (emitAlu64Reg_div b sg q d.val.toUInt8 src 0 0).2] at ext Lz Lo ⊢
     exact outcome hsize hrel (X64OpSimDivMacro.DivGuest.reg (w32 := false) hcu hpc hcold hop)
@@ -488,7 +500,7 @@ theorem sim_div (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env :
     simp only [IrOpView.operandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq] at hok
     have hd : dst.toNat < 10 := hok.1.1
     obtain ⟨d, rfl⟩ := fin_of hd
-    simp only [signedSlot, hsg] at Lo
+    simp only [ovfSite, zeroSite, zeroBits, signedSlot, hsg, Bool.and_true, forall_const] at Lo Lz
     simp only [emitOpToBuf, measureOpWords, hver, (emitAlu32Reg_div _ _ _ _ _ _ _ _).1,
       (emitAlu32Reg_div b ir.version sg q d.val.toUInt8 src 0 0).2] at ext Lz Lo ⊢
     exact outcome hsize hrel (X64OpSimDivMacro.DivGuest.reg (w32 := true) hcu hpc hcold hop)

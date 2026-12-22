@@ -1,0 +1,115 @@
+import Trjitt.Backend.Arm64OpSimFrame
+import Trjitt.Backend.Arm64MemInv
+import Trjitt.Backend.X64OpSimMem
+
+/-!
+# Unchecked frame accesses under the general memory invariant
+
+`Arm64OpSimFrame` proves the fast-frame loads and stores for a host whose only memory is the arena. Here they
+keep `MemInv`: the region tables, the ext regions and the C caller's side of the native stack too. A load is
+`Quiet`, and a store has the effect of a slow store that found its region at once.
+-/
+
+namespace Trjitt.Backend.Arm64SlowMem
+
+open BitVec
+open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
+open Trjitt.Emit.Arm64Encoder Trjitt.Emit.Arm64Stepper Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.MemAndCallSim
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64MemCallProofs
+open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64SliceSim Trjitt.Backend.Arm64OpSimAlu
+open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64FrameHost Trjitt.Backend.Arm64OpSimFrame
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
+open Trjitt.Backend.X64OpSimMem (FramePos)
+open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xFrameTop sbpfGpr_ne_31)
+
+variable {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {arena : NativeArena} {env : HostEnv} {fixed calls : Bool} {fb base : BitVec 64}
+  {ret : Nat → BitVec 64} {F n i : Nat} {s : ArmState} {b cb : CodeBuf} {offs : Array UInt32} {emv : EmitEnv}
+
+/-- A run within the scratch footprint that spares the guest registers and the meter writes only temporaries. -/
+theorem keeps_regs {m : UInt32} {s t : ArmState} (hf : Arm64Frame defaultZoneMap m 0 s t) (hk : Keeps m (fun _ => True)) {rn : BitVec 5} (h1 : rn ≠ xTmp1)
+    (h2 : rn ≠ xTmp2) (h3 : rn ≠ xTmp3) : r (.GPR rn) t = r (.GPR rn) s := by
+  have key : ∀ f : Fin 32, BitVec.ofFin f = xTmp1 ∨ BitVec.ofFin f = xTmp2 ∨ BitVec.ofFin f = xTmp3 ∨ BitVec.ofFin f = Arm64IsaLemmas.xCu ∨
+      (∃ j : Fin 11, BitVec.ofFin f = Arm64IsaLemmas.sbpfGpr j.val) ∨ BitVec.ofFin f = 31#5 ∨
+      ((scratchMask &&& Tactics.FrameSpec.regBit f.val) == 0) = true := by decide
+  rcases key rn.toFin with h | h | h | h | ⟨j, h⟩ | h | h
+  · exact absurd h h1
+  · exact absurd h h2
+  · exact absurd h h3
+  · have h : rn = Arm64IsaLemmas.xCu := h
+    rw [h]; exact hf.gpr _ hk.1
+  · have h : rn = Arm64IsaLemmas.sbpfGpr j.val := h
+    rw [h]; exact hf.gpr _ (hk.2.1 j.val j.isLt trivial)
+  · have h : rn = 31#5 := h
+    rw [h]; exact hf.sp
+  · exact hf.gpr _ (hk.2.2.spares h)
+
+/-- Where a frame access lands: in the stack region, at an offset the pinned register reaches. -/
+theorem MemInv.frameAt (I : MemInv ir.version arena env fixed calls fb ret st s) (P : FramePos F st) {mw : MemWidth} {off : Int16} (hfs : frameFits F mw off = true) :
+    ∃ o, st.vm.mem.stack.offsetOf (st.vm.getReg 10 + sextInt64 off.toInt) mw.bytes = some o ∧ o + mw.bytes.toNat ≤ st.vm.mem.stack.data.size ∧
+      r (.GPR xFrameTop) s + BitVec.ofInt 64 (off.toInt + if fixed then 4096 else 0) = arena.stackPtr + BitVec.ofNat 64 o ∧
+      ∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧ HostMem ir.version env L st.vm.mem fb.toNat s := by
+  obtain ⟨L, hp, hM⟩ := I.mapped
+  have hv : st.vm.mem.stack.vaddr = stackBase := hM.mapped.flat_vaddr .stack (by decide)
+  obtain ⟨o, ho⟩ := offsetOf_frame hfs hv P.lo P.hi
+  exact ⟨o, ho, (offsetOf_some ho).2, frame_address_of I.inv.top hv ho, L, hp, hM⟩
+
+/-- **A fast-frame load.** -/
+theorem frameLoad_slot {mw : MemWidth} {dst : Reg} {off : Int16} (hop : ir.getSlot st.vm.pc = .fastFrameLoad mw dst off) (hfs : frameFits F mw off = true)
+    (hd : dst.toNat < 10) (hfix : fixedFrame4K emv.ver emv.cfg = fixed) (hg : ir.cfg.enableStackFrameGaps = false) (hsize : st.vm.regs.size = 11)
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
+    (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.fastFrameLoad mw dst off)) cb) (hat : AtWord base (applyArm64Fixups cb offs) i s)
+    (I : MemInv ir.version arena env fixed calls fb ret st s) (P : FramePos F st) :
+    SlotStep Quiet base (applyArm64Fixups cb offs) ir sys st s n (st.vm.pc + 1) (i + measureOpWords emv st.vm.pc (.fastFrameLoad mw dst off)) := by
+  obtain ⟨o, ho, hb, ha, L, hp, hM⟩ := I.frameAt P hfs
+  refine slot_of_alu hd hsize hrel (guest_frameLoad hcu hpc hcold hop hg ho) (frameLoad_host hfix hfs hd ⟨hrel.1, hw, hsz, hat⟩ ha ?_ ext)
+  refine lnsym_read_mem_bytes_eq_readRegionBytes s arena.stackPtr st.vm.mem.stack mw o fun k hk => ?_
+  rw [BitVec.add_assoc, ← BitVec.ofNat_add]
+  have h := I.inv.gmem.region_synced .stack
+  exact h.2 (o + k) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left hk o) hb)
+
+/-- **A fast-frame store**, given its guest step and its words. -/
+theorem frameStore_slot {im : ByteArray} {mw : MemWidth} {off : Int16} {o j : Nat} {x : UInt64} (hfb : env.stack.base.toNat ≤ fb.toNat)
+    (hg : ir.cfg.enableStackFrameGaps = false) (hrel : Boundary s st (n + 1))
+    (ho : st.vm.mem.stack.offsetOf (st.vm.getReg 10 + sextInt64 off.toInt) mw.bytes = some o)
+    (hw : st.vm.mem.stack.writable = true) (I : MemInv ir.version arena env fixed calls fb ret st s) {L : HostLayout}
+    (hp : ∀ rid, L.flatPtr rid = arena.regionPtr rid) (hM : HostMem ir.version env L st.vm.mem fb.toNat s)
+    (guest : stepPackedIr ir sys st = .cont (stored st o mw x))
+    (host : StoreHost base im s j mw.bytes.toNat (arena.stackPtr + BitVec.ofNat 64 o) (setWidth (mw.bytes.toNat * 8) x.toBitVec)) :
+    SlotStep (StoreEff ir.version env L fb.toNat) base im ir sys st s n (st.vm.pc + 1) j := by
+  obtain ⟨m, k, t, hrun, hf, hk, h1, hat⟩ := host
+  have hq := quietFrame hf hk.2.2 rfl
+  have hbt : Boundary t (charged st (st.vm.pc + 1)) n := boundary_charged hrel hf hk
+  have ht : t.mem = s.mem := hf.mem_eq_of_pure
+  have hwf := I.site.wf
+  have hsr := I.stackRoom
+  have htp := I.site.top
+  -- the store in the terms of the search the slow path makes
+  have hin := X64StoreFaultGuest.offsetOf_eq_some_iff.mp ho
+  have to : WritesTo L st.vm.mem (st.vm.getReg 10 + sextInt64 off.toInt) mw (arena.stackPtr + BitVec.ofNat 64 o) := by
+    refine .flat .stack (by decide) hw hin.1 ?_ fun cfg x hg => ?_
+    · rw [hp .stack, hin.2]; rfl
+    · rw [store_stack hg hw ho, hin.2]; rfl
+  obtain ⟨m', hst, S⟩ := mapped_store (t := w .PC (wordAddr base j) (write_mem_bytes mw.bytes.toNat (arena.stackPtr + BitVec.ofNat 64 o)
+    (setWidth (mw.bytes.toNat * 8) x.toBitVec) t)) (hM.congr hwf ht).mapped hwf to x hg (by rw [ArmState.mem_w_eq_mem])
+  have em : m' = writeRegionBytes st.vm.mem .stack o mw x := by
+    rw [store_stack hg hw ho] at hst
+    exact (Option.some.inj hst).symm
+  subst em
+  refine ⟨_, _, k + 1, guest, rfl, rfl, rfl, rfl, hrun.trans h1, ?_, hat, ⟨⟨?_, ?_, fun rn a1 a2 a3 a4 => ?_, fun y a1 a2 a3 => ?_⟩, rfl, rfl, S.layout, L, rfl, ?_⟩⟩
+  · exact ⟨((r_of_w_different (by decide)).trans r_of_write_mem_bytes).trans hbt.1,
+      ((r_of_w_different (by decide)).trans r_of_write_mem_bytes).trans hbt.2.1, fun i =>
+      ((r_of_w_different (fun h => StateField.noConfusion h)).trans r_of_write_mem_bytes).trans (hbt.2.2 i)⟩
+  · exact ((r_of_w_different (by decide)).trans r_of_write_mem_bytes).trans hf.err
+  · rw [w_program, write_mem_bytes_program]; exact hf.prog
+  · rw [r_of_w_different (by simp), r_of_write_mem_bytes]
+    exact keeps_regs hf hk a1 a2 a3
+  · refine (S.mem y (fun sp hos => ?_)).trans (congrFun ht y)
+    have hd := (hM.mapped.owned_sep sp hos).2
+    unfold HostSpan.disjoint at hd
+    omega
+  · exact (hM.congr hwf ht).stored hwf hfb htp S
+
+#trjitt_verify_axioms frameLoad_slot
+#trjitt_verify_axioms frameStore_slot
+
+end Trjitt.Backend.Arm64SlowMem

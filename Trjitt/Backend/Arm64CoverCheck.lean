@@ -18,39 +18,41 @@ open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Rel
 open Trjitt.Backend.Arm64OpSimAlu Trjitt.Backend.Arm64OpSimBranch Trjitt.Backend.Arm64OpSimDiv
 open Trjitt.Backend.X64CoverCheck (walkAll walkAll_sound rangeAll rangeAll_sound)
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.X64ColdOoc
+open Trjitt.Backend.Arm64OpSimFrame (frameSlot)
 
 /-! ## Slots -/
 
-def slotB (op : IrOpView) : Bool :=
-  aluSlot op || divSlot op || branchSlot op || memSlot op ||
+def slotB (F : Nat) (op : IrOpView) : Bool :=
+  aluSlot op || divSlot op || branchSlot op || memSlot op || frameSlot F op ||
     match op with
     | .exit | .empty | .callImm _ | .callSyscall _ => true
     | _ => false
 
-theorem slotB_sound {op : IrOpView} (h : slotB op = true) : SlotOk op := by
+theorem slotB_sound {F : Nat} {op : IrOpView} (h : slotB F op = true) : SlotOk F op := by
   simp only [slotB, Bool.or_eq_true] at h
-  rcases h with (((h | h) | h) | h) | h
+  rcases h with ((((h | h) | h) | h) | h) | h
   · exact .inl h
   · exact .inr (.inl h)
   · exact .inr (.inr (.inl h))
   · exact .inr (.inr (.inr (.inl h)))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr h)))))))
   · cases op <;> simp only [Bool.false_eq_true] at h
     · exact .inr (.inr (.inr (.inr (.inr (.inl rfl)))))
     · exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, rfl⟩))))))
-    · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨_, rfl⟩))))))
+    · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, rfl⟩)))))))
     · exact .inr (.inr (.inr (.inr (.inl rfl))))
 
-/-- Accesses the emitter may pair with the next one. -/
-def pairFree : IrOpView → Bool
-  | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastWinLoad .. | .fastWinStoreReg .. => false
-  | _ => true
+/-- The emitter does not pair the access at `pc` with the next one. -/
+def pairFree (ir : PackedIrProg) (fixed : Bool) (pc : Nat) : Bool := (selectPair64 ir fixed pc (pc + 2) (ir.getSlot pc)).isNone
 
-theorem pairFree_sound {ir : PackedIrProg} {fixed : Bool} {pc stop : Nat} {op : IrOpView} (h : pairFree op = true) :
-    selectPair64 ir fixed pc stop op = none := by
-  unfold selectPair64
+theorem pairFree_sound {ir : PackedIrProg} {fixed : Bool} {pc stop : Nat} (h : pairFree ir fixed pc = true) :
+    selectPair64 ir fixed pc stop (ir.getSlot pc) = none := by
+  have h := Option.isNone_iff_eq_none.mp h
+  unfold selectPair64 at h ⊢
+  rw [ite_eq_right (by omega)] at h
   split
   · rfl
-  · cases op <;> first | rfl | exact absurd h (by simp [pairFree])
+  · exact h
 
 /-! ## Blocks -/
 
@@ -60,11 +62,11 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (edges : Array WindowEdges.Entr
   let s := b.slices[0]!
   b.slices.size == 1 && s.kind == .plain && s.startPc == b.startPc && s.endPc == b.endPc && s.cuConsumedBefore == 0 &&
   edges[i]!.kind == .plain && !edges[i]!.reuseNext && decide (b.blockMaxCu.toNat < 65536) &&
-  walkAll ir (fun _ => slotB) b.endPc.toNat (b.endPc.toNat - b.startPc.toNat + 1) b.startPc.toNat
+  walkAll ir (fun _ => slotB ir.cfg.stackFrameSize) b.endPc.toNat (b.endPc.toNat - b.startPc.toNat + 1) b.startPc.toNat
 
 /-- The check of the program and its plan. -/
 def planB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
-  !(ir.getSlot ir.entryPc == .empty) && !plan.hasCallReg && rangeAll ir pairFree ir.numSlots 0 &&
+  !(ir.getSlot ir.entryPc == .empty) && !plan.hasCallReg && (List.range ir.numSlots).all (pairFree ir (fixedFrame4K plan.version plan.cfg)) &&
   (let edges := WindowEdges.plan ir plan.blocks
    (List.range plan.blocks.size).all (blockB ir plan edges))
 
@@ -87,7 +89,7 @@ theorem blockB_sound {ir : PackedIrProg} {plan : MachPlan} {i : Nat} (h : blockB
     (∃ c, plan.blocks[i]!.slices = #[⟨plan.blocks[i]!.startPc, plan.blocks[i]!.endPc, 0, c, .plain⟩]) ∧
     ((WindowEdges.plan ir plan.blocks)[i]!.kind = .plain ∧ (WindowEdges.plan ir plan.blocks)[i]!.reuseNext = false) ∧
     plan.blocks[i]!.blockMaxCu.toNat < 65536 ∧
-    ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → SlotOk (ir.getSlot q) := by
+    ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → SlotOk ir.cfg.stackFrameSize (ir.getSlot q) := by
   simp only [blockB, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', decide_eq_true_eq] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩ := h
   have h2 := kind_plain h2
@@ -103,7 +105,7 @@ theorem planB_plain {ir : PackedIrProg} {plan : MachPlan} (canon : CanonicalPlan
   simp only [planB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true'] at h
   obtain ⟨⟨⟨-, h2⟩, h3⟩, h4⟩ := h
   have B := fun i hi => blockB_sound (h4 i hi)
-  exact ⟨fun i hi => (B i hi).1, fun i hi => (B i hi).2.1, fun i hi pc hpc => pairFree_sound (rangeAll_sound _ _ h3 pc (Nat.zero_le _) (by
+  exact ⟨fun i hi => (B i hi).1, fun i hi => (B i hi).2.1, fun i hi pc hpc => pairFree_sound (h3 pc (by
     have hc := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
     rw [← getElem!_pos _ i hi] at hc
     omega)), h2⟩
@@ -114,15 +116,15 @@ theorem output_eq {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) : ou
   rw [body_phases P]
 
 theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
-    (hp : planB ir plan = true) (ho : outputOk ir plan (fin ir plan) = true) : Covered ir plan := by
+    (frames : HasFrames ir → Trjitt.Ir.FrameSafe ir) (hp : planB ir plan = true) (ho : outputOk ir plan (fin ir plan) = true) : Covered ir plan := by
   have P := planB_plain canon hp
-  simp only [planB, outputOk, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, beq_iff_eq] at hp ho
+  simp only [planB, outputOk, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true'] at hp ho
   obtain ⟨⟨⟨h1, -⟩, -⟩, h4⟩ := hp
   obtain ⟨⟨⟨⟨h5, h6⟩, h7⟩, h8⟩, h9⟩ := ho
   have B := fun i hi => blockB_sound (h4 i hi)
   exact {
-    wf, canon
-    heads := wf.heads (by simpa using h1)
+    wf, canon, frames
+    start := h1
     plain := P
     fits := ⟨h5, h6⟩
     reloc := h7
@@ -132,9 +134,17 @@ theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf
 
 /-- **A program that passes the check is covered.** -/
 theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
-    (h : arm64CoverB ir plan = true) : Covered ir plan := by
+    (frames : HasFrames ir → Trjitt.Ir.FrameSafe ir) (h : arm64CoverB ir plan = true) : Covered ir plan := by
   simp only [arm64CoverB, Bool.and_eq_true] at h
-  exact covered_of_output wf canon h.1 (output_eq (planB_plain canon h.1) ▸ h.2)
+  exact covered_of_output wf canon frames h.1 (output_eq (planB_plain canon h.1) ▸ h.2)
+
+/-- No slot is an unchecked frame access. -/
+def framelessB (ir : PackedIrProg) : Bool := rangeAll ir (fun op => !frameSlot ir.cfg.stackFrameSize op) ir.numSlots 0
+
+theorem framelessB_sound {ir : PackedIrProg} (h : framelessB ir = true) : ¬ HasFrames ir := fun ⟨pc, hpc, hf⟩ => by
+  have := rangeAll_sound _ _ h pc (Nat.zero_le _) (by omega)
+  rw [hf] at this
+  cases this
 
 /-! ## Underfunded entries -/
 

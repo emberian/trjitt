@@ -193,18 +193,24 @@ theorem bias_cancel (p a d c k : BitVec 64) : p + (a - c) - k + (d + k) = p + (a
   exact bias_zero p a d c
 
 /-- The pinned register plus the emitted displacement is the host address of the stack byte. -/
-theorem frame_address (h : FrameInv arena fixed calls fb ret F st s) {mw : MemWidth} {off : Int16}
-    {o : Nat} (ho : st.vm.mem.stack.offsetOf (st.vm.getReg 10 + sextInt64 off.toInt) mw.bytes = some o) :
+theorem frame_address_of {m : GuestMem} {r10 : UInt64} (htop : r (.GPR xFrameTop) s = hostFrameTop arena fixed r10)
+    (hv : m.stack.vaddr = stackBase) {mw : MemWidth} {off : Int16} {o : Nat}
+    (ho : m.stack.offsetOf (r10 + sextInt64 off.toInt) mw.bytes = some o) :
     r (.GPR xFrameTop) s + BitVec.ofInt 64 (off.toInt + if fixed then 4096 else 0) =
       arena.stackPtr + BitVec.ofNat 64 o := by
-  rw [(offsetOf_some ho).1, h.inv.top, h.vaddr, UInt64.toBitVec_add]
-  change _ = arena.stackPtr + ((st.vm.getReg 10).toBitVec + BitVec.ofInt 64 off.toInt - 0x200000000#64)
+  rw [(offsetOf_some ho).1, htop, hv, UInt64.toBitVec_add]
+  change _ = arena.stackPtr + (r10.toBitVec + BitVec.ofInt 64 off.toInt - 0x200000000#64)
   unfold hostFrameTop
   cases fixed <;> simp only [Bool.false_eq_true, ↓reduceIte]
   · rw [Int.add_zero, BitVec.sub_zero]
     exact bias_zero _ _ _ _
   · rw [BitVec.ofInt_add]
     exact bias_cancel _ _ _ _ _
+
+theorem frame_address (h : FrameInv arena fixed calls fb ret F st s) {mw : MemWidth} {off : Int16}
+    {o : Nat} (ho : st.vm.mem.stack.offsetOf (st.vm.getReg 10 + sextInt64 off.toInt) mw.bytes = some o) :
+    r (.GPR xFrameTop) s + BitVec.ofInt 64 (off.toInt + if fixed then 4096 else 0) =
+      arena.stackPtr + BitVec.ofNat 64 o := frame_address_of h.inv.top h.vaddr ho
 
 theorem stack_read (h : FrameInv arena fixed calls fb ret F st s) {mw : MemWidth} {o : Nat}
     (hb : o + mw.bytes.toNat ≤ st.vm.mem.stack.data.size) :
@@ -268,6 +274,84 @@ theorem fits_nonpos {mw : MemWidth} {off : Int16} (h : frameFits F mw off = true
   simp only [frameFits, Bool.and_eq_true, decide_eq_true_eq] at h
   omega
 
+section Host
+variable {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i pc : Nat} {A : BitVec 64}
+
+/-- The words of a fast-frame load. -/
+theorem frameLoad_host {mw : MemWidth} {dst : Reg} {off : Int16} {x : UInt64} (hfix : fixedFrame4K env.ver env.cfg = fixed) (hfs : frameFits F mw off = true)
+    (hok : dst.toNat < 10) (here : Here base (applyArm64Fixups cb offs) b i s)
+    (ha : r (.GPR xFrameTop) s + BitVec.ofInt 64 (off.toInt + if fixed then 4096 else 0) = A)
+    (hv : setWidth 64 (read_mem_bytes mw.bytes.toNat A s) = x.toBitVec) (ext : CodeBufExtends (emitOpToBuf b env pc (.fastFrameLoad mw dst off)) cb) :
+    AluHost base (applyArm64Fixups cb offs) dst s (emitOpToBuf b env pc (.fastFrameLoad mw dst off)) (i + measureOpWords env pc (.fastFrameLoad mw dst off)) x := by
+  rw [← ha] at hv
+  simp only [emitOpToBuf, measureOpWords, hfix] at ext ⊢
+  rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
+    simp only [e] at ext ⊢ <;> rw [← hd] at hv
+  · exact loadSigned_host hok here hv ext
+  · exact loadScaled_host hok here hv ext
+
+/-- The words of a fast-frame store of a register. -/
+theorem frameStoreReg_host {mw : MemWidth} {src : Reg} {off : Int16} (hfix : fixedFrame4K env.ver env.cfg = fixed) (hfs : frameFits F mw off = true)
+    (hok : src.toNat < 11) (here : Here base (applyArm64Fixups cb offs) b i s)
+    (ha : r (.GPR xFrameTop) s + BitVec.ofInt 64 (off.toInt + if fixed then 4096 else 0) = A)
+    (ext : CodeBufExtends (emitOpToBuf b env pc (.fastFrameStoreReg mw src off)) cb) :
+    StoreHost base (applyArm64Fixups cb offs) s (i + measureOpWords env pc (.fastFrameStoreReg mw src off)) mw.bytes.toNat A
+      (setWidth (mw.bytes.toNat * 8) (storeReg (gprOf src) s)) := by
+  rw [← ha]
+  simp only [emitOpToBuf, measureOpWords, hfix] at ext ⊢
+  rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
+    simp only [e] at ext ⊢ <;> rw [← hd]
+  · exact storeSigned_host (sbpfGpr_ne_xTmp1 hok) here ext
+  · exact storeScaled_host (sbpfGpr_ne_xTmp1 hok) here ext
+
+/-- The words of a fast-frame store of a constant. -/
+theorem frameStoreImm_host {mw : MemWidth} {off : Int16} {imm : Int32} (hfix : fixedFrame4K env.ver env.cfg = fixed) (hfs : frameFits F mw off = true)
+    (here : Here base (applyArm64Fixups cb offs) b i s)
+    (ha : r (.GPR xFrameTop) s + BitVec.ofInt 64 (off.toInt + if fixed then 4096 else 0) = A)
+    (ext : CodeBufExtends (emitOpToBuf b env pc (.fastFrameStoreImm mw off imm)) cb) :
+    StoreHost base (applyArm64Fixups cb offs) s (i + measureOpWords env pc (.fastFrameStoreImm mw off imm)) mw.bytes.toNat A
+      (setWidth (mw.bytes.toNat * 8) (sext32To64 imm).toBitVec) := by
+  -- the operand register: `XZR` for zero, else the second scratch register
+  have load : ∀ {bb : CodeBuf}, bb = (if imm == 0 then b else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) →
+      CodeBufExtends bb cb → ∃ (m : UInt32) (t : ArmState),
+        HostRun base (applyArm64Fixups cb offs) m s bb
+          (i + if imm == 0 then 0 else measureMovImm64Words (sext32To64 imm)) t ∧
+        Keeps m (fun _ => True) ∧
+        storeReg (if imm == 0 then 31#5 else xTmp2) t = (sext32To64 imm).toBitVec ∧
+        r (.GPR xFrameTop) t = r (.GPR xFrameTop) s := by
+    rintro _ rfl e
+    by_cases hz : (imm == 0) = true
+    · simp only [hz, ↓reduceIte] at e ⊢
+      obtain rfl : imm = 0 := eq_of_beq hz
+      exact ⟨0, s, .refl here, keeps_zero _, by simp only [storeReg, ↓reduceIte]; decide, rfl⟩
+    · simp only [hz, Bool.false_eq_true, ↓reduceIte] at e ⊢
+      obtain ⟨t, hr, ht⟩ := run_mov (rd := xTmp2) (by decide) (sext32To64 imm) here e
+      exact ⟨_, t, hr, keeps_tmp2 _, by unfold storeReg; rw [ite_eq_right (by decide)]; exact ht,
+        hr.frame.gpr _ (by decide)⟩
+  have hne : (if imm == 0 then 31#5 else xTmp2) ≠ xTmp1 := by split <;> decide
+  simp only [emitOpToBuf, measureOpWords, hfix] at ext ⊢
+  rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
+    simp only [e] at ext ⊢ <;> rw [← hd] at ha
+  · have ext' : CodeBufExtends (storeSigned (if imm == 0 then b
+        else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) mw (if imm == 0 then 31#5 else xTmp2) v) cb := by
+      unfold emitFastFrameStoreImmToBuf at ext
+      cases hz : (imm == 0) <;> simp only [hz, Bool.false_eq_true, ↓reduceIte] at ext ⊢ <;> exact ext
+    obtain ⟨m, t, hr, hk, hx, hft⟩ := load rfl ((ext_storeSigned _ _ _ _).trans ext')
+    have hs := (storeSigned_host hne hr.here ext').prepend hr hk
+    rw [hx, hft, ha] at hs
+    exact hs.cast (by unfold measureFastFrameStoreImmWords; omega)
+  · have ext' : CodeBufExtends (emitFastWinStoreRegToBuf (if imm == 0 then b
+        else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) xFrameTop mw
+        (if imm == 0 then 31#5 else xTmp2) d) cb := by
+      unfold emitFastWinStoreImmToBuf at ext
+      cases hz : (imm == 0) <;> simp only [hz, Bool.false_eq_true, ↓reduceIte] at ext ⊢ <;> exact ext
+    obtain ⟨m, t, hr, hk, hx, hft⟩ := load rfl ((ext_storeScaled _ _ _ _).trans ext')
+    have hs := (storeScaled_host hne hr.here ext').prepend hr hk
+    rw [hx, hft, show BitVec.ofNat 64 d = BitVec.ofInt 64 (d : Int) by simp, ha] at hs
+    exact hs.cast (by unfold measureFastWinStoreImmWords; omega)
+
+end Host
+
 /-- **Every fast-frame load and store**, 1, 2, 4 and 8 bytes, register and immediate. -/
 theorem invSim_frame (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
     (ret : Nat → BitVec 64) (F : Nat) (base : BitVec 64) :
@@ -282,15 +366,9 @@ theorem invSim_frame (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
     simp only [IrOpView.operandOk, wregOk, decide_eq_true_eq] at hok
     obtain ⟨o, ho⟩ := offsetOf_frame hfs hI.vaddr hI.lo hI.hi
     have hb := (offsetOf_some ho).2
-    have hv := stack_read hI hb
-    rw [← frame_address hI ho] at hv
     refine (slot_of_alu (b' := emitOpToBuf b env st.vm.pc (.fastFrameLoad mw dst off)) hok hsize hrel (guest_frameLoad hcu hpc hcold hop hg ho) ?_).keep
       frameInv_quiet hI
-    simp only [emitOpToBuf, measureOpWords, hfix] at ext ⊢
-    rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
-      simp only [e] at ext ⊢ <;> rw [← hd] at hv
-    · exact loadSigned_host hok here hv ext
-    · exact loadScaled_host hok here hv ext
+    exact frameLoad_host hfix hfs hok here (frame_address hI ho) (stack_read hI hb) ext
   case fastFrameStoreReg mw src off =>
     simp only [IrOpView.operandOk, rregOk, decide_eq_true_eq] at hok
     obtain ⟨o, ho⟩ := offsetOf_frame hfs hI.vaddr hI.lo hI.hi
@@ -301,54 +379,12 @@ theorem invSim_frame (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
       rw [ite_eq_right hne]
       exact boundaryReg hrel hok
     refine slot_of_store hrel hI (offsetOf_some ho).2 (guest_frameStoreReg hcu hpc hcold hop hg hI.wr ho) ?_
-    rw [← hx, ← ha]
-    simp only [emitOpToBuf, measureOpWords, hfix] at ext ⊢
-    rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
-      simp only [e] at ext ⊢ <;> rw [← hd]
-    · exact storeSigned_host (sbpfGpr_ne_xTmp1 hok) here ext
-    · exact storeScaled_host (sbpfGpr_ne_xTmp1 hok) here ext
+    rw [← hx]
+    exact frameStoreReg_host hfix hfs hok here ha ext
   case fastFrameStoreImm mw off imm =>
     obtain ⟨o, ho⟩ := offsetOf_frame hfs hI.vaddr hI.lo hI.hi
     have ha := frame_address hI ho
-    refine slot_of_store hrel hI (offsetOf_some ho).2 (guest_frameStoreImm hcu hpc hcold hop hg hI.wr ho) ?_
-    -- the operand register: `XZR` for zero, else the second scratch register
-    have load : ∀ {bb : CodeBuf}, bb = (if imm == 0 then b else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) →
-        CodeBufExtends bb cb → ∃ (m : UInt32) (t : ArmState),
-          HostRun base (applyArm64Fixups cb offs) m s bb
-            (i + if imm == 0 then 0 else measureMovImm64Words (sext32To64 imm)) t ∧
-          Keeps m (fun _ => True) ∧
-          storeReg (if imm == 0 then 31#5 else xTmp2) t = (sext32To64 imm).toBitVec ∧
-          r (.GPR xFrameTop) t = r (.GPR xFrameTop) s := by
-      rintro _ rfl e
-      by_cases hz : (imm == 0) = true
-      · simp only [hz, ↓reduceIte] at e ⊢
-        obtain rfl : imm = 0 := eq_of_beq hz
-        exact ⟨0, s, .refl here, keeps_zero _, by simp only [storeReg, ↓reduceIte]; decide, rfl⟩
-      · simp only [hz, Bool.false_eq_true, ↓reduceIte] at e ⊢
-        obtain ⟨t, hr, ht⟩ := run_mov (rd := xTmp2) (by decide) (sext32To64 imm) here e
-        exact ⟨_, t, hr, keeps_tmp2 _, by unfold storeReg; rw [ite_eq_right (by decide)]; exact ht,
-          hr.frame.gpr _ (by decide)⟩
-    have hne : (if imm == 0 then 31#5 else xTmp2) ≠ xTmp1 := by split <;> decide
-    simp only [emitOpToBuf, measureOpWords, hfix] at ext ⊢
-    rcases frameAddr_cases (fixed := fixed) (mw := mw) (fits_nonpos hfs) with ⟨v, e, hd⟩ | ⟨d, e, hd⟩ <;>
-      simp only [e] at ext ⊢ <;> rw [← hd] at ha
-    · have ext' : CodeBufExtends (storeSigned (if imm == 0 then b
-          else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) mw (if imm == 0 then 31#5 else xTmp2) v) cb := by
-        unfold emitFastFrameStoreImmToBuf at ext
-        cases hz : (imm == 0) <;> simp only [hz, Bool.false_eq_true, ↓reduceIte] at ext ⊢ <;> exact ext
-      obtain ⟨m, t, hr, hk, hx, hft⟩ := load rfl ((ext_storeSigned _ _ _ _).trans ext')
-      have hs := (storeSigned_host hne hr.here ext').prepend hr hk
-      rw [hx, hft, ha] at hs
-      exact hs.cast (by unfold measureFastFrameStoreImmWords; omega)
-    · have ext' : CodeBufExtends (emitFastWinStoreRegToBuf (if imm == 0 then b
-          else emitMovImm64ToBuf b xTmp2 (sext32To64 imm)) xFrameTop mw
-          (if imm == 0 then 31#5 else xTmp2) d) cb := by
-        unfold emitFastWinStoreImmToBuf at ext
-        cases hz : (imm == 0) <;> simp only [hz, Bool.false_eq_true, ↓reduceIte] at ext ⊢ <;> exact ext
-      obtain ⟨m, t, hr, hk, hx, hft⟩ := load rfl ((ext_storeScaled _ _ _ _).trans ext')
-      have hs := (storeScaled_host hne hr.here ext').prepend hr hk
-      rw [hx, hft, show BitVec.ofNat 64 d = BitVec.ofInt 64 (d : Int) by simp, ha] at hs
-      exact hs.cast (by unfold measureFastWinStoreImmWords; omega)
+    exact slot_of_store hrel hI (offsetOf_some ho).2 (guest_frameStoreImm hcu hpc hcold hop hg hI.wr ho) (frameStoreImm_host hfix hfs here ha ext)
 
 /-! ### The manual stack bump -/
 

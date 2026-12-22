@@ -1,12 +1,14 @@
 import Trjitt.Backend.Arm64Overrun
 import Trjitt.Backend.X64ReturnSites
+import Trjitt.Backend.X64FrameSafe
 
 /-!
 # Whole programs of covered blocks on ARM64
 
 `coveredSim`: a `PackedSegmentSimSpec` for the image `compileArm64` writes, over the host machine with its
 syscall and store-fault callbacks, from the C call to the return to the C caller. It holds for `Covered`
-programs: blocks of arithmetic, division, loads and stores through the lookup helpers, direct branches,
+programs: blocks of arithmetic, division, loads and stores through the lookup helpers or straight into the
+frame, direct branches,
 direct calls at any depth, syscalls and `exit`.
 
 The shape of the blocks is not assumed. That a block is a whole number of operations, that a transfer of
@@ -55,17 +57,24 @@ def Broke (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version
   ∀ (st : PackedIrState) (m : ArmState × HostSide), AtBlock ir plan env base sp ra fb i st m.1 → st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat →
     ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ Observed env.ctx sp ra code vm t.1
 
+/-- The guest stack a program with unchecked frame accesses is entered with. -/
+structure StackIn (ir : PackedIrProg) (vm : VmState) : Prop where
+  writable : vm.mem.stack.writable = true
+  covers   : StackCovers ir.version ir.cfg FrameGuest.stackBase.toNat vm.mem.stack.data.size (vm.getReg 10)
+
 /-- What is known of the guest: it was reached from an entry state, and the callback side `g` holds what only a
     syscall touches. -/
 structure Guest (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (g : HostSide) : Prop where
   reach : Reach.Runs ir sys st
   side  : g = .of st.vm
+  from' : ∃ vm0, EntryState ir vm0 ∧ (HasFrames ir → StackIn ir vm0) ∧ PackedReach ir sys { vm := vm0 } st ∧
+    st.vm.mem.stack.data.size = vm0.mem.stack.data.size ∧ st.vm.mem.stack.writable = vm0.mem.stack.writable
 
 /-- **The simulation relation.** -/
 inductive Rel (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (st : PackedIrState) (m : ArmState × HostSide) : Prop
   /-- The C caller has just called the image. -/
-  | start (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hsp : r (.GPR 31#5) m.1 = sp)
-      (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1)
+  | start (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
+      (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1)
   | block (i : Nat) (G : Guest ir sys st m.2) (h : AtBlock ir plan env base sp ra fb i st m.1)
   /-- In front of a slot. -/
   | slot (isl : Arm64Island) (i : Nat) (t : HotSt) (u : SlotSt) (n : Nat) (G : Guest ir sys st m.2) (h : At ir plan env base sp ra fb isl i t u st m.1 n)
@@ -111,12 +120,22 @@ theorem live_not_halted {st : PackedIrState} {n i : Nat} {s : ArmState} {code : 
 
 /-- A step other than a syscall keeps what is known of the guest. -/
 theorem Guest.step {st st' : PackedIrState} {g : HostSide} {c : Nat} (G : Guest ir sys st g) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
-    (hcold : st.coldMidBlock = false) (hns : ∀ h, ir.getSlot st.vm.pc ≠ .callSyscall h) (h : Took ir sys c st st') : Guest ir sys st' g := by
+    (hcold : st.coldMidBlock = false) (hns : ∀ h, ir.getSlot st.vm.pc ≠ .callSyscall h) (lay : ExtMemLayoutEq st.vm.mem st'.vm.mem)
+    (h : Took ir sys c st st') : Guest ir sys st' g := by
+  obtain ⟨vm0, f1, f2, f3, f4, f5⟩ := G.from'
+  have hl := layout_flat lay .stack
   have k := X64ReturnSites.stepOpView_side ir sys (ir.getSlot st.vm.pc) (st := { st with coldMidBlock := false }) (st' := st') hns
   have hs := stepPackedIr_hot (sys := sys) hcu hpc hcold rfl
   rcases h with ⟨h, -⟩ | ⟨short, h, -⟩
-  · exact ⟨.next G.reach h, G.side.trans (k.1 (hs ▸ h)).symm⟩
-  · exact ⟨.span G.reach h, G.side.trans (k.2 _ _ (hs ▸ h)).symm⟩
+  · exact ⟨.next G.reach h, G.side.trans (k.1 (hs ▸ h)).symm, vm0, f1, f2, .cont f3 h, hl.2.1.trans f4, hl.2.2.trans f5⟩
+  · exact ⟨.span G.reach h, G.side.trans (k.2 _ _ (hs ▸ h)).symm, vm0, f1, f2, .contSpan f3 h, hl.2.1.trans f4, hl.2.2.trans f5⟩
+
+/-- **The guest's frame lies in its stack**, in a program that counts on it. -/
+theorem Guest.framePos (X : Setting ir plan H base fb) {st : PackedIrState} {g : HostSide} (G : Guest ir sys st g) (hF : HasFrames ir) :
+    X64OpSimMem.FramePos ir.cfg.stackFrameSize st := by
+  obtain ⟨vm0, f1, f2, f3, f4, f5⟩ := G.from'
+  exact X64ColdOoc.framePos_of_reach (X.cov.frames hF) X.sysWf.pcWf (fun _ _ _ h => X.sysWf.fp h) f1.regsWf f1.frames
+    (by rw [f4]; exact (f2 hF).covers) f3 (f5.trans (f2 hF).writable)
 
 /-! ## Blocks -/
 
@@ -292,38 +311,40 @@ theorem slot_moves (X : Setting ir plan H base fb) {isl : Arm64Island} {i n : Na
     have em : (m.1, HostSide.of st.vm) = m := by rw [← G.side]
     have hend := (A.last X (by rw [hop]; rfl)).1
     rw [hop] at hend
-    rcases A.syscall X hop with ⟨st', k, t', took, run, pc, live⟩ | ⟨code, vm, k, t', g', hs, run, ho⟩
+    rcases A.syscall X hop with ⟨st', k, t', took, run, pc, stk, live⟩ | ⟨code, vm, k, t', g', hs, run, ho⟩
     · rw [em] at run
-      have G' : Guest ir sys st' (.of st'.vm) := ⟨by
+      have G' : Guest ir sys st' (.of st'.vm) := by
+        obtain ⟨vm0, f1, f2, f3, f4, f5⟩ := G.from'
         rcases took with ⟨h, -⟩ | ⟨_, h, -⟩
-        · exact .next G.reach h
-        · exact .span G.reach h, rfl⟩
+        · exact ⟨.next G.reach h, rfl, vm0, f1, f2, .cont f3 h, stk.1.trans f4, stk.2.trans f5⟩
+        · exact ⟨.span G.reach h, rfl, vm0, f1, f2, .contSpan f3 h, stk.1.trans f4, stk.2.trans f5⟩
       obtain ⟨k', m', r2, rel⟩ := last_moves X (m := (t', .of st'.vm)) A.blk.lt G' (by rw [pc, A.pc]; exact hend) live
       exact .inl ⟨_, _, _, m', took, run.trans r2, rel⟩
     · rw [em] at run
       exact halts hs run ho
   have hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h := fun h e => hsc ⟨h, e⟩
-  have G' : ∀ {c : Nat} {st' : PackedIrState}, Took ir sys c st st' → Guest ir sys st' m.2 := fun took => G.step hcu (A.num X) A.live.cold (by rw [A.pc]; exact hns) took
-  have R := A.step X m.2 hok hns
+  have G' : ∀ {c : Nat} {st' : PackedIrState}, ExtMemLayoutEq st.vm.mem st'.vm.mem → Took ir sys c st st' → Guest ir sys st' m.2 :=
+    fun lay took => G.step hcu (A.num X) A.live.cold (by rw [A.pc]; exact hns) lay took
+  have R := A.step X m.2 hok hns (G.framePos X)
   cases R with
-  | on hc took run pc cu live =>
+  | on hc took run lay pc cu live =>
     rw [A.pc] at hc
     subst hc
     rw [Nat.add_sub_cancel] at live
-    obtain ⟨k, m', r2, rel⟩ := after_moves (g := m.2) X A (G' took) pc cu live
+    obtain ⟨k, m', r2, rel⟩ := after_moves (g := m.2) X A (G' lay took) pc cu live
     exact .inl ⟨_, _, _, m', took, run.trans r2, rel⟩
-  | jump hc took run ends lands inside live =>
+  | jump hc took run lay ends lands inside live =>
     rw [A.pc] at hc ends lands
     subst hc
     rw [(A.last X ends).2, Nat.zero_add, Nat.sub_self] at live
-    exact .inl ⟨_, _, _, _, took, run, arrive X (m := (_, m.2)) (G' took) (.inr ⟨inside, hbd.lands X.cov.heads A.blk.strides A.lt ends lands inside⟩) live⟩
-  | back hc took run ends site live =>
+    exact .inl ⟨_, _, _, _, took, run, arrive X (m := (_, m.2)) (G' lay took) (.inr ⟨inside, hbd.lands X.cov.heads A.blk.strides A.lt ends lands inside⟩) live⟩
+  | back hc took run lay ends site live =>
     rename_i c k i' st' t'
     rw [A.pc] at hc
     subst hc
     rw [A.pc] at ends
     rw [(A.last X ends).2, Nat.zero_add, Nat.sub_self] at live
-    obtain ⟨k', m', r2, rel⟩ := last_moves X (m := (t', m.2)) site.lt (G' took) site.stop.symm live
+    obtain ⟨k', m', r2, rel⟩ := last_moves X (m := (t', m.2)) site.lt (G' lay took) site.stop.symm live
     exact .inl ⟨_, _, _, m', took, run.trans r2, rel⟩
   | halt hs run ho => exact halts hs run ho
 
@@ -416,7 +437,7 @@ theorem block_moves (X : Setting ir plan H base fb) (hbroke : ∀ i, i < plan.bl
 
 /-- **From the C caller** to the entry block. -/
 theorem start_moves (X : Setting ir plan H base fb) (hbroke : ∀ i, i < plan.blocks.size → Broke ir plan H base sp ra fb i) {vm : VmState} (he : EntryState ir vm)
-    (hz : vm.regs.size = 11) {m : ArmState × HostSide} (hg : m.2 = .of vm) (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) :
+    (hz : vm.regs.size = 11) {m : ArmState × HostSide} (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) :
     Moves ir plan H base sp ra fb { vm := vm } m := by
   obtain ⟨j, hj, hs, hE⟩ := X.cov.entry
   obtain ⟨w, z, ext⟩ := X.cov.fits.prologue
@@ -424,7 +445,7 @@ theorem start_moves (X : Setting ir plan H base fb) (hbroke : ∀ i, i < plan.bl
   rw [hv.1, hv.2] at ext
   obtain ⟨k, t, L, run, rel, ha, I, C'⟩ := prologue_entry_linked (i := 0) X.cov.reloc (retAt ir plan base) plan.hasInternalCalls X.cov.wf.noGaps C he.frames w z ext hat
   rw [hsp] at C'
-  refine Moves.trans (m1 := (t, m.2)) (stepN_oracle H m.2 run) (block_moves X hbroke (i := j) ⟨.entry he, hg⟩
+  refine Moves.trans (m1 := (t, m.2)) (stepN_oracle H m.2 run) (block_moves X hbroke (i := j) ⟨.entry he, hg, vm, he, hF, .refl, rfl, rfl⟩
     ⟨hj, he.pc.trans hs.symm, rel, ?_, ?_, C', hz, rfl, by rw [he.frames]; exact .nil⟩)
   · show AtWord base (image ir plan) (wordOf (fin ir plan).2 j.toUInt32) t
     rw [← hE]; exact ha
@@ -434,7 +455,7 @@ theorem start_moves (X : Setting ir plan H base fb) (hbroke : ∀ i, i < plan.bl
 theorem rel_moves (X : Setting ir plan H base fb) (hbroke : ∀ i, i < plan.blocks.size → Broke ir plan H base sp ra fb i) {st : PackedIrState} {m : ArmState × HostSide}
     (h : Rel ir plan H base sp ra fb st m) : Moves ir plan H base sp ra fb st m := by
   cases h with
-  | start vm hst he hz hg hsp hat C => subst hst; exact start_moves X hbroke he hz hg hsp hat C
+  | start vm hst he hz hg hF hsp hat C => subst hst; exact start_moves X hbroke he hz hg hF hsp hat C
   | block i G h => exact block_moves X hbroke G h
   | slot isl i t u n G h => exact slot_moves X G h
   | broke code vm hd k t hk run ho => exact broke_moves hd hk run ho
@@ -481,10 +502,10 @@ def coveredSim (X : Setting ir plan H base fb) (hbroke : ∀ i, i < plan.blocks.
 /-- **Whole runs.** A C call of a covered program's image returns with the exit code, meter, halt pc and result
     of the guest's run, unless the guest's own fuel ran out first. -/
 theorem covered_whole_run (X : Setting ir plan H base fb) (hbroke : ∀ i, i < plan.blocks.size → Broke ir plan H base sp ra fb i) (fuel : Nat) {vm vmF : VmState}
-    {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hsp : r (.GPR 31#5) m.1 = sp)
+    {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp)
     (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ Observed env.ctx sp ra code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
-  packedSegmentSim_whole_run (coveredSim X hbroke) fuel vm m (Rel.start vm rfl he hz hg hsp hat C) hrun
+  packedSegmentSim_whole_run (coveredSim X hbroke) fuel vm m (Rel.start vm rfl he hz hg hF hsp hat C) hrun
 
 end Sim
 

@@ -56,7 +56,7 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) (hD : ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 32)
     {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (hk : plan.hasSyscalls = true → ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
-    (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm)
+    (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF := by
   unfold Runs
   intro img D
@@ -69,7 +69,7 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan)
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 176 + 64 * D ≤ _; omega
       sysWf := hwf, sysRegs := hk }
   exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X (fun i hi => broke_of_check X hi (hB i hi)) fuel (m := (callState D img ra vm, .of vm))
-    S.entry S.regs rfl C.sp (by rw [← compiled_image hC.plain]; exact call_at hs) C hrun
+    S.entry S.regs rfl hF C.sp (by rw [← compiled_image hC.plain]; exact call_at hs) C hrun
 
 theorem image_small {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) (h : (fin ir plan).1.bytes.size < 2 ^ 20) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
   rw [compiled_image P]
@@ -82,9 +82,11 @@ theorem image_small {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) (h
 theorem targetWf : TargetIrWf ir :=
   verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ verified (by decide +kernel)
 
+theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
+
 /-- **The program is covered.** -/
 theorem covered : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (by decide +kernel)
+  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- No block needs the cold stepper. -/
@@ -94,7 +96,7 @@ theorem unbroken : ∀ i, i < plan.blocks.size → brokeB ir plan i = true := by
 theorem arm64_witness_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
   checked_run covered unbroken (image_small covered.plain output_size) (by decide +kernel) hsys hwf
-    (fun h => absurd h (by decide +kernel)) fuel ra S hrun
+    (fun h => absurd h (by decide +kernel)) fuel ra S (fun h => absurd h frameless) hrun
 
 /-! ## Calls and a syscall -/
 
@@ -103,8 +105,10 @@ namespace Calls
 theorem targetWf : TargetIrWf ir :=
   verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ verified (by decide +kernel)
 
+theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
+
 theorem covered : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (by decide +kernel)
+  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
 theorem unbroken : ∀ i, i < plan.blocks.size → brokeB ir plan i = true := by decide +kernel
@@ -114,7 +118,7 @@ theorem arm64_calls_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hw
     (hk : ∀ {hash : UInt32} {vm vm' : VmState}, vm.regs.size = 11 → sys hash vm = .cont vm' → vm'.regs.size = 11)
     (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run covered unbroken (image_small covered.plain output_size) (by decide +kernel) hsys hwf (fun _ => hk) fuel ra S hrun
+  checked_run covered unbroken (image_small covered.plain output_size) (by decide +kernel) hsys hwf (fun _ => hk) fuel ra S (fun h => absurd h frameless) hrun
 
 /-- `arm64_calls_run` with a handler that charges one unit and goes on: no hypothesis is left but the start state
     and the guest's run. -/

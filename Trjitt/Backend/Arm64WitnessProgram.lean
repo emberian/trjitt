@@ -1,4 +1,4 @@
-import Trjitt.Backend.Arm64ProgramSim
+import Trjitt.Backend.Arm64DriverTables
 import Trjitt.CAbiExports
 import Trjitt.Ir.TargetIrWfPasses
 

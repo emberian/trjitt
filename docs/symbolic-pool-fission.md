@@ -53,6 +53,20 @@ The test can fail. An interpreter fast path that dropped shadows for one class o
 
 Not reproduced for a transaction that takes a recorded path: its log lines, return data and inner-instruction records.
 
+### Other programs
+
+`pool_fission_conformance --replay` takes any captured transaction and executes three copies of it in a row on its own snapshot, so that the second and third see what the first left, with every account it may write shared. The 239 fixtures of the [five-venue benchmark](mainnet-defi-5venue.md), all compared like the batches above:
+
+| Venue | Fixtures | Identical to in order | Copies on a recorded path | Copies executed in full | Operations per tape |
+|---|---:|---:|---:|---:|---:|
+| Pump.fun bonding curve | 6 | 6 | 15 of 18 | 3 | 179 |
+| PumpSwap AMM (18 pools, five instruction variants) | 30 | 30 | 86 of 90 | 4 | 278 |
+| Meteora DAMM v2 and DLMM | 7 | 7 | 9 of 21 | 12 | 732 |
+| Raydium CLMM and Orca Whirlpool | 5 | 5 | 15 of 15 | 0 | 459 |
+| Prop AMM (`dammHkt7jm…`) | 191 | 191 | 0 of 573 | 573 | |
+
+Every fixture gives the in-order result. How much of it runs on recorded paths differs. The Prop AMM gets none: one transaction is eight calls that work on a 516 kB shared account through some six hundred memory syscalls, and its tape has more constants than a shape may hold (2,048), so every copy is executed in full. Six Meteora and Pump.fun fixtures resize or close a shared account, which a tape cannot express. This is three copies of one transaction per fixture, not a contended batch: it shows the slicer follows these programs soundly, not how fast a batch on them would be.
+
 ## What it costs
 
 Three isolated Zen 5 cores of a Ryzen AI 9 HX PRO 370 pinned at 4.000 GHz; other cores of the machine were busy. "In order" is the same engine executing the batch on one of those cores with native code. Each row is one run that printed zero differences.
@@ -101,7 +115,7 @@ cc -std=gnu17 -O3 -march=native -pthread -Iinclude -Isim \
 ./pool_fission_conformance ELF_DIR SELL.bin BUY.bin 16384
 ```
 
-`ELF_DIR` holds the programs by address; `SELL.bin` and `BUY.bin` are two transaction fixtures on one pool written by `gpu/elf_megakernel/capture.py --transaction`. Environment: `FISSION_THREADS`, `FISSION_CPUS` (pin), `FISSION_PATHS` (recorded paths per transaction or class), `FISSION_INTRINSICS=1` (test and use native division), `FISSION_WALLETS=K`, `FISSION_SHAPES=1` (print the tapes), `FISSION_DUMP=file` (write the reduce problem). `TRJITT_FISSION_DEBUG=1` says why a sliced frame halted, why a transaction has no path and which callees became one operation.
+`ELF_DIR` holds the programs by address; `SELL.bin` and `BUY.bin` are two transaction fixtures on one pool written by `gpu/elf_megakernel/capture.py --transaction`. `./pool_fission_conformance --replay ELF_DIR 3 FIXTURE.bin...` is the check of the table above. Environment: `FISSION_THREADS`, `FISSION_CPUS` (pin), `FISSION_PATHS` (recorded paths per transaction or class), `FISSION_INTRINSICS=1` (test and use native division), `FISSION_WALLETS=K`, `FISSION_SHAPES=1` (print the tapes), `FISSION_DUMP=file` (write the reduce problem). `TRJITT_FISSION_DEBUG=1` says why a sliced frame halted, why a transaction has no path and which callees became one operation.
 
 ## What is not done
 

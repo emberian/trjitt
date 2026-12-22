@@ -461,8 +461,90 @@ static const char *bail_name(uint32_t b) {
     return b < sizeof(N) / sizeof(N[0]) ? N[b] : "?";
 }
 
+/* pool_fission_conformance --replay ELF_DIR REPS FIXTURE.bin...
+ *
+ * Any captured transaction, whatever its programs: a batch of REPS copies of it on its own
+ * snapshot, so that every copy after the first sees what the ones before it left (every account
+ * it may write is shared). In order and through fission; one line per fixture:
+ *
+ *     replay,<fixture>,<same|DIFFERENT|error>,<copies that succeed in order>,<on a recorded path>,<executed in full>,<reason the first had no path>,<shapes>,<operations per tape>
+ */
+static int replay_main(int argc, char **argv) {
+    const char *elf_dir = argv[2];
+    const size_t reps = (size_t)strtoull(argv[3], NULL, 10);
+    int bad_any = 0;
+    for (int f = 4; f < argc; f++) {
+        const char *base = strrchr(argv[f], '/');
+        base = base ? base + 1 : argv[f];
+        TrjittSimLoadedFixture fix;
+        if (trjitt_sim_load_live_fixture(argv[f], elf_dir, LEAN_SVM_MODE_QUICK, &fix) != 0) { printf("replay,%s,error,0,0,0,load,0,0\n", base); continue; }
+        World w;
+        memset(&w, 0, sizeof(w));
+        w.snap = fix.snapshot; w.n = reps;
+        w.sim_txs = (TrjittSimTx *)calloc(reps, sizeof(TrjittSimTx));
+        for (size_t i = 0U; i < reps; i++) w.sim_txs[i] = fix.tx;
+        TrjittSimOptions opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.replace_recent_blockhash = 1U;
+        opts.default_cu_limit = fix.default_cu_limit;
+        opts.lamports_per_signature = UINT64_MAX;       /* the capture is taken after fee collection */
+        Map ref;
+        Outcome *ro = (Outcome *)calloc(reps, sizeof(Outcome));
+        uint64_t seq_ns = 0ULL;
+        TrjittFissionOptions fo;
+        memset(&fo, 0, sizeof(fo));
+        fo.threads = 1U; fo.max_paths = env_u("FISSION_PATHS", 3U); fo.sim = opts;
+        TrjittFissionBatch *b = NULL;
+        int rc = 1;
+        if (map_init(&ref, 64U * reps + 1024U) == 0 && ro && run_sequential(&w, &opts, &ref, ro, &seq_ns) == 0 &&
+            (b = trjitt_fission_new(w.snap, w.sim_txs, reps, &fo)) != NULL && trjitt_fission_extract(b) == 0) {
+            int rounds = 0;
+            do { if (trjitt_fission_reduce(b) != 0) { rc = -1; break; } rc = trjitt_fission_post(b); } while (rc == 1 && ++rounds < 8);
+        } else rc = -1;
+        if (rc != 0) { printf("replay,%s,error,0,0,0,engine,0,0\n", base); bad_any = 1; continue; }
+        TrjittFissionStats st;
+        trjitt_fission_stats(b, &st);
+        const TrjittFissionTxResult *fr = trjitt_fission_results(b);
+        size_t bad = 0U, ok_seq = 0U;
+        for (size_t i = 0U; i < reps; i++) {
+            ok_seq += (ro[i].err.kind == TRJITT_SIM_OK);
+            bad += !(fr[i].err.kind == ro[i].err.kind && fr[i].err.ix_index == ro[i].err.ix_index &&
+                     fr[i].err.custom_code == ro[i].err.custom_code && fr[i].units_consumed == ro[i].units);
+        }
+        Map fm;
+        const TrjittSimAccountUpdate *ch = NULL;
+        const size_t n_ch = trjitt_fission_changed_accounts(b, &ch);
+        if (map_init(&fm, n_ch + 1024U) != 0) return 2;
+        for (size_t k = 0U; k < n_ch; k++) map_set(&fm, ch[k].pubkey, ch[k].lamports ? ch[k].owner : NULL, ch[k].lamports, ch[k].data, ch[k].data_len, ch[k].rent_epoch, ch[k].executable);
+        for (uint32_t a = 0U; a < fix.tx.static_accounts_len; a++) {
+            const uint8_t *key = fix.tx.static_accounts[a];
+            TrjittSimAccountView v;
+            memset(&v, 0, sizeof(v));
+            Acct init = { 0 };
+            if (trjitt_sim_snapshot_get_account(w.snap, key, &v) == 0) { memcpy(init.owner, v.owner, 32U); init.lamports = v.lamports; init.len = v.data_len; init.data = (uint8_t *)(uintptr_t)v.data; }
+            const Acct *r = map_get(&ref, key, 0), *g = map_get(&fm, key, 0);
+            if (!r) r = &init;
+            if (!g) g = &init;
+            const int rl = r->lamports != 0ULL, gl = g->lamports != 0ULL;
+            if (rl != gl || (rl && (r->lamports != g->lamports || r->len != g->len || memcmp(r->owner, g->owner, 32U) != 0 ||
+                                    (r->len && memcmp(r->data, g->data, (size_t)r->len) != 0)))) bad++;
+        }
+        uint32_t why = 0U;
+        for (uint32_t k = 1U; k < TRJITT_FISSION_BAIL_COUNT; k++) if (st.n_bail[k]) why = k;
+        const uint64_t taped = st.n_path0 + st.n_alt;
+        printf("replay,%s,%s,%zu,%" PRIu64 ",%" PRIu64 ",%s,%" PRIu64 ",%.0f\n", base, bad ? "DIFFERENT" : "same", ok_seq,
+               st.n_path0 + st.n_alt + st.n_noop, st.n_fallback, bail_name(why), st.n_shapes, taped ? (double)st.ops_evaluated / (double)taped : 0.0);
+        bad_any |= (bad != 0U);
+        trjitt_fission_free(b);
+        free(w.sim_txs); free(ro);
+        trjitt_sim_loaded_fixture_free(&fix);
+    }
+    return bad_any;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: pool_fission_conformance ELF_DIR SELL.bin BUY.bin [N]\n"); return 2; }
+    if (argc >= 5 && strcmp(argv[1], "--replay") == 0) return replay_main(argc, argv);
+    if (argc < 4) { fprintf(stderr, "usage: pool_fission_conformance ELF_DIR SELL.bin BUY.bin [N]\n       pool_fission_conformance --replay ELF_DIR REPS FIXTURE.bin...\n"); return 2; }
     const size_t n = (argc > 4) ? (size_t)strtoull(argv[4], NULL, 10) : 16384U;
     rng_state = env_u("FISSION_SEED", 1U);
     setvbuf(stdout, NULL, _IOLBF, 0);

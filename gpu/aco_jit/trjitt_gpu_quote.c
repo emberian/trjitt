@@ -1044,7 +1044,8 @@ int trjitt_gpu_quote_new_slot(trjitt_gpu_quote_t *q, const uint8_t clock[40], co
   memcpy(q->prog_buf.map + 40, rent, 24);
   for (uint32_t i = 0; i < q->n_pats; i++) { free(q->pats[i].regions); free(q->pats[i].accts); }
   q->n_pats = q->n_roots = q->n_ranked = q->n_dedup = 0;
-  q->tmpl_words = q->tmpl_flushed = q->tmpl_base;
+  q->tmpl_words = q->tmpl_base;
+  if (q->tmpl_flushed > q->tmpl_base) q->tmpl_flushed = q->tmpl_base; /* what precedes it may not be uploaded yet */
   q->last_lanes = 0;
   return TRJITT_GPU_OK;
 }

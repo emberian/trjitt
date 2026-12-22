@@ -20,6 +20,7 @@
  *   FISSION_THREADS (1)   FISSION_CPUS (none: e.g. 1,2,3)   FISSION_PATHS (2)   FISSION_SEED (1)
  *   FISSION_INTRINSICS (0; 1: evaluate callees natively that pass FISSION_VECTORS (1000000) test vectors)
  *   FISSION_BUY_PCT (50)  FISSION_SNIPE_PCT (40)  FISSION_BROKE_PCT (3)  FISSION_FEE (1: charge fees)
+ *   FISSION_WALLETS (0: a user per transaction; K: K wallets send all of them)
  *   FISSION_SHAPES (0; 1: print the tapes)   FISSION_DUMP (file to write the reduce problem to)
  */
 #define _GNU_SOURCE
@@ -156,15 +157,18 @@ static void clone_rekeyed(uint8_t *dst, const uint8_t *src, size_t len, const ui
     for (size_t i = 0U; i + 32U <= len; i++) if (memcmp(src + i, from, 32U) == 0) { memcpy(dst + i, to, 32U); i += 31U; }
 }
 
-static int world_build(World *w, const Template *sell, const Template *buy, size_t n, uint32_t buy_pct, uint32_t broke_pct) {
+/* `wallets == 0`: every transaction has a user of its own. Otherwise that many wallets send all
+ * of them, each wallet both buying and selling from the same accounts. */
+static int world_build(World *w, const Template *sell, const Template *buy, size_t n, uint32_t buy_pct, uint32_t broke_pct, size_t wallets) {
     static const uint8_t SYSTEM[32] = { 0 };
     memset(w, 0, sizeof(*w));
     w->n = n;
     w->txs = (Tx *)calloc(n, sizeof(Tx));
     w->sim_txs = (TrjittSimTx *)calloc(n, sizeof(TrjittSimTx));
-    const size_t per_user = 3U * 32U + buy->base_acct.data_len + sell->base_acct.data_len + buy->vol_acct.data_len + 64U;
-    w->blob = (uint8_t *)calloc(n, per_user);
-    TrjittSimAccountUpdate *ch = (TrjittSimAccountUpdate *)calloc(3U * n + 64U, sizeof(TrjittSimAccountUpdate));
+    const size_t per_user = 4U * 32U + buy->base_acct.data_len + sell->base_acct.data_len + buy->vol_acct.data_len + 64U;
+    const size_t n_users = wallets ? wallets : n;
+    w->blob = (uint8_t *)calloc(n_users, per_user);
+    TrjittSimAccountUpdate *ch = (TrjittSimAccountUpdate *)calloc(3U * n_users + 64U, sizeof(TrjittSimAccountUpdate));
     w->added_keys = (uint8_t (*)[32])calloc(4U * n + 64U, 32U);
     if (!w->txs || !w->sim_txs || !w->blob || !ch || !w->added_keys) return -1;
     size_t n_ch = 0U, n_keys = 0U;
@@ -183,20 +187,47 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
         u->data_len = v->data_len; u->rent_epoch = v->rent_epoch; u->executable = v->executable;
     }
 
+    /* wallets: accounts that serve both directions */
+    for (size_t k = 0U; k < wallets; k++) {
+        uint8_t *blob = w->blob + k * per_user;
+        uint8_t *user = blob, *base = blob + 32U, *quote = blob + 64U, *vol = blob + 96U;
+        uint8_t *base_data = blob + 128U, *vol_data = base_data + sell->base_acct.data_len;
+        uint64_t r[4] = { rng(), rng(), rng(), rng() };
+        memcpy(user, r, 32U);
+        ata_address(sell, user, 0, base);
+        ata_address(sell, user, 1, quote);
+        vol_address(buy, user, vol);
+        TrjittSimAccountUpdate *u = &ch[n_ch++];
+        u->pubkey = user; u->owner = SYSTEM; u->rent_epoch = UINT64_MAX; u->lamports = 1000000000000ULL;
+        clone_rekeyed(base_data, sell->base_acct.data, (size_t)sell->base_acct.data_len, sell->user_key, user);
+        put64(base_data + 64U, 10000000000000ULL);
+        u = &ch[n_ch++];
+        u->pubkey = base; u->owner = sell->base_acct.owner; u->lamports = sell->base_acct.lamports;
+        u->data = base_data; u->data_len = sell->base_acct.data_len; u->rent_epoch = sell->base_acct.rent_epoch;
+        if (buy->user_vol != 0xFFU) {
+            clone_rekeyed(vol_data, buy->vol_acct.data, (size_t)buy->vol_acct.data_len, buy->user_key, user);
+            u = &ch[n_ch++];
+            u->pubkey = vol; u->owner = buy->vol_acct.owner; u->lamports = buy->vol_acct.lamports;
+            u->data = vol_data; u->data_len = buy->vol_acct.data_len; u->rent_epoch = buy->vol_acct.rent_epoch;
+        }
+    }
+
     for (size_t i = 0U; i < n; i++) {
         Tx *t = &w->txs[i];
         t->is_buy = (rng() % 100ULL) < buy_pct;
-        t->broke = (rng() % 100ULL) < broke_pct;
+        t->broke = !wallets && (rng() % 100ULL) < broke_pct;
         const Template *tp = t->is_buy ? buy : sell;
         const TrjittSimTx *src = &tp->fix.tx;
-        uint8_t *blob = w->blob + i * per_user;
+        uint8_t *blob = w->blob + (wallets ? i % wallets : i) * per_user;
         uint8_t *user = blob, *base = blob + 32U, *quote = blob + 64U, *vol = blob + 96U;
         uint8_t *base_data = blob + 128U, *vol_data = base_data + tp->base_acct.data_len;
-        uint64_t r[4] = { rng(), rng(), rng(), rng() };
-        memcpy(user, r, 32U);
-        ata_address(tp, user, 0, base);
-        ata_address(tp, user, 1, quote);
-        if (tp->user_vol != 0xFFU) vol_address(tp, user, vol);
+        if (!wallets) {
+            uint64_t r[4] = { rng(), rng(), rng(), rng() };
+            memcpy(user, r, 32U);
+            ata_address(tp, user, 0, base);
+            ata_address(tp, user, 1, quote);
+            if (tp->user_vol != 0xFFU) vol_address(tp, user, vol);
+        }
 
         /* amounts: 0.002 .. 0.2 SOL of quote for a buy, a comparable share of base for a sell */
         const uint64_t tmpl_in = get64(src->instructions[tp->swap_ix].data + 8U);
@@ -208,19 +239,21 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
         if (tp->wrap_ix != UINT32_MAX) { memcpy(t->wrap_data, src->instructions[tp->wrap_ix].data, 12U); put64(t->wrap_data + 4U, wrap); }
 
         /* the user's accounts */
-        TrjittSimAccountUpdate *u = &ch[n_ch++];
-        u->pubkey = user; u->owner = SYSTEM; u->rent_epoch = UINT64_MAX;
-        u->lamports = 20000000ULL + (t->is_buy ? (t->broke ? wrap / 2ULL : wrap) : 0ULL);
-        clone_rekeyed(base_data, tp->base_acct.data, (size_t)tp->base_acct.data_len, tp->user_key, user);
-        put64(base_data + 64U, t->is_buy ? 0ULL : (t->broke ? amount / 2ULL : amount + rng() % 1000ULL));
-        u = &ch[n_ch++];
-        u->pubkey = base; u->owner = tp->base_acct.owner; u->lamports = tp->base_acct.lamports;
-        u->data = base_data; u->data_len = tp->base_acct.data_len; u->rent_epoch = tp->base_acct.rent_epoch;
-        if (tp->user_vol != 0xFFU) {
-            clone_rekeyed(vol_data, tp->vol_acct.data, (size_t)tp->vol_acct.data_len, tp->user_key, user);
+        if (!wallets) {
+            TrjittSimAccountUpdate *u = &ch[n_ch++];
+            u->pubkey = user; u->owner = SYSTEM; u->rent_epoch = UINT64_MAX;
+            u->lamports = 20000000ULL + (t->is_buy ? (t->broke ? wrap / 2ULL : wrap) : 0ULL);
+            clone_rekeyed(base_data, tp->base_acct.data, (size_t)tp->base_acct.data_len, tp->user_key, user);
+            put64(base_data + 64U, t->is_buy ? 0ULL : (t->broke ? amount / 2ULL : amount + rng() % 1000ULL));
             u = &ch[n_ch++];
-            u->pubkey = vol; u->owner = tp->vol_acct.owner; u->lamports = tp->vol_acct.lamports;
-            u->data = vol_data; u->data_len = tp->vol_acct.data_len; u->rent_epoch = tp->vol_acct.rent_epoch;
+            u->pubkey = base; u->owner = tp->base_acct.owner; u->lamports = tp->base_acct.lamports;
+            u->data = base_data; u->data_len = tp->base_acct.data_len; u->rent_epoch = tp->base_acct.rent_epoch;
+            if (tp->user_vol != 0xFFU) {
+                clone_rekeyed(vol_data, tp->vol_acct.data, (size_t)tp->vol_acct.data_len, tp->user_key, user);
+                u = &ch[n_ch++];
+                u->pubkey = vol; u->owner = tp->vol_acct.owner; u->lamports = tp->vol_acct.lamports;
+                u->data = vol_data; u->data_len = tp->vol_acct.data_len; u->rent_epoch = tp->vol_acct.rent_epoch;
+            }
         }
 
         /* the transaction: the template with this user's keys and amounts */
@@ -447,7 +480,8 @@ int main(int argc, char **argv) {
     if (!derive_ok) return 2;
 
     World w;
-    if (world_build(&w, &sell, &buy, n, env_u("FISSION_BUY_PCT", 50U), env_u("FISSION_BROKE_PCT", 3U)) != 0) { fprintf(stderr, "cannot build the world\n"); return 2; }
+    const size_t wallets = env_u("FISSION_WALLETS", 0U);
+    if (world_build(&w, &sell, &buy, n, env_u("FISSION_BUY_PCT", 50U), env_u("FISSION_BROKE_PCT", 3U), wallets) != 0) { fprintf(stderr, "cannot build the world\n"); return 2; }
 
     TrjittSimOptions opts;
     memset(&opts, 0, sizeof(opts));
@@ -473,6 +507,8 @@ int main(int argc, char **argv) {
     }
     printf("batch: %zu transactions on one pool: %zu buys, %zu sells; %zu with a minimum output at the initial price, %zu from users who cannot pay\n",
            n, n_buy, n - n_buy, n_snipe, n_broke);
+    if (wallets) printf("       sent by %zu wallets, each buying and selling from its own accounts\n", wallets);
+    else printf("       every transaction from a user of its own\n");
 
     /* reference */
     Map ref;
@@ -633,8 +669,8 @@ int main(int argc, char **argv) {
     }
 
     const uint64_t e2e = f3 - f1;
-    printf("fission:   %u threads, %" PRIu64 " shared accounts (%" PRIu64 " bytes, %" PRIu64 " written), %" PRIu64 " shapes, %" PRIu64 " digests\n",
-           fo.threads, st.n_hot, st.hot_bytes, st.written_bytes, st.n_shapes, st.n_digests);
+    printf("fission:   %u threads, %" PRIu64 " classes, %" PRIu64 " shared accounts (%" PRIu64 " bytes, %" PRIu64 " written), %" PRIu64 " shapes, %" PRIu64 " digests\n",
+           fo.threads, st.n_classes, st.n_hot, st.hot_bytes, st.written_bytes, st.n_shapes, st.n_digests);
     printf("  phase 1  %9.1f ms slicing + %.1f ms folding (%.1f us per transaction per thread; %" PRIu64 " instructions sliced, %.1f%% on shared values; %" PRIu64 " frames sliced, %" PRIu64 " native)\n",
            (double)st.extract_ns / 1e6, (double)st.fold_ns / 1e6, (double)st.extract_ns * fo.threads / 1e3 / (double)n, st.insns,
            st.insns ? 100.0 * (double)st.tainted_insns / (double)st.insns : 0.0, st.sliced_frames, st.native_frames);

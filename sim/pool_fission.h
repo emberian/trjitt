@@ -15,6 +15,9 @@
  *     under which the run takes the same branches (guards), the values it stores to shared
  *     accounts and to its own accounts as expressions of the shared bytes, and the concrete
  *     rest (status, compute units, the post images of its own accounts).
+ *     Transactions that name the same accounts in the same instructions and differ only in
+ *     instruction-data bytes (one wallet sending many swaps) are one class: one of them is run,
+ *     with the bytes that differ symbolic as well, and the path serves all of them.
  *   Fold (parallel): a shared byte no path of the batch stores to has one value for the whole
  *     batch, so reads of it become constants and guards on it are decided. What is left is the
  *     *residual tape*. Tapes that differ only in constants are one *shape*; the constants are
@@ -85,6 +88,10 @@ enum {
     TRJITT_FX_GUARD,        /* the path holds only if (a != 0) == aux */
     TRJITT_FX_STORE,        /* aux = width, imm = arena offset: the low `aux` bytes of a */
     TRJITT_FX_OUT,          /* aux = slot: a value Phase 3 needs (the reduce tape emits one per LOAD) */
+    /* aux bytes of a program's read-only data at guest address a (a lookup table indexed by a
+     * shared value); imm = which program, among those the shape names. An address outside the
+     * data is a path that does not hold. Counted in `n_calls`: it needs the program's image. */
+    TRJITT_FX_ROLOAD,
     TRJITT_FX_OP_COUNT
 };
 
@@ -192,7 +199,7 @@ typedef struct TrjittFissionOptions {
     uint32_t         threads;           /* threads of phases 1 and 3 [1] */
     const uint32_t  *cpus;              /* thread i runs on cpus[i % n_cpus] */
     uint32_t         n_cpus;
-    uint32_t         max_paths;         /* recorded paths per transaction, 1..4 [2] */
+    uint32_t         max_paths;         /* recorded paths per transaction or class, 1..32 [2] */
     uint32_t         hot_min_refs;      /* an account some transaction may write is shared when this many reference it [2] */
     uint32_t         summarize_guards;  /* a call that branches on shared values this often becomes one operation [3] */
     const TrjittFissionIntrinsics *intrinsics; /* callees to evaluate natively [none: every summarized call is re-run] */
@@ -205,6 +212,8 @@ typedef struct TrjittFissionStats {
     uint64_t n_path0, n_alt, n_noop, n_fallback;       /* how transactions were decided in Phase 2 */
     uint64_t n_bail[TRJITT_FISSION_BAIL_COUNT];        /* transactions without a recorded path, by reason */
     uint64_t n_digests, n_shapes;
+    uint64_t n_classes;                                /* groups of transactions that differ only in instruction data
+                                                          and share their recorded paths; n_tx when none do */
     uint64_t ops_evaluated, guard_misses, calls_replayed, calls_native;
     uint64_t raw_nodes, raw_guards;                    /* before folding, summed over paths */
     uint64_t insns, tainted_insns, sliced_frames, native_frames, summarized_calls;

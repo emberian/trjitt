@@ -85,6 +85,8 @@ typedef struct FxRawPath {
     uint32_t        n_calls;
     const FxSumEq  *sums;
     uint32_t        n_sums;
+    const TrjittSimdProgram *const *ro;     /* programs whose read-only data ROLOAD nodes read (`x` indexes it) */
+    uint32_t        n_ro;
     const TrjittSimResult *res; /* post images of the requested accounts */
     /* statistics */
     uint64_t        insns, tainted_insns, native_frames, sliced_frames;
@@ -104,11 +106,16 @@ TrjittSimWorker *fx_slicer_worker(FxSlicer *s);
 /* Certified intrinsics of the snapshot's programs (`pool_fission.c`). */
 void      fx_slicer_set_intrinsics(FxSlicer *s, const struct TrjittFissionIntrinsics *tab);
 
+/* Instruction-data bytes that are parameters: a LOAD node with `a == FX_PARAM_ACCT` reads
+ * `aux` bytes at `x & 0xFFF` of the data of top-level instruction `x >> 12`. */
+#define FX_PARAM_ACCT 127U
+
 /* Run `tx` on the snapshot with `state` laid over it, recording the path it takes as a function of
- * the shared accounts' bytes. `req`/`n_req` are the accounts whose post images are wanted. */
+ * the shared accounts' bytes and, where `pmask[ix][byte]` is set, of its instruction data (`pmask`
+ * or any `pmask[ix]` may be NULL). `req`/`n_req` are the accounts whose post images are wanted. */
 int fx_slice_tx(FxSlicer *s, const TrjittSimTx *tx, const TrjittSimOptions *opts,
                 const TrjittSimAccountUpdate *state, size_t n_state,
-                const uint8_t (*req)[32], uint32_t n_req, FxRawPath *out);
+                const uint8_t (*req)[32], uint32_t n_req, const uint8_t *const *pmask, FxRawPath *out);
 
 void      fx_slicer_set_summarize(FxSlicer *s, uint32_t guards);
 

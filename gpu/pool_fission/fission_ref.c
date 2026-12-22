@@ -146,7 +146,7 @@ static int eval(const Shape *s, const uint64_t *par, uint8_t *arena, uint64_t *o
             case TRJITT_FX_ACCA: acca += v[o->a]; break;
             case TRJITT_FX_ACCB: accb += v[o->a]; break;
             case TRJITT_FX_ACCEQ: r[i] = (acca == accb); break;
-            case TRJITT_FX_CALLF: case TRJITT_FX_CALLOUT: return -1;
+            case TRJITT_FX_CALLF: case TRJITT_FX_CALLOUT: case TRJITT_FX_ROLOAD: return -1;
             default: r[i] = op2(o->op, v[o->a], (o->op >= TRJITT_FX_NEG) ? 0ULL : v[o->b]); break;
         }
     }

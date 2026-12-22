@@ -136,6 +136,13 @@ static inline void sh_put(FxShadow *s, uint32_t off, uint32_t entry) {
     s->e[off] = entry;
 }
 
+/* 1 when `[off, off + len)` (len <= 8) lies in lines that hold no entry at all. */
+static inline int sh_clean(const FxShadow *s, uint32_t off, uint32_t len) {
+    const uint32_t l0 = off >> 6, l1 = (off + len - 1U) >> 6;
+    if (s->src && off < s->src_len) return 0;
+    return !sh_live(s, l0) && (l1 == l0 || !sh_live(s, l1));
+}
+
 static int sh_any(const FxShadow *s, uint32_t off, uint32_t len) {
     if (!s || len == 0U) return 0;
     uint32_t l0 = off >> 6, l1 = (off + len - 1U) >> 6;
@@ -201,6 +208,10 @@ typedef struct FxFrame {
     uint32_t                *stamp;          /* per stack byte: sequence number of the last store */
     uint32_t                 rs[11];
     uint32_t                 stack_hi, heap_hi;
+    /* the input segment last resolved: guest range, its shadow (or NULL) and the shadow offset of `in_lo` */
+    uint64_t                 in_lo, in_hi;
+    FxShadow                *in_sh;
+    uint32_t                 in_off;
     FxLam                    snap[TRJITT_SIM_MAX_IX_ACCOUNTS];
     FxLam                    pre[TRJITT_SIM_MAX_IX_ACCOUNTS];
     FxCallFrame              calls[TRJITT_SIMD_MAX_CALL_DEPTH];
@@ -221,6 +232,7 @@ struct FxSlicer {
     FxSink  *sinks;   uint32_t n_sinks;
     FxCall  *calls;   uint32_t n_calls;
     FxSumEq *sums;    uint32_t n_sums;
+    const TrjittSimdProgram *ro[8];    uint32_t n_ro;
     FxOpnd  *sum_pool; uint32_t n_sum_pool;
     uint32_t *memo;   /* LOAD nodes by (account, offset, width) */
 
@@ -229,6 +241,7 @@ struct FxSlicer {
     FxCand   cand[FX_MAX_CAND];
     uint32_t n_cand;
     uint32_t cand_lo;       /* candidates below this belong to a calling frame (all impure by now) */
+    uint32_t n_live;        /* candidates that can still become one operation */
     uint32_t seq;
 
     uint32_t pend_ix[FX_IX_BYTES];
@@ -244,6 +257,7 @@ struct FxSlicer {
     uint64_t skip_rec;      /* that sum on this run */
     uint64_t insns, tainted, sliced_frames, native_frames, summarized;
     const TrjittSimTx *tx;
+    const uint8_t *const *pmask;    /* per top-level instruction: its parameter bytes, or NULL */
     TrjittSimResult res;
 };
 
@@ -346,7 +360,7 @@ static uint32_t fx_byte_of(const FxSlicer *S, uint32_t n, uint32_t k, uint32_t d
     switch (x->op) {
         case TRJITT_FX_LOAD:
             if (k >= x->aux) return 0U;
-            return SH_SRC(x->a, ((x->x >= FX_LOAD_LAMPORTS) ? FX_LAM_OFF + (x->x - FX_LOAD_LAMPORTS) : x->x) + k);
+            return SH_SRC(x->a, ((x->a != FX_PARAM_ACCT && x->x >= FX_LOAD_LAMPORTS) ? FX_LAM_OFF + (x->x - FX_LOAD_LAMPORTS) : x->x) + k);
         case TRJITT_FX_SHR:
             if (!(x->fl & FX_B_IMM) || (x->imm & 7ULL) || x->imm > 56ULL) return FX_BYTE_UNKNOWN;
             return fx_byte_of(S, x->a, k + (uint32_t)(x->imm >> 3), depth + 1U);
@@ -409,7 +423,7 @@ static uint32_t fx_entries_node(FxSlicer *S, const uint32_t *e, uint32_t w, uint
             while (k + m < w && e[k + m] == SH_SRC(hot, off + m)) m++;
             m = (m >= 8U) ? 8U : (m >= 4U) ? 4U : (m >= 2U) ? 2U : 1U;
             const uint64_t pv = (val >> (8U * k)) & ((m == 8U) ? UINT64_MAX : ((1ULL << (8U * m)) - 1ULL));
-            piece = fx_load_node(S, hot, (off >= FX_LAM_OFF) ? FX_LOAD_LAMPORTS + (off - FX_LAM_OFF) : off, m, pv);
+            piece = fx_load_node(S, hot, (hot != FX_PARAM_ACCT && off >= FX_LAM_OFF) ? FX_LOAD_LAMPORTS + (off - FX_LAM_OFF) : off, m, pv);
         } else {
             uint32_t n = e[k] >> 3, b0 = e[k] & 7U;
             if (n == FX_POISON) { fx_bail(S, TRJITT_FISSION_BAIL_POISON); return FX_POISON; }
@@ -685,7 +699,9 @@ static FxShadow *fx_resolve(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t *off,
             *seg = fi->ix_data_va + fi->ix_len - va;
             return &F->ix;
         }
-        if (va < fi->ix_data_va) *seg = fi->ix_data_va - va;
+        /* the account count before the first record, or the data length before the instruction data */
+        if (lo == 0U && fi->n_accts) { if (va < fi->accts[0].hdr_va) *seg = fi->accts[0].hdr_va - va; }
+        else if (va < fi->ix_data_va) *seg = fi->ix_data_va - va;
         return NULL;
     }
     if (va >= FX_MM_HEAP) {
@@ -889,7 +905,14 @@ static inline int fx_cand_ok(const TrjittSimdProgram *p) {
     return p->frame_bump != 0ULL && p->stack_frame_size != 0U;
 }
 
-static void fx_cand_impure(FxSlicer *S) { for (uint32_t i = S->cand_lo; i < S->n_cand; i++) S->cand[i].impure = 1U; }
+static inline void fx_cand_drop(FxSlicer *S, FxCand *c) { if (!c->impure) { c->impure = 1U; S->n_live--; } }
+static void fx_cand_impure(FxSlicer *S) { for (uint32_t i = S->cand_lo; i < S->n_cand; i++) fx_cand_drop(S, &S->cand[i]); }
+/* A callee that has run this long will not be summarized: stop tracking it. */
+static inline int fx_cand_spent(FxSlicer *S, FxCand *c) {
+    if (c->impure) return 1;
+    if (S->insns - c->steps0 > FX_CALL_STEPS) { fx_cand_drop(S, c); return 1; }
+    return 0;
+}
 
 static void fx_cand_load(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t w, uint64_t val) {
     if (va >= FX_MM_HEAP) { fx_cand_impure(S); return; }
@@ -899,18 +922,18 @@ static void fx_cand_load(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t w, uint6
     if (phys == UINT64_MAX) { fx_cand_impure(S); return; }
     for (uint32_t ci = S->cand_lo; ci < S->n_cand; ci++) {
         FxCand *c = &S->cand[ci];
-        if (c->impure) continue;
+        if (fx_cand_spent(S, c)) continue;
         uint32_t fresh = 0U;
         for (uint32_t k = 0U; k < w; k++) fresh += (F->stamp[phys + k] >= c->seq0);
         if (fresh == w) continue;                               /* its own store */
-        if (va >= c->own_va_lo || fresh != 0U) { c->impure = 1U; continue; }
+        if (va >= c->own_va_lo || fresh != 0U) { fx_cand_drop(S, c); continue; }
         uint32_t j = 0U;
         for (; j < c->n_in; j++) {
             if (c->in[j].va == va && c->in[j].width == w) break;
-            if (va < c->in[j].va + c->in[j].width && c->in[j].va < va + w) { c->impure = 1U; break; }
+            if (va < c->in[j].va + c->in[j].width && c->in[j].va < va + w) { fx_cand_drop(S, c); break; }
         }
         if (c->impure || j < c->n_in) continue;
-        if (c->n_in == FX_CALL_MAX_IN) { c->impure = 1U; continue; }
+        if (c->n_in == FX_CALL_MAX_IN) { fx_cand_drop(S, c); continue; }
         c->in[j].va = va; c->in[j].width = w; c->in[j].val = val;
         memset(c->in[j].e, 0, sizeof(c->in[j].e));
         for (uint32_t k = 0U; k < w; k++) c->in[j].e[k] = sh_get(&F->stack, (uint32_t)phys + k);
@@ -927,7 +950,7 @@ static void fx_cand_store(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t w) {
     for (uint32_t k = 0U; k < w; k++) F->stamp[phys + k] = S->seq;
     for (uint32_t ci = S->cand_lo; ci < S->n_cand; ci++) {
         FxCand *c = &S->cand[ci];
-        if (c->impure) continue;
+        if (fx_cand_spent(S, c)) continue;
         if (va >= c->own_va_lo) {
             if (va + w > c->own_va_hi) c->own_va_hi = va + w;
             if (c->n_own < FX_CAND_OWN) { c->own[c->n_own].phys = (uint32_t)phys; c->own[c->n_own].width = w; c->n_own++; }
@@ -937,17 +960,17 @@ static void fx_cand_store(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t w) {
         uint32_t j = 0U;
         for (; j < c->n_out; j++) {
             if (c->out[j].va == va && c->out[j].width == w) break;
-            if (va < c->out[j].va + c->out[j].width && c->out[j].va < va + w) { c->impure = 1U; break; }
+            if (va < c->out[j].va + c->out[j].width && c->out[j].va < va + w) { fx_cand_drop(S, c); break; }
         }
         if (c->impure || j < c->n_out) continue;
-        if (c->n_out == FX_CALL_MAX_OUT) { c->impure = 1U; continue; }
+        if (c->n_out == FX_CALL_MAX_OUT) { fx_cand_drop(S, c); continue; }
         c->out[j].va = va; c->out[j].width = w;
         c->n_out++;
     }
 }
 
 static void fx_cand_push(FxSlicer *S, FxFrame *F, const uint64_t *r, uint64_t entry_pc, uint32_t frame_idx) {
-    if (S->bail || S->n_cand == FX_MAX_CAND || !fx_cand_ok(F->prog)) return;
+    if (S->bail || S->n_cand == FX_MAX_CAND || !fx_cand_ok(F->prog) || fx_debug == 2) return;
     if (!(F->rs[1] | F->rs[2] | F->rs[3] | F->rs[4] | F->rs[5])) return;
     if (!F->stamp) {
         F->stamp = (uint32_t *)calloc(FX_STACK_BYTES, 4U);
@@ -964,6 +987,7 @@ static void fx_cand_push(FxSlicer *S, FxFrame *F, const uint64_t *r, uint64_t en
     c->entry_pc = entry_pc; c->steps0 = S->insns;
     for (uint32_t i = 0U; i < 5U; i++) { c->reg[i] = r[1U + i]; c->rs[i] = F->rs[1U + i]; }
     c->n_in = 0U; c->n_out = 0U; c->impure = 0U; c->inner = 0U; c->n_own = 0U;
+    S->n_live++;
     c->skip_node = S->skip_node; c->skip_rec = S->skip_rec;
 }
 
@@ -971,6 +995,7 @@ static void fx_cand_push(FxSlicer *S, FxFrame *F, const uint64_t *r, uint64_t en
 static void fx_cand_pop(FxSlicer *S, FxFrame *F, uint64_t *r) {
     FxCand *c = &S->cand[--S->n_cand];
     const uint64_t steps = S->insns - c->steps0;
+    if (!c->impure) S->n_live--;
     if (c->impure || c->inner || S->bail || S->n_guards - c->guard_mark < S->summarize_guards || steps > FX_CALL_STEPS ||
         c->call_mark >= FX_MAX_CALLS) return;
     for (uint32_t i = S->cand_lo; i < S->n_cand; i++) S->cand[i].inner = 1U;
@@ -1435,6 +1460,12 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
     c->halt_pc = prog->entry_pc;
     memcpy(r, c->regs, sizeof(r));
     memset(rs, 0, 11U * sizeof(uint32_t));
+    /* bounds of the fast paths below: the whole stack when it has no frame gaps; v2 swaps `sub imm` */
+    const uint64_t stack_fast = (prog->enable_stack_frame_gaps && prog->stack_frame_size) ? 0ULL
+                              : ((c->stack_len < F->stack.n) ? c->stack_len : F->stack.n);
+    const uint64_t ro_base = (ver == 3U) ? 0ULL : c->rodata_vaddr;
+    const int swap_sub_v2 = (ver == 2U);
+    F->in_lo = 1ULL; F->in_hi = 0ULL; F->in_sh = NULL; F->in_off = 0U;
     const uint32_t cand_base = S->n_cand, cand_lo_saved = S->cand_lo;
     S->cand_lo = cand_base;
 
@@ -1448,9 +1479,48 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
 
         switch ((TrjittSimdKind)ins->kind) {
             case SIMD_OP_ALU64_IMM:
+                if (!rs[dst] && !swap_sub_v2 && !(fx_debug & 16)) {
+                    const uint64_t b = ins->imm64;
+                    int done = 1;
+                    switch (ins->subop) {
+                        case SIMD_ALU_ADD: r[dst] += b; break;
+                        case SIMD_ALU_SUB: r[dst] -= b; break;
+                        case SIMD_ALU_MUL: r[dst] *= b; break;
+                        case SIMD_ALU_OR: case SIMD_ALU_HOR64: r[dst] |= b; break;
+                        case SIMD_ALU_AND: r[dst] &= b; break;
+                        case SIMD_ALU_XOR: r[dst] ^= b; break;
+                        case SIMD_ALU_MOV: r[dst] = b; break;
+                        case SIMD_ALU_LSH: r[dst] <<= (b & 63ULL); break;
+                        case SIMD_ALU_RSH: r[dst] >>= (b & 63ULL); break;
+                        case SIMD_ALU_ARSH: r[dst] = (uint64_t)((int64_t)r[dst] >> (b & 63ULL)); break;
+                        default: done = 0; break;
+                    }
+                    if (done) { pc += 1ULL; break; }
+                }
+                goto alu_general;
             case SIMD_OP_ALU64_REG:
+                if (!(rs[dst] | rs[src]) && !(fx_debug & 16)) {
+                    const uint64_t b = r[src];
+                    int done = 1;
+                    switch (ins->subop) {
+                        case SIMD_ALU_ADD: r[dst] += b; break;
+                        case SIMD_ALU_SUB: r[dst] -= b; break;
+                        case SIMD_ALU_MUL: r[dst] *= b; break;
+                        case SIMD_ALU_OR: r[dst] |= b; break;
+                        case SIMD_ALU_AND: r[dst] &= b; break;
+                        case SIMD_ALU_XOR: r[dst] ^= b; break;
+                        case SIMD_ALU_MOV: r[dst] = b; break;
+                        case SIMD_ALU_LSH: r[dst] <<= (b & 63ULL); break;
+                        case SIMD_ALU_RSH: r[dst] >>= (b & 63ULL); break;
+                        case SIMD_ALU_ARSH: r[dst] = (uint64_t)((int64_t)r[dst] >> (b & 63ULL)); break;
+                        default: done = 0; break;
+                    }
+                    if (done) { pc += 1ULL; break; }
+                }
+                goto alu_general;
             case SIMD_OP_ALU32_IMM:
-            case SIMD_OP_ALU32_REG: {
+            case SIMD_OP_ALU32_REG:
+            alu_general: {
                 const int fk = fx_alu(S, ins, r, rs, ver == 2U);
                 if (fk) {
                     if (fk == TRJITT_FAULT_UNSUPPORTED_INSN) fx_halt(F, TRJITT_HOST_EXIT_INVALID_CALL, (uint8_t)fk, pc, 0ULL, 0U);
@@ -1491,14 +1561,66 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
 
             case SIMD_OP_LDX: {
                 const uint32_t width = ins->subop;
+                if (rs[src] && rs[src] != FX_POISON && prog->rodata_owned) {
+                    /* a table in read-only data indexed by a shared value: the value read is a
+                     * function of the address, which only has to stay inside the data */
+                    const uint64_t ta = r[src] + (uint64_t)(int64_t)ins->off;
+                    if (ta < FX_MM_STACK && ta >= ro_base && ta - ro_base + width <= prog->rodata_len && c->rodata_ptr == prog->rodata_owned) {
+                        uint32_t ri = 0U;
+                        for (; ri < S->n_ro; ri++) if (S->ro[ri] == prog) break;
+                        if (ri < 8U) {
+                            if (ri == S->n_ro) S->ro[S->n_ro++] = prog;
+                            FxOpnd oa = { rs[src], r[src] };
+                            if (ins->off) oa = fx_n(S, fx_bin(S, TRJITT_FX_ADD, oa, fx_c((uint64_t)(int64_t)ins->off)));
+                            fx_guard_cmp(S, TRJITT_FX_LEU, fx_c(ro_base), oa);
+                            fx_guard_cmp(S, TRJITT_FX_LEU, oa, fx_c(ro_base + prog->rodata_len - width));
+                            const uint64_t tv = fxg_rd(prog->rodata_owned + (ta - ro_base), width);
+                            rs[dst] = fx_node(S, TRJITT_FX_ROLOAD, (uint8_t)width, oa, fx_c(0ULL), ri, tv);
+                            r[dst] = tv;
+                            S->tainted++;
+                            pc += 1ULL;
+                            break;
+                        }
+                    }
+                }
                 if (rs[src]) fx_conc_reg(S, F, r, src);
                 const uint64_t va = r[src] + (uint64_t)(int64_t)ins->off;
+                if (!S->n_live && !(fx_debug & 4)) {
+                    /* the common loads: a plain value from the stack, the heap, read-only data or the
+                     * part of the input the engine keeps contiguous */
+                    const uint64_t so = va - FX_MM_STACK, ho = va - FX_MM_HEAP, io = va - FX_MM_INPUT;
+                    if (so < stack_fast && so + width <= stack_fast) {
+                        if (sh_clean(&F->stack, (uint32_t)so, width)) { r[dst] = fxg_rd(c->stack_ptr + so, width); rs[dst] = 0U; pc += 1ULL; break; }
+                    } else if (va >= FX_MM_INPUT) {
+                        if (io + width <= c->input_len && c->input_ptr) {
+                            if (!(va >= F->in_lo && va + width <= F->in_hi)) {
+                                uint32_t o2 = 0U; uint64_t sg = 1ULL;
+                                FxShadow *s2 = fx_resolve(S, F, va, &o2, &sg);
+                                if (sg >= width) { F->in_lo = va; F->in_hi = va + sg; F->in_sh = s2; F->in_off = o2; }
+                                else { F->in_lo = 1ULL; F->in_hi = 0ULL; }
+                            }
+                            if (va >= F->in_lo && va + width <= F->in_hi &&
+                                (!F->in_sh || sh_clean(F->in_sh, F->in_off + (uint32_t)(va - F->in_lo), width))) {
+                                r[dst] = fxg_rd(c->input_ptr + io, width); rs[dst] = 0U; pc += 1ULL; break;
+                            }
+                        }
+                    } else if (va >= FX_MM_HEAP) {
+                        if (ho + width <= c->heap_len && ho + width <= F->heap.n && c->heap_ptr && sh_clean(&F->heap, (uint32_t)ho, width)) {
+                            r[dst] = fxg_rd(c->heap_ptr + ho, width); rs[dst] = 0U; pc += 1ULL; break;
+                        }
+                    } else if (va < FX_MM_STACK) {
+                        const uint64_t ro = va - ro_base;
+                        if (va >= ro_base && ro + width <= c->rodata_len && c->rodata_ptr) {
+                            r[dst] = fxg_rd(c->rodata_ptr + ro, width); rs[dst] = 0U; pc += 1ULL; break;
+                        }
+                    }
+                }
                 uint64_t val = 0ULL; uint8_t fk = 0U;
                 if (!fxg_load(prog, c, va, width, &val, &fk)) {
                     fx_halt(F, TRJITT_HOST_EXIT_ACCESS_VIOL, fk, pc, va, width);
                     goto halted;
                 }
-                if (S->n_cand > S->cand_lo) fx_cand_load(S, F, va, width, val);
+                if (S->n_live) fx_cand_load(S, F, va, width, val);
                 uint32_t off = 0U; uint64_t seg = 1ULL, sh_node = 0U;
                 FxShadow *sh = fx_resolve(S, F, va, &off, &seg);
                 if (seg >= width) {
@@ -1526,13 +1648,32 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
                 const uint64_t va = r[dst] + (uint64_t)(int64_t)ins->off;
                 const uint64_t vv = is_imm ? ins->imm64 : r[src];
                 const uint32_t sv = is_imm ? 0U : rs[src];
+                if (!S->n_live && !sv && !(fx_debug & 8)) {
+                    /* a plain value to plain stack or heap bytes */
+                    const uint64_t so = va - FX_MM_STACK, ho = va - FX_MM_HEAP;
+                    if (so < stack_fast && so + width <= stack_fast && so + width <= c->stack_wlen) {
+                        if (sh_clean(&F->stack, (uint32_t)so, width)) {
+                            fxg_wr(c->stack_wptr + so, width, vv);
+                            if (so + width > F->stack_hi) F->stack_hi = (uint32_t)(so + width);
+                            pc += 1ULL;
+                            break;
+                        }
+                    } else if (va >= FX_MM_HEAP && va < FX_MM_INPUT) {
+                        if (ho + width <= c->heap_wlen && ho + width <= F->heap.n && c->heap_wptr && sh_clean(&F->heap, (uint32_t)ho, width)) {
+                            fxg_wr(c->heap_wptr + ho, width, vv);
+                            if (ho + width > F->heap_hi) F->heap_hi = (uint32_t)(ho + width);
+                            pc += 1ULL;
+                            break;
+                        }
+                    }
+                }
                 uint8_t fk = 0U;
                 if (!fxg_store(prog, c, r, &cu, va, width, vv, &fk)) {
                     if (c->exit_code == 0U) c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                     c->fault_vaddr = va; c->fault_len = width; c->fault_kind = fk; c->halt_pc = pc;
                     goto halted;
                 }
-                if (S->n_cand > S->cand_lo) fx_cand_store(S, F, va, width);
+                if (S->n_live) fx_cand_store(S, F, va, width);
                 uint32_t off = 0U; uint64_t seg = 1ULL;
                 FxShadow *sh = fx_resolve(S, F, va, &off, &seg);
                 if (va >= FX_MM_INPUT) {
@@ -1721,7 +1862,7 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
         }
     }
 halted:
-    S->n_cand = cand_base;
+    while (S->n_cand > cand_base) { --S->n_cand; if (!S->cand[S->n_cand].impure) S->n_live--; }
     S->cand_lo = cand_lo_saved;
     /* the engine reads r0 as the program's result */
     if (c->exit_code == TRJITT_HOST_EXIT_OK && rs[0]) {
@@ -1746,8 +1887,12 @@ static FxFrame *fx_frame(FxSlicer *S, uint32_t depth) {
 }
 
 /* Can anything this frame sees depend on shared bytes? */
+static inline const uint8_t *fx_pmask(const FxSlicer *S, const TrjittSimFrameInfo *fi) {
+    return (S->pmask && fi->depth == 1U && fi->outer_ix_index < S->tx->instructions_len) ? S->pmask[fi->outer_ix_index] : NULL;
+}
+
 static int fx_frame_tainted(FxSlicer *S, const TrjittSimFrameInfo *fi) {
-    int t = (S->pend_ix_any != 0U);
+    int t = (S->pend_ix_any != 0U) || (fx_pmask(S, fi) != NULL);
     for (uint32_t i = 0U; i < fi->n_accts; i++) {
         if (fi->accts[i].is_dup) continue;
         const FxAcct *fa = fx_acct(S, fi, i);
@@ -1758,7 +1903,7 @@ static int fx_frame_tainted(FxSlicer *S, const TrjittSimFrameInfo *fi) {
 
 static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
     FxSlicer *S = (FxSlicer *)user;
-    if (S->bail || !fx_frame_tainted(S, fi)) { S->native_frames++; S->pend_ix_any = 0U; return -1; }
+    if (S->bail || (fx_debug & 32) || !fx_frame_tainted(S, fi)) { S->native_frames++; S->pend_ix_any = 0U; return -1; }
     FxFrame *F = fx_frame(S, fi->depth);
     if (!F) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return -1; }
     S->cu_limit = fi->cu_limit;
@@ -1770,7 +1915,11 @@ static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
         for (uint32_t k = 0U; k < S->pend_ix_len && k < F->ix.n; k++) if (S->pend_ix[k]) sh_put(&F->ix, k, S->pend_ix[k]);
     }
     S->pend_ix_any = 0U;
-    if (fi->depth == 1U) { S->ret_len = 0U; S->ret_any = 0U; }
+    if (fi->depth == 1U) {
+        S->ret_len = 0U; S->ret_any = 0U;
+        const uint8_t *pm = fx_pmask(S, fi);
+        if (pm) for (uint32_t k = 0U; k < F->ix.n; k++) if (pm[k]) sh_put(&F->ix, k, SH_SRC(FX_PARAM_ACCT, (fi->outer_ix_index << 12) | k));
+    }
     for (uint32_t i = 0U; i < fi->n_accts; i++) if (!fi->accts[i].is_dup) fx_lam_now(S, fi, i, &F->snap[i]);
     S->sliced_frames++;
 
@@ -1809,6 +1958,16 @@ static void fx_hook_builtin(void *user, const TrjittSimFrameInfo *fi, int done, 
             fx_lam_now(S, fi, u, &F->pre[i]);
         }
         memset(F->rs, 0, sizeof(F->rs));
+        const uint8_t *pm = fx_pmask(S, fi);
+        if (pm) {
+            /* a top-level instruction whose data bytes are parameters */
+            S->pend_ix_len = (fi->ix_len < FX_IX_BYTES) ? fi->ix_len : FX_IX_BYTES;
+            S->pend_ix_any = 0U;
+            for (uint32_t k = 0U; k < S->pend_ix_len; k++) {
+                S->pend_ix[k] = pm[k] ? SH_SRC(FX_PARAM_ACCT, (fi->outer_ix_index << 12) | k) : 0U;
+                S->pend_ix_any |= pm[k];
+            }
+        }
         F->rs[0] = S->pend_ix_any;
         if (S->pend_ix_any) memcpy(F->snap[0].e, S->pend_ix + 4U, 8U * sizeof(uint32_t));   /* the amount, bytes 4..12 */
         else memset(F->snap[0].e, 0, sizeof(F->snap[0].e));
@@ -1881,7 +2040,7 @@ FxSlicer *fx_slicer_new(const TrjittSimSnapshot *snap, const FxHotSet *hot) {
     }
     S->summarize_guards = 3U;
     S->epoch = 1ULL;
-    fx_debug = getenv("TRJITT_FISSION_DEBUG") != NULL;
+    fx_debug = getenv("TRJITT_FISSION_DEBUG") ? atoi(getenv("TRJITT_FISSION_DEBUG")) : 0;
     memset(&S->nodes[0], 0, 2U * sizeof(FxNode));
     TrjittSimExecHooks hooks = { S, fx_hook_run, fx_hook_builtin };
     trjitt_sim_worker_set_exec_hooks(S->w, &hooks);
@@ -1932,7 +2091,13 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
         lident &= (hot && le[k] == SH_SRC(h, FX_LAM_OFF + k));
     }
     if (!post || !post->exists) {
-        if (hot) { if (fa->data.n_touched || !lident) fx_bail(S, TRJITT_FISSION_BAIL_HOT_META); }
+        if (hot) {
+            /* closed (or never opened) at the end: no data, and lamports that must be plainly zero */
+            if (!lident) {
+                if (lany) fx_bail(S, TRJITT_FISSION_BAIL_HOT_META);
+                else fx_sink(S, 1U, tx_idx, FX_LOAD_LAMPORTS, 8U, fx_c(0ULL));
+            }
+        }
         else if (lany || fa->data.n_touched) {
             /* a closed account keeps nothing, but only if no shadowed value decided that */
             for (uint32_t k = 0U; k < 8U; k++) if (le[k]) { fx_bail(S, TRJITT_FISSION_BAIL_HOT_META); break; }
@@ -1953,7 +2118,7 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
                 const uint32_t ek = fa->data.e[j];
                 if (ek == 0U || SH_IS_SRC(ek)) continue;
                 const FxNode *ld = &S->nodes[ek >> 3];
-                if (ld->op == TRJITT_FX_LOAD && ld->a == h && ld->x < FX_LOAD_LAMPORTS && ld->x + (ek & 7U) == j && (ek & 7U) < ld->aux) {
+                if (ld->op == TRJITT_FX_LOAD && ld->a == h && h != FX_PARAM_ACCT && ld->x < FX_LOAD_LAMPORTS && ld->x + (ek & 7U) == j && (ek & 7U) < ld->aux) {
                     fa->data.e[j] = SH_SRC(h, j);
                 }
             }
@@ -1979,12 +2144,13 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
 
 int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts,
                 const TrjittSimAccountUpdate *state, size_t n_state,
-                const uint8_t (*req)[32], uint32_t n_req, FxRawPath *out) {
+                const uint8_t (*req)[32], uint32_t n_req, const uint8_t *const *pmask, FxRawPath *out) {
     memset(out, 0, sizeof(*out));
+    S->pmask = (tx->static_accounts_len < FX_PARAM_ACCT) ? pmask : NULL;
     S->epoch++;
     S->n_nodes = 1U;                 /* node 1 is FX_POISON */
     S->n_guards = 0U; S->n_sinks = 0U; S->n_calls = 0U; S->n_sums = 0U; S->n_sum_pool = 0U;
-    S->n_cand = 0U; S->cand_lo = 0U; S->bail = 0U; S->fee_done = 0U; S->cu_limit = 0ULL; S->skip_node = 0U; S->skip_rec = 0ULL;
+    S->n_cand = 0U; S->cand_lo = 0U; S->n_live = 0U; S->bail = 0U; S->fee_done = 0U; S->cu_limit = 0ULL; S->skip_node = 0U; S->skip_rec = 0ULL; S->n_ro = 0U;
     S->pend_ix_any = 0U; S->pend_ix_len = 0U; S->ret_len = 0U; S->ret_any = 0U;
     S->insns = 0ULL; S->tainted = 0ULL; S->sliced_frames = 0ULL; S->native_frames = 0ULL; S->summarized = 0ULL;
     S->tx = tx;
@@ -1992,6 +2158,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     trjitt_sim_result_clear(&S->res);
 
     if (tx->address_table_lookups_len != 0U) S->bail = TRJITT_FISSION_BAIL_LOOKUP_TABLE;
+    if (pmask && !S->pmask) S->bail = TRJITT_FISSION_BAIL_TAPE;
 
     TrjittSimOptions o = *opts;
     o.collect_logs = 0U; o.collect_inner_ixs = 0U; o.collect_return_data = 0U;
@@ -2060,6 +2227,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     out->sinks = S->sinks; out->n_sinks = S->n_sinks;
     out->calls = S->calls; out->n_calls = S->n_calls;
     out->sums = S->sums; out->n_sums = S->n_sums;
+    out->ro = S->ro; out->n_ro = S->n_ro;
     out->res = res;
     out->insns = S->insns; out->tainted_insns = S->tainted;
     out->native_frames = S->native_frames; out->sliced_frames = S->sliced_frames;

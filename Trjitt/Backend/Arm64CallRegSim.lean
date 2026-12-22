@@ -30,7 +30,7 @@ variable {base : BitVec 64} {s t : ArmState}
 
 /-- What the invariant reads lies at and above the stack pointer. -/
 theorem memInv_scratch {ver : Version} {arena : NativeArena} {env : HostEnv} {fixed calls : Bool} {fb : BitVec 64}
-    {ret : Nat → BitVec 64} {st : PackedIrState} (h : MemInv ver arena env fixed calls fb ret st s)
+    {ret : Stk} {st : PackedIrState} (h : MemInv ver arena env fixed calls fb ret st s)
     (hmem : ∀ a : BitVec 64, a.toNat < (r (.GPR 31#5) s).toNat - 64 ∨ (r (.GPR 31#5) s).toNat ≤ a.toNat → t.mem a = s.mem a)
     (reg : ∀ rn ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)), r (.GPR rn) t = r (.GPR rn) s) :
     MemInv ver arena env fixed calls fb ret st t := by
@@ -40,14 +40,17 @@ theorem memInv_scratch {ver : Version} {arena : NativeArena} {env : HostEnv} {fi
   have hsr := h.stackRoom
   obtain ⟨hcr, L, hp, hM⟩ := kept_reads h (lo := (r (.GPR 31#5) s).toNat - 64) (hi := (r (.GPR 31#5) s).toNat)
     (by omega) (by omega) hmem
-  have old : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ 64 →
-      read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) t = read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) s := by
+  have old : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ ret.span j →
+      read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) t =
+        read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) s := by
     intro j hj d hd
-    have ha := frameAt_nat (fb := fb) (j := j) (by omega)
+    have ho := ret.off_lt hj
+    have hs : ret.off (j + 1) = ret.off j + ret.span j := rfl
+    have ha := frameAt_nat (k := ret) (fb := fb) (j := j) (by omega)
     refine read_congr (by decide) (fun k hk => hmem _ (.inr ?_))
     rw [BitVec.add_assoc, ← BitVec.ofNat_add, add_nat (by omega)]
     omega
-  obtain ⟨hc, hgm, hdepth, htop, hfp0, hsp0, hsaved, hl⟩ := h.inv
+  obtain ⟨hc, hgm, hdepth, htop, hfp0, hsp0, hchain⟩ := h.inv
   obtain ⟨c0, c1, c2, c3, c4, c5, c6, c7, c8⟩ := hc
   obtain ⟨g1, g2, _, g4, g5, _, g7, g8, _, g10, g11, _⟩ := hgm
   have hsync : ∀ rid, RegionBytesSynced (arena.regionPtr rid) (getRegion st.vm.mem rid) t := by
@@ -59,18 +62,7 @@ theorem memInv_scratch {ver : Version} {arena : NativeArena} {env : HostEnv} {fi
       (hcr 144 (by omega)).trans c6, (hcr 152 (by omega)).trans c7, (hcr 160 (by omega)).trans c8⟩,
     ⟨g1, g2, hsync .rodata, g4, g5, hsync .stack, g7, g8, hsync .heap, g10, g11, hsync .input⟩,
     fun hcl => (reg _ (by simp)).trans (hdepth hcl), (reg _ (by simp)).trans htop, (reg _ (by simp)).trans hfp0,
-    (reg _ (by simp)).trans hsp0, fun j hj => ?_, fun j hj => ?_⟩, h.site, h.room, L, hp, hM⟩
-  · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := hsaved j hj
-    have s0 := old j hj 0 (by omega)
-    simp only [BitVec.add_zero] at s0
-    exact ⟨s0.trans a6, (old j hj 8 (by omega)).trans a7, (old j hj 16 (by omega)).trans a8,
-      (old j hj 24 (by omega)).trans a9, (old j hj 32 (by omega)).trans a10, (old j hj 40 (by omega)).trans atop⟩
-  · have hl0 := hl j hj
-    by_cases hin : j + 1 = st.vm.frames.size
-    · rw [ite_eq_left hin] at hl0 ⊢
-      exact (reg _ (by simp)).trans hl0
-    · rw [ite_eq_right hin] at hl0 ⊢
-      exact (old (j + 1) (by omega) 48 (by omega)).trans hl0
+    (reg _ (by simp)).trans hsp0, hchain.congr old (fun _ => reg _ (by simp)) fun _ => rfl⟩, h.site, h.room, L, hp, hM⟩
 
 end
 
@@ -79,7 +71,7 @@ end
 section Slot
 variable {base : BitVec 64} {b cb : CodeBuf} {offs : Array UInt32} {i n : Nat} {s : ArmState}
   {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {emv : EmitEnv}
-  {arena : NativeArena} {env : HostEnv} {fixed : Bool} {fb : BitVec 64} {ret : Nat → BitVec 64}
+  {arena : NativeArena} {env : HostEnv} {fixed : Bool} {fb : BitVec 64} {ret : Stk}
 
 local notation "img" => applyArm64Fixups cb offs
 
@@ -174,8 +166,8 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
       (∀ a : BitVec 64, a.toNat < (r (.GPR 31#5) s).toNat - 64 ∨ (r (.GPR 31#5) s).toNat ≤ a.toNat → M a = s.mem a) →
       PcEntry M base jt tgt (entry tgt))
     (I : MemInv ir.version arena env fixed true fb ret st s)
-    (deep : env.stack.base.toNat + 176 + 64 * ir.cfg.maxCallDepth ≤ fb.toNat)
-    (hret : ret (st.vm.pc + 1) = wordAddr base (i + measureOpWords emv st.vm.pc (.callReg reg) - 1)) :
+    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 176 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + measureOpWords emv st.vm.pc (.callReg reg) - 1)) :
     (∃ tgt, callxSlot ir.cfg.textVaddr ir.numSlots (st.vm.getReg reg) = some tgt ∧
         stepPackedIr ir sys st = .cont (called ir st tgt (!ir.isLeader tgt)) ∧
         ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Boundary t (called ir st tgt (!ir.isLeader tgt)) n ∧
@@ -188,6 +180,8 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
   have hroom := I.room
   have hf := fb.isLt
   have hdep := I.inv.depth rfl
+  have hoffs := (ret.off_bound (st.vm.frames.size + 1)).2
+  have hoffl := (ret.off_bound st.vm.frames.size).1
   have hsr := I.stackRoom
   have hlt := (r (.GPR 31#5) s).isLt
   have small := Ld.small
@@ -381,12 +375,12 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
     have err9 : r .ERR t = .None := by rw [← ht, r_of_w_different (by decide), r_of_w_different (by decide)]; exact hu.err
     have mem9 : t.mem = u.mem := by rw [← ht]; simp only [ArmState.mem_w_eq_mem]
     have prog9 : t.program = u.program := by rw [← ht]; simp only [w_program]
-    have link9 : r (.GPR 30#5) t = ret (st.vm.pc + 1) := by
+    have link9 : r (.GPR 30#5) t = ret.site (st.vm.pc + 1) := by
       rw [← ht, r_of_w_different (by decide), r_of_w_same, hu.at'.2, wordAddr_succ, hret]
       congr 1; omega
     have pc9 : r .PC t = r (.GPR xTmp1) t5 := by
       rw [← ht, r_of_w_same, E.other _ (by decide) (by decide) (by decide) (by decide) (by decide), a7]
-    obtain ⟨hb9, I9⟩ := called_inv (tgt := tgt) (cold := !ir.isLeader tgt) I7 rfl hrel7 hsize (by omega) E err9 mem9 rt link9
+    obtain ⟨hb9, I9⟩ := called_inv (tgt := tgt) (cold := !ir.isLeader tgt) I7 rfl hrel7 hsize ho (by omega) E err9 mem9 rt link9
     have win : ∀ rn ∈ ([xWin0, xWin1] : List (BitVec 5)), r (.GPR rn) t = r (.GPR rn) t5 := by
       intro rn hrn
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hrn

@@ -123,7 +123,7 @@ local notation "img" => applyArm64Fixups cb offs
 
 /-- **From the C caller to the entry block.** -/
 theorem prologue_entry {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {fb ra : BitVec 64} {vm : VmState} {entry : UInt32}
-    {je : Nat} (ret : Nat → BitVec 64) (calls : Bool) (hg : cfg.enableStackFrameGaps = false) (A : AbiCall ver env fb ra vm s)
+    {je : Nat} (ret : Stk) (calls : Bool) (hg : cfg.enableStackFrameGaps = false) (A : AbiCall ver env fb ra vm s)
     (hframes : vm.frames = #[]) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitPrologueToBuf b ver cfg calls entry) cb) (hat : AtWord base img i s)
     (Le : Link cb offs entry (i + (prologueWords ver (fixedFrame4K ver cfg) calls).length) 1 je 25) :
@@ -263,19 +263,20 @@ theorem prologue_entry {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {fb r
   · unfold Arm64Rel.Inv
     refine ⟨⟨(keep9 _ (by simp)).trans x4, ptr .rodata, len9 .rodata, ptr .stack, len9 .stack, ptr .heap, len9 .heap, ptr .input, len9 .input⟩,
       ⟨rfl, hm9.rodata_ro, hm9.flat_sync .rodata, rfl, rfl, hm9.flat_sync .stack, rfl, rfl, hm9.flat_sync .heap, rfl, rfl, hm9.flat_sync .input⟩,
-      fun hc => ?_, ?_, (keep9 _ (by simp)).trans v4, ?_, fun j hj => ?_, fun j hj => ?_⟩
+      fun hc => ?_, ?_, (keep9 _ (by simp)).trans v4, ?_, fun j hj => ?_, fun j hj => ?_, fun j hj => ?_⟩
     · show r (.GPR xCallDepth) t9 = BitVec.ofNat 64 vm.frames.size
       rw [hsize, all9, c8.frame.gpr _ (by decide), c7.frame.gpr _ (by decide)]
       exact d6 hc
     · rw [all9, top8, show r (.GPR (sbpfGpr 10)) t7 = (vm.getReg 10).toBitVec from (regs7 10).trans (A.regs.1 10)]
       rfl
-    · show r (.GPR 31#5) t9 = fb - BitVec.ofNat 64 (64 * vm.frames.size)
+    · show r (.GPR 31#5) t9 = fb - BitVec.ofNat 64 (ret.off vm.frames.size)
       rw [hsize, all9, c8.frame.sp, c7.frame.sp, c6.frame.sp, h5.sp, q4.sp, fbs]
       exact (BitVec.sub_zero _).symm
     · exact absurd (show j < vm.frames.size from hj) (by omega)
     · exact absurd (show j < vm.frames.size from hj) (by omega)
-  · show env.stack.base.toNat + 176 + 64 * vm.frames.size ≤ fb.toNat
-    omega
+    · exact absurd (show j < vm.frames.size from hj) (by omega)
+  · show env.stack.base.toNat + 176 + ret.off vm.frames.size ≤ fb.toNat
+    rw [hsize]; show _ + 0 ≤ _; omega
   · refine regionTables_of_fields hm9 (W := fun o => env.field64 t4 o) (fun o ho => ?_) (h5.cells.keep m9)
     exact (read_mem_bytes_of_mem_eq m9 _ _).trans ((ctx5 o ho).trans (ctx4 o ho).symm)
   · refine ⟨A.sp.symm, A.align, by omega, by omega, by omega, ?_⟩

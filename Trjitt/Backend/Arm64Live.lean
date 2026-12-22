@@ -79,11 +79,10 @@ theorem Stopped.halts {vm : VmState} {n q : Nat} {t : ArmState} (h : Stopped ir 
 structure Live (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (n i : Nat) (s : ArmState) : Prop where
   rel    : Boundary s st n
   at'    : AtWord base (image ir plan) i s
-  inv    : ∃ arena, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (retAt ir plan base) st s
+  inv    : ∃ arena o, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s ∧ FramesOk ir plan o st.vm.frames
   caller : Caller env.ctx sp ra fb s.mem
   size   : st.vm.regs.size = 11
   cold   : st.coldMidBlock = false
-  frames : FramesOk ir plan st.vm.frames
 
 theorem Caller.congr {ctx : BitVec 64} {M M' : Memory} (C : Caller ctx sp ra fb M)
     (h : ∀ x : BitVec 64, fb.toNat + 176 ≤ x.toNat → x.toNat < fb.toNat + 192 → M' x = M x) : Caller ctx sp ra fb M' := by
@@ -96,28 +95,28 @@ theorem Caller.congr {ctx : BitVec 64} {M M' : Memory} (C : Caller ctx sp ra fb 
     omega
 
 theorem Live.ctx {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) : r (.GPR xCtx) s = env.ctx := by
-  obtain ⟨_, I⟩ := h.inv
+  obtain ⟨_, _, I, _⟩ := h.inv
   exact I.inv.ctx.1.trans I.site.ctx
 
 theorem Live.fp {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) : r (.GPR 29#5) s = fb := by
-  obtain ⟨_, I⟩ := h.inv
+  obtain ⟨_, _, I, _⟩ := h.inv
   exact I.inv.fp
 
 theorem Live.ready {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) : HostReady env s := by
-  obtain ⟨_, I⟩ := h.inv
+  obtain ⟨_, _, I, _⟩ := h.inv
   exact MemInv.ready I
 
 /-- A slot that only computes. -/
 theorem Live.quiet {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} (h : Live ir plan env base sp ra fb st n i s)
     (hq : Quiet st s st' t) (hb : Boundary t st' n') (ha : AtWord base (image ir plan) j t) (hz : st'.vm.regs.size = st.vm.regs.size)
     (hc : st'.coldMidBlock = false) : Live ir plan env base sp ra fb st' n' j t := by
-  obtain ⟨a, I⟩ := h.inv
-  exact ⟨hb, ha, ⟨a, memInv_quiet hq I⟩, by rw [hq.1.mem_eq_of_pure]; exact h.caller, hz.trans h.size, hc, by rw [hq.2.2.1]; exact h.frames⟩
+  obtain ⟨a, o, I, F⟩ := h.inv
+  exact ⟨hb, ha, ⟨a, o, memInv_quiet hq I, by rw [hq.2.2.1]; exact F⟩, by rw [hq.1.mem_eq_of_pure]; exact h.caller, hz.trans h.size, hc⟩
 
 /-- The native stack from the saved return address on is out of reach of a slot's scratch space. -/
 theorem Live.above {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) {x : BitVec 64}
     (h1 : fb.toNat + 176 ≤ x.toNat) (h2 : x.toNat < fb.toNat + 192) : ¬ Below48 (r (.GPR 31#5) s) x ∧ ¬ Hint (r (.GPR xCtx) s) x := by
-  obtain ⟨_, I⟩ := h.inv
+  obtain ⟨_, _, I, _⟩ := h.inv
   have hr := I.stackRoom
   have hC := h.caller.apart
   have hx := h.ctx
@@ -129,20 +128,20 @@ theorem Live.above {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir 
 theorem Live.loaded {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {dst : Reg} (hd : dst.toNat < 10) (h : Live ir plan env base sp ra fb st n i s)
     (hq : SlowLoaded (gprOf dst) st s st' t) (hb : Boundary t st' n') (ha : AtWord base (image ir plan) j t) (hz : st'.vm.regs.size = st.vm.regs.size)
     (hc : st'.coldMidBlock = false) : Live ir plan env base sp ra fb st' n' j t := by
-  obtain ⟨a, I⟩ := h.inv
-  exact ⟨hb, ha, ⟨a, memInv_slowLoaded hd hq I⟩, Caller.congr h.caller (fun x h1 h2 => hq.1.mem x (h.above h1 h2).1 (h.above h1 h2).2),
-    hz.trans h.size, hc, by rw [hq.2.2.1]; exact h.frames⟩
+  obtain ⟨a, o, I, F⟩ := h.inv
+  exact ⟨hb, ha, ⟨a, o, memInv_slowLoaded hd hq I, by rw [hq.2.2.1]; exact F⟩, Caller.congr h.caller (fun x h1 h2 => hq.1.mem x (h.above h1 h2).1 (h.above h1 h2).2),
+    hz.trans h.size, hc⟩
 
 /-- A slow store. -/
-theorem Live.stored {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {arena : NativeArena} {L : HostLayout}
-    (h : Live ir plan env base sp ra fb st n i s) (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (retAt ir plan base) st s)
+theorem Live.stored {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {arena : NativeArena} {o : Nat → Bool} {L : HostLayout}
+    (h : Live ir plan env base sp ra fb st n i s) (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s) (F : FramesOk ir plan o st.vm.frames)
     (hroom : fb.toNat + 192 ≤ env.stack.base.toNat + env.stack.len)
     (hL : ∀ rid, L.flatPtr rid = arena.regionPtr rid) (hq : StoreEff ir.version env L fb.toNat st s st' t) (hb : Boundary t st' n')
     (ha : AtWord base (image ir plan) j t) (hz : st'.vm.regs.size = st.vm.regs.size) (hc : st'.coldMidBlock = false) :
     Live ir plan env base sp ra fb st' n' j t := by
   have hr := I.stackRoom
-  exact ⟨hb, ha, ⟨arena, memInv_stored hL hq I⟩, Caller.congr h.caller (fun x h1 h2 => hq.kept.above x (by omega) (by omega) (by omega)),
-    hz.trans h.size, hc, by rw [hq.frames]; exact h.frames⟩
+  exact ⟨hb, ha, ⟨arena, o, memInv_stored hL hq I, by rw [hq.frames]; exact F⟩, Caller.congr h.caller (fun x h1 h2 => hq.kept.above x (by omega) (by omega) (by omega)),
+    hz.trans h.size, hc⟩
 
 /-! ## Traps -/
 
@@ -172,7 +171,7 @@ theorem Live.loadStop {st : PackedIrState} {vm : VmState} {n i q : Nat} {s t : A
     (hcu : vm.cu = st.vm.cu - 1) (hr : vm.regs = st.vm.regs) (hpc : r .PC t = wordAddr base q) (hk : Kept s t none) :
     Stopped ir plan env base sp ra fb vm n q t := by
   have g := fun rn a b c (_ : rn ≠ 18#5) => hk.gpr rn a b c (by simp)
-  obtain ⟨_, I⟩ := h.inv
+  obtain ⟨_, _, I, _⟩ := h.inv
   have hst := I.stackRoom
   have htop := I.site.top
   refine ⟨boundary_kept h.rel hcu hr hk.err g, atWord_kept h.at' hk.program hpc, (g _ (by decide) (by decide) (by decide) (by decide)).trans h.ctx,
@@ -186,7 +185,7 @@ theorem Live.storeStop {st : PackedIrState} {vm : VmState} {n i q : Nat} {s t : 
     (hroom : fb.toNat + 192 ≤ env.stack.base.toNat + env.stack.len)
     (hcu : vm.cu = st.vm.cu - 1) (hr : vm.regs = st.vm.regs) (hpc : r .PC t = wordAddr base q) (hk : StoreKept env fb.toNat s t) (hd : HostReady env t) :
     Stopped ir plan env base sp ra fb vm n q t := by
-  obtain ⟨_, I⟩ := h.inv
+  obtain ⟨_, _, I, _⟩ := h.inv
   have hst := I.stackRoom
   exact ⟨boundary_kept h.rel hcu hr hk.err hk.gpr, atWord_kept h.at' hk.program hpc, (hk.gpr _ (by decide) (by decide) (by decide) (by decide)).trans h.ctx,
     (hk.gpr _ (by decide) (by decide) (by decide) (by decide)).trans h.fp, hd,
@@ -196,7 +195,7 @@ theorem Live.storeStop {st : PackedIrState} {vm : VmState} {n i q : Nat} {s t : 
 theorem Live.quietStop {st : PackedIrState} {vm : VmState} {n n' i q : Nat} {s t : ArmState} (h : Live ir plan env base sp ra fb st n' i s)
     (hb : Boundary t { vm := vm } n) (ha : AtWord base (image ir plan) q t) (hf : Arm64Frame defaultZoneMap scratchMask 0 s t) :
     Stopped ir plan env base sp ra fb vm n q t := by
-  obtain ⟨_, I⟩ := h.inv
+  obtain ⟨_, _, I, _⟩ := h.inv
   have hm := hf.mem_eq_of_pure
   exact ⟨hb, ha, (hf.gpr _ (by decide)).trans h.ctx, (hf.gpr _ (by decide)).trans h.fp, h.ready.congr I.site.wf (fun x _ => congrFun hm x),
     by rw [hm]; exact h.caller⟩

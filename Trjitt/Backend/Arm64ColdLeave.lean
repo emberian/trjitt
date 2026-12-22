@@ -104,9 +104,9 @@ structure Leaving (env : HostEnv) (sp fb lr dep : BitVec 64) (org : BitVec 64) (
   above : ∀ x : BitVec 64, sp.toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < fb.toNat ∨ fb.toNat + 160 ≤ x.toNat) → t.mem x = E x
 
 /-- The common end: reload and go. -/
-theorem halt_tail (g0 : Ground env sp fb) {vm : VmState} {M : Memory} {F : BitVec 4 → Option Bool} {tgt : UInt32} (Hd : Held ver env sp fb lr HL m (regOf vm) E s) (S : Side env.ctx vm.pc s.mem M)
+theorem halt_tail_mem (g0 : Ground env sp fb) {vm : VmState} {M : Memory} {F : BitVec 4 → Option Bool} {tgt : UInt32} (Hd : Held ver env sp fb lr HL m (regOf vm) E s) (S : Side env.ctx vm.pc s.mem M)
     (C : LAt base img T n k (ws reload ++ [bTo tgt])) (h : On base img k ⟨G, F, M⟩ t) (h0 : G 0#5 = env.ctx) (h12 : G 12#5 = vm.cu.toBitVec) (h29 : G 29#5 = fb) (h31 : G 31#5 = sp) :
-    Go t (Leaving env sp fb lr dep base img vm E (T tgt)) := by
+    Go t (fun u => Leaving env sp fb lr dep base img vm E (T tgt) u ∧ u.mem = M) := by
   obtain ⟨c1, c2⟩ := lat_append.mp C
   rw [ws_len] at c2
   obtain ⟨l1, l2, l3, l4⟩ := g0.lines
@@ -118,10 +118,15 @@ theorem halt_tail (g0 : Ground env sp fb) {vm : VmState} {M : Memory} {F : BitVe
   obtain ⟨r1, r2, r3⟩ := reload_val (F := F) h0 hR
   refine Go.trans (h.run _ c1 ⟨trivial, trivial, trivial, trivial, trivial, trivial, trivial⟩) fun u hu => (hu.b c2.1).mono fun u2 hu2 => ?_
   have hm : u2.mem = M := hu2.mem.trans r3
-  refine ⟨hu2.at', ⟨hu2.err, ?_, fun i => ?_⟩, (hu2.gpr _).trans ((r2 _ (by decide)).trans h0), (hu2.gpr _).trans ((r2 _ (by decide)).trans h29), (hu2.gpr _).trans ((r2 _ (by decide)).trans h31),
-    by rw [hm]; exact S.halt, fun x a b c => by rw [hm, S.out x (by omega)]; exact Hd.above x a b c⟩
+  refine ⟨⟨hu2.at', ⟨hu2.err, ?_, fun i => ?_⟩, (hu2.gpr _).trans ((r2 _ (by decide)).trans h0), (hu2.gpr _).trans ((r2 _ (by decide)).trans h29), (hu2.gpr _).trans ((r2 _ (by decide)).trans h31),
+    by rw [hm]; exact S.halt, fun x a b c => by rw [hm, S.out x (by omega)]; exact Hd.above x a b c⟩, hm⟩
   · rw [show xCu = 12#5 from rfl, hu2.gpr]; exact (r2 _ (by decide)).trans (h12.trans (by simp))
   · rw [hu2.gpr, r1 i.val i.isLt]; exact congrArg UInt64.toBitVec (regOf_num vm i.isLt).symm
+
+theorem halt_tail (g0 : Ground env sp fb) {vm : VmState} {M : Memory} {F : BitVec 4 → Option Bool} {tgt : UInt32} (Hd : Held ver env sp fb lr HL m (regOf vm) E s) (S : Side env.ctx vm.pc s.mem M)
+    (C : LAt base img T n k (ws reload ++ [bTo tgt])) (h : On base img k ⟨G, F, M⟩ t) (h0 : G 0#5 = env.ctx) (h12 : G 12#5 = vm.cu.toBitVec) (h29 : G 29#5 = fb) (h31 : G 31#5 = sp) :
+    Go t (Leaving env sp fb lr dep base img vm E (T tgt)) :=
+  (halt_tail_mem g0 Hd S C h h0 h12 h29 h31).mono fun _ h => h.1
 
 /-- The pieces of the halts. -/
 structure HaltAt (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (P : Par) : Prop where

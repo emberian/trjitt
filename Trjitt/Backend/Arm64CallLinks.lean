@@ -91,7 +91,7 @@ end
 section Slots
 variable {base : BitVec 64} {b cb : CodeBuf} {offs : Array UInt32} {i n : Nat} {s : ArmState}
   {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {emv : EmitEnv} {arena : NativeArena} {env : HostEnv}
-  {fixed calls : Bool} {fb : BitVec 64} {ret : Nat → BitVec 64}
+  {fixed calls : Bool} {fb : BitVec 64} {ret : Stk}
 
 local notation "img" => applyArm64Fixups cb offs
 
@@ -163,8 +163,8 @@ theorem callReg_slot_linked (R : relocOk cb offs = true) (H : HostCallContract i
       (∀ a : BitVec 64, a.toNat < (r (.GPR 31#5) s).toNat - 64 ∨ (r (.GPR 31#5) s).toNat ≤ a.toNat → M a = s.mem a) →
       PcEntry M base (wordOf offs table) tgt (entry tgt))
     (I : MemInv ir.version arena env fixed true fb ret st s)
-    (deep : env.stack.base.toNat + 176 + 64 * ir.cfg.maxCallDepth ≤ fb.toNat)
-    (hret : ret (st.vm.pc + 1) = wordAddr base (i + measureOpWords emv st.vm.pc (.callReg reg) - 1)) :
+    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 176 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + measureOpWords emv st.vm.pc (.callReg reg) - 1)) :
     (∃ tgt, callxSlot ir.cfg.textVaddr ir.numSlots (st.vm.getReg reg) = some tgt ∧
         stepPackedIr ir sys st = .cont (called ir st tgt (!ir.isLeader tgt)) ∧
         ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Boundary t (called ir st tgt (!ir.isLeader tgt)) n ∧
@@ -190,7 +190,7 @@ theorem callReg_slot_linked (R : relocOk cb offs = true) (H : HostCallContract i
   have eg := ((CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)).trans e3
   obtain ⟨St, Sc⟩ := callx_sites R ph xh
   refine callReg_slot H g hop hreg hver hcfg hmax hbump hslots hsize hcu hpc hcold hrel hw hsz ext hat ?_ ?_ ?_ hb0 hbfit wh ph xh St Sc
-    ?_ hoff htab I deep hret
+    ?_ hoff htab I ho deep hret
   · unfold depthGuard at eg
     refine relocOk_link (q := i + depthWords emv.cfg - 1) (op := encodeBcond Cond.cs 0#19) (kind := fixupBcond19) R eg rfl ?_ ?_ ?_ hlen
     · unfold depthWords
@@ -211,7 +211,7 @@ theorem callReg_short : ∀ v ∈ ([.v0, .v1, .v2, .v3] : List Version), ∀ gap
 
 /-- **The prologue in the relocated image.** -/
 theorem prologue_entry_linked (R : relocOk cb offs = true) {ver : Version} {cfg : AgaveConfig} {ra : BitVec 64} {vm : VmState}
-    {entry : UInt32} (ret : Nat → BitVec 64) (calls : Bool) (hg : cfg.enableStackFrameGaps = false) (A : AbiCall ver env fb ra vm s)
+    {entry : UInt32} (ret : Stk) (calls : Bool) (hg : cfg.enableStackFrameGaps = false) (A : AbiCall ver env fb ra vm s)
     (hframes : vm.frames = #[]) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitPrologueToBuf b ver cfg calls entry) cb) (hat : AtWord base img i s) :
     ∃ k t L, StepN arm64HostMachine k s t ∧ Boundary t { vm := vm } 0 ∧ AtWord base img (wordOf offs entry) t ∧

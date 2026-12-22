@@ -27,7 +27,7 @@ open Trjitt.Backend.X64HostOracle (HostLayout HostSide SideResult flatPtrOff fla
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xCu xCallDepth xFrameTop sbpfGpr)
 
 variable {ver : Version} {arena : NativeArena} {env : HostEnv} {fixed calls : Bool}
-  {fb : BitVec 64} {ret : Nat → BitVec 64} {st st' : PackedIrState} {s t : ArmState}
+  {fb : BitVec 64} {ret : Stk} {st st' : PackedIrState} {s t : ArmState}
 
 /-! ## The invariant over moved regions -/
 
@@ -58,16 +58,16 @@ theorem memInv_rehost (h : MemInv ver arena env fixed calls fb ret st s) {L : Ho
   have hroom := h.room
   have hfb := fb.isLt
   have hg := hM.mapped
-  have at_frame : ∀ j, j < st.vm.frames.size → (frameAt fb j).toNat = fb.toNat - 64 * (j + 1) :=
-    fun j hj => frameAt_nat (by omega)
-  have slot : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ 64 →
-      read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) t =
-        read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) s := by
+  have slot : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ ret.span j →
+      read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) t =
+        read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) s := by
     intro j hj d hd8
-    have ha := at_frame j hj
+    have ho := ret.off_lt hj
+    have hs : ret.off (j + 1) = ret.off j + ret.span j := rfl
+    have ha := frameAt_nat (k := ret) (fb := fb) (j := j) (by omega)
     refine read_congr (by decide) (fun k hk => above _ ?_ ?_ ?_) <;>
       rw [BitVec.add_assoc, ← BitVec.ofNat_add, add_nat (by omega)] <;> omega
-  obtain ⟨hc, _, hdepth, _, hfp, hsp', hsaved, hlink⟩ := h.inv
+  obtain ⟨hc, _, hdepth, _, hfp, hsp', hchain⟩ := h.inv
   have hx := h.site.ctx
   have ptr : ∀ rid, read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 (flatPtrOff rid)) t = L.flatPtr rid :=
     fun rid => by rw [hx]; exact hg.flat_ptr rid
@@ -86,19 +86,7 @@ theorem memInv_rehost (h : MemInv ver arena env fixed calls fb ret st s) {L : Ho
     ⟨rfl, hg.rodata_ro, hg.flat_sync .rodata, rfl, rfl, hg.flat_sync .stack, rfl, rfl, hg.flat_sync .heap, rfl, rfl,
       hg.flat_sync .input⟩,
     fun hcl => (reg _ (by simp)).trans (hdepth hcl), htop, (reg _ (by simp)).trans hfp, (reg _ (by simp)).trans hsp',
-    fun j hj => ?_, fun j hj => ?_⟩
-  · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := hsaved j hj
-    have s0 := slot j hj 0 (by omega)
-    simp only [BitVec.add_zero] at s0
-    exact ⟨s0.trans a6, (slot j hj 8 (by omega)).trans a7, (slot j hj 16 (by omega)).trans a8,
-      (slot j hj 24 (by omega)).trans a9, (slot j hj 32 (by omega)).trans a10,
-      ((slot j hj 40 (by omega)).trans atop).trans (top' _).symm⟩
-  · have hl := hlink j hj
-    by_cases hlast : j + 1 = st.vm.frames.size
-    · rw [ite_eq_left hlast] at hl ⊢
-      exact (reg _ (by simp)).trans hl
-    · rw [ite_eq_right hlast] at hl ⊢
-      exact (slot (j + 1) (by omega) 48 (by omega)).trans hl
+    hchain.congr slot (fun _ => reg _ (by simp)) top'⟩
 
 /-! ## The guest -/
 
@@ -128,7 +116,7 @@ local notation "img" => applyArm64Fixups cb offs
     The handler halts: the host is at the abort stub, with the handler's registers and meter and its exit
     code in the context. -/
 def SyscallOutcome (H : HostCallContract ver env sys) (base : BitVec 64) (im : ByteArray) (ir : PackedIrProg)
-    (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Nat → BitVec 64)
+    (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Stk)
     (st : PackedIrState) (s : ArmState) (hash : UInt32) (next stub : Nat) : Prop :=
   match sys hash (syscallVm st) with
   | .cont vm' =>

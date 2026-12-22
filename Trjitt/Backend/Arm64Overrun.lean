@@ -36,9 +36,9 @@ theorem entry_link (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) {b : Cod
   refine relocOk_link (op := encodeB 0#26) (kind := fixupB26) (q := q + 2) R x rfl ?_ (by omega) (by omega) (by decide)
   simp only [emitArm64Word_size, z]; omega
 
-/-- **Past the last slot.** -/
-theorem overrun_run (X : Setting ir plan H base fb) {st : PackedIrState} {s : ArmState} (hpc : st.vm.pc = ir.numSlots)
-    (L : Live ir plan env base sp ra fb st 0 (fidWord ir plan 6) s) :
+/-- **Past the last slot**, with the guest in its registers. -/
+theorem overrun_at (X : Setting ir plan H base fb) {st : PackedIrState} {s : ArmState} (hpc : st.vm.pc = ir.numSlots)
+    (rel : Boundary s st 0) (at' : AtWord base (image ir plan) (fidWord ir plan 6) s) (ctx : r (.GPR xCtx) s = env.ctx) (fp : r (.GPR 29#5) s = fb) (caller : Caller env.ctx sp ra fb s.mem) :
     ∃ code vm, stepPackedIr ir sys st = .halt code vm ∧ ∃ k t, StepN arm64HostMachine k s t ∧ haltRel env.ctx sp ra code vm t := by
   have R := X.cov.reloc
   obtain ⟨b, w, z, x⟩ := X.cov.fits.overrun.word X.cov.fits
@@ -51,15 +51,15 @@ theorem overrun_run (X : Setting ir plan H base fb) {st : PackedIrState} {s : Ar
     simp only [emitBcondToTarget, ↓reduceIte, emitFixupWord_size]; omega)).trans x3
   have x1 := (CodeBufExtends.emitArm64Word _ _).trans x2
   have x0 := (CodeBufExtends.emitArm64Word _ _).trans x1
-  have hC := L.caller.ctxHi
+  have hC := caller.ctxHi
   -- the pc, and the test of the meter
-  obtain ⟨t1, h1, v1⟩ := run_mov (rd := xTmp1) (by decide) (UInt64.ofNat ir.numSlots) (⟨L.rel.1, w, z, L.at'⟩ : Here base (image ir plan) b (fidWord ir plan 6) s) x0
-  have w1 := (Walk.start ⟨L.rel.1, w, z, L.at'⟩).pure h1
+  obtain ⟨t1, h1, v1⟩ := run_mov (rd := xTmp1) (by decide) (UInt64.ofNat ir.numSlots) (⟨rel.1, w, z, at'⟩ : Here base (image ir plan) b (fidWord ir plan 6) s) x0
+  have w1 := (Walk.start ⟨rel.1, w, z, at'⟩).pure h1
   obtain ⟨t2, w2, o2⟩ := w1.str64 24#12 (by decide) (by decide) x1 (a := env.ctx + 192#64) (v := BitVec.ofNat 64 st.vm.pc)
-    (by rw [w1.gpr xCtx (by unfold Spares; decide), L.ctx]; rfl) (by rw [v1, hpc]; rfl)
+    (by rw [w1.gpr xCtx (by unfold Spares; decide), ctx]; rfl) (by rw [v1, hpc]; rfl)
   obtain ⟨t3, h3, c3⟩ := run_flag (flag_cmpImm64 (rn := xCu) 0#12 (cond := .sle) (by decide)) w2.here x2
   have cu2 : r (.GPR xCu) t2 = st.vm.cu.toBitVec := by
-    rw [w2.gpr xCu (by unfold Spares; decide), L.rel.2.1]; exact BitVec.sub_zero _
+    rw [w2.gpr xCu (by unfold Spares; decide), rel.2.1]; exact BitVec.sub_zero _
   rw [cu2, sle_zero] at c3
   have c3 : ConditionHolds Cond.le t3 = decide (st.vm.cu ≤ 0) := c3
   have w3 := w2.pure h3
@@ -74,9 +74,9 @@ theorem overrun_run (X : Setting ir plan H base fb) {st : PackedIrState} {s : Ar
     obtain ⟨u, ⟨k, hk⟩, ha, he, hgpr, hm⟩ := w3.jumps j3
     obtain ⟨bO, y1, y2, y3⟩ := X.cov.fits.epilogue.2.1.word X.cov.fits
     obtain ⟨k', t, hk', hh⟩ := entry_halt (vm := st.vm) E (⟨he, y1, y2, ha⟩ : Here base (image ir plan) bO _ u) y3 (entry_link R y2 y3)
-      ⟨he, (hgpr xCu (by unfold Spares; decide)).trans L.rel.2.1, fun j => (hgpr _ (key j)).trans (L.rel.2.2 j)⟩
-      ((hgpr _ (by unfold Spares; decide)).trans L.ctx) ((hgpr _ (by unfold Spares; decide)).trans L.fp)
-      (by rw [hm]; exact L.caller.write (d := 192) (by omega) _) (by rw [hm]; exact read_same (by omega) (by omega))
+      ⟨he, (hgpr xCu (by unfold Spares; decide)).trans rel.2.1, fun j => (hgpr _ (key j)).trans (rel.2.2 j)⟩
+      ((hgpr _ (by unfold Spares; decide)).trans ctx) ((hgpr _ (by unfold Spares; decide)).trans fp)
+      (by rw [hm]; exact caller.write (d := 192) (by omega) _) (by rw [hm]; exact read_same (by omega) (by omega))
     exact ⟨_, _, stepPackedIr_cu_le_zero ir sys st hle, _, t, hk.trans hk', hh⟩
   · rw [ite_eq_right (by simpa using hle)] at j3
     obtain ⟨t4, h4⟩ := fall j3 (b' := emitBcondToTarget (((emitMovImm64ToBuf b xTmp1 (UInt64.ofNat ir.numSlots)).emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)).emitArm64Word
@@ -86,15 +86,19 @@ theorem overrun_run (X : Setting ir plan H base fb) {st : PackedIrState} {s : Ar
     obtain ⟨t5, h5, v5⟩ := run_word (.of_step fun a => stepSpec_subImm64 _ a xCu xCu 1#12 (by decide)) w4.here x4
     have w5 := w4.pure h5
     have cu4 : r (.GPR xCu) t4 = st.vm.cu.toBitVec := by
-      rw [w4.gpr xCu (by unfold Spares; decide), L.rel.2.1]; exact BitVec.sub_zero _
+      rw [w4.gpr xCu (by unfold Spares; decide), rel.2.1]; exact BitVec.sub_zero _
     have key : ∀ j : Fin 11, Spares (0 ||| regBit xTmp1.toNat ||| flagsBit ||| 0 ||| regBit xCu.toNat) (sbpfGpr j.val) := by unfold Spares; decide
     obtain ⟨k, hk⟩ := w5.run
     obtain ⟨k', t, hk', hh⟩ := entry_halt (vm := { st.vm with cu := st.vm.cu - 1 }) E w5.here x (entry_link R w5.here.pos x)
-      ⟨w5.here.err, by rw [v5, cu4]; exact (BitVec.sub_zero _).symm, fun j => (w5.gpr _ (key j)).trans (L.rel.2.2 j)⟩
-      ((w5.gpr _ (by unfold Spares; decide)).trans L.ctx) ((w5.gpr _ (by unfold Spares; decide)).trans L.fp)
-      (by rw [w5.mem]; exact L.caller.write (d := 192) (by omega) _) (by rw [w5.mem]; exact read_same (by omega) (by omega))
+      ⟨w5.here.err, by rw [v5, cu4]; exact (BitVec.sub_zero _).symm, fun j => (w5.gpr _ (key j)).trans (rel.2.2 j)⟩
+      ((w5.gpr _ (by unfold Spares; decide)).trans ctx) ((w5.gpr _ (by unfold Spares; decide)).trans fp)
+      (by rw [w5.mem]; exact caller.write (d := 192) (by omega) _) (by rw [w5.mem]; exact read_same (by omega) (by omega))
     exact ⟨_, _, by unfold stepPackedIr; rw [ite_eq_right hle, ite_eq_left (Nat.le_of_eq hpc.symm)], _, t, hk.trans hk', hh⟩
 
+theorem overrun_run (X : Setting ir plan H base fb) {st : PackedIrState} {s : ArmState} (hpc : st.vm.pc = ir.numSlots)
+    (L : Live ir plan env base sp ra fb st 0 (fidWord ir plan 6) s) :
+    ∃ code vm, stepPackedIr ir sys st = .halt code vm ∧ ∃ k t, StepN arm64HostMachine k s t ∧ haltRel env.ctx sp ra code vm t :=
+  overrun_at X hpc L.rel L.at' L.ctx L.fp L.caller
 #trjitt_verify_axioms overrun_run
 
 end Trjitt.Backend.Arm64ProgramSim

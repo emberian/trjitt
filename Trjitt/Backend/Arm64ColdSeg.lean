@@ -96,7 +96,7 @@ def callL : List L := callA mc ++ (callPushL mc.ver mc.cfg ++ callB)
 /-- To slot `x13`, with the guest in its registers. -/
 def dispL : List L :=
   [.al, .al, .mv 14#5 (UInt64.ofNat mc.numSlots)] ++ ws [cmpR 13#5 14#5] ++ [bc Cond.cc (l e)] ++ ws [cmpI 12#5 0#12] ++ [bc Cond.le (l (e + 1))] ++
-    ws [subI 12#5 12#5 1#12, str64I 13#5 0#5 24#12] ++ [bTo mc.epOverrun, .lab (e + 1)] ++ ws [str64I 13#5 0#5 24#12] ++ [bTo P.ooc, .lab e] ++
+    [bTo mc.epOverrun, .lab (e + 1)] ++ ws [str64I 13#5 0#5 24#12] ++ [bTo P.ooc, .lab e] ++
     ws [push' 30#5 13#5 (BitVec.ofInt 7 (-2))] ++ [blTo mc.helperResolvePc] ++ ws [popZ 30#5] ++ [.w (encodeBr 13#5)]
 
 def haltsL : List L :=

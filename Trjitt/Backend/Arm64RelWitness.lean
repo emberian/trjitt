@@ -170,12 +170,12 @@ def Checks (arena : NativeArena) (fixed calls : Bool) (fb x30 : BitVec 64) (s : 
   r (.GPR 31#5) s = fb - BitVec.ofNat 64 (64 * st.vm.frames.size) ∧
   st.vm.frames.size ≤ 1 ∧
   (st.vm.frames.size = 0 ∨
-    (read_mem_bytes 8 (frameAt fb 0) s = st.vm.frames[0]!.savedR6.toBitVec ∧
-     read_mem_bytes 8 (frameAt fb 0 + 8#64) s = st.vm.frames[0]!.savedR7.toBitVec ∧
-     read_mem_bytes 8 (frameAt fb 0 + 16#64) s = st.vm.frames[0]!.savedR8.toBitVec ∧
-     read_mem_bytes 8 (frameAt fb 0 + 24#64) s = st.vm.frames[0]!.savedR9.toBitVec ∧
-     read_mem_bytes 8 (frameAt fb 0 + 32#64) s = st.vm.frames[0]!.savedR10.toBitVec ∧
-     read_mem_bytes 8 (frameAt fb 0 + 40#64) s =
+    (read_mem_bytes 8 (frameAt { site := fun _ => x30 } fb 0) s = st.vm.frames[0]!.savedR6.toBitVec ∧
+     read_mem_bytes 8 (frameAt { site := fun _ => x30 } fb 0 + 8#64) s = st.vm.frames[0]!.savedR7.toBitVec ∧
+     read_mem_bytes 8 (frameAt { site := fun _ => x30 } fb 0 + 16#64) s = st.vm.frames[0]!.savedR8.toBitVec ∧
+     read_mem_bytes 8 (frameAt { site := fun _ => x30 } fb 0 + 24#64) s = st.vm.frames[0]!.savedR9.toBitVec ∧
+     read_mem_bytes 8 (frameAt { site := fun _ => x30 } fb 0 + 32#64) s = st.vm.frames[0]!.savedR10.toBitVec ∧
+     read_mem_bytes 8 (frameAt { site := fun _ => x30 } fb 0 + 40#64) s =
        hostFrameTop arena fixed st.vm.frames[0]!.savedR10 ∧
      r (.GPR 30#5) s = x30))
 
@@ -189,12 +189,13 @@ theorem arm64Rel_of_checks {arena : NativeArena} {fixed calls : Bool} {fb x30 : 
     {s : ArmState} {st : PackedIrState} (ret : Nat → BitVec 64)
     (hret : ∀ h : 0 < st.vm.frames.size, ret (st.vm.frames[0]'h).returnPc = x30)
     (hstack : RegionBytesSynced arena.stackPtr st.vm.mem.stack s)
-    (h : Checks arena fixed calls fb x30 s st) : Arm64Rel arena fixed calls fb ret s st 0 := by
+    (h : Checks arena fixed calls fb x30 s st) : Arm64Rel arena fixed calls fb { site := ret } s st 0 := by
   obtain ⟨hb, hc, ⟨g1, g2, g3, g4, g5, g7, g8, g9, g10, g11, g12⟩, hd, ht, hfp, hsp, hle,
     hfr⟩ := h
   refine ⟨hb, hc, ⟨g1, g2, regionSynced_of g3, g4, g5, hstack, g7, g8,
-    regionSynced_of g9, g10, g11, regionSynced_of g12⟩, hd, ht, hfp, hsp, fun j hj => ?_,
-    fun j hj => ?_⟩
+    regionSynced_of g9, g10, g11, regionSynced_of g12⟩, hd, ht, hfp, hsp.trans ?_, fun j hj => ?_,
+    fun j hj => ?_, fun j _ ho => (by cases ho)⟩
+  · rcases Nat.le_one_iff_eq_zero_or_eq_one.mp hle with e | e <;> rw [e] <;> rfl
   · obtain rfl : j = 0 := by omega
     rcases hfr with h0 | ⟨a6, a7, a8, a9, a10, atop, _⟩
     · omega
@@ -204,7 +205,7 @@ theorem arm64Rel_of_checks {arena : NativeArena} {fixed calls : Bool} {fb x30 : 
   · obtain rfl : j = 0 := by omega
     rcases hfr with h0 | ⟨_, _, _, _, _, _, hl⟩
     · omega
-    · rw [ite_eq_left (by omega), hret hj]
+    · rw [ite_eq_left (by omega), show Stk.addr { site := ret } 0 = ret from rfl, hret hj]
       exact hl
 
 /-! ## The internal-call program -/
@@ -242,7 +243,7 @@ theorem call_entry_rel (ret : Nat → BitVec 64) :
     StepN arm64HostMachine 67 (entry callBytes) callEntryHost ∧
     r .PC callEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 67) ∧
     fetch_inst (r .PC callEntryHost) callEntryHost = some (encodeSubsImm64 xCu xCu 3#12) ∧
-    Arm64Rel (witnessArena 0#64 0) true true 0x3ff40#64 ret callEntryHost
+    Arm64Rel (witnessArena 0#64 0) true true 0x3ff40#64 { site := ret } callEntryHost
       { vm := nonVacSbpfVm0 } 0 := by
   obtain ⟨⟨hfix, hcalls, _⟩, ⟨hpc, hfetch, hchk⟩, _⟩ := call_checks
   exact ⟨hfix, hcalls, stepN_arm64HostMachine_of_runSteps 67 _, hpc, hfetch,
@@ -261,7 +262,7 @@ theorem callee_header_rel :
     StepN arm64HostMachine 84 (entry callBytes) calleeHost ∧
     r .PC calleeHost = 0x10000#64 + BitVec.ofNat 64 (4 * 93) ∧
     fetch_inst (r .PC calleeHost) calleeHost = some (encodeSubsImm64 xCu xCu 4#12) ∧
-    Arm64Rel (witnessArena 0#64 0) true true 0x3ff40#64 callRet calleeHost
+    Arm64Rel (witnessArena 0#64 0) true true 0x3ff40#64 { site := callRet } calleeHost
       calleeSt 0 := by
   obtain ⟨⟨_, _, hsome, hpcg, hsize, hretpc, hregs, hcold, hstk⟩, _, ⟨hpc, hfetch, hchk⟩⟩ :=
     call_checks
@@ -332,7 +333,7 @@ theorem loop_entry_rel (ret : Nat → BitVec 64) :
     StepN arm64HostMachine 66 (entryWithStack loopBytes) loopEntryHost ∧
     r .PC loopEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 66) ∧
     fetch_inst (r .PC loopEntryHost) loopEntryHost = some (encodeSubsImm64 xCu xCu 3#12) ∧
-    Arm64Rel (witnessArena 0x60000#64 4096) true false 0x3ff40#64 ret loopEntryHost
+    Arm64Rel (witnessArena 0x60000#64 4096) true false 0x3ff40#64 { site := ret } loopEntryHost
       { vm := loopVm0 } 0 := by
   obtain ⟨⟨hfix, hcalls, _, _, _, _, _, hsz, _⟩, ⟨hpc, hfetch, hchk⟩, _⟩ := loop_checks
   obtain ⟨a0, a1, a2, a3⟩ := loop_entry_zero_lo

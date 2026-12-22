@@ -109,7 +109,7 @@ theorem StubHere.at {base : BitVec 64} {cb : CodeBuf} {offs : Array UInt32} {env
 section
 variable {base : BitVec 64} {cb bCom : CodeBuf} {offs : Array UInt32} {iCom n q : Nat} {s : ArmState}
   {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {arena : NativeArena} {env : HostEnv}
-  {fixed calls : Bool} {fb sp ra : BitVec 64} {ret : Nat → BitVec 64}
+  {fixed calls : Bool} {fb sp ra : BitVec 64} {ret : Stk}
 
 local notation "img" => applyArm64Fixups cb offs
 

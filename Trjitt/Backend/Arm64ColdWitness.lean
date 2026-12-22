@@ -7,7 +7,7 @@ Two programs of one block each, whose underfunded entry goes through the shared 
 `store_run`: the image runs as the guest does, for every meter and every register value.
 
 Their one hypothesis is `relocOk` of the image: every recorded branch reaches its target. The function evaluates to `true` on both.
-The kernel reads the 175 fixups back from their packed bytes, which takes it more than 20 GB, so the evaluation is left to the caller.
+The kernel reads the 175 fixups back from their packed bytes, which takes it more than 28 GB, so the evaluation is left to the caller.
 -/
 
 namespace Trjitt.Backend.Arm64ProgramWitness
@@ -15,7 +15,7 @@ namespace Trjitt.Backend.Arm64ProgramWitness
 open Trjitt.Sbpf Trjitt.Ir Trjitt.CAbiExports
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation Trjitt.Backend.TargetCfgSim
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64CoverCheck
-open Trjitt.Backend.Arm64Cold (servedB coldB)
+open Trjitt.Backend.Arm64Cold (stepperB coldB)
 
 namespace ColdDiv
 
@@ -46,12 +46,12 @@ theorem covered (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) : Cover
   covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
-theorem served : ∀ i, i < plan.blocks.size → servedB ir plan i = true := by decide +kernel
+theorem served : stepperB ir plan = true := by decide +kernel
 
 /-- **The compiled division runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem div_run (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run (covered reloc) served (by decide +kernel) (image_small (covered reloc).plain output_size) (by decide +kernel) hsys hwf
+  checked_run (covered reloc) served (image_small (covered reloc).plain output_size) (by decide +kernel) hsys hwf
     (fun h => absurd h (by decide +kernel)) fuel ra S (fun h => absurd h frameless) hrun
 
 end ColdDiv
@@ -85,12 +85,12 @@ theorem covered (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) : Cover
   covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
-theorem served : ∀ i, i < plan.blocks.size → servedB ir plan i = true := by decide +kernel
+theorem served : stepperB ir plan = true := by decide +kernel
 
 /-- **The compiled store runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem store_run (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run (covered reloc) served (by decide +kernel) (image_small (covered reloc).plain output_size) (by decide +kernel) hsys hwf
+  checked_run (covered reloc) served (image_small (covered reloc).plain output_size) (by decide +kernel) hsys hwf
     (fun h => absurd h (by decide +kernel)) fuel ra S (fun h => absurd h frameless) hrun
 
 end ColdStore

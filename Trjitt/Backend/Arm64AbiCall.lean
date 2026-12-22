@@ -30,12 +30,12 @@ def imageMem (img : ByteArray) : Memory := fun x =>
   if codeAt.toNat ≤ x.toNat ∧ x.toNat < codeAt.toNat + img.size then (img.get! (x.toNat - codeAt.toNat)).toBitVec else 0#8
 
 /-- The native frame's base: room for 64 bytes a call, one slot's scratch and one host call below it. -/
-def frameBase (D : Nat) : BitVec 64 := nativeAt + BitVec.ofNat 64 (64 * D + 1024)
+def frameBase (D : Nat) : BitVec 64 := nativeAt + BitVec.ofNat 64 (80 * D + 1024)
 
 def callEnv (D : Nat) (img : ByteArray) : HostEnv where
   ctx := ctxAt
   code := ⟨codeAt, img.size⟩
-  stack := ⟨nativeAt, 64 * D + 4096⟩
+  stack := ⟨nativeAt, 80 * D + 4096⟩
   image := imageMem img
 
 /-- The 35 words of the context. -/
@@ -90,7 +90,7 @@ theorem call_wf (hD : D < 2 ^ 31) (hs : img.size < 2 ^ 31) : EnvWf (callEnv D im
   have e3 : nativeAt.toNat = 0x10000000000 := rfl
   constructor <;> simp only [HostEnv.ctxSpan, callEnv, HostSpan.canonicalLa48, la48UserLimit, HostSpan.disjoint] <;> omega
 
-theorem call_base (hD : D < 2 ^ 31) : (frameBase D).toNat = nativeAt.toNat + (64 * D + 1024) := by
+theorem call_base (hD : D < 2 ^ 31) : (frameBase D).toNat = nativeAt.toNat + (80 * D + 1024) := by
   have e3 : nativeAt.toNat = 0x10000000000 := rfl
   exact add_toNat (by omega)
 
@@ -217,7 +217,7 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
     · have := flat rid
       refine ⟨.inr ?_, .inr ?_⟩
       · show ctxAt.toNat + 0x118 ≤ (callLayout.flatPtr rid).toNat; omega
-      · show nativeAt.toNat + (64 * D + 4096) ≤ (callLayout.flatPtr rid).toNat; omega
+      · show nativeAt.toNat + (80 * D + 4096) ≤ (callLayout.flatPtr rid).toNat; omega
   · rcases own sp h with rfl | ⟨rid, rfl⟩
     · exact .inl (Nat.zero_le _)
     · have := flat rid
@@ -271,7 +271,7 @@ theorem callState_call {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.siz
     simp only [BitVec.extractLsb, BitVec.extractLsb'_toNat, hb, e3, Nat.shiftRight_zero, BitVec.toNat_ofNat]
     show _ = 0
     omega
-  · show nativeAt.toNat + 176 ≤ _ ∧ _ ≤ nativeAt.toNat + (64 * D + 4096); omega
+  · show nativeAt.toNat + 176 ≤ _ ∧ _ ≤ nativeAt.toNat + (80 * D + 4096); omega
   · have := call_field (D := D) (img := img) (ra := ra) (vm := vm) (k := i.val) (by omega)
     refine this.trans ?_
     unfold callWord contextWord

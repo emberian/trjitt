@@ -52,10 +52,10 @@ export Trjitt.Backend.FrameGuest (stackBase offsetOf_some frameFits offsetOf_fra
 
 /-- `HostInv` plus what an unchecked frame access relies on. `F` is the stack frame size. -/
 structure FrameInv (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
-    (ret : Nat → BitVec 64) (F : Nat) (st : PackedIrState) (s : ArmState) : Prop where
+    (ret : Stk) (F : Nat) (st : PackedIrState) (s : ArmState) : Prop where
   inv : Inv arena fixed calls fb ret st s
   disj : NativeArenaDisjoint arena
-  room : ∃ f : Nat, fb = arena.spBase + BitVec.ofNat 64 f ∧ 64 * st.vm.frames.size ≤ f ∧
+  room : ∃ f : Nat, fb = arena.spBase + BitVec.ofNat 64 f ∧ ret.off st.vm.frames.size ≤ f ∧
     f ≤ arena.spSize
   vaddr : st.vm.mem.stack.vaddr = stackBase
   wr : st.vm.mem.stack.writable = true
@@ -63,7 +63,7 @@ structure FrameInv (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
   hi : (st.vm.getReg 10).toNat ≤ stackBase.toNat + st.vm.mem.stack.data.size
 
 section Inv
-variable {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret : Nat → BitVec 64}
+variable {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret : Stk}
   {F : Nat}
 
 theorem frameInv_quiet (st : PackedIrState) (s : ArmState) (st' : PackedIrState) (t : ArmState)
@@ -100,7 +100,7 @@ theorem read_congr {s t : ArmState} : ∀ (n : Nat) (a : BitVec 64),
     memory: the caller frames and the context lie in other host spans. -/
 theorem HostInv.store {mem : GuestMem} {frames : Array CallFrame} {r10 : UInt64} {t : ArmState}
     (h : HostInv arena fixed calls fb ret mem frames r10 t) (hd : NativeArenaDisjoint arena)
-    (hroom : ∃ f : Nat, fb = arena.spBase + BitVec.ofNat 64 f ∧ 64 * frames.size ≤ f ∧
+    (hroom : ∃ f : Nat, fb = arena.spBase + BitVec.ofNat 64 f ∧ ret.off frames.size ≤ f ∧
       f ≤ arena.spSize)
     {mw : MemWidth} {o : Nat} (hb : o + mw.bytes.toNat ≤ mem.stack.data.size) (x : UInt64)
     (pc' : BitVec 64) :
@@ -116,16 +116,18 @@ theorem HostInv.store {mem : GuestMem} {frames : Array CallFrame} {r10 : UInt64}
         (setWidth (mw.bytes.toNat * 8) x.toBitVec) t)) = r fld t :=
     fun fld hne => (r_of_w_different hne).trans r_of_write_mem_bytes
   -- a word of a caller frame
-  have rd : ∀ (j c : Nat), j < frames.size → c + 8 ≤ 64 →
-      read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 c)
+  have rd : ∀ (j : Nat), j < frames.size → ∀ c, c + 8 ≤ ret.span j →
+      read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 c)
         (w .PC pc' (write_mem_bytes mw.bytes.toNat (arena.stackPtr + BitVec.ofNat 64 o)
           (setWidth (mw.bytes.toNat * 8) x.toBitVec) t)) =
-      read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 c) t := by
-    intro j c hj hc
+      read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 c) t := by
+    intro j hj c hc
+    have ho := ret.off_lt hj
+    have hs : ret.off (j + 1) = ret.off j + ret.span j := rfl
     refine read_congr 8 _ (fun k hk => ?_)
-    have ha : frameAt fb j + BitVec.ofNat 64 c + BitVec.ofNat 64 k =
-        arena.spBase + BitVec.ofNat 64 (f - 64 * (j + 1) + c + k) := by
-      obtain ⟨g, rfl⟩ : ∃ g, f = g + 64 * (j + 1) := ⟨f - 64 * (j + 1), by omega⟩
+    have ha : frameAt ret fb j + BitVec.ofNat 64 c + BitVec.ofNat 64 k =
+        arena.spBase + BitVec.ofNat 64 (f - ret.off (j + 1) + c + k) := by
+      obtain ⟨g, rfl⟩ : ∃ g, f = g + ret.off (j + 1) := ⟨f - ret.off (j + 1), by omega⟩
       unfold frameAt
       rw [hf, Nat.add_sub_cancel, BitVec.ofNat_add, ← BitVec.add_assoc, BitVec.add_sub_cancel,
         BitVec.ofNat_add, BitVec.ofNat_add, BitVec.add_assoc, BitVec.add_assoc, BitVec.add_assoc]
@@ -133,19 +135,7 @@ theorem HostInv.store {mem : GuestMem} {frames : Array CallFrame} {r10 : UInt64}
     exact hsp _ (by omega)
   refine ⟨hc'.of_w (by decide), hm'.of_w _ _, fun hc => (reg _ (by decide)).trans (h.depth hc),
     (reg _ (by decide)).trans h.top, (reg _ (by decide)).trans h.fp,
-    (reg _ (by decide)).trans h.sp, fun j hj => ?_, fun j hj => ?_⟩
-  · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := h.saved j hj
-    have r0 := rd j 0 hj (by omega)
-    rw [BitVec.add_zero] at r0
-    exact ⟨r0.trans a6, (rd j 8 hj (by omega)).trans a7, (rd j 16 hj (by omega)).trans a8,
-      (rd j 24 hj (by omega)).trans a9, (rd j 32 hj (by omega)).trans a10,
-      (rd j 40 hj (by omega)).trans atop⟩
-  · have hl := h.link j hj
-    by_cases he : j + 1 = frames.size
-    · rw [ite_eq_left he] at hl ⊢
-      exact (reg _ (by decide)).trans hl
-    · rw [ite_eq_right he] at hl ⊢
-      exact (rd (j + 1) 48 (by omega) (by omega)).trans hl
+    (reg _ (by decide)).trans h.sp, h.chain.congr rd (fun _ => reg _ (by decide)) fun _ => rfl⟩
 
 /-- Moving `r10` and the pinned register by the same amount preserves the host invariant. -/
 theorem HostInv.bump {mem : GuestMem} {frames : Array CallFrame} {r10 d : UInt64}
@@ -160,18 +150,13 @@ theorem HostInv.bump {mem : GuestMem} {frames : Array CallFrame} {r10 d : UInt64
   refine ⟨hf.preserve_ctxMetadataLoaded_pure (by decide) h.ctx,
     hf.preserve_guestMemMapped_pure h.gmem,
     fun hc => (hf.gpr xCallDepth (by decide)).trans (h.depth hc), ?_,
-    (hf.gpr 29#5 (by decide)).trans h.fp, hf.sp.trans h.sp, fun j hj => ?_, fun j hj => ?_⟩
+    (hf.gpr 29#5 (by decide)).trans h.fp, hf.sp.trans h.sp,
+    h.chain.congr (fun _ _ _ _ => rd _ _) (fun _ => hf.gpr 30#5 (by decide)) fun _ => rfl⟩
   · rw [ht, h.top]
     unfold hostFrameTop
     rw [UInt64.toBitVec_add]
     simp only [BitVec.sub_eq_add_neg]
     ac_rfl
-  · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := h.saved j hj
-    exact ⟨(rd _ _).trans a6, (rd _ _).trans a7, (rd _ _).trans a8, (rd _ _).trans a9,
-      (rd _ _).trans a10, (rd _ _).trans atop⟩
-  · have hl := h.link j hj
-    rw [rd, hf.gpr 30#5 (by decide)]
-    exact hl
 
 end Inv
 
@@ -180,7 +165,7 @@ end Inv
 /-! ## Slots -/
 
 section Slots
-variable {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret : Nat → BitVec 64}
+variable {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret : Stk}
   {F : Nat} {base : BitVec 64} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
   {s : ArmState}
 
@@ -354,7 +339,7 @@ end Host
 
 /-- **Every fast-frame load and store**, 1, 2, 4 and 8 bytes, register and immediate. -/
 theorem invSim_frame (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
-    (ret : Nat → BitVec 64) (F : Nat) (base : BitVec 64) :
+    (ret : Stk) (F : Nat) (base : BitVec 64) :
     InvSim (FrameInv arena fixed calls fb ret F) base (frameFrag fixed F) := by
   intro b cb offs env i n ir sys st s hfrag hsize hcu hpc hcold hrel hw hsz ext hat hI
   obtain ⟨hwf, hfix, hg, hfs⟩ := hfrag
@@ -486,7 +471,7 @@ def interior (plan : MachPlan) (fixed : Bool) (F : Nat) : Frag := fun ir env pc 
   (aluFrag ir env pc op ∨ frameFrag fixed F ir env pc op) ∧ machPlanEndsUnit ir plan pc = false
 
 theorem invSim_interior (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
-    (ret : Nat → BitVec 64) (F : Nat) (base : BitVec 64) (plan : MachPlan) :
+    (ret : Stk) (F : Nat) (base : BitVec 64) (plan : MachPlan) :
     InvSim (FrameInv arena fixed calls fb ret F) base (interior plan fixed F) :=
   (((slotSim_alu base).toInv frameInv_quiet).union
     (invSim_frame arena fixed calls fb ret F base)).mono (fun _ _ _ _ h => h.1)

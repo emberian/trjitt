@@ -93,7 +93,7 @@ theorem call_links (R : relocOk cb offs = true) {tgt : UInt32} (hinv : emv.isInv
     omega
 
 /-- **The `callImm` slot in the relocated image**, at every call depth. -/
-theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {ret : Nat → BitVec 64} {tgt : UInt32}
+theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {ret : Arm64Rel.Stk} {tgt : UInt32}
     (R : relocOk cb offs = true) (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (hvalid : (decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) = false)
     (hinv : emv.isInvalidCallImm tgt = false) (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
@@ -104,8 +104,8 @@ theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {r
     (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callImm tgt)) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s)
     (I : MemInv ir.version arena env fixed true fb ret st s)
-    (deep : env.stack.base.toNat + 176 + 64 * ir.cfg.maxCallDepth ≤ fb.toNat)
-    (hret : ret (st.vm.pc + 1) = wordAddr base (i + measureCallPushWords ir.version ir.cfg + 1)) :
+    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 176 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + measureCallPushWords ir.version ir.cfg + 1)) :
     (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
         Boundary t (called ir st tgt.toNat) n ∧
         AtWord base (applyArm64Fixups cb offs) (wordOf offs (emv.pcToBlockId tgt.toNat)) t ∧
@@ -113,7 +113,7 @@ theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {r
       TrapStep base (applyArm64Fixups cb offs) ir sys st s .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } n
         (wordOf offs (emv.callDepthStubOf st.vm.pc)) := by
   obtain ⟨Ld, Lt⟩ := call_links (st := st) R hinv hver hcfg hsz ext hlen
-  exact call_slot hop hvalid hinv hver hcfg hmax hbump hsize hcu hpc hcold hrel hw hsz ext hat Ld Lt I deep hret
+  exact call_slot hop hvalid hinv hver hcfg hmax hbump hsize hcu hpc hcold hrel hw hsz ext hat Ld Lt I ho deep hret
 
 /-- The length hypothesis holds for the runtime's configurations. -/
 theorem push_short : ∀ v ∈ ([.v0, .v1, .v2, .v3] : List Version), ∀ gaps : Bool,

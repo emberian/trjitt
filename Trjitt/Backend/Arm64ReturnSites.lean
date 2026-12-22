@@ -1,4 +1,5 @@
 import Trjitt.Backend.Arm64DriverTables
+import Trjitt.Backend.Arm64DriverHelpers
 import Trjitt.Backend.Arm64DriverTargets
 import Trjitt.Backend.Arm64BranchLinks
 import Trjitt.Backend.Arm64CallSlot
@@ -18,7 +19,7 @@ open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Call
-open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.MachPlanSliceProofs
+open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Arm64Relocation
 
 variable {ir : PackedIrProg} {plan : MachPlan}
 
@@ -47,6 +48,7 @@ noncomputable def retAt (ir : PackedIrProg) (plan : MachPlan) (base : BitVec 64)
 structure RetSite (ir : PackedIrProg) (plan : MachPlan) (pc i : Nat) : Prop where
   lt   : i < plan.blocks.size
   stop : plan.blocks[i]!.endPc.toNat = pc
+  call : ∃ q, q + 1 = pc ∧ ((∃ t, ir.getSlot q = .callImm t) ∨ ∃ r, ir.getSlot q = .callReg r)
   pop  : ∃ b, CodeBufFixupsWf b ∧ b.bytes.size + 4 = 4 * behind ir plan i ∧
     CodeBufExtends (b.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)) (fin ir plan).1
 
@@ -72,31 +74,46 @@ theorem RetSite.addr {cfgS : CfgSummary} (hp : plan = buildMachPlan ir cfgS) (hn
   unfold retAt
   rw [ends_inj hp hn h.1 R.lt (h.2.trans R.stop.symm)]
 
-/-- **The guest's call stack**: empty in a program without calls, and every frame returns behind a call. -/
-structure FramesOk (ir : PackedIrProg) (plan : MachPlan) (frames : Array CallFrame) : Prop where
+/-- The word behind the `blr` of the stepper's shared call sequence, two words in front of label 19. -/
+def stepAt (ir : PackedIrProg) (plan : MachPlan) (base : BitVec 64) : BitVec 64 :=
+  wordAddr base (wordOf (fin ir plan).2 ((tStep ir plan).2.size + 19).toUInt32 - 2)
+
+/-- The native stack under a guest call chain; `o` tells the frames the stepper pushed. -/
+noncomputable abbrev stk (ir : PackedIrProg) (plan : MachPlan) (base : BitVec 64) (o : Nat → Bool) : Arm64Rel.Stk := ⟨retAt ir plan base, stepAt ir plan base, o⟩
+
+/-- Where a frame returns to: behind a call of compiled code or, if the stepper pushed it, to a slot that starts a block or
+    ends the program. -/
+def BackTo (ir : PackedIrProg) (plan : MachPlan) (out : Bool) (pc : Nat) : Prop :=
+  if out then plan.hasCallReg = true ∧ pc ≤ ir.numSlots ∧ (pc < ir.numSlots → ir.isLeader pc = true) else ∃ i, RetSite ir plan pc i
+
+theorem RetSite.back {pc i : Nat} (R : RetSite ir plan pc i) : BackTo ir plan false pc := ⟨i, R⟩
+
+/-- **The guest's call stack**: empty in a program without calls, and every frame returns to a place the host can go on from. -/
+structure FramesOk (ir : PackedIrProg) (plan : MachPlan) (o : Nat → Bool) (frames : Array CallFrame) : Prop where
   leaf  : plan.hasInternalCalls = false → frames = #[]
-  sites : ∀ f ∈ frames, ∃ i, RetSite ir plan f.returnPc i
+  sites : ∀ (j : Nat) (hj : j < frames.size), BackTo ir plan (o j) frames[j].returnPc
 
-theorem FramesOk.nil : FramesOk ir plan #[] := ⟨fun _ => rfl, fun f h => absurd h (Array.not_mem_empty f)⟩
+theorem FramesOk.nil {o : Nat → Bool} : FramesOk ir plan o #[] := ⟨fun _ => rfl, fun j h => absurd h (Nat.not_lt_zero j)⟩
 
-theorem FramesOk.push {frames : Array CallFrame} (h : FramesOk ir plan frames) (hc : plan.hasInternalCalls = true) {f : CallFrame} {i : Nat}
-    (R : RetSite ir plan f.returnPc i) : FramesOk ir plan (frames.push f) := by
-  refine ⟨fun h0 => (by rw [hc] at h0; cases h0), fun g hg => ?_⟩
-  rcases Array.mem_push.mp hg with hg | rfl
-  · exact h.sites g hg
-  · exact ⟨i, R⟩
+/-- The next frame is of kind `b`. -/
+abbrev marked (o : Nat → Bool) (n : Nat) (b : Bool) : Nat → Bool := fun j => if j = n then b else o j
 
-theorem FramesOk.pop {frames : Array CallFrame} (h : FramesOk ir plan frames) : FramesOk ir plan frames.pop :=
-  ⟨fun h0 => by rw [h.leaf h0]; rfl, fun f hf => h.sites f (by
-    rw [Array.mem_def, Array.toList_pop] at hf
-    exact Array.mem_def.mpr (List.dropLast_subset _ hf))⟩
+theorem FramesOk.push {o : Nat → Bool} {frames : Array CallFrame} (h : FramesOk ir plan o frames) (hc : plan.hasInternalCalls = true) {f : CallFrame} {b : Bool}
+    (R : BackTo ir plan b f.returnPc) : FramesOk ir plan (marked o frames.size b) (frames.push f) := by
+  refine ⟨fun h0 => (by rw [hc] at h0; cases h0), fun j hj => ?_⟩
+  rw [Array.size_push] at hj
+  by_cases e : j = frames.size
+  · subst e; rw [Array.getElem_push_eq, show marked o frames.size b frames.size = b from ite_eq_left rfl]; exact R
+  · rw [Array.getElem_push_lt (by omega), show marked o frames.size b j = o j from ite_eq_right e]; exact h.sites j (by omega)
 
-/-- The innermost frame returns behind a call. -/
-theorem FramesOk.last {frames : Array CallFrame} (h : FramesOk ir plan frames) (hd : 0 < frames.size) : ∃ i, RetSite ir plan frames.back!.returnPc i := by
-  refine h.sites _ ?_
+theorem FramesOk.pop {o : Nat → Bool} {frames : Array CallFrame} (h : FramesOk ir plan o frames) : FramesOk ir plan o frames.pop :=
+  ⟨fun h0 => by rw [h.leaf h0]; rfl, fun j hj => by rw [Array.getElem_pop]; exact h.sites j (by rw [Array.size_pop] at hj; omega)⟩
+
+/-- The innermost frame. -/
+theorem FramesOk.last {o : Nat → Bool} {frames : Array CallFrame} (h : FramesOk ir plan o frames) (hd : 0 < frames.size) : BackTo ir plan (o (frames.size - 1)) frames.back!.returnPc := by
   have : frames.back! = frames[frames.size - 1] := by rw [Array.back!, getElem!_pos _ _ (by omega)]
   rw [this]
-  exact Array.getElem_mem _
+  exact h.sites _ (by omega)
 
 /-- The pushed frame and the reload are short enough for every branch of the call. -/
 theorem push_le (ver : Version) (cfg : AgaveConfig) : measureCallPushWords ver cfg ≤ 17 := by

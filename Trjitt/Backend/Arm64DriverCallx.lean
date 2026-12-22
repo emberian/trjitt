@@ -114,8 +114,12 @@ def tableWord (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : UInt32 :=
 theorem Fits.callx (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (hcr : plan.hasCallReg = true) :
     (∃ bh off, CodeBufFixupsWf bh ∧ bh.bytes.size = 4 * fidWord ir plan 12 ∧
       CodeBufExtends (emitCallxHelperToBuf bh plan.cfg ir.numSlots (fid plan 13) (fid plan 27) off) (fin ir plan).1 ∧ off.toNat = 4 * fidWord ir plan 13) ∧
-    ∃ bt, CodeBufFixupsWf bt ∧ bt.bytes.size = 4 * fidWord ir plan 13 ∧
-      CodeBufExtends (bt.emitByteArray (wordTable (tableWord ir plan) ir.numSlots)) (fin ir plan).1 := by
+    (∃ bt, CodeBufFixupsWf bt ∧ bt.bytes.size = 4 * fidWord ir plan 13 ∧
+      CodeBufExtends (bt.emitByteArray (wordTable (tableWord ir plan) ir.numSlots)) (fin ir plan).1) ∧
+    -- the entry of the cold stepper, and the resolver it uses itself
+    (∃ be, CodeBufFixupsWf be ∧ be.bytes.size = 4 * fidWord ir plan 27 ∧ CodeBufExtends (emitArm64ColdMidEntry be (fid plan 25)) (fin ir plan).1) ∧
+    ∃ br off, CodeBufFixupsWf br ∧ br.bytes.size = 4 * fidWord ir plan 28 ∧
+      CodeBufExtends (emitResolvePcHelperToBuf br (fid plan 13) (fid plan 27) off) (fin ir plan).1 ∧ off.toNat = 4 * fidWord ir plan 13 := by
   have hB := F.blocks
   have code := F.code
   have ids := F.ids
@@ -185,16 +189,28 @@ theorem Fits.callx (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan)
     rw [set_get _ (by rw [sz, sz, sz, idk 13 (by decide)]; have : (13 : UInt32).toNat = 13 := rfl; omega)]
   have z12 : q.1.bytes.size = 4 * fidWord ir plan 12 := word_of_offset (gq.al al) b12 l0 code
   have z13 : r.1.bytes.size = 4 * fidWord ir plan 13 := word_of_offset (gr.al (gh.al (gq.al al))) b13 l2 code
-  refine ⟨⟨q.1, off, wq, z12, x1, ?_⟩, r.1, wr, z13, x3⟩
-  rw [← z13, zr]
-  show (UInt64.ofNat _).toNat = _
-  rw [UInt64.toNat_ofNat']
-  exact Nat.mod_eq_of_lt (by omega)
+  have b27 : (fin ir plan).2[(fid plan 27).toNat]! = P.1.bytes.size.toUInt32 := by
+    rw [eO]
+    show (((((P.2.set! (fid plan 27).toNat _).set! (fid plan 12).toNat _).set! (fid plan 28).toNat _).set! (fid plan 13).toNat _))[(fid plan 27).toNat]! = _
+    rw [set_get_ne _ (by rw [idk 13 (by decide), idk 27 (by decide)]; simp), set_get_ne _ (by rw [idk 28 (by decide), idk 27 (by decide)]; simp),
+      set_get_ne _ (by rw [idk 12 (by decide), idk 27 (by decide)]; simp), set_get _ (by rw [idk 27 (by decide)]; have : (27 : UInt32).toNat = 27 := rfl; omega)]
+  have b28 : (fin ir plan).2[(fid plan 28).toNat]! = h.1.bytes.size.toUInt32 := by
+    rw [eO]
+    show (((((P.2.set! _ _).set! _ _).set! (fid plan 28).toNat _).set! (fid plan 13).toNat _))[(fid plan 28).toNat]! = _
+    rw [set_get_ne _ (by rw [idk 13 (by decide), idk 28 (by decide)]; simp), set_get _ (by rw [sz, sz, idk 28 (by decide)]; have : (28 : UInt32).toNat = 28 := rfl; omega)]
+  have z27 : P.1.bytes.size = 4 * fidWord ir plan 27 := word_of_offset al b27 (Nat.le_trans gq.le l0) code
+  have z28 : h.1.bytes.size = 4 * fidWord ir plan 28 := word_of_offset (gh.al (gq.al al)) b28 (Nat.le_trans gr.le l2) code
+  have hoff : off.toNat = 4 * fidWord ir plan 13 := by
+    rw [← z13, zr]
+    show (UInt64.ofNat _).toNat = _
+    rw [UInt64.toNat_ofNat']
+    exact Nat.mod_eq_of_lt (by omega)
+  exact ⟨⟨q.1, off, wq, z12, x1, hoff⟩, ⟨r.1, wr, z13, x3⟩, ⟨P.1, wP, z27, x0⟩, h.1, off, gh.wf (Nat.lt_of_le_of_lt l1 code) wq, z28, x2, hoff⟩
 
 /-- **The pc table, as the resolver reads it from the image.** -/
 theorem Fits.pcTable (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (hcr : plan.hasCallReg = true) {env : HostEnv} {base : BitVec 64}
     (I : ImageAt env base (image ir plan)) (hwf : EnvWf env) : PcHere env base (fidWord ir plan 13) ir.numSlots (fun pc => (tableWord ir plan pc).toBitVec) := by
-  obtain ⟨-, bt, w, z, x⟩ := F.callx R hcr
+  obtain ⟨-, ⟨bt, w, z, x⟩, -⟩ := F.callx R hcr
   have S := table_slice (offs := (fin ir plan).2) w x
   have hz := wordTable_size (tableWord ir plan) ir.numSlots
   have hsz := S.1

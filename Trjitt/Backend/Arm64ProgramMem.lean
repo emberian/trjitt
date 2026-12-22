@@ -97,23 +97,20 @@ theorem hostReads_of_mapped {ver : Version} {env : HostEnv} {L : HostLayout} {m 
     exact (byte _ (.ext i hi) k hk').trans ((h.ext_rel i hi).synced k hk')
 
 section
-variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64}
+variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {W : PackedIrState → ArmState → Prop}
 
 /-- Covered programs end with the guest's memory in the C caller's hands, if no syscall halts with `ok`. -/
 theorem endsMem (hsys : SyscallsNotOk sys) : Ends (ObservedMem env sp ra) ir plan env sys base sp ra fb where
   observed := fun h => h.1
-  halted := fun hs hc hz hx ho => ⟨ho, fun e => by
-    subst e
+  failed := fun hc ho => ⟨ho, fun e => absurd e hc⟩
+  other := fun hs hz hx ho => ⟨ho, fun _ => by
     obtain ⟨h1, -, h2⟩ := stepPackedIr_ok hsys hz hs
-    exact absurd (hx rfl (h2 hc)) (by omega)⟩
-  exit := fun L kept ho => ⟨ho, fun _ => by
-    obtain ⟨_, I⟩ := L.inv
-    obtain ⟨_, -, hm⟩ := I.mapped
-    exact hostReads_of_mapped I.site.wf hm.mapped hm.fixed kept⟩
+    exact absurd (hx h2) (by omega)⟩
+  exit := fun hwf hm kept ho => ⟨ho, fun _ => hostReads_of_mapped hwf hm.mapped hm.fixed kept⟩
 
 /-- **Whole runs, with the final memory.** -/
 theorem covered_run_mem {H : HostCallContract ir.version env sys} (X : Setting ir plan H base fb) (hsys : SyscallsNotOk sys)
-    (hcold : ColdTo (ObservedMem env sp ra) ir plan H base sp ra fb) (fuel : Nat) {vm vmF : VmState}
+    (hcold : ColdTo (ObservedMem env sp ra) ir plan H base sp ra fb W) (fuel : Nat) {vm vmF : VmState}
     {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : vm.regs.size = 11) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
     (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :

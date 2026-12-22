@@ -75,24 +75,34 @@ theorem stepOpView_ok {p : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} 
     repeat' split at h
     all_goals cases h
 
-/-- **A step that halts with `ok`** is an `exit` in the outermost activation: in compiled code the slot's own, in the
-    middle of a block the text's. -/
+/-- The instruction the guest runs next is an `exit`: the slot's own, or in the middle of a block the text's. -/
+def AtExit (p : PackedIrProg) (st : PackedIrState) : Prop :=
+  if st.coldMidBlock && !p.isLeader st.vm.pc then decodeAtWithMode p.version p.rawText st.vm.pc p.version.staticSyscalls = .ok .exit else p.getSlot st.vm.pc = .exit
+
+/-- **A step that halts with `ok`** is an `exit` in the outermost activation. -/
 theorem stepPackedIr_ok {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {vm : VmState} (hsys : SyscallsNotOk sys) (hr : st.vm.regs.size = 11)
     (h : stepPackedIr p sys st = .halt .ok vm) :
-    st.vm.frames.size = 0 ∧ vm = { st.vm with cu := st.vm.cu - 1 } ∧ (st.coldMidBlock = false → p.getSlot st.vm.pc = .exit) := by
+    st.vm.frames.size = 0 ∧ vm = { st.vm with cu := st.vm.cu - 1 } ∧ AtExit p st := by
   unfold stepPackedIr at h
   split at h; · cases h
   split at h; · cases h
   split at h
   · rename_i hc
-    have hc : st.coldMidBlock = true := by simp only [Bool.and_eq_true] at hc; exact hc.1
     split at h; · cases h
     split at h
-    · obtain ⟨-, h2, h3⟩ := stepOpView_ok hsys hr h
-      exact ⟨h2, h3, fun e => by rw [hc] at e; cases e⟩
+    · rename_i i hd
+      obtain ⟨h1, h2, h3⟩ := stepOpView_ok hsys hr h
+      refine ⟨h2, h3, ?_⟩
+      unfold AtExit
+      rw [hc, hd]
+      cases i <;> first | rfl | cases h1
     · cases h
-  · obtain ⟨h1, h2, h3⟩ := stepOpView_ok (st := { st with coldMidBlock := false }) hsys hr h
-    exact ⟨h2, h3, fun _ => h1⟩
+  · rename_i hc
+    obtain ⟨h1, h2, h3⟩ := stepOpView_ok (st := { st with coldMidBlock := false }) hsys hr h
+    refine ⟨h2, h3, ?_⟩
+    unfold AtExit
+    rw [Bool.not_eq_true] at hc
+    rw [hc]; exact h1
 
 #trjitt_verify_axioms stepPackedIr_ok
 

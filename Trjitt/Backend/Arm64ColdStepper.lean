@@ -875,8 +875,7 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitBcondToTarget buf Cond.cc lblHotDispInB true
     let buf := buf.emitArm64Word (encCmpImm64 xCu 0#12)
     let buf := emitBcondToTarget buf Cond.le lblHotDispOoc true
-    let buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)
-    let buf := buf.emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)
+    -- The overrun entry charges the unit and stores the halt pc.
     let buf := emitBToTarget buf mc.epOverrun
     let o := o.set! lblHotDispOoc.toNat buf.bytes.size.toUInt32
     let buf := buf.emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)

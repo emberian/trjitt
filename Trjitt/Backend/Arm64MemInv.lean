@@ -31,22 +31,22 @@ structure Site (arena : NativeArena) (env : HostEnv) (fb : BitVec 64) : Prop whe
 
 /-- The invariant of a block boundary with general memory. -/
 structure MemInv (ver : Version) (arena : NativeArena) (env : HostEnv) (fixed calls : Bool)
-    (fb : BitVec 64) (ret : Nat → BitVec 64) (st : PackedIrState) (s : ArmState) : Prop where
+    (fb : BitVec 64) (ret : Stk) (st : PackedIrState) (s : ArmState) : Prop where
   inv    : Arm64Rel.Inv arena fixed calls fb ret st s
   site   : Site arena env fb
   -- 16 bytes for the slot's own push, 48 for the store helper's and 112 for its host call
-  room   : env.stack.base.toNat + 176 + 64 * st.vm.frames.size ≤ fb.toNat
+  room   : env.stack.base.toNat + 176 + ret.off st.vm.frames.size ≤ fb.toNat
   mapped : ∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧
              HostMem ver env L st.vm.mem fb.toNat s
 
 variable {ver : Version} {arena : NativeArena} {env : HostEnv} {fixed calls : Bool}
-  {fb : BitVec 64} {ret : Nat → BitVec 64} {st st' : PackedIrState} {s t : ArmState}
+  {fb : BitVec 64} {ret : Stk} {st st' : PackedIrState} {s t : ArmState}
 
 theorem MemInv.sp_toNat (h : MemInv ver arena env fixed calls fb ret st s) :
-    (r (.GPR 31#5) s).toNat = fb.toNat - 64 * st.vm.frames.size := by
+    (r (.GPR 31#5) s).toNat = fb.toNat - ret.off st.vm.frames.size := by
   have hr := h.room
   have hf := fb.isLt
-  have hmod : 64 * st.vm.frames.size % 2 ^ 64 = 64 * st.vm.frames.size := Nat.mod_eq_of_lt (by omega)
+  have hmod : ret.off st.vm.frames.size % 2 ^ 64 = ret.off st.vm.frames.size := Nat.mod_eq_of_lt (by omega)
   rw [h.inv.sp, BitVec.toNat_sub, BitVec.toNat_ofNat, hmod]
   omega
 
@@ -58,14 +58,14 @@ theorem MemInv.stackRoom (h : MemInv ver arena env fixed calls fb ret st s) :
   omega
 
 theorem MemInv.spAligned (h : MemInv ver arena env fixed calls fb ret st s) : CheckSPAlignment s := by
-  have ha := aligned4_add_mul16 fb (-(4 * (st.vm.frames.size : Int))) h.site.aligned
+  have ha := aligned4_add_mul16 fb (-((ret.off st.vm.frames.size / 16 : Nat) : Int)) h.site.aligned
   refine CheckSPAlignment_of_r_sp_aligned ?_ ha
   rw [h.inv.sp, BitVec.sub_eq_add_neg]
   congr 1
   apply BitVec.eq_of_toInt_eq
   rw [← BitVec.ofInt_natCast, ← BitVec.ofInt_neg]
   congr 2
-  push_cast
+  have := ret.off_mod st.vm.frames.size
   omega
 
 /-- A `Quiet` slot preserves the invariant. -/
@@ -131,20 +131,16 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
     intro rid k hkn
     have := hg'.flat_sync rid k hkn
     rwa [hp rid] at this
-  have at_frame : ∀ j, j < st.vm.frames.size → (frameAt fb j).toNat = fb.toNat - 64 * (j + 1) := by
-    intro j hj
-    have hmod : 64 * (j + 1) % 2 ^ 64 = 64 * (j + 1) := Nat.mod_eq_of_lt (by omega)
-    unfold frameAt
-    rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hmod]
-    omega
-  have slot : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ 64 →
-      read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) t =
-        read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) s := by
+  have slot : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ ret.span j →
+      read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) t =
+        read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) s := by
     intro j hj d hd8
-    have ha := at_frame j hj
-    have hn : (frameAt fb j + BitVec.ofNat 64 d).toNat = (frameAt fb j).toNat + d := add_toNat (by omega)
+    have ho := ret.off_lt hj
+    have hs : ret.off (j + 1) = ret.off j + ret.span j := rfl
+    have ha := frameAt_nat (k := ret) (fb := fb) (j := j) (by omega)
+    have hn : (frameAt ret fb j + BitVec.ofNat 64 d).toNat = (frameAt ret fb j).toNat + d := add_toNat (by omega)
     exact up _ 8 (by decide) (by omega) (by omega)
-  obtain ⟨hc, hgm, hdepth, htop, hfp, hsp', hsaved, hlink⟩ := h.inv
+  obtain ⟨hc, hgm, hdepth, htop, hfp, hsp', hchain⟩ := h.inv
   obtain ⟨c0, c1, c2, c3, c4, c5, c6, c7, c8⟩ := hc
   obtain ⟨g1, g2, _, g4, g5, _, g7, g8, _, g10, g11, _⟩ := hgm
   have inv' : Arm64Rel.Inv arena fixed calls fb ret st' t := by
@@ -155,18 +151,7 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
         (hctx 144 (by omega) (by omega)).trans c6, (hctx 152 (by omega) (by omega)).trans c7, (hctx 160 (by omega) (by omega)).trans c8⟩,
       ⟨g1, g2, hsync .rodata, g4, g5, hsync .stack, g7, g8, hsync .heap, g10, g11, hsync .input⟩,
       fun hcl => (reg xCallDepth (by decide)).trans (hdepth hcl), (reg xFrameTop (by decide)).trans htop,
-      (reg 29#5 (by decide)).trans hfp, (reg 31#5 (by decide)).trans hsp', fun j hj => ?_, fun j hj => ?_⟩
-    · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := hsaved j hj
-      have s0 := slot j hj 0 (by omega)
-      simp only [BitVec.add_zero] at s0
-      exact ⟨s0.trans a6, (slot j hj 8 (by omega)).trans a7, (slot j hj 16 (by omega)).trans a8,
-        (slot j hj 24 (by omega)).trans a9, (slot j hj 32 (by omega)).trans a10, (slot j hj 40 (by omega)).trans atop⟩
-    · have hl := hlink j hj
-      by_cases hlast : j + 1 = st.vm.frames.size
-      · rw [ite_eq_left hlast] at hl ⊢
-        exact (reg 30#5 (by decide)).trans hl
-      · rw [ite_eq_right hlast] at hl ⊢
-        exact (slot (j + 1) (by omega) 48 (by omega)).trans hl
+      (reg 29#5 (by decide)).trans hfp, (reg 31#5 (by decide)).trans hsp', hchain.congr slot (fun _ => reg 30#5 (by decide)) fun _ => rfl⟩
   refine ⟨inv', h.site, by rw [hfr]; exact h.room, L, hp, ?_⟩
   rw [hm]
   exact ⟨hL, hg', htab.congr (fun x h1 _ => kept x (by unfold Below48; omega) (by unfold Hint; omega)),
@@ -194,20 +179,16 @@ theorem memInv_stored {L : HostLayout} (hL : ∀ rid, L.flatPtr rid = arena.regi
         x ≠ xTmp1 ∧ x ≠ xTmp2 ∧ x ≠ xTmp3 ∧ x ≠ 18#5 := by decide
     obtain ⟨n1, n2, n3, n4⟩ := key rn hrn
     exact hk.gpr rn n1 n2 n3 n4
-  have at_frame : ∀ j, j < st.vm.frames.size → (frameAt fb j).toNat = fb.toNat - 64 * (j + 1) := by
-    intro j hj
-    have hmod : 64 * (j + 1) % 2 ^ 64 = 64 * (j + 1) := Nat.mod_eq_of_lt (by omega)
-    unfold frameAt
-    rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hmod]
-    omega
-  have slot : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ 64 →
-      read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) t =
-        read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) s := by
+  have slot : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ ret.span j →
+      read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) t =
+        read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) s := by
     intro j hj d hd8
-    have ha := at_frame j hj
+    have ho := ret.off_lt hj
+    have hs : ret.off (j + 1) = ret.off j + ret.span j := rfl
+    have ha := frameAt_nat (k := ret) (fb := fb) (j := j) (by omega)
     refine read_congr (by decide) (fun k hkn => hk.above _ ?_ ?_ ?_) <;>
       rw [BitVec.add_assoc, ← BitVec.ofNat_add, add_toNat (by omega)] <;> omega
-  obtain ⟨hc, hgm, hdepth, htop, hfp, hsp', hsaved, hlink⟩ := h.inv
+  obtain ⟨hc, hgm, hdepth, htop, hfp, hsp', hchain⟩ := h.inv
   have lay : ∀ rid, (getRegion st'.vm.mem rid).data.size = arena.regionLen rid := fun rid =>
     (layout_flat hlay rid).2.1.trans (hgm.region_synced rid).1
   have ptr : ∀ rid, read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 (flatPtrOff rid)) t = arena.regionPtr rid :=
@@ -230,18 +211,7 @@ theorem memInv_stored {L : HostLayout} (hL : ∀ rid, L.flatPtr rid = arena.regi
       ⟨lay .rodata, (wr .rodata).trans g2, hsync .rodata, lay .stack, (wr .stack).trans g5, hsync .stack,
         lay .heap, (wr .heap).trans g8, hsync .heap, lay .input, (wr .input).trans g11, hsync .input⟩,
       fun hcl => (reg xCallDepth (by decide)).trans (hdepth hcl), (reg xFrameTop (by decide)).trans htop,
-      (reg 29#5 (by decide)).trans hfp, (reg 31#5 (by decide)).trans hsp', fun j hj => ?_, fun j hj => ?_⟩
-    · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := hsaved j hj
-      have s0 := slot j hj 0 (by omega)
-      simp only [BitVec.add_zero] at s0
-      exact ⟨s0.trans a6, (slot j hj 8 (by omega)).trans a7, (slot j hj 16 (by omega)).trans a8,
-        (slot j hj 24 (by omega)).trans a9, (slot j hj 32 (by omega)).trans a10, (slot j hj 40 (by omega)).trans atop⟩
-    · have hl := hlink j hj
-      by_cases hlast : j + 1 = st.vm.frames.size
-      · rw [ite_eq_left hlast] at hl ⊢
-        exact (reg 30#5 (by decide)).trans hl
-      · rw [ite_eq_right hlast] at hl ⊢
-        exact (slot (j + 1) (by omega) 48 (by omega)).trans hl
+      (reg 29#5 (by decide)).trans hfp, (reg 31#5 (by decide)).trans hsp', hchain.congr slot (fun _ => reg 30#5 (by decide)) fun _ => rfl⟩
   exact ⟨inv', h.site, by rw [hfr]; exact h.room, L', hp', hm'⟩
 
 /-- The invariant gives a store slot everything but the host's promise and the helper's code. -/

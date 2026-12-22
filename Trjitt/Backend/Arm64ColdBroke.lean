@@ -48,7 +48,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHan
 
 /-- The frame a cold run stands on. -/
 theorem Live.ground (X : Setting ir plan H base fb) {st : PackedIrState} {n i : Nat} {s : ArmState} (L : Live ir plan env base sp ra fb st n i s) : Ground env (r (.GPR 31#5) s) fb := by
-  obtain ⟨a, I⟩ := L.inv
+  obtain ⟨a, _, I, _⟩ := L.inv
   have h1 := I.stackRoom
   have h2 := I.spAligned
   exact ⟨X.wf, by simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using h2, h1.1, h1.2, X.room⟩
@@ -83,7 +83,7 @@ theorem Leaving.halts (X : Setting ir plan H base fb) {code : ExitCode} (hc : co
   rcases hc with rfl | rfl | rfl
   · exact go 1 rfl F.epilogue.2.1
   · exact go 2 rfl (Fits.exits F).1
-  · exact go 3 rfl (Fits.exits F).2
+  · exact go 3 rfl (Fits.exits F).2.1
 
 open_private Trjitt.Backend.Arm64Emit.pushTableU32LE from Trjitt.Backend.Arm64Emit
 
@@ -119,7 +119,7 @@ theorem enter_run (X : Setting ir plan H base fb) (hS : HasStepper ir plan) {st 
   have F := X.cov.fits
   have hfit := Arm64Call.EnvWf.code_fits X.wf
   have g0 := Live.ground X L
-  obtain ⟨a, I⟩ := L.inv
+  obtain ⟨a, _, I, _⟩ := L.inv
   obtain ⟨HL, -, hm⟩ := I.mapped
   have hmv := mov_le ix.toUInt64
   refine ⟨HL, r (.GPR 30#5) s, r (.GPR 19#5) s, ?_⟩
@@ -233,7 +233,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
     · omega
     · exact UInt32.lt_iff_toNat_lt.mpr h0
   have hS : HasStepper ir plan := by unfold HasStepper; rw [decide_eq_true hsN]; rfl
-  obtain ⟨-, sw, sr⟩ := Fits.stepper F R hS base
+  obtain ⟨-, sw, sr, -⟩ := Fits.stepper F R hS base
   have small : (image ir plan).size < 2 ^ 32 := by rw [show (image ir plan).size = (fin ir plan).1.bytes.size from applyArm64Fixups_size _ _]; exact F.code
   have hle := pl.trans (midPool_le ir plan)
   have hwz := sw.1

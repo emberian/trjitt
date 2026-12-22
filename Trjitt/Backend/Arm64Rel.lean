@@ -65,32 +65,145 @@ structure FrameSaved (arena : NativeArena) (fixed : Bool) (p : BitVec 64) (cf : 
   r10 : read_mem_bytes 8 (p + 32#64) s = cf.savedR10.toBitVec
   top : read_mem_bytes 8 (p + 40#64) s = hostFrameTop arena fixed cf.savedR10
 
+/-- **How the native stack holds the guest's call chain.** A call of compiled code returns to the word `site pc` behind it, and its
+    frame takes 64 bytes. A call the cold stepper makes returns into the stepper, at `step`, and takes 16 bytes more, for the caller's
+    link and the slot to go on from. `out j` tells the two kinds apart. -/
+structure Stk where
+  site : Nat → BitVec 64
+  step : BitVec 64 := 0#64
+  out  : Nat → Bool := fun _ => false
+
+namespace Stk
+
+/-- The bytes frame `j` takes. -/
+def span (k : Stk) (j : Nat) : Nat := if k.out j then 80 else 64
+
+/-- The bytes the first `j` frames take. -/
+def off (k : Stk) : Nat → Nat
+  | 0 => 0
+  | j + 1 => k.off j + k.span j
+
+/-- Where frame `j` holds its caller's link. -/
+def linkAt (k : Stk) (j : Nat) : Nat := if k.out j then 64 else 48
+
+/-- The host address the callee of frame `j` returns to, for guest return pc `pc`. -/
+def addr (k : Stk) (j pc : Nat) : BitVec 64 := if k.out j then k.step else k.site pc
+
+/-- The next frame, number `n`, is of kind `b`. -/
+def mark (k : Stk) (n : Nat) (b : Bool) : Stk := { k with out := fun j => if j = n then b else k.out j }
+
+variable (k : Stk)
+
+theorem span_ge (j : Nat) : 64 ≤ k.span j ∧ k.span j ≤ 80 := by unfold span; split <;> omega
+
+theorem linkAt_le (j : Nat) : k.linkAt j + 8 ≤ k.span j := by unfold linkAt span; split <;> omega
+
+theorem off_bound (j : Nat) : 64 * j ≤ k.off j ∧ k.off j ≤ 80 * j := by
+  induction j with
+  | zero => exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  | succ j ih => have := k.span_ge j; unfold off; omega
+
+theorem off_lt {j n : Nat} (h : j < n) : k.off (j + 1) ≤ k.off n := by
+  induction n with
+  | zero => omega
+  | succ n ih =>
+    by_cases e : j = n
+    · subst e; exact Nat.le_refl _
+    · exact Nat.le_trans (ih (by omega)) (Nat.le_add_right _ _)
+
+theorem off_mod (j : Nat) : k.off j % 16 = 0 := by
+  induction j with
+  | zero => rfl
+  | succ j ih => unfold off span; split <;> omega
+
+theorem off_mark (n : Nat) (b : Bool) : ∀ j, j ≤ n → (k.mark n b).off j = k.off j
+  | 0, _ => rfl
+  | j + 1, h => by
+    unfold off
+    rw [off_mark n b j (by omega), show (k.mark n b).span j = k.span j from by unfold span; rw [show (k.mark n b).out j = k.out j from ite_eq_right (by omega)]]
+
+theorem mark_out (n : Nat) (b : Bool) : (k.mark n b).out n = b := ite_eq_left rfl
+
+theorem mark_old {n j : Nat} (b : Bool) (h : j < n) : (k.mark n b).out j = k.out j := ite_eq_right (by omega)
+
+end Stk
+
 /-- Host address of the `j`-th caller frame below the frame base `fb`. -/
-def frameAt (fb : BitVec 64) (j : Nat) : BitVec 64 := fb - BitVec.ofNat 64 (64 * (j + 1))
+def frameAt (k : Stk) (fb : BitVec 64) (j : Nat) : BitVec 64 := fb - BitVec.ofNat 64 (k.off (j + 1))
+
+theorem frameAt_nat {k : Stk} {fb : BitVec 64} {j : Nat} (hj : k.off (j + 1) ≤ fb.toNat) : (frameAt k fb j).toNat = fb.toNat - k.off (j + 1) := by
+  have hf := fb.isLt
+  have hmod : k.off (j + 1) % 2 ^ 64 = k.off (j + 1) := Nat.mod_eq_of_lt (by omega)
+  unfold frameAt
+  rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hmod]
+  omega
+
+/-- **The call chain on the native stack.** The innermost frame's return address is in the link register, that of each other
+    frame in the saved link of the frame it called. Behind a frame the stepper pushed lies the slot it goes on from. -/
+structure Chain (arena : NativeArena) (fixed : Bool) (fb : BitVec 64) (ret : Stk) (frames : Array CallFrame) (s : ArmState) : Prop where
+  saved : ∀ (j : Nat) (hj : j < frames.size), FrameSaved arena fixed (frameAt ret fb j) frames[j] s
+  link  : ∀ (j : Nat) (hj : j < frames.size),
+            (if j + 1 = frames.size then r (.GPR 30#5) s
+             else read_mem_bytes 8 (frameAt ret fb (j + 1) + BitVec.ofNat 64 (ret.linkAt (j + 1))) s) = ret.addr j frames[j].returnPc
+  slot  : ∀ (j : Nat) (hj : j < frames.size), ret.out j = true →
+            read_mem_bytes 8 (frameAt ret fb j + 72#64) s = BitVec.ofNat 64 frames[j].returnPc
 
 /-- Everything a block boundary maintains besides the meter and the guest registers, against
     the guest memory `mem`, call stack `frames` and frame pointer `r10`.
     `calls` is the plan's internal-call flag: the prologue initialises the call-depth register
-    only when it is set. `ret pc` is the host address a callee returns to for guest return pc
-    `pc`. The live link register holds it for the innermost frame; each deeper frame's
-    saved-link slot holds it for the frame below. -/
-structure HostInv (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Nat → BitVec 64)
+    only when it is set. `ret` lays out the call chain. The live link register holds the return address
+    of the innermost frame; each deeper frame's saved-link slot holds it for the frame below. -/
+structure HostInv (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Stk)
     (mem : GuestMem) (frames : Array CallFrame) (r10 : UInt64) (s : ArmState) : Prop where
   ctx   : CtxMetadataLoaded arena s
   gmem  : GuestMemMapped arena mem s
   depth : calls = true → r (.GPR xCallDepth) s = BitVec.ofNat 64 frames.size
   top   : r (.GPR xFrameTop) s = hostFrameTop arena fixed r10
   fp    : r (.GPR 29#5) s = fb
-  sp    : r (.GPR 31#5) s = fb - BitVec.ofNat 64 (64 * frames.size)
-  saved : ∀ (j : Nat) (hj : j < frames.size), FrameSaved arena fixed (frameAt fb j) frames[j] s
-  link  : ∀ (j : Nat) (hj : j < frames.size),
-            (if j + 1 = frames.size then r (.GPR 30#5) s
-             else read_mem_bytes 8 (frameAt fb (j + 1) + 48#64) s) = ret frames[j].returnPc
+  sp    : r (.GPR 31#5) s = fb - BitVec.ofNat 64 (ret.off frames.size)
+  chain : Chain arena fixed fb ret frames s
+
+/-- What the call chain holds is a matter of the link register and the bytes of its frames. -/
+theorem Chain.congr {arena arena' : NativeArena} {fixed : Bool} {fb : BitVec 64} {ret : Stk} {frames : Array CallFrame} {s t : ArmState}
+    (h : Chain arena fixed fb ret frames s)
+    (rd : ∀ j, j < frames.size → ∀ d, d + 8 ≤ ret.span j → read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) t = read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) s)
+    (lk : 0 < frames.size → r (.GPR 30#5) t = r (.GPR 30#5) s)
+    (top : ∀ x, hostFrameTop arena' fixed x = hostFrameTop arena fixed x) : Chain arena' fixed fb ret frames t := by
+  refine ⟨fun j hj => ?_, fun j hj => ?_, fun j hj ho => ?_⟩
+  · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := h.saved j hj
+    have sp := (ret.span_ge j).1
+    have s0 := rd j hj 0 (by omega)
+    simp only [BitVec.add_zero] at s0
+    exact ⟨s0.trans a6, (rd j hj 8 (by omega)).trans a7, (rd j hj 16 (by omega)).trans a8, (rd j hj 24 (by omega)).trans a9,
+      (rd j hj 32 (by omega)).trans a10, ((rd j hj 40 (by omega)).trans atop).trans (top _).symm⟩
+  · have hl := h.link j hj
+    by_cases hlast : j + 1 = frames.size
+    · rw [ite_eq_left hlast] at hl ⊢
+      exact (lk (by omega)).trans hl
+    · rw [ite_eq_right hlast] at hl ⊢
+      exact (rd (j + 1) (by omega) _ (ret.linkAt_le _)).trans hl
+  · exact (rd j hj 72 (by unfold Stk.span; rw [ho]; decide)).trans (h.slot j hj ho)
+
+/-- The kind of a frame to come does not matter. -/
+theorem Chain.mark {arena : NativeArena} {fixed : Bool} {fb : BitVec 64} {ret : Stk} {frames : Array CallFrame} {s : ArmState}
+    (h : Chain arena fixed fb ret frames s) (b : Bool) : Chain arena fixed fb (ret.mark frames.size b) frames s := by
+  have ef : ∀ j, j < frames.size → frameAt (ret.mark frames.size b) fb j = frameAt ret fb j := fun j hj => by
+    unfold frameAt; rw [ret.off_mark _ _ _ hj]
+  refine ⟨fun j hj => by rw [ef j hj]; exact h.saved j hj, fun j hj => ?_, fun j hj ho => ?_⟩
+  · have hl := h.link j hj
+    rw [show (ret.mark frames.size b).addr j = ret.addr j from by unfold Stk.addr; rw [ret.mark_old b hj]; rfl]
+    by_cases hlast : j + 1 = frames.size
+    · rw [ite_eq_left hlast] at hl ⊢; exact hl
+    · rw [ite_eq_right hlast] at hl ⊢
+      rw [ef _ (by omega), show (ret.mark frames.size b).linkAt (j + 1) = ret.linkAt (j + 1) from by unfold Stk.linkAt; rw [ret.mark_old b (by omega)]]
+      exact hl
+  · rw [ret.mark_old b hj] at ho
+    rw [ef j hj]; exact h.slot j hj ho
 
 /-- The host half of `Quiet` preserves the invariant: it reads only registers outside the
     scratch footprint and memory. -/
 theorem HostInv.of_frame {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64}
-    {ret : Nat → BitVec 64} {mem : GuestMem} {frames : Array CallFrame} {r10 : UInt64}
+    {ret : Stk} {mem : GuestMem} {frames : Array CallFrame} {r10 : UInt64}
     {s t : ArmState} (hf : Arm64Frame defaultZoneMap scratchMask 0 s t)
     (h : HostInv arena fixed calls fb ret mem frames r10 s) :
     HostInv arena fixed calls fb ret mem frames r10 t := by
@@ -101,28 +214,23 @@ theorem HostInv.of_frame {arena : NativeArena} {fixed calls : Bool} {fb : BitVec
       RegionBytesSynced p reg t :=
     fun p reg hb i hi => (congrFun hmem _).trans (hb i hi)
   obtain ⟨⟨c0, c1, c2, c3, c4, c5, c6, c7, c8⟩,
-    ⟨g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12⟩, hdepth, htop, hfp, hsp, hsaved, hlink⟩ := h
+    ⟨g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12⟩, hdepth, htop, hfp, hsp, hchain⟩ := h
   refine ⟨⟨(hf.gpr 0#5 (by decide)).trans c0, (rd _ _).trans c1, (rd _ _).trans c2,
       (rd _ _).trans c3, (rd _ _).trans c4, (rd _ _).trans c5, (rd _ _).trans c6,
       (rd _ _).trans c7, (rd _ _).trans c8⟩,
     ⟨g1, g2, sync _ _ g3, g4, g5, sync _ _ g6, g7, g8, sync _ _ g9, g10, g11, sync _ _ g12⟩,
     fun hc => (hf.gpr xCallDepth (by decide)).trans (hdepth hc),
     (hf.gpr xFrameTop (by decide)).trans htop,
-    (hf.gpr 29#5 (by decide)).trans hfp, hf.sp.trans hsp, fun j hj => ?_, fun j hj => ?_⟩
-  · obtain ⟨a6, a7, a8, a9, a10, atop⟩ := hsaved j hj
-    exact ⟨(rd _ _).trans a6, (rd _ _).trans a7, (rd _ _).trans a8, (rd _ _).trans a9,
-      (rd _ _).trans a10, (rd _ _).trans atop⟩
-  · have hl := hlink j hj
-    rw [rd, hf.gpr 30#5 (by decide)]
-    exact hl
+    (hf.gpr 29#5 (by decide)).trans hfp, hf.sp.trans hsp,
+    hchain.congr (fun _ _ _ _ => rd _ _) (fun _ => hf.gpr 30#5 (by decide)) fun _ => rfl⟩
 
 /-- The invariant as a predicate on a guest and a host state. -/
-def Inv (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Nat → BitVec 64) :
+def Inv (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Stk) :
     PackedIrState → ArmState → Prop :=
   fun st s => HostInv arena fixed calls fb ret st.vm.mem st.vm.frames (st.vm.getReg 10) s
 
 /-- **The lift.** A `Quiet` slot preserves the invariant. -/
-theorem inv_quiet (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Nat → BitVec 64)
+theorem inv_quiet (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Stk)
     (st : PackedIrState) (s : ArmState) (st' : PackedIrState) (t : ArmState)
     (hq : Quiet st s st' t) (h : Inv arena fixed calls fb ret st s) : Inv arena fixed calls fb ret st' t := by
   obtain ⟨hf, hm, hfr, h10⟩ := hq
@@ -130,21 +238,21 @@ theorem inv_quiet (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (r
   rw [hm, hfr, h10]
   exact h.of_frame hf
 
-theorem inv_frame (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Nat → BitVec 64)
+theorem inv_frame (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Stk)
     (st : PackedIrState) (s t : ArmState)
     (hf : Arm64Frame defaultZoneMap scratchMask 0 s t) (h : Inv arena fixed calls fb ret st s) :
     Inv arena fixed calls fb ret st t :=
   HostInv.of_frame hf h
 
 /-- The full block-boundary relation with `n` units of the block debit still to consume. -/
-def Arm64Rel (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Nat → BitVec 64)
+def Arm64Rel (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : Stk)
     (s : ArmState) (st : PackedIrState) (n : Nat) : Prop :=
   Boundary s st n ∧ Inv arena fixed calls fb ret st s
 
 /-! ## Slices and blocks at `Arm64Rel` level -/
 
 /-- **Slice induction at `Arm64Rel` level**, for any fragment simulated relative to `Inv`. -/
-theorem rel_run {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret : Nat → BitVec 64}
+theorem rel_run {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret : Stk}
     {base : BitVec 64} {frag : Frag} (hsim : InvSim (Inv arena fixed calls fb ret) base frag)
     {ir : PackedIrProg} {env : EmitEnv} {cb : CodeBuf} (offs : Array UInt32)
     (sys : SyscallHandler) {pc i pcEnd iEnd len : Nat}
@@ -167,7 +275,7 @@ theorem rel_run {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret
 
 /-- **A funded block prefix at `Arm64Rel` level**, debit below 4096. -/
 theorem rel_block_small {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64}
-    {ret : Nat → BitVec 64} {base : BitVec 64} {frag : Frag}
+    {ret : Stk} {base : BitVec 64} {frag : Frag}
     (hsim : InvSim (Inv arena fixed calls fb ret) base frag) {ir : PackedIrProg} {env : EmitEnv} {b cb : CodeBuf}
     {offs : Array UInt32} (sys : SyscallHandler) {i j pcEnd iEnd len n : Nat} {tgt : UInt32}
     {st : PackedIrState} {s : ArmState}
@@ -285,7 +393,7 @@ theorem trace_block_small {I : PackedIrState → ArmState → Prop}
 
 /-- The ALU slots relative to the boundary invariant. -/
 theorem invSim_alu (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
-    (ret : Nat → BitVec 64) (base : BitVec 64) :
+    (ret : Stk) (base : BitVec 64) :
     InvSim (Inv arena fixed calls fb ret) base aluFrag :=
   (slotSim_alu base).toInv (inv_quiet arena fixed calls fb ret)
 
@@ -310,10 +418,10 @@ def witnessVm (fixed : Bool) : VmState :=
 def witnessHost (fixed : Bool) : ArmState :=
   w (.GPR (sbpfGpr 10)) (witnessR10 fixed).toBitVec ArmState.default
 
-theorem arm64Rel_inhabited (fixed calls : Bool) (ret : Nat → BitVec 64) :
+theorem arm64Rel_inhabited (fixed calls : Bool) (ret : Stk) :
     (witnessVm fixed).regs.size = 11 ∧
     Arm64Rel zeroArena fixed calls 0#64 ret (witnessHost fixed) { vm := witnessVm fixed } 0 := by
-  refine ⟨by cases fixed <;> decide +kernel, ⟨?_, ?_, ?_⟩, ⟨?_, ?_, fun _ => ?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+  refine ⟨by cases fixed <;> decide +kernel, ⟨?_, ?_, ?_⟩, ⟨?_, ?_, fun _ => ?_, ?_, ?_, ?_, ?_⟩⟩
   · cases fixed <;> decide +kernel
   · cases fixed <;> decide +kernel
   · cases fixed <;> decide +kernel
@@ -324,11 +432,13 @@ theorem arm64Rel_inhabited (fixed calls : Bool) (ret : Nat → BitVec 64) :
   · cases fixed <;> decide +kernel
   · cases fixed <;> decide +kernel
   · cases fixed <;> decide +kernel
-  · cases fixed <;> decide +kernel
-  · exact fun j hj => absurd hj (Nat.not_lt_zero j)
-  · exact fun j hj => absurd hj (Nat.not_lt_zero j)
+  · show _ = 0#64 - BitVec.ofNat 64 0
+    cases fixed <;> decide +kernel
+  · exact ⟨fun j hj => absurd hj (Nat.not_lt_zero j), fun j hj => absurd hj (Nat.not_lt_zero j), fun j hj => absurd hj (Nat.not_lt_zero j)⟩
 
 #trjitt_verify_axioms read_mem_bytes_of_mem_eq
+#trjitt_verify_axioms Chain.congr
+#trjitt_verify_axioms Chain.mark
 #trjitt_verify_axioms HostInv.of_frame
 #trjitt_verify_axioms inv_quiet
 #trjitt_verify_axioms inv_frame

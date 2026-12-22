@@ -59,12 +59,12 @@ set_option maxRecDepth 65536 in
     compiled stack-loop program, `FrameInv` holds with the production frame size, and `r10` is
     exactly one frame above the base of the 4 KiB guest stack. -/
 theorem loop_entry_frameInv (ret : Nat → BitVec 64) :
-    FrameInv loopArena true false 0x3ff40#64 ret 4096 { vm := loopVm0 } loopEntryHost := by
+    FrameInv loopArena true false 0x3ff40#64 { site := ret } 4096 { vm := loopVm0 } loopEntryHost := by
   obtain ⟨_, _, _, _, _, _, h⟩ := loop_entry_rel ret
   have hf : loopVm0.frames.size = 0 := by decide +kernel
   refine ⟨⟨h.ctx, h.gmem, h.depth, h.top, h.fp, h.sp,
-      fun j hj => absurd hj (by change ¬ j < loopVm0.frames.size; omega), h.link⟩,
-    loopArena_disjoint, ⟨4096, by decide, by change 64 * loopVm0.frames.size ≤ 4096; omega, by decide⟩,
+      ⟨fun j hj => absurd hj (by change ¬ j < loopVm0.frames.size; omega), h.chain.link, h.chain.slot⟩⟩,
+    loopArena_disjoint, ⟨4096, by decide, by change Stk.off _ loopVm0.frames.size ≤ 4096; rw [hf]; exact Nat.zero_le _, by decide⟩,
     by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
 
 set_option maxRecDepth 65536 in

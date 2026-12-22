@@ -25,7 +25,7 @@ open Trjitt.Backend.X64HostOracle (HostLayout)
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xCu xCallDepth xFrameTop sbpfGpr)
 
 variable {ver : Version} {arena : NativeArena} {env : HostEnv} {fixed calls : Bool}
-  {fb : BitVec 64} {ret : Nat → BitVec 64} {st st' : PackedIrState} {s t : ArmState}
+  {fb : BitVec 64} {ret : Stk} {st st' : PackedIrState} {s t : ArmState}
 
 /-- What the push leaves: the frame's 64 bytes hold the caller's `r6..r10`, frame pointer and link,
     and nothing else in memory changed. -/
@@ -75,45 +75,70 @@ theorem kept_reads (h : MemInv ver arena env fixed calls fb ret st s) {lo : Nat}
   · exact htab.congr (fun x h1 _ => hmem x (by omega))
   · exact htr.congr h.site.wf (fun x hx => hmem x (by have := h.site.wf.ready_apart hx; omega))
 
-theorem frameAt_nat {j : Nat} (hj : 64 * (j + 1) ≤ fb.toNat) :
-    (frameAt fb j).toNat = fb.toNat - 64 * (j + 1) := by
-  have hf := fb.isLt
-  have hmod : 64 * (j + 1) % 2 ^ 64 = 64 * (j + 1) := Nat.mod_eq_of_lt (by omega)
-  unfold frameAt
-  rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hmod]
-  omega
-
 theorem sp_frame (h : MemInv ver arena env fixed calls fb ret st s) :
-    r (.GPR 31#5) s - 64#64 = frameAt fb st.vm.frames.size := by
+    r (.GPR 31#5) s - BitVec.ofNat 64 (ret.span st.vm.frames.size) = frameAt ret fb st.vm.frames.size := by
   rw [h.inv.sp]
   unfold frameAt
-  rw [BitVec.sub_sub, show (64#64 : BitVec 64) = BitVec.ofNat 64 64 from rfl, ← BitVec.ofNat_add]; rfl
+  rw [BitVec.sub_sub, ← BitVec.ofNat_add]; rfl
+
+/-- The kind of the next frame is free. -/
+theorem MemInv.mark (h : MemInv ver arena env fixed calls fb ret st s) (b : Bool) : MemInv ver arena env fixed calls fb (ret.mark st.vm.frames.size b) st s :=
+  ⟨{ h.inv with sp := by rw [ret.off_mark _ _ _ (Nat.le_refl _)]; exact h.inv.sp, chain := h.inv.chain.mark b }, h.site,
+    by rw [ret.off_mark _ _ _ (Nat.le_refl _)]; exact h.room, h.mapped⟩
+
+/-- A frame of `span` bytes at `p` holds the caller's `r6..r10`, frame pointer and, at `lk`, its link. Nothing else in memory changed. -/
+structure Framed (p : BitVec 64) (span lk : Nat) (s t : ArmState) : Prop where
+  mem  : ∀ a : BitVec 64, a.toNat < p.toNat ∨ p.toNat + span ≤ a.toNat → t.mem a = s.mem a
+  r6   : read_mem_bytes 8 p t = r (.GPR (sbpfGpr 6)) s
+  r7   : read_mem_bytes 8 (p + 8#64) t = r (.GPR (sbpfGpr 7)) s
+  r8   : read_mem_bytes 8 (p + 16#64) t = r (.GPR (sbpfGpr 8)) s
+  r9   : read_mem_bytes 8 (p + 24#64) t = r (.GPR (sbpfGpr 9)) s
+  r10  : read_mem_bytes 8 (p + 32#64) t = r (.GPR (sbpfGpr 10)) s
+  top  : read_mem_bytes 8 (p + 40#64) t = r (.GPR xFrameTop) s
+  link : read_mem_bytes 8 (p + BitVec.ofNat 64 lk) t = r (.GPR 30#5) s
+
+/-- The frame compiled code pushes. -/
+theorem Pushed.framed {n : Nat} (h : Pushed s t) (ho : ret.out n = false) (hsp : 64 ≤ (r (.GPR 31#5) s).toNat) :
+    Framed (r (.GPR 31#5) s - BitVec.ofNat 64 (ret.span n)) (ret.span n) (ret.linkAt n) s t := by
+  have e1 : ret.span n = 64 := by unfold Stk.span; rw [ho]; rfl
+  have e2 : ret.linkAt n = 48 := by unfold Stk.linkAt; rw [ho]; rfl
+  have ep : (r (.GPR 31#5) s - 64#64).toNat = (r (.GPR 31#5) s).toNat - 64 := by
+    have := (r (.GPR 31#5) s).isLt
+    rw [BitVec.toNat_sub, show (64#64 : BitVec 64).toNat = 64 from rfl]; omega
+  rw [e1, e2]
+  exact ⟨fun a ha => h.mem a (by rw [show BitVec.ofNat 64 64 = 64#64 from rfl, ep] at ha; omega), h.r6, h.r7, h.r8, h.r9, h.r10, h.top, h.link⟩
 
 /-- **Pushing a frame keeps the invariant**, at every call depth. -/
-theorem memInv_push (h : MemInv ver arena env fixed calls fb ret st s) {cf : CallFrame} (hP : Pushed s t)
+theorem memInv_push (h : MemInv ver arena env fixed calls fb ret st s) {cf : CallFrame}
+    (hP : Framed (r (.GPR 31#5) s - BitVec.ofNat 64 (ret.span st.vm.frames.size)) (ret.span st.vm.frames.size) (ret.linkAt st.vm.frames.size) s t)
+    (hslot : ret.out st.vm.frames.size = true → read_mem_bytes 8 (r (.GPR 31#5) s - BitVec.ofNat 64 (ret.span st.vm.frames.size) + 72#64) t = BitVec.ofNat 64 cf.returnPc)
     (hb : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (st.vm.getReg k.val.toUInt8).toBitVec)
     (hF : FrameOf st cf) (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames.push cf)
-    (room : env.stack.base.toNat + 176 + 64 * (st.vm.frames.size + 1) ≤ fb.toNat)
+    (room : env.stack.base.toNat + 176 + ret.off (st.vm.frames.size + 1) ≤ fb.toNat)
     (hctx : r (.GPR 0#5) t = r (.GPR 0#5) s) (hfp : r (.GPR 29#5) t = r (.GPR 29#5) s)
-    (hsp : r (.GPR 31#5) t = r (.GPR 31#5) s - 64#64)
+    (hsp : r (.GPR 31#5) t = r (.GPR 31#5) s - BitVec.ofNat 64 (ret.span st.vm.frames.size))
     (hdep : r (.GPR xCallDepth) t = r (.GPR xCallDepth) s + 1#64)
     (htop : r (.GPR xFrameTop) t = hostFrameTop arena fixed (st'.vm.getReg 10))
-    (hlink : r (.GPR 30#5) t = ret cf.returnPc) :
+    (hlink : r (.GPR 30#5) t = ret.addr st.vm.frames.size cf.returnPc) :
     MemInv ver arena env fixed calls fb ret st' t := by
   have hsn := h.sp_toNat
   have hf := fb.isLt
   have key := sp_frame h
-  have at_n := frameAt_nat (fb := fb) (j := st.vm.frames.size) (by omega)
-  obtain ⟨hcr, hmap⟩ := kept_reads h (lo := (r (.GPR 31#5) s).toNat - 64) (hi := (r (.GPR 31#5) s).toNat)
-    (by omega) (by omega) hP.mem
-  have old : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ 64 →
-      read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) t = read_mem_bytes 8 (frameAt fb j + BitVec.ofNat 64 d) s := by
+  have hon : ret.off (st.vm.frames.size + 1) = ret.off st.vm.frames.size + ret.span st.vm.frames.size := rfl
+  have at_n := frameAt_nat (k := ret) (fb := fb) (j := st.vm.frames.size) (by omega)
+  rw [key] at hP hslot
+  obtain ⟨hcr, hmap⟩ := kept_reads h (lo := (frameAt ret fb st.vm.frames.size).toNat) (hi := (r (.GPR 31#5) s).toNat)
+    (by omega) (by omega) (fun a ha => hP.mem a (by omega))
+  have old : ∀ j, j < st.vm.frames.size → ∀ d, d + 8 ≤ ret.span j →
+      read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) t = read_mem_bytes 8 (frameAt ret fb j + BitVec.ofNat 64 d) s := by
     intro j hj d hd
-    have ha := frameAt_nat (fb := fb) (j := j) (by omega)
+    have ho := ret.off_lt hj
+    have hs : ret.off (j + 1) = ret.off j + ret.span j := rfl
+    have ha := frameAt_nat (k := ret) (fb := fb) (j := j) (by omega)
     refine read_congr (by decide) (fun k hk => hP.mem _ (.inr ?_))
     rw [BitVec.add_assoc, ← BitVec.ofNat_add, add_nat (by omega)]
     omega
-  obtain ⟨hc, hgm, hdepth, _, hfp0, hsp0, hsaved, hl⟩ := h.inv
+  obtain ⟨hc, hgm, hdepth, _, hfp0, hsp0, hsaved, hl, hsl⟩ := h.inv
   obtain ⟨c0, c1, c2, c3, c4, c5, c6, c7, c8⟩ := hc
   obtain ⟨g1, g2, _, g4, g5, _, g7, g8, _, g10, g11, _⟩ := hgm
   obtain ⟨L, hp, hM⟩ := hmap
@@ -129,13 +154,13 @@ theorem memInv_push (h : MemInv ver arena env fixed calls fb ret st s) {cf : Cal
       (hcr 120 (by omega)).trans c3, (hcr 128 (by omega)).trans c4, (hcr 136 (by omega)).trans c5,
       (hcr 144 (by omega)).trans c6, (hcr 152 (by omega)).trans c7, (hcr 160 (by omega)).trans c8⟩,
     ⟨g1, g2, hsync .rodata, g4, g5, hsync .stack, g7, g8, hsync .heap, g10, g11, hsync .input⟩,
-    fun hcl => ?_, htop, hfp.trans hfp0, ?_, fun j hj => ?_, fun j hj => ?_⟩
+    fun hcl => ?_, htop, hfp.trans hfp0, ?_, fun j hj => ?_, fun j hj => ?_, fun j hj ho => ?_⟩
   · rw [hdep, hdepth hcl, Array.size_push, BitVec.ofNat_add]
   · rw [hsp, key, Array.size_push]; rfl
   · rw [Array.size_push] at hj
     by_cases hlast : j = st.vm.frames.size
     · subst hlast
-      rw [Array.getElem_push_eq, ← key]
+      rw [Array.getElem_push_eq]
       refine ⟨hP.r6.trans ((b 6).trans (congrArg _ hF.r6.symm)), hP.r7.trans ((b 7).trans (congrArg _ hF.r7.symm)),
         hP.r8.trans ((b 8).trans (congrArg _ hF.r8.symm)), hP.r9.trans ((b 9).trans (congrArg _ hF.r9.symm)),
         hP.r10.trans ((b 10).trans (congrArg _ hF.r10.symm)), hP.top.trans (h.inv.top.trans ?_)⟩
@@ -143,6 +168,7 @@ theorem memInv_push (h : MemInv ver arena env fixed calls fb ret st s) {cf : Cal
     · have hj' : j < st.vm.frames.size := by omega
       rw [Array.getElem_push_lt hj']
       obtain ⟨a6, a7, a8, a9, a10, atop⟩ := hsaved j hj'
+      have sp := (ret.span_ge j).1
       have s0 := old j hj' 0 (by omega)
       simp only [BitVec.add_zero] at s0
       exact ⟨s0.trans a6, (old j hj' 8 (by omega)).trans a7, (old j hj' 16 (by omega)).trans a8,
@@ -156,9 +182,16 @@ theorem memInv_push (h : MemInv ver arena env fixed calls fb ret st s) {cf : Cal
       have h0 := hl j hj'
       by_cases hin : j + 1 = st.vm.frames.size
       · rw [ite_eq_left hin] at h0
-        rw [hin, ← key]; exact hP.link.trans h0
+        rw [hin]; exact hP.link.trans h0
       · rw [ite_eq_right hin] at h0
-        exact (old (j + 1) (by omega) 48 (by omega)).trans h0
+        exact (old (j + 1) (by omega) _ (ret.linkAt_le _)).trans h0
+  · rw [Array.size_push] at hj
+    by_cases hlast : j = st.vm.frames.size
+    · subst hlast
+      rw [Array.getElem_push_eq]; exact hslot ho
+    · have hj' : j < st.vm.frames.size := by omega
+      rw [Array.getElem_push_lt hj']
+      exact (old j hj' 72 (by unfold Stk.span; rw [ho]; decide)).trans (hsl j hj' ho)
 
 /-- **Popping a frame keeps the invariant.** The callee's return reloads the frame's registers and the
     call site the caller's link. -/
@@ -166,12 +199,12 @@ theorem memInv_pop (h : MemInv ver arena env fixed calls fb ret st s) {n : Nat}
     (hn : st.vm.frames.size = n + 1) (hmem : t.mem = s.mem) (hm : st'.vm.mem = st.vm.mem)
     (hfr : st'.vm.frames = st.vm.frames.pop)
     (hctx : r (.GPR 0#5) t = r (.GPR 0#5) s) (hfp : r (.GPR 29#5) t = r (.GPR 29#5) s)
-    (hsp : r (.GPR 31#5) t = r (.GPR 31#5) s + 64#64)
+    (hsp : r (.GPR 31#5) t = r (.GPR 31#5) s + BitVec.ofNat 64 (ret.span n))
     (hdep : r (.GPR xCallDepth) t = r (.GPR xCallDepth) s - 1#64)
     (htop : r (.GPR xFrameTop) t = hostFrameTop arena fixed (st'.vm.getReg 10))
-    (hlink : r (.GPR 30#5) t = read_mem_bytes 8 (frameAt fb n + 48#64) s) :
+    (hlink : r (.GPR 30#5) t = read_mem_bytes 8 (frameAt ret fb n + BitVec.ofNat 64 (ret.linkAt n)) s) :
     MemInv ver arena env fixed calls fb ret st' t := by
-  obtain ⟨hc, hgm, hdepth, _, hfp0, hsp0, hsaved, hl⟩ := h.inv
+  obtain ⟨hc, hgm, hdepth, _, hfp0, hsp0, hsaved, hl, hsl⟩ := h.inv
   have hroom := h.room
   have rd : ∀ (n : Nat) (a : BitVec 64), read_mem_bytes n a t = read_mem_bytes n a s := read_mem_bytes_of_mem_eq hmem
   obtain ⟨L, hp, hM⟩ := h.mapped
@@ -182,15 +215,18 @@ theorem memInv_pop (h : MemInv ver arena env fixed calls fb ret st s) {n : Nat}
     fun p reg hb i hi => (congrFun hmem _).trans (hb i hi)
   have get : ∀ (j : Nat) (hj : j < st'.vm.frames.size), st'.vm.frames[j] = st.vm.frames[j]'(by omega) := by
     intro j hj; simp only [hfr, Array.getElem_pop]
-  refine ⟨?_, h.site, by rw [hsz]; omega, L, hp, by rw [hm]; exact hM.congr h.site.wf hmem⟩
+  refine ⟨?_, h.site, by
+      have := ret.off_lt (show n < st.vm.frames.size by omega)
+      have hs : ret.off (n + 1) = ret.off n + ret.span n := rfl
+      rw [hsz]; omega, L, hp, by rw [hm]; exact hM.congr h.site.wf hmem⟩
   unfold Arm64Rel.Inv
   rw [hm]
   refine ⟨⟨hctx.trans c0, (rd _ _).trans c1, (rd _ _).trans c2, (rd _ _).trans c3, (rd _ _).trans c4,
       (rd _ _).trans c5, (rd _ _).trans c6, (rd _ _).trans c7, (rd _ _).trans c8⟩,
     ⟨g1, g2, sync _ _ g3, g4, g5, sync _ _ g6, g7, g8, sync _ _ g9, g10, g11, sync _ _ g12⟩,
-    fun hcl => ?_, htop, hfp.trans hfp0, ?_, fun j hj => ?_, fun j hj => ?_⟩
+    fun hcl => ?_, htop, hfp.trans hfp0, ?_, fun j hj => ?_, fun j hj => ?_, fun j hj ho => ?_⟩
   · rw [hdep, hdepth hcl, hsz, hn, BitVec.ofNat_add, BitVec.add_sub_cancel]
-  · rw [hsp, hsp0, hsz, hn, show 64 * (n + 1) = 64 * n + 64 by omega, BitVec.ofNat_add, ← BitVec.sub_sub]
+  · rw [hsp, hsp0, hsz, hn, show ret.off (n + 1) = ret.off n + ret.span n from rfl, BitVec.ofNat_add, ← BitVec.sub_sub]
     exact BitVec.sub_add_cancel _ _
   · rw [get j hj]
     obtain ⟨a6, a7, a8, a9, a10, atop⟩ := hsaved j (by omega)
@@ -203,6 +239,7 @@ theorem memInv_pop (h : MemInv ver arena env fixed calls fb ret st s) {n : Nat}
     · rw [ite_eq_left hin, hlink]
       rwa [show j + 1 = n by omega] at h0
     · rw [ite_eq_right hin, rd]; exact h0
+  · rw [get j hj, rd]; exact hsl j (by omega) ho
 
 /-! ## The machine half -/
 
@@ -343,6 +380,8 @@ theorem frame_host (h : Here base img b i s) (ext : CodeBufExtends (frameWords b
 
 end
 
+#trjitt_verify_axioms MemInv.mark
+#trjitt_verify_axioms Pushed.framed
 #trjitt_verify_axioms memInv_push
 #trjitt_verify_axioms memInv_pop
 #trjitt_verify_axioms frame_host

@@ -308,7 +308,7 @@ theorem failed_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
     (fun s => by unfold oocNext; dsimp only; rw [d3, ite_eq_left (by omega)])
     (fun s => by unfold oocNext; dsimp only; rw [d1, d3, h1, ite_eq_left (by omega)]; rfl) (by decide)
   obtain ⟨bC, E⟩ := X.epilogue
-  obtain ⟨_, I⟩ := L.inv
+  obtain ⟨_, _, I, _⟩ := L.inv
   have St : Stopped ir plan env base sp ra fb st.vm 1 (oocWord ir plan t) s' := ⟨h1 ▸ L.rel, L.at', L.ctx, L.fp, L.ready, L.caller⟩
   rw [← hpc] at S
   obtain ⟨k2, u, r2, hh⟩ := St.halts X.wf (by decide) (by decide) (by omega) E S

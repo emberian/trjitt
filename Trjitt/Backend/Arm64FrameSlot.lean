@@ -23,7 +23,7 @@ open Trjitt.Backend.X64OpSimMem (FramePos)
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xFrameTop sbpfGpr_ne_31)
 
 variable {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {arena : NativeArena} {env : HostEnv} {fixed calls : Bool} {fb base : BitVec 64}
-  {ret : Nat → BitVec 64} {F n i : Nat} {s : ArmState} {b cb : CodeBuf} {offs : Array UInt32} {emv : EmitEnv}
+  {ret : Arm64Rel.Stk} {F n i : Nat} {s : ArmState} {b cb : CodeBuf} {offs : Array UInt32} {emv : EmitEnv}
 
 /-- A run within the scratch footprint that spares the guest registers and the meter writes only temporaries. -/
 theorem keeps_regs {m : UInt32} {s t : ArmState} (hf : Arm64Frame defaultZoneMap m 0 s t) (hk : Keeps m (fun _ => True)) {rn : BitVec 5} (h1 : rn ≠ xTmp1)

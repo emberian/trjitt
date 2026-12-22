@@ -302,7 +302,7 @@ theorem maxDepth_le {cfg : AgaveConfig} {d : Nat} : maxDepth cfg ≤ d ↔ d + 1
 section Slot
 variable {base : BitVec 64} {b cb : CodeBuf} {offs : Array UInt32} {i n : Nat} {s : ArmState}
   {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {emv : EmitEnv}
-  {arena : NativeArena} {env : HostEnv} {fixed : Bool} {fb : BitVec 64} {ret : Nat → BitVec 64}
+  {arena : NativeArena} {env : HostEnv} {fixed : Bool} {fb : BitVec 64} {ret : Stk}
 
 local notation "img" => applyArm64Fixups cb offs
 
@@ -310,9 +310,9 @@ local notation "img" => applyArm64Fixups cb offs
     return address in `x30`. -/
 theorem called_inv {u t : ArmState} {tgt : Nat} {cold : Bool} (I : MemInv ver arena env fixed true fb ret st s)
     (hver : ver = ir.version) (hrel : Boundary s st (n + 1)) (hsize : st.vm.regs.size = 11)
-    (room : env.stack.base.toNat + 176 + 64 * (st.vm.frames.size + 1) ≤ fb.toNat)
+    (ho : ret.out st.vm.frames.size = false) (room : env.stack.base.toNat + 176 + ret.off (st.vm.frames.size + 1) ≤ fb.toNat)
     (E : Entered (callStackBumpBytes ir.version ir.cfg) s u) (herr : r .ERR t = .None) (hmem : t.mem = u.mem)
-    (hreg : ∀ rn, rn ≠ 30#5 → r (.GPR rn) t = r (.GPR rn) u) (hlink : r (.GPR 30#5) t = ret (st.vm.pc + 1)) :
+    (hreg : ∀ rn, rn ≠ 30#5 → r (.GPR rn) t = r (.GPR rn) u) (hlink : r (.GPR 30#5) t = ret.site (st.vm.pc + 1)) :
     Boundary t (called ir st tgt cold) n ∧ MemInv ver arena env fixed true fb ret (called ir st tgt cold) t := by
   subst hver
   have r10' : r (.GPR (sbpfGpr 10)) t = (st.vm.getReg 10 + callFrameBump ir.version ir.cfg).toBitVec := by
@@ -331,11 +331,14 @@ theorem called_inv {u t : ArmState} {tgt : Nat} {cold : Bool} (I : MemInv ver ar
       obtain ⟨a1, a2, a3, a4, a5, a6, a7⟩ := ne j h10
       rw [hreg _ a1, E.other _ a5 a6 a2 a3 a4, hrel.2.2 j]
       exact congrArg _ (vmState_getReg_setReg_ne _ 10 _ _ (Ne.symm a7)).symm
-  · refine memInv_push I (cf := callerFrame st (st.vm.pc + 1)) (E.pushed.congr rfl hmem (fun _ _ => rfl)) hrel.2.2
-      ⟨rfl, rfl, rfl, rfl, rfl⟩ rfl rfl room ?_ ?_ ?_ ?_ ?_ hlink
+  · have hsp := I.stackRoom
+    have e1 : ret.span st.vm.frames.size = 64 := by unfold Stk.span; rw [ho]; rfl
+    refine memInv_push I (cf := callerFrame st (st.vm.pc + 1)) ((E.pushed.congr rfl hmem (fun _ _ => rfl)).framed ho (by omega))
+      (fun h => by rw [ho] at h; cases h) hrel.2.2 ⟨rfl, rfl, rfl, rfl, rfl⟩ rfl rfl room ?_ ?_ ?_ ?_ ?_
+      (hlink.trans (by unfold Stk.addr; rw [ho]; rfl))
     · exact (hreg _ (by decide)).trans (E.other _ (by decide) (by decide) (by decide) (by decide) (by decide))
     · exact (hreg _ (by decide)).trans (E.other _ (by decide) (by decide) (by decide) (by decide) (by decide))
-    · exact (hreg _ (by decide)).trans E.sp
+    · rw [e1]; exact (hreg _ (by decide)).trans E.sp
     · exact (hreg _ (by decide)).trans E.depth
     · rw [hreg _ (by decide), E.top, I.inv.top, get10, hostFrameTop_add, bump_bv]
 
@@ -362,8 +365,8 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (Lt : Link cb offs (emv.pcToBlockId tgt.toNat) (i + measureCallPushWords ir.version ir.cfg) 1 jt 25)
     (I : MemInv ir.version arena env fixed true fb ret st s)
     -- the native stack has room for the deepest call, and `ret` names the word after this `BL`
-    (deep : env.stack.base.toNat + 176 + 64 * ir.cfg.maxCallDepth ≤ fb.toNat)
-    (hret : ret (st.vm.pc + 1) = wordAddr base (i + measureCallPushWords ir.version ir.cfg + 1)) :
+    (ho : ret.out st.vm.frames.size = false) (deep : env.stack.base.toNat + 176 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + measureCallPushWords ir.version ir.cfg + 1)) :
     (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
         Boundary t (called ir st tgt.toNat) n ∧ AtWord base img jt t ∧
         MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t ∧ ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
@@ -373,6 +376,8 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
   have hroom := I.room
   have hf := fb.isLt
   have hdep := I.inv.depth rfl
+  have hoff := (ret.off_bound (st.vm.frames.size + 1)).2
+  have hoffl := (ret.off_bound st.vm.frames.size).1
   simp only [emitOpToBuf, hinv, Bool.false_eq_true, ↓reduceIte, hver, hcfg] at ext
   have e2 := (CodeBufExtends.emitArm64Word _ _).trans ext
   have sz1 : (emitCallPushToBuf b ir.version ir.cfg (emv.callDepthStubOf st.vm.pc)).bytes.size =
@@ -398,7 +403,7 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
     ⟨hu.at'.2, fetch_fixup site e2 hu.at'.1⟩
   have st4 := stepN_arm64HostMachine_of_runSteps 1 u
   generalize runSteps stepi_arm64_ext 1 u = t4 at f4 p4 l4 st4
-  obtain ⟨hb4, I4⟩ := called_inv (tgt := tgt.toNat) (cold := false) I rfl hrel hsize (by omega) E f4.err f4.mem_eq_of_pure
+  obtain ⟨hb4, I4⟩ := called_inv (tgt := tgt.toNat) (cold := false) I rfl hrel hsize ho (by omega) E f4.err f4.mem_eq_of_pure
     (fun rn hn => f4.gpr rn (regBit_disj_of_ne (a := 30#5) (b := rn) (Ne.symm hn))) (l4.trans hret.symm)
   exact ⟨_, t4, r1.trans st4, hb4, ⟨loadedArm64_of_program_eq hu.at'.1 f4.prog, p4⟩, I4,
     fun x hx => (congrFun f4.mem_eq_of_pure x).trans (E.pushed.mem x (.inr hx))⟩
@@ -606,33 +611,18 @@ theorem returned_regs (st : PackedIrState) (cf : CallFrame) (h : st.vm.regs.size
     ∀ k : Fin 11, k.val < 6 → (returned st cf).vm.getReg k.val.toUInt8 = st.vm.getReg k.val.toUInt8 :=
   regs_set (vm := { st.vm with cu := st.vm.cu - 1 }) h cf.savedR6 cf.savedR7 cf.savedR8 cf.savedR9 cf.savedR10
 
-/-- **`exit` inside a call.** The guest resumes after the call it returns to; the host runs the shared
-    return helper and the reload the call site left behind, and stands at the word of that slot. -/
-theorem return_slot {j R : Nat} {bh : CodeBuf} (hop : ir.getSlot st.vm.pc = .exit) (hcalls : emv.hasInternalCalls = true)
-    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
-    (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
+/-- **`exit` inside a call**, up to the return address: the host runs the shared return helper. -/
+theorem exit_unwinds {j : Nat} {bh : CodeBuf} (hcalls : emv.hasInternalCalls = true) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
     (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc .exit) cb)
-    (hat : AtWord base img i s) (I : MemInv ir.version arena env fixed true fb ret st s)
-    (hdeep : 0 < st.vm.frames.size)
+    (hat : AtWord base img i s) (I : MemInv ir.version arena env fixed true fb ret st s) (hdeep : 0 < st.vm.frames.size)
     -- the shared helper is at word `j`
     (Lh : Link cb offs emv.helperCalleeRet (i + 1) 1 j 25) (wh : CodeBufFixupsWf bh) (ph : bh.bytes.size = 4 * j)
-    (xh : CodeBufExtends (emitCalleeRetHelperToBuf bh) cb)
-    -- the reload behind the call returned to is at word `R`
-    (hret : ret st.vm.frames.back!.returnPc = wordAddr base R)
-    (hpop : fetch_inst (wordAddr base R) s = some (encodeLdp64Post 30#5 31#5 31#5 2#7)) :
-    stepPackedIr ir sys st = .cont (returned st st.vm.frames.back!) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
-      Boundary t (returned st st.vm.frames.back!) n ∧ AtWord base img (R + 1) t ∧
-      MemInv ir.version arena env fixed true fb ret (returned st st.vm.frames.back!) t ∧ t.mem = s.mem := by
-  have hg := guest_exit (sys := sys) hop hcu hpc hcold
-  rw [ite_eq_left hdeep] at hg
-  refine ⟨hg, ?_⟩
+    (xh : CodeBufExtends (emitCalleeRetHelperToBuf bh) cb) : ∃ k t, StepN arm64HostMachine k s t ∧ Unwound s t := by
   obtain ⟨n', hn⟩ : ∃ n', st.vm.frames.size = n' + 1 := ⟨st.vm.frames.size - 1, by omega⟩
   have hroom := I.room
   have hf := fb.isLt
+  have hb := (ret.off_bound st.vm.frames.size).1
   have here : Here base img b i s := ⟨hrel.1, hw, hsz, hat⟩
-  have back : st.vm.frames.back! = st.vm.frames[n']'(by omega) := by
-    simp [Array.back!, hn]
-  generalize st.vm.frames.back! = cf at *
   simp only [emitOpToBuf, hcalls, ↓reduceIte] at ext
   have small := Lh.small
   have pre : ∀ (b' : CodeBuf) (t : UInt32), CodeBufExtends (emitBToTarget b' t) cb → CodeBufExtends b' cb := fun b' t e =>
@@ -655,35 +645,51 @@ theorem return_slot {j R : Nat} {bh : CodeBuf} (hop : ir.getSlot st.vm.pc = .exi
   have mem2 : t2.mem = s.mem := f2.mem_eq_of_pure.trans h1.frame.mem_eq_of_pure
   have rd2 : ∀ n a, read_mem_bytes n a t2 = read_mem_bytes n a s := read_mem_bytes_of_mem_eq mem2
   obtain ⟨k3, t3, r3, U⟩ := calleeRet_host h2 xh (CheckSPAlignment_of_r_sp_eq (same _) I.spAligned)
+  obtain ⟨k1, r1⟩ := h1.run
+  have u6 := U.r6; have u7 := U.r7; have u8 := U.r8; have u9 := U.r9; have u10 := U.r10; have utop := U.top
+  rw [same, rd2] at u6 u7 u8 u9 u10 utop
+  exact ⟨_, t3, (r1.trans r2).trans r3, ⟨U.pc.trans (same _), U.err, U.program.trans (f2.prog.trans h1.frame.prog), U.mem.trans mem2,
+    U.sp.trans (by rw [same]), U.dep.trans (by rw [same]), u6, u7, u8, u9, u10, utop, fun rn h => (U.other rn h).trans (same rn)⟩⟩
+
+/-- **Behind the return helper**: the reload the call site left there, and the caller's state. -/
+theorem return_tail {t3 : ArmState} {R : Nat} (hsize : st.vm.regs.size = 11) (hrel : Boundary s st (n + 1)) (code : CodeBuf.LoadedArm64 s base img)
+    (I : MemInv ir.version arena env fixed true fb ret st s) (hdeep : 0 < st.vm.frames.size) (U : Unwound s t3)
+    (ho : ret.out (st.vm.frames.size - 1) = false) (hret : ret.site st.vm.frames.back!.returnPc = wordAddr base R)
+    (hpop : fetch_inst (wordAddr base R) s = some (encodeLdp64Post 30#5 31#5 31#5 2#7)) :
+    ∃ k t, StepN arm64HostMachine k t3 t ∧ Boundary t (returned st st.vm.frames.back!) n ∧ AtWord base img (R + 1) t ∧
+      MemInv ir.version arena env fixed true fb ret (returned st st.vm.frames.back!) t ∧ t.mem = s.mem := by
+  obtain ⟨n', hn⟩ : ∃ n', st.vm.frames.size = n' + 1 := ⟨st.vm.frames.size - 1, by omega⟩
+  have hroom := I.room
+  have hf := fb.isLt
+  have back : st.vm.frames.back! = st.vm.frames[n']'(by omega) := by
+    simp [Array.back!, hn]
+  generalize st.vm.frames.back! = cf at *
   -- the frame at the stack pointer is the innermost one
-  have spF : r (.GPR 31#5) t2 = frameAt fb n' := by
-    rw [same, I.inv.sp, hn]; rfl
-  have atF : (frameAt fb n').toNat = fb.toNat - 64 * (n' + 1) := frameAt_nat (by omega)
-  have Fs := I.inv.saved n' (by omega)
+  rw [hn, Nat.add_sub_cancel] at ho
+  have e1 : ret.span n' = 64 := by unfold Stk.span; rw [ho]; rfl
+  have e2 : ret.linkAt n' = 48 := by unfold Stk.linkAt; rw [ho]; rfl
+  have spF : r (.GPR 31#5) s = frameAt ret fb n' := by rw [I.inv.sp, hn]; rfl
+  have Fs := I.inv.chain.saved n' (by omega)
   rw [← back] at Fs
-  have lk := I.inv.link n' (by omega)
-  rw [ite_eq_left hn.symm, ← back] at lk
-  have pc3 : r .PC t3 = wordAddr base R := by rw [U.pc, same, lk, hret]
-  have pr3 : t3.program = s.program := U.program.trans (f2.prog.trans h1.frame.prog)
-  have sp3 : r (.GPR 31#5) t3 = frameAt fb n' + 48#64 := by rw [U.sp, spF]
+  have lk := I.inv.chain.link n' (by omega)
+  rw [ite_eq_left hn.symm, ← back, show ret.addr n' = ret.site from by unfold Stk.addr; rw [ho]; rfl] at lk
+  have pc3 : r .PC t3 = wordAddr base R := by rw [U.pc, lk, hret]
+  have pr3 : t3.program = s.program := U.program
+  have sp3 : r (.GPR 31#5) t3 = frameAt ret fb n' + 48#64 := by rw [U.sp, spF]
   have al3 : CheckSPAlignment t3 := by
-    have h0 := aligned_sub s I.spAligned t3 3 (by
-      rw [U.sp, same]; rfl)
-    exact h0
+    exact aligned_sub s I.spAligned t3 3 (by rw [U.sp]; rfl)
   obtain ⟨t4, s4, p4, e4, g4, m4, sp4, l4, o4⟩ := popzr (a := 30#5) (by decide) al3 pc3 U.err (by
     unfold fetch_inst at hpop ⊢; rw [pr3]; exact hpop)
-  obtain ⟨k1, r1⟩ := h1.run
   obtain ⟨q6, q7, q8, q9, q10, qlo⟩ := returned_regs st cf hsize
-  have m3 : t3.mem = s.mem := U.mem.trans mem2
+  have m3 : t3.mem = s.mem := U.mem
   have keep : ∀ rn, rn ∉ ([31#5, xCallDepth, sbpfGpr 6, sbpfGpr 7, sbpfGpr 8, sbpfGpr 9, sbpfGpr 10, xFrameTop] : List (BitVec 5)) →
       rn ≠ 30#5 → rn ≠ 31#5 → r (.GPR rn) t4 = r (.GPR rn) s := fun rn h1 h2 h3 =>
-    (o4 rn h3 h2).trans ((U.other rn h1).trans (same rn))
+    (o4 rn h3 h2).trans (U.other rn h1)
   have rest : ∀ rn, rn ≠ 31#5 → rn ≠ 30#5 → r (.GPR rn) t4 = r (.GPR rn) t3 := o4
-  have F0 : r (.GPR 31#5) t2 = frameAt fb n' := spF
   have u6 := U.r6; have u7 := U.r7; have u8 := U.r8; have u9 := U.r9; have u10 := U.r10; have utop := U.top
-  rw [spF, rd2] at u6 u7 u8 u9 u10 utop
-  refine ⟨_, t4, ((r1.trans r2).trans r3).trans (.succ s4 (.zero _)), ⟨e4, ?_, fun k => ?_⟩,
-    ⟨loadedArm64_of_program_eq hat.1 (g4.trans pr3), p4⟩, ?_, m4.trans m3⟩
+  rw [spF] at u6 u7 u8 u9 u10 utop
+  refine ⟨_, t4, StepN.succ s4 (.zero _), ⟨e4, ?_, fun k => ?_⟩,
+    ⟨loadedArm64_of_program_eq code (g4.trans pr3), p4⟩, ?_, m4.trans m3⟩
   · rw [keep xCu (by decide) (by decide) (by decide), hrel.2.1]
     exact cu_refund_step st.vm.cu n
   · have cases11 : k.val < 6 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 := by revert k; decide
@@ -709,10 +715,33 @@ theorem return_slot {j R : Nat} {bh : CodeBuf} (hop : ir.getSlot st.vm.pc = .exi
         rw [q10])))
   · refine memInv_pop I (n := n') hn (m4.trans m3) rfl rfl (keep _ (by decide) (by decide) (by decide))
       (keep _ (by decide) (by decide) (by decide)) ?_ ?_ ?_ ?_
-    · rw [sp4, U.sp, same, BitVec.add_assoc]; rfl
-    · rw [rest _ (by decide) (by decide), U.dep, same]
+    · rw [sp4, U.sp, e1, BitVec.add_assoc]; rfl
+    · rw [rest _ (by decide) (by decide), U.dep]
     · rw [rest _ (by decide) (by decide), utop, q10]; exact Fs.top
-    · rw [l4, sp3, (halves _ _).1, read_mem_bytes_of_mem_eq m3]
+    · rw [l4, sp3, (halves _ _).1, read_mem_bytes_of_mem_eq m3, e2]
+
+/-- **`exit` inside a call.** The guest resumes after the call it returns to; the host runs the shared
+    return helper and the reload the call site left behind, and stands at the word of that slot. -/
+theorem return_slot {j R : Nat} {bh : CodeBuf} (hop : ir.getSlot st.vm.pc = .exit) (hcalls : emv.hasInternalCalls = true)
+    (hsize : st.vm.regs.size = 11) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
+    (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc .exit) cb)
+    (hat : AtWord base img i s) (I : MemInv ir.version arena env fixed true fb ret st s)
+    (hdeep : 0 < st.vm.frames.size)
+    -- the shared helper is at word `j`
+    (Lh : Link cb offs emv.helperCalleeRet (i + 1) 1 j 25) (wh : CodeBufFixupsWf bh) (ph : bh.bytes.size = 4 * j)
+    (xh : CodeBufExtends (emitCalleeRetHelperToBuf bh) cb)
+    -- the reload behind the call returned to is at word `R`
+    (ho : ret.out (st.vm.frames.size - 1) = false) (hret : ret.site st.vm.frames.back!.returnPc = wordAddr base R)
+    (hpop : fetch_inst (wordAddr base R) s = some (encodeLdp64Post 30#5 31#5 31#5 2#7)) :
+    stepPackedIr ir sys st = .cont (returned st st.vm.frames.back!) ∧ ∃ k t, StepN arm64HostMachine k s t ∧
+      Boundary t (returned st st.vm.frames.back!) n ∧ AtWord base img (R + 1) t ∧
+      MemInv ir.version arena env fixed true fb ret (returned st st.vm.frames.back!) t ∧ t.mem = s.mem := by
+  have hg := guest_exit (sys := sys) hop hcu hpc hcold
+  rw [ite_eq_left hdeep] at hg
+  obtain ⟨kU, t3, rU, U⟩ := exit_unwinds hcalls hrel hw hsz ext hat I hdeep Lh wh ph xh
+  obtain ⟨k, t, r1, h1, h2, h3, h4⟩ := return_tail hsize hrel hat.1 I hdeep U ho hret hpop
+  exact ⟨hg, _, t, rU.trans r1, h1, h2, h3, h4⟩
 
 /-- **A top-level `exit`** ends at the C caller with exit code `ok`, and memory outside the context as the guest left it. -/
 theorem exit_ends {ctx sp ra : BitVec 64} {bCom bOk : CodeBuf} {iOk iCom : Nat} {epCommon : UInt32}
@@ -796,6 +825,8 @@ end Slot
 #trjitt_verify_axioms pushzr
 #trjitt_verify_axioms popzr
 #trjitt_verify_axioms calleeRet_host
+#trjitt_verify_axioms exit_unwinds
+#trjitt_verify_axioms return_tail
 #trjitt_verify_axioms return_slot
 #trjitt_verify_axioms exit_ends
 

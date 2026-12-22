@@ -18,7 +18,7 @@ WARN=(-std=c17 -O3 -Wall -Wextra -Werror -pthread)
 "$CC" "${WARN[@]}" -march=native aco_jit.c aco_runner.c -lvulkan -lcrypto -ldl -o build/aco_runner &
 for job in $(jobs -p); do wait "$job"; done
 "$CC" -shared -pthread -Wl,-soname,libtrjitt_gpu_quote.so -Wl,--no-undefined \
-   build/aco_jit.pic.o build/trjitt_gpu_quote.pic.o -lvulkan -o build/libtrjitt_gpu_quote.so
+   build/aco_jit.pic.o build/trjitt_gpu_quote.pic.o -ldl -o build/libtrjitt_gpu_quote.so
 rm -f build/libtrjitt_gpu_quote.a
 ar rcs build/libtrjitt_gpu_quote.a build/aco_jit.pic.o build/trjitt_gpu_quote.pic.o
 "$CC" "${WARN[@]}" quote_bench.c -Lbuild -ltrjitt_gpu_quote -Wl,-rpath,"$PWD/build" -o build/quote_bench

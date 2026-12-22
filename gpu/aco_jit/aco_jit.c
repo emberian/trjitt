@@ -1,15 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
 #include "aco_jit.h"
 
-#include <elf.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
+#include "platform.h"
 
 static double aco_now_ms(void) {
   struct timespec ts;
@@ -2380,8 +2378,8 @@ int aco_jit_compile_spirv(const char  *glsl_source,
   }
   static atomic_uint seq = 0;
   unsigned id = atomic_fetch_add_explicit(&seq, 1u, memory_order_relaxed);
-  const char *tmp_dir = (access("/dev/shm", W_OK) == 0) ? "/dev/shm" : "/tmp";
-  char src_path[256], spv_path[256], cmd[1024];
+  const char *tmp_dir = plat_temp_dir();
+  char src_path[512], spv_path[512], cmd[3072];
   snprintf(src_path, sizeof(src_path), "%s/aco_jit_%d_%u.comp", tmp_dir, (int)getpid(), id);
   snprintf(spv_path, sizeof(spv_path), "%s/aco_jit_%d_%u.spv",  tmp_dir, (int)getpid(), id);
 
@@ -2401,11 +2399,11 @@ int aco_jit_compile_spirv(const char  *glsl_source,
   double t0 = aco_now_ms();
   if (is_glslc) {
     snprintf(cmd, sizeof(cmd),
-             "\"%s\" --target-env=vulkan1.2 -O -I\"%s\" \"%s\" -o \"%s\"",
+             PLAT_SHELL_OPEN "\"%s\" --target-env=vulkan1.2 -O -I\"%s\" \"%s\" -o \"%s\"" PLAT_SHELL_CLOSE,
              bin, inc, src_path, spv_path);
   } else {
     snprintf(cmd, sizeof(cmd),
-             "\"%s\" -V --target-env vulkan1.2 -I\"%s\" \"%s\" -o \"%s\" >/dev/null",
+             PLAT_SHELL_OPEN "\"%s\" -V --target-env vulkan1.2 -I\"%s\" \"%s\" -o \"%s\" >" PLAT_NULL_DEVICE PLAT_SHELL_CLOSE,
              bin, inc, src_path, spv_path);
   }
   int rc = system(cmd);

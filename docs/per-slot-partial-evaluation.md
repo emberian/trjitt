@@ -338,4 +338,4 @@ cc -std=c11 -O2 -Wall -Wextra -Iinclude tests/slot_spec_conformance.c -L.lake/bu
 | `Trjitt/SlotSpecBench.lean`, `Trjitt/SlotSpecMain.lean` | corpus driver |
 | `Trjitt/CAbiExports.lean`, `ffi/lean_svm_jit_cabi.c`, `include/trjitt_host.h` | C ABI |
 | `tests/slot_spec_conformance.c` | C-ABI conformance and timing, three envelopes |
-| `gpu/aco_jit/aco_runner.c` | `--spec-elf` / `--trjspec` bench mode (`--trjresume`: working copy only) |
+| `gpu/aco_jit/aco_runner.c` | `--spec-elf` / `--trjspec` bench mode, `--trjresume` included |

@@ -3022,6 +3022,18 @@ static void run_24_block_span_suite(span_contract_t *contracts,
      spec-profile  residual text, host seed profile taken on the residual text
      spec-hotonly  original text (NO patches), hot_pc_bitmap = the spec's hot[] bitmap
                    (separates the effect of pruning from the effect of the patches)
+     resume        (--trjresume) original text, hot_pc_bitmap = the snapshot's hot[] bitmap,
+                   Tier-1 compiled with entry = resumePc; every lane starts as a continuation
+                   at resumePc (snapshot registers, stack and heap bytes, call depth 0,
+                   cu = budget - skippedSteps) and is dispatched with ACO_DISPATCH_FLAG_RESUME.
+                   Its parity target is the normal-entry, full-budget outcome.
+     resume-baked  (--trjresume, experiment) the `resume` shader with ONE inserted statement that
+                   gives a fresh lane the snapshot's pc, registers and `cu -= skippedSteps` as
+                   compile-time constants, so lanes are staged as ordinary fresh calls and no
+                   per-lane continuation record is loaded. Only offered when the snapshot's
+                   stack and heap are all zero (a fresh lane's). The statement is spliced into
+                   the emitted GLSL here; its proper home would be an emit option of the
+                   transpiler.
      ctl-allhot    (--spec-controls) original text, hot bitmap all ones
      ctl-entry     (--spec-controls) original text, hot bitmap = entry slot only
 
@@ -3035,6 +3047,16 @@ static void run_24_block_span_suite(span_contract_t *contracts,
      --spec-elf <program.so>          required; selects this mode
      --spec-inputs <dir | glob>       required; `<dir>` means `<dir>/` + `*.input*.bin`
      --trjspec <file.trjspec>         optional (omit to run baselines / controls only)
+     --trjresume <file.trjresume>     optional; adds the `resume` configuration. It is timed by the
+                                      paired loop only: run_gpu_batch_bench starts every lane at
+                                      the program entry.
+     --spec-phase seed|any|none       load/store address-phase hints (aco_program_view_t.addr_phase_mask)
+                                      for the configurations whose hot set is a .trjspec / .trjresume
+                                      bitmap, which carries none: `seed` (default) = the mask of the
+                                      same 2-call seed profile base-profile compiles from; `any` =
+                                      every phase for every slot (needs no profile); `none` = NULL
+                                      (accesses assumed word-aligned; a lane that meets an unaligned
+                                      one leaves the hot tier)
      --spec-controls                  add ctl-allhot and ctl-entry
      --spec-only a,b,c                keep only the named configurations (the first kept one
                                       is the parity / speedup reference)
@@ -3059,8 +3081,9 @@ static void run_24_block_span_suite(span_contract_t *contracts,
 #include <glob.h>
 #include <sys/stat.h>
 
-enum { SPEC_HOT_STATIC = 0, SPEC_HOT_PROFILE = 1, SPEC_HOT_TRJSPEC = 2, SPEC_HOT_ALL = 3, SPEC_HOT_ENTRY = 4 };
-enum { SPEC_REC_HDR = 34, SPEC_MAX_CFG = 8, SPEC_MAX_SIZES = 8, SPEC_MAX_ROUNDS = 16, SPEC_MAX_DRV = 24 };
+enum { SPEC_HOT_STATIC = 0, SPEC_HOT_PROFILE = 1, SPEC_HOT_TRJSPEC = 2, SPEC_HOT_ALL = 3, SPEC_HOT_ENTRY = 4,
+       SPEC_HOT_RESUME = 5 };
+enum { SPEC_REC_HDR = 34, SPEC_MAX_CFG = 9, SPEC_MAX_SIZES = 8, SPEC_MAX_ROUNDS = 16, SPEC_MAX_DRV = 24 };
 
 typedef struct {
   uint32_t  num_slots;
@@ -3072,6 +3095,20 @@ typedef struct {
   uint8_t  *hot;       /* [num_slots] */
 } trjspec_t;
 
+/* `.trjresume`: a snapshot from which lanes start past the frozen prefix */
+typedef struct {
+  uint32_t  num_slots, resume_pc, skipped_steps, residual_prefix_steps;
+  uint64_t  regs[11];
+  uint32_t  stack_len, heap_len;
+  uint8_t  *stack;     /* [stack_len] stack region bytes at resume_pc */
+  uint8_t  *heap;      /* [heap_len]  heap region bytes at resume_pc */
+  uint8_t  *hot;       /* [num_slots] */
+  /* Non-zero 32-bit words of the two regions as (word index, value) pairs, built by
+     trjresume_bind_lanes for the lane geometry in use */
+  uint32_t *stack_nz, *heap_nz;
+  uint32_t  n_stack_nz, n_heap_nz;
+} trjresume_t;
+
 typedef struct {
   char               name[40];
   unsigned long long value;
@@ -3081,6 +3118,8 @@ typedef struct {
   const char      *name;
   int              patched; /* 0 = original text, 1 = residual (patched) text */
   int              hot_src; /* SPEC_HOT_* */
+  int              resume;  /* 1 = lanes start as continuations at the snapshot's resumePc */
+  int              baked;   /* 1 = fresh lanes; the shader itself starts at the snapshot (see below) */
   VkPipeline       pipe;
   aco_emit_stats_t st;
   uint32_t         raw_hot;
@@ -3142,6 +3181,121 @@ static int trjspec_load(const char *path, trjspec_t *out) {
   memcpy(out->hot, b + 24u + 12u * (size_t)out->n_patches, out->num_slots);
   free(b);
   return 0;
+}
+
+static void trjresume_free(trjresume_t *r) {
+  free(r->stack);
+  free(r->heap);
+  free(r->hot);
+  free(r->stack_nz);
+  free(r->heap_nz);
+  memset(r, 0, sizeof(*r));
+}
+
+static int trjresume_load(const char *path, trjresume_t *out) {
+  memset(out, 0, sizeof(*out));
+  size_t sz = 0;
+  uint8_t *b = read_binary_file(path, &sz);
+  if (!b) { fprintf(stderr, "[SPEC] cannot read %s\n", path); return -1; }
+  const size_t fixed = 8u + 16u + 88u;
+  if (sz < fixed + 8u || memcmp(b, "TRJRSM01", 8) != 0) {
+    fprintf(stderr, "[SPEC] %s: bad magic or truncated header (%zu bytes)\n", path, sz);
+    free(b);
+    return -1;
+  }
+  out->num_slots             = spec_rd32(b + 8);
+  out->resume_pc             = spec_rd32(b + 12);
+  out->skipped_steps         = spec_rd32(b + 16);
+  out->residual_prefix_steps = spec_rd32(b + 20);
+  for (uint32_t i = 0; i < 11u; i++) out->regs[i] = read_u64_le(b + 24u + 8u * i);
+  size_t off = fixed;
+  out->stack_len = spec_rd32(b + off);
+  off += 4u;
+  int ok = (uint64_t)off + out->stack_len + 4u <= (uint64_t)sz;
+  size_t stack_off = off;
+  if (ok) {
+    off += out->stack_len;
+    out->heap_len = spec_rd32(b + off);
+    off += 4u;
+    ok = (uint64_t)off + out->heap_len + out->num_slots == (uint64_t)sz;
+  }
+  if (!ok) {
+    fprintf(stderr, "[SPEC] %s: size %zu does not equal 112 + 4 + stackLen(%u) + 4 + heapLen(%u) + numSlots(%u)\n",
+            path, sz, out->stack_len, out->heap_len, out->num_slots);
+    free(b);
+    return -1;
+  }
+  out->stack = (uint8_t *)malloc(out->stack_len ? out->stack_len : 1u);
+  out->heap  = (uint8_t *)malloc(out->heap_len ? out->heap_len : 1u);
+  out->hot   = (uint8_t *)malloc(out->num_slots ? out->num_slots : 1u);
+  CHECK(out->stack && out->heap && out->hot);
+  memcpy(out->stack, b + stack_off, out->stack_len);
+  memcpy(out->heap, b + off, out->heap_len);
+  memcpy(out->hot, b + off + out->heap_len, out->num_slots);
+  free(b);
+  return 0;
+}
+
+/* Lane stack / heap zones map the guest stack and heap regions word for word from offset 0, so a
+   snapshot region loads as its words. Snapshot bytes past the lane's zone can only be carried when
+   they are zero (what a lane's memory outside its zone can never hold); otherwise this refuses and
+   names the first such byte. Returns 0 on success. */
+static int trjresume_bind_region(const uint8_t *bytes, uint32_t len, uint32_t zone_bytes, const char *what,
+                                 uint32_t **out_nz, uint32_t *out_n) {
+  for (uint32_t i = zone_bytes; i < len; i++) {
+    if (bytes[i]) {
+      fprintf(stderr, "[SPEC] resume snapshot %s byte %u is non-zero but lanes map only %u %s bytes "
+                      "(raise --spec-%s-bytes to at least %u)\n", what, i, zone_bytes, what, what, len);
+      return -1;
+    }
+  }
+  uint32_t lim = len < zone_bytes ? len : zone_bytes, n = 0;
+  uint32_t *nz = (uint32_t *)malloc(((size_t)(lim + 3u) / 4u + 1u) * 2u * sizeof(uint32_t));
+  CHECK(nz);
+  for (uint32_t w = 0; w * 4u < lim; w++) {
+    uint32_t v = 0, rem = lim - w * 4u;
+    memcpy(&v, bytes + w * 4u, rem < 4u ? rem : 4u);
+    if (v) { nz[2u * n] = w; nz[2u * n + 1u] = v; n++; }
+  }
+  *out_nz = nz;
+  *out_n  = n;
+  return 0;
+}
+
+static int trjresume_bind_lanes(trjresume_t *r, uint32_t stack_bytes, uint32_t heap_bytes) {
+  return (trjresume_bind_region(r->stack, r->stack_len, stack_bytes, "stack", &r->stack_nz, &r->n_stack_nz) == 0 &&
+          trjresume_bind_region(r->heap, r->heap_len, heap_bytes, "heap", &r->heap_nz, &r->n_heap_nz) == 0) ? 0 : -1;
+}
+
+/* Turn a lane that populate_lane_input staged for a fresh call into a continuation at the
+   snapshot's resumePc: the aco_continuation_t words a yielded lane would hold, plus the
+   snapshot's stack and heap words (the lane buffer is zero outside what is written here). */
+static void spec_stage_resume_lane(uint32_t          *lane_map,
+                                   uint32_t           lid,
+                                   uint32_t           stride,
+                                   uint32_t           zone_heap,
+                                   const trjresume_t *rs,
+                                   int64_t            budget_cu) {
+  uint64_t cu = (uint64_t)(budget_cu - (int64_t)rs->skipped_steps);
+  lane_map[lane_idx_host(lid, stride, 1u)] = ACO_STATUS_YIELD_COLD;
+  lane_map[lane_idx_host(lid, stride, 2u)] = (uint32_t)cu;
+  lane_map[lane_idx_host(lid, stride, 3u)] = (uint32_t)(cu >> 32);
+  for (uint32_t i = 0; i < 11u; i++) {
+    lane_map[lane_idx_host(lid, stride, 4u + 2u * i)] = (uint32_t)rs->regs[i];
+    lane_map[lane_idx_host(lid, stride, 5u + 2u * i)] = (uint32_t)(rs->regs[i] >> 32);
+  }
+  lane_map[lane_idx_host(lid, stride, 26u)] = rs->resume_pc;
+  lane_map[lane_idx_host(lid, stride, 27u)] = 0u; /* call depth 0, program 0, CPI level 0 */
+  lane_map[lane_idx_host(lid, stride, 28u)] = rs->resume_pc;
+  lane_map[lane_idx_host(lid, stride, 29u)] = 0u; /* bump-allocator cursor 0, no return data */
+  lane_map[lane_idx_host(lid, stride, 30u)] = 0u;
+  lane_map[lane_idx_host(lid, stride, 31u)] = 1u; /* one VM entry, as a fresh lane counts it */
+  for (uint32_t k = 0; k < rs->n_stack_nz; k++) {
+    lane_map[lane_idx_host(lid, stride, ACO_LANE_HDR_WORDS + rs->stack_nz[2u * k])] = rs->stack_nz[2u * k + 1u];
+  }
+  for (uint32_t k = 0; k < rs->n_heap_nz; k++) {
+    lane_map[lane_idx_host(lid, stride, zone_heap + rs->heap_nz[2u * k])] = rs->heap_nz[2u * k + 1u];
+  }
 }
 
 static int trjspec_write(const char *path, const trjspec_t *s) {
@@ -3305,11 +3459,42 @@ static void spec_parse_driver_stats(const char *txt, spec_cfg_t *c) {
   }
 }
 
+/* Splice the snapshot's entry state into an emitted Tier-1 shader: right after initLaneState, a
+   lane that is NOT being resumed takes pc, r0..r10 and the prefix's CU debit from constants.
+   Returns a new buffer (the old one is freed); refuses unless the anchor occurs exactly once. */
+static char *spec_bake_resume_entry(char *glsl, size_t *io_len, const trjresume_t *rs) {
+  static const char anchor[] =
+      "    if (!initLaneState((cfg.flagsAndProg & ACO_FLAG_RESUME) != 0u, ACO_STATUS_YIELD_COLD)) return;\n";
+  char *at = strstr(glsl, anchor);
+  CHECK(at && !strstr(at + 1, anchor));
+  char ins[1024];
+  int n = snprintf(ins, sizeof(ins), "    if ((cfg.flagsAndProg & ACO_FLAG_RESUME) == 0u) { pc = %uu; cu -= int64_t(%u);",
+                   rs->resume_pc, rs->skipped_steps);
+  for (uint32_t i = 0; i < 11u; i++) {
+    n += snprintf(ins + n, sizeof(ins) - (size_t)n, " r%u = 0x%" PRIx64 "ul;", i, rs->regs[i]);
+  }
+  n += snprintf(ins + n, sizeof(ins) - (size_t)n, " }\n");
+  CHECK(n > 0 && (size_t)n < sizeof(ins));
+  size_t head = (size_t)(at - glsl) + sizeof(anchor) - 1u;
+  char *out = (char *)malloc(*io_len + (size_t)n + 1u);
+  CHECK(out);
+  memcpy(out, glsl, head);
+  memcpy(out + head, ins, (size_t)n);
+  memcpy(out + head + (size_t)n, glsl + head, *io_len - head);
+  *io_len += (size_t)n;
+  out[*io_len] = '\0';
+  free(glsl);
+  return out;
+}
+
 /* Tier-1 compile with the same emit options compile_aco_pipeline uses, keeping the
    intermediate artifacts measurable (GLSL / SPIR-V bytes, driver stderr statistics). */
 static void spec_compile_tier1(const aco_program_image_t *img,
                                const aco_profile_t       *prof,
                                const uint8_t             *hot_bitmap,
+                               uint32_t                   entry_pc, /* UINT32_MAX: the image's own entry */
+                               const trjresume_t         *bake,     /* non-NULL: compile the entry state in */
+                               const uint8_t             *phase_mask, /* used when `prof` is NULL */
                                uint32_t                   max_hot_insns,
                                int                        inline_cold,
                                const char                *inc_dir,
@@ -3317,6 +3502,8 @@ static void spec_compile_tier1(const aco_program_image_t *img,
   aco_program_view_t view;
   aco_program_view_from_image(img, prof, &view);
   if (hot_bitmap) view.hot_pc_bitmap = hot_bitmap;
+  if (entry_pc != UINT32_MAX) view.entry_pc = entry_pc;
+  if (!prof && phase_mask) view.addr_phase_mask = phase_mask;
   c->raw_hot = 0;
   if (view.hot_pc_bitmap) {
     for (uint32_t i = 0; i < img->slot_count; i++) c->raw_hot += view.hot_pc_bitmap[i] ? 1u : 0u;
@@ -3333,6 +3520,7 @@ static void spec_compile_tier1(const aco_program_image_t *img,
   char *glsl = NULL;
   size_t glsl_len = 0;
   CHECK(aco_jit_emit_glsl(&view, &opts, &glsl, &glsl_len, &c->st) == ACO_JIT_SUCCESS);
+  if (bake) glsl = spec_bake_resume_entry(glsl, &glsl_len, bake);
   uint32_t *spv = NULL;
   size_t spv_bytes = 0;
   CHECK(aco_jit_compile_spirv(glsl, glsl_len, inc_dir, "glslangValidator",
@@ -3387,6 +3575,7 @@ static void spec_capture_run(VkPipeline             pipe,
                              uint32_t               heap_words,
                              uint32_t               frame_words,
                              uint32_t               flags,
+                             const trjresume_t     *rs, /* non-NULL: lanes start at the snapshot */
                              uint32_t              *rec) {
   uint32_t priv_words = (sh->max_priv_words + 7u) & ~7u;
   uint32_t zone_priv  = ACO_LANE_HDR_WORDS + stack_words + frame_words;
@@ -3404,7 +3593,9 @@ static void spec_capture_run(VkPipeline             pipe,
   memset(lbuf.map, 0, lbytes);
   for (uint32_t i = 0; i < n_lanes; i++) {
     populate_lane_input(lbuf.map, i, stride, zone_priv, pats, i % n_pats, sh);
+    if (rs) spec_stage_resume_lane(lbuf.map, i, stride, zone_priv + priv_words, rs, pats[i % n_pats].initial_cu);
   }
+  if (rs) flags |= ACO_DISPATCH_FLAG_RESUME;
 
   aco_push_config_t cfg = {n_lanes, 0, stack_words, priv_words, heap_words, frame_words, 0, flags};
   VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -3560,6 +3751,7 @@ static void spec_paired_round(spec_cfg_t            *cfgs,
                               uint32_t               frame_words,
                               unsigned               reps,
                               uint32_t               round,
+                              const trjresume_t     *rs,
                               double                *out_med) {
   uint32_t priv_words = (sh->max_priv_words + 7u) & ~7u;
   uint32_t zone_priv  = ACO_LANE_HDR_WORDS + stack_words + frame_words;
@@ -3570,7 +3762,12 @@ static void spec_paired_round(spec_cfg_t            *cfgs,
   const VkMemoryPropertyFlags host_cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-  vk_buf_t upload   = vk_alloc_buf(lbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_cached);
+  /* Resume configurations read their staged inputs from the second half of the SAME upload
+     buffer; the device lane buffer and the readback buffer are common to every configuration. */
+  int any_resume = 0;
+  for (uint32_t c = 0; c < n_cfg; c++) any_resume |= (cfgs[c].resume && !cfgs[c].host_bad);
+  CHECK(!any_resume || (rs && 2ull * lbytes <= (3800ull << 20)));
+  vk_buf_t upload   = vk_alloc_buf(any_resume ? 2ull * lbytes : lbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_cached);
   vk_buf_t readback = vk_alloc_buf(lbytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached);
   vk_buf_t lane_dev = vk_alloc_buf(lbytes,
                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -3583,6 +3780,13 @@ static void spec_paired_round(spec_cfg_t            *cfgs,
   for (uint32_t i = 0; i < n_lanes; i++) {
     populate_lane_input(upload.map, i, stride, zone_priv, pats, i % n_pats, sh);
   }
+  if (any_resume) {
+    uint32_t *half = upload.map + (size_t)(lbytes / 4u);
+    memcpy(half, upload.map, lbytes);
+    for (uint32_t i = 0; i < n_lanes; i++) {
+      spec_stage_resume_lane(half, i, stride, zone_priv + priv_words, rs, pats[i % n_pats].initial_cu);
+    }
+  }
 
   double times[SPEC_MAX_CFG][32];
   memset(times, 0, sizeof(times));
@@ -3592,12 +3796,13 @@ static void spec_paired_round(spec_cfg_t            *cfgs,
       spec_cfg_t *cf = &cfgs[c];
       if (cf->host_bad) continue;
       vk_bind_buf(0, cf->patched ? pbuf_res : pbuf_orig);
-      aco_push_config_t cfg = {n_lanes, 0, stack_words, priv_words, heap_words, frame_words, 0, 0};
+      aco_push_config_t cfg = {n_lanes, 0, stack_words, priv_words, heap_words, frame_words, 0,
+                               cf->resume ? ACO_DISPATCH_FLAG_RESUME : 0u};
       VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
       VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
       vkCmdResetQueryPool(g_vk.cmd, g_vk.queries, 0, 4);
-      VkBufferCopy cp = {0, 0, lbytes};
-      vkCmdCopyBuffer(g_vk.cmd, upload.handle, lane_dev.handle, 1, &cp);
+      VkBufferCopy cp_in = {cf->resume ? lbytes : 0, 0, lbytes}, cp = {0, 0, lbytes};
+      vkCmdCopyBuffer(g_vk.cmd, upload.handle, lane_dev.handle, 1, &cp_in);
       VkMemoryBarrier mb1 = {
           .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -3674,6 +3879,7 @@ static int spec_bench_requested(int argc, char **argv) {
 
 static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
   const char *elf_path = NULL, *spec_path = NULL, *inputs_arg = NULL, *trace_out = NULL, *only = NULL;
+  const char *resume_path = NULL, *phase_mode = "seed";
   int controls = 0, inline_cold = 0;
   uint32_t max_hot = 2048u, rounds = 5u, reps = 7u, stack_bytes = 32768u, heap_bytes = 32768u;
   uint32_t frame_words = 192u, max_inputs = 1024u, parity_lanes = 4096u, paired_reps = 15u;
@@ -3688,6 +3894,8 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
     if (!v) continue;
     if (strcmp(a, "--spec-elf") == 0)                   { elf_path = v; i++; }
     else if (strcmp(a, "--trjspec") == 0)               { spec_path = v; i++; }
+    else if (strcmp(a, "--trjresume") == 0)             { resume_path = v; i++; }
+    else if (strcmp(a, "--spec-phase") == 0)            { phase_mode = v; i++; }
     else if (strcmp(a, "--spec-inputs") == 0)           { inputs_arg = v; i++; }
     else if (strcmp(a, "--spec-write-trace-spec") == 0) { trace_out = v; i++; }
     else if (strcmp(a, "--spec-only") == 0)             { only = v; i++; }
@@ -3717,13 +3925,18 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
     return 64;
   }
   CHECK(rounds >= 1u && rounds <= SPEC_MAX_ROUNDS && reps >= 1u && reps <= 31u && paired_reps <= 31u);
+  if (strcmp(phase_mode, "seed") != 0 && strcmp(phase_mode, "any") != 0 && strcmp(phase_mode, "none") != 0) {
+    fprintf(stderr, "[SPEC] --spec-phase takes seed, any or none\n");
+    return 64;
+  }
   CHECK(parity_lanes >= 32u && max_inputs >= 1u && (stack_bytes & 3u) == 0u && (heap_bytes & 3u) == 0u);
 
   printf("\n=== Suite 5: Per-Slot Partial-Evaluation Residual Bench ===\n");
-  printf("[SPEC] elf=%s trjspec=%s inputs=%s\n", elf_path, spec_path ? spec_path : "(none)", inputs_arg);
+  printf("[SPEC] elf=%s trjspec=%s trjresume=%s inputs=%s\n", elf_path, spec_path ? spec_path : "(none)",
+         resume_path ? resume_path : "(none)", inputs_arg);
   printf("[SPEC] max_hot=%u inline_cold=%d stack_bytes=%u heap_bytes=%u frame_words=%u cu_budget=%" PRId64
-         " parity_lanes=%u rounds=%u reps=%u\n",
-         max_hot, inline_cold, stack_bytes, heap_bytes, frame_words, budget_cu, parity_lanes, rounds, reps);
+         " parity_lanes=%u rounds=%u reps=%u phase_hints=%s\n",
+         max_hot, inline_cold, stack_bytes, heap_bytes, frame_words, budget_cu, parity_lanes, rounds, reps, phase_mode);
 
   /* 1. Inputs -> lane patterns */
   char pattern[1024];
@@ -3860,10 +4073,50 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
     have_spec = 1;
   }
 
+  /* 4b. Resume snapshot */
+  trjresume_t rsnap;
+  memset(&rsnap, 0, sizeof(rsnap));
+  int have_resume = 0;
+  if (resume_path) {
+    if (trjresume_load(resume_path, &rsnap) != 0) return 66;
+    if (rsnap.num_slots != N || rsnap.resume_pc >= N) {
+      fprintf(stderr, "[SPEC] %s is for a different program: numSlots=%u resumePc=%u, ELF has slots=%u\n",
+              resume_path, rsnap.num_slots, rsnap.resume_pc, N);
+      return 66;
+    }
+    if ((int64_t)rsnap.skipped_steps > budget_cu) {
+      fprintf(stderr, "[SPEC] resume snapshot skips %u steps but the CU budget is %" PRId64 "\n",
+              rsnap.skipped_steps, budget_cu);
+      return 66;
+    }
+    if (trjresume_bind_lanes(&rsnap, stack_bytes, heap_bytes) != 0) return 66;
+    uint32_t rhot = 0, stack_nzb = 0, heap_nzb = 0, off_hot = 0, first_off_hot = 0;
+    for (uint32_t pc = 0; pc < N; pc++) rhot += rsnap.hot[pc] ? 1u : 0u;
+    for (uint32_t i = 0; i < rsnap.stack_len; i++) stack_nzb += rsnap.stack[i] ? 1u : 0u;
+    for (uint32_t i = 0; i < rsnap.heap_len; i++) heap_nzb += rsnap.heap[i] ? 1u : 0u;
+    /* Slots the normal-entry trace of these inputs executes after its first `skippedSteps` steps
+       are not separable here (the host VM has no per-step hook); what can be said is which
+       trace slots the snapshot's hot set leaves out, prefix included. */
+    for (uint32_t pc = N; pc-- > 0;) {
+      if (prof_all.hot_pc_bitmap[pc] && !rsnap.hot[pc]) { off_hot++; first_off_hot = pc; }
+    }
+    printf("[SPEC][RESUME-FILE] numSlots=%u resumePc=%u (hot=%s) skippedSteps=%u residualPrefixSteps=%u hot=%u/%u | "
+           "stackLen=%u (non-zero bytes %u, lane zone %u B) heapLen=%u (non-zero bytes %u, lane zone %u B) | "
+           "trace slots outside the snapshot hot set (skipped prefix included): %u (first pc=%u)\n",
+           rsnap.num_slots, rsnap.resume_pc, rsnap.hot[rsnap.resume_pc] ? "yes" : "NO", rsnap.skipped_steps,
+           rsnap.residual_prefix_steps, rhot, N, rsnap.stack_len, stack_nzb, stack_bytes,
+           rsnap.heap_len, heap_nzb, heap_bytes, off_hot, first_off_hot);
+    printf("[SPEC][RESUME-FILE] regs:");
+    for (uint32_t i = 0; i < 11u; i++) printf(" r%u=0x%" PRIx64, i, rsnap.regs[i]);
+    printf("\n");
+    have_resume = 1;
+  }
+
   /* 5. Configurations */
-  uint8_t *hot_all = (uint8_t *)malloc(N), *hot_entry = (uint8_t *)calloc(N, 1);
-  CHECK(hot_all && hot_entry);
+  uint8_t *hot_all = (uint8_t *)malloc(N), *hot_entry = (uint8_t *)calloc(N, 1), *phase_any = (uint8_t *)malloc(N);
+  CHECK(hot_all && hot_entry && phase_any);
   memset(hot_all, 1, N);
+  memset(phase_any, 0x0f, N);
   hot_entry[img.entry_pc] = 1;
 
   spec_cfg_t cfgs[SPEC_MAX_CFG];
@@ -3875,6 +4128,15 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
     cfgs[n_cfg++] = (spec_cfg_t){.name = "spec-hotonly", .patched = 0, .hot_src = SPEC_HOT_TRJSPEC};
     cfgs[n_cfg++] = (spec_cfg_t){.name = "spec",         .patched = 1, .hot_src = SPEC_HOT_TRJSPEC};
     cfgs[n_cfg++] = (spec_cfg_t){.name = "spec-profile", .patched = 1, .hot_src = SPEC_HOT_PROFILE};
+  }
+  if (have_resume) {
+    cfgs[n_cfg++] = (spec_cfg_t){.name = "resume", .patched = 0, .hot_src = SPEC_HOT_RESUME, .resume = 1};
+    if (rsnap.n_stack_nz == 0u && rsnap.n_heap_nz == 0u) {
+      cfgs[n_cfg++] = (spec_cfg_t){.name = "resume-baked", .patched = 0, .hot_src = SPEC_HOT_RESUME, .baked = 1};
+    } else {
+      printf("[SPEC] resume-baked not offered: the snapshot has %u non-zero stack words and %u non-zero heap words, "
+             "which only a per-lane load can supply\n", rsnap.n_stack_nz, rsnap.n_heap_nz);
+    }
   }
   if (controls) {
     cfgs[n_cfg++] = (spec_cfg_t){.name = "ctl-allhot", .patched = 0, .hot_src = SPEC_HOT_ALL};
@@ -3895,19 +4157,28 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
   }
 
   vk_init();
-  static const char *hot_names[] = {"static(NULL)", "seed-profile", "trjspec-hot", "all-ones", "entry-only"};
+  static const char *hot_names[] = {"static(NULL)", "seed-profile", "trjspec-hot", "all-ones", "entry-only",
+                                    "trjresume-hot"};
   for (uint32_t c = 0; c < n_cfg; c++) {
     spec_cfg_t *cf = &cfgs[c];
     const aco_program_image_t *im = cf->patched ? &img_res : &img;
     const aco_profile_t *pr = (cf->hot_src == SPEC_HOT_PROFILE) ? (cf->patched ? &prof_res_seed : &prof_seed) : NULL;
     const uint8_t *bm = (cf->hot_src == SPEC_HOT_TRJSPEC) ? spec.hot
                       : (cf->hot_src == SPEC_HOT_ALL)     ? hot_all
-                      : (cf->hot_src == SPEC_HOT_ENTRY)   ? hot_entry : NULL;
-    spec_compile_tier1(im, pr, bm, max_hot, inline_cold, inc_dir, cf);
-    printf("[SPEC][COMPILE] cfg=%-12s text=%-8s hot=%-12s bitmap_slots=%5u | hot_fns=%3u hot_sbs=%4u hot_sccs=%4u "
+                      : (cf->hot_src == SPEC_HOT_ENTRY)   ? hot_entry
+                      : (cf->hot_src == SPEC_HOT_RESUME)  ? rsnap.hot : NULL;
+    const uint8_t *ph = NULL;
+    if (cf->hot_src == SPEC_HOT_TRJSPEC || cf->hot_src == SPEC_HOT_RESUME) {
+      ph = (phase_mode[0] == 's') ? (cf->patched ? prof_res_seed.addr_phase_mask : prof_seed.addr_phase_mask)
+         : (phase_mode[0] == 'a') ? phase_any : NULL;
+    }
+    spec_compile_tier1(im, pr, bm, (cf->resume || cf->baked) ? rsnap.resume_pc : UINT32_MAX,
+                       cf->baked ? &rsnap : NULL, ph, max_hot, inline_cold, inc_dir, cf);
+    printf("[SPEC][COMPILE] cfg=%-12s text=%-8s hot=%-13s entry_pc=%5u bitmap_slots=%5u | hot_fns=%3u hot_sbs=%4u hot_sccs=%4u "
            "hot_loop_sccs=%3u hot_insns=%5u | transpile=%8.2f ms | glsl=%8zu B fnv=%016" PRIx64
            " | spv=%8zu B fnv=%016" PRIx64 " glslang=%9.2f ms | pipeline_create=%9.2f ms\n",
-           cf->name, cf->patched ? "residual" : "original", hot_names[cf->hot_src], cf->raw_hot,
+           cf->name, cf->patched ? "residual" : "original", hot_names[cf->hot_src],
+           (cf->resume || cf->baked) ? rsnap.resume_pc : im->entry_pc, cf->raw_hot,
            cf->st.hot_functions, cf->st.hot_superblocks, cf->st.hot_sccs, cf->st.hot_loop_sccs, cf->st.hot_insns,
            cf->st.transpile_ms, cf->glsl_bytes, cf->glsl_fnv, cf->spv_bytes, cf->spv_fnv, cf->spv_ms, cf->pipe_ms);
     printf("[SPEC][DRIVER]  cfg=%-12s", cf->name);
@@ -3945,7 +4216,8 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
 
     /* Tier-1 pass alone: which lanes leave the compiled hot set? */
     spec_capture_run(cf->pipe, VK_NULL_HANDLE, pb, &sh, pats, n_pats, parity_lanes, stack_words, heap_words,
-                     frame_words, inline_cold ? ACO_DISPATCH_FLAG_YIELD_ON_COLD : 0u, census);
+                     frame_words, inline_cold ? ACO_DISPATCH_FLAG_YIELD_ON_COLD : 0u, cf->resume ? &rsnap : NULL,
+                     census);
     cf->cold_lanes = 0;
     cf->cold_pc    = 0;
     for (uint32_t i = parity_lanes; i-- > 0;) {
@@ -3955,7 +4227,7 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
 
     /* Full pass (Tier-1 + chained Tier-0 resume when slim) */
     spec_capture_run(cf->pipe, t0, pb, &sh, pats, n_pats, parity_lanes, stack_words, heap_words,
-                     frame_words, 0u, cf->rec);
+                     frame_words, 0u, cf->resume ? &rsnap : NULL, cf->rec);
     first[0] = '\0';
     cf->host_bad = spec_parity_vs_host(cf->rec, rec_words, parity_lanes, pats, n_pats, &sh, first, sizeof(first));
     printf("[SPEC][PARITY]  cfg=%-12s lanes=%u | vs host reference: %u mismatching lanes%s%s",
@@ -3992,7 +4264,7 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
     /* One untimed warm-up call per configuration: the first calls at a new batch size have been
        measured 2-3x slow irrespective of the shader, so they are kept out of the statistics. */
     for (uint32_t c = 0; c < n_cfg; c++) {
-      if (cfgs[c].host_bad) continue;
+      if (cfgs[c].host_bad || cfgs[c].resume) continue;
       run_gpu_batch_bench(cfgs[c].pipe, VK_NULL_HANDLE, t0, cfgs[c].patched ? pbuf_res : pbuf_orig,
                           &sh, pats, n_pats, n, stack_words, heap_words, frame_words, 0u, 0u, reps);
     }
@@ -4000,7 +4272,7 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
       for (uint32_t k = 0; k < n_cfg; k++) {
         uint32_t c = (k + rd) % n_cfg;
         spec_cfg_t *cf = &cfgs[c];
-        if (cf->host_bad) continue;
+        if (cf->host_bad || cf->resume) continue;
         gpu_bench_res_t r = run_gpu_batch_bench(cf->pipe, VK_NULL_HANDLE, t0, cf->patched ? pbuf_res : pbuf_orig,
                                                 &sh, pats, n_pats, n, stack_words, heap_words, frame_words,
                                                 0u, 0u, reps);
@@ -4016,12 +4288,17 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
       }
     }
     for (uint32_t c = 0; c < n_cfg; c++) {
-      if (!cfgs[c].host_bad) cfgs[c].med_ms[si] = median_ms(meds[c], rounds);
+      if (!cfgs[c].host_bad && !cfgs[c].resume) cfgs[c].med_ms[si] = median_ms(meds[c], rounds);
     }
     for (uint32_t c = 0; c < n_cfg; c++) {
       spec_cfg_t *cf = &cfgs[c];
       if (cf->host_bad) {
         printf("[SPEC][BENCH]   cfg=%-12s n=%6u | not timed (host parity failed)\n", cf->name, n);
+        continue;
+      }
+      if (cf->resume) {
+        printf("[SPEC][BENCH]   cfg=%-12s n=%6u | not timed here: run_gpu_batch_bench starts every lane at the "
+               "program entry (see the paired figures)\n", cf->name, n);
         continue;
       }
       printf("[SPEC][BENCH]   cfg=%-12s n=%6u | kernel best=%9.4f ms median=%9.4f ms | best: %8.3f Mtx/s %7.2f GCU/s | "
@@ -4038,7 +4315,7 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
       }
       printf(" (max/min %.3f)", hi / lo);
       for (uint32_t ref = 0; ref < n_cfg; ref++) {
-        if (ref == c || cfgs[ref].host_bad || cfgs[ref].patched) continue;
+        if (ref == c || cfgs[ref].host_bad || cfgs[ref].patched || cfgs[ref].resume) continue;
         printf(" | speedup vs %s: best %.3fx median %.3fx", cfgs[ref].name,
                cfgs[ref].best_ms[si] / cf->best_ms[si], cfgs[ref].med_ms[si] / cf->med_ms[si]);
       }
@@ -4051,7 +4328,7 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
       memset(pm, 0, sizeof(pm));
       for (uint32_t rd = 0; rd < rounds; rd++) {
         spec_paired_round(cfgs, n_cfg, t0, pbuf_orig, pbuf_res, &sh, pats, n_pats, n, stack_words, heap_words,
-                          frame_words, paired_reps, rd, pm[rd]);
+                          frame_words, paired_reps, rd, have_resume ? &rsnap : NULL, pm[rd]);
       }
       double col[SPEC_MAX_ROUNDS];
       for (uint32_t c = 0; c < n_cfg; c++) {
@@ -4062,10 +4339,12 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
       for (uint32_t c = 0; c < n_cfg; c++) {
         spec_cfg_t *cf = &cfgs[c];
         if (cf->host_bad) continue;
+        /* a resume lane executes `skippedSteps` fewer CU on the device than a normal-entry lane */
+        uint64_t dev_cu = total_cu - ((cf->resume || cf->baked) ? (uint64_t)n * rsnap.skipped_steps : 0ull);
         printf("[SPEC][PAIRED]  cfg=%-12s n=%6u | kernel median-of-rounds=%9.4f ms | %8.3f Mtx/s %7.2f GCU/s | "
                "per-round medians ms:",
                cf->name, n, cf->pair_ms[si], (double)n / (cf->pair_ms[si] * 1000.0),
-               (double)total_cu / (cf->pair_ms[si] * 1e6));
+               (double)dev_cu / (cf->pair_ms[si] * 1e6));
         for (uint32_t rd = 0; rd < rounds; rd++) printf(" %.4f", pm[rd][c]);
         for (uint32_t ref = 0; ref < n_cfg; ref++) {
           if (ref == c || cfgs[ref].host_bad || cfgs[ref].patched) continue;
@@ -4099,8 +4378,10 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
   aco_jit_profile_free(&prof_res_all);
   aco_jit_profile_free(&prof_res_seed);
   trjspec_free(&spec);
+  trjresume_free(&rsnap);
   free(hot_all);
   free(hot_entry);
+  free(phase_any);
   aco_jit_free_image(&img);
   aco_jit_free_image(&img_res);
   free(elf);

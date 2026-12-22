@@ -15,13 +15,11 @@
 #define _GNU_SOURCE
 #include "trjitt_gpu_quote.h"
 
-#include <elf.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <time.h>
+#include "platform.h"
 
 #define DIE(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(2); } while (0)
 #define CK(x)    do { if (!(x)) DIE("check failed at line %d: %s", __LINE__, #x); } while (0)
@@ -499,18 +497,14 @@ static void suite_fixture(const char *name, const char *file, const char *ref) {
   uint32_t tm;
   Q(trjitt_gpu_quote_prepare_template(g_q, &t, &tm));
 
-  FILE *rf = NULL;
+  size_t ref_len = 0;
   if (ref) {
     /* gigabytes of reference rows: mapped, so only what a check reads is loaded */
     char p[1200];
     snprintf(p, sizeof(p), "%s/%s", g_fixtures, ref);
-    rf = fopen(p, "rb");
-    if (!rf) DIE("cannot open %s", p);
-    fseek(rf, 0, SEEK_END);
-    CK((size_t)ftell(rf) >= (size_t)g_max * (8u + c.row_bytes));
-    void *map = mmap(NULL, (size_t)g_max * (8u + c.row_bytes), PROT_READ, MAP_PRIVATE, fileno(rf), 0);
-    CK(map != MAP_FAILED);
-    c.ref = map;
+    c.ref = plat_map_file(p, &ref_len);
+    if (!c.ref) DIE("cannot open %s", p);
+    CK(ref_len >= (size_t)g_max * (8u + c.row_bytes));
   } else {
     char p[256];
     snprintf(p, sizeof(p), "%s", file);
@@ -570,8 +564,7 @@ static void suite_fixture(const char *name, const char *file, const char *ref) {
          name, deep, nm, bytes);
   printf("[SPEEDUP] %s: interpreter %.3f ms -> compiled %.3f ms = %.2fx\n", name, t0, t1, t0 / t1);
   check_reset(name);
-  if (c.ref) munmap((void *)(uintptr_t)c.ref, (size_t)g_max * (8u + c.row_bytes));
-  if (rf) fclose(rf);
+  if (c.ref) plat_unmap(c.ref, ref_len);
   free(rq); free(rc); free(b); free(in);
   trjitt_gpu_quote_close(g_q);
 }

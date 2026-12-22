@@ -9,15 +9,12 @@
 #include "trjitt_gpu_quote.h"
 #include "aco_jit.h"
 
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
-#include <vulkan/vulkan.h>
+#include "vk_dyn.h"
 
 _Static_assert(sizeof(trjitt_gpu_receipt_t) == sizeof(aco_quote_result_t), "receipt layout");
 
@@ -340,6 +337,8 @@ static void save_cache(trjitt_gpu_quote_t *q) {
 /* ---------------------------------------------------------------- open / close */
 
 static int open_device(trjitt_gpu_quote_t *q) {
+  const char *no_vulkan = vk_load();
+  if (no_vulkan) return fail(q, TRJITT_GPU_ERR_DEVICE, "%s", no_vulkan);
   VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
   VkInstanceCreateInfo ic = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
   VKT(vkCreateInstance(&ic, NULL, &q->instance));

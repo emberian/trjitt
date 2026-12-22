@@ -310,7 +310,8 @@ def buildRelocFixtureElf (ver : Version := .v0)
   text := pushRawWord text 0x95 0 0 0 0                    -- PC 13: exit
 
   let rodata := pushU64LE (pushU64LE ByteArray.empty roWord0) roWord1
-  let dataRelRo := pushU64LE ByteArray.empty roShAddr
+  -- The addend of a data `R_BPF_64_RELATIVE` sits in the upper word of its slot.
+  let dataRelRo := pushU64LE ByteArray.empty (roShAddr <<< 32)
   let dynstr : ByteArray :=
     ByteArray.mk #[0] ++ "ro_const".toUTF8 ++ ByteArray.mk #[0] ++
     "helper_fn".toUTF8 ++ ByteArray.mk #[0] ++ "sol_log_64_".toUTF8 ++ ByteArray.mk #[0]

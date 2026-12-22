@@ -117,13 +117,13 @@ def verify (ver : Version) (cfg : AgaveConfig) (text : ByteArray) (entry : Nat) 
       pure bs
   return ⟨ver, cfg, entry, n, ByteArray.empty, leaders, text⟩
 
-private def initial (n : Nat) : EmitState :=
+def initial (n : Nat) : EmitState :=
   { targets := { mkFixedTargets n with skip := n }
     targetOffs := Array.replicate 32 0
     cb := CodeBuf.emptyWithCapacity 2048 0 128
     faultDescs := #[], faultStubs := #[], exitStubs := #[], coldDeopts := #[] }
 
-private def probeId (n : Nat) (wr : Bool) (w : MemWidth) : UInt32 :=
+def probeId (n : Nat) (wr : Bool) (w : MemWidth) : UInt32 :=
   (n + (if wr then 24 else 20) + match w with
     | .b1 => 0 | .b2 => 1 | .b4 => 2 | .b8 => 3).toUInt32
 
@@ -131,7 +131,7 @@ private def probeId (n : Nat) (wr : Bool) (w : MemWidth) : UInt32 :=
     of immutable entry points with aligned, release-published pointers.
     x86 loads have acquire ordering. A miss saves all guest caller-saves.
     Slow entries are requested only when a block's CU check fails. -/
-private def resolver (st : EmitState) (owner callback table : UInt64) (slow : Bool) : EmitState :=
+def resolver (st : EmitState) (owner callback table : UInt64) (slow : Bool) : EmitState :=
   let (st, miss) := st.allocTarget
   let (st, failed) := st.allocTarget
   let ep := st.targets.epilogueCommon
@@ -159,7 +159,7 @@ private def resolver (st : EmitState) (owner callback table : UInt64) (slow : Bo
   (st.markTargetHere failed).withCb fun b =>
     emitJmpFixup (emitMov32ri (emitMov32rr b rcx rdx) rax 0xffffffff) ep
 
-private def callThunk (st : EmitState) (ir : PackedIrProg) (indirect : Bool) (dest : UInt32) : EmitState :=
+def callThunk (st : EmitState) (ir : PackedIrProg) (indirect : Bool) (dest : UInt32) : EmitState :=
   let t := st.targets
   let (st, invalid) := st.allocTarget
   let st := st.withCb fun b =>
@@ -181,14 +181,14 @@ private def callThunk (st : EmitState) (ir : PackedIrProg) (indirect : Bool) (de
     emitJmpFixup (emitMov32ri b rax ExitCode.invalidCallTarget.toUInt32) t.epilogueCommon
 
 -- The three remaining fixed slots cover reads, writes and mixed runs.
-private def runProbe (n : Nat) (access : UInt8) : UInt32 :=
+def runProbe (n : Nat) (access : UInt8) : UInt32 :=
   (n + 28 + access.toNat).toUInt32
 
 /-- RDX is the lowest virtual address, EAX the span, ECX the first PC
     and remaining debit. Only side-effect-free probes are speculative. In particular
     never translate a wider store through COW. On a miss restore the CU
     and restart at the first access in the precise single-step cache. -/
-private def emitRunProbe (st : EmitState) (access : UInt8) : EmitState :=
+def emitRunProbe (st : EmitState) (access : UInt8) : EmitState :=
   let (st, miss) := st.allocTarget
   let (st, external) := st.allocTarget
   let slow := st.targets.coldStepCore
@@ -280,12 +280,12 @@ def runtime (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × A
     emitJmpFixup (emitMov32ri b rax ExitCode.outOfCompute.toUInt32) t.epilogueCommon
   return (applyX64Rel32Fixups st.cb st.targetOffs, st.targetOffs)
 
-private def decoded (ir : PackedIrProg) (pc : Nat) : IrOpView :=
+def decoded (ir : PackedIrProg) (pc : Nat) : IrOpView :=
   match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
   | .ok i => .ofInsn i
   | .error _ => .empty
 
-private def nextBlock (ir : PackedIrProg) (pc : Nat) : BasicBlock := Id.run do
+def nextBlock (ir : PackedIrProg) (pc : Nat) : BasicBlock := Id.run do
   let mut stop := pc
   let mut cost := 0
   for _ in [:min 1023 (ir.numSlots - pc)] do
@@ -295,7 +295,7 @@ private def nextBlock (ir : PackedIrProg) (pc : Nat) : BasicBlock := Id.run do
     if stop >= ir.numSlots || ir.leaders.test stop || opcode == 0 then break
   return ⟨pc, stop, cost⟩
 
-private def successors (op : IrOpView) (stop : Nat) : List Nat :=
+def successors (op : IrOpView) (stop : Nat) : List Nat :=
   match op with
   | .exit | .empty => []
   | .ja d => [jumpTargetPc (stop-1) d]
@@ -303,7 +303,7 @@ private def successors (op : IrOpView) (stop : Nat) : List Nat :=
   | .jcc32Imm _ _ d _ | .jcc32Reg _ _ _ d => [stop, jumpTargetPc (stop-1) d]
   | _ => [stop]
 
-private def memory (st : EmitState) (pc refund : Nat) (wr : Bool) (w : MemWidth)
+def memory (st : EmitState) (pc refund : Nat) (wr : Bool) (w : MemWidth)
     (base : Reg) (off : Int16) (access : CodeBuf → CodeBuf) : EmitState :=
   let id := probeId st.targets.numSlots wr w
   st.withCb fun b =>
@@ -311,7 +311,7 @@ private def memory (st : EmitState) (pc refund : Nat) (wr : Bool) (w : MemWidth)
     let b := emitMov32ri b rcx (packColdArgs pc.toUInt32 refund.toUInt32)
     access (emitCallFixup b id)
 
-private def emitOp (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+def emitOp (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (pc refund : Nat) (op : IrOpView) (direct := false) : EmitState :=
   let t := st.targets
   let ordinary := fun (_ : Unit) => emitX64Op ir plan st pc op (refund+1) 0 false false
@@ -342,7 +342,7 @@ private def emitOp (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
   | .exit => st.withCb fun b => emitJmpFixup (emitMov32ri b rcx pc.toUInt32) t.oocPureWide
   | _ => ordinary ()
 
-private def faults (st : EmitState) : EmitState := Id.run do
+def faults (st : EmitState) : EmitState := Id.run do
   let t := st.targets
   let mut s := st
   for f in st.faultStubs do
@@ -355,7 +355,7 @@ private def faults (st : EmitState) : EmitState := Id.run do
         (((b.emitU32LE d.haltPc).emitU16LE d.cuRefund).emitU8 d.exitCode).emitU8 d.auxInfo) b
   return s
 
-private def finish (st : EmitState) (labels : Std.HashMap Nat UInt32)
+def finish (st : EmitState) (labels : Std.HashMap Nat UInt32)
     (base dst : UInt64) (helpers : Array UInt32) : ByteArray := Id.run do
   let t := st.targets
   let mut s := faults st
@@ -386,7 +386,7 @@ private def finish (st : EmitState) (labels : Std.HashMap Nat UInt32)
     bytes := Trjitt.FastByteSlab.baWriteU32LE bytes pos.toNat (dest - pos - 4)
   return bytes
 
-private def debitBlock (s : EmitState) (pc cost : Nat) : EmitState :=
+def debitBlock (s : EmitState) (pc cost : Nat) : EmitState :=
   let t := s.targets
   s.withCb fun b =>
     if pc < 0x400000 then
@@ -397,7 +397,7 @@ private def debitBlock (s : EmitState) (pc cost : Nat) : EmitState :=
     let b := emitAlu64ri32 b .add x64Cu (Int32.ofInt cost)
     emitJmpFixup (emitMov32ri b rdx pc.toUInt32) t.coldStepCore
 
-private def collectCompactBlocksLoop (ir : PackedIrProg) (n : Nat) :
+def collectCompactBlocksLoop (ir : PackedIrProg) (n : Nat) :
     Nat → Nat → Array UInt32 → Array UInt64 → Array UInt32 × Array UInt64
   | 0, _, leaders, blkMeta => (leaders, blkMeta)
   | rem + 1, pc, leaders, blkMeta =>
@@ -411,17 +411,17 @@ private def collectCompactBlocksLoop (ir : PackedIrProg) (n : Nat) :
 
 -- Only decoded ops enter this pass. Calls end blocks, so neither
 -- aliases nor a translated pointer can survive a call or a branch.
-private def written : IrOpView → Reg
+def written : IrOpView → Reg
   | .alu64Reg _ d _ | .alu64Imm _ d _ | .alu32Reg _ d _ | .alu32Imm _ d _
   | .endian _ d | .lddw d _ | .ldx _ d .. => d
   | _ => 255
 
 -- Use one out-of-range scalar for unknown. The immutable initial
 -- array is shared until the first actual alias definition.
-private def unknownDelta : Int := 32768
-private def frameRoot : Array Int := (Array.replicate 11 unknownDelta).set! 10 0
+def unknownDelta : Int := 32768
+def frameRoot : Array Int := (Array.replicate 11 unknownDelta).set! 10 0
 
-private def advanceAliases (a : Array Int) (op : IrOpView) : Array Int :=
+def advanceAliases (a : Array Int) (op : IrOpView) : Array Int :=
   let d := (written op).toNat
   if d >= 10 then a else
   let cur := a[d]!
@@ -434,18 +434,18 @@ private def advanceAliases (a : Array Int) (op : IrOpView) : Array Int :=
   if cur == next then a
   else a.set! d (if -32768 ≤ next && next ≤ 32767 then next else unknownDelta)
 
-private structure Access where
+structure MemAccess where
   base : Reg
   off : Int
   stop : Int
   mode : UInt8
 
-private def access? : IrOpView → Option Access
+def access? : IrOpView → Option MemAccess
   | .ldx w _ r o => some ⟨r, o.toInt, o.toInt + w.bytes.toNat, 1⟩
   | .stx w r _ o | .stImm w r o _ => some ⟨r, o.toInt, o.toInt + w.bytes.toNat, 2⟩
   | _ => none
 
-private structure Run where
+structure AccessRun where
   last : Nat
   lo : Int
   hi : Int
@@ -454,8 +454,8 @@ private structure Run where
 /-- Keep RDX live through ordinary arithmetic. Stop at any other
     probe (it could remap memory), scratch clobber, or base definition.
     A load into the base may itself be the last use. -/
-private def scanRun (ir : PackedIrProg) (pc refund : Nat) (first : Access) : Run := Id.run do
-  let mut run : Run := ⟨pc, first.off, first.stop, first.mode⟩
+def scanRun (ir : PackedIrProg) (pc refund : Nat) (first : MemAccess) : AccessRun := Id.run do
+  let mut run : AccessRun := ⟨pc, first.off, first.stop, first.mode⟩
   let mut cur := pc + 1
   for _ in [:refund] do
     let op := decoded ir cur
@@ -470,9 +470,9 @@ private def scanRun (ir : PackedIrProg) (pc refund : Nat) (first : Access) : Run
     cur := cur + opSlotAdvance op
   return run
 
-private def emitRunLoop (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
+def emitRunLoop (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
     (published : Option BitSet) :
-    Nat → Nat → Array Int → Run → EmitState → EmitState × IrOpView
+    Nat → Nat → Array Int → AccessRun → EmitState → EmitState × IrOpView
   | 0, _, _, _, s => (s, .empty)
   | refund+1, cur, aliases, active, st => Id.run do
     let mut run := active
@@ -517,11 +517,11 @@ private def emitRunLoop (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
     let aliases := if fixed then advanceAliases aliases op else aliases
     return emitRunLoop ir plan fixed published refund (cur + opSlotAdvance op) aliases run s
 
-private def emitCompactInsnLoop (ir : PackedIrProg) (plan : MachPlan) (cost pc : Nat)
+def emitCompactInsnLoop (ir : PackedIrProg) (plan : MachPlan) (cost pc : Nat)
     (st : EmitState) (published : Option BitSet) : EmitState × IrOpView :=
   emitRunLoop ir plan (fixedFrame4K ir.version ir.cfg) published cost pc frameRoot ⟨0, 0, 0, 0⟩ st
 
-private def emitCompactBlockLoop (ir : PackedIrProg) (plan : MachPlan) (blkMeta : Array UInt64) :
+def emitCompactBlockLoop (ir : PackedIrProg) (plan : MachPlan) (blkMeta : Array UInt64) :
     Nat → Nat → EmitState → EmitState
   | 0, _, st => st
   | rem + 1, bi, st =>

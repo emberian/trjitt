@@ -65,7 +65,7 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
       some (patchArm64Word (UInt32.ofBitVec (encodeCbz64 xTmp1 0#19)) fixupCbz64 (4 * (i + 4)) (4 * F)).toBitVec)
     (hJ : -(2 ^ 25 : Int) ≤ (J : Int) - (i + 2 : Nat) ∧ (J : Int) - (i + 2 : Nat) < 2 ^ 25)
     (hF : -(2 ^ 18 : Int) ≤ (F : Int) - (i + 4 : Nat) ∧ (F : Int) - (i + 4 : Nat) < 2 ^ 18)
-    (hw : HelperAt true base J s (storeHelperWords ver) m.extRegions.size) (hwf : EnvWf env) (hm : HostMem ver env L m T s)
+    (hw : HelperAt true base J s (storeHelperWords ver)) (hwf : EnvWf env) (hm : HostMem ver env L m T s)
     (hx : r (.GPR xCtx) s = env.ctx) (hT : (r (.GPR 29#5) s).toNat = T)
     (hlo : env.stack.base.toNat + 176 ≤ (r (.GPR 31#5) s).toNat) (hST : (r (.GPR 31#5) s).toNat ≤ T)
     (hhi : T + 160 ≤ env.stack.base.toNat + env.stack.len)
@@ -107,7 +107,7 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
   have k3 : ∀ rn, rn ≠ 31#5 → rn ≠ 30#5 → r (.GPR rn) t3 = r (.GPR rn) t1 := fun rn h1 h2 =>
     (f3.gpr rn (regBit_disj_of_ne (a := 30#5) (b := rn) (Ne.symm h2))).trans (o2 rn h1)
   have hm3 : GuestMapped ver env L m t3 :=
-    mapped_below48 (sp := r (.GPR 31#5) s) hm.mapped hwf ⟨by omega, by omega⟩ (fun a ha => mem3 a (by unfold Below48 at ha; omega))
+    mapped_below48 (sp := r (.GPR 31#5) s) hm.mapped hwf ⟨by omega, by omega⟩ (fun a ha _ => mem3 a (by unfold Below48 at ha; omega))
   have a3 : CheckSPAlignment t3 := aligned_sub s hsp t3 (-1) (sp3.trans (sub_ofInt 1 (by decide)))
   obtain ⟨kh, t4, r4, out⟩ := storeHelperAt H hserve base J T t3 g p3 f3.err a3
     (hw.of_program pr3) hwf hm3 hm.fixed
@@ -255,7 +255,7 @@ structure StoreHere (H : HostCallContract ver env sys) (L : HostLayout) (T : Nat
   serve  : ServesFaults H
   wf     : EnvWf env
   mem    : HostMem ver env L m T s
-  helper : HelperAt true base J s (storeHelperWords ver) m.extRegions.size
+  helper : HelperAt true base J s (storeHelperWords ver)
   ctx    : r (.GPR xCtx) s = env.ctx
   align  : CheckSPAlignment s
   tables : (r (.GPR 29#5) s).toNat = T

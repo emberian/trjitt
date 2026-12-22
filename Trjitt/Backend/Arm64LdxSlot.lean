@@ -79,15 +79,15 @@ theorem fetch_fixup {tgt : UInt32} {j bits : Nat} {op : BitVec 32} {kind : UInt8
 
 /-! ## The slot -/
 
-/-- One zone for the stack bytes the slow path writes. -/
-def below48Zone (sp : BitVec 64) : ZoneMap := fun a =>
-  if sp.toNat - 48 ≤ a.toNat ∧ a.toNat < sp.toNat then 1 else 0
+/-- One zone for the bytes the slow path writes. -/
+def slowZone (ctx sp : BitVec 64) : ZoneMap := fun a =>
+  if (sp.toNat - 48 ≤ a.toNat ∧ a.toNat < sp.toNat) ∨ (ctx.toNat + 0x60 ≤ a.toNat ∧ a.toNat < ctx.toNat + 0x64) then 1 else 0
 
 /-- Registers a slow access to `dst` may change. -/
 def slowRegs (dst : BitVec 5) : UInt32 := probeMask ||| regBit dst.toNat
 
 theorem Kept.frame {t : ArmState} {dst : BitVec 5} (hd : dst ≠ 31#5) (h : Kept s t (some dst)) :
-    Arm64Frame (below48Zone (r (.GPR 31#5) s)) (slowRegs dst) 1 s t := by
+    Arm64Frame (slowZone (r (.GPR xCtx) s) (r (.GPR 31#5) s)) (slowRegs dst) 1 s t := by
   have hor : ∀ x y z : UInt32, (((x ||| y) &&& z) == 0) = true → ((x &&& z) == 0) = true ∧ ((y &&& z) == 0) = true := by
     intro x y z hz
     simp only [beq_iff_eq] at hz ⊢
@@ -114,13 +114,16 @@ theorem Kept.frame {t : ArmState} {dst : BitVec 5} (hd : dst ≠ 31#5) (h : Kept
     have := self reg.toFin
     exact absurd h2 (by simpa using this)
   · exact absurd (hor _ _ _ hm).1 (by decide)
-  · refine h.mem a fun hb => ?_
-    unfold Below48 at hb
-    rw [below48Zone, ite_eq_left hb] at ha
-    exact absurd ha (by decide)
+  · refine h.mem a (fun hb => ?_) (fun hb => ?_)
+    · unfold Below48 at hb
+      rw [slowZone, ite_eq_left (.inl hb)] at ha
+      exact absurd ha (by decide)
+    · unfold Hint at hb
+      rw [slowZone, ite_eq_left (.inr hb)] at ha
+      exact absurd ha (by decide)
 
 /-- What a slow load to `dst` leaves alone: guest memory, frames and `r10`, and on the host all but
-    the scratch registers, `dst` and 48 bytes below the stack pointer. -/
+    the scratch registers, `dst`, 48 bytes below the stack pointer and the remembered ext-region index. -/
 def SlowLoaded (dst : BitVec 5) : Effect := fun st s st' t =>
   Kept s t (some dst) ∧ st'.vm.mem = st.vm.mem ∧ st'.vm.frames = st.vm.frames ∧
     st'.vm.getReg 10 = st.vm.getReg 10
@@ -153,7 +156,7 @@ theorem ldx_slot {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
       BranchSite b3 cb offs emv.helperLoadSlow (i + measureSlowLoadWords src off - 4) H 25)
     (trap : ∀ b5 : CodeBuf, b5.bytes.size = 4 * (i + measureSlowLoadWords src off - 2) →
       BranchSite b5 cb offs (emv.avLoadStubOf st.vm.pc) (i + measureSlowLoadWords src off - 2) F 18)
-    (helper : HelperAt false base H s (loadHelperWords ir.version) st.vm.mem.extRegions.size)
+    (helper : HelperAt false base H s (loadHelperWords ir.version))
     (hm : GuestMapped ir.version env L st.vm.mem s) (hwf : EnvWf env) (hL : L.Fixed st.vm.mem)
     (hx : r (.GPR xCtx) s = env.ctx) (hsp : CheckSPAlignment s)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
@@ -235,7 +238,7 @@ theorem ldx_slot {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     intro t o hk
     refine ⟨hk.err, hk.program.trans f1.prog, fun rn n1 n2 n3 n4 => (hk.gpr rn n1 n2 n3 n4).trans
       (f1.gpr rn (regBit_disj_of_ne (a := xTmp1) (b := rn) (Ne.symm n1))),
-      fun a ha => (hk.mem a (by rw [f1.sp]; exact ha)).trans (congrFun mem1 a)⟩
+      fun a ha hh => (hk.mem a (by rw [f1.sp]; exact ha) (by rw [f1.gpr _ (by decide)]; exact hh)).trans (congrFun mem1 a)⟩
   have guestLoad : GuestMem.loadWithCfg ir.cfg st.vm.mem w addr = st.vm.mem.load w addr := by
     unfold GuestMem.loadWithCfg; simp only [hg, Bool.not_false, ↓reduceIte]
   cases hv : st.vm.mem.load w addr with

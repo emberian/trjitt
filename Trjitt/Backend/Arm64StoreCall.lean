@@ -139,7 +139,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
   dsimp only at hcs
   -- the pushes and the wrap guard
   obtain ⟨k0, t0, r0, p0, in0, z0, a0, b0, mem0⟩ := storeEnter base j F s hpc herr hsp we (by omega)
-  have hm0 : GuestMapped ver env L m t0 := mapped_below48 hm hwf ⟨by omega, by omega⟩ mem0
+  have hm0 : GuestMapped ver env L m t0 := mapped_below48 hm hwf ⟨by omega, by omega⟩ (fun a h _ => mem0 a h)
   have off0 : ∀ x : BitVec 64, x.toNat < env.stack.base.toNat ∨ (r (.GPR 31#5) s).toNat ≤ x.toNat →
       t0.mem x = s.mem x := fun x hx => mem0 x (by unfold Below48; omega)
   obtain ⟨t1, c1, v1, n1⟩ := guard base (j + 4) 64 (by decide) t0 p0 in0.err
@@ -240,10 +240,32 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
         (by rw [hu3]; exact found)
       exact ⟨_, t', run2.trans (stepN_oracle H g (rl3.trans hk)), out⟩
 
+/-- An entry of the table that holds the store and takes it directly is where the guest's store goes. -/
+theorem writesTo_ext {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat} (hi : i < m.extRegions.size)
+    (hfl : (L.ext i).flags &&& 3 = 1) {v : UInt64} {w : MemWidth}
+    (hin : InRegion (L.ext i).vmAddr (L.ext i).len v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)) :
+    WritesTo L m v w ((L.ext i).hostPtr + (v.toBitVec - (L.ext i).vmAddr)) := by
+  have hr := hm.ext_rel i hi
+  obtain ⟨a, b⟩ := inRegion_nat.mp hin
+  rw [width_toNat] at b
+  have a : (L.ext i).vmAddr.toNat ≤ v.toNat := a
+  have b : v.toNat - (L.ext i).vmAddr.toNat + w.bytes.toNat ≤ (L.ext i).len.toNat := b
+  have e := ext_vm hm hi
+  have hle := hr.len_le
+  have hw := hr.writable_iff.mpr (.inl hfl)
+  have hin' : X64StoreFaultGuest.Within (m.extRegions[i]!) v w.bytes.toNat := ⟨by omega, by omega⟩
+  refine .ext i hi hw hfl b hin' ?_ (fun cfg x hc => by
+    rw [GuestStore.store_ext (GuestMapped.regions hm) hc hi x hin', ite_eq_left hw])
+  refine congrArg ((L.ext i).hostPtr + ·) (BitVec.eq_of_toNat_eq ?_)
+  have hvlt := v.toBitVec.isLt
+  have e2 : v.toBitVec.toNat = v.toNat := rfl
+  rw [BitVec.toNat_sub, BitVec.toNat_ofNat, e2, ← e]
+  omega
+
 /-- **The store helper from a slot's call target.** -/
 theorem storeHelperAt (H : HostCallContract ver env sys) (hserve : ServesFaults H) (base : BitVec 64) (j F : Nat)
     (s : ArmState) (g : HostSide) (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None)
-    (hsp : CheckSPAlignment s) (hw : HelperAt true base j s (storeHelperWords ver) m.extRegions.size)
+    (hsp : CheckSPAlignment s) (hw : HelperAt true base j s (storeHelperWords ver))
     (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (hL : L.Fixed m) (htr : TrampOk env s)
     (htab : RegionTables ver L m F s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
     (hlo : env.stack.base.toNat + 160 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
@@ -251,20 +273,36 @@ theorem storeHelperAt (H : HostCallContract ver env sys) (hserve : ServesFaults 
     (v : UInt64) (w : MemWidth) (hv : r (.GPR xTmp1) s = v.toBitVec)
     (hn : r (.GPR xTmp2) s = BitVec.ofNat 64 w.bytes.toNat) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ StoreOut ver env L m F v w s t := by
-  obtain ⟨J, u, c, wu⟩ := hw.through hpc herr (by rw [hx]; exact hm.ext_count)
-  have hmem : u.mem = s.mem := c.frame.mem_eq_of_pure
-  have sp : r (.GPR 31#5) u = r (.GPR 31#5) s := c.frame.sp
-  obtain ⟨k0, r0⟩ := c.run
-  obtain ⟨k, t, hk, out⟩ := storeHelper H hserve base J F u g c.pc c.frame.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
-    (hm.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _)) hL (htr.congr hwf (fun x _ _ => congrFun hmem x))
-    (htab.congr (fun x _ _ => congrFun hmem x)) ((c.frame.gpr _ (by decide)).trans hx)
-    ((congrArg BitVec.toNat (c.frame.gpr 29#5 (by decide))).trans hF) (by rw [sp]; exact hlo) (by rw [sp]; exact hSF) hhi v w
-    ((c.frame.gpr _ (by decide)).trans hv) ((c.frame.gpr _ (by decide)).trans hn)
-  refine ⟨_, t, (stepN_oracle H g r0).trans hk, ⟨⟨out.ret.pc.trans (c.frame.gpr _ (by decide)), out.ret.err,
-    out.ret.program.trans c.frame.prog, fun rn h1 h2 h3 h4 => (out.ret.gpr rn h1 h2 h3 h4).trans
-      (c.frame.gpr rn (regBit_disj_of_ne (a := xTmp3) (b := rn) (Ne.symm h3))),
-    fun x h1 h2 h3 => (out.ret.above x (by rw [sp]; exact h1) h2 h3).trans (congrFun hmem x)⟩, out.tramp, out.mapped⟩⟩
+  have hcs := hwf.ctx_stack
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
+  dsimp only at hcs
+  have room : env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧
+      (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len := ⟨by omega, by omega⟩
+  -- the fast path writes only below the stack pointer and the remembered index
+  have tramp' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → TrampOk env t := fun h =>
+    htr.congr hwf (fun x h1 h2 => h x (by unfold Below; omega) (by unfold Hint; rw [hx]; omega))
+  have tables' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → RegionTables ver L m F t := fun h =>
+    htab.congr (fun x h1 h2 => h x (by unfold Below; omega) (by unfold Hint; rw [hx]; omega))
+  have above' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → ∀ x : BitVec 64,
+      (r (.GPR 31#5) s).toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x :=
+    fun h x h1 h2 => h x (by unfold Below; omega) (by unfold Hint; rw [hx]; omega)
+  rcases hw.enter hpc herr hsp hm hwf hx room with ⟨k0, u, J, r0, p, wu, h⟩ | ⟨k, t, i, hk, p, hi, hin, hfl, h⟩
+  · have sp : r (.GPR 31#5) u = r (.GPR 31#5) s := h.gpr _ (by decide) (by decide)
+    obtain ⟨k, t, hk, out⟩ := storeHelper H hserve base J F u g p h.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
+      (mapped_quieted hm hwf room (hx ▸ h.mem)) hL (tramp' h.mem) (tables' h.mem)
+      ((h.gpr _ (by decide) (by decide)).trans hx) ((congrArg BitVec.toNat (h.gpr 29#5 (by decide) (by decide))).trans hF)
+      (by rw [sp]; exact hlo) (by rw [sp]; exact hSF) hhi v w (h.addr.trans hv) ((h.gpr _ (by decide) (by decide)).trans hn)
+    exact ⟨_, t, (stepN_oracle H g r0).trans hk, ⟨⟨out.ret.pc.trans (h.gpr _ (by decide) (by decide)), out.ret.err,
+      out.ret.program.trans h.program, fun rn h1 h2 h3 h4 => (out.ret.gpr rn h1 h2 h3 h4).trans (h.gpr rn h1 h3),
+      fun x h1 h2 h3 => (out.ret.above x (by rw [sp]; exact h1) h2 h3).trans (above' h.mem x h1 h2)⟩, out.tramp, out.mapped⟩⟩
+  · rw [hv, hn] at hin
+    rw [hv] at h
+    have hm' := mapped_quieted hm hwf room (hx ▸ h.mem)
+    have to := writesTo_ext hm hi (hfl rfl) hin
+    exact ⟨k, t, stepN_oracle H g hk, ⟨p, h.err, h.program, fun rn h1 _ h3 _ => h.gpr rn h1 h3, fun x h1 h2 _ => above' h.mem x h1 h2⟩,
+      tramp' h.mem, L, rfl, hL, hm', tables' h.mem, .hit (by rw [h.addr]; exact writesTo_ne_zero hm to) (by rw [h.addr]; exact to)⟩
 
+#trjitt_verify_axioms writesTo_ext
 #trjitt_verify_axioms storeHelperAt
 #trjitt_verify_axioms storeHelper
 

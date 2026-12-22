@@ -54,13 +54,13 @@ theorem host_ne_zero (hm : GuestMapped ver env L m s) (hL : L.Fixed m) {p : MemR
     pair and the helper's two. -/
 def Below48 (sp a : BitVec 64) : Prop := sp.toNat - 48 ≤ a.toNat ∧ a.toNat < sp.toNat
 
-/-- The state after the slow path, whichever way it leaves: only scratch registers, the link
-    register's saved copy below the stack and `keep`-excluded registers changed. -/
+/-- The state after the slow path, whichever way it leaves: only scratch registers and `dst`, 48 bytes
+    below the stack pointer and the remembered ext-region index changed. -/
 structure Kept (s t : ArmState) (dst : Option (BitVec 5)) : Prop where
   err     : r .ERR t = .None
   program : t.program = s.program
   gpr     : ∀ rn, rn ≠ xTmp1 → rn ≠ xTmp2 → rn ≠ xTmp3 → some rn ≠ dst → r (.GPR rn) t = r (.GPR rn) s
-  mem     : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → t.mem a = s.mem a
+  mem     : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint (r (.GPR xCtx) s) a → t.mem a = s.mem a
 
 /-- A load of width `w` through a register, without an offset. -/
 theorem stepSpec_loadWidth0 (zones : ZoneMap) (addr : BitVec 64) (w : MemWidth) (rt rn : BitVec 5)
@@ -74,19 +74,27 @@ theorem stepSpec_loadWidth0 (zones : ZoneMap) (addr : BitVec 64) (w : MemWidth) 
     refine ⟨hf, hpc, hv.trans ?_⟩
     cases w <;> simp⟩
 
-/-- The invariant survives any write confined to the slow path's stack bytes. -/
+/-- The invariant survives any write confined to the slow path's stack bytes and the remembered index. -/
 theorem mapped_below48 (hm : GuestMapped ver env L m s) (hwf : EnvWf env) {sp : BitVec 64}
     (room : env.stack.base.toNat + 48 ≤ sp.toNat ∧ sp.toNat ≤ env.stack.base.toNat + env.stack.len)
-    {t : ArmState} (hmem : ∀ a, ¬ Below48 sp a → t.mem a = s.mem a) : GuestMapped ver env L m t := by
-  refine hm.frame (fun sp' hsp' a h1 h2 => hmem a ?_) (fun j hj => hmem _ ?_)
+    {t : ArmState} (hmem : ∀ a, ¬ Below48 sp a → ¬ Hint env.ctx a → t.mem a = s.mem a) : GuestMapped ver env L m t := by
+  refine hm.frame (fun sp' hsp' a h1 h2 => hmem a ?_ ?_) (fun j hj => hmem _ ?_ ?_)
   · have hdj := (hm.owned_sep sp' hsp').2
     unfold HostSpan.disjoint at hdj
     unfold Below48
+    omega
+  · have hdj := (hm.owned_sep sp' hsp').1
+    unfold HostSpan.disjoint HostEnv.ctxSpan at hdj
+    dsimp only at hdj
+    unfold Hint
     omega
   · have hdj := hwf.ctx_stack
     unfold HostSpan.disjoint HostEnv.ctxSpan at hdj
     dsimp only at hdj
     unfold Below48
+    rw [hwf.ctx_add (by omega)]
+    omega
+  · unfold Hint
     rw [hwf.ctx_add (by omega)]
     omega
 
@@ -108,7 +116,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
     (w5 : fetch_inst (wordAddr base (i + 5)) s = some (encodeLoadWidth w dst xTmp1 0#12))
     (hH : -(2 ^ 25 : Int) ≤ (H : Int) - (i + 2 : Nat) ∧ (H : Int) - (i + 2 : Nat) < 2 ^ 25)
     (hF : -(2 ^ 18 : Int) ≤ (F : Int) - (i + 4 : Nat) ∧ (F : Int) - (i + 4 : Nat) < 2 ^ 18)
-    (hw : HelperAt false base H s (loadHelperWords ver) m.extRegions.size)
+    (hw : HelperAt false base H s (loadHelperWords ver))
     (hm : GuestMapped ver env L m s) (hwf : EnvWf env) (hL : L.Fixed m)
     (hx : r (.GPR xCtx) s = env.ctx)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
@@ -171,16 +179,18 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
     rw [show (16 : Int) * (-1) = -16 by decide, show BitVec.ofInt 64 (-16) = -16#64 by decide,
       ← BitVec.sub_eq_add_neg]))
   obtain ⟨kh, t4, r4, ret, ans⟩ := loadHelperAt ver base H t3 p3 f3.err a3 (by rw [sp3, n16]; omega)
-    (hw.of_program pr3) (by rw [x3]; exact hm3.ext_count)
-    (tables_after hm3 hwf hL x3 (sp := r (.GPR 31#5) t3) (by rw [sp3, n16]; omega))
-  rw [v3, k3 xTmp2 (by decide) (by decide), n1, ← placed_entries] at ans
+    (hw.of_program pr3) hm3 hwf hL x3 v w v3 ((k3 xTmp2 (by decide) (by decide)).trans n1)
   have pr4 : t4.program = s.program := ret.program.trans pr3
   have sp4 : r (.GPR 31#5) t4 = r (.GPR 31#5) s - 16#64 :=
     (ret.gpr _ (by decide) (by decide) (by decide)).trans sp3
   have saved : read_mem_bytes 16 (r (.GPR 31#5) t4) t4 =
       (v.toBitVec ++ r (.GPR 30#5) s).cast (by decide) := by
     rw [sp4, read_congr (s := t2) (by decide) (fun k hk => (ret.mem _ (by
-      unfold Below; rw [sp3, add_toNat (by rw [n16]; omega), n16]; omega)).trans (congrFun m3 _)),
+      unfold Below; rw [sp3, add_toNat (by rw [n16]; omega), n16]; omega) (by
+      have hdj := hwf.ctx_stack
+      unfold HostSpan.disjoint HostEnv.ctxSpan at hdj
+      dsimp only at hdj
+      unfold Hint; rw [x3, add_toNat (by rw [n16]; omega), n16]; omega)).trans (congrFun m3 _)),
       read_congr (by decide) (fun k _ => congrFun m2 _)]
     exact read16_write16_same _ _ _ (by rw [n16]; omega)
   obtain ⟨t5, r5, p5, er5, g5, sp5, a5, b5, o5, m5⟩ := pop base (i + 3) 30#5 xTmp3 (by decide) (by decide)
@@ -195,7 +205,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
     omega
   have ans5 := (o5 xTmp1 (by decide) (by decide) (by decide)).trans ans
   have kept5 : Kept s t5 none := by
-    refine ⟨er5, pr5, fun rn h1 h2 h3 _ => ?_, fun a ha => ?_⟩
+    refine ⟨er5, pr5, fun rn h1 h2 h3 _ => ?_, fun a ha hh => ?_⟩
     · by_cases q0 : rn = 31#5
       · subst q0; exact sp5'
       by_cases q1 : rn = 30#5
@@ -203,7 +213,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
       exact (o5 rn q0 q1 h3).trans ((ret.gpr rn h1 h2 h3).trans ((k3 rn q0 q1).trans
         (g1.gpr rn (regBit_disj_of_ne (a := xTmp2) (b := rn) (Ne.symm h2)))))
     · unfold Below48 at ha
-      refine (congrFun m5 a).trans ((ret.mem a ?_).trans ((congrFun m3 a).trans (mem2 a (by omega))))
+      refine (congrFun m5 a).trans ((ret.mem a ?_ (by rw [x3, ← hx]; exact hh)).trans ((congrFun m3 a).trans (mem2 a (by omega))))
       unfold Below; rw [sp3, n16]; omega
   obtain ⟨k1, run1⟩ := c1.run
   have run5 := ((((run1.trans (.succ r2 (.zero _))).trans r3).trans r4).trans (.succ r5 (.zero _)))
@@ -215,7 +225,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
   have all6 : ∀ rn, r (.GPR rn) t6 = r (.GPR rn) t5 := fun rn => f6.gpr rn (by simp)
   have kept6 : Kept s t6 none := ⟨f6.err, f6.prog.trans pr5,
     fun rn h1 h2 h3 h4 => (all6 rn).trans (kept5.gpr rn h1 h2 h3 h4),
-    fun a ha => (congrFun f6.mem_eq_of_pure a).trans (kept5.mem a ha)⟩
+    fun a ha hh => (congrFun f6.mem_eq_of_pure a).trans (kept5.mem a ha hh)⟩
   have served := load_served hm hL w v
   revert served ans5
   cases (if 2 ^ 64 ≤ v.toBitVec.toNat + (BitVec.ofNat 64 w.bytes.toNat - 1#64).toNat then none
@@ -245,8 +255,8 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
       ⟨f7.err, f7.prog.trans kept6.program, fun rn h1 h2 h3 h4 =>
         (f7.gpr rn (regBit_disj_of_ne (a := dst) (b := rn) (fun he => h4 (by rw [he])))).trans
           (kept6.gpr rn h1 h2 h3 (by simp)),
-        fun a ha => (congrFun f7.mem_eq_of_pure a).trans (kept6.mem a ha)⟩, ?_⟩
-    have hm6 := mapped_below48 hm hwf room kept6.mem
+        fun a ha hh => (congrFun f7.mem_eq_of_pure a).trans (kept6.mem a ha hh)⟩, ?_⟩
+    have hm6 := mapped_below48 hm hwf room (hx ▸ kept6.mem)
     have a6 : r (.GPR xTmp1) t6 = p.2 + BitVec.ofNat 64 (v.toNat - p.1.vaddr.toNat) :=
       (all6 _).trans (ans5.trans hhost)
     rw [d7, a6]

@@ -75,6 +75,15 @@ variable {base ctx sp ret fb : BitVec 64} {b bCom cb : CodeBuf} {offs : Array UI
 
 local notation "img" => applyArm64Fixups cb offs
 
+/-- What the C caller reads after a halt, with the exit code as the raw word in the context. `haltRel` is
+    the case of a guest exit code; a host that aborts a syscall may leave any nonzero word. -/
+def HaltWord (ctx sp ret : BitVec 64) (ec : BitVec 32) (vm : VmState) (s : ArmState) : Prop :=
+  r .ERR s = .None ∧ r .PC s = ret ∧ r (.GPR 31#5) s = sp ∧ contextRegs ctx s vm ∧
+  read_mem_bytes 4 (ctx + 96#64) s = ec ∧ read_mem_bytes 8 (ctx + 192#64) s = BitVec.ofNat 64 vm.pc
+
+theorem haltWord_code {code : ExitCode} {vm : VmState} :
+    HaltWord ctx sp ret code.toUInt32.toBitVec vm s ↔ haltRel ctx sp ret code vm s := Iff.rfl
+
 /-- The common epilogue is at word `iCom` of the final code. -/
 structure Epilogue (bCom cb : CodeBuf) (iCom : Nat) : Prop where
   wf  : CodeBufFixupsWf bCom
@@ -82,12 +91,12 @@ structure Epilogue (bCom cb : CodeBuf) (iCom : Nat) : Prop where
   ext : CodeBufExtends (emitCommonEpilogueToBuf bCom) cb
 
 /-- **The common epilogue.** -/
-theorem common_halt (E : Epilogue bCom cb iCom) {code : ExitCode} {vm : VmState}
+theorem common_halt (E : Epilogue bCom cb iCom) {ec : BitVec 32} {vm : VmState}
     (hat : AtWord base img iCom s) (hb : Boundary s { vm := vm } 0) (hc : r (.GPR xCtx) s = ctx)
     (hf : r (.GPR 29#5) s = fb) (C : Caller ctx sp ret fb s.mem)
-    (hcode : Memory.read_bytes 4 (ctx + 96#64) s.mem = code.toUInt32.toBitVec)
+    (hcode : Memory.read_bytes 4 (ctx + 96#64) s.mem = ec)
     (hpc : Memory.read_bytes 8 (ctx + 192#64) s.mem = BitVec.ofNat 64 vm.pc) :
-    ∃ k t, StepN arm64HostMachine k s t ∧ haltRel ctx sp ret code vm t ∧ CtxKept ctx s.mem t := by
+    ∃ k t, StepN arm64HostMachine k s t ∧ HaltWord ctx sp ret ec vm t ∧ CtxKept ctx s.mem t := by
   have h1 := C.ctxHi
   have h2 := C.fbHi
   have h3 := C.apart
@@ -138,7 +147,7 @@ theorem entry_halt (E : Epilogue bCom cb iCom) {code : ExitCode} {vm : VmState} 
     unfold Spares; decide
   have other : ∀ rn ∈ ([xCtx, 29#5, xCu] : List (BitVec 5)), Spares (0 ||| regBit xTmp1.toNat ||| 0) rn := by
     unfold Spares; decide
-  obtain ⟨k', t, hk', hh, _⟩ := common_halt E (code := code) (vm := vm) at3
+  obtain ⟨k', t, hk', hh, _⟩ := common_halt E (ec := code.toUInt32.toBitVec) (vm := vm) at3
     ⟨er3, (g3 _ (other _ (by simp))).trans hb.2.1, fun j => (g3 _ (key j)).trans (hb.2.2 j)⟩
     ((g3 _ (other _ (by simp))).trans hc) ((g3 _ (other _ (by simp))).trans hf)
     (by rw [m3]; exact C.write (d := 96) (by omega) _)
@@ -431,7 +440,7 @@ theorem fault_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {aux : B
       ∃ k t, StepN arm64HostMachine k s t ∧ haltRel ctx sp ret code vm t ∧ CtxKept ctx M t := by
     intro m M u ⟨k, hk⟩ ha he hg hm1 hm2 hcu hmem hC r1 r2
     subst hmem
-    obtain ⟨k', t, hk', hh, hkeep⟩ := common_halt Ep (code := code) (vm := vm) ha
+    obtain ⟨k', t, hk', hh, hkeep⟩ := common_halt Ep (ec := code.toUInt32.toBitVec) (vm := vm) ha
       ⟨he, by rw [hcu, cu0, hb.2.1]; simp only [BitVec.sub_zero]
               rw [show BitVec.ofNat 64 refund.toNat = refund.setWidth 64 from
                 BitVec.eq_of_toNat_eq (by simp only [BitVec.toNat_ofNat, BitVec.toNat_setWidth])]
@@ -549,17 +558,17 @@ theorem fault_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {aux : B
 
 /-- **An aborted syscall reaches the C caller.** Its stub's table entry says `syscallAbort`, and the
     dispatcher keeps the exit code the syscall left in the context, whichever it is. -/
-theorem abort_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {code : ExitCode} {vm : VmState}
+theorem abort_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {ec : BitVec 32} {vm : VmState}
     (Ep : Epilogue bCom cb iCom) (h : Here base img b i s) (ext : CodeBufExtends (emitArm64FaultTableHelper b ft ep) cb)
     (site : BranchSite b cb offs ft i jt 18) (L : Link cb offs ep i 22 iCom 25) (hpc32 : vm.pc < 2 ^ 32)
     (hb : Boundary s { vm := vm } refund.toNat) (hc : r (.GPR xCtx) s = ctx) (hf : r (.GPR 29#5) s = fb)
     (C : Caller ctx sp ret fb s.mem) (hidx : r (.GPR xTmp1) s = BitVec.ofNat 64 idx)
-    (hcode : Memory.read_bytes 4 (ctx + 96#64) s.mem = code.toUInt32.toBitVec)
+    (hcode : Memory.read_bytes 4 (ctx + 96#64) s.mem = ec)
     (E : EntryAt s.mem (wordAddr base jt + BitVec.ofNat 64 (8 * idx)) (BitVec.ofNat 32 vm.pc) refund 7#8 0#8)
     (hi : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ 2 ^ 64)
     (apart : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ ctx.toNat ∨
       ctx.toNat + 0x118 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat) :
-    ∃ k t, StepN arm64HostMachine k s t ∧ haltRel ctx sp ret code vm t := by
+    ∃ k t, StepN arm64HostMachine k s t ∧ HaltWord ctx sp ret ec vm t := by
   have h1 := C.ctxHi
   rw [helper_eq] at ext
   have small : ∀ b' : CodeBuf, CodeBufExtends b' cb → b'.bytes.size < 2 ^ 32 :=
@@ -623,7 +632,7 @@ theorem abort_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {code : 
   have hm : u.mem = _ := fb'.mem_eq_of_pure.trans w7.mem
   have s96 : (ctx + 96#64).toNat = ctx.toNat + 96 := add_nat (i := 96) (by omega)
   have s192 : (ctx + 192#64).toNat = ctx.toNat + 192 := add_nat (i := 192) (by omega)
-  obtain ⟨k', t, hk', hh, _⟩ := common_halt Ep (code := code) (vm := vm) ha
+  obtain ⟨k', t, hk', hh, _⟩ := common_halt Ep (ec := ec) (vm := vm) ha
     ⟨fb'.err, by
       rw [all, h7'.frame.gpr _ (by simp), o6 _ (by decide), h5'.frame.gpr _ (by simp), same _ (by decide), cu0, hb.2.1]
       simp only [BitVec.sub_zero]

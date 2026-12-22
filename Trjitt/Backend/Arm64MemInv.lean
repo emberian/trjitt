@@ -80,7 +80,7 @@ theorem memInv_quiet (hq : Quiet st s st' t) (h : MemInv ver arena env fixed cal
   exact hg.congr h.site.wf hmem
 
 /-- **A slow load preserves the invariant**: the 48 stack bytes it writes lie below every saved
-    caller frame, and off the context and the guest regions. -/
+    caller frame, and the remembered ext-region index is not a field the invariant reads. -/
 theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
     (hq : SlowLoaded (gprOf dst) st s st' t) (h : MemInv ver arena env fixed calls fb ret st s) :
     MemInv ver arena env fixed calls fb ret st' t := by
@@ -88,7 +88,12 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
   obtain ⟨L, hp, hL, hg, htab, htr⟩ := h.mapped
   have hsr := h.stackRoom
   have htp := h.site.top
-  have hg' := mapped_below48 hg h.site.wf ⟨by omega, by omega⟩ hk.mem
+  have hx0 : r (.GPR xCtx) s = env.ctx := h.inv.ctx.1.trans h.site.ctx
+  have kept : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a := hx0 ▸ hk.mem
+  have hcs := h.site.wf.ctx_stack
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
+  dsimp only at hcs
+  have hg' := mapped_below48 hg h.site.wf ⟨by omega, by omega⟩ kept
   have hsp := h.sp_toNat
   have hroom := h.room
   have hfb := fb.isLt
@@ -100,34 +105,28 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
         x ≠ xTmp1 ∧ x ≠ xTmp2 ∧ x ≠ xTmp3 ∧ x ≠ sbpfGpr d.val := by decide
     obtain ⟨n1, n2, n3, n4⟩ := key ⟨dst.toNat, hd⟩ rn hrn
     exact hk.gpr rn n1 n2 n3 (fun he => n4 (by injection he))
-  -- every byte at or above the stack pointer
+  -- every byte of the native stack at or above the stack pointer
+  have hst := h.site.wf.stack_canon
+  unfold HostSpan.canonicalLa48 la48UserLimit at hst
   have up : ∀ (a : BitVec 64) (n : Nat), n < 2 ^ 64 → (r (.GPR 31#5) s).toNat ≤ a.toNat →
-      a.toNat + n ≤ 2 ^ 64 → read_mem_bytes n a t = read_mem_bytes n a s := by
+      a.toNat + n ≤ env.stack.base.toNat + env.stack.len → read_mem_bytes n a t = read_mem_bytes n a s := by
     intro a n hn h1 h2
-    refine read_congr hn (fun k hkn => hk.mem _ ?_)
-    unfold Below48
-    rw [add_toNat (by omega)]
-    omega
-  -- bytes off the native stack
-  have off : ∀ a : BitVec 64, (a.toNat < env.stack.base.toNat ∨ env.stack.base.toNat + env.stack.len ≤ a.toNat) →
-      t.mem a = s.mem a := by
-    intro a ha
-    refine hk.mem a ?_
-    unfold Below48
-    omega
-  have hcs := h.site.wf.ctx_stack
-  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
-  dsimp only at hcs
-  have hctx : ∀ d, d + 8 ≤ 0x118 →
+    refine read_congr hn (fun k hkn => kept _ ?_ ?_)
+    · unfold Below48; rw [add_toNat (by omega)]; omega
+    · unfold Hint; rw [add_toNat (by omega)]; omega
+  -- the context's fields behind the exit code
+  have ctxm : ∀ d, 0x64 ≤ d → d < 0x118 → t.mem (env.ctx + BitVec.ofNat 64 d) = s.mem (env.ctx + BitVec.ofNat 64 d) := by
+    intro d h1 h2
+    refine kept _ ?_ ?_
+    · unfold Below48; rw [h.site.wf.ctx_add (by omega)]; omega
+    · unfold Hint; rw [h.site.wf.ctx_add (by omega)]; omega
+  have hctx : ∀ d, 0x64 ≤ d → d + 8 ≤ 0x118 →
       read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 d) t =
         read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 d) s := by
-    intro d hd8
-    refine read_congr (by decide) (fun k hkn => off _ ?_)
-    have hdj := h.site.wf.ctx_stack
-    unfold HostSpan.disjoint HostEnv.ctxSpan at hdj
-    dsimp only at hdj
-    rw [h.site.ctx, BitVec.add_assoc, ← BitVec.ofNat_add, h.site.wf.ctx_add (by omega)]
-    omega
+    intro d hd hd8
+    refine read_congr (by decide) (fun k hkn => ?_)
+    rw [h.site.ctx, BitVec.add_assoc, ← BitVec.ofNat_add]
+    exact ctxm _ (by omega) (by omega)
   have hsync : ∀ rid, RegionBytesSynced (arena.regionPtr rid) (getRegion st.vm.mem rid) t := by
     intro rid k hkn
     have := hg'.flat_sync rid k hkn
@@ -151,9 +150,9 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
   have inv' : Arm64Rel.Inv arena fixed calls fb ret st' t := by
     unfold Arm64Rel.Inv
     rw [hm, hfr, h10]
-    refine ⟨⟨(reg 0#5 (by decide)).trans c0, (hctx 104 (by omega)).trans c1, (hctx 112 (by omega)).trans c2,
-        (hctx 120 (by omega)).trans c3, (hctx 128 (by omega)).trans c4, (hctx 136 (by omega)).trans c5,
-        (hctx 144 (by omega)).trans c6, (hctx 152 (by omega)).trans c7, (hctx 160 (by omega)).trans c8⟩,
+    refine ⟨⟨(reg 0#5 (by decide)).trans c0, (hctx 104 (by omega) (by omega)).trans c1, (hctx 112 (by omega) (by omega)).trans c2,
+        (hctx 120 (by omega) (by omega)).trans c3, (hctx 128 (by omega) (by omega)).trans c4, (hctx 136 (by omega) (by omega)).trans c5,
+        (hctx 144 (by omega) (by omega)).trans c6, (hctx 152 (by omega) (by omega)).trans c7, (hctx 160 (by omega) (by omega)).trans c8⟩,
       ⟨g1, g2, hsync .rodata, g4, g5, hsync .stack, g7, g8, hsync .heap, g10, g11, hsync .input⟩,
       fun hcl => (reg xCallDepth (by decide)).trans (hdepth hcl), (reg xFrameTop (by decide)).trans htop,
       (reg 29#5 (by decide)).trans hfp, (reg 31#5 (by decide)).trans hsp', fun j hj => ?_, fun j hj => ?_⟩
@@ -170,8 +169,8 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
         exact (slot (j + 1) (by omega) 48 (by omega)).trans hl
   refine ⟨inv', h.site, by rw [hfr]; exact h.room, L, hp, ?_⟩
   rw [hm]
-  exact ⟨hL, hg', htab.congr (fun x h1 _ => hk.mem x (by unfold Below48; omega)),
-    htr.congr h.site.wf (fun x h1 h2 => off x (by omega))⟩
+  exact ⟨hL, hg', htab.congr (fun x h1 _ => kept x (by unfold Below48; omega) (by unfold Hint; omega)),
+    htr.congr h.site.wf (fun x h1 h2 => kept x (by unfold Below48; omega) (by unfold Hint; omega))⟩
 
 /-- **A slow store preserves the invariant.** The host callback may move ext regions, and the helper may
     refill the region tables; saved caller frames and the flat regions stay. -/
@@ -246,7 +245,7 @@ theorem memInv_stored {L : HostLayout} (hL : ∀ rid, L.flatPtr rid = arena.regi
 /-- The invariant gives a store slot everything but the host's promise and the helper's code. -/
 theorem MemInv.storeHere {sys : SyscallHandler} {H : HostCallContract ver env sys} {base : BitVec 64} {J : Nat}
     (h : MemInv ver arena env fixed calls fb ret st s) (hs : ServesFaults H)
-    (hw : HelperAt true base J s (storeHelperWords ver) st.vm.mem.extRegions.size) :
+    (hw : HelperAt true base J s (storeHelperWords ver)) :
     ∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧ StoreHere H L fb.toNat base J st.vm.mem s := by
   obtain ⟨L, hp, hm⟩ := h.mapped
   exact ⟨L, hp, hs, h.site.wf, hm, hw, h.inv.ctx.1.trans h.site.ctx, h.spAligned, congrArg BitVec.toNat h.inv.fp,

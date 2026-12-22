@@ -1,0 +1,618 @@
+import Trjitt.Backend.X64RunSlots
+import Trjitt.Backend.X64OpSimFused
+import Trjitt.Backend.X64DriverTotal
+
+/-!
+# A block of x86-64 slots with its branches
+
+`Slots` is the emission of a run of slots, state by state. `slots_of_run` shows that one slice of
+`emitX64SliceBody` is such a run, and `Slots.append` joins slices. A `Slots` run of straight-line
+slots is a `Straight` layout (`Slots.straight`).
+
+`slot_step` simulates one slot at any place in the run, branches included: the host ends at the next
+slot of the run, or at the label of the branch target with the unused debit returned, or the guest
+halts and the host is at a trap stub. `run_block` chains it.
+-/
+
+namespace Trjitt.Backend.X64BlockRun
+
+open ZellicX86
+open Trjitt.Sbpf Trjitt.Ir
+open Trjitt.Tactics Trjitt.Tactics.FrameSpec
+open Trjitt.Emit.X64Encoder Trjitt.Emit.MemAndCallSim
+open Trjitt.Backend Trjitt.Backend.X64IsaLemmas
+open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep
+open Trjitt.Backend.X64Rel Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites
+open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal
+open Trjitt.Backend.X64OpSim (SpanStep)
+open Trjitt.Backend.X64OpSimTrap (FaultStubEntry TrapStep)
+open Trjitt.Backend.X64OpSimAluAll Trjitt.Backend.X64OpSimDivMacro Trjitt.Backend.X64RunKit
+open Trjitt.Backend.X64CondBranch Trjitt.Backend.X64OpSimLatch Trjitt.Backend.X64OpSimFused
+open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64SlowSite Trjitt.Backend.X64OpSimMem
+open Trjitt.Backend.X64OpSimSlow Trjitt.Backend.X64RunSlots
+open Trjitt.Backend.Arm64SliceSim (cu_pos_of_funded cu_pred_toInt)
+
+/-! ## The slots of a block -/
+
+/-- The conditional branches, with the operand ranges the decoder guarantees. -/
+inductive JccOp : IrOpView → Int16 → Prop
+  | imm64 (c : JmpCond) (l : Sbpf.Reg) (off : Int16) (imm : Int32) (hl : l.toNat < 11) :
+      JccOp (.jcc64Imm c l off imm) off
+  | imm32 (c : JmpCond) (l : Sbpf.Reg) (off : Int16) (imm : Int32) (hl : l.toNat < 11) :
+      JccOp (.jcc32Imm c l off imm) off
+  | reg64 (c : JmpCond) (l r : Sbpf.Reg) (off : Int16) (hl : l.toNat < 11) (hr : r.toNat < 11) :
+      JccOp (.jcc64Reg c l r off) off
+  | reg32 (c : JmpCond) (l r : Sbpf.Reg) (off : Int16) (hl : l.toNat < 11) (hr : r.toNat < 11) :
+      JccOp (.jcc32Reg c l r off) off
+
+theorem regOk_of_lt {r : Sbpf.Reg} (h : r.toNat < 11) : RegOk r := by
+  by_cases h10 : r.toNat < 10
+  · exact .inl h10
+  · exact .inr (UInt8.toNat_inj.mp (by show r.toNat = 10; omega))
+
+theorem cmpRho_lt {l r : Sbpf.Reg} (hl : l.toNat < 11) (hr : r.toNat < 11) : (cmpRho l r).toNat < 11 := by
+  unfold cmpRho; split <;> assumption
+
+theorem JccOp.any {op : IrOpView} {off : Int16} (h : JccOp op off) (vm : VmState) :
+    ∃ cond cmp rho tkn, JccAny vm op cond off cmp rho tkn ∧ rho.toNat < 11 := by
+  cases h with
+  | imm64 c l _ imm hl => exact ⟨_, _, _, _, .imm64 c l off imm, hl⟩
+  | imm32 c l _ imm hl => exact ⟨_, _, _, _, .imm32 c l off imm, hl⟩
+  | reg64 c l r _ hl hr => exact ⟨_, _, _, _, .reg64 c l r off (regOk_of_lt hl) (regOk_of_lt hr), cmpRho_lt hl hr⟩
+  | reg32 c l r _ hl hr => exact ⟨_, _, _, _, .reg32 c l r off (regOk_of_lt hl) (regOk_of_lt hr), cmpRho_lt hl hr⟩
+
+/-- An eight-byte frame access that the vector plan does not keep in a register. -/
+def FrameHome (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → Prop
+  | .fastFrameLoad .b8 .. | .fastFrameStoreReg .b8 .. => (X64Xmm.hint xmm pc).frame = 0
+  | _ => True
+
+/-- The slots of a block that `slot_step` covers. -/
+inductive BlockOp (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → Prop
+  | run {op : IrOpView} (h : RunOp fast F op) (hx : FrameHome xmm pc op) : BlockOp fast F xmm pc op
+  | jcc {op : IrOpView} {off : Int16} (h : JccOp op off) : BlockOp fast F xmm pc op
+  | fused (w32 isImm : Bool) (op : AluOp) (cond : JmpCond) (d : Fin 10) (src : Sbpf.Reg) (off : Int16)
+      (aluImm cmpImm : Int32) (hok : fusedOpOk w32 isImm op = true) (hs : isImm = false → src.toNat < 11) :
+      BlockOp fast F xmm pc (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src off aluImm cmpImm)
+  | ja (off : Int16) : BlockOp fast F xmm pc (.ja off)
+
+/-- `BlockOp` as a fragment of a slice. -/
+def blockFrag (fast : Bool) (F : Nat) : Frag := fun _ env pc op => BlockOp fast F env.xmm pc op
+
+/-- A covered slot in front of `ePc`. -/
+def InBlock (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (ePc pc : Nat) (op : IrOpView) : Prop :=
+  pc < ePc ∧ BlockOp fast F xmm pc op
+
+/-- A slot that can hand on to the one behind it. -/
+def Falls : IrOpView → Prop
+  | .ja _ | .exit => False
+  | _ => True
+
+theorem RunOp.falls {fast : Bool} {F : Nat} {op : IrOpView} (h : RunOp fast F op) : Falls op := by
+  cases h with
+  | alu h _ => cases h <;> trivial
+  | div h _ => cases h <;> trivial
+  | _ => trivial
+
+theorem RunOp.cost {fast : Bool} {F : Nat} {op : IrOpView} (h : RunOp fast F op) : opCuMax op = 1 := by
+  cases h with
+  | alu h _ => cases h <;> rfl
+  | div h _ => cases h <;> rfl
+  | _ => rfl
+
+/-- **A slot of a hot slice is emitted by `emitX64Op`**, whichever arm of the slice loop it takes. -/
+theorem sliceOp_block {fast : Bool} {F : Nat} {ir : PackedIrProg} {env : SliceEnv} {pc cu : Nat}
+    (s : EmitState) (hlt : pc < env.endPc) (hslow : env.forceSlowWin = false)
+    (h : BlockOp fast F env.xmm pc (ir.getSlot pc)) :
+    sliceOp ir env pc cu s.toEmitTasks s.cb =
+      emitX64Op ir env.plan s pc (ir.getSlot pc) env.blockMaxCu cu env.win0Spilled env.win1Spilled
+        false none := by
+  rcases s with ⟨tk, b⟩
+  unfold sliceOp
+  rw [emitX64SliceBody.go]
+  simp only [ge_iff_le, Nat.not_le.mpr hlt, ↓reduceIte, hslow]
+  generalize ir.getSlot pc = op at h
+  cases h with
+  | run h hx =>
+    cases h with
+    | alu h _ =>
+      cases h with
+      | reg64 op d src hp => cases op <;> first | exact hp.elim | rfl
+      | reg32 op d src hp => cases op <;> first | exact hp.elim | rfl
+      | imm64 op d imm hp => cases op <;> first | exact hp.elim | rfl
+      | imm32 op d imm hp => cases op <;> first | exact hp.elim | rfl
+      | lddw => rfl
+      | endian => rfl
+    | div h _ =>
+      cases h with
+      | reg64 sg q d src => cases sg <;> cases q <;> rfl
+      | reg32 sg q d src => cases sg <;> cases q <;> rfl
+      | imm64 sg q d imm => cases sg <;> cases q <;> rfl
+      | imm32 sg q d imm => cases sg <;> cases q <;> rfl
+    | ldx => rfl
+    | stx => rfl
+    | stImm => rfl
+    | frameLoad w d off _ _ =>
+      cases w with
+      | b8 =>
+        have hx : (X64Xmm.hint env.xmm pc).frame = 0 := hx
+        simp only [hx, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]; rfl
+      | _ => rfl
+    | frameStoreReg w r off _ _ _ =>
+      cases w with
+      | b8 =>
+        have hx : (X64Xmm.hint env.xmm pc).frame = 0 := hx
+        simp only [hx, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]; rfl
+      | _ => rfl
+    | frameStoreImm => rfl
+  | jcc h => cases h <;> rfl
+  | fused => rfl
+  | ja => rfl
+
+/-! ## The emission of a run -/
+
+section Emission
+variable (ir : PackedIrProg) (plan : MachPlan) (bmax : Nat) (w0 w1 : Bool) (Q : Nat → IrOpView → Prop)
+
+/-- The state behind slot `pc`, emitted from `s` with `cu` units of the block debit used. -/
+abbrev slotOut (pc cu : Nat) (s : EmitState) : EmitState :=
+  emitX64Op ir plan s pc (ir.getSlot pc) bmax cu w0 w1 false none
+
+/-- `len` slots emitted one after the other, from state `s` at `pc` with `cu` units used to state `e`
+    at `pcE` with `cuE` units used. -/
+inductive Slots : EmitState → Nat → Nat → EmitState → Nat → Nat → Nat → Prop
+  | nil (s : EmitState) (pc cu : Nat) : Slots s pc cu s pc cu 0
+  | cons {s e : EmitState} {pc cu pcE cuE len : Nat} :
+      Q pc (ir.getSlot pc) → pc < ir.numSlots →
+      Slots (slotOut ir plan bmax w0 w1 pc cu s) (pc + (ir.getSlot pc).slotSpan)
+        (cu + opCuMax (ir.getSlot pc)) e pcE cuE len →
+      Slots s pc cu e pcE cuE (len + 1)
+
+end Emission
+
+variable {ir : PackedIrProg} {plan : MachPlan} {bmax : Nat} {w0 w1 : Bool} {Q : Nat → IrOpView → Prop}
+  {s e : EmitState} {pc cu pcE cuE len : Nat}
+
+theorem Slots.append (h : Slots ir plan bmax w0 w1 Q s pc cu e pcE cuE len) :
+    ∀ {e' : EmitState} {pcE' cuE' len' : Nat}, Slots ir plan bmax w0 w1 Q e pcE cuE e' pcE' cuE' len' →
+      Slots ir plan bmax w0 w1 Q s pc cu e' pcE' cuE' (len' + len) := by
+  induction h with
+  | nil => exact fun h => h
+  | cons hq hlt _ ih => exact fun h => .cons hq hlt (ih h)
+
+theorem Slots.mono {Q' : Nat → IrOpView → Prop} (hQ : ∀ pc op, Q pc op → Q' pc op)
+    (h : Slots ir plan bmax w0 w1 Q s pc cu e pcE cuE len) : Slots ir plan bmax w0 w1 Q' s pc cu e pcE cuE len := by
+  induction h with
+  | nil => exact .nil _ _ _
+  | cons hq hlt _ ih => exact .cons (hQ _ _ hq) hlt ih
+
+theorem Slots.walk (B : Nat) (h : Slots ir plan bmax w0 w1 Q s pc cu e pcE cuE len) : Walk B s e := by
+  induction h with
+  | nil => exact Walk.refl _ _
+  | cons _ _ _ ih => exact (inferInstance : Walk B _ (slotOut _ _ _ _ _ _ _ _)).trans ih
+
+theorem Slots.cu_le (h : Slots ir plan bmax w0 w1 Q s pc cu e pcE cuE len) : cu ≤ cuE := by
+  induction h with
+  | nil => exact Nat.le_refl _
+  | cons _ _ _ ih => omega
+
+/-- **One slice of the emitter is a run of slots.** The loop of `emitX64SliceBody` over a run that
+    reaches the end of the slice emits exactly those slots and stops. -/
+theorem slots_of_run {fast : Bool} {F : Nat} {env : SliceEnv} (hslow : env.forceSlowWin = false)
+    (hr : Run (blockFrag fast F) ir env pc cu pcE cuE len) (hend : env.endPc ≤ pcE) :
+    ∀ (fuel : Nat) (s : EmitState), env.endPc - pc < fuel →
+      Slots ir env.plan env.blockMaxCu env.win0Spilled env.win1Spilled (InBlock fast F env.xmm env.endPc) s pc cu
+        (goE ir env pc cu fuel s.toEmitTasks s.cb) pcE cuE len := by
+  induction hr with
+  | nil pc cu =>
+    intro fuel s _
+    rw [go_done ir env pc cu fuel _ _ hend]
+    exact .nil _ _ _
+  | @cons pc cu pcE cuE len hlt hnum hfrag _ ih =>
+    intro fuel s hf
+    obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
+    have hp := slotSpan_pos (ir.getSlot pc)
+    rw [go_succ ir env pc cu f _ _ hlt, opSlotAdvance_eq_slotSpan, sliceOp_block s hlt hslow hfrag]
+    exact .cons ⟨hlt, hfrag⟩ hnum (ih hend f _ (by omega))
+
+/-- `emitX64SliceBody` over a run is a `Slots` run from the state it is entered with. -/
+theorem sliceBody_slots {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {sPc ePc : Nat} (s : EmitState)
+    (hr : Run (blockFrag fast F) ir ⟨plan, ePc, bmax, w0, w1, false, xmm⟩ sPc cu pcE cuE len)
+    (hend : ePc ≤ pcE) :
+    Slots ir plan bmax w0 w1 (InBlock fast F xmm ePc) s sPc cu
+      (emitX64SliceBody ir plan s sPc ePc bmax cu w0 w1 false xmm) pcE cuE len := by
+  rw [emitX64SliceBody_eq]
+  exact slots_of_run (env := ⟨plan, ePc, bmax, w0, w1, false, xmm⟩) rfl hr hend _ s (by simp only; omega)
+
+/-! ## Where the run sits in the final buffer -/
+
+/-- A guest jump target in the final table: its id is reserved, bound to an instruction boundary inside
+    the image, and an offset the emission already knew at `S0` is the final one. -/
+structure JumpOk (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (B : Nat) (S0 : EmitState) (id : UInt32) :
+    Prop where
+  fixed  : id.toNat < B
+  lt     : id.toNat < offs.size
+  valid  : ValidX64TargetOff cb offs[id.toNat]!.toNat
+  inside : x64RemapOff cb offs offs[id.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size
+  bound  : S0.targetOffs[id.toNat]! ≠ 0 → offs[id.toNat]! = S0.targetOffs[id.toNat]!
+
+/-- The emission between `S0` and `S1` lies in the final buffer `cb`. Ids below `B` are reserved; what is
+    emitted here allocates its ids in `[B, N)`. -/
+structure Placed (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (T : FixedTargets) (B N : Nat)
+    (S0 S1 : EmitState) : Prop where
+  good    : Good B S0
+  targets : S0.targets = T
+  small   : Small S1
+  ext     : X64Ext S1.cb cb
+  ids     : S1.targetOffs.size ≤ N
+  buf     : cb.bytes.size < 2 ^ 31
+  jump    : ∀ tgt, JumpOk cb offs tid B S0 (resolveJumpTarget T tgt)
+  inside  : ∀ s, Walk B S0 s → Walk B s S1 →
+              x64RemapOff cb offs s.cb.bytes.size < (finalizeX64CodeBuf cb offs tid).1.size
+
+section Place
+variable {cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState}
+
+theorem Placed.good_at (P : Placed cb offs tid T B N S0 S1) (h0 : Walk B S0 s) (h1 : Walk B s S1) : Good B s :=
+  h0.good (h1.small P.small) P.good
+
+theorem Placed.ext_at (P : Placed cb offs tid T B N S0 S1) (h0 : Walk B S0 s) (h1 : Walk B s S1) :
+    X64Ext s.cb cb :=
+  (h1.cb.ext P.small.2 (P.good_at h0 h1).wf).1.trans P.ext
+
+theorem Placed.boundOffset_at (P : Placed cb offs tid T B N S0 S1) (h0 : Walk B S0 s) (h1 : Walk B s S1)
+    (tgt : Nat) : boundOffset s (resolveJumpTarget T tgt) = S0.targetOffs[(resolveJumpTarget T tgt).toNat]! := by
+  rw [boundOffset_get _ _ (P.good_at h0 h1).skip,
+    h0.keep (h1.small P.small) P.good _ (P.jump tgt).fixed]
+
+theorem Placed.target (P : Placed cb offs tid T B N S0 S1) (h0 : Walk B S0 s) (h1 : Walk B s S1) (tgt : Nat) :
+    TargetOk cb offs tid (resolveJumpTarget s.targets tgt) (boundOffset s (resolveJumpTarget s.targets tgt)) := by
+  have J := P.jump tgt
+  rw [h0.targets, P.targets]
+  refine ⟨J.lt, J.valid, fun start hs => ?_, J.inside⟩
+  rw [P.boundOffset_at h0 h1] at hs ⊢
+  exact J.bound ((shortBackEdge_range _ _).mp hs).1
+
+/-- The ids a straight-line slot counts on are the ones its emission allocates. -/
+theorem slotIds_le {fast : Bool} {F : Nat} {op : IrOpView} (h : RunOp fast F op) (s : EmitState) (pc cu : Nat) :
+    s.targetOffs.size + slotIds op ≤ (emitX64Op ir plan s pc op bmax cu w0 w1 false none).targetOffs.size := by
+  have two : ∀ (s : EmitState) (r : Nat) (is32 isImm : Bool) (op : AluOp) (d src : Sbpf.Reg) (imm : Int32),
+      s.targetOffs.size + (if trapsOnDiv op then 2 else 0) ≤
+        (emitAluAt s ir.version pc.toUInt32 r w0 w1 is32 isImm op d src imm).targetOffs.size := by
+    intro s r is32 isImm op d src imm
+    rcases s with ⟨⟨_, offs, _, _, _, _, _, _, _, _⟩, _⟩
+    cases op <;> first
+      | exact Nat.le_refl _
+      | (show offs.size + 2 ≤ ((offs.push 0).push 0).size
+         rw [Array.size_push, Array.size_push]; omega)
+  cases h with
+  | alu h _ => cases h <;> first | exact two _ _ _ _ _ _ _ _ | (rcases s with ⟨_, _⟩; exact Nat.le_refl _)
+  | div h _ => cases h <;> exact two _ _ _ _ _ _ _ _
+  | ldx | stx | stImm =>
+    rcases s with ⟨⟨_, offs, _, _, _, _, _, _, _, _⟩, _⟩
+    show offs.size + 1 ≤ (offs.push 0).size
+    rw [Array.size_push]; omega
+  | _ => exact ((inferInstance : Walk 0 s (emitX64Op ir plan s pc _ bmax cu w0 w1 false none))).size
+
+/-- **A run of straight-line slots is a `Straight` layout of the final buffer.** -/
+theorem Slots.straight {fast : Bool} {F : Nat} (P : Placed cb offs tid T B N S0 S1)
+    (h : Slots ir plan bmax w0 w1 (fun _ op => RunOp fast F op) s pc cu e pcE cuE len) :
+    Walk B S0 s → Walk B e S1 →
+      Straight fast F ir plan cb offs T B N bmax w0 w1 pc cu s.cb.bytes.size pcE e.cb.bytes.size len := by
+  induction h with
+  | nil => exact fun _ _ => .nil _ _ _
+  | @cons s e pc cu pcE cuE len hq hlt hr ih =>
+    intro h0 h1
+    have hw1 : Walk B s (slotOut ir plan bmax w0 w1 pc cu s) := inferInstance
+    have hw2 := (hr.walk B).trans h1
+    have G := P.good_at h0 (hw1.trans hw2)
+    have hc := RunOp.cost hq
+    have i := ih (h0.trans hw1) h1
+    rw [hc] at i
+    refine .cons (b := s.cb) (tk := s.toEmitTasks) hq hlt G.wf (h0.targets.trans P.targets) G.base ?_
+      (P.ext_at (h0.trans hw1) hw2) i
+    have h2 : s.targetOffs.size + slotIds (ir.getSlot pc) ≤ (slotOut ir plan bmax w0 w1 pc cu s).targetOffs.size :=
+      slotIds_le (ir := ir) (plan := plan) (bmax := bmax) (w0 := w0) (w1 := w1) hq s pc cu
+    have h3 := hw2.size
+    have h4 := P.ids
+    have h5 : s.targets.skip = 0 := G.skip
+    show s.targetOffs.size + _ + s.targets.skip ≤ N
+    omega
+
+end Place
+
+/-! ## One slot, branches included -/
+
+/-- One guest step that charges `c` units and goes on. -/
+def Took (ir : PackedIrProg) (sys : SyscallHandler) (c : Nat) (st st' : PackedIrState) : Prop :=
+  (stepPackedIr ir sys st = .cont st' ∧ c = 1) ∨
+    ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) st' short ∧ 1 < c
+
+/-- Guest steps that go on, `n` units in all. -/
+inductive GPath (ir : PackedIrProg) (sys : SyscallHandler) : Nat → PackedIrState → PackedIrState → Prop
+  | refl (st : PackedIrState) : GPath ir sys 0 st st
+  | step {c n : Nat} {st st' st'' : PackedIrState} :
+      Took ir sys c st st' → GPath ir sys n st' st'' → GPath ir sys (n + c) st st''
+
+/-- Where a branch at slot `pc` goes when it is taken. -/
+def BranchTo (pc tgt : Nat) : IrOpView → Prop
+  | .ja off | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
+    tgt = jumpTargetPc pc off
+  | .fusedCmpBranch _ _ _ _ _ _ off _ _ => tgt = jumpTargetPc (pc + 1) off
+  | _ => False
+
+theorem JccOp.branchTo {op : IrOpView} {off : Int16} (h : JccOp op off) (pc : Nat) :
+    BranchTo pc (jumpTargetPc pc off) op := by cases h <;> rfl
+
+/-- The guest is at `pc` with `n` units of the block debit unused and funded, and the host is at image
+    offset `off` under the invariant of the straight-line slots. -/
+structure Cursor (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
+    (fast : Bool) (F : Nat) (img : ByteArray) (off n pc : Nat) (st : PackedIrState) (s : State) : Prop where
+  pc   : st.vm.pc = pc
+  cold : st.coldMidBlock = false
+  fund : (n : Int) ≤ st.vm.cu.toInt
+  rel  : X64Boundary s st n
+  at_  : X64At feat env.code.base img off s
+  inv  : RunInv ver cfg feat env L top fast F st s
+
+/-- What the program and the site have to satisfy for a block with debit `bmax`. -/
+structure BlockCtx (ver : Version) (ir : PackedIrProg) (L : X64Site) (T : FixedTargets) (bmax : Nat) : Prop where
+  wf   : OperandWf ir
+  gaps : ir.cfg.enableStackFrameGaps = false
+  ver  : ir.version = ver
+  bias : T.frameBias = L.bias
+  le   : L.bias ≤ 3968
+  bmax : bmax < 2 ^ 31
+
+section Step
+variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler}
+  {H : HostCallContract ver a.profile env sys} {cb : CodeBuf} {offs : Array UInt32} {tid : UInt32}
+  {T : FixedTargets} {B N : Nat} {S0 S1 : EmitState} {L : X64Site} {top F : Nat} {fast : Bool}
+  {st : PackedIrState} {ms : X64Arch.MachineState} {g : HostSide} {n off : Nat}
+
+/-- A register-only step moves the cursor. -/
+theorem cursor_of_span {img : ByteArray} {c n' next off' : Nat} (hn : n' + c ≤ n)
+    (C : Cursor ver ir.cfg a.profile.feat env L top fast F img off n pc st ms.1)
+    (h : SpanStep a (Quiet a.profile.feat) env.code.base img ir sys st ms c n' next off') :
+    ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧
+      StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+      Cursor ver ir.cfg a.profile.feat env L top fast F img off' n' next st' mt.1 := by
+  obtain ⟨st', mt, k, h1, h2, h3, _, h5, h6, h7, h8, hq⟩ := h
+  obtain ⟨HL, hM⟩ := C.inv.mem
+  have hM' := memInv_quiet hq hM
+  have hf := C.fund
+  refine ⟨st', mt, k, h1, X64Arch.stepN_oracle_of_machine a H g h6, h2, h5, ?_, h7, h8, ⟨HL, hM'⟩,
+    fun hfast => framePos_of hM hM' hq.2.2.2 (C.inv.frame hfast)⟩
+  rw [h3, int64_sub_nat_toInt_exact _ c (by omega)]
+  omega
+
+/-- The three ways out of a slot: on to the next one (never behind a `ja`), off to a branch target, or a halt at a stub. -/
+def SlotEnd (H : HostCallContract ver a.profile env sys) (L : X64Site) (top : Nat) (fast : Bool) (F : Nat)
+    (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (T : FixedTargets) (ir : PackedIrProg)
+    (offN nN pcN pc : Nat) (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) : Prop :=
+  (∃ (c : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧
+    StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧ Falls (ir.getSlot pc) ∧
+    Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 offN nN pcN st' mt.1) ∨
+  (∃ (c tgt : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧
+    StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧ BranchTo pc tgt (ir.getSlot pc) ∧
+    Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+      (x64RemapOff cb offs offs[(resolveJumpTarget T tgt).toNat]!.toNat) 0 tgt st' mt.1) ∨
+  RunHalt a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
+
+/-- The ALU half of a fused branch is a prefix of the slot. -/
+theorem fused_half_grew (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) (op : AluOp) (cond : JmpCond)
+    (d src : Sbpf.Reg) (brOff : Int16) (aluImm cmpImm : Int32) (hd : fusedWritesDst op = true) :
+    Grew (emitAluAt s ir.version pc.toUInt32 (bmax - min bmax (cu + 1)) w0 w1 w32 isImm op d src aluImm).cb
+      (emitX64Op ir plan s pc (.fusedCmpBranch w32 isImm op cond d src brOff aluImm cmpImm) bmax cu w0 w1
+        false none).cb := by
+  unfold emitX64Op
+  simp only [hd, ↓reduceIte]
+  infer_instance
+
+/-- A dividing half allocates its two stubs. -/
+theorem fused_ids (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) {op : AluOp} (cond : JmpCond)
+    (d src : Sbpf.Reg) (brOff : Int16) (aluImm cmpImm : Int32) (ht : ¬ NoTrap op) :
+    s.targetOffs.size + 2 ≤ (emitX64Op ir plan s pc (.fusedCmpBranch w32 isImm op cond d src brOff aluImm cmpImm)
+      bmax cu w0 w1 false none).targetOffs.size := by
+  rcases s with ⟨⟨_, offs, _, _, _, _, _, _, _, _⟩, _⟩
+  cases op <;> first
+    | exact absurd trivial ht
+    | (show offs.size + 2 ≤ ((offs.push 0).push 0).size
+       rw [Array.size_push, Array.size_push]; omega)
+
+/-- **One slot of a block**, wherever it stands in the emission. -/
+theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
+    (I : ImageOk a H ir.cfg cb offs tid T B N) (P : Placed cb offs tid T B N S0 S1)
+    (h0 : Walk B S0 s) (h1 : Walk B (slotOut ir plan bmax w0 w1 pc cu s) S1)
+    (hop : BlockOp fast F xmm pc (ir.getSlot pc)) (hlt : pc < ir.numSlots)
+    (hcost : cu + opCuMax (ir.getSlot pc) ≤ bmax)
+    (C : Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+      (x64RemapOff cb offs s.cb.bytes.size) (bmax - cu) pc st ms.1) :
+    SlotEnd H L top fast F cb offs tid T ir
+      (x64RemapOff cb offs (slotOut ir plan bmax w0 w1 pc cu s).cb.bytes.size)
+      (bmax - (cu + opCuMax (ir.getSlot pc))) (pc + (ir.getSlot pc).slotSpan) pc st ms g := by
+  have hws : Walk B s (slotOut ir plan bmax w0 w1 pc cu s) := inferInstance
+  have hs1 := hws.trans h1
+  have G := P.good_at h0 hs1
+  have hT : s.targets = T := h0.targets.trans P.targets
+  have ext := P.ext_at (h0.trans hws) h1
+  have hnext := P.inside _ (h0.trans hws) h1
+  have ht := P.target h0 hs1
+  have hin : Walk B S0 s := h0
+  obtain ⟨HL, hM⟩ := C.inv.mem
+  have hpc := C.pc
+  subst hpc
+  have hb31 := X.bmax
+  have hfund := C.fund
+  have hrel := C.rel
+  have hsk : s.targets.skip = 0 := G.skip
+  have hBs := G.base
+  have hsz : (slotOut ir plan bmax w0 w1 st.vm.pc cu s).targetOffs.size ≤ N := Nat.le_trans h1.size P.ids
+  subst hT
+  rcases s with ⟨tk, b⟩
+  dsimp only [slotOut] at *
+  generalize hopv : ir.getSlot st.vm.pc = op at hop hcost ext hnext hsz ⊢
+  cases hop with
+  | run hr hx =>
+    have hc := RunOp.cost hr
+    rw [hc] at hcost ⊢
+    have hsk' : tk.targets.skip = 0 := hsk
+    have hids : tk.targetOffs.size + slotIds op ≤ _ := slotIds_le (ir := ir) (plan := plan) (bmax := bmax) (w0 := w0) (w1 := w1) hr ⟨tk, b⟩ st.vm.pc cu
+    have hn : bmax - cu = (bmax - (cu + 1)) + 1 := by omega
+    rw [hn] at hrel hfund
+    have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded hfund
+    have R := run_slot (H := H) (g := g) (plan := plan) (cuB := cu) (bmax := bmax) (w0 := w0) (w1 := w1)
+      (n := bmax - (cu + 1)) (fast := fast) (F := F) (tk := tk) (b := b) I X.wf (by rw [hopv]; exact hr) X.gaps X.ver
+      X.bias X.le hBs (by rw [hopv, hsk']; exact Nat.le_trans hids hsz) (by unfold X64OpSimRaw.restCu; omega) (by omega) hcu hlt C.cold C.inv hrel G.wf
+      (by rw [hopv]; exact ext) C.at_
+    rw [hopv] at R
+    rcases R with ⟨st', mt, k, r1, r2, r3, _, r5, r6, r7, r8, r9⟩ | h
+    · refine .inl ⟨1, st', mt, k, .inl ⟨r1, rfl⟩, r6, by rw [hopv]; exact RunOp.falls hr, r2, r5, ?_, r7, r8, r9⟩
+      rw [r3, cu_pred_toInt (by omega)]; omega
+    · exact .inr (.inr h)
+  | ja off =>
+    have hc : opCuMax (.ja off) = 1 := rfl
+    rw [hc] at hcost ⊢
+    have hn : bmax - cu = bmax - min bmax (cu + 1) + 1 := by omega
+    rw [hn] at hrel hfund
+    have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded hfund
+    have eS := sliceOp_block (ir := ir) (env := ⟨plan, st.vm.pc + 1, bmax, w0, w1, false, xmm⟩) (cu := cu)
+      (fast := fast) (F := F) ⟨tk, b⟩ (Nat.lt_succ_self _) rfl (by rw [hopv]; exact .ja off)
+    rw [hopv] at eS
+    have t := ht (jumpTargetPc st.vm.pc off)
+    have h := sim_ja_emitted a env.code.base (sys := sys)
+      (env := ⟨plan, st.vm.pc + 1, bmax, w0, w1, false, xmm⟩) (tk := tk) (cuCur := cu) hcu hlt
+      (Nat.lt_succ_self _) C.cold hopv (by show bmax - min bmax (cu + 1) < 2 ^ 31; omega) hrel G.wf I.wf
+      (by rw [eS]; exact ext) P.buf t.lt t.valid
+      (fun hne => by
+        have e := P.boundOffset_at hin hs1 (jumpTargetPc st.vm.pc off)
+        rw [e] at hne ⊢
+        exact (P.jump _).bound hne)
+      t.inImg I.size C.at_
+    obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (n' := 0) (c := 1) (by omega) C
+      (X64OpSim.SlotStep.toSpan h)
+    exact .inr (.inl ⟨1, _, st', mt, k, r.1, r.2.1, by rw [hopv]; rfl, r.2.2⟩)
+  | jcc hj =>
+    rename_i off
+    have hc : opCuMax op = 1 := by cases hj <;> rfl
+    have hsp : op.slotSpan = 1 := by cases hj <;> rfl
+    rw [hc] at hcost ⊢
+    rw [hsp]
+    have hn : bmax - cu = bmax - min bmax (cu + 1) + 1 := by omega
+    rw [hn] at hrel hfund
+    have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded hfund
+    obtain ⟨cond, cmp, rho, tkn, hany, hrho⟩ := hj.any st.vm
+    have h := jcc_emitX64Op a env.code.base (sys := sys) hany hcu hlt C.cold hopv (srcOk_of hM hrho) (by omega) hrel G.wf
+      I.wf P.buf ext (ht _) hnext C.at_
+    have h := X64OpSim.SlotStep.toSpan (h.weaken fun _ _ _ _ q => q.quiet)
+    cases tkn with
+    | true =>
+      obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [↓reduceIte]; omega) C h
+      exact .inr (.inl ⟨1, _, st', mt, k, r.1, r.2.1, by rw [hopv]; exact hj.branchTo _, r.2.2⟩)
+    | false =>
+      have e : bmax - (cu + 1) = bmax - min bmax (cu + 1) := by omega
+      obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [Bool.false_eq_true, ↓reduceIte]; omega) C h
+      exact .inl ⟨1, st', mt, k, r.1, r.2.1, by rw [hopv]; cases hj <;> trivial, by rw [e]; exact r.2.2⟩
+  | fused w32 isImm op cond d src off aluImm cmpImm hok hs =>
+    have hc : opCuMax (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src off aluImm cmpImm) = 2 := rfl
+    rw [hc] at hcost ⊢
+    have hn : bmax - cu = bmax - min bmax (cu + 2) + 2 := by omega
+    rw [hn] at hrel hfund
+    have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded (m := bmax - min bmax (cu + 2) + 1) (by omega)
+    have h := fused_emitX64Op a env.code.base (sys := sys) (tk := tk) (plan := plan) (w0 := w0) (w1 := w1)
+      (slow := false) hok (fun hi => srcOk_of hM (hs hi)) hcu hlt C.cold hopv (by omega) (by omega)
+      hrel G.wf I.wf P.buf
+      (fun hd => by
+        have hg := fused_half_grew (ir := ir) (plan := plan) (bmax := bmax) (w0 := w0) (w1 := w1) ⟨tk, b⟩ st.vm.pc cu
+          w32 isImm op cond d.val.toUInt8 src off aluImm cmpImm hd
+        have hle := Nat.le_trans hg.le ext.bytes.1
+        have hbuf := P.buf
+        exact (((inferInstance : Walk B (⟨tk, b⟩ : EmitState) (emitAluAt ⟨tk, b⟩ ir.version st.vm.pc.toUInt32
+          (bmax - min bmax (cu + 1)) w0 w1 w32 isImm op d.val.toUInt8 src aluImm)).cb).ext (by omega) G.wf).2)
+      ext
+      (fun hnt => by
+        have h2 := fused_ids (ir := ir) (plan := plan) (bmax := bmax) (w0 := w0) (w1 := w1) ⟨tk, b⟩ st.vm.pc cu
+          w32 isImm cond d.val.toUInt8 src off aluImm cmpImm hnt
+        have hsk' : tk.targets.skip = 0 := hsk
+        have h2' : tk.targetOffs.size + 2 ≤ N := Nat.le_trans h2 hsz
+        have hb' : B ≤ tk.targetOffs.size := hBs
+        have fr : ∀ i, B ≤ i → i < N → i.toUInt32.toNat = i := fun i _ hi =>
+          toUInt32_toNat_of_lt (Nat.lt_of_lt_of_le hi I.id32)
+        have e0 : (stubZero tk).toNat = tk.targetOffs.size := by
+          unfold stubZero; rw [hsk']; exact fr _ hb' (by omega)
+        have e1 : (stubOvf tk).toNat = tk.targetOffs.size + 1 := by
+          unfold stubOvf; rw [hsk', Array.size_push]; exact fr _ (by omega) (by omega)
+        have b0 := I.bound tk.targetOffs.size hb' (by omega)
+        have b1 := I.bound (tk.targetOffs.size + 1) (by omega) (by omega)
+        have hN := I.ids
+        exact ⟨by rw [e0]; omega, by rw [e0]; exact b0.1, by rw [e0]; exact b0.2, by rw [e1]; omega,
+          by rw [e1]; exact b1.1, by rw [e1]; exact b1.2, P.buf⟩)
+      (ht _) hnext C.at_
+    rcases h with ⟨v, tkn, _, _, h⟩ | h
+    · cases tkn with
+      | true =>
+        obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [↓reduceIte]; omega) C h
+        exact .inr (.inl ⟨2, _, st', mt, k, r.1, r.2.1, by rw [hopv]; rfl, r.2.2⟩)
+      | false =>
+        have e : bmax - (cu + 2) = bmax - min bmax (cu + 2) := by omega
+        obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (by simp only [Bool.false_eq_true, ↓reduceIte]; omega) C h
+        exact .inl ⟨2, st', mt, k, r.1, r.2.1, by rw [hopv]; trivial, by rw [e]; exact r.2.2⟩
+    · rcases h with h | h
+      · exact .inr (.inr (halt_of_trap hM h))
+      · exact .inr (.inr (halt_of_trap hM h))
+
+/-! ## A run of slots -/
+
+/-- **A run of slots with its branches.** The guest goes through the whole run and the host is behind it;
+    or a branch at one of its slots is taken and the host is at the label of its target, with the unused
+    debit returned; or the guest halts at one slot and the host is at that slot's trap stub. -/
+theorem run_block {xmm : X64Xmm.Plan} {ePc : Nat} (X : BlockCtx ver ir L T bmax)
+    (I : ImageOk a H ir.cfg cb offs tid T B N) (P : Placed cb offs tid T B N S0 S1)
+    (h : Slots ir plan bmax w0 w1 (InBlock fast F xmm ePc) s pc cu e pcE cuE len) (hcost : cuE ≤ bmax)
+    (hend : ePc ≤ pcE) :
+    Walk B S0 s → Walk B e S1 → ∀ (st : PackedIrState) (ms : X64Arch.MachineState),
+      Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+        (x64RemapOff cb offs s.cb.bytes.size) (bmax - cu) pc st ms.1 →
+      ∃ (j : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), GPath ir sys j st st' ∧
+        StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+        ((Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+            (x64RemapOff cb offs e.cb.bytes.size) (bmax - cuE) pcE st' mt.1 ∧
+            ∀ l fuel, (len = 0 → Falls (ir.getSlot l)) → ePc - pc < fuel →
+              Falls (ir.getSlot (blockEndsUnconditional.go ir ePc pc l fuel))) ∨
+          (∃ q tgt, BranchTo q tgt (ir.getSlot q) ∧
+            Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+              (x64RemapOff cb offs offs[(resolveJumpTarget T tgt).toNat]!.toNat) 0 tgt st' mt.1) ∨
+          RunHalt a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st' mt g) := by
+  induction h with
+  | nil s pc cu =>
+    refine fun _ _ st ms C => ⟨0, st, ms, 0, .refl _, .zero _, .inl ⟨C, fun l fuel hl hf => ?_⟩⟩
+    cases fuel with
+    | zero => omega
+    | succ f => rw [blockEndsUnconditional.go]; simp only [ge_iff_le, hend, ↓reduceIte]; exact hl rfl
+  | @cons s e pc cu pcE cuE len hq hlt hr ih =>
+    intro h0 h1 st ms C
+    have hw1 : Walk B s (slotOut ir plan bmax w0 w1 pc cu s) := inferInstance
+    have hw2 := (hr.walk B).trans h1
+    have hle := hr.cu_le
+    rcases slot_step (g := g) X I P h0 hw2 hq.2 hlt (by omega) C with
+      ⟨c, st', mt, k, t1, t2, tf, C'⟩ | ⟨c, tgt, st', mt, k, t1, t2, t3, C'⟩ | hh
+    · obtain ⟨j, st'', mu, k', p1, p2, p3⟩ := ih hcost hend (h0.trans hw1) h1 st' mt C'
+      refine ⟨j + c, st'', mu, k + k', .step t1 p1, t2.trans p2, p3.imp_left fun ⟨C2, hl⟩ => ⟨C2, fun l fuel _ hf => ?_⟩⟩
+      have hp := slotSpan_pos (ir.getSlot pc)
+      have h1 := hq.1
+      obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
+      rw [blockEndsUnconditional.go]
+      simp only [ge_iff_le, Nat.not_le.mpr hq.1, ↓reduceIte, opSlotAdvance_eq_slotSpan]
+      exact hl pc f (fun _ => tf) (by omega)
+    · exact ⟨0 + c, st', mt, k, .step t1 (.refl _), t2, .inr (.inl ⟨pc, tgt, t3, C'⟩)⟩
+    · exact ⟨0, st, ms, 0, .refl _, .zero _, .inr (.inr hh)⟩
+
+end Step
+
+#trjitt_verify_axioms sliceBody_slots
+#trjitt_verify_axioms Slots.straight
+#trjitt_verify_axioms Placed.target
+#trjitt_verify_axioms slot_step
+#trjitt_verify_axioms run_block
+
+end Trjitt.Backend.X64BlockRun

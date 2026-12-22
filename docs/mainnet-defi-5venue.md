@@ -4,7 +4,9 @@ Across the five venues trjitt quick replays 2,407 recorded invocations in **39.3
 
 Profiling the largest venue led to one general change in the x86-64 backend: a fast path in front of the out-of-line account-region lookup. Quick and full now retire **15% fewer instructions on every venue**. Time moved far less, 2% to 6% depending on the control, because the removed instructions were cheap. The profile after the change puts emitted code at the same cycle count as the path-specialized LLVM build on the Prop AMM. [What the profile showed](#what-the-profile-showed) has the measurements and what is left.
 
-The simulation engine runs the same venues' transactions **2.5× to 6.2×** faster than stock LiteSVM on one thread, with compute units and every account's postimage equal to the chain on all 233 transactions the fixture tool can capture. A new program-address memo accounts for 6% to 15% of that on the three venues that derive addresses. Pump.fun has no fixture yet; see [Coverage](#coverage).
+The simulation engine reproduces **all 262 venue transactions that succeeded on chain**, compute units and every account, Pump.fun included. On one thread it runs them **2.7× to 6.9×** faster than stock LiteSVM, which itself reproduces 258 of them. A program-address memo accounts for 6% to 15% of that on the venues that derive addresses.
+
+On a GPU, the engine's Gear 3 answers batches of counterfactual quotes on these same transactions. For 250 of the 260 distinct transactions a whole batch stays on the device, and all 115,456 quotes compared with the CPU agree. @@GPUHEAD2@@
 
 ## The venues
 
@@ -160,19 +162,25 @@ With `BLOCK_MEM=library` the replay lets the library execute these calls instead
 
 ## Simulation throughput
 
-`fixtures.py` cuts one fixture per venue transaction with the existing capture tool: the accounts the transaction read, the slot's sysvars, its instructions, and beside it the accounts as the chain left them. `sim_venues.c` runs them on the simulation engine (`sim/`) and `litesvm_venues.rs` on stock LiteSVM 0.18.3. Each checks one simulation of each fixture against the capture before timing anything: success, compute units, and owner, lamports and data of every account. Both return logs, inner instructions, return data and every account's postimage. One thread, same core as above, 100 simulations per fixture.
+`fixtures.py` cuts one fixture per venue transaction: the accounts it read, the slot's sysvars, its instructions, and beside it the accounts as the chain left them. The capture tool executes the System and ComputeBudget instructions around the recorded VM entries itself and requires every entry to find exactly the accounts and units that predicts, so a fixture that converts is consistent from first to last instruction. `sim_venues.c` runs the fixtures on the simulation engine (`sim/`) and `litesvm_venues.rs` on stock LiteSVM 0.18.3. Each checks one simulation of each fixture against the capture before timing anything: success, compute units, and owner, lamports and data of every account. Both return logs, inner instructions, return data and every account's postimage.
 
-| Venue | Fixtures | Equal to chain, both engines | Mean CU | trjitt sim µs | sims/s | LiteSVM µs | sims/s | Ratio |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| PumpSwap | 30 of 41 | 30 | 104,504 | 63.3 | 15,799 | 391.4 | 2,555 | 6.2× |
-| Prop AMM | 191 of 191 | 191 | 98,026 | 122.2 | 8,184 | 308.9 | 3,238 | 2.5× |
-| Meteora | 7 of 12 | 7 | 48,271 | 33.9 | 29,509 | 206.6 | 4,840 | 6.1× |
-| CLMM | 5 of 19 | 5 | 40,792 | 25.5 | 39,252 | 133.0 | 7,519 | 5.2× |
-| Pump.fun | 0 of 6 | | | | | | | |
+One isolated Zen 5 core at 4.000 GHz, both engines alternating on it in batches of 16 fixtures, 60 simulations per fixture. Times are means over the fixtures both engines reproduce.
 
-All 233 captured transactions match the chain on both engines in compute units and in every account. [simulation.csv](mainnet-defi-5venue/simulation.csv) has each fixture.
+| Venue | Fixtures | Equal to chain: trjitt sim | LiteSVM | Mean CU | trjitt sim µs | sims/s | LiteSVM µs | sims/s | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pump.fun | 6 of 6 | 6 | 6 | 70,181 | 39.8 | 25,148 | 273.9 | 3,651 | 6.9× |
+| PumpSwap | 38 of 41 | 38 | 37 | 110,082 | 66.2 | 15,111 | 421.3 | 2,373 | 6.4× |
+| Prop AMM | 191 of 191 | 191 | 191 | 98,026 | 119.5 | 8,370 | 317.0 | 3,154 | 2.7× |
+| Meteora | 11 of 12 | 11 | 10 | 57,697 | 35.4 | 28,236 | 202.2 | 4,945 | 5.7× |
+| CLMM | 16 of 19 | 16 | 14 | 75,917 | 58.7 | 17,023 | 250.7 | 3,989 | 4.3× |
+
+LiteSVM misses three distinct transactions. Two call `sol_sha512`, which it rejects as an unknown instruction; one reads the table of account addresses that validators now place after the instruction data. In this engine those same transactions are its slowest per unit: it checks the aggregator's curve sum one bit at a time.
+
+[simulation.csv](mainnet-defi-5venue/simulation.csv) has each fixture. Two transactions sit in two baskets, so the 262 fixtures are 260 distinct transactions.
 
 The Prop AMM ratio is the lowest for the reason given above: a simulated transaction there makes about 630 syscalls, nearly all of them memory copies, and both engines spend their time copying.
+
+The 29 transactions the earlier tool could not cut needed more than the tool. The engine gained nonce advancement and the `WithSeed` System instructions, instructions of up to 255 accounts (these use up to 78), `sol_get_last_restart_slot`, `sol_sha512` and the Edwards curve syscalls that the DFlow aggregator checks a signature with.
 
 ### The program-address memo
 
@@ -190,10 +198,23 @@ Measured on the first 16 fixtures of each venue, same engine with the memo disab
 
 A PumpSwap transaction derives eleven addresses, mostly associated token accounts with bump 255, which is the cheapest case for the search: one SHA-256 and a curve test whose result the engine already cached. A transaction that only derives one such address goes from 2.05 µs to 0.77 µs.
 
+## Quotes on a GPU
+
+Gear 3 of the engine ([how it works](provider-simulation-engine.md#gear-3-the-gpu)) takes one transaction and a batch of variations of its main instruction. For each fixture `gpu_venues.c` runs two batches: "same" repeats the captured instruction, "sweep" gives every quote its own amount, from the captured one down to half of it. Whatever Gear 3 answers is compared, whole result by whole result, with the CPU gear.
+
+@@GPUCOVER@@
+
+**Correctness.** 115,456 quotes over all 262 fixtures, interpreted: no difference in error, units, balances or return data. 28,459 of them fail as transactions, and there the error had to agree too. 25,567 were finished on the CPU. The run includes 64-quote batches on snapshots whose payer holds less and less, so that the tip at the end comes to fail. The 24 fixtures timed below add @@N24@@ compiled quotes, again without a difference. An NVIDIA GeForce RTX 3080 returned the receipts of the AMD GPU for every one of the 108,224 calls it was given from the first run.
+
+**Throughput.** @@GPUTIME@@
+
+What stays on the CPU: ten transactions. Four use a syscall the GPU has no version of (`sol_get_last_restart_slot`, `sol_sha512`, the curve calls). Three create an account inside a CPI. Three more are declined for reasons I did not isolate (`tx51`, `tx401`, `tx554`).
+
 ## Coverage
 
-* **Pump.fun has no simulation fixture.** The capture tool takes transactions that succeed, whose top-level instructions are sBPF programs, two-account System transfers or ComputeBudget, with at most 40 accounts per instruction. Of the 36 venue transactions it rejects, 12 carry another System instruction at top level, 7 failed on chain, 6 pass more than 40 accounts, 4 have a System transfer to an account no program reads and one has instruction data too long for its packet. All 6 Pump.fun transactions are among them. [fixtures.csv](mainnet-defi-5venue/fixtures.csv) lists each one. The execution tables above do cover those transactions.
-* **The GPU megakernel was not run** on these baskets.
+* **Seven venue transactions failed on chain** and have no fixture; [fixtures.csv](mainnet-defi-5venue/fixtures.csv) lists them. The execution tables cover them.
+* **Accounts no program reads** (tip receivers, nonce accounts) have no recorded image. Their fixtures take them from the start of the block and predict the end by the System program's rules. LiteSVM cannot be given the captured blockhash, so a nonce there is compared with the value its own blockhash gives.
+* **The older GPU block megakernel was not run** on these baskets; it takes at most 40 accounts per instruction.
 * **One slot.** A 27-slot capture of the same day exists in a different record format; the baskets here come from slot 482,653,434 alone.
 * **ARM64 was not timed** on these baskets.
 * **Timing was taken on a shared machine.** Instruction counts are exact; times carry the noise described above.
@@ -211,11 +232,23 @@ python3 scripts/defi-5venue-bench/report.py results
 taskset -c 2 python3 scripts/defi-5venue-bench/xray.py "$OUT" "$OUT/records" dammHkt7 Quick xray
 
 # simulation throughput
-python3 scripts/defi-5venue-bench/fixtures.py "$OUT/records" "$CONTEXT" venues fixtures
+python3 scripts/defi-5venue-bench/fixtures.py "$OUT/records" "$CONTEXT" venues fixtures 8
 cc -std=c17 -O3 -pthread -Iinclude ffi/trjitt_simd_batch.c sim/trjitt_sim_engine.c \
    scripts/defi-5venue-bench/sim_venues.c -L.lake/build/lib -lleansvm_jit -o sim_venues
 SIM_VENUES=$PWD/sim_venues LITESVM_VENUES=/path/to/litesvm-venues RUN_WRAPPER="taskset -c 2" \
   bash scripts/defi-5venue-bench/sim.sh fixtures "$OUT/records" sim-results
 ```
+
+GPU quotes, after `BUILD_ONLY=1 gpu/aco_jit/build_and_bench.sh`:
+
+```bash
+cc -std=c17 -O3 -pthread -Iinclude ffi/trjitt_simd_batch.c sim/trjitt_sim_engine.c \
+   scripts/defi-5venue-bench/gpu_venues.c -L.lake/build/lib -lleansvm_jit -ldl -o gpu_venues
+export TRJITT_GPU_QUOTE_LIB=$PWD/gpu/aco_jit/build/libtrjitt_gpu_quote.so GPU_SHADERS=$PWD/gpu/aco_jit GPU_LEVELS=4
+./gpu_venues "$OUT/records" 8 256 1 0 fixtures/*/*.bin                                  # check, interpreted
+GPU_CACHE=$PWD/tx186.cache ./gpu_venues "$OUT/records" 8 16384 5 1 fixtures/pump/tx186.bin  # timed, compiled
+```
+
+`gpu/aco_jit/quote_record.c` records what a run submits and receives; `quote_replay.c` repeats that on another device, where the engine itself need not run, and compares every receipt.
 
 `litesvm_venues.rs` builds as the single binary of a crate with the dependencies of the LiteSVM bench in [provider-simulation-engine.md](provider-simulation-engine.md). `run.sh` takes `ENGINES` (add `Llvm` with `BLOCK_LLVM` set for the profiled build, and `RUN_TIMEOUT=100s` for the longer Prop AMM run), `BLOCK_MEM=library` and `TRJITT_LIBDIR` to compare two libraries; `report.py results baseline` prints the change between two runs.

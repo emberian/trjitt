@@ -1,24 +1,24 @@
 venue,tx,fixture,top_level,reason
-pump,tx170,0,3,AssertionError
-pump,tx186,0,1,AssertionError
-pump,tx406,0,2,AssertionError
-pump,tx408,0,2,AssertionError
-pump,tx525,0,1,AssertionError
-pump,tx528,0,1,AssertionError
+pump,tx170,1,3,
+pump,tx186,1,1,
+pump,tx406,1,2,
+pump,tx408,1,2,
+pump,tx525,1,1,
+pump,tx528,1,1,
 pumpswap,tx40,1,5,
-pumpswap,tx51,0,2,AssertionError
-pumpswap,tx57,0,1,AssertionError
+pumpswap,tx51,1,2,
+pumpswap,tx57,1,1,
 pumpswap,tx123,1,4,
 pumpswap,tx126,1,3,
 pumpswap,tx128,1,7,
-pumpswap,tx176,0,2,AssertionError
-pumpswap,tx181,0,2,AssertionError
+pumpswap,tx176,1,2,
+pumpswap,tx181,0,2,failed on chain
 pumpswap,tx247,1,3,
-pumpswap,tx292,0,2,AssertionError
+pumpswap,tx292,0,2,failed on chain
 pumpswap,tx294,1,3,
 pumpswap,tx298,1,3,
 pumpswap,tx303,1,3,
-pumpswap,tx306,0,4,AssertionError
+pumpswap,tx306,1,4,
 pumpswap,tx309,1,3,
 pumpswap,tx311,1,5,
 pumpswap,tx359,1,5,
@@ -30,10 +30,10 @@ pumpswap,tx374,1,4,
 pumpswap,tx375,1,4,
 pumpswap,tx376,1,7,
 pumpswap,tx377,1,4,
-pumpswap,tx401,0,2,AssertionError
-pumpswap,tx405,0,5,AssertionError
-pumpswap,tx435,0,5,AssertionError
-pumpswap,tx477,0,3,AssertionError
+pumpswap,tx401,1,2,
+pumpswap,tx405,1,5,
+pumpswap,tx435,1,5,
+pumpswap,tx477,0,3,failed on chain
 pumpswap,tx479,1,5,
 pumpswap,tx480,1,4,
 pumpswap,tx483,1,4,
@@ -42,7 +42,7 @@ pumpswap,tx485,1,3,
 pumpswap,tx489,1,4,
 pumpswap,tx492,1,4,
 pumpswap,tx493,1,5,
-pumpswap,tx526,0,4,AssertionError
+pumpswap,tx526,1,4,
 pumpswap,tx551,1,3,
 pumpswap,tx552,1,3,
 pumpswap,tx553,1,4,
@@ -238,33 +238,33 @@ propamm,tx542,1,8,
 propamm,tx543,1,8,
 propamm,tx544,1,8,
 meteora,tx111,1,5,
-meteora,tx113,0,5,AssertionError
+meteora,tx113,1,5,
 meteora,tx114,1,5,
 meteora,tx115,1,5,
-meteora,tx165,0,2,AssertionError
-meteora,tx172,0,1,AssertionError
+meteora,tx165,1,2,
+meteora,tx172,0,1,failed on chain
 meteora,tx238,1,5,
 meteora,tx239,1,4,
 meteora,tx241,1,4,
 meteora,tx252,1,9,
-meteora,tx399,0,4,AssertionError
-meteora,tx534,0,6,AssertionError
+meteora,tx399,1,4,
+meteora,tx534,1,6,
 clmm,tx29,1,3,
-clmm,tx32,0,1,AssertionError
-clmm,tx38,0,2,AssertionError
-clmm,tx44,0,1,AssertionError
-clmm,tx177,0,1,AssertionError
-clmm,tx249,0,1,AssertionError
+clmm,tx32,0,1,failed on chain
+clmm,tx38,1,2,
+clmm,tx44,0,1,failed on chain
+clmm,tx177,1,1,
+clmm,tx249,1,1,
 clmm,tx285,1,3,
-clmm,tx287,0,1,AssertionError
-clmm,tx288,0,1,AssertionError
+clmm,tx287,0,1,failed on chain
+clmm,tx288,1,1,
 clmm,tx291,1,2,
 clmm,tx295,1,2,
-clmm,tx296,0,3,AssertionError
-clmm,tx302,0,3,AssertionError
+clmm,tx296,1,3,
+clmm,tx302,1,3,
 clmm,tx356,1,1,
-clmm,tx395,0,1,AssertionError
-clmm,tx399,0,4,AssertionError
-clmm,tx423,0,1,AssertionError
-clmm,tx534,0,6,AssertionError
-clmm,tx554,0,5,AssertionError
+clmm,tx395,1,1,
+clmm,tx399,1,4,
+clmm,tx423,1,1,
+clmm,tx534,1,6,
+clmm,tx554,1,5,

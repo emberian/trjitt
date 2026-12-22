@@ -1139,38 +1139,6 @@ theorem compileElfCAbi_ok_preserves_semantics
             (Sbpf.runFuel prog sys fuel st)) :=
   compileElfCAbiPreset_ok_preserves_semantics .full elf arch hslots hOk
 
-/-! ## 8-lane AVX-512 lockstep backend (`Trjitt.Backend.X64Simd8Emit`) -/
-
-/-- `trjitt_host_compile_simd8` backing export: verify `code` under the given `AgaveConfig` and
-    compile it to the 8-lane image. Empty registry tables leave `code` as given; otherwise
-    `v0..v2` calls are resolved first, as in `compileCodeWithRegistriesCAbiPreset`.
-    Returns `(status, image)`. -/
-@[export trjitt_cabi_compile_simd8]
-def compileSimd8CAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (syscallKeys funcKeysAndPcs : ByteArray) : UInt64 × ByteArray :=
-  match Version.ofFlags sbpfVer with
-  | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
-  | some ver =>
-    let text :=
-      if syscallKeys.isEmpty && funcKeysAndPcs.isEmpty then code
-      else Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
-    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    match verifyProgramWithConfig ver text startPc.toNat cfg with
-    | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
-    | .ok p => (0, Trjitt.Backend.X64Simd8Emit.compile p)
-
-/-- `trjitt_host_compile_simd8_elf` backing export: parse and relocate the ELF, verify `.text`
-    and compile it to the 8-lane image. Returns `#[status, version, entry_pc, rodata_vaddr]`,
-    the image and the relocated read-only data. -/
-@[export trjitt_cabi_compile_simd8_elf]
-def compileSimd8ElfCAbi (elf : ByteArray) : Array UInt64 × (ByteArray × ByteArray) :=
-  compileElfUsing
-    (fun ver cfg text entry _ =>
-      (verifyProgramWithConfig ver text entry cfg).map Trjitt.Backend.X64Simd8Emit.compile)
-    elf 2
-
-#trjitt_verify_axioms OptPreset.numSlots_eq
 /-! ## Per-slot partial evaluation (`trjitt_host_specialize_for_slot`) -/
 
 /-- Template state of a slot environment from host buffers. `regs` holds 11 little-endian
@@ -1263,7 +1231,7 @@ def specializeResumeCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32
           marks := { regs := zeroByteArray 16, stack := zeroByteArray stack.size,
                      heap := zeroByteArray heap.size, input := mask }
           maxSteps := maxSteps.toNat
-          maxForks := 64 }
+          maxForks := 1024 }
         let M : Trjitt.Ir.SlotSpec.SysModel :=
           if flags &&& 1 != 0 then Trjitt.Ir.SlotSpec.builtinModel { vm := cfg }
           else Trjitt.Ir.SlotSpec.SysModel.stop
@@ -1286,6 +1254,38 @@ def specializeResumeCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32
           (info, (snap.mem.stack.data, snap.mem.heap.data), (((-7 : Int64)).toUInt64, ByteArray.empty))
         else (info, (snap.mem.stack.data, snap.mem.heap.data), (0, bytes))
 
+/-! ## 8-lane AVX-512 lockstep backend (`Trjitt.Backend.X64Simd8Emit`) -/
+
+/-- `trjitt_host_compile_simd8` backing export: verify `code` under the given `AgaveConfig` and
+    compile it to the 8-lane image. Empty registry tables leave `code` as given; otherwise
+    `v0..v2` calls are resolved first, as in `compileCodeWithRegistriesCAbiPreset`.
+    Returns `(status, image)`. -/
+@[export trjitt_cabi_compile_simd8]
+def compileSimd8CAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs : ByteArray) : UInt64 × ByteArray :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
+  | some ver =>
+    let text :=
+      if syscallKeys.isEmpty && funcKeysAndPcs.isEmpty then code
+      else Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    match verifyProgramWithConfig ver text startPc.toNat cfg with
+    | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
+    | .ok p => (0, Trjitt.Backend.X64Simd8Emit.compile p)
+
+/-- `trjitt_host_compile_simd8_elf` backing export: parse and relocate the ELF, verify `.text`
+    and compile it to the 8-lane image. Returns `#[status, version, entry_pc, rodata_vaddr]`,
+    the image and the relocated read-only data. -/
+@[export trjitt_cabi_compile_simd8_elf]
+def compileSimd8ElfCAbi (elf : ByteArray) : Array UInt64 × (ByteArray × ByteArray) :=
+  compileElfUsing
+    (fun ver cfg text entry _ =>
+      (verifyProgramWithConfig ver text entry cfg).map Trjitt.Backend.X64Simd8Emit.compile)
+    elf 2
+
+#trjitt_verify_axioms OptPreset.numSlots_eq
 #trjitt_verify_axioms quick_x64_eq_fast
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_ok_preserves_sbpf
 #trjitt_verify_axioms verifyAndCompilePackedQuick_ok_preserves_sbpf

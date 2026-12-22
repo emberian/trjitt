@@ -194,6 +194,8 @@ import Trjitt.Backend.X64CondBranch
 import Trjitt.Backend.X64OpSimLatch
 import Trjitt.Backend.X64OpSimFused
 import Trjitt.Backend.X64SsePubkey
+import Trjitt.Backend.X64OpSimWinMacro
+import Trjitt.Backend.X64OpSimWinMacroSlow
 import Trjitt.Backend.X64OpSimFault
 import Trjitt.Backend.X64OpSimMacro
 import Trjitt.Backend.X64OpSimTrap

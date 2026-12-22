@@ -141,10 +141,50 @@ static void wide_refund(void) {
     free(code);
 }
 
+/* A conditional move or a materialised comparison costs one CU less on one of
+ * its paths. The block header charges the higher cost, so a replay can finish
+ * the block with budget left, or trap in the middle of it. The unreachable
+ * callx keeps the join points from splitting the block. */
+static void uneven(void) {
+    #define FLAG(r) {0xb7, r, 0, 1}, {0xad, 0x23, 1, 0}, {0xb7, r, 0, 0}
+    #define TAIL EXIT_INSN, {0x8d, 1, 0, 0}, EXIT_INSN
+    const Insn left_over[] = {
+        FLAG(5), FLAG(6), {0x0f, 0x50, 0, 0}, {0x0f, 0x60, 0, 0},
+        {0x55, 9, 1, 0}, EXIT_INSN, TAIL
+    };
+    const Insn left_over_store[] = {
+        FLAG(5), FLAG(6), {0x0f, 0x50, 0, 0}, {0x0f, 0x60, 0, 0},
+        {0x55, 9, 1, 0}, {0x7b, 0x01, 0, 0}, {0x7b, 0x01, 8, 0}, TAIL
+    };
+    const Insn divide[] = {{0x3f, 0x40, 0, 0}, FLAG(5), {0x0f, 0x50, 0, 0}, TAIL};
+    const Insn divide_last[] = {FLAG(5), FLAG(6), {0x0f, 0x50, 0, 0}, {0x3f, 0x40, 0, 0}, TAIL};
+    const Insn load[] = {FLAG(5), {0x79, 0x10, 0, 0}, {0x0f, 0x50, 0, 0}, {0x79, 0x17, 8, 0},
+                         {0x0f, 0x70, 0, 0}, TAIL};
+    const Insn store[] = {FLAG(5), {0x7b, 0x51, 0, 0}, {0x7a, 1, 8, 9}, {0x0f, 0x50, 0, 0}, TAIL};
+    const Insn nested[] = {
+        FLAG(5), FLAG(6), {0x85, 0x10, 0, 3}, {0x0f, 0x60, 0, 0}, TAIL,
+        FLAG(5), {0x85, 0x10, 0, -4}, EXIT_INSN
+    };
+    for (unsigned arg = 0; arg <= 81; arg += 81) {
+        CHECK(left_over, 3, 24, arg);
+        CHECK(left_over_store, 3, 24, arg);
+        CHECK(divide, 3, 24, arg);
+        CHECK(divide_last, 3, 24, arg);
+        CHECK(nested, 3, 24, arg);
+        for (unsigned len = 0; len <= 16; len += 8) {
+            CHECK(load, 3, len, arg);
+            CHECK(store, 3, len, arg);
+        }
+    }
+    #undef FLAG
+    #undef TAIL
+}
+
 int main(void) {
     loops();
     latches();
     wide_refund();
+    uneven();
     /* A definition before the slice can disappear after propagation. The
      * original r4 is zero, so using it to replay the load would be wrong. */
     const Insn windows[] = {

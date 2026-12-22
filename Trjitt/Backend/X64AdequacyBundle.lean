@@ -117,11 +117,11 @@ def Linked (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (
 theorem linked_match (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir plan fast H) (hride : RidesAll arch a ir plan fast H)
     {st : PackedIrState} {m : HostedState} (h : Linked arch a ir plan fast H st m) :
     (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ Linked arch a ir plan fast H st' m') ∨
-    ∃ code vm' k m', stepPackedIr ir sys st = .halt code vm' ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ Observed a code vm' m'.1.1 := by
+    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ Observed a code vm' m'.1.1 := by
   obtain ⟨h, hl⟩ := h
   have key : ∀ {vm0 : VmState}, Moves arch a ir plan fast H vm0 st m →
       (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ Linked arch a ir plan fast H st' m') ∨
-      ∃ code vm' k m', stepPackedIr ir sys st = .halt code vm' ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ Observed a code vm' m'.1.1 :=
+      ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ Observed a code vm' m'.1.1 :=
     fun {vm0} hm => by
       rcases hm with ⟨c, st', k, m', a', vmE, ⟨st1, n, t, p⟩, w2, w3, w4, w5, w6⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
       · refine .inl ⟨c, st1, k, m', t, w2, .run a' vm0 vmE n st' w3 w4 p w5 w6, ?_⟩
@@ -151,24 +151,24 @@ def linkedSim (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir pla
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩
       · rw [hs] at ht; cases ht; exact ⟨k, m', run, hA⟩
       · rw [hs] at ht; cases ht
-    · rw [hs] at hh; cases hh
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> (rw [hs] at hh; cases hh)
   unit_span := fun st0 m st st' d short h _ hp hs => by
     have hs : stepPackedIr ir sys st0 = .contSpan d st' short := path_refl hp ▸ hs
     rcases linked_match X hbroke hride h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, _, _, hh, -⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩
       · rw [hs] at ht; cases ht
       · rw [hs] at ht; cases ht; exact ⟨k, m', run, hA⟩
-    · rw [hs] at hh; cases hh
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> (rw [hs] at hh; cases hh)
   unit_halt := fun st0 m st code vm' h _ hp hs => by
     have hs : stepPackedIr ir sys st0 = .halt code vm' := path_refl hp ▸ hs
     rcases linked_match X hbroke hride h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, k, m', hh, hk, run, ho⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
-    · rw [hs] at hh; cases hh; exact ⟨k, m', hk, run, ho⟩
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
   unit_haltSpan := fun st0 m st d code vm' short h _ hp hs => by
     have hs : stepPackedIr ir sys st0 = .haltSpan d code vm' short := path_refl hp ▸ hs
-    rcases linked_match X hbroke hride h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, _, _, hh, -⟩
+    rcases linked_match X hbroke hride h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, k, m', hh, hk, run, ho⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
-    · rw [hs] at hh; cases hh
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
 
 end
 

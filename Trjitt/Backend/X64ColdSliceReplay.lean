@@ -31,7 +31,7 @@ open Trjitt.Backend.X64OpSimMem (FramePos)
 open Trjitt.Backend.X64CondBranch (TargetOk)
 open Trjitt.Backend.X64OpSimLatch (jcc_emitX64Op)
 open Trjitt.Backend.FrameGuest (frameFits)
-open Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64ColdRepair
+open Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64ColdMacro
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000
@@ -41,8 +41,13 @@ set_option maxRecDepth 8192
 /-! ## The guest over the words -/
 
 theorem known_moved {p : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf p) (hop : OperandWf p) {pc stride : Nat} {tok : Token}
-    (lt : pc < p.numSlots) (hk : Known (p.getSlot pc) = true) (dec : decodeColdIrSlot p pc false = .ok (stride, some tok))
+    (lt : pc < p.numSlots) (hk : KnownAt p pc) (dec : decodeColdIrSlot p pc false = .ok (stride, some tok))
     {s : PackedIrState} (hpc : s.vm.pc = pc) (hc : s.coldMidBlock = false) : Moved pc stride s (stepToken p sys tok s false) := by
+  rcases hk with hk | ⟨toks, hM⟩
+  case inr =>
+    obtain ⟨rfl, rest, rfl⟩ := macro_head hM dec
+    subst hpc
+    exact hM.moves _ List.mem_cons_self sys s hc
   by_cases hu : unitSlot (p.getSlot pc) = true
   · exact slot_moved sys hop lt hu dec hpc hc
   · obtain ⟨i, hi, he, hst⟩ := pubkey_tok hw hop lt hk hu dec
@@ -54,7 +59,7 @@ theorem known_moved {p : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf p
 
 /-- The run ends at the end of its range. -/
 theorem run_pc {p : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf p) (hop : OperandWf p) {last pc : Nat} {toks : List Token}
-    (hr : RunOver p last pc toks) (hk : ∀ q, pc ≤ q → q < last → Known (p.getSlot q) = true) : ∀ {st st' : PackedIrState},
+    (hr : RunOver p last pc toks) (hk : ∀ q, pc ≤ q → q < last → KnownAt p q) : ∀ {st st' : PackedIrState},
     st.vm.pc = pc → st.coldMidBlock = false → runToks p sys toks st = .cont st' → st'.vm.pc = last := by
   induction hr with
   | stop => intro st st' h _ hs; cases hs; exact h
@@ -73,15 +78,29 @@ theorem run_pc {p : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf p) (ho
     | contSpan => intro hs; cases hs
     | haltSpan => intro hs; cases hs
 
-/-- A run over slots of one instruction costs what the block pays for them. -/
-theorem run_sum {p : PackedIrProg} {last pc : Nat} {toks : List Token} (hr : RunOver p last pc toks)
-    (hu : ∀ q, pc ≤ q → q < last → unitSlot (p.getSlot q) = true) : toks.length = blockCuSum p pc last := by
-  induction hr with
-  | stop => rw [blockCuSum]; simp
-  | @next pc stride tok rest lt hlt dec tail ih =>
-    obtain ⟨hs, -⟩ := slot_word (hu pc (Nat.le_refl _) hlt) dec
-    rw [blockCuSum_of_lt p hlt, ← hs, List.length_cons, ih (fun q h1 h2 => hu q (by omega) h2), unit_cost (hu pc (Nat.le_refl _) hlt) dec,
-      Nat.add_comm]
+/-- A run over whole slots costs what the block pays for them. -/
+theorem run_sum {p : PackedIrProg} {last : Nat} : ∀ (n : Nat) {pc : Nat} {toks : List Token}, toks.length ≤ n → RunOver p last pc toks →
+    (∀ q, pc ≤ q → q < last → Whole p last q) → toks.length = blockCuSum p pc last := by
+  intro n
+  induction n with
+  | zero =>
+    intro pc toks hn hr _
+    obtain rfl := List.eq_nil_of_length_eq_zero (Nat.le_zero.mp hn)
+    cases hr
+    rw [blockCuSum]; simp
+  | succ n ih =>
+    intro pc toks hn hr hu
+    cases hr with
+    | stop => rw [blockCuSum]; simp
+    | @next _ stride tok rest lt hlt dec tail =>
+      rcases hu pc (Nat.le_refl _) hlt with h | ⟨E, hM, hin⟩
+      · obtain ⟨hs, -⟩ := slot_word h dec
+        rw [List.length_cons] at hn
+        rw [blockCuSum_of_lt p hlt, ← hs, List.length_cons, ih (by omega) tail (fun q h1 h2 => hu q (by omega) h2), unit_cost h dec, Nat.add_comm]
+      · obtain ⟨r, e, tl⟩ := run_split E hM.words hin (.next lt hlt dec tail)
+        have hp := hM.pos
+        rw [e, List.length_append] at hn ⊢
+        rw [blockCuSum_of_lt p hlt, hM.stride, hM.cost, ih (by omega) tl (fun q h1 h2 => hu q (by omega) h2)]
 
 /-! ## The three runs -/
 
@@ -116,7 +135,7 @@ theorem oreach_step {s : State} {P : State → Prop}
 theorem call_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg)
     (hgap : ir.cfg.enableStackFrameGaps = false) (hir : PackedIrWf ir) (hop : OperandWf ir) (hwf : AbiWf a)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hok : coldTakes ir d.startPc.toNat (stopOf ir d) 0 = true)
-    (hk : ∀ q, d.startPc.toNat ≤ q → q < stopOf ir d → Known (ir.getSlot q) = true)
+    (hk : ∀ q, d.startPc.toNat ≤ q → q < stopOf ir d → KnownAt ir q)
     (hlen : ∀ toks, RunOver ir (stopOf ir d) d.startPc.toNat toks → toks.length ≤ (owed d).toNat) {st : PackedIrState} {s : State}
     (hpc : st.vm.pc = d.startPc.toNat) (hfund : ((owed d).toNat : Int) ≤ st.vm.cu.toInt)
     (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) st (owed d).toNat s) :
@@ -294,7 +313,7 @@ def Back (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (sy
 structure Replays (ir : PackedIrProg) (plan : MachPlan) (F : Nat) (d : ColdDeoptTask) : Prop where
   ordinary : d.loopOoc = none
   takes    : coldTakes ir d.startPc.toNat (stopOf ir d) 0 = true
-  known    : ∀ q, d.startPc.toNat ≤ q → q < stopOf ir d → Known (ir.getSlot q) = true
+  known    : ∀ q, d.startPc.toNat ≤ q → q < stopOf ir d → KnownAt ir q
   before   : d.cuConsumedBefore.toNat ≤ d.blockMaxCu.toNat
   small    : d.blockMaxCu.toNat < 2 ^ 31
   /-- The words cost no more than the slice has debited. -/

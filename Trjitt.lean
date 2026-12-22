@@ -248,6 +248,7 @@ import Trjitt.Backend.X64OpSimWinMacro
 import Trjitt.Backend.X64OpSimWinMacroSlow
 import Trjitt.Backend.X64OpSimFault
 import Trjitt.Backend.X64OpSimMacro
+import Trjitt.Backend.X64OpSimRegMacro
 import Trjitt.Backend.X64OpSimTrap
 import Trjitt.Backend.X64RefreshProofs
 import Trjitt.Backend.X64Rel
@@ -401,6 +402,8 @@ import Trjitt.Backend.X64ContractGaps
 import Trjitt.Backend.X64MemBetweenWitness
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64BlockCompiled
+import Trjitt.Backend.X64ColdMacro
+import Trjitt.Backend.X64ColdPath
 import Trjitt.Backend.X64Certs
 import Trjitt.Backend.X64CertRun
 import Trjitt.Backend.X64CertFlow

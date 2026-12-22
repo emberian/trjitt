@@ -38,6 +38,7 @@ theorem guarded_local {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} 
     (h : GuardedOp fast F xmm gs pc op) : Local op := by
   cases h with
   | alu h _ => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
+  | fusedOp h => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
   | _ => exact ⟨by simp, by simp, by simp, by simp⟩
 
 /-- **Over the operations of a slice** the guest keeps what the relation knows of it, and pays what they cost. -/
@@ -233,7 +234,7 @@ theorem edge_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan
     · rw [ite_eq_left hu] at a2
       rw [← kC] at hu b2
       obtain ⟨code, vm, hf, k3, t, run3, ho⟩ := hbroke (i + 1) hk vmE st' (m2, m.2)
-        ⟨hk, by rw [kS]; exact hstart, g5, G'.valid, frame', j, hj, hjd, b2, a2, HL, hM2⟩ hu
+        ⟨hk, by rw [kS]; exact hstart, g5, G'.valid, G'.cacheless, frame', j, hj, hjd, b2, a2, HL, hM2⟩ hu
       exact .inr ⟨code, vm, hf, 2 + k3, t, by omega, run2.trans run3, ho⟩
     · rw [ite_eq_right hu, ← hoo, ← eY] at a2
       -- the jump behind the checks

@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64ColdCompiled
-import Trjitt.Backend.ColdPath
+import Trjitt.Backend.X64ColdPath
 
 /-!
 # Underfunded blocks of a compiled program
@@ -229,40 +229,37 @@ theorem issued_refs {p q : ColdPool} {toks : List Token} (hi : Issued p toks q) 
     omega
 
 omit h in
-/-- The words of a run over one-unit slots are words the stepper knows. -/
-theorem path_toks (hop : OperandWf ir) {pc : Nat} {toks : List Token} (hl : ColdPath ir pc toks) : ∀ t ∈ toks, ColdTok ir.version t := by
+/-- The words of a run are words the stepper knows. -/
+theorem path_toks (hw : PackedIrWf ir) (hop : OperandWf ir) {last pc : Nat} {toks : List Token} (hl : ColdPath ir last pc toks)
+    (hs : ∀ q, pc ≤ q → q < last → X64ColdMacro.ColdSlot ir q) : ∀ t ∈ toks, ColdTok ir.version t := by
   induction hl with
   | stop => intro t ht; cases ht
-  | next lt dec hu _ ih =>
+  | next lt hlt dec _ ih =>
     intro t ht
     rcases List.mem_cons.mp ht with rfl | ht
-    · obtain ⟨-, ⟨i, hi, he⟩ | ⟨rfl, -⟩⟩ := slot_word hu dec
-      · have hr := slot_regs (hop _ lt) hi
-        exact .insn (by cases i <;> exact hr) he
-      · exact .nop
-    · exact ih t ht
+    · exact X64ColdMacro.cold_tok hop lt (hs _ (Nat.le_refl _) hlt) dec
+    · exact ih (fun q h1 h2 => hs q (by omega) h2) t ht
 
-/-- **An underfunded block of a compiled program.** The host stands at the descriptor of a block of one-unit slots, window
-    accesses and window checks included, that the pool took, with the block's charge taken, in the state every slot leaves. The guest's run over the block's words halts, and
+/-- **An underfunded block of a compiled program.** The host stands at the descriptor of a block that the pool took, with the block's charge taken, in the state every slot leaves. The guest's run over the block's words halts, and
     the host returns to the C caller with that exit code, pc and meter. A store's copy-on-write callback may run on the way. -/
 theorem compiled_ooc_run {arch : X64Arch} {a : X64Abi} {sys : SyscallHandler}
     {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg)
-    (hgap : ir.cfg.enableStackFrameGaps = false) (hop : OperandWf ir) (hwf : AbiWf a)
+    (hgap : ir.cfg.enableStackFrameGaps = false) (hir : PackedIrWf ir) (hop : OperandWf ir) (hwf : AbiWf a)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) {vmE : VmState} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop}
     {j : Nat} (hj : j < plan.coldOocDescs.size) (hnp : ¬ PureDesc ir plan.coldOocDescs[j]!) (hok : (descRun ir plan j).2 = true)
-    (hunit : ∀ pc, plan.coldOocDescs[j]!.startPc.toNat ≤ pc → pc < plan.coldOocDescs[j]!.endPc.toNat → unitSlot (ir.getSlot pc) = true)
+    (hunit : ∀ pc, plan.coldOocDescs[j]!.startPc.toNat ≤ pc → pc < plan.coldOocDescs[j]!.endPc.toNat → X64ColdMacro.ColdSlot ir pc)
     {st : PackedIrState} {s : State} (hpc : st.vm.pc = plan.coldOocDescs[j]!.startPc.toNat) 
     (hL : Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE (x64FrameBias ir plan.cfg) ret thunk
       (finalAt ir plan (oocId ir (drvInp plan) j).toNat) st plan.coldOocDescs[j]!.blockMaxCu.toNat s) :
-    ∃ toks, ColdPath ir plan.coldOocDescs[j]!.startPc.toNat toks ∧ toks.length + 1 = plan.coldOocDescs[j]!.blockMaxCu.toNat ∧
+    ∃ toks, ColdPath ir plan.coldOocDescs[j]!.endPc.toNat plan.coldOocDescs[j]!.startPc.toNat toks ∧ toks.length + 1 = plan.coldOocDescs[j]!.blockMaxCu.toNat ∧
       X64Arch.OReach arch H s (fun s' => ∃ code vm, replay ir sys toks st = .halt code vm ∧ HaltRel a code vm s') := by
   have hpos : 0 < plan.coldOocDescs[j]!.blockMaxCu.toNat := by
     rcases Nat.eq_zero_or_pos plan.coldOocDescs[j]!.blockMaxCu.toNat with h0 | h0
     · exact absurd (Or.inl (by omega)) hnp
     · exact h0
   obtain ⟨c1, c2⟩ := cold_desc hnp hok
-  obtain ⟨toks, hlin, hlen, hiss⟩ := path_of_success hpos hunit (plan.coldOocDescs[j]!.endPc.toNat - plan.coldOocDescs[j]!.startPc.toNat + 1)
-    (descPool ir plan j) plan.coldOocDescs[j]!.startPc.toNat 0 (Nat.le_refl _) hok
+  obtain ⟨toks, hlin, hlen, hiss⟩ := path_of_success hpos (plan.coldOocDescs[j]!.endPc.toNat - plan.coldOocDescs[j]!.startPc.toNat + 1)
+    (descPool ir plan j) plan.coldOocDescs[j]!.startPc.toNat 0 hok
   have hiss' : Issued (descPool ir plan j) toks (descPool ir plan (j + 1)) := by rw [c2]; exact hiss
   have hle := pool_ooc (ir := ir) (plan := plan) (j := j + 1) hj
   have hle0 := pool_ooc (ir := ir) (plan := plan) (j := j) (Nat.le_of_lt hj)
@@ -293,7 +290,7 @@ theorem compiled_ooc_run {arch : X64Arch} {a : X64Abi} {sys : SyscallHandler}
     · exact fixed_lt h (by decide)
     · exact fixed_lt h (by decide)
   have e17 : land ir plan (ir.numSlots + 17).toUInt32 = finalAt ir plan (ir.numSlots + 17) := land_fixed h (by decide)
-  exact ⟨toks, hlin, by omega, ooc_run I N hwf himg hL hsite hpc rfl rfl (by rw [e17]; exact hstream) (path_toks hop hlin)⟩
+  exact ⟨toks, hlin, by omega, ooc_run I N hwf himg hL hsite hpc rfl rfl (by rw [e17]; exact hstream) (path_toks hir hop hlin hunit)⟩
 
 #trjitt_verify_axioms compiled_ooc_run
 #trjitt_verify_axioms compiled_entries

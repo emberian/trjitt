@@ -185,6 +185,17 @@ theorem enter_run (X : Setting ir plan H base fb) (hS : HasStepper ir plan) {st 
   rw [ite_eq_right (by decide), show hu2.sy.G 30#5 = r (.GPR 30#5) s from old _ (by decide), show hu2.sy.G 19#5 = r (.GPR 19#5) s from old _ (by decide), m3] at h4
   exact h4
 
+/-- The words of a run are words the stepper knows. -/
+theorem Quiet.toks {p : PackedIrProg} {pc : Nat} {toks : List Token} (h : Quiet p pc toks) (hop : OperandWf p) :
+    ∀ t ∈ toks, X64ColdSim.ColdTok p.version t := by
+  induction h with
+  | stop => intro t ht; cases ht
+  | next lt dec unit _ _ ih =>
+    intro t ht
+    rcases List.mem_cons.mp ht with rfl | ht
+    · exact X64ColdMacro.cold_tok hop lt (.inl unit) dec
+    · exact ih t ht
+
 /-- **An underfunded block of one-unit slots.** -/
 theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : 1 < plan.blocks[i]!.blockMaxCu.toNat)
     (h2 : isPureSingleSlotBlock ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = false)
@@ -265,7 +276,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
   have g0 := Live.ground X L
   obtain ⟨CL, -, -⟩ := Fits.stepper F R hS base
   obtain ⟨-, -, core, halts, -⟩ := core_parts CL
-  have hcold : ∀ t ∈ toks, X64ColdSim.ColdTok ir.version t := X64ColdCompiled.path_toks hW.operands hq.path
+  have hcold : ∀ t ∈ toks, X64ColdSim.ColdTok ir.version t := hq.toks hW.operands
   have go : OGo H m.2 s' (fun u => ∃ code vm, replay ir sys toks st = .halt code vm ∧ Failed env sp ra code vm u) := by
     refine OGo.trans start.lift fun u hu => ?_
     refine OGo.trans (cold_run X.serves core X.img g0 (Setting.helps X) rfl hW.noGaps (rp := 4 * fidWord ir plan 26 + ((thePool ir plan).words.size + cs.pool.refs.size))

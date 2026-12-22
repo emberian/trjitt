@@ -891,6 +891,23 @@ theorem boundary_wroteSpan {s t : ZellicX86.State} {st : PackedIrState} {n next 
   rw [hcu, hrel.2]
   exact cu_span_step st.vm.cu n c
 
+/-- `Quiet`, and the window registers stay. -/
+def QuietW (feat : Features) : Effect := fun st s st' t =>
+  Quiet feat st s st' t ∧ t.cpu.gpr.get rdx = s.cpu.gpr.get rdx ∧ t.cpu.gpr.get rcx = s.cpu.gpr.get rcx
+
+theorem mask_part {m : UInt32} (h : ((m &&& (regBit rdx.val ||| regBit rcx.val)) == 0) = true) :
+    ((m &&& regBit rdx.val) == 0) = true ∧ ((m &&& regBit rcx.val) == 0) = true := by
+  simp only [beq_iff_eq] at h ⊢
+  have key : ∀ x y z : BitVec 32, x &&& (y ||| z) = 0#32 → x &&& y = 0#32 ∧ x &&& z = 0#32 := fun x y z h => by
+    have e : ∀ i, (x &&& y).getLsbD i = false ∧ (x &&& z).getLsbD i = false := fun i => by
+      have := congrArg (fun v => v.getLsbD i) h
+      simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_zero] at this ⊢
+      revert this
+      cases x.getLsbD i <;> cases y.getLsbD i <;> cases z.getLsbD i <;> decide
+    exact ⟨BitVec.eq_of_getLsbD_eq fun i _ => by rw [(e i).1, BitVec.getLsbD_zero], BitVec.eq_of_getLsbD_eq fun i _ => by rw [(e i).2, BitVec.getLsbD_zero]⟩
+  obtain ⟨h1, h2⟩ := key m.toBitVec (regBit rdx.val).toBitVec (regBit rcx.val).toBitVec (congrArg UInt32.toBitVec h)
+  exact ⟨UInt32.eq_of_toBitVec_eq h1, UInt32.eq_of_toBitVec_eq h2⟩
+
 /-- **A step of `c` units that writes one guest register.** `sim_pureWrite` for a guest step
     of any cost: the block holds `n + c` units of debit before and `n` after. -/
 theorem sim_spanWrite (a : X64Arch) (base : Addr) {zones : ZoneMap} {m : UInt32}
@@ -902,7 +919,7 @@ theorem sim_spanWrite (a : X64Arch) (base : Addr) {zones : ZoneMap} {m : UInt32}
       ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) (wroteSpan st dst v next c) short ∧
         1 < c)
     (hm : ((m &&& hotMask) == m) = true) (hmcu : ((m &&& regBit x64Cu.val) == 0) = true)
-    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
+    (hmw : ((m &&& (regBit rdx.val ||| regBit rcx.val)) == 0) = true) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (hpure : b'.fixups = b.fixups ∧ b.bytes.size ≤ b'.bytes.size) (ext : X64Ext b' cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
@@ -916,7 +933,7 @@ theorem sim_spanWrite (a : X64Arch) (base : Addr) {zones : ZoneMap} {m : UInt32}
             (b'.bytes.size - b.bytes.size)) ∧
           CodeBuf.LoadedX64 a.profile.feat s' base (finalizeX64CodeBuf cb offs tid).1 ∧
           X64SimRel (st.vm.setReg dst v) s')) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n
       next (x64RemapOff cb offs b'.bytes.size) := by
   obtain ⟨hem, hoff⟩ := emittedAt_final offs tid hw hpure.1 hpure.2 ext wf
   obtain ⟨k, hspec⟩ := spec hem
@@ -925,7 +942,7 @@ theorem sim_spanWrite (a : X64Arch) (base : Addr) {zones : ZoneMap} {m : UInt32}
   refine ⟨_, mt, k, guest, rfl, rfl,
     by simp [wroteSpan, PackedIrState.setReg, VmState.setReg], rfl,
     hstep, boundary_wroteSpan hrel hsim (hf.gpr x64Cu hmcu), ⟨by rw [hoff]; exact hrip, hload⟩,
-    quietFrame hf hm, rfl, rfl, ?_⟩
+    ⟨quietFrame hf hm, rfl, rfl, ?_⟩, hf.gpr rdx (mask_part hmw).1, hf.gpr rcx (mask_part hmw).2⟩
   exact vmState_getReg_setReg_ne _ dst 10 v (fun h => h10 (by rw [← h]; rfl))
 
 theorem decodeMacroCu_pos (raw : UInt8) : 1 ≤ decodeMacroCu raw := by
@@ -1011,7 +1028,7 @@ theorem sim_emitX64Op_macroFixed (a : X64Arch) (base : Addr) {zones : ZoneMap} {
     (hfund : ((decodeMacroCu cuT : Nat) : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + decodeMacroCu cuT))
     (hm : ((m &&& hotMask) == m) = true) (hmcu : ((m &&& regBit x64Cu.val) == 0) = true)
-    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
+    (hmw : ((m &&& (regBit rdx.val ||| regBit rcx.val)) == 0) = true) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (hbuf : emitX64MacroStraightLineToBuf b kind cuT cuA d.val.toUInt8 r1 r2 r3 a0 a1 w0 w1 =
       (emitX64MacroStraightLine b kind cuT cuA d.val.toUInt8 r1 r2 r3 a0 a1).1)
     (hpure : (emitX64MacroStraightLine b kind cuT cuA d.val.toUInt8 r1 r2 r3 a0 a1).1.fixups =
@@ -1034,7 +1051,7 @@ theorem sim_emitX64Op_macroFixed (a : X64Arch) (base : Addr) {zones : ZoneMap} {
               b.bytes.size)) ∧
           CodeBuf.LoadedX64 a.profile.feat s' base (finalizeX64CodeBuf cb offs tid).1 ∧
           X64SimRel (st.vm.setReg d.val.toUInt8 v) s')) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (decodeMacroCu cuT) n (st.vm.pc + (if span == 0 then 1 else span.toNat))
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
         w0 w1 slow redirect).cb.bytes.size) := by
@@ -1042,7 +1059,10 @@ theorem sim_emitX64Op_macroFixed (a : X64Arch) (base : Addr) {zones : ZoneMap} {
   dsimp only at ext ⊢
   rw [hbuf] at ext ⊢
   exact sim_spanWrite a base (fin10_ne10 d) hrel (guest_macroFixed hmf hcu hpc hcold hop hfund)
-    hm hmcu hw wf hpure ext hat spec
+    hm hmcu hmw hw wf hpure ext hat spec
+
+theorem mask_dstf_w (d : Fin 10) : (((regBit (hostReg d).val ||| flagsBit) &&& (regBit rdx.val ||| regBit rcx.val)) == 0) = true := by
+  revert d; decide
 
 theorem macro_leaImm64_form (b : CodeBuf) (cuT cuA : UInt8) (d s : Fin 10) (r2 r3 : UInt8)
     (a0 a1 : UInt32) :
@@ -1067,14 +1087,14 @@ theorem sim_emitX64Op_leaImm64 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (decodeMacroCu cuT) n (st.vm.pc + (if span == 0 then 1 else span.toNat))
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
         w0 w1 slow redirect).cb.bytes.size) := by
   have hform := macro_leaImm64_form b cuT cuA d s r2 r3 a0 a1
   refine sim_emitX64Op_macroFixed a base (zones := defaultZoneMap)
     (MacroFixed.leaImm64 s.val.toUInt8 r2 a0 a1) hcu hpc hcold hop hfund hrel
-    (mask_dstf_hot d) (mask_dstf_cu d) hw wf ?_ ?_ ext hat
+    (mask_dstf_hot d) (mask_dstf_cu d) (mask_dstf_w d) hw wf ?_ ?_ ext hat
     (fun hem => ⟨1, x64Spec_macro_leaImm64 a.profile defaultZoneMap b _ base _ st.vm cuT cuA d s
       r2 r3 a0 a1 hem⟩)
   · unfold emitX64MacroStraightLineToBuf

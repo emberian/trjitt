@@ -4,8 +4,7 @@ import Trjitt.Backend.X64ColdBlockRun
 /-!
 # Blocks the cold stepper finishes
 
-`broke_cold` is the `Broke` clause of the whole-program simulation for blocks of one-unit instructions with loads, stores,
-divisions and `lddw`: when the guest cannot pay for the block, the host runs it word by word up to the guest's halt.
+`broke_cold` is the `Broke` clause of the whole-program simulation for blocks of instructions and fixed-price macros: when the guest cannot pay for the block, the host runs it word by word up to the guest's halt.
 `coldTakes` is the check that the pool takes the block; it is a computation on the program.
 -/
 
@@ -21,7 +20,7 @@ open Trjitt.Backend.X64OpSimCall (oracleEnv)
 open Trjitt.Backend.X64WholeSim (Observed)
 open Trjitt.Backend.X64Adequacy hiding HostEnv
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ColdOoc Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ProgramSim
-open Trjitt.Backend.MachPlanSliceProofs
+open Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdSim Trjitt.Backend.X64BlockRun
 
 set_option maxHeartbeats 1000000
 
@@ -59,68 +58,110 @@ section
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
 
-/-- **A guest that runs over words it cannot pay for halts**, where the run over the words does. A slot that reads the window
-    cache needs a cache that is right. -/
-theorem fated_of_replay (hop : OperandWf ir) (hgap : ir.cfg.enableStackFrameGaps = false) {pc : Nat} {toks : List Token}
-    (hl : ColdPath ir pc toks) : ∀ {s t : PackedIrState} {code : ExitCode} {vm : VmState}, SameVm s t → s.vm.pc = pc →
-    s.vm.cu.toInt ≤ toks.length → ((∀ q, readsWin (ir.getSlot q) = false) ∨ PackedIrStateValid t) →
-    replay ir sys toks s = .halt code vm → Fated ir sys code vm t := by
-  induction hl with
-  | stop pc =>
-    intro s t code vm hsm hpc hcu _ hr
+/-- **A guest that runs over words it cannot pay for halts** where the run over the words does, as far as the C caller can tell. -/
+theorem fated_of_replay (hop : OperandWf ir) (hgap : ir.cfg.enableStackFrameGaps = false) {last : Nat} : ∀ (n : Nat) {pc : Nat} {toks : List Token},
+    toks.length ≤ n → ColdPath ir last pc toks → (∀ q, pc ≤ q → q < last → ColdSlot ir q) → ∀ {s t : PackedIrState} {code : ExitCode} {vm : VmState},
+    SameVm s t → t.vm.pc = pc → t.vm.cu.toInt ≤ toks.length → 11 ≤ t.vm.regs.size → PackedIrStateValid t → Cacheless ir t →
+    replay ir sys toks s = .halt code vm → ∃ vm', Fated ir sys code vm' t ∧ Alike code vm vm' := by
+  intro n
+  induction n with
+  | zero =>
+    intro pc toks hn hl _ s t code vm hsm _ hcu _ _ _ hr
+    obtain rfl := List.eq_nil_of_length_eq_zero (Nat.le_zero.mp hn)
     cases hr
-    rw [hsm.1] at hcu ⊢
-    exact .now (stepPackedIr_cu_le_zero ir sys t (by rw [Int64.le_iff_toInt_le]; simpa using hcu))
-  | @next pc stride tok rest lt dec hu _ ih =>
-    intro s t code vm hsm hpc hcu hv hr
-    have hw : readsWin (ir.getSlot pc) = true → PackedIrStateValid t := fun hq =>
-      hv.resolve_left fun hn => by rw [hn pc] at hq; cases hq
-    have hsame := slot_same sys hop hgap lt hu dec hsm (by rw [← hsm.1]; exact hpc) hw
-    have hm := slot_moved sys hop lt hu dec hpc hsm.2.1
-    have hval := fun (t' : PackedIrState) (hx : PackedIrStateValid t) => (stepPackedIr_preserves_valid ir sys (st' := t') hx).1
-    rw [replay] at hr
-    revert hsame hm hr
-    cases stepToken ir sys tok s false with
-    | cont s1 =>
-      cases ht : stepPackedIr ir sys t with
-      | cont t1 =>
-        intro hr hs1 hm
-        obtain ⟨hpos, h2, h3⟩ : ¬ s.vm.cu ≤ 0 ∧ s1.vm.pc = pc + stride ∧ s1.vm.cu = s.vm.cu - 1 := hm
-        have hge : (1 : Int64) ≤ s.vm.cu := Int64.le_iff_toInt_le.mpr (by
-          rw [Int64.le_iff_toInt_le, Int64.toInt_zero] at hpos
-          rw [show (1 : Int64).toInt = 1 by decide]; omega)
-        refine .later (.inl ⟨ht, rfl⟩) (ih hs1 h2 ?_ (hv.imp id fun hx => hval t1 hx ht) hr)
-        rw [h3, Int64.toInt_sub_of_le _ _ (by decide) hge, show (1 : Int64).toInt = 1 by decide]
-        rw [List.length_cons] at hcu
-        omega
-      | halt => intro _ hs1; exact hs1.elim
-      | contSpan => intro _ hs1; exact hs1.elim
-      | haltSpan => intro _ hs1; exact hs1.elim
-    | halt c v =>
-      cases ht : stepPackedIr ir sys t with
-      | halt c' v' =>
-        intro hr hs1 _
-        obtain ⟨rfl, rfl⟩ : c = c' ∧ v = v' := hs1
-        cases hr
-        exact .now ht
-      | cont => intro _ hs1; exact hs1.elim
-      | contSpan => intro _ hs1; exact hs1.elim
-      | haltSpan => intro _ hs1; exact hs1.elim
-    | contSpan => intro _ _ hm; exact hm.elim
-    | haltSpan => intro _ _ hm; exact hm.elim
+    exact ⟨t.vm, .now (.now (stepPackedIr_cu_le_zero ir sys t (by rw [Int64.le_iff_toInt_le]; simpa using hcu))), by rw [hsm.1]; exact .refl _ _⟩
+  | succ n ih =>
+    intro pc toks hn hl hs s t code vm hsm hpc hcu hsz hv hca hr
+    cases hl with
+    | stop =>
+      cases hr
+      exact ⟨t.vm, .now (.now (stepPackedIr_cu_le_zero ir sys t (by rw [Int64.le_iff_toInt_le]; simpa using hcu))), by rw [hsm.1]; exact .refl _ _⟩
+    | @next _ stride tok rest lt hlt dec tail =>
+      have hval := fun (t' : PackedIrState) => (stepPackedIr_preserves_valid ir sys (st' := t') hv).1
+      rcases hs pc (Nat.le_refl _) hlt with hu | ⟨E, hM⟩ | ⟨tk, hF⟩
+      · -- one instruction
+        have hsame := slot_same sys hop hgap lt hu dec hsm hpc fun _ => hv
+        have hm := slot_moved sys hop lt hu dec (by rw [hsm.1]; exact hpc) hsm.2.1
+        have hg := (cold_tok hop lt (.inl hu) dec).step sys s
+        rw [replay] at hr
+        revert hsame hm hr hg
+        cases stepToken ir sys tok s false with
+        | cont s1 =>
+          cases ht : stepPackedIr ir sys t with
+          | cont t1 =>
+            intro hr hs1 hm hg
+            obtain ⟨hz, g⟩ : _ ∧ Straightened s s1 := hg
+            have T : Took ir sys 1 t t1 := .inl ⟨ht, rfl⟩
+            obtain ⟨vm', f, a⟩ := ih (by rw [List.length_cons] at hn; omega) tail (fun q h1 h2 => hs q (by omega) h2) hs1 (by rw [← hs1.1]; exact hm.2.1)
+              (by rw [← hs1.1, g.cu, (cu_step hz).1, hsm.1]; rw [List.length_cons] at hcu; omega) (by rw [← hs1.1, g.size, hsm.1]; exact hsz) (hval t1 ht)
+              (hca.took T) hr
+            exact ⟨vm', .later T f, a⟩
+          | halt => intro _ hs1; exact hs1.elim
+          | contSpan => intro _ hs1; exact hs1.elim
+          | haltSpan => intro _ hs1; exact hs1.elim
+        | halt c v =>
+          cases ht : stepPackedIr ir sys t with
+          | halt c' v' =>
+            intro hr hs1 _ _
+            obtain ⟨rfl, rfl⟩ : c = c' ∧ v = v' := hs1
+            cases hr
+            exact ⟨_, .now (.now ht), .refl _ _⟩
+          | cont => intro _ hs1; exact hs1.elim
+          | contSpan => intro _ hs1; exact hs1.elim
+          | haltSpan => intro _ hs1; exact hs1.elim
+        | contSpan => intro _ _ hm; exact hm.elim
+        | haltSpan => intro _ _ hm; exact hm.elim
+      · -- a macro, all of its words or some of them
+        have hpos := hM.pos
+        have sem := hM.sem sys hsm hpc hsz hca
+        rcases path_split E hM.words (.next lt hlt dec tail) with ⟨rest', e, tl⟩ | ⟨rest', hne, e⟩
+        · rw [e, replay_append sys E rest' s hM.valid] at hr
+          revert hr sem
+          cases hq : runToks ir sys E s with
+          | cont s1 =>
+            rintro ⟨t1, T, hs1, hp1⟩ hr
+            have R := runToks_ran sys hM.valid hq
+            have hcu1 := R.cu
+            rw [e, List.length_append] at hcu hn
+            rw [hsm.1] at hcu1
+            have hv1 : PackedIrStateValid t1 := valid_took hv T
+            obtain ⟨vm', f, a⟩ := ih (by omega) tl (fun q h1 h2 => hs q (by omega) h2) hs1 (by rw [← hs1.1, hp1, hpc])
+              (by rw [← hs1.1]; omega) (by rw [← hs1.1, R.size, hsm.1]; exact hsz) hv1 (hca.took T) hr
+            exact ⟨vm', .later T f, a⟩
+          | halt c v =>
+            rintro ⟨vm', h1, h2⟩ hr
+            cases hr
+            exact ⟨vm', .now h1, h2⟩
+          | contSpan => exact fun h => h.elim
+          | haltSpan => exact fun h => h.elim
+        · have hr' := replay_cut sys (tok :: rest) rest' s hne (fun t ht => hM.valid t (by rw [e]; exact List.mem_append_left _ ht)) (by rw [hsm.1]; exact hcu) hr
+          rw [← e] at hr'
+          rw [hr'] at sem
+          obtain ⟨vm', h1, h2⟩ := sem
+          exact ⟨vm', .now h1, h2⟩
+      · -- the first half of a fused branch ends the path
+        have dec' := dec
+        rw [hF.dec] at dec'
+        simp only [Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at dec'
+        obtain ⟨rfl, rfl⟩ := dec'
+        cases tail with
+        | next _ _ d => exact absurd d (hF.last _ _)
+        | stop =>
+          obtain ⟨vm', h1, h2⟩ := hF.sem sys hsm hpc hsz (by simpa using hcu) hr
+          exact ⟨vm', .now h1, h2⟩
 
-/-- **An underfunded entry into a block of one-unit slots.** The host stands at the block's cold descriptor `j` with the debit taken.
+/-- **An underfunded entry into a block of instructions and macros.** The host stands at the block's cold descriptor `j` with the debit taken.
     The guest halts where the run over the block's words does, and the host reports that halt to the C caller. The program need not be
     covered; a block with window accesses needs a guest whose window cache is right. -/
 theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFaults H) (hgap : ir.cfg.enableStackFrameGaps = false)
-    (hop : OperandWf ir) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hcfg : plan.cfg = ir.cfg) {i j : Nat}
+    (hir : PackedIrWf ir) (hop : OperandWf ir) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hcfg : plan.cfg = ir.cfg) {i j : Nat}
     (hj : j < plan.coldOocDescs.size) (eD : plan.coldOocDescs[j]! = X64Stream.header plan.blocks[i]!)
     (hnp : ¬ PureDesc ir (X64Stream.header plan.blocks[i]!))
-    (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → unitSlot (ir.getSlot pc) = true)
+    (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → ColdSlot ir pc)
     (htake : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true)
     {vmE : VmState} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {st : PackedIrState} (m : X64Arch.MachineState × HostSide)
     (hpc : st.vm.pc = plan.blocks[i]!.startPc.toNat) (hcold : st.coldMidBlock = false)
-    (hv : (∀ q, readsWin (ir.getSlot q) = false) ∨ PackedIrStateValid st)
+    (hv : PackedIrStateValid st) (hca : Cacheless ir st)
     (hu : st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat)
     (hL : Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE (x64FrameBias ir plan.cfg) ret thunk
       (finalAt ir plan (oocId ir (drvInp plan) j).toNat) st plan.blocks[i]!.blockMaxCu.toNat m.1.1) :
@@ -129,30 +170,32 @@ theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFau
     rcases Nat.eq_zero_or_pos plan.blocks[i]!.blockMaxCu.toNat with h0 | h0
     · exact absurd (Or.inl (by show plan.blocks[i]!.blockMaxCu.toNat ≤ 1; omega)) hnp
     · exact h0
-  obtain ⟨toks, hlin, hlen, hrun⟩ := compiled_ooc_run (j := j) h hserv hcfg hgap hop hwf himg hj (by rw [eD]; exact hnp)
+  obtain ⟨toks, hlin, hlen, hrun⟩ := compiled_ooc_run (j := j) h hserv hcfg hgap hir hop hwf himg hj (by rw [eD]; exact hnp)
     (takes_any _ (by rw [eD]; exact htake)) (by rw [eD]; exact hunit) (by rw [eD]; exact hpc) (by rw [eD]; exact hL)
   rw [eD] at hlin hlen
   have hlen' : toks.length + 1 = plan.blocks[i]!.blockMaxCu.toNat := hlen
   obtain ⟨k, t, hk, ⟨code, vm, hr, hh⟩, -⟩ := hrun m.2 m.1.2
-  exact ⟨code, vm, fated_of_replay hop hgap hlin ⟨rfl, hcold, hcold⟩ hpc (by omega) hv hr, k, t, hk, Observed.of_haltRel hh⟩
+  obtain ⟨vm', f, a1, a2, a3⟩ := fated_of_replay hop hgap _ (Nat.le_refl _) hlin hunit ⟨rfl, hcold, hcold⟩ hpc (by omega) hL.1.1.2.1 hv hca hr
+  have o := Observed.of_haltRel hh
+  exact ⟨code, vm', f, k, t, hk, o.clean, o.exit, o.abort, by rw [a2]; exact o.cu, by rw [a1]; exact o.haltPc, fun e => by rw [a3 e]; exact o.r0 e⟩
 
 /-- **A block of a covered program that needs the cold stepper**: loads, stores, divisions, `lddw` and calls in any
     order. -/
 theorem broke_cold (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size)
     (hnp : ¬ PureDesc ir (X64Stream.header plan.blocks[i]!))
-    (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → unitSlot (ir.getSlot pc) = true)
+    (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → ColdSlot ir pc)
     (htake : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) :
     Broke arch a ir plan fast H i := by
   intro vmE st m A hu
   obtain ⟨j, hj, eD, hL⟩ := A.live
-  exact cold_block_ooc X.cov.fits X.serves X.cov.wf.noGaps X.cov.wf.operands X.abi X.img X.cfg_eq hj eD hnp hunit htake m A.pc A.cold
-    (.inr A.valid) hu hL
+  exact cold_block_ooc X.cov.fits X.serves X.cov.wf.noGaps X.cov.wf.toPackedIrWf X.cov.wf.operands X.abi X.img X.cfg_eq hj eD hnp hunit htake m A.pc A.cold
+    A.valid A.cache hu hL
 
-/-- What a block needs for its underfunded entry: a shared stub serves it, or it has only one-unit slots and the
-    pool takes it. Both are computations on the program. -/
+/-- What a block needs for its underfunded entry: a shared stub serves it, or it has only slots the cold path goes over
+    and the pool takes it. -/
 def ColdOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop :=
   PureDesc ir (X64Stream.header plan.blocks[i]!) ∨
-  ((∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → unitSlot (ir.getSlot pc) = true) ∧
+  ((∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → ColdSlot ir pc) ∧
     coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true)
 
 /-- A pure block is a walk of single slots. -/

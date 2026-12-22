@@ -34,17 +34,14 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 
 /-! ## The slice -/
 
-theorem known_of_unit {op : IrOpView} (h : ColdOp.unitSlot op = true) : X64ColdSlice.Known op = true := by
-  unfold X64ColdSlice.Known; split
-  · rfl
-  · exact h
-
 /-- The guest halts some steps on, and the host reports it. -/
 theorem ends_of_run (X : Setting arch a ir plan fast H) {vmE vm : VmState} {off n k : Nat} {st : PackedIrState}
-    {code : ExitCode} {m m' : X64Arch.MachineState × HostSide} (hf : Fated ir sys code vm st)
+    {vm' : VmState} {code : ExitCode} {m m' : X64Arch.MachineState × HostSide} (hf : Fated ir sys code vm' st) (al : X64ColdMacro.Alike code vm vm')
     (hL : LiveIn arch a ir plan vmE off st n m.1.1) (run : StepN (arch.oracleMachine H) k m m')
     (hh : HaltRel a code vm m'.1.1) : Ends arch a ir H st m := by
-  refine ⟨code, vm, hf, k, m', ?_, run, .of_haltRel hh⟩
+  obtain ⟨a1, a2, a3⟩ := al
+  have o := X64WholeSim.Observed.of_haltRel hh
+  refine ⟨code, vm', hf, k, m', ?_, run, o.clean, o.exit, o.abort, by rw [a2]; exact o.cu, by rw [a1]; exact o.haltPc, fun e => by rw [a3 e]; exact o.r0 e⟩
   cases run with
   | zero => exact absurd hh (live_not_halted X.abi X.room hL)
   | succ _ _ => omega
@@ -116,12 +113,12 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
   have R : Replays ir plan ir.cfg.stackFrameSize (replayOf ir plan i s sl g0 g1) :=
     { ordinary := rfl
       takes := hk
-      known := fun q h1 h2 => known_of_unit (h.unit q h1 (by rw [hstop, estop] at h2; exact h2))
+      known := fun q h1 h2 => X64ColdSlice.Whole.known (h.whole q h1 (by rw [hstop, estop] at h2; exact h2))
       before := by show sl.cuConsumedBefore.toNat ≤ ((drvInp plan).block i).blockMaxCu.toNat; omega
       small := hb
       paid := fun toks hrun => by
         rw [hstop, estop] at hrun
-        rw [run_sum hrun h.unit]
+        rw [run_sum _ (Nat.le_refl _) hrun h.whole]
         show _ ≤ ((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat
         have : blockCuSum ir (replayOf ir plan i s sl g0 g1).startPc.toNat (guardStop ir plan i g1 sl) =
           blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl) := rfl
@@ -154,7 +151,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
     obtain ⟨hI, hR, hA⟩ := hin
     have hfast : ∀ f ∈ (hintAt ir plan sl.startPc.toNat).repair, fast = true := fun f hf => (h.repair f hf).1
     have r := slice_steps (H := H) hF X.serves X.cfg_eq X.cov.wf.noGaps X.cov.wf.toPackedIrWf X.cov.wf.operands X.starts X.abi X.img hl R
-      hstop (fun q h1 h2 => h.unit q h1 (by rw [estop] at h2; exact h2)) (t := st) C.pc C.cold (.inr G.valid) C.fund (fun hne t1 p e => by
+      hstop (fun q h1 h2 => by rw [estop] at h2 ⊢; exact h.whole q h1 h2) (t := st) C.pc C.cold G.valid G.cacheless C.fund (fun hne t1 p e => by
         obtain ⟨f, hf⟩ := List.exists_mem_of_ne_nil _ hne
         rw [estop, show blockCuSum ir (replayOf ir plan i s sl g0 g1).startPc.toNat (guardStop ir plan i g1 sl) = cost from hcost] at p
         exact (over p).2.2.2 _ (C.inv.frame (hfast f hf))) ⟨hR, hA, HL, hI⟩
@@ -162,7 +159,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
     have run2 := run.trans run'
     unfold SliceEnd at r
     rw [estop] at r
-    rcases r with ⟨t1, p, p1, p2, -, ⟨q1, v, qv⟩⟩ | ⟨code, vm, hf, hh⟩
+    rcases r with ⟨t1, p, p1, p2, -, ⟨q1, v, qv⟩⟩ | ⟨code, vm, vm', hf, al, hh⟩
     · left
       rw [show blockCuSum ir (replayOf ir plan i s sl g0 g1).startPc.toNat (guardStop ir plan i g1 sl) = cost from hcost] at p q1
       obtain ⟨⟨c, go⟩, G', hcu, -⟩ := over p
@@ -179,7 +176,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
         obtain ⟨o, ho, -, -⟩ := frame_access (a := arch) (ms := mt'.1) hI' (G'.framePos X ⟨r1, r2, HL', hI'⟩ (.inl (hfast f hf)))
           (x64FrameBias_bound _ _) (h.repair f hf).2.2
         exact ⟨_, FrameGuest.load_stack (cfg := ir.cfg) X.cov.wf.noGaps ho⟩
-    · exact .inr (.inr (ends_of_run X hf hL0 run2 hh))
+    · exact .inr (.inr (ends_of_run X hf al hL0 run2 hh))
   -- behind the guards: the copies, and the body
   have rest : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout} {x : EmitState}, StepN (arch.oracleMachine H) k m (mt, m.2) →
       guardsPart ir plan i s sl g0 g1 = saveWindows x (hintAt ir plan sl.startPc.toNat) → Walk (fixedIds ir (drvInp plan)) s x →

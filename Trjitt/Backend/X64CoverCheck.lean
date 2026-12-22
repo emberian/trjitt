@@ -16,6 +16,7 @@ open Trjitt.Backend.FrameGuest Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSl
 open Trjitt.Backend.X64Emit Trjitt.Backend.X64ColdOoc Trjitt.Backend.X64OpSimFused
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64RunSlots Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64ColdBroke
 open Trjitt.Backend.X64OpSimAluAll Trjitt.Backend.X64OpSimDivMacro Trjitt.Backend.ColdOp
+open Trjitt.Backend.X64OpSimRegMacro Trjitt.Emit.ConstDiv
 open Trjitt.Backend.X64SingletonSim Trjitt.Backend.X64SingletonExit Trjitt.Backend.X64ReturnSites
 
 /-! ## Slots -/
@@ -24,6 +25,21 @@ open Trjitt.Backend.X64SingletonSim Trjitt.Backend.X64SingletonExit Trjitt.Backe
 def frameHomeB (xmm : X64Xmm.Plan) (pc : Nat) : MemWidth → Bool
   | .b8 => (X64Xmm.hint xmm pc).frame == 0
   | _ => true
+
+/-- `MacroSlot`. -/
+def fixedB : IrOpView → Bool
+  | .macroOp .leaImm64 _ ct ca d s _ _ _ _ => wregOk d && (rregOk s && decide (decodeMacroCu ca ≤ decodeMacroCu ct))
+  | .macroOp .zextShift64 _ ct ca d s _ _ a _ | .macroOp .sextShift64 _ ct ca d s _ _ a _ =>
+    wregOk d && (wregOk s && (decide (decodeMacroCu ca ≤ decodeMacroCu ct) && ((a == 8 || a == 16) || a == 32)))
+  | .macroOp .ubfx64 _ ct ca d s _ _ a w =>
+    wregOk d && (wregOk s && (decide (decodeMacroCu ca ≤ decodeMacroCu ct) && (decide (a.toNat < 64) && (decide (0 < w.toNat) && decide (w.toNat < 64)))))
+  | _ => false
+
+/-- A quotient by a constant the emitter has a plan for. -/
+def udivB : IrOpView → Bool
+  | .macroOp .constUdiv64 _ ct ca d _ _ _ a b => wregOk d && (decide (decodeMacroCu ca ≤ decodeMacroCu ct) && (a &&& 1 == 0 &&
+      (chooseUdiv64Magic (if ((a >>> 1) &&& 1) == 1 then b.toUInt64 else sext32To64 (Int32.ofUInt32 b))).isSome))
+  | _ => false
 
 /-- `SlotOk`, given that the operands are admissible. -/
 def slotB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → Bool
@@ -34,11 +50,43 @@ def slotB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → 
   | .frameBump _ => !fast
   | .fastFrameLoad w _ off | .fastFrameStoreReg w _ off => fast && frameFits F w off && frameHomeB xmm pc w
   | .fastFrameStoreImm w off _ => fast && frameFits F w off
-  | _ => false
+  | op => fixedB op || udivB op
 
 theorem fin_reg {d : Sbpf.Reg} (h : wregOk d = true) : ∃ f : Fin 10, d = f.val.toUInt8 := by
   have h' : d.toNat < 10 := by simpa [wregOk] using h
   exact ⟨⟨d.toNat, h'⟩, UInt8.toNat_inj.mp (by simp [Nat.toUInt8, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show d.toNat < 256 by omega)])⟩
+
+theorem fixedB_sound {op : IrOpView} (h : fixedB op = true) : MacroSlot op := by
+  unfold fixedB at h
+  split at h <;> simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.false_eq_true] at h
+  · obtain ⟨h1, h2, h3⟩ := h
+    obtain ⟨d, rfl⟩ := fin_reg h1
+    rename_i s _ _ _ _
+    by_cases hs : s.toNat < 10
+    · obtain ⟨s', rfl⟩ := fin_reg (d := s) (by simpa [wregOk] using hs)
+      exact .lea _ _ _ d s' _ _ _ _ h3
+    · obtain rfl : s = 10 := UInt8.toNat_inj.mp (by have : s.toNat < 11 := by simpa [rregOk] using h2
+                                                    show s.toNat = 10; omega)
+      exact .lea10 _ _ _ d _ _ _ _ h3
+  · obtain ⟨h1, h2, h3, h4⟩ := h
+    obtain ⟨d, rfl⟩ := fin_reg h1; obtain ⟨s, rfl⟩ := fin_reg h2
+    exact .zext _ _ _ d s _ _ _ _ h3 (or_assoc.mp h4)
+  · obtain ⟨h1, h2, h3, h4⟩ := h
+    obtain ⟨d, rfl⟩ := fin_reg h1; obtain ⟨s, rfl⟩ := fin_reg h2
+    exact .sext _ _ _ d s _ _ _ _ h3 (or_assoc.mp h4)
+  · obtain ⟨h1, h2, h3, h4, h5, h6⟩ := h
+    obtain ⟨d, rfl⟩ := fin_reg h1; obtain ⟨s, rfl⟩ := fin_reg h2
+    exact .ubfx _ _ _ d s _ _ _ _ h3 h4 h5 h6
+
+theorem udivB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {pc : Nat} {op : IrOpView} (h : udivB op = true) : SlotOk fast F xmm pc op := by
+  unfold udivB at h
+  split at h
+  · simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨h1, h2, h3, h4⟩ := h
+    obtain ⟨d, rfl⟩ := fin_reg h1
+    obtain ⟨pl, hp⟩ := Option.isSome_iff_exists.mp h4
+    exact .udiv _ _ _ d _ _ _ _ _ pl (beq_iff_eq.mp h3) hp h2
+  · cases h
 
 theorem frameHome_of {xmm : X64Xmm.Plan} {pc : Nat} {w : MemWidth} (h : frameHomeB xmm pc w = true) (d : Sbpf.Reg) (off : Int16) :
     FrameHome xmm pc (.fastFrameLoad w d off) ∧ FrameHome xmm pc (.fastFrameStoreReg w d off) := by
@@ -130,6 +178,7 @@ theorem slotB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {ver : Version} 
   | fastFrameStoreImm w off imm =>
     simp only [slotB, Bool.and_eq_true] at h
     exact .op (.run (.frameStoreImm w off imm h.1 h.2) trivial)
+  | macroOp => exact (Bool.or_eq_true _ _ |>.mp h).elim (fun h => .fusedOp (fixedB_sound h)) udivB_sound
   | _ => cases h
 
 /-! ## Blocks -/
@@ -164,6 +213,59 @@ theorem rangeAll_sound {ir : PackedIrProg} {P : IrOpView → Bool} : ∀ (n pc :
     by_cases hq : q = pc
     · rw [hq]; exact h.1
     · exact rangeAll_sound n _ h.2 q (by omega) (by omega)
+
+/-- `MacroIn`: slot `q` is one instruction, or a macro that is its words and ends in front of `e`. -/
+def wholeB (ir : PackedIrProg) (e q : Nat) : Bool :=
+  unitSlot (ir.getSlot q) || match X64ColdMacro.macroToks ir q with
+    | some toks => decide (q + toks.length ≤ e)
+    | none => false
+
+theorem wholeB_sound {ir : PackedIrProg} {e q : Nat} (hw : PackedIrWf ir) (wf : OperandWf ir) (hq : q < ir.numSlots) (h : wholeB ir e q = true) :
+    X64ColdMacro.MacroIn ir e q := by
+  unfold wholeB at h
+  rcases Bool.or_eq_true _ _ |>.mp h with h | h
+  · exact .inl h
+  · split at h
+    · rename_i toks ht
+      exact .inr ⟨toks, X64ColdMacro.macro_sound hw wf hq ht, of_decide_eq_true h⟩
+    · cases h
+
+def wholeAll (ir : PackedIrProg) (e : Nat) : Nat → Nat → Bool
+  | 0, _ => true
+  | n + 1, pc => wholeB ir e pc && wholeAll ir e n (pc + 1)
+
+theorem wholeAll_sound {ir : PackedIrProg} (hw : PackedIrWf ir) (wf : OperandWf ir) {e : Nat} (hn : e ≤ ir.numSlots) : ∀ (n pc : Nat),
+    wholeAll ir e n pc = true → ∀ q, pc ≤ q → q < pc + n → q < e → X64ColdMacro.MacroIn ir e q
+  | 0, _, _ => fun q h1 h2 => by omega
+  | n + 1, pc, h => fun q h1 h2 h3 => by
+    simp only [wholeAll, Bool.and_eq_true] at h
+    by_cases hq : q = pc
+    · subst hq; exact wholeB_sound hw wf (by omega) h.1
+    · exact wholeAll_sound hw wf hn n _ h.2 q (by omega) (by omega) h3
+
+/-- `ColdSlot`: a slot the cold path of a block goes over. -/
+def coldB (ir : PackedIrProg) (q : Nat) : Bool :=
+  unitSlot (ir.getSlot q) || ((X64ColdMacro.macroToks ir q).isSome || (X64ColdMacro.fusedTok ir q).isSome)
+
+def coldAll (ir : PackedIrProg) : Nat → Nat → Bool
+  | 0, _ => true
+  | n + 1, pc => coldB ir pc && coldAll ir n (pc + 1)
+
+theorem coldAll_sound {ir : PackedIrProg} (hw : PackedIrWf ir) (wf : OperandWf ir) {e : Nat} (hn : e ≤ ir.numSlots) : ∀ (n pc : Nat),
+    coldAll ir n pc = true → ∀ q, pc ≤ q → q < pc + n ∧ q < e → X64ColdMacro.ColdSlot ir q
+  | 0, _, _ => fun q h1 h2 => by omega
+  | n + 1, pc, h => fun q h1 h2 => by
+    simp only [coldAll, Bool.and_eq_true] at h
+    by_cases hq : q = pc
+    · subst hq
+      rcases Bool.or_eq_true _ _ |>.mp h.1 with h | h
+      · exact .inl h
+      · rcases Bool.or_eq_true _ _ |>.mp h with h | h
+        · obtain ⟨toks, ht⟩ := Option.isSome_iff_exists.mp h
+          exact .inr (.inl ⟨toks, X64ColdMacro.macro_sound hw wf (by omega) ht⟩)
+        · obtain ⟨tok, ht⟩ := Option.isSome_iff_exists.mp h
+          exact .inr (.inr ⟨tok, X64ColdMacro.fused_sound wf (by omega) ht⟩)
+    · exact coldAll_sound hw wf hn n _ h.2 q (by omega) (by omega)
 
 /-- The walk from `pc` lands on `e`, and every slot it meets passes `P`. -/
 def walkTo (ir : PackedIrProg) (P : Nat → IrOpView → Bool) (e : Nat) : Nat → Nat → Bool
@@ -246,7 +348,7 @@ def guardOpB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (gs : List WindowGuardP
   | .fastWinLoad ws w d base off delta => wregOk d && gs.any fun g => throughB g ws w base off delta false
   | .fastWinStoreReg ws w base src off delta => rregOk src && gs.any fun g => throughB g ws w base off delta true
   | .fastWinStoreImm ws w base off delta _ => gs.any fun g => throughB g ws w base off delta true
-  | _ => false
+  | op => fixedB op
 
 theorem throughB_sound {gs : List WindowGuardPlan} {ws : UInt8} {w : MemWidth} {base : Sbpf.Reg} {off : Int16} {delta : UInt16}
     {wr : Bool} (h : (gs.any fun g => throughB g ws w base off delta wr) = true) : ∃ g ∈ gs, g.winSlot = ws ∧ g.baseReg = base ∧
@@ -325,6 +427,7 @@ theorem guardOpB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {gs : List Wi
   | fastWinStoreImm ws w base off delta imm =>
     obtain ⟨g, hg, rfl, rfl, h3, h4, h5⟩ := throughB_sound (show (gs.any _) = true from h)
     exact .storeImm g hg w off delta imm h3 h4 (h5 rfl)
+  | macroOp => exact .fusedOp (fixedB_sound h)
   | _ => cases h
 
 /-! ## Certificates -/
@@ -557,12 +660,12 @@ def guardB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast :
     (walkTo ir (guardSlotB ir fast (drvXmm ir (drvInp plan)) K h gs s e) e (e - s + 1) s &&
     ((K.getD e []).all (fun c => mended h c && (decide (7 ≤ c.reg.toNat) && decide (c.reg.toNat < 16))) &&
     (h.repair.all (fun f => fast && (decide (f.xmm.toNat < 16) && frameFits ir.cfg.stackFrameSize .b8 f.off)) &&
-    (linearDeoptEnd ir s e == e && (coldTakes ir s e 0 && (rangeAll ir unitSlot (e - s) s &&
+    (linearDeoptEnd ir s e == e && (coldTakes ir s e 0 && (wholeAll ir e (e - s) s &&
     ((!hands || (decide (sl.endPc.toNat < ir.numSlots) && edgeB ir plan i sl gs)) &&
     (!takes || (innerB K h s gs s).isEmpty))))))))))))))))))
 
 theorem guardB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} {sl : MachSlice} {g0 : WindowGuardPlan}
-    {g1 : Option WindowGuardPlan} (wf : OperandWf ir) (hn : sl.endPc.toNat ≤ ir.numSlots)
+    {g1 : Option WindowGuardPlan} (hw : PackedIrWf ir) (wf : OperandWf ir) (hn : sl.endPc.toNat ≤ ir.numSlots)
     (hk : slKind ir plan i sl = match g1 with
       | none => .guarded1 g0
       | some g => .guarded2 g0 g) (h : guardB ir plan (certTable ir plan) fast i sl g0 g1 = true) : GuardOk ir plan i fast sl g0 g1 := by
@@ -608,7 +711,7 @@ theorem guardB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Na
       mend := fun c hc => h13 c hc
       repair := fun f hf => h14 f hf
       linear := h15, takesP := h16
-      unit := fun q h1 h2 => rangeAll_sound _ _ h17 q h1 (by omega) }
+      whole := fun q h1 h2 => wholeAll_sound hw wf (by omega) _ _ h17 q h1 (by omega) h2 }
 
 /-- One slice of a covered block. -/
 def sliceB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast : Bool) (i : Nat) (sl : MachSlice) : Bool :=
@@ -636,7 +739,7 @@ def slicesB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast 
       (walkTo ir (fun _ _ => true) e (e - s + 1) s && (sliceB ir plan K fast i sl &&
         slicesB ir plan K fast i l e (cu + costTo ir e (e - s + 1) s))))))
 
-theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} (wf : OperandWf ir)
+theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} (hw : PackedIrWf ir) (wf : OperandWf ir)
     (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots) :
     ∀ (l : List MachSlice) (pc cu : Nat), slicesB ir plan (certTable ir plan) fast i l pc cu = true →
       SlicesOk ir plan i fast (SlotQ ir plan fast) l pc cu
@@ -647,7 +750,7 @@ theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : N
     simp only [slicesB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
     obtain ⟨rfl, rfl, h3, h4, h5, h6, h7⟩ := h
     rw [costTo_eq _ _ (Nat.lt_succ_self _)] at h7
-    have ih := slicesB_sound wf hn l _ _ h7
+    have ih := slicesB_sound hw wf hn l _ _ h7
     refine .cons sl l ?_ h3 h4 (walkTo_sound _ _ h5).1 ih
     have slots : ∀ {n q0 : Nat}, walkAll ir (simpleB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certTable ir plan)) sl.endPc.toNat n q0 = true →
         ∀ q, Strides ir q0 q → q < sl.endPc.toNat → Simple ir plan fast (SlotQ ir plan fast) q :=
@@ -667,10 +770,10 @@ theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : N
         simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_iff_mem, decide_eq_true_eq] at this
         exact this
       · rw [Bool.and_eq_true, stopB_eq] at h6
-        exact .guarded g none (guardB_sound wf (by omega) hk h6.1) (slots h6.2)
+        exact .guarded g none (guardB_sound hw wf (by omega) hk h6.1) (slots h6.2)
     | guarded2 g g' =>
       rw [hk] at h6
-      have G := guardB_sound (g1 := some g') wf (by omega) hk h6
+      have G := guardB_sound (g1 := some g') hw wf (by omega) hk h6
       exact .guarded g (some g') G fun q hq hlt => by
         have := hq.le
         have e : guardStop ir plan i (some g') sl = sl.endPc.toNat := rfl
@@ -699,7 +802,7 @@ def blockB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast :
     else slicesB ir plan K fast i ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0) &&
   entryB (clearAt ir (drvInp plan) i) (K.getD s []) &&
   walkAll ir (fun _ => opB fast) e (e - s + 1) s &&
-  (decide (c ≤ 1) || isPureFixedSlotOocBlock ir s e || (rangeAll ir unitSlot (e - s) s && coldTakes ir s e c))
+  (decide (c ≤ 1) || isPureFixedSlotOocBlock ir s e || (coldAll ir (e - s) s && coldTakes ir s e c))
 
 /-! ## Indirect calls -/
 
@@ -769,7 +872,7 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
       · rename_i hs
         exact .inl ⟨hs, fun q hq hlt => slotQ_sound wf.operands (by omega) (walkAll_sound _ _ h3 q hq hlt)⟩
       · rename_i hs
-        exact .inr ⟨Bool.eq_false_iff.mpr hs, slicesB_sound wf.operands (by rw [← eE]; exact hv.2.1) _ _ _ h3⟩
+        exact .inr ⟨Bool.eq_false_iff.mpr hs, slicesB_sound wf.toPackedIrWf wf.operands (by rw [← eE]; exact hv.2.1) _ _ _ h3⟩
     · have eS : plan.blocks[i]!.startPc = ((drvInp plan).block i).startPc := by rw [ofPlan_block plan i hi]; rfl
       rw [← eS] at hx
       have := List.all_eq_true.mp hc c hx
@@ -786,7 +889,7 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
       rcases h5 with (h5 | h5) | ⟨h5, h6⟩
       · exact .inl (.inl h5)
       · exact .inl (.inr h5)
-      · exact .inr ⟨fun pc a b => rangeAll_sound _ _ h5 pc a (by omega), h6⟩
+      · exact .inr ⟨fun pc a b => coldAll_sound wf.toPackedIrWf wf.operands hv.2.1 _ _ h5 pc a ⟨by omega, b⟩, h6⟩
   exact ⟨⟨wf, canon, h.1, fits, h.2.1, fixed, fun i hi => (key i hi).1, midB_sound h.2.2.2⟩, fun i hi => (key i hi).2⟩
 
 #trjitt_verify_axioms midB_sound

@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64CertFlow
-import Trjitt.Backend.ColdPath
+import Trjitt.Backend.X64ColdMacro
 
 /-!
 # A block with window slices, as a chain
@@ -278,7 +278,7 @@ structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Op
   /-- The shared stepper can replay it. -/
   linear : linearDeoptEnd ir sl.startPc.toNat (guardStop ir plan i g1 sl) = guardStop ir plan i g1 sl
   takesP : ((ColdOp.ColdPool.init 0).appendRun ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0).2 = true
-  unit   : ∀ q, sl.startPc.toNat ≤ q → q < guardStop ir plan i g1 sl → ColdOp.unitSlot (ir.getSlot q) = true
+  whole  : ∀ q, sl.startPc.toNat ≤ q → q < guardStop ir plan i g1 sl → X64ColdMacro.MacroIn ir (guardStop ir plan i g1 sl) q
 
 /-- **A window item of block `i`**: what is emitted from `s` in front of slot `pc` with `cu` units of the block's debit used,
     up to the state, slot and use behind it. -/

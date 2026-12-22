@@ -4,7 +4,7 @@ import Trjitt.Ir.OperandWf
 /-!
 # The guest along a cold run
 
-`ColdPath` is a run the pool took over one-unit slots, the window and frame forms of loads and stores, window checks and
+`ColdPath` is a run the pool took. One-unit slots are the window and frame forms of loads and stores, window checks and
 frame bumps included. `slot_same` compares a slot's own step with the step of its word. A window check only fills a cache,
 which the words do without; the two sides agree on everything but that cache.
 -/
@@ -25,16 +25,16 @@ def readsWin : IrOpView → Bool
   | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. => true
   | _ => false
 
-inductive ColdPath (p : PackedIrProg) : Nat → List Token → Prop where
-  | stop (pc) : ColdPath p pc []
-  | next {pc stride tok rest} (lt : pc < p.numSlots) (dec : decodeColdIrSlot p pc false = .ok (stride, some tok))
-      (unit : unitSlot (p.getSlot pc) = true) (tail : ColdPath p (pc + stride) rest) : ColdPath p pc (tok :: rest)
+/-- The words the pool takes from slot `pc` on, in front of `last`. -/
+inductive ColdPath (p : PackedIrProg) (last : Nat) : Nat → List Token → Prop where
+  | stop (pc) : ColdPath p last pc []
+  | next {pc stride tok rest} (lt : pc < p.numSlots) (hlt : pc < last) (dec : decodeColdIrSlot p pc false = .ok (stride, some tok))
+      (tail : ColdPath p last (pc + stride) rest) : ColdPath p last pc (tok :: rest)
 
-/-- **What an accepted run over one-unit slots appends**: a reference per slot but the last, and the end mark. -/
-theorem path_of_success {p : PackedIrProg} {first last cost : Nat} (positive : 0 < cost)
-    (plain : ∀ pc, first ≤ pc → pc < last → unitSlot (p.getSlot pc) = true) (n : Nat) (pool : ColdPool) (pc count : Nat)
-    (lo : first ≤ pc) (ok : (ColdPool.appendRun.go p last cost pool pc count n).2 = true) :
-    ∃ toks, ColdPath p pc toks ∧ count + toks.length + 1 = cost ∧
+/-- **What an accepted run appends**: a reference per slot but the last, and the end mark. -/
+theorem path_of_success {p : PackedIrProg} {last cost : Nat} (positive : 0 < cost) (n : Nat) (pool : ColdPool) (pc count : Nat)
+    (ok : (ColdPool.appendRun.go p last cost pool pc count n).2 = true) :
+    ∃ toks, ColdPath p last pc toks ∧ count + toks.length + 1 = cost ∧
       Issued pool toks (ColdPool.appendRun.go p last cost pool pc count n).1 := by
   induction n generalizing pool pc count with
   | zero => contradiction
@@ -71,9 +71,8 @@ theorem path_of_success {p : PackedIrProg} {first last cost : Nat} (positive : 0
           | none => contradiction
           | some tok =>
             obtain ⟨w, lit⟩ := tok
-            obtain ⟨rest, path, len, writes⟩ := ih ((pool.intern w lit).1.pushRef (pool.intern w lit).2) (pc + stride) (count + 1)
-              (by omega) ok
-            exact ⟨(w, lit) :: rest, .next hp h (plain pc lo hi) path, by simp only [List.length_cons]; omega, .next writes⟩
+            obtain ⟨rest, path, len, writes⟩ := ih ((pool.intern w lit).1.pushRef (pool.intern w lit).2) (pc + stride) (count + 1) ok
+            exact ⟨(w, lit) :: rest, .next hp hi h path, by simp only [List.length_cons]; omega, .next writes⟩
 
 /-! ## One slot and its word -/
 

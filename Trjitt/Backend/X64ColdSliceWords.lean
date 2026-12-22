@@ -24,7 +24,7 @@ open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.
 open Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimTrap
 open Trjitt.Backend.X64ColdSim hiding sOoc
 open Trjitt.Backend.X64ColdOoc (land land_fixed as_list l_mov32ri emitItems_append)
-open Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ColdBroke
+open Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64ColdMacro
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000
@@ -81,6 +81,35 @@ theorem run_of_success {p : PackedIrProg} {last : Nat} (n : Nat) (pool : ColdPoo
 def Known : IrOpView → Bool
   | .macroOp .pubkeyEqBranch 16 0 0 _ _ _ _ _ _ => true
   | op => unitSlot op
+
+/-- A slot of a slice the stepper is proved for: a `Known` one, or a macro that is its words. -/
+def KnownAt (p : PackedIrProg) (q : Nat) : Prop := Known (p.getSlot q) = true ∨ ∃ toks, MacroAt p q toks
+
+/-- A slot of a slice whose replay is the slice's own steps: one instruction, or a macro inside the slice. -/
+abbrev Whole (p : PackedIrProg) (last q : Nat) : Prop := MacroIn p last q
+
+theorem Whole.known {p : PackedIrProg} {last q : Nat} (h : Whole p last q) : KnownAt p q := by
+  rcases h with h | ⟨toks, h, -⟩
+  · refine .inl ?_
+    unfold Known; split
+    · rfl
+    · exact h
+  · exact .inr ⟨toks, h⟩
+
+/-- **The words of a macro inside a run**: all of them. -/
+theorem run_split {p : PackedIrProg} {last : Nat} : ∀ (E : List Token) {pc : Nat} {toks : List Token}, WordsAt p pc E → pc + E.length ≤ last →
+    RunOver p last pc toks → ∃ rest, toks = E ++ rest ∧ RunOver p last (pc + E.length) rest
+  | [], pc, toks, _, _, h => ⟨toks, rfl, h⟩
+  | e :: E, pc, toks, ⟨_, d, w⟩, hl, h => by
+    rw [List.length_cons] at hl
+    cases h with
+    | stop => omega
+    | next lt hlt dec tail =>
+      rw [d] at dec
+      simp only [Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at dec
+      obtain ⟨rfl, rfl⟩ := dec
+      obtain ⟨r, h1, h2⟩ := run_split E w (by omega) tail
+      exact ⟨r, by rw [h1]; rfl, by rw [List.length_cons, show pc + (E.length + 1) = pc + 1 + E.length by omega]; exact h2⟩
 
 theorem getSlot_lt {p : PackedIrProg} (hw : PackedIrWf p) {pc : Nat} (h : p.getSlot pc ≠ .empty) : pc < p.numSlots := by
   refine Classical.byContradiction fun hn => h ?_
@@ -149,7 +178,11 @@ theorem pubkey_tok {p : PackedIrProg} (hw : PackedIrWf p) (hop : OperandWf p) {p
   · cases dec
 
 theorem known_tok {p : PackedIrProg} (hw : PackedIrWf p) (hop : OperandWf p) {pc stride : Nat} {tok : Token} (lt : pc < p.numSlots)
-    (hk : Known (p.getSlot pc) = true) (dec : decodeColdIrSlot p pc false = .ok (stride, some tok)) : ColdTok p.version tok := by
+    (hk : KnownAt p pc) (dec : decodeColdIrSlot p pc false = .ok (stride, some tok)) : ColdTok p.version tok := by
+  rcases hk with hk | ⟨toks, hM⟩
+  case inr =>
+    obtain ⟨-, rest, rfl⟩ := macro_head hM dec
+    exact hM.valid _ List.mem_cons_self
   by_cases hu : unitSlot (p.getSlot pc) = true
   · obtain ⟨-, ⟨i, hi, he⟩ | ⟨rfl, -⟩⟩ := slot_word hu dec
     · have hr := slot_regs (hop _ lt) hi
@@ -176,7 +209,7 @@ theorem unit_cost {p : PackedIrProg} {pc stride : Nat} {tok : Token} (hu : unitS
   · rw [e]; rfl
 
 theorem run_toks {p : PackedIrProg} (hw : PackedIrWf p) (hop : OperandWf p) {last pc : Nat} {toks : List Token} (hr : RunOver p last pc toks)
-    (hk : ∀ q, pc ≤ q → q < last → Known (p.getSlot q) = true) : ∀ t ∈ toks, ColdTok p.version t := by
+    (hk : ∀ q, pc ≤ q → q < last → KnownAt p q) : ∀ t ∈ toks, ColdTok p.version t := by
   induction hr with
   | stop => intro t ht; cases ht
   | @next pc stride tok rest lt hlt dec _ ih =>

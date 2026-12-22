@@ -298,8 +298,8 @@ theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf
       obtain ⟨m1, -, -, -, m5⟩ := ofInsn_meta x
       rw [e]; exact ⟨m1, fun _ => m5⟩
     · rcases P.slots pc (by omega) with e | ⟨x, e⟩
-      · rw [e]; rfl
-      · rw [e]; exact (ofInsn_meta x).2.2.1
+      · refine .inl ?_; rw [e]; rfl
+      · refine .inl ?_; rw [e]; exact (ofInsn_meta x).2.2.1
     · rw [hcost]
       exact coldTakes_of_targetIrWf wf.operands F B fun q h1 h2 => by
         obtain ⟨x, e⟩ := insn q h1 h2

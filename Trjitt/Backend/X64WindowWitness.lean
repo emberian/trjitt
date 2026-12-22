@@ -154,7 +154,7 @@ theorem slice_eq {i : Nat} (h : sliceFacts i = true) (hk : slKind ir plan i (sl0
       ((asking D).stubFor (.external (g i).winSlot (g i).writable (g i).span)) := by
   simp only [sliceFacts, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', beq_iff_eq] at h
   obtain ⟨h, hn, hs, x1, x2, x3⟩ := h
-  have G := guardB_sound wf.operands hn hk h
+  have G := guardB_sound wf.toPackedIrWf wf.operands hn hk h
   obtain ⟨-, est⟩ := stop_shared (g1 := none) hsh
   obtain ⟨sp0, sp1⟩ := G.span (g i) List.mem_cons_self
   have hsp := (spill_shared G hsh (g i) List.mem_cons_self).trans hs
@@ -201,7 +201,7 @@ theorem block_eq {i : Nat} (h : blockFacts i = true) : (hot ir inp (i + 1)).1 =
   have h3' : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
       (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none := by simpa using h3
   exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h2 h3' h4 h5
-    (slicesB_sound wf.operands h1 _ _ _ h6)).2
+    (slicesB_sound wf.toPackedIrWf wf.operands h1 _ _ _ h6)).2
 
 /-- A plain slice binds no label and goes nowhere of its own. -/
 theorem plain_eq {i : Nat} {sl : MachSlice} (h : slKind ir plan i sl = .plain) (x : EmitState) : emitSl ir plan i x sl =

@@ -20,17 +20,12 @@ inductive Quiet (p : PackedIrProg) : Nat → List Token → Prop
   | next {pc stride : Nat} {tok : Token} {rest : List Token} (lt : pc < p.numSlots) (dec : decodeColdIrSlot p pc false = .ok (stride, some tok))
       (unit : unitSlot (p.getSlot pc) = true) (win : readsWin (p.getSlot pc) = false) (tail : Quiet p (pc + stride) rest) : Quiet p pc (tok :: rest)
 
-theorem Quiet.path {p : PackedIrProg} {pc : Nat} {toks : List Token} (h : Quiet p pc toks) : ColdPath p pc toks := by
-  induction h with
-  | stop pc => exact .stop pc
-  | next lt dec unit _ _ ih => exact .next lt dec unit ih
-
 /-- **What an accepted run appends**: a reference per slot but the last, and the end mark. -/
 theorem quiet_of_success {p : PackedIrProg} {first last cost : Nat} (positive : 0 < cost)
     (plain : ∀ pc, first ≤ pc → pc < last → unitSlot (p.getSlot pc) = true ∧ readsWin (p.getSlot pc) = false) (n : Nat) (pool : ColdPool) (pc count : Nat)
     (lo : first ≤ pc) (ok : (ColdPool.appendRun.go p last cost pool pc count n).2 = true) :
     ∃ toks, Quiet p pc toks ∧ count + toks.length + 1 = cost ∧ Issued pool toks (ColdPool.appendRun.go p last cost pool pc count n).1 := by
-  obtain ⟨toks, path, len, iss⟩ := path_of_success positive (fun pc a b => (plain pc a b).1) n pool pc count lo ok
+  obtain ⟨toks, path, len, iss⟩ := path_of_success positive n pool pc count ok
   refine ⟨toks, ?_, len, iss⟩
   clear iss
   induction n generalizing pool pc count toks with
@@ -44,7 +39,7 @@ theorem quiet_of_success {p : PackedIrProg} {first last cost : Nat} (positive : 
     have hi : pc < last := by omega
     cases path with
     | stop => exact .stop _
-    | @next _ stride tok rest lt dec unit tail =>
+    | @next _ stride tok rest lt _ dec tail =>
       simp only [inline, dec] at ok
       split at ok
       · rename_i final
@@ -55,7 +50,7 @@ theorem quiet_of_success {p : PackedIrProg} {first last cost : Nat} (positive : 
           omega
         · cases ok
       · simp only [List.length_cons] at len
-        exact .next lt dec unit (plain pc lo hi).2 (ih _ (pc + stride) (count + 1) (by omega) ok rest tail (by omega))
+        exact .next lt dec (plain pc lo hi).1 (plain pc lo hi).2 (ih _ (pc + stride) (count + 1) (by omega) ok rest tail (by omega))
 
 /-- **A guest that cannot pay for all of the words halts**, where the run over them does. -/
 theorem fated_of_quiet {ir : PackedIrProg} {sys : SyscallHandler} (hop : OperandWf ir) (hgap : ir.cfg.enableStackFrameGaps = false) {pc : Nat} {toks : List Token} (hl : Quiet ir pc toks) :

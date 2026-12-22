@@ -424,15 +424,17 @@ def decodeColdIrSlot (ir : PackedIrProg) (pc : Nat) (allowPair : Bool) :
           else .ok (stride, none)
         | _ => .ok (stride, none)
     | .macroOp .pubkeyEqBranch 16 0 0 .. =>
-      -- Slot 2 XORs the first load, slot 3 loads from the same base at +8.
+      -- Slot 2 XORs the loads of slots 0 and 1, in either order, so the register it names that
+      -- slot 1 does not load is the one slot 0 did. Slot 3 loads from the same base at +8.
       -- The terminal branch at slot 15 cannot execute on a linear OOC run.
-      match ir.getSlot (pc + 2), ir.getSlot (pc + 3) with
-      | .alu64Reg .xor dst _, .fastWinLoad _ .b8 _ base off _ =>
+      match ir.getSlot (pc + 1), ir.getSlot (pc + 2), ir.getSlot (pc + 3) with
+      | .fastWinLoad _ .b8 other _ _ _, .alu64Reg .xor x y, .fastWinLoad _ .b8 _ base off _ =>
+        let dst := if x == other then y else x
         let first := Int16.ofInt (off.toInt - 8)
         if first.toInt == off.toInt - 8 then
           .ok (1, encodeColdInsn ir.version (.ldx .b8 dst base first))
         else .ok (stride, none)
-      | _, _ => .ok (stride, none)
+      | _, _, _ => .ok (stride, none)
     | .macroOp kind span ct ca dst src idx _ a b =>
       if span == ct && span == ca && pc + stride ≤ ir.numSlots then
         match coldMacroHead ir pc kind span dst src idx a b with

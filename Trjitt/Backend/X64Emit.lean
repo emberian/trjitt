@@ -1095,6 +1095,9 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
             #[(0, true, 0), (1, false, 0), (3, true, 8), (4, false, 8),
               (7, true, 16), (8, false, 16), (11, true, 24), (12, false, 24)]
           let (st, diffTgt) := st.allocTarget
+          -- The guest loads all eight words before it branches, so a word outside its region faults
+          -- even after a difference. XMM5 accumulates the differences, XMM6 holds the left word.
+          let st := st.withCb fun b => emitMovqXmmFromGpr (emitAlu32rr b .xor rax rax) 5 rax
           let st := Id.run do
             let mut s := st
             for k in [0 : 4] do
@@ -1112,9 +1115,13 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
                 let b := emitCheckedLoadPtr b .b8 baseB oB targets.translateLoad avB
                 let b := emitMovqGprFromXmm b rcx 6
                 let b := emitMov64rm b rax rax 0
-                let b := emitAlu64rr b .cmp rcx rax
-                emitJccFixup b .ne diffTgt
+                let b := emitAlu64rr b .xor rcx rax
+                let b := emitMovqGprFromXmm b rdx 5
+                let b := emitAlu64rr b .or rcx rdx
+                emitMovqXmmFromGpr b 5 rcx
             return s
+          -- `MOVQ` keeps the flags of the last `OR`.
+          let st := st.withCb fun b => emitJccFixup b .ne diffTgt
           -- All 4 8-byte words equal (`allEq = true`)!
           let st := st.withCb fun b =>
             if r2 != 0 then

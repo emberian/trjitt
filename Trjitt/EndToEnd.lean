@@ -13,6 +13,7 @@ import Trjitt.Backend.MachPlan
 import Trjitt.Backend.ReachProofs
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Ir.TargetIrWfPasses
+import Trjitt.SolanaMemorySyscalls
 import Trjitt.Lcnf.LowerOperandWf
 import Trjitt.Backend.Arm64VerifiedTarget
 import Trjitt.Backend.Arm64WholeSim
@@ -107,15 +108,6 @@ theorem verifyProgramWithConfig_numSlots_eq (ver : Version) (text : ByteArray) (
     | ok leaders =>
       rw [hmk] at h; injection h with hp; subst hp; rfl
 
-/-- The built-in syscalls keep the frame pointer and the shape of the stack region. -/
-theorem solanaBuiltinSyscallHandler_targetWf (c : SyscallCfg) :
-    TargetSyscallWf (solanaBuiltinSyscallHandler c) where
-  pcWf := solanaBuiltinSyscallHandler_pcWf c
-  fp := fun {hash st st'} h => solanaBuiltinSyscallHandler_fp c hash st st' h
-  stack := fun {hash st st'} h =>
-    have hl := (solanaBuiltin_invariants c hash st st' h).1
-    ⟨hl.1.symm, hl.2.1.symm, hl.2.2.1.symm⟩
-
 /-- Both C ABI presets preserve the backend contract. -/
 theorem optPreset_targetIrWf (preset : CAbiExports.OptPreset) (p : PackedIrProg)
     (h : TargetIrWf p) : TargetIrWf (preset.pass.run p) := by
@@ -123,11 +115,12 @@ theorem optPreset_targetIrWf (preset : CAbiExports.OptPreset) (p : PackedIrProg)
   | full => exact optimizePackedFusedFull_targetIrWf p h
   | quick => exact optimizePackedQuick_targetIrWf p h
 
-/-- A host configuration within the signed 32-bit immediates the backends emit. -/
+/-- A host configuration with at least one frame, within the signed 32-bit immediates the backends emit. -/
 theorem mkAgaveConfig_targetWf (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32)
-    (hd : maxCallDepth.toNat < 2 ^ 31) (hf : stackFrameSize.toNat < 2 ^ 31) :
+    (h0 : 0 < maxCallDepth.toNat) (hd : maxCallDepth.toNat < 2 ^ 31) (hf : stackFrameSize.toNat < 2 ^ 31) :
     TargetConfigWf (CAbiExports.mkAgaveConfig textVaddr maxCallDepth stackFrameSize 0) where
   noGaps := rfl
+  callDepth_pos := h0
   callDepth_lt := hd
   frameSize_lt := by
     unfold CAbiExports.mkAgaveConfig
@@ -169,7 +162,7 @@ theorem vprog_compile_verifiedTarget_e2e_sound_with_pass
     let hirOpt : TargetIrWf irOpt := hoptIr ir0 hir
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan sys host hirOpt hplanWf hsys hfit
     spec.entryRel { vm := vm0 } ms0 →
@@ -226,7 +219,7 @@ theorem vprog_compile_verifiedTarget_e2e_ok_with_pass
     let hirOpt : TargetIrWf irOpt := hoptIr ir0 hir
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan sys host hirOpt hplanWf hsys hfit
     spec.entryRel { vm := vm0 } ms0 →
@@ -269,7 +262,7 @@ theorem sbpf_compile_verifiedTarget_e2e_sound_with_pass
       hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan sys host hirOpt hplanWf hsys hfit
     spec.entryRel { vm := vm0 } ms0 →
@@ -327,7 +320,7 @@ theorem sbpf_compile_verifiedTarget_e2e_ok_with_pass
       hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan sys host hirOpt hplanWf hsys hfit
     spec.entryRel { vm := vm0 } ms0 →
@@ -366,7 +359,7 @@ theorem sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
       hoptIr ir0 (verifyProgramWithConfig_targetIrWf ver text entryPc cfg hcfg prog hver hslots)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan sys host hirOpt hplanWf hsys hfit
     spec.entryRel { vm := vm0 } ms0 →
@@ -405,7 +398,7 @@ theorem sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
     · exact Or.inr ⟨hco, by rw [← hcu]; exact hncu⟩
 
 /-- **Solana Builtin Syscalls Specialization:** instantiates `sys := solanaBuiltinSyscallHandler c`,
-    for every syscall configuration `c`, using the kernel-verified `solanaBuiltinSyscallHandler_targetWf`
+    for every syscall configuration `c`, using the kernel-verified `solanaBuiltin_targetWf`
     witness. -/
 theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
@@ -424,9 +417,9 @@ theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
       hoptIr ir0 (verifyProgram_targetIrWf ver text entryPc prog hver hslots)
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version (solanaBuiltinSyscallHandler c))
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg (solanaBuiltinSyscallHandler c))
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
-    let spec := vt.compile_sim arch irOpt plan (solanaBuiltinSyscallHandler c) host hirOpt hplanWf (solanaBuiltinSyscallHandler_targetWf c) hfit
+    let spec := vt.compile_sim arch irOpt plan (solanaBuiltinSyscallHandler c) host hirOpt hplanWf (solanaBuiltin_targetWf c) hfit
     spec.entryRel { vm := vm0 } ms0 →
     (∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
         1 ≤ k ∧
@@ -435,7 +428,7 @@ theorem sbpf_compile_verifiedTarget_solanaBuiltin_e2e_sound_with_pass
         VmExitObsEq code vmOpt vmSbpf) ∨
       (code = .outOfCompute ∧ ¬ vmSbpf.cu ≤ 0) :=
   sbpf_compile_verifiedTarget_e2e_sound_with_pass opt hoptIr arch ver text entryPc prog hver hslots
-    (solanaBuiltinSyscallHandler c) (solanaBuiltinSyscallHandler_targetWf c) fuel vm0 ms0 hregs hpc0 hfr0 hsbpf
+    (solanaBuiltinSyscallHandler c) (solanaBuiltin_targetWf c) fuel vm0 ms0 hregs hpc0 hfr0 hsbpf
 
 /-! ## 4. Surface CIC (`CicSound`) & Quantitative LCNF → sBPF → `PackedIr` → `VerifiedTarget` -/
 
@@ -459,7 +452,7 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
     let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version defaultSyscallHandler)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
     ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
@@ -528,7 +521,7 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
     let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version defaultSyscallHandler)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
     ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
@@ -595,7 +588,7 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
     let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version defaultSyscallHandler)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
     ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
@@ -667,7 +660,7 @@ theorem cic_fun_compile_verifiedTarget_e2e_sound_with_pass
     let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
     let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version defaultSyscallHandler)
+    ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
     ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
@@ -757,7 +750,7 @@ theorem nonvacuity_sbpf_e2e_witness
         hoptIr ir0 (verifyProgram_targetIrWf .v3 nonVacSbpfV3Text 0 prog hver (by decide))
       let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-      ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version defaultSyscallHandler)
+      ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
         (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
       ∀ ms0 : MState, spec.entryRel { vm := nonVacSbpfVm0 } ms0 →
@@ -829,7 +822,7 @@ theorem nonvacuity_lcnf_e2e_witness
       let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
       let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-      ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version defaultSyscallHandler)
+      ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
         (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
       ∃ steps : Nat, steps ≤ 16 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
@@ -889,7 +882,7 @@ theorem nonvacuity_cic_vault_e2e_witness
       let hirOpt : TargetIrWf irOpt := hoptIr ir0 hprops.1
       let hplanWf : CanonicalPlanWf packedSemantics irOpt plan :=
       buildMachPlan_canonicalWf irOpt hirOpt.toPackedIrWf hirOpt.numSlots_lt
-      ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version defaultSyscallHandler)
+      ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
         (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
       ∃ steps : Nat, steps ≤ 64 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
@@ -976,7 +969,7 @@ theorem cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound
       bytes = CAbiExports.compilePackedForArchWithPreset preset archId irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
-          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
           (hfit : vt.codeFits arch (vt.compile arch irOpt plan))
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1020,7 +1013,7 @@ theorem cabi_verifyAndCompilePackedQuick_verifiedTarget_e2e_sound
       bytes = (vt.compile arch irOpt plan).code ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
-          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
           (hfit : vt.codeFits arch (vt.compile arch irOpt plan))
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1054,7 +1047,7 @@ theorem cabi_verifyAndCompilePacked_verifiedTarget_e2e_sound
       bytes = CAbiExports.compilePackedForArch archId irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
-          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
           (hfit : vt.codeFits arch (vt.compile arch irOpt plan))
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1087,7 +1080,7 @@ theorem cabi_compileCodeCAbi_verifiedTarget_e2e_sound
         CAbiExports.compilePackedForArch archId irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
-          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
           (hfit : vt.codeFits arch (vt.compile arch irOpt plan))
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1118,7 +1111,7 @@ theorem cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound
     (arch : Arch)
     (code : ByteArray) (startPc : UInt64) (sbpfVer archId : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (hdepth : maxCallDepth.toNat < 2 ^ 31) (hframe : stackFrameSize.toNat < 2 ^ 31)
+    (hpos : 0 < maxCallDepth.toNat) (hdepth : maxCallDepth.toNat < 2 ^ 31) (hframe : stackFrameSize.toNat < 2 ^ 31)
     (hgaps : enableStackFrameGaps = 0)
     (hslots : code.size / 8 < 2 ^ 23)
     (hOk : (CAbiExports.compileCodeWithConfigCAbi code startPc sbpfVer archId
@@ -1135,7 +1128,7 @@ theorem cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound
         CAbiExports.compilePackedForArch archId irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
-          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
           (hfit : vt.codeFits arch (vt.compile arch irOpt plan))
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1155,7 +1148,7 @@ theorem cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound
   have hcfg : TargetConfigWf cfg := by
     show TargetConfigWf (CAbiExports.mkAgaveConfig _ _ _ enableStackFrameGaps)
     rw [hgaps]
-    exact mkAgaveConfig_targetWf _ _ _ hdepth hframe
+    exact mkAgaveConfig_targetWf _ _ _ hpos hdepth hframe
   have hirOpt := optimizePackedFusedFull_targetIrWf _
     (verifyProgramWithConfig_targetIrWf ver code startPc.toNat cfg hcfg prog hp hslots)
   refine ⟨ver, prog, hv, hp, hbytes, hirOpt,
@@ -1173,7 +1166,7 @@ theorem cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
     (arch : Arch)
     (code : ByteArray) (startPc : UInt64) (sbpfVer archId : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (hdepth : maxCallDepth.toNat < 2 ^ 31) (hframe : stackFrameSize.toNat < 2 ^ 31)
+    (hpos : 0 < maxCallDepth.toNat) (hdepth : maxCallDepth.toNat < 2 ^ 31) (hframe : stackFrameSize.toNat < 2 ^ 31)
     (hgaps : enableStackFrameGaps = 0)
     (syscallKeys funcKeysAndPcs : ByteArray)
     (hslots : code.size / 8 < 2 ^ 23)
@@ -1192,7 +1185,7 @@ theorem cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
         CAbiExports.compilePackedForArch archId irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
-          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
           (hfit : vt.codeFits arch (vt.compile arch irOpt plan))
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1215,7 +1208,7 @@ theorem cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
   have hcfg : TargetConfigWf cfg := by
     show TargetConfigWf (CAbiExports.mkAgaveConfig _ _ _ enableStackFrameGaps)
     rw [hgaps]
-    exact mkAgaveConfig_targetWf _ _ _ hdepth hframe
+    exact mkAgaveConfig_targetWf _ _ _ hpos hdepth hframe
   have hirOpt := optimizePackedFusedFull_targetIrWf _
     (verifyProgramWithConfig_targetIrWf ver _ startPc.toNat cfg hcfg prog hp hresSz)
   refine ⟨ver, prog, hv, hp, hbytes, hirOpt,
@@ -1246,7 +1239,7 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
         CAbiExports.compilePackedForArch archId irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
-          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version sys)
+          (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
           (hfit : vt.codeFits arch (vt.compile arch irOpt plan))
           (fuel : Nat) (vm0 : VmState) (ms0 : MState) {ec : ExitCode} {vmSbpf : VmState},
           RegsWf vm0 → vm0.pc = prog.entryPc → vm0.frames = #[] →
@@ -1264,7 +1257,7 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
       (fun rel hrel => by have := hslots rel hrel; omega) hOk
   have hrelSz := hslots rel hrel
   have hcfg : TargetConfigWf { textVaddr := rel.textVaddr } :=
-    ⟨rfl, show (64 : Nat) < 2 ^ 31 by decide, show (4096 : Nat) < 2 ^ 31 by decide⟩
+    ⟨rfl, show 0 < (64 : Nat) by decide, show (64 : Nat) < 2 ^ 31 by decide, show (4096 : Nat) < 2 ^ 31 by decide⟩
   have hirOpt := optimizePackedFusedFull_targetIrWf _
     (verifyProgramWithConfig_targetIrWf ver rel.text rel.entryPc _ hcfg prog hp hrelSz)
   refine ⟨rel, ver, prog, hrel, hv, hp, hbytes, hirOpt,
@@ -1275,7 +1268,6 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
     ver rel.text rel.entryPc { textVaddr := rel.textVaddr }
     hcfg prog hp (hslots rel hrel) sys hsys fuel vm0 ms0 hregs hpc0 hfr0 hsbpf host hfit hentryHost
 
-#trjitt_verify_axioms solanaBuiltinSyscallHandler_targetWf
 #trjitt_verify_axioms optPreset_targetIrWf
 #trjitt_verify_axioms mkAgaveConfig_targetWf
 #trjitt_verify_axioms verifyProgram_numSlots_eq

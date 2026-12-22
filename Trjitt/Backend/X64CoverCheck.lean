@@ -868,13 +868,13 @@ def midSlotB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (tg :
     | .ok i => wordB ir plan K pc i
     | .error _ => true
 
-/-- `MidOk`, for a program with indirect calls. -/
+/-- `MidOk`, for a program with indirect calls the planner's walk met. -/
 def midB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) : Bool :=
-  !plan.hasCallReg || (decide (ir.numSlots < 2 ^ 30) && ((drvInp plan).targets.size == ir.numSlots &&
+  !(plan.hasCallReg && (Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir)).isNone) || (decide (ir.numSlots < 2 ^ 30) && ((drvInp plan).targets.size == ir.numSlots &&
     (List.range ir.numSlots).all (midSlotB ir plan K (drvInp plan).targets)))
 
-theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan (certTable ir plan) = true) (hcr : plan.hasCallReg = true) : MidOk ir plan := by
-  simp only [midB, hcr, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true, List.mem_range] at h
+theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan (certTable ir plan) = true) (hcr : CallxLive ir plan) : MidOk ir plan := by
+  simp only [midB, hcr.1, hcr.2, Option.isNone_none, Bool.and_self, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true, List.mem_range] at h
   obtain ⟨h1, h2, h3⟩ := h
   have key : ∀ pc, pc < ir.numSlots → _ := fun pc hpc => Bool.and_eq_true_iff.mp (h3 pc hpc)
   refine ⟨⟨h2, fun pc hpc hl he => ?_, fun pc hpc hl he => ?_, fun pc hpc hl => ?_⟩, h1, fun pc hpc hc => ?_, fun pc hpc hl he i hi => ?_⟩

@@ -236,6 +236,17 @@ theorem runs_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf 
       | span _ he ih => exact safe_step hsys hn ih (.inr ⟨_, _, he⟩)
     exact safe.pc lt
 
+/-- **A program whose blocks are pruned never runs an indirect call**: `mask` gives up when the walk meets one. -/
+theorem runs_callReg {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys) {s : PackedIrState} (run : Runs p sys s)
+    (lt : s.vm.pc < p.numSlots) {r : Sbpf.Reg} (hop : p.getSlot s.vm.pc = .callReg r) (cfg : CfgSummary) : mask p cfg = none := by
+  have hk := runs_keep hsys run lt
+  unfold mask at hk ⊢
+  cases hw : walk p (2 * p.numSlots + 1) [p.entryPc] (BitSet.empty p.numSlots) with
+  | none => rfl
+  | some bs =>
+    rw [hw] at hk
+    exact absurd hop (((walk_spec p bs _ _ _ (BitSet.size_empty _) hw).2.2 _ (bitSet_test_empty _ _) hk).1 r)
+
 private theorem leader_mem (p : PackedIrProg) (q : Nat) (lead : p.isLeader q = true) :
     ∀ n pc starts ends a b c, (q < pc + n) →
       (pc ≤ q ∨ q.toUInt32 ∈ starts) →
@@ -277,6 +288,7 @@ private theorem directBounds_eq (p : PackedIrProg) :
     split <;> apply ih
 
 #trjitt_verify_axioms directBounds_eq
+#trjitt_verify_axioms runs_callReg
 
 /-- Every leader actually visited from an entry state is in the emitted
     plan, including call targets, returns, fused branches and syscall resumes. -/

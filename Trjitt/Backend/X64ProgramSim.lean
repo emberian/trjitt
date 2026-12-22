@@ -167,14 +167,14 @@ structure Covered (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Prop whe
   /-- Unchecked frame accesses, and the frame pointer a syscall leaves, count on fixed frames. -/
   fixed  : fast = true ∨ plan.hasSyscalls = true → Trjitt.Ir.FrameSafe ir
   blocks : ∀ i, i < plan.blocks.size → BlockOk ir plan fast i
-  /-- What indirect calls ask of the program's text and of the call targets. -/
-  mid    : plan.hasCallReg = true → MidOk ir plan
+  /-- What indirect calls ask of the program's text and of the call targets, unless they are all dead code. -/
+  mid    : CallxLive ir plan → MidOk ir plan
 
 /-- The guest stack a program with unchecked frame accesses or syscalls is entered with. -/
-structure StackOk (ir : PackedIrProg) (vm : VmState) : Prop where
+structure StackOk (ver : Version) (cfg : AgaveConfig) (vm : VmState) : Prop where
   writable : vm.mem.stack.writable = true
   small    : vm.mem.stack.data.size < 2 ^ 32
-  covers   : StackCovers ir.version ir.cfg FrameGuest.stackBase.toNat vm.mem.stack.data.size (vm.getReg 10)
+  covers   : StackCovers ver cfg FrameGuest.stackBase.toNat vm.mem.stack.data.size (vm.getReg 10)
 
 /-! ## 2. Where the host stands -/
 
@@ -230,12 +230,12 @@ def Broke (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (f
 structure Guest (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (sys : SyscallHandler) (vm0 vmE : VmState)
     (st : PackedIrState) (g : HostSide) : Prop where
   entry : EntryState ir vm0
-  cover : fast = true ∨ plan.hasSyscalls = true → StackOk ir vm0
+  cover : fast = true ∨ plan.hasSyscalls = true → StackOk ir.version ir.cfg vm0
   reach : PackedReach ir sys { vm := vm0 } st
   side  : g = .of st.vm
   leaf  : plan.hasInternalCalls = false → st.vm.frames = #[]
   stack : vmE.mem.stack.data.size = vm0.mem.stack.data.size ∧ vmE.mem.stack.writable = vm0.mem.stack.writable
-  back  : plan.hasCallReg = true → ∀ f ∈ st.vm.frames, BackOk ir plan f
+  back  : CallxLive ir plan → ∀ f ∈ st.vm.frames, BackOk ir plan f
   /-- No certificate waits for a callee to return. -/
   rets  : ∀ f ∈ st.vm.frames, certsAt ir plan f.returnPc = []
 
@@ -290,7 +290,7 @@ inductive Here (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPla
       (C : Cur arch a ir plan fast vmE (offAt ir plan s0) (((drvInp plan).block i).blockMaxCu.toNat - cu) pc st s)
       (certs : Certified arch a ir plan vmE st s)
   /-- An indirect call went to a slot in the middle of a block, and the guest runs the program's text. -/
-  | mid (hcr : plan.hasCallReg = true) (cold : st.coldMidBlock = true) (at_ : AtMid arch a ir plan vmE st s)
+  | mid (hcr : CallxLive ir plan) (cold : st.coldMidBlock = true) (at_ : AtMid arch a ir plan vmE st s)
 
 /-- The guest halts some steps from here, and the host reports that halt to the C caller. -/
 def Ends (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) {sys : SyscallHandler}
@@ -304,7 +304,7 @@ inductive At (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan)
     (m : X64Arch.MachineState × HostSide) : Prop
   /-- The C caller has just called the image. -/
   | start (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hr : R10InStackBand vm)
-      (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir vm) (hg : m.2 = .of vm)
+      (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
       (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1)
   /-- The guest is `n` units short of a state `st'` the host stands for. -/
   | run (a' : X64Abi) (vm0 vmE : VmState) (n : Nat) (st' : PackedIrState) (mv : Moved a a') (hwf : AbiWf a')
@@ -408,13 +408,17 @@ def Rides (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (f
 
 /-! ## 3. The program and its blocks -/
 
+/-- What the contract says of a handler is what the syscall sites rely on. -/
+theorem _root_.Trjitt.Ir.TargetSyscallWf.keeps {sys : SyscallHandler} (h : TargetSyscallWf sys) : SyscallKeeps sys where
+  cont := fun hr hs => ⟨(h.pcWf _ _ _ hr hs).1, (h.pcWf _ _ _ hr hs).2.1, (h.pcWf _ _ _ hr hs).2.2, h.fp hs, h.rodata hr hs⟩
+  halt := fun hr hs => h.haltFp hr hs
+
 /-- The program-wide facts of a run. -/
 structure Setting (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) {sys : SyscallHandler}
     (H : HostCallContract ir.version arch.profile (oracleEnv a) sys) : Prop where
   cov    : Covered ir plan fast
   serves : X64StoreFault.ServesFaults H
   sysWf  : TargetSyscallWf sys
-  keeps  : plan.hasSyscalls = true → SyscallKeeps sys
   abi    : AbiWf a
   room   : StackRoom a ir.cfg
   img    : (compileX64 ir plan).code.size ≤ a.codeLen
@@ -422,7 +426,7 @@ structure Setting (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : Mach
 /-- The same program in the placement a syscall left. -/
 theorem Setting.moved (X : Setting arch a ir plan fast H) (L : HostLayout) (h : AbiWf (movedAbi a L)) :
     Setting arch (movedAbi a L) ir plan fast (H := H) :=
-  ⟨X.cov, X.serves, X.sysWf, X.keeps, h, X.room, X.img⟩
+  ⟨X.cov, X.serves, X.sysWf, h, X.room, X.img⟩
 
 theorem Setting.heads (X : Setting arch a ir plan fast H) : HeadsWf ir := X.cov.wf.heads X.cov.entry
 
@@ -452,9 +456,14 @@ theorem Setting.callReg (X : Setting arch a ir plan fast H) {pc : Nat} {r : Sbpf
   obtain ⟨cfgS, F, rfl⟩ := X.plan_eq
   exact F.callReg_iff.mpr ⟨pc, hpc, r, h⟩
 
+/-- An indirect call the guest has come to is not dead code. -/
+theorem Setting.live (X : Setting arch a ir plan fast H) {st : PackedIrState} (run : Reach.Runs ir sys st) (hpc : st.vm.pc < ir.numSlots)
+    {r : Sbpf.Reg} (h : ir.getSlot st.vm.pc = .callReg r) : CallxLive ir plan :=
+  ⟨X.callReg hpc h, Reach.runs_callReg X.sysWf.pcWf run hpc h _⟩
+
 /-- The shared stepper, in a program with indirect calls. -/
-theorem Setting.stepper (X : Setting arch a ir plan fast H) (h : plan.hasCallReg = true) : Stepper arch ir plan H :=
-  stepper_of X.cov.fits h (X.cov.mid h) X.starts X.serves X.cfg_eq X.cov.wf X.abi X.img
+theorem Setting.stepper (X : Setting arch a ir plan fast H) (h : CallxLive ir plan) : Stepper arch ir plan H :=
+  stepper_of X.cov.fits h.1 (X.cov.mid h) X.starts X.serves X.cfg_eq X.cov.wf X.abi X.img
 
 theorem Setting.syscalls (X : Setting arch a ir plan fast H) {pc : Nat} {t : UInt32} (hpc : pc < ir.numSlots)
     (h : ir.getSlot pc = .callSyscall t) : plan.hasSyscalls = true := by
@@ -1285,7 +1294,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
       · obtain ⟨code, vm', mt, k, r1, r2, r3⟩ := runHalt_haltRel h X.abi X.room X.img (hot_tasks_exit ir _ hi') hh
         exact halts_of_run X r1 hL r2 r3
     -- the call record a call leaves
-    have pushed : ((∃ t, ir.getSlot pc = .callImm t) ∨ ∃ r, ir.getSlot pc = .callReg r) → plan.hasCallReg = true →
+    have pushed : ((∃ t, ir.getSlot pc = .callImm t) ∨ ∃ r, ir.getSlot pc = .callReg r) → CallxLive ir plan →
         ∀ f ∈ st.vm.frames.push (guestFrame st), BackOk ir plan f := fun hq hcr f hf => by
       rcases Array.mem_push.mp hf with hf | rfl
       · exact G.back hcr f hf
@@ -1348,7 +1357,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
       have hL1 := hL
       rw [show ((drvInp plan).block i).blockMaxCu.toNat - cu = 1 by omega] at hL1
       subst hpc
-      obtain ⟨g1, g2⟩ := syscall_run (H := H) h X.cfg_eq X.cov.wf hsc X.abi X.room X.img l3 hop (X.keeps hsc)
+      obtain ⟨g1, g2⟩ := syscall_run (H := H) h X.cfg_eq X.cov.wf hsc X.abi X.room X.img l3 hop (X.sysWf.keeps)
         (G.band X hL hsc) hcu hlt C.cold hT hwb hext (by rw [l1]; exact hBe.inside h X.starts) hL1
       obtain ⟨k, mt, r1, r2⟩ := g2 m.1.2
       have em : ((m.1.1, m.1.2), HostSide.of st.vm) = m := by rw [← G.side]
@@ -1361,7 +1370,7 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
         rw [hans] at g1 r2
         obtain ⟨q1, HL', q2, q3⟩ := r2
         rw [l1] at q3
-        have hk := (X.keeps hsc).cont (vm := syscallVm st) hL.1.1.2.1 hans
+        have hk := (X.sysWf.keeps).cont (vm := syscallVm st) hL.1.1.2.1 hans
         have hst := X.sysWf.stack hans
         have hse := stack_of_live hL
         have G' : Guest ir plan fast sys vm0 vm' { vm := vm' } mt.2 :=
@@ -1389,22 +1398,22 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
         rcases r2 with ⟨j, e', hBe, r2, r3⟩ | ⟨hcr, r2, r3⟩
         · exact behind_moves X (m' := (mt, m.2)) hBe (Took.goes (.inl ⟨g1, rfl⟩)) run G' r2 (fun _ => rfl) r3 (.none r3 (G.rets _ (back_mem g0)))
         · have hbk := G.back hcr _ (back_mem g0)
-          obtain ⟨k', mt', r4, r5⟩ := of_execReach arch (mid_return h (X.stepper hcr) X.abi X.room X.img hcr r2 r3 hbk.1 hbk.2.1) mt.2
+          obtain ⟨k', mt', r4, r5⟩ := of_execReach arch (mid_return h (X.stepper hcr) X.abi X.room X.img hcr.1 r2 r3 hbk.1 hbk.2.1) mt.2
           exact left_moves X (m' := (mt', m.2)) (Took.goes (.inl ⟨g1, rfl⟩)) (run.trans (X64Arch.stepN_oracle_of_machine arch H m.2 r4)) G' (fun _ => rfl) hbk.1
             (live_rsp X.abi X.room hL) r5
     | callReg r =>
       obtain ⟨l1, l2, l3⟩ := last1 (by rw [hop]; rfl) (by rw [hop]; rfl) (by rw [hop]; rfl)
       have hBe := behind (by rw [hop]; exact l2.symm) (by rw [hop]; trivial) l1
-      have hcr := X.callReg hlt hop
       have hL1 := hL
       rw [show ((drvInp plan).block i).blockMaxCu.toNat - cu = 1 by omega] at hL1
       subst hpc
-      rcases callReg_run (sys := sys) (H := H) h hcr X.cfg_eq X.cov.canon.toMachPlanWf.numSlots_eq X.cov.wf (X.stepper hcr) X.abi X.room X.img l3 hop hcu hlt C.cold
+      have hcr := X.live (runs_of_reach G.entry G.reach) hlt hop
+      rcases callReg_run (sys := sys) (H := H) h hcr.1 X.cfg_eq X.cov.canon.toMachPlanWf.numSlots_eq X.cov.wf (X.stepper hcr) X.abi X.room X.img l3 hop hcu hlt C.cold
         hT hwb hext (h1.tasks.trans (hot_tasks_exit ir plan hi')) ⟨i, e, hBe, l2, by rw [l1]⟩ hL1 with ⟨code, vm, g1, g2⟩ | ⟨tgt, htn, g1, g2⟩
       · exact halts_of_exec X g1 hL g2
       · obtain ⟨k, mt, r1, r2⟩ := of_execReach arch g2 m.1.2
         have G' : Guest ir plan fast sys vm0 vmE (PackedIrState.clearWins (calledVm ir st tgt) (!ir.isLeader tgt)) m.2 :=
-          ⟨G.entry, G.cover, .cont G.reach g1, G.side, fun hc => (by rw [X.regCalls hcr] at hc; cases hc), G.stack, pushed (.inr ⟨r, hop⟩),
+          ⟨G.entry, G.cover, .cont G.reach g1, G.side, fun hc => (by rw [X.regCalls hcr.1] at hc; cases hc), G.stack, pushed (.inr ⟨r, hop⟩),
             waits (SlotCert.last hcert rfl (fun _ _ h => by cases h with | alu h _ => cases h | fusedOp h => cases h) fun h => by cases h with | jcc h => cases h)⟩
         have run := X64Arch.stepN_oracle_of_machine arch H m.2 r1
         rcases r2 with ⟨hl, r2⟩ | ⟨hl, r2⟩
@@ -1431,11 +1440,11 @@ theorem mid_rsp (hwf : AbiWf a) {vmE : VmState} {st : PackedIrState} {s : State}
   omega
 
 /-- **One guest step in the program's text**, matched. -/
-theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : plan.hasCallReg = true) {vm0 vmE : VmState} {st : PackedIrState}
+theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) {vm0 vmE : VmState} {st : PackedIrState}
     {m : X64Arch.MachineState × HostSide} (G : Guest ir plan fast sys vm0 vmE st m.2) (hc : st.coldMidBlock = true)
     (hA : AtMid arch a ir plan vmE st m.1.1) : Moves arch a ir plan fast H vm0 st m := by
   have h := X.cov.fits
-  obtain ⟨k, mt, r1, r2⟩ := mid_step_run h hcr X.cfg_eq X.cov.wf (X.cov.mid hcr) X.starts (X.stepper hcr) X.abi X.room X.img X.keeps
+  obtain ⟨k, mt, r1, r2⟩ := mid_step_run h hcr X.cfg_eq X.cov.wf (X.cov.mid hcr) X.starts (X.stepper hcr) X.abi X.room X.img (fun _ => X.sysWf.keeps)
     (fun hsc _ _ hL => G.band X hL hsc) (G.back hcr) hc hA m.1.2
   rw [show ((m.1.1, m.1.2), HostSide.of st.vm) = m by rw [← G.side]] at r1
   have hne := mid_rsp X.abi hA
@@ -1461,7 +1470,7 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : plan.hasCallReg = t
   | haltSpan => exact fun hx => hx.elim
   | cont st' =>
     rintro ⟨hg, hts, hf⟩
-    have leaf : plan.hasInternalCalls = false → st'.vm.frames = #[] := fun hx => by rw [X.regCalls hcr] at hx; cases hx
+    have leaf : plan.hasInternalCalls = false → st'.vm.frames = #[] := fun hx => by rw [X.regCalls hcr.1] at hx; cases hx
     rcases hf with hf | ⟨hash, HL', hans, hwf', hf⟩
     · exact go X hs hts ⟨G.entry, G.cover, .cont G.reach hs, hg, leaf, G.stack, fun _ => hts.back (G.back hcr),
         fun f hf => (hts.back (G.back hcr) f hf).2.2⟩ r1 hne hf
@@ -1576,7 +1585,7 @@ theorem block_moves (X : Setting arch a ir plan fast H)
 theorem start_moves (X : Setting arch a ir plan fast H)
     (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i)
     (hride : ∀ i, i < plan.blocks.size → Rides arch a ir plan fast H i) {vm : VmState} (he : EntryState ir vm)
-    (hr : R10InStackBand vm) (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir vm)
+    (hr : R10InStackBand vm) (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir.version ir.cfg vm)
     {m : X64Arch.MachineState × HostSide} (hg : m.2 = .of vm)
     (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1) :
     Moves arch a ir plan fast H vm { vm := vm } m := by
@@ -1706,7 +1715,7 @@ def programSim (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir pl
 theorem program_whole_run (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir plan fast H)
     (hride : RidesAll arch a ir plan fast H) (fuel : Nat)
     {vm vmF : VmState} {code : ExitCode} {m : X64Arch.MachineState × HostSide} (he : EntryState ir vm) (hr : R10InStackBand vm)
-    (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir vm) (hg : m.2 = .of vm)
+    (hF : fast = true ∨ plan.hasSyscalls = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
     (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧

@@ -7,9 +7,8 @@ The fields of `TargetAdequacyBundle`, for one covered program: a host exists, th
 accepts that entry, every state of the simulation has the image loaded, and every halt shows the caller the guest's result
 (`AdequateFor`, `adequateFor`). `lifted_adequate` is the instance for every verified program that `fitsB` accepts.
 
-A `Site` is a machine and a placement, because `VerifiedTarget` reads the exit code and the meter through its `Arch`. The class cannot say
-two things this file has to assume: that the guest stack covers the configured frames (`StackOk`, which speaks of the program), and that a
-syscall handler that halts leaves `r10` alone (`SyscallKeeps`). `X64ContractGaps` shows that neither follows.
+A `Site` is a machine and a placement, because `VerifiedTarget` reads the exit code and the meter through its `Arch`. The host knows the
+configuration, so the caller's entry says that the guest stack covers the configured frames (`Entered.stack`).
 -/
 
 namespace Trjitt.Backend.X64AdequacyBundle
@@ -60,18 +59,17 @@ theorem siteWf_inhabited (arch : X64Arch) : SiteWf ⟨arch, callAbi (2 ^ 31 - 1)
     show ¬ (2 ^ 32 ≤ 0x500000 ∧ _) by omega⟩
   noExt := ⟨rfl, rfl⟩
 
-/-- **A host** for the image `art` of a version `ver` program: what its callbacks do, and that the placement has room. -/
-structure Host (s : Site) (art : CompiledArtifact) (ver : Version) (sys : SyscallHandler) where
+/-- **A host** for the image `art` of a version `ver` program compiled for `cfg`: what its callbacks do, and that the placement has room. -/
+structure Host (s : Site) (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (sys : SyscallHandler) where
   call   : HostCallContract ver s.arch.profile (oracleEnv s.abi) sys
   serves : X64StoreFault.ServesFaults call
   wf     : AbiWf s.abi
-  room   : ∀ cfg : AgaveConfig, cfg.maxCallDepth < 2 ^ 31 → StackRoom s.abi cfg
+  room   : StackRoom s.abi cfg
   fits   : art.code.size ≤ s.abi.codeLen
-  keeps  : TargetSyscallWf sys → SyscallKeeps sys
 
 abbrev HostedState := X64Arch.MachineState × HostSide
 
-abbrev Host.machine {s : Site} {art : CompiledArtifact} {ver : Version} {sys : SyscallHandler} (h : Host s art ver sys) : HostMachine HostedState :=
+abbrev Host.machine {s : Site} {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {sys : SyscallHandler} (h : Host s art ver cfg sys) : HostMachine HostedState :=
   s.arch.oracleMachine h.call
 
 /-- The image is in memory, executable, where the placement has it. -/
@@ -85,13 +83,15 @@ theorem codeFits_of_small (s : Site) (art : CompiledArtifact) (h : art.code.size
   unfold codeFits; omega
 
 /-- **The C caller has just called the image** on guest state `vm`. -/
-structure Entered {s : Site} {art : CompiledArtifact} {ver : Version} {sys : SyscallHandler} (_ : Host s art ver sys) (vm : VmState) (m : HostedState) : Prop where
-  call : ∀ cfg : AgaveConfig, cfg.maxCallDepth < 2 ^ 31 → AbiCall s.arch.profile s.abi art.code ver cfg vm m.1.1
+structure Entered {s : Site} {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {sys : SyscallHandler} (_ : Host s art ver cfg sys) (vm : VmState) (m : HostedState) : Prop where
+  call : AbiCall s.arch.profile s.abi art.code ver cfg vm m.1.1
   side : m.2 = .of vm
   r10  : R10InStackBand vm
+  /-- The guest stack covers the configured frames, from the frame `r10` points to. -/
+  stack : StackOk ver cfg vm
 
-theorem Entered.loaded {s : Site} {art : CompiledArtifact} {ver : Version} {sys : SyscallHandler} {h : Host s art ver sys} {vm : VmState}
-    {m : HostedState} (e : Entered h vm m) : codeLoaded s m art := (e.call { maxCallDepth := 0 } (by decide)).pre.env.loaded
+theorem Entered.loaded {s : Site} {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {sys : SyscallHandler} {h : Host s art ver cfg sys} {vm : VmState}
+    {m : HostedState} (e : Entered h vm m) : codeLoaded s m art := e.call.pre.env.loaded
 
 /-! ## 2. The image stays loaded -/
 
@@ -176,37 +176,63 @@ end
 
 /-- **An adequate simulation of one program**: the fields of `TargetAdequacyBundle` that speak of a program, at `ir` and `plan`. -/
 structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
-  sim : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version sys), TargetSyscallWf sys →
+  sim : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
     PackedSegmentSimSpec host.machine packedSemantics ir sys
-  /-- For every register-only handler that keeps the frame pointer there is a host, and the caller can enter it. -/
-  nonvacuous : ∀ (s : Site) {sys : SyscallHandler} {vm : VmState}, SiteWf s → RegisterSyscalls sys → SyscallKeeps sys →
+  /-- For every register-only handler there is a host, and the caller can enter it. -/
+  nonvacuous : ∀ (s : Site) {sys : SyscallHandler} {vm : VmState}, SiteWf s → RegisterSyscalls sys →
     vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize) →
     vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64 → ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 20 →
     (compileX64 ir plan).code.size < 2 ^ 20 →
-    ∃ (host : Host s (compileX64 ir plan) ir.version sys) (m : HostedState), Entered host vm m
-  accepts : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version sys) (hsys : TargetSyscallWf sys) {vm : VmState}
-    {m : HostedState}, EntryState ir vm → StackOk ir vm → Entered host vm m → (sim s host hsys).entryRel { vm := vm } m
-  loads : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version sys) (hsys : TargetSyscallWf sys)
+    ∃ (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (m : HostedState), Entered host vm m
+  accepts : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) {vm : VmState}
+    {m : HostedState}, EntryState ir vm → Entered host vm m → (sim s host hsys).entryRel { vm := vm } m
+  loads : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
     {st : PackedIrState} {m : HostedState}, (sim s host hsys).entryRel st m → codeLoaded s m (compileX64 ir plan)
-  observes : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version sys) (hsys : TargetSyscallWf sys)
+  observes : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
     {code : ExitCode} {vm : VmState} {m : HostedState}, (sim s host hsys).haltRel code vm m →
     atCleanReturn s.abi m.1.1 ∧ (code ≠ .syscallAbort → readExitCode s.abi m.1.1 = code.toUInt32) ∧
     (code = .syscallAbort → readExitCode s.abi m.1.1 ≠ 0) ∧ readRemCu s.abi m.1.1 = vm.cu ∧
     readHaltPc s.abi m.1.1 = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s.abi m.1.1 = vm.getReg 0)
 
+/-- The stack of the start states covers the configured frames. -/
+theorem stackOk_canonical {ver : Version} {cfg : AgaveConfig} (hG : cfg.enableStackFrameGaps = false) (hD : 0 < cfg.maxCallDepth)
+    (hF : cfg.stackFrameSize < 2 ^ 31) (hS : cfg.maxCallDepth * cfg.stackFrameSize ≤ 2 ^ 20) {vm : VmState}
+    (hm : vm.mem = canonicalStackGuestMem ver (cfg.maxCallDepth * cfg.stackFrameSize))
+    (hr : vm.getReg 10 = 0x200000000 + cfg.stackFrameSize.toUInt64) : StackOk ver cfg vm := by
+  have hsz : vm.mem.stack.data.size = cfg.maxCallDepth * cfg.stackFrameSize := by rw [hm]; exact canonicalStackGuestMem_stack_size _ _
+  have h64 : cfg.stackFrameSize.toUInt64.toNat = cfg.stackFrameSize := by simp [Nat.toUInt64, UInt64.toNat_ofNat']; omega
+  have h10 : (vm.getReg 10).toNat = 0x200000000 + cfg.stackFrameSize := by
+    rw [hr, UInt64.toNat_add, h64, show (0x200000000 : UInt64).toNat = 0x200000000 from rfl]; omega
+  have hb : (callFrameBump ver cfg).toNat ≤ cfg.stackFrameSize := by
+    unfold callFrameBump
+    rw [hG]
+    split
+    · exact Nat.zero_le _
+    · exact Nat.le_of_eq h64
+  have eb : FrameGuest.stackBase.toNat = 0x200000000 := by decide
+  obtain ⟨d, hd⟩ : ∃ d, cfg.maxCallDepth = d + 1 := ⟨cfg.maxCallDepth - 1, by omega⟩
+  have hmul : cfg.maxCallDepth * cfg.stackFrameSize = d * cfg.stackFrameSize + cfg.stackFrameSize := by rw [hd, Nat.succ_mul]
+  have hi : maxFrameIdx cfg = d := by unfold maxFrameIdx; omega
+  have hle : d * (callFrameBump ver cfg).toNat ≤ d * cfg.stackFrameSize := Nat.mul_le_mul_left _ hb
+  refine ⟨by rw [hm]; rfl, by omega, ⟨by rw [eb, h10]; exact Nat.le_refl _, ?_, by rw [eb]; omega⟩⟩
+  rw [eb, h10, hi, hsz, hmul]; omega
+
 /-- **The host exists.** -/
 theorem host_entered {s : Site} (hs : SiteWf s) {art : CompiledArtifact} (hsz : art.code.size < 2 ^ 20) {ver : Version} {cfg : AgaveConfig}
-    {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hk : SyscallKeeps sys) {vm : VmState}
+    {sys : SyscallHandler} (hsys : RegisterSyscalls sys) {vm : VmState}
     (hm : vm.mem = canonicalStackGuestMem ver (cfg.maxCallDepth * cfg.stackFrameSize)) (hr : vm.getReg 10 = 0x200000000 + cfg.stackFrameSize.toUInt64)
+    (hG : cfg.enableStackFrameGaps = false) (hD : 0 < cfg.maxCallDepth) (hL : cfg.maxCallDepth < 2 ^ 31)
     (hF : cfg.stackFrameSize < 2 ^ 31) (hS : cfg.maxCallDepth * cfg.stackFrameSize ≤ 2 ^ 20) :
-    ∃ (host : Host s art ver sys) (m : HostedState), Entered host vm m := by
+    ∃ (host : Host s art ver cfg sys) (m : HostedState), Entered host vm m := by
   have hc := hs.code
-  refine ⟨⟨registerHost ver s.arch.profile (oracleEnv s.abi) hsys, registerHost_serves _ _ _ hsys, hs.wf, hs.room, by omega, fun _ => hk⟩,
-    ((abiEntry s.abi art.code 0 vm, 0), .of vm), ⟨fun cfg' hd => ?_, rfl, r10InStackBand_of_entry vm _ (by omega) hr⟩⟩
+  have hst := stackOk_canonical hG hD hF hS hm hr
+  refine ⟨⟨registerHost ver s.arch.profile (oracleEnv s.abi) hsys, registerHost_serves _ _ _ hsys, hs.wf, hs.room _ hL, by omega⟩,
+    ((abiEntry s.abi art.code 0 vm, 0), .of vm), ⟨?_, rfl, r10InStackBand_of_entry vm _ (by omega) hr, hst⟩⟩
+  clear hst
   generalize cfg.maxCallDepth * cfg.stackFrameSize = S at hm hS
   have hst : vm.mem.stack.data.size = S := by rw [hm]; exact canonicalStackGuestMem_stack_size ver S
   have hlens : RegionLens.ofMem vm.mem = ⟨0, S, 0, 0⟩ := by unfold RegionLens.ofMem; rw [hst, hm]; rfl
-  refine abiCall_of_placed hs.wf (hs.room cfg' hd) (by rw [hlens]; exact hs.placed S hS) ?_ (by omega) hs.ptrs hs.tramp.1 hs.tramp.2.1 hs.tramp.2.2
+  refine abiCall_of_placed hs.wf (hs.room cfg hL) (by rw [hlens]; exact hs.placed S hS) ?_ (by omega) hs.ptrs hs.tramp.1 hs.tramp.2.1 hs.tramp.2.2
     hs.noExt.1 hs.noExt.2
   refine ⟨by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, fun rid => ?_, by rw [hm]; rfl⟩
   cases rid with
@@ -215,34 +241,16 @@ theorem host_entered {s : Site} (hs : SiteWf s) {art : CompiledArtifact} (hsz : 
   | heap => rw [hm]; exact Nat.zero_le _
   | input => rw [hm]; exact Nat.zero_le _
 
-/-- The stack of the start states covers the frames of a program that may call at all. -/
-theorem stackOk_canonical {ir : PackedIrProg} (wf : TargetIrWf ir) (hv : ir.version.manualStackFrameBump = false) (hD : 0 < ir.cfg.maxCallDepth)
-    (hS : ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 20) {vm : VmState}
-    (hm : vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize))
-    (hr : vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64) : StackOk ir vm := by
-  have hF := wf.frameSize_lt
-  have hsz : vm.mem.stack.data.size = ir.cfg.maxCallDepth * ir.cfg.stackFrameSize := by rw [hm]; exact canonicalStackGuestMem_stack_size _ _
-  have h64 : ir.cfg.stackFrameSize.toUInt64.toNat = ir.cfg.stackFrameSize := by simp [Nat.toUInt64, UInt64.toNat_ofNat']; omega
-  have h10 : (vm.getReg 10).toNat = 0x200000000 + ir.cfg.stackFrameSize := by
-    rw [hr, UInt64.toNat_add, h64, show (0x200000000 : UInt64).toNat = 0x200000000 from rfl]; omega
-  have hb : (callFrameBump ir.version ir.cfg).toNat = ir.cfg.stackFrameSize := by
-    unfold callFrameBump; rw [hv, wf.noGaps]; exact h64
-  have eb : FrameGuest.stackBase.toNat = 0x200000000 := by decide
-  obtain ⟨d, hd⟩ : ∃ d, ir.cfg.maxCallDepth = d + 1 := ⟨ir.cfg.maxCallDepth - 1, by omega⟩
-  have hmul : ir.cfg.maxCallDepth * ir.cfg.stackFrameSize = d * ir.cfg.stackFrameSize + ir.cfg.stackFrameSize := by rw [hd, Nat.succ_mul]
-  have hi : maxFrameIdx ir.cfg = d := by unfold maxFrameIdx; omega
-  refine ⟨by rw [hm]; rfl, by omega, ⟨by rw [eb, h10]; exact Nat.le_refl _, ?_, by rw [eb]; omega⟩⟩
-  rw [eb, h10, hb, hi, hsz, hmul]; omega
-
 /-- **Every covered program is adequate.** -/
 def adequateFor {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (C : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i) : AdequateFor ir plan :=
-  have set : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version sys), TargetSyscallWf sys →
+  have set : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
       Setting s.arch s.abi ir plan fast host.call := fun s sys host hsys =>
-    ⟨C.1, host.serves, hsys, fun _ => host.keeps hsys, host.wf, host.room _ C.1.wf.callDepth_lt, host.fits⟩
+    ⟨C.1, host.serves, hsys, host.wf, host.room, host.fits⟩
   { sim := fun s _ host hsys => linkedSim (set s host hsys) (brokes (set s host hsys) C.2) (ridesAll (set s host hsys) (brokes (set s host hsys) C.2))
-    nonvacuous := fun _ _ _ hs hsys hk hm hr hS hsz => host_entered hs hsz hsys hk hm hr C.1.wf.frameSize_lt hS
-    accepts := fun _ _ _ _ _ _ he hst e => ⟨.start _ rfl he e.r10 (fun _ => hst) e.side (e.call _ C.1.wf.callDepth_lt), e.loaded⟩
+    nonvacuous := fun _ _ _ hs hsys hm hr hS hsz =>
+      host_entered hs hsz hsys hm hr C.1.wf.noGaps C.1.wf.callDepth_pos C.1.wf.callDepth_lt C.1.wf.frameSize_lt hS
+    accepts := fun _ _ _ _ _ _ he e => ⟨.start _ rfl he e.r10 (fun _ => e.stack) e.side e.call, e.loaded⟩
     loads := fun _ _ _ _ _ _ h => h.2
     observes := fun _ _ _ _ _ _ _ h => ⟨h.clean, h.exit, h.abort, h.cu, h.haltPc, h.r0⟩ }
 

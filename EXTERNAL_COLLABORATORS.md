@@ -158,7 +158,7 @@ A block count is a native evaluation of a check that is proved sound. A program 
 
 ## 4. Open Proof & Systems Roadmap
 
-1. **`VerifiedTarget` instances.** There is none on either target, and `Trjitt/EndToEnd.lean` takes one as a parameter. `Trjitt/Backend/X64ContractGaps.lean` proves where the contract asks for more than the x86-64 simulation gives: `keeps_gap`, `text_gap`, `depth_gap` and `dead_callx_uncovered`. Next: put the missing conditions into `TargetIrWf` and the syscall contract.
+1. **`VerifiedTarget` instances.** There is none on either target, and `Trjitt/EndToEnd.lean` takes one as a parameter. The contract now says what the x86-64 simulation needs of programs, handlers and the host's configuration, and `Trjitt/Backend/X64ContractGaps.lean` shows why each clause is there. Next on x86-64: v1 and v2 programs with syscalls, programs entered at the second slot of an `lddw`, and the optimized blocks `coverB` rejects.
 2. **x86-64.**
    - The last 75 `Full` blocks of SPL Token: 43 paired window loads, 31 native copies of underfunded entries, and one guarded slice.
    - A final-memory theorem like ARM64's (`HostReads`).

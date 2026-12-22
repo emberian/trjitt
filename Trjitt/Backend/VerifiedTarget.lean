@@ -12,10 +12,11 @@ ties the simulation to what a C caller sets up and reads back.
 Three things a simulation of `compile arch ir plan` depends on are explicit:
 
 * **The host.** Compiled code leaves the image at guest syscalls and store-fault callbacks. What
-  the callee may do is a `Host arch art ver sys`: a call relation for the image `art` of a version
-  `ver` program, serving the guest syscalls `sys`. `compile_sim` holds for every such host. A host
-  is data and not a function of `sys`, because some handlers have none: the native ABI cannot
-  signal `.halt .ok`, for example.
+  the callee may do is a `Host arch art ver cfg sys`: a call relation for the image `art` of a
+  version `ver` program compiled for `cfg`, serving the guest syscalls `sys`. The configuration says
+  how deep calls go and how large a frame is, which bounds the native stack and the guest stack the
+  caller has to provide. `compile_sim` holds for every such host. A host is data and not a function
+  of `sys`, because some handlers have none: the native ABI cannot signal `.halt .ok`, for example.
 * **The program and the handler.** `TargetIrWf` and `TargetSyscallWf` state what the compiled code
   does not check. The optimizer output and the built-in syscalls satisfy them.
 * **The image size.** Branch displacements have finite reach (`rel32`, `imm26`, `imm19`), and a
@@ -36,21 +37,21 @@ open Trjitt.Ir
 
     `Type`-valued, so that projections take the bundle explicitly. -/
 structure TargetAdequacyBundle {Arch MState : Type} (S : PackedSemantics)
-    (Host : Arch → CompiledArtifact → Version → SyscallHandler → Type)
-    (hostMachine : ∀ {arch art ver sys}, Host arch art ver sys → HostMachine MState)
+    (Host : Arch → CompiledArtifact → Version → AgaveConfig → SyscallHandler → Type)
+    (hostMachine : ∀ {arch art ver cfg sys}, Host arch art ver cfg sys → HostMachine MState)
     (codeLoaded : Arch → MState → CompiledArtifact → Prop)
     (codeFits : Arch → CompiledArtifact → Prop)
     (compile : Arch → PackedIrProg → MachPlan → CompiledArtifact)
     (compile_sim :
       ∀ (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
-        (host : Host arch (compile arch ir plan) ir.version sys),
+        (host : Host arch (compile arch ir plan) ir.version ir.cfg sys),
         TargetIrWf ir → CanonicalPlanWf S ir plan → TargetSyscallWf sys →
         codeFits arch (compile arch ir plan) →
         PackedSegmentSimSpec (hostMachine host) S ir sys) : Type where
   archWf           : Arch → Prop
   archWf_inhabited : ∃ arch : Arch, archWf arch
   /-- State in which the C caller enters the image on guest state `vm`. -/
-  abiEntryRel      : ∀ {arch art ver sys}, Host arch art ver sys → VmState → MState → Prop
+  abiEntryRel      : ∀ {arch art ver cfg sys}, Host arch art ver cfg sys → VmState → MState → Prop
   atCleanReturn    : Arch → MState → Prop
   readExitCode     : Arch → MState → UInt32
   readRemCu        : Arch → MState → Int64
@@ -74,15 +75,15 @@ structure TargetAdequacyBundle {Arch MState : Type} (S : PackedSemantics)
       vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64 →
       ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 20 →
       (compile arch ir plan).code.size < 2 ^ 20 →
-      ∃ (host : Host arch (compile arch ir plan) ir.version sys) (ms : MState),
+      ∃ (host : Host arch (compile arch ir plan) ir.version ir.cfg sys) (ms : MState),
         abiEntryRel host vm ms
   abi_entry_loads_code :
-    ∀ {arch : Arch} {art : CompiledArtifact} {ver : Version} {sys : SyscallHandler}
-      (host : Host arch art ver sys) (vm : VmState) (ms : MState),
+    ∀ {arch : Arch} {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {sys : SyscallHandler}
+      (host : Host arch art ver cfg sys) (vm : VmState) (ms : MState),
       abiEntryRel host vm ms → codeLoaded arch ms art
   sim_accepts_abi_entry :
     ∀ (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
-      (host : Host arch (compile arch ir plan) ir.version sys)
+      (host : Host arch (compile arch ir plan) ir.version ir.cfg sys)
       (hir : TargetIrWf ir) (hplan : CanonicalPlanWf S ir plan) (hsys : TargetSyscallWf sys)
       (hfit : codeFits arch (compile arch ir plan)) (vm : VmState) (ms : MState),
       EntryState ir vm →
@@ -90,14 +91,14 @@ structure TargetAdequacyBundle {Arch MState : Type} (S : PackedSemantics)
       (compile_sim arch ir plan sys host hir hplan hsys hfit).entryRel { vm := vm } ms
   entry_loads_code :
     ∀ (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
-      (host : Host arch (compile arch ir plan) ir.version sys)
+      (host : Host arch (compile arch ir plan) ir.version ir.cfg sys)
       (hir : TargetIrWf ir) (hplan : CanonicalPlanWf S ir plan) (hsys : TargetSyscallWf sys)
       (hfit : codeFits arch (compile arch ir plan)) (st : PackedIrState) (ms : MState),
       (compile_sim arch ir plan sys host hir hplan hsys hfit).entryRel st ms →
       codeLoaded arch ms (compile arch ir plan)
   sim_observes_halt :
     ∀ (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
-      (host : Host arch (compile arch ir plan) ir.version sys)
+      (host : Host arch (compile arch ir plan) ir.version ir.cfg sys)
       (hir : TargetIrWf ir) (hplan : CanonicalPlanWf S ir plan) (hsys : TargetSyscallWf sys)
       (hfit : codeFits arch (compile arch ir plan))
       (code : ExitCode) (vm : VmState) (ms : MState),
@@ -116,15 +117,15 @@ structure TargetAdequacyBundle {Arch MState : Type} (S : PackedSemantics)
     reach, `compile_sim` simulates the guest semantics by the host machine running that image.
     `adequacy` excludes instances with an empty entry or a trivial halt relation. -/
 class VerifiedTarget (Arch : Type) (MState : outParam Type) (S : PackedSemantics) where
-  Host        : Arch → CompiledArtifact → Version → SyscallHandler → Type
-  hostMachine : ∀ {arch art ver sys}, Host arch art ver sys → HostMachine MState
+  Host        : Arch → CompiledArtifact → Version → AgaveConfig → SyscallHandler → Type
+  hostMachine : ∀ {arch art ver cfg sys}, Host arch art ver cfg sys → HostMachine MState
   codeLoaded  : Arch → MState → CompiledArtifact → Prop
   /-- Every branch displacement the compiler can need in this image is encodable. -/
   codeFits    : Arch → CompiledArtifact → Prop
   compile     : Arch → PackedIrProg → MachPlan → CompiledArtifact
   compile_sim :
     ∀ (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
-      (host : Host arch (compile arch ir plan) ir.version sys),
+      (host : Host arch (compile arch ir plan) ir.version ir.cfg sys),
       TargetIrWf ir →
       CanonicalPlanWf S ir plan →
       TargetSyscallWf sys →
@@ -136,7 +137,7 @@ class VerifiedTarget (Arch : Type) (MState : outParam Type) (S : PackedSemantics
 theorem verifiedTarget_whole_run {Arch MState : Type}
     [vt : VerifiedTarget Arch MState packedSemantics]
     (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
-    (host : vt.Host arch (vt.compile arch ir plan) ir.version sys)
+    (host : vt.Host arch (vt.compile arch ir plan) ir.version ir.cfg sys)
     (hir : TargetIrWf ir) (hplan : CanonicalPlanWf packedSemantics ir plan)
     (hsys : TargetSyscallWf sys) (hfit : vt.codeFits arch (vt.compile arch ir plan))
     (fuel : Nat) (vm : VmState) (ms : MState) {code : ExitCode} {vmFinal : VmState}

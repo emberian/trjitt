@@ -236,26 +236,6 @@ theorem targetsOk_of_plan (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIr
 
 /-! ## 3. Indirect calls -/
 
-/-- An instruction of the program's text that ends a block is followed by a leader, and a branch does not go in front of slot 0. -/
-def flowB (ir : PackedIrProg) (pc : Nat) : Insn → Bool
-  | .ja d | .jcc64Imm _ _ d _ | .jcc64Reg _ _ _ d | .jcc32Imm _ _ d _ | .jcc32Reg _ _ _ d => decide (0 ≤ (pc : Int) + 1 + d.toInt)
-  | .callImm t => decide (t < 2 ^ 32) && afterB ir (pc + 1)
-  | .callReg _ | .callSyscall _ => afterB ir (pc + 1)
-  | _ => true
-
-/-- **What an indirect call relies on beyond `TargetIrWf`.** It may land in the middle of a block, where the guest runs the program's
-    text and hands over to compiled code at the next leader. So the text and the leaders have to fit the slots. -/
-structure TextWf (ir : PackedIrProg) : Prop where
-  /-- Leaders are operations. -/
-  leads : ∀ pc, pc < ir.numSlots → ir.isLeader pc = true → (ir.getSlot pc == .empty) = false
-  /-- A call returns to a leader. -/
-  calls : ∀ pc, pc < ir.numSlots → ((∃ t, ir.getSlot pc = .callImm t) ∨ ∃ r, ir.getSlot pc = .callReg r) → afterB ir (pc + 1) = true
-  words : ∀ pc, pc < ir.numSlots → ir.isLeader pc = false → (ir.getSlot pc == .empty) = false → ∀ i,
-    decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok i → flowB ir pc i = true
-  /-- A syscall in the text is one of the slots, too. -/
-  sys   : ∀ pc, pc < ir.numSlots → ir.isLeader pc = false → (ir.getSlot pc == .empty) = false → ∀ h,
-    decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok (.callSyscall h) → ∃ q < ir.numSlots, ∃ h', ir.getSlot q = .callSyscall h'
-
 /-- **Every straight-line instruction with admissible operands has a word for the cold stepper.** -/
 theorem encodes {ver : Version} {n pc : Nat} {i : Insn} (hw : (IrOpView.ofInsn i).operandOk ver n pc = true)
     (ht : (IrOpView.ofInsn i).isBlockTerminator = false) : ∃ w, encodeColdInsn ver i = some w := by
@@ -274,27 +254,32 @@ def CallAt (ir : PackedIrProg) (pc : Nat) : Prop :=
   (∃ t, ir.getSlot pc = .callImm t) ∨ (∃ r, ir.getSlot pc = .callReg r) ∨
     ∃ i, decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok i ∧ ((∃ t, i = .callImm t) ∨ ∃ r, i = .callReg r)
 
-/-- **`MidOk` for every planned program** whose text fits its slots and whose indirect calls are not dead code. `clean`: the vector plan
-    keeps nothing over a call. -/
-theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir) (flags : CallFlagsWf ir cfg) (T : TextWf ir)
-    (hcr : cfg.hasCallReg = true) (live : Reach.mask ir cfg = none)
+/-- **`MidOk` for every planned program** whose indirect calls are not all dead code. `clean`: the vector plan keeps nothing over a call. -/
+theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir) (flags : CallFlagsWf ir cfg)
+    (entry : (ir.getSlot ir.entryPc == .empty) = false) (hx : CallxLive ir (buildMachPlan ir cfg))
     (clean : ∀ pc, pc < ir.numSlots → CallAt ir pc → certsAt ir (buildMachPlan ir cfg) (pc + 1) = []) : MidOk ir (buildMachPlan ir cfg) := by
+  have hcr : cfg.hasCallReg = true := hx.1
+  have live : Reach.mask ir cfg = none := hx.2
+  have T : TextWf ir := wf.text (by obtain ⟨q, hq, r, hr⟩ := flags.callReg_iff.mp hcr; exact ⟨q, r, hq, hr⟩)
+  have leads : ∀ pc, pc < ir.numSlots → ir.isLeader pc = true → (ir.getSlot pc == .empty) = false := fun pc h1 h2 => by
+    have h := T.walk pc h1 ((wf.heads entry).leader h1 h2)
+    cases ho : ir.getSlot pc <;> first | rfl | exact absurd ho h
   have hn := wf.slots_lt
   have back : ∀ pc, pc < ir.numSlots → CallAt ir pc → afterB ir (pc + 1) = true → backB ir (certTable ir (buildMachPlan ir cfg)) (pc + 1) = true :=
     fun pc h1 h2 h3 => by
       have h4 : ((certTable ir (buildMachPlan ir cfg)).getD (pc + 1) []).isEmpty = true := List.isEmpty_iff.mpr (clean pc h1 h2)
       unfold backB
       simp only [h3, h4, Bool.and_true, Bool.or_true]
-  refine ⟨targetsOk_of_plan ir cfg wf.toPackedIrWf (by omega) hcr T.leads live, by omega,
-    fun pc hpc hc => back pc hpc (hc.imp id .inl) (T.calls pc hpc hc), fun pc hpc hl he i hi => ?_⟩
+  refine ⟨targetsOk_of_plan ir cfg wf.toPackedIrWf (by omega) hcr leads live, by omega,
+    fun pc hpc hc => back pc hpc (hc.imp id .inl) (T.calls pc hpc (by rcases hc with ⟨_, h⟩ | ⟨_, h⟩ <;> rw [h] <;> rfl)), fun pc hpc hl he i hi => ?_⟩
   obtain ⟨q, hq, r, hr⟩ := flags.callReg_iff.mp hcr
   have ho := wf.rawOps ⟨q, r, hq, hr⟩ pc i hpc hi
-  have hf := T.words pc hpc hl he i hi
+  have hf := T.words pc hpc he i hi
   unfold wordB
   rw [ho, Bool.true_and]
   cases i with
   | callSyscall h =>
-    have hs : (buildMachPlan ir cfg).hasSyscalls = true := flags.syscalls_iff.mpr (T.sys pc hpc hl he h hi)
+    have hs : (buildMachPlan ir cfg).hasSyscalls = true := flags.syscalls_iff.mpr (T.sys pc hpc he h hi)
     show ((buildMachPlan ir cfg).hasSyscalls && afterB ir (pc + 1)) = true
     rw [hs, Bool.true_and]; exact hf
   | callImm t =>
@@ -308,12 +293,13 @@ theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir
   | _ => obtain ⟨w, e⟩ := encodes ho rfl; dsimp only; rw [e]; rfl
 
 /-- The check of indirect calls passes whenever its meaning holds. -/
-theorem midB_complete {ir : PackedIrProg} {plan : MachPlan} (h : plan.hasCallReg = true → MidOk ir plan) : midB ir plan (certTable ir plan) = true := by
+theorem midB_complete {ir : PackedIrProg} {plan : MachPlan} (h : CallxLive ir plan → MidOk ir plan) : midB ir plan (certTable ir plan) = true := by
   unfold midB
-  cases hc : plan.hasCallReg with
+  cases hc : plan.hasCallReg && (Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir)).isNone with
   | false => rfl
   | true =>
-    obtain ⟨⟨t1, t2, t3, t4⟩, h2, h3, h4⟩ := h hc
+    obtain ⟨c1, c2⟩ := Bool.and_eq_true_iff.mp hc
+    obtain ⟨⟨t1, t2, t3, t4⟩, h2, h3, h4⟩ := h ⟨c1, Option.isNone_iff_eq_none.mp c2⟩
     simp only [Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true, List.mem_range]
     refine ⟨h2, t1, fun pc hpc => ?_⟩
     unfold midSlotB

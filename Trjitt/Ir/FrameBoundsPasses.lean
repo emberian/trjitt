@@ -300,7 +300,7 @@ private theorem dead_header (r : PackedIrProg) : SameHeader (deadDefElimPass.run
   change SameHeader (runDeadDefElim r) r
   exact .of_hdr (deadDef_structure r).1
 
-private theorem macro_header (r : PackedIrProg) : SameHeader (macroAndBranchFusionPass.run r) r := by
+theorem runMacroAndBranchFusion_header (r : PackedIrProg) : SameHeader (macroAndBranchFusionPass.run r) r := by
   change SameHeader (runMacroAndBranchFusion r) r
   exact ⟨(runMacroAndBranchFusion_scanned r).1, (runMacroAndBranchFusion_cfg r).1,
     (runMacroAndBranchFusion_scanned r).2.1, (runMacroAndBranchFusion_cfg r).2⟩
@@ -311,7 +311,7 @@ private theorem spec_header (p : PackedIrProg) : SameHeader (DirectEntries.speci
 theorem optimizePackedFusedFull_header (p : PackedIrProg) :
     SameHeader (optimizePackedFusedFull.run p) p := by
   rw [optimizePackedFusedFull_run_eq]
-  exact (macro_header _).trans ((dead_header _).trans ((dead_header _).trans
+  exact (runMacroAndBranchFusion_header _).trans ((dead_header _).trans ((dead_header _).trans
     ((SameHeader.of_hdr (chainWindowPass_rel _).hdr).trans
       ((SameHeader.of_hdr (optimizePackedQuick_hdr _)).trans (spec_header p)))))
 

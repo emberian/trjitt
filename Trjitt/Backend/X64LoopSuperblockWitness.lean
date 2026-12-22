@@ -214,7 +214,7 @@ theorem spin_loop_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSy
   obtain ⟨fuel, code, vmF, h1, h2⟩ := guest_run sys n.toNat hn1 cu.toInt.toNat (start n cu) (Nat.le_refl 11) rfl rfl
     (by show cu.toInt = _; omega) rfl
   have R : Runs arch ir plan hsys (start n cu) code vmF pos := checked_run covered (under_of image_small) (lifted_stack verified rfl) arch hsys hwf
-    (fun h => by rw [shape.2.2.2.2.2.2] at h; cases h) fuel (begins n cu) pos h1
+    fuel (begins n cu) pos h1
   rcases R with ⟨k, m', r1, r2, r3⟩ | ⟨hc, hp⟩
   · refine ⟨code, vmF, k, m', r1, r2, r3, ?_⟩
     rcases h2 with ⟨a, b, c⟩ | ⟨a, b, c⟩

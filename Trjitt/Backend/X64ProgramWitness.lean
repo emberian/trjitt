@@ -62,7 +62,7 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (hC : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i)
     (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096) (F : StackFacts ir)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
-    (hk : plan.hasSyscalls = true → SyscallKeeps sys) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : Begins ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     Runs arch ir plan hsys vm code vmF pos := by
   obtain ⟨he, hm, hr10⟩ := S
@@ -70,7 +70,7 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
   have hA := callAbi_call (prof := arch.profile) (cfg := ir.cfg) (by rw [f2]; decide) (by rw [f2, f3]; decide) hm hsize
   have X : Setting arch (callAbi ir.cfg.maxCallDepth) ir plan fast
       (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys) :=
-    ⟨hC.1, registerHost_serves _ _ _ hsys, hwf, hk, hA.wf, hA.room, hA.pre.env.imgFits⟩
+    ⟨hC.1, registerHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits⟩
   have h10 : (vm.getReg 10).toNat = 0x200001000 := by rw [hr10, f3]; decide
   have hsz : vm.mem.stack.data.size = 262144 := by rw [hm, canonicalStackGuestMem_stack_size, f2, f3]
   exact program_whole_run X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) he
@@ -107,7 +107,7 @@ theorem lifted_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : Veri
     (checked : coverB (liftVerifiedProgramWithRaw prog text) plan true = true)
     (hcode : 3 * (compileX64 (liftVerifiedProgramWithRaw prog text) plan).code.size < 2 ^ 31)
     (hids : (compileX64CodeBuf (liftVerifiedProgramWithRaw prog text) plan).2.size < 2 ^ 32)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (hk : SyscallKeeps sys)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
     Runs arch (liftVerifiedProgramWithRaw prog text) plan hsys vm code vmF pos := by
@@ -124,7 +124,7 @@ theorem lifted_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : Veri
     unfold callFrameBump
     rw [hv]; rfl
   exact checked_run (covered_of_check wf canon (.of_code hcode hids) (fun _ => lifted_frameSafe verified wf hv) checked) (by omega) F arch hsys hwf
-    (fun _ => hk) fuel S pos hrun
+    fuel S pos hrun
 
 /-- What the C caller sees depends on the exit code, the meter, the halt pc and, on success, `r0`. -/
 theorem runs_congr {arch : X64Arch} {ir : PackedIrProg} {plan : MachPlan} {sys : SyscallHandler} {hsys : RegisterSyscalls sys}
@@ -178,7 +178,7 @@ theorem pass_run (opt : VerifiedPackedPass packedSemantics.runFuel) {ver : Versi
     (checked : coverB (opt.run (liftVerifiedProgramWithRaw prog text)) plan true = true)
     (hcode : 3 * (compileX64 (opt.run (liftVerifiedProgramWithRaw prog text)) plan).code.size < 2 ^ 31)
     (hids : (compileX64CodeBuf (opt.run (liftVerifiedProgramWithRaw prog text)) plan).2.size < 2 ^ 32)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (hk : SyscallKeeps sys)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
     Runs arch (opt.run (liftVerifiedProgramWithRaw prog text)) plan hsys vm code vmF pos := by
@@ -194,7 +194,7 @@ theorem pass_run (opt : VerifiedPackedPass packedSemantics.runFuel) {ver : Versi
   | halt code' vmF' =>
     intro hs
     obtain ⟨rfl, q1, q2, q3, q4, q5⟩ := hs
-    exact runs_congr (checked_run hC (by omega) F arch hsys hwf (fun _ => hk) fuel S' pos ho) q1.symm q2.symm fun e => (q5 e).symm
+    exact runs_congr (checked_run hC (by omega) F arch hsys hwf fuel S' pos ho) q1.symm q2.symm fun e => (q5 e).symm
 
 /-- **The Quick pipeline.** Mainnet's SPL Token passes the evaluations. -/
 theorem quick_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
@@ -202,7 +202,7 @@ theorem quick_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : Verif
     (hv : ver.manualStackFrameBump = false) {ir : PackedIrProg} (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text))
     {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) (checked : coverB ir plan true = true)
     (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (hk : SyscallKeeps sys)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
     Runs arch ir plan hsys vm code vmF pos := by
@@ -210,7 +210,7 @@ theorem quick_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : Verif
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   have hh := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
   exact pass_run _ verified hsz hv (optimizePackedQuick_targetIrWf _ wf0) (optimizedQuick_frameSafe verified hv) hh.1 hh.2.1 hp checked hcode hids
-    arch hsys hwf hk fuel S pos hrun
+    arch hsys hwf fuel S pos hrun
 
 /-- **The full pipeline**, for the programs whose blocks are all covered. -/
 theorem full_checked_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
@@ -219,7 +219,7 @@ theorem full_checked_run {ver : Version} {text : ByteArray} {entry : Nat} {prog 
     (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text))
     {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) (checked : coverB ir plan true = true)
     (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (hk : SyscallKeeps sys)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
     Runs arch ir plan hsys vm code vmF pos := by
@@ -229,7 +229,7 @@ theorem full_checked_run {ver : Version} {text : ByteArray} {entry : Nat} {prog 
   obtain ⟨h3, h4, -⟩ := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
   generalize FusedPipeline.optimizePackedFusedFull = opt at *
   subst hir
-  exact pass_run opt verified hsz hv h1 h2 h3 h4 hp checked hcode hids arch hsys hwf hk fuel S pos hrun
+  exact pass_run opt verified hsz hv h1 h2 h3 h4 hp checked hcode hids arch hsys hwf fuel S pos hrun
 
 /-! ## A small program, nothing assumed -/
 
@@ -262,8 +262,7 @@ theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
 theorem small_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (pos : Nat)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs arch ir plan hsys vm code vmF pos :=
-  checked_run covered image_small (by decide +kernel) arch hsys hwf
-    (fun h => by rw [shape.2.2.2.2.2.2.1] at h; cases h) fuel S pos hrun
+  checked_run covered image_small (by decide +kernel) arch hsys hwf fuel S pos hrun
 
 end Small
 
@@ -317,9 +316,9 @@ theorem covered (fits : DriverFits ir plan) :
 /-- **Calls, memory, a syscall and `exit`, compiled and run.** -/
 theorem witness_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
-    (hk : SyscallKeeps sys) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (pos : Nat)
+    (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (pos : Nat)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs arch ir plan hsys vm code vmF pos :=
-  checked_run (covered (.of_code hcode hids)) (by omega) facts.2 arch hsys hwf (fun _ => hk) fuel S pos hrun
+  checked_run (covered (.of_code hcode hids)) (by omega) facts.2 arch hsys hwf fuel S pos hrun
 
 /-! ## A handler -/
 
@@ -336,17 +335,15 @@ theorem charge_wf : TargetSyscallWf charge where
     cases h
     exact ⟨hr, rfl, rfl⟩
   fp := fun h => by cases h; rfl
+  haltFp := fun _ h => nomatch h
+  rodata := fun _ h => by cases h; rfl
   stack := fun h => by cases h; exact ⟨rfl, rfl, rfl⟩
-
-theorem charge_keeps : SyscallKeeps charge where
-  cont := fun hr h => by cases h; exact ⟨hr, rfl, rfl, rfl, rfl⟩
-  halt := fun _ h => by cases h
 
 /-- `witness_run` with that handler. -/
 theorem charged_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
     (arch : X64Arch) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (pos : Nat)
     (hrun : packedSemantics.runFuel ir charge fuel vm = .halt code vmF) : Runs arch ir plan charge_register vm code vmF pos :=
-  witness_run hcode hids arch charge_register charge_wf charge_keeps fuel S pos hrun
+  witness_run hcode hids arch charge_register charge_wf fuel S pos hrun
 
 #trjitt_verify_axioms checked_run
 #trjitt_verify_axioms lifted_run

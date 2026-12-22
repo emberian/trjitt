@@ -198,7 +198,7 @@ def chargeOne : SyscallHandler := fun _ vm => .cont { vm with cu := vm.cu - 1 }
 
 /-- The hosts are not only for handlers that halt, and the handlers are ones the backend admits. -/
 theorem chargeOne_admitted : RegisterSyscalls chargeOne ∧ TargetSyscallWf chargeOne := by
-  refine ⟨⟨fun _ _ => ⟨rfl, rfl, rfl⟩, fun _ _ _ hr hc => ⟨hr, congrArg (· - 1) hc⟩⟩, ?_, ?_, ?_⟩
+  refine ⟨⟨fun _ _ => ⟨rfl, rfl, rfl⟩, fun _ _ _ hr hc => ⟨hr, congrArg (· - 1) hc⟩⟩, ?_, ?_, (fun _ h => nomatch h), (fun _ h => by cases h; rfl), ?_⟩
   · intro hash st st' hwf h
     injection h with h
     subst h

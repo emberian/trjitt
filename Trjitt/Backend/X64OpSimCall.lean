@@ -214,20 +214,11 @@ theorem callSyscall_slot {H : HostCallContract ver arch.profile (oracleEnv a) sy
 
 end
 
-/-- The default handler keeps everything `SyscallKeeps` asks for. -/
-theorem defaultHandler_keeps : SyscallKeeps defaultSyscallHandler where
-  cont := fun _ h => nomatch h
-  halt := fun _ h => by
-    unfold defaultSyscallHandler at h
-    injection h with _ h2
-    rw [← h2]
-
 #trjitt_verify_axioms abiEntry_codeR
 #trjitt_verify_axioms between_of_entry
 #trjitt_verify_axioms exit_slot
 #trjitt_verify_axioms callImm_slot
 #trjitt_verify_axioms callImm_invalid_slot
 #trjitt_verify_axioms callSyscall_slot
-#trjitt_verify_axioms defaultHandler_keeps
 
 end Trjitt.Backend.X64OpSimCall

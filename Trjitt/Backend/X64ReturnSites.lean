@@ -181,10 +181,15 @@ def RetAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (pc : Nat) (x : Ad
 def midPop (ir : PackedIrProg) (plan : MachPlan) : Nat :=
   X64ColdSim.popAt (land ir plan) (X64ColdCompiled.coreN ir plan) (X64ColdCompiled.midCfg ir plan)
 
+/-- **An indirect call can run**: the program has one, and the planner's walk from the entry met it. When all are dead code the planner
+    prunes, and the call table has no entry for the blocks it drops. -/
+def CallxLive (ir : PackedIrProg) (plan : MachPlan) : Prop :=
+  plan.hasCallReg = true ∧ Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir) = none
+
 /-- **Where a pop tail of kind `kd` stands.** There is one for calls out of the middle of a block. -/
 def ThunkAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (kd : CallKind) (x : Addr) : Prop :=
   ∃ kT, x = base.add kT ∧ kT < (compileX64 ir plan).code.size ∧
-    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → plan.hasCallReg = true ∧ kT = midPop ir plan)
+    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → CallxLive ir plan ∧ kT = midPop ir plan)
 
 section Compiled
 
@@ -241,7 +246,7 @@ abbrev LiveIn (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan
     the return slot in the frame. -/
 def CameBack (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (t : State) : Prop :=
   (∃ i e, Behind ir plan i e ∧ st.vm.pc = ((drvInp plan).block i).endPc.toNat ∧ LiveIn arch a ir plan vmE (offAt ir plan e) st 0 t) ∨
-  (plan.hasCallReg = true ∧ LiveIn arch a ir plan vmE (midPop ir plan + (popTail .mid).flatten.length) st 0 t ∧
+  (CallxLive ir plan ∧ LiveIn arch a ir plan vmE (midPop ir plan + (popTail .mid).flatten.length) st 0 t ∧
     load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 16) = BitVec.ofNat 64 st.vm.pc)
 
 theorem cameBack_of {kR : Nat} {t : State} (h : Back a (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) st.vm.pc kR t)

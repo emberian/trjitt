@@ -39,9 +39,6 @@ attribute [local irreducible] X64ColdSim.LAt
 
 /-! ## 1. What the program has to satisfy -/
 
-/-- The slot `q` behind a call starts a block or lies behind the last slot. -/
-def afterB (ir : PackedIrProg) (q : Nat) : Bool := decide (q = ir.numSlots) || ir.isLeader q
-
 /-- The slot `q` behind a call: no register is counted on when the callee returns there. `K` is the table of certificates. -/
 def backB (ir : PackedIrProg) (K : Array (List Cert)) (q : Nat) : Bool := afterB ir q && (K.getD q []).isEmpty
 
@@ -294,17 +291,17 @@ theorem mid_return (h : DriverFits ir plan) (X : Stepper arch ir plan H) (hwf : 
   · exact .inr (.inr ⟨Nat.le_of_eq g1.symm, g2, g3⟩)
 
 /-- **The call out of a word**, into the callee. -/
-theorem call_out_run (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir) (X : Stepper arch ir plan H)
+theorem call_out_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir) (X : Stepper arch ir plan H)
     (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : (compileX64 ir plan).code.size ≤ a.codeLen) {tgt : Nat} (hhi : tgt < ir.numSlots) {t : State}
     (hdepth : ¬ st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth)
     (ho : OutAt arch ir.version ir.cfg a (compileX64 ir plan).code (land ir plan) (coreN ir plan) vmE (x64FrameBias ir plan.cfg)
       (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) st tgt t) :
     ExecReach arch.profile t (Called arch a ir plan vmE (calledVm ir st tgt) tgt) := by
-  obtain ⟨c0, c1, c2, D⟩ := compiled_disp h hcr
-  obtain ⟨e, h1, h2, h3⟩ := landing (vmE := vmE) h hcr X himg hhi
+  obtain ⟨c0, c1, c2, D⟩ := compiled_disp h hcr.1
+  obtain ⟨e, h1, h2, h3⟩ := landing (vmE := vmE) h hcr.1 X himg hhi
   have e19 : land ir plan (ir.numSlots + 19).toUInt32 = finalAt ir plan (ir.numSlots + 19) := land_fixed h (by decide)
   refine ExecReach.trans (X64ColdSim.call_out (ir := ir) D rfl hcfg hwf hroom himg rfl rfl (by rw [hir.noGaps]; exact hir.frameSize_lt) X.small ho.1 hdepth hhi
-    ho.2.1 ho.2.2 h1 h2 X.tabIn (by show land ir plan (ir.numSlots + 19).toUInt32 < _; rw [e19]; exact (compiled_coldMid h hcr).1.inside)
+    ho.2.1 ho.2.2 h1 h2 X.tabIn (by show land ir plan (ir.numSlots + 19).toUInt32 < _; rw [e19]; exact (compiled_coldMid h hcr.1).1.inside)
     ⟨_, rfl, popItems_inside D.pop, D.pop, fun _ => ⟨hcr, rfl⟩⟩) fun u hu => h3 rfl hu
 
 /-- The return slot of a call record starts a block or lies behind the last slot. -/
@@ -447,7 +444,7 @@ theorem pop_mem {fs : Array CallFrame} {f : CallFrame} (h : f ∈ fs.pop) : f �
 
 set_option maxHeartbeats 1000000 in
 /-- **One guest step in the program's text.** -/
-theorem mid_step_run (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir) (M : MidOk ir plan)
+theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir) (M : MidOk ir plan)
     (hs : StartsWf ir (drvInp plan)) (X : Stepper arch ir plan H) (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hkeeps : plan.hasSyscalls = true → SyscallKeeps sys)
     (hband : plan.hasSyscalls = true → ∀ {k t}, LiveIn arch a ir plan vmE k st 1 t → R10InStackBand st.vm) (hback : ∀ f ∈ st.vm.frames, BackOk ir plan f) (hc : st.coldMidBlock = true) {s : State}
@@ -505,7 +502,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hc
   obtain ⟨_, e, -, htok, -, hw⟩ := hA
   have hT := htok i hne hd
   have hN : ir.numSlots < 2 ^ 31 := X.small
-  obtain ⟨c0, c1, c2, D⟩ := compiled_disp h hcr
+  obtain ⟨c0, c1, c2, D⟩ := compiled_disp h hcr.1
   have hsites := retSites h hs a
   have hbig := hir.callDepth_lt
   have lift : ∀ {P : State → Prop}, ExecReach arch.profile s P → arch.OReachSide H s (.of st.vm) (fun t g => P t ∧ g = .of st.vm) :=
@@ -541,7 +538,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hc
       rcases cameBack_of (st := { vm := returnedVm st st.vm.frames.back! }) hB hL with ⟨i, e, B, r1, r2⟩ | ⟨-, r1, r2⟩
       · exact X64Arch.OReachSide.refl ⟨rfl, hts, .inl (.inr (.inr ⟨i, e, B, r1, hbk.2.1, hbk.2.2, X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r2⟩))⟩
       · refine (oreach_of_execReach H (mid_return (st := PackedIrState.clearWins (returnedVm st st.vm.frames.back!) (!ir.isLeader st.vm.frames.back!.returnPc))
-          h X hwf hroom himg hcr (X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r1) r2 hbk.1 hbk.2.1) _).mono fun u g ⟨hu, hg⟩ => ?_
+          h X hwf hroom himg hcr.1 (X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r1) r2 hbk.1 hbk.2.1) _).mono fun u g ⟨hu, hg⟩ => ?_
         exact ⟨hg, hts, .inl (.inr (.inl hu))⟩
   | callImm t =>
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hafter

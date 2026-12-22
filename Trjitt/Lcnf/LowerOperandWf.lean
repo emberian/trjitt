@@ -1154,9 +1154,18 @@ theorem compileLcnfToSbpf_ir_props (f : LcnfFun) (sbpfProg : VerifiedProgram)
           have hn := (hat pc i hi).noCall.2
           rw [hi] at h
           cases i <;> first | exact absurd rfl (hn _) | cases h
+      text := fun ⟨pc, r, hpc, h⟩ => by
+        rw [liftVerifiedProgram_getSlot _ pc hpc] at h
+        cases hi : (buildVerifiedProgram insns).insns[pc]! with
+        | none => rw [hi] at h; cases h
+        | some i =>
+          have hn := (hat pc i hi).noCall.2
+          rw [hi] at h
+          cases i <;> first | exact absurd rfl (hn _) | cases h
       heads := fun _ => buildVerifiedProgram_heads insns hcode hpos
       slots_lt := by show (flattenInsns insns).size < 2 ^ 23; omega
       noGaps := rfl
+      callDepth_pos := by show 0 < (64 : Nat); decide
       callDepth_lt := by show (64 : Nat) < 2 ^ 31; decide
       frameSize_lt := by show (4096 : Nat) < 2 ^ 31; decide }, ?_, ?_⟩
     · rw [liftVerifiedProgram_getSlot _ pc hpc]

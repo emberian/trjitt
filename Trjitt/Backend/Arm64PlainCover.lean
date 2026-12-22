@@ -20,7 +20,7 @@ open Trjitt.Backend.X64ColdCompiled (TargetsOk)
 open Trjitt.Backend.X64ColdBroke (coldTakes)
 open Trjitt.Backend.X64CoverCheck (walkAll rangeAll)
 open Trjitt.Backend.X64DriverTotal (drvInp)
-open Trjitt.Backend.X64ReturnSites (MidOk afterB back_split)
+open Trjitt.Backend.X64ReturnSites (MidOk back_split)
 open Trjitt.Backend.X64PlannerCover (entryCode targets_size targets_at edge_none ofInsn_meta coldTakes_of_targetIrWf)
 
 set_option autoImplicit false

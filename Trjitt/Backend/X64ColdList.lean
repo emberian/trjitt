@@ -27,10 +27,6 @@ set_option maxRecDepth 8192
 
 /-! ## Reading an emission -/
 
-/-- The size of the table a piece starts with, for instance search. -/
-class TabSize (o : Array UInt32) (n : Nat) (c : outParam Nat) : Prop where
-  out : o.size = n + c
-
 /-- One emitter call: `b'` is `b` with `ys` appended. -/
 class EN (b : outParam CodeBuf) (b' : CodeBuf) (ys : outParam (List Item)) : Prop where
   out : Emits b b' ys
@@ -322,9 +318,6 @@ def tab32 (divZ : UInt32) : List (UInt8 × List Item) :=
 def alu32L (n c : Nat) (fin divZ divOvf : UInt32) : List L :=
   casesL n fin c (tab32 divZ) ++ sdivL n (c + 14) coldOpcSdiv32 true false divZ divOvf fin ++
     sdivL n (c + 16) coldOpcSmod32 true true divZ divOvf fin
-
-instance el_refl (n : Nat) (b : CodeBuf) (o : Array UInt32) (c : Nat) [h : TabSize o n c] :
-    EL n (b, o) (b, o) [] c := ⟨EmL.refl _ _, h.out⟩
 
 instance el_step {n c : Nat} {p : CodeBuf × Array UInt32} {b b' : CodeBuf} {o : Array UInt32} {xs : List L}
     {ys : List Item} [e : EN b b' ys] [h : EL n p (b, o) xs c] : EL n p (b', o) (xs ++ ys.map .i) c :=

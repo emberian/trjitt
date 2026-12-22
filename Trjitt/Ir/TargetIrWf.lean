@@ -17,6 +17,36 @@ open Trjitt.Sbpf
 
 /-! ## 1. Programs -/
 
+/-- Slot `q` starts a block or lies behind the last slot. -/
+def afterB (ir : PackedIrProg) (q : Nat) : Bool := decide (q = ir.numSlots) || ir.isLeader q
+
+/-- What the instruction `i`, read from the text at slot `pc`, needs of the slots: a call returns to a block start, and a
+    branch does not go in front of slot 0. -/
+def flowB (ir : PackedIrProg) (pc : Nat) : Insn → Bool
+  | .ja d | .jcc64Imm _ _ d _ | .jcc64Reg _ _ _ d | .jcc32Imm _ _ d _ | .jcc32Reg _ _ _ d => decide (0 ≤ (pc : Int) + 1 + d.toInt)
+  | .callImm t => decide (t < 2 ^ 32) && afterB ir (pc + 1)
+  | .callReg _ | .callSyscall _ => afterB ir (pc + 1)
+  | _ => true
+
+/-- Calls and syscalls. They end their block, and control comes back to the slot behind them. -/
+def IrOpView.isCall : IrOpView → Bool
+  | .callImm _ | .callReg _ | .callSyscall _ => true
+  | _ => false
+
+/-- **The text and the block starts fit the slots.** A `callx` may land inside a block. From there the guest runs the
+    program's text, and compiled code takes over at the next block start. -/
+structure TextWf (ir : PackedIrProg) : Prop where
+  /-- Whole operations lead from slot 0 to operations only. -/
+  walk  : ∀ pc, pc < ir.numSlots → Backend.Reach.Strides ir 0 pc → ir.getSlot pc ≠ .empty
+  /-- A call returns to a block start. -/
+  calls : ∀ pc, pc < ir.numSlots → (ir.getSlot pc).isCall = true → afterB ir (pc + 1) = true
+  words : ∀ pc, pc < ir.numSlots → (ir.getSlot pc == .empty) = false → ∀ i,
+    decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok i → flowB ir pc i = true
+  /-- A program with a syscall in its text has one in its slots. -/
+  sys   : ∀ pc, pc < ir.numSlots → (ir.getSlot pc == .empty) = false → ∀ h,
+    decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok (.callSyscall h) →
+      ∃ q < ir.numSlots, ∃ h', ir.getSlot q = .callSyscall h'
+
 /-- The programs a backend must compile correctly. -/
 structure TargetIrWf (ir : PackedIrProg) : Prop extends PackedIrWf ir where
   /-- Operand shapes are ones the decoder or the optimizer produces. -/
@@ -29,6 +59,8 @@ structure TargetIrWf (ir : PackedIrProg) : Prop extends PackedIrWf ir where
     ∀ q insn, q < ir.numSlots →
       decodeAtWithMode ir.version ir.rawText q ir.version.staticSyscalls = .ok insn →
       (IrOpView.ofInsn insn).operandOk ir.version ir.numSlots q = true
+  /-- With a `callx`, the text and the block starts fit the slots. -/
+  text         : (∃ pc r, pc < ir.numSlots ∧ ir.getSlot pc = .callReg r) → TextWf ir
   /-- Blocks start at operations: no leader, branch or call leads into the middle of one. A program entered at an
       empty slot, the second one of an `lddw`, is excepted: it traps before anything else runs. -/
   heads        : (ir.getSlot ir.entryPc == .empty) = false → Backend.Reach.HeadsWf ir
@@ -38,6 +70,8 @@ structure TargetIrWf (ir : PackedIrProg) : Prop extends PackedIrWf ir where
       64 frames of a 128-frame address range into the region, so the two lay out the stack
       differently and gapped configurations are outside the contract. -/
   noGaps       : ir.cfg.enableStackFrameGaps = false
+  /-- The first frame counts as one, so without it the stack of `maxCallDepth` frames is empty. -/
+  callDepth_pos : 0 < ir.cfg.maxCallDepth
   callDepth_lt : ir.cfg.maxCallDepth < 2 ^ 31
   frameSize_lt : ir.cfg.stackFrameSize < 2 ^ 31
 
@@ -47,26 +81,30 @@ theorem TargetIrWf.numSlots_lt {ir : PackedIrProg} (h : TargetIrWf ir) : ir.numS
 /-- The configurations `TargetIrWf` admits. -/
 structure TargetConfigWf (cfg : AgaveConfig) : Prop where
   noGaps       : cfg.enableStackFrameGaps = false
+  callDepth_pos : 0 < cfg.maxCallDepth
   callDepth_lt : cfg.maxCallDepth < 2 ^ 31
   frameSize_lt : cfg.stackFrameSize < 2 ^ 31
 
 theorem targetConfigWf_forVersion (ver : Version) : TargetConfigWf (.forVersion ver) :=
-  ⟨rfl, by simp [AgaveConfig.forVersion], by simp [AgaveConfig.forVersion]⟩
+  ⟨rfl, by simp [AgaveConfig.forVersion], by simp [AgaveConfig.forVersion], by simp [AgaveConfig.forVersion]⟩
 
 /-! ## 2. Syscall handlers -/
 
-/-- What compiled code relies on across a syscall that continues. Compiled code caches the frame
-    pointer and does not recheck the stack region, so a handler may change neither. -/
+/-- What compiled code relies on across a syscall. Compiled code caches the frame pointer and the address of the
+    rodata region and does not recheck the stack region, so a handler may change none of them. -/
 structure TargetSyscallWf (sys : SyscallHandler) : Prop where
   pcWf  : SyscallPcWf sys
   fp    : ∀ {hash st st'}, sys hash st = .cont st' → st'.getReg 10 = st.getReg 10
+  /-- The host reports the frame pointer of a halt from its own copy. -/
+  haltFp : ∀ {hash st code st'}, RegsWf st → sys hash st = .halt code st' → st'.getReg 10 = st.getReg 10
+  rodata : ∀ {hash st st'}, RegsWf st → sys hash st = .cont st' → st'.mem.rodata.vaddr = st.mem.rodata.vaddr
   stack : ∀ {hash st st'}, sys hash st = .cont st' →
             st'.mem.stack.vaddr = st.mem.stack.vaddr ∧
             st'.mem.stack.data.size = st.mem.stack.data.size ∧
             st'.mem.stack.writable = st.mem.stack.writable
 
 theorem defaultSyscallHandler_targetWf : TargetSyscallWf defaultSyscallHandler :=
-  ⟨defaultSyscallHandler_pcWf, (fun h => nomatch h), (fun h => nomatch h)⟩
+  ⟨defaultSyscallHandler_pcWf, (fun h => nomatch h), (fun _ h => by cases h; rfl), (fun _ h => nomatch h), (fun h => nomatch h)⟩
 
 /-- The two outcomes agree on kind, exit code, `r0..r10` and the meter. -/
 def SameAnswer : StepOutcome → StepOutcome → Prop

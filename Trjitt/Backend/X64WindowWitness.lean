@@ -315,8 +315,7 @@ theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
 theorem windowed_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : X64ProgramWitness.Begins ir vm) (pos : Nat)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : X64ProgramWitness.Runs arch ir plan hsys vm code vmF pos :=
-  X64ProgramWitness.checked_run covered image_small (by decide +kernel) arch hsys hwf
-    (fun h => by rw [shape.2.2.2.1] at h; cases h) fuel S pos hrun
+  X64ProgramWitness.checked_run covered image_small (by decide +kernel) arch hsys hwf fuel S pos hrun
 
 /-! ## Three runs with nothing left to assume -/
 

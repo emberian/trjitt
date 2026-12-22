@@ -14,7 +14,7 @@ namespace Trjitt.Backend.Arm64Cold
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend.ColdOp Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64CoverCheck
 open Trjitt.Backend.X64ColdBroke (coldTakes)
-open Trjitt.Backend.X64ReturnSites (afterB)
+
 open Trjitt.Backend.X64CoverCheck (rangeAll rangeAll_sound)
 
 set_option autoImplicit false

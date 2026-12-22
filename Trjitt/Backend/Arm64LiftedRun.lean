@@ -22,7 +22,7 @@ open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backen
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
 open Trjitt.Backend.Arm64Cold (stepperB)
 open Trjitt.Backend.Arm64PlainCover (smallB planB_of_plain stepperB_of_plain)
-open Trjitt.Backend.X64PlannerCover (planOf lifted_plain lifted_text midOk_of_plan)
+open Trjitt.Backend.X64PlannerCover (planOf lifted_plain midOk_of_plan)
 open Trjitt.Backend.X64ProgramWitness (lifted_frameSafe)
 
 /-- What is left to evaluate of an unoptimized program. -/
@@ -49,13 +49,11 @@ theorem lifted_checks {ver : Version} {text : ByteArray} {entry : Nat} {prog : V
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   have P := lifted_plain verified
   have safe := lifted_frameSafe verified wf hv
-  have T : ((liftVerifiedProgramWithRaw prog text).getSlot (liftVerifiedProgramWithRaw prog text).entryPc == .empty) = false →
-      X64PlannerCover.TextWf (liftVerifiedProgramWithRaw prog text) := lifted_text verified hsz
   generalize liftVerifiedProgramWithRaw prog text = ir at *
   simp only [arm64FitsB, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true, Option.isNone_iff_eq_none] at hfits
   obtain ⟨f1, f2, f3, f4⟩ := hfits
   have mid : (planOf ir).hasCallReg = true → X64ReturnSites.MidOk ir (planOf ir) := fun hc =>
-    midOk_of_plan wf (buildBlockBoundsCfg_callFlagsWf _) (T f1) hc (f3.resolve_left (by rw [hc]; decide)) fun pc _ _ => P.certs wf.toPackedIrWf _ _
+    midOk_of_plan wf (buildBlockBoundsCfg_callFlagsWf _) f1 ⟨hc, f3.resolve_left (by rw [hc]; decide)⟩ fun pc _ _ => P.certs wf.toPackedIrWf _ _
   refine ⟨?_, stepperB_of_plain wf P f1 mid⟩
   unfold arm64CoverB
   rw [planB_of_plain wf P f1 safe (fun hc => (mid hc).targets) f2, f4]; rfl

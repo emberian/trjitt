@@ -1,24 +1,21 @@
 import Trjitt.Backend.X64LiftedRun
 
 /-!
-# What the backend contract does not say
+# The edges of the backend contract
 
-`VerifiedTarget X64Arch` asks for a simulation of every `TargetIrWf` program under every `RegisterSyscalls` handler. The x86-64 simulation
-needs more than these two say, or covers less. Each theorem here is a witness:
+What the contract keeps out, each with a witness that the clause is needed:
 
-* `keeps_gap`: a register-only handler that halts may change `r10`.
-* `text_gap`: a program with an indirect call whose return slot is no leader.
-* `depth_gap`: a configuration of call depth 0 has no stack for its first frame.
-* `dead_callx_uncovered`: a verified program that no `Covered` describes, for an indirect call in dead code.
+* `scribble_excluded`: a register-only handler that halts and changes `r10`.
+* `gapped_excluded`: a program whose indirect call returns to a slot that starts no block. No `Covered` describes it.
+* `depth_gap`: a configuration of call depth 0, whose stack does not hold its first frame.
 
-`witness_fits` is a program the universal theorem does apply to.
+`dead_fits` and `witness_fits` are programs the universal theorem applies to. All indirect calls of the first are dead code.
 -/
 
 namespace Trjitt.Backend.X64ContractGaps
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64SliceSim Trjitt.Backend.X64DriverTotal
-open Trjitt.Backend.X64OpSimCall (SyscallKeeps)
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64CoverCheck Trjitt.Backend.X64PlannerCover
 
 /-! ## 1. Handlers -/
@@ -26,17 +23,16 @@ open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64
 /-- A syscall that aborts and leaves 1 in `r10`. -/
 def scribble : SyscallHandler := fun _ vm => .halt .syscallAbort { vm with regs := (Array.range 11).map fun i => if i = 10 then 1 else vm.regs[i]! }
 
-/-- **`RegisterSyscalls` and `TargetSyscallWf` do not give `SyscallKeeps`.** -/
-theorem keeps_gap : RegisterSyscalls scribble ∧ TargetSyscallWf scribble ∧ ¬ SyscallKeeps scribble := by
-  refine ⟨⟨fun _ _ => ⟨by decide, rfl⟩, fun _ vm1 vm2 hr hc => ⟨rfl, fun i hi => ?_, hc⟩⟩,
-    ⟨(fun _ _ _ _ h => nomatch h), (fun h => nomatch h), (fun h => nomatch h)⟩, fun h => ?_⟩
+/-- **A handler that halts may not change `r10`**, register-only or not. -/
+theorem scribble_excluded : RegisterSyscalls scribble ∧ ¬ TargetSyscallWf scribble := by
+  refine ⟨⟨fun _ _ => ⟨by decide, rfl⟩, fun _ vm1 vm2 hr hc => ⟨rfl, fun i hi => ?_, hc⟩⟩, fun h => ?_⟩
   · have key : ∀ vm : VmState, ((Array.range 11).map fun j => if j = 10 then (1 : UInt64) else vm.regs[j]!)[i]! = if i = 10 then 1 else vm.regs[i]! := fun vm => by
       rw [getElem!_pos _ i (by simpa using hi), Array.getElem_map, Array.getElem_range]
     rw [key, key]
     split
     · rfl
     · exact hr i hi
-  · have := h.halt (hash := 0) (vm := { (default : VmState) with regs := Array.replicate 11 0 }) (by simp [RegsWf]) rfl
+  · have := h.haltFp (hash := 0) (st := { (default : VmState) with regs := Array.replicate 11 0 }) (by simp [RegsWf]) rfl
     revert this
     decide +kernel
 
@@ -50,46 +46,15 @@ def gapped : PackedIrProg :=
     leaders := (BitSet.empty 2).set 0
     rawText := ⟨#[0x8d, 0x01, 0, 0, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0]⟩ }
 
-theorem gapped_facts : (gapped.slots.size = 32 ∧ gapped.rawText.size = 16 ∧ gapped.isLeader 0 = true ∧ gapped.isLeader 1 = false) ∧
-    gapped.getSlot 0 = .callReg 1 ∧ gapped.getSlot 1 = .exit ∧ operandWfBool gapped = true ∧
-    ((List.range 2).all fun q => match decodeAtWithMode gapped.version gapped.rawText q gapped.version.staticSyscalls with
-      | .ok i => (IrOpView.ofInsn i).operandOk gapped.version gapped.numSlots q
-      | .error _ => true) = true := by decide +kernel
+theorem gapped_facts : gapped.isLeader 1 = false ∧ gapped.getSlot 0 = .callReg 1 := by decide +kernel
 
-theorem gapped_wf : TargetIrWf gapped := by
-  obtain ⟨⟨f1, f2, f3, f4⟩, f5, f6, f7, f8⟩ := gapped_facts
-  exact {
-    slotsSize := f1, rawSize := f2, entryLt := by decide, entryLead := f3
-    operands := (operandWfBool_iff _).mp f7
-    frames := fun pc hpc => by
-      have hpc : pc < 2 := hpc
-      rcases (by omega : pc = 0 ∨ pc = 1) with rfl | rfl
-      · rw [f5]; trivial
-      · rw [f6]; trivial
-    rawOps := fun _ q i hq hi => by
-      have := List.all_eq_true.mp f8 q (List.mem_range.mpr hq)
-      rw [hi] at this; exact this
-    heads := fun _ => ⟨by decide +kernel, fun pc hpc _ => by
-      have hpc : pc < 2 := hpc
-      rcases (by omega : pc = 0 ∨ pc = 1) with rfl | rfl
-      · exact .refl _
-      · exact .step (by rw [f5]; exact .refl _)⟩
-    slots_lt := by decide, noGaps := rfl, callDepth_lt := by decide, frameSize_lt := by decide }
-
-/-- **`TargetIrWf` does not give the check of indirect calls**: the callee returns to slot 1, which is no leader. -/
-theorem text_gap : TargetIrWf gapped ∧ CanonicalPlanWf packedSemantics gapped (planOf gapped) ∧
-    midB gapped (planOf gapped) (certTable gapped (planOf gapped)) = false ∧ ∀ fast, ¬ X64ProgramSim.Covered gapped (planOf gapped) fast := by
-  have canon := buildMachPlan_canonicalWf gapped gapped_wf.toPackedIrWf gapped_wf.numSlots_lt
-  have hcr : (planOf gapped).hasCallReg = true := (buildBlockBoundsCfg_callFlagsWf gapped).callReg_iff.mpr ⟨0, by decide, 1, gapped_facts.2.1⟩
-  have no : ¬ MidOk gapped (planOf gapped) := fun M => by
-    have h := M.calls 0 (by decide) (.inr ⟨1, gapped_facts.2.1⟩)
-    unfold backB afterB at h
-    rw [show gapped.isLeader (0 + 1) = false from gapped_facts.1.2.2.2, show decide (0 + 1 = gapped.numSlots) = false by decide] at h
-    cases h
-  refine ⟨gapped_wf, canon, ?_, fun fast C => no (C.mid hcr)⟩
-  cases h : midB gapped (planOf gapped) (certTable gapped (planOf gapped)) with
-  | false => rfl
-  | true => exact absurd (midB_sound h hcr) no
+/-- **A program whose indirect call returns to no block start** is no `TargetIrWf`, and the check of indirect calls fails on it. -/
+theorem gapped_excluded : ¬ TargetIrWf gapped ∧ midB gapped (planOf gapped) (certTable gapped (planOf gapped)) = false := by
+  refine ⟨fun wf => ?_, by decide +kernel⟩
+  have h := (wf.text ⟨0, 1, by decide, gapped_facts.2⟩).calls 0 (by decide) (by rw [gapped_facts.2]; rfl)
+  unfold afterB at h
+  rw [show gapped.isLeader (0 + 1) = false from gapped_facts.1, show decide (0 + 1 = gapped.numSlots) = false by decide] at h
+  cases h
 
 /-- **A configuration without call depth has no stack for its first frame.** -/
 theorem depth_gap (ver : Version) (cfg : AgaveConfig) (h0 : cfg.maxCallDepth = 0) (hF : 0 < cfg.stackFrameSize) (hS : cfg.stackFrameSize < 2 ^ 31) :
@@ -113,26 +78,30 @@ theorem dead_ok : (verifyProgramWithConfig .v3 deadText 0 (.forVersion .v3)).toO
 def deadProg : VerifiedProgram := (verifyProgramWithConfig .v3 deadText 0 (.forVersion .v3)).toOption.get dead_ok
 def dead : PackedIrProg := liftVerifiedProgramWithRaw deadProg deadText
 
-theorem dead_facts : (planOf dead).hasCallReg = true ∧ dead.numSlots = 3 ∧ dead.isLeader 1 = true ∧
-    ((List.range (planOf dead).blocks.size).all fun i => (planOf dead).blocks[i]!.startPc.toNat != 1) = true := by decide +kernel
+/-- The planner drops the block of the indirect call, which has no entry in the call table, and `MidOk` fails. -/
+theorem dead_pruned : (planOf dead).hasCallReg = true ∧ ¬ CallxLive dead (planOf dead) ∧ ¬ MidOk dead (planOf dead) := by
+  have h : (planOf dead).hasCallReg = true ∧ (Reach.mask dead (FastFrontend.buildBlockBoundsCfg dead)).isSome = true ∧ dead.numSlots = 3 ∧
+      dead.isLeader 1 = true ∧ ((List.range (planOf dead).blocks.size).all fun i => (planOf dead).blocks[i]!.startPc.toNat != 1) = true := by decide +kernel
+  obtain ⟨h1, h2, h3, h4, h5⟩ := h
+  refine ⟨h1, fun hx => by (rw [hx.2] at h2; cases h2), fun M => ?_⟩
+  obtain ⟨id, hid, -, -, hs, -⟩ := M.targets.leader 1 (by rw [h3]; decide) h4
+  have hid : id < (planOf dead).blocks.size := by rw [MachPlanSliceProofs.ofPlan_headers_size] at hid; exact hid
+  rw [MachPlanSliceProofs.ofPlan_block _ id hid, MachPlanSliceProofs.localBlock_startPc] at hs
+  have := List.all_eq_true.mp h5 id (List.mem_range.mpr hid)
+  rw [hs] at this; cases this
 
-/-- **An indirect call in dead code**: the planner drops the unreachable blocks, and the call table has no entry for their leaders. -/
-theorem dead_callx_uncovered : verifyProgramWithConfig .v3 deadText 0 (.forVersion .v3) = .ok deadProg ∧ ∀ fast, ¬ X64ProgramSim.Covered dead (planOf dead) fast :=
-  ⟨toOption_some _ dead_ok, fun fast C => by
-    obtain ⟨h1, h2, h3, h4⟩ := dead_facts
-    obtain ⟨id, hid, -, -, hs, -⟩ := (C.mid h1).targets.leader 1 (by rw [h2]; decide) h3
-    have hid : id < (planOf dead).blocks.size := by rw [MachPlanSliceProofs.ofPlan_headers_size] at hid; exact hid
-    rw [MachPlanSliceProofs.ofPlan_block _ id hid, MachPlanSliceProofs.localBlock_startPc] at hs
-    have := List.all_eq_true.mp h4 id (List.mem_range.mpr hid)
-    rw [hs] at this; cases this⟩
+/-- **An indirect call in dead code** is no obstacle: the guest never comes to it. -/
+theorem dead_fits : verifyProgramWithConfig .v3 deadText 0 (.forVersion .v3) = .ok deadProg ∧ fitsB dead = true :=
+  ⟨toOption_some _ dead_ok, by decide +kernel⟩
 
 /-- The program of `X64ProgramWitness` (a call, a store, a load, a syscall) passes what is left to evaluate. -/
 theorem witness_fits : fitsB X64ProgramWitness.ir = true := by decide +kernel
 
-#trjitt_verify_axioms keeps_gap
-#trjitt_verify_axioms text_gap
+#trjitt_verify_axioms scribble_excluded
+#trjitt_verify_axioms gapped_excluded
 #trjitt_verify_axioms depth_gap
-#trjitt_verify_axioms dead_callx_uncovered
+#trjitt_verify_axioms dead_pruned
+#trjitt_verify_axioms dead_fits
 #trjitt_verify_axioms witness_fits
 
 end Trjitt.Backend.X64ContractGaps

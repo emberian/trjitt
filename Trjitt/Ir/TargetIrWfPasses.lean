@@ -1,14 +1,15 @@
 import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Ir.OpHeadsFusion
 import Trjitt.Ir.TargetIrWf
+import Trjitt.VerifierPasses
 
 /-!
 # Verified programs are what the backends assume (`Trjitt.Ir.TargetIrWfPasses`)
 
 `TargetIrWf` holds of every lifted verified program of at most 64 MiB, and both pipelines
 preserve it. The operand and frame halves are `OperandWfPasses` and `FrameBoundsPasses`. Here:
-no stage introduces a `callx`, so the condition on `rawText` carries over. `heads` is `OpHeadsPasses` and
-`OpHeadsFusion`.
+every stage keeps the calls in their slots and `TextWf` (`KeepsCalls`), so the conditions on `rawText` carry over. `heads` is
+`OpHeadsPasses` and `OpHeadsFusion`.
 -/
 
 namespace Trjitt.Ir
@@ -17,318 +18,252 @@ open Trjitt.Sbpf
 open Trjitt.Ir.FusedPipeline
 open Trjitt.Ir.DeadStoreAndCopyDce
 
-def IrOpView.isCallReg : IrOpView → Bool
-  | .callReg _ => true
-  | _ => false
+/-! ## 1. What a stage keeps for indirect calls -/
 
-/-! ## 1. The certified scanner writes no `callx` -/
+/-- The program has an indirect call. -/
+def HasCallx (p : PackedIrProg) : Prop := ∃ pc r, pc < p.numSlots ∧ p.getSlot pc = .callReg r
 
-theorem matchPubkeyEqBranch_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {win : WinExpect × WinExpect}
-    {hw : win = winSpecAt p1 pc} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchPubkeyEqBranch p1 fl m live pc win hw = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchPubkeyEqBranch at h
-  peel
-  all_goals rfl
+/-- **What a stage from `p` to `p'` keeps**: every call and syscall in its slot, no new ones, and `TextWf`. -/
+structure KeepsCalls (p' p : PackedIrProg) : Prop where
+  num   : p'.numSlots = p.numSlots
+  calls : ∀ q, q < p.numSlots → (p'.getSlot q).isCall = true ∨ (p.getSlot q).isCall = true → p'.getSlot q = p.getSlot q
+  text  : HasCallx p → TextWf p → TextWf p'
 
-theorem matchWinLoadPair64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {win : WinExpect × WinExpect}
-    {hw : win = winSpecAt p1 pc} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchWinLoadPair64 p1 fl m live pc win hw = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchWinLoadPair64 at h
-  peel
-  all_goals rfl
+theorem KeepsCalls.callx {p' p : PackedIrProg} (h : KeepsCalls p' p) : HasCallx p' ↔ HasCallx p :=
+  ⟨fun ⟨pc, r, hpc, hs⟩ => ⟨pc, r, h.num ▸ hpc, (h.calls pc (h.num ▸ hpc) (.inl (by rw [hs]; rfl))).symm.trans hs⟩,
+    fun ⟨pc, r, hpc, hs⟩ => ⟨pc, r, h.num.symm ▸ hpc, (h.calls pc hpc (.inr (by rw [hs]; rfl))).trans hs⟩⟩
 
-theorem matchWinStorePair64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {win : WinExpect × WinExpect}
-    {hw : win = winSpecAt p1 pc} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchWinStorePair64 p1 fl m live pc win hw = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchWinStorePair64 at h
-  peel
-  all_goals rfl
+theorem KeepsCalls.trans {a b c : PackedIrProg} (h : KeepsCalls a b) (k : KeepsCalls b c) : KeepsCalls a c where
+  num := h.num.trans k.num
+  calls := fun q hq hc => by
+    have hq' : q < b.numSlots := k.num.symm ▸ hq
+    rcases hc with hc | hc
+    · have e := h.calls q hq' (.inl hc)
+      exact e.trans (k.calls q hq (.inl (e ▸ hc)))
+    · have e := k.calls q hq (.inr hc)
+      exact (h.calls q hq' (.inr (by rw [e]; exact hc))).trans e
+  text := fun hc T => h.text (k.callx.mpr hc) (k.text hc T)
 
-theorem matchRot64Imm_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchRot64Imm p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchRot64Imm at h
-  peel
-  all_goals rfl
+theorem ne_empty {op : IrOpView} : (op == .empty) = false ↔ op ≠ .empty :=
+  ⟨fun h e => by (rw [e] at h; cases h), fun h => Bool.eq_false_iff.mpr fun e => h (eq_empty e)⟩
 
-theorem matchRot32Imm_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchRot32Imm p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchRot32Imm at h
-  peel
-  all_goals rfl
+/-- A stage that keeps the header, the calls and the block starts, and whose operations start where operations started. -/
+theorem KeepsCalls.of_leaders {p' p : PackedIrProg} (hh : SameHeader p' p)
+    (calls : ∀ q, q < p.numSlots → (p'.getSlot q).isCall = true ∨ (p.getSlot q).isCall = true → p'.getSlot q = p.getSlot q)
+    (hl : HasCallx p → p'.leaders = p.leaders) (he : ∀ q, q < p.numSlots → (p'.getSlot q == .empty) = (p.getSlot q == .empty))
+    (down : ∀ q, q < p.numSlots → Backend.Reach.Strides p' 0 q → Backend.Reach.Strides p 0 q) : KeepsCalls p' p := by
+  obtain ⟨hv, -, hn, hr⟩ := hh
+  refine ⟨hn, calls, fun hc T => ?_⟩
+  have ha : ∀ q, afterB p' q = afterB p q := fun q => by unfold afterB PackedIrProg.isLeader; rw [hn, hl hc]
+  refine ⟨fun pc hpc hs => ?_, fun pc hpc hs => ?_, fun pc hpc hs i hi => ?_, fun pc hpc hs h hi => ?_⟩ <;> rw [hn] at hpc
+  · rw [← ne_empty, he pc hpc, ne_empty]; exact T.walk pc hpc (down pc hpc hs)
+  · rw [ha]; exact T.calls pc hpc (by rw [← calls pc hpc (.inl hs)]; exact hs)
+  · rw [hv, hr] at hi
+    have := T.words pc hpc (by rw [← he pc hpc]; exact hs) i hi
+    unfold flowB at this ⊢
+    simpa only [ha] using this
+  · rw [hv, hr] at hi
+    obtain ⟨q, hq, h', e⟩ := T.sys pc hpc (by rw [← he pc hpc]; exact hs) h hi
+    exact ⟨q, hn.symm ▸ hq, h', (calls q hq (.inr (by rw [e]; rfl))).trans e⟩
 
-theorem matchSatSub64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchSatSub64 p1 fl m live flow pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchSatSub64 at h
-  peel
-  all_goals rfl
+/-- A stage that rewrites slots one by one. -/
+theorem KeepsCalls.of_slots {p' p : PackedIrProg} (hh : ProgHeaderEq p' p) (hs : ∀ q, q < p.numSlots → FlowSub (p'.getSlot q) (p.getSlot q))
+    (calls : ∀ q, q < p.numSlots → (p'.getSlot q).isCall = true ∨ (p.getSlot q).isCall = true → p'.getSlot q = p.getSlot q) : KeepsCalls p' p :=
+  .of_leaders (.of_hdr hh) calls (fun _ => hh.leaders_eq) (fun q hq => (hs q hq).empty)
+    fun q hq h => h.congr fun j hj => (hs j (by omega)).stride.symm
 
-theorem matchUMin64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchUMin64 p1 fl m live flow pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchUMin64 at h
-  peel
-  all_goals rfl
+/-! ## 2. The stages -/
 
-theorem matchUMax64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchUMax64 p1 fl m live flow pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchUMax64 at h
-  peel
-  all_goals rfl
-
-theorem matchCsel64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchCsel64 p1 fl m live flow pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchCsel64 at h
-  peel
-  all_goals rfl
-
-theorem matchZextShift64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchZextShift64 p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchZextShift64 at h
-  peel
-  all_goals rfl
-
-theorem matchSextShift64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchSextShift64 p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchSextShift64 at h
-  peel
-  all_goals rfl
-
-theorem matchUbfx64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchUbfx64 p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchUbfx64 at h
-  peel
-  all_goals rfl
-
-theorem matchShiftAdd64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchShiftAdd64 p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchShiftAdd64 at h
-  peel
-  all_goals rfl
-
-theorem matchLeaImm64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchLeaImm64 p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchLeaImm64 at h
-  peel
-  all_goals rfl
-
-theorem matchBoolCset64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchBoolCset64 p1 fl m live flow pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchBoolCset64 at h
-  peel
-  all_goals rfl
-
-theorem matchU128Add_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchU128Add p1 fl m live flow pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchU128Add at h
-  peel
-  all_goals rfl
-
-theorem matchU128Sub_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchU128Sub p1 fl m live flow pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchU128Sub at h
-  peel
-  all_goals rfl
-
-theorem matchFusedCmpBranch_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchFusedCmpBranch p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchFusedCmpBranch at h
-  peel
-  all_goals rfl
-
-theorem matchConstUdiv64_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchConstUdiv64 p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchConstUdiv64 at h
-  peel
-  all_goals rfl
-
-theorem matchConstUdiv32_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : matchConstUdiv32 p1 fl m live pc = some r) :
-    r.op2.isCallReg = false := by
-  unfold matchConstUdiv32 at h
-  peel
-  all_goals rfl
-
-set_option hygiene false in
-/-- Send `h : dispatcher = some r` to the lemma of the rule that produced `r`. -/
-macro "dispatch_notCallReg" : tactic => `(tactic|
-  repeat' (first
-    | (injection h; done)
-    | (guard_lhs_head Trjitt.Ir.matchPubkeyEqBranch; exact matchPubkeyEqBranch_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchWinLoadPair64; exact matchWinLoadPair64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchWinStorePair64; exact matchWinStorePair64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchRot64Imm; exact matchRot64Imm_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchRot32Imm; exact matchRot32Imm_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchSatSub64; exact matchSatSub64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchUMin64; exact matchUMin64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchUMax64; exact matchUMax64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchCsel64; exact matchCsel64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchZextShift64; exact matchZextShift64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchSextShift64; exact matchSextShift64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchUbfx64; exact matchUbfx64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchShiftAdd64; exact matchShiftAdd64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchLeaImm64; exact matchLeaImm64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchBoolCset64; exact matchBoolCset64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchU128Add; exact matchU128Add_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchU128Sub; exact matchU128Sub_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchFusedCmpBranch; exact matchFusedCmpBranch_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchConstUdiv64; exact matchConstUdiv64_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.matchConstUdiv32; exact matchConstUdiv32_notCallReg h)
-    | (guard_lhs_head Trjitt.Ir.orElseCert
-       have h' := orElseCert_eq_some h; clear h; rcases h' with h | h)
-    | whnf_lhs))
-
-theorem scanCandidate_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16}
-    {live : ByteArray} {flow : ExactFlow} {pc : Nat} {win : WinExpect × WinExpect}
-    {hw : win = winSpecAt p1 pc} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : scanCandidate p1 fl m live flow pc win hw = some r) : r.op2.isCallReg = false := by
-  unfold scanCandidate at h
-  split at h
-  all_goals dispatch_notCallReg
-
-theorem scanMacroAt_notCallReg {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16}
-    {live : ByteArray} {flow : ExactFlow} {pc : Nat} {win : WinExpect × WinExpect}
-    {hw : win = winSpecAt p1 pc} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : scanMacroAt p1 fl m live flow pc win hw = some r) : r.op2.isCallReg = false := by
-  unfold scanMacroAt at h
-  have h' := Option.bind_eq_some_iff.mp h
-  clear h
-  obtain ⟨r0, hr0, h⟩ := h'
-  have hok := scanCandidate_notCallReg hr0
-  try whnf_lhs
-  repeat' (first
-    | (injection h; done)
-    | (injection h with h; subst h; exact hok)
-    | (split at h))
-
-/-! ## 2. No stage introduces a `callx` -/
-
-/-- Every `callx` of `p'` is one of `p`. -/
-def KeepsCallReg (p' p : PackedIrProg) : Prop :=
-  ∀ q, q < p.numSlots → (p'.getSlot q).isCallReg = true → (p.getSlot q).isCallReg = true
-
-theorem KeepsCallReg.trans {a b c : PackedIrProg} (h : KeepsCallReg a b) (h' : KeepsCallReg b c)
-    (hn : b.numSlots = c.numSlots) : KeepsCallReg a c :=
-  fun q hq ha => h' q hq (h q (hn ▸ hq) ha)
-
-theorem forwardSlotRel_callReg {op' op : IrOpView} (h : ForwardSlotRel op' op)
-    (hc : op'.isCallReg = true) : op.isCallReg = true := by
+theorem forwardSlotRel_calls {op' op : IrOpView} (h : ForwardSlotRel op' op) (hc : op'.isCall = true ∨ op.isCall = true) : op' = op := by
   obtain ⟨a, b, c, h1, h2, h3, h4⟩ := h
-  have h3' : c.isCallReg = true := by cases h4 <;> first | exact hc | cases hc
-  have h2' : b.isCallReg = true := by cases h3 <;> first | exact h3' | cases h3'
-  have h1' : a.isCallReg = true := by cases h2 <;> first | exact h2' | cases h2'
-  cases h1 <;> first | exact h1' | cases h1'
+  have k4 : op' = c ∨ (op'.isCall = false ∧ c.isCall = false) := by cases h4 <;> first | exact .inl rfl | exact .inr ⟨rfl, rfl⟩
+  have k3 : c = b ∨ (c.isCall = false ∧ b.isCall = false) := by cases h3 <;> first | exact .inl rfl | exact .inr ⟨rfl, rfl⟩
+  have k2 : b = a ∨ (b.isCall = false ∧ a.isCall = false) := by cases h2 <;> first | exact .inl rfl | exact .inr ⟨rfl, rfl⟩
+  have k1 : a = op ∨ (a.isCall = false ∧ op.isCall = false) := by cases h1 <;> first | exact .inl rfl | exact .inr ⟨rfl, rfl⟩
+  have tr : ∀ {x y z : IrOpView}, (x = y ∨ (x.isCall = false ∧ y.isCall = false)) → (y = z ∨ (y.isCall = false ∧ z.isCall = false)) →
+      (x = z ∨ (x.isCall = false ∧ z.isCall = false)) := by
+    rintro x y z (rfl | ⟨h1, h2⟩) (rfl | ⟨h3, h4⟩)
+    · exact .inl rfl
+    · exact .inr ⟨h3, h4⟩
+    · exact .inr ⟨h1, h2⟩
+    · exact .inr ⟨h1, h4⟩
+  refine (tr k4 (tr k3 (tr k2 k1))).resolve_right fun ⟨h1, h2⟩ => ?_
+  rcases hc with hc | hc
+  · rw [h1] at hc; cases hc
+  · rw [h2] at hc; cases hc
 
-theorem fusedFrameWinSlotRel_callReg {op' op : IrOpView} (h : FusedFrameWinSlotRel op' op)
-    (hc : op'.isCallReg = true) : op.isCallReg = true := by
-  rcases h with rfl | ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ | ⟨_, _, rfl⟩ |
-    ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, rfl⟩
-  · exact hc
-  all_goals cases hc
+theorem fusedFrameWinSlotRel_calls {op' op : IrOpView} (h : FusedFrameWinSlotRel op' op) (hc : op'.isCall = true ∨ op.isCall = true) : op' = op := by
+  rcases h with rfl | ⟨_, _, _, rfl, rfl⟩ | ⟨_, _, _, rfl, rfl⟩ | ⟨_, _, _, rfl, rfl⟩ | ⟨_, rfl, rfl⟩ |
+    ⟨_, _, _, _, _, _, _, rfl, rfl⟩ | ⟨_, _, _, _, _, _, _, rfl, rfl⟩ | ⟨_, _, _, _, _, _, _, rfl, rfl⟩
+  · rfl
+  all_goals rcases hc with hc | hc <;> cases hc
 
-theorem winReindexSlotRel_callReg {op' op : IrOpView} (h : WinReindexSlotRel op' op)
-    (hc : op'.isCallReg = true) : op.isCallReg = true := by
-  rcases h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ |
-    ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩
-  · exact hc
-  all_goals cases hc
+theorem winReindexSlotRel_calls {op' op : IrOpView} (h : WinReindexSlotRel op' op) (hc : op'.isCall = true ∨ op.isCall = true) : op' = op := by
+  rcases h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, rfl, rfl⟩ |
+    ⟨_, _, _, _, _, _, _, _, _, rfl, rfl⟩
+  · rfl
+  all_goals rcases hc with hc | hc <;> cases hc
 
-theorem optimizePackedQuick_keepsCallReg (p : PackedIrProg) :
-    KeepsCallReg (optimizePackedQuick.run p) p := fun q hq hc => by
-  obtain ⟨mid, hfwd, hlow⟩ := optimizePackedQuick_slotRel p q hq
-  exact forwardSlotRel_callReg hfwd (fusedFrameWinSlotRel_callReg hlow hc)
+theorem optimizePackedQuick_calls (p : PackedIrProg) : KeepsCalls (optimizePackedQuick.run p) p :=
+  .of_slots (optimizePackedQuick_hdr p) (optimizePackedQuick_flow p) fun q hq hc => by
+    obtain ⟨mid, h1, h2⟩ := optimizePackedQuick_slotRel p q hq
+    rcases hc with hc | hc
+    · have e := fusedFrameWinSlotRel_calls h2 (.inl hc)
+      exact e.trans (forwardSlotRel_calls h1 (.inl (e ▸ hc)))
+    · have e := forwardSlotRel_calls h1 (.inr hc)
+      exact (fusedFrameWinSlotRel_calls h2 (.inr (by rw [e]; exact hc))).trans e
 
-theorem directEntries_keepsCallReg (p : PackedIrProg) :
-    KeepsCallReg (DirectEntries.specialize.run p) p := fun _ _ hc => hc
+theorem chainWindowPass_calls (p : PackedIrProg) : KeepsCalls (chainWindowPass.run p) p :=
+  .of_slots (chainWindowPass_rel p).hdr (fun q _ => chainWindowPass_flow p q) fun q _ => winReindexSlotRel_calls ((chainWindowPass_rel p).slotRel q)
 
-theorem chainWindowPass_keepsCallReg (p : PackedIrProg) :
-    KeepsCallReg (chainWindowPass.run p) p := fun q _ hc =>
-  winReindexSlotRel_callReg ((chainWindowPass_rel p).slotRel q) hc
+theorem deadDefElimPass_calls (p : PackedIrProg) : KeepsCalls (deadDefElimPass.run p) p :=
+  .of_slots (deadDef_structure p).1 (fun q _ => deadDefElimPass_flow p q) fun q _ hc => by
+    change (((runDeadDefElim p).getSlot q).isCall = true ∨ _) at hc
+    change (runDeadDefElim p).getSlot q = p.getSlot q
+    rcases runDeadDefElim_pure p q with h | ⟨h, hd⟩
+    · exact h
+    · rw [h] at hc
+      rcases hc with hc | hc
+      · cases hc
+      · generalize p.getSlot q = op at hd hc
+        cases op <;> first | (cases hc; done) | exact absurd hd (show ¬ (0xFF : UInt8).toNat < 10 by decide)
 
-theorem deadDefElimPass_keepsCallReg (p : PackedIrProg) :
-    KeepsCallReg (deadDefElimPass.run p) p := fun q _ hc => by
-  change ((runDeadDefElim p).getSlot q).isCallReg = true at hc
-  rcases runDeadDefElim_slot p q with hq | hq
-  · rwa [hq] at hc
-  · rw [hq] at hc; cases hc
+/-- The scanner's flag says whether there is an indirect call. -/
+theorem scanProgFlags_callx {p : PackedIrProg} (h : HasCallx p) : (scanProgFlags p).hasCallReg = true := by
+  obtain ⟨pc, r, hpc, hs⟩ := h
+  cases hf : (scanProgFlags p).hasCallReg with
+  | true => rfl
+  | false => exact absurd hs (scanProgFlags_noCallReg hf hpc r)
 
-theorem macroAndBranchFusionPass_keepsCallReg (p : PackedIrProg) :
-    KeepsCallReg (macroAndBranchFusionPass.run p) p := fun q _ hc => by
-  change ((runMacroAndBranchFusion p).getSlot q).isCallReg = true at hc
-  rcases (runMacroAndBranchFusion_scanned p).2.2 q with h1 | ⟨_, _, _, _, _, _, r, hr, hg⟩
-  · rwa [h1] at hc
-  · rw [hg, scanMacroAt_notCallReg hr] at hc; cases hc
+theorem macroAndBranchFusionPass_calls (p : PackedIrProg) (hwf : PackedIrWf p) : KeepsCalls (macroAndBranchFusionPass.run p) p := by
+  change KeepsCalls (runMacroAndBranchFusion p) p
+  rcases runMacroAndBranchFusion_flow p hwf with h | ⟨flow, -, S⟩
+  · rw [h]; exact ⟨rfl, fun _ _ _ => rfl, fun _ T => T⟩
+  · refine .of_leaders (runMacroAndBranchFusion_header p) (fun q _ hc => ?_) (fun hc => S.keep (scanProgFlags_callx hc)) (fun q _ => S.empty q) fun q _ h => S.down h (.refl _)
+    refine (S.slots q).resolve_right fun ⟨n, G⟩ => ?_
+    obtain ⟨d, G, -⟩ := G.span
+    obtain ⟨h1, h2⟩ := G.noCall
+    rcases hc with hc | hc
+    · rw [h1] at hc; cases hc
+    · rw [h2] at hc; cases hc
 
-theorem directEntries_numSlots (p : PackedIrProg) :
-    (DirectEntries.specialize.run p).numSlots = p.numSlots := rfl
+/-! ### The choice of entries for indirect calls -/
 
-theorem deadDefElimPass_numSlots (p : PackedIrProg) :
-    (deadDefElimPass.run p).numSlots = p.numSlots := (deadDef_structure p).1.numSlots_eq
+/-- The scan keeps marks and marks the slot behind every call. -/
+theorem scan_marks (p : PackedIrProg) : ∀ (n pc : Nat) (bs : BitSet) {out : BitSet}, DirectEntries.scan p n pc bs = some out →
+    (∀ i, bs.test i = true → out.test i = true) ∧
+    ∀ q, pc ≤ q → q < pc + n → (p.getSlot q).isCall = true → (q + 1) / 8 < bs.bytes.size → out.test (q + 1) = true
+  | 0, _, _, _, h => by injection h with h; rw [h]; exact ⟨fun _ h => h, fun q h1 h2 => by omega⟩
+  | n + 1, pc, bs, out, h => by
+    have cand : ∀ (b : BitSet) (t : Nat) {i : Nat}, b.test i = true → (DirectEntries.markCandidate p b t).test i = true := fun b t i h => by
+      unfold DirectEntries.markCandidate; split
+      · exact BitSet.test_set_mono _ _ _ h
+      · exact h
+    have step : ∃ bs', DirectEntries.scan p n (pc + 1) bs' = some out ∧ bs'.bytes.size = bs.bytes.size ∧ (∀ i, bs.test i = true → bs'.test i = true) ∧
+        ((p.getSlot pc).isCall = true → (pc + 1) / 8 < bs.bytes.size → bs'.test (pc + 1) = true) := by
+      rw [DirectEntries.scan] at h
+      split at h
+      · refine ⟨_, h, ?_, fun i hi => ?_, fun hc hsz => ?_⟩
+        · dsimp only
+          split <;> (repeat' split) <;> simp only [BitSet.size_set, DirectEntries.markCandidate_size]
+        · dsimp only
+          split <;> (repeat' split) <;> first
+            | exact hi
+            | exact BitSet.test_set_mono _ _ _ hi
+            | exact cand _ _ hi
+            | exact BitSet.test_set_mono _ _ _ (BitSet.test_set_mono _ _ _ hi)
+            | exact BitSet.test_set_mono _ _ _ (cand _ _ (BitSet.test_set_mono _ _ _ hi))
+        · revert hc
+          generalize p.getSlot pc = op
+          intro hc
+          cases op <;> first
+            | (cases hc; done)
+            | (dsimp only; exact BitSet.test_set_self _ _ (by simp only [BitSet.size_set, DirectEntries.markCandidate_size]; exact hsz))
+      · cases h
+    obtain ⟨bs', s1, s2, s3, s4⟩ := step
+    obtain ⟨r1, r2⟩ := scan_marks p n (pc + 1) bs' s1
+    refine ⟨fun i hi => r1 i (s3 i hi), fun q h1 h2 h3 h4 => ?_⟩
+    by_cases e : q = pc
+    · subst e; exact r1 _ (s4 h3 h4)
+    · exact r2 q (by omega) (by omega) h3 (s2 ▸ h4)
+
+theorem directEntries_calls (p : PackedIrProg) : KeepsCalls (DirectEntries.specialize.run p) p := by
+  refine ⟨rfl, fun _ _ _ => rfl, fun _ T => ?_⟩
+  have key : DirectEntries.landingSet p = p.leaders ∨ ∃ bs, DirectEntries.scan p p.numSlots 0 (BitSet.empty p.numSlots) = some bs ∧
+      DirectEntries.landingSet p = (bs.set 0).set p.entryPc := by
+    unfold DirectEntries.landingSet
+    split
+    · split
+      · rename_i bs he
+        split
+        · exact .inr ⟨bs, he, rfl⟩
+        · exact .inl rfl
+      · exact .inl rfl
+    · exact .inl rfl
+  rcases key with h | ⟨bs, hs, h⟩
+  · have : DirectEntries.specialize.run p = p := by
+      show { p with leaders := DirectEntries.landingSet p } = p
+      rw [h]
+    rw [this]; exact T
+  have after : ∀ q, q < p.numSlots → (p.getSlot q).isCall = true → afterB (DirectEntries.specialize.run p) (q + 1) = true := fun q hq hc => by
+    unfold afterB
+    by_cases e : q + 1 = p.numSlots
+    · rw [show decide (q + 1 = (DirectEntries.specialize.run p).numSlots) = true from decide_eq_true e]; rfl
+    · have : (DirectEntries.specialize.run p).isLeader (q + 1) = true := by
+        show (DirectEntries.landingSet p).test (q + 1) = true
+        rw [h]
+        refine BitSet.test_set_mono _ _ _ (BitSet.test_set_mono _ _ _ ((scan_marks p _ _ _ hs).2 q (Nat.zero_le _) (by omega) hc ?_))
+        show _ < (zeroByteArray _).size
+        rw [zeroByteArray_size]; omega
+      rw [this, Bool.or_true]
+  refine ⟨fun pc hpc hs => T.walk pc hpc (hs.congr fun _ _ => rfl), after, fun pc hpc he i hi => ?_, T.sys⟩
+  have hw := T.words pc hpc he i hi
+  have ha := DirectEntries.scan_ok p bs _ _ _ hs pc (Nat.zero_le _) (by have : pc < p.numSlots := hpc; omega)
+  have hd : DirectEntries.decoded p pc = .ok i := hi
+  have he : (p.getSlot pc == .empty) = false := he
+  unfold DirectEntries.agrees at ha
+  rw [he, hd] at ha
+  have ha : p.getSlot pc = IrOpView.ofInsn i := by simpa using ha
+  cases i with
+  | callImm t =>
+    have hw : (decide (t < 2 ^ 32) && afterB p (pc + 1)) = true := hw
+    show (decide (t < 2 ^ 32) && afterB _ (pc + 1)) = true
+    rw [(Bool.and_eq_true_iff.mp hw).1, Bool.true_and]; exact after pc hpc (by rw [ha]; rfl)
+  | callReg | callSyscall => exact after pc hpc (by rw [ha]; rfl)
+  | _ => exact hw
+
+/-- **The full pipeline keeps the calls and `TextWf`.** -/
+theorem optimizePackedFusedFull_calls (p : PackedIrProg) (hwf : PackedIrWf p) : KeepsCalls (optimizePackedFusedFull.run p) p := by
+  rw [optimizePackedFusedFull_run_eq]
+  have w1 := DirectEntries.specialize.wf p hwf
+  have h1 := directEntries_calls p
+  generalize DirectEntries.specialize.run p = p1 at w1 h1 ⊢
+  have w2 := optimizePackedQuick.wf p1 w1
+  have h2 := (optimizePackedQuick_calls p1).trans h1
+  generalize optimizePackedQuick.run p1 = p2 at w2 h2 ⊢
+  have w3 := chainWindowPass.wf p2 w2
+  have h3 := (chainWindowPass_calls p2).trans h2
+  generalize chainWindowPass.run p2 = p3 at w3 h3 ⊢
+  have w4 := deadDefElimPass.wf p3 w3
+  have h4 := (deadDefElimPass_calls p3).trans h3
+  generalize deadDefElimPass.run p3 = p4 at w4 h4 ⊢
+  have w5 := deadDefElimPass.wf p4 w4
+  have h5 := (deadDefElimPass_calls p4).trans h4
+  generalize deadDefElimPass.run p4 = p5 at w5 h5 ⊢
+  exact (macroAndBranchFusionPass_calls p5 w5).trans h5
+
+/-! ## 3. Both pipelines -/
 
 -- The statements below compare programs the optimizer returns. Unfolding a stage would make Lean
 -- evaluate it.
 attribute [local irreducible] optimizePackedFusedFull macroAndBranchFusionPass deadDefElimPass
-  chainWindowPass optimizePackedQuick DirectEntries.specialize KeepsCallReg
-
-theorem optimizePackedFusedFull_keepsCallReg (p : PackedIrProg) :
-    KeepsCallReg (optimizePackedFusedFull.run p) p := by
-  have n1 := (optimizePackedQuick_numSlots_eq (DirectEntries.specialize.run p))
-  have n2 := (chainWindowPass_rel (optimizePackedQuick.run (DirectEntries.specialize.run p))).hdr.numSlots_eq
-  have h0 := directEntries_keepsCallReg p
-  have h1 := (optimizePackedQuick_keepsCallReg _).trans h0 (directEntries_numSlots p)
-  have h2 := (chainWindowPass_keepsCallReg _).trans h1 (n1.trans (directEntries_numSlots p))
-  have n3 := n2.trans (n1.trans (directEntries_numSlots p))
-  have h3 := (deadDefElimPass_keepsCallReg _).trans h2 n3
-  have n4 := (deadDefElimPass_numSlots _).trans n3
-  have h4 := (deadDefElimPass_keepsCallReg _).trans h3 n4
-  have n5 := (deadDefElimPass_numSlots _).trans n4
-  exact (optimizePackedFusedFull_run_eq p).symm ▸
-    (macroAndBranchFusionPass_keepsCallReg _).trans h4 n5
-
-/-! ## 3. Both pipelines -/
+  chainWindowPass optimizePackedQuick DirectEntries.specialize
 
 /-- A pass that keeps the header, the slot-wise contracts and every `callx` keeps `TargetIrWf`. -/
 theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHeader p' p)
     (hwf : PackedIrWf p') (hop : OperandWf p')
     (hfr : ∀ q, q < p.numSlots → FrameOpOk p.version p.cfg (p'.getSlot q))
-    (hcr : ∀ q, q < p.numSlots → (p'.getSlot q).isCallReg = true → (p.getSlot q).isCallReg = true)
+    (hcr : KeepsCalls p' p)
     (hent : (p'.getSlot p'.entryPc == .empty) = (p.getSlot p.entryPc == .empty))
     (hhd : Backend.Reach.HeadsWf p → Backend.Reach.HeadsWf p') : TargetIrWf p' := by
   obtain ⟨hv, hc, hn, hr⟩ := hh
@@ -336,16 +271,12 @@ theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHe
     toPackedIrWf := hwf
     operands := hop
     frames := fun q hq => by rw [hv, hc]; exact hfr q (hn ▸ hq)
-    rawOps := fun ⟨pc, r, hpc, hs⟩ => by
-      rw [hv, hn, hr]
-      refine h.rawOps ?_
-      have := hcr pc (hn ▸ hpc) (by rw [hs]; rfl)
-      cases ho : p.getSlot pc with
-      | callReg r' => exact ⟨pc, r', hn ▸ hpc, ho⟩
-      | _ => rw [ho] at this; cases this
+    rawOps := fun hx => by rw [hv, hn, hr]; exact h.rawOps (hcr.callx.mp hx)
+    text := fun hx => hcr.text (hcr.callx.mp hx) (h.text (hcr.callx.mp hx))
     heads := fun he => hhd (h.heads (hent ▸ he))
     slots_lt := hn ▸ h.slots_lt
     noGaps := by rw [hc]; exact h.noGaps
+    callDepth_pos := hc ▸ h.callDepth_pos
     callDepth_lt := hc ▸ h.callDepth_lt
     frameSize_lt := hc ▸ h.frameSize_lt }
 
@@ -355,7 +286,7 @@ theorem optimizePackedQuick_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) :
   h.of_pass (.of_hdr (optimizePackedQuick_hdr p)) (optimizePackedQuick.wf p h.toPackedIrWf)
     (optimizePackedQuick_operandWf p h.operands)
     (fun q hq => optimizePackedQuick_frameOps p q hq (h.frames q hq))
-    (by have := optimizePackedQuick_keepsCallReg p; unfold KeepsCallReg at this; exact this)
+    (optimizePackedQuick_calls p)
     (by rw [optimizePackedQuick.entryPc_eq]; exact (optimizePackedQuick_flow p _ h.entryLt).empty)
     (optimizePackedQuick_heads p h.toPackedIrWf)
 
@@ -365,7 +296,7 @@ theorem optimizePackedFusedFull_targetIrWf (p : PackedIrProg) (h : TargetIrWf p)
   h.of_pass (optimizePackedFusedFull_header p) (optimizePackedFusedFull.wf p h.toPackedIrWf)
     (optimizePackedFusedFull_operandWf p h.operands)
     (fun q hq => optimizePackedFusedFull_frameOps p q hq (h.frames q hq))
-    (by have := optimizePackedFusedFull_keepsCallReg p; unfold KeepsCallReg at this; exact this)
+    (optimizePackedFusedFull_calls p h.toPackedIrWf)
     (by rw [optimizePackedFusedFull.entryPc_eq]; exact optimizePackedFusedFull_empty p h.toPackedIrWf h.entryLt)
     (optimizePackedFusedFull_heads p h.toPackedIrWf h.numSlots_lt)
 
@@ -388,11 +319,13 @@ theorem verifyProgramWithConfig_targetIrWf (ver : Version) (text : ByteArray) (e
       rw [hv] at hd
       rw [hv, hn]
       exact hraw q insn (hn ▸ hq') hd
+    text := fun _ => verifyProgramWithConfig_textWf h hsz
     heads := fun he => verifyProgramWithConfig_heads ver text entryPc cfg prog h fun e => by
       have he : ((liftVerifiedProgramWithRaw prog text).getSlot prog.entryPc == .empty) = false := he
       rw [e] at he; cases he
     slots_lt := by show prog.numSlots < _; rw [hn]; exact hsz
     noGaps := by show prog.cfg.enableStackFrameGaps = _; rw [hc]; exact hcfg.noGaps
+    callDepth_pos := by show 0 < prog.cfg.maxCallDepth; rw [hc]; exact hcfg.callDepth_pos
     callDepth_lt := by show prog.cfg.maxCallDepth < _; rw [hc]; exact hcfg.callDepth_lt
     frameSize_lt := by show prog.cfg.stackFrameSize < _; rw [hc]; exact hcfg.frameSize_lt }
 
@@ -413,13 +346,16 @@ theorem verifyProgram_targetIrWf (ver : Version) (text : ByteArray) (entryPc : N
       rw [hv] at hd
       rw [hv, hn]
       exact hraw q insn (hn ▸ hq') hd
+    text := fun _ => verifyProgram_textWf h hsz
     heads := fun _ => verifyProgram_heads ver text entryPc prog h
     slots_lt := by show prog.numSlots < _; rw [hn]; exact hsz
     noGaps := by show prog.cfg.enableStackFrameGaps = _; rw [hc]; exact hcfg.noGaps
+    callDepth_pos := by show 0 < prog.cfg.maxCallDepth; rw [hc]; exact hcfg.callDepth_pos
     callDepth_lt := by show prog.cfg.maxCallDepth < _; rw [hc]; exact hcfg.callDepth_lt
     frameSize_lt := by show prog.cfg.stackFrameSize < _; rw [hc]; exact hcfg.frameSize_lt }
 
-#trjitt_verify_axioms scanMacroAt_notCallReg
+#trjitt_verify_axioms optimizePackedQuick_calls
+#trjitt_verify_axioms optimizePackedFusedFull_calls
 #trjitt_verify_axioms optimizePackedQuick_targetIrWf
 #trjitt_verify_axioms optimizePackedFusedFull_targetIrWf
 #trjitt_verify_axioms verifyProgramWithConfig_targetIrWf

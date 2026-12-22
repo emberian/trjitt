@@ -53,7 +53,7 @@ theorem shape : ir.numSlots = 7 ∧ plan.hasCallReg = true ∧ (drvInp plan).tar
 theorem checkedMid : midB ir plan (certTable ir plan) = true := by decide +kernel
 
 /-- **What indirect calls ask of a program** holds of a planned one. -/
-theorem midOk : MidOk ir plan := midB_sound checkedMid shape.2.1
+theorem midOk : MidOk ir plan := midB_sound checkedMid ⟨shape.2.1, by decide +kernel⟩
 
 /-- Every block, the `callx` included, and the text pass the check. -/
 theorem checked : coverB ir plan true = true := by decide +kernel

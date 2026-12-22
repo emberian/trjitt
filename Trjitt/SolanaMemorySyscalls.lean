@@ -559,6 +559,8 @@ theorem solanaBuiltin_keeps {c : SyscallCfg} {hash : UInt32} {vm vm' : VmState} 
 theorem solanaBuiltin_targetWf (c : SyscallCfg) : TargetSyscallWf (solanaBuiltinSyscallHandler c) where
   pcWf := solanaBuiltinSyscallHandler_pcWf c
   fp := fun h => solanaBuiltinSyscallHandler_fp c _ _ _ h
+  haltFp := fun hr h => (solanaBuiltin_keeps hr (.inr ⟨_, h⟩)).2.2.2.2
+  rodata := fun hr h => congrArg MemRegion.vaddr (solanaBuiltin_keeps hr (.inl h)).1.rodata
   stack := fun {hash st st'} h => by
     obtain ⟨⟨h1, h2, h3, -⟩, -⟩ := solanaBuiltin_invariants c hash st st' h
     exact ⟨h1.symm, h2.symm, h3.symm⟩

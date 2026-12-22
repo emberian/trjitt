@@ -1,16 +1,17 @@
-import Trjitt.Backend.MachPlanSliceProofs
-import Trjitt.Ir.TargetIrWfPasses
+import Trjitt.Ir.OpHeadsPasses
+import Trjitt.Ir.TargetIrWf
 
 /-!
 # What the verifier's two passes establish
 
 The decode pass leaves an instruction at every slot its walk meets (`decodeLoop_walk`). The leader pass marks the slot behind every call
 (`markLoop_calls`). Branches stay inside the program (`checked_jump`), and so do call targets, up to the first slot behind it (`decoded_call`).
+Together they give `TextWf` of the lifted program (`verifyProgramWithConfig_textWf`, `verifyProgram_textWf`).
 -/
 
-namespace Trjitt.Backend.X64PlannerCover
+namespace Trjitt.Ir
 
-open Trjitt.Sbpf Trjitt.Ir
+open Trjitt.Sbpf
 open Trjitt.Backend
 
 /-! ## 1. The decode pass -/
@@ -184,9 +185,127 @@ theorem decoded_call {ver : Version} {text : ByteArray} {pc t : Nat} {perm : Boo
                | exact Nat.le_refl _
                | (rename_i hc; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hc; omega))))
 
+/-! ## 4. The text and the block starts of the lifted program -/
+
+/-- The walk over a lifted program meets instructions only. -/
+theorem lift_walk {ver : Version} {prog : VerifiedProgram} {text : ByteArray} {perm : Bool} (hn : prog.numSlots = text.size / 8)
+    (hdec : verifyDecodeLoopWithMode ver text (text.size / 8) 0 (Array.replicate (text.size / 8) none) perm = .ok prog.insns) {pc : Nat}
+    (hpc : pc < prog.numSlots) (hs : Reach.Strides (liftVerifiedProgramWithRaw prog text) 0 pc) :
+    (liftVerifiedProgramWithRaw prog text).getSlot pc ≠ .empty := by
+  refine decodeLoop_walk (ver := ver) (text := text) (perm := perm) (b := prog.insns) (fun q hq => liftVerifiedProgramWithRaw_getSlot prog text q hq) hs
+    (Array.replicate (text.size / 8) none) ?_ ?_ hpc
+  · show _ = prog.numSlots; rw [hn]; simp
+  · show verifyDecodeLoopWithMode ver text prog.numSlots 0 _ _ = _; rw [hn]; exact hdec
+
+/-- **The text and the block starts of a lifted program fit its slots**, when the two passes accept it. -/
+theorem lift_textWf (prog : VerifiedProgram) (text : ByteArray) {perm : Bool} (hn : prog.numSlots = text.size / 8) (hsz : text.size / 8 < 2 ^ 23)
+    (hdec : verifyDecodeLoopWithMode prog.version text (text.size / 8) 0 (Array.replicate (text.size / 8) none) perm = .ok prog.insns)
+    (mono : ∀ q i, decodeAtWithMode prog.version text q perm = .ok i → decodeAtWithMode prog.version text q prog.version.staticSyscalls = .ok i)
+    {l0 : Array Bool} (hl0 : l0.size = text.size / 8)
+    (hmk : verifyMarkLeadersLoopWithMode (text.size / 8) prog.insns perm (text.size / 8) 0 l0 = .ok prog.isLeader) :
+    TextWf (liftVerifiedProgramWithRaw prog text) := by
+  have hslot := liftVerifiedProgramWithRaw_getSlot prog text
+  have checked := verifyDecodeLoopWithMode_all_checked prog.version text perm prog.insns hdec
+  have after : ∀ q x, q < prog.numSlots → prog.insns[q]! = some x → callLike x = true → afterB (liftVerifiedProgramWithRaw prog text) (q + 1) = true := by
+    intro q x hq hx hc
+    unfold afterB
+    by_cases e : q + 1 = prog.numSlots
+    · rw [show decide (q + 1 = (liftVerifiedProgramWithRaw prog text).numSlots) = true from decide_eq_true e]; rfl
+    · have hlt : q + 1 < prog.numSlots := by omega
+      have := (markLoop_calls _ _ _ _ hl0 hmk).2 q x (Nat.zero_le _) (by omega) hx hc (by omega)
+      have hL : (liftVerifiedProgramWithRaw prog text).isLeader (q + 1) = true :=
+        liftSlotsLoop_leader_set prog prog.numSlots 0 _ _ (q + 1) (Nat.zero_le _) (by omega)
+          (by show _ < (zeroByteArray _).size; rw [zeroByteArray_size]; omega) this
+      rw [hL, Bool.or_true]
+  -- what the text says at an occupied slot is what the slot holds
+  have word : ∀ pc, pc < prog.numSlots → ((liftVerifiedProgramWithRaw prog text).getSlot pc == .empty) = false → ∀ i,
+      decodeAtWithMode prog.version text pc prog.version.staticSyscalls = .ok i → prog.insns[pc]! = some i ∧
+        checkInsnStaticWithMode prog.version pc (text.size / 8) i perm = .ok () := by
+    intro pc hpc he i hi
+    rw [hslot pc hpc] at he
+    cases hx : prog.insns[pc]! with
+    | none => rw [hx] at he; cases he
+    | some x =>
+      obtain ⟨c1, c2⟩ := checked pc x (by omega) hx
+      have c1 := mono _ _ c1
+      rw [hi] at c1; injection c1 with c1; subst c1
+      exact ⟨rfl, c2⟩
+  refine ⟨fun pc hpc hs => lift_walk hn hdec hpc hs, fun pc hpc hc => ?_, fun pc hpc he i hi => ?_, fun pc hpc he x hi => ?_⟩
+  · rw [hslot pc hpc] at hc
+    cases hx : prog.insns[pc]! with
+    | none => rw [hx] at hc; cases hc
+    | some x =>
+      refine after pc x hpc hx ?_
+      rw [hx] at hc
+      cases x <;> first | rfl | cases hc
+  · obtain ⟨w1, w2⟩ := word pc hpc he i hi
+    have hj := checked_jump w2
+    cases i with
+    | ja d => exact decide_eq_true (hj d (.inl rfl))
+    | jcc64Imm c r d k => exact decide_eq_true (hj d (.inr (.inl ⟨_, _, _, rfl⟩)))
+    | jcc64Reg c r s d => exact decide_eq_true (hj d (.inr (.inr (.inl ⟨_, _, _, rfl⟩))))
+    | jcc32Imm c r d k => exact decide_eq_true (hj d (.inr (.inr (.inr (.inl ⟨_, _, _, rfl⟩)))))
+    | jcc32Reg c r s d => exact decide_eq_true (hj d (.inr (.inr (.inr (.inr ⟨_, _, _, rfl⟩)))))
+    | callImm t =>
+      have ht : t < 2 ^ 32 := by have : t ≤ text.size / 8 := decoded_call hi; omega
+      show (decide (t < 2 ^ 32) && afterB (liftVerifiedProgramWithRaw prog text) (pc + 1)) = true
+      rw [decide_eq_true ht, Bool.true_and]; exact after pc _ hpc w1 rfl
+    | callReg r => exact after pc _ hpc w1 rfl
+    | callSyscall r => exact after pc _ hpc w1 rfl
+    | _ => rfl
+  · obtain ⟨w1, -⟩ := word pc hpc he _ hi
+    exact ⟨pc, hpc, x, by rw [hslot pc hpc, w1]; rfl⟩
+
+/-- The two passes behind a program verified with a configuration. -/
+theorem verifyProgramWithConfig_passes {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}
+    (h : verifyProgramWithConfig ver text entry cfg = .ok prog) : prog.version = ver ∧ prog.numSlots = text.size / 8 ∧
+    verifyDecodeLoopWithMode ver text (text.size / 8) 0 (Array.replicate (text.size / 8) none) ver.staticSyscalls = .ok prog.insns ∧
+    ∃ l0 : Array Bool, l0.size = text.size / 8 ∧ verifyMarkLeadersLoopWithMode (text.size / 8) prog.insns ver.staticSyscalls (text.size / 8) 0 l0 = .ok prog.isLeader := by
+  dsimp only [verifyProgramWithConfig, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  cases hdec : verifyDecodeLoopWithMode ver text (text.size / 8) 0 (Array.replicate (text.size / 8) none) ver.staticSyscalls with
+  | error e => rw [hdec] at h; cases h
+  | ok insns =>
+    rw [hdec] at h; dsimp only at h
+    cases hmk : verifyMarkLeadersLoopWithMode (text.size / 8) insns ver.staticSyscalls (text.size / 8) 0
+        (((Array.replicate (text.size / 8) false).set! 0 true).set! entry true) with
+    | error e => rw [hmk] at h; cases h
+    | ok leaders =>
+      rw [hmk] at h; injection h with hp; subst hp
+      exact ⟨rfl, rfl, rfl, _, by simp, hmk⟩
+
+/-- **A verified program's text and block starts fit its slots (`verifyProgramWithConfig`).** -/
+theorem verifyProgramWithConfig_textWf {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}
+    (h : verifyProgramWithConfig ver text entry cfg = .ok prog) (hsz : text.size / 8 < 2 ^ 23) : TextWf (liftVerifiedProgramWithRaw prog text) := by
+  obtain ⟨rfl, hn, hdec, l0, hl0, hmk⟩ := verifyProgramWithConfig_passes h
+  exact lift_textWf prog text hn hsz hdec (fun _ _ h => h) hl0 hmk
+
+/-- **A strictly verified program's text and block starts fit its slots (`verifyProgram`).** -/
+theorem verifyProgram_textWf {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
+    (h : verifyProgram ver text entry = .ok prog) (hsz : text.size / 8 < 2 ^ 23) : TextWf (liftVerifiedProgramWithRaw prog text) := by
+  dsimp only [verifyProgram, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  cases hdec : verifyDecodeLoop ver text (text.size / 8) 0 (Array.replicate (text.size / 8) none) with
+  | error e => rw [hdec] at h; cases h
+  | ok insns =>
+    rw [hdec] at h; dsimp only at h
+    split at h; · cases h
+    cases hmk : verifyMarkLeadersLoop (text.size / 8) insns (text.size / 8) 0
+        (((Array.replicate (text.size / 8) false).set! 0 true).set! entry true) with
+    | error e => rw [hmk] at h; cases h
+    | ok leaders =>
+      rw [hmk] at h; injection h with hp; subst hp
+      exact lift_textWf _ text (perm := false) rfl hsz hdec (fun q i h => decodeAtWithMode_mono_permissive ver text q i h) (by simp) hmk
+
 #trjitt_verify_axioms decodeLoop_walk
 #trjitt_verify_axioms markLoop_calls
 #trjitt_verify_axioms checked_jump
 #trjitt_verify_axioms decoded_call
+#trjitt_verify_axioms verifyProgramWithConfig_textWf
+#trjitt_verify_axioms verifyProgram_textWf
 
-end Trjitt.Backend.X64PlannerCover
+end Trjitt.Ir

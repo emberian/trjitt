@@ -227,7 +227,7 @@ theorem ofInsn_meta (i : Insn) : (IrOpView.ofInsn i).slotStride = (IrOpView.ofIn
 /-- **Every unoptimized program is covered**, blocks the guest cannot pay for included. -/
 theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir (buildMachPlan ir cfg))
     (P : Plain ir) (entry : (ir.getSlot ir.entryPc == .empty) = false) (fits : DriverFits ir (buildMachPlan ir cfg)) (safe : Trjitt.Ir.FrameSafe ir)
-    (mid : (buildMachPlan ir cfg).hasCallReg = true → MidOk ir (buildMachPlan ir cfg)) (fast : Bool) :
+    (mid : CallxLive ir (buildMachPlan ir cfg) → MidOk ir (buildMachPlan ir cfg)) (fast : Bool) :
     X64ProgramSim.Covered ir (buildMachPlan ir cfg) fast ∧
       ∀ i, i < (buildMachPlan ir cfg).blocks.size → ColdOk ir (buildMachPlan ir cfg) i := by
   have F := wf.heads entry

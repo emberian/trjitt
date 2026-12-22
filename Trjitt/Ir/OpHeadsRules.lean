@@ -1,5 +1,6 @@
 import Trjitt.Ir.OperandWfPasses
 import Trjitt.Backend.OpHeads
+import Trjitt.Ir.TargetIrWf
 
 /-!
 # Control flow inside a fused span
@@ -25,6 +26,8 @@ def Clears (p : PackedIrProg) (fl : ProgFlags) (pc n : Nat) (clr : Bool) : Prop 
 /-- The span of a rewrite, `n` slots long, and the operation put in its place. Slot `d` is entered twice. -/
 structure SpanFlow (p : PackedIrProg) (pc : Nat) (op : IrOpView) (n d : Nat) : Prop where
   stride : op.slotStride = n
+  /-- The first slot hands on to the second, so it is neither a call nor a syscall. -/
+  head   : HasFlowEdge p pc (pc + 1)
   unit   : ∀ j, j < n → (p.getSlot (pc + j)).slotStride = 1
   into   : ∀ k, 1 ≤ k → k < n → Into p pc n d k
   branch : op.isBlockTerminator = true → d = 0 ∧ (∀ k, k + 1 < n → HasFlowEdge p (pc + k) (pc + k + 1)) ∧ 2 ≤ n ∧
@@ -47,10 +50,28 @@ def Falls1 (p : PackedIrProg) (q : Nat) : Prop := (p.getSlot q).slotStride = 1 �
 theorem falls1_of {p : PackedIrProg} {q : Nat} {op : IrOpView} (h : p.getSlot q = op) (hs : op.slotStride = 1)
     (hf : ∀ P : PackedIrProg, P.getSlot q = op → HasFlowEdge P q (q + 1)) : Falls1 p q := ⟨h ▸ hs, hf p h⟩
 
+/-- Neither the new operation nor the first slot it covers is a call. -/
+theorem SpanFlow.noCall {p : PackedIrProg} {pc n d : Nat} {op : IrOpView} (h : SpanFlow p pc op n d) :
+    op.isCall = false ∧ (p.getSlot pc).isCall = false := by
+  refine ⟨?_, ?_⟩
+  · have h1 := h.stride
+    have h2 := h.branch
+    cases op with
+    | callImm | callReg | callSyscall => have := (h2 rfl).2.2.1; have h1 : 1 = n := h1; omega
+    | _ => rfl
+  · have h := h.head
+    unfold HasFlowEdge at h
+    cases ho : p.getSlot pc with
+    | callImm | callReg | callSyscall => rw [ho] at h; exact h.elim
+    | _ => rfl
+
+theorem head_of {p : PackedIrProg} {pc n : Nat} (h0 : 0 < n) (hf : ∀ j, j < n → Falls1 p (pc + j)) : HasFlowEdge p pc (pc + 1) := (hf 0 h0).2
+
 /-- Straight-line spans. -/
 theorem spanFlow_line {p : PackedIrProg} {pc n : Nat} {op : IrOpView} (hs : op.slotStride = n)
     (hf : ∀ j, j < n → Falls1 p (pc + j)) (ht : op.isBlockTerminator = false) : SpanFlow p pc op n 0 where
   stride := hs
+  head := head_of (hs ▸ op.slotStride_pos) hf
   unit := fun j hj => (hf j hj).1
   into := fun k h1 h2 => ⟨⟨k - 1, by omega, by
     have := (hf (k - 1) (by omega)).2
@@ -62,6 +83,7 @@ theorem spanFlow_branch {p : PackedIrProg} {pc n : Nat} {op : IrOpView} (hs : op
     (hf : ∀ j, j < n → Falls1 p (pc + j))
     (hb : ∀ q i, i ∈ starts q pc op → i = pc + n ∨ HasFlowEdge p (pc + (n - 1)) i) : SpanFlow p pc op n 0 where
   stride := hs
+  head := head_of (hs ▸ op.slotStride_pos) hf
   unit := fun j hj => (hf j hj).1
   into := fun k h1 h2 => ⟨⟨k - 1, by omega, by
     have := (hf (k - 1) (by omega)).2
@@ -74,6 +96,7 @@ theorem spanFlow_ifElse {p : PackedIrProg} {pc : Nat} {op : IrOpView} (hs : op.s
     (h3 : (p.getSlot (pc + 3)).slotStride = 1) (hj : HasFlowEdge p pc (pc + 3)) (ht : op.isBlockTerminator = false) :
     SpanFlow p pc op 4 0 where
   stride := hs
+  head := h0.2
   unit := fun j hj => by
     rcases j with _ | _ | _ | _ | j
     · exact h0.1
@@ -96,6 +119,7 @@ theorem spanFlow_skip {p : PackedIrProg} {pc n : Nat} {op : IrOpView} (i : Nat) 
     (hf : ∀ j, j < n → Falls1 p (pc + j)) (hi : i + 2 < n) (hj : HasFlowEdge p (pc + i) (pc + i + 2))
     (ht : op.isBlockTerminator = false) : SpanFlow p pc op n (i + 2) where
   stride := hs
+  head := head_of (by omega) hf
   unit := fun j hj => (hf j hj).1
   into := fun k h1 h2 => by
     have e : HasFlowEdge p (pc + (k - 1)) (pc + k) := by

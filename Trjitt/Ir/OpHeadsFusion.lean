@@ -167,6 +167,8 @@ structure Scanned (p : PackedIrProg) (fl : ProgFlags) (flow : ExactFlow) (out : 
   entry   : out.entryPc = p.entryPc
   bits    : out.leaders.bytes.size = p.leaders.bytes.size
   leaders : ∀ i, out.isLeader i = true → p.isLeader i = true
+  /-- With a `callx` every block start stays one. -/
+  keep    : fl.hasCallReg = true → out.leaders = p.leaders
   empty   : ∀ i, (out.getSlot i == .empty) = (p.getSlot i == .empty)
   slots   : ∀ q, out.getSlot q = p.getSlot q ∨ ∃ n, Fired p fl flow out q n
 
@@ -222,7 +224,7 @@ theorem scannerLoop_scanned (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (li
           exact ⟨by unfold PackedIrProg.isLeader at h ⊢; rwa [hL] at h, fun h => absurd h hcl⟩
       refine scannerLoop_scanned p fl m live flow hsz fuel (pc + r.span) _ _ p'' ?_ ?_ fun q hq => ?_
       · rw [← hp'']; split <;> exact hS
-      · refine ⟨?_, ?_, ?_, fun i h => S.leaders i (gl i h).1, fun i => ?_, fun q => ?_⟩
+      · refine ⟨?_, ?_, ?_, fun i h => S.leaders i (gl i h).1, fun hc => ?_, fun i => ?_, fun q => ?_⟩
         · rw [← hp'']; split <;> exact hN
         · rw [← hp'']; split <;> exact hE
         · rw [← hp'']
@@ -230,6 +232,11 @@ theorem scannerLoop_scanned (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (li
           · show (clearLeadersSpan _ _ _ _).bytes.size = _
             rw [size_clearLeadersSpan, hL]; exact S.bits
           · rw [hL]; exact S.bits
+        · rw [← hp'']
+          split
+          · rename_i hcl
+            rw [r.clr_noCallReg hcl] at hc; cases hc
+          · rw [hL]; exact S.keep hc
         · rw [gs]
           by_cases e : i = pc
           · subst e; rw [hself, r.op2_nonEmpty, r.p1_nonEmpty]
@@ -314,21 +321,23 @@ theorem scanFlagsLoop_callReg (p : PackedIrProg) : ∀ (n i : Nat) (fl : ProgFla
       | _ => rw [ho] at h; exact .inl h
     · exact .inr ⟨q, r, by omega, by omega, h3⟩
 
+/-- An operation of the output is one of the input. -/
+theorem Scanned.down {p out : PackedIrProg} {fl : ProgFlags} {flow : ExactFlow} (S : Scanned p fl flow out) {a b : Nat}
+    (h : Strides out a b) : Strides p 0 a → Strides p 0 b := by
+  induction h with
+  | refl => exact id
+  | @step a b _ ih =>
+    refine fun h => ih ?_
+    rcases S.slots a with e | ⟨n, G⟩
+    · rw [e]; exact h.snoc
+    · obtain ⟨d, G, -⟩ := G.span
+      rw [G.stride]
+      exact h.trans (strides_unit G.unit)
+
 theorem Scanned.heads {p out : PackedIrProg} {fl : ProgFlags} {flow : ExactFlow} (S : Scanned p fl flow out)
     (hflow : (∀ q, flow.inDegOf q = 3) ∨ flow = buildExactFlow p (buildFlowBlocksOnlyCfg p)) (hfl : fl = scanProgFlags p)
     (hwf : PackedIrWf p) (hn : p.numSlots < 2 ^ 32) (F : HeadsWf p) : HeadsWf out := by
-  -- an operation of the output is one of the input
-  have down : ∀ {a b}, Strides out a b → Strides p 0 a → Strides p 0 b := by
-    intro a b h
-    induction h with
-    | refl => exact id
-    | @step a b _ ih =>
-      refine fun h => ih ?_
-      rcases S.slots a with e | ⟨n, G⟩
-      · rw [e]; exact h.snoc
-      · obtain ⟨d, G, -⟩ := G.span
-        rw [G.stride]
-        exact h.trans (strides_unit G.unit)
+  have down : ∀ {a b}, Strides out a b → Strides p 0 a → Strides p 0 b := S.down
   -- an operation of the input is one of the output, or covered by a fused one
   have cover : ∀ {i}, Strides p 0 i → ∀ m a, Strides out 0 a → a ≤ i → i - a ≤ m →
       Strides out 0 i ∨ ∃ a n, Strides out 0 a ∧ a < i ∧ i < a + n ∧ Fired p fl flow out a n := by
@@ -508,7 +517,7 @@ theorem runMacroAndBranchFusion_flow (p : PackedIrProg) (hwf : PackedIrWf p) : r
       · exact .inl ho
       · subst ho
         exact .inr ⟨flow, hf, scannerLoop_scanned p _ _ _ flow hwf.slotsSize _ _ _ _ p rfl
-          ⟨rfl, rfl, rfl, fun _ h => h, fun _ => rfl, fun _ => .inl rfl⟩ (fun _ _ => rfl)⟩
+          ⟨rfl, rfl, rfl, fun _ h => h, fun _ => rfl, fun _ => rfl, fun _ => .inl rfl⟩ (fun _ _ => rfl)⟩
     · exact .inl ho
   refine key _ ?_ _ rfl
   split

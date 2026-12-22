@@ -68,6 +68,24 @@ structure TaskIds (B : Nat) (t : EmitState) : Prop where
   fault  : ∀ f ∈ t.faultStubs, DynId B t f.targetId
   exit   : ∀ e ∈ t.exitStubs, DynId B t e.targetId
   shared : ∀ (k : SharedStub) (v : UInt32), t.sharedStubs[k]? = some v → DynId B t v
+  -- no two pending trap or exit stubs share an id, so each label is bound once
+  faultNe : t.faultStubs.toList.Pairwise fun f g => f.targetId ≠ g.targetId
+  exitNe  : t.exitStubs.toList.Pairwise fun e e' => e.targetId ≠ e'.targetId
+  crossNe : ∀ e ∈ t.exitStubs, ∀ f ∈ t.faultStubs, e.targetId ≠ f.targetId
+
+/-- Trap stubs, their descriptors and exit stubs are only ever appended. -/
+structure TasksLe (s t : EmitState) : Prop where
+  faults : s.faultStubs.toList <+: t.faultStubs.toList
+  descs  : s.faultDescs.toList <+: t.faultDescs.toList
+  exits  : s.exitStubs.toList <+: t.exitStubs.toList
+
+theorem TasksLe.of_eq {s t : EmitState} (h1 : t.faultStubs = s.faultStubs)
+    (h2 : t.faultDescs = s.faultDescs) (h3 : t.exitStubs = s.exitStubs) : TasksLe s t :=
+  ⟨by rw [h1]; exact List.prefix_refl _, by rw [h2]; exact List.prefix_refl _,
+    by rw [h3]; exact List.prefix_refl _⟩
+
+theorem TasksLe.trans {s t u : EmitState} (h₁ : TasksLe s t) (h₂ : TasksLe t u) : TasksLe s u :=
+  ⟨h₁.faults.trans h₂.faults, h₁.descs.trans h₂.descs, h₁.exits.trans h₂.exits⟩
 
 /-- The table indexes ids directly, holds the `B` fixed ids, and every entry is an instruction
     boundary of the well-formed cursor (an unbound entry holds offset 0). -/
@@ -85,12 +103,13 @@ class Walk (B : Nat) (s t : EmitState) : Prop where
   targets : t.targets = s.targets
   good    : Small t → Good B s → Good B t
   keep    : Small t → Good B s → ∀ i, i < B → t.targetOffs[i]! = s.targetOffs[i]!
+  tasks   : TasksLe s t
 
 theorem Walk.small {B : Nat} {s t : EmitState} (h : Walk B s t) (ht : Small t) : Small s :=
   ⟨Nat.lt_of_le_of_lt h.size ht.1, Nat.lt_of_le_of_lt h.cb.le ht.2⟩
 
 instance Walk.refl (B : Nat) (s : EmitState) : Walk B s s :=
-  ⟨inferInstance, Nat.le_refl _, rfl, fun _ h => h, fun _ _ _ _ => rfl⟩
+  ⟨inferInstance, Nat.le_refl _, rfl, fun _ h => h, fun _ _ _ _ => rfl, .of_eq rfl rfl rfl⟩
 
 theorem Walk.trans {B : Nat} {s t u : EmitState} (h₁ : Walk B s t) (h₂ : Walk B t u) :
     Walk B s u where
@@ -100,6 +119,7 @@ theorem Walk.trans {B : Nat} {s t u : EmitState} (h₁ : Walk B s t) (h₂ : Wal
   good := fun hu hs => h₂.good hu (h₁.good (h₂.small hu) hs)
   keep := fun hu hs i hi =>
     (h₂.keep hu (h₁.good (h₂.small hu) hs) i hi).trans (h₁.keep (h₂.small hu) hs i hi)
+  tasks := h₁.tasks.trans h₂.tasks
 
 /-- `t` is no smaller than `s`, in target ids and in bytes. Unlike `Walk` this holds from a
     state in the middle of an emitter, so it carries an id from its allocation to its use. -/
@@ -136,6 +156,9 @@ theorem TaskIds.mono {B : Nat} {s t : EmitState} (hs : s.targetOffs.size ≤ t.t
   fault := fun f hf => by rw [h2] at hf; exact (h.fault f hf).mono hs
   exit := fun e he => by rw [h3] at he; exact (h.exit e he).mono hs
   shared := fun k v hv => by rw [h4] at hv; exact (h.shared k v hv).mono hs
+  faultNe := by rw [h2]; exact h.faultNe
+  exitNe := by rw [h3]; exact h.exitNe
+  crossNe := by rw [h2, h3]; exact h.crossNe
 
 /-! ## Single state operations -/
 
@@ -152,6 +175,7 @@ theorem Walk.of_cb {B : Nat} {s t : EmitState} (hg : Grew s.cb t.cb)
       hs.ids.mono (by rw [ht]; exact Nat.le_refl _) (by rw [ht]) (by rw [ht]) (by rw [ht])
         (by rw [ht])⟩
   keep := fun _ _ i _ => by rw [ht]
+  tasks := .of_eq (by rw [ht]) (by rw [ht]) (by rw [ht])
 
 instance walk_withCb {B : Nat} {s : EmitState} (st : EmitState) (f : CodeBuf → CodeBuf)
     [h : Walk B s st] [hf : ∀ b, Grew b (f b)] : Walk B s (st.withCb f) :=
@@ -256,6 +280,9 @@ instance walk_mark {B : Nat} {s : EmitState} (st : EmitState) (tid : UInt32) [h 
     have hd := (d.dyn hS' hs).1
     rw [mark_offs _ _ (h.good hS' hs).skip, set!_get!_ne _ (by omega)]
     exact h.keep hS' hs i hi
+  tasks := by
+    obtain ⟨_, t2, t3, _, t5, _⟩ := mark_tasks st tid
+    exact h.tasks.trans (.of_eq t2 t5 t3)
 
 /-! ## Allocation -/
 
@@ -268,7 +295,7 @@ theorem push_get!_of_lt {xs : Array UInt32} {v : UInt32} {i : Nat} (h : i < xs.s
 /-- One fresh, unbound id, and possibly one more task that names it. -/
 theorem walk_alloc {st t : EmitState} {B : Nat} (hcb : t.cb = st.cb)
     (hoffs : t.targetOffs = st.targetOffs.push 0) (htg : t.targets = st.targets)
-    (hids : t.targetOffs.size < 2 ^ 32 → Good B st → TaskIds B t) : Walk B st t where
+    (hids : t.targetOffs.size < 2 ^ 32 → Good B st → TaskIds B t) (htk : TasksLe st t) : Walk B st t where
   cb := by rw [hcb]; infer_instance
   size := by rw [hoffs, Array.size_push]; omega
   targets := htg
@@ -285,6 +312,16 @@ theorem walk_alloc {st t : EmitState} {B : Nat} (hcb : t.cb = st.cb)
       exact valid_zero _
   keep := fun _ hs i hi => by
     rw [hoffs, push_get!_of_lt (by have := hs.base; omega)]
+  tasks := htk
+
+/-- An id already in the table is not the one an allocation returns. -/
+theorem dynId_ne_new {B : Nat} {st : EmitState} {id : UInt32} (hs : Good B st)
+    (hS : st.targetOffs.size + 1 < 2 ^ 32) (h : DynId B st id) :
+    id ≠ (st.targetOffs.size + st.targets.skip).toUInt32 := by
+  intro e
+  have h2 := h.2
+  rw [e, hs.skip, alloc_id hS] at h2
+  omega
 
 /-- The id returned by an allocation in `st`. -/
 theorem dynId_new {B : Nat} {st t : EmitState} (hs : Good B st)
@@ -302,14 +339,14 @@ theorem allocTarget_facts (st : EmitState) :
     st.allocTarget.2 = (st.targetOffs.size + st.targets.skip).toUInt32 ∧
     st.allocTarget.1.coldDeopts = st.coldDeopts ∧ st.allocTarget.1.faultStubs = st.faultStubs ∧
     st.allocTarget.1.exitStubs = st.exitStubs ∧
-    st.allocTarget.1.sharedStubs = st.sharedStubs := by
+    st.allocTarget.1.sharedStubs = st.sharedStubs ∧ st.allocTarget.1.faultDescs = st.faultDescs := by
   rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem walk_allocTarget_self (B : Nat) (st : EmitState) : Walk B st st.allocTarget.1 := by
-  obtain ⟨h1, h2, _, h4, h5, h6, h7⟩ := allocTarget_facts st
-  exact walk_alloc (allocTarget_cb st) h1 h2 fun _ hs =>
-    hs.ids.mono (by rw [h1, Array.size_push]; omega) h4 h5 h6 h7
+  obtain ⟨h1, h2, _, h4, h5, h6, h7, h8⟩ := allocTarget_facts st
+  exact walk_alloc (allocTarget_cb st) h1 h2 (fun _ hs =>
+    hs.ids.mono (by rw [h1, Array.size_push]; omega) h4 h5 h6 h7) (.of_eq h5 h8 h6)
 
 instance walk_allocTarget {B : Nat} {s : EmitState} (st : EmitState) [h : Walk B s st] :
     Walk B s st.allocTarget.1 := h.trans (walk_allocTarget_self B st)
@@ -328,7 +365,7 @@ instance dyn_allocTarget {B : Nat} {s t : EmitState} (st : EmitState) [h : Walk 
 
 theorem walk_allocFaultStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Nat)
     (e : ExitCode) (l k : UInt8) : Walk B st (st.allocFaultStub pc r e l k).1 := by
-  refine walk_alloc (allocFaultStub_cb st pc r e l k) ?_ ?_ fun hS hs => ?_
+  refine walk_alloc (allocFaultStub_cb st pc r e l k) ?_ ?_ (fun hS hs => ?_) ?_
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
   · have hoffs : (st.allocFaultStub pc r e l k).1.targetOffs = st.targetOffs.push 0 := by
@@ -337,14 +374,25 @@ theorem walk_allocFaultStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : N
     have hle : st.targetOffs.size ≤ (st.allocFaultStub pc r e l k).1.targetOffs.size := by
       rw [hoffs, Array.size_push]; omega
     have hi := hs.ids
+    have hfresh := fun id h => dynId_ne_new (id := id) hs (by rwa [hoffs, Array.size_push] at hS) h
     rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     refine ⟨fun d hd => ?_, fun f hf => ?_, fun x hx => (hi.exit x hx).mono hle,
-      fun key v hv => (hi.shared key v hv).mono hle⟩
+      fun key v hv => (hi.shared key v hv).mono hle, ?_, hi.exitNe, fun x hx f hf => ?_⟩
     · obtain ⟨a, b, c⟩ := hi.deopt d hd
       exact ⟨a.mono hle, b.mono hle, fun x hx => (c x hx).mono hle⟩
     · rcases Array.mem_push.mp hf with hf | hf
       · exact (hi.fault f hf).mono hle
       · subst hf; exact hnew
+    · refine (Array.toList_push ▸ List.pairwise_append.mpr ⟨hi.faultNe, List.pairwise_singleton _ _, ?_⟩)
+      intro f hf g hg
+      rw [List.mem_singleton.mp hg]
+      exact hfresh _ (hi.fault f (Array.mem_toList_iff.mp hf))
+    · rcases Array.mem_push.mp hf with hf | hf
+      · exact hi.crossNe x hx f hf
+      · subst hf; exact hfresh _ (hi.exit x hx)
+  · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+    exact ⟨Array.toList_push ▸ List.prefix_append _ _, Array.toList_push ▸ List.prefix_append _ _,
+      List.prefix_refl _⟩
 
 instance walk_allocFaultStub {B : Nat} {s : EmitState} (st : EmitState) (pc : UInt32) (r : Nat)
     (e : ExitCode) (l k : UInt8) [h : Walk B s st] : Walk B s (st.allocFaultStub pc r e l k).1 :=
@@ -356,7 +404,7 @@ instance len_allocFaultStub {s : EmitState} (st : EmitState) (pc : UInt32) (r : 
 
 theorem walk_allocExitStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Nat) :
     Walk B st (st.allocExitStub pc r).1 := by
-  refine walk_alloc (allocExitStub_cb st pc r) ?_ ?_ fun hS hs => ?_
+  refine walk_alloc (allocExitStub_cb st pc r) ?_ ?_ (fun hS hs => ?_) ?_
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
   · have hoffs : (st.allocExitStub pc r).1.targetOffs = st.targetOffs.push 0 := by
@@ -365,14 +413,24 @@ theorem walk_allocExitStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Na
     have hle : st.targetOffs.size ≤ (st.allocExitStub pc r).1.targetOffs.size := by
       rw [hoffs, Array.size_push]; omega
     have hi := hs.ids
+    have hfresh := fun id h => dynId_ne_new (id := id) hs (by rwa [hoffs, Array.size_push] at hS) h
     rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     refine ⟨fun d hd => ?_, fun f hf => (hi.fault f hf).mono hle, fun x hx => ?_,
-      fun key v hv => (hi.shared key v hv).mono hle⟩
+      fun key v hv => (hi.shared key v hv).mono hle, hi.faultNe, ?_, fun x hx f hf => ?_⟩
     · obtain ⟨a, b, c⟩ := hi.deopt d hd
       exact ⟨a.mono hle, b.mono hle, fun x hx => (c x hx).mono hle⟩
     · rcases Array.mem_push.mp hx with hx | hx
       · exact (hi.exit x hx).mono hle
       · subst hx; exact hnew
+    · refine (Array.toList_push ▸ List.pairwise_append.mpr ⟨hi.exitNe, List.pairwise_singleton _ _, ?_⟩)
+      intro f hf g hg
+      rw [List.mem_singleton.mp hg]
+      exact hfresh _ (hi.exit f (Array.mem_toList_iff.mp hf))
+    · rcases Array.mem_push.mp hx with hx | hx
+      · exact hi.crossNe x hx f hf
+      · subst hx; exact (hfresh _ (hi.fault f hf)).symm
+  · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+    exact ⟨List.prefix_refl _, List.prefix_refl _, Array.toList_push ▸ List.prefix_append _ _⟩
 
 instance walk_allocExitStub {B : Nat} {s : EmitState} (st : EmitState) (pc : UInt32) (r : Nat)
     [h : Walk B s st] : Walk B s (st.allocExitStub pc r).1 :=
@@ -388,7 +446,7 @@ theorem walk_stubFor_self (B : Nat) (st : EmitState) (key : SharedStub) :
   unfold EmitState.stubFor
   split
   · infer_instance
-  · refine walk_alloc ?_ ?_ ?_ fun hS hs => ?_
+  · refine walk_alloc ?_ ?_ ?_ (fun hS hs => ?_) ?_
     · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
     · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
     · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
@@ -398,7 +456,7 @@ theorem walk_stubFor_self (B : Nat) (st : EmitState) (key : SharedStub) :
       have hnew := fun t h1 h2 => dynId_new (t := t) hs h1 h2
       rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
       refine ⟨fun d hd => ?_, fun f hf => (hi.fault f hf).mono hle,
-        fun x hx => (hi.exit x hx).mono hle, fun k v hv => ?_⟩
+        fun x hx => (hi.exit x hx).mono hle, fun k v hv => ?_, hi.faultNe, hi.exitNe, hi.crossNe⟩
       · obtain ⟨a, b, c⟩ := hi.deopt d hd
         exact ⟨a.mono hle, b.mono hle, fun x hx => (c x hx).mono hle⟩
       · rw [show ∀ (m : Std.HashMap SharedStub UInt32) (x : UInt32),
@@ -407,6 +465,7 @@ theorem walk_stubFor_self (B : Nat) (st : EmitState) (key : SharedStub) :
         split at hv
         · cases hv; exact hnew _ rfl hS
         · exact (hi.shared k v hv).mono hle
+    · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact .of_eq rfl rfl rfl
 
 instance walk_stubFor {B : Nat} {s : EmitState} (st : EmitState) (key : SharedStub)
     [h : Walk B s st] : Walk B s (st.stubFor key).1 := h.trans (walk_stubFor_self B st key)
@@ -421,8 +480,10 @@ theorem walk_appendColdRun_self (B : Nat) (st : EmitState) (ir : PackedIrProg)
   targets := by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
   good := fun _ hs => by
     rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
-    exact ⟨hs.skip, hs.base, hs.wf, hs.valid, ⟨hs.ids.1, hs.ids.2, hs.ids.3, hs.ids.4⟩⟩
+    exact ⟨hs.skip, hs.base, hs.wf, hs.valid,
+      ⟨hs.ids.1, hs.ids.2, hs.ids.3, hs.ids.4, hs.ids.5, hs.ids.6, hs.ids.7⟩⟩
   keep := fun _ _ _ _ => by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
+  tasks := by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact .of_eq rfl rfl rfl
 
 instance walk_appendColdRun {B : Nat} {s : EmitState} (st : EmitState) (ir : PackedIrProg)
     (sp ep cost : Nat) [h : Walk B s st] : Walk B s (st.appendColdRun ir sp ep cost).1 :=
@@ -451,7 +512,8 @@ instance walk_pushColdDeopt {B : Nat} {s : EmitState} (st : EmitState) (t : Cold
     have a2 := d2.dyn hS' hs
     have a3 := d3.dyn hS' hs
     rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
-    refine ⟨g.skip, g.base, g.wf, g.valid, ⟨fun d hd => ?_, g.ids.2, g.ids.3, g.ids.4⟩⟩
+    refine ⟨g.skip, g.base, g.wf, g.valid, ⟨fun d hd => ?_, g.ids.2, g.ids.3, g.ids.4,
+      g.ids.5, g.ids.6, g.ids.7⟩⟩
     rcases Array.mem_push.mp hd with hd | hd
     · exact g.ids.1 d hd
     · subst hd; exact ⟨a1, a2, a3⟩
@@ -459,6 +521,8 @@ instance walk_pushColdDeopt {B : Nat} {s : EmitState} (st : EmitState) (t : Cold
     have hS' : Small st := by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact hS
     have := h.keep hS' hs
     rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact this
+  tasks := h.tasks.trans (by
+    rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact .of_eq rfl rfl rfl)
 
 instance walk_ite {B : Nat} {s : EmitState} {c : Prop} [Decidable c] {x y : EmitState}
     [h1 : Walk B s x] [h2 : Walk B s y] : Walk B s (if c then x else y) := by

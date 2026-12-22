@@ -43,9 +43,10 @@ structure WalkM (B : Nat) (M : Nat → Prop) (s t : EmitState) : Prop where
   targets : t.targets = s.targets
   good    : Small t → Good B s → Good B t
   keep    : Small t → Good B s → ∀ i, i < B → ¬ M i → t.targetOffs[i]! = s.targetOffs[i]!
+  tasks   : TasksLe s t
 
 theorem Walk.toM {B : Nat} {M : Nat → Prop} {s t : EmitState} (h : Walk B s t) : WalkM B M s t :=
-  ⟨h.cb, h.size, h.targets, h.good, fun hS hs i hi _ => h.keep hS hs i hi⟩
+  ⟨h.cb, h.size, h.targets, h.good, fun hS hs i hi _ => h.keep hS hs i hi, h.tasks⟩
 
 theorem WalkM.small {B : Nat} {M : Nat → Prop} {s t : EmitState} (h : WalkM B M s t)
     (ht : Small t) : Small s :=
@@ -59,10 +60,12 @@ theorem WalkM.trans {B : Nat} {M : Nat → Prop} {s t u : EmitState} (h₁ : Wal
   good := fun hu hs => h₂.good hu (h₁.good (h₂.small hu) hs)
   keep := fun hu hs i hi hm =>
     (h₂.keep hu (h₁.good (h₂.small hu) hs) i hi hm).trans (h₁.keep (h₂.small hu) hs i hi hm)
+  tasks := h₁.tasks.trans h₂.tasks
 
 theorem WalkM.mono {B : Nat} {M N : Nat → Prop} {s t : EmitState} (h : WalkM B M s t)
     (hmn : ∀ i, M i → N i) : WalkM B N s t :=
-  ⟨h.cb, h.size, h.targets, h.good, fun hS hs i hi hn => h.keep hS hs i hi fun hm => hn (hmn i hm)⟩
+  ⟨h.cb, h.size, h.targets, h.good, fun hS hs i hi hn => h.keep hS hs i hi fun hm => hn (hmn i hm),
+    h.tasks⟩
 
 theorem small_mark {st : EmitState} {tid : UInt32} (h : Small (st.markTargetHere tid)) :
     Small st := by
@@ -76,6 +79,9 @@ theorem walkM_mark {B : Nat} {M : Nat → Prop} (st : EmitState) (tid : UInt32)
   good := fun hS hs => hs.mark (small_mark hS).2 tid
   keep := fun _ hs i _ hn => by
     rw [mark_offs _ _ hs.skip, set!_get!_ne _ (fun h => hn (by rw [← h]; exact hm))]
+  tasks := by
+    obtain ⟨_, t2, t3, _, t5, _⟩ := mark_tasks st tid
+    exact .of_eq t2 t5 t3
 
 theorem walkM_label (B : Nat) (st : EmitState) (tid : UInt32) :
     WalkM B (· = tid.toNat) st (st.markTargetHere tid) := walkM_mark st tid rfl
@@ -215,7 +221,8 @@ theorem hotStart_good (hS : Small (hotStart ir inp)) :
     unfold hotStart; dsimp only; infer_instance
   have ho : (hotStart ir inp).targetOffs = Array.replicate (fixedIds ir inp) 0 := rfl
   refine ⟨rfl, (hotStart_ok ir inp).base, (hg.ext hS.2 (CodeBufFixupsWf.emptyWithCapacity 0 0 0)).2,
-    fun i hi => ?_, ⟨fun d hd => ?_, fun d hd => ?_, fun d hd => ?_, fun k v hv => ?_⟩⟩
+    fun i hi => ?_, ⟨fun d hd => ?_, fun d hd => ?_, fun d hd => ?_, fun k v hv => ?_, List.Pairwise.nil,
+      List.Pairwise.nil, fun e he => absurd he (Array.not_mem_empty e)⟩⟩
   · rw [ho, Array.size_replicate] at hi
     rw [ho, getElem!_pos _ i (by rw [Array.size_replicate]; exact hi), Array.getElem_replicate]
     exact valid_zero _
@@ -242,17 +249,21 @@ theorem oocW (i : Nat) : ∀ d, WalkM (fixedIds ir inp)
   | d + 1 => ((oocW i d).mono fun t ⟨k, h1, h2, h3⟩ => ⟨k, h1, by omega, h3⟩).trans
       ((walkM_ooc ir inp (i + d)).mono fun t ht => ⟨i + d, by omega, by omega, ht⟩)
 
-/-- Behind the descriptors, up to the shared code, only the depth-fault label is bound. -/
-theorem restW : WalkM (fixedIds ir inp) (· = (drvTargets ir inp).directDepthFault.toNat)
-    (sOoc ir inp inp.info.coldOocDescs.size) (sFault ir inp) := by
+/-- Behind the descriptors, up to the trap stubs, only the depth-fault label is bound. -/
+theorem exitW : WalkM (fixedIds ir inp) (· = (drvTargets ir inp).directDepthFault.toNat)
+    (sOoc ir inp inp.info.coldOocDescs.size) (sExit ir inp) := by
   have h1 := (walk_midPhase (fixedIds ir inp) ir inp (sOoc ir inp inp.info.coldOocDescs.size)).trans
     (walk_sharedStubs _ ir inp (sMid ir inp).1)
   have h2 : Walk (fixedIds ir inp)
       (((sMid ir inp).1.sharedStubs.toList.foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s)
         (sMid ir inp).1).markTargetHere (drvTargets ir inp).directDepthFault) (sShared ir inp) := by
     unfold sShared sharedPhase; dsimp only; infer_instance
-  exact ((h1.toM.trans (walkM_label _ _ _)).trans h2.toM).trans
-    ((walk_exitPhase _ ir inp _).trans (walk_faultPhase _ ir inp _)).toM
+  exact ((h1.toM.trans (walkM_label _ _ _)).trans h2.toM).trans (walk_exitPhase _ ir inp _).toM
+
+/-- The same, up to the shared code. -/
+theorem restW : WalkM (fixedIds ir inp) (· = (drvTargets ir inp).directDepthFault.toNat)
+    (sOoc ir inp inp.info.coldOocDescs.size) (sFault ir inp) :=
+  (exitW ir inp).trans (walk_faultPhase _ ir inp _).toM
 
 /-- Every phase in front of the shared code. -/
 theorem frontW : WalkM (fixedIds ir inp) (fun _ => True) (hotStart ir inp) (sFault ir inp) := by
@@ -269,6 +280,7 @@ end Chain
 #trjitt_verify_axioms hotW
 #trjitt_verify_axioms hotStart_good
 #trjitt_verify_axioms oocW
+#trjitt_verify_axioms exitW
 #trjitt_verify_axioms restW
 #trjitt_verify_axioms frontW
 

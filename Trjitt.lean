@@ -273,6 +273,8 @@ import Trjitt.Backend.X64SysEmit
 import Trjitt.Backend.X64OpEmit
 import Trjitt.Backend.X64OpEmitArms
 import Trjitt.Backend.X64CallImage
+import Trjitt.Backend.X64DriverStubs
+import Trjitt.Backend.X64RunSlots
 import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd

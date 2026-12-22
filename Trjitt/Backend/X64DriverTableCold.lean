@@ -144,8 +144,9 @@ theorem walk_midPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st 
   split
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     exact ⟨inferInstanceAs (Grew _ _), Nat.le_refl _, rfl,
-      fun _ hs => ⟨hs.skip, hs.base, hs.wf, hs.valid, ⟨hs.ids.1, hs.ids.2, hs.ids.3, hs.ids.4⟩⟩,
-      fun _ _ _ _ => rfl⟩
+      fun _ hs => ⟨hs.skip, hs.base, hs.wf, hs.valid,
+        ⟨hs.ids.1, hs.ids.2, hs.ids.3, hs.ids.4, hs.ids.5, hs.ids.6, hs.ids.7⟩⟩,
+      fun _ _ _ _ => rfl, .of_eq rfl rfl rfl⟩
   · exact Walk.refl B st
 
 theorem walk_sharedNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64Stream.Input)

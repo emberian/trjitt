@@ -155,6 +155,78 @@ theorem abiEntry_regs (a : Arm64Arch) (code : ByteArray) (vm : VmState) :
       r_of_w_different (by decide)]
     with_unfolding_all rfl
 
+/-! ## Region metadata and guest memory at entry
+
+`TargetAdequacyBundle.abi_entry_nonvacuous` asks for an entry state for the canonical empty
+guest memory. The four regions then have length zero, and `abiEntry` already describes them:
+the context words past the meter are zero, which is the metadata of four empty regions. -/
+
+/-- A 64-bit load reads zero from a memory that is zero everywhere. -/
+theorem read8_zero (a : BitVec 64) (s : ArmState) (hz : ∀ x, s.mem x = 0#8) :
+    read_mem_bytes 8 a s = 0#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro j hj
+  rw [Memory.State.read_mem_bytes_eq_mem_read_bytes, Memory.getLsbD_read_bytes (by omega), hz]
+  simp
+
+/-- A word array does not change a 64-bit load above it. -/
+theorem read_above_writeWords (base : BitVec 64) (f : Nat → BitVec 64) (k : Nat) (s : ArmState)
+    (x : BitVec 64) (hfit : base.toNat + 8 * k ≤ 2 ^ 64) (hx : base.toNat + 8 * k ≤ x.toNat)
+    (hx8 : x.toNat + 8 ≤ 2 ^ 64) :
+    read_mem_bytes 8 x (writeWords base f k s) = read_mem_bytes 8 x s := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    have haddr : (base + BitVec.ofNat 64 (8 * k)).toNat = base.toNat + 8 * k := by
+      rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega),
+        Nat.mod_eq_of_lt (by omega)]
+    rw [writeWords, read8_write8_disjoint _ _ _ _ hx8 (by rw [haddr]; omega)
+      (Or.inr (by rw [haddr]; omega))]
+    exact ih (by omega) (by omega)
+
+/-- The context words from offset 96 up to the end of the context are zero at entry. -/
+theorem abiEntry_read_above (a : Arm64Arch) (code : ByteArray) (vm : VmState) (d : Nat)
+    (hd : 96 ≤ d) (hd8 : d + 8 ≤ 200) (hwf : ArchWf a) :
+    read_mem_bytes 8 (a.ctx + BitVec.ofNat 64 d) (abiEntry a code vm) = 0#64 := by
+  unfold ArchWf at hwf
+  have haddr : (a.ctx + BitVec.ofNat 64 d).toNat = a.ctx.toNat + d := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega),
+      Nat.mod_eq_of_lt (by omega)]
+  unfold abiEntry
+  rw [read_above_writeWords _ _ _ _ _ (by omega) (by rw [haddr]; omega) (by rw [haddr]; omega)]
+  refine read8_zero _ _ (fun x => ?_)
+  simp only [ArmState.mem_w_eq_mem, set_program]
+  rfl
+
+/-- The arena of an entry with four empty guest regions: only the context address matters. -/
+def entryArena (a : Arm64Arch) : Trjitt.Emit.MemAndCallSim.NativeArena :=
+  { codeBase := a.base, codeBytes := 0, ctxBase := a.ctx, spBase := 0, spSize := 0,
+    rodataPtr := 0, rodataLen := 0, stackPtr := 0, stackLen := 0, heapPtr := 0, heapLen := 0,
+    inputPtr := 0, inputLen := 0 }
+
+/-- **Region metadata at entry**, for every architecture record, image and guest state: the
+    context pointer is in x0 and the eight metadata words the prologue reads describe four
+    empty regions. -/
+theorem abiEntry_ctxMetadata (a : Arm64Arch) (code : ByteArray) (vm : VmState) (hwf : ArchWf a) :
+    Trjitt.Emit.MemAndCallSim.CtxMetadataLoaded (entryArena a) (abiEntry a code vm) :=
+  ⟨(abiEntry_regs a code vm).2.1,
+   abiEntry_read_above a code vm 104 (by omega) (by omega) hwf,
+   abiEntry_read_above a code vm 112 (by omega) (by omega) hwf,
+   abiEntry_read_above a code vm 120 (by omega) (by omega) hwf,
+   abiEntry_read_above a code vm 128 (by omega) (by omega) hwf,
+   abiEntry_read_above a code vm 136 (by omega) (by omega) hwf,
+   abiEntry_read_above a code vm 144 (by omega) (by omega) hwf,
+   abiEntry_read_above a code vm 152 (by omega) (by omega) hwf,
+   abiEntry_read_above a code vm 160 (by omega) (by omega) hwf⟩
+
+/-- **Guest memory at entry** for the canonical empty guest memory of any version. -/
+theorem abiEntry_guestMem (a : Arm64Arch) (code : ByteArray) (vm : VmState) (ver : Version)
+    (hmem : vm.mem = canonicalEmptyGuestMem ver) :
+    Trjitt.Emit.MemAndCallSim.GuestMemMapped (entryArena a) vm.mem (abiEntry a code vm) := by
+  rw [hmem]
+  refine ⟨rfl, rfl, ?_, rfl, rfl, ?_, rfl, rfl, ?_, rfl, rfl, ?_⟩ <;>
+    exact fun i hi => absurd hi (Nat.not_lt_zero i)
+
 /-! ## Return -/
 
 /-- The caller is resumed at its return address with its stack pointer and no model error. -/
@@ -208,6 +280,11 @@ theorem haltRel_observes (a : Arm64Arch) (code : ExitCode) (vm : VmState) (s : A
 #trjitt_verify_axioms abiEntry_loaded
 #trjitt_verify_axioms abiEntry_context
 #trjitt_verify_axioms abiEntry_regs
+#trjitt_verify_axioms read8_zero
+#trjitt_verify_axioms read_above_writeWords
+#trjitt_verify_axioms abiEntry_read_above
+#trjitt_verify_axioms abiEntry_ctxMetadata
+#trjitt_verify_axioms abiEntry_guestMem
 #trjitt_verify_axioms haltRel_observes
 
 end Trjitt.Backend.Arm64Adequacy

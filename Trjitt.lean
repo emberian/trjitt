@@ -110,6 +110,7 @@ import Trjitt.Backend.Arm64OpSim
 import Trjitt.Backend.Arm64SliceSim
 import Trjitt.Backend.Arm64WholeSim
 import Trjitt.Backend.Arm64Rel
+import Trjitt.Backend.Arm64RelWitness
 import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault

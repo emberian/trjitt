@@ -11,6 +11,7 @@ import Trjitt.ElfRelocSbpfProofs
 import Trjitt.ElfWrite
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
+import Trjitt.SbpfLeaders
 import Trjitt.SvmSyscalls
 import Trjitt.SimdBatch
 import Trjitt.SimdContracts

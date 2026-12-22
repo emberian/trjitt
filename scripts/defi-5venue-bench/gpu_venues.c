@@ -8,9 +8,11 @@
  * down in equal steps. Where a System transfer (a tip) follows, "payer" repeats the sweep, 64
  * quotes at a time, on snapshots whose payer holds less and less, so that the transfer comes to
  * fail; its row counts the quotes that failed there in place of the mean units. Each quote's whole result is compared with Gear 2's. With COMPILE = 1 the
- * GPU pipelines for the fixture are built first. TRJITT_GPU_QUOTE_LIB and the GPU_SHADERS and
+ * GPU pipelines for the fixture are built first, from the captured instruction and 31 quotes spread
+ * over the sweep. TRJITT_GPU_QUOTE_LIB and the GPU_SHADERS and
  * GPU_CACHE environment variables locate the library, its shaders and the pipeline cache;
- * GPU_LEVELS sets the call levels. CPU_ONLY=1 times Gear 2 alone, and its GPU columns repeat it.
+ * GPU_LEVELS sets the call levels (1 + the deepest CPI, at least 2 when instructions follow) and
+ * GPU_LANE_GIB the memory for running quotes. CPU_ONLY=1 times Gear 2 alone, and its GPU columns repeat it.
  *
  *     gear3,<fixture>,<batch>,<quotes>,<answered on the GPU>,<succeeded>,<mismatches>,<mean units>,<cpu ms>,<gpu ms>,<cpu k/s>,<gpu k/s>
  */
@@ -138,7 +140,8 @@ int main(int argc, char **argv) {
         if (!eng) {
             const TrjittSimGpuOptions o = {
                 .shader_dir = getenv("GPU_SHADERS"), .pipeline_cache = getenv("GPU_CACHE"), .max_lanes = n,
-                .call_levels = getenv("GPU_LEVELS") ? (uint32_t)atoi(getenv("GPU_LEVELS")) : 0U
+                .call_levels = getenv("GPU_LEVELS") ? (uint32_t)atoi(getenv("GPU_LEVELS")) : 0U,
+                .lane_bytes = getenv("GPU_LANE_GIB") ? (uint64_t)atoi(getenv("GPU_LANE_GIB")) << 30 : 0ULL
             };
             eng = trjitt_sim_engine_new(fix.snapshot, threads);
             int rc = getenv("CPU_ONLY") ? -1 : trjitt_sim_engine_enable_gpu(eng, &o);
@@ -181,8 +184,21 @@ int main(int argc, char **argv) {
                 memcpy(p[i].bytes, &v, 8U);
             }
             const TrjittSimTx *tx = &fix.tx;
-            if (compile && !sweep && !getenv("CPU_ONLY") && trjitt_sim_engine_compile_gpu(eng, &tx, p, 1U) != 0) {
-                fprintf(stderr, "%s: not compiled\n", base);
+            if (compile && !sweep && !getenv("CPU_ONLY")) {
+                const TrjittSimTx  *txs[32];
+                TrjittSimQuotePatch samples[32];
+                for (uint32_t i = 0U; i < 32U; i++) {
+                    txs[i]     = tx;
+                    samples[i] = p[0];
+                    if (i == 0U || ci->data_len < 16U) continue;
+                    uint64_t v = 0ULL;
+                    memcpy(&v, ci->data + 8, 8U);
+                    v -= v / 64ULL * i;
+                    samples[i].data_offset = 8U;
+                    samples[i].data_len    = 8U;
+                    memcpy(samples[i].bytes, &v, 8U);
+                }
+                if (trjitt_sim_engine_compile_gpu(eng, txs, samples, 32U) != 0) fprintf(stderr, "%s: not compiled\n", base);
             }
             double tc[32], tg[32];
             TrjittSimBatchStats sc, sg;

@@ -55,7 +55,32 @@ measures on one machine next to stock LiteSVM, and where it falls short.
     when the program has one (compiled on first use), otherwise on an 8-lane/4-lane interpreter
     (`TRJITT_SIM_GEAR_1_LOCKSTEP` asks for the interpreter). `TRJITT_SIM_GEAR_AUTO` picks Gear 1
     only after it has measured cheaper than Gear 2 on that engine, which does not happen today.
-  - *Gear 3*: a hook for a GPU quote engine.
+  - *Gear 3*: a Vulkan GPU, through [libtrjitt_gpu_quote](gpu-quote-library.md). See
+    [below](#gear-3-the-gpu).
+
+### Gear 3: the GPU
+
+`trjitt_sim_engine_enable_gpu` opens the quote library at run time. Nothing links Vulkan: on a
+machine without the library, a Vulkan loader or a usable device it returns -1,
+`trjitt_sim_engine_gpu_info` says what is missing, and the engine works as before.
+
+A batch varies one instruction of one transaction:
+
+1. The instructions before it are the same in every quote. A CPU worker runs them once, and the
+   accounts they leave become a GPU template. Templates are kept until the snapshot changes.
+2. The varied instruction runs on the GPU for every quote, with its CPIs, and so do the program
+   instructions after it. Closing a wrapped-SOL account after a swap is the usual one.
+3. ComputeBudget instructions cost 150 units each. System transfers at the end, such as tips, out
+   of one account succeed exactly when that account's final balance covers them.
+
+**Every quote gets the answer Gear 2 would give.** A receipt counts only when it proves the
+outcome: the call returned 0, or its own error code. Faults, callee errors, account rules, limits
+and unknown syscalls send that quote to the worker pool, as does any transaction of another shape.
+`TrjittSimBatchStats.gpu_quotes` says how many the GPU answered. `TRJITT_SIM_GEAR_AUTO` uses the
+GPU from 2,048 quotes, and stops for a call when more than a quarter of its quotes come back.
+
+`trjitt_sim_engine_compile_gpu` builds pipelines for what sample quotes execute. It blocks for as
+long as the driver compiles; until it is called the GPU interprets, with the same results.
 
 ## What was checked
 
@@ -70,8 +95,10 @@ builds):
 | 5-transaction bundle in which each transfer spends what the previous one delivered; same bundle with transaction 4 overdrawn | bundle state not chained, or a failed transaction not undone |
 | 8 captured mainnet transactions (slot 482,653,434: Whirlpool, Whirlpool with Token-2022 fee, Jupiter routes, Raydium CLMM, others with up to 11 CPIs): compute units against the capture, and every account's owner, lamports, length and bytes against the captured post-state | any execution difference from mainnet |
 | Gear 1 on the native 8-lane image and on the interpreter against Gear 2, 16 quotes each on two Whirlpool fixtures | the 8-lane backends disagreeing with the JIT |
-| `tests/sim_account_rules.c`: 21 scenarios of ownership, lamports, account creation and growth across instructions and CPIs, each against its stated outcome and against stock LiteSVM (`err`, units, owner, lamports, length, data hash) | any difference. The engine before these rules were fixed fails 15 of the 21 |
+| `tests/sim_account_rules.c`: 48 scenarios of ownership, lamports, account creation and growth across instructions and CPIs, the System program's `WithSeed` and nonce instructions, and what a program's return value is called, each against its stated outcome and against stock LiteSVM (`err`, units, owner, lamports, length, data hash) | any difference. The engine before these rules were fixed fails 15 of the first 21, and called every `ProgramError` a custom error 0 |
 | `tests/sim_engine_limits.c`: heap requests, lengths, indices and patches that do not fit, on all three CPU gears; a bundle past the overlay's capacity; 4,000 batches whose thread count changes each time; scans of every growth window after stores of six kinds, in four account layouts; large staged accounts across illegal stores, faults and new slots | a gear believing a field, a quote computed twice or late, a byte surviving a run |
+| `scripts/defi-5venue-bench/sim_venues.c`: all 262 venue fixtures of slot 482,653,434, against the units and every account the chain left ([mainnet-defi-5venue.md](mainnet-defi-5venue.md)) | any difference. Seven of them failed until the engine had the syscalls they use |
+| `scripts/defi-5venue-bench/gpu_venues.c`: Gear 3 against Gear 2 on the same fixtures, whole result per quote: 115,456 quotes with repeated, varied and failing inputs, and payers too poor for the tip that follows | a receipt taken for proof when it is not. Six planted defects (in the prefix, the units and balance rules, and the shaders' handling of later calls) each produce mismatches here or in the library's limit suite |
 | `tests/sim_program_store.c`: 400 derivations over chains and forks against a model; tips derived while four threads simulate | a derived snapshot that differs from a rebuild, a use after free |
 | **RPC observables against stock LiteSVM** (below) | any difference in `err`, `unitsConsumed`, a log line, `returnData`, or an inner instruction |
 
@@ -240,43 +267,22 @@ is why Gear 1 is no longer selected by batch size. The native 8-lane image is wi
 JIT on the straight-line Token-2022 transfer and no faster than the interpreter on the
 CPI-heavy swaps; all three produce identical quotes.
 
-### Bulk quotes on a GPU (not wired into the engine)
+### Bulk quotes on a GPU
 
-Gear 3 is still a hook: nothing in `trjitt_sim_engine.c` calls a GPU. The quote path it would
-call exists and is measured on its own in [`gpu/aco_jit/`](../gpu/aco_jit/) (see
-[rdna2-aco-jit.md](rdna2-aco-jit.md)): the host uploads one 32-byte record per quote (template,
-up to two patched 64-bit inputs, budget), the device builds each call's input from a template in
-its shared arena and runs it, and the host reads back one 32-byte receipt per quote (status,
-remaining CU, `r0`, return-data length, 8 output bytes). Times below are from the caller's
-records to its checked receipts, on a Radeon RX 6750 XT under Mesa RADV, on a different and
-busier machine than the CPU numbers above, with every receipt of every batch checked against a
-host reference VM:
+Rates of Gear 3 on mainnet transactions of five DeFi venues, on an AMD Radeon RX 6750 XT and an
+NVIDIA GeForce RTX 3080, are in [mainnet-defi-5venue.md](mainnet-defi-5venue.md#quotes-on-a-gpu);
+those of the library by itself in [gpu-quote-library.md](gpu-quote-library.md). What to expect next
+to the CPU gears:
 
-| Workload | Quotes per batch | Batch, host to host | Quotes /s | Of which device zero-fill and lane build |
-|---|---:|---:|---:|---:|
-| SPL Token `TransferChecked`, amount patched | 4,096 | 0.19 to 0.48 ms | 8.5 to 21.8 M | 0.09 to 0.10 ms |
-| SPL Token `TransferChecked`, amount patched | 16,384 | 1.09 to 1.37 ms | 12.0 to 15.1 M | 0.73 to 0.78 ms |
-| Token-2022 fee `TransferChecked`, amount patched | 4,096 | 1.47 to 1.57 ms | 2.6 to 2.8 M | 0.86 ms |
-| Token-2022 fee `TransferChecked`, amount patched | 16,384 | 4.66 to 4.88 ms | 3.4 to 3.5 M | 3.65 ms |
-| Captured `raydium_cpmm` `swap_base_input` calls | 16,384 | 31.4 ms | 522 k | 7.5 ms |
-| Captured `dammHkt7jm` calls (about 12,250 CU each) | 16,384 | 31.7 to 32.0 ms | 511 to 517 k | 8.4 ms |
-
-How that sits next to the CPU gears:
-
-- The Token-2022 fee quote is the one workload measured on both sides, with different inputs
-  (synthetic 182-byte fee accounts there, the fixture's accounts here). One isolated core does
-  about 0.5 M of them per second (2.01 us each), three cores 1.37 M; a 16,384-quote GPU batch
-  does 3.4 to 3.5 M per second, and three quarters of its 4.7 ms is the device zeroing each
-  call's 64 KiB of stack and heap, which a reset of only the touched words would remove.
-- A GPU batch is one submission: the smallest one measured, 4,096 SPL Token quotes, took
-  0.19 ms at best, and no batch below 4,096 was measured. A caller with a handful of quotes and
-  a latency bound is served by Gear 2.
-- The GPU templates are whole inputs uploaded once and the per-quote patch is two 64-bit
-  values, so this fits "many amounts against the same pool state", not arbitrary transactions.
-  The captured DeFi rows run recorded calls as templates with no patch, and the calls a GPU
-  tier cannot compile fall back to its interpreter (`dammHkt7jm` runs mostly there).
-- CPIs are not general on the GPU path, so a quote whose program invokes another program is a
-  CPU quote today.
+- **Batches decide.** One batch is one submission of some milliseconds whatever its size, so a
+  handful of quotes under a latency bound belongs on Gear 2.
+- **The constant prefix is free.** A transaction whose first instructions derive addresses, create
+  accounts or make other swaps runs them once per batch on the GPU gear and once per quote on the
+  CPU gears.
+- **Paths that differ cost time.** 32 quotes share every instruction fetch, so a batch whose quotes
+  take different branches runs slower than one whose quotes agree.
+- **A snapshot change costs a template per transaction**, not a compile: programs and pipelines
+  stay.
 
 ## What changed in the engine, and what each change bought
 
@@ -331,7 +337,7 @@ Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
   search. 33 scattered updates cost 4 us for 682 compute units.
 - **An account over 128 KiB rules out inline memory calls** for the whole frame, since native
   code serves them only when there is no region table.
-- **Bounds.** 64 accounts per transaction, 48 per instruction, instruction data up to 1,536
+- **Bounds.** 128 accounts per transaction, 255 per instruction, instruction data up to 1,536
   bytes (1,024 for a CPI), `sol_memcpy`-family lengths up to 256 KiB, 4,096 dirty lines (256 KiB of distinct
   writes) and 768 touched accounts per epoch, 512 mapped regions per call frame. An overlay bound
   yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY` (the simulation is rolled back; route it elsewhere);
@@ -347,7 +353,16 @@ Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
   closing one larger than 256 KiB exceeds the overlay.
 - **`trjitt_sim_snapshot_add_program` hashes the ELF** even when the store has the program. Hold
   the program (`trjitt_sim_program_store_get`) and add it by reference to avoid that.
-- **The GPU gear is a hook.** The engine does not call the GPU quote path; the numbers under "Bulk quotes on a GPU" are that path measured by its own harness.
+- **Ristretto curve syscalls are not implemented.** A program that uses one ends the simulation with
+  `TRJITT_SIM_ERR_ENGINE`, which is not a transaction outcome. The Edwards forms of
+  `sol_curve_validate_point` and `sol_curve_multiscalar_mul` are there. Any other syscall the engine
+  lacks still fails the program, as an unknown syscall would.
+- **`sol_get_last_restart_slot` reads the sysvar's account** and returns 0 when the snapshot does
+  not hold it.
+- **System instructions 5, 6, 7 and 12** (withdraw from, initialize, authorize and upgrade a nonce
+  account) are rejected.
+- **A GPU batch is one transaction.** Different transactions in one batch are not mixed on the GPU,
+  and the CPU pool waits while the GPU runs.
 - `lean_svm_jit_run_elf` (the drop-in entry point of `include/lean_svm_jit.h`, not used by this
   engine) hashes the whole ELF, compares it with the cached program's and takes a process-wide
   read lock on every call, by contract.

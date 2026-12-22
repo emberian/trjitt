@@ -145,17 +145,12 @@ int aco_jit_predecode_slots(const aco_sbpf_slot_t *text,
   if (!text || !out_decoded || slot_count == 0 || entry_pc >= slot_count) {
     return ACO_JIT_ERR_ARGS;
   }
-  uint8_t *leader = (uint8_t *)calloc(slot_count + 1, 1);
-  if (!leader) return ACO_JIT_ERR_NOMEM;
-  leader[0] = 1;
-  leader[entry_pc] = 1;
-
   for (uint32_t i = 0; i < slot_count; i++) {
     aco_sbpf_slot_t s = text[i];
     uint32_t op = s.op, cls = op & 7u;
     aco_gpu_insn_t x = {op | ((uint32_t)s.regs << 8), (uint16_t)s.off, (uint32_t)s.imm, 0};
     if (op == 0x18u) {
-      if (i + 1 >= slot_count) { free(leader); return ACO_JIT_ERR_ELF; }
+      if (i + 1 >= slot_count) return ACO_JIT_ERR_ELF;
       x.target = (uint32_t)text[i + 1].imm;
       out_decoded[i] = x;
       out_decoded[i + 1] = (aco_gpu_insn_t){0, 0, 0, 0};
@@ -163,33 +158,20 @@ int aco_jit_predecode_slots(const aco_sbpf_slot_t *text,
       continue;
     }
     if (cls == 5u || (cls == 6u && sbpf_version != 2u)) {
-      if (i + 1 <= slot_count) leader[i + 1] = 1;
       int is_sys = (op == 0x85u) && (sbpf_version == 3u ? s.regs < 16 : s.regs == 0xf0);
       if (is_sys) {
         x.tag = 0x185u; /* bit 8 marks external syscall unambiguously */
         x.target = aco_jit_syscall_id((uint32_t)s.imm);
       } else if (op != 0x95u && op != 0x8du) {
         int64_t tgt = (int64_t)i + 1 + (op == 0x85u ? (int64_t)s.imm : (int64_t)s.off);
-        if (tgt < 0 || tgt >= (int64_t)slot_count) { free(leader); return ACO_JIT_ERR_ELF; }
+        if (tgt < 0 || tgt >= (int64_t)slot_count) return ACO_JIT_ERR_ELF;
         x.target = (uint32_t)tgt;
-        leader[tgt] = 1;
         if (op == 0x85u) x.tag = 0x085u;
       }
     }
     out_decoded[i] = x;
   }
 
-  uint32_t cost = 0;
-  for (uint32_t i = slot_count; i-- > 0;) {
-    aco_gpu_insn_t *x = &out_decoded[i];
-    if ((x->tag & 255u) == 0u) continue;
-    x->displacement |= (cost << 16);
-    if (++cost == 65535u || leader[i]) {
-      x->tag |= (cost << 16);
-      cost = 0;
-    }
-  }
-  free(leader);
   return ACO_JIT_SUCCESS;
 }
 
@@ -526,6 +508,13 @@ typedef struct {
   aco_scc_span_t *sccs;
   uint32_t        n_sccs;
 } aco_fn_t;
+
+/* What a call record says about its return point: stage << 24 | function << 13 | block. Only the
+   shader that pushed the record can use the last two, so a return checks the stage first. */
+static uint32_t return_hint(uint32_t stage, uint32_t fn, uint32_t lb) {
+  if (fn >= 2048u || lb >= 8192u) return 0xffffffffu;
+  return (stage << 24) | (fn << 13) | lb;
+}
 
 static int is_ext_syscall(aco_sbpf_slot_t s, uint32_t ver) {
   return s.op == 0x85u && (ver == 3u ? s.regs < 16 : s.regs == 0xf0);
@@ -865,6 +854,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   if (!opts) opts = &default_opts;
   uint32_t max_static = opts->max_static_insns ? opts->max_static_insns : 16384u;
   uint32_t max_sb     = opts->max_sb_insns ? opts->max_sb_insns : 64u;
+  int slim_hot = !opts->inline_cold_interp;
   if (max_sb > 64u) max_sb = 64u;
 
   aco_emit_stats_t st;
@@ -913,12 +903,13 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
     sb_printf(&sb, "#define ACO_TIER0_ONLY 1\n");
     if (opts->force_pda_support) sb_printf(&sb, "#define ACO_HAS_PDA 1\n");
     if (opts->enable_cow_slabs) sb_printf(&sb, "#define ACO_HAS_COW 1\n");
+    if (opts->trace_pcs) sb_printf(&sb, "#define ACO_PROFILE 1\n");
     st.has_pda = has_pda;
     sb_printf(&sb, "#include \"aco_runtime.glsl\"\n\n");
     sb_printf(&sb, "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n");
     sb_printf(&sb, "    outFn = 0u; outLb = 0u; return false;\n}\n\n");
     sb_printf(&sb, "void main() {\n");
-    sb_printf(&sb, "    if (gl_GlobalInvocationID.x >= cfg.laneCount) return;\n");
+    sb_printf(&sb, "    if (laneId() >= cfg.laneCount) return;\n");
     sb_printf(&sb, "    if (!initLaneState((cfg.flagsAndProg & ACO_FLAG_RESUME) != 0u, ACO_STATUS_YIELD_COLD)) return;\n");
     sb_printf(&sb, "    mode = MODE_COLD;\n");
     sb_printf(&sb, "    [[dont_unroll]] while (mode != MODE_DONE && code == ACO_STATUS_OK) {\n");
@@ -962,7 +953,9 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
       }
       if (text[i].op == 0x18u) i++;
     }
-    if (!opts->inline_cold_interp && raw_cnt > max_static) {
+    if (opts->stage != 0u) {
+      /* One of several shaders: the caller already chose the set */
+    } else if (!opts->inline_cold_interp && raw_cnt > max_static) {
       /* Slim Tier-1 (`ACO_SLIM_HOT`, no in-shader cold bridge): select up to max_static
          profile-hot PCs via Best-First Connected Expansion from entry_pc (+ callx targets)
          so 100% of selected superblocks are reachable from entry_pc without a cold bridge! */
@@ -1070,7 +1063,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
         }
       }
     }
-    if (!hot_pc[prog->entry_pc] && raw_cnt <= max_static) hot_pc[prog->entry_pc] = 1;
+    if (opts->stage == 0u && !hot_pc[prog->entry_pc] && raw_cnt <= max_static) hot_pc[prog->entry_pc] = 1;
   } else {
     uint32_t *q    = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
     uint8_t  *in_q = (uint8_t *)calloc(N, 1);
@@ -1507,6 +1500,15 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
     free(raw_list);
   }
 
+  if (opts->stage != 0u) {
+    for (uint32_t i = 0; i < n_sb; i++) is_resume[sbs[i].start_pc] = 1;
+  }
+  if (opts->out_entries) {
+    for (uint32_t i = 0; i < n_sb; i++) {
+      if (!slim_hot || is_resume[sbs[i].start_pc]) opts->out_entries[sbs[i].start_pc] = 1;
+    }
+  }
+
   st.hot_functions   = n_fn;
   st.hot_superblocks = n_sb;
   st.hot_insns       = n_hot_insns;
@@ -1542,7 +1544,6 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   }
   st.has_pda = hot_has_pda;
 
-  int slim_hot = !opts->inline_cold_interp;
   uint32_t ro_hi = (ver == 3u) ? 0u : 1u;
 
   int entry_has_pred = 0;
@@ -1560,6 +1561,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
   sb_printf(&out, "#extension GL_EXT_control_flow_attributes : require\n");
   if (slim_hot) sb_printf(&out, "#define ACO_SLIM_HOT 1\n");
+  if (opts->stage) sb_printf(&out, "#define ACO_STAGE %uu\n", opts->stage);
   if (need_div64) sb_printf(&out, "#define ACO_NEED_DIV64 1\n");
   if (need_eval_alu) sb_printf(&out, "#define ACO_NEED_EVAL_ALU 1\n");
   if (opts->force_pda_support) sb_printf(&out, "#define ACO_HAS_PDA 1\n");
@@ -1631,7 +1633,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           sb_printf(&out, "%sdo {\n", bi);
 
         /* Coalesced Superblock CU Debit (hands off to exact single-step MODE_COLD if cu < SB_COST) */
-        sb_printf(&out, "%sif (cu < %u) { pc = %uu; mode = MODE_COLD; ",
+        sb_printf(&out, "%sif (cu < %u) { pc = %uu; mode = MODE_WIN_MISS; ",
                   bi, sb->insn_count, sb->start_pc);
         emit_exit_fn_stmt(&out, "", in_loop);
         sb_printf(&out, "%s}\n", bi);
@@ -1855,6 +1857,18 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           if (grps[g].dyn_phase) sb_printf(&out, "%suint _ph%u = 0u;\n", bi, (unsigned)g);
         }
 
+        /* Mark the stack chunks this superblock's r10-relative stores can write, as one range */
+        uint32_t st_far = 0, st_near = 4096;
+        for (uint32_t idx = 0; idx < sb->insn_count; idx++) {
+          if (mp[idx].mode != MPLAN_FAST_STACK || mp[idx].is_load) continue;
+          if (mp[idx].udisp > st_far) st_far = mp[idx].udisp;
+          if (mp[idx].udisp - mp[idx].sz < st_near) st_near = mp[idx].udisp - mp[idx].sz;
+        }
+        if (st_far) {
+          sb_printf(&out, "%sstkTouch |= touchStack((uint(r10) - %uu) >> 2, (uint(r10) - %uu) >> 2);\n",
+                    bi, st_far, st_near + 1u);
+        }
+
         int terminated_explicitly = 0;
 
         for (uint32_t idx = 0; idx < sb->insn_count; idx++) {
@@ -1912,7 +1926,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             uint32_t ret_hint = 0xffffffffu;
             if (next_pc < N && sb_of_pc[next_pc] >= 0) {
               int32_t csb = sb_of_pc[next_pc];
-              ret_hint = ((uint32_t)sbs[csb].owner_fn << 16) | (sbs[csb].local_lb & 65535u);
+              ret_hint = return_hint(opts->stage, (uint32_t)sbs[csb].owner_fn, sbs[csb].local_lb);
             }
             sb_printf(&out, "%scallRetPc = %uu; callRetHint = 0x%08xu; callSuffRem = %uu;\n",
                       bi, next_pc, ret_hint, suff_rem);
@@ -1936,13 +1950,14 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
             uint32_t ret_hint = 0xffffffffu;
             if (next_pc < N && sb_of_pc[next_pc] >= 0) {
               int32_t csb = sb_of_pc[next_pc];
-              ret_hint = ((uint32_t)sbs[csb].owner_fn << 16) | (sbs[csb].local_lb & 65535u);
+              ret_hint = return_hint(opts->stage, (uint32_t)sbs[csb].owner_fn, sbs[csb].local_lb);
             }
             sb_printf(&out, "%s{\n", bi);
             sb_printf(&out, "%s    uint64_t rel = r%u - 0x%016" PRIx64 "ul;\n", bi, reg_idx, base_va);
-            sb_printf(&out, "%s    uint iVec = prog_arena[4u + 4u * progIdx].x;\n", bi);
-            sb_printf(&out, "%s    if ((rel & 7ul) != 0ul || (rel >> 3) >= %uul || (prog_arena[iVec + uint(rel >> 3)].x & 255u) == 0u) {\n",
-                      bi, N);
+            /* Depth is checked before the target; the slot index truncates */
+            sb_printf(&out, "%s    if (depth >= 63u) {\n", bi);
+            sb_printf(&out, "%s        code = ACO_STATUS_CALL_DEPTH; cu += %u; mode = MODE_DONE;\n", bi, suff_rem);
+            sb_printf(&out, "%s    } else if ((rel >> 3) >= %uul) {\n", bi, N);
             sb_printf(&out, "%s        code = ACO_STATUS_INVALID_INSN; cu += %u; mode = MODE_DONE;\n", bi, suff_rem);
             sb_printf(&out, "%s    } else {\n", bi);
             sb_printf(&out, "%s        uint ctgt = uint(rel >> 3);\n", bi);
@@ -2288,7 +2303,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "            if (act == 3u) {\n");
   sb_printf(&out, "                if (depth == 0u) { mode = MODE_DONE; return; }\n");
   sb_printf(&out, "                uint hint = popCallFrame();\n");
-  sb_printf(&out, "                if (hint != 0xffffffffu) { fn_id = hint >> 16; next_lb = hint & 65535u; }\n");
+  sb_printf(&out, "                if ((hint >> 24) == %uu) { fn_id = (hint >> 13) & 2047u; next_lb = hint & 8191u; }\n", opts->stage);
   sb_printf(&out, "                else { mode = MODE_COLD; return; }\n");
   sb_printf(&out, "            } else {\n");
   sb_printf(&out, "                if (!pushCallFrame(callRetPc, callRetHint)) { cu += int64_t(callSuffRem); mode = MODE_DONE; return; }\n");
@@ -2300,13 +2315,15 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
 
   /* main(): a slim Tier-1 parks cold edges for the chained Tier-0 dispatch; a hybrid one runs them in place */
   sb_printf(&out, "void main() {\n");
-  sb_printf(&out, "    if (gl_GlobalInvocationID.x >= cfg.laneCount) return;\n");
+  sb_printf(&out, "    if (laneId() >= cfg.laneCount) return;\n");
   sb_printf(&out, "    if (!initLaneState((cfg.flagsAndProg & ACO_FLAG_RESUME) != 0u, ACO_STATUS_YIELD_COLD)) return;\n");
   sb_printf(&out, "    uint hFn, hLb;\n");
   sb_printf(&out, "    if (tryLookupHotPc(pc, cu, hFn, hLb)) {\n");
   sb_printf(&out, "        fn_id = hFn; next_lb = hLb; mode = MODE_HOT;\n");
   sb_printf(&out, "    } else {\n");
-  sb_printf(&out, "        mode = MODE_COLD;\n");
+  /* A stage is only ever handed lanes parked at one of its entries, so a failed lookup means too
+     little budget for the superblock: Tier-0's to finish */
+  sb_printf(&out, "        mode = %s;\n", opts->stage ? "MODE_WIN_MISS" : "MODE_COLD");
   sb_printf(&out, "    }\n");
   sb_printf(&out, "    [[dont_unroll]] while (mode != MODE_DONE && code == ACO_STATUS_OK) {\n");
   sb_printf(&out, "        if (mode == MODE_HOT) runHot();\n");
@@ -2314,10 +2331,14 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "            int sr = execSyscall(pendingSysId, pendingSysHash, pc);\n");
   sb_printf(&out, "            mode = (sr == 0) ? pendingNextMode : MODE_DONE;\n");
   sb_printf(&out, "        }\n");
+  if (opts->stage != 0u) {
+    /* A return to a frame another stage pushed can still land in this one */
+    sb_printf(&out, "        else if (mode == MODE_COLD && tryLookupHotPc(pc, cu, hFn, hLb)) { fn_id = hFn; next_lb = hLb; mode = MODE_HOT; }\n");
+  }
   if (opts->inline_cold_interp) {
     sb_printf(&out, "        else if (mode == MODE_COLD || mode == MODE_WIN_MISS) runColdLoop(true, mode == MODE_WIN_MISS);\n");
   } else {
-    sb_printf(&out, "        else if (mode == MODE_COLD || mode == MODE_WIN_MISS) { yieldInfo = pc; code = ACO_STATUS_YIELD_COLD; mode = MODE_DONE; }\n");
+    sb_printf(&out, "        else if (mode == MODE_COLD || mode == MODE_WIN_MISS) { coldOnly = (mode == MODE_WIN_MISS); yieldInfo = pc; code = ACO_STATUS_YIELD_COLD; mode = MODE_DONE; }\n");
   }
   sb_printf(&out, "    }\n");
   sb_printf(&out, "    saveContinuation();\n");
@@ -2441,7 +2462,7 @@ int aco_jit_emit_crypto_service_glsl(int enable_cow_slabs, char **out_glsl, size
   sb_printf(&sb, "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n");
   sb_printf(&sb, "    outFn = 0u; outLb = 0u; return false;\n}\n\n");
   sb_printf(&sb, "void main() {\n");
-  sb_printf(&sb, "    if (gl_GlobalInvocationID.x >= cfg.laneCount) return;\n");
+  sb_printf(&sb, "    if (laneId() >= cfg.laneCount) return;\n");
   sb_printf(&sb, "    if (!initLaneState(true, ACO_STATUS_YIELD_CRYPTO)) return;\n");
   sb_printf(&sb, "    int sr = execSyscall(L_LD32(28u), 0u, pc);\n");
   sb_printf(&sb, "    if (sr == 0 && code == ACO_STATUS_OK) code = ACO_STATUS_YIELD_COLD;\n");
@@ -2453,61 +2474,215 @@ int aco_jit_emit_crypto_service_glsl(int enable_cow_slabs, char **out_glsl, size
   return ACO_JIT_SUCCESS;
 }
 
-int aco_jit_emit_quote_io_glsl(char **out_glsl, size_t *out_glsl_len) {
+/* Emit `text` behind the shared preamble and `defines` */
+static int emit_fixed_shader(const char *defines, const char *text, char **out_glsl, size_t *out_glsl_len) {
   if (!out_glsl || !out_glsl_len) return ACO_JIT_ERR_ARGS;
   aco_strbuf_t sb;
   sb_init(&sb, 4096);
-  sb_printf(&sb,
-    "#version 460\n"
-    "#extension GL_GOOGLE_include_directive : require\n"
-    "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
-    "#extension GL_EXT_control_flow_attributes : require\n"
-    "#define ACO_QUOTE_IO 1\n"
-    "#include \"aco_runtime.glsl\"\n\n"
-    "void main() {\n"
-    "    uint lid = gl_GlobalInvocationID.x;\n"
-    "    if (lid >= cfg.laneCount) return;\n"
-    "    uint stride = ZONE_COW + cfg.cowLines * 17u;\n"
-    "    laneBaseIdx = (lid & ~31u) * stride + (lid & 31u);\n"
-    "    uint q = cfg.laneBase + lid * 8u;   // this lane's record, natural (untransposed) layout\n"
-    "    if ((cfg.flagsAndProg & ACO_FLAG_QUOTE_INIT) != 0u) {\n"
-    "        uint tmpl = lane_w[q + 4u], pinfo = lane_w[q + 5u];\n"
-    "        uvec4 th = shared_arena[tmpl + 2u];\n"
-    "        [[dont_unroll]] for (uint w = 0u; w < th.y; w++) L_ST32(ZONE_PRIV + w, sharedLoad32(th.x + w));\n"
-    "        uint off = pinfo & 0x00ffffffu;\n"
-    "        [[dont_unroll]] for (uint k = 0u; k < 2u; k++) {\n"
-    "            if ((pinfo & (0x01000000u << k)) == 0u) continue;\n"
-    "            uint lo = lane_w[q + 2u * k], hi = lane_w[q + 2u * k + 1u];\n"
-    "            [[dont_unroll]] for (uint b = 0u; b < 8u; b++) {\n"
-    "                uint p = off + 8u * k + b, w = ZONE_PRIV + (p >> 2), sh = (p & 3u) * 8u;\n"
-    "                uint v = ((b < 4u ? lo : hi) >> ((b & 3u) * 8u)) & 255u;\n"
-    "                L_ST32(w, (L_LD32(w) & ~(255u << sh)) | (v << sh));\n"
-    "            }\n"
-    "        }\n"
-    "        L_ST32(0u, tmpl);\n"
-    "        L_ST32(1u, 255u);\n"
-    "        L_ST32(2u, lane_w[q + 6u]);\n"
-    "        L_ST32(3u, lane_w[q + 7u]);\n"
-    "    } else {\n"
-    "        uvec4 th = shared_arena[L_LD32(0u) + 2u];\n"
-    "        uint outLo = 0u, outHi = 0u;\n"
-    "        if (th.z != 0xffffffffu) {\n"
-    "            [[dont_unroll]] for (uint b = 0u; b < 8u; b++) {\n"
-    "                uint p = th.z + b;\n"
-    "                uint v = (L_LD32(ZONE_PRIV + (p >> 2)) >> ((p & 3u) * 8u)) & 255u;\n"
-    "                if (b < 4u) outLo |= v << (b * 8u); else outHi |= v << ((b - 4u) * 8u);\n"
-    "            }\n"
-    "        }\n"
-    "        uint st = L_LD32(1u), rl = L_LD32(29u) >> 16;\n"
-    "        uint c0 = L_LD32(2u), c1 = L_LD32(3u), a0 = L_LD32(4u), a1 = L_LD32(5u);\n"
-    "        lane_w[q + 0u] = st;   lane_w[q + 1u] = rl;\n"
-    "        lane_w[q + 2u] = c0;   lane_w[q + 3u] = c1;\n"
-    "        lane_w[q + 4u] = a0;   lane_w[q + 5u] = a1;\n"
-    "        lane_w[q + 6u] = outLo; lane_w[q + 7u] = outHi;\n"
-    "    }\n"
-    "}\n");
+  sb_printf(&sb, "#version 460\n"
+                 "#extension GL_GOOGLE_include_directive : require\n"
+                 "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+                 "#extension GL_EXT_control_flow_attributes : require\n"
+                 "%s#include \"aco_runtime.glsl\"\n\n%s", defines, text);
   if (sb.oom) { free(sb.buf); return ACO_JIT_ERR_NOMEM; }
   *out_glsl = sb.buf;
   *out_glsl_len = sb.len;
   return ACO_JIT_SUCCESS;
+}
+
+int aco_jit_emit_quote_io_glsl(char **out_glsl, size_t *out_glsl_len) {
+  return emit_fixed_shader("#define ACO_QUOTE_IO 1\n",
+    "void setLane(uint lid) {\n"
+    "    laneBaseIdx = (lid & ~31u) * (ZONE_COW + cfg.cowLines * 17u) + (lid & 31u);\n"
+    "}\n"
+    "void main() {\n"
+    "    uint lid = gl_GlobalInvocationID.x, per = (cfg.flagsAndProg >> 16) * 32u;\n"
+    "    bool init = (cfg.flagsAndProg & ACO_FLAG_QUOTE_INIT) != 0u;\n"
+    "    if (lid >= cfg.laneCount) {\n"
+    "        // Idle: a callee lane, or padding of the last group. Its touch masks stay.\n"
+    "        setLane(lid);\n"
+    "        if (init) { L_ST32(1u, ACO_STATUS_RUNNING); L_ST32(HDR_PARENT, 0u); L_ST32(HDR_TRACE, 0u); }\n"
+    "        return;\n"
+    "    }\n"
+    "    setLane(lid);\n"
+    "    if (init) {\n"
+    "        uint q = cfg.laneBase + lid * 8u;\n"
+    "        uint tmpl = lane_w[q + 4u], pinfo = lane_w[q + 5u];\n"
+    "        uvec4 ph0 = shared_arena[tmpl], ph1 = shared_arena[tmpl + 1u], ph2 = shared_arena[tmpl + 2u];\n"
+    "        clearTouched();\n"
+    "        [[dont_unroll]] for (uint w = 0u; w < ph2.y; w++) L_ST32(ZONE_PRIV + w, sharedLoad32(ph2.x + w));\n"
+    "        uint off = pinfo & 0x00ffffffu, n = min(pinfo >> 24, 16u);\n"
+    "        [[dont_unroll]] for (uint b = 0u; b < n; b++) {\n"
+    "            uint p = off + b, w = ZONE_PRIV + (p >> 2), sh = (p & 3u) * 8u;\n"
+    "            uint v = (lane_w[q + (b >> 2)] >> ((b & 3u) * 8u)) & 255u;\n"
+    "            L_ST32(w, (L_LD32(w) & ~(255u << sh)) | (v << sh));\n"
+    "        }\n"
+    "        uint prog = ph0.x & 65535u, c0 = lane_w[q + 6u], c1 = lane_w[q + 7u];\n"
+    "        bool own = (c0 & c1) == 0xffffffffu;\n"
+    "        uvec4 p0 = prog_arena[4u + 4u * prog];\n"
+    "        L_ST32(0u, tmpl);\n"
+    "        L_ST32(2u, own ? ph1.z : c0);\n"
+    "        L_ST32(3u, own ? ph1.w : c1);\n"
+    "        [[dont_unroll]] for (uint w = 4u; w < HDR; w++) L_ST32(w, 0u);\n"
+    "        L_ST32(7u, 4u);\n"
+    "        L_ST32(8u, ph0.z); L_ST32(9u, 4u + ph0.w);\n"
+    "        L_ST32(24u, (p0.w == 1u || p0.w == 2u) ? cfg.stackWords * 4u : 4096u); L_ST32(25u, 2u);\n"
+    "        L_ST32(26u, p0.z);\n"
+    "        L_ST32(27u, prog << 16);\n"
+    "        L_ST32(31u, 1u);\n"
+    "        L_ST32(HDR_STAGE, prog_arena[p0.x + p0.z].x >> 16);\n"
+    "        L_ST32(1u, ACO_STATUS_YIELD_COLD);\n"
+    "    } else {\n"
+    "        uint q = cfg.laneBase + cfg.laneCount * 8u + lid * 16u;\n"
+    "        patVecOff = L_LD32(0u);\n"
+    "        uint st = L_LD32(1u), rl = L_LD32(29u) >> 16;\n"
+    "        if (st == ACO_STATUS_OK && !verifyAccounts()) st = ACO_STATUS_NEEDS_CPU;\n"
+    "        lane_w[q] = st; lane_w[q + 1u] = rl;\n"
+    "        [[unroll]] for (uint k = 0u; k < 4u; k++) lane_w[q + 2u + k] = L_LD32(2u + k);\n"
+    "        uvec4 probes = shared_arena[patVecOff + 4u];\n"
+    "        [[unroll]] for (uint k = 0u; k < 4u; k++) {\n"
+    "            uint p = probes[k], lo = 0u, hi = 0u;\n"
+    "            if (p != 0xffffffffu) {\n"
+    "                uint w = ZONE_PRIV + (p >> 2), sh = (p & 3u) * 8u;\n"
+    "                uint a = L_LD32(w), b = L_LD32(w + 1u);\n"
+    "                lo = a; hi = b;\n"
+    "                if (sh != 0u) { lo = (a >> sh) | (b << (32u - sh)); hi = (b >> sh) | (L_LD32(w + 2u) << (32u - sh)); }\n"
+    "            }\n"
+    "            lane_w[q + 6u + 2u * k] = lo; lane_w[q + 7u + 2u * k] = hi;\n"
+    "        }\n"
+    "        uint ret = ZONE_FRAMES + cfg.frameWords - 256u;\n"
+    "        bool has = rl != 0u && cfg.frameWords >= 264u;\n"
+    "        uint r0w = has ? L_LD32(ret) : 0u, r1w = (has && rl > 4u) ? L_LD32(ret + 1u) : 0u;\n"
+    "        if (rl < 4u) r0w &= (1u << (rl * 8u)) - 1u;\n"
+    "        if (rl > 4u && rl < 8u) r1w &= (1u << ((rl - 4u) * 8u)) - 1u;\n"
+    "        lane_w[q + 14u] = r0w; lane_w[q + 15u] = r1w;\n"
+    "    }\n"
+    "}\n", out_glsl, out_glsl_len);
+}
+
+int aco_jit_emit_scheduler_glsl(char **out_glsl, size_t *out_glsl_len) {
+  return emit_fixed_shader("#define ACO_QUOTE_IO 1\n",
+    "shared uint wanted[2];\n"
+    "void main() {\n"
+    "    uint li = gl_LocalInvocationID.x, lid = gl_GlobalInvocationID.x;\n"
+    "    if (li < 2u) wanted[li] = 0u;\n"
+    "    barrier();\n"
+    "    uint stages = cfg.flagsAndProg >> 16, groups = (cfg.laneCount + 31u) >> 5, s = 0xffffffffu;\n"
+    "    laneBaseIdx = (lid & ~31u) * (ZONE_COW + cfg.cowLines * 17u) + (lid & 31u);\n"
+    "    uint st = L_LD32(1u);\n"
+    "    if (st == ACO_STATUS_YIELD_COLD) { s = L_LD32(HDR_STAGE); }\n"
+    "    else if (st == ACO_STATUS_YIELD_CRYPTO) s = stages - 2u;\n"
+    "    else if (st == ACO_STATUS_YIELD_CPI) s = stages - 1u;\n"
+    "    else if ((st <= ACO_STATUS_PROG_ERR || st == ACO_STATUS_NEEDS_CPU) && L_LD32(HDR_PARENT) != 0u) s = stages - 1u;\n"
+    "    if (lid < cfg.laneCount && s < 64u) atomicOr(wanted[s >> 5], 1u << (s & 31u));\n"
+    "    barrier();\n"
+    "    if (li >= 2u) return;\n"
+    "    uint m = wanted[li];\n"
+    "    [[dont_unroll]] while (m != 0u) {\n"
+    "        uint t = li * 32u + uint(findLSB(m));\n"
+    "        m &= m - 1u;\n"
+    "        uint at = atomicAdd(lane_w[cfg.laneBase + 4u + 4u * t], 1u);\n"
+    "        lane_w[lane_w[cfg.laneBase + 1u] + t * groups + at] = gl_WorkGroupID.x;\n"
+    "        atomicAdd(lane_w[cfg.laneBase], 1u);\n"
+    "    }\n"
+    "}\n", out_glsl, out_glsl_len);
+}
+
+int aco_jit_emit_cpi_service_glsl(int enable_cow_slabs, char **out_glsl, size_t *out_glsl_len) {
+  return emit_fixed_shader(enable_cow_slabs
+      ? "#define ACO_SLIM_HOT 1\n#define ACO_TIER0_ONLY 1\n#define ACO_HAS_CPI 1\n#define ACO_HAS_COW 1\n"
+      : "#define ACO_SLIM_HOT 1\n#define ACO_TIER0_ONLY 1\n#define ACO_HAS_CPI 1\n",
+    "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n"
+    "    outFn = 0u; outLb = 0u; return false;\n}\n"
+    "#include \"aco_cpi.glsl\"\n", out_glsl, out_glsl_len);
+}
+
+/* =========================================================================
+   Hot-set partitioning
+   ========================================================================= */
+
+int aco_jit_partition_spans(uint32_t                slot_count,
+                            const aco_trace_span_t *spans,
+                            uint32_t                n_spans,
+                            uint32_t                max_insns,
+                            uint32_t                max_parts,
+                            uint8_t               **out_bitmaps,
+                            uint8_t                *out_part,
+                            uint64_t               *out_switches) {
+  if (!slot_count || !spans || !max_insns || !max_parts || max_parts > 64u || !out_bitmaps || !out_part) {
+    return ACO_JIT_ERR_ARGS;
+  }
+  uint64_t *in    = (uint64_t *)calloc(slot_count, sizeof(uint64_t)); /* bit p: slot is in set p */
+  uint32_t *votes = (uint32_t *)calloc(slot_count, sizeof(uint32_t));
+  if (!in || !votes) { free(in); free(votes); return ACO_JIT_ERR_NOMEM; }
+  uint32_t size[64] = {0}, n = 0;
+  uint64_t switches = 0;
+  memset(out_part, 0, slot_count);
+
+  /* Pass 0 grows the sets along the traces; pass 1 replays them to choose each slot's set and count
+     how often a lane changes set. At a point no set holds, extend the last one used while it has
+     room, then open a new one. A set that covers only a few steps from here does not count: joining
+     it would cost a scheduler round for next to nothing. */
+  enum { WORTH = 192 };
+  for (int pass = 0; pass < 2; pass++) {
+    for (uint32_t s = 0; s < n_spans; s++) {
+      const uint32_t *w = spans[s].words;
+      uint32_t t = 0, len = spans[s].len;
+      while (t < len) {
+        uint32_t pc = ACO_TRACE_PC(w[t]);
+        if (pc >= slot_count) { free(in); free(votes); return ACO_JIT_ERR_ARGS; }
+        /* the set in which execution runs furthest from here */
+        uint64_t live = in[pc], last = 0;
+        uint32_t e = t;
+        while (e < len && ACO_TRACE_PC(w[e]) < slot_count && (live & in[ACO_TRACE_PC(w[e])])) {
+          live &= in[ACO_TRACE_PC(w[e])];
+          last = live;
+          e++;
+        }
+        if (e == t) last = 0;
+        if (pass == 0 && e < len && e - t < WORTH) {
+          uint32_t p = 64;
+          for (uint32_t q = 0; q < n; q++) {
+            if (size[q] < max_insns && (p == 64u || ((last >> q) & 1u) || q + 1u == n)) p = q;
+          }
+          if (p == 64u && n < max_parts) { p = n++; size[p] = 0; }
+          if (p != 64u) {
+            while (t < len) {
+              uint32_t q = ACO_TRACE_PC(w[t]);
+              if (q >= slot_count) { free(in); free(votes); return ACO_JIT_ERR_ARGS; }
+              if (!((in[q] >> p) & 1u)) {
+                if (size[p] >= max_insns) break;
+                in[q] |= 1ull << p;
+                size[p]++;
+              }
+              t++;
+            }
+            continue;
+          }
+        }
+        if (pass == 1) {
+          switches++;
+          if (last) {
+            uint32_t p = 0;
+            while (!((last >> p) & 1u)) p++;
+            uint32_t gain = e - t;
+            /* every slot of the run that has no better claim follows the run */
+            for (uint32_t k = t; k < e; k++) {
+              uint32_t q = ACO_TRACE_PC(w[k]);
+              if (gain > votes[q]) { votes[q] = gain; out_part[q] = (uint8_t)(p + 1u); }
+              gain--;
+            }
+          }
+        }
+        t = (e > t) ? e : t + 1u;
+      }
+    }
+  }
+  for (uint32_t p = 0; p < n; p++) {
+    for (uint32_t i = 0; i < slot_count; i++) out_bitmaps[p][i] = (uint8_t)((in[i] >> p) & 1u);
+  }
+  if (out_switches) *out_switches = switches;
+  free(in);
+  free(votes);
+  return (int)n;
 }

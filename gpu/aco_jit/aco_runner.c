@@ -10,8 +10,7 @@
 //            ~12,250 CU/call) across all 1,526 native block runs + 4,096..65,536 parallel swaps
 //        (d) raydium_cpmm.so (84,997 slots, 22,886 CU/call w/ live Ed25519 PDA derivation)
 //            across real mainnet SVMRUN04 captures at 4,096 & 16,384 parallel calls
-//   2. Multi-Contract Two-Hop CPI Continuation Yield & Resume (cpi_router.so -> spl_token.so +
-//      spl_token_2022.so, 3 VM calls/tx, 6,162 CU/tx) in one on-device Vulkan command buffer.
+//   2. (CPIs and quote batches: quote_bench.c, on libtrjitt_gpu_quote.)
 //   3. Cold-Fallback, Mid-Superblock Out-Of-CU, & Explicit Host Syscall Yield/Resume Torture Suite.
 //   4. 24-Block Consecutive Varying-Workload Mainnet-Mix Span (49,152 txs) with Mid-Span Cold
 //      Contract Deployments & Zero-Stall Async Background pthread Mesa-ACO Pipeline Promotion.
@@ -147,11 +146,6 @@ typedef struct {
   uint32_t    n_segs;
   host_seg_t *segs;
 
-  /* Quote mode: where a quote's 64-bit output sits after the call: 1 + segment index (0: the
-     pattern has none) and the byte offset inside that segment. */
-  uint32_t    quote_out_seg1;
-  uint32_t    quote_out_off;
-
   uint32_t    exp_status;
   uint64_t    exp_r0;
   int64_t     exp_cu_left;
@@ -178,6 +172,7 @@ static uint8_t *host_translate(const aco_program_image_t *prog,
                                int                        is_write) {
   uint32_t reg = (uint32_t)(addr >> 32);
   uint32_t off = (uint32_t)addr;
+  if (sz == 0u) return stack; /* an empty slice may dangle */
   if (reg == 2u) {
     if (sz <= stack_len && off <= stack_len - sz) return stack + off;
     return NULL;
@@ -440,7 +435,7 @@ static void host_vm_execute(const aco_program_image_t *prog,
       } else if (sid == ACO_SYS_ABORT || sid == ACO_SYS_PANIC) {
         code = ACO_STATUS_ABORT;
       } else {
-        code = env->yield_ext_sys ? ACO_STATUS_YIELD_SYSCALL : ACO_STATUS_ABORT;
+        code = env->yield_ext_sys ? ACO_STATUS_YIELD_SYSCALL : ACO_STATUS_NEEDS_CPU;
       }
     } else if (op == 0x85u || op == 0x8du) {
       uint32_t tgt;
@@ -448,10 +443,8 @@ static void host_vm_execute(const aco_program_image_t *prog,
         uint32_t reg_idx = v2 ? sr : (prog->sbpf_version == 3u ? d : ((uint32_t)s.imm & 15u));
         uint64_t base = (prog->sbpf_version == 3u ? 0ull : 0x100000000ull) + prog->text_vaddr;
         uint64_t rel = r[reg_idx] - base;
-        if ((rel & 7ull) != 0ull || (rel >> 3) >= prog->slot_count ||
-            prog->text[rel >> 3].op == 0u) {
-          code = ACO_STATUS_INVALID_INSN; break;
-        }
+        if (depth >= 63u) { code = ACO_STATUS_CALL_DEPTH; break; }
+        if ((rel >> 3) >= prog->slot_count) { code = ACO_STATUS_INVALID_INSN; break; }
         tgt = (uint32_t)(rel >> 3);
         if (opt_prof) aco_jit_profile_record_callx(opt_prof, cur_pc, tgt);
       } else {
@@ -460,7 +453,7 @@ static void host_vm_execute(const aco_program_image_t *prog,
       if (depth >= 63u) { code = ACO_STATUS_CALL_DEPTH; break; }
       int bump = (prog->sbpf_version == 0u || prog->sbpf_version == 3u);
       if (bump && (depth + 2u) * 4096u > pat->stack_bytes) {
-        code = ACO_STATUS_ACCESS_VIOL; break;
+        code = ACO_STATUS_NEEDS_CPU; break;
       }
       for (int j = 0; j < 5; j++) save_r[depth][j] = r[6 + j];
       save_pc[depth++] = pc;
@@ -1454,8 +1447,8 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
       }
     }
     uint32_t chunks = (max_end + 63u) >> 6;
-    cap_words += 12u + pats[p].n_segs * 4u + 1024u * 4u + ((chunks + 15u) / 4u) + 8u;
-    /* + the quote template: the pattern's ZONE_PRIV image */
+    cap_words += 4u * ACO_PATTERN_VECS + pats[p].n_segs * 4u + 1024u * 4u + ((chunks + 15u) / 4u) + 8u;
+    /* + the pattern's ZONE_PRIV image */
     for (uint32_t s = 0; s < pats[p].n_segs; s++) {
       if (pats[p].segs[s].is_lane_priv) cap_words += seg_backing_words(pats[p].segs[s].v_off, pats[p].segs[s].len);
     }
@@ -1470,7 +1463,7 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
     const host_pattern_t *pat = &pats[p];
     uint32_t pat_vec = cur_vec;
     out.pat_vec_offs[p] = pat_vec;
-    cur_vec += 3u; /* header: ph0, ph1, quote template (image word offset, words, output byte offset, 0) */
+    cur_vec += ACO_PATTERN_VECS;
 
     uint32_t seg_vec = cur_vec;
     cur_vec += pat->n_segs;
@@ -1573,7 +1566,7 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
     ph[6] = (uint32_t)(uint64_t)pat->initial_cu;
     ph[7] = (uint32_t)((uint64_t)pat->initial_cu >> 32);
 
-    /* Quote template: the lane-private image the quote I/O kernel copies into ZONE_PRIV */
+    /* The lane-private image */
     uint32_t tmpl_word = cur_vec * 4u;
     for (uint32_t s = 0; s < pat->n_segs; s++) {
       const host_seg_t *sg = &pat->segs[s];
@@ -1584,15 +1577,8 @@ static packed_shared_t build_shared_arena(const host_pattern_t *pats, uint32_t n
     cur_vec += (priv_cursor + 3u) / 4u + 1u;
     ph[8]  = tmpl_word;
     ph[9]  = priv_cursor;
-    ph[10] = 0xffffffffu;
-    if (pat->quote_out_seg1 != 0u) {
-      uint32_t os = pat->quote_out_seg1 - 1u;
-      CHECK(os < pat->n_segs);
-      const host_seg_t *og = &pat->segs[os];
-      CHECK(og->is_lane_priv && pat->quote_out_off + 8u <= og->len);
-      ph[10] = out.seg_priv_word_offs[p * out.max_segs + os] * 4u + (og->v_off & 3u) + pat->quote_out_off;
-    }
-    ph[11] = 0u;
+    ph[11] = pat->heap_bytes;
+    memset(ph + 16, 0xff, 16);
   }
 
   /* Each pattern's initial lane-private image, as the words a lane's ZONE_PRIV starts from */
@@ -1683,7 +1669,7 @@ static void verify_lane_output(const uint32_t        *lane_map,
               global_lane, pat_idx, got_ret_len, pat->exp_ret_len);
       exit(2);
     }
-    if (got_ret_len > 0u && zone_priv >= 32u + 264u) {
+    if (got_ret_len > 0u && zone_priv >= ACO_LANE_HDR_WORDS + 264u) {
       uint32_t ret_base = zone_priv - 264u;
       uint32_t got_pk[8];
       for (uint32_t j = 0; j < 8u; j++) got_pk[j] = lane_map[lane_idx_host(lid, stride, ret_base + j)];
@@ -1865,7 +1851,7 @@ static gpu_bench_res_t run_gpu_batch_bench(VkPipeline             pipe,
                                            uint32_t               dispatch_flags,
                                            unsigned               reps) {
   uint32_t priv_words = (sh->max_priv_words + 7u) & ~7u;
-  uint32_t zone_frames = 32u + stack_words;
+  uint32_t zone_frames = ACO_LANE_HDR_WORDS + stack_words;
   uint32_t zone_priv   = zone_frames + frame_words;
   uint32_t zone_heap   = zone_priv + priv_words;
   uint32_t zone_cow    = zone_heap + heap_words;
@@ -2102,300 +2088,6 @@ static gpu_bench_res_t run_gpu_batch_bench(VkPipeline             pipe,
 }
 
 /* =========================================================================
-   Shared-Base Quote Batches: 32 B/lane in, 32 B/lane out
-   ========================================================================= */
-
-static VkPipeline compile_quote_io_pipeline(const char *inc_dir) {
-  char *glsl = NULL;
-  size_t glsl_len = 0;
-  CHECK(aco_jit_emit_quote_io_glsl(&glsl, &glsl_len) == ACO_JIT_SUCCESS);
-  uint32_t *spv = NULL;
-  size_t spv_bytes = 0;
-  double spv_ms = 0, aco_ms = 0;
-  CHECK(aco_jit_compile_spirv(glsl, glsl_len, inc_dir, "glslangValidator",
-                              &spv, &spv_bytes, &spv_ms) == ACO_JIT_SUCCESS);
-  if (g_dump_spv_dir) {
-    char spath[512];
-    snprintf(spath, sizeof(spath), "%s/%02u_quote_io.spv", g_dump_spv_dir, g_dump_spv_seq++);
-    FILE *sf = fopen(spath, "wb");
-    if (sf) { CHECK(fwrite(spv, 1, spv_bytes, sf) == spv_bytes); fclose(sf); }
-  }
-  pipe_stats_t ps;
-  VkPipeline pipe = vk_create_wave32_pipeline_stats(spv, spv_bytes, &aco_ms, &ps);
-  printf("[COMPILE] %-24s | mode=Quote-IO     | spv=%.2f ms | aco=%.2f ms", "quote_io", spv_ms, aco_ms);
-  print_pipe_stats(&ps, 0);
-  free(spv);
-  free(glsl);
-  return pipe;
-}
-
-/* One quote the batch cycles through: which pattern is its template, what to patch, and which
-   pattern (same layout, patched inputs, run on the host reference VM) holds the expected result. */
-typedef struct {
-  uint32_t tmpl_pat;
-  uint32_t expect_pat;
-  uint32_t patch_info;
-  uint64_t arg0;
-  uint64_t arg1;
-} quote_case_t;
-
-typedef struct {
-  double e2e_med_ms;     /* host records in -> submit -> idle -> every receipt checked, per batch */
-  double e2e_best_ms;
-  double kernel_med_ms;  /* device: zero-fill + init + execution chain + receipts */
-  double init_med_ms;    /* device: zero-fill + init kernel */
-  double exec_med_ms;    /* device: execution chain */
-  double host_in_ms;     /* host: writing the records */
-  double host_out_ms;    /* host: checking the receipts */
-  uint32_t lane_bytes;
-} quote_bench_res_t;
-
-/* Runs `total_lanes` quotes per batch. Every lane of every batch has its receipt checked against
-   the host reference VM; the first and last batch additionally read the whole lane arena back
-   (outside the timed section) and check every writable byte, the way the full-arena path does. */
-static quote_bench_res_t run_gpu_quote_bench(VkPipeline             pipe,
-                                             VkPipeline             crypto_pipe,
-                                             VkPipeline             cold_pipe,
-                                             VkPipeline             quote_io_pipe,
-                                             vk_buf_t               prog_buf,
-                                             const packed_shared_t *sh,
-                                             const host_pattern_t  *pats,
-                                             const quote_case_t    *cases,
-                                             uint32_t               n_cases,
-                                             uint32_t               total_lanes,
-                                             uint32_t               stack_words,
-                                             uint32_t               heap_words,
-                                             uint32_t               frame_words,
-                                             uint32_t               cow_lines,
-                                             unsigned               reps) {
-  uint32_t priv_words  = (sh->max_priv_words + 7u) & ~7u;
-  uint32_t zone_frames = 32u + stack_words;
-  uint32_t zone_priv   = zone_frames + frame_words;
-  uint32_t zone_heap   = zone_priv + priv_words;
-  uint32_t zone_cow    = zone_heap + heap_words;
-  uint32_t stride      = zone_cow + cow_lines * 17u;
-  uint32_t padded      = (total_lanes + 31u) & ~31u;
-  VkDeviceSize lanes_bytes = (VkDeviceSize)padded * stride * 4ull;
-  VkDeviceSize rec_bytes   = (VkDeviceSize)total_lanes * 32ull;
-  CHECK(lanes_bytes + rec_bytes <= (3800ull << 20));
-  uint32_t rec_word = (uint32_t)(lanes_bytes / 4ull);
-  CHECK(reps >= 1 && reps <= 31);
-
-  const VkMemoryPropertyFlags host_cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-  vk_buf_t rec_up   = vk_alloc_buf(rec_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_cached);
-  vk_buf_t rec_down = vk_alloc_buf(rec_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached);
-  vk_buf_t full_rb  = vk_alloc_buf(lanes_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_cached);
-  vk_buf_t lane_dev = vk_alloc_buf(lanes_bytes + rec_bytes,
-                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  vk_bind_buf(0, prog_buf);
-  vk_bind_buf(1, sh->buf);
-  vk_bind_buf(2, lane_dev);
-
-  aco_push_config_t cfg = {
-      .lane_count     = total_lanes,
-      .lane_base      = rec_word,
-      .stack_words    = stack_words,
-      .priv_words     = priv_words,
-      .heap_words     = heap_words,
-      .frame_words    = frame_words,
-      .cow_lines      = cow_lines,
-      .flags_and_prog = 0u,
-  };
-  aco_push_config_t cfg_init = cfg, cfg_rcpt = cfg;
-  cfg_init.flags_and_prog = ACO_DISPATCH_FLAG_QUOTE_INIT;
-  cfg_rcpt.flags_and_prog = ACO_DISPATCH_FLAG_QUOTE_RECEIPT;
-  uint32_t groups = (total_lanes + 31u) / 32u;
-  /* The zero-fill goes out in pieces: `ACO_FILL_CHUNK_MIB` (default 256) sets the piece size */
-  const char *fc_env = getenv("ACO_FILL_CHUNK_MIB");
-  VkDeviceSize fill_chunk = (VkDeviceSize)(fc_env ? strtoull(fc_env, NULL, 10) : 256ull) << 20;
-  CHECK(fill_chunk >= (1ull << 20));
-
-  VkMemoryBarrier mb_xfer_cs = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-  VkMemoryBarrier mb_cs_cs   = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-  VkMemoryBarrier mb_cs_xfer = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
-  VkMemoryBarrier mb_xfer_h  = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                                .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-  VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_vk.cmd};
-  VkBufferCopy cp_up   = {0, lanes_bytes, rec_bytes};
-  VkBufferCopy cp_down = {lanes_bytes, 0, rec_bytes};
-  VkBufferCopy cp_full = {0, 0, lanes_bytes};
-
-  double e2e[32], kern[32], init[32], exec[32], hin[32], hout[32];
-  for (unsigned r = 0; r <= reps; r++) {
-    double t_start = now_ms();
-
-    /* Host in: one 32-byte record per quote */
-    aco_quote_arg_t *args = (aco_quote_arg_t *)rec_up.map;
-    for (uint32_t i = 0; i < total_lanes; i++) {
-      const quote_case_t *qc = &cases[i % n_cases];
-      args[i] = (aco_quote_arg_t){
-          .arg0         = qc->arg0,
-          .arg1         = qc->arg1,
-          .template_vec = sh->pat_vec_offs[qc->tmpl_pat],
-          .patch_info   = qc->patch_info,
-          .initial_cu   = -1,
-      };
-    }
-    double t_in = now_ms();
-
-    double k_ms = 0.0, i_ms = 0.0, x_ms = 0.0;
-    uint32_t rounds = 0;
-    for (;;) {
-      int fresh = (rounds == 0u);
-      VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-      VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
-      vkCmdResetQueryPool(g_vk.cmd, g_vk.queries, 0, 4);
-      vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, &g_vk.dset, 0, NULL);
-      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 0);
-      if (fresh) {
-        /* Records in; every lane's stack, heap and overlay zones back to zero; lanes built on-device */
-        vkCmdCopyBuffer(g_vk.cmd, rec_up.handle, lane_dev.handle, 1, &cp_up);
-        for (VkDeviceSize o = 0; o < lanes_bytes; o += fill_chunk) {
-          VkDeviceSize len = (lanes_bytes - o < fill_chunk) ? (lanes_bytes - o) : fill_chunk;
-          vkCmdFillBuffer(g_vk.cmd, lane_dev.handle, o, len, 0);
-        }
-        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb_xfer_cs, 0, NULL, 0, NULL);
-        vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, quote_io_pipe);
-        vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg_init), &cfg_init);
-        vkCmdDispatch(g_vk.cmd, groups, 1, 1);
-        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb_cs_cs, 0, NULL, 0, NULL);
-      }
-      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 1);
-      record_exec_chain(pipe, crypto_pipe, cold_pipe, &cfg, total_lanes, fresh);
-      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 2);
-      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb_cs_cs, 0, NULL, 0, NULL);
-      vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, quote_io_pipe);
-      vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg_rcpt), &cfg_rcpt);
-      vkCmdDispatch(g_vk.cmd, groups, 1, 1);
-      vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 3);
-      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb_cs_xfer, 0, NULL, 0, NULL);
-      vkCmdCopyBuffer(g_vk.cmd, lane_dev.handle, rec_down.handle, 1, &cp_down);
-      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb_xfer_h, 0, NULL, 0, NULL);
-      VK(vkEndCommandBuffer(g_vk.cmd));
-      VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
-      VK(vkQueueWaitIdle(g_vk.queue));
-
-      uint64_t stamps[4];
-      VK(vkGetQueryPoolResults(g_vk.device, g_vk.queries, 0, 4, sizeof(stamps), stamps, 8,
-                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-      double tick = 1e-6 * (double)g_vk.props.limits.timestampPeriod;
-      k_ms += ((stamps[3] - stamps[0]) & g_vk.stamp_mask) * tick;
-      i_ms += ((stamps[1] - stamps[0]) & g_vk.stamp_mask) * tick;
-      x_ms += ((stamps[2] - stamps[1]) & g_vk.stamp_mask) * tick;
-
-      /* A lane still parked needs another service round before its receipt is final */
-      const aco_quote_result_t *res = (const aco_quote_result_t *)rec_down.map;
-      uint32_t parked = 0;
-      for (uint32_t i = 0; i < total_lanes; i++) {
-        parked += (res[i].status == ACO_STATUS_YIELD_COLD || res[i].status == ACO_STATUS_YIELD_CRYPTO) ? 1u : 0u;
-      }
-      if (parked == 0u) break;
-      rounds++;
-      if (rounds > 16u) {
-        fprintf(stderr, "QUOTE DRAIN DID NOT CONVERGE: %u lanes still parked after 16 service rounds\n", parked);
-        exit(2);
-      }
-    }
-    double t_idle = now_ms();
-
-    /* Host out: every receipt of every batch against the host reference VM */
-    const aco_quote_result_t *res = (const aco_quote_result_t *)rec_down.map;
-    for (uint32_t i = 0; i < total_lanes; i++) {
-      const quote_case_t *qc = &cases[i % n_cases];
-      const host_pattern_t *ep = &pats[qc->expect_pat];
-      uint64_t exp_out = 0;
-      if (ep->quote_out_seg1 != 0u && ep->exp_status == ACO_STATUS_OK) {
-        exp_out = read_u64_le(ep->segs[ep->quote_out_seg1 - 1u].exp_bytes + ep->quote_out_off);
-      }
-      int ok = res[i].status == ep->exp_status && res[i].cu_left == ep->exp_cu_left;
-      if (ok && ep->exp_status == ACO_STATUS_OK) {
-        ok = res[i].r0 == ep->exp_r0 && res[i].ret_data_len == ep->exp_ret_len && res[i].quoted_out == exp_out;
-      }
-      if (!ok) {
-        fprintf(stderr,
-                "QUOTE RECEIPT MISMATCH lane=%u case=%u: got (status=%u cu=%" PRId64 " r0=0x%" PRIx64 " ret_len=%u out=%" PRIu64 ") "
-                "expected (status=%u cu=%" PRId64 " r0=0x%" PRIx64 " ret_len=%u out=%" PRIu64 ")\n",
-                i, i % n_cases, res[i].status, res[i].cu_left, res[i].r0, res[i].ret_data_len, res[i].quoted_out,
-                ep->exp_status, ep->exp_cu_left, ep->exp_r0, ep->exp_ret_len, exp_out);
-        exit(2);
-      }
-    }
-    double t_end = now_ms();
-
-    if (r > 0) {
-      e2e[r - 1]  = t_end - t_start;
-      kern[r - 1] = k_ms;
-      init[r - 1] = i_ms;
-      exec[r - 1] = x_ms;
-      hin[r - 1]  = t_in - t_start;
-      hout[r - 1] = t_end - t_idle;
-    }
-
-    /* Untimed: the device-built lanes hold exactly the state the full-arena path would produce */
-    if (r == 0 || r == reps) {
-      VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-      VK(vkBeginCommandBuffer(g_vk.cmd, &bi));
-      vkCmdCopyBuffer(g_vk.cmd, lane_dev.handle, full_rb.handle, 1, &cp_full);
-      vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb_xfer_h, 0, NULL, 0, NULL);
-      VK(vkEndCommandBuffer(g_vk.cmd));
-      VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
-      VK(vkQueueWaitIdle(g_vk.queue));
-      for (uint32_t i = 0; i < total_lanes; i++) {
-        verify_lane_output(full_rb.map, i, i, stride, zone_priv, zone_cow, pats,
-                           cases[i % n_cases].expect_pat, sh);
-      }
-    }
-  }
-
-  quote_bench_res_t out = {
-      .e2e_med_ms    = median_ms(e2e, reps),
-      .kernel_med_ms = median_ms(kern, reps),
-      .init_med_ms   = median_ms(init, reps),
-      .exec_med_ms   = median_ms(exec, reps),
-      .host_in_ms    = median_ms(hin, reps),
-      .host_out_ms   = median_ms(hout, reps),
-      .lane_bytes    = stride * 4u,
-  };
-  out.e2e_best_ms = e2e[0];
-  for (unsigned i = 1; i < reps; i++) if (e2e[i] < out.e2e_best_ms) out.e2e_best_ms = e2e[i];
-
-  vk_free_buf(&lane_dev);
-  vk_free_buf(&full_rb);
-  vk_free_buf(&rec_down);
-  vk_free_buf(&rec_up);
-  return out;
-}
-
-static void print_quote_line(const char *name, uint32_t n, const char *tier, const quote_bench_res_t *q,
-                             const gpu_bench_res_t *full) {
-  printf("[QUOTE] %-22s n=%6u | %s shared-base path: 32 B/lane up+down (lane state %u B stays on device) | "
-         "records=%6.3f ms + device=%8.3f ms (zero+init %7.3f, exec %8.3f) + receipts=%6.3f ms | "
-         "e2e=%8.3f ms (best %8.3f) -> %10.1f k quotes/s host-to-host",
-         name, n, tier, q->lane_bytes, q->host_in_ms, q->kernel_med_ms, q->init_med_ms, q->exec_med_ms,
-         q->host_out_ms, q->e2e_med_ms, q->e2e_best_ms, (double)n / q->e2e_med_ms);
-  if (full) printf(" | full-arena path %9.3f ms -> %.2fx", full->e2e_ms, full->e2e_ms / q->e2e_med_ms);
-  printf(" | mismatches=0\n");
-}
-
-/* =========================================================================
    Solana Multi-Account `0x400000000` AccountInfo Pattern Builders
    ========================================================================= */
 
@@ -2406,10 +2098,6 @@ static const uint8_t k_spl_token_id[32] = {
 static const uint8_t k_token_2022_id[32] = {
     6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218,
     182, 26, 252, 77, 131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252};
-
-static const uint8_t k_router_id[32] = {
-    6, 90, 251, 143, 154, 33, 24, 16, 210, 114, 117, 211, 56, 175, 159, 7,
-    42, 169, 141, 59, 36, 34, 236, 226, 132, 126, 183, 128, 11, 22, 33, 44};
 
 typedef struct {
   uint8_t        key[32];
@@ -2514,9 +2202,6 @@ static void free_patterns(host_pattern_t *pats, uint32_t n) {
   free(pats);
 }
 
-/* `grid_amts` = 0: pattern i has its own accounts and its own amount. `grid_amts` = A: patterns
-   come in rows of A that share one set of accounts and differ only in the instruction's amount
-   (row t = patterns t*A .. t*A+A-1), which is what a quote batch varies. */
 static uint64_t token_pattern_amount(uint32_t amt_idx) {
   return 1000ull + ((uint64_t)amt_idx * 137ull) % 750000ull;
 }
@@ -2525,8 +2210,7 @@ static host_pattern_t *build_token_transfer_patterns(const aco_program_image_t *
                                                      const host_sys_env_t      *env,
                                                      int                        is_2022_fee,
                                                      uint32_t                   n_pats,
-                                                     aco_profile_t             *out_prof,
-                                                     uint32_t                   grid_amts) {
+                                                     aco_profile_t             *out_prof) {
   host_pattern_t *pats = (host_pattern_t *)calloc(n_pats, sizeof(host_pattern_t));
   CHECK(pats);
   if (out_prof) CHECK(aco_jit_profile_init(out_prof, img->slot_count) == ACO_JIT_SUCCESS);
@@ -2558,19 +2242,17 @@ static host_pattern_t *build_token_transfer_patterns(const aco_program_image_t *
   uint32_t mint_len       = is_2022_fee ? 278u : 82u;
 
   for (uint32_t i = 0; i < n_pats; i++) {
-    uint32_t ai = grid_amts ? (i / grid_amts) : i; /* which accounts */
-    uint32_t mi = grid_amts ? (i % grid_amts) : i; /* which amount */
     uint8_t src_key[32], dst_key[32], auth_key[32];
-    make_det_pubkey(src_key,  0x3000u + (uint32_t)is_2022_fee, ai);
-    make_det_pubkey(dst_key,  0x4000u + (uint32_t)is_2022_fee, ai);
-    make_det_pubkey(auth_key, 0x5000u + (uint32_t)is_2022_fee, ai);
+    make_det_pubkey(src_key,  0x3000u + (uint32_t)is_2022_fee, i);
+    make_det_pubkey(dst_key,  0x4000u + (uint32_t)is_2022_fee, i);
+    make_det_pubkey(auth_key, 0x5000u + (uint32_t)is_2022_fee, i);
 
     uint8_t src_data[182], dst_data[182];
     memset(src_data, 0, sizeof(src_data));
     memset(dst_data, 0, sizeof(dst_data));
-    uint64_t init_src = 5000000ull + (uint64_t)ai * 1000ull;
-    uint64_t init_dst = 1000000ull + (uint64_t)ai * 500ull;
-    uint64_t init_wh  = is_2022_fee ? (uint64_t)(ai * 7u) : 0ull;
+    uint64_t init_src = 5000000ull + (uint64_t)i * 1000ull;
+    uint64_t init_dst = 1000000ull + (uint64_t)i * 500ull;
+    uint64_t init_wh  = is_2022_fee ? (uint64_t)(i * 7u) : 0ull;
 
     memcpy(src_data, mint_key, 32); memcpy(src_data + 32, auth_key, 32);
     write_u64_le(src_data + 64, init_src); src_data[108] = 1;
@@ -2584,7 +2266,7 @@ static host_pattern_t *build_token_transfer_patterns(const aco_program_image_t *
       write_u64_le(dst_data + 174, init_wh);
     }
 
-    uint64_t amt = token_pattern_amount(mi);
+    uint64_t amt = token_pattern_amount(i);
     uint8_t ix[10];
     ix[0] = 12; /* TransferChecked */
     write_u64_le(ix + 1, amt);
@@ -2603,10 +2285,8 @@ static host_pattern_t *build_token_transfer_patterns(const aco_program_image_t *
 
     serialize_solana_pattern(&pats[i], 0, 200000, is_2022_fee ? 32768u : 12288u,
                              is_2022_fee ? 32768u : 0u, accts, 4, ix, 10, prog_key);
-    /* A quote's output is the destination balance: segment 2, after the 8-byte prefix and the
-       88-byte account header, at offset 64 of the token account */
-    pats[i].quote_out_seg1 = 3u;
-    pats[i].quote_out_off  = 8u + 88u + 64u;
+
+
     /* Seed profile on ONLY the first 2 patterns to simulate realistic 2-call trace seeding! */
     host_vm_execute(img, env, &pats[i], (out_prof && i < 2u) ? out_prof : NULL, 1);
 
@@ -2858,497 +2538,6 @@ static host_pattern_t *load_svmrun04_patterns(const char                *records
 }
 
 /* =========================================================================
-   Suite 2: On-Device Two-Hop CPI Continuation Yield & Resume Benchmark
-   (`cpi_router.so -> spl_token.so + spl_token_2022.so`)
-   ========================================================================= */
-
-static const char *k_cpi_bridge_glsl =
-    "#version 460\n"
-    "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
-    "layout(local_size_x = 32) in;\n"
-    "layout(push_constant) uniform BridgeCfg {\n"
-    "    uint laneCount, phase, rtrStride, childStride;\n"
-    "    uint rtrPrivBase, childPrivBase, childPatVecOff, cpiCost;\n"
-    "} bc;\n"
-    "layout(std430, binding = 0) buffer RouterLane { uint rtr_w[]; };\n"
-    "layout(std430, binding = 1) buffer ChildLane  { uint chd_w[]; };\n"
-    "// Router layout: seg0=src_spl(261B=66w@0), seg1=mint_spl(45w@66), seg2=dst_spl(66w@111),\n"
-    "// seg3=src_2022(278B=70w@177), seg4=mint_2022(94w@247), seg5=dst_2022(70w@341),\n"
-    "// seg6=auth(24w@411), seg7=p_spl(24w@435), seg8=p_2022(24w@459), seg9=ix(66B=17w@483)\n"
-    "// Child layout (classic): seg0(66w@0), seg1(45w@66), seg2(66w@111), seg3(24w@177), seg4_ix(15w@201)\n"
-    "// Child layout (2022):    seg0(70w@0), seg1(94w@70), seg2(70w@164), seg3(24w@234), seg4_ix(15w@258)\n"
-    "uint rIdx(uint lid, uint w) { return (lid & ~31u) * bc.rtrStride   + w * 32u + (lid & 31u); }\n"
-    "uint cIdx(uint lid, uint w) { return (lid & ~31u) * bc.childStride + w * 32u + (lid & 31u); }\n"
-    "uint rtrStackByte(uint lid, uint byteOff) {\n"
-    "    uint w = 32u + (byteOff >> 2), sh = (byteOff & 3u) * 8u;\n"
-    "    return (rtr_w[rIdx(lid, w)] >> sh) & 255u;\n"
-    "}\n"
-    "uint64_t rtrStackU64(uint lid, uint byteOff) {\n"
-    "    uint64_t v = 0ul;\n"
-    "    for (uint i = 0u; i < 8u; i++) v |= uint64_t(rtrStackByte(lid, byteOff + i)) << (i * 8u);\n"
-    "    return v;\n"
-    "}\n"
-    "void main() {\n"
-    "    uint lid = gl_GlobalInvocationID.x;\n"
-    "    if (lid >= bc.laneCount) return;\n"
-    "    if (bc.phase == 0u || bc.phase == 2u) {\n"
-    "        // Caller yielded ACO_STATUS_YIELD_CPI (241): marshal SolInstruction + writable accounts to child\n"
-    "        uint st = rtr_w[rIdx(lid, 1u)];\n"
-    "        if (st != 241u) { chd_w[cIdx(lid, 2u)] = 0u; chd_w[cIdx(lid, 3u)] = 0u; return; }\n"
-    "        int64_t cu = int64_t(uint64_t(rtr_w[rIdx(lid, 2u)]) | (uint64_t(rtr_w[rIdx(lid, 3u)]) << 32));\n"
-    "        cu -= int64_t(bc.cpiCost);\n"
-    "        uint64_t r1 = uint64_t(rtr_w[rIdx(lid, 6u)]) | (uint64_t(rtr_w[rIdx(lid, 7u)]) << 32);\n"
-    "        uint ixStkOff = uint(r1); // SolInstruction on router stack: data_addr at +24, data_len at +32\n"
-    "        uint dataStkOff = uint(rtrStackU64(lid, ixStkOff + 24u));\n"
-    "        chd_w[cIdx(lid, 0u)] = bc.childPatVecOff;\n"
-    "        chd_w[cIdx(lid, 1u)] = 255u;\n"
-    "        chd_w[cIdx(lid, 2u)] = uint(uint64_t(cu));\n"
-    "        chd_w[cIdx(lid, 3u)] = uint(uint64_t(cu) >> 32);\n"
-    "        bool hop2 = (bc.phase == 2u);\n"
-    "        uint rSrc = bc.rtrPrivBase + (hop2 ? 177u : 0u);\n"
-    "        uint cThree = hop2 ? (70u + 94u + 70u) : (66u + 45u + 66u);\n"
-    "        for (uint w = 0u; w < cThree; w++) chd_w[cIdx(lid, bc.childPrivBase + w)] = rtr_w[rIdx(lid, rSrc + w)];\n"
-    "        // Child receives 4 accounts (src, mint, dst, authority): set child num_accounts = 4!\n"
-    "        chd_w[cIdx(lid, bc.childPrivBase + 0u)] = 4u;\n"
-    "        chd_w[cIdx(lid, bc.childPrivBase + 1u)] = 0u;\n"
-    "        // Copy signer authority account (router seg6 @ word 411, 24 words) into child seg3\n"
-    "        for (uint w = 0u; w < 24u; w++) chd_w[cIdx(lid, bc.childPrivBase + cThree + w)] = rtr_w[rIdx(lid, bc.rtrPrivBase + 411u + w)];\n"
-    "        // Assemble child tail segment: rent_epoch(8B) + ix_len=10(8B) + cpi_ix(10B) + child_prog_id(32B)\n"
-    "        uint cIxBase = bc.childPrivBase + cThree + 24u;\n"
-    "        chd_w[cIdx(lid, cIxBase + 0u)] = 0u; chd_w[cIdx(lid, cIxBase + 1u)] = 0u;\n"
-    "        chd_w[cIdx(lid, cIxBase + 2u)] = 10u; chd_w[cIdx(lid, cIxBase + 3u)] = 0u;\n"
-    "        uint b0 = rtrStackByte(lid, dataStkOff + 0u) | (rtrStackByte(lid, dataStkOff + 1u) << 8) |\n"
-    "                  (rtrStackByte(lid, dataStkOff + 2u) << 16) | (rtrStackByte(lid, dataStkOff + 3u) << 24);\n"
-    "        uint b1 = rtrStackByte(lid, dataStkOff + 4u) | (rtrStackByte(lid, dataStkOff + 5u) << 8) |\n"
-    "                  (rtrStackByte(lid, dataStkOff + 6u) << 16) | (rtrStackByte(lid, dataStkOff + 7u) << 24);\n"
-    "        uint pkWordBase = bc.rtrPrivBase + (hop2 ? 459u : 435u) + 4u;\n"
-    "        uint pk0 = rtr_w[rIdx(lid, pkWordBase + 0u)];\n"
-    "        uint b2 = rtrStackByte(lid, dataStkOff + 8u) | (rtrStackByte(lid, dataStkOff + 9u) << 8) | (pk0 << 16);\n"
-    "        chd_w[cIdx(lid, cIxBase + 4u)] = b0;\n"
-    "        chd_w[cIdx(lid, cIxBase + 5u)] = b1;\n"
-    "        chd_w[cIdx(lid, cIxBase + 6u)] = b2;\n"
-    "        for (uint k = 0u; k < 7u; k++) {\n"
-    "            uint lo = rtr_w[rIdx(lid, pkWordBase + k)] >> 16;\n"
-    "            uint hi = rtr_w[rIdx(lid, pkWordBase + k + 1u)] << 16;\n"
-    "            chd_w[cIdx(lid, cIxBase + 7u + k)] = lo | hi;\n"
-    "        }\n"
-    "        chd_w[cIdx(lid, cIxBase + 14u)] = rtr_w[rIdx(lid, pkWordBase + 7u)] >> 16;\n"
-    "    } else {\n"
-    "        // Child finished: commit writable src & dst accounts + cu_left + child r0 back to caller continuation!\n"
-    "        if (rtr_w[rIdx(lid, 1u)] != 241u) return;\n"
-    "        uint cst = chd_w[cIdx(lid, 1u)];\n"
-    "        if (cst != 0u) { rtr_w[rIdx(lid, 1u)] = cst; return; }\n"
-    "        rtr_w[rIdx(lid, 2u)] = chd_w[cIdx(lid, 2u)];\n"
-    "        rtr_w[rIdx(lid, 3u)] = chd_w[cIdx(lid, 3u)];\n"
-    "        rtr_w[rIdx(lid, 4u)] = chd_w[cIdx(lid, 4u)];\n"
-    "        rtr_w[rIdx(lid, 5u)] = chd_w[cIdx(lid, 5u)];\n"
-    "        rtr_w[rIdx(lid, 31u)] += 1u; // vmCalls++\n"
-    "        rtr_w[rIdx(lid, 1u)] = 242u;  // CPI effects committed: caller is runnable (ACO_STATUS_YIELD_COLD)\n"
-    "        bool hop2 = (bc.phase == 3u);\n"
-    "        uint rSrc0 = bc.rtrPrivBase + (hop2 ? 177u : 0u),  cSrc0 = bc.childPrivBase;\n"
-    "        uint rDst0 = bc.rtrPrivBase + (hop2 ? 341u : 111u), cDst0 = bc.childPrivBase + (hop2 ? 164u : 111u);\n"
-    "        uint wLen  = hop2 ? 70u : 66u;\n"
-    "        for (uint w = 2u; w < wLen; w++) {\n"
-    "            rtr_w[rIdx(lid, rSrc0 + w)] = chd_w[cIdx(lid, cSrc0 + w)];\n"
-    "            rtr_w[rIdx(lid, rDst0 + w)] = chd_w[cIdx(lid, cDst0 + w)];\n"
-    "        }\n"
-    "    }\n"
-    "}\n";
-
-static void run_two_hop_cpi_suite(const aco_program_image_t *img_spl,
-                                  const aco_program_image_t *img_2022,
-                                  const aco_program_image_t *img_rtr,
-                                  VkPipeline                 t0_spl,
-                                  VkPipeline                 t1_spl,
-                                  VkPipeline                 t0_2022,
-                                  VkPipeline                 t1_2022,
-                                  VkPipeline                 t0_rtr,
-                                  VkPipeline                 t1_rtr,
-                                  int                        slim_tier1,
-                                  const host_sys_env_t      *env,
-                                  const char                *inc_dir) {
-  printf("\n=== Suite 2: Multi-Contract Two-Hop CPI Continuation Yield & Resume "
-         "(cpi_router.so -> spl_token.so + spl_token_2022.so) ===\n");
-
-  /* Compile bridge compute pipeline with its own 2-SSBO layout */
-  uint32_t *bspv = NULL;
-  size_t bspv_bytes = 0;
-  CHECK(aco_jit_compile_spirv(k_cpi_bridge_glsl, strlen(k_cpi_bridge_glsl),
-                              inc_dir, "glslangValidator", &bspv, &bspv_bytes, NULL) == ACO_JIT_SUCCESS);
-
-  VkDescriptorSetLayoutBinding bbinds[2] = {
-      {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-  };
-  VkDescriptorSetLayoutCreateInfo bdslci = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bbinds};
-  VkDescriptorSetLayout bdsl;
-  VK(vkCreateDescriptorSetLayout(g_vk.device, &bdslci, NULL, &bdsl));
-  VkPushConstantRange bpcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
-  VkPipelineLayoutCreateInfo bplci = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-      .setLayoutCount = 1, .pSetLayouts = &bdsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &bpcr};
-  VkPipelineLayout blayout;
-  VK(vkCreatePipelineLayout(g_vk.device, &bplci, NULL, &blayout));
-
-  VkShaderModuleCreateInfo bsm = {
-      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = bspv_bytes, .pCode = bspv};
-  VkShaderModule bmod;
-  VK(vkCreateShaderModule(g_vk.device, &bsm, NULL, &bmod));
-  VkComputePipelineCreateInfo bcp = {
-      .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage  = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = bmod, .pName = "main"},
-      .layout = blayout};
-  VkPipeline bpipe;
-  VK(vkCreateComputePipelines(g_vk.device, VK_NULL_HANDLE, 1, &bcp, NULL, &bpipe));
-  vkDestroyShaderModule(g_vk.device, bmod, NULL);
-  free(bspv);
-
-  VkDescriptorPoolSize bpsz = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
-  VkDescriptorPoolCreateInfo bdpci = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 1, .pPoolSizes = &bpsz};
-  VkDescriptorPool bdpool;
-  VK(vkCreateDescriptorPool(g_vk.device, &bdpci, NULL, &bdpool));
-  VkDescriptorSetLayout bdsls[2] = {bdsl, bdsl};
-  VkDescriptorSetAllocateInfo bdsai = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-      .descriptorPool = bdpool, .descriptorSetCount = 2, .pSetLayouts = bdsls};
-  VkDescriptorSet bdsets[2];
-  VK(vkAllocateDescriptorSets(g_vk.device, &bdsai, bdsets));
-
-  /* Build 3-program ProgArena: 0=spl_token, 1=spl_token_2022, 2=cpi_router */
-  const aco_program_image_t *progs[3] = {img_spl, img_2022, img_rtr};
-  vk_buf_t prog_buf = build_prog_arena(progs, 3, env);
-
-  /* Build 64 router patterns + 1 template child pattern each for spl_token & spl_token_2022 */
-  uint32_t n_rpats = 64u;
-  host_pattern_t *all_pats = (host_pattern_t *)calloc(n_rpats + 2u, sizeof(host_pattern_t));
-  CHECK(all_pats);
-
-  host_pattern_t *spl_tmpl  = build_token_transfer_patterns(img_spl,  env, 0, 1, NULL, 0u);
-  host_pattern_t *t22_tmpl  = build_token_transfer_patterns(img_2022, env, 1, 1, NULL, 0u);
-  all_pats[n_rpats + 0u]    = spl_tmpl[0]; all_pats[n_rpats + 0u].prog_idx = 0u;
-  all_pats[n_rpats + 1u]    = t22_tmpl[0]; all_pats[n_rpats + 1u].prog_idx = 1u;
-  free(spl_tmpl);
-  free(t22_tmpl);
-
-  uint8_t mint0_k[32], mint1_k[32], admin_k[32];
-  make_det_pubkey(mint0_k, 0x1100u, 0);
-  make_det_pubkey(mint1_k, 0x2200u, 0);
-  make_det_pubkey(admin_k, 0x9900u, 0);
-
-  uint8_t mint0_d[82], mint1_d[278];
-  memset(mint0_d, 0, sizeof(mint0_d));
-  mint0_d[0] = 1; memcpy(mint0_d + 4, admin_k, 32); write_u64_le(mint0_d + 36, 1000000000000ull);
-  mint0_d[44] = 6; mint0_d[45] = 1;
-
-  memset(mint1_d, 0, sizeof(mint1_d));
-  mint1_d[0] = 1; memcpy(mint1_d + 4, admin_k, 32); write_u64_le(mint1_d + 36, 1000000000000ull);
-  mint1_d[44] = 6; mint1_d[45] = 1; mint1_d[165] = 1;
-  write_u16_le(mint1_d + 166, 1); write_u16_le(mint1_d + 168, 108);
-  memcpy(mint1_d + 170, admin_k, 32); memcpy(mint1_d + 202, admin_k, 32);
-  write_u64_le(mint1_d + 250, 5000); write_u16_le(mint1_d + 258, 100);
-  write_u64_le(mint1_d + 268, 5000); write_u16_le(mint1_d + 276, 100);
-
-  uint64_t amt1_arr[64], amt2_arr[64];
-  for (uint32_t i = 0; i < n_rpats; i++) {
-    uint8_t s0_k[32], d0_k[32], s1_k[32], d1_k[32], au_k[32];
-    make_det_pubkey(s0_k, 0x6100u, i); make_det_pubkey(d0_k, 0x6200u, i);
-    make_det_pubkey(s1_k, 0x6300u, i); make_det_pubkey(d1_k, 0x6400u, i);
-    make_det_pubkey(au_k, 0x6500u, i);
-
-    uint8_t s0_d[165], d0_d[165], s1_d[182], d1_d[182];
-    memset(s0_d, 0, sizeof(s0_d)); memset(d0_d, 0, sizeof(d0_d));
-    memset(s1_d, 0, sizeof(s1_d)); memset(d1_d, 0, sizeof(d1_d));
-    memcpy(s0_d, mint0_k, 32); memcpy(s0_d + 32, au_k, 32); write_u64_le(s0_d + 64, 10000000ull); s0_d[108] = 1;
-    memcpy(d0_d, mint0_k, 32); memcpy(d0_d + 32, au_k, 32); write_u64_le(d0_d + 64, 2000000ull);  d0_d[108] = 1;
-    memcpy(s1_d, mint1_k, 32); memcpy(s1_d + 32, au_k, 32); write_u64_le(s1_d + 64, 10000000ull); s1_d[108] = 1;
-    s1_d[165] = 2; write_u16_le(s1_d + 166, 7); write_u16_le(s1_d + 170, 2); write_u16_le(s1_d + 172, 8);
-    memcpy(d1_d, mint1_k, 32); memcpy(d1_d + 32, au_k, 32); write_u64_le(d1_d + 64, 2000000ull);  d1_d[108] = 1;
-    d1_d[165] = 2; write_u16_le(d1_d + 166, 7); write_u16_le(d1_d + 170, 2); write_u16_le(d1_d + 172, 8);
-
-    amt1_arr[i] = 1000ull + (uint64_t)i * 137ull;
-    amt2_arr[i] = 2500ull + (uint64_t)i * 97ull;
-    uint8_t ix[18];
-    write_u64_le(ix + 0, amt1_arr[i]);
-    write_u64_le(ix + 8, amt2_arr[i]);
-    ix[16] = 6; ix[17] = 6;
-
-    acct_spec_t ac[9] = {
-        {.lamports=1488440, .data_len=165, .data=s0_d,    .is_signer=0, .is_writable=1, .executable=0},
-        {.lamports=1461600, .data_len=82,  .data=mint0_d, .is_signer=0, .is_writable=0, .executable=0},
-        {.lamports=1488440, .data_len=165, .data=d0_d,    .is_signer=0, .is_writable=1, .executable=0},
-        {.lamports=1574800, .data_len=182, .data=s1_d,    .is_signer=0, .is_writable=1, .executable=0},
-        {.lamports=2300000, .data_len=278, .data=mint1_d, .is_signer=0, .is_writable=0, .executable=0},
-        {.lamports=1574800, .data_len=182, .data=d1_d,    .is_signer=0, .is_writable=1, .executable=0},
-        {.lamports=10000000,.data_len=0,   .data=NULL,    .is_signer=1, .is_writable=0, .executable=0},
-        {.lamports=1,       .data_len=0,   .data=NULL,    .is_signer=0, .is_writable=0, .executable=1},
-        {.lamports=1,       .data_len=0,   .data=NULL,    .is_signer=0, .is_writable=0, .executable=1},
-    };
-    memcpy(ac[0].key, s0_k, 32);    memcpy(ac[0].owner, k_spl_token_id, 32);
-    memcpy(ac[1].key, mint0_k, 32); memcpy(ac[1].owner, k_spl_token_id, 32);
-    memcpy(ac[2].key, d0_k, 32);    memcpy(ac[2].owner, k_spl_token_id, 32);
-    memcpy(ac[3].key, s1_k, 32);    memcpy(ac[3].owner, k_token_2022_id, 32);
-    memcpy(ac[4].key, mint1_k, 32); memcpy(ac[4].owner, k_token_2022_id, 32);
-    memcpy(ac[5].key, d1_k, 32);    memcpy(ac[5].owner, k_token_2022_id, 32);
-    memcpy(ac[6].key, au_k, 32);
-    memcpy(ac[7].key, k_spl_token_id, 32);
-    memcpy(ac[8].key, k_token_2022_id, 32);
-
-    serialize_solana_pattern(&all_pats[i], 2u, 200000, 32768u, 0u, ac, 9, ix, 18, k_router_id);
-  }
-
-  packed_shared_t sh = build_shared_arena(all_pats, n_rpats + 2u);
-  vk_bind_buf(0, prog_buf);
-  vk_bind_buf(1, sh.buf);
-
-  const uint32_t lane_counts[] = {4096u, 16384u, 65536u};
-  for (size_t b = 0; b < 3; b++) {
-    uint32_t N = lane_counts[b];
-    uint32_t rtr_stk = 4096u, rtr_frm = 192u, rtr_priv = (sh.max_priv_words + 7u) & ~7u;
-    uint32_t rtr_stride = 32u + rtr_stk + rtr_frm + rtr_priv;
-
-    uint32_t chd_stk = 7168u, chd_frm = 96u, chd_priv = 280u, chd_heap = 8192u;
-    uint32_t chd_stride = 32u + chd_stk + chd_frm + chd_priv + chd_heap;
-
-    VkDeviceSize rtr_bytes = (VkDeviceSize)N * rtr_stride * 4ull;
-    VkDeviceSize chd_bytes = (VkDeviceSize)N * chd_stride * 4ull;
-    const VkMemoryPropertyFlags hcached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    vk_buf_t up_buf  = vk_alloc_buf(rtr_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hcached);
-    vk_buf_t rb_buf  = vk_alloc_buf(rtr_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hcached);
-    vk_buf_t rtr_dev = vk_alloc_buf(rtr_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    vk_buf_t chd_dev = vk_alloc_buf(chd_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-    /* Update bridge descriptor set: binding 0 = rtr_dev, binding 1 = chd_dev */
-    VkDescriptorBufferInfo bi0 = {rtr_dev.handle, 0, rtr_bytes}, bi1 = {chd_dev.handle, 0, chd_bytes};
-    VkWriteDescriptorSet bws[2] = {
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=bdsets[0], .dstBinding=0,
-         .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&bi0},
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=bdsets[0], .dstBinding=1,
-         .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&bi1},
-    };
-    vkUpdateDescriptorSets(g_vk.device, 2, bws, 0, NULL);
-
-    /* Also create a second VM descriptor set for child dispatches so both stay bound in 1 command buffer! */
-    VkDescriptorPoolSize vpsz = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6};
-    VkDescriptorPoolCreateInfo vdpci = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 1, .pPoolSizes = &vpsz};
-    VkDescriptorPool vdpool;
-    VK(vkCreateDescriptorPool(g_vk.device, &vdpci, NULL, &vdpool));
-    VkDescriptorSetLayout vdsls[2] = {g_vk.dsl, g_vk.dsl};
-    VkDescriptorSetAllocateInfo vdsai = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = vdpool, .descriptorSetCount = 2, .pSetLayouts = vdsls};
-    VkDescriptorSet vdsets[2];
-    VK(vkAllocateDescriptorSets(g_vk.device, &vdsai, vdsets));
-
-    VkDescriptorBufferInfo pbi = {prog_buf.handle, 0, prog_buf.size}, sbi = {sh.buf.handle, 0, sh.buf.size};
-    VkWriteDescriptorSet vws[6] = {
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=vdsets[0], .dstBinding=0, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&pbi},
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=vdsets[0], .dstBinding=1, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&sbi},
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=vdsets[0], .dstBinding=2, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&bi0},
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=vdsets[1], .dstBinding=0, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&pbi},
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=vdsets[1], .dstBinding=1, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&sbi},
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=vdsets[1], .dstBinding=2, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&bi1},
-    };
-    vkUpdateDescriptorSets(g_vk.device, 6, vws, 0, NULL);
-
-    memset(up_buf.map, 0, rtr_bytes);
-    for (uint32_t i = 0; i < N; i++) {
-      populate_lane_input(up_buf.map, i, rtr_stride, 32u + rtr_stk + rtr_frm, all_pats, i % n_rpats, &sh);
-    }
-
-    double t0_ms = 0.0, t1_ms = 0.0;
-    uint64_t cu_per_tx = 0;
-
-    for (int tier = 0; tier < 2; tier++) {
-      VkPipeline p_rtr  = tier ? t1_rtr  : t0_rtr;
-      VkPipeline p_spl  = tier ? t1_spl  : t0_spl;
-      VkPipeline p_2022 = tier ? t1_2022 : t0_2022;
-      /* Cold fallback of each stage: its own Tier-0 for a slim Tier-1, itself otherwise */
-      VkPipeline c_rtr  = (tier && slim_tier1) ? t0_rtr  : p_rtr;
-      VkPipeline c_spl  = (tier && slim_tier1) ? t0_spl  : p_spl;
-      VkPipeline c_2022 = (tier && slim_tier1) ? t0_2022 : p_2022;
-      double samples[11];
-
-      for (unsigned rep = 0; rep <= 11; rep++) {
-        VkCommandBufferBeginInfo cbbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        VK(vkBeginCommandBuffer(g_vk.cmd, &cbbi));
-        vkCmdResetQueryPool(g_vk.cmd, g_vk.queries, 0, 2);
-        VkBufferCopy cp = {0, 0, rtr_bytes};
-        vkCmdCopyBuffer(g_vk.cmd, up_buf.handle, rtr_dev.handle, 1, &cp);
-        vkCmdFillBuffer(g_vk.cmd, chd_dev.handle, 0, VK_WHOLE_SIZE, 0);
-        VkMemoryBarrier mb = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                              .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                              .dstAccessMask=VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-
-        vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 0);
-
-        aco_push_config_t rcfg_start  = {N, 0, rtr_stk, rtr_priv, 0,        rtr_frm, 0, (2u << 16) | ACO_DISPATCH_FLAG_YIELD_ON_CPI};
-        aco_push_config_t rcfg_resume = {N, 0, rtr_stk, rtr_priv, 0,        rtr_frm, 0, (2u << 16) | ACO_DISPATCH_FLAG_YIELD_ON_CPI | ACO_DISPATCH_FLAG_RESUME};
-        aco_push_config_t ccfg_spl    = {N, 0, chd_stk, chd_priv, chd_heap, chd_frm, 0, (0u << 16)};
-        aco_push_config_t ccfg_2022   = {N, 0, chd_stk, chd_priv, chd_heap, chd_frm, 0, (1u << 16)};
-
-        uint32_t b_p0[8] = {N, 0u, rtr_stride, chd_stride, 32u + rtr_stk + rtr_frm, 32u + chd_stk + chd_frm, sh.pat_vec_offs[n_rpats + 0u], 947u};
-        uint32_t b_p1[8] = {N, 1u, rtr_stride, chd_stride, 32u + rtr_stk + rtr_frm, 32u + chd_stk + chd_frm, 0u, 0u};
-        uint32_t b_p2[8] = {N, 2u, rtr_stride, chd_stride, 32u + rtr_stk + rtr_frm, 32u + chd_stk + chd_frm, sh.pat_vec_offs[n_rpats + 1u], 948u};
-        uint32_t b_p3[8] = {N, 3u, rtr_stride, chd_stride, 32u + rtr_stk + rtr_frm, 32u + chd_stk + chd_frm, 0u, 0u};
-
-        #define STEP_BARRIER() vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL)
-
-        /* One VM stage: the tier under test, then (for a slim Tier-1) its Tier-0 resuming whatever
-           the hot shader parked at ACO_STATUS_YIELD_COLD, so every lane reaches its CPI yield or exit. */
-        #define VM_STAGE(pipe_, cold_, dset_, cfg_) do {                                              \
-          vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, (pipe_));                       \
-          vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.layout, 0, 1, (dset_), 0, NULL); \
-          vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, (cfg_));      \
-          vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);                                             \
-          if ((cold_) != (pipe_)) {                                                                   \
-            aco_push_config_t cres_ = *(cfg_);                                                        \
-            cres_.flags_and_prog |= ACO_DISPATCH_FLAG_RESUME;                                         \
-            STEP_BARRIER();                                                                           \
-            vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, (cold_));                     \
-            vkCmdPushConstants(g_vk.cmd, g_vk.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &cres_);    \
-            vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);                                           \
-          }                                                                                           \
-        } while (0)
-        #define BRIDGE_STAGE(pc_) do {                                                                \
-          vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bpipe);                         \
-          vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blayout, 0, 1, &bdsets[0], 0, NULL); \
-          vkCmdPushConstants(g_vk.cmd, blayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, (pc_));           \
-          vkCmdDispatch(g_vk.cmd, (N + 31u) / 32u, 1, 1);                                             \
-        } while (0)
-
-        /* 1. Router entry -> yields at Hop 1 CPI */
-        VM_STAGE(p_rtr, c_rtr, &vdsets[0], &rcfg_start);
-        STEP_BARRIER();
-        /* 2. Bridge marshal Hop 1 -> spl_token.so -> Bridge commit Hop 1 */
-        BRIDGE_STAGE(b_p0);
-        STEP_BARRIER();
-        VM_STAGE(p_spl, c_spl, &vdsets[1], &ccfg_spl);
-        STEP_BARRIER();
-        BRIDGE_STAGE(b_p1);
-        STEP_BARRIER();
-        /* 3. Router RESUME #1 -> prepares Hop 2 & yields at Hop 2 CPI */
-        VM_STAGE(p_rtr, c_rtr, &vdsets[0], &rcfg_resume);
-        STEP_BARRIER();
-        /* 4. Bridge marshal Hop 2 -> spl_token_2022.so -> Bridge commit Hop 2 */
-        BRIDGE_STAGE(b_p2);
-        STEP_BARRIER();
-        VM_STAGE(p_2022, c_2022, &vdsets[1], &ccfg_2022);
-        STEP_BARRIER();
-        BRIDGE_STAGE(b_p3);
-        STEP_BARRIER();
-        /* 5. Router RESUME #2 -> returns r0=0 & commits! */
-        VM_STAGE(p_rtr, c_rtr, &vdsets[0], &rcfg_resume);
-        #undef VM_STAGE
-        #undef BRIDGE_STAGE
-
-        vkCmdWriteTimestamp(g_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vk.queries, 1);
-
-        VkMemoryBarrier mb_out = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                  .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,
-                                  .dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT};
-        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb_out, 0, NULL, 0, NULL);
-        vkCmdCopyBuffer(g_vk.cmd, rtr_dev.handle, rb_buf.handle, 1, &cp);
-        VkMemoryBarrier mb_h = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
-                                .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
-        vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb_h, 0, NULL, 0, NULL);
-        VK(vkEndCommandBuffer(g_vk.cmd));
-
-        VkSubmitInfo si = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&g_vk.cmd};
-        VK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
-        VK(vkQueueWaitIdle(g_vk.queue));
-
-        uint64_t stamps[2];
-        VK(vkGetQueryPoolResults(g_vk.device, g_vk.queries, 0, 2, sizeof(stamps), stamps, 8,
-                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-        double kms = ((stamps[1] - stamps[0]) & g_vk.stamp_mask) * 1e-6 *
-                     (double)g_vk.props.limits.timestampPeriod;
-        if (rep > 0) samples[rep - 1] = kms;
-
-        if (rep == 0) {
-          for (uint32_t i = 0; i < N; i++) {
-            uint32_t p = i % n_rpats;
-            uint32_t st  = rb_buf.map[lane_idx_host(i, rtr_stride, 1u)];
-            int64_t  cuL = (int64_t)((uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, 2u)] |
-                                     ((uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, 3u)] << 32));
-            uint64_t r0  = (uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, 4u)] |
-                           ((uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, 5u)] << 32);
-            uint32_t inv = rb_buf.map[lane_idx_host(i, rtr_stride, 31u)];
-            if (!(st == 0u && r0 == 0ull && inv == 3u && cuL > 190000)) {
-              fprintf(stderr, "2-HOP CPI MISMATCH tier=%d lane=%u: st=%u r0=0x%" PRIx64 " inv=%u cuL=%" PRId64 " pc=%u\n",
-                      tier, i, st, r0, inv, cuL, rb_buf.map[lane_idx_host(i, rtr_stride, 26u)]);
-            }
-            CHECK(st == 0u && r0 == 0ull && inv == 3u && cuL > 190000);
-            if (i == 0) cu_per_tx = (uint64_t)(200000 - cuL);
-
-            /* Verify both SPL Token & Token-2022 balances + withheld fee! */
-            uint32_t zp = 32u + rtr_stk + rtr_frm;
-            uint64_t s0_bal = (uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, zp + 40u)] |
-                              ((uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, zp + 41u)] << 32);
-            uint64_t d0_bal = (uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, zp + 111u + 40u)] |
-                              ((uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, zp + 111u + 41u)] << 32);
-            uint64_t s1_bal = (uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, zp + 177u + 40u)] |
-                              ((uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, zp + 177u + 41u)] << 32);
-            uint64_t d1_bal = (uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, zp + 341u + 40u)] |
-                              ((uint64_t)rb_buf.map[lane_idx_host(i, rtr_stride, zp + 341u + 41u)] << 32);
-            /* withheld_amount at byte offset 8+88+174 = 270 -> bytes 2..3 of word 67 and bytes 0..5 of words 68..69 */
-            uint8_t wh_bytes[8];
-            for (uint32_t wb = 0; wb < 8u; wb++) {
-              uint32_t bo = 270u + wb;
-              uint32_t wd = rb_buf.map[lane_idx_host(i, rtr_stride, zp + 341u + (bo >> 2))];
-              wh_bytes[wb] = (uint8_t)(wd >> ((bo & 3u) * 8u));
-            }
-            uint64_t fee = (amt2_arr[p] * 100ull + 9999ull) / 10000ull;
-            if (fee > 5000ull) fee = 5000ull;
-            CHECK(s0_bal == 10000000ull - amt1_arr[p] && d0_bal == 2000000ull + amt1_arr[p]);
-            CHECK(s1_bal == 10000000ull - amt2_arr[p] && d1_bal == 2000000ull + amt2_arr[p] - fee);
-            CHECK(read_u64_le(wh_bytes) == fee);
-          }
-        }
-        #undef STEP_BARRIER
-      }
-      if (tier == 0) t0_ms = median_ms(samples, 11);
-      else           t1_ms = median_ms(samples, 11);
-    }
-
-    double tot_gcu = (double)N * (double)cu_per_tx * 1e-9;
-    printf("[2-HOP CPI] txs=%6u (vm_calls=%6u, %4" PRIu64 " CU/tx) | Tier0=%.4f ms (%6.2f GCU/s) | "
-           "Tier1-ACO=%.4f ms (%6.2f GCU/s, %5.1fk tx/s) | Speedup=%.2fx | mismatches=0/%u\n",
-           N, N * 3u, cu_per_tx, t0_ms, tot_gcu * 1000.0 / t0_ms,
-           t1_ms, tot_gcu * 1000.0 / t1_ms, (double)N / t1_ms, t0_ms / t1_ms, N);
-
-    vkDestroyDescriptorPool(g_vk.device, vdpool, NULL);
-    vk_free_buf(&chd_dev);
-    vk_free_buf(&rtr_dev);
-    vk_free_buf(&rb_buf);
-    vk_free_buf(&up_buf);
-  }
-
-  free_packed_shared(&sh);
-  vk_free_buf(&prog_buf);
-  free_patterns(all_pats, n_rpats + 2u);
-  vkDestroyDescriptorPool(g_vk.device, bdpool, NULL);
-  vkDestroyPipeline(g_vk.device, bpipe, NULL);
-  vkDestroyPipelineLayout(g_vk.device, blayout, NULL);
-  vkDestroyDescriptorSetLayout(g_vk.device, bdsl, NULL);
-}
-
-/* =========================================================================
    Suite 3: Cold-Fallback, Mid-Block Out-Of-CU, & Host Yield/Resume Suite
    ========================================================================= */
 
@@ -3464,7 +2653,7 @@ static void run_cold_fallback_and_yield_suite(const aco_program_image_t *img_202
   /* 2. Explicit Host Yield-on-Cold + Resume Verification (`ACO_DISPATCH_FLAG_YIELD_ON_COLD`) */
   uint32_t N = 256u, stk_w = 8192u, hp_w = 8192u, frm_w = 192u;
   uint32_t priv_w = (sh.max_priv_words + 7u) & ~7u;
-  uint32_t stride = 32u + stk_w + frm_w + priv_w + hp_w;
+  uint32_t stride = ACO_LANE_HDR_WORDS + stk_w + frm_w + priv_w + hp_w;
   VkDeviceSize lbytes = (VkDeviceSize)N * stride * 4ull;
   vk_buf_t lbuf = vk_alloc_buf(lbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -3475,7 +2664,7 @@ static void run_cold_fallback_and_yield_suite(const aco_program_image_t *img_202
   vk_bind_buf(2, lbuf);
   memset(lbuf.map, 0, lbytes);
   for (uint32_t i = 0; i < N; i++) {
-    populate_lane_input(lbuf.map, i, stride, 32u + stk_w + frm_w, pats, i % n_cases, &sh);
+    populate_lane_input(lbuf.map, i, stride, ACO_LANE_HDR_WORDS + stk_w + frm_w, pats, i % n_cases, &sh);
   }
 
   /* Pass 1: Run Tier-1 with ACO_DISPATCH_FLAG_YIELD_ON_COLD -> cold paths yield ACO_STATUS_YIELD_COLD (242)! */
@@ -3520,10 +2709,10 @@ static void run_cold_fallback_and_yield_suite(const aco_program_image_t *img_202
   for (uint32_t i = 0; i < N; i++) {
     if (saved_done[lane_idx_host(i, stride, 1u)] != ACO_STATUS_YIELD_COLD) {
       /* Verify Tier-1 finished lanes directly from Pass 1 */
-      verify_lane_output(saved_done, i, i, stride, 32u + stk_w + frm_w, 0, pats, i % n_cases, &sh);
+      verify_lane_output(saved_done, i, i, stride, ACO_LANE_HDR_WORDS + stk_w + frm_w, 0, pats, i % n_cases, &sh);
     } else {
       /* Verify resumed cold-yield lanes after Pass 2 continuation resume! */
-      verify_lane_output(lbuf.map, i, i, stride, 32u + stk_w + frm_w, 0, pats, i % n_cases, &sh);
+      verify_lane_output(lbuf.map, i, i, stride, ACO_LANE_HDR_WORDS + stk_w + frm_w, 0, pats, i % n_cases, &sh);
     }
   }
   printf("[HOST YIELD/RESUME] %u/%u cold/low-fuel lanes yielded ACO_STATUS_YIELD_COLD & resumed bit-exact (0 mismatches) PASS\n",
@@ -3683,6 +2872,8 @@ typedef struct {
   packed_shared_t            sh;
 } span_contract_t;
 
+static int g_span_policy = -1; /* `--span-policy 0|1|2`: run one of the three policies (default: all) */
+
 static void run_24_block_span_suite(span_contract_t *contracts,
                                     uint32_t         n_contracts,
                                     const char      *inc_dir) {
@@ -3698,6 +2889,7 @@ static void run_24_block_span_suite(span_contract_t *contracts,
      - Block 14:      COLD DEPLOY of dammHkt7jm Meteora DAMM (191,617 slots, 1.73 MB) + AMM volatility spike!
      - Blocks 15..23: Heavy multi-DEX + Token-2022 + SPL Token mixed mainnet load! */
   for (int mode = 0; mode < 3; mode++) {
+    if (g_span_policy >= 0 && mode != g_span_policy) continue;
     const char *mode_name = (mode == 0) ? "Pure Tier-0 GPU Interpreter"
                           : (mode == 1) ? "Zero-Stall Async 2-Tier (Tier0 -> bg pthread ACO)"
                                         : "All-Warm Tier-1 Mesa-ACO";
@@ -4197,7 +3389,7 @@ static void spec_capture_run(VkPipeline             pipe,
                              uint32_t               flags,
                              uint32_t              *rec) {
   uint32_t priv_words = (sh->max_priv_words + 7u) & ~7u;
-  uint32_t zone_priv  = 32u + stack_words + frame_words;
+  uint32_t zone_priv  = ACO_LANE_HDR_WORDS + stack_words + frame_words;
   uint32_t stride     = zone_priv + priv_words + heap_words;
   uint32_t rec_words  = SPEC_REC_HDR + priv_words;
   uint32_t padded     = (n_lanes + 31u) & ~31u;
@@ -4245,7 +3437,7 @@ static void spec_capture_run(VkPipeline             pipe,
     for (uint32_t w = 0; w < 32u; w++) r[w] = lbuf.map[lane_idx_host(i, stride, w)];
     /* Everything else the lane owns (stack, frames, private segments, heap) + heapTop/retLen word */
     uint64_t h = 0xcbf29ce484222325ull ^ r[29];
-    for (uint32_t w = 32u; w < stride; w++) {
+    for (uint32_t w = ACO_LANE_HDR_WORDS; w < stride; w++) {
       h = (h ^ lbuf.map[lane_idx_host(i, stride, w)]) * 0x100000001b3ull;
     }
     r[32] = (uint32_t)h;
@@ -4370,7 +3562,7 @@ static void spec_paired_round(spec_cfg_t            *cfgs,
                               uint32_t               round,
                               double                *out_med) {
   uint32_t priv_words = (sh->max_priv_words + 7u) & ~7u;
-  uint32_t zone_priv  = 32u + stack_words + frame_words;
+  uint32_t zone_priv  = ACO_LANE_HDR_WORDS + stack_words + frame_words;
   uint32_t stride     = zone_priv + priv_words + heap_words;
   uint32_t padded     = (n_lanes + 31u) & ~31u;
   VkDeviceSize lbytes = (VkDeviceSize)padded * stride * 4ull;
@@ -4738,8 +3930,8 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
   uint32_t priv_words = (sh.max_priv_words + 7u) & ~7u;
   uint32_t rec_words = SPEC_REC_HDR + priv_words;
   printf("[SPEC] lane layout: stack_words=%u frame_words=%u priv_words=%u heap_words=%u stride=%u words (%u B/lane)\n",
-         stack_words, frame_words, priv_words, heap_words, 32u + stack_words + frame_words + priv_words + heap_words,
-         4u * (32u + stack_words + frame_words + priv_words + heap_words));
+         stack_words, frame_words, priv_words, heap_words, ACO_LANE_HDR_WORDS + stack_words + frame_words + priv_words + heap_words,
+         4u * (ACO_LANE_HDR_WORDS + stack_words + frame_words + priv_words + heap_words));
 
   /* 6. Parity: every configuration vs the host reference and vs base-static, lane by lane */
   uint32_t *census = (uint32_t *)malloc((size_t)parity_lanes * rec_words * sizeof(uint32_t));
@@ -4928,8 +4120,7 @@ static int run_trjspec_bench(int argc, char **argv, const char *inc_dir) {
 
 /* Suite selection: `--suites <letters>` (default: all that their inputs allow).
      t spl_token   f spl_token_2022 (fee)   d dammHkt7jm   p raydium_cpmm (crypto service)
-     c two-hop CPI k cold fallback / yield / return data   s 24-block span
-     q shared-base quote batches */
+     k cold fallback / yield / return data   s 24-block span */
 static const char *g_suites = NULL;
 static int g_compile_only = 0; /* `--compile-only`: build every pipeline the inputs allow, run nothing */
 static int want_suite(char ch) { return !g_compile_only && (!g_suites || strchr(g_suites, ch) != NULL); }
@@ -4976,7 +4167,6 @@ int main(int argc, char **argv) {
   setbuf(stdout, NULL);
   const char *corpus_dir  = "../../corpus/mainnet";
   const char *records_dir = NULL;
-  const char *router_elf  = NULL;
   const char *trjitt_lib  = NULL;
   const char *inc_dir     = ".";
   int         hybrid      = 0;       /* Tier-1 with the in-shader cold interpreter instead of slim + chained Tier-0 */
@@ -4987,12 +4177,12 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--corpus") == 0 && i + 1 < argc)         corpus_dir     = argv[++i];
     else if (strcmp(argv[i], "--records") == 0 && i + 1 < argc)   records_dir    = argv[++i];
-    else if (strcmp(argv[i], "--router") == 0 && i + 1 < argc)    router_elf     = argv[++i];
     else if (strcmp(argv[i], "--trjitt") == 0 && i + 1 < argc)    trjitt_lib     = argv[++i];
     else if (strcmp(argv[i], "--include") == 0 && i + 1 < argc)   inc_dir        = argv[++i];
     else if (strcmp(argv[i], "--dump-spv") == 0 && i + 1 < argc)  g_dump_spv_dir = argv[++i];
     else if (strcmp(argv[i], "--suites") == 0 && i + 1 < argc)    g_suites       = argv[++i];
     else if (strcmp(argv[i], "--max-lanes") == 0 && i + 1 < argc) max_lanes      = (uint32_t)strtoul(argv[++i], NULL, 10);
+    else if (strcmp(argv[i], "--span-policy") == 0 && i + 1 < argc) g_span_policy = atoi(argv[++i]);
     else if (strcmp(argv[i], "--hybrid") == 0)                    hybrid         = 1;
     else if (strcmp(argv[i], "--compile-only") == 0)              g_compile_only = 1;
     else if (strcmp(argv[i], "--stat-comp") == 0 && i + 1 < argc) stat_comp      = argv[++i];
@@ -5046,8 +4236,8 @@ int main(int argc, char **argv) {
   CHECK(aco_jit_load_elf(b_2022, sz_2022, k_token_2022_id, &img_2022) == ACO_JIT_SUCCESS);
 
   aco_profile_t prof_spl, prof_2022;
-  host_pattern_t *pats_spl  = build_token_transfer_patterns(&img_spl,  &env, 0, 256u, &prof_spl, 0u);
-  host_pattern_t *pats_2022 = build_token_transfer_patterns(&img_2022, &env, 1, 256u, &prof_2022, 0u);
+  host_pattern_t *pats_spl  = build_token_transfer_patterns(&img_spl,  &env, 0, 256u, &prof_spl);
+  host_pattern_t *pats_2022 = build_token_transfer_patterns(&img_2022, &env, 1, 256u, &prof_2022);
 
   printf("\n=== Suite 1: Shader Compilation & High-Occupancy Mainnet Contract Throughput (Tier-1 %s) ===\n",
          slim ? "slim hot + chained Tier-0 cold fallback" : "hybrid with in-shader cold interpreter");
@@ -5112,7 +4302,7 @@ int main(int argc, char **argv) {
   packed_shared_t     sh_damm = {0}, sh_cpmm = {0};
   int                 have_records = (records_dir && *records_dir);
 
-  if (have_records && (g_compile_only || want_suite('d') || want_suite('s') || want_suite('q'))) {
+  if (have_records && (g_compile_only || want_suite('d') || want_suite('s'))) {
     char p_damm[512];
     snprintf(p_damm, sizeof(p_damm), "%s/elf/dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN.so", records_dir);
     size_t sz_damm = 0;
@@ -5165,7 +4355,7 @@ int main(int argc, char **argv) {
     free(b_damm);
   }
 
-  if (have_records && (g_compile_only || want_suite('p') || want_suite('s') || want_suite('q'))) {
+  if (have_records && (g_compile_only || want_suite('p') || want_suite('s'))) {
     char p_cpmm[512];
     snprintf(p_cpmm, sizeof(p_cpmm), "%s/elf/CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C.so", records_dir);
     size_t sz_cpmm = 0;
@@ -5194,8 +4384,8 @@ int main(int argc, char **argv) {
       for (size_t bi = 0; bi < 2; bi++) {
         uint32_t n = cpmm_sizes[bi];
         if (n > max_lanes) break;
-        gpu_bench_res_t r0 = run_gpu_batch_bench(t0_cpmm, crypto_pipe, VK_NULL_HANDLE, pbuf_cpmm, &sh_cpmm, pats_cpmm, n_cpmm, n, 24576u, 8192u, 460u, 0u, 0u, 7u);
-        gpu_bench_res_t r1 = run_gpu_batch_bench(t1_cpmm, crypto_pipe, fb_cpmm,        pbuf_cpmm, &sh_cpmm, pats_cpmm, n_cpmm, n, 24576u, 8192u, 460u, 0u, 0u, 7u);
+        gpu_bench_res_t r0 = run_gpu_batch_bench(t0_cpmm, crypto_pipe, VK_NULL_HANDLE, pbuf_cpmm, &sh_cpmm, pats_cpmm, n_cpmm, n, 24576u, 8192u, 632u, 0u, 0u, 7u);
+        gpu_bench_res_t r1 = run_gpu_batch_bench(t1_cpmm, crypto_pipe, fb_cpmm,        pbuf_cpmm, &sh_cpmm, pats_cpmm, n_cpmm, n, 24576u, 8192u, 632u, 0u, 0u, 7u);
         double c1 = (jit_cpmm && n <= 4096u) ? bench_cpu_threads(jit_cpmm, &img_cpmm, &env, pats_cpmm, n_cpmm, n, 1, 3) : 0.0;
         double c8 = (jit_cpmm && n <= 4096u) ? bench_cpu_threads(jit_cpmm, &img_cpmm, &env, pats_cpmm, n_cpmm, n, 8, 3) : 0.0;
         print_bench_pair("raydium_cpmm.so(PDA)", n, &r0, &r1, c1, c8, 1);
@@ -5203,101 +4393,6 @@ int main(int argc, char **argv) {
       if (jit_cpmm) g_trjitt.free_prog(jit_cpmm);
     }
     free(b_cpmm);
-  }
-
-  /* Suite Q: shared-base quote batches (32 B/lane each way) against the full-arena path */
-  if (want_suite('q')) {
-    printf("\n=== Suite Q: Shared-Base Quote Batches (records in, lanes built on-device, receipts out) ===\n");
-    VkPipeline qio = compile_quote_io_pipeline(inc_dir);
-    enum { Q_TMPL = 16, Q_AMTS = 16 };
-    for (int which = 0; which < 2; which++) {
-      const aco_program_image_t *img = which ? &img_2022 : &img_spl;
-      const char *name = which ? "spl_token_2022.so(fee)" : "spl_token.so";
-      VkPipeline t0 = which ? t0_2022 : t0_spl, t1 = which ? t1_2022 : t1_spl;
-      VkPipeline fb = which ? fb_2022 : fb_spl;
-      vk_buf_t pbuf = which ? pbuf_2022 : pbuf_spl;
-      uint32_t stk = which ? 8192u : 3072u, hp = which ? 8192u : 0u, frm = which ? 192u : 96u;
-
-      /* 16 account sets x 16 amounts. A quote names row t's first pattern as its template and
-         patches the amount; the pattern with that amount baked in gives the expected result. */
-      host_pattern_t *qp = build_token_transfer_patterns(img, &env, which, Q_TMPL * Q_AMTS, NULL, Q_AMTS);
-      packed_shared_t qsh = build_shared_arena(qp, Q_TMPL * Q_AMTS);
-      quote_case_t cases[Q_TMPL * Q_AMTS];
-      for (uint32_t c = 0; c < Q_TMPL * Q_AMTS; c++) {
-        uint32_t t = c / Q_AMTS, a = c % Q_AMTS, tp = t * Q_AMTS;
-        /* amount = bytes 1..8 of the instruction data, which starts 16 bytes into the tail segment (4) */
-        uint32_t amt_byte = qsh.seg_priv_word_offs[tp * qsh.max_segs + 4u] * 4u + (qp[tp].segs[4].v_off & 3u) + 16u + 1u;
-        cases[c] = (quote_case_t){
-            .tmpl_pat   = tp,
-            .expect_pat = c,
-            .patch_info = (ACO_QUOTE_PATCH_U64_0 << 24) | amt_byte,
-            .arg0       = token_pattern_amount(a),
-        };
-      }
-      const uint32_t qsizes[] = {4096u, 16384u, 65536u};
-      for (size_t bi = 0; bi < 3; bi++) {
-        uint32_t n = qsizes[bi];
-        if (n > max_lanes) break;
-        gpu_bench_res_t f0 = run_gpu_batch_bench(t0, VK_NULL_HANDLE, VK_NULL_HANDLE, pbuf, &qsh, qp, Q_TMPL * Q_AMTS, n, stk, hp, frm, 0u, 0u, 5u);
-        gpu_bench_res_t f1 = run_gpu_batch_bench(t1, VK_NULL_HANDLE, fb,             pbuf, &qsh, qp, Q_TMPL * Q_AMTS, n, stk, hp, frm, 0u, 0u, 5u);
-        /* A quote batch keeps all its lanes in one arena; the full-arena path splits instead */
-        if ((uint64_t)n * (f1.lane_bytes + 32ull) > (3700ull << 20)) {
-          printf("[QUOTE] %-22s n=%6u | skipped: %u B/lane needs more than one storage buffer\n", name, n, f1.lane_bytes);
-          continue;
-        }
-        quote_bench_res_t q0 = run_gpu_quote_bench(t0, VK_NULL_HANDLE, VK_NULL_HANDLE, qio, pbuf, &qsh, qp, cases, Q_TMPL * Q_AMTS, n, stk, hp, frm, 0u, 9u);
-        quote_bench_res_t q1 = run_gpu_quote_bench(t1, VK_NULL_HANDLE, fb,             qio, pbuf, &qsh, qp, cases, Q_TMPL * Q_AMTS, n, stk, hp, frm, 0u, 9u);
-        print_quote_line(name, n, "Tier0", &q0, &f0);
-        print_quote_line(name, n, "Tier1", &q1, &f1);
-      }
-      free_packed_shared(&qsh);
-      free_patterns(qp, Q_TMPL * Q_AMTS);
-    }
-
-    /* Captured DeFi calls: each of the working-set patterns is a template run as captured (no patch) */
-    for (int which = 0; which < 2; which++) {
-      if (which == 0 ? !has_damm : !has_cpmm) continue;
-      const char *name = which ? "raydium_cpmm.so(PDA)" : "dammHkt7jm(Meteora)";
-      VkPipeline t0 = which ? t0_cpmm : t0_damm, t1 = which ? t1_cpmm : t1_damm;
-      VkPipeline fb = slim ? t0 : VK_NULL_HANDLE;
-      VkPipeline cp = which ? crypto_pipe : VK_NULL_HANDLE;
-      vk_buf_t pbuf = which ? pbuf_cpmm : pbuf_damm;
-      packed_shared_t *qsh = which ? &sh_cpmm : &sh_damm;
-      host_pattern_t *qp = which ? pats_cpmm : pats_damm;
-      uint32_t np = which ? n_cpmm : 64u, frm = which ? 460u : 384u, cow = which ? 0u : 32u;
-      quote_case_t cases[64];
-      for (uint32_t c = 0; c < np; c++) cases[c] = (quote_case_t){.tmpl_pat = c, .expect_pat = c};
-      const uint32_t qsizes[] = {4096u, 16384u};
-      for (size_t bi = 0; bi < 2; bi++) {
-        uint32_t n = qsizes[bi];
-        if (n > max_lanes) break;
-        gpu_bench_res_t f1 = run_gpu_batch_bench(t1, cp, fb, pbuf, qsh, qp, np, n, 24576u, 8192u, frm, cow, 0u, 3u);
-        quote_bench_res_t q1 = run_gpu_quote_bench(t1, cp, fb, qio, pbuf, qsh, qp, cases, np, n, 24576u, 8192u, frm, cow, 5u);
-        print_quote_line(name, n, "Tier1", &q1, &f1);
-      }
-    }
-    vkDestroyPipeline(g_vk.device, qio, NULL);
-  }
-
-  /* Suite 2: Multi-Contract Two-Hop CPI Continuation Yield & Resume */
-  if ((g_compile_only || want_suite('c')) && router_elf && *router_elf) {
-    size_t sz_rtr = 0;
-    uint8_t *b_rtr = read_binary_file(router_elf, &sz_rtr);
-    CHECK(b_rtr);
-    aco_program_image_t img_rtr;
-    CHECK(aco_jit_load_elf(b_rtr, sz_rtr, k_router_id, &img_rtr) == ACO_JIT_SUCCESS);
-    VkPipeline t0_rtr = compile_aco_pipeline(&img_rtr, NULL, ACO_EMIT_TIER0_INTERP,  0,   1,      0, 0, inc_dir, "cpi_router.so", NULL, NULL, NULL);
-    VkPipeline t1_rtr = compile_aco_pipeline(&img_rtr, NULL, ACO_EMIT_TIER1_ACO_HOT, hot_budget ? hot_budget : 512, hybrid, 0, 0, inc_dir, "cpi_router.so", NULL, NULL, NULL);
-
-    if (!g_compile_only) {
-      run_two_hop_cpi_suite(&img_spl, &img_2022, &img_rtr, t0_spl, t1_spl, t0_2022, t1_2022,
-                            t0_rtr, t1_rtr, slim, &env, inc_dir);
-    }
-
-    vkDestroyPipeline(g_vk.device, t0_rtr, NULL);
-    vkDestroyPipeline(g_vk.device, t1_rtr, NULL);
-    aco_jit_free_image(&img_rtr);
-    free(b_rtr);
   }
 
   /* Suite 3: Cold-Fallback, Mid-Block OOC, & Host Continuation Yield/Resume */
@@ -5321,7 +4416,7 @@ int main(int argc, char **argv) {
       span_cs[2] = (span_contract_t){
           .name="raydium_cpmm.so", .img=&img_cpmm, .prof=&prof_cpmm, .tier0_pipe=t0_cpmm, .warm_tier1_pipe=t1_cpmm,
           .pda_pipe=crypto_pipe, .deploy_block=9u, .max_hot_insns=hot_budget ? hot_budget : 1024u, .inline_cold=hybrid, .enable_cow=0, .force_pda=0,
-          .stack_words=24576u, .heap_words=8192u, .frame_words=460u, .cow_lines=0u,
+          .stack_words=24576u, .heap_words=8192u, .frame_words=632u, .cow_lines=0u,
           .pats=pats_cpmm, .n_pats=n_cpmm, .pbuf=pbuf_cpmm, .sh=sh_cpmm};
       span_cs[3] = (span_contract_t){
           .name="dammHkt7jm", .img=&img_damm, .prof=&prof_damm, .tier0_pipe=t0_damm, .warm_tier1_pipe=t1_damm,

@@ -36,10 +36,11 @@ The captured DeFi inputs deserve a precise name. The 1,526 `dammHkt7jm…` recor
 
 ## Design
 
-Four files under [`gpu/aco_jit/`](../gpu/aco_jit/), no Rust, Lean or Python at compile or dispatch time:
+Under [`gpu/aco_jit/`](../gpu/aco_jit/), no Rust, Lean or Python at compile or dispatch time:
 
 * [`aco_jit.h`](../gpu/aco_jit/aco_jit.h), [`aco_jit.c`](../gpu/aco_jit/aco_jit.c): ELF loader/relocator for sBPF v0..v3, the hot-CFG superblock builder (Tarjan SCCs emitted in reverse post-order so diverged lanes reconverge), and the emitters: Tier-0, Tier-1, the crypto service, the quote I/O kernel.
 * [`aco_runtime.glsl`](../gpu/aco_jit/aco_runtime.glsl): the Wave32 runtime every shader includes (three SSBOs: program arena, shared arena, lane arena).
+* [`trjitt_gpu_quote.h`](../gpu/aco_jit/trjitt_gpu_quote.h), [`trjitt_gpu_quote.c`](../gpu/aco_jit/trjitt_gpu_quote.c), [`aco_cpi.glsl`](../gpu/aco_jit/aco_cpi.glsl), [`quote_bench.c`](../gpu/aco_jit/quote_bench.c): the quote library, its CPI service and its benchmark. They have [their own document](gpu-quote-library.md); compiled code split over several pipelines, return from Tier-0 to compiled code, general CPIs and the touched-only reset exist there and not in the harness below.
 * [`aco_runner.c`](../gpu/aco_jit/aco_runner.c): differential harness and benchmarks. `--suites <letters>` selects suites, `--hybrid` switches Tier-1 to the in-shader cold interpreter, `--hot-budget N` sets the Tier-1 instruction budget, `--compile-only` and `--stat-comp <file.comp>` print the driver's static cost of pipelines without running them.
 
 ### Tiers and the dispatch chain
@@ -78,9 +79,7 @@ The on-curve test computes the Legendre symbol of `(y^2 - 1)(d y^2 + 1)` as a po
 
 ### Shared-base quote path
 
-A quote is one call against a *template*: a pattern uploaded once in the shared arena, with up to two 64-bit values patched into its input. Per batch the host uploads a 32-byte `aco_quote_arg_t` per lane and reads back a 32-byte `aco_quote_result_t` per lane (status, return-data length, remaining CU, `r0`, and 8 bytes at the template's output offset, e.g. the destination balance). The records live in the lane buffer after the last lane block. Around the dispatch chain the command buffer zero-fills the lane arena on the device and runs the quote I/O kernel (872 B of code) twice: once to copy each template's lane-private image out of the shared arena, apply the patches and write the continuation headers, once to write the receipts.
-
-The zero-fill is issued in 256 MiB pieces: a single `vkCmdFillBuffer` over a 2.4 GB lane arena left part of it unfilled on this driver, which the harness caught as a 1-CU difference on a `dammHkt7jm` lane.
+A quote is one call against a template uploaded once, so no lane arena crosses the bus. This path became the library described in [gpu-quote-library.md](gpu-quote-library.md), which replaced the zero-fill measured under "End to end" below with a reset of only the touched memory.
 
 ## Code size and register demand
 
@@ -105,6 +104,8 @@ Hybrid Tier-1 for comparison: `spl_token.so` 43,220 B / 96 VGPRs / 10 waves, `sp
 Only `spl_token.so`'s Tier-1 and the service kernels are under the 32 KiB L1 instruction cache of a work-group processor; the larger hot sets are 118 to 159 bytes per hot instruction. Compile time is superlinear in the size of the one hot function: 1,024 instructions build in 1.0 to 1.3 s, 4,096 in 21 to 61 s.
 
 ## Kernel throughput
+
+Measured before stores were marked for the quote library's reset; [that costs](gpu-quote-library.md#how-a-batch-runs) these kernels roughly 4 to 12%, and SPL Token at 16,384 lanes more.
 
 Full-arena path, Tier-1 slim with its chained Tier-0 fallback. "Before" is `0b14ebd` re-measured in the same session. GCU/s is consumed guest compute units per second of median kernel time.
 
@@ -135,6 +136,8 @@ Reading the table:
 
 ## End to end
 
+These are the measurements of the first quote path, which zero-filled every lane. The library's numbers are in [gpu-quote-library.md](gpu-quote-library.md).
+
 Same batches, Tier-1, measured from the caller's inputs to the caller's results. Every receipt of every quote batch is checked against the host reference VM, and the first and last batch of each run also read the whole lane arena back (outside the timed section) and check every writable byte.
 
 | Contract | Lanes | Lane state | Full-arena path ms (rate) | Quote path ms (rate) | Speedup | Quote path: device ms (zero + init / execute) |
@@ -163,7 +166,7 @@ On the full-arena path a batch moves 13.7 to 146 KB per lane in each direction; 
 | 16,384 | 4.28 -> 4.21 | 2.086 -> 1.317 | 12.4 M tx/s, 76.7 GCU/s |
 | 65,536 | 13.03 -> 12.96 | 6.973 -> 4.739 | 13.8 M tx/s, 85.3 GCU/s |
 
-The bridge shader that marshals the callee's accounts in this suite is written for this router's account layout and takes the CPI's CU cost as a constant. It demonstrates yield/resume across programs on the device; it is not a general `sol_invoke_signed` implementation.
+That bridge shader was written for this router's account layout and is gone; the table is its record. CPIs now go through the general service in [gpu-quote-library.md](gpu-quote-library.md).
 
 **Cold paths** (4,096 lanes against a `spl_token_2022.so` shader compiled only from fee-transfer profiles: uncompiled instruction tags, error branches taken mid-superblock, CU budgets that run out mid-superblock): 0 mismatches. The batch takes 1.98 ms slim (the cold lanes finish in the chained Tier-0) and 1.47 ms hybrid, against 1.60 ms at `0b14ebd`. Host yield/resume (`ACO_DISPATCH_FLAG_YIELD_ON_COLD`, 224 of 256 lanes yield and resume on Tier-0 bit-exact) and the return-data suite (1,024-byte maximum, truncation, zero capacity, overflow abort, overlap fault, `100 + len / 250` CU) pass on both tiers.
 
@@ -179,11 +182,11 @@ The "before" column is the figure documented at `0b14ebd`. Tier-0's own gain is 
 
 ## Limits
 
-* Coverage is whatever the seed profile and the instruction budget select. A lane that leaves the hot set in slim mode finishes in the interpreter; there is no return to the hot shader after a cold excursion, and no feedback from the parked PCs the device already reports (`[COVER]` lines) into the next compile.
-* One hot function per program: ACO build time grows faster than linearly with it, and no hot set above about 130 instructions fits the L1 instruction cache.
+* In this harness, coverage is whatever the seed profile and the instruction budget select, a lane that leaves the hot set in slim mode finishes in the interpreter, and there is one hot function per program. The library lifts all three.
+* ACO build time grows faster than linearly with the size of a shader, and no hot set above about 130 instructions fits the L1 instruction cache.
 * Windows are capped at 96 bytes and resolved per superblock. A window that spans two mapped segments misses as a whole.
 * Writes to COW slab accounts always leave the hot tier.
-* The quote path zero-fills every lane's stack and heap each batch, and one batch must fit one storage buffer.
+* A lane that outgrows its stack, frame, heap or overlay capacity, or calls a syscall no stage implements, ends as `ACO_STATUS_NEEDS_CPU` (244). It used to be reported as the guest's own access violation or abort.
 * Tests run sBPF v0 programs; the v1..v3 lowering paths are not exercised by this harness.
 
 ## Reproduction
@@ -194,6 +197,7 @@ Linux, Vulkan 1.3 with Mesa RADV, `glslangValidator`, `spirv-val`, OpenSSL, a C1
 cd gpu/aco_jit
 CORPUS_DIR=/path/to/corpus/mainnet \
 RECORDS_DIR=/path/to/slot482653434/records \
+FIXTURES_DIR=/path/to/swap/fixtures \
 ROUTER_ELF=/path/to/cpi_router.so \
 TRJITT_LIB=/path/to/libleansvm_jit.so \
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
@@ -201,7 +205,7 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
 
 # one suite, with the driver's per-pipeline statistics in the [COMPILE] lines
 RADV_DEBUG=shaderstats MESA_SHADER_CACHE_DISABLE=true \
-  ./build/aco_runner --include . --corpus ... --records ... --suites q --max-lanes 16384
+  ./build/aco_runner --include . --corpus ... --records ... --suites t --max-lanes 16384
 ```
 
-Suite letters: `t` spl_token, `f` spl_token_2022 fee transfers, `d` dammHkt7jm, `p` raydium_cpmm, `c` two-hop CPI, `k` cold paths / yield / return data, `s` 24-block span, `q` shared-base quotes. All twelve emitted SPIR-V modules (five contracts on two tiers, the crypto service, the quote I/O kernel) pass `spirv-val --target-env vulkan1.2`.
+Suite letters: `t` spl_token, `f` spl_token_2022 fee transfers, `d` dammHkt7jm, `p` raydium_cpmm, `k` cold paths / yield / return data, `s` 24-block span (`--span-policy 0|1|2` for one of its three policies). The emitted SPIR-V modules pass `spirv-val --target-env vulkan1.2`.

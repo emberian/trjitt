@@ -61,6 +61,10 @@ extern "C" {
 #define ACO_STATUS_YIELD_CPI       (241u)
 #define ACO_STATUS_YIELD_COLD      (242u)
 #define ACO_STATUS_YIELD_CRYPTO    (243u)
+/* Final for the device, and no claim about the guest: a device capacity (lane stack, frames, heap,
+   overlay pool), account growth or an unimplemented syscall stopped the call. Rerun it on a CPU. */
+#define ACO_STATUS_NEEDS_CPU       (244u)
+#define ACO_STATUS_WAIT_CHILD      (245u) /* CPI caller whose callee lane is running */
 
 /* Dispatch flags in aco_push_config_t.flags */
 #define ACO_DISPATCH_FLAG_RESUME         (1u << 0)
@@ -70,12 +74,17 @@ extern "C" {
 /* Phases of the quote I/O kernel (aco_jit_emit_quote_io_glsl); execution tiers ignore them */
 #define ACO_DISPATCH_FLAG_QUOTE_INIT     (1u << 4)
 #define ACO_DISPATCH_FLAG_QUOTE_RECEIPT  (1u << 5)
+/* Workgroup k runs the 32-lane group named by LaneArena word lane_base + k (scheduler lists) */
+#define ACO_DISPATCH_FLAG_LISTED         (1u << 6)
+/* Tier-0 parks a lane that reaches a slot whose decoded tag names a Tier-1 stage */
+#define ACO_DISPATCH_FLAG_REENTER        (1u << 7)
 
 /* Segment flags in aco_segment_desc_t.flags_priv_off */
 #define ACO_SEG_FLAG_WRITABLE      (0x80000000u)
 #define ACO_SEG_FLAG_COW_SLAB      (0x40000000u)
 #define ACO_SEG_FLAG_LANE_PRIV     (0x20000000u)
-#define ACO_SEG_PRIV_WORD_MASK     (0x1fffffffu)
+#define ACO_SEG_FLAG_ELSEWHERE     (0x10000000u) /* leaving this segment, or storing to it read-only, is ACO_STATUS_NEEDS_CPU */
+#define ACO_SEG_PRIV_WORD_MASK     (0x0fffffffu)
 
 /* Raw 8-byte sBPF instruction slot */
 typedef struct {
@@ -89,8 +98,9 @@ _Static_assert(sizeof(aco_sbpf_slot_t) == 8, "8-byte sBPF slot");
 
 /* Pre-decoded 16-byte GPU instruction record (std430 uvec4) for Tier-0 & cold fallback */
 typedef struct {
-  uint32_t tag;          /* bits 0..7: op (or 0x85 w/ bit8=1 for syscall), 8..15: regs, 16..31: block leader cost */
-  uint32_t displacement; /* bits 0..15: signed off, 16..31: suffix refund on fault */
+  uint32_t tag;          /* bits 0..7: op (or 0x85 w/ bit8=1 for syscall), 8..15: regs, 16..31: stage number
+                            of the Tier-1 pipeline that can be entered at this slot (0: none) */
+  uint32_t displacement; /* bits 0..15: signed off */
   uint32_t imm;          /* 32-bit immediate (low word for LDDW) */
   uint32_t target;       /* jump/call target PC, syscall ID, or high word for LDDW */
 } aco_gpu_insn_t;
@@ -126,7 +136,7 @@ enum {
   ACO_SYS_UNKNOWN                  = 255u
 };
 
-/* Per-lane 128-byte (32 x uint32) continuation & receipt record (stored transposed in PrivBank[0..31]) */
+/* Per-lane header: 40 x uint32 continuation & receipt record (stored transposed in lane words 0..39) */
 typedef struct {
   uint32_t pattern_vec_off; /* word  0: uvec4 offset in SharedArena of PatternHeader */
   uint32_t status;          /* word  1: ACO_STATUS_* */
@@ -138,9 +148,27 @@ typedef struct {
   uint32_t heap_top;        /* word 29: current bump-allocator cursor */
   uint32_t cow_count;       /* word 30: dirty 64B COW slab cache lines allocated */
   uint32_t vm_calls;        /* word 31: number of VM entries executed */
+  uint32_t stack_touch;     /* word 32 (high half: word 37): chunks of the lane stack written since they were last zero */
+  uint32_t heap_touch;      /* word 33: the same for the lane heap */
+  uint32_t stage;           /* word 34: at YIELD_COLD, the stage to run next (0: Tier-0) */
+  uint32_t trace_len;       /* word 35: slots recorded by a profiling Tier-0 */
+  uint32_t parent;          /* word 36: 1 + index of the lane whose CPI this lane runs (0: a root call) */
+  uint32_t stack_touch_hi;  /* word 37 */
+  uint32_t reserved[2];
 } aco_continuation_t;
 
-_Static_assert(sizeof(aco_continuation_t) == 128, "128-byte continuation header");
+#define ACO_LANE_HDR_WORDS 40u
+_Static_assert(sizeof(aco_continuation_t) == ACO_LANE_HDR_WORDS * 4u, "lane header");
+
+/* Pattern header: ACO_PATTERN_VECS uvec4 in the SharedArena.
+     0: prog index | 64-byte chunk count << 16, segment count, instruction data offset (u64)
+     1: segment table (uvec4 index), chunk directory (word index), compute budget (i64)
+     2: initial ZONE_PRIV image (word index), its words, 0, guest heap bytes
+     3: account table (word index), accounts, callee layout list (word index), its capacity
+     4: root pattern: 4 probe byte offsets in ZONE_PRIV (0xffffffff: none)
+        callee layout: word runs (word index), run count, instruction data word in ZONE_PRIV,
+        signature (word index) */
+#define ACO_PATTERN_VECS 5u
 
 /* Push constants structure (32 bytes) matching PushCfg in aco_runtime.glsl */
 typedef struct {
@@ -156,21 +184,15 @@ typedef struct {
 
 _Static_assert(sizeof(aco_push_config_t) == 32, "32-byte push constants");
 
-/* Shared-base quote records. A quote runs one call against a template (a pattern in the
-   SharedArena, uploaded once) with up to two 64-bit values patched into its lane-private input.
-   The host uploads one 32-byte aco_quote_arg_t per lane and reads back one 32-byte
-   aco_quote_result_t per lane from the same slot; the quote I/O kernel builds each lane's input
-   on the device from the template and writes the receipt there, so no per-lane arena crosses
-   the bus. The records sit in the LaneArena buffer after the last lane block, at the word offset
-   passed in aco_push_config_t.lane_base for the I/O kernel's two dispatches. */
-#define ACO_QUOTE_PATCH_U64_0  (1u << 0) /* write arg0 (8 bytes LE) at the patch offset */
-#define ACO_QUOTE_PATCH_U64_1  (1u << 1) /* write arg1 (8 bytes LE) 8 bytes after it */
-
+/* Quote records. A quote runs one call against a template (a pattern in the SharedArena, uploaded
+   once) with up to 16 bytes patched into its lane-private input. The host uploads one 32-byte
+   aco_quote_arg_t per lane and reads back one 64-byte aco_quote_result_t; the quote I/O kernel
+   builds the lanes from the template and writes the receipts. Both arrays sit in the LaneArena:
+   arguments at word lane_base, receipts right after the lane_count arguments. */
 typedef struct {
-  uint64_t arg0;           /* e.g. amount_in */
-  uint64_t arg1;           /* e.g. min_amount_out */
+  uint8_t  patch[16];
   uint32_t template_vec;   /* SharedArena uvec4 offset of the template's pattern header */
-  uint32_t patch_info;     /* bits 0..23: byte offset in ZONE_PRIV, bits 24..31: ACO_QUOTE_PATCH_* */
+  uint32_t patch_info;     /* bits 0..23: byte offset in ZONE_PRIV, bits 24..31: patch length (0..16) */
   int64_t  initial_cu;     /* compute budget; -1 takes the template's */
 } aco_quote_arg_t;
 
@@ -179,12 +201,13 @@ _Static_assert(sizeof(aco_quote_arg_t) == 32, "32-byte quote argument");
 typedef struct {
   uint32_t status;         /* final ACO_STATUS_* */
   uint32_t ret_data_len;   /* published return_data length (bytes) */
-  int64_t  cu_left;        /* signed remaining CU */
+  int64_t  cu_left;
   uint64_t r0;
-  uint64_t quoted_out;     /* 8 bytes LE at the template's output offset in ZONE_PRIV after the call (0 if none) */
+  uint64_t probe[4];       /* 8 bytes LE at each of the template's probe offsets after the call */
+  uint64_t ret_data;       /* first 8 bytes of return_data */
 } aco_quote_result_t;
 
-_Static_assert(sizeof(aco_quote_result_t) == 32, "32-byte quote receipt");
+_Static_assert(sizeof(aco_quote_result_t) == 64, "64-byte quote receipt");
 
 /* Virtual memory segment descriptor (16 bytes = uvec4 in SharedArena) */
 typedef struct {
@@ -267,6 +290,11 @@ typedef struct {
   int             force_pda_support; /* 1: compile SHA-256 + the on-curve test into this shader instead of yielding to the crypto service */
   int             enable_cow_slabs;  /* 1: the patterns map shared-backed segments (COW slabs, large read-only accounts) */
   uint32_t        prog_table_index;  /* Default ProgArena slot index for single-program pipelines */
+  uint32_t        stage;             /* Tier-1 only. 1..254: this shader is one of several over a program. It takes
+                                        prog->hot_pc_bitmap exactly as given and can be entered at every superblock;
+                                        call records it pushes name it, so a return under another stage parks. */
+  uint8_t        *out_entries;       /* optional [slot_count]: set to 1 at every slot the shader can be entered at */
+  int             trace_pcs;         /* Tier-0 only: record every executed slot (see aco_jit_emit_glsl) */
 } aco_emit_opts_t;
 
 typedef struct {
@@ -342,6 +370,55 @@ aco_jit_emit_glsl( const aco_program_view_t * prog,
                    size_t                   * out_glsl_len,
                    aco_emit_stats_t         * out_stats );
 
+/* A Tier-0 emitted with trace_pcs appends one word per executed instruction to ACO_TRACE_CAP words
+   per lane that follow the lane blocks (lane i at lane_count * stride + i * ACO_TRACE_CAP): slot in bits 0..19, program index in 20..23, and for a load or
+   store bit (address & 3) of 24..27. */
+#define ACO_TRACE_CAP          262144u
+#define ACO_TRACE_PC(w)        ((w) & 0xfffffu)
+#define ACO_TRACE_PROG(w)      (((w) >> 20) & 15u)
+#define ACO_TRACE_PHASE(w)     (((w) >> 24) & 15u)
+
+/* One run of consecutive slots a lane executed in one program */
+typedef struct {
+  const uint32_t *words;       /* trace words as above */
+  uint32_t        len;
+} aco_trace_span_t;
+
+/* Split the slots the spans execute into at most max_parts sets of at most max_insns instructions,
+   following execution order so that a lane changes set as rarely as possible; code several sets
+   need (helpers) is put in each. out_bitmaps[p] is [slot_count] bytes, owned by the caller.
+   out_part[slot] is 1 + the set in which execution runs on longest from that slot, 0 when no set
+   holds it. Returns the number of sets, or a negative ACO_JIT_ERR_*. */
+int
+aco_jit_partition_spans( uint32_t                 slot_count,
+                         const aco_trace_span_t * spans,
+                         uint32_t                 n_spans,
+                         uint32_t                 max_insns,
+                         uint32_t                 max_parts,
+                         uint8_t               ** out_bitmaps,
+                         uint8_t                * out_part,
+                         uint64_t               * out_switches );
+
+/* The scheduler: one dispatch over all lanes that sorts 32-lane groups by the stage their lanes
+   wait for. Control block at LaneArena word lane_base:
+     word 0        groups listed (all stages); zeroed by the caller
+     word 1        word offset L of the group lists: stage s has G = lane_count / 32 words at L + s G,
+                   and callee layout requests (see aco_cpi.glsl) follow the last list
+     word 4 + 4 s  VkDispatchIndirectCommand of stage s, set to (0, 1, 1) by the caller
+   Stage 0 is Tier-0, 1..S-3 the Tier-1 pipelines, S-2 the crypto service, S-1 the CPI service.
+   flags_and_prog bits 16..31 = S. A group can be on several lists; its lanes are not. */
+#define ACO_MAX_STAGES 64u
+#define ACO_CTRL_REQUEST_WORDS (1u + 8u * 68u)
+int
+aco_jit_emit_scheduler_glsl( char  ** out_glsl,
+                             size_t * out_glsl_len );
+
+/* The CPI service (aco_cpi.glsl). flags_and_prog bits 16..31 = lanes per call level / 32. */
+int
+aco_jit_emit_cpi_service_glsl( int      enable_cow_slabs,
+                               char  ** out_glsl,
+                               size_t * out_glsl_len );
+
 /* Emit the shared crypto service shader: one lane per Wave32 thread, same dispatch shape as
    the execution tiers. It picks up lanes parked at ACO_STATUS_YIELD_CRYPTO, runs the yielded
    sol_sha256 / sol_create_program_address / sol_try_find_program_address with exact CU
@@ -353,13 +430,12 @@ aco_jit_emit_crypto_service_glsl( int      enable_cow_slabs,
                                   size_t * out_glsl_len );
 
 /* Emit the quote I/O kernel, a program-independent shader dispatched twice around the execution
-   chain of a quote batch:
-     ACO_DISPATCH_FLAG_QUOTE_INIT     builds each lane from its aco_quote_arg_t: copies the
-                                      template's ZONE_PRIV image out of the SharedArena, applies
-                                      the patches, writes the continuation header;
-     ACO_DISPATCH_FLAG_QUOTE_RECEIPT  overwrites the record with the lane's aco_quote_result_t.
-   The template header's third uvec4 is (image word offset, image words, output byte offset in
-   ZONE_PRIV or 0xffffffff, 0). The lanes' stack and heap must read as zero when INIT runs.
+   rounds of a quote batch. flags_and_prog bits 16..31 = lanes per call level / 32.
+     ACO_DISPATCH_FLAG_QUOTE_INIT     zeroes the stack and heap chunks each lane's last call wrote,
+                                      copies the template's ZONE_PRIV image, applies the patch and
+                                      parks the lane at its entry; also idles the callee lanes;
+     ACO_DISPATCH_FLAG_QUOTE_RECEIPT  writes the lane's aco_quote_result_t.
+   The arena must have been zeroed once since its lane layout last changed.
    Caller owns *out_glsl (free()). */
 int
 aco_jit_emit_quote_io_glsl( char  ** out_glsl,

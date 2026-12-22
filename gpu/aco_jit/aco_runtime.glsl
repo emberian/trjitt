@@ -6,8 +6,9 @@
 //     `memoryOpCold`; the hot tier uses the straight-line window resolvers instead;
 //   - `ACO_SLIM_HOT` drops the interpreter (`runColdLoop`, `evalAlu`, `evalJump`) from a Tier-1
 //     shader: lanes that need it park at ACO_STATUS_YIELD_COLD for a chained Tier-0 dispatch;
-//   - SHA-256 and the Ed25519 on-curve test exist only under `ACO_HAS_PDA`, which only the crypto
-//     service defines: other shaders park such syscalls at ACO_STATUS_YIELD_CRYPTO;
+//   - SHA-256, the Ed25519 on-curve test and the rare syscalls (sol_log_data, sol_get_sysvar) exist
+//     only under `ACO_HAS_PDA`, which only the crypto service defines: other shaders park such
+//     syscalls at ACO_STATUS_YIELD_CRYPTO;
 //   - call frames are pushed and popped at one site in the emitted `runHot()`.
 
 layout(local_size_x = 32) in;
@@ -36,11 +37,19 @@ const uint ACO_STATUS_INVALID_INSN  = 5u;
 const uint ACO_STATUS_PC_OOB        = 6u;
 const uint ACO_STATUS_ABORT         = 7u;
 const uint ACO_STATUS_CPI_ERR       = 9u;
+const uint ACO_STATUS_PROG_ERR      = 10u;
+const uint ACO_STATUS_RUNNING       = 255u;
 
 const uint ACO_STATUS_YIELD_SYSCALL = 240u;
 const uint ACO_STATUS_YIELD_CPI     = 241u;
 const uint ACO_STATUS_YIELD_COLD    = 242u;
 const uint ACO_STATUS_YIELD_CRYPTO  = 243u;
+const uint ACO_STATUS_WAIT_CHILD    = 245u; // a CPI caller; its callee runs in the lane one level up
+const uint ACO_STATUS_WAIT_LAYOUT   = 246u; // a CPI whose callee input layout the host has not built yet
+// The device cannot run this call exactly (lane stack, frame, heap or overlay capacity, an account
+// growing in place, a syscall no stage implements). Final for the device; it says nothing about
+// what the guest would have done, so the caller reruns the call on a CPU engine.
+const uint ACO_STATUS_NEEDS_CPU     = 244u;
 
 const uint ACO_FLAG_RESUME          = 1u;
 const uint ACO_FLAG_YIELD_ON_COLD   = 2u;
@@ -48,11 +57,14 @@ const uint ACO_FLAG_YIELD_EXT_SYS   = 4u;
 const uint ACO_FLAG_YIELD_ON_CPI    = 8u;
 const uint ACO_FLAG_QUOTE_INIT      = 16u;
 const uint ACO_FLAG_QUOTE_RECEIPT   = 32u;
+const uint ACO_FLAG_LISTED          = 64u;  // workgroup k runs lane group lane_w[cfg.laneBase + k]
+const uint ACO_FLAG_REENTER         = 128u; // Tier-0 parks a lane that reaches a compiled hot entry
 
 const uint SEG_WRITABLE             = 0x80000000u;
 const uint SEG_COW_SLAB             = 0x40000000u;
 const uint SEG_LANE_PRIV            = 0x20000000u;
-const uint SEG_PRIV_MASK            = 0x1fffffffu;
+const uint SEG_EXACT_ELSEWHERE      = 0x10000000u; // an access that leaves the segment upward may be legal: NEEDS_CPU
+const uint SEG_PRIV_MASK            = 0x0fffffffu;
 
 const uint WIN_SRC_LANE             = 0x00000000u;
 const uint WIN_SRC_SHARED           = 0x80000000u;
@@ -66,11 +78,18 @@ const uint MODE_SYSCALL             = 3u;
 const uint MODE_WIN_MISS            = 4u;
 const uint EXIT_FN                  = 0xffffffffu;
 
-const uint ZONE_STACK = 32u;
-#define ZONE_FRAMES   (32u + cfg.stackWords)
-#define ZONE_PRIV     (32u + cfg.stackWords + cfg.frameWords)
-#define ZONE_HEAP     (32u + cfg.stackWords + cfg.frameWords + cfg.privWords)
-#define ZONE_COW      (32u + cfg.stackWords + cfg.frameWords + cfg.privWords + cfg.heapWords)
+const uint HDR = 40u; // lane header words (aco_continuation_t)
+const uint HDR_STK_TOUCH = 32u, HDR_HEAP_TOUCH = 33u, HDR_STAGE = 34u, HDR_TRACE = 35u,
+           HDR_STK_TOUCH_HI = 37u, HDR_PARENT = 36u; // 1 + the lane waiting on this one (0: a root call)
+const uint GUEST_STACK_BYTES = 262144u;
+const uint ZONE_STACK = HDR;
+#ifndef ACO_STAGE
+#define ACO_STAGE 0u // the scheduler stage this shader is; 0 is Tier-0
+#endif
+#define ZONE_FRAMES   (HDR + cfg.stackWords)
+#define ZONE_PRIV     (HDR + cfg.stackWords + cfg.frameWords)
+#define ZONE_HEAP     (HDR + cfg.stackWords + cfg.frameWords + cfg.privWords)
+#define ZONE_COW      (HDR + cfg.stackWords + cfg.frameWords + cfg.privWords + cfg.heapWords)
 #define L_IDX(w)      (laneBaseIdx + ((w) << 5))
 #define L_LD32(w)     (lane_w[L_IDX(w)])
 #define L_ST32(w, v)  (lane_w[L_IDX(w)] = (v))
@@ -83,6 +102,45 @@ uint     pc, depth, code, mode, fn_id, next_lb;
 uint     pendingSysId, pendingSysHash, pendingNextMode;
 uint     heapTop, retDataLen, cowCount, cowBloom, vmCalls, yieldInfo, cpiLevel;
 uint     progIdx, sbpfVer, patVecOff, lutVecOff, laneBaseIdx, roWordOff, roLen;
+uint64_t stkTouch;            // chunks of the lane's stack written since they were last zero
+uint     heapTouch;           // the same for the heap
+bool     coldOnly;            // this lane's next step belongs to Tier-0 even if `pc` is a hot entry
+
+// The lane this invocation runs: its own index, or a member of a listed 32-lane group.
+uint laneId() {
+    if ((cfg.flagsAndProg & ACO_FLAG_LISTED) == 0u) return gl_GlobalInvocationID.x;
+    return lane_w[cfg.laneBase + gl_WorkGroupID.x] * 32u + gl_LocalInvocationID.x;
+}
+
+// Touch masks: one bit per chunk of a zone, 64 bits for the stack and 32 for the heap, chunk = the
+// smallest power of two >= 64 words that covers the zone in that many bits. Every store into the
+// stack or heap marks its chunks, and a lane's next call clears exactly the marked ones.
+uint touchShift(uint zoneWords, int logBits) { return uint(max(6, findMSB(max(zoneWords, 2u) - 1u) + 1 - logBits)); }
+#define STK_SHIFT  touchShift(cfg.stackWords, 6)
+#define HEAP_SHIFT touchShift(cfg.heapWords, 5)
+uint touchRange(uint firstWord, uint lastWord, uint sh) {
+    uint a = firstWord >> sh;
+    return ((2u << ((lastWord >> sh) - a)) - 1u) << a;
+}
+uint64_t touchStack(uint firstWord, uint lastWord) {
+    uint sh = STK_SHIFT, a = firstWord >> sh;
+    return ((2ul << ((lastWord >> sh) - a)) - 1ul) << a;
+}
+void clearChunks(uint zone, uint zoneWords, uint mask, uint sh) {
+    [[dont_unroll]] while (mask != 0u) {
+        uint b = uint(findLSB(mask));
+        mask &= mask - 1u;
+        uint end = min((b + 1u) << sh, zoneWords);
+        [[dont_unroll]] for (uint w = b << sh; w < end; w++) L_ST32(zone + w, 0u);
+    }
+}
+// Zero what the lane's last call wrote, by the masks in its header
+void clearTouched() {
+    clearChunks(ZONE_STACK, cfg.stackWords, L_LD32(HDR_STK_TOUCH), STK_SHIFT);
+    uint hi = L_LD32(HDR_STK_TOUCH_HI);
+    if (hi != 0u) clearChunks(ZONE_STACK + (32u << STK_SHIFT), cfg.stackWords - (32u << STK_SHIFT), hi, STK_SHIFT);
+    clearChunks(ZONE_HEAP, cfg.heapWords, L_LD32(HDR_HEAP_TOUCH), HEAP_SHIFT);
+}
 
 uint64_t pair64(uint lo, uint hi) { return uint64_t(lo) | (uint64_t(hi) << 32); }
 uint64_t sext32(uint x)           { return uint64_t(int64_t(int(x))); }
@@ -97,6 +155,30 @@ uint sharedLoad32(uint w)   { return shared_arena[w >> 2][w & 3u]; }
 uint progWordLoad32(uint w) { return prog_arena[w >> 2][w & 3u]; }
 uint cowBaseWord(uint slot) { return ZONE_COW + slot * 17u; }
 uint cowBloomBit(uint tag)  { return 1u << ((tag * 0x9e3779b1u) >> 27); }
+
+// Whether the current lane's program changed only what it may: every account's key, owner and length
+// as serialized, lamports moved only between writable accounts, out of accounts it owns, and in
+// balance. Account table entry a: (input offset, header word, bit 0 signer | 1 writable |
+// 2 executable | 3 owned | 4 data in overlay lines | first index << 8, data length), (snapshot word, 0, 0, 0), header and
+// snapshot words relative to ZONE_PRIV.
+bool verifyAccounts() {
+    uvec4 ph3 = shared_arena[patVecOff + 3u];
+    uint img = shared_arena[patVecOff + 2u].x;
+    uint64_t net = 0ul;
+    [[dont_unroll]] for (uint a = 0u; a < ph3.y; a++) {
+        uvec4 e = shared_arena[(ph3.x >> 2) + 2u * a];
+        if ((e.z >> 8) != a) continue;
+        uint diff = 0u;
+        [[dont_unroll]] for (uint w = 2u; w < 22u; w++) {
+            if (w != 18u && w != 19u) diff |= L_LD32(ZONE_PRIV + e.y + w) ^ sharedLoad32(img + e.y + w);
+        }
+        if (diff != 0u) return false;
+        uint64_t was = L_LD64(ZONE_PRIV + shared_arena[(ph3.x >> 2) + 2u * a + 1u].x), now = L_LD64(ZONE_PRIV + e.y + 18u);
+        if (was != now && ((e.z & 2u) == 0u || (now < was && (e.z & 8u) == 0u))) return false;
+        net += now - was;
+    }
+    return net == 0ul;
+}
 
 // The quote I/O kernel (ACO_QUOTE_IO) uses only the arena layout above; the VM follows.
 #ifndef ACO_QUOTE_IO
@@ -132,15 +214,19 @@ uint64_t highProduct(uint64_t a, uint64_t b, bool signedOp) {
 }
 #endif
 
+// The end of ZONE_FRAMES holds, from the top down: published return data (program id + 1,024
+// bytes, 264 words), the hash message buffer (144 words) and the signers a CPI derived (32 words).
+// Smaller zones leave the later parts out; call records stay below whatever is there.
+#define FRAME_RESERVE (cfg.frameWords >= 512u ? 440u : (cfg.frameWords >= 264u ? 264u : 0u))
+#define HASH_SCRATCH  (ZONE_FRAMES + cfg.frameWords - ((cfg.frameWords >= 408u) ? 408u : 144u))
+#define SIGNER_BASE   (ZONE_FRAMES + cfg.frameWords - 440u)
+
 bool pushCallFrame(uint retPc, uint hotHint) {
-    uint maxFrameW = (cfg.frameWords > 264u) ? (cfg.frameWords - 264u) : cfg.frameWords;
-    if (depth >= 63u || (depth + 1u) * 12u > maxFrameW) {
-        code = ACO_STATUS_CALL_DEPTH;
-        return false;
-    }
+    if (depth >= 63u) { code = ACO_STATUS_CALL_DEPTH; return false; }
     bool bump = (sbpfVer == 0u || sbpfVer == 3u);
-    if (bump && ((depth + 2u) * 1024u > cfg.stackWords)) {
-        code = ACO_STATUS_ACCESS_VIOL;
+    if ((depth + 1u) * 12u > cfg.frameWords - FRAME_RESERVE ||
+        (bump && (depth + 2u) * 1024u > cfg.stackWords)) {
+        code = ACO_STATUS_NEEDS_CPU;
         return false;
     }
     uint base = ZONE_FRAMES + depth * 12u;
@@ -214,6 +300,13 @@ uint fastResolveRwWord(uint64_t a, uint spanBytes, uint alignMask, bool needWrit
     uint rel = lo - segLo;
     uint ok = uint(spanBytes <= segLen) & uint(rel <= segLen - spanBytes) & uint((lo & alignMask) == 0u) &
               (inLut ? (uint((lo >> 11) < 512u) & uint(s.z < 0x80000000u) & (needWrite ? (s.w & 1u) : 1u)) : 1u);
+    if (needWrite) {
+        // A window is at most 96 bytes, so it marks one or two chunks
+        uint ts = 2u + (isStk ? STK_SHIFT : HEAP_SHIFT);
+        uint64_t bits = (1ul << ((lo >> ts) & 63u)) | (1ul << (((lo + spanBytes - 1u) >> ts) & 63u));
+        stkTouch  |= (isStk && ok != 0u) ? bits : 0ul;
+        heapTouch |= (isHp  && ok != 0u) ? uint(bits) : 0u;
+    }
     return (ok != 0u) ? (base + ((lo - (segLo & ~3u)) >> 2)) : 0xffffffffu;
 }
 
@@ -270,16 +363,25 @@ uint64_t fastRoLoad64(uint wb, uint dw) {
 bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out uint outRel, out uint outSpan) {
     uint reg = uint(addr >> 32), off = uint(addr);
     outWinOff = 0u; outRel = 0u; outSpan = 0u;
+    if (sz == 0u) return true; // an empty slice may dangle
 
     if (reg == 2u) {
         uint lim = cfg.stackWords * 4u;
-        if (sz > lim || off > lim - sz) { code = ACO_STATUS_ACCESS_VIOL; return false; }
+        if (sz > lim || off > lim - sz) {
+            code = (sz <= GUEST_STACK_BYTES && off <= GUEST_STACK_BYTES - sz) ? ACO_STATUS_NEEDS_CPU : ACO_STATUS_ACCESS_VIOL;
+            return false;
+        }
+        if (isWrite && sz != 0u) stkTouch |= touchStack(off >> 2, (off + sz - 1u) >> 2);
         outWinOff = ZONE_STACK; outRel = off; outSpan = lim - off;
         return true;
     }
     if (reg == 3u) {
-        uint lim = cfg.heapWords * 4u;
-        if (sz > lim || off > lim - sz) { code = ACO_STATUS_ACCESS_VIOL; return false; }
+        uint lim = cfg.heapWords * 4u, guest = shared_arena[patVecOff + 2u].w;
+        if (sz > lim || off > lim - sz) {
+            code = (sz <= guest && off <= guest - sz) ? ACO_STATUS_NEEDS_CPU : ACO_STATUS_ACCESS_VIOL;
+            return false;
+        }
+        if (isWrite && sz != 0u) heapTouch |= touchRange(off >> 2, (off + sz - 1u) >> 2, HEAP_SHIFT);
         outWinOff = ZONE_HEAP; outRel = off; outSpan = lim - off;
         return true;
     }
@@ -306,7 +408,11 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
         }
         if (off < seg.x || sz > seg.y || (off - seg.x) > seg.y - sz ||
             (isWrite && (seg.w & SEG_WRITABLE) == 0u)) {
-            code = ACO_STATUS_ACCESS_VIOL;
+            // Past the end of a segment that may continue (account growth, or a header whose data is
+            // mapped separately), or a store to account data the program does not own
+            bool elsewhere = (seg.w & SEG_EXACT_ELSEWHERE) != 0u && off >= seg.x && off - seg.x <= seg.y + 10248u &&
+                             ((off - seg.x) + sz > seg.y || isWrite);
+            code = elsewhere ? ACO_STATUS_NEEDS_CPU : ACO_STATUS_ACCESS_VIOL;
             return false;
         }
         // outRel is a byte offset into the segment's backing, which starts at the word that holds
@@ -329,7 +435,7 @@ bool resolveSpan(uint64_t addr, uint sz, bool isWrite, out uint outWinOff, out u
                 }
             }
             if (foundSlot < 0 && isWrite) {
-                if (cowCount >= cfg.cowLines) { code = ACO_STATUS_ACCESS_VIOL; return false; }
+                if (cowCount >= cfg.cowLines) { code = ACO_STATUS_NEEDS_CPU; return false; }
                 uint slot = cowCount++;
                 cowBloom |= bit;
                 uint cb = cowBaseWord(slot), srcBase = seg.z + (lineIdx << 4);
@@ -362,7 +468,7 @@ uint readWinWord(uint winOff, uint w) {
     return progWordLoad32(idx);
 }
 
-#if !defined(ACO_SLIM_HOT) || defined(ACO_HAS_PDA)
+#if !defined(ACO_SLIM_HOT) || defined(ACO_HAS_PDA) || defined(ACO_HAS_CPI)
 // Single-call-site cold memory op (contains EXACTLY ONE lexical resolveSpan call!)
 uint64_t memoryOpCold(uint64_t addr, uint sz, bool isStore, uint64_t val) {
     uint64_t res = 0ul;
@@ -399,6 +505,10 @@ uint64_t memoryOpCold(uint64_t addr, uint sz, bool isStore, uint64_t val) {
 #endif
 
 #ifdef ACO_HAS_PDA
+// SysvarC1ock..., SysvarRent... as little-endian words
+const uint SYSVAR_IDS[16] = uint[](
+    0x17d5a706u,0xc974c718u,0x98635628u,0xb65e1d69u,0xa3b85e8bu,0x5c6d4b9bu,0x215b5573u,0u,
+    0x17d5a706u,0x515c2c19u,0x4cc98c21u,0x7ff14a3du,0x08eeda58u,0x44fda19bu,0x8ad9dbe3u,0u);
 const uint SHA_K[64] = uint[](
     0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
     0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
@@ -541,7 +651,12 @@ void shaDigest(uint scratchBase, uint n, out uint z[8]) {
 // =========================================================================
 int execSyscall(uint sysId, uint rawHash, uint nextPc) {
     if (sysId == 1u || sysId == 21u) {
-        pc = nextPc; yieldInfo = rawHash; code = ACO_STATUS_YIELD_CPI; return 2;
+#ifndef ACO_HAS_PDA
+        // Signer seeds go through the crypto service first, which passes the lane on as YIELD_CPI
+        pc = nextPc; yieldInfo = sysId;
+        code = (r5 != 0ul) ? ACO_STATUS_YIELD_CRYPTO : ACO_STATUS_YIELD_CPI;
+        return 2;
+#endif
     }
     if (sysId == 14u || sysId == 15u) { code = ACO_STATUS_ABORT; return 2; }
     if (sysId == 16u) {
@@ -550,10 +665,11 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
     }
     if (sysId == 17u) {
         r0 = 0ul;
-        uint heapBytes = cfg.heapWords * 4u;
+        uint heapBytes = shared_arena[patVecOff + 2u].w;
         if (r2 == 0ul && r1 <= uint64_t(heapBytes - heapTop)) {
             r0 = 0x300000000ul + uint64_t(heapTop);
             heapTop = (heapTop + uint(r1) + 7u) & ~7u;
+            if (heapTop > 65535u) { code = ACO_STATUS_NEEDS_CPU; return 2; } // saved as 16 bits
         }
         return 0;
     }
@@ -561,66 +677,134 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
         if (cu < 100) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
         cu -= 100; r0 = 0ul; return 0;
     }
-    if (sysId == 10u || sysId == 11u || sysId == 18u) {
 #ifdef ACO_HAS_PDA
-        bool isPda = (sysId != 10u), isSearch = (sysId == 11u);
-        uint maxSlices = isSearch ? 15u : (isPda ? 16u : 64u);
+    if (sysId == 19u) {
+        // sol_log_data: priced and checked, nothing is recorded
         uint wOff, rel, span;
-        if (r2 > uint64_t(maxSlices) || !resolveSpan(r1, uint(r2) * 16u, false, wOff, rel, span)) {
-            code = ACO_STATUS_CPI_ERR; return 2;
-        }
-        uint scratchBase = ZONE_FRAMES + cfg.frameWords - ((cfg.frameWords >= 408u) ? 408u : 144u), n = 0u;
-        if (!isPda) {
-            if (cu < 85) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-            cu -= 85;
-        }
+        if (r2 > 64ul) { code = ACO_STATUS_NEEDS_CPU; return 2; }
+        if (!resolveSpan(r1, uint(r2) * 16u, false, wOff, rel, span)) return 2;
+        int64_t cost = int64_t(100u + 100u * uint(r2));
         [[dont_unroll]] for (uint i = 0u; i < uint(r2); i++) {
             uint64_t a = memoryOpCold(r1 + uint64_t(i * 16u), 8u, false, 0ul);
             uint64_t l = memoryOpCold(r1 + uint64_t(i * 16u + 8u), 8u, false, 0ul);
-            if (code != ACO_STATUS_OK || l > (isPda ? 32ul : 512ul) || n + uint(l) > 512u ||
-                !resolveSpan(a, uint(l), false, wOff, rel, span)) {
-                code = ACO_STATUS_CPI_ERR; return 2;
+            if (l > 262144ul) { code = ACO_STATUS_ACCESS_VIOL; return 2; }
+            if (!resolveSpan(a, uint(l), false, wOff, rel, span)) return 2;
+            cost += int64_t(l);
+        }
+        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= cost; r0 = 0ul;
+        return 0;
+    }
+    if (sysId == 22u) {
+        // sol_get_sysvar over the Clock and Rent accounts; the CPU has the others
+        uint wOff, rel, span, clockDiff = 0u, rentDiff = 0u;
+        if (r4 > 262144ul) { code = ACO_STATUS_NEEDS_CPU; return 2; }
+        int64_t cost = int64_t(100u + max(uint(r4) / 250u, 10u));
+        if (cu < cost) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+        cu -= cost;
+        [[dont_unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint k = uint(memoryOpCold(r1 + uint64_t(4u * i), 4u, false, 0ul));
+            clockDiff |= k ^ SYSVAR_IDS[i]; rentDiff |= k ^ SYSVAR_IDS[8u + i];
+        }
+        if (code != ACO_STATUS_OK) return 2;
+        uint total = (clockDiff == 0u) ? 40u : 17u, base = (clockDiff == 0u) ? 0u : 10u, n = uint(r4);
+        if ((clockDiff != 0u && rentDiff != 0u) || r3 > uint64_t(total) || n > total - uint(r3)) {
+            code = ACO_STATUS_NEEDS_CPU; return 2;
+        }
+        if (!resolveSpan(r2, n, true, wOff, rel, span)) return 2;
+        [[dont_unroll]] for (uint i = 0u; i < n; i++) {
+            uint j = uint(r3) + i;
+            memoryOpCold(r2 + uint64_t(i), 1u, true, uint64_t((progWordLoad32(base + (j >> 2)) >> ((j & 3u) * 8u)) & 255u));
+        }
+        r0 = 0ul;
+        return (code == ACO_STATUS_OK) ? 0 : 2;
+    }
+    if (sysId == 10u || sysId == 11u || sysId == 18u || sysId == 1u || sysId == 21u) {
+        // One hash loop serves sol_sha256, both PDA syscalls and the signer derivation of a CPI
+        // (r5 seed lists at r4, checked against the calling program's own id).
+        bool isSigner = (sysId == 1u || sysId == 21u), isPda = (sysId != 10u), isSearch = (sysId == 11u);
+        uint maxSlices = isSearch ? 15u : (isPda ? 16u : 64u), jobs = isSigner ? uint(r5) : 1u;
+        uint wOff, rel, span;
+        // Four signers fit beside the call records; malformed signer seeds are the CPU's to judge
+        if (isSigner && (r5 > 4ul || cfg.frameWords < 512u ||
+                         (r5 != 0ul && !resolveSpan(r4, uint(r5) * 16u, false, wOff, rel, span)))) {
+            code = ACO_STATUS_NEEDS_CPU; return 2;
+        }
+        uint scratchBase = HASH_SCRATCH;
+        [[dont_unroll]] for (uint job = 0u; job < jobs; job++) {
+            uint64_t list = r1, count = r2;
+            if (isSigner) {
+                list  = memoryOpCold(r4 + uint64_t(job * 16u), 8u, false, 0ul);
+                count = memoryOpCold(r4 + uint64_t(job * 16u + 8u), 8u, false, 0ul);
+            }
+            uint n = 0u;
+            if (count > uint64_t(maxSlices) || !resolveSpan(list, uint(count) * 16u, false, wOff, rel, span)) {
+                code = isSigner ? ACO_STATUS_NEEDS_CPU : ACO_STATUS_CPI_ERR; return 2;
             }
             if (!isPda) {
-                int64_t sc = int64_t(max(10u, uint(l) / 2u));
-                if (cu < sc) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-                cu -= sc;
+                if (cu < 85) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+                cu -= 85;
             }
-            [[dont_unroll]] for (uint k = 0u; k < uint(l); k++) {
-                shaPutByte(scratchBase, n, uint(memoryOpCold(a + uint64_t(k), 1u, false, 0ul)));
+            [[dont_unroll]] for (uint i = 0u; i < uint(count); i++) {
+                uint64_t a = memoryOpCold(list + uint64_t(i * 16u), 8u, false, 0ul);
+                uint64_t l = memoryOpCold(list + uint64_t(i * 16u + 8u), 8u, false, 0ul);
+                if (code != ACO_STATUS_OK || l > (isPda ? 32ul : 512ul) || n + uint(l) > 512u ||
+                    !resolveSpan(a, uint(l), false, wOff, rel, span)) {
+                    code = (isSigner || (!isPda && l <= 262144ul)) ? ACO_STATUS_NEEDS_CPU : ACO_STATUS_CPI_ERR; return 2;
+                }
+                if (!isPda) {
+                    int64_t sc = int64_t(max(10u, uint(l) / 2u));
+                    if (cu < sc) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+                    cu -= sc;
+                }
+                [[dont_unroll]] for (uint k = 0u; k < uint(l); k++) {
+                    shaPutByte(scratchBase, n, uint(memoryOpCold(a + uint64_t(k), 1u, false, 0ul)));
+                }
+            }
+            if (isPda && !isSigner &&
+                (!resolveSpan(r3, 32u, false, wOff, rel, span) || !resolveSpan(r4, 32u, true, wOff, rel, span) ||
+                 (isSearch && !resolveSpan(r5, 1u, true, wOff, rel, span)))) return 2;
+            if (!isPda && !resolveSpan(r3, 32u, true, wOff, rel, span)) return 2;
+            uint z[8];
+            [[dont_unroll]] for (int b = 255; b >= 0; b--) {
+                if (isPda && !isSigner) {
+                    if (cu < 1500) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
+                    cu -= 1500;
+                }
+                uint m = n;
+                if (isPda) {
+                    if (isSearch) shaPutByte(scratchBase, m, uint(b));
+                    [[dont_unroll]] for (uint i = 0u; i < 32u; i++) {
+                        uint v = isSigner ? (prog_arena[4u + 4u * progIdx + 2u + (i >> 4)][(i >> 2) & 3u] >> ((i & 3u) * 8u))
+                                          : uint(memoryOpCold(r3 + uint64_t(i), 1u, false, 0ul));
+                        shaPutByte(scratchBase, m, v);
+                    }
+                    [[dont_unroll]] for (uint i = 0u; i < 21u; i++) shaPutByte(scratchBase, m, PDA_MARKER[i]);
+                }
+                shaDigest(scratchBase, m, z);
+                if (!isPda || pdaOffCurve(z)) {
+                    uint64_t outPtr = isPda ? r4 : r3;
+                    [[dont_unroll]] for (uint i = 0u; i < 8u; i++) {
+                        if (isSigner) L_ST32(SIGNER_BASE + job * 8u + i, z[i]);
+                        else memoryOpCold(outPtr + uint64_t(i * 4u), 4u, true, uint64_t(z[i]));
+                    }
+                    if (isSearch) memoryOpCold(r5, 1u, true, uint64_t(uint(b)));
+                    if (!isSigner) r0 = 0ul;
+                    break;
+                }
+                if (isSigner) { code = ACO_STATUS_NEEDS_CPU; return 2; }
+                if (!isSearch || b == 0) { r0 = 1ul; break; }
             }
         }
-        if (isPda && (!resolveSpan(r3, 32u, false, wOff, rel, span) ||
-                      !resolveSpan(r4, 32u, true, wOff, rel, span) ||
-                      (isSearch && !resolveSpan(r5, 1u, true, wOff, rel, span)))) return 2;
-        if (!isPda && !resolveSpan(r3, 32u, true, wOff, rel, span)) return 2;
-        uint z[8];
-        [[dont_unroll]] for (int b = 255; b >= 0; b--) {
-            if (isPda) {
-                if (cu < 1500) { cu = 0; code = ACO_STATUS_OUT_OF_CU; return 2; }
-                cu -= 1500;
-            }
-            uint m = n;
-            if (isPda) {
-                if (isSearch) shaPutByte(scratchBase, m, uint(b));
-                [[dont_unroll]] for (uint i = 0u; i < 32u; i++) shaPutByte(scratchBase, m, uint(memoryOpCold(r3 + uint64_t(i), 1u, false, 0ul)));
-                [[dont_unroll]] for (uint i = 0u; i < 21u; i++) shaPutByte(scratchBase, m, PDA_MARKER[i]);
-            }
-            shaDigest(scratchBase, m, z);
-            if (!isPda || pdaOffCurve(z)) {
-                uint64_t outPtr = isPda ? r4 : r3;
-                [[dont_unroll]] for (uint i = 0u; i < 8u; i++) memoryOpCold(outPtr + uint64_t(i * 4u), 4u, true, uint64_t(z[i]));
-                if (isSearch) memoryOpCold(r5, 1u, true, uint64_t(uint(b)));
-                r0 = 0ul;
-                break;
-            }
-            if (!isSearch || b == 0) { r0 = 1ul; break; }
-        }
-        return (code == ACO_STATUS_OK) ? 0 : 2;
-#else
-        pc = nextPc; yieldInfo = sysId; code = ACO_STATUS_YIELD_CRYPTO; return 2;
-#endif
+        if (code != ACO_STATUS_OK) return 2;
+        if (isSigner) { pc = nextPc; yieldInfo = sysId; code = ACO_STATUS_YIELD_CPI; return 2; }
+        return 0;
     }
+#else
+    if (sysId == 10u || sysId == 11u || sysId == 18u || sysId == 19u || sysId == 22u) {
+        pc = nextPc; yieldInfo = sysId; code = ACO_STATUS_YIELD_CRYPTO; return 2;
+    }
+#endif
 
     // Memory-streaming syscalls: 2..5 (memcpy/memmove/memset/memcmp), 6/8 (log), 12/13 (sysvars),
     // 20/23 (return_data). Each is 1..3 streaming steps over guest spans. A step's parameters are
@@ -685,7 +869,7 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
         if ((cfg.flagsAndProg & ACO_FLAG_YIELD_EXT_SYS) != 0u) {
             yieldInfo = rawHash; code = ACO_STATUS_YIELD_SYSCALL;
         } else {
-            code = ACO_STATUS_ABORT;
+            code = ACO_STATUS_NEEDS_CPU;
         }
         return 2;
     }
@@ -909,6 +1093,26 @@ bool evalJump(uint k, uint64_t a, uint64_t b, bool narrow) {
     }
 }
 
+const uint COLD_MIN_RUN = 1u;
+uint coldRun = 0u;
+#ifdef ACO_PROFILE
+// Profiling Tier-0: one word per executed instruction, natural layout, TRACE_CAP words per lane
+// after the last lane block. Bits 0..19 slot, 20..23 program,
+// 24..27 bit (address & 3) for a load or store.
+const uint TRACE_CAP = 262144u;
+uint traceN = 0u;
+void tracePc(uint tag) {
+    uint op = tag & 255u, cls = op & 7u, ph = 0u;
+    if (cls >= 1u && cls <= 3u) {
+        uint base = (tag >> (cls == 1u ? 12u : 8u)) & 15u;
+        ph = 1u << ((uint(getReg(base)) + (prog_arena[prog_arena[4u + 4u * progIdx].x + pc].y & 65535u)) & 3u);
+    }
+    uint base0 = cfg.laneCount * (ZONE_COW + cfg.cowLines * 17u) + laneId() * TRACE_CAP;
+    if (traceN < TRACE_CAP) lane_w[base0 + traceN] = pc | (progIdx << 20) | (ph << 24);
+    traceN++;
+}
+#endif
+
 void runColdLoop(bool checkHotReentry, bool skipFirstHotCheck) {
     uint cFlags = cfg.flagsAndProg & 65535u;
     if ((cFlags & ACO_FLAG_YIELD_ON_COLD) != 0u && checkHotReentry && !skipFirstHotCheck) {
@@ -931,9 +1135,18 @@ void runColdLoop(bool checkHotReentry, bool skipFirstHotCheck) {
         }
         skipNow = false;
         if (cu <= 0) { cu = 0; code = ACO_STATUS_OUT_OF_CU; mode = MODE_DONE; return; }
-        cu--;
-        if (pc >= slotCount) { code = ACO_STATUS_PC_OOB; mode = MODE_DONE; return; }
+        if (pc >= slotCount) { cu--; code = ACO_STATUS_PC_OOB; mode = MODE_DONE; return; }
         uvec4 x = prog_arena[insnVecOff + pc];
+        // A compiled hot entry (its stage number sits above the opcode) ends the excursion, once
+        // it has run long enough to be worth the round trip and with budget left for a superblock
+        if ((cFlags & ACO_FLAG_REENTER) != 0u && (x.x >> 16) != 0u && coldRun >= COLD_MIN_RUN && cu >= 128) {
+            yieldInfo = pc; code = ACO_STATUS_YIELD_COLD; mode = MODE_DONE; return;
+        }
+        coldRun++;
+        cu--;
+#ifdef ACO_PROFILE
+        tracePc(x.x);
+#endif
         uint tag = x.x & 0x1ffu, op = x.x & 255u, k = op >> 4, cls = op & 7u;
         uint regs = (x.x >> 8) & 255u;
         bool isSyscall = (tag == 0x185u);
@@ -954,9 +1167,11 @@ void runColdLoop(bool checkHotReentry, bool skipFirstHotCheck) {
                 uint regIdx = v2 ? s : (sbpfVer == 3u ? d : (x.z & 15u));
                 uint64_t ptr = getReg(regIdx);
                 uint64_t base = (sbpfVer == 3u ? 0ul : 0x100000000ul) + uint64_t(textVaddr);
+                // Call depth is checked before the target, and the slot index truncates; a target
+                // in the second half of an lddw faults when it is executed
                 uint64_t rel = ptr - base;
-                if ((rel & 7ul) != 0ul || (rel >> 3) >= uint64_t(slotCount) ||
-                    (prog_arena[insnVecOff + uint(rel >> 3)].x & 255u) == 0u) {
+                if (depth >= 63u) { code = ACO_STATUS_CALL_DEPTH; mode = MODE_DONE; return; }
+                if ((rel >> 3) >= uint64_t(slotCount)) {
                     code = ACO_STATUS_INVALID_INSN; mode = MODE_DONE; return;
                 }
                 target = uint(rel >> 3);
@@ -995,13 +1210,16 @@ void runColdLoop(bool checkHotReentry, bool skipFirstHotCheck) {
 // effects are applied. Lanes waiting on another service stay untouched, so resume
 // dispatches can be chained in one command buffer without ever skipping a syscall.
 bool initLaneState(bool resume, uint resumeStatus) {
-    uint lid    = gl_GlobalInvocationID.x;
+    uint lid    = laneId();
     uint stride = ZONE_COW + cfg.cowLines * 17u;
     laneBaseIdx = (lid & ~31u) * stride + (lid & 31u);
 
     uint cProg  = cfg.flagsAndProg >> 16;
 
     if (resume && L_LD32(1u) != resumeStatus) return false;
+    // A listed group can hold lanes for several stages, all running at once: take only our own
+    if (resumeStatus == ACO_STATUS_YIELD_COLD && (cfg.flagsAndProg & ACO_FLAG_LISTED) != 0u &&
+        L_LD32(HDR_STAGE) != ACO_STAGE) return false;
 
     patVecOff   = L_LD32(0u);
     uvec4 ph0   = shared_arena[patVecOff];
@@ -1019,6 +1237,7 @@ bool initLaneState(bool resume, uint resumeStatus) {
 
     code = ACO_STATUS_OK;
     yieldInfo = 0u;
+    coldOnly = false;
 
     if (resume) {
         cu         = int64_t(L_LD64(2u));
@@ -1034,6 +1253,11 @@ bool initLaneState(bool resume, uint resumeStatus) {
         retDataLen = htr >> 16;
         cowCount   = L_LD32(30u);
         vmCalls    = L_LD32(31u);
+        stkTouch   = pair64(L_LD32(HDR_STK_TOUCH), L_LD32(HDR_STK_TOUCH_HI));
+        heapTouch  = L_LD32(HDR_HEAP_TOUCH);
+#ifdef ACO_PROFILE
+        traceN     = L_LD32(HDR_TRACE);
+#endif
         cowBloom   = 0u;
 #ifdef ACO_HAS_COW
         [[dont_unroll]] for (uint i = 0u; i < cowCount; i++) cowBloom |= cowBloomBit(L_LD32(cowBaseWord(i)));
@@ -1053,6 +1277,8 @@ bool initLaneState(bool resume, uint resumeStatus) {
         cowCount   = 0u;
         cowBloom   = 0u;
         vmCalls    = 1u;
+        stkTouch   = 0ul;
+        heapTouch  = 0u;
     }
     return true;
 }
@@ -1071,5 +1297,16 @@ void saveContinuation() {
     }
     L_ST32(30u, cowCount);
     L_ST32(31u, vmCalls);
+    L_ST32(HDR_STK_TOUCH, uint(stkTouch));
+    L_ST32(HDR_STK_TOUCH_HI, uint(stkTouch >> 32));
+    L_ST32(HDR_HEAP_TOUCH, heapTouch);
+#ifdef ACO_PROFILE
+    L_ST32(HDR_TRACE, traceN);
+#endif
+    if (code == ACO_STATUS_YIELD_COLD) {
+        // Which stage runs the lane next: the pipeline compiled for this entry, or 0 for Tier-0
+        uvec4 p0 = prog_arena[4u + 4u * progIdx];
+        L_ST32(HDR_STAGE, (coldOnly || pc >= p0.y) ? 0u : (prog_arena[p0.x + pc].x >> 16));
+    }
 }
 #endif // ACO_QUOTE_IO

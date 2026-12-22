@@ -189,6 +189,7 @@ import Trjitt.Backend.X64ColdEmit
 import Trjitt.Backend.X64ColdDeoptSim
 import Trjitt.Backend.X64ColdPool
 import Trjitt.Backend.X64ColdBroke
+import Trjitt.Backend.X64WindowLone
 import Trjitt.Backend.X64ColdMidCompiled
 import Trjitt.Backend.X64ColdDecodeLocal
 import Trjitt.Backend.X64ColdMidPool
@@ -373,6 +374,7 @@ import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64BlockCompiled
 import Trjitt.Backend.X64BlockFunded
 import Trjitt.Backend.X64BlockEntry
+import Trjitt.Backend.X64BlockChain
 import Trjitt.Backend.X64StubBind
 import Trjitt.Backend.X64ExitLabels
 import Trjitt.Backend.X64FrameSafe

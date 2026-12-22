@@ -298,6 +298,47 @@ def nextBlock (ir : PackedIrProg) (pc : Nat) : BasicBlock := Id.run do
     if stop >= ir.numSlots || ir.leaders.test stop || opcode == 0 then break
   return ⟨pc, stop, cost⟩
 
+private def nextBlockLoop (text : ByteArray) (leaders : BitSet) (n : Nat) :
+    Nat → Nat → Nat → BasicBlock → BasicBlock
+  | 0, stop, cost, b => ⟨b.startPc, stop, cost⟩
+  | k + 1, stop, cost, b =>
+    let opcode := text.get! (8*stop)
+    let stop := stop + (if opcode == 0x18 then 2 else 1)
+    if stop >= n || leaders.test stop || opcode == 0 then ⟨b.startPc, stop, cost + 1⟩
+    else nextBlockLoop text leaders n k stop (cost + 1) b
+
+private def nextBlockFast (ir : PackedIrProg) (pc : Nat) : BasicBlock :=
+  nextBlockLoop ir.rawText ir.leaders ir.numSlots (min 1023 (ir.numSlots - pc)) pc 0 ⟨pc, pc, 0⟩
+
+@[csimp] private theorem nextBlock_eq_fast : nextBlock = nextBlockFast := by
+  funext ir pc
+  unfold nextBlock nextBlockFast
+  dsimp only
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  simp only [Std.Legacy.Range.size, Nat.add_one_sub_one, Nat.sub_zero, Nat.div_one]
+  generalize min 1023 (ir.numSlots - pc) = k
+  suffices ∀ i stop cost, (Id.run do
+      let r ← forIn (List.range' i k 1) (stop, cost) fun _ r => do
+        let opcode := ir.rawText.get! (8*r.1)
+        let stop := r.1 + (if opcode == 0x18 then 2 else 1)
+        if (stop >= ir.numSlots || ir.leaders.test stop || opcode == 0) = true then
+          pure (ForInStep.done (stop, r.2 + 1))
+        else pure (ForInStep.yield (stop, r.2 + 1))
+      pure (⟨pc, r.1, r.2⟩ : BasicBlock)) =
+      nextBlockLoop ir.rawText ir.leaders ir.numSlots k stop cost ⟨pc, pc, 0⟩ from this 0 pc 0
+  induction k with
+  | zero => intro i stop cost; rfl
+  | succ k ih =>
+    intro i stop cost
+    rw [nextBlockLoop]
+    simp only [List.range'_succ, List.forIn_cons, Id.run, Bind.bind, Pure.pure]
+    generalize (stop + if (ir.rawText.get! (8 * stop) == 0x18) = true then 2 else 1) = stop'
+    by_cases h : (decide (stop' ≥ ir.numSlots) || ir.leaders.test stop' ||
+        ir.rawText.get! (8 * stop) == 0) = true
+    · simp only [h, ↓reduceIte]
+    · simp only [h, ↓reduceIte, Bool.false_eq_true]
+      exact ih _ _ _
+
 def successors (op : IrOpView) (stop : Nat) : List Nat :=
   match op with
   | .exit | .empty => []
@@ -473,6 +514,70 @@ def scanRun (ir : PackedIrProg) (pc refund : Nat) (first : MemAccess) : AccessRu
     cur := cur + opSlotAdvance op
   return run
 
+/-- `decoded` for loops that match on the op at once, so that no op is allocated. -/
+@[inline] private def decodedInline (ir : PackedIrProg) (pc : Nat) : IrOpView :=
+  match decodeSlotsFast ir.version ir.rawText pc ir.version.staticSyscalls with
+  | .ok i => .ofInsn i
+  | .error _ => .empty
+
+private theorem decoded_eq_inline : decoded = decodedInline := by
+  funext ir pc
+  rw [decoded, decodeSlotsFast_eq, decodedInline]
+
+private def scanRunLoop (ir : PackedIrProg) (base : Reg) :
+    Nat → Nat → Nat → Int → Int → UInt8 → AccessRun
+  | 0, _, last, lo, hi, mode => ⟨last, lo, hi, mode⟩
+  | k + 1, cur, last, lo, hi, mode =>
+    let op := decoded ir cur
+    -- An access through another base ends the run, one that overwrites the base is its last.
+    let mem := fun (r : Reg) (off : Int) (w : MemWidth) (m : UInt8) (_ : Unit) =>
+      if r != base then ⟨last, lo, hi, mode⟩ else
+      let lo' := min lo off
+      let hi' := max hi (off + w.bytes.toNat)
+      if hi' - lo' > 4096 then ⟨last, lo, hi, mode⟩
+      else if written op == base then ⟨cur, lo', hi', mode ||| m⟩
+      else scanRunLoop ir base k (cur + 1) cur lo' hi' (mode ||| m)
+    match op with
+    | .ldx w _ r o => mem r o.toInt w 1 ()
+    | .stx w r _ o | .stImm w r o _ => mem r o.toInt w 2 ()
+    | op =>
+      if (opClobbersWinRegs op).1 || written op == base then ⟨last, lo, hi, mode⟩
+      else scanRunLoop ir base k (cur + opSlotAdvance op) last lo hi mode
+
+private def scanRunFast (ir : PackedIrProg) (pc refund : Nat) (first : MemAccess) : AccessRun :=
+  scanRunLoop ir first.base refund (pc + 1) pc first.off first.stop first.mode
+
+@[csimp] private theorem scanRun_eq_fast : scanRun = scanRunFast := by
+  funext ir pc refund first
+  unfold scanRun scanRunFast
+  dsimp only
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  simp only [Std.Legacy.Range.size, Nat.add_one_sub_one, Nat.sub_zero, Nat.div_one]
+  generalize pc + 1 = cur
+  obtain ⟨base, lo, hi, mode⟩ := first
+  dsimp only
+  generalize pc = last, 0 = i
+  induction refund generalizing i cur last lo hi mode with
+  | zero => rfl
+  | succ k ih =>
+    rw [scanRunLoop]
+    simp only [List.range'_succ, List.forIn_cons, Id.run, Bind.bind, Pure.pure] at ih ⊢
+    cases decoded ir cur <;> dsimp only [access?, opSlotAdvance]
+    case ldx w d r o | stx w r d o | stImm w r o d =>
+      by_cases h1 : (r != base) = true
+      · simp only [h1, ↓reduceIte]
+      by_cases h2 : max hi (o.toInt + ↑w.bytes.toNat) - min lo o.toInt > 4096
+      · simp only [h1, h2, ↓reduceIte, Bool.false_eq_true]
+      simp only [h1, h2, ↓reduceIte, Bool.false_eq_true]
+      generalize (written _ == base) = c3
+      cases c3
+      · exact ih ..
+      · rfl
+    all_goals
+      generalize (opClobbersWinRegs _).1 = c1
+      generalize (written _ == base) = c2
+      cases c1 <;> cases c2 <;> first | rfl | exact ih ..
+
 def emitRunLoop (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
     (published : Option BitSet) :
     Nat → Nat → Array Int → AccessRun → EmitState → EmitState × IrOpView
@@ -520,6 +625,205 @@ def emitRunLoop (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
     let aliases := if fixed then advanceAliases aliases op else aliases
     return emitRunLoop ir plan fixed published refund (cur + opSlotAdvance op) aliases run s
 
+/-! ### The per-instruction loop as compiled
+
+`emitRunLoop` carries its run and emit state in structures, asks `access?` for a description of
+each access and hands a rewritten op to `emitOp`, which matches on it again. The compiled loop
+matches once, keeps the run in scalar arguments, and appends straight to the code buffer. Only
+traps, calls and exits still go through `emitOp`. -/
+
+@[inline] private def isDivision : AluOp → Bool
+  | .div | .mod | .sdiv | .smod => true
+  | _ => false
+
+@[inline] private def windowCall (ts : EmitTasks) (cb : CodeBuf) (pc refund : Nat) (wr : Bool)
+    (w : MemWidth) (base : Reg) (off : Int16) : CodeBuf :=
+  let b := emitX64WinStart cb rdx base (Int32.ofInt off.toInt)
+  let b := emitMov32ri b rcx (packColdArgs pc.toUInt32 refund.toUInt32)
+  emitCallFixup b (probeId ts.targets.numSlots wr w)
+
+@[inline] private def runProbeCall (ir : PackedIrProg) (cb : CodeBuf) (cur refund : Nat)
+    (base : Reg) (run : AccessRun) : CodeBuf :=
+  let b := emitX64WinStart cb rdx base (Int32.ofInt run.lo)
+  let b := emitMov32ri b rax (run.hi - run.lo).toNat.toUInt32
+  emitCallFixup (emitMov32ri b rcx (packColdArgs cur.toUInt32 (refund+1).toUInt32))
+    (runProbe ir.numSlots run.mode)
+
+private def emitRunLoopFast (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
+    (published : Option BitSet) :
+    Nat → Nat → Array Int → Nat → Int → Int → UInt8 → EmitTasks → CodeBuf → EmitState × IrOpView
+  | 0, _, _, _, _, _, _, ts, cb => (⟨ts, cb⟩, .empty)
+  | refund+1, cur, aliases, last, lo, hi, mode, ts, cb =>
+    let op := decodedInline ir cur
+    let next := fun (last : Nat) (lo hi : Int) (mode : UInt8) (ts : EmitTasks) (cb : CodeBuf) =>
+      if refund == 0 then ((⟨ts, cb⟩ : EmitState), op)
+      else emitRunLoopFast ir plan fixed published refund (cur + opSlotAdvance op)
+        (if fixed then inline (advanceAliases aliases op) else aliases) last lo hi mode ts cb
+    let access := fun (r : Reg) (off : Int16) (w : MemWidth)
+        (frame : Int16 → CodeBuf → CodeBuf) (direct : CodeBuf → CodeBuf)
+        (window : UInt16 → CodeBuf → CodeBuf) (m : UInt8) =>
+      let single := fun (last : Nat) (lo hi : Int) (mode : UInt8) =>
+        if r == 10 && fixedFrame4K ir.version ir.cfg &&
+            off.toInt ≥ -4096 && off.toInt + w.bytes.toNat ≤ 0 then
+          next last lo hi mode ts (direct cb)
+        else if cur >= 0x400000 then
+          let ⟨ts, cb⟩ := emitOp ir plan ⟨ts, cb⟩ cur refund op true
+          next last lo hi mode ts cb
+        else next last lo hi mode ts (window 0 (windowCall ts cb cur refund (m == 2) w r off))
+      let delta := if fixed then aliases[r.toNat]! else unknownDelta
+      if delta != unknownDelta then
+        if delta + off.toInt ≥ -4096 && delta + (off.toInt + w.bytes.toNat) ≤ 0 then
+          next last lo hi mode ts (frame (Int16.ofInt (delta + off.toInt)) cb)
+        else single last lo hi mode
+      else if r < 10 && cur < 0x400000 then
+        if cur > last || mode == 0 then
+          if refund > 0 && written op != r then
+            let run := scanRun ir cur refund ⟨r, off.toInt, off.toInt + w.bytes.toNat, m⟩
+            if run.last > cur then
+              let cb := runProbeCall ir cb cur refund r run
+              if run.mode != 0 then
+                next run.last run.lo run.hi run.mode ts (window (off.toInt - run.lo).toNat.toUInt16 cb)
+              else
+                let ⟨ts, cb⟩ := emitOp ir plan ⟨ts, cb⟩ cur refund op true
+                next run.last run.lo run.hi run.mode ts cb
+            else single 0 0 0 0
+          else single last lo hi mode
+        else next last lo hi mode ts (window (off.toInt - lo).toNat.toUInt16 cb)
+      else single last lo hi mode
+    let slow := fun (direct : Bool) =>
+      let ⟨ts, cb⟩ := emitOp ir plan ⟨ts, cb⟩ cur refund op direct
+      next last lo hi mode ts cb
+    let bias := ts.targets.frameBias
+    let branch := fun (cc : Option X64Cond) (off : Int16) (cb : CodeBuf) =>
+      let id := resolveJumpTarget ts.targets (jumpTargetPc cur off)
+      next last lo hi mode ts (emitBranchWithOptionalRefund cb cc id refund (boundOffset ⟨ts, cb⟩ id))
+    match op with
+    | .ldx w d r off =>
+      access r off w (fun a b => emitX64FastFrameLoad b w d (x64FrameDisp bias a))
+        (fun b => emitX64FastFrameLoad b w d off) (fun a b => emitX64FastWinLoad b 0 w d a) 1
+    | .stx w r s off =>
+      access r off w (fun a b => emitX64FastFrameStoreReg b w s (x64FrameDisp bias a))
+        (fun b => emitX64FastFrameStoreReg b w s off) (fun a b => emitX64FastWinStoreReg b 0 w s a) 2
+    | .stImm w r off k =>
+      access r off w (fun a b => emitX64FastFrameStoreImm b w (x64FrameDisp bias a) k)
+        (fun b => emitX64FastFrameStoreImm b w off k) (fun a b => emitX64FastWinStoreImm b 0 w a k) 2
+    | .alu64Imm a d k =>
+      if isDivision a then slow true
+      else next last lo hi mode ts (emitX64Alu64ImmToBuf ir.version cb a d k 0 0 false false)
+    | .alu64Reg a d r =>
+      if isDivision a then slow true
+      else next last lo hi mode ts (emitX64Alu64RegToBuf cb a d r 0 0 false false)
+    | .alu32Imm a d k =>
+      if isDivision a then slow true
+      else next last lo hi mode ts (emitX64Alu32ImmToBuf ir.version cb a d k 0 0 false false)
+    | .alu32Reg a d r =>
+      if isDivision a then slow true
+      else next last lo hi mode ts (emitX64Alu32RegToBuf ir.version cb a d r 0 0 false false)
+    | .lddw d k => next last lo hi mode ts (emitX64Lddw cb d k)
+    | .ja off => branch none off cb
+    | .jcc64Imm c d off k => branch (some (jmpCondToX64 c)) off (emitX64Cmp64Imm cb c d k)
+    | .jcc64Reg c d r off => branch (some (jmpCondToX64 c)) off (emitX64Cmp64Reg cb c d r)
+    | .callImm dest => slow <| match published with
+      | some done => dest == plan.entryPc || (dest.toNat < ir.numSlots && done.test dest.toNat)
+      | none => true
+    | _ => slow published.isNone
+
+private theorem emitRunLoop_eq_loop (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
+    (published : Option BitSet) : ∀ (n cur : Nat) (aliases : Array Int) (run : AccessRun)
+      (ts : EmitTasks) (cb : CodeBuf),
+    emitRunLoop ir plan fixed published n cur aliases run ⟨ts, cb⟩ =
+      emitRunLoopFast ir plan fixed published n cur aliases run.last run.lo run.hi run.mode ts cb := by
+  intro n
+  induction n with
+  | zero => intros; rfl
+  | succ refund ih =>
+    intro cur aliases run ts cb
+    have hr : (refund + 1) - min (refund + 1) (0 + 1) = refund := by omega
+    conv => lhs; unfold emitRunLoop
+    rw [emitRunLoopFast, ← decoded_eq_inline]
+    simp only [inline]
+    obtain ⟨last, lo, hi, mode⟩ := run
+    generalize decoded ir cur = op
+    have back : ∀ cur aliases last lo hi mode ts cb,
+        emitRunLoopFast ir plan fixed published refund cur aliases last lo hi mode ts cb =
+          emitRunLoop ir plan fixed published refund cur aliases ⟨last, lo, hi, mode⟩ ⟨ts, cb⟩ :=
+      fun cur aliases last lo hi mode ts cb => (ih cur aliases ⟨last, lo, hi, mode⟩ ts cb).symm
+    cases op
+    case alu64Imm a d k | alu64Reg a d k | alu32Imm a d k | alu32Reg a d k =>
+      cases a <;> simp only [back, access?, emitOp, emitX64Op, emitAluAt, isDivision, EmitState.withCb,
+        Id.run, Pure.pure, ↓reduceIte, Bool.false_eq_true]
+    case lddw | ja | jcc64Imm | jcc64Reg =>
+      simp only [back, access?, emitOp, emitX64Op, EmitState.withCb, boundOffset,
+        opCuMax, machOpMaxCu, IrOpView.maxCu, hr, Id.run, Pure.pure]
+    case ldx w d r off | stx w r d off | stImm w r off d =>
+      simp only [back, access?, Id.run, Pure.pure]
+      generalize (if fixed = true then aliases[r.toNat]! else unknownDelta) = δ
+      generalize scanRun ir cur refund _ = run
+      generalize emitRunLoop ir plan fixed published refund (cur + _) _ = rec
+      by_cases c0 : (refund == 0) = true
+      all_goals
+        simp only [c0, ↓reduceIte, Bool.false_eq_true]
+        by_cases f1 : (r == 10 && fixedFrame4K ir.version ir.cfg && decide (off.toInt ≥ -4096) &&
+            decide (off.toInt + ↑w.bytes.toNat ≤ 0)) = true
+        all_goals
+          by_cases f2 : cur ≥ 0x400000
+          all_goals
+            by_cases c1 : (δ != unknownDelta) = true
+            · simp only [c1, ↓reduceIte]
+              by_cases c2 : (decide (δ + off.toInt ≥ -4096) &&
+                  decide (δ + (off.toInt + ↑w.bytes.toNat) ≤ 0)) = true
+              · simp only [c2, ↓reduceIte]
+                rfl
+              · simp only [c2, ↓reduceIte, Bool.false_eq_true, emitOp, memory, EmitState.withCb,
+                  f1, f2] <;> rfl
+            · simp only [c1, ↓reduceIte, Bool.false_eq_true]
+              by_cases c3 : (decide (r < 10) && decide (cur < 0x400000)) = true
+              · simp only [c3, ↓reduceIte]
+                by_cases c4 : (decide (cur > last) || mode == 0) = true
+                · have c8 : (mode != 0 && decide (cur ≤ last)) = false := by
+                    rcases Bool.or_eq_true _ _ ▸ c4 with h | h
+                    · simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+                      exact .inr (Nat.not_le_of_gt (of_decide_eq_true h))
+                    · simp only [bne, h, Bool.not_true, Bool.false_and]
+                  simp only [c4, ↓reduceIte]
+                  generalize hc5 : (decide (refund > 0) && written _ != r) = c5
+                  cases c5
+                  case true =>
+                    simp only [↓reduceIte]
+                    by_cases c6 : run.last > cur
+                    · have c7 : decide (cur ≤ run.last) = true := decide_eq_true (Nat.le_of_lt c6)
+                      simp only [c6, c7, ↓reduceIte, Bool.and_true]
+                      by_cases c9 : (run.mode != 0) = true
+                      · simp only [c9, ↓reduceIte]
+                        rfl
+                      · simp only [c9, ↓reduceIte, Bool.false_eq_true]
+                        rfl
+                    · simp only [c6, ↓reduceIte, Bool.false_eq_true, bne_self_eq_false,
+                        Bool.false_and, emitOp, memory, EmitState.withCb, f1, f2] <;> rfl
+                  case false =>
+                    simp only [c8, ↓reduceIte, Bool.false_eq_true, emitOp, memory,
+                      EmitState.withCb, f1, f2] <;> rfl
+                · have c8 : (mode != 0 && decide (cur ≤ last)) = true := by
+                    have h := Bool.or_eq_false_iff.mp (Bool.eq_false_iff.mpr c4)
+                    simp only [bne, h.2, Bool.not_false, Bool.true_and, decide_eq_true_eq]
+                    exact Nat.le_of_not_lt (of_decide_eq_false h.1)
+                  simp only [c4, c8, ↓reduceIte, Bool.false_eq_true]
+                  rfl
+              · simp only [c3, ↓reduceIte, Bool.false_eq_true, emitOp, memory, EmitState.withCb,
+                  f1, f2] <;> rfl
+    all_goals
+      cases published <;> simp only [back, access?, Id.run, Pure.pure, Option.isNone] <;> rfl
+
+private def emitRunLoopCompiled (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
+    (published : Option BitSet) (n cur : Nat) (aliases : Array Int) (run : AccessRun)
+    (st : EmitState) : EmitState × IrOpView :=
+  emitRunLoopFast ir plan fixed published n cur aliases run.last run.lo run.hi run.mode
+    st.toEmitTasks st.cb
+
+@[csimp] private theorem emitRunLoop_eq_compiled : @emitRunLoop = @emitRunLoopCompiled := by
+  funext ir plan fixed published n cur aliases run st
+  exact emitRunLoop_eq_loop ..
+
 def emitCompactInsnLoop (ir : PackedIrProg) (plan : MachPlan) (cost pc : Nat)
     (st : EmitState) (published : Option BitSet) : EmitState × IrOpView :=
   emitRunLoop ir plan (fixedFrame4K ir.version ir.cfg) published cost pc frameRoot ⟨0, 0, 0, 0⟩ st
@@ -534,6 +838,168 @@ def emitCompactBlockLoop (ir : PackedIrProg) (plan : MachPlan) (blkMeta : Array 
     let st1 := debitBlock (st.markTargetHere bpc) bpc.toNat cost
     let st2 := (emitCompactInsnLoop ir plan cost bpc.toNat st1 none).1
     emitCompactBlockLoop ir plan blkMeta rem (bi + 1) st2
+
+/-- Every block in address order. Returns the leaders and the emitted state. -/
+def compactBlocks (ir : PackedIrProg) (plan : MachPlan) (start : EmitState) :
+    Array UInt32 × EmitState := Id.run do
+  let mut leaders : Array UInt32 := #[]
+  let mut s := start
+  let mut pc := 0
+  for _ in [:ir.numSlots] do
+    if pc >= ir.numSlots then break
+    let block := nextBlock ir pc
+    let cost := block.insnCount
+    s := s.markTargetHere pc.toUInt32
+    leaders := leaders.push pc.toUInt32
+    s := debitBlock s pc cost
+    s := (emitCompactInsnLoop ir plan cost pc s none).1
+    pc := block.endPc
+  return (leaders, s)
+
+private def compactBlocksLoop (ir : PackedIrProg) (plan : MachPlan) :
+    Nat → Nat → Array UInt32 → EmitState → Array UInt32 × EmitState
+  | 0, _, leaders, s => (leaders, s)
+  | k + 1, pc, leaders, s =>
+    if pc >= ir.numSlots then (leaders, s) else
+    let block := nextBlock ir pc
+    let cost := block.insnCount
+    compactBlocksLoop ir plan k block.endPc (leaders.push pc.toUInt32)
+      (emitCompactInsnLoop ir plan cost pc (debitBlock (s.markTargetHere pc.toUInt32) pc cost) none).1
+
+private def compactBlocksFast (ir : PackedIrProg) (plan : MachPlan) (start : EmitState) :=
+  compactBlocksLoop ir plan ir.numSlots 0 #[] start
+
+@[csimp] private theorem compactBlocks_eq_fast : compactBlocks = compactBlocksFast := by
+  funext ir plan start
+  unfold compactBlocks compactBlocksFast
+  dsimp only
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  simp only [Std.Legacy.Range.size, Nat.add_one_sub_one, Nat.sub_zero, Nat.div_one]
+  suffices ∀ k i leaders s pc, (Id.run do
+      let r ← forIn (List.range' i k 1) (leaders, s, pc) fun _ r => do
+        if r.2.2 ≥ ir.numSlots then pure (ForInStep.done (r.1, r.2.1, r.2.2)) else
+        pure (ForInStep.yield (r.1.push r.2.2.toUInt32,
+          (emitCompactInsnLoop ir plan (nextBlock ir r.2.2).insnCount r.2.2
+            (debitBlock (r.2.1.markTargetHere r.2.2.toUInt32) r.2.2
+              (nextBlock ir r.2.2).insnCount) none).1, (nextBlock ir r.2.2).endPc))
+      pure (r.1, r.2.1)) = compactBlocksLoop ir plan k pc leaders s from this ir.numSlots 0 #[] start 0
+  intro k
+  induction k with
+  | zero => intros; rfl
+  | succ k ih =>
+    intro i leaders s pc
+    rw [compactBlocksLoop]
+    simp only [List.range'_succ, List.forIn_cons, Id.run, Bind.bind, Pure.pure]
+    by_cases h : pc ≥ ir.numSlots
+    · simp only [h, ↓reduceIte]
+    · simp only [h, ↓reduceIte]
+      exact ih ..
+
+/-- Two mask words and a stream offset per 64 PCs, then the leaders' code offsets. -/
+def leaderIndex (n : Nat) (leaders positions : Array UInt32) : ByteArray × ByteArray := Id.run do
+  let groups := (n+63)/64
+  let mut index := CodeBuf.emptyWithCapacity (12*groups)
+  let mut stream := CodeBuf.emptyWithCapacity (leaders.size+4*groups)
+  let mut pos := 0
+  for group in [:groups] do
+    let offset := (12*groups + stream.bytes.size).toUInt32
+    let mut mask : UInt64 := 0
+    let mut prev := 0
+    for _ in [:64] do
+      if pos >= leaders.size || leaders[pos]!.toNat / 64 != group then break
+      let addr := positions[pos]!
+      if mask == 0 then stream := stream.emitU32LE addr
+      else if addr-prev < 255 then stream := stream.emitU8 (addr-prev).toUInt8
+      else stream := (stream.emitU8 255).emitU32LE addr
+      mask := mask ||| (1 <<< (leaders[pos]!.toUInt64 &&& 63))
+      prev := addr
+      pos := pos + 1
+    index := ((index.emitU32LE mask.toUInt32).emitU32LE (mask >>> 32).toUInt32).emitU32LE offset
+  return (index.bytes, stream.bytes)
+
+private def leaderGroup (leaders positions : Array UInt32) (group : Nat) :
+    Nat → Nat → UInt64 → UInt32 → CodeBuf → CodeBuf × UInt64 × Nat
+  | 0, pos, mask, _, stream => (stream, mask, pos)
+  | k + 1, pos, mask, prev, stream =>
+    if pos >= leaders.size || leaders[pos]!.toNat / 64 != group then (stream, mask, pos) else
+    let addr := positions[pos]!
+    leaderGroup leaders positions group k (pos + 1) (mask ||| (1 <<< (leaders[pos]!.toUInt64 &&& 63))) addr
+      (if mask == 0 then stream.emitU32LE addr
+       else if addr-prev < 255 then stream.emitU8 (addr-prev).toUInt8
+       else (stream.emitU8 255).emitU32LE addr)
+
+private def leaderGroups (leaders positions : Array UInt32) (total : Nat) :
+    Nat → Nat → Nat → CodeBuf → CodeBuf → ByteArray × ByteArray
+  | 0, _, _, index, stream => (index.bytes, stream.bytes)
+  | k + 1, group, pos, index, stream =>
+    let offset := (12*total + stream.bytes.size).toUInt32
+    match leaderGroup leaders positions group 64 pos 0 0 stream with
+    | (stream, mask, pos) =>
+      leaderGroups leaders positions total k (group + 1) pos
+        (((index.emitU32LE mask.toUInt32).emitU32LE (mask >>> 32).toUInt32).emitU32LE offset) stream
+
+private def leaderIndexFast (n : Nat) (leaders positions : Array UInt32) : ByteArray × ByteArray :=
+  let groups := (n+63)/64
+  leaderGroups leaders positions groups groups 0 0 (CodeBuf.emptyWithCapacity (12*groups))
+    (CodeBuf.emptyWithCapacity (leaders.size+4*groups))
+
+private def leaderStep (leaders positions : Array UInt32) (group : Nat)
+    (r : CodeBuf × Nat × UInt64 × UInt32) : Id (ForInStep (CodeBuf × Nat × UInt64 × UInt32)) :=
+  if (decide (r.2.1 ≥ leaders.size) || leaders[r.2.1]!.toNat / 64 != group) = true then
+    pure (.done r)
+  else
+    let mask := r.2.2.1 ||| 1 <<< (leaders[r.2.1]!.toUInt64 &&& 63)
+    let addr := positions[r.2.1]!
+    if (r.2.2.1 == 0) = true then pure (.yield (r.1.emitU32LE addr, r.2.1 + 1, mask, addr))
+    else if addr - r.2.2.2 < 255 then
+      pure (.yield (r.1.emitU8 (addr - r.2.2.2).toUInt8, r.2.1 + 1, mask, addr))
+    else pure (.yield ((r.1.emitU8 255).emitU32LE addr, r.2.1 + 1, mask, addr))
+
+private theorem leaderGroup_eq (leaders positions : Array UInt32) (group : Nat) :
+    ∀ (k i : Nat) (r : CodeBuf × Nat × UInt64 × UInt32),
+      leaderGroup leaders positions group k r.2.1 r.2.2.1 r.2.2.2 r.1 =
+        (let s := Id.run (forIn (List.range' i k 1) r fun _ r => leaderStep leaders positions group r)
+         (s.1, s.2.2.1, s.2.1))
+  | 0, _, _ => rfl
+  | k + 1, i, (stream, pos, mask, prev) => by
+    rw [leaderGroup]
+    simp only [List.range'_succ, List.forIn_cons, Id.run, Bind.bind]
+    unfold leaderStep
+    dsimp only
+    by_cases h1 : (decide (pos ≥ leaders.size) || leaders[pos]!.toNat / 64 != group) = true
+    · simp only [h1, ↓reduceIte, Pure.pure]
+    by_cases h2 : (mask == 0) = true
+    · simp only [h1, h2, ↓reduceIte, Pure.pure, Bool.false_eq_true]
+      exact leaderGroup_eq leaders positions group k (i + 1) (_, _, _, _)
+    by_cases h3 : positions[pos]! - prev < 255
+    · simp only [h1, h2, h3, ↓reduceIte, Pure.pure, Bool.false_eq_true]
+      exact leaderGroup_eq leaders positions group k (i + 1) (_, _, _, _)
+    · simp only [h1, h2, h3, ↓reduceIte, Pure.pure, Bool.false_eq_true]
+      exact leaderGroup_eq leaders positions group k (i + 1) (_, _, _, _)
+
+@[csimp] private theorem leaderIndex_eq_fast : leaderIndex = leaderIndexFast := by
+  funext n leaders positions
+  unfold leaderIndex leaderIndexFast
+  dsimp only
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range', Std.Legacy.Range.size, Nat.add_one_sub_one,
+    Nat.sub_zero, Nat.div_one]
+  generalize (n + 63) / 64 = total
+  suffices ∀ k i index stream pos, (Id.run do
+      let r ← forIn (List.range' i k 1) (index, stream, pos) fun group (r : CodeBuf × CodeBuf × Nat) => do
+        let s ← forIn (List.range' 0 64 1) (r.2.1, r.2.2, (0 : UInt64), (0 : UInt32)) fun _ s =>
+          leaderStep leaders positions group s
+        pure (ForInStep.yield (((r.1.emitU32LE s.2.2.1.toUInt32).emitU32LE
+          (s.2.2.1 >>> 32).toUInt32).emitU32LE (12*total + r.2.1.bytes.size).toUInt32, s.1, s.2.1))
+      pure (r.1.bytes, r.2.1.bytes)) = leaderGroups leaders positions total k i pos index stream from
+    this total 0 _ _ 0
+  intro k
+  induction k with
+  | zero => intros; rfl
+  | succ k ih =>
+    intro i index stream pos
+    rw [leaderGroups, leaderGroup_eq leaders positions i 64 0 (stream, pos, 0, 0)]
+    rw [show List.range' i (k + 1) 1 = i :: List.range' (i + 1) k 1 from rfl, List.forIn_cons]
+    exact ih ..
 
 /-- Compact eager code covers every decoded instruction, including uncalled
     handlers. For each 64 PCs, two masks identify the leaders. A stream
@@ -559,16 +1025,7 @@ def compactWithWorkers (workers : Nat) (ir : PackedIrProg) (owner callback table
     faultDescs := #[], faultStubs := #[], exitStubs := #[], coldDeopts := #[] }
   let mut leaders : Array UInt32 := #[]
   if workers ≤ 1 || n < 2048 then
-    let mut pc := 0
-    for _ in [:n] do
-      if pc >= n then break
-      let block := nextBlock ir pc
-      let cost := block.insnCount
-      s := s.markTargetHere pc.toUInt32
-      leaders := leaders.push pc.toUInt32
-      s := debitBlock s pc cost
-      s := (emitCompactInsnLoop ir plan cost pc s none).1
-      pc := block.endPc
+    (leaders, s) := compactBlocks ir plan s
   else
     let (ls, blkMeta) := collectCompactBlocksLoop ir n n 0
       (Array.emptyWithCapacity (n / 4 + 1)) (Array.emptyWithCapacity (n / 4 + 1))
@@ -610,25 +1067,8 @@ def compactWithWorkers (workers : Nat) (ir : PackedIrProg) (owner callback table
   let marks := leaders.map fun pc => offs[pc.toNat]!
   let (code, positions) := FastFinalize.finalizeX64CodeBufFast
     { s.cb with pcOffs := marks } offs t.pcTable
-  let groups := (n+63)/64
-  let mut index := CodeBuf.emptyWithCapacity (12*groups)
-  let mut stream := CodeBuf.emptyWithCapacity (leaders.size+4*groups)
-  let mut pos := 0
-  for group in [:groups] do
-    let offset := (12*groups + stream.bytes.size).toUInt32
-    let mut mask : UInt64 := 0
-    let mut prev := 0
-    for _ in [:64] do
-      if pos >= leaders.size || leaders[pos]!.toNat / 64 != group then break
-      let addr := positions[pos]!
-      if mask == 0 then stream := stream.emitU32LE addr
-      else if addr-prev < 255 then stream := stream.emitU8 (addr-prev).toUInt8
-      else stream := (stream.emitU8 255).emitU32LE addr
-      mask := mask ||| (1 <<< (leaders[pos]!.toUInt64 &&& 63))
-      prev := addr
-      pos := pos + 1
-    index := ((index.emitU32LE mask.toUInt32).emitU32LE (mask >>> 32).toUInt32).emitU32LE offset
-  return (code ++ index.bytes ++ stream.bytes, helpers.set! 17 code.size.toUInt32)
+  let (index, stream) := leaderIndex n leaders positions
+  return (code ++ index ++ stream, helpers.set! 17 code.size.toUInt32)
 
 @[export trjitt_compact_runtime]
 def compact (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × Array UInt32 :=
@@ -720,5 +1160,11 @@ def compileFunction (ir : PackedIrProg) (entry : UInt32) (slow : UInt8)
       labels := labels.insert id.toNat s.cb.bytes.size.toUInt32
       s := s.withCb fun b => emitJmpFixup (emitMov32ri b rdx id) t.pcTable
   return ⟨finish s labels base dst helpers, entries.bytes, links.bytes⟩
+
+#trjitt_verify_axioms nextBlock_eq_fast
+#trjitt_verify_axioms scanRun_eq_fast
+#trjitt_verify_axioms emitRunLoop_eq_compiled
+#trjitt_verify_axioms compactBlocks_eq_fast
+#trjitt_verify_axioms leaderIndex_eq_fast
 
 end Trjitt.Backend.X64Lazy

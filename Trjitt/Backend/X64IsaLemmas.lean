@@ -54,6 +54,26 @@ abbrev x64Win1     : X64Reg := rcx
 def hostRegOf (r : Sbpf.Reg) : X64Reg :=
   if h : r.toNat < 10 then hostReg ⟨r.toNat, h⟩ else rbp
 
+/-- The same map as one shift of a nibble table, `r0` lowest. -/
+def hostRegOfFast (r : Sbpf.Reg) : X64Reg :=
+  if r < 10 then
+    ⟨((0xEDCBA98673 >>> (r.toUInt64 * 4)) &&& 15 : UInt64).toNat, by
+      rw [UInt64.toNat_and]
+      exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide)⟩
+  else rbp
+
+@[csimp] theorem hostRegOf_eq_fast : hostRegOf = hostRegOfFast := by
+  funext r
+  by_cases h : r.toNat < 10
+  · have cases10 : ∀ i : Fin 10, hostRegOf i.val.toUInt8 = hostRegOfFast i.val.toUInt8 := by decide
+    have hr : (⟨r.toNat, h⟩ : Fin 10).val.toUInt8 = r := by simp
+    have := cases10 ⟨r.toNat, h⟩
+    rwa [hr] at this
+  · have h' : ¬ r < 10 := h
+    rw [hostRegOf, hostRegOfFast, dite_eq_right h, ite_eq_right h']
+
+#trjitt_verify_axioms hostRegOf_eq_fast
+
 theorem hostReg_injective {i j : Fin 10} (h : hostReg i = hostReg j) : i = j := by
   revert i j; decide
 

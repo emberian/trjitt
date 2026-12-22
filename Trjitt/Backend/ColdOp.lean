@@ -686,6 +686,78 @@ def appendRun (pool : ColdPool) (ir : PackedIrProg) (startPc endPc maxCu : Nat) 
               go (p.pushRef i) next (count + 1) fuel'
   go pool startPc 0 (endPc - startPc + 1)
 
+/-- `appendRun` with the pool's four parts as arguments, so that a dictionary hit only appends
+    its reference. -/
+private def appendRunLoop (ir : PackedIrProg) (endPc maxCu : Nat) :
+    Nat → Nat → Nat → ByteArray → ByteArray → Std.HashMap UInt64 UInt32 →
+      Std.HashMap (UInt64 × UInt64) UInt32 → ColdPool × Bool
+  | 0, _, _, words, refs, index, wide => (⟨words, refs, index, wide⟩, false)
+  | fuel + 1, pc, count, words, refs, index, wide =>
+    if pc ≥ endPc then
+      if pc == endPc && maxCu == 0 then (⟨words, pushIndex refs 0, index, wide⟩, true)
+      else (⟨words, refs, index, wide⟩, false)
+    else
+      match inline (decodeColdIrSlot ir pc false) with
+      | .error _ => (⟨words, refs, index, wide⟩, false)
+      | .ok (stride, pair) =>
+        let next := pc + stride
+        if maxCu != 0 && next == endPc then
+          if count + 1 == maxCu && (ir.getSlot pc).maxCu == 1 then
+            (⟨words, pushIndex refs 0, index, wide⟩, true)
+          else (⟨words, refs, index, wide⟩, false)
+        else
+          match pair with
+          | none => (⟨words, refs, index, wide⟩, false)
+          | some (w, none) =>
+            match index[w]? with
+            | some i => appendRunLoop ir endPc maxCu fuel next (count + 1) words (pushIndex refs i) index wide
+            | none =>
+              let off := (words.size / 8).toUInt32
+              appendRunLoop ir endPc maxCu fuel next (count + 1) (pushU64LE words w)
+                (pushIndex refs off) (index.insert w off) wide
+          | some (w, some v) =>
+            match wide[(w, v)]? with
+            | some i => appendRunLoop ir endPc maxCu fuel next (count + 1) words (pushIndex refs i) index wide
+            | none =>
+              let off := (words.size / 8).toUInt32
+              appendRunLoop ir endPc maxCu fuel next (count + 1) (pushU64LE (pushU64LE words w) v)
+                (pushIndex refs off) index (wide.insert (w, v) off)
+
+private def appendRunFast (pool : ColdPool) (ir : PackedIrProg) (startPc endPc maxCu : Nat) :
+    ColdPool × Bool :=
+  match pool with
+  | ⟨words, refs, index, wide⟩ =>
+    appendRunLoop ir endPc maxCu (endPc - startPc + 1) startPc 0 words refs index wide
+
+private theorem appendRun_go_eq (ir : PackedIrProg) (endPc maxCu : Nat) :
+    ∀ (fuel pc count : Nat) (p : ColdPool), appendRun.go ir endPc maxCu p pc count fuel =
+      appendRunLoop ir endPc maxCu fuel pc count p.words p.refs p.index p.wide
+  | 0, _, _, _ => rfl
+  | fuel + 1, pc, count, ⟨words, refs, index, wide⟩ => by
+    rw [appendRun.go, appendRunLoop]
+    split
+    · rfl
+    · simp only [inline]
+      cases decodeColdIrSlot ir pc false with
+      | error => rfl
+      | ok r =>
+        obtain ⟨stride, pair⟩ := r
+        dsimp only
+        split
+        · rfl
+        · rcases pair with _ | ⟨w, _ | v⟩
+          · rfl
+          · simp only [intern, lookup_eq_fast, lookupFast]
+            cases index[w]? <;> exact appendRun_go_eq ir endPc maxCu fuel _ _ _
+          · simp only [intern, lookup_eq_fast, lookupFast]
+            cases wide[(w, v)]? <;> exact appendRun_go_eq ir endPc maxCu fuel _ _ _
+
+@[csimp] private theorem appendRun_eq_fast : appendRun = appendRunFast := by
+  funext pool ir startPc endPc maxCu
+  exact appendRun_go_eq ir endPc maxCu _ _ _ pool
+
+#trjitt_verify_axioms appendRun_eq_fast
+
 /-- Pass the cursor as a scalar argument before consuming the pool.
     Otherwise sinking the size read past appendRun retains the old byte
     array and forces a full copy at the start of every run. -/

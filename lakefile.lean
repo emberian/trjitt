@@ -2,9 +2,16 @@ import Lake
 open System (FilePath)
 open Lake DSL
 
+/-- `lake -R -Klto build libleansvm_jit` (Linux) optimizes across the generated C and the byte
+    primitives of `ffi/trjitt_ffi.c`, which every pass calls per slot. The library compiles
+    programs faster and emits the same bytes. Off by default: it rebuilds every object.
+    Lake reads `-K` only when it reconfigures, hence `-R`. A later `lake -R build` turns it off. -/
+def ltoArgs : Array String :=
+  if (get_config? lto).isSome then #["-flto=thin"] else #[]
+
 package «trjitt» where
   version := v!"0.1.0"
-  moreLeancArgs := #["-O3", "-DNDEBUG"]
+  moreLeancArgs := #["-O3", "-DNDEBUG"] ++ ltoArgs
   leanOptions := #[
     ⟨`linter.unusedSimpArgs, false⟩,
     ⟨`linter.unusedVariables, false⟩
@@ -62,7 +69,15 @@ target trjitt_ffi.o pkg : FilePath := do
     "-I", (← getLeanIncludeDir).toString,
     "-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"
   ]
-  buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
+  if ltoArgs.isEmpty then
+    buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
+  else
+    -- The bitcode must come from the compiler whose linker reads it. The toolchain's clang
+    -- ships its own freestanding headers but not the system's.
+    let clang := (← getLeanSysroot) / "bin" / "clang"
+    let sysArgs := #["--sysroot=/", "-isystem", ((← getLeanIncludeDir) / "clang").toString,
+      "-isystem", "/usr/include", "-isystem", "/usr/include/x86_64-linux-gnu"]
+    buildO oFile depJob (weakArgs ++ sysArgs) (#["-fPIC"] ++ ltoArgs) clang getLeanTrace
 
 extern_lib libtrjitt_ffi pkg := do
   let ffiO ← trjitt_ffi.o.fetch

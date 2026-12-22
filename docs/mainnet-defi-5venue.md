@@ -70,6 +70,22 @@ Sum over the programs of each basket, one thread per engine as the batch compile
 
 Quick emits less code than the Agave JIT on every venue and takes 13 to 16 times as long to do it. On-the-fly compiles 3% to 5% of the code and is the mode to start in; its row above is the price of staying there. Tiered ends at the full sizes after promotion. [compile.csv](mainnet-defi-5venue/compile.csv) has the exact figures.
 
+#### Compiler speed
+
+The table above is from the first measurement of these venues. The compiler has since become faster. It emits the same bytes: the code of 44 programs under full, quick and compact hashes the same before and after, and so does on-the-fly code at every 37th slot. One thread, median of three compilations per program, all in the process that also times the Agave JIT. Each cell is before / after / after with link-time optimization, in milliseconds.
+
+| Venue | compact | quick | full | Agave |
+|---|---:|---:|---:|---:|
+| Pump.fun | 148 / 98 / 92 | 489 / 480 / 443 | 920 / 900 / 811 | 32 |
+| PumpSwap | 279 / 182 / 170 | 958 / 936 / 861 | 1,772 / 1,728 / 1,564 | 63 |
+| Prop AMM | 38 / 25 / 23 | 122 / 120 / 108 | 254 / 250 / 224 | 8 |
+| Meteora | 212 / 141 / 130 | 719 / 700 / 637 | 1,350 / 1,306 / 1,173 | 46 |
+| CLMM | 406 / 263 / 247 | 1,383 / 1,352 / 1,248 | 2,587 / 2,541 / 2,419 | 87 |
+
+Compact is 1.50 to 1.54 times as fast as before, and 1.61 to 1.65 times with link-time optimization (`lake -R -Klto build libleansvm_jit`, Linux). It still takes 2.7 to 2.9 times as long as the Agave JIT. Quick gained 1% to 3%, and 10% to 13% with link-time optimization, and takes about 14 times as long as Agave.
+
+No single step dominates quick. On the Prop AMM about a third of its instructions are the Lean runtime allocating, counting references and freeing, 27% are the optimization pipeline and 18% the emission of blocks. Only that last part runs on several workers: with four, the calling thread executes 17% fewer instructions. [compile-latency.csv](mainnet-defi-5venue/compile-latency.csv) has times and instruction counts.
+
 ## What the profile showed
 
 The slot's [comparison with an LLVM build specialized to the paths taken](mainnet-block-bench.md#how-the-engines-ran) left quick 5.5 ms behind, 4.2 ms of it in the Prop AMM. `xray.py` samples retired instructions inside the timed passes only and attributes them to modules and to addresses of emitted code.

@@ -299,6 +299,225 @@ private theorem remapTarget_eq (ck : Checkpoints) :
     simp
   · rfl
 
+/-! ### Remapping a whole table
+
+Offsets in the target table mostly ascend, and so does the number of checkpoints below them.
+Starting each lookup at the previous answer replaces the binary search by one or two
+comparisons. Any answer accepted this way is the search's own when the checkpoints ascend,
+which one pass over them decides. -/
+
+/-- Entries before `i` end at or before `off`, entries from `i` on end after it. -/
+private def Splits (ck : Checkpoints) (off i : Nat) : Prop :=
+  i ≤ ck.size ∧ (∀ j, j < i → ck[j]!.1.toNat ≤ off) ∧
+    ∀ j, i ≤ j → j < ck.size → off < ck[j]!.1.toNat
+
+private def Ascending (ck : Checkpoints) : Prop :=
+  ∀ i j, i ≤ j → j < ck.size → ck[i]!.1.toNat ≤ ck[j]!.1.toNat
+
+private def ascendingFrom (ck : Checkpoints) : Nat → Nat → UInt32 → Bool
+  | 0, _, _ => true
+  | n + 1, i, prev =>
+    let cur := ck[i]!.1
+    if prev ≤ cur then ascendingFrom ck n (i + 1) cur else false
+
+private theorem ascendingFrom_spec (ck : Checkpoints) : ∀ (n i : Nat) (prev : UInt32),
+    i + n = ck.size → (∀ j, j < i → ck[j]!.1.toNat ≤ prev.toNat) →
+    (∀ a b, a ≤ b → b < i → ck[a]!.1.toNat ≤ ck[b]!.1.toNat) →
+    ascendingFrom ck n i prev = true → Ascending ck
+  | 0, i, _, hn, _, hasc, _ => fun a b hab hb => hasc a b hab (by omega)
+  | n + 1, i, prev, hn, hle, hasc, h => by
+    rw [ascendingFrom] at h
+    dsimp only at h
+    split at h
+    · rename_i hp
+      have hp : prev.toNat ≤ ck[i]!.1.toNat := hp
+      refine ascendingFrom_spec ck n (i + 1) _ (by omega) ?_ ?_ h
+      · intro j hj
+        by_cases hji : j = i
+        · subst hji; exact Nat.le_refl _
+        · exact Nat.le_trans (hle j (by omega)) hp
+      · intro a b hab hb
+        by_cases hbi : b = i
+        · subst hbi
+          by_cases hai : a = b
+          · subst hai; exact Nat.le_refl _
+          · exact Nat.le_trans (hle a (by omega)) hp
+        · exact hasc a b hab (by omega)
+    · cases h
+
+private theorem Splits.unique {ck : Checkpoints} {off i j : Nat}
+    (hi : Splits ck off i) (hj : Splits ck off j) : i = j := by
+  rcases Nat.lt_trichotomy i j with h | h | h
+  · have := hi.2.2 i (Nat.le_refl _) (by have := hj.1; omega)
+    have := hj.2.1 i h
+    omega
+  · exact h
+  · have := hj.2.2 j (Nat.le_refl _) (by have := hi.1; omega)
+    have := hi.2.1 j h
+    omega
+
+private theorem bsearch_splits {ck : Checkpoints} (asc : Ascending ck) (off : Nat) :
+    ∀ (w lo hi : Nat), hi - lo ≤ w → lo ≤ hi → hi ≤ ck.size →
+      (∀ j, j < lo → ck[j]!.1.toNat ≤ off) →
+      (∀ j, hi ≤ j → j < ck.size → off < ck[j]!.1.toNat) →
+      Splits ck off (remapShrunkOffset.bsearch ck off lo hi)
+  | 0, lo, hi, hw, hlh, hsz, hlo, hhi => by
+    rw [remapShrunkOffset.bsearch_step, ite_eq_left (by omega)]
+    exact ⟨by omega, hlo, fun j hj hs => hhi j (by omega) hs⟩
+  | w + 1, lo, hi, hw, hlh, hsz, hlo, hhi => by
+    rw [remapShrunkOffset.bsearch_step]
+    split
+    · exact ⟨by omega, hlo, fun j hj hs => hhi j (by omega) hs⟩
+    · dsimp only
+      split
+      · rename_i hge hle
+        refine bsearch_splits asc off w _ _ (by omega) (by omega) hsz ?_ hhi
+        intro j hj
+        exact Nat.le_trans (asc j ((lo + hi) / 2) (by omega) (by omega)) hle
+      · rename_i hge hgt
+        refine bsearch_splits asc off w _ _ (by omega) (by omega) (by omega) hlo ?_
+        intro j hj hs
+        exact Nat.lt_of_lt_of_le (Nat.lt_of_not_le hgt) (asc ((lo + hi) / 2) j hj hs)
+
+/-- Walk forward from a split candidate. `k` bounds the walk before the search takes over. -/
+private def locate (ck : Checkpoints) (off : Nat) : Nat → Nat → Nat
+  | 0, _ => remapShrunkOffset.bsearch ck off 0 ck.size
+  | k + 1, i =>
+    if i < ck.size then
+      if off < ck[i]!.1.toNat then
+        if i == 0 || ck[i - 1]!.1.toNat ≤ off then i
+        else remapShrunkOffset.bsearch ck off 0 ck.size
+      else locate ck off k (i + 1)
+    else if i == ck.size && (i == 0 || ck[i - 1]!.1.toNat ≤ off) then i
+    else remapShrunkOffset.bsearch ck off 0 ck.size
+
+private theorem locate_eq {ck : Checkpoints} (asc : Ascending ck) (off : Nat) :
+    ∀ k i, locate ck off k i = remapShrunkOffset.bsearch ck off 0 ck.size := by
+  have full : Splits ck off (remapShrunkOffset.bsearch ck off 0 ck.size) :=
+    bsearch_splits asc off ck.size 0 ck.size (by omega) (by omega) (Nat.le_refl _)
+      (fun j hj => absurd hj (Nat.not_lt_zero _)) (fun j hj hs => absurd hs (by omega))
+  have below : ∀ i, i ≤ ck.size → (i == 0 || decide (ck[i - 1]!.1.toNat ≤ off)) = true →
+      ∀ j, j < i → ck[j]!.1.toNat ≤ off := by
+    intro i hi h j hj
+    simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    rcases h with h | h
+    · omega
+    · exact Nat.le_trans (asc j (i - 1) (by omega) (by omega)) h
+  intro k
+  induction k with
+  | zero => intro i; rfl
+  | succ k ih =>
+    intro i
+    rw [locate]
+    split
+    · rename_i hi
+      split
+      · rename_i hlt
+        split
+        · rename_i hb
+          exact Splits.unique ⟨by omega, below i (by omega) hb, fun j hj hs =>
+            Nat.lt_of_lt_of_le hlt (asc i j hj hs)⟩ full
+        · rfl
+      · exact ih _
+    · split
+      · rename_i hb
+        rw [Bool.and_eq_true, beq_iff_eq] at hb
+        exact Splits.unique ⟨by omega, below i (by omega) hb.2, fun j hj hs => absurd hs (by omega)⟩ full
+      · rfl
+
+private def remapLoop (ck : Checkpoints) : Nat → Nat → Nat → Array UInt32 → Array UInt32
+  | 0, _, _, out => out
+  | n + 1, i, hint, out =>
+    let off := out[i]!
+    if off == 0 then remapLoop ck n (i + 1) hint out
+    else
+      let at_ := locate ck off.toNat 8 hint
+      let new := if at_ == 0 then off else (off.toNat - ck[at_ - 1]!.2.toNat).toUInt32
+      remapLoop ck n (i + 1) at_ (out.set! i new)
+
+private theorem remapLoop_spec {ck : Checkpoints} (asc : Ascending ck) (ne : ck.isEmpty = false) :
+    ∀ (n i hint : Nat) (out : Array UInt32), i + n = out.size →
+      (remapLoop ck n i hint out).size = out.size ∧
+      ∀ j, j < out.size → (remapLoop ck n i hint out)[j]! =
+        if j < i then out[j]! else remapTarget ck out[j]!
+  | 0, i, hint, out, hn => ⟨rfl, fun j hj => by rw [ite_eq_left (by omega)]; rfl⟩
+  | n + 1, i, hint, out, hn => by
+    rw [remapLoop]
+    dsimp only
+    split
+    · rename_i hz
+      obtain ⟨h1, h2⟩ := remapLoop_spec asc ne n (i + 1) hint out (by omega)
+      refine ⟨h1, fun j hj => ?_⟩
+      rw [h2 j hj]
+      by_cases hji : j = i
+      · subst hji
+        rw [ite_eq_left (by omega), ite_eq_right (by omega), remapTarget, ite_eq_left hz]
+        exact beq_iff_eq.mp hz
+      · by_cases hlt : j < i
+        · rw [ite_eq_left (by omega), ite_eq_left hlt]
+        · rw [ite_eq_right (by omega), ite_eq_right hlt]
+    · rename_i hz
+      rw [locate_eq asc]
+      generalize hv : (if (remapShrunkOffset.bsearch ck out[i]!.toNat 0 ck.size == 0) = true then
+        out[i]! else _) = v
+      have hval : v = remapTarget ck out[i]! := by
+        rw [← hv, remapTarget, ite_eq_right hz, remapShrunkOffset, ne]
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        split <;> simp
+      obtain ⟨h1, h2⟩ := remapLoop_spec asc ne n (i + 1)
+        (remapShrunkOffset.bsearch ck out[i]!.toNat 0 ck.size) (out.set! i v) (by simp; omega)
+      refine ⟨by rw [h1]; simp, fun j hj => ?_⟩
+      rw [h2 j (by simpa using hj)]
+      by_cases hji : j = i
+      · subst hji
+        rw [ite_eq_left (by omega), ite_eq_right (by omega), ← hval]
+        simp [Array.set!, Array.setIfInBounds, hj]
+      · have same : (out.set! i v)[j]! = out[j]! := by
+          simp [Array.set!, Array.getElem!_eq_getD, Array.getD, Array.setIfInBounds,
+            show i < out.size by omega, hj, Array.getElem_set, Ne.symm hji]
+        rw [same]
+        by_cases hlt : j < i
+        · rw [ite_eq_left (by omega), ite_eq_left hlt]
+        · rw [ite_eq_right (by omega), ite_eq_right hlt]
+
+def remapTargets (ck : Checkpoints) (offs : Array UInt32) : Array UInt32 :=
+  offs.map (remapTarget ck)
+
+private def remapTargetsFast (ck : Checkpoints) (offs : Array UInt32) : Array UInt32 :=
+  if ck.isEmpty then offs
+  else if ascendingFrom ck ck.size 0 0 then remapLoop ck offs.size 0 0 offs
+  else offs.map (remapTarget ck)
+
+@[csimp] private theorem remapTargets_eq_fast : remapTargets = remapTargetsFast := by
+  funext ck offs
+  unfold remapTargets remapTargetsFast
+  split
+  · rename_i h
+    have same : remapTarget ck = id := by
+      funext off
+      unfold remapTarget remapShrunkOffset
+      rw [h]
+      split <;> simp_all
+    rw [same, Array.map_id]
+  · rename_i hne
+    split
+    · rename_i h
+      have asc := ascendingFrom_spec ck ck.size 0 0 (by omega)
+        (fun j hj => absurd hj (Nat.not_lt_zero _))
+        (fun a b _ hb => absurd hb (Nat.not_lt_zero _)) h
+      obtain ⟨h1, h2⟩ := remapLoop_spec asc (by simpa using hne) offs.size 0 0 offs (by omega)
+      apply Array.ext
+      · rw [h1, Array.size_map]
+      · intro i hi hj
+        have hs : i < offs.size := by simpa using hi
+        have := h2 i hs
+        rw [ite_eq_right (Nat.not_lt_zero _)] at this
+        rw [Array.getElem_map, ← getElem!_pos offs i hs, ← this]
+        exact getElem!_pos _ i hj
+    · rfl
+
+#trjitt_verify_axioms remapTargets_eq_fast
+
 /-- Keep the fixup accumulators as separate loop arguments. The equality
     below lets the reference range traversals stay in the layout proofs. -/
 @[inline] private def scanStep (cb : CodeBuf) (targetOffs : Array UInt32)
@@ -418,7 +637,7 @@ private def relaxX64 (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId
   if checkpoints.isEmpty then
     (applyX64Rel32FixupsFast cb targetOffs pcTableTargetId, targetOffs, checkpoints)
   else
-    let newTargets := targetOffs.map (remapTarget checkpoints)
+    let newTargets := remapTargets checkpoints targetOffs
     let newPcTableOff : Int :=
       if pcTableTargetId.toNat < newTargets.size then (newTargets[pcTableTargetId.toNat]!.toNat : Int) else 0
     let totalSaved := checkpoints[checkpoints.size - 1]!.2.toNat
@@ -431,12 +650,12 @@ def finalizeX64CodeBufFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
     ByteArray × Array UInt32 :=
   let res := relaxX64 cb offs tid
   let ck := res.2.2
-  (res.1, if ck.isEmpty then cb.pcOffs else cb.pcOffs.map (remapTarget ck))
+  (res.1, if ck.isEmpty then cb.pcOffs else remapTargets ck cb.pcOffs)
 
 @[csimp] theorem finalizeX64CodeBuf_eq_fast :
     @X64Emit.finalizeX64CodeBuf = @finalizeX64CodeBufFast := by
   funext cb offs tid
-  unfold X64Emit.finalizeX64CodeBuf finalizeX64CodeBufFast relaxX64
+  unfold X64Emit.finalizeX64CodeBuf finalizeX64CodeBufFast relaxX64 remapTargets
   simp only [applyX64Rel32Fixups_eq_fast, remapTarget_eq]
   by_cases h : (shrinkInfo cb offs).2.isEmpty = true
   all_goals
@@ -486,7 +705,7 @@ private theorem relax_prefix (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
       relaxX64 cb offs tid := rfl
   unfold finalizeX64CodeBufFast
   rw [same]
-  unfold relaxX64
+  unfold relaxX64 remapTargets
   dsimp only
   generalize shrinkInfo cb offs = info
   obtain ⟨flags, ck⟩ := info

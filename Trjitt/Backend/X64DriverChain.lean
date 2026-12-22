@@ -80,8 +80,8 @@ theorem walkM_mark {B : Nat} {M : Nat → Prop} (st : EmitState) (tid : UInt32)
   keep := fun _ hs i _ hn => by
     rw [mark_offs _ _ hs.skip, set!_get!_ne _ (fun h => hn (by rw [← h]; exact hm))]
   tasks := by
-    obtain ⟨_, t2, t3, _, t5, _⟩ := mark_tasks st tid
-    exact .of_eq t2 t5 t3
+    obtain ⟨_, t2, t3, t4, t5, _⟩ := mark_tasks st tid
+    exact .of_eq t2 t5 t3 t4
 
 theorem walkM_label (B : Nat) (st : EmitState) (tid : UInt32) :
     WalkM B (· = tid.toNat) st (st.markTargetHere tid) := walkM_mark st tid rfl
@@ -220,18 +220,21 @@ theorem hotStart_good (hS : Small (hotStart ir inp)) :
   have hg : Grew (CodeBuf.emptyWithCapacity 0 0 0) (hotStart ir inp).cb := by
     unfold hotStart; dsimp only; infer_instance
   have ho : (hotStart ir inp).targetOffs = Array.replicate (fixedIds ir inp) 0 := rfl
+  have noStub : ∀ (k : SharedStub) (v : UInt32), (hotStart ir inp).sharedStubs[k]? ≠ some v := fun k v hv => by
+    change (({} : Std.HashMap SharedStub UInt32))[k]? = some v at hv
+    rw [Std.HashMap.getElem?_empty] at hv
+    cases hv
   refine ⟨rfl, (hotStart_ok ir inp).base, (hg.ext hS.2 (CodeBufFixupsWf.emptyWithCapacity 0 0 0)).2,
     fun i hi => ?_, ⟨fun d hd => ?_, fun d hd => ?_, fun d hd => ?_, fun k v hv => ?_, List.Pairwise.nil,
-      List.Pairwise.nil, fun e he => absurd he (Array.not_mem_empty e)⟩⟩
+      List.Pairwise.nil, fun e he => absurd he (Array.not_mem_empty e), fun k _ v hv => absurd hv (noStub k v),
+      fun k v hv => absurd hv (noStub k v), fun k v hv => absurd hv (noStub k v)⟩⟩
   · rw [ho, Array.size_replicate] at hi
     rw [ho, getElem!_pos _ i (by rw [Array.size_replicate]; exact hi), Array.getElem_replicate]
     exact valid_zero _
   · exact absurd hd (Array.not_mem_empty d)
   · exact absurd hd (Array.not_mem_empty d)
   · exact absurd hd (Array.not_mem_empty d)
-  · change (({} : Std.HashMap SharedStub UInt32))[k]? = some v at hv
-    rw [Std.HashMap.getElem?_empty] at hv
-    cases hv
+  · exact absurd hv (noStub k v)
 
 /-! ## Cold descriptors and stubs -/
 

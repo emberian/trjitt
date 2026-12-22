@@ -287,6 +287,12 @@ import Trjitt.Backend.X64CallImage
 import Trjitt.Backend.X64DriverStubs
 import Trjitt.Backend.X64RunSlots
 import Trjitt.Backend.X64BlockRun
+import Trjitt.Backend.X64BlockCompiled
+import Trjitt.Backend.X64BlockFunded
+import Trjitt.Backend.X64BlockEntry
+import Trjitt.Backend.X64StubBind
+import Trjitt.Backend.X64ExitLabels
+import Trjitt.Backend.X64FrameSafe
 import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd

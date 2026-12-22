@@ -388,7 +388,7 @@ private theorem debitCall_enter (prof : Profile) (s : State) (code sp : HostSpan
   rw [hsz] at hcall
   refine (step_x64CallResolved prof s1 buf code.base (off + 5) helper sp spOff hctx1.loaded
     hctx1.tf hctx1.ac hctx1.shstk hctx1.permW hsp hctx1.spHi hctx1.rspAt hrip1 hcall).mono
-    fun s2 ⟨hproc2, hthr2, hpkru2, hrip2, htf2, hac2, hgpr2⟩ => ?_
+    fun s2 ⟨hproc2, hthr2, hpkru2, hrip2, htf2, hac2, hgpr2, _⟩ => ?_
   have hmem2 : s2.proc.mm.mem = writeBytes s1.proc.mm.mem (Addr.add sp.base (spOff - 8))
       (ZellicX86.toBytesLE (Addr.add code.base (off + 5 + 5)) 8) := by
     rw [hproc2]; rfl

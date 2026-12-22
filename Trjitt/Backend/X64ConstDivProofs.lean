@@ -138,7 +138,7 @@ theorem x64Spec_emitX64ConstUdiv64Plan (prof : Profile) (zones : ZoneMap)
       refine (step_mov64rr prof s2 (hostReg dst) rdx hst2.tf_false (by rw [hrip2]; exact hb3)).mono fun s3 hst3 => ?_
       have hst23 := hst2.trans hst3
       have hf23 : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s1 s3 := by
-        refine X64Frame.of_proc_eq hst3.tf_false hst23.pkru_eq hst23.proc_eq ?_
+        refine X64Frame.of_proc_eq hst3.tf_false hst23.pkru_eq hst23.proc_eq hst23.vec_eq hst23.thread_eq hst23.ac_eq ?_
           (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
         intro r hclear
         have hneD : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear
@@ -182,7 +182,7 @@ theorem x64Spec_emitX64ConstUdiv64Plan (prof : Profile) (zones : ZoneMap)
       have hd4_eq : d4 = 4 := hd4
       refine (step_shift64imm prof s3 .shr (hostReg dst) sh.toUInt8 hf3.tf (by rw [hrip3]; exact hb4)).mono fun s4 hst4 => ?_
       have hf4 : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s3 s4 := by
-        refine X64Frame.of_proc_eq hst4.tf_false hst4.pkru_eq hst4.proc_eq ?_
+        refine X64Frame.of_proc_eq hst4.tf_false hst4.pkru_eq hst4.proc_eq hst4.vec_eq hst4.thread_eq hst4.ac_eq ?_
           (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
         intro r hclear
         have hneD : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear
@@ -281,7 +281,7 @@ theorem x64Spec_emitX64ConstUdiv64Plan (prof : Profile) (zones : ZoneMap)
       refine (step_alu64rr prof s4 .add (by decide) (hostReg dst) rdx hst4.tf_false (by rw [hrip4]; exact hb5)).mono fun s5 hst5 => ?_
       have hst25 := ((hst2.trans hst3).trans hst4).trans hst5
       have hf25 : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s1 s5 := by
-        refine X64Frame.of_proc_eq hst5.tf_false hst25.pkru_eq hst25.proc_eq ?_
+        refine X64Frame.of_proc_eq hst5.tf_false hst25.pkru_eq hst25.proc_eq hst25.vec_eq hst25.thread_eq hst25.ac_eq ?_
           (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
         intro r hclear
         have hneD : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear
@@ -346,7 +346,7 @@ theorem x64Spec_emitX64ConstUdiv64Plan (prof : Profile) (zones : ZoneMap)
       have hd6_eq : d6 = 4 := hd6
       refine (step_shift64imm prof s5 .shr (hostReg dst) (sh - 1).toUInt8 hf5.tf (by rw [hrip5]; exact hb6)).mono fun s6 hst6 => ?_
       have hf6 : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s5 s6 := by
-        refine X64Frame.of_proc_eq hst6.tf_false hst6.pkru_eq hst6.proc_eq ?_
+        refine X64Frame.of_proc_eq hst6.tf_false hst6.pkru_eq hst6.proc_eq hst6.vec_eq hst6.thread_eq hst6.ac_eq ?_
           (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
         intro r hclear
         have hneD : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear
@@ -476,7 +476,7 @@ theorem x64Spec_emitX64ConstUdiv32Plan (prof : Profile) (zones : ZoneMap)
     have hd4_eq : d4 = 3 := hd4
     refine (step_mov64rr prof s3 (hostReg dst) rdx hst3.tf_false (by rw [hrip3]; exact hb4)).mono fun s4 hst4 => ?_
     have hf1 : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s s1 := by
-      refine X64Frame.of_proc_eq hst1.tf_false hst1.pkru_eq hst1.proc_eq ?_
+      refine X64Frame.of_proc_eq hst1.tf_false hst1.pkru_eq hst1.proc_eq hst1.vec_eq hst1.thread_eq hst1.ac_eq ?_
         (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
       intro r hclear
       have hne0 : rax ≠ r := fun h => by subst h; rw [mask_dst02f_rax dst] at hclear; cases hclear
@@ -484,7 +484,7 @@ theorem x64Spec_emitX64ConstUdiv32Plan (prof : Profile) (zones : ZoneMap)
     have hf2w := hf2.weaken (z₂ := 0) (mask_sub_2f_dst02f dst) (by decide)
     have hst34 := hst3.trans hst4
     have hf34 : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s2 s4 := by
-      refine X64Frame.of_proc_eq hst4.tf_false hst34.pkru_eq hst34.proc_eq ?_
+      refine X64Frame.of_proc_eq hst4.tf_false hst34.pkru_eq hst34.proc_eq hst34.vec_eq hst34.thread_eq hst34.ac_eq ?_
         (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
       intro r hclear
       have hneD : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear

@@ -2255,7 +2255,8 @@ private theorem fastCopyMeetLoop_right (p : PackedIrProg) (t1 t2 : FastCopyTable
   | .stx _ _ _ _ | .stImm _ _ _ _ | .fastFrameStoreReg _ _ _ | .fastFrameStoreImm _ _ _
   | .fastWinStoreReg _ _ _ _ _ _ | .fastWinStoreImm _ _ _ _ _ _
   | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _
-  | .nop _ | .checkedWindow _ _ _ _ _ | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => t
+  | .nop _ | .checkedWindow _ _ _ _ _ => t
+  | .fusedCmpBranch _ _ aop _ dst _ _ _ _ => if fusedWritesDst aop then fastCopyKillReg t dst else t
   | .callImm _ | .callSyscall _ | .callReg _ | .exit | .empty | .macroOp _ _ _ _ _ _ _ _ _ _ => 0
 
 private theorem fastCopyRewriteOp_step (p' p : PackedIrProg) (sys : SyscallHandler)
@@ -2423,13 +2424,16 @@ private theorem fastCopyTransferOp_sound (p : PackedIrProg) (sys : SyscallHandle
     · dsimp only [stepMacroCond] at h; split at h; · split at h <;> cases h
       split at h; · cases h
       injection h with _ h _; subst h; exact fastCopyHolds_sameRegs p t st.vm _ rfl hholds
-  | fusedCmpBranch _ _ _ _ _ _ _ _ _ =>
+  | fusedCmpBranch _ _ aop _ dst _ _ _ _ =>
     simp only [stepOpView, fastCopyTransferOp]
     split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
     split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
     refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
     injection h with _ h _; subst h
-    exact fastCopyHolds_sameRegs p t st.vm _ rfl hholds
+    cases fusedWritesDst aop
+    · exact fastCopyHolds_sameRegs p t st.vm _ rfl hholds
+    · exact fastCopyHolds_sameRegs p _ (st.vm.setReg dst _) _ rfl
+        (fastCopyHolds_setReg_kill p t st.vm dst _ hholds)
 
 /-- **Header-Invariant Transducer 1 (`fastCopyPropSpec`):** Zero-heap 64-bit register copy propagation. -/
 def fastCopyPropSpec : HeaderRpoSpec where
@@ -2977,7 +2981,8 @@ private theorem fastOriginMeetLoop_right (p : PackedIrProg) (t1 t2 : FastOriginT
   | .stx _ _ _ _ | .stImm _ _ _ _ | .fastFrameStoreReg _ _ _ | .fastFrameStoreImm _ _ _
   | .fastWinStoreReg _ _ _ _ _ _ | .fastWinStoreImm _ _ _ _ _ _
   | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _
-  | .nop _ | .checkedWindow _ _ _ _ _ | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => t
+  | .nop _ | .checkedWindow _ _ _ _ _ => t
+  | .fusedCmpBranch _ _ aop _ dst _ _ _ _ => if fusedWritesDst aop then fastOriginKillReg t dst else t
   | .callImm _ | .callSyscall _ | .callReg _ | .exit | .empty | .macroOp _ _ _ _ _ _ _ _ _ _ => emptyFastOrigin
 
 private theorem fastOriginRewriteOp_step (p' p : PackedIrProg) (sys : SyscallHandler)
@@ -3289,13 +3294,16 @@ private theorem fastOriginTransferOp_sound (p : PackedIrProg) (sys : SyscallHand
     · dsimp only [stepMacroCond] at h; split at h; · split at h <;> cases h
       split at h; · cases h
       injection h with _ h _; subst h; exact fastOriginHolds_sameRegs p t st.vm _ rfl hholds
-  | fusedCmpBranch _ _ _ _ _ _ _ _ _ =>
+  | fusedCmpBranch _ _ aop _ dst _ _ _ _ =>
     simp only [stepOpView, fastOriginTransferOp]
     split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
     split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
     refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
     injection h with _ h _; subst h
-    exact fastOriginHolds_sameRegs p t st.vm _ rfl hholds
+    cases fusedWritesDst aop
+    · exact fastOriginHolds_sameRegs p t st.vm _ rfl hholds
+    · exact fastOriginHolds_sameRegs p _ (st.vm.setReg dst _) _ rfl
+        (fastOriginHolds_setReg_kill p t st.vm dst _ hholds)
 
 /-- **Header-Invariant Transducer 2 (`fastAffineOriginsSpec`):** Active-masked 92-byte affine origins. -/
 def fastAffineOriginsSpec : HeaderRpoSpec where
@@ -3979,7 +3987,8 @@ private theorem fastSpillHolds_setReg_kill (p : PackedIrProg) (t : FastSlotTable
   | .endian _ dst | .lddw dst _ =>
     fastSlotKillReg t dst
   | .nop _ | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _
-  | .checkedWindow _ _ _ _ _ | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => t
+  | .checkedWindow _ _ _ _ _ => t
+  | .fusedCmpBranch _ _ aop _ dst _ _ _ _ => if fusedWritesDst aop then fastSlotKillReg t dst else t
   | _ => emptyFastSlot
 
 private theorem fastSpillRewriteOp_step (p' p : PackedIrProg) (sys : SyscallHandler)
@@ -4214,13 +4223,16 @@ private theorem fastSpillTransferOp_sound (p : PackedIrProg) (sys : SyscallHandl
     · dsimp only [stepMacroCond] at h; split at h; · split at h <;> cases h
       split at h; · cases h
       injection h with _ h _; subst h; exact fastSpillHolds_sameState p t st.vm _ rfl rfl hholds
-  | fusedCmpBranch _ _ _ _ _ _ _ _ _ =>
+  | fusedCmpBranch _ _ aop _ dst _ _ _ _ =>
     simp only [stepOpView, fastSpillTransferOp]
     split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
     split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
     refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
     injection h with _ h _; subst h
-    exact fastSpillHolds_sameState p t st.vm _ rfl rfl hholds
+    cases fusedWritesDst aop
+    · exact fastSpillHolds_sameState p t st.vm _ rfl rfl hholds
+    · exact fastSpillHolds_sameState p _ (st.vm.setReg dst _) _ rfl rfl
+        (fastSpillHolds_setReg_kill p t st.vm dst _ hholds)
 
 /-- **Header-Invariant Transducer 3 (`fastSpillForwardSpec`):** Active-masked 68-byte spill forwarding. -/
 def fastSpillForwardSpec : HeaderRpoSpec where
@@ -4351,7 +4363,8 @@ private theorem fastStoreHolds_setReg_kill (p : PackedIrProg) (t : FastSlotTable
   | .endian _ dst | .lddw dst _ =>
     fastSlotKillReg t dst
   | .nop _ | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _
-  | .checkedWindow _ _ _ _ _ | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => t
+  | .checkedWindow _ _ _ _ _ => t
+  | .fusedCmpBranch _ _ aop _ dst _ _ _ _ => if fusedWritesDst aop then fastSlotKillReg t dst else t
   | _ => emptyFastSlot
 
 private theorem stepOpView_nop1_of_pos_cu (p' : PackedIrProg) (sys : SyscallHandler)
@@ -4547,13 +4560,16 @@ private theorem fastRedStoreTransferOp_sound (p : PackedIrProg) (sys : SyscallHa
     · dsimp only [stepMacroCond] at h; split at h; · split at h <;> cases h
       split at h; · cases h
       injection h with _ h _; subst h; exact fastStoreHolds_sameState p t st.vm _ rfl rfl hholds
-  | fusedCmpBranch _ _ _ _ _ _ _ _ _ =>
+  | fusedCmpBranch _ _ aop _ dst _ _ _ _ =>
     simp only [stepOpView, fastRedStoreTransferOp]
     split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
     split; · exact ⟨fun h => (by cases h), fun _ _ h => (by cases h)⟩
     refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
     injection h with _ h _; subst h
-    exact fastStoreHolds_sameState p t st.vm _ rfl rfl hholds
+    cases fusedWritesDst aop
+    · exact fastStoreHolds_sameState p t st.vm _ rfl rfl hholds
+    · exact fastStoreHolds_sameState p _ (st.vm.setReg dst _) _ rfl rfl
+        (fastStoreHolds_setReg_kill p t st.vm dst _ hholds)
 
 /-- **Header-Invariant Transducer 4 (`fastRedStoreElimSpec`):** Cross-block active-masked
     writable frame-store elimination (`stx .b8 [r10+off], src` / `fastFrameStoreReg .b8 src off` → `.nop 1`). -/
@@ -5210,7 +5226,7 @@ theorem fusedForwardPass_numSlots_eq (p : PackedIrProg) :
 /-! ## 4. Single-CFG Fused Pipeline (`runFusedFrameWinAccWith`, `optimizePackedFused`, `optimizePackedFusedFull`) -/
 
 /-- Exact single-slot lowering relation for the fused `r10`-frame + dual-window lowering pass. -/
-private def FusedFrameWinSlotRel (op' op : IrOpView) : Prop :=
+def FusedFrameWinSlotRel (op' op : IrOpView) : Prop :=
   op' = op ∨
   (∃ w dst off, op = .ldx w dst 10 off ∧ op' = .fastFrameLoad w dst off) ∨
   (∃ w src off, op = .stx w 10 src off ∧ op' = .fastFrameStoreReg w src off) ∨
@@ -5972,6 +5988,267 @@ theorem optimizePackedFusedFull_numSlots_eq (p : PackedIrProg) :
   rfl
 
 #trjitt_verify_axioms runFull_eq_shared
+
+/-! ## 4a. Per-Slot Shape of the Forward Transducer, the Lowering Pass & the Full Pipeline -/
+
+/-- `r'` is `r` itself or an architectural register `r0..r10`. -/
+def RegSub (r' r : Reg) : Prop := r' = r ∨ r'.toNat < 11
+
+/-- One slot of copy propagation: read operands replaced by architectural registers. -/
+inductive CopySlotRel : IrOpView → IrOpView → Prop
+  | refl (op : IrOpView) : CopySlotRel op op
+  | alu64Reg (aop : AluOp) (dst src r : Reg) : RegSub r src →
+      CopySlotRel (.alu64Reg aop dst r) (.alu64Reg aop dst src)
+  | alu32Reg (aop : AluOp) (dst src r : Reg) : RegSub r src →
+      CopySlotRel (.alu32Reg aop dst r) (.alu32Reg aop dst src)
+  | jcc64Imm (c : JmpCond) (dst : Reg) (off : Int16) (imm : Int32) (r : Reg) : RegSub r dst →
+      CopySlotRel (.jcc64Imm c r off imm) (.jcc64Imm c dst off imm)
+  | jcc64Reg (c : JmpCond) (dst src : Reg) (off : Int16) (r1 r2 : Reg) : RegSub r1 dst → RegSub r2 src →
+      CopySlotRel (.jcc64Reg c r1 r2 off) (.jcc64Reg c dst src off)
+  | jcc32Imm (c : JmpCond) (dst : Reg) (off : Int16) (imm : Int32) (r : Reg) : RegSub r dst →
+      CopySlotRel (.jcc32Imm c r off imm) (.jcc32Imm c dst off imm)
+  | jcc32Reg (c : JmpCond) (dst src : Reg) (off : Int16) (r1 r2 : Reg) : RegSub r1 dst → RegSub r2 src →
+      CopySlotRel (.jcc32Reg c r1 r2 off) (.jcc32Reg c dst src off)
+  | ldx (w : MemWidth) (dst src : Reg) (off : Int16) (r : Reg) : RegSub r src →
+      CopySlotRel (.ldx w dst r off) (.ldx w dst src off)
+  | stx (w : MemWidth) (dst src : Reg) (off : Int16) (r1 r2 : Reg) : RegSub r1 dst → RegSub r2 src →
+      CopySlotRel (.stx w r1 r2 off) (.stx w dst src off)
+  | stImm (w : MemWidth) (dst : Reg) (off : Int16) (imm : Int32) (r : Reg) : RegSub r dst →
+      CopySlotRel (.stImm w r off imm) (.stImm w dst off imm)
+  | fastFrameStoreReg (w : MemWidth) (src : Reg) (off : Int16) (r : Reg) : RegSub r src →
+      CopySlotRel (.fastFrameStoreReg w r off) (.fastFrameStoreReg w src off)
+  | fastWinStoreReg (ws : UInt8) (w : MemWidth) (base src : Reg) (off : Int16) (d : UInt16) (r : Reg) :
+      RegSub r src →
+      CopySlotRel (.fastWinStoreReg ws w base r off d) (.fastWinStoreReg ws w base src off d)
+
+/-- One slot of affine-origin propagation: a memory access rebased onto an architectural root
+    register with a folded displacement. -/
+inductive OriginSlotRel : IrOpView → IrOpView → Prop
+  | refl (op : IrOpView) : OriginSlotRel op op
+  | ldx (w : MemWidth) (dst src : Reg) (off : Int16) (r : Reg) (off' : Int16) : r.toNat < 11 →
+      OriginSlotRel (.ldx w dst r off') (.ldx w dst src off)
+  | stx (w : MemWidth) (dst src : Reg) (off : Int16) (r : Reg) (off' : Int16) : r.toNat < 11 →
+      OriginSlotRel (.stx w r src off') (.stx w dst src off)
+  | stImm (w : MemWidth) (dst : Reg) (off : Int16) (imm : Int32) (r : Reg) (off' : Int16) : r.toNat < 11 →
+      OriginSlotRel (.stImm w r off' imm) (.stImm w dst off imm)
+
+/-- One slot of spill forwarding: an 8-byte frame reload replaced by a register move. -/
+inductive SpillSlotRel : IrOpView → IrOpView → Prop
+  | refl (op : IrOpView) : SpillSlotRel op op
+  | ldx (dst : Reg) (off : Int16) (r : Reg) : r.toNat < 11 →
+      SpillSlotRel (.alu64Reg .mov dst r) (.ldx .b8 dst 10 off)
+  | fastFrameLoad (dst : Reg) (off : Int16) (r : Reg) : r.toNat < 11 →
+      SpillSlotRel (.alu64Reg .mov dst r) (.fastFrameLoad .b8 dst off)
+
+/-- One slot of redundant frame-store elimination: an 8-byte frame store replaced by `.nop 1`. -/
+inductive RedStoreSlotRel : IrOpView → IrOpView → Prop
+  | refl (op : IrOpView) : RedStoreSlotRel op op
+  | stx (src : Reg) (off : Int16) : RedStoreSlotRel (.nop 1) (.stx .b8 10 src off)
+  | fastFrameStoreReg (src : Reg) (off : Int16) :
+      RedStoreSlotRel (.nop 1) (.fastFrameStoreReg .b8 src off)
+
+/-- One slot of the fused forward transducer: the four component rewrites in pipeline order. -/
+def ForwardSlotRel (op' op : IrOpView) : Prop :=
+  ∃ a b c, CopySlotRel a op ∧ OriginSlotRel b a ∧ SpillSlotRel c b ∧ RedStoreSlotRel op' c
+
+theorem ForwardSlotRel.refl (op : IrOpView) : ForwardSlotRel op op :=
+  ⟨op, op, op, .refl op, .refl op, .refl op, .refl op⟩
+
+private theorem fastCopyOf_regSub (t : FastCopyTable) (r : Reg) : RegSub (fastCopyOf t r) r := by
+  unfold fastCopyOf
+  by_cases hz : (t == 0) = true
+  · simp only [hz, ↓reduceIte]; exact Or.inl rfl
+  · simp only [hz, Bool.false_eq_true, ↓reduceIte]
+    by_cases hc : (1 ≤ fastCopyNibble t r.toNat && fastCopyNibble t r.toNat ≤ 11) = true
+    · simp only [hc, ↓reduceIte]
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+      refine Or.inr ?_
+      have h1 : 1 ≤ (fastCopyNibble t r.toNat).toNat := hc.1
+      have h11 : (fastCopyNibble t r.toNat).toNat ≤ 11 := hc.2
+      rw [UInt64.toNat_toUInt8, UInt64.toNat_sub_of_le _ _ hc.1]
+      change ((fastCopyNibble t r.toNat).toNat - 1) % 256 < 11
+      rw [Nat.mod_eq_of_lt (by omega)]; omega
+    · simp only [hc, Bool.false_eq_true, ↓reduceIte]; exact Or.inl rfl
+
+theorem fastCopyPropSpec_rewriteOp_rel (p : PackedIrProg) (t : FastCopyTable) (op : IrOpView) :
+    CopySlotRel (fastCopyPropSpec.rewriteOp p t op) op := by
+  change CopySlotRel (fastCopyRewriteOp p t op) op
+  unfold fastCopyRewriteOp
+  by_cases hz : (t == 0) = true
+  · simp only [hz, ↓reduceIte]; exact .refl _
+  · simp only [hz, Bool.false_eq_true, ↓reduceIte]
+    cases op with
+    | alu64Reg aop dst src => exact .alu64Reg _ _ _ _ (fastCopyOf_regSub t src)
+    | alu32Reg aop dst src => exact .alu32Reg _ _ _ _ (fastCopyOf_regSub t src)
+    | jcc64Imm c dst off imm => exact .jcc64Imm _ _ _ _ _ (fastCopyOf_regSub t dst)
+    | jcc64Reg c dst src off =>
+      exact .jcc64Reg _ _ _ _ _ _ (fastCopyOf_regSub t dst) (fastCopyOf_regSub t src)
+    | jcc32Imm c dst off imm => exact .jcc32Imm _ _ _ _ _ (fastCopyOf_regSub t dst)
+    | jcc32Reg c dst src off =>
+      exact .jcc32Reg _ _ _ _ _ _ (fastCopyOf_regSub t dst) (fastCopyOf_regSub t src)
+    | ldx w dst src off => exact .ldx _ _ _ _ _ (fastCopyOf_regSub t src)
+    | stx w dst src off =>
+      exact .stx _ _ _ _ _ _ (fastCopyOf_regSub t dst) (fastCopyOf_regSub t src)
+    | stImm w dst off imm => exact .stImm _ _ _ _ _ (fastCopyOf_regSub t dst)
+    | fastFrameStoreReg w src off => exact .fastFrameStoreReg _ _ _ _ (fastCopyOf_regSub t src)
+    | fastWinStoreReg ws w base src off d =>
+      dsimp only
+      split
+      · exact .fastWinStoreReg _ _ _ _ _ _ _ (fastCopyOf_regSub t src)
+      · exact .refl _
+    | _ => exact .refl _
+
+theorem fastAffineOriginsSpec_rewriteOp_rel (p : PackedIrProg) (t : FastOriginTable)
+    (op : IrOpView) : OriginSlotRel (fastAffineOriginsSpec.rewriteOp p t op) op := by
+  change OriginSlotRel (fastOriginRewriteOp p t op) op
+  unfold fastOriginRewriteOp
+  split
+  · exact .refl _
+  · cases op with
+    | ldx w dst src off =>
+      dsimp only
+      split
+      · rename_i hv
+        split
+        · exact .ldx _ _ _ _ _ _ (fastOriginValid_root_lt _ hv)
+        · exact .refl _
+      · exact .refl _
+    | stx w dst src off =>
+      dsimp only
+      split
+      · rename_i hv
+        split
+        · exact .stx _ _ _ _ _ _ (fastOriginValid_root_lt _ hv)
+        · exact .refl _
+      · exact .refl _
+    | stImm w dst off imm =>
+      dsimp only
+      split
+      · rename_i hv
+        split
+        · exact .stImm _ _ _ _ _ _ (fastOriginValid_root_lt _ hv)
+        · exact .refl _
+      · exact .refl _
+    | _ => exact .refl _
+
+theorem fastSpillForwardSpec_rewriteOp_rel (p : PackedIrProg) (t : FastSlotTable)
+    (op : IrOpView) : SpillSlotRel (fastSpillForwardSpec.rewriteOp p t op) op := by
+  change SpillSlotRel (fastSpillRewriteOp p t op) op
+  unfold fastSpillRewriteOp
+  split
+  · exact .refl _
+  · cases op with
+    | ldx w dst src off =>
+      cases w
+      case b8 =>
+        dsimp only
+        split
+        · rename_i hs
+          have hs' := beq_iff_eq.mp hs
+          subst hs'
+          split
+          · rename_i hr; exact .ldx _ _ _ hr
+          · exact .refl _
+        · exact .refl _
+      all_goals exact .refl _
+    | fastFrameLoad w dst off =>
+      cases w
+      case b8 =>
+        dsimp only
+        split
+        · rename_i hr; exact .fastFrameLoad _ _ _ hr
+        · exact .refl _
+      all_goals exact .refl _
+    | _ => exact .refl _
+
+theorem fastRedStoreElimSpec_rewriteOp_rel (p : PackedIrProg) (t : FastSlotTable)
+    (op : IrOpView) : RedStoreSlotRel (fastRedStoreElimSpec.rewriteOp p t op) op := by
+  change RedStoreSlotRel (fastRedStoreRewriteOp p t op) op
+  unfold fastRedStoreRewriteOp
+  split
+  · exact .refl _
+  · cases op with
+    | stx w dst src off =>
+      cases w
+      case b8 =>
+        dsimp only
+        split
+        · rename_i hc
+          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hc
+          obtain ⟨⟨hd, _⟩, _⟩ := hc
+          subst hd
+          exact .stx _ _
+        · exact .refl _
+      all_goals exact .refl _
+    | fastFrameStoreReg w src off =>
+      cases w
+      case b8 =>
+        dsimp only
+        split
+        · exact .fastFrameStoreReg _ _
+        · exact .refl _
+      all_goals exact .refl _
+    | _ => exact .refl _
+
+theorem fusedForwardSpec_rewriteOp_rel (p : PackedIrProg) (s : fusedForwardSpec.State)
+    (op : IrOpView) : ForwardSlotRel (fusedForwardSpec.rewriteOp p s op) op :=
+  ⟨_, _, _, fastCopyPropSpec_rewriteOp_rel p s.1 op,
+    fastAffineOriginsSpec_rewriteOp_rel p s.2.1 _,
+    fastSpillForwardSpec_rewriteOp_rel p s.2.2.1 _,
+    fastRedStoreElimSpec_rewriteOp_rel p s.2.2.2 _⟩
+
+private theorem runOptimizePackedFused_quick_spec (quick : Bool) (hquick : quick = true)
+    (p : PackedIrProg) :
+    (runOptimizePackedFused quick p).version = p.version ∧
+    ∀ q < p.numSlots, ∃ mid, ForwardSlotRel mid (p.getSlot q) ∧
+      FusedFrameWinSlotRel ((runOptimizePackedFused quick p).getSlot q) mid := by
+  unfold runOptimizePackedFused
+  split
+  · rename_i h
+    dsimp only
+    let cfg := buildFusedCfg p
+    let flow := buildExactFlow p cfg
+    let mprot := buildFusedMacroProt p
+    have hbw := buildFusedCfg_blocks_wf p h.2
+    have hdisj := buildFusedCfg_blocks_disjoint p h.2
+    have hflow := buildExactFlow_sound p cfg
+    let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+      ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
+    have hhdr1 := acc1.inv.hdr
+    have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by
+      rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+    let acc2 := runFusedFrameWinAccWith acc1.prog cfg mprot hsz1
+    split
+    · refine ⟨acc2.hdr.version_eq.trans hhdr1.version_eq, fun q hq => ⟨acc1.prog.getSlot q, ?_, ?_⟩⟩
+      · rcases acc1.inv.slotRewritten q hq with h1 | h1
+        · rw [h1]; exact ForwardSlotRel.refl _
+        · rw [h1]; exact fusedForwardSpec_rewriteOp_rel p _ _
+      · exact acc2.slotRel q (by rw [hhdr1.numSlots_eq]; exact hq)
+    · rename_i hnq; exact absurd hquick hnq
+  · exact ⟨rfl, fun q _ => ⟨_, ForwardSlotRel.refl _, Or.inl rfl⟩⟩
+
+theorem optimizePackedQuick_version_eq (p : PackedIrProg) :
+    (optimizePackedQuick.run p).version = p.version :=
+  (runOptimizePackedFused_quick_spec true rfl p).1
+
+/-- Every slot of the quick pipeline's output is the forward transducer's image of the input
+    slot, then lowered by the frame and window pass. -/
+theorem optimizePackedQuick_slotRel (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots) :
+    ∃ mid, ForwardSlotRel mid (p.getSlot q) ∧
+      FusedFrameWinSlotRel ((optimizePackedQuick.run p).getSlot q) mid :=
+  (runOptimizePackedFused_quick_spec true rfl p).2 q hq
+
+/-- The full pipeline is its six stages in order. -/
+theorem optimizePackedFusedFull_run_eq (p : PackedIrProg) :
+    optimizePackedFusedFull.run p =
+      macroAndBranchFusionPass.run (deadDefElimPass.run (deadDefElimPass.run
+        (chainWindowPass.run (optimizePackedQuick.run (DirectEntries.specialize.run p))))) := by
+  (dsimp only [optimizePackedFusedFull, runFull, fullSpec, fullWindows, VerifiedPackedPass.compose]) <;> rfl
+
+#trjitt_verify_axioms fusedForwardSpec_rewriteOp_rel
+#trjitt_verify_axioms optimizePackedQuick_version_eq
+#trjitt_verify_axioms optimizePackedQuick_slotRel
+#trjitt_verify_axioms optimizePackedFusedFull_run_eq
 
 /-! ## 5. Concrete Kernel-Checked Non-Vacuity Witnesses & Axiom-Purity Gates -/
 

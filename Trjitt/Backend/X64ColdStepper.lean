@@ -175,7 +175,7 @@ def emitX64ResolveWindowExtHelper (writable : Bool) (b : CodeBuf) : CodeBuf :=
     indices. Its top 256 values index the sparse tail of signed leader
     displacements and large dictionary indices. Keep RCX at the table base
     for direct jumps. The caller has already checked the PC bound. -/
-private def lookupCallPc (b : CodeBuf) (pc : X64Reg) (table : UInt32) : CodeBuf :=
+def lookupCallPc (b : CodeBuf) (pc : X64Reg) (table : UInt32) : CodeBuf :=
   let b := emitPush64 b r11
   let b := emitLeaRipFixup b rcx table
   let b := emitMov32rr b rax pc
@@ -292,10 +292,10 @@ structure X64ColdMidConfig where
   overrunStubTgt  : UInt32
   deriving Inhabited
 
-private def allocLbl (o : Array UInt32) : UInt32 × Array UInt32 :=
+def allocLbl (o : Array UInt32) : UInt32 × Array UInt32 :=
   (o.size.toUInt32, o.push 0)
 
-private def emitX64ColdCase (st : CodeBuf × Array UInt32) (tag : UInt8)
+def emitX64ColdCase (st : CodeBuf × Array UInt32) (tag : UInt8)
     (body : CodeBuf → CodeBuf) (doneLbl : UInt32) : CodeBuf × Array UInt32 :=
   let (bIn, oIn) := st
   let (nextLbl, o1) := allocLbl oIn
@@ -307,7 +307,7 @@ private def emitX64ColdCase (st : CodeBuf × Array UInt32) (tag : UInt8)
 
 /-- Reload guest `r0..r9` from `ctx` (`rbx`, loaded LAST) and sync `[rsp + frameOffGuestR10 + 8] := ctx.regs[10]`.
     Preserves `rax` (`exitCode`) and `rcx` (`haltPc`) for trap paths jumping to `epilogueCommon`. -/
-private def emitX64ReloadGuestRegs (bias : Nat) (b : CodeBuf) : CodeBuf :=
+def emitX64ReloadGuestRegs (bias : Nat) (b : CodeBuf) : CodeBuf :=
   let b := emitMov64rm b rdx rbx 80
   let b := emitMov64mr b rsp (frameOffGuestR10 + 8) rdx
   let b := emitMov64ri b r12 0x200000000
@@ -325,7 +325,7 @@ private def emitX64ReloadGuestRegs (bias : Nat) (b : CodeBuf) : CodeBuf :=
   let b := emitMov64rm b r14 rbx 72
   emitMov64rm b rbx rbx 0
 
-private def emitX64ColdAlu64Cases (st : CodeBuf × Array UInt32)
+def emitX64ColdAlu64Cases (st : CodeBuf × Array UInt32)
     (lblStoreNext1 lblTrapDivZ lblTrapDivOvf : UInt32) : CodeBuf × Array UInt32 :=
   -- Stepper live regs: `r12 = valDst`, `r13 = rhs`, `r14 = immU32`, `r10 = rawOpc`; `rax/rcx/rdx` scratch!
   let st := emitX64ColdCase st coldOpcAdd64    (fun b => emitAlu64rr b .add r12 r13) lblStoreNext1
@@ -415,7 +415,7 @@ private def emitX64ColdAlu64Cases (st : CodeBuf × Array UInt32)
     let b := emitImul64Wide b r13
     emitMov64rr b r12 rdx) lblStoreNext1
 
-private def emitX64ColdAlu32Cases (st : CodeBuf × Array UInt32)
+def emitX64ColdAlu32Cases (st : CodeBuf × Array UInt32)
     (lblAlu32Fin lblTrapDivZ lblTrapDivOvf : UInt32) : CodeBuf × Array UInt32 :=
   let st := emitX64ColdCase st coldOpcAdd32    (fun b => emitAlu32rr b .add r12 r13) lblAlu32Fin
   let st := emitX64ColdCase st coldOpcSub32    (fun b => emitAlu32rr b .sub r12 r13) lblAlu32Fin
@@ -474,7 +474,7 @@ private def emitX64ColdAlu32Cases (st : CodeBuf × Array UInt32)
   let st := emitSignedDivMod32 st coldOpcSdiv32 false
   emitSignedDivMod32 st coldOpcSmod32 true
 
-private def emitX64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
+def emitX64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
     (lblLoop lblStoreNext1 lblNext1 lblTrapAvLoad lblTrapAvStore translateLoad translateStore : UInt32) :
     CodeBuf × Array UInt32 :=
   -- Architectural 1-CU no-op (`0x1E`: `.nop 1` / `.checkedWindow`, `curPc += 1`)
@@ -552,7 +552,7 @@ private def emitX64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
   let st := emitSt st coldOpcSt4 .b4
   emitSt st coldOpcSt8 .b8
 
-private def emitX64ColdJccDispatch (st : CodeBuf × Array UInt32) (is32 : Bool)
+def emitX64ColdJccDispatch (st : CodeBuf × Array UInt32) (is32 : Bool)
     (lblTaken lblNotTaken : UInt32) : CodeBuf × Array UInt32 :=
   let (b, o) := st
   -- `condCode = if isReg (r10 & 0x80) then r14 (immU32) else rcx (src nibble)`
@@ -582,7 +582,7 @@ private def emitX64ColdJccDispatch (st : CodeBuf × Array UInt32) (is32 : Bool)
     b5.recordTarget o1 nextLbl) (b, o)
   (emitJmpFixup bFin lblNotTaken, oFin)
 
-private def emitX64ColdMidCases (bias : Nat) (st : CodeBuf × Array UInt32) (mc : X64ColdMidConfig)
+def emitX64ColdMidCases (bias : Nat) (st : CodeBuf × Array UInt32) (mc : X64ColdMidConfig)
     (lblMidTaken lblMidNotTaken lblMidDoCall lblHotDispatchPc lblMidExitTop
      lblTrapEmpty lblTrapCallDepth lblTrapInvalidCall : UInt32) : CodeBuf × Array UInt32 :=
   let maxD : Int32 := Int32.ofInt (if mc.cfg.maxCallDepth > 0 then mc.cfg.maxCallDepth - 1 else 0)

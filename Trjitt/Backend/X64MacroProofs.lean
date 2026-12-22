@@ -100,12 +100,12 @@ theorem step_cmovcc64rr_flags (prof : Profile) (s : State) (cc : X64Cond) (dst s
       rw [rflags_cond_rf_false]; exact hc
     simp only [hc, hc', ↓reduceIte]
     trjitt_x86_req
-    exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], by simp⟩, rfl⟩⟩
+    exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], by simp, rfl, rfl, rfl⟩, rfl⟩⟩
   · have hc' : ({ s.cpu.rflags with rf := false } : Rflags).cond cc.code = false := by
       rw [rflags_cond_rf_false]; exact Bool.eq_false_iff.mpr hc
     simp only [hc, hc', Bool.false_eq_true, ↓reduceIte]
     trjitt_x86_req
-    exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], rfl⟩, rfl⟩⟩
+    exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], rfl, rfl, rfl, rfl⟩, rfl⟩⟩
 
 /-- `MOV r64, r64` with explicit `RFLAGS` preservation (`f' = { f with rf := false }`). -/
 theorem step_mov64rr_flags (prof : Profile) (s : State) (dst src : X64Reg)
@@ -116,7 +116,7 @@ theorem step_mov64rr_flags (prof : Profile) (s : State) (dst src : X64Reg)
         (fun f' => f' = { s.cpu.rflags with rf := false })) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov64rr prof.feat f dst src) ?_
   trjitt_x86_req
-  exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], by simp⟩, rfl⟩⟩
+  exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], by simp, rfl, rfl, rfl⟩, rfl⟩⟩
 
 /-- `MOV r32, imm32` with explicit `RFLAGS` preservation (`f' = { f with rf := false }`). -/
 theorem step_mov32ri_flags (prof : Profile) (s : State) (dst : X64Reg) (imm : UInt32)
@@ -130,7 +130,7 @@ theorem step_mov32ri_flags (prof : Profile) (s : State) (dst : X64Reg) (imm : UI
   have himm : BitVec.ofNat 32 imm.toNat = imm.toBitVec := by
     apply BitVec.eq_of_toNat_eq; simp
   trjitt_x86_req
-  exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], by simp [himm]⟩, rfl⟩⟩
+  exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], by simp [himm], rfl, rfl, rfl⟩, rfl⟩⟩
 
 /-- `OR r64, r64` exposing exact `RFLAGS.ZF = (dst ||| src == 0#64)` for branchless `pubkeyEqBranch`. -/
 theorem step_or64rr_zf (prof : Profile) (s : State) (dst src : X64Reg)
@@ -143,7 +143,7 @@ theorem step_or64rr_zf (prof : Profile) (s : State) (dst src : X64Reg)
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_alu64rr prof.feat f .or dst src) ?_
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], by simp⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], by simp, rfl, rfl, rfl⟩, ?_⟩⟩
   simp [Rflags.arith]
 
 theorem isPrefix_emitLea64Disp (b : CodeBuf) (dst base : X64Reg) (disp : Int32) :
@@ -244,7 +244,7 @@ theorem x64Frame_of_stateAt_mask {feat : Features} {zones : ZoneMap} {m : UInt32
     (hreg : ∀ r : X64Reg, ((m &&& regBit r.val) == 0) = true → g'.get r = s.cpu.gpr.get r)
     (hflg : ((m &&& flagsBit) == 0) = false) :
     X64Frame feat zones m 0 s s' :=
-  X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq
+  X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.ac_eq
     (fun r hr => by rw [hst.gprs_eq]; exact hreg r hr)
     (fun h0 => by rw [h0] at hflg; cases hflg)
 

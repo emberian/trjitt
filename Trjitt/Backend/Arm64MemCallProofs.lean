@@ -308,8 +308,9 @@ theorem bitBranch_spec (zones : ZoneMap) (base : BitVec 64) (rt : BitVec 5) (ne 
     else wordAddr base (i+1)) herr
   exact ⟨fr, loadedArm64_of_program_eq h.1 fr.prog, by rw [r_of_w_same]; split <;> rfl⟩
 
-/-- The dead destination is preserved. The second guest PC supplies the
-    displacement for either ALU width. -/
+/-- The bit-test form of an `and` latch writes no register: one host step with an empty
+    register footprint, as the guest step of an `and` latch requires. The second guest PC
+    supplies the displacement for either ALU width. -/
 theorem fusedAndOne (zones : ZoneMap) (base : BitVec 64) (env : EmitEnv) (pc : Nat)
     (is32 ne : Bool) (dst src : Reg) (off : Int16) (hd : dst.toNat < 11)
     (near : env.bitNear (env.pcToBlockId (jumpPcOf (pc+1) off)) = true)
@@ -606,7 +607,7 @@ theorem fusedCmpBranch_add64 (zones : ZoneMap) (base : BitVec 64) (env : EmitEnv
           then j else i+3) t ∧ r (.GPR (gprOf dst)) t = value s) := by
   intro value
   have hns : (cond == .set) = false := by cases cond <;> first | rfl | contradiction
-  simp [emitOpToBuf, emitImmJcc, hz, emitAlu64ImmToBuf, emitCmp64FlagsToBuf, near, hns,
+  simp [emitOpToBuf, fusedWritesDst, emitImmJcc, hz, emitAlu64ImmToBuf, emitCmp64FlagsToBuf, near, hns,
     ha.1, ha.2, show delta.toInt ≠ 0 by omega, hc.1, hc.2] at ext
   let rd := gprOf dst
   let a := BitVec.ofNat 12 delta.toInt.toNat
@@ -849,7 +850,7 @@ theorem fusedCmpBranch_add32_eq {b cb : CodeBuf} {offs : Array UInt32} {i j : Na
   let op := encodeAddImm32 rd rd a
   have htail : CodeBufExtends (emitOpToBuf (b.emitArm64Word op) env (pc+1)
       (.jcc32Imm .eq dst off imm)) cb := by
-    simp [emitOpToBuf, emitAlu32ImmToBuf, alu32NeedsSext, hv, ha.1, ha.2,
+    simp [emitOpToBuf, fusedWritesDst, emitAlu32ImmToBuf, alu32NeedsSext, hv, ha.1, ha.2,
       show delta.toInt ≠ 0 by omega] at ext
     exact ext
   have h2 := jcc32Imm_eq (i := i+1) zones base env (pc+1) dst off imm small hz near

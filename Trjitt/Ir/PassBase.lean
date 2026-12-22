@@ -1033,7 +1033,11 @@ theorem stepOpView_preserves_regsWf (prog : PackedIrProg) (sys : SyscallHandler)
     split; · exact noCont
     split; · exact noCont
     refine ⟨fun h => (by cases h), fun _ _ h => ?_⟩
-    injection h with _ h _; subst h; exact h1
+    injection h with _ h _; subst h
+    dsimp only [RegsWf, PackedIrState.clearWins]
+    split
+    · exact setReg_preserves_regsWf _ _ _ h1
+    · exact h1
   | macroOp kind _ _ _ _ _ _ _ arg0 _ =>
     simp only [stepOpView]
     cases kind with

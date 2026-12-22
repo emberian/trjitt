@@ -364,7 +364,7 @@ theorem step_mov64rm_ac (prof : Profile) (s : State) (dst base : X64Reg) (disp :
   rw [haddr, show (64 / 8 : Nat) = 8 by decide,
       x86_checkAccess_rip_rf_mc prof.feat s sp .read _ off 8 _ false hac hperm hin]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_⟩, rfl⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩, rfl⟩⟩
   simp
 
 /-- `XOR r64, [base + disp]` preserving `rflags.ac = false` for branchless 256-bit `Pubkey` equality. -/
@@ -391,7 +391,7 @@ theorem step_xor64rm_ac (prof : Profile) (s : State) (dst base : X64Reg) (disp :
   rw [haddr, show (64 / 8 : Nat) = 8 by decide,
       x86_checkAccess_rip_rf_mc prof.feat s sp .read _ off 8 _ false hac hperm hin]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩, by simp [Rflags.arith, hac]⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩, by simp [Rflags.arith, hac]⟩⟩
   simp
 
 /-- `OR r64, r64` exposing BOTH exact `ZF` and `ac = false` for chained 256-bit `Pubkey` equality. -/
@@ -405,10 +405,11 @@ theorem step_or64rr_zf_ac (prof : Profile) (s : State) (dst src : X64Reg)
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_alu64rr prof.feat f .or dst src) ?_
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], by simp⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], by simp, rfl, rfl, rfl⟩, ?_⟩⟩
   simp [Rflags.arith, hac]
 
-/-- `CALL rel32` preserving `s'.thread = s.thread` (for `shstk = none` chaining into `RET`). -/
+/-- `CALL rel32` preserving `s'.thread = s.thread` (for `shstk = none` chaining into `RET`) and
+    the vector registers. -/
 theorem step_callRel32_thread (prof : Profile) (s : State) (off : Int32)
     (sp : HostSpan) (spOff : Nat)
     (htf : s.cpu.rflags.tf = false) (hac : s.cpu.rflags.ac = false)
@@ -426,7 +427,8 @@ theorem step_callRel32_thread (prof : Profile) (s : State) (off : Int32)
       s'.cpu.rip = (Addr.add s.cpu.rip 5) + off.toBitVec.signExtend 64 ∧
       s'.cpu.rflags.tf = false ∧
       s'.cpu.rflags.ac = false ∧
-      s'.cpu.gpr = s.cpu.gpr.set rsp (Addr.add sp.base (spOff - 8))) := by
+      s'.cpu.gpr = s.cpu.gpr.set rsp (Addr.add sp.base (spOff - 8)) ∧
+      s'.cpu.vec = s.cpu.vec) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_callRel32 prof.feat f off) ?_
   have hsext : BitVec.ofNat 64 (Decode.sext 32 64 off.toUInt32.toNat) = off.toBitVec.signExtend 64 := by
     simpa using decode_sext32_64_toNat off.toUInt32
@@ -442,7 +444,7 @@ theorem step_callRel32_thread (prof : Profile) (s : State) (off : Int32)
              ↓reduceIte, h4, hsp_eq, hsp_sub, show (64 / 8 : Nat) = 8 by decide]
   rw [x86_checkAccess_rip_rf_mc prof.feat s sp .write true (spOff - 8) 8 _ false hac hperm (by omega)]
   simp only [Pure.pure, Req.bind, State.withMem]
-  exact ReqAll.pure ⟨_, rfl, ⟨rfl, rfl, rfl, rfl, htf, hac, rfl⟩⟩
+  exact ReqAll.pure ⟨_, rfl, ⟨rfl, rfl, rfl, rfl, htf, hac, rfl, rfl⟩⟩
 
 end MemCallHelpers
 
@@ -515,6 +517,203 @@ theorem x64_emitX64FastFrameLoad64_sound (prof : Profile) (arena : NativeArena)
           by rw [hst1.gprs_eq, gprs_get_set_ne _ (hostReg_ne_x64Cu dst)],
           by rw [hst1.gprs_eq, gprs_get_set_ne _ (hostReg_ne_rsp dst)]⟩
 
+/-- **`emitX64FastFrameLoad` (64-bit) in the frame calculus.** The same step as
+    `x64_emitX64FastFrameLoad64_sound`, with footprint: it writes `hostReg dst` and clears `RF`,
+    and leaves memory, the vector registers, the thread record and `AC` alone. -/
+theorem x64Spec_emitX64FastFrameLoad64 (prof : Profile) (zones : ZoneMap) (arena : NativeArena)
+    (b : CodeBuf) (buf : ByteArray) (base : Addr) (off : Nat)
+    (vm : VmState) (dst : Fin 10) (disp : Int16) (stackOff : Nat)
+    (hem : EmittedAt b (emitX64FastFrameLoad b .b8 dst.val.toUInt8 disp) buf off)
+    (hin : stackOff + 8 ≤ vm.mem.stack.data.size) :
+    X64StepSpec prof zones 1 (regBit (hostReg dst).val ||| flagsBit) 0
+      (fun s => s.cpu.rip = base.add off ∧ CodeBuf.LoadedX64 prof.feat s base buf ∧
+        X64SimRel vm s ∧ s.cpu.rflags.ac = false ∧
+        X86GuestMemMapped arena vm.mem s.proc.mm.mem ∧
+        X86SpanPerm prof.feat s (arena.regionSpan .stack) .read ∧
+        s.cpu.gpr.get x64FrameTop + BitVec.ofInt 64 disp.toInt = Addr.add arena.stackPtr stackOff)
+      (fun _ s' =>
+        s'.cpu.rip = base.add
+          (off + ((emitX64FastFrameLoad b .b8 dst.val.toUInt8 disp).bytes.size - b.bytes.size)) ∧
+        CodeBuf.LoadedX64 prof.feat s' base buf ∧
+        X64SimRel (vm.setReg dst.val.toUInt8 (readRegionBytes vm.mem.stack .b8 stackOff)) s') := by
+  unfold emitX64FastFrameLoad emitMemLoadWidth at hem ⊢
+  simp only [fin10_lt10 dst, ↓reduceIte, hostRegOf_fin10] at hem ⊢
+  have hspec := x64StepSpec_of_stateAt_reg (prof := prof) (zones := zones) (k := 1)
+    (dst := hostReg dst)
+    (Pre := fun s => s.cpu.rip = base.add off ∧ CodeBuf.LoadedX64 prof.feat s base buf ∧
+      X64SimRel vm s ∧ s.cpu.rflags.ac = false ∧
+      X86GuestMemMapped arena vm.mem s.proc.mm.mem ∧
+      X86SpanPerm prof.feat s (arena.regionSpan .stack) .read ∧
+      s.cpu.gpr.get x64FrameTop + BitVec.ofInt 64 disp.toInt = Addr.add arena.stackPtr stackOff)
+    (valFn := fun s => ZellicX86.ofBytesLE 64
+      (readBytes s.proc.mm.mem (Addr.add (arena.regionSpan .stack).base stackOff) 8))
+    (ripFn := fun s => Addr.add s.cpu.rip
+      (mov64rm (hostReg dst) x64FrameTop (Int32.ofInt disp.toInt)).length)
+    (fun s htf ⟨hrip, hload, _, hac, hmap, hperm, hea⟩ => by
+      obtain ⟨hb, _⟩ := hem.to_bytesAt hload
+        (emitMov64rm_bytes b (hostReg dst) x64FrameTop (Int32.ofInt disp.toInt))
+      have hlenSt : vm.mem.stack.data.size = arena.regionLen .stack := (hmap.region_synced .stack).1
+      exact (step_mov64rm_ac prof s (hostReg dst) x64FrameTop (Int32.ofInt disp.toInt)
+        (arena.regionSpan .stack) stackOff htf hac hperm
+        (by dsimp only [NativeArena.regionSpan]; omega)
+        (by rw [int32_ofInt16_sext64]; exact hea) (by rw [hrip]; exact hb)).mono
+        fun _ h => h.base)
+  refine hspec.conseq (fun _ h => h) ?_
+  intro s s' _ ⟨hrip, hload, hrel, _, hmap, _, _⟩ hf ⟨hrip', hdst⟩
+  obtain ⟨_, hsz⟩ := hem.to_bytesAt hload
+    (emitMov64rm_bytes b (hostReg dst) x64FrameTop (Int32.ofInt disp.toInt))
+  refine ⟨by rw [hrip', hrip, addr_add_add, hsz], x64Frame_preserve_loadedX64_pure hf hload,
+    x64SimRel_update_of_frame hrel hf (hostReg_mask_disj_other dst flagsBit (by decide)) ?_⟩
+  rw [hdst]
+  exact readBytes8_of_regionSynced arena.stackPtr vm.mem.stack s.proc.mm.mem stackOff
+    (hmap.region_synced .stack).2 hin
+
+theorem alu64RegPureMask_spares_frameTop (op : AluOp) (d : Fin 10) :
+    ((alu64RegPureMask op (hostReg d) &&& regBit x64FrameTop.val) == 0) = true := by
+  cases op <;> revert d <;> decide
+
+theorem alu64RegPureMask_spares_vec (op : AluOp) (d : Fin 10) :
+    ((alu64RegPureMask op (hostReg d) &&& vecBit) == 0) = true := by
+  cases op <;> revert d <;> decide
+
+theorem hostRegFlags_spares_frameTop (d : Fin 10) :
+    (((regBit (hostReg d).val ||| flagsBit) &&& regBit x64FrameTop.val) == 0) = true := by
+  revert d; decide
+
+theorem hostRegFlags_spares_vec (d : Fin 10) :
+    (((regBit (hostReg d).val ||| flagsBit) &&& vecBit) == 0) = true := by
+  revert d; decide
+
+/-- **A register ALU op, then a frame load, as one run.** `emitX64Alu64RegPure` followed by
+    `emitX64FastFrameLoad`. The load's preconditions on the intermediate state (`AC` off, the
+    stack span readable, guest memory still mapped, `rbp` still the frame pointer) are not
+    assumed: the ALU spec's `X64Frame` carries each of them. The frame of the whole run then
+    gives `AC` off, no shadow stack, private unaliased memory and unchanged vector registers
+    at the end. -/
+theorem x64_alu64RegPure_then_fastFrameLoad64 (prof : Profile) (zones : ZoneMap)
+    (arena : NativeArena) (ver : Version) (b : CodeBuf) (buf : ByteArray) (base : Addr) (off : Nat)
+    (vm : VmState) (s : State) (op : AluOp) (hpure : IsPureAlu64Reg op) (dst src ld : Fin 10)
+    (disp : Int16) (stackOff : Nat)
+    (hem₁ : EmittedAt b (emitX64Alu64RegPure b op (hostReg dst) (hostReg src)).1 buf off)
+    (hem₂ : EmittedAt (emitX64Alu64RegPure b op (hostReg dst) (hostReg src)).1
+      (emitX64FastFrameLoad (emitX64Alu64RegPure b op (hostReg dst) (hostReg src)).1 .b8
+        ld.val.toUInt8 disp) buf
+      (off + ((emitX64Alu64RegPure b op (hostReg dst) (hostReg src)).1.bytes.size - b.bytes.size)))
+    (hrip : s.cpu.rip = base.add off)
+    (hload : CodeBuf.LoadedX64 prof.feat s base buf)
+    (hrel : X64SimRel vm s)
+    (hac : s.cpu.rflags.ac = false)
+    (hshstk : s.thread.shstk = none)
+    (hna : X86PrivNoAlias s.proc.mm.mem)
+    (hmap : X86GuestMemMapped arena vm.mem s.proc.mm.mem)
+    (hperm : X86SpanPerm prof.feat s (arena.regionSpan .stack) .read)
+    (hin : stackOff + 8 ≤ vm.mem.stack.data.size)
+    (hea : s.cpu.gpr.get x64FrameTop + BitVec.ofInt 64 disp.toInt =
+      Addr.add arena.stackPtr stackOff) :
+    ∃ res, evalAlu64 ver op false (vm.getReg dst.val.toUInt8) (vm.getReg src.val.toUInt8) =
+        some res ∧
+      ExecSteps prof (alu64RegPureSteps op (hostReg dst == hostReg src) + 1) s (fun s' =>
+        s'.cpu.rip = base.add
+          (off + ((emitX64Alu64RegPure b op (hostReg dst) (hostReg src)).1.bytes.size -
+              b.bytes.size) +
+            ((emitX64FastFrameLoad (emitX64Alu64RegPure b op (hostReg dst) (hostReg src)).1 .b8
+                ld.val.toUInt8 disp).bytes.size -
+              (emitX64Alu64RegPure b op (hostReg dst) (hostReg src)).1.bytes.size)) ∧
+        CodeBuf.LoadedX64 prof.feat s' base buf ∧
+        X64SimRel ((vm.setReg dst.val.toUInt8 res).setReg ld.val.toUInt8
+          (readRegionBytes vm.mem.stack .b8 stackOff)) s' ∧
+        s'.cpu.rflags.ac = false ∧ s'.thread.shstk = none ∧
+        X86PrivNoAlias s'.proc.mm.mem ∧
+        X86GuestMemMapped arena vm.mem s'.proc.mm.mem ∧
+        X86SpanPerm prof.feat s' (arena.regionSpan .stack) .read ∧
+        s'.cpu.vec = s.cpu.vec ∧
+        s'.cpu.gpr.get x64FrameTop = s.cpu.gpr.get x64FrameTop) := by
+  obtain ⟨res, hres, spec₁⟩ := x64Spec_emitX64Alu64RegPure prof zones ver b buf base off vm op
+    hpure dst src hem₁
+  have spec₂ := x64Spec_emitX64FastFrameLoad64 prof zones arena _ buf base _
+    (vm.setReg dst.val.toUInt8 res) ld disp stackOff hem₂ hin
+  refine ⟨res, hres, ?_⟩
+  refine ((spec₁.sound s hrel.1 ⟨hrip, hload, hrel⟩).trans fun s₁ ⟨hf₁, hrip₁, hload₁, hrel₁⟩ =>
+    (spec₂.sound s₁ hf₁.tf ⟨hrip₁, hload₁, hrel₁, hf₁.ac_false hac,
+      by rw [hf₁.proc_eq]; exact hmap, hf₁.spanPerm hperm,
+      by rw [hf₁.gpr x64FrameTop (alu64RegPureMask_spares_frameTop op dst)]; exact hea⟩).mono
+      fun s₂ ⟨hf₂, hrip₂, hload₂, hrel₂⟩ => ?_)
+  have hf := hf₁.trans hf₂
+  refine ⟨hrip₂, hload₂, hrel₂, hf.ac_false hac, hf.shstk_none hshstk, hf.noAlias hna,
+    by rw [hf₂.proc_eq, hf₁.proc_eq]; exact hmap, hf.spanPerm hperm,
+    (hf₂.vec (hostRegFlags_spares_vec ld)).trans (hf₁.vec (alu64RegPureMask_spares_vec op dst)),
+    ?_⟩
+  rw [hf₂.gpr x64FrameTop (hostRegFlags_spares_frameTop ld),
+    hf₁.gpr x64FrameTop (alu64RegPureMask_spares_frameTop op dst)]
+
+/-- **`emitX64FastFrameStoreReg` (64-bit) in the frame calculus.** `MOV [rbp + off], hostReg src`
+    stores into `vm.mem.stack` in 1 host step. Its footprint under `arenaZoneMap arena` is `RF`
+    and the guest-data zone: registers, vector registers, the thread record, `AC`, every access
+    check and every byte outside guest data are kept, and memory changed by byte stores only. -/
+theorem x64Spec_emitX64FastFrameStore64 (prof : Profile) (arena : NativeArena)
+    (b : CodeBuf) (buf : ByteArray) (off : Nat)
+    (vm : VmState) (src : Fin 10) (disp : Int16) (stackOff : Nat)
+    (hdisj : NativeArenaDisjoint arena)
+    (hem : EmittedAt b (emitX64FastFrameStoreReg b .b8 src.val.toUInt8 disp) buf off)
+    (hbufLen : buf.size ≤ arena.codeSpan.len)
+    (hin : stackOff + 8 ≤ vm.mem.stack.data.size) :
+    X64StepSpec prof (arenaZoneMap arena) 1 flagsBit zoneGuestData
+      (fun s => s.cpu.rip = Addr.add arena.codeSpan.base off ∧
+        CodeBuf.LoadedX64 prof.feat s arena.codeSpan.base buf ∧
+        X64SimRel vm s ∧ s.cpu.rflags.ac = false ∧
+        X86PrivNoAlias s.proc.mm.mem ∧
+        X86GuestMemMapped arena vm.mem s.proc.mm.mem ∧
+        X86SpanPerm prof.feat s (arena.regionSpan .stack) .write ∧
+        s.cpu.gpr.get x64FrameTop + BitVec.ofInt 64 disp.toInt = Addr.add arena.stackPtr stackOff)
+      (fun s s' =>
+        s'.cpu.rip = Addr.add arena.codeSpan.base
+          (off + ((emitX64FastFrameStoreReg b .b8 src.val.toUInt8 disp).bytes.size - b.bytes.size)) ∧
+        CodeBuf.LoadedX64 prof.feat s' arena.codeSpan.base buf ∧
+        X64SimRel vm s' ∧
+        X86GuestMemMapped arena
+          (writeRegionBytes vm.mem .stack stackOff .b8 (vm.getReg src.val.toUInt8)) s'.proc.mm.mem ∧
+        s'.cpu.gpr = s.cpu.gpr) := by
+  unfold emitX64FastFrameStoreReg resolveGuestSrc emitMemStoreWidth at hem ⊢
+  simp only [fin10_lt10 src, ↓reduceIte, hostRegOf_fin10] at hem ⊢
+  refine ⟨fun s _ ⟨hrip, hload, hrel, hac, hna, hmap, hperm, hea⟩ => ?_⟩
+  obtain ⟨hb, hsz⟩ := hem.to_bytesAt hload (emitMov64mr_bytes b x64FrameTop (Int32.ofInt disp.toInt) (hostReg src))
+  have hst := hmap.region_synced .stack
+  have hlenSt : vm.mem.stack.data.size = arena.regionLen .stack := hst.1
+  have hea' : s.cpu.gpr.get x64FrameTop + (Int32.ofInt disp.toInt).toBitVec.signExtend 64 =
+      Addr.add (arena.regionSpan .stack).base stackOff := by
+    rw [int32_ofInt16_sext64]; exact hea
+  refine (step_mov64mr prof s x64FrameTop (Int32.ofInt disp.toInt) (hostReg src)
+    (arena.regionSpan .stack) stackOff hrel.1 hac hperm (by dsimp only [NativeArena.regionSpan]; omega)
+    hea' (by rw [hrip]; exact hb)).mono
+    fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr', hvec', hthr'⟩ => ?_
+  have hmem' : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add arena.stackPtr stackOff)
+      (ZellicX86.toBytesLE (vm.getReg src.val.toUInt8).toBitVec 8) := by
+    rw [hproc]; dsimp only [State.withMem]; rw [hrel.2.2 src]; rfl
+  have hmapped : ∀ k, k < 8 →
+      (s.proc.mm.mem.map (pageOf (Addr.add (Addr.add (arena.regionPtr .stack) stackOff) k))).isSome = true := by
+    intro k hk
+    have hchk := (hperm (stackOff + k) (by dsimp only [NativeArena.regionSpan]; omega)).2
+    rw [← addr_add_add] at hchk
+    exact x86_mapped_of_check_none hchk
+  have hfr : X64Frame prof.feat (arenaZoneMap arena) flagsBit zoneGuestData s s' := by
+    refine X64Frame.of_writeBytes htf' hpkru hproc hna (fun i hi => ?_) (fun _ => hvec') hthr'
+      (hac'.trans hac.symm) (fun r _ => by rw [hgpr']) (fun h0 => absurd h0 (by decide))
+    rw [zellicX86_toBytesLE_length] at hi
+    rw [addr_add_add]
+    have hz := arenaZoneMap_regionSpan hdisj .stack (i := stackOff + i) (by omega)
+    change ((zoneGuestData &&& arenaZoneMap arena
+      (arena.regionPtr .stack + BitVec.ofNat 64 (stackOff + i))) == 0) = false
+    rw [hz]
+    decide
+  refine ⟨hfr, by rw [hrip', hrip, addr_add_add, hsz],
+          loadedX64_writeBytes_disjoint_span hmem' hpkru hna (hdisj.region_canonical .stack)
+            hdisj.code_canonical (hdisj.region_disjoint_code .stack)
+            (by rw [zellicX86_toBytesLE_length]; dsimp only [NativeArena.regionSpan]; omega) hbufLen hload,
+          ⟨htf', hrel.2.1, fun i => by rw [hgpr']; exact hrel.2.2 i⟩,
+          by rw [hmem']; exact x86_guestMemMapped_writeRegion64 arena vm.mem s.proc.mm.mem .stack
+               (by decide) stackOff (vm.getReg src.val.toUInt8) hdisj hna hmap hin hmapped,
+          hgpr'⟩
+
 /-- **Single-Source 1-Instruction `emitX64FastFrameStoreReg` (64-bit) Soundness:**
     Executing `emitX64FastFrameStoreReg b .b8 src off` (`MOV [rbp + off], hostReg src`, 4–7 B,
     ZERO bounds checks!) simulates a 64-bit stack-frame store into `vm.mem.stack` in 1 host step,
@@ -543,37 +742,11 @@ theorem x64_emitX64FastFrameStore64_sound (prof : Profile) (arena : NativeArena)
       X86PrivNoAlias s'.proc.mm.mem ∧
       X86GuestMemMapped arena
         (writeRegionBytes vm.mem .stack stackOff .b8 (vm.getReg src.val.toUInt8)) s'.proc.mm.mem ∧
-      s'.cpu.gpr = s.cpu.gpr) := by
-  unfold emitX64FastFrameStoreReg resolveGuestSrc emitMemStoreWidth at hem ⊢
-  simp only [fin10_lt10 src, ↓reduceIte, hostRegOf_fin10] at hem ⊢
-  obtain ⟨hb, hsz⟩ := hem.to_bytesAt hload (emitMov64mr_bytes b x64FrameTop (Int32.ofInt disp.toInt) (hostReg src))
-  have hst := hmap.region_synced .stack
-  have hlenSt : vm.mem.stack.data.size = arena.regionLen .stack := hst.1
-  have hea' : s.cpu.gpr.get x64FrameTop + (Int32.ofInt disp.toInt).toBitVec.signExtend 64 =
-      Addr.add (arena.regionSpan .stack).base stackOff := by
-    rw [int32_ofInt16_sext64]; exact hea
-  refine (step_mov64mr prof s x64FrameTop (Int32.ofInt disp.toInt) (hostReg src)
-    (arena.regionSpan .stack) stackOff hrel.1 hac hperm (by dsimp only [NativeArena.regionSpan]; omega)
-    hea' (by rw [hrip]; exact hb)).mono fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr'⟩ => ?_
-  have hmem' : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add arena.stackPtr stackOff)
-      (ZellicX86.toBytesLE (vm.getReg src.val.toUInt8).toBitVec 8) := by
-    rw [hproc]; dsimp only [State.withMem]; rw [hrel.2.2 src]; rfl
-  have hmapped : ∀ k, k < 8 →
-      (s.proc.mm.mem.map (pageOf (Addr.add (Addr.add (arena.regionPtr .stack) stackOff) k))).isSome = true := by
-    intro k hk
-    have hchk := (hperm (stackOff + k) (by dsimp only [NativeArena.regionSpan]; omega)).2
-    rw [← addr_add_add] at hchk
-    exact x86_mapped_of_check_none hchk
-  refine ⟨by rw [hrip', hrip, addr_add_add, hsz],
-          loadedX64_writeBytes_disjoint_span hmem' hpkru hna (hdisj.region_canonical .stack)
-            hdisj.code_canonical (hdisj.region_disjoint_code .stack)
-            (by rw [zellicX86_toBytesLE_length]; dsimp only [NativeArena.regionSpan]; omega) hbufLen hload,
-          ⟨htf', hrel.2.1, fun i => by rw [hgpr']; exact hrel.2.2 i⟩,
-          hac',
-          by rw [hmem']; exact x86_writeBytes_preserves_noAlias _ _ _ hna,
-          by rw [hmem']; exact x86_guestMemMapped_writeRegion64 arena vm.mem s.proc.mm.mem .stack
-               (by decide) stackOff (vm.getReg src.val.toUInt8) hdisj hna hmap hin hmapped,
-          hgpr'⟩
+      s'.cpu.gpr = s.cpu.gpr) :=
+  ((x64Spec_emitX64FastFrameStore64 prof arena b buf off vm src disp stackOff hdisj hem hbufLen
+      hin).sound s hrel.1 ⟨hrip, hload, hrel, hac, hna, hmap, hperm, hea⟩).mono
+    fun _ ⟨hf, hrip', hload', hrel', hmap', hgpr'⟩ =>
+      ⟨hrip', hload', hrel', hf.ac_false hac, hf.noAlias hna, hmap', hgpr'⟩
 
 /-- **Single-Source 1-Instruction `emitX64FastWinLoad` (64-bit) Soundness:**
     Executing `emitX64FastWinLoad b winSlot .b8 dst delta` (`MOV hostReg dst, [winReg + delta]`,
@@ -673,7 +846,7 @@ theorem x64_emitX64FastWinStore64_sound (prof : Profile) (arena : NativeArena)
   refine (step_mov64mr prof s (winHostReg winSlot) (Int32.ofInt delta.toNat) (hostReg src)
     (arena.regionSpan rid) (winOff + delta.toNat) hrel.1 hac hperm
     (by dsimp only [NativeArena.regionSpan]; omega) hea (by rw [hrip]; exact hb)).mono
-    fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr'⟩ => ?_
+    fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr', _, _⟩ => ?_
   have hmem' : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add (arena.regionPtr rid) (winOff + delta.toNat))
       (ZellicX86.toBytesLE (vm.getReg src.val.toUInt8).toBitVec 8) := by
     rw [hproc]; dsimp only [State.withMem]; rw [hrel.2.2 src]; rfl
@@ -844,7 +1017,7 @@ private theorem x64_winStore64_step (prof : Profile) (arena : NativeArena)
     dsimp only [NativeArena.regionSpan]; rw [← hlenR]; exact hin
   refine (step_mov64mr prof s wr d (hostReg src) (arena.regionSpan rid) byteOff
     hrel.1 hac hperm hinSpan hea (by rw [hrip]; exact hb)).mono
-    fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr'⟩ => ?_
+    fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr', _, _⟩ => ?_
   have hmem' : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add (arena.regionPtr rid) byteOff)
       (ZellicX86.toBytesLE (vm.getReg src.val.toUInt8).toBitVec 8) := by
     rw [hproc]; dsimp only [State.withMem]; rw [hrel.2.2 src]; rfl
@@ -1061,7 +1234,10 @@ private theorem x64_pubkey_lane_steps (prof : Profile) (arena : NativeArena)
            hst3.pkru_eq.trans (hst2.pkru_eq.trans hst1.pkru_eq),
            by rw [hst3.rip_eq, hrip2, addr_add_add, hsz, ← hd3_3]; congr 1; omega,
            hst3.tf_false,
-           by rw [hst3.gprs_eq, hr11_2, hrax_2, hg2]⟩,
+           by rw [hst3.gprs_eq, hr11_2, hrax_2, hg2],
+           hst3.vec_eq.trans (hst2.vec_eq.trans hst1.vec_eq),
+           hst3.thread_eq.trans (hst2.thread_eq.trans hst1.thread_eq),
+           hst3.ac_eq.trans (hst2.ac_eq.trans hst1.ac_eq)⟩,
           by rw [hr11_2, hrax_2] at hfl3; exact hfl3⟩
 
 /-- **MacroKind 19 of 19 (`pubkeyEqBranch` — 13-Instruction Branchless 256-Bit `Pubkey` Comparison):**
@@ -1188,7 +1364,7 @@ theorem x64_macro_pubkeyEqCmp (prof : Profile) (arena : NativeArena)
   refine ExecSteps.trans (n1 := 1) (n2 := 12)
     (step_push64 prof s r11 arena.hostSpSpan spOff hrel.1 hac hpermSpW hsp_lo hsp_hi hsp_eq
       (by rw [hrip]; exact hb1))
-    fun s1 ⟨hproc1, hpkru1, hrip1', hfl1, hgpr1⟩ => ?_
+    fun s1 ⟨hproc1, hpkru1, hrip1', hfl1, hgpr1, _, _⟩ => ?_
   have hmem1 : s1.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add arena.hostSpSpan.base (spOff - 8))
       (ZellicX86.toBytesLE (s.cpu.gpr.get r11) 8) := by
     rw [hproc1]; rfl
@@ -1473,7 +1649,7 @@ theorem x64_rsb_callRel32_ret_roundtrip_sound (prof : Profile) (arena : NativeAr
   refine ExecSteps.trans (n1 := 1) (n2 := 1)
     (step_callRel32_thread prof s rel32 arena.hostSpSpan spOff hrel.1 hac hshstk
       hpermSpW hsp_lo hsp_hi hsp_eq hcan1 (by rw [hrip]; exact hbCall))
-    fun s1 ⟨hproc1, hthr1, hpkru1, hrip1', htf1, hac1, hgpr1⟩ => ?_
+    fun s1 ⟨hproc1, hthr1, hpkru1, hrip1', htf1, hac1, hgpr1, _⟩ => ?_
   have hretIp : Addr.add s.cpu.rip 5 = Addr.add arena.codeSpan.base (callOff + 5) := by
     rw [hrip, addr_add_add]
   have hmem1 : s1.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add arena.hostSpSpan.base (spOff - 8))
@@ -1681,6 +1857,9 @@ end RsbAndBranches
 #trjitt_verify_axioms x86_guestMemMapped_writeRegion64
 #trjitt_verify_axioms x64FrameDisp_address
 #trjitt_verify_axioms x64_emitX64FastFrameLoad64_sound
+#trjitt_verify_axioms x64Spec_emitX64FastFrameLoad64
+#trjitt_verify_axioms x64Spec_emitX64FastFrameStore64
+#trjitt_verify_axioms x64_alu64RegPure_then_fastFrameLoad64
 #trjitt_verify_axioms x64_emitX64FastFrameStore64_sound
 #trjitt_verify_axioms x64_emitX64FastWinLoad64_sound
 #trjitt_verify_axioms x64_emitX64FastWinStore64_sound

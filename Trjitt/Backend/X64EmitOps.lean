@@ -746,6 +746,41 @@ def emitX64Endian (b : CodeBuf) (kind : EndianKind) (dst : Reg) : CodeBuf :=
     | .set => emitTest32rr b hLhs rax
     | _    => emitAlu32rr b .cmp hLhs rax
 
+/-- Flags for the branch of a `fusedCmpBranch` whose ALU op is `and`, with no guest register
+    written. With `a` the value of `dst` and `b` the immediate or the value of `src`, the branch
+    compares `a &&& b` against `cmpImm`.
+
+    Against zero, `TEST a, b` sets the flags of comparing `a &&& b` with `0`: one instruction.
+    Any other comparison (`cmpImm ≠ 0`, `jset`, or `dst = r10`) first forms `a &&& b` in the
+    scratch register `rax`, then compares `rax`. -/
+@[inline] def emitX64FusedAndTest (b : CodeBuf) (is32 isImm : Bool) (cond : JmpCond)
+    (dst src : Reg) (aluImm cmpImm : Int32) : CodeBuf :=
+  if cmpImm == 0 && cond != .set && dst.toNat < 10 then
+    let hDst := hostRegOf dst
+    if isImm then
+      if is32 then emitTest32ri32 b hDst aluImm.toUInt32 else emitTest64ri32 b hDst aluImm
+    else
+      let (b, hSrc) := resolveGuestSrc b src rax
+      if is32 then emitTest32rr b hDst hSrc else emitTest64rr b hDst hSrc
+  else
+    let b :=
+      if isImm then
+        let b := emitLoadGuestReg b rax dst
+        if is32 then emitAlu32ri32 b .and rax aluImm else emitAlu64ri32 b .and rax aluImm
+      else if src.toNat < 10 then
+        let b := emitLoadGuestReg b rax dst
+        if is32 then emitAlu32rr b .and rax (hostRegOf src) else emitAlu64rr b .and rax (hostRegOf src)
+      else
+        let b := emitLoadGuestReg b rax src
+        if dst.toNat < 10 then
+          if is32 then emitAlu32rr b .and rax (hostRegOf dst) else emitAlu64rr b .and rax (hostRegOf dst)
+        else b
+    match cond with
+    | .set => if is32 then emitTest32ri32 b rax cmpImm.toUInt32 else emitTest64ri32 b rax cmpImm
+    | _ =>
+      if cmpImm == 0 then (if is32 then emitTest32rr b rax rax else emitTest64rr b rax rax)
+      else if is32 then emitAlu32ri32 b .cmp rax cmpImm else emitAlu64ri32 b .cmp rax cmpImm
+
 /-! ## 5. All 19 Native Zen 5 `MacroKind` Emitters -/
 
 /-- Emit branchless 256-bit (`4 × u64`) `Pubkey` equality comparison setting `ZF = 1` iff equal.
@@ -1167,11 +1202,11 @@ def emitX64PubkeyEqCmp (b : CodeBuf) (winSlotA winSlotB : UInt8) (deltaA deltaB 
   let b := if needSpill then emitMovqXmmFromGpr b spillXmm wReg else b
   (b, jbPatchOff, jaPatchOff)
 
-@[inline] private def patchRel8At (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
+@[inline] def patchRel8At (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
   let delta : Int := (tgtOff : Int) - ((jmpOff + 2 : Nat) : Int)
   buf.set! (jmpOff + 1) (Int8.ofInt delta).toUInt8
 
-@[inline] private def patchRel32At (buf : ByteArray) (patchOff tgtOff : Nat) : ByteArray :=
+@[inline] def patchRel32At (buf : ByteArray) (patchOff tgtOff : Nat) : ByteArray :=
   let delta : Int := (tgtOff : Int) - ((patchOff + 4 : Nat) : Int)
   CodeBuf.patchI32LE buf patchOff (Int32.ofInt delta)
 

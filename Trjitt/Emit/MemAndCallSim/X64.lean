@@ -332,6 +332,67 @@ theorem x86_mapped_of_check_none {feat : Features} {pkru : BitVec 32} {mem : Mem
   | none => simp [hm] at hchk
   | some m => simp
 
+/-- `mem'` is `mem` after a sequence of byte stores (`Memory.writeByte`): what an instruction
+    that only stores to memory does to the address space. -/
+inductive X86Stored : Memory → Memory → Prop
+  | refl (mem : Memory) : X86Stored mem mem
+  | write {mem mem' : Memory} (a : Addr) (v : Byte) :
+      X86Stored mem mem' → X86Stored mem (mem'.writeByte a v)
+
+theorem X86Stored.trans {m₁ m₂ m₃ : Memory} (h₁ : X86Stored m₁ m₂) (h₂ : X86Stored m₂ m₃) :
+    X86Stored m₁ m₃ := by
+  induction h₂ with
+  | refl => exact h₁
+  | write a v _ ih => exact .write a v ih
+
+private theorem x86Stored_foldl (mem₀ : Memory) :
+    ∀ (pairs : List (Addr × Byte)) (mem : Memory), X86Stored mem₀ mem →
+      X86Stored mem₀ (pairs.foldl (fun m (x, b) => m.writeByte x b) mem)
+  | [], _, h => h
+  | (a, v) :: rest, mem, h => x86Stored_foldl mem₀ rest (mem.writeByte a v) (.write a v h)
+
+/-- A multi-byte store is a sequence of byte stores. -/
+theorem X86Stored.writeBytes (mem : Memory) (a : Addr) (bs : List Byte) :
+    X86Stored mem (writeBytes mem a bs) :=
+  x86Stored_foldl mem _ mem (.refl mem)
+
+/-- A byte store never changes the page map. -/
+theorem x86_writeByte_map_eq (mem : Memory) (a : Addr) (v : Byte) :
+    (mem.writeByte a v).map = mem.map := by
+  unfold Memory.writeByte
+  cases mem.map (pageOf a) with
+  | none => rfl
+  | some m => dsimp only; cases mem.backings m.backing <;> rfl
+
+/-- Stores never change the page map. -/
+theorem X86Stored.map {mem mem' : Memory} (h : X86Stored mem mem') : mem'.map = mem.map := by
+  induction h with
+  | refl => rfl
+  | write a v _ ih => exact (x86_writeByte_map_eq _ a v).trans ih
+
+/-- Stores keep every mapped page on its own private frame. -/
+theorem X86Stored.noAlias {mem mem' : Memory} (h : X86Stored mem mem')
+    (hna : X86PrivNoAlias mem) : X86PrivNoAlias mem' := by
+  induction h with
+  | refl => exact hna
+  | write a v _ ih => exact x86_writeByte_preserves_noAlias _ a v ih
+
+/-- Stores into private memory leave every access check as it was. -/
+theorem X86Stored.check {mem mem' : Memory} (h : X86Stored mem mem') (hna : X86PrivNoAlias mem)
+    (feat : Features) (pkru : BitVec 32) (acc : Access) (b : Addr) :
+    mem'.check feat pkru acc b = mem.check feat pkru acc b := by
+  induction h with
+  | refl => rfl
+  | write a v h' ih =>
+    exact (x86_writeByte_preserves_check _ feat pkru acc a b v (h'.noAlias hna)).trans ih
+
+/-- Stores into private memory leave the files' pages and sizes as they were. -/
+theorem X86Stored.files {mem mem' : Memory} (h : X86Stored mem mem') (hna : X86PrivNoAlias mem) :
+    mem'.files = mem.files := by
+  induction h with
+  | refl => rfl
+  | write a v h' ih => exact (x86_writeByte_files _ a v (h'.noAlias hna)).trans ih
+
 /-- Every byte in host span `sp` is canonical and permitted for access `acc` under `feat`/`pkru`. -/
 def X86SpanPerm (feat : Features) (s : State) (sp : HostSpan) (acc : Access) : Prop :=
   ∀ i, i < sp.len →

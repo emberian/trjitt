@@ -23,13 +23,18 @@ open Trjitt.Emit.X64Encoder
 
 /-- Post-instruction architectural state predicate over `ZellicX86.State`:
     preserves process virtual memory (`proc`), protection keys (`pkru`), and `rflags.tf = false`,
-    fixes next `rip` and `gprs`, and leaves Intel/AMD undefined status flags completely unconstrained. -/
+    fixes next `rip` and `gprs`, and leaves Intel/AMD undefined status flags completely unconstrained.
+    The vector and opmask registers (`cpu.vec`), the kernel's per-thread record (`thread`, which
+    holds the shadow stack) and the alignment-check flag `rflags.ac` are unchanged. -/
 structure StateAt (s s' : State) (targetRip : Addr) (newGprs : Gprs) : Prop where
-  proc_eq  : s'.proc = s.proc
-  pkru_eq  : s'.cpu.pkru = s.cpu.pkru
-  rip_eq   : s'.cpu.rip = targetRip
-  tf_false : s'.cpu.rflags.tf = false
-  gprs_eq  : s'.cpu.gpr = newGprs
+  proc_eq   : s'.proc = s.proc
+  pkru_eq   : s'.cpu.pkru = s.cpu.pkru
+  rip_eq    : s'.cpu.rip = targetRip
+  tf_false  : s'.cpu.rflags.tf = false
+  gprs_eq   : s'.cpu.gpr = newGprs
+  vec_eq    : s'.cpu.vec = s.cpu.vec
+  thread_eq : s'.thread = s.thread
+  ac_eq     : s'.cpu.rflags.ac = s.cpu.rflags.ac
 
 theorem StateAt.bytesAt {feat : Features} {s s' : State} {targetRip base : Addr}
     {newGprs : Gprs} {bs : List Byte}
@@ -40,7 +45,8 @@ theorem StateAt.bytesAt {feat : Features} {s s' : State} {targetRip base : Addr}
 theorem StateAt.trans {s s1 s2 : State} {rip1 rip2 : Addr} {g1 g2 : Gprs}
     (h1 : StateAt s s1 rip1 g1) (h2 : StateAt s1 s2 rip2 g2) :
     StateAt s s2 rip2 g2 :=
-  ⟨h2.proc_eq.trans h1.proc_eq, h2.pkru_eq.trans h1.pkru_eq, h2.rip_eq, h2.tf_false, h2.gprs_eq⟩
+  ⟨h2.proc_eq.trans h1.proc_eq, h2.pkru_eq.trans h1.pkru_eq, h2.rip_eq, h2.tf_false, h2.gprs_eq,
+    h2.vec_eq.trans h1.vec_eq, h2.thread_eq.trans h1.thread_eq, h2.ac_eq.trans h1.ac_eq⟩
 
 /-- Extension of `StateAt` recording a predicate on post-instruction `Rflags` (used for `CMP`/`TEST`). -/
 structure StateAtFlags (s s' : State) (targetRip : Addr) (newGprs : Gprs)
@@ -270,7 +276,7 @@ theorem step_mov64rr (prof : Profile) (s : State) (dst src : X64Reg)
       StateAt s s' (s.cpu.rip.add 3) (s.cpu.gpr.set dst (s.cpu.gpr.get src))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov64rr prof.feat f dst src) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp [setWidth_64_self]
 
 /-- `MOV r32, r32` (`[REX] 89 /r`, zero-extending to 64 bits). -/
@@ -282,7 +288,7 @@ theorem step_mov32rr (prof : Profile) (s : State) (dst src : X64Reg)
         (s.cpu.gpr.set dst (((s.cpu.gpr.get src).setWidth 32).setWidth 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov32rr prof.feat f dst src) ?_
   trjitt_x86_req
-  exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl⟩⟩
+  exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl, rfl, rfl, rfl⟩⟩
 
 /-- `MOVABS r64, imm64` (`REX.W B8+rd io`). -/
 theorem step_mov64ri (prof : Profile) (s : State) (dst : X64Reg) (imm : UInt64)
@@ -292,7 +298,7 @@ theorem step_mov64ri (prof : Profile) (s : State) (dst : X64Reg) (imm : UInt64)
       StateAt s s' (s.cpu.rip.add 10) (s.cpu.gpr.set dst imm.toBitVec)) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov64ri prof.feat f dst imm) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   have himm : BitVec.ofNat 64 imm.toNat = imm.toBitVec := by
     apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt imm.toBitVec.isLt]
   simp [himm, setWidth_64_self]
@@ -305,7 +311,7 @@ theorem step_mov64ri32 (prof : Profile) (s : State) (dst : X64Reg) (imm : Int32)
       StateAt s s' (s.cpu.rip.add 7) (s.cpu.gpr.set dst (imm.toBitVec.signExtend 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov64ri32 prof.feat f dst imm) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   have hsext := decode_sext32_64_toNat imm.toUInt32
   have heq : imm.toUInt32.toBitVec = imm.toBitVec := rfl
   simp [hsext, heq, setWidth_64_self]
@@ -319,7 +325,7 @@ theorem step_mov32ri (prof : Profile) (s : State) (dst : X64Reg) (imm : UInt32)
         (s.cpu.gpr.set dst (imm.toBitVec.setWidth 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov32ri prof.feat f dst imm) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   have himm : BitVec.ofNat 32 imm.toNat = imm.toBitVec := by
     apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt imm.toBitVec.isLt]
   simp [himm]
@@ -333,7 +339,7 @@ theorem step_movsxd (prof : Profile) (s : State) (dst src : X64Reg)
         (s.cpu.gpr.set dst (((s.cpu.gpr.get src).setWidth 32).signExtend 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_movsxd prof.feat f dst src) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp [setWidth_64_self]
 
 /-- Pure ALU result helper for `X64AluOp` (`add`/`or`/`and`/`sub`/`xor`). -/
@@ -358,7 +364,7 @@ theorem step_alu64rr (prof : Profile) (s : State) (op : X64AluOp) (hop : op ≠ 
   | add | sub | and | or | xor =>
     simp only [X64AluOp.toMn, evalX64Alu]
     trjitt_x86_req
-    refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+    refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
     simp [setWidth_64_self, bitvec_add_zero_bool, bitvec_sub_zero_bool]
 
 /-- `ALU32 r32, r32` (`ADD`/`OR`/`AND`/`SUB`/`XOR`, zero-extending to 64 bits). -/
@@ -375,7 +381,7 @@ theorem step_alu32rr (prof : Profile) (s : State) (op : X64AluOp) (hop : op ≠ 
   | add | sub | and | or | xor =>
     simp only [X64AluOp.toMn, evalX64Alu]
     trjitt_x86_req
-    refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+    refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
     simp [bitvec_add_zero_bool, bitvec_sub_zero_bool]
 
 /-- `ALU64 r64, imm32` (`ADD`/`OR`/`AND`/`SUB`/`XOR`, compact `imm8` or `imm32`). -/
@@ -393,7 +399,7 @@ theorem step_alu64ri32 (prof : Profile) (s : State) (op : X64AluOp) (hop : op �
   | add | sub | and | or | xor =>
     simp only [X64AluOp.toMn, evalX64Alu]
     trjitt_x86_req
-    refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+    refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
     simp [hsext, heq, setWidth_64_self, bitvec_add_zero_bool, bitvec_sub_zero_bool]
 
 /-- `ALU32 r32, imm32` (`ADD`/`OR`/`AND`/`SUB`/`XOR`, zero-extending to 64 bits). -/
@@ -414,7 +420,7 @@ theorem step_alu32ri32 (prof : Profile) (s : State) (op : X64AluOp) (hop : op �
   | add | sub | and | or | xor =>
     simp only [X64AluOp.toMn, evalX64Alu]
     trjitt_x86_req
-    refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+    refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
     simp [himm, bitvec_add_zero_bool, bitvec_sub_zero_bool]
 
 /-- `CMP r64, r64`: preserves all GPRs, sets exact subtraction flags. -/
@@ -430,7 +436,7 @@ theorem step_cmp64rr (prof : Profile) (s : State) (a b : X64Reg)
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_alu64rr prof.feat f .cmp a b) ?_
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl, rfl, rfl, rfl⟩, ?_⟩⟩
   simp [setWidth_64_self, bitvec_sub_zero_bool]
 
 /-- `CMP r32, r32`: preserves all GPRs, sets exact 32-bit subtraction flags. -/
@@ -446,7 +452,7 @@ theorem step_cmp32rr (prof : Profile) (s : State) (a b : X64Reg)
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_alu32rr prof.feat f .cmp a b) ?_
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl, rfl, rfl, rfl⟩, ?_⟩⟩
   simp [bitvec_sub_zero_bool]
 
 /-- `CMP r64, sign-ext imm32`: preserves all GPRs, sets exact 64-bit subtraction flags. -/
@@ -464,7 +470,7 @@ theorem step_cmp64ri32 (prof : Profile) (s : State) (a : X64Reg) (imm : Int32)
   have heq : imm.toUInt32.toBitVec = imm.toBitVec := rfl
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl, rfl, rfl, rfl⟩, ?_⟩⟩
   simp [hsext, heq, setWidth_64_self, bitvec_sub_zero_bool]
 
 /-- `CMP r32, imm32`: preserves all GPRs, sets exact 32-bit subtraction flags. -/
@@ -484,7 +490,7 @@ theorem step_cmp32ri32 (prof : Profile) (s : State) (a : X64Reg) (imm : Int32)
     simp [BitVec.toNat_ofNat, this, Nat.mod_eq_of_lt imm.toBitVec.isLt]
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl, rfl, rfl, rfl⟩, ?_⟩⟩
   simp [himm, bitvec_sub_zero_bool]
 
 /-- `TEST r64, r64`: preserves all GPRs, sets exact `ZF` (`x &&& y == 0`) for any undefined `AF`. -/
@@ -497,7 +503,7 @@ theorem step_test64rr (prof : Profile) (s : State) (a b : X64Reg)
           (s.cpu.gpr.get a &&& s.cpu.gpr.get b) false false af)) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_test64rr prof.feat f a b) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl, rfl, rfl, rfl⟩, ?_⟩⟩
   exact ⟨_, by simp [setWidth_64_self]; rfl⟩
 
 /-- `TEST r32, r32`: preserves all GPRs, sets exact 32-bit `ZF` for any undefined `AF`. -/
@@ -510,7 +516,7 @@ theorem step_test32rr (prof : Profile) (s : State) (a b : X64Reg)
           ((s.cpu.gpr.get a).setWidth 32 &&& (s.cpu.gpr.get b).setWidth 32) false false af)) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_test32rr prof.feat f a b) ?_
   trjitt_x86_req
-  exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl⟩, _, rfl⟩⟩
+  exact ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl, rfl, rfl, rfl⟩, _, rfl⟩⟩
 
 /-- `TEST r64, sign-ext imm32`. -/
 theorem step_test64ri32 (prof : Profile) (s : State) (a : X64Reg) (imm : Int32)
@@ -524,7 +530,7 @@ theorem step_test64ri32 (prof : Profile) (s : State) (a : X64Reg) (imm : Int32)
   have hsext := decode_sext32_64_toNat imm.toUInt32
   have heq : imm.toUInt32.toBitVec = imm.toBitVec := rfl
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl, rfl, rfl, rfl⟩, ?_⟩⟩
   exact ⟨_, by simp [hsext, heq, setWidth_64_self]; rfl⟩
 
 /-- `TEST r32, imm32`. -/
@@ -539,7 +545,7 @@ theorem step_test32ri32 (prof : Profile) (s : State) (a : X64Reg) (imm : UInt32)
   have himm : BitVec.ofNat 32 imm.toNat = imm.toBitVec := by
     apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt imm.toBitVec.isLt]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], rfl, rfl, rfl, rfl⟩, ?_⟩⟩
   exact ⟨_, by simp [himm]; rfl⟩
 
 /-- `NEG r64`. -/
@@ -550,7 +556,7 @@ theorem step_neg64 (prof : Profile) (s : State) (dst : X64Reg)
       StateAt s s' (s.cpu.rip.add 3) (s.cpu.gpr.set dst (0 - s.cpu.gpr.get dst))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_neg64 prof.feat f dst) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
   simp [setWidth_64_self, bitvec_sub_zero_bool]
 
 /-- `NEG r32` (zero-extending to 64 bits). -/
@@ -562,7 +568,7 @@ theorem step_neg32 (prof : Profile) (s : State) (dst : X64Reg)
         (s.cpu.gpr.set dst ((0 - (s.cpu.gpr.get dst).setWidth 32).setWidth 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_neg32 prof.feat f dst) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
   simp [bitvec_sub_zero_bool]
 
 /-- `IMUL r64, r64` (truncated 64-bit product; all 4 undefined flags universally quantified). -/
@@ -573,7 +579,7 @@ theorem step_imul64rr (prof : Profile) (s : State) (dst src : X64Reg)
       StateAt s s' (s.cpu.rip.add 4) (s.cpu.gpr.set dst (s.cpu.gpr.get dst * s.cpu.gpr.get src))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_imul64rr prof.feat f dst src) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simpa [setWidth_64_self] using
     congrArg (s.cpu.gpr.set dst) (bitvec_signExtend_mul_setWidth (w := 64) (s.cpu.gpr.get dst) (s.cpu.gpr.get src))
 
@@ -586,7 +592,7 @@ theorem step_imul32rr (prof : Profile) (s : State) (dst src : X64Reg)
         (s.cpu.gpr.set dst (((s.cpu.gpr.get dst).setWidth 32 * (s.cpu.gpr.get src).setWidth 32).setWidth 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_imul32rr prof.feat f dst src) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simpa using
     congrArg (fun v => s.cpu.gpr.set dst (v.setWidth 64))
       (bitvec_signExtend_mul_setWidth (w := 32) ((s.cpu.gpr.get dst).setWidth 32) ((s.cpu.gpr.get src).setWidth 32))
@@ -601,7 +607,7 @@ theorem step_mul64 (prof : Profile) (s : State) (src : X64Reg)
         ((s.cpu.gpr.set rax (p.setWidth 64)).set rdx (p.extractLsb' 64 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mul64 prof.feat f src) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp [rax, rdx, setWidth_64_self]
 
 /-- 1-operand signed `IMUL r64` (signed 128-bit product `rdx:rax := sext(rax) * sext(src)`). -/
@@ -614,7 +620,7 @@ theorem step_imul64Wide (prof : Profile) (s : State) (src : X64Reg)
         ((s.cpu.gpr.set rax (p.setWidth 64)).set rdx (p.extractLsb' 64 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_imul64Wide prof.feat f src) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp [rax, rdx, setWidth_64_self]
 
 /-- `CQO` (`48 99`): fills `rdx` with sign bit of `rax`. -/
@@ -626,7 +632,7 @@ theorem step_cqo (prof : Profile) (s : State)
         (s.cpu.gpr.set rdx (if (s.cpu.gpr.get rax).msb then BitVec.allOnes 64 else 0))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (decode_cqo prof.feat) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp only [rax, rdx, setWidth_64_self]; rfl
 
 /-- `CDQ` (`99`): fills `edx` with sign bit of `eax`, zero-extending `rdx`. -/
@@ -639,7 +645,7 @@ theorem step_cdq (prof : Profile) (s : State)
           ((if ((s.cpu.gpr.get rax).setWidth 32).msb then BitVec.allOnes 32 else 0).setWidth 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (decode_cdq prof.feat) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp only [rax, rdx]; rfl
 
 /-- `#DE`-free `DIV r64`: under `rdx = 0` and `src ≠ 0`, proves hardware `#DE` NEVER fires
@@ -669,7 +675,7 @@ theorem step_div64 (prof : Profile) (s : State) (src : X64Reg)
              show (⟨2, by omega⟩ : Reg) = rdx from rfl,
              setWidth_64_self, hrdx, hny, ↓reduceIte, hdn, hnoOvf]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp only [show (0 : Reg) = rax from rfl, show (2 : Reg) = rdx from rfl,
              show (⟨0, by omega⟩ : Reg) = rax from rfl, show (⟨2, by omega⟩ : Reg) = rdx from rfl,
              setWidth_64_self, hrdx, hdn]
@@ -700,7 +706,7 @@ theorem step_div32 (prof : Profile) (s : State) (src : X64Reg)
              show (⟨2, by omega⟩ : Reg) = rdx from rfl,
              hrdx, hsrc, ↓reduceIte, hdn, hnoOvf]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp only [show (0 : Reg) = rax from rfl, show (2 : Reg) = rdx from rfl,
              show (⟨0, by omega⟩ : Reg) = rax from rfl, show (⟨2, by omega⟩ : Reg) = rdx from rfl,
              hrdx, hdn]
@@ -741,7 +747,7 @@ theorem step_idiv64 (prof : Profile) (s : State) (src : X64Reg)
              show (⟨2, by omega⟩ : Reg) = rdx from rfl,
              setWidth_64_self, hrdx, hsrc, ↓reduceIte, hdn, hrange]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp only [show (0 : Reg) = rax from rfl, show (2 : Reg) = rdx from rfl,
              show (⟨0, by omega⟩ : Reg) = rax from rfl, show (⟨2, by omega⟩ : Reg) = rdx from rfl,
              setWidth_64_self, hrdx, hdn]
@@ -786,7 +792,7 @@ theorem step_idiv32 (prof : Profile) (s : State) (src : X64Reg)
              show (⟨2, by omega⟩ : Reg) = rdx from rfl,
              hrdx, hsrc, ↓reduceIte, hdn, hrange]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp only [show (0 : Reg) = rax from rfl, show (2 : Reg) = rdx from rfl,
              show (⟨0, by omega⟩ : Reg) = rax from rfl, show (⟨2, by omega⟩ : Reg) = rdx from rfl,
              hrdx, hdn]
@@ -816,17 +822,17 @@ theorem step_shift64cl (prof : Profile) (s : State) (op : X64ShiftOp) (dst : X64
     by_cases hc0 : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 64 = 0
     · simp only [show (⟨1, by omega⟩ : Reg) = rcx from rfl, hc0, ↓reduceIte, setWidth_64_self]
       trjitt_x86_req
-      refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+      refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
       simp [setWidth_64_self, hc0]
     · have hlt64 : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 64 < 64 := Nat.mod_lt _ (by omega)
       by_cases hc1 : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 64 = 1
       · simp only [show (⟨1, by omega⟩ : Reg) = rcx from rfl, hc0, hc1, hlt64, ↓reduceIte, setWidth_64_self]
         trjitt_x86_req
-        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
         simp only [show (1 : Reg) = rcx from rfl, show (⟨1, by omega⟩ : Reg) = rcx from rfl, setWidth_64_self, hc1]
       · simp only [show (⟨1, by omega⟩ : Reg) = rcx from rfl, hc0, hc1, hlt64, ↓reduceIte, setWidth_64_self]
         trjitt_x86_req
-        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
         simp only [show (1 : Reg) = rcx from rfl, show (⟨1, by omega⟩ : Reg) = rcx from rfl, setWidth_64_self])
 
 /-- `SHIFT32 r32, cl` (`SHL`/`SHR`/`SAR`, count masked mod 32, zero-extended to 64 bits). -/
@@ -844,17 +850,17 @@ theorem step_shift32cl (prof : Profile) (s : State) (op : X64ShiftOp) (dst : X64
     by_cases hc0 : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 32 = 0
     · simp only [show (⟨1, by omega⟩ : Reg) = rcx from rfl, hc0, ↓reduceIte]
       trjitt_x86_req
-      refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+      refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
       simp [hc0]
     · have hlt32 : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 32 < 32 := Nat.mod_lt _ (by omega)
       by_cases hc1 : ((s.cpu.gpr.get rcx).setWidth 8).toNat % 32 = 1
       · simp only [show (⟨1, by omega⟩ : Reg) = rcx from rfl, hc0, hc1, hlt32, ↓reduceIte]
         trjitt_x86_req
-        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
         simp only [show (1 : Reg) = rcx from rfl, show (⟨1, by omega⟩ : Reg) = rcx from rfl, hc1]
       · simp only [show (⟨1, by omega⟩ : Reg) = rcx from rfl, hc0, hc1, hlt32, ↓reduceIte]
         trjitt_x86_req
-        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
         simp only [show (1 : Reg) = rcx from rfl, show (⟨1, by omega⟩ : Reg) = rcx from rfl])
 
 /-- `SHIFT64 r64, imm8` (`SHL`/`SHR`/`SAR`, count masked mod 64). -/
@@ -873,17 +879,17 @@ theorem step_shift64imm (prof : Profile) (s : State) (op : X64ShiftOp) (dst : X6
     by_cases hc0 : imm.toNat % 64 = 0
     · simp only [himm, hc0, ↓reduceIte, setWidth_64_self]
       trjitt_x86_req
-      refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+      refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
       simp [setWidth_64_self, hc0]
     · have hlt64 : imm.toNat % 64 < 64 := Nat.mod_lt _ (by omega)
       by_cases hc1 : imm.toNat % 64 = 1
       · simp only [himm, hc0, hc1, hlt64, ↓reduceIte, setWidth_64_self]
         trjitt_x86_req
-        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
         simp [setWidth_64_self, hc1]
       · simp only [himm, hc0, hc1, hlt64, ↓reduceIte, setWidth_64_self]
         trjitt_x86_req
-        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
         simp [setWidth_64_self])
 
 /-- `SHIFT32 r32, imm8` (`SHL`/`SHR`/`SAR`, count masked mod 32, zero-extended to 64 bits). -/
@@ -902,17 +908,17 @@ theorem step_shift32imm (prof : Profile) (s : State) (op : X64ShiftOp) (dst : X6
     by_cases hc0 : imm.toNat % 32 = 0
     · simp only [himm, hc0, ↓reduceIte]
       trjitt_x86_req
-      refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+      refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
       simp [hc0]
     · have hlt32 : imm.toNat % 32 < 32 := Nat.mod_lt _ (by omega)
       by_cases hc1 : imm.toNat % 32 = 1
       · simp only [himm, hc0, hc1, hlt32, ↓reduceIte]
         trjitt_x86_req
-        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
         simp [hc1]
       · simp only [himm, hc0, hc1, hlt32, ↓reduceIte]
         trjitt_x86_req
-        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+        refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
         simp)
 
 /-- `ROR r16, 8` (`66 REX C1 /1 08`): byte-swaps low 16 bits while preserving upper 48 bits. -/
@@ -926,7 +932,7 @@ theorem step_ror16_8 (prof : Profile) (s : State) (dst : X64Reg)
         (s.cpu.gpr.set dst ((old &&& BitVec.ofNat 64 0xFFFFFFFFFFFF0000) ||| lo16.setWidth 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_ror16imm prof.feat f dst 8) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   have hmask : ~~~(BitVec.ofNat 64 0xFFFF) = BitVec.ofNat 64 0xFFFFFFFFFFFF0000 := by decide
   simp [hmask]
 
@@ -938,7 +944,7 @@ theorem step_bswap64 (prof : Profile) (s : State) (dst : X64Reg)
       StateAt s s' (s.cpu.rip.add 3) (s.cpu.gpr.set dst (ZellicX86.bswap (s.cpu.gpr.get dst)))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_bswap64 prof.feat f dst) ?_
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩⟩
   simp [setWidth_64_self]
 
 /-- `BSWAP r32` (`[REX] 0F C8+rd`, zero-extending to 64 bits). -/
@@ -950,7 +956,7 @@ theorem step_bswap32 (prof : Profile) (s : State) (dst : X64Reg)
         (s.cpu.gpr.set dst ((ZellicX86.bswap ((s.cpu.gpr.get dst).setWidth 32)).setWidth 64))) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_bswap32 prof.feat f dst) ?_
   trjitt_x86_req
-  exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl⟩⟩
+  exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl, rfl, rfl, rfl⟩⟩
 
 /-- `JMP rel8` (`EB cb`). -/
 theorem step_jmpRel8 (prof : Profile) (s : State) (off : Int8)
@@ -965,7 +971,7 @@ theorem step_jmpRel8 (prof : Profile) (s : State) (off : Int8)
   trjitt_x86_req
   simp only [hsext, hcan, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   trjitt_x86_req
-  exact ⟨_, rfl, ⟨rfl, rfl, by simp [hsext], htf, rfl⟩⟩
+  exact ⟨_, rfl, ⟨rfl, rfl, by simp [hsext], htf, rfl, rfl, rfl, rfl⟩⟩
 
 /-- `JMP rel32` (`E9 cd`). -/
 theorem step_jmpRel32 (prof : Profile) (s : State) (off : Int32)
@@ -981,7 +987,7 @@ theorem step_jmpRel32 (prof : Profile) (s : State) (off : Int32)
   trjitt_x86_req
   simp only [hsext, hcan, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   trjitt_x86_req
-  exact ⟨_, rfl, ⟨rfl, rfl, by simp [hsext], htf, rfl⟩⟩
+  exact ⟨_, rfl, ⟨rfl, rfl, by simp [hsext], htf, rfl, rfl, rfl, rfl⟩⟩
 
 /-- `Jcc rel8` (`70+cc cb`). -/
 theorem step_jccRel8 (prof : Profile) (s : State) (cc : X64Cond) (off : Int8)
@@ -1003,12 +1009,12 @@ theorem step_jccRel8 (prof : Profile) (s : State) (cc : X64Cond) (off : Int8)
     trjitt_x86_req
     simp only [hcond, hsext, hcan', Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     trjitt_x86_req
-    exact ⟨_, rfl, ⟨rfl, rfl, by simp [hsext], htf, rfl⟩⟩
+    exact ⟨_, rfl, ⟨rfl, rfl, by simp [hsext], htf, rfl, rfl, rfl, rfl⟩⟩
   | false =>
     trjitt_x86_req
     simp only [hcond, Bool.false_eq_true, ↓reduceIte]
     trjitt_x86_req
-    exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl⟩⟩
+    exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl, rfl, rfl, rfl⟩⟩
 
 /-- `Jcc rel32` (`0F 80+cc cd`). -/
 theorem step_jccRel32 (prof : Profile) (s : State) (cc : X64Cond) (off : Int32)
@@ -1031,12 +1037,12 @@ theorem step_jccRel32 (prof : Profile) (s : State) (cc : X64Cond) (off : Int32)
     trjitt_x86_req
     simp only [hcond, hsext, hcan', Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     trjitt_x86_req
-    exact ⟨_, rfl, ⟨rfl, rfl, by simp [hsext], htf, rfl⟩⟩
+    exact ⟨_, rfl, ⟨rfl, rfl, by simp [hsext], htf, rfl, rfl, rfl, rfl⟩⟩
   | false =>
     trjitt_x86_req
     simp only [hcond, Bool.false_eq_true, ↓reduceIte]
     trjitt_x86_req
-    exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl⟩⟩
+    exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl, rfl, rfl, rfl⟩⟩
 
 /-- `NOP` (`90`). -/
 theorem step_nop (prof : Profile) (s : State)
@@ -1045,6 +1051,6 @@ theorem step_nop (prof : Profile) (s : State)
     ExecSteps prof 1 s (fun s' => StateAt s s' (s.cpu.rip.add 1) s.cpu.gpr) := by
   refine ExecSteps.one_of_bytesAt htf hcode (decode_nop prof.feat) ?_
   trjitt_x86_req
-  exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl⟩⟩
+  exact ⟨_, rfl, ⟨rfl, rfl, rfl, htf, rfl, rfl, rfl, rfl⟩⟩
 
 end Trjitt.Emit.X64Step

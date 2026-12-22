@@ -8,6 +8,7 @@ import Trjitt.Backend.Arm64IsaLemmas
 import Trjitt.Emit.Arm64Stepper
 import Trjitt.Emit.Arm64BranchFrames
 import Trjitt.Emit.MemAndCallSim.Base
+import Trjitt.Emit.MemAndCallSim.X64
 import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Emit.X64Stepper
 
@@ -766,6 +767,11 @@ section BitmaskAlgebra
 /-- Bit 31 in `regMod` indicates condition flags (ARMv8-A NZCV / x86-64 RFLAGS) may be modified. -/
 abbrev flagsBit : UInt32 := (1 : UInt32) <<< 31
 
+/-- Bit 16 in an x86-64 `regMod` indicates the vector and opmask registers (`cpu.vec`:
+    `ZMM0..31`, whose low parts are the `XMM`/`YMM` registers, `k0..7`, `MXCSR`) may be modified.
+    The x86-64 GPRs use bits `0..15`. -/
+abbrev vecBit : UInt32 := (1 : UInt32) <<< 16
+
 /-- Disjoint memory-zone bitmask tags (`zoneMod : UInt8`).
     Code memory is NEVER modified (tag `0`). -/
 abbrev zonePure      : UInt8 := 0
@@ -952,6 +958,24 @@ theorem u8_and_subset_zero {z₁ z₂ mask : UInt8}
   cases h1 : z₁.toBitVec.getLsbD i <;> cases h2 : z₂.toBitVec.getLsbD i <;> cases h3 : mask.toBitVec.getLsbD i <;>
     simp [h1, h2, h3] at hz hs ⊢
 
+theorem u8_or_eq_zero_left {z₁ z₂ : UInt8} (h : z₁ ||| z₂ = 0) : z₁ = 0 := by
+  apply UInt8.toBitVec_inj.mp
+  have hb : z₁.toBitVec ||| z₂.toBitVec = 0#8 := by
+    simpa [UInt8.toBitVec_or] using congrArg UInt8.toBitVec h
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hi' := congrArg (fun x => x.getLsbD i) hb
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
+  simpa using hi'.1
+
+theorem u8_or_eq_zero_right {z₁ z₂ : UInt8} (h : z₁ ||| z₂ = 0) : z₂ = 0 :=
+  u8_or_eq_zero_left (z₁ := z₂) (z₂ := z₁) (by rw [UInt8.or_comm]; exact h)
+
+theorem u8_subset_zero {z₁ : UInt8} (h : ((z₁ &&& 0) == z₁) = true) : z₁ = 0 := by
+  have h' := beq_iff_eq.mp h
+  rw [UInt8.and_zero] at h'
+  exact h'.symm
+
 theorem arm64GuestRegsMask_contains (i : Fin 11) :
     ((arm64GuestRegsMask &&& regBit (sbpfGpr i.val).toNat) != 0) = true := by
   revert i; decide
@@ -1016,7 +1040,7 @@ theorem arenaZoneMap_codeSpan {a : NativeArena} (hd : NativeArenaDisjoint a) {i 
     spanContains_add hd.code_canonical hi
   simp [hc]
 
-theorem arenaZoneMap_ctxSpan {a : NativeArena} (hd : NativeArenaDisjoint a) {i : Nat} (hi : i < 248) :
+theorem arenaZoneMap_ctxSpan {a : NativeArena} (hd : NativeArenaDisjoint a) {i : Nat} (hi : i < 280) :
     arenaZoneMap a (a.ctxBase + BitVec.ofNat 64 i) = zoneCtx := by
   unfold arenaZoneMap
   have hdisj0 : a.ctxSpan.disjoint a.codeSpan :=
@@ -1347,7 +1371,7 @@ private theorem read_mem_bytes_eq_of_mem_eq_slice {s s' : ArmState} {base : BitV
   · simp [hlt]
 
 private theorem ctx_read8_eq {arena : NativeArena} (hd : NativeArenaDisjoint arena)
-    {s s' : ArmState} {off : Nat} (hoff : off + 8 ≤ 248)
+    {s s' : ArmState} {off : Nat} (hoff : off + 8 ≤ 280)
     (hmem : ∀ addr : BitVec 64, ((arenaZoneMap arena addr &&& zoneCtx) == arenaZoneMap arena addr) = true →
       s'.mem addr = s.mem addr) :
     read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 off) s' =
@@ -1512,39 +1536,66 @@ open ZellicX86
     - Every GPR `r : Fin 16` with `(regMod &&& regBit r.val) == 0` is preserved.
     - If `(regMod &&& flagsBit) == 0`, `RFLAGS` is preserved verbatim.
     - Every memory byte at `addr` with `(zoneMod &&& zones addr) == 0` is preserved
-      (in particular, code bytes tagged `zoneCode = 0` are NEVER modified). -/
+      (in particular, code bytes tagged `zoneCode = 0` are NEVER modified).
+    - If `(regMod &&& vecBit) == 0`, the vector and opmask registers are preserved.
+    - The alignment-check flag `AC` and the kernel's per-thread record (which holds the shadow
+      stack) are preserved, whatever the footprint.
+    - With `zoneMod = 0` the whole process state is preserved. Otherwise the address space
+      changed by byte stores only (`stored`) and nothing else of the process changed (`rest`). -/
 structure X64Frame (feat : Features) (zones : ZoneMap) (regMod : UInt32) (zoneMod : UInt8)
     (s s' : ZellicX86.State) : Prop where
-  tf    : s'.cpu.rflags.tf = false
-  pkru  : s'.cpu.pkru = s.cpu.pkru
-  check : ∀ (acc : Access) (addr : Addr),
-            s'.proc.mm.mem.check feat s'.cpu.pkru acc addr =
-            s.proc.mm.mem.check feat s.cpu.pkru acc addr
-  gpr   : ∀ reg : ZellicX86.Reg, ((regMod &&& regBit reg.val) == 0) = true →
-            s'.cpu.gpr.get reg = s.cpu.gpr.get reg
-  flags : ((regMod &&& flagsBit) == 0) = true → s'.cpu.rflags = s.cpu.rflags
-  mem   : ∀ addr : Addr, ((zoneMod &&& zones addr) == 0) = true →
-            s'.proc.mm.mem.readByte addr = s.proc.mm.mem.readByte addr
+  tf     : s'.cpu.rflags.tf = false
+  pkru   : s'.cpu.pkru = s.cpu.pkru
+  check  : ∀ (acc : Access) (addr : Addr),
+             s'.proc.mm.mem.check feat s'.cpu.pkru acc addr =
+             s.proc.mm.mem.check feat s.cpu.pkru acc addr
+  gpr    : ∀ reg : ZellicX86.Reg, ((regMod &&& regBit reg.val) == 0) = true →
+             s'.cpu.gpr.get reg = s.cpu.gpr.get reg
+  flags  : ((regMod &&& flagsBit) == 0) = true → s'.cpu.rflags = s.cpu.rflags
+  mem    : ∀ addr : Addr, ((zoneMod &&& zones addr) == 0) = true →
+             s'.proc.mm.mem.readByte addr = s.proc.mm.mem.readByte addr
+  vec    : ((regMod &&& vecBit) == 0) = true → s'.cpu.vec = s.cpu.vec
+  ac     : s'.cpu.rflags.ac = s.cpu.rflags.ac
+  thread : s'.thread = s.thread
+  proc   : zoneMod = 0 → s'.proc = s.proc
+  rest   : (s'.withMem s.proc.mm.mem).proc = s.proc
+  stored : X86Stored s.proc.mm.mem s'.proc.mm.mem
 
 theorem X64Frame.refl (feat : Features) (zones : ZoneMap) (s : ZellicX86.State)
     (htf : s.cpu.rflags.tf = false) :
     X64Frame feat zones 0 0 s s :=
-  ⟨htf, rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ => rfl, fun _ _ => rfl⟩
+  ⟨htf, rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ => rfl, fun _ _ => rfl,
+    fun _ => rfl, rfl, rfl, fun _ => rfl, rfl, .refl _⟩
+
+/-- Replacing the memory of a state twice keeps the second. -/
+theorem x64_rest_trans {s s₁ s₂ : ZellicX86.State}
+    (h₁ : (s₁.withMem s.proc.mm.mem).proc = s.proc)
+    (h₂ : (s₂.withMem s₁.proc.mm.mem).proc = s₁.proc) :
+    (s₂.withMem s.proc.mm.mem).proc = s.proc :=
+  (congrArg (fun p : Proc => ({ p with mm := { p.mm with mem := s.proc.mm.mem } } : Proc)) h₂).trans h₁
 
 /-- Transitive composition of x86-64 frames accumulates register and zone footprints via bitwise OR. -/
 theorem X64Frame.trans {feat : Features} {zones : ZoneMap} {m₁ m₂ : UInt32} {z₁ z₂ : UInt8}
     {s s₁ s₂ : ZellicX86.State}
     (h₁ : X64Frame feat zones m₁ z₁ s s₁) (h₂ : X64Frame feat zones m₂ z₂ s₁ s₂) :
     X64Frame feat zones (m₁ ||| m₂) (z₁ ||| z₂) s s₂ where
-  tf    := h₂.tf
-  pkru  := h₂.pkru.trans h₁.pkru
-  check := fun acc addr => (h₂.check acc addr).trans (h₁.check acc addr)
-  gpr   := fun reg h0 =>
+  tf     := h₂.tf
+  pkru   := h₂.pkru.trans h₁.pkru
+  check  := fun acc addr => (h₂.check acc addr).trans (h₁.check acc addr)
+  gpr    := fun reg h0 =>
     (h₂.gpr reg (u32_and_or_eq_zero_right h0)).trans (h₁.gpr reg (u32_and_or_eq_zero_left h0))
-  flags := fun h0 =>
+  flags  := fun h0 =>
     (h₂.flags (u32_and_or_eq_zero_right h0)).trans (h₁.flags (u32_and_or_eq_zero_left h0))
-  mem   := fun addr h0 =>
+  mem    := fun addr h0 =>
     (h₂.mem addr (u8_and_or_eq_zero_right h0)).trans (h₁.mem addr (u8_and_or_eq_zero_left h0))
+  vec    := fun h0 =>
+    (h₂.vec (u32_and_or_eq_zero_right h0)).trans (h₁.vec (u32_and_or_eq_zero_left h0))
+  ac     := h₂.ac.trans h₁.ac
+  thread := h₂.thread.trans h₁.thread
+  proc   := fun h0 =>
+    (h₂.proc (u8_or_eq_zero_right h0)).trans (h₁.proc (u8_or_eq_zero_left h0))
+  rest   := x64_rest_trans h₁.rest h₂.rest
+  stored := h₁.stored.trans h₂.stored
 
 /-- Monotone widening of an x86-64 frame's register/zone footprint (`m₁ ⊆ m₂`, `z₁ ⊆ z₂`). -/
 theorem X64Frame.weaken {feat : Features} {zones : ZoneMap} {m₁ m₂ : UInt32} {z₁ z₂ : UInt8}
@@ -1552,29 +1603,178 @@ theorem X64Frame.weaken {feat : Features} {zones : ZoneMap} {m₁ m₂ : UInt32}
     (h : X64Frame feat zones m₁ z₁ s s')
     (hm : ((m₁ &&& m₂) == m₁) = true) (hz : ((z₁ &&& z₂) == z₁) = true) :
     X64Frame feat zones m₂ z₂ s s' where
-  tf    := h.tf
-  pkru  := h.pkru
-  check := h.check
-  gpr   := fun reg h0 => h.gpr reg (u32_and_subset_zero hm h0)
-  flags := fun h0 => h.flags (u32_and_subset_zero hm h0)
-  mem   := fun addr h0 => h.mem addr (u8_and_subset_zero hz h0)
+  tf     := h.tf
+  pkru   := h.pkru
+  check  := h.check
+  gpr    := fun reg h0 => h.gpr reg (u32_and_subset_zero hm h0)
+  flags  := fun h0 => h.flags (u32_and_subset_zero hm h0)
+  mem    := fun addr h0 => h.mem addr (u8_and_subset_zero hz h0)
+  vec    := fun h0 => h.vec (u32_and_subset_zero hm h0)
+  ac     := h.ac
+  thread := h.thread
+  proc   := fun h0 => h.proc (u8_subset_zero (by rw [h0] at hz; exact hz))
+  rest   := h.rest
+  stored := h.stored
 
-/-- Construct a pure (`zoneMod = 0`) `X64Frame` whenever `s'.proc = s.proc` and `pkru` is unchanged. -/
+/-- A memory-pure frame holds under any zone map. -/
+theorem X64Frame.rezone {feat : Features} {zones zones' : ZoneMap} {regMod : UInt32}
+    {s s' : ZellicX86.State} (h : X64Frame feat zones regMod 0 s s') :
+    X64Frame feat zones' regMod 0 s s' where
+  tf     := h.tf
+  pkru   := h.pkru
+  check  := h.check
+  gpr    := h.gpr
+  flags  := h.flags
+  mem    := fun addr _ => by rw [h.proc rfl]
+  vec    := h.vec
+  ac     := h.ac
+  thread := h.thread
+  proc   := h.proc
+  rest   := h.rest
+  stored := h.stored
+
+/-- Construct a pure (`zoneMod = 0`) `X64Frame` for a step that leaves the process, `pkru`, the
+    vector registers, the thread record and `AC` alone. -/
 theorem X64Frame.of_proc_eq {feat : Features} {zones : ZoneMap} {regMod : UInt32}
     {s s' : ZellicX86.State}
     (htf : s'.cpu.rflags.tf = false)
     (hpk : s'.cpu.pkru = s.cpu.pkru)
     (hproc : s'.proc = s.proc)
+    (hvec : s'.cpu.vec = s.cpu.vec)
+    (hthr : s'.thread = s.thread)
+    (hac : s'.cpu.rflags.ac = s.cpu.rflags.ac)
     (hgpr : ∀ reg : ZellicX86.Reg, ((regMod &&& regBit reg.val) == 0) = true →
       s'.cpu.gpr.get reg = s.cpu.gpr.get reg)
     (hflg : ((regMod &&& flagsBit) == 0) = true → s'.cpu.rflags = s.cpu.rflags) :
     X64Frame feat zones regMod 0 s s' where
-  tf    := htf
-  pkru  := hpk
-  check := fun acc addr => by rw [hproc, hpk]
-  gpr   := hgpr
-  flags := hflg
-  mem   := fun addr _ => by rw [hproc]
+  tf     := htf
+  pkru   := hpk
+  check  := fun acc addr => by rw [hproc, hpk]
+  gpr    := hgpr
+  flags  := hflg
+  mem    := fun addr _ => by rw [hproc]
+  vec    := fun _ => hvec
+  ac     := hac
+  thread := hthr
+  proc   := fun _ => hproc
+  rest   := by rw [← hproc]; rfl
+  stored := by rw [hproc]; exact .refl _
+
+/-- A pure frame for a step that writes vector registers (`MOVQ xmm, r64`): as `of_proc_eq`,
+    with `vecBit` in the footprint in place of `cpu.vec` preservation. -/
+theorem X64Frame.of_proc_eq_vec {feat : Features} {zones : ZoneMap} {regMod : UInt32}
+    {s s' : ZellicX86.State}
+    (htf : s'.cpu.rflags.tf = false)
+    (hpk : s'.cpu.pkru = s.cpu.pkru)
+    (hproc : s'.proc = s.proc)
+    (hvec : ((regMod &&& vecBit) == 0) = true → s'.cpu.vec = s.cpu.vec)
+    (hthr : s'.thread = s.thread)
+    (hac : s'.cpu.rflags.ac = s.cpu.rflags.ac)
+    (hgpr : ∀ reg : ZellicX86.Reg, ((regMod &&& regBit reg.val) == 0) = true →
+      s'.cpu.gpr.get reg = s.cpu.gpr.get reg)
+    (hflg : ((regMod &&& flagsBit) == 0) = true → s'.cpu.rflags = s.cpu.rflags) :
+    X64Frame feat zones regMod 0 s s' where
+  tf     := htf
+  pkru   := hpk
+  check  := fun acc addr => by rw [hproc, hpk]
+  gpr    := hgpr
+  flags  := hflg
+  mem    := fun addr _ => by rw [hproc]
+  vec    := hvec
+  ac     := hac
+  thread := hthr
+  proc   := fun _ => hproc
+  rest   := by rw [← hproc]; rfl
+  stored := by rw [hproc]; exact .refl _
+
+/-- The frame of a store: the step replaced the memory by `writeBytes mem a bs` for a private,
+    unaliased address space, every stored byte lies in a zone of `zoneMod`, and the step left
+    `pkru`, the vector registers, the thread record and `AC` alone. This is what the store, push
+    and call step lemmas establish. -/
+theorem X64Frame.of_writeBytes {feat : Features} {zones : ZoneMap} {regMod : UInt32}
+    {zoneMod : UInt8} {s s' : ZellicX86.State} {a : Addr} {bs : List Byte}
+    (htf : s'.cpu.rflags.tf = false)
+    (hpk : s'.cpu.pkru = s.cpu.pkru)
+    (hproc : s'.proc = (s.withMem (writeBytes s.proc.mm.mem a bs)).proc)
+    (hna : X86PrivNoAlias s.proc.mm.mem)
+    (hzone : ∀ i, i < bs.length → ((zoneMod &&& zones (a.add i)) == 0) = false)
+    (hvec : ((regMod &&& vecBit) == 0) = true → s'.cpu.vec = s.cpu.vec)
+    (hthr : s'.thread = s.thread)
+    (hac : s'.cpu.rflags.ac = s.cpu.rflags.ac)
+    (hgpr : ∀ reg : ZellicX86.Reg, ((regMod &&& regBit reg.val) == 0) = true →
+      s'.cpu.gpr.get reg = s.cpu.gpr.get reg)
+    (hflg : ((regMod &&& flagsBit) == 0) = true → s'.cpu.rflags = s.cpu.rflags) :
+    X64Frame feat zones regMod zoneMod s s' := by
+  have hmem : s'.proc.mm.mem = writeBytes s.proc.mm.mem a bs := by rw [hproc]; rfl
+  refine ⟨htf, hpk, fun acc addr => ?_, hgpr, hflg, fun addr h0 => ?_, hvec, hac, hthr,
+    fun h0 => ?_,
+    (show (s'.withMem s.proc.mm.mem).proc =
+        ((s.withMem (writeBytes s.proc.mm.mem a bs)).withMem s.proc.mm.mem).proc from
+      congrArg (fun p : Proc => ({ p with mm := { p.mm with mem := s.proc.mm.mem } } : Proc)) hproc),
+    by rw [hmem]; exact .writeBytes _ _ _⟩
+  · rw [hmem, hpk]; exact x86_writeBytes_preserves_check _ feat _ acc a addr bs hna
+  · rw [hmem]
+    refine x86_readByte_writeBytes_other _ a addr bs hna (fun i hi heq => ?_)
+    have := hzone i hi
+    rw [← heq, h0] at this
+    exact Bool.noConfusion this
+  · subst h0
+    cases bs with
+    | nil => rw [hproc]; rfl
+    | cons b bs =>
+      have := hzone 0 (Nat.succ_pos _)
+      simp at this
+
+/-! #### What a frame preserves outside its footprint -/
+
+/-- A memory-pure frame leaves the whole process state alone. -/
+theorem X64Frame.proc_eq {feat : Features} {zones : ZoneMap} {regMod : UInt32}
+    {s s' : ZellicX86.State} (hf : X64Frame feat zones regMod 0 s s') : s'.proc = s.proc :=
+  hf.proc rfl
+
+/-- Any frame keeps every mapped page on its own private frame. -/
+theorem X64Frame.noAlias {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (hf : X64Frame feat zones regMod zoneMod s s')
+    (h : X86PrivNoAlias s.proc.mm.mem) : X86PrivNoAlias s'.proc.mm.mem :=
+  hf.stored.noAlias h
+
+/-- Any frame keeps the page map. -/
+theorem X64Frame.map_eq {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (hf : X64Frame feat zones regMod zoneMod s s') :
+    s'.proc.mm.mem.map = s.proc.mm.mem.map :=
+  hf.stored.map
+
+/-- Any frame keeps the access rights of a host span. -/
+theorem X64Frame.spanPerm {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (hf : X64Frame feat zones regMod zoneMod s s')
+    {sp : HostSpan} {acc : Access} (h : X86SpanPerm feat s sp acc) : X86SpanPerm feat s' sp acc :=
+  fun i hi => ⟨(h i hi).1, by rw [hf.check]; exact (h i hi).2⟩
+
+/-- Any frame keeps alignment checking off. -/
+theorem X64Frame.ac_false {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (hf : X64Frame feat zones regMod zoneMod s s')
+    (h : s.cpu.rflags.ac = false) : s'.cpu.rflags.ac = false :=
+  hf.ac.trans h
+
+/-- Any frame keeps a thread without a shadow stack without one. -/
+theorem X64Frame.shstk_none {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (hf : X64Frame feat zones regMod zoneMod s s')
+    (h : s.thread.shstk = none) : s'.thread.shstk = none := by
+  rw [hf.thread]; exact h
+
+/-- A frame without `vecBit` keeps every vector register `ZMMn` (so every `XMMn`, `YMMn`). -/
+theorem X64Frame.zmm {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (hf : X64Frame feat zones regMod zoneMod s s')
+    (hv : ((regMod &&& vecBit) == 0) = true) (n : Fin 32) :
+    s'.cpu.vec.zmm n = s.cpu.vec.zmm n := by
+  rw [hf.vec hv]
+
+/-- A frame without `vecBit` keeps every opmask register `kn`. -/
+theorem X64Frame.opmask {feat : Features} {zones : ZoneMap} {regMod : UInt32} {zoneMod : UInt8}
+    {s s' : ZellicX86.State} (hf : X64Frame feat zones regMod zoneMod s s')
+    (hv : ((regMod &&& vecBit) == 0) = true) (n : Fin 8) :
+    s'.cpu.vec.k n = s.cpu.vec.k n := by
+  rw [hf.vec hv]
 
 /-- Predicate footprint declaration on `ZellicX86.State`. -/
 def X64DependsOnly (feat : Features) (zones : ZoneMap) (P : ZellicX86.State → Prop)
@@ -2628,6 +2828,18 @@ end SelfTests
 #trjitt_verify_axioms Arm64StepSpec.frame
 #trjitt_verify_axioms X64Frame.trans
 #trjitt_verify_axioms X64Frame.weaken
+#trjitt_verify_axioms X64Frame.rezone
+#trjitt_verify_axioms X64Frame.of_proc_eq
+#trjitt_verify_axioms X64Frame.of_proc_eq_vec
+#trjitt_verify_axioms X64Frame.of_writeBytes
+#trjitt_verify_axioms X64Frame.proc_eq
+#trjitt_verify_axioms X64Frame.noAlias
+#trjitt_verify_axioms X64Frame.map_eq
+#trjitt_verify_axioms X64Frame.spanPerm
+#trjitt_verify_axioms X64Frame.ac_false
+#trjitt_verify_axioms X64Frame.shstk_none
+#trjitt_verify_axioms X64Frame.zmm
+#trjitt_verify_axioms X64Frame.opmask
 #trjitt_verify_axioms X64Frame.preserve
 #trjitt_verify_axioms x64DependsOnly_simRel
 #trjitt_verify_axioms x64DependsOnly_bytesAt_code

@@ -1161,8 +1161,14 @@ theorem chainWindowPass_numSlots_eq (p : PackedIrProg) :
     (chainWindowPass.run p).numSlots = p.numSlots :=
   (chainAcc p).rel.hdr.numSlots_eq
 
+/-- Every slot of the chained program is the input slot with at most its window index and
+    delta changed. -/
+theorem chainWindowPass_rel (p : PackedIrProg) : WinReindexRel (chainWindowPass.run p) p :=
+  (chainAcc p).rel
+
 #trjitt_verify_axioms chainWindowPass
 #trjitt_verify_axioms chainWindowPass_numSlots_eq
+#trjitt_verify_axioms chainWindowPass_rel
 
 /-! ## 5. Axiom-Purity Gates (`[propext, Classical.choice, Quot.sound]` Only) -/
 

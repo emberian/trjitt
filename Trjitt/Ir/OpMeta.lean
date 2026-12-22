@@ -80,6 +80,7 @@ theorem slotStride_pos (op : IrOpView) : 0 < op.slotStride := by
   | .fastWinLoad _ _ dst _ _ _ =>
     regBit dst
   | .frameBump _ => (1 : UInt16) <<< 10
+  | .fusedCmpBranch _ _ aop _ dst _ _ _ _ => if fusedWritesDst aop then regBit dst else 0
   | .callImm _ | .callSyscall _ | .callReg _ => 0x003F
   | .macroOp kind _ _ _ r0 r1 r2 _ _ _ =>
     match kind with

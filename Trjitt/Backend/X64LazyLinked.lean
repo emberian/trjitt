@@ -89,7 +89,8 @@ theorem step_x64CallResolved (prof : Profile) (s : State) (buf : ByteArray) (bas
       s'.cpu.rip = tgt ∧
       s'.cpu.rflags.tf = false ∧
       s'.cpu.rflags.ac = false ∧
-      s'.cpu.gpr = s.cpu.gpr.set rsp (Addr.add sp.base (spOff - 8))) := by
+      s'.cpu.gpr = s.cpu.gpr.set rsp (Addr.add sp.base (spOff - 8)) ∧
+      s'.cpu.vec = s.cpu.vec) := by
   obtain ⟨d, hsl, htgt, hcan⟩ := hcall
   have hb : BytesAt prof.feat s s.cpu.rip (callRel32 d) := by
     rw [hrip]; exact bytesAt_of_sliceAt_x64 hload hsl

@@ -2204,7 +2204,9 @@ private theorem flagAlu_eval32_isSome (ver : Version) (aop : AluOp) (isImm : Boo
     | exact ⟨_, rfl⟩
 
 /-- **Master Combinator 3 (`mkCertFusedCmpBranch`):**
-    Covers ALL 4 `(is32, isImm)` variants of 2-slot `ALU + Jcc -> .fusedCmpBranch` in ONE proof! -/
+    Covers ALL 4 `(is32, isImm)` variants of 2-slot `ALU + Jcc -> .fusedCmpBranch` in ONE proof!
+    A writing op (`fusedWritesDst aop`) is the pair itself, so nothing is asked of `dst`. The
+    test op `and` drops the write, which is sound only where `dst` is dead at both successors. -/
 def mkCertFusedCmpBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16}
     {live : ByteArray} {pc : Nat}
     (is32 isImm : Bool) (aop : AluOp) (cond : JmpCond) (dst src : Reg)
@@ -2212,8 +2214,9 @@ def mkCertFusedCmpBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
     (hEndLe : pc + 2 ≤ p1.numSlots)
     (hFlag : isFlagAluOp aop = true)
     (hDstLt : dst.toNat < 10) (_hSrcLt : src.toNat < 11)
-    (hDeadTgt : isRegDeadAt live p1.numSlots (jumpTargetPc (pc + 1) brOff) dst = true)
-    (hDeadFall : isRegDeadAt live p1.numSlots (pc + 2) dst = true)
+    (hDeadTgt : fusedWritesDst aop = false →
+      isRegDeadAt live p1.numSlots (jumpTargetPc (pc + 1) brOff) dst = true)
+    (hDeadFall : fusedWritesDst aop = false → isRegDeadAt live p1.numSlots (pc + 2) dst = true)
     (hSlot0 : p1.getSlot pc =
       match is32, isImm with
       | false, true  => .alu64Imm aop dst aluImm
@@ -2282,15 +2285,33 @@ def mkCertFusedCmpBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
       stepPureSym_stepPackedIr (sys := sys) hcu (hpc.symm ▸ hpc1Lt) (hpc.symm ▸ hcold) hR.wf1 hR.valid1
         (hpc.symm ▸ hsym0) (fun w hw => by injection hw with h; subst h; exact hDstLt)
     have hpc1' : st1.vm.pc = pc + 1 := hpc1.trans (congrArg (· + 1) hpc)
-    -- Compute `stepPackedIr p2 sys s2`
-    have hp2 : stepPackedIr p2 sys s2 =
-        if s2.vm.cu - 1 ≤ 0 then
-          .halt .outOfCompute { s2.vm with cu := s2.vm.cu - 1, pc := pc + 1 }
-        else
-          let tgt := if (if is32 then evalJcc32 cond v (sext32To64 cmpImm) else evalJcc64 cond v (sext32To64 cmpImm))
-                     then jumpTargetPc (pc + 1) brOff else pc + 2
-          .contSpan 1 (PackedIrState.clearWins { s2.vm with cu := s2.vm.cu - 1 - 1, pc := tgt })
-            (fun _ => { s2.vm with cu := s2.vm.cu - 1, pc := pc + 1 }) := by
+    -- Compute `stepPackedIr p2 sys s2`. `regsA` is the register file after the ALU half.
+    obtain ⟨regsA, hAsz, hAhi, hAne, hAdst, hp2⟩ : ∃ regsA : Array UInt64,
+        regsA.size = s2.vm.regs.size ∧
+        (∀ i, 11 ≤ i → regsA[i]! = s2.vm.regs[i]!) ∧
+        (∀ r : Reg, r ≠ dst → regsA[r.toNat]! = s2.vm.getReg r) ∧
+        (fusedWritesDst aop = true → regsA[dst.toNat]! = v) ∧
+        stepPackedIr p2 sys s2 =
+          if s2.vm.cu - 1 ≤ 0 then
+            .halt .outOfCompute { s2.vm with regs := regsA, cu := s2.vm.cu - 1, pc := pc + 1 }
+          else
+            let tgt := if (if is32 then evalJcc32 cond v (sext32To64 cmpImm) else evalJcc64 cond v (sext32To64 cmpImm))
+                       then jumpTargetPc (pc + 1) brOff else pc + 2
+            .contSpan 1 (PackedIrState.clearWins { s2.vm with regs := regsA, cu := s2.vm.cu - 1 - 1, pc := tgt })
+              (fun _ => { s2.vm with regs := regsA, cu := s2.vm.cu - 1, pc := pc + 1 }) := by
+      refine ⟨if fusedWritesDst aop then (({ s2.vm with cu := s2.vm.cu - 1 } : VmState).setReg dst v).regs
+          else s2.vm.regs, ?_, ?_, ?_, ?_, ?_⟩
+      · split
+        · exact array_set_bang_size _ _ _
+        · rfl
+      · intro i hi; split
+        · exact getElem_bang_set_bang_ne s2.vm.regs dst.toNat i v (by omega)
+        · rfl
+      · intro r hr; split
+        · exact vmState_getReg_setReg_ne { s2.vm with cu := s2.vm.cu - 1 } dst r v hr
+        · rfl
+      · intro hw; rw [if_pos hw]
+        exact getElem_bang_set_bang_self s2.vm.regs dst.toNat v (by have := hR.wf2; unfold RegsWf at this; omega)
       rw [stepPackedIr_p2_at hhdr hR hcu (hpc.symm ▸ hpc1Lt) (hpc.symm ▸ hcold) (hpc.symm ▸ hget2)]
       have hv2' : (if is32 then evalAlu32 p1.version aop isImm ({ s2.vm with cu := s2.vm.cu - 1 }.getReg dst)
             (if isImm then sext32To64 aluImm else { s2.vm with cu := s2.vm.cu - 1 }.getReg src)
@@ -2327,12 +2348,13 @@ def mkCertFusedCmpBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
       obtain ⟨st2, hst1, hpc2, hcu2, hfr2, hmem2, hfv2, hfl2, hfk2, hrd2, hrp2, hsz2, hhi2, hgr2, hcold2, hwf2, hval2⟩ :=
         stepPureSym_stepPackedIr (sys := sys) hcu1Pos (hpc1'.symm ▸ hpc2Lt) (by simp [hcold1]) hwf1 hval1
           (hpc1'.symm ▸ hsym1) (fun _ h => by cases h)
-      have hdeadTgt : (getSlotLive live p1.numSlots tgt &&& regBit dst) = 0 := by
-        dsimp only [tgt]; split
-        · exact beq_iff_eq.mp hDeadTgt
-        · exact beq_iff_eq.mp hDeadFall
+      have hdeadTgt : fusedWritesDst aop = false →
+          (getSlotLive live p1.numSlots tgt &&& regBit dst) = 0 := by
+        intro hwd; dsimp only [tgt]; split
+        · exact beq_iff_eq.mp (hDeadTgt hwd)
+        · exact beq_iff_eq.mp (hDeadFall hwd)
       have hR2 : LiveRel p1 fl live (winSpecAt p1)
-          (PackedIrState.clearWins { s2.vm with cu := s2.vm.cu - 1 - 1, pc := tgt }) st2 := {
+          (PackedIrState.clearWins { s2.vm with regs := regsA, cu := s2.vm.cu - 1 - 1, pc := tgt }) st2 := {
         pcEq := hpc2.symm
         cuEq := by change s2.vm.cu - 1 - 1 = st2.vm.cu; rw [hcu2, hcu1, hR.cuEq]
         framesEq := hR.framesEq.trans (hfr1.symm.trans hfr2.symm)
@@ -2342,30 +2364,38 @@ def mkCertFusedCmpBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
         faultKindEq := hR.faultKindEq.trans (hfk1.symm.trans hfk2.symm)
         returnDataEq := hR.returnDataEq.trans (hrd1.symm.trans hrd2.symm)
         returnProgramIdEq := hR.returnProgramIdEq.trans (hrp1.symm.trans hrp2.symm)
-        regsSizeEq := hR.regsSizeEq.trans (hsz1.symm.trans hsz2.symm)
+        regsSizeEq := hAsz.trans (hR.regsSizeEq.trans (hsz1.symm.trans hsz2.symm))
         regsHiEq := fun i hi hlti => by
           have h1 := hR.regsHiEq i hi (hsz1 ▸ hsz2 ▸ hlti)
           have h2 := hhi1 i hi (hsz1 ▸ hsz2 ▸ hlti)
           have h3 := hhi2 i hi (hsz2 ▸ hlti)
-          exact h1.trans (h2.symm.trans h3.symm)
+          exact (hAhi i hi).trans (h1.trans (h2.symm.trans h3.symm))
         coldEq := hcold2.symm
         coldWinsNone := fun h => by cases h
-        wf2 := hR.wf2, wf1 := hwf2
+        wf2 := by
+          have h11 : 11 ≤ s2.vm.regs.size := hR.wf2
+          exact show 11 ≤ regsA.size from hAsz ▸ h11
+        wf1 := hwf2
         valid2 := PackedIrState.valid_clearWins _ false, valid1 := hval2
         noFrames := fun h => hfr2.trans (hfr1.trans (hR.noFrames h))
         noCold := fun _ => hcold2
         regsLive := by
           simp only [hcold2, Bool.false_eq_true, ↓reduceIte, hpc2]
           intro r hr hbit
-          have hrd : r ≠ dst := fun h => by subst h; exact hbit hdeadTgt
-          have hrf2Eq : rf2'' r = rf2' r := by
-            unfold stepPureSym at hsym1_2; rw [hSlot1] at hsym1_2
-            cases is32 <;> simp at hsym1_2 <;> rw [← hsym1_2.2]
-          have hg2 : s2.vm.getReg r = rf2' r := (hpres0 r (fun w hw => by injection hw with h; subst h; exact hrd)).1.symm
           have hg1 : st2.vm.getReg r = st1.vm.getReg r := congrFun hgr2 r
-          change s2.vm.getReg r = st2.vm.getReg r
-          rw [hg1, show s2.vm.getReg r = rf2'' r from hg2.trans hrf2Eq.symm]
-          exact hag2.1 r hr hbit
+          change regsA[r.toNat]! = st2.vm.getReg r
+          by_cases hrd : r = dst
+          · -- `dst` itself: a writing op put `v` there on both sides; for `and` it is dead here.
+            rw [hrd] at hbit hg1 ⊢
+            cases hwd : fusedWritesDst aop
+            · exact absurd (hdeadTgt hwd) hbit
+            · rw [hAdst hwd, hg1, hgr1]; simp [rfSet]
+          · have hrf2Eq : rf2'' r = rf2' r := by
+              unfold stepPureSym at hsym1_2; rw [hSlot1] at hsym1_2
+              cases is32 <;> simp at hsym1_2 <;> rw [← hsym1_2.2]
+            have hg2 : s2.vm.getReg r = rf2' r := (hpres0 r (fun w hw => by injection hw with h; subst h; exact hrd)).1.symm
+            rw [hAne r hrd, hg1, show s2.vm.getReg r = rf2'' r from hg2.trans hrf2Eq.symm]
+            exact hag2.1 r hr hbit
         winSpec2 := winSpecHolds_clearWins _ _ false
       }
       intro n

@@ -36,19 +36,19 @@ abbrev Plan := Array Hint
 @[inline] def hint (p : Plan) (pc : Nat) : Hint :=
   if h : pc < p.size then p[pc] else {}
 
-private structure Window where
+structure Window where
   g : WindowGuardPlan
   pc : Nat
   xmm : UInt8
   event : Nat
   deriving Inhabited
 
-private structure Event where
+structure Event where
   pc : Nat
   publicEntry : Bool
   deriving Inhabited
 
-private structure State where
+structure State where
   hints : Plan
   wins : List Window := []
   events : Array Event := #[]
@@ -64,7 +64,7 @@ def covers (a b : WindowGuardPlan) : Bool :=
 /-- Each event can enter with no certificate (public label or cold replay).
     Mark precisely the slots to clear there. A bounded horizon keeps this
     walk linear even for very large generated straight-line programs. -/
-private def request (s : State) (pc : Nat) (g : WindowGuardPlan) (second : Bool) : State := Id.run do
+def request (s : State) (pc : Nat) (g : WindowGuardPlan) (second : Bool) : State := Id.run do
   if g.winSlot > 1 || g.baseReg > 10 then return s
   let count := s.events.size
   if let some w := s.wins.find? (fun w =>
@@ -90,14 +90,14 @@ private def request (s : State) (pc : Nat) (g : WindowGuardPlan) (second : Bool)
   let w : Window := ⟨g, pc, x, s.events.size⟩
   return { s with wins := w :: s.wins.filter (·.xmm != x), cursor := if x == 12 then 7 else x+1 }
 
-private def disjoint (off : Int16) (width : MemWidth) (f : Frame) : Bool :=
+def disjoint (off : Int16) (width : MemWidth) (f : Frame) : Bool :=
   let a := Int32.ofInt off.toInt
   let b := Int32.ofInt f.off.toInt
   a + Int32.ofUInt32 width.bytes.toUInt32 ≤ b || b + 8 ≤ a
 
 /-- On a slow rejoin, the stepper has already performed any frame store.
     Recreate live mirrors from the write-through frame there. -/
-private def forward (p : Plan) (blk : MachBlock) (si pc : Nat) (f : Frame) : Plan := Id.run do
+def forward (p : Plan) (blk : MachBlock) (si pc : Nat) (f : Frame) : Plan := Id.run do
   let mut p := p
   p := p.set! f.pc { p[f.pc]! with frame := f.xmm }
   p := p.set! pc { p[pc]! with frame := f.xmm }
@@ -122,7 +122,7 @@ def singletonHeadFits (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (g 
     g.baseReg == base && g.minOff == Int32.ofInt off.toInt
   | _ => false
 
-private def block (ir : PackedIrProg) (blk : MachBlock) (s : State) : State := Id.run do
+def block (ir : PackedIrProg) (blk : MachBlock) (s : State) : State := Id.run do
   let mut s := s
   let mut frames : List Frame := []
   let mut fx : UInt8 := 13
@@ -156,11 +156,13 @@ private def block (ir : PackedIrProg) (blk : MachBlock) (s : State) : State := I
       if pc ≥ sl.endPc.toNat then break
       let op := ir.getSlot pc
       defs := defs ||| LoopSuperblock.written op
+      -- A frame mirror names the slot `r10 + off`. Any write to `r10` ends it.
+      if LoopSuperblock.written op &&& IrOpView.regBit 10 != 0 then frames := []
       match op with
       | .stx .. | .stImm .. | .callImm .. | .callReg .. | .callSyscall .. | .exit | .ja .. =>
         defs := 0xffff
         frames := []
-      | .frameBump .. | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. =>
+      | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. =>
         frames := []
       | .fastFrameStoreImm w off _ => frames := frames.filter (disjoint off w)
       | .fastFrameStoreReg w src off =>

@@ -103,8 +103,48 @@ static void loops(void) {
     compare_through("advance", advance, sizeof advance, 3, 32, 6, 28);
 }
 
+/* An ALU op and a branch on its result against zero fuse into one latch. AND
+ * only sets flags, the others also write. Cover both widths, both operand
+ * forms and every condition, on values that take and skip each branch. */
+static void latches(void) {
+    static const uint8_t alus[] = {0x57, 0x5f, 0x07, 0x0f, 0x47, 0x4f, 0xa7, 0xaf};
+    static const uint8_t conds[] = {0x10, 0x50, 0x20, 0x30, 0xa0, 0xb0, 0x60, 0x70, 0xc0, 0xd0};
+    static const uint64_t args[] = {0, 1, 8, 23, UINT64_C(0x80000000), UINT64_C(0x100000000),
+                                    UINT64_C(0xffffffffffffffe9), UINT64_MAX};
+    static const int32_t imms[] = {1, 8, 255, -1, INT32_MIN};
+    for (unsigned w = 0; w < 2; w++)
+        for (unsigned a = 0; a < sizeof alus; a++)
+            for (unsigned c = 0; c < sizeof conds; c++)
+                for (unsigned v = 0; v < sizeof args / sizeof *args; v++)
+                    for (unsigned k = 0; k < (alus[a] & 8 ? 1 : sizeof imms / sizeof *imms); k++) {
+                        const Insn latch[] = {
+                            {0xbf, 0x25, 0, 0},
+                            {(uint8_t)(w ? (alus[a] & 0xf8) | 4 : alus[a]), alus[a] & 8 ? 0x35 : 5,
+                             0, alus[a] & 8 ? 0 : imms[k]},
+                            {(uint8_t)(conds[c] | (w ? 6 : 5)), 5, 1, 0},
+                            {0x07, 0, 0, 11}, {0x07, 0, 0, 5}, EXIT_INSN
+                        };
+                        CHECK(latch, 3, 8, args[v]);
+                    }
+}
+
+/* A trap at the head of a block that charges more than 65535 units must
+ * hand all of the unspent charge back. */
+static void wide_refund(void) {
+    enum { SLOTS = 70000 };
+    Insn *code = calloc(SLOTS, sizeof(Insn));
+    if (!code) exit(1);
+    code[0] = (Insn){0x3f, 0x60, 0, 0};
+    for (int i = 1; i < SLOTS - 1; i++) code[i] = (Insn){0x07, 0, 0, i};
+    code[SLOTS - 1] = (Insn)EXIT_INSN;
+    compare("wide refund", code, SLOTS * sizeof(Insn), 3, 8, 0);
+    free(code);
+}
+
 int main(void) {
     loops();
+    latches();
+    wide_refund();
     /* A definition before the slice can disappear after propagation. The
      * original r4 is zero, so using it to replay the load would be wrong. */
     const Insn windows[] = {

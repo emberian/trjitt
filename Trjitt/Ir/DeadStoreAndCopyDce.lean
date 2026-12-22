@@ -707,6 +707,27 @@ theorem deadDef_structure (p : PackedIrProg) :
   · unfold scanProgFlags
     rw [hn, flags]
 
+/-- Every slot of the swept program is the input slot or `.nop 1`. -/
+theorem runDeadDefElim_slot (p : PackedIrProg) (i : Nat) :
+    (runDeadDefElim p).getSlot i = p.getSlot i ∨ (runDeadDefElim p).getSlot i = .nop 1 := by
+  unfold runDeadDefElim
+  split
+  · rename_i h
+    dsimp only
+    split
+    · exact .inl rfl
+    · have hs := deadDefSweepLoop_slot p (computeVerifiedLiveness p (scanProgFlags p)).2
+        h p.numSlots 0 p i (by omega) (ProgHeaderEq.refl p)
+      by_cases hi : i < p.numSlots
+      · rw [hs.2.1 (Nat.zero_le i) (by omega)]
+        split
+        · exact .inr rfl
+        · exact .inl rfl
+      · exact .inl (hs.2.2 (by omega))
+  · exact .inl rfl
+
+#trjitt_verify_axioms runDeadDefElim_slot
+
 /-- Execute one sweep against an existing dependency graph. -/
 def sweepWithGraph (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
     (hg : g = dependencies p) : PackedIrProg :=

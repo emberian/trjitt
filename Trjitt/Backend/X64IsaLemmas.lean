@@ -344,12 +344,12 @@ theorem step_cmovcc64rr (prof : ZellicX86.Profile) (s : ZellicX86.State)
       cases cc <;> simpa [ZellicX86.Rflags.cond, X64Cond.code] using hc
     simp only [hc, hc', ↓reduceIte]
     trjitt_x86_req
-    exact ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [htf], by simp [setWidth_64_self]⟩⟩
+    exact ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [htf], by simp [setWidth_64_self], rfl, rfl, rfl⟩⟩
   · have hc' : s.cpu.rflags.cond cc.code = false := by
       cases cc <;> simpa [ZellicX86.Rflags.cond, X64Cond.code] using hc
     simp only [hc, hc', Bool.false_eq_true, ↓reduceIte]
     trjitt_x86_req
-    exact ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [htf], rfl⟩⟩
+    exact ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [htf], rfl, rfl, rfl, rfl⟩⟩
 
 /-- Flag-preserving single-step theorem for `SUB r64, r64` (`alu64rr .sub dst rhs`) over `ZellicX86.step`. -/
 theorem step_sub64rr_flags (prof : ZellicX86.Profile) (s : ZellicX86.State) (dst rhs : X64Reg)
@@ -367,7 +367,7 @@ theorem step_sub64rr_flags (prof : ZellicX86.Profile) (s : ZellicX86.State) (dst
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_alu64rr prof.feat f .sub dst rhs) ?_
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [ZellicX86.Rflags.arith, htf], ?_⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [ZellicX86.Rflags.arith, htf], ?_, rfl, rfl, rfl⟩, ?_⟩⟩
   · simp [setWidth_64_self, bitvec_sub_zero_bool]
   · simp [setWidth_64_self, bitvec_sub_zero_bool]
 
@@ -604,7 +604,7 @@ theorem step_add64rr_cf (prof : Profile) (s : State) (dst src : X64Reg)
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_alu64rr prof.feat f .add dst src) ?_
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩, ?_⟩⟩
   · simp
   · simp [Rflags.arith, carryAdd, Bool.toNat]
 
@@ -619,7 +619,7 @@ theorem step_sub64rr_cf (prof : Profile) (s : State) (dst src : X64Reg)
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_alu64rr prof.feat f .sub dst src) ?_
   simp only [X64AluOp.toMn]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩, ?_⟩⟩
+  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩, ?_⟩⟩
   · simp
   · simp [Rflags.arith, borrowSub, Bool.toNat]
 
@@ -634,7 +634,7 @@ theorem step_adc64rr (prof : Profile) (s : State) (dst src : X64Reg)
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_adc64rr prof.feat f dst src) ?_
   dsimp only [exec, Sem.adc]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
   simp [ofBool_setWidth64]
 
 /-- `SBB r64, r64` (`dst := dst - src - CF`) universal over ALL `QuietOracle`s. -/
@@ -648,7 +648,7 @@ theorem step_sbb64rr (prof : Profile) (s : State) (dst src : X64Reg)
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_sbb64rr prof.feat f dst src) ?_
   dsimp only [exec, Sem.sbb]
   trjitt_x86_req
-  refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_⟩⟩
+  refine ⟨_, rfl, ⟨rfl, rfl, rfl, by simp [Rflags.arith, htf], ?_, rfl, rfl, rfl⟩⟩
   simp [ofBool_setWidth64]
 
 /-- `CMOVB r64, r64` (`if CF then dst := src`, preserving `RFLAGS.CF` untouched!) universal over ALL `QuietOracle`s. -/
@@ -665,11 +665,11 @@ theorem step_cmovb64rr (prof : Profile) (s : State) (dst src : X64Reg)
   | false =>
     simp only [Prog.readFlags, Prog.bind, Bind.bind, Pure.pure,
                Rflags.cond, hcf, Bool.false_eq_true, ↓reduceIte, done, State.modCpu]
-    exact ReqAll.pure ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, rfl⟩, rfl⟩⟩
+    exact ReqAll.pure ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, rfl, rfl, rfl, rfl⟩, rfl⟩⟩
   | true =>
     simp only [Prog.readFlags, Prog.bind, Bind.bind, Pure.pure,
                Rflags.cond, hcf, ↓reduceIte, done, State.modCpu]
-    refine ReqAll.pure ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_⟩, rfl⟩⟩
+    refine ReqAll.pure ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩, rfl⟩⟩
     simp [State.modCpu, regOf_val]
 
 

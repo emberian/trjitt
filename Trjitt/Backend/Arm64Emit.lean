@@ -320,6 +320,44 @@ def emitImmJcc (b : CodeBuf) (is32 : Bool) (cond : JmpCond) (dst : Reg) (imm : I
       b.bytes.size + 4 * measureImmJcc is32 cond imm near := by
   cases is32 <;> cases h : zeroTest cond imm <;> simp [emitImmJcc, measureImmJcc, h] <;> omega
 
+/-- Exact word count for `emitFusedAndTest`. -/
+def measureFusedAndTest (is32 isImm : Bool) (cond : JmpCond) (aluImm cmpImm : Int32)
+    (near : Bool) : Nat :=
+  (if isImm then
+      measureMovImm64Words (if is32 then aluImm.toUInt32.toUInt64 else sext32To64 aluImm)
+    else 0) + 1 +
+  (if zeroTest cond cmpImm then 0
+    else if is32 then measureCmp32FlagsWords cond true cmpImm
+    else measureCmp64FlagsWords cond true cmpImm) + measureBcondWords near
+
+/-- Branch of a `fusedCmpBranch` whose ALU op is `and`, writing no guest register. With `a` the
+    value of `dst` and `b` the immediate or the value of `src`, it compares `a &&& b` against
+    `cmpImm`. For `eq`/`ne` against zero: `TST dst, b` then `B.EQ`/`B.NE`. Any other comparison
+    forms `a &&& b` in the scratch `xTmp2` and compares that. An immediate goes to `xTmp1`. -/
+def emitFusedAndTest (b : CodeBuf) (is32 isImm : Bool) (cond : JmpCond) (dst src : Reg)
+    (aluImm cmpImm : Int32) (tgt : UInt32) (near : Bool) : CodeBuf :=
+  let rd := gprOf dst
+  let b1 :=
+    if isImm then
+      emitMovImm64ToBuf b xTmp1 (if is32 then aluImm.toUInt32.toUInt64 else sext32To64 aluImm)
+    else b
+  let rm := if isImm then xTmp1 else gprOf src
+  if zeroTest cond cmpImm then
+    let b2 := b1.emitArm64Word (if is32 then encodeTstReg32 rd rm else encodeTstReg64 rd rm)
+    emitBcondToTarget b2 (if cond == .ne then Cond.ne else Cond.eq) tgt near
+  else
+    let b2 := b1.emitArm64Word (if is32 then encodeAndReg32 xTmp2 rd rm else encodeAndReg64 xTmp2 rd rm)
+    let fl := if is32 then emitCmp32FlagsToBuf b2 cond xTmp2 true 31#5 cmpImm
+              else emitCmp64FlagsToBuf b2 cond xTmp2 true 31#5 cmpImm
+    emitBcondToTarget fl.1 fl.2 tgt near
+
+@[simp] theorem emitFusedAndTest_size (b : CodeBuf) (is32 isImm : Bool) (cond : JmpCond)
+    (dst src : Reg) (aluImm cmpImm : Int32) (tgt : UInt32) (near : Bool) :
+    (emitFusedAndTest b is32 isImm cond dst src aluImm cmpImm tgt near).bytes.size =
+      b.bytes.size + 4 * measureFusedAndTest is32 isImm cond aluImm cmpImm near := by
+  cases is32 <;> cases isImm <;> cases h : zeroTest cond cmpImm <;>
+    simp [emitFusedAndTest, measureFusedAndTest, h] <;> omega
+
 /-- LDP Q accepts a signed seven-bit displacement in units of 16.
     Larger or unscaled offsets retain the general scalar emission. -/
 private def neonPair (kind : MacroKind) (ds : UInt32) : Bool :=
@@ -410,6 +448,8 @@ def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
     let tgt := env.pcToBlockId (jumpPcOf (pc + 1) brOff)
     if isImm && aluOp == .and && aluImm == 1 && zeroTest cond cmpImm then
       measureBcondWords (env.bitNear tgt)
+    else if !fusedWritesDst aluOp then
+      measureFusedAndTest is32 isImm cond aluImm cmpImm (env.isNearBlock tgt)
     else
       let aluW :=
         if is32 then
@@ -524,6 +564,9 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
     let tgt := env.pcToBlockId (jumpPcOf (pc + 1) brOff)
     if isImm && aluOp == .and && aluImm == 1 && zeroTest cond cmpImm then
       emitBitBranch b (cond == .ne) (gprOf dst) tgt (env.bitNear tgt)
+    else if !fusedWritesDst aluOp then
+      -- `and` only tests: flags for the branch, no guest register written.
+      emitFusedAndTest b is32 isImm cond dst src aluImm cmpImm tgt (env.isNearBlock tgt)
     else
       let b1 :=
         if is32 then
@@ -578,7 +621,9 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
   · rename_i is32 isImm aluOp cond dst src brOff aluImm cmpImm
     split
     · simp
-    · cases is32 <;> cases isImm <;> simp <;> omega
+    · split
+      · simp
+      · cases is32 <;> cases isImm <;> simp <;> omega
   · rename_i kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1
     cases h : neonPair kind arg0 <;> cases _hpk : (kind == .pubkeyEqBranch) <;> simp [h]
 
@@ -1409,9 +1454,12 @@ def emitColdOocBlockToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
               let jccView : IrOpView :=
                 if is32 then .jcc32Imm cond dst brOff cmpImm else .jcc64Imm cond dst brOff cmpImm
               let b1 := (emitOocCheckAt bCur pc).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
-              let b2 := emitColdSlowOpToBuf b1 ir env pc aluView
+              -- A writing op runs its ALU half here. `and` has no first-half effect: its test
+              -- and branch are emitted together after the second budget check.
+              let b2 := if fusedWritesDst aluOp then emitColdSlowOpToBuf b1 ir env pc aluView else b1
               let b3 := (emitOocCheckAt b2 (pc + 1)).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
-              let b4 := emitColdSlowOpToBuf b3 ir env (pc + 1) jccView
+              let b4 := if fusedWritesDst aluOp then emitColdSlowOpToBuf b3 ir env (pc + 1) jccView
+                        else emitColdSlowOpToBuf b3 ir env pc op
               replay b4 (pc + 2) fuel'
             | .macroOp .winLoadPair64 2 _ _ _ r1 r2 _ _ _ =>
               match ir.getSlot (pc + 1) with

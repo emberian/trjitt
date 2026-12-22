@@ -343,7 +343,9 @@ theorem step_push64 (prof : Profile) (s : State) (r : X64Reg)
       s'.cpu.pkru = s.cpu.pkru ∧
       s'.cpu.rip = s.cpu.rip.add (Trjitt.Emit.X64Encoder.push64 r).length ∧
       s'.cpu.rflags = { s.cpu.rflags with rf := false } ∧
-      s'.cpu.gpr = s.cpu.gpr.set rsp (Addr.add sp.base (spOff - 8))) := by
+      s'.cpu.gpr = s.cpu.gpr.set rsp (Addr.add sp.base (spOff - 8)) ∧
+      s'.cpu.vec = s.cpu.vec ∧
+      s'.thread = s.thread) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_push64 prof.feat f r) ?_
   have hsp_sub : Addr.add sp.base spOff - 8 = Addr.add sp.base (spOff - 8) := by
     simp only [Addr.add]
@@ -358,7 +360,7 @@ theorem step_push64 (prof : Profile) (s : State) (r : X64Reg)
              h4, hsp_eq, hsp_sub, show (64 / 8 : Nat) = 8 by decide]
   rw [x86_checkAccess_rip_rf' prof.feat s sp .write true (spOff - 8) 8 _ false hac hperm (by omega)]
   simp only [Pure.pure, Req.bind, State.withMem]
-  exact ReqAll.pure ⟨_, rfl, ⟨rfl, rfl, rfl, rfl, rfl⟩⟩
+  exact ReqAll.pure ⟨_, rfl, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
 
 /-- `POP r64` (`[REX] 58+rd`) over `ZellicX86.step`: loads `[rsp]`, increments `rsp` by 8,
     writes `r` (`r ≠ rsp`), and preserves `RFLAGS` (except clearing `RF`)! -/
@@ -385,7 +387,7 @@ theorem step_pop64 (prof : Profile) (s : State) (r : X64Reg)
              h4, hsp_eq, show (64 / 8 : Nat) = 8 by decide]
   rw [x86_checkAccess_rip_rf' prof.feat s sp .read true spOff 8 _ false hac hperm hsp_hi]
   simp only [Pure.pure, Req.bind, hsp_add]
-  refine ReqAll.pure ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_⟩, rfl⟩⟩
+  refine ReqAll.pure ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩, rfl⟩⟩
   simp only [State.modCpu, regOf_val, setWidth_64_self, h4, hsp_eq, show (64 / 8 : Nat) = 8 by decide]
 
 /-! ### 1.3 Pure `RFLAGS` Equivalence for `TEST r, r` vs `CMP r, 0` -/
@@ -505,7 +507,7 @@ theorem x64Spec_reg_of_bytes {prof : Profile} {zones : ZoneMap} {k : Nat}
     rw [hrip]; exact bytesAt_of_sliceAt_x64 hload hslice
   refine (hstep s htf hbytes).mono fun s' hst => ?_
   have hfr : X64Frame prof.feat zones (regBit dst.val ||| flagsBit) 0 s s' := by
-    refine X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq ?_
+    refine X64Frame.of_proc_eq hst.tf_false hst.pkru_eq hst.proc_eq hst.vec_eq hst.thread_eq hst.ac_eq ?_
       (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
     intro r hclear
     rw [hst.gprs_eq]
@@ -1139,7 +1141,7 @@ theorem x64Spec_emitX64Alu64RegPure (prof : Profile) (zones : ZoneMap)
     refine (step_mov64rr prof s2 (hostReg dst) rdx hst2.tf_false hb3).mono fun s3 hst3 => ?_
     have hst13 := (hst1.trans hst2).trans hst3
     have hfr : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s s3 := by
-      refine X64Frame.of_proc_eq hst3.tf_false hst13.pkru_eq hst13.proc_eq ?_
+      refine X64Frame.of_proc_eq hst3.tf_false hst13.pkru_eq hst13.proc_eq hst13.vec_eq hst13.thread_eq hst13.ac_eq ?_
         (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
       intro r hclear
       have hneDst : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear
@@ -1192,7 +1194,7 @@ theorem x64Spec_emitX64Alu64RegPure (prof : Profile) (zones : ZoneMap)
     refine (step_mov64rr prof s2 (hostReg dst) rdx hst2.tf_false hb3).mono fun s3 hst3 => ?_
     have hst13 := (hst1.trans hst2).trans hst3
     have hfr : X64Frame prof.feat zones (regBit (hostReg dst).val ||| regBit 0 ||| regBit 2 ||| flagsBit) 0 s s3 := by
-      refine X64Frame.of_proc_eq hst3.tf_false hst13.pkru_eq hst13.proc_eq ?_
+      refine X64Frame.of_proc_eq hst3.tf_false hst13.pkru_eq hst13.proc_eq hst13.vec_eq hst13.thread_eq hst13.ac_eq ?_
         (fun h0 => absurd (u32_and_or_eq_zero_right h0) (by decide))
       intro r hclear
       have hneDst : hostReg dst ≠ r := fun h => by subst h; rw [mask_dst02f_self dst] at hclear; cases hclear

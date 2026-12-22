@@ -2057,7 +2057,9 @@ def matchPubkeyEqBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       subst brReg
       exact ⟨hs0, hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8, hs9, hs10, hs11, hs12, hs13, hs14, hs15⟩)
 
-/-- Rule 18: `.fusedCmpBranch` (all 4 `(is32, isImm)` variants of 2-slot pure flag-ALU + Jcc on dead `dst`). -/
+/-- Rule 18: `.fusedCmpBranch` (all 4 `(is32, isImm)` variants of 2-slot pure flag-ALU + Jcc on dead `dst`).
+    Deadness of `dst` is the fusion policy for every op. Soundness needs it only for `and`, whose
+    fused form does not write `dst`; the certificate takes it under `fusedWritesDst aop = false`. -/
 def matchFusedCmpBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
   let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
@@ -2068,28 +2070,28 @@ def matchFusedCmpBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       isRegDeadAt live p1.numSlots (jumpTargetPc (pc + 1) brOff) dst = true ∧
       isRegDeadAt live p1.numSlots (pc + 2) dst = true)
     some <| mkCertFusedCmpBranch false true aop cond dst 0 brOff aluImm cmpImm hEnd
-      hOk.1 hOk.2.1 (by decide) hOk.2.2.2.2.2.1 hOk.2.2.2.2.2.2 h0
+      hOk.1 hOk.2.1 (by decide) (fun _ => hOk.2.2.2.2.2.1) (fun _ => hOk.2.2.2.2.2.2) h0
       (by rcases hOk with ⟨_, _, rfl, _, _, _, _⟩; exact h1)
   | .alu64Reg aop dst src, .jcc64Imm cond dst2 brOff cmpImm =>
     let ⟨hOk⟩ ← guardP (isFlagAluOp aop = true ∧ dst.toNat < 10 ∧ src.toNat < 11 ∧ dst = dst2 ∧ cmpImm = 0 ∧ cond ≠ .set ∧
       isRegDeadAt live p1.numSlots (jumpTargetPc (pc + 1) brOff) dst = true ∧
       isRegDeadAt live p1.numSlots (pc + 2) dst = true)
     some <| mkCertFusedCmpBranch false false aop cond dst src brOff 0 cmpImm hEnd
-      hOk.1 hOk.2.1 hOk.2.2.1 hOk.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2 h0
+      hOk.1 hOk.2.1 hOk.2.2.1 (fun _ => hOk.2.2.2.2.2.2.1) (fun _ => hOk.2.2.2.2.2.2.2) h0
       (by rcases hOk with ⟨_, _, _, rfl, _, _, _, _⟩; exact h1)
   | .alu32Imm aop dst aluImm, .jcc32Imm cond dst2 brOff cmpImm =>
     let ⟨hOk⟩ ← guardP (isFlagAluOp aop = true ∧ dst.toNat < 10 ∧ dst = dst2 ∧ cmpImm = 0 ∧ cond ≠ .set ∧
       isRegDeadAt live p1.numSlots (jumpTargetPc (pc + 1) brOff) dst = true ∧
       isRegDeadAt live p1.numSlots (pc + 2) dst = true)
     some <| mkCertFusedCmpBranch true true aop cond dst 0 brOff aluImm cmpImm hEnd
-      hOk.1 hOk.2.1 (by decide) hOk.2.2.2.2.2.1 hOk.2.2.2.2.2.2 h0
+      hOk.1 hOk.2.1 (by decide) (fun _ => hOk.2.2.2.2.2.1) (fun _ => hOk.2.2.2.2.2.2) h0
       (by rcases hOk with ⟨_, _, rfl, _, _, _, _⟩; exact h1)
   | .alu32Reg aop dst src, .jcc32Imm cond dst2 brOff cmpImm =>
     let ⟨hOk⟩ ← guardP (isFlagAluOp aop = true ∧ dst.toNat < 10 ∧ src.toNat < 11 ∧ dst = dst2 ∧ cmpImm = 0 ∧ cond ≠ .set ∧
       isRegDeadAt live p1.numSlots (jumpTargetPc (pc + 1) brOff) dst = true ∧
       isRegDeadAt live p1.numSlots (pc + 2) dst = true)
     some <| mkCertFusedCmpBranch true false aop cond dst src brOff 0 cmpImm hEnd
-      hOk.1 hOk.2.1 hOk.2.2.1 hOk.2.2.2.2.2.2.1 hOk.2.2.2.2.2.2.2 h0
+      hOk.1 hOk.2.1 hOk.2.2.1 (fun _ => hOk.2.2.2.2.2.2.1) (fun _ => hOk.2.2.2.2.2.2.2) h0
       (by rcases hOk with ⟨_, _, _, rfl, _, _, _, _⟩; exact h1)
   | _, _ => none
 
@@ -2099,7 +2101,7 @@ end SpecializedRules
 
 /-- Tag-indexed priority dispatcher over all 20 certified macro & branch fusion rules
     (`O(1)` rejection on non-matching opcodes; zero dispatch soundness proof required!). -/
-private def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
+def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (flow : ExactFlow) :
     CertifiedScanner p1 fl exitMask live :=
   fun pc curWin hWinEq =>
@@ -2156,14 +2158,14 @@ private def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt1
         matchCsel64 p1 fl exitMask live flow pc
     | _ => none
 
-/-- Straight-line rewrites also need to exclude incoming direct branches
-    when their targets have moved to raw callx dispatch. Diamond candidates
-    already checked the exact multiplicity of each of their internal edges. -/
+/-- A straight-line rewrite needs every direct branch to miss the interior of its span. The
+    leader set alone does not say so: a target can have moved to raw `callx` dispatch, or been
+    dropped from the leaders by specialization. The edge counts of `flow` decide it for every
+    program. Diamond candidates already checked the exact multiplicity of each internal edge. -/
 def scanMacroAt (p : PackedIrProg) (fl : ProgFlags) (mask : UInt16)
     (live : ByteArray) (flow : ExactFlow) : CertifiedScanner p fl mask live :=
   fun pc win hw => do
     let r ← scanCandidate p fl mask live flow pc win hw
-    if !fl.hasCallReg then some r else
     match r.op2 with
     | .macroOp k .. =>
       match k with
@@ -2266,6 +2268,28 @@ theorem nonvac_fusedCmpBranch :
   rw [dite_eq_right_of_eq_false (eq_false (by decide))]
   decide
 
+/-- Non-vacuity 5b: `fusedCmpBranch` fires on a writing op, `add64 r1, 7; jeq r1, 0, +1; mov64 r0, 1; exit`. -/
+theorem nonvac_fusedCmpBranch_add :
+    (macroAndBranchFusionPass.run
+      (mkTestProg [.alu64Imm .add 1 7, .jcc64Imm .eq 1 1 0, .alu64Imm .mov 0 1, .exit] [0, 2, 3])).getSlot 0 =
+    .fusedCmpBranch false true .add .eq 1 0 1 7 0 := by
+  dsimp only [macroAndBranchFusionPass, runMacroAndBranchFusion, applyCertifiedScannerWithFlags, computeVerifiedLiveness]
+  rw [livenessFixpoint]; dsimp only
+  rw [dite_eq_left_of_eq_true (eq_true (by decide))]; rw [livenessFixpoint]; dsimp only
+  rw [dite_eq_right_of_eq_false (eq_false (by decide))]
+  decide
+
+/-- A program whose leaders omit a branch target: slot 0 jumps to slot 2, inside the latch at
+    slots 1 and 2. -/
+private def interiorTarget : PackedIrProg :=
+  mkTestProg [.jcc64Imm .eq 2 1 0, .alu64Imm .and 1 7, .jcc64Imm .eq 1 1 0, .alu64Imm .mov 0 1, .exit]
+    [0, 1, 3, 4]
+
+/-- The latch stays two ops although no leader marks its interior. -/
+theorem interiorTarget_not_fused :
+    (macroAndBranchFusionPass.run interiorTarget).getSlot 1 = .alu64Imm .and 1 7 := by
+  decide +kernel
+
 /-- Non-vacuity 6: `winLoadPair64` fires under a dominating `.checkedWindow`. -/
 theorem nonvac_winLoadPair64 :
     (macroAndBranchFusionPass.run
@@ -2294,6 +2318,9 @@ theorem nonvac_inferredPairs :
 end NonVacuity
 
 #trjitt_verify_axioms nonvac_inferredPairs
+#trjitt_verify_axioms nonvac_fusedCmpBranch
+#trjitt_verify_axioms nonvac_fusedCmpBranch_add
+#trjitt_verify_axioms interiorTarget_not_fused
 #trjitt_verify_axioms spanFact
 #trjitt_verify_axioms matchPubkeyEqBranch
 #trjitt_verify_axioms matchRot64Imm

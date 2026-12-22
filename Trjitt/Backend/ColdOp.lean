@@ -388,10 +388,13 @@ def decodeColdIrSlot (ir : PackedIrProg) (pc : Nat) (allowPair : Bool) :
       let o16 := Int16.ofInt origOff.toInt
       .ok (stride, if o16.toInt == origOff.toInt then encodeColdInsn ir.version (.stImm w base o16 imm) else none)
     | .fusedCmpBranch is32 isImm aop _ dst src _ imm _ =>
-      let alu := if is32 then
-          (if isImm then Insn.alu32Imm aop dst imm else .alu32Reg aop dst src)
-        else (if isImm then .alu64Imm aop dst imm else .alu64Reg aop dst src)
-      .ok (1, encodeColdInsn ir.version alu)
+      -- First compute unit of the latch: the ALU op for a writer, nothing for the test `and`.
+      if fusedWritesDst aop then
+        let alu := if is32 then
+            (if isImm then Insn.alu32Imm aop dst imm else .alu32Reg aop dst src)
+          else (if isImm then .alu64Imm aop dst imm else .alu64Reg aop dst src)
+        .ok (1, encodeColdInsn ir.version alu)
+      else .ok (1, some (packColdWord coldOpcNop 0 0 0 0, none))
     | .macroOp .winLoadPair64 2 2 2 _ r1 r2 _ _ _ =>
       match ir.getSlot (pc + 1) with
         | .fastWinLoad _ .b8 _ base origOff2 _ =>

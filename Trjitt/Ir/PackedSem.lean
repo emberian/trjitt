@@ -898,14 +898,16 @@ def stepOpView (prog : PackedIrProg) (sys : SyscallHandler) (op : IrOpView)
       let fk := if is32 then divFaultKind32 aluOp a b else divFaultKind64 aluOp a b
       .halt .divByZeroOrOverflow { vm1 with faultKind := fk }
     | some v =>
+      -- Registers after the ALU half: `dst` holds `v` unless the op is the pure test `and`.
+      let regsA := if fusedWritesDst aluOp then (vm1.setReg dst v).regs else vm1.regs
       if vm1.cu ≤ 0 then
-        .halt .outOfCompute { vm1 with pc := st.vm.pc + 1 }
+        .halt .outOfCompute { vm1 with regs := regsA, pc := st.vm.pc + 1 }
       else
         let cmpB := sext32To64 cmpImm
         let taken := if is32 then evalJcc32 cond v cmpB else evalJcc64 cond v cmpB
         let tgt := if taken then jumpTargetPc (st.vm.pc + 1) brOff else nextPc
-        .contSpan 1 (PackedIrState.clearWins { vm1 with cu := vm1.cu - 1, pc := tgt })
-          (fun _ => { vm1 with pc := st.vm.pc + 1 })
+        .contSpan 1 (PackedIrState.clearWins { vm1 with regs := regsA, cu := vm1.cu - 1, pc := tgt })
+          (fun _ => { vm1 with regs := regsA, pc := st.vm.pc + 1 })
   | .macroOp kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 =>
     stepMacroOp prog st kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1
 
@@ -941,6 +943,64 @@ theorem runState_cu_le_zero (prog : PackedIrProg) (sys : SyscallHandler) (st : P
     (hle : st.vm.cu ≤ 0) (fuel : Nat) :
     packedSemantics.runState prog sys (fuel + 1) st = .halt .outOfCompute st.vm := by
   simp [PackedSemantics.runState, packedSemantics, stepPackedIr_cu_le_zero prog sys st hle]
+
+/-- ALU half of a `fusedCmpBranch`, as the standalone op it was fused from. -/
+def IrOpView.fusedAluView (is32 isImm : Bool) (aluOp : AluOp) (dst src : Reg) (aluImm : Int32) :
+    IrOpView :=
+  if is32 then (if isImm then .alu32Imm aluOp dst aluImm else .alu32Reg aluOp dst src)
+  else (if isImm then .alu64Imm aluOp dst aluImm else .alu64Reg aluOp dst src)
+
+/-- Branch half of a `fusedCmpBranch`, as the standalone op it was fused from. -/
+def IrOpView.fusedJccView (is32 : Bool) (cond : JmpCond) (dst : Reg) (brOff : Int16)
+    (cmpImm : Int32) : IrOpView :=
+  if is32 then .jcc32Imm cond dst brOff cmpImm else .jcc64Imm cond dst brOff cmpImm
+
+/-- A writing `fusedCmpBranch` is its two halves run in sequence: the ALU op at `pc`, the
+    compute-budget check before the branch, then the branch at `pc + 1`. The state reported when
+    fuel runs out between the halves is the state after the ALU op. -/
+theorem stepOpView_fusedCmpBranch_eq_pair (prog : PackedIrProg) (sys : SyscallHandler)
+    (st : PackedIrState) (is32 isImm : Bool) (aluOp : AluOp) (cond : JmpCond) (dst src : Reg)
+    (brOff : Int16) (aluImm cmpImm : Int32)
+    (hw : fusedWritesDst aluOp = true) (hd : dst.toNat < st.vm.regs.size) :
+    stepOpView prog sys (.fusedCmpBranch is32 isImm aluOp cond dst src brOff aluImm cmpImm) st false =
+      match stepOpView prog sys (IrOpView.fusedAluView is32 isImm aluOp dst src aluImm) st false with
+      | .cont sA =>
+        if sA.vm.cu ≤ 0 then .halt .outOfCompute sA.vm
+        else
+          match stepOpView prog sys (IrOpView.fusedJccView is32 cond dst brOff cmpImm) sA false with
+          | .cont sB => .contSpan 1 sB (fun _ => sA.vm)
+          | o => o
+      | o => o := by
+  have hget : ∀ (v : UInt64), (st.vm.regs.set! dst.toNat v)[dst.toNat]! = v :=
+    fun v => getElem_bang_set_bang_self st.vm.regs dst.toNat v hd
+  cases is32 <;> cases isImm
+  all_goals
+    simp only [IrOpView.fusedAluView, IrOpView.fusedJccView, stepOpView, IrOpView.slotSpan, hw,
+      Bool.false_eq_true, ↓reduceIte, Bool.false_and]
+    split
+    next hv => simp only [hv]
+    next v hv =>
+      simp only [hv, PackedIrState.setReg, VmState.setReg, VmState.getReg, hget]
+      by_cases hc : st.vm.cu - 1 ≤ 0
+      · simp only [hc, hw, ↓reduceIte]
+      · simp only [hc, ↓reduceIte]
+        have hget' : (st.vm.regs.setIfInBounds dst.toNat v)[dst.toNat]! = v := by
+          simpa [Array.set!_eq_setIfInBounds] using hget v
+        simp [hw, hget', PackedIrState.clearWins, Nat.add_assoc]
+
+/-- A `fusedCmpBranch` whose ALU op is `and` only tests: every outcome carries the register
+    file it started from. -/
+theorem stepOpView_fusedCmpBranch_and_regs (prog : PackedIrProg) (sys : SyscallHandler)
+    (st : PackedIrState) (is32 isImm : Bool) (cond : JmpCond) (dst src : Reg)
+    (brOff : Int16) (aluImm cmpImm : Int32) :
+    match stepOpView prog sys (.fusedCmpBranch is32 isImm .and cond dst src brOff aluImm cmpImm) st false with
+    | .cont st' => st'.vm.regs = st.vm.regs
+    | .contSpan _ st' shortVm => st'.vm.regs = st.vm.regs ∧ ∀ k, (shortVm k).regs = st.vm.regs
+    | .halt _ vm' => vm'.regs = st.vm.regs
+    | .haltSpan _ _ vm' shortVm => vm'.regs = st.vm.regs ∧ ∀ k, (shortVm k).regs = st.vm.regs := by
+  cases is32 <;>
+    simp only [stepOpView, evalAlu32, evalAlu64, fusedWritesDst, Bool.false_eq_true, ↓reduceIte] <;>
+    (by_cases hc : st.vm.cu - 1 ≤ 0 <;> simp [hc, PackedIrState.clearWins])
 
 private theorem int64_sub_pos_not_le_zero (cu : Int64) (k c : Nat)
     (hge : ¬ cu.toInt < (c : Int)) (hk1 : 1 ≤ k) (hk2 : k ≤ c - 1) :
@@ -2198,6 +2258,8 @@ theorem verifyProgramWithConfig_liftWithRaw_eq_sbpf (ver : Version) (text : Byte
   runPackedIrFuel_liftWithRaw_eq_sbpf prog text
     (verifyProgramWithConfig_liftExactRaw ver text entryPc cfg prog h hslots) sys fuel vm
 
+#trjitt_verify_axioms stepOpView_fusedCmpBranch_eq_pair
+#trjitt_verify_axioms stepOpView_fusedCmpBranch_and_regs
 #trjitt_verify_axioms checkWindow_valid
 #trjitt_verify_axioms execFastWinLoad_eq_load
 #trjitt_verify_axioms execFastWinStore_eq_store

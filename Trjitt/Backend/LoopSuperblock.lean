@@ -17,14 +17,12 @@ def guarded : SliceKind → Bool
   | .plain => false
   | _ => true
 
-private def safeAlu (a : AluOp) : Bool :=
+def safeAlu (a : AluOp) : Bool :=
   a != .div && a != .mod && a != .sdiv && a != .smod && a != .uhmul && a != .shmul
 
-/-- A fused latch writes its ALU destination even though it ends a block. -/
-def written (op : IrOpView) : UInt16 :=
-  match op with
-  | .fusedCmpBranch _ _ _ _ dst .. => IrOpView.regBit dst
-  | _ => op.defRegMask
+/-- Guest registers an operation writes. A fused latch writes its ALU destination unless it is
+    the test `and`; `IrOpView.defRegMask` records exactly that. -/
+def written (op : IrOpView) : UInt16 := op.defRegMask
 
 def keeps (op : IrOpView) (g : WindowGuardPlan) : Bool :=
   g.baseReg.toNat < 10 && g.winSlot.toNat < 2 && !g.clobbersHostReg &&
@@ -37,14 +35,14 @@ def preserves (k : SliceKind) (op : IrOpView) : Bool :=
   | .guarded1 a => keeps op a
   | .guarded2 a b => a.winSlot != b.winSlot && keeps op a && keeps op b
 
-private def supported (allowMemory : Bool) : IrOpView → Bool
+def supported (allowMemory : Bool) : IrOpView → Bool
   | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. => allowMemory
   | .nop .. | .endian .. | .lddw .. | .fastFrameLoad .. | .fastFrameStoreReg ..
   | .fastFrameStoreImm .. => true
   | .alu64Imm a .. | .alu32Imm a .. | .alu64Reg a .. | .alu32Reg a .. => safeAlu a
   | _ => false
 
-private def dest? (pc : Nat) : IrOpView → Option Nat
+def dest? (pc : Nat) : IrOpView → Option Nat
   | .jcc64Imm _ _ off _ | .jcc32Imm _ _ off _
   | .jcc64Reg _ _ _ off | .jcc32Reg _ _ _ off => some (jumpTargetPc pc off)
   | .fusedCmpBranch _ _ a _ _ _ off .. =>
@@ -154,37 +152,88 @@ structure Trip (S : PackedSemantics) (ir : PackedIrProg) (sys : SyscallHandler)
   debit : b.vm.cu.toInt = a.vm.cu.toInt - cost
   run : ∀ rest, S.runState ir sys (fuel + rest) a = S.runState ir sys rest b
 
-/-- Compose simulations of successive copies. The entry relation may include
-    a live pointer and may differ at every label. The last copy can exit. -/
-theorem four_trips {σ : Type} {M : HostMachine σ} {S : PackedSemantics}
-    {ir : PackedIrProg} {sys : SyscallHandler} {cost : UInt32}
-    {f₀ f₁ f₂ f₃ : Nat} {a b c d e : PackedIrState}
-    (small : cost ≤ 0x1fffffff) (budget : (threshold cost).toNat ≤ a.vm.cu.toInt)
-    (t₀ : Trip S ir sys cost.toNat f₀ a b) (t₁ : Trip S ir sys cost.toNat f₁ b c)
-    (t₂ : Trip S ir sys cost.toNat f₂ c d) (t₃ : Trip S ir sys cost.toNat f₃ d e)
+/-- Successive copies related by `T`, with their summed fuel. -/
+inductive Trips (T : Nat → PackedIrState → PackedIrState → Prop) :
+    Nat → Nat → PackedIrState → PackedIrState → Prop
+  | nil (a : PackedIrState) : Trips T 0 0 a a
+  | cons {j f g : Nat} {a b e : PackedIrState} : T f a b → Trips T j g b e →
+      Trips T (j+1) (f+g) a e
+
+/-- Consecutive trips are one trip that debits their sum. -/
+theorem Trips.trip {S : PackedSemantics} {ir : PackedIrProg} {sys : SyscallHandler}
+    {cost : Nat} {T : Nat → PackedIrState → PackedIrState → Prop} {j f : Nat}
+    {a e : PackedIrState} (run : Trips T j f a e)
+    (trip : ∀ f x y, T f x y → Trip S ir sys cost f x y) : Trip S ir sys (j * cost) f a e := by
+  induction run with
+  | nil a =>
+    exact ⟨by rw [Nat.zero_mul]; exact (Int.sub_zero _).symm, fun rest => by rw [Nat.zero_add]⟩
+  | cons t _ ih =>
+    have one := trip _ _ _ t
+    refine ⟨?_, fun rest => ?_⟩
+    · rw [ih.debit, one.debit, Nat.succ_mul]
+      omega
+    · rw [Nat.add_assoc, one.run, ih.run]
+
+/-- Compose simulations of the copies that re-enter, starting at label `i`.
+    The entry relation may include a live pointer and may differ at every
+    label. Units for the remaining copies fund each of them. -/
+theorem Trips.sim {σ : Type} {M : HostMachine σ} {S : PackedSemantics}
+    {ir : PackedIrProg} {sys : SyscallHandler} {cost n : Nat}
+    {T : Nat → PackedIrState → PackedIrState → Prop} {j f : Nat} {a e : PackedIrState}
+    (run : Trips T j f a e) (trip : ∀ f x y, T f x y → Trip S ir sys cost f x y)
     (R : Nat → PackedIrState → σ → Prop)
-    (one : ∀ i x y f s, i < copies.length → Trip S ir sys cost.toNat f x y →
+    (one : ∀ i x y f s, i < n → T f x y → (cost : Int) ≤ x.vm.cu.toInt → R i x s →
+      ∃ k t, StepN M k s t ∧ R (i+1) y t)
+    {i : Nat} {s : σ} (few : i + j ≤ n) (budget : ((j * cost : Nat) : Int) ≤ a.vm.cu.toInt)
+    (start : R i a s) :
+    (∃ k t, StepN M k s t ∧ R (i+j) e t) ∧
+    e.vm.cu.toInt = a.vm.cu.toInt - (j * cost : Nat) ∧
+    ∀ rest, S.runState ir sys (f + rest) a = S.runState ir sys rest e := by
+  induction run generalizing i s with
+  | nil a =>
+    refine ⟨⟨0, s, .zero s, start⟩, ?_, fun rest => ?_⟩
+    · rw [Nat.zero_mul]
+      exact (Int.sub_zero _).symm
+    · rw [Nat.zero_add]
+  | @cons j f g a b e t _ ih =>
+    rw [Nat.succ_mul] at budget ⊢
+    have debit := (trip _ _ _ t).debit
+    obtain ⟨_, _, p, r⟩ := one i _ _ _ _ (by omega) t (by omega) start
+    obtain ⟨⟨_, _, q, fin⟩, cu, go⟩ := ih (i := i+1) (by omega) (by omega) r
+    refine ⟨⟨_, _, p.trans q, ?_⟩, by omega, fun rest => ?_⟩
+    · rw [show i + (j+1) = i + 1 + j by omega]
+      exact fin
+    · rw [Nat.add_assoc, (trip _ _ _ t).run, go]
+
+/-- The threshold funds every prefix of the batch, so no copy after the
+    guard needs its own check, and a shorter prefix still funds the next. -/
+theorem trips_sim {σ : Type} {M : HostMachine σ} {S : PackedSemantics}
+    {ir : PackedIrProg} {sys : SyscallHandler} {cost : UInt32}
+    {T : Nat → PackedIrState → PackedIrState → Prop} {j f : Nat} {a e : PackedIrState}
+    (small : cost ≤ 0x1fffffff) (budget : (threshold cost).toNat ≤ a.vm.cu.toInt)
+    (run : Trips T j f a e) (few : j ≤ copies.length)
+    (trip : ∀ f x y, T f x y → Trip S ir sys cost.toNat f x y)
+    (R : Nat → PackedIrState → σ → Prop)
+    (one : ∀ i x y f s, i < copies.length → T f x y →
       (cost.toNat : Int) ≤ x.vm.cu.toInt → R i x s →
       ∃ k t, StepN M k s t ∧ R (i+1) y t)
     {s : σ} (start : R 0 a s) :
-    (∃ k t, StepN M k s t ∧ R 4 e t) ∧
-    e.vm.cu.toInt = a.vm.cu.toInt - 4 * cost.toNat ∧
-    ∀ rest, S.runState ir sys (f₀ + (f₁ + (f₂ + (f₃ + rest)))) a =
-      S.runState ir sys rest e := by
-  rw [(threshold_exact cost small).1, show copies.length = 4 from rfl] at budget
-  have h₀ := t₀.debit
-  have h₁ := t₁.debit
-  have h₂ := t₂.debit
-  have h₃ := t₃.debit
-  obtain ⟨_, _, p, r₁⟩ := one 0 _ _ _ _ (by decide) t₀ (by omega) start
-  obtain ⟨_, _, q, r₂⟩ := one 1 _ _ _ _ (by decide) t₁ (by omega) r₁
-  obtain ⟨_, _, r, r₃⟩ := one 2 _ _ _ _ (by decide) t₂ (by omega) r₂
-  obtain ⟨_, _, u, fin⟩ := one 3 _ _ _ _ (by decide) t₃ (by omega) r₃
-  refine ⟨⟨_, _, ((p.trans q).trans r).trans u, fin⟩, by omega, ?_⟩
-  intro rest
-  rw [t₀.run, t₁.run, t₂.run, t₃.run]
+    (∃ k t, StepN M k s t ∧ R j e t) ∧
+    e.vm.cu.toInt = a.vm.cu.toInt - (j * cost.toNat : Nat) ∧
+    (j < copies.length → (cost.toNat : Int) ≤ e.vm.cu.toInt) ∧
+    ∀ rest, S.runState ir sys (f + rest) a = S.runState ir sys rest e := by
+  rw [(threshold_exact cost small).1] at budget
+  have fits := Nat.mul_le_mul_right cost.toNat few
+  obtain ⟨host, cu, go⟩ := run.sim trip R one (i := 0) (by omega) (by omega) start
+  rw [Nat.zero_add] at host
+  refine ⟨host, cu, fun more => ?_, go⟩
+  have next := Nat.mul_le_mul_right cost.toNat (Nat.succ_le_of_lt more)
+  rw [Nat.succ_mul] at next
+  omega
 
 #trjitt_verify_axioms threshold_exact
-#trjitt_verify_axioms four_trips
+#trjitt_verify_axioms Trips.trip
+#trjitt_verify_axioms Trips.sim
+#trjitt_verify_axioms trips_sim
 
 end Trjitt.Backend.LoopSuperblock

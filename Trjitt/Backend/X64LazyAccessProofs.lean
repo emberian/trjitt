@@ -1587,7 +1587,7 @@ theorem probeCall_reaches_entry (prof : Profile) (arena : NativeArena) (buf : By
       loadedX64_of_same_mem_pkru hload hmemA hpkA
     refine (step_x64CallResolved prof sA buf arena.codeSpan.base _ probeAddr arena.hostSpSpan spOff
       hloadA htf' hac' (by rw [hth, hth0]; exact hshstk) hpermA hsp_lo hsp_hi hspA hripA
-      hcode.call).mono fun s1 ⟨hproc1, hth1, hpk1, hrip1, htf1, hac1, hgpr1⟩ => ?_
+      hcode.call).mono fun s1 ⟨hproc1, hth1, hpk1, hrip1, htf1, hac1, hgpr1, _⟩ => ?_
     have hmem1 : s1.proc.mm.mem = writeBytes sA.proc.mm.mem
         (Addr.add arena.hostSpSpan.base (spOff - 8))
         (ZellicX86.toBytesLE (Addr.add arena.codeSpan.base (probeRetOff b reg minOff spanArg args o)) 8) := by

@@ -1066,7 +1066,7 @@ private theorem x64Saved_interval_bound {cb : CodeBuf} (hwf : X64RelaxFixupsWf c
     have hhiB : cb.fixups[x64Cutoff cb hi - 1]!.1.toNat + 4 ≤ hi := hbLt (x64Cutoff cb hi - 1) (by omega)
     omega
 
-private theorem x64SavedUpTo_le_self {cb : CodeBuf} (hwf : X64RelaxFixupsWf cb)
+theorem x64SavedUpTo_le_self {cb : CodeBuf} (hwf : X64RelaxFixupsWf cb)
     (targetOffs : Array UInt32) (off : Nat) :
     x64SavedUpTo cb targetOffs off ≤ off := by
   have h := (x64Saved_interval_bound hwf targetOffs (lo := 0) (hi := off) (Nat.zero_le _)
@@ -1880,7 +1880,7 @@ private theorem byteToU8_ofNat_u8_eq (b : UInt8) : byteToU8 (BitVec.ofNat 8 b.to
 
 private theorem byteToU8_int8 (d : Int8) : byteToU8 d.toBitVec = d.toUInt8 := rfl
 
-private theorem le32i_map_byteToU8_eq (d : Int32) :
+theorem le32i_map_byteToU8_eq (d : Int32) :
     (Trjitt.Emit.X64Encoder.le32i d).map byteToU8 = CodeBuf.i32LEBytes d := by
   unfold Trjitt.Emit.X64Encoder.le32i Trjitt.Emit.X64Encoder.le32 CodeBuf.i32LEBytes CodeBuf.u32LEBytes
   simp only [List.map_cons, List.map_nil]

@@ -181,7 +181,7 @@ theorem clobbersX64Rcx_eq_machOpClobbersWin1 (op : IrOpView) :
 
 /-! ### Zero-Allocation Raw Slot Metadata & Tail-Recursive Slice/Fault Planners -/
 
-@[inline] private def rawLoAt (ir : PackedIrProg) (pc : Nat) : UInt64 :=
+@[inline] def rawLoAt (ir : PackedIrProg) (pc : Nat) : UInt64 :=
   let b := 16 * pc
   if b + 16 ≤ ir.slots.size then FastByteSlab.baReadU64LE ir.slots b else 0
 
@@ -189,7 +189,7 @@ theorem clobbersX64Rcx_eq_machOpClobbersWin1 (op : IrOpView) :
   let b := 16 * pc
   if b + 16 ≤ ir.slots.size then FastByteSlab.baReadU64LE ir.slots (b + 8) else 0
 
-@[inline] private def rawStrideOf (lo : UInt64) : Nat :=
+@[inline] def rawStrideOf (lo : UInt64) : Nat :=
   let tag := IrOpView.byte0 lo
   if tag == 6 || tag == 28 then 2
   else if tag ≥ 29 then
@@ -197,7 +197,7 @@ theorem clobbersX64Rcx_eq_machOpClobbersWin1 (op : IrOpView) :
     if sp.toNat == 0 then 1 else sp.toNat
   else 1
 
-@[inline] private def rawMaxCuOf (lo : UInt64) : Nat :=
+@[inline] def rawMaxCuOf (lo : UInt64) : Nat :=
   let tag := IrOpView.byte0 lo
   if tag == 19 then
     let c := IrOpView.byte1 lo
@@ -279,7 +279,7 @@ theorem clobbersX64Rcx_eq_machOpClobbersWin1 (op : IrOpView) :
   else false
 
 /-- Pure scalar pass computing `blockMaxCu` for `[cur, endPc)` (`0` heap allocations). -/
-private def sumBlockMaxCuLoop (ir : PackedIrProg) : Nat → Nat → Nat → Nat → Nat
+def sumBlockMaxCuLoop (ir : PackedIrProg) : Nat → Nat → Nat → Nat → Nat
   | 0, _, _, cuAcc => cuAcc
   | fuel + 1, cur, endPc, cuAcc =>
     if cur < endPc then
@@ -427,7 +427,7 @@ def linearDeoptEnd (ir : PackedIrProg) (sp ep : Nat) : Nat :=
 
 /-- CPS zero-tuple `.fastWin*` / paired-window classifier (`0` 6-tuple `Prod` allocations,
     `0` `IrOpView` boxes; compiles to unboxed LCNF join points). -/
-@[inline] private def fastWinInfoRawCPS {α : Type} (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
+@[inline] def fastWinInfoRawCPS {α : Type} (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
     (onHit : UInt8 → Bool → Reg → Int32 → UInt32 → α) (onMiss : Unit → α) : α :=
   let tag := IrOpView.byte0 lo
   if tag == 25 then
@@ -476,7 +476,7 @@ def linearDeoptEnd (ir : PackedIrProg) (sp ep : Nat) : Nat :=
   else onMiss ()
 
 /-- Raw-word check for standalone `.pubkeyEqBranch` macro slice (`0` `IrOpView` boxes on miss). -/
-@[inline] private def pubkeySliceRaw? (ir : PackedIrProg) (pc : Nat) (id : UInt32) (lo : UInt64) :
+@[inline] def pubkeySliceRaw? (ir : PackedIrProg) (pc : Nat) (id : UInt32) (lo : UInt64) :
     Option SliceKind :=
   if IrOpView.byte0 lo ≥ 29 && MacroKind.ofU8 (IrOpView.byte1 lo) == .pubkeyEqBranch then
     let lo3 := rawLoAt ir (pc + 3)
@@ -498,7 +498,7 @@ def linearDeoptEnd (ir : PackedIrProg) (sp ep : Nat) : Nat :=
 
 /-- Tail-recursive plain-slice scanner (`0` `MProd`s, `0` heap allocations; returns packed
     `(slEndPc : UInt32, slCu : UInt32)` in a single unboxed `UInt64` register). -/
-private def buildPlainSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
+def buildPlainSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
     Nat → Nat → UInt32 → UInt64
   | 0, jCur, slCu =>
     let slEndPc : UInt32 := if jCur < ep then jCur.toUInt32 else endPc
@@ -521,7 +521,7 @@ private def buildPlainSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) 
       (endPc.toUInt64 <<< 32) ||| slCu.toUInt64
 
 /-- Finalize one guarded slice from unboxed scalar state and push onto `sls` (`0` tuple boxes). -/
-@[inline] private def finishGuardedSlicePush (ep : Nat) (endPc : UInt32)
+@[inline] def finishGuardedSlicePush (ep : Nat) (endPc : UInt32)
     (jCur : Nat) (slStartPc slCuBefore slCu myDeopt : UInt32)
     (sls : Array MachSlice)
     (g0Ws : UInt8) (g0Wr : Bool) (g0Base : Reg) (g0Min : Int32) (g0Span : UInt32)
@@ -548,7 +548,7 @@ private def buildPlainSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) 
 
 /-- Standalone structurally-recursive unboxed-scalar guarded-slice scanner (`0` `MProd`s,
     `0` `PSigma`s, `0` intermediate `WindowGuardPlan` boxes, `0` return tuples). -/
-private def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
+def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
     (slStartPc slCuBefore myDeopt : UInt32) (sls : Array MachSlice) :
     Nat → Nat →
     UInt8 → Bool → Reg → Int32 → UInt32 → Bool →
@@ -796,7 +796,7 @@ private theorem buildOneMachBlock_bounds (ir : PackedIrProg) (cfg : CfgSummary)
 
 /-- Structurally-recursive loop over `cfg`'s basic blocks enforcing `MachPlanWf.blocks_cov`
     directly by construction (zero `CfgWf` precondition needed!). -/
-private def buildMachBlocksLoop (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+def buildMachBlocksLoop (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
     Nat → Nat → Array MachBlock → Array ColdOocBlockDesc → Array FaultDesc → UInt32 →
     Array MachBlock × Array ColdOocBlockDesc × Array FaultDesc × UInt32
   | 0, _, blks, oocs, faults, nextDeopt => (blks, oocs, faults, nextDeopt)
@@ -1208,7 +1208,7 @@ private theorem finishGuardedSlicePush_pos (ep : Nat) (endPc : UInt32)
   simp only [Array.size_push]
   omega
 
-private theorem fastWinInfoRawCPS_prop {α : Type} (P : α → Prop) (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
+theorem fastWinInfoRawCPS_prop {α : Type} (P : α → Prop) (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
     (onHit : UInt8 → Bool → Reg → Int32 → UInt32 → α) (onMiss : Unit → α)
     (hHit : ∀ a b c d e, P (onHit a b c d e)) (hMiss : P (onMiss ())) :
     P (fastWinInfoRawCPS ir pc lo onHit onMiss) := by
@@ -1694,10 +1694,10 @@ namespace X64Stream
 
 abbrev Header := ColdOocBlockDesc
 
-private def header (b : MachBlock) : Header :=
+def header (b : MachBlock) : Header :=
   ⟨b.blockId, b.startPc, b.endPc, b.blockMaxCu⟩
 
-private def localSlice (s : MachSlice) : MachSlice :=
+def localSlice (s : MachSlice) : MachSlice :=
   { s with kind := match s.kind with
     | .plain => .plain
     | .guarded1 g => .guarded1 { g with coldDeoptSliceId := 0 }
@@ -1705,11 +1705,11 @@ private def localSlice (s : MachSlice) : MachSlice :=
 
 /-- A single plain slice carries exactly the enclosing block bounds.
     The emitter and register planner can iterate those bounds directly. -/
-private def compactSlices (s e : UInt32) (xs : Array MachSlice) : Array MachSlice :=
+def compactSlices (s e : UInt32) (xs : Array MachSlice) : Array MachSlice :=
   if xs.size == 1 && xs[0]!.kind == .plain && xs[0]!.startPc == s &&
      xs[0]!.endPc == e && xs[0]!.cuConsumedBefore == 0 then #[] else xs
 
-private def localBlock (b : MachBlock) : MachBlock :=
+def localBlock (b : MachBlock) : MachBlock :=
   { b with liveIn := 0x07ff, liveOut := 0x07ff, slices := compactSlices b.startPc b.endPc (b.slices.map localSlice) }
 
 private def recover (ir : PackedIrProg) (h : Header) : MachBlock :=

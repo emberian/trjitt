@@ -238,6 +238,13 @@ inductive IrOpView where
                      (r0 r1 r2 r3 : UInt8) (arg0 arg1 : UInt32)
   deriving Repr, BEq, DecidableEq, Inhabited
 
+/-- Whether the ALU half of a `fusedCmpBranch` commits its result to `dst`. `and` is a pure bit
+    test: its result decides the branch and `dst` keeps its value. Every other op writes `dst`,
+    exactly as the two-instruction sequence it replaces. -/
+@[inline] def fusedWritesDst : AluOp → Bool
+  | .and => false
+  | _ => true
+
 namespace IrOpView
 
 /-- Lift a verified sBPF `Insn` into its canonical `IrOpView`. -/

@@ -338,6 +338,7 @@ import Trjitt.Backend.Arm64CallLinks
 import Trjitt.Backend.Arm64ImageData
 import Trjitt.Backend.Arm64OracleHost
 import Trjitt.Backend.Arm64DriverLayout
+import Trjitt.Backend.Arm64ProgramSim
 import Trjitt.Backend.X64TotalSim
 import Trjitt.Backend.X64SysKit
 import Trjitt.Backend.X64SyscallHost

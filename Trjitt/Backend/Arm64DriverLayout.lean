@@ -281,6 +281,7 @@ theorem loop_split {τ : Type} (g : Nat → τ → τ) : ∀ (m n i : Nat) (t : 
 
 /-- Block `i`, as emitted from `t`. -/
 structure BlockAt (isl : Arm64Island) (i : Nat) (t : HotSt) : Prop where
+  inside : i < isl.endBlk
   wf   : CodeBufFixupsWf t.buf
   al   : t.buf.bytes.size % 4 = 0
   /-- Its id is bound to its first word. -/
@@ -289,6 +290,8 @@ structure BlockAt (isl : Arm64Island) (i : Nat) (t : HotSt) : Prop where
   ids  : (blockNext ir plan isl.islandId isl.endBlk i t).offs.size < 2 ^ 32
   /-- The stubs of the faults its slots can take are in place. -/
   faults : ∀ x ∈ (blockSlots ir plan isl.islandId i t).faults.toList, FaultAt ir plan isl.islandId x
+  /-- The next block of the island follows it. -/
+  next : i + 1 < isl.endBlk → (fin ir plan).2[i + 1]! = (blockNext ir plan isl.islandId isl.endBlk i t).buf.bytes.size.toUInt32
   /-- So is its out-of-compute exit. -/
   ooc  : plan.blocks[i]!.blockMaxCu > 0 → OocAt ir plan isl.islandId (t.offs.size.toUInt32, descOf plan i)
 
@@ -345,7 +348,7 @@ theorem hot_mono (isl : UInt32) (stop : Nat) : ∀ (n k : Nat) (t : HotSt),
 structure Mid (s : ColdSt) (isl : Arm64Island) : Prop where
   good : Good s
   lo   : plan.blocks.size + 29 ≤ s.offs.size
-  next : ∀ X, plan.blocks.size ≤ X → X < (islandNext ir plan s isl).offs.size → Goes X (islandNext ir plan s isl) (Arm64Driver.cold ir plan)
+  next : ∀ X, plan.blocks.size ≤ X → X < (islandNext ir plan s isl).offs.size → Goes X (islandNext ir plan s isl) (cold ir plan)
   foot : Good (footer ir plan s isl)
   small : (islandNext ir plan s isl).buf.bytes.size < 2 ^ 32
   ids  : (hot ir plan isl s.buf s.offs).offs.size < 2 ^ 32
@@ -371,20 +374,20 @@ theorem Fits.blocks : plan.blocks.size + 29 < 2 ^ 32 := by
   have h4 : (finish ir plan (cold ir plan)).2.size < 2 ^ 32 := F.ids
   omega
 
-theorem Fits.cold : Good (cold ir plan) := by
+theorem Fits.coldGood : Good (cold ir plan) := by
   have g := cold_goes ir plan (by have := F.blocks; omega)
-  have h := Nat.lt_of_le_of_lt (finish_le ir plan (Arm64Driver.cold ir plan)).1 F.code
+  have h := Nat.lt_of_le_of_lt (finish_le ir plan (cold ir plan)).1 F.code
   exact g.good h (start_good ir plan (Nat.lt_of_le_of_lt g.keeps.buf.le h))
 
 /-- **What is emitted before the tail stays.** -/
 theorem Fits.ends {X : Nat} (hX : X < plan.blocks.size ∨ plan.blocks.size + 29 ≤ X) :
-    Ends X (cur (Arm64Driver.cold ir plan)) (fin ir plan) := by
-  have g := F.cold
+    Ends X (cur (cold ir plan)) (fin ir plan) := by
+  have g := F.coldGood
   exact ends_finish ir plan (fun k hk => fid_ne plan hk F.blocks hX) _ (by rw [g.table]; omega) (by rw [g.pure]; omega) g.step
 
 /-- From any state on the way to `cold`, by a step that binds `id` where it stands. -/
 theorem Fits.thru {g : ColdSt → ColdSt} {id : Nat} (hid : id < plan.blocks.size ∨ plan.blocks.size + 29 ≤ id) {s : ColdSt} (hs : Good s)
-    (hb : (g s).offs[id]! = s.buf.bytes.size.toUInt32) (hz : id < (g s).offs.size) (h : Goes id (g s) (Arm64Driver.cold ir plan)) : Thru ir plan g id := by
+    (hb : (g s).offs[id]! = s.buf.bytes.size.toUInt32) (hz : id < (g s).offs.size) (h : Goes id (g s) (cold ir plan)) : Thru ir plan g id := by
   have e := h.keeps.ends.trans (F.ends hid)
   exact ⟨s, hs, (e.offs.keep F.ids hz).trans hb, e.ext F.code, h.table, h.pure⟩
 
@@ -435,33 +438,26 @@ theorem Fits.oocAt {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {x :
   have z3 : x.1.toNat < (oocNext ir plan isl.islandId p x).offs.size := Nat.lt_of_lt_of_le z1 hg.keeps.offs.size
   have p5 := p4.trans (M.next _ (by omega) (Nat.lt_of_lt_of_le z3 p4.keeps.offs.size))
   have hsz : (oocNext ir plan isl.islandId p x).offs.size < 2 ^ 32 :=
-    Nat.lt_of_le_of_lt p5.keeps.offs.size (Nat.lt_of_le_of_lt (finish_le ir plan (Arm64Driver.cold ir plan)).2 F.ids)
+    Nat.lt_of_le_of_lt p5.keeps.offs.size (Nat.lt_of_le_of_lt (finish_le ir plan (cold ir plan)).2 F.ids)
   exact F.thru (.inr (by omega)) (p1.good (Nat.lt_of_le_of_lt (Nat.le_trans hg.keeps.buf.le p4.keeps.buf.le) M.small) M.foot)
     (ooc_binds ir plan isl.islandId p x z1 hsz) z3 p5
 
-/-- **Every planned block is in the final image**, with its header, its slots and its stubs. -/
-theorem block_at {i : Nat} (hi : i < plan.blocks.size) : ∃ isl t, BlockAt ir plan isl i t := by
+/-- In front of block `i` of an island entered at `s`. -/
+def inIsland (s : ColdSt) (isl : Arm64Island) (i : Nat) : HotSt :=
+  loop (blockNext ir plan isl.islandId isl.endBlk) isl.startBlk (i - isl.startBlk) ⟨s.buf, s.offs, #[], #[]⟩
+
+theorem Fits.inIsland {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {i : Nat} (a1 : isl.startBlk ≤ i) (a2 : i < isl.endBlk)
+    (a5 : isl.endBlk ≤ plan.blocks.size) (a4 : Goes i (islandNext ir plan s isl) (cold ir plan)) :
+    let t := Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i
+    CodeBufFixupsWf t.buf ∧ t.buf.bytes.size % 4 = 0 ∧ (fin ir plan).2[i]! = t.buf.bytes.size.toUInt32 ∧
+    CodeBufExtends (blockNext ir plan isl.islandId isl.endBlk i t).buf (fin ir plan).1 ∧
+    (blockNext ir plan isl.islandId isl.endBlk i t).offs.size < 2 ^ 32 ∧
+    (∀ x ∈ (blockSlots ir plan isl.islandId i t).faults.toList, FaultAt ir plan isl.islandId x) ∧
+    (plan.blocks[i]!.blockMaxCu > 0 → OocAt ir plan isl.islandId (t.offs.size.toUInt32, descOf plan i)) := by
+  intro t
   have hB := F.blocks
-  obtain ⟨isl, s, a1, a2, a5, a3, a4⟩ := island_of ir plan (parts_chain ir plan _) (Nat.zero_le i) hi (by omega) (start ir plan)
-  rw [Array.foldl_toList] at a4
-  have a4 : ∀ X, (X < isl.endBlk ∨ plan.blocks.size ≤ X) → (X < (islandNext ir plan s isl).offs.size ∨ 2 ^ 32 ≤ X) →
-      Goes X (islandNext ir plan s isl) (Arm64Driver.cold ir plan) := a4
-  have hc := Nat.lt_of_le_of_lt (finish_le ir plan (Arm64Driver.cold ir plan)).1 F.code
-  have hids := Nat.lt_of_le_of_lt (finish_le ir plan (Arm64Driver.cold ir plan)).2 F.ids
-  have b1 := a4 (2 ^ 32) (.inr (by omega)) (.inr (Nat.le_refl _))
-  have b2 := goes_footer_big ir plan s isl (Nat.le_refl (2 ^ 32))
-  have b3 := goes_hot ir plan (X := 2 ^ 32) s isl (by omega) (.inr (by omega))
-  have c1 := Nat.lt_of_le_of_lt b1.keeps.buf.le hc
-  have c2 := Nat.lt_of_le_of_lt b2.keeps.buf.le c1
-  have c3 := Nat.lt_of_le_of_lt b3.keeps.buf.le c2
-  have gs : Good s := a3.good c3 (start_good ir plan (Nat.lt_of_le_of_lt a3.keeps.buf.le c3))
-  have lo : plan.blocks.size + 29 ≤ s.offs.size := by
-    have := a3.keeps.offs.size
-    rwa [show (cur (start ir plan)).2.size = plan.blocks.size + 29 from Array.size_replicate] at this
-  have M : Mid ir plan s isl := ⟨gs, lo, fun X h1 h2 => a4 X (.inr h1) (.inl h2), b3.good c2 gs, c1,
-    Nat.lt_of_le_of_lt b2.keeps.offs.size (Nat.lt_of_le_of_lt b1.keeps.offs.size hids)⟩
-  -- the block inside its island
-  let t := loop (blockNext ir plan isl.islandId isl.endBlk) isl.startBlk (i - isl.startBlk) ⟨s.buf, s.offs, #[], #[]⟩
+  have gs := M.good
+  have lo := M.lo
   have hh : hot ir plan isl s.buf s.offs = loop (blockNext ir plan isl.islandId isl.endBlk) (i + 1) (isl.endBlk - (i + 1)) (blockNext ir plan isl.islandId isl.endBlk i t) := by
     unfold hot
     rw [show isl.endBlk - isl.startBlk = (i - isl.startBlk) + ((isl.endBlk - (i + 1)) + 1) by omega, loop_split,
@@ -476,15 +472,15 @@ theorem block_at {i : Nat} (hi : i < plan.blocks.size) : ∃ isl t, BlockAt ir p
   have z4 : t.offs.size ≤ (blockNext ir plan isl.islandId isl.endBlk i t).offs.size := kb.offs.size
   have z5 : (blockNext ir plan isl.islandId isl.endBlk i t).offs.size ≤ (hot ir plan isl s.buf s.offs).offs.size := k2.offs.size
   have z6 : (hot ir plan isl s.buf s.offs).offs.size ≤ (islandNext ir plan s isl).offs.size := k3.keeps.offs.size
-  have k4 := a4 i (.inl a2) (.inl (by omega))
-  have k5 := (k2.trans (k3.keeps.trans k4.keeps)).ends.trans (F.ends (.inl hi))
+  have k4 := a4
+  have k5 := (k2.trans (k3.keeps.trans k4.keeps)).ends.trans (F.ends (.inl (by omega)))
   have c4 := Nat.lt_of_le_of_lt k5.le F.code
   have c5 := Nat.lt_of_le_of_lt kb.buf.le c4
   have mono := hot_mono ir plan isl.islandId isl.endBlk (isl.endBlk - (i + 1)) (i + 1) (blockNext ir plan isl.islandId isl.endBlk i t)
   rw [← hh] at mono
   have c6 : (blockNext ir plan isl.islandId isl.endBlk i t).offs.size < 2 ^ 32 := Nat.lt_of_le_of_lt k5.offs.size F.ids
   have hit : i < t.offs.size := by omega
-  refine ⟨isl, t, k1.buf.wf c5 gs.wf, k1.buf.al gs.al, ?_, k5.ext F.code, c6, fun x hx => F.fault M (mono.1 x hx), fun hcu => F.oocAt M (mono.2 _ ?_)⟩
+  refine ⟨k1.buf.wf c5 gs.wf, k1.buf.al gs.al, ?_, k5.ext F.code, c6, fun x hx => F.fault M (mono.1 x hx), fun hcu => F.oocAt M (mono.2 _ ?_)⟩
   · refine (k5.offs.keep F.ids (Nat.lt_of_lt_of_le hit kb.offs.size)).trans ?_
     have ks := keeps_slots ir plan i isl.islandId i (plan.blocks[i]!.endPc.toNat - plan.blocks[i]!.startPc.toNat - 0) 0 (blockHead plan i t)
     have hz : (blockHead plan i t).offs.size = t.offs.size + 2 := by
@@ -505,10 +501,40 @@ theorem block_at {i : Nat} (hi : i < plan.blocks.size) : ∃ isl t, BlockAt ir p
     rw [ite_eq_left hcu, Array.toList_push, set_size]
     exact List.mem_append_right _ (List.mem_singleton.mpr rfl)
 
+/-- **Every planned block is in the final image**, with its header, its slots and its stubs. -/
+theorem block_at {i : Nat} (hi : i < plan.blocks.size) : ∃ isl t, BlockAt ir plan isl i t := by
+  have hB := F.blocks
+  obtain ⟨isl, s, a1, a2, a5, a3, a4⟩ := island_of ir plan (parts_chain ir plan _) (Nat.zero_le i) hi (by omega) (start ir plan)
+  rw [Array.foldl_toList] at a4
+  have a4 : ∀ X, (X < isl.endBlk ∨ plan.blocks.size ≤ X) → (X < (islandNext ir plan s isl).offs.size ∨ 2 ^ 32 ≤ X) →
+      Goes X (islandNext ir plan s isl) (cold ir plan) := a4
+  have hc := Nat.lt_of_le_of_lt (finish_le ir plan (cold ir plan)).1 F.code
+  have hids := Nat.lt_of_le_of_lt (finish_le ir plan (cold ir plan)).2 F.ids
+  have b1 := a4 (2 ^ 32) (.inr (by omega)) (.inr (Nat.le_refl _))
+  have b2 := goes_footer_big ir plan s isl (Nat.le_refl (2 ^ 32))
+  have b3 := goes_hot ir plan (X := 2 ^ 32) s isl (by omega) (.inr (by omega))
+  have c1 := Nat.lt_of_le_of_lt b1.keeps.buf.le hc
+  have c2 := Nat.lt_of_le_of_lt b2.keeps.buf.le c1
+  have c3 := Nat.lt_of_le_of_lt b3.keeps.buf.le c2
+  have gs : Good s := a3.good c3 (start_good ir plan (Nat.lt_of_le_of_lt a3.keeps.buf.le c3))
+  have lo : plan.blocks.size + 29 ≤ s.offs.size := by
+    have := a3.keeps.offs.size
+    rwa [show (cur (start ir plan)).2.size = plan.blocks.size + 29 from Array.size_replicate] at this
+  have M : Mid ir plan s isl := ⟨gs, lo, fun X h1 h2 => a4 X (.inr h1) (.inl h2), b3.good c2 gs, c1,
+    Nat.lt_of_le_of_lt b2.keeps.offs.size (Nat.lt_of_le_of_lt b1.keeps.offs.size hids)⟩
+  have hsz : s.offs.size ≤ (islandNext ir plan s isl).offs.size := Nat.le_trans b3.keeps.offs.size b2.keeps.offs.size
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := F.inIsland M a1 a2 a5 (a4 i (.inl a2) (.inl (by omega)))
+  refine ⟨isl, Arm64Driver.inIsland (ir := ir) (plan := plan) s isl i, a2, h1, h2, h3, h4, h5, h6, fun hn => ?_, h7⟩
+  obtain ⟨-, -, h8, -⟩ := F.inIsland M (show isl.startBlk ≤ i + 1 by omega) hn a5 (a4 (i + 1) (.inl hn) (.inl (by omega)))
+  rw [h8]
+  unfold Arm64Driver.inIsland
+  rw [show i + 1 - isl.startBlk = (i - isl.startBlk) + 1 by omega, loop_split, show isl.startBlk + (i - isl.startBlk) = i by omega]
+  rfl
+
 end Final
 
 end Phases
-#trjitt_verify_axioms Fits.cold
+#trjitt_verify_axioms Fits.coldGood
 #trjitt_verify_axioms block_at
 
 end Trjitt.Backend.Arm64Driver

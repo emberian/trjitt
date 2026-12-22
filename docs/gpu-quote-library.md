@@ -4,23 +4,21 @@ A quote runs one call (a program, its accounts, its instruction data) with up to
 
 16,384 quotes per batch on a Radeon RX 6750 XT, every receipt of every batch checked, 0 mismatches. The swaps carry 16,384 different amounts, each checked against a LiteSVM result for that amount:
 
-| Call | Host-to-host ms | Rate | Device ms | Before (`e51ebda`) |
-|---|---:|---:|---:|---|
-| PumpSwap swap, 7 CPIs | 10.1 | 1.63 M/s | 9.24 | 20.0 ms, 820 k/s |
-| Pump.fun bonding-curve buy, 2 CPIs | 5.81 | 2.82 M/s | 4.90 | 10.8 ms, 1.52 M/s |
-| Whirlpool swap, 2 CPIs, PDA signer | 9.02 | 1.82 M/s | 8.12 | 15.8 ms, 1.04 M/s |
-| Whirlpool swap with a Token-2022 transfer fee, 3 CPIs | 10.1 | 1.62 M/s | 9.22 | 20.0 ms, 817 k/s |
-| `cpi_router`, 2 CPIs | 1.42 | 11.5 M/s | 0.62 | 2.73 ms |
-| `dammHkt7jm` | 5.69 | 2.88 M/s | 4.71 | 7.87 ms |
-| `raydium_cpmm`, PDA search | 4.85 | 3.38 M/s | 3.92 | 6.37 ms |
-| Token-2022 `TransferChecked` with fee | 1.50 | 10.9 M/s | 0.63 | 2.33 ms |
-| SPL Token `TransferChecked` | 0.93 | 17.7 M/s | 0.18 | 1.78 ms |
+| Call | Host-to-host ms | Rate | Device ms | At `f37353a` | At `e51ebda` |
+|---|---:|---:|---:|---|---|
+| PumpSwap swap, 7 CPIs | 9.23 | 1.78 M/s | 8.67 | 10.1 ms, 1.63 M/s | 20.0 ms, 820 k/s |
+| Pump.fun bonding-curve buy, 2 CPIs | 5.02 | 3.26 M/s | 4.64 | 5.81 ms, 2.82 M/s | 10.8 ms, 1.52 M/s |
+| Whirlpool swap, 2 CPIs, PDA signer | 7.17 | 2.29 M/s | 6.67 | 9.02 ms, 1.82 M/s | 15.8 ms, 1.04 M/s |
+| Whirlpool swap with a Token-2022 transfer fee, 3 CPIs | 8.15 | 2.01 M/s | 7.61 | 10.1 ms, 1.62 M/s | 20.0 ms, 817 k/s |
+| `cpi_router`, 2 CPIs | 0.82 | 19.9 M/s | 0.50 | 1.42 ms | 2.73 ms |
+| `dammHkt7jm` | 5.14 | 3.19 M/s | 4.72 | 5.69 ms | 7.87 ms |
+| `raydium_cpmm`, PDA search | 4.27 | 3.84 M/s | 3.72 | 4.85 ms | 6.37 ms |
+| Token-2022 `TransferChecked` with fee | 0.81 | 20.3 M/s | 0.42 | 1.50 ms | 2.33 ms |
+| SPL Token `TransferChecked` | 0.49 | 33.2 M/s | 0.09 | 0.93 ms | 1.78 ms |
 
-Host-to-host times depend on how busy the host is: the load average was 25 to 28 on 24 threads during this pass and 185 during the one before. With a load of 42 to 49 the build before this one took 10.7, 6.1, 9.2 and 10.6 ms. Device times do not move with it.
+Host-to-host times depend on how busy the host is, device times hardly. The load average was 8 to 18 on 24 threads during this pass, 25 to 28 at `f37353a` and 185 at `e51ebda`; the time outside the device was 0.4 to 0.6 ms per batch of swaps, 0.8 to 1.2 and 1.2 to 1.9. On a host as busy as the last, Whirlpool would not make 2.2 M/s.
 
-The goals of this round were 1.5 M/s for PumpSwap, 2.2 for Pump.fun, 2.2 for Whirlpool and 1.6 for Whirlpool with a fee. Whirlpool missed: see [Where the time goes](#where-the-time-goes).
-
-65,536 different amounts in one submission of up to four lane buffers, same checks: PumpSwap 1.46 M/s, Pump.fun 2.64 M/s, Whirlpool 1.92 M/s and with a fee 1.64 M/s (these two in two dispatches).
+65,536 different amounts in one submission, same checks: PumpSwap 1.51 M/s, Pump.fun 2.93 M/s, Whirlpool 2.27 M/s and with a fee 1.96 M/s (these two in two dispatches).
 
 ## Long submissions
 
@@ -30,12 +28,15 @@ A submission larger than one batch keeps two command buffers in flight: while th
 
 | Call | One batch | Long submission |
 |---|---:|---:|
-| Pump.fun buy, distinct amounts | 2.82 M/s | 3.06 M/s |
-| Whirlpool swap, distinct amounts | 1.82 M/s | 1.89 M/s |
-| Whirlpool with fee, distinct amounts | 1.62 M/s | 1.69 M/s |
-| PumpSwap swap, distinct amounts | 1.63 M/s | 1.67 M/s |
+| `cpi_router`, 2 CPIs | 19.9 M/s | 23.7 M/s |
+| `raydium_cpmm`, PDA search | 3.84 M/s | 4.11 M/s |
+| `dammHkt7jm`, 64 captured calls | 3.19 M/s | 3.59 M/s |
+| Pump.fun buy, distinct amounts | 3.26 M/s | 3.32 M/s |
+| Whirlpool swap, distinct amounts | 2.29 M/s | 2.33 M/s |
+| Whirlpool with fee, distinct amounts | 2.01 M/s | 2.08 M/s |
+| PumpSwap swap, distinct amounts | 1.78 M/s | 1.82 M/s |
 
-At `fe884ce`, before the changes behind these numbers, and not repeated since: `dammHkt7jm` 2.57 M/s, `raydium_cpmm` 2.79 M/s, `cpi_router` 8.0 M/s and Token-2022 with fee 11.9 M/s in long submissions, and the following.
+At `fe884ce`, not repeated since:
 
 The same through the simulation engine's [Gear 3](provider-simulation-engine.md#gear-3-the-gpu), which answers for the whole transaction. 65,536 quotes, each compared with the CPU's result:
 
@@ -75,7 +76,7 @@ arguments in -> build lanes -> R x (scheduler -> every stage at once, indirect) 
 
 Lanes are 32-wide groups with their memory interleaved. A lane waits for exactly one stage: the interpreter, one of the compiled pipelines, the crypto service or the CPI service. The scheduler lists, per stage, the groups that hold a lane waiting for it, and the stages are dispatched indirectly from those lists. A finished group costs nothing, and all stages of a round run concurrently. If lanes remain after R rounds the host submits more.
 
-**Reset.** Every store into a lane's stack or heap marks a chunk in a mask kept with the lane (256 bits for the stack, 32 for the heap). The next batch zeroes exactly the marked chunks, 256 bytes each for a stack of up to 64 KiB. Compiled code knows the offset of every `r10`-relative store and marks the chunks a superblock's stores hit with one constant.
+**Reset.** Every store into a lane's stack or heap marks a chunk in a mask kept with the lane (512 bits for the stack, 32 for the heap). The next batch zeroes exactly the marked chunks, 128 bytes each for a stack of up to 64 KiB. Compiled code knows the offset of every `r10`-relative store and marks the chunks a superblock's stores hit with one constant.
 
 | | Stack and heap per lane | Cleared per lane | Reset and lane build, 16,384 lanes | Zero-fill and lane build before |
 |---|---:|---:|---:|---:|
@@ -95,6 +96,8 @@ What a stage looks like follows from what costs time in it:
 * A superblock runs on through a branch into the successor the profile saw more often, and leaves for the other by a side exit. In a real stage entering a block costs about 94 ns of latency, as much as two dozen additions.
 * A block, and a function, is found by halving the sequence of blocks instead of testing one after the other. Functions have up to 160 blocks.
 * The recording also notes which memory region each load and store used. Nearly all only ever use one, and get a check of a few instructions for that region alone. Another address is a miss, which the interpreter serves.
+* The compiler's 128-bit multiplication and Rust's `memcmp`, `memcpy` and `memset` functions are recognized by their instructions and done without entering them. They are 355 of the 736 calls of a Whirlpool swap. Registers, stack slots and units come out as the call would leave them.
+* A stage keeps no reset mask in registers. It ORs its marks into the lane's header with an atomic that nothing waits for. Carrying the eight registers of the mask through every block, and choosing one at every mark, had cost up to 2.4 % of a batch, and twice as many registers for a finer mask 6 to 12 %.
 * The last input segment and the innermost call record stay in registers, so most returns load nothing.
 * Registers decide how many waves a SIMD holds, and 16,384 lanes are 6.4 waves on each of this GPU's. An early version of this change used 160 registers per lane instead of 128, held six waves, and three stages took 1.5 times as long. So whatever one program or one context fixes is a constant in a stage, and `r10` is computed from the call depth.
 
@@ -117,13 +120,14 @@ Checking the caller's account headers at every CPI only looks at accounts whose 
 **Token transfers in place.** Most CPIs of these swaps are one token transfer. The CPI service does it without running the callee when all of this holds:
 
 * The callee is one of two programs by the SHA-256 of its ELF and by its address: the SPL Token and Token-2022 builds that were on mainnet in slot 482,653,434.
-* The instruction is `TransferChecked`, or `Transfer` for SPL Token, on a template's own accounts; source and destination differ, both are writable and belong to the program; the authority signs and is not a multisig.
-* The mint is read-only and has no extension besides the transfer fee, a close authority and metadata. The token accounts have none besides the immutable-owner mark and the withheld fee.
-* In the lane, both accounts are initialized, not frozen, of this mint; the source belongs to the authority and has no delegate; the balances suffice.
+* The instruction is `TransferChecked`, or `Transfer` for SPL Token, on a template's own accounts; source and destination differ, both are writable and belong to the program; the authority signs, is not a multisig, and is the owner of the source or the mint's permanent delegate.
+* The mint is read-only, and none of its extensions has a say in this transfer other than the fee. A pausable mint is not paused; a transfer hook entry names no program. A transfer never looks at a close authority, a confidential-transfer mint entry, the default account state, interest, scaled amounts, metadata, groups and the pointers to them. Any other extension, and any future one, runs the program.
+* The token accounts have no extension besides the immutable-owner and pausable marks, the withheld fee, and a hook flag that is not set.
+* In the lane, both accounts are initialized, not frozen, of this mint; the source has the owner it had in the template and no delegate; the balances suffice.
 
-Anything else runs the program, which then succeeds or fails as it does. The units are not written down in the library. The first calls through a CPI layout run the program, and the service compares each with what the short cut would have done: every word the callee may have written, and the units. The host turns the short cut on for a layout and class of amount only if all of them agreed, and off for good after one disagreement. What the units depend on was measured with 32,768 amounts of every magnitude below 2^48 against seven fee schedules (`--suites k`): the fee's division takes a different path when its dividend is no longer than 10,000 in bits, so those amounts, 0, a fee exactly at its maximum, and amounts from 2^48 on always run the program. `options.no_inline_transfers` turns this and the next short cut off.
+Anything else runs the program, which then succeeds or fails as it does. The units are not written down in the library. The first calls through a CPI layout run the program, and the service compares each with what the short cut would have done: every word the callee may have written, and the units. The host turns the short cut on for a layout and class of amount only if all of them agreed, and off for good after one disagreement. What the units depend on was measured with 32,768 amounts of every magnitude below 2^48 against seven fee schedules (`--suites k`; three more schedules on a mint with every idle extension cost the same within a class): the fee's division takes a different path when its dividend is no longer than 10,000 in bits, so those amounts, 0, a fee exactly at its maximum, and amounts from 2^48 on always run the program. `options.no_inline_transfers` turns this and the next short cut off.
 
-The Token-2022 mint of the Whirlpool swap has a permanent delegate, a transfer hook entry and a pause switch, so that transfer runs the program in both Whirlpool rows.
+Mainnet mints of issuers with compliance duties carry most of these extensions switched off. The mint of the Whirlpool capture has a permanent delegate, a pause switch, a hook entry without a program, a confidential-transfer entry, a default state, scaled amounts and metadata.
 
 **Event calls in place.** Anchor's `emit_cpi!` calls the program itself with no writable account; the event is the instruction data, and the handler checks a signer and returns. When a layout looks like that, the host runs the call once in a small interpreter of its own with every byte marked that can differ between lanes: the data behind the 8-byte tag, lamports, account data from the caller. If no branch, address, length or call target depends on a marked byte, nothing is written outside its own stack, heap and a spare header word, and it returns 0, then every such call does the same and costs the same. The device has to find the same units before the service charges them without running the call. Program addresses the handler derives come from the table above, so this starts a batch after they are known.
 
@@ -137,17 +141,17 @@ Device time for 16,384 lanes, reset and lane build included, stages of up to 2,0
 
 | | Stages | Rounds | Interpreter ms | Compiled ms | |
 |---|---:|---:|---:|---:|---:|
-| PumpSwap | 10 | 31 | 51.2 | 9.24 | 5.54x |
-| Pump.fun buy | 7 | 13 | 26.9 | 4.90 | 5.48x |
-| Whirlpool | 10 | 21 | 44.3 | 8.12 | 5.46x |
-| Whirlpool with fee | 11 | 24 | 53.5 | 9.22 | 5.81x |
-| `dammHkt7jm`, 64 captured calls | 6 | 5 | 14.2 | 4.71 | 3.02x |
-| `raydium_cpmm` | 4 | 4 | 19.2 | 3.92 | 4.90x |
-| `cpi_router` | 3 | 7 | 3.37 | 0.62 | 5.41x |
-| Token-2022 with fee | 1 | 1 | 3.85 | 0.63 | 6.10x |
-| SPL Token | 1 | 1 | 0.338 | 0.181 | 1.87x |
+| PumpSwap | 10 | 31 | 51.8 | 8.67 | 5.98x |
+| Pump.fun buy | 7 | 13 | 27.2 | 4.64 | 5.85x |
+| Whirlpool | 10 | 19 | 40.4 | 6.67 | 6.05x |
+| Whirlpool with fee | 11 | 22 | 48.8 | 7.61 | 6.42x |
+| `dammHkt7jm`, 64 captured calls | 6 | 5 | 14.3 | 4.72 | 3.04x |
+| `raydium_cpmm` | 4 | 4 | 19.3 | 3.72 | 5.20x |
+| `cpi_router` | 3 | 7 | 3.36 | 0.50 | 6.77x |
+| Token-2022 with fee | 1 | 1 | 3.77 | 0.42 | 9.05x |
+| SPL Token | 1 | 1 | 0.250 | 0.093 | 2.69x |
 
-Stages of 4,096 instructions were tried on two calls: PumpSwap 9.9 ms against 10.0 then, Whirlpool with fee 11.5 against 9.4.
+Stage size was tried on Whirlpool: 8.0 ms with 1,024 instructions, 7.9 with 1,536, 7.3 with 2,048, 7.9 with 3,072 and 8.1 with 4,096.
 
 At commit `52e48fc` PumpSwap took 131.8 ms interpreted and 96.4 ms compiled, in 130 rounds and five submissions.
 
@@ -162,11 +166,11 @@ At commit `52e48fc` PumpSwap took 131.8 ms interpreted and 96.4 ms compiled, in 
 | | `52e48fc` | `e51ebda` | now |
 |---|---:|---:|---:|
 | Program-address derivation (crypto service) | 71.1 | 0.05 | 0.02 |
-| Compiled stages | 14.8 in 82 rounds | 10.8 in 29 | 6.3 in 22 |
-| CPI service | 5.7 | 4.2 | 0.96 |
+| Compiled stages | 14.8 in 82 rounds | 10.8 in 29 | 6.0 in 22 |
+| CPI service | 5.7 | 4.2 | 0.89 |
 | Interpreter visits, empty rounds | 0.8 | 0.04 | none |
-| Reset and lane build | 3.2 | 3.1 | 2.1 |
-| Whole batch | 96.4 | 18.3 | 9.3 |
+| Reset and lane build | 3.2 | 3.1 | 1.9 |
+| Whole batch | 96.4 | 18.3 | 8.8 |
 
 What each change was worth to PumpSwap, device ms, measured as it was added:
 
@@ -180,24 +184,37 @@ What each change was worth to PumpSwap, device ms, measured as it was added:
 | Accesses of one known region | 11.2 | 10.0 |
 | `emit_cpi!` in place | 9.9 | 9.4 |
 
-Whirlpool gained another 1.0 ms and Whirlpool with a fee 2.0 from the scheduler waiting for a group that fell behind. Inlining calls to small functions was tried too and gained nothing (11.2 to 11.4 ms), so it is not in.
+Whirlpool gained another 1.0 ms and Whirlpool with a fee 2.0 from the scheduler waiting for a group that fell behind. And after `f37353a`, device ms:
 
-**What is left.** The swaps are bound by latency more than by throughput: when the batch took 11.2 ms, a single group of 32 lanes took 5.7. In code as large as a real stage, entering a block costs 94 ns, an access through a pointer about 140 ns, of which about 100 are the memory's own latency, and an addition 4 ns; multiplied by what PumpSwap executes (48,526 instructions, 885 calls, 161 `sol_memcmp_`, 148 `sol_memcpy_`, 12 address derivations), those account for most of it. A replay of the traces through a simple in-order model says that issuing the loads of a superblock together, ahead of stores that cannot touch them, would take off 15 to 20 % of the execution. That is not built. Whirlpool, the one call short of its goal, spends a fifth of its instructions in the compiler's 128-bit multiplication, and one of its two transfers has to run Token-2022.
+| | Whirlpool | PumpSwap |
+|---|---:|---:|
+| Before | 8.12 | 9.24 |
+| Token-2022 extensions without a say admitted | 7.28 | 9.38 |
+| 128-bit multiplication not entered, headers not checked after a patch of the data | 7.17 | 9.33 |
+| Memory functions not entered | 7.10 | 9.20 |
+| Reset marks out of the registers | 6.93 | 9.07 |
+| 128-byte chunks | 6.81 | 8.89 |
 
-Clearing is the other fixed part: 28 KiB per PumpSwap lane, 2.1 ms.
+**What did not help.** These were built, measured and left out:
+
+* Inlining calls to small functions: PumpSwap 11.2 to 11.4 ms.
+* Issuing the loads of a superblock together, ahead of stores that provably cannot touch them. A model of a single lane group had promised 15 to 20 %. With at most 6, 12 or 24 such loads per superblock, Whirlpool stayed within 0.4 % and PumpSwap went from 9.38 ms to 9.35, 9.79 and 10.25. With the registers that the reset marks freed, 12 made Whirlpool 1 % faster and PumpSwap 1 % slower.
+* Clearing the lanes of the next batch beside the running one, in a second set of lane buffers. The start of a batch got 1.4 ms shorter, and the rounds longer by as much.
+
+**What is left.** The last two say the same: at 16,384 lanes the device's memory is busy, and what helps is doing less, in instructions, in registers carried and in bytes touched. Clearing is the largest single item: 25.6 KiB per PumpSwap lane, 1.9 ms.
 
 ## NVIDIA GeForce RTX 3080
 
-At commit `f37353a`, 16,384 quotes per batch with distinct amounts, medians of 9 batches after a warm-up, every receipt checked, 0 mismatches:
+At commit `3324127`, 16,384 quotes per batch with distinct amounts, medians of 9 batches after a warm-up, every receipt checked, 0 mismatches:
 
-| Call | Host-to-host ms | Rate | Device ms, compiled | At `b86b2a4` |
-|---|---:|---:|---:|---|
-| PumpSwap swap, 7 CPIs | 12.9 | 1.27 M/s | 10.8 | 23.2 ms, 705 k/s |
-| Pump.fun bonding curve | 7.8 | 2.10 M/s | 5.6 | 14.5 ms, 1.13 M/s |
-| Whirlpool swap | 11.0 | 1.49 M/s | 8.9 | 18.3 ms, 897 k/s |
-| Whirlpool with fee | 12.1 | 1.36 M/s | 10.0 | 23.4 ms, 702 k/s |
+| Call | Host-to-host ms | Rate | Device ms, compiled | At `f37353a` | At `b86b2a4` |
+|---|---:|---:|---:|---|---|
+| PumpSwap swap, 7 CPIs | 10.9 | 1.50 M/s | 8.7 | 12.9 ms, 1.27 M/s | 23.2 ms, 705 k/s |
+| Pump.fun bonding curve | 6.8 | 2.41 M/s | 4.7 | 7.8 ms, 2.10 M/s | 14.5 ms, 1.13 M/s |
+| Whirlpool swap | 8.8 | 1.87 M/s | 6.7 | 11.0 ms, 1.49 M/s | 18.3 ms, 897 k/s |
+| Whirlpool with fee | 9.2 | 1.77 M/s | 7.2 | 12.1 ms, 1.36 M/s | 23.4 ms, 702 k/s |
 
-This desktop's GPU does not always run at full clock: two other runs of the same Pump.fun batch took 15.8 and 16.9 ms, with every stage slower by the same factor of about 2.3. The suites `a b w x c i j k` and `D` pass at this commit.
+This desktop's GPU does not always run at full clock: some passes take up to 2.3 times as long, every stage by the same factor. The numbers are from passes at full clock; builds were compared by alternating them. The suites `a b w x c h i j k m o` and `D` pass at this commit.
 
 Not measured again since `b86b2a4`:
 
@@ -220,9 +237,10 @@ Two defects showed on this GPU first or only: push constants set for the wrong s
 * Whirlpool: 16,384 and 65,536 different amounts against LiteSVM run on each amount (status, units, `r0`, four balances per quote), and every byte of all 17 accounts on 128 lanes spread over the batch. The fee version is a counterfactual: the captured mint and accounts with a transfer-fee extension added.
 * PumpSwap and Pump.fun: a captured buy with 16,384 and with 65,536 different amounts, against LiteSVM run on each amount with the captured Clock and Rent (`gpu/elf_megakernel/cpu`, which also has to reproduce the capture's own post-state before it writes anything). Status, units, `r0` and four balances on every lane; owner, lamports, length and data of every account (26 and 17) on 128 lanes spread evenly over the batch that was timed. Interpreted and compiled.
 * Program-address memo: every suite above runs its first batch without the table and later ones with it, and has to give the same receipts; `--cu-sweep` cuts budgets inside the searches, where a hit must decline.
-* Transfers in place (`--suites i`, `j`): 27 calls of the router, each with one thing changed (source owned by another program, source or destination of another mint, an authority that is not the owner or did not sign, wrong decimals, frozen or uninitialized accounts, a delegate, a read-only destination, native accounts, a multisig authority, an ELF with one more byte, the known ELF under another address, mints and accounts with further extensions), with 96 amounts that include every edge of the balance and the fee. Each runs with the short cut and without it; all 64 bytes of every receipt and every account byte are the same, and the number of visits to the CPI service shows which calls were short.
+* Transfers in place (`--suites i`, `j`): 36 calls of the router, each with one thing changed (source owned by another program, source or destination of another mint, an authority that is not the owner or did not sign, wrong decimals, frozen or uninitialized accounts, a delegate, a read-only destination, native accounts, a multisig authority, an ELF with one more byte, the known ELF under another address, a paused mint, a hook with and without a program, an account marked as inside a hook, the permanent delegate as signer, a wrong signer beside a permanent delegate, all idle extensions at once, an extension not on the list), with 96 amounts that include every edge of the balance and the fee. Each runs with the short cut and without it; all 64 bytes of every receipt and every account byte are the same, and the number of visits to the CPI service shows which calls were short.
+* The functions stages do not enter (`--suites m`, `o`): 4,096 pairs of factors with every combination of carries, and 8,192 runs of compare, copy and fill with lengths that end in a fault, overlaps, operands over the word the compare clears, and budgets that run out. The program folds every register, the results and the callee's stack slots into `r0`; all receipts are the interpreter's.
 * Gear 3's 704 recorded submissions of the mainnet DeFi fixtures, 108,224 quotes: every byte of every receipt as recorded, interpreted and compiled (`quote_replay` with COMPILE 0 and 2).
-* The Khronos validation layer, core and synchronization checks, on a compiled Pump.fun batch: no message. (The layer's manifest names its library without a path; without `LD_LIBRARY_PATH` the loader leaves it out silently.)
+* The Khronos validation layer, core and synchronization checks, on a compiled Whirlpool batch: no message, where a control run with best-practice checks reports 13. (The layer's manifest names its library without a path; without `LD_LIBRARY_PATH` the loader leaves it out silently.)
 * Token sweeps and the router are checked against the transfer and fee arithmetic, and compiled runs must use exactly the units of interpreted ones.
 * Reset: 196,608 stores at random stack and heap addresses over 48 batches each found zero first. After every suite the reset ran once more and no lane held a non-zero stack or heap word.
 * Later top-level calls: what the second inherits from the first, failure of either, and five ways of closing an account of which only the right one is accepted.
@@ -251,4 +269,4 @@ BUILD_ONLY=1 ./build_and_bench.sh
 ./build/quote_bench --corpus ... --records ... --fixtures ... --router ... --pipeline-cache build/pipelines.bin --suites w
 ```
 
-Suites: `h` limits, `t` SPL Token, `f` Token-2022, `d`/`D` dammHkt7jm (timed / every byte), `p`/`P` raydium_cpmm, `c` router, `i`/`j` changed transfers with and without the short cut, `k` what a transfer costs, `w` Whirlpool, `x` Whirlpool with fee, `a` PumpSwap, `b` Pump.fun, `L` single instruction shapes. `--stream 65536` adds a long submission. `--lanes 65536 --stack-bytes 49152 --lane-gib 11` for the large Pump batches; the Whirlpool ones need the default stack. The swap fixtures come from `gpu/elf_megakernel/capture.py`.
+Suites: `h` limits, `t` SPL Token, `f` Token-2022, `d`/`D` dammHkt7jm (timed / every byte), `p`/`P` raydium_cpmm, `c` router, `i`/`j` changed transfers with and without the short cut, `k` what a transfer costs, `m`/`o` functions done without entering them, `w` Whirlpool, `x` Whirlpool with fee, `a` PumpSwap, `b` Pump.fun, `L` single instruction shapes. `--stream 65536` adds a long submission. `--lanes 65536 --stack-bytes 49152 --lane-gib 11` for the large Pump batches; the Whirlpool ones need the default stack. The swap fixtures come from `gpu/elf_megakernel/capture.py`.

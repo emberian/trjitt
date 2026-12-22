@@ -166,6 +166,44 @@ is why Gear 1 is no longer selected by batch size. The native 8-lane image is wi
 JIT on the straight-line Token-2022 transfer and no faster than the interpreter on the
 CPI-heavy swaps; all three produce identical quotes.
 
+### Bulk quotes on a GPU (not wired into the engine)
+
+Gear 3 is still a hook: nothing in `trjitt_sim_engine.c` calls a GPU. The quote path it would
+call exists and is measured on its own in [`gpu/aco_jit/`](../gpu/aco_jit/) (see
+[rdna2-aco-jit.md](rdna2-aco-jit.md)): the host uploads one 32-byte record per quote (template,
+up to two patched 64-bit inputs, budget), the device builds each call's input from a template in
+its shared arena and runs it, and the host reads back one 32-byte receipt per quote (status,
+remaining CU, `r0`, return-data length, 8 output bytes). Times below are from the caller's
+records to its checked receipts, on a Radeon RX 6750 XT under Mesa RADV, on a different and
+busier machine than the CPU numbers above, with every receipt of every batch checked against a
+host reference VM:
+
+| Workload | Quotes per batch | Batch, host to host | Quotes /s | Of which device zero-fill and lane build |
+|---|---:|---:|---:|---:|
+| SPL Token `TransferChecked`, amount patched | 4,096 | 0.19 to 0.48 ms | 8.5 to 21.8 M | 0.09 to 0.10 ms |
+| SPL Token `TransferChecked`, amount patched | 16,384 | 1.09 to 1.37 ms | 12.0 to 15.1 M | 0.73 to 0.78 ms |
+| Token-2022 fee `TransferChecked`, amount patched | 4,096 | 1.47 to 1.57 ms | 2.6 to 2.8 M | 0.86 ms |
+| Token-2022 fee `TransferChecked`, amount patched | 16,384 | 4.66 to 4.88 ms | 3.4 to 3.5 M | 3.65 ms |
+| Captured `raydium_cpmm` `swap_base_input` calls | 16,384 | 31.4 ms | 522 k | 7.5 ms |
+| Captured `dammHkt7jm` calls (about 12,250 CU each) | 16,384 | 31.7 to 32.0 ms | 511 to 517 k | 8.4 ms |
+
+How that sits next to the CPU gears:
+
+- The Token-2022 fee quote is the one workload measured on both sides, with different inputs
+  (synthetic 182-byte fee accounts there, the fixture's accounts here). One isolated core does
+  about 0.5 M of them per second (2.01 us each), three cores 1.37 M; a 16,384-quote GPU batch
+  does 3.4 to 3.5 M per second, and three quarters of its 4.7 ms is the device zeroing each
+  call's 64 KiB of stack and heap, which a reset of only the touched words would remove.
+- A GPU batch is one submission: the smallest one measured, 4,096 SPL Token quotes, took
+  0.19 ms at best, and no batch below 4,096 was measured. A caller with a handful of quotes and
+  a latency bound is served by Gear 2.
+- The GPU templates are whole inputs uploaded once and the per-quote patch is two 64-bit
+  values, so this fits "many amounts against the same pool state", not arbitrary transactions.
+  The captured DeFi rows run recorded calls as templates with no patch, and the calls a GPU
+  tier cannot compile fall back to its interpreter (`dammHkt7jm` runs mostly there).
+- CPIs are not general on the GPU path, so a quote whose program invokes another program is a
+  CPU quote today.
+
 ## What changed in the engine, and what each change bought
 
 Single-thread figures on the same core. "Before" is the engine as it stood, built with gcc 15.2
@@ -233,7 +271,7 @@ Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
   their whole 256 KiB stack cleared per call.
 - **Snapshots are rebuilt whole.** There is no incremental update from one slot to the next and
   no program cache shared between snapshots; building a snapshot recompiles its programs.
-- **The GPU gear is a hook.** Nothing here measures it.
+- **The GPU gear is a hook.** The engine does not call the GPU quote path; the numbers under "Bulk quotes on a GPU" are that path measured by its own harness.
 - `lean_svm_jit_run_elf` (the drop-in entry point of `include/lean_svm_jit.h`, not used by this
   engine) hashes the whole ELF and takes a process-wide read lock on every call, by contract.
   Hosts that execute repeatedly should compile once and call `trjitt_host_exec`, whose path is

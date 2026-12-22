@@ -1,55 +1,69 @@
 # Split execution of transactions that contend on one pool
 
-When every transaction of a batch swaps on the same pool, executing them is one long critical section: each reads the reserves the one before it wrote. `sim/pool_fission.h` records, for each transaction, how its outcome depends on the shared accounts' bytes, and then replays only that dependence in order. On 65,536 real PumpSwap buys and sells sent by 16 wallets to one mainnet pool it executes **105,995 swaps per second on three cores, 4.78× the in-order execution, and 64,609 per second on one core, 2.96× the in-order execution on that same core**. Every transaction's status, failing instruction, custom error code, compute units and fee, and every byte of every account, equal the in-order execution. The part that has to run in order takes **1.1 µs per swap instead of 45 µs**.
+When every transaction of a batch swaps on the same pool, executing them is one long critical section: each reads the reserves the one before it wrote. `sim/pool_fission.h` records, for each kind of transaction, how its outcome depends on the shared accounts' bytes, checks in parallel which transactions the record fits, and replays only the dependence in order.
 
-That result is for transactions that share their accounts. For 16,384 swaps from 16,384 different users the in-order part is 0.49 µs per swap instead of 62.7 µs and the results are again identical, but the batch as a whole takes **4.5 times as long as executing it in order** on three cores, because recording one transaction's dependence costs thirteen times its native execution. [What it costs](#what-it-costs) has all the numbers.
+On 65,536 real PumpSwap buys and sells on one mainnet pool, **each from a user of its own, it executes 859,616 swaps per second on 16 virtual CPUs of a shared server, 74 times the in-order execution on one of them**, and 326,243 per second on one. Every transaction's status, failing instruction, custom error code, compute units and fee, and every byte of every account, equal the in-order execution. The part that has to run in order takes about 60 ns per swap instead of 85 µs. [What it costs](#what-it-costs) has all the numbers.
 
-Nothing in it names a program. The swap arithmetic, the fee tiers and the token transfers in the numbers above were recovered from the deployed ELFs by running them.
+Nothing in it names a program. The swap arithmetic, the fee tiers and the token transfers in the numbers below were recovered from the deployed ELFs by running them.
 
 ## How it works
 
-**Phase 1, parallel.** Each transaction runs once, on the batch's initial state, in the simulation engine, with one change: every call frame that can see a shared account is run by a taint-tracking sBPF interpreter instead of native code (`trjitt_sim_worker_set_exec_hooks`; accounts, syscalls, CPI and account rules stay the engine's). An account is shared when some transaction may write it and at least two name it. Every data byte and the lamports of a shared account are symbolic; everything else is concrete. Beside every register and every byte of stack, heap, instruction data and account data the interpreter keeps a shadow saying where the value comes from: nowhere, a byte of a recorded expression, or a byte of a shared account as it was before the transaction. 92% of the instructions of a PumpSwap swap have no shadow on their operands and run as they would anywhere.
+**Grouping, parallel.** An account is *shared* when some transaction may write it and at least two name it, *own* when only one transaction names it. A **family** is a set of transactions of one structure: the same instructions over positions that hold, in every member, the same program or read-only account, a shared account of the same form, or an own account of the same form (owner, data length, flags). A **class** is a part of a family that names the same shared accounts. 65,536 swaps from as many users are two families (buys and sells) of one class each; sent by 16 wallets they are two families of 16 classes.
 
-The rest are recorded:
+**Recording.** One member of a family is executed in the simulation engine with one change: call frames are run by a taint-tracking sBPF interpreter instead of native code (`trjitt_sim_worker_set_exec_hooks`; accounts, syscalls, CPI and account rules stay the engine's). Symbolic are every byte and the lamports of the shared accounts, and whatever differs between the members: addresses, and the words of own accounts' lamports, data and instruction data that are not the same in all of them. Everything else is concrete. Beside every register and every byte of stack, heap, instruction data and account data the interpreter keeps a shadow saying where the value comes from. 90% of the instructions of a PumpSwap swap have no shadow on their operands and run as they would anywhere. The rest are recorded:
 
-- An instruction on a shadowed value adds an expression node.
-- A branch on one adds a **guard**: the path holds only while the comparison comes out the same.
-- A use the interpreter does not follow symbolically (an address, a length, the input of a hash or of a program-address derivation, the metadata of a CPI) adds the guard "this value is what it was here" and continues with the constant.
-- A forward branch that skips at most four register-only instructions is recorded as a **choice** between two values, not as a guard, and the instructions it skipped as a compute-unit term. Rust's 128-bit multiply on sBPF branches on every carry; recorded as guards, those made 13% of plain sells leave their path.
-- A callee that branches on shared values at least three times, makes no syscall, reads only its arguments, its own frames and read-only data and writes at most four words of its caller's is recorded as **one operation** and re-run on the actual arguments when the tape is evaluated. 128-bit division is such a callee: a loop whose every iteration branches on the operands.
-- A load from the program's read-only data at an address computed from a shared value is a **table lookup**, guarded only to stay inside the data. Anchor prints both sides of a failed comparison, and the decimal formatter indexes a digit table.
-- What the engine checks of lamports at every CPI and at exit is recorded when a balance is symbolic: an account the program does not own may not lose lamports, and the frame's lamports sum to what they did, as an exact 128-bit sum.
-- The System program's transfer and account creation are modelled for symbolic balances and amounts. Any other builtin instruction on a symbolic operand, a store whose legality would depend on a shared byte, a shared account resized, reassigned or closed, and a message that loads accounts through a lookup table all leave the transaction without a recorded path: it is executed in full in Phase 2.
+- An instruction on a shadowed value adds an expression node, and a branch on one adds a **guard**: the path holds only while the comparison comes out the same.
+- A use the interpreter does not follow symbolically (an address, a length, the input of a hash) adds the guard "this value is what it was here" and continues with the constant.
+- A program-address derivation whose seeds hold a symbolic byte is recorded as a **query**: seeds and program as bytes with their sources, and the account whose address the result has to be. The bump is a value of its own.
+- Where the engine compares addresses (the accounts and the program of a CPI, a signer against derived signers) the outcome is guarded, unless it follows from the addresses of one transaction being different from each other, which the grouping checks. `sol_memcmp_` on addresses is an expression.
+- A forward branch that skips at most four register-only instructions is a **choice** between two values, and the instructions it skipped a compute-unit term. Rust's 128-bit multiply on sBPF branches on every carry.
+- A callee that branches on symbolic values at least three times, makes no syscall and touches only its arguments, its own frames and read-only data is **one operation**, re-run on the actual arguments. 128-bit division is such a callee.
+- A load from read-only data at a symbolic address is a **table lookup**. What the engine checks of lamports at every CPI and at exit is recorded as inequalities and exact 128-bit sums. The System program's transfer and account creation are modelled.
 
-The result is a **path**: guards, the values stored to shared accounts and to the transaction's own accounts as expressions, and the concrete rest (status, compute units, fee, the post images of its own accounts).
+A builtin instruction outside that model, a store whose legality would depend on a symbolic byte, a shared account resized, reassigned or closed, and a message that loads accounts through a lookup table leave no path; such transactions are executed in full in Phase 2.
 
-**Classes.** Transactions that name the same accounts in the same instructions and differ at most in instruction-data bytes are one class. One member is run, with the bytes that differ symbolic too; they become parameters of its tapes and its paths serve every member. A class of two or more has no account of its own, since each account is named at least twice. A wallet's 2,048 swaps on a pool are two classes (its buys and its sells).
+**Folding, per class.** A shared byte that no recorded path stores a new value to has one value for the whole batch, so reads of it are constants and guards on it are decided. What is left of a path is a **shape**, cut into three tapes by what they need:
 
-**Fold, parallel.** A shared byte that no recorded path stores a new value to has one value for the whole batch, so reads of it are constants and guards on it are decided. In a batch of PumpSwap sells 80 of the 1,208 shared bytes are ever written, and a sell's tape reads 10 words. What remains is the residual tape. Tapes that differ only in constants are one **shape**, and the constants that differ are parameters. A transaction is then a `TrjittPoolDigest`: 16 bytes naming a shape, plus its parameters (one 8-byte word for a sell: the amount).
+| Tape | Reads | Decides or computes | Runs |
+|---|---|---|---|
+| pre | the transaction's own words | may this transaction take the path; the reduce tape's parameters | Phase 1, parallel |
+| reduce | parameters and shared bytes | does the path hold now; the stores to shared bytes | Phase 2, in order |
+| post | own words and the shared words Phase 2 read | the transaction's own bytes, its compute units | Phase 3, parallel |
 
-**More paths.** A transaction's first path is recorded on the batch's initial state. A trial reduction then shows which transactions have no path that holds on the state they will actually see, and those are run again on that state (one per class, a few per round). That is how a swap that fails its minimum output is a recorded path and not a fallback.
+**Checking members, parallel.** A transaction may take a path only if every guard on its own bytes holds and every query of the path is answered as the path needs. The pre tapes of all paths of a class are merged into one, which computes shared expressions once and leaves the set of paths ruled out. Queries are answered in bulk: when the address is known, hashing finds the bump that gives it, and what remains are claims "this hash is a curve point" and "this one is not". Those are settled for thousands of hashes at a time by the Legendre symbols of 64 random products; a wrong claim passes with probability 2^-64, and a wrong one is identified and its search repeated exactly (`sim/pool_fission_pda.c`).
 
-**Phase 2, one thread.** The digests are evaluated in order on the shared bytes. If a path's guards hold, its stores are applied. If none of a transaction's paths holds, that transaction is executed in full on the current state (`trjitt_sim_transaction_with_state`), and if that changes a byte the fold took as constant, or the form of a shared account, the rest of the batch is executed in full.
+**More paths.** The batch is walked in order on a copy of the shared bytes. Transactions that no path holds for are told apart by the guards at which their paths fail, one of each kind is recorded on the bytes it saw, several side by side, and the walk goes on. A path is recorded only when, at the rate seen, about eight transactions that would take it are still to come. That is how a swap that fails its minimum output, or one in the next fee tier, is a recorded path and not a full execution.
 
-**Phase 3, parallel.** Each transaction's own accounts take their recorded post image with the bytes that depend on shared state filled in, and its compute units are recomputed: the recorded number, corrected by what the re-run callees and the choice branches cost on the actual values. A transaction whose callees would run past its compute budget is sent back to Phase 2 for full execution.
+**Phase 2, one thread.** If a path's guards hold on the current shared bytes, its stores are applied. If none of a transaction's paths holds, it is executed in full (`trjitt_sim_transaction_with_state`). When that changes a byte that folds took as constant, or the form of a shared account, transactions that name the account are executed in full from there on; the others are not affected.
+
+**Phase 3, parallel.** Own accounts take the recorded image with the member's own bytes and the computed ones filled in. Compute units are the recorded number corrected by what the callees, the choices and the bump searches cost on the actual values. A transaction that would run past its budget is sent back to Phase 2 for full execution.
+
+**Native code.** On x86-64 all tapes are compiled (`sim/pool_fission_jit.c`): nine registers allocated by next use, comparisons folded into the guards that follow them, the hardware divider for 128-bit division by 64-bit divisors. Callees are compiled from their sBPF with an instruction count per basic block; memory is reached only at addresses a dataflow pass has shown to be constants naming initialized bytes, and a callee it cannot show that for stays interpreted. The interpreter of the same tapes serves other machines and, with `native = 2`, runs beside the native code and compares.
 
 ## What it was checked against
 
 `tests/pool_fission_conformance.c` builds one world from two captured mainnet transactions on the same PumpSwap pool (a `sell` and a `buy_exact_quote_in`, each with its account creation, wrapping and closing instructions: 5 and 8 top-level instructions, 26 and 28 accounts, up to 7 CPIs into Token, Token-2022, the fee program and the System program). Users get accounts at the addresses the programs derive. The reference executes the batch in order with the plain engine, carrying every written account forward; for the first 256 transactions it also derives a new snapshot per transaction and checks that both ways of carrying state agree.
 
-| Batch | Transactions | Succeed | Fail minimum output | Other failures | Accounts compared | Differences |
-|---|---:|---:|---:|---:|---:|---:|
-| A user per transaction | 16,384 | 13,004 | 3,167 | 213 (cannot pay) | 57,396 (4.0 MB of data) | 0 |
-| 64 wallets | 16,384 | 13,021 | 3,363 | 0 | 284 | 0 |
-| 16 wallets | 65,536 | 52,562 | 12,974 | 0 | 92 | 0 |
-| 16 wallets, fee payer runs dry | 65,536 | 40,103 | 9,897 | 15,536 (fee payer empty) | 92 | 0 |
-| A user per transaction, one path each | 1,024 | | | | 3,599 | 0 |
+| Batch | Transactions | Succeed | Fail minimum output | Other failures | Executed in full | Accounts compared | Differences |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A user per transaction | 65,536 | 51,876 | 12,699 | 961 | 23 | 229,398 (15.7 MB of data) | 0 |
+| A user per transaction | 16,384 | 13,004 | 3,167 | 213 | 22 | 57,396 | 0 |
+| A user per transaction, who pays the fee | 16,384 | 12,216 | 2,974 | 1,194 | 1,188 | 73,779 | 0 |
+| A user per transaction, half of them attackers | 16,384 | 8,018 | 2,078 | 6,288 | 3,762 | 55,697 | 0 |
+| 64 wallets | 16,384 | 13,021 | 3,363 | 0 | 4 | 284 | 0 |
+| 16 wallets | 65,536 | 52,562 | 12,974 | 0 | 0 | 92 | 0 |
+| 16 wallets, fee payer runs dry | 65,536 | 40,103 | 16,040 | 9,393 | 15,536 | 92 | 0 |
+| A user per transaction, one path per family | 1,024 | 794 | 214 | 16 | 294 | 3,599 | 0 |
 
-"Differences" counts transactions whose error kind, instruction index, custom code, compute units or fee differ, plus accounts whose existence, owner, lamports, length or any data byte differ. The last row records one path per transaction, so 214 transactions miss it and are executed in full: the fallback is exercised and exact. Runs without the native-division table (every division re-run in the virtual machine) give the same zeros.
+"Differences" counts transactions whose error kind, instruction index, custom code, compute units or fee differ, plus accounts whose existence, owner, lamports, length or any data byte differ. Runs without the native-division table, with every tape interpreted, and with native code and interpreter side by side give the same zeros.
 
-The test can fail. An interpreter fast path that dropped shadows for one class of loads turned 842 of 2,500 transactions and 2,464 accounts into differences; a stale reference binary reading a renumbered opcode stopped at the first transaction.
+**Attackers** name the wrong account or an account with the wrong contents: a token account of another owner or mint, an address that is not the derived one, the address of a lower bump, the pool's own vault as the user's account, a neighbour's account, a frozen one, one a byte short, one owned by the System program, the user itself as token account, a random bit flipped in the account or in the instruction, a user with next to no lamports, an amount of any magnitude. In the batch above 8,267 transactions do one of these; 4,902 of them still run on a recorded path, most often that of their own failure, and every outcome is the in-order one.
 
-`gpu/pool_fission/fission_ref.c` is a second implementation of the tape semantics with no part of the engine linked in. It reduces a recorded batch (`FISSION_DUMP`) and agrees with the engine on every path taken, every shared word read and every final shared byte.
+**Synthetic programs.** `tests/pool_fission_synthetic.c` asks what real swaps rarely do: a CPI on the account whose address the user's account data names, with and without a signer privilege; which of two addresses is lower; where a derived address that is nobody's account falls against a word every transaction rewrites; a hash of an address, which no path can follow. 26,624 transactions, 0 differences.
+
+**The tests can fail.** Ten builds with one thing broken each (a division result, a comparison in the code generator, the address solver accepting any address or skipping its claims, a dropped guard, all guards dropped, bump costs or own bytes left out, a miscounted basic block, unguarded address comparisons) are each noticed by at least one run; the last only by the synthetic programs, which is why they exist. A table that wrongly claims a callee divides is noticed at run time: Phase 3 compares every native evaluation with the callee's own code, and the batch is reduced again without the table.
+
+`gpu/pool_fission/fission_ref.c` is a second implementation of the reduce tape's semantics with no part of the engine linked in. On a recorded batch of 16,384 transactions from 16 wallets (`FISSION_DUMP`) it agrees with the engine on every path taken, every shared word read and every final shared byte.
 
 Not reproduced for a transaction that takes a recorded path: its log lines, return data and inner-instruction records.
 
@@ -57,40 +71,43 @@ Not reproduced for a transaction that takes a recorded path: its log lines, retu
 
 `pool_fission_conformance --replay` takes any captured transaction and executes three copies of it in a row on its own snapshot, so that the second and third see what the first left, with every account it may write shared. The 239 fixtures of the [five-venue benchmark](mainnet-defi-5venue.md), all compared like the batches above:
 
-| Venue | Fixtures | Identical to in order | Copies on a recorded path | Copies executed in full | Operations per tape |
+| Venue | Fixtures | Identical to in order | Copies on a recorded path | Copies executed in full | Operations per reduce tape |
 |---|---:|---:|---:|---:|---:|
-| Pump.fun bonding curve | 6 | 6 | 15 of 18 | 3 | 179 |
-| PumpSwap AMM (18 pools, five instruction variants) | 30 | 30 | 86 of 90 | 4 | 278 |
-| Meteora DAMM v2 and DLMM | 7 | 7 | 9 of 21 | 12 | 732 |
-| Raydium CLMM and Orca Whirlpool | 5 | 5 | 15 of 15 | 0 | 459 |
+| Pump.fun bonding curve | 6 | 6 | 15 of 18 | 3 | 159 |
+| PumpSwap AMM (18 pools, five instruction variants) | 30 | 30 | 87 of 90 | 3 | 229 |
+| Meteora DAMM v2 and DLMM | 7 | 7 | 12 of 21 | 9 | 636 |
+| Raydium CLMM and Orca Whirlpool | 5 | 5 | 15 of 15 | 0 | 422 |
 | Prop AMM (`dammHkt7jm…`) | 191 | 191 | 0 of 573 | 573 | |
 
-Every fixture gives the in-order result. How much of it runs on recorded paths differs. The Prop AMM gets none: one transaction is eight calls that work on a 516 kB shared account through some six hundred memory syscalls, and its tape has more constants than a shape may hold (2,048), so every copy is executed in full. Six Meteora and Pump.fun fixtures resize or close a shared account, which a tape cannot express. This is three copies of one transaction per fixture, not a contended batch: it shows the slicer follows these programs soundly, not how fast a batch on them would be.
+The Prop AMM gets no paths: one transaction is eight calls that work on a 516 kB shared account through some six hundred memory syscalls, and its tape has more constants than a shape may hold. Six Meteora and Pump.fun fixtures resize or close a shared account, which a tape cannot express. This is three copies of one transaction per fixture, not a contended batch: it shows the slicer follows these programs soundly, not how fast a batch on them would be.
 
 ## What it costs
 
-Three isolated Zen 5 cores of a Ryzen AI 9 HX PRO 370 pinned at 4.000 GHz; other cores of the machine were busy. "In order" is the same engine executing the batch on one of those cores with native code. Each row is one run that printed zero differences.
+Each row is the second batch on an engine that is kept between batches (`trjitt_fission_rebind`), with 256 MB written in between to drive the first batch's data out of the caches. "In order" is the same engine executing the batch on one core with native code. Every run printed zero differences.
 
-| Batch | Threads | In order | Phase 1 (slice + fold) | Phase 2 | Phase 3 | End to end | Swaps/s | vs in order |
+
+Threads on 16 virtual CPUs of a shared EPYC Genoa server, otherwise nearly idle:
+
+| Batch | Threads | In order | Phase 1 | Phase 2 | Phase 3 | End to end | Swaps/s | vs in order |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 16,384, a user each | 3 | 1,027.0 ms | 4,435.9 + 127.7 ms | 8.06 ms | 24.9 ms | 4,598.8 ms | 3,563 | 0.22× |
-| 16,384, 64 wallets | 3 | 757.5 ms | 301.7 + 43.2 ms | 19.05 ms | 38.1 ms | 421.1 ms | 38,906 | 1.80× |
-| 65,536, 16 wallets | 3 | 2,957.0 ms | 247.0 + 74.2 ms | 73.56 ms | 155.1 ms | 618.3 ms | 105,995 | 4.78× |
-| 65,536, 16 wallets | 1 | 3,006.6 ms | 365.0 + 75.4 ms | 74.58 ms | 429.9 ms | 1,014.4 ms | 64,609 | 2.96× |
+| 65,536, a user each | 1 | 5,534 ms | 174.9 ms | 4.85 ms | 21.2 ms | 200.9 ms | 326,243 | 27.6× |
+| | 3 | 5,587 ms | 82.9 ms | 4.79 ms | 10.5 ms | 98.2 ms | 667,515 | 56.9× |
+| | 8 | 5,778 ms | 76.9 ms | 4.88 ms | 7.6 ms | 89.3 ms | 733,611 | 64.7× |
+| | 16 | 5,645 ms | 65.1 ms | 5.95 ms | 5.2 ms | 76.2 ms | 859,616 | 74.0× |
+| 16,384, a user each | 1 | 1,411 ms | 59.2 ms | 2.17 ms | 5.2 ms | 66.6 ms | 245,994 | 21.2× |
+| | 3 | 1,402 ms | 46.0 ms | 2.39 ms | 3.1 ms | 51.5 ms | 318,167 | 27.2× |
+| | 8 | 1,413 ms | 32.1 ms | 2.16 ms | 1.5 ms | 35.8 ms | 457,413 | 39.4× |
+| | 16 | 1,467 ms | 33.0 ms | 2.19 ms | 1.1 ms | 36.3 ms | 450,852 | 40.4× |
+| 65,536, 16 wallets | 1 | 4,267 ms | 90.8 ms | 4.87 ms | 21.6 ms | 117.3 ms | 558,630 | 36.4× |
+| | 3 | 4,163 ms | 75.0 ms | 6.51 ms | 11.6 ms | 93.2 ms | 703,114 | 44.7× |
+| | 8 | 4,342 ms | 59.6 ms | 6.44 ms | 5.7 ms | 71.8 ms | 912,981 | 60.5× |
+| | 16 | 4,135 ms | 71.4 ms | 5.60 ms | 3.5 ms | 80.6 ms | 813,381 | 51.3× |
 
-What has to run in order:
+**What has to run in order** is about 50 to 60 ns per swap on a recorded path with a user each, 75 to 110 ns with 16 wallets and 160 ns with 64 (more shapes, more code): some 233 to 248 operations with four divisions. For this part alone one pool could carry 6 to 20 million swaps per second. Interpreting the same tapes takes 0.5 µs.
 
-| Batch | In order, per swap | Phase 2, per swap | Operations per tape | Paths tried that did not hold | Executed in full |
-|---|---:|---:|---:|---:|---:|
-| 16,384, a user each | 62.7 µs | 0.49 µs | 285.5 | 3,167 | 0 |
-| 16,384, 64 wallets | 46.2 µs | 1.16 µs | 494.3 | 8,923 | 2 |
-| 65,536, 16 wallets | 45.1 µs | 1.12 µs | 495.2 | 31,572 | 69 |
+**Where the rest goes.** One core of the server spends per transaction 0.85 µs on grouping (reading the accounts), 0.8 µs on two address derivations, 0.6 µs on the merged pre tape and 0.3 µs on Phase 3. Those parts are parallel, though memory-bound, so they stop scaling before the threads run out. Recording is not: a batch of 65,536 needs 24 recordings of 0.8 ms in 6 rounds that wait for each other, plus the walk itself, 20 to 30 ms together. That is why 16 threads are not much faster than 8, and why a batch of 16,384 reaches lower rates than one of 65,536.
 
-**Where the time goes.** With a user per transaction every transaction is its own class and is sliced on its own: 812 µs per transaction per thread against 62.7 µs to execute it natively. Slicing is interpretation (about 45,000 guest instructions per run of a transaction, in the frames that see shared accounts) and its bookkeeping; the 8% of instructions on shared values cost more than the other 92%. Three cores cannot make up a factor of thirteen. The phase is embarrassingly parallel, so at this rate about fourteen cores would match the in-order execution and more would pass it; that has not been measured here. Nothing sound makes this phase cheaper than executing each transaction's private part once, which is the native 60 µs: with one core per 60 µs of work, one pool could carry what the cores can execute, instead of what one core can.
-
-With wallets the 65,536 transactions are 32 classes; 2,505 call frames are sliced instead of some 600,000. Phase 1 is then mostly the trial reductions between rounds of path recording, and Phase 3 is the largest phase: it re-runs each transaction's six division calls in the virtual machine to count their instructions, because compute units have to come out exact (6.6 µs of one core per transaction).
-
-**How far this is from what was hoped.** The note this work started from estimated 15 to 25 ns per swap in order and 5 to 15 million swaps per second on one pool. Measured: 490 to 1,120 ns per swap in order, which bounds one pool at 0.9 to 2.0 million swaps per second for the in-order part alone, and 3,563 to 105,995 swaps per second end to end on three cores. The tape of a real PumpSwap sell is 285 to 495 operations, not a dozen: a 128-bit multiply through 32-bit limbs, six 128-bit divisions, 22 fee-tier comparisons, three fee computations with rounding, and the lamports of five wrapped-SOL accounts beside their token amounts. Those are what the deployed program does.
+**Attackers cost what they cost in order.** A transaction that names an account twice, or of which there are too few to record, is executed in full, at the in-order price of 60 to 90 µs, in the part that is serial. The attack batch above (16,384 transactions, half of them attackers) runs 2.5 times as fast as in order on 8 threads of the server; with one attacker in ten it is 6.9 times.
 
 ## Phase 2 on a GPU
 
@@ -107,39 +124,43 @@ On an RX 6750 XT that other jobs were using, against `fission_ref` on one core (
 | 128 | 2,097,152 | 105.86 ms | 285.92 ms | 19.8 M | 7.33 M |
 | one CPU core | 16,384 | 18.4 to 27.7 ms | | 0.62 to 0.88 M | |
 
+These numbers are from before the CPU ran the tapes as native code; the CPU row is `fission_ref`, an interpreter. **The engine itself now reduces such a batch in about 1 ms on one core, so one core keeps pace with the GPU's reduce stage at 64 pools and is some fifty times faster on one.** Against the interpreter:
+
 **One pool is slower on the GPU than on one CPU core, by a factor of 2 to 3.** A pool is one sequential stream of some 290 operations per digest, and a wave is a slow sequential machine: 165 ns per operation interpreting the tape, 3.4 µs per transaction after the host generates straight-line GLSL for the 16 most used shapes and compiles it at start-up (7 s the first time). The other 31 lanes of the wave help only with the 128-bit divisions: lane j holds j times the divisor and `subgroupBallot` yields five quotient bits per round, which made generated code 1.6 to 3.1 times faster than one bit per round. The GPU pays across pools: the reduce stage takes the same 52 ms for 1 to 64 pools, so from about three pools it is ahead of a core, and at 64 it does the work of 22 to 31 of them.
 
 These are rates for Phase 2 alone, on digests the CPU has already extracted, of batches in which no transaction needs full execution (the reducer stops at one that does and says where; continuing after the host has executed it is not implemented). Phases 1 and 3 run on the CPU and cost more than Phase 2 on either device, so none of these is an end-to-end number.
 
 ## Calls evaluated natively
 
-A summarized callee is re-run in a small interpreter each time its tape is evaluated: a few hundred instructions for a division. A table can name a callee by the SHA-256 of its program's ELF and its entry point as 128-bit division with remainder (the ABI of Rust's `u128_div_rem` on sBPF), and Phase 2 then divides natively: 0.49 µs per swap, against 5 to 9 µs with every division re-run (the latter measured on busy cores). The claim is tested before use: `trjitt_fission_certify_callee` runs the function and native arithmetic on edge cases and on pseudo-random operands of every pair of bit widths.
+A table can name a callee by the SHA-256 of its program's ELF and its entry point as 128-bit division with remainder (the ABI of Rust's `u128_div_rem` on sBPF); Phase 2 then divides natively. The claim is tested before use: `trjitt_fission_certify_callee` runs the function and native arithmetic on edge cases and on pseudo-random operands of every pair of bit widths.
 
 | Program | Entry | Claim | Vectors | Disagreements |
 |---|---:|---|---:|---:|
 | PumpSwap AMM (`pAMMBay6oce…`, ELF SHA-256 `f805e0e4…`) | 144528 | 128-bit unsigned division with remainder | 1,000,000 | 0 |
 
-That is evidence from testing, not a proof that the function divides; a zero divisor is treated as a path that does not hold. Native evaluation gives the values only. The compute units the callee takes still come from re-running it, in Phase 3, so they do not depend on the claim.
+That is evidence from testing, not a proof that the function divides. It does not have to be relied on: Phase 3 runs the callee's own code, compiled to x86-64, for every call of every transaction, because compute units need its instruction count, and compares the results with what native division gives on the same operands. A disagreement withdraws the table and reduces the batch again. A zero divisor is a path that does not hold.
 
 ## Soundness, in one paragraph
 
-A recorded path is the transaction's execution with the shared bytes left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, what a syscall or the engine did with it) is either followed as an expression or pinned by a guard, or the transaction gets no path. So for any shared bytes on which the guards hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the path's expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that writes one stops the use of the fold. In Lean, `Trjitt/Decompile/PoolFission.lean` proves the batch theorem (`split_fission_batch_sound`: pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right) and `Trjitt/Decompile/PoolFissionSlice.lean` proves, for the extractor defined there over `Sbpf.runFuel`, that a digest whose guards hold reproduces the run (`concolic_fission_extract_sound`). That this C slicer is that extractor is not mechanized, and what it adds (CPI, choices for short branches, summarized calls, table lookups, the lamport sums, classes) rests on the argument above and on the conformance test.
+A recorded path is the execution of one family member with the shared bytes, the addresses and the varying words of own accounts left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, a comparison of addresses, what a syscall or the engine did with it) is either followed as an expression, recorded as a derivation to be repeated, or pinned by a guard, or there is no path. What is concrete is equal in every member, because the grouping compares it. So for any member and any shared bytes on which guards and derivations hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the path's expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that changes one stops the use of the folds that relied on it. Two steps are probabilistic: hashes are taken to be free of collisions, as everywhere on chain, and a batch of curve-point claims passes with a wrong one with probability 2^-64. In Lean, `Trjitt/Decompile/PoolFission.lean` proves the batch theorem (`split_fission_batch_sound`: pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right) and `Trjitt/Decompile/PoolFissionSlice.lean` proves, for the extractor defined there over `Sbpf.runFuel`, that a digest whose guards hold reproduces the run (`concolic_fission_extract_sound`). That this C slicer is that extractor is not mechanized, and neither are the code generator and what the slicer adds (CPI, choices for short branches, summarized calls, table lookups, the lamport sums, families and address queries): those rest on the argument above and on the tests.
 
 ## Running it
 
 ```
 cc -std=gnu17 -O3 -march=native -pthread -Iinclude -Isim \
-   tests/pool_fission_conformance.c sim/pool_fission.c sim/pool_fission_slice.c sim/trjitt_sim_engine.c \
+   tests/pool_fission_conformance.c sim/pool_fission.c sim/pool_fission_slice.c sim/pool_fission_jit.c \
+   sim/pool_fission_pda.c sim/trjitt_sim_engine.c \
    -L.lake/build/lib -lleansvm_jit -lm -o pool_fission_conformance
-./pool_fission_conformance ELF_DIR SELL.bin BUY.bin 16384
+FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.bin BUY.bin 65536
 ```
 
-`ELF_DIR` holds the programs by address; `SELL.bin` and `BUY.bin` are two transaction fixtures on one pool written by `gpu/elf_megakernel/capture.py --transaction`. `./pool_fission_conformance --replay ELF_DIR 3 FIXTURE.bin...` is the check of the table above. Environment: `FISSION_THREADS`, `FISSION_CPUS` (pin), `FISSION_PATHS` (recorded paths per transaction or class), `FISSION_INTRINSICS=1` (test and use native division), `FISSION_WALLETS=K`, `FISSION_SHAPES=1` (print the tapes), `FISSION_DUMP=file` (write the reduce problem). `TRJITT_FISSION_DEBUG=1` says why a sliced frame halted, why a transaction has no path and which callees became one operation.
+`ELF_DIR` holds the programs by address; `SELL.bin` and `BUY.bin` are two transaction fixtures on one pool written by `gpu/elf_megakernel/capture.py --transaction`. `./pool_fission_conformance --replay ELF_DIR 3 FIXTURE.bin...` is the check of the table above, and `tests/pool_fission_synthetic.c`, built with the same sources in its place, needs no fixtures. The environment variables are listed at the top of each test; `FISSION_ADVERSARIAL=50` makes half the users attackers, `FISSION_WARM=1` measures the second batch of an engine, `FISSION_NATIVE=2` compares native code with the interpreter, `FISSION_SHAPES=1` prints the tapes. `TRJITT_FISSION_DEBUG=64` says how the batch was walked and what was recorded.
 
 ## What is not done
 
-- The GPU runs Phase 2 only, and only for batches whose every transaction has a recorded path that holds.
-- A user per transaction is slower than in order on few cores. Making keys symbolic as well (so that transactions from different users are one class) is the change that would remove the per-transaction slice; program-address derivations and the engine's matching of CPI accounts by key are what it has to model.
-- Phase 3 re-runs division calls to count instructions. A callee whose instruction count is a known function of its operands would not need that.
-- A transaction that loads accounts through a lookup table, a fee payer that is shared and cannot pay, and builtin instructions other than System transfer and account creation on symbolic operands have no recorded path.
+- With a user per transaction the batch as a whole stays below a million swaps per second on the machines measured; the serial recording rounds and memory-bound grouping are what is in the way. Paths recorded for one batch are not reused in the next: they depend on read-only accounts and sysvars that were concrete when they were recorded, and keeping them would mean checking those.
+- The GPU runs Phase 2 only, and only for batches whose every transaction has a recorded path that holds. Its shaders do not know the byte-order comparison the slicer now has (`TRJITT_FX_CMP8`), which has not occurred in a reduce tape so far.
+- An own account hashed by anything but a program-address derivation (`sol_sha256` of an address, say) pins the path to one user; the engine gives such a family up after three tries and executes it in full.
+- A transaction that loads accounts through a lookup table, a fee payer that cannot pay, and builtin instructions other than System transfer and account creation on symbolic operands have no recorded path.
+- The code generator is x86-64 only.
 - The engine does not check rent exemption at the end of a transaction; neither does this.

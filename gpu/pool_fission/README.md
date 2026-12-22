@@ -19,7 +19,8 @@ recorded.
 ## The dump
 
 `tests/pool_fission_conformance.c` writes one with `FISSION_DUMP=path` (`dump_reduce`);
-`fission_ref.c` (`load`) and `fission_gpu.c` read it. Little-endian; every section is padded with
+`fission_ref.c` (`load`) and `fission_gpu.c` read it. With `FISSION_DUMP` set, paths are recorded however few
+transactions would take them (`FISSION_MIN_MEMBERS=1`), so that as few as possible need full execution. Little-endian; every section is padded with
 zero bytes to a multiple of 8.
 
 | section | size | content |

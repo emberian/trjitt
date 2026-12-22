@@ -6,7 +6,7 @@ Profiling the largest venue led to one general change in the x86-64 backend: a f
 
 The simulation engine reproduces **all 262 venue transactions that succeeded on chain**, compute units and every account, Pump.fun included. On one thread it runs them **2.7× to 6.9×** faster than stock LiteSVM, which itself reproduces 258 of them. A program-address memo accounts for 6% to 15% of that on the venues that derive addresses.
 
-On a GPU, the engine's Gear 3 answers batches of counterfactual quotes on these same transactions. For 250 of the 260 distinct transactions a whole batch stays on the device, and all 115,456 quotes compared with the CPU agree. @@GPUHEAD2@@
+On a GPU, the engine's Gear 3 answers batches of counterfactual quotes on these same transactions. For 250 of the 260 distinct transactions a whole batch stays on the device, and all 115,456 quotes compared with the CPU agree. Compiled for the transaction, the RX 6750 XT answered batches of 16,384 repeated quotes at 171 to 1,312 thousand per second depending on the venue, and batches of distinct amounts at 120 to 221 thousand. Those rates are a floor: they were taken before a fix that made Gear 3 faster ([Throughput](#quotes-on-a-gpu)).
 
 ## The venues
 
@@ -202,11 +202,36 @@ A PumpSwap transaction derives eleven addresses, mostly associated token account
 
 Gear 3 of the engine ([how it works](provider-simulation-engine.md#gear-3-the-gpu)) takes one transaction and a batch of variations of its main instruction. For each fixture `gpu_venues.c` runs two batches: "same" repeats the captured instruction, "sweep" gives every quote its own amount, from the captured one down to half of it. Whatever Gear 3 answers is compared, whole result by whole result, with the CPU gear.
 
-@@GPUCOVER@@
+| Venue | Fixtures | Whole batch on the GPU | "same" quotes answered on the GPU | "sweep" quotes answered on the GPU |
+|---|---:|---:|---:|---:|
+| Pump.fun | 6 | 6 | 1,536 of 1,536 | 1,288 of 1,536 |
+| PumpSwap | 38 | 32 | 8,192 of 9,728 | 8,192 of 9,728 |
+| Prop AMM | 191 | 191 | 48,896 of 48,896 | no amount to vary |
+| Meteora | 11 | 10 | 2,560 of 2,816 | 2,560 of 2,816 |
+| CLMM | 16 | 12 | 3,072 of 4,096 | 1,797 of 3,584 |
 
-**Correctness.** 115,456 quotes over all 262 fixtures, interpreted: no difference in error, units, balances or return data. 28,459 of them fail as transactions, and there the error had to agree too. 25,567 were finished on the CPU. The run includes 64-quote batches on snapshots whose payer holds less and less, so that the tip at the end comes to fail. The 24 fixtures timed below add @@N24@@ compiled quotes, again without a difference. An NVIDIA GeForce RTX 3080 returned the receipts of the AMD GPU for every one of the 108,224 calls it was given from the first run.
+Batches of 256, interpreted. "Whole batch" is about the captured instruction. The two transactions that sit in two baskets are counted in both, so the rows add up to 262 fixtures and 251 whole batches for 260 and 250 distinct transactions. The device declines a quote it cannot prove, and the CPU pool answers it.
 
-**Throughput.** @@GPUTIME@@
+**Correctness.** 115,456 quotes over all 262 fixtures, interpreted: no difference in error, units, balances or return data. 28,459 of them fail as transactions, and there the error had to agree too. 25,567 were finished on the CPU. The run includes 64-quote batches on snapshots whose payer holds less and less, so that the tip at the end comes to fail. The 24 fixtures timed below add 753,664 compiled quotes, again without a difference. An NVIDIA GeForce RTX 3080 returned the receipts of the AMD GPU for every one of the 108,224 calls it was given from the first run.
+
+**Throughput.** 24 of the fixtures, 16,384 quotes per batch, with pipelines compiled for each transaction. Rates are quotes per second over all batches of a venue, host to host, median of five runs per batch; the range is over single fixtures. The CPU column is Gear 2 on 8 threads of the same host (Core i9-12900), which was shared with other work.
+
+| Venue | Fixtures | Batch | Mean CU | On the GPU | Succeed | RX 6750 XT | Range | CPU, 8 threads |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Pump.fun | 6 | same | 70,181 | 100% | 100% | 245 k/s | 152 to 319 | 61 k/s |
+| | 6 | sweep | 56,502 | 83.8% | 67.2% | 171 k/s | 89 to 658 | 85 k/s |
+| PumpSwap | 6 | same | 100,283 | 100% | 100% | 171 k/s | 155 to 193 | 46 k/s |
+| | 6 | sweep | 84,277 | 100% | 48.3% | 185 k/s | 152 to 240 | 65 k/s |
+| Prop AMM | 2 | same | 98,154 | 100% | 100% | 1,312 k/s | 1,299 to 1,324 | 39 k/s |
+| Meteora | 3 | same | 37,231 | 100% | 100% | 929 k/s | 898 to 957 | 98 k/s |
+| | 3 | sweep | 34,766 | 100% | 70.1% | 221 k/s | 181 to 381 | 110 k/s |
+| CLMM | 7 | same | 69,999 | 100% | 100% | 174 k/s | 46 to 597 | 47 k/s |
+| | 7 | sweep | 31,511 | 42.9% | 34.3% | 120 k/s | 51 to 579 | 123 k/s |
+
+* **A sweep is not the same work as a repeat.** Many smaller amounts fail the trader's own limit early, and lanes with different amounts take different paths.
+* **On the CLMM sweeps the GPU gains nothing.** Four of the seven come back to the CPU almost entirely, after the device has tried them.
+* **These rates are a floor.** They were taken before commit `10c882f`. Until then a new slot switched off the library's memo of program addresses, and Gear 3 ran about 5 times slower than the library alone. This table has not been repeated since. Newer figures for single calls and for three whole transactions, on later builds, are in [gpu-quote-library.md](gpu-quote-library.md).
+* **The RTX 3080 was not timed on these fixtures**, so its columns in [gpu.csv](mainnet-defi-5venue/gpu.csv) are empty. Its receipts were compared, as said above.
 
 What stays on the CPU: ten transactions. Four use a syscall the GPU has no version of (`sol_get_last_restart_slot`, `sol_sha512`, the curve calls). Three create an account inside a CPI. Three more are declined for reasons I did not isolate (`tx51`, `tx401`, `tx554`).
 

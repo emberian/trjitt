@@ -331,6 +331,7 @@ import Trjitt.Backend.X64StubBind
 import Trjitt.Backend.X64ExitLabels
 import Trjitt.Backend.X64FrameSafe
 import Trjitt.Backend.X64PcTableLabel
+import Trjitt.Backend.X64PcTableBody
 import Trjitt.Backend.X64IdBig
 import Trjitt.Backend.X64IdPay
 import Trjitt.Backend.X64IdSlice

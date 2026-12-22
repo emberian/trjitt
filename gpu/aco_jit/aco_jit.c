@@ -902,6 +902,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
     if (opts->force_pda_support) sb_printf(&sb, "#define ACO_HAS_PDA 1\n");
     if (opts->enable_cow_slabs) sb_printf(&sb, "#define ACO_HAS_COW 1\n");
     if (opts->trace_pcs) sb_printf(&sb, "#define ACO_PROFILE 1\n");
+    if (opts->enable_pda_memo && !opts->force_pda_support) sb_printf(&sb, "#define ACO_PDA_MEMO 1\n#define ACO_SIGNER_MEMO 1\n");
     st.has_pda = has_pda;
     sb_printf(&sb, "#include \"aco_runtime.glsl\"\n\n");
     sb_printf(&sb, "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n");
@@ -1516,6 +1517,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_init(&out, (size_t)n_hot_insns * 64u + 12288u);
 
   int hot_has_pda   = opts->force_pda_support ? 1 : 0;
+  int hot_derives   = 0;
   int need_div64    = 0;
   int need_eval_alu = (ver == 2u) ? 1 : 0;
   for (uint32_t i = 0; i < N; i++) {
@@ -1531,6 +1533,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
           sid == ACO_SYS_CREATE_PROGRAM_ADDRESS) {
         hot_has_pda = 1;
       }
+      if (sid == ACO_SYS_TRY_FIND_PROGRAM_ADDRESS || sid == ACO_SYS_CREATE_PROGRAM_ADDRESS) hot_derives = 1;
       continue;
     }
     uint32_t cls = s.op & 7u, k = s.op >> 4;
@@ -1564,6 +1567,8 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   if (need_eval_alu) sb_printf(&out, "#define ACO_NEED_EVAL_ALU 1\n");
   if (opts->force_pda_support) sb_printf(&out, "#define ACO_HAS_PDA 1\n");
   if (opts->enable_cow_slabs) sb_printf(&out, "#define ACO_HAS_COW 1\n");
+  if (opts->enable_pda_memo) sb_printf(&out, "#define ACO_SIGNER_MEMO 1\n");
+  if (opts->enable_pda_memo && hot_derives && !opts->force_pda_support) sb_printf(&out, "#define ACO_PDA_MEMO 1\n");
   sb_printf(&out, "#include \"aco_runtime.glsl\"\n\n");
 
   /* Emit 16-bucketed tryLookupHotPc (in ACO_SLIM_HOT, only entry & post-yield resume PCs are needed!) */
@@ -2437,7 +2442,7 @@ int aco_jit_compile_spirv(const char  *glsl_source,
   return ACO_JIT_SUCCESS;
 }
 
-int aco_jit_emit_crypto_service_glsl(int enable_cow_slabs, char **out_glsl, size_t *out_glsl_len) {
+int aco_jit_emit_crypto_service_glsl(int flags, char **out_glsl, size_t *out_glsl_len) {
   if (!out_glsl || !out_glsl_len) return ACO_JIT_ERR_ARGS;
   aco_strbuf_t sb;
   sb_init(&sb, 2048);
@@ -2448,14 +2453,15 @@ int aco_jit_emit_crypto_service_glsl(int enable_cow_slabs, char **out_glsl, size
   sb_printf(&sb, "#define ACO_SLIM_HOT 1\n");
   sb_printf(&sb, "#define ACO_TIER0_ONLY 1\n");
   sb_printf(&sb, "#define ACO_HAS_PDA 1\n");
-  if (enable_cow_slabs) sb_printf(&sb, "#define ACO_HAS_COW 1\n");
+  if (flags & ACO_SERVICE_COW) sb_printf(&sb, "#define ACO_HAS_COW 1\n");
+  if (flags & ACO_SERVICE_PDA_MEMO) sb_printf(&sb, "#define ACO_PDA_MEMO 1\n");
   sb_printf(&sb, "#include \"aco_runtime.glsl\"\n\n");
   sb_printf(&sb, "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n");
   sb_printf(&sb, "    outFn = 0u; outLb = 0u; return false;\n}\n\n");
   sb_printf(&sb, "void main() {\n");
   sb_printf(&sb, "    if (laneId() >= cfg.laneCount) return;\n");
   sb_printf(&sb, "    if (!initLaneState(true, ACO_STATUS_YIELD_CRYPTO)) return;\n");
-  sb_printf(&sb, "    int sr = execSyscall(L_LD32(28u), 0u, pc);\n");
+  sb_printf(&sb, "    int sr = execSyscall(L_LD32(28u) & 255u, 0u, pc);\n");
   sb_printf(&sb, "    if (sr == 0 && code == ACO_STATUS_OK) code = ACO_STATUS_YIELD_COLD;\n");
   sb_printf(&sb, "    saveContinuation();\n");
   sb_printf(&sb, "}\n");
@@ -2501,7 +2507,7 @@ int aco_jit_emit_quote_io_glsl(char **out_glsl, size_t *out_glsl_len) {
     "        uint tmpl = lane_w[q + 4u], pinfo = lane_w[q + 5u];\n"
     "        uvec4 ph0 = shared_arena[tmpl], ph1 = shared_arena[tmpl + 1u], ph2 = shared_arena[tmpl + 2u];\n"
     "        clearTouched();\n"
-    "        [[dont_unroll]] for (uint w = 0u; w < ph2.y; w++) L_ST32(ZONE_PRIV + w, sharedLoad32(ph2.x + w));\n"
+    "        copyFromShared(ZONE_PRIV, ph2.x, ph2.y);\n"
     "        uint off = pinfo & 0x00ffffffu, n = min(pinfo >> 24, 16u);\n"
     "        [[dont_unroll]] for (uint b = 0u; b < n; b++) {\n"
     "            uint p = off + b, w = ZONE_PRIV + (p >> 2), sh = (p & 3u) * 8u;\n"
@@ -2581,10 +2587,11 @@ int aco_jit_emit_scheduler_glsl(char **out_glsl, size_t *out_glsl_len) {
     "}\n", out_glsl, out_glsl_len);
 }
 
-int aco_jit_emit_cpi_service_glsl(int enable_cow_slabs, char **out_glsl, size_t *out_glsl_len) {
-  return emit_fixed_shader(enable_cow_slabs
-      ? "#define ACO_SLIM_HOT 1\n#define ACO_TIER0_ONLY 1\n#define ACO_HAS_CPI 1\n#define ACO_HAS_COW 1\n"
-      : "#define ACO_SLIM_HOT 1\n#define ACO_TIER0_ONLY 1\n#define ACO_HAS_CPI 1\n",
+int aco_jit_emit_cpi_service_glsl(int flags, char **out_glsl, size_t *out_glsl_len) {
+  char defines[192];
+  snprintf(defines, sizeof(defines), "#define ACO_SLIM_HOT 1\n#define ACO_TIER0_ONLY 1\n#define ACO_HAS_CPI 1\n%s%s",
+           (flags & ACO_SERVICE_COW) ? "#define ACO_HAS_COW 1\n" : "", (flags & ACO_SERVICE_PDA_MEMO) ? "#define ACO_PDA_MEMO 1\n" : "");
+  return emit_fixed_shader(defines,
     "bool tryLookupHotPc(uint targetPc, int64_t availCu, out uint outFn, out uint outLb) {\n"
     "    outFn = 0u; outLb = 0u; return false;\n}\n"
     "#include \"aco_cpi.glsl\"\n", out_glsl, out_glsl_len);

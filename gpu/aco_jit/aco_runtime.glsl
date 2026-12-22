@@ -165,11 +165,22 @@ uint progWordLoad32(uint w) { return prog_arena[w >> 2][w & 3u]; }
 uint cowBaseWord(uint slot) { return ZONE_COW + slot * 17u; }
 uint cowBloomBit(uint tag)  { return 1u << ((tag * 0x9e3779b1u) >> 27); }
 
+// Lane words [dst, dst + n) <- SharedArena words [src, src + n), eight per turn with every load ahead
+// of every store: a load from any buffer waits for the stores before it, so a word-by-word copy
+// costs a memory round trip per word.
+void copyFromShared(uint dst, uint src, uint n) {
+    [[dont_unroll]] for (uint w = 0u; w < n; w += 8u) {
+        uint v[8];
+        [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = sharedLoad32(src + min(w + j, n - 1u));
+        [[unroll]] for (uint j = 0u; j < 8u; j++) if (w + j < n) L_ST32(dst + w + j, v[j]);
+    }
+}
+
 // Whether the current lane's program changed only what it may: every account's key, owner and length
 // as serialized, lamports moved only between writable accounts, out of accounts it owns, and in
 // balance. Account table entry a: (input offset, header word, bit 0 signer | 1 writable |
-// 2 executable | 3 owned | 4 data in overlay lines | first index << 8, data length), (snapshot word, 0, 0, 0), header and
-// snapshot words relative to ZONE_PRIV.
+// 2 executable | 3 owned | 4 data in overlay lines | first index << 8, data length), (snapshot word, and the
+// first three words of the key for the CPI service's search), header and snapshot words relative to ZONE_PRIV.
 bool verifyAccounts() {
     uvec4 ph3 = shared_arena[patVecOff + 3u];
     uint img = shared_arena[patVecOff + 2u].x;
@@ -177,8 +188,9 @@ bool verifyAccounts() {
     [[dont_unroll]] for (uint a = 0u; a < ph3.y; a++) {
         uvec4 e = shared_arena[(ph3.x >> 2) + 2u * a];
         if ((e.z >> 8) != a) continue;
+        // unrolled: the 36 loads of an account are in flight together
         uint diff = 0u;
-        [[dont_unroll]] for (uint w = 2u; w < 22u; w++) {
+        [[unroll]] for (uint w = 2u; w < 22u; w++) {
             if (w != 18u && w != 19u) diff |= L_LD32(ZONE_PRIV + e.y + w) ^ sharedLoad32(img + e.y + w);
         }
         if (diff != 0u) return false;
@@ -477,7 +489,7 @@ uint readWinWord(uint winOff, uint w) {
     return progWordLoad32(idx);
 }
 
-#if !defined(ACO_SLIM_HOT) || defined(ACO_HAS_PDA) || defined(ACO_HAS_CPI)
+#if !defined(ACO_SLIM_HOT) || defined(ACO_HAS_PDA) || defined(ACO_HAS_CPI) || defined(ACO_PDA_MEMO)
 // Single-call-site cold memory op (contains EXACTLY ONE lexical resolveSpan call!)
 uint64_t memoryOpCold(uint64_t addr, uint sz, bool isStore, uint64_t val) {
     uint64_t res = 0ul;
@@ -511,6 +523,115 @@ uint64_t memoryOpCold(uint64_t addr, uint sz, bool isStore, uint64_t val) {
     }
     return res;
 }
+#endif
+
+#ifdef ACO_PDA_MEMO
+// Program-address memo. A derived address is a pure function of the deriving program's id and the
+// seeds, so one that the crypto service has computed is kept by its exact key and later calls with
+// the same key take the result without the hash and the curve test.
+//
+// Key, in the lane's hash scratch: a header word (kind | seeds << 8 | key words << 16; kind 1 =
+// sol_try_find_program_address, 2 = sol_create_program_address and CPI signers), the seed lengths
+// as 16 bytes, the program id, and the seeds, each padded to 8 bytes.
+// Table: shared_arena[0] = (word offset of the slots, slot mask). A slot holds the word offset of an
+// entry or 0; an entry is its hash, the key, the address (8 words) and the bump.
+// The crypto service posts what it computes to a queue behind the callee layout requests: MEMO_Q
+// claim words, then MEMO_Q records of MEMO_REC words (key, address, bump). The host adds them to the
+// table between command buffers.
+const uint MEMO_Q = 64u, MEMO_REC = 152u, MEMO_PROBES = 8u, MEMO_REQ_WORDS = 1u + 8u * 68u;
+
+// Returns the key's length in words, or 0 when only the exact path can decide: the list, a seed or
+// the program id is not readable as one span, or there are too many or too long seeds. Reads only.
+uint pdaKey(uint kind, uint64_t list, uint64_t count, uint64_t progPtr, bool ownProg) {
+    if (count > ((kind == 1u) ? 15ul : 16ul)) return 0u;
+    uint n = uint(count), kw = 13u, i = 0u, st = 0u, off = 0u;
+    uint64_t sp = 0ul, sl = 0ul;
+    [[dont_unroll]] for (uint k = 1u; k < 5u; k++) L_ST32(HASH_SCRATCH + k, 0u);
+    if (ownProg) {
+        uvec4 a = prog_arena[4u + 4u * progIdx + 2u], b = prog_arena[4u + 4u * progIdx + 3u];
+        L_ST32(HASH_SCRATCH + 5u, a.x); L_ST32(HASH_SCRATCH + 6u, a.y); L_ST32(HASH_SCRATCH + 7u, a.z); L_ST32(HASH_SCRATCH + 8u, a.w);
+        L_ST32(HASH_SCRATCH + 9u, b.x); L_ST32(HASH_SCRATCH + 10u, b.y); L_ST32(HASH_SCRATCH + 11u, b.z); L_ST32(HASH_SCRATCH + 12u, b.w);
+    }
+    // One loop over every read, so the resolver is inlined once: st 0 a seed's pointer, 1 its
+    // length, 2 its bytes, 3 the program id. A slice is checked as a whole before its first read.
+    [[dont_unroll]] for (;;) {
+        if (st == 0u && i == n) { if (ownProg) break; st = 3u; off = 0u; }
+        uint64_t a;
+        uint sz = 8u, whole = 0u;
+        if (st == 0u)      { a = list + uint64_t(i * 16u); whole = (i == 0u) ? n * 16u : 0u; }
+        else if (st == 1u) { a = list + uint64_t(i * 16u + 8u); }
+        else if (st == 2u) {
+            uint rem = uint(sl) - off;
+            a = sp + uint64_t(off); sz = (rem >= 8u) ? 8u : ((rem >= 4u) ? 4u : 1u); whole = (off == 0u) ? uint(sl) : 0u;
+        }
+        else               { a = progPtr + uint64_t(off); whole = (off == 0u) ? 32u : 0u; }
+        uint wOff, rel, span;
+        if (whole != 0u && !resolveSpan(a, whole, false, wOff, rel, span)) { code = ACO_STATUS_OK; return 0u; }
+        uint64_t v = memoryOpCold(a, sz, false, 0ul);
+        if (code != ACO_STATUS_OK) { code = ACO_STATUS_OK; return 0u; }
+        if (st == 0u) { sp = v; st = 1u; }
+        else if (st == 1u) {
+            if (v > 32ul) return 0u;
+            sl = v; off = 0u;
+            uint lw = HASH_SCRATCH + 1u + (i >> 2);
+            L_ST32(lw, L_LD32(lw) | (uint(v) << ((i & 3u) * 8u)));
+            if (v == 0ul) { i++; st = 0u; } else st = 2u;
+        } else if (st == 2u) {
+            // `kw` stays at the seed's first word until the seed is complete
+            uint w = HASH_SCRATCH + kw + (off >> 2);
+            if ((off & 7u) == 0u) { L_ST32(w, 0u); L_ST32(w + 1u, 0u); }
+            if (sz == 1u) L_ST32(w, L_LD32(w) | (uint(v) << ((off & 3u) * 8u)));
+            else { L_ST32(w, uint(v)); if (sz == 8u) L_ST32(w + 1u, uint(v >> 32)); }
+            off += sz;
+            if (off >= uint(sl)) { kw += ((uint(sl) + 7u) >> 3) * 2u; i++; st = 0u; }
+        } else {
+            L_ST32(HASH_SCRATCH + 5u + (off >> 2), uint(v)); L_ST32(HASH_SCRATCH + 6u + (off >> 2), uint(v >> 32));
+            off += 8u;
+            if (off == 32u) break;
+        }
+    }
+    L_ST32(HASH_SCRATCH, kind | (n << 8) | (kw << 16));
+    return kw;
+}
+
+// The table entry whose key equals the one in the hash scratch, or 0. `h` is the key's hash.
+uint pdaMemoFind(uint kw, out uint h) {
+    h = 0x811c9dc5u;
+    [[dont_unroll]] for (uint k = 0u; k < kw; k++) { h = (h ^ L_LD32(HASH_SCRATCH + k)) * 0x01000193u; h ^= h >> 15; }
+    h |= 1u;
+    uvec4 hd = shared_arena[0];
+    if (hd.x == 0u) return 0u;
+    [[dont_unroll]] for (uint p = 0u; p < MEMO_PROBES; p++) {
+        uint e = sharedLoad32(hd.x + ((h + p) & hd.y));
+        if (e == 0u) return 0u;
+        if (sharedLoad32(e) != h) continue;
+        uint k = 0u;
+        [[dont_unroll]] while (k < kw && sharedLoad32(e + 1u + k) == L_LD32(HASH_SCRATCH + k)) k++;
+        if (k == kw) return e;
+    }
+    return 0u;
+}
+
+#ifdef ACO_HAS_PDA
+// Hand a derivation the crypto service has just completed to the host. `queue` is the first claim
+// word. One lane per key writes the record; a full neighbourhood drops it, and a later batch posts
+// it again.
+void pdaMemoPost(uint queue, uint kind, uint64_t list, uint64_t count, uint64_t progPtr, bool ownProg, uint z[8], uint bump) {
+    uint h, kw = pdaKey(kind, list, count, progPtr, ownProg);
+    if (kw == 0u || pdaMemoFind(kw, h) != 0u) return;
+    [[dont_unroll]] for (uint p = 0u; p < 4u; p++) {
+        uint slot = (h + p) & (MEMO_Q - 1u);
+        uint was = atomicCompSwap(lane_w[queue + slot], 0u, h);
+        if (was == h) return;
+        if (was != 0u) continue;
+        uint rec = queue + MEMO_Q + slot * MEMO_REC;
+        [[dont_unroll]] for (uint k = 0u; k < kw; k++) lane_w[rec + k] = L_LD32(HASH_SCRATCH + k);
+        [[dont_unroll]] for (uint k = 0u; k < 8u; k++) lane_w[rec + kw + k] = z[k];
+        lane_w[rec + kw + 8u] = bump;
+        return;
+    }
+}
+#endif
 #endif
 
 #ifdef ACO_HAS_PDA
@@ -655,15 +776,36 @@ void shaDigest(uint scratchBase, uint n, out uint z[8]) {
 }
 #endif
 
+// The 32 bytes at byte `b` of a window as eight words, at any alignment. Word indices are held at
+// `last`, the word of the last byte the caller resolved, so every load is inside that span. One
+// branch on the window's source, then nine loads nothing separates.
+void winWords8(uint winOff, uint b, uint last, out uint v[8]) {
+    uint base = winOff & WIN_OFF_MASK, tag = winOff & 0xc0000000u, w = b >> 2, x[9];
+    if (tag == WIN_SRC_LANE) {
+        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = L_LD32(base + min(w + j, last));
+    } else if (tag == WIN_SRC_SHARED) {
+        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = sharedLoad32(base + min(w + j, last));
+    } else {
+        [[unroll]] for (uint j = 0u; j < 9u; j++) x[j] = progWordLoad32(base + min(w + j, last));
+    }
+    uint s = (b & 3u) * 8u, c = (32u - s) & 31u;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = (s == 0u) ? x[j] : ((x[j] >> s) | (x[j + 1u] << c));
+}
+
 // =========================================================================
 // Single-`resolveSpan` Unified Syscall Engine (1 Lexical `resolveSpan` Copy!)
 // =========================================================================
 int execSyscall(uint sysId, uint rawHash, uint nextPc) {
     if (sysId == 1u || sysId == 21u) {
 #ifndef ACO_HAS_PDA
-        // Signer seeds go through the crypto service first, which passes the lane on as YIELD_CPI
+        // Signer addresses come from the memo in the CPI service, or from the crypto service, which
+        // then passes the lane on as YIELD_CPI. Without a memo the crypto service is always first.
         pc = nextPc; yieldInfo = sysId;
+#ifdef ACO_SIGNER_MEMO
+        code = ACO_STATUS_YIELD_CPI;
+#else
         code = (r5 != 0ul) ? ACO_STATUS_YIELD_CRYPTO : ACO_STATUS_YIELD_CPI;
+#endif
         return 2;
 #endif
     }
@@ -799,6 +941,12 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
                     }
                     if (isSearch) memoryOpCold(r5, 1u, true, uint64_t(uint(b)));
                     if (!isSigner) r0 = 0ul;
+#ifdef ACO_PDA_MEMO
+                    if (code == ACO_STATUS_OK) {
+                        pdaMemoPost(cfg.laneBase + 2u * ((cfg.laneCount + 31u) >> 5) + MEMO_REQ_WORDS,
+                                    isSearch ? 1u : 2u, list, count, r3, isSigner, z, uint(b));
+                    }
+#endif
                     break;
                 }
                 if (isSigner) { code = ACO_STATUS_NEEDS_CPU; return 2; }
@@ -806,10 +954,49 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
             }
         }
         if (code != ACO_STATUS_OK) return 2;
-        if (isSigner) { pc = nextPc; yieldInfo = sysId; code = ACO_STATUS_YIELD_CPI; return 2; }
+        if (isSigner) {
+            pc = nextPc; yieldInfo = sysId; code = ACO_STATUS_YIELD_CPI;
+#ifdef ACO_PDA_MEMO
+            yieldInfo |= 256u; // tells the CPI service that the signer addresses are in place
+#endif
+            return 2;
+        }
         return 0;
     }
 #else
+#ifdef ACO_PDA_MEMO
+    if (sysId == 11u || sysId == 18u) {
+        // A derivation the memo holds completes here, with every check and charge of the exact path
+        // (the crypto service) made first and nothing written unless all of them pass. Whatever
+        // does not pass is left for the exact path to judge.
+        bool search = (sysId == 11u);
+        uint h, kw = pdaKey(search ? 1u : 2u, r1, r2, r3, false);
+        uint e = (kw != 0u) ? pdaMemoFind(kw, h) : 0u;
+        if (e != 0u) {
+            uint bump = sharedLoad32(e + 9u + kw);
+            int64_t cost = search ? int64_t(1500u * (256u - bump)) : 1500l;
+            uint wA = 0u, relA = 0u, spanA = 0u, wB = 0u, relB = 0u;
+            bool ok = cu >= cost;
+            [[dont_unroll]] for (uint o = 0u; ok && o < (search ? 2u : 1u); o++) {
+                uint w, rel, span;
+                ok = resolveSpan(o == 0u ? r4 : r5, o == 0u ? 32u : 1u, true, w, rel, span);
+                if (o == 0u) { wA = w; relA = rel; spanA = span; } else { wB = w; relB = rel; }
+            }
+            code = ACO_STATUS_OK;
+            if (ok && (relA & 3u) == 0u && spanA >= 32u) {
+                cu -= cost;
+                uint aw = (wA & WIN_OFF_MASK) + (relA >> 2);
+                [[dont_unroll]] for (uint k = 0u; k < 8u; k++) L_ST32(aw + k, sharedLoad32(e + 1u + kw + k));
+                if (search) {
+                    uint bw = (wB & WIN_OFF_MASK) + (relB >> 2), sh = (relB & 3u) * 8u;
+                    L_ST32(bw, (L_LD32(bw) & ~(255u << sh)) | (bump << sh));
+                }
+                r0 = 0ul;
+                return 0;
+            }
+        }
+    }
+#endif
     if (sysId == 10u || sysId == 11u || sysId == 18u || sysId == 19u || sysId == 22u) {
         pc = nextPc; yieldInfo = sysId; code = ACO_STATUS_YIELD_CRYPTO; return 2;
     }
@@ -958,23 +1145,48 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
 
             uint chunk = min(stepLen - pos, hasVa1 ? min(rem0, rem1) : rem0);
             uint done = 0u;
-            if (!stepBack && stepOp != 5u && chunk >= 4u && (rel0 & 3u) == 0u &&
-                (stepOp == 2u || stepOp == 6u ||
-                 (stepOp == 1u && (rel1 & 3u) == 0u) ||
-                 ((stepOp == 3u || stepOp == 4u) && (pos & 3u) == 0u))) {
+            // Whole words, eight per turn with every load ahead of every store: a memory operation
+            // on the lane waits for the ones before it, so word by word (or byte by byte) a copy
+            // costs a round trip per step. A source may sit at any byte; a destination has to start
+            // on a word, which the byte loop below arranges by taking the bytes up to the next one
+            // first. memcpy refuses overlapping ranges and a forward memmove has its destination
+            // below its source, so no store of a turn reaches a word a later turn still has to read.
+            bool wide = (stepOp == 1u || stepOp == 5u) && !stepBack;
+            if (wide && stepOp == 1u && (rel0 & 3u) != 0u) chunk = min(chunk, 4u - (rel0 & 3u));
+            if (!stepBack && chunk >= 4u && ((rel0 & 3u) == 0u || stepOp == 5u)) {
                 uint nw = chunk >> 2, dw0 = (w0 & WIN_OFF_MASK) + (rel0 >> 2);
-                [[dont_unroll]] for (uint k = 0u; k < nw; k++) {
-                    if (stepOp == 4u) {
-                        L_ST32(aWin + (pos >> 2) + k, readWinWord(w0, (rel0 >> 2) + k));
-                    } else {
-                        uint v32 = (stepOp == 2u) ? fillRep32
-                                 : ((stepOp == 6u) ? uint(cmpDiff)
-                                 : ((stepOp == 3u) ? readWinWord(aWin, (pos >> 2) + k)
-                                                   : readWinWord(w1, (rel1 >> 2) + k)));
-                        L_ST32(dw0 + k, v32);
+                if (stepOp == 2u || stepOp == 6u) {
+                    uint v32 = (stepOp == 2u) ? fillRep32 : uint(cmpDiff);
+                    [[dont_unroll]] for (uint k = 0u; k < nw; k++) L_ST32(dw0 + k, v32);
+                    done = nw * 4u;
+                } else if (wide) {
+                    bool differ = false;
+                    uint last0 = (rel0 + chunk - 1u) >> 2, last1 = (rel1 + chunk - 1u) >> 2;
+                    [[dont_unroll]] for (uint k = 0u; k < nw && !differ; k += 8u) {
+                        uint a[8], b[8];
+                        winWords8(w1, rel1 + 4u * k, last1, b);
+                        if (stepOp == 1u) {
+                            [[unroll]] for (uint j = 0u; j < 8u; j++) if (k + j < nw) L_ST32(dw0 + k + j, b[j]);
+                        } else {
+                            winWords8(w0, rel0 + 4u * k, last0, a);
+                            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                                if (!differ && k + j < nw && a[j] != b[j]) {
+                                    // the first differing byte is the lowest one of the word
+                                    uint sh = uint(findLSB(a[j] ^ b[j])) & ~7u;
+                                    cmpDiff = int((a[j] >> sh) & 255u) - int((b[j] >> sh) & 255u);
+                                    differ = true;
+                                }
+                            }
+                        }
                     }
+                    if (differ) { pos = stepLen; chunk = 0u; } else done = nw * 4u;
+                } else if ((stepOp == 3u || stepOp == 4u) && (pos & 3u) == 0u) {
+                    [[dont_unroll]] for (uint k = 0u; k < nw; k++) {
+                        if (stepOp == 4u) L_ST32(aWin + (pos >> 2) + k, readWinWord(w0, (rel0 >> 2) + k));
+                        else              L_ST32(dw0 + k, readWinWord(aWin, (pos >> 2) + k));
+                    }
+                    done = nw * 4u;
                 }
-                done = nw * 4u;
             }
             [[dont_unroll]] for (uint k = done; k < chunk; k++) {
                 uint r0b = rel0 + k, p = pos + k;

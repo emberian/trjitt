@@ -36,42 +36,6 @@ uint stageOf(uint prog, uint at) {
     return at < p.y ? (prog_arena[p.x + at].x >> 16) : 0u;
 }
 
-// Callee lane `cb` of the current lane, for the layout `child`: its memory, except instruction data
-// that a CPI has to copy
-void loadCallee(uint cb, uint child) {
-    uvec4 c2 = shared_arena[child + 2u], c4 = shared_arena[child + 4u];
-    uint pb = laneBaseIdx;
-    // Callee lane: stack and heap cleared where its last call wrote, then the skeleton image, the
-    // account words that live in the caller, and the instruction data
-    laneBaseIdx = cb;
-    clearTouched();
-    [[dont_unroll]] for (uint w = 0u; w < c2.y; w++) L_ST32(ZONE_PRIV + w, sharedLoad32(c2.x + w));
-    [[dont_unroll]] for (uint e = 0u; e < c4.y; e++) {
-        uint t = c4.x + 3u * e, dst = ZONE_PRIV + sharedLoad32(t), src = ZONE_PRIV + sharedLoad32(t + 1u), c = sharedLoad32(t + 2u);
-        if ((c & RUN_NO_IN) != 0u) continue;
-        [[dont_unroll]] for (uint w = 0u; w < (c & RUN_LEN); w++) L_ST32(dst + w, X_LD32(pb, src + w));
-    }
-    laneBaseIdx = pb;
-}
-// ... and its header: `prog` at `level`, about to run its first instruction
-void armCallee(uint cb, uint child, uint prog, uint level, uint lid) {
-    uvec4 pr = prog_arena[4u + 4u * prog];
-    uint64_t sp = 0x200000000ul + ((pr.w == 1u || pr.w == 2u) ? uint64_t(cfg.stackWords * 4u) : 4096ul);
-    X_ST32(cb, 0u, child);
-    X_ST32(cb, 2u, uint(uint64_t(cu))); X_ST32(cb, 3u, uint(uint64_t(cu) >> 32));
-    [[dont_unroll]] for (uint w = 4u; w < 24u; w++) X_ST32(cb, w, 0u);
-    X_ST32(cb, 7u, 4u);                             // r1 = start of the input region
-    X_ST32(cb, 8u, shared_arena[child].z); X_ST32(cb, 9u, 4u);       // r2 = instruction data
-    X_ST32(cb, 24u, uint(sp)); X_ST32(cb, 25u, uint(sp >> 32));
-    X_ST32(cb, 26u, pr.z);
-    X_ST32(cb, 27u, (prog << 16) | (level << 24));
-    X_ST32(cb, 28u, 0u); X_ST32(cb, 29u, 0u); X_ST32(cb, 30u, 0u); X_ST32(cb, 31u, 1u);
-    X_ST32(cb, HDR_STK_TOUCH, 0u); X_ST32(cb, HDR_STK_TOUCH_HI, 0u); X_ST32(cb, HDR_HEAP_TOUCH, 0u);
-    X_ST32(cb, HDR_PARENT, lid + 1u);
-    X_ST32(cb, HDR_NEXT, 0u); X_ST32(cb, HDR_CHAIN, 0u);
-    X_ST32(cb, 1u, laneWord(ACO_STATUS_YIELD_COLD, stageOf(prog, pr.z)));
-}
-
 // System transfer on the caller's own accounts. `sig` metas are at HASH_SCRATCH + 3.
 bool systemTransfer(uint table, uint n, uint64_t data, uint len) {
     if (!charge(150u)) return false;
@@ -98,11 +62,140 @@ bool systemTransfer(uint table, uint n, uint64_t data, uint len) {
     return true;
 }
 
+#ifdef ACO_PDA_MEMO
+// The signer addresses of this call, from the memo. False sends the lane to the crypto service,
+// which derives them (or refuses the call) and posts what it derived.
+bool signersFromMemo() {
+    uint n = uint(r5), wOff, rel, span;
+    if (r5 > 4ul || cfg.frameWords < 512u || !resolveSpan(r4, n * 16u, false, wOff, rel, span)) return false;
+    [[dont_unroll]] for (uint job = 0u; job < n; job++) {
+        uint64_t list = rd64(r4 + uint64_t(job * 16u)), count = rd64(r4 + uint64_t(job * 16u + 8u));
+        if (code != ACO_STATUS_OK) return false;
+        uint h, kw = pdaKey(2u, list, count, 0ul, true);
+        uint e = (kw != 0u) ? pdaMemoFind(kw, h) : 0u;
+        if (e == 0u) return false;
+        [[dont_unroll]] for (uint k = 0u; k < 8u; k++) L_ST32(SIGNER_BASE + job * 8u + k, sharedLoad32(e + 1u + kw + k));
+    }
+    return true;
+}
+#endif
+
+// Ten consecutive words of a window from word `w`, with the index held at `last` so that every load
+// is inside the resolved span. One branch on the window's source, then loads nothing separates:
+// they are in flight together, where a load per call would cost a round trip each.
+void winWords10(uint winOff, uint w, uint last, out uint v[10]) {
+    uint base = winOff & WIN_OFF_MASK, tag = winOff & 0xc0000000u;
+    if (tag == WIN_SRC_LANE) {
+        [[unroll]] for (uint j = 0u; j < 10u; j++) v[j] = L_LD32(base + min(w + j, last));
+    } else if (tag == WIN_SRC_SHARED) {
+        [[unroll]] for (uint j = 0u; j < 10u; j++) v[j] = sharedLoad32(base + min(w + j, last));
+    } else {
+        [[unroll]] for (uint j = 0u; j < 10u; j++) v[j] = progWordLoad32(base + min(w + j, last));
+    }
+}
+
+// The 34 bytes at byte `b` of a window, at any alignment: a 32-byte key as eight words, and the two
+// bytes after it (the flags of a Rust AccountMeta)
+void winKey(uint winOff, uint b, uint last, out uint k[8], out uint tail) {
+    uint v[10];
+    winWords10(winOff, b >> 2, last, v);
+    uint s = (b & 3u) * 8u, c = (32u - s) & 31u;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) k[j] = (s == 0u) ? v[j] : ((v[j] >> s) | (v[j + 1u] << c));
+    tail = ((s == 0u) ? v[8] : ((v[8] >> s) | (v[9] << c))) & 0xffffu;
+}
+
+// A 32-byte key anywhere in guest memory; false when it is not readable as one span
+bool keyOf(uint64_t ptr, out uint k[8]) {
+    uint w, rel, span, tail;
+    if (!resolveSpan(ptr, 32u, false, w, rel, span) || span < 32u) return false;
+    winKey(w, rel, (rel + span - 1u) >> 2, k, tail);
+    return true;
+}
+
+// The first account at or after `from` whose key begins with k0..k2, or nAcc. The account table keeps
+// those three words beside each entry, so the search loads four entries per turn and nothing else.
+uint findAccount(uint table, uint nAcc, uint from, uint k0, uint k1, uint k2) {
+    [[dont_unroll]] for (uint a = from; a < nAcc; a += 4u) {
+        uvec4 t[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) t[j] = shared_arena[table + 2u * min(a + j, nAcc - 1u) + 1u];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            if (a + j < nAcc && t[j].y == k0 && t[j].z == k1 && t[j].w == k2) return a + j;
+        }
+    }
+    return nAcc;
+}
+
+// The first AccountInfo at or after `from` whose key pointer is 0x4_0000_0000 + want, or nInfo.
+// `first` is the array's first word in its window, `sw` an AccountInfo's size in words.
+uint findInfo(uint win, uint first, uint sw, uint nInfo, uint from, uint want) {
+    if ((win & 0xc0000000u) == WIN_SRC_LANE) {
+        uint base = (win & WIN_OFF_MASK) + first;
+        [[dont_unroll]] for (uint j = from; j < nInfo; j += 4u) {
+            uint lo[4], hi[4];
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                uint c = min(j + t, nInfo - 1u);
+                lo[t] = L_LD32(base + c * sw); hi[t] = L_LD32(base + c * sw + 1u);
+            }
+            [[unroll]] for (uint t = 0u; t < 4u; t++) if (j + t < nInfo && lo[t] == want && hi[t] == 4u) return j + t;
+        }
+        return nInfo;
+    }
+    [[dont_unroll]] for (uint j = from; j < nInfo; j++) {
+        if (readWinWord(win, first + j * sw) == want && readWinWord(win, first + j * sw + 1u) == 4u) return j;
+    }
+    return nInfo;
+}
+
+// Words [dst, dst + n) of lane `toBase` <- words [src, src + n) of lane `fromBase`, eight per turn
+void copyLane(uint toBase, uint dst, uint fromBase, uint src, uint n) {
+    [[dont_unroll]] for (uint w = 0u; w < n; w += 8u) {
+        uint v[8];
+        [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = X_LD32(fromBase, src + min(w + j, n - 1u));
+        [[unroll]] for (uint j = 0u; j < 8u; j++) if (w + j < n) X_ST32(toBase, dst + w + j, v[j]);
+    }
+}
+
+// Callee lane `cb` of the current lane, for the layout `child`: its memory, except instruction data
+// that a CPI has to copy
+void loadCallee(uint cb, uint child) {
+    uvec4 c2 = shared_arena[child + 2u], c4 = shared_arena[child + 4u];
+    uint pb = laneBaseIdx;
+    // Callee lane: stack and heap cleared where its last call wrote, then the skeleton image
+    // and the account words that live in the caller
+    laneBaseIdx = cb;
+    clearTouched();
+    copyFromShared(ZONE_PRIV, c2.x, c2.y);
+    [[dont_unroll]] for (uint e = 0u; e < c4.y; e++) {
+        uint t = c4.x + 3u * e, dst = ZONE_PRIV + sharedLoad32(t), src = ZONE_PRIV + sharedLoad32(t + 1u), c = sharedLoad32(t + 2u);
+        if ((c & RUN_NO_IN) != 0u) continue;
+        copyLane(cb, dst, pb, src, c & RUN_LEN);
+    }
+    laneBaseIdx = pb;
+}
+// ... and its header: `prog` at `level`, about to run its first instruction
+void armCallee(uint cb, uint child, uint prog, uint level, uint lid) {
+    uvec4 pr = prog_arena[4u + 4u * prog];
+    uint64_t sp = 0x200000000ul + ((pr.w == 1u || pr.w == 2u) ? uint64_t(cfg.stackWords * 4u) : 4096ul);
+    X_ST32(cb, 0u, child);
+    X_ST32(cb, 2u, uint(uint64_t(cu))); X_ST32(cb, 3u, uint(uint64_t(cu) >> 32));
+    [[dont_unroll]] for (uint w = 4u; w < 24u; w++) X_ST32(cb, w, 0u);
+    X_ST32(cb, 7u, 4u);                             // r1 = start of the input region
+    X_ST32(cb, 8u, shared_arena[child].z); X_ST32(cb, 9u, 4u);       // r2 = instruction data
+    X_ST32(cb, 24u, uint(sp)); X_ST32(cb, 25u, uint(sp >> 32));
+    X_ST32(cb, 26u, pr.z);
+    X_ST32(cb, 27u, (prog << 16) | (level << 24));
+    X_ST32(cb, 28u, 0u); X_ST32(cb, 29u, 0u); X_ST32(cb, 30u, 0u); X_ST32(cb, 31u, 1u);
+    X_ST32(cb, HDR_STK_TOUCH, 0u); X_ST32(cb, HDR_STK_TOUCH_HI, 0u); X_ST32(cb, HDR_HEAP_TOUCH, 0u);
+    X_ST32(cb, HDR_PARENT, lid + 1u);
+    X_ST32(cb, HDR_NEXT, 0u); X_ST32(cb, HDR_CHAIN, 0u);
+    X_ST32(cb, 1u, laneWord(ACO_STATUS_YIELD_COLD, stageOf(prog, pr.z)));
+}
+
 bool invokeCpi(uint lid) {
-    bool rust = (L_LD32(28u) == 21u);
+    bool rust = ((L_LD32(28u) & 255u) == 21u);
     uint per = lanesPerLevel();
     uvec4 ph3 = shared_arena[patVecOff + 3u];
-    uint table = ph3.x, nAcc = ph3.y;
+    uint table = ph3.x >> 2, nAcc = ph3.y, img = shared_arena[patVecOff + 2u].x;
     if (nAcc == 0u || cfg.frameWords < 512u) return decline();
     if (!charge(946u)) return false;
     uint64_t list = rd64(r1 + (rust ? 0ul : 8ul)), n64 = rd64(r1 + 16ul), data = rd64(r1 + 24ul);
@@ -112,55 +205,75 @@ bool invokeCpi(uint lid) {
     if (!charge(len / 250u + n * 34u / 250u + nInfo * 80u / 250u)) return false;
     if (!verifyAccounts()) return decline();
 
-    // Which program, and is it among the accounts this caller was given
-    uint k[8], prog = 0xffffffffu, any = 0u;
-    [[dont_unroll]] for (uint j = 0u; j < 8u; j++) { k[j] = uint(memoryOpCold(key + uint64_t(4u * j), 4u, false, 0ul)); any |= k[j]; }
+    // Which program
+    uint pk[8], prog = 0xffffffffu, any = 0u;
+    if (!keyOf(key, pk)) return decline();
+    [[unroll]] for (uint j = 0u; j < 8u; j++) any |= pk[j];
     [[dont_unroll]] for (uint p = 0u; p < 16u && any != 0u; p++) {
         uvec4 a = prog_arena[4u + 4u * p + 2u], b = prog_arena[4u + 4u * p + 3u];
-        if (prog_arena[4u + 4u * p].y != 0u && a == uvec4(k[0], k[1], k[2], k[3]) && b == uvec4(k[4], k[5], k[6], k[7])) { prog = p; break; }
+        if (prog_arena[4u + 4u * p].y != 0u && a == uvec4(pk[0], pk[1], pk[2], pk[3]) && b == uvec4(pk[4], pk[5], pk[6], pk[7])) { prog = p; break; }
     }
     if (any != 0u && prog == 0xffffffffu) return decline();
 
+    // The meta and AccountInfo arrays, each resolved once. One that is not a single span, or
+    // AccountInfos off a word boundary, is the CPU's.
+    uint mWin = 0u, mRel = 0u, mSpan = 0u, mSize = rust ? 34u : 16u;
+    uint iWin = 0u, iRel = 0u, iSpan = 0u, iSize = rust ? 48u : 56u;
+    if (n != 0u && (!resolveSpan(list, n * mSize, false, mWin, mRel, mSpan) || mSpan < n * mSize ||
+                    (!rust && (mRel & 3u) != 0u))) return decline();
+    if (nInfo != 0u && (!resolveSpan(r2, nInfo * iSize, false, iWin, iRel, iSpan) || iSpan < nInfo * iSize ||
+                        (iRel & 3u) != 0u)) return decline();
+    uint mLast = (mRel + mSpan - 1u) >> 2, iLast = (iRel + iSpan - 1u) >> 2;
+
     // Metas: i == n stands for the program account itself
-    uint sig = HASH_SCRATCH, nameCost = 0u;
+    uint sig = HASH_SCRATCH, nameCost = 0u, sigHash = 0x811c9dc5u;
+    uint seen[8] = uint[](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     [[dont_unroll]] for (uint i = 0u; i <= n; i++) {
-        uint flags = 0u;
+        uint k[8] = pk, flags = 0u;
         if (i < n) {
-            uint64_t m = list + uint64_t((rust ? 34u : 16u) * i);
-            uint64_t kp = rust ? m : rd64(m);
-            [[dont_unroll]] for (uint j = 0u; j < 8u; j++) k[j] = uint(memoryOpCold(kp + uint64_t(4u * j), 4u, false, 0ul));
-            uint f0 = rdByte(m + (rust ? 32ul : 8ul)), f1 = rdByte(m + (rust ? 33ul : 9ul));
-            uint sg = rust ? f0 : f1, wr = rust ? f1 : f0;
+            uint sg, wr;
+            if (rust) {
+                uint tail;
+                winKey(mWin, mRel + 34u * i, mLast, k, tail);
+                sg = tail & 255u; wr = tail >> 8;
+            } else {
+                uint v[10];
+                winWords10(mWin, (mRel >> 2) + 4u * i, mLast, v);
+                wr = v[2] & 255u; sg = (v[2] >> 8) & 255u;
+                if (!keyOf(pair64(v[0], v[1]), k)) return decline();
+            }
             if ((sg | wr) > 1u) return decline();
             flags = (sg != 0u ? META_SIGNER : 0u) | (wr != 0u ? META_WRITABLE : 0u);
-        } else {
-            [[dont_unroll]] for (uint j = 0u; j < 8u; j++) k[j] = uint(memoryOpCold(key + uint64_t(4u * j), 4u, false, 0ul));
         }
-        if (code != ACO_STATUS_OK) return decline();
+        // The account with this key: the first one whose whole key matches (keys of the caller's
+        // accounts equal the template's, which verifyAccounts has just checked)
         uint a = 0u;
         uvec4 e = uvec4(0u);
-        [[dont_unroll]] for (; a < nAcc; a++) {
-            e = shared_arena[(table >> 2) + 2u * a];
-            if ((e.z >> 8) != a) continue; // a repeat of an earlier account
-            uint h = ZONE_PRIV + e.y + 2u, j = 0u;
-            [[dont_unroll]] while (j < 8u && L_LD32(h + j) == k[j]) j++;
-            if (j == 8u) break;
+        [[dont_unroll]] for (;;) {
+            a = findAccount(table, nAcc, a, k[0], k[1], k[2]);
+            if (a == nAcc) return decline();
+            e = shared_arena[table + 2u * a];
+            uint kb = img + e.y + 2u, diff = 0u;
+            [[unroll]] for (uint j = 3u; j < 8u; j++) diff |= sharedLoad32(kb + j) ^ k[j];
+            if (diff == 0u) break;
+            a++;
         }
-        if (a == nAcc || (i < n && (e.z & 16u) != 0u)) return decline(); // bit 4: data lives in overlay lines
+        if ((e.z >> 8) != a || (i < n && (e.z & 16u) != 0u)) return decline(); // bit 4: data lives in overlay lines
         if (i == n) { if ((e.z & 4u) == 0u && prog != 0xffffffffu) return decline(); break; }
         if ((flags & META_WRITABLE) != 0u && (e.z & 2u) == 0u) return decline();
         if ((flags & META_SIGNER) != 0u && (e.z & 1u) == 0u) {
             bool ok = false;
             [[dont_unroll]] for (uint s = 0u; s < uint(r5) && !ok; s++) {
-                uint j = 0u;
-                [[dont_unroll]] while (j < 8u && L_LD32(SIGNER_BASE + 8u * s + j) == k[j]) j++;
-                ok = (j == 8u);
+                uint diff = 0u;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) diff |= L_LD32(SIGNER_BASE + 8u * s + j) ^ k[j];
+                ok = (diff == 0u);
             }
             if (!ok) return decline();
         }
-        bool first = true;
-        [[dont_unroll]] for (uint j = 0u; j < i; j++) if ((L_LD32(sig + 3u + j) & 0xffffffu) == a) { first = false; break; }
+        bool first = (seen[a >> 5] & (1u << (a & 31u))) == 0u;
+        seen[a >> 5] |= 1u << (a & 31u);
         L_ST32(sig + 3u + i, a | flags);
+        sigHash = (sigHash ^ (a | flags)) * 0x01000193u;
         if (!first) continue;
         nameCost += e.w / 250u;
         if ((e.z & 4u) != 0u) continue; // executable accounts need no AccountInfo
@@ -168,32 +281,43 @@ bool invokeCpi(uint lid) {
         uint64_t at = 0x400000000ul + uint64_t(e.x);
         bool found = false;
         [[dont_unroll]] for (uint j = 0u; j < nInfo && !found; j++) {
-            uint64_t q = r2 + uint64_t((rust ? 48u : 56u) * j);
-            if (rd64(q) != at + 8ul) continue;
-            uint64_t lam = rd64(q + 8ul), slice = rd64(q + 16ul), third = rd64(q + 24ul);
+            j = findInfo(iWin, iRel >> 2, iSize >> 2, nInfo, j, e.x + 8u);
+            if (j == nInfo) break;
+            uint v[10];
+            winWords10(iWin, (iRel >> 2) + j * (iSize >> 2), iLast, v);
+            uint64_t lam = pair64(v[2], v[3]), slice = pair64(v[4], v[5]), third = pair64(v[6], v[7]);
             if (rust) {
                 found = rd64(lam + 24ul) == at + 72ul && rd64(slice + 24ul) == at + 88ul &&
                         rd64(slice + 32ul) == uint64_t(e.w) && third == at + 40ul;
             } else {
-                found = lam == at + 72ul && slice == uint64_t(e.w) && third == at + 88ul && rd64(q + 32ul) == at + 40ul;
+                found = lam == at + 72ul && slice == uint64_t(e.w) && third == at + 88ul && pair64(v[8], v[9]) == at + 40ul;
             }
             if (code != ACO_STATUS_OK) return decline();
         }
         if (!found) return decline();
     }
     if (!charge(nameCost)) return false;
-    if (prog == 0xffffffffu) return systemTransfer(table, n, data, len);
+    if (prog == 0xffffffffu) return systemTransfer(ph3.x, n, data, len);
     if (cpiLevel >= 4u || lid + per >= cfg.laneCount) return decline();
     L_ST32(sig + 0u, prog); L_ST32(sig + 1u, len); L_ST32(sig + 2u, n);
+    sigHash = (sigHash ^ prog) * 0x01000193u;
+    sigHash = (sigHash ^ len) * 0x01000193u;
+    sigHash = (sigHash ^ n) * 0x01000193u;
 
-    // The layout built for this signature
+    // The layout built for this signature: its hash picks the candidate, a full compare confirms it
     uint child = 0xffffffffu;
     [[dont_unroll]] for (uint d = 0u; d < ph3.w; d++) {
         uint cand = sharedLoad32(ph3.z + d);
         if (cand == 0u) break;
-        uint sw = shared_arena[cand + 4u].w, j = 0u;
-        [[dont_unroll]] while (j < 3u + n && sharedLoad32(sw + j) == L_LD32(sig + j)) j++;
-        if (j == 3u + n) { child = cand; break; }
+        uint sw = shared_arena[cand + 4u].w, diff = 0u;
+        if (sharedLoad32(sw - 1u) != sigHash) continue; // kept in the word ahead of the signature
+        [[dont_unroll]] for (uint j = 0u; j < 3u + n && diff == 0u; j += 8u) {
+            [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                uint c = min(j + t, 2u + n);
+                diff |= sharedLoad32(sw + c) ^ L_LD32(sig + c);
+            }
+        }
+        if (diff == 0u) { child = cand; break; }
     }
     if (child == 0xffffffffu) {
         // Post the signature and leave the lane as it was: it is retried once the host has answered.
@@ -211,12 +335,27 @@ bool invokeCpi(uint lid) {
     uint cb = laneIdxOf(lid + per);
     uvec4 c4 = shared_arena[child + 4u];
     loadCallee(cb, child);
-    [[dont_unroll]] for (uint j = 0u; j < len; j += 4u) {
-        uint v = 0u;
-        if (len - j >= 4u) v = uint(memoryOpCold(data + uint64_t(j), 4u, false, 0ul));
-        else { [[dont_unroll]] for (uint b = 0u; b < len - j; b++) v |= rdByte(data + uint64_t(j + b)) << (8u * b); }
-        uint w = ZONE_PRIV + c4.z + (j >> 2);
-        X_ST32(cb, w, (len - j >= 4u) ? v : (X_LD32(cb, w) | v));
+    uint dWin, dRel, dSpan, ixw = ZONE_PRIV + c4.z;
+    if (len != 0u && resolveSpan(data, len, false, dWin, dRel, dSpan) && dSpan >= len && (dRel & 3u) == 0u) {
+        uint nw = len >> 2, dLast = (dRel + len - 1u) >> 2;
+        [[dont_unroll]] for (uint j = 0u; j < nw; j += 8u) {
+            uint v[8];
+            winWords8(dWin, dRel + 4u * j, dLast, v);
+            [[unroll]] for (uint t = 0u; t < 8u; t++) if (j + t < nw) X_ST32(cb, ixw + j + t, v[t]);
+        }
+        if ((len & 3u) != 0u) {
+            uint v = readWinWord(dWin, (dRel >> 2) + nw) & ((1u << ((len & 3u) * 8u)) - 1u);
+            X_ST32(cb, ixw + nw, X_LD32(cb, ixw + nw) | v);
+        }
+    } else {
+        code = ACO_STATUS_OK;
+        [[dont_unroll]] for (uint j = 0u; j < len; j += 4u) {
+            uint v = 0u;
+            if (len - j >= 4u) v = uint(memoryOpCold(data + uint64_t(j), 4u, false, 0ul));
+            else { [[dont_unroll]] for (uint b = 0u; b < len - j; b++) v |= rdByte(data + uint64_t(j + b)) << (8u * b); }
+            uint w = ixw + (j >> 2);
+            X_ST32(cb, w, (len - j >= 4u) ? v : (X_LD32(cb, w) | v));
+        }
     }
     if (code != ACO_STATUS_OK) return decline();
 
@@ -296,13 +435,11 @@ void finishCpi(uint lid, uint parentLid) {
     [[dont_unroll]] for (uint e = 0u; e < c4.y; e++) {
         uint t = c4.x + 3u * e, dst = ZONE_PRIV + sharedLoad32(t), src = ZONE_PRIV + sharedLoad32(t + 1u), c = sharedLoad32(t + 2u);
         if ((c & RUN_BACK) == 0u) continue;
-        [[dont_unroll]] for (uint w = 0u; w < (c & RUN_LEN); w++) X_ST32(pb, src + w, L_LD32(dst + w));
+        copyLane(pb, src, cb, dst, c & RUN_LEN);
     }
     uint rl = L_LD32(29u) >> 16, ret = ZONE_FRAMES + cfg.frameWords - 264u;
     X_ST32(pb, 29u, (X_LD32(pb, 29u) & 65535u) | (rl << 16));
-    if (rl != 0u) {
-        [[dont_unroll]] for (uint w = 0u; w < 8u + ((rl + 3u) >> 2); w++) X_ST32(pb, ret + w, L_LD32(ret + w));
-    }
+    if (rl != 0u) copyLane(pb, ret, cb, ret, 8u + ((rl + 3u) >> 2));
     X_ST32(pb, 4u, 0u); X_ST32(pb, 5u, 0u);
     if (chained) { X_ST32(pb, HDR_CHAIN, 0u); X_ST32(pb, 1u, laneWord(ACO_STATUS_OK, 0u)); return; }
     X_ST32(pb, 1u, laneWord(ACO_STATUS_YIELD_COLD, stageOf((X_LD32(pb, 27u) >> 16) & 255u, X_LD32(pb, 26u))));
@@ -316,6 +453,12 @@ void main() {
     if (thisRound(word)) return;
     if (st == ACO_STATUS_YIELD_CPI) {
         if (!initLaneState(true, ACO_STATUS_YIELD_CPI)) return;
+#ifdef ACO_PDA_MEMO
+        if (r5 != 0ul && (L_LD32(28u) & 256u) == 0u && !signersFromMemo()) {
+            L_ST32(1u, laneWord(ACO_STATUS_YIELD_CRYPTO, 0u));
+            return;
+        }
+#endif
         if (!invokeCpi(lid) && code == ACO_STATUS_OK) return; // waiting for its layout
         L_ST32(29u, (heapTop & 65535u) | (retDataLen << 16));
         L_ST64(2u, uint64_t(cu));

@@ -48,7 +48,8 @@ typedef struct {
   const char *shader_dir;       /* directory holding aco_runtime.glsl and aco_cpi.glsl ["."] */
   const char *glsl_compiler;    /* ["glslangValidator"] */
   const char *pipeline_cache;   /* file the driver's pipeline cache is loaded from and saved to [none] */
-  uint32_t    max_lanes;        /* quotes in flight per dispatch; larger submissions are split [16384] */
+  uint32_t    max_lanes;        /* quotes in flight per dispatch; larger submissions are split. Lanes that do not
+                                   fit one storage buffer are spread over up to four, within lane_bytes [16384] */
   uint32_t    call_levels;      /* 1 + deepest CPI nesting, 1..5 [1] */
   uint32_t    stack_bytes;      /* per call level, up to 256 KiB [65536] */
   uint32_t    heap_bytes;       /* per call level [32768] */
@@ -58,9 +59,11 @@ typedef struct {
   uint32_t    compile_threads;  /* [4] */
   uint64_t    program_bytes;    /* device memory for programs [256 MiB] */
   uint64_t    template_bytes;   /* device memory for templates [512 MiB] */
-  uint64_t    lane_bytes;       /* cap on lane state; lanes per dispatch shrink to fit [3.5 GiB] */
+  uint64_t    lane_bytes;       /* cap on lane state, all buffers together; lanes per dispatch shrink to fit [3.5 GiB] */
   uint8_t     clock[40];        /* Clock sysvar as sol_get_clock_sysvar writes it */
   uint8_t     rent[24];         /* Rent sysvar as sol_get_rent_sysvar writes it */
+  uint32_t    round_timing;     /* 1: a device timestamp per scheduler round, for trjitt_gpu_quote_round [0] */
+  const char *trace_dump;       /* file trjitt_gpu_quote_compile writes the recorded execution to, for analysis [none] */
 } trjitt_gpu_quote_options_t;
 
 typedef struct {
@@ -140,7 +143,9 @@ typedef struct {
   uint32_t submits;
   uint32_t rounds;        /* scheduler rounds the slowest split used */
   uint32_t layouts_built; /* new callee layouts */
+  uint32_t memo_added;    /* program addresses the crypto service derived and the memo now holds */
   uint32_t lanes_per_dispatch;
+  uint32_t lane_buffers;  /* storage buffers the lanes of a dispatch are spread over */
   uint32_t lane_state_bytes; /* one level */
   uint32_t n_stages;
   uint64_t stage_groups[64]; /* 32-lane groups run per stage: 0 interpreter, compiled ..., crypto, CPI */
@@ -190,6 +195,21 @@ TRJITT_GPU_API int trjitt_gpu_quote_compile(trjitt_gpu_quote_t *q, const trjitt_
 
 TRJITT_GPU_API int trjitt_gpu_quote_submit(trjitt_gpu_quote_t *q, const trjitt_gpu_quote_req_t *reqs, uint32_t n,
                             trjitt_gpu_receipt_t *out_receipts, trjitt_gpu_stats_t *out_stats);
+
+/* With options.round_timing: device time of scheduler round `round` of the last submission and the
+   32-lane groups each stage ran in it. Rounds count on through every command buffer of the
+   submission, empty ones included. TRJITT_GPU_ERR_ARGS past the last round. */
+TRJITT_GPU_API int trjitt_gpu_quote_round(const trjitt_gpu_quote_t *q, uint32_t round, double *out_ms, uint32_t out_groups[64]);
+
+/* What lane 0 of a call level holds after the last submission, for sizing: the reset masks, and
+   where its stack and heap are non-zero (words, bytes in 256-byte chunks, extent). Slow. */
+typedef struct {
+  uint64_t stack_mask;
+  uint32_t heap_mask;
+  uint32_t stack_words, stack_256, stack_high;
+  uint32_t heap_words, heap_256, heap_low, heap_high;
+} trjitt_gpu_footprint_t;
+TRJITT_GPU_API int trjitt_gpu_quote_footprint(trjitt_gpu_quote_t *q, uint32_t level, trjitt_gpu_footprint_t *out);
 
 /* After a submission that fit one dispatch: bytes [offset, offset + len) of a quote's input
    region as the call left them. Slow; for checking and debugging. */

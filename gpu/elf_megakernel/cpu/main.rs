@@ -7,6 +7,7 @@ use solana_address::Address;
 use solana_clock::Clock;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_message::Message;
+use solana_rent::Rent;
 use solana_transaction::Transaction;
 use std::{
     env, fs,
@@ -45,6 +46,13 @@ fn main() {
         unix_timestamp: u64at(&buf, 52) as i64,
     };
     svm.set_sysvar(&clock);
+    // The captured Rent sysvar: the bank's own account balances are only valid under its rent
+    #[allow(deprecated)]
+    svm.set_sysvar(&Rent {
+        lamports_per_byte: u64at(&buf, 68),
+        exemption_threshold: buf[76..84].try_into().unwrap(),
+        burn_percent: buf[84],
+    });
     for i in 0..programs {
         let k = addr(&buf, 164 + i * 32);
         svm.add_program(k, &fs::read(format!("{}/elf/{k}.so", args[2])).unwrap())
@@ -97,18 +105,93 @@ fn main() {
         accounts,
         data: packet[192..192 + u32at(packet, 12)].to_vec(),
     };
-    assert!(ix.program_id.to_string().starts_with("whirLb") && ix.data.len() == 49);
+    // Quote j carries `amount + j * step` in the u64 at `at` of the instruction data. Defaults: the
+    // Whirlpool fixtures' amount field, counting up.
     let n: usize = args[3].parse().unwrap();
+    let at: usize = args.get(5).map_or(8, |a| a.parse().unwrap());
+    let step: i64 = args.get(6).map_or(1, |a| a.parse().unwrap());
+    assert!(at + 8 <= ix.data.len());
     let fee = u32at(&buf, 16) == 0;
-    let amount = u64at(&ix.data, 8);
+    let amount = u64at(&ix.data, at);
     let transactions: Vec<_> = (0..n)
         .map(|j| {
             let mut x = ix.clone();
-            x.data[8..16].copy_from_slice(&(amount + j as u64).to_le_bytes());
+            let v = amount.wrapping_add((j as i64).wrapping_mul(step) as u64);
+            x.data[at..at + 8].copy_from_slice(&v.to_le_bytes());
             Transaction::new_unsigned(Message::new(&[x], Some(&payer)))
         })
         .collect();
     let mut file = BufWriter::new(fs::File::create(&args[4]).unwrap());
+    if let Some(slim_path) = args.get(7) {
+        // Large sweeps: every quote gets a slim row (units, then per account its 48-byte header and
+        // the first 72 bytes of its data, which hold a token balance), and every `full_step`-th
+        // quote a full row in the main file. Simulated in chunks so memory stays bounded.
+        let full_step: usize = args.get(8).map_or(128, |a| a.parse().unwrap());
+        let mut slim = BufWriter::new(fs::File::create(slim_path).unwrap());
+        let start = Instant::now();
+        let mut cu = 0u64;
+        for (c, chunk) in transactions.chunks(2048).enumerate() {
+            let rows = chunk
+                .par_iter()
+                .map(|tx| {
+                    let r = svm
+                        .simulate_transaction(tx.clone())
+                        .unwrap_or_else(|e| panic!("a quote failed on the reference: {:?}", e.err));
+                    let (mut full, mut short) = (Vec::new(), Vec::new());
+                    for (i, key) in keys.iter().enumerate() {
+                        let h = &bank[i * 96..];
+                        let at = full.len();
+                        if let Some((_, a)) = r
+                            .post_accounts
+                            .iter()
+                            .find(|(k, _)| k == key && u32at(h, 76) == 0)
+                        {
+                            full.extend_from_slice(a.owner().as_ref());
+                            full.extend(a.lamports().to_le_bytes());
+                            full.extend((a.data().len() as u64).to_le_bytes());
+                            full.extend(a.data());
+                        } else {
+                            full.extend(&h[32..72]);
+                            full.extend((u32at(h, 72) as u64).to_le_bytes());
+                            let off = u32at(h, 80) * 4;
+                            full.extend(&bank[off..off + u32at(h, 72)]);
+                        }
+                        // the fixture's own length, so every slim row has the same layout
+                        let keep = 48 + u32at(h, 72).min(72);
+                        assert!(full.len() - at >= keep, "an account shrank");
+                        short.extend(&full[at..at + keep]);
+                    }
+                    (r.meta.compute_units_consumed, full, short)
+                })
+                .collect::<Vec<_>>();
+            for (k, (cost, full, short)) in rows.iter().enumerate() {
+                let j = c * 2048 + k;
+                if j == 0 && !fee {
+                    let reference =
+                        fs::read(std::path::Path::new(&args[1]).with_extension("post")).unwrap();
+                    assert!(
+                        *full == reference && *cost == u32at(&buf, 16) as u64,
+                        "captured account postimage mismatch"
+                    );
+                }
+                if j % full_step == 0 {
+                    file.write_all(&cost.to_le_bytes()).unwrap();
+                    file.write_all(full).unwrap();
+                }
+                slim.write_all(&cost.to_le_bytes()).unwrap();
+                slim.write_all(short).unwrap();
+                cu += cost;
+            }
+        }
+        file.flush().unwrap();
+        slim.flush().unwrap();
+        let secs = start.elapsed().as_secs_f64();
+        println!(
+            "swaps={n} cu={cu} seconds={secs:.6} swaps/s={:.1} full rows every {full_step}",
+            n as f64 / secs
+        );
+        return;
+    }
     for threads in [1, 8] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -118,7 +201,10 @@ fn main() {
         let results = pool.install(|| {
             transactions
                 .par_iter()
-                .map(|tx| svm.simulate_transaction(tx.clone()).unwrap())
+                .map(|tx| {
+                    svm.simulate_transaction(tx.clone())
+                        .unwrap_or_else(|e| panic!("a quote failed on the reference: {:?}", e.err))
+                })
                 .collect::<Vec<_>>()
         });
         let secs = start.elapsed().as_secs_f64();

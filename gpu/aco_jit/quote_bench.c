@@ -8,7 +8,8 @@
      p, P  the same for raydium_cpmm calls with PDA derivation
      w  Whirlpool swaps through CPIs into SPL Token and Token-2022, x  the same with a transfer fee:
         amount sweeps against per-amount reference results
-     a  a captured PumpSwap swap with its seven CPIs, against the capture
+     a  a captured PumpSwap swap with its seven CPIs: an amount sweep against per-amount reference results
+     b  a captured Pump.fun bonding-curve buy, the same way
      c  cpi_router: two CPIs per call, checked against the transfer law
 
    Interpreter and compiled runs are both timed and both checked. Any mismatch is a non-zero exit. */
@@ -26,8 +27,8 @@
 #define Q(call)  do { int _r = (call); if (_r) DIE("line %d: %s = %d: %s", __LINE__, #call, _r, trjitt_gpu_quote_error(g_q)); } while (0)
 
 static trjitt_gpu_quote_t *g_q;
-static const char *g_inc = ".", *g_corpus = "../../corpus/mainnet", *g_records, *g_fixtures, *g_router, *g_cache;
-static uint32_t g_reps = 9, g_max = 16384, g_stage_insns;
+static const char *g_inc = ".", *g_corpus = "../../corpus/mainnet", *g_records, *g_fixtures, *g_router, *g_cache, *g_trace;
+static uint32_t g_reps = 9, g_max = 16384, g_stage_insns, g_rounds, g_cu_sweep, g_stack, g_heap, g_lane_gib;
 
 static double now_ms(void) {
   struct timespec t;
@@ -87,7 +88,7 @@ static const char *TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", *T22 =
 static void open_q(uint32_t levels, uint32_t stack, uint32_t heap, uint32_t cow, uint32_t lanes) {
   trjitt_gpu_quote_options_t o = {.shader_dir = g_inc, .pipeline_cache = g_cache, .max_lanes = lanes, .call_levels = levels,
                                   .stack_bytes = stack, .heap_bytes = heap, .cow_lines = cow, .stage_insns = g_stage_insns,
-                                  .template_bytes = 1ull << 30};
+                                  .template_bytes = 1ull << 30, .round_timing = g_rounds};
   uint64_t clock[5] = {0x1cc4b4faULL, 0x6b23a1d3ULL, 0x045dULL, 0x045eULL, 0x6b23fd86ULL};
   uint64_t rent[3] = {3480ULL, 0x4000000000000000ULL, 50ULL};
   memcpy(o.clock, clock, 40);
@@ -126,12 +127,26 @@ static double bench(const char *name, const char *tier, const trjitt_gpu_quote_r
   qsort(host, g_reps, 8, by_value); qsort(dev, g_reps, 8, by_value); qsort(reset, g_reps, 8, by_value);
   double h = host[g_reps / 2];
   printf("[QUOTE] %-20s %-9s n=%6u | host %8.3f ms (best %8.3f) | device %8.3f ms (reset+build %6.3f) | %10.1f k/s host-to-host, %10.1f k/s device | "
-         "rounds=%u submits=%u dispatches=%u lane=%u B x%u | mismatches=0\n",
+         "rounds=%u submits=%u dispatches=%u lane=%u B x%u in %u buffers | mismatches=0\n",
          name, tier, n, h, host[0], dev[g_reps / 2], reset[g_reps / 2], n / h, n / dev[g_reps / 2], st.rounds, st.submits, st.dispatches,
-         st.lane_state_bytes, st.lanes_per_dispatch);
+         st.lane_state_bytes, st.lanes_per_dispatch, st.lane_buffers);
   printf("        groups per stage:");
   for (uint32_t s = 0; s < st.n_stages; s++) printf(" %s%" PRIu64, s == 0 ? "interp=" : s == st.n_stages - 2 ? "crypto=" : s == st.n_stages - 1 ? "cpi=" : "", st.stage_groups[s]);
   printf("\n");
+  if (g_rounds) {
+    /* the last batch, round by round: time, then the stages that ran and their groups */
+    double ms, sum = 0;
+    uint32_t g[64];
+    for (uint32_t r = 0; trjitt_gpu_quote_round(g_q, r, &ms, g) == 0; r++) {
+      sum += ms;
+      printf("        round %3u %7.3f ms |", r, ms);
+      for (uint32_t s = 0; s < st.n_stages; s++) {
+        if (g[s]) printf(" %s%u:%u", s == 0 ? "interp" : s == st.n_stages - 2 ? "crypto" : s == st.n_stages - 1 ? "cpi" : "s", s, g[s]);
+      }
+      printf("\n");
+    }
+    printf("        rounds sum %.3f ms\n", sum);
+  }
   free(rc);
   return dev[g_reps / 2];
 }
@@ -425,14 +440,21 @@ static void suite_capture(const char *name, const char *id58, uint32_t want, uin
 
 typedef struct { const uint8_t *key, *owner, *data; uint64_t lamports; uint32_t len, exec; } fx_acct;
 typedef struct {
-  const uint8_t *ref;       /* per-quote references: (units, rows), or NULL */
+  const uint8_t *ref;       /* a full row per quote: (units, every account), or NULL */
+  const uint8_t *slim;      /* a slim row per quote: (units, per account its 48-byte header and up to 72 data bytes), or NULL */
+  const uint8_t *full;      /* with `slim`: a full row for every full_step-th quote */
   const uint8_t *post;      /* one row block for every quote */
   uint64_t units, budget;
-  size_t   row_bytes, at[4];
-  uint32_t n_probes;
+  size_t   row_bytes, slim_bytes, at[4], slim_at[4];
+  uint32_t n_probes, full_step;
 } fx_ctx;
 
+/* The reference of quote i: its units, and its full row (NULL when only a slim one exists) */
 static const uint8_t *fx_row(const fx_ctx *c, uint32_t i, uint64_t *units) {
+  if (c->slim) {
+    *units = r64(c->slim + (size_t)i * (8u + c->slim_bytes));
+    return i % c->full_step ? NULL : c->full + (size_t)(i / c->full_step) * (8u + c->row_bytes) + 8;
+  }
   if (!c->ref) { *units = c->units; return c->post; }
   const uint8_t *p = c->ref + (size_t)i * (8u + c->row_bytes);
   *units = r64(p);
@@ -443,11 +465,25 @@ static int check_fx(uint32_t i, const trjitt_gpu_receipt_t *r, void *vp) {
   uint64_t units;
   const uint8_t *row = fx_row(c, i, &units);
   int ok = r->status == 0 && r->r0 == 0 && (uint64_t)r->units_left == c->budget - units;
-  for (uint32_t k = 0; k < c->n_probes; k++) ok &= r->probe[k] == r64(row + c->at[k]);
+  if (c->slim) row = c->slim + (size_t)i * (8u + c->slim_bytes) + 8;
+  for (uint32_t k = 0; k < c->n_probes; k++) ok &= r->probe[k] == r64(row + (c->slim ? c->slim_at[k] : c->at[k]));
   return ok;
 }
 
-static void suite_fixture(const char *name, const char *file, const char *ref) {
+/* A reference file of at least `need` bytes, mapped (gigabytes: only what a check reads is loaded); NULL when absent */
+static const uint8_t *map_rows(const char *name, size_t need) {
+  char p[1200];
+  size_t len = 0;
+  snprintf(p, sizeof(p), "%s/%s", g_fixtures, name);
+  const uint8_t *m = plat_map_file(p, &len);
+  if (m && len < need) DIE("%s holds %zu bytes, %zu needed", p, len, need);
+  return m;
+}
+
+/* `ref` names the per-quote references: <ref>-<quotes>.slim and .full when they exist (see
+   gpu/elf_megakernel/cpu), else <ref>-16384.ref with a full row per quote. Quote i carries the
+   captured amount + i * step in the u64 at `at` of the instruction data. */
+static void suite_fixture(const char *name, const char *file, const char *ref, uint32_t at, int64_t step) {
   size_t n, pn = 0;
   uint8_t *in = slurpf(&n, g_fixtures, file);
   const uint8_t *h = in, *sys = in + 20, *pk = sys + 144;
@@ -456,7 +492,9 @@ static void suite_fixture(const char *name, const char *file, const char *ref) {
   CK(n == (size_t)(tx - in) + 288u && na <= 40);
 
   trjitt_gpu_quote_options_t o = {.shader_dir = g_inc, .pipeline_cache = g_cache, .max_lanes = g_max, .call_levels = 2,
-                                  .stack_bytes = 65536, .heap_bytes = 32768, .cow_lines = 1, .stage_insns = g_stage_insns, .max_stages = 48};
+                                  .stack_bytes = g_stack ? g_stack : 65536, .heap_bytes = g_heap ? g_heap : 32768, .cow_lines = 1,
+                                  .stage_insns = g_stage_insns, .max_stages = 48, .lane_bytes = (uint64_t)g_lane_gib << 30,
+                                  .round_timing = g_rounds, .trace_dump = g_trace};
   memcpy(o.clock, sys, 40);
   memcpy(o.rent, sys + 48, 17);
   if (trjitt_gpu_quote_open(&o, &g_q)) DIE("open: %s", trjitt_gpu_quote_error(NULL));
@@ -474,12 +512,14 @@ static void suite_fixture(const char *name, const char *file, const char *ref) {
   }
   fx_acct a[40];
   fx_ctx c = {.budget = budget, .units = r32(h + 16)};
-  size_t row_at[40];
+  size_t row_at[40], slim_row_at[40];
   for (uint32_t i = 0; i < na; i++) {
     const uint8_t *m = st + 96u * i;
     a[i] = (fx_acct){m, m + 32, st + 4u * (size_t)r32(m + 80), r64(m + 64), r32(m + 72), r32(m + 76)};
     row_at[i] = c.row_bytes;
     c.row_bytes += 48u + a[i].len;
+    slim_row_at[i] = c.slim_bytes;
+    c.slim_bytes += 48u + (a[i].len < 72u ? a[i].len : 72u);
   }
   uint32_t nm = r32(tx + 4), len = r32(tx + 12);
   CK(nm <= 40 && len <= 88);
@@ -497,14 +537,17 @@ static void suite_fixture(const char *name, const char *file, const char *ref) {
   uint32_t tm;
   Q(trjitt_gpu_quote_prepare_template(g_q, &t, &tm));
 
-  size_t ref_len = 0;
   if (ref) {
-    /* gigabytes of reference rows: mapped, so only what a check reads is loaded */
-    char p[1200];
-    snprintf(p, sizeof(p), "%s/%s", g_fixtures, ref);
-    c.ref = plat_map_file(p, &ref_len);
-    if (!c.ref) DIE("cannot open %s", p);
-    CK(ref_len >= (size_t)g_max * (8u + c.row_bytes));
+    char p[256];
+    c.full_step = g_max / 128u ? g_max / 128u : 1u;
+    snprintf(p, sizeof(p), "%s-%u.slim", ref, g_max);
+    c.slim = map_rows(p, (size_t)g_max * (8u + c.slim_bytes));
+    snprintf(p, sizeof(p), "%s-%u.full", ref, g_max);
+    if (c.slim) c.full = map_rows(p, (size_t)((g_max + c.full_step - 1u) / c.full_step) * (8u + c.row_bytes));
+    if (c.slim && !c.full) DIE("%s is missing beside its .slim", p);
+    snprintf(p, sizeof(p), "%s-16384.ref", ref);
+    if (!c.slim) c.ref = map_rows(p, (size_t)g_max * (8u + c.row_bytes));
+    if (!c.slim && !c.ref) DIE("no reference rows for %u quotes of %s", g_max, ref);
   } else {
     char p[256];
     snprintf(p, sizeof(p), "%s", file);
@@ -521,6 +564,7 @@ static void suite_fixture(const char *name, const char *file, const char *ref) {
     for (uint32_t j = 0; j < i; j++) seen |= which[j] == k;
     if (seen || !ga[i].is_writable || a[k].len < 165 || (memcmp(a[k].owner, tok, 32) && memcmp(a[k].owner, t22, 32))) continue;
     c.at[c.n_probes] = row_at[k] + 48u + 64u;
+    c.slim_at[c.n_probes] = slim_row_at[k] + 48u + 64u;
     pr[c.n_probes++] = trjitt_gpu_quote_account_offset(g_q, tm, i) + 64u;
   }
   Q(trjitt_gpu_quote_set_probes(g_q, tm, pr));
@@ -530,41 +574,73 @@ static void suite_fixture(const char *name, const char *file, const char *ref) {
   for (uint32_t i = 0; i < g_max; i++) {
     rq[i].tmpl = tm;
     if (!ref) continue;
-    rq[i].patch_offset = trjitt_gpu_quote_data_offset(g_q, tm) + 8u;
+    rq[i].patch_offset = trjitt_gpu_quote_data_offset(g_q, tm) + at;
     rq[i].patch_len = 8;
-    w64(rq[i].patch, r64(tx + 192 + 8) + i);
+    w64(rq[i].patch, r64(tx + 192 + at) + (uint64_t)((int64_t)i * step));
   }
   double t0 = bench(name, "interp", rq, g_max, check_fx, &c);
   compile(name, rq, 32);
   double t1 = bench(name, "compiled", rq, g_max, check_fx, &c);
 
-  /* Owner, balance, length and data of every account, on the first lanes */
-  uint32_t deep = g_max < 128 ? g_max : 128;
-  trjitt_gpu_receipt_t *rc = calloc(deep, sizeof(*rc));
+  if (g_cu_sweep) {
+    /* Where the time goes along the call: the same batch cut off at growing compute budgets. A lane
+       that runs out ends there, so the device time of budget B is the time of the call's first B units. */
+    trjitt_gpu_quote_req_t *cut = calloc(g_max, sizeof(*cut));
+    trjitt_gpu_receipt_t *cr = calloc(g_max, sizeof(*cr));
+    CK(cut && cr);
+    double prev = 0;
+    for (uint64_t b = g_cu_sweep; b < c.units + 2u * g_cu_sweep; b += g_cu_sweep) {
+      trjitt_gpu_stats_t st;
+      double best = 1e9;
+      for (uint32_t i = 0; i < g_max; i++) { cut[i] = rq[i]; cut[i].compute_units = b; }
+      for (int r = 0; r < 4; r++) {
+        Q(trjitt_gpu_quote_submit(g_q, cut, g_max, cr, &st));
+        if (r && st.device_ms - st.reset_ms < best) best = st.device_ms - st.reset_ms;
+      }
+      printf("[SWEEP] %-12s budget %7" PRIu64 " | status %3u | rounds %3u | %7.3f ms | +%6.3f ms | interp %" PRIu64 " crypto %" PRIu64 " cpi %" PRIu64 "\n",
+             name, b, cr[0].status, st.rounds, best, best - prev, st.stage_groups[0] * 32u / g_max, st.stage_groups[st.n_stages - 2] * 32u / g_max,
+             st.stage_groups[st.n_stages - 1] * 32u / g_max);
+      prev = best;
+    }
+    free(cut); free(cr);
+  }
+
+  /* Owner, balance, length and data of every account: on 128 lanes spread over a full batch when
+     the references have a full row for them, else on the first 128 */
+  uint32_t deep = g_max < 128 ? g_max : 128, stride = c.slim ? c.full_step : c.ref ? g_max / deep : 1u;
+  uint32_t batch = stride > 1u ? g_max : deep;
+  trjitt_gpu_receipt_t *rc = calloc(batch, sizeof(*rc));
   uint8_t *b = malloc(11u << 20);
   CK(rc && b);
-  Q(trjitt_gpu_quote_submit(g_q, rq, deep, rc, NULL));
+  Q(trjitt_gpu_quote_submit(g_q, rq, batch, rc, NULL));
   uint64_t bytes = 0;
-  for (uint32_t i = 0; i < deep; i++) {
+  for (uint32_t d = 0; d < deep; d++) {
+    uint32_t i = d * stride;
     uint64_t units;
     const uint8_t *row = fx_row(&c, i, &units);
-    CK(check_fx(i, &rc[i], &c));
+    CK(row && check_fx(i, &rc[i], &c));
     for (uint32_t j = 0; j < nm; j++) {
-      uint32_t k = which[j], at = trjitt_gpu_quote_account_offset(g_q, tm, j);
+      uint32_t k = which[j], at_j = trjitt_gpu_quote_account_offset(g_q, tm, j);
       const uint8_t *e = row + row_at[k];
       CK(r64(e + 40) == a[k].len);
-      Q(trjitt_gpu_quote_read_input(g_q, i, at - 48u, 48u, b)); /* owner, lamports, length */
+      Q(trjitt_gpu_quote_read_input(g_q, i, at_j - 48u, 48u, b)); /* owner, lamports, length */
       if (memcmp(b, e, 48)) DIE("%s: quote %u account %u: owner, balance or length differs", name, i, j);
-      if (a[k].len) Q(trjitt_gpu_quote_read_input(g_q, i, at, a[k].len, b));
+      if (a[k].len) Q(trjitt_gpu_quote_read_input(g_q, i, at_j, a[k].len, b));
       if (a[k].len && memcmp(b, e + 48, a[k].len)) DIE("%s: quote %u account %u: data differs", name, i, j);
       bytes += 48u + a[k].len;
     }
   }
+  if (stride > 1u) printf("        the %u quotes are every %u-th of one batch of %u\n", deep, stride, batch);
   printf("[BYTES] %-20s %u quotes: owner, balance, length and data of all %u accounts equal to the reference (%" PRIu64 " bytes)\n",
          name, deep, nm, bytes);
+  for (uint32_t lv = 0; lv < 2; lv++) {
+    trjitt_gpu_footprint_t fp;
+    Q(trjitt_gpu_quote_footprint(g_q, lv, &fp));
+    printf("[FOOT] %-20s level %u: stack mask %016" PRIx64 ", %u B non-zero, %u B in 256 B chunks, up to byte %u | heap mask %08x, %u B non-zero, %u B in 256 B chunks, bytes %u..%u\n",
+           name, lv, fp.stack_mask, fp.stack_words * 4u, fp.stack_256, fp.stack_high, fp.heap_mask, fp.heap_words * 4u, fp.heap_256, fp.heap_low, fp.heap_high);
+  }
   printf("[SPEEDUP] %s: interpreter %.3f ms -> compiled %.3f ms = %.2fx\n", name, t0, t1, t0 / t1);
   check_reset(name);
-  if (c.ref) plat_unmap(c.ref, ref_len);
   free(rq); free(rc); free(b); free(in);
   trjitt_gpu_quote_close(g_q);
 }
@@ -931,6 +1007,91 @@ static void suite_limits(void) {
   run_later_calls();
 }
 
+/* ------------------------------------------------------------------ L: what an instruction costs
+
+   Loops of one shape each, 2,000 iterations, compiled: device time per executed instruction at a lane
+   count small enough that every group runs at once, so the figure is latency and not throughput. */
+static void suite_latency(void) {
+#define ST(off, s) {0x7b, R(10, s), (off), 0}
+#define LD(d, off) {0x79, R(d, 10), (off), 0}
+#define ADD(d, s)  {0x0f, R(d, s), 0, 0}
+#define XOR(d, s)  {0xaf, R(d, s), 0, 0}
+#define ADDI(d, k) {0x07, R(d, 0), 0, (k)}
+#define MOV(d, s)  {0xbf, R(d, s), 0, 0}
+#define MOVI(d, k) {0xb7, R(d, 0), 0, (k)}
+#define JA0        {0x05, 0, 0, 0}
+#define SYS(name)  {0x85, R(0, 15), 0, (int32_t)sys_hash(name)}
+  /* r6 counts iterations, r7 points at the instruction data, r8 at a stack buffer 512 bytes down, and
+     [r10 - 8] holds r8. `tail` follows the loop's exit: functions the body calls. */
+  const struct { const char *name; uint32_t n, nt; ins_t body[40], tail[4]; } k[] = {
+      {"8 ALU", 8, 0, {ADD(2, 3), XOR(3, 2), ADDI(4, 3), ADD(4, 2), XOR(2, 4), ADDI(3, 7), ADD(5, 3), XOR(4, 5)}, {{0}}},
+      {"4 loads, 4 ALU", 8, 0, {LD(2, -16), LD(3, -24), LD(4, -32), LD(5, -40), ADD(2, 3), XOR(4, 5), ADD(2, 4), ADDI(2, 1)}, {{0}}},
+      {"4 stores, 4 ALU", 8, 0, {ST(-16, 2), ST(-24, 3), ST(-32, 4), ST(-40, 5), ADD(2, 3), XOR(4, 5), ADD(2, 4), ADDI(2, 1)}, {{0}}},
+      {"4 loads then 4 stores", 8, 0, {LD(2, -16), LD(3, -24), LD(4, -32), LD(5, -40), ST(-48, 2), ST(-56, 3), ST(-64, 4), ST(-72, 5)}, {{0}}},
+      {"load, store alternating, other slots", 8, 0, {LD(2, -16), ST(-48, 2), LD(3, -24), ST(-56, 3), LD(4, -32), ST(-64, 4), LD(5, -40), ST(-72, 5)}, {{0}}},
+      {"store, load of the same slot, chained", 8, 0, {ST(-16, 2), LD(3, -16), ADDI(3, 1), ST(-24, 3), LD(2, -24), ADDI(2, 1), ADD(4, 2), XOR(5, 4)}, {{0}}},
+      {"2 loads through a pointer into the input", 8, 0, {{0x79, R(2, 7), 0, 0}, ADD(3, 2), {0x79, R(4, 7), 0, 0}, XOR(3, 4), ADDI(3, 1), ADD(5, 3), XOR(4, 5), ADDI(5, 1)}, {{0}}},
+      {"2 loads through a pointer into the stack", 8, 0, {{0x79, R(2, 8), 0, 0}, ADD(3, 2), {0x79, R(4, 8), 64, 0}, XOR(3, 4), ADDI(3, 1), ADD(5, 3), XOR(4, 5), ADDI(5, 1)}, {{0}}},
+      {"store, then load, through a stack pointer", 8, 0, {{0x7b, R(8, 2), 0, 0}, {0x79, R(3, 8), 8, 0}, ADD(3, 2), {0x7b, R(8, 3), 16, 0}, {0x79, R(2, 8), 24, 0}, ADDI(2, 1), ADD(4, 2), XOR(5, 4)}, {{0}}},
+      {"pointer loaded from the stack, then followed", 8, 0, {LD(3, -8), {0x79, R(2, 3), 0, 0}, ADD(4, 2), LD(5, -8), {0x79, R(2, 5), 8, 0}, XOR(4, 2), ADDI(4, 1), ADD(2, 4)}, {{0}}},
+      {"8 ALU in 4 blocks", 12, 0, {ADD(2, 3), XOR(3, 2), JA0, ADDI(4, 3), ADD(4, 2), JA0, XOR(2, 4), ADDI(3, 7), JA0, ADD(5, 3), XOR(4, 5), JA0}, {{0}}},
+      {"call and return around 2 ALU", 4, 3, {{0x85, R(0, 1), 0, 6}, ADD(2, 0), XOR(3, 2), ADDI(4, 1)}, {ADD(0, 2), XOR(0, 3), {0x95, 0, 0, 0}}},
+      {"sol_memcmp_ of 32 equal bytes", 8, 0, {MOV(1, 8), MOV(2, 8), ADDI(2, 64), MOVI(3, 32), MOV(4, 10), ADDI(4, -24), SYS("sol_memcmp_"), ADD(5, 0)}, {{0}}},
+      {"sol_memcmp_ of 32 bytes, one side off a word", 9, 0, {MOV(1, 8), ADDI(1, 1), MOV(2, 8), ADDI(2, 64), MOVI(3, 32), MOV(4, 10), ADDI(4, -24), SYS("sol_memcmp_"), ADD(5, 0)}, {{0}}},
+      {"sol_memcpy_ of 32 bytes to an odd address", 7, 0, {MOV(1, 8), ADDI(1, 3), MOV(2, 8), ADDI(2, 65), MOVI(3, 32), SYS("sol_memcpy_"), ADD(5, 0)}, {{0}}},
+      {"sol_memcpy_ of 32 bytes", 6, 0, {MOV(1, 8), MOV(2, 8), ADDI(2, 64), MOVI(3, 32), SYS("sol_memcpy_"), ADD(5, 0)}, {{0}}},
+      {"sol_memcpy_ of 256 bytes", 6, 0, {MOV(1, 8), MOV(2, 8), ADDI(2, 256), MOVI(3, 256), SYS("sol_memcpy_"), ADD(5, 0)}, {{0}}},
+      {"sol_memcpy_ of 32 bytes from the input", 6, 0, {MOV(1, 8), MOV(2, 7), ADDI(2, 8), MOVI(3, 32), SYS("sol_memcpy_"), ADD(5, 0)}, {{0}}},
+  };
+  const uint32_t iters = 1000, lanes = g_max < 2048 ? g_max : 2048;
+  double base = 0;
+  for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+    open_q(1, 65536, 32768, 1, lanes);
+    ins_t code[64];
+    uint32_t n = 0;
+    code[n++] = (ins_t)MOV(7, 2);
+    code[n++] = (ins_t)MOV(8, 10);
+    code[n++] = (ins_t)ADDI(8, -1024);
+    code[n++] = (ins_t)ST(-8, 8);
+    code[n++] = (ins_t)MOVI(6, (int32_t)iters);
+    code[n++] = (ins_t)JA0; /* the loop is a block of its own */
+    memcpy(code + n, k[i].body, k[i].n * sizeof(ins_t));
+    n += k[i].n;
+    code[n++] = (ins_t){0x17, R(6, 0), 0, 1};
+    code[n] = (ins_t){0x55, R(6, 0), (int16_t)-(int)(k[i].n + 2), 0};
+    n++;
+    code[n++] = (ins_t)MOVI(0, 0);
+    code[n++] = (ins_t){0x95, 0, 0, 0};
+    memcpy(code + n, k[i].tail, k[i].nt * sizeof(ins_t));
+    n += k[i].nt;
+    uint8_t elf[4096], id[32] = {5, (uint8_t)i}, ix[64] = {1, 2, 3};
+    uint32_t p, tm;
+    Q(trjitt_gpu_quote_add_program(g_q, elf, tiny_elf(elf, code, n), id, &p));
+    trjitt_gpu_template_t tt = {.program = p, .compute_units = 1000000, .data = ix, .data_len = 64};
+    Q(trjitt_gpu_quote_prepare_template(g_q, &tt, &tm));
+    trjitt_gpu_quote_req_t *rq = calloc(lanes, sizeof(*rq));
+    trjitt_gpu_receipt_t rc, *all = calloc(lanes, sizeof(*all));
+    CK(rq && all);
+    for (uint32_t j = 0; j < lanes; j++) rq[j].tmpl = tm;
+    Q(trjitt_gpu_quote_submit(g_q, rq, 1, &rc, NULL)); /* interpreted: the reference */
+    if (rc.status) DIE("latency case %s: status %u", k[i].name, rc.status);
+    Q(trjitt_gpu_quote_compile(g_q, rq, 1, NULL));
+    trjitt_gpu_stats_t st;
+    double best = 1e9, reset = 0;
+    for (uint32_t r = 0; r < g_reps + 1; r++) {
+      Q(trjitt_gpu_quote_submit(g_q, rq, lanes, all, &st));
+      for (uint32_t j = 0; j < lanes; j++) CK(all[j].status == 0 && all[j].units_left == rc.units_left && all[j].r0 == rc.r0);
+      if (r && st.device_ms < best) { best = st.device_ms; reset = st.reset_ms; }
+    }
+    double per = (best - reset) * 1e6 / iters;
+    if (i == 0) base = per;
+    printf("[LATENCY] %-44s | %u lanes, %u rounds, interp groups %" PRIu64 " | device %7.3f ms (reset %5.3f) | %7.1f ns per iteration, %+8.1f over 8 ALU\n",
+           k[i].name, lanes, st.rounds, st.stage_groups[0], best, reset, per, per - base);
+    free(rq); free(all);
+    trjitt_gpu_quote_close(g_q);
+  }
+}
+
 int main(int argc, char **argv) {
   setbuf(stdout, NULL);
   const char *suites = "htfdDpPcwxa";
@@ -946,8 +1107,15 @@ int main(int argc, char **argv) {
     else if (!strcmp(k, "--reps")) g_reps = (uint32_t)atoi(v);
     else if (!strcmp(k, "--lanes")) g_max = ((uint32_t)atoi(v) + 31u) & ~31u;
     else if (!strcmp(k, "--stage-insns")) g_stage_insns = (uint32_t)atoi(v);
+    else if (!strcmp(k, "--rounds")) g_rounds = (uint32_t)atoi(v);
+    else if (!strcmp(k, "--trace")) g_trace = v;
+    else if (!strcmp(k, "--cu-sweep")) g_cu_sweep = (uint32_t)atoi(v);
+    else if (!strcmp(k, "--stack-bytes")) g_stack = (uint32_t)atoi(v);     /* fixture suites: lane stack per call level */
+    else if (!strcmp(k, "--heap-bytes")) g_heap = (uint32_t)atoi(v);       /* fixture suites: lane heap per call level */
+    else if (!strcmp(k, "--lane-gib")) g_lane_gib = (uint32_t)atoi(v);     /* fixture suites: cap on lane state */
     else DIE("unknown option %s", k);
   }
+  if (strchr(suites, 'L')) suite_latency();
   if (strchr(suites, 'h')) suite_limits();
   if (strchr(suites, 't')) suite_token(0);
   if (strchr(suites, 'f')) suite_token(1);
@@ -956,9 +1124,10 @@ int main(int argc, char **argv) {
   if (g_records && strchr(suites, 'p')) suite_capture("raydium_cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", 16, 1, 98304, 0);
   if (g_records && strchr(suites, 'P')) suite_capture("raydium_cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", 16, 1, 98304, 1);
   if (g_router && strchr(suites, 'c')) suite_router();
-  if (g_records && g_fixtures && strchr(suites, 'w')) suite_fixture("whirlpool", "285.bin", "285-16384.ref");
-  if (g_records && g_fixtures && strchr(suites, 'x')) suite_fixture("whirlpool+fee", "fee.bin", "fee-16384.ref");
-  if (g_records && g_fixtures && strchr(suites, 'a')) suite_fixture("pumpswap", "pumpswap.bin", NULL);
+  if (g_records && g_fixtures && strchr(suites, 'w')) suite_fixture("whirlpool", "285.bin", "285", 8, 1);
+  if (g_records && g_fixtures && strchr(suites, 'x')) suite_fixture("whirlpool+fee", "fee.bin", "fee", 8, 1);
+  if (g_records && g_fixtures && strchr(suites, 'a')) suite_fixture("pumpswap", "pumpswap.bin", "pumpswap", 8, -1); /* a buy: smaller amounts stay inside its slippage bound */
+  if (g_records && g_fixtures && strchr(suites, 'b')) suite_fixture("pumpfun", "pumpfun.bin", "pumpfun", 8, -1);    /* a buy of whatever the lamports pay for */
   printf("ALL SELECTED SUITES PASSED\n");
   return 0;
 }

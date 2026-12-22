@@ -86,6 +86,10 @@ import Trjitt.Backend.X64CodeBuf
 import Trjitt.Backend.X64EmitOps
 import Trjitt.Backend.X64ColdStepper
 import Trjitt.Backend.X64Emit
+import Trjitt.Emit.X64Avx512Encoder
+import Trjitt.Backend.Simd8Select
+import Trjitt.Backend.Simd8SelectSound
+import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Backend.X64ProofBase
 import Trjitt.Backend.X64ConstDivProofs

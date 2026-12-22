@@ -353,6 +353,63 @@ int64_t trjitt_host_specialize_for_slot(const uint8_t *code, uint64_t code_len,
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);
 
+/* ============================================================================
+ * Native 8-lane AVX-512 lockstep execution (`Trjitt.Backend.X64Simd8Emit`)
+ *
+ * One compiled image runs up to eight independent `TrjittNativeCtx` instances of the same
+ * program at once: guest registers live in `zmm` registers (one 64-bit lane per instance),
+ * lanes that take different branches are tracked with opmasks, and stack, heap and input
+ * bytes are served from a transposed arena in which the eight lanes' copies of a guest word
+ * share one 64-byte line. Each lane ends with the registers, compute meter, exit code,
+ * `halt_pc` and fault fields `trjitt_host_exec` produces for it alone.
+ * ============================================================================ */
+
+typedef struct TrjittSimd8Program TrjittSimd8Program;
+
+/* Counters for one `trjitt_host_exec_simd8` call. */
+typedef struct TrjittSimd8Stats {
+    uint64_t runtime_steps;   /* calls from emitted code into the scalar step */
+    uint64_t runtime_terms;   /* calls, exits and syscalls executed by the runtime */
+    uint64_t scalar_insns;    /* lane-instructions executed by the scalar step */
+    uint64_t tile_fills;      /* lane columns copied into the transposed arena */
+    uint64_t host_callbacks;  /* syscall and copy-on-write callbacks delivered */
+    uint64_t syscalls;        /* syscall instructions executed across lanes */
+    uint64_t stranded_lanes;  /* lanes finished outside emitted code; 0 unless there is a defect */
+    uint64_t dispatches;      /* block transitions taken while the lanes were in different blocks */
+} TrjittSimd8Stats;
+
+/* 1 when the running CPU and OS support AVX-512 F, DQ, BW and VL. */
+int trjitt_host_simd8_available(void);
+
+/* Verify `code` and compile it for 8-lane execution. Arguments are those of
+ * `trjitt_host_compile_with_registries`; `cfg->flags` must be 0 and both registry tables may be
+ * empty. Compilation works on any host; execution needs `trjitt_host_simd8_available()`.
+ * Returns 0, -1 for bad arguments or a host without x86-64, -2..-7 for a verifier rejection,
+ * -10 for a runtime or mapping failure. */
+int64_t trjitt_host_compile_simd8(const uint8_t *code, uint64_t code_len, uint64_t entry_pc,
+                                  uint32_t sbpf_ver, const TrjittHostConfig *cfg,
+                                  const uint32_t *syscall_keys, uint64_t syscall_keys_count,
+                                  const uint32_t *func_keys_and_pcs, uint64_t func_pairs_count,
+                                  TrjittSimd8Program **out);
+
+/* Parse, relocate, verify and compile an sBPF ELF. The relocated read-only data is kept in
+ * the program and bound to any lane whose `rodata_ptr` is NULL for the duration of a call. */
+int64_t trjitt_host_compile_simd8_elf(const uint8_t *elf, uint64_t elf_len,
+                                      TrjittSimd8Program **out);
+
+/* Run `lane_count` distinct contexts of `prog` to completion, eight at a time. Every lane's
+ * `regs`, `cu`, `exit_code`, `halt_pc`, `fault_vaddr`, `fault_len` and `fault_kind` are written
+ * as by `trjitt_host_exec`. Returns 0, or -1 for bad arguments or a CPU without AVX-512. */
+int64_t trjitt_host_exec_simd8(const TrjittSimd8Program *prog, TrjittNativeCtx *const *lanes,
+                               size_t lane_count, TrjittSimd8Stats *out_stats);
+
+uint64_t       trjitt_host_simd8_code_len(const TrjittSimd8Program *prog);
+uint32_t       trjitt_host_simd8_version(const TrjittSimd8Program *prog);
+uint64_t       trjitt_host_simd8_entry_pc(const TrjittSimd8Program *prog);
+const uint8_t *trjitt_host_simd8_rodata(const TrjittSimd8Program *prog, uint64_t *out_len,
+                                        uint64_t *out_vaddr);
+void           trjitt_host_free_simd8(TrjittSimd8Program *prog);
+
 #ifdef __cplusplus
 }
 #endif

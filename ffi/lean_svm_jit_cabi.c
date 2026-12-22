@@ -3325,3 +3325,79 @@ TRJITT_CABI_API void trjitt_host_free(TrjittHostProgram *prog) {
     cabi_code_obj_release(prog->obj);
     free(prog);
 }
+
+/* ============================================================================
+ * Native 8-lane AVX-512 lockstep backend: compilation entry points.
+ * The runtime that executes the images is `ffi/trjitt_simd8.c`.
+ * ============================================================================ */
+
+extern lean_obj_res trjitt_cabi_compile_simd8(
+    lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint64_t text_vaddr,
+    uint32_t max_call_depth, uint32_t stack_frame_size, uint8_t enable_stack_frame_gaps,
+    lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs);
+extern lean_obj_res trjitt_cabi_compile_simd8_elf(lean_obj_arg elf);
+extern int64_t trjitti_simd8_load_image(const uint8_t *image, size_t image_len,
+                                        const uint8_t *rodata, uint64_t rodata_len,
+                                        uint64_t rodata_vaddr, TrjittSimd8Program **out);
+
+TRJITT_CABI_API int64_t trjitt_host_compile_simd8(
+    const uint8_t *code, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver,
+    const TrjittHostConfig *cfg,
+    const uint32_t *syscall_keys, uint64_t syscall_keys_count,
+    const uint32_t *func_keys_and_pcs, uint64_t func_pairs_count,
+    TrjittSimd8Program **out
+) {
+    if (out != NULL) *out = NULL;
+    if (code == NULL || out == NULL || code_len == 0ULL || (code_len & 7ULL) != 0ULL ||
+        sbpf_ver > 3U || (cfg != NULL && cfg->flags != 0U) ||
+        (syscall_keys == NULL && syscall_keys_count != 0ULL) ||
+        (func_keys_and_pcs == NULL && func_pairs_count != 0ULL)) {
+        return -1;
+    }
+    if (!cabi_ensure_lean_thread()) return -10;
+    uint64_t text_vaddr = (cfg != NULL) ? cfg->text_vaddr
+                                        : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
+    uint32_t max_call_depth = (cfg != NULL) ? cfg->max_call_depth : 64U;
+    uint32_t stack_frame_size = (cfg != NULL && cfg->stack_frame_size != 0U)
+                                    ? cfg->stack_frame_size : 4096U;
+    uint8_t  enable_gaps = (cfg != NULL && cfg->enable_stack_frame_gaps != 0U) ? 1U : 0U;
+    lean_object *pair = trjitt_cabi_compile_simd8(
+        trjitt_mk_lean_byte_array(code, (size_t)code_len), entry_pc, sbpf_ver, text_vaddr,
+        max_call_depth, stack_frame_size, enable_gaps,
+        cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count),
+        cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL));
+    int64_t status = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
+    if (status == 0) {
+        lean_object *image = lean_ctor_get(pair, 1);
+        status = trjitti_simd8_load_image(lean_sarray_cptr(image), lean_sarray_size(image),
+                                          NULL, 0ULL, 0ULL, out);
+    }
+    lean_dec_ref(pair);
+    return status;
+}
+
+TRJITT_CABI_API int64_t trjitt_host_compile_simd8_elf(
+    const uint8_t *elf, uint64_t elf_len, TrjittSimd8Program **out
+) {
+    if (out != NULL) *out = NULL;
+    if (elf == NULL || out == NULL || elf_len < 64ULL) return -1;
+    if (!cabi_ensure_lean_thread()) return -10;
+    lean_object *res = trjitt_cabi_compile_simd8_elf(trjitt_mk_lean_byte_array(elf, (size_t)elf_len));
+    lean_object *meta = lean_ctor_get(res, 0);
+    if (lean_array_size(meta) < 4U) {
+        lean_dec_ref(res);
+        return -3;
+    }
+    int64_t status = (int64_t)lean_unbox_uint64(lean_array_get_core(meta, 0));
+    if (status == 0) {
+        lean_object *payload = lean_ctor_get(res, 1);
+        lean_object *image = lean_ctor_get(payload, 0);
+        lean_object *ro = lean_ctor_get(payload, 1);
+        status = trjitti_simd8_load_image(
+            lean_sarray_cptr(image), lean_sarray_size(image),
+            lean_sarray_cptr(ro), (uint64_t)lean_sarray_size(ro),
+            lean_unbox_uint64(lean_array_get_core(meta, 3)), out);
+    }
+    lean_dec_ref(res);
+    return status;
+}

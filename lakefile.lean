@@ -36,6 +36,9 @@ lean_exe «trjitt-emit-direct-rdna2» where
 lean_exe «trjitt-slot-spec» where
   root := `Trjitt.SlotSpecMain
 
+lean_exe «trjitt-simd8-image» where
+  root := `Trjitt.Simd8Image
+
 target trjitt_ffi.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_ffi.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"
@@ -80,8 +83,24 @@ target trjitt_simd_batch.o pkg : FilePath := do
   let pubHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_simd_batch.h"
   let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
   let depJob := ((srcJob.zipWith (fun s _ => s) intHdrJob).zipWith (fun s _ => s) pubHdrJob).zipWith (fun s _ => s) hostHdrJob
+  let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "trjitt_simd8.h")
   let weakArgs := #[
     "-I", (pkg.dir / "include").toString,
+    "-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"
+  ]
+  buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
+
+target trjitt_simd8.o pkg : FilePath := do
+  let oFile := pkg.buildDir / "c" / "trjitt_simd8.o"
+  let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_simd8.c"
+  let intHdrJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_simd8.h"
+  let batchHdrJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_simd_batch.h"
+  let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
+  let wxHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_wx_internal.h"
+  let depJob := (((srcJob.zipWith (fun s _ => s) intHdrJob).zipWith (fun s _ => s) batchHdrJob).zipWith (fun s _ => s) hostHdrJob).zipWith (fun s _ => s) wxHdrJob
+  let weakArgs := #[
+    "-I", (pkg.dir / "include").toString,
+    "-I", (← getLeanIncludeDir).toString,
     "-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"
   ]
   buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
@@ -95,7 +114,7 @@ target libleansvm_jit pkg : Dynlib := do
   let cabiO ← lean_svm_jit_cabi.o.fetch
   let simdOs ←
     if ← (pkg.dir / "ffi" / "trjitt_simd_batch.c").pathExists then
-      pure #[← trjitt_simd_batch.o.fetch]
+      pure #[← trjitt_simd_batch.o.fetch, ← trjitt_simd8.o.fetch]
     else
       pure #[]
   let allowlistFile :=

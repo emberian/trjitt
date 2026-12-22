@@ -47,7 +47,13 @@ extern "C" {
 #define TRJITT_EXT_REGION_GROWABLE       (1U << 2)
 
 /* Optional multi-region descriptor (`0x20` = 32 bytes) for hosts with non-contiguous
- * subregions (`direct_mapping` / copy-on-write account regions). */
+ * subregions (`direct_mapping` / copy-on-write account regions).
+ *
+ * The table is sorted by `vm_addr`. An access has to lie inside one entry, and a load that does
+ * not is an access violation without a callback. On x86-64 entries may overlap if they give an
+ * address in both the same host address and every entry that holds a store may answer it: see
+ * `Trjitt/OverlapRegionLookup.lean`. On ARM64 a store that called back is retried with the first
+ * entry that holds it, so there entries must not overlap. */
 typedef struct TrjittExtRegion {
     uint64_t vm_addr;        /* 0x00: guest virtual base address */
     uint64_t len;            /* 0x08: byte length of this subregion */

@@ -346,6 +346,7 @@ import Trjitt.Backend.GuestStore
 import Trjitt.Backend.Arm64HostOracle
 import Trjitt.Backend.Arm64SlowMem
 import Trjitt.Backend.Arm64ExtWalk
+import Trjitt.OverlapRegionLookup
 import Trjitt.Backend.Arm64Lookup
 import Trjitt.Backend.Arm64SlowMemWitness
 import Trjitt.Backend.Arm64LoadHelper

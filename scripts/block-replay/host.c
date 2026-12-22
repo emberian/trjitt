@@ -141,7 +141,7 @@ static void input_view(TrjittNativeCtx *ctx, const TrjittExtRegion *r) {
 }
 
 static int64_t callback(TrjittNativeCtx *ctx) {
-    Replay *replay = ctx->user_data;
+    Replay *replay = trjitt_host_ctx_data(ctx);
     int rc = apply_event(replay->state, ctx->syscall_id, ctx->regs, &ctx->cu);
     if (replay->baseline || (rc & 2)) input_view(ctx, replay->regions + 2);
 #ifdef TRJITT_HOST_REGIONS_UNCHANGED
@@ -151,21 +151,32 @@ static int64_t callback(TrjittNativeCtx *ctx) {
     return ctx->exit_code;
 }
 
+// BLOCK_MEM=library: the library executes the memory calls it can resolve in the region table
+// (10 CU or one per 250 bytes) instead of the callback applying their recorded effects.
+static int library_mem;
+int native_library_mem(void) {
+    const char *mode = getenv("BLOCK_MEM");
+    library_mem = mode && !strcmp(mode, "library");
+    return library_mem;
+}
+
 int64_t execute(const LeanSvmCompiledProgram *prog, void *state,
                 TrjittExtRegion *r, size_t n, uint64_t *regs, int64_t *cu, int baseline) {
     Replay replay = {state, r, baseline};
-    TrjittNativeCtx ctx = {
-        .cu = *cu, .syscall_trampoline = callback, .user_data = &replay,
+    TrjittHostCtx host = {.host_data = &replay};
+    host.native = (TrjittNativeCtx){
+        .cu = *cu, .syscall_trampoline = callback,
         .stack_ptr = r[0].host_ptr, .stack_wptr = r[0].host_ptr,
         .stack_len = r[0].len, .stack_wlen = r[0].len,
         .heap_ptr = r[1].host_ptr, .heap_wptr = r[1].host_ptr,
         .heap_len = r[1].len, .heap_wlen = r[1].len,
         .ext_regions_ptr = r + 3, .ext_regions_count = n - 3
     };
-    input_view(&ctx, r + 2);
-    memcpy(ctx.regs, regs, sizeof ctx.regs);
-    int64_t rc = (baseline ? old_exec : trjitt_host_exec_program)(prog, &ctx);
-    *cu = ctx.cu;
-    regs[0] = ctx.regs[0];
+    input_view(&host.native, r + 2);
+    if (library_mem && !baseline && !trjitt_host_enable_region_mem(&host, 10, 250)) abort();
+    memcpy(host.native.regs, regs, sizeof host.native.regs);
+    int64_t rc = (baseline ? old_exec : trjitt_host_exec_program)(prog, &host.native);
+    *cu = host.native.cu;
+    regs[0] = host.native.regs[0];
     return rc;
 }

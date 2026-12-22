@@ -16,6 +16,7 @@ use solana_sbpf::{
     verifier::RequisiteVerifier,
     vm::{CallFrame, Config, ContextObject, EbpfVm, ExecutionMode},
 };
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::{
     env,
     ffi::c_void,
@@ -39,6 +40,7 @@ extern "C" {
     fn native_size(p: *const c_void, baseline: i32) -> u64;
     fn native_free(p: *mut c_void, baseline: i32);
     fn native_flush();
+    fn native_library_mem() -> i32;
     fn execute(
         p: *const c_void,
         state: *mut c_void,
@@ -52,6 +54,8 @@ extern "C" {
     fn pmu_start();
     fn pmu_stop(values: *mut u64);
 }
+
+static LIBRARY_MEM: AtomicBool = AtomicBool::new(false);
 
 struct Native(*mut c_void, i32);
 impl Drop for Native {
@@ -99,7 +103,21 @@ impl ContextObject for Context {
     }
 }
 
+// sol_memcpy_, sol_memmove_, sol_memset_, sol_memcmp_
+const MEMORY: [u32; 4] = [0x717c_c4a3, 0x4343_71f8, 0x3770_fb22, 0x5fdc_de31];
+
 impl Context {
+    /// Step over recorded memory calls the library executed itself, up to the one `at` accepts.
+    /// Such a call succeeded and changed no mapping; its effect on memory, compute units and the
+    /// rest of the run is compared with the recording like any other.
+    fn skip_library_calls(&mut self, at: impl Fn(&records::Event) -> bool) {
+        while let Some(e) = self.run.events.get(self.cursor) {
+            if at(e) || !MEMORY.contains(&e.key) || e.failed || !e.resize.is_empty() {
+                break;
+            }
+            self.cursor += 1;
+        }
+    }
     fn event(&mut self, key: u32, args: [u64; 5], native: bool) -> (u64, bool) {
         let r = &self.run;
         let e = &r.events[self.cursor];
@@ -144,6 +162,10 @@ unsafe extern "C" fn apply_event(
 ) -> i32 {
     let c = &mut *state.cast::<Context>();
     c.cu = (*cu).try_into().unwrap();
+    if LIBRARY_MEM.load(Relaxed) {
+        let before = c.cu;
+        c.skip_library_calls(|e| e.key == key && e.before == before);
+    }
     let changed = !c.run.events[c.cursor].resize.is_empty();
     let (ret, failed) = c.event(key, std::array::from_fn(|i| *regs.add(i + 1)), true);
     *cu = c.cu as i64;
@@ -261,6 +283,12 @@ enum Engine {
     Llvm,
 }
 use Engine::*;
+
+impl Engine {
+    fn is_trjitt(self) -> bool {
+        matches!(self, Trjitt | Quick | Tiered | Lazy | Compact)
+    }
+}
 
 fn engines() -> Vec<Engine> {
     let available = [
@@ -394,6 +422,10 @@ impl State {
                 _ => None,
             }
         };
+        if LIBRARY_MEM.load(Relaxed) && engine.is_trjitt() {
+            self.ctx.skip_library_calls(|_| false);
+        }
+        let c = &self.ctx;
         if let Some(rc) = rc {
             let status = match rc {
                 0 => 0,
@@ -404,6 +436,7 @@ impl State {
             };
             self.result = (status, regs[0], cu.try_into().unwrap());
         } else {
+            let c = &mut self.ctx;
             let exe = p.exe(engine);
             let stack = c.regions[0].len as usize;
             let mut vm = EbpfVm::new(exe.get_loader().clone(), exe.get_sbpf_version(), c, stack);
@@ -690,6 +723,7 @@ fn main() {
     if env::var_os("BLOCK_STAT").is_none() {
         unsafe { pmu_init() }
     }
+    LIBRARY_MEM.store(unsafe { native_library_mem() } != 0, Relaxed);
     unsafe {
         native_init(
             chosen.contains(&Baseline) as i32,

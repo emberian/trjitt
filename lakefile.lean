@@ -47,6 +47,7 @@ target trjitt_ffi.o pkg : FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"
   let leafJob ← inputTextFile <| pkg.dir / "ffi" / "fast_mem.h"
   let srcJob := srcJob.zipWith (fun s _ => s) leafJob
+  let srcJob := srcJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "region_mem.h")
   let hdrJob ← inputTextFile <| pkg.dir / "include" / "lean_svm_jit.h"
   let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
   let wxHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_wx_internal.h"

@@ -169,6 +169,10 @@ int trjitt_host_enable_inline_mem(TrjittNativeCtx *ctx);
 typedef struct TrjittHostCtx {
     TrjittNativeCtx native;     /* first: `&h->native` and `h` are the same address */
     void           *host_data;
+    /* Written by `trjitt_host_enable_region_mem`; zero until then. */
+    trjitt_host_syscall_cb_t host_callback;
+    uint64_t        mem_base_cost, mem_bytes_per_unit, mem_base_len;
+    uint32_t        mem_hint[4];
 } TrjittHostCtx;
 
 static inline void *trjitt_host_ctx_data(const TrjittNativeCtx *ctx) {
@@ -176,6 +180,24 @@ static inline void *trjitt_host_ctx_data(const TrjittNativeCtx *ctx) {
 }
 
 int trjitt_host_enable_inline_mem_ctx(TrjittHostCtx *h);
+
+/* Answer the four memory syscalls inside the library when a region table is in use.
+ *
+ * Moves `h->native.syscall_trampoline` to `h->host_callback` and installs a callback that
+ * executes `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` itself when every slice
+ * lies inside one flat region or one `ext_regions` entry, written slices are writable and not
+ * pending copy-on-write, and the budget covers the charge
+ * `max(base_cost, len / bytes_per_unit)` (mainnet: 10 and 250). Any other call, including every
+ * store-fault callback, goes to `host_callback` unchanged. Works on every architecture and
+ * compilation mode, and may be combined with the flat native leaf above.
+ *
+ * Requires what native code already requires of the table (entries sorted by address, pairwise
+ * disjoint and disjoint from the flat regions) and, beyond that: standard syscall hashes, a stack
+ * without frame gaps, `rodata_vaddr` set to where the program sees its read-only data (0 for v3),
+ * and a host that needs no notice of these calls. Leave it off when tracing or replaying recorded
+ * effects. The table may change between calls. Returns 1 on success, 0 on a missing callback or
+ * unusable costs. To disable, move `host_callback` back. */
+int trjitt_host_enable_region_mem(TrjittHostCtx *h, uint64_t base_cost, uint64_t bytes_per_unit);
 
 /* Optional one-call hint for a successful, ordinary syscall. Call only if
  * all guest mappings (including backing addresses, lengths and permissions)

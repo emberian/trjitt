@@ -38,8 +38,11 @@ measures on one machine next to stock LiteSVM, and where it falls short.
   through the flat input window, but it is copy-on-write in the region table that stores past
   the first window are looked up in, so the first store to one calls the host, which opens it
   (learned per program and account position). A window that was closed is known to be zero and
-  is not looked at again. Before each run the engine clears exactly what the previous run at
-  that call depth could have written.
+  is not looked at again. Before each run the engine clears everything the previous run at
+  that call depth could have written. For the stack that is the window and, past it, every guest
+  frame entered: native code stores to the running function's own frame through `r10` without
+  asking for the window. How deep a run called shows on the native stack it ran on (Linux x86-64,
+  quick and full tiers; elsewhere the whole stack is swept).
 - **Memory syscalls inline.** With no region table, native code serves `sol_memcpy_`,
   `sol_memset_` and `sol_memcmp_` up to 128 bytes itself. That needs one flat, writable input:
   every growth window open and swept before each run, and no account mapped. For each program the
@@ -97,6 +100,7 @@ builds):
 | Gear 1 on the native 8-lane image and on the interpreter against Gear 2, 16 quotes each on two Whirlpool fixtures | the 8-lane backends disagreeing with the JIT |
 | `tests/sim_account_rules.c`: 48 scenarios of ownership, lamports, account creation and growth across instructions and CPIs, the System program's `WithSeed` and nonce instructions, and what a program's return value is called, each against its stated outcome and against stock LiteSVM (`err`, units, owner, lamports, length, data hash) | any difference. The engine before these rules were fixed fails 15 of the first 21, and called every `ProgramError` a custom error 0 |
 | `tests/sim_engine_limits.c`: heap requests, lengths, indices and patches that do not fit, on all three CPU gears; a bundle past the overlay's capacity; 4,000 batches whose thread count changes each time; scans of every growth window after stores of six kinds, in four account layouts; large staged accounts across illegal stores, faults and new slots | a gear believing a field, a quote computed twice or late, a byte surviving a run |
+| `tests/sim_deep_frames.c`: programs that call up to 63 deep and write each frame only through `r10`, ending well, out of compute units or past the depth limit; direct and indirect calls, v0 and v3, quick and full; then a run, of the same or another program, that reads those frames | bytes of a deep frame surviving a run. The engine before the fix failed 428 of 432 probes |
 | `scripts/defi-5venue-bench/sim_venues.c`: all 262 venue fixtures of slot 482,653,434, against the units and every account the chain left ([mainnet-defi-5venue.md](mainnet-defi-5venue.md)) | any difference. Seven of them failed until the engine had the syscalls they use |
 | `scripts/defi-5venue-bench/gpu_venues.c`: Gear 3 against Gear 2 on the same fixtures, whole result per quote: 115,456 quotes with repeated, varied and failing inputs, and payers too poor for the tip that follows | a receipt taken for proof when it is not. Six planted defects (in the prefix, the units and balance rules, and the shaders' handling of later calls) each produce mismatches here or in the library's limit suite |
 | `tests/sim_program_store.c`: 400 derivations over chains and forks against a model; tips derived while four threads simulate | a derived snapshot that differs from a rebuild, a use after free |
@@ -385,11 +389,11 @@ export LIVE_FIXTURE_DIR=<captured fixtures> LIVE_ELF_DIR=<program ELFs by addres
 ORACLE_OUT_DIR=oracle ./litesvm-bench 1                       # LiteSVM observables
 LITESVM_ORACLE_DIR=oracle timeout 45s ./sim_engine_conformance
 
-# tests/sim_{account_rules,engine_limits,program_store}.c build like the conformance test.
+# tests/sim_{account_rules,engine_limits,program_store,deep_frames}.c build like the conformance test.
 mkdir -p scn && ./sim_account_rules --emit scn                 # scenarios
 STATE_ORACLE_DIR=scn ./litesvm-bench                           # LiteSVM's outcome for each
 ./sim_account_rules --oracle scn
-./sim_engine_limits && ./sim_program_store
+./sim_engine_limits && ./sim_program_store && ./sim_deep_frames
 ./sim_program_store --bench corpus/mainnet/spl_token_2022.so   # new-slot latency
 
 ./bench_provider_sim 1                                         # one thread

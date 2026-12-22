@@ -15,11 +15,15 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 
 #if defined(_WIN32)
 #define TRJITT_SIM_API __declspec(dllexport)
@@ -136,6 +140,9 @@ static uint8_t g_sim_zero_page[TRJITT_SIM_MAX_ACCOUNT_BYTES + TRJITT_SIM_MAX_DAT
 #define SIM_STACK_BYTES      262144U
 #define SIM_HEAP_BYTES       262144U
 #define SIM_STACK_WIN_START  16384U
+#define SIM_GUEST_FRAME      4096U
+#define SIM_GUEST_FRAMES     (SIM_STACK_BYTES / SIM_GUEST_FRAME)
+#define SIM_JSTACK_BYTES     65536U   /* native stack a frame's code runs on; 64 calls take 8 KiB */
 #define SIM_MAX_IX_DATA      1536U    /* instruction data bytes a frame's trailer has room for */
 
 /* Zero every 64 B line of `[p, p + len)` that holds a non-zero byte (`p` 64-byte aligned, `len`
@@ -284,6 +291,7 @@ struct TrjittSimProgram {
     uint32_t                heap_writes;/* 1 once a run stored to its heap */
     uint32_t                inline_mem; /* SIM_INLINE_* where the native memory leaf pays for itself */
     uint64_t                pad_slots;  /* account slots whose growth window a run stored to */
+    uint32_t                frames_seen;/* 1: a run shows how deep it called (`sim_frames_used`) */
 };
 
 #define SIM_INLINE_ALWAYS 1U            /* in any run */
@@ -439,6 +447,8 @@ static inline TrjittSimProgram *sim_program_retain(TrjittSimProgram *p) {
     return p;
 }
 
+static void sim_measure_program(TrjittSimProgram *p);
+
 /* Compile into the shell `p` (nobody else reads it yet). Returns 0, -1, -2 (JIT) or -3 (SIMD). */
 static int sim_program_build(TrjittSimProgram *p, const uint8_t *elf, uint64_t elf_len) {
     p->elf = (uint8_t *)malloc((size_t)elf_len);
@@ -452,6 +462,7 @@ static int sim_program_build(TrjittSimProgram *p, const uint8_t *elf, uint64_t e
     }
     if (trjitt_simd_compile_elf(p->elf, elf_len, NULL, &p->simd_prog) != 0 || !p->simd_prog) return -3;
     p->sbpf_ver = trjitt_simd_program_version(p->simd_prog);
+    sim_measure_program(p);
     return 0;
 }
 
@@ -1720,6 +1731,10 @@ typedef struct SimCallFrame {
     uint32_t        ext_reg_count;
     uint64_t        flat_len;        /* leading input bytes contiguous in `image` */
     TrjittHostCtx   host;            /* `host.host_data` is the worker */
+    void           *host_sp;         /* the host's stack while native code runs on `jstack` */
+    trjitt_host_syscall_cb_t host_cb; /* what its callbacks reach there */
+    uint32_t        jstack_filled;
+    uint8_t         jstack[SIM_JSTACK_BYTES]   __attribute__((aligned(64)));
     uint8_t         image[SIM_IMAGE_BYTES]     __attribute__((aligned(64)));
     uint8_t         stack_mem[SIM_STACK_BYTES] __attribute__((aligned(64)));
     uint8_t         heap_mem[SIM_HEAP_BYTES]   __attribute__((aligned(64)));
@@ -4743,8 +4758,10 @@ static int sim_prepare_frame(TrjittSimWorker *w,
      * written is swept back to zero, and this run's writable extent is recorded for the next.
      * Fixed-frame programs (v0, v3) grow the stack upward from offset 0, so their stores are
      * confined to a window that starts small: a store past it faults and the frame is re-run
-     * with a larger one (`sim_exec_frame`). Dynamic-frame programs (v1, v2) start at the top
-     * and get the whole stack. The heap starts read-only and becomes writable, for this program
+     * with a larger one (`sim_exec_frame`). The one store native code makes without asking for
+     * the window is to the running function's own frame, through r10; `sim_exec_native` adds
+     * the frames a run reached to what it may have written. Dynamic-frame programs (v1, v2)
+     * start at the top and get the whole stack. The heap starts read-only and becomes writable, for this program
      * from then on, the first time a run stores to it. Loads may read all of both: the parts a
      * run cannot store to are zero. */
     uint32_t stack_win = 0U;
@@ -4757,9 +4774,12 @@ static int sim_prepare_frame(TrjittSimWorker *w,
                         : __atomic_load_n(&sp->stack_win, __ATOMIC_RELAXED);
         heap_len = w->tx_heap_size;
         heap_win = __atomic_load_n(&sp->heap_writes, __ATOMIC_RELAXED) ? heap_len : 0U;
-        /* A used stack window is dense with writes: clear it outright. Heap use is sparse (a
-         * bump pointer at the bottom, allocations at the top): rewrite only its dirty lines. */
-        if (f->stack_dirty_len) memset(f->stack_mem, 0, f->stack_dirty_len);
+        /* A used stack window is dense with writes: clear it outright. Use of the frames past it
+         * and of the heap (a bump pointer at the bottom, allocations at the top) is sparse:
+         * rewrite only the dirty lines. */
+        uint32_t dense = (f->stack_win < f->stack_dirty_len) ? f->stack_win : f->stack_dirty_len;
+        if (dense) memset(f->stack_mem, 0, dense);
+        if (f->stack_dirty_len > dense) sim_sweep_clear(f->stack_mem + dense, f->stack_dirty_len - dense);
         if (f->heap_dirty_len)  sim_sweep_clear(f->heap_mem,  f->heap_dirty_len);
         f->stack_dirty_len = stack_win;
         f->heap_dirty_len  = (heap_win + 63U) & ~63U;
@@ -4784,6 +4804,237 @@ static int sim_prepare_frame(TrjittSimWorker *w,
     }
     *out_frame = f;
     return 0;
+}
+
+/* ---- how deep a run called ----
+ *
+ * Every guest call pushes a native frame, of one of two sizes, that holds the callee's r10.
+ * Native code runs on a stack of its own, filled beforehand with a random word, and its callbacks
+ * run on the host's stack. A word that differs from the fill was written, whatever was written
+ * over it since, and the furthest one bounds the call depth. Only words out of reach of a run
+ * that stays inside its store window are looked at and filled again: two cache lines for most. */
+#if defined(__linux__) && defined(__x86_64__)
+#define SIM_HOST_SP_OFF 336
+#define SIM_HOST_CB_OFF 344
+_Static_assert(offsetof(SimCallFrame, host_sp) - offsetof(SimCallFrame, host) == SIM_HOST_SP_OFF, "host_sp");
+_Static_assert(offsetof(SimCallFrame, host_cb) - offsetof(SimCallFrame, host) == SIM_HOST_CB_OFF, "host_cb");
+#define SIM_STR_(x) #x
+#define SIM_STR(x)  SIM_STR_(x)
+
+typedef int64_t (*SimExecFn)(const LeanSvmCompiledProgram *, TrjittNativeCtx *);
+
+/* `fn(prog, ctx)` with the stack pointer at `top`; the caller's goes to the frame's `host_sp`. */
+__attribute__((naked, noinline)) static int64_t sim_call_on_stack(
+    const LeanSvmCompiledProgram *prog __attribute__((unused)),
+    TrjittNativeCtx *ctx __attribute__((unused)),
+    void *top __attribute__((unused)), SimExecFn fn __attribute__((unused))) {
+    __asm__("push %rbp\n\t"
+            ".cfi_adjust_cfa_offset 8\n\t"
+            ".cfi_offset %rbp, -16\n\t"
+            "mov %rsp, %rbp\n\t"
+            ".cfi_def_cfa_register %rbp\n\t"
+            "mov %rsp, " SIM_STR(SIM_HOST_SP_OFF) "(%rsi)\n\t"
+            "mov %rdx, %rsp\n\t"
+            "call *%rcx\n\t"
+            "mov %rbp, %rsp\n\t"
+            "pop %rbp\n\t"
+            ".cfi_def_cfa %rsp, 8\n\t"
+            "ret");
+}
+
+/* What native code calls back into: `host_cb(ctx)` on the stack `host_sp` points to. */
+__attribute__((naked, noinline)) static int64_t sim_callback_on_host_stack(
+    TrjittNativeCtx *ctx __attribute__((unused))) {
+    __asm__("push %rbp\n\t"
+            ".cfi_adjust_cfa_offset 8\n\t"
+            ".cfi_offset %rbp, -16\n\t"
+            "mov %rsp, %rbp\n\t"
+            ".cfi_def_cfa_register %rbp\n\t"
+            "mov " SIM_STR(SIM_HOST_SP_OFF) "(%rdi), %rsp\n\t"
+            "call *" SIM_STR(SIM_HOST_CB_OFF) "(%rdi)\n\t"
+            "mov %rbp, %rsp\n\t"
+            "pop %rbp\n\t"
+            ".cfi_def_cfa %rsp, 8\n\t"
+            "ret");
+}
+
+static int64_t sim_exec_on_jstack(SimCallFrame *f, const LeanSvmCompiledProgram *prog) {
+    TrjittNativeCtx *c = &f->host.native;
+    const trjitt_host_syscall_cb_t cb = c->syscall_trampoline;
+    f->host_cb            = cb;
+    c->syscall_trampoline = sim_callback_on_host_stack;
+    int64_t rc = sim_call_on_stack(prog, c, f->jstack + SIM_JSTACK_BYTES, trjitt_host_exec_program);
+    c->syscall_trampoline = cb;
+    return rc;
+}
+
+/* Entry r10 of a fixed-frame program; the callee at depth k has it plus k frames. */
+#define SIM_ENTRY_R10 (0x200000000ULL + SIM_GUEST_FRAME)
+
+/* A program that calls itself r1 times, by turns directly and through a register. */
+static LeanSvmCompiledProgram *sim_compile_call_probe(uint32_t ver, uint32_t jit_mode) {
+    static const uint64_t code[11] = {
+        0x00000001000009b7ULL,      /*  0: mov64 r9, 1               */
+        0x0000002000000967ULL,      /*  1: lsh64 r9, 32  (this text) */
+        0x0000000000070115ULL,      /*  2: jeq r1, 0 -> 10           */
+        0xffffffff00000107ULL,      /*  3: add64 r1, -1              */
+        0x00000000000012bfULL,      /*  4: mov64 r2, r1              */
+        0x0000000100000257ULL,      /*  5: and64 r2, 1               */
+        0x0000000000020215ULL,      /*  6: jeq r2, 0 -> 9            */
+        0xfffffff800001085ULL,      /*  7: call 0                    */
+        0x0000000000000095ULL,      /*  8: exit                      */
+        0x000000000000098dULL,      /*  9: callx r9 (v3 form)        */
+        0x0000000000000095ULL,      /* 10: exit                      */
+    };
+    uint8_t elf[64 + 56 + sizeof(code)] = { 0x7f, 'E', 'L', 'F', 2, 1, 1 };
+    elf[16] = 3U; elf[18] = 247U; elf[20] = 1U;
+    sim_wr64_le(elf + 24, 0x100000000ULL);                /* e_entry */
+    sim_wr64_le(elf + 32, 64ULL);                         /* e_phoff */
+    sim_wr32_le(elf + 48, ver);
+    elf[52] = 64U; elf[54] = 56U; elf[56] = 1U;
+    sim_wr32_le(elf + 64, 1U); sim_wr32_le(elf + 68, 1U); /* PT_LOAD, PF_X */
+    sim_wr64_le(elf + 72, 120ULL);
+    sim_wr64_le(elf + 80, 0x100000000ULL); sim_wr64_le(elf + 88, 0x100000000ULL);
+    sim_wr64_le(elf + 96, sizeof(code));   sim_wr64_le(elf + 104, sizeof(code));
+    memcpy(elf + 120, code, sizeof(code));
+    if (ver == 0U) sim_wr64_le(elf + 120 + 9U * 8U, 0x000000090000008dULL);  /* register in imm */
+    LeanSvmCompiledProgram *p = NULL;
+    return lean_svm_jit_compile_program_with_mode(elf, sizeof(elf), jit_mode, &p) == 0 ? p : NULL;
+}
+
+/* Written once, by `sim_measure_call_frames`, before any program that uses them is published. */
+static uint32_t g_sim_entry_off;     /* the entry frame's r10 is this far below the stack's top */
+static uint32_t g_sim_call_min;      /* the smaller of the two native call frame sizes */
+static uint64_t g_sim_fill;
+
+#define SIM_CALL_RET    32U          /* a call's return address is this far below its r10 */
+#define SIM_JSTACK_SCAN 8192U        /* fill and scan this much: 64 calls and the entry fit */
+
+static void sim_fill_jstack(uint8_t *lo, uint8_t *hi) {
+    for (; lo < hi; lo += 8U) sim_wr64_le(lo, g_sim_fill);
+}
+
+/* Run the probe to the deepest call and look for each depth's r10. The entry's must be in the
+ * same place in both tiers and both frame layouts, and no two calls further apart than the two
+ * lines `sim_frames_used` takes for the end of what was written. */
+static void sim_measure_call_frames(void) {
+    static const uint32_t modes[2] = { LEAN_SVM_MODE_QUICK, LEAN_SVM_MODE_FULL };
+    SimCallFrame *f = (SimCallFrame *)sim_alloc_la48(sizeof(SimCallFrame), 1);
+    if (!f) return;
+    uint32_t entry = 0U, least = UINT32_MAX, most = 0U;
+    int ok = getrandom(&g_sim_fill, sizeof(g_sim_fill), 0) == (ssize_t)sizeof(g_sim_fill);
+    for (uint32_t v = 0U; ok && v < 4U; v++) {
+        LeanSvmCompiledProgram *p = sim_compile_call_probe((v & 1U) ? 3U : 0U, modes[v >> 1]);
+        if (!p) { ok = 0; break; }
+        TrjittNativeCtx *c = &f->host.native;
+        memset(&f->host, 0, sizeof(f->host));
+        memset(f->jstack, 0, sizeof(f->jstack));
+        c->regs[1]    = SIM_GUEST_FRAMES - 1U;
+        c->regs[10]   = SIM_ENTRY_R10;
+        c->cu         = 100000;
+        c->stack_ptr  = c->stack_wptr = f->stack_mem;
+        c->stack_len  = c->stack_wlen = sizeof(f->stack_mem);
+        ok = sim_exec_on_jstack(f, p) == 0 && c->exit_code == 0U;
+        lean_svm_jit_free_program(p);
+        uint32_t at[SIM_GUEST_FRAMES] = { 0U };       /* distance below the top, 0: not found */
+        for (uint32_t off = 8U; off <= SIM_JSTACK_SCAN; off += 8U) {
+            uint64_t k = sim_rd64_le(f->jstack + SIM_JSTACK_BYTES - off) - SIM_ENTRY_R10;
+            if (k % SIM_GUEST_FRAME == 0U && k / SIM_GUEST_FRAME < SIM_GUEST_FRAMES &&
+                at[k / SIM_GUEST_FRAME] == 0U) {
+                at[k / SIM_GUEST_FRAME] = off;
+            }
+        }
+        if (v == 0U) entry = at[0];
+        ok = ok && entry != 0U && at[0] == entry;
+        for (uint32_t k = 1U; ok && k < SIM_GUEST_FRAMES; k++) {
+            ok = at[k] > at[k - 1U] &&
+                 sim_rd64_le(f->jstack + SIM_JSTACK_BYTES - at[k] - SIM_CALL_RET) != 0ULL;
+            if (at[k] - at[k - 1U] < least) least = at[k] - at[k - 1U];
+            if (at[k] - at[k - 1U] > most)  most  = at[k] - at[k - 1U];
+        }
+    }
+    sim_free_la48(f);
+    if (ok && most <= 128U) { g_sim_entry_off = entry; g_sim_call_min = least; }
+}
+
+static void sim_measure_program(TrjittSimProgram *p) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if ((p->sbpf_ver != 0U && p->sbpf_ver != 3U) ||
+        (p->jit_mode != LEAN_SVM_MODE_QUICK && p->jit_mode != LEAN_SVM_MODE_FULL)) {
+        return;     /* no fixed frames, or code that is compiled while it runs */
+    }
+    pthread_once(&once, sim_measure_call_frames);
+    p->frames_seen = (g_sim_call_min != 0U) ? 1U : 0U;
+}
+
+static int64_t sim_run_native(SimCallFrame *f) {
+    if (!f->prog->frames_seen) return trjitt_host_exec_program(f->prog->jit_prog, &f->host.native);
+    uint8_t *top = f->jstack + SIM_JSTACK_BYTES;
+    if (!f->jstack_filled) {
+        sim_fill_jstack(top - SIM_JSTACK_SCAN, top);
+        f->jstack_filled = 1U;
+    }
+    sim_wr64_le(top - g_sim_entry_off, g_sim_fill);
+    return sim_exec_on_jstack(f, f->prog->jit_prog);
+}
+
+/* A bound on the guest frames the run entered, or `first` when it entered no more than those. */
+static uint32_t sim_frames_used(SimCallFrame *f, uint32_t first) {
+    uint8_t *top = f->jstack + SIM_JSTACK_BYTES;
+    /* The entry frame's word tells that this run's frames lie where the measured ones did. */
+    if (!f->prog->frames_seen || sim_rd64_le(top - g_sim_entry_off) != SIM_ENTRY_R10) {
+        return SIM_GUEST_FRAMES;
+    }
+    /* Depth k puts a return address at least `k * g_sim_call_min` below where the entry's would
+     * be, and every call on the way one within 128 bytes of the last: two untouched lines end
+     * the search. */
+    const uint32_t base = g_sim_entry_off + SIM_CALL_RET;
+    uint32_t used = 0U, clean = 0U;
+    for (uint32_t off = (base + first * g_sim_call_min + 63U) & ~63U;
+         clean < 2U && off <= SIM_JSTACK_SCAN; off += 64U) {
+        uint8_t *line = top - off;
+        uint32_t i = 0U;
+        while (i < 64U && sim_rd64_le(line + i) == g_sim_fill) i += 8U;
+        if (i == 64U) {
+            clean++;
+        } else {
+            clean = 0U;
+            used  = off - i;
+            sim_fill_jstack(line, line + 64U);
+        }
+    }
+    if (used < base + first * g_sim_call_min) return first;
+    uint32_t frames = 1U + (used - base) / g_sim_call_min;
+    return (frames < SIM_GUEST_FRAMES) ? frames : SIM_GUEST_FRAMES;
+}
+#else
+static void sim_measure_program(TrjittSimProgram *p) { (void)p; }
+static int64_t sim_run_native(SimCallFrame *f) {
+    return trjitt_host_exec_program(f->prog->jit_prog, &f->host.native);
+}
+static uint32_t sim_frames_used(SimCallFrame *f, uint32_t first) {
+    (void)f; (void)first;
+    return SIM_GUEST_FRAMES;
+}
+#endif
+
+/* Run a prepared frame's native code and record what the next run has to sweep: the store window
+ * and every guest frame entered. A window that is the whole stack leaves nothing to add. */
+static int64_t sim_exec_native(SimCallFrame *f) {
+    int64_t rc = sim_run_native(f);
+    if (f->stack_dirty_len < SIM_STACK_BYTES) {
+        uint32_t used = sim_frames_used(f, f->stack_dirty_len / SIM_GUEST_FRAME) * SIM_GUEST_FRAME;
+        if (used > f->stack_dirty_len) f->stack_dirty_len = used;
+    }
+#ifdef SIM_STACK_SWEEP_CHECK   /* test builds: nothing may be dirty past the bound */
+    for (uint32_t i = f->stack_dirty_len; i < SIM_STACK_BYTES; i++) {
+        if (f->stack_mem[i]) {
+            fprintf(stderr, "stack byte %u dirty, bound %u\n", i, f->stack_dirty_len);
+            abort();
+        }
+    }
+#endif
+    return rc;
 }
 
 /* Observables a frame appends to; restored when the frame is re-run. `returnData` is empty at
@@ -5125,7 +5376,7 @@ static int sim_exec_frame(TrjittSimWorker *w,
         w->cur_depth      = depth;
         w->stack_win_miss = 0U;
         w->heap_win_miss  = 0U;
-        if (trjitt_host_exec_program(f->prog->jit_prog, &f->host.native) < 0) {
+        if (sim_exec_native(f) < 0) {
             /* Not a guest outcome: the code did not run, or stopped for want of memory for more
              * code. `exit_code` and the registers mean nothing. */
             w->engine_fail    = 1U;

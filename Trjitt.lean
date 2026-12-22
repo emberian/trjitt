@@ -339,6 +339,8 @@ import Trjitt.Backend.Arm64StxSlot
 import Trjitt.Backend.Arm64MemInv
 import Trjitt.Backend.Arm64DivHost
 import Trjitt.Backend.Arm64OpSimDiv
+import Trjitt.Backend.Arm64OpSimMacro
+import Trjitt.Backend.Arm64OpSimCondMacro
 import Trjitt.Backend.Arm64Relocation
 import Trjitt.Backend.Arm64Walk
 import Trjitt.Backend.Arm64FaultPath

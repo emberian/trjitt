@@ -6,6 +6,7 @@ import Trjitt.Backend.Arm64CallLinks
 import Trjitt.Backend.Arm64FrameSlot
 import Trjitt.Ir.FrameBounds
 import Trjitt.Backend.Arm64DriverCallx
+import Trjitt.Backend.Arm64OpSimCondMacro
 
 /-!
 # One slot of a compiled ARM64 program
@@ -24,6 +25,7 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.Arm64Encoder Trjitt.Emit.Arm64Stepper Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64MemCallProofs
 open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64SliceSim Trjitt.Backend.Arm64OpSimAlu Trjitt.Backend.Arm64OpSimBranch
+open Trjitt.Backend.Arm64OpSimMacro (macroSlot macroSlot_meta sim_macro condSlot condSlot_meta sim_condMacro)
 open Trjitt.Backend.Arm64OpSimDiv Trjitt.Backend.Arm64BranchHost Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64HostOracle
 open Trjitt.Backend.Arm64Call Trjitt.Backend.Arm64Rel Trjitt.Backend.Arm64Relocation Trjitt.Backend.Arm64FaultPath
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.PlanFlow
@@ -43,10 +45,10 @@ def memSlot : IrOpView → Bool
 /-- **The slots this file simulates.** `F` is the size of a stack frame. -/
 def SlotOk (F : Nat) (op : IrOpView) : Prop :=
   aluSlot op = true ∨ divSlot op = true ∨ branchSlot op = true ∨ memSlot op = true ∨ op = .exit ∨ op = .empty ∨ (∃ t, op = .callImm t) ∨
-    (∃ h, op = .callSyscall h) ∨ frameSlot F op = true ∨ ∃ r, op = .callReg r
+    (∃ h, op = .callSyscall h) ∨ frameSlot F op = true ∨ (∃ r, op = .callReg r) ∨ macroSlot op = true ∨ condSlot op = true
 
 theorem SlotOk.meta {F : Nat} {op : IrOpView} (h : SlotOk F op) : opSlotStride op = op.slotSpan ∧ op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu := by
-  rcases h with h | h | h | h | rfl | rfl | ⟨_, rfl⟩ | ⟨_, rfl⟩ | h | ⟨_, rfl⟩
+  rcases h with h | h | h | h | rfl | rfl | ⟨_, rfl⟩ | ⟨_, rfl⟩ | h | ⟨_, rfl⟩ | h | h
   · cases op <;> simp only [aluSlot, Bool.false_eq_true] at h <;> exact ⟨rfl, rfl, by first | exact Nat.le_refl 1 | exact Nat.le_succ 1⟩
   · cases op <;> simp only [divSlot, Bool.false_eq_true] at h <;> exact ⟨rfl, rfl, by first | exact Nat.le_refl 1 | exact Nat.le_succ 1⟩
   · cases op <;> simp only [branchSlot, Bool.false_eq_true] at h <;> exact ⟨rfl, rfl, by first | exact Nat.le_refl 1 | exact Nat.le_succ 1⟩
@@ -54,6 +56,8 @@ theorem SlotOk.meta {F : Nat} {op : IrOpView} (h : SlotOk F op) : opSlotStride o
   all_goals first
     | exact ⟨rfl, rfl, Nat.le_refl 1⟩
     | (cases op <;> simp only [frameSlot, Bool.false_eq_true] at h <;> exact ⟨rfl, rfl, Nat.le_refl 1⟩)
+    | exact macroSlot_meta h
+    | exact condSlot_meta h
 
 /-- Some block starts at `pc`. -/
 def IsStart (plan : MachPlan) (pc : Nat) : Prop := ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = pc
@@ -303,10 +307,10 @@ structure Landed (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp 
 /-- Where a slot leaves the guest and the host. -/
 inductive StepRes (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64)
     (st : PackedIrState) (g : HostSide) (s : ArmState) (n next j : Nat) : Prop
-  /-- On to the slot behind it. -/
-  | on {c k : Nat} {st' : PackedIrState} {t : ArmState} (hc : c = (ir.getSlot st.vm.pc).maxCu) (took : Took ir sys c st st')
+  /-- On to the slot behind it. The slot may cost less than the block was debited for it. -/
+  | on {c k : Nat} {st' : PackedIrState} {t : ArmState} (hc : c ≤ (ir.getSlot st.vm.pc).maxCu) (took : Took ir sys c st st')
       (run : StepN (oracleMachine H) k (s, g) (t, g)) (lay : ExtMemLayoutEq st.vm.mem st'.vm.mem) (pc : st'.vm.pc = next) (cu : st'.vm.cu.toInt = st.vm.cu.toInt - c)
-      (live : Live ir plan env base sp ra fb st' (n - c) j t)
+      (live : Live ir plan env base sp ra fb st' (n - (ir.getSlot st.vm.pc).maxCu) j t)
   /-- To the block of a taken branch or of a callee. -/
   | jump {c k : Nat} {st' : PackedIrState} {t : ArmState} (hc : c = (ir.getSlot st.vm.pc).maxCu) (took : Took ir sys c st st')
       (run : StepN (oracleMachine H) k (s, g) (t, g)) (lay : ExtMemLayoutEq st.vm.mem st'.vm.mem) (ends : (ir.getSlot st.vm.pc).isBlockTerminator = true)
@@ -393,8 +397,8 @@ theorem At.computed (A : At ir plan env base sp ra fb isl i t u st s n) (H' : He
   rw [hc] at hf1
   have h8' : AtWord base (image ir plan) (word (after ir plan isl i u)) t' := by rw [H'.next, ← hq]; exact h8
   have L := A.live.quiet h9 h7 h8' h4 h5
-  refine .on (c := 1) e1.symm (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) (lay_of_eq h9.2.1) h2 (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
-  rw [hc]; exact L
+  refine .on (c := 1) (Nat.le_of_eq e1.symm) (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) (lay_of_eq h9.2.1) h2 (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
+  rw [e1, hc]; exact L
 
 /-- **Arithmetic.** -/
 theorem At.alu (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hop : aluSlot (ir.getSlot u.pc) = true) :
@@ -409,6 +413,38 @@ theorem At.alu (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
     (by rw [A.pc]; exact H'.ext) A.live.at'
   rw [A.pc] at h
   exact A.computed H' hc rfl h
+
+/-- **An arithmetic macro**, which charges its whole price at once. -/
+theorem At.macro (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hop : macroSlot (ir.getSlot u.pc) = true) :
+    StepRes ir plan H base sp ra fb st g s (n + (ir.getSlot u.pc).maxCu) (u.pc + (ir.getSlot u.pc).slotSpan) (word (after ir plan isl i u)) := by
+  have H' := A.blk.here X.cov.fits A.lt
+  have rel := A.live.rel
+  have fund := A.fund
+  have h := sim_macro (sys := sys) (env := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) (n := n) base (b := u.buf)
+    (offs := (fin ir plan).2) X.cov.wf.operands (by rw [A.pc]; exact hop) A.live.size (A.num X) A.live.cold (by rw [A.pc]; omega) (by rw [A.pc]; exact rel)
+    A.blk.wf H'.size (by rw [A.pc]; exact H'.ext) A.live.at'
+  rw [A.pc] at h
+  obtain ⟨st', t', k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  have h8' : AtWord base (image ir plan) (word (after ir plan isl i u)) t' := by rw [H'.next]; exact h8
+  refine .on (by rw [A.pc]; exact Nat.le_refl _) h1 (stepN_oracle H g h6) (lay_of_eq h9.2.1) h2 (slot_cu h3 (by omega)) ?_
+  rw [A.pc, Nat.add_sub_cancel]
+  exact A.live.quiet h9 h7 h8' h4 h5
+
+/-- **A selecting macro**, whose words give back what its outcome did not cost. -/
+theorem At.condMacro (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hop : condSlot (ir.getSlot u.pc) = true) :
+    StepRes ir plan H base sp ra fb st g s (n + (ir.getSlot u.pc).maxCu) (u.pc + (ir.getSlot u.pc).slotSpan) (word (after ir plan isl i u)) := by
+  have H' := A.blk.here X.cov.fits A.lt
+  have rel := A.live.rel
+  have fund := A.fund
+  have h := sim_condMacro (sys := sys) (env := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) (n := n) base (b := u.buf)
+    (offs := (fin ir plan).2) X.cov.wf.operands (by rw [A.pc]; exact hop) A.live.size (A.num X) A.live.cold (by rw [A.pc]; omega) (by rw [A.pc]; exact rel)
+    A.blk.wf H'.size (by rw [A.pc]; exact H'.ext) A.live.at'
+  rw [A.pc] at h
+  obtain ⟨c, hc, st', t', k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  have h8' : AtWord base (image ir plan) (word (after ir plan isl i u)) t' := by rw [H'.next]; exact h8
+  refine .on (by rw [A.pc]; exact hc) h1 (stepN_oracle H g h6) (lay_of_eq h9.2.1) h2 (slot_cu h3 (by omega)) ?_
+  rw [A.pc, Nat.add_sub_cancel]
+  exact A.live.quiet h9 h7 h8' h4 h5
 
 /-! ### Stubs -/
 
@@ -510,7 +546,7 @@ theorem At.branch (X : Setting ir plan H base fb) (A : At ir plan env base sp ra
     have hcu := slot_cu h3 (by omega)
     cases taken with
     | false =>
-      refine .on rfl h1 (stepN_oracle H g h6) (lay_of_eq h9.2.1) h2 hcu ?_
+      refine .on (Nat.le_refl _) h1 (stepN_oracle H g h6) (lay_of_eq h9.2.1) h2 hcu ?_
       rw [Nat.add_sub_cancel, hnext]
       exact A.live.quiet h9 h7 h8 h4 h5
     | true =>
@@ -607,8 +643,8 @@ theorem At.ldx (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
   · have hf1 := A.fund
     rw [hc.1] at hf1
     have h8' : AtWord base (image ir plan) (word (after ir plan isl i u)) t' := by rw [H'.next, hop, ← A.pc]; exact h8
-    refine .on (c := 1) (by rw [A.pc]; exact hc.1.symm) (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) (lay_of_eq h9.2.1) (by rw [h2, A.pc, hc.2.1]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
-    rw [hc.1]
+    refine .on (c := 1) (by rw [A.pc]; exact Nat.le_of_eq hc.1.symm) (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) (lay_of_eq h9.2.1) (by rw [h2, A.pc, hc.2.1]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
+    rw [A.pc, hc.1]
     exact A.live.loaded hok.1 h9 h7 h8' h4 h5
   · have hl := A.live
     rw [hc.1] at hl
@@ -632,8 +668,8 @@ theorem At.stored (X : Setting ir plan H base fb) (A : At ir plan env base sp ra
   · have hf1 := A.fund
     rw [hc.1] at hf1
     have h8' : AtWord base (image ir plan) (word (after ir plan isl i u)) t' := by rw [H'.next, ← hq]; exact h8
-    refine .on (c := 1) (by rw [A.pc]; exact hc.1.symm) (.inl ⟨h1, rfl⟩) h6 h9.layout (by rw [h2, A.pc, hc.2.1]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
-    rw [hc.1]
+    refine .on (c := 1) (by rw [A.pc]; exact Nat.le_of_eq hc.1.symm) (.inl ⟨h1, rfl⟩) h6 h9.layout (by rw [h2, A.pc, hc.2.1]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
+    rw [A.pc, hc.1]
     exact hlive.stored I X.room hL h9 h7 h8' h4 h5
   · exact A.halted X hs hk (A.stub1 X hl hc.2.2) (hlive.storeStop X.room rfl rfl hpc kept hM.ready) A.pc (by decide)
 
@@ -702,8 +738,8 @@ theorem At.frame (X : Setting ir plan H base fb) (A : At ir plan env base sp ra 
     have hf1 := A.fund
     rw [hc.1] at hf1
     have h8' : AtWord base (image ir plan) (word (after ir plan isl i u)) t' := by rw [H'.next, ← hq]; exact h8
-    refine .on (c := 1) (by rw [A.pc]; exact hc.1.symm) (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) h9.layout (by rw [h2, A.pc, hc.2]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
-    rw [hc.1]
+    refine .on (c := 1) (by rw [A.pc]; exact Nat.le_of_eq hc.1.symm) (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) h9.layout (by rw [h2, A.pc, hc.2]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
+    rw [A.pc, hc.1]
     exact A.live.stored I X.room hL h9 h7 h8' h4 h5
   have he : ir.getSlot st.vm.pc = ir.getSlot u.pc := by rw [A.pc]
   rw [← he] at hop
@@ -897,7 +933,7 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
     unfold callStackBumpBytes
     (repeat' split) <;> omega
   have hver := vers X
-  have hbe := A.behind_eq X (by rw [hop]; exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨reg, rfl⟩))))))))) hc.2.2.1
+  have hbe := A.behind_eq X (by rw [hop]; exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨reg, rfl⟩)))))))))) hc.2.2.1
   obtain ⟨em, mm⟩ := callReg_emit u.buf (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc reg
   rw [H'.next, hop, ← A.pc] at hbe
   have hpush := push_le plan.version plan.cfg
@@ -1074,7 +1110,7 @@ theorem At.exit (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
 theorem At.step (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t u st s n) (g : HostSide) (hok : SlotOk ir.cfg.stackFrameSize (ir.getSlot u.pc))
     (hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h) (P : HasFrames ir → FramePos ir.cfg.stackFrameSize st) :
     StepRes ir plan H base sp ra fb st g s (n + (ir.getSlot u.pc).maxCu) (u.pc + (ir.getSlot u.pc).slotSpan) (word (after ir plan isl i u)) := by
-  rcases hok with h | h | h | h | h | h | ⟨tgt, h⟩ | ⟨hash, h⟩ | h | ⟨reg, h⟩
+  rcases hok with h | h | h | h | h | h | ⟨tgt, h⟩ | ⟨hash, h⟩ | h | ⟨reg, h⟩ | h | h
   · exact A.alu X g h
   · exact A.div X g h
   · exact A.branch X g h
@@ -1086,6 +1122,8 @@ theorem At.step (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
   · exact absurd h (hns hash)
   · exact A.frame X g h (P ⟨u.pc, by rw [← A.pc]; exact A.num X, h⟩)
   · exact A.callReg X g h
+  · exact A.macro X g h
+  · exact A.condMacro X g h
 
 /-! ### Syscalls -/
 

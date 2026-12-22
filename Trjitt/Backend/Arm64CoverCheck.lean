@@ -19,28 +19,31 @@ open Trjitt.Backend.Arm64OpSimAlu Trjitt.Backend.Arm64OpSimBranch Trjitt.Backend
 open Trjitt.Backend.X64CoverCheck (walkAll walkAll_sound rangeAll rangeAll_sound)
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.X64ColdOoc
 open Trjitt.Backend.Arm64OpSimFrame (frameSlot)
+open Trjitt.Backend.Arm64OpSimMacro (macroSlot condSlot)
 
 /-! ## Slots -/
 
 def slotB (F : Nat) (op : IrOpView) : Bool :=
-  aluSlot op || divSlot op || branchSlot op || memSlot op || frameSlot F op ||
+  aluSlot op || divSlot op || branchSlot op || memSlot op || frameSlot F op || macroSlot op || condSlot op ||
     match op with
     | .exit | .empty | .callImm _ | .callSyscall _ | .callReg _ => true
     | _ => false
 
 theorem slotB_sound {F : Nat} {op : IrOpView} (h : slotB F op = true) : SlotOk F op := by
   simp only [slotB, Bool.or_eq_true] at h
-  rcases h with ((((h | h) | h) | h) | h) | h
+  rcases h with ((((((h | h) | h) | h) | h) | h) | h) | h
   · exact .inl h
   · exact .inr (.inl h)
   · exact .inr (.inr (.inl h))
   · exact .inr (.inr (.inr (.inl h)))
   · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h))))))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h))))))))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr h))))))))))
   · cases op <;> simp only [Bool.false_eq_true] at h
     · exact .inr (.inr (.inr (.inr (.inr (.inl rfl)))))
     · exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, rfl⟩))))))
     · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, rfl⟩)))))))
-    · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨_, rfl⟩))))))))
+    · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, rfl⟩)))))))))
     · exact .inr (.inr (.inr (.inr (.inl rfl))))
 
 /-- The emitter does not pair the access at `pc` with the next one. -/

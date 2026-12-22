@@ -279,7 +279,7 @@ theorem last_moves (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
 /-- **Behind a slot**: in front of the next one, or on to the next block. -/
 theorem after_moves (X : Setting ir plan H base fb) {isl : Arm64Island} {i n : Nat} {t : HotSt} {u : SlotSt} {st st' : PackedIrState} {s s' : ArmState} {g : HostSide}
     (A : At ir plan env base sp ra fb isl i t u st s n) (G : Guest ir sys st' g) (hpc : st'.vm.pc = u.pc + (ir.getSlot u.pc).slotSpan)
-    (hcu : st'.vm.cu.toInt = st.vm.cu.toInt - ((ir.getSlot u.pc).maxCu : Nat)) (L : Live ir plan env base sp ra fb st' n (word (after ir plan isl i u)) s') :
+    (hcu : st.vm.cu.toInt - ((ir.getSlot u.pc).maxCu : Nat) ≤ st'.vm.cu.toInt) (L : Live ir plan env base sp ra fb st' n (word (after ir plan isl i u)) s') :
     ∃ k m', StepN (oracleMachine H) k (s', g) m' ∧ Rel ir plan H base sp ra fb st' m' := by
   have hok := X.cov.slots i A.blk.lt u.pc A.blk.strides A.lt
   have I := A.blk.next X.cov.fits A.lt hok
@@ -307,7 +307,7 @@ theorem after_moves (X : Setting ir plan H base fb) {isl : Arm64Island} {i n : N
     · rw [show blockCuSum ir ((after ir plan isl i u).pc + (ir.getSlot (after ir plan isl i u).pc).slotStride) plan.blocks[i]!.endPc.toNat +
         (ir.getSlot (after ir plan isl i u).pc).maxCu = n by omega]
       exact L
-    · rw [hcu]; omega
+    · omega
     · omega
   · have hend : (after ir plan isl i u).pc = plan.blocks[i]!.endPc.toNat := by omega
     have hz : n = 0 := by rw [hn, blockCuSum_of_ge ir (by omega)]
@@ -352,10 +352,9 @@ theorem slot_moves (X : Setting ir plan H base fb) (hcold : Cold ir plan H base 
   have R := A.step X m.2 hok hns (G.framePos X)
   cases R with
   | on hc took run lay pc cu live =>
-    rw [A.pc] at hc
-    subst hc
+    rw [A.pc] at hc live
     rw [Nat.add_sub_cancel] at live
-    obtain ⟨k, m', r2, rel⟩ := after_moves (g := m.2) X A (G' lay took) pc cu live
+    obtain ⟨k, m', r2, rel⟩ := after_moves (g := m.2) X A (G' lay took) pc (by omega) live
     exact .inl ⟨_, _, _, m', took, run.trans r2, rel⟩
   | jump hc took run lay ends lands inside live =>
     rw [A.pc] at hc ends lands

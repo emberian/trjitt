@@ -233,6 +233,9 @@ import Trjitt.Backend.X64HostOracle
 import Trjitt.Backend.X64IrWf
 import Trjitt.Backend.X64LayoutProofs
 import Trjitt.Backend.X64LoopGuardSim
+import Trjitt.Backend.X64LoopSuperblockLayout
+import Trjitt.Backend.X64LoopSuperblockStep
+import Trjitt.Backend.X64LoopSuperblockSim
 import Trjitt.Backend.X64OpSim
 import Trjitt.Backend.X64OpSimAlu32
 import Trjitt.Backend.X64OpSimCall
@@ -397,6 +400,7 @@ import Trjitt.VerifierPasses
 import Trjitt.Backend.X64PlainCover
 import Trjitt.Backend.X64LiftedText
 import Trjitt.Backend.X64LiftedRun
+import Trjitt.Backend.X64LoopSuperblockWitness
 import Trjitt.Backend.X64AdequacyBundle
 import Trjitt.Backend.X64ContractGaps
 import Trjitt.Backend.X64MemBetweenWitness

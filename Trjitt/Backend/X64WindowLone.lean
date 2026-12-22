@@ -86,7 +86,7 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   obtain ⟨out, ho⟩ := h.op
   have hF := X.cov.fits
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
-  obtain ⟨-, -, -, -, -, -, hb⟩ := X.layout hi
+  have hb := X.debit_lt hi
   have hcle := hr.cu_le
   generalize hbm : ((drvInp plan).block i).blockMaxCu.toNat = bmax at *
   generalize hcu0 : sl.cuConsumedBefore.toNat = cu at *

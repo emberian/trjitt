@@ -5,7 +5,8 @@ import Trjitt.Backend.X64XmmLiveProofs
 # Every unoptimized program is covered
 
 `covered_of_plain`: a program whose slots hold plain instructions passes everything the simulation asks of its blocks. Its slices are
-plain, the vector planner has nothing to keep, and the cold stepper takes every block. One form of block is left out, `noSpinB`.
+plain, the vector planner has nothing to keep, and the cold stepper takes every block. Short loops the emitter unrolls are blocks like
+any other here.
 -/
 
 namespace Trjitt.Backend.X64PlannerCover
@@ -219,19 +220,6 @@ theorem Plain.certs {ir : PackedIrProg} (P : Plain ir) (wf : PackedIrWf ir) (cfg
   rw [ite_eq_left h]
   rfl
 
-/-- The one form of block the simulation leaves out here: a loop of at most twelve arithmetic operations onto itself, which the
-    emitter unrolls. -/
-def noSpinB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
-  (List.range plan.blocks.size).all fun i => (LoopSuperblock.select? ir ((drvInp plan).block i) .plain none).isNone
-
-/-- A block that starts with a plain slice is unrolled for itself alone. -/
-theorem select_plain (ir : PackedIrProg) (b : MachBlock) (c : Option MachBlock) (h : LoopSuperblock.select? ir b .plain none = none) :
-    LoopSuperblock.select? ir b .plain c = none := by
-  rw [← h]
-  unfold LoopSuperblock.select?
-  simp only [LoopSuperblock.guarded, Bool.false_and, Bool.or_false, Bool.false_eq_true, ↓reduceIte, guard, pure, bind, failure]
-  repeat' (first | rfl | (refine congrArg _ (funext fun _ => ?_)))
-
 theorem ofInsn_meta (i : Insn) : (IrOpView.ofInsn i).slotStride = (IrOpView.ofInsn i).slotSpan ∧ (IrOpView.ofInsn i).maxCu = 1 ∧
     unitSlot (.ofInsn i) = true ∧ IrOpView.ofInsn i ≠ .empty ∧ ∀ w d off, IrOpView.ofInsn i ≠ .fastFrameLoad w d off := by
   cases i <;> exact ⟨rfl, rfl, rfl, (fun h => nomatch h), (fun _ _ _ h => nomatch h)⟩
@@ -239,7 +227,7 @@ theorem ofInsn_meta (i : Insn) : (IrOpView.ofInsn i).slotStride = (IrOpView.ofIn
 /-- **Every unoptimized program is covered**, blocks the guest cannot pay for included. -/
 theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir (buildMachPlan ir cfg))
     (P : Plain ir) (entry : (ir.getSlot ir.entryPc == .empty) = false) (fits : DriverFits ir (buildMachPlan ir cfg)) (safe : Trjitt.Ir.FrameSafe ir)
-    (spin : noSpinB ir (buildMachPlan ir cfg) = true) (mid : (buildMachPlan ir cfg).hasCallReg = true → MidOk ir (buildMachPlan ir cfg)) (fast : Bool) :
+    (mid : (buildMachPlan ir cfg).hasCallReg = true → MidOk ir (buildMachPlan ir cfg)) (fast : Bool) :
     X64ProgramSim.Covered ir (buildMachPlan ir cfg) fast ∧
       ∀ i, i < (buildMachPlan ir cfg).blocks.size → ColdOk ir (buildMachPlan ir cfg) i := by
   have F := wf.heads entry
@@ -276,9 +264,9 @@ theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf
         exact hw
       | _ => rfl
     refine ⟨⟨?_, ?_, fun c hc => (by rw [P.certs wf0 cfg] at hc; cases hc), fun q h1 h2 => ?_⟩, .inr ⟨fun pc h1 h2 => ?_, ?_⟩⟩
-    · rw [hkind i]
-      have := List.all_eq_true.mp spin i (List.mem_range.mpr hi)
-      exact select_plain _ _ _ (Option.isNone_iff_eq_none.mp this)
+    · have hr : ∀ k, routedAt ir (drvInp (buildMachPlan ir cfg)) k = false := fun k => by
+        unfold routedAt; rw [P.edges wf0 cfg k]; rfl
+      exact .inr ⟨hkind i, hot_none (by unfold takesB; rw [hr]; exact Bool.and_false _), hr i, fun q h1 h2 => (ok q h1 h2).1, P.certs wf0 cfg _, P.certs wf0 cfg _⟩
     · cases hne : ((drvInp (buildMachPlan ir cfg)).block i).slices.isEmpty with
       | true => exact .inl ⟨rfl, ok⟩
       | false =>

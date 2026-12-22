@@ -5,8 +5,8 @@ import Trjitt.Backend.X64TxRun
 # Every verified program, compiled without the optimizer
 
 `lifted_universal_run` and `lifted_universal_tx_run`: the image `compileX64` writes for a verified program runs as the guest does. Nothing is
-evaluated block by block. Three facts about the program are left, each a computation (`Fits`): it is entered at an instruction, it has no
-short arithmetic loop onto itself, and its indirect calls, if any, are not dead code. The image has to be smaller than 2 GiB / 3.
+evaluated block by block. Two facts about the program are left, each a computation (`fitsB`): it is entered at an instruction, and its
+indirect calls, if any, are not dead code. The image has to be smaller than 2 GiB / 3.
 -/
 
 namespace Trjitt.Backend.X64PlannerCover
@@ -22,8 +22,8 @@ abbrev planOf (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.b
 
 /-- What is left to evaluate of an unoptimized program. -/
 def fitsB (ir : PackedIrProg) : Bool :=
-  !(ir.getSlot ir.entryPc == .empty) && (noSpinB ir (planOf ir) &&
-    (!(planOf ir).hasCallReg || (Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir)).isNone))
+  !(ir.getSlot ir.entryPc == .empty) &&
+    (!(planOf ir).hasCallReg || (Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir)).isNone)
 
 section
 variable {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
@@ -41,10 +41,10 @@ theorem lifted_covered (verified : verifyProgramWithConfig ver text entry (.forV
       TextWf (liftVerifiedProgramWithRaw prog text) := lifted_text verified hsz
   generalize liftVerifiedProgramWithRaw prog text = ir at *
   simp only [fitsB, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true, Option.isNone_iff_eq_none] at hfits
-  obtain ⟨f1, f2, f3⟩ := hfits
+  obtain ⟨f1, f3⟩ := hfits
   have hn := wf.slots_lt
   refine covered_of_plain wf (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt) P f1
-    (.of_planned_code _ _ wf.toPackedIrWf (by omega) hcode) safe f2 (fun hc => ?_) true
+    (.of_planned_code _ _ wf.toPackedIrWf (by omega) hcode) safe (fun hc => ?_) true
   exact midOk_of_plan wf (buildBlockBoundsCfg_callFlagsWf _) (T f1) hc (f3.resolve_left (by rw [hc]; decide)) fun pc _ _ => P.certs wf.toPackedIrWf _ _
 
 theorem lifted_stack (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hv : ver.manualStackFrameBump = false) :

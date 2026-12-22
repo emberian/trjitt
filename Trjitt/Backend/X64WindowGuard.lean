@@ -66,7 +66,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
     Moves arch a ir plan fast H vm0 st m := by
   have hF := X.cov.fits
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
-  obtain ⟨-, -, -, -, -, -, hb⟩ := X.layout hi
+  have hb := X.debit_lt hi
   have hend := X.block_end hi
   have hcle := hr.cu_le
   have m0 : g0 ∈ guardPair g0 g1 := List.mem_cons_self

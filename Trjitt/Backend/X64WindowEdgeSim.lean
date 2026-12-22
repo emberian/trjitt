@@ -327,7 +327,7 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
     Moves arch a ir plan fast H vm0 st m := by
   have hF := X.cov.fits
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
-  obtain ⟨-, -, -, -, -, -, hb⟩ := X.layout hi
+  have hb := X.debit_lt hi
   have hend := X.block_end hi
   have hcle := hr.cu_le
   have wsT := walk_guardOut hw0 sl g0 g1
@@ -540,7 +540,7 @@ theorem held_step (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan.
           ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0 := by
         rw [hL, hP, hC]; exact .cons sl l (.guarded g0 g1 h hq) hlt hE hstr hr
       obtain ⟨-, ht⟩ := block_chain hn (fun _ => slotQ_emitted rfl rfl)
-        (fun _ _ h => SlotOk.meta h.1) hoj (X.cov.blocks i hi).loop hne c0 hall
+        (fun _ _ h => SlotOk.meta h.1) hoj ((X.cov.blocks i hi).loop.resolve_right fun S => hkind S.kind) hne c0 hall
       have eS : emitSl ir plan i (blockDebit ir plan i (oocId ir (drvInp plan) j)) sl =
           guardOut ir plan i (blockDebit ir plan i (oocId ir (drvInp plan) j)) sl g0 g1 := by
         rw [emitSl_guarded h, est, go_done ir _ _ _ _ _ _ (Nat.le_refl _)]

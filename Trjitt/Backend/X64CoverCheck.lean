@@ -789,13 +789,37 @@ def entryB (mask : UInt16) (cs : List Cert) : Bool :=
     | .win x .. => decide (7 ≤ x.toNat) && (decide (x.toNat < 16) && X64ColdRepair.cleared mask [7, 8, 9, 10, 11, 12] (X64XmmProofs.xreg x))
     | .slot .. => false
 
+/-- `SpinOk`: a block the emitter may unroll. -/
+def spinB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast : Bool) (i : Nat) : Bool :=
+  let s := plan.blocks[i]!.startPc.toNat
+  let e := plan.blocks[i]!.endPc.toNat
+  (match kindAt ir (drvInp plan) i with | .plain => true | _ => false) && (!takesB ir plan i && (!routedAt ir (drvInp plan) i &&
+    ((K.getD s []).isEmpty && ((K.getD e []).isEmpty &&
+      walkAll ir (slotB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan))) e (e - s + 1) s))))
+
+theorem hot_none {ir : PackedIrProg} {plan : MachPlan} {i : Nat} (h : takesB ir plan i = false) : (hot ir (drvInp plan) i).2 = none := by
+  unfold takesB at h
+  cases i with
+  | zero => rfl
+  | succ k =>
+    show (routeAt ir (drvInp plan) k _).map Prod.fst = none
+    have h : routedAt ir (drvInp plan) k = false := by simpa using h
+    unfold routeAt; rw [h]; rfl
+
+theorem spinB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} (wf : OperandWf ir) (hn : plan.blocks[i]!.endPc.toNat ≤ ir.numSlots)
+    (h : spinB ir plan (certTable ir plan) fast i = true) : SpinOk ir plan fast i := by
+  simp only [spinB, Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff] at h
+  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := h
+  refine ⟨?_, hot_none h2, h3, fun q hq hlt => slotB_sound (wf q (by omega)) (walkAll_sound _ _ h6 q hq hlt), h4, h5⟩
+  revert h1
+  cases kindAt ir (drvInp plan) i <;> first | exact fun _ => rfl | exact fun h => nomatch h
+
 /-- One block of a covered program. -/
 def blockB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast : Bool) (i : Nat) : Bool :=
   let s := plan.blocks[i]!.startPc.toNat
   let e := plan.blocks[i]!.endPc.toNat
   let c := plan.blocks[i]!.blockMaxCu.toNat
-  (LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-    (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i)).isNone &&
+  ((loopOf ir plan i).isNone || spinB ir plan K fast i) &&
   (if ((drvInp plan).block i).slices.isEmpty then
       walkAll ir (fun q op => slotB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) q op &&
         slotCertB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) K q op) e (e - s + 1) s
@@ -867,7 +891,7 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
     have hv := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
     rw [← getElem!_pos _ i hi] at hv
     have eE : plan.blocks[i]!.endPc = ((drvInp plan).block i).endPc := by rw [ofPlan_block plan i hi]; rfl
-    refine ⟨⟨Option.isNone_iff_eq_none.mp h2, ?_, fun c hx => ?_, fun q hq hlt => ?_⟩, ?_⟩
+    refine ⟨⟨(Bool.or_eq_true _ _ |>.mp h2).imp Option.isNone_iff_eq_none.mp (spinB_sound wf.operands hv.2.1), ?_, fun c hx => ?_, fun q hq hlt => ?_⟩, ?_⟩
     · split at h3
       · rename_i hs
         exact .inl ⟨hs, fun q hq hlt => slotQ_sound wf.operands (by omega) (walkAll_sound _ _ h3 q hq hlt)⟩
@@ -897,6 +921,7 @@ theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf
 #trjitt_verify_axioms guardB_sound
 #trjitt_verify_axioms slicesB_sound
 #trjitt_verify_axioms slotB_sound
+#trjitt_verify_axioms spinB_sound
 #trjitt_verify_axioms covered_of_check
 
 end Trjitt.Backend.X64CoverCheck

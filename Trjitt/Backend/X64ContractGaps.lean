@@ -9,8 +9,7 @@ needs more than these two say, or covers less. Each theorem here is a witness:
 * `keeps_gap`: a register-only handler that halts may change `r10`.
 * `text_gap`: a program with an indirect call whose return slot is no leader.
 * `depth_gap`: a configuration of call depth 0 has no stack for its first frame.
-* `spin_uncovered`, `dead_callx_uncovered`: verified programs that no `Covered` describes, for an unrolled loop and for an indirect call
-  in dead code.
+* `dead_callx_uncovered`: a verified program that no `Covered` describes, for an indirect call in dead code.
 
 `witness_fits` is a program the universal theorem does apply to.
 -/
@@ -107,23 +106,6 @@ theorem toOption_some {α ε : Type} (x : Except ε α) (h : x.toOption.isSome =
   | ok p => rfl
   | error e => cases h
 
-/-- `0: add64 r1, -1; 1: jne r1, 0, 0; 2: exit`. -/
-def spinText : ByteArray := ⟨#[0x07, 0x01, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x55, 0x01, 0xfe, 0xff, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0]⟩
-
-theorem spin_ok : (verifyProgramWithConfig .v0 spinText 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
-def spinProg : VerifiedProgram := (verifyProgramWithConfig .v0 spinText 0 (.forVersion .v0)).toOption.get spin_ok
-def spin : PackedIrProg := liftVerifiedProgramWithRaw spinProg spinText
-
-theorem spin_selected : 0 < (planOf spin).blocks.size ∧ (LoopSuperblock.select? spin ((drvInp (planOf spin)).block 0) (kindAt spin (drvInp (planOf spin)) 0)
-    (if childOocAt spin (drvInp (planOf spin)) 0 == 0xffffffff then none else childAt (drvInp (planOf spin)) 0)).isSome = true := by decide +kernel
-
-/-- **A verified loop of two instructions is emitted unrolled**, which `Covered` leaves out. -/
-theorem spin_uncovered : verifyProgramWithConfig .v0 spinText 0 (.forVersion .v0) = .ok spinProg ∧ ∀ fast, ¬ X64ProgramSim.Covered spin (planOf spin) fast :=
-  ⟨toOption_some _ spin_ok, fun fast C => by
-    have h := (C.blocks 0 spin_selected.1).loop
-    have h' := spin_selected.2
-    rw [h] at h'; cases h'⟩
-
 /-- `0: exit; 1: callx r1; 2: exit`, entered at slot 0. -/
 def deadText : ByteArray := ⟨#[0x95, 0, 0, 0, 0, 0, 0, 0, 0x8d, 0x01, 0, 0, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0]⟩
 
@@ -150,7 +132,6 @@ theorem witness_fits : fitsB X64ProgramWitness.ir = true := by decide +kernel
 #trjitt_verify_axioms keeps_gap
 #trjitt_verify_axioms text_gap
 #trjitt_verify_axioms depth_gap
-#trjitt_verify_axioms spin_uncovered
 #trjitt_verify_axioms dead_callx_uncovered
 #trjitt_verify_axioms witness_fits
 

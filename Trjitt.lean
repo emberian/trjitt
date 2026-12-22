@@ -184,6 +184,10 @@ import Trjitt.Backend.X64ColdEmit
 import Trjitt.Backend.X64ColdDeoptSim
 import Trjitt.Backend.X64ColdPool
 import Trjitt.Backend.X64ColdBroke
+import Trjitt.Backend.X64ColdCost
+import Trjitt.Backend.X64ColdPhases
+import Trjitt.Backend.X64ColdFits
+import Trjitt.Backend.X64ColdFitsWitness
 import Trjitt.Backend.X64ColdDeoptIds
 import Trjitt.Backend.X64ColdDeoptLabel
 import Trjitt.Backend.X64ColdDeoptAt

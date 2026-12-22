@@ -183,6 +183,7 @@ import Trjitt.Backend.X64ColdOocPlan
 import Trjitt.Backend.X64ColdEmit
 import Trjitt.Backend.X64ColdDeoptSim
 import Trjitt.Backend.X64ColdPool
+import Trjitt.Backend.X64ColdBroke
 import Trjitt.Backend.X64EntryExit
 import Trjitt.Backend.X64ExitPaths
 import Trjitt.Backend.X64FusedTest

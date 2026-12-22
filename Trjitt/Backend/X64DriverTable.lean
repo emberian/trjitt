@@ -1,4 +1,5 @@
 import Trjitt.Backend.X64DriverWalkLayout
+import Trjitt.Backend.ColdPoolDict
 
 /-!
 # The target table along the sequential driver
@@ -78,22 +79,23 @@ structure TaskIds (B : Nat) (t : EmitState) : Prop where
   sharedExit : ∀ (k : SharedStub) (v : UInt32), t.sharedStubs[k]? = some v → ∀ e ∈ t.exitStubs, v ≠ e.targetId
   sharedFault : ∀ (k : SharedStub) (v : UInt32), t.sharedStubs[k]? = some v → ∀ f ∈ t.faultStubs, v ≠ f.targetId
 
-/-- Trap stubs, their descriptors and exit stubs are only ever appended, and a shared stub keeps its id. -/
+/-- Trap stubs, their descriptors, exit stubs and the cold pool are only ever appended, and a shared stub keeps its id. -/
 structure TasksLe (s t : EmitState) : Prop where
   faults : s.faultStubs.toList <+: t.faultStubs.toList
   descs  : s.faultDescs.toList <+: t.faultDescs.toList
   exits  : s.exitStubs.toList <+: t.exitStubs.toList
   shared : ∀ (k : SharedStub) (v : UInt32), s.sharedStubs[k]? = some v → t.sharedStubs[k]? = some v
+  pool   : ColdOp.PoolLe s.coldRawPool t.coldRawPool
 
 theorem TasksLe.of_eq {s t : EmitState} (h1 : t.faultStubs = s.faultStubs)
     (h2 : t.faultDescs = s.faultDescs) (h3 : t.exitStubs = s.exitStubs)
-    (h4 : t.sharedStubs = s.sharedStubs) : TasksLe s t :=
+    (h4 : t.sharedStubs = s.sharedStubs) (h5 : t.coldRawPool = s.coldRawPool := by rfl) : TasksLe s t :=
   ⟨by rw [h1]; exact List.prefix_refl _, by rw [h2]; exact List.prefix_refl _,
-    by rw [h3]; exact List.prefix_refl _, fun k v h => by rw [h4]; exact h⟩
+    by rw [h3]; exact List.prefix_refl _, fun k v h => by rw [h4]; exact h, by rw [h5]; exact .refl _⟩
 
 theorem TasksLe.trans {s t u : EmitState} (h₁ : TasksLe s t) (h₂ : TasksLe t u) : TasksLe s u :=
   ⟨h₁.faults.trans h₂.faults, h₁.descs.trans h₂.descs, h₁.exits.trans h₂.exits,
-    fun k v h => h₂.shared k v (h₁.shared k v h)⟩
+    fun k v h => h₂.shared k v (h₁.shared k v h), h₁.pool.trans h₂.pool⟩
 
 /-- The table indexes ids directly, holds the `B` fixed ids, and every entry is an instruction
     boundary of the well-formed cursor (an unbound entry holds offset 0). -/
@@ -186,7 +188,7 @@ theorem Walk.of_cb {B : Nat} {s t : EmitState} (hg : Grew s.cb t.cb)
       hs.ids.mono (by rw [ht]; exact Nat.le_refl _) (by rw [ht]) (by rw [ht]) (by rw [ht])
         (by rw [ht])⟩
   keep := fun _ _ i _ => by rw [ht]
-  tasks := .of_eq (by rw [ht]) (by rw [ht]) (by rw [ht]) (by rw [ht])
+  tasks := .of_eq (by rw [ht]) (by rw [ht]) (by rw [ht]) (by rw [ht]) (by rw [ht])
 
 instance walk_withCb {B : Nat} {s : EmitState} (st : EmitState) (f : CodeBuf → CodeBuf)
     [h : Walk B s st] [hf : ∀ b, Grew b (f b)] : Walk B s (st.withCb f) :=
@@ -293,8 +295,8 @@ instance walk_mark {B : Nat} {s : EmitState} (st : EmitState) (tid : UInt32) [h 
     rw [mark_offs _ _ (h.good hS' hs).skip, set!_get!_ne _ (by omega)]
     exact h.keep hS' hs i hi
   tasks := by
-    obtain ⟨_, t2, t3, t4, t5, _⟩ := mark_tasks st tid
-    exact h.tasks.trans (.of_eq t2 t5 t3 t4)
+    obtain ⟨_, t2, t3, t4, t5, t6⟩ := mark_tasks st tid
+    exact h.tasks.trans (.of_eq t2 t5 t3 t4 t6)
 
 /-! ## Allocation -/
 
@@ -408,7 +410,7 @@ theorem walk_allocFaultStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : N
       · subst hf; exact hfresh _ (hi.shared key v hv)
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     exact ⟨Array.toList_push ▸ List.prefix_append _ _, Array.toList_push ▸ List.prefix_append _ _,
-      List.prefix_refl _, fun _ _ h => h⟩
+      List.prefix_refl _, fun _ _ h => h, .refl _⟩
 
 instance walk_allocFaultStub {B : Nat} {s : EmitState} (st : EmitState) (pc : UInt32) (r : Nat)
     (e : ExitCode) (l k : UInt8) [h : Walk B s st] : Walk B s (st.allocFaultStub pc r e l k).1 :=
@@ -451,7 +453,7 @@ theorem walk_allocExitStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Na
       · subst hx; exact hfresh _ (hi.shared key v hv)
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     exact ⟨List.prefix_refl _, List.prefix_refl _, Array.toList_push ▸ List.prefix_append _ _,
-      fun _ _ h => h⟩
+      fun _ _ h => h, .refl _⟩
 
 instance walk_allocExitStub {B : Nat} {s : EmitState} (st : EmitState) (pc : UInt32) (r : Nat)
     [h : Walk B s st] : Walk B s (st.allocExitStub pc r).1 :=
@@ -505,7 +507,7 @@ theorem walk_stubFor_self (B : Nat) (st : EmitState) (key : SharedStub) :
         · cases hv; exact (hfresh hS _ (hi.fault f hf)).symm
         · exact hi.sharedFault k v hv f hf
     · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
-      refine ⟨List.prefix_refl _, List.prefix_refl _, List.prefix_refl _, fun k v hv => ?_⟩
+      refine ⟨List.prefix_refl _, List.prefix_refl _, List.prefix_refl _, fun k v hv => ?_, .refl _⟩
       show (Std.HashMap.insert _ key _)[k]? = some v
       rw [Std.HashMap.getElem?_insert]
       split
@@ -530,7 +532,9 @@ theorem walk_appendColdRun_self (B : Nat) (st : EmitState) (ir : PackedIrProg)
     exact ⟨hs.skip, hs.base, hs.wf, hs.valid,
       ⟨hs.ids.1, hs.ids.2, hs.ids.3, hs.ids.4, hs.ids.5, hs.ids.6, hs.ids.7, hs.ids.8, hs.ids.9, hs.ids.10⟩⟩
   keep := fun _ _ _ _ => by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
-  tasks := by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact .of_eq rfl rfl rfl rfl
+  tasks := by
+    rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+    exact ⟨List.prefix_refl _, List.prefix_refl _, List.prefix_refl _, fun _ _ h => h, ColdOp.poolLe_appendRun _ ir sp ep cost⟩
 
 instance walk_appendColdRun {B : Nat} {s : EmitState} (st : EmitState) (ir : PackedIrProg)
     (sp ep cost : Nat) [h : Walk B s st] : Walk B s (st.appendColdRun ir sp ep cost).1 :=

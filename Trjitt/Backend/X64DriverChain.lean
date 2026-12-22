@@ -80,8 +80,8 @@ theorem walkM_mark {B : Nat} {M : Nat → Prop} (st : EmitState) (tid : UInt32)
   keep := fun _ hs i _ hn => by
     rw [mark_offs _ _ hs.skip, set!_get!_ne _ (fun h => hn (by rw [← h]; exact hm))]
   tasks := by
-    obtain ⟨_, t2, t3, t4, t5, _⟩ := mark_tasks st tid
-    exact .of_eq t2 t5 t3 t4
+    obtain ⟨_, t2, t3, t4, t5, t6⟩ := mark_tasks st tid
+    exact .of_eq t2 t5 t3 t4 t6
 
 theorem walkM_label (B : Nat) (st : EmitState) (tid : UInt32) :
     WalkM B (· = tid.toNat) st (st.markTargetHere tid) := walkM_mark st tid rfl

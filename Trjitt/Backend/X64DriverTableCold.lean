@@ -147,7 +147,7 @@ theorem walk_midPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st 
       fun _ hs => ⟨hs.skip, hs.base, hs.wf, hs.valid,
         ⟨hs.ids.1, hs.ids.2, hs.ids.3, hs.ids.4, hs.ids.5, hs.ids.6, hs.ids.7,
           hs.ids.8, hs.ids.9, hs.ids.10⟩⟩,
-      fun _ _ _ _ => rfl, .of_eq rfl rfl rfl rfl⟩
+      fun _ _ _ _ => rfl, ⟨List.prefix_refl _, List.prefix_refl _, List.prefix_refl _, fun _ _ h => h, ColdOp.poolLe_addMid _ ir _ _⟩⟩
   · exact Walk.refl B st
 
 theorem walk_sharedNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64Stream.Input)

@@ -144,7 +144,7 @@ def TrapOf (E : EmitState) (id haltPc : UInt32) (refund : Nat) (code : ExitCode)
 theorem tasksLe_alloc (st : EmitState) (haltPc : UInt32) (refund : Nat) (code : ExitCode) (len kind : UInt8) :
     TasksLe st (st.allocFaultStub haltPc refund code len kind).1 := by
   rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
-  exact ⟨by simp [EmitState.allocFaultStub], by simp [EmitState.allocFaultStub], List.prefix_refl _, fun _ _ h => h⟩
+  exact ⟨by simp [EmitState.allocFaultStub], by simp [EmitState.allocFaultStub], List.prefix_refl _, fun _ _ h => h, .refl _⟩
 
 /-- **The guest halts at this slot, and the host stands at the slot's trap stub.** The registers, the
     meter with `refund + 1` units of the block debit outstanding and the memory invariant there are

@@ -786,10 +786,9 @@ theorem between_of_frame {prof : Profile} {img : ByteArray} {ver : Version} {cfg
     codeR := hf.spanPerm h.codeR
     rodata := h.rodata }
 
-/-- **The host half of an underfunded entry** into a block whose cold descriptor goes to the pure stub: the
-    debit takes the out-of-compute edge, and the stub reports the guest's remaining meter and pc to the C
-    caller. -/
-theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
+/-- **The out-of-compute edge.** An underfunded entry into block `i` takes the debit and stands at the block's cold
+    descriptor, whatever that does with it. -/
+theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
@@ -797,19 +796,20 @@ theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
       (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
       (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
         else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
-    (hdesc : PureDesc ir (X64Stream.header (buildMachPlan ir cfgS).blocks[i]!))
     (hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
     {vmE : VmState} {cfg : AgaveConfig} {bias : Nat} {ret : Nat → Addr → Prop}
     {thunk : CallKind → Addr → Prop} {st : PackedIrState}
-    {ms : X64Arch.MachineState} (hwf : AbiWf a) (hroom : StackRoom a cfg)
-    (himg : (compileX64 ir (buildMachPlan ir cfgS)).code.size ≤ a.codeLen)
-    (hpc : st.vm.pc = (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat)
-    (hunder : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
+    {ms : X64Arch.MachineState} (hunder : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
       bias ret thunk (finalAt ir (buildMachPlan ir cfgS)
         (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) st 0 ms.1) :
-    ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧ HaltRel a .outOfCompute (oocVm st.vm) t.1 := by
+    ∃ (j : Nat) (mt : X64Arch.MachineState), j < (buildMachPlan ir cfgS).coldOocDescs.size ∧
+      (buildMachPlan ir cfgS).coldOocDescs[j]! = X64Stream.header (buildMachPlan ir cfgS).blocks[i]! ∧
+      StepN arch.machine 2 ms mt ∧ X64Frame arch.profile.feat defaultZoneMap hotMask 0 ms.1 mt.1 ∧
+      X64Boundary mt.1 st (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat ∧
+      X64At arch.profile.feat a.codeBase (compileX64 ir (buildMachPlan ir cfgS)).code (finalAt ir (buildMachPlan ir cfgS)
+        (oocId ir (drvInp (buildMachPlan ir cfgS)) j).toNat) mt.1 := by
   have hf := fixedIds_lt h
   have hn : ir.numSlots < 2 ^ 32 := by unfold fixedIds at hf; omega
   -- the block's label, its descriptor and the code between
@@ -850,8 +850,33 @@ theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
       rw [markPc_bytes, ← LB.offset]
       exact ⟨hb.rip, hb.loaded⟩)
   rw [ite_eq_left hunder] at hat
-  have eD : (buildMachPlan ir cfgS).coldOocDescs[j]! =
-      X64Stream.header (buildMachPlan ir cfgS).blocks[i]! := hjd
+  exact ⟨j, mt, hj, hjd, hsteps, hfr, hbd, hat⟩
+
+/-- **The host half of an underfunded entry** into a block whose cold descriptor goes to the pure stub: the
+    debit takes the out-of-compute edge, and the stub reports the guest's remaining meter and pc to the C
+    caller. -/
+theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
+    (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
+    (hi : i < (buildMachPlan ir cfgS).blocks.size)
+    (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
+    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
+      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
+      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
+        else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+    (hdesc : PureDesc ir (X64Stream.header (buildMachPlan ir cfgS).blocks[i]!))
+    (hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
+    (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
+    {vmE : VmState} {cfg : AgaveConfig} {bias : Nat} {ret : Nat → Addr → Prop}
+    {thunk : CallKind → Addr → Prop} {st : PackedIrState}
+    {ms : X64Arch.MachineState} (hwf : AbiWf a) (hroom : StackRoom a cfg)
+    (himg : (compileX64 ir (buildMachPlan ir cfgS)).code.size ≤ a.codeLen)
+    (hpc : st.vm.pc = (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat)
+    (hunder : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
+    (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
+      bias ret thunk (finalAt ir (buildMachPlan ir cfgS)
+        (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat) st 0 ms.1) :
+    ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧ HaltRel a .outOfCompute (oocVm st.vm) t.1 := by
+  obtain ⟨j, mt, hj, eD, hsteps, hfr, hbd, hat⟩ := ooc_debit cfgS hir h hi hclear hord hpos hc31 hunder hb
   obtain ⟨k, t, hk, hst, hh⟩ := ooc_edge (plan := buildMachPlan ir cfgS) h (arch := arch)
     (st := st) (ms := mt) (j := j) hwf hroom himg hj (by rw [eD]; exact hdesc)
     (by rw [eD]; exact hpc) (by rw [eD]; exact hpos)
@@ -910,6 +935,7 @@ end Header
 #trjitt_verify_axioms stubAt_compiled
 #trjitt_verify_axioms descAt_compiled
 #trjitt_verify_axioms ooc_edge
+#trjitt_verify_axioms ooc_debit
 #trjitt_verify_axioms pure_desc_ooc
 #trjitt_verify_axioms pure_block_ooc
 

@@ -6,7 +6,8 @@ import Trjitt.Backend.X64OpSimFault
 
 `CS` follows a run of emitted code by image offset, general registers and a list of known words
 of the host stack and of `TrjittNativeCtx`. A run may write one window `[lo, hi)` of the host
-stack and, when `c` is set, the context; everything else in memory is as at its start.
+stack and, when `c` is set, the scratch fields of the context; everything else in memory is as at
+its start.
 -/
 
 namespace Trjitt.Backend.X64CallKit
@@ -266,15 +267,18 @@ theorem loc_toNat {a : X64Abi} (hwf : AbiWf a) {l : Loc} {n i : Nat} (h : l.Fits
 
 /-! ## The zone a run may write -/
 
-/-- Bytes `[lo, hi)` of the host stack and, when `c` is set, the context. -/
+/-- Bytes `[lo, hi)` of the host stack and, when `c` is set, the scratch fields of the context:
+    registers, meter, exit code and syscall id at `[0, 0x68)`, fault fields at `[0xF8, 0x108)`.
+    The region pointers and lengths between and above them are never in it. -/
 def Zone (a : X64Abi) (lo hi : Nat) (c : Bool) : Addr → Prop := fun x =>
   (a.stackBase.toNat + lo ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + hi) ∨
-  (c = true ∧ a.ctx.toNat ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 280)
+  (c = true ∧ ((a.ctx.toNat ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x68) ∨
+    (a.ctx.toNat + 0xF8 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x108)))
 
 /-- The place may be written: `n` bytes of it lie in the zone. -/
 def Loc.In (lo hi : Nat) (c : Bool) (n : Nat) : Loc → Prop
   | .stk o => lo ≤ o ∧ o + n ≤ hi
-  | .ctx o => c = true ∧ o + n ≤ 280
+  | .ctx o => c = true ∧ (o + n ≤ 0x68 ∨ (0xF8 ≤ o ∧ o + n ≤ 0x108))
 
 /-- The fixed data of a run: a well-formed placement, an activation state it starts from, and a
     stack window inside the host stack. -/
@@ -328,6 +332,10 @@ theorem CS.gpr (h : CS a lo hi c s0 k g F s) : s.cpu.gpr = g := by
 theorem CS.rip (h : CS a lo hi c s0 k g F s) : s.cpu.rip = a.codeBase.add k := by
   obtain ⟨_, _, _, _, is, -, -⟩ := h
   exact is.rip
+
+theorem CS.df (h : CS a lo hi c s0 k g F s) : s.cpu.rflags.df = s0.cpu.rflags.df := by
+  obtain ⟨_, _, _, _, is, -, -⟩ := h
+  exact is.df
 
 theorem CS.held (h : CS a lo hi c s0 k g F s) : Held a s.proc.mm.mem F := by
   obtain ⟨_, _, _, _, is, -, hF⟩ := h
@@ -405,7 +413,8 @@ theorem in_zone (hwf : AbiWf a) {l : Loc} {n i : Nat} (hf : l.Fits a n)
     obtain ⟨h1, h2⟩ := hin
     right
     refine ⟨h1, ?_⟩
-    show a.ctx.toNat ≤ ((a.ctx.add o).add i).toNat ∧ ((a.ctx.add o).add i).toNat < _
+    show (a.ctx.toNat ≤ ((a.ctx.add o).add i).toNat ∧ ((a.ctx.add o).add i).toNat < _) ∨
+      (_ ≤ ((a.ctx.add o).add i).toNat ∧ ((a.ctx.add o).add i).toNat < _)
     rw [addr_add_add, addr_add_toNat _ _ (by omega)]
     omega
 

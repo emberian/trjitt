@@ -230,6 +230,12 @@ structure Between (prof : Profile) (a : X64Abi) (img : ByteArray) (ver : Version
   saved  : SavedFrame a s.proc.mm.mem
   tables : WinTables a ver cfg vmE s.proc.mm.mem
   depth  : st.vm.frames.size ≤ cfg.maxCallDepth
+  /-- The direction flag is clear, as the System V ABI asks at every host call. -/
+  df     : s.cpu.rflags.df = false
+  /-- The image is readable as data: fault descriptors and the pc table live in it. -/
+  codeR  : X86SpanPerm prof.feat s a.codeSpan .read
+  /-- The rodata region is where `vmE` has it. -/
+  rodata : st.vm.mem.rodata.vaddr = vmE.mem.rodata.vaddr
 
 section Between
 
@@ -458,7 +464,7 @@ theorem Between.called {ir : PackedIrProg} {kd : CallKind} {q kS kT tgt refund :
     · exact absurd hx.1 (by decide)
   have hg := hc.gpr
   refine ⟨⟨⟨⟨he.tf, setReg_preserves_regsWf _ _ _ hr11, fun i => ?_⟩, ?_⟩, ?_⟩, hc.rip, he.loaded,
-    e1, e2, ?_⟩
+    e1, e2, ?_, hc.df.trans h.df, hw.perm h.codeR, h.rodata⟩
   · rw [hg, hregs i, h.rel.1.1.2.2 i]
     exact (congrArg UInt64.toBitVec (getReg_setReg10 st.vm _ i)).symm
   · rw [hg, hcu, h.rel.1.2]

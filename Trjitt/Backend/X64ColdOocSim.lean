@@ -781,7 +781,10 @@ theorem between_of_frame {prof : Profile} {img : ByteArray} {ver : Version} {cfg
       (w _).trans hs.rbp, (w _).trans hs.rbx, (w _).trans hs.ret⟩
     tables := ⟨fun tag ht => by rw [w, w]; exact h.tables.ro tag ht,
       fun tag ht => by rw [w, w]; exact h.tables.wr tag ht⟩
-    depth := h.depth }
+    depth := h.depth
+    df := hf.df.trans h.df
+    codeR := hf.spanPerm h.codeR
+    rodata := h.rodata }
 
 /-- **An underfunded entry into a pure block of a planned program.** The host stands at the
     offset bound to the block's pc in the block-boundary relation, at any call depth, and the

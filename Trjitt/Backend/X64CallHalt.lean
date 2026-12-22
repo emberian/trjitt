@@ -276,7 +276,6 @@ theorem trapStep_haltRel {arch : X64Arch} {ir : PackedIrProg} {sys : SyscallHand
     {off : UInt32 → Nat} {refundHigh idx shared table epi haltPc : UInt32} {lo16 : UInt16}
     {aux : UInt8} {bE : CodeBuf} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (himg : img.size ≤ a.codeLen)
-    (hR : X86SpanPerm arch.profile.feat ms.1 a.codeSpan .read)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk k st (refund + 1) ms.1)
     (ht : X64OpSimTrap.TrapStep arch a.codeBase img ir sys st ms ec vm' refund kF)
     (h10 : vm'.getReg 10 = st.vm.getReg 10)
@@ -321,7 +320,7 @@ theorem trapStep_haltRel {arch : X64Arch} {ir : PackedIrProg} {sys : SyscallHand
     saved := ⟨(hm _).trans hs.r15, (hm _).trans hs.r14, (hm _).trans hs.r13, (hm _).trans hs.r12,
       (hm _).trans hs.rbp, (hm _).trans hs.rbx, (hm _).trans hs.ret⟩ }
   obtain ⟨j2, t, ht2, hhalt⟩ := of_execReach arch (faultStub_haltRel (idx := idx) (aux := aux) hwf
-    (hfr.spanPerm hR) x' (by omega) (by omega) hf.host.1 hrefund hsum hec hpc hstub hsh hdesc
+    (hfr.spanPerm h.codeR) x' (by omega) (by omega) hf.host.1 hrefund hsum hec hpc hstub hsh hdesc
     hshared htable hepi hemE) mt.2
   exact ⟨hg, j + 1 + j2, t, by omega, hsteps.trans ht2, hhalt⟩
 

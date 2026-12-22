@@ -1159,6 +1159,55 @@ theorem refreshHelper_words (prof : Profile) (a : X64Abi) (img : ByteArray)
     simp only [List.mem_cons, List.not_mem_nil, or_false] at h ⊢
     rcases h with h | h | h <;> simp [h]))
 
+/-- The context words the window tables are made of: region pointers and lengths, the rodata
+    address and the store views. -/
+abbrev RegionWord (k : Nat) : Prop := (13 ≤ k ∧ k ≤ 21) ∨ (25 ≤ k ∧ k ≤ 30)
+
+/-- The region metadata of the context is that of `vm`. Unlike `EntryCtx` this holds after every
+    host call, whatever the call left in the registers, exit code and fault fields. -/
+structure RegionCtx (a : X64Abi) (vm : VmState) (m : ZellicX86.Memory) : Prop where
+  word : ∀ k, RegionWord k → load64 m (a.ctx.add (8 * k)) = ctxWord a vm k
+
+theorem tblWords_congr {ver : Version} {cfg : AgaveConfig} {cw cw' : Nat → BitVec 64}
+    (h : ∀ k, RegionWord k → cw k = cw' k) : tblWords ver cfg cw = tblWords ver cfg cw' := by
+  unfold tblWords
+  rw [h 13 (by decide), h 14 (by decide), h 15 (by decide), h 16 (by decide), h 17 (by decide),
+    h 18 (by decide), h 19 (by decide), h 20 (by decide), h 21 (by decide), h 25 (by decide),
+    h 26 (by decide), h 27 (by decide), h 28 (by decide), h 29 (by decide), h 30 (by decide)]
+
+/-- **The helper as a call from any stack depth, for the regions of a guest state.** Only the
+    region words of the context matter. -/
+theorem refreshHelper_call (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
+    (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (off ro : Nat) (hwf : AbiWf a)
+    (hem : EmittedAt b (emitRet (emitX64InitRegionTables ver cfg b rdi
+      frameOffRoWinTbl frameOffWrWinTbl rsi)) img off)
+    (retIp : Addr) (s : State) (hrip : s.cpu.rip = a.codeBase.add off)
+    (henv : HostEnv prof a img s) (hctxReg : s.cpu.gpr.get rdi = a.ctx)
+    (hframeReg : s.cpu.gpr.get rsi = a.frameBase)
+    (hsp0 : s.cpu.gpr.get rsp = a.stackBase.add ro) (hro : ro + 208 + 8 ≤ a.stackDepth)
+    (hret0 : load64 s.proc.mm.mem (a.stackBase.add ro) = retIp)
+    (hcan : Addr.canonical prof.feat.la57 retIp = true)
+    (hregion : RegionCtx a vm s.proc.mm.mem) :
+    ExecReach prof s (fun s' => HostEnv prof a img s' ∧ s'.cpu.rip = retIp ∧
+      s'.cpu.gpr.get rsp = a.stackBase.add (ro + 8) ∧
+      (∀ r : X64Reg, r ≠ rax → r ≠ rcx → r ≠ rdx → r ≠ rsp →
+        s'.cpu.gpr.get r = s.cpu.gpr.get r) ∧
+      Wrote (tblW a) s s' ∧ WinTables a ver cfg vm s'.proc.mm.mem ∧
+      s'.cpu.rflags.df = s.cpu.rflags.df) := by
+  refine (refreshHelper_words prof a img (fun k => load64 s.proc.mm.mem (a.ctx.add (8 * k))) b ver
+    cfg off ro hwf.refresh hem retIp s hrip henv (fun _ _ => rfl) hctxReg hframeReg (by omega) hsp0
+    hret0 hcan).mono ?_
+  rintro s9 ⟨g9, m9, cf9, zf9, t9, k9, hsp9, hT⟩
+  have hX : ActIn prof a img ⟨s, tblW a, a.stackSpan⟩ := ⟨henv, tblW_inStack hwf.refresh⟩
+  have eg : s9.cpu.gpr = g9 := t9.is.gpr
+  have em : s9.proc.mm.mem = m9 := t9.is.mem
+  refine ⟨t9.env hwf.refresh hX, t9.is.rip, by rw [eg]; exact hsp9, fun r h1 h2 h3 h4 => ?_, t9.wrote,
+    ?_, t9.is.df⟩
+  · rw [eg]; exact k9 r (by simp [h1, h2, h3, h4])
+  · rw [em]
+    rw [tblWords_congr hregion.word] at hT
+    exact winTables_of_tbl hwf hT
+
 /-- **The production window-table helper.** Wherever `emitRet (emitX64InitRegionTables ...)`
     sits in a loaded image, calling it with `rdi = ctx` and `rsi = frameBase` returns to the
     caller having changed only `rax`, `rcx`, `rdx`, `rsp` and the 160 table bytes, and leaves
@@ -1171,7 +1220,7 @@ theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : 
     (retIp : Addr) (s : State) (hrip : s.cpu.rip = a.codeBase.add off)
     (hpre : RefreshPre prof a img vm retIp s) :
     ExecReach prof s (fun s' => RefreshPost prof a img retIp s s' ∧ Wrote (tblW a) s s' ∧
-      WinTables a ver cfg vm s'.proc.mm.mem) := by
+      WinTables a ver cfg vm s'.proc.mm.mem ∧ s'.cpu.rflags.df = s.cpu.rflags.df) := by
   have hD := hwf.stackRoom
   refine (refreshHelper_words prof a img (ctxWord a vm) b ver cfg off (a.stackDepth - 272)
     hwf.refresh hem retIp s hrip hpre.env hpre.ctx.words hpre.ctxReg hpre.frameReg (by omega)
@@ -1180,7 +1229,7 @@ theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : 
   have hX : ActIn prof a img ⟨s, tblW a, a.stackSpan⟩ := ⟨hpre.env, tblW_inStack hwf.refresh⟩
   have eg : s9.cpu.gpr = g9 := t9.is.gpr
   have em : s9.proc.mm.mem = m9 := t9.is.mem
-  refine ⟨⟨t9.env hwf.refresh hX, t9.is.rip, ?_, ?_, ?_⟩, t9.wrote, ?_⟩
+  refine ⟨⟨t9.env hwf.refresh hX, t9.is.rip, ?_, ?_, ?_⟩, t9.wrote, ?_, t9.is.df⟩
   · rw [eg, hsp9]
     show Addr.add a.stackBase (a.stackDepth - 272 + 8) = Addr.add a.stackBase (a.stackDepth - 264)
     rw [show a.stackDepth - 272 + 8 = a.stackDepth - 264 by omega]
@@ -1202,6 +1251,7 @@ theorem refreshHelper_spec (prof : Profile) (a : X64Abi) (img : ByteArray) (vm :
   (refreshHelper_run prof a img vm b ver cfg off hwf hem retIp s hrip hpre).mono fun _ h => h.1
 
 #trjitt_verify_axioms refreshHelper_words
+#trjitt_verify_axioms refreshHelper_call
 #trjitt_verify_axioms refreshHelper_run
 #trjitt_verify_axioms refreshHelper_spec
 
@@ -1505,7 +1555,8 @@ theorem prologue_ready (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef :
     (hpre : AbiEntryPre prof a img off vm s) :
     ExecReach prof s (fun s' =>
       FrameReady prof a img vm bias (off + 46 + (prologueTailInsns bias).flatten.length) s' ∧
-      Wrote (stkW a) s s' ∧ WinTables a ver cfg vm s'.proc.mm.mem) := by
+      Wrote (stkW a) s s' ∧ WinTables a ver cfg vm s'.proc.mm.mem ∧
+      s'.cpu.rflags.df = s.cpu.rflags.df) := by
   have hslH := slicesAt_of_flatten img prologueHeadInsns off
     (hemHead.to_sliceAt (prologueHead_bytes b)).1
   simp only [prologueHeadInsns, SlicesAt] at hslH
@@ -1630,7 +1681,7 @@ theorem prologue_ready (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef :
     ctx := EntryCtx.of_wrote hwf hpre.ctx h14.wrote (fun x hx => hx) }
   refine ExecReach.trans
     (refreshHelper_run prof a img vm bRef ver cfg refreshOff hwf hemRef _ s14 hr14 pre14) ?_
-  rintro s15 ⟨hpost, hwr15, hwin15⟩
+  rintro s15 ⟨hpost, hwr15, hwin15, hdf15⟩
   have hrdi15 : s15.cpu.gpr.get rdi = a.ctx :=
     (hpost.regs rdi (by decide) (by decide) (by decide) (by decide)).trans pre14.ctxReg
   have hrsp15 : s15.cpu.gpr.get rsp = a.slot 33 := hpost.sp
@@ -1744,7 +1795,8 @@ theorem prologue_ready (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef :
     saved := ⟨hsl 6 (by decide), hsl 5 (by decide), hsl 4 (by decide), hsl 3 (by decide),
               hsl 2 (by decide), hsl 1 (by decide), hsl 0 (by decide)⟩
     ctx := EntryCtx.of_wrote hwf hctx15 tE.wrote (r10W_stkW hwf) },
-    hw15.trans (tE.wrote.mono (r10W_stkW hwf)), WinTables.of_wrote hwf hwin15 tE.wrote⟩
+    hw15.trans (tE.wrote.mono (r10W_stkW hwf)), WinTables.of_wrote hwf hwin15 tE.wrote,
+    tE.is.df.trans (hdf15.trans h14.is.df)⟩
 
 #trjitt_verify_axioms prologue_ready
 
@@ -1882,7 +1934,8 @@ theorem FrameReady.jmp {prof : Profile} {a : X64Abi} {img : ByteArray} {vm : VmS
     (h : FrameReady prof a img vm bias src s) (site : X64RelaxedJmpAt img src fall tgt)
     (htgt : tgt < img.size) :
     ExecSteps prof 1 s (fun s' => FrameReady prof a img vm bias tgt s' ∧
-      Wrote (stkW a) s s' ∧ s'.proc.mm.mem = s.proc.mm.mem) := by
+      Wrote (stkW a) s s' ∧ s'.proc.mm.mem = s.proc.mm.mem ∧
+      s'.cpu.rflags.df = s.cpu.rflags.df) := by
   have hX : ActIn prof a img ⟨s, fun _ => False, a.stackSpan⟩ := ⟨h.env, fun _ hx => hx.elim⟩
   have h0 := Trk.start (W := fun _ => False) (stack := a.stackSpan) h.env.tf h.env.ac
     h.env.shstk h.env.noAlias h.rip
@@ -1902,7 +1955,7 @@ theorem FrameReady.jmp {prof : Profile} {a : X64Abi} {img : ByteArray} {vm : VmS
     slotDepth := by rw [hm]; exact h.slotDepth
     slotEntry := by rw [hm]; exact h.slotEntry
     saved := by rw [hm]; exact h.saved
-    ctx := by rw [hm]; exact h.ctx }, h'.wrote.mono (fun _ hx => hx.elim), hm⟩
+    ctx := by rw [hm]; exact h.ctx }, h'.wrote.mono (fun _ hx => hx.elim), hm, h'.is.df⟩
 
 /-- **The bridge.** A `FrameReady` state reached from an entry state with the region facts, by
     writes to the prologue's stack bytes only, satisfies the block-boundary relation `X64Rel` at
@@ -1985,20 +2038,20 @@ theorem prologue_enters (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef 
       X64Rel.X64ProcInv s' ∧
       (s'.cpu.rip = a.codeBase.add entry ∧ CodeBuf.LoadedX64 prof.feat s' a.codeBase img) ∧
       FrameReady prof a img vm bias entry s' ∧ WinTables a ver cfg vm s'.proc.mm.mem ∧
-      Wrote (stkW a) s s') := by
+      Wrote (stkW a) s s' ∧ s'.cpu.rflags.df = s.cpu.rflags.df) := by
   refine ExecReach.trans (prologue_ready prof a img b bRef ver cfg refreshTgt bias off refreshOff
     rel vm s hwf hbias hemHead hcall hemTail hrel hroff hemRef hpre) ?_
-  rintro s1 ⟨hfr1, hw1, hwin1⟩
+  rintro s1 ⟨hfr1, hw1, hwin1, hdf1⟩
   rcases hentry with rfl | ⟨site, htgt⟩
   · obtain ⟨h1, h2, h3⟩ := entry_rel prof a img vm bias _ ret thunk s s1 hpl hregs hfr hr10 hreg
       hw1 hfr1
-    exact ExecReach.refl ⟨h1, h2, h3, hfr1, hwin1, hw1⟩
+    exact ExecReach.refl ⟨h1, h2, h3, hfr1, hwin1, hw1, hdf1⟩
   · refine ExecReach.of_steps ((hfr1.jmp hwf site htgt).mono ?_)
-    rintro s2 ⟨hfr2, hw2, hm2⟩
+    rintro s2 ⟨hfr2, hw2, hm2, hdf2⟩
     have hw12 := hw1.trans hw2
     obtain ⟨h1, h2, h3⟩ := entry_rel prof a img vm bias entry ret thunk s s2 hpl hregs hfr hr10
       hreg hw12 hfr2
-    exact ⟨h1, h2, h3, hfr2, by rw [hm2]; exact hwin1, hw12⟩
+    exact ⟨h1, h2, h3, hfr2, by rw [hm2]; exact hwin1, hw12, hdf2.trans hdf1⟩
 
 #trjitt_verify_axioms prologue_enters
 

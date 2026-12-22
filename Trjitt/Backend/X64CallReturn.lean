@@ -308,7 +308,8 @@ theorem exit_returns {off : UInt32 → Nat} {kX refund : Nat} {exitTop : UInt32}
   have rg := returnedVm_getReg st cf h11
   have r10' : (returnedVm st cf).getReg 10 = cf.savedR10 := rg 10 (by decide)
   have hr := h.rel.1.1.2.2
-  refine ⟨⟨⟨⟨he.tf, r11, fun i => ?_⟩, ?_⟩, ?_⟩, hc.rip, he.loaded, e1, e2, ?_⟩
+  refine ⟨⟨⟨⟨he.tf, r11, fun i => ?_⟩, ?_⟩, ?_⟩, hc.rip, he.loaded, e1, e2, ?_, hc.df.trans h.df,
+    hw.perm h.codeR, h.rodata⟩
   · rw [hg]
     match i with
     | ⟨0, h0⟩ => exact (hr ⟨0, h0⟩).trans (congrArg UInt64.toBitVec (rg 0 (by decide)).symm)
@@ -342,6 +343,45 @@ theorem exit_returns {off : UInt32 → Nat} {kX refund : Nat} {exitTop : UInt32}
   · show st.vm.frames.pop.size ≤ _
     rw [Array.size_pop]; omega
 
+/-- A run that wrote nothing and moved only scratch registers and the meter stands between the
+    same slots, at its own offset and with its own debit. -/
+theorem Between.moved {k' m : Nat} {s' : State} {g : Gprs} {F : List Fact} (hwf : AbiWf a)
+    (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
+    (h : Between prof a img ver cfg vmE bias ret thunk k st n s)
+    (hc : CS a 0 0 false s k' g F s')
+    (hg : ∀ r : X64Reg, r ≠ rax → r ≠ rcx → r ≠ rdx → r ≠ r15 → g.get r = s.cpu.gpr.get r)
+    (hcu : g.get x64Cu = st.vm.cu.toBitVec - BitVec.ofNat 64 m) :
+    Between prof a img ver cfg vmE bias ret thunk k' st m s' := by
+  have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
+    (st.vm.getReg 10) s := h.rel.2
+  have z : RunIn prof a img 0 s := ⟨hwf, h.env himg, by omega⟩
+  have hw := hc.wrote
+  have he := hc.env z
+  have hD := hwf.stackRoom
+  have hroom' := hroom
+  unfold StackRoom at hroom'
+  have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ h.depth
+  have hst := hwf.stack_lt
+  obtain ⟨p1, p2, p3⟩ := hostParts_of_wrote hwf hpl (by omega) hi hw
+  obtain ⟨e1, e2⟩ := entryFrame_of_wrote (ver := ver) (cfg := cfg) (vmE := vmE) hwf (by omega) hw
+    h.saved h.tables
+  have ne : ∀ r : X64Reg, r ≠ rax → r ≠ rcx → r ≠ rdx → r ≠ r15 →
+      s'.cpu.gpr.get r = s.cpu.gpr.get r := fun r h1 h2 h3 h4 => by rw [hc.gpr]; exact hg r h1 h2 h3 h4
+  refine ⟨⟨⟨⟨he.tf, h.rel.1.1.2.1, fun i => ?_⟩, by rw [hc.gpr]; exact hcu⟩, ?_⟩, hc.rip, he.loaded, e1,
+    e2, h.depth, hc.df.trans h.df, hw.perm h.codeR, h.rodata⟩
+  · rw [ne _ (hostReg_ne_rax i) (hostReg_ne_rcx i) (hostReg_ne_rdx i) (hostReg_ne_r15 i)]
+    exact h.rel.1.1.2.2 i
+  · refine ⟨(ne _ (by decide) (by decide) (by decide) (by decide)).trans hi.top, ?_, p1, p2, p3, he.ac,
+      he.shstk, he.noAlias⟩
+    rw [ne _ (by decide) (by decide) (by decide) (by decide)]
+    refine hi.frames.congr (show 112 * st.vm.frames.size ≤ a.frameBase.toNat by
+      rw [X64Abi.frameBase_toNat hwf]; omega)
+      (show a.frameBase.toNat + 56 ≤ 2 ^ 64 by rw [X64Abi.frameBase_toNat hwf]; omega)
+      fun x _ _ => hw.frame.read x ?_
+    rintro (hx | hx)
+    · omega
+    · exact absurd hx.1 (by decide)
+
 /-- The call site takes its block's outstanding debit again and goes on at the next slot. -/
 theorem Between.debit {off : UInt32 → Nat} {kR refund : Nat} (hwf : AbiWf a)
     (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
@@ -351,38 +391,14 @@ theorem Between.debit {off : UInt32 → Nat} {kR refund : Nat} (hwf : AbiWf a)
     ExecReach prof s (fun s' =>
       Between prof a img ver cfg vmE bias ret thunk (kR + itemsLen (callBackItems refund)) st
         refund s' ∧ Wrote (Zone a 0 0 false) s s') := by
-  have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
-    (st.vm.getReg 10) s := h.rel.2
   have z : RunIn prof a img 0 s := ⟨hwf, h.env himg, by omega⟩
   have h0 := CS.start (lo := 0) (c := false) (F := []) z h.rip (fun _ hf => nomatch hf)
   refine ExecReach.mono (h0.optSub z _ x64Cu _ (optRefund_zero refund) hcode) fun s' hc => ?_
   rw [sext_ofInt_nat refund hrefund] at hc
-  have hw := hc.wrote
-  have he := hc.env z
-  have hg := hc.gpr
-  have hD := hwf.stackRoom
-  have hroom' := hroom
-  unfold StackRoom at hroom'
-  have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ h.depth
-  have hst := hwf.stack_lt
-  obtain ⟨p1, p2, p3⟩ := hostParts_of_wrote hwf hpl (by omega) hi hw
-  obtain ⟨e1, e2⟩ := entryFrame_of_wrote (ver := ver) (cfg := cfg) (vmE := vmE) hwf (by omega) hw
-    h.saved h.tables
-  have ne : ∀ r : X64Reg, r ≠ x64Cu → s'.cpu.gpr.get r = s.cpu.gpr.get r := fun r hr => by
-    rw [hg]; exact gprs_get_set_ne _ (Ne.symm hr) _
-  refine ⟨⟨⟨⟨⟨he.tf, h.rel.1.1.2.1, fun i => ?_⟩, ?_⟩, ?_⟩, hc.rip, he.loaded, e1, e2, h.depth⟩, hw⟩
-  · rw [ne _ (hostReg_ne_r15 i)]; exact h.rel.1.1.2.2 i
-  · rw [hg, gprs_get_set_self, h.rel.1.2]
-    simp
-  · refine ⟨(ne _ (by decide)).trans hi.top, ?_, p1, p2, p3, he.ac, he.shstk, he.noAlias⟩
-    rw [ne _ (by decide)]
-    refine hi.frames.congr (show 112 * st.vm.frames.size ≤ a.frameBase.toNat by
-      rw [X64Abi.frameBase_toNat hwf]; omega)
-      (show a.frameBase.toNat + 56 ≤ 2 ^ 64 by rw [X64Abi.frameBase_toNat hwf]; omega)
-      fun x _ _ => hw.frame.read x ?_
-    rintro (hx | hx)
-    · omega
-    · exact absurd hx.1 (by decide)
+  refine ⟨h.moved hwf hroom hpl himg hc (fun r _ _ _ h15 => gprs_get_set_ne _ (Ne.symm h15) _) ?_,
+    hc.wrote⟩
+  rw [gprs_get_set_self, h.rel.1.2]
+  simp
 
 end
 
@@ -390,6 +406,7 @@ end
 #trjitt_verify_axioms returnedVm_getReg
 #trjitt_verify_axioms exitNested_run
 #trjitt_verify_axioms exit_returns
+#trjitt_verify_axioms Between.moved
 #trjitt_verify_axioms Between.debit
 
 end Trjitt.Backend.X64OpSimCall

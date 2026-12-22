@@ -1486,6 +1486,122 @@ private theorem exec_emitPostFix {prog : VerifiedProgram} :
           exact (hpres2 d hdstNotRestFst).trans hdst1
         · exact hld2 d u hmem'
 
+/-- The instructions of a parallel move: moves and constant loads between `r0..r9`. -/
+inductive MoveInsn : Insn → Prop
+  | mov {d s : Reg} (hd : d.toNat < 10) (hs : s.toNat < 10) : MoveInsn (.alu64Reg .mov d s)
+  | imm {d : Reg} (v : Int32) (hd : d.toNat < 10) : MoveInsn (.alu64Imm .mov d v)
+  | lddw {d : Reg} (v : UInt64) (hd : d.toNat < 10) : MoveInsn (.lddw d v)
+
+theorem emitLoadU64_moveInsn {dst : Reg} (v : UInt64) (hd : dst.toNat < 10) :
+    ∀ i ∈ emitLoadU64 dst v, MoveInsn i := by
+  intro i hi
+  unfold emitLoadU64 at hi
+  dsimp only at hi
+  split at hi <;> (simp only [List.mem_singleton] at hi; subst hi)
+  · exact .imm _ hd
+  · exact .lddw _ hd
+
+private theorem emitPostFix_moveInsn :
+    ∀ pf : List (Reg × PostFixOp),
+      (∀ x ∈ pf, x.1.toNat < 7 ∧ ∀ s, x.2 = .copyFrom s → s.toNat < 7) →
+      ∀ i ∈ emitPostFix pf, MoveInsn i
+  | [], _, _, hi => by cases hi
+  | (dst, .copyFrom src) :: rest, h, i, hi => by
+    have h0 := h _ (List.mem_cons_self ..)
+    rcases List.mem_cons.mp hi with rfl | hi
+    · exact .mov (Nat.lt_trans h0.1 (by decide)) (Nat.lt_trans (h0.2 src rfl) (by decide))
+    · exact emitPostFix_moveInsn rest (fun x hx => h x (List.mem_cons_of_mem _ hx)) i hi
+  | (dst, .loadImm v) :: rest, h, i, hi => by
+    have h0 := h _ (List.mem_cons_self ..)
+    rcases List.mem_append.mp hi with hi | hi
+    · exact emitLoadU64_moveInsn v (Nat.lt_trans h0.1 (by decide)) i hi
+    · exact emitPostFix_moveInsn rest (fun x hx => h x (List.mem_cons_of_mem _ hx)) i hi
+
+theorem emitArgParallelMoves_moveInsn {regMap : RegMap} {dstRegs : List Reg}
+    {manyArgs : List LcnfArg} {insns : List Insn}
+    (hwf : RegMapWf regMap)
+    (hndDst : noDupNat (dstRegs.map (·.toNat)) = true)
+    (hdstLt : ∀ r ∈ dstRegs, r.toNat < 7)
+    (hemit : emitArgParallelMoves regMap dstRegs manyArgs = .ok insns) :
+    ∀ i ∈ insns, MoveInsn i := by
+  unfold emitArgParallelMoves at hemit
+  cases hlen : (dstRegs.length != manyArgs.length) with
+  | true =>
+    simp [hlen, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hemit
+  | false =>
+    simp only [hlen, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at hemit
+    have hlenEq : dstRegs.length = manyArgs.length := by
+      simp only [bne_eq_false_iff_eq] at hlen; exact hlen
+    cases hplan : planArgMoves regMap (dstRegs.zip manyArgs) [] with
+    | error _ => simp [hplan] at hemit
+    | ok pair =>
+      obtain ⟨prim, pf⟩ := pair
+      simp only [hplan, pure, Except.pure, Except.ok.injEq] at hemit
+      let fullSrc := buildFullSrc prim
+      have hzipFst : (dstRegs.zip manyArgs).map Prod.fst = dstRegs :=
+        List.map_fst_zip (Nat.le_of_eq hlenEq)
+      have hndZip : noDupNat ((dstRegs.zip manyArgs).map (fun p => p.1.toNat)) = true := by
+        have hmap : (dstRegs.zip manyArgs).map (fun p => p.1.toNat) =
+            ((dstRegs.zip manyArgs).map Prod.fst).map (·.toNat) := by
+          simp [List.map_map, Function.comp_def]
+        rw [hmap, hzipFst]; exact hndDst
+      have hzipLt : ∀ p ∈ dstRegs.zip manyArgs, p.1.toNat < 7 := fun p hp =>
+        hdstLt p.1 (hzipFst ▸ List.mem_map_of_mem hp)
+      obtain ⟨hp1, hpf1, _, hndP2, _, _, _, hcopy⟩ :=
+        planArgMoves_spec hwf (dstRegs.zip manyArgs) [] prim pf hndZip hzipLt
+          (fun _ h => by cases h) rfl hplan
+      have hfullSz : fullSrc.size = 7 := buildFullSrc_size prim
+      have hfullLt : ∀ j (hj : j < fullSrc.size), fullSrc[j]'hj < 7 :=
+        buildFullSrc_lt prim (fun x hx => (hp1 x hx).2.2.1)
+      have hfullDist : NonFixedDistinctInDest 0 fullSrc :=
+        buildFullSrc_nonFixedDistinct hndP2
+      have hpmOpsLt := emitParallelMoves_ops_lt (fromSlot := 0) (top := 7) (src := fullSrc)
+        (by rw [hfullSz]; omega) hfullLt
+      generalize hpmEq : emitParallelMoves 0 7 fullSrc = pmRes at hpmOpsLt hemit
+      obtain ⟨pmOps, pmTop⟩ := pmRes
+      dsimp only at hpmOpsLt hemit
+      have hpmSpec' : ∀ σ,
+          (∀ j (hj : j < fullSrc.size), execMoves pmOps σ (0 + j) = σ fullSrc[j]) ∧
+          pmTop ≤ 7 + fullSrc.size / 2 := by
+        intro σ
+        have hsp := execMoves_spec_nonFixed 0 7 fullSrc σ (by rw [hfullSz]; omega) hfullLt hfullDist
+        rw [hpmEq] at hsp
+        have hsp' :
+            (∀ i (hi : i < fullSrc.size), execMoves pmOps σ (0 + i) = σ fullSrc[i]) ∧
+            (∀ s, (s < 0 ∨ (0 + fullSrc.size ≤ s ∧ s < 7) ∨ pmTop ≤ s) → execMoves pmOps σ s = σ s) ∧
+            7 ≤ pmTop ∧
+            pmTop ≤ 7 + fullSrc.size / 2 ∧
+            pmOps.size ≤ 3 * fullSrc.size / 2 ∧
+            pmOps.size ≤ 2 * fullSrc.size ∧
+            ((∀ j (hj : j < fullSrc.size), fullSrc[j] ≠ 0 + j → (σ fullSrc[j]).isSome = true) →
+              MovesDefined pmOps σ) := hsp
+        exact ⟨hsp'.1, hsp'.2.2.2.1⟩
+      have hnewTopLe : pmTop ≤ 10 := by
+        have h1 := (hpmSpec' (fun _ => none)).2
+        rw [hfullSz] at h1; omega
+      have hopsLt10 : ∀ op ∈ pmOps.toList, match op with | .mov d s => d < 10 ∧ s < 10 := by
+        intro op hop
+        have hlt := hpmOpsLt op hop
+        cases op with
+        | mov d s =>
+          dsimp only at hlt
+          exact ⟨Nat.lt_of_lt_of_le hlt.1 hnewTopLe, Nat.lt_of_lt_of_le hlt.2 hnewTopLe⟩
+      subst hemit
+      intro i hi
+      rcases List.mem_append.mp hi with hi | hi
+      · obtain ⟨op, hop, rfl⟩ := List.mem_map.mp hi
+        have h := hopsLt10 op hop
+        cases op with
+        | mov d s =>
+          exact .mov (by rw [uint8_ofNat_toNat_lt (Nat.lt_trans h.1 (by decide))]; exact h.1)
+            (by rw [uint8_ofNat_toNat_lt (Nat.lt_trans h.2 (by decide))]; exact h.2)
+      · refine emitPostFix_moveInsn pf (fun x hx => ⟨(hpf1 x hx).2, fun s hs => ?_⟩) i hi
+        obtain ⟨d, o⟩ := x
+        dsimp only at hs
+        subst hs
+        obtain ⟨_, _, _, h7, _⟩ := hcopy _ _ hx
+        exact h7
+
 /-- **Master Parallel Argument Assignment Soundness (`exec_emitArgParallelMoves`):**
     Powered directly by `Trjitt.Lcnf.ParallelMoves.execMoves_spec_nonFixed`!
     For ANY `regMap`, ANY pairwise-distinct destination registers `dstRegs ⊆ {0..6}`,

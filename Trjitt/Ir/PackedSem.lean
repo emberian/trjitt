@@ -3,7 +3,7 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.PackedCodec
-import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.HostSim
 import Trjitt.Backend.BitVecBridges
 
 /-!
@@ -1784,7 +1784,8 @@ structure LiftExactRaw (prog : VerifiedProgram) (rawText : ByteArray) : Prop whe
 abbrev LiftExact (prog : VerifiedProgram) : Prop :=
   LiftExactRaw prog (liftVerifiedProgram prog).rawText
 
-private theorem decodeAtWithMode_mono_permissive (ver : Version) (text : ByteArray) (pc : Nat)
+/-- What the strict decoder accepts, the decoder of the program's version accepts too. -/
+theorem decodeAtWithMode_mono_permissive (ver : Version) (text : ByteArray) (pc : Nat)
     (insn : Insn) (h : decodeAtWithMode ver text pc false = .ok insn) :
     decodeAtWithMode ver text pc ver.staticSyscalls = .ok insn := by
   cases hss : ver.staticSyscalls

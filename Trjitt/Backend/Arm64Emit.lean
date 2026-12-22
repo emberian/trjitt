@@ -5,7 +5,7 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.Ir.PackedIr
 import Trjitt.Backend.MachPlan
-import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.HostSim
 import Trjitt.Backend.Arm64EmitCore
 import Trjitt.Backend.ColdOp
 import Trjitt.Backend.Arm64ColdStepper

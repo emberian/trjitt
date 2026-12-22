@@ -7,7 +7,7 @@ import Trjitt.SbpfSem
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.PackedSem
 import Trjitt.Backend.MachPlan
-import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.HostSim
 import Trjitt.Backend.ColdOp
 import Trjitt.Backend.Arm64Emit
 import Trjitt.Backend.X64Emit
@@ -1843,20 +1843,6 @@ theorem MachPlanTargetSimSpec.whole_run_exact {MState : Type} {M : HostMachine M
     ∃ (k : Nat) (ms' : MState), 1 ≤ k ∧ StepN M k ms ms' ∧ spec.haltRel code vmFinal ms' :=
   packedSegmentSim_whole_run_exact spec.toPackedSegmentSimSpec fuel vm ms hentry hrun hnontrunc
 
-/-- Whole-program execution theorem for any `VerifiedTarget Arch MState packedIrSemantics`. -/
-theorem verifiedTarget_whole_run {Arch MState : Type}
-    [inst : VerifiedTarget Arch MState packedIrSemantics]
-    (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
-    (hir : PackedIrWf ir) (hplan : CanonicalPlanWf packedIrSemantics ir plan) (hsys : SyscallPcWf sys)
-    (fuel : Nat) (vm : VmState) (ms : MState) {code : ExitCode} {vmFinal : VmState}
-    (hentry : (inst.compile_sim arch ir plan sys hir hplan hsys).entryRel { vm := vm } ms)
-    (hrun : packedIrSemantics.runFuel ir sys fuel vm = .halt code vmFinal) :
-    (∃ (k : Nat) (ms' : MState), 1 ≤ k ∧
-      StepN (inst.hostMachine arch) k ms ms' ∧
-      (inst.compile_sim arch ir plan sys hir hplan hsys).haltRel code vmFinal ms') ∨
-    (code = .outOfCompute ∧ ¬ vmFinal.cu ≤ 0) :=
-  packedSegmentSim_whole_run (inst.compile_sim arch ir plan sys hir hplan hsys) fuel vm ms hentry hrun
-
 end SimCombinators
 
 /-! ## Part 4: `#trjitt_verify_axioms` Gate (Zero Custom Axioms, Zero `sorry`) -/
@@ -1955,6 +1941,5 @@ end SimCombinators
 #trjitt_verify_axioms findEnclosingBlock_some_bounds
 #trjitt_verify_axioms MachPlanTargetSimSpec.whole_run
 #trjitt_verify_axioms MachPlanTargetSimSpec.whole_run_exact
-#trjitt_verify_axioms verifiedTarget_whole_run
 
 end Trjitt.Backend.TargetCfgSim

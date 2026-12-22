@@ -1,6 +1,6 @@
 import Trjitt.AxiomGate
 import Trjitt.Backend.MachPlan
-import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.HostSim
 
 /-!
 # Compute-charge bounds of the block planner (`Trjitt.Backend.MachPlanBounds`)

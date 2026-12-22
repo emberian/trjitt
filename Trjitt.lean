@@ -74,6 +74,7 @@ import Trjitt.Emit.MemAndCallSim.X64
 import Trjitt.Backend.BitVecBridges
 import Trjitt.Backend.ColdOp
 import Trjitt.Backend.MachPlan
+import Trjitt.Backend.HostSim
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.TargetCfgSim
 import Trjitt.Backend.CodeSep
@@ -149,6 +150,9 @@ import Trjitt.Backend.Arm64FrameWitness
 import Trjitt.Ir.R10Frozen
 import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.Ir.OperandWf
+import Trjitt.Ir.TargetIrWf
+import Trjitt.Ir.TargetIrWfPasses
+import Trjitt.Lcnf.LowerOperandWf
 import Trjitt.Ir.OperandWfPasses
 import Trjitt.Backend.CfgTraceSim
 import Trjitt.Backend.LoopSuperblockInstance
@@ -216,6 +220,7 @@ import Trjitt.Backend.X64LoadGuest
 import Trjitt.Backend.X64TranslateSpec
 import Trjitt.Backend.X64StoreCallback
 import Trjitt.Backend.X64ServingHost
+import Trjitt.Backend.X64OracleHost
 import Trjitt.Backend.X64OpSimMem
 import Trjitt.Backend.X64SlowSite
 import Trjitt.Backend.X64SlowExec

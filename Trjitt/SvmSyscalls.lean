@@ -1426,7 +1426,7 @@ private theorem handleSysvarSyscall_pc_frames (c : SyscallCfg) (hash : UInt32) (
 
 private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
     (hsys : handleMainnetSyscall c hash st = .cont st') :
-    (RegsWf st → RegsWf st') ∧
+    (∃ r0, st'.regs = st.regs.set! 0 r0) ∧
     st'.pc = st.pc ∧
     st'.frames = st.frames ∧
     MemLayoutEq st.mem st'.mem ∧
@@ -1448,7 +1448,7 @@ private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st 
         simp only [hr] at hsys; injection hsys with hsys; subst hsys
         obtain ⟨hregs, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
         obtain ⟨hpc, hfr⟩ := consumeCu_pc_frames hc
-        exact ⟨fun hwf => setReg_preserves_regsWf st1 0 0 (by unfold RegsWf at hwf ⊢; rw [hregs]; exact hwf),
+        exact ⟨⟨_, by simp only [VmState.setReg, hregs]; rfl⟩,
                hpc, hfr, by simpa [VmState.setReg, hmem] using hrefl,
                by simp [VmState.setReg, hmem], hge0, hle⟩
   · split at hsys
@@ -1486,7 +1486,7 @@ private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st 
                       obtain ⟨hpc2, hfr2⟩ := consumeCu_pc_frames hc2
                       have hmem : st2.mem = st.mem := hmem2.trans hmem1
                       have hregs : st2.regs = st.regs := hregs2.trans hregs1
-                      exact ⟨fun hwf => setReg_preserves_regsWf st2 0 0 (by unfold RegsWf at hwf ⊢; rw [hregs]; exact hwf),
+                      exact ⟨⟨_, by simp only [VmState.setReg, hregs]; rfl⟩,
                              hpc2.trans hpc1, hfr2.trans hfr1,
                              by simpa [VmState.setReg, hmem] using hrefl,
                              by simp [VmState.setReg, hmem], hge02, Int.le_trans hle2 hle1⟩
@@ -1498,7 +1498,7 @@ private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st 
           simp only [hc] at hsys; injection hsys with hsys; subst hsys
           obtain ⟨hregs, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
           obtain ⟨hpc, hfr⟩ := consumeCu_pc_frames hc
-          exact ⟨fun hwf => setReg_preserves_regsWf st1 0 _ (by unfold RegsWf at hwf ⊢; rw [hregs]; exact hwf),
+          exact ⟨⟨_, by simp only [VmState.setReg, hregs]; rfl⟩,
                  hpc, hfr, by simpa [VmState.setReg, hmem] using hrefl,
                  by simp [VmState.setReg, hmem], hge0, hle⟩
       · split at hsys
@@ -1515,7 +1515,7 @@ private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st 
                 simp only [hr] at hsys; injection hsys with hsys; subst hsys
                 obtain ⟨hregs, hmem, hge0, hle⟩ := consumeCu_preserves_regs_mem hc
                 obtain ⟨hpc, hfr⟩ := consumeCu_pc_frames hc
-                exact ⟨fun hwf => setReg_preserves_regsWf _ 0 0 (by unfold RegsWf at hwf ⊢; simpa [hregs] using hwf),
+                exact ⟨⟨_, by simp only [VmState.setReg, hregs]; rfl⟩,
                        hpc, hfr, by simpa [VmState.setReg, hmem] using hrefl,
                        by simp [VmState.setReg, hmem], hge0, hle⟩
         · split at hsys
@@ -1530,7 +1530,7 @@ private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st 
               · injection hsys with hsys; subst hsys
                 obtain ⟨hregs1, hmem1, hge01, hle1⟩ := consumeCu_preserves_regs_mem hc1
                 obtain ⟨hpc1, hfr1⟩ := consumeCu_pc_frames hc1
-                exact ⟨fun hwf => setReg_preserves_regsWf st1 0 _ (by unfold RegsWf at hwf ⊢; rw [hregs1]; exact hwf),
+                exact ⟨⟨_, by simp only [VmState.setReg, hregs1]; rfl⟩,
                        hpc1, hfr1, by simpa [VmState.setReg, hmem1] using hrefl,
                        by simp [VmState.setReg, hmem1], hge01, hle1⟩
               · cases hc2 : consumeCu st1 ((copyLen + 32) / 250) with
@@ -1555,7 +1555,7 @@ private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st 
                       have hmem : st2.mem = st.mem := hmem2.trans hmem1
                       have hregs : st2.regs = st.regs := hregs2.trans hregs1
                       rw [hmem] at hlay1 hro1
-                      exact ⟨fun hwf => setReg_preserves_regsWf _ 0 _ (by unfold RegsWf at hwf ⊢; simpa [hregs] using hwf),
+                      exact ⟨⟨_, by simp only [VmState.setReg, hregs]; rfl⟩,
                              hpc2.trans hpc1, hfr2.trans hfr1,
                              memLayoutEq_trans hlay1 hlay2, hro2.trans hro1,
                              hge02, Int.le_trans hle2 hle1⟩
@@ -1595,11 +1595,13 @@ private theorem handleMainnetSyscall_props (c : SyscallCfg) (hash : UInt32) (st 
                               have hmem : stEnd.mem = st.mem := hmem2.trans hmem1
                               have hregs : stEnd.regs = st.regs := hregs2.trans hregs1
                               rw [hmem] at hlay hro
-                              exact ⟨fun hwf => setReg_preserves_regsWf _ 0 0 (by unfold RegsWf at hwf ⊢; simpa [hregs] using hwf),
+                              exact ⟨⟨_, by simp only [VmState.setReg, hregs]; rfl⟩,
                                      hpc2.trans hpc1, hfr2.trans hfr1, hlay, hro,
                                      hge02 hge01, Int.le_trans hle2 hle1⟩
             · -- Fallback to handleSysvarSyscall
-              have hwf := fun h => handleSysvarSyscall_wf c hash st st' h hsys
+              have hwf : ∃ r0, st'.regs = st.regs.set! 0 r0 := by
+                obtain ⟨cost, st1, r0, mem', hc, -, -, rfl⟩ := handleSysvarSyscall_cont hsys
+                exact ⟨r0, by simp only [VmState.setReg, (consumeCu_preserves_regs_mem hc).1]; rfl⟩
               obtain ⟨hpc, hfr⟩ := handleSysvarSyscall_pc_frames c hash st st' hsys
               obtain ⟨hlay, hro, hge0, hle⟩ := handleSysvarSyscall_invariants c hash st st' hsys
               exact ⟨hwf, hpc, hfr, hlay, hro, hge0, hle⟩
@@ -1716,7 +1718,10 @@ theorem solanaBuiltinSyscallHandler_wf (c : SyscallCfg) : SyscallWf (solanaBuilt
                               injection hsys with hsys; subst hsys
                               have h1 := (consumeCu_preserves_regs_mem hc).1
                               exact setReg_preserves_regsWf { st1 with mem := mem' } 0 0 (by unfold RegsWf at hwf ⊢; simpa [h1] using hwf)
-                · exact (handleMainnetSyscall_props c hash st st' hsys).1 hwf
+                · obtain ⟨r0, hr⟩ := (handleMainnetSyscall_props c hash st st' hsys).1
+                  unfold RegsWf at hwf ⊢
+                  rw [hr, Array.set!_eq_setIfInBounds, Array.size_setIfInBounds]
+                  exact hwf
 
 private theorem solanaBuiltinSyscallHandler_pc_frames (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
     (hsys : solanaBuiltinSyscallHandler c hash st = .cont st') :
@@ -1831,6 +1836,38 @@ theorem solanaBuiltinSyscallHandler_pcWf (c : SyscallCfg) : SyscallPcWf (solanaB
   SyscallPcWf.mk (solanaBuiltinSyscallHandler_wf c)
     (fun hash st st' _ hs => solanaBuiltinSyscallHandler_pc_frames c hash st st' hs)
 
+
+private theorem consumeCu_regs {st st1 : VmState} {cost : UInt64}
+    (h : consumeCu st cost = some st1) : st1.regs = st.regs :=
+  (consumeCu_preserves_regs_mem h).1
+
+/-- Writing `r0` on top of an unchanged register file keeps the frame pointer. -/
+private theorem fp_of_regs {st st1 : VmState} (h : st1.regs = st.regs) (v : UInt64) :
+    (st1.setReg 0 v).getReg 10 = st.getReg 10 := by
+  rw [vmState_getReg_setReg_ne _ 0 10 v (by decide)]
+  unfold VmState.getReg
+  rw [h]
+
+private theorem handleMainnetSyscall_fp (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
+    (hsys : handleMainnetSyscall c hash st = .cont st') : st'.getReg 10 = st.getReg 10 := by
+  obtain ⟨r0, hr⟩ := (handleMainnetSyscall_props c hash st st' hsys).1
+  unfold VmState.getReg
+  rw [hr]
+  exact getElem_bang_set_bang_ne st.regs 0 10 r0 (by decide)
+
+/-- Every continuing invocation of `solanaBuiltinSyscallHandler` preserves the frame pointer. -/
+theorem solanaBuiltinSyscallHandler_fp (c : SyscallCfg) (hash : UInt32) (st st' : VmState)
+    (hsys : solanaBuiltinSyscallHandler c hash st = .cont st') :
+    st'.getReg 10 = st.getReg 10 := by
+  unfold solanaBuiltinSyscallHandler at hsys
+  dsimp only at hsys
+  repeat' split at hsys
+  all_goals first
+    | (cases hsys; done)
+    | exact handleMainnetSyscall_fp c hash st st' hsys
+    | (injection hsys with hsys; subst hsys
+       have h := consumeCu_regs ‹consumeCu st _ = some _›
+       exact fp_of_regs h _)
 
 /-- **Memory Layout, `.rodata` Immutability, & CU Monotonicity Theorem (`solanaBuiltin_invariants`):**
 Every continuing invocation of `solanaBuiltinSyscallHandler` preserves `MemLayoutEq`, leaves
@@ -2438,6 +2475,7 @@ example :
 #trjitt_verify_axioms Trjitt.SvmSyscalls.sha256_fips180_4_vectors
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_wf
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_pcWf
+#trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_fp
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_invariants
 #trjitt_verify_axioms Trjitt.SvmSyscalls.solanaBuiltin_memcpy_overlap_aborts
 #trjitt_verify_axioms Trjitt.SvmSyscalls.svm_ctx_abi_layout_verified

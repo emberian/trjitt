@@ -3,7 +3,7 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.Ir.PackedIr
 import Trjitt.Backend.MachPlan
-import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.HostSim
 import Trjitt.Backend.BitVecBridges
 import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Backend.X64CodeBuf

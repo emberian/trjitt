@@ -120,13 +120,16 @@ private theorem decode_lddw_tail {ver : Version} {text : ByteArray} {pc : Nat} {
         | (cases h; done)
         | (cases h; exact hs rfl)
 
-/-- Every slot that decodes at all was recorded by the verifier's decode loop. -/
-private theorem verifyDecodeLoop_none (ver : Version) (text : ByteArray) (perm : Bool) :
+/-- Every slot that decodes at all, in a mode `perm'` that accepts whatever the verifier's mode
+    `perm` accepts, was recorded by the verifier's decode loop. -/
+private theorem verifyDecodeLoop_none (ver : Version) (text : ByteArray) (perm perm' : Bool)
+    (hmono : ∀ q i, decodeAtWithMode ver text q perm = .ok i →
+      decodeAtWithMode ver text q perm' = .ok i) :
     ∀ rem pc insns insns', text.size / 8 - pc = rem → insns.size = text.size / 8 →
-      (∀ q insn, q < pc → insns[q]! = none → decodeAtWithMode ver text q perm ≠ .ok insn) →
+      (∀ q insn, q < pc → insns[q]! = none → decodeAtWithMode ver text q perm' ≠ .ok insn) →
       verifyDecodeLoopWithMode ver text (text.size / 8) pc insns perm = .ok insns' →
       ∀ q insn, q < text.size / 8 → insns'[q]! = none →
-        decodeAtWithMode ver text q perm ≠ .ok insn := by
+        decodeAtWithMode ver text q perm' ≠ .ok insn := by
   intro rem
   induction rem using Nat.strongRecOn with
   | ind rem ih =>
@@ -164,7 +167,7 @@ private theorem verifyDecodeLoop_none (ver : Version) (text : ByteArray) (perm :
                 · exact hprev q i2 hqlt hget
                 · have hq1 : q = pc + 1 := by omega
                   subst hq1
-                  exact decode_lddw_tail hdec (by omega)
+                  exact decode_lddw_tail (hmono _ _ hdec) (by omega)
     · injection hloop with heq; subst heq
       intro q insn hq hget
       exact hprev q insn (by omega) hget
@@ -193,7 +196,7 @@ theorem verifyProgramWithConfig_raw_operandOk {ver : Version} {text : ByteArray}
       refine ⟨rfl, rfl, rfl, fun q insn hq hd => ?_⟩
       cases hq' : insns[q]! with
       | none =>
-        exact absurd hd (verifyDecodeLoop_none ver text ver.staticSyscalls _ 0 _ insns rfl (by simp)
+        exact absurd hd (verifyDecodeLoop_none ver text _ ver.staticSyscalls (fun _ _ h => h) _ 0 _ insns rfl (by simp)
           (fun _ _ hlt => by omega) hdec q insn hq hq')
       | some i2 =>
         obtain ⟨h1, h2⟩ := verifyDecodeLoopWithMode_all_checked ver text ver.staticSyscalls insns
@@ -201,6 +204,45 @@ theorem verifyProgramWithConfig_raw_operandOk {ver : Version} {text : ByteArray}
         have he : i2 = insn := by rw [hd] at h1; injection h1 with h1; exact h1.symm
         subst he
         exact operandOk_ofInsn ver text q ver.staticSyscalls i2 h1 h2
+
+/-- The same facts for `verifyProgram`, whose decoder is the strict one. -/
+theorem verifyProgram_raw_operandOk {ver : Version} {text : ByteArray} {entryPc : Nat}
+    {prog : VerifiedProgram} (h : verifyProgram ver text entryPc = .ok prog) :
+    prog.version = ver ∧ prog.cfg = .forVersion ver ∧ prog.numSlots = text.size / 8 ∧
+    ∀ q insn, q < text.size / 8 → decodeAtWithMode ver text q ver.staticSyscalls = .ok insn →
+      (IrOpView.ofInsn insn).operandOk ver (text.size / 8) q = true := by
+  dsimp only [verifyProgram, bind, Except.bind, pure, Except.pure, throw, throwThe,
+    MonadExceptOf.throw] at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  cases hdec : verifyDecodeLoop ver text (text.size / 8) 0
+      (Array.replicate (text.size / 8) none) with
+  | error e => rw [hdec] at h; cases h
+  | ok insns =>
+    rw [hdec] at h; dsimp only at h
+    split at h; · cases h
+    cases hmk : verifyMarkLeadersLoop (text.size / 8) insns (text.size / 8) 0
+        (((Array.replicate (text.size / 8) false).set! 0 true).set! entryPc true) with
+    | error e => rw [hmk] at h; cases h
+    | ok leaders =>
+      rw [hmk] at h; injection h with hp; subst hp
+      refine ⟨rfl, rfl, rfl, fun q insn hq hd => ?_⟩
+      have hdec' : verifyDecodeLoopWithMode ver text (text.size / 8) 0
+          (Array.replicate (text.size / 8) none) false = .ok insns := hdec
+      cases hq' : insns[q]! with
+      | none =>
+        exact absurd hd (verifyDecodeLoop_none ver text false ver.staticSyscalls
+          (decodeAtWithMode_mono_permissive ver text) _ 0 _ insns rfl (by simp)
+          (fun _ _ hlt => by omega) hdec' q insn hq hq')
+      | some i =>
+        obtain ⟨h1, h2⟩ := verifyDecodeLoopWithMode_all_checked ver text false insns hdec' q i hq hq'
+        have e : insn = i := by
+          rw [decodeAtWithMode_mono_permissive ver text q i h1] at hd
+          injection hd with hd
+          exact hd.symm
+        rw [e]
+        exact operandOk_ofInsn ver text q false i h1 h2
 
 /-! ## 3. `FrameSafe` of the optimized program -/
 
@@ -244,13 +286,13 @@ private theorem runMacroAndBranchFusion_cfg (p : PackedIrProg) :
   exact key _ _ rfl
 
 /-- `version`, `cfg`, `numSlots` and `rawText` are those of the input program. -/
-private def SameHeader (p' p : PackedIrProg) : Prop :=
+def SameHeader (p' p : PackedIrProg) : Prop :=
   p'.version = p.version ∧ p'.cfg = p.cfg ∧ p'.numSlots = p.numSlots ∧ p'.rawText = p.rawText
 
-private theorem SameHeader.of_hdr {p' p : PackedIrProg} (h : ProgHeaderEq p' p) : SameHeader p' p :=
+theorem SameHeader.of_hdr {p' p : PackedIrProg} (h : ProgHeaderEq p' p) : SameHeader p' p :=
   ⟨h.version_eq, h.cfg_eq, h.numSlots_eq, h.rawText_eq⟩
 
-private theorem SameHeader.trans {a b c : PackedIrProg} (h : SameHeader a b) (h' : SameHeader b c) :
+theorem SameHeader.trans {a b c : PackedIrProg} (h : SameHeader a b) (h' : SameHeader b c) :
     SameHeader a c :=
   ⟨h.1.trans h'.1, h.2.1.trans h'.2.1, h.2.2.1.trans h'.2.2.1, h.2.2.2.trans h'.2.2.2⟩
 
@@ -266,7 +308,7 @@ private theorem macro_header (r : PackedIrProg) : SameHeader (macroAndBranchFusi
 private theorem spec_header (p : PackedIrProg) : SameHeader (DirectEntries.specialize.run p) p :=
   ⟨rfl, rfl, rfl, rfl⟩
 
-private theorem optimizePackedFusedFull_header (p : PackedIrProg) :
+theorem optimizePackedFusedFull_header (p : PackedIrProg) :
     SameHeader (optimizePackedFusedFull.run p) p := by
   rw [optimizePackedFusedFull_run_eq]
   exact (macro_header _).trans ((dead_header _).trans ((dead_header _).trans

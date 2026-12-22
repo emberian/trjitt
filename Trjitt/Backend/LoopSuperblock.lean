@@ -1,4 +1,4 @@
-import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.HostSim
 
 /-! Private loop entries and bounded CU batching. A public PC never denotes
     the checked entry. A guard failure executes the scalar cold path and

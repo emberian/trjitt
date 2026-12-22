@@ -5,7 +5,7 @@ import Trjitt.Backend.Arm64IsaLemmas
 import Trjitt.Backend.Arm64EmitCore
 import Trjitt.Backend.Arm64Emit
 import Trjitt.Backend.Arm64ExtStepper
-import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.HostSim
 
 /-!
 # Direct `CodeBuf` → `LNSym` `Arm64StepSpec` Proof Foundations (`Trjitt.Backend.Arm64ProofBase`)

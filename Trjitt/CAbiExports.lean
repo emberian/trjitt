@@ -15,7 +15,7 @@ import Trjitt.Ir.DomWindowHoist
 import Trjitt.Ir.DeadStoreAndCopyDce
 import Trjitt.Ir.FusedPipeline
 import Trjitt.Backend.MachPlan
-import Trjitt.Backend.VerifiedTarget
+import Trjitt.Backend.HostSim
 import Trjitt.Backend.Arm64Emit
 import Trjitt.Backend.X64Emit
 import Trjitt.Backend.FastFinalize

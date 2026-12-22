@@ -39,7 +39,7 @@ theorem islandNext_eq (t : ColdSt) (isl : Arm64Island) : islandNext ir plan t is
 theorem goes_hot {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : isl.startBlk ≤ isl.endBlk) (hX : X < isl.startBlk ∨ isl.endBlk ≤ X) :
     Goes X t (footer ir plan t isl) := by
   have k := keeps_hot ir plan (X := X) isl.islandId isl.endBlk (isl.endBlk - isl.startBlk) isl.startBlk ⟨t.buf, t.offs, #[], #[]⟩ (by omega)
-  exact ⟨k, .refl _, .refl _, fun hs g => ⟨k.buf.wf hs g.wf, k.buf.al g.al, g.table, g.pure, Nat.le_trans g.room k.buf.le, g.step⟩⟩
+  exact ⟨k, .refl _, .refl _, .refl _, .refl _, fun hs g => ⟨k.buf.wf hs g.wf, k.buf.al g.al, g.table, g.pure, Nat.le_trans g.room k.buf.le, g.steps, g.dict⟩⟩
 
 theorem hot_queued (t : ColdSt) (isl : Arm64Island) : Queued t.offs.size (hot ir plan isl t.buf t.offs) :=
   hot_queue ir plan _ _ _ _ _ ⟨Nat.le_refl _, fun _ => .nil _ _⟩
@@ -68,7 +68,7 @@ theorem goes_island {X : Nat} (t : ColdSt) (isl : Arm64Island) (h : isl.startBlk
   have g0 := goes_hot ir plan t isl h hX
   have k0 := goes_footer_big ir plan t isl (Nat.le_refl _)
   refine ⟨⟨g0.keeps.buf.trans k0.keeps.buf, Nat.le_trans g0.keeps.offs.size k0.keeps.offs.size, fun hs hx => ?_⟩, g0.table.trans k0.table,
-    g0.pure.trans k0.pure, fun hs g => k0.good hs (g0.good (Nat.lt_of_le_of_lt k0.keeps.buf.le hs) g)⟩
+    g0.pure.trans k0.pure, g0.step.trans k0.step, g0.pool.trans k0.pool, fun hs g => k0.good hs (g0.good (Nat.lt_of_le_of_lt k0.keeps.buf.le hs) g)⟩
   have k1 := goes_footer_old ir plan t isl hx (Nat.lt_of_le_of_lt k0.keeps.offs.size hs)
   exact (g0.keeps.offs.trans k1.keeps.offs).keep hs hx
 
@@ -239,7 +239,7 @@ end Tail
 theorem start_good (h : (start ir plan).buf.bytes.size < 2 ^ 32) : Good (start ir plan) := by
   have g : Grew (buf0 ir plan) (start ir plan).buf := by unfold start; infer_instance
   have w : CodeBufFixupsWf (buf0 ir plan) := CodeBufFixupsWf.emptyWithCapacity (ir.numSlots * 16 + 1024) 0 (plan.blocks.size * 3 + 64)
-  exact ⟨g.wf h w, g.al rfl, rfl, rfl, Nat.zero_le _, rfl⟩
+  exact ⟨g.wf h w, g.al rfl, rfl, rfl, Nat.zero_le _, rfl, fun _ => ColdOp.dict_init _⟩
 
 theorem cold_goes (hB : plan.blocks.size ≤ 2 ^ 32) : Goes (2 ^ 32) (start ir plan) (cold ir plan) := by
   unfold cold
@@ -280,7 +280,8 @@ theorem finish_le (t : ColdSt) : t.buf.bytes.size ≤ (finish ir plan t).1.bytes
 /-- The run passes through a state at which `g` emits what `id` is bound to. -/
 def Thru (g : ColdSt → ColdSt) (id : Nat) : Prop :=
   ∃ s, Good s ∧ (fin ir plan).2[id]! = s.buf.bytes.size.toUInt32 ∧ CodeBufExtends (g s).buf (fin ir plan).1 ∧
-    CodeBuf.IsPrefix (g s).table (cold ir plan).table ∧ CodeBuf.IsPrefix (g s).pure (cold ir plan).pure
+    CodeBuf.IsPrefix (g s).table (cold ir plan).table ∧ CodeBuf.IsPrefix (g s).pure (cold ir plan).pure ∧
+    CodeBuf.IsPrefix (g s).step (cold ir plan).step ∧ ColdOp.PoolLe (g s).pool (cold ir plan).pool
 
 /-- The stub of a queued fault is where its id is bound. -/
 abbrev FaultAt (isl : UInt32) (x : QueuedFaultStub) : Prop := Thru ir plan (faultStep ir plan isl · x) x.targetId.toNat
@@ -406,7 +407,7 @@ theorem Fits.ends {X : Nat} (hX : X < plan.blocks.size ∨ plan.blocks.size + 29
 theorem Fits.thru {g : ColdSt → ColdSt} {id : Nat} (hid : id < plan.blocks.size ∨ plan.blocks.size + 29 ≤ id) {s : ColdSt} (hs : Good s)
     (hb : (g s).offs[id]! = s.buf.bytes.size.toUInt32) (hz : id < (g s).offs.size) (h : Goes id (g s) (cold ir plan)) : Thru ir plan g id := by
   have e := h.keeps.ends.trans (F.ends hid)
-  exact ⟨s, hs, (e.offs.keep F.ids hz).trans hb, e.ext F.code, h.table, h.pure⟩
+  exact ⟨s, hs, (e.offs.keep F.ids hz).trans hb, e.ext F.code, h.table, h.pure, h.step, h.pool⟩
 
 theorem Fits.fault {s : ColdSt} {isl : Arm64Island} (M : Mid ir plan s isl) {x : QueuedFaultStub} (hx : x ∈ (hot ir plan isl s.buf s.offs).faults.toList) :
     FaultAt ir plan isl.islandId x := by

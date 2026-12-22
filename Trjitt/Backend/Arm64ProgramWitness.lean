@@ -1,7 +1,7 @@
 import Trjitt.Backend.Arm64AbiCall
 import Trjitt.Backend.Arm64OracleHost
 import Trjitt.Backend.Arm64WitnessCalls
-import Trjitt.Backend.Arm64CoverCheck
+import Trjitt.Backend.Arm64ColdCheck
 
 /-!
 # Compiled ARM64 programs on an existing host
@@ -23,6 +23,7 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64BranchFrames
 open Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64CoverCheck
+open Trjitt.Backend.Arm64Cold (servedB broke_all)
 open Trjitt.Backend.Arm64MemCallProofs (AtWord)
 open Trjitt.Backend.X64HostOracle (HostSide)
 
@@ -52,7 +53,7 @@ def Runs (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : Re
     Observed ctxAt (frameBase D + 192#64) ra code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
 /-- **Every checked program with a small image.** -/
-theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB : ∀ i, i < plan.blocks.size → brokeB ir plan i = true)
+theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB : ∀ i, i < plan.blocks.size → servedB ir plan i = true)
     (hcr : plan.hasCallReg = false)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) (hD : ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 32)
     {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
@@ -70,7 +71,7 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan)
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 176 + 64 * D ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
       sysWf := hwf, sysRegs := hk }
-  exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X ⟨fun i hi => broke_of_check X hi (hB i hi), fun h => absurd h (by rw [hcr]; decide)⟩ fuel (m := (callState D img ra vm, .of vm))
+  exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X ⟨fun i hi => broke_all X hi (hB i hi), fun h => absurd h (by rw [hcr]; decide)⟩ fuel (m := (callState D img ra vm, .of vm))
     S.entry S.regs rfl hF C.sp (by rw [← compiled_image hC.plain]; exact call_at hs) C hrun
 
 theorem image_small {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) (h : (fin ir plan).1.bytes.size < 2 ^ 20) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
@@ -92,7 +93,7 @@ theorem covered : Covered ir plan :=
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- No block needs the cold stepper. -/
-theorem unbroken : ∀ i, i < plan.blocks.size → brokeB ir plan i = true := by decide +kernel
+theorem unbroken : ∀ i, i < plan.blocks.size → servedB ir plan i = true := by decide +kernel
 
 /-- **The compiled program runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem arm64_witness_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
@@ -113,7 +114,7 @@ theorem covered : Covered ir plan :=
   covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
-theorem unbroken : ∀ i, i < plan.blocks.size → brokeB ir plan i = true := by decide +kernel
+theorem unbroken : ∀ i, i < plan.blocks.size → servedB ir plan i = true := by decide +kernel
 
 /-- **Nested calls, a store, a syscall and `exit`, compiled and run.** -/
 theorem arm64_calls_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)

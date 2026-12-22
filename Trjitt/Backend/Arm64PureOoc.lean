@@ -343,7 +343,7 @@ theorem broke_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
   -- the guest's side
   obtain ⟨vm, hd, e1, e2⟩ := pure_doomed sys hn.2 _ st rfl L.cold (by omega) (fun pc a b => P.inner pc (by omega) b) (.inl fun pc a b => P.loads pc (by omega) b)
   -- the stub and its entry
-  obtain ⟨cs, G, o1, x1, -, pp⟩ := O
+  obtain ⟨cs, G, o1, x1, -, pp, -⟩ := O
   have hbr : ∀ s, (oocNext ir plan isl s (t.offs.size.toUInt32, descOf plan i)).buf = emitArm64CompactIdxJump s.buf s.pureN (fid plan 19) ∧
       (oocNext ir plan isl s (t.offs.size.toUInt32, descOf plan i)).pure =
         pureEntry s.pure plan.blocks[i]!.startPc plan.blocks[i]!.blockMaxCu := fun s => by

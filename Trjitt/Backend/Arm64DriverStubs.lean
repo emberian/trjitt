@@ -1,3 +1,4 @@
+import Trjitt.Backend.ColdPoolDict
 import Trjitt.Backend.Arm64DriverIds
 
 /-!
@@ -43,20 +44,25 @@ structure Good (t : ColdSt) : Prop where
   table : t.table.size = 8 * t.count.toNat
   pure  : t.pure.size = 8 * t.pureN.toNat
   -- each entry has a stub of two words or more
-  room  : t.table.size + t.pure.size ≤ t.buf.bytes.size
-  step  : t.step.size % 4 = 0
+  room  : t.table.size + t.pure.size + 8 * t.stepN.toNat ≤ t.buf.bytes.size
+  steps : t.step.size = 12 * t.stepN.toNat
+  dict  : t.pool.words.size < 2 ^ 32 → ColdOp.Dict t.pool
+
+theorem Good.step {t : ColdSt} (h : Good t) : t.step.size % 4 = 0 := by rw [h.steps]; omega
 
 /-- `t` was reached from `s` without binding `X`. -/
 structure Goes (X : Nat) (s t : ColdSt) : Prop where
   keeps : Keeps X (s.buf, s.offs) (t.buf, t.offs)
   table : CodeBuf.IsPrefix s.table t.table
   pure  : CodeBuf.IsPrefix s.pure t.pure
+  step  : CodeBuf.IsPrefix s.step t.step
+  pool  : ColdOp.PoolLe s.pool t.pool
   good  : t.buf.bytes.size < 2 ^ 32 → Good s → Good t
 
-theorem Goes.refl (X : Nat) (s : ColdSt) : Goes X s s := ⟨.refl _ _, .refl _, .refl _, fun _ => id⟩
+theorem Goes.refl (X : Nat) (s : ColdSt) : Goes X s s := ⟨.refl _ _, .refl _, .refl _, .refl _, .refl _, fun _ => id⟩
 
 theorem Goes.trans {X : Nat} {s t u : ColdSt} (h1 : Goes X s t) (h2 : Goes X t u) : Goes X s u :=
-  ⟨h1.keeps.trans h2.keeps, h1.table.trans h2.table, h1.pure.trans h2.pure,
+  ⟨h1.keeps.trans h2.keeps, h1.table.trans h2.table, h1.pure.trans h2.pure, h1.step.trans h2.step, h1.pool.trans h2.pool,
     fun h g => h2.good h (h1.good (Nat.lt_of_le_of_lt h2.keeps.buf.le h) g)⟩
 
 theorem goes_fold {α : Type} {g : ColdSt → α → ColdSt} {id : α → Nat} {X : Nat} (l : List α)
@@ -117,12 +123,12 @@ theorem faultStep_fold (isl : UInt32) (l : List QueuedFaultStub) : ∀ t : ColdS
 theorem goes_fault (isl : UInt32) (X : Nat) (t : ColdSt) (x : QueuedFaultStub) (hX : x.targetId.toNat ≠ X) :
     Goes X t (faultStep ir plan isl t x) := by
   have k := keeps_fault (coldEnv ir plan isl) (fid plan 17) (t.buf, t.offs, t.table, t.count) x hX
-  refine ⟨k, ?_, .refl _, fun hs g => ?_⟩
+  refine ⟨k, ?_, .refl _, .refl _, .refl _, fun hs g => ?_⟩
   · unfold faultStep faultNext
     split
     · exact entry_prefix _ _ _ _ _ _
     · exact .refl _
-  · refine ⟨k.buf.wf hs g.wf, k.buf.al g.al, ?_, g.pure, ?_, g.step⟩
+  · refine ⟨k.buf.wf hs g.wf, k.buf.al g.al, ?_, g.pure, ?_, g.steps, g.dict⟩
     all_goals
       revert hs
       unfold faultStep faultNext
@@ -268,36 +274,44 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
   split
   · -- cost one: an entry of the fault table
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.count (fid plan 17)
-    refine ⟨⟨g1, o1⟩, entry_prefix _ _ _ _ _ _, .refl _, fun hs g => ?_⟩
+    refine ⟨⟨g1, o1⟩, entry_prefix _ _ _ _ _ _, .refl _, .refl _, .refl _, fun hs g => ?_⟩
     have := g.room; have := g.table
     have hs' : (emitArm64CompactIdxJump t.buf t.count (fid plan 17)).bytes.size < 2 ^ 32 := hs
-    refine ⟨g1.wf hs g.wf, g1.al g.al, ?_, g.pure, ?_, g.step⟩
+    refine ⟨g1.wf hs g.wf, g1.al g.al, ?_, g.pure, ?_, g.steps, g.dict⟩
     · show (entryOf t.table _ _ _ _ _).size = 8 * (t.count + 1).toNat
       rw [entry_size, next_count (m := 0) (by omega) hs']; omega
-    · show (entryOf t.table _ _ _ _ _).size + t.pure.size ≤ (emitArm64CompactIdxJump t.buf t.count (fid plan 17)).bytes.size
+    · show (entryOf t.table _ _ _ _ _).size + t.pure.size + 8 * t.stepN.toNat ≤ (emitArm64CompactIdxJump t.buf t.count (fid plan 17)).bytes.size
       rw [entry_size]; omega
   split
   · -- pure: an entry of the pure table
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.pureN (fid plan 19)
-    refine ⟨⟨g1, o1⟩, .refl _, (word_prefix _ _).trans (word_prefix _ _), fun hs g => ?_⟩
+    refine ⟨⟨g1, o1⟩, .refl _, (word_prefix _ _).trans (word_prefix _ _), .refl _, .refl _, fun hs g => ?_⟩
     have := g.room; have := g.pure
     have hs' : (emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)).bytes.size < 2 ^ 32 := hs
-    refine ⟨g1.wf hs g.wf, g1.al g.al, g.table, ?_, ?_, g.step⟩
+    refine ⟨g1.wf hs g.wf, g1.al g.al, g.table, ?_, ?_, g.steps, g.dict⟩
     · show (pushTableU32LE (pushTableU32LE t.pure _) _).size = 8 * (t.pureN + 1).toNat
       rw [word_size, word_size, next_count (m := 0) (by omega) hs']; omega
-    · show t.table.size + (pushTableU32LE (pushTableU32LE t.pure _) _).size ≤ (emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)).bytes.size
+    · show t.table.size + (pushTableU32LE (pushTableU32LE t.pure _) _).size + 8 * t.stepN.toNat ≤ (emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)).bytes.size
       rw [word_size, word_size]; omega
   split
   · -- a run of the shared stepper
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.stepN (fid plan 21)
-    exact ⟨⟨g1, o1⟩, .refl _, .refl _, fun hs g => ⟨g1.wf hs g.wf, g1.al g.al, g.table, g.pure, Nat.le_trans g.room g1.le, by
-      show (pushTableU32LE (pushTableU32LE (pushTableU32LE t.step _) _) _).size % 4 = 0
-      rw [word_size, word_size, word_size]; have := g.step; omega⟩⟩
+    have hp := ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat
+    refine ⟨⟨g1, o1⟩, .refl _, .refl _, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), hp, fun hs g => ?_⟩
+    have := g.room; have hst := g.steps
+    have hs' : (emitArm64CompactIdxJump t.buf t.stepN (fid plan 21)).bytes.size < 2 ^ 32 := hs
+    have hn : (t.stepN + 1).toNat = t.stepN.toNat + 1 := next_count (m := 0) (by omega) hs'
+    refine ⟨g1.wf hs g.wf, g1.al g.al, g.table, g.pure, ?_, ?_, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
+    · show t.table.size + t.pure.size + 8 * (t.stepN + 1).toNat ≤ (emitArm64CompactIdxJump t.buf t.stepN (fid plan 21)).bytes.size
+      rw [hn]; omega
+    · show (pushTableU32LE (pushTableU32LE (pushTableU32LE t.step _) _) _).size = 12 * (t.stepN + 1).toNat
+      rw [word_size, word_size, word_size, hn]; omega
   · -- a native replay, with stubs of its own
     generalize hc : allocColdFaults ir (coldEnv ir plan isl) x.2.startPc.toNat x.2.endPc.toNat 0 (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32) = c
     have hE : Extends (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32) #[] c.2 := by rw [← hc]; exact coldFaults_extends _ _ _ _ _ _ _ _ _ _
     obtain ⟨k, new, e1, e2⟩ := hE
     have e1 : c.2.2.toList = new := e1
+    have hp := ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat
     have gb := grew_ooc t.buf ir ((coldEnv ir plan isl).withTraps x.2.startPc.toNat c.1) x.2
     let s1 : ColdSt := { t with offs := c.2.1, buf := emitColdOocBlockToBuf t.buf ir ((coldEnv ir plan isl).withTraps x.2.startPc.toNat c.1) x.2,
                                 pool := (t.pool.appendAt ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat).1 }
@@ -311,7 +325,7 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
       have := y.targetId.toNat_lt; omega
     have g0 := key Y hY
     rw [es] at g0
-    refine ⟨⟨gb.trans g0.keeps.buf, Nat.le_trans (o1.trans (k X)).size g0.keeps.offs.size, fun hs hx => ?_⟩, g0.table, g0.pure, fun hs g => g0.good hs ?_⟩
+    refine ⟨⟨gb.trans g0.keeps.buf, Nat.le_trans (o1.trans (k X)).size g0.keeps.offs.size, fun hs hx => ?_⟩, g0.table, g0.pure, g0.step, hp.trans g0.pool, fun hs g => g0.good hs ?_⟩
     · have hz := g0.keeps.offs.size
       have hz' := (k X).size
       have hz'' := o1.size
@@ -323,7 +337,7 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
       rw [es] at g1
       exact ((o1.trans (k X)).trans g1.keeps.offs).keep hs hx
     · have h1 : s1.buf.bytes.size < 2 ^ 32 := Nat.lt_of_le_of_lt g0.keeps.buf.le hs
-      exact ⟨gb.wf h1 g.wf, gb.al g.al, g.table, g.pure, Nat.le_trans g.room gb.le, g.step⟩
+      exact ⟨gb.wf h1 g.wf, gb.al g.al, g.table, g.pure, Nat.le_trans g.room gb.le, g.steps, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
 
 end Phases
 

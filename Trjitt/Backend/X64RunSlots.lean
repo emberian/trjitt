@@ -172,16 +172,21 @@ theorem halt_of_mem {img : ByteArray} {vm' : VmState} {addr : UInt64} {refund st
   obtain ⟨mt, k, h1, h2, h3, h4, _⟩ := h
   exact ⟨_, vm', refund, stub, mt, k, h1, h2, h3, h4⟩
 
-/-- An id `emitX64Op` allocates while it emits this slot. -/
-theorem fresh_id {k : Nat} (hid : tk.targetOffs.size + 1 + tk.targets.skip < offs.size) (hk : k ≤ 1) :
-    (tk.targetOffs.size + k + tk.targets.skip).toUInt32.toNat < offs.size :=
-  Nat.lt_of_le_of_lt (by simp only [Nat.toUInt32, UInt32.toNat_ofNat']; exact Nat.mod_le _ _) (by omega)
+/-- An id below the table's size stays below it as a 32-bit id. -/
+theorem fresh_id {i : Nat} (h : i < offs.size) : i.toUInt32.toNat < offs.size :=
+  Nat.lt_of_le_of_lt (by simp only [Nat.toUInt32, UInt32.toNat_ofNat']; exact Nat.mod_le _ _) h
+
+/-- The ids a slot allocates for its trap stubs: two for a division, one for a general access. -/
+def slotIds : IrOpView → Nat
+  | .alu64Imm op .. | .alu64Reg op .. | .alu32Imm op .. | .alu32Reg op .. => if trapsOnDiv op then 2 else 0
+  | .ldx .. | .stx .. | .stImm .. => 1
+  | _ => 0
 
 /-- **One straight-line slot**, at the bytes `emitX64Op` appends to `b`. -/
 theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets) (hwf : OperandWf ir)
     (hop : RunOp fast F (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false)
     (hver : ir.version = ver) (hbias : tk.targets.frameBias = L.bias) (hb : L.bias ≤ 3968)
-    (hid : tk.targetOffs.size + 1 + tk.targets.skip < offs.size) (hn : n = restCu bmax cuB) (hn31 : n < 2 ^ 31)
+    (hid : tk.targetOffs.size + slotIds (ir.getSlot st.vm.pc) + tk.targets.skip ≤ offs.size) (hn : n = restCu bmax cuB) (hn31 : n < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hI : RunInv ver ir.cfg a.profile.feat env L top fast F st ms.1) (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b)
@@ -197,12 +202,11 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets) (hwf : OperandW
   obtain ⟨HL, hM⟩ := hI.mem
   have wf := P.wf
   have hm := hop.r10
-  have i0 := fresh_id (tk := tk) hid (k := 0) (by decide)
-  have i1 := fresh_id (tk := tk) hid (k := 1) (by decide)
-  have T : ∀ {tl : UInt32}, tl.toNat < offs.size →
-      Targets env cb offs tid tl (tk.targetOffs.size + tk.targets.skip).toUInt32 := fun h =>
+  have T : ∀ {tl : UInt32}, slotIds (ir.getSlot st.vm.pc) = 1 → tl.toNat < offs.size →
+      Targets env cb offs tid tl (tk.targetOffs.size + tk.targets.skip).toUInt32 := fun h1 h =>
+    have i0 := fresh_id (offs := offs) (i := tk.targetOffs.size + tk.targets.skip) (by omega)
     ⟨h, (P.bound _ h).1, i0, (P.bound _ i0).1, P.len, P.size, (P.bound _ h).2, (P.bound _ i0).2⟩
-  generalize hopv : ir.getSlot st.vm.pc = op at hop ext hm ⊢
+  generalize hopv : ir.getSlot st.vm.pc = op at hop ext hm hid T ⊢
   have hm' : movesR10 (ir.getSlot st.vm.pc) = false := by rw [hopv]; exact hm
   cases hop with
   | alu h hs =>
@@ -213,6 +217,9 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets) (hwf : OperandW
     have hspan : op.slotSpan = 1 := by cases h <;> rfl
     rw [hspan]
     have S : StubsOk cb offs tid (stubZero tk) (stubOvf tk) := by
+      have h2 : slotIds op = 2 := by cases h <;> rename_i sg q _ _ <;> cases sg <;> cases q <;> rfl
+      have i0 := fresh_id (offs := offs) (i := tk.targetOffs.size + tk.targets.skip) (by omega)
+      have i1 := fresh_id (offs := offs) (i := tk.targetOffs.size + 1 + tk.targets.skip) (by omega)
       have e : stubOvf tk = (tk.targetOffs.size + 1 + tk.targets.skip).toUInt32 := by
         unfold stubOvf; rw [Array.size_push]
       exact ⟨i0, (P.bound _ i0).1, (P.bound _ i0).2, by rw [e]; exact i1, by rw [e]; exact (P.bound _ i1).1,
@@ -224,19 +231,19 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets) (hwf : OperandW
     · exact .inr (halt_of_trap hM h)
   | ldx w d src off hs =>
     rw [emitX64Op_ldx] at ext ⊢
-    rcases sim_ldx (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hs hcu hpc hcold hM hrel hw wf ext (T P.loadId) hat P.loads with h | h
+    rcases sim_ldx (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hs hcu hpc hcold hM hrel hw wf ext (T rfl P.loadId) hat P.loads with h | h
     · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => e.1.1) h)
     · exact .inr (halt_of_mem h)
   | stx w dst src off hd hs =>
     subst hn
     rw [emitX64Op_stx] at ext ⊢
-    rcases sim_stx (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hd hs hn31 hcu hpc hcold hM hrel hw wf ext (T P.storeId) hat P.stores with h | h
+    rcases sim_stx (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hd hs hn31 hcu hpc hcold hM hrel hw wf ext (T rfl P.storeId) hat P.stores with h | h
     · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => e.1.1) h)
     · exact .inr (halt_of_mem h)
   | stImm w dst off imm hd =>
     subst hn
     rw [emitX64Op_stImm] at ext ⊢
-    rcases sim_stImm (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hd hn31 hcu hpc hcold hM hrel hw wf ext (T P.storeId) hat P.stores with h | h
+    rcases sim_stImm (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hd hn31 hcu hpc hcold hM hrel hw wf ext (T rfl P.storeId) hat P.stores with h | h
     · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => e.1.1) h)
     · exact .inr (halt_of_mem h)
   | frameLoad w d off hf hfit =>
@@ -268,7 +275,7 @@ inductive Straight (fast : Bool) (F : Nat) (ir : PackedIrProg) (plan : MachPlan)
   | nil (pc cuB off : Nat) : Straight fast F ir plan cb offs T bmax w0 w1 pc cuB off pc off 0
   | cons {b : CodeBuf} {tk : EmitTasks} {pc cuB pcEnd offEnd len : Nat} :
       RunOp fast F (ir.getSlot pc) → pc < ir.numSlots → CodeBufFixupsWf b →
-      tk.targets = T → tk.targetOffs.size + 1 + tk.targets.skip < offs.size →
+      tk.targets = T → tk.targetOffs.size + slotIds (ir.getSlot pc) + tk.targets.skip ≤ offs.size →
       X64Ext (emitX64Op ir plan ⟨tk, b⟩ pc (ir.getSlot pc) bmax cuB w0 w1 false none).cb cb →
       Straight fast F ir plan cb offs T bmax w0 w1 (pc + (ir.getSlot pc).slotSpan) (cuB + 1)
         (emitX64Op ir plan ⟨tk, b⟩ pc (ir.getSlot pc) bmax cuB w0 w1 false none).cb.bytes.size pcEnd offEnd len →

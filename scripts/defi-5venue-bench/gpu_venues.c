@@ -154,6 +154,14 @@ int main(int argc, char **argv) {
             if (!is_helper(fix.tx.static_accounts[fix.tx.instructions[i].program_id_index])) ix = i;
         }
         const TrjittSimCompiledIx *ci = &fix.tx.instructions[ix];
+        /* A token account closed afterwards is the one to watch: it has to read as empty. */
+        uint8_t closed = 0xFFU;
+        for (uint32_t i = ix + 1U; i < fix.tx.instructions_len; i++) {
+            const TrjittSimCompiledIx *c = &fix.tx.instructions[i];
+            for (uint32_t j = 0U; c->data_len == 1U && c->data[0] == 9U && c->accounts_len >= 3U && j < ci->accounts_len; j++) {
+                if (ci->accounts[j] == c->accounts[0]) closed = c->accounts[0];
+            }
+        }
         for (int sweep = 0; sweep < 2; sweep++) {
             uint64_t amount = 0ULL;
             if (sweep && ci->data_len < 16U) continue;
@@ -164,6 +172,7 @@ int main(int argc, char **argv) {
                     p[i].probe_src_acct = ci->accounts[ci->accounts_len / 3U];
                     p[i].probe_dst_acct = ci->accounts[ci->accounts_len / 2U];
                 }
+                if (closed != 0xFFU) p[i].probe_dst_acct = closed;
                 if (!sweep) continue;
                 const uint64_t v = amount - (amount / (2ULL * n)) * i - (amount < 2ULL * n ? i % 7U : 0U);
                 p[i].data_offset = 8U;

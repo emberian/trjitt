@@ -36,6 +36,43 @@ uint stageOf(uint prog, uint at) {
     return at < p.y ? (prog_arena[p.x + at].x >> 16) : 0u;
 }
 
+// Callee lane `cb` of the current lane, for the layout `child`: its memory, except instruction data
+// that a CPI has to copy
+void loadCallee(uint cb, uint child) {
+    uvec4 c2 = shared_arena[child + 2u], c4 = shared_arena[child + 4u];
+    uint pb = laneBaseIdx;
+    // Callee lane: stack and heap cleared where its last call wrote, then the skeleton image, the
+    // account words that live in the caller, and the instruction data
+    laneBaseIdx = cb;
+    clearTouched();
+    [[dont_unroll]] for (uint w = 0u; w < c2.y; w++) L_ST32(ZONE_PRIV + w, sharedLoad32(c2.x + w));
+    [[dont_unroll]] for (uint e = 0u; e < c4.y; e++) {
+        uint t = c4.x + 3u * e, dst = ZONE_PRIV + sharedLoad32(t), src = ZONE_PRIV + sharedLoad32(t + 1u), c = sharedLoad32(t + 2u);
+        if ((c & RUN_NO_IN) != 0u) continue;
+        [[dont_unroll]] for (uint w = 0u; w < (c & RUN_LEN); w++) L_ST32(dst + w, X_LD32(pb, src + w));
+    }
+    laneBaseIdx = pb;
+}
+// ... and its header: `prog` at `level`, about to run its first instruction
+void armCallee(uint cb, uint child, uint prog, uint level, uint lid) {
+    uvec4 pr = prog_arena[4u + 4u * prog];
+    uint64_t sp = 0x200000000ul + ((pr.w == 1u || pr.w == 2u) ? uint64_t(cfg.stackWords * 4u) : 4096ul);
+    X_ST32(cb, 0u, child);
+    X_ST32(cb, 2u, uint(uint64_t(cu))); X_ST32(cb, 3u, uint(uint64_t(cu) >> 32));
+    [[dont_unroll]] for (uint w = 4u; w < 24u; w++) X_ST32(cb, w, 0u);
+    X_ST32(cb, 7u, 4u);                             // r1 = start of the input region
+    X_ST32(cb, 8u, shared_arena[child].z); X_ST32(cb, 9u, 4u);       // r2 = instruction data
+    X_ST32(cb, 24u, uint(sp)); X_ST32(cb, 25u, uint(sp >> 32));
+    X_ST32(cb, 26u, pr.z);
+    X_ST32(cb, 27u, (prog << 16) | (level << 24));
+    X_ST32(cb, 28u, 0u); X_ST32(cb, 29u, 0u); X_ST32(cb, 30u, 0u); X_ST32(cb, 31u, 1u);
+    X_ST32(cb, HDR_STK_TOUCH, 0u); X_ST32(cb, HDR_STK_TOUCH_HI, 0u); X_ST32(cb, HDR_HEAP_TOUCH, 0u);
+    X_ST32(cb, HDR_STAGE, stageOf(prog, pr.z));
+    X_ST32(cb, HDR_PARENT, lid + 1u);
+    X_ST32(cb, 1u, ACO_STATUS_YIELD_COLD);
+    X_ST32(cb, HDR_NEXT, 0u); X_ST32(cb, HDR_CHAIN, 0u);
+}
+
 // System transfer on the caller's own accounts. `sig` metas are at HASH_SCRATCH + 3.
 bool systemTransfer(uint table, uint n, uint64_t data, uint len) {
     if (!charge(150u)) return false;
@@ -172,19 +209,9 @@ bool invokeCpi(uint lid) {
         return false;
     }
 
-    uvec4 c0 = shared_arena[child], c2 = shared_arena[child + 2u], c4 = shared_arena[child + 4u];
-    uint pb = laneBaseIdx, cb = laneIdxOf(lid + per);
-    // Callee lane: stack and heap cleared where its last call wrote, then the skeleton image, the
-    // account words that live in the caller, and the instruction data
-    laneBaseIdx = cb;
-    clearTouched();
-    [[dont_unroll]] for (uint w = 0u; w < c2.y; w++) L_ST32(ZONE_PRIV + w, sharedLoad32(c2.x + w));
-    [[dont_unroll]] for (uint e = 0u; e < c4.y; e++) {
-        uint t = c4.x + 3u * e, dst = ZONE_PRIV + sharedLoad32(t), src = ZONE_PRIV + sharedLoad32(t + 1u), c = sharedLoad32(t + 2u);
-        if ((c & RUN_NO_IN) != 0u) continue;
-        [[dont_unroll]] for (uint w = 0u; w < (c & RUN_LEN); w++) L_ST32(dst + w, X_LD32(pb, src + w));
-    }
-    laneBaseIdx = pb;
+    uint cb = laneIdxOf(lid + per);
+    uvec4 c4 = shared_arena[child + 4u];
+    loadCallee(cb, child);
     [[dont_unroll]] for (uint j = 0u; j < len; j += 4u) {
         uint v = 0u;
         if (len - j >= 4u) v = uint(memoryOpCold(data + uint64_t(j), 4u, false, 0ul));
@@ -194,24 +221,57 @@ bool invokeCpi(uint lid) {
     }
     if (code != ACO_STATUS_OK) return decline();
 
-    uvec4 pr = prog_arena[4u + 4u * prog];
-    uint64_t sp = 0x200000000ul + ((pr.w == 1u || pr.w == 2u) ? uint64_t(cfg.stackWords * 4u) : 4096ul);
-    X_ST32(cb, 0u, child);
-    X_ST32(cb, 2u, uint(uint64_t(cu))); X_ST32(cb, 3u, uint(uint64_t(cu) >> 32));
-    [[dont_unroll]] for (uint w = 4u; w < 24u; w++) X_ST32(cb, w, 0u);
-    X_ST32(cb, 7u, 4u);                             // r1 = start of the input region
-    X_ST32(cb, 8u, c0.z); X_ST32(cb, 9u, 4u);       // r2 = instruction data
-    X_ST32(cb, 24u, uint(sp)); X_ST32(cb, 25u, uint(sp >> 32));
-    X_ST32(cb, 26u, pr.z);
-    X_ST32(cb, 27u, (prog << 16) | ((cpiLevel + 1u) << 24));
-    X_ST32(cb, 28u, 0u); X_ST32(cb, 29u, 0u); X_ST32(cb, 30u, 0u); X_ST32(cb, 31u, 1u);
-    X_ST32(cb, HDR_STK_TOUCH, 0u); X_ST32(cb, HDR_STK_TOUCH_HI, 0u); X_ST32(cb, HDR_HEAP_TOUCH, 0u);
-    X_ST32(cb, HDR_STAGE, stageOf(prog, pr.z));
-    X_ST32(cb, HDR_PARENT, lid + 1u);
-    X_ST32(cb, 1u, ACO_STATUS_YIELD_COLD);
+    armCallee(cb, child, prog, cpiLevel + 1u, lid);
     retDataLen = 0u;
     code = ACO_STATUS_WAIT_CHILD;
     return true;
+}
+
+// verifyAccounts for a top-level call: its program may also have closed accounts of its own (no
+// lamports, no data, owned by the System program). Their data is cleared, since that is what a later
+// read finds. `closedAny` tells whether there were any.
+bool closedAny = false;
+bool verifyClosing() {
+    uvec4 ph3 = shared_arena[patVecOff + 3u];
+    uint img = shared_arena[patVecOff + 2u].x;
+    uint64_t net = 0ul;
+    [[dont_unroll]] for (uint a = 0u; a < ph3.y; a++) {
+        uvec4 e = shared_arena[(ph3.x >> 2) + 2u * a];
+        if ((e.z >> 8) != a) continue;
+        uint h = ZONE_PRIV + e.y, moved = 0u, diff = 0u, left = 0u;
+        [[dont_unroll]] for (uint w = 2u; w < 22u; w++) {
+            if (w == 18u || w == 19u) continue;
+            uint v = L_LD32(h + w), d = v ^ sharedLoad32(img + e.y + w);
+            if (w < 10u) moved |= d; else { diff |= d; left |= v; }
+        }
+        uint64_t was = L_LD64(ZONE_PRIV + shared_arena[(ph3.x >> 2) + 2u * a + 1u].x), now = L_LD64(h + 18u);
+        if (moved != 0u) return false;
+        if (diff != 0u) {
+            if (left != 0u || now != 0ul || (e.z & 26u) != 10u) return false; // writable, owned, data in the lane
+            closedAny = true;
+            [[dont_unroll]] for (uint w = 0u; w < (e.w + 3u) >> 2; w++) L_ST32(h + 22u + w, 0u);
+        }
+        if (was != now && ((e.z & 2u) == 0u || (now < was && (e.z & 8u) == 0u))) return false;
+        net += now - was;
+    }
+    return net == 0ul;
+}
+
+// A root lane whose call returned success and whose transaction goes on: start the next call one
+// level up, exactly like a callee but at stack height 1 and without the cost of a CPI. The lane's
+// ZONE_PRIV holds every account the later calls use.
+void startNext(uint lid) {
+    uint child = L_LD32(HDR_NEXT), cb = laneIdxOf(lid + lanesPerLevel());
+    L_ST32(HDR_NEXT, 0u);
+    if ((L_LD32(4u) | L_LD32(5u)) != 0u) return;
+    patVecOff = L_LD32(0u);
+    if (lid + lanesPerLevel() >= cfg.laneCount || !verifyAccounts()) { L_ST32(1u, ACO_STATUS_NEEDS_CPU); return; }
+    cu = int64_t(L_LD64(2u));
+    L_ST32(HDR_NEXT, shared_arena[child + 2u].z);
+    L_ST32(HDR_CHAIN, 1u);
+    loadCallee(cb, child);
+    armCallee(cb, child, shared_arena[child].x & 65535u, 0u, lid);
+    L_ST32(1u, ACO_STATUS_WAIT_CHILD);
 }
 
 // A callee lane has reached a final status: give its results to the caller and make that runnable.
@@ -225,7 +285,9 @@ void finishCpi(uint lid, uint parentLid) {
     X_ST32(pb, 2u, L_LD32(2u)); X_ST32(pb, 3u, L_LD32(3u));
     X_ST32(pb, 31u, X_LD32(pb, 31u) + L_LD32(31u));
     if (st == ACO_STATUS_OK && r0any != 0u) st = ACO_STATUS_PROG_ERR;
-    if (st == ACO_STATUS_OK && !verifyAccounts()) st = ACO_STATUS_NEEDS_CPU;
+    bool chained = X_LD32(pb, HDR_CHAIN) != 0u;
+    if (st == ACO_STATUS_OK && !(chained ? verifyClosing() : verifyAccounts())) st = ACO_STATUS_NEEDS_CPU;
+    if (closedAny && X_LD32(pb, HDR_NEXT) != 0u) st = ACO_STATUS_NEEDS_CPU; // later layouts have it open
     if (st != ACO_STATUS_OK) {
         X_ST32(pb, 4u, L_LD32(4u)); X_ST32(pb, 5u, L_LD32(5u));
         X_ST32(pb, 1u, st);
@@ -243,6 +305,7 @@ void finishCpi(uint lid, uint parentLid) {
         [[dont_unroll]] for (uint w = 0u; w < 8u + ((rl + 3u) >> 2); w++) X_ST32(pb, ret + w, L_LD32(ret + w));
     }
     X_ST32(pb, 4u, 0u); X_ST32(pb, 5u, 0u);
+    if (chained) { X_ST32(pb, HDR_CHAIN, 0u); X_ST32(pb, 1u, ACO_STATUS_OK); return; }
     X_ST32(pb, HDR_STAGE, stageOf((X_LD32(pb, 27u) >> 16) & 255u, X_LD32(pb, 26u)));
     X_ST32(pb, 1u, ACO_STATUS_YIELD_COLD);
 }
@@ -261,5 +324,7 @@ void main() {
         L_ST32(1u, code);
     } else if (parent != 0u && (st <= ACO_STATUS_PROG_ERR || st == ACO_STATUS_NEEDS_CPU)) {
         finishCpi(lid, parent - 1u);
+    } else if (parent == 0u && st == ACO_STATUS_OK && L_LD32(HDR_NEXT) != 0u) {
+        startNext(lid);
     }
 }

@@ -81,6 +81,7 @@ const uint EXIT_FN                  = 0xffffffffu;
 const uint HDR = 40u; // lane header words (aco_continuation_t)
 const uint HDR_STK_TOUCH = 32u, HDR_HEAP_TOUCH = 33u, HDR_STAGE = 34u, HDR_TRACE = 35u,
            HDR_STK_TOUCH_HI = 37u, HDR_PARENT = 36u; // 1 + the lane waiting on this one (0: a root call)
+const uint HDR_NEXT = 38u, HDR_CHAIN = 39u; // the transaction's next top-level call; waiting for it
 const uint GUEST_STACK_BYTES = 262144u;
 const uint ZONE_STACK = HDR;
 #ifndef ACO_STAGE

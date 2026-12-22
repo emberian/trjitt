@@ -154,7 +154,8 @@ typedef struct {
   uint32_t trace_len;       /* word 35: slots recorded by a profiling Tier-0 */
   uint32_t parent;          /* word 36: 1 + index of the lane whose CPI this lane runs (0: a root call) */
   uint32_t stack_touch_hi;  /* word 37 */
-  uint32_t reserved[2];
+  uint32_t next;            /* word 38: a root lane's next top-level call (pattern), 0 after the last */
+  uint32_t chained;         /* word 39: waiting for that call, not for a CPI */
 } aco_continuation_t;
 
 #define ACO_LANE_HDR_WORDS 40u
@@ -163,7 +164,7 @@ _Static_assert(sizeof(aco_continuation_t) == ACO_LANE_HDR_WORDS * 4u, "lane head
 /* Pattern header: ACO_PATTERN_VECS uvec4 in the SharedArena.
      0: prog index | 64-byte chunk count << 16, segment count, instruction data offset (u64)
      1: segment table (uvec4 index), chunk directory (word index), compute budget (i64)
-     2: initial ZONE_PRIV image (word index), its words, 0, guest heap bytes
+     2: initial ZONE_PRIV image (word index), its words, next top-level call (pattern) or 0, guest heap bytes
      3: account table (word index), accounts, callee layout list (word index), its capacity
      4: root pattern: 4 probe byte offsets in ZONE_PRIV (0xffffffff: none)
         callee layout: word runs (word index), run count, instruction data word in ZONE_PRIV,
@@ -295,6 +296,8 @@ typedef struct {
                                         call records it pushes name it, so a return under another stage parks. */
   uint8_t        *out_entries;       /* optional [slot_count]: set to 1 at every slot the shader can be entered at */
   int             trace_pcs;         /* Tier-0 only: record every executed slot (see aco_jit_emit_glsl) */
+  int             enable_pda_memo;   /* 1: the SharedArena holds a program-address memo (ACO_MEMO_* below) and the
+                                        dispatch chain has a CPI service that reads it */
 } aco_emit_opts_t;
 
 typedef struct {
@@ -409,13 +412,27 @@ aco_jit_partition_spans( uint32_t                 slot_count,
    flags_and_prog bits 16..31 = S. A group can be on several lists; its lanes are not. */
 #define ACO_MAX_STAGES 64u
 #define ACO_CTRL_REQUEST_WORDS (1u + 8u * 68u)
+
+/* Program-address memo (aco_runtime.glsl, ACO_PDA_MEMO). SharedArena words 0 and 1 hold the word
+   offset of the slot table and its mask; a slot is the word offset of an entry (hash, key, 8 address
+   words, bump) or 0. The crypto service posts each derivation it completes behind the callee layout
+   requests: ACO_MEMO_QUEUE_SLOTS claim words (the key's hash, 0 when free), then as many records of
+   ACO_MEMO_RECORD_WORDS (key, address, bump). The key is a header word (kind | seeds << 8 |
+   key words << 16), 16 seed-length bytes, the program id and the seeds, each padded to 8 bytes. */
+#define ACO_MEMO_QUEUE_SLOTS   64u
+#define ACO_MEMO_RECORD_WORDS  152u
+#define ACO_MEMO_QUEUE_WORDS   (ACO_MEMO_QUEUE_SLOTS * (1u + ACO_MEMO_RECORD_WORDS))
+#define ACO_MEMO_PROBES        8u
+/* Service shader flags (the `flags` argument of the two service emitters) */
+#define ACO_SERVICE_COW        1
+#define ACO_SERVICE_PDA_MEMO   2
 int
 aco_jit_emit_scheduler_glsl( char  ** out_glsl,
                              size_t * out_glsl_len );
 
 /* The CPI service (aco_cpi.glsl). flags_and_prog bits 16..31 = lanes per call level / 32. */
 int
-aco_jit_emit_cpi_service_glsl( int      enable_cow_slabs,
+aco_jit_emit_cpi_service_glsl( int      flags,
                                char  ** out_glsl,
                                size_t * out_glsl_len );
 
@@ -425,7 +442,7 @@ aco_jit_emit_cpi_service_glsl( int      enable_cow_slabs,
    accounting, and parks each lane at ACO_STATUS_YIELD_COLD (or its final error status).
    Program-independent: one pipeline serves every contract. Caller owns *out_glsl (free()). */
 int
-aco_jit_emit_crypto_service_glsl( int      enable_cow_slabs,
+aco_jit_emit_crypto_service_glsl( int      flags,
                                   char  ** out_glsl,
                                   size_t * out_glsl_len );
 

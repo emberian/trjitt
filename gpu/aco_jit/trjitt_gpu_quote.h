@@ -84,6 +84,16 @@ typedef struct {
 
 #define TRJITT_GPU_NO_PROBE 0xffffffffu
 
+/* A later top-level instruction of the same transaction */
+typedef struct {
+  uint32_t                    program;
+  const trjitt_gpu_account_t *accounts; /* as they are before the template's call; an account the
+                                           template's call also has is taken as that call leaves it */
+  uint32_t                    n_accounts;
+  const uint8_t              *data;
+  uint32_t                    data_len;
+} trjitt_gpu_call_t;
+
 typedef struct {
   uint32_t program;                     /* index from trjitt_gpu_quote_add_program */
   uint64_t compute_units;
@@ -97,6 +107,12 @@ typedef struct {
   const trjitt_gpu_region_t  *regions;
   uint32_t                    n_regions;
   uint32_t                    data_offset; /* r2 - 0x400000000 */
+  /* Calls that follow in the same transaction, on the same units, while each returns 0. The receipt is
+     then the last one's; probes and patches stay with the template's own call. A failure in a later
+     call reads like a failed CPI. Needs call_levels >= 2 and `accounts`. The last call may close
+     accounts of its own program; their data then probes as 0. */
+  const trjitt_gpu_call_t    *then;
+  uint32_t                    n_then;
 } trjitt_gpu_template_t;
 
 typedef struct {

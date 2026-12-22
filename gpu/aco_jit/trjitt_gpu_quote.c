@@ -18,7 +18,7 @@
 
 _Static_assert(sizeof(trjitt_gpu_receipt_t) == sizeof(aco_quote_result_t), "receipt layout");
 
-enum { MAX_PROGRAMS = 16, MAX_ROUNDS = 32, MAX_SIG = 67, CHILD_LIST = 32, N_FIXED = 5, PROFILE_LANES = 32 };
+enum { MAX_PROGRAMS = 16, MAX_ROUNDS = 32, MAX_SIG = 67, CHILD_LIST = 32, MAX_HIDDEN = 64, N_FIXED = 5, PROFILE_LANES = 32 };
 enum { P_TIER0, P_CRYPTO, P_CPI, P_SCHED, P_IO }; /* fixed pipelines */
 enum { KIND_PRIV, KIND_SHARED, KIND_COW };
 
@@ -51,8 +51,8 @@ typedef struct {
   uint32_t  ix_off, ix_len;
   uint32_t  n_regions;
   region_t *regions;          /* data pointers are not kept */
-  uint32_t  n_accts;
-  acct_t   *accts;
+  uint32_t  n_accts, n_hidden;
+  acct_t   *accts;            /* the call's accounts, then those only later top-level calls use */
   uint32_t  child_list, n_children;
   uint64_t  tag;                /* first 8 bytes of instruction data */
   int       is_root;
@@ -601,8 +601,19 @@ static uint32_t place_shared(trjitt_gpu_quote_t *q, const uint8_t *data, uint32_
   return w;
 }
 
+/* One account of an input region being serialized. Data comes from `data`, from an arena word
+   (`shared_word`), or from the caller's lane at run time (`from_caller`). */
+typedef struct {
+  acct_t         a;
+  uint64_t       lamports;
+  const uint8_t *data;
+  uint32_t       shared_word;
+  int            from_caller;
+} in_acct_t;
+
 /* What emitting a pattern needs besides the pattern itself */
 typedef struct {
+  const in_acct_t *hidden;  /* n_hidden of them */
   uint64_t        cu;
   const uint32_t *runs;       /* callee layouts: (callee word, caller word, count | flags) */
   uint32_t        n_runs;
@@ -638,6 +649,19 @@ static int emit_pattern(trjitt_gpu_quote_t *q, pattern_t *p, const pattern_extra
     }
     c->snap_word = priv;
     priv += 2u;
+  }
+  /* Lane words no input region maps: the later calls copy these accounts from here */
+  for (uint32_t h = 0; h < p->n_hidden; h++) {
+    acct_t *c = &p->accts[p->n_accts + h];
+    c->hdr_word = priv;
+    priv += 22u;
+    c->data_word = 0xffffffffu;
+    if (c->len && c->writable) { c->data_word = priv; priv += (c->len + 3u) / 4u; }
+    c->snap_word = priv;
+    priv += 2u;
+    if (c->len && !c->writable && !(c->shared_word = place_shared(q, x->hidden[h].data, c->len, 0u))) {
+      return fail(q, TRJITT_GPU_ERR_CAPACITY, "template_bytes is too small");
+    }
   }
   uint32_t chunks = (end + 63u) >> 6, dir_words = (chunks + 15u) / 16u * 4u + 4u;
   if (chunks >= 65536u || p->n_regions == 0 || p->n_regions > 254u) {
@@ -702,6 +726,15 @@ static int emit_pattern(trjitt_gpu_quote_t *q, pattern_t *p, const pattern_extra
     memcpy(tw(q, tab + 8u * a), e, sizeof(e));
     if (c->first == a) memcpy(tw(q, img + c->snap_word), tw(q, img + c->hdr_word + 18u), 8);
   }
+  for (uint32_t h = 0; h < p->n_hidden; h++) {
+    const acct_t *c = &p->accts[p->n_accts + h];
+    uint8_t *w = (uint8_t *)tw(q, img + c->hdr_word);
+    memcpy(w + 8, c->key, 32);
+    memcpy(w + 40, c->owner, 32);
+    memcpy(w + 72, &x->hidden[h].lamports, 8);
+    memcpy(tw(q, img + c->snap_word), &x->hidden[h].lamports, 8);
+    if (c->data_word != 0xffffffffu) memcpy(tw(q, img + c->data_word), x->hidden[h].data, c->len);
+  }
   if (x->n_runs) memcpy(tw(q, runs), x->runs, x->n_runs * 12u);
   if (x->n_sig) memcpy(tw(q, sig), x->sig, x->n_sig * 4u);
   uint32_t ph[4 * ACO_PATTERN_VECS] = {
@@ -728,16 +761,6 @@ static int emit_pattern(trjitt_gpu_quote_t *q, pattern_t *p, const pattern_extra
   q->pats[q->n_pats++] = *p;
   return TRJITT_GPU_OK;
 }
-
-/* One account of an input region being serialized. Data comes from `data`, from an arena word
-   (`shared_word`), or from the caller's lane at run time (`from_caller`). */
-typedef struct {
-  acct_t         a;
-  uint64_t       lamports;
-  const uint8_t *data;
-  uint32_t       shared_word;
-  int            from_caller;
-} in_acct_t;
 
 /* Serialize accounts and instruction data in the aligned ABI, as regions:
      - headers (with the bytes around them) are lane state the program may write, since AccountInfo
@@ -824,11 +847,76 @@ static int push_root(trjitt_gpu_quote_t *q, uint32_t pat, uint32_t *out) {
   return TRJITT_GPU_OK;
 }
 
+static void take_account(in_acct_t *in, const trjitt_gpu_account_t *s) {
+  memcpy(in->a.key, s->key, 32);
+  memcpy(in->a.owner, s->owner, 32);
+  in->a.len = s->data_len;
+  in->a.signer = s->is_signer != 0;
+  in->a.writable = s->is_writable != 0;
+  in->a.executable = s->executable != 0;
+  in->lamports = s->lamports;
+  in->data = s->data;
+}
+
+/* Index of `key` among a template's own accounts, then the hidden ones; UINT32_MAX when new */
+static uint32_t find_account(const trjitt_gpu_template_t *t, const in_acct_t *hidden, uint32_t n_hidden, const uint8_t key[32]) {
+  for (uint32_t i = 0; i < t->n_accounts; i++) if (memcmp(t->accounts[i].key, key, 32) == 0) return i;
+  for (uint32_t h = 0; h < n_hidden; h++) if (memcmp(hidden[h].a.key, key, 32) == 0) return t->n_accounts + h;
+  return UINT32_MAX;
+}
+
+/* The accounts only later calls use. A writable mention anywhere makes the account writable. */
+static int collect_hidden(trjitt_gpu_quote_t *q, const trjitt_gpu_template_t *t, in_acct_t *hidden, uint32_t *n_hidden) {
+  for (uint32_t c = 0; c < t->n_then; c++) {
+    const trjitt_gpu_call_t *call = &t->then[c];
+    if (call->program >= q->n_progs || call->data_len > 1024u || (call->data_len && !call->data) ||
+        call->n_accounts > MAX_SIG - 3u || (call->n_accounts && !call->accounts)) {
+      return fail(q, TRJITT_GPU_ERR_ARGS, "bad later call %u", c);
+    }
+    for (uint32_t j = 0; j < call->n_accounts; j++) {
+      const trjitt_gpu_account_t *s = &call->accounts[j];
+      uint32_t k = find_account(t, hidden, *n_hidden, s->key);
+      if (k == UINT32_MAX) {
+        if (*n_hidden == MAX_HIDDEN) return fail(q, TRJITT_GPU_ERR_CAPACITY, "more than %d accounts only later calls use", MAX_HIDDEN);
+        k = t->n_accounts + *n_hidden;
+        take_account(&hidden[(*n_hidden)++], s);
+      }
+      if (k >= t->n_accounts) hidden[k - t->n_accounts].a.writable |= s->is_writable != 0;
+    }
+  }
+  return TRJITT_GPU_OK;
+}
+
+static int layout_for(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *sig, const uint8_t *ix, uint32_t *out);
+
+/* Lay out the later calls and link them behind pattern `root` */
+static int chain_calls(trjitt_gpu_quote_t *q, uint32_t root, const trjitt_gpu_template_t *t, const in_acct_t *hidden, uint32_t n_hidden) {
+  uint32_t prev = root;
+  for (uint32_t c = 0; c < t->n_then; c++) {
+    const trjitt_gpu_call_t *call = &t->then[c];
+    uint32_t sig[MAX_SIG] = {call->program, call->data_len, call->n_accounts}, idx = 0;
+    static const uint8_t none[1];
+    for (uint32_t j = 0; j < call->n_accounts; j++) {
+      const trjitt_gpu_account_t *s = &call->accounts[j];
+      uint32_t k = find_account(t, hidden, n_hidden, s->key);
+      if (k < t->n_accounts && s->is_writable && !q->pats[root].accts[k].writable) {
+        return fail(q, TRJITT_GPU_ERR_ARGS, "later call %u writes an account its template has read-only", c);
+      }
+      sig[3 + j] = k | (s->is_signer ? 1u << 24 : 0u) | (s->is_writable ? 1u << 25 : 0u);
+    }
+    TRY(layout_for(q, root, sig, call->data_len ? call->data : none, &idx));
+    poke(q, 4u * q->pats[prev].vec + 10u, &q->pats[idx].vec, 1);
+    prev = idx;
+  }
+  return TRJITT_GPU_OK;
+}
+
 int trjitt_gpu_quote_prepare_template(trjitt_gpu_quote_t *q, const trjitt_gpu_template_t *t, uint32_t *out_template) {
   if (!q || !t || !out_template) return TRJITT_GPU_ERR_ARGS;
   uint32_t heap = t->heap_bytes ? t->heap_bytes : 32768u;
   if (t->program >= q->n_progs || (!t->regions && t->n_accounts && !t->accounts) || (t->data_len && !t->data && !t->regions) ||
-      t->n_accounts > 255u || t->compute_units > (uint64_t)INT64_MAX) {
+      t->n_accounts > 255u || t->compute_units > (uint64_t)INT64_MAX ||
+      (t->n_then && (!t->then || t->regions || q->o.call_levels < 2u))) {
     return fail(q, TRJITT_GPU_ERR_ARGS, "bad template");
   }
   pattern_t p = {.prog = t->program, .heap_bytes = heap, .is_root = 1};
@@ -861,14 +949,7 @@ int trjitt_gpu_quote_prepare_template(trjitt_gpu_quote_t *q, const trjitt_gpu_te
     for (uint32_t i = 0; i < t->n_accounts; i++) {
       const trjitt_gpu_account_t *s = &t->accounts[i];
       acct_t *a = &in[i].a;
-      memcpy(a->key, s->key, 32);
-      memcpy(a->owner, s->owner, 32);
-      a->len = s->data_len;
-      a->signer = s->is_signer != 0;
-      a->writable = s->is_writable != 0;
-      a->executable = s->executable != 0;
-      in[i].lamports = s->lamports;
-      in[i].data = s->data;
+      take_account(&in[i], s);
       a->first = i;
       for (uint32_t j = 0; j < i; j++) {
         if (memcmp(in[j].a.key, a->key, 32) == 0) { a->first = in[j].a.first; break; }
@@ -879,9 +960,25 @@ int trjitt_gpu_quote_prepare_template(trjitt_gpu_quote_t *q, const trjitt_gpu_te
       }
     }
     if (t->data_len) memcpy(&p.tag, t->data, t->data_len < 8u ? t->data_len : 8u);
-    rc = serialize(q, &p, in, t->n_accounts, t->data, t->data_len, &bytes);
+    in_acct_t *hidden = t->n_then ? (in_acct_t *)calloc(MAX_HIDDEN, sizeof(*hidden)) : NULL;
+    uint32_t n_hidden = 0;
+    rc = t->n_then && !hidden ? fail(q, TRJITT_GPU_ERR_NOMEM, "out of memory") : collect_hidden(q, t, hidden, &n_hidden);
+    if (rc == TRJITT_GPU_OK) rc = serialize(q, &p, in, t->n_accounts, t->data, t->data_len, &bytes);
     free(in);
+    if (rc == TRJITT_GPU_OK && n_hidden) {
+      acct_t *all = (acct_t *)realloc(p.accts, (t->n_accounts + n_hidden) * sizeof(*all));
+      if (all) p.accts = all; else rc = fail(q, TRJITT_GPU_ERR_NOMEM, "out of memory");
+      for (uint32_t h = 0; all && h < n_hidden; h++) all[t->n_accounts + h] = hidden[h].a;
+      p.n_hidden = n_hidden;
+      x.hidden = hidden;
+    }
     if (rc == TRJITT_GPU_OK) rc = emit_pattern(q, &p, &x, &idx);
+    if (rc == TRJITT_GPU_OK) {
+      p.regions = NULL; /* the context's from here on */
+      p.accts = NULL;
+      rc = chain_calls(q, idx, t, hidden, n_hidden);
+    }
+    free(hidden);
   }
   free(bytes);
   if (rc != TRJITT_GPU_OK) { free(p.regions); free(p.accts); return rc; }
@@ -899,19 +996,20 @@ int trjitt_gpu_quote_new_slot(trjitt_gpu_quote_t *q, const uint8_t clock[40], co
   return TRJITT_GPU_OK;
 }
 
-/* The callee layout for signature `sig` (program, data length, metas) under pattern `parent` */
-static int build_layout(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *sig) {
+/* The input layout of a call `sig` (program, data length, metas) on accounts of pattern `parent`: a
+   CPI, or with its instruction data given, a later top-level call */
+static int layout_for(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *sig, const uint8_t *ix, uint32_t *out) {
   uint32_t prog = sig[0], len = sig[1], n = sig[2];
   if (prog >= q->n_progs || len > 1024u || n > MAX_SIG - 3u) return fail(q, TRJITT_GPU_ERR_STUCK, "malformed layout request");
-  if (q->pats[parent].n_children == CHILD_LIST) {
-    return fail(q, TRJITT_GPU_ERR_CAPACITY, "one template makes more than %d distinct kinds of CPI", CHILD_LIST);
-  }
   in_acct_t in[MAX_SIG];
   memset(in, 0, sizeof(in));
   const acct_t *pa = q->pats[parent].accts;
   for (uint32_t i = 0; i < n; i++) {
     uint32_t k = sig[3 + i] & 0xffffffu;
-    if (k >= q->pats[parent].n_accts) return fail(q, TRJITT_GPU_ERR_STUCK, "malformed layout request");
+    if (k >= q->pats[parent].n_accts + (ix ? q->pats[parent].n_hidden : 0u)) return fail(q, TRJITT_GPU_ERR_STUCK, "malformed layout request");
+    if (pa[k].len && pa[k].data_word == 0xffffffffu && !pa[k].shared_word) {
+      return fail(q, TRJITT_GPU_ERR_ARGS, "a call uses an account whose data lives in overlay lines");
+    }
     in[i].a = pa[k];
     in[i].a.signer = (sig[3 + i] >> 24) & 1u;
     in[i].a.writable = (sig[3 + i] >> 25) & 1u;
@@ -928,7 +1026,7 @@ static int build_layout(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *
   }
   pattern_t p = {.prog = prog, .heap_bytes = q->pats[parent].heap_bytes};
   uint8_t *bytes = NULL;
-  int rc = serialize(q, &p, in, n, NULL, len, &bytes);
+  int rc = serialize(q, &p, in, n, ix, len, &bytes);
   if (rc != TRJITT_GPU_OK) return rc;
   /* Lane words are assigned in emit_pattern; lay them out here the same way to name the runs */
   uint32_t priv = 0, runs[4 * MAX_SIG * 3], nr = 0, idx = 0;
@@ -961,6 +1059,16 @@ static int build_layout(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *
   rc = emit_pattern(q, &p, &x, &idx);
   free(bytes);
   if (rc != TRJITT_GPU_OK) { free(p.regions); free(p.accts); return rc; }
+  *out = idx;
+  return TRJITT_GPU_OK;
+}
+
+static int build_layout(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *sig) {
+  if (q->pats[parent].n_children == CHILD_LIST) {
+    return fail(q, TRJITT_GPU_ERR_CAPACITY, "one template makes more than %d distinct kinds of CPI", CHILD_LIST);
+  }
+  uint32_t idx = 0;
+  TRY(layout_for(q, parent, sig, NULL, &idx));
   pattern_t *par = &q->pats[parent];
   poke(q, par->child_list + par->n_children, &q->pats[idx].vec, 1);
   par->n_children++;

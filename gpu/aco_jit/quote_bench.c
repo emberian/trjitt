@@ -842,6 +842,64 @@ static void run_system_transfers(void) {
   trjitt_gpu_quote_close(g_q);
 }
 
+/* A second top-level call: what it inherits, and the ways it may and may not close an account.
+   Account 0 (8 bytes of data, 700 lamports) belongs to the second program, account 1 to the first,
+   account 2 only the second call has. */
+static void run_later_calls(void) {
+  open_q(2, 65536, 32768, 1, 64);
+  enum { LAM0 = 8 + 72, OWN0 = 8 + 40, LEN0 = 8 + 80, A1 = 8 + 88 + 8 + 10240 + 8, LAM1 = A1 + 72 };
+#define ST0(off) {0x7a, R(1, 0), (off), 0}
+#define CLOSE ST0(LAM0), ST0(OWN0), ST0(OWN0 + 8), ST0(OWN0 + 16), ST0(OWN0 + 24), ST0(LEN0)
+#define PAY(extra) {0x79, R(3, 1), LAM0, 0}, {0x79, R(4, 1), LAM1, 0}, {0x0f, R(4, 3), 0, 0}, {0x07, R(4, 0), 0, (extra)}, {0x7b, R(1, 4), LAM1, 0}
+#define RET(v) {0xb7, 0, 0, (v)}, {0x95, 0, 0, 0}
+  const ins_t set_return[] = {{0xb7, R(2, 0), 0, 8}, {0x85, R(0, 15), 0, (int32_t)sys_hash("sol_set_return_data")}, RET(0)};
+  const ins_t fails[] = {RET(5)};
+  const ins_t quiet[] = {RET(0)}, closes[] = {PAY(0), CLOSE, RET(0)}, burns[] = {CLOSE, RET(0)}, mints[] = {PAY(1), CLOSE, RET(0)};
+  const ins_t keeps[] = {ST0(OWN0), ST0(OWN0 + 8), ST0(OWN0 + 16), ST0(OWN0 + 24), ST0(LEN0), RET(0)};
+  const ins_t gives[] = {PAY(0), CLOSE, {0x7a, R(1, 0), OWN0, 1}, RET(0)};
+#define P(c) (c), sizeof(c) / sizeof(ins_t)
+  const struct { const char *name; const ins_t *first; size_t n1; const ins_t *then; size_t n2; uint32_t status; uint64_t r0; int64_t used; uint32_t ret; uint64_t data, to; } k[] = {
+      {"return data of the first call is gone after the second", P(set_return), P(quiet), 0, 0, -1, 0, 77, 300},
+      {"the first call fails: the second does not run", P(fails), P(closes), 0, 5, 2, 0, 77, 300},
+      {"the second call fails", P(quiet), P(fails), 10, 5, 4, 0, 77, 300},
+      {"closes its account to another: the data reads as zero", P(quiet), P(closes), 0, 0, 15, 0, 0, 1000},
+      {"closes it and the lamports vanish", P(quiet), P(burns), TRJITT_GPU_NEEDS_CPU, 0, -1, 0, 0, 0},
+      {"closes it and pays out one lamport too many", P(quiet), P(mints), TRJITT_GPU_NEEDS_CPU, 0, -1, 0, 0, 0},
+      {"gives it up but leaves lamports in it", P(quiet), P(keeps), TRJITT_GPU_NEEDS_CPU, 0, -1, 0, 0, 0},
+      {"empties it for an owner that is not System", P(quiet), P(gives), TRJITT_GPU_NEEDS_CPU, 0, -1, 0, 0, 0},
+  };
+  uint8_t elf[2048];
+  for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+    uint8_t id[2][32] = {{5, (uint8_t)i, 1}, {5, (uint8_t)i, 2}}, data[8] = {77};
+    uint32_t p[2];
+    Q(trjitt_gpu_quote_add_program(g_q, elf, tiny_elf(elf, k[i].first, k[i].n1), id[0], &p[0]));
+    Q(trjitt_gpu_quote_add_program(g_q, elf, tiny_elf(elf, k[i].then, k[i].n2), id[1], &p[1]));
+    trjitt_gpu_account_t a[3];
+    memset(a, 0, sizeof(a));
+    for (int j = 0; j < 3; j++) { a[j].key[0] = (uint8_t)(j + 1); a[j].is_writable = 1; }
+    memcpy(a[0].owner, id[1], 32); memcpy(a[1].owner, id[0], 32);
+    a[0].lamports = 700; a[1].lamports = 300; a[2].lamports = 9;
+    a[0].data = data; a[0].data_len = 8;
+    trjitt_gpu_call_t then = {.program = p[1], .accounts = a, .n_accounts = 3};
+    trjitt_gpu_template_t tt = {.program = p[0], .compute_units = 5000, .accounts = a, .n_accounts = 2, .then = &then, .n_then = 1};
+    trjitt_gpu_quote_req_t rq = {0};
+    trjitt_gpu_receipt_t rc;
+    Q(trjitt_gpu_quote_prepare_template(g_q, &tt, &rq.tmpl));
+    uint32_t pr[4] = {trjitt_gpu_quote_account_offset(g_q, rq.tmpl, 0), trjitt_gpu_quote_account_offset(g_q, rq.tmpl, 1) - 16,
+                      TRJITT_GPU_NO_PROBE, TRJITT_GPU_NO_PROBE};
+    Q(trjitt_gpu_quote_set_probes(g_q, rq.tmpl, pr));
+    Q(trjitt_gpu_quote_submit(g_q, &rq, 1, &rc, NULL));
+    if (rc.status != k[i].status || (k[i].status != TRJITT_GPU_NEEDS_CPU && (rc.r0 != k[i].r0 || rc.return_data_len != k[i].ret)) ||
+        (k[i].used >= 0 && 5000 - rc.units_left != k[i].used) || (!rc.status && (rc.probe[0] != k[i].data || rc.probe[1] != k[i].to))) {
+      DIE("later call, %s: status %u r0 %" PRIu64 " used %" PRId64 " return %u data %" PRIu64 " lamports %" PRIu64, k[i].name, rc.status, rc.r0,
+          5000 - rc.units_left, rc.return_data_len, rc.probe[0], rc.probe[1]);
+    }
+    printf("[LIMIT] later call | %-55s -> status %u\n", k[i].name, rc.status);
+    if (i == 6) { trjitt_gpu_quote_close(g_q); open_q(2, 65536, 32768, 1, 64); } /* 16 programs at most */
+  }
+  trjitt_gpu_quote_close(g_q);
+}
+
 static void suite_limits(void) {
   const uint64_t text = 0x100000000ull + TEXT_AT;
   const int32_t poseidon = (int32_t)sys_hash("sol_poseidon");
@@ -870,6 +928,7 @@ static void suite_limits(void) {
   run_reset_sweep();
   run_account_checks();
   run_system_transfers();
+  run_later_calls();
 }
 
 int main(int argc, char **argv) {

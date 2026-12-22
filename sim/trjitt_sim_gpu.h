@@ -4,8 +4,9 @@
  * The library is opened at run time, so the engine neither links nor needs Vulkan. A batch varies
  * one instruction of one transaction. The instructions before it are the same in every quote: a
  * CPU worker runs them once and the accounts they leave become the GPU template. The varied
- * instruction, CPIs included, runs on the GPU. What may follow it is ComputeBudget instructions
- * and System transfers out of one account, whose outcome follows from that account's balance.
+ * instruction, CPIs included, runs on the GPU, and so do the program instructions after it (closing
+ * a wrapped-SOL account after a swap, say). System transfers out of one account may come last, and
+ * ComputeBudget instructions anywhere: their outcome follows from that account's balance.
  *
  * A quote is answered here only when the receipt proves the outcome: the program returned (r0
  * zero, or its own error code) and nothing asked for a CPU. Every other quote is left to the
@@ -28,6 +29,7 @@ typedef struct SimGpuApi {
 } SimGpuApi;
 
 #define SIM_GPU_MAX_PROGRAMS  16U      /* the library's */
+#define SIM_GPU_MAX_CALLS     8U       /* program instructions after the varied one */
 #define SIM_GPU_MAX_TEMPLATES 1024U
 #define SIM_GPU_POOR_AFTER    1024U    /* quotes a template is judged by */
 
@@ -46,8 +48,10 @@ typedef struct SimGpuTemplate {
     uint32_t    ix;
     SimGpuValue src, dst, withheld;
     uint64_t    dst_before;            /* in the snapshot, as `amount_out_delta` counts */
-    /* The instructions after `ix`: 150 units each, and transfers out of one account */
+    /* The instructions after `ix` the GPU does not run: 150 units each, and transfers out of one
+     * account. `returns` when none of them follows the last one it does run. */
     uint32_t    n_tail;
+    int         returns;
     SimGpuValue payer;
     uint64_t    payer_needs;           /* lamports the transfers require it to hold */
     uint64_t    ran, fell_back;
@@ -190,8 +194,28 @@ static void sim_gpu_key(const TrjittSimTx *tx, const SimParsedTx *pt, uint32_t i
     sim_sha256_final(&h, key);
 }
 
-/* A u64 of transaction account `ti` after the varied instruction: a probe if that instruction may
- * write the account, else what the account holds before it. Lengths cannot change on the GPU. */
+/* Whether a program instruction after `ix` may write account `ti` that instruction `ix` does not
+ * have: a receipt cannot report such an account. */
+static int sim_gpu_out_of_reach(const TrjittSimWorker *w, const TrjittSimTx *tx, const SimParsedTx *pt,
+                                uint32_t ix, uint32_t ti) {
+    const TrjittSimCompiledIx *ci = &tx->instructions[ix];
+    if (!pt->wr[ti]) return 0;
+    for (uint32_t j = 0U; j < ci->accounts_len; j++) {
+        if (w->tx_acct_ids[ci->accounts[j]] == w->tx_acct_ids[ti]) return 0;
+    }
+    for (uint32_t i = ix + 1U; i < tx->instructions_len; i++) {
+        const TrjittSimCompiledIx *c = &tx->instructions[i];
+        if (memcmp(pt->keys[c->program_id_index], SIM_SYSTEM_PROGRAM_ID, 32U) == 0) continue;
+        for (uint32_t j = 0U; j < c->accounts_len; j++) {
+            if (w->tx_acct_ids[c->accounts[j]] == w->tx_acct_ids[ti]) return 1;
+        }
+    }
+    return 0;
+}
+
+/* A u64 of transaction account `ti` at the end: a probe if the varied instruction has the account
+ * writable, else what it holds before. Lengths change on the GPU only when an account is closed,
+ * and that reads as zeros on both sides. */
 static SimGpuValue sim_gpu_value(const SimGpu *g, const TrjittSimWorker *w, const SimParsedTx *pt,
                                  const TrjittSimCompiledIx *ci, uint32_t tmpl, uint32_t ti,
                                  uint32_t off, uint32_t offsets[4], uint32_t *n) {
@@ -209,16 +233,27 @@ static SimGpuValue sim_gpu_value(const SimGpu *g, const TrjittSimWorker *w, cons
     return v;
 }
 
-/* The instructions after the varied one. 0 when their outcome is known from one balance. */
-static int sim_gpu_tail(SimGpu *g, const TrjittSimWorker *w, const TrjittSimTx *tx, const SimParsedTx *pt,
-                        SimGpuTemplate *t, uint32_t offsets[4], uint32_t *n) {
+/* The instructions after the varied one: program calls for the GPU in `calls`, and closed-form ones.
+ * 0 when that covers them. */
+static int sim_gpu_tail(const TrjittSimEngine *eng, const TrjittSimWorker *w, const TrjittSimTx *tx,
+                        const SimParsedTx *pt, SimGpuTemplate *t, uint32_t calls[SIM_GPU_MAX_CALLS],
+                        uint32_t *n_calls, uint32_t *out_payer) {
     uint32_t payer = UINT32_MAX;
     uint64_t spent = 0ULL;
-    t->payer = (SimGpuValue){ -1, UINT64_MAX };
+    t->payer   = (SimGpuValue){ -1, UINT64_MAX };
+    t->returns = 1;
     for (uint32_t i = t->ix + 1U; i < tx->instructions_len; i++) {
         const TrjittSimCompiledIx *ci = &tx->instructions[i];
         const uint8_t *pid = pt->keys[ci->program_id_index];
+        if (sim_snap_lookup_prog(eng->snap, pid) >= 0) {
+            /* The payer's balance is known at the end, so nothing may move it after a transfer. */
+            if (payer != UINT32_MAX || *n_calls == SIM_GPU_MAX_CALLS) return -1;
+            calls[(*n_calls)++] = i;
+            t->returns = 1;
+            continue;
+        }
         t->n_tail++;
+        t->returns = 0;
         if (memcmp(pid, SIM_COMPUTE_BUDGET_ID, 32U) == 0) continue;
         if (memcmp(pid, SIM_SYSTEM_PROGRAM_ID, 32U) != 0 || ci->accounts_len < 2U || ci->data_len < 12U ||
             sim_rd32_le(ci->data) != 2U) {
@@ -231,13 +266,14 @@ static int sim_gpu_tail(SimGpu *g, const TrjittSimWorker *w, const TrjittSimTx *
         sim_read_acct_meta(w, w->tx_acct_ids[to], NULL, NULL, NULL, NULL, NULL, &exec_to);
         if ((payer != UINT32_MAX && payer != from) || !pt->sig[from] || !pt->wr[from] || !pt->wr[to] ||
             exec_from || exec_to || len != 0ULL || memcmp(owner, SIM_SYSTEM_PROGRAM_ID, 32U) != 0 ||
-            __builtin_add_overflow(spent, amount, &need)) {
+            sim_gpu_out_of_reach(w, tx, pt, t->ix, from) || __builtin_add_overflow(spent, amount, &need)) {
             return -1;
         }
         payer = from;
         if (need > t->payer_needs) t->payer_needs = need;
         if (from != to) spent = need;
     }
+    *out_payer = payer;
     if (payer == UINT32_MAX) return 0;
     /* No receiver can overflow while all lamports of the transaction fit in 63 bits. */
     uint64_t total = 0ULL, lamports = 0ULL;
@@ -246,14 +282,42 @@ static int sim_gpu_tail(SimGpu *g, const TrjittSimWorker *w, const TrjittSimTx *
         if (__builtin_add_overflow(total, lamports, &total) || (total >> 63) != 0ULL) return -1;
     }
     sim_read_acct_meta(w, w->tx_acct_ids[payer], NULL, NULL, &t->payer.constant, NULL, NULL, NULL);
-    const TrjittSimCompiledIx *ci = &tx->instructions[t->ix];
-    for (uint32_t j = 0U; j < ci->accounts_len; j++) {
-        if (w->tx_acct_ids[ci->accounts[j]] != w->tx_acct_ids[payer]) continue;
-        t->payer.probe = (int)*n;
-        offsets[(*n)++] = g->api.account_offset(g->q, t->id, j) - 16U; /* lamports, before length and data */
-        break;
-    }
     return 0;
+}
+
+/* An instruction's accounts as worker `w` holds them, and its program and callees in the context.
+ * Returns the program's index, -1 when the GPU cannot take the call, -2 when the context is full.
+ * `*out` and the copies in `owned` are the caller's to free, also on failure. */
+static int sim_gpu_accounts(SimGpu *g, const TrjittSimEngine *eng, const TrjittSimWorker *w, const SimParsedTx *pt,
+                            const TrjittSimCompiledIx *ci, trjitt_gpu_account_t **out, uint8_t **owned) {
+    const uint32_t n = ci->accounts_len;
+    const int32_t top = sim_snap_lookup_prog(eng->snap, pt->keys[ci->program_id_index]);
+    if (top < 0) return -1;
+    const int prog = sim_gpu_program(g, &eng->snap->progs[top]);
+    if (prog < 0) return -2;
+    trjitt_gpu_account_t *a = (trjitt_gpu_account_t *)calloc(n ? n : 1U, sizeof(*a));
+    *out = a;
+    if (!a) return -1;
+    for (uint32_t j = 0U; j < n; j++) {
+        const uint32_t ti = ci->accounts[j], id = w->tx_acct_ids[ti];
+        uint64_t len = 0ULL, rent_epoch = 0ULL;
+        sim_read_acct_meta(w, id, a[j].key, a[j].owner, &a[j].lamports, &len, &rent_epoch, &a[j].executable);
+        a[j].is_signer   = pt->sig[ti];
+        a[j].is_writable = pt->wr[ti];
+        a[j].data_len    = (uint32_t)len;
+        if (rent_epoch != UINT64_MAX || (a[j].executable && a[j].is_writable)) return -1;
+        const SimAcctRec *rec = (id & 0x80000000U) ? NULL : sim_snap_acct(w->snap, id);
+        if (rec && rec->data_len == len && !sim_cow_acct_find((TrjittSimWorker *)(uintptr_t)w, id)) {
+            a[j].data = rec->data;
+        } else if (len > 0ULL) {
+            if (!owned[ti] && !(owned[ti] = (uint8_t *)malloc((size_t)len))) return -1;
+            sim_cow_read_acct_bytes(w, id, 0ULL, owned[ti], (size_t)len);
+            a[j].data = owned[ti];
+        }
+        const int32_t callee = a[j].executable ? sim_snap_lookup_prog(eng->snap, a[j].key) : -1;
+        if (callee >= 0 && sim_gpu_program(g, &eng->snap->progs[callee]) < 0) return -2;
+    }
+    return prog;
 }
 
 /* 0: `t` is usable. -1: this call stays on the CPU. -2: the context is full or holds another
@@ -262,9 +326,6 @@ static int sim_gpu_build(SimGpu *g, TrjittSimEngine *eng, const TrjittSimTx *tx,
                          const TrjittSimQuotePatch *want, SimGpuTemplate *t) {
     TrjittSimWorker *w = eng->workers[0];
     const TrjittSimCompiledIx *ci = &tx->instructions[t->ix];
-    const int32_t top = sim_snap_lookup_prog(eng->snap, pt->keys[ci->program_id_index]);
-    if (top < 0) return -1;
-    if (sim_gpu_program(g, &eng->snap->progs[top]) < 0) return -2;
 
     /* The instructions before it, once */
     TrjittSimTx     before = *tx;
@@ -277,36 +338,28 @@ static int sim_gpu_build(SimGpu *g, TrjittSimEngine *eng, const TrjittSimTx *tx,
     trjitt_sim_result_clear(&res);
     if (failed) return -1;
 
-    const uint32_t n = ci->accounts_len;
-    int rc = -1;
-    trjitt_gpu_account_t *a = (trjitt_gpu_account_t *)calloc(n ? n : 1U, sizeof(*a));
-    uint8_t **owned = (uint8_t **)calloc(n ? n : 1U, sizeof(*owned));
-    if (!a || !owned) goto done;
-    for (uint32_t j = 0U; j < n; j++) {
-        const uint32_t ti = ci->accounts[j], id = w->tx_acct_ids[ti];
-        uint64_t len = 0ULL, rent_epoch = 0ULL;
-        sim_read_acct_meta(w, id, a[j].key, a[j].owner, &a[j].lamports, &len, &rent_epoch, &a[j].executable);
-        a[j].is_signer   = pt->sig[ti];
-        a[j].is_writable = pt->wr[ti];
-        a[j].data_len    = (uint32_t)len;
-        if (rent_epoch != UINT64_MAX || (a[j].executable && a[j].is_writable)) goto done;
-        const SimAcctRec *rec = (id & 0x80000000U) ? NULL : sim_snap_acct(w->snap, id);
-        if (rec && rec->data_len == len && !sim_cow_acct_find(w, id)) {
-            a[j].data = rec->data;
-        } else if (len > 0ULL) {
-            if (!(owned[j] = (uint8_t *)malloc((size_t)len))) goto done;
-            sim_cow_read_acct_bytes(w, id, 0ULL, owned[j], (size_t)len);
-            a[j].data = owned[j];
-        }
-        const int32_t callee = a[j].executable ? sim_snap_lookup_prog(eng->snap, a[j].key) : -1;
-        if (callee >= 0 && sim_gpu_program(g, &eng->snap->progs[callee]) < 0) { rc = -2; goto done; }
+    uint32_t calls[SIM_GPU_MAX_CALLS], n_calls = 0U, payer = UINT32_MAX;
+    if (w->tx_cu_remaining <= 0 || sim_gpu_tail(eng, w, tx, pt, t, calls, &n_calls, &payer) != 0) return -1;
+    if ((want->probe_src_acct != 0xFFU && sim_gpu_out_of_reach(w, tx, pt, t->ix, want->probe_src_acct)) ||
+        (want->probe_dst_acct != 0xFFU && sim_gpu_out_of_reach(w, tx, pt, t->ix, want->probe_dst_acct))) {
+        return -1;
     }
-    if (w->tx_cu_remaining <= 0) goto done;
-    const trjitt_gpu_template_t tt = {
-        .program = (uint32_t)sim_gpu_program(g, &eng->snap->progs[top]),
-        .compute_units = (uint64_t)w->tx_cu_remaining, .heap_bytes = pt->heap_bytes,
-        .accounts = a, .n_accounts = n, .data = ci->data, .data_len = ci->data_len
+    trjitt_gpu_account_t *accounts[1U + SIM_GPU_MAX_CALLS] = { NULL };
+    uint8_t              *owned[TRJITT_SIM_MAX_TX_ACCOUNTS] = { NULL };
+    trjitt_gpu_call_t     then[SIM_GPU_MAX_CALLS];
+    int rc = sim_gpu_accounts(g, eng, w, pt, ci, &accounts[0], owned);
+    trjitt_gpu_template_t tt = {
+        .program = (uint32_t)rc, .compute_units = (uint64_t)w->tx_cu_remaining, .heap_bytes = pt->heap_bytes,
+        .accounts = accounts[0], .n_accounts = ci->accounts_len, .data = ci->data, .data_len = ci->data_len,
+        .then = then, .n_then = n_calls
     };
+    for (uint32_t c = 0U; c < n_calls && rc >= 0; c++) {
+        const TrjittSimCompiledIx *ti = &tx->instructions[calls[c]];
+        rc = sim_gpu_accounts(g, eng, w, pt, ti, &accounts[1U + c], owned);
+        then[c] = (trjitt_gpu_call_t){ (uint32_t)rc, accounts[1U + c], ti->accounts_len, ti->data, ti->data_len };
+    }
+    if (rc < 0) goto done;
+    rc = -1;
     int gr = g->api.prepare_template(g->q, &tt, &t->id);
     if (gr != TRJITT_GPU_OK) {
         rc = (gr == TRJITT_GPU_ERR_CAPACITY) ? -2 : -1;
@@ -330,13 +383,17 @@ static int sim_gpu_build(SimGpu *g, TrjittSimEngine *eng, const TrjittSimTx *tx,
             t->withheld = sim_gpu_value(g, w, pt, ci, t->id, want->probe_dst_acct, want->withheld_offset, offsets, &np);
         }
     }
-    if (sim_gpu_tail(g, w, tx, pt, t, offsets, &np) != 0) goto done;
+    for (uint32_t j = 0U; payer != UINT32_MAX && j < ci->accounts_len; j++) {
+        if (w->tx_acct_ids[ci->accounts[j]] != w->tx_acct_ids[payer]) continue;
+        t->payer.probe = (int)np;
+        offsets[np++]  = g->api.account_offset(g->q, t->id, j) - 16U; /* lamports, before length and data */
+        break;
+    }
     if (np > 0U && g->api.set_probes(g->q, t->id, offsets) != TRJITT_GPU_OK) goto done;
     rc = 0;
 done:
-    for (uint32_t j = 0U; owned && j < n; j++) free(owned[j]);
-    free(owned);
-    free(a);
+    for (uint32_t i = 0U; i < TRJITT_SIM_MAX_TX_ACCOUNTS; i++) free(owned[i]);
+    for (uint32_t c = 0U; c <= n_calls; c++) free(accounts[c]);
     return rc;
 }
 
@@ -389,11 +446,16 @@ static int sim_gpu_reserve(SimGpu *g, size_t n) {
     return 0;
 }
 
-/* The instruction a batch varies: the first patch's, or with no patches the last sBPF one. */
+/* The instruction a batch varies: the first patch's. When none changes anything, the one the first
+ * quote names if that is a program's, else the last program instruction. */
 static uint32_t sim_gpu_varied_ix(const TrjittSimEngine *eng, const TrjittSimTx *tx, const SimParsedTx *pt,
                                   const TrjittSimQuotePatch *patches, size_t count) {
     for (size_t i = 0U; i < count; i++) {
         if (patches[i].data_len != 0U) return patches[i].ix_index;
+    }
+    if (patches[0].ix_index < tx->instructions_len &&
+        sim_snap_lookup_prog(eng->snap, pt->keys[tx->instructions[patches[0].ix_index].program_id_index]) >= 0) {
+        return patches[0].ix_index;
     }
     for (uint32_t i = tx->instructions_len; i-- > 0U;) {
         if (sim_snap_lookup_prog(eng->snap, pt->keys[tx->instructions[i].program_id_index]) >= 0) return i;
@@ -438,7 +500,7 @@ static int sim_gpu_answer(const SimGpuTemplate *t, const SimParsedTx *pt, const 
 #undef SIM_GPU_READ
     out->units_consumed = (uint64_t)pt->cu_limit - left;
     /* Every instruction starts by clearing the return data. */
-    if ((r->r0 != 0ULL || t->n_tail == 0U) && r->return_data_len >= 8U) out->return_data_u64 = r->return_data;
+    if ((r->r0 != 0ULL || t->returns) && r->return_data_len >= 8U) out->return_data_u64 = r->return_data;
     return 0;
 }
 

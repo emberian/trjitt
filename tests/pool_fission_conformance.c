@@ -24,11 +24,16 @@
  *   FISSION_PAYER_SOL (the fee payer's balance; the captured one pays for 50,000 transactions)
  *   FISSION_ADVERSARIAL (0; P: P percent of the transactions, one user each, name a wrong account or
  *                   an account with wrong contents: see `Attack`)
- *   FISSION_OWN_PAYER (0; 1: every transaction has a fee payer of its own, one in 16 of them too poor)
+ *   FISSION_OWN_PAYER (0; 1: every transaction has a fee payer of its own, one in 16 of them too poor;
+ *                   2: all with the same balance)
  *   FISSION_WARM (0; K: the measured batch is the one after K others on the same engine, on cold caches)
  *   FISSION_NATIVE (0: native code; 1: interpret every tape; 2: run both and compare)
  *   FISSION_CLAIM_ANY (0; 1: with FISSION_INTRINSICS, claim callees that fail the test too)
  *   FISSION_MIN_MEMBERS (0: the engine's default; how many transactions a recorded path has to be good for)
+ *   FISSION_CERTIFY (0; 1: full executions go through a caller's hook, which also confirms every recorded path once;
+ *                   2: and every transaction on one)
+ *   FISSION_DOUBT (0; 1: with FISSION_CERTIFY, the hook denies some of the paths it is asked to confirm)
+ *   FISSION_EXTERNAL (0; 1: the engine runs on threads of the test, not its own)
  *   FISSION_PDA_CASES (20000: derivations the address solver is tested on first)
  *   FISSION_SHAPES (0; 1: print the tapes)   FISSION_DUMP (file to write the reduce problem to)
  */
@@ -43,6 +48,7 @@
 #pragma GCC diagnostic pop
 
 #include <inttypes.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +73,38 @@ static uint64_t rng(void) {
     return z ^ (z >> 31);
 }
 static uint32_t env_u(const char *name, uint32_t dflt) { const char *v = getenv(name); return v ? (uint32_t)strtoul(v, NULL, 10) : dflt; }
+
+/* A caller that executes in full itself: here with simulation workers of its own. */
+typedef struct Host { const TrjittSimSnapshot *snap; const TrjittSimTx *txs; TrjittSimOptions sim; TrjittSimWorker *wk[256]; TrjittSimResult *res[256]; int confirming, doubt; uint64_t calls, denied; } Host;
+static int host_execute(void *user, uint32_t thread, size_t tx, const TrjittSimAccountUpdate *state, size_t n_state, TrjittFissionRun *out) {
+    Host *h = (Host *)user;
+    uint8_t req[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
+    const TrjittSimTx *t = &h->txs[tx];
+    TrjittSimOptions o = h->sim;
+    uint32_t n = 0U;
+    for (uint32_t a = 0U; a < t->static_accounts_len; a++) {
+        const uint32_t ns = t->num_required_signatures;
+        if (a < ns - t->num_readonly_signed || (a >= ns && a < (uint32_t)t->static_accounts_len - t->num_readonly_unsigned)) memcpy(req[n++], t->static_accounts[a], 32U);
+    }
+    o.requested_accounts = (const uint8_t (*)[32])req; o.requested_accounts_len = n;
+    if (!h->wk[thread]) h->wk[thread] = trjitt_sim_worker_new(h->snap);
+    if (!h->res[thread]) h->res[thread] = (TrjittSimResult *)calloc(1U, sizeof(TrjittSimResult));
+    TrjittSimResult *res = h->res[thread];
+    if (!h->wk[thread] || !res) return -1;
+    trjitt_sim_result_clear(res);
+    if (trjitt_sim_transaction_with_state(h->wk[thread], t, &o, state, n_state, res) != 0) return -1;
+    out->err = res->err; out->units_consumed = res->units_consumed; out->fee_lamports = res->fee_lamports;
+    if (res->post_accounts) { out->n_post = n; memcpy(out->post, res->post_accounts, n * sizeof(out->post[0])); }
+    __atomic_fetch_add(&h->calls, 1ULL, __ATOMIC_RELAXED);
+    out->tag = (uint32_t)tx + 1U;
+    if (h->confirming && h->doubt && tx % 3U == 0U && out->n_post) {
+        out->post[n - 1U].lamports++; out->post[n - 1U].exists = 1U;
+        __atomic_fetch_add(&h->denied, 1ULL, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+typedef struct Helper { TrjittFissionBatch *b; uint32_t tid; pthread_t th; } Helper;
+static void *helper_main(void *p) { Helper *h = (Helper *)p; trjitt_fission_serve(h->b, h->tid); return NULL; }
 
 /* ---- program addresses ---------------------------------------------------------------------- */
 
@@ -388,7 +426,7 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
             for (uint32_t k = 0U; k < 4U; k++) put64(key + 8U * k, sm64(&attack_state));
             TrjittSimAccountUpdate *u = &ch[n_ch++];
             u->pubkey = key; u->owner = SYSTEM; u->rent_epoch = UINT64_MAX;
-            u->lamports = (sm64(&attack_state) % 16ULL == 0ULL) ? 1000ULL + sm64(&attack_state) % 3000ULL : 100000000ULL + sm64(&attack_state) % 100000000ULL;
+            u->lamports = (own_payer == 2) ? 1000000000ULL : (sm64(&attack_state) % 16ULL == 0ULL) ? 1000ULL + sm64(&attack_state) % 3000ULL : 100000000ULL + sm64(&attack_state) % 100000000ULL;
             memcpy(t->keys[0], key, 32U);
         }
         memcpy(t->ixs, src->instructions, (size_t)src->instructions_len * sizeof(TrjittSimCompiledIx));
@@ -573,7 +611,7 @@ static int dump_reduce(const char *path, const TrjittFissionBatch *b, size_t n_t
 }
 
 static const char *bail_name(uint32_t b) {
-    static const char *const N[] = { "none", "tape", "foreign-write", "shared-meta", "poison", "lookup-table", "builtin", "params", "outs", "engine", "alias", "not-here", "too-few" };
+    static const char *const N[] = { "none", "tape", "foreign-write", "shared-meta", "poison", "lookup-table", "builtin", "params", "outs", "engine", "alias", "not-here", "too-few", "asked", "rent", "contradicted" };
     return b < sizeof(N) / sizeof(N[0]) ? N[b] : "?";
 }
 
@@ -805,8 +843,23 @@ int main(int argc, char **argv) {
         trjitt_fission_free(sb);
         fo.intrinsics = &intr;
     }
+    static Host host;
+    host.snap = w.snap; host.txs = w.sim_txs; host.sim = opts; host.doubt = (int)env_u("FISSION_DOUBT", 0U);
+    fo.certify = env_u("FISSION_CERTIFY", 0U);
+    if (fo.certify) { fo.execute = host_execute; fo.execute_user = &host; }
+    static Helper helper[256];
+    if (env_u("FISSION_EXTERNAL", 0U)) fo.external_threads = 1U;
     TrjittFissionBatch *b = NULL;
-    if (env_u("FISSION_WARM", 0U)) {
+    if (fo.external_threads) {
+        b = trjitt_fission_new(NULL, NULL, 0U, &fo);
+        if (!b) return 2;
+        /* let the threads in and out once before the batch */
+        for (int k = 0; k < 2; k++) {
+            trjitt_fission_open(b);
+            for (uint32_t t = 1U; t < fo.threads; t++) { helper[t] = (Helper){ b, t, 0 }; if (pthread_create(&helper[t].th, NULL, helper_main, &helper[t]) != 0) return 2; }
+            if (k == 0) { trjitt_fission_close(b); for (uint32_t t = 1U; t < fo.threads; t++) pthread_join(helper[t].th, NULL); }
+        }
+    } else if (env_u("FISSION_WARM", 0U)) {
         /* an engine that has run batches before: this one, whose data is then driven out of the caches */
         b = trjitt_fission_new(w.snap, w.sim_txs, n, &fo);
         for (uint32_t k = env_u("FISSION_WARM", 0U); k > 0U; k--) {
@@ -837,11 +890,14 @@ int main(int argc, char **argv) {
     TrjittFissionStats st;
     do {
         if (trjitt_fission_reduce(b) != 0) { fprintf(stderr, "reduction failed\n"); return 2; }
+        host.confirming = 1;
         rc = trjitt_fission_post(b);
+        host.confirming = 0;
         trjitt_fission_stats(b, &st);
         reduce_total += st.reduce_ns; post_total += st.post_ns;
         rounds++;
-    } while (rc == 1 && rounds < 8);
+    } while (rc == 1 && rounds < 64);
+    if (fo.external_threads) { trjitt_fission_close(b); for (uint32_t t = 1U; t < fo.threads; t++) pthread_join(helper[t].th, NULL); }
     if (rc != 0) { fprintf(stderr, "post failed (%d)\n", rc); return 2; }
     const uint64_t f3 = now_ns();
 
@@ -936,6 +992,15 @@ int main(int argc, char **argv) {
     printf("  end to end %.1f ms after setup (%.1f ms): %.0f swaps/s, %.2fx the in-order execution; the in-order critical section went from %.1f us to %.3f us per swap\n",
            (double)e2e / 1e6, (double)(f1 - f0) / 1e6, (double)n * 1e9 / (double)e2e, (double)seq_ns / (double)e2e,
            (double)seq_ns / 1e3 / (double)n, (double)reduce_total / 1e3 / (double)n);
+    size_t bad_tag = 0U;
+    if (fo.certify) {
+        for (size_t i = 0U; i < n; i++) {
+            const size_t by = (size_t)fr[i].tag - 1U;       /* whose run decided it */
+            bad_tag += by >= n || ((fr[i].how == TRJITT_FISSION_HOW_FALLBACK || fo.certify == 2U) ? by != i : (fr[by].path != fr[i].path || fr[by].err.kind != fr[i].err.kind));
+        }
+        printf("  confirmed by the caller: %" PRIu64 " runs, %" PRIu64 " contradicted, %.3f ms; %" PRIu64 " calls in all; %zu results with a wrong tag\n", st.n_certified, st.n_contradicted, (double)st.certify_ns / 1e6, host.calls, bad_tag);
+        if (host.doubt && !st.n_contradicted) { printf("  the denials went unnoticed\n"); bad_tag++; }
+    }
     if (st.native_mismatches) printf("  NATIVE CODE AND INTERPRETATION DISAGREED %" PRIu64 " times\n", st.native_mismatches);
     if (st.claims_refuted) printf("  %" PRIu64 " native evaluations of a callee were contradicted by its own code\n", st.claims_refuted);
     printf("compared:  %zu transactions (error, instruction, custom code, compute units, fee): %zu differ; %zu accounts, %zu data bytes: %zu differ\n",
@@ -947,7 +1012,7 @@ int main(int argc, char **argv) {
                getenv("FISSION_DUMP"), drc == 0 ? "ok" : "FAILED", st.n_fallback);
     }
 
-    const int ok = (bad_tx == 0U && bad_acct == 0U && derived_bad == 0U && st.native_mismatches == 0ULL);
+    const int ok = (bad_tx == 0U && bad_acct == 0U && derived_bad == 0U && st.native_mismatches == 0ULL && bad_tag == 0U);
     printf("%s\n", ok ? "PASS" : "FAIL");
     trjitt_fission_free(b);
     return ok ? 0 : 1;

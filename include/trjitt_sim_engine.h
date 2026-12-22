@@ -425,6 +425,7 @@ int trjitt_sim_snapshot_set_clock(TrjittSimSnapshot *snap, const TrjittSimClock 
 /* Other sysvars are read from their accounts: `sol_get_last_restart_slot` returns 0 unless the snapshot
  * holds the LastRestartSlot sysvar account. */
 int trjitt_sim_snapshot_set_rent(TrjittSimSnapshot *snap, const TrjittSimRent *rent);
+int trjitt_sim_snapshot_get_rent(const TrjittSimSnapshot *snap, TrjittSimRent *out);
 int trjitt_sim_snapshot_set_epoch_schedule(TrjittSimSnapshot *snap,
                                            const TrjittSimEpochSchedule *sched);
 int trjitt_sim_snapshot_add_blockhash(TrjittSimSnapshot *snap, const uint8_t blockhash[32]);
@@ -439,6 +440,11 @@ int trjitt_sim_snapshot_add_account(TrjittSimSnapshot *snap,
                                     uint64_t data_len,
                                     uint8_t executable,
                                     uint64_t rent_epoch);
+
+/* The same for many accounts at once, in one allocation. The order is that of calls one by one. After
+ * an error some of them may have been added. */
+int trjitt_sim_snapshot_add_accounts(TrjittSimSnapshot *snap,
+                                     const TrjittSimAccountUpdate *accts, size_t count);
 
 /* Register an unmodified sBPF v0..v3 ELF64 `.so` program, compiled through the snapshot's program
  * store (so at most once per store and mode), into BOTH:

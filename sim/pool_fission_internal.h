@@ -192,6 +192,8 @@ void         fx_pda_solver_free(FxPdaSolver *z);
 int          fx_pda_solve(FxPdaSolver *z, FxPdaJob *jobs, size_t n);     /* 0, or -1 without memory */
 
 void      fx_slicer_set_summarize(FxSlicer *s, uint32_t guards);
+/* Guard that accounts whose lamports a path changes end with the snapshot's rent-exempt minimum. */
+void      fx_slicer_set_rent(FxSlicer *s, int on);
 
 /* Re-run a recorded call on actual arguments. Returns the instructions it executed (what it
  * costs in compute units) with the results, or -1 when the run leaves what was recorded (another

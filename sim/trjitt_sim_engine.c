@@ -224,6 +224,7 @@ _Static_assert(sizeof(SimLa48AllocHdr) == 64U, "64-byte aligned header");
 
 /* `zeroed` allocations come from fresh anonymous pages, which the kernel zero-fills on first
  * touch: a worker's CPI frames it never enters cost no memory and no `memset`. */
+#define SIM_LA48_PIECE 2ULL     /* `is_mmap` of a part of a larger allocation; `map_size` is then the address of its count of parts */
 static void *sim_alloc_la48(size_t size, int zeroed) {
     size_t total = size + sizeof(SimLa48AllocHdr);
     void *ptr = NULL;
@@ -254,7 +255,11 @@ static void *sim_alloc_la48(size_t size, int zeroed) {
 static void sim_free_la48(void *p) {
     if (!p) return;
     SimLa48AllocHdr *hdr = (SimLa48AllocHdr *)((uint8_t *)p - sizeof(SimLa48AllocHdr));
-    if (hdr->is_mmap) {
+    if (hdr->is_mmap == SIM_LA48_PIECE) {
+        /* part of an allocation that goes when its last part does */
+        uint64_t *left = (uint64_t *)(uintptr_t)hdr->map_size;
+        if (__atomic_sub_fetch(left, 1ULL, __ATOMIC_ACQ_REL) == 0ULL) sim_free_la48(left);
+    } else if (hdr->is_mmap) {
         munmap(hdr, (size_t)hdr->map_size);
     } else {
         free(hdr);
@@ -687,13 +692,14 @@ static SimAcctRec *sim_pool_drop(SimAcctPool *pool, uint32_t id) {
     return pool->recs[id];
 }
 
-static SimAcctRec *sim_acct_rec_new(const uint8_t pubkey[32], const uint8_t owner[32],
-                                    uint64_t lamports, const uint8_t *data, uint64_t data_len,
-                                    uint8_t executable, uint64_t rent_epoch) {
-    const size_t hdr = (sizeof(SimAcctRec) + 63U) & ~(size_t)63U;
-    size_t padded = ((size_t)data_len + 63U) & ~(size_t)63U;
-    SimAcctRec *r = (SimAcctRec *)sim_alloc_la48(hdr + padded, 0);
-    if (!r) return NULL;
+#define SIM_ACCT_REC_HDR ((sizeof(SimAcctRec) + 63U) & ~(size_t)63U)
+static inline size_t sim_acct_rec_size(uint64_t data_len) {
+    return SIM_ACCT_REC_HDR + (((size_t)data_len + 63U) & ~(size_t)63U);
+}
+static void sim_acct_rec_init(SimAcctRec *r, const uint8_t pubkey[32], const uint8_t owner[32],
+                              uint64_t lamports, const uint8_t *data, uint64_t data_len,
+                              uint8_t executable, uint64_t rent_epoch) {
+    const size_t hdr = SIM_ACCT_REC_HDR, padded = sim_acct_rec_size(data_len) - hdr;
     memcpy(r->pubkey, pubkey, 32U);
     memcpy(r->owner,  owner,  32U);
     r->lamports   = lamports;
@@ -705,6 +711,12 @@ static SimAcctRec *sim_acct_rec_new(const uint8_t pubkey[32], const uint8_t owne
         memcpy(r->data, data, (size_t)data_len);
         memset(r->data + data_len, 0, padded - (size_t)data_len);
     }
+}
+static SimAcctRec *sim_acct_rec_new(const uint8_t pubkey[32], const uint8_t owner[32],
+                                    uint64_t lamports, const uint8_t *data, uint64_t data_len,
+                                    uint8_t executable, uint64_t rent_epoch) {
+    SimAcctRec *r = (SimAcctRec *)sim_alloc_la48(sim_acct_rec_size(data_len), 0);
+    if (r) sim_acct_rec_init(r, pubkey, owner, lamports, data, data_len, executable, rent_epoch);
     return r;
 }
 
@@ -899,6 +911,12 @@ TRJITT_SIM_API int trjitt_sim_snapshot_set_rent(TrjittSimSnapshot *s, const Trji
     return 0;
 }
 
+TRJITT_SIM_API int trjitt_sim_snapshot_get_rent(const TrjittSimSnapshot *s, TrjittSimRent *out) {
+    if (!s || !out) return -1;
+    *out = s->rent;
+    return 0;
+}
+
 TRJITT_SIM_API int trjitt_sim_snapshot_set_epoch_schedule(TrjittSimSnapshot *s,
                                                           const TrjittSimEpochSchedule *es) {
     if (!s || !es || s->sealed) return -1;
@@ -984,6 +1002,50 @@ TRJITT_SIM_API int trjitt_sim_snapshot_add_account(TrjittSimSnapshot *s,
     pthread_mutex_unlock(&s->pool->mu);
     if (rc != 0) dead = rec;
     if (dead) sim_free_la48(dead);
+    return rc;
+}
+
+TRJITT_SIM_API int trjitt_sim_snapshot_add_accounts(TrjittSimSnapshot *s,
+                                                    const TrjittSimAccountUpdate *accts, size_t count) {
+    if (!s || s->sealed || (count && !accts) || count > (UINT32_MAX >> 3)) return -1;
+    size_t total = 64U;
+    for (size_t i = 0U; i < count; i++) {
+        const TrjittSimAccountUpdate *u = &accts[i];
+        if (!u->pubkey || !u->owner || u->data_len > TRJITT_SIM_MAX_ACCOUNT_BYTES || (u->data_len && !u->data)) return -1;
+        total += sizeof(SimLa48AllocHdr) + sim_acct_rec_size(u->data_len);
+    }
+    if (!count) return 0;
+    uint32_t cap = s->pk_index->cap;
+    while (((size_t)s->acct_count + count + 1U) * 2U >= cap) cap *= 2U;
+    if (cap != s->pk_index->cap && sim_snap_rehash(s, cap) != 0) return -1;
+
+    /* All records in one allocation, behind the count of those still in use. The call itself holds
+     * one more, so that the allocation outlives it. */
+    uint64_t *left = (uint64_t *)sim_alloc_la48(total, 0);
+    if (!left) return -1;
+    *left = 1ULL;
+    uint8_t *at = (uint8_t *)left + 64U;
+    int rc = 0;
+    pthread_mutex_lock(&s->pool->mu);
+    rc = sim_pool_reserve(s->pool, count);
+    for (size_t i = 0U; i < count && rc == 0; i++) {
+        const TrjittSimAccountUpdate *u = &accts[i];
+        if (i + 8U < count) {
+            __builtin_prefetch(accts[i + 8U].pubkey); __builtin_prefetch(accts[i + 8U].data);
+            __builtin_prefetch(&s->pk_index->slots[(uint32_t)sim_hash_pubkey(accts[i + 4U].pubkey) & (s->pk_index->cap - 1U)]);
+        }
+        SimLa48AllocHdr *hdr = (SimLa48AllocHdr *)at;
+        SimAcctRec *rec = (SimAcctRec *)(at + sizeof(SimLa48AllocHdr)), *dead = NULL;
+        at += sizeof(SimLa48AllocHdr) + sim_acct_rec_size(u->data_len);
+        hdr->is_mmap = SIM_LA48_PIECE; hdr->map_size = (uint64_t)(uintptr_t)left;
+        sim_acct_rec_init(rec, u->pubkey, u->owner, u->lamports, u->data, u->data_len, u->executable, u->rent_epoch);
+        __atomic_fetch_add(left, 1ULL, __ATOMIC_RELAXED);
+        rc = sim_snap_put_rec(s, rec, &dead);
+        if (rc != 0) dead = rec;
+        if (dead) sim_free_la48(dead);
+    }
+    pthread_mutex_unlock(&s->pool->mu);
+    if (__atomic_sub_fetch(left, 1ULL, __ATOMIC_ACQ_REL) == 0ULL) sim_free_la48(left);
     return rc;
 }
 
@@ -5288,6 +5350,9 @@ static int sim_finish_sbpf_frame(TrjittSimWorker *w, SimCallFrame *f, int64_t en
     uint64_t consumed = (entry_cu > c->cu) ? (uint64_t)(entry_cu - c->cu) : 0ULL;
 
     if (c->exit_code != 0U || c->regs[0] != 0ULL) {
+        /* A fault of the program itself, not an error a syscall returned, costs the transaction all it
+         * had left (SIMD-0182); the log still says what the program itself consumed. */
+        if (c->exit_code != 0U && c->exit_code != TRJITT_HOST_EXIT_SYSCALL_ABORT) w->tx_cu_remaining = 0;
         /* The VM's instruction meter running out is `ProgramFailedToComplete` with its own log
          * text; a syscall (or a callee) that ran out left `ComputationalBudgetExceeded` pending. */
         const char *vm_reason = NULL;

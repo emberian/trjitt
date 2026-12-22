@@ -234,6 +234,7 @@ struct FxSlicer {
     const TrjittFissionIntrinsics *intr;
     uint64_t         epoch;
     uint32_t         summarize_guards;
+    int              keep_rent;
 
     FxNode  *nodes;   uint32_t n_nodes;
     FxGuard *guards;  uint32_t n_guards;
@@ -2407,6 +2408,7 @@ void fx_slicer_free(FxSlicer *S) {
 TrjittSimWorker *fx_slicer_worker(FxSlicer *S) { return S->w; }
 void fx_slicer_set_intrinsics(FxSlicer *S, const struct TrjittFissionIntrinsics *tab) { S->intr = tab; }
 void fx_slicer_set_summarize(FxSlicer *S, uint32_t guards) { S->summarize_guards = guards ? guards : 3U; }
+void fx_slicer_set_rent(FxSlicer *S, int on) { S->keep_rent = on; }
 
 static void fx_sink(FxSlicer *S, uint32_t hot, uint32_t acct, uint32_t off, uint32_t width, FxOpnd v) {
     if (v.node == FX_POISON) { fx_bail(S, TRJITT_FISSION_BAIL_POISON); return; }
@@ -2494,6 +2496,27 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
     }
 }
 
+/* Every balance the path computes has to stay at or above the rent-exempt minimum: then the account
+ * is rent exempt after the transaction whatever it was before. Balances that are not computed are
+ * the same in every transaction on the path. */
+static void fx_guard_rent(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimResult *res) {
+    TrjittSimRent rent;
+    if (trjitt_sim_snapshot_get_rent(S->snap, &rent) != 0) { fx_bail(S, TRJITT_FISSION_BAIL_ENGINE); return; }
+    const uint32_t n = S->n_sinks;
+    for (uint32_t s = 0U; s < n && !S->bail; s++) {
+        const FxSink *k = &S->sinks[s];
+        if (k->off != FX_LOAD_LAMPORTS) continue;
+        uint64_t len = 0ULL;
+        for (uint32_t q = 0U; q < res->post_account_count; q++) {
+            if (memcmp(res->post_accounts[q].pubkey, tx->static_accounts[k->acct], 32U) == 0) { len = res->post_accounts[q].data_len; break; }
+        }
+        const uint64_t least = (uint64_t)((double)((128ULL + len) * rent.lamports_per_byte_year) * rent.exemption_threshold);
+        const FxOpnd v = k->v;
+        if (k->width != 8U || k->shift || v.val < least) { fx_bail(S, TRJITT_FISSION_BAIL_RENT); return; }
+        fx_guard_cmp(S, TRJITT_FX_LEU, fx_c(least), v);
+    }
+}
+
 int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts,
                 const TrjittSimAccountUpdate *state, size_t n_state,
                 const uint8_t (*req)[32], uint32_t n_req, const FxSym *sym, FxRawPath *out) {
@@ -2531,9 +2554,14 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
         (res->err.kind == TRJITT_SIM_ERR_ACCOUNT_NOT_FOUND || res->err.kind == TRJITT_SIM_ERR_INSUFFICIENT_FUNDS_FOR_FEE)) {
         fx_bail(S, TRJITT_FISSION_BAIL_BUILTIN);
     }
-    /* out of budget on a path whose length is itself a value */
-    if (S->n_calls && (res->err.kind == TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET ||
-                       res->err.kind == TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE)) fx_bail(S, TRJITT_FISSION_BAIL_TAPE);
+    /* out of budget, or charged all of it for a fault, on a path whose length is itself a value (it
+     * depends on what callees, short branches or searches for addresses take): what is charged is
+     * then not the recorded number corrected by the differences */
+    int varies = S->n_calls != 0U || S->skip_node != 0U;
+    for (uint32_t k = 0U; k < S->n_pda; k++) varies |= S->pda_uses[k] != 0U;
+    if (varies && res->err.kind != TRJITT_SIM_OK &&
+        (res->err.kind == TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET || res->err.kind == TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE ||
+         (S->cu_limit && res->units_consumed >= S->cu_limit))) fx_bail(S, TRJITT_FISSION_BAIL_TAPE);
 
     if (!S->bail && executed && res->post_accounts) {
         if (res->err.kind == TRJITT_SIM_OK) {
@@ -2572,6 +2600,8 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
             }
         }
     }
+
+    if (S->keep_rent && !S->bail && executed) fx_guard_rent(S, tx, res);
 
     out->bail = S->bail;
     out->err = res->err;

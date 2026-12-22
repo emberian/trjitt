@@ -140,6 +140,20 @@ A table can name a callee by the SHA-256 of its program's ELF and its entry poin
 
 That is evidence from testing, not a proof that the function divides. It does not have to be relied on: Phase 3 runs the callee's own code, compiled to x86-64, for every call of every transaction, because compute units need its instruction count, and compares the results with what native division gives on the same operands. A disagreement withdraws the table and reduces the batch again. A zero divisor is a path that does not hold.
 
+## Inside a validator
+
+A validator has a runtime of its own, and only that runtime's outcomes count. For such a caller (`TrjittFissionOptions`):
+
+- **`execute`** replaces the simulation engine wherever a transaction is executed in full. The caller gets the shared accounts as they are at that point of the batch and returns the outcome and the accounts afterwards.
+- **`certify`** also runs transactions that took a recorded path through `execute`, on the state they met, and compares outcome, compute units, fee and every byte of every account they may write. `TRJITT_FISSION_CERTIFY_PATHS` does so for the first transaction on each path, `TRJITT_FISSION_CERTIFY_ALL` for all. A path that is contradicted is dropped and the batch reduced again. One confirmed transaction does not prove a path: it catches a rule the simulation engine lacks, not a mistake that shows on other operands only.
+- **`keep_rent_exempt`** adds a guard for every balance a path computes, that it stays at or above the rent-exempt minimum. The simulation engine itself does not check rent at the end of a transaction.
+- **`external_threads`** runs the engine on the caller's threads (`trjitt_fission_open`, `_serve`, `_close`), and `trjitt_fission_set_full` names transactions that are to be executed in full.
+- `trjitt_sim_snapshot_add_accounts` enters many accounts at once.
+
+The engine is part of `libleansvm_jit`. `trjitt_fission_abi` lets a caller that loads the library at run time check that it means the same structures.
+
+Its first such caller found three mistakes, each now covered by a test: the fee of a failed transaction was not taken when all fee payers had the same balance (`FISSION_OWN_PAYER=2`); a path that runs out of compute units was charged its recorded number corrected by the length of short branches, where the charge is the whole limit; and the simulation engine did not charge the rest of the limit for a fault of the program (SIMD-0182).
+
 ## Soundness, in one paragraph
 
 A recorded path is the execution of one family member with the shared bytes, the addresses and the varying words of own accounts left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, a comparison of addresses, what a syscall or the engine did with it) is either followed as an expression, recorded as a derivation to be repeated, or pinned by a guard, or there is no path. What is concrete is equal in every member, because the grouping compares it. So for any member and any shared bytes on which guards and derivations hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the path's expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that changes one stops the use of the folds that relied on it. Two steps are probabilistic: hashes are taken to be free of collisions, as everywhere on chain, and a batch of curve-point claims passes with a wrong one with probability 2^-64. In Lean, `Trjitt/Decompile/PoolFission.lean` proves the batch theorem (`split_fission_batch_sound`: pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right) and `Trjitt/Decompile/PoolFissionSlice.lean` proves, for the extractor defined there over `Sbpf.runFuel`, that a digest whose guards hold reproduces the run (`concolic_fission_extract_sound`). That this C slicer is that extractor is not mechanized, and neither are the code generator and what the slicer adds (CPI, choices for short branches, summarized calls, table lookups, the lamport sums, families and address queries): those rest on the argument above and on the tests.
@@ -163,4 +177,4 @@ FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.b
 - An own account hashed by anything but a program-address derivation (`sol_sha256` of an address, say) pins the path to one user; the engine gives such a family up after three tries and executes it in full.
 - A transaction that loads accounts through a lookup table, a fee payer that cannot pay, and builtin instructions other than System transfer and account creation on symbolic operands have no recorded path.
 - The code generator is x86-64 only.
-- The engine does not check rent exemption at the end of a transaction; neither does this.
+- The simulation engine does not check rent exemption at the end of a transaction; neither does this unless `keep_rent_exempt` is set.

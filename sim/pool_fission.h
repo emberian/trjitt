@@ -166,6 +166,9 @@ enum {
     TRJITT_FISSION_BAIL_ALIAS,          /* it names an account twice, or is not a message the grouping understands */
     TRJITT_FISSION_BAIL_NOT_HERE,       /* paths of its family are recorded, but it can take none of them */
     TRJITT_FISSION_BAIL_FEW,            /* too few transactions like it for recording to pay */
+    TRJITT_FISSION_BAIL_ASKED,          /* `trjitt_fission_set_full` */
+    TRJITT_FISSION_BAIL_RENT,           /* `keep_rent_exempt`: it leaves an account below the rent-exempt minimum */
+    TRJITT_FISSION_BAIL_CONTRADICTED,   /* `certify`: `execute` had another outcome */
     TRJITT_FISSION_BAIL_COUNT
 };
 
@@ -179,7 +182,8 @@ typedef struct TrjittFissionTxResult {
     uint64_t     fee_lamports;
     uint8_t      path;          /* which recorded path held (0 = the one of the initial state) */
     uint8_t      bail;          /* TRJITT_FISSION_BAIL_* when it had no recorded path */
-    uint8_t      pad[6];
+    uint8_t      pad[2];
+    uint32_t     tag;           /* what `execute` said of this transaction, or of the one that stood for its path */
 } TrjittFissionTxResult;
 
 /* A callee that may be evaluated natively: `kind` is TRJITT_FX_UDIVMOD128 with the ABI Rust's
@@ -200,6 +204,33 @@ typedef struct TrjittFissionIntrinsics {
     uint32_t                      count;
 } TrjittFissionIntrinsics;
 
+/* Full execution by the caller, for one that has a runtime of its own whose outcomes are the ones
+ * that count (a validator). Transaction `tx` is to be run on the batch's snapshot with
+ * `state[0 .. n_state - 1]` laid over it: every shared account the transaction names, as it is at
+ * that point of the batch. Nothing is to be kept of the run. `out` takes what came of it. Called
+ * on thread `thread` of the engine (0 is the caller's), on several at once. Nonzero gives up the
+ * batch: the phase that made the call returns -1. */
+typedef struct TrjittFissionRun {
+    TrjittSimErr err;           /* TRJITT_SIM_OK, TRJITT_SIM_IX_ERR_CUSTOM with `ix_index` and `custom_code`, or any
+                                   other kind for a failure without a custom code */
+    uint32_t     tag;           /* the caller's: returned in the result of every transaction this run decides */
+    uint64_t     units_consumed, fee_lamports;
+    uint32_t     n_post, pad;
+    /* One per account the transaction may write, in message order, as the batch is to go on with it
+     * (after a failure: what remains is the fee). `data` stays the caller's; it is read before the
+     * next call on the same thread. */
+    TrjittSimAccountPost post[TRJITT_SIM_MAX_TX_ACCOUNTS];
+} TrjittFissionRun;
+typedef int (*TrjittFissionExecute)(void *user, uint32_t thread, size_t tx,
+                                    const TrjittSimAccountUpdate *state, size_t n_state, TrjittFissionRun *out);
+
+/* `certify`: which transactions that took a recorded path are run through `execute` as well, on
+ * the state they met, and compared: outcome, compute units, fee and every account they may write.
+ * A path that is contradicted is not used, and the batch is reduced again without it. */
+#define TRJITT_FISSION_CERTIFY_NONE  0U
+#define TRJITT_FISSION_CERTIFY_PATHS 1U     /* the first one on each recorded path */
+#define TRJITT_FISSION_CERTIFY_ALL   2U     /* every one */
+
 /* Zero-initialize; a zero field takes the default in brackets. */
 typedef struct TrjittFissionOptions {
     uint32_t         threads;           /* threads of phases 1 and 3 [1] */
@@ -213,6 +244,13 @@ typedef struct TrjittFissionOptions {
     uint32_t         summarize_guards;  /* a call that branches on shared values this often becomes one operation [3] */
     const TrjittFissionIntrinsics *intrinsics; /* callees to evaluate natively [none: every summarized call is re-run] */
     TrjittSimOptions sim;               /* fee and compute-unit settings of every transaction; collection flags are ignored */
+    TrjittFissionExecute execute;       /* how to execute in full [the simulation engine] */
+    void            *execute_user;
+    uint32_t         certify;           /* TRJITT_FISSION_CERTIFY_*; needs `execute` */
+    uint32_t         keep_rent_exempt;  /* a path holds only while every account whose lamports it changes is left with the
+                                           rent-exempt minimum of the snapshot's rent. The simulation engine does not check
+                                           rent when a transaction ends; an `execute` that does decides the others */
+    uint32_t         external_threads;  /* start no threads: threads 1 .. threads - 1 are the caller's (`trjitt_fission_serve`) */
 } TrjittFissionOptions;
 
 typedef struct TrjittFissionStats {
@@ -235,11 +273,19 @@ typedef struct TrjittFissionStats {
     uint64_t fallback_ns;                              /* part of reduce_ns spent executing in full */
     uint64_t native_mismatches;                        /* with `native == 2`: tapes whose native code and interpretation disagreed */
     uint64_t claims_refuted;                           /* native evaluations of an intrinsic that the callee's own code contradicted */
+    uint64_t n_certified, certify_ns;                  /* transactions `execute` was asked to confirm */
+    uint64_t n_contradicted;                           /* ... and those where it did not */
     uint64_t fold_invalidated;                         /* 1: a full execution changed a shared account in a way folds rely on not to happen; the
                                                           transactions that name it ran in full from there on */
 } TrjittFissionStats;
 
 typedef struct TrjittFissionBatch TrjittFissionBatch;
+
+/* For callers that load the library at run time and declare these types themselves: a digest of the
+ * size of every structure that crosses the interface, and of the version of what they mean. */
+#define TRJITT_FISSION_ABI_VERSION 1ULL
+#define TRJITT_FISSION_ABI_STEP(h, size) (((h) ^ (uint64_t)(size)) * 0x100000001B3ULL)
+uint64_t trjitt_fission_abi(void);
 
 /* `txs[0 .. n - 1]` in execution order on `snap`. The snapshot and the transactions are borrowed
  * until the batch is freed. NULL on bad arguments or lack of memory. */
@@ -249,6 +295,19 @@ TrjittFissionBatch *trjitt_fission_new(const TrjittSimSnapshot *snap, const Trji
  * last batch gave out becomes invalid. 0, or -1 (then only `trjitt_fission_free` is left to do). */
 int                 trjitt_fission_rebind(TrjittFissionBatch *b, const TrjittSimSnapshot *snap, const TrjittSimTx *txs, size_t n);
 void                trjitt_fission_free(TrjittFissionBatch *b);
+
+/* With `external_threads`. `trjitt_fission_new` takes no batch then (`snap` and `txs` NULL, `n` 0);
+ * every batch comes through `trjitt_fission_rebind`. Between `open` and `close` each of the threads
+ * 1 .. threads - 1 has to be in `trjitt_fission_serve`, which returns after `close`; a phase does
+ * not end before all of them have taken part. Everything but `serve` belongs to one thread. Results
+ * stay readable after `close`. */
+void                trjitt_fission_open(TrjittFissionBatch *b);
+void                trjitt_fission_serve(TrjittFissionBatch *b, uint32_t thread);
+void                trjitt_fission_close(TrjittFissionBatch *b);
+
+/* Between taking up a batch and `extract`: transactions with `full[i] != 0` are executed in full
+ * whatever they look like. Borrowed until the extraction is done. */
+int                 trjitt_fission_set_full(TrjittFissionBatch *b, const uint8_t *full);
 
 int trjitt_fission_extract(TrjittFissionBatch *b);   /* Phase 1 and the fold */
 int trjitt_fission_reduce(TrjittFissionBatch *b);    /* Phase 2 */

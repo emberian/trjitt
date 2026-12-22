@@ -126,6 +126,25 @@ target trjitt_sim_engine.o pkg : FilePath := do
   ]
   buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
 
+/-- Split execution of contended batches (`sim/pool_fission.h`), one object per source file. -/
+def poolFissionO (pkg : Package) (stem : String) : FetchM (Job FilePath) := do
+  let oFile := pkg.buildDir / "c" / (stem ++ ".o")
+  let mut depJob ← inputTextFile <| pkg.dir / "sim" / (stem ++ ".c")
+  for hdr in #[pkg.dir / "sim" / "pool_fission.h", pkg.dir / "sim" / "pool_fission_internal.h",
+               pkg.dir / "include" / "trjitt_sim_engine.h", pkg.dir / "include" / "trjitt_simd_batch.h",
+               pkg.dir / "include" / "trjitt_host.h", pkg.dir / "ffi" / "trjitt_simd_batch.h"] do
+    depJob := depJob.zipWith (fun s _ => s) (← inputTextFile hdr)
+  let weakArgs := #[
+    "-I", (pkg.dir / "include").toString, "-I", (pkg.dir / "sim").toString,
+    "-std=gnu17", "-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"
+  ]
+  buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
+
+target pool_fission.o pkg : FilePath := poolFissionO pkg "pool_fission"
+target pool_fission_slice.o pkg : FilePath := poolFissionO pkg "pool_fission_slice"
+target pool_fission_jit.o pkg : FilePath := poolFissionO pkg "pool_fission_jit"
+target pool_fission_pda.o pkg : FilePath := poolFissionO pkg "pool_fission_pda"
+
 /-- Drop-in `include/lean_svm_jit.h` C ABI shared library (`libleansvm_jit.{dylib,so}`)
     exporting all 10 verified `lean_svm_jit_*` and `litesvm_*` entrypoints. -/
 target libleansvm_jit pkg : Dynlib := do
@@ -140,7 +159,8 @@ target libleansvm_jit pkg : Dynlib := do
       pure #[]
   let simEngineOs ←
     if ← (pkg.dir / "sim" / "trjitt_sim_engine.c").pathExists then
-      pure #[← trjitt_sim_engine.o.fetch]
+      pure #[← trjitt_sim_engine.o.fetch, ← pool_fission.o.fetch, ← pool_fission_slice.o.fetch,
+             ← pool_fission_jit.o.fetch, ← pool_fission_pda.o.fetch]
     else
       pure #[]
   let allowlistFile :=

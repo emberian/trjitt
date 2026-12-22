@@ -154,6 +154,10 @@ import Trjitt.Decompile.AutoLift
 import Trjitt.Decompile.AlgebraicFastLane
 import Trjitt.Decompile.JupiterSlices
 import Trjitt.Decompile.JupiterFastLane
+import Trjitt.Decompile.PoolFission
+import Trjitt.Decompile.PoolFissionSlice
+import Trjitt.Decompile.PoolFissionGpu
+import Trjitt.Decompile.PoolFissionWitness
 import Trjitt.Gpu.SimtMasked
 import Trjitt.Gpu.BlockMegakernel
 import Trjitt.Gpu.Rdna2.Cert
